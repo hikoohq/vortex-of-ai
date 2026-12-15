@@ -8,6 +8,7 @@ import { tr, type BookPageFaceImage, type BookPageTurnPlan } from "@hikoo-core/a
 import {
   createEmbeddedViewsController,
   type EmbeddedViewsStatePatch,
+  type PageSnapshotContext,
 } from "../../src/embedded-views-controller.js";
 import {
   slotForPageId,
@@ -51,6 +52,7 @@ export interface EmbeddedViewsManager {
     plan: BookPageTurnPlan,
     rect: { x: number; y: number; width: number; height: number },
   ): Promise<{ images: Record<string, BookPageFaceImage>; cancelAnimation?: boolean }>;
+  invalidateSnapshots(pageId?: string): void;
   pruneStale(tools: readonly ToolEntry[]): Promise<void>;
   /** Drops a failed, crashed or hung view and mounts it again if its page is active. */
   retryView(pageId: string, tools: readonly ToolEntry[]): Promise<void>;
@@ -63,6 +65,7 @@ export function useEmbeddedViews(
   pendingFocusRef: { current: ShellFocusPayload | null },
   layoutKey?: string,
   toolsRef?: { current: readonly ToolEntry[] },
+  snapshotContextRef?: { current: PageSnapshotContext },
 ): EmbeddedViewsManager {
   const [embedErrors, setEmbedErrors] = useState<Record<string, string>>({});
   const [staleViewIds, setStaleViewIds] = useState<Record<string, true>>({});
@@ -90,6 +93,14 @@ export function useEmbeddedViews(
         },
         viewIdForPage: (pageId) => viewIdForPageId(pageId),
         computeBounds: computeHostBounds,
+        getSnapshotContext: () => ({
+          theme: snapshotContextRef?.current.theme ?? "",
+          windowFrame: snapshotContextRef?.current.windowFrame ?? "",
+          locale: snapshotContextRef?.current.locale ?? "",
+          dpr: typeof window !== "undefined" ? window.devicePixelRatio || 1 : 1,
+        }),
+        getViewportSize: () =>
+          typeof window !== "undefined" ? { width: window.innerWidth, height: window.innerHeight } : null,
         onStateChange: (patch) => applyPatchRef.current(patch),
         formatViewError: (kind) =>
           kind === "gone"
@@ -152,6 +163,7 @@ export function useEmbeddedViews(
       syncActive: controller.syncActive,
       reloadStaleView: controller.reloadStaleView,
       captureForTurn: controller.captureForTurn,
+      invalidateSnapshots: controller.invalidateSnapshots,
       pruneStale: controller.pruneStale,
       retryView: controller.retryView,
     }),

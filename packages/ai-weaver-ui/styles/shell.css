@@ -258,8 +258,9 @@
   display: grid;
   grid-template-columns: minmax(0, 1fr);
   align-content: start;
-  gap: 4px;
-  padding: clamp(.5rem, 2.4vh, 1.4rem) 0 .45rem;
+  gap: 5px;
+  padding: clamp(.5rem, 2.2vh, 1.35rem) 0 .55rem;
+  scroll-padding-block: 6px;
   overflow-x: hidden;
   overflow-y: auto;
   scrollbar-width: none;
@@ -272,10 +273,10 @@
   flex-direction: column;
   align-items: center;
   justify-content: center;
-  gap: .12rem;
-  min-height: clamp(2.45rem, 5.1vh, 3.1rem);
+  gap: .18rem;
+  min-height: clamp(2.9rem, 6.2vh, 3.65rem);
   margin-right: .45rem;
-  padding: .18rem .4rem .22rem .22rem;
+  padding: .28rem .42rem .3rem .24rem;
   border: 1px solid var(--bookmark-line);
   border-left: 0;
   border-radius: 0 99px 99px 0;
@@ -400,8 +401,9 @@
   }
 
   .capability-tabs button {
+    min-height: clamp(2.65rem, 5.5vh, 3.25rem);
     margin-right: .28rem;
-    padding: .16rem .26rem .18rem .16rem;
+    padding: .22rem .28rem .24rem .18rem;
     font-size: .66rem;
   }
 
@@ -525,9 +527,9 @@
 }
 
 :root[data-sp-frame="borderless"] .capability-tabs button {
-  min-height: clamp(2.35rem, 4.9vh, 2.95rem);
+  min-height: clamp(2.8rem, 5.9vh, 3.5rem);
   margin-right: 0;
-  padding: .22rem .18rem;
+  padding: .28rem .2rem;
   border: 1px solid transparent;
   border-radius: var(--sp-radius-m);
   background: transparent;

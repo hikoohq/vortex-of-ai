@@ -2,8 +2,11 @@ import * as assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import type { HarnessMessage } from "@hikoo-core/ai-law-contracts";
 import {
+  applyTurnEventToLiveTurn,
+  extractHarnessMessageMarkdown,
   groupTranscriptMessages,
   isCollapsibleToolActivityMessage,
+  resolveTranscriptLiveTurnIndex,
   summarizeToolGroup,
 } from "./SessionTranscriptView.js";
 
@@ -124,5 +127,110 @@ describe("#9 SessionTranscriptView consecutive tool/reasoning grouping", () => {
     assert.equal(summary.messageCount, 240);
     assert.equal(summary.toolCount, 240);
     assert.equal(summary.errorCount, 1);
+  });
+});
+
+describe("#7/#12 SessionTranscriptView Markdown extraction and anchored liveTurn ordering", () => {
+  it("extracts raw Markdown from text parts while skipping tool/reasoning/file parts", () => {
+    const md = extractHarnessMessageMarkdown([
+      { type: "reasoning", text: "internal thoughts" },
+      { type: "text", text: "# Title\n\n```ts\nconst x = 1;\n```" },
+      { type: "tool", callId: "c1", name: "Read", status: "completed", input: "a.ts" },
+      { type: "text", text: "Second paragraph" },
+      { type: "text", text: "   " },
+    ]);
+    assert.equal(md, "# Title\n\n```ts\nconst x = 1;\n```\n\nSecond paragraph");
+  });
+
+  it("anchors liveTurn after anchorMessageId or before trailing interjection user messages", () => {
+    const u1: HarnessMessage = {
+      id: "u1",
+      role: "user",
+      createdAt: "2026-12-15T10:00:00.000Z",
+      parts: [{ type: "text", text: "first question" }],
+    };
+    const u2: HarnessMessage = {
+      id: "u2",
+      role: "user",
+      createdAt: "2026-12-15T10:00:08.000Z",
+      parts: [{ type: "text", text: "interjection while thinking" }],
+    };
+    const grouped = groupTranscriptMessages([u1, u2]);
+
+    assert.equal(
+      resolveTranscriptLiveTurnIndex(grouped, {
+        messageId: "turn-1",
+        anchorMessageId: "u1",
+        createdAt: "2026-12-15T10:00:01.000Z",
+        parts: [],
+        status: "running",
+      }),
+      1,
+    );
+
+    assert.equal(
+      resolveTranscriptLiveTurnIndex(grouped, {
+        messageId: "turn-1",
+        createdAt: "2026-12-15T10:00:02.000Z",
+        parts: [],
+        status: "running",
+      }),
+      1,
+    );
+
+    assert.equal(
+      resolveTranscriptLiveTurnIndex(grouped, {
+        messageId: "turn-2",
+        createdAt: "2026-12-15T10:00:10.000Z",
+        parts: [],
+        status: "running",
+      }),
+      2,
+    );
+  });
+
+  it("preserves anchor fields, streamed parts on duplicate turn-started, and ignores stale terminal events (B09)", () => {
+    const existing = {
+      messageId: "next-turn",
+      anchorSeq: 5,
+      anchorMessageId: "u5",
+      createdAt: "2026-12-15T10:00:01.000Z",
+      parts: [{ type: "text" as const, text: "hello streamed" }],
+      status: "running" as const,
+    };
+    // Duplicate turn-started for the same turn preserves existing parts and anchor
+    const dupStarted = applyTurnEventToLiveTurn(existing, { type: "turn-started", messageId: "next-turn" });
+    assert.equal(dupStarted?.anchorSeq, 5);
+    assert.equal(dupStarted?.anchorMessageId, "u5");
+    assert.equal(dupStarted?.createdAt, "2026-12-15T10:00:01.000Z");
+    assert.deepEqual(dupStarted?.parts, [{ type: "text", text: "hello streamed" }]);
+
+    // Stale turn-completed from previous turn must NOT clobber current turn
+    const afterStaleComplete = applyTurnEventToLiveTurn(existing, {
+      type: "turn-completed",
+      result: { messageId: "prev-turn", nativeSessionId: "s1", accepted: true, complete: true, text: "old" },
+    });
+    assert.equal(afterStaleComplete, existing);
+
+    // Stale turn-failed from previous turn must NOT clobber current turn
+    const afterStaleFailed = applyTurnEventToLiveTurn(existing, {
+      type: "turn-failed",
+      messageId: "prev-turn",
+      error: "old error",
+    });
+    assert.equal(afterStaleFailed, existing);
+
+    // Pending placeholder still accepts incoming terminal event cleanly
+    const fromPending = applyTurnEventToLiveTurn(
+      { messageId: "pending", anchorSeq: 2, parts: [], status: "running" },
+      {
+        type: "turn-completed",
+        result: { messageId: "real-turn", nativeSessionId: "s1", accepted: true, complete: true, text: "done" },
+      },
+    );
+    assert.equal(fromPending?.messageId, "real-turn");
+
+    const fresh = applyTurnEventToLiveTurn(null, { type: "turn-started", messageId: "m2" });
+    assert.ok(fresh?.createdAt && Number.isFinite(Date.parse(fresh.createdAt)));
   });
 });

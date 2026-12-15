@@ -138,6 +138,13 @@ describe("WorkspaceSelect pure helpers", () => {
     assert.equal(findWorkspaceByRootPath(SAMPLE_WORKSPACES, "/Users/alice/projects/beta-app/")?.id, "beta-app");
     assert.equal(findWorkspaceByRootPath(SAMPLE_WORKSPACES, "/Users/alice/archive/gamma-old")?.archived, true);
     assert.equal(findWorkspaceByRootPath(SAMPLE_WORKSPACES, "/Users/alice/projects/brand-new"), undefined);
+    // macOS casefold + Unicode NFD/NFC normalization
+    const nfcList: WorkspaceOption[] = [
+      { id: "cafe", name: "Café", rootPath: "/Users/Alice/Projects/Caf\u00e9" },
+    ];
+    assert.equal(findWorkspaceByRootPath(nfcList, "/users/alice/projects/cafe\u0301", "darwin")?.id, "cafe");
+    assert.equal(findWorkspaceByRootPath(nfcList, "/Users/Alice/Projects/Caf\u00e9", "linux")?.id, "cafe");
+    assert.equal(findWorkspaceByRootPath(nfcList, "/users/alice/projects/caf\u00e9", "linux"), undefined);
   });
 
   it("derives workspace names and compliant kebab-case IDs safely", () => {

@@ -1,14 +1,23 @@
-import { memo, useCallback, useId, useMemo, useState, type ReactNode } from "react";
+import { memo, useCallback, useEffect, useId, useMemo, useRef, useState, type ReactNode } from "react";
 import type {
   HarnessMessage,
   HarnessMessagePart,
   HarnessTurnEvent,
 } from "@hikoo-core/ai-law-contracts";
 import { tr } from "../i18n.js";
+import { copyTextToClipboard } from "../markdown.js";
+import {
+  transcriptCopiedLabel,
+  transcriptCopyMarkdownLabel,
+  transcriptLiveErrorLabel,
+  transcriptLivePendingLabel,
+  transcriptLiveRunningLabel,
+} from "../markdown-messages.js";
 import { useUiLocale } from "./bridge.js";
 import { Button } from "./controls.js";
 import { MarkdownContent } from "./markdown.js";
 import { AnimatedCollapse } from "./motion-primitives.js";
+import { PaperTooltip } from "./popover.js";
 import {
   TranscriptMessage,
   TranscriptStream,
@@ -21,6 +30,8 @@ export interface SessionLiveTurn {
   role?: "assistant" | "system";
   modelId?: string;
   createdAt?: string;
+  anchorSeq?: number;
+  anchorMessageId?: string;
   parts: readonly HarnessMessagePart[];
   status?: "running" | "error";
   error?: string;
@@ -196,15 +207,29 @@ export function applyTurnEventToLiveTurn(
   event: HarnessTurnEvent,
 ): SessionLiveTurn | null {
   if (event.type === "turn-started") {
+    const sameTurn = current && current.messageId === event.messageId;
+    if (sameTurn) {
+      const { error: _clearedError, ...rest } = current;
+      return {
+        ...rest,
+        role: current.role ?? "assistant",
+        createdAt: current.createdAt || new Date().toISOString(),
+        status: "running",
+      };
+    }
     return {
       messageId: event.messageId,
       role: "assistant",
+      createdAt: new Date().toISOString(),
       parts: [],
       status: "running",
     };
   }
   if (event.type === "session-closed" || event.type === "metrics" || event.type === "async-reply") return current;
   if (event.type === "turn-completed") {
+    if (current && current.messageId !== "pending" && current.messageId !== event.result.messageId) {
+      return current;
+    }
     const base: SessionLiveTurn =
       current && current.messageId === event.result.messageId
         ? current
@@ -223,6 +248,9 @@ export function applyTurnEventToLiveTurn(
     };
   }
   if (event.type === "turn-failed") {
+    if (current && current.messageId !== "pending" && current.messageId !== event.messageId) {
+      return current;
+    }
     const base: SessionLiveTurn =
       current && current.messageId === event.messageId
         ? current
@@ -463,6 +491,119 @@ interface TranscriptMessageRowProps {
   onToggleFold: (messageId: string, key: string, open: boolean) => void;
 }
 
+export function extractHarnessMessageMarkdown(parts: readonly HarnessMessagePart[]): string {
+  const chunks: string[] = [];
+  for (const part of parts) {
+    if (part.type === "text" && part.text.trim().length > 0) {
+      chunks.push(part.text);
+    }
+  }
+  return chunks.join("\n\n");
+}
+
+/**
+ * Resolves where `liveTurn` should render inside `groupedItems` so user interjection messages
+ * sent while the model is still thinking/streaming appear below the live bubble rather than
+ * being pushed above it out of view.
+ */
+export function resolveTranscriptLiveTurnIndex(
+  items: readonly TranscriptRenderItem[],
+  liveTurn: SessionLiveTurn,
+): number {
+  if (liveTurn.anchorMessageId) {
+    for (let i = items.length - 1; i >= 0; i -= 1) {
+      const item = items[i];
+      const matched =
+        item.kind === "message"
+          ? item.message.id === liveTurn.anchorMessageId
+          : item.messages.some((m) => m.id === liveTurn.anchorMessageId);
+      if (matched) return i + 1;
+    }
+  }
+  const liveMs = liveTurn.createdAt ? Date.parse(liveTurn.createdAt) : Number.NaN;
+  if (Number.isFinite(liveMs)) {
+    let insertAt = items.length;
+    for (let i = items.length - 1; i >= 0; i -= 1) {
+      const item = items[i];
+      if (item.kind !== "message" || item.message.role !== "user") break;
+      const msgMs = item.message.createdAt ? Date.parse(item.message.createdAt) : Number.NaN;
+      if (!Number.isFinite(msgMs) || msgMs <= liveMs) break;
+      insertAt = i;
+    }
+    return insertAt;
+  }
+  return items.length;
+}
+
+const TranscriptCopyButton = memo(function TranscriptCopyButton({ rawText }: { rawText: string }) {
+  useUiLocale();
+  const [copied, setCopied] = useState(false);
+  const timerRef = useRef<number | null>(null);
+
+  useEffect(() => () => {
+    if (timerRef.current !== null) window.clearTimeout(timerRef.current);
+  }, []);
+
+  const label = copied ? transcriptCopiedLabel() : transcriptCopyMarkdownLabel();
+  const ariaLabel = transcriptCopyMarkdownLabel();
+
+  const handleCopy = () => {
+    void copyTextToClipboard(rawText).then((ok) => {
+      if (!ok) return;
+      setCopied(true);
+      if (timerRef.current !== null) window.clearTimeout(timerRef.current);
+      timerRef.current = window.setTimeout(() => {
+        timerRef.current = null;
+        setCopied(false);
+      }, 1400);
+    });
+  };
+
+  return (
+    <PaperTooltip label={label}>
+      <button
+        type="button"
+        className={`spt-action-btn${copied ? " is-copied" : ""}`}
+        aria-label={ariaLabel}
+        onClick={handleCopy}
+      >
+        {copied ? (
+          <svg
+            className="spt-action-icon"
+            viewBox="0 0 16 16"
+            width="14"
+            height="14"
+            fill="none"
+            stroke="currentColor"
+            strokeWidth="1.6"
+            strokeLinecap="round"
+            strokeLinejoin="round"
+            aria-hidden="true"
+          >
+            <path d="M3.2 8.4 6.4 11.6 12.8 4.8" />
+          </svg>
+        ) : (
+          <svg
+            className="spt-action-icon"
+            viewBox="0 0 16 16"
+            width="14"
+            height="14"
+            fill="none"
+            stroke="currentColor"
+            strokeWidth="1.5"
+            strokeLinecap="round"
+            strokeLinejoin="round"
+            aria-hidden="true"
+          >
+            <rect x="5.5" y="5.5" width="8" height="8" rx="1.5" />
+            <path d="M3.5 10.5H3a1 1 0 0 1-1-1v-6a1 1 0 0 1 1-1h6a1 1 0 0 1 1 1v.5" />
+          </svg>
+        )}
+      </button>
+    </PaperTooltip>
+  );
+});
+
 function textPartsLength(parts: readonly HarnessMessagePart[]): number {
   let len = 0;
   for (const part of parts) {
@@ -481,6 +622,7 @@ const TranscriptMessageRow = memo(function TranscriptMessageRow({
 }: TranscriptMessageRowProps) {
   const timeLabel = formatTime(message.createdAt);
   const role = message.role === "user" ? "user" : message.role === "assistant" ? "assistant" : "system";
+  const rawMarkdown = useMemo(() => extractHarnessMessageMarkdown(message.parts), [message.parts]);
   const collapsible = useMemo(() => {
     if (mode !== "history" || role !== "user") return undefined;
     const len = textPartsLength(message.parts);
@@ -498,6 +640,7 @@ const TranscriptMessageRow = memo(function TranscriptMessageRow({
           {message.modelId && <span className="spt-model">{message.modelId}</span>}
         </>
       }
+      actions={rawMarkdown.trim().length > 0 ? <TranscriptCopyButton rawText={rawMarkdown} /> : undefined}
       collapsible={collapsible}
     >
       <MessageParts
@@ -752,6 +895,71 @@ export function SessionTranscriptView({
     [locale, roleLabels?.user, roleLabels?.assistant, roleLabels?.system],
   );
   const isEmpty = messages.length === 0 && !liveTurn;
+  const liveInsertIndex = useMemo(
+    () => (liveTurn ? resolveTranscriptLiveTurnIndex(groupedItems, liveTurn) : -1),
+    [groupedItems, liveTurn],
+  );
+
+  const liveNode = liveTurn ? (
+    <TranscriptMessage
+      key="live-turn"
+      role={liveTurn.role ?? "assistant"}
+      live
+      showByline
+      avatar={liveAvatar}
+      author={labels[liveTurn.role ?? "assistant"]}
+      meta={
+        <>
+          <span className="spt-role">
+            {liveTurn.status === "error" ? transcriptLiveErrorLabel() : transcriptLiveRunningLabel()}
+          </span>
+          {liveTurn.modelId && <span className="spt-model">{liveTurn.modelId}</span>}
+        </>
+      }
+    >
+      {liveTurn.parts.length === 0 ? (
+        <div className="spt-text is-pending">{transcriptLivePendingLabel()}</div>
+      ) : (
+        <MessageParts
+          messageId={liveTurn.messageId}
+          parts={liveTurn.parts}
+          openFolds={openFoldsByMessage[liveTurn.messageId] ?? EMPTY_FOLDS}
+          onToggleFold={toggleFold}
+        />
+      )}
+    </TranscriptMessage>
+  ) : null;
+
+  const renderedRows: ReactNode[] = groupedItems.map((item) =>
+    item.kind === "tool-group" ? (
+      <TranscriptToolGroupRow
+        key={item.key}
+        groupKey={item.key}
+        messages={item.messages}
+        summary={item.summary}
+        authorLabel={labels.assistant}
+        formatTime={formatTime}
+        open={item.messages.some((m) => openGroups.has(m.id))}
+        onToggleGroup={toggleGroup}
+        openFoldsByMessage={openFoldsByMessage}
+        onToggleFold={toggleFold}
+      />
+    ) : (
+      <TranscriptMessageRow
+        key={item.key}
+        message={item.message}
+        mode={mode}
+        authorLabel={labels[item.message.role]}
+        formatTime={formatTime}
+        openFolds={openFoldsByMessage[item.message.id] ?? EMPTY_FOLDS}
+        onToggleFold={toggleFold}
+      />
+    ),
+  );
+  if (liveNode) {
+    const insertAt = Math.max(0, Math.min(liveInsertIndex, renderedRows.length));
+    renderedRows.splice(insertAt, 0, liveNode);
+  }
 
   return (
     <TranscriptStream mode={mode} layout={layout} className={className}>
@@ -763,67 +971,7 @@ export function SessionTranscriptView({
         </div>
       )}
 
-      {isEmpty ? (
-        <div className="spt-empty">{emptyText}</div>
-      ) : (
-        <>
-          {groupedItems.map((item) =>
-            item.kind === "tool-group" ? (
-              <TranscriptToolGroupRow
-                key={item.key}
-                groupKey={item.key}
-                messages={item.messages}
-                summary={item.summary}
-                authorLabel={labels.assistant}
-                formatTime={formatTime}
-                open={item.messages.some((m) => openGroups.has(m.id))}
-                onToggleGroup={toggleGroup}
-                openFoldsByMessage={openFoldsByMessage}
-                onToggleFold={toggleFold}
-              />
-            ) : (
-              <TranscriptMessageRow
-                key={item.key}
-                message={item.message}
-                mode={mode}
-                authorLabel={labels[item.message.role]}
-                formatTime={formatTime}
-                openFolds={openFoldsByMessage[item.message.id] ?? EMPTY_FOLDS}
-                onToggleFold={toggleFold}
-              />
-            ),
-          )}
-
-          {liveTurn && (
-            <TranscriptMessage
-              role={liveTurn.role ?? "assistant"}
-              live
-              showByline
-              avatar={liveAvatar}
-              author={labels[liveTurn.role ?? "assistant"]}
-              meta={
-                <>
-                  <span className="spt-role">
-                    {liveTurn.status === "error" ? "本轮异常" : "实时同步中…"}
-                  </span>
-                  {liveTurn.modelId && <span className="spt-model">{liveTurn.modelId}</span>}
-                </>
-              }
-            >
-              {liveTurn.parts.length === 0 ? (
-                <div className="spt-text is-pending">正在等待模型输出…</div>
-              ) : (
-                <MessageParts
-                  messageId={liveTurn.messageId}
-                  parts={liveTurn.parts}
-                  openFolds={openFoldsByMessage[liveTurn.messageId] ?? EMPTY_FOLDS}
-                  onToggleFold={toggleFold}
-                />
-              )}
-            </TranscriptMessage>
-          )}
-        </>
-      )}
+      {isEmpty ? <div className="spt-empty">{emptyText}</div> : renderedRows}
     </TranscriptStream>
   );
 }

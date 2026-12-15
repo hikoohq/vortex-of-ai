@@ -25,4 +25,5 @@ export * from "./identities.js";
 export * from "./terminal.js";
 export * from "./preview.js";
 export * from "./workspace-services.js";
+export * from "./workspace-targets.js";
 export * from "./workspaces-dir.js";

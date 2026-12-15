@@ -1,5 +1,5 @@
 import { randomBytes } from "node:crypto";
-import { lstat, mkdir, readFile, realpath, rmdir, stat } from "node:fs/promises";
+import { lstat, mkdir, readFile, realpath, rm, rmdir, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, parse, relative, resolve, sep } from "node:path";
 import {
@@ -7,7 +7,7 @@ import {
   resolveDefaultWorkspacesDir as resolvePath, sanitizeUiPreferences, slugifyWorkspaceDirName,
   suggestWorkspaceRootPath as suggestPath, type DefaultWorkspacesDirErrorReason,
 } from "@hikoo-core/ai-law-contracts";
-import { createWorkspace, readCatalog } from "./files.js";
+import { createWorkspace, otherWorkspaceLocations, workspaceLocationPaths, type WorkspaceDocumentInput } from "./files.js";
 import { checkId } from "./model.js";
 import { workspacePaths } from "./workspace.js";
 import { canonicalSandboxPath, isWorkspaceVolumeRoot, workspaceSandboxProtectedPaths, workspaceTmpLinkBase } from "./workspace-sandbox.js";
@@ -103,13 +103,8 @@ export async function validateDefaultWorkspacesDirSetting(value: unknown, hikooH
   return validateDefaultWorkspacesDir(value, hikooHome);
 }
 
-async function registeredWorkspaceRoots(hikooHome: string): Promise<string[]> {
-  const catalog = await readCatalog(hikooHome, ["workspace"]);
-  if (catalog.errors.some(issue => issue.file === "workspaces")) {
-    throw failedPrecondition("Could not read registered workspace directories.");
-  }
-  return Promise.all(catalog.resources.flatMap(entry => entry.kind === "workspace"
-    ? [canonicalSandboxPath(entry.rootPath).catch(() => resolve(entry.rootPath))] : []));
+async function registeredPaths(hikooHome: string): Promise<string[]> {
+  return (await otherWorkspaceLocations(hikooHome, "")).flatMap(workspaceLocationPaths);
 }
 
 function isMissing(path: string): Promise<boolean> {
@@ -139,7 +134,7 @@ async function claimDirectory(path: string): Promise<boolean> {
 async function findWorkspaceRootPath(baseDir: string, idOrName: string, hikooHome: string, homeDir: string | undefined,
   claim: boolean): Promise<string> {
   const base = await validateDefaultWorkspacesDir(baseDir, hikooHome, homeDir);
-  const registered = await registeredWorkspaceRoots(hikooHome);
+  const registered = await registeredPaths(hikooHome);
   if (registered.some(root => within(root, base))) {
     throw failedPrecondition("The default workspace directory is inside a registered workspace.");
   }
@@ -161,14 +156,20 @@ export function allocateWorkspaceRootPath(baseDir: string, idOrName: string, hik
   return findWorkspaceRootPath(baseDir, idOrName, hikooHome, homeDir, true);
 }
 
-export async function allocatePlannedWorkspaceRootPath(path: string, hikooHome: string, homeDir?: string): Promise<string> {
+export async function validatePlannedWorkspaceRootPath(path: string, hikooHome: string, storageParentDir?: string, homeDir?: string) {
   const changed = () => failedPrecondition("The planned workspace directory changed or is already in use. Submit a new proposal.");
-  const base = await validateDefaultWorkspacesDir(await readDefaultWorkspacesDir(hikooHome, homeDir), hikooHome, homeDir);
+  const base = await validateDefaultWorkspacesDir(storageParentDir ?? await readDefaultWorkspacesDir(hikooHome, homeDir), hikooHome, homeDir);
   if (!isAbsolute(path) || resolve(path) !== path || dirname(path) !== base) throw changed();
-  const registered = await registeredWorkspaceRoots(hikooHome);
-  if (registered.some(root => overlaps(root, path))) throw changed();
+  const registered = await registeredPaths(hikooHome);
+  if (registered.some(root => overlaps(root, path)) || !await isMissing(path)) throw changed();
+  return base;
+}
+
+export async function allocatePlannedWorkspaceRootPath(path: string, hikooHome: string, homeDir?: string, storageParentDir?: string): Promise<string> {
+  const base = await validatePlannedWorkspaceRootPath(path, hikooHome, storageParentDir, homeDir);
   await createParent(base, hikooHome, homeDir);
-  if (!await claimDirectory(path)) throw changed();
+  if (!await claimDirectory(path))
+    throw failedPrecondition("The planned workspace directory changed or is already in use. Submit a new proposal.");
   return path;
 }
 
@@ -187,25 +188,45 @@ export async function findAvailableWorkspaceId(hikooHome: string, name: string):
 
 /** Only call for a directory exclusively created for this request. */
 export async function releaseUnregisteredWorkspaceRoot(hikooHome: string, root: string): Promise<void> {
-  const registered = await registeredWorkspaceRoots(hikooHome).catch(() => undefined);
+  const registered = await registeredPaths(hikooHome).catch(() => undefined);
   if (!registered || registered.some(path => overlaps(path, root))) return;
   await rmdir(workspacePaths(root).hikoo).catch(() => undefined);
   await rmdir(root).catch(() => undefined);
 }
 
-export async function createWorkspaceInDefaultDir(hikooHome: string, input: Omit<Parameters<typeof createWorkspace>[1], "rootPath">):
+export async function createWorkspaceInDefaultDir(hikooHome: string,
+  { storageParentDir, ...input }: Omit<Parameters<typeof createWorkspace>[1], "rootPath"> & { storageParentDir?: string },
+  options: {
+    rootPath?: string;
+    prepare?: (rootPath: string) => Promise<Partial<WorkspaceDocumentInput>>;
+    afterRegister?: (id: string) => Promise<void>;
+  } = {}):
   Promise<{ id: string; rootPath: string }> {
-  const base = await readDefaultWorkspacesDir(hikooHome);
+  const base = storageParentDir ?? await readDefaultWorkspacesDir(hikooHome);
+  const exact = options.rootPath === undefined ? undefined : join(
+    await validateDefaultWorkspacesDir(dirname(options.rootPath), hikooHome), basename(options.rootPath));
   const register = async (id: string) => {
-    const rootPath = await allocateWorkspaceRootPath(base, id, hikooHome);
+    const rootPath = exact === undefined ? await allocateWorkspaceRootPath(base, id, hikooHome)
+      : await allocatePlannedWorkspaceRootPath(exact, hikooHome, undefined, base);
+    const claimed = await lstat(rootPath);
     try {
-      return { ...await createWorkspace(hikooHome, { ...input, id, rootPath }), rootPath };
+      const prepared = await options.prepare?.(rootPath);
+      return { ...await createWorkspace(hikooHome, { ownership: "managed", ...input, ...prepared, id, rootPath }, options.afterRegister), rootPath };
     } catch (error) {
-      await releaseUnregisteredWorkspaceRoot(hikooHome, rootPath);
+      if (options.prepare) {
+        const current = await lstat(rootPath).catch(() => undefined);
+        if (current?.dev === claimed.dev && current.ino === claimed.ino && await realpath(rootPath) === rootPath &&
+            !(await registeredPaths(hikooHome)).some(path => overlaps(path, rootPath))) {
+          await rm(rootPath, { recursive: true });
+        }
+      } else {
+        await releaseUnregisteredWorkspaceRoot(hikooHome, rootPath);
+      }
       throw error;
     }
   };
   if (input.id !== undefined) return register(checkId(input.id));
+  if (options.rootPath !== undefined) return register(await findAvailableWorkspaceId(hikooHome, input.name));
   for (;;) {
     const id = await findAvailableWorkspaceId(hikooHome, input.name);
     try {

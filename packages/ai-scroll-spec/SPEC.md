@@ -77,11 +77,11 @@ Represent the complete digest as lowercase hexadecimal. Empty directories contri
 
 ## Workspace registration
 
-`workspaces/<id>.json` requires `specVersion`, `name`, and absolute `rootPath`; optional `description` and `tags` follow the common resource format. `createWorkspace(home, { id?, name, rootPath, repos })` validates an existing directory, then publishes the registration and the root's `.hikoo/workspace.json`. It rejects existing IDs or an existing workspace file without replacing either. When no ID is provided, the normalized lowercase ASCII name supplies it; names that cannot form a valid ID require an explicit ID. A failed create removes only its newly published registration.
+`workspaces/<id>.json` requires `specVersion`, `name`, and absolute `rootPath`. Optional `description` and `tags` follow the common resource format. `createWorkspace(home, { id?, name, rootPath, repos, ownership? })` validates an existing directory and writes `.hikoo/workspace.json` before publishing the registration. It rejects existing IDs or workspace files. When no ID is provided, the normalized lowercase ASCII name supplies it. Names that cannot form a valid ID require an explicit ID. A failed create removes its own manifest and registration.
 
 ## Workspace directories
 
-`.hikoo/workspace.json` contains `{ specVersion, id, name, repos: [{ id, path, defaultBranch? }] }`. Each repo points to its original absolute location; creating a workspace never moves a repo. Workspace and registration IDs must match. Duplicate repo IDs are invalid.
+`.hikoo/workspace.json` contains `{ specVersion, id, name, repos: [{ id, path, defaultBranch? }], ownership? }`. Repositories use absolute paths to mounted sources or isolated copies. `managed` identifies a root allocated by Hikoo, and `in-place` identifies a registered source directory. Legacy manifests may omit ownership. `clonedPaths` records the location and source of each isolated copy. Workspace and registration IDs must match. Duplicate repo IDs are invalid.
 
 `workspacePaths(root)` returns the root's `.hikoo` files, `messages/events.jsonl`, `messages/cursors.json`, `sessions/`, `harness/`, `runs/`, `tmp/`, `worktrees/` and `docs/`. `memberPaths`, `harnessPath` and `worktreePath` validate IDs before constructing member-specific paths. A member Harness directory is `.hikoo/harness/<memberId>/<targetId>/`; its worktree is `worktrees/<memberId>/<repoId>/`. `browserPath` selects `browsers/<identityId>/<browser>/` under the shared home. Default identities use the ordinary browser. `freezeTools` accepts an optional `runsDir`, otherwise using the shared home's `runs/`.
 

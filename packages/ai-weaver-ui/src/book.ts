@@ -2,14 +2,47 @@ import { escapeHtml } from "./html.js";
 import { FoldingSheet } from "./folding-sheet.js";
 import { motion } from "./theme.js";
 
-const SHEET_DURATION = 750;
-const STAGGER_START = 220;
-const STAGGER_STEP = 60;
-const STAGGER_MIN = 60;
+const SINGLE_SHEET_DURATION = 680;
+const MIN_SHEET_DURATION = 420;
+const SHEET_DURATION_STEP = 18;
+const STAGGER_INITIAL = 150;
+const STAGGER_DECAY = 0.76;
+const STAGGER_FLOOR = 24;
+const MAX_TOTAL_STAGGER = 680;
+export const MAX_PAGE_TURN_SHEETS = 6;
 const EDGE_FADE_WIDTH = 6;
 const PREPARE_WATCHDOG_MS = 900;
-/** Cloning bigger pages into paper sheets (and repainting them every frame) costs more than the turn is worth. */
-const MAX_CLONED_ELEMENTS = 2_500;
+
+export interface PageTurnSheetTiming {
+  start: number;
+  duration: number;
+}
+
+/**
+ * Computes accelerating per-sheet start offsets and durations for an N-sheet turn.
+ * Each subsequent sheet launches faster than the previous one ("越翻越快"), while
+ * keeping total riffle time crisp even when jumping across many bookmarks.
+ */
+export function computePageTurnSchedule(count: number): PageTurnSheetTiming[] {
+  if (count <= 0) return [];
+  if (count === 1) return [{ start: 0, duration: SINGLE_SHEET_DURATION }];
+  const duration = Math.round(Math.max(MIN_SHEET_DURATION, SINGLE_SHEET_DURATION - (count - 1) * SHEET_DURATION_STEP));
+  const gaps: number[] = [];
+  let rawSum = 0;
+  for (let i = 0; i < count - 1; i += 1) {
+    const gap = Math.max(STAGGER_FLOOR, STAGGER_INITIAL * Math.pow(STAGGER_DECAY, i));
+    gaps.push(gap);
+    rawSum += gap;
+  }
+  const scale = rawSum > MAX_TOTAL_STAGGER ? MAX_TOTAL_STAGGER / rawSum : 1;
+  const schedule: PageTurnSheetTiming[] = [{ start: 0, duration }];
+  let cursor = 0;
+  for (const gap of gaps) {
+    cursor += gap * scale;
+    schedule.push({ start: Math.round(cursor), duration });
+  }
+  return schedule;
+}
 
 export interface BookPageDescriptor {
   id: string;
@@ -80,7 +113,7 @@ export interface BookController {
 
 interface ActiveTurn {
   stage: HTMLDivElement;
-  sheets: Array<{ sheet: FoldingSheet; forward: boolean; start: number }>;
+  sheets: Array<{ sheet: FoldingSheet; forward: boolean; start: number; duration: number }>;
   frame: number;
 }
 
@@ -163,48 +196,10 @@ export function createBook(options: CreateBookOptions): BookController {
     notifySettled(targetId);
   }
 
-  function syncScrollOffsets(origin: Element, copy: Element): void {
-    if (origin.scrollTop || origin.scrollLeft) {
-      copy.scrollTop = origin.scrollTop;
-      copy.scrollLeft = origin.scrollLeft;
-    }
-    if (origin.childElementCount === 0 || origin.namespaceURI !== "http://www.w3.org/1999/xhtml") return;
-    let srcChild = origin.firstElementChild;
-    let dstChild = copy.firstElementChild;
-    while (srcChild && dstChild) {
-      if (srcChild.namespaceURI === "http://www.w3.org/1999/xhtml") {
-        if (srcChild.childElementCount > 0 || srcChild.tagName === "TEXTAREA") {
-          syncScrollOffsets(srcChild, dstChild);
-        }
-      }
-      srcChild = srcChild.nextElementSibling;
-      dstChild = dstChild.nextElementSibling;
-    }
-  }
-
-  function copyPage(source: HTMLElement | null, target: HTMLElement): void {
-    if (!source) return;
-    const snapshot = source.cloneNode(true) as HTMLElement;
-    snapshot.removeAttribute("id");
-    for (const el of snapshot.querySelectorAll("[id]")) {
-      el.removeAttribute("id");
-    }
-    snapshot.hidden = false;
-    target.append(snapshot);
-    syncScrollOffsets(source, snapshot);
-  }
-
-  function paintPageFace(
-    target: HTMLElement,
-    source: HTMLElement | null,
-    image?: BookPageFaceImage,
-  ): void {
+  function paintPageFace(target: HTMLElement, image?: BookPageFaceImage): void {
     target.replaceChildren();
     target.classList.toggle("has-page-turn-face-image", Boolean(image?.dataUrl));
-    if (!image?.dataUrl) {
-      copyPage(source, target);
-      return;
-    }
+    if (!image?.dataUrl) return;
     const layer = document.createElement("div");
     layer.className = "page-turn-face-image";
     layer.style.left = `${image.offsetX ?? 0}px`;
@@ -253,6 +248,7 @@ export function createBook(options: CreateBookOptions): BookController {
       const selected = tab.dataset.page === id;
       tab.setAttribute("aria-selected", String(selected));
       tab.tabIndex = selected ? 0 : -1;
+      if (selected) tab.scrollIntoView?.({ block: "nearest" });
     }
     if (!capabilityTabs!.querySelector('[aria-selected="true"]')) {
       const first = capabilityTabs!.firstElementChild;
@@ -293,16 +289,8 @@ export function createBook(options: CreateBookOptions): BookController {
     if (token !== selectionToken) return false;
     pageTurnPlan = plan;
     const images = prepared?.images ?? {};
-    const contentFaces = new Set([plan.ids[0], plan.targetId]);
-    const faceIds = plan.ids.slice(plan.forward ? 0 : 1, plan.forward ? -1 : undefined);
-    const cloned = [...(plan.forward ? [] : [plan.ids[0]]), ...faceIds]
-      .filter((faceId) => contentFaces.has(faceId) && !images[faceId]);
-    const clonedElements = cloned.reduce(
-      (sum, faceId) => sum + (byId(`panel-${faceId}`)?.getElementsByTagName("*").length ?? 0), 0);
-    if (clonedElements > MAX_CLONED_ELEMENTS) {
-      finishPageTurn();
-      return false;
-    }
+    const leavingId = plan.ids[0];
+    const targetId = plan.targetId;
     const stage = document.createElement("div");
     stage.className = "page-turn-stage";
     stage.setAttribute("aria-hidden", "true");
@@ -319,12 +307,17 @@ export function createBook(options: CreateBookOptions): BookController {
       underneath.className = "page-turn-underneath";
       underneath.style.zIndex = "0";
       stage.append(underneath);
-      const sourceId = plan.ids[0];
-      paintPageFace(underneath, byId(`panel-${sourceId}`), images[sourceId]);
+      paintPageFace(underneath, images[leavingId]);
+    } else if (images[targetId]?.dataUrl) {
+      const underneath = document.createElement("div");
+      underneath.className = "page-turn-underneath";
+      underneath.style.zIndex = "0";
+      stage.append(underneath);
+      paintPageFace(underneath, images[targetId]);
     }
     const count = plan.ids.length - 1;
-    const sheets: Array<{ sheet: FoldingSheet; forward: boolean; start: number }> = [];
-    let start = 0;
+    const schedule = computePageTurnSchedule(count);
+    const sheets: Array<{ sheet: FoldingSheet; forward: boolean; start: number; duration: number }> = [];
     for (let index = 0; index < count; index += 1) {
       const fromId = plan.ids[index];
       const toId = plan.ids[index + 1];
@@ -337,12 +330,12 @@ export function createBook(options: CreateBookOptions): BookController {
       sheet.place(geometry.left, geometry.activeWidth, geometry.height);
       sheet.show();
       stage.append(sheet.root);
-      // Sheets riffled past in a multi-page jump stay blank paper; only the pages being left and
-      // reached carry their content.
-      const showsContent = contentFaces.has(faceId);
-      paintPageFace(sheet.restingSlot, showsContent ? byId(`panel-${faceId}`) : null, showsContent ? images[faceId] : undefined);
-      sheets.push({ sheet, forward: plan.forward, start });
-      start += Math.max(STAGGER_MIN, STAGGER_START - STAGGER_STEP * index);
+      // Intermediate sheets stay clean textured paper; only the leaving sheet (forward) or arriving
+      // target sheet (backward, from bitmap cache) paints a bitmap face — never DOM clones.
+      const showsFaceBitmap = plan.forward ? index === 0 : index === count - 1;
+      paintPageFace(sheet.restingSlot, showsFaceBitmap ? images[faceId] : undefined);
+      const timing = schedule[index] ?? { start: 0, duration: SINGLE_SHEET_DURATION };
+      sheets.push({ sheet, forward: plan.forward, start: timing.start, duration: timing.duration });
     }
     const turn: ActiveTurn = { stage, sheets, frame: 0 };
     pageTurn = turn;
@@ -362,7 +355,7 @@ export function createBook(options: CreateBookOptions): BookController {
     if (token !== selectionToken || pageTurn !== turn) return false;
     clearPageTurnWatchdog();
     const started = performance.now();
-    const total = Math.max(...sheets.map((item) => item.start), 0) + SHEET_DURATION;
+    const total = Math.max(...sheets.map((item) => item.start + item.duration), 0);
     pageTurnWatchdog = setTimeout(() => finishPageTurn(), total + 300);
 
     const tick = (now: number): void => {
@@ -371,7 +364,7 @@ export function createBook(options: CreateBookOptions): BookController {
         const elapsed = now - started;
         let done = true;
         for (const item of sheets) {
-          const time = Math.min(1, Math.max(0, (elapsed - item.start) / SHEET_DURATION));
+          const time = Math.min(1, Math.max(0, (elapsed - item.start) / item.duration));
           const eased = time * time * (3 - 2 * time);
           drawPageSheet(item.sheet, geometry, item.forward ? eased : 1 - eased);
           if (time < 1) done = false;
@@ -540,8 +533,9 @@ export function createBook(options: CreateBookOptions): BookController {
 }
 
 /**
- * Pages a turn passes through. A multi-page jump turns at most two sheets (the page being left and
- * one blank sheet) instead of one per page in between; jumps to or from the home page turn one.
+ * Pages a turn passes through. Cross-bookmark jumps turn every page between source and target
+ * up to `MAX_PAGE_TURN_SHEETS` (evenly sampling intermediate pages beyond that guardrail to
+ * keep frame rate smooth); direct jumps to or from the home catalog turn a single sheet.
  */
 export function planPageTurn(
   pageIds: readonly string[],
@@ -551,9 +545,22 @@ export function planPageTurn(
 ): BookPageTurnPlan | null {
   const previousIndex = pageIds.indexOf(previousId);
   const nextIndex = pageIds.indexOf(id);
-  if (previousIndex < 0 || nextIndex < 0) return null;
+  if (previousIndex < 0 || nextIndex < 0 || previousIndex === nextIndex) return null;
   const forward = nextIndex > previousIndex;
-  const multi = Math.abs(nextIndex - previousIndex) > 1 && previousId !== homePageId && id !== homePageId;
-  if (!multi) return { ids: [previousId, id], targetId: id, forward };
-  return { ids: [previousId, pageIds[previousIndex + (forward ? 1 : -1)], id], targetId: id, forward };
+  if (previousId === homePageId || id === homePageId) {
+    return { ids: [previousId, id], targetId: id, forward };
+  }
+  const raw = forward
+    ? pageIds.slice(previousIndex, nextIndex + 1)
+    : pageIds.slice(nextIndex, previousIndex + 1).reverse();
+  if (raw.length - 1 <= MAX_PAGE_TURN_SHEETS) {
+    return { ids: raw, targetId: id, forward };
+  }
+  const sampled: string[] = [raw[0]!];
+  const lastIdx = raw.length - 1;
+  for (let step = 1; step < MAX_PAGE_TURN_SHEETS; step += 1) {
+    sampled.push(raw[Math.round((step * lastIdx) / MAX_PAGE_TURN_SHEETS)]!);
+  }
+  sampled.push(raw[lastIdx]!);
+  return { ids: sampled, targetId: id, forward };
 }

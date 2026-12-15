@@ -799,6 +799,11 @@
         "description": { "type": "string" },
         "archived": { "type": "boolean" },
         "cowPolicy": { "enum": ["auto", "copy"] },
+        "ownership": { "enum": ["managed", "in-place"] },
+        "mountedPaths": {
+          "type": "array",
+          "items": { "type": "string", "pattern": "^(?:/|[A-Za-z]:[/\\\\]|\\\\\\\\)" }
+        },
         "clonedPaths": {
           "type": "array",
           "maxItems": 256,

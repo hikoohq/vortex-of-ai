@@ -111,12 +111,86 @@
   overflow: hidden;
 }
 
-.sp-markdown .md-code-lang {
-  padding: 3px 10px;
+.sp-markdown .md-code-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+  padding: 4px 8px 4px 10px;
   border-bottom: 1px solid var(--sp-line);
+  background: color-mix(in srgb, var(--sp-paper-sunken) 75%, var(--sp-paper-raised));
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.sp-markdown .md-code-lang {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
   color: var(--sp-ink-3);
   font-family: var(--sp-font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
   font-size: var(--sp-text-data-tiny, 0.75rem);
+  line-height: 1.3;
+}
+
+.sp-markdown .md-code-copy {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+  min-height: 24px;
+  padding: 2px 7px;
+  border: 1px solid transparent;
+  border-radius: var(--sp-radius-s, 4px);
+  background: transparent;
+  color: var(--sp-ink-2);
+  font-family: var(--sp-font-body, sans-serif);
+  font-size: var(--sp-text-data-tiny, 0.75rem);
+  line-height: 1.25;
+  white-space: nowrap;
+  cursor: pointer;
+  user-select: none;
+  -webkit-user-select: none;
+  transition:
+    background-color 130ms var(--sp-ease-out-fast, cubic-bezier(0.23, 1, 0.32, 1)),
+    border-color 130ms var(--sp-ease-out-fast, cubic-bezier(0.23, 1, 0.32, 1)),
+    color 130ms var(--sp-ease-out-fast, cubic-bezier(0.23, 1, 0.32, 1)),
+    transform 130ms var(--sp-ease-out-fast, cubic-bezier(0.23, 1, 0.32, 1));
+}
+
+.sp-markdown .md-code-copy-icon {
+  flex-shrink: 0;
+}
+
+.sp-markdown .md-code-copy:focus-visible {
+  outline: 2px solid var(--sp-focus);
+  outline-offset: 1px;
+}
+
+.sp-markdown .md-code-copy:active {
+  transform: scale(0.96);
+}
+
+.sp-markdown .md-code-copy[data-copy-state="copied"] {
+  color: var(--sp-tone-ok);
+}
+
+.sp-markdown .md-code-copy[data-copy-state="failed"] {
+  color: var(--sp-tone-danger, var(--sp-danger));
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .sp-markdown .md-code-copy:hover {
+    border-color: var(--sp-line-strong);
+    background: var(--sp-hover);
+    color: var(--sp-ink);
+  }
+
+  .sp-markdown .md-code-copy[data-copy-state="copied"]:hover {
+    color: var(--sp-tone-ok);
+  }
 }
 
 .sp-markdown .md-pre {
@@ -312,11 +386,27 @@
 }
 
 .spt-root:not([data-spt-mode="history"]):not([data-spt-layout="editorial"]) .spt-message.is-user .spt-bubble .sp-markdown .md-code-block,
-.spt-root:not([data-spt-mode="history"]):not([data-spt-layout="editorial"]) .spt-message.is-user .spt-bubble .sp-markdown .md-code-lang,
+.spt-root:not([data-spt-mode="history"]):not([data-spt-layout="editorial"]) .spt-message.is-user .spt-bubble .sp-markdown .md-code-header,
 .spt-root:not([data-spt-mode="history"]):not([data-spt-layout="editorial"]) .spt-message.is-user .spt-bubble .sp-markdown .md-table th,
 .spt-root:not([data-spt-mode="history"]):not([data-spt-layout="editorial"]) .spt-message.is-user .spt-bubble .sp-markdown .md-table td,
 .spt-root:not([data-spt-mode="history"]):not([data-spt-layout="editorial"]) .spt-message.is-user .spt-bubble .sp-markdown .md-hr {
   border-color: color-mix(in srgb, currentColor 26%, transparent);
+}
+
+.spt-root:not([data-spt-mode="history"]):not([data-spt-layout="editorial"]) .spt-message.is-user .spt-bubble .sp-markdown .md-code-header {
+  background: color-mix(in srgb, currentColor 8%, transparent);
+}
+
+.spt-root:not([data-spt-mode="history"]):not([data-spt-layout="editorial"]) .spt-message.is-user .spt-bubble .sp-markdown .md-code-copy {
+  color: color-mix(in srgb, currentColor 82%, transparent);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .spt-root:not([data-spt-mode="history"]):not([data-spt-layout="editorial"]) .spt-message.is-user .spt-bubble .sp-markdown .md-code-copy:hover {
+    border-color: color-mix(in srgb, currentColor 32%, transparent);
+    background: color-mix(in srgb, currentColor 16%, transparent);
+    color: inherit;
+  }
 }
 
 .spt-root:not([data-spt-mode="history"]):not([data-spt-layout="editorial"]) .spt-message.is-user .spt-bubble .sp-markdown .md-blockquote {
@@ -336,12 +426,22 @@
 
 @media (prefers-reduced-motion: reduce) {
   .sp-markdown .md-doc-link,
-  .sp-markdown .md-link {
+  .sp-markdown .md-link,
+  .sp-markdown .md-code-copy {
     transition: none;
+  }
+
+  .sp-markdown .md-code-copy:active {
+    transform: none;
   }
 }
 
 :root[data-sp-reduced-motion="true"] .sp-markdown .md-doc-link,
-:root[data-sp-reduced-motion="true"] .sp-markdown .md-link {
+:root[data-sp-reduced-motion="true"] .sp-markdown .md-link,
+:root[data-sp-reduced-motion="true"] .sp-markdown .md-code-copy {
   transition: none;
+}
+
+:root[data-sp-reduced-motion="true"] .sp-markdown .md-code-copy:active {
+  transform: none;
 }

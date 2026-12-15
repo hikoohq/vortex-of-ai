@@ -1098,6 +1098,62 @@
   }
 }
 
+.spt-root .spt-action-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: 0;
+  border-radius: var(--sp-radius-s, 4px);
+  background: transparent;
+  color: var(--sp-ink-2);
+  cursor: pointer;
+  transition:
+    background-color 130ms var(--sp-ease-out-fast, cubic-bezier(0.23, 1, 0.32, 1)),
+    color 130ms var(--sp-ease-out-fast, cubic-bezier(0.23, 1, 0.32, 1)),
+    transform 130ms var(--sp-ease-out-fast, cubic-bezier(0.23, 1, 0.32, 1));
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .spt-root .spt-action-btn:hover {
+    background: var(--sp-hover);
+    color: var(--sp-ink);
+  }
+}
+
+.spt-root .spt-action-btn:active {
+  transform: scale(0.95);
+}
+
+.spt-root .spt-action-btn:focus-visible {
+  outline: 2px solid var(--sp-focus);
+  outline-offset: 1px;
+}
+
+.spt-root .spt-action-btn.is-copied {
+  color: var(--sp-tone-ok);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .spt-root .spt-action-btn {
+    transition: none;
+  }
+
+  .spt-root .spt-action-btn:active {
+    transform: none;
+  }
+}
+
+:root[data-sp-reduced-motion="true"] .spt-root .spt-action-btn {
+  transition: none;
+}
+
+:root[data-sp-reduced-motion="true"] .spt-root .spt-action-btn:active {
+  transform: none;
+}
+
 /* Structured multi-quote + per-quote annotation blocks inside a reply message. */
 .spt-root .spt-quote-list {
   display: grid;

@@ -1,4 +1,10 @@
 import {
+  markdownCopyAriaLabel,
+  markdownCopiedLabel,
+  markdownCopyFailedLabel,
+  markdownCopyLabel,
+} from "./markdown-messages.js";
+import {
   appendInline,
   parseFileLink,
   parseRelativeDocLink,
@@ -33,15 +39,125 @@ function parseFenceOpen(line: string): { marker: string; lang: string } | null {
   return { marker, lang };
 }
 
+const SVG_NS = "http://www.w3.org/2000/svg";
+
+function createCodeCopyIcon(kind: "copy" | "check"): SVGSVGElement | null {
+  if (typeof document === "undefined" || typeof document.createElementNS !== "function") return null;
+  const svg = document.createElementNS(SVG_NS, "svg");
+  svg.setAttribute("class", "md-code-copy-icon");
+  svg.setAttribute("viewBox", "0 0 16 16");
+  svg.setAttribute("width", "13");
+  svg.setAttribute("height", "13");
+  svg.setAttribute("fill", "none");
+  svg.setAttribute("stroke", "currentColor");
+  svg.setAttribute("stroke-width", "1.5");
+  svg.setAttribute("stroke-linecap", "round");
+  svg.setAttribute("stroke-linejoin", "round");
+  svg.setAttribute("aria-hidden", "true");
+  if (kind === "check") {
+    const path = document.createElementNS(SVG_NS, "path");
+    path.setAttribute("d", "M3.2 8.4 6.4 11.6 12.8 4.8");
+    svg.appendChild(path);
+  } else {
+    const rect = document.createElementNS(SVG_NS, "rect");
+    rect.setAttribute("x", "5.5");
+    rect.setAttribute("y", "5.5");
+    rect.setAttribute("width", "8");
+    rect.setAttribute("height", "8");
+    rect.setAttribute("rx", "1.5");
+    svg.appendChild(rect);
+    const path = document.createElementNS(SVG_NS, "path");
+    path.setAttribute("d", "M3.5 10.5H3a1 1 0 0 1-1-1v-6a1 1 0 0 1 1-1h6a1 1 0 0 1 1 1v.5");
+    svg.appendChild(path);
+  }
+  return svg;
+}
+
+export function setCodeCopyButtonState(btn: HTMLButtonElement, state: "idle" | "copied" | "failed"): void {
+  const labelText =
+    state === "copied"
+      ? markdownCopiedLabel()
+      : state === "failed"
+        ? markdownCopyFailedLabel()
+        : markdownCopyLabel();
+  const ariaText =
+    state === "copied"
+      ? markdownCopiedLabel()
+      : state === "failed"
+        ? markdownCopyFailedLabel()
+        : markdownCopyAriaLabel();
+  if (state === "idle") {
+    delete btn.dataset.copyState;
+  } else {
+    btn.dataset.copyState = state;
+  }
+  btn.title = ariaText;
+  btn.setAttribute?.("aria-label", ariaText);
+  const labelEl = btn.querySelector<HTMLElement>(".md-code-copy-label");
+  if (labelEl) labelEl.textContent = labelText;
+  const prevIcon = btn.querySelector(".md-code-copy-icon");
+  const nextIcon = createCodeCopyIcon(state === "copied" ? "check" : "copy");
+  if (prevIcon && nextIcon) prevIcon.replaceWith(nextIcon);
+}
+
+export async function copyTextToClipboard(text: string): Promise<boolean> {
+  if (typeof navigator !== "undefined" && navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+    try {
+      await navigator.clipboard.writeText(text);
+      return true;
+    } catch {
+      // Fallback below for restricted / non-secure contexts.
+    }
+  }
+  if (typeof document === "undefined" || !document.body) return false;
+  try {
+    const area = document.createElement("textarea");
+    area.value = text;
+    area.setAttribute("readonly", "");
+    area.style.position = "fixed";
+    area.style.top = "-9999px";
+    area.style.left = "-9999px";
+    area.style.opacity = "0";
+    document.body.appendChild(area);
+    area.select();
+    const ok = typeof document.execCommand === "function" ? document.execCommand("copy") : false;
+    area.remove();
+    return ok;
+  } catch {
+    return false;
+  }
+}
+
 function createCodeBlock(codeText: string, lang = ""): HTMLDivElement {
   const wrap = document.createElement("div");
   wrap.className = "md-code-block";
-  if (lang) {
-    const langEl = document.createElement("div");
-    langEl.className = "md-code-lang";
-    langEl.textContent = lang;
-    wrap.appendChild(langEl);
-  }
+
+  const header = document.createElement("div");
+  header.className = "md-code-header";
+
+  const langEl = document.createElement("span");
+  langEl.className = "md-code-lang";
+  langEl.textContent = lang;
+  if (!lang) langEl.dataset.empty = "true";
+  header.appendChild(langEl);
+
+  const copyBtn = document.createElement("button");
+  copyBtn.type = "button";
+  copyBtn.className = "md-code-copy";
+  copyBtn.dataset.mdCopyCode = "";
+  const copyAria = markdownCopyAriaLabel();
+  copyBtn.title = copyAria;
+  copyBtn.setAttribute?.("aria-label", copyAria);
+  const icon = createCodeCopyIcon("copy");
+  if (icon) copyBtn.appendChild(icon);
+  const label = document.createElement("span");
+  label.className = "md-code-copy-label";
+  label.textContent = markdownCopyLabel();
+  copyBtn.appendChild(label);
+  header.appendChild(copyBtn);
+
+  wrap.appendChild(header);
+
   const pre = document.createElement("pre");
   pre.className = "md-pre";
   const code = document.createElement("code");

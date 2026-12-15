@@ -1,11 +1,11 @@
 import { createHash, randomBytes, randomUUID } from "node:crypto";
-import { link, lstat, mkdir, mkdtemp, readdir, readFile, realpath, rename, rm, stat, writeFile } from "node:fs/promises";
+import { link, lstat, mkdir, mkdtemp, open, readdir, readFile, realpath, rename, rm, rmdir, stat, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { alreadyExists, failedPrecondition, invalidArgument, notFound } from "@hikoo-core/ai-law-contracts";
 import { parseMarkdownFrontmatter, SKILL_FRONTMATTER_MAX_ALIASES } from "./frontmatter.js";
 import { checkId, common, directories, parseJson, versioned, type Document, type Kind, type Resource, type ResolvedTool, type Skill } from "./model.js";
-import { readWorkspaceFile, validateWorkspaceFile, workspacePaths, type WorkspaceRepo } from "./workspace.js";
+import { readWorkspaceFile, validateWorkspaceFile, workspacePaths, type WorkspaceFile } from "./workspace.js";
 import { inspectWorkspacePath } from "./workspace-path.js";
 import { canonicalSandboxPath } from "./workspace-sandbox.js";
 
@@ -196,21 +196,31 @@ export async function readCatalog(home: string, kinds: Kind[] = ["skill", "mcp",
   return result;
 }
 
-export async function otherWorkspaceLocations(home: string, workspaceId: string, includeRepositories = true) {
-  const { resources } = await readCatalog(home, ["workspace"]);
-  const locations: Array<{ workspaceId: string; root: string; repositories: string[] }> = [];
+type WorkspaceLocation = { workspaceId: string; root: string; repositories: string[]; mountedPaths: string[] };
+
+export function workspaceLocationPaths({ root, repositories, mountedPaths }: WorkspaceLocation) {
+  return [root, ...repositories, ...mountedPaths];
+}
+
+export async function otherWorkspaceLocations(home: string, workspaceId: string, includeTargets = true) {
+  const { resources, errors } = await readCatalog(home, ["workspace"]);
+  if (errors.some(issue => issue.file === "workspaces"))
+    throw failedPrecondition("Could not read registered workspace directories.");
+  const locations: WorkspaceLocation[] = [];
   for (const entry of resources) {
     if (entry.kind !== "workspace" || entry.id === workspaceId) continue;
     const root = await canonicalSandboxPath(entry.rootPath).catch(() => entry.rootPath);
-    const repositories: string[] = [];
-    locations.push({ workspaceId: entry.id, root, repositories });
-    if (!includeRepositories) continue;
+    const repositories: string[] = [], mountedPaths: string[] = [];
+    locations.push({ workspaceId: entry.id, root, repositories, mountedPaths });
+    if (!includeTargets) continue;
     // The catalog still protects the registered root when its local manifest is unreadable.
     const doc = await inspectWorkspacePath(root, ".hikoo/workspace.json")
       .then(() => readWorkspaceFile(root)).catch(() => undefined);
     if (doc?.id !== entry.id) continue;
     for (const repo of doc.repos)
       repositories.push(await canonicalSandboxPath(repo.path).catch(() => repo.path));
+    for (const path of doc.mountedPaths ?? [])
+      mountedPaths.push(await canonicalSandboxPath(path).catch(() => path));
   }
   return locations;
 }
@@ -358,20 +368,28 @@ export async function skillTextFiles(skill:Skill) {
 }
 
 async function createJson(file: string, document: Document) {
+  const handle = await open(file, "wx", 0o600).catch((error: NodeJS.ErrnoException) => {
+    if (error.code === "EEXIST") throw alreadyExists("Resource already exists: " + basename(file));
+    throw error;
+  });
   try {
-    await writeFile(file, JSON.stringify(document, null, 2) + "\n", { flag: "wx", mode: 0o600 });
+    try { await handle.writeFile(JSON.stringify(document, null, 2) + "\n"); }
+    finally { await handle.close(); }
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "EEXIST") {
-      throw alreadyExists("Resource already exists: " + basename(file));
-    }
+    await rm(file);
     throw error;
   }
 }
-export async function createWorkspace(home: string, input: { id?: string; name: string; rootPath: string; repos: WorkspaceRepo[] }) {
+
+export type WorkspaceDocumentInput = Pick<WorkspaceFile, "repos" | "ownership" | "clonedPaths" | "mountedPaths" | "sandbox">;
+
+export async function createWorkspace(home: string, input: WorkspaceDocumentInput & { id?: string; name: string; rootPath: string },
+  afterRegister?: (id: string) => Promise<void>) {
   const id = checkId(input.id ?? input.name.normalize("NFKD").toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "").slice(0, 64));
   const registration = { specVersion: "1", name: input.name, rootPath: input.rootPath };
   parseJson("workspace", id, registration);
-  const workspace = validateWorkspaceFile({ specVersion: "1", id, name: input.name, repos: input.repos });
+  const { name, repos, clonedPaths, mountedPaths, sandbox, ownership = "in-place" } = input;
+  const workspace = validateWorkspaceFile({ specVersion: "1", id, name, repos, ownership, clonedPaths, mountedPaths, sandbox });
   let rootStat;
   try { rootStat = await stat(input.rootPath); }
   catch (error) {
@@ -383,11 +401,25 @@ export async function createWorkspace(home: string, input: { id?: string; name: 
   // Cleanup removes <root>/.hikoo, so it must never be the open home or contain it.
   if (inside(join(await realpath(input.rootPath), ".hikoo"), await realpath(home)))
     throw failedPrecondition("rootPath must not be the folder that holds the Hikoo home");
-  await mkdir(paths.hikoo, { recursive: true, mode: 0o700 });
-  if (!(await lstat(paths.hikoo)).isDirectory()) throw failedPrecondition("Expected a workspace directory");
   const file = join(registryDir, id + ".json");
-  await createJson(file, registration);
-  try { await createJson(paths.workspace, workspace); }
-  catch (error) { await rm(file); throw error; }
+  const madeMetadata = await mkdir(paths.hikoo, { mode: 0o700 }).then(() => true, (error: NodeJS.ErrnoException) => {
+    if (error.code === "EEXIST") return false;
+    throw error;
+  });
+  if (!(await lstat(paths.hikoo)).isDirectory()) throw failedPrecondition("Expected a workspace directory");
+  try {
+    await createJson(paths.workspace, workspace);
+    try {
+      await writeResource(home, "workspace", id, registration, { createOnly: true });
+      try { await afterRegister?.(id); }
+      catch (error) { await rm(file); throw error; }
+    } catch (error) {
+      await rm(paths.workspace);
+      throw error;
+    }
+  } catch (error) {
+    if (madeMetadata) await rmdir(paths.hikoo).catch(() => undefined);
+    throw error;
+  }
   return { id };
 }

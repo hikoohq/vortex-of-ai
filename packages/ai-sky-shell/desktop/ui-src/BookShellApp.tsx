@@ -220,6 +220,7 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
   const toolsRef = useRef(tools);
   const prefsRef = useRef<UiPreferences>(preferences);
   const windowFrameRef = useRef<"book" | "borderless">(windowFrame);
+  const snapshotContextRef = useRef({ theme: resolvedTheme, windowFrame, locale });
   const initializedLandingRef = useRef(false);
   const userNavigatedRef = useRef(false);
   const landingInFlightRef = useRef(false);
@@ -297,6 +298,7 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
   toolsRef.current = tools;
   prefsRef.current = preferences;
   windowFrameRef.current = windowFrame;
+  snapshotContextRef.current = { theme: resolvedTheme, windowFrame, locale };
   quickFeedbackOpenRef.current = quickFeedbackOpen;
   useNativeQuickFeedbackRef.current = useNativeQuickFeedback;
 
@@ -617,6 +619,7 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
     syncActive,
     reloadStaleView,
     captureForTurn,
+    invalidateSnapshots,
     pruneStale,
     retryView,
   } = useEmbeddedViews(
@@ -626,7 +629,12 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
     pendingFocusRef,
     `${windowFrame}:${slots ? 1 : 0}`,
     toolsRef,
+    snapshotContextRef,
   );
+
+  useEffect(() => {
+    invalidateSnapshots();
+  }, [resolvedTheme, windowFrame, locale, invalidateSnapshots]);
 
   const capabilities = useMemo<BookCapabilityDescriptor[]>(
     () =>

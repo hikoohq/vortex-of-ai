@@ -3,14 +3,16 @@ import { constants } from "node:fs";
 import { lstat, mkdir, open, readdir, rename, rm, writeFile } from "node:fs/promises";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import {
-  failedPrecondition, invalidArgument, isValidHikooId,
-  type WorkspaceHistorianConfig, type WorkspacePortRange, type WorkspaceServiceProtocol, type WorkspaceServiceSpec,
+  failedPrecondition, invalidArgument, isValidHikooId, MAX_WORKSPACE_CLONED_PATHS,
+  type WorkspaceHistorianConfig, type WorkspaceOwnership, type WorkspacePortRange, type WorkspaceServiceProtocol, type WorkspaceServiceSpec,
 } from "@hikoo-core/ai-law-contracts";
 import { checkId, object, parseSelections, string, versioned, type Document, type Selection } from "./model.js";
 import { shortLine, validateAvatarUri } from "./primitives.js";
 import { workspaceRelativePath } from "./workspace-path.js";
 
 export type { WorkspaceHistorianConfig };
+export { MAX_WORKSPACE_CLONED_PATHS, type WorkspaceCreateTargetInput, type WorkspaceInspectTargetsResult,
+  type WorkspaceOwnership, type WorkspaceTargetMode } from "@hikoo-core/ai-law-contracts";
 export {
   DEFAULT_PORT_RANGE, WORKSPACE_SERVICES_CHANGED_EVENT,
   type WorkspacePortLease, type WorkspacePortLeaseKind, type WorkspacePortRange,
@@ -29,7 +31,6 @@ export interface WorkspaceClonedEntry extends Document {
 export type WorkspaceRepoProvenance =
   | { origin: "cloned"; clonedFrom: string; clonedAt: string }
   | { origin: "mounted" };
-export const MAX_WORKSPACE_CLONED_PATHS = 256;
 const isoTimestamp = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/;
 export type WorkspaceCowPolicy = "auto" | "copy";
 export interface WorkspaceSandboxPolicy extends Document {
@@ -41,7 +42,9 @@ export interface WorkspaceFile extends Document {
   id: string;
   name: string;
   repos: WorkspaceRepo[];
+  ownership?: WorkspaceOwnership;
   clonedPaths?: WorkspaceClonedEntry[];
+  mountedPaths?: string[];
   description?: string;
   archived?: boolean;
   cowPolicy?: WorkspaceCowPolicy;
@@ -299,6 +302,8 @@ export function validateWorkspaceFile(value: unknown): WorkspaceFile {
     return row;
   });
   uniqueIds(repos, "repos");
+  if (doc.ownership !== undefined && doc.ownership !== "managed" && doc.ownership !== "in-place")
+    throw invalidArgument('ownership must be "managed" or "in-place"');
   if (doc.clonedPaths !== undefined) {
     const entries = array(doc.clonedPaths, "clonedPaths");
     if (entries.length > MAX_WORKSPACE_CLONED_PATHS)
@@ -314,6 +319,12 @@ export function validateWorkspaceFile(value: unknown): WorkspaceFile {
       const time = string(row.clonedAt, "clonedAt");
       if (/[\x00-\x1f\x7f-\x9f]/.test(source) || !isoTimestamp.test(time) || !Number.isFinite(Date.parse(time)))
         throw invalidArgument("Invalid workspace clone source or timestamp.");
+    }
+  }
+  if (doc.mountedPaths !== undefined) {
+    for (const value of array(doc.mountedPaths, "mountedPaths")) {
+      if (controlCharacters.test(absolute(value, "mountedPaths item")))
+        throw invalidArgument("mountedPaths cannot contain control characters.");
     }
   }
   if (doc.description !== undefined && typeof doc.description !== "string")

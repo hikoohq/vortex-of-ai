@@ -28,7 +28,7 @@ test("workspace create registers one root and rejects collisions with registered
   assert.equal((await readResource(home, "workspace", "project-alpha")).name, "Project Alpha");
   await assert.rejects(register(), { code: "ALREADY_EXISTS" });
   await assert.rejects(register({ id: "another", name: "Another" }), { code: "ALREADY_EXISTS" });
-  assert.deepEqual(await readWorkspaceFile(workspace), { specVersion: "1", id: "project-alpha", name: "Project Alpha", repos: [] });
+  assert.deepEqual(await readWorkspaceFile(workspace), { specVersion: "1", id: "project-alpha", name: "Project Alpha", repos: [], ownership: "in-place" });
   assert.equal((await readCatalog(home)).resources.some(r => r.kind === "workspace" && r.id === "another"), false);
   const importSkill = () => putSkill(home, "demo", { files: { "SKILL.md": "---\nname: Demo\ndescription: Demo\n---\n" } }, {});
   await importSkill();
@@ -43,6 +43,14 @@ test("workspace create registers one root and rejects collisions with registered
   assert.deepEqual(await readdir(join(adopted, "workspaces")), []);
   await assert.rejects(readFile(join(adopted, "workspace.json")), { code: "ENOENT" });
   assert.equal(await readFile(join(adopted, "keep.txt"), "utf8"), "open data");
+});
+
+test("workspace ownership accepts managed and in-place and preserves older manifests", () => {
+  const legacy = { specVersion: "1", id: "project", name: "Project", repos: [] };
+  assert.equal(validateWorkspaceFile(legacy).ownership, undefined);
+  assert.equal(validateWorkspaceFile({ ...legacy, ownership: "managed" }).ownership, "managed");
+  assert.equal(validateWorkspaceFile({ ...legacy, ownership: "in-place" }).ownership, "in-place");
+  assert.throws(() => validateWorkspaceFile({ ...legacy, ownership: "unknown" }), { code: "INVALID_ARGUMENT" });
 });
 
 test("identity edits preserve unknown fields and reject invalid writes before replacement", async (t) => {

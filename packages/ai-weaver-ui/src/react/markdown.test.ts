@@ -73,8 +73,14 @@ describe("ai-weaver-ui markdown link sanitization and file refs", () => {
         { docLinks: true, appendText: (p, t) => { decorated.push(t); p.appendChild(mk("#text", t) as unknown as Node); } },
       ) as unknown as FakeNode;
       assert.deepEqual(blocks.children.map((n) => n.className), ["md-code-block", "md-p", "md-code-block", "md-p"]);
-      assert.equal(blocks.children[0].children[0].text, "ts");
-      assert.equal(blocks.children[2].children[0].children[0].text, "cat docs/001.md");
+      assert.equal(blocks.children[0].children[0].className, "md-code-header");
+      assert.equal(blocks.children[0].children[0].children[0].text, "ts");
+      assert.equal(blocks.children[0].children[0].children[1].className, "md-code-copy");
+      assert.equal(blocks.children[0].children[0].children[1].dataset.mdCopyCode, "");
+      assert.equal(blocks.children[0].children[1].children[0].text, "const x = 1;");
+      assert.equal(blocks.children[2].children[0].className, "md-code-header");
+      assert.equal(blocks.children[2].children[0].children[1].className, "md-code-copy");
+      assert.equal(blocks.children[2].children[1].children[0].text, "cat docs/001.md");
       assert.equal(decorated.some((t) => t.includes("cat docs/001.md")), false);
     } finally {
       (globalThis as { document?: unknown }).document = prevDoc;

@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import type { Dirent } from "node:fs";
 import { lstat, mkdir, readdir, readFile, readlink, realpath, rename, rm, stat, symlink, writeFile } from "node:fs/promises";
-import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { dirname, isAbsolute, join, posix, resolve, win32 } from "node:path";
 import { DETAIL_CODES, failedPrecondition, invalidArgument } from "@hikoo-core/ai-law-contracts";
 import { hikooEnv } from "./config.js";
 
@@ -140,11 +140,14 @@ export async function writeJsonAtomic(
   }
 }
 
-export function isPathWithin(parentDir: string, targetPath: string): boolean {
-  const parent = resolve(parentDir);
-  const target = resolve(targetPath);
-  const rel = relative(parent, target);
-  return rel === "" || (!rel.startsWith(`..${sep}`) && rel !== ".." && !isAbsolute(rel));
+export function isPathWithin(parentDir: string, targetPath: string, platform = process.platform): boolean {
+  const path = platform === "win32" ? win32 : posix;
+  const key = (value: string) => {
+    const resolved = path.resolve(value);
+    return platform === "darwin" || platform === "win32" ? resolved.normalize("NFC").toLowerCase() : resolved;
+  };
+  const rel = path.relative(key(parentDir), key(targetPath));
+  return rel === "" || (!rel.startsWith(`..${path.sep}`) && rel !== ".." && !path.isAbsolute(rel));
 }
 
 export async function walkFiles(root: string, suffix: string): Promise<string[]> {

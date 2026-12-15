@@ -532,16 +532,20 @@ describe("WorkspaceSelect auto-prefill quick-create flow", () => {
     );
   });
 
-  it("auto-prefills with -2 collision across /var vs /private/var, matches archived reuse, shows honest non-ASCII preview, and omits untouched id/rootPath", async () => {
+  it("supports blank auto-dir preview, archived reuse detection, isolated-copy & Rule A convergence, and honest non-ASCII preview", async () => {
     const prevLocale = i18n.get();
     i18n.set("zh-CN");
     try {
       await withFakeDom(async ({ container }) => {
         const createdInputs: WorkspaceQuickCreateInput[] = [];
+        const pickQueue = [
+          "/var/folders/demo/legacy-manual",
+          "/Volumes/FastSSD/hikoo-custom",
+        ];
         const { bridge, dialogCalls } = makeBridge({
           homeDir: "/var/folders/demo",
           platform: "darwin",
-          onChooseDirectory: () => "/var/folders/demo/legacy-manual",
+          onChooseDirectory: () => pickQueue.shift() ?? null,
         });
 
         const root = createRoot(container as unknown as Element);
@@ -554,9 +558,47 @@ describe("WorkspaceSelect auto-prefill quick-create flow", () => {
                   allWorkspaces={EXISTING}
                   value=""
                   onChange={() => {}}
+                  onInspectTargets={async ({ paths }) => {
+                    if (paths.includes("/var/folders/demo/monorepo") && paths.includes("/var/folders/demo/monorepo/sub")) {
+                      return {
+                        normalizedTargets: [
+                          {
+                            sourcePath: "/private/var/folders/demo/monorepo",
+                            suggestedName: "monorepo",
+                            isGitRepo: true,
+                            relation: "monorepo-parent",
+                          },
+                          {
+                            sourcePath: "/private/var/folders/demo/monorepo/sub",
+                            suggestedName: "monorepo-sub",
+                            isGitRepo: false,
+                            relation: "nested-in-git-parent",
+                            parentSourcePath: "/private/var/folders/demo/monorepo",
+                            conflictNote: "该目录属于已选 Git 仓库。",
+                          },
+                        ],
+                        warnings: [],
+                        errors: [],
+                      };
+                    }
+                    return {
+                      normalizedTargets: paths.map((p) => ({
+                        sourcePath: p.replace(/^\/var\//, "/private/var/"),
+                        suggestedName: p.split("/").pop() || "repo",
+                        isGitRepo: true,
+                        relation: "standalone",
+                      })),
+                      warnings: [],
+                      errors: [],
+                    };
+                  }}
                   onCreateWorkspace={async (input) => {
                     createdInputs.push(input);
-                    return { id: input.id ?? "ws-new", name: input.name, rootPath: input.rootPath ?? "/private/var/folders/demo/hikoo-workspaces/ws-new" };
+                    return {
+                      id: input.id ?? "ws-new",
+                      name: input.name,
+                      rootPath: input.rootPath ?? "/private/var/folders/demo/hikoo-workspaces/ws-new",
+                    };
                   }}
                 />
               </UiBridgeProvider>,
@@ -569,40 +611,37 @@ describe("WorkspaceSelect auto-prefill quick-create flow", () => {
           await act(async () => { clickElement(quickBtn); });
 
           const nameInput = container.findAll((el) => el.id.endsWith("-create-name"))[0]!;
-          const rootInput = container.findAll((el) => el.id.endsWith("-create-root"))[0]!;
-          assert.equal(rootInput.value, "/var/folders/demo/hikoo-workspaces/workspace");
+          const previewCode = () => container.findAll((el) => el.hasAttribute("data-ws-storage-preview"))[0]!;
+          assert.equal(previewCode().textContent, "/var/folders/demo/hikoo-workspaces/workspace");
           assert.equal(container.findAll((el) => el.getAttribute("data-root-mode") === "auto").length, 1);
 
-          // Typing colliding name auto-increments preview to -2 across /var vs /private/var without triggering duplicate block
+          // Typing colliding name auto-increments demoted storage preview to -2 across /var vs /private/var
           await act(async () => { setReactInputValue(nameInput, "Alpha App"); });
-          assert.equal(rootInput.value, "/var/folders/demo/hikoo-workspaces/alpha-app-2");
+          assert.equal(previewCode().textContent, "/var/folders/demo/hikoo-workspaces/alpha-app-2");
           assert.equal(container.findAll((el) => el.className.includes("sp-wsselect-dup")).length, 0);
-          const previewCode = container.findAll((el) => el.className.includes("sp-wsroot-preview-path"))[0]!;
-          assert.equal(previewCode.textContent, "/var/folders/demo/hikoo-workspaces/alpha-app-2");
 
-          // Clicking Choose folder in auto mode passes effectiveDefaultDir and detects archived reuse across /var vs /private/var
-          const chooseBtn = container.findAll((el) => el.tagName === "BUTTON" && el.textContent.includes("选择目录"))[0]!;
+          // Choosing an already-registered archived directory detects reuse across /var vs /private/var
+          const chooseTargetBtn = container.findAll((el) => el.getAttribute("data-action") === "choose-workspace-target")[0]!;
           await act(async () => {
-            clickElement(chooseBtn);
+            clickElement(chooseTargetBtn);
             await flushMicrotasks();
           });
-          assert.equal(dialogCalls[0]?.defaultPath, "/var/folders/demo/hikoo-workspaces");
-          assert.equal(rootInput.value, "/var/folders/demo/legacy-manual");
+          assert.equal(dialogCalls.length, 1);
           assert.equal(
             container.findAll((el) => el.className.split(/\s+/).includes("sp-wsselect-dup")).length,
             1,
           );
 
-          // Clearing manual input does NOT snap back mid-typing; blurring empty restores auto mode
-          await act(async () => { setReactInputValue(rootInput, ""); });
-          assert.equal(rootInput.value, "");
-          assert.equal(container.findAll((el) => el.hasAttribute("data-root-mode")).length, 0);
+          // Remove the target -> back to blank workspace mode
+          const removeBtn = container.findAll((el) => el.className.includes("sp-wstargets-remove"))[0]!;
+          await act(async () => {
+            clickElement(removeBtn);
+            await flushMicrotasks();
+          });
+          assert.equal(container.findAll((el) => el.className.split(/\s+/).includes("sp-wsselect-dup")).length, 0);
+          assert.equal(previewCode().textContent, "/var/folders/demo/hikoo-workspaces/alpha-app-2");
 
-          await act(async () => { blurElement(rootInput); });
-          assert.equal(container.findAll((el) => el.getAttribute("data-root-mode") === "auto").length, 1);
-          assert.equal(rootInput.value, "/var/folders/demo/hikoo-workspaces/alpha-app-2");
-
-          // Submitting ASCII auto-mode draft without manually editing ID omits both id and rootPath (#10)
+          // Submitting blank ASCII draft without editing ID omits id, rootPath, and targets
           const submitBtn1 = container.findAll((el) => el.tagName === "BUTTON" && el.textContent.includes("创建并选中"))[0]!;
           await act(async () => {
             clickElement(submitBtn1);
@@ -612,18 +651,43 @@ describe("WorkspaceSelect auto-prefill quick-create flow", () => {
           assert.equal(createdInputs[0]?.name, "Alpha App");
           assert.equal(Object.hasOwn(createdInputs[0]!, "id"), false);
           assert.equal(Object.hasOwn(createdInputs[0]!, "rootPath"), false);
+          assert.equal(Object.hasOwn(createdInputs[0]!, "targets"), false);
 
-          // Re-open quick create and test pure Chinese name: empty input + honest ws-<自动生成> placeholder & preview (UX-1/#11)
+          // Re-open quick create: test Rule A nested overlap blocking + 1-click convergence + isolated-copy + storage override
           const quickBtn2 = container.findAll((el) => el.className.includes("sp-wsselect-quick-btn"))[0]!;
           await act(async () => { clickElement(quickBtn2); });
-          const nameInput2 = container.findAll((el) => el.id.endsWith("-create-name"))[0]!;
-          const rootInput2 = container.findAll((el) => el.id.endsWith("-create-root"))[0]!;
-          await act(async () => { setReactInputValue(nameInput2, "中文工作区"); });
-          assert.equal(rootInput2.value, "");
-          assert.equal(rootInput2.placeholder, "/var/folders/demo/hikoo-workspaces/ws-<自动生成>");
-          assert.equal(container.findAll((el) => el.getAttribute("data-root-mode") === "auto-dynamic").length, 1);
-          const dynamicPreview = container.findAll((el) => el.className.includes("sp-wsroot-preview-path"))[0]!;
-          assert.equal(dynamicPreview.textContent, "/var/folders/demo/hikoo-workspaces/ws-<自动生成>");
+          const targetInput = container.findAll((el) => el.id.endsWith("-create-targets"))[0]!;
+          const addTargetBtn = container.findAll((el) => el.getAttribute("data-action") === "add-workspace-target")[0]!;
+
+          await act(async () => { setReactInputValue(targetInput, "/var/folders/demo/monorepo"); });
+          await act(async () => {
+            clickElement(addTargetBtn);
+            await flushMicrotasks();
+          });
+          await act(async () => { setReactInputValue(targetInput, "/var/folders/demo/monorepo/sub"); });
+          await act(async () => {
+            clickElement(addTargetBtn);
+            await flushMicrotasks();
+          });
+
+          // Submit button must be disabled while Rule A overlap is unresolved
+          const submitBtnOverlap = container.findAll((el) => el.tagName === "BUTTON" && el.textContent.includes("创建并选中"))[0]!;
+          assert.equal(submitBtnOverlap.disabled, true);
+
+          // Converge via "仅保留父仓库（推荐）"
+          const keepParentBtn = container.findAll((el) => el.getAttribute("data-action") === "converge-keep-parent")[0]!;
+          await act(async () => {
+            clickElement(keepParentBtn);
+            await flushMicrotasks();
+          });
+
+          // Override one-off storage location via "单独切换位置…"
+          const changeStorageBtn = container.findAll((el) => el.getAttribute("data-action") === "change-workspace-storage")[0]!;
+          await act(async () => {
+            clickElement(changeStorageBtn);
+            await flushMicrotasks();
+          });
+          assert.equal(container.findAll((el) => el.getAttribute("data-root-mode") === "custom").length, 1);
 
           const submitBtn2 = container.findAll((el) => el.tagName === "BUTTON" && el.textContent.includes("创建并选中"))[0]!;
           assert.equal(submitBtn2.disabled, false);
@@ -632,9 +696,29 @@ describe("WorkspaceSelect auto-prefill quick-create flow", () => {
             await flushMicrotasks();
           });
           assert.equal(createdInputs.length, 2);
-          assert.equal(createdInputs[1]?.name, "中文工作区");
-          assert.equal(Object.hasOwn(createdInputs[1]!, "id"), false);
-          assert.equal(Object.hasOwn(createdInputs[1]!, "rootPath"), false);
+          assert.equal(createdInputs[1]?.name, "monorepo");
+          assert.equal(createdInputs[1]?.targetMode, "isolated-copy");
+          assert.deepEqual(createdInputs[1]?.targets, [{ sourcePath: "/var/folders/demo/monorepo" }]);
+          assert.equal(createdInputs[1]?.storageParentDir, "/Volumes/FastSSD/hikoo-custom");
+
+          // Re-open quick create: test pure Chinese name shows honest ws-<自动生成> storage preview
+          const quickBtn3 = container.findAll((el) => el.className.includes("sp-wsselect-quick-btn"))[0]!;
+          await act(async () => { clickElement(quickBtn3); });
+          const nameInput3 = container.findAll((el) => el.id.endsWith("-create-name"))[0]!;
+          await act(async () => { setReactInputValue(nameInput3, "中文工作区"); });
+          assert.equal(container.findAll((el) => el.getAttribute("data-root-mode") === "auto-dynamic").length, 1);
+          assert.equal(previewCode().textContent, "/var/folders/demo/hikoo-workspaces/ws-<自动生成>");
+
+          const submitBtn3 = container.findAll((el) => el.tagName === "BUTTON" && el.textContent.includes("创建并选中"))[0]!;
+          assert.equal(submitBtn3.disabled, false);
+          await act(async () => {
+            clickElement(submitBtn3);
+            await flushMicrotasks();
+          });
+          assert.equal(createdInputs.length, 3);
+          assert.equal(createdInputs[2]?.name, "中文工作区");
+          assert.equal(Object.hasOwn(createdInputs[2]!, "id"), false);
+          assert.equal(Object.hasOwn(createdInputs[2]!, "rootPath"), false);
         } finally {
           await act(async () => { root.unmount(); });
         }

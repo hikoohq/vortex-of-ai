@@ -4,6 +4,15 @@ import type { HistorianDistillProgress, PluginHostBridge } from "@hikoo-core/ai-
 import { formatContextEntries, formatHarnessMessagesForHandoff } from "./context-format.js";
 import { distillWithHistorian, HistorianJobRunner } from "./historian.js";
 import { parseProxyImport } from "./proxy-import.js";
+import { isPathWithin } from "./storage.js";
+
+test("path containment follows macOS and Windows case and Unicode conventions without matching sibling paths", () => {
+  assert.equal(isPathWithin("/Projects/Café", "/projects/CAFE\u0301/repo", "darwin"), true);
+  assert.equal(isPathWithin("/Projects/Café", "/Projects/Cafe\u0301/repo", "linux"), false);
+  assert.equal(isPathWithin("/Projects/Café", "/projects/café-other/repo", "darwin"), false);
+  assert.equal(isPathWithin("C:\\Projects\\Café", "c:/projects/CAFE\u0301/repo", "win32"), true);
+  assert.equal(isPathWithin("C:\\Projects\\Café", "D:\\Projects\\Café\\repo", "win32"), false);
+});
 
 test("proxy import separates credentials and identifies unsupported Clash entries", () => {
   const { nodes, skippedUnsupported } = parseProxyImport([

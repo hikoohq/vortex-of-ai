@@ -2264,16 +2264,9 @@ body {
 }
 
 /* Evaluation Coming Soon folio page (100% --sp-* tokens, 0 hex, 0 transition:all, day/night + 390px safe). */
-/* Keep all 16 right-edge bookmarks visible without vertical clipping at 1280x800 while preserving breathing room on taller displays. */
+/* Keep comfortable bookmark height from shell.css with smooth vertical scrolling on shorter viewports. */
 .capability-tabs {
-  gap: clamp(2px, 0.35vh, 4px);
-  padding: clamp(0.35rem, 1.4vh, 1.1rem) 0 0.3rem;
-}
-
-.capability-tabs button {
-  min-height: clamp(2.05rem, 4.1vh, 2.95rem);
-  gap: 0.08rem;
-  padding: 0.12rem 0.4rem 0.14rem 0.22rem;
+  scroll-padding-block: 6px;
 }
 
 .hikoo-evaluation-cs-page {

@@ -1,13 +1,26 @@
 import { useEffect, useId, useMemo, useRef, useState, type KeyboardEvent, type MutableRefObject } from "react";
-import { isValidHikooId, workspaceRootPathKey } from "@hikoo-core/ai-law-contracts";
+import {
+  isValidHikooId,
+  workspaceRootPathKey,
+  type WorkspaceCreateTargetInput,
+  type WorkspaceInspectTargetsResult,
+  type WorkspaceTargetMode,
+} from "@hikoo-core/ai-law-contracts";
 import { tr } from "../i18n.js";
+import { wct } from "../workspace-create-messages.js";
 import { useUiBridge, useUiLocale } from "./bridge.js";
 import { Button } from "./controls.js";
 import { dialogStack, ESCAPE_PRIORITY_POPOVER, moveDialogFocusFromAnchor } from "./dialog-stack.js";
 import { TokenListInput } from "./dual-tag-fields.js";
 import { formatVortexError } from "./errors.js";
 import { PopoverPortal, useAnchoredPopover } from "./popover.js";
-import { WorkspaceRootDirField } from "./workspace-root-dir-field.js";
+import {
+  buildWorkspaceCreateTargetsPayload,
+  getTargetsBlockingError,
+  resolveEffectiveTargetPreview,
+  WorkspaceTargetsEditor,
+  type WorkspaceTargetsInspectionState,
+} from "./workspace-targets-editor.js";
 
 export interface WorkspaceOption {
   id: string;
@@ -36,6 +49,9 @@ export interface WorkspaceQuickCreateInput {
   rootPath?: string;
   id?: string;
   tags?: string[];
+  targets?: WorkspaceCreateTargetInput[];
+  targetMode?: WorkspaceTargetMode;
+  storageParentDir?: string;
 }
 
 export interface WorkspaceQuickCreateResult {
@@ -126,13 +142,25 @@ export function normalizeWorkspacePath(rawPath: string): string {
   return normalized.replace(/\/+$/, "");
 }
 
-/** Canonicalizes a path for duplicate-directory matching (including macOS /private/{var,tmp,etc} aliases). */
+function inferFallbackPlatform(): string | undefined {
+  if (typeof navigator !== "undefined" && typeof navigator.platform === "string") {
+    if (/mac/i.test(navigator.platform)) return "darwin";
+    if (/win/i.test(navigator.platform)) return "win32";
+  }
+  if (typeof process !== "undefined" && typeof process.platform === "string") {
+    return process.platform;
+  }
+  return undefined;
+}
+
+/** Canonicalizes a path for duplicate-directory matching (including macOS/Windows NFC + casefold and /private/{var,tmp,etc} aliases). */
 export function workspacePathMatchKey(rawPath: string, platform?: string): string {
   const normalized = normalizeWorkspacePath(rawPath);
   if (!normalized) return "";
-  if (platform) return workspaceRootPathKey(normalized, platform);
+  const effectivePlatform = platform ?? inferFallbackPlatform();
+  if (effectivePlatform) return workspaceRootPathKey(normalized, effectivePlatform);
   if (/^(?:[A-Za-z]:\/|\/\/)/.test(normalized)) return normalized.normalize("NFC").toLowerCase();
-  return normalized.replace(/^\/private(\/(?:var|tmp|etc)(?:\/|$))/, "$1");
+  return normalized.normalize("NFC").replace(/^\/private(\/(?:var|tmp|etc)(?:\/|$))/, "$1");
 }
 
 /** Finds an existing registered workspace matching `rootPath` (normalized with macOS symlink alias folding). */
@@ -365,6 +393,11 @@ export interface WorkspaceSelectProps {
   openCreateSeq?: number;
   /** Optional inline workspace quick-create handler. */
   onCreateWorkspace?: (input: WorkspaceQuickCreateInput) => Promise<WorkspaceQuickCreateResult>;
+  /** Optional target directory inspector override for inline quick-create. */
+  onInspectTargets?: (input: {
+    paths: string[];
+    mode: WorkspaceTargetMode;
+  }) => Promise<WorkspaceInspectTargetsResult>;
   /** Optional handler to unarchive an already-registered archived workspace detected by path. */
   onUnarchiveWorkspace?: (workspaceId: string) => Promise<void>;
   /** Full workspace catalog (including filtered-out items such as already-grouped workspaces) for path collision detection. */
@@ -454,6 +487,7 @@ export function WorkspaceSelect({
   initialCreateRootPath,
   openCreateSeq = 0,
   onCreateWorkspace,
+  onInspectTargets,
   onUnarchiveWorkspace,
   allWorkspaces,
   duplicateUnavailableHint,
@@ -470,10 +504,16 @@ export function WorkspaceSelect({
   const [active, setActive] = useState(0);
   const [storedRecent, setStoredRecent] = useState<string[]>(() => readRecentWorkspaceIds());
 
-  // Inline quick-create state
+  // Inline quick-create state (inverted target-first flow)
   const [createOpen, setCreateOpen] = useState(false);
-  const [rootAutoMode, setRootAutoMode] = useState(true);
-  const [draftRootPath, setDraftRootPath] = useState("");
+  const [draftTargetPaths, setDraftTargetPaths] = useState<string[]>([]);
+  const [draftTargetMode, setDraftTargetMode] = useState<WorkspaceTargetMode>("isolated-copy");
+  const [draftStorageParentDir, setDraftStorageParentDir] = useState("");
+  const [targetInspection, setTargetInspection] = useState<WorkspaceTargetsInspectionState>({
+    loading: false,
+    result: null,
+    error: null,
+  });
   const [draftName, setDraftName] = useState("");
   const [draftId, setDraftId] = useState("");
   const [draftTags, setDraftTags] = useState<string[]>([]);
@@ -592,8 +632,10 @@ export function WorkspaceSelect({
     const seedPath = (prefillPath ?? initialCreateRootPath ?? "").trim();
     const derivedName = seedPath ? deriveWorkspaceNameFromPath(seedPath) : "";
     const derivedId = derivedName ? deriveWorkspaceIdFromName(derivedName, existingIds) : "";
-    setRootAutoMode(!seedPath);
-    setDraftRootPath(seedPath);
+    setDraftTargetPaths(seedPath ? [seedPath] : []);
+    setDraftTargetMode("isolated-copy");
+    setDraftStorageParentDir("");
+    setTargetInspection({ loading: false, result: null, error: null });
     setDraftName(derivedName);
     setDraftId(derivedId);
     setDraftTags([]);
@@ -628,23 +670,18 @@ export function WorkspaceSelect({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [options.length, value, allowEmpty, disabled, Boolean(onCreateWorkspace), createOpen]);
 
-  const handleRootPathChange = (nextPath: string) => {
-    setRootAutoMode(false);
-    setDraftRootPath(nextPath);
+  const handleTargetPathsChange = (nextPaths: string[]) => {
+    setDraftTargetPaths(nextPaths);
     setCreateError("");
-    const derivedName = deriveWorkspaceNameFromPath(nextPath);
-    if (!nameEdited && derivedName) {
-      setDraftName(derivedName);
-      if (!idEdited) {
-        setDraftId(deriveWorkspaceIdFromName(derivedName, existingIds));
-      }
-    }
   };
 
-  const handleUseDefaultDir = () => {
-    setRootAutoMode(true);
-    setDraftRootPath("");
-    setCreateError("");
+  const handleSuggestedTargetName = (suggestedName: string) => {
+    if (!nameEdited && suggestedName) {
+      setDraftName(suggestedName);
+      if (!idEdited) {
+        setDraftId(deriveWorkspaceIdFromName(suggestedName, existingIds));
+      }
+    }
   };
 
   const handleDraftNameChange = (nextName: string) => {
@@ -664,10 +701,10 @@ export function WorkspaceSelect({
 
   const matchedExisting = useMemo(
     () =>
-      !rootAutoMode && createOpen && draftRootPath.trim()
-        ? findWorkspaceByRootPath(catalogForDedup, draftRootPath, bridge?.platform)
+      createOpen && draftTargetPaths.length === 1 && draftTargetPaths[0].trim()
+        ? findWorkspaceByRootPath(catalogForDedup, draftTargetPaths[0], bridge?.platform)
         : undefined,
-    [rootAutoMode, createOpen, draftRootPath, catalogForDedup, bridge?.platform],
+    [createOpen, draftTargetPaths, catalogForDedup, bridge?.platform],
   );
   const matchedSelectable = matchedExisting ? selectableIds.has(matchedExisting.id) : false;
   const matchedUnavailableNote =
@@ -729,6 +766,11 @@ export function WorkspaceSelect({
       setCreateError(msg);
       return msg;
     }
+    const targetBlockingErr = getTargetsBlockingError(targetInspection, draftTargetPaths.length);
+    if (targetBlockingErr) {
+      setCreateError(targetBlockingErr);
+      return targetBlockingErr;
+    }
     const cleanName = draftName.trim();
     const cleanId = draftId.trim();
     if (!cleanName) {
@@ -751,17 +793,24 @@ export function WorkspaceSelect({
   const handleSubmitQuickCreate = async (): Promise<string | null> => {
     if (!onCreateWorkspace || createBusy) return null;
     if (validatePendingCreate()) return null;
-    const explicitRoot = rootAutoMode ? "" : draftRootPath.trim();
+    const targets = buildWorkspaceCreateTargetsPayload(draftTargetPaths);
+    const { isDirectSingleInPlace } = resolveEffectiveTargetPreview(
+      draftTargetPaths,
+      targetInspection.result,
+      draftTargetMode,
+    );
+    const effectiveStorageParentDir = !isDirectSingleInPlace ? draftStorageParentDir.trim() : "";
     const cleanName = draftName.trim();
     const cleanId = draftId.trim();
-    const explicitId = (idEdited || !rootAutoMode) ? cleanId : "";
+    const explicitId = idEdited ? cleanId : "";
     setCreateBusy(true);
     setCreateError("");
     try {
       const created = await onCreateWorkspace({
         name: cleanName,
-        ...(explicitRoot ? { rootPath: explicitRoot } : {}),
         ...(explicitId ? { id: explicitId } : {}),
+        ...(targets.length ? { targets, targetMode: draftTargetMode } : {}),
+        ...(effectiveStorageParentDir ? { storageParentDir: effectiveStorageParentDir } : {}),
         ...(draftTags.length ? { tags: draftTags } : {}),
       });
       if (!recentIdsProp) setStoredRecent(recordRecentWorkspace(created.id));
@@ -1246,10 +1295,31 @@ export function WorkspaceSelect({
             <span className="sp-wsselect-create-title">
               {tr("shared.workspace.createTitle", "新建工作区")}
             </span>
-            <span className="sp-wsselect-create-sub">
-              {tr("shared.workspace.createSub", "填写名称后自动预填默认目录，也可随时改选本地文件夹")}
-            </span>
+            <span className="sp-wsselect-create-sub">{wct("quickCreate.sub")}</span>
           </div>
+
+          <WorkspaceTargetsEditor
+            id={`${baseId}-create-targets`}
+            paths={draftTargetPaths}
+            onPathsChange={handleTargetPathsChange}
+            targetMode={draftTargetMode}
+            onTargetModeChange={(mode) => {
+              setDraftTargetMode(mode);
+              setCreateError("");
+            }}
+            storageParentDir={draftStorageParentDir}
+            onStorageParentDirChange={(nextDir) => {
+              setDraftStorageParentDir(nextDir);
+              setCreateError("");
+            }}
+            nameOrIdSeed={idEdited ? draftId : draftName}
+            existingRootPaths={existingRootPaths}
+            onInspectTargets={onInspectTargets}
+            onInspectionChange={setTargetInspection}
+            onSuggestedName={handleSuggestedTargetName}
+            compact
+            disabled={createBusy}
+          />
 
           {!matchedExisting && (
             <div className="sp-wsselect-create-grid">
@@ -1286,21 +1356,6 @@ export function WorkspaceSelect({
               </div>
             </div>
           )}
-
-          <WorkspaceRootDirField
-            id={`${baseId}-create-root`}
-            label={tr("shared.workspace.rootLabel", "本地目录")}
-            labelClassName="sp-wsselect-create-label"
-            autoMode={rootAutoMode}
-            manualPath={draftRootPath}
-            nameOrIdSeed={idEdited ? draftId : draftName}
-            existingPaths={existingRootPaths}
-            title={tr("shared.workspace.rootTitle", "选择或新建工作区目录")}
-            chooseLabel={tr("shared.workspace.chooseDir", "选择目录…")}
-            disabled={createBusy}
-            onManualChange={handleRootPathChange}
-            onUseDefault={handleUseDefaultDir}
-          />
 
           {matchedExisting ? (
             <div className={`sp-wsselect-dup${matchedSelectable ? "" : " is-blocked"}`} role="status">
@@ -1368,7 +1423,10 @@ export function WorkspaceSelect({
                 size="small"
                 variant="primary"
                 busy={createBusy}
-                disabled={!draftName.trim()}
+                disabled={
+                  !draftName.trim() ||
+                  Boolean(getTargetsBlockingError(targetInspection, draftTargetPaths.length))
+                }
                 onClick={() => void handleSubmitQuickCreate()}
               >
                 {tr("shared.workspace.createAndSelect", "创建并选中")}

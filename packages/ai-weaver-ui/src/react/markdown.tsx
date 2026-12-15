@@ -1,10 +1,12 @@
-import { memo, useLayoutEffect, useRef, type MouseEvent } from "react";
+import { memo, useEffect, useLayoutEffect, useRef, type MouseEvent } from "react";
 import {
+  copyTextToClipboard,
   renderMarkdownToFragment,
+  setCodeCopyButtonState,
   type FileLinkTarget,
   type RenderMarkdownOptions,
 } from "../markdown.js";
-import { useUiBridge } from "./bridge.js";
+import { useUiBridge, useUiLocale } from "./bridge.js";
 
 export interface MarkdownContentProps {
   text: string;
@@ -20,6 +22,24 @@ function isHttpLink(href: string): boolean {
   return /^https?:/i.test(href);
 }
 
+function isSameMarkdownBlock(existing: Node, next: Node): boolean {
+  if (existing.isEqualNode(next)) return true;
+  if (
+    existing instanceof HTMLElement &&
+    next instanceof HTMLElement &&
+    existing.classList.contains("md-code-block") &&
+    next.classList.contains("md-code-block") &&
+    existing.querySelector("button[data-md-copy-code][data-copy-state]")
+  ) {
+    const prevLang = existing.querySelector(".md-code-lang")?.textContent ?? "";
+    const nextLang = next.querySelector(".md-code-lang")?.textContent ?? "";
+    const prevCode = existing.querySelector("pre > code")?.textContent ?? "";
+    const nextCode = next.querySelector("pre > code")?.textContent ?? "";
+    return prevLang === nextLang && prevCode === nextCode;
+  }
+  return false;
+}
+
 export const MarkdownContent = memo(function MarkdownContent({
   text,
   variant = "chat",
@@ -30,7 +50,9 @@ export const MarkdownContent = memo(function MarkdownContent({
   appendText,
 }: MarkdownContentProps) {
   const bridge = useUiBridge();
+  const locale = useUiLocale();
   const hostRef = useRef<HTMLDivElement | null>(null);
+  const copyTimersRef = useRef<Map<HTMLButtonElement, number>>(new Map());
   const onDocLinkRef = useRef(onDocLink);
   onDocLinkRef.current = onDocLink;
   const onFileLinkRef = useRef(onFileLink);
@@ -42,8 +64,15 @@ export const MarkdownContent = memo(function MarkdownContent({
   openExternalRef.current = openExternal;
   const hasDocLink = Boolean(onDocLink);
   const hasFileLink = Boolean(onFileLink);
-  const hasExternalLink = Boolean(onExternalLink);
   const canOpenExternal = Boolean(openExternal);
+
+  useEffect(() => {
+    const timers = copyTimersRef.current;
+    return () => {
+      for (const timer of timers.values()) window.clearTimeout(timer);
+      timers.clear();
+    };
+  }, []);
 
   useLayoutEffect(() => {
     const el = hostRef.current;
@@ -65,7 +94,7 @@ export const MarkdownContent = memo(function MarkdownContent({
     while (
       prefix < existing.length &&
       prefix < nextNodes.length &&
-      existing[prefix].isEqualNode(nextNodes[prefix])
+      isSameMarkdownBlock(existing[prefix], nextNodes[prefix])
     ) {
       prefix += 1;
     }
@@ -92,11 +121,30 @@ export const MarkdownContent = memo(function MarkdownContent({
         }
       }
     }
-  }, [text, hasDocLink, hasFileLink, appendText]);
+  }, [text, locale, hasDocLink, hasFileLink, appendText]);
 
   const handleClick = (event: MouseEvent<HTMLDivElement>) => {
     const targetEl = event.target as Element | null;
     if (!targetEl) return;
+
+    const copyBtn = targetEl.closest<HTMLButtonElement>("button[data-md-copy-code]");
+    if (copyBtn) {
+      event.preventDefault();
+      event.stopPropagation();
+      const codeText = copyBtn.closest(".md-code-block")?.querySelector("pre > code")?.textContent ?? "";
+      void copyTextToClipboard(codeText).then((ok) => {
+        if (!copyBtn.isConnected) return;
+        setCodeCopyButtonState(copyBtn, ok ? "copied" : "failed");
+        const prev = copyTimersRef.current.get(copyBtn);
+        if (prev !== undefined) window.clearTimeout(prev);
+        const timer = window.setTimeout(() => {
+          copyTimersRef.current.delete(copyBtn);
+          if (copyBtn.isConnected) setCodeCopyButtonState(copyBtn, "idle");
+        }, 1500);
+        copyTimersRef.current.set(copyBtn, timer);
+      });
+      return;
+    }
 
     const actionBtn = targetEl.closest<HTMLButtonElement>(
       "button[data-doc-link], button[data-file-path]",
@@ -156,11 +204,7 @@ export const MarkdownContent = memo(function MarkdownContent({
     <div
       ref={hostRef}
       className={`sp-markdown sp-markdown--${variant}${className ? ` ${className}` : ""}`}
-      onClick={
-        hasDocLink || hasFileLink || hasExternalLink || canOpenExternal
-          ? handleClick
-          : undefined
-      }
+      onClick={handleClick}
       onAuxClick={canOpenExternal ? handleAuxClick : undefined}
     />
   );

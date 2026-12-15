@@ -24,6 +24,7 @@ export * from "./chat-attachments.js";
 export * from "./identity-select.js";
 export * from "./workspace-root-dir-field.js";
 export * from "./workspace-select.js";
+export * from "./workspace-targets-editor.js";
 export * from "./dual-tag-fields.js";
 export * from "./market-dialogs.js";
 export * from "./host-mcp-banner.js";
