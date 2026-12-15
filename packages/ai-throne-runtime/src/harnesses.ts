@@ -3,7 +3,8 @@ import { access, lstat, realpath, stat } from "node:fs/promises";
 import { extname, isAbsolute, join, resolve } from "node:path";
 import { DETAIL_CODES, alreadyExists, failedPrecondition, invalidArgument, isVortexError, notFound, type UnifiedQuotaSnapshot } from "@hikoo-core/ai-law-contracts";
 import type { ChaseRuntime } from "@hikoo-core/ai-chase-runtime";
-import { checkId, directories, readCatalog, readHarnessNativeLinks, readResource, removeResource, writeResource, type Catalog, type Harness } from "@hikoo-core/ai-scroll-spec";
+import { checkId, directories, parseHarnessDefault, readCatalog, readHarnessNativeLinks, readResource, removeResource, writeResource,
+  type Catalog, type Harness } from "@hikoo-core/ai-scroll-spec";
 import { nonEmptyStringSchema, parseWithSchema, readJsonFile, SerialQueue, hikooIdSchema, z } from "@hikoo-core/ai-tide-core";
 import { legacyHarnessConfirmationKey, type SecretVault } from "./vault.js";
 import { HarnessNative } from "./harness-native.js";
@@ -17,6 +18,8 @@ const saveSchema = z.object({
   targetId: hikooIdSchema,
   entryPath: nonEmptyStringSchema,
   label: z.string().optional(),
+  defaultModel: z.string().nullable().optional(),
+  defaultReasoningEffort: z.string().nullable().optional(),
   create: z.boolean().optional(),
   confirm: z.boolean().optional(),
   expectedResolvedEntry: nonEmptyStringSchema.optional(),
@@ -124,7 +127,7 @@ export class Harnesses {
     private readonly bind: (harness: HarnessRegistration) => Promise<HarnessBinding>,
     private readonly chase: Pick<ChaseRuntime, "listAdapters" | "adapters">,
     private readonly adaptersReady?: () => Promise<unknown>,
-    changed: (event: { kind: string; id?: string }) => void = () => {},
+    private readonly changed: (event: { kind: string; id?: string }) => void = () => {},
     private readonly getQuota?: (harnessId: string) => Promise<UnifiedQuotaSnapshot | null>,
     private readonly clearQuota?: (harnessId: string) => Promise<void> | void,
   ) { this.native = new HarnessNative(home, vault, target => chase.adapters.get(target), changed); }
@@ -133,9 +136,10 @@ export class Harnesses {
 
   private async describe(harness: Harness, identities: IdentityReference[], ledger?: Awaited<ReturnType<HarnessNative["ledger"]>>,
     allowAutoRenew = true) {
-    const { id, name, label, targetId, entryPath } = harness;
+    const { id, name, label, targetId, entryPath, defaultModel, defaultReasoningEffort } = harness;
     const nativeSummary = this.native.summary(ledger ?? await this.native.ledger(), id);
     const entry = { id, name: label ?? name, ...(label ? { label } : {}), targetId, entryPath, usedBy: references(identities, id),
+      ...(defaultModel !== undefined && { defaultModel }), ...(defaultReasoningEffort !== undefined && { defaultReasoningEffort }),
       quota: await this.getQuota?.(id) ?? null,
       nativeExtensions: harness.nativeExtensions !== false, shareNativeAssets: harness.shareNativeAssets !== false,
       isolatedProfile: this.chase.adapters.get(targetId)?.capabilities.isolatedProfile === true, ...(nativeSummary && { nativeSummary }) };
@@ -197,13 +201,21 @@ export class Harnesses {
 
   save(raw: Record<string, unknown>) {
     const input = parseWithSchema(saveSchema, raw, "harnesses.save");
+    const { defaultModel, defaultReasoningEffort } = input;
+    const hasDefaultsPatch = defaultModel !== undefined || defaultReasoningEffort !== undefined;
+    const defaultsPatch = {
+      ...(defaultModel !== undefined && { defaultModel: parseHarnessDefault(defaultModel ?? undefined, "defaultModel", { allowBlank: true }) }),
+      ...(defaultReasoningEffort !== undefined && {
+        defaultReasoningEffort: parseHarnessDefault(defaultReasoningEffort ?? undefined, "defaultReasoningEffort", { allowBlank: true }),
+      }),
+    };
     return this.writes.run(async () => {
       const catalog = await readCatalog(this.home, ["harness", "identity"]);
       const identities = await readIdentityReferences(this.home, catalog);
       const { targetId } = input;
       const entryPath = input.expectedResolvedEntry === undefined ? input.entryPath.trim() : input.entryPath;
       await validateEntryPath(entryPath);
-      const label = input.label?.trim() || undefined;
+      let label = input.label?.trim() || undefined;
       if (label && (/[\x00-\x1f\x7f]/.test(label) || label.length > 60))
         throw invalidArgument("显示名称须为单行且不超过 60 字符。");
       if (input.confirm) await this.adaptersReady?.();
@@ -214,9 +226,12 @@ export class Harnesses {
       if (!existing && exists && input.create === true) throw alreadyExists(`Harness ID「${id}」已存在。`);
       if (!exists && input.create === false) throw notFound(`找不到 Harness「${id}」。`);
       const previous = existing ?? catalog.resources.find((r): r is Harness => r.kind === "harness" && r.id === id);
+      if (hasDefaultsPatch && input.label === undefined) label = previous?.label;
       const nativeExtensions = input.nativeExtensions ?? previous?.nativeExtensions ?? true;
       const shareNativeAssets = input.shareNativeAssets ?? previous?.shareNativeAssets ?? true;
       const registration = { id, targetId, entryPath };
+      const defaultsOnly = hasDefaultsPatch && previous && previous.targetId === targetId && previous.entryPath === entryPath &&
+        previous.label === label && previous.nativeExtensions === nativeExtensions && previous.shareNativeAssets === shareNativeAssets;
       const bound = await this.bindForSave(existing ?? registration, input);
       // An interrupted removal can leave an approval without a registration.
       if (!exists) {
@@ -224,17 +239,20 @@ export class Harnesses {
         const legacyDigest = hasLegacy ? bound?.digest ?? (await this.bind(registration).catch(() => undefined))?.digest : undefined;
         if (legacyDigest || this.vault.confirmedHarness(id)) await this.vault.forgetHarness(id, legacyDigest);
       }
-      if (!existing) {
+      if (defaultsOnly || (existing && hasDefaultsPatch)) {
+        await writeResource(this.home, "harness", id, defaultsPatch);
+      } else if (!existing) {
         await writeResource(this.home, "harness", id,
-          { specVersion: "1", ...registration, label, nativeExtensions, shareNativeAssets }, { createOnly: !exists });
+          { specVersion: "1", ...registration, label, nativeExtensions, shareNativeAssets, ...defaultsPatch }, { createOnly: !exists });
         if (previous && (previous.targetId !== targetId || previous.entryPath !== entryPath ||
             (previous.nativeExtensions !== false) !== nativeExtensions)) await this.clearQuota?.(id);
       }
+      if (hasDefaultsPatch) this.changed({ kind: "harness", id });
       if (bound) await this.vault.confirmHarness(id, bound.digest, bound.target);
-      if (existing) return this.describe(existing, identities, undefined, false);
+      if (existing && !hasDefaultsPatch) return this.describe(existing, identities, undefined, false);
       const harness = await this.read(id);
       if (!input.confirm) await this.adaptersReady?.();
-      await this.native.sync(harness, previous?.shareNativeAssets === false && shareNativeAssets);
+      if (!existing && !defaultsOnly) await this.native.sync(harness, previous?.shareNativeAssets === false && shareNativeAssets);
       return this.describe(harness, identities, undefined, false);
     });
   }

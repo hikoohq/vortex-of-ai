@@ -1,7 +1,7 @@
 import * as assert from "node:assert/strict";
 import { test } from "node:test";
 import {
-  collectGroupModels, collectProviderModels, gatewayDestinationDigest, getGatewayIngressProtocols, getProviderNativeProtocols,
+  collectGroupModels, collectProviderModels, effectiveGatewayAuth, gatewayDestinationDigest, getGatewayIngressProtocols, getProviderNativeProtocols,
   isGatewayGroup, isProviderGateway, projectProviderEndpoint, resolveProviderModelEndpoint, validateGateway,
 } from "./gateway.js";
 import { configDigest } from "./primitives.js";
@@ -44,6 +44,21 @@ test("provider endpoints keep legacy confirmation and resolve models across enab
   assert.throws(() => changed({ headers: { "X-API-Key": "fixture" } }), { code: "INVALID_ARGUMENT" });
   assert.throws(() => changed({ apiKey: "fixture" }), { code: "INVALID_ARGUMENT" });
   assert.throws(() => changed({ upstreamUrl: "https://user:fixture@provider.example/v1" }), { code: "INVALID_ARGUMENT" });
+});
+
+test("implicit bearer auth stays on OpenAI endpoints and explicit headers keep their prefix", () => {
+  const document = { specVersion: "1", protocol: "openai-chat", upstreamUrl: "https://provider.example/chat",
+    endpoints: { "anthropic-messages": { upstreamUrl: "https://provider.example/messages" } } };
+  const gateway = validateGateway("provider", { ...document, authPrefix: "Bearer " });
+  assert.ok(isProviderGateway(gateway));
+  assert.deepEqual(effectiveGatewayAuth(gateway), { authMode: "api-key", authHeader: "Authorization", authPrefix: "Bearer " });
+  const anthropic = projectProviderEndpoint(gateway, "anthropic-messages");
+  assert.deepEqual(effectiveGatewayAuth(anthropic), { authMode: "api-key", authHeader: "x-api-key", authPrefix: "" });
+  assert.deepEqual(effectiveGatewayAuth({ ...anthropic, authHeader: "X-Custom-Key", authPrefix: "Token " }),
+    { authMode: "api-key", authHeader: "X-Custom-Key", authPrefix: "Token " });
+  assert.deepEqual(effectiveGatewayAuth({ ...anthropic, authHeader: "x-api-key" }),
+    { authMode: "api-key", authHeader: "x-api-key", authPrefix: "Bearer " });
+  assert.equal(gatewayDestinationDigest(gateway), gatewayDestinationDigest(validateGateway("provider", document)));
 });
 
 test("model context lengths survive gateway validation and keep protocol-specific values", () => {

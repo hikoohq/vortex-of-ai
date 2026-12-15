@@ -32,6 +32,7 @@ import { HarnessInstallGuideCard } from "../harness-install-guide.js";
 import type { HarnessAdapterSummary, HarnessEntry } from "../harness-manager.js";
 import { Field, Select } from "../inputs.js";
 import { DetailBar, PropList } from "../layout.js";
+import { ModelEffortCascader, cmodelTr } from "../cascading-model-select.js";
 import { useModelAndEffortData } from "../model-effort-fields.js";
 import {
   createQuotaOverlayTracker,
@@ -182,6 +183,8 @@ export function HarnessBaseDetail({
   const [formTargetId, setFormTargetId] = useState(harness.targetId);
   const [formLabel, setFormLabel] = useState(harness.label ?? "");
   const [formEntryPath, setFormEntryPath] = useState(harness.entryPath);
+  const [formDefaultModel, setFormDefaultModel] = useState(harness.defaultModel ?? "");
+  const [formDefaultEffort, setFormDefaultEffort] = useState(harness.defaultReasoningEffort ?? "");
   const [saving, setSaving] = useState(false);
   const [saveError, setSaveError] = useState<string | null>(null);
 
@@ -193,6 +196,9 @@ export function HarnessBaseDetail({
   onDirtyChangeRef.current = onDirtyChange;
 
   const adapter = adapters.find((a) => a.targetId === harness.targetId);
+  const draftTargetId = formTargetId.trim();
+  const draftTargetChanged = draftTargetId !== harness.targetId;
+  const draftAdapter = adapters.find((a) => a.targetId === draftTargetId);
   const adapterName = resolveAccountEngineName(harness.targetId, adapter?.displayName);
   const supportsAccounts = Boolean(adapter?.capabilities?.identityLogin);
   const supportsTui = supportsTuiLaunch(adapter?.capabilities);
@@ -209,18 +215,29 @@ export function HarnessBaseDetail({
     externalKeyConfig === "workbuddy-models-json" || externalKeyConfig === "codebuddy-models-json";
   const modelEffort = useModelAndEffortData({
     supplyMode: "native",
-    harnessId: harness.available && status.key === "granted" ? harness.id : undefined,
-    capabilities: adapter?.capabilities,
+    harnessId: !draftTargetChanged && harness.available && status.key === "granted" ? harness.id : undefined,
+    capabilities: draftAdapter?.capabilities,
   });
   const coreSpecs = useMemo(() => {
     void locale;
     return resolveBaseCoreSpecs({
       engineName: adapterName,
-      candidates: modelEffort.candidates,
-      discovered: modelEffort.discovered,
+      candidates: draftTargetChanged ? [] : modelEffort.candidates,
+      discovered: draftTargetChanged ? null : modelEffort.discovered,
       capabilities: adapter?.capabilities,
+      defaultModel: harness.defaultModel,
+      defaultReasoningEffort: harness.defaultReasoningEffort,
     });
-  }, [adapter?.capabilities, adapterName, locale, modelEffort.candidates, modelEffort.discovered]);
+  }, [
+    adapter?.capabilities,
+    adapterName,
+    draftTargetChanged,
+    harness.defaultModel,
+    harness.defaultReasoningEffort,
+    locale,
+    modelEffort.candidates,
+    modelEffort.discovered,
+  ]);
   const nativeQuotaRefreshing =
     busyKey === `quota:harness:${harness.id}` || busyKey === `quota:${harness.id}`;
   const nativeQuotaNode = useMemo(() => {
@@ -298,15 +315,19 @@ export function HarnessBaseDetail({
     setFormTargetId(harness.targetId);
     setFormLabel(harness.label ?? "");
     setFormEntryPath(harness.entryPath);
+    setFormDefaultModel(harness.defaultModel ?? "");
+    setFormDefaultEffort(harness.defaultReasoningEffort ?? "");
     setSaveError(null);
-  }, [harness.id, harness.targetId, harness.label, harness.entryPath]);
+  }, [harness.id, harness.targetId, harness.label, harness.entryPath, harness.defaultModel, harness.defaultReasoningEffort]);
 
   const targetOrPathChanged =
     formTargetId.trim() !== harness.targetId ||
     formEntryPath !== harness.entryPath;
   const isDirty =
     targetOrPathChanged ||
-    formLabel.trim() !== (harness.label ?? "").trim();
+    formLabel.trim() !== (harness.label ?? "").trim() ||
+    formDefaultModel.trim() !== (harness.defaultModel ?? "").trim() ||
+    formDefaultEffort.trim() !== (harness.defaultReasoningEffort ?? "").trim();
 
   useEffect(() => {
     onDirtyChangeRef.current(isDirty);
@@ -357,6 +378,8 @@ export function HarnessBaseDetail({
         targetId: formTargetId.trim(),
         entryPath: targetOrPathChanged ? formEntryPath.trim() : harness.entryPath,
         label: formLabel.trim(),
+        defaultModel: formDefaultModel.trim(),
+        defaultReasoningEffort: formDefaultEffort.trim(),
         create: false,
         confirm: targetOrPathChanged,
         shareNativeAssets: shareEnabled,
@@ -612,6 +635,8 @@ export function HarnessBaseDetail({
                       setFormTargetId(harness.targetId);
                       setFormLabel(harness.label ?? "");
                       setFormEntryPath(harness.entryPath);
+                      setFormDefaultModel(harness.defaultModel ?? "");
+                      setFormDefaultEffort(harness.defaultReasoningEffort ?? "");
                       setSaveError(null);
                     }}
                   >
@@ -720,6 +745,26 @@ export function HarnessBaseDetail({
                     )}
                   </div>
                 </Field>
+                <ModelEffortCascader
+                  idPrefix={`${idPrefix}-base-defaults`}
+                  modelLabel={cmodelTr("shared.cmodel.baseDefaultModelLabel", "基类默认模型（可选）")}
+                  effortLabel={cmodelTr("shared.cmodel.baseDefaultEffortLabel", "基类默认思考程度（可选）")}
+                  modelValue={formDefaultModel}
+                  onModelChange={setFormDefaultModel}
+                  modelPlaceholder={cmodelTr("shared.cmodel.baseNativeDefault", "留空跟随引擎原生默认")}
+                  modelHint={cmodelTr(
+                    "shared.cmodel.baseDefaultHint",
+                    "留空完全跟随引擎原生默认；显式设定后启动时强制传参，避免被外部配置劫持，未覆写的派生子身份（非网关）将自动继承。",
+                  )}
+                  effortValue={formDefaultEffort}
+                  onEffortChange={setFormDefaultEffort}
+                  effortInheritLabel={cmodelTr("shared.cmodel.baseNativeDefault", "留空跟随引擎原生默认")}
+                  candidates={modelEffort.candidates}
+                  discovered={draftTargetChanged ? null : modelEffort.discovered}
+                  capabilities={draftAdapter?.capabilities}
+                  loading={modelEffort.loading}
+                  disabled={saving}
+                />
               </div>
             </ConfigSectionCard>
           </form>
@@ -748,7 +793,7 @@ export function HarnessBaseDetail({
                         <span className="sp-idw-truncate" title={child.name}>
                           <strong>{child.name}</strong>
                         </span>
-                        <span className="sp-mono sp-meta sp-idw-truncate">{id}</span>
+                        <span className="sp-mono sp-meta sp-idw-truncate" title={id}>{id}</span>
                       </button>
                     </li>
                   );

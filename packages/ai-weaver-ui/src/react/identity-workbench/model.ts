@@ -23,6 +23,7 @@ import {
   type WorkbenchOpenTuiInput,
 } from "@hikoo-core/ai-law-contracts";
 import { tr } from "../../i18n.js";
+import { resolveDerivedInheritedBaseDefaults } from "../cascading-model-model.js";
 import { extractMarketCategories } from "../asset-origin.js";
 import { formatVortexError, type VortexErrorOverrides } from "../errors.js";
 import type { HarnessAdapterSummary, HarnessEntry } from "../harness-manager.js";
@@ -1492,6 +1493,8 @@ export function resolveDerivedCoreSpecs(input: {
   candidates: readonly ModelCandidateItem[];
   discovered?: HarnessesListModelsResult | null;
   capabilities?: ModelEffortCapabilities | null;
+  harnessDefaultModel?: string;
+  harnessDefaultEffort?: string;
 }): readonly IdentityCoreSpecItem[] {
   const {
     draft,
@@ -1504,6 +1507,8 @@ export function resolveDerivedCoreSpecs(input: {
     candidates,
     discovered,
     capabilities,
+    harnessDefaultModel,
+    harnessDefaultEffort,
   } = input;
 
   // 1. Provider
@@ -1581,9 +1586,15 @@ export function resolveDerivedCoreSpecs(input: {
     draft.supplyMode === "gateway"
       ? resolvePreferredGatewayDefaultModel(gateway, capabilities?.supportedModelProtocols)
       : undefined;
+  const { inheritedBaseModel, inheritedBaseEffort } = resolveDerivedInheritedBaseDefaults({
+    supplyMode: draft.supplyMode,
+    harnessDefaultModel,
+    harnessDefaultEffort,
+  });
   const uniqueDiscoveredModel =
     draft.supplyMode !== "gateway" && candidates.length === 1 ? candidates[0]?.id.trim() : undefined;
-  const effectiveModel = explicitModel || gatewayDefaultModel || uniqueDiscoveredModel || undefined;
+  const effectiveModel =
+    explicitModel || gatewayDefaultModel || inheritedBaseModel || uniqueDiscoveredModel || undefined;
   const inheritedTag = tr("shared.identity.specs.inheritedTag", "继承");
 
   const modelSpec: IdentityCoreSpecItem = explicitModel
@@ -1633,12 +1644,21 @@ export function resolveDerivedCoreSpecs(input: {
             value: explicitEffort,
             mono: true,
           }
-        : {
-            key: "effort",
-            label: tr("shared.identity.specs.effort", "思考程度"),
-            value: tr("shared.identity.specs.engineDefault", "引擎默认"),
-            muted: true,
-          };
+        : inheritedBaseEffort &&
+            (effortState.mode === "freeform" || effortState.supported.includes(inheritedBaseEffort))
+          ? {
+              key: "effort",
+              label: tr("shared.identity.specs.effort", "思考程度"),
+              value: inheritedBaseEffort,
+              badge: inheritedTag,
+              mono: true,
+            }
+          : {
+              key: "effort",
+              label: tr("shared.identity.specs.effort", "思考程度"),
+              value: tr("shared.identity.specs.engineDefault", "引擎默认"),
+              muted: true,
+            };
 
   // 4. Context window (explicit override > gateway/discovered > static table)
   const parsedContext = parseContextWindowTokensInput(draft.contextWindowTokens ?? "");
@@ -1661,8 +1681,10 @@ export function resolveBaseCoreSpecs(input: {
   candidates?: readonly ModelCandidateItem[];
   discovered?: HarnessesListModelsResult | null;
   capabilities?: ModelEffortCapabilities | null;
+  defaultModel?: string;
+  defaultReasoningEffort?: string;
 }): readonly IdentityCoreSpecItem[] {
-  const { engineName, candidates = [], discovered, capabilities } = input;
+  const { engineName, candidates = [], discovered, capabilities, defaultModel, defaultReasoningEffort } = input;
 
   const providerSpec: IdentityCoreSpecItem = {
     key: "provider",
@@ -1670,12 +1692,14 @@ export function resolveBaseCoreSpecs(input: {
     value: tr("shared.identity.specs.providerNative", "引擎原生 · {name}", { name: engineName }),
   };
 
+  const explicitDefaultModel = defaultModel?.trim() || undefined;
   const uniqueModel = candidates.length === 1 ? candidates[0]?.id.trim() : undefined;
-  const modelSpec: IdentityCoreSpecItem = uniqueModel
+  const effectiveModel = explicitDefaultModel || uniqueModel;
+  const modelSpec: IdentityCoreSpecItem = effectiveModel
     ? {
         key: "model",
         label: tr("shared.identity.specs.model", "模型"),
-        value: uniqueModel,
+        value: effectiveModel,
         mono: true,
       }
     : {
@@ -1685,12 +1709,13 @@ export function resolveBaseCoreSpecs(input: {
         muted: true,
       };
 
+  const explicitDefaultEffort = defaultReasoningEffort?.trim() || "";
   const effortState = resolveReasoningEffortOptions({
-    model: uniqueModel ?? "",
+    model: effectiveModel ?? "",
     candidates,
     discovered,
     capabilities,
-    currentValue: "",
+    currentValue: explicitDefaultEffort,
   });
   const effortSpec: IdentityCoreSpecItem =
     effortState.mode === "unsupported"
@@ -1700,15 +1725,22 @@ export function resolveBaseCoreSpecs(input: {
           value: tr("shared.identity.specs.unsupported", "不支持"),
           muted: true,
         }
-      : {
-          key: "effort",
-          label: tr("shared.identity.specs.effort", "思考程度"),
-          value: tr("shared.identity.specs.engineDefault", "引擎默认"),
-          muted: true,
-        };
+      : explicitDefaultEffort
+        ? {
+            key: "effort",
+            label: tr("shared.identity.specs.effort", "思考程度"),
+            value: explicitDefaultEffort,
+            mono: true,
+          }
+        : {
+            key: "effort",
+            label: tr("shared.identity.specs.effort", "思考程度"),
+            value: tr("shared.identity.specs.engineDefault", "引擎默认"),
+            muted: true,
+          };
 
   const contextSpec = resolveEffectiveContextSpec({
-    effectiveModel: uniqueModel,
+    effectiveModel,
     supplyMode: "native",
     candidates,
     discovered,

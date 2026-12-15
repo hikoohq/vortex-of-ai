@@ -291,6 +291,14 @@
         "label": {
           "type": "string",
           "pattern": "\\S"
+        },
+        "defaultModel": {
+          "type": "string",
+          "pattern": "^(?=.*\\S)[^\\p{Cc}\\p{Cf}\\p{Zl}\\p{Zp}]+$"
+        },
+        "defaultReasoningEffort": {
+          "type": "string",
+          "pattern": "^(?=.*\\S)[^\\p{Cc}\\p{Cf}\\p{Zl}\\p{Zp}]+$"
         }
       }
     },

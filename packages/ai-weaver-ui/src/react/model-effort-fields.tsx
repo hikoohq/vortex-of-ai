@@ -3,6 +3,7 @@ import { formatContextWindowTokens, type HarnessesListModelsResult } from "@hiko
 import { tr } from "../i18n.js";
 import { useUiBridge, useUiLocale } from "./bridge.js";
 import { Field, Select } from "./inputs.js";
+import { CascadingModelSelect, toCascadingModelOptions } from "./cascading-model-select.js";
 import { PaperCombobox, type PaperComboboxOption } from "./paper-combobox.js";
 import {
   CONTEXT_WINDOW_PRESETS,
@@ -11,7 +12,6 @@ import {
   resolveModelCandidates,
   resolveReasoningEffortOptions,
   shouldProbeHarnessModels,
-  toModelComboboxOptions,
   type GatewayModelSource,
   type InheritedContextWindowSource,
   type ModelCandidateItem,
@@ -178,12 +178,14 @@ export interface ModelOverrideFieldProps {
   label?: string;
   value: string;
   onChange: (value: string) => void;
+  onCommit?: (value: string) => void;
   candidates: readonly ModelCandidateItem[];
   defaultModelHint?: string;
   placeholder?: string;
   loading?: boolean;
   disabled?: boolean;
   readOnly?: boolean;
+  clearable?: boolean;
   modelOverride?: boolean;
 }
 
@@ -193,17 +195,19 @@ export function ModelOverrideField({
   label,
   value,
   onChange,
+  onCommit,
   candidates,
   defaultModelHint,
   placeholder,
   loading = false,
   disabled = false,
   readOnly = false,
+  clearable = true,
   modelOverride,
 }: ModelOverrideFieldProps) {
   const unsupported = modelOverride === false;
-  const comboboxOptions = useMemo(
-    () => (unsupported ? [] : toModelComboboxOptions(candidates, defaultModelHint)),
+  const cascadingOptions = useMemo(
+    () => (unsupported ? [] : toCascadingModelOptions(candidates, defaultModelHint)),
     [unsupported, candidates, defaultModelHint],
   );
   const resolvedPlaceholder = unsupported
@@ -211,24 +215,26 @@ export function ModelOverrideField({
     : placeholder || defaultModelHint || tr("shared.identity.inheritPlaceholder", "留空继承基类默认");
   const hint = unsupported
     ? tr("shared.identity.modelUnsupported", "当前适配器不支持模型覆写")
-    : loading && comboboxOptions.length === 0
+    : loading && cascadingOptions.length === 0
       ? tr("shared.identity.modelProbing", "正在探测模型候选…")
       : undefined;
 
   return (
     <Field label={label ?? tr("shared.identity.fieldModel", "模型覆写（可选）")} htmlFor={id} hint={hint}>
-      <PaperCombobox
+      <CascadingModelSelect
         id={id}
         name={name}
         value={value}
-        options={comboboxOptions}
+        options={cascadingOptions}
         onChange={onChange}
+        onCommit={onCommit}
         placeholder={resolvedPlaceholder}
         ariaLabel={label ?? tr("shared.identity.fieldModel", "模型覆写（可选）")}
         disabled={disabled || unsupported}
         readOnly={readOnly}
+        clearable={clearable && !unsupported}
+        loading={loading}
         mono
-        showAllOnFocus
       />
     </Field>
   );
@@ -244,6 +250,7 @@ export interface ReasoningEffortFieldProps {
   candidates: readonly ModelCandidateItem[];
   discovered?: HarnessesListModelsResult | null;
   capabilities?: ModelEffortCapabilities | null;
+  inheritLabel?: string;
   disabled?: boolean;
   readOnly?: boolean;
 }
@@ -258,6 +265,7 @@ export function ReasoningEffortField({
   candidates,
   discovered,
   capabilities,
+  inheritLabel,
   disabled = false,
   readOnly = false,
 }: ReasoningEffortFieldProps) {
@@ -274,7 +282,14 @@ export function ReasoningEffortField({
   );
 
   const fieldLabel = label ?? tr("shared.identity.fieldEffort", "思考强度覆写（可选）");
-  const inheritPlaceholder = tr("shared.identity.effortInherit", "留空继承默认");
+  const inheritPlaceholder = inheritLabel ?? tr("shared.identity.effortInherit", "留空继承默认");
+  const effortOptions = useMemo(
+    () =>
+      inheritLabel
+        ? resolved.options.map((opt) => (opt.value === "" ? { ...opt, label: inheritLabel } : opt))
+        : resolved.options,
+    [resolved.options, inheritLabel],
+  );
 
   if (resolved.mode === "freeform") {
     return (
@@ -311,7 +326,7 @@ export function ReasoningEffortField({
       <Select
         id={id}
         ariaLabel={fieldLabel}
-        options={resolved.options}
+        options={effortOptions}
         value={value}
         placeholder={resolved.mode === "unsupported" && !value.trim() ? unsupportedText : inheritPlaceholder}
         disabled={isDisabled}

@@ -651,7 +651,7 @@ export class SessionPlanner {
   private async finish(input: Input, destination: SessionDestination, egress: HarnessEgress, harnessDir: string,
     { options, tools, identity, gateway }: Pick<ReturnType<typeof resolveIdentity>, "options" | "tools" | "identity" | "gateway">,
     frozen: Awaited<ReturnType<typeof freezeTools>>, recordId: string, release: () => Promise<void>,
-    route: SessionRoute, { quotaBuckets, contextWindowOverride }: HarnessCapabilities, modelEndpoint?: HarnessModelEndpoint,
+    route: SessionRoute, { quotaBuckets, contextWindowOverride, reasoningEfforts }: HarnessCapabilities, modelEndpoint?: HarnessModelEndpoint,
     onInvalidated?: SessionPlan["onInvalidated"], accountId?: string, accountFingerprint?: string): Promise<SessionPlan> {
     const mcpServers = await this.services.servers(frozen, destination);
     const env = egress.environment.env;
@@ -668,8 +668,8 @@ export class SessionPlanner {
     }
     const warnings: NonNullable<SessionPlan["warnings"]> = egress.warning ? [egress.warning] : [];
     const { quotaBucket: savedBucket, ...saved } = (input.record?.["x-vortex"] ?? {}) as Record<string, unknown>;
-    const { permissionMode, contextWindowTokens, ...modelOptions } = options;
-    const effectiveModel = options.model ?? modelEndpoint?.defaultModelId;
+    const { permissionMode, contextWindowTokens, model, reasoningEffort, ...otherOptions } = options;
+    const effectiveModel = model ?? modelEndpoint?.defaultModelId;
     const endpointModel = modelEndpoint?.models?.find(({ id }) => id === effectiveModel);
     const explicitOverride = contextWindowOverride === true ? contextWindowTokens : undefined;
     const configuredContextWindowTokens = explicitOverride ?? endpointModel?.contextLength;
@@ -765,7 +765,8 @@ export class SessionPlanner {
       ...(quotaScope && { quotaScope }),
       ...(configuredContextWindowTokens !== undefined && { configuredContextWindowTokens }),
       options: {
-        ...modelOptions,
+        ...otherOptions,
+        ...(reasoningEffort && (route.mode !== "gateway" || reasoningEfforts?.includes(reasoningEffort)) && { reasoningEffort }),
         ...(contextWindowOverride === true && configuredContextWindowTokens !== undefined && { contextWindowTokens: configuredContextWindowTokens }),
         ...(!input.omitTools && !input.assessmentWorkspace && permissionMode && { permissionMode }),
         ...(input.omitTools ? { omitTools: true } : {}),

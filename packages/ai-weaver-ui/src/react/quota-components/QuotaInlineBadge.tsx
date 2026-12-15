@@ -24,6 +24,7 @@ import { useSurfaceScopeActive } from "../surface-scope.js";
 import { useQuotaExpiryWakeup, useQuotaLocalClock } from "./hooks.js";
 import {
   earliestDisplayResetMs,
+  effectiveRateLimitCooldownUntil,
   formatQuotaDisplayStateLabel,
   formatUnsupportedReasonCopy,
   hasRenderableQuotaMetrics,
@@ -221,7 +222,7 @@ export function QuotaInlineBadge({
         Boolean(
           item.snapshot &&
             (item.snapshot.resetsAt ||
-              item.snapshot.cooldownUntil ||
+              effectiveRateLimitCooldownUntil(item.snapshot) ||
               item.snapshot.windows?.some((w) => Boolean(w.resetsAt))),
         ),
       )
@@ -229,7 +230,7 @@ export function QuotaInlineBadge({
         snapshot &&
           snapshot.state !== "unsupported" &&
           (snapshot.resetsAt ||
-            snapshot.cooldownUntil ||
+            effectiveRateLimitCooldownUntil(snapshot) ||
             snapshot.windows?.some((w) => Boolean(w.resetsAt))),
       );
 
@@ -732,7 +733,7 @@ function SingleHoverCardContent({
     ? formatCurrencyAmountIntl(snapshot.remaining!, snapshot.unit, locale)
     : null;
   const resetText = formatQuotaReset(
-    snapshot.resetsAt ?? snapshot.cooldownUntil,
+    snapshot.resetsAt ?? effectiveRateLimitCooldownUntil(snapshot),
     locale,
     nowMs,
     snapshot.state === "rate_limited" || snapshot.source === "runtime-error" ? "retry" : "reset",

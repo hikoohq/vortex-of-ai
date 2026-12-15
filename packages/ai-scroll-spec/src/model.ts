@@ -1,6 +1,6 @@
 import { isAbsolute } from "node:path";
 import { IDENTITY_PERMISSION_MODES, invalidArgument, isIdentityPermissionMode, isValidHikooId,
-  type IdentityPermissionMode } from "@hikoo-core/ai-law-contracts";
+  type HarnessDefaults, type IdentityPermissionMode } from "@hikoo-core/ai-law-contracts";
 import type { Issue } from "./issues.js";
 import {
   isGatewayGroup,
@@ -39,7 +39,7 @@ export type McpConfig =
 export interface Skill extends Entry<"skill"> { targetId: string; root: string; digest: string; warnings: string[] }
 export interface Mcp extends Entry<"mcp"> { targetId: string; config: McpConfig; digest: string }
 export interface Combination extends Entry<"combination"> { items: ToolRef[] }
-export interface Harness extends Entry<"harness"> {
+export interface Harness extends Entry<"harness">, HarnessDefaults {
   targetId: string; entryPath: string; label?: string; nativeExtensions?: boolean; shareNativeAssets?: boolean;
 }
 export interface Identity extends Entry<"identity"> {
@@ -123,6 +123,13 @@ function parseContextWindowTokens(value: unknown): number | undefined {
   return value;
 }
 
+export function parseHarnessDefault(value: unknown, field: keyof HarnessDefaults, { allowBlank = false } = {}): string | undefined {
+  if (value === undefined) return undefined;
+  if (typeof value !== "string" || /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(value) || (!allowBlank && !value.trim()))
+    throw invalidArgument(field + " must be a non-empty single-line string without control characters.");
+  return value.trim() || undefined;
+}
+
 export function parseJson(kind: Exclude<Kind, "skill">, id: string, value: unknown): Exclude<Resource, Skill> {
   if (kind === "gateway") return validateGateway(id, value);
   let doc = versioned(value);
@@ -182,9 +189,12 @@ export function parseJson(kind: Exclude<Kind, "skill">, id: string, value: unkno
     for (const key of ["nativeExtensions", "shareNativeAssets"]) {
       if (doc[key] !== undefined && typeof doc[key] !== "boolean") throw invalidArgument(key + " must be a boolean");
     }
+    const defaultModel = parseHarnessDefault(doc.defaultModel, "defaultModel");
+    const defaultReasoningEffort = parseHarnessDefault(doc.defaultReasoningEffort, "defaultReasoningEffort");
     return { ...fields, kind, targetId, entryPath: string(doc.entryPath, "entryPath"),
       nativeExtensions: doc.nativeExtensions !== false, shareNativeAssets: doc.shareNativeAssets !== false,
-      label: doc.label === undefined ? undefined : string(doc.label, "label") };
+      label: doc.label === undefined ? undefined : string(doc.label, "label"),
+      ...(defaultModel !== undefined && { defaultModel }), ...(defaultReasoningEffort !== undefined && { defaultReasoningEffort }) };
   }
   const type = doc.type === undefined && doc.command !== undefined ? "stdio" : doc.type;
   let config: McpConfig;
@@ -268,9 +278,16 @@ export function resolveIdentity(catalog: readonly Resource[], ref: IdentityRef, 
   const harnessId = identity?.harness ?? input?.harness;
   harness = catalog.find((r): r is Harness => r.kind === "harness" && r.id === harnessId);
   if (!harness) issues.push({ code: "HARNESS_NOT_FOUND", severity: "error", details: { id: harnessId } });
+  const nativeDefaults = identity?.gateway?.trim() ? undefined : harness;
+  const nonBlank = (value: string | undefined) => typeof value === "string" && !value.trim() ? undefined : value;
+  const values = {
+    model: nonBlank(extra.model) ?? nonBlank(identity?.model) ?? nativeDefaults?.defaultModel,
+    reasoningEffort: nonBlank(extra.reasoningEffort) ?? nonBlank(identity?.reasoningEffort) ?? nativeDefaults?.defaultReasoningEffort,
+    systemPrompt: extra.systemPrompt ?? identity?.systemPrompt,
+  };
   const options: IdentityOptions = {};
   for (const field of ["model", "reasoningEffort", "systemPrompt"] as const) {
-    const value = extra[field] ?? identity?.[field];
+    const value = values[field];
     if (value !== undefined) { if (typeof value === "string") options[field] = value; else invalid(field); }
   }
   const contextWindowTokens = parseContextWindowTokens(extra.contextWindowTokens) ?? identity?.contextWindowTokens;

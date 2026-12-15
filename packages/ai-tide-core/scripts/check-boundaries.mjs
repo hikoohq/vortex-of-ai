@@ -8,7 +8,11 @@ const ts = require("typescript");
 const uiDir = join(root, "ui", "src");
 const uiEntry = join(uiDir, "main.tsx");
 const tideCore = "@hikoo-core/ai-tide-core";
+const weaverStyles = "@hikoo-core/ai-weaver-ui/styles/";
 const systemShared = "@hikoo-plugins/system-shared";
+const quotaComponents = new Set([
+  "QuotaInlineBadge", "QuotaMetricGrid", "QuotaPoolMatrix", "HarnessAccountsPanel", "IdentityWorkbench",
+]);
 
 const runtimePackages = new Set([
   "@hikoo-core/ai-law-contracts",
@@ -84,6 +88,7 @@ function checkNativeSelect(source, rel) {
 }
 
 async function checkImports(files, allowed, layer, blockedSubpaths) {
+  let quotaUsage;
   for (const file of files) {
     const content = await readFile(file, "utf8");
     const rel = relative(root, file).replace(/\\/g, "/");
@@ -104,7 +109,9 @@ async function checkImports(files, allowed, layer, blockedSubpaths) {
     for (const { fileName } of ts.preProcessFile(content, true, true).importedFiles) checkSpecifier(fileName);
     const source = ts.createSourceFile(file, content, ts.ScriptTarget.Latest);
     const unwrap = node => ts.skipOuterExpressions(node, ts.OuterExpressionKinds.All);
+    const quotaUI = layer === "UI" && (extname(file) === ".ts" || extname(file) === ".tsx");
     ts.forEachChild(source, function visit(node) {
+      if (quotaUI && !quotaUsage && ts.isIdentifier(node) && quotaComponents.has(node.text)) quotaUsage = rel;
       if (ts.isCallExpression(node) && node.arguments.length) {
         const callee = unwrap(node.expression), argument = unwrap(node.arguments[0]);
         const receiver = ts.isPropertyAccessExpression(callee) && callee.name.text === "resolve" && unwrap(callee.expression);
@@ -119,6 +126,27 @@ async function checkImports(files, allowed, layer, blockedSubpaths) {
     if (layer === "UI" && file !== uiEntry && referencesShellBridge(source)) {
       errors.push(`[BRIDGE] ${rel}: business UI must not access __vortexShell directly`);
     }
+  }
+  return quotaUsage;
+}
+
+async function checkQuotaStyles(quotaUsage) {
+  const file = join(uiDir, "styles.css");
+  const css = await readFile(file, "utf8").catch(error => {
+    if (error.code === "ENOENT") return "";
+    throw error;
+  });
+  const imports = new Set();
+  // Match quoted and url() @imports, skipping comments and strings outside import rules.
+  for (const [, , quoted, , url, bare] of css.replace(/\/\*[\s\S]*?\*\//g, " ").matchAll(
+    /@import\b\s*(?:(["'])([^"']+)\1|url\(\s*(?:(["'])([^"']+)\3|([^'")\s]+))\s*\))|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'/gi,
+  )) {
+    const specifier = quoted ?? url ?? bare;
+    if (specifier) imports.add(specifier);
+  }
+  const sharedStyles = ["harness-accounts.css", "identity-workbench.css"].some(name => imports.has(weaverStyles + name));
+  if ((quotaUsage || sharedStyles) && !["quota-components.css", "all.css"].some(name => imports.has(weaverStyles + name))) {
+    errors.push(`[QUOTA STYLE] ${quotaUsage ?? "ui/src/styles.css"} uses quota UI. Import "${weaverStyles}quota-components.css" or "${weaverStyles}all.css" in ui/src/styles.css.`);
   }
 }
 
@@ -158,7 +186,8 @@ if (nativeOnly) {
   const backendFiles = await collectFiles(join(root, "src"), new Set([".ts", ".mts", ".cts"]));
   await checkImports(backendFiles, allowedBackendPackages, "backend", blockedSubpaths);
   const uiFiles = await collectFiles(uiDir, new Set([".ts", ".tsx", ".mts", ".js", ".mjs"]), true);
-  await checkImports(uiFiles, allowedUiPackages, "UI", blockedSubpaths);
+  const quotaUsage = await checkImports(uiFiles, allowedUiPackages, "UI", blockedSubpaths);
+  await checkQuotaStyles(quotaUsage);
 }
 
 if (errors.length > 0) {

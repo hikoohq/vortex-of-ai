@@ -160,8 +160,12 @@ export function effectiveGatewayAuth(gw: Pick<ProviderGateway, "protocol" | "aut
 } {
   const authMode: GatewayAuthMode = gw.authMode ?? "api-key";
   if (authMode === "none" || authMode === "subscription") return { authMode };
-  const authHeader = gw.authHeader?.trim() || (gw.protocol === "anthropic-messages" ? "x-api-key" : "Authorization");
-  const authPrefix = gw.authPrefix !== undefined ? gw.authPrefix : (authHeader.toLowerCase() === "authorization" ? "Bearer " : "");
+  const configuredHeader = gw.authHeader?.trim();
+  const useDefaultAnthropicHeader = !configuredHeader && gw.protocol === "anthropic-messages";
+  const authHeader = configuredHeader || (useDefaultAnthropicHeader ? "x-api-key" : "Authorization");
+  const authPrefix = useDefaultAnthropicHeader && gw.authPrefix?.trim().toLowerCase() === "bearer"
+    ? ""
+    : gw.authPrefix ?? (authHeader.toLowerCase() === "authorization" ? "Bearer " : "");
   return { authMode, authHeader, authPrefix };
 }
 

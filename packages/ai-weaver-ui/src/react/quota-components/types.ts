@@ -181,6 +181,19 @@ function isTimestampExpired(iso: string | undefined, nowMs: number): boolean {
  * expires stale cooldowns / rate windows, resets elapsed periodic windows to 100% remaining,
  * and computes `paidCreditsFallback` accurately.
  */
+/**
+ * Returns `cooldownUntil` ONLY when the snapshot reflects an active upstream rate-limit
+ * or runtime error cooldown — never an obsolete artificial manual-query cooldown lock.
+ */
+export function effectiveRateLimitCooldownUntil(
+  snapshot?: Pick<QuotaDisplaySnapshot, "state" | "source" | "cooldownUntil"> | null,
+): string | undefined {
+  if (!snapshot?.cooldownUntil) return undefined;
+  return snapshot.state === "rate_limited" || snapshot.source === "runtime-error"
+    ? snapshot.cooldownUntil
+    : undefined;
+}
+
 export function projectDisplayQuota(
   snapshot?: QuotaDisplaySnapshot | null,
   nowMs = Date.now(),
@@ -508,7 +521,7 @@ export function summarizeDisplayQuota(
 
   if (projected.statusLabel?.trim()) {
     const resetCompact = formatCompactResetSlot(
-      projected.resetsAt ?? projected.cooldownUntil,
+      projected.resetsAt ?? effectiveRateLimitCooldownUntil(projected),
       nowMs,
       projected.state === "ok" ? 100 : 0,
     );
@@ -591,7 +604,11 @@ export function summarizeDisplayQuota(
     const hasLimit =
       typeof projected.limit === "number" && Number.isFinite(projected.limit) && projected.limit > 0;
     const remPct = hasLimit ? Math.max(0, Math.min(100, (projected.remaining / projected.limit!) * 100)) : null;
-    const resetCompact = formatCompactResetSlot(projected.resetsAt ?? projected.cooldownUntil, nowMs, remPct);
+    const resetCompact = formatCompactResetSlot(
+      projected.resetsAt ?? effectiveRateLimitCooldownUntil(projected),
+      nowMs,
+      remPct,
+    );
     return {
       text: formatted,
       resetCompact,
@@ -610,7 +627,7 @@ export function summarizeDisplayQuota(
   }
 
   const resetCompact = formatCompactResetSlot(
-    projected.resetsAt ?? projected.cooldownUntil,
+    projected.resetsAt ?? effectiveRateLimitCooldownUntil(projected),
     nowMs,
     projected.state === "ok" ? 100 : 0,
   );
@@ -634,7 +651,7 @@ export function earliestDisplayResetMs(
     if (!Number.isNaN(ms) && ms > nowMs && ms < earliest) earliest = ms;
   };
   consider(snapshot.resetsAt);
-  consider(snapshot.cooldownUntil);
+  consider(effectiveRateLimitCooldownUntil(snapshot));
   if (snapshot.windows) {
     for (const win of snapshot.windows) consider(win.resetsAt);
   }

@@ -1,5 +1,5 @@
 import type { MarketProvenance } from "./market.js";
-import type { GatewayProtocol, HarnessCapabilities } from "./harness.js";
+import type { GatewayProtocol, HarnessCapabilities, HarnessDefaults } from "./harness.js";
 
 export const IDENTITY_PERMISSION_MODES = ["inherit", "read-only", "edits", "full-access"] as const;
 export type IdentityPermissionMode = (typeof IDENTITY_PERMISSION_MODES)[number];
@@ -35,7 +35,7 @@ export interface CoreIdentityResolvedTool {
   sources: string[];
 }
 
-export interface CoreIdentityItem {
+export interface CoreIdentityItem extends HarnessDefaults {
   ref: CoreIdentityRef;
   id: string;
   name: string;

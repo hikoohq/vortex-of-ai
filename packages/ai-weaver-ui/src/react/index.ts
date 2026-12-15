@@ -15,6 +15,7 @@ export * from "./popover.js";
 export * from "./action-menu.js";
 export * from "./paper-select.js";
 export * from "./paper-combobox.js";
+export * from "./cascading-model-select.js";
 export * from "./model-effort-model.js";
 export * from "./model-effort-fields.js";
 export * from "./avatar-badge.js";

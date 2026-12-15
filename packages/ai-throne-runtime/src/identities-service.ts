@@ -181,7 +181,9 @@ export function identityMethods({ home, chase, accounts, adaptersReady, cache, t
       identities.push({
         ref, id: resource.id, default: defaultIdentity,
         name: defaultIdentity ? `${resource.label ?? resource.name} · 本机原生` : resource.name,
-        ...(defaultIdentity && { isNativeDefault: true as const, nativeExtensions: resource.nativeExtensions !== false }),
+        ...(defaultIdentity && { isNativeDefault: true as const, nativeExtensions: resource.nativeExtensions !== false,
+          ...(resource.defaultModel !== undefined && { defaultModel: resource.defaultModel }),
+          ...(resource.defaultReasoningEffort !== undefined && { defaultReasoningEffort: resource.defaultReasoningEffort }) }),
         harnessId: harness?.id ?? (defaultIdentity ? resource.id : resource.harness),
         targetId: harness?.targetId, description: resource.description, avatar: identity?.avatar,
         gateway: identity?.gateway, gatewayName: gateway?.name,
@@ -367,7 +369,11 @@ export function identityMethods({ home, chase, accounts, adaptersReady, cache, t
     "identities.deriveCatalog": async params => {
       parseWithSchema(z.strictObject({}), params ?? {}, "identities.deriveCatalog");
       const { identities, resources, records, adapterCapabilities } = await read({});
-      const harnesses = resources.flatMap(row => row.kind === "harness" ? [{ id: row.id, name: row.label ?? row.name, targetId: row.targetId }] : []);
+      const harnesses = resources.flatMap(row => row.kind === "harness" ? [{
+        id: row.id, name: row.label ?? row.name, targetId: row.targetId,
+        ...(row.defaultModel !== undefined && { defaultModel: row.defaultModel }),
+        ...(row.defaultReasoningEffort !== undefined && { defaultReasoningEffort: row.defaultReasoningEffort }),
+      }] : []);
       const allGateways = resources.filter((row): row is Gateway => row.kind === "gateway");
       const gatewayById = new Map(allGateways.map(row => [row.id, row]));
       const gateways = allGateways.map(row => {

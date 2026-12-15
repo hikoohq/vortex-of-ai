@@ -11,6 +11,7 @@ import {
 import { tr } from "../i18n.js";
 import { useUiBridge, useUiLocale } from "./bridge.js";
 import { Button, StatusBadge } from "./controls.js";
+import { formatQuotaWindowLabel } from "./quota-window-labels.js";
 
 const PAID_FULL_WINDOW_MESSAGE = "订阅窗口已满，当前消耗付费积分";
 const MAX_EXPIRY_TIMER_MS = 24 * 60 * 60 * 1000;
@@ -468,7 +469,7 @@ export function groupQuotaWindows(
     const rem = windowRemainingPercent(win);
     const used = windowUsedPercent(win);
     const tone = remainingTone(rem?.clamped ?? null, win);
-    const label = win.label?.trim() || win.key;
+    const label = formatQuotaWindowLabel(win);
     const explicitModels = (win.models ?? []).map((m) => m.trim()).filter(Boolean);
     const foldKey = win.poolId
       ? `pool:${win.poolId}`
@@ -976,7 +977,10 @@ export function AccountQuotaSlot({
   const hasTimed = Boolean(
     quota &&
       quota.state !== "unsupported" &&
-      (quota.resetsAt || quota.cooldownUntil || quota.burnRate?.projectedExhaustedAt || quota.windows?.some((w) => Boolean(w.resetsAt))),
+      (quota.resetsAt ||
+        (quota.source === "runtime-error" && quota.cooldownUntil) ||
+        quota.burnRate?.projectedExhaustedAt ||
+        quota.windows?.some((w) => Boolean(w.resetsAt))),
   );
   const nowMs = useLocalResetClock(hasTimed);
   const projected = projectQuotaForDisplay(quota, nowMs) as QuotaSnapshotDisplay | null;
@@ -1039,7 +1043,6 @@ export function AccountQuotaSlot({
           ? tr("shared.quota.error.parse", "上游返回格式异常，暂无法解析额度。")
           : null;
   const safeConsoleUrl = isSafeHttpsUrl(projected.consoleUrl) ? projected.consoleUrl!.trim() : null;
-  const cooldownEta = projected.cooldownUntil ? formatCompactResetSlot(projected.cooldownUntil, nowMs, 50) : null;
   const burnRateText = formatBurnRateHint(projected.burnRate, nowMs);
   const breakdown = (projected.balanceBreakdown ?? []).filter(
     (item) => typeof item.amount === "number" && Number.isFinite(item.amount),
@@ -1118,12 +1121,6 @@ export function AccountQuotaSlot({
             {onRefresh && (
               <QuotaRefreshButton
                 refreshing={refreshing}
-                disabled={Boolean(cooldownEta)}
-                title={
-                  cooldownEta
-                    ? tr("shared.quota.cooldownHint", "手动查询冷却中 · {eta}后可再次刷新", { eta: cooldownEta })
-                    : undefined
-                }
                 onRefresh={onRefresh}
               />
             )}
@@ -1256,12 +1253,6 @@ export function AccountQuotaSlot({
       {burnRateText && (
         <p className="sp-ha-quota-advisory" data-quota-burn-rate="">
           {burnRateText}
-        </p>
-      )}
-
-      {cooldownEta && (
-        <p className="sp-ha-quota-advisory">
-          {tr("shared.quota.cooldownHint", "手动查询冷却中 · {eta}后可再次刷新", { eta: cooldownEta })}
         </p>
       )}
 

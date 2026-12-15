@@ -77,6 +77,8 @@ export interface HarnessEntry {
   error?: string;
   errorCode?: string;
   usedBy: Array<{ id: string; name: string }>;
+  defaultModel?: string;
+  defaultReasoningEffort?: string;
   nativeExtensions?: boolean;
   shareNativeAssets?: boolean;
   isolatedProfile?: boolean;

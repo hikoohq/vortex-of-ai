@@ -135,7 +135,7 @@ export function earliestAccountPoolExpiryMs(
     const q = acc.quota;
     if (!q || q.state === "unsupported") continue;
     considerIso(q.resetsAt);
-    considerIso(q.cooldownUntil);
+    if (q.source === "runtime-error") considerIso(q.cooldownUntil);
     if (isRuntimeQuotaCooldown(q)) {
       considerMs(runtimeQuotaCooldownEndsAt(q));
     }

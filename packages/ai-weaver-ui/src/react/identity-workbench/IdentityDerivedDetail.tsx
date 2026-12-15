@@ -21,9 +21,12 @@ import { MarketCategoryList, UserTagEditor } from "../dual-tag-fields.js";
 import type { HarnessAdapterSummary, HarnessEntry } from "../harness-manager.js";
 import { Field, Select, type SelectOptionItem } from "../inputs.js";
 import {
+  ModelEffortCascader,
+  cmodelTr,
+  resolveDerivedInheritedBaseDefaults,
+} from "../cascading-model-select.js";
+import {
   ContextWindowOverrideField,
-  ModelOverrideField,
-  ReasoningEffortField,
   useModelAndEffortData,
 } from "../model-effort-fields.js";
 import {
@@ -220,9 +223,15 @@ export const IdentityDerivedDetail = memo(function IdentityDerivedDetail({
     draft.supplyMode === "gateway"
       ? resolvePreferredGatewayDefaultModel(selectedGateway, matchedCapability?.supportedModelProtocols)
       : undefined;
+  const { inheritedBaseModel, inheritedBaseEffort } = resolveDerivedInheritedBaseDefaults({
+    supplyMode: draft.supplyMode,
+    harnessDefaultModel: matchedHarness?.defaultModel,
+    harnessDefaultEffort: matchedHarness?.defaultReasoningEffort,
+  });
   const effectiveModel =
     draft.model.trim() ||
     gatewayDefaultModel ||
+    inheritedBaseModel ||
     (draft.supplyMode !== "gateway" && modelEffort.candidates.length === 1
       ? modelEffort.candidates[0]?.id.trim()
       : undefined) ||
@@ -471,6 +480,8 @@ export const IdentityDerivedDetail = memo(function IdentityDerivedDetail({
       candidates: modelEffort.candidates,
       discovered: modelEffort.discovered,
       capabilities: matchedCapability,
+      harnessDefaultModel: inheritedBaseModel,
+      harnessDefaultEffort: inheritedBaseEffort,
     });
   }, [
     accountPoolView,
@@ -1005,26 +1016,39 @@ export const IdentityDerivedDetail = memo(function IdentityDerivedDetail({
           {supplyDiag && <Notice tone={supplyDiag.tone} title={supplyDiag.title} text={supplyDiag.text} />}
         </div>
 
-        <div className="sp-form-row">
-          <ModelOverrideField
-            id={`${idPrefix}-model`}
-            value={draft.model}
-            onChange={(model) => onDraftChange((prev) => ({ ...prev, model }))}
-            candidates={modelEffort.candidates}
-            defaultModelHint={gatewayDefaultModel}
-            loading={modelEffort.loading}
-            modelOverride={matchedCapability?.modelOverride}
-          />
-          <ReasoningEffortField
-            id={`${idPrefix}-effort`}
-            value={draft.reasoningEffort}
-            onChange={(reasoningEffort) => onDraftChange((prev) => ({ ...prev, reasoningEffort }))}
-            model={draft.model}
-            candidates={modelEffort.candidates}
-            discovered={modelEffort.discovered}
-            capabilities={matchedCapability}
-          />
-        </div>
+        <ModelEffortCascader
+          idPrefix={`${idPrefix}-derived-me`}
+          modelValue={draft.model}
+          onModelChange={(model) => onDraftChange((prev) => ({ ...prev, model }))}
+          modelPlaceholder={
+            draft.supplyMode === "gateway"
+              ? gatewayDefaultModel
+                ? cmodelTr("shared.cmodel.inheritGatewayModel", "留空跟随网关默认（{value}）", {
+                    value: gatewayDefaultModel,
+                  })
+                : cmodelTr("shared.cmodel.inheritGatewayAuto", "留空跟随网关默认模型")
+              : inheritedBaseModel
+                ? cmodelTr("shared.cmodel.inheritBaseModel", "留空继承基类默认（{value}）", {
+                    value: inheritedBaseModel,
+                  })
+                : undefined
+          }
+          effortValue={draft.reasoningEffort}
+          onEffortChange={(reasoningEffort) => onDraftChange((prev) => ({ ...prev, reasoningEffort }))}
+          effortInheritLabel={
+            inheritedBaseEffort
+              ? cmodelTr("shared.cmodel.inheritBaseEffort", "留空继承基类默认（{value}）", {
+                  value: inheritedBaseEffort,
+                })
+              : undefined
+          }
+          candidates={modelEffort.candidates}
+          discovered={modelEffort.discovered}
+          capabilities={matchedCapability}
+          defaultModelHint={draft.supplyMode === "gateway" ? gatewayDefaultModel : inheritedBaseModel}
+          effectiveModel={effectiveModel}
+          loading={modelEffort.loading}
+        />
 
         <ContextWindowOverrideField
           id={`${idPrefix}-context-window`}

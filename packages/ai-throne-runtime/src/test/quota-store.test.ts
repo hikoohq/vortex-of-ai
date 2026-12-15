@@ -1,9 +1,9 @@
 import * as assert from "node:assert/strict";
-import { lstat, mkdir, readFile, realpath } from "node:fs/promises";
+import { lstat, mkdir, readFile, realpath, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { PassThrough } from "node:stream";
 import { test } from "node:test";
-import { CORE_QUOTA_CHANGED_EVENT, callerKey, type HarnessConfigureGatewayOptions, type HarnessConfigureGatewayResult,
+import { CORE_QUOTA_CHANGED_EVENT, callerKey, resolveHarnessAccountPool, type HarnessConfigureGatewayOptions, type HarnessConfigureGatewayResult,
   type HarnessQuotaUpdate, type QuotaChangedEvent, type QuotaGetResult, type QuotaListResult } from "@hikoo-core/ai-law-contracts";
 import { readSessionIndex, writeResource } from "@hikoo-core/ai-scroll-spec";
 import { JsonRpcPeer, LineTransport } from "@hikoo-core/ai-tide-core";
@@ -123,39 +123,90 @@ test("quota limits offline profiles and plugin events to their authorized scope"
   assert.deepEqual(seen, ["hikoo.probe"]);
 });
 
-test("runtime cooldown keeps the last periodic observation across restarts", async t => {
+test("runtime cooldown survives refresh failures and keeps the last periodic observation across restarts", async t => {
   const { home, privateRoot } = await setupSessions(t), now = Date.UTC(2026, 0, 1);
   t.mock.timers.enable({ apis: ["Date"], now });
   const store = new QuotaStore(home, privateRoot);
+  const accountFingerprint = "a".repeat(16);
   const read = (store: QuotaStore) => store.get("account", "work");
-  const success = store.record("account", "work", {
+  const periodic = {
     source: "adapter-query", state: "ok", checkedAt: new Date(now).toISOString(),
-    remaining: 25, windows: [
+    accountFingerprint, remaining: 25, windows: [
       { key: "5h", usedPercent: 45, resetsAt: new Date(now + 60_000).toISOString() },
       { key: "7d", usedPercent: 20, windowMinutes: 10080 },
     ],
-  });
+  } satisfies HarnessQuotaUpdate;
+  const success = store.record("account", "work", periodic);
   t.mock.timers.tick(1);
   store.observe("account", "work", {
     source: "runtime-error", state: "exhausted", checkedAt: new Date().toISOString(),
-    remaining: 0, windows: [{ key: "rpm", usedPercent: 100 }],
+    accountFingerprint, remaining: 0, windows: [{ key: "rpm", usedPercent: 100 }],
   });
   const cooldown = (await store.refresh("account", "work", async () => null)).snapshot;
   assert.equal(cooldown?.source, "runtime-error");
   assert.equal(cooldown.state, "exhausted");
+
+  t.mock.timers.tick(1);
+  const failure = { state: "unknown", source: "adapter-query", checkedAt: new Date().toISOString(), accountFingerprint,
+    errorKind: "transient" } satisfies HarnessQuotaUpdate;
+  const afterFailure = (await store.refresh("account", "work", async () => failure)).snapshot;
+  assert.deepEqual(afterFailure, cooldown);
+  const pool = resolveHarnessAccountPool("codex", [{ id: "work", targetId: "codex", label: "Work",
+    createdAt: periodic.checkedAt, updatedAt: periodic.checkedAt, quota: afterFailure }]);
+  assert.equal(pool.candidates[0]?.tier, "cooldown");
+  assert.equal(pool.selectedAccountId, null);
   await store.dispose();
 
+  const file = join(home, "cache", "quota-snapshots.json"), cache = JSON.parse(await readFile(file, "utf8"));
+  const scope = { scope: "account", scopeId: "work" } as const;
+  await writeFile(file, JSON.stringify({ ...cache, items: [...cache.items,
+    { ...scope, ...failure, errorKind: undefined },
+    { ...scope, ...periodic, checkedAt: failure.checkedAt, stale: true },
+  ] }));
   const reopened = new QuotaStore(home, privateRoot);
   await reopened.load();
-  assert.equal(read(reopened)?.state, "exhausted");
-  t.mock.timers.tick(120_000);
+  assert.deepEqual(read(reopened), cooldown);
+  t.mock.timers.tick(119_999);
   const recovered = read(reopened);
   assert.deepEqual(recovered, read(store));
   assert.deepEqual(recovered, {
     ...success, windows: [{ key: "5h", usedPercent: 0, resetElapsed: true }, success?.windows?.[1]],
   });
+  assert.equal(reopened.record("account", "work", { ...failure, checkedAt: new Date().toISOString() })?.errorKind, "transient");
   await reopened.invalidate("account", "work");
   assert.equal(read(reopened), null);
+});
+
+test("a first runtime limit clears on fresh quota, account change, logout or invalidation", async t => {
+  const { home, privateRoot } = await setupSessions(t);
+  t.mock.timers.enable({ apis: ["Date"], now: Date.UTC(2026, 0, 1) });
+  const store = new QuotaStore(home, privateRoot), first = "a".repeat(16), next = "b".repeat(16);
+  const active = (fingerprint: string | null) => store.setActiveFingerprint("account", "work", fingerprint);
+  const record = (update: Omit<HarnessQuotaUpdate, "checkedAt">) => {
+    t.mock.timers.tick(1);
+    return store.record("account", "work", { ...update, checkedAt: new Date().toISOString() });
+  };
+  const limit = { state: "exhausted", source: "runtime-error", accountFingerprint: first } as const;
+  const read = () => store.get("account", "work");
+
+  await active(first);
+  const cooldown = record(limit);
+  assert.equal(cooldown?.source, "runtime-error");
+  assert.deepEqual(record({ ...limit, state: "unknown", source: "adapter-query", errorKind: "parse" }), cooldown);
+  assert.equal(record({ state: "ok", source: "adapter-query", accountFingerprint: first, remaining: 20 })?.state, "ok");
+  record(limit);
+  await active(next);
+  assert.equal(read(), null);
+  assert.equal(record(limit), null);
+  assert.equal(record({ ...limit, accountFingerprint: next })?.accountFingerprint, next);
+  await active(null);
+  assert.equal(read(), null);
+  assert.equal(record({ ...limit, accountFingerprint: next }), null);
+
+  await active(next);
+  record({ ...limit, accountFingerprint: next });
+  await store.invalidate("account", "work");
+  assert.equal(read(), null);
 });
 
 test("short quota windows use their observation time when no reset is declared", async t => {
@@ -322,33 +373,33 @@ test("a manual refresh promotes a queued observation, bounds callers and drops w
   await store.dispose();
 });
 
-test("manual cooldown survives workers and persisted reload, while invalidation starts a new generation", async t => {
+test("manual refresh ignores legacy cooldowns from workers and persisted observations", async t => {
   const { home, privateRoot } = await setupSessions(t);
   t.mock.timers.enable({ apis: ["Date"], now: Date.UTC(2026, 0, 1) });
+  const file = join(home, "cache", "quota-snapshots.json");
+  await mkdir(join(home, "cache"), { recursive: true });
+  const legacy = { scope: "account", scopeId: "work", source: "adapter-query", state: "ok", remaining: 11,
+    checkedAt: new Date().toISOString(), cooldownUntil: new Date(Date.now() + 600_000).toISOString() };
+  await writeFile(file, JSON.stringify({ version: 1, items: [legacy] }));
   const store = new QuotaStore(home, privateRoot);
+  await store.load();
+  assert.equal(store.get("account", "work")?.remaining, 11);
+  assert.equal(store.get("account", "work")?.cooldownUntil, undefined);
   const read = (remaining: number) => t.mock.fn(async (_current: () => boolean, generation: number) => ({
-    source: "adapter-query" as const, state: "ok" as const, remaining,
-    checkedAt: new Date().toISOString(), cooldownUntil: new Date(Date.now() + 600_000).toISOString(),
-    message: String(generation),
+    ...legacy, source: "adapter-query" as const, state: "ok" as const, remaining, message: String(generation),
   }));
-  const oldWorker = read(11);
-  const first = await store.refresh("account", "work", oldWorker);
-  t.mock.timers.tick(61_000);
-  const newWorker = read(42);
-  assert.deepEqual(await store.refresh("account", "work", newWorker), first);
-  assert.equal(newWorker.mock.callCount(), 0);
+  assert.equal((await store.refresh("account", "work", read(42))).snapshot?.remaining, 42);
+  assert.equal((await store.refresh("account", "work", read(64))).snapshot?.remaining, 64);
   await store.dispose();
+  assert.equal(JSON.parse(await readFile(file, "utf8")).items[0].cooldownUntil, undefined);
   const reloaded = new QuotaStore(home, privateRoot);
   await reloaded.load();
-  assert.equal((await reloaded.refresh("account", "work", newWorker)).snapshot?.cooldownUntil, first.snapshot?.cooldownUntil);
-  assert.equal(newWorker.mock.callCount(), 0);
+  assert.equal(reloaded.get("account", "work")?.remaining, 64);
   await reloaded.invalidate("account", "work");
-  const afterLogin = await reloaded.refresh("account", "work", newWorker);
+  const readAfterLogin = read(42);
+  const afterLogin = await reloaded.refresh("account", "work", readAfterLogin);
   assert.equal(afterLogin.snapshot?.remaining, 42);
-  assert.equal(newWorker.mock.calls[0].arguments[1], 1);
-  t.mock.timers.tick(600_000);
-  await reloaded.refresh("account", "work", newWorker);
-  assert.equal(newWorker.mock.calls[1].arguments[1], 1);
+  assert.equal(readAfterLogin.mock.calls[0].arguments[1], 1);
   await reloaded.dispose();
 });
 

@@ -99,6 +99,36 @@ test("identity resolution preserves overrides and reports missing or unsupported
   assert.deepEqual(new Set(problems.map(i => i.code)), new Set(["HARNESS_NOT_FOUND", "TOOL_NOT_FOUND", "TOOL_VERSION_UNSUPPORTED"]));
   assert.deepEqual(problems.find(i => i.code === "TOOL_NOT_FOUND")?.details, { kind: "skill", id: "missing", source: "skill:missing" });
 });
+test("harness model and effort apply only as native defaults", async () => {
+  const document = { ...harness.document, defaultModel: " native-model ", defaultReasoningEffort: "high" };
+  const configured = parseJson("harness", "local", document);
+  const defaults = { model: "native-model", reasoningEffort: "high" };
+  assert.deepEqual(resolveIdentity([harness], { harness: "local" }).options, {});
+  assert.deepEqual(resolveIdentity([configured], { harness: "local" }).options, defaults);
+  const ref = { identity: "daily" };
+  const blank = localIdentity({ model: " ", reasoningEffort: "" });
+  assert.deepEqual(resolveIdentity([configured, blank], ref).options, defaults);
+  const explicit = localIdentity({ model: "identity-model", reasoningEffort: "medium" });
+  assert.deepEqual(resolveIdentity([configured, explicit], ref, { model: "request-model" }).options,
+    { model: "request-model", reasoningEffort: "medium" });
+  const gateway = parseJson("gateway", "proxy", { specVersion: "1", entryKind: "external", protocol: "openai-chat",
+    endpoint: "https://example.invalid/v1", defaultModel: "gateway-model" });
+  const routed = resolveIdentity([configured, gateway, localIdentity({ gateway: "proxy", model: "" })], ref);
+  assert.deepEqual(routed.issues, []);
+  assert.deepEqual(routed.options, {});
+
+  const { $defs: { harness: { properties } } } = JSON.parse(await readFile(new URL("../schema.json", import.meta.url), "utf8"));
+  for (const field of ["defaultModel", "defaultReasoningEffort"] as const) {
+    const pattern = new RegExp(properties[field].pattern, "u");
+    assert.equal(pattern.test(document[field]), true);
+    for (const value of ["", " ", "a\nb", "a\u2028b", "a\u0000b"]) {
+      assert.equal(pattern.test(value), false);
+      assert.throws(() => parseJson("harness", "local", { ...document, [field]: value }), { code: "INVALID_ARGUMENT" });
+    }
+    assert.throws(() => parseJson("harness", "local", { ...document, [field]: 42 }), { code: "INVALID_ARGUMENT" });
+  }
+});
+
 test("identity context windows are optional, validated and overridden for a single resolution", () => {
   const ref = { identity: "daily" };
   const identity = localIdentity({ contextWindowTokens: 256_000 });

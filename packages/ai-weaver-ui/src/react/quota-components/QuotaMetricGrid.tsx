@@ -18,6 +18,7 @@ import {
 import { useQuotaExpiryWakeup, useQuotaLocalClock } from "./hooks.js";
 import {
   earliestDisplayResetMs,
+  effectiveRateLimitCooldownUntil,
   formatQuotaDisplayStateLabel,
   formatUnsupportedReasonCopy,
   hasRenderableQuotaMetrics,
@@ -65,7 +66,7 @@ export function QuotaMetricGrid({
     snapshot &&
       snapshot.state !== "unsupported" &&
       (snapshot.resetsAt ||
-        snapshot.cooldownUntil ||
+        effectiveRateLimitCooldownUntil(snapshot) ||
         snapshot.burnRate?.projectedExhaustedAt ||
         snapshot.windows?.some((w) => Boolean(w.resetsAt))),
   );
@@ -103,16 +104,8 @@ export function QuotaMetricGrid({
     ? resolveSourceBadgeInfo(sourceKind ?? projected?.scope, sourceLabel)
     : null;
 
-  const cooldownEta = projected?.cooldownUntil
-    ? formatCompactResetSlot(projected.cooldownUntil, nowMs, 50)
-    : null;
-
-  const isRefreshButtonDisabled = refreshDisabled || Boolean(cooldownEta);
-  const refreshTooltip =
-    refreshDisabledReason ||
-    (cooldownEta
-      ? tr("shared.quota.cooldownHint", "手动查询冷却中 · {eta}后可再次刷新", { eta: cooldownEta })
-      : undefined);
+  const isRefreshButtonDisabled = refreshDisabled;
+  const refreshTooltip = refreshDisabledReason || undefined;
 
   const tone = projected
     ? resolveQuotaVisualTone(projected.state, {
@@ -504,12 +497,6 @@ export function QuotaMetricGrid({
           {burnRateText && (
             <p className="sp-qgrid-advisory" data-quota-burn-rate="">
               {burnRateText}
-            </p>
-          )}
-
-          {cooldownEta && (
-            <p className="sp-qgrid-advisory">
-              {tr("shared.quota.cooldownHint", "手动查询冷却中 · {eta}后可再次刷新", { eta: cooldownEta })}
             </p>
           )}
 

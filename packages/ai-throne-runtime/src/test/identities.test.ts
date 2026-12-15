@@ -2,7 +2,7 @@ import * as assert from "node:assert/strict";
 import { mkdir, readFile, rename, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { test } from "node:test";
-import type { CoreIdentityDocumentItem, IdentitiesListResult } from "@hikoo-core/ai-law-contracts";
+import type { CoreIdentityDocumentItem, HarnessDefaults, IdentitiesListResult, QuotaGetResult } from "@hikoo-core/ai-law-contracts";
 import { harnessNativeLinksPath, readResource, readUserTagsFile, removeResource, writeResource, type IdentitiesCatalogResult } from "@hikoo-core/ai-scroll-spec";
 import { writeJsonAtomic } from "@hikoo-core/ai-tide-core";
 import { sandbox, writePluginFixture } from "./daemon-fixture.js";
@@ -15,6 +15,55 @@ test("identity catalogs report explicit TUI and desktop launch capabilities", as
   const { openTui, tuiResume, openDesktop, openDesktopDirectory } = catalog.adapterCapabilities![adapter.targetId];
   assert.deepEqual({ openTui, tuiResume, openDesktop, openDesktopDirectory },
     { openTui: true, tuiResume: false, openDesktop: true, openDesktopDirectory: false });
+});
+
+test("harness defaults persist, leave trust and quota intact, and never materialize in native children", async t => {
+  const { home, entryPath, core, adapter, confirm } = await setupSessions(t);
+  const registration = { id: "local", entryPath, targetId: adapter.targetId };
+  type Description = HarnessDefaults & { name: string; granted: boolean; digest: string };
+  const save = (patch: Record<string, unknown>) => core<Description>("harnesses.save", { ...registration, create: false, ...patch });
+  await save({ label: "Local fixture" });
+  await confirm();
+  const before = await core<Description>("harness.preview", { harnessId: registration.id });
+  Object.assign(adapter, { readQuotaOffline: async () => ({
+    source: "adapter-query", state: "ok", remaining: 64, checkedAt: new Date().toISOString(),
+  }) });
+  const quotaRef = { scope: "harness", scopeId: registration.id };
+  const quota = await core<QuotaGetResult>("quota.refresh", quotaRef);
+  assert.equal(quota.snapshot?.remaining, 64);
+  const saved = await save({ defaultModel: "  native-model  ", defaultReasoningEffort: "high" });
+  assert.deepEqual([saved.name, saved.granted, saved.digest], ["Local fixture", true, before.digest]);
+  assert.deepEqual([saved.defaultModel, saved.defaultReasoningEffort], ["native-model", "high"]);
+  assert.deepEqual(await core("quota.get", quotaRef), quota);
+
+  const base = await core<CoreIdentityDocumentItem>("identities.get", { harness: registration.id });
+  assert.deepEqual([base.defaultModel, base.defaultReasoningEffort, base.model, base.reasoningEffort],
+    ["native-model", "high", "native-model", "high"]);
+  const catalog = await core<{ harnesses: HarnessDefaults[] }>("identities.deriveCatalog", {});
+  assert.deepEqual([catalog.harnesses[0].defaultModel, catalog.harnesses[0].defaultReasoningEffort], ["native-model", "high"]);
+  const childId = "native-child";
+  await core("identities.derive", {
+    source: { kind: "harness", harnessId: registration.id }, id: childId, name: "Native child",
+  });
+  const child = (await core<IdentitiesListResult>("identities.list", { includeDocument: true })).identities.find(row => row.id === childId)!;
+  assert.deepEqual([child.model, child.reasoningEffort], ["native-model", "high"]);
+  assert.equal(Object.hasOwn(child.document!, "model"), false);
+  assert.equal(Object.hasOwn(child.document!, "reasoningEffort"), false);
+  await core("identities.save", { id: childId, document: { ...child.document, name: "Edited child" } });
+
+  const updated = await core<Description>("harnesses.save", { ...registration, id: undefined, defaultModel: "new-model" });
+  assert.equal(updated.defaultReasoningEffort, "high");
+  const current = await core<CoreIdentityDocumentItem>("identities.get", { identity: childId });
+  assert.deepEqual([current.model, current.reasoningEffort], ["new-model", "high"]);
+  assert.equal(Object.hasOwn(current.document, "model"), false);
+  assert.equal(Object.hasOwn(current.document, "reasoningEffort"), false);
+
+  await assert.rejects(save({ defaultModel: "line\nmodel" }), { code: "INVALID_ARGUMENT" });
+  const cleared = await save({ defaultModel: null, defaultReasoningEffort: "" });
+  assert.equal(cleared.granted, true);
+  const { document } = await readResource(home, "harness", registration.id);
+  for (const field of ["defaultModel", "defaultReasoningEffort"]) assert.equal(Object.hasOwn(document, field), false);
+  assert.deepEqual(await core("quota.get", quotaRef), quota);
 });
 
 test("identity derivation and editing persist or clear context windows and report adapter support", async t => {

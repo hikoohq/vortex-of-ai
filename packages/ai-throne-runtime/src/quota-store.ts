@@ -9,7 +9,6 @@ import {
 } from "@hikoo-core/ai-law-contracts";
 import { readJsonFile, redactLogText, SerialQueue, hikooIdSchema, writeJsonAtomic, z } from "@hikoo-core/ai-tide-core";
 
-const MANUAL_COOLDOWN_MS = 10 * 60_000;
 const QUOTA_HEARTBEAT_MS = 60_000;
 export const storedQuotaScope = z.enum(["account", "harness"]);
 type Scope = z.infer<typeof storedQuotaScope>;
@@ -40,7 +39,6 @@ const snapshotSchema = z.object({
   stale: z.boolean().optional(),
   errorKind: z.enum(["transient", "auth", "retired", "parse"]).optional(),
   bucketsGrouped: z.boolean().optional(),
-  cooldownUntil: timestamp.optional(),
   paidCreditsFallback: z.boolean().optional(),
   accountFingerprint: z.string().refine(isValidAccountFingerprint).optional(),
   burnRate: z.object({ windowKey: windowKey.optional(), percentPerHour: z.number().positive(),
@@ -75,7 +73,6 @@ export class QuotaStore {
   private readonly runtimeCooldowns = new Map<string, StoredQuotaSnapshot>();
   private readonly flights = new Map<string, QuotaFlight>();
   private readonly generations = new Map<string, number>();
-  private readonly cooldowns = new Map<string, string>();
   private readonly lastEmittedAt = new Map<string, number>();
   private readonly activeFingerprints = new Map<string, string | null>();
   private generation = 0;
@@ -113,10 +110,8 @@ export class QuotaStore {
       if (!snapshot) continue;
       delete snapshot.message;
       const id = key(snapshot.scope, snapshot.scopeId, snapshot.bucket);
-      if (snapshot.cooldownUntil && Date.parse(snapshot.cooldownUntil) > Date.now()) this.cooldowns.set(id, snapshot.cooldownUntil);
       const previous = this.latestObservation(id);
-      if (!previous || Date.parse(previous.checkedAt) <= Date.parse(snapshot.checkedAt)) {
-        this.setObservation(id, snapshot);
+      if ((!previous || Date.parse(previous.checkedAt) <= Date.parse(snapshot.checkedAt)) && this.setObservation(id, snapshot)) {
         this.lastEmittedAt.set(id, Date.parse(snapshot.checkedAt));
       }
     }
@@ -138,8 +133,6 @@ export class QuotaStore {
 
   refresh(scope: Scope, scopeId: string, read: QuotaRead, bucket?: string): Promise<QuotaGetResult> {
     const id = key(scope, scopeId, bucket);
-    if (Date.parse(this.cooldowns.get(id) ?? "") > Date.now()) return Promise.resolve({ snapshot: this.get(scope, scopeId, bucket) });
-    this.cooldowns.delete(id);
     const flight = this.flights.get(id) ?? this.schedule(scope, scopeId, bucket);
     if (flight.requests >= 16) throw busy("此账号的额度刷新请求过多，请稍后再试。");
     flight.requests++;
@@ -157,14 +150,9 @@ export class QuotaStore {
         if (current() && flight.read) {
           const before = this.latestObservation(id);
           const update = await flight.read(current, this.generations.get(id) ?? this.generations.get(key(scope, scopeId)) ?? 0);
-          if (update && current() && this.acceptsFingerprint(scope, scopeId, update.accountFingerprint)) {
+          if (update && current() && this.latestObservation(id) === before) {
             const { bucket: _reportedBucket, ...report } = update;
-            const until = Date.parse(report.cooldownUntil ?? "");
-            const now = Date.now();
-            if (until > now) this.cooldowns.set(id, new Date(Math.min(until, now + MANUAL_COOLDOWN_MS)).toISOString());
-            if (this.latestObservation(id) === before)
-              this.record(scope, scopeId, { ...report, ...(bucket && { bucket }) }, until <= now || !Number.isFinite(until));
-            if (until > now) await this.persist().catch(() => console.warn("[throne:quota] Failed to save the quota cooldown."));
+            this.record(scope, scopeId, { ...report, ...(bucket && { bucket }) });
           }
         }
         return { snapshot: this.get(scope, scopeId, bucket) };
@@ -176,7 +164,7 @@ export class QuotaStore {
     return flight;
   }
 
-  record(scope: Scope, scopeId: string, update: HarnessQuotaUpdate, save = true): UnifiedQuotaSnapshot | null {
+  record(scope: Scope, scopeId: string, update: HarnessQuotaUpdate): UnifiedQuotaSnapshot | null {
     const snapshot = sanitize({ ...update, scope, scopeId });
     if (!snapshot || !this.acceptsFingerprint(scope, scopeId, snapshot.accountFingerprint)) return null;
     const { bucket } = snapshot;
@@ -184,14 +172,14 @@ export class QuotaStore {
     const previous = this.latestObservation(id);
     if (previous && (Date.parse(previous.checkedAt) > Date.parse(snapshot.checkedAt) || isDeepStrictEqual(previous, snapshot)))
       return this.get(scope, scopeId, bucket);
+    if (!this.setObservation(id, snapshot)) return this.get(scope, scopeId, bucket);
     const { checkedAt: _checkedAt, ...payload } = snapshot;
     const { checkedAt: _previousCheckedAt, ...previousPayload } = previous ?? {};
     const payloadSame = isDeepStrictEqual(previousPayload, payload);
-    this.setObservation(id, snapshot);
     const now = this.now();
     const shouldEmit = !payloadSame || now - (this.lastEmittedAt.get(id) ?? -Infinity) >= QUOTA_HEARTBEAT_MS;
     if (!shouldEmit) return this.get(scope, scopeId, bucket);
-    if (save) void this.persist().catch(() => console.warn("[throne:quota] Failed to save the quota cache."));
+    void this.persist().catch(() => console.warn("[throne:quota] Failed to save the quota cache."));
     this.lastEmittedAt.set(id, now);
     const projected = this.get(scope, scopeId, bucket)!;
     this.emit?.({ scope, scopeId, ...(bucket && { bucket }), snapshot: projected });
@@ -202,8 +190,13 @@ export class QuotaStore {
     return this.runtimeCooldowns.get(id) ?? this.items.get(id);
   }
 
-  private setObservation(id: string, snapshot: StoredQuotaSnapshot): void {
+  private setObservation(id: string, snapshot: StoredQuotaSnapshot): boolean {
     const previous = this.items.get(id);
+    const cooldown = this.runtimeCooldowns.get(id) ?? previous;
+    const inconclusive = snapshot.errorKind || snapshot.stale || snapshot.state === "unknown" || snapshot.state === "unsupported";
+    if (inconclusive && cooldown && cooldown.accountFingerprint === snapshot.accountFingerprint &&
+      isRuntimeQuotaCooldown(cooldown) && runtimeQuotaCooldownEndsAt(cooldown) > Date.now()) return false;
+
     if (isRuntimeQuotaCooldown(snapshot) && previous && previous.accountFingerprint === snapshot.accountFingerprint && !previous.errorKind &&
       previous.windows?.some(window => isPeriodicQuotaWindow(window, previous.source))) {
       this.runtimeCooldowns.set(id, snapshot);
@@ -211,6 +204,7 @@ export class QuotaStore {
       this.runtimeCooldowns.delete(id);
       this.items.set(id, snapshot);
     }
+    return true;
   }
 
   list({ scope }: { scope?: Scope } = {}): UnifiedQuotaSnapshot[] {
@@ -237,12 +231,11 @@ export class QuotaStore {
 
   get(scope: Scope, scopeId: string, bucket?: string, expectedFingerprint?: string): UnifiedQuotaSnapshot | null {
     const id = key(scope, scopeId, bucket);
-    const now = Date.now(), until = this.cooldowns.get(id);
+    const now = Date.now();
     const cooldown = this.runtimeCooldowns.get(id);
     const snapshot = cooldown && runtimeQuotaCooldownEndsAt(cooldown) > now ? cooldown : this.items.get(id);
     if (!snapshot || !this.acceptsFingerprint(scope, scopeId, snapshot.accountFingerprint, expectedFingerprint)) return null;
-    const { cooldownUntil, ...value } = projectQuotaSnapshot(snapshot, now);
-    return until && Date.parse(until) > now ? { ...value, cooldownUntil: until } : value;
+    return projectQuotaSnapshot(snapshot, now);
   }
 
   invalidate(scope: Scope, scopeId: string, bucket?: string): Promise<void> {
@@ -254,7 +247,7 @@ export class QuotaStore {
     const id = key(scope, scopeId, bucket);
     const keys = new Set([id]);
     if (bucket === undefined) {
-      for (const map of [this.items, this.runtimeCooldowns, this.flights, this.cooldowns, this.generations, this.lastEmittedAt])
+      for (const map of [this.items, this.runtimeCooldowns, this.flights, this.generations, this.lastEmittedAt])
         for (const candidate of map.keys()) if (candidate.startsWith(id + ":")) keys.add(candidate);
     }
     this.generations.set(id, ++this.generation);
@@ -264,8 +257,7 @@ export class QuotaStore {
       this.flights.delete(candidate);
       this.lastEmittedAt.delete(candidate);
       const runtime = this.runtimeCooldowns.delete(candidate);
-      const cooled = this.cooldowns.delete(candidate);
-      changed = this.items.delete(candidate) || runtime || cooled || changed;
+      changed = this.items.delete(candidate) || runtime || changed;
     }
     if (changed) await this.persist();
   }
@@ -278,8 +270,8 @@ export class QuotaStore {
   private persist(): Promise<void> {
     // Restore each scope's last successful observation before its temporary cooldown.
     return this.writer.run(() => writeJsonAtomic(this.file, { version: 1,
-      items: [...this.items.values(), ...this.runtimeCooldowns.values()].map(({ message, planLabel, consoleUrl, balanceBreakdown, burnRate, windows, cooldownUntil, ...row }) => ({
-        ...row, cooldownUntil: this.cooldowns.get(key(row.scope, row.scopeId, row.bucket)),
+      items: [...this.items.values(), ...this.runtimeCooldowns.values()].map(({ message, planLabel, consoleUrl, balanceBreakdown, burnRate, windows, ...row }) => ({
+        ...row,
         ...(windows && { windows: windows.map(({ key, usedPercent, remaining, limit, unit, resetsAt, windowMinutes }) =>
           ({ key, usedPercent, remaining, limit, unit, resetsAt, windowMinutes })) }),
       })),

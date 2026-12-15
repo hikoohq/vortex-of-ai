@@ -1425,6 +1425,9 @@
   align-items: center;
   gap: 8px;
   width: 100%;
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
   border: 0;
   padding: 0;
   background: transparent;
@@ -1433,8 +1436,20 @@
   cursor: pointer;
 }
 
+.sp-idw-usage-jump > :first-child {
+  flex: none;
+}
+
+.sp-idw-usage-jump > .sp-idw-truncate {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
 .sp-idw-usage-jump > .sp-mono {
+  flex: 0 1 42%;
+  min-width: 0;
   margin-left: auto;
+  text-align: right;
 }
 
 /* ── Shared AvatarField ── */

@@ -125,6 +125,47 @@ test("session context respects adapter capabilities, overrides, gateway models a
   finally { await tui.cleanup(); }
 });
 
+test("session and TUI launch use harness defaults on native routes and the selected gateway on gateway routes", async t => {
+  const { home, workspace, adapter, resources, call, confirm } = await setupSessions(t);
+  Object.assign(adapter.capabilities, { supportedModelProtocols: ["openai-chat"], reasoningEfforts: ["low", "high"], openTui: true });
+  await writeResource(home, "gateway", "external", { entryKind: "external", protocol: "openai-chat",
+    endpoint: "https://fixture.invalid/v1", defaultModel: "gateway-model" });
+  await writeResource(home, "identity", "daily", { harness: "local" });
+  await writeResource(home, "identity", "routed", { harness: "local", gateway: "external", model: "" });
+  await confirm();
+  const open = async (ref: Record<string, unknown>, extra = {}) => {
+    const { id } = await call<{ id: string }>("sessions.open", { ...ref, cwd: workspace, extra });
+    const options = adapter.opened.at(-1)!;
+    await call("harness.closeSession", { sessionId: id });
+    return options;
+  };
+  const implicit = await open({ harness: "local" });
+  for (const field of ["model", "reasoningEffort"]) assert.equal(Object.hasOwn(implicit, field), false);
+
+  await writeResource(home, "harness", "local", { defaultModel: "native-model", defaultReasoningEffort: "high" });
+  for (const [ref, extra, model, effort] of [
+    [{ harness: "local" }, {}, "native-model", "high"],
+    [{ identity: "daily" }, {}, "native-model", "high"],
+    [{ identity: "daily" }, { model: "override-model", reasoningEffort: "low" }, "override-model", "low"],
+    [{ identity: "routed" }, {}, "gateway-model", undefined],
+    [{ identity: "routed" }, { reasoningEffort: "low" }, "gateway-model", "low"],
+    [{ identity: "routed" }, { reasoningEffort: "unsupported" }, "gateway-model", undefined],
+  ] as const) {
+    const options = await open(ref, extra);
+    assert.deepEqual([options.model, options.reasoningEffort], [model, effort]);
+  }
+  const prepare = t.mock.fn(async (_input: HarnessTuiPrepareOptions) => ({ args: [], env: {}, mode: "resume" as const }));
+  adapter.prepareTuiLaunch = prepare;
+  for (const [identity, model, effort] of [["daily", "native-model", "high"], ["routed", "gateway-model", undefined]] as const) {
+    const plan = await resources.plan({ identity, cwd: workspace }, owner, "open");
+    const tui = await prepareTuiLaunch(plan, adapter);
+    try {
+      const { options } = prepare.mock.calls.at(-1)!.arguments[0];
+      assert.deepEqual([options.model, options.reasoningEffort], [model, effort]);
+    } finally { await tui.cleanup(); }
+  }
+});
+
 test("core archives only an owned, closed record using its original Harness profile", async (t) => {
   const f = await setupSessions(t);
   await f.confirm();

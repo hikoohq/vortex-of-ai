@@ -35,6 +35,11 @@ export type HarnessReleaseTier = "ga" | "beta" | "launcher-only";
 export type HarnessQuotaMode = "offline" | "manual-online";
 export type HarnessQuotaBucketMode = "shared" | "model-family";
 
+export interface HarnessDefaults {
+  defaultModel?: string;
+  defaultReasoningEffort?: string;
+}
+
 export interface HarnessCapabilities {
   nativeCommands?: readonly HarnessNativeCommand[];
   /** Honest public release tier presented in capability matrices and detail views. */

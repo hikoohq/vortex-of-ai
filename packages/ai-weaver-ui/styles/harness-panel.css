@@ -72,7 +72,9 @@
 
 .sp-harness-usage-list {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: var(--sp-space-2, 8px);
+  min-width: 0;
   margin: 0;
   padding: 0;
   list-style: none;
@@ -84,6 +86,8 @@
   align-items: center;
   justify-content: space-between;
   gap: var(--sp-space-2, 8px);
+  min-width: 0;
+  max-width: 100%;
   padding: var(--sp-space-2, 8px) var(--sp-space-3, 12px);
   border: 1px solid var(--sp-line);
   border-radius: var(--sp-radius-s);

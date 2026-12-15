@@ -5,6 +5,7 @@ import { useUiBridge, useUiLocale } from "./bridge.js";
 import { Button, Notice } from "./controls.js";
 import { formatVortexError } from "./errors.js";
 import { Field, Select, type SelectOptionItem } from "./inputs.js";
+import { cmodelTr } from "./cascading-model-messages.js";
 import { ContextWindowOverrideField, ModelOverrideField, useModelAndEffortData } from "./model-effort-fields.js";
 import {
   buildGroupedGatewayOptions,
@@ -18,7 +19,13 @@ import { LightDialog } from "./surfaces.js";
 import { resolveInheritedContextWindow, suggestForkedIdentityId } from "./identity-workbench/model.js";
 
 export interface DeriveCatalogResponse {
-  harnesses: Array<{ id: string; name: string; targetId: string }>;
+  harnesses: Array<{
+    id: string;
+    name: string;
+    targetId: string;
+    defaultModel?: string;
+    defaultReasoningEffort?: string;
+  }>;
   gateways: Array<{
     id: string;
     name: string;
@@ -90,6 +97,7 @@ export function resolveQuickDerivePreviewModel(input: {
   gatewayId: string;
   accountId: string;
   preferredGatewayDefault?: string;
+  harnessDefaultModel?: string;
   candidates: readonly { id: string }[];
   selectedSource?: Pick<DerivedIdentityResult, "model" | "gateway" | "accountId"> | null;
   allowModelOverride?: boolean;
@@ -105,7 +113,8 @@ export function resolveQuickDerivePreviewModel(input: {
         ? input.supply === "account" && input.accountId === input.selectedSource.accountId
         : input.supply === "native");
   const gwDefault = input.supply === "gateway" ? (input.preferredGatewayDefault?.trim() || undefined) : undefined;
-  const inheritedFromDerive = sameRoute ? (sourceModel ?? gwDefault) : gwDefault;
+  const baseDefault = input.supply !== "gateway" ? (input.harnessDefaultModel?.trim() || undefined) : undefined;
+  const inheritedFromDerive = sameRoute ? (sourceModel ?? gwDefault ?? baseDefault) : (gwDefault ?? baseDefault);
   const uniqueDiscovered =
     input.supply !== "gateway" && input.candidates.length === 1
       ? (input.candidates[0]?.id.trim() || undefined)
@@ -302,6 +311,7 @@ export function QuickDeriveIdentityDialog({
     readOnly: !open || loading || submitting,
     invoke: invokeProp,
   });
+  const activeHarnessRecord = (catalog?.harnesses ?? []).find((h) => h.id === activeHarnessId);
   const { effectiveModel, inheritedPlaceholderModel } = resolveQuickDerivePreviewModel({
     mode,
     model,
@@ -309,6 +319,7 @@ export function QuickDeriveIdentityDialog({
     gatewayId,
     accountId,
     preferredGatewayDefault: preferredGwDefault,
+    harnessDefaultModel: activeHarnessRecord?.defaultModel,
     candidates: modelData.candidates,
     selectedSource,
     allowModelOverride: !modelOverrideUnsupported,
@@ -383,10 +394,17 @@ export function QuickDeriveIdentityDialog({
             value={modelOverrideUnsupported ? "" : model}
             onChange={(val) => { setModel(val); setError(""); }}
             candidates={modelData.candidates}
-            defaultModelHint={supply === "gateway" ? preferredGwDefault : undefined}
+            defaultModelHint={supply === "gateway" ? preferredGwDefault : activeHarnessRecord?.defaultModel}
             placeholder={
-              inheritedPlaceholderModel ||
-              tr("shared.identity.inheritPlaceholder", "留空沿用默认")
+              inheritedPlaceholderModel
+                ? supply === "gateway"
+                  ? cmodelTr("shared.cmodel.inheritGatewayCreate", "留空使用创建时的网关默认（{value}）", {
+                      value: inheritedPlaceholderModel,
+                    })
+                  : cmodelTr("shared.cmodel.inheritBaseModel", "留空继承基类默认（{value}）", {
+                      value: inheritedPlaceholderModel,
+                    })
+                : tr("shared.identity.inheritPlaceholder", "留空沿用默认")
             }
             loading={modelData.loading}
             disabled={submitting}
