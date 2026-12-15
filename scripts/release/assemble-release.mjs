@@ -43,10 +43,16 @@ const readJson = async (file) => JSON.parse(await readFile(file, "utf8"));
 const runPnpm = (args, opts) => {
   if (process.platform === "win32") {
     const execPath = process.env.npm_execpath;
-    if (!execPath?.endsWith(".cjs") || !existsSync(execPath)) {
-      throw new Error("Windows assembly requires npm_execpath to point to an existing pnpm.cjs file.");
+    if (!execPath || !existsSync(execPath)) {
+      throw new Error("Windows assembly requires npm_execpath to point to an existing pnpm.cjs or pnpm.exe file.");
     }
-    return execFileSync(process.execPath, [resolve(execPath), ...args], opts);
+    if (/\.cjs$/i.test(execPath)) {
+      return execFileSync(process.execPath, [resolve(execPath), ...args], opts);
+    }
+    if (/\.exe$/i.test(execPath)) {
+      return execFileSync(resolve(execPath), args, opts);
+    }
+    throw new Error("Windows assembly requires npm_execpath to point to an existing pnpm.cjs or pnpm.exe file.");
   }
   return execFileSync("pnpm", args, opts);
 };

@@ -97,10 +97,11 @@ try {
   const stage = join(temp, "app");
   const cmd = process.env.npm_execpath;
   if (!cmd) throw Error("Run this command through pnpm.");
+  const isWinExe = process.platform === "win32" && /\.exe$/i.test(cmd);
   const child = spawn(
-    process.execPath,
+    isWinExe ? cmd : process.execPath,
     [
-      cmd,
+      ...(isWinExe ? [] : [cmd]),
       "--config.node-linker=hoisted",
       "--config.inject-workspace-packages=true",
       "--filter",
@@ -378,7 +379,18 @@ try {
     }
     if (values.dmg) {
       const dmgPath = path + ".dmg";
-      await run("hdiutil", ["create", "-volname", appName, "-srcfolder", app, "-format", "ULFO", dmgPath]);
+      for (let attempt = 1; attempt <= 4; attempt++) {
+        try {
+          await run("hdiutil", ["create", "-volname", appName, "-srcfolder", app, "-format", "ULFO", dmgPath]);
+          break;
+        } catch (err) {
+          const text = [err?.message, err?.stderr, err?.stdout].filter(Boolean).join("\n");
+          if (attempt === 4 || !/Resource busy|temporarily unavailable/i.test(text)) throw err;
+          await rm(dmgPath, { force: true }).catch(() => {});
+          console.warn(`[pack-desktop] hdiutil create hit transient Resource busy (attempt ${attempt}/4); retrying in ${attempt * 4}s...`);
+          await sleep(attempt * 4_000);
+        }
+      }
       if (values.identity && values.identity !== "-") {
         await run("codesign", ["--force", "--sign", values.identity, "--timestamp", dmgPath]);
         await run("codesign", ["--verify", "--verbose=2", dmgPath]);
