@@ -1,0 +1,183 @@
+/* Seal-style avatar: one character in a small seal-red square.
+   Secretaries and members share it; the user and system speakers use the ink tone. */
+
+.sp-avatar {
+  --sp-avatar-size: 28px;
+  --sp-avatar-tone: var(--sp-seal, #9e4536);
+  --sp-avatar-line: #9e45369e;
+  --sp-avatar-bg: #9e45360f;
+  position: relative;
+  display: inline-grid;
+  flex: none;
+  place-items: center;
+  width: var(--sp-avatar-size);
+  height: var(--sp-avatar-size);
+  border: 1.5px solid var(--sp-avatar-line);
+  border-radius: 5px;
+  background: var(--sp-avatar-bg);
+  color: var(--sp-avatar-tone);
+  font-family: var(--sp-font-title, serif);
+  font-size: calc(var(--sp-avatar-size) * .52);
+  font-weight: 600;
+  line-height: 1;
+}
+
+.sp-avatar.is-latin {
+  font-family: var(--sp-font-body, inherit);
+  font-size: calc(var(--sp-avatar-size) * .4);
+  letter-spacing: -.02em;
+}
+
+.sp-avatar--xs {
+  --sp-avatar-size: 18px;
+  border-width: 1px;
+  border-radius: 4px;
+}
+
+.sp-avatar--s {
+  --sp-avatar-size: 20px;
+  border-width: 1px;
+  border-radius: 4px;
+}
+
+.sp-avatar--l {
+  --sp-avatar-size: 40px;
+  border-radius: 7px;
+}
+
+.sp-avatar--xl {
+  --sp-avatar-size: 56px;
+  border-radius: 9px;
+}
+
+.sp-avatar--circle {
+  border-radius: 50%;
+}
+
+.sp-avatar--image {
+  background: var(--sp-paper-sunken, #efe6d6);
+}
+
+.sp-avatar--gold {
+  --sp-avatar-tone: var(--sp-gold, #a87435);
+  --sp-avatar-line: #a87435a3;
+  --sp-avatar-bg: #a874350f;
+}
+
+.sp-avatar--ink {
+  --sp-avatar-tone: var(--sp-ink-2, #62584b);
+  --sp-avatar-line: #62584b80;
+  --sp-avatar-bg: #62584b0d;
+}
+
+.sp-avatar > img {
+  width: 100%;
+  height: 100%;
+  border-radius: inherit;
+  object-fit: cover;
+}
+
+.sp-avatar[data-status]::after {
+  content: "";
+  position: absolute;
+  right: -4px;
+  bottom: -4px;
+  width: 9px;
+  height: 9px;
+  border: 2px solid var(--sp-paper, #f9f3e7);
+  border-radius: 50%;
+  background: var(--sp-tone-idle, #9a8e7c);
+}
+
+.sp-avatar[data-status="working"]::after { background: var(--sp-tone-working, #46679f); }
+.sp-avatar[data-status="waiting"]::after { background: var(--sp-tone-waiting, #b7791f); }
+.sp-avatar[data-status="ok"]::after { background: var(--sp-tone-ok, #4d7c56); }
+.sp-avatar[data-status="error"]::after { background: var(--sp-tone-error, #a6473a); }
+
+.sp-avatar-stack {
+  display: inline-flex;
+  align-items: center;
+}
+
+.sp-avatar-stack > .sp-avatar + .sp-avatar {
+  margin-left: -6px;
+  box-shadow: 0 0 0 2px var(--sp-paper, #f9f3e7);
+}
+
+/* 1.1 night mode: lighter seal lines that still read on dark blue. */
+:root[data-sp-theme="night"] .sp-avatar {
+  --sp-avatar-line: rgba(242, 165, 142, .6);
+  --sp-avatar-bg: rgba(242, 165, 142, .08);
+}
+:root[data-sp-theme="night"] .sp-avatar--gold {
+  --sp-avatar-line: rgba(216, 189, 134, .62);
+  --sp-avatar-bg: rgba(216, 189, 134, .08);
+}
+:root[data-sp-theme="night"] .sp-avatar--ink {
+  --sp-avatar-line: rgba(176, 192, 255, .45);
+  --sp-avatar-bg: rgba(176, 192, 255, .06);
+}
+
+/* Inline avatar preview used in install diff tables and 3-way merge drawers. */
+.sp-avatar-value {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+
+.sp-avatar-value.is-expanded {
+  align-items: flex-start;
+}
+
+.sp-avatar-value-trigger {
+  display: inline-flex;
+  flex: none;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  border-radius: 9px;
+  cursor: zoom-in;
+  line-height: 0;
+  transition: transform 140ms ease, box-shadow 140ms ease;
+}
+
+.sp-avatar-value.is-expanded .sp-avatar-value-trigger {
+  cursor: zoom-out;
+}
+
+.sp-avatar-value-trigger:hover:not(:disabled) {
+  transform: translateY(-1px);
+  box-shadow: 0 3px 10px rgba(0, 0, 0, 0.12);
+}
+
+.sp-avatar-value-trigger:focus-visible {
+  outline: 2px solid var(--sp-accent, var(--sp-gold, #a87435));
+  outline-offset: 2px;
+}
+
+.sp-avatar-value-trigger:disabled {
+  cursor: default;
+}
+
+.sp-avatar-value-body {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+}
+
+.sp-avatar-value-meta {
+  color: var(--sp-ink);
+  font-size: var(--sp-text-data-small);
+  overflow-wrap: anywhere;
+}
+
+.sp-avatar-value--invalid .sp-avatar-value-meta {
+  color: var(--sp-tone-waiting, #b7791f);
+}
+
+.sp-avatar-value-hint {
+  color: var(--sp-ink-3);
+  font-size: var(--sp-text-data-tiny);
+}

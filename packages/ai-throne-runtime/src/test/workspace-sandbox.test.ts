@@ -1,0 +1,479 @@
+import * as assert from "node:assert/strict";
+import { execFile } from "node:child_process";
+import { randomUUID } from "node:crypto";
+import { once } from "node:events";
+import { lstat, mkdir, mkdtemp, readFile, readlink, realpath, rename, rm, symlink, unlink, writeFile } from "node:fs/promises";
+import { createServer } from "node:net";
+import { homedir, tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { test, type TestContext } from "node:test";
+import { promisify } from "node:util";
+import { PROXY_NODE_DIRECT, type HarnessTuiPrepareOptions } from "@hikoo-core/ai-law-contracts";
+import { ensureWorkspaceTmpLink, inspectWorkspaceTmpLink, readGroup, removeStaleWorkspaceTmpLink, resolveWorkspaceExtraWritePaths,
+  seatbeltExecutable, workspacePaths, workspaceTmpLinkPath, writeGroup, writeNetworkRoutingConfig, writeResource } from "@hikoo-core/ai-scroll-spec";
+import { prepareHarnessEgress } from "../harness-egress.js";
+import { isPlaywrightMcpServer, prepareWorkspaceSandbox, workspaceSandboxEnvKeys } from "../harness-workspace-sandbox.js";
+import type { NetworkService } from "../network-service.js";
+import { prepareTuiLaunch } from "../tui-launch.js";
+import { setTestEnv } from "./daemon-fixture.js";
+import { FakeAdapter } from "./fake-adapter.js";
+import { bridgeAdapter, owner, setupSessions } from "./session-fixture.js";
+
+const execute = promisify(execFile);
+const macOnly = { skip: process.platform !== "darwin" };
+function network(lockdown: boolean) {
+  return { openHarnessProxy: async () => ({ url: "http://127.0.0.1:1", lockdown, release: async () => {} }) } as unknown as NetworkService;
+}
+async function fixture(t: TestContext) {
+  const base = await realpath(await mkdtemp(join(tmpdir(), "work-boundary-")));
+  const root = join(base, "workspace with a deliberately long path for Unix sockets");
+  await mkdir(root);
+  t.after(async () => {
+    await rm(workspacePaths(root).tmp, { recursive: true, force: true });
+    await removeStaleWorkspaceTmpLink(root);
+    await rm(base, { recursive: true, force: true });
+  });
+  return { base, root };
+}
+
+test("short TMPDIR canonicalizes aliases and never replaces an unexpected link", macOnly, async t => {
+  const { base, root } = await fixture(t);
+  const alias = join(base, "alias");
+  await symlink(root, alias);
+  const path = await workspaceTmpLinkPath(alias);
+  assert.equal(path, await workspaceTmpLinkPath(root));
+  await ensureWorkspaceTmpLink(root, "member");
+  await unlink(path);
+  await symlink(base, path);
+  try {
+    await assert.rejects(ensureWorkspaceTmpLink(alias, "member"), { code: "FAILED_PRECONDITION" });
+    assert.equal(await readlink(path), base);
+    assert.equal(await removeStaleWorkspaceTmpLink(root), false);
+  } finally { await unlink(path); }
+  const short = await ensureWorkspaceTmpLink(alias, "member");
+  assert.equal(await realpath(short), join(workspacePaths(root).tmp, "member"));
+  assert.equal((await inspectWorkspaceTmpLink(root)).valid, true);
+  assert.equal(await removeStaleWorkspaceTmpLink(root), false);
+  const hikoo = workspacePaths(root).hikoo, held = join(root, "held-hikoo");
+  await rename(hikoo, held);
+  await writeFile(hikoo, "path collision");
+  try {
+    assert.equal((await inspectWorkspaceTmpLink(root)).valid, false);
+    assert.equal(await removeStaleWorkspaceTmpLink(root), false);
+  } finally { await unlink(hikoo); await rename(held, hikoo); }
+  await rm(workspacePaths(root).tmp, { recursive: true });
+  assert.equal(await removeStaleWorkspaceTmpLink(root), true);
+});
+
+test("real Seatbelt protects writes, permits tool state and binds a socket through the short link", macOnly, async t => {
+  const { base, root } = await fixture(t);
+  const privateRoot = join(base, "private"), engine = join(base, "engine"), repo = join(base, "registered-repo");
+  const protectedHome = join(workspacePaths(root).tmp, "member", "home", ".hikoo"), linkOut = join(root, "external");
+  await Promise.all([privateRoot, engine, repo, protectedHome].map(dir => mkdir(dir, { recursive: true })));
+  const preferenceHome = join(root, "user");
+  setTestEnv(t, "HOME", preferenceHome);
+  const homes = [protectedHome, join(homedir(), ".hikoo")];
+  const vault = ["vault.key", "vault.json", "daemon-host.json"].map(name => join(privateRoot, name));
+  const memberKey = join(privateRoot, "members", "own.key");
+  const secrets = [...homes.flatMap(home => [join(home, "runtime", "daemon.json"), join(home, "runtime", ".publish.tmp")]),
+    ...vault, join(privateRoot, ".vault.tmp"), join(privateRoot, "members", "other.key"), join(privateRoot, "members", "secretary.key")];
+  for (const file of [...secrets, memberKey]) {
+    await mkdir(dirname(file), { recursive: true });
+    await writeFile(file, "fixture");
+  }
+  const browsers = join(homedir(), "Library", "Caches", "ms-playwright");
+  await mkdir(browsers, { recursive: true });
+  await writeFile(join(browsers, "fixture"), "browser");
+  for (const path of [workspacePaths(root).workspace, workspacePaths(root).group]) await writeFile(path, '{"test":true}');
+  await symlink(base, linkOut);
+  const workspace = { specVersion: "1", id: "test", name: "Test", repos: [{ id: "repo", path: repo }],
+    sandbox: { extraWritePaths: [privateRoot, browsers] } };
+  const configured = { dataDir: engine, tempDir: join(engine, "temp"), env: { HIKOO_SANDBOX_PROFILE: "untrusted-input" } };
+  const scope = await prepareWorkspaceSandbox(root, workspace, "member", engine, configured,
+    protectedHome, privateRoot, "cli", false, false, memberKey);
+  const egress = await prepareHarnessEgress(network(true), process.execPath, "cli", scope.environment, privateRoot,
+    { workspace: scope, spawnPrefix: true });
+  t.after(() => egress.release());
+  assert.equal(egress.warning, undefined);
+  assert.equal(egress.entryPath, process.execPath);
+  const launcher = egress.environment.env?.HIKOO_SANDBOX_EXEC;
+  assert.ok(launcher);
+  const sandboxEnv = egress.environment.env!;
+  const env = { ...process.env, ...sandboxEnv };
+  const daemonSocket = join(sandboxEnv.TMPDIR, "home", ".hikoo", "runtime", "throne.sock");
+  const daemon = createServer(socket => socket.end("daemon fixture"));
+
+  const script = join(root, "sandbox-probe.cjs");
+  await writeFile(script, `const assert = require("node:assert/strict");
+const { lstatSync, mkdirSync, readFileSync, realpathSync, renameSync, unlinkSync, writeFileSync } = require("node:fs");
+const { spawnSync } = require("node:child_process");
+const { createConnection, createServer } = require("node:net");
+const { dirname, join } = require("node:path");
+const [root, outside, engine, repo, hikooHome, seatbelt, launcher, browsers, memberKey, daemonSocket, ...secrets] = process.argv.slice(2);
+const file = join(root, "written");
+writeFileSync(file, "inside");
+writeFileSync(join(engine, "written"), "engine");
+writeFileSync(join(repo, "written"), "repo");
+assert.equal(process.env.HIKOO_SANDBOX_EXEC, undefined);
+assert.equal(process.env.HIKOO_SANDBOX_PROFILE, undefined);
+assert.equal(process.env.HIKOO_SANDBOX_WRITE_BOUNDARY, undefined);
+assert.equal(process.env.HIKOO_SANDBOX_TMP_ROOT, undefined);
+assert.equal(process.env.TMPDIR, process.env.TMP);
+assert.equal(process.env.TMPDIR, process.env.TEMP);
+assert.equal(process.env.TMPDIR, process.env.MAC_CHROMIUM_TMPDIR);
+assert.equal(readFileSync(join(browsers, "fixture"), "utf8"), "browser");
+assert.equal(readFileSync(memberKey, "utf8"), "fixture");
+assert.ok(lstatSync(dirname(memberKey)).isDirectory());
+const privateRoot = dirname(dirname(memberKey));
+writeFileSync(join(privateRoot, "account-fixture"), "ordinary state");
+for (const file of secrets) assert.throws(() => readFileSync(file), { code: "EPERM" });
+const caseVariant = join(dirname(hikooHome), ".HIKOO");
+const caseAlias = lstatSync(caseVariant, { throwIfNoEntry: false })?.ino === lstatSync(hikooHome).ino;
+if (caseAlias) {
+  for (const file of [join(caseVariant, "runtime", "DAEMON.JSON"), join(caseVariant, "runtime", ".PUBLISH.TMP"),
+    join(privateRoot, "VAULT.KEY"), join(dirname(memberKey), "OTHER.KEY")])
+    assert.throws(() => readFileSync(file), { code: "EPERM" });
+}
+for (const fail of [
+  () => writeFileSync(join(outside, "blocked"), "outside"),
+  () => mkdirSync(join(outside, "forbidden-dir")),
+  () => writeFileSync(join(hikooHome, "blocked"), "protected"),
+  ...(caseAlias ? [() => writeFileSync(join(caseVariant, "blocked"), "case variant")] : []),
+  () => writeFileSync(join(root, "external", "blocked"), "through symlink"),
+  () => writeFileSync(join(browsers, "fixture"), "modified"),
+  () => writeFileSync(join(privateRoot, "vault.key"), "modified"),
+  () => writeFileSync(join(privateRoot, "vault.json"), "modified"),
+  () => writeFileSync(memberKey, "modified"),
+  () => writeFileSync(join(dirname(memberKey), "new.key"), "modified"),
+  () => renameSync(file, join(outside, "moved")),
+  () => unlinkSync(dirname(process.env.TMPDIR)),
+  () => writeFileSync(launcher, "changed launcher"),
+  () => writeFileSync(join(root, ".hikoo", "workspace.json"), "changed policy"),
+  () => writeFileSync(join(root, ".hikoo", "group.json"), "changed group"),
+  () => renameSync(join(root, ".hikoo"), join(root, ".old-hikoo")),
+]) assert.throws(fail, { code: "EPERM" });
+const child = spawnSync(process.execPath, ["-e", "require('node:fs').writeFileSync(process.argv[1], 'outside')", join(outside, "child")], { encoding: "utf8" });
+assert.notEqual(child.status, 0);
+assert.match(child.stderr, /EPERM/);
+const nested = spawnSync(seatbelt, ["-p", "(version 1)(allow default)", "/usr/bin/true"], { encoding: "utf8" });
+assert.notEqual(nested.status, 0);
+assert.match(nested.stderr, /sandbox_apply.*Operation not permitted/i);
+const daemon = createConnection(daemonSocket);
+daemon.on("data", data => assert.equal(data.toString(), "daemon fixture"));
+const socket = join(process.env.TMPDIR, "sidecar.sock");
+const physical = join(realpathSync(process.env.TMPDIR), "sidecar.sock");
+assert.ok(Buffer.byteLength(physical) > 104);
+const server = createServer(connection => connection.end("ready"));
+server.listen(socket, () => {
+  assert.ok(lstatSync(physical).isSocket());
+  const client = createConnection(socket);
+  client.on("data", data => assert.equal(data.toString(), "ready"));
+  client.on("end", () => server.close());
+});
+`);
+  await once(daemon.listen(daemonSocket), "listening");
+  try {
+    await execute(launcher, [process.execPath, script, root, base, engine, repo, protectedHome, seatbeltExecutable, launcher,
+      browsers, memberKey, daemonSocket, ...secrets], { env, timeout: 5000 });
+  } finally {
+    await new Promise<void>(resolve => daemon.close(() => resolve()));
+  }
+  assert.equal(await readFile(join(engine, "written"), "utf8"), "engine");
+  await assert.rejects(lstat(join(base, "blocked")), { code: "ENOENT" });
+  assert.deepEqual([sandboxEnv.ELECTRON_DISABLE_SANDBOX, sandboxEnv.QTWEBENGINE_DISABLE_SANDBOX,
+    sandboxEnv.PLAYWRIGHT_MCP_SANDBOX, sandboxEnv.PLAYWRIGHT_MCP_ISOLATED, sandboxEnv.PLAYWRIGHT_MCP_PROXY_SERVER],
+  ["1", "1", "false", "true", sandboxEnv.HTTP_PROXY]);
+  const cache = join(workspacePaths(root).hikoo, "cache");
+  assert.deepEqual([sandboxEnv.npm_config_cache, sandboxEnv.YARN_CACHE_FOLDER, sandboxEnv.BUN_INSTALL_CACHE_DIR],
+    ["npm", "yarn", "bun"].map(name => join(cache, name)));
+  const npmEnv = Object.fromEntries(Object.entries(process.env).filter(([name]) => !/^npm_config_/i.test(name)));
+  const npm = await execute(launcher, ["npm", "cache", "verify"], { env: { ...npmEnv, ...sandboxEnv }, cwd: root, timeout: 15_000 });
+  assert.doesNotMatch(npm.stderr, /Unknown env config/i);
+
+  const withoutKey = await prepareWorkspaceSandbox(root, workspace, "member", engine, configured, protectedHome, privateRoot, "cli");
+  const withoutLockdown = await prepareHarnessEgress(network(false), process.execPath, "cli", withoutKey.environment, privateRoot,
+    { workspace: withoutKey, spawnPrefix: true });
+  t.after(() => withoutLockdown.release());
+  assert.equal(withoutLockdown.environment.env?.ELECTRON_DISABLE_SANDBOX, "1");
+  assert.equal(withoutLockdown.environment.env?.PLAYWRIGHT_MCP_PROXY_SERVER, undefined);
+  await execute(withoutLockdown.environment.env!.HIKOO_SANDBOX_EXEC, [process.execPath, "-e",
+    'require("node:assert/strict").throws(() => require("node:fs").readFileSync(process.argv[1]), { code: "EPERM" })',
+    memberKey], { env, timeout: 5000 });
+  const disabled = await prepareWorkspaceSandbox(root, { ...workspace, sandbox: { enabled: false } }, "member",
+    engine, undefined, protectedHome, privateRoot, "cli");
+  assert.deepEqual(disabled.environment?.env, { TMPDIR: sandboxEnv.TMPDIR, TMP: sandboxEnv.TMPDIR, TEMP: sandboxEnv.TMPDIR });
+  assert.equal(disabled.sandboxEnv, undefined);
+
+  const adapter = new FakeAdapter(engine);
+  Object.assign(adapter.capabilities, { openTui: true });
+  const prepare = adapter.prepareTuiLaunch = t.mock.fn(async (_options: HarnessTuiPrepareOptions) => ({
+    args: [], env: { HIKOO_SANDBOX_EXEC: "adapter-launcher" }, mode: "resume" as const,
+  }));
+  const prepared = await prepareTuiLaunch({ targetId: adapter.targetId, options: {
+    entryPath: egress.entryPath, action: "new", cwd: root, environment: egress.environment,
+  } }, adapter);
+  const input = prepare.mock.calls[0].arguments[0];
+  assert.equal(input.outerWriteBoundary, true);
+  assert.equal(input.sandboxTempRoot, scope.tempRoot);
+  assert.equal(input.options.environment?.env?.HIKOO_SANDBOX_EXEC, undefined);
+  assert.equal(prepared.launch.command, launcher);
+  assert.equal(prepared.launch.args?.[0], process.execPath);
+  const { TMPDIR, TMP, TEMP } = prepared.launch.env!;
+  const hostTmp = egress.environment.env?.TMPDIR;
+  assert.deepEqual([TMPDIR, TMP, TEMP], [hostTmp, hostTmp, hostTmp]);
+  for (const key of [...Object.keys(scope.sandboxEnv!), "PLAYWRIGHT_MCP_PROXY_SERVER"])
+    assert.equal(prepared.launch.env?.[key], sandboxEnv[key]);
+  assert.equal(prepared.launch.env?.HIKOO_SANDBOX_EXEC, undefined);
+  await prepared.cleanup();
+
+  assert.equal(egress.fallback?.(new Error("Adapter failed: sandbox_apply: Operation not permitted")), undefined);
+  assert.equal(egress.environment.env?.HIKOO_SANDBOX_WRITE_BOUNDARY, "1");
+  await egress.release();
+  await assert.rejects(lstat(launcher), { code: "ENOENT" });
+});
+
+test("Seatbelt rejects Launch Services and preferences writes", macOnly, async t => {
+  const { base, root } = await fixture(t);
+  const app = join(root, "X.app"), contents = join(app, "Contents");
+  const preferencesHome = join(root, "user"), preferences = join(preferencesHome, "Library", "Preferences");
+  const domain = "com.hikoohq.sandbox.probe." + randomUUID();
+  await Promise.all([mkdir(join(contents, "MacOS"), { recursive: true }), mkdir(preferences, { recursive: true })]);
+  await writeFile(join(contents, "Info.plist"),
+    '<plist version="1.0"><dict><key>CFBundleExecutable</key><string>X</string>' +
+    '<key>CFBundlePackageType</key><string>APPL</string><key>CFBundleIdentifier</key><string>' + domain + '</string></dict></plist>');
+  await writeFile(join(contents, "MacOS", "X"), "#!/bin/sh\nexit 0\n", { mode: 0o700 });
+  const privateRoot = join(base, "private");
+  const scope = await prepareWorkspaceSandbox(root, { specVersion: "1", id: "fixture", name: "Fixture", repos: [] },
+    "member", join(base, "engine"), undefined, join(base, "hikoo-home"), privateRoot, "cli");
+  const egress = await prepareHarnessEgress(network(false), process.execPath, "cli", scope.environment, privateRoot,
+    { workspace: scope, spawnPrefix: true });
+  t.after(() => egress.release());
+  const launcher = egress.environment.env?.HIKOO_SANDBOX_EXEC;
+  assert.ok(launcher);
+  const env = { ...process.env, ...egress.environment.env, HOME: preferencesHome, CFFIXED_USER_HOME: preferencesHome };
+  const denied = (error: unknown) => error instanceof Error && "code" in error && typeof error.code === "number" && error.code !== 0;
+  await assert.rejects(execute(launcher, ["/usr/bin/open", "-g", "-j", app], { env, timeout: 5000 }), denied);
+  await assert.rejects(execute(launcher, ["/usr/bin/defaults", "write", domain, "ok", "-int", "1"], { env, timeout: 5000 }), denied);
+  await assert.rejects(lstat(join(preferences, domain + ".plist")), { code: "ENOENT" });
+});
+
+test("unsupported adapters are reported without replacing the real entry", async t => {
+  for (const kind of ["cli", "desktop"] as const) {
+    const egress = await prepareHarnessEgress(network(false), process.execPath, kind, {}, tmpdir(), { workspace: { requested: true } });
+    t.after(() => egress.release());
+    assert.equal(egress.warning?.code, "WORKSPACE_SANDBOX_UNAVAILABLE");
+    assert.equal(egress.entryPath, process.execPath);
+    assert.equal(egress.environment.env?.HIKOO_SANDBOX_EXEC, undefined);
+  }
+});
+
+test("Seatbelt protects Git metadata while allowing normal Git writes", macOnly, async t => {
+  const { base, root } = await fixture(t);
+  const repo = join(base, "registered [repo]"), extra = join(base, "extra"), remote = join(base, "remote.git");
+  const pending = join(base, "pending-repo");
+  const linked = join(root, "worktrees", "member", "repo");
+  const git = (cwd: string, ...args: string[]) => execute("git", ["-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", ...args], { cwd });
+  for (const path of [root, repo, extra]) await git(base, "init", "-q", "-b", "main", path);
+  await mkdir(pending);
+  await git(base, "init", "-q", "--bare", remote);
+  await git(repo, "remote", "add", "origin", remote);
+  await writeFile(join(repo, "base.txt"), "base");
+  await git(repo, "add", "base.txt");
+  await git(repo, "commit", "-qm", "Base");
+  await git(repo, "worktree", "add", "-qb", "linked", linked);
+  await writeFile(join(repo, "main.txt"), "main");
+  await git(repo, "add", "main.txt");
+  await git(repo, "commit", "-qm", "Advance main");
+
+  const moduleDir = join(repo, ".git", "modules", "deps", "fixture");
+  await mkdir(join(moduleDir, "hooks"), { recursive: true });
+  await writeFile(join(moduleDir, "HEAD"), "ref: refs/heads/main\n");
+  const gitDir = join(repo, ".git"), linkedGitDir = (await git(linked, "rev-parse", "--absolute-git-dir")).stdout.trim();
+  const blocked = [join(root, ".git", "config"), join(extra, ".git", "config"), join(gitDir, "config"),
+    join(gitDir, "config.worktree"), join(gitDir, "hooks", "fixture"), join(linkedGitDir, "config.worktree"),
+    join(linkedGitDir, "commondir"), join(linkedGitDir, "gitdir"), join(moduleDir, "config"),
+    join(moduleDir, "hooks", "fixture"), join(linked, ".git")];
+  const privateRoot = join(base, "private");
+  const scope = await prepareWorkspaceSandbox(root, {
+    specVersion: "1", id: "fixture", name: "Fixture", repos: [{ id: "repo", path: repo }, { id: "pending", path: pending }],
+    sandbox: { extraWritePaths: [extra, linked, remote] },
+  }, "member", join(base, "engine"), undefined, join(base, "hikoo-home"), privateRoot, "cli");
+  const egress = await prepareHarnessEgress(network(false), process.execPath, "cli", scope.environment, privateRoot,
+    { workspace: scope, spawnPrefix: true });
+  t.after(() => egress.release());
+  const launcher = egress.environment.env?.HIKOO_SANDBOX_EXEC;
+  assert.ok(launcher);
+  const late = join(root, "worktrees", "member", "late");
+  await git(repo, "worktree", "add", "-qb", "late", late);
+  const lateGitDir = (await git(late, "rev-parse", "--absolute-git-dir")).stdout.trim();
+  blocked.push(join(late, ".git"), ...["commondir", "gitdir", "config.worktree"].map(name => join(lateGitDir, name)));
+  const verify = String.raw`const assert = require("node:assert/strict");
+const { execFileSync } = require("node:child_process");
+const { mkdirSync, renameSync, unlinkSync, writeFileSync } = require("node:fs");
+const { join } = require("node:path");
+const [gitDir, moduleDir, pending, ...blocked] = process.argv.slice(1);
+for (const file of blocked) assert.throws(() => writeFileSync(file, "fixture"), { code: "EPERM" });
+assert.throws(() => mkdirSync(join(pending, ".git")), { code: "EPERM" });
+assert.throws(() => renameSync(gitDir, gitDir + ".held"), { code: "EPERM" });
+const staged = join(gitDir, "config.fixture");
+writeFileSync(staged, "fixture");
+assert.throws(() => renameSync(staged, join(gitDir, "config")), { code: "EPERM" });
+unlinkSync(staged);
+writeFileSync(join(moduleDir, "index.fixture"), "permitted");
+const git = (...args) => execFileSync("git", ["-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", ...args],
+  { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
+assert.equal(git("status", "--porcelain"), "");
+assert.throws(() => git("config", "--local", "fixture.probe", "value"), /Operation not permitted/i);
+git("checkout", "-qb", "feature", "HEAD^");
+writeFileSync("branch.txt", "branch");
+git("add", "branch.txt");
+git("commit", "-qm", "Feature");
+writeFileSync("branch.txt", "stashed");
+git("stash", "push", "-q");
+git("rebase", "main");
+git("stash", "pop", "-q");
+assert.match(git("status", "--porcelain"), /branch\.txt/);
+assert.equal(git("rev-parse", "HEAD^"), git("rev-parse", "main"));
+git("-c", "protocol.file.allow=always", "push", "origin", "feature");`;
+  await execute(launcher, [process.execPath, "-e", verify, gitDir, moduleDir, pending, ...blocked],
+    { cwd: repo, env: { ...process.env, ...egress.environment.env }, timeout: 15_000 });
+  assert.equal((await git(remote, "rev-parse", "refs/heads/feature")).stdout, (await git(repo, "rev-parse", "feature")).stdout);
+});
+
+test("a read-only workspace profile permits engine state and member temp writes only", macOnly, async t => {
+  const { base, root } = await fixture(t);
+  const engine = join(base, "engine"), repo = join(base, "repo"), extra = join(base, "extra");
+  await Promise.all([engine, repo, extra].map(dir => mkdir(dir)));
+  const workspace = { specVersion: "1", id: "test", name: "Test", repos: [{ id: "repo", path: repo }],
+    sandbox: { extraWritePaths: [extra] } };
+  const scope = await prepareWorkspaceSandbox(root, workspace, "member", engine, undefined,
+    join(base, "hikoo-home"), join(base, "private"), "cli", false, true);
+  assert.ok(scope.rules && scope.tempRoot && scope.environment?.env?.TMPDIR);
+  assert.equal(scope.tempRoot, await realpath(scope.environment.env.TMPDIR));
+  assert.equal(scope.sandboxEnv?.npm_config_cache, join(scope.environment.env.TMPDIR, "cache", "npm"));
+  const verify = `const { writeFileSync } = require("node:fs");
+const { join } = require("node:path");
+const assert = require("node:assert/strict");
+const [engine, workspace, repo, extra] = process.argv.slice(1);
+for (const dir of [engine, process.env.TMPDIR]) writeFileSync(join(dir, "allowed"), "ok");
+for (const dir of [workspace, repo, extra])
+  assert.throws(() => writeFileSync(join(dir, "blocked"), "no"), { code: "EPERM" });`;
+  await execute(seatbeltExecutable, ["-p", "(version 1)(allow default)" + scope.rules, process.execPath,
+    "-e", verify, engine, root, repo, extra], { env: { ...process.env, ...scope.environment.env }, timeout: 5000 });
+});
+
+test("a third-party adapter declaration cannot mark the workspace write launcher effective", async t => {
+  const f = await setupSessions(t);
+  Object.assign(f.adapter.capabilities, { workspaceSandboxLaunch: true });
+  const adapter = await bridgeAdapter(f, "thirdparty.workspace-launcher");
+  assert.equal("workspaceSandboxLaunch" in adapter.capabilities, false);
+});
+
+test("Playwright defaults only match stdio browser servers", () => {
+  const stdio = { name: "fixture", transport: "stdio", command: "npx" } as const;
+  assert.ok(isPlaywrightMcpServer({ ...stdio, args: ["-y", "@playwright/mcp@0.0.77"] }));
+  assert.ok(isPlaywrightMcpServer({ ...stdio, command: "/tools/mcp-server-playwright" }));
+  assert.ok(!isPlaywrightMcpServer({ ...stdio, args: ["@playwright/mcp-other"] }));
+  assert.ok(!isPlaywrightMcpServer({ name: "playwright-mcp", transport: "http", url: "https://fixture.invalid" }));
+});
+
+test("Playwright stdio receives the Seatbelt contract with only PATH inherited", macOnly, async t => {
+  const f = await setupSessions(t);
+  Object.assign(f.adapter.capabilities, { workspaceSandboxLaunch: true });
+  const fixtureHome = join(f.root, "explicit-home");
+  setTestEnv(t, "HOME", join(f.root, "browser's host home"));
+  await writeNetworkRoutingConfig(f.home, { specVersion: "1", nodes: [], rules: [], defaultNodeId: PROXY_NODE_DIRECT, harnessLockdown: true });
+  const printEnvironment = "process.stdout.write(JSON.stringify({ env: process.env, args: process.argv.slice(1) }))";
+  const tools = [
+    { id: "browser", command: process.execPath, args: ["-e", printEnvironment, "@playwright/mcp@0.0.77"] },
+    { id: "custom", command: process.execPath, args: ["-e", printEnvironment, "playwright-mcp"], env: { HOME: fixtureHome } },
+    { id: "other", command: process.execPath },
+  ];
+  const group = (await readGroup(f.workspace))!;
+  await writeGroup(f.workspace, { ...group, sharedTools: tools.map(({ id }) => ({ kind: "mcp", id })) });
+  for (const { id, ...tool } of tools) {
+    await writeResource(f.home, "mcp", id, { name: id, ...tool });
+    const params = { harnessId: "local", mcpId: id };
+    await f.core("mcp.confirm", { ...params, ...await f.core<{ digest: string }>("mcp.preview", params) });
+  }
+  await f.confirm();
+  const { id } = await f.call<{ id: string }>("sessions.openMember", {
+    workspaceId: "project", memberId: "lead", hostMcp: [{ name: "hikoo-group-chat" }],
+  }, owner);
+  const { environment, mcpServers } = f.adapter.opened.at(-1)!;
+  const env = environment?.env;
+  const server = (name: string) => {
+    const item = mcpServers?.find(item => item.name === name);
+    assert.ok(item?.transport === "stdio");
+    return item;
+  };
+  assert.ok(env?.HIKOO_SANDBOX_EXEC && env.TMPDIR && env.PLAYWRIGHT_MCP_PROXY_SERVER);
+  assert.equal(env.HOME, undefined);
+  const launcher = env.HIKOO_SANDBOX_EXEC;
+  const pwHome = join(env.TMPDIR, "pw-home");
+  const browser = server("browser"), custom = server("custom"), hostMcp = server("hikoo-group-chat");
+  assert.deepEqual(browser.env, {});
+  assert.deepEqual(custom.env, { HOME: fixtureHome });
+  assert.equal(server("other").command, await realpath(process.execPath));
+  assert.equal(hostMcp.env?.HIKOO_HOME, undefined);
+  assert.equal((await lstat(await realpath(pwHome))).mode & 0o777, 0o700);
+  const minimal = { PATH: process.env.PATH };
+  const run = async (mcp: typeof browser, overrides?: Record<string, string>) =>
+    JSON.parse((await execute(launcher, [mcp.command, ...(mcp.args ?? [])], {
+      env: { ...minimal, ...overrides }, timeout: 5000,
+    })).stdout) as { env: Record<string, string>; args: string[] };
+  const observed = await run(browser);
+  assert.deepEqual(observed.args, ["@playwright/mcp@0.0.77"]);
+  assert.equal(observed.env.HOME, pwHome);
+  assert.equal(observed.env.PLAYWRIGHT_BROWSERS_PATH, join(homedir(), "Library", "Caches", "ms-playwright"));
+  for (const name of ["TMPDIR", "TMP", "TEMP", ...workspaceSandboxEnvKeys, "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY"])
+    assert.equal(observed.env[name], env[name], name);
+  assert.equal((await run(custom, { HOME: fixtureHome })).env.HOME, fixtureHome);
+  const memberKey = hostMcp.env?.HIKOO_MEMBER_KEY_FILE;
+  assert.ok(typeof memberKey === "string");
+  await execute(launcher, [process.execPath, "-e", [
+    'const assert = require("node:assert/strict"), fs = require("node:fs");',
+    'assert.throws(() => fs.writeFileSync(process.argv[1], "fixture"), { code: "EPERM" });',
+    'assert.ok(fs.readFileSync(process.argv[2]).length);',
+  ].join("\n"), browser.command, memberKey], { env: minimal, timeout: 5000 });
+  await f.call("harness.closeSession", { sessionId: id }, owner);
+  await assert.rejects(lstat(browser.command), { code: "ENOENT" });
+  await assert.rejects(lstat(custom.command), { code: "ENOENT" });
+});
+
+test("a legacy adapter keeps its independent network lockdown", macOnly, async t => {
+  const { base } = await fixture(t);
+  const egress = await prepareHarnessEgress(network(true), "/usr/bin/true", "cli", {}, base, {
+    workspace: { requested: true, rules: "(deny file-write*)" },
+  });
+  t.after(() => egress.release());
+  assert.equal(egress.warning?.code, "WORKSPACE_SANDBOX_UNAVAILABLE");
+  assert.notEqual(egress.entryPath, "/usr/bin/true");
+  assert.equal(egress.environment.env?.HIKOO_SANDBOX_WRITE_BOUNDARY, undefined);
+  await execute(egress.entryPath);
+});
+
+test("an adapter startup error containing sandbox_apply cannot trigger an unwrapped retry", macOnly, async t => {
+  const f = await setupSessions(t);
+  await f.confirm();
+  Object.assign(f.adapter.capabilities, { workspaceSandboxLaunch: true });
+  const open = t.mock.method(f.adapter, "openSession", async (options: Parameters<typeof f.adapter.openSession>[0]) => {
+    assert.equal(options.environment?.env?.HIKOO_SANDBOX_WRITE_BOUNDARY, "1");
+    assert.ok(options.environment?.env?.HIKOO_SANDBOX_EXEC);
+    throw new Error("Fixture adapter failed: sandbox_apply: Operation not permitted");
+  });
+  await assert.rejects(f.call("sessions.openMember", { workspaceId: "project", memberId: "lead" }, owner), /Fixture adapter failed/);
+  assert.equal(open.mock.callCount(), 1);
+});
+
+test("sandbox extra directories reject protected aliases, ancestors and volume roots", macOnly, async t => {
+  const { base } = await fixture(t), hikooHome = join(base, "hikoo-home"), allowed = join(base, "extra");
+  const alias = join(base, "alias");
+  await mkdir(hikooHome);
+  await mkdir(allowed);
+  await symlink(hikooHome, alias);
+  assert.deepEqual(await resolveWorkspaceExtraWritePaths([allowed, allowed], hikooHome), [allowed]);
+  for (const path of ["/", "/Volumes", base, hikooHome, hikooHome.toUpperCase(), alias]) {
+    await assert.rejects(resolveWorkspaceExtraWritePaths([path], hikooHome), { code: "INVALID_ARGUMENT" });
+  }
+});

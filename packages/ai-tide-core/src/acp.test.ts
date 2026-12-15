@@ -1,0 +1,387 @@
+import * as assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { lstat, mkdir, readFile, readlink, realpath, rm, symlink, writeFile } from "node:fs/promises";
+import { join } from "node:path";
+import { test } from "node:test";
+import { fromJsonRpcError, VortexError, type HarnessMessagePart, type HarnessTurnEvent } from "@hikoo-core/ai-law-contracts";
+import {
+  AcpReplayCollector, AcpTurnStream, buildAcpMcpServers, classifyAcpError, extractServedModel,
+  findAcpModelOptionValue, isConfiguredAcpMcpPermission, listAcpNativeSessions, mergeNativeSessionLists,
+  openAcpSession, readAcpHistory,
+} from "./acp.js";
+import { cachedFileSize, checkNativeSessionId, linkLoginFile } from "./adapter.js";
+import { buildSessionMetrics, computeTokensPerSec, extractAcpPromptUsage, extractAcpUsageUpdate, mergeSessionMetrics, resolveModelContextWindow } from "./metrics.js";
+import { walkFiles } from "./storage.js";
+import { agent, fakeAgent, temporary } from "./test/acp-fixture.js";
+
+const chunk = (role: string, text: string) => ({ sessionUpdate: role + "_chunk", content: { type: "text", text } });
+const textOf = (part: HarnessMessagePart) => part.type === "text" ? part.text : undefined;
+test("ACP exposes commands sent before session/new returns and replaces them with an empty update", async t => {
+  const { cwd, connect } = await fakeAgent(t);
+  const session = await openAcpSession(await connect("commands"), { ...agent, cwd });
+  const events: HarnessTurnEvent[] = [];
+  t.after(session.onEvent(event => events.push(event)));
+  assert.deepEqual((await session.status()).availableCommands, [
+    { name: "compact", description: "Reduce context", argHint: "[focus]", dispatch: "prompt" },
+  ]);
+  await session.send("/compact");
+  assert.deepEqual(events.find(event => event.type === "commands"), { type: "commands", commands: [] });
+  assert.deepEqual((await session.status()).availableCommands, []);
+});
+test("merged native archives prefer the current duplicate and apply one global limit", () => {
+  const row = (nativeSessionId: string, updatedAt: string) => ({ nativeSessionId, updatedAt, targetId: "example" });
+  const current = [row("same", "2026-12-01"), row("new", "2026-12-02")];
+  const previous = [row("old", "2026-12-03"), row("same", "2026-12-04")];
+  const expected = [previous[0], current[1], current[0]];
+  for (const limit of [undefined, 2]) assert.deepEqual(mergeNativeSessionLists([current, previous], limit), expected.slice(0, limit));
+});
+
+test("AcpTurnStream merges text, reasoning, and tool updates", () => {
+  const events: HarnessTurnEvent[] = [], stream = new AcpTurnStream("m1", (event) => events.push(event));
+  stream.update(chunk("agent_thought", "think "));
+  stream.update({ sessionUpdate: "tool_call", toolCallId: "t1", name: "read_file", status: "in_progress", rawInput: { path: "a.ts" } });
+  stream.update({ sessionUpdate: "tool_call_update", toolCallId: "t1", status: "completed", rawOutput: "ok" });
+  stream.update(chunk("agent_message", "done"));
+  assert.deepEqual([stream.text.join(""), stream.reasoning.join("")], ["done", "think "]);
+  assert.deepEqual(events.map(({ type }) => type), ["reasoning-delta", "tool-update", "tool-update", "text-delta"]);
+  assert.deepEqual(stream.toAssistantParts().map(({ type }) => type), ["reasoning", "tool", "text"]);
+});
+
+test("AcpReplayCollector joins chunks and preserves Trae and Qwen message boundaries", () => {
+  const user = (text: string) => chunk("user_message", text);
+  const assistant = (text: string) => chunk("agent_message", text);
+  const trae = (messageId: string, text: string) => ({ ...user(text), messageId });
+  const qwen = (id: string, segmentId: string, text: string) => ({
+    ...user(text), _meta: { qwenTranscript: { sourceRecordIds: [id], segmentId } },
+  });
+  for (const [updates, expected, roles] of [
+    [[user("Q1"), assistant("A"), assistant("1"), user("Q2"), chunk("agent_thought", "plan"), assistant("A2")],
+      ["Q1", "A1", "Q2", "A2"], ["user", "assistant", "user", "assistant"]],
+    [[trae("m1", "FIRST"), assistant("ACK1"), trae("m2", "RETRY"), trae("m3", "LAST"), assistant("ACK2")],
+      ["FIRST", "ACK1", "RETRY", "LAST", "ACK2"], ["user", "assistant", "user", "user", "assistant"]],
+    [[qwen("u1", "u1:0", "Q1"), assistant("A1"), qwen("u2", "u2:0", "Q2_A"), qwen("u2", "u2:1", "_B"),
+      qwen("u3", "u3:0", "Q3"), assistant("A3")], ["Q1", "A1", "Q2_A_B", "Q3", "A3"], ["user", "assistant", "user", "user", "assistant"]],
+  ] as const) {
+    const collector = new AcpReplayCollector();
+    for (const update of updates) collector.update(update);
+    assert.deepEqual(collector.finish().map(({ id, role, parts }) => [id, role, parts.flatMap(part => textOf(part) ?? []), parts.length]),
+      expected.map((text, i) => ["acp-" + i, roles[i], [text], roles.length === 4 && i === 3 ? 2 : 1]));
+  }
+});
+
+test("ACP model options match tuple, qualified, and bare names", () => {
+  const tuple = JSON.stringify(["dashscope", "qwen3-coder-plus"]);
+  const bare = "doubao-seed-1.6", qualified = "tencent/glm-5.0";
+  const config = [{ id: "model", options: [tuple, bare, qualified].map(value => ({ value })) }];
+  for (const [target, expected] of [
+    [{ provider: "dashscope", model: "qwen3-coder-plus" }, tuple], [{ provider: "tencent", model: "glm-5.0" }, qualified],
+    [{ model: "glm-5.0" }, qualified], [{ model: bare }, bare],
+  ] as const) assert.equal(findAcpModelOptionValue(config, target), expected);
+});
+
+test("ACP served models and auth errors normalize provider forms without exposing credentials", () => {
+  const model = "qa-vendor/hikoo-test-model";
+  for (const value of [model, model + "(openai)", "$runtime|anthropic|" + model + "(anthropic)"]) assert.equal(extractServedModel(value), model);
+  assert.equal(extractServedModel('["dashscope","qwen3-coder-plus"]'), "qwen3-coder-plus");
+  const wireError = (data: Record<string, unknown>) => fromJsonRpcError({ code: -32603, message: "Internal error", data });
+  for (const [error, usingGateway] of [
+    [new VortexError("INTERNAL", "HTTP 401: invalid_api_key"), true],
+    [new VortexError("INTERNAL", "authentication_error: invalid x-api-key"), false],
+    [wireError({ details: "HTTP 401 Unauthorized: invalid_api_key sk-fixture" }), true],
+    [wireError({ message: "status 401", additional_details: "invalid_api_key" }), false],
+  ] as const) {
+    const classified = classifyAcpError(error, { label: agent.label, usingGateway });
+    assert.ok(classified instanceof VortexError);
+    assert.deepEqual([classified.code, classified.details?.code],
+      ["FAILED_PRECONDITION", usingGateway ? "GATEWAY_AUTH_FAILED" : "LOGIN_REQUIRED"]);
+    assert.doesNotMatch(classified.message, /sk-fixture/);
+  }
+});
+
+test("ACP stdio MCP respects tool cwd, isolates credentials, and gates SSE", async (t) => {
+  const cwd = await temporary(t), toolDir = join(cwd, "tool");
+  await mkdir(toolDir);
+  const args = ["-e", "console.log(JSON.stringify({ cwd: process.cwd(), own: process.env.TOOL_KEY, leaked: process.env.OPENAI_API_KEY || process.env.ANTHROPIC_API_KEY || null }))"];
+  const sse = { name: "events", transport: "sse" as const, url: "http://127.0.0.1:9999/sse" };
+  const configs = [toolDir, undefined].map((dir, i) => ({
+    name: "tool-" + i, transport: "stdio" as const, command: process.execPath, args, cwd: dir, env: { TOOL_KEY: "tool-" + i },
+  }));
+  const options = { ...agent, cwd, agentCapabilities: { mcpCapabilities: { http: true, sse: true } } };
+  const [first, second, events, ...rest] = await buildAcpMcpServers([...configs, sse], options);
+  assert.deepEqual(rest, []);
+  for (const [i, server] of [first, second].entries()) {
+    assert.ok("command" in server);
+    const env = { OPENAI_API_KEY: "parent", ANTHROPIC_API_KEY: "sibling", ...Object.fromEntries(server.env.map(({ name, value }) => [name, value])) };
+    const result = JSON.parse(execFileSync(server.command, server.args, { cwd, env, encoding: "utf8" }));
+    assert.deepEqual({ ...result, cwd: await realpath(result.cwd) }, { cwd: await realpath(configs[i].cwd ?? cwd), own: "tool-" + i, leaked: null });
+  }
+  assert.deepEqual(events, { type: "sse", name: sse.name, url: sse.url, headers: [] });
+  await assert.rejects(buildAcpMcpServers([sse], { ...options, agentCapabilities: { mcpCapabilities: { http: true, sse: false } } }), { code: "NOT_SUPPORTED" });
+});
+
+test("ACP sessions pass prompt, extra dirs, model and one-time permissions; auth failure closes", async (t) => {
+  const { cwd, connect } = await fakeAgent(t), extraDirs = [join(cwd, "extra")];
+  for (const [policy, optionId] of [[undefined, "reject_once"], ["allow-once", "allow_once"]] as const) {
+    const conn = await connect("permissions");
+    const session = await openAcpSession(conn, { ...agent, cwd, extraDirs, systemPrompt: "identity", model: { model: "model-b" }, permissionPolicy: policy });
+    const turn = await session.send("hi"), { opened, decisions } = JSON.parse(turn.text ?? "");
+    assert.deepEqual([turn.complete, turn.servedModel], [true, "vendor/model-b"]);
+    assert.deepEqual([opened.systemPrompt, opened.additionalDirectories], [{ mode: "append", content: [{ type: "text", text: "identity" }] }, extraDirs]);
+    assert.deepEqual(decisions, [{ outcome: { outcome: "selected", optionId } }, { outcome: { outcome: "cancelled" } }]);
+    await session.close();
+    assert.ok(conn.peer.isClosed);
+  }
+  const auth = await connect("auth");
+  assert.deepEqual(auth.authMethods, [{ id: "login", name: "Sign in" }]);
+  await assert.rejects(openAcpSession(auth, { ...agent, cwd }), { code: "FAILED_PRECONDITION", details: { code: "LOGIN_REQUIRED" } });
+  assert.ok(auth.peer.isClosed);
+});
+
+test("ACP uses the append extension or prefixes system instructions once for a new session", async t => {
+  const { cwd, connect, resume } = await fakeAgent(t);
+  for (const { scenario, options, systemPrompt, first, append } of [
+    { scenario: "prompt-append", options: agent, systemPrompt: "  identity  ", first: "first", append: true },
+    { scenario: "prompt-fallback", options: agent, systemPrompt: "  identity  ", first: "[System Instructions]\nidentity\n\nfirst" },
+    { scenario: "prompt-fallback", options: resume, systemPrompt: "  identity  ", first: "first" },
+    { scenario: "prompt-fallback", options: agent, systemPrompt: "  ", first: "first" },
+  ]) {
+    const session = await openAcpSession(await connect(scenario), { ...options, cwd, systemPrompt });
+    try {
+      await assert.rejects(session.send(" "), { code: "INVALID_ARGUMENT" });
+      const firstReply = JSON.parse((await session.send("first")).text!);
+      const secondReply = JSON.parse((await session.send("second")).text!);
+      assert.deepEqual(firstReply.opened?.systemPrompt, append
+        ? { mode: "append", content: [{ type: "text", text: "identity" }] } : undefined);
+      assert.deepEqual([firstReply.sent, secondReply.sent], [first, "second"]);
+    } finally {
+      await session.close();
+    }
+  }
+});
+
+test("ACP retries fallback instructions only after a first prompt rejected before output", async t => {
+  const { cwd, connect } = await fakeAgent(t);
+  for (const [scenario, expectedRetry] of [
+    ["prompt-rejected", "[System Instructions]\nidentity\n\nretry"],
+    ["prompt-error-after-output", "retry"],
+  ]) {
+    await t.test(scenario, async () => {
+      const session = await openAcpSession(await connect(scenario), { ...agent, cwd, systemPrompt: "identity" });
+      try {
+        await assert.rejects(session.send("first"), { code: "INVALID_ARGUMENT" });
+        const retry = await session.send("retry");
+        assert.equal(retry.complete, true);
+        assert.equal(JSON.parse(retry.text!).sent, expectedRetry);
+        assert.equal(JSON.parse((await session.send("next")).text!).sent, "next");
+      } finally {
+        await session.close();
+      }
+    });
+  }
+});
+
+test("ACP live, offline and resumed history reuse cursors; deleted cwd still lists sessions", async (t) => {
+  const fixture = await fakeAgent(t), cwd = join(fixture.cwd, "workspace");
+  await mkdir(cwd);
+  const session = await openAcpSession(await fixture.connect("history", cwd), { ...agent, cwd });
+  assert.equal(await session.fileSize(), 0);
+  for (const prompt of ["Q1", "Q2"]) await session.send(prompt);
+  assert.equal(await session.fileSize(), Buffer.byteLength("Q1A1Q2A2"));
+  const live = await session.history({ limit: 2 }), page = { limit: 2, beforeId: live.oldestId };
+  assert.ok(live.messages.length === 2 && page.beforeId);
+  const check = ({ messages }: Awaited<ReturnType<typeof session.history>>) =>
+    assert.deepEqual(messages.map(({ role, parts }) => [role, textOf(parts[0])]), [["user", "Q1"], ["assistant", "A1"]]);
+  check(await session.history(page));
+  const pending = session.send("wait");
+  await session.interrupt();
+  assert.equal((await pending).complete, false);
+  await session.close();
+  await rm(cwd, { recursive: true });
+  const plan = fixture.plan("history", cwd), options = { ...agent, cwd, entryPath: process.execPath, nativeSessionId: "native" };
+  check(await readAcpHistory(plan, { ...options, ...page }));
+  assert.deepEqual((await listAcpNativeSessions(plan, options)).map(({ nativeSessionId }) => nativeSessionId), ["s-1", "s-2", "s-3"]);
+  await mkdir(cwd);
+  const resumed = await openAcpSession(await fixture.connect("history", cwd), { ...fixture.resume, cwd });
+  check(await resumed.history(page));
+});
+
+test("ACP counts replay and new UTF-8 transcript payload even with an external history reader", async t => {
+  const { connect, resume } = await fakeAgent(t);
+  const conn = await connect("history");
+  const readHistory = t.mock.fn(async () => ({ messages: [], truncated: false }));
+  const session = await openAcpSession(conn, { ...resume, readHistory });
+  let bytes = Buffer.byteLength("Q1A1Q2A2");
+  assert.equal(await session.fileSize(), bytes);
+  for (const text of ["你好", "🔎"]) {
+    const turn = await session.send(` ${text} `);
+    bytes += Buffer.byteLength(text + turn.text);
+    assert.equal(await session.fileSize(), bytes);
+  }
+  assert.equal(readHistory.mock.callCount(), 0);
+  assert.deepEqual(await session.history(), { messages: [], truncated: false });
+  conn.peer.close();
+  assert.equal(await session.fileSize(), null);
+});
+
+test("ACP releases replay messages while keeping their byte count for external history", () => {
+  const script = `
+import assert from "node:assert/strict";
+import { setImmediate } from "node:timers/promises";
+import { AcpStdioSession } from ${JSON.stringify(new URL("./acp.js", import.meta.url).href)};
+const bytes = 1024 * 1024;
+const external = { messages: [], truncated: false };
+function makeSession(readHistory) {
+  const message = { id: "replay", role: "assistant", parts: [{ type: "text", text: "r".repeat(bytes) }] };
+  const peer = { isClosed: false, onNotification() {}, onRequest() {}, onClose() {} };
+  const session = new AcpStdioSession({
+    label: "Fixture", targetId: "fixture", nativeSessionId: "thread", connection: { peer },
+    initialTranscript: [message], readHistory,
+  });
+  return { session, replay: new WeakRef(message) };
+}
+const delegated = makeSession(async () => external);
+const local = makeSession();
+await setImmediate();
+global.gc();
+assert.equal(delegated.replay.deref(), undefined);
+assert.equal(await delegated.session.fileSize(), bytes);
+assert.deepEqual(await delegated.session.history(), external);
+assert.equal((await local.session.history()).messages[0], local.replay.deref());
+`;
+  execFileSync(process.execPath, ["--expose-gc", "--input-type=module", "-e", script], { timeout: 5_000 });
+});
+
+test("ACP with a file locator reports disk bytes and returns null for a missing or closed file", async t => {
+  const { connect, resume, cwd } = await fakeAgent(t);
+  const file = join(cwd, "native.jsonl");
+  const session = await openAcpSession(await connect("history"), {
+    ...resume,
+    locateFile: async id => id === "native" ? file : null,
+  });
+  await session.send("测试");
+  assert.equal(await session.fileSize(), null);
+  await writeFile(file, "磁盘记录");
+  assert.equal(await session.fileSize(), Buffer.byteLength("磁盘记录"));
+  await rm(file);
+  assert.equal(await session.fileSize(), null);
+  await writeFile(file, "仍在磁盘");
+  const closing = session.close();
+  assert.equal(await session.fileSize(), null);
+  await closing;
+});
+
+test("ACP does not report bytes when closed or disconnected during file location", async t => {
+  const { connect, resume, cwd } = await fakeAgent(t);
+  const file = join(cwd, "native.jsonl");
+  await writeFile(file, "persisted");
+  for (const action of ["close", "disconnect"]) {
+    const conn = await connect("history");
+    let markLocating!: () => void, finishLocation!: (path: string) => void;
+    const locating = new Promise<void>(resolve => { markLocating = resolve; });
+    const location = new Promise<string>(resolve => { finishLocation = resolve; });
+    const session = await openAcpSession(conn, {
+      ...resume, locateFile: () => { markLocating(); return location; },
+    });
+    const reading = session.fileSize();
+    await locating;
+    if (action === "close") await session.close();
+    else conn.peer.close();
+    finishLocation(file);
+    assert.equal(await reading, null);
+  }
+});
+
+test("ACP attributes permission requests to configured MCP names and titles", () => {
+  const name = "mcp__hikoo-group-chat__read", configured = new Set(["hikoo-group-chat"]);
+  const toolCalls = [{ name }, { title: name }, { _meta: { toolName: name } }, { _meta: { "codebuddy.ai/toolName": name } }];
+  for (const toolCall of toolCalls) assert.ok(isConfiguredAcpMcpPermission({ toolCall }, configured));
+  assert.ok(isConfiguredAcpMcpPermission({ toolCall: { toolCallId: "c1" } }, configured, name));
+  for (const input of ["mcp__other__read", "shell"]) assert.equal(isConfiguredAcpMcpPermission({ toolCall: { name: input } }, configured), false);
+});
+
+test("ACP syncs both resume mode protocols and closes on rejected, stale or missing modes", async (t) => {
+  const { connect, resume } = await fakeAgent(t);
+  for (const [scenario, mode, expected] of [
+    ["config", "plan", { method: "session/set_config_option", params: { sessionId: "native", configId: "approval_profile", value: "plan" } }],
+    ["modes", "yolo", { method: "session/set_mode", params: { sessionId: "native", modeId: "yolo" } }],
+    ["config-error", "plan", /mode rejected/], ["config-stale", "plan", /did not apply/],
+    ["modes-error", "yolo", /mode rejected/], ["modes-stale", "yolo", /did not apply/], ["config", "nonexistent-mode", /does not advertise/],
+  ] as const) {
+    const conn = await connect(scenario);
+    const opening = openAcpSession(conn, { ...resume, mode });
+    if (expected instanceof RegExp) await assert.rejects(opening, expected);
+    else {
+      const session = await opening;
+      assert.deepEqual(JSON.parse((await session.send("hi")).text ?? ""), [expected]);
+      await session.close();
+    }
+    assert.ok(conn.peer.isClosed);
+  }
+});
+
+test("ACP rejects a required mode when a new session advertises no modes", async t => {
+  const { connect, cwd } = await fakeAgent(t);
+  const conn = await connect("no-mode");
+  await assert.rejects(openAcpSession(conn, { ...agent, cwd, mode: "plan", requireMode: true }),
+    { code: "FAILED_PRECONDITION", message: /does not advertise/ });
+  assert.ok(conn.peer.isClosed);
+});
+
+test("filesystem helpers respect symlinks and re-locate a removed session file", async (t) => {
+  const dir = await temporary(t), [a, b, owned, link, broken] = ["a", "b", "owned", "link", "broken"].map(name => join(dir, name));
+  const replace = (source: string, target: string) => linkLoginFile(source, target, { replaceSymlink: true });
+  for (const path of [a, b, owned]) await writeFile(path, path);
+  await symlink(join(dir, "missing"), broken);
+  for (const [source, target] of [[a, link], [b, link], [a, broken]]) {
+    await replace(source, target);
+    assert.equal(await readlink(target), await realpath(source));
+  }
+  await replace(b, owned);
+  assert.deepEqual([await readFile(link, "utf8"), await readFile(owned, "utf8"), (await lstat(owned)).isSymbolicLink()], [b, owned, false]);
+  const locate = t.mock.fn(async () => a), size = cachedFileSize(locate), bytes = Buffer.byteLength(a);
+  locate.mock.mockImplementationOnce(async () => owned, 1);
+  assert.deepEqual([await size(), await size(), locate.mock.callCount()], [bytes, bytes, 1]);
+  await rm(a);
+  assert.deepEqual([await size(), locate.mock.callCount(), await cachedFileSize(async () => link)()], [Buffer.byteLength(owned), 2, null]);
+});
+
+test("native session IDs reject directory aliases", () => {
+  for (const value of [".", ".."]) assert.throws(() => checkNativeSessionId(value), { code: "INVALID_ARGUMENT" });
+  assert.equal(checkNativeSessionId("session.v1"), "session.v1");
+});
+
+test("walkFiles does not traverse symlinked roots or subdirectories", async t => {
+  const dir = await temporary(t), root = join(dir, "root"), outside = join(dir, "outside");
+  await Promise.all([mkdir(root), mkdir(outside)]);
+  const realFile = join(root, "actual.jsonl"), alias = join(dir, "alias");
+  await Promise.all([
+    writeFile(realFile, "{}"), writeFile(join(outside, "other.jsonl"), "{}"),
+    symlink(outside, join(root, "linked"), "junction"), symlink(root, alias, "junction"),
+  ]);
+  assert.deepEqual(await walkFiles(root, ".jsonl"), [realFile]);
+  assert.deepEqual(await walkFiles(alias, ".jsonl"), []);
+});
+
+test("session metrics resolve windows, enforce accounting rules, and extract ACP usage", () => {
+  for (const [m, w] of [
+    ["anthropic/claude-sonnet-4-6", 200_000], ["claude-opus-4-6[1m]", 1_000_000], ["gemini-2.5-pro", 1_000_000],
+    ["gpt-5.2-codex", 272_000], ["gpt-5", 400_000], ["deepseek-r1", 128_000], ["kimi-k2.5", 256_000],
+    ["qwen3-coder-plus", 256_000], ["glm-4.7", 200_000], ["unknown-vendor/x", undefined],
+  ] as const) assert.equal(resolveModelContextWindow(m), w);
+  assert.deepEqual([computeTokensPerSec(99, 1000), computeTokensPerSec(150, 199), computeTokensPerSec(150, 500)], [undefined, undefined, 300]);
+  const sep = buildSessionMetrics({ model: "claude-sonnet-4-6", inputTokens: 20_000, cacheReadTokens: 80_000, cacheWriteTokens: 10_000, outputTokens: 200, reasoningTokens: 100, reasoningAccounting: "separate", durationMs: 2500, speedBasis: "turn" });
+  assert.deepEqual([sep?.contextUsedTokens, sep?.contextWindowTokens, sep?.contextPercent, sep?.tokensPerSec, sep?.speedBasis], [110_000, 200_000, 55, 120, "turn"]);
+  const inc = buildSessionMetrics({ model: "gpt-5.2-codex", inputTokens: 100_000, cacheReadTokens: 60_000, cacheAccounting: "inclusive", contextWindowTokens: 300_000, outputTokens: 240, reasoningTokens: 100, durationMs: 1000, speedBasis: "stream" });
+  assert.deepEqual([inc?.contextUsedTokens, inc?.contextWindowTokens, inc?.contextPercent, inc?.tokensPerSec], [100_000, 300_000, 33, 240]);
+  const unk = buildSessionMetrics({ model: "custom/x", inputTokens: 5000, outputTokens: 200, durationMs: 1000, failedOrInterrupted: true });
+  assert.deepEqual([unk?.contextUsedTokens, unk?.contextWindowTokens, unk?.contextPercent, unk?.tokensPerSec], [5000, undefined, undefined, undefined]);
+  const merged = mergeSessionMetrics(buildSessionMetrics({ model: "claude-sonnet-4-6", contextUsedTokens: 100_000, contextWindowTokens: 1_000_000, outputTokens: 240, durationMs: 1000 }), buildSessionMetrics({ model: "claude-sonnet-4-6", contextUsedTokens: 180_000 }), "static");
+  assert.deepEqual([merged?.tokensPerSec, merged?.contextWindowTokens, merged?.contextPercent], [240, 1_000_000, 18]);
+  const shrunk = mergeSessionMetrics(merged, buildSessionMetrics({ model: "claude-sonnet-4-6", contextUsedTokens: 180_000, contextWindowTokens: 200_000 }), "native");
+  assert.deepEqual([shrunk?.contextWindowTokens, shrunk?.contextPercent], [200_000, 90]);
+  const switched = mergeSessionMetrics(merged, { model: "gpt-5" });
+  assert.deepEqual([switched?.tokensPerSec, switched?.contextUsedTokens, switched?.contextWindowTokens, switched?.contextPercent], [undefined, undefined, undefined, undefined]);
+  assert.deepEqual([extractAcpUsageUpdate({ sessionUpdate: "usage_update", used: 1200, size: 200_000 }), extractAcpUsageUpdate({ sessionUpdate: "other", used: 1 })], [{ contextUsedTokens: 1200, contextWindowTokens: 200_000 }, undefined]);
+  const [pSep, pInc, pAmb] = [{ inputTokens: 200, outputTokens: 150, thoughtTokens: 50, cachedReadTokens: 800, totalTokens: 1200 }, { inputTokens: 1000, outputTokens: 200, thoughtTokens: 150, cachedReadTokens: 800, totalTokens: 1200 }, { inputTokens: 4000, outputTokens: 200, thoughtTokens: 100, cachedReadTokens: 100, totalTokens: 4300 }].map((usage) => extractAcpPromptUsage({ usage }));
+  assert.deepEqual([pSep?.reasoningAccounting, pSep?.cacheAccounting, pInc?.reasoningAccounting, pInc?.cacheAccounting, pAmb?.reasoningAccounting, pAmb?.cacheAccounting], ["separate", undefined, "included", "inclusive", "separate", "inclusive"]);
+});

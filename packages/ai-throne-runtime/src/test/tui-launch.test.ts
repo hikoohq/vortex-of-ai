@@ -1,0 +1,229 @@
+import { strict as assert } from "node:assert";
+import { lstat, realpath, symlink } from "node:fs/promises";
+import { join } from "node:path";
+import { test } from "node:test";
+import { callerKey, supportsEmbeddedTerminal } from "@hikoo-core/ai-law-contracts";
+import type {
+  HarnessAdapter, HarnessSessionOptions, HarnessTuiConnection, HarnessTuiPrepareOptions, OpenTuiResult,
+  PluginManifest, TerminalOpenOptions,
+} from "@hikoo-core/ai-law-contracts";
+import { writeResource } from "@hikoo-core/ai-scroll-spec";
+import { adapterMethods } from "@hikoo-core/ai-tide-core/adapter";
+import { remoteAdapter } from "../adapter-client.js";
+import { PtyManager } from "../pty-manager.js";
+import { poolAccountProfile } from "../session-helpers.js";
+import { prepareTuiLaunch } from "../tui-launch.js";
+import { temporaryDirectory } from "./daemon-fixture.js";
+import { FakeAdapter } from "./fake-adapter.js";
+import { bridgeAdapter, owner, setupSessions } from "./session-fixture.js";
+
+const tuiMethods = ["adapter.tui.prepare", "adapter.tui.cleanup"] as const;
+const basicLaunch = { args: [], env: {}, mode: "resume" as const };
+const basicOptions = { entryPath: process.execPath, cwd: process.cwd(), action: "new" as const };
+
+function tuiAdapter(prepare: NonNullable<HarnessAdapter["prepareTuiLaunch"]>) {
+  const adapter = new FakeAdapter(process.cwd());
+  Object.assign(adapter.capabilities, { openTui: true, tuiResume: false });
+  adapter.prepareTuiLaunch = prepare;
+  return adapter;
+}
+
+test("the host rejects malformed launch results and releases adapter resources before the plan", async () => {
+  const badOutputs: object[] = [{ command: join(process.execPath, "different") }, { cwd: join(process.cwd(), "different") },
+    { mode: "attach" }, { mode: "unknown" }, { nativeSessionId: "-flag" }, { args: ["valid", null] },
+    { env: { CREDENTIAL: true } }, { env: new Map() }];
+  for (const output of badOutputs) {
+    const released: string[] = [];
+    const adapter = tuiAdapter(async () => ({ ...basicLaunch, ...output, cleanup: async () => { released.push("adapter"); } }));
+    await assert.rejects(prepareTuiLaunch({ targetId: adapter.targetId, options: basicOptions,
+      release: async () => { released.push("plan"); } }, adapter), { code: "INVALID_ARGUMENT" });
+    assert.deepEqual(released, ["adapter", "plan"]);
+  }
+});
+
+test("the host rejects invalid IDs, unresolved secrets and unsafe temporary roots before RPC", async t => {
+  const cwd = await realpath(await temporaryDirectory(t, "tui-sandbox-")), alias = join(cwd, "alias");
+  await symlink(cwd, alias);
+  const prepare = t.mock.fn(async () => basicLaunch), adapter = tuiAdapter(prepare);
+  const release = t.mock.fn(async () => {});
+  const launch = (overrides: Partial<HarnessSessionOptions>) => prepareTuiLaunch({
+    targetId: adapter.targetId, options: { ...basicOptions, ...overrides }, release,
+  }, adapter);
+  await assert.rejects(launch({ nativeSessionId: "-flag" }), { code: "INVALID_ARGUMENT" });
+  await assert.rejects(launch({ action: "resume", nativeSessionId: "recorded" }),
+    { code: "NOT_SUPPORTED", details: { code: "TUI_RESUME_UNSUPPORTED", targetId: adapter.targetId } });
+  await assert.rejects(launch({ mcpServers: [{ name: "private", transport: "http", url: "https://example.invalid",
+    headers: { Authorization: { $secretRef: "fixture", issuerPluginId: "fixture" } } }] }), { code: "FAILED_PRECONDITION" });
+  const invalidEnvironments: Record<string, string>[] = [{ HIKOO_SANDBOX_TMP_ROOT: cwd },
+    { HIKOO_SANDBOX_TMP_ROOT: alias, TMPDIR: cwd }, { HIKOO_SANDBOX_TMP_ROOT: cwd, TMPDIR: join(cwd, "missing") }];
+  for (const env of invalidEnvironments) {
+    await assert.rejects(launch({ environment: { env } }), { code: "FAILED_PRECONDITION" });
+  }
+  assert.equal(prepare.mock.callCount(), 0);
+  assert.equal(release.mock.callCount(), 3 + invalidEnvironments.length);
+});
+
+test("the host owns the sandbox wrapper and shares only sanitized environment and validated metadata", async t => {
+  const cwd = await realpath(await temporaryDirectory(t, "tui-host-wrapper-")), tmpAlias = join(cwd, "tmp-alias");
+  await symlink(cwd, tmpAlias);
+  const wrapper = join(cwd, "sandbox-wrapper");
+  const proxy = "http://127.0.0.1:12345", bypass = "127.0.0.1,localhost,::1";
+  const hostProxy = { NODE_USE_ENV_PROXY: "1", HTTP_PROXY: proxy, HTTPS_PROXY: proxy, ALL_PROXY: proxy, NO_PROXY: bypass,
+    http_proxy: proxy, https_proxy: proxy, all_proxy: proxy, no_proxy: bypass };
+  const env = { HIKOO_SANDBOX_EXEC: wrapper, HIKOO_SANDBOX_WRITE_BOUNDARY: "1", HIKOO_SANDBOX_TMP_ROOT: cwd,
+    TMPDIR: tmpAlias, ...hostProxy };
+  const prepare = t.mock.fn(async (_input: HarnessTuiPrepareOptions) => ({
+    ...basicLaunch, args: ["--interactive"], env: { HIKOO_SANDBOX_EXEC: "spoofed-wrapper", TMPDIR: "adapter-temp", TMP: "adapter-tmp",
+      NODE_USE_ENV_PROXY: "0", HTTP_PROXY: "external", no_proxy: "*", ADAPTER_SETTING: "preserved" },
+    command: basicOptions.entryPath, cwd,
+  }));
+  const adapter = tuiAdapter(prepare);
+  const launch = await prepareTuiLaunch({ targetId: adapter.targetId,
+    options: { ...basicOptions, cwd, environment: { env } } }, adapter);
+  const input = prepare.mock.calls[0].arguments[0];
+  assert.equal(input.outerWriteBoundary, true);
+  assert.equal(input.sandboxTempRoot, cwd);
+  assert.deepEqual(input.options.environment?.env, { TMPDIR: tmpAlias, ...hostProxy });
+  assert.equal(launch.launch.command, wrapper);
+  assert.deepEqual(launch.launch.args, [basicOptions.entryPath, "--interactive"]);
+  assert.deepEqual(launch.launch.env, { TMPDIR: tmpAlias, TMP: tmpAlias, TEMP: tmpAlias, ...hostProxy, ADAPTER_SETTING: "preserved" });
+  await launch.cleanup();
+});
+
+test("the host fills TMPDIR and keeps cleanup idempotent even if the adapter cleanup fails", async t => {
+  const root = await temporaryDirectory(t, "tui-tmpdir-"), tempDir = join(root, "created");
+  const failure = new Error("cleanup failed"), release = t.mock.fn(async () => {});
+  const cleanup = t.mock.fn(async () => { throw failure; });
+  const adapter = tuiAdapter(async () => ({ ...basicLaunch, cleanup }));
+  const options = { ...basicOptions, environment: { tempDir, env: { http_proxy: "http://127.0.0.1:12345" } } };
+  const prepared = await prepareTuiLaunch({ targetId: adapter.targetId, options, release }, adapter);
+  assert.equal(prepared.launch.env?.TMPDIR, tempDir);
+  assert.equal(prepared.launch.env?.http_proxy, options.environment.env.http_proxy);
+  assert.ok((await lstat(tempDir)).isDirectory());
+  await Promise.all([assert.rejects(prepared.cleanup(), failure), assert.rejects(prepared.cleanup(), failure)]);
+  assert.equal(cleanup.mock.callCount(), 1);
+  assert.equal(release.mock.callCount(), 1);
+  const prepareError = new Error("prepare failed");
+  adapter.prepareTuiLaunch = async () => { throw prepareError; };
+  await assert.rejects(prepareTuiLaunch({ targetId: adapter.targetId, options, release }, adapter), prepareError);
+  assert.equal(release.mock.callCount(), 2);
+});
+
+test("remote adapters omit interactive capabilities unless both methods are declared by a trusted provider", async t => {
+  const { adapter, runtime } = await setupSessions(t);
+  Object.assign(adapter.capabilities, { openTui: true, tuiResume: true });
+  const manifest = (id: string, methods: readonly string[]): PluginManifest => ({
+    id, name: id, manifestVersion: 1, protocolMajor: 1, version: "1.0.0", kind: "harness-adapter",
+    capabilities: [{ name: "harness.adapter", version: 1, methods: [...methods] }],
+  });
+  const id = "vortex.adapter.tui-fixture";
+  for (const candidate of [undefined, manifest(id, [tuiMethods[0]]), manifest(id, [tuiMethods[1]]),
+    manifest("community.tui-fixture", tuiMethods), manifest("example.tui-fixture", tuiMethods)]) {
+    const remote = await remoteAdapter(runtime, candidate?.id ?? id, adapter, candidate);
+    assert.equal(remote.capabilities.openTui, undefined);
+    assert.equal(remote.capabilities.tuiResume, undefined);
+    assert.equal(remote.prepareTuiLaunch, undefined);
+  }
+});
+
+test("remote TUI prep releases stateless leases and retains stateful ones through cleanup or exit", async t => {
+  const f = await setupSessions(t), id = "vortex.adapter.tui-fixture";
+  const cleaned = t.mock.fn(async () => {}), failure = new Error("prepare failed");
+  Object.assign(f.adapter.capabilities, { openTui: true, tuiResume: true });
+  f.adapter.prepareTuiLaunch = async ({ options }) => {
+    if (options.nativeSessionId === "fail") throw failure;
+    return { ...basicLaunch, ...(options.nativeSessionId && { cleanup: cleaned }) };
+  };
+  const remote = await bridgeAdapter(f, id, [...adapterMethods, ...tuiMethods]);
+  const lease = f.runtime.lease.bind(f.runtime), released = t.mock.fn();
+  t.mock.method(f.runtime, "lease", async (provider: string, version?: string) => {
+    const active = await lease(provider, version);
+    return { ...active, release: () => { released(); active.release(); } };
+  });
+  const prepare = (nativeSessionId?: string) => remote.prepareTuiLaunch!({ options: { ...basicOptions, nativeSessionId } });
+  assert.deepEqual(await prepare(), basicLaunch);
+  assert.equal(released.mock.callCount(), 1);
+  await assert.rejects(prepare("fail"), failure);
+  assert.equal(released.mock.callCount(), 2);
+
+  const retained = await prepare("retained");
+  assert.equal(released.mock.callCount(), 2);
+  await Promise.all([retained.cleanup!(), retained.cleanup!()]);
+  assert.equal(cleaned.mock.callCount(), 1);
+  assert.equal(released.mock.callCount(), 3);
+  const exited = await prepare("will-exit");
+  await f.runtime.stop(id);
+  assert.equal(released.mock.callCount(), 4);
+  await exited.cleanup!();
+  assert.equal(cleaned.mock.callCount(), 2);
+  assert.equal(released.mock.callCount(), 4);
+});
+
+test("live TUI attachment preserves session restrictions without disclosing the child environment", async t => {
+  const f = await setupSessions(t, undefined, undefined, "fixture-cli");
+  await f.confirm();
+  Object.assign(f.adapter.capabilities, { tuiResume: false });
+  const connection: HarnessTuiConnection = { mode: "attach", url: "http://127.0.0.1:12345", env: { CONNECTION_KEY: "fixture-private" } };
+  const openSession = f.adapter.openSession.bind(f.adapter);
+  t.mock.method(f.adapter, "openSession", async (options: HarnessSessionOptions) => ({
+    ...await openSession(options), tuiConnection: () => connection,
+  }));
+  const openPty = t.mock.method(PtyManager.prototype, "open", async (options: TerminalOpenOptions) => ({
+    terminalId: "fixture-pty", kind: "tui" as const, title: "Fixture", cwd: options.cwd!, command: options.command,
+    cols: 80, rows: 24, status: "running" as const, createdAt: new Date().toISOString(), meta: options.meta,
+  }));
+  const prepare = f.adapter.prepareTuiLaunch = t.mock.fn(async (input: HarnessTuiPrepareOptions) =>
+    ({ ...basicLaunch, env: input.connection!.env, mode: "attach" as const }));
+  const assessed = await f.chase.openSession(f.adapter.targetId, {
+    ...basicOptions, entryPath: f.entryPath, cwd: f.root, assessmentWorkspace: true,
+  }, { forCallerId: callerKey(owner) });
+  await assert.rejects(f.core("sessions.openTui", { sessionId: assessed.id }, owner), { code: "NOT_SUPPORTED" });
+  assert.equal(prepare.mock.callCount(), 0);
+  assert.equal(openPty.mock.callCount(), 0);
+  await f.chase.closeSession(assessed.id, callerKey(owner));
+
+  const active = await f.call<{ id: string; nativeSessionId: string }>("sessions.open",
+    { harness: "local", cwd: f.root, omitTools: true });
+  const target = { sessionId: active.id };
+  assert.deepEqual(await f.core("sessions.canAttachTui", target, owner), { attachable: true });
+  assert.equal(await f.chase.tuiConnection(active.id), null);
+  const result = await f.core<OpenTuiResult>("sessions.openTui", target, owner);
+  const input = prepare.mock.calls[0].arguments[0], env = openPty.mock.calls[0].arguments[0]?.env;
+  assert.deepEqual(input.connection, connection);
+  assert.equal(input.options.omitTools, true);
+  assert.equal(env?.CONNECTION_KEY, connection.env.CONNECTION_KEY);
+  assert.equal(env?.HTTP_PROXY, input.options.environment?.env?.HTTP_PROXY);
+  assert.deepEqual([result.mode, result.nativeSessionId], ["attach", active.nativeSessionId]);
+  assert.ok(!JSON.stringify(result).includes(connection.env.CONNECTION_KEY));
+});
+
+test("TUI uses the new account profile and records a successor when the pool winner changes",
+  { skip: !supportsEmbeddedTerminal(process.platform) }, async t => {
+    const f = await setupSessions(t, undefined, undefined, "fixture-cli");
+    const { targetId } = f.adapter;
+    await f.confirm();
+    await writeResource(f.home, "identity", "pool", { specVersion: "1", harness: "local", accountPool: true });
+    for (const id of ["first", "next"]) {
+      await f.core("harnessAccounts.create", { id, targetId, label: id });
+      await f.core("harnessAccounts.auth.status", { accountId: id, refresh: true });
+    }
+    const original = await f.call<{ id: string; recordId: string }>("sessions.open", { identity: "pool", cwd: f.root });
+    await f.call("harness.closeSession", { sessionId: original.id });
+    await f.core("harnessAccounts.setPrimary", { accountId: "next" });
+    const prepare = f.adapter.prepareTuiLaunch = t.mock.fn(async (_input: HarnessTuiPrepareOptions) =>
+      ({ ...basicLaunch, nativeSessionId: "replacement-thread" }));
+    t.mock.method(PtyManager.prototype, "open", async (options: TerminalOpenOptions) => ({
+      terminalId: "fixture-pool-pty", kind: "tui" as const, title: "Fixture", cwd: options.cwd!, command: options.command,
+      cols: 80, rows: 24, status: "running" as const, createdAt: new Date().toISOString(), meta: options.meta,
+    }));
+    const opened = await f.core<OpenTuiResult>("sessions.openTui", { recordId: original.recordId }, owner);
+    const { options } = prepare.mock.calls[0].arguments[0];
+    assert.equal(options.action, "new");
+    assert.equal(options.nativeSessionId, undefined);
+    assert.equal(options.environment?.configDir, join(f.privateRoot, "harness-accounts", targetId, "next"));
+    const record = await f.records.find(opened.session.meta!.recordId!, owner);
+    const metadata = record["x-vortex"] as Record<string, unknown>;
+    assert.equal(record.harnessDir, poolAccountProfile(f.home, targetId, "pool", "next"));
+    assert.equal(metadata.resolvedAccountId, "next");
+    assert.equal(metadata.predecessorRecordId, original.recordId);
+  });

@@ -1,0 +1,171 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import {
+  EVALUATION_COMING_SOON_CODE, EVALUATION_FEATURE_MODE, HISTORIAN_COMING_SOON_CODE, HISTORIAN_FEATURE_MODE,
+  SHELL_BOOKMARK_PAGE_IDS, formatContextWindowTokens, isEvaluationFeatureEnabled, isHistorianFeatureEnabled,
+  isPeriodicQuotaWindow, isValidQuotaBucket, normalizeModelFamilyBucket, projectExpiredPeriodicWindow, projectQuotaSnapshot,
+  quotaAlertDedupKey, quotaScopeKey, resolveModelContextWindow, sanitizeUiPreferences, validateAdapterInfo,
+} from "@hikoo-core/ai-law-contracts";
+
+test("historian defaults to coming soon and supports the enabled mode", () => {
+  assert.equal(HISTORIAN_FEATURE_MODE, "coming-soon");
+  assert.equal(HISTORIAN_COMING_SOON_CODE, "HISTORIAN_COMING_SOON");
+  assert.equal(isHistorianFeatureEnabled(), false);
+  assert.equal(isHistorianFeatureEnabled("enabled"), true);
+  assert.equal(isHistorianFeatureEnabled("coming-soon"), false);
+});
+
+test("evaluation defaults to coming soon and supports the enabled mode", () => {
+  assert.equal(EVALUATION_FEATURE_MODE, "coming-soon");
+  assert.equal(EVALUATION_COMING_SOON_CODE, "EVALUATION_COMING_SOON");
+  assert.equal(isEvaluationFeatureEnabled(), false);
+  assert.equal(isEvaluationFeatureEnabled("enabled"), true);
+  assert.equal(isEvaluationFeatureEnabled("coming-soon"), false);
+});
+
+test("deferred slots sit before feedback/settings in canonical bookmarks and saved evaluation pages migrate", () => {
+  assert.deepEqual(SHELL_BOOKMARK_PAGE_IDS, [
+    "written-chat", "written-secretary", "written-groups",
+    "plugin-hikoo-library-of-ai", "cli-workbench", "plugin-hikoo-echoes-of-ai",
+    "plugin-hikoo-path-of-ai", "plugin-hikoo-gate-of-ai", "plugin-hikoo-hand-of-ai",
+    "written-templates", "market", "written-usage",
+    "written-historian", "evaluation",
+    "feedback", "settings",
+  ]);
+  for (const [lastPageId, expected] of [
+    ["path-evaluation", "evaluation"],
+    ["evaluation", "evaluation"],
+    ["market", "market"],
+    ["harness", "plugin-hikoo-path-of-ai"],
+    ["plugin-hikoohq-path", "plugin-hikoo-path-of-ai"],
+  ]) {
+    const preferences = sanitizeUiPreferences({ lastPageId, showEvalDistillActions: true });
+    assert.equal(preferences.lastPageId, expected);
+    assert.equal(preferences.showEvalDistillActions, true);
+  }
+});
+
+test("model context resolves normalized model names with specific families first", () => {
+  for (const [model, tokens] of [
+    [" $runtime|native|Anthropic/Claude-Sonnet-5-1 (1M) ", 1_000_000],
+    ["claude-opus-5-1", 200_000], ["gemini-4-pro", 1_000_000],
+    ["openai/gpt-5.2-codex(high)", 272_000], ["gpt-5.2", 400_000],
+    ["gpt-4.1", 1_047_576], ["gpt-4o", 128_000], ["o4-mini", 200_000],
+    ["deepseek-v4", 1_000_000], ["DeepSeek/DeepSeek-v4-pro", 1_000_000],
+    ["deepseek-v3", 128_000], ["kimi-k3", 256_000],
+    ["qwen3-coder-plus", 256_000], ["qwen3.5", 128_000], ["qwen4", 128_000],
+    ["glm-4.5", 128_000], ["glm-5", 200_000], ["minimax-m4", 204_800],
+    ["grok-3", 131_072], ["grok-4", 256_000],
+    ["gpt-6.1-sol", undefined], ["invalid/vendor-model", undefined], ["  ", undefined],
+  ]) assert.equal(resolveModelContextWindow(model), tokens, model);
+});
+
+test("context lengths display in decimal or binary units according to the token count", () => {
+  for (const [tokens, label] of [
+    [512, "512"], [128_000, "128K"], [131_072, "128K"], [200_000, "200K"],
+    [204_800, "200K"], [262_144, "256K"], [272_000, "272K"],
+    [1_000_000, "1M"], [1_047_576, "1M"], [1_048_576, "1M"], [1_500_000, "1.5M"],
+    [undefined, null], [NaN, null], [Infinity, null], [0, null], [-1000, null],
+  ]) assert.equal(formatContextWindowTokens(tokens), label, String(tokens));
+});
+
+test("periodic quota classification gives short windows and runtime errors precedence", () => {
+  for (const key of ["5h", "7d", "30d", "1d", "daily", "weekly", "monthly", "spark-5h", "rpd", "tpd", "tpmonth"]) {
+    assert.equal(isPeriodicQuotaWindow({ key }), true, key);
+  }
+  assert.equal(isPeriodicQuotaWindow({ key: "custom", windowMinutes: 60 }), true);
+  assert.equal(isPeriodicQuotaWindow({ key: "5h", windowMinutes: 59 }), false);
+  assert.equal(isPeriodicQuotaWindow({ key: "5h", windowMinutes: 300 }, "runtime-error"), false);
+  assert.equal(isPeriodicQuotaWindow({ key: "10m" }), false);
+  for (const key of ["rpm", "tpm", "text-itpm", "native_otpm"]) {
+    assert.equal(isPeriodicQuotaWindow({ key, windowMinutes: 60 }), false, key);
+  }
+});
+
+test("quota projection retains auxiliary windows and determines state from the text group", () => {
+  const checkedAt = "2026-12-14T00:00:00Z";
+  const resetsAt = "2026-12-14T01:00:00Z";
+  const image = { key: "image-7d", group: "image", usedPercent: 100 };
+  const snapshot = { scope: "gateway", scopeId: "grouped", checkedAt, source: "adapter-query", state: "low",
+    rateLimited: true, paidCreditsFallback: true, resetsAt, windows: [
+      { key: "text-5h", group: "text", usedPercent: 100, resetsAt }, image,
+    ] };
+  const now = Date.parse(resetsAt);
+  const result = projectQuotaSnapshot(snapshot, now);
+  assert.equal(result.state, "ok");
+  assert.deepEqual(result.windows, [{ key: "text-5h", group: "text", usedPercent: 0, resetElapsed: true }, image]);
+  assert.equal(result.paidCreditsFallback, undefined);
+  assert.equal(result.rateLimited, undefined);
+  assert.equal(projectQuotaSnapshot(snapshot, now - 1).rateLimited, true);
+  const unsupported = { ...snapshot, state: "unsupported" };
+  assert.deepEqual(projectQuotaSnapshot(unsupported, now), unsupported);
+});
+
+test("quota projection clears a rate-limit marker when a window resets and state recovers", () => {
+  const checkedAt = "2026-12-14T00:00:00Z";
+  const reset = "2026-12-14T01:00:00Z";
+  const snapshot = { scope: "gateway", scopeId: "provider", checkedAt, source: "adapter-query", state: "low",
+    rateLimited: true, windows: [{ key: "5h", usedPercent: 82, resetsAt: reset }] };
+  const result = projectQuotaSnapshot(snapshot, Date.parse(reset));
+  assert.equal(result.state, "ok");
+  assert.equal(result.rateLimited, undefined);
+});
+
+test("native quota model families use explicit names and provider prefixes at word boundaries", () => {
+  for (const [model, bucket] of [
+    [" Gemini-4-neon-xhigh ", "gemini"], ["models/google/imagen-4", "gemini"], ["google/custom-v1", "gemini"],
+    ["claude-opus-5-5-high", "claude"], ["anthropic/custom", "claude"], ["google/claude-haiku", "claude"],
+    ["openai/private", "openai"], ["models/o4-mini", "openai"], ["o1", "openai"], ["codex_2026", "openai"],
+    ["deepseek/custom", "deepseek"], ["deepseek-v4", "deepseek"],
+    ["fo1-catalog", "other"], ["gpto4", "other"], ["other-geminix", "other"],
+    ["  ", undefined], [undefined, undefined], [null, undefined],
+  ]) assert.equal(normalizeModelFamilyBucket(model), bucket, String(model));
+});
+
+test("quota scope and alert keys keep the shared format and distinguish model buckets", () => {
+  assert.equal(quotaScopeKey({ scope: "harness", id: "local" }), "harness:local");
+  assert.equal(quotaScopeKey({ scope: "harness", id: "local", bucket: "gemini" }), "harness:local:gemini");
+  const alert = { scope: "harness", scopeId: "local", level: "exhausted", now: new Date("2026-01-01") };
+  assert.equal(quotaAlertDedupKey(alert), "harness:local:balance:2026-01-01:exhausted");
+  assert.equal(quotaAlertDedupKey({ ...alert, bucket: "claude" }), "harness:local:claude:balance:2026-01-01:exhausted");
+  assert.equal(isValidQuotaBucket("custom-v2_1"), true);
+  assert.equal(isValidQuotaBucket("harness:other"), false);
+});
+
+test("adapter info accepts a declared quota bucket mode and legacy metadata", () => {
+  const adapter = { targetId: "native-test", displayName: "Native test", cliVersionRange: "*", kind: "desktop",
+    loginSharing: "relogin", capabilities: { detect: true } };
+  assert.deepEqual(validateAdapterInfo(adapter).capabilities, adapter.capabilities);
+  for (const quotaBuckets of ["shared", "model-family"]) {
+    assert.equal(validateAdapterInfo({ ...adapter, capabilities: { detect: true, quotaBuckets } }).capabilities.quotaBuckets, quotaBuckets);
+  }
+  assert.throws(() => validateAdapterInfo({ ...adapter, capabilities: { detect: true, quotaBuckets: "per-model" } }),
+    { code: "INVALID_ARGUMENT" });
+});
+
+test("adapter info accepts only booleans for an optional context window capability", () => {
+  const adapter = { targetId: "native-test", displayName: "Native test", cliVersionRange: "*", kind: "cli",
+    loginSharing: "relogin", capabilities: { detect: true } };
+  for (const contextWindowOverride of [undefined, true, false]) {
+    const capabilities = { ...adapter.capabilities, contextWindowOverride };
+    assert.equal(validateAdapterInfo({ ...adapter, capabilities }).capabilities.contextWindowOverride, contextWindowOverride);
+  }
+  assert.throws(() => validateAdapterInfo({ ...adapter, capabilities: { detect: true, contextWindowOverride: "true" } }),
+    { code: "INVALID_ARGUMENT" });
+});
+
+test("an elapsed cycle preserves its identity and restores only the window's declared capacity", () => {
+  const observed = Object.freeze({
+    key: "spark-5h", label: "Spark", poolId: "spark", group: "text", models: ["spark"],
+    windowMinutes: 300, unit: "requests", usedPercent: 100, remaining: 0,
+    resetsAt: "2026-01-01T05:00:00Z",
+  });
+  const { remaining, resetsAt, ...metadata } = observed;
+  const reset = projectExpiredPeriodicWindow({ ...observed, limit: 50 });
+  assert.deepEqual(reset, { ...metadata, limit: 50, remaining: 50, usedPercent: 0, resetElapsed: true });
+  assert.deepEqual(projectExpiredPeriodicWindow(reset), reset);
+  assert.deepEqual(projectExpiredPeriodicWindow(observed), { ...metadata, usedPercent: 0, resetElapsed: true });
+  assert.deepEqual(projectExpiredPeriodicWindow({ ...observed, limit: 0 }), {
+    ...metadata, limit: 0, usedPercent: 0, resetElapsed: true,
+  });
+});

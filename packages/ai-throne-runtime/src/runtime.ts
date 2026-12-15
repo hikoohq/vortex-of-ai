@@ -1,0 +1,726 @@
+import { mkdir, realpath, stat } from "node:fs/promises";
+import { randomUUID } from "node:crypto";
+import { homedir } from "node:os";
+import { join, resolve } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
+import {
+  CHANNEL_PROVIDER_CAPABILITY,
+  PRIVILEGED_CAPABILITIES,
+  callerKey,
+  alreadyExists,
+  failedPrecondition,
+  forbidden,
+  notFound,
+  notSupported,
+  unavailable,
+  validatePluginManifest,
+  TERMINAL_TUI_EXITED_EVENT,
+  type CapabilityDeclaration,
+  type HarnessSessionOptions,
+  type OfficialPrivilege,
+  type PluginContext,
+  type PluginHostBridge,
+  type PluginInstance,
+  type PluginLifecycleState,
+  type PluginLogger,
+  type PluginManifest,
+  type PluginModule,
+  type PluginStatus,
+  type RpcCallContext,
+} from "@hikoo-core/ai-law-contracts";
+import { isPathWithin, SerialQueue } from "@hikoo-core/ai-tide-core";
+import { readCatalog } from "@hikoo-core/ai-scroll-spec";
+import { createThroneLayout, type ThroneLayout } from "./paths.js";
+import { spawnProcessPlugin } from "./process-plugin.js";
+import { CapabilityRegistry } from "./registry.js";
+import { defaultLogger } from "./plugin-logger.js";
+import { communityCliDigest, needsCommunitySandbox, type CommunityScope } from "./community-sandbox.js";
+
+export interface ThroneRuntimeOptions {
+  rootDir: string;
+  loggerFactory?: (pluginId: string) => PluginLogger;
+  publishEvent?: (topic: string, payload: unknown, owner?: string) => void;
+  canObserveEvent?: (topic: string, pluginId: string) => boolean;
+  resolveCallerPrivileges?: (pluginId: string) => readonly OfficialPrivilege[];
+  beforeStart?: (manifest: PluginManifest) => Promise<void> | void;
+  idleTimeoutMs?: number;
+  adapterIdleTimeoutMs?: number;
+  canReclaim?: (manifest: PluginManifest, instance: PluginInstance) => Promise<boolean> | boolean;
+}
+
+interface ActiveInstance {
+  readonly instance: PluginInstance;
+  exited: boolean;
+  readonly exitListeners: Set<() => void>;
+}
+
+export interface ChannelReplacement {
+  stage(): Promise<void>;
+  ready(instance: PluginInstance): Promise<void>;
+  restore(): Promise<void>;
+  committed(instance: PluginInstance): Promise<void>;
+}
+
+interface RegisteredPlugin {
+  readonly manifest: PluginManifest;
+  readonly baseDir?: string;
+  readonly module?: PluginModule;
+  readonly lifecycle: SerialQueue;
+  community?: { privateRoot: string; channelFile?: string; egressHosts: string[] };
+  session?: { id: string; workspace?: string; cli: string; cliSha256: string; materials: string[] };
+  disabled?: boolean;
+  starting?: Promise<PluginStatus>;
+  users: number;
+  hostCalls: number;
+  idleTimer?: NodeJS.Timeout;
+  draining?: () => void;
+  state: PluginLifecycleState;
+  instance?: PluginInstance;
+  active?: ActiveInstance;
+  error?: string;
+}
+
+const adapterEvent = (topic: string) =>
+  topic === "adapter.session.event" || topic === "adapter.auth.event" || topic === "adapter.hostMcp.changed";
+export class ThroneRuntime {
+  readonly layout: ThroneLayout;
+  readonly capabilities: CapabilityRegistry;
+
+  private readonly retired = new Set<RegisteredPlugin>();
+  private readonly communitySessions = new Set<RegisteredPlugin>();
+  private readonly channelSwitches = new Set<string>();
+  private readonly plugins = new Map<string, RegisteredPlugin>();
+  private readonly eventListeners = new Map<string, Set<(payload: unknown, owner?: string) => void>>();
+  private readonly loggerFactory: (pluginId: string) => PluginLogger;
+  private initialized = false;
+  private readonly publishEvent: ThroneRuntimeOptions["publishEvent"];
+  private readonly beforeStart: ThroneRuntimeOptions["beforeStart"];
+
+  constructor(private readonly options: ThroneRuntimeOptions) {
+    this.layout = createThroneLayout(options.rootDir);
+    this.capabilities = new CapabilityRegistry({ stateFile: this.layout.stateFile });
+    this.loggerFactory = options.loggerFactory ?? defaultLogger;
+    this.publishEvent = options.publishEvent;
+    this.beforeStart = options.beforeStart;
+  }
+
+  async init(): Promise<void> {
+    if (this.initialized) return;
+    await this.capabilities.load();
+    this.initialized = true;
+  }
+
+  registerModule(pluginModule: PluginModule): PluginManifest {
+    const manifest = validatePluginManifest(pluginModule.manifest);
+    if (this.plugins.has(manifest.id)) {
+      throw alreadyExists(`Plugin "${manifest.id}" is already registered.`, {
+        pluginId: manifest.id,
+      });
+    }
+    this.plugins.set(manifest.id, {
+      manifest,
+      module: pluginModule,
+      lifecycle: new SerialQueue(),
+      users: 0, hostCalls: 0, state: "registered",
+    });
+    this.capabilities.register(manifest);
+    this.emitEvent("throne.registry.changed");
+    return manifest;
+  }
+
+  registerManifest(manifestInput: unknown, baseDir: string, community?: RegisteredPlugin["community"]): PluginManifest {
+    const manifest = validatePluginManifest(manifestInput);
+    if (needsCommunitySandbox(manifest) && !community) throw forbidden("Community plugins require an approved isolation policy.");
+    if (this.plugins.has(manifest.id)) {
+      throw alreadyExists(`Plugin "${manifest.id}" is already registered.`, {
+        pluginId: manifest.id,
+      });
+    }
+    this.plugins.set(manifest.id, {
+      manifest,
+      baseDir: resolve(baseDir),
+      community,
+      lifecycle: new SerialQueue(),
+      users: 0, hostCalls: 0, state: "registered",
+    });
+    this.capabilities.register(manifest);
+    this.emitEvent("throne.registry.changed");
+    return manifest;
+  }
+
+  async unregister(pluginId: string, drainMs = 0): Promise<void> {
+    const entry = this.plugins.get(pluginId);
+    if (!entry) return;
+    this.clearIdle(entry);
+    entry.starting = undefined;
+    this.capabilities.unregister(pluginId);
+    this.plugins.delete(pluginId);
+    this.emitEvent("throne.registry.changed");
+    this.retired.add(entry);
+    try {
+      if (drainMs && entry.users) {
+        const timeout = new AbortController();
+        try {
+          await Promise.race([
+            new Promise<void>(resolve => { entry.draining = resolve; }),
+            delay(drainMs, undefined, { signal: timeout.signal }),
+          ]);
+        } finally {
+          timeout.abort();
+          entry.draining = undefined;
+        }
+      }
+      await entry.lifecycle.run(() => this.stopEntry(entry));
+    } finally { this.retired.delete(entry); }
+  }
+
+  /** Detach revoked routes synchronously, then stop the matching processes. */
+  async disableCommunityReleases(pluginId: string, directories: Set<string>) {
+    const entry = this.plugins.get(pluginId);
+    const found = [entry, ...this.retired, ...this.communitySessions].filter((row): row is RegisteredPlugin =>
+      !!row && row.manifest.id === pluginId && !!row.baseDir && directories.has(row.baseDir));
+    for (const row of found) row.disabled = true;
+    if (entry && found.includes(entry)) {
+      this.plugins.delete(pluginId);
+      this.capabilities.unregister(pluginId);
+      this.emitEvent("throne.registry.changed");
+    }
+    await Promise.all(found.map(row => row.lifecycle.run(() => this.stopEntry(row))));
+  }
+
+  async start(pluginId: string): Promise<PluginStatus> {
+    this.rejectChannelSwitch(pluginId);
+    const entry = this.plugins.get(pluginId);
+    if (!entry) {
+      throw notFound(`Plugin "${pluginId}" is not registered.`, { pluginId });
+    }
+    if (entry.starting) return entry.starting;
+    const pending = entry.lifecycle.run(async () => {
+      if (this.plugins.get(pluginId) !== entry) throw notFound("Plugin was unregistered.", { pluginId });
+      if (entry.state !== "running") await this.beforeStart?.(entry.manifest);
+      await this.init();
+      return this.startEntry(entry);
+    });
+    entry.starting = pending;
+    try { return await pending; } finally { if (entry.starting === pending) entry.starting = undefined; }
+  }
+
+  private async startEntry(entry: RegisteredPlugin): Promise<PluginStatus> {
+    const pluginId = entry.manifest.id;
+    if (entry.disabled) throw forbidden("Community plugin is disabled.", { code: "PLUGIN_REVOKED" });
+    if (entry.state === "running") {
+      return this.toStatus(entry);
+    }
+
+    entry.state = "starting";
+    entry.error = undefined;
+
+    try {
+      const dirs = { ...await this.layout.ensurePluginDirs(pluginId) };
+      if (entry.community && entry.manifest.kind === "harness-adapter") {
+        const suffix = entry.session ? join("sessions", entry.session.id) : "control";
+        dirs.dataDir = join(dirs.dataDir, suffix);
+        dirs.cacheDir = join(dirs.cacheDir, suffix);
+        await Promise.all([mkdir(dirs.dataDir, { recursive: true, mode: 0o700 }), mkdir(dirs.cacheDir, { recursive: true, mode: 0o700 })]);
+      }
+      const context: PluginContext = {
+        pluginId, homeDir: this.layout.rootDir,
+        dataDir: dirs.dataDir,
+        configDir: dirs.configDir,
+        cacheDir: dirs.cacheDir,
+        host: this.createHostBridge(entry),
+        logger: this.loggerFactory(pluginId),
+      };
+
+      const active = await this.activateEntry(entry, context);
+      entry.active = active;
+      entry.instance = active.instance;
+      entry.state = "running";
+      this.scheduleIdle(entry);
+      this.emitEvent("throne.plugin.started", { pluginId });
+      return this.toStatus(entry);
+    } catch (error) {
+      entry.active = undefined;
+      entry.instance = undefined;
+      entry.state = "error";
+      entry.error = error instanceof Error ? error.message : String(error);
+      this.emitEvent("throne.plugin.error", { pluginId, error: entry.error });
+      throw error;
+    }
+  }
+
+  private notifyInstanceExit(active: ActiveInstance | undefined): void {
+    if (!active || active.exited) return;
+    active.exited = true;
+    for (const fn of [...active.exitListeners]) {
+      try {
+        fn();
+      } catch {}
+    }
+    active.exitListeners.clear();
+  }
+
+  async stop(pluginId: string): Promise<void> {
+    const entry = this.plugins.get(pluginId);
+    if (!entry) return;
+    entry.starting = undefined;
+    await entry.lifecycle.run(() => this.stopEntry(entry));
+  }
+
+  private async stopEntry(entry: RegisteredPlugin): Promise<void> {
+    this.clearIdle(entry);
+    if (entry.state === "stopped" && !entry.active && !entry.instance) return;
+    const pluginId = entry.manifest.id;
+    const active = entry.active;
+    const instance = active?.instance ?? entry.instance;
+    entry.active = undefined;
+    entry.instance = undefined;
+    // Mark instance exited and notify lease holders before awaiting dispose(), so slow or failing
+    // disposal never blocks or skips invalidation, and late onExit subscribers observe it immediately.
+    this.notifyInstanceExit(active);
+    try {
+      if (instance?.dispose) {
+        await instance.dispose();
+      }
+    } finally {
+      entry.state = "stopped";
+      this.notifyInstanceExit(active);
+      this.emitEvent("throne.plugin.stopped", { pluginId });
+    }
+  }
+
+  async stopAll(): Promise<void> {
+    const ids = Array.from(this.plugins.keys()).reverse();
+    for (const pluginId of ids) {
+      await this.stop(pluginId).catch(() => undefined);
+    }
+    await Promise.allSettled([...this.retired].map(entry => entry.lifecycle.run(() => this.stopEntry(entry))));
+    await Promise.allSettled([...this.communitySessions].map(entry => entry.lifecycle.run(() => this.stopEntry(entry))));
+    this.retired.clear();
+    this.communitySessions.clear();
+  }
+
+  touchIdle(pluginId: string): void {
+    const entry = this.plugins.get(pluginId);
+    if (entry) this.scheduleIdle(entry);
+  }
+
+  private clearIdle(entry: RegisteredPlugin) {
+    clearTimeout(entry.idleTimer);
+    entry.idleTimer = undefined;
+  }
+
+  private scheduleIdle(entry: RegisteredPlugin) {
+    this.clearIdle(entry);
+    const { manifest } = entry;
+    if (this.plugins.get(manifest.id) !== entry || entry.state !== "running" || !entry.active ||
+        !entry.baseDir || !manifest.entry?.module || manifest.activation === "eager" ||
+        entry.users || entry.hostCalls) return;
+    const timeout = manifest.kind === "harness-adapter"
+      ? this.options.adapterIdleTimeoutMs ?? 60_000 : this.options.idleTimeoutMs ?? 180_000;
+    if (!(timeout > 0)) return;
+    const timer = setTimeout(() => {
+      void entry.lifecycle.run(async () => {
+        if (entry.idleTimer !== timer || !entry.active || entry.users || entry.hostCalls) return;
+        let allowed = false;
+        try { allowed = await this.options.canReclaim?.(manifest, entry.active.instance) ?? true; } catch {}
+        // A caller may have used the plugin while the reclaim check was in flight.
+        if (entry.idleTimer !== timer || entry.users || entry.hostCalls) return;
+        if (allowed) await this.stopEntry(entry);
+        else this.clearIdle(entry);
+      }).catch(() => {});
+    }, timeout).unref();
+    entry.idleTimer = timer;
+  }
+
+  async call<TResult = unknown>(
+    pluginId: string,
+    method: string,
+    params: Record<string, unknown> = {},
+    context: RpcCallContext = { callerId: "host", callerKind: "host" },
+  ): Promise<TResult> {
+    if (method.startsWith("ui.") && context.callerKind !== "host" && !(context.callerKind === "ui" && context.callerId === pluginId)) throw forbidden("UI method requires its own document.");
+    if (this.plugins.get(pluginId)?.manifest.kind === "harness-adapter" &&
+      (context.callerKind !== "plugin" || context.callerId !== "vortex.chase")) throw forbidden("Use the session runtime to call an adapter.");
+    const lease = await this.lease(pluginId, context.expectedPluginVersion);
+    try { return await lease.call<TResult>(method, params, context); } finally { lease.release(); }
+  }
+
+  async lease(pluginId: string, version?: string) {
+    this.rejectChannelSwitch(pluginId);
+    const entry = this.plugins.get(pluginId);
+    if (!entry) throw notFound("Unknown plugin " + pluginId);
+    if (version && version !== entry.manifest.version) throw failedPrecondition("Plugin updated. Reopen the tool before submitting.");
+    return this.leaseEntry(entry, () => this.start(pluginId));
+  }
+
+  private async leaseEntry(entry: RegisteredPlugin, start: () => Promise<PluginStatus>) {
+    entry.users++;
+    this.clearIdle(entry);
+    const releaseUse = () => {
+      if (--entry.users !== 0) return;
+      entry.draining?.();
+      this.scheduleIdle(entry);
+    };
+    let released = false;
+    const release = () => {
+      if (released) return;
+      released = true;
+      releaseUse();
+    };
+    try {
+      if (!entry.active) await start();
+      const active = entry.active;
+      const instance = active?.instance;
+      if (!active || !instance) throw unavailable("Plugin activation did not complete.");
+      return { version: entry.manifest.version, release,
+        communitySession: entry.session?.id,
+        onExit(fn:()=>void) {
+          if (active.exited) {
+            try { fn(); } catch {}
+            return () => {};
+          }
+          active.exitListeners.add(fn);
+          return () => { active.exitListeners.delete(fn); };
+        },
+        async call<T = unknown>(method: string, params: Record<string, unknown>, context: RpcCallContext) {
+          if (released) throw unavailable("Plugin lease has been released.");
+          if (entry.disabled) throw forbidden("Community plugin is disabled.", { code: "PLUGIN_REVOKED" });
+          if (active.exited) throw unavailable("Plugin instance has exited.");
+          if (!instance.methods || !Object.hasOwn(instance.methods, method)) throw notSupported("Unavailable plugin method " + method);
+          // A session can emit its close event before the last RPC response arrives.
+          entry.users++;
+          try { return await instance.methods[method](params, context) as T; } finally { releaseUse(); }
+        },
+      };
+    } catch (error) { release(); throw error; }
+  }
+
+  async leaseHarnessSession(pluginId: string, options: HarnessSessionOptions) {
+    const control = this.plugins.get(pluginId);
+    if (!control?.community) return this.lease(pluginId);
+    if (control.disabled || control.manifest.kind !== "harness-adapter") throw forbidden("Community adapter unavailable.");
+    const [workspace, cli, privateRoot, home] = await Promise.all([
+      realpath(options.cwd), realpath(options.entryPath), realpath(control.community.privateRoot), realpath(this.layout.rootDir),
+    ]);
+    const overlap = (a: string, b: string) => isPathWithin(a, b) || isPathWithin(b, a);
+    if (!(await stat(workspace)).isDirectory() || !(await stat(cli)).isFile() ||
+      overlap(workspace, privateRoot) || overlap(workspace, home) || isPathWithin(workspace, homedir()) ||
+      options.extraDirs?.length || options.mcpServers?.length) {
+      throw forbidden("The community session requires one approved workspace and executable.");
+    }
+    const materials = await Promise.all((options.skills ?? []).map(skill => realpath(skill.dirPath)));
+    if (materials.some(material => overlap(material, privateRoot))) throw forbidden("Invalid community session material root.");
+    return this.leaseAdapterScope(control, { id: randomUUID(), workspace, cli, cliSha256: await communityCliDigest(cli), materials });
+  }
+
+  async leaseHarnessProbe(pluginId: string, targetId: string, entryPath: string) {
+    const control = this.plugins.get(pluginId);
+    if (!control?.community) return this.lease(pluginId);
+    const cli = await realpath(entryPath);
+    const { resources } = await readCatalog(this.layout.rootDir, ["harness"]);
+    const matching = resources.filter(row => row.kind === "harness" && row.targetId === targetId);
+    const registered = await Promise.all(matching.map(row => row.kind === "harness" ? realpath(row.entryPath).catch(() => undefined) : undefined));
+    if (!registered.includes(cli) || !(await stat(cli)).isFile()) throw forbidden("Community adapters can probe only a registered CLI.");
+    return this.leaseAdapterScope(control, { id: randomUUID(), cli, cliSha256: await communityCliDigest(cli), materials: [] });
+  }
+
+  private async leaseAdapterScope(control: RegisteredPlugin, session: NonNullable<RegisteredPlugin["session"]>) {
+    const pluginId = control.manifest.id;
+    if (control.disabled || this.plugins.get(pluginId) !== control) throw unavailable("The community adapter changed. Retry opening the session.");
+    const anchor = await this.lease(pluginId, control.manifest.version);
+    const entry: RegisteredPlugin = { manifest: control.manifest, baseDir: control.baseDir, community: control.community,
+      session, lifecycle: new SerialQueue(), users: 0, hostCalls: 0, state: "registered" };
+    try {
+      if (this.plugins.get(pluginId) !== control) throw unavailable("The community adapter changed. Retry opening the session.");
+      const workspace = session.workspace;
+      if (workspace && [...this.communitySessions].some(({ session: other }) => other?.workspace && other.workspace !== workspace &&
+        (isPathWithin(other.workspace, workspace) || isPathWithin(workspace, other.workspace)))) {
+        throw forbidden("Concurrent community sessions require separate workspace roots.");
+      }
+      this.communitySessions.add(entry);
+      const lease = await this.leaseEntry(entry, () => entry.lifecycle.run(() => this.startEntry(entry)));
+      return { ...lease, release: () => {
+        lease.release();
+        void entry.lifecycle.run(() => this.stopEntry(entry)).catch(error => this.loggerFactory(pluginId).error(String(error)))
+          .finally(() => { this.communitySessions.delete(entry); anchor.release(); });
+      } };
+    } catch (error) {
+      this.communitySessions.delete(entry);
+      anchor.release();
+      throw error;
+    }
+  }
+
+  async replace(
+    manifest: PluginManifest,
+    baseDir: string,
+    publish: (instance: PluginInstance) => Promise<void | (() => void)>,
+    handoff?: ChannelReplacement,
+    community?: RegisteredPlugin["community"],
+  ) {
+    const old = this.plugins.get(manifest.id);
+    if (needsCommunitySandbox(manifest) && !community) throw forbidden("Community plugins require an approved isolation policy.");
+    const candidate: RegisteredPlugin = { manifest, baseDir, community, lifecycle: new SerialQueue(), users: 0, hostCalls: 0, state: "registered" };
+    const channel = old?.manifest.capabilities?.some(capability => capability.name === CHANNEL_PROVIDER_CAPABILITY) ? old : undefined;
+    this.rejectChannelSwitch(manifest.id);
+    if (channel || handoff) this.channelSwitches.add(manifest.id);
+    let restartChannel = false;
+    let staged = false;
+    let finishPublish: void | (() => void);
+    try {
+      try {
+        if (channel) {
+          await channel.lifecycle.run(async () => {
+            await this.drainChannel(channel);
+            restartChannel = Boolean(channel.active);
+            if (restartChannel) await this.stopEntry(channel);
+          });
+        }
+        if (handoff) {
+          staged = true;
+          await handoff.stage();
+        }
+        await this.startEntry(candidate);
+        if (handoff) await handoff.ready(candidate.instance!);
+        finishPublish = await publish(candidate.instance!);
+      } catch (error) {
+        try {
+          if (candidate.active) await this.stopEntry(candidate);
+          if (staged) await handoff?.restore();
+          if (channel && restartChannel) await channel.lifecycle.run(() => this.startEntry(channel));
+        } catch (recovery) {
+          throw new AggregateError([error, recovery], "Failed to activate the new channel or restore its previous version.");
+        }
+        throw error;
+      }
+      this.plugins.set(manifest.id, candidate);
+      this.scheduleIdle(candidate);
+      this.capabilities.register(manifest);
+      finishPublish?.();
+      this.emitEvent("throne.registry.changed");
+      if (old && !channel) {
+        this.clearIdle(old);
+        this.retired.add(old);
+        const retire = () => { void old.lifecycle.run(() => this.stopEntry(old)).catch(e => this.loggerFactory(manifest.id).error(String(e))).finally(() => this.retired.delete(old)); };
+        if (old.users) old.draining = retire; else retire();
+      }
+      this.emitEvent("throne.plugin.updated", { pluginId: manifest.id, version: manifest.version });
+      if (handoff) await handoff.committed(candidate.instance!);
+    } finally {
+      this.channelSwitches.delete(manifest.id);
+    }
+  }
+
+  private rejectChannelSwitch(pluginId: string) {
+    if (this.channelSwitches.has(pluginId)) throw unavailable("Channel is switching versions. Retry after the switch.");
+  }
+
+  private async drainChannel(entry: RegisteredPlugin) {
+    if (!entry.users) return;
+    const timeout = new AbortController();
+    try {
+      await Promise.race([
+        new Promise<void>(resolve => { entry.draining = resolve; }),
+        delay(10_000, undefined, { signal: timeout.signal, ref: false }).then(() => {
+          throw failedPrecondition("The channel still has active calls. Retry when its calls have finished.");
+        }),
+      ]);
+    } finally {
+      entry.draining = undefined;
+      timeout.abort();
+    }
+  }
+
+  resolveCapabilityProvider(capability: string, preferredPluginId?: string): string {
+    const requiredPrivilege = PRIVILEGED_CAPABILITIES[capability];
+    const accept = requiredPrivilege && this.options.resolveCallerPrivileges
+      ? (pluginId: string) => this.options.resolveCallerPrivileges!(pluginId).includes(requiredPrivilege)
+      : undefined;
+    return this.capabilities.resolveProvider(capability, preferredPluginId, accept);
+  }
+
+  async callCapability<TResult = unknown>(
+    capability: string,
+    method: string,
+    params: Record<string, unknown> = {},
+    preferredPluginId?: string,
+    context: RpcCallContext = { callerId: "host", callerKind: "host" },
+  ): Promise<TResult> {
+    const pluginId = this.resolveCapabilityProvider(capability, preferredPluginId);
+    const declaration = this.getPluginManifest(pluginId)?.capabilities?.find(c => c.name === capability);
+    if (declaration?.methods && !declaration.methods.includes(method)) throw forbidden("Method is not declared by this capability.");
+    return this.call<TResult>(pluginId, method, params, context);
+  }
+
+  getPluginDescriptor(pluginId: string) {
+    const entry = this.plugins.get(pluginId);
+    return entry?.baseDir ? {manifest:entry.manifest, baseDir:entry.baseDir} : undefined;
+  }
+  getPluginBaseDir(pluginId: string): string | undefined {
+    return this.plugins.get(pluginId)?.baseDir;
+  }
+
+  isReleaseInUse(baseDir: string): boolean {
+    return [...this.plugins.values(), ...this.retired].some(entry =>
+      entry.baseDir === baseDir && (entry.users > 0 || entry.active || this.retired.has(entry)));
+  }
+
+  getPluginManifest(pluginId: string): PluginManifest | undefined {
+    return this.plugins.get(pluginId)?.manifest;
+  }
+
+  getPluginStatus(pluginId: string): PluginStatus | undefined {
+    const entry = this.plugins.get(pluginId);
+    return entry ? this.toStatus(entry) : undefined;
+  }
+
+  listPlugins(): PluginStatus[] {
+    return Array.from(this.plugins.values(), (entry) => this.toStatus(entry));
+  }
+
+  listCapabilities(): CapabilityDeclaration[] {
+    return this.capabilities.listAllCapabilities();
+  }
+
+  emitEvent(topic: string, payload?: unknown, owner?: string): void {
+    if (topic !== TERMINAL_TUI_EXITED_EVENT) this.publishEvent?.(topic, payload, owner);
+    const listeners = this.eventListeners.get(topic);
+    if (!listeners) return;
+    for (const listener of listeners) {
+      try {
+        listener(payload, owner);
+      } catch {
+        // Isolate subscriber exceptions.
+      }
+    }
+  }
+
+  onEvent(topic: string, listener: (payload: unknown, owner?: string) => void): () => void {
+    let listeners = this.eventListeners.get(topic);
+    if (!listeners) {
+      listeners = new Set();
+      this.eventListeners.set(topic, listeners);
+    }
+    listeners.add(listener);
+    return () => {
+      listeners?.delete(listener);
+      if (listeners && listeners.size === 0) {
+        this.eventListeners.delete(topic);
+      }
+    };
+  }
+
+  private createHostBridge(entry: RegisteredPlugin): PluginHostBridge {
+    const callerPluginId = entry.manifest.id;
+    const communitySession = entry.session?.id;
+    const callerPrivileges = this.options.resolveCallerPrivileges?.(callerPluginId);
+    const callerContext: RpcCallContext = {
+      callerId: callerPluginId,
+      callerKind: "plugin",
+      ...(callerPrivileges?.length ? { callerPrivileges } : {}),
+    };
+    return {
+      callCapability: async (capability, method, params, options) => {
+        entry.hostCalls++;
+        this.clearIdle(entry);
+        try { return await this.callCapability(capability, method, params, options?.pluginId, callerContext); }
+        finally { entry.hostCalls--; this.scheduleIdle(entry); }
+      },
+      listCapabilities: () => this.listCapabilities(),
+      listCapabilityProviders: (capability) => this.capabilities.listProviders(capability),
+      emitEvent: (topic, payload) => {
+        this.scheduleIdle(entry);
+        if (adapterEvent(topic) && this.getPluginManifest(callerPluginId)?.kind === "harness-adapter") {
+          this.emitEvent(topic, { provider: callerPluginId, payload, ...(communitySession ? { communitySession } : {}) });
+        }
+        else if (topic === "harness.session.event" && callerPluginId === "vortex.chase") this.emitEvent(topic, payload, (payload as { ownerCallerId?: string })?.ownerCallerId);
+        else if (topic.startsWith(callerPluginId + ".")) this.emitEvent(topic, payload, callerKey(callerContext));
+      },
+      onEvent: (topic, listener) => {
+        if (adapterEvent(topic)) return () => {};
+        return this.onEvent(topic, (payload, owner) => {
+          if (this.options.canObserveEvent && !this.options.canObserveEvent(topic, callerPluginId)) return;
+          if (topic === TERMINAL_TUI_EXITED_EVENT && owner !== callerKey(callerContext)) return;
+          if (topic === "harness.session.event" && (payload as { ownerCallerId?: string })?.ownerCallerId !== callerKey(callerContext)) return;
+          listener(payload);
+        });
+      },
+    };
+  }
+
+  private async activateEntry(
+    entry: RegisteredPlugin,
+    context: PluginContext,
+  ): Promise<ActiveInstance> {
+    if (entry.module) {
+      const instance = await entry.module.activate(context);
+      return { instance, exited: false, exitListeners: new Set() };
+    }
+    const spec = entry.manifest.entry;
+    if (spec?.module && entry.baseDir) {
+      let active: ActiveInstance | undefined;
+      let exitedEarly = false;
+      const instance = await spawnProcessPlugin({
+        manifest: entry.manifest,
+        baseDir: entry.baseDir,
+        context,
+        community: entry.community ? this.communityScope(entry, context) : undefined,
+        onExit: () => {
+          exitedEarly = true;
+          if (active) {
+            const wasCurrent = entry.active === active;
+            if (wasCurrent) {
+              this.clearIdle(entry);
+              entry.active = undefined;
+              entry.instance = undefined;
+              entry.state = "error";
+              entry.error = "Plugin process exited.";
+            }
+            this.notifyInstanceExit(active);
+            if (wasCurrent) {
+              this.emitEvent("throne.worker.exited", { pluginId: entry.manifest.id, version: entry.manifest.version });
+            }
+          }
+        },
+      });
+      active = { instance, exited: exitedEarly, exitListeners: new Set() };
+      if (exitedEarly) {
+        throw unavailable(`Plugin "${entry.manifest.id}" exited during activation.`, { pluginId: entry.manifest.id });
+      }
+      return active;
+    }
+    if (entry.manifest.kind === "ui") {
+      return { instance: {}, exited: false, exitListeners: new Set() };
+    }
+    throw unavailable(
+      `Plugin "${entry.manifest.id}" has no executable module entry.`,
+      { pluginId: entry.manifest.id },
+    );
+  }
+
+  private communityScope(entry: RegisteredPlugin, context: PluginContext): CommunityScope {
+    const { session } = entry, channelFile = entry.community?.channelFile;
+    return { read: [entry.baseDir!, ...(session?.materials ?? [])],
+      write: [context.dataDir, context.cacheDir, ...(session?.workspace ? [session.workspace] : [])],
+      channelFile, egressHosts: entry.community?.egressHosts ?? [],
+      cli: session?.cli, cliSha256: session?.cliSha256, workspace: session?.workspace, alive: () => !entry.disabled };
+  }
+
+  private toStatus(entry: RegisteredPlugin): PluginStatus {
+    const privileges = this.options.resolveCallerPrivileges
+      ? [...this.options.resolveCallerPrivileges(entry.manifest.id)]
+      : entry.manifest.privileges ? [...entry.manifest.privileges] : [];
+    return {
+      id: entry.manifest.id,
+      name: entry.manifest.name,
+      version: entry.manifest.version,
+      kind: entry.manifest.kind,
+      state: entry.state,
+      capabilities: entry.manifest.capabilities ?? [],
+      privileges,
+      ...(entry.instance?.uiUrl ? { uiUrl: entry.instance.uiUrl } : {}),
+      ...(entry.error ? { error: entry.error } : {}),
+    };
+  }
+}

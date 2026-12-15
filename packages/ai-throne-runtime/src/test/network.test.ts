@@ -1,0 +1,131 @@
+import * as assert from "node:assert/strict";
+import { readFile, writeFile } from "node:fs/promises";
+import { createServer, request } from "node:http";
+import { join } from "node:path";
+import { json, text } from "node:stream/consumers";
+import { test, type TestContext } from "node:test";
+import { PROXY_NODE_DIRECT, type NetworkEgressEndpoint, type NetworkRoutingConfig, type UserTagsStoreFile } from "@hikoo-core/ai-law-contracts";
+import { EgressProxyServer } from "@hikoo-core/ai-tide-core/net";
+import { writeResource } from "@hikoo-core/ai-scroll-spec";
+import { listenLoopback } from "./daemon-fixture.js";
+import { setupSessions, owner } from "./session-fixture.js";
+
+async function upstream(t: TestContext, label: string) {
+  return listenLoopback(t, createServer((req, res) => res.end(JSON.stringify([label, req.url, req.headers["proxy-authorization"]]))));
+}
+
+function through(endpoint: string, target: string): Promise<unknown> {
+  return new Promise((resolve, reject) => {
+    const req = request(endpoint, { path: target, agent: false, headers: { "Proxy-Authorization": "discard-inbound" } },
+      res => { void json(res).then(resolve, reject); });
+    req.once("error", reject);
+    req.end();
+  });
+}
+
+test("loopback egress rejects origin-form and accepts forward HTTP and CONNECT", async t => {
+  const origin = await upstream(t, "fixture");
+  const proxy = new EgressProxyServer({
+    getConfig: () => ({ specVersion: "1", nodes: [], rules: [], defaultNodeId: PROXY_NODE_DIRECT }),
+    resolveNode: () => PROXY_NODE_DIRECT,
+    resolveAuth: () => undefined,
+  });
+  t.after(() => proxy.dispose());
+  const endpoint = await proxy.start();
+  const status = await new Promise<number | undefined>((resolve, reject) => {
+    const req = request(endpoint, { path: "/probe", agent: false }, res => {
+      res.resume();
+      resolve(res.statusCode);
+    });
+    req.once("error", reject).end();
+  });
+  assert.equal(status, 400);
+  assert.deepEqual(await through(endpoint, origin + "/probe"), ["fixture", "/probe", null]);
+  const host = new URL(origin).host;
+  const tunnel = await new Promise<string>((resolve, reject) => {
+    const req = request(endpoint, { method: "CONNECT", path: host, agent: false });
+    req.once("error", reject).once("connect", (res, socket) => {
+      assert.equal(res.statusCode, 200);
+      socket.write("GET /tunnel HTTP/1.1\r\nHost: " + host + "\r\nConnection: close\r\n\r\n");
+      void text(socket).then(resolve, reject);
+    }).end();
+  });
+  assert.match(tunnel, /fixture.*\/tunnel/);
+});
+
+test("migrated proxy credentials stay in the Vault while a pinned endpoint follows saves", async (t) => {
+  const official = { callerKind: "plugin", callerId: "hikoo.gate-of-ai" } as const;
+  const { core, vault, home } = await setupSessions(t, { pluginId: official.callerId });
+  const first = await upstream(t, "first"), second = await upstream(t, "second");
+  const auth = { username: "demo", password: "fixture-secret" };
+  await writeFile(join(home, "gateway-settings.json"), JSON.stringify({ specVersion: "1",
+    defaultProxy: { enabled: true, url: first } }));
+  await vault.set("plugins/hikoo.gate-of-ai/proxy:_default", JSON.stringify(auth), official);
+  const config = await core<NetworkRoutingConfig>("network.routing.get", {}, owner);
+  const saveMirror = (marketMirrorUrl: string) => core<NetworkRoutingConfig>("network.routing.save", { ...config, marketMirrorUrl }, official);
+  for (const host of ["x.localhost", "127.0.0.1", "169.254.1.1", "100.64.4.2", "[::1]", "[fc00::1]", "[::ffff:192.168.1.1]"])
+    await assert.rejects(saveMirror("https://" + host), { code: "INVALID_ARGUMENT" });
+  assert.equal((await saveMirror("https://mirror.example/market/")).marketMirrorUrl, "https://mirror.example/market/");
+  assert.equal((await saveMirror("")).marketMirrorUrl, undefined);
+  const [node] = config.nodes;
+  assert.equal(config.defaultNodeId, node.id);
+  assert.equal(node.hasAuth, true);
+  assert.equal(vault.decrypt("proxy-node/" + node.id), JSON.stringify(auth));
+  assert.ok(!(await readFile(join(home, "network-routing.json"), "utf8")).includes(auth.password));
+  const params = { nodeId: node.id };
+  await assert.rejects(core("network.nodes.revealSecret", params, owner), { code: "FORBIDDEN" });
+  assert.deepEqual(await core("network.nodes.revealSecret", params, official), { ...params, hasAuth: true, ...auth, uuid: null });
+  const route = () => core<NetworkEgressEndpoint>("network.egress.endpoint", params, owner);
+  const endpoint = await route(), destination = "http://upstream.invalid/probe";
+  const authorization = "Basic " + Buffer.from(auth.username + ":" + auth.password).toString("base64");
+  assert.deepEqual(await through(endpoint.url, destination), ["first", destination, authorization]);
+  await core("network.routing.save", { config: { ...config, nodes: [{ ...node, port: Number(new URL(second).port) }] } }, official);
+  assert.equal((await route()).url, endpoint.url);
+  assert.deepEqual(await through(endpoint.url, destination), ["second", destination, authorization]);
+  assert.deepEqual(await through(endpoint.url, first + "/local"), ["first", "/local", null]);
+  await assert.rejects(core("network.egress.endpoint", {}, { callerId: "member", callerKind: "member" }), { code: "FORBIDDEN" });
+});
+
+test("sidecar tags keep category reads official and serialize independent edits", async (t) => {
+  const { core, home } = await setupSessions(t);
+  const identity = { kind: "identity", id: "demo" }, outsider = { callerKind: "plugin", callerId: "example.other" } as const;
+  await writeFile(join(home, "user-tags.json"), JSON.stringify({ specVersion: "1", items: {}, categories: { "identity:demo": ["old"] } }));
+  assert.deepEqual(await core("tags.get", identity, outsider), []);
+  assert.deepEqual(await core("tags.get", identity, owner), ["old"]);
+  await assert.rejects(core("tags.set", { ...identity, tags: [] }, outsider), { code: "FORBIDDEN" });
+  await Promise.all([
+    core("tags.set", { ...identity, tags: [] }),
+    core("tags.set", { kind: "proxy-node", id: "named", tags: [" team ", "team"] }),
+  ]);
+  assert.deepEqual(await core<UserTagsStoreFile>("tags.list", {}, outsider),
+    { specVersion: "1", items: { "identity:demo": [], "proxy-node:named": ["team"] } });
+  assert.deepEqual(await core("tags.get", identity, outsider), []);
+  assert.deepEqual((await core<UserTagsStoreFile>("tags.list", {})).categories, { "identity:demo": [], "proxy-node:named": [] });
+});
+
+test("tool-free Harness sessions use separate loopback leases that close with each session", async (t) => {
+  const { call, home, workspace, confirm, adapter } = await setupSessions(t);
+  await confirm();
+  await writeResource(home, "identity", "historian", { harness: "local", tools: [{ kind: "mcp", id: "missing" }] });
+  const input = { identity: "historian", cwd: workspace };
+  await assert.rejects(call("sessions.open", input), { code: "FAILED_PRECONDITION" });
+  const open = () => call<{ id: string; recordId: string }>("sessions.open", { ...input, omitTools: true });
+  const first = await open(), second = await open();
+  const [a, b] = adapter.opened.map(({ environment, mcpServers, omitTools }) => {
+    assert.equal(omitTools, true);
+    assert.deepEqual(mcpServers, []);
+    assert.equal(environment?.env?.NODE_USE_ENV_PROXY, "1");
+    assert.equal(environment?.env?.https_proxy, environment?.env?.HTTP_PROXY);
+    return environment!.env!.HTTP_PROXY;
+  });
+  assert.notEqual(a, b);
+  const origin = await upstream(t, "local");
+  assert.deepEqual(await through(a, origin), ["local", "/", null]);
+  await call("harness.closeSession", { sessionId: first.id });
+  await assert.rejects(through(a, origin), { code: "ECONNREFUSED" });
+  assert.deepEqual(await through(b, origin), ["local", "/", null]);
+  await call("harness.closeSession", { sessionId: second.id });
+  const resumed = await call<{ id: string }>("sessions.resume", { recordId: first.recordId });
+  assert.equal(adapter.opened.at(-1)?.omitTools, true);
+  await call("harness.closeSession", { sessionId: resumed.id });
+});

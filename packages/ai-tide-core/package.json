@@ -1,0 +1,55 @@
+{
+  "name": "@hikoo-core/ai-tide-core",
+  "version": "0.1.0",
+  "description": "AI的涌流 (Tide of AI) — Cross-platform Node.js primitives for process spawning, executable discovery, line transport, JSON-RPC peers, loopback RPC, and atomic JSON storage.",
+  "license": "Apache-2.0",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./plugin": {
+      "types": "./dist/plugin-service.d.ts",
+      "import": "./dist/plugin-service.js"
+    },
+    "./adapter": {
+      "types": "./dist/adapter.d.ts",
+      "import": "./dist/adapter.js"
+    },
+    "./net": {
+      "types": "./dist/net.d.ts",
+      "import": "./dist/net.js"
+    },
+    "./knowledge-jobs": {
+      "types": "./dist/knowledge-jobs.d.ts",
+      "import": "./dist/knowledge-jobs.js"
+    }
+  },
+  "files": [
+    "dist",
+    "scripts",
+    "package.json",
+    "NOTICE"
+  ],
+  "dependencies": {
+    "@hikoo-core/ai-law-contracts": "workspace:*",
+    "cross-spawn": "7.0.6",
+    "yaml": "2.8.0",
+    "zod": "4.6.7"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "test": "node --test dist/*.test.js",
+    "typecheck": "tsc -b tsconfig.json",
+    "clean": "node -e \"for (const path of ['dist', 'tsconfig.tsbuildinfo']) require('node:fs').rmSync(path, { recursive: true, force: true })\""
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "devDependencies": {
+    "@types/cross-spawn": "6.0.6"
+  }
+}

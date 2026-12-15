@@ -1,0 +1,152 @@
+import { realpathSync } from "node:fs";
+import { readFile, realpath, stat } from "node:fs/promises";
+import { conflict, invalidArgument, isValidPluginId } from "@hikoo-core/ai-law-contracts";
+import { extname, join, resolve } from "node:path";
+import type { Protocol } from "electron";
+import { isPathWithin } from "@hikoo-core/ai-tide-core";
+
+const MIME_TYPES: Record<string, string> = {
+  ".html": "text/html; charset=utf-8",
+  ".js": "text/javascript; charset=utf-8",
+  ".mjs": "text/javascript; charset=utf-8",
+  ".css": "text/css; charset=utf-8",
+  ".json": "application/json; charset=utf-8",
+  ".svg": "image/svg+xml",
+  ".png": "image/png",
+  ".jpg": "image/jpeg",
+  ".jpeg": "image/jpeg",
+  ".webp": "image/webp",
+  ".woff2": "font/woff2",
+  ".woff": "font/woff",
+  ".ico": "image/x-icon",
+};
+
+export interface StaticProtocolOptions {
+  scheme?: string;
+  /** Optional default mount at `<scheme>://app/`. */
+  rootDir?: string;
+  /** Named host mounts: `<scheme>://<host>/...` -> local directory. */
+  mounts?: Record<string, string>;
+  defaultFile?: string;
+  csp?: string;
+}
+
+export interface StaticProtocolRegistry {
+  readonly scheme: string;
+  mount(host: string, rootDir: string): string;
+  mountVersion(host: string, version: string, rootDir: string): string;
+  useSession(protocol: Protocol): void;
+  unmount(host: string): void;
+  urlFor(host: string, entryPath?: string): string;
+}
+
+const DEFAULT_CSP =
+  "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: vortex://avatars https:; font-src 'self' data:; connect-src 'self' http://127.0.0.1:* http://localhost:* ws://127.0.0.1:* ws://localhost:*;";
+const AVATAR_EXTENSIONS = new Set([".png", ".jpg", ".jpeg", ".webp"]);
+
+const prepared = new WeakSet<Protocol>();
+const sessions = new WeakMap<Protocol, Map<string, StaticProtocolRegistry>>();
+
+/** Call during Electron main entry initialization, before app readiness. */
+export function prepareSkyProtocol(protocol: Protocol): void {
+  if (prepared.has(protocol)) return;
+  protocol.registerSchemesAsPrivileged([{ scheme: "vortex", privileges: {
+    standard: true, secure: true, supportFetchAPI: true, corsEnabled: true,
+  } }]);
+  prepared.add(protocol);
+}
+
+export function registerStaticProtocol(
+  protocol: Protocol, options: StaticProtocolOptions = {},
+): StaticProtocolRegistry {
+  const scheme = options.scheme ?? "vortex";
+  const existing = sessions.get(protocol)?.get(scheme);
+  const registry = existing ?? createRegistry(scheme, options);
+  if (!existing) registry.useSession(protocol);
+  if (options.rootDir) registry.mount("app", options.rootDir);
+  for (const [host, dir] of Object.entries(options.mounts ?? {})) registry.mount(host, dir);
+  return registry;
+}
+
+function createRegistry(scheme: string, options: StaticProtocolOptions): StaticProtocolRegistry {
+  const roots = new Map<string, string>();
+  const defaultFile = options.defaultFile ?? "index.html";
+  const csp = options.csp ?? DEFAULT_CSP;
+
+  function mount(key: string, dir: string): string {
+    const root = realpathSync(dir);
+    const previous = roots.get(key);
+    if (previous && previous !== root) throw conflict("Static mount already has a different root: " + key);
+    roots.set(key, root);
+    return scheme + "://" + key + "/";
+  }
+
+  async function serve(request: Request): Promise<Response> {
+    let url: URL;
+    let segments: string[];
+    try {
+      url = new URL(request.url);
+      segments = url.pathname.split("/").filter(Boolean).map(decodeURIComponent);
+      if (segments.some((s) => s === "." || s === ".." || /[\\/\x00]/.test(s))) {
+        return new Response("Bad Request", { status: 400 });
+      }
+    } catch { return new Response("Bad Request", { status: 400 }); }
+    if (request.method !== "GET" && request.method !== "HEAD") return new Response(null, { status: 405 });
+    const host = url.hostname.toLowerCase();
+    const avatar = host === "avatars";
+    if (avatar && !AVATAR_EXTENSIONS.has(extname(segments.at(-1) ?? "").toLowerCase()))
+      return new Response("Forbidden", { status: 403 });
+    const versionKey = host + "/" + segments[0];
+    const versionRoot = avatar ? undefined : roots.get(versionKey);
+    const root = versionRoot ?? roots.get(host);
+    if (!root) return new Response("Not Found", { status: 404 });
+    if (versionRoot) segments.shift();
+    try {
+      let file = await realpath(resolve(root, ...segments));
+      if (!isPathWithin(root, file)) return new Response("Forbidden", { status: 403 });
+      const info = await stat(file);
+      if (avatar && (!info.isFile() || !AVATAR_EXTENSIONS.has(extname(file).toLowerCase())))
+        return new Response("Forbidden", { status: 403 });
+      if (info.isDirectory()) file = await realpath(join(file, defaultFile));
+      if (!isPathWithin(root, file)) return new Response("Forbidden", { status: 403 });
+      return new Response(request.method === "HEAD" ? null : new Uint8Array(await readFile(file)), {
+        headers: {
+          "content-type": MIME_TYPES[extname(file).toLowerCase()] ?? "application/octet-stream",
+          "content-security-policy": csp, "x-content-type-options": "nosniff",
+          ...(avatar ? { "cache-control": "private, max-age=31536000, immutable" } : {}),
+        },
+      });
+    } catch { return new Response("Not Found", { status: 404 }); }
+  }
+
+  const registry: StaticProtocolRegistry = {
+    scheme,
+    mount(host, dir) {
+      const key = host.trim().toLowerCase();
+      if (!isValidPluginId(key)) throw invalidArgument("Invalid static host.");
+      return mount(key, dir);
+    },
+    mountVersion(host, version, dir) {
+      if (!isValidPluginId(host) || host === "app" || !/^[a-zA-Z0-9][a-zA-Z0-9._+-]*$/.test(version)) {
+        throw invalidArgument("Invalid plugin UI host or version.");
+      }
+      return mount(host + "/" + version, dir);
+    },
+    useSession(protocol) {
+      let map = sessions.get(protocol);
+      if (!map) { map = new Map(); sessions.set(protocol, map); }
+      const current = map.get(scheme);
+      if (current === registry) return;
+      if (current) throw conflict("Session already serves a different static registry.");
+      protocol.handle(scheme, serve);
+      map.set(scheme, registry);
+    },
+    unmount(host) {
+      for (const key of roots.keys()) if (key === host || key.startsWith(host + "/")) roots.delete(key);
+    },
+    urlFor(host, path = "") {
+      return scheme + "://" + host.trim().toLowerCase() + "/" + path.replace(/^\/+/, "");
+    },
+  };
+  return registry;
+}

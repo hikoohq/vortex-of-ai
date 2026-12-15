@@ -1,0 +1,769 @@
+import * as assert from "node:assert/strict";
+import { createHash, generateKeyPairSync, sign, type KeyObject } from "node:crypto";
+import { promises as fs } from "node:fs";
+import { appendFile, copyFile, lstat, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import { syncBuiltinESMExports } from "node:module";
+import { tmpdir } from "node:os";
+import { basename, join } from "node:path";
+import { test, type TestContext } from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
+import { gzipSync } from "node:zlib";
+import { Header } from "tar";
+import { releaseStatement } from "@hikoo-core/ai-law-contracts";
+import { writeResource } from "@hikoo-core/ai-scroll-spec";
+import { ThroneClient, type ClientRole } from "../client.js";
+import { PluginInstaller, type InstalledRelease, type ReleaseSignature } from "../installer.js";
+import { platformTarget } from "../installer-verify.js";
+import { servicePaths } from "../local-security.js";
+import { ThroneRuntime } from "../runtime.js";
+import { bundledFakeAdapter, packRelease, sandbox, setTestEnv, writePluginFixture } from "./daemon-fixture.js";
+import { registerMember } from "./session-fixture.js";
+
+const publicPem = (key: KeyObject) => key.export({ type: "spki", format: "pem" }).toString();
+
+async function setup(t: TestContext, bundle = false) {
+  const f = await sandbox(t), official = generateKeyPairSync("ed25519");
+  const officialKey = publicPem(official.publicKey);
+  const adapterPackages = bundle ? [await bundledFakeAdapter(f.root)] : [];
+  let client: ThroneClient | undefined;
+  return { ...f, official, officialKey, async restart(role: ClientRole = "control", key = officialKey) {
+    client?.close();
+    await (await f.start({ officialKey: key, adapterPackages })).ready;
+    return client = await f.connect(role);
+  } };
+}
+
+test("daemon renewal qualifies only the active adapter with an official release signature", async t => {
+  const f = await sandbox(t), official = generateKeyPairSync("ed25519"), officialKey = publicPem(official.publicKey);
+  const signed = "vortex.adapter.signed-fixture", unsigned = "vortex.adapter.local-fixture";
+  const target = (provider: string) => provider === signed ? "signed-cli" : "local-cli";
+  const activate = (provider: string) => `() => ({ methods: { "adapter.info": () => ({ targetId: ${JSON.stringify(target(provider))},
+    displayName: "Fixture", kind: "cli", cliVersionRange: "1.x", loginSharing: "relogin", capabilities: { detect: true } }) } })`;
+  const dir = join(f.root, "unsigned"), entry = join(f.root, "entry"), next = join(f.root, "next");
+  await writePluginFixture(dir, { id: unsigned, kind: "harness-adapter" }, activate(unsigned));
+  for (const path of [entry, next]) await writeFile(path, "fixture\n", { mode: 0o755 });
+  const options = { officialKey, adapterPackages: [dir] };
+  await (await f.start(options)).ready;
+  let control = await f.connect("control");
+  await control.installPlugin(await packRelease(f.root, signed, "1.0.0", official.privateKey,
+    "harness.adapter", activate(signed), undefined, "harness-adapter"));
+  const verify = t.mock.method(PluginInstaller.prototype, "isVerifiedOfficialAdapter");
+  const core = (method: string, params: Record<string, unknown>) => control.call("vortex.core", method, params);
+  for (const [provider, valid] of [[signed, true], [unsigned, false]] as const) {
+    const id = target(provider);
+    const saved = await core("harnesses.save", { id, entryPath: entry, targetId: id, confirm: true }) as { granted: boolean };
+    assert.equal(saved.granted, true);
+    await writeResource(f.home, "harness", id, { entryPath: next });
+    const preview = await core("harness.preview", { harnessId: id }) as { approvalState: string };
+    // Even a verified adapter cannot auto-renew an executable under the temporary root.
+    assert.equal(preview.approvalState, "changed");
+    const checked = verify.mock.calls.filter(call => call.arguments[0] === provider).at(-1);
+    assert.deepEqual([checked?.arguments[0], await checked?.result], [provider, valid]);
+  }
+
+  control.close();
+  const registryFile = join(f.home, "registry.json");
+  const registry = JSON.parse(await readFile(registryFile, "utf8"));
+  registry[signed].versions[0].sha256 = "0".repeat(64);
+  await writeFile(registryFile, JSON.stringify(registry));
+  await (await f.start(options)).ready;
+  control = await f.connect("control");
+  const preview = await core("harness.preview", { harnessId: target(signed) }) as { approvalState: string };
+  assert.equal(preview.approvalState, "changed");
+  const checked = verify.mock.calls.filter(call => call.arguments[0] === signed).at(-1);
+  assert.deepEqual([checked?.arguments[0], await checked?.result], [signed, false]);
+});
+
+test("preflights signed local and HTTPS releases offline and rechecks the archive on install", async (t) => {
+  const fixture = await setup(t), shell = await fixture.restart("shell");
+  const release = await packRelease(fixture.root, "hikoo.a3-probe", "1.0.0", fixture.official.privateKey);
+  const source = "https://example.invalid/release.tar.gz";
+  const fetch = t.mock.method(globalThis, "fetch", async () => assert.fail("Preflight downloaded an archive"));
+  type Report = Awaited<ReturnType<ThroneClient["verifyPluginRelease"]>>;
+  const verify = async (options: Partial<Parameters<ThroneClient["verifyPluginRelease"]>[0]>, expected: Partial<Report>) => {
+    const report = await shell.verifyPluginRelease({ source, ...options });
+    for (const key of Object.keys(expected) as Array<keyof Report>) assert.deepEqual(report[key], expected[key], key);
+    return report;
+  };
+  await verify({ source: ` ${release.source} ` }, { ok: true, signatureSource: "sibling", digestStatus: "matched",
+    signaturePath: release.signaturePath, signature: release.signature, trustStatus: "official" });
+  await verify({ signaturePath: release.signaturePath }, { ok: true, signatureSource: "file", digestStatus: "pending-download" });
+  await verify({ signature: JSON.stringify(release.signature) }, { ok: true, signatureSource: "inline", digestStatus: "pending-download" });
+  await verify({ signature: { ...release.signature, signature: "invalid-signature" } }, { ok: false, signatureValid: false });
+  for (const invalid of ["http://example.invalid/release.tar.gz", "https://user:pass@example.invalid/release.tar.gz"])
+    await verify({ source: invalid, signature: release.signature }, { ok: false, sourceKind: "invalid", digestStatus: "unreadable" });
+  const oversized = join(fixture.root, "large.signature.json");
+  await writeFile(oversized, Buffer.alloc(64 * 1024 + 1));
+  for (const signaturePath of ["relative.signature.json", fixture.root, oversized]) {
+    const denied = await verify({ signaturePath }, { ok: false, digestStatus: "skipped" });
+    assert.ok(denied.signatureError);
+  }
+  assert.equal(fetch.mock.callCount(), 0);
+  await appendFile(release.source, "changed archive");
+  const changed = await verify({ source: release.source }, { ok: false, digestStatus: "mismatch" });
+  assert.notEqual(changed.actualSha256, release.signature.sha256);
+  await assert.rejects(shell.installPlugin(release), { code: "FORBIDDEN", message: /digest mismatch/i });
+  await rm(release.signaturePath);
+  await verify({ source: release.source }, { signatureMissing: true, digestStatus: "skipped" });
+  assert.deepEqual((await shell.getPluginInventory()).plugins, []);
+
+  const control = await fixture.connect("control"), invalidArchive = join(fixture.root, "invalid.tar.gz");
+  const entry = new Header({ path: "../escape.txt", type: "File", size: 0, mode: 0o600 });
+  entry.encode();
+  const archive = gzipSync(Buffer.concat([entry.block!, Buffer.alloc(1024)]));
+  const statement = { pluginId: "hikoo.test-invalid-archive", version: "1.0.0", target: "any",
+    sha256: createHash("sha256").update(archive).digest("hex") };
+  const signature = sign(null, Buffer.from(JSON.stringify(statement)), fixture.official.privateKey).toString("base64");
+  await writeFile(invalidArchive, archive);
+  await assert.rejects(control.installPlugin({ source: invalidArchive, signature: { ...statement, signature } }),
+    { code: "INVALID_ARGUMENT", message: "Unsupported plugin archive entry." });
+  assert.deepEqual((await control.getPluginInventory()).plugins, []);
+});
+
+async function assertManagementDenied(t: TestContext, { home, root, connect }: Awaited<ReturnType<typeof sandbox>>, control: ThroneClient) {
+  const workspace = join(root, "workspace"), harness = { harnessId: "local" };
+  await mkdir(workspace);
+  await registerMember(home, workspace, "fake-cli", process.execPath);
+  const { digest } = await control.call("vortex.core", "harness.preview", harness) as { digest: string };
+  await control.call("vortex.core", "harness.confirm", { ...harness, digest });
+  const { id, recordId } = await control.call("vortex.chase", "sessions.openMember", {
+    workspaceId: "project", memberId: "lead", hostMcp: [{ name: "hikoo-group-chat" }],
+  }) as { id: string; recordId: string };
+  const paths = await servicePaths(home);
+  setTestEnv(t, "HIKOO_DAEMON_ENDPOINT", paths.endpoint);
+  setTestEnv(t, "HIKOO_MEMBER_KEY_FILE", join(paths.privateRoot, "members", recordId + ".key"));
+  const params = { ...harness, digest, mcpId: "demo", key: "TOKEN", value: "fixture", keys: ["mcp/demo/TOKEN"] };
+  for (const role of ["cli", "member"] as const) {
+    const client = await connect(role);
+    for (const method of ["inventory", "verify", "install", "rollback", "trust", "untrust"])
+      await assert.rejects(client.request("plugins." + method), { code: "FORBIDDEN" });
+    for (const method of ["mcp.secrets.status", "mcp.secrets.set", "mcp.secrets.read", "mcp.secrets.delete",
+      "mcp.confirm", "mcp.check", "secrets.status", "harnesses.list", "harness.confirm"])
+      await assert.rejects(client.call("vortex.core", method, params), { code: "FORBIDDEN" });
+    client.close();
+  }
+  await control.call("vortex.chase", "harness.closeSession", { sessionId: id });
+}
+
+test("inventories installed and bundled releases, preserves files on untrust, and recovers a cold-start load error", async (t) => {
+  const fixture = await setup(t, true);
+  let control = await fixture.restart();
+  const id = "hikoo.a3-groups";
+  const first = await packRelease(fixture.root, id, "1.9.0", fixture.official.privateKey, "groups", undefined, ["groups"]);
+  const upgrade = await packRelease(fixture.root, id, "1.10.0", fixture.official.privateKey, "groups", undefined, ["groups"]);
+  await control.installPlugin(first);
+  assert.equal((await control.verifyPluginRelease(upgrade)).action, "upgrade");
+  await control.installPlugin(upgrade);
+  assert.equal((await control.verifyPluginRelease(upgrade)).action, "reinstall");
+  const { action, ok: canDowngrade } = await control.verifyPluginRelease(first);
+  assert.deepEqual({ action, canDowngrade }, { action: "downgrade-blocked", canDowngrade: false });
+  async function select(version: string) {
+    await control.rollbackPlugin({ id, version, target: "any" });
+    assert.equal(await control.call(id, "probe", {}), version);
+  }
+  for (const version of ["1.9.0", "1.10.0"]) await select(version);
+  await assertManagementDenied(t, fixture, control);
+
+  const third = generateKeyPairSync("ed25519"), thirdId = "example.a3-probe";
+  const thirdRelease = await packRelease(fixture.root, thirdId, "1.0.0", third.privateKey);
+  const { ok, trustStatus } = await control.verifyPluginRelease(thirdRelease);
+  assert.deepEqual({ ok, trustStatus }, { ok: false, trustStatus: "untrusted" });
+  await assert.rejects(control.installPlugin(thirdRelease), { code: "FORBIDDEN" });
+  const publicKey = third.publicKey.export({ type: "spki", format: "pem" }).toString(),
+    publicKeyPath = join(fixture.root, "publisher.pem");
+  await writeFile(publicKeyPath, publicKey);
+  assert.equal(await control.trustPublisher({ id: thirdId, publicKeyPath: ` ${publicKeyPath} ` }), true);
+  assert.equal(await control.trustPublisher({ id: thirdId, publicKey }), true);
+  assert.equal((await control.verifyPluginRelease(thirdRelease)).ok, true);
+  await control.installPlugin(thirdRelease);
+
+  const inventory = await control.getPluginInventory();
+  const fingerprint = (key: KeyObject) =>
+    createHash("sha256").update(key.export({ type: "spki", format: "der" })).digest("hex").slice(0, 16);
+  assert.equal(inventory.officialKeyConfigured, true);
+  assert.equal(inventory.officialKeyFingerprint, fingerprint(fixture.official.publicKey));
+  assert.equal(inventory.platformTarget, `${process.platform}-${process.arch}`);
+  assert.deepEqual(inventory.trustedPublishers, [{ pluginId: thirdId, fingerprint: fingerprint(third.publicKey) }]);
+  assert.deepEqual(inventory.plugins.map(({ id, source, publisher, signatureStatus }) => [id, source, publisher, signatureStatus]), [
+    [thirdId, "installed", "trusted", "verified"],
+    [id, "installed", "official", "verified"],
+    ["vortex.a3-test-adapter", "bundled", "official", "bundled"],
+  ]);
+  const official = inventory.plugins.find((plugin) => plugin.id === id);
+  assert.deepEqual(official?.versions.map(({ version, compatible, active }) => [version, compatible, active]), [
+    ["1.10.0", true, true], ["1.9.0", true, false],
+  ]);
+  await assert.rejects(control.trustPublisher({ id, publicKey: fixture.officialKey }), { code: "FORBIDDEN" });
+  await assert.rejects(control.untrustPublisher({ id }), { code: "FORBIDDEN" });
+  assert.equal(await control.untrustPublisher({ id: thirdId }), true);
+  assert.equal(await control.untrustPublisher({ id: thirdId }), false);
+  await assert.rejects(control.installPlugin(thirdRelease), { code: "FORBIDDEN" });
+  assert.equal(await control.call(thirdId, "probe", {}), "1.0.0");
+  assert.equal((await control.getPluginInventory()).plugins.find((p) => p.id === thirdId)?.signatureStatus, "untrusted-key");
+  const [activeDir, thirdDir] = await Promise.all([id, thirdId].map(id => control.getPluginBaseDir(id)));
+  assert.ok(activeDir && thirdDir);
+  const thirdMetadata = join(thirdDir, ".hikoo-release.json");
+  await writeFile(thirdMetadata, JSON.stringify({ ...thirdRelease.signature, sha256: first.signature.sha256 }));
+  assert.equal((await control.getPluginInventory()).plugins.find((p) => p.id === thirdId)?.signatureStatus, "invalid");
+  await rm(thirdMetadata);
+  await rm(join(activeDir, "index.mjs"));
+  control = await fixture.restart();
+  const items = (await control.getPluginInventory()).plugins;
+  const broken = items.find((p) => p.id === id);
+  assert.deepEqual([broken?.state, broken?.activeVersion], ["load-error", "1.10.0"]);
+  assert.ok(broken?.error);
+  assert.equal(items.find((p) => p.id === thirdId)?.signatureStatus, "unrecorded");
+  assert.equal((await control.getPluginInventory()).trustedPublishers.length, 0);
+  await select("1.9.0");
+  const recovered = (await control.getPluginInventory()).plugins.find((p) => p.id === id);
+  assert.deepEqual([recovered?.state, recovered?.activeVersion], ["running", "1.9.0"]);
+});
+
+test("install and bundled upgrades keep a rollback release and retry occupied directories", async t => {
+  const f = await setup(t), id = "hikoo.test-plugin-gc";
+  let control = await f.restart();
+  const release = (version: string, directory = f.root) => packRelease(directory, id, version, f.official.privateKey);
+  const pluginDir = join(await realpath(f.home), "plugins", id), registry = join(f.home, "registry.json");
+  const entries = () => readFile(registry, "utf8").then(data => JSON.parse(data) as Record<string, {
+    activeVersion: string; activeTarget: string; versions: InstalledRelease[];
+  }>);
+  const first = await control.installPlugin(await release("1.0.0"));
+  await control.installPlugin(await release("1.9.0"));
+
+  // A pre-existing release for another target can share a version directory.
+  const otherTarget = { ...first, version: "1.10.0", target: "foreign-arch" };
+  const state = await entries();
+  state[id].versions.push(otherTarget);
+  const foreign = join(pluginDir, otherTarget.version, otherTarget.target);
+  await mkdir(foreign, { recursive: true });
+  await writeFile(registry, JSON.stringify(state));
+  control = await f.restart();
+
+  const older = join(pluginDir, "1.0.0", "any");
+  const prototype = PluginInstaller.prototype as unknown as { removeReleaseDir(dir: string): Promise<void> };
+  const remove = prototype.removeReleaseDir;
+  let occupied = true;
+  t.mock.method(prototype, "removeReleaseDir", async function (this: PluginInstaller, dir: string) {
+    if (occupied && (dir === older || dir === foreign))
+      throw Object.assign(new Error("in use"), { code: dir === older ? "EBUSY" : "EPERM" });
+    await remove.call(this, dir);
+  });
+  await control.installPlugin(await release("1.10.0"));
+  assert.equal(await control.call(id, "probe", {}), "1.10.0");
+  const retained = (await entries())[id].versions;
+  assert.ok(retained.some(row => row.version === "1.0.0" && row.target === "any"));
+  assert.ok(retained.some(row => row.version === otherTarget.version && row.target === otherTarget.target));
+  assert.ok((await lstat(older)).isDirectory() && (await lstat(foreign)).isDirectory());
+
+  occupied = false;
+  await control.rollbackPlugin({ id, version: "1.9.0", target: "any" });
+  assert.equal(await control.call(id, "probe", {}), "1.9.0");
+  await control.setPluginEnabled({ id, enabled: false });
+  await control.setPluginEnabled({ id, enabled: true });
+  assert.deepEqual((await entries())[id].versions, retained);
+  await control.rollbackPlugin({ id, version: "1.10.0", target: "any" });
+  assert.equal(await control.call(id, "probe", {}), "1.10.0");
+
+  const bundle = join(f.root, "new-bundle");
+  await mkdir(bundle);
+  setTestEnv(t, "HIKOO_BUNDLED_PLUGINS_DIR", bundle);
+  await release("1.11.0", bundle);
+  await control.request("plugins.preinstallBundled", { dir: bundle });
+  const { activeVersion, activeTarget, versions } = (await entries())[id];
+  assert.deepEqual([activeVersion, activeTarget], ["1.11.0", "any"]);
+  assert.deepEqual(versions.map(row => [row.version, row.target]), [["1.10.0", "any"], ["1.11.0", "any"]]);
+  const inventory = (await control.getPluginInventory()).plugins.find(plugin => plugin.id === id);
+  assert.deepEqual(inventory?.versions.map(row => [row.version, row.active]), [["1.11.0", true], ["1.10.0", false]]);
+  for (const dir of [join(pluginDir, "1.0.0"), join(pluginDir, "1.9.0"), foreign])
+    await assert.rejects(lstat(dir), { code: "ENOENT" });
+  assert.ok((await lstat(join(pluginDir, "1.10.0", "any"))).isDirectory());
+  assert.equal(await control.call(id, "probe", {}), "1.11.0");
+});
+
+type ReleaseRegistry = Record<string, { versions: InstalledRelease[] }>;
+
+async function setupGc(t: TestContext) {
+  const root = await mkdtemp(join(tmpdir(), "hikoo-gc-")), id = "hikoo.test-upgrade";
+  const runtime = new ThroneRuntime({ rootDir: join(root, "home") });
+  t.after(async () => {
+    try { await runtime.stopAll(); } finally { await rm(root, { recursive: true, force: true }); }
+  });
+  await runtime.init();
+  const official = generateKeyPairSync("ed25519");
+  const installer = new PluginInstaller(runtime, join(root, "private"), official.publicKey.export({ format: "pem", type: "spki" }).toString());
+  const pack = (version: string) => packRelease(root, id, version, official.privateKey);
+  const directory = (version: string) => join(runtime.layout.pluginsDir, id, version, "any");
+  return {
+    id, runtime, installer, pack, directory,
+    async install(version: string) {
+      const { source, signature } = await pack(version);
+      return installer.install(source, signature);
+    },
+    async whenDrained(version: string) {
+      while (runtime.isReleaseInUse(directory(version))) await delay(10, undefined, { signal: t.signal });
+    },
+    async versions() {
+      const data = JSON.parse(await readFile(join(runtime.layout.rootDir, "registry.json"), "utf8")) as ReleaseRegistry;
+      return new Set(data[id].versions.map(row => row.version));
+    },
+  };
+}
+
+test("upgrade keeps the directory of a leased release until it drains", { timeout: 10_000 }, async t => {
+  const f = await setupGc(t);
+  await f.install("1.0.0");
+  const lease = await f.runtime.lease(f.id, "1.0.0");
+  try {
+    await f.install("2.0.0");
+    await f.install("3.0.0");
+    assert.equal(await lease.call("probe", {}, { callerId: "host", callerKind: "host" }), "1.0.0");
+    assert.ok((await lstat(f.directory("1.0.0"))).isDirectory());
+    assert.deepEqual(await f.versions(), new Set(["1.0.0", "2.0.0", "3.0.0"]));
+  } finally {
+    lease.release();
+  }
+  await Promise.all([f.whenDrained("1.0.0"), f.whenDrained("2.0.0")]);
+  await f.install("4.0.0");
+  await assert.rejects(lstat(f.directory("1.0.0")), { code: "ENOENT" });
+  assert.deepEqual(await f.versions(), new Set(["3.0.0", "4.0.0"]));
+});
+
+test("a pruning registry write failure preserves activation and converges on same-version install", { timeout: 10_000 }, async t => {
+  const f = await setupGc(t), old = "1.0.0";
+  await f.install(old);
+  await f.install("2.0.0");
+  await f.whenDrained(old);
+  const { source, signature } = await f.pack("3.0.0");
+  const writer = f.installer as unknown as { writeRegistry(value: ReleaseRegistry): Promise<void> };
+  const write = writer.writeRegistry.bind(writer);
+  let failPrune = true;
+  t.mock.method(writer, "writeRegistry", async (value: ReleaseRegistry) => {
+    if (failPrune && !value[f.id].versions.some(row => row.version === old)) {
+      failPrune = false;
+      throw Object.assign(new Error("fixture registry write failed"), { code: "EIO" });
+    }
+    await write(value);
+  });
+  assert.equal((await f.installer.install(source, signature))?.version, "3.0.0");
+  assert.equal(failPrune, false);
+  assert.equal(await f.runtime.call(f.id, "probe", {}), "3.0.0");
+  assert.ok((await f.versions()).has(old));
+  await assert.rejects(lstat(f.directory(old)), { code: "ENOENT" });
+
+  await f.installer.install(source, signature);
+  assert.deepEqual(await f.versions(), new Set(["2.0.0", "3.0.0"]));
+});
+
+test("installing an intermediate version after rollback keeps the last lower release", { timeout: 10_000 }, async t => {
+  const f = await setupGc(t);
+  await f.install("2.0.0");
+  await f.install("3.0.0");
+  await f.installer.rollback(f.id, "2.0.0", "any");
+  await f.whenDrained("3.0.0");
+  await f.install("2.1.0");
+  assert.deepEqual(await f.versions(), new Set(["2.0.0", "2.1.0"]));
+  assert.ok((await lstat(f.directory("2.0.0"))).isDirectory());
+  await assert.rejects(lstat(f.directory("3.0.0")), { code: "ENOENT" });
+});
+
+test("cold startup verifies bundles and respects disable and uninstall across restarts", async t => {
+  const f = await setup(t), bundle = join(f.root, "bundled-plugins"), id = "hikoo.test-bundled";
+  await mkdir(bundle);
+  const release = await packRelease(bundle, id, "1.0.0", f.official.privateKey);
+  setTestEnv(t, "HIKOO_BUNDLED_PLUGINS_DIR", bundle);
+  let control = await f.restart();
+  const row = async () => (await control.getPluginInventory()).plugins.find(plugin => plugin.id === id);
+  assert.equal(await control.call(id, "probe", {}), "1.0.0");
+  await control.setPluginEnabled({ id, enabled: false });
+  control = await f.restart();
+  assert.equal((await row())?.state, "disabled");
+  await assert.rejects(control.call(id, "probe", {}), { code: "NOT_FOUND" });
+  await control.setPluginEnabled({ id, enabled: true });
+  assert.equal(await control.call(id, "probe", {}), "1.0.0");
+  await assert.rejects(control.uninstallPlugin({ id: "vortex.core" }), { code: "FORBIDDEN" });
+  await control.uninstallPlugin({ id });
+  control = await f.restart();
+  assert.equal(await row(), undefined);
+  await control.installPlugin(release);
+  assert.equal(await control.call(id, "probe", {}), "1.0.0");
+  assert.deepEqual(JSON.parse(await readFile(join(f.home, "bundled-dismissed.json"), "utf8")), []);
+});
+
+test("shipped channel plugins install only on request and then follow app upgrades", async t => {
+  const f = await setup(t), bundle = join(f.root, "bundled-plugins"), id = "hikoo.channel-test";
+  await mkdir(bundle);
+  await packRelease(bundle, id, "1.0.0", f.official.privateKey);
+  setTestEnv(t, "HIKOO_BUNDLED_PLUGINS_DIR", bundle);
+  let control = await f.restart();
+  const row = async () => (await control.getPluginInventory()).plugins.find(plugin => plugin.id === id);
+  assert.deepEqual([(await row())?.source, (await row())?.state], ["available", "available"]);
+  await assert.rejects(control.call(id, "probe", {}), { code: "NOT_FOUND" });
+  await control.installBundledPlugin({ id });
+  assert.equal(await control.call(id, "probe", {}), "1.0.0");
+  assert.equal((await row())?.source, "installed");
+  await assert.rejects(control.installBundledPlugin({ id }), { code: "NOT_FOUND" });
+  await rm(join(bundle, `${id}-1.0.0.tar.gz`));
+  await packRelease(bundle, id, "1.1.0", f.official.privateKey);
+  control = await f.restart();
+  assert.equal(await control.call(id, "probe", {}), "1.1.0");
+  await control.uninstallPlugin({ id });
+  assert.deepEqual([(await row())?.source, (await row())?.activeVersion], ["available", "1.1.0"]);
+  await control.installBundledPlugin({ id });
+  assert.equal(await control.call(id, "probe", {}), "1.1.0");
+});
+
+const rekeyProbe = (value: string) => `async () => {
+  const nonce = (await import("node:crypto")).randomUUID();
+  return { methods: { probe: () => ${JSON.stringify(value)}, nonce: () => nonce } };
+}`;
+
+async function signArchive(source: string, previous: ReleaseSignature, key: KeyObject, target = previous.target) {
+  const next = { ...previous, target };
+  const signature = { ...next, signature: sign(null, Buffer.from(releaseStatement(next)), key).toString("base64") };
+  await writeFile(source + ".signature.json", JSON.stringify(signature));
+  return { source, signature };
+}
+
+async function setupRekey(t: TestContext, id = "hikoo.test-rekey") {
+  const root = await mkdtemp(join(tmpdir(), "hikoo-rekey-"));
+  const home = join(root, "home"), bundle = join(root, "bundle"), privateRoot = join(root, "private");
+  const oldKey = generateKeyPairSync("ed25519"), newKey = generateKeyPairSync("ed25519");
+  function open(key: KeyObject) {
+    const runtime = new ThroneRuntime({ rootDir: home });
+    return { runtime, installer: new PluginInstaller(runtime, privateRoot, publicPem(key)) };
+  }
+  let active = open(oldKey.publicKey);
+  t.after(async () => {
+    try { await active.runtime.stopAll(); } finally { await rm(root, { recursive: true, force: true }); }
+  });
+  await mkdir(bundle);
+
+  const directory = ({ version, target }: InstalledRelease) => join(home, "plugins", id, version, target);
+  const metadata = (release: InstalledRelease) => join(directory(release), ".hikoo-release.json");
+  return {
+    ...active, id, home, bundle, oldKey, newKey, directory, metadata,
+    registry: () => readFile(join(home, "registry.json"), "utf8"),
+    packOld: (version = "1.0.0") => packRelease(root, id, version, oldKey.privateKey, undefined, rekeyProbe("old")),
+    packNew: (version = "1.0.0", key = newKey.privateKey) => packRelease(bundle, id, version, key, undefined, rekeyProbe("new")),
+    async resign(previous: { source: string; signature: ReleaseSignature }) {
+      const source = join(bundle, basename(previous.source));
+      await copyFile(previous.source, source);
+      return signArchive(source, previous.signature, newKey.privateKey);
+    },
+    async rotate() {
+      await active.runtime.stopAll();
+      active = open(newKey.publicKey);
+      await active.installer.load();
+      return active;
+    },
+  };
+}
+
+test("bundled rekey refreshes only metadata for an unchanged archive", async t => {
+  for (const enabled of [true, false]) await t.test(enabled ? "running" : "disabled", async t => {
+    const f = await setupRekey(t);
+    const older = await f.packOld("0.8.0"), history = await f.packOld("0.9.0"), old = await f.packOld();
+    await f.installer.install(older.source, older.signature);
+    const retained = await f.runtime.lease(f.id);
+    try {
+      await f.installer.install(history.source, history.signature);
+      await f.installer.install(old.source, old.signature);
+    } finally { retained.release(); }
+    if (!enabled) await f.installer.setEnabled(f.id, false);
+    const { installer, runtime } = await f.rotate();
+    assert.equal((await installer.inventory()).plugins[0]?.signatureStatus, "invalid");
+    const next = await f.resign(old);
+    assert.equal(next.signature.sha256, old.signature.sha256);
+    const registry = await f.registry();
+    const writer = installer as unknown as { writeRegistry(value: ReleaseRegistry): Promise<void> };
+    const writes = t.mock.method(writer, "writeRegistry");
+    const lease = enabled ? await runtime.lease(f.id) : undefined;
+    try {
+      const nonce = enabled ? await runtime.call(f.id, "nonce") : undefined;
+      assert.deepEqual(await installer.preinstall(f.bundle), [f.id]);
+      const row = (await installer.inventory()).plugins[0];
+      assert.equal(row.signatureStatus, "verified");
+      assert.equal(row.activeSha256, old.signature.sha256);
+      assert.equal(row.enabled, enabled);
+      assert.equal(row.state, enabled ? "running" : "disabled");
+      assert.ok(row.versions.some(version => version.version === "0.9.0" && version.sha256 === history.signature.sha256));
+      assert.ok(row.versions.some(version => version.version === "0.8.0" && version.sha256 === older.signature.sha256));
+      assert.ok((await lstat(f.directory(older.signature))).isDirectory());
+      assert.deepEqual(JSON.parse(await readFile(f.metadata(old.signature), "utf8")), next.signature);
+      assert.equal(await f.registry(), registry);
+      assert.equal(writes.mock.callCount(), 0);
+      if (lease) {
+        assert.equal(await lease.call("nonce", {}, { callerId: "host", callerKind: "host" }), nonce);
+        assert.equal(await runtime.call(f.id, "nonce"), nonce);
+      } else await assert.rejects(runtime.call(f.id, "probe"), { code: "NOT_FOUND" });
+      assert.deepEqual(await installer.preinstall(f.bundle), []);
+    } finally { lease?.release(); }
+  });
+});
+
+test("bundled rekey replaces a changed archive through running and cold daemon entry points", async t => {
+  for (const enabled of [true, false]) await t.test(enabled ? "running RPC" : "disabled cold startup", async t => {
+    const f = await setup(t), id = "hikoo.test-rekey", bundle = join(f.root, "bundle");
+    const nextKey = generateKeyPairSync("ed25519");
+    const nextPem = publicPem(nextKey.publicKey);
+    await mkdir(bundle);
+    const history = await packRelease(f.root, id, "0.9.0", f.official.privateKey);
+    const old = await packRelease(f.root, id, "1.0.0", f.official.privateKey, undefined, rekeyProbe("old"));
+    const next = await packRelease(bundle, id, "1.0.0", nextKey.privateKey, undefined, rekeyProbe("new"));
+    assert.notEqual(next.signature.sha256, old.signature.sha256);
+    let control = await f.restart();
+    await control.installPlugin(history);
+    await control.installPlugin(old);
+    if (!enabled) await control.setPluginEnabled({ id, enabled: false });
+    control = await f.restart("control", nextPem);
+    const item = async () => (await control.getPluginInventory()).plugins.find(row => row.id === id);
+    assert.equal((await item())?.signatureStatus, "invalid");
+    if (enabled) {
+      assert.equal(await control.call(id, "probe", {}), "old");
+      assert.deepEqual(await control.request("plugins.preinstallBundled", { dir: bundle }), { installed: [id] });
+    } else {
+      setTestEnv(t, "HIKOO_BUNDLED_PLUGINS_DIR", bundle);
+      control = await f.restart("control", nextPem);
+    }
+    const row = await item();
+    assert.equal(row?.signatureStatus, "verified");
+    assert.equal(row?.enabled, enabled);
+    const registry = JSON.parse(await readFile(join(f.home, "registry.json"), "utf8")) as ReleaseRegistry;
+    assert.deepEqual(registry[id].versions.map(({ version, target, sha256 }) => [version, target, sha256]), [
+      ["0.9.0", "any", history.signature.sha256], ["1.0.0", "any", next.signature.sha256],
+    ]);
+    const metadata = join(f.home, "plugins", id, "1.0.0", "any", ".hikoo-release.json");
+    assert.deepEqual(JSON.parse(await readFile(metadata, "utf8")), next.signature);
+    if (enabled) assert.equal(await control.call(id, "probe", {}), "new");
+    else {
+      assert.equal(row?.state, "disabled");
+      await assert.rejects(control.call(id, "probe", {}), { code: "NOT_FOUND" });
+    }
+  });
+});
+
+test("bundled rekey rolls back publication and registry failures before commit", async t => {
+  for (const failure of ["publication", "idle publication", "registry"] as const) await t.test(failure, async t => {
+    const f = await setupRekey(t), old = await f.packOld(), next = await f.packNew();
+    await f.installer.install(old.source, old.signature);
+    const { installer, runtime } = await f.rotate();
+    const running = failure !== "idle publication";
+    if (running) assert.equal(await runtime.call(f.id, "probe"), "old");
+    const metadata = f.metadata(old.signature), registry = await f.registry();
+    const before = await readFile(metadata, "utf8");
+    const injected = Object.assign(new Error(`fixture ${failure} failed`), { code: "EIO" });
+    const install = () => installer.install(next.source, next.signature, false, true);
+    if (failure !== "registry") {
+      const dest = f.directory(old.signature), originalRename = fs.rename;
+      let failed = false;
+      const renamed = t.mock.method(fs, "rename", async (...[source, target]: Parameters<typeof fs.rename>) => {
+        if (source === dest) await assert.rejects(runtime.call(f.id, "probe"), { code: "NOT_FOUND" });
+        if (target === dest && !failed) {
+          failed = true;
+          throw injected;
+        }
+        await originalRename(source, target);
+      });
+      syncBuiltinESMExports();
+      try { await assert.rejects(install(), injected); }
+      finally { renamed.mock.restore(); syncBuiltinESMExports(); }
+    } else {
+      const writer = installer as unknown as { writeRegistry(value: ReleaseRegistry): Promise<void> };
+      const writes = t.mock.method(writer, "writeRegistry", async () => { throw injected; });
+      try { await assert.rejects(install(), injected); } finally { writes.mock.restore(); }
+    }
+    assert.equal(await f.registry(), registry);
+    assert.equal(await readFile(metadata, "utf8"), before);
+    assert.equal(runtime.getPluginStatus(f.id)?.state, running ? "running" : "registered");
+    assert.equal(await runtime.call(f.id, "probe"), "old");
+    assert.deepEqual(await installer.preinstall(f.bundle), [f.id]);
+    assert.equal((await installer.inventory()).plugins[0]?.signatureStatus, "verified");
+    assert.equal(await runtime.call(f.id, "probe"), "new");
+  });
+
+  await t.test("keeps the old directory backup if restoring it fails", async t => {
+    const f = await setupRekey(t), old = await f.packOld(), next = await f.packNew();
+    await f.installer.install(old.source, old.signature);
+    const { installer } = await f.rotate();
+    const dest = f.directory(old.signature), registry = await f.registry(), originalRename = fs.rename;
+    const publishError = Object.assign(new Error("fixture publication failed"), { code: "EIO" });
+    let backup: string | undefined;
+    const renamed = t.mock.method(fs, "rename", async (...[source, target]: Parameters<typeof fs.rename>) => {
+      if (source === dest) backup = String(target);
+      if (target === dest) {
+        if (source === backup) throw Object.assign(new Error("fixture restore failed"), { code: "EIO" });
+        throw publishError;
+      }
+      await originalRename(source, target);
+    });
+    syncBuiltinESMExports();
+    try { await assert.rejects(installer.install(next.source, next.signature, false, true), publishError); }
+    finally { renamed.mock.restore(); syncBuiltinESMExports(); }
+    assert.ok(backup);
+    assert.deepEqual(JSON.parse(await readFile(join(backup, ".hikoo-release.json"), "utf8")), old.signature);
+    assert.equal(await f.registry(), registry);
+  });
+
+  await t.test("failure after commit keeps disk and registry on the new archive", async t => {
+    const f = await setupRekey(t), old = await f.packOld(), next = await f.packNew();
+    await f.installer.install(old.source, old.signature);
+    const { installer, runtime } = await f.rotate();
+    const injected = new Error("fixture registration failed");
+    const register = t.mock.method(runtime, "registerManifest", () => { throw injected; });
+    try { await assert.rejects(installer.install(next.source, next.signature, false, true), injected); }
+    finally { register.mock.restore(); }
+    const registry = JSON.parse(await f.registry()) as ReleaseRegistry;
+    assert.equal(registry[f.id].versions[0]?.sha256, next.signature.sha256);
+    assert.deepEqual(JSON.parse(await readFile(f.metadata(old.signature), "utf8")), next.signature);
+    const { runtime: restarted } = await f.rotate();
+    assert.equal(await restarted.call(f.id, "probe"), "new");
+  });
+});
+
+test("bundled rekey repairs missing or invalid metadata and rebuilds a partial directory", async t => {
+  for (const damage of ["missing metadata", "invalid metadata", "missing module"] as const) await t.test(damage, async t => {
+    const f = await setupRekey(t), old = await f.packOld();
+    await f.installer.install(old.source, old.signature);
+    const metadata = f.metadata(old.signature);
+    if (damage === "missing metadata") await rm(metadata);
+    if (damage === "invalid metadata") await writeFile(metadata, "{");
+    if (damage === "missing module") await rm(join(f.directory(old.signature), "index.mjs"));
+    const { installer, runtime } = await f.rotate();
+    assert.equal((await installer.inventory()).plugins[0]?.signatureStatus, damage === "missing metadata" ? "unrecorded" : "invalid");
+    const sameArchive = damage === "missing module";
+    const next = sameArchive ? await f.resign(old) : await f.packNew();
+    assert.deepEqual(await installer.preinstall(f.bundle), [f.id]);
+    const row = (await installer.inventory()).plugins[0];
+    assert.equal(row.signatureStatus, "verified");
+    assert.equal(row.error, undefined);
+    assert.deepEqual(JSON.parse(await readFile(metadata, "utf8")), next.signature);
+    assert.equal(await runtime.call(f.id, "probe"), sameArchive ? "old" : "new");
+  });
+});
+
+test("bundled rekey preserves an already verified release and manual install still conflicts", async t => {
+  const f = await setupRekey(t), old = await f.packOld(), next = await f.packNew("1.0.0", f.oldKey.privateKey);
+  await f.installer.install(old.source, old.signature);
+  assert.equal((await f.installer.inventory()).plugins[0]?.signatureStatus, "verified");
+  const registry = await f.registry(), metadata = f.metadata(old.signature);
+  const nonce = await f.runtime.call(f.id, "nonce");
+  assert.deepEqual(await f.installer.preinstall(f.bundle), []);
+  await assert.rejects(f.installer.install(next.source, next.signature), { code: "CONFLICT" });
+  assert.equal(await f.registry(), registry);
+  assert.deepEqual(JSON.parse(await readFile(metadata, "utf8")), old.signature);
+  assert.equal(await f.runtime.call(f.id, "nonce"), nonce);
+  assert.equal(await f.runtime.call(f.id, "probe"), "old");
+});
+
+test("bundled rekey leaves invalid metadata and archive conflicts unchanged on manual install", async t => {
+  const f = await setupRekey(t), old = await f.packOld();
+  await f.installer.install(old.source, old.signature);
+  const { installer, runtime } = await f.rotate();
+  const next = await f.packNew();
+  const registry = await f.registry();
+  await assert.rejects(installer.install(next.source, next.signature), { code: "CONFLICT" });
+  const same = await f.resign(old);
+  assert.equal((await installer.install(same.source, same.signature))?.sha256, old.signature.sha256);
+  assert.equal((await installer.inventory()).plugins[0]?.signatureStatus, "invalid");
+  assert.deepEqual(JSON.parse(await readFile(f.metadata(old.signature), "utf8")), old.signature);
+  assert.equal(await f.registry(), registry);
+  assert.equal(await runtime.call(f.id, "probe"), "old");
+});
+
+test("bundled rekey never refreshes a third-party release", async t => {
+  const f = await setupRekey(t, "example.test-rekey"), old = await f.packOld(), next = await f.packNew();
+  await f.installer.trust(f.id, publicPem(f.oldKey.publicKey));
+  await f.installer.install(old.source, old.signature);
+  const { installer, runtime } = await f.rotate();
+  await installer.untrust(f.id);
+  await installer.trust(f.id, publicPem(f.newKey.publicKey));
+  assert.equal((await installer.inventory()).plugins[0]?.signatureStatus, "invalid");
+  const registry = await f.registry();
+  assert.equal(await installer.install(next.source, next.signature, false, true), undefined);
+  assert.deepEqual(await installer.preinstall(f.bundle), []);
+  assert.equal(await f.registry(), registry);
+  assert.deepEqual(JSON.parse(await readFile(f.metadata(old.signature), "utf8")), old.signature);
+  assert.equal(await runtime.call(f.id, "probe"), "old");
+});
+
+test("bundled rekey honors dismissal with and without an installed release", async t => {
+  for (const installed of [true, false]) await t.test(installed ? "installed" : "uninstalled", async t => {
+    const f = await setupRekey(t), old = await f.packOld();
+    await f.installer.install(old.source, old.signature);
+    if (installed) await writeFile(join(f.home, "bundled-dismissed.json"), JSON.stringify([f.id]));
+    else await f.installer.uninstall(f.id);
+    const { installer } = await f.rotate();
+    const registry = await f.registry();
+    assert.equal((await installer.inventory()).plugins[0]?.signatureStatus, installed ? "invalid" : undefined);
+    const next = await f.packNew();
+    assert.deepEqual(await installer.preinstall(f.bundle), []);
+    assert.equal(await f.registry(), registry);
+    if (installed) assert.deepEqual(JSON.parse(await readFile(f.metadata(old.signature), "utf8")), old.signature);
+    else {
+      assert.deepEqual((await installer.inventory()).plugins, []);
+      await assert.rejects(lstat(f.directory(next.signature)), { code: "ENOENT" });
+    }
+  });
+});
+
+test("bundled rekey leaves an older installed version untouched", async t => {
+  const f = await setupRekey(t), old = await f.packOld(), active = await f.packOld("1.1.0");
+  await f.installer.install(old.source, old.signature);
+  await f.installer.install(active.source, active.signature);
+  const { installer } = await f.rotate();
+  const registry = await f.registry();
+  const next = await f.packNew();
+  assert.deepEqual(await installer.preinstall(f.bundle), []);
+  await assert.rejects(installer.install(next.source, next.signature), {
+    code: "FAILED_PRECONDITION", details: { code: "PLUGIN_DOWNGRADE_BLOCKED" },
+  });
+  assert.equal((await installer.inventory()).plugins[0]?.activeVersion, "1.1.0");
+  assert.equal(await f.registry(), registry);
+  assert.deepEqual(JSON.parse(await readFile(f.metadata(old.signature), "utf8")), old.signature);
+  assert.deepEqual(JSON.parse(await readFile(f.metadata(active.signature), "utf8")), active.signature);
+});
+
+test("bundled rekey requires the exact active target", async t => {
+  const f = await setupRekey(t), old = await f.packOld();
+  await f.installer.install(old.source, old.signature);
+  const active = await signArchive(old.source, old.signature, f.oldKey.privateKey, platformTarget);
+  const retained = await f.runtime.lease(f.id);
+  try {
+    await f.installer.install(active.source, active.signature);
+  } finally { retained.release(); }
+  const { installer } = await f.rotate();
+  const initial = (await installer.inventory()).plugins[0];
+  assert.equal(initial?.signatureStatus, "invalid");
+  assert.deepEqual(initial?.versions.map(v => [v.version, v.target, v.active]), [
+    ["1.0.0", "any", false],
+    ["1.0.0", platformTarget, true],
+  ]);
+  const registry = await f.registry();
+  await f.resign(old);
+  assert.deepEqual(await installer.preinstall(f.bundle), []);
+  assert.equal((await installer.inventory()).plugins[0]?.activeTarget, platformTarget);
+  assert.equal(await f.registry(), registry);
+  assert.deepEqual(JSON.parse(await readFile(f.metadata(old.signature), "utf8")), old.signature);
+  assert.deepEqual(JSON.parse(await readFile(f.metadata(active.signature), "utf8")), active.signature);
+});
+
+test("bundled rekey verifies the current signature and archive digest before mutating the release", async t => {
+  const f = await setupRekey(t), old = await f.packOld();
+  await f.installer.install(old.source, old.signature);
+  const { installer, runtime } = await f.rotate();
+  const registry = await f.registry(), nonce = await runtime.call(f.id, "nonce");
+  const wrongKey = await f.packNew("1.0.0", f.oldKey.privateKey);
+  await assert.rejects(installer.install(wrongKey.source, wrongKey.signature, false, true), {
+    code: "FORBIDDEN", details: { code: "PLUGIN_SIGNATURE_INVALID" },
+  });
+  const next = await f.resign(old);
+  await appendFile(next.source, "changed archive");
+  await assert.rejects(installer.install(next.source, next.signature, false, true), {
+    code: "FORBIDDEN", details: { code: "PLUGIN_DIGEST_MISMATCH" },
+  });
+  assert.equal((await installer.inventory()).plugins[0]?.signatureStatus, "invalid");
+  assert.deepEqual(JSON.parse(await readFile(f.metadata(old.signature), "utf8")), old.signature);
+  assert.equal(await f.registry(), registry);
+  assert.equal(await runtime.call(f.id, "nonce"), nonce);
+  assert.equal(await runtime.call(f.id, "probe"), "old");
+});

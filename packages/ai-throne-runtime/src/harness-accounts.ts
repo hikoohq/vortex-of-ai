@@ -1,0 +1,564 @@
+import { randomUUID } from "node:crypto";
+import { lstat, rm } from "node:fs/promises";
+import { dirname, join } from "node:path";
+import {
+  DETAIL_CODES, alreadyExists, busy, failedPrecondition, invalidArgument, isValidAccountFingerprint, isVortexError,
+  notFound, notSupported, resolveHarnessAccountPool, unavailable,
+  type HarnessAccountAuthStatusResult, type HarnessAccountRecord, type HarnessAccountsChangedEvent,
+  type HarnessAccountPoolCandidate, type HarnessAccountPoolDecision, type HarnessAccountsListResult, type HarnessAccountsOrderResult, type HarnessAccountUsageRef,
+  type HarnessAdapter, type HarnessAuthEvent, type HarnessAuthStartResult, type HarnessEnvironmentSpec,
+  type HarnessInstallation, type HarnessLoginStatus,
+  type UnifiedQuotaSnapshot,
+} from "@hikoo-core/ai-law-contracts";
+import { checkId, readCatalog, type Harness } from "@hikoo-core/ai-scroll-spec";
+import {
+  buildIsolatedEnv, isPathWithin, KeyedSerialQueue, parseWithSchema, readJsonFile, runProcess,
+  SerialQueue, hikooIdSchema, writeJsonAtomic, z,
+} from "@hikoo-core/ai-tide-core";
+import { planBrowser, writeBrowserLauncher } from "./launchers.js";
+import { ensureMemberDirectory } from "./session-records.js";
+import { openAuthTerminal } from "./terminal-auth.js";
+import type { EmbeddedTerminals } from "./pty-manager.js";
+
+const accountInput = z.strictObject({ accountId: hikooIdSchema });
+const authInput = accountInput.extend({ harnessId: hikooIdSchema.optional() });
+const statusInput = authInput.extend({ refresh: z.boolean().optional() });
+const listInput = z.strictObject({ targetId: hikooIdSchema.optional() });
+export const poolInput = z.strictObject({ targetId: hikooIdSchema });
+const labelInput = z.string().trim().min(1).max(80);
+const createInput = poolInput.extend({ id: hikooIdSchema.optional(), label: labelInput, enabled: z.boolean().default(true) });
+const updateInput = accountInput.extend({ label: labelInput.optional(), enabled: z.boolean().optional() })
+  .refine(({ label, enabled }) => label !== undefined || enabled !== undefined, "Provide a label or enabled.");
+const reorderInput = poolInput.extend({ accountIds: z.array(hikooIdSchema) });
+const ttl = 30 * 60_000;
+
+type Options = {
+  home: string;
+  privateRoot: string;
+  adapterFor(targetId: string): Promise<HarnessAdapter | undefined>;
+  confirm(harness: Harness): Promise<{ entry: string }>;
+  emit(event: HarnessAccountsChangedEvent): void;
+  getQuota?(account: HarnessAccountRecord): UnifiedQuotaSnapshot | null | Promise<UnifiedQuotaSnapshot | null>;
+  clearQuota?(accountId: string): Promise<void> | void;
+  terminals?: EmbeddedTerminals;
+};
+type Available = { adapter: HarnessAdapter; installation: HarnessInstallation };
+type TargetReason = typeof DETAIL_CODES.HARNESS_UNAVAILABLE | "HARNESS_UNCONFIRMED" | typeof DETAIL_CODES.IDENTITY_LOGIN_UNSUPPORTED;
+type StartResult = HarnessAuthStartResult & { warnings?: { code: string }[] };
+type Flow = Available & {
+  account: HarnessAccountRecord;
+  environment: HarnessEnvironmentSpec;
+  result?: StartResult;
+  startedAt: string;
+  timer?: ReturnType<typeof setTimeout>;
+  off?: () => void;
+  browser?: string;
+  terminal?: (stop: boolean) => Promise<void>;
+  finish?: Promise<void>;
+};
+
+const codeOf = (error: unknown) => (error as { code?: string } | null)?.code;
+const accountRoot = (privateRoot: string) => join(privateRoot, "harness-accounts");
+function accountDirectory(privateRoot: string, targetId: string, accountId: string) {
+  const dir = join(accountRoot(privateRoot), checkId(targetId), checkId(accountId));
+  if (!isPathWithin(privateRoot, dir)) throw failedPrecondition("Invalid Harness account location.");
+  return dir;
+}
+async function directoryExists(dir: string) {
+  const info = await lstat(dir).catch(error => {
+    if (codeOf(error) !== "ENOENT") throw error;
+  });
+  if (info && !info.isDirectory()) throw failedPrecondition("Expected a private Harness account directory.");
+  return Boolean(info);
+}
+export async function existingAccountDir(privateRoot: string, targetId: string, accountId: string) {
+  const dir = accountDirectory(privateRoot, targetId, accountId);
+  if (await directoryExists(accountRoot(privateRoot)) && await directoryExists(dirname(dir)) && await directoryExists(dir))
+    return dir;
+}
+export function accountLoginRequired(accountId: string) {
+  return failedPrecondition("Log in with this Harness account first.",
+    { code: DETAIL_CODES.LOGIN_REQUIRED, loginMode: "account", accountId });
+}
+function targetError(reason: TargetReason) {
+  return reason === DETAIL_CODES.IDENTITY_LOGIN_UNSUPPORTED
+    ? notSupported("This Harness does not support managed accounts.", { code: reason })
+    : failedPrecondition("Confirm an available Harness before managing this account.", { code: reason });
+}
+export function requireAccountLogin(adapter: HarnessAdapter) {
+  if (adapter.capabilities.identityLogin !== true) throw targetError(DETAIL_CODES.IDENTITY_LOGIN_UNSUPPORTED);
+}
+function accountNotFound(accountId: string) {
+  return notFound("Harness account not found.", { code: DETAIL_CODES.ACCOUNT_NOT_FOUND, accountId });
+}
+
+function orderedRecords(records: readonly HarnessAccountRecord[]): HarnessAccountRecord[] {
+  const byTarget = new Map<string, HarnessAccountRecord[]>();
+  for (const record of records) {
+    const rows = byTarget.get(record.targetId) ?? [];
+    rows.push(record);
+    byTarget.set(record.targetId, rows);
+  }
+  return [...byTarget.values()].flatMap(rows => rows
+    .sort((a, b) => (a.priority ?? Infinity) - (b.priority ?? Infinity))
+    .map((record, index) => ({ ...record, priority: index + 1, enabled: record.enabled !== false })));
+}
+function browserUrl(value: string | undefined) {
+  if (!value) return undefined;
+  try {
+    const url = new URL(value);
+    if (["https:", "http:"].includes(url.protocol) && !url.username && !url.password) return value;
+  } catch {}
+}
+
+export class HarnessAccountManager {
+  private readonly registry: string;
+  private readonly writer = new SerialQueue();
+  private readonly locks = new KeyedSerialQueue();
+  private readonly flows = new Map<string, Flow>();
+  private closed = false;
+
+  constructor(private readonly options: Options) {
+    this.registry = join(accountRoot(options.privateRoot), "registry.json");
+  }
+
+  withAccountLock<T>(accountId: string, work: () => Promise<T>): Promise<T> {
+    return this.locks.run(accountId, work);
+  }
+
+  async records(): Promise<HarnessAccountRecord[]> {
+    if (!await directoryExists(accountRoot(this.options.privateRoot))) return [];
+    const info = await lstat(this.registry).catch(error => {
+      if (codeOf(error) !== "ENOENT") throw error;
+    });
+    if (!info) return [];
+    if (!info.isFile()) throw failedPrecondition("Expected a private Harness account registry.");
+    return orderedRecords(await readJsonFile<HarnessAccountRecord[]>(this.registry, []));
+  }
+
+  async resolveAccount(targetId: string, accountId: string): Promise<HarnessAccountRecord> {
+    const record = await this.requireRecord(accountId);
+    if (record.targetId !== targetId)
+      throw failedPrecondition("The Harness account belongs to another execution target.",
+        { code: DETAIL_CODES.ACCOUNT_TARGET_MISMATCH, accountId, targetId, accountTargetId: record.targetId });
+    return record;
+  }
+
+  async list(raw: Record<string, unknown>): Promise<HarnessAccountsListResult> {
+    const { targetId } = parseWithSchema(listInput, raw, "harnessAccounts.list");
+    const records = (await this.records()).filter(record => !targetId || record.targetId === targetId);
+    return { accounts: await this.summaries(records) };
+  }
+
+  private async withQuota(records: readonly HarnessAccountRecord[]) {
+    return Promise.all(records.map(async record => ({ ...record, quota: await this.options.getQuota?.(record) ?? null })));
+  }
+
+  private async summaries(records: readonly HarnessAccountRecord[], pool?: HarnessAccountPoolDecision) {
+    const [rows, usage] = await Promise.all([this.withQuota(records), this.usage()]);
+    return this.summarize(rows, usage, pool);
+  }
+
+  private summarize(rows: Awaited<ReturnType<HarnessAccountManager["withQuota"]>>,
+    usage: Awaited<ReturnType<HarnessAccountManager["usage"]>>, pool?: HarnessAccountPoolDecision) {
+    const pools = new Map(pool ? [[pool.targetId, pool]] : []);
+    for (const { targetId } of rows) {
+      if (!pools.has(targetId)) pools.set(targetId, resolveHarnessAccountPool(targetId, rows));
+    }
+    const candidates = new Map([...pools.values()].flatMap(decision => decision.candidates.map(candidate => [candidate.accountId, candidate] as const)));
+    return rows.map(record => {
+      const flow = this.flows.get(record.id);
+      const candidate = candidates.get(record.id)!;
+      return { ...record, rank: candidate.rank, enabled: candidate.enabled, poolTier: candidate.tier,
+        isPoolActive: pools.get(record.targetId)?.selectedAccountId === record.id,
+        usedBy: usage.get(record.id) ?? [],
+        pendingFlow: flow?.result && { flowId: flow.result.flowId, state: "pending" as const, startedAt: flow.startedAt } };
+    });
+  }
+
+  async resolvePool(targetId: string): Promise<HarnessAccountPoolDecision> {
+    const records = (await this.records()).filter(record => record.targetId === targetId);
+    return resolveHarnessAccountPool(targetId, await this.withQuota(records));
+  }
+
+  async selectPoolAccount(adapter: HarnessAdapter, installation: HarnessInstallation, model?: string): Promise<HarnessAccountRecord> {
+    requireAccountLogin(adapter);
+    const { targetId } = adapter;
+    const decision = await this.resolvePool(targetId);
+    const rejected = new Map<string, HarnessAccountPoolCandidate["reason"]>();
+    for (const tier of ["free-window", "paid-credits"] as const) {
+      for (const { accountId } of decision.candidates.filter(candidate => candidate.tier === tier)) {
+        const ready = await this.withAccountLock(accountId, async () => {
+          const account = await this.requireRecord(accountId).catch(error => {
+            if (!isVortexError(error) || error.details?.code !== DETAIL_CODES.ACCOUNT_NOT_FOUND) throw error;
+          });
+          if (!account || account.targetId !== targetId) { rejected.set(accountId, "profile-unavailable"); return; }
+          if (account.enabled === false) { rejected.set(accountId, "disabled"); return; }
+          if (account.lastAuthState === "logged-out") { rejected.set(accountId, "logged-out"); return; }
+          const dir = await existingAccountDir(this.options.privateRoot, targetId, accountId).catch(() => undefined);
+          if (!dir) { rejected.set(accountId, "profile-unavailable"); return; }
+          const status = await (async () => {
+            const { environment } = await adapter.resolveLocation({ installation, identityProfileDir: dir });
+            return adapter.loginStatus({ installation, environment, model });
+          })().catch(() => undefined);
+          if (!status) { rejected.set(accountId, "login-check-failed"); return; }
+          const updated = await this.recordLoginStatus(accountId, status);
+          if (status.state === "logged-out") { rejected.set(accountId, "logged-out"); return; }
+          if (updated.enabled === false) { rejected.set(accountId, "disabled"); return; }
+          return updated;
+        });
+        if (ready) return ready;
+      }
+    }
+    const candidates = decision.candidates.map(candidate => rejected.has(candidate.accountId)
+      ? { ...candidate, tier: "unavailable", reason: rejected.get(candidate.accountId) } : candidate);
+    const earliestResetAt = candidates.flatMap(candidate => candidate.resetsAt ?? []).sort()[0];
+    throw failedPrecondition("No Harness account is available in the pool.", {
+      code: DETAIL_CODES.ACCOUNT_POOL_EXHAUSTED, targetId, earliestResetAt, candidates,
+    });
+  }
+
+  async reorder(raw: Record<string, unknown>): Promise<HarnessAccountsOrderResult> {
+    const { targetId, accountIds } = parseWithSchema(reorderInput, raw, "harnessAccounts.reorder");
+    return this.writeOrder(records => {
+      const pool = records.filter(record => record.targetId === targetId);
+      const byId = new Map(pool.map(record => [record.id, record]));
+      if (byId.size !== accountIds.length || new Set(accountIds).size !== accountIds.length ||
+        accountIds.some(id => !byId.has(id))) throw invalidArgument("Provide every account of the target exactly once.");
+      return { targetId, ordered: accountIds.map(id => byId.get(id)!) };
+    });
+  }
+
+  async setPrimary(raw: Record<string, unknown>): Promise<HarnessAccountsOrderResult> {
+    const { accountId } = parseWithSchema(accountInput, raw, "harnessAccounts.setPrimary");
+    return this.writeOrder(records => {
+      const primary = records.find(record => record.id === accountId);
+      if (!primary) throw accountNotFound(accountId);
+      const { targetId } = primary;
+      return { targetId, ordered: [{ ...primary, enabled: true },
+        ...records.filter(record => record.targetId === targetId && record.id !== accountId)] };
+    });
+  }
+
+  private async writeOrder(order: (records: HarnessAccountRecord[]) => { targetId: string; ordered: HarnessAccountRecord[] }) {
+    const { targetId, records } = await this.writer.run(async () => {
+      const current = await this.records();
+      const { targetId, ordered } = order(current);
+      const updatedAt = new Date().toISOString();
+      const records = ordered.map((record, index) => ({ ...record, priority: index + 1, updatedAt }));
+      if (records.length) {
+        let index = 0;
+        await writeJsonAtomic(this.registry, current.map(record => record.targetId === targetId ? records[index++] : record));
+        this.emit(records[0], "reordered");
+      }
+      return { targetId, records };
+    });
+    const [rows, usage] = await Promise.all([this.withQuota(records), this.usage()]);
+    const pool = resolveHarnessAccountPool(targetId, rows);
+    return { accounts: this.summarize(rows, usage, pool), pool };
+  }
+
+  async create(raw: Record<string, unknown>): Promise<HarnessAccountRecord> {
+    const { id = randomUUID(), targetId, label, enabled } = parseWithSchema(createInput, raw, "harnessAccounts.create");
+    const adapter = await this.options.adapterFor(targetId);
+    if (!adapter) throw targetError(DETAIL_CODES.HARNESS_UNAVAILABLE);
+    requireAccountLogin(adapter);
+    return this.withAccountLock(id, () => this.writer.run(async () => {
+      const records = await this.records();
+      if (records.some(row => row.id === id)) throw alreadyExists("This Harness account ID is already in use.", { accountId: id });
+      await ensureMemberDirectory(this.options.privateRoot, accountDirectory(this.options.privateRoot, targetId, id));
+      const now = new Date().toISOString();
+      const priority = records.filter(row => row.targetId === targetId).length + 1;
+      const record: HarnessAccountRecord = { id, targetId, label, priority, enabled, lastAuthState: "logged-out", createdAt: now, updatedAt: now };
+      await writeJsonAtomic(this.registry, [...records, record]);
+      this.emit(record, "created");
+      return record;
+    }));
+  }
+
+  async update(raw: Record<string, unknown>): Promise<HarnessAccountRecord> {
+    const { accountId, label, enabled } = parseWithSchema(updateInput, raw, "harnessAccounts.update");
+    const record = await this.updateRecord(accountId, {
+      ...(label !== undefined && { label }), ...(enabled !== undefined && { enabled }),
+    });
+    this.emit(record, "updated");
+    return record;
+  }
+
+  async remove(raw: Record<string, unknown>) {
+    const { accountId } = parseWithSchema(accountInput, raw, "harnessAccounts.remove");
+    return this.withAccountLock(accountId, async () => {
+      const record = await this.requireRecord(accountId);
+      const requireUnused = async () => {
+        const usedBy = (await this.usage()).get(accountId) ?? [];
+        if (usedBy.length) throw failedPrecondition("Unbind the identities that use this Harness account first.",
+          { code: DETAIL_CODES.ACCOUNT_IN_USE, accountId, usedBy });
+      };
+      await requireUnused();
+      await this.cancelLocked(accountId);
+      const dir = await existingAccountDir(this.options.privateRoot, record.targetId, accountId);
+      await this.writer.run(async () => {
+        await requireUnused();
+        await writeJsonAtomic(this.registry, orderedRecords((await this.records()).filter(row => row.id !== accountId)));
+      });
+      await this.options.clearQuota?.(accountId);
+      if (dir) {
+        try {
+          const target = await this.target(record.targetId);
+          if (!("reason" in target) && target.adapter.authLogout) await this.logoutProfile(target, dir);
+        } catch {
+          // The local profile can still be removed if its CLI is unavailable.
+        }
+        await rm(dir, { recursive: true, force: true });
+      }
+      this.emit(record, "removed");
+      return { removed: true };
+    });
+  }
+
+  async status(raw: Record<string, unknown>): Promise<HarnessAccountAuthStatusResult> {
+    const { accountId, refresh, harnessId } = parseWithSchema(statusInput, raw, "harnessAccounts.auth.status");
+    if (refresh !== true) return this.authStatus(await this.requireRecord(accountId));
+    return this.withAccountLock(accountId, async () => {
+      const account = await this.requireRecord(accountId);
+      let status: HarnessLoginStatus = { state: "logged-out" };
+      if (await existingAccountDir(this.options.privateRoot, account.targetId, accountId)) {
+        const target = await this.target(account.targetId, harnessId);
+        if ("reason" in target) {
+          const unsupported = target.reason === DETAIL_CODES.IDENTITY_LOGIN_UNSUPPORTED;
+          return { ...this.authStatus(account), supported: !unsupported, state: unsupported ? "unsupported" : "unknown", reason: target.reason };
+        }
+        const environment = await this.authEnvironment(account, target);
+        status = await target.adapter.loginStatus({ installation: target.installation, environment });
+      }
+      const updated = await this.recordLoginStatus(accountId, status);
+      return { ...this.authStatus(updated), method: status.method };
+    });
+  }
+
+  async recordLoginStatus(accountId: string, status: HarnessLoginStatus, notify = true): Promise<HarnessAccountRecord> {
+    const previous = await this.requireRecord(accountId);
+    const loggedOut = status.state === "logged-out";
+    const fingerprint = isValidAccountFingerprint(status.accountFingerprint) ? status.accountFingerprint : undefined;
+    const updated = await this.updateRecord(accountId, { lastAuthState: status.state, lastCheckedAt: new Date().toISOString(),
+      ...((loggedOut || status.accountLabel !== undefined) && { accountLabel: loggedOut ? undefined : status.accountLabel }),
+      ...((loggedOut || fingerprint) && { accountFingerprint: loggedOut ? undefined : fingerprint }) });
+    const changedFingerprint = previous.accountFingerprint !== updated.accountFingerprint;
+    const changedLabel = previous.accountLabel !== updated.accountLabel;
+    if (!notify || loggedOut || changedFingerprint || (previous.accountLabel && changedLabel))
+      await this.options.clearQuota?.(accountId);
+    if (notify && (changedFingerprint || changedLabel || previous.lastAuthState !== updated.lastAuthState))
+      this.emit(updated, "auth-changed", updated.lastAuthState);
+    return updated;
+  }
+
+  async start(raw: Record<string, unknown>): Promise<StartResult> {
+    const { accountId, harnessId } = parseWithSchema(authInput, raw, "harnessAccounts.auth.start");
+    return this.withAccountLock(accountId, async () => {
+      if (this.closed) throw unavailable("Harness account login is shutting down.");
+      if (this.flows.has(accountId)) throw busy("A Harness account login is already in progress.");
+      const account = await this.requireRecord(accountId);
+      const target = await this.target(account.targetId, harnessId);
+      if ("reason" in target) throw targetError(target.reason);
+      const environment = await this.authEnvironment(account, target, true);
+      if (this.closed) throw unavailable("Harness account login is shutting down.");
+      const flow: Flow = { ...target, account, environment, startedAt: new Date().toISOString() };
+      this.flows.set(accountId, flow);
+      flow.timer = setTimeout(() => {
+        void this.finish(flow, "cancelled", "LOGIN_EXPIRED").catch(() => {});
+      }, ttl).unref();
+      try { return await this.begin(flow); }
+      catch (error) {
+        await this.finishLocked(flow, "failed", "LOGIN_FAILED");
+        throw error;
+      }
+    });
+  }
+
+  async cancel(raw: Record<string, unknown>) {
+    const { accountId } = parseWithSchema(accountInput, raw, "harnessAccounts.auth.cancel");
+    return this.withAccountLock(accountId, async () => ({ cancelled: await this.cancelLocked(accountId) }));
+  }
+
+  async logout(raw: Record<string, unknown>) {
+    const { accountId, harnessId } = parseWithSchema(authInput, raw, "harnessAccounts.auth.logout");
+    return this.withAccountLock(accountId, async () => {
+      const account = await this.requireRecord(accountId);
+      await this.cancelLocked(accountId);
+      const target = await this.target(account.targetId, harnessId);
+      if ("reason" in target) throw targetError(target.reason);
+      const dir = await existingAccountDir(this.options.privateRoot, account.targetId, accountId);
+      if (dir) await this.logoutProfile(target, dir);
+      const record = await this.recordLoginStatus(accountId, { state: "logged-out" }, false);
+      this.emit(record, "auth-changed", "logged-out");
+      return { loggedOut: true };
+    });
+  }
+
+  async dispose() {
+    this.closed = true;
+    await Promise.allSettled(Array.from(this.flows.values(), flow => this.finish(flow, "cancelled")));
+  }
+
+  async requireRecord(accountId: string) {
+    const record = (await this.records()).find(row => row.id === accountId);
+    if (!record) throw accountNotFound(accountId);
+    return record;
+  }
+
+  private updateRecord(accountId: string, patch: Partial<HarnessAccountRecord>) {
+    return this.writer.run(async () => {
+      const records = await this.records();
+      const index = records.findIndex(row => row.id === accountId);
+      if (index === -1) throw accountNotFound(accountId);
+      const record = { ...records[index], ...patch, updatedAt: new Date().toISOString() };
+      records[index] = record;
+      await writeJsonAtomic(this.registry, records);
+      return record;
+    });
+  }
+
+  private async usage() {
+    const { resources } = await readCatalog(this.options.home, ["identity"]);
+    const usage = new Map<string, HarnessAccountUsageRef[]>();
+    for (const identity of resources) {
+      if (identity.kind !== "identity" || !identity.accountId) continue;
+      const rows = usage.get(identity.accountId) ?? [];
+      rows.push({ identityId: identity.id, identityName: identity.name, harnessId: identity.harness });
+      usage.set(identity.accountId, rows);
+    }
+    return usage;
+  }
+
+  private pendingFlow(accountId: string): HarnessAccountAuthStatusResult["pendingFlow"] {
+    const flow = this.flows.get(accountId);
+    if (!flow?.result) return;
+    return { ...flow.result, startedAt: flow.startedAt };
+  }
+
+  private authStatus(record: HarnessAccountRecord): HarnessAccountAuthStatusResult {
+    return { accountId: record.id, targetId: record.targetId, supported: true, state: record.lastAuthState ?? "unknown",
+      accountLabel: record.accountLabel, checkedAt: record.lastCheckedAt, pendingFlow: this.pendingFlow(record.id),
+      ...(isValidAccountFingerprint(record.accountFingerprint) && { accountFingerprint: record.accountFingerprint }) };
+  }
+
+  private emit(record: HarnessAccountRecord, action: HarnessAccountsChangedEvent["action"],
+    state?: HarnessAccountsChangedEvent["state"], reason?: string) {
+    this.options.emit({ accountId: record.id, targetId: record.targetId, action,
+      ...(state && { state }), ...(reason && { reason }) });
+  }
+
+  private async target(targetId: string, preferred?: string): Promise<Available | { reason: TargetReason }> {
+    const adapter = await this.options.adapterFor(targetId);
+    if (!adapter) return { reason: DETAIL_CODES.HARNESS_UNAVAILABLE };
+    if (adapter.capabilities.identityLogin !== true) return { reason: DETAIL_CODES.IDENTITY_LOGIN_UNSUPPORTED };
+    const { resources } = await readCatalog(this.options.home, ["harness"]);
+    const harnesses = resources.filter((row): row is Harness => row.kind === "harness" && row.targetId === targetId);
+    if (!harnesses.length) return { reason: DETAIL_CODES.HARNESS_UNAVAILABLE };
+    harnesses.sort((a, b) => Number(b.id === preferred) - Number(a.id === preferred));
+    let reason: TargetReason = "HARNESS_UNCONFIRMED";
+    for (const harness of harnesses) {
+      try {
+        const { entry } = await this.options.confirm(harness);
+        const installation = await adapter.probe(entry);
+        if (installation.available) return { adapter, installation };
+        reason = DETAIL_CODES.HARNESS_UNAVAILABLE;
+      } catch (error) {
+        const code = codeOf(error);
+        if (code === "FAILED_PRECONDITION") continue;
+        if (!["ENOENT", "NOT_FOUND", "UNAVAILABLE", "TIMEOUT", "NOT_SUPPORTED"].includes(code ?? "")) throw error;
+        reason = DETAIL_CODES.HARNESS_UNAVAILABLE;
+      }
+    }
+    return { reason };
+  }
+
+  private async authEnvironment(account: HarnessAccountRecord, { adapter, installation }: Available, create = false) {
+    const dir = accountDirectory(this.options.privateRoot, account.targetId, account.id);
+    if (create) await ensureMemberDirectory(this.options.privateRoot, dir);
+    return (await adapter.resolveLocation({ installation, identityProfileDir: dir })).environment;
+  }
+
+  private async logoutProfile({ adapter, installation }: Available, dir: string) {
+    if (!adapter.authLogout) throw targetError(DETAIL_CODES.IDENTITY_LOGIN_UNSUPPORTED);
+    const { environment } = await adapter.resolveLocation({ installation, identityProfileDir: dir });
+    if (!(await adapter.authLogout({ installation, environment })).loggedOut)
+      throw failedPrecondition("The adapter could not clear the Harness account login.");
+  }
+
+  private async cancelLocked(accountId: string) {
+    const flow = this.flows.get(accountId);
+    if (flow) await this.finishLocked(flow, "cancelled");
+    return Boolean(flow);
+  }
+
+  private async begin(flow: Flow): Promise<StartResult> {
+    const { adapter, account, installation, environment } = flow;
+    const { home, privateRoot } = this.options;
+    if (!adapter.authStart) throw targetError(DETAIL_CODES.IDENTITY_LOGIN_UNSUPPORTED);
+    const dir = accountDirectory(privateRoot, account.targetId, account.id);
+    for (const path of new Set([environment.dataDir, environment.tempDir])) {
+      if (path && path !== dir) await ensureMemberDirectory(dir, path);
+    }
+    const browser = await planBrowser(home, account.id);
+    flow.browser = await writeBrowserLauncher(privateRoot, browser);
+    const early = new Map<string, HarnessAuthEvent>();
+    const onEvent = (event: HarnessAuthEvent) => {
+      if (!flow.result) early.set(event.flowId, event);
+      else if (event.flowId === flow.result.flowId)
+        void this.finish(flow, event.state, event.reason).catch(() => {});
+    };
+    flow.off = adapter.onAuthEvent?.(onEvent);
+    const { flowId, kind, verificationUri, userCode, expiresInSec, authUrl, terminalArgs } = await adapter.authStart({
+      installation, environment, browserLauncherPath: flow.browser, preferDeviceCode: true,
+    });
+    const url = browserUrl(verificationUri);
+    const result = flow.result = { flowId, kind, verificationUri: url, userCode, authUrl: browserUrl(authUrl),
+      expiresInSec: expiresInSec ?? ttl / 1000, ...(!browser.isolated ? { warnings: [{ code: "BROWSER_NOT_ISOLATED" }] } : {}) };
+    const completed = early.get(flowId);
+    early.clear();
+    if (completed) onEvent(completed);
+    if (!flow.finish && kind === "device-code" && url) {
+      const opened = await runProcess("open", [...browser.args, url]);
+      if (opened.code !== 0 && browser.isolated) {
+        await runProcess("open", [url]);
+        result.warnings = [{ code: "BROWSER_NOT_ISOLATED" }];
+      }
+    } else if (!flow.finish && kind === "terminal") {
+      flow.terminal = await openAuthTerminal(privateRoot, installation.entryPath,
+        buildIsolatedEnv(process.env, { ...environment.env, BROWSER: flow.browser }),
+        success => { void this.finish(flow, success ? "completed" : "failed", success ? undefined : "LOGIN_FAILED").catch(() => {}); },
+        this.options.terminals, terminalArgs);
+    }
+    return result;
+  }
+
+  private finish(flow: Flow, state: HarnessAuthEvent["state"], reason?: string) {
+    return flow.finish ??= this.withAccountLock(flow.account.id, () => this.finishLocked(flow, state, reason));
+  }
+
+  private async finishLocked(flow: Flow, state: HarnessAuthEvent["state"], reason?: string) {
+    const { account, result, adapter, installation, environment } = flow;
+    if (this.flows.get(account.id) !== flow) return;
+    clearTimeout(flow.timer);
+    flow.off?.();
+    let authState: HarnessLoginStatus["state"] = "unknown";
+    try {
+      if (result && (state !== "completed" || result.kind === "terminal"))
+        await adapter.authCancel?.({ flowId: result.flowId });
+      if (state === "completed") {
+        const status = await adapter.loginStatus({ installation, environment });
+        await this.recordLoginStatus(account.id, status, false);
+        authState = status.state;
+      }
+    } finally {
+      try {
+        try { await flow.terminal?.(state === "cancelled"); }
+        finally { if (flow.browser) await rm(flow.browser, { force: true }); }
+      } finally {
+        this.flows.delete(account.id);
+        this.emit(account, "auth-changed", authState, reason);
+      }
+    }
+  }
+}

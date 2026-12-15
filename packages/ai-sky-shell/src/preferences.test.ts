@@ -1,0 +1,148 @@
+import * as assert from "node:assert/strict";
+import { mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test } from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
+import { DEFAULT_UI_PREFERENCES, forbidden, sanitizeUiPreferences, unavailable, type UiPreferences } from "@hikoo-core/ai-law-contracts";
+import { resolveDesktopTarget, resolveDesktopUserDataDir } from "./desktop.js";
+import { uiCoreMethod } from "./core-ui-method.js";
+import { PreferencesStore, validateWorkspaceDirectoryPatch } from "./preferences.js";
+import { resolveWindowBackgroundColor } from "./shell.js";
+
+test("desktop preferences persist typed values and broadcast only changes", async t => {
+  const dir = await mkdtemp(join(tmpdir(), "hikoo-preferences-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const filePath = join(dir, "ui-preferences.json");
+  const store = new PreferencesStore({ filePath });
+  const reload = () => new PreferencesStore({ filePath }).load();
+  const initial = await store.load(), observations: UiPreferences[] = [];
+  store.subscribe(prefs => observations.push(prefs));
+  for (const [field, before, after] of [
+    ["sound", false, true], ["startupLanding", "catalog", "written-chat"], ["windowFrame", "book", "borderless"], ["transcriptLayout", "bubble", "editorial"],
+    ["confirmBeforeSave", true, false], ["feedbackOrb", true, false], ["aiContextBadgeIcon", "spark", "eye"], ["chatImageLimit", 10, 20],
+    ["showEvalDistillActions", false, true], ["defaultTerminalApp", "cli-workbench", "ghostty"],
+  ] as const) {
+    assert.equal(initial[field], before);
+    const count = observations.length, patch = { [field]: after };
+    assert.equal((await store.update(patch))[field], after);
+    await store.update(patch);
+    assert.deepEqual(observations.slice(count).map(prefs => prefs[field]), [after]);
+    assert.equal((await reload())[field], after);
+  }
+  const count = observations.length;
+  for (let i = 0; i < 2; i++) await store.applyExternal({ transcriptLayout: "bubble" });
+  assert.deepEqual(observations.slice(count).map(prefs => prefs.transcriptLayout), ["bubble"]);
+  assert.equal((await reload()).transcriptLayout, "editorial");
+  assert.equal(initial.feedbackOrbBottomRatio, undefined);
+  await store.update({ feedbackOrbBottomRatio: 0.123456 });
+  assert.equal((await reload()).feedbackOrbBottomRatio, 0.1235);
+  assert.equal(sanitizeUiPreferences({ feedbackOrbBottomRatio: Infinity }, await reload()).feedbackOrbBottomRatio, 0.1235);
+  for (const [input, expected] of [[-0.1, 0], [1.1, 1]]) assert.equal(sanitizeUiPreferences({ feedbackOrbBottomRatio: input }).feedbackOrbBottomRatio, expected);
+  await writeFile(filePath, JSON.stringify({ sound: "true", windowFrame: "invalid", transcriptLayout: "invalid", confirmBeforeSave: "false", showEvalDistillActions: "true" }));
+  const restored = await reload();
+  assert.deepEqual([restored.sound, restored.confirmBeforeSave, restored.showEvalDistillActions], [false, true, false]);
+  const invalid = await new PreferencesStore({ filePath, defaults: { sound: true, windowFrame: "borderless" } }).load();
+  assert.deepEqual([invalid.sound, invalid.windowFrame, invalid.transcriptLayout], [true, "book", "bubble"]);
+  await writeFile(filePath, JSON.stringify({ lastPageId: "harness", defaultTerminalApp: "invalid" }));
+  const migrated = await reload();
+  assert.deepEqual([migrated.lastPageId, migrated.defaultTerminalApp], ["plugin-hikoo-path-of-ai", "cli-workbench"]);
+  let remote = sanitizeUiPreferences({ theme: "night" }, DEFAULT_UI_PREFERENCES);
+  const wtLog: Array<[string, boolean | undefined]> = [];
+  const wt = new PreferencesStore({ writeThrough: async patch => (remote = sanitizeUiPreferences(patch, remote)) });
+  await wt.load();
+  wt.subscribe(({ theme, sound }) => wtLog.push([theme, sound]));
+  assert.deepEqual([((await wt.update({ sound: true })).theme), wt.get().sound], ["night", true]);
+  await wt.update({ sound: true });
+  assert.deepEqual(wtLog, [["night", true]]);
+});
+
+test("identity UI dispatch distinguishes the Path proxy and an explicit core call", () => {
+  const path = "hikoo.path-of-ai", hand = "hikoo.hand-of-ai";
+  for (const method of ["identities.list", "identities.get", "core.identities.list", "core.resources.list"])
+    assert.equal(uiCoreMethod(method, path), undefined, method);
+  assert.equal(uiCoreMethod("identities.catalog", path), "identities.catalog");
+  assert.equal(uiCoreMethod("core.identities.get", path), "identities.get");
+  assert.equal(uiCoreMethod("identities.get", hand), "identities.get");
+});
+
+test("workspace directory writes reject invalid values and host snapshots clear the saved path", async t => {
+  const dir = await realpath(await mkdtemp(join(tmpdir(), "hikoo-directory-preferences-")));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const oldDir = join(dir, "workspaces"), refusedDir = join(dir, "unapproved");
+  let remote = sanitizeUiPreferences({ defaultWorkspacesDir: oldDir });
+  const remoteWrite = t.mock.fn(async (patch: Partial<UiPreferences>) => {
+    if (patch.defaultWorkspacesDir === refusedDir) throw forbidden("Host refused the setting.");
+    remote = sanitizeUiPreferences(JSON.parse(JSON.stringify(patch)), remote);
+    return remote;
+  });
+  const store = new PreferencesStore({
+    defaults: { defaultWorkspacesDir: oldDir },
+    validatePatch: patch => validateWorkspaceDirectoryPatch(patch, join(dir, ".hikoo")),
+    writeThroughReturnsFullSnapshot: true,
+    writeThrough: remoteWrite,
+  });
+  await assert.rejects(store.update({ defaultWorkspacesDir: "relative" }), {
+    code: "INVALID_ARGUMENT", details: { userFacing: true, reason: "relative_path" },
+  });
+  assert.equal(remoteWrite.mock.callCount(), 0);
+  await assert.rejects(store.update({ defaultWorkspacesDir: refusedDir }), { code: "FORBIDDEN" });
+  assert.equal((await store.update({})).defaultWorkspacesDir, oldDir);
+  assert.equal(remoteWrite.mock.callCount(), 1);
+  assert.equal((await store.update({ defaultWorkspacesDir: "" })).defaultWorkspacesDir, undefined);
+  await store.update({ defaultWorkspacesDir: oldDir });
+  assert.equal((await store.applyExternal(DEFAULT_UI_PREFERENCES, { replace: true })).defaultWorkspacesDir, undefined);
+});
+
+test("a rejected offline directory save or reset rolls back to the confirmed host preferences", async () => {
+  const confirmed = sanitizeUiPreferences({ defaultWorkspacesDir: "/approved", theme: "night" });
+  for (const [draft, retry] of [["/new-workspaces", {}], ["", { sound: true }]] as const) {
+    let calls = 0;
+    const store = new PreferencesStore({
+      writeThroughReturnsFullSnapshot: true,
+      writeThrough: async () => {
+        if (++calls === 1) throw unavailable("Host is offline.");
+        throw forbidden("Host refused the setting.");
+      },
+    });
+    await store.applyExternal(confirmed, { replace: true });
+    const changes: UiPreferences[] = [];
+    store.subscribe(prefs => changes.push(prefs));
+    assert.equal((await store.update({ defaultWorkspacesDir: draft })).defaultWorkspacesDir, draft || undefined);
+    await assert.rejects(store.update(retry), { code: "FORBIDDEN" });
+    assert.deepEqual(store.get(), confirmed);
+    assert.deepEqual(changes, [sanitizeUiPreferences({ defaultWorkspacesDir: draft }, confirmed), confirmed]);
+    assert.deepEqual(await store.update({}), confirmed);
+    assert.equal(calls, 2);
+  }
+});
+
+test("a write-through that does not answer applies locally, keeps windows opening and is resent", async t => {
+  const activeWindow = setInterval(() => {}, 1_000);
+  t.after(() => clearInterval(activeWindow));
+  let accept = false;
+  const sent: unknown[] = [];
+  const errors: unknown[] = [];
+  const store = new PreferencesStore({
+    writeTimeoutMs: 30, retryDelaysMs: [40], onWriteError: (error) => errors.push(error),
+    writeThrough: (patch) => { sent.push(patch); return accept ? Promise.resolve(patch) : new Promise(() => {}); },
+  });
+  await store.load();
+  const hung = store.update({ theme: "night" });
+  assert.equal((await store.load()).theme, "day");
+  assert.deepEqual([(await hung).theme, errors.length], ["night", 1]);
+  assert.equal((await store.applyExternal({ theme: "day", sound: true })).theme, "night");
+  accept = true;
+  await delay(150);
+  assert.deepEqual(sent.at(-1), { theme: "night" });
+  assert.deepEqual([(await store.applyExternal({ theme: "day" })).theme, store.get().sound], ["day", true]);
+  assert.deepEqual([resolveDesktopUserDataDir("/h"), resolveDesktopUserDataDir("/h", "desktop-apps/hikoo.hand-of-ai")],
+    [join("/h", "desktop"), join("/h", "desktop-apps", "hikoo.hand-of-ai")]);
+  for (const bad of ["../escape", "/abs"]) assert.throws(() => resolveDesktopUserDataDir("/h", bad));
+  assert.deepEqual([resolveDesktopTarget(null), resolveDesktopTarget(null, "hikoo.hand-of-ai"), resolveDesktopTarget("harness", "hikoo.hand-of-ai")],
+    ["app", "hikoo.hand-of-ai", "harness"]);
+  assert.throws(() => resolveDesktopTarget("app", "hikoo.hand-of-ai"));
+  const sys = sanitizeUiPreferences({ theme: "system" }, DEFAULT_UI_PREFERENCES);
+  assert.deepEqual([resolveWindowBackgroundColor(sys, true, true), resolveWindowBackgroundColor(sys, true, false), resolveWindowBackgroundColor(sys, false, true)],
+    ["#0f1739", "#f3ecdf", "#04050d"]);
+});

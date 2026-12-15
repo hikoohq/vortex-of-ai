@@ -1,0 +1,217 @@
+/* Declarative Harness installGuide cards & uninstalled adapter guide list.
+   0 hardcoded Hex, 0 transition: all, dual reduced-motion, zero idle animations. */
+
+.sp-install-card {
+  display: grid;
+  gap: var(--sp-space-3, 12px);
+  padding: var(--sp-space-3, 12px) var(--sp-space-4, 16px);
+  border: 1px solid var(--sp-line-gold, var(--sp-line-strong));
+  border-radius: var(--sp-radius-m);
+  background: var(--sp-paper-raised);
+  min-width: 0;
+}
+
+.sp-install-card.is-compact {
+  padding: var(--sp-space-3, 12px);
+  gap: var(--sp-space-2, 8px);
+}
+
+.sp-install-card-head {
+  display: grid;
+  gap: 4px;
+  min-width: 0;
+}
+
+.sp-install-card-title-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px var(--sp-space-2, 8px);
+  min-width: 0;
+}
+
+.sp-install-card-title,
+.sp-install-row-name {
+  font-size: var(--sp-text-control);
+  color: var(--sp-ink);
+  overflow-wrap: anywhere;
+}
+
+.sp-install-kind-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border: 1px solid var(--sp-line);
+  border-radius: 99px;
+  background: var(--sp-paper-sunken);
+  color: var(--sp-ink-2);
+  font-size: var(--sp-text-data-tiny);
+  line-height: 1.3;
+}
+
+.sp-install-card-summary {
+  margin: 0;
+  font-size: var(--sp-text-data-small);
+  line-height: 1.45;
+  color: var(--sp-ink-2);
+  overflow-wrap: anywhere;
+}
+
+.sp-install-cmd-row {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-space-2, 8px);
+  padding: 6px 8px;
+  border: 1px solid var(--sp-line);
+  border-radius: var(--sp-radius-s);
+  background: var(--sp-paper-sunken);
+  min-width: 0;
+}
+
+.sp-install-cmd {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow-x: auto;
+  white-space: nowrap;
+  font-family: var(--sp-font-mono);
+  font-size: var(--sp-text-data-small);
+  color: var(--sp-ink);
+  user-select: text;
+  -webkit-user-select: text;
+  scrollbar-width: thin;
+}
+
+.sp-install-copy-btn {
+  flex: none;
+}
+
+.sp-install-cmd-hint {
+  margin: 0;
+  font-size: var(--sp-text-data-small);
+  line-height: 1.45;
+  color: var(--sp-ink-2);
+  overflow-wrap: anywhere;
+}
+
+.sp-install-steps {
+  margin: 0;
+  padding-left: 1.25rem;
+  display: grid;
+  gap: 4px;
+  font-size: var(--sp-text-data-small);
+  line-height: 1.48;
+  color: var(--sp-ink-2);
+}
+
+.sp-install-steps li {
+  overflow-wrap: anywhere;
+}
+
+.sp-install-card-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--sp-space-2, 8px);
+}
+
+.sp-install-guide-list {
+  display: grid;
+  gap: var(--sp-space-2, 8px);
+  min-width: 0;
+}
+
+.sp-install-row {
+  display: grid;
+  gap: var(--sp-space-2, 8px);
+  padding: var(--sp-space-3, 12px);
+  border: 1px solid var(--sp-line);
+  border-radius: var(--sp-radius-m);
+  background: var(--sp-paper-raised);
+  min-width: 0;
+  transition: border-color var(--sp-dur-micro, 130ms) var(--sp-ease-out-fast, ease-out);
+}
+
+.sp-install-row.is-expanded,
+.sp-install-row.is-focused {
+  border-color: var(--sp-line-gold, var(--sp-line-strong));
+}
+
+.sp-install-row.is-focused {
+  background: color-mix(in srgb, var(--sp-gold) 7%, var(--sp-paper-raised));
+}
+
+.sp-install-row-top {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: var(--sp-space-3, 12px);
+  min-width: 0;
+}
+
+.sp-install-row-main {
+  display: grid;
+  gap: 4px;
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.sp-install-row-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px;
+  flex: none;
+}
+
+.sp-install-expand-btn {
+  padding: 4px 8px;
+}
+
+.sp-install-row-detail {
+  display: grid;
+  gap: var(--sp-space-2, 8px);
+  padding-top: var(--sp-space-2, 8px);
+  border-top: 1px solid var(--sp-line);
+  min-width: 0;
+}
+
+.sp-install-row-foot {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sp-space-2, 8px);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .sp-install-row:hover {
+    border-color: var(--sp-line-hover, var(--sp-line-strong));
+  }
+}
+
+@media (max-width: 639px) {
+  .sp-install-row-top {
+    flex-direction: column;
+    align-items: stretch;
+  }
+
+  .sp-install-row-actions {
+    justify-content: flex-start;
+  }
+
+  .sp-install-cmd-row {
+    flex-direction: column;
+    align-items: stretch;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .sp-install-row {
+    transition: none;
+  }
+}
+
+:root[data-sp-reduced-motion="true"] .sp-install-row {
+  transition: none;
+}

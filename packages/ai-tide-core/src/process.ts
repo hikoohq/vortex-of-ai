@@ -1,0 +1,337 @@
+import { execFile, type ChildProcess, type SpawnOptions } from "node:child_process";
+import { once } from "node:events";
+import { setTimeout as delay } from "node:timers/promises";
+import crossSpawn from "cross-spawn";
+import { constants as fsConstants } from "node:fs";
+import { access, realpath, stat } from "node:fs/promises";
+import { homedir, userInfo } from "node:os";
+import { basename, delimiter, dirname, extname, isAbsolute, join, resolve } from "node:path";
+
+export interface ProcessResult {
+  code: number | null;
+  signal: NodeJS.Signals | null;
+  stdout: string;
+  stdoutTruncated?: boolean;
+  stderr: string;
+  timedOut: boolean;
+  terminationConfirmed?: boolean;
+  error?: string;
+}
+
+export interface RunProcessOptions {
+  cwd?: string;
+  env?: NodeJS.ProcessEnv;
+  stdin?: string;
+  timeoutMs?: number;
+  maxOutputBytes?: number;
+  signal?: AbortSignal;
+  onOutput?: (chunk: Buffer) => void;
+}
+
+const DEFAULT_TIMEOUT_MS = 10_000;
+const DEFAULT_MAX_OUTPUT_BYTES = 512 * 1024;
+
+export interface EnsureMacLoginShellPathOptions {
+  platform?: NodeJS.Platform;
+  env?: NodeJS.ProcessEnv;
+  homeDir?: string;
+  loginShell?: string;
+  timeoutMs?: number;
+  exec?: (shell: string, args: string[], options: { env: NodeJS.ProcessEnv; timeoutMs: number }) => Promise<string>;
+  isExecutable?: (filePath: string) => Promise<boolean>;
+  force?: boolean;
+}
+
+const loginPaths = new WeakMap<NodeJS.ProcessEnv, Promise<string | undefined>>();
+const PATH_SENTINEL = "__HIKOO_LOGIN_PATH__";
+const LOGIN_SHELLS = new Set([
+  "/bin/zsh", "/bin/bash", "/opt/homebrew/bin/zsh", "/opt/homebrew/bin/bash", "/usr/local/bin/zsh", "/usr/local/bin/bash",
+]);
+
+function systemLoginShell(): string {
+  try { return userInfo().shell ?? ""; } catch { return ""; }
+}
+
+const execLoginShell: NonNullable<EnsureMacLoginShellPathOptions["exec"]> = (shell, args, { env, timeoutMs }) =>
+  new Promise((resolveOutput, reject) => {
+    const child = execFile(shell, args, {
+      env, timeout: timeoutMs, maxBuffer: 256 * 1024, killSignal: "SIGKILL", shell: false,
+    }, (error, stdout) => error ? reject(error) : resolveOutput(stdout));
+    child.stdin?.on("error", () => {});
+    child.stdin?.end();
+  });
+
+export async function ensureMacLoginShellPath({
+  platform = process.platform, env = process.env, homeDir, loginShell, timeoutMs = 1_800,
+  exec = execLoginShell, isExecutable = isExecutableFile, force = false,
+}: EnsureMacLoginShellPathOptions = {}): Promise<string | undefined> {
+  if (platform !== "darwin") return env.PATH;
+  const cached = loginPaths.get(env);
+  if (!force && cached) return cached;
+
+  const pending = (async () => {
+    let loginPath = "";
+    try {
+      const preferred = env.SHELL?.trim() || (loginShell ?? systemLoginShell());
+      const candidates = new Set([preferred, "/bin/zsh", "/bin/bash"]);
+      for (const shell of candidates) {
+        if (!LOGIN_SHELLS.has(shell) || !(await isExecutable(shell))) continue;
+        const shellEnv: NodeJS.ProcessEnv = { ...env, SHELL: shell, TERM: "dumb", DISABLE_AUTO_UPDATE: "true" };
+        delete shellEnv.ELECTRON_RUN_AS_NODE;
+        const output = await exec(shell, ["-ilc", `printf '${PATH_SENTINEL}%s${PATH_SENTINEL}' "$PATH"`],
+          { env: shellEnv, timeoutMs });
+        const start = output.indexOf(PATH_SENTINEL);
+        if (start !== -1) {
+          const content = start + PATH_SENTINEL.length, end = output.indexOf(PATH_SENTINEL, content);
+          if (end !== -1) loginPath = output.slice(content, end);
+        }
+        break;
+      }
+    } catch {
+      // Shell startup is best effort. Common tool directories still work without it.
+    }
+    const home = homeDir ?? env.HOME ?? homedir();
+    const fallback = [".local/bin", ".volta/bin", ".fnm/current/bin", ".local/share/mise/shims", ".bun/bin", ".npm-global/bin", "Library/pnpm"];
+    const entries = [...(env.PATH ?? "").split(":"), ...loginPath.split(":"),
+      "/opt/homebrew/bin", "/opt/homebrew/sbin", "/usr/local/bin", ...fallback.map(dir => join(home, dir))];
+    env.PATH = [...new Set(entries.filter(entry => entry && !/[\0\r\n]/.test(entry)))].join(":");
+    return env.PATH;
+  })().catch(() => env.PATH);
+  loginPaths.set(env, pending);
+  return pending;
+}
+
+/** A child started here owns its POSIX process group. */
+export async function spawnOwned(
+  command: string, args: string[], options: SpawnOptions = {},
+): Promise<ChildProcess> {
+  if (process.platform === "win32" && /\.(cmd|bat)$/i.test(command)) {
+    const file = isAbsolute(command) ? command : command.includes("/") || command.includes("\\")
+      ? resolve(String(options.cwd ?? "."), command)
+      : (await findPathExecutables([command], { env: options.env }))[0];
+    if (file) {
+      const native = join(dirname(file), basename(file, extname(file)) + ".exe");
+      command = await isExecutableFile(native) ? native : file;
+    }
+    if ([command, ...args].some((arg) => /[\r\n]/.test(arg))) {
+      throw new Error("Windows command scripts require single-line arguments.");
+    }
+  }
+  const child = crossSpawn(command, args, {
+    ...options, shell: false, windowsHide: true, detached: process.platform !== "win32",
+  });
+  await once(child, "spawn");
+  return child;
+}
+
+/** Returns true only when the owned process tree was confirmed stopped. */
+export async function stopOwned(child: ChildProcess, { graceMs = 500 }: { graceMs?: number } = {}): Promise<boolean> {
+  child.stdin?.destroy();
+  child.stdout?.destroy();
+  child.stderr?.destroy();
+  const pid = child.pid;
+  if (!pid) return false;
+  if (process.platform === "win32") {
+    if (child.exitCode !== null || child.signalCode !== null) return true;
+    return new Promise((done) => {
+      execFile("taskkill.exe", ["/PID", String(pid), "/T", "/F"],
+        { windowsHide: true, timeout: 2_000 }, (error) => done(!error));
+    });
+  }
+  const signalGroup = (signal: NodeJS.Signals | 0): boolean => {
+    try { process.kill(-pid, signal); return true; }
+    catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code === "ESRCH") return false;
+      // Darwin may still report EPERM while a signalled group is disappearing.
+      // Keep probing within the existing deadline and confirm only on ESRCH.
+      if (signal === 0 && code === "EPERM") return true;
+      throw error;
+    }
+  };
+  try {
+    if (!signalGroup("SIGTERM")) return true;
+    const waitForExit = async (timeoutMs: number) => {
+      const deadline = performance.now() + timeoutMs;
+      while (performance.now() < deadline) {
+        await delay(Math.min(50, deadline - performance.now()));
+        if (!signalGroup(0)) return true;
+      }
+      return !signalGroup(0);
+    };
+    if (await waitForExit(graceMs)) return true;
+    if (!signalGroup("SIGKILL")) return true;
+    return await waitForExit(1_000);
+  } catch { return false; }
+}
+
+export async function runProcess(
+  command: string, args: string[] = [], options: RunProcessOptions = {},
+): Promise<ProcessResult> {
+  const base = { code: null, signal: null, stdout: "", stderr: "", timedOut: false };
+  let child: ChildProcess;
+  try {
+    options.signal?.throwIfAborted();
+    child = await spawnOwned(command, args, { cwd: options.cwd, env: options.env, stdio: "pipe" });
+  } catch (error) {
+    return { ...base, error: error instanceof Error ? error.message : String(error) };
+  }
+  return new Promise((resolveResult) => {
+    const max = options.maxOutputBytes ?? DEFAULT_MAX_OUTPUT_BYTES;
+    const stdout: Buffer[] = [];
+    const stderr: Buffer[] = [];
+    let stdoutTruncated = false;
+    const collect = (chunks: Buffer[]) => {
+      let size = 0;
+      return (chunk: Buffer) => {
+        if (chunks === stdout && chunk.length > max - size) stdoutTruncated = true;
+        if (size >= max) return;
+        const slice = chunk.subarray(0, max - size);
+        options.onOutput?.(slice);
+        chunks.push(slice);
+        size += slice.length;
+      };
+    };
+    let stopping = false;
+    const finish = (partial: Partial<ProcessResult>) => {
+      clearTimeout(timer);
+      options.signal?.removeEventListener("abort", abort);
+      resolveResult({ ...base, code: child.exitCode, signal: child.signalCode,
+        stdout: Buffer.concat(stdout).toString(), ...(stdoutTruncated ? { stdoutTruncated } : {}),
+        stderr: Buffer.concat(stderr).toString(), ...partial });
+    };
+    const stop = async (timedOut: boolean) => {
+      if (stopping) return;
+      stopping = true;
+      finish({ timedOut, terminationConfirmed: await stopOwned(child),
+        ...(!timedOut ? { error: "Process aborted." } : {}) });
+    };
+    const abort = () => { void stop(false); };
+    const timer = setTimeout(() => { void stop(true); }, options.timeoutMs ?? DEFAULT_TIMEOUT_MS);
+    child.stdout?.on("data", collect(stdout));
+    child.stderr?.on("data", collect(stderr));
+    child.once("error", (error) => { if (!stopping) finish({ error: error.message }); });
+    child.once("close", () => { if (!stopping) finish({}); });
+    child.stdin?.on("error", () => undefined);
+    child.stdin?.end(options.stdin);
+    if (options.signal?.aborted) abort();
+    else options.signal?.addEventListener("abort", abort, { once: true });
+  });
+}
+
+export async function isExecutableFile(filePath: string): Promise<boolean> {
+  try {
+    const info = await stat(filePath);
+    if (!info.isFile()) return false;
+    if (process.platform === "win32") return true;
+    await access(filePath, fsConstants.X_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export async function findPathExecutables(
+  names: string[],
+  options: {
+    env?: NodeJS.ProcessEnv;
+    extraDirs?: string[];
+  } = {},
+): Promise<string[]> {
+  const env = options.env ?? process.env;
+  const pathValue = env.PATH ?? env.Path ?? "";
+  const dirs = [
+    ...pathValue.split(delimiter).filter(Boolean),
+    ...(options.extraDirs ?? []),
+  ];
+
+  const exts =
+    process.platform === "win32"
+      ? (env.PATHEXT ?? ".EXE;.CMD;.BAT;.COM")
+          .split(";")
+          .map((e) => e.trim().toLowerCase())
+          .filter(Boolean)
+      : [""];
+
+  const found: string[] = [];
+  const seen = new Set<string>();
+
+  for (const dir of dirs) {
+    for (const name of names) {
+      const candidates =
+        process.platform === "win32" && !/\.[a-z0-9]+$/i.test(name)
+          ? exts.map((ext) => join(dir, `${name}${ext}`))
+          : [join(dir, name)];
+
+      for (const candidate of candidates) {
+        if (!(await isExecutableFile(candidate))) continue;
+        const resolved = await realpath(candidate).catch(() => resolve(candidate));
+        const key = process.platform === "win32" ? resolved.toLowerCase() : resolved;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        found.push(resolved);
+      }
+    }
+  }
+
+  return found;
+}
+
+export function isProcessAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === "EPERM";
+  }
+}
+
+/** Politely asks a macOS app to quit via AppleScript and waits until it exits (never force-kills). */
+export async function quitMacApp(
+  identifier: string,
+  options: { byBundleId?: boolean; timeoutMs?: number; pollIntervalMs?: number; run?: typeof runProcess } = {},
+): Promise<boolean> {
+  const run = options.run ?? runProcess;
+  const timeoutMs = options.timeoutMs ?? 6_000;
+  const pollIntervalMs = options.pollIntervalMs ?? 200;
+  const app = `application ${options.byBundleId === false ? "" : "id "}${JSON.stringify(identifier)}`;
+  const runningState = async (budget: number): Promise<boolean | undefined> => {
+    const res = await run("/usr/bin/osascript", ["-e", `${app} is running`], {
+      timeoutMs: Math.min(3_000, Math.max(500, budget)),
+    });
+    if (res.code !== 0 || res.timedOut || res.error) return undefined;
+    return res.stdout.trim() === "true";
+  };
+  const running = await runningState(timeoutMs);
+  if (running !== true) return running === false;
+  const deadline = Date.now() + timeoutMs;
+  const quit = await run("/usr/bin/osascript", ["-e", `if ${app} is running then tell ${app} to quit`], {
+    timeoutMs: Math.max(500, deadline - Date.now()),
+  });
+  if (quit.code !== 0 || quit.timedOut || quit.error) return false;
+  while (Date.now() < deadline) {
+    if ((await runningState(deadline - Date.now())) === false) return true;
+    await delay(Math.min(pollIntervalMs, Math.max(10, deadline - Date.now())));
+  }
+  return (await runningState(500)) === false;
+}
+
+export function buildIsolatedEnv(
+  base: NodeJS.ProcessEnv = process.env,
+  overrides: Record<string, string | undefined> = {},
+): Record<string, string> {
+  const allowPattern =
+    /^(PATH|PATHEXT|SystemRoot|WINDIR|COMSPEC|SHELL|LANG|LC_[A-Z_]+|TZ|SSL_CERT_FILE|SSL_CERT_DIR|NODE_EXTRA_CA_CERTS|(?:HTTPS?|ALL|NO)_PROXY)$/i;
+  const env: Record<string, string> = {};
+  for (const [key, value] of Object.entries(base)) {
+    if (typeof value === "string" && allowPattern.test(key)) {
+      env[key] = value;
+    }
+  }
+  for (const [key, value] of Object.entries(overrides)) {
+    if (value === undefined) delete env[key];
+    else env[key] = value;
+  }
+  return env;
+}

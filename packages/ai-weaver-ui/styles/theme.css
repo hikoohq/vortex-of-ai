@@ -1,0 +1,360 @@
+@import "./scrollbars.css";
+@import "./motion.css";
+
+:root {
+  color-scheme: light;
+  font: 100%/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", system-ui, sans-serif;
+  font-optical-sizing: auto;
+  --ink: #342d23;
+  --secondary: #655d51;
+  --muted: #756b5d;
+  --accent: #0065cf;
+  --accent-strong: #006bdd;
+  --hairline: #83745526;
+  --paper: #f0eadf;
+  --surface: #f3ede3;
+  --fill: #e7dece;
+  --hover: #30304409;
+  --pressed: #30304414;
+  --sidebar-width: clamp(12rem, 18.6vw, 18.75rem);
+  --rail-width: clamp(4.95rem, 6.8vw, 5.9rem);
+  --project-width: clamp(14.5rem, 23.25vw, 20rem);
+  --motion: var(--sp-ease-expo);
+
+  /* 1.1 design tokens. Everything inside the book page reads these; the
+     variables above stay unchanged for pages that have not moved yet. */
+  --sp-ink: #2f2923;
+  --sp-ink-2: #62584b;
+  --sp-ink-3: #786d5e;
+  --sp-paper: #f9f3e7;
+  --sp-paper-deep: #f3ecdf;
+  --sp-paper-raised: #fcf8f1;
+  --sp-paper-sunken: #efe6d6;
+  --sp-gold: #a87435;
+  --sp-line-gold: #c8a568;
+  --sp-line: #5746301f;
+  --sp-line-strong: #57463038;
+  --sp-action: #3b4166;
+  --sp-action-hover: #343a5c;
+  --sp-action-pressed: #2c3150;
+  --sp-action-ink: #fbf8f1;
+  --sp-action-soft: #3b41661a;
+  --sp-focus: #8b6a34;
+  --sp-hover: #5746300d;
+  --sp-pressed: #57463017;
+
+  --sp-tone-idle: #6e6356;
+  --sp-tone-info: #2d707a;
+  --sp-tone-working: #3563ad;
+  --sp-tone-waiting: #b07015;
+  --sp-tone-ok: #2e7a47;
+  --sp-tone-error: #b83b2e;
+  --sp-tone-idle-soft: #6e63561c;
+  --sp-tone-info-soft: #2d707a1f;
+  --sp-tone-working-soft: #3563ad21;
+  --sp-tone-waiting-soft: #b0701524;
+  --sp-tone-ok-soft: #2e7a4721;
+  --sp-tone-error-soft: #b83b2e1f;
+  --sp-tone-idle-border: #6e63564d;
+  --sp-tone-info-border: #2d707a57;
+  --sp-tone-working-border: #3563ad5c;
+  --sp-tone-waiting-border: #b0701566;
+  --sp-tone-ok-border: #2e7a4759;
+  --sp-tone-error-border: #b83b2e5c;
+  --sp-tone-idle-ink: #544b40;
+  --sp-tone-info-ink: #1f545c;
+  --sp-tone-working-ink: #244985;
+  --sp-tone-waiting-ink: #7d4b06;
+  --sp-tone-ok-ink: #225934;
+  --sp-tone-error-ink: #8c2b20;
+
+  --sp-seal: #9e4536;
+  --sp-seal-soft: #9e45360d;
+
+  /* 1.3 workbench colours. The one primary button per view is brown and
+     gold like 回到目录; a selected row carries a gold bar; the list pane
+     beside an inspector is tinted a shade darker than the page. */
+  --sp-primary-bg: linear-gradient(#a16b36, #855025);
+  --sp-primary-line: #dfbe85;
+  --sp-primary-ink: #fff8e9;
+  --sp-primary-shadow: inset 0 0 0 1.5px #e9c2866b;
+  --sp-selected: #a16b361c;
+  --sp-selected-bar: #a16b36;
+  --sp-pane-tint: #5746300b;
+  --sp-bar-tint: transparent;
+  --sp-raised-hover: #fffcf6;
+  --sp-line-hover: #57463052;
+  --sp-focus-ring: #c8a56838;
+  --sp-error-ring: #a6473a24;
+  --sp-control-line: #57463066;
+  --sp-track: #57463033;
+  --sp-tag-bg: #a8743517;
+  --sp-tag-ink: #6a5132;
+  --sp-shimmer: #57463010;
+  --sp-shimmer-strong: #5746301c;
+
+  --sp-font-body: -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", system-ui, sans-serif;
+  --sp-font-title: ui-serif, "Iowan Old Style", Georgia, "Songti SC", "STSong", "Noto Serif SC", "Source Han Serif SC", serif;
+  --sp-font-mono: ui-monospace, "SF Mono", SFMono-Regular, Menlo, monospace;
+
+  --sp-text-section: 1.0625rem;
+  --sp-text-body: .9375rem;
+  --sp-text-control: .875rem;
+  --sp-text-meta: .8125rem;
+
+  --sp-leading-title: 1.3;
+  --sp-tracking-title: 0;
+
+  --sp-space-1: 4px;
+  --sp-space-2: 8px;
+  --sp-space-3: 12px;
+  --sp-space-4: 16px;
+  --sp-space-5: 24px;
+  --sp-space-6: 32px;
+  --sp-space-7: 48px;
+
+  --sp-radius-s: 2px;
+  --sp-radius-m: 6px;
+  --sp-radius-l: 10px;
+
+  --sp-shadow-pop: 0 12px 28px #38271329, 0 1px 2px #38271314;
+  --sp-shadow-floating: inset 0 1px #fff, 0 .75rem 1.7rem #323c5920, 0 .2rem .6rem #323c5909;
+  --sp-surface-glass: #f3ede3e8;
+  --sp-duration: 160ms;
+
+  /* 1.2 density. Book pages are compact unless the document root carries
+     data-sp-density="comfortable", which keeps the 1.1 spacing. Only the
+     spacing inside the book page changes; the frame, bookmarks and paper
+     margins never read these. */
+  --sp-text-title: 1.5rem;
+  --sp-leading-body: 1.55;
+  --sp-control-height: 32px;
+  --sp-control-height-small: 26px;
+  --sp-page-gap: 18px;
+  --sp-page-padding-top: 12px;
+  --sp-page-padding-bottom: 24px;
+  --sp-page-head-gap: 12px;
+  --sp-section-gap: 6px;
+  --sp-row-min-height: 40px;
+  --sp-row-padding-y: 6px;
+  --sp-fact-padding-y: 6px;
+  --sp-panel-padding-top: clamp(.75rem, 1.6cqw, 1rem);
+  --sp-panel-padding-bottom: 1.5rem;
+  --sp-drawer-padding: .8rem 1.25rem;
+  --sp-message-gap: .8rem;
+  --sp-bubble-padding: .46rem .76rem .52rem;
+
+  /* 1.3 workbench sizes: data inside panes, lists and tables is set one
+     step below body text, rows are ruled at a fixed height, and every pane
+     opens with a header bar of the same height. */
+  --sp-text-data: .8125rem;
+  --sp-text-data-small: .75rem;
+  --sp-text-data-tiny: .6875rem;
+  --sp-bar-height: 44px;
+  --sp-data-row-height: 32px;
+  --sp-table-row-height: 34px;
+  --sp-pane-padding: 14px;
+  --sp-inspector-padding: 20px;
+
+  background: #04050d;
+  color: var(--ink);
+}
+
+:root[data-sp-density="comfortable"] {
+  --sp-text-title: 1.625rem;
+  --sp-leading-body: 1.65;
+  --sp-control-height: 34px;
+  --sp-control-height-small: 28px;
+  --sp-page-gap: 24px;
+  --sp-page-padding-top: 20px;
+  --sp-page-padding-bottom: 32px;
+  --sp-page-head-gap: 16px;
+  --sp-section-gap: 10px;
+  --sp-row-min-height: 48px;
+  --sp-row-padding-y: 9px;
+  --sp-fact-padding-y: 9px;
+  --sp-panel-padding-top: clamp(1rem, 2.7cqw, 1.5rem);
+  --sp-panel-padding-bottom: 2rem;
+  --sp-drawer-padding: 1rem 1.25rem;
+  --sp-message-gap: 1.1rem;
+  --sp-bubble-padding: .58rem .82rem .64rem;
+  --sp-text-data: .875rem;
+  --sp-text-data-small: .8125rem;
+  --sp-text-data-tiny: .75rem;
+  --sp-bar-height: 48px;
+  --sp-data-row-height: 38px;
+  --sp-table-row-height: 40px;
+  --sp-pane-padding: 18px;
+  --sp-inspector-padding: 24px;
+}
+
+/* 1.3 night mode. The whole book page turns dark blue: paper, tabs,
+   drawers and bookmarks. The sky outside the frame is the same as by day.
+   The root carries data-sp-theme="night" (see theme-mode.js). Pages that
+   only read --sp-* variables need nothing else. */
+:root[data-sp-theme="night"] {
+  color-scheme: dark;
+
+  --ink: #e6eaf8;
+  --secondary: #b4bddf;
+  --muted: #8f9ac4;
+  --accent: #8fb0ff;
+  --accent-strong: #a7beff;
+  --hairline: rgba(176, 192, 255, .15);
+  --paper: #111a42;
+  --surface: #141e4a;
+  --fill: #1a2556;
+  --hover: rgba(160, 182, 255, .07);
+  --pressed: rgba(160, 182, 255, .13);
+
+  --sp-ink: #e8ecfb;
+  --sp-ink-2: #b4bddf;
+  --sp-ink-3: #8a95c0;
+  --sp-paper: #131c46;
+  --sp-paper-deep: #0f1739;
+  --sp-paper-raised: #18245a;
+  --sp-paper-sunken: #0b1333;
+  --sp-gold: #d8bd86;
+  --sp-line-gold: #8f7a52;
+  --sp-line: rgba(176, 192, 255, .13);
+  --sp-line-strong: rgba(176, 192, 255, .24);
+  --sp-action: #a7beff;
+  --sp-action-hover: #bccdff;
+  --sp-action-pressed: #93acf2;
+  --sp-action-ink: #0b1232;
+  --sp-action-soft: rgba(120, 150, 255, .17);
+  --sp-focus: #a7beff;
+  --sp-hover: rgba(160, 182, 255, .07);
+  --sp-pressed: rgba(160, 182, 255, .13);
+
+  --sp-tone-idle: #8d9ac4;
+  --sp-tone-info: #5cc8d4;
+  --sp-tone-working: #82a8ff;
+  --sp-tone-waiting: #e8ad4e;
+  --sp-tone-ok: #74d39b;
+  --sp-tone-error: #ff8b7b;
+  --sp-tone-idle-soft: rgba(141, 154, 196, .17);
+  --sp-tone-info-soft: rgba(92, 200, 212, .16);
+  --sp-tone-working-soft: rgba(130, 168, 255, .18);
+  --sp-tone-waiting-soft: rgba(232, 173, 78, .17);
+  --sp-tone-ok-soft: rgba(116, 211, 155, .16);
+  --sp-tone-error-soft: rgba(255, 139, 123, .17);
+  --sp-tone-idle-border: rgba(164, 176, 216, .38);
+  --sp-tone-info-border: rgba(92, 200, 212, .44);
+  --sp-tone-working-border: rgba(130, 168, 255, .45);
+  --sp-tone-waiting-border: rgba(232, 173, 78, .48);
+  --sp-tone-ok-border: rgba(116, 211, 155, .44);
+  --sp-tone-error-border: rgba(255, 139, 123, .48);
+  --sp-tone-idle-ink: #c2cbe8;
+  --sp-tone-info-ink: #7fe0e8;
+  --sp-tone-working-ink: #9ec0ff;
+  --sp-tone-waiting-ink: #f5c26b;
+  --sp-tone-ok-ink: #86e3ac;
+  --sp-tone-error-ink: #ffa396;
+
+  --sp-seal: #f2a58e;
+  --sp-seal-soft: rgba(242, 165, 142, .13);
+  --sp-shadow-pop: 0 12px 28px rgba(0, 3, 16, .55), 0 1px 2px rgba(0, 3, 16, .4);
+  --sp-shadow-floating: 0 .75rem 1.7rem rgba(0, 3, 16, .45), 0 .2rem .6rem rgba(0, 3, 16, .3);
+  --sp-surface-glass: rgba(12, 19, 49, .87);
+
+  --sp-primary-bg: linear-gradient(#b3c6ff, #8fa9f5);
+  --sp-primary-line: #c9d6ff;
+  --sp-primary-ink: #0b1232;
+  --sp-primary-shadow: 0 0 14px rgba(140, 170, 255, .35);
+  --sp-selected: rgba(120, 150, 255, .16);
+  --sp-selected-bar: #a7beff;
+  --sp-pane-tint: rgba(3, 6, 22, .26);
+  --sp-bar-tint: rgba(3, 6, 22, .3);
+  --sp-raised-hover: #1d2a63;
+  --sp-line-hover: rgba(176, 192, 255, .4);
+  --sp-focus-ring: rgba(167, 190, 255, .25);
+  --sp-error-ring: rgba(255, 139, 123, .25);
+  --sp-control-line: rgba(176, 192, 255, .36);
+  --sp-track: rgba(176, 192, 255, .22);
+  --sp-tag-bg: rgba(216, 189, 134, .14);
+  --sp-tag-ink: #e6cf9f;
+  --sp-shimmer: rgba(176, 192, 255, .06);
+  --sp-shimmer-strong: rgba(176, 192, 255, .12);
+}
+
+:root:lang(en),
+:lang(en) {
+  --sp-leading-body: 1.45;
+  --sp-leading-title: 1.2;
+  --sp-tracking-title: -.01em;
+}
+
+:root[data-sp-density="comfortable"]:lang(en),
+[data-sp-density="comfortable"] :lang(en) {
+  --sp-leading-body: 1.5;
+}
+
+*, *::before, *::after { box-sizing: border-box; }
+[hidden] { display: none !important; }
+html, body {
+  user-select: none;
+  -webkit-user-select: none;
+}
+body { margin: 0; }
+input,
+textarea,
+[contenteditable]:not([contenteditable="false"]),
+pre,
+code,
+.sp-selectable {
+  user-select: text;
+  -webkit-user-select: text;
+}
+button, input, textarea { color: inherit; font: inherit; }
+button { padding: 0; border: 0; background: none; cursor: pointer; }
+button:disabled { cursor: default; }
+button, summary { touch-action: manipulation; }
+button:focus-visible, summary:focus-visible, input:focus-visible, textarea:focus-visible, [tabindex]:focus-visible {
+  outline: 2px solid var(--sp-focus);
+  outline-offset: 3px;
+}
+h1, h2, h3, p, pre { margin: 0; }
+.icon-library, .sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+.icon {
+  display: block;
+  flex: none;
+  width: 1.15rem;
+  height: 1.15rem;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.6;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+/* Set by the shell bridge while an embedded page is hidden: nothing should keep animating
+   (and keep the compositor busy) behind another page. */
+:root[data-sp-view-hidden="true"] *,
+:root[data-sp-view-hidden="true"] *::before,
+:root[data-sp-view-hidden="true"] *::after {
+  animation-play-state: paused !important;
+}
+
+:root[data-sp-reduced-motion="true"] *:not(.sp-spinner),
+:root[data-sp-reduced-motion="true"] *::before,
+:root[data-sp-reduced-motion="true"] *::after {
+  animation-duration: .001ms !important;
+  animation-iteration-count: 1 !important;
+  transition-duration: .001ms !important;
+  scroll-behavior: auto !important;
+}
+
+:root[data-sp-reduced-motion="true"] .sp-spinner,
+:root[data-sp-reduced-motion="true"] .sp-button[aria-busy="true"]::after {
+  animation-duration: 2s !important;
+  animation-iteration-count: infinite !important;
+}

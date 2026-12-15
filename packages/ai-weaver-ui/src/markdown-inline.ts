@@ -1,0 +1,479 @@
+export interface FileLinkTarget {
+  /** URL-decoded native absolute path (without `#hash`, preserving literal `%23` as `#`). */
+  path: string;
+  /** Display label (custom link text, or basename + hash by default). */
+  label: string;
+  /** Optional URL fragment (e.g. `#L10-L20`); omitted when absent. */
+  hash?: string;
+}
+
+export interface RenderMarkdownOptions {
+  /** Direct callback for non-React callers; also enables relative `.md` doc buttons. */
+  onDocLink?: (docName: string) => void;
+  /** Enables relative `.md` doc buttons for containers using click delegation (`data-doc-link`). */
+  docLinks?: boolean;
+  /** Direct callback for non-React callers; also enables clickable `file://` buttons. */
+  onFileLink?: (file: FileLinkTarget) => void;
+  /** Enables clickable `file://` buttons for containers using click delegation (`data-file-path`). */
+  fileLinks?: boolean;
+  /** Optional plain-text decorator (never invoked inside code, links, buttons, or file tags). */
+  appendText?: (parent: Node, text: string) => void;
+}
+
+export interface ParsedFileLink {
+  path: string;
+  label: string;
+}
+
+interface ParsedFileLinkParts {
+  path: string;
+  displayPath: string;
+  label: string;
+  hash?: string;
+}
+
+const MAX_INLINE_DEPTH = 12;
+const CONTROL_CHAR_RE = /[\u0000-\u001f\u007f]/;
+const BARE_FILE_URL_RE = /^file:\/\/[^\s"'`<>()[\]{}（）【】「」『』《》，。、；：！？,;!?]+/i;
+
+export function parseRelativeDocLink(rawUrl: string): string | null {
+  const trimmed = rawUrl.trim();
+  if (!trimmed || CONTROL_CHAR_RE.test(trimmed)) return null;
+  if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(trimmed) || trimmed.startsWith("//")) return null;
+  const withoutHash = trimmed.split("#", 1)[0]?.split("?", 1)[0] ?? "";
+  if (!withoutHash) return null;
+  let decoded: string;
+  try {
+    decoded = decodeURIComponent(withoutHash);
+  } catch {
+    return null;
+  }
+  const stripped = decoded.replace(/^(?:\.\/)+/, "").replace(/^docs\//, "");
+  if (
+    !stripped ||
+    !stripped.toLowerCase().endsWith(".md") ||
+    stripped.includes("/") ||
+    stripped.includes("\\") ||
+    stripped.includes("\0") ||
+    stripped.includes("..") ||
+    CONTROL_CHAR_RE.test(stripped)
+  ) {
+    return null;
+  }
+  return stripped;
+}
+
+function parseFileLinkParts(rawUrl: string): ParsedFileLinkParts | null {
+  const trimmed = rawUrl.trim();
+  if (!trimmed || CONTROL_CHAR_RE.test(trimmed) || !/^file:/i.test(trimmed)) return null;
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return null;
+  }
+  if (parsed.protocol !== "file:") return null;
+  let pathname: string;
+  try {
+    pathname = decodeURIComponent(parsed.pathname);
+  } catch {
+    pathname = parsed.pathname;
+  }
+  if (/^\/[A-Za-z]:\//.test(pathname)) pathname = pathname.slice(1);
+  if (!pathname || pathname === "/" || CONTROL_CHAR_RE.test(pathname)) return null;
+  const hash = parsed.hash && !CONTROL_CHAR_RE.test(parsed.hash) ? parsed.hash : "";
+  const displayPath = `${pathname}${hash}`;
+  const segments = pathname.split("/").filter(Boolean);
+  const base = segments[segments.length - 1] ?? pathname;
+  return {
+    path: pathname,
+    displayPath,
+    label: `${base}${hash}`,
+    ...(hash ? { hash } : {}),
+  };
+}
+
+export function parseFileLink(rawUrl: string): ParsedFileLink | null {
+  const parts = parseFileLinkParts(rawUrl);
+  return parts ? { path: parts.displayPath, label: parts.label } : null;
+}
+
+export function sanitizeExternalUrl(rawUrl: string): string | null {
+  const trimmed = rawUrl.trim();
+  if (!trimmed || CONTROL_CHAR_RE.test(trimmed)) return null;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol === "http:" || parsed.protocol === "https:" || parsed.protocol === "mailto:") {
+      return parsed.href;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+function createFileRefElement(
+  parts: ParsedFileLinkParts,
+  options: RenderMarkdownOptions,
+  plainOptions: RenderMarkdownOptions,
+  depth: number,
+  customLabel?: string,
+): HTMLElement {
+  const hasFileAction = Boolean(options.onFileLink || options.fileLinks);
+  const trimmedLabel = customLabel?.trim() ?? "";
+  const useCustomLabel = Boolean(trimmedLabel && !/^file:/i.test(trimmedLabel));
+
+  if (!hasFileAction) {
+    const span = document.createElement("span");
+    span.className = "md-file-ref";
+    span.title = parts.displayPath;
+    if (useCustomLabel && customLabel) {
+      appendInline(span, customLabel, plainOptions, depth + 1);
+    } else {
+      span.textContent = parts.label;
+    }
+    return span;
+  }
+
+  const btn = document.createElement("button");
+  btn.type = "button";
+  btn.className = "md-doc-link";
+  btn.dataset.filePath = parts.path;
+  if (parts.hash) btn.dataset.fileHash = parts.hash;
+  btn.title = parts.displayPath;
+  btn.setAttribute("aria-label", `打开本地文件 ${parts.displayPath}`);
+  if (useCustomLabel && customLabel) {
+    appendInline(btn, customLabel, plainOptions, depth + 1);
+  } else {
+    btn.textContent = parts.label;
+  }
+  if (options.onFileLink) {
+    const onFileLink = options.onFileLink;
+    const resolvedLabel = btn.textContent?.trim() || (useCustomLabel ? trimmedLabel : parts.label);
+    const target: FileLinkTarget = parts.hash
+      ? { path: parts.path, label: resolvedLabel, hash: parts.hash }
+      : { path: parts.path, label: resolvedLabel };
+    btn.addEventListener("click", () => onFileLink(target));
+  }
+  return btn;
+}
+
+export function appendInline(
+  parent: Node,
+  text: string,
+  options: RenderMarkdownOptions,
+  depth = 0,
+): void {
+  if (!text) return;
+  if (depth >= MAX_INLINE_DEPTH) {
+    parent.appendChild(document.createTextNode(text));
+    return;
+  }
+
+  const plainOptions: RenderMarkdownOptions = options.appendText
+    ? { ...options, appendText: undefined }
+    : options;
+  const hasDocAction = Boolean(options.onDocLink || options.docLinks);
+
+  let i = 0;
+  let buf = "";
+  const flush = () => {
+    if (!buf) return;
+    if (options.appendText) options.appendText(parent, buf);
+    else parent.appendChild(document.createTextNode(buf));
+    buf = "";
+  };
+
+  while (i < text.length) {
+    const ch = text[i];
+
+    // Backslash escape for ASCII punctuation
+    if (ch === "\\" && i + 1 < text.length && /[\\`*_{}[\]()#+\-.!~|<>]/.test(text[i + 1])) {
+      buf += text[i + 1];
+      i += 2;
+      continue;
+    }
+
+    // Inline code span (`...` or ``...``) — verbatim, never invokes appendText
+    if (ch === "`") {
+      let tickLen = 1;
+      while (i + tickLen < text.length && text[i + tickLen] === "`") tickLen += 1;
+      const opener = "`".repeat(tickLen);
+      const closeIdx = text.indexOf(opener, i + tickLen);
+      if (closeIdx !== -1) {
+        flush();
+        let codeText = text.slice(i + tickLen, closeIdx);
+        if (codeText.length >= 2 && codeText.startsWith(" ") && codeText.endsWith(" ") && /\S/.test(codeText)) {
+          codeText = codeText.slice(1, -1);
+        }
+        const codeEl = document.createElement("code");
+        codeEl.className = "md-code";
+        codeEl.textContent = codeText;
+        parent.appendChild(codeEl);
+        i = closeIdx + tickLen;
+        continue;
+      }
+    }
+
+    // Autolink <https://...>, <http://...>, or <file://...> (never renders raw HTML)
+    if (ch === "<") {
+      const rest = text.slice(i);
+      const httpAuto = /^<(https?:\/\/[^\s<>]+)>/i.exec(rest);
+      if (httpAuto) {
+        const safe = sanitizeExternalUrl(httpAuto[1]);
+        if (safe) {
+          flush();
+          const a = document.createElement("a");
+          a.className = "md-link";
+          a.href = safe;
+          a.target = "_blank";
+          a.rel = "noopener noreferrer";
+          a.textContent = httpAuto[1];
+          parent.appendChild(a);
+          i += httpAuto[0].length;
+          continue;
+        }
+      }
+      const fileAuto = /^<(file:\/\/[^\s<>]+)>/i.exec(rest);
+      if (fileAuto) {
+        const fileTarget = parseFileLinkParts(fileAuto[1]);
+        if (fileTarget) {
+          flush();
+          parent.appendChild(createFileRefElement(fileTarget, options, plainOptions, depth));
+          i += fileAuto[0].length;
+          continue;
+        }
+      }
+    }
+
+    // Bare file://... reference in plain text -> clickable button or read-only file tag
+    if ((ch === "f" || ch === "F") && isWordBoundaryBefore(text, i)) {
+      const bareFile = BARE_FILE_URL_RE.exec(text.slice(i));
+      if (bareFile) {
+        const rawCandidate = bareFile[0].replace(/[:.)]+$/, "");
+        const fileTarget = parseFileLinkParts(rawCandidate);
+        if (fileTarget) {
+          flush();
+          parent.appendChild(createFileRefElement(fileTarget, options, plainOptions, depth));
+          i += rawCandidate.length;
+          continue;
+        }
+      }
+    }
+
+    // Image ![alt](url) -> safe non-fetching placeholder
+    if (ch === "!" && text[i + 1] === "[") {
+      const parsed = parseLinkToken(text, i + 1);
+      if (parsed) {
+        flush();
+        const span = document.createElement("span");
+        span.className = "md-image-placeholder";
+        span.textContent = parsed.label ? `[图片：${parsed.label}]` : "[图片]";
+        parent.appendChild(span);
+        i = parsed.end;
+        continue;
+      }
+    }
+
+    // Link [label](url)
+    if (ch === "[") {
+      const parsed = parseLinkToken(text, i);
+      if (parsed) {
+        flush();
+        const docTarget = parseRelativeDocLink(parsed.url);
+        if (docTarget) {
+          if (hasDocAction) {
+            const btn = document.createElement("button");
+            btn.type = "button";
+            btn.className = "md-doc-link";
+            btn.dataset.docLink = docTarget;
+            btn.title = `打开文档 ${docTarget}`;
+            appendInline(btn, parsed.label || docTarget, plainOptions, depth + 1);
+            if (options.onDocLink) {
+              const onDocLink = options.onDocLink;
+              btn.addEventListener("click", () => onDocLink(docTarget));
+            }
+            parent.appendChild(btn);
+          } else {
+            const span = document.createElement("span");
+            span.className = "md-file-ref";
+            span.title = docTarget;
+            appendInline(span, parsed.label || docTarget, plainOptions, depth + 1);
+            parent.appendChild(span);
+          }
+        } else {
+          const fileTarget = parseFileLinkParts(parsed.url);
+          if (fileTarget) {
+            parent.appendChild(
+              createFileRefElement(fileTarget, options, plainOptions, depth, parsed.label),
+            );
+          } else {
+            const safeUrl = sanitizeExternalUrl(parsed.url);
+            if (safeUrl) {
+              const a = document.createElement("a");
+              a.className = "md-link";
+              a.href = safeUrl;
+              a.target = "_blank";
+              a.rel = "noopener noreferrer";
+              appendInline(a, parsed.label || safeUrl, plainOptions, depth + 1);
+              parent.appendChild(a);
+            } else {
+              const blocked = document.createElement("span");
+              blocked.className = "md-blocked-link";
+              blocked.title = "已拦截不安全链接";
+              appendInline(blocked, parsed.label || parsed.url, plainOptions, depth + 1);
+              parent.appendChild(blocked);
+            }
+          }
+        }
+        i = parsed.end;
+        continue;
+      }
+    }
+
+    // Strikethrough ~~...~~
+    if (ch === "~" && text[i + 1] === "~") {
+      const closeIdx = text.indexOf("~~", i + 2);
+      if (closeIdx > i + 2) {
+        flush();
+        const del = document.createElement("del");
+        appendInline(del, text.slice(i + 2, closeIdx), options, depth + 1);
+        parent.appendChild(del);
+        i = closeIdx + 2;
+        continue;
+      }
+    }
+
+    // Bold + Italic ***...***
+    if (ch === "*" && text.startsWith("***", i) && text[i + 3] && !/\s/.test(text[i + 3])) {
+      const closeIdx = findClosingDelimiter(text, "***", i + 3);
+      if (closeIdx !== -1) {
+        flush();
+        const strong = document.createElement("strong");
+        const em = document.createElement("em");
+        appendInline(em, text.slice(i + 3, closeIdx), options, depth + 1);
+        strong.appendChild(em);
+        parent.appendChild(strong);
+        i = closeIdx + 3;
+        continue;
+      }
+    }
+
+    // Bold **...** or word-bounded __...__
+    if ((ch === "*" && text[i + 1] === "*") || (ch === "_" && text[i + 1] === "_" && isWordBoundaryBefore(text, i))) {
+      const delim = ch + ch;
+      if (text[i + 2] && !/\s/.test(text[i + 2])) {
+        const closeIdx = findClosingDelimiter(text, delim, i + 2, ch === "_");
+        if (closeIdx !== -1) {
+          flush();
+          const strong = document.createElement("strong");
+          appendInline(strong, text.slice(i + 2, closeIdx), options, depth + 1);
+          parent.appendChild(strong);
+          i = closeIdx + 2;
+          continue;
+        }
+      }
+    }
+
+    // Italic *...* or word-bounded _..._
+    if ((ch === "*" && text[i + 1] !== "*") || (ch === "_" && text[i + 1] !== "_" && isWordBoundaryBefore(text, i))) {
+      if (text[i + 1] && !/\s/.test(text[i + 1])) {
+        const closeIdx = findClosingDelimiter(text, ch, i + 1, ch === "_");
+        if (closeIdx !== -1) {
+          flush();
+          const em = document.createElement("em");
+          appendInline(em, text.slice(i + 1, closeIdx), options, depth + 1);
+          parent.appendChild(em);
+          i = closeIdx + 1;
+          continue;
+        }
+      }
+    }
+
+    buf += ch;
+    i += 1;
+  }
+
+  flush();
+}
+
+function isWordBoundaryBefore(text: string, idx: number): boolean {
+  if (idx <= 0) return true;
+  return /[\s([{「『（《，。、：；]/.test(text[idx - 1]);
+}
+
+function isWordBoundaryAfter(text: string, idx: number): boolean {
+  if (idx >= text.length) return true;
+  return /[\s)\]}」』）》,.;:!?，。、：；]/.test(text[idx]);
+}
+
+function findClosingDelimiter(text: string, delim: string, from: number, wordBound = false): number {
+  let pos = from;
+  while (pos < text.length) {
+    const idx = text.indexOf(delim, pos);
+    if (idx === -1) return -1;
+    if (idx > from && !/\s/.test(text[idx - 1]) && text[idx - 1] !== "\\") {
+      if (!wordBound || isWordBoundaryAfter(text, idx + delim.length)) {
+        return idx;
+      }
+    }
+    pos = idx + 1;
+  }
+  return -1;
+}
+
+function parseLinkToken(text: string, start: number): { label: string; url: string; end: number } | null {
+  if (text[start] !== "[") return null;
+  let bracketDepth = 0;
+  let i = start;
+  let labelEnd = -1;
+  while (i < text.length) {
+    const ch = text[i];
+    if (ch === "\\") {
+      i += 2;
+      continue;
+    }
+    if (ch === "[") bracketDepth += 1;
+    else if (ch === "]") {
+      bracketDepth -= 1;
+      if (bracketDepth === 0) {
+        labelEnd = i;
+        break;
+      }
+    }
+    i += 1;
+  }
+  if (labelEnd === -1 || text[labelEnd + 1] !== "(") return null;
+
+  let parenDepth = 0;
+  let j = labelEnd + 1;
+  let urlEnd = -1;
+  while (j < text.length) {
+    const ch = text[j];
+    if (ch === "\\") {
+      j += 2;
+      continue;
+    }
+    if (ch === "(") parenDepth += 1;
+    else if (ch === ")") {
+      parenDepth -= 1;
+      if (parenDepth === 0) {
+        urlEnd = j;
+        break;
+      }
+    }
+    j += 1;
+  }
+  if (urlEnd === -1) return null;
+
+  const label = text.slice(start + 1, labelEnd);
+  let rawDest = text.slice(labelEnd + 2, urlEnd).trim();
+  if (rawDest.startsWith("<")) {
+    const closeAngle = rawDest.indexOf(">");
+    if (closeAngle > 1) rawDest = rawDest.slice(1, closeAngle).trim();
+  } else {
+    const titleMatch = /^(.*?)\s+(?:"[^"]*"|'[^']*')\s*$/.exec(rawDest);
+    if (titleMatch) rawDest = titleMatch[1].trim();
+  }
+  return { label, url: rawDest, end: urlEnd + 1 };
+}

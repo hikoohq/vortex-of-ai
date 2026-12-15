@@ -1,0 +1,1522 @@
+import { memo, useCallback, useId, useMemo, useRef, useState, type ReactNode } from "react";
+import type { AdapterCapabilitySummary, HarnessAccountSummary, QuotaScopeKind, UnifiedQuotaSnapshot } from "@hikoo-core/ai-law-contracts";
+import { tr } from "../../i18n.js";
+import { AccountAuthDialog, harnessAccountStateMeta } from "../account-auth-dialog.js";
+import { ActionMenu, type ActionMenuItem } from "../action-menu.js";
+import { AiContextIndicator } from "../ai-context-indicator.js";
+import { AvatarBadge } from "../avatar-badge.js";
+import { useUiLocale } from "../bridge.js";
+import { CardSaveBar } from "../card-save-bar.js";
+import {
+  ConfigSectionCard,
+  ConfigSubTabPanel,
+  ConfigSubTabs,
+  CreateGuideBanner,
+  LockedPreviewGrid,
+  SaveBoundaryPill,
+  type LockedPreviewItem,
+} from "../config-card.js";
+import { Button, Notice, StatusBadge } from "../controls.js";
+import { MarketCategoryList, UserTagEditor } from "../dual-tag-fields.js";
+import type { HarnessAdapterSummary, HarnessEntry } from "../harness-manager.js";
+import { Field, Select, type SelectOptionItem } from "../inputs.js";
+import {
+  ContextWindowOverrideField,
+  ModelOverrideField,
+  ReasoningEffortField,
+  useModelAndEffortData,
+} from "../model-effort-fields.js";
+import {
+  buildGroupedGatewayOptions,
+  isGatewayCompatibleWithProtocols,
+  resolveContextWindowFieldState,
+  resolvePreferredGatewayDefaultModel,
+} from "../model-effort-model.js";
+import { DetailBar } from "../layout.js";
+import { PaperSegmented, type PaperSegmentedOption } from "../sliding-indicator.js";
+import { hasVisibleQuota } from "../quota-display.js";
+import { QuotaInlineBadge, QuotaMetricGrid } from "../quota-components/index.js";
+import {
+  accountQuotaToDisplaySnapshot,
+  buildAccountPoolView,
+  quotaToDisplaySnapshot,
+  useAccountPoolExpiryClock,
+} from "./account-pool-view.js";
+import {
+  desktopPureRouteBoundaryHint,
+  desktopRouteBoundaryHint,
+  supportsDesktopDirectory,
+  supportsDesktopLaunch,
+  supportsTuiLaunch,
+  unifiedLaunchUnsupportedHint,
+} from "../tui-support.js";
+import { IdentityCoreSpecsBar } from "./IdentityCoreSpecsBar.js";
+import { SharedAvatarField } from "./IdentityWorkbenchDrawers.js";
+import { IdentityToolPicker } from "./IdentityToolPicker.js";
+import { PermissionModeField } from "./PermissionModeField.js";
+import { identityToolKey, resolveToolSource } from "./tool-picker-model.js";
+import {
+  describeIdentityIssue,
+  describeIdentityOverrides,
+  evaluateIdentitySupplyDiagnostics,
+  formatMarketSourceLabel,
+  getIdentitySupplyMode,
+  identityIssueTone,
+  identityRefKey,
+  identityToolKindLabel,
+  isIdentityEntranceDirty,
+  readIdentityMarketCategories,
+  readIdentityUserTags,
+  resolveDerivedCoreSpecs,
+  resolveInheritedContextWindow,
+  type IdentityDraft,
+  type IdentityEditSection,
+  type IdentityGatewaySummary,
+  type IdentityLaunchRequest,
+  type IdentityNoticeMessage,
+  type IdentitySupplyMode,
+  type IdentityToolSelection,
+  type IdentityToolSummary,
+  type IdentityWorkbenchItem,
+  type OfficialAccountMode,
+} from "./model.js";
+
+type DerivedSubTab = "basic" | "toolsPrompt" | "launch" | "issues";
+
+export interface IdentityDerivedDetailProps {
+  creating: boolean;
+  selected: IdentityWorkbenchItem | null;
+  draft: IdentityDraft;
+  basicDirty: boolean;
+  toolsPromptDirty: boolean;
+  draftChangeToken: number;
+  savingSection: null | "create" | IdentityEditSection;
+  busyKey: string | null;
+  checkingAccountId: string | null;
+  notice: IdentityNoticeMessage | null;
+  harnesses: readonly HarnessEntry[];
+  adaptersByTarget: ReadonlyMap<string, HarnessAdapterSummary>;
+  adapterCapabilities?: Readonly<Record<string, AdapterCapabilitySummary>>;
+  tools: readonly IdentityToolSummary[];
+  gateways: readonly IdentityGatewaySummary[];
+  gatewaysById: ReadonlyMap<string, IdentityGatewaySummary>;
+  accounts: readonly HarnessAccountSummary[];
+  accountsById: ReadonlyMap<string, HarnessAccountSummary>;
+  harnessQuotasById: ReadonlyMap<string, UnifiedQuotaSnapshot>;
+  gatewayQuotasById?: ReadonlyMap<string, UnifiedQuotaSnapshot>;
+  allTags: readonly string[];
+  isMobile: boolean;
+  renderIdentityActions?: (item: IdentityWorkbenchItem) => ReactNode;
+  getIdentityMoreActions?: (item: IdentityWorkbenchItem) => readonly ActionMenuItem[];
+  onOpenPublish?: (item: IdentityWorkbenchItem) => void;
+  onBack: () => void;
+  onCancelCreate: () => void;
+  onDraftChange: (updater: (prev: IdentityDraft) => IdentityDraft) => void;
+  onResetSection: (section: IdentityEditSection) => void;
+  onSaveSection: (section: IdentityEditSection) => void;
+  onCreateSave: () => void;
+  onSaveUserTags: (target: IdentityWorkbenchItem, nextTags: string[]) => Promise<void>;
+  onJumpBase: (harnessId: string, subTab?: "install" | "accounts") => void;
+  onRefreshAccountStatus: (accountId: string, harnessId?: string) => void;
+  onRefreshQuotaScope?: (scope: QuotaScopeKind, scopeId: string) => void | Promise<unknown>;
+  onRefreshAccountPool?: (targetId: string) => void | Promise<unknown>;
+  onOpenGateKeygen?: (gatewayId?: string) => void;
+  onReloadAccounts: () => void;
+  onCopy: () => void;
+  onRemove: () => void;
+  onLaunch: (request: IdentityLaunchRequest) => void;
+  onOpenDesktop: () => void;
+  onOpenBrowser: () => void;
+  onOpenShellDebug: () => void;
+}
+
+export const IdentityDerivedDetail = memo(function IdentityDerivedDetail({
+  creating,
+  selected,
+  draft,
+  basicDirty,
+  toolsPromptDirty,
+  draftChangeToken,
+  savingSection,
+  busyKey,
+  checkingAccountId,
+  notice,
+  harnesses,
+  adaptersByTarget,
+  adapterCapabilities,
+  tools,
+  gateways,
+  gatewaysById,
+  accounts,
+  accountsById,
+  harnessQuotasById,
+  gatewayQuotasById,
+  allTags,
+  isMobile,
+  renderIdentityActions,
+  getIdentityMoreActions,
+  onOpenPublish,
+  onBack,
+  onCancelCreate,
+  onDraftChange,
+  onResetSection,
+  onSaveSection,
+  onCreateSave,
+  onSaveUserTags,
+  onJumpBase,
+  onRefreshAccountStatus,
+  onRefreshQuotaScope,
+  onRefreshAccountPool,
+  onOpenGateKeygen,
+  onReloadAccounts,
+  onCopy,
+  onRemove,
+  onLaunch,
+  onOpenDesktop,
+  onOpenBrowser,
+  onOpenShellDebug,
+}: IdentityDerivedDetailProps) {
+  const locale = useUiLocale();
+  const idPrefix = useId();
+  const [subTab, setSubTab] = useState<DerivedSubTab>("basic");
+  const [avatarUploading, setAvatarUploading] = useState(false);
+  const [addAccountOpen, setAddAccountOpen] = useState(false);
+  const [gatewayFocusPulse, setGatewayFocusPulse] = useState(false);
+  const supplyBoxRef = useRef<HTMLDivElement | null>(null);
+
+  const matchedHarness = harnesses.find((h) => h.id === draft.harness);
+  const matchedAdapter = matchedHarness ? adaptersByTarget.get(matchedHarness.targetId) : undefined;
+  const catalogCap = matchedHarness ? adapterCapabilities?.[matchedHarness.targetId] : undefined;
+  const adapterCap = matchedAdapter?.capabilities;
+  const matchedCapability = catalogCap ?? adapterCap;
+  const permissionCapability =
+    catalogCap !== undefined || adapterCap !== undefined
+      ? { permissionModes: catalogCap?.permissionModes ?? adapterCap?.permissionModes }
+      : undefined;
+  const selectedGateway = draft.gateway.trim() ? gatewaysById.get(draft.gateway.trim()) : undefined;
+  const poolNowMs = useAccountPoolExpiryClock(accounts);
+  const accountPoolView = useMemo(
+    () => (matchedHarness ? buildAccountPoolView(matchedHarness.targetId, accounts, poolNowMs) : null),
+    [accounts, matchedHarness, poolNowMs],
+  );
+  const modelEffort = useModelAndEffortData({
+    supplyMode: draft.supplyMode,
+    harnessId: draft.harness,
+    accountId: draft.supplyMode === "account" && draft.accountPool ? (accountPoolView?.activeAccount?.id ?? "") : draft.accountId,
+    gateway: selectedGateway,
+    capabilities: matchedCapability,
+  });
+  const supportsAccounts = Boolean(matchedAdapter?.capabilities?.identityLogin ?? matchedCapability?.identityLogin);
+  const effectiveLaunchCapabilities =
+    catalogCap || adapterCap ? { ...adapterCap, ...catalogCap } : undefined;
+  const supportsTui = supportsTuiLaunch(effectiveLaunchCapabilities);
+  const supportsDesktop = supportsDesktopLaunch(effectiveLaunchCapabilities);
+  const supportsDesktopDir = supportsDesktopDirectory(effectiveLaunchCapabilities);
+  const issues = selected?.issues ?? [];
+  const hasErrorIssue = issues.some((issue) => issue.severity === "error");
+  const savedMode = selected ? getIdentitySupplyMode(selected) : "native";
+  const entranceDirty = !creating && selected ? isIdentityEntranceDirty(draft, selected) : false;
+  const gatewayDefaultModel =
+    draft.supplyMode === "gateway"
+      ? resolvePreferredGatewayDefaultModel(selectedGateway, matchedCapability?.supportedModelProtocols)
+      : undefined;
+  const effectiveModel =
+    draft.model.trim() ||
+    gatewayDefaultModel ||
+    (draft.supplyMode !== "gateway" && modelEffort.candidates.length === 1
+      ? modelEffort.candidates[0]?.id.trim()
+      : undefined) ||
+    undefined;
+  const inheritedContext = useMemo(
+    () =>
+      resolveInheritedContextWindow({
+        effectiveModel,
+        supplyMode: draft.supplyMode,
+        gateway: selectedGateway,
+        supportedProtocols: matchedCapability?.supportedModelProtocols,
+        candidates: modelEffort.candidates,
+        discovered: modelEffort.discovered,
+      }),
+    [
+      draft.supplyMode,
+      effectiveModel,
+      matchedCapability?.supportedModelProtocols,
+      modelEffort.candidates,
+      modelEffort.discovered,
+      selectedGateway,
+    ],
+  );
+  const contextWindowState = useMemo(
+    () =>
+      resolveContextWindowFieldState({
+        value: draft.contextWindowTokens,
+        capabilities: matchedCapability,
+        inheritedTokens: inheritedContext?.tokens,
+      }),
+    [draft.contextWindowTokens, inheritedContext?.tokens, matchedCapability],
+  );
+  const supplyIncomplete =
+    (draft.supplyMode === "account" && !draft.accountPool && !draft.accountId.trim()) ||
+    (draft.supplyMode === "gateway" && !draft.gateway.trim());
+  const canCreate = Boolean(
+    draft.id.trim() && draft.harness.trim() && !avatarUploading && !supplyIncomplete && !contextWindowState.invalid,
+  );
+
+  const supplyDiag = useMemo(
+    () => evaluateIdentitySupplyDiagnostics(draft, harnesses, adaptersByTarget, gatewaysById, accountsById, accounts),
+    [accounts, accountsById, adaptersByTarget, draft, gatewaysById, harnesses],
+  );
+
+  const overrides = useMemo(
+    () => (selected && !creating ? describeIdentityOverrides(selected, accountsById, gatewaysById) : []),
+    [accountsById, creating, gatewaysById, selected],
+  );
+  const secondaryOverrides = useMemo(
+    () => overrides.filter((chip) => chip.key === "permission" || chip.key === "tools" || chip.key === "prompt"),
+    [overrides],
+  );
+
+  const targetAccounts = useMemo(
+    () => (accountPoolView ? accountPoolView.orderedAccounts : matchedHarness ? accounts.filter((acc) => acc.targetId === matchedHarness.targetId) : []),
+    [accountPoolView, accounts, matchedHarness],
+  );
+  const selectedAccount = !draft.accountPool && draft.accountId.trim() ? accountsById.get(draft.accountId.trim()) : undefined;
+  const isAccountPoolMode = draft.supplyMode === "account" && draft.accountPool;
+  const baseQuota = draft.harness ? (harnessQuotasById.get(draft.harness) ?? matchedHarness?.quota ?? null) : null;
+  const effectiveQuotaScope: { scope: QuotaScopeKind; id: string } | null =
+    draft.supplyMode === "gateway"
+      ? draft.gateway.trim()
+        ? { scope: "gateway", id: draft.gateway.trim() }
+        : null
+      : draft.supplyMode === "account"
+        ? isAccountPoolMode
+          ? accountPoolView?.activeAccount
+            ? { scope: "account", id: accountPoolView.activeAccount.id }
+            : null
+          : draft.accountId.trim()
+            ? { scope: "account", id: draft.accountId.trim() }
+            : null
+        : draft.harness
+          ? { scope: "harness", id: draft.harness }
+          : null;
+  const effectiveQuota: UnifiedQuotaSnapshot | null =
+    effectiveQuotaScope?.scope === "gateway"
+      ? (gatewayQuotasById?.get(effectiveQuotaScope.id) ?? null)
+      : effectiveQuotaScope?.scope === "account"
+        ? ((isAccountPoolMode ? accountPoolView?.activeAccount?.quota : selectedAccount?.quota) ?? null)
+        : effectiveQuotaScope?.scope === "harness"
+          ? baseQuota
+          : null;
+  const canQueryEffectiveQuota = Boolean(
+    effectiveQuotaScope &&
+      onRefreshQuotaScope &&
+      effectiveQuota?.state !== "unsupported" &&
+      (effectiveQuotaScope.scope === "gateway" || matchedAdapter?.supportsOfflineQuota === true),
+  );
+
+  const focusGatewaySelector = useCallback(() => {
+    setSubTab("basic");
+    if (draft.supplyMode !== "gateway") {
+      onDraftChange((prev) => ({ ...prev, supplyMode: "gateway" }));
+    }
+    const reducedMotion =
+      typeof window !== "undefined" &&
+      (document.documentElement.getAttribute("data-sp-reduced-motion") === "true" ||
+        Boolean(window.matchMedia?.("(prefers-reduced-motion: reduce)").matches));
+    setGatewayFocusPulse(true);
+    window.setTimeout(() => {
+      supplyBoxRef.current?.scrollIntoView({ behavior: reducedMotion ? "auto" : "smooth", block: "center" });
+      const el = document.getElementById(`${idPrefix}-gateway`);
+      if (el instanceof HTMLElement) el.focus();
+    }, 60);
+    window.setTimeout(() => setGatewayFocusPulse(false), 1400);
+  }, [draft.supplyMode, idPrefix, onDraftChange]);
+
+  const harnessOptions = useMemo<SelectOptionItem[]>(() => {
+    void locale;
+    const opts = harnesses.map((h) => ({ value: h.id, label: `${h.name} (${h.id})` }));
+    if (draft.harness && !opts.some((opt) => opt.value === draft.harness)) {
+      opts.push({
+        value: draft.harness,
+        label: tr("shared.identity.missingHarnessOpt", "{id}（未登记）", { id: draft.harness }),
+      });
+    }
+    return opts;
+  }, [draft.harness, harnesses, locale]);
+
+  const accountOptions = useMemo<SelectOptionItem[]>(() => {
+    void locale;
+    const opts = targetAccounts.map((acc) => {
+      const stateMeta = harnessAccountStateMeta(acc.lastAuthState, Boolean(acc.pendingFlow));
+      return {
+        value: acc.id,
+        label: `${acc.label} · ${acc.accountLabel || stateMeta.label}`,
+      };
+    });
+    const currentId = draft.accountId.trim();
+    if (currentId && !opts.some((o) => o.value === currentId)) {
+      opts.push({
+        value: currentId,
+        label: tr("shared.identity.missingAccountOpt", "{id}（已删除）", { id: currentId }),
+      });
+    }
+    return opts;
+  }, [draft.accountId, locale, targetAccounts]);
+
+  const gatewayOptions = useMemo<SelectOptionItem[]>(() => {
+    void locale;
+    const supported = matchedCapability?.supportedModelProtocols;
+    const compatible = supported
+      ? gateways.filter((gw) => isGatewayCompatibleWithProtocols(gw, supported))
+      : gateways;
+    return buildGroupedGatewayOptions(compatible, {
+      supportedProtocols: supported,
+      currentGatewayId: draft.gateway,
+    });
+  }, [draft.gateway, gateways, locale, matchedCapability?.supportedModelProtocols]);
+
+  const accountModeOptions = useMemo<readonly PaperSegmentedOption<OfficialAccountMode>[]>(() => {
+    void locale;
+    return [
+      { value: "pool", label: tr("shared.identity.accountModePool", "跟随引擎账号顺序池") },
+      { value: "fixed", label: tr("shared.identity.accountModeFixed", "指定固定官方账号") },
+    ];
+  }, [locale]);
+
+  const supplyOptions = useMemo<readonly PaperSegmentedOption<IdentitySupplyMode>[]>(() => {
+    void locale;
+    return [
+      { value: "native", label: tr("shared.identity.supplyNative", "继承基类登录") },
+      {
+        value: "account",
+        label: tr("shared.identity.supplyAccount", "独立官方账号"),
+        disabled: Boolean(matchedHarness && !supportsAccounts),
+      },
+      { value: "gateway", label: tr("shared.identity.supplyGateway", "万径通模型组") },
+    ];
+  }, [locale, matchedHarness, supportsAccounts]);
+
+  const toolsByKey = useMemo(() => {
+    const map = new Map<string, IdentityToolSummary>();
+    for (const tool of tools) map.set(identityToolKey(tool), tool);
+    return map;
+  }, [tools]);
+
+  const lockedPreviewItems = useMemo<readonly LockedPreviewItem[]>(() => {
+    void locale;
+    return [
+      {
+        id: "launch",
+        title: tr("shared.identity.createLockLaunchTitle", "CLI 启动与独立浏览器"),
+        description: tr("shared.identity.createLockLaunchDesc", "创建保存后即可一键启动 CLI 工作台或打开隔离浏览器。"),
+      },
+    ];
+  }, [locale]);
+
+  const toggleTool = (kind: IdentityToolSelection["kind"], id: string) => {
+    onDraftChange((prev) => {
+      const exists = prev.tools.some((t) => t.kind === kind && t.id === id);
+      return {
+        ...prev,
+        tools: exists ? prev.tools.filter((t) => !(t.kind === kind && t.id === id)) : [...prev.tools, { kind, id }],
+      };
+    });
+  };
+
+  const handleHarnessChange = (nextHarnessId: string) => {
+    const nextHarness = harnesses.find((h) => h.id === nextHarnessId);
+    const nextCatalogCap = nextHarness ? adapterCapabilities?.[nextHarness.targetId] : undefined;
+    const nextAdapterCap = nextHarness ? adaptersByTarget.get(nextHarness.targetId)?.capabilities : undefined;
+    const nextSupportsAcc = Boolean(nextAdapterCap?.identityLogin ?? nextCatalogCap?.identityLogin);
+    const nextSupportsContextOverride = (nextCatalogCap ?? nextAdapterCap)?.contextWindowOverride === true;
+    onDraftChange((prev) => {
+      const prevAcc = prev.accountId.trim() ? accountsById.get(prev.accountId.trim()) : undefined;
+      const incompatibleAccount =
+        (prev.accountPool && !nextSupportsAcc) ||
+        (Boolean(prev.accountId.trim()) &&
+          (!nextSupportsAcc || !nextHarness || (prevAcc ? prevAcc.targetId !== nextHarness.targetId : true)));
+      return {
+        ...prev,
+        harness: nextHarnessId,
+        ...(!nextSupportsContextOverride && prev.contextWindowTokens ? { contextWindowTokens: "" } : {}),
+        ...(incompatibleAccount
+          ? {
+              accountPool: false,
+              accountId: "",
+              supplyMode: prev.supplyMode === "account" ? "native" : prev.supplyMode,
+            }
+          : {}),
+      };
+    });
+  };
+
+  const displayName = creating
+    ? draft.name.trim() || tr("shared.identity.newDerivedTitle", "新建派生身份")
+    : selected?.name ?? draft.id;
+  const harnessTitle = matchedHarness ? matchedHarness.name : draft.harness || tr("shared.identity.pendingBase", "待选基类");
+  const coreSpecs = useMemo(() => {
+    void locale;
+    return resolveDerivedCoreSpecs({
+      draft,
+      engineName: matchedAdapter?.displayName ?? harnessTitle,
+      gateway: selectedGateway,
+      account: selectedAccount,
+      poolActiveAccount: isAccountPoolMode ? accountPoolView?.activeAccount : null,
+      poolExhausted: isAccountPoolMode
+        ? accountPoolView?.statusKind === "exhausted" || accountPoolView?.statusKind === "rate-limited"
+        : false,
+      poolUnavailable: isAccountPoolMode
+        ? accountPoolView?.statusKind === "auth-required" || accountPoolView?.statusKind === "all-disabled"
+        : false,
+      candidates: modelEffort.candidates,
+      discovered: modelEffort.discovered,
+      capabilities: matchedCapability,
+    });
+  }, [
+    accountPoolView,
+    draft,
+    harnessTitle,
+    isAccountPoolMode,
+    locale,
+    matchedAdapter?.displayName,
+    matchedCapability,
+    modelEffort.candidates,
+    modelEffort.discovered,
+    selectedAccount,
+    selectedGateway,
+  ]);
+  const effectiveQuotaVisible = hasVisibleQuota(effectiveQuota);
+  const quotaOverviewNode = useMemo(() => {
+    void locale;
+    if (isAccountPoolMode && matchedHarness) {
+      const poolActive = accountPoolView?.activeAccount ?? null;
+      const poolRefreshing = busyKey === `quota:pool:${matchedHarness.targetId}`;
+      const canRefreshPool = Boolean(onRefreshAccountPool && accountPoolView && accountPoolView.orderedAccounts.length > 0);
+      if (poolActive) {
+        const displaySnap = accountQuotaToDisplaySnapshot(poolActive, poolActive.poolTier, poolNowMs);
+        const snapVisible = hasVisibleQuota(poolActive.quota, poolNowMs);
+        return (
+          <QuotaMetricGrid
+            variant="overview"
+            title={tr("shared.identity.accountPoolQuotaTitle", "顺序池当前 · #{rank} {name}", {
+              rank: poolActive.rank || 1,
+              name: poolActive.label,
+            })}
+            snapshot={snapVisible ? displaySnap : null}
+            unsupportedReason={snapVisible ? undefined : "not-queried"}
+            showSourceBadge
+            sourceKind="pool"
+            canRefresh={canRefreshPool}
+            refreshing={poolRefreshing}
+            onRefresh={canRefreshPool ? () => onRefreshAccountPool!(matchedHarness.targetId) : undefined}
+            onSwitchGateway={gateways.length > 0 ? focusGatewaySelector : undefined}
+          />
+        );
+      }
+      if (accountPoolView && accountPoolView.statusKind === "auth-required") {
+        const hasAuthError = accountPoolView.decision.candidates.some((c) => c.enabled && c.reason === "auth");
+        return (
+          <QuotaMetricGrid
+            variant="overview"
+            title={tr("shared.identity.accountPoolAuthRequiredTitle", "账号顺序池需先登录")}
+            snapshot={{
+              state: "unknown",
+              ...(hasAuthError ? { errorKind: "auth" as const } : {}),
+              statusLabel: tr("shared.identity.accountPoolUnavailableBadge", "顺序池暂无可用账号"),
+              message: tr(
+                "shared.identity.accountPoolAuthRequiredHint",
+                "当前已启用的账号均未登录或凭据异常，请先前往基类「账号池与额度」完成登录。",
+              ),
+            }}
+            showSourceBadge
+            sourceKind="pool"
+            canRefresh={false}
+            onRepairAuth={() => onJumpBase(matchedHarness.id, "accounts")}
+            onSwitchGateway={gateways.length > 0 ? focusGatewaySelector : undefined}
+          />
+        );
+      }
+      if (accountPoolView && accountPoolView.statusKind === "all-disabled") {
+        return (
+          <QuotaMetricGrid
+            variant="overview"
+            title={tr("shared.identity.accountPoolQuotaEmptyTitle", "账号顺序池额度")}
+            snapshot={{
+              state: "unknown",
+              statusLabel: tr("shared.quota.inline.poolNoneEnabled", "未启用成员"),
+              message: tr(
+                "shared.identity.accountPoolAllDisabledHint",
+                "当前顺序池中所有账号均已停用，请启用至少一个账号以恢复调度。",
+              ),
+            }}
+            showSourceBadge
+            sourceKind="pool"
+            canRefresh={false}
+            onSwitchGateway={gateways.length > 0 ? focusGatewaySelector : undefined}
+          />
+        );
+      }
+      if (accountPoolView && accountPoolView.statusKind === "rate-limited") {
+        return (
+          <QuotaMetricGrid
+            variant="overview"
+            title={tr("shared.identity.accountPoolQuotaEmptyTitle", "账号顺序池额度")}
+            snapshot={{
+              state: "rate_limited",
+              resetsAt: accountPoolView.decision.earliestResetAt,
+              message: tr(
+                "shared.identity.accountPoolRateLimitedHint",
+                "当前顺序池所有已启用账号均处于限流冷却中，冷却结束后将自动恢复调度。",
+              ),
+            }}
+            showSourceBadge
+            sourceKind="pool"
+            canRefresh={canRefreshPool}
+            refreshing={poolRefreshing}
+            onRefresh={canRefreshPool ? () => onRefreshAccountPool!(matchedHarness.targetId) : undefined}
+            onSwitchGateway={gateways.length > 0 ? focusGatewaySelector : undefined}
+          />
+        );
+      }
+      if (accountPoolView && accountPoolView.statusKind === "exhausted") {
+        return (
+          <QuotaMetricGrid
+            variant="overview"
+            title={tr("shared.identity.accountPoolQuotaEmptyTitle", "账号顺序池额度")}
+            snapshot={{
+              state: "exhausted",
+              resetsAt: accountPoolView.decision.earliestResetAt,
+              message: tr(
+                "shared.identity.accountPoolExhaustedHint",
+                "当前顺序池所有已启用账号均已耗尽或冷却中，待相关窗口重置后将自动恢复调度。",
+              ),
+            }}
+            showSourceBadge
+            sourceKind="pool"
+            canRefresh={canRefreshPool}
+            refreshing={poolRefreshing}
+            onRefresh={canRefreshPool ? () => onRefreshAccountPool!(matchedHarness.targetId) : undefined}
+            onSwitchGateway={gateways.length > 0 ? focusGatewaySelector : undefined}
+          />
+        );
+      }
+      return (
+        <QuotaMetricGrid
+          variant="overview"
+          title={tr("shared.identity.accountPoolQuotaEmptyTitle", "账号顺序池额度")}
+          snapshot={null}
+          unsupportedReason="not-queried"
+          showSourceBadge
+          sourceKind="pool"
+          canRefresh={false}
+          onSwitchGateway={gateways.length > 0 ? focusGatewaySelector : undefined}
+        />
+      );
+    }
+
+    if (!effectiveQuotaScope || (!effectiveQuotaVisible && !canQueryEffectiveQuota)) return null;
+    const refreshing = busyKey === `quota:${effectiveQuotaScope.scope}:${effectiveQuotaScope.id}`;
+    const displaySnap =
+      effectiveQuotaScope.scope === "account" && selectedAccount
+        ? accountQuotaToDisplaySnapshot(selectedAccount, undefined, poolNowMs)
+        : quotaToDisplaySnapshot(effectiveQuota, poolNowMs);
+    return (
+      <QuotaMetricGrid
+        variant="overview"
+        title={tr("shared.quota.slotTitle", "剩余额度")}
+        snapshot={effectiveQuotaVisible ? displaySnap : null}
+        unsupportedReason={effectiveQuotaVisible ? undefined : "not-queried"}
+        showSourceBadge
+        sourceKind={effectiveQuotaScope.scope}
+        canRefresh={Boolean(onRefreshQuotaScope && canQueryEffectiveQuota)}
+        refreshing={refreshing}
+        onRefresh={
+          onRefreshQuotaScope
+            ? () => onRefreshQuotaScope(effectiveQuotaScope.scope, effectiveQuotaScope.id)
+            : undefined
+        }
+        onSwitchGateway={gateways.length > 0 ? focusGatewaySelector : undefined}
+      />
+    );
+  }, [
+    accountPoolView,
+    busyKey,
+    canQueryEffectiveQuota,
+    effectiveQuota,
+    effectiveQuotaScope,
+    effectiveQuotaVisible,
+    focusGatewaySelector,
+    gateways.length,
+    isAccountPoolMode,
+    locale,
+    matchedHarness,
+    onJumpBase,
+    onRefreshAccountPool,
+    onRefreshQuotaScope,
+    poolNowMs,
+    selectedAccount,
+  ]);
+  const identityId = selected?.ref.identity ?? draft.id;
+  const effectiveSubTab: DerivedSubTab = subTab === "issues" && issues.length === 0 ? "basic" : subTab;
+  const effectiveTargetId = matchedHarness?.targetId ?? selected?.targetId;
+  const desktopAllowedForRoute = supportsDesktop && savedMode === "native";
+  const directDesktopOnly = !supportsTui && supportsDesktop && !supportsDesktopDir;
+  const canLaunchAny = !effectiveTargetId ? false : supportsTui || desktopAllowedForRoute;
+  const desktopBoundaryReason =
+    supportsDesktop && savedMode !== "native" ? desktopRouteBoundaryHint(savedMode) : undefined;
+  const launchBlockHint =
+    !effectiveTargetId
+      ? undefined
+      : !supportsTui && supportsDesktop && savedMode !== "native"
+        ? desktopPureRouteBoundaryHint(savedMode)
+        : !supportsTui && !supportsDesktop
+          ? unifiedLaunchUnsupportedHint()
+          : undefined;
+  const entranceDirtyHint = tr(
+    "shared.identity.entranceDirtyHint",
+    "基类、供给方式或执行权限存在未保存改动，请先保存后再启动。",
+  );
+  const launchDisabledTitle = launchBlockHint ?? (entranceDirty ? entranceDirtyHint : undefined);
+
+  const basicCard = (
+    <ConfigSectionCard
+      title={tr("shared.identity.secBasicTitle", "身份与覆写配置")}
+      subtitle={tr("shared.identity.secBasicSub", "留空字段默认继承父级基类；仅需填写相对基类覆写的项。")}
+      dirty={creating ? false : basicDirty}
+      badge={
+        creating ? (
+          <SaveBoundaryPill state="pending" />
+        ) : basicDirty ? (
+          <SaveBoundaryPill state="dirty" />
+        ) : (
+          <SaveBoundaryPill state="active" />
+        )
+      }
+      footActions={
+        creating ? (
+          <CardSaveBar
+            mode="create"
+            dirty={canCreate}
+            saving={savingSection === "create"}
+            canSave={canCreate}
+            saveLabel={tr("shared.identity.createSubmit", "创建派生身份")}
+            cancelLabel={tr("shared.feedback.cancel", "取消")}
+            onCancel={onCancelCreate}
+            onSave={onCreateSave}
+          />
+        ) : (
+          <CardSaveBar
+            dirty={basicDirty}
+            saving={savingSection === "basic"}
+            canSave={!avatarUploading && !supplyIncomplete && !contextWindowState.invalid && savingSection === null}
+            changeToken={draftChangeToken}
+            onSave={() => onSaveSection("basic")}
+            onReset={() => onResetSection("basic")}
+          />
+        )
+      }
+    >
+      {creating && (
+        <CreateGuideBanner>
+          {tr("shared.identity.createGuide", "选择父级基类 Harness，并按需覆写独立账号、模型网关、模型参数或工具组合。")}
+        </CreateGuideBanner>
+      )}
+      <div className="sp-form">
+        <div className="sp-form-row">
+          <Field
+            label={tr("shared.identity.fieldId", "身份 ID")}
+            htmlFor={`${idPrefix}-id`}
+            required={creating}
+            hint={creating ? tr("shared.identity.fieldIdHint", "小写字母、数字、连字符或下划线，创建后不可更改。") : undefined}
+          >
+            <input
+              id={`${idPrefix}-id`}
+              className="sp-input sp-input--mono"
+              value={draft.id}
+              readOnly={!creating}
+              placeholder="frontend-architect"
+              onChange={(event) => onDraftChange((prev) => ({ ...prev, id: event.target.value }))}
+            />
+          </Field>
+          <Field label={tr("shared.identity.fieldName", "显示名称")} htmlFor={`${idPrefix}-name`}>
+            <input
+              id={`${idPrefix}-name`}
+              className="sp-input"
+              value={draft.name}
+              placeholder={tr("shared.identity.fieldNamePh", "例如 前端架构师")}
+              onChange={(event) => onDraftChange((prev) => ({ ...prev, name: event.target.value }))}
+            />
+          </Field>
+        </div>
+
+        <SharedAvatarField
+          id={`${idPrefix}-avatar`}
+          value={draft.avatar}
+          displayName={draft.name.trim() || displayName}
+          tone="seal"
+          onChange={(avatar) => onDraftChange((prev) => ({ ...prev, avatar }))}
+          onUploadingChange={setAvatarUploading}
+        />
+
+        <Field label={tr("shared.identity.fieldParentBase", "父级基类 Harness")} htmlFor={`${idPrefix}-harness`} required>
+          <div className="sp-idw-inline-row">
+            <Select
+              id={`${idPrefix}-harness`}
+              ariaLabel={tr("shared.identity.fieldParentBase", "父级基类 Harness")}
+              options={harnessOptions}
+              value={draft.harness}
+              onChange={handleHarnessChange}
+            />
+            {matchedHarness && (
+              <Button size="small" variant="quiet" onClick={() => onJumpBase(matchedHarness.id, "install")}>
+                {tr("shared.identity.viewBaseBtn", "查看基类")}
+              </Button>
+            )}
+          </div>
+        </Field>
+
+        <div
+          ref={supplyBoxRef}
+          className={`sp-idw-supply-box${gatewayFocusPulse ? " is-focus-highlight" : ""}`}
+        >
+          <Field label={tr("shared.identity.fieldSupply", "账号与模型供给方式")} htmlFor={`${idPrefix}-supply-native`}>
+            <PaperSegmented<IdentitySupplyMode>
+              idPrefix={`${idPrefix}-supply`}
+              fullWidth
+              overflow="wrap"
+              ariaLabel={tr("shared.identity.fieldSupply", "账号与模型供给方式")}
+              options={supplyOptions}
+              value={draft.supplyMode}
+              onChange={(nextMode) =>
+                onDraftChange((prev) => ({
+                  ...prev,
+                  supplyMode: nextMode,
+                  ...(nextMode === "account" && !prev.accountPool && !prev.accountId.trim()
+                    ? { accountPool: true }
+                    : {}),
+                }))
+              }
+            />
+          </Field>
+
+          {draft.supplyMode === "native" && (
+            <div className="sp-idw-supply-row">
+              <span className="sp-field-hint">
+                {tr("shared.identity.supplyNativeHint", "直接沿用父级基类的本机原生登录态与订阅额度。")}
+              </span>
+            </div>
+          )}
+
+          {draft.supplyMode === "account" && (
+            <>
+              <Field
+                label={tr("shared.identity.accountModeLabel", "官方账号调度方式")}
+                htmlFor={`${idPrefix}-account-mode-pool`}
+              >
+                <PaperSegmented<OfficialAccountMode>
+                  idPrefix={`${idPrefix}-account-mode`}
+                  size="small"
+                  overflow="wrap"
+                  ariaLabel={tr("shared.identity.accountModeLabel", "官方账号调度方式")}
+                  options={accountModeOptions}
+                  value={draft.accountPool ? "pool" : "fixed"}
+                  onChange={(mode) =>
+                    onDraftChange((prev) => ({
+                      ...prev,
+                      supplyMode: "account",
+                      accountPool: mode === "pool",
+                      ...(mode === "pool" ? { accountId: "" } : {}),
+                      gateway: "",
+                    }))
+                  }
+                />
+              </Field>
+
+              {draft.accountPool ? (
+                <div className="sp-idw-pool-card" data-identity-account-pool="">
+                  <div className="sp-idw-pool-card-top">
+                    <div className="sp-idw-pool-card-info">
+                      {accountPoolView && accountPoolView.activeAccount ? (
+                        <StatusBadge tone={accountPoolView.decision.fallbackUsed ? "waiting" : "ok"}>
+                          {tr("shared.identity.accountPoolWinner", "当前池生效：#{rank} {name}", {
+                            rank: accountPoolView.activeAccount.rank || 1,
+                            name: accountPoolView.activeAccount.label,
+                          })}
+                        </StatusBadge>
+                      ) : accountPoolView && accountPoolView.statusKind === "exhausted" ? (
+                        <StatusBadge tone="error">
+                          {tr("shared.quota.inline.poolExhausted", "顺序池已耗尽")}
+                        </StatusBadge>
+                      ) : accountPoolView && accountPoolView.statusKind === "rate-limited" ? (
+                        <StatusBadge tone="waiting">
+                          {tr("shared.quota.state.rateLimited", "触发限流")}
+                        </StatusBadge>
+                      ) : accountPoolView && accountPoolView.orderedAccounts.length > 0 ? (
+                        <StatusBadge tone="waiting">
+                          {accountPoolView.statusKind === "all-disabled"
+                            ? tr("shared.quota.inline.poolNoneEnabled", "未启用成员")
+                            : tr("shared.identity.accountPoolUnavailableBadge", "顺序池暂无可用账号")}
+                        </StatusBadge>
+                      ) : null}
+                      {accountPoolView && (
+                        <QuotaInlineBadge
+                          mode="pool"
+                          items={accountPoolView.inlineItems}
+                          showSourceBadge
+                          sourceKind="pool"
+                          hoverSummaryTitle={
+                            matchedHarness
+                              ? `${matchedHarness.name} · ${tr("shared.quota.inline.poolTitle", "顺序池状态")}`
+                              : undefined
+                          }
+                        />
+                      )}
+                    </div>
+                    <div className="sp-idw-pool-card-actions">
+                      {matchedHarness && onRefreshAccountPool && accountPoolView && accountPoolView.orderedAccounts.length > 0 && (
+                        <Button
+                          size="small"
+                          busy={busyKey === `quota:pool:${matchedHarness.targetId}`}
+                          disabled={Boolean(busyKey)}
+                          onClick={() => void onRefreshAccountPool(matchedHarness.targetId)}
+                        >
+                          {tr("shared.identity.refreshPoolBtn", "刷新池额度")}
+                        </Button>
+                      )}
+                      {matchedHarness && (
+                        <Button size="small" variant="quiet" onClick={() => onJumpBase(matchedHarness.id, "accounts")}>
+                          {tr("shared.identity.manageAccountsBtn", "管理账号池")}
+                        </Button>
+                      )}
+                      <Button
+                        size="small"
+                        variant="primary"
+                        disabled={!matchedHarness || !supportsAccounts}
+                        onClick={() => setAddAccountOpen(true)}
+                      >
+                        {tr("shared.identity.addAccountBtn", "+ 新增账号")}
+                      </Button>
+                    </div>
+                  </div>
+                  <p className="sp-field-hint sp-idw-pool-card-desc">
+                    {accountPoolView?.decision.fallbackUsed && accountPoolView.activeAccount
+                      ? tr(
+                          "shared.identity.accountPoolPaidHint",
+                          "免费订阅窗口均已满，当前正使用 #{rank} {name} 的付费积分兜底。",
+                          {
+                            rank: accountPoolView.activeAccount.rank || 1,
+                            name: accountPoolView.activeAccount.label,
+                          },
+                        )
+                      : tr(
+                          "shared.identity.accountPoolDesc",
+                          "新会话与空闲后的下一轮将自动按顺序池选取首个有免费订阅额度的账号；活跃运行中的对话绝不中断。",
+                        )}
+                  </p>
+                </div>
+              ) : (
+                <>
+                  <Field label={tr("shared.identity.fieldAccount", "绑定官方账号")} htmlFor={`${idPrefix}-account`}>
+                    <div className="sp-idw-inline-row">
+                      <Select
+                        id={`${idPrefix}-account`}
+                        ariaLabel={tr("shared.identity.fieldAccount", "绑定官方账号")}
+                        options={accountOptions}
+                        value={draft.accountId}
+                        placeholder={tr("shared.identity.selectAccountPh", "选择一个已登录的官方账号…")}
+                        disabled={!matchedHarness || !supportsAccounts}
+                        onChange={(accountId) =>
+                          onDraftChange((prev) => ({
+                            ...prev,
+                            supplyMode: "account",
+                            accountPool: false,
+                            accountId,
+                            gateway: "",
+                          }))
+                        }
+                      />
+                      <Button
+                        size="small"
+                        variant="primary"
+                        disabled={!matchedHarness || !supportsAccounts}
+                        onClick={() => setAddAccountOpen(true)}
+                      >
+                        {tr("shared.identity.addAccountBtn", "+ 新增账号")}
+                      </Button>
+                    </div>
+                  </Field>
+                  {selectedAccount && (
+                    <div className="sp-idw-account-card">
+                      <div className="sp-idw-account-card-main">
+                        {(() => {
+                          const meta = harnessAccountStateMeta(
+                            selectedAccount.lastAuthState,
+                            Boolean(selectedAccount.pendingFlow),
+                          );
+                          return <StatusBadge tone={meta.tone}>{meta.label}</StatusBadge>;
+                        })()}
+                        <strong className="sp-idw-truncate">{selectedAccount.label}</strong>
+                        {selectedAccount.accountLabel && (
+                          <span className="sp-mono sp-meta sp-idw-truncate">{selectedAccount.accountLabel}</span>
+                        )}
+                      </div>
+                      <div className="sp-idw-account-card-actions">
+                        <Button
+                          size="small"
+                          busy={checkingAccountId === selectedAccount.id}
+                          onClick={() => onRefreshAccountStatus(selectedAccount.id, draft.harness)}
+                        >
+                          {tr("shared.identity.refreshAccountBtn", "刷新")}
+                        </Button>
+                        {matchedHarness && (
+                          <Button size="small" variant="quiet" onClick={() => onJumpBase(matchedHarness.id, "accounts")}>
+                            {tr("shared.identity.manageAccountsBtn", "管理账号池")}
+                          </Button>
+                        )}
+                      </div>
+                    </div>
+                  )}
+                </>
+              )}
+            </>
+          )}
+
+          {draft.supplyMode === "gateway" && (
+            <Field label={tr("shared.identity.fieldGateway", "选择模型组")} htmlFor={`${idPrefix}-gateway`}>
+              <Select
+                id={`${idPrefix}-gateway`}
+                ariaLabel={tr("shared.identity.fieldGateway", "选择模型组")}
+                options={gatewayOptions}
+                value={draft.gateway}
+                placeholder={tr("shared.identity.selectGatewayPh", "选择一个万径通模型组…")}
+                onChange={(gateway) =>
+                  onDraftChange((prev) => ({
+                    ...prev,
+                    supplyMode: "gateway",
+                    gateway,
+                    accountPool: false,
+                    accountId: "",
+                  }))
+                }
+              />
+            </Field>
+          )}
+
+          {supplyDiag && <Notice tone={supplyDiag.tone} title={supplyDiag.title} text={supplyDiag.text} />}
+        </div>
+
+        <div className="sp-form-row">
+          <ModelOverrideField
+            id={`${idPrefix}-model`}
+            value={draft.model}
+            onChange={(model) => onDraftChange((prev) => ({ ...prev, model }))}
+            candidates={modelEffort.candidates}
+            defaultModelHint={gatewayDefaultModel}
+            loading={modelEffort.loading}
+            modelOverride={matchedCapability?.modelOverride}
+          />
+          <ReasoningEffortField
+            id={`${idPrefix}-effort`}
+            value={draft.reasoningEffort}
+            onChange={(reasoningEffort) => onDraftChange((prev) => ({ ...prev, reasoningEffort }))}
+            model={draft.model}
+            candidates={modelEffort.candidates}
+            discovered={modelEffort.discovered}
+            capabilities={matchedCapability}
+          />
+        </div>
+
+        <ContextWindowOverrideField
+          id={`${idPrefix}-context-window`}
+          value={draft.contextWindowTokens}
+          onChange={(contextWindowTokens) => onDraftChange((prev) => ({ ...prev, contextWindowTokens }))}
+          capabilities={matchedCapability}
+          supplyMode={draft.supplyMode}
+          inheritedTokens={inheritedContext?.tokens}
+          inheritedSource={inheritedContext?.source}
+        />
+
+        <PermissionModeField
+          idPrefix={idPrefix}
+          value={draft.permissionMode}
+          capability={permissionCapability}
+          engineName={matchedAdapter?.displayName ?? matchedHarness?.name ?? matchedHarness?.targetId}
+          onChange={(permissionMode) => onDraftChange((prev) => ({ ...prev, permissionMode }))}
+        />
+
+        {creating && (
+          <UserTagEditor
+            itemKey="new-derived-identity"
+            userTags={draft.draftUserTags}
+            suggestions={[...allTags]}
+            onChange={(draftUserTags) => onDraftChange((prev) => ({ ...prev, draftUserTags }))}
+          />
+        )}
+      </div>
+    </ConfigSectionCard>
+  );
+
+  const toolsPromptCard = (
+    <ConfigSectionCard
+      title={tr("shared.identity.secToolsTitle", "工具组合与系统提示词覆写")}
+      count={draft.tools.length}
+      subtitle={tr("shared.identity.secToolsSub", "为该派生身份挂载 Skill / MCP / 工具组合，并附加专属系统提示词。")}
+      dirty={creating ? false : toolsPromptDirty}
+      badge={
+        creating ? (
+          <SaveBoundaryPill state="pending" />
+        ) : toolsPromptDirty ? (
+          <SaveBoundaryPill state="dirty" />
+        ) : (
+          <SaveBoundaryPill state="active" />
+        )
+      }
+      footActions={
+        !creating ? (
+          <CardSaveBar
+            dirty={toolsPromptDirty}
+            saving={savingSection === "toolsPrompt"}
+            canSave={savingSection === null}
+            changeToken={draftChangeToken}
+            onSave={() => onSaveSection("toolsPrompt")}
+            onReset={() => onResetSection("toolsPrompt")}
+          />
+        ) : undefined
+      }
+    >
+      <div className="sp-form">
+        <IdentityToolPicker
+          idPrefix={idPrefix}
+          tools={tools}
+          selectedTools={draft.tools}
+          onToggleTool={toggleTool}
+        />
+
+        {draft.tools.length > 0 && (
+          <div className="sp-idw-mounted-list">
+            {draft.tools.map((tool) => {
+              const key = identityToolKey(tool);
+              const meta = toolsByKey.get(key);
+              const source = meta && meta.kind !== "combination"
+                ? resolveToolSource(meta, tr("shared.identity.toolSourceHikooShort", "Hikoo"))
+                : null;
+              return (
+                <div key={key} className="sp-idw-mounted-row">
+                  <span className={`sp-idw-kind-badge is-${tool.kind}`}>{identityToolKindLabel(tool.kind)}</span>
+                  <div className="sp-idw-mounted-copy">
+                    {meta?.name && meta.name !== tool.id && (
+                      <strong className="sp-idw-mounted-name sp-idw-truncate" title={meta.name}>
+                        {meta.name}
+                      </strong>
+                    )}
+                    <span className="sp-mono sp-meta sp-idw-truncate" title={tool.id}>
+                      {tool.id}
+                    </span>
+                  </div>
+                  {source && (
+                    <span
+                      className={`sp-idw-tool-source-badge${source.isNative ? " is-native" : " is-hikoo"}`}
+                      title={source.label}
+                    >
+                      {source.label}
+                    </span>
+                  )}
+                  <Button size="small" variant="quiet" onClick={() => toggleTool(tool.kind, tool.id)}>
+                    {tr("shared.action.remove", "移除")}
+                  </Button>
+                </div>
+              );
+            })}
+          </div>
+        )}
+
+        <Field
+          label={
+            <>
+              {tr("shared.identity.fieldPrompt", "系统提示词（可选）")}
+              <AiContextIndicator />
+            </>
+          }
+          htmlFor={`${idPrefix}-prompt`}
+        >
+          <textarea
+            id={`${idPrefix}-prompt`}
+            className="sp-textarea sp-idw-prompt-area"
+            value={draft.systemPrompt}
+            placeholder={tr("shared.identity.promptPh", "输入该身份的行为规范、角色边界或工作偏好…")}
+            onChange={(event) => onDraftChange((prev) => ({ ...prev, systemPrompt: event.target.value }))}
+          />
+        </Field>
+      </div>
+    </ConfigSectionCard>
+  );
+
+  return (
+    <div
+      className="sp-harness-detail"
+      data-identity-detail={creating ? "create-derived" : "derived"}
+      data-identity-id={identityId || undefined}
+    >
+      <DetailBar
+        leading={
+          <AvatarBadge
+            src={draft.avatar.trim() || undefined}
+            name={draft.name.trim() || displayName}
+            size="m"
+            tone="seal"
+            status={creating ? undefined : issues.length > 0 ? identityIssueTone(issues) : undefined}
+          />
+        }
+        title={displayName}
+        subtitle={
+          creating
+            ? `${draft.id.trim() || tr("shared.identity.pendingId", "待填 ID")} · ${harnessTitle}`
+            : `${identityId} · ${harnessTitle}`
+        }
+        onBack={isMobile ? onBack : undefined}
+        meta={!creating && selected && (basicDirty || toolsPromptDirty) ? <SaveBoundaryPill state="dirty" /> : undefined}
+        actions={
+          <>
+            {creating ? (
+              <>
+                <Button size="small" variant="quiet" disabled={savingSection !== null} onClick={onCancelCreate}>
+                  {tr("shared.feedback.cancel", "取消")}
+                </Button>
+                <Button
+                  size="small"
+                  variant="primary"
+                  busy={savingSection === "create"}
+                  disabled={!canCreate}
+                  onClick={onCreateSave}
+                >
+                  {tr("shared.identity.createSubmit", "创建派生身份")}
+                </Button>
+              </>
+            ) : (
+              selected && (
+                <>
+                  <Button
+                    size="small"
+                    variant="primary"
+                    data-action="launch-derived-identity"
+                    disabled={entranceDirty || !canLaunchAny}
+                    title={launchDisabledTitle}
+                    onClick={() =>
+                      onLaunch({
+                        ref: { identity: identityId },
+                        identityName: selected.name,
+                        harnessId: draft.harness,
+                      })
+                    }
+                  >
+                    {tr("shared.identity.launchBtn", "启动")}
+                  </Button>
+                  {renderIdentityActions?.(selected)}
+                  <ActionMenu
+                    ariaLabel={tr("shared.action.more", "更多操作")}
+                    items={[
+                      {
+                        id: "copy",
+                        label: tr("shared.identity.copyBtn", "复制"),
+                        onSelect: onCopy,
+                      },
+                      ...(getIdentityMoreActions?.(selected) ?? []),
+                      ...(!renderIdentityActions && !getIdentityMoreActions && onOpenPublish
+                        ? [
+                            {
+                              id: "publish",
+                              label: tr("shared.identity.publishBtn", "发布"),
+                              onSelect: () => onOpenPublish(selected),
+                            },
+                          ]
+                        : []),
+                      {
+                        id: "remove",
+                        label: tr("shared.identity.deleteBtn", "删除"),
+                        danger: true,
+                        separatorBefore: true,
+                        onSelect: onRemove,
+                      },
+                    ]}
+                  />
+                </>
+              )
+            )}
+          </>
+        }
+      />
+
+      <div className="sp-harness-detail-body">
+        {!creating && selected && (
+          <IdentityCoreSpecsBar
+            specs={coreSpecs}
+            parentBase={{
+              label: harnessTitle,
+              disabled: !matchedHarness,
+              onJump: () => {
+                if (matchedHarness) onJumpBase(matchedHarness.id, "install");
+              },
+            }}
+            secondaryOverrides={secondaryOverrides}
+            quotaSlot={quotaOverviewNode}
+          />
+        )}
+
+        {notice && <Notice tone={notice.tone} title={notice.title} text={notice.text} />}
+
+        {creating ? (
+          <>
+            {basicCard}
+            {toolsPromptCard}
+            <LockedPreviewGrid
+              items={lockedPreviewItems}
+              lockedLabel={tr("shared.identity.unlockAfterSave", "创建后解锁")}
+              ariaLabel={tr("shared.identity.unlockAfterSave", "创建后解锁")}
+            />
+          </>
+        ) : (
+          selected && (
+            <>
+              <ConfigSubTabs<DerivedSubTab>
+                idPrefix={`${idPrefix}-der-sub`}
+                ariaLabel={tr("shared.identity.derivedSubtabsAria", "派生身份分区")}
+                value={effectiveSubTab}
+                onChange={setSubTab}
+                items={[
+                  { id: "basic", label: tr("shared.identity.tabBasicOverride", "基本与覆写"), dirty: basicDirty },
+                  {
+                    id: "toolsPrompt",
+                    label: tr("shared.identity.tabToolsPrompt", "工具组合与提示词"),
+                    dirty: toolsPromptDirty,
+                    badge: draft.tools.length > 0 ? draft.tools.length : undefined,
+                  },
+                  { id: "launch", label: tr("shared.identity.tabLaunchBrowser", "启动与独立浏览器") },
+                  {
+                    id: "issues",
+                    label: tr("shared.identity.tabIssues", "诊断"),
+                    badge: issues.length > 0 ? issues.length : undefined,
+                    badgeTone: hasErrorIssue ? "error" : "warn",
+                    hidden: issues.length === 0,
+                  },
+                ]}
+              />
+
+              <ConfigSubTabPanel id="basic" activeValue={effectiveSubTab} idPrefix={`${idPrefix}-der-sub`}>
+                {onOpenGateKeygen && Boolean(matchedAdapter?.capabilities?.externalKeyConfig) && (
+                  <Notice
+                    tone="info"
+                    text={
+                      matchedAdapter?.capabilities?.externalKeyConfig === "workbuddy-models-json" ||
+                      matchedAdapter?.capabilities?.externalKeyConfig === "codebuddy-models-json"
+                        ? tr(
+                            "shared.identity.openGateKeygenHint",
+                            "该引擎支持在万径通中导出 Key 并写入本地 models.json，随后执行 15s 连通验证。",
+                          )
+                        : tr(
+                            "shared.identity.openGateKeygenManualHint",
+                            "该引擎当前需在登录厂商账号后于应用内手动配置万径通导出 Key 与网关地址。",
+                          )
+                    }
+                    actions={
+                      <Button
+                        size="small"
+                        variant="quiet"
+                        data-action="open-gate-keygen"
+                        onClick={() => onOpenGateKeygen(draft.gateway.trim() || undefined)}
+                      >
+                        {tr("shared.identity.openGateKeygenBtn", "配置万径通网关 Key ↗")}
+                      </Button>
+                    }
+                  />
+                )}
+                {basicCard}
+                <ConfigSectionCard
+                  title={tr("shared.identity.secTagsTitle", "我的标签")}
+                  subtitle={tr("shared.identity.secTagsSub", "私人标签仅本机生效，即时保存且绝不随分享外泄。")}
+                  badge={<SaveBoundaryPill state="instant" />}
+                >
+                  <div className="sp-form">
+                    <UserTagEditor
+                      itemKey={identityRefKey(selected.ref)}
+                      userTags={readIdentityUserTags(selected)}
+                      suggestions={[...allTags]}
+                      onSave={(nextTags) => onSaveUserTags(selected, nextTags)}
+                    />
+                    {selected.fromMarket && (
+                      <MarketCategoryList
+                        categories={readIdentityMarketCategories(selected)}
+                        sourceLabel={formatMarketSourceLabel(selected.marketProvenance)}
+                        version={selected.marketProvenance?.baseVersion}
+                        hideWhenEmpty
+                      />
+                    )}
+                  </div>
+                </ConfigSectionCard>
+              </ConfigSubTabPanel>
+
+              <ConfigSubTabPanel id="toolsPrompt" activeValue={effectiveSubTab} idPrefix={`${idPrefix}-der-sub`}>
+                {toolsPromptCard}
+              </ConfigSubTabPanel>
+
+              <ConfigSubTabPanel id="launch" activeValue={effectiveSubTab} idPrefix={`${idPrefix}-der-sub`}>
+                <ConfigSectionCard
+                  title={tr("shared.identity.secLaunchTitle", "启动交互环境与独立浏览器")}
+                  subtitle={
+                    supportsTui && desktopAllowedForRoute
+                      ? tr(
+                          "shared.identity.secLaunchSubUnified",
+                          "CLI 启动会自动应用此派生身份的账号/网关、模型、提示词与工具组合（退出后清理临时挂载）；也可直接唤起原生桌面端。",
+                        )
+                      : supportsTui
+                        ? tr(
+                            "shared.identity.secLaunchSub",
+                            "自动应用此派生身份的账号/网关、模型、提示词与工具组合，并在退出后清理临时挂载。",
+                          )
+                        : supportsDesktop
+                          ? savedMode !== "native"
+                            ? tr(
+                                "shared.identity.secLaunchSubDesktopBlocked",
+                                "当前引擎仅支持原生桌面端；如需使用独立账号或隔离网关，请改用支持 CLI 的引擎或切回原生路由。",
+                              )
+                            : supportsDesktopDir
+                              ? tr(
+                                  "shared.identity.secLaunchSubDesktopDir",
+                                  "当前引擎仅支持通过外部原生桌面端启动，可按需选择工作目录（不会动态注入隔离账号、网关或临时挂载）。",
+                                )
+                              : tr(
+                                  "shared.identity.secLaunchSubDesktopNoDir",
+                                  "当前引擎仅支持直接唤起原生桌面端主窗口（不支持按目录打开，也不会动态注入隔离账号或网关）。",
+                                )
+                          : tr(
+                              "shared.identity.secLaunchSubUnsupported",
+                              "当前引擎暂不支持交互式 CLI 或原生桌面端启动，仍可使用独立隔离浏览器。",
+                            )
+                  }
+                  badge={
+                    entranceDirty ? (
+                      <SaveBoundaryPill state="dirty" label={tr("shared.identity.saveBeforeLaunch", "先保存改动")} />
+                    ) : canLaunchAny ? (
+                      <SaveBoundaryPill state="instant" label={tr("shared.identity.readyToLaunch", "即刻启动")} />
+                    ) : undefined
+                  }
+                >
+                  <div className="sp-idw-launch-actions">
+                    <Button
+                      variant="primary"
+                      data-action="launch-derived-cli"
+                      disabled={entranceDirty || !canLaunchAny || (directDesktopOnly && Boolean(busyKey))}
+                      busy={directDesktopOnly && busyKey === "desktop"}
+                      title={launchDisabledTitle}
+                      onClick={() => {
+                        if (directDesktopOnly) {
+                          onOpenDesktop();
+                          return;
+                        }
+                        onLaunch({
+                          ref: { identity: identityId },
+                          identityName: selected.name,
+                          harnessId: draft.harness,
+                        });
+                      }}
+                    >
+                      {supportsTui && desktopAllowedForRoute
+                        ? tr("shared.identity.launchUnifiedPrimary", "启动身份（CLI / 桌面端）")
+                        : !supportsTui && supportsDesktop
+                          ? supportsDesktopDir
+                            ? tr("shared.identity.launchDesktopPrimary", "选择目录并启动桌面端…")
+                            : tr("shared.identity.launchDesktopDirect", "直接唤起原生桌面端")
+                          : tr("shared.identity.launchCliPrimary", "启动 AI CLI（工作台 / 默认终端）")}
+                    </Button>
+                    <Button
+                      disabled={Boolean(busyKey)}
+                      busy={busyKey === "browser"}
+                      onClick={onOpenBrowser}
+                    >
+                      {tr("shared.identity.openIsolatedBrowser", "打开独立隔离浏览器")}
+                    </Button>
+                    {desktopAllowedForRoute && !directDesktopOnly && (
+                      <Button
+                        data-action="open-derived-desktop"
+                        disabled={entranceDirty || Boolean(busyKey)}
+                        busy={busyKey === "desktop"}
+                        onClick={onOpenDesktop}
+                      >
+                        {tr("shared.identity.openDesktop", "打开原生桌面端")}
+                      </Button>
+                    )}
+                    {supportsTui && (
+                      <Button
+                        variant="quiet"
+                        disabled={entranceDirty || savedMode === "gateway" || Boolean(busyKey)}
+                        busy={busyKey === "shell-debug"}
+                        onClick={onOpenShellDebug}
+                      >
+                        {tr("shared.identity.openShellDebug", "纯 Shell 调试环境")}
+                      </Button>
+                    )}
+                  </div>
+                  {launchBlockHint && (
+                    <Notice
+                      tone={!supportsTui && supportsDesktop && savedMode !== "native" ? "warn" : "info"}
+                      text={launchBlockHint}
+                    />
+                  )}
+                  {supportsTui && desktopBoundaryReason && (
+                    <p className="sp-field-hint sp-idw-launch-boundary">{desktopBoundaryReason}</p>
+                  )}
+                  {entranceDirty && (
+                    <p className="sp-field-hint">{entranceDirtyHint}</p>
+                  )}
+                </ConfigSectionCard>
+              </ConfigSubTabPanel>
+
+              {issues.length > 0 && (
+                <ConfigSubTabPanel id="issues" activeValue={effectiveSubTab} idPrefix={`${idPrefix}-der-sub`}>
+                  <ConfigSectionCard
+                    title={tr("shared.identity.tabIssues", "配置诊断")}
+                    count={issues.length}
+                    tone="danger"
+                  >
+                    <div className="sp-idw-issues-stack">
+                      {issues.map((issue, idx) => {
+                        const desc = describeIdentityIssue(issue);
+                        return (
+                          <Notice
+                            key={`${issue.code}-${idx}`}
+                            tone={issue.severity === "error" ? "error" : "warn"}
+                            title={desc.title}
+                            text={desc.text}
+                          />
+                        );
+                      })}
+                    </div>
+                  </ConfigSectionCard>
+                </ConfigSubTabPanel>
+              )}
+            </>
+          )
+        )}
+      </div>
+
+      {matchedHarness && (
+        <AccountAuthDialog
+          open={addAccountOpen}
+          targetId={matchedHarness.targetId}
+          targetName={matchedHarness.name}
+          harnessId={matchedHarness.id}
+          onClose={() => setAddAccountOpen(false)}
+          onCreated={() => onReloadAccounts()}
+          onAuthenticated={(authed) => {
+            onReloadAccounts();
+            onDraftChange((prev) => ({
+              ...prev,
+              supplyMode: "account",
+              ...(prev.accountPool ? { accountPool: true, accountId: "" } : { accountPool: false, accountId: authed.id }),
+              gateway: "",
+            }));
+          }}
+        />
+      )}
+    </div>
+  );
+});

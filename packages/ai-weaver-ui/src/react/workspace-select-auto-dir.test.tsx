@@ -1,0 +1,646 @@
+import * as assert from "node:assert/strict";
+import { describe, it } from "node:test";
+import { act } from "react";
+import { createRoot } from "react-dom/client";
+import {
+  DEFAULT_UI_PREFERENCES,
+  type DirectoryDialogOptions,
+  type UiBridge,
+  type UiPreferences,
+} from "@hikoo-core/ai-law-contracts";
+import { i18n } from "../i18n.js";
+import { UiBridgeProvider } from "./bridge.js";
+import { DefaultWorkspacesDirSettingRow, formatDefaultWorkspacesDirError } from "./standalone-settings.js";
+import {
+  WorkspaceSelect,
+  findWorkspaceByRootPath,
+  type WorkspaceOption,
+  type WorkspaceQuickCreateInput,
+} from "./workspace-select.js";
+
+class FakeNode {
+  nodeType: number;
+  nodeName: string;
+  ownerDocument: FakeDocument | null;
+  parentNode: FakeNode | null = null;
+  childNodes: FakeNode[] = [];
+  private _text = "";
+
+  constructor(nodeType: number, nodeName: string, ownerDocument: FakeDocument | null, text = "") {
+    this.nodeType = nodeType;
+    this.nodeName = nodeName;
+    this.ownerDocument = ownerDocument;
+    this._text = text;
+  }
+
+  get firstChild(): FakeNode | null { return this.childNodes[0] ?? null; }
+  get nextSibling(): FakeNode | null {
+    if (!this.parentNode) return null;
+    const idx = this.parentNode.childNodes.indexOf(this);
+    return idx >= 0 ? (this.parentNode.childNodes[idx + 1] ?? null) : null;
+  }
+  get nodeValue(): string { return this._text; }
+  set nodeValue(val: string) { this._text = String(val ?? ""); }
+  get textContent(): string {
+    if (this.nodeType === 3 || this.nodeType === 8) return this._text;
+    return this.childNodes.map((child) => child.textContent).join("");
+  }
+  set textContent(val: string) {
+    if (this.nodeType === 3 || this.nodeType === 8) {
+      this._text = String(val ?? "");
+      return;
+    }
+    for (const child of this.childNodes) child.parentNode = null;
+    this.childNodes = [];
+    if (val) this.appendChild(new FakeNode(3, "#text", this.ownerDocument, String(val)));
+  }
+  appendChild<T extends FakeNode>(child: T): T {
+    if (child.parentNode) child.parentNode.removeChild(child);
+    child.parentNode = this;
+    this.childNodes.push(child);
+    return child;
+  }
+  insertBefore<T extends FakeNode>(child: T, ref: FakeNode | null): T {
+    if (!ref) return this.appendChild(child);
+    if (child.parentNode) child.parentNode.removeChild(child);
+    const idx = this.childNodes.indexOf(ref);
+    if (idx < 0) return this.appendChild(child);
+    child.parentNode = this;
+    this.childNodes.splice(idx, 0, child);
+    return child;
+  }
+  removeChild<T extends FakeNode>(child: T): T {
+    const idx = this.childNodes.indexOf(child);
+    if (idx >= 0) {
+      this.childNodes.splice(idx, 1);
+      child.parentNode = null;
+    }
+    return child;
+  }
+}
+
+class FakeElement extends FakeNode {
+  tagName: string;
+  namespaceURI: string;
+  attributes = new Map<string, string>();
+  style: Record<string, string> = {};
+  dataset: Record<string, string> = {};
+  value = "";
+  disabled = false;
+  private listeners = new Map<string, Set<(event: unknown) => void>>();
+
+  constructor(tag: string, ownerDocument: FakeDocument, ns = "http://www.w3.org/1999/xhtml") {
+    super(1, tag.toUpperCase(), ownerDocument);
+    this.tagName = tag.toUpperCase();
+    this.namespaceURI = ns;
+  }
+
+  get className(): string { return this.attributes.get("class") ?? ""; }
+  set className(val: string) { this.attributes.set("class", val); }
+  get id(): string { return this.attributes.get("id") ?? ""; }
+  set id(val: string) { this.attributes.set("id", String(val ?? "")); }
+  get placeholder(): string { return this.attributes.get("placeholder") ?? ""; }
+  set placeholder(val: string) { this.attributes.set("placeholder", String(val ?? "")); }
+
+  setAttribute(name: string, val: string): void {
+    this.attributes.set(name, String(val));
+    if (name === "disabled") this.disabled = true;
+  }
+  removeAttribute(name: string): void {
+    this.attributes.delete(name);
+    if (name === "disabled") this.disabled = false;
+  }
+  getAttribute(name: string): string | null { return this.attributes.get(name) ?? null; }
+  hasAttribute(name: string): boolean { return this.attributes.has(name); }
+  addEventListener(type: string, listener: (event: unknown) => void): void {
+    let set = this.listeners.get(type);
+    if (!set) {
+      set = new Set();
+      this.listeners.set(type, set);
+    }
+    set.add(listener);
+  }
+  removeEventListener(type: string, listener: (event: unknown) => void): void {
+    this.listeners.get(type)?.delete(listener);
+  }
+  dispatchEvent(event: Record<string, unknown>): boolean {
+    const type = String(event.type ?? "");
+    const target = event.target ?? this;
+    const enriched = {
+      bubbles: true,
+      cancelable: true,
+      defaultPrevented: false,
+      preventDefault() { this.defaultPrevented = true; },
+      stopPropagation() {},
+      ...event,
+      target,
+      currentTarget: this,
+    };
+    for (const listener of this.listeners.get(type) ?? []) listener(enriched);
+    if (enriched.bubbles && this.parentNode instanceof FakeElement) {
+      this.parentNode.dispatchEvent(enriched);
+    } else if (enriched.bubbles && this.ownerDocument) {
+      this.ownerDocument.dispatchEvent(enriched);
+    }
+    return !enriched.defaultPrevented;
+  }
+  focus(): void {
+    if (this.ownerDocument) this.ownerDocument.activeElement = this;
+  }
+  findAll(predicate: (el: FakeElement) => boolean): FakeElement[] {
+    const out: FakeElement[] = [];
+    const walk = (node: FakeNode) => {
+      for (const child of node.childNodes) {
+        if (child instanceof FakeElement) {
+          if (predicate(child)) out.push(child);
+          walk(child);
+        }
+      }
+    };
+    walk(this);
+    return out;
+  }
+}
+
+class FakeInputElement extends FakeElement {}
+class FakeButtonElement extends FakeElement {}
+class FakeIFrameElement extends FakeElement {}
+
+class FakeDocument extends FakeNode {
+  documentElement: FakeElement;
+  body: FakeElement;
+  activeElement: FakeElement | null = null;
+  defaultView: Record<string, unknown> | null = null;
+  private listeners = new Map<string, Set<(event: unknown) => void>>();
+
+  constructor() {
+    super(9, "#document", null);
+    this.documentElement = new FakeElement("html", this);
+    this.body = new FakeElement("body", this);
+    this.documentElement.appendChild(this.body);
+    this.appendChild(this.documentElement);
+    this.activeElement = this.body;
+  }
+  createElement(tag: string): FakeElement {
+    const lower = tag.toLowerCase();
+    if (lower === "input") return new FakeInputElement(tag, this);
+    if (lower === "button") return new FakeButtonElement(tag, this);
+    return new FakeElement(tag, this);
+  }
+  createElementNS(ns: string, tag: string): FakeElement { return new FakeElement(tag, this, ns); }
+  createTextNode(text: string): FakeNode { return new FakeNode(3, "#text", this, String(text)); }
+  createComment(text: string): FakeNode { return new FakeNode(8, "#comment", this, String(text)); }
+  addEventListener(type: string, listener: (event: unknown) => void): void {
+    let set = this.listeners.get(type);
+    if (!set) {
+      set = new Set();
+      this.listeners.set(type, set);
+    }
+    set.add(listener);
+  }
+  removeEventListener(type: string, listener: (event: unknown) => void): void {
+    this.listeners.get(type)?.delete(listener);
+  }
+  dispatchEvent(event: Record<string, unknown>): boolean {
+    const type = String(event.type ?? "");
+    for (const listener of this.listeners.get(type) ?? []) listener(event);
+    return true;
+  }
+}
+
+function reactProps(el: FakeElement): Record<string, unknown> {
+  const key = Object.keys(el).find((k) => k.startsWith("__reactProps$"));
+  return key ? ((el as unknown as Record<string, unknown>)[key] as Record<string, unknown>) ?? {} : {};
+}
+
+function setReactInputValue(el: FakeElement, value: string): void {
+  el.value = value;
+  const props = reactProps(el);
+  if (typeof props.onChange === "function") {
+    (props.onChange as (event: unknown) => void)({ target: el, currentTarget: el });
+    return;
+  }
+  el.dispatchEvent({ type: "input", target: el });
+}
+
+function blurElement(el: FakeElement): void {
+  const props = reactProps(el);
+  if (typeof props.onBlur === "function") {
+    (props.onBlur as (event: unknown) => void)({ target: el, currentTarget: el });
+    return;
+  }
+  el.dispatchEvent({ type: "blur", target: el });
+}
+
+function clickElement(el: FakeElement): void {
+  const props = reactProps(el);
+  if (typeof props.onClick === "function") {
+    (props.onClick as (event: unknown) => void)({
+      target: el,
+      currentTarget: el,
+      button: 0,
+      preventDefault() {},
+      stopPropagation() {},
+    });
+    return;
+  }
+  el.dispatchEvent({ type: "click", target: el, button: 0 });
+}
+
+function pressKey(el: FakeElement, key: string, extra: { isComposing?: boolean; keyCode?: number } = {}): void {
+  let cur: FakeNode | null = el;
+  const event = {
+    key,
+    keyCode: extra.keyCode ?? (key === "Enter" ? 13 : 0),
+    nativeEvent: { isComposing: Boolean(extra.isComposing) },
+    target: el,
+    currentTarget: el,
+    preventDefault() {},
+    stopPropagation() {},
+  };
+  while (cur instanceof FakeElement) {
+    const props = reactProps(cur);
+    if (typeof props.onKeyDown === "function") {
+      event.currentTarget = cur;
+      (props.onKeyDown as (ev: unknown) => void)(event);
+    }
+    cur = cur.parentNode;
+  }
+}
+
+async function flushMicrotasks(rounds = 6): Promise<void> {
+  for (let i = 0; i < rounds; i += 1) await Promise.resolve();
+}
+
+async function withFakeDom<T>(
+  fn: (env: { document: FakeDocument; container: FakeElement }) => Promise<T>,
+): Promise<T> {
+  const g = globalThis as Record<string, unknown>;
+  const keys = [
+    "window",
+    "document",
+    "Node",
+    "Element",
+    "HTMLElement",
+    "HTMLInputElement",
+    "HTMLTextAreaElement",
+    "HTMLIFrameElement",
+    "HTMLButtonElement",
+    "SVGElement",
+    "IS_REACT_ACT_ENVIRONMENT",
+    "requestAnimationFrame",
+    "cancelAnimationFrame",
+  ] as const;
+  const saved = new Map<string, unknown>();
+  for (const key of keys) if (key in g) saved.set(key, g[key]);
+
+  const document = new FakeDocument();
+  const fakeWindow: Record<string, unknown> = {
+    document,
+    innerWidth: 1280,
+    innerHeight: 800,
+    Node: FakeNode,
+    Element: FakeElement,
+    HTMLElement: FakeElement,
+    HTMLInputElement: FakeInputElement,
+    HTMLTextAreaElement: FakeElement,
+    HTMLIFrameElement: FakeIFrameElement,
+    HTMLButtonElement: FakeButtonElement,
+    SVGElement: FakeElement,
+    addEventListener: () => {},
+    removeEventListener: () => {},
+    matchMedia: () => ({ matches: false, addEventListener: () => {}, removeEventListener: () => {} }),
+    requestAnimationFrame: (cb: FrameRequestCallback) => { cb(0); return 1; },
+    cancelAnimationFrame: () => {},
+  };
+  document.defaultView = fakeWindow;
+
+  g.window = fakeWindow;
+  g.document = document;
+  g.Node = FakeNode;
+  g.Element = FakeElement;
+  g.HTMLElement = FakeElement;
+  g.HTMLInputElement = FakeInputElement;
+  g.HTMLTextAreaElement = FakeElement;
+  g.HTMLIFrameElement = FakeIFrameElement;
+  g.HTMLButtonElement = FakeButtonElement;
+  g.SVGElement = FakeElement;
+  g.IS_REACT_ACT_ENVIRONMENT = true;
+  g.requestAnimationFrame = fakeWindow.requestAnimationFrame;
+  g.cancelAnimationFrame = fakeWindow.cancelAnimationFrame;
+
+  const container = document.createElement("div");
+  document.body.appendChild(container);
+  try {
+    return await fn({ document, container });
+  } finally {
+    for (const key of keys) {
+      if (saved.has(key)) g[key] = saved.get(key);
+      else delete g[key];
+    }
+  }
+}
+
+function makeBridge(options: {
+  homeDir?: string;
+  platform?: string;
+  initialPrefs?: Partial<UiPreferences>;
+  onSetPreferences?: (patch: Partial<UiPreferences>, current: UiPreferences) => Promise<UiPreferences> | UiPreferences;
+  onChooseDirectory?: (opts?: DirectoryDialogOptions) => Promise<string | null> | string | null;
+} = {}) {
+  let prefs: UiPreferences = { ...DEFAULT_UI_PREFERENCES, ...options.initialPrefs };
+  const patches: Array<Partial<UiPreferences>> = [];
+  const dialogCalls: Array<DirectoryDialogOptions | undefined> = [];
+  const prefListeners = new Set<(next: UiPreferences) => void>();
+
+  const bridge: UiBridge = {
+    platform: options.platform ?? "darwin",
+    homeDir: options.homeDir ?? "/Users/tester",
+    nodeId: "local",
+    invoke: async <T,>() => ({}) as T,
+    onEvent: () => () => {},
+    getPreferences: async () => prefs,
+    setPreferences: async (patch) => {
+      patches.push(patch);
+      if (options.onSetPreferences) {
+        prefs = await options.onSetPreferences(patch, prefs);
+      } else {
+        const next = { ...prefs, ...patch };
+        if (Object.hasOwn(patch, "defaultWorkspacesDir") && !patch.defaultWorkspacesDir?.trim()) {
+          delete next.defaultWorkspacesDir;
+        }
+        prefs = next;
+      }
+      for (const listener of prefListeners) listener(prefs);
+      return prefs;
+    },
+    onPreferencesChange: (listener) => {
+      prefListeners.add(listener);
+      return () => prefListeners.delete(listener);
+    },
+    chooseDirectory: async (opts) => {
+      dialogCalls.push(opts);
+      return options.onChooseDirectory ? await options.onChooseDirectory(opts) : null;
+    },
+  };
+  return { bridge, patches, dialogCalls, getPrefs: () => prefs };
+}
+
+describe("DefaultWorkspacesDirSettingRow", () => {
+  it("formats validation reasons cleanly in both zh-CN and en without mixing locales", () => {
+    const err = Object.assign(new Error("Protected folder"), {
+      code: "INVALID_ARGUMENT",
+      details: { userFacing: true, reason: "protected_path" },
+    });
+    const zhMsg = formatDefaultWorkspacesDirError(err, true);
+    const enMsg = formatDefaultWorkspacesDirError(err, false);
+    assert.match(zhMsg, /受保护路径/);
+    assert.doesNotMatch(enMsg, /[\u4e00-\u9fff]/);
+    assert.match(enMsg, /protected folder/i);
+  });
+
+  it("displays default ~/hikoo-workspaces, guards Enter on buttons/IME, rejects protected paths, saves custom path, and resets to default", async () => {
+    const prevLocale = i18n.get();
+    i18n.set("zh-CN");
+    try {
+      await withFakeDom(async ({ container }) => {
+        const { bridge, patches } = makeBridge({
+          homeDir: "/Users/tester",
+          onSetPreferences: (patch, current) => {
+            if (patch.defaultWorkspacesDir?.includes(".hikoo")) {
+              throw Object.assign(new Error("Protected"), {
+                code: "INVALID_ARGUMENT",
+                details: { userFacing: true, reason: "protected_path" },
+              });
+            }
+            const next = { ...current, ...patch };
+            if (Object.hasOwn(patch, "defaultWorkspacesDir") && !patch.defaultWorkspacesDir?.trim()) {
+              delete next.defaultWorkspacesDir;
+            }
+            return next;
+          },
+          onChooseDirectory: () => "/Volumes/Work/hikoo-ws",
+        });
+
+        const root = createRoot(container as unknown as Element);
+        try {
+          await act(async () => {
+            root.render(
+              <UiBridgeProvider bridge={bridge} scrollbars="native">
+                <DefaultWorkspacesDirSettingRow />
+              </UiBridgeProvider>,
+            );
+            await flushMicrotasks();
+          });
+
+          const badge = container.findAll((el) => el.hasAttribute("data-wsdir-mode"))[0]!;
+          assert.equal(badge.getAttribute("data-wsdir-mode"), "default");
+          assert.match(badge.textContent, /~\/hikoo-workspaces/);
+          assert.ok(badge.className.includes("sp-tag"));
+
+          const currentCode = container.findAll((el) => el.className.includes("sp-wsdir-current"))[0]!;
+          assert.equal(currentCode.textContent, "/Users/tester/hikoo-workspaces");
+
+          const resetBtn = container.findAll((el) => el.getAttribute("data-action") === "reset-default-workspaces-dir")[0]!;
+          assert.equal(resetBtn.disabled, true);
+
+          // Enter on Choose folder button or during IME composition must NOT submit draft (#13)
+          const dirInput = container.findAll((el) => el.id === "sp-setting-default-workspaces-dir")[0]!;
+          await act(async () => {
+            setReactInputValue(dirInput, "/Users/tester/.hikoo/workspaces");
+          });
+          const chooseBtn = container.findAll((el) => el.tagName === "BUTTON" && el.textContent.includes("选择目录"))[0]!;
+          await act(async () => {
+            pressKey(chooseBtn, "Enter");
+            pressKey(dirInput, "Enter", { isComposing: true });
+            await flushMicrotasks();
+          });
+          assert.equal(patches.length, 0);
+
+          // Click Save on protected path -> shared Notice error renders without clobbering config
+          const saveBtn = container.findAll((el) => el.getAttribute("data-action") === "save-default-workspaces-dir")[0]!;
+          assert.equal(saveBtn.disabled, false);
+          await act(async () => {
+            clickElement(saveBtn);
+            await flushMicrotasks();
+          });
+
+          const alertEl = container.findAll((el) => el.getAttribute("role") === "alert")[0];
+          assert.ok(alertEl, "validation alert must render");
+          assert.ok(alertEl.className.includes("sp-notice"));
+          assert.match(alertEl.textContent, /受保护路径/);
+          assert.equal(currentCode.textContent, "/Users/tester/hikoo-workspaces");
+          assert.equal(badge.getAttribute("data-wsdir-mode"), "default");
+          assert.equal(resetBtn.disabled, true);
+
+          // Pick a valid directory via chooseDirectory -> saves immediately and enables Reset
+          await act(async () => {
+            clickElement(chooseBtn);
+            await flushMicrotasks();
+          });
+
+          assert.equal(container.findAll((el) => el.getAttribute("role") === "alert").length, 0);
+          assert.equal(currentCode.textContent, "/Volumes/Work/hikoo-ws");
+          assert.equal(badge.getAttribute("data-wsdir-mode"), "custom");
+          assert.equal(resetBtn.disabled, false);
+
+          // Click Reset to Default -> clears defaultWorkspacesDir
+          await act(async () => {
+            clickElement(resetBtn);
+            await flushMicrotasks();
+          });
+
+          assert.equal(patches.at(-1)?.defaultWorkspacesDir, "");
+          assert.equal(currentCode.textContent, "/Users/tester/hikoo-workspaces");
+          assert.equal(badge.getAttribute("data-wsdir-mode"), "default");
+          assert.equal(resetBtn.disabled, true);
+        } finally {
+          await act(async () => { root.unmount(); });
+        }
+      });
+    } finally {
+      i18n.set(prevLocale);
+    }
+  });
+});
+
+describe("WorkspaceSelect auto-prefill quick-create flow", () => {
+  const EXISTING: WorkspaceOption[] = [
+    {
+      id: "alpha-app",
+      name: "Alpha App",
+      rootPath: "/private/var/folders/demo/hikoo-workspaces/alpha-app",
+      hasGroup: false,
+    },
+    {
+      id: "legacy-manual",
+      name: "Legacy Manual",
+      rootPath: "/private/var/folders/demo/legacy-manual",
+      archived: true,
+      hasGroup: false,
+    },
+  ];
+
+  it("matches macOS /var and /private/var symlink aliases in findWorkspaceByRootPath (UX-2)", () => {
+    assert.equal(
+      findWorkspaceByRootPath(EXISTING, "/var/folders/demo/legacy-manual", "darwin")?.id,
+      "legacy-manual",
+    );
+    assert.equal(
+      findWorkspaceByRootPath(EXISTING, "/var/folders/demo/legacy-manual/")?.id,
+      "legacy-manual",
+    );
+  });
+
+  it("auto-prefills with -2 collision across /var vs /private/var, matches archived reuse, shows honest non-ASCII preview, and omits untouched id/rootPath", async () => {
+    const prevLocale = i18n.get();
+    i18n.set("zh-CN");
+    try {
+      await withFakeDom(async ({ container }) => {
+        const createdInputs: WorkspaceQuickCreateInput[] = [];
+        const { bridge, dialogCalls } = makeBridge({
+          homeDir: "/var/folders/demo",
+          platform: "darwin",
+          onChooseDirectory: () => "/var/folders/demo/legacy-manual",
+        });
+
+        const root = createRoot(container as unknown as Element);
+        try {
+          await act(async () => {
+            root.render(
+              <UiBridgeProvider bridge={bridge} scrollbars="native">
+                <WorkspaceSelect
+                  options={EXISTING}
+                  allWorkspaces={EXISTING}
+                  value=""
+                  onChange={() => {}}
+                  onCreateWorkspace={async (input) => {
+                    createdInputs.push(input);
+                    return { id: input.id ?? "ws-new", name: input.name, rootPath: input.rootPath ?? "/private/var/folders/demo/hikoo-workspaces/ws-new" };
+                  }}
+                />
+              </UiBridgeProvider>,
+            );
+            await flushMicrotasks();
+          });
+
+          // Open inline quick-create card
+          const quickBtn = container.findAll((el) => el.className.includes("sp-wsselect-quick-btn"))[0]!;
+          await act(async () => { clickElement(quickBtn); });
+
+          const nameInput = container.findAll((el) => el.id.endsWith("-create-name"))[0]!;
+          const rootInput = container.findAll((el) => el.id.endsWith("-create-root"))[0]!;
+          assert.equal(rootInput.value, "/var/folders/demo/hikoo-workspaces/workspace");
+          assert.equal(container.findAll((el) => el.getAttribute("data-root-mode") === "auto").length, 1);
+
+          // Typing colliding name auto-increments preview to -2 across /var vs /private/var without triggering duplicate block
+          await act(async () => { setReactInputValue(nameInput, "Alpha App"); });
+          assert.equal(rootInput.value, "/var/folders/demo/hikoo-workspaces/alpha-app-2");
+          assert.equal(container.findAll((el) => el.className.includes("sp-wsselect-dup")).length, 0);
+          const previewCode = container.findAll((el) => el.className.includes("sp-wsroot-preview-path"))[0]!;
+          assert.equal(previewCode.textContent, "/var/folders/demo/hikoo-workspaces/alpha-app-2");
+
+          // Clicking Choose folder in auto mode passes effectiveDefaultDir and detects archived reuse across /var vs /private/var
+          const chooseBtn = container.findAll((el) => el.tagName === "BUTTON" && el.textContent.includes("选择目录"))[0]!;
+          await act(async () => {
+            clickElement(chooseBtn);
+            await flushMicrotasks();
+          });
+          assert.equal(dialogCalls[0]?.defaultPath, "/var/folders/demo/hikoo-workspaces");
+          assert.equal(rootInput.value, "/var/folders/demo/legacy-manual");
+          assert.equal(
+            container.findAll((el) => el.className.split(/\s+/).includes("sp-wsselect-dup")).length,
+            1,
+          );
+
+          // Clearing manual input does NOT snap back mid-typing; blurring empty restores auto mode
+          await act(async () => { setReactInputValue(rootInput, ""); });
+          assert.equal(rootInput.value, "");
+          assert.equal(container.findAll((el) => el.hasAttribute("data-root-mode")).length, 0);
+
+          await act(async () => { blurElement(rootInput); });
+          assert.equal(container.findAll((el) => el.getAttribute("data-root-mode") === "auto").length, 1);
+          assert.equal(rootInput.value, "/var/folders/demo/hikoo-workspaces/alpha-app-2");
+
+          // Submitting ASCII auto-mode draft without manually editing ID omits both id and rootPath (#10)
+          const submitBtn1 = container.findAll((el) => el.tagName === "BUTTON" && el.textContent.includes("创建并选中"))[0]!;
+          await act(async () => {
+            clickElement(submitBtn1);
+            await flushMicrotasks();
+          });
+          assert.equal(createdInputs.length, 1);
+          assert.equal(createdInputs[0]?.name, "Alpha App");
+          assert.equal(Object.hasOwn(createdInputs[0]!, "id"), false);
+          assert.equal(Object.hasOwn(createdInputs[0]!, "rootPath"), false);
+
+          // Re-open quick create and test pure Chinese name: empty input + honest ws-<自动生成> placeholder & preview (UX-1/#11)
+          const quickBtn2 = container.findAll((el) => el.className.includes("sp-wsselect-quick-btn"))[0]!;
+          await act(async () => { clickElement(quickBtn2); });
+          const nameInput2 = container.findAll((el) => el.id.endsWith("-create-name"))[0]!;
+          const rootInput2 = container.findAll((el) => el.id.endsWith("-create-root"))[0]!;
+          await act(async () => { setReactInputValue(nameInput2, "中文工作区"); });
+          assert.equal(rootInput2.value, "");
+          assert.equal(rootInput2.placeholder, "/var/folders/demo/hikoo-workspaces/ws-<自动生成>");
+          assert.equal(container.findAll((el) => el.getAttribute("data-root-mode") === "auto-dynamic").length, 1);
+          const dynamicPreview = container.findAll((el) => el.className.includes("sp-wsroot-preview-path"))[0]!;
+          assert.equal(dynamicPreview.textContent, "/var/folders/demo/hikoo-workspaces/ws-<自动生成>");
+
+          const submitBtn2 = container.findAll((el) => el.tagName === "BUTTON" && el.textContent.includes("创建并选中"))[0]!;
+          assert.equal(submitBtn2.disabled, false);
+          await act(async () => {
+            clickElement(submitBtn2);
+            await flushMicrotasks();
+          });
+          assert.equal(createdInputs.length, 2);
+          assert.equal(createdInputs[1]?.name, "中文工作区");
+          assert.equal(Object.hasOwn(createdInputs[1]!, "id"), false);
+          assert.equal(Object.hasOwn(createdInputs[1]!, "rootPath"), false);
+        } finally {
+          await act(async () => { root.unmount(); });
+        }
+      });
+    } finally {
+      i18n.set(prevLocale);
+    }
+  });
+});

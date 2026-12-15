@@ -1,0 +1,23 @@
+name: release (retired)
+
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  retired:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Redirect to the Hikoo release workflow
+        run: |
+          set -euo pipefail
+          echo "::error::The release entry point is now hikoohq/hikoo."
+          echo "In a hikoohq/hikoo checkout: git tag v0.x.y && git push origin v0.x.y"
+          echo "Or run: gh workflow run release.yml --repo hikoohq/hikoo"
+          echo "While the source repositories are private, configure HIKOO_ORG_READ_TOKEN on hikoohq/hikoo with read access to all eight pinned repositories. Once all eight are public, the workflow can use anonymous checkout."
+          exit 1

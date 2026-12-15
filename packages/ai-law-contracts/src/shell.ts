@@ -1,0 +1,345 @@
+import { isValidPluginId } from "./plugin.js";
+import type { ScenarioRef } from "./platform.js";
+import { EXTERNAL_TERMINAL_APP_IDS, type DefaultTerminalApp } from "./terminal.js";
+
+export const VORTEX_BRIDGE_GLOBAL = "__vortexShell" as const;
+
+export type ThemeMode = "day" | "night" | "system";
+export type ResolvedTheme = "day" | "night";
+export type DensityMode = "compact" | "comfortable";
+export type MotionPreference = "system" | "reduced";
+export type ViewportTier = "mobile" | "tablet" | "desktop";
+export type StartupLanding = "catalog" | "written-chat" | "last";
+export type SendShortcut = "enter" | "mod-enter";
+export type TabTransitionMode = "partition" | "focusEdge" | "none";
+export type WindowFrameMode = "book" | "borderless";
+
+export type ShellMainSection = "chat" | "secretary" | "groups" | "templates" | "historian" | "usage";
+export const SHELL_BOOKMARK_PAGE_IDS = [
+  "written-chat", "written-secretary", "written-groups",
+  "plugin-hikoo-library-of-ai", "cli-workbench", "plugin-hikoo-echoes-of-ai",
+  "plugin-hikoo-path-of-ai", "plugin-hikoo-gate-of-ai", "plugin-hikoo-hand-of-ai",
+  "written-templates", "market", "written-usage",
+  "written-historian", "evaluation",
+  "feedback", "settings",
+] as const;
+export type ShellBookmarkPageId = (typeof SHELL_BOOKMARK_PAGE_IDS)[number];
+
+export function normalizeLegacyBookmarkPageId(pageId: string | undefined): string | undefined {
+  if (pageId === "path-evaluation") return "evaluation";
+  if (pageId === "harness" || pageId === "plugin-hikoohq-path") return "plugin-hikoo-path-of-ai";
+  return pageId;
+}
+
+export const ONBOARDING_ACTIONS = ["write-code", "browse-templates", "new-secretary"] as const;
+export type OnboardingAction = (typeof ONBOARDING_ACTIONS)[number];
+
+export interface ShellNavigatePayload {
+  pageId?: ShellBookmarkPageId;
+  section?: ShellMainSection;
+  workspaceId?: string;
+  secretaryId?: string;
+  tab?: string;
+  itemId?: string;
+  intentId?: string;
+  intentVersion?: string;
+  intentCommit?: string;
+  action?: string;
+  firstTask?: string;
+  returnPageId?: ShellBookmarkPageId;
+  selectedHarnessId?: string;
+  cwd?: string;
+  /** Opaque L0 scenario reference attached after evaluation completes scenario sync/publish before template publish. */
+  companionScenarioRef?: ScenarioRef;
+}
+
+export interface ShellFocusPayload extends ShellNavigatePayload {
+  pageId: ShellBookmarkPageId;
+}
+
+export const HOST_MCP_STALE_EVENT = "hostMcp.stale.changed" as const;
+export const HOST_PREFERENCES_CHANGED_EVENT = "host.preferences.changed" as const;
+export const FEEDBACK_PREFILL_EVENT = "feedback.prefill" as const;
+
+export type TranscriptLayout = "bubble" | "editorial";
+export type AiContextBadgeIcon = "spark" | "bot" | "eye" | "brain" | "off";
+export const DEFAULT_CHAT_IMAGE_LIMIT = 10;
+export const MAX_CHAT_IMAGE_LIMIT = 20;
+
+export function normalizeAiContextBadgeIcon(value: unknown, fallback: AiContextBadgeIcon = "spark"): AiContextBadgeIcon {
+  return value === "spark" || value === "bot" || value === "eye" || value === "brain" || value === "off" ? value : fallback;
+}
+
+export function clampChatImageLimit(value: unknown, fallback = DEFAULT_CHAT_IMAGE_LIMIT): number {
+  return typeof value === "number" && Number.isInteger(value) ? Math.min(MAX_CHAT_IMAGE_LIMIT, Math.max(1, value)) : fallback;
+}
+
+export interface UiPreferences {
+  locale: string;
+  theme: ThemeMode;
+  density: DensityMode;
+  motion: MotionPreference;
+  sound?: boolean;
+  startupLanding?: StartupLanding;
+  lastPageId?: string;
+  sendShortcut?: SendShortcut;
+  tabTransition?: TabTransitionMode;
+  windowFrame?: WindowFrameMode;
+  transcriptLayout?: TranscriptLayout;
+  aiContextBadgeIcon?: AiContextBadgeIcon;
+  chatImageLimit?: number;
+  showEvalDistillActions?: boolean;
+  showCommunityExecutablePlugins?: boolean;
+  /**
+   * Whether installing market content sends the anonymous install count (the item ID only). On unless
+   * set to false; `HIKOO_DISABLE_INSTALL_PING=1` also turns it off.
+   */
+  marketInstallPing?: boolean;
+  confirmBeforeSave?: boolean;
+  feedbackOrb?: boolean;
+  feedbackOrbBottomRatio?: number;
+  defaultTerminalApp?: DefaultTerminalApp;
+  defaultWorkspacesDir?: string;
+}
+
+export const DEFAULT_UI_PREFERENCES: UiPreferences = Object.freeze({
+  locale: "zh-CN",
+  theme: "day",
+  density: "compact",
+  motion: "system",
+  sound: false,
+  startupLanding: "catalog",
+  sendShortcut: "enter",
+  tabTransition: "partition",
+  windowFrame: "book",
+  transcriptLayout: "bubble",
+  aiContextBadgeIcon: "spark",
+  chatImageLimit: DEFAULT_CHAT_IMAGE_LIMIT,
+  showEvalDistillActions: false,
+  showCommunityExecutablePlugins: false,
+  marketInstallPing: true,
+  confirmBeforeSave: true,
+  feedbackOrb: true,
+  defaultTerminalApp: "cli-workbench",
+});
+
+const terminalAppIds = new Set<unknown>(["cli-workbench", "auto", ...EXTERNAL_TERMINAL_APP_IDS]);
+
+function isDefaultTerminalApp(value: unknown): value is DefaultTerminalApp {
+  return terminalAppIds.has(value);
+}
+
+export function sanitizeUiPreferences(
+  input: Partial<Record<keyof UiPreferences, unknown>> | undefined,
+  base: UiPreferences = DEFAULT_UI_PREFERENCES,
+): UiPreferences {
+  const locale =
+    typeof input?.locale === "string" && input.locale.trim()
+      ? input.locale.trim()
+      : base.locale;
+  const theme: ThemeMode =
+    input?.theme === "day" || input?.theme === "night" || input?.theme === "system"
+      ? input.theme
+      : base.theme;
+  const density: DensityMode =
+    input?.density === "compact" || input?.density === "comfortable"
+      ? input.density
+      : base.density;
+  const motion: MotionPreference =
+    input?.motion === "system" || input?.motion === "reduced"
+      ? input.motion
+      : base.motion;
+  const sound = typeof input?.sound === "boolean" ? input.sound : Boolean(base.sound);
+  const startupLanding =
+    input?.startupLanding === "catalog" || input?.startupLanding === "written-chat" || input?.startupLanding === "last"
+      ? input.startupLanding
+      : base.startupLanding;
+  const sendShortcut = input?.sendShortcut === "enter" || input?.sendShortcut === "mod-enter"
+    ? input.sendShortcut
+    : base.sendShortcut;
+  const tabTransition: TabTransitionMode | undefined =
+    input?.tabTransition === "partition" || input?.tabTransition === "focusEdge" || input?.tabTransition === "none"
+      ? input.tabTransition
+      : base.tabTransition;
+  const frame = input?.windowFrame === undefined ? base.windowFrame : input.windowFrame;
+  const windowFrame = frame === "borderless" ? "borderless" : "book";
+  const transcriptLayout = input?.transcriptLayout === "bubble" || input?.transcriptLayout === "editorial"
+    ? input.transcriptLayout
+    : base.transcriptLayout;
+  const aiContextBadgeIcon = normalizeAiContextBadgeIcon(input?.aiContextBadgeIcon, base.aiContextBadgeIcon);
+  const chatImageLimit = clampChatImageLimit(input?.chatImageLimit, base.chatImageLimit);
+  const showEvalDistillActions = typeof input?.showEvalDistillActions === "boolean"
+    ? input.showEvalDistillActions
+    : base.showEvalDistillActions === true;
+  const showCommunityExecutablePlugins = typeof input?.showCommunityExecutablePlugins === "boolean"
+    ? input.showCommunityExecutablePlugins
+    : base.showCommunityExecutablePlugins === true;
+  const marketInstallPing = typeof input?.marketInstallPing === "boolean"
+    ? input.marketInstallPing
+    : base.marketInstallPing !== false;
+  const confirmBeforeSave = typeof input?.confirmBeforeSave === "boolean"
+    ? input.confirmBeforeSave
+    : base.confirmBeforeSave !== false;
+  const savedPageId = isValidPluginId(input?.lastPageId) ? input.lastPageId : base.lastPageId;
+  const lastPageId = normalizeLegacyBookmarkPageId(savedPageId);
+  const defaultTerminalApp = isDefaultTerminalApp(input?.defaultTerminalApp)
+    ? input.defaultTerminalApp
+    : base.defaultTerminalApp ?? "cli-workbench";
+  const feedbackOrb = typeof input?.feedbackOrb === "boolean" ? input.feedbackOrb : base.feedbackOrb !== false;
+  const ratio = input?.feedbackOrbBottomRatio;
+  const savedRatio = typeof ratio === "number" && Number.isFinite(ratio) ? ratio : base.feedbackOrbBottomRatio;
+  const configuredDir = input?.defaultWorkspacesDir;
+  let defaultWorkspacesDir = base.defaultWorkspacesDir;
+  if (input && Object.hasOwn(input, "defaultWorkspacesDir")) {
+    if (configuredDir == null || (typeof configuredDir === "string" && !configuredDir.trim())) {
+      defaultWorkspacesDir = undefined;
+    } else if (typeof configuredDir === "string" && configuredDir.trim().length <= 4096 && !/\p{Cc}/u.test(configuredDir)) {
+      defaultWorkspacesDir = configuredDir.trim();
+    }
+  }
+  return {
+    locale, theme, density, motion, sound, startupLanding, sendShortcut, tabTransition, windowFrame, transcriptLayout,
+    aiContextBadgeIcon, chatImageLimit, showEvalDistillActions, showCommunityExecutablePlugins, marketInstallPing, confirmBeforeSave,
+    feedbackOrb, defaultTerminalApp,
+    ...(lastPageId ? { lastPageId } : {}),
+    ...(savedRatio === undefined ? {} : { feedbackOrbBottomRatio: Math.round(Math.max(0, Math.min(1, savedRatio)) * 10_000) / 10_000 }),
+    ...(defaultWorkspacesDir === undefined ? {} : { defaultWorkspacesDir }),
+  };
+}
+
+export function uiPreferencesEqual(a: UiPreferences, b: UiPreferences): boolean {
+  return a.locale === b.locale && a.theme === b.theme && a.density === b.density &&
+    a.motion === b.motion && a.sound === b.sound && a.startupLanding === b.startupLanding &&
+    a.lastPageId === b.lastPageId && a.sendShortcut === b.sendShortcut && a.tabTransition === b.tabTransition &&
+    a.windowFrame === b.windowFrame && a.transcriptLayout === b.transcriptLayout &&
+    a.aiContextBadgeIcon === b.aiContextBadgeIcon && a.chatImageLimit === b.chatImageLimit &&
+    a.showEvalDistillActions === b.showEvalDistillActions &&
+    a.showCommunityExecutablePlugins === b.showCommunityExecutablePlugins &&
+    a.marketInstallPing === b.marketInstallPing &&
+    a.confirmBeforeSave === b.confirmBeforeSave &&
+    a.feedbackOrb === b.feedbackOrb && a.feedbackOrbBottomRatio === b.feedbackOrbBottomRatio &&
+    a.defaultTerminalApp === b.defaultTerminalApp && a.defaultWorkspacesDir === b.defaultWorkspacesDir;
+}
+
+export interface DirectoryDialogOptions {
+  title?: string;
+  defaultPath?: string;
+  createDirectory?: boolean;
+}
+
+export interface FileDialogFilter {
+  name: string;
+  extensions: string[];
+}
+
+export interface FileDialogOptions {
+  title?: string;
+  defaultPath?: string;
+  filters?: FileDialogFilter[];
+  multiSelect?: boolean;
+}
+
+export interface ShellInvokeEnvelope<TResult = unknown> {
+  ok: boolean;
+  result?: TResult;
+  error?: {
+    code: string;
+    message: string;
+    details?: Record<string, unknown>;
+  };
+}
+
+export interface ShellEmbeddedViewMount {
+  id: string;
+  url: string;
+  pluginId?: string;
+  bounds?: EmbeddedViewBounds;
+  visible?: boolean;
+}
+
+export interface ShellCapturedViewImage {
+  dataUrl: string;
+  width: number;
+  height: number;
+  /** Captured rectangle in renderer CSS pixels. */
+  bounds?: EmbeddedViewBounds;
+}
+
+export interface ShellViewsBridge {
+  mount(options: ShellEmbeddedViewMount): Promise<{ id: string; url: string }>;
+  setBounds(id: string, bounds: EmbeddedViewBounds): Promise<void>;
+  show(id: string): Promise<void>;
+  hide(id: string): Promise<void>;
+  dispose(id: string): Promise<void>;
+  capture(id: string): Promise<ShellCapturedViewImage | null>;
+}
+
+export interface SelectedDirectoryTarget {
+  path: string;
+  dev: string;
+  ino: string;
+  parentDev: string;
+  parentIno: string;
+}
+
+/** Transport-agnostic UI bridge for desktop, tablet, and future mobile/P2P shells (S-15). */
+export interface UiBridge {
+  readonly platform?: string;
+  readonly homeDir?: string;
+  readonly hikooHome?: string;
+  readonly nodeId?: string;
+  invoke<TResult = unknown>(
+    method: string,
+    params?: Record<string, unknown>,
+  ): Promise<TResult>;
+  onEvent(topic: string, listener: (payload: unknown) => void): () => void;
+  getPreferences(): Promise<UiPreferences>;
+  setPreferences(patch: Partial<UiPreferences>): Promise<UiPreferences>;
+  onPreferencesChange(listener: (prefs: UiPreferences) => void): () => void;
+  chooseDirectory?(options?: DirectoryDialogOptions): Promise<string | null>;
+  chooseDirectoryTarget?(options?: DirectoryDialogOptions): Promise<SelectedDirectoryTarget | null>;
+  chooseFile?(options?: FileDialogOptions): Promise<string[] | null>;
+  openExternal?(target: string): Promise<void>;
+  capturePage?(rect?: EmbeddedViewBounds): Promise<ShellCapturedViewImage | null>;
+  feedbackCaptureAndOpen?(originPageId?: string): Promise<boolean>;
+  setViewKeepAlive?(keepAlive: boolean, reason?: string, modalOpen?: boolean, blockingModalOpen?: boolean): Promise<void>;
+}
+
+export interface ShellHostBridge extends UiBridge {
+  readonly platform: string;
+  /** Structured response for preference updates across the Electron context bridge. */
+  setPreferencesEnvelope?(patch: Partial<UiPreferences>): Promise<ShellInvokeEnvelope<UiPreferences>>;
+  /** Structured invoke preserving error code/details across Electron contextBridge without polluting legacy invoke() messages. */
+  invokeEnvelope?<TResult = unknown>(
+    method: string,
+    params?: Record<string, unknown>,
+  ): Promise<ShellInvokeEnvelope<TResult>>;
+  chooseDirectory(options?: DirectoryDialogOptions): Promise<string | null>;
+  chooseDirectoryTarget?(options?: DirectoryDialogOptions): Promise<SelectedDirectoryTarget | null>;
+  chooseFile(options?: FileDialogOptions): Promise<string[] | null>;
+  openExternal(target: string): Promise<void>;
+  feedbackCaptureAndOpen?(originPageId?: string): Promise<boolean>;
+  readonly views?: ShellViewsBridge;
+}
+
+export interface ShellEntryConfig {
+  mode: "main" | "standalone";
+  appId: string;
+  title: string;
+  /** File directory or http(s) URL to render in the main window. */
+  entryUrl: string;
+  pluginId?: string;
+  builtinTarget?: "harness";
+  width?: number;
+  height?: number;
+  minWidth?: number;
+  minHeight?: number;
+  backgroundColor?: string;
+}
+
+export interface EmbeddedViewBounds {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}

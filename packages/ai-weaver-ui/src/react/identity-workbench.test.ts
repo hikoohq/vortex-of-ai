@@ -1,0 +1,1096 @@
+import { describe, it } from "node:test";
+import * as assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+import type { HarnessEntry } from "./harness-manager.js";
+import {
+  buildIdentityCreateDocument,
+  buildIdentityInheritanceTree,
+  buildIdentitySectionDocument,
+  buildQuickLaunchRequest,
+  createDraftFromIdentity,
+  describeIdentityOverrides,
+  evaluateIdentityPermissionSupport,
+  evaluateQuickLaunchState,
+  formatDesktopLaunchNotice,
+  formatShortDirectoryName,
+  isIdentityBasicDirty,
+  isIdentityEntranceDirty,
+  mergeSavedSectionDraft,
+  middleTruncatePath,
+  normalizeWorkbenchItem,
+  partitionIdentitiesForCombination,
+  readIdentityPermissionMode,
+  resolveBaseCoreSpecs,
+  resolveDerivedCoreSpecs,
+  resolveEffectiveContextSpec,
+  resolveHandoffResumeIds,
+  resolveInheritedContextWindow,
+  suggestForkedIdentityId,
+  type IdentityGatewaySummary,
+  type IdentityWorkbenchItem,
+} from "./identity-workbench/model.js";
+import {
+  buildMigrationRecoveryRequest,
+  classifyTerminalSeq,
+  countRunningWorkbenchSessions,
+  extractMigrationRetryRecordId,
+  formatWorkbenchCapsuleLabel,
+  isWorkbenchTerminalSession,
+  markWorkbenchSessionExited,
+  mergeWorkbenchSessionList,
+  partitionCliLaunchCards,
+  upsertWorkbenchSession,
+  type WorkbenchTerminalSession,
+} from "../terminal/cli-workbench-model.js";
+import { createI18n, i18n } from "../i18n.js";
+import { createDialogStack } from "./dialog-stack.js";
+import { formatVortexError } from "./errors.js";
+
+const __dirname = dirname(fileURLToPath(import.meta.url));
+const stylesDir = join(__dirname, "..", "..", "styles");
+
+function makeHarness(id: string, targetId = "claude-code-cli", name = id): HarnessEntry {
+  return {
+    id,
+    name,
+    targetId,
+    entryPath: `/usr/local/bin/${targetId}`,
+    available: true,
+    granted: true,
+    resolvedEntry: `/usr/local/bin/${targetId}`,
+    usedBy: [],
+  };
+}
+
+function makeDerived(
+  id: string,
+  harnessId: string,
+  overrides: Partial<IdentityWorkbenchItem> = {},
+): IdentityWorkbenchItem {
+  return normalizeWorkbenchItem({
+    ref: { identity: id },
+    id,
+    name: overrides.name ?? id,
+    default: false,
+    harnessId,
+    userTags: overrides.userTags ?? [],
+    fromMarket: false,
+    marketCategories: [],
+    issues: overrides.issues ?? [],
+    document: {
+      specVersion: "1",
+      harness: harnessId,
+      name: overrides.name ?? id,
+      ...(overrides.gateway ? { gateway: overrides.gateway } : {}),
+      ...(overrides.accountId ? { accountId: overrides.accountId } : {}),
+      ...(overrides.model ? { model: overrides.model } : {}),
+      ...(overrides.reasoningEffort ? { reasoningEffort: overrides.reasoningEffort } : {}),
+      ...(overrides.permissionMode ? { permissionMode: overrides.permissionMode } : {}),
+      ...(overrides.tools ? { tools: overrides.tools } : {}),
+      ...(overrides.systemPrompt ? { systemPrompt: overrides.systemPrompt } : {}),
+    },
+    ...overrides,
+  });
+}
+
+describe("IdentityWorkbench pure model", () => {
+  it("groups derived identities under base harnesses and isolates missing-base orphans", () => {
+    const harnesses = [makeHarness("claude", "claude-code-cli", "Claude Code"), makeHarness("codex", "codex-cli", "Codex")];
+    const identities = [
+      makeDerived("frontend", "claude", { name: "Frontend Dev", model: "claude-sonnet-4" }),
+      makeDerived("reviewer", "claude", { name: "Code Reviewer", gateway: "gw-1" }),
+      makeDerived("orphan-bot", "deleted-harness", { name: "Orphan Bot" }),
+    ];
+
+    const groups = buildIdentityInheritanceTree(harnesses, identities, { query: "" });
+    assert.equal(groups.length, 3);
+    assert.equal(groups[0].harnessId, "claude");
+    assert.deepEqual(groups[0].children.map((c) => c.id), ["reviewer", "frontend"]);
+    assert.equal(groups[1].harnessId, "codex");
+    assert.equal(groups[1].children.length, 0);
+    assert.equal(groups[2].isOrphan, true);
+    assert.deepEqual(groups[2].children.map((c) => c.id), ["orphan-bot"]);
+  });
+
+  it("summarizes override chips relative to base harness", () => {
+    const gwMap = new Map<string, IdentityGatewaySummary>([
+      ["gw-deepseek", { id: "gw-deepseek", name: "DeepSeek", protocol: "openai-chat" }],
+    ]);
+    const item = makeDerived("arch", "codex", {
+      gateway: "gw-deepseek",
+      model: "deepseek-chat",
+      reasoningEffort: "high",
+      tools: [{ kind: "combination", id: "web-kit" }, { kind: "skill", id: "emil" }],
+      systemPrompt: "Be concise.",
+    });
+    const chips = describeIdentityOverrides(item, new Map(), gwMap);
+    assert.deepEqual(chips.map((c) => c.key), ["supply", "model", "effort", "tools", "prompt"]);
+    assert.equal(chips[0].tone, "accent");
+  });
+
+  it("handles permissionMode draft dirty check, inherit stripping, override chip priority, and capability-driven support", () => {
+    const gwMap = new Map<string, IdentityGatewaySummary>([
+      ["gw-1", { id: "gw-1", name: "Primary", protocol: "openai-chat" }],
+    ]);
+    assert.equal(readIdentityPermissionMode(undefined), "inherit");
+    assert.equal(readIdentityPermissionMode({ permissionMode: "bogus" }), "inherit");
+    assert.equal(readIdentityPermissionMode({ permissionMode: "edits" }), "edits");
+
+    const baseItem = makeDerived("builder", "claude", { gateway: "gw-1", permissionMode: "full-access" });
+    const fullChips = describeIdentityOverrides(baseItem, new Map(), gwMap);
+    assert.equal(fullChips[0]?.key, "permission");
+    assert.equal(fullChips[0]?.tone, "warn");
+    assert.equal(fullChips[1]?.key, "supply");
+
+    const editsItem = makeDerived("editor", "claude", { permissionMode: "edits" });
+    assert.deepEqual(
+      describeIdentityOverrides(editsItem, new Map(), gwMap).map((c) => [c.key, c.tone]),
+      [["permission", "accent"]],
+    );
+    const roItem = makeDerived("auditor", "claude", { permissionMode: "read-only" });
+    assert.deepEqual(
+      describeIdentityOverrides(roItem, new Map(), gwMap).map((c) => [c.key, c.tone]),
+      [["permission", "default"]],
+    );
+
+    const draft = createDraftFromIdentity("claude", baseItem);
+    assert.equal(draft.permissionMode, "full-access");
+    assert.equal(isIdentityBasicDirty(draft, baseItem), false);
+
+    const resetToInherit = { ...draft, permissionMode: "inherit" as const };
+    assert.equal(isIdentityBasicDirty(resetToInherit, baseItem), true);
+    assert.equal(isIdentityEntranceDirty(resetToInherit, baseItem), true);
+    assert.equal(isIdentityEntranceDirty(draft, baseItem), false);
+    const savedDoc = buildIdentitySectionDocument(resetToInherit, baseItem, "basic");
+    assert.equal("permissionMode" in savedDoc, false);
+
+    // D1-10: editing/renaming a non-market identity preserves public open-format tags, categories, and x-* extensions.
+    const taggedItem = makeDerived("tagged", "claude", {
+      name: "Original Name",
+      document: {
+        specVersion: "1",
+        harness: "claude",
+        name: "Original Name",
+        tags: ["coding", "local"],
+        categories: ["engineering"],
+        "x-keep": "preserved",
+        userTags: ["legacy-personal"],
+        localCategories: ["legacy-local"],
+      },
+    });
+    const renamedDoc = buildIdentitySectionDocument(
+      { ...createDraftFromIdentity("claude", taggedItem), name: "Renamed" },
+      taggedItem,
+      "basic",
+    );
+    assert.equal(renamedDoc.name, "Renamed");
+    assert.deepEqual(renamedDoc.tags, ["coding", "local"]);
+    assert.deepEqual(renamedDoc.categories, ["engineering"]);
+    assert.equal(renamedDoc["x-keep"], "preserved");
+    assert.equal("userTags" in renamedDoc, false);
+    assert.equal("localCategories" in renamedDoc, false);
+
+    const createInherit = buildIdentityCreateDocument(createDraftFromIdentity("claude"));
+    assert.equal("permissionMode" in createInherit, false);
+    const createEdits = buildIdentityCreateDocument({
+      ...createDraftFromIdentity("claude"),
+      id: "dev",
+      permissionMode: "edits",
+    });
+    assert.equal(createEdits.permissionMode, "edits");
+
+    assert.deepEqual(evaluateIdentityPermissionSupport("full-access", undefined), {
+      known: false,
+      supported: true,
+      supportedModes: [],
+    });
+    assert.equal(
+      evaluateIdentityPermissionSupport("read-only", { permissionModes: ["read-only", "edits", "full-access"] }).supported,
+      true,
+    );
+    assert.equal(
+      evaluateIdentityPermissionSupport("full-access", { permissionModes: ["full-access"] }).supported,
+      true,
+    );
+    assert.deepEqual(
+      evaluateIdentityPermissionSupport("read-only", { permissionModes: ["full-access"] }),
+      { known: true, supported: false, supportedModes: ["full-access"] },
+    );
+    assert.deepEqual(
+      evaluateIdentityPermissionSupport("edits", { permissionModes: undefined }),
+      { known: true, supported: false, supportedModes: [] },
+    );
+    assert.equal(
+      evaluateIdentityPermissionSupport("inherit", { permissionModes: undefined }).supported,
+      true,
+    );
+
+    const pendingDowngrade = { ...draft, permissionMode: "read-only" as const, systemPrompt: "Updated prompt" };
+    const savedTools = makeDerived("builder", "claude", {
+      gateway: "gw-1",
+      permissionMode: "full-access",
+      systemPrompt: "Updated prompt",
+    });
+    const afterToolsSave = mergeSavedSectionDraft(
+      pendingDowngrade,
+      createDraftFromIdentity("claude", savedTools),
+      "toolsPrompt",
+      baseItem,
+    );
+    assert.equal(afterToolsSave.permissionMode, "read-only");
+    assert.equal(afterToolsSave.systemPrompt, "Updated prompt");
+    assert.equal(isIdentityEntranceDirty(afterToolsSave, savedTools), true);
+
+    const savedBasic = makeDerived("builder", "claude", { gateway: "gw-1", permissionMode: "read-only" });
+    const afterBasicSave = mergeSavedSectionDraft(
+      pendingDowngrade,
+      createDraftFromIdentity("claude", savedBasic),
+      "basic",
+      baseItem,
+    );
+    assert.equal(afterBasicSave.permissionMode, "read-only");
+    assert.equal(afterBasicSave.systemPrompt, "Updated prompt");
+  });
+
+  it("partitions identities for combination quick launch (zero temp override) & suggests unique IDs", () => {
+    const mounted = makeDerived("dev-a", "claude", {
+      tools: [{ kind: "combination", id: "ui-polish-kit" }],
+    });
+    const plain = makeDerived("dev-b", "claude", { tools: [] });
+    const part = partitionIdentitiesForCombination([plain, mounted], "ui-polish-kit");
+    assert.deepEqual(part.mounted.map((i) => i.id), ["dev-a"]);
+    assert.deepEqual(part.others.map((i) => i.id), ["dev-b"]);
+
+    const existing = new Set(["dev-b-ui-polish-kit"]);
+    const suggested = suggestForkedIdentityId("dev-b", "ui-polish-kit", existing);
+    assert.equal(suggested, "dev-b-ui-polish-kit-2");
+    assert.match(suggested, /^[a-z0-9][a-z0-9_-]*$/);
+  });
+
+  it("formats short directory names & middle truncates long paths cleanly", () => {
+    assert.equal(formatShortDirectoryName("/Users/alice/projects/vortex-of-ai/"), "vortex-of-ai");
+    const longPath = "/Users/aleksandra-wisniewska/workspace/very-deep-monorepo/packages/sub-app";
+    const truncated = middleTruncatePath(longPath, 36);
+    assert.ok(truncated.length <= 36);
+    assert.ok(truncated.includes("…"));
+    assert.ok(truncated.endsWith("sub-app"));
+  });
+
+  it("forwards nativeSessionId for Echoes native handoff (--resume) and prefers recordId for managed sessions", () => {
+    const ref = { harness: "claude" } as const;
+    const nativeResume = resolveHandoffResumeIds({ mode: "handoff", lockedIdentity: ref, targetRef: ref, nativeSessionId: "nat-session-42" });
+    assert.deepEqual(nativeResume, { nativeSessionId: "nat-session-42" });
+    assert.deepEqual(buildQuickLaunchRequest({ terminalApp: "cli-workbench", targetRef: ref, cwd: "/work/repo", ...nativeResume }), {
+      method: "sessions.openTui",
+      params: { surface: "workbench", harness: "claude", cwd: "/work/repo", nativeSessionId: "nat-session-42" },
+    });
+    assert.deepEqual(buildQuickLaunchRequest({ terminalApp: "iterm2", targetRef: ref, cwd: "/work/repo", ...nativeResume }), {
+      method: "sessions.openTuiExternal",
+      params: { terminalApp: "iterm2", harness: "claude", cwd: "/work/repo", nativeSessionId: "nat-session-42" },
+    });
+
+    const recordResume = resolveHandoffResumeIds({ mode: "handoff", lockedIdentity: ref, targetRef: ref, recordId: "rec-9", nativeSessionId: "nat-session-9" });
+    assert.deepEqual(recordResume, { recordId: "rec-9" });
+    assert.deepEqual(buildQuickLaunchRequest({ terminalApp: "cli-workbench", targetRef: ref, cwd: "/work/repo", ...recordResume }), {
+      method: "sessions.openTui",
+      params: { surface: "workbench", recordId: "rec-9" },
+    });
+    assert.deepEqual(resolveHandoffResumeIds({ mode: "identity", lockedIdentity: { identity: "arch" }, targetRef: { identity: "arch" }, recordId: "rec-9", nativeSessionId: "nat-9" }), {});
+  });
+
+  it("evaluates all 8 unified quick-launch capability/route states and builds desktop requests honestly", () => {
+    const baseInput = {
+      hasTarget: true,
+      routeMode: "native" as const,
+      isHandoffResume: false,
+      isCombination: false,
+      preferredTerminal: "cli-workbench" as const,
+      selectedTarget: "cli-workbench" as const,
+    };
+
+    // 1. Pure CLI
+    const pureCli = evaluateQuickLaunchState({ ...baseInput, capabilities: { openTui: true, openDesktop: false } });
+    assert.deepEqual(
+      [pureCli.canLaunch, pureCli.canTui, pureCli.canDesktop, pureCli.resolvedTarget, pureCli.requiresCwd],
+      [true, true, false, "cli-workbench", true],
+    );
+
+    // 2. Pure Desktop supporting directory (auto-selects native-desktop, cwd optional)
+    const pureDesktopDir = evaluateQuickLaunchState({
+      ...baseInput,
+      capabilities: { openTui: false, openDesktop: true, openDesktopDirectory: true },
+    });
+    assert.deepEqual(
+      [pureDesktopDir.canLaunch, pureDesktopDir.resolvedTarget, pureDesktopDir.showCwdField, pureDesktopDir.requiresCwd, pureDesktopDir.showDesktopNoDirNotice],
+      [true, "native-desktop", true, false, false],
+    );
+
+    // 3. Pure Desktop NOT supporting directory (hides cwd, shows no-dir notice)
+    const pureDesktopNoDir = evaluateQuickLaunchState({
+      ...baseInput,
+      capabilities: { openTui: false, openDesktop: true, openDesktopDirectory: false },
+    });
+    assert.deepEqual(
+      [pureDesktopNoDir.canLaunch, pureDesktopNoDir.resolvedTarget, pureDesktopNoDir.showCwdField, pureDesktopNoDir.requiresCwd, pureDesktopNoDir.showDesktopNoDirNotice],
+      [true, "native-desktop", false, false, true],
+    );
+
+    // 4. Dual capability (native): defaults to terminal, allows switching to native-desktop
+    const dualDefault = evaluateQuickLaunchState({
+      ...baseInput,
+      capabilities: { openTui: true, tuiResume: true, openDesktop: true, openDesktopDirectory: true },
+    });
+    assert.deepEqual([dualDefault.canLaunch, dualDefault.resolvedTarget, dualDefault.desktopSelectable], [true, "cli-workbench", true]);
+    const dualDesktop = evaluateQuickLaunchState({
+      ...baseInput,
+      capabilities: { openTui: true, tuiResume: true, openDesktop: true, openDesktopDirectory: true },
+      selectedTarget: "native-desktop",
+    });
+    assert.deepEqual([dualDesktop.canLaunch, dualDesktop.resolvedTarget, dualDesktop.effectiveIsDesktop, dualDesktop.requiresCwd], [true, "native-desktop", true, false]);
+
+    // 5. Dual capability + gateway/account: falls back from native-desktop to terminal, never locks CLI!
+    for (const routeMode of ["gateway", "account"] as const) {
+      const dualIsolated = evaluateQuickLaunchState({
+        ...baseInput,
+        routeMode,
+        capabilities: { openTui: true, openDesktop: true },
+        selectedTarget: "native-desktop",
+      });
+      assert.deepEqual(
+        [dualIsolated.canLaunch, dualIsolated.resolvedTarget, dualIsolated.desktopSelectable, dualIsolated.desktopDisabledReason],
+        [true, "cli-workbench", false, routeMode],
+      );
+    }
+
+    // 6. Pure desktop + gateway/account: blocked with explicit physical boundary reason
+    const pureDesktopGw = evaluateQuickLaunchState({
+      ...baseInput,
+      routeMode: "gateway",
+      capabilities: { openTui: false, openDesktop: true },
+    });
+    assert.deepEqual([pureDesktopGw.canLaunch, pureDesktopGw.blockReason], [false, "pure-desktop-gateway"]);
+    const pureDesktopAcc = evaluateQuickLaunchState({
+      ...baseInput,
+      routeMode: "account",
+      capabilities: { openTui: false, openDesktop: true },
+    });
+    assert.deepEqual([pureDesktopAcc.canLaunch, pureDesktopAcc.blockReason], [false, "pure-desktop-account"]);
+
+    // 7. Historical handoff resume: requires tuiResume, excludes desktop;
+    // only recordId skips cwd while nativeSessionId-only handoff still requires cwd (Bull-9)
+    const handoffNoResume = evaluateQuickLaunchState({
+      ...baseInput,
+      isHandoffResume: true,
+      isRecordResume: false,
+      capabilities: { openTui: true, tuiResume: false, openDesktop: true },
+    });
+    assert.deepEqual(
+      [handoffNoResume.canLaunch, handoffNoResume.canDesktop, handoffNoResume.showCwdField, handoffNoResume.blockReason],
+      [false, false, false, "handoff-resume-unsupported"],
+    );
+    const handoffNativeOnly = evaluateQuickLaunchState({
+      ...baseInput,
+      isHandoffResume: true,
+      isRecordResume: false,
+      capabilities: { openTui: true, tuiResume: true, openDesktop: true },
+      selectedTarget: "native-desktop",
+    });
+    assert.deepEqual(
+      [handoffNativeOnly.canLaunch, handoffNativeOnly.canDesktop, handoffNativeOnly.resolvedTarget, handoffNativeOnly.showCwdField, handoffNativeOnly.requiresCwd],
+      [true, false, "cli-workbench", true, true],
+    );
+    const handoffRecordOk = evaluateQuickLaunchState({
+      ...baseInput,
+      isHandoffResume: true,
+      isRecordResume: true,
+      capabilities: { openTui: true, tuiResume: true, openDesktop: true },
+      selectedTarget: "native-desktop",
+    });
+    assert.deepEqual(
+      [handoffRecordOk.canLaunch, handoffRecordOk.showCwdField, handoffRecordOk.requiresCwd],
+      [true, false, false],
+    );
+    const handoffRecordNoTarget = evaluateQuickLaunchState({
+      ...baseInput,
+      hasTarget: false,
+      isHandoffResume: true,
+      isRecordResume: true,
+      capabilities: undefined,
+      selectedTarget: "native-desktop",
+    });
+    assert.deepEqual(
+      [handoffRecordNoTarget.canLaunch, handoffRecordNoTarget.resolvedTarget, handoffRecordNoTarget.showCwdField, handoffRecordNoTarget.requiresCwd],
+      [true, "cli-workbench", false, false],
+    );
+
+    // 8. Neither supported + combination desktop warning
+    const neither = evaluateQuickLaunchState({ ...baseInput, capabilities: { openTui: false, openDesktop: false } });
+    assert.deepEqual([neither.canLaunch, neither.blockReason], [false, "engine-unsupported"]);
+
+    const comboDesktop = evaluateQuickLaunchState({
+      ...baseInput,
+      isCombination: true,
+      capabilities: { openTui: true, openDesktop: true },
+      selectedTarget: "native-desktop",
+    });
+    assert.equal(comboDesktop.showCombinationDesktopWarning, true);
+
+    // 9. Windows embedded-terminal degradation: cli-workbench redirects to external terminal, never sessions.openTui
+    const winCliWithExternal = evaluateQuickLaunchState({
+      ...baseInput,
+      capabilities: { openTui: true, openDesktop: false },
+      embeddedTerminalSupported: false,
+      hasLaunchableExternalTerminal: true,
+    });
+    assert.deepEqual(
+      [winCliWithExternal.canLaunch, winCliWithExternal.canTui, winCliWithExternal.resolvedTarget, winCliWithExternal.blockReason],
+      [true, true, "auto", null],
+    );
+    assert.deepEqual(
+      buildQuickLaunchRequest({ terminalApp: winCliWithExternal.resolvedTarget!, targetRef: { harness: "claude" }, cwd: "C:\\work\\app" }),
+      { method: "sessions.openTuiExternal", params: { terminalApp: "auto", harness: "claude", cwd: "C:\\work\\app" } },
+    );
+    const winCliExplicitWt = evaluateQuickLaunchState({
+      ...baseInput,
+      capabilities: { openTui: true, openDesktop: false },
+      selectedTarget: "windows-terminal",
+      embeddedTerminalSupported: false,
+      hasLaunchableExternalTerminal: true,
+      availableExternalTerminalIds: ["windows-terminal", "powershell"],
+    });
+    assert.deepEqual(
+      [winCliExplicitWt.canLaunch, winCliExplicitWt.resolvedTarget],
+      [true, "windows-terminal"],
+    );
+    const winCliStalePreference = evaluateQuickLaunchState({
+      ...baseInput,
+      capabilities: { openTui: true, openDesktop: false },
+      preferredTerminal: "windows-terminal",
+      selectedTarget: "windows-terminal",
+      embeddedTerminalSupported: false,
+      hasLaunchableExternalTerminal: true,
+      availableExternalTerminalIds: ["powershell"],
+    });
+    assert.deepEqual(
+      [winCliStalePreference.canLaunch, winCliStalePreference.resolvedTarget],
+      [true, "auto"],
+    );
+    const winCliNoExternal = evaluateQuickLaunchState({
+      ...baseInput,
+      capabilities: { openTui: true, openDesktop: false },
+      embeddedTerminalSupported: false,
+      hasLaunchableExternalTerminal: false,
+    });
+    assert.deepEqual(
+      [winCliNoExternal.canLaunch, winCliNoExternal.canTui, winCliNoExternal.resolvedTarget, winCliNoExternal.blockReason],
+      [false, false, null, "terminal-platform-unsupported"],
+    );
+    const winDualNoExternal = evaluateQuickLaunchState({
+      ...baseInput,
+      capabilities: { openTui: true, openDesktop: true, openDesktopDirectory: true },
+      embeddedTerminalSupported: false,
+      hasLaunchableExternalTerminal: false,
+    });
+    assert.deepEqual(
+      [winDualNoExternal.canLaunch, winDualNoExternal.canTui, winDualNoExternal.resolvedTarget],
+      [true, false, "native-desktop"],
+    );
+    const winRecordNoTarget = evaluateQuickLaunchState({
+      ...baseInput,
+      hasTarget: false,
+      isHandoffResume: true,
+      isRecordResume: true,
+      capabilities: undefined,
+      embeddedTerminalSupported: false,
+      hasLaunchableExternalTerminal: true,
+    });
+    assert.deepEqual([winRecordNoTarget.canLaunch, winRecordNoTarget.resolvedTarget], [true, "auto"]);
+    const winRecordNoExternal = evaluateQuickLaunchState({
+      ...baseInput,
+      hasTarget: false,
+      isHandoffResume: true,
+      isRecordResume: true,
+      capabilities: undefined,
+      embeddedTerminalSupported: false,
+      hasLaunchableExternalTerminal: false,
+    });
+    assert.deepEqual(
+      [winRecordNoExternal.canLaunch, winRecordNoExternal.resolvedTarget, winRecordNoExternal.blockReason],
+      [false, null, "terminal-platform-unsupported"],
+    );
+
+    // Desktop RPC builder respects cwd & openDesktopDirectory=false
+    assert.deepEqual(
+      buildQuickLaunchRequest({ terminalApp: "native-desktop", targetRef: { harness: "cursor" }, cwd: "/work/app", supportsDesktopDirectory: true }),
+      { method: "locations.openDesktop", params: { harness: "cursor", cwd: "/work/app" } },
+    );
+    assert.deepEqual(
+      buildQuickLaunchRequest({ terminalApp: "native-desktop", targetRef: { harness: "cursor" }, cwd: "   ", supportsDesktopDirectory: true }),
+      { method: "locations.openDesktop", params: { harness: "cursor" } },
+    );
+    assert.deepEqual(
+      buildQuickLaunchRequest({ terminalApp: "native-desktop", targetRef: { harness: "ag" }, cwd: "/work/app", supportsDesktopDirectory: false }),
+      { method: "locations.openDesktop", params: { harness: "ag" } },
+    );
+
+    assert.equal(formatDesktopLaunchNotice({ cwd: "/work/app", directoryApplied: true }).tone, "ok");
+    assert.equal(formatDesktopLaunchNotice({ cwd: "/work/app", directoryApplied: false }).tone, "info");
+    assert.equal(formatDesktopLaunchNotice({}).tone, "ok");
+  });
+});
+
+describe("CliWorkbench pure session state", () => {
+  const makeSession = (id: string, cwd: string, status: "running" | "exited" = "running"): WorkbenchTerminalSession => ({
+    terminalId: id,
+    kind: "tui",
+    title: "Claude",
+    cwd,
+    cols: 120,
+    rows: 36,
+    status,
+    createdAt: "2026-12-05T09:00:00.000Z",
+    meta: { workbench: true, identityId: "neon1", identityName: "Neon1 Architect", harnessId: "claude" },
+  });
+
+  it("keeps same-identity multi-directory capsules separate and preserves exited sessions until closed", () => {
+    const s1 = makeSession("term-1", "/work/repo-a");
+    const s2 = makeSession("term-2", "/work/repo-b");
+    const nonWorkbench: WorkbenchTerminalSession = {
+      ...s1,
+      terminalId: "inline-1",
+      meta: { inline: true, workspaceId: "ws-1" },
+    };
+
+    assert.equal(isWorkbenchTerminalSession(s1), true);
+    assert.equal(isWorkbenchTerminalSession(nonWorkbench), false);
+
+    let list = upsertWorkbenchSession([], s1);
+    list = upsertWorkbenchSession(list, s2);
+    list = upsertWorkbenchSession(list, nonWorkbench);
+    assert.equal(list.length, 2);
+    assert.equal(countRunningWorkbenchSessions(list), 2);
+
+    list = markWorkbenchSessionExited(list, {
+      terminalId: "term-1",
+      exitCode: 1,
+      signal: null,
+      exitedAt: "2026-12-05T09:05:00.000Z",
+    });
+    assert.equal(countRunningWorkbenchSessions(list), 1);
+
+    // Server refresh omitting already-exited term-1 must retain it until user dismisses;
+    // authoritative reconnect trusts the server list so closed ghosts do not revive.
+    const merged = mergeWorkbenchSessionList(list, [s2], new Set());
+    assert.equal(merged.length, 2);
+    assert.equal(merged.find((s) => s.terminalId === "term-1")?.status, "exited");
+    assert.deepEqual(mergeWorkbenchSessionList(list, [s2], new Set(), { authoritative: true }).map((s) => s.terminalId), ["term-2"]);
+
+    // Global close event with removed: true removes the capsule across all windows immediately.
+    const afterGlobalClose = markWorkbenchSessionExited(merged, {
+      terminalId: "term-1",
+      exitCode: 1,
+      signal: null,
+      exitedAt: "2026-12-05T09:06:00.000Z",
+      removed: true,
+    });
+    assert.equal(afterGlobalClose.length, 1);
+    assert.equal(afterGlobalClose[0]?.terminalId, "term-2");
+
+    const label = formatWorkbenchCapsuleLabel(s2);
+    assert.equal(label.identityLabel, "Neon1 Architect");
+    assert.equal(label.dirShort, "repo-b");
+
+    // P1-3 seq gap & explicit resync trigger re-attach without rendering a truncated stream.
+    assert.equal(classifyTerminalSeq(null, 1), "ignore");
+    assert.equal(classifyTerminalSeq(10, 10), "ignore");
+    assert.equal(classifyTerminalSeq(10, 11), "apply");
+    assert.equal(classifyTerminalSeq(10, 12), "gap");
+    assert.equal(classifyTerminalSeq(22, 22, true), "gap");
+    assert.equal(classifyTerminalSeq(22, 30, true), "gap");
+
+    // P1-5 failed migration preserves recordId and targets record-based resume / external retry.
+    const errWithRecord = Object.assign(new Error("move failed"), { details: { recordId: "rec-orig" } });
+    assert.equal(extractMigrationRetryRecordId(errWithRecord, "rec-fallback"), "rec-orig");
+    assert.equal(extractMigrationRetryRecordId(new Error("plain"), "rec-fallback"), "rec-fallback");
+    assert.deepEqual(buildMigrationRecoveryRequest("resume", "rec-orig"), {
+      method: "sessions.openTui",
+      params: { surface: "workbench", recordId: "rec-orig" },
+    });
+    assert.deepEqual(buildMigrationRecoveryRequest("retryExternal", "rec-orig", "iterm2"), {
+      method: "sessions.openTuiExternal",
+      params: { terminalApp: "iterm2", recordId: "rec-orig" },
+    });
+  });
+
+  it("tracks anchored overlay count without pushing modals (P0-5) and resolves EN strings (P2-2/P2-3)", () => {
+    const stack = createDialogStack();
+    let notifications = 0;
+    const unsub = stack.subscribe(() => { notifications += 1; });
+    const release = stack.registerOverlay();
+    assert.equal(stack.size(), 0);
+    assert.equal(stack.overlayCount(), 1);
+    release();
+    release(); // idempotent
+    assert.equal(stack.overlayCount(), 0);
+    assert.equal(notifications, 2);
+    unsub();
+    stack.destroy();
+
+    const en = createI18n({ initialLocale: "en", observeDom: false });
+    for (const key of [
+      "shared.identity.saved",
+      "shared.identity.issue.accountMissingTitle",
+      "shared.identity.fieldPermission",
+      "shared.identity.perm.inherit",
+      "shared.identity.perm.readOnly",
+      "shared.identity.perm.edits",
+      "shared.identity.perm.fullAccess",
+      "shared.identity.perm.fullAccessWarnTitle",
+      "shared.identity.perm.fallbackReadOnly",
+      "shared.identity.perm.fallbackNone",
+      "shared.identity.perm.fallbackPartial",
+      "shared.identity.override.permFullAccess",
+      "shared.launch.cwdRememberHint",
+      "shared.launch.resumeRecordTitle",
+      "shared.tui.unsupportedHint",
+      "shared.tui.resumeUnsupportedHint",
+      "shared.tui.desktopOnlyBadge",
+      "shared.launch.targetDesktop",
+      "shared.launch.targetDesktopGatewayDisabled",
+      "shared.launch.targetDesktopAccountDisabled",
+      "shared.launch.unsupportedHint",
+      "shared.launch.desktopGatewayBoundary",
+      "shared.launch.desktopAccountBoundary",
+      "shared.launch.desktopPureGatewayBoundary",
+      "shared.launch.desktopPureAccountBoundary",
+      "shared.launch.desktopComboBoundary",
+      "shared.launch.desktopComboBoundaryPureDesktop",
+      "shared.launch.desktopNoDirNotice",
+      "shared.launch.cwdDesktopOptionalHint",
+      "shared.launch.desktopOpenedWithDirNotice",
+      "shared.launch.desktopOpenedNoDirNotice",
+      "shared.launch.errDesktopOpenFailed",
+      "shared.launch.ctaLaunchDesktop",
+      "shared.identity.baseLaunchDesktopNoDirSub",
+      "shared.identity.baseLaunchUnsupportedSub",
+      "shared.identity.secLaunchSubUnified",
+      "shared.identity.secLaunchSubDesktopDir",
+      "shared.identity.secLaunchSubDesktopNoDir",
+      "shared.identity.secLaunchSubDesktopBlocked",
+      "shared.identity.secLaunchSubUnsupported",
+      "shared.identity.launchUnifiedPrimary",
+      "shared.identity.launchDesktopPrimary",
+      "shared.identity.launchDesktopDirect",
+      "shared.action.close",
+      "shared.cli.desktopOnlyCardHint",
+      "shared.launch.terminalWorkbenchUnsupported",
+      "shared.launch.terminalAutoRecommended",
+      "shared.launch.windowsExternalNotice",
+      "shared.launch.windowsExternalNoticeGeneric",
+      "shared.launch.windowsNoTerminalBlock",
+      "shared.launch.externalOverrideHint",
+      "shared.launch.shellDebugExternal",
+      "shared.cli.externalModePill",
+      "shared.cli.windowsExternalBanner",
+      "shared.cli.windowsExternalBannerGeneric",
+      "shared.cli.windowsNoExternalBanner",
+      "shared.cli.launchExternalShort",
+      "shared.cli.launchExternalCardTitle",
+      "shared.cli.externalLaunchedNotice",
+      "shared.cli.openExternalLaunch",
+      "shared.cli.desktopOnlyBarHint",
+      "shared.cli.desktopOnlyEmptyTitle",
+      "shared.cli.desktopOnlyEmptyText",
+      "shared.cli.noTuiIdentitiesYet",
+      "shared.cli.gotoPathOfAi",
+      "shared.identity.specs.aria",
+      "shared.identity.specs.provider",
+      "shared.identity.specs.model",
+      "shared.identity.specs.effort",
+      "shared.identity.specs.context",
+      "shared.identity.specs.inheritedTag",
+      "shared.identity.specs.engineDefault",
+      "shared.identity.specs.unsupported",
+      "shared.identity.specs.contextUndeclared",
+      "shared.identity.specs.contextFollowDefault",
+      "shared.identity.specs.contextUndeclaredFull",
+      "shared.quota.resetElapsed",
+      "shared.quota.resetElapsedTip",
+      "shared.quota.slotTitle",
+      "shared.quota.emptyCompactHint",
+    ]) {
+      const val = en.translate(key);
+      assert.ok(val !== key && !/[\u4e00-\u9fff]/.test(val), `Expected EN translation for ${key}, got ${val}`);
+    }
+    const prevLocale = i18n.get();
+    try {
+      i18n.set("zh-CN");
+      assert.match(
+        formatVortexError({ code: "NOT_SUPPORTED", details: { code: "TERMINAL_PLATFORM_UNSUPPORTED" } }),
+        /Windows.*外部终端/,
+      );
+      i18n.set("en");
+      assert.match(
+        formatVortexError({ code: "NOT_SUPPORTED", details: { code: "TERMINAL_PLATFORM_UNSUPPORTED" } }),
+        /Windows.*external terminal/i,
+      );
+    } finally {
+      i18n.set(prevLocale);
+    }
+    assert.equal(/Claude Code \/ Codex \/ OpenCode/.test(en.translate("shared.tui.unsupportedHint")), false);
+    assert.equal(en.translate("shared.identity.desktopRouteDisabledShort"), "shared.identity.desktopRouteDisabledShort");
+    assert.equal(en.translate("shared.launch.desktopOverrideHint"), "shared.launch.desktopOverrideHint");
+    en.destroy();
+  });
+});
+
+describe("UI craft CSS static red-line audit (identity-workbench.css + terminal.css + harness-accounts.css)", () => {
+  for (const filename of ["identity-workbench.css", "terminal.css", "harness-accounts.css"]) {
+    it(`${filename} obeys zero-hex, zero transition:all, zero scale(0) rules`, () => {
+      const css = readFileSync(join(stylesDir, filename), "utf8");
+      assert.equal(/#[0-9a-fA-F]{3,8}\b/.test(css), false, `${filename} must not hardcode hex colors`);
+      assert.equal(/transition\s*:\s*all\b/i.test(css), false, `${filename} must not use transition: all`);
+      assert.equal(/scale\(\s*0\s*\)/.test(css), false, `${filename} must not animate from scale(0)`);
+      assert.equal(/prefers-reduced-motion/.test(css), true, `${filename} must honor prefers-reduced-motion`);
+      if (filename === "identity-workbench.css") {
+        assert.equal(
+          css.includes(':root[data-sp-reduced-motion="true"] .sp-idw-perm-card'),
+          true,
+          `${filename} must honor data-sp-reduced-motion="true" on .sp-idw-perm-card`,
+        );
+      }
+    });
+  }
+});
+
+describe("R2 CLI launch card partitioning & R3A 4-core-specs resolution", () => {
+  it("partitionCliLaunchCards keeps only TUI-launchable cards and counts desktop-only identities separately", () => {
+    const cards = [
+      { key: "harness:codex", tuiSupported: true, desktopSupported: false },
+      { key: "harness:antigravity", tuiSupported: false, desktopSupported: true },
+      { key: "identity:dev", tuiSupported: true, desktopSupported: false },
+      { key: "harness:workbuddy", tuiSupported: false, desktopSupported: true },
+      { key: "harness:legacy", tuiSupported: false, desktopSupported: false },
+    ];
+    const part = partitionCliLaunchCards(cards, 6);
+    assert.deepEqual(part.launchable.map((c) => c.key), ["harness:codex", "identity:dev"]);
+    assert.equal(part.desktopOnlyCount, 2);
+    assert.equal(part.unsupportedCount, 1);
+
+    const desktopOnly = partitionCliLaunchCards(
+      [{ key: "harness:ag", tuiSupported: false, desktopSupported: true }],
+      6,
+    );
+    assert.deepEqual(desktopOnly.launchable, []);
+    assert.equal(desktopOnly.desktopOnlyCount, 1);
+  });
+
+  it("resolveDerivedCoreSpecs always emits 4 fixed specs and resolves context in 3 honest tiers", () => {
+    const prev = i18n.get();
+    i18n.set("zh-CN");
+    try {
+      const gateway: IdentityGatewaySummary = {
+        id: "openrouter",
+        name: "OpenRouter 主力",
+        protocol: "openai-chat",
+        defaultModel: "claude-sonnet-4-6",
+        endpoints: {
+          "openai-chat": {
+            enabled: true,
+            defaultModel: "custom-fast",
+            models: [
+              { id: "custom-fast", requestModel: "vendor/custom-fast", contextLength: 320_000 },
+              { id: "alias-claude", requestModel: "claude-sonnet-4-6[1m]" },
+            ],
+          },
+          "anthropic-messages": {
+            enabled: true,
+            defaultModel: "claude-opus-4-6",
+            models: [{ id: "claude-opus-4-6", contextLength: 1_048_576 }],
+          },
+        },
+      };
+
+      // Tier 1: gateway explicit contextLength matched by preferred protocol endpoint
+      const tier1 = resolveDerivedCoreSpecs({
+        draft: {
+          supplyMode: "gateway",
+          gateway: "openrouter",
+          accountId: "",
+          model: "",
+          reasoningEffort: "high",
+          harness: "claude",
+        },
+        engineName: "Claude Code",
+        gateway,
+        candidates: [],
+        capabilities: { modelOverride: true, supportedModelProtocols: ["anthropic-messages"], reasoningEfforts: ["low", "high"] },
+      });
+      assert.deepEqual(tier1.map((s) => s.key), ["provider", "model", "effort", "context"]);
+      assert.equal(tier1[0].value, "万径通 · OpenRouter 主力");
+      assert.equal(tier1[1].value, "claude-opus-4-6");
+      assert.equal(tier1[1].badge, "继承");
+      assert.equal(tier1[2].value, "high");
+      assert.equal(tier1[3].value, "1M");
+
+      // Tier 2: mapped requestModel falls back to shared resolveModelContextWindow (1m suffix -> 1M)
+      const tier2Alias = resolveDerivedCoreSpecs({
+        draft: {
+          supplyMode: "gateway",
+          gateway: "openrouter",
+          accountId: "",
+          model: "alias-claude",
+          reasoningEffort: "",
+          harness: "codex",
+        },
+        engineName: "Codex",
+        gateway,
+        candidates: [],
+        capabilities: { modelOverride: true, supportedModelProtocols: ["openai-chat"], reasoningEfforts: ["low", "high"] },
+      });
+      assert.equal(tier2Alias[1].value, "alias-claude");
+      assert.equal(tier2Alias[1].badge, undefined);
+      assert.equal(tier2Alias[2].value, "引擎默认");
+      assert.equal(tier2Alias[3].value, "1M");
+
+      // Tier 1 from HarnessListModelsResult.contextWindowTokens
+      const fromHarnessList = resolveEffectiveContextSpec({
+        effectiveModel: "unknown-local-model",
+        supplyMode: "native",
+        discovered: {
+          source: "cli",
+          models: [{ id: "unknown-local-model", contextWindowTokens: 512_000 }],
+        },
+      });
+      assert.equal(fromHarnessList.value, "512K");
+
+      // Tier 3: unknown / unconfirmed model (e.g. gpt-6) honestly reports undeclared + unsupported effort
+      const tier3 = resolveDerivedCoreSpecs({
+        draft: {
+          supplyMode: "native",
+          gateway: "",
+          accountId: "",
+          model: "gpt-6-preview",
+          reasoningEffort: "",
+          harness: "desktop-app",
+        },
+        engineName: "Antigravity",
+        candidates: [],
+        capabilities: { modelOverride: false, reasoningEfforts: [] },
+      });
+      assert.equal(tier3[0].value, "引擎原生 · Antigravity");
+      assert.equal(tier3[2].value, "不支持");
+      assert.equal(tier3[3].value, "未声明");
+      assert.equal(tier3[3].subtext, "跟随模型默认");
+
+      // BULL-P1-4: never cross-borrow contextLength from another protocol endpoint, and prefer requestModel over alias id
+      const multiEndpointGateway: IdentityGatewaySummary = {
+        id: "dual-proto",
+        name: "Dual Proto",
+        protocol: "openai-chat",
+        endpoints: {
+          "openai-chat": {
+            enabled: true,
+            models: [
+              { id: "shared-id", requestModel: "gemini-2.5-pro", contextLength: 1_000_000 },
+              { id: "gpt-4o", requestModel: "claude-sonnet-4" },
+            ],
+          },
+          "anthropic-messages": {
+            enabled: true,
+            models: [{ id: "shared-id", requestModel: "claude-sonnet-4" }],
+          },
+        },
+      };
+      const noCrossBorrow = resolveEffectiveContextSpec({
+        effectiveModel: "shared-id",
+        supplyMode: "gateway",
+        gateway: multiEndpointGateway,
+        supportedProtocols: ["anthropic-messages"],
+        candidates: [{ id: "shared-id", contextLength: 1_000_000 }],
+      });
+      assert.equal(noCrossBorrow.value, "200K");
+
+      const aliasPrefersRequestModel = resolveEffectiveContextSpec({
+        effectiveModel: "gpt-4o",
+        supplyMode: "gateway",
+        gateway: multiEndpointGateway,
+        supportedProtocols: ["openai-chat"],
+      });
+      assert.equal(aliasPrefersRequestModel.value, "200K");
+
+      // BULL-P2-3: non-integer contextLength (0.5) must not block static fallback, and unsupported adapter overrides stale effort
+      const invalidFloatFallback = resolveEffectiveContextSpec({
+        effectiveModel: "claude-sonnet-4",
+        supplyMode: "native",
+        discovered: { source: "cli", models: [{ id: "claude-sonnet-4", contextWindowTokens: 0.5 }] },
+      });
+      assert.equal(invalidFloatFallback.value, "200K");
+
+      const staleEffortUnsupported = resolveDerivedCoreSpecs({
+        draft: {
+          supplyMode: "native",
+          gateway: "",
+          accountId: "",
+          model: "claude-sonnet-4",
+          reasoningEffort: "high",
+          harness: "desktop-app",
+        },
+        engineName: "Cursor",
+        candidates: [],
+        capabilities: { modelOverride: false, reasoningEfforts: [] },
+      });
+      assert.equal(staleEffortUnsupported[2].value, "不支持");
+
+      // Base harness always emits 4 fixed cells
+      const baseSpecs = resolveBaseCoreSpecs({
+        engineName: "Codex CLI",
+        capabilities: { modelOverride: true, reasoningEfforts: ["low", "medium", "high"] },
+      });
+      assert.deepEqual(baseSpecs.map((s) => s.key), ["provider", "model", "effort", "context"]);
+      assert.equal(baseSpecs[0].value, "引擎原生 · Codex CLI");
+      assert.equal(baseSpecs[1].value, "引擎默认");
+      assert.equal(baseSpecs[2].value, "引擎默认");
+      assert.equal(baseSpecs[3].value, "未声明");
+
+      // Explicit contextWindowTokens override takes priority ONLY when adapter supports contextWindowOverride=true
+      const explicitOverrideSpecs = resolveDerivedCoreSpecs({
+        draft: {
+          supplyMode: "gateway",
+          gateway: "openrouter",
+          accountId: "",
+          model: "custom-fast",
+          reasoningEffort: "",
+          contextWindowTokens: "1M",
+          harness: "codex",
+        },
+        engineName: "Codex",
+        gateway,
+        candidates: [],
+        capabilities: {
+          modelOverride: true,
+          contextWindowOverride: true,
+          supportedModelProtocols: ["openai-chat"],
+        },
+      });
+      assert.equal(explicitOverrideSpecs[3].value, "1M");
+      assert.equal(explicitOverrideSpecs[3].badge, "覆写");
+
+      // Unsupported engine never lies in CoreSpecsBar even if stale contextWindowTokens exists in draft
+      const unsupportedStaleSpecs = resolveDerivedCoreSpecs({
+        draft: {
+          supplyMode: "gateway",
+          gateway: "openrouter",
+          accountId: "",
+          model: "custom-fast",
+          reasoningEffort: "",
+          contextWindowTokens: "1000000",
+          harness: "antigravity",
+        },
+        engineName: "Antigravity",
+        gateway,
+        candidates: [],
+        capabilities: {
+          modelOverride: true,
+          contextWindowOverride: false,
+          supportedModelProtocols: ["openai-chat"],
+        },
+      });
+      assert.equal(unsupportedStaleSpecs[3].value, "320K");
+      assert.equal(unsupportedStaleSpecs[3].badge, undefined);
+
+      // Inherited context window accurately distinguishes explicit gateway config vs static estimate vs native
+      assert.deepEqual(
+        resolveInheritedContextWindow({
+          effectiveModel: "custom-fast",
+          supplyMode: "gateway",
+          gateway,
+          supportedProtocols: ["openai-chat"],
+        }),
+        { tokens: 320_000, source: "gateway" },
+      );
+      assert.deepEqual(
+        resolveInheritedContextWindow({
+          effectiveModel: "deepseek-v4",
+          supplyMode: "gateway",
+          gateway,
+          supportedProtocols: ["openai-chat"],
+        }),
+        { tokens: 1_000_000, source: "static" },
+      );
+      assert.deepEqual(
+        resolveInheritedContextWindow({
+          effectiveModel: "gpt-5-codex",
+          supplyMode: "native",
+          candidates: [{ id: "gpt-5-codex", contextWindowTokens: 272_000 }],
+        }),
+        { tokens: 272_000, source: "native" },
+      );
+
+      // Draft dirty check, document save/clear/capability filtering, mergeSavedSectionDraft, and no left-tree context chip
+      const withCtxItem = makeDerived("big-ctx", "codex", {
+        model: "gpt-5-codex",
+        contextWindowTokens: 1_000_000,
+        document: {
+          specVersion: "1",
+          harness: "codex",
+          name: "Big Ctx",
+          model: "gpt-5-codex",
+          contextWindowTokens: 1_000_000,
+        },
+      });
+      const ctxDraft = createDraftFromIdentity("codex", withCtxItem);
+      assert.equal(ctxDraft.contextWindowTokens, "1000000");
+      assert.equal(isIdentityBasicDirty(ctxDraft, withCtxItem), false);
+      const chipsWithCtx = describeIdentityOverrides(withCtxItem, new Map(), new Map());
+      assert.equal(chipsWithCtx.some((c) => c.label.includes("上下文") || c.label.includes("Context")), false);
+
+      const editedCtxDraft = { ...ctxDraft, contextWindowTokens: "512K" };
+      assert.equal(isIdentityBasicDirty(editedCtxDraft, withCtxItem), true);
+      const savedEditedDoc = buildIdentitySectionDocument(editedCtxDraft, withCtxItem, "basic", {
+        supportsContextWindowOverride: true,
+      });
+      assert.equal(savedEditedDoc.contextWindowTokens, 512_000);
+
+      // Switching to / saving on an engine without contextWindowOverride strips contextWindowTokens
+      const savedUnsupportedDoc = buildIdentitySectionDocument(
+        { ...editedCtxDraft, harness: "antigravity" },
+        withCtxItem,
+        "basic",
+        { supportsContextWindowOverride: false },
+      );
+      assert.equal("contextWindowTokens" in savedUnsupportedDoc, false);
+
+      const clearedCtxDraft = { ...ctxDraft, contextWindowTokens: "" };
+      const savedClearedDoc = buildIdentitySectionDocument(clearedCtxDraft, withCtxItem, "basic");
+      assert.equal("contextWindowTokens" in savedClearedDoc, false);
+
+      const merged = mergeSavedSectionDraft(editedCtxDraft, createDraftFromIdentity("codex", withCtxItem), "toolsPrompt", withCtxItem);
+      assert.equal(merged.contextWindowTokens, "512K");
+
+      const createdWithCtx = buildIdentityCreateDocument(
+        {
+          ...createDraftFromIdentity("codex"),
+          id: "ctx-new",
+          contextWindowTokens: "256000",
+        },
+        { supportsContextWindowOverride: true },
+      );
+      assert.equal(createdWithCtx.contextWindowTokens, 256_000);
+
+      const createdUnsupported = buildIdentityCreateDocument(
+        {
+          ...createDraftFromIdentity("antigravity"),
+          id: "ctx-unsupported",
+          contextWindowTokens: "256000",
+        },
+        { supportsContextWindowOverride: false },
+      );
+      assert.equal("contextWindowTokens" in createdUnsupported, false);
+    } finally {
+      i18n.set(prev);
+    }
+  });
+});

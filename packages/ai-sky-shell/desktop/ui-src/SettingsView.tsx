@@ -1,0 +1,1228 @@
+import { useCallback, useEffect, useState, type ReactNode } from "react";
+import {
+  clampChatImageLimit,
+  DEFAULT_CHAT_IMAGE_LIMIT,
+  EVALUATION_FEATURE_MODE,
+  isEvaluationFeatureEnabled,
+  MAX_CHAT_IMAGE_LIMIT,
+  type EvaluationFeatureMode,
+  type ShellBookmarkPageId,
+  type UiPreferences,
+} from "@hikoo-core/ai-law-contracts";
+import { tr } from "@hikoo-core/ai-weaver-ui";
+import {
+  Button,
+  DefaultTerminalSettingRow,
+  DefaultWorkspacesDirSettingRow,
+  Field,
+  HarnessManagerPanel,
+  Notice,
+  PaperTabs,
+  StandaloneSettingsPanel,
+  StatusBadge,
+  formatVortexError,
+  useUiBridge,
+  useUiEvent,
+  useUiLocale,
+  useUiPreferences,
+  type HarnessManagerFocusRequest,
+  type PaperTabItem,
+} from "@hikoo-core/ai-weaver-ui/react";
+import {
+  SHELL_SLOTS,
+  type SendShortcut,
+  type StartupLanding,
+} from "./types.js";
+import { MacosPermissionsRow } from "./MacosPermissionsRow.js";
+import {
+  CredentialsSettingsTab,
+  type CredentialsFocusRequest,
+} from "./CredentialsSettingsTab.js";
+
+export type { CredentialsFocusRequest };
+
+const DISPLAY_SEMVER_RE = /^v?(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$/;
+
+export function compareDisplaySemver(aRaw: string, bRaw: string): number | null {
+  const aMatch = DISPLAY_SEMVER_RE.exec(aRaw.trim());
+  const bMatch = DISPLAY_SEMVER_RE.exec(bRaw.trim());
+  if (!aMatch || !bMatch) return null;
+  for (let i = 1; i <= 3; i += 1) {
+    const diff = Number(aMatch[i]) - Number(bMatch[i]);
+    if (diff !== 0) return diff < 0 ? -1 : 1;
+  }
+  const aPre = aMatch[4];
+  const bPre = bMatch[4];
+  if (!aPre && !bPre) return 0;
+  if (!aPre) return 1;
+  if (!bPre) return -1;
+  const aParts = aPre.split(".");
+  const bParts = bPre.split(".");
+  const len = Math.max(aParts.length, bParts.length);
+  for (let i = 0; i < len; i += 1) {
+    if (i >= aParts.length) return -1;
+    if (i >= bParts.length) return 1;
+    const ap = aParts[i]!;
+    const bp = bParts[i]!;
+    if (ap === bp) continue;
+    const aNum = /^\d+$/.test(ap);
+    const bNum = /^\d+$/.test(bp);
+    if (aNum && bNum) return Number(ap) < Number(bp) ? -1 : 1;
+    if (aNum) return -1;
+    if (bNum) return 1;
+    return ap < bp ? -1 : 1;
+  }
+  return 0;
+}
+
+function stripVersionPrefix(version: string): string {
+  return version.trim().replace(/^v/i, "");
+}
+
+interface AutostartState {
+  supported: boolean;
+  enabled: boolean;
+}
+
+interface BackgroundServiceEntry {
+  label: string;
+  plistPath: string;
+  home?: string;
+  state: "current" | "stale" | "protected";
+  removable: boolean;
+  reason?: string;
+}
+
+interface BackgroundServicesListResult {
+  supported: boolean;
+  services: BackgroundServiceEntry[];
+}
+
+interface BackgroundServicesRemoveResult {
+  removed: string[];
+  skipped: Array<{ label: string; reason: string }>;
+}
+
+interface NetworkRoutingDoc {
+  marketMirrorUrl?: string;
+  [key: string]: unknown;
+}
+
+interface DesktopUpdateRelease {
+  version: string;
+  downloadUrl: string;
+  githubReleaseUrl?: string;
+  sha256: string;
+  fileSize?: number;
+  minSupportedVersion?: string;
+  notesMd?: string;
+}
+
+interface DesktopUpdateStatus {
+  currentVersion: string;
+  channel: "stable" | "beta";
+  os: string;
+  arch: string;
+  downloadPageUrl: string;
+  status: "idle" | "checking" | "up-to-date" | "update-available" | "update-required" | "unavailable" | "error";
+  latest?: DesktopUpdateRelease;
+  minSupportedVersion?: string;
+  checkedAt?: string;
+  error?: string;
+  downloadState: "idle" | "downloading" | "verified" | "error";
+  downloadedBytes: number;
+  totalBytes: number;
+  downloadedPath?: string;
+  verifiedSha256?: string;
+  downloadError?: string;
+}
+
+function formatBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return "0 B";
+  if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  if (bytes >= 1024) return `${(bytes / 1024).toFixed(0)} KB`;
+  return `${bytes} B`;
+}
+
+export type SettingsTabId = "general" | "appearance" | "credentials" | "network" | "plugins" | "system" | "harness";
+
+/**
+ * Normalizes canonical and legacy/alias focus tab identifiers for the Settings page.
+ * Ensures historical deep-links (e.g. `market`, `networkMarket`, `updates`, `permissions`)
+ * always land on the exact tab that hosts the target setting card.
+ */
+export function resolveSettingsTabId(tab?: string): SettingsTabId | undefined {
+  if (!tab) return undefined;
+  switch (tab.trim()) {
+    case "general":
+    case "chat":
+      return "general";
+    case "appearance":
+    case "interaction":
+      return "appearance";
+    case "credentials":
+    case "mcp":
+    case "external-gateways":
+    case "externalGateways":
+      return "credentials";
+    case "network":
+    case "market":
+    case "networkMarket":
+    case "network-market":
+    case "mirror":
+      return "network";
+    case "plugins":
+      return "plugins";
+    case "system":
+    case "update":
+    case "updates":
+    case "permissions":
+    case "macosPermissions":
+    case "autostart":
+    case "backgroundServices":
+      return "system";
+    case "harness":
+      return "harness";
+    default:
+      return undefined;
+  }
+}
+
+export interface SettingsViewProps {
+  active?: boolean;
+  activeTab: SettingsTabId;
+  onTabChange: (tab: SettingsTabId) => void;
+  pathInstalled: boolean;
+  onOpenPath: () => void;
+  onHarnessChanged?: () => void;
+  harnessFocusRequest?: HarnessManagerFocusRequest | null;
+  credentialsFocusRequest?: CredentialsFocusRequest | null;
+  onReturnFromHarnessScan?: (targetPageId: ShellBookmarkPageId, selectedHarnessId?: string) => void;
+  pluginsContent: ReactNode;
+  evaluationMode?: EvaluationFeatureMode;
+}
+
+function GeneralSettingsTab({
+  pathInstalled,
+  onOpenPath,
+  onOpenHarnessFallback,
+  evaluationEnabled,
+}: {
+  pathInstalled: boolean;
+  onOpenPath: () => void;
+  onOpenHarnessFallback: () => void;
+  evaluationEnabled: boolean;
+}) {
+  useUiLocale();
+  const { preferences, setPreferences } = useUiPreferences();
+
+  const startupLanding: StartupLanding = preferences.startupLanding ?? "catalog";
+  const sendShortcut: SendShortcut = preferences.sendShortcut ?? "enter";
+  const chatImageLimit = clampChatImageLimit(preferences.chatImageLimit);
+
+  const [editingLimit, setEditingLimit] = useState<string | null>(null);
+  const displayedLimit = editingLimit ?? String(chatImageLimit);
+
+  const commitChatImageLimit = (raw: number) => {
+    setEditingLimit(null);
+    if (!Number.isFinite(raw)) return;
+    const clamped = clampChatImageLimit(Math.round(raw));
+    if (clamped !== chatImageLimit) void setPreferences({ chatImageLimit: clamped });
+  };
+
+  const updatePref = (patch: Partial<UiPreferences>) => {
+    void setPreferences(patch);
+  };
+
+  return (
+    <div className="paper-scroll-body">
+      <div className="paper-settings sp-standalone-settings">
+        <div className="paper-settings-row" data-setting-row="startupLanding">
+          <h2>{tr("sky.settings.landingTitle", "启动默认落点")}</h2>
+          <fieldset>
+            <label>
+              <input
+                type="radio"
+                name="hikoo-startup-landing"
+                value="catalog"
+                checked={startupLanding === "catalog"}
+                onChange={() => updatePref({ startupLanding: "catalog" })}
+              />
+              <span>
+                <strong>{tr("sky.settings.landingCatalog", "首页书阁目录")}</strong>
+              </span>
+              <small>
+                {tr("sky.settings.landingCatalogDesc", "启动主窗口时先打开 {count} 卷书阁总目，再按需翻页。", {
+                  count: SHELL_SLOTS.length,
+                })}
+              </small>
+            </label>
+            <label>
+              <input
+                type="radio"
+                name="hikoo-startup-landing"
+                value="written-chat"
+                checked={startupLanding === "written-chat"}
+                onChange={() => updatePref({ startupLanding: "written-chat" })}
+              />
+              <span>
+                <strong>{tr("sky.settings.landingChat", "如AI所书")}</strong>
+              </span>
+              <small>{tr("sky.settings.landingChatDesc", "")}</small>
+            </label>
+            <label>
+              <input
+                type="radio"
+                name="hikoo-startup-landing"
+                value="last"
+                checked={startupLanding === "last"}
+                onChange={() => updatePref({ startupLanding: "last" })}
+              />
+              <span>
+                <strong>{tr("sky.settings.landingLast", "恢复上次停留书页")}</strong>
+              </span>
+              <small>{tr("sky.settings.landingLastDesc", "")}</small>
+            </label>
+          </fieldset>
+        </div>
+
+        <div className="paper-settings-row" data-setting-row="sendShortcut">
+          <h2>{tr("sky.settings.shortcutTitle", "聊天发送快捷键")}</h2>
+          <fieldset>
+            <label>
+              <input
+                type="radio"
+                name="hikoo-send-shortcut"
+                value="enter"
+                checked={sendShortcut === "enter"}
+                onChange={() => updatePref({ sendShortcut: "enter" })}
+              />
+              <span>
+                <strong>{tr("sky.settings.shortcutEnter", "Enter 发送 · Shift + Enter 换行")}</strong>
+              </span>
+              <small>{tr("sky.settings.shortcutEnterDesc", "")}</small>
+            </label>
+            <label>
+              <input
+                type="radio"
+                name="hikoo-send-shortcut"
+                value="mod-enter"
+                checked={sendShortcut === "mod-enter"}
+                onChange={() => updatePref({ sendShortcut: "mod-enter" })}
+              />
+              <span>
+                <strong>{tr("sky.settings.shortcutMod", "⌘ / Ctrl + Enter 发送 · Enter 换行")}</strong>
+              </span>
+              <small>{tr("sky.settings.shortcutModDesc", "")}</small>
+            </label>
+          </fieldset>
+        </div>
+
+        <div className="paper-settings-row" data-setting-row="chatImageLimit">
+          <h2>{tr("sky.settings.chatImageLimitTitle", "聊天单条图片上限")}</h2>
+          <fieldset>
+            <div className="sky-limit-control">
+              <div className="sky-limit-stepper" role="group" aria-label={tr("sky.settings.chatImageLimitTitle", "聊天单条图片上限")}>
+                <Button
+                  size="small"
+                  variant="quiet"
+                  disabled={chatImageLimit <= 1}
+                  aria-label={tr("sky.settings.chatImageLimitDec", "减少单条图片上限")}
+                  onClick={() => commitChatImageLimit(chatImageLimit - 1)}
+                >
+                  −
+                </Button>
+                <input
+                  type="number"
+                  className="sp-input sky-limit-input"
+                  min={1}
+                  max={MAX_CHAT_IMAGE_LIMIT}
+                  step={1}
+                  value={displayedLimit}
+                  aria-label={tr("sky.settings.chatImageLimitTitle", "聊天单条图片上限")}
+                  onChange={(e) => {
+                    const nextText = e.target.value;
+                    setEditingLimit(nextText);
+                    if (/^\d+$/.test(nextText.trim())) {
+                      const parsed = Number.parseInt(nextText.trim(), 10);
+                      if (parsed >= 1 && parsed <= MAX_CHAT_IMAGE_LIMIT) {
+                        void setPreferences({ chatImageLimit: parsed });
+                      }
+                    }
+                  }}
+                  onBlur={() => {
+                    const parsed = Number.parseInt(displayedLimit.trim(), 10);
+                    commitChatImageLimit(parsed);
+                  }}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter") {
+                      const parsed = Number.parseInt(displayedLimit.trim(), 10);
+                      commitChatImageLimit(parsed);
+                    }
+                  }}
+                />
+                <Button
+                  size="small"
+                  variant="quiet"
+                  disabled={chatImageLimit >= MAX_CHAT_IMAGE_LIMIT}
+                  aria-label={tr("sky.settings.chatImageLimitInc", "增加单条图片上限")}
+                  onClick={() => commitChatImageLimit(chatImageLimit + 1)}
+                >
+                  +
+                </Button>
+              </div>
+              <div className="sky-limit-presets">
+                {[4, DEFAULT_CHAT_IMAGE_LIMIT, MAX_CHAT_IMAGE_LIMIT].map((preset) => (
+                  <Button
+                    key={preset}
+                    size="small"
+                    variant={chatImageLimit === preset ? "primary" : "quiet"}
+                    onClick={() => commitChatImageLimit(preset)}
+                  >
+                    {preset === DEFAULT_CHAT_IMAGE_LIMIT
+                      ? tr("sky.settings.chatImageLimitDefault", "{count} 张（默认）", { count: preset })
+                      : tr("sky.settings.chatImageLimitPreset", "{count} 张", { count: preset })}
+                  </Button>
+                ))}
+              </div>
+            </div>
+            <p className="paper-settings-status">
+              {tr(
+                "sky.settings.chatImageLimitHint",
+                "单条消息可附带的图片上限（1～20 张，默认 10 张），在秘书私聊、项目组群聊与多身份接力中实时同步生效。",
+              )}
+            </p>
+          </fieldset>
+        </div>
+
+        {evaluationEnabled && (
+          <div className="paper-settings-row" data-setting-row="showEvalDistillActions">
+            <h2>{tr("sky.settings.evalDistillTitle", "聊天「转为评测题」入口")}</h2>
+            <fieldset>
+              <label>
+                <input
+                  type="checkbox"
+                  checked={preferences.showEvalDistillActions === true}
+                  onChange={(e) => updatePref({ showEvalDistillActions: e.target.checked })}
+                />
+                <span>
+                  <strong>{tr("sky.settings.evalDistillLabel", "在聊天消息中展示「转为评测题」按钮")}</strong>
+                </span>
+                <small>
+                  {tr(
+                    "sky.settings.evalDistillDesc",
+                    "开启后，秘书私聊、项目组群聊与多身份接力的消息操作栏及引用队列会显示「转为评测题 / 提炼为评测题」按钮，可将真实对话一键提炼为本机评测考题（默认关闭）。",
+                  )}
+                </small>
+              </label>
+            </fieldset>
+          </div>
+        )}
+
+        <DefaultWorkspacesDirSettingRow />
+
+        <DefaultTerminalSettingRow />
+
+        <div className="paper-settings-row" data-setting-row="harnessFallback">
+          <h2>{tr("sky.settings.harnessFallbackTitle", "本机 AI 引擎")}</h2>
+          <fieldset>
+            {!pathInstalled ? (
+              <>
+                <Notice
+                  tone="info"
+                  text={tr(
+                    "sky.settings.harnessFallbackDescPathOff",
+                    "「命途」当前未启用或未安装，您仍可通过此处内置兜底入口扫描本机 AI 工具、确认执行信任并管理引擎账号池。",
+                  )}
+                />
+                <div className="sky-settings-actions">
+                  <Button
+                    size="small"
+                    variant="primary"
+                    data-action="open-harness-fallback"
+                    onClick={onOpenHarnessFallback}
+                  >
+                    {tr("sky.settings.harnessFallbackOpenDirect", "打开本机引擎兜底")}
+                  </Button>
+                </div>
+              </>
+            ) : (
+              <>
+                <p className="paper-settings-status">
+                  {tr(
+                    "sky.settings.harnessFallbackDescPathReady",
+                    "本机 AI 引擎与自定义身份已合并至「命途」统一管理，请前往「命途」扫描引擎、确认信任并管理账号池。",
+                  )}
+                </p>
+                <div className="sky-settings-actions">
+                  <Button size="small" variant="primary" onClick={onOpenPath}>
+                    {tr("sky.settings.harnessFallbackOpenPath", "前往「命途」")}
+                  </Button>
+                </div>
+              </>
+            )}
+          </fieldset>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function NetworkMarketSettingsTab() {
+  useUiLocale();
+  const bridge = useUiBridge();
+  const { preferences, setPreferences } = useUiPreferences();
+
+  const [routingDoc, setRoutingDoc] = useState<NetworkRoutingDoc | null>(null);
+  const [mirrorInput, setMirrorInput] = useState("");
+  const [mirrorSaving, setMirrorSaving] = useState(false);
+  const [mirrorFeedback, setMirrorFeedback] = useState<{ tone: "ok" | "error"; text: string } | null>(null);
+
+  useEffect(() => {
+    if (!bridge) return;
+    let alive = true;
+    void bridge
+      .invoke<NetworkRoutingDoc>("network.routing.get", {})
+      .then((res) => {
+        if (!alive || !res) return;
+        setRoutingDoc(res);
+        setMirrorInput(typeof res.marketMirrorUrl === "string" ? res.marketMirrorUrl : "");
+      })
+      .catch(() => undefined);
+    return () => {
+      alive = false;
+    };
+  }, [bridge]);
+
+  const handleSaveMirror = async (rawValue: string) => {
+    if (!bridge || mirrorSaving) return;
+    const trimmed = rawValue.trim();
+    setMirrorSaving(true);
+    setMirrorFeedback(null);
+    try {
+      const latest = await bridge.invoke<NetworkRoutingDoc>("network.routing.get", {});
+      const next: NetworkRoutingDoc = { ...latest };
+      if (trimmed) next.marketMirrorUrl = trimmed;
+      else delete next.marketMirrorUrl;
+      const saved = await bridge.invoke<NetworkRoutingDoc>("network.routing.save", next);
+      const effective = saved ?? next;
+      setRoutingDoc(effective);
+      setMirrorInput(typeof effective.marketMirrorUrl === "string" ? effective.marketMirrorUrl : "");
+      setMirrorFeedback({
+        tone: "ok",
+        text: trimmed
+          ? tr("sky.settings.mirrorSaved", "市场镜像地址已保存，后续市场拉取将优先经全局代理访问该镜像。")
+          : tr("sky.settings.mirrorRestored", "已恢复默认官方市场源。"),
+      });
+    } catch (err) {
+      setMirrorFeedback({ tone: "error", text: formatVortexError(err) });
+    } finally {
+      setMirrorSaving(false);
+    }
+  };
+
+  return (
+    <div className="paper-scroll-body">
+      <div className="paper-settings sp-standalone-settings">
+        <div className="paper-settings-row" data-setting-row="marketCommunity">
+          <h2>{tr("sky.settings.marketTitle", "市场")}</h2>
+          <fieldset>
+            <label>
+              <input
+                type="checkbox"
+                checked={preferences.showCommunityExecutablePlugins === true}
+                onChange={(event) => void setPreferences({ showCommunityExecutablePlugins: event.target.checked })}
+              />
+              <span>
+                <strong>{tr("sky.settings.communityExecutables", "显示社区渠道和适配器")}</strong>
+              </span>
+              <small>
+                {tr(
+                  "sky.settings.communityExecutablesDesc",
+                  "开启后在市场中显示社区发布的外部渠道与 Harness 适配器；安装前仍需确认发布者公钥信任（默认关闭）。",
+                )}
+              </small>
+            </label>
+            <label>
+              <input
+                type="checkbox"
+                checked={preferences.marketInstallPing !== false}
+                onChange={(event) => void setPreferences({ marketInstallPing: event.target.checked })}
+              />
+              <span>
+                <strong>{tr("sky.settings.installPing", "安装后发送匿名计数")}</strong>
+              </span>
+              <small>
+                {tr(
+                  "sky.settings.installPingDesc",
+                  "只发送条目编号，不含账号和设备信息，用于市场排序和给作者的回报。",
+                )}
+              </small>
+            </label>
+          </fieldset>
+        </div>
+
+        <div className="paper-settings-row" data-setting-row="marketMirror">
+          <h2>{tr("sky.settings.mirrorTitle", "市场镜像源（可选）")}</h2>
+          <fieldset>
+            <Field
+              label={tr("sky.settings.mirrorLabel", "自定义 HTTPS 镜像地址")}
+              hint={tr("sky.settings.mirrorHint", "")}
+            >
+              <input
+                type="url"
+                className="sp-input sp-input--mono"
+                value={mirrorInput}
+                placeholder="https://mirror.example.com/market-of-ai"
+                disabled={mirrorSaving}
+                onChange={(e) => {
+                  setMirrorInput(e.target.value);
+                  if (mirrorFeedback) setMirrorFeedback(null);
+                }}
+              />
+            </Field>
+            <div className="sky-settings-actions">
+              <Button
+                size="small"
+                variant="primary"
+                busy={mirrorSaving}
+                disabled={mirrorSaving}
+                onClick={() => void handleSaveMirror(mirrorInput)}
+              >
+                {tr("sky.settings.mirrorSave", "保存镜像地址")}
+              </Button>
+              <Button
+                size="small"
+                disabled={mirrorSaving || (!mirrorInput.trim() && !routingDoc?.marketMirrorUrl)}
+                onClick={() => void handleSaveMirror("")}
+              >
+                {tr("sky.settings.mirrorReset", "恢复官方默认")}
+              </Button>
+            </div>
+            {mirrorFeedback && <Notice tone={mirrorFeedback.tone} text={mirrorFeedback.text} />}
+          </fieldset>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function SystemUpdatesSettingsTab({ active }: { active: boolean }) {
+  useUiLocale();
+  const bridge = useUiBridge();
+
+  const [autostart, setAutostart] = useState<AutostartState | null>(null);
+  const [autostartBusy, setAutostartBusy] = useState(false);
+  const [autostartError, setAutostartError] = useState("");
+
+  const [bgServices, setBgServices] = useState<BackgroundServicesListResult | null>(null);
+  const [bgLoading, setBgLoading] = useState(false);
+  const [bgLoadError, setBgLoadError] = useState("");
+  const [bgRemoving, setBgRemoving] = useState<string | "all" | null>(null);
+  const [bgFeedback, setBgFeedback] = useState<{ tone: "ok" | "warn" | "error"; text: string } | null>(null);
+
+  const loadBackgroundServices = useCallback(async () => {
+    if (!bridge) return;
+    setBgLoading(true);
+    setBgLoadError("");
+    try {
+      const res = await bridge.invoke<BackgroundServicesListResult>("shell.backgroundServices.list", {});
+      setBgServices({
+        supported: Boolean(res?.supported),
+        services: Array.isArray(res?.services) ? res.services : [],
+      });
+    } catch (err) {
+      setBgLoadError(formatVortexError(err));
+    } finally {
+      setBgLoading(false);
+    }
+  }, [bridge]);
+
+  const [updateInfo, setUpdateInfo] = useState<DesktopUpdateStatus | null>(null);
+  const [updateActionError, setUpdateActionError] = useState("");
+
+  useUiEvent("shell.update.changed", (payload) => {
+    if (payload && typeof payload === "object") {
+      setUpdateInfo(payload as DesktopUpdateStatus);
+    }
+  });
+
+  useEffect(() => {
+    if (!bridge) return;
+    let alive = true;
+    void bridge
+      .invoke<DesktopUpdateStatus>("shell.update.status", {})
+      .then((res) => {
+        if (alive && res) setUpdateInfo(res);
+      })
+      .catch(() => {});
+    void bridge
+      .invoke<AutostartState>("shell.autostart.get", {})
+      .then((res) => {
+        if (alive && res) setAutostart({ supported: Boolean(res.supported), enabled: Boolean(res.enabled) });
+      })
+      .catch(() => {
+        if (alive) setAutostart({ supported: false, enabled: false });
+      });
+    return () => {
+      alive = false;
+    };
+  }, [bridge]);
+
+  useEffect(() => {
+    if (active) void loadBackgroundServices();
+  }, [active, loadBackgroundServices]);
+
+  useUiEvent<AutostartState>("shell.autostart.changed", (payload) => {
+    if (!payload) return;
+    setAutostart({ supported: Boolean(payload.supported), enabled: Boolean(payload.enabled) });
+  });
+
+  const handleCheckUpdate = useCallback(
+    async (channel?: "stable" | "beta") => {
+      if (!bridge) return;
+      setUpdateActionError("");
+      try {
+        const res = await bridge.invoke<DesktopUpdateStatus>(
+          "shell.update.check",
+          channel ? { channel } : {},
+        );
+        setUpdateInfo(res);
+      } catch (err) {
+        setUpdateActionError(formatVortexError(err));
+      }
+    },
+    [bridge],
+  );
+
+  const handleDownloadUpdate = useCallback(async () => {
+    if (!bridge) return;
+    setUpdateActionError("");
+    try {
+      const res = await bridge.invoke<DesktopUpdateStatus>("shell.update.download", {});
+      setUpdateInfo(res);
+    } catch (err) {
+      setUpdateActionError(formatVortexError(err));
+    }
+  }, [bridge]);
+
+  const handleOpenDownloaded = useCallback(async () => {
+    if (!bridge) return;
+    setUpdateActionError("");
+    try {
+      await bridge.invoke("shell.update.open", {});
+    } catch (err) {
+      setUpdateActionError(formatVortexError(err));
+    }
+  }, [bridge]);
+
+  const handleRevealDownloaded = useCallback(async () => {
+    if (!bridge) return;
+    setUpdateActionError("");
+    try {
+      await bridge.invoke("shell.update.reveal", {});
+    } catch (err) {
+      setUpdateActionError(formatVortexError(err));
+    }
+  }, [bridge]);
+
+  const handleToggleAutostart = async (next: boolean) => {
+    if (!bridge || autostartBusy || !autostart?.supported) return;
+    setAutostartBusy(true);
+    setAutostartError("");
+    try {
+      const updated = await bridge.invoke<AutostartState>("shell.autostart.set", { enabled: next });
+      setAutostart({ supported: Boolean(updated?.supported), enabled: Boolean(updated?.enabled) });
+    } catch (err) {
+      setAutostartError(formatVortexError(err));
+    } finally {
+      setAutostartBusy(false);
+    }
+  };
+
+  const handleRemoveServices = async (labels: string[], mode: string | "all") => {
+    if (!bridge || !labels.length || bgRemoving !== null) return;
+    setBgRemoving(mode);
+    setBgFeedback(null);
+    try {
+      const res = await bridge.invoke<BackgroundServicesRemoveResult>("shell.backgroundServices.remove", { labels });
+      const removed = res?.removed ?? [];
+      const skipped = res?.skipped ?? [];
+      await loadBackgroundServices();
+      if (removed.length > 0 && skipped.length === 0) {
+        setBgFeedback({
+          tone: "ok",
+          text: tr("sky.settings.bgServicesRemoved", "已清理 {count} 项残留后台服务。", { count: removed.length }),
+        });
+      } else if (skipped.length > 0) {
+        setBgFeedback({
+          tone: "warn",
+          text:
+            removed.length > 0
+              ? tr("sky.settings.bgServicesPartial", "已清理 {removed} 项，跳过 {skipped} 项（{reason}）。", {
+                  removed: removed.length,
+                  skipped: skipped.length,
+                  reason: skipped[0]?.reason ?? "",
+                })
+              : tr("sky.settings.bgServicesSkipped", "未清理所选服务：{reason}", {
+                  reason: skipped.map((s) => s.reason).join("；"),
+                }),
+        });
+      }
+    } catch (err) {
+      setBgFeedback({ tone: "error", text: formatVortexError(err) });
+    } finally {
+      setBgRemoving(null);
+    }
+  };
+
+  const removableServices = (bgServices?.services ?? []).filter((s) => s.removable && s.state === "stale");
+  const autostartDisabled = autostart === null || !autostart.supported || autostartBusy;
+  const currentVersionLabel = updateInfo?.currentVersion
+    ? tr("sky.settings.updateCurrent", "当前版本：v{version}", {
+        version: stripVersionPrefix(updateInfo.currentVersion),
+      })
+    : tr("sky.settings.updateCurrentLoading", "当前版本：—");
+
+  return (
+    <div className="paper-scroll-body">
+      <div className="paper-settings sp-standalone-settings">
+        <MacosPermissionsRow active={active} />
+
+        <div className="paper-settings-row" data-setting-row="autostart">
+          <h2>{tr("sky.settings.autostartTitle", "系统自启")}</h2>
+          <fieldset>
+            <label className={autostartDisabled ? "is-disabled" : undefined}>
+              <input
+                type="checkbox"
+                checked={Boolean(autostart?.enabled)}
+                disabled={autostartDisabled}
+                onChange={(e) => void handleToggleAutostart(e.target.checked)}
+              />
+              <span>
+                <strong>{tr("sky.settings.autostartLabel", "开机自动启动 Hikoo")}</strong>
+              </span>
+              <small>
+                {autostart && !autostart.supported
+                  ? tr("sky.settings.autostartUnsupported", "")
+                  : tr("sky.settings.autostartDesc", "")}
+              </small>
+            </label>
+            {autostartError && <Notice tone="error" text={autostartError} />}
+          </fieldset>
+        </div>
+
+        <div className="paper-settings-row" data-setting-row="backgroundServices">
+          <h2>{tr("sky.settings.bgServicesTitle", "后台服务管理")}</h2>
+          <fieldset>
+            <p className="paper-settings-status">
+              {tr(
+                "sky.settings.bgServicesDesc",
+                "管理本机注册的 Hikoo 后台服务项（com.hikoohq.throne.*）；当前活跃主服务与受保护实例默认锁定，仅可清理已失效或历史残留项。",
+              )}
+            </p>
+            {bgServices === null ? (
+              bgLoadError ? (
+                <div className="sky-bg-toolbar">
+                  <Button size="small" variant="quiet" busy={bgLoading} onClick={() => void loadBackgroundServices()}>
+                    {tr("sky.settings.bgServicesRefresh", "刷新")}
+                  </Button>
+                </div>
+              ) : (
+                <p className="paper-settings-status">
+                  {tr("sky.settings.bgServicesLoading", "正在扫描本机后台服务…")}
+                </p>
+              )
+            ) : !bgServices.supported ? (
+              <p className="paper-settings-status">
+                {tr("sky.settings.bgServicesUnsupported", "当前平台无需管理 macOS LaunchAgents 后台服务。")}
+              </p>
+            ) : (
+              <>
+                <div className="sky-bg-toolbar">
+                  <span className="sky-bg-summary">
+                    {removableServices.length > 0
+                      ? tr("sky.settings.bgServicesCountStale", "共 {total} 项 · 发现 {stale} 项可清理残留", {
+                          total: bgServices.services.length,
+                          stale: removableServices.length,
+                        })
+                      : bgServices.services.length > 0
+                        ? tr("sky.settings.bgServicesCountClean", "共 {total} 项 · 无历史残留", {
+                            total: bgServices.services.length,
+                          })
+                        : tr("sky.settings.bgServicesEmpty", "当前未注册任何开机后台服务，无历史残留。")}
+                  </span>
+                  <div className="sky-bg-toolbar-actions">
+                    <Button
+                      size="small"
+                      variant="quiet"
+                      busy={bgLoading}
+                      disabled={bgRemoving !== null}
+                      onClick={() => void loadBackgroundServices()}
+                    >
+                      {tr("sky.settings.bgServicesRefresh", "刷新")}
+                    </Button>
+                    {removableServices.length > 0 && (
+                      <Button
+                        size="small"
+                        variant="danger"
+                        busy={bgRemoving === "all"}
+                        disabled={bgLoading || bgRemoving !== null}
+                        data-action="clean-all-stale-services"
+                        onClick={() =>
+                          void handleRemoveServices(
+                            removableServices.map((s) => s.label),
+                            "all",
+                          )
+                        }
+                      >
+                        {tr("sky.settings.bgServicesCleanAll", "一键清理残留（{count}）", {
+                          count: removableServices.length,
+                        })}
+                      </Button>
+                    )}
+                  </div>
+                </div>
+                {bgServices.services.length > 0 && (
+                  <ul className="sky-bg-list" data-bg-services-list="">
+                    {bgServices.services.map((item) => {
+                      const canClean = item.removable && item.state === "stale";
+                      const pathText = item.home ?? item.plistPath;
+                      return (
+                        <li
+                          key={item.label}
+                          className={`sky-bg-item is-${item.state}`}
+                          data-bg-service-state={item.state}
+                        >
+                          <div className="sky-bg-main">
+                            <div className="sky-bg-head">
+                              <code className="sky-bg-label" title={item.label}>
+                                {item.label}
+                              </code>
+                              <StatusBadge
+                                tone={item.state === "current" ? "ok" : item.state === "stale" ? "waiting" : "idle"}
+                              >
+                                {item.reason || item.state}
+                              </StatusBadge>
+                            </div>
+                            <span className="sky-bg-path" title={pathText}>
+                              {pathText}
+                            </span>
+                          </div>
+                          {canClean && (
+                            <Button
+                              size="small"
+                              variant="quiet"
+                              className="sky-bg-clean-btn"
+                              busy={bgRemoving === item.label}
+                              disabled={bgLoading || bgRemoving !== null}
+                              onClick={() => void handleRemoveServices([item.label], item.label)}
+                            >
+                              {tr("sky.settings.bgServicesCleanOne", "清理")}
+                            </Button>
+                          )}
+                        </li>
+                      );
+                    })}
+                  </ul>
+                )}
+              </>
+            )}
+            {bgLoadError && <Notice tone="error" text={bgLoadError} />}
+            {bgFeedback && <Notice tone={bgFeedback.tone} text={bgFeedback.text} />}
+          </fieldset>
+        </div>
+
+        <div className="paper-settings-row" data-setting-row="appUpdates">
+          <h2>{tr("sky.settings.updateTitle", "应用版本与更新")}</h2>
+          <fieldset>
+            <div className="sky-update-header">
+              <strong className="sky-update-version">{currentVersionLabel}</strong>
+              {updateInfo && (
+                <div className="sky-update-channels" role="group" aria-label={tr("sky.settings.updateTitle", "应用版本与更新")}>
+                  <Button
+                    size="small"
+                    variant={updateInfo.channel === "stable" ? "primary" : "quiet"}
+                    disabled={updateInfo.status === "checking" || updateInfo.downloadState === "downloading"}
+                    onClick={() => void handleCheckUpdate("stable")}
+                  >
+                    {tr("sky.settings.updateChannelStable", "稳定版")}
+                  </Button>
+                  <Button
+                    size="small"
+                    variant={updateInfo.channel === "beta" ? "primary" : "quiet"}
+                    disabled={updateInfo.status === "checking" || updateInfo.downloadState === "downloading"}
+                    onClick={() => void handleCheckUpdate("beta")}
+                  >
+                    {tr("sky.settings.updateChannelBeta", "预览版")}
+                  </Button>
+                </div>
+              )}
+            </div>
+
+            <div className="sky-update-toolbar">
+              <Button
+                size="small"
+                variant="primary"
+                busy={updateInfo?.status === "checking"}
+                disabled={!bridge || updateInfo?.status === "checking" || updateInfo?.downloadState === "downloading"}
+                onClick={() => void handleCheckUpdate()}
+              >
+                {tr("sky.settings.updateCheckBtn", "检查更新")}
+              </Button>
+              {updateInfo?.downloadPageUrl && (
+                <Button
+                  size="small"
+                  variant="quiet"
+                  onClick={() => void bridge?.openExternal?.(updateInfo.downloadPageUrl)}
+                >
+                  {tr("sky.settings.updateOpenDownloadPage", "打开下载页")}
+                </Button>
+              )}
+            </div>
+
+            {updateInfo?.status === "up-to-date" && (() => {
+              const current = stripVersionPrefix(updateInfo.currentVersion);
+              const latest = updateInfo.latest?.version ? stripVersionPrefix(updateInfo.latest.version) : "";
+              const isAhead = Boolean(latest && (compareDisplaySemver(current, latest) ?? 0) > 0);
+              return (
+                <p className="paper-settings-status">
+                  {isAhead
+                    ? tr("sky.settings.updateAhead", "当前版本 v{current}（领先当前渠道 v{latest}）。", {
+                        current,
+                        latest,
+                      })
+                    : tr("sky.settings.updateUpToDate", "当前已是最新版本（v{version}）。", {
+                        version: current,
+                      })}
+                </p>
+              );
+            })()}
+            {updateInfo?.status === "unavailable" && (
+              <p className="paper-settings-status">
+                {tr("sky.settings.updateUnavailable", "当前平台（{os}/{arch}）暂未发布该渠道安装包。", {
+                  os: updateInfo.os,
+                  arch: updateInfo.arch,
+                })}
+              </p>
+            )}
+            {updateInfo?.status === "error" && updateInfo.error && <Notice tone="error" text={updateInfo.error} />}
+
+            {(updateInfo?.status === "update-available" || updateInfo?.status === "update-required") &&
+              updateInfo.latest && (
+                <>
+                  <Notice
+                    tone={updateInfo.status === "update-required" ? "error" : "warn"}
+                    text={
+                      updateInfo.status === "update-required"
+                        ? tr(
+                            "sky.settings.updateRequiredNotice",
+                            "当前版本低于服务端最低兼容版本（v{min}），请尽快升级至 v{version}。",
+                            {
+                              min: updateInfo.minSupportedVersion ?? updateInfo.latest.version,
+                              version: updateInfo.latest.version,
+                            },
+                          )
+                        : tr(
+                            "sky.settings.updateAvailableNotice",
+                            "发现新版本 v{version}，可下载并通过 SHA-256 校验后安装。",
+                            {
+                              version: updateInfo.latest.version,
+                            },
+                          )
+                    }
+                  />
+                  <div className="sky-update-meta">
+                    <span>SHA-256: {updateInfo.latest.sha256.slice(0, 16)}…</span>
+                    {updateInfo.latest.fileSize ? <span>{formatBytes(updateInfo.latest.fileSize)}</span> : null}
+                  </div>
+                  {updateInfo.latest.notesMd && <pre className="sky-update-notes">{updateInfo.latest.notesMd}</pre>}
+                  <div className="sky-update-toolbar">
+                    {updateInfo.downloadState !== "verified" ? (
+                      <Button
+                        size="small"
+                        variant="primary"
+                        busy={updateInfo.downloadState === "downloading"}
+                        disabled={updateInfo.downloadState === "downloading"}
+                        onClick={() => void handleDownloadUpdate()}
+                      >
+                        {updateInfo.downloadState === "downloading"
+                          ? tr("sky.settings.updateDownloading", "正在下载并校验… {done}{total}", {
+                              done: formatBytes(updateInfo.downloadedBytes),
+                              total: updateInfo.totalBytes > 0 ? ` / ${formatBytes(updateInfo.totalBytes)}` : "",
+                            })
+                          : tr("sky.settings.updateDownloadBtn", "下载并校验安装包")}
+                      </Button>
+                    ) : (
+                      <>
+                        <Button size="small" variant="primary" onClick={() => void handleOpenDownloaded()}>
+                          {tr("sky.settings.updateOpenInstaller", "打开安装包")}
+                        </Button>
+                        <Button size="small" variant="quiet" onClick={() => void handleRevealDownloaded()}>
+                          {tr("sky.settings.updateRevealInstaller", "在文件夹中显示")}
+                        </Button>
+                      </>
+                    )}
+                  </div>
+                  {updateInfo.downloadState === "verified" && updateInfo.downloadedPath && (
+                    <p className="paper-settings-status">
+                      {tr("sky.settings.updateVerifiedHint", "SHA-256 校验通过：{path}", {
+                        path: updateInfo.downloadedPath,
+                      })}
+                    </p>
+                  )}
+                  {updateInfo.downloadError && <Notice tone="error" text={updateInfo.downloadError} />}
+                </>
+              )}
+            {updateActionError && <Notice tone="error" text={updateActionError} />}
+          </fieldset>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+export function QuickFeedbackSettingRow() {
+  useUiLocale();
+  const { preferences, setPreferences } = useUiPreferences();
+  const enabled = preferences.feedbackOrb !== false;
+
+  return (
+    <div className="paper-settings-row" data-setting-row="feedbackOrb">
+      <h2>{tr("sky.settings.feedbackOrbHeading", "右下角快速反馈入口")}</h2>
+      <fieldset>
+        <label>
+          <input
+            type="radio"
+            name="hikoo-feedback-orb"
+            value="on"
+            checked={enabled}
+            onChange={() => void setPreferences({ feedbackOrb: true })}
+          />
+          <span>
+            <strong>{tr("sky.settings.feedbackOrbOnTitle", "开启（默认）")}</strong>
+          </span>
+          <small>
+            {tr(
+              "sky.settings.feedbackOrbOnDesc",
+              "在右侧书签栏底部固定显示「提反馈」引导入口，不遮挡页面内容；点击就地弹出快速反馈浮窗，支持极速提交或无损展开至完整反馈页（反馈页自身自动隐藏）。",
+            )}
+          </small>
+        </label>
+        <label>
+          <input
+            type="radio"
+            name="hikoo-feedback-orb"
+            value="off"
+            checked={!enabled}
+            onChange={() => void setPreferences({ feedbackOrb: false })}
+          />
+          <span>
+            <strong>{tr("sky.settings.feedbackOrbOffTitle", "关闭")}</strong>
+          </span>
+          <small>
+            {tr(
+              "sky.settings.feedbackOrbOffDesc",
+              "隐藏右侧书签栏底部的快速反馈入口；随时仍可从右侧「反馈」书签进入完整问题反馈页。",
+            )}
+          </small>
+        </label>
+      </fieldset>
+    </div>
+  );
+}
+
+export function SettingsView({
+  active = true,
+  activeTab,
+  onTabChange,
+  pathInstalled,
+  onOpenPath,
+  onHarnessChanged,
+  harnessFocusRequest,
+  credentialsFocusRequest,
+  onReturnFromHarnessScan,
+  pluginsContent,
+  evaluationMode = EVALUATION_FEATURE_MODE,
+}: SettingsViewProps) {
+  useUiLocale();
+
+  const evaluationEnabled = isEvaluationFeatureEnabled(evaluationMode);
+  const showHarnessTab = !pathInstalled;
+  const effectiveActiveTab: SettingsTabId = !showHarnessTab && activeTab === "harness" ? "general" : activeTab;
+  const tabs: PaperTabItem[] = [
+    {
+      id: "general",
+      label: tr("sky.settings.tabGeneral", "常规与对话"),
+      content: (
+        <GeneralSettingsTab
+          pathInstalled={pathInstalled}
+          onOpenPath={onOpenPath}
+          onOpenHarnessFallback={() => onTabChange("harness")}
+          evaluationEnabled={evaluationEnabled}
+        />
+      ),
+    },
+    {
+      id: "appearance",
+      label: tr("sky.settings.tabAppearance", "外观与手感"),
+      content: (
+        <StandaloneSettingsPanel showWindowFrame showDefaultWorkspacesDir={false} showDefaultTerminal={false}>
+          <QuickFeedbackSettingRow />
+        </StandaloneSettingsPanel>
+      ),
+    },
+    {
+      id: "credentials",
+      label: tr("sky.settings.tabCredentials", "凭据与授权"),
+      content: (
+        <CredentialsSettingsTab
+          active={active && effectiveActiveTab === "credentials"}
+          focusRequest={credentialsFocusRequest}
+        />
+      ),
+    },
+    {
+      id: "network",
+      label: tr("sky.settings.tabNetwork", "网络与市场"),
+      content: <NetworkMarketSettingsTab />,
+    },
+    {
+      id: "plugins",
+      label: tr("sky.settings.tabPlugins", "插件管理"),
+      content: pluginsContent,
+    },
+    {
+      id: "system",
+      label: tr("sky.settings.tabSystem", "系统与更新"),
+      content: <SystemUpdatesSettingsTab active={active && effectiveActiveTab === "system"} />,
+    },
+    ...(showHarnessTab
+      ? [
+          {
+            id: "harness",
+            label: tr("sky.settings.tabHarnessFallback", "本机引擎兜底"),
+            content: (
+              <HarnessManagerPanel
+                active={active && effectiveActiveTab === "harness"}
+                focusRequest={harnessFocusRequest}
+                onReturnDraft={onReturnFromHarnessScan}
+                onChanged={onHarnessChanged}
+              />
+            ),
+          } satisfies PaperTabItem,
+        ]
+      : []),
+  ];
+
+  return (
+    <PaperTabs
+      className="hikoo-page-tabs"
+      surface="embedded"
+      tabs={tabs}
+      activeId={effectiveActiveTab}
+      onChange={(id) => onTabChange(id as SettingsTabId)}
+      ariaLabel={tr("sky.settings.tabsAria", "设置分区")}
+    />
+  );
+}

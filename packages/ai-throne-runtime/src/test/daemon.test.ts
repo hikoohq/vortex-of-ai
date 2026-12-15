@@ -1,0 +1,681 @@
+import * as assert from "node:assert/strict";
+import { generateKeyPairSync } from "node:crypto";
+import { once } from "node:events";
+import { existsSync } from "node:fs";
+import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
+import { createRequire, syncBuiltinESMExports } from "node:module";
+import { createConnection, createServer } from "node:net";
+import { join } from "node:path";
+import { test } from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
+import type { HarnessAdapterSummary } from "@hikoo-core/ai-chase-runtime";
+import { WORKSPACE_SERVICES_CHANGED_EVENT, type HarnessMcpServer, type HarnessSubscriptionProfile,
+  type OfficialPrivilege, type RpcWindowKind, type WorkspaceServicesChangedEvent, type WorkspaceServicesRpc } from "@hikoo-core/ai-law-contracts";
+import { createWorkspace, removeResource, writeResource, type Catalog } from "@hikoo-core/ai-scroll-spec";
+import { isProcessAlive, JsonRpcPeer, LineTransport } from "@hikoo-core/ai-tide-core";
+import { protocolMajor, takeDaemonLock, ThroneClient } from "../client.js";
+import { assertCorePolicy } from "../core-policy.js";
+import { servicePaths } from "../local-security.js";
+import { checkMcp } from "../mcp-check.js";
+import { bundledFakeAdapter, packRelease, sandbox, setTestEnv, temporaryDirectory, writePluginFixture } from "./daemon-fixture.js";
+import { registerMember } from "./session-fixture.js";
+
+type Fixture = {
+  id: string; capability: string; method: string; activate: string;
+  kind?: "harness-adapter"; activation?: "eager"; ui?: boolean; privileges?: OfficialPrivilege[];
+};
+
+test("scoped Host MCP uses its injected endpoint and key without daemon discovery", { timeout: 20_000 }, async t => {
+  const f = await sandbox(t), workspace = join(f.root, "workspace"), captured = join(f.root, "session-mcp.json");
+  const { privateKey, publicKey } = generateKeyPairSync("ed25519");
+  const groupPluginId = "hikoo.fixture-groups";
+  const release = await packRelease(f.root, groupPluginId, "1.0.0", privateKey, "groups",
+    '() => ({ methods: { "hostMcp.tools": () => ({ tools: [{ name: "fixture", inputSchema: { type: "object" } }] }) } })', ["groups"]);
+  const adapter = await bundledFakeAdapter(f.root, [
+    'const { writeFile } = await import("node:fs/promises");',
+    'adapter.kind = "desktop";',
+    'const openSession = adapter.openSession.bind(adapter);',
+    'adapter.openSession = async options => {',
+    '  await writeFile(' + JSON.stringify(captured) + ', JSON.stringify(options.mcpServers));',
+    '  return openSession(options);',
+    '};',
+  ].join("\n"));
+  await mkdir(workspace);
+  await registerMember(f.home, workspace, "fake-cli", process.execPath);
+  const daemon = await f.start({ officialKey: publicKey.export({ type: "spki", format: "pem" }).toString(), adapterPackages: [adapter] });
+  await daemon.ready;
+  const control = await f.connect("control");
+  await control.installPlugin(release);
+  const harness = { harnessId: "local" };
+  const { digest } = await control.call("vortex.core", "harness.preview", harness) as { digest: string };
+  await control.call("vortex.core", "harness.confirm", { ...harness, digest });
+  const paths = await servicePaths(f.home);
+
+  await t.test("privileged roles still require the daemon token", async () => {
+    const socket = createConnection(paths.endpoint);
+    await once(socket, "connect");
+    const peer = new JsonRpcPeer(new LineTransport({ input: socket, output: socket }));
+    try {
+      for (const role of ["control", "cli", "shell"]) {
+        for (const token of [undefined, "wrong-token"]) {
+          await assert.rejects(peer.call("auth", { protocol: protocolMajor, role, clientId: "cli/fixture", token }), { code: "FORBIDDEN" });
+        }
+      }
+    } finally { socket.destroy(); }
+  });
+
+  for (const name of ["hikoo-secretary", "hikoo-group-chat"] as const) {
+    await t.test(name, async sub => {
+      const hostMcp = [{ name }];
+      const request = name === "hikoo-group-chat"
+        ? ["sessions.openMember", { workspaceId: "project", memberId: "lead", hostMcp }] as const
+        : ["sessions.open", { harness: "local", cwd: workspace, hostMcp }] as const;
+      const { id } = await control.call("vortex.chase", request[0], request[1]) as { id: string };
+      sub.after(async () => { await control.call("vortex.chase", "harness.closeSession", { sessionId: id }); });
+      const servers = JSON.parse(await readFile(captured, "utf8")) as HarnessMcpServer[];
+      const server = servers.find(item => item.name === name);
+      assert.ok(server?.transport === "stdio");
+      const { HIKOO_DAEMON_ENDPOINT: endpoint, HIKOO_MEMBER_KEY_FILE: key } = server.env ?? {};
+      assert.ok(endpoint === paths.endpoint && typeof key === "string");
+      setTestEnv(sub, "HIKOO_DAEMON_ENDPOINT", "");
+      setTestEnv(sub, "HIKOO_MEMBER_KEY_FILE", key);
+      await assert.rejects(f.connect("member"), { code: "FORBIDDEN", message: "A daemon endpoint is required." });
+      process.env.HIKOO_DAEMON_ENDPOINT = endpoint;
+      const moved = paths.discovery + ".held";
+      await rename(paths.discovery, moved);
+      try {
+        const report = await checkMcp(server, []);
+        assert.equal(report.status, "ok");
+        assert.deepEqual(report.tools.map(tool => tool.name), ["fixture"]);
+        const member = await f.connect("member");
+        await assert.rejects(member.call(groupPluginId, "groups.list", {}), { code: "FORBIDDEN" });
+      } finally { await rename(moved, paths.discovery); }
+    });
+  }
+});
+
+async function installFixtures(home: string, fixtures: Fixture[]) {
+  const registry: Record<string, unknown> = {};
+  for (const { id, capability, method, activate, kind = "capability", activation, ui, privileges } of fixtures) {
+    const version = "1.0.0", target = "any";
+    const directory = join(home, "plugins", id, version, target);
+    await writePluginFixture(directory, {
+      id, version, kind, activation, privileges, capabilities: [{ name: capability, version: 1, methods: [method] }],
+      ...(ui ? { ui: { entry: "ui/index.html" } } : {}),
+    }, activate);
+    registry[id] = { activeVersion: version, activeTarget: target, versions: [{ version, target, sha256: "0".repeat(64) }] };
+  }
+  await writeFile(join(home, "registry.json"), JSON.stringify(registry));
+}
+
+test("workspace service RPC and change events reach the host and both official lanes", { timeout: 15_000 }, async t => {
+  const f = await sandbox(t), workspaceId = "project", rootPath = join(f.root, "ws");
+  const groups = "hikoo.as-ai-has-written", library = "hikoo.library-of-ai", community = "example.groups";
+  const callers: [string, OfficialPrivilege[]][] = [[groups, ["groups"]], [library, ["harness"]], [community, ["groups", "harness"]]];
+  const topic = WORKSPACE_SERVICES_CHANGED_EVENT;
+  await mkdir(rootPath);
+  await createWorkspace(f.home, { id: workspaceId, name: "Project", rootPath, repos: [] });
+  await installFixtures(f.home, callers.map(([id, privileges]) => ({
+    id, privileges, capability: "fixture.workspace-services", method: "core", ui: true,
+    activate: `({ host }) => {
+      const seen = [];
+      host.onEvent(${JSON.stringify(topic)}, event => seen.push(event));
+      return { methods: { core: p => p.method === "seen" ? seen : host.callCapability("hikoo.core", p.method, p.params) } };
+    }`,
+  })));
+  const daemon = await f.start();
+  await daemon.ready;
+  const control = await f.connect("control"), shell = await f.connect("shell"), standalone = await f.connect("shell", undefined, true);
+  const cli = await f.connect("cli");
+  const core = (method: keyof WorkspaceServicesRpc, params: Record<string, unknown> = {}) => control.callCapability("hikoo.core", method, params);
+  const backend = (id: string, method: string, params: Record<string, unknown> = {}) => control.call(id, "core", { method, params });
+  const ui = (id: string, method: string, params: Record<string, unknown> = {}, windowKind: RpcWindowKind = "embedded") =>
+    (windowKind === "standalone" ? standalone : shell).call("vortex.core", method, params,
+      { callerId: id, callerKind: "ui", expectedPluginVersion: "1.0.0", windowKind });
+  const allowed = ["workspace.services.list", "workspace.services.save", "workspace.services.start", "workspace.services.stop",
+    "workspace.services.restart", "workspace.services.logs", "workspace.ports.list", "workspace.ports.allocate",
+    "workspace.ports.register", "workspace.ports.release"] as const satisfies readonly (keyof WorkspaceServicesRpc)[];
+  for (const method of allowed) {
+    const invalid = { unexpected: true };
+    await assert.rejects(core(method, invalid), { code: "INVALID_ARGUMENT" });
+    await assert.rejects(backend(groups, method, invalid), { code: "INVALID_ARGUMENT" });
+    await assert.rejects(backend(library, method, invalid), { code: "INVALID_ARGUMENT" });
+    await assert.rejects(ui(groups, method, invalid, "embedded"), { code: "INVALID_ARGUMENT" });
+    await assert.rejects(ui(library, method, invalid, "standalone"), { code: "INVALID_ARGUMENT" });
+    await assert.rejects(ui(community, method, invalid), { code: "FORBIDDEN" });
+    await assert.rejects(backend(community, method, invalid), { code: "FORBIDDEN" });
+    await assert.rejects(cli.call("vortex.core", method, invalid), { code: "FORBIDDEN" });
+  }
+
+  const connections = [control, shell, standalone, cli], observed = connections.map(() => [] as unknown[]);
+  for (const [index, connection] of connections.entries()) {
+    connection.onEvent((name, payload, owner) => {
+      if (name === topic) observed[index].push({ payload, owner });
+    });
+  }
+  const openData: Array<{ kind: string; id?: string }> = [];
+  shell.onEvent((name, payload) => {
+    if (name === "opendata.changed") openData.push(payload as { kind: string; id?: string });
+  });
+  const input = { workspaceId, serviceId: "web" };
+  const command = [process.execPath, "-e",
+    'require("node:net").createServer(socket => socket.end()).listen(Number(process.env.PORT), "127.0.0.1")'];
+  await backend(groups, "workspace.services.save", { workspaceId, services: [{ id: "web", name: "Web", command }] });
+  const changed = { workspaceId, reason: "config-saved" } satisfies WorkspaceServicesChangedEvent;
+  await Promise.all(connections.map(connection => connection.request("daemon.status")));
+  assert.deepEqual(await backend(groups, "seen"), [changed]);
+  assert.deepEqual(await backend(library, "seen"), [changed]);
+  assert.deepEqual(await backend(community, "seen"), []);
+  assert.deepEqual(observed, [[{ payload: changed, owner: undefined }], [{ payload: changed, owner: undefined }],
+    [{ payload: changed, owner: undefined }], []]);
+  assert.ok(openData.some(payload => payload.kind === "workspace" && payload.id === workspaceId));
+
+  const started = await ui(library, "workspace.services.start", input, "standalone") as WorkspaceServicesRpc["workspace.services.start"]["result"];
+  assert.equal(started.service.status, "ready");
+  const list = await core("workspace.ports.list") as WorkspaceServicesRpc["workspace.ports.list"]["result"];
+  assert.deepEqual(list.leases.map(({ workspaceName, serviceId, kind }) => [workspaceName, serviceId, kind]), [["Project", "web", "managed"]]);
+  await assert.rejects(backend(groups, "workspace.ports.release", input), {
+    code: "FAILED_PRECONDITION", details: { code: "SERVICE_MANAGED_PORT", ...input, port: started.lease.port },
+  });
+  await daemon.stop();
+  assert.equal(isProcessAlive(started.lease.pid!), false);
+  assert.deepEqual(JSON.parse(await readFile(join(f.home, "runtime", "ports.json"), "utf8")).leases, []);
+});
+
+test("daemon locking recovers a stale lock and yields exactly one live owner", async (t) => {
+  const f = await sandbox(t), paths = await servicePaths(f.home);
+  await mkdir(paths.runtime, { recursive: true });
+  await writeFile(paths.lock, JSON.stringify({ pid: 99999999, token: "dead-lock", startedAt: Date.now() - 60_000 }));
+  const locks = await Promise.all(Array.from({ length: 3 }, () => takeDaemonLock(paths)));
+  const owners = locks.filter(lock => lock != null);
+  for (const lock of owners) t.after(() => lock.close());
+  assert.equal(owners.length, 1);
+  const current = JSON.parse(await readFile(paths.lock, "utf8"));
+  assert.equal(current.pid, process.pid);
+  assert.notEqual(current.token, "dead-lock");
+});
+
+test("daemon discovery preserves a listening service with an incompatible or corrupt record", async (t) => {
+  const root = await temporaryDirectory(t, "vc-"), home = join(root, "h");
+  setTestEnv(t, "HIKOO_PRIVATE_HOME", join(root, "p"));
+  const { discovery, endpoint } = await servicePaths(home);
+  const service = createServer(socket => socket.end());
+  await once(service.listen(endpoint), "listening");
+  t.after(() => new Promise<void>(resolve => service.close(() => resolve())));
+  for (const [contents, code, message] of [
+    [JSON.stringify({ protocol: protocolMajor + 1 }), "PROTOCOL_INCOMPATIBLE", /退出 Hikoo 与后台服务/],
+    ['{"token":"fixture-private-token",', "DAEMON_DISCOVERY_INVALID", /本地运行文件已损坏/],
+    ["null", "DAEMON_DISCOVERY_INVALID", /本地运行文件已损坏/],
+  ] as const) {
+    await writeFile(discovery, contents, { mode: 0o600 });
+    await assert.rejects(ThroneClient.connect({ home, role: "shell", autoSpawn: true }), {
+      code: "FAILED_PRECONDITION", details: { code }, message,
+    });
+    assert.equal(await readFile(discovery, "utf8"), contents);
+  }
+});
+
+test("daemon auto-start replaces stale discovery records", async (t) => {
+  const root = await temporaryDirectory(t, "vc-");
+  setTestEnv(t, "HIKOO_PRIVATE_HOME", join(root, "p"));
+  setTestEnv(t, "HIKOO_ADAPTER_PACKAGES", "");
+  for (const [name, contents] of [["old", JSON.stringify({ protocol: protocolMajor - 1 })], ["bad", "{"]]) {
+    const home = join(root, name);
+    const { discovery, lock } = await servicePaths(home);
+    await writeFile(discovery, contents, { mode: 0o600 });
+    const client = await ThroneClient.connect({ home, role: "control", autoSpawn: true });
+    try {
+      const status = await client.request<{ protocol: number }>("daemon.status");
+      assert.equal(status.protocol, protocolMajor);
+    } finally {
+      try {
+        await client.request("daemon.shutdown");
+        const deadline = Date.now() + 3_000;
+        while (existsSync(lock) && Date.now() < deadline) await delay(20);
+        assert.equal(existsSync(lock), false, "the auto-started daemon released its lock");
+      } finally {
+        client.close();
+      }
+    }
+  }
+});
+
+test("catalog CRUD invalidates the core cache and reaches both shells and a plugin worker", { timeout: 8_000 }, async (t) => {
+  const f = await sandbox(t), observer = "hikoo.catalog-observer", id = "a2-catalog";
+  await installFixtures(f.home, [{ id: observer, capability: "fixture.catalog", method: "read", activate: `ctx => {
+    let event, ready;
+    ctx.host.onEvent("opendata.changed", payload => {
+      if (payload.id !== ${JSON.stringify(id)}) return;
+      event = payload;
+      ready?.();
+    });
+    return { methods: { read: async ({ kind }) => {
+      if (kind) {
+        while (event?.kind !== kind) await new Promise(resolve => { ready = resolve; });
+        event = ready = undefined;
+      }
+      return ctx.host.callCapability("hikoo.core", "resources.list", {});
+    } } };
+  }` }]);
+  await f.start();
+  const control = await f.connect("control"), shell = await f.connect("shell"), secondShell = await f.connect("shell");
+  const read = (kind?: string) => control.call(observer, "read", { kind }) as Promise<Catalog>;
+  assert.deepEqual((await read()).resources, []);
+  const changed = (connection: typeof shell, kind: string) => new Promise<void>(resolve => {
+    const off = connection.onEvent((topic, payload, owner) => {
+      const item = payload as { kind?: string; id?: string } | undefined;
+      if (topic !== "opendata.changed" || owner !== undefined || item?.kind !== kind || item.id !== id) return;
+      off();
+      resolve();
+    });
+  });
+  for (const [kind, data] of [
+    ["workspace", { name: "Workspace", rootPath: f.root }],
+    ["identity", { name: "Identity", harness: "local" }],
+    ["harness", { id, targetId: "fake-cli", entryPath: process.execPath }],
+    ["combination", { name: "Combination", items: [] }],
+  ] as const) {
+    for (const expected of ["created", "updated", undefined]) {
+      const seen = [changed(shell, kind), changed(secondShell, kind)];
+      if (expected) await writeResource(f.home, kind, id, { ...data, description: expected });
+      else assert.equal(await removeResource(f.home, kind, id), true);
+      await Promise.all(seen);
+      const { resources } = await read(kind);
+      assert.deepEqual(resources.filter(resource => resource.id === id).map(resource => [resource.kind, resource.description]),
+        expected ? [[kind, expected]] : []);
+    }
+  }
+});
+
+function officialEvent(client: ThroneClient, event: string) {
+  return new Promise<boolean>(resolve => {
+    const off = client.onEvent((topic, _payload, owner) => {
+      if (topic !== event || owner !== undefined) return;
+      off();
+      resolve(client.isClosed);
+    });
+  });
+}
+
+test("daemon replacement preserves reconnect scope and standalone shells survive official restarts", { timeout: 12_000 }, async (t) => {
+  const f = await sandbox(t), groups = "hikoo.test-groups";
+  await installFixtures(f.home, [
+    { id: groups, capability: "groups", privileges: ["groups"], method: "triggerRestart",
+      activate: 'ctx => ({ methods: { triggerRestart: () => ctx.host.callCapability("hikoo.core", "app.restart", {}) } })' },
+    { id: "daemon", capability: "spoof", method: "emit",
+      activate: 'ctx => ({ methods: { emit: ({ topic }) => { ctx.host.emitEvent(topic, {}); return { ok: true }; } } })' },
+  ]);
+  await f.start();
+  const cli = await f.connect("cli", "agent-alpha");
+  const control = await f.connect("control");
+  const { materialsId } = await cli.call("vortex.core", "materials.prepare", { selections: [] }) as { materialsId: string };
+  await assert.rejects(cli.request("daemon.shutdown"), { code: "FORBIDDEN" });
+  await assert.rejects(cli.callCapability("hikoo.core", "app.restart", {}), { code: "FORBIDDEN" });
+  await assert.rejects(control.callCapability("hikoo.core", "app.restart", {}), { code: "NOT_SUPPORTED" });
+  const shell = await f.connect("shell");
+  const reconnected = new Promise<unknown>(resolve =>
+    shell.onEvent((topic, payload) => { if (topic === "throne.reconnected") resolve(payload); }));
+  cli.close();
+  const daemon = await f.start({}, 20);
+  assert.deepEqual(await reconnected, {});
+  assert.equal((await shell.request<{ pid: number }>("daemon.status")).pid, process.pid);
+  const resumed = await f.connect("cli", "agent-alpha");
+  const listed = await resumed.call("vortex.core", "materials.list", {}) as { materials: { materialsId: string }[] };
+  assert.deepEqual(listed.materials.map(item => item.materialsId), [materialsId]);
+  await resumed.call("vortex.core", "materials.release", { materialsId });
+
+  const standalone = await f.connect("shell", undefined, true);
+  let appQuits = 0;
+  standalone.onEvent((topic, _payload, owner) => {
+    if (topic === "daemon.quitting" && owner === undefined && standalone.isClosed) appQuits++;
+  });
+  const spoofedQuit = new Promise<string | undefined>(resolve =>
+    standalone.onEvent((topic, _payload, owner) => { if (topic === "daemon.quitting") resolve(owner); }));
+  await control.call("daemon", "emit", { topic: "daemon.quitting" });
+  assert.equal(await spoofedQuit, "plugin:daemon");
+  assert.equal(standalone.isClosed, false);
+  assert.equal((await standalone.request<{ pid: number }>("daemon.status")).pid, process.pid);
+  const restartingQuit = officialEvent(standalone, "daemon.quitting");
+  const mainQuit = officialEvent(shell, "daemon.quitting");
+  const rejoined = officialEvent(standalone, "throne.reconnected");
+  shell.onEvent((topic, _payload, owner) => {
+    if (topic === "daemon.restarting" && owner === undefined) void shell.request("daemon.shutdown").catch(() => {});
+  });
+  assert.deepEqual(await control.call(groups, "triggerRestart", {}), { restarting: true });
+  await daemon.closed;
+  assert.deepEqual(await Promise.all([restartingQuit, mainQuit]), [false, true]);
+  assert.equal(appQuits, 0);
+  const replacement = await f.start({}, 20);
+  assert.equal(await rejoined, false);
+  assert.equal((await standalone.request<{ pid: number }>("daemon.status")).pid, process.pid);
+
+  const replacementControl = await f.connect("control");
+  await replacementControl.call("daemon", "emit", { topic: "daemon.restarting" });
+  const finalQuit = officialEvent(standalone, "daemon.quitting");
+  await replacementControl.request("daemon.shutdown");
+  assert.equal(await finalQuit, true);
+  assert.equal(appQuits, 1);
+  await assert.rejects(standalone.request("daemon.status"), { code: "UNAVAILABLE" });
+  await replacement.closed;
+});
+
+test("app.restart broadcasts only with a main shell, and an unused grace expires", { timeout: 5_000 }, async t => {
+  const f = await sandbox(t);
+  await f.start();
+  const control = await f.connect("control");
+  const standalone = await ThroneClient.connect({ home: f.home, role: "shell", standalone: true, restartGraceMs: 60 });
+  t.after(() => standalone.close());
+  const restartEvents: string[] = [];
+  standalone.onEvent((topic, _payload, owner) => {
+    if (topic === "daemon.restarting" && owner === undefined) restartEvents.push(topic);
+  });
+  await assert.rejects(control.call("vortex.core", "app.restart", {}), { code: "NOT_SUPPORTED" });
+  await control.request("daemon.status");
+  assert.deepEqual(restartEvents, []);
+
+  await f.connect("shell");
+  const restarting = officialEvent(standalone, "daemon.restarting");
+  await control.call("vortex.core", "app.restart", {});
+  assert.equal(await restarting, false);
+  await delay(90);
+  const quit = officialEvent(standalone, "daemon.quitting");
+  await control.request("daemon.shutdown");
+  assert.equal(await quit, true);
+});
+
+test("standalone quits after failed restart and leaves daemon startup to the main shell", { timeout: 5_000 }, async t => {
+  const f = await sandbox(t), daemon = await f.start(), grace = 500;
+  await f.connect("shell");
+  const control = await f.connect("control");
+  const standalone = await ThroneClient.connect({
+    home: f.home, role: "shell", standalone: true, autoSpawn: true, restartGraceMs: grace,
+  });
+  const quitStates: boolean[] = [];
+  standalone.onEvent((topic, _payload, owner) => {
+    if (topic === "daemon.quitting" && owner === undefined) quitStates.push(standalone.isClosed);
+  });
+  const childProcess = createRequire(import.meta.url)("node:child_process") as typeof import("node:child_process");
+  const spawn = childProcess.spawn;
+  let daemonStarts = 0;
+  const spy = t.mock.method(childProcess, "spawn", (...args: Parameters<typeof spawn>) => {
+    const argv = args[1];
+    if (Array.isArray(argv) && argv[0]?.endsWith("daemon-entry.mjs")) {
+      daemonStarts++;
+      throw new Error("Unexpected standalone daemon startup.");
+    }
+    return spawn(...args);
+  });
+  syncBuiltinESMExports();
+  try {
+    const restarting = officialEvent(standalone, "daemon.restarting");
+    await control.call("vortex.core", "app.restart", {});
+    assert.equal(await restarting, false);
+    const quitting = officialEvent(standalone, "daemon.quitting");
+    await control.request("daemon.shutdown");
+    assert.equal(await quitting, false);
+    await daemon.closed;
+    await delay(grace);
+    assert.equal(daemonStarts, 0);
+    assert.deepEqual(quitStates, [false, true]);
+    assert.equal(standalone.isClosed, true);
+    await assert.rejects(standalone.request("daemon.status"), { code: "UNAVAILABLE", message: "Client closed." });
+  } finally {
+    standalone.close();
+    spy.mock.restore();
+    syncBuiltinESMExports();
+  }
+});
+
+test("eager workers wait for adapters and native paths stay in their own adapter worker", async (t) => {
+  const f = await sandbox(t), dataDir = join(f.root, "antigravity");
+  setTestEnv(t, "ANTIGRAVITY_APP_DATA_DIR", dataDir);
+  await installFixtures(f.home, [
+    { id: "vortex.adapter.antigravity", capability: "harness.adapter", method: "adapter.info", kind: "harness-adapter",
+      activate: `() => ({ methods: { async "adapter.info"() {
+        if (process.env.ANTIGRAVITY_APP_DATA_DIR !== ${JSON.stringify(dataDir)}) throw Error("Missing adapter data directory");
+        await new Promise(resolve => setTimeout(resolve, 100));
+        return { targetId: "fake-eager", displayName: "Fake", kind: "cli",
+          cliVersionRange: ">=0.1.0", loginSharing: "relogin", capabilities: { resume: false } };
+      } } })` },
+    { id: "hikoo.test-eager", capability: "eager.probe", method: "seen", activation: "eager",
+      activate: `async ctx => {
+        if (process.env.ANTIGRAVITY_APP_DATA_DIR) throw Error("Unexpected data directory");
+        const adapters = await ctx.host.callCapability("harness.runtime", "harness.listAdapters", {});
+        return { methods: { seen: () => adapters } };
+      }` },
+  ]);
+  const pkg = join(f.root, "bundled"), targetId = "fake-bundled";
+  const profile: HarnessSubscriptionProfile = {
+    issuer: "https://issuer.example", baseUrl: "https://api.example/v1", protocols: ["openai-responses"],
+    scopes: ["fixture.read"], requiredScopes: ["fixture.read"], dynamicClientId: "fixture",
+    clientName: "Fixture", supportsQuota: false,
+  };
+  await writePluginFixture(pkg, { id: "vortex.adapter.fixture", name: "Bundled fixture", kind: "harness-adapter" }, `() => ({ methods: { "adapter.info": () => ({
+    targetId: ${JSON.stringify(targetId)}, displayName: "Bundled fixture", kind: "cli",
+    cliVersionRange: "1.x", loginSharing: "relogin", capabilities: { subscriptionOAuth: true },
+    subscriptionProfile: ${JSON.stringify(profile)},
+  }) } })`);
+  await f.start({ adapterPackages: [pkg] });
+  const adapters = await (await f.connect("control")).call("hikoo.test-eager", "seen", {}) as HarnessAdapterSummary[];
+  assert.deepEqual(adapters.map(adapter => adapter.targetId).sort(), [targetId, "fake-eager"]);
+  const bundled = adapters.find(adapter => adapter.targetId === targetId);
+  assert.equal(bundled?.capabilities.subscriptionOAuth, true);
+  assert.deepEqual(bundled?.subscriptionProfile, profile);
+});
+
+test("core manages Harness registrations and in-place MCP credentials within their caller scopes", async (t) => {
+  const f = await sandbox(t), tooling = "hikoo.hand-of-ai", archive = "hikoo.echoes-of-ai", pathPlugin = "hikoo.path-of-ai";
+  const marketPlugin = "hikoo.market";
+  const library = "hikoo.library-of-ai", thirdPartyWorkspaces = "example.workspaces";
+  const thirdParty = "example.tooling", groups = "hikoo.test-groups", thirdPartyGroups = "example.groups";
+  const installation = { targetId: "fake-wave", displayName: "Fake Harness", kind: "cli", entryPath: process.execPath,
+    version: "1.0.0", available: true };
+  const fixtures: [string, string, OfficialPrivilege[]][] = [
+    [tooling, "tooling", ["tooling", "harness"]], [archive, "sessions.archive", ["harness", "sessions-archive"]],
+    [groups, "groups", ["groups", "avatar"]], [library, "workspaces", ["harness"]],
+    [thirdParty, "tooling", ["tooling", "harness"]], [thirdPartyGroups, "groups", ["groups", "avatar"]],
+    [thirdPartyWorkspaces, "workspaces", ["harness", "avatar"]], [pathPlugin, "identities", ["identity-auth", "harness"]],
+    [marketPlugin, "market", ["market", "harness"]],
+    ["vortex.test.evaluation", "evaluation", ["evaluation", "harness"]],
+  ];
+  const evalPlugin = "vortex.test.evaluation";
+  await installFixtures(f.home, [
+    ...fixtures.map(([id, capability, privileges]) => ({
+      id, capability, privileges, ui: true, method: "core",
+      activate: 'ctx => { const ev = []; ctx.host.onEvent("platform.account.changed", () => ev.push("auth")); return { methods: { core: p => p.method === "seen" ? ev : ctx.host.callCapability("hikoo.core", p.method, p.params) } }; }',
+    })),
+    { id: "vortex.adapter.wave", capability: "harness.adapter", method: "adapter.info", kind: "harness-adapter",
+      activate: `() => ({ methods: { "adapter.info": () => ({ ...${JSON.stringify(installation)}, cliVersionRange: "1.x", loginSharing: "relogin", capabilities: { detect: true } }), "adapter.discover": () => [${JSON.stringify(installation)}] } })` },
+  ]);
+  await f.start({ openMarketBrowser: async () => {} });
+  const control = await f.connect("control"), shell = await f.connect("shell");
+  const core = (method: string, params = {}) => control.call("vortex.core", method, params);
+  const backend = (id: string, method: string, params = {}) => control.call(id, "core", { method, params });
+  const ui = (callerId: string, method: string, params = {}, windowKind: RpcWindowKind = "standalone") =>
+    shell.call("vortex.core", method, params, { callerId, callerKind: "ui", expectedPluginVersion: "1.0.0", windowKind });
+  assert.deepEqual(await backend(groups, "identities.list"), { identities: [], issues: [] });
+  await assert.rejects(backend(thirdParty, "identities.list"), { code: "FORBIDDEN" });
+  await assert.rejects(ui(groups, "identities.list"), { code: "FORBIDDEN" });
+  assert.deepEqual((await ui(pathPlugin, "identities.catalog", {}, "embedded") as { identities: unknown[] }).identities, []);
+  await assert.rejects(ui(thirdParty, "identities.catalog"), { code: "FORBIDDEN" });
+  await assert.rejects(ui(thirdPartyWorkspaces, "identities.copy", { harness: "local", newId: "copy" }), { code: "FORBIDDEN" });
+  await assert.rejects(ui(groups, "identities.catalog", {}, "embedded"), { code: "FORBIDDEN" });
+  await assert.rejects(backend(groups, "identities.catalog"), { code: "FORBIDDEN" });
+  for (const method of ["locations.openTerminal", "locations.openDesktop", "browsers.open"]) {
+    await assert.rejects(ui(pathPlugin, method, { identity: 42 }, "embedded"), { code: "INVALID_ARGUMENT" });
+    await assert.rejects(ui(library, method, { identity: 42 }), { code: "INVALID_ARGUMENT" });
+    await assert.rejects(ui(groups, method, { identity: 42 }, "embedded"), { code: "FORBIDDEN" });
+  }
+  const worktreeLocation = { identity: "daily", workspaceId: "p", worktree: { memberId: "m", repoId: "r" } };
+  await assert.rejects(ui(pathPlugin, "locations.openTerminal", worktreeLocation, "embedded"), { code: "INVALID_ARGUMENT" });
+  await assert.rejects(shell.call("vortex.core", "terminal.list", {}, { callerId: "host", callerKind: "host", windowKind: "standalone" }), { code: "FORBIDDEN" });
+  const avatar = "avatars.import", png = Buffer.from("89504e470d0a1a0a", "hex");
+  const image = { dataBase64: png.toString("base64"), mimeType: "image/png" };
+  const imported = await core(avatar, image) as { uri: string; bytes: number; mimeType: string };
+  assert.match(imported.uri, /^avatar:\/\/[0-9a-f]{16}\.png$/);
+  assert.deepEqual([imported.bytes, imported.mimeType], [png.length, "image/png"]);
+  assert.deepEqual(await readFile(join(f.home, "avatars", imported.uri.slice("avatar://".length))), png);
+  const filePath = join(f.root, "portrait.png");
+  await writeFile(filePath, png);
+  assert.deepEqual(await ui(groups, avatar, { filePath }), imported);
+  assert.deepEqual(await backend(groups, avatar, image), imported);
+  for (const invoke of [ui, backend])
+    for (const id of [tooling, thirdPartyGroups])
+      await assert.rejects(invoke(id, avatar, image), { code: "FORBIDDEN" });
+  const cli = await f.connect("cli"), sock: Record<string, string[]> = { control: [], shell: [], cli: [] };
+  await assert.rejects(cli.call("vortex.core", avatar, image), { code: "FORBIDDEN" });
+  for (const [k, c] of [["control", control], ["shell", shell], ["cli", cli]] as const) c.onEvent((t, _p, o) => { if (t === "platform.account.changed") sock[k].push(String(o)); });
+  await assert.rejects(backend(pathPlugin, "platform.account.status"), { code: "FORBIDDEN" });
+  assert.equal((await backend(marketPlugin, "platform.account.status") as { state: string }).state, "logged-out");
+  assert.equal((await backend(evalPlugin, "platform.account.status") as { state: string }).state, "logged-out");
+  // S2: listPlugins exposes daemon-verified privileges (forged community privileges are stripped).
+  const listed = await control.listPlugins();
+  assert.deepEqual(listed.find(p => p.id === marketPlugin)?.privileges, ["market", "harness"]);
+  assert.deepEqual(listed.find(p => p.id === evalPlugin)?.privileges, ["evaluation", "harness"]);
+  assert.deepEqual(listed.find(p => p.id === thirdPartyGroups)?.privileges, []);
+  // S1: privileged capability routing rejects forged community providers and resolves official ones.
+  await assert.rejects(control.callCapability("groups", "core", { method: "seen" }, thirdPartyGroups), { code: "FORBIDDEN" });
+  assert.deepEqual(await control.callCapability("groups", "core", { method: "seen" }), []);
+  await core("platform.account.start"); await core("platform.account.cancel");
+  await Promise.all([shell.request("daemon.status"), cli.call("vortex.core", "resources.list", {})]);
+  const allowedAuthOwners = new Set(["plugin:" + marketPlugin, "plugin:" + evalPlugin]);
+  assert.deepEqual([sock.control.length >= 4 && sock.control.every(o => allowedAuthOwners.has(o)), sock.shell.length >= 4 && sock.shell.every(o => allowedAuthOwners.has(o)), sock.cli,
+    ((await backend(marketPlugin, "seen")) as string[]).length >= 2, ((await backend(evalPlugin, "seen")) as string[]).length >= 2, await backend(pathPlugin, "seen"), await backend(tooling, "seen"), await backend(thirdParty, "seen")], [true, true, [], true, true, [], [], []]);
+  for (const invalid of [{ ...image, mimeType: "image/jpeg" }, { ...image, filePath }, { filePath: f.root },
+    { ...image, dataBase64: Buffer.alloc(512 * 1024 + 1).toString("base64") }])
+    await assert.rejects(core(avatar, invalid), { code: "INVALID_ARGUMENT" });
+
+  const harnessId = "local", identity = { id: "daily", name: "Daily" };
+  const registration = { id: harnessId, targetId: installation.targetId, entryPath: installation.entryPath, create: true };
+  await core("harnesses.save", registration);
+  await writeResource(f.home, "identity", identity.id, { specVersion: "1", name: identity.name, harness: harnessId });
+  const damaged = { id: "damaged", name: "Damaged" }, identityRefs = new Set([identity, damaged]);
+  await writeFile(join(f.home, "identities", damaged.id + ".json"), JSON.stringify({ specVersion: "1", ...damaged, harness: harnessId, tags: [1] }));
+  const { harnesses: [pending], adapters } = await backend(tooling, "harnesses.list") as {
+    harnesses: { approvalState: string; digest: string; usedBy: typeof identity[] }[]; adapters: HarnessAdapterSummary[];
+  };
+  assert.deepEqual([pending.approvalState, new Set(pending.usedBy), adapters[0].targetId], ["pending", identityRefs, installation.targetId]);
+  const discovered = await ui(library, "harnesses.discover", { targetId: installation.targetId }) as { discovered: { registeredId: string }[] };
+  assert.equal(discovered.discovered[0].registeredId, harnessId);
+  const approval = { harnessId, digest: pending.digest };
+  await assert.rejects(backend(tooling, "harness.confirm", approval), { code: "FORBIDDEN" });
+  await assert.rejects(backend(tooling, "harnesses.save", { ...registration, confirm: true }), { code: "FORBIDDEN" });
+  for (const invoke of [ui, backend])
+    for (const id of [thirdParty, groups, thirdPartyWorkspaces])
+      await assert.rejects(invoke(id, "harnesses.list"), { code: "FORBIDDEN" });
+  assert.equal(await ui(pathPlugin, "harness.confirm", approval, "embedded"), true);
+  assert.equal((await ui(pathPlugin, "harness.preview", { harnessId }, "embedded") as { approvalState: string }).approvalState, "granted");
+  await ui(library, "harnesses.nativeAssets", { id: harnessId }, "embedded");
+  assert.equal((await ui(archive, "harness.preview", { harnessId }) as { approvalState: string }).approvalState, "granted");
+  const updated = join(f.root, "updated-entry");
+  await writeFile(updated, "", { mode: 0o755 });
+  assert.equal((await backend(tooling, "harnesses.save", { ...registration, entryPath: updated, create: false }) as {
+    approvalState: string;
+  }).approvalState, "changed");
+  await assert.rejects(control.call("vortex.chase", "sessions.open", { harness: harnessId, cwd: f.root }), {
+    code: "FAILED_PRECONDITION", details: { harnessId },
+  });
+  await assert.rejects(core("harness.confirm", approval), { code: "FAILED_PRECONDITION" });
+  const saved = await ui(pathPlugin, "harnesses.save", {
+    ...registration, entryPath: updated, confirm: true, create: false,
+  }, "embedded") as { granted: boolean };
+  assert.equal(saved.granted, true);
+  const { affectedIdentities, ...removed } = await backend(tooling, "harnesses.remove", { id: harnessId }) as
+    { removed: boolean; id: string; affectedIdentities: typeof identity[] };
+  assert.deepEqual([removed, new Set(affectedIdentities)], [{ removed: true, id: harnessId }, identityRefs]);
+  assert.equal((await core("harnesses.save", registration) as { approvalState: string }).approvalState, "pending");
+
+  const mcpId = "local-tools", key = "TOKEN", path = `mcp/${mcpId}/${key}`;
+  const server = `if (!process.env.TOKEN) process.exit(1);
+    require("node:readline").createInterface({ input: process.stdin }).on("line", (line) => {
+      const q = JSON.parse(line);
+      if (q.method === "initialize") console.log(JSON.stringify({ jsonrpc: "2.0", id: q.id,
+        result: { protocolVersion: q.params.protocolVersion, capabilities: {}, serverInfo: { name: "local", version: "1" } } }));
+    });`;
+  await writeResource(f.home, "mcp", mcpId, { specVersion: "1", transport: "stdio", command: process.execPath,
+    args: ["-e", server], env: { [key]: { $secret: path }, LITERAL: "ready" } });
+  const address = { mcpId, key }, value = "isolated-fixture-secret";
+  const manage = (method: string, params = {}) => backend(tooling, method, params);
+  await assert.rejects(manage("mcp.secrets.read", address), { code: "FAILED_PRECONDITION" });
+  assert.deepEqual(await manage("mcp.secrets.set", { ...address, value }), { ...address, configured: true });
+  assert.deepEqual(await core("mcp.secrets.read", address), { ...address, value });
+  assert.deepEqual(await manage("mcp.secrets.status", { mcpId }), [{ key, configured: true }]);
+  assert.deepEqual(await manage("secrets.status", { keys: [path] }), [{ key: path, configured: true }]);
+  await assert.rejects(ui(tooling, "mcp.secrets.read", address), { code: "FORBIDDEN" });
+  for (const method of ["mcp.secrets.status", "mcp.secrets.set", "mcp.secrets.read", "mcp.secrets.delete",
+    "mcp.confirm", "mcp.check", "secrets.status"])
+    await assert.rejects(backend(thirdParty, method, { ...address, value, keys: [path], harnessId }), { code: "FORBIDDEN" });
+  await assert.rejects(manage("mcp.secrets.set", { mcpId, key: "LITERAL", value }), { code: "INVALID_ARGUMENT" });
+  const target = { mcpId, harnessId };
+  const { digest } = await manage("mcp.preview", target) as { digest: string };
+  assert.equal(await manage("mcp.confirm", { ...target, digest }), true);
+  assert.equal((await manage("mcp.check", target) as { status: string }).status, "ok");
+  const { privateRoot } = await servicePaths(f.home);
+  assert.ok(!(await readFile(join(privateRoot, "vault.json"), "utf8")).includes(value));
+
+  await writeResource(f.home, "mcp", mcpId, { env: {} });
+  await assert.rejects(manage("mcp.secrets.read", address), { code: "INVALID_ARGUMENT" });
+  assert.equal(await manage("mcp.secrets.delete", address), true);
+  assert.deepEqual(await manage("mcp.secrets.status", { mcpId, keys: [key] }), [{ key, configured: false }]);
+});
+
+test("the host and authorized Written callers can derive identities and read the derivation catalog", { timeout: 8_000 }, async t => {
+  const f = await sandbox(t), written = "hikoo.as-ai-has-written", community = "example.groups";
+  const identityAuth = "hikoo.path-of-ai", harness = "hikoo.library-of-ai";
+  const callers: [string, OfficialPrivilege[]][] = [
+    [written, ["groups"]], [identityAuth, ["identity-auth"]], [harness, ["harness"]],
+    [community, ["groups", "identity-auth", "harness"]],
+  ];
+  await installFixtures(f.home, callers.map(([id, privileges]) => ({
+    id, capability: "test.identity-policy", privileges, ui: true, method: "core",
+    activate: 'ctx => ({ methods: { core: p => ctx.host.callCapability("hikoo.core", p.method, p.params) } })',
+  })));
+  await writeResource(f.home, "harness", "local", { id: "local", targetId: "fixture", entryPath: process.execPath });
+  await writeResource(f.home, "identity", "source", { harness: "local", systemPrompt: "Private prompt", "x-hikoo-market": true });
+  await f.start();
+  const shell = await f.connect("shell"), control = await f.connect("control");
+  const ui = (method: string, params = {}, callerId = written) =>
+    shell.call("vortex.core", method, params, { callerId, callerKind: "ui", expectedPluginVersion: "1.0.0", windowKind: "embedded" });
+  const backend = (id: string, method: string, params = {}) => control.call(id, "core", { method, params });
+  const input = { source: { kind: "identity", identityId: "source" }, id: "derived", name: "New identity" };
+  const writtenMethods = [
+    ["identities.derive", { ...input, id: "from-plugin" }], ["identities.deriveCatalog", {}],
+    ["harnesses.list", {}], ["harnesses.listModels", { harnessId: "local" }],
+  ] as const;
+  for (const [method, params] of writtenMethods) {
+    assert.throws(() => assertCorePolicy(method, { callerKind: "plugin", callerId: written }, {
+      isOfficial: () => true, hasPrivilege: () => false,
+    }), { code: "FORBIDDEN" });
+    await assert.rejects(backend(community, method, params), { code: "FORBIDDEN" });
+    await backend(written, method, params);
+  }
+  await assert.rejects(backend(written, "identities.save"), { code: "FORBIDDEN" });
+  for (const [method, params] of writtenMethods.slice(0, 2)) {
+    for (const id of [identityAuth, harness]) await assert.rejects(backend(id, method, params), { code: "FORBIDDEN" });
+    for (const id of [identityAuth, harness, community]) await assert.rejects(ui(method, params, id), { code: "FORBIDDEN" });
+  }
+  for (const id of [identityAuth, harness]) {
+    assert.ok((await backend(id, "identities.catalog") as { identities: unknown[] }).identities.length);
+  }
+  const hostIdentity = await control.call("vortex.core", "identities.derive", { ...input, id: "from-host" }) as { id: string };
+  assert.equal(hostIdentity.id, "from-host");
+  const hostCatalog = await control.call("vortex.core", "identities.deriveCatalog", {}) as { sources: { id: string }[] };
+  assert.ok(hostCatalog.sources.some(source => source.id === hostIdentity.id));
+  const changed: unknown[] = [];
+  shell.onEvent((topic, payload) => {
+    if (topic === "opendata.changed" && (payload as { id?: string })?.id === input.id) changed.push(payload);
+  });
+  await assert.rejects(ui("identities.derive", { ...input, document: {} }), { code: "INVALID_ARGUMENT" });
+  await assert.rejects(ui("identities.save", {}), { code: "FORBIDDEN" });
+  await assert.rejects(ui("identities.catalog", {}), { code: "FORBIDDEN" });
+  const derived = await ui("identities.derive", input) as { id: string; name: string; ref: unknown };
+  assert.deepEqual([derived.id, derived.name, derived.ref], ["derived", "New identity", { identity: "derived" }]);
+  await assert.rejects(ui("identities.derive", { ...input, name: "Overwrite" }), {
+    code: "ALREADY_EXISTS", details: { code: "ID_EXISTS" },
+  });
+  const catalog = await ui("identities.deriveCatalog");
+  assert.doesNotMatch(JSON.stringify([derived, catalog]), /Private prompt|systemPrompt|document|entryPath|x-hikoo-market/);
+  assert.equal(changed.length, 1);
+  const file = JSON.parse(await readFile(join(f.home, "identities", "derived.json"), "utf8"));
+  assert.deepEqual([file.name, file.systemPrompt, file["x-hikoo-market"]], ["New identity", "Private prompt", undefined]);
+});

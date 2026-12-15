@@ -1,0 +1,794 @@
+import { randomBytes, randomUUID } from "node:crypto";
+import { chmod, lstat, readFile, rm, stat } from "node:fs/promises";
+import { createServer, type Socket } from "node:net";
+import { dirname, isAbsolute, join } from "node:path";
+import { fileURLToPath } from "node:url";
+import {
+  DETAIL_CODES, callerKey,
+  CHANNEL_PROVIDER_CAPABILITY,
+  EVALUATION_CAPABILITY,
+  MARKET_CAPABILITY,
+  PLATFORM_ACCOUNT_CHANGED_EVENT,
+  PLATFORM_CONTRIBUTION_AUTH_CHANGED_EVENT,
+  forbidden,
+  failedPrecondition,
+  invalidArgument,
+  isMarketCaller,
+  isMarketBrowseMethod,
+  isValidPluginId,
+  CORE_QUOTA_CHANGED_EVENT,
+  GATEWAY_AUTH_CHANGED_EVENT,
+  HARNESS_ACCOUNTS_CHANGED_EVENT,
+  HOST_MCP_STALE_EVENT,
+  HOST_PREFERENCES_CHANGED_EVENT,
+  NOTIFICATIONS_CHANGED_EVENT,
+  WORKSPACE_SERVICES_CHANGED_EVENT,
+  type HostMcpStaleStatus,
+  type PluginManifest,
+  type QuotaChangedEvent,
+  type UnifiedQuotaSnapshot,
+  TERMINAL_HOST_EVENTS,
+  notSupported,
+  type ChannelStatusResponse,
+  type RpcCallContext,
+  type TerminalDataEvent,
+  type TerminalExitEvent,
+  type TerminalOpenedEvent,
+} from "@hikoo-core/ai-law-contracts";
+import { directories, object, readCatalog, string as nonEmptyString } from "@hikoo-core/ai-scroll-spec";
+import { bundledPluginsDirectory, communityPinSchema, JsonRpcPeer, LineTransport, readJsonFile, unpackedPath, writeJsonAtomic, type CommunityPin } from "@hikoo-core/ai-tide-core";
+import { ChaseRuntime, createChasePlugin } from "@hikoo-core/ai-chase-runtime";
+import { SessionHistory } from "./session-history.js";
+import { SessionRecords } from "./session-records.js";
+import { ThroneRuntime } from "./runtime.js";
+import { servicePaths } from "./local-security.js";
+import { protocolMajor, takeDaemonLock, type ClientRole } from "./client.js";
+import { adapterInstaller } from "./adapter-client.js";
+import { isUiCoreMethod, type CoreAuthority } from "./core-policy.js";
+import { OpenResources } from "./resources.js";
+import { SecretVault } from "./vault.js";
+import { MemberKeys, type MemberBinding } from "./member-keys.js";
+import { PluginInstaller, type ReleaseSignature } from "./installer.js";
+import { marketPluginInstallation, useCommunityStage } from "./market-plugins.js";
+import { watchResources } from "./resource-watch.js";
+import { HostMcpState } from "./host-mcp-state.js";
+import { PtyManager } from "./pty-manager.js";
+import type { TerminalPeer } from "./pty-session.js";
+import { createSecretaryDelegate } from "./secretary-delegate.js";
+import { usageDirectories } from "./usage-dirs.js";
+
+const MAX_SOCKET_BACKLOG_BYTES = 4 * 1024 * 1024;
+const DROPPABLE_HARNESS_EVENT_TYPES = new Set(["text-delta", "reasoning-delta"]);
+const isPlatformAccountEvent = (topic: string) =>
+  topic === PLATFORM_ACCOUNT_CHANGED_EVENT || topic === PLATFORM_CONTRIBUTION_AUTH_CHANGED_EVENT;
+const isOfficialEvent = (topic: string) =>
+  topic === CORE_QUOTA_CHANGED_EVENT || topic === NOTIFICATIONS_CHANGED_EVENT || topic === WORKSPACE_SERVICES_CHANGED_EVENT;
+
+function isDroppableStreamEvent(topic: string, payload: unknown): boolean {
+  if (topic === "terminal.data") return (payload as TerminalDataEvent | undefined)?.resync !== true;
+  if (topic !== "harness.session.event") return false;
+  const eventType = (payload as { event?: { type?: unknown } } | null)?.event?.type;
+  return typeof eventType === "string" && DROPPABLE_HARNESS_EVENT_TYPES.has(eventType);
+}
+
+export async function startThroneDaemon(
+  options: { home?: string; officialKey?: string; adapterPackages?: string[];
+    revocationAuthority?: string; marketOrigin?: string; openMarketBrowser?: (url: string) => Promise<void>;
+    idleTimeoutMs?: number; adapterIdleTimeoutMs?: number } = {},
+) {
+  const paths = await servicePaths(options.home);
+  const lock = await takeDaemonLock(paths);
+  if (!lock) return;
+  const handlers = new Set<(topic: string, payload: unknown, owner?: string, terminalPeer?: TerminalPeer) => void>();
+  const emit = (topic: string, payload: unknown, owner?: string, terminalPeer?: TerminalPeer) => {
+    for (const fn of handlers) fn(topic, payload, owner, terminalPeer);
+  };
+  let adaptersReady: Promise<unknown> = Promise.resolve();
+  let installerRef: PluginInstaller | undefined;
+  let authorityRef: CoreAuthority | undefined;
+  let refreshRegisteredHostMcp: (() => void) | undefined;
+  const runtime: ThroneRuntime = new ThroneRuntime({
+    rootDir: paths.home,
+    idleTimeoutMs: options.idleTimeoutMs,
+    adapterIdleTimeoutMs: options.adapterIdleTimeoutMs,
+    canReclaim: async (manifest, instance) => {
+      if (manifest.kind === "harness-adapter") {
+        const targetId = manifest.adapterInfo?.targetId ?? [...providers].find(([, id]) => id === manifest.id)?.[0];
+        if ((manifest.id === "vortex.adapter.qoder" || manifest.id === "vortex.adapter.qoder-cn") && installerRef?.isOfficial(manifest.id)) {
+          const active = await Promise.resolve(instance.methods?.["adapter.gateway.handoverActive"]?.({},
+            { callerKind: "host", callerId: "host" })).catch(() => false);
+          if (active === true) {
+            // Reschedule after the current reclamation check clears its timer.
+            setTimeout(() => runtime.touchIdle(manifest.id), 0).unref();
+            return false;
+          }
+        }
+        return !targetId || !hostMcp?.isPinned(targetId);
+      }
+      if (!manifest.capabilities?.some(({ name }) => name === CHANNEL_PROVIDER_CAPABILITY)) return true;
+      const status = await instance.methods?.["channel.status"]?.({}, { callerKind: "host", callerId: "host" }) as ChannelStatusResponse | undefined;
+      return status?.accounts?.every(account => account.enabled !== true && (!account.state || account.state === "stopped")) ?? false;
+    },
+    publishEvent: (topic, payload, owner) => {
+      if (owner || topic === HARNESS_ACCOUNTS_CHANGED_EVENT || topic === GATEWAY_AUTH_CHANGED_EVENT ||
+          isOfficialEvent(topic) || topic === HOST_MCP_STALE_EVENT || topic === "throne.registry.changed" ||
+          topic === "throne.community.revoked")
+        emit(topic, payload, owner);
+    },
+    canObserveEvent: (topic, pluginId) => {
+      if (topic === PLATFORM_ACCOUNT_CHANGED_EVENT) {
+        return Boolean(authorityRef?.hasPrivilege(pluginId, "market") || authorityRef?.hasPrivilege(pluginId, "evaluation"));
+      }
+      if (topic === PLATFORM_CONTRIBUTION_AUTH_CHANGED_EVENT) {
+        return Boolean(authorityRef?.hasPrivilege(pluginId, "market"));
+      }
+      return !isOfficialEvent(topic) || Boolean(authorityRef?.isOfficial(pluginId));
+    },
+    resolveCallerPrivileges: (pluginId) =>
+      installerRef?.isOfficial(pluginId) ? (runtime.getPluginManifest(pluginId)?.privileges ?? []) : [],
+    beforeStart: async (manifest) => {
+      if (manifest.activation === "eager" && manifest.kind !== "harness-adapter" && installerRef?.isOfficial(manifest.id)) {
+        await adaptersReady;
+      }
+    },
+  });
+  const openDataChanged = (payload: { kind: string; id?: string }) => {
+    runtime.emitEvent("opendata.changed", payload);
+    emit("opendata.changed", payload);
+    if (payload.kind === "harness" && chase.adapters.list().some(a => a.syncHostMcp)) refreshRegisteredHostMcp?.();
+  };
+  let resources: OpenResources | undefined;
+  const providers = new Map<string, string>();
+  const chase = new ChaseRuntime({
+    onTurnUsage: capture => resources?.turnUsage.record(capture),
+    async usageExtraDirs(adapter) {
+      const targetId = adapter.targetId;
+      const provider = providers.get(targetId);
+      if (!provider || !await installerRef?.isVerifiedOfficialAdapter(provider)) return;
+      const catalog = await readCatalog(paths.home, ["identity", "workspace"]);
+      const dirs = await usageDirectories(paths.home, paths.privateRoot, targetId, catalog.resources);
+      if (providers.get(targetId) === provider && chase.adapters.get(targetId) === adapter) return dirs;
+    },
+  });
+  const connections = new Set<Socket>();
+  const shellPeers = new Map<Socket, { peer: JsonRpcPeer; standalone: boolean }>();
+  const hasMainShell = () => [...shellPeers.values()].some(({ peer, standalone }) => !standalone && !peer.isClosed);
+  const pty = new PtyManager();
+  pty.onOpened((event, owner) => emit("terminal.opened", event, owner));
+  pty.onData((event, owner, terminalPeer) => {
+    if (terminalPeer || pty.isAttached(event.terminalId)) emit("terminal.data", event, owner, terminalPeer);
+  });
+  pty.onExit((event, owner) => emit("terminal.exit", event, owner));
+  const pluginCalls = new Map<string, Set<Promise<unknown>>>();
+  let restartScheduled = false;
+  const trackPluginCall = <T>(pluginId: string, promise: Promise<T>): Promise<T> => {
+    let set = pluginCalls.get(pluginId);
+    if (!set) pluginCalls.set(pluginId, (set = new Set()));
+    set.add(promise);
+    const cleanup = () => {
+      set.delete(promise);
+      if (!set.size) pluginCalls.delete(pluginId);
+    };
+    promise.then(cleanup, cleanup);
+    return promise;
+  };
+  const service = createServer();
+  let unwatch: (() => void) | undefined;
+  let memberKeys: MemberKeys | undefined;
+  let hostMcp: HostMcpState | undefined;
+  let acknowledgeStop!: () => void;
+  const closed = new Promise<void>((done) => {
+    acknowledgeStop = done;
+  });
+  let stopping: Promise<void> | undefined;
+  const stop = () =>
+    (stopping ??= (async () => {
+      unwatch?.();
+      hostMcp?.dispose();
+      for (const s of connections) s.end();
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      for (const s of connections) s.destroy();
+      if (service.listening) await new Promise<void>((done) => service.close(() => done()));
+      try {
+        try {
+          try { await chase.shutdown(); }
+          finally { await resources?.dispose(); }
+        } finally { await memberKeys?.close(); }
+      } finally {
+        try { await runtime.stopAll(); await rm(paths.discovery, { force: true }); await rm(paths.hostToken, { force: true }); }
+        finally { await lock.close(); acknowledgeStop(); }
+      }
+    })());
+  try {
+    const token = randomBytes(32).toString("hex"), hostToken = randomBytes(32).toString("hex");
+    const vault = await SecretVault.open(paths.privateRoot);
+    let official = options.officialKey;
+    if (!official) {
+      try {
+        official = await readFile(unpackedPath(fileURLToPath(new URL("../official-key.pem", import.meta.url))), "utf8");
+      } catch (e) {
+        if ((e as NodeJS.ErrnoException).code !== "ENOENT") throw e;
+      }
+    }
+    const revocationAuthority = options.revocationAuthority ?? await readFile(new URL("../revocations-key.pem", import.meta.url), "utf8")
+      .catch((error: NodeJS.ErrnoException) => { if (error.code !== "ENOENT") throw error; return undefined; });
+    const prepareAdapter = adapterInstaller(runtime, chase, providers, {
+      cacheFile: join(paths.privateRoot, "adapter-info-cache.json"),
+      activeSha256: id => installerRef?.activeSha256(id),
+    });
+    const installer = new PluginInstaller(runtime, paths.privateRoot, official, prepareAdapter,
+      async target => resources?.downloadProxy(target),
+      id => {
+        for (const [target, provider] of providers) {
+          if (provider !== id) continue;
+          providers.delete(target);
+          chase.adapters.unregister(target);
+        }
+        void hostMcp?.refresh().catch(error => console.error("[throne:daemon] Could not refresh host MCP:", error));
+      },
+      vault, revocationAuthority);
+    installerRef = installer;
+    runtime.registerModule(marketPluginInstallation(paths.home, installer, (c) =>
+      Boolean(c && c.callerKind === "plugin" && authorityRef?.hasPrivilege(c.callerId, "market"))));
+    const pluginHost = {
+      inventory: () => installer.inventory(),
+      list: () => runtime.listPlugins(),
+      setEnabled: (p: Record<string, unknown>) => {
+        if (typeof p.enabled !== "boolean") throw invalidArgument("Expected an enabled boolean.");
+        return installer.setEnabled(nonEmptyString(p.id, "id"), p.enabled);
+      },
+      rollback: (p: Record<string, unknown>) =>
+        installer.rollback(nonEmptyString(p.id, "id"), nonEmptyString(p.version, "version"), nonEmptyString(p.target, "target")),
+    };
+    memberKeys = new MemberKeys(paths.home, paths.privateRoot);
+    const authority: CoreAuthority = {
+      isOfficial: (pluginId) => installer.isOfficial(pluginId),
+      hasPrivilege: (pluginId, privilege) =>
+        installer.isOfficial(pluginId) && Boolean(runtime.getPluginManifest(pluginId)?.privileges?.includes(privilege)),
+    };
+    authorityRef = authority;
+    const officialCaller = (c: RpcCallContext) =>
+      c.callerKind === "host" || (c.callerKind === "plugin" && authority.isOfficial(c.callerId));
+    const isGroups = (pluginId: string) => authority.hasPrivilege(pluginId, "groups");
+    const isMarket = (pluginId: string) => authority.hasPrivilege(pluginId, "market");
+    const isEvaluation = (pluginId: string) => authority.hasPrivilege(pluginId, "evaluation");
+    const resolveMarketProviderId = (): string | undefined => {
+      const candidates = runtime.capabilities
+        .listProviders(MARKET_CAPABILITY)
+        .filter((p) => isMarket(p.pluginId));
+      return candidates[0]?.pluginId;
+    };
+    const resolveEvaluationProviderId = (): string | undefined => {
+      const candidates = runtime.capabilities
+        .listProviders(EVALUATION_CAPABILITY)
+        .filter((p) => isEvaluation(p.pluginId));
+      return candidates[0]?.pluginId;
+    };
+    const marketEventOwner = () => {
+      const id = resolveMarketProviderId();
+      return id ? callerKey({ callerKind: "plugin", callerId: id }) : undefined;
+    };
+    const emitPlatformAccountChanged = (payload: unknown) => {
+      const owners = new Set<string>();
+      const marketId = resolveMarketProviderId();
+      if (marketId) owners.add(callerKey({ callerKind: "plugin", callerId: marketId }));
+      const evalId = resolveEvaluationProviderId();
+      if (evalId) owners.add(callerKey({ callerKind: "plugin", callerId: evalId }));
+      if (owners.size === 0) {
+        runtime.emitEvent(PLATFORM_ACCOUNT_CHANGED_EVENT, payload, undefined);
+      } else {
+        for (const owner of owners) runtime.emitEvent(PLATFORM_ACCOUNT_CHANGED_EVENT, payload, owner);
+      }
+    };
+    const hostMcpState = hostMcp = new HostMcpState(runtime, () => chase.adapters.list(), isGroups, async () => {
+      const { resources: harnesses } = await readCatalog(paths.home, ["harness"]);
+      return new Set(harnesses.flatMap(h => h.kind === "harness" ? [h.targetId] : []));
+    }, targets => {
+      for (const target of targets) {
+        const provider = providers.get(target);
+        if (provider) runtime.touchIdle(provider);
+      }
+    });
+    const usageRecords = new SessionRecords(paths.home, paths.privateRoot);
+    const openResources = resources = new OpenResources(
+      paths.home,
+      vault,
+      async (target) => {
+        await adaptersReady;
+        const provider = providers.get(target);
+        if (!provider) throw invalidArgument("No registered adapter for " + target);
+        return provider;
+      },
+      paths.privateRoot,
+      {
+        authority,
+        memberKeys,
+        daemonEndpoint: paths.endpoint,
+        chase,
+        workspaceDesktop: { shellPeers: () => [...shellPeers.values()].reverse().map(({ peer }) => peer).filter(peer => !peer.isClosed) },
+        terminals: { pty, chase, shellOnline: hasMainShell,
+          publish: (topic, payload, owner) => runtime.emitEvent(topic, payload, owner) },
+        delegateSecretary: createSecretaryDelegate({
+          home: paths.home, runtime, authority, plugins: pluginHost, trackPluginCall, emit,
+          shellPeers: () => [...shellPeers.values()].reverse().map(({ peer }) => peer).filter(peer => !peer.isClosed),
+        }),
+        adaptersReady: () => adaptersReady,
+        nativeUsage: {
+          async targets() {
+            await adaptersReady;
+            return chase.adapters.list().filter(adapter => adapter.readUsage).map(adapter => adapter.targetId);
+          },
+          async read(targetId, options) {
+            const results = await chase.readUsage(options, targetId);
+            return results[0];
+          },
+          scopeUsage: results => usageRecords.scopeUsage(results),
+        },
+        adapterFor: (target) => chase.adapters.require(target),
+        isVerifiedOfficialAdapter: async (target, provider, adapter) => {
+          const current = () => providers.get(target) === provider && chase.adapters.get(target) === adapter;
+          return current() && await installer.isVerifiedOfficialAdapter(provider) && current();
+        },
+        quota: { emit: (payload) => runtime.emitEvent(CORE_QUOTA_CHANGED_EVENT, payload) },
+        gatewayAuth: {
+          adapterFor: async (target) => { await adaptersReady; return chase.adapters.get(target); },
+          emit: (payload) => runtime.emitEvent(GATEWAY_AUTH_CHANGED_EVENT, payload),
+        },
+        harnessAccounts: {
+          adapterFor: async (target) => { await adaptersReady; return chase.adapters.get(target); },
+          emit: (payload) => runtime.emitEvent(HARNESS_ACCOUNTS_CHANGED_EVENT, payload),
+        },
+        platformAccount: {
+          ...(options.marketOrigin ? { origin: options.marketOrigin } : {}),
+          ...(options.openMarketBrowser ? { openBrowser: options.openMarketBrowser } : {}),
+          allowedMarket: (c) => c.callerKind === "host" ||
+            (c.callerKind === "plugin" && isMarket(c.callerId)),
+          allowedEvaluation: (c) => c.callerKind === "host" ||
+            (c.callerKind === "plugin" && isEvaluation(c.callerId)),
+          emit: emitPlatformAccountChanged,
+          emitContributionAuth: (payload) => runtime.emitEvent(PLATFORM_CONTRIBUTION_AUTH_CHANGED_EVENT, payload, marketEventOwner()),
+        },
+        hostMcpStatus: () => hostMcpState.status(),
+        refreshHostMcp: () => hostMcpState.refresh(),
+        notificationsChanged: snapshot => runtime.emitEvent(NOTIFICATIONS_CHANGED_EVENT, snapshot),
+        runtimeDir: paths.runtime,
+        workspaceServicesChanged: payload => runtime.emitEvent(WORKSPACE_SERVICES_CHANGED_EVENT, payload),
+        listBuiltinMcp: () => hostMcpState.listBuiltin(),
+        openDataChanged,
+        gatewayProvider: () => {
+          const gwProviders = runtime.capabilities
+            .listProviders("gateway")
+            .filter((p) => authority.hasPrivilege(p.pluginId, "gateway"));
+          if (gwProviders.length !== 1) {
+            throw failedPrecondition("An official model gateway plugin is required.", {
+              code: DETAIL_CODES.GATEWAY_PROVIDER_UNAVAILABLE,
+            });
+          }
+          return gwProviders[0].pluginId;
+        },
+        leasePlugin: (pluginId) => runtime.lease(pluginId),
+        memberOwner: (c) => {
+          if (c.callerKind === "plugin") return c.callerId;
+          const owners = runtime.capabilities.listProviders("groups").filter((p) => isGroups(p.pluginId));
+          if (owners.length !== 1) throw failedPrecondition("An official project-group provider is required for host MCP.");
+          return owners[0].pluginId;
+        },
+        requestRestart: (c) => {
+          if (!hasMainShell()) {
+            throw notSupported("No desktop shell is connected to restart Hikoo.");
+          }
+          if (!restartScheduled) {
+            restartScheduled = true;
+            const pending = c.callerKind === "plugin" ? [...(pluginCalls.get(c.callerId) ?? [])] : [];
+            const settled = pending.length
+              ? Promise.race([
+                  Promise.allSettled(pending),
+                  new Promise<void>((resolve) => setTimeout(resolve, 2000).unref()),
+                ])
+              : Promise.resolve();
+            void settled.then(() => {
+              setImmediate(() => {
+                restartScheduled = false;
+                if (!stopping && hasMainShell()) emit("daemon.restarting", {});
+              });
+            });
+          }
+          return { restarting: true as const };
+        },
+      },
+    );
+    await openResources.migrateLegacyUserTags().catch(error =>
+      console.error("[throne:daemon] Failed to migrate legacy user tags:", error));
+    await openResources.recover();
+    const notifications = openResources.notifications;
+    const notify = (operation: Promise<unknown>) => {
+      void operation.catch(error => console.error("[throne:daemon] Could not update notifications:", error));
+    };
+    const adapterLoadFailed = (id: string) => notify(notifications.system("ADAPTER_LOAD_FAILED", id, "Adapter could not load", id));
+    const adapterLoadResolved = (id: string) => notify(notifications.resolve("system:ADAPTER_LOAD_FAILED:" + id));
+    runtime.onEvent(HOST_MCP_STALE_EVENT, raw => {
+      const { items } = raw as { items: HostMcpStaleStatus[] };
+      notify(notifications.hostMcp(items));
+    });
+    runtime.onEvent(CORE_QUOTA_CHANGED_EVENT, raw => {
+      const { snapshot } = raw as QuotaChangedEvent;
+      notify(notifications.quota(snapshot));
+    });
+    const gateway = "hikoo.gate-of-ai";
+    runtime.onEvent(gateway + ".quota.changed", (raw, owner) => {
+      if (!authority.isOfficial(gateway) || owner !== callerKey({ callerKind: "plugin", callerId: gateway })) return;
+      const { snapshot, gatewayId } = (raw ?? {}) as { snapshot?: UnifiedQuotaSnapshot; gatewayId?: string };
+      if (snapshot?.scope === "gateway" && snapshot.scopeId === gatewayId)
+        notify(notifications.quota(snapshot));
+    });
+    runtime.onEvent("throne.community.revoked", raw => {
+      const { pluginId } = raw as { pluginId: string };
+      notify(notifications.system("PLUGIN_REVOKED", pluginId, "Plugin revoked", pluginId));
+    });
+    const sessionHistory = new SessionHistory(paths.home, paths.privateRoot, vault, chase,
+      (caller, privilege) => caller.callerKind === "plugin" && authority.hasPrivilege(caller.callerId, privilege),
+      (harness) => openResources.confirmHistoryHarness(harness));
+    runtime.registerModule(openResources.plugin(sessionHistory));
+    runtime.registerModule(
+      createChasePlugin(
+        chase,
+        (p, c, mode) => openResources.plan(p, c, mode),
+        (p, c) => openResources.activeInWorkspace(p, c),
+        sessionHistory,
+        officialCaller,
+        (results, caller) => caller.callerKind === "host" || authority.hasPrivilege(caller.callerId, "gateway")
+          ? usageRecords.enrichUsage(results) : Promise.resolve(results),
+      ),
+    );
+    await installer.load(adapterLoadFailed);
+    const bundled = bundledPluginsDirectory(fileURLToPath(import.meta.url));
+    if (bundled) await installer.preinstall(bundled);
+    for (const pkg of options.adapterPackages ?? []) {
+      let manifest: Pick<PluginManifest, "id" | "kind"> | undefined;
+      try {
+        const dir = isAbsolute(pkg) ? pkg : dirname(dirname(fileURLToPath(import.meta.resolve(pkg))));
+        manifest = await readJsonFile<Pick<PluginManifest, "id" | "kind">>(join(dir, "plugin.json"));
+        if (manifest && !installer.isDisabled(manifest.id) && !runtime.getPluginManifest(manifest.id))
+          runtime.registerManifest(manifest, dir);
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        if (manifest?.kind === "harness-adapter" && isValidPluginId(manifest.id)) adapterLoadFailed(manifest.id);
+        console.error(`[throne:daemon] Failed to register adapter package "${pkg}": ${message}`);
+      }
+    }
+    const syncHostMcp = () => hostMcpState.refresh().catch((error) => {
+      if (!stopping) console.error("[throne:daemon] Could not sync host MCP catalog:", error);
+    });
+    const preparePlugins = (ids: string[]) => Promise.allSettled(
+      ids.map(async (id) => {
+        const manifest = runtime.getPluginManifest(id);
+        if (manifest?.kind !== "harness-adapter") return;
+        try {
+          const register = await prepareAdapter(manifest);
+          if (runtime.getPluginManifest(id) !== manifest) return;
+          register();
+          installer.loadErrors.delete(id);
+          adapterLoadResolved(id);
+        } catch (error) {
+          if (runtime.getPluginManifest(id) !== manifest) return;
+          const message = error instanceof Error ? error.message : String(error);
+          installer.loadErrors.set(id, message);
+          console.error(`[throne:daemon] Failed to prepare adapter "${id}": ${message}`);
+          adapterLoadFailed(id);
+        }
+      }),
+    );
+    const startEagerPlugins = (ids: string[]) => stopping ? Promise.resolve([]) : Promise.allSettled(
+      ids.map(async (id) => {
+        const manifest = runtime.getPluginManifest(id);
+        if (!manifest || manifest.activation !== "eager" || !installer.isOfficial(id)) return;
+        try {
+          await runtime.start(id);
+          await installer.resumeReadyChannel(id);
+        } catch (error) {
+          const message = error instanceof Error ? error.message : String(error);
+          installer.loadErrors.set(id, message);
+          if (manifest.kind === "harness-adapter") adapterLoadFailed(id);
+          console.error(`[throne:daemon] Failed to eager-start plugin "${id}": ${message}`);
+        }
+      }),
+    );
+    runtime.onEvent("throne.plugin.updated", (raw) => {
+      emit("throne.plugin.updated", raw);
+      const { pluginId } = raw as { pluginId: string };
+      const adapter = runtime.getPluginManifest(pluginId)?.kind === "harness-adapter";
+      if (adapter) adapterLoadResolved(pluginId);
+      if (isGroups(pluginId) || adapter) {
+        void eagerReady.then(syncHostMcp);
+      }
+    });
+    const invalidateCatalog = (event: { kind: string; id?: string }) => openResources.invalidateCatalog(event.kind, event.id);
+    unwatch = await watchResources(paths.home, (event) => {
+      if (Object.hasOwn(directories, event.kind)) invalidateCatalog(event);
+      openDataChanged(event);
+    }, invalidateCatalog);
+    openResources.enableCatalogWatch();
+    service.on("connection", (socket) => {
+      connections.add(socket);
+      const connectionId = randomUUID();
+      let cliId = "";
+      let member: MemberBinding | undefined;
+      let memberKey: string | undefined;
+      let role: ClientRole | undefined;
+      let standaloneShell = false;
+      let authenticated = false;
+      let trust: { token: string; pin: CommunityPin; pluginId: string; archiveSha256: string; expires: number;
+        expectedPreviousSpkiSha256: string | null; expectedNextSpkiSha256: string; revocationRevision: number } | undefined;
+      const transport = new LineTransport({ input: socket, output: socket });
+      const peer = new JsonRpcPeer(transport);
+      const timer = setTimeout(() => socket.destroy(), 5000);
+      const skippedTerminalBytes = new Map<string, { terminalId: string; attachId?: string; bytes: number }>();
+      const acknowledgeSkippedOutput = () => {
+        for (const { terminalId, attachId, bytes } of skippedTerminalBytes.values()) pty.ack(terminalId, bytes, attachId);
+        skippedTerminalBytes.clear();
+      };
+      const deliver = (topic: string, payload: unknown, owner?: string, terminalPeer?: TerminalPeer) => {
+        if (terminalPeer && terminalPeer.connectionId !== connectionId) return;
+        if (standaloneShell && topic.startsWith("terminal.")) {
+          if (owner !== undefined) return;
+          if (topic === "terminal.data") {
+            if (!terminalPeer || pty.info((payload as TerminalDataEvent).terminalId)?.meta?.workbench !== true) return;
+          } else if (topic === "terminal.opened") {
+            if ((payload as TerminalOpenedEvent).session.meta?.workbench !== true) return;
+          } else if (topic !== "terminal.exit" || (payload as TerminalExitEvent).workbench !== true) return;
+        }
+        if (
+          authenticated &&
+          role !== "member" &&
+          (!isOfficialEvent(topic) || role === "shell" || role === "control") &&
+          (!isPlatformAccountEvent(topic) || role === "shell" || role === "control") &&
+          (role === "shell" || terminalPeer || (topic !== HOST_PREFERENCES_CHANGED_EVENT && !TERMINAL_HOST_EVENTS.some(event => event === topic))) &&
+          (!owner ||
+            role === "shell" ||
+            (role === "control" && isPlatformAccountEvent(topic)) ||
+            owner ===
+              callerKey({
+                callerKind: role === "control" ? "host" : "cli",
+                callerId: role === "control" ? "cli-control" : cliId,
+              }))
+        ) {
+          if (socket.writableLength > MAX_SOCKET_BACKLOG_BYTES && isDroppableStreamEvent(topic, payload)) {
+            if (topic === "terminal.data") {
+              const { terminalId, data, attachId } = payload as TerminalDataEvent;
+              const key = attachId ?? terminalId;
+              if (skippedTerminalBytes.size === 0) socket.once("drain", acknowledgeSkippedOutput);
+              skippedTerminalBytes.set(key, { terminalId, attachId, bytes: (skippedTerminalBytes.get(key)?.bytes ?? 0) + Buffer.byteLength(data) });
+            }
+            return;
+          }
+          peer.notify("event", { topic, payload, owner, terminalWebContentsId: terminalPeer?.webContentsId });
+        }
+      };
+      handlers.add(deliver);
+      transport.onClose(() => socket.destroy());
+      socket.on("error", () => socket.destroy());
+      socket.once("close", () => {
+        clearTimeout(timer);
+        connections.delete(socket);
+        handlers.delete(deliver);
+        socket.off("drain", acknowledgeSkippedOutput);
+        skippedTerminalBytes.clear();
+        pty.detachPeer({ connectionId });
+        if (shellPeers.delete(socket) && shellPeers.size === 0) pty.detach();
+      });
+      peer.onRequest("auth", async (p) => {
+        if (authenticated || p.protocol !== protocolMajor) throw failedPrecondition("Incompatible handshake.");
+        if (typeof p.role !== "string" || !["cli", "shell", "control", "member"].includes(p.role))
+          throw forbidden("Throne authentication failed.");
+        const requested = p.role as ClientRole;
+        // The open discovery token admits only `cli`. Host roles need the private token; members use their own keys.
+        const hostRole = requested === "shell" || requested === "control";
+        if (requested !== "member" && p.token !== (hostRole ? hostToken : token)) throw forbidden("Throne authentication failed.");
+        if (requested === "cli") {
+          if (typeof p.clientId !== "string" || !/^cli\/[a-zA-Z0-9._-]{1,64}$/.test(p.clientId))
+            throw forbidden("Invalid CLI client ID.");
+          cliId = p.clientId;
+        } else if (requested === "member") {
+          if (typeof p.recordId !== "string" || typeof p.memberKey !== "string" || !p.memberKey)
+            throw forbidden("Member session key is required.");
+          member = await memberKeys!.require(p.recordId, p.memberKey);
+          memberKey = p.memberKey;
+          cliId = "member:" + member.recordId;
+        }
+        role = requested;
+        standaloneShell = requested === "shell" && p.standalone === true;
+        if (requested === "shell") shellPeers.set(socket, { peer, standalone: standaloneShell });
+        authenticated = true;
+        clearTimeout(timer);
+        return true;
+      });
+      function handle(method: string, fn: (p: Record<string, unknown>) => unknown, admin = false) {
+        peer.onRequest(method, async (p) => {
+          if (!authenticated || (admin && (role === "cli" || role === "member")))
+            throw forbidden("Insufficient service authority.");
+          if (role === "member") {
+            member = (await memberKeys!.authorize(member!.recordId, memberKey, method, p)).member;
+          }
+          return fn(p);
+        });
+      }
+      function caller(p: Record<string, unknown>): RpcCallContext {
+        if (role === "member") return { callerId: cliId, callerKind: "member", member };
+        if (role !== "shell")
+          return {
+            callerKind: role === "control" ? "host" : "cli",
+            callerId: role === "control" ? "cli-control" : cliId,
+            ...(role === "control" && { terminalPeer: { connectionId } }),
+          };
+        const c = p.window as (RpcCallContext & { webContentsId?: number }) | undefined;
+        const terminalPeer = { connectionId, webContentsId: Number.isSafeInteger(c?.webContentsId) ? c!.webContentsId : undefined };
+        const targetId = typeof p.id === "string" ? p.id : undefined;
+        const scoped = Boolean(c && targetId && isMarket(targetId) && isMarketBrowseMethod(p.method) && isMarketCaller(c));
+        if (c?.marketCaller && !scoped) throw forbidden("Invalid Marketplace delegation.");
+        if (!c || (c.callerKind === "host" && c.callerId === "host"))
+          return { callerId: "host", callerKind: "host", windowKind: c?.windowKind === "standalone" ? "standalone" : "host",
+            terminalPeer,
+            ...(scoped ? { marketCaller: c?.marketCaller } : {}) };
+        const manifest = isValidPluginId(c.callerId) ? runtime.getPluginManifest(c.callerId) : undefined;
+        if (c.callerKind !== "ui" || !manifest?.ui ||
+            (c.callerId !== p.id && !scoped && !(p.id === "vortex.core" && isUiCoreMethod(p.method))))
+          throw forbidden("Invalid delegated window.");
+        if (c.expectedPluginVersion !== manifest.version)
+          throw failedPrecondition("Window plugin version changed.");
+        return {
+          callerKind: "ui",
+          callerId: c.callerId,
+          windowKind: c.windowKind === "standalone" || c.windowKind === "embedded" ? c.windowKind : undefined,
+          expectedPluginVersion: c.callerId === p.id ? c.expectedPluginVersion : undefined,
+          terminalPeer,
+          ...(scoped ? { marketCaller: c.marketCaller } : {}),
+        };
+      }
+      handle("daemon.status", () => ({
+        pid: process.pid,
+        protocol: protocolMajor,
+        home: paths.home,
+        ...(installer.loadErrors.size ? { pluginErrors: Object.fromEntries(installer.loadErrors) } : {}),
+      }));
+      handle(
+        "daemon.shutdown",
+        () => {
+          emit("daemon.quitting", {});
+          setImmediate(() => void stop());
+          return true;
+        },
+        true,
+      );
+      handle("plugins.list", pluginHost.list);
+      handle("capabilities.list", () => runtime.listCapabilities());
+      handle("plugins.describe", (p) => runtime.getPluginDescriptor(nonEmptyString(p.id, "id")) ?? null, true);
+      handle("plugins.manifest", (p) => runtime.getPluginManifest(nonEmptyString(p.id, "id")) ?? null);
+      handle("plugins.directory", (p) => runtime.getPluginBaseDir(nonEmptyString(p.id, "id")) ?? null, true);
+      handle("plugins.call", async (p) => {
+        const id = nonEmptyString(p.id, "id"), method = nonEmptyString(p.method, "method");
+        const params = p.params === undefined ? {} : object(p.params, "params");
+        if (id === "vortex.chase") await adaptersReady;
+        return trackPluginCall(id, runtime.call(id, method, params, caller(p)));
+      });
+      handle("capabilities.call", async (p) => {
+        const cap = nonEmptyString(p.capability, "capability"), method = nonEmptyString(p.method, "method");
+        const params = p.params === undefined ? {} : object(p.params, "params");
+        const preferred = p.id === undefined ? undefined : nonEmptyString(p.id, "id");
+        if (cap === "harness.runtime") await adaptersReady;
+        let resolved: string | undefined;
+        try { resolved = runtime.resolveCapabilityProvider(cap, preferred); } catch {}
+        const call = runtime.callCapability(cap, method, params, preferred, caller(resolved ? { ...p, id: resolved } : p));
+        return resolved ? trackPluginCall(resolved, call) : call;
+      });
+      handle("plugins.inventory", pluginHost.inventory, true);
+      handle("plugins.verify", (p) => installer.verify({
+        source: typeof p.source === "string" ? p.source : "",
+        signature: p.signature,
+        signaturePath: typeof p.signaturePath === "string" || p.signaturePath === undefined ? p.signaturePath : "",
+      }), true);
+      const stageCommunity = (pin: CommunityPin) => {
+        const provider = resolveMarketProviderId();
+        if (!provider) throw failedPrecondition("An official marketplace provider is required.");
+        return runtime.call(provider, "market.community.stage", pin);
+      };
+      handle("plugins.marketTrustReview", async (params) => {
+        if (role !== "shell") throw forbidden("Community publisher confirmation requires the desktop host.");
+        trust = undefined;
+        const pin = communityPinSchema.parse(params);
+        return useCommunityStage(paths.home, pin, await stageCommunity(pin), async input => {
+          const { source, signature, type, community } = input;
+          const report = await installer.verifyMarket(source, signature, type, community);
+          if (!report.trustIntent) throw failedPrecondition(report.reasons.join(" ") || "Publisher review is unavailable.");
+          trust = { token: randomBytes(24).toString("hex"), pin, pluginId: signature.pluginId, archiveSha256: signature.sha256,
+            expectedPreviousSpkiSha256: report.localPinnedSpkiSha256, expectedNextSpkiSha256: report.catalogPublisherSpkiSha256,
+            revocationRevision: report.revocationRevision, expires: Date.now() + 5 * 60_000 };
+          return { token: trust.token, pluginId: trust.pluginId, version: signature.version, archiveSha256: trust.archiveSha256,
+            ownerGithub: community.ownerGithub, ownerGithubId: community.release.owner_github_id, build: community.build,
+            egressHosts: community.egressHosts, targetId: community.release.target_id, kind: type,
+            previousSpki: trust.expectedPreviousSpkiSha256, nextSpki: trust.expectedNextSpkiSha256 };
+        });
+      }, true);
+      handle("plugins.marketTrustCommit", async params => {
+        if (role !== "shell") throw forbidden("Community publisher confirmation requires the desktop host.");
+        const choice = trust;
+        trust = undefined;
+        if (!choice || choice.token !== params.token || choice.expires <= Date.now()) throw failedPrecondition("Publisher review expired.");
+        if (params.confirmed !== true) return false;
+        return useCommunityStage(paths.home, choice.pin, await stageCommunity(choice.pin), input => {
+          if (input.signature.pluginId !== choice.pluginId || input.signature.sha256 !== choice.archiveSha256) {
+            throw failedPrecondition("Publisher review no longer matches the pinned archive.");
+          }
+          return installer.trustCommunityPin(input.source, input.signature, input.type, input.community, choice);
+        });
+      }, true);
+      handle("plugins.uninstallCommunity", params => installer.uninstallCommunity(String(params.id)), true);
+      handle("plugins.trust", (p) => {
+        const id = nonEmptyString(p.id, "id");
+        return p.publicKeyPath === undefined
+          ? installer.trust(id, nonEmptyString(p.publicKey, "publicKey"))
+          : installer.trustFile(id, nonEmptyString(p.publicKeyPath, "publicKeyPath").trim());
+      }, true);
+      handle("plugins.untrust", (p) => installer.untrust(nonEmptyString(p.id, "id")), true);
+      handle("plugins.setEnabled", pluginHost.setEnabled, true);
+      handle("plugins.uninstall", (p) => installer.uninstall(nonEmptyString(p.id, "id")), true);
+      handle("plugins.install", (p) => {
+        if (p.allowAdapter !== undefined && typeof p.allowAdapter !== "boolean")
+          throw invalidArgument("allowAdapter must be a boolean.");
+        return installer.install(nonEmptyString(p.source, "source"), p.signature as ReleaseSignature, p.allowAdapter);
+      }, true);
+      handle("plugins.rollback", pluginHost.rollback, true);
+      handle("plugins.installBundled", (p) => installer.installBundled(nonEmptyString(p.id, "id")), true);
+      handle("plugins.preinstallBundled", async (p) => {
+        const dir = nonEmptyString(p.dir, "dir");
+        if (!isAbsolute(dir) || !(await stat(dir).catch(() => undefined))?.isDirectory())
+          throw invalidArgument("Bundled plugins directory must be an existing absolute directory.");
+        const installed = await installer.preinstall(dir);
+        if (installed.length && !stopping) {
+          await adaptersReady;
+          await preparePlugins(installed);
+          await startEagerPlugins(installed);
+          if (installed.some(id => isGroups(id) || runtime.getPluginManifest(id)?.kind === "harness-adapter")) {
+            void syncHostMcp();
+          }
+        }
+        return { installed };
+      }, true);
+    });
+    if (process.platform === "win32") {
+      await new Promise<void>((ok, fail) => {
+        service.once("error", fail);
+        service.listen(paths.endpoint, ok);
+      });
+    } else {
+      try {
+        const st = await lstat(paths.endpoint);
+        if (!st.isSocket()) throw forbidden("Unexpected local socket file.");
+        await rm(paths.endpoint);
+      } catch (e) {
+        if ((e as NodeJS.ErrnoException).code !== "ENOENT") throw e;
+      }
+      await new Promise<void>((ok, fail) => {
+        service.once("error", fail);
+        service.listen(paths.endpoint, ok);
+      });
+      await chmod(paths.endpoint, 0o600);
+    }
+    // The host token goes first, so a client that finds the discovery record also finds the token.
+    await writeJsonAtomic(paths.hostToken, { token: hostToken }, { mode: 0o600 });
+    await writeJsonAtomic(paths.discovery, {
+      protocol: protocolMajor,
+      endpoint: paths.endpoint,
+      token,
+      pid: process.pid,
+    });
+    // Prepare adapters and eager official plugins after listening so a hung plugin never blocks status or rollback.
+    adaptersReady = preparePlugins(runtime.listPlugins().map(p => p.id));
+    const eagerReady = adaptersReady.then(() => startEagerPlugins(runtime.listPlugins().map(p => p.id)));
+    refreshRegisteredHostMcp = () => { void eagerReady.then(syncHostMcp); };
+    void eagerReady.then(() => stopping ? undefined : openResources.reconcileNativeAssets()).catch(() => {});
+    return { stop, closed, ready: Promise.allSettled([adaptersReady, eagerReady.then(syncHostMcp)]) };
+  } catch (e) {
+    await stop();
+    throw e;
+  }
+}

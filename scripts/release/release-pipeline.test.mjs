@@ -1,0 +1,394 @@
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { createHash, generateKeyPairSync, sign } from "node:crypto";
+import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { basename, join } from "node:path";
+import { test } from "node:test";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { parseArgs } from "node:util";
+import { buildReleasesLatestDoc, validateReleasesLatestDoc } from "./generate-releases-latest.mjs";
+import { checkPreflight } from "./preflight-check.mjs";
+import { ALL_PINNED_REPOS, APPS, artifactFormat, assertUniqueAssetNames, normalizeArtifactFilename, RELEASE_TARGETS } from "./release-catalog.mjs";
+import { collectGitHubReleaseEntries } from "./sync-github-release.mjs";
+
+const pins = { schemaVersion: 1, repos: Object.fromEntries(ALL_PINNED_REPOS.map((repo) => [repo, "a".repeat(40)])) };
+const { publicKey, privateKey } = generateKeyPairSync("ed25519");
+const publicPem = publicKey.export({ type: "spki", format: "pem" });
+const privatePem = privateKey.export({ type: "pkcs8", format: "pem" });
+const signingEnv = {
+  HAS_HIKOO_RELEASE_PRIVATE_KEY_PEM: "true",
+  HAS_HIKOO_RELEASE_PUBLIC_KEY_PEM: "true",
+  HAS_MACOS_CERTIFICATE_P12: "true",
+  HAS_MACOS_CERTIFICATE_PASSWORD: "true",
+  HAS_MACOS_SIGN_IDENTITY: "true",
+  HAS_APPLE_API_KEY_P8: "true",
+  HAS_APPLE_API_KEY_ID: "true",
+  HAS_APPLE_API_ISSUER: "true",
+  HAS_WIN_CSC_LINK: "true",
+  HAS_WIN_CSC_KEY_PASSWORD: "true",
+  HAS_HIKOO_PLATFORM_ORIGIN: "true",
+  HAS_HIKOO_INTERNAL_SECRET: "true",
+};
+const manual = {
+  GITHUB_EVENT_NAME: "workflow_dispatch",
+  GITHUB_REPOSITORY: "hikoohq/hikoo",
+  GITHUB_SHA: "b".repeat(40),
+};
+const push = { ...manual, GITHUB_EVENT_NAME: "push", GITHUB_REF_TYPE: "tag", GITHUB_REF_NAME: "v0.4.2-beta.1" };
+const desktopVersion = "0.4.1";
+const assembler = fileURLToPath(new URL("./assemble-release.mjs", import.meta.url));
+
+test("filenames normalize consistently for all six applications and reject collisions", () => {
+  const names = APPS.map((app) => normalizeArtifactFilename(`${app.name}-darwin-arm64.dmg`));
+  assert.deepEqual(names, [
+    "Hikoo-darwin-arm64.dmg", "Gate-of-AI-darwin-arm64.dmg", "Hand-of-AI-darwin-arm64.dmg",
+    "Path-of-AI-darwin-arm64.dmg", "Library-of-AI-darwin-arm64.dmg", "Echoes-of-AI-darwin-arm64.dmg",
+  ]);
+  assert.equal(normalizeArtifactFilename("Gate  of--AI-setup.exe"), "Gate-of-AI-setup.exe");
+  for (const invalid of ["../Hikoo.exe", "Gate&AI.dmg", "..", ""]) {
+    assert.throws(() => normalizeArtifactFilename(invalid), /Invalid artifact filename/);
+  }
+  assert.doesNotThrow(() => assertUniqueAssetNames(names));
+  assert.throws(() => assertUniqueAssetNames([...names, names[1].toLowerCase()]), /Duplicate release asset/);
+});
+
+test("assembly rejects public key files with private material or multiple blocks", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "hikoo-public-key-test-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const pub = join(root, "mixed.pem");
+  for (const pem of [publicPem + privatePem, publicPem + publicPem]) {
+    await writeFile(pub, pem, { mode: 0o600 });
+    const result = spawnSync(process.execPath, [assembler, "--out", join(root, "out"),
+      "--pub", pub, "--reuse-plugins", root,
+    ], { encoding: "utf8" });
+    assert.ifError(result.error);
+    assert.equal(result.status, 1);
+    assert.match(result.stderr, /single SPKI public key PEM block/);
+    assert.doesNotMatch(result.stderr, /-----BEGIN/);
+  }
+});
+
+test("assembly rejects a mismatched Ed25519 keypair before creating output", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "hikoo-keypair-test-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const pub = join(root, "public.pem"), key = join(root, "private.pem"), out = join(root, "output");
+  const otherKey = generateKeyPairSync("ed25519").privateKey;
+  await writeFile(pub, publicPem);
+  await writeFile(key, otherKey.export({ type: "pkcs8", format: "pem" }), { mode: 0o600 });
+  const result = spawnSync(process.execPath, [assembler, "--workspace", root, "--out", out, "--pub", pub, "--key", key], {
+    encoding: "utf8",
+  });
+  assert.ifError(result.error);
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /matching Ed25519 keypair/);
+  assert.doesNotMatch(result.stderr, /-----BEGIN/);
+  await assert.rejects(stat(out), { code: "ENOENT" });
+});
+
+test("assemble-release forwards installer identity for the main app and all five reused plugins", async (t) => {
+  const { releaseStatement } = await import("../../packages/ai-law-contracts/dist/plugin.js");
+  const root = await mkdtemp(join(tmpdir(), "hikoo-assemble-test-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const pub = join(root, "public.pem");
+  await writeFile(pub, publicPem);
+  const fixtures = join(root, "signed-plugins");
+  const pluginDirs = new Map();
+  for (const { appCode, pluginId } of APPS) {
+    if (!pluginId) continue;
+    const pluginDir = join(root, "plugins", appCode);
+    await mkdir(pluginDir, { recursive: true });
+    await writeFile(join(pluginDir, "plugin.json"), JSON.stringify({
+      id: pluginId, version: desktopVersion, ui: { modes: ["standalone"] },
+    }));
+    pluginDirs.set(pluginId, pluginDir);
+    const archiveName = `${pluginId}-${desktopVersion}-any`;
+    const archiveDir = join(fixtures, archiveName);
+    await mkdir(archiveDir, { recursive: true });
+    const archive = join(archiveDir, `${archiveName}.tar.gz`);
+    const bytes = "fixture-plugin-archive";
+    await writeFile(archive, bytes);
+    const sha256 = createHash("sha256").update(bytes).digest("hex");
+    const statement = { pluginId, version: desktopVersion, target: "any", sha256 };
+    const signature = sign(null, Buffer.from(releaseStatement(statement)), privateKey).toString("base64");
+    await writeFile(archive + ".sha256", `${sha256}  ${basename(archive)}\n`);
+    await writeFile(archive + ".signature.json", JSON.stringify({ ...statement, signature }));
+  }
+
+  // Exercise Windows pnpm dispatch and run the installer packer on POSIX hosts.
+  const preload = join(root, "desktop-fixture.mjs");
+  const pnpmEntry = join(root, "pnpm fixture.cjs");
+  await writeFile(pnpmEntry, "");
+  await writeFile(preload, String.raw`
+import assert from "node:assert/strict";
+import childProcess from "node:child_process";
+import { mkdirSync, writeFileSync } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
+import { basename, join } from "node:path";
+
+const hostPlatform = process.platform;
+Object.defineProperty(process, "platform", { value: "win32" });
+const execFileSync = childProcess.execFileSync;
+childProcess.execFileSync = (command, args, options) => {
+  const value = (flag) => args[args.indexOf(flag) + 1];
+  if (args.includes("pack:desktop")) {
+    assert.equal(command, process.execPath);
+    assert.equal(args[0], process.env.npm_execpath);
+    assert.ok(!options.shell);
+    const name = value("--name");
+    const directory = join(value("--out"), [name, value("--platform"), value("--arch")].join("-"));
+    mkdirSync(directory, { recursive: true });
+    writeFileSync(join(directory, name), "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+    return directory + "\n";
+  }
+  if (basename(args[0]) === "pack-installer.mjs") {
+    writeFileSync(join(value("--out"), "..", "installer-args.json"), JSON.stringify(args.slice(1)));
+    if (hostPlatform === "win32") {
+      writeFileSync(join(value("--out"), basename(value("--input")) + "-installer.tar.gz"), "fixture installer");
+      return "";
+    }
+  }
+  return execFileSync(command, args, options);
+};
+syncBuiltinESMExports();
+`);
+
+  const mainOutput = join(root, "desktop-main");
+  const mainBundleId = APPS.find(({ appCode }) => appCode === "desktop-main").bundleId;
+  for (const app of APPS) {
+    const out = join(root, app.appCode);
+    const pluginPaths = app.pluginId ? [pluginDirs.get(app.pluginId)] : [...pluginDirs.values()];
+    const reusedPlugins = app.pluginId ? join(mainOutput, "plugins") : fixtures;
+    const standalone = app.pluginId ? ["--standalone-plugin", app.pluginId] : [];
+    const args = ["--import", pathToFileURL(preload).href, assembler,
+      "--workspace", root, "--out", out, "--pub", pub, "--reuse-plugins", reusedPlugins,
+      "--app-name", app.name, "--bundle-id", app.bundleId, ...standalone,
+      "--platform", "linux", "--arch", "x64", "--installer-formats", "tar.gz",
+      ...pluginPaths.flatMap((dir) => ["--plugin", dir]),
+    ];
+    if (app.appCode === "sub-gateway") {
+      const missing = spawnSync(process.execPath, args, {
+        encoding: "utf8", env: { ...process.env, npm_execpath: join(root, "missing.cjs") },
+      });
+      assert.ifError(missing.error);
+      assert.equal(missing.status, 1);
+      assert.match(missing.stderr, /npm_execpath to point to an existing pnpm\.cjs/);
+    }
+    const result = spawnSync(process.execPath, args, {
+      encoding: "utf8", env: { ...process.env, npm_execpath: pnpmEntry },
+    });
+    assert.ifError(result.error);
+    assert.equal(result.status, 0, `${app.name}\n${result.stderr}`);
+    const installerArgs = JSON.parse(await readFile(join(out, "installer-args.json"), "utf8"));
+    const { values } = parseArgs({ args: installerArgs, strict: false, options: {
+      "app-name": { type: "string" },
+      "bundle-id": { type: "string" },
+      "standalone-plugin": { type: "string" },
+    } });
+    assert.equal(values["app-name"], app.name);
+    assert.equal(values["bundle-id"], app.bundleId);
+    assert.equal(values["standalone-plugin"], app.pluginId);
+    if (app.pluginId) assert.notEqual(values["bundle-id"], mainBundleId);
+    const manifest = JSON.parse(await readFile(join(out, "release-manifest.json"), "utf8"));
+    const artifact = `desktop/${app.filenamePrefix}-linux-x64-installer.tar.gz`;
+    assert.ok(manifest.desktop.artifacts.some(({ path, format }) => path === artifact && format === "tar.gz"));
+    const installerResult = process.platform === "win32" ? "installer fixture" : "pack-installer exit=0";
+    t.diagnostic(`${app.name} assemble-release exit=${result.status}, ${installerResult}, ${artifact}`);
+  }
+});
+
+const entry = (app, os, arch, format, part) => ({
+  appCode: app.appCode, os, arch, version: desktopVersion,
+  artifacts: [{ filename: `${app.filenamePrefix}-${part}.${format}`, format, sha256: "a".repeat(64), bytes: 128 }],
+});
+
+test("releases-latest serializes Schema v1 in site order and rejects invalid document fields", () => {
+  const verified = APPS.toReversed().flatMap((app) => [
+    entry(app, "linux", "x64", "tar.gz", "linux-x64-installer"),
+    entry(app, "linux", "x64", "deb", "linux-x64"),
+    entry(app, "windows", "x64", "exe", "win32-x64-setup"),
+    entry(app, "macos", "x64", "dmg", "darwin-x64"),
+    entry(app, "macos", "arm64", "zip", "darwin-arm64"),
+    entry(app, "macos", "arm64", "dmg", "darwin-arm64"),
+  ]);
+  const doc = buildReleasesLatestDoc(verified, { requireAllApps: true, notes: "Release notes" });
+  assert.equal(doc.schemaVersion, 1);
+  assert.equal(doc.tag, "v0.4.1");
+  assert.equal(doc.releaseUrl, "https://github.com/hikoohq/hikoo/releases/tag/v0.4.1");
+  assert.deepEqual(Object.keys(doc.apps), ["desktop-main", "sub-gateway", "sub-skill-mcp", "sub-identity", "sub-workspace", "sub-session"]);
+  const artifacts = doc.apps["sub-gateway"].artifacts;
+  assert.deepEqual(artifacts.map((item) => [item.os, item.arch, item.format]), [
+    ["macos", "arm64", "dmg"], ["macos", "arm64", "zip"], ["macos", "x64", "dmg"],
+    ["windows", "x64", "exe"], ["linux", "x64", "deb"], ["linux", "x64", "tar.gz"],
+  ]);
+  assert.equal(artifacts[0].sizeBytes, 128);
+  assert.equal(artifacts[0].url, "https://github.com/hikoohq/hikoo/releases/download/v0.4.1/Gate-of-AI-darwin-arm64.dmg");
+  const invalidDocs = [
+    [(bad) => { bad.schemaVersion = 2; }, /schemaVersion/],
+    [(bad) => { bad.publishedAt = "2026-02-30T12:00:00Z"; }, /publishedAt/],
+    [(bad) => { delete bad.apps["sub-session"]; }, /canonical app codes/],
+    [(bad) => { bad.apps["sub-session"].artifacts = []; }, /sub-session/],
+    [(bad) => { bad.apps["sub-gateway"].artifacts.reverse(); }, /Unsorted/],
+    [(bad) => { bad.apps["sub-gateway"].artifacts[0].bytes = 128; }, /Invalid fields/],
+    [(bad) => { bad.apps["sub-gateway"].artifacts[0].sizeBytes = 0; }, /sizeBytes/],
+    [(bad) => { bad.apps["sub-gateway"].artifacts[0].format = "pkg"; }, /format/],
+    [(bad) => { bad.apps["sub-gateway"].artifacts[0].url += "?redirect=1"; }, /url/],
+  ];
+  for (const [mutate, expected] of invalidDocs) {
+    const bad = structuredClone(doc);
+    mutate(bad);
+    assert.throws(() => validateReleasesLatestDoc(bad, { requireAllApps: true }), expected);
+  }
+  const partial = buildReleasesLatestDoc(verified.filter(({ appCode }) => appCode === "desktop-main"));
+  assert.deepEqual(Object.keys(partial.apps), ["desktop-main"]);
+  assert.throws(() => validateReleasesLatestDoc(partial, { requireAllApps: true }), /canonical app codes/);
+});
+
+test("release sync binds assets to the catalog and requires the complete matrix by default", () => {
+  const verified = APPS.flatMap(({ appCode, filenamePrefix }) => RELEASE_TARGETS.map(({ os, platform, arch, suffixes }) => {
+    const filename = `${filenamePrefix}-${platform}-${arch}${suffixes[0]}`;
+    return { appCode, os, arch, version: desktopVersion, artifacts: [
+      { filename, format: artifactFormat(filename), sha256: "a".repeat(64), bytes: 128 },
+    ] };
+  }));
+  const latest = buildReleasesLatestDoc(verified, { requireAllApps: true });
+  const assets = Object.values(latest.apps).flatMap(({ artifacts }) => artifacts.map(({ filename, sizeBytes, url, sha256 }) => ({
+    name: filename, size: sizeBytes, browser_download_url: url, digest: `sha256:${sha256}`,
+  })));
+  const release = { tag_name: latest.tag, html_url: latest.releaseUrl, assets };
+  assert.equal(collectGitHubReleaseEntries({ release, latest }).length, verified.length);
+
+  const swapped = structuredClone(latest);
+  const main = swapped.apps["desktop-main"], gate = swapped.apps["sub-gateway"];
+  [main.artifacts, gate.artifacts] = [gate.artifacts, main.artifacts];
+  assert.throws(() => collectGitHubReleaseEntries({ release, latest: swapped }), /does not match its app, target or format/);
+
+  const wrongFormat = structuredClone(latest);
+  wrongFormat.apps["desktop-main"].artifacts[0].format = "zip";
+  assert.throws(() => collectGitHubReleaseEntries({ release, latest: wrongFormat }), /does not match its app, target or format/);
+
+  const missingTarget = structuredClone(latest);
+  missingTarget.apps["desktop-main"].artifacts.pop();
+  assert.throws(() => collectGitHubReleaseEntries({ release, latest: missingTarget }), /Missing release target: desktop-main\/linux\/x64/);
+
+  const mainOnly = { ...latest, apps: { "desktop-main": latest.apps["desktop-main"] } };
+  assert.throws(() => collectGitHubReleaseEntries({ release, latest: mainOnly }), /expected canonical app codes/);
+  const partial = collectGitHubReleaseEntries({ release, latest: mainOnly, allowPartial: true });
+  assert.deepEqual(partial.map(({ appCode, os, arch }) => ({ appCode, os, arch })),
+    RELEASE_TARGETS.map(({ os, arch }) => ({ appCode: "desktop-main", os, arch })));
+});
+
+test("tag pushes force all apps, signing, and platform registration", () => {
+  const env = {
+    ...signingEnv, ...push, APPS: "main-only", CHANNEL: "stable", DRY_RUN: "true",
+    ALLOW_UNSIGNED_DRY_RUN: "true", ALLOW_UNSIGNED_PUBLISH: "true", SKIP_PLATFORM_REGISTER: "true",
+    RELEASE_VERSION: "9.9.9",
+  };
+  const out = checkPreflight({ pins, desktopVersion, env });
+  assert.equal(out.apps_mode, "all");
+  assert.equal(out.release_version, "0.4.2-beta.1");
+  assert.equal(out.release_tag, "v0.4.2-beta.1");
+  assert.equal(out.channel, "beta");
+  assert.equal(out.dry_run, false);
+  assert.equal(out.unsigned_build, false);
+  assert.equal(out.macos_signed, true);
+  assert.equal(out.windows_signed, true);
+  assert.equal(out.skip_platform, false);
+  assert.equal(out.hikoo_sha, push.GITHUB_SHA);
+  assert.equal(out.vortex_sha, pins.repos["vortex-of-ai"]);
+  assert.equal(out.release_repo, "hikoohq/hikoo");
+  assert.equal(out.is_same_repo, true);
+  assert.equal(checkPreflight({ pins, env: { ...env, GITHUB_REF_NAME: "v0.4.2+build-1" } }).channel, "stable");
+  assert.throws(() => checkPreflight({ pins, env: { ...env, GITHUB_REF_NAME: "v0.4.2-beta.01" } }), /strict SemVer/);
+  assert.throws(() => checkPreflight({ pins, env: { ...env, HAS_MACOS_CERTIFICATE_P12: "" } }), /MACOS_CERTIFICATE_P12/);
+  assert.throws(() => checkPreflight({ pins, env: { ...env, HAS_HIKOO_INTERNAL_SECRET: "false" } }), /HIKOO_INTERNAL_SECRET/);
+});
+
+test("preflight outputs the full triggering Hikoo commit and rejects malformed SHAs", () => {
+  const env = { ...manual, DRY_RUN: "true", ALLOW_UNSIGNED_DRY_RUN: "true" };
+  const preflight = (overrides) => checkPreflight({ pins, desktopVersion, env: { ...env, ...overrides } });
+  assert.equal(preflight({}).hikoo_sha, manual.GITHUB_SHA);
+  for (const GITHUB_SHA of [undefined, "b".repeat(39), "B".repeat(40), manual.GITHUB_SHA + "\n"]) {
+    assert.throws(() => preflight({ GITHUB_SHA }), /GITHUB_SHA must be a full lowercase Hikoo commit SHA/);
+  }
+});
+
+test("preflight rejects plaintext credentials and malformed presence markers without exposing values", () => {
+  const env = { ...manual, DRY_RUN: "true", ALLOW_UNSIGNED_DRY_RUN: "true" };
+  const value = "fixture credential";
+  for (const marker of [...Object.keys(signingEnv), "HAS_HIKOO_RELEASES_TOKEN"]) {
+    const original = marker.slice(4);
+    for (const name of [marker, original]) {
+      assert.throws(() => checkPreflight({ pins, desktopVersion, env: { ...env, [name]: value } }),
+        (error) => error.message.includes(name) && !error.message.includes(value));
+    }
+  }
+});
+
+test("manual preflight supports main-only and requires a write PAT to publish across repositories", () => {
+  const env = { ...manual, APPS: "main-only", DRY_RUN: "true", ALLOW_UNSIGNED_DRY_RUN: "true" };
+  const out = checkPreflight({ pins, desktopVersion, env: { ...env, MIN_SUPPORTED_VERSION: "0.4.0-rc.1" } });
+  assert.equal(out.release_tag, "v0.4.1");
+  assert.equal(out.apps_mode, "main-only");
+  assert.equal(out.dry_run, true);
+  assert.equal(out.unsigned_build, true);
+  const withCredentials = checkPreflight({ pins, desktopVersion, env: { ...env, ...signingEnv } });
+  assert.equal(withCredentials.macos_signed, false);
+  assert.equal(withCredentials.windows_signed, false);
+  assert.equal(out.min_supported_version, "0.4.0-rc.1");
+  assert.equal(out.release_repo, "hikoohq/hikoo");
+  for (const bad of ["v0.4.0", "0.04.0", "0.4.0-01", " 0.4.0", "0.4.0\n", "0.4.0+$value", "0.4.0;echo"]) {
+    assert.throws(() => checkPreflight({ pins, desktopVersion, env: { ...env, MIN_SUPPORTED_VERSION: bad } }), /min_supported_version/);
+  }
+  assert.throws(() => checkPreflight({ pins, desktopVersion: "v0.4.1", env }), /strict SemVer/);
+  assert.throws(() => checkPreflight({ pins, desktopVersion, env: { ...env, APPS: "other" } }), /apps/);
+  assert.throws(() => checkPreflight({ pins, desktopVersion, env: { ...env, CHANNEL: "other" } }), /channel/);
+  assert.throws(() => checkPreflight({ pins, desktopVersion, env: { ...env, HIKOO_GITHUB_ORG: "invalid/org" } }), /HIKOO_GITHUB_ORG/);
+  const releaseEnv = { ...signingEnv, ...manual, HIKOO_RELEASE_REPO: "example/releases" };
+  assert.throws(() => checkPreflight({ pins, desktopVersion, env: {
+    ...releaseEnv, APPS: "main-only", DRY_RUN: "false",
+  } }), /main-only is only allowed when dry_run=true/);
+  assert.throws(() => checkPreflight({ pins, desktopVersion, env: releaseEnv }), /HIKOO_RELEASES_TOKEN/);
+  const publish = checkPreflight({ pins, desktopVersion, env: { ...releaseEnv, HAS_HIKOO_RELEASES_TOKEN: "true" } });
+  assert.equal(publish.release_repo, "example/releases");
+  assert.equal(publish.is_same_repo, false);
+  assert.equal(checkPreflight({ pins, desktopVersion, env: { ...manual, ...signingEnv } }).is_same_repo, true);
+});
+
+test("allowing unsigned installers still requires official metadata signatures for publication", () => {
+  const env = { ...manual, ALLOW_UNSIGNED_PUBLISH: "true", SKIP_PLATFORM_REGISTER: "true" };
+  assert.throws(() => checkPreflight({ pins, desktopVersion, env }), /HIKOO_RELEASE_PRIVATE_KEY_PEM/);
+  const out = checkPreflight({ pins, desktopVersion, env: {
+    ...env, HAS_HIKOO_RELEASE_PRIVATE_KEY_PEM: "true", HAS_HIKOO_RELEASE_PUBLIC_KEY_PEM: "true",
+  } });
+  assert.equal(out.unsigned_build, true);
+  assert.equal(out.macos_signed, false);
+  assert.equal(out.windows_signed, false);
+});
+test("manual preflight uses a strict SemVer version override", () => {
+  const env = { ...manual, DRY_RUN: "true", ALLOW_UNSIGNED_DRY_RUN: "true" };
+  const withOverride = (RELEASE_VERSION) => checkPreflight({ pins, desktopVersion, env: { ...env, RELEASE_VERSION } });
+  assert.equal(withOverride("").release_version, desktopVersion);
+  assert.equal(withOverride("0.4.2+build.1").release_tag, "v0.4.2+build.1");
+  for (const bad of ["v0.4.2", "0.4.2-01", "0.4.2\n"]) {
+    assert.throws(() => withOverride(bad), /Release version must be strict SemVer/);
+  }
+});
+
+test("manual preflight keeps prereleases on beta and bounds the minimum supported version", () => {
+  const env = { ...signingEnv, ...manual, DRY_RUN: "true" };
+  const prerelease = "0.4.1-beta.10";
+  assert.throws(() => checkPreflight({ pins, desktopVersion: prerelease, env }), /Prerelease versions.*stable channel/);
+  assert.equal(checkPreflight({ pins, desktopVersion: prerelease, env: { ...env, CHANNEL: "beta" } }).channel, "beta");
+
+  for (const [version, minimum] of [[desktopVersion, "9.0.0"], [prerelease, desktopVersion]]) {
+    assert.throws(() => checkPreflight({ pins, desktopVersion: version, env: {
+      ...env, CHANNEL: "beta", MIN_SUPPORTED_VERSION: minimum,
+    } }), /min_supported_version must be less than or equal/);
+  }
+  for (const [version, minimum] of [[desktopVersion, desktopVersion], [desktopVersion, "0.4.1+build.1"], [prerelease, "0.4.1-beta.2"]]) {
+    assert.equal(checkPreflight({ pins, desktopVersion: version, env: {
+      ...env, CHANNEL: "beta", MIN_SUPPORTED_VERSION: minimum,
+    } }).min_supported_version, minimum);
+  }
+});

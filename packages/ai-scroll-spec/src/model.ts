@@ -1,0 +1,302 @@
+import { isAbsolute } from "node:path";
+import { IDENTITY_PERMISSION_MODES, invalidArgument, isIdentityPermissionMode, isValidHikooId,
+  type IdentityPermissionMode } from "@hikoo-core/ai-law-contracts";
+import type { Issue } from "./issues.js";
+import {
+  isGatewayGroup,
+  validateGateway,
+  validateGatewayGroupCatalog,
+  type Gateway,
+} from "./gateway.js";
+import {
+  checkId,
+  common,
+  configDigest,
+  directories,
+  object,
+  rejectSecretFields,
+  string,
+  strings,
+  validateAvatarUri,
+  versioned,
+  type Document,
+  type Entry,
+  type Kind,
+} from "./primitives.js";
+
+export * from "./gateway.js";
+export {
+  assertWritableSpecVersion, checkId, common, configDigest, directories, object, string, versioned,
+  FORBIDDEN_SECRET_FIELDS, rejectSecretFields, validateAvatarUri, type Document, type Kind,
+} from "./primitives.js";
+
+export type Binding = string | { $secret: string };
+export interface ToolRef { kind: "skill" | "mcp"; id: string; version?: string }
+export interface Selection { kind: ToolRef["kind"] | "combination"; id: string; version?: string }
+export type McpConfig =
+  | { type: "stdio"; command: string; args: string[]; cwd?: string; env: Record<string, Binding> }
+  | { type: "http" | "sse"; url: string; headers: Record<string, Binding> };
+export interface Skill extends Entry<"skill"> { targetId: string; root: string; digest: string; warnings: string[] }
+export interface Mcp extends Entry<"mcp"> { targetId: string; config: McpConfig; digest: string }
+export interface Combination extends Entry<"combination"> { items: ToolRef[] }
+export interface Harness extends Entry<"harness"> {
+  targetId: string; entryPath: string; label?: string; nativeExtensions?: boolean; shareNativeAssets?: boolean;
+}
+export interface Identity extends Entry<"identity"> {
+  harness: string; model?: string; reasoningEffort?: string; systemPrompt?: string;
+  contextWindowTokens?: number;
+  permissionMode?: IdentityPermissionMode;
+  tools: Selection[]; gateway?: string; accountId?: string; accountPool?: true;
+  avatar?: string;
+}
+export interface WorkspaceEntry extends Entry<"workspace"> { rootPath: string }
+export type Resource = Skill | Mcp | Combination | Harness | Identity | WorkspaceEntry | Gateway;
+
+export type SessionRoute =
+  | { mode: "native" }
+  | { mode: "account-pool" }
+  | { mode: "account"; accountId: string }
+  | { mode: "gateway"; gatewayId: string };
+
+export function resolveSessionRoute(
+  identity?: Pick<Identity, "gateway" | "accountId"> & { accountPool?: boolean },
+): SessionRoute {
+  const gatewayId = identity?.gateway?.trim();
+  if (gatewayId) return { mode: "gateway", gatewayId };
+  if (identity?.accountPool === true) return { mode: "account-pool" };
+  if (identity?.accountId) return { mode: "account", accountId: identity.accountId };
+  return { mode: "native" };
+}
+
+export function parseSessionRoute(raw: unknown): SessionRoute | null {
+  if (raw === undefined) return { mode: "native" };
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const route = raw as Record<string, unknown>;
+  if (route.mode === "native") return { mode: "native" };
+  if (route.mode === "account-pool") return { mode: "account-pool" };
+  if (route.mode === "gateway" && isValidHikooId(route.gatewayId)) {
+    return { mode: "gateway", gatewayId: route.gatewayId };
+  }
+  if (route.mode === "account" && isValidHikooId(route.accountId)) {
+    return { mode: "account", accountId: route.accountId };
+  }
+  return null;
+}
+
+export function sameSessionRoute(saved: unknown, current: SessionRoute): boolean {
+  const parsed = parseSessionRoute(saved);
+  if (!parsed || parsed.mode !== current.mode) return false;
+  if (parsed.mode === "native" || parsed.mode === "account-pool") return true;
+  if (parsed.mode === "gateway") return current.mode === "gateway" && parsed.gatewayId === current.gatewayId;
+  return current.mode === "account" && parsed.accountId === current.accountId;
+}
+
+function bindings(id: string, value: unknown): Record<string, Binding> {
+  const entries = Object.entries(value === undefined ? {} : object(value, "bindings"));
+  return Object.fromEntries(entries.map(([key, item]) => {
+    if (!key || /[\x00\r\n/=]/.test(key)) throw invalidArgument("Invalid environment or header key");
+    if (typeof item === "string") return [key, item];
+    const ref = object(item, key).$secret;
+    if (ref !== "mcp/" + id + "/" + key) throw invalidArgument("Secret reference does not belong to MCP " + id + " and key " + key);
+    return [key, { $secret: ref }];
+  }));
+}
+
+export function parseSelections(value: unknown, field = "tools"): Selection[] {
+  if (value === undefined) return [];
+  if (!Array.isArray(value)) throw invalidArgument(field + " must be an array");
+  return value.map((value) => {
+    const row = object(value, field + " item");
+    if (!["skill", "mcp", "combination"].includes(String(row.kind))) throw invalidArgument("Invalid tool kind");
+    if (row.version !== undefined && typeof row.version !== "string") throw invalidArgument("version must be a string");
+    return { ...row, kind: row.kind as Selection["kind"], id: checkId(row.id), version: row.version as string | undefined };
+  });
+}
+
+const MCP_BINDINGS_KEYS = new Set(["env", "headers"]);
+
+function parseContextWindowTokens(value: unknown): number | undefined {
+  if (value === undefined) return undefined;
+  if (typeof value !== "number" || !Number.isSafeInteger(value) || value <= 0) {
+    throw invalidArgument("contextWindowTokens must be a positive safe integer.");
+  }
+  return value;
+}
+
+export function parseJson(kind: Exclude<Kind, "skill">, id: string, value: unknown): Exclude<Resource, Skill> {
+  if (kind === "gateway") return validateGateway(id, value);
+  let doc = versioned(value);
+  if (kind === "identity" && Object.hasOwn(doc, "login")) {
+    const { login: _legacyLogin, ...identity } = doc;
+    doc = identity;
+  }
+  rejectSecretFields(doc, "open " + kind + " document", kind === "mcp" ? { skipKeys: MCP_BINDINGS_KEYS } : undefined);
+  const fields = common(id, doc);
+  if (kind === "identity") {
+    const options: Record<string, string> = {};
+    for (const field of ["model", "reasoningEffort", "systemPrompt", "gateway"] as const) {
+      if (doc[field] !== undefined) {
+        if (typeof doc[field] !== "string") throw invalidArgument(field + " must be a string");
+        options[field] = doc[field];
+      }
+    }
+    const { permissionMode } = doc;
+    if (permissionMode !== undefined && !isIdentityPermissionMode(permissionMode)) {
+      throw invalidArgument("permissionMode must be one of " + IDENTITY_PERMISSION_MODES.join(", "));
+    }
+    const accountId = doc.accountId === undefined ? undefined : checkId(doc.accountId);
+    const { accountPool } = doc;
+    if (accountPool !== undefined && typeof accountPool !== "boolean") throw invalidArgument("accountPool must be a boolean.");
+    if (accountPool === true && (accountId || options.gateway !== undefined))
+      throw invalidArgument("An identity using the account pool cannot specify an account or gateway.");
+    if (accountId && options.gateway !== undefined) {
+      if (options.gateway.trim()) throw invalidArgument("An identity cannot use both a Harness account and a gateway.");
+      delete options.gateway;
+    }
+    const avatar = doc.avatar === undefined ? undefined : validateAvatarUri(doc.avatar);
+    const contextWindowTokens = parseContextWindowTokens(doc.contextWindowTokens);
+    return { ...fields, ...options, kind, harness: checkId(doc.harness), tools: parseSelections(doc.tools),
+      ...(contextWindowTokens !== undefined && { contextWindowTokens }),
+      ...(accountPool === true && { accountPool }),
+      ...(accountId && { accountId }), ...(permissionMode && { permissionMode }), ...(avatar !== undefined ? { avatar } : {}) };
+  }
+  if (kind === "workspace") {
+    const rootPath = string(doc.rootPath, "rootPath");
+    if (!isAbsolute(rootPath)) throw invalidArgument("rootPath must be absolute");
+    return { ...fields, kind, name: string(doc.name, "name"), rootPath };
+  }
+  if (kind === "combination") {
+    const name = string(doc.name, "name");
+    if (!Array.isArray(doc.items)) throw invalidArgument("items must be an array");
+    const items = doc.items.map((value): ToolRef => {
+      const row = object(value, "item");
+      if (row.kind !== "skill" && row.kind !== "mcp") throw invalidArgument("A combination may only reference a skill or MCP");
+      if (row.version !== undefined && typeof row.version !== "string") throw invalidArgument("version must be a string");
+      return { kind: row.kind, id: checkId(row.id), version: row.version as string | undefined };
+    });
+    return { ...fields, kind, name, items };
+  }
+  const targetId = checkId(kind === "harness" ? doc.targetId : doc.targetId ?? id);
+  if (kind === "harness") {
+    if (doc.id !== id) throw invalidArgument("Harness ID must match filename");
+    for (const key of ["nativeExtensions", "shareNativeAssets"]) {
+      if (doc[key] !== undefined && typeof doc[key] !== "boolean") throw invalidArgument(key + " must be a boolean");
+    }
+    return { ...fields, kind, targetId, entryPath: string(doc.entryPath, "entryPath"),
+      nativeExtensions: doc.nativeExtensions !== false, shareNativeAssets: doc.shareNativeAssets !== false,
+      label: doc.label === undefined ? undefined : string(doc.label, "label") };
+  }
+  const type = doc.type === undefined && doc.command !== undefined ? "stdio" : doc.type;
+  let config: McpConfig;
+  if (type === "stdio") {
+    config = { type, command: string(doc.command, "command"), args: strings(doc.args, "args"),
+      ...(doc.cwd !== undefined ? { cwd: string(doc.cwd, "cwd") } : {}), env: bindings(id, doc.env) };
+  } else if (type === "http" || type === "sse") {
+    const url = new URL(string(doc.url, "url"));
+    if (!["http:", "https:"].includes(url.protocol) || url.username || url.password) throw invalidArgument("Expected an HTTP(S) URL without credentials");
+    config = { type, url: url.href, headers: bindings(id, doc.headers) };
+  } else throw invalidArgument("Unsupported MCP transport");
+  return { ...fields, kind, targetId, config, digest: configDigest(config) };
+}
+
+export interface ResolvedTool { tool: Skill | Mcp; sources: string[] }
+export function resolveTools(catalog: readonly Resource[], selections: readonly Selection[]): { tools: ResolvedTool[]; issues: Issue[] } {
+  const byId = new Map(catalog.map((item) => [item.kind + ":" + item.id, item]));
+  const targets = new Map<string, ResolvedTool>();
+  const conflicts = new Map<string, Set<string>>();
+  const issues: Issue[] = [];
+  const issue = (code: Issue["code"], details: Issue["details"]) => issues.push({ code, severity: "error", details });
+  function add(ref: Selection, source: string): void {
+    try {
+      object(ref, "selection");
+      parseSelections([ref]);
+    } catch (error) {
+      issue("FIELD_INVALID", { field: "tools", source, message: String(error) }); return;
+    }
+    const key = ref.kind + ":" + ref.id;
+    if (ref.version) issue("TOOL_VERSION_UNSUPPORTED", { kind: ref.kind, id: ref.id, version: ref.version, source });
+    const item = byId.get(key);
+    if (!item || (item.kind !== "skill" && item.kind !== "mcp" && item.kind !== "combination")) {
+      issue("TOOL_NOT_FOUND", { kind: ref.kind, id: ref.id, source });
+      return;
+    }
+    if (item.kind === "combination") {
+      for (const child of item.items) add(child, key + "/" + child.kind + ":" + child.id);
+      return;
+    }
+    const target = item.kind + ":" + item.targetId;
+    const previous = targets.get(target);
+    if (!previous) targets.set(target, { tool: item, sources: [source] });
+    else if (previous.tool.digest !== item.digest) {
+      let set = conflicts.get(target);
+      if (!set) conflicts.set(target, (set = new Set(previous.sources)));
+      set.add(source);
+    } else {
+      if (!previous.sources.includes(source)) previous.sources.push(source);
+      conflicts.get(target)?.add(source);
+    }
+  }
+  if (!Array.isArray(selections)) issue("FIELD_INVALID", { field: "tools" });
+  else for (const ref of selections) add(ref, String(ref?.kind) + ":" + String(ref?.id));
+  for (const [target, sources] of conflicts) issue("TOOL_CONFLICT", { target, sources: [...sources] });
+  return { tools: [...targets.values()], issues };
+}
+
+export interface IdentityOptions {
+  model?: string; reasoningEffort?: string; systemPrompt?: string;
+  contextWindowTokens?: number; permissionMode?: IdentityPermissionMode;
+}
+export interface IdentityExtra extends Pick<IdentityOptions, "model" | "reasoningEffort" | "systemPrompt" | "contextWindowTokens"> {
+  tools?: Selection[];
+}
+export type IdentityRef = { identity: string; harness?: never } | { harness: string; identity?: never };
+export function resolveIdentity(catalog: readonly Resource[], ref: IdentityRef, extra: IdentityExtra = {}, omitTools = false) {
+  const issues: Issue[] = [];
+  const invalid = (field: string) => issues.push({ code: "FIELD_INVALID", severity: "error", details: { field } });
+  const input = ref as unknown as Document;
+  if (!extra || typeof extra !== "object" || Array.isArray(extra)) { invalid("extra"); extra = {}; }
+  if (!input || typeof input !== "object" || (input.identity !== undefined) === (input.harness !== undefined)) invalid("ref");
+  for (const field of ["identity", "harness"] as const) {
+    if (input?.[field] !== undefined) { try { checkId(input[field]); } catch { invalid(field); } }
+  }
+  let identity: Identity | undefined;
+  let harness: Harness | undefined;
+  if (input?.identity !== undefined) {
+    identity = catalog.find((r): r is Identity => r.kind === "identity" && r.id === input.identity);
+    if (!identity) invalid("identity");
+  }
+  const harnessId = identity?.harness ?? input?.harness;
+  harness = catalog.find((r): r is Harness => r.kind === "harness" && r.id === harnessId);
+  if (!harness) issues.push({ code: "HARNESS_NOT_FOUND", severity: "error", details: { id: harnessId } });
+  const options: IdentityOptions = {};
+  for (const field of ["model", "reasoningEffort", "systemPrompt"] as const) {
+    const value = extra[field] ?? identity?.[field];
+    if (value !== undefined) { if (typeof value === "string") options[field] = value; else invalid(field); }
+  }
+  const contextWindowTokens = parseContextWindowTokens(extra.contextWindowTokens) ?? identity?.contextWindowTokens;
+  if (contextWindowTokens !== undefined) options.contextWindowTokens = contextWindowTokens;
+  if (identity?.permissionMode && identity.permissionMode !== "inherit") options.permissionMode = identity.permissionMode;
+  let gateway: Gateway | undefined;
+  if (identity?.gateway !== undefined) {
+    let validGatewayId = false;
+    try { checkId(identity.gateway); validGatewayId = true; } catch { invalid("gateway"); }
+    if (validGatewayId) {
+      gateway = catalog.find((r): r is Gateway => r.kind === "gateway" && r.id === identity.gateway);
+      if (!gateway) issues.push({ code: "GATEWAY_NOT_FOUND", severity: "error", details: { id: identity.gateway } });
+      else if (isGatewayGroup(gateway)) {
+        const reasons = validateGatewayGroupCatalog(gateway, catalog);
+        if (reasons.length > 0) {
+          issues.push({ code: "GATEWAY_GROUP_INVALID", severity: "error", details: { id: gateway.id, reasons } });
+        }
+      }
+    }
+  }
+  if (omitTools) return { harness, identity, gateway, tools: [], options, issues };
+  const tools = [...(identity?.tools ?? [])];
+  if (extra.tools !== undefined) {
+    if (Array.isArray(extra.tools)) tools.push(...extra.tools); else invalid("tools");
+  }
+  const resolved = resolveTools(catalog, tools);
+  return { harness, identity, gateway, tools: resolved.tools, options, issues: [...issues, ...resolved.issues] };
+}
+export { OFFICIAL_MARKET_CATEGORIES } from "@hikoo-core/ai-law-contracts";

@@ -1,0 +1,775 @@
+import type { GatewayProtocol, HarnessesListModelsResult } from "@hikoo-core/ai-law-contracts";
+import { tr } from "../i18n.js";
+import type { PaperComboboxOption } from "./paper-combobox.js";
+import type { SelectOptionItem } from "./inputs.js";
+
+export type ModelSupplyMode = "native" | "account" | "gateway";
+
+export const GATEWAY_PROTOCOL_ORDER: readonly GatewayProtocol[] = [
+  "openai-chat",
+  "openai-responses",
+  "anthropic-messages",
+] as const;
+
+export const GATEWAY_PROTOCOL_SHORT: Record<GatewayProtocol, string> = {
+  "openai-chat": "Chat",
+  "openai-responses": "Responses",
+  "anthropic-messages": "Anthropic",
+};
+
+export interface GatewayEndpointSummary {
+  upstreamUrl?: string;
+  enabled?: boolean;
+  defaultModel?: string;
+  models?: ReadonlyArray<{ id: string; requestModel?: string; contextLength?: number; label?: string; name?: string }>;
+  headers?: Record<string, string>;
+}
+
+export interface GatewayCatalogModelSource {
+  id: string;
+  requestModel?: string;
+  contextLength?: number;
+  maxOutputTokens?: number;
+  displayName?: string;
+  label?: string;
+  name?: string;
+  protocol?: GatewayProtocol;
+  protocols?: readonly GatewayProtocol[];
+}
+
+export interface GatewayModelSource {
+  id?: string;
+  name?: string;
+  entryKind?: "provider" | "group" | "external";
+  protocol?: GatewayProtocol;
+  protocols?: readonly GatewayProtocol[];
+  nativeProtocols?: readonly GatewayProtocol[];
+  endpoints?: Partial<Record<GatewayProtocol, GatewayEndpointSummary>>;
+  defaultModel?: string;
+  defaultModelsByProtocol?: Partial<Record<GatewayProtocol, string>>;
+  models?: ReadonlyArray<GatewayCatalogModelSource>;
+  aggregatedModels?: ReadonlyArray<GatewayCatalogModelSource>;
+  virtualModels?: ReadonlyArray<{ id: string; displayName?: string; name?: string; exposed?: boolean }>;
+  routes?: ReadonlyArray<{ model?: string; enabled?: boolean }>;
+  routeCount?: number;
+  virtualModelCount?: number;
+}
+
+export interface ModelCandidateItem {
+  id: string;
+  requestModel?: string;
+  contextLength?: number;
+  contextWindowTokens?: number;
+  label?: string;
+  providerId?: string;
+  protocol?: GatewayProtocol;
+  protocols?: readonly GatewayProtocol[];
+  recommended?: boolean;
+  reasoningEfforts?: readonly string[];
+}
+
+export interface ModelEffortCapabilities {
+  modelOverride?: boolean;
+  contextWindowOverride?: boolean;
+  reasoningEfforts?: readonly string[];
+  supportedModelProtocols?: readonly GatewayProtocol[];
+}
+
+export interface ContextWindowPresetItem {
+  readonly tokens: number;
+  readonly label: string;
+}
+
+export const CONTEXT_WINDOW_PRESETS: readonly ContextWindowPresetItem[] = [
+  { tokens: 128_000, label: "128K" },
+  { tokens: 200_000, label: "200K" },
+  { tokens: 256_000, label: "256K" },
+  { tokens: 512_000, label: "512K" },
+  { tokens: 1_000_000, label: "1M" },
+] as const;
+
+export type InheritedContextWindowSource = "gateway" | "native" | "static";
+
+export type ParsedContextWindowInput =
+  | { kind: "empty" }
+  | { kind: "valid"; tokens: number }
+  | { kind: "invalid" };
+
+export function validPositiveInt(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isSafeInteger(value) && value > 0 ? value : undefined;
+}
+
+export function parseContextWindowTokensInput(raw: string): ParsedContextWindowInput {
+  const trimmed = raw.trim();
+  if (!trimmed) return { kind: "empty" };
+  if (/^\d+$/.test(trimmed) || /^\d{1,3}(?:,\d{3})+$/.test(trimmed) || /^\d{1,3}(?:_\d{3})+$/.test(trimmed)) {
+    const tokens = validPositiveInt(Number(trimmed.replace(/[,_]/g, "")));
+    return tokens !== undefined ? { kind: "valid", tokens } : { kind: "invalid" };
+  }
+  const unitMatch = /^(\d+)\s*([kKmM])$/.exec(trimmed);
+  if (unitMatch) {
+    const multiplier = unitMatch[2].toLowerCase() === "m" ? 1_000_000 : 1_000;
+    const tokens = validPositiveInt(Number(unitMatch[1]) * multiplier);
+    return tokens !== undefined ? { kind: "valid", tokens } : { kind: "invalid" };
+  }
+  return { kind: "invalid" };
+}
+
+export interface ResolvedContextWindowFieldState {
+  supported: boolean;
+  invalid: boolean;
+  parsed: ParsedContextWindowInput;
+  effectiveOverrideTokens: number | undefined;
+  inheritedTokens: number | undefined;
+}
+
+export function resolveContextWindowFieldState(input: {
+  value: string;
+  capabilities?: ModelEffortCapabilities | null;
+  inheritedTokens?: number;
+}): ResolvedContextWindowFieldState {
+  const supported = input.capabilities?.contextWindowOverride === true;
+  const parsed = parseContextWindowTokensInput(input.value);
+  const inheritedTokens = validPositiveInt(input.inheritedTokens);
+  return {
+    supported,
+    invalid: supported && parsed.kind === "invalid",
+    parsed,
+    effectiveOverrideTokens: supported && parsed.kind === "valid" ? parsed.tokens : undefined,
+    inheritedTokens,
+  };
+}
+
+function dedupeProtocols(raw?: readonly GatewayProtocol[]): GatewayProtocol[] {
+  if (!Array.isArray(raw) || raw.length === 0) return [];
+  const out: GatewayProtocol[] = [];
+  for (const protocol of raw) {
+    if (GATEWAY_PROTOCOL_ORDER.includes(protocol) && !out.includes(protocol)) {
+      out.push(protocol);
+    }
+  }
+  return out;
+}
+
+/**
+ * Upstream protocols natively exposed by the gateway (provider's enabled endpoints,
+ * union of enabled route provider protocols for a group, or single protocol for external).
+ */
+export function getGatewayNativeProtocolsUi(gateway?: GatewayModelSource | null): GatewayProtocol[] {
+  if (!gateway) return [];
+  const declaredNative = dedupeProtocols(gateway.nativeProtocols);
+  if (declaredNative.length > 0) return declaredNative;
+  if (gateway.entryKind === "external") {
+    return gateway.protocol ? [gateway.protocol] : [];
+  }
+  if (gateway.entryKind === "group") {
+    const agg = gateway.aggregatedModels ?? gateway.models;
+    if (Array.isArray(agg) && agg.length > 0) {
+      const union: GatewayProtocol[] = [];
+      for (const m of agg) {
+        for (const p of m.protocols ?? (m.protocol ? [m.protocol] : [])) {
+          if (GATEWAY_PROTOCOL_ORDER.includes(p) && !union.includes(p)) union.push(p);
+        }
+      }
+      if (union.length > 0) return union;
+    }
+    return [];
+  }
+  if (gateway.endpoints && gateway.protocol) {
+    return [
+      gateway.protocol,
+      ...GATEWAY_PROTOCOL_ORDER.filter(
+        (protocol) =>
+          protocol !== gateway.protocol &&
+          gateway.endpoints?.[protocol] !== undefined &&
+          gateway.endpoints[protocol]?.enabled !== false,
+      ),
+    ];
+  }
+  return gateway.protocol ? [gateway.protocol] : [];
+}
+
+/**
+ * Ingress protocols accepted by the gateway when bound to an identity.
+ * Consumes core-derived `gateway.protocols` first to avoid duplicating core logic in UI.
+ */
+export function getGatewayIngressProtocolsUi(gateway?: GatewayModelSource | null): GatewayProtocol[] {
+  if (!gateway) return [];
+  const fromCore = dedupeProtocols(gateway.protocols);
+  if (fromCore.length > 0) return fromCore;
+  if (gateway.entryKind === "external") {
+    return gateway.protocol ? [gateway.protocol] : [];
+  }
+  return [...GATEWAY_PROTOCOL_ORDER];
+}
+
+/**
+ * Checks whether a gateway can serve a harness declaring `supportedProtocols`.
+ * - `supportedProtocols === undefined`: adapter capabilities unknown, allow.
+ * - `supportedProtocols.length === 0`: harness does not support custom model gateways, reject.
+ * - Otherwise requires intersection with `getGatewayIngressProtocolsUi(gateway)`.
+ */
+export function isGatewayCompatibleWithProtocols(
+  gateway?: GatewayModelSource | null,
+  supportedProtocols?: readonly GatewayProtocol[],
+): boolean {
+  if (!gateway) return false;
+  if (supportedProtocols === undefined) return true;
+  if (supportedProtocols.length === 0) return false;
+  const ingress = getGatewayIngressProtocolsUi(gateway);
+  return ingress.some((p) => supportedProtocols.includes(p));
+}
+
+export interface ProviderCatalogModelSummary {
+  id: string;
+  requestModel?: string;
+  contextLength?: number;
+  maxOutputTokens?: number;
+  protocols: GatewayProtocol[];
+  isDefault?: boolean;
+}
+
+export interface ProviderCatalogModelSource {
+  entryKind?: string;
+  protocol?: GatewayProtocol;
+  defaultModel?: string;
+  models?: ReadonlyArray<{
+    id: string;
+    requestModel?: string;
+    contextLength?: number;
+    maxOutputTokens?: number;
+  }>;
+  endpoints?: Partial<
+    Record<
+      GatewayProtocol,
+      {
+        enabled?: boolean;
+        defaultModel?: string;
+        models?: ReadonlyArray<{
+          id: string;
+          requestModel?: string;
+          contextLength?: number;
+          maxOutputTokens?: number;
+        }>;
+      }
+    >
+  >;
+}
+
+/**
+ * Collects declared models (plus per-endpoint defaultModel) across all enabled
+ * native protocols of a provider gateway in stable declaration order.
+ */
+export function collectProviderCatalogModelsUi(
+  gw: ProviderCatalogModelSource,
+): ProviderCatalogModelSummary[] {
+  if (gw.entryKind === "group") return [];
+  const enabledProtos = getGatewayNativeProtocolsUi({
+    entryKind: "provider",
+    protocol: gw.protocol,
+    endpoints: gw.endpoints,
+  });
+  const byId = new Map<string, ProviderCatalogModelSummary>();
+  const ordered: ProviderCatalogModelSummary[] = [];
+
+  const upsert = (
+    rawId: string | undefined,
+    proto: GatewayProtocol | undefined,
+    meta: { requestModel?: string; contextLength?: unknown; maxOutputTokens?: unknown; isDefault?: boolean } = {},
+  ) => {
+    const id = rawId?.trim();
+    if (!id) return;
+    const reqModel = meta.requestModel?.trim();
+    const ctx = validPositiveInt(meta.contextLength);
+    const maxOut = validPositiveInt(meta.maxOutputTokens);
+    const existing = byId.get(id);
+    if (existing) {
+      if (proto && !existing.protocols.includes(proto)) existing.protocols.push(proto);
+      if (!existing.requestModel && reqModel && reqModel !== id) existing.requestModel = reqModel;
+      if (meta.isDefault) existing.isDefault = true;
+      if (ctx !== undefined && (existing.contextLength === undefined || ctx < existing.contextLength)) {
+        existing.contextLength = ctx;
+      }
+      if (maxOut !== undefined && existing.maxOutputTokens === undefined) {
+        existing.maxOutputTokens = maxOut;
+      }
+      return;
+    }
+    const entry: ProviderCatalogModelSummary = {
+      id,
+      ...(reqModel && reqModel !== id ? { requestModel: reqModel } : {}),
+      ...(ctx !== undefined ? { contextLength: ctx } : {}),
+      ...(maxOut !== undefined ? { maxOutputTokens: maxOut } : {}),
+      protocols: proto ? [proto] : [],
+      ...(meta.isDefault ? { isDefault: true } : {}),
+    };
+    byId.set(id, entry);
+    ordered.push(entry);
+  };
+
+  if (enabledProtos.length > 0) {
+    for (const proto of enabledProtos) {
+      const ep = gw.endpoints?.[proto];
+      const primary = proto === gw.protocol;
+      const epModels = ep?.models ?? (primary ? gw.models : undefined) ?? [];
+      const epDefault = ep?.defaultModel ?? (primary ? gw.defaultModel : undefined);
+      for (const m of epModels) {
+        upsert(m.id, proto, {
+          requestModel: m.requestModel,
+          contextLength: m.contextLength,
+          maxOutputTokens: m.maxOutputTokens,
+          isDefault: Boolean(epDefault && m.id === epDefault),
+        });
+      }
+      if (epDefault) upsert(epDefault, proto, { isDefault: true });
+    }
+  } else {
+    for (const m of gw.models ?? []) {
+      upsert(m.id, gw.protocol, {
+        requestModel: m.requestModel,
+        contextLength: m.contextLength,
+        maxOutputTokens: m.maxOutputTokens,
+        isDefault: Boolean(gw.defaultModel && m.id === gw.defaultModel),
+      });
+    }
+    if (gw.defaultModel) upsert(gw.defaultModel, gw.protocol, { isDefault: true });
+  }
+  return ordered;
+}
+
+export function formatGatewayProtocolsShort(protocols: readonly GatewayProtocol[]): string {
+  return protocols.map((protocol) => GATEWAY_PROTOCOL_SHORT[protocol] ?? protocol).join(" · ");
+}
+
+export interface GroupedGatewayOptionItem extends GatewayModelSource {
+  id: string;
+  name: string;
+}
+
+/**
+ * Builds the unified 3-section model-group dropdown options for identity editors:
+ * 1. Custom Model Groups (entryKind === "group")
+ * 2. Provider Default Model Groups (managed providers projected as single-route defaults)
+ * 3. External Gateways (entryKind === "external")
+ */
+export function buildGroupedGatewayOptions(
+  gateways: readonly GroupedGatewayOptionItem[],
+  options: {
+    supportedProtocols?: readonly GatewayProtocol[];
+    currentGatewayId?: string;
+    missingLabel?: (id: string) => string;
+  } = {},
+): SelectOptionItem[] {
+  const { supportedProtocols, currentGatewayId, missingLabel } = options;
+  const customGroups: GroupedGatewayOptionItem[] = [];
+  const defaultGroups: GroupedGatewayOptionItem[] = [];
+  const externals: GroupedGatewayOptionItem[] = [];
+  for (const gw of gateways) {
+    if (gw.entryKind === "group") customGroups.push(gw);
+    else if (gw.entryKind === "external") externals.push(gw);
+    else defaultGroups.push(gw);
+  }
+
+  const customHeader = tr("shared.identity.gwSectionCustom", "自定义模型组");
+  const defaultHeader = tr("shared.identity.gwSectionProviderDefault", "供应商默认模型组");
+  const externalHeader = tr("shared.identity.gwSectionExternal", "外部网关");
+
+  const toOption = (gw: GroupedGatewayOptionItem, group: string): SelectOptionItem => {
+    const preferredModel = resolvePreferredGatewayDefaultModel(gw, supportedProtocols);
+    if (gw.entryKind === "group") {
+      const vmCount =
+        gw.virtualModelCount ??
+        (Array.isArray(gw.virtualModels) ? gw.virtualModels.filter((vm) => vm.exposed !== false).length : 0);
+      const routeCount =
+        gw.routeCount ??
+        (Array.isArray(gw.routes) ? gw.routes.filter((r) => r.enabled !== false).length : 0);
+      const scaleTag =
+        vmCount > 0
+          ? tr("shared.identity.gwGroupModelsCount", "{count} 个模型", { count: vmCount })
+          : routeCount > 0
+            ? tr("shared.identity.gwGroupRoutesCount", "{count} 条路线", { count: routeCount })
+            : tr("shared.identity.gwGroupTag", "模型组");
+      const nativeProtos = getGatewayNativeProtocolsUi(gw);
+      const protoHint = nativeProtos.length > 0 ? formatGatewayProtocolsShort(nativeProtos) : "";
+      return {
+        value: gw.id,
+        label: gw.name,
+        group,
+        description: [scaleTag, protoHint, preferredModel].filter(Boolean).join(" · "),
+      };
+    }
+    if (gw.entryKind === "external") {
+      const extTag = tr("shared.identity.gatewayExternalTag", "外部网关");
+      const protoText = gw.protocol ? (GATEWAY_PROTOCOL_SHORT[gw.protocol] ?? gw.protocol) : "";
+      return {
+        value: gw.id,
+        label: gw.name,
+        group,
+        description: [extTag, protoText, preferredModel].filter(Boolean).join(" · "),
+      };
+    }
+    const defaultTag = tr("shared.identity.gwProviderDefaultTag", "默认单路");
+    const nativeProtos = getGatewayNativeProtocolsUi(gw);
+    const protoText = nativeProtos.length > 0 ? formatGatewayProtocolsShort(nativeProtos) : "";
+    return {
+      value: gw.id,
+      label: gw.name,
+      group,
+      description: [defaultTag, protoText, preferredModel].filter(Boolean).join(" · "),
+    };
+  };
+
+  const out: SelectOptionItem[] = [
+    ...customGroups.map((gw) => toOption(gw, customHeader)),
+    ...defaultGroups.map((gw) => toOption(gw, defaultHeader)),
+    ...externals.map((gw) => toOption(gw, externalHeader)),
+  ];
+
+  const trimmedCurrent = currentGatewayId?.trim() ?? "";
+  if (trimmedCurrent && !out.some((o) => o.value === trimmedCurrent)) {
+    out.push({
+      value: trimmedCurrent,
+      label: missingLabel
+        ? missingLabel(trimmedCurrent)
+        : tr("shared.identity.missingGatewayOpt", "{id}（未找到）", { id: trimmedCurrent }),
+    });
+  }
+  return out;
+}
+
+export function resolvePreferredGatewayDefaultModel(
+  gateway?: GatewayModelSource | null,
+  supportedProtocols?: readonly GatewayProtocol[],
+): string | undefined {
+  if (!gateway) return undefined;
+  const native = getGatewayNativeProtocolsUi(gateway);
+  const supported = supportedProtocols?.length ? new Set(supportedProtocols) : null;
+  if (supported && gateway.entryKind !== "group") {
+    for (const protocol of native) {
+      if (!supported.has(protocol)) continue;
+      const fromEndpoint =
+        gateway.endpoints?.[protocol]?.defaultModel?.trim() ||
+        (protocol === gateway.protocol ? gateway.defaultModel?.trim() : "");
+      if (fromEndpoint) return fromEndpoint;
+      const fromMap = gateway.defaultModelsByProtocol?.[protocol]?.trim();
+      if (fromMap) return fromMap;
+    }
+  }
+  const explicitDefault = gateway.defaultModel?.trim();
+  if (gateway.entryKind === "group") {
+    if (Array.isArray(gateway.aggregatedModels)) {
+      if (explicitDefault && gateway.aggregatedModels.some((m) => m?.id?.trim() === explicitDefault)) {
+        return explicitDefault;
+      }
+      return gateway.aggregatedModels[0]?.id?.trim() || undefined;
+    }
+    if (Array.isArray(gateway.virtualModels) && gateway.virtualModels.length > 0) {
+      const exposed = gateway.virtualModels.filter((vm) => vm?.exposed !== false && vm?.id?.trim());
+      if (explicitDefault && exposed.some((vm) => vm.id.trim() === explicitDefault)) {
+        return explicitDefault;
+      }
+      return exposed[0]?.id?.trim() || undefined;
+    }
+    if (explicitDefault) return explicitDefault;
+    return gateway.models?.[0]?.id?.trim() || undefined;
+  }
+  return explicitDefault || undefined;
+}
+
+export function extractGatewayModelCandidates(
+  gateway?: GatewayModelSource | null,
+  supportedProtocols?: readonly GatewayProtocol[],
+): ModelCandidateItem[] {
+  if (!gateway) return [];
+  const nativeProtocols = getGatewayNativeProtocolsUi(gateway);
+  const isGroup = gateway.entryKind === "group";
+  const isMultiProtocol = nativeProtocols.length > 1 || isGroup;
+  const byId = new Map<string, ModelCandidateItem & { _protocols: GatewayProtocol[] }>();
+  const ordered: Array<ModelCandidateItem & { _protocols: GatewayProtocol[] }> = [];
+
+  const add = (
+    idRaw?: string,
+    labelRaw?: string,
+    itemProtocols?: readonly GatewayProtocol[],
+    meta?: { requestModel?: string; contextLength?: number },
+  ) => {
+    const id = idRaw?.trim() ?? "";
+    if (!id) return;
+    const validProtos = (itemProtocols ?? []).filter((p): p is GatewayProtocol =>
+      GATEWAY_PROTOCOL_ORDER.includes(p),
+    );
+    const requestModel = meta?.requestModel?.trim() || undefined;
+    const contextLength = validPositiveInt(meta?.contextLength);
+    const existing = byId.get(id);
+    if (existing) {
+      if (!existing.label && labelRaw?.trim() && labelRaw.trim() !== id) {
+        existing.label = labelRaw.trim();
+      }
+      if (!existing.requestModel && requestModel) existing.requestModel = requestModel;
+      if (existing.contextLength === undefined && contextLength !== undefined) {
+        existing.contextLength = contextLength;
+      }
+      for (const p of validProtos) {
+        if (!existing._protocols.includes(p)) existing._protocols.push(p);
+      }
+      return;
+    }
+    const label = labelRaw?.trim();
+    const entry: ModelCandidateItem & { _protocols: GatewayProtocol[] } = {
+      id,
+      ...(requestModel ? { requestModel } : {}),
+      ...(contextLength !== undefined ? { contextLength } : {}),
+      ...(label && label !== id ? { label } : {}),
+      _protocols: [...validProtos],
+    };
+    byId.set(id, entry);
+    ordered.push(entry);
+  };
+
+  const hasEndpoints = Boolean(
+    gateway.endpoints && !isGroup && gateway.entryKind !== "external" && gateway.protocol,
+  );
+  if (hasEndpoints) {
+    for (const protocol of nativeProtocols) {
+      const ep = gateway.endpoints?.[protocol];
+      const primary = protocol === gateway.protocol;
+      const epDefault = ep?.defaultModel ?? (primary ? gateway.defaultModel : undefined);
+      const epModels = ep?.models ?? (primary ? gateway.models : undefined) ?? [];
+      if (epDefault) add(epDefault, undefined, [protocol]);
+      for (const m of epModels) {
+        add(m?.id, m?.label ?? m?.name, [protocol], {
+          requestModel: m?.requestModel,
+          contextLength: m?.contextLength,
+        });
+      }
+    }
+  } else if (isGroup && Array.isArray(gateway.aggregatedModels)) {
+    for (const m of gateway.aggregatedModels) {
+      const protos = m?.protocols?.length ? m.protocols : m?.protocol ? [m.protocol] : undefined;
+      add(m?.id, m?.displayName ?? m?.label ?? m?.name, protos, {
+        requestModel: m?.requestModel,
+        contextLength: m?.contextLength,
+      });
+    }
+  } else if (isGroup && Array.isArray(gateway.virtualModels) && gateway.virtualModels.length > 0) {
+    for (const vm of gateway.virtualModels) {
+      if (vm?.exposed === false) continue;
+      add(vm?.id, vm?.displayName ?? vm?.name);
+    }
+  } else {
+    const fallbackProto = !isGroup && gateway.protocol ? [gateway.protocol] : undefined;
+    if (gateway.defaultModel) add(gateway.defaultModel, undefined, fallbackProto);
+    if (gateway.defaultModelsByProtocol) {
+      for (const protocol of nativeProtocols) {
+        const def = gateway.defaultModelsByProtocol[protocol];
+        if (def) add(def, undefined, [protocol]);
+      }
+    }
+    if (Array.isArray(gateway.virtualModels)) {
+      for (const vm of gateway.virtualModels) {
+        if (vm?.exposed === false) continue;
+        add(vm?.id, vm?.displayName ?? vm?.name);
+      }
+    }
+    if (Array.isArray(gateway.models)) {
+      for (const m of gateway.models) {
+        const protos = m?.protocols?.length ? m.protocols : m?.protocol ? [m.protocol] : fallbackProto;
+        add(m?.id, m?.displayName ?? m?.label ?? m?.name, protos, {
+          requestModel: m?.requestModel,
+          contextLength: m?.contextLength,
+        });
+      }
+    }
+    if (Array.isArray(gateway.routes)) {
+      for (const route of gateway.routes) {
+        if (route?.enabled === false) continue;
+        add(route?.model);
+      }
+    }
+  }
+
+  const supportedSet = supportedProtocols?.length ? new Set(supportedProtocols) : null;
+  const finalized = ordered.map(({ _protocols, ...item }) => {
+    const hasProtoInfo =
+      _protocols.length > 0 && (isMultiProtocol || _protocols.some((p) => p !== gateway.protocol));
+    const nativeMatch = Boolean(supportedSet && _protocols.some((p) => supportedSet.has(p)));
+    return {
+      ...item,
+      ...(hasProtoInfo ? { protocol: _protocols[0], protocols: _protocols } : {}),
+      ...(isMultiProtocol && nativeMatch ? { recommended: true } : {}),
+    };
+  });
+
+  if (isMultiProtocol && supportedSet) {
+    const nativeItems = finalized.filter((item) => item.recommended);
+    const otherItems = finalized.filter((item) => !item.recommended);
+    return [...nativeItems, ...otherItems];
+  }
+  return finalized;
+}
+
+export function resolveModelCandidates(input: {
+  supplyMode: ModelSupplyMode;
+  gateway?: GatewayModelSource | null;
+  discovered?: HarnessesListModelsResult | null;
+  modelOverride?: boolean;
+  supportedProtocols?: readonly GatewayProtocol[];
+}): ModelCandidateItem[] {
+  if (input.modelOverride === false) return [];
+  if (input.supplyMode === "gateway") {
+    return extractGatewayModelCandidates(input.gateway, input.supportedProtocols);
+  }
+  const raw = input.discovered?.models;
+  if (!Array.isArray(raw) || raw.length === 0) return [];
+  const seen = new Set<string>();
+  const out: ModelCandidateItem[] = [];
+  for (const item of raw) {
+    const id = item?.id?.trim() ?? "";
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    const contextWindowTokens = validPositiveInt(item.contextWindowTokens);
+    out.push({
+      id,
+      ...(item.label?.trim() ? { label: item.label.trim() } : {}),
+      ...(item.providerId?.trim() ? { providerId: item.providerId.trim() } : {}),
+      ...(contextWindowTokens !== undefined ? { contextWindowTokens } : {}),
+      ...(Array.isArray(item.reasoningEfforts) && item.reasoningEfforts.length
+        ? { reasoningEfforts: item.reasoningEfforts }
+        : {}),
+    });
+  }
+  return out;
+}
+
+export function toModelComboboxOptions(
+  candidates: readonly ModelCandidateItem[],
+  defaultModelHint?: string,
+): PaperComboboxOption[] {
+  const defaultId = defaultModelHint?.trim() ?? "";
+  const defaultTag = tr("shared.identity.modelDefaultTag", "默认");
+  const recommendedTag = tr("shared.identity.modelRecommendedTag", "推荐");
+  return candidates.map((item) => {
+    const protoText = item.protocols?.length
+      ? formatGatewayProtocolsShort(item.protocols)
+      : item.protocol
+        ? (GATEWAY_PROTOCOL_SHORT[item.protocol] ?? item.protocol)
+        : "";
+    const descParts = [
+      item.providerId ?? "",
+      protoText,
+      item.recommended ? recommendedTag : "",
+      defaultId && item.id === defaultId ? defaultTag : "",
+    ].filter(Boolean);
+    return {
+      value: item.id,
+      ...(item.label && item.label !== item.id ? { label: item.label } : {}),
+      ...(descParts.length ? { description: descParts.join(" · ") } : {}),
+    };
+  });
+}
+
+export function shouldProbeHarnessModels(input: {
+  supplyMode: ModelSupplyMode;
+  harnessId?: string;
+  accountId?: string;
+  capabilities?: ModelEffortCapabilities | null;
+  readOnly?: boolean;
+}): boolean {
+  if (input.readOnly) return false;
+  if (input.supplyMode === "gateway") return false;
+  if (!input.harnessId?.trim()) return false;
+  if (input.capabilities?.modelOverride === false) return false;
+  if (input.supplyMode === "account" && !input.accountId?.trim()) return false;
+  return true;
+}
+
+export type ReasoningEffortFieldMode = "select" | "freeform" | "unsupported";
+
+export interface ResolvedReasoningEffortState {
+  mode: ReasoningEffortFieldMode;
+  supported: readonly string[];
+  options: SelectOptionItem[];
+  unsupportedCurrent: boolean;
+  disabled: boolean;
+}
+
+export function resolveReasoningEffortOptions(input: {
+  model: string;
+  candidates: readonly ModelCandidateItem[];
+  discovered?: HarnessesListModelsResult | null;
+  capabilities?: ModelEffortCapabilities | null;
+  currentValue?: string;
+}): ResolvedReasoningEffortState {
+  const current = input.currentValue?.trim() ?? "";
+  const inheritLabel = tr("shared.identity.effortInherit", "留空继承默认");
+
+  if (input.capabilities?.modelOverride === false) {
+    return {
+      mode: "unsupported",
+      supported: [],
+      options: current ? [{ value: "", label: inheritLabel }, { value: current, label: current }] : [],
+      unsupportedCurrent: Boolean(current),
+      disabled: true,
+    };
+  }
+
+  const trimmedModel = input.model.trim();
+  const matchedModel = trimmedModel ? input.candidates.find((c) => c.id === trimmedModel) : undefined;
+  const discoveredEfforts =
+    input.discovered && !("degraded" in input.discovered) ? input.discovered.reasoningEfforts : undefined;
+  const capEfforts = input.capabilities?.reasoningEfforts;
+  const rawSupported =
+    (matchedModel?.reasoningEfforts?.length ? matchedModel.reasoningEfforts : undefined) ??
+    (discoveredEfforts?.length ? discoveredEfforts : undefined) ??
+    (capEfforts?.length ? capEfforts : undefined) ??
+    [];
+
+  const seen = new Set<string>();
+  const supported: string[] = [];
+  for (const level of rawSupported) {
+    const trimmed = level.trim();
+    if (!trimmed || seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    supported.push(trimmed);
+  }
+
+  if (supported.length === 0) {
+    const explicitlyUnsupported = Array.isArray(capEfforts) && capEfforts.length === 0;
+    if (explicitlyUnsupported) {
+      return {
+        mode: "unsupported",
+        supported: [],
+        options: current ? [{ value: "", label: inheritLabel }, { value: current, label: current }] : [],
+        unsupportedCurrent: Boolean(current),
+        disabled: !current,
+      };
+    }
+    return {
+      mode: "freeform",
+      supported: [],
+      options: [],
+      unsupportedCurrent: false,
+      disabled: false,
+    };
+  }
+
+  const unsupportedCurrent = Boolean(current && !seen.has(current));
+  const options: SelectOptionItem[] = [
+    { value: "", label: inheritLabel },
+    ...supported.map((level) => ({ value: level, label: level })),
+  ];
+  if (unsupportedCurrent) {
+    options.push({
+      value: current,
+      label: current,
+      description: tr("shared.identity.effortUnsupported", "当前适配器不支持思考强度覆写"),
+    });
+  }
+  return {
+    mode: "select",
+    supported,
+    options,
+    unsupportedCurrent,
+    disabled: false,
+  };
+}

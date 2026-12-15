@@ -1,0 +1,473 @@
+import { lstat, rm, unlink } from "node:fs/promises";
+import { join } from "node:path";
+import { isDeepStrictEqual } from "node:util";
+import {
+  alreadyExists, conflict, isVortexError, DETAIL_CODES, failedPrecondition, invalidArgument, MARKET_MARKER, notFound,
+  type AdapterCapabilitySummary, type CoreIdentityDocumentItem, type CoreIdentityIssue, type CoreIdentityItem, type CoreIdentityRef,
+  type IDENTITY_CORE_METHODS, type IdentitiesCatalogInput, type IdentitiesListInput, type IdentitiesListResult,
+  type IdentityAttachCombinationInput, type IdentityCopyInput, type IdentityRemoveInput, type IdentitySaveInput, type IdentityUserTagsInput,
+  type IdentityUserTagsResult, type RpcHandler,
+} from "@hikoo-core/ai-law-contracts";
+import type { ChaseRuntime } from "@hikoo-core/ai-chase-runtime";
+import {
+  assertIdentityIdAvailable, collectGroupModels, collectProviderModels, getGatewayIngressProtocols, getProviderNativeProtocols,
+  identityDocument, isExternalGateway, isGatewayGroup, isProviderGateway,
+  normalizeUserTags, readHarnessNativeLinks, readMcpHarnessSource, readResource, readUserTagsFile,
+  requireIdentityFile, resolveProviderModelEndpoint, resolveProviderProtocolEndpoints, resolveSessionRoute, resolveIdentity,
+  resolveResourceUserTags, writeResource,
+  type Catalog, type Combination, type Document, type Gateway, type GatewayProtocol, type Harness, type IdentitiesCatalogResult,
+  type IdentityCatalogGateway, type IdentityCatalogTool, type Kind, type Mcp, type Selection, type Skill,
+} from "@hikoo-core/ai-scroll-spec";
+import { nonEmptyStringSchema, parseWithSchema, SerialQueue, hikooIdSchema, z } from "@hikoo-core/ai-tide-core";
+import type { CatalogCache } from "./catalog-cache.js";
+import type { HarnessAccountManager } from "./harness-accounts.js";
+import { readMarketIdentityIds, type UserTagsService } from "./user-tags-service.js";
+
+const listInput: z.ZodType<IdentitiesListInput> = z.object({
+  includeDefault: z.boolean().optional(),
+  includeDocument: z.boolean().optional(),
+  includeResolvedTools: z.boolean().optional(),
+  includeSystemPrompt: z.boolean().optional(),
+});
+const catalogInput: z.ZodType<IdentitiesCatalogInput> = z.strictObject({ includeDocument: z.literal(true).optional() });
+const identityRef = z.strictObject({ identity: hikooIdSchema });
+const harnessRef = z.strictObject({ harness: hikooIdSchema });
+const getInput: z.ZodType<CoreIdentityRef> = z.union([identityRef, harnessRef]);
+const tagsInput = { userTags: z.array(z.string()) };
+const userTagsInput: z.ZodType<IdentityUserTagsInput> = z.union([identityRef.extend(tagsInput), harnessRef.extend(tagsInput)]);
+const saveInput: z.ZodType<IdentitySaveInput> = z.strictObject({
+  id: hikooIdSchema, document: z.record(z.string(), z.unknown()), create: z.boolean().optional(), userTags: tagsInput.userTags.optional(),
+  expectedDocument: z.record(z.string(), z.unknown()).optional(),
+  preservePublicLabels: z.boolean().optional(),
+  replaceDocument: z.literal(true).optional(),
+}).refine(input => !input.replaceDocument || (!input.create && input.expectedDocument !== undefined),
+  "Replacing an identity document requires the current document.");
+const deriveInput = z.strictObject({
+  source: z.discriminatedUnion("kind", [z.strictObject({ kind: z.literal("identity"), identityId: hikooIdSchema }),
+    z.strictObject({ kind: z.literal("harness"), harnessId: hikooIdSchema })]),
+  id: hikooIdSchema, name: nonEmptyStringSchema, model: nonEmptyStringSchema.optional(),
+  reasoningEffort: nonEmptyStringSchema.optional(),
+  contextWindowTokens: z.number().int().positive().safe().optional(),
+  route: z.discriminatedUnion("mode", [z.strictObject({ mode: z.literal("native") }),
+    z.strictObject({ mode: z.literal("account-pool") }),
+    z.strictObject({ mode: z.literal("gateway"), gatewayId: hikooIdSchema }),
+    z.strictObject({ mode: z.literal("account"), accountId: hikooIdSchema })]).optional(),
+});
+function displayIdentity({ id, ref, name, harnessId, targetId, avatar, description, model, reasoningEffort,
+  contextWindowTokens, gateway, gatewayName, accountId, accountPool, permissionMode }: CoreIdentityItem) {
+  return { id, ref, name, harnessId, targetId, avatar, description, model, reasoningEffort, contextWindowTokens,
+    gateway, gatewayName, accountId, accountPool, permissionMode };
+}
+const copyFields = { newId: hikooIdSchema, name: nonEmptyStringSchema.optional(), combinationId: hikooIdSchema.optional() };
+const copyInput: z.ZodType<IdentityCopyInput> = z.union([identityRef.extend(copyFields), harnessRef.extend(copyFields)]);
+const attachInput: z.ZodType<IdentityAttachCombinationInput> = identityRef.extend({ combinationId: hikooIdSchema });
+const removeInput: z.ZodType<IdentityRemoveInput> = identityRef.extend({ removeBrowsers: z.boolean().optional() });
+
+const clearedFields = Object.fromEntries([
+  "name", "description", "tags", "model", "reasoningEffort", "contextWindowTokens", "systemPrompt", "tools", "gateway", "accountId", "accountPool", "login",
+  "avatar", "categories", "category", "localCategories", "userTags", "permissionMode",
+].map(field => [field, undefined]));
+
+function missingResource(error: NodeJS.ErrnoException, description: string) {
+  if (error.code === "ENOENT") throw notFound(description + " not found.");
+  throw error;
+}
+
+function withDocument(item: IdentitiesListResult["identities"][number]): CoreIdentityDocumentItem {
+  if (!item.document) throw failedPrecondition("Identity document is unavailable.");
+  return { ...item, document: item.document };
+}
+
+function referencedSkillIds(catalog: Catalog): Set<string> {
+  const combinations = new Map(catalog.resources.flatMap(item => item.kind === "combination" ? [[item.id, item.items] as const] : []));
+  const skillIds = new Set<string>(), visited = new Set<string>();
+  function collect({ kind, id }: Selection) {
+    if (kind === "skill") skillIds.add(id);
+    else if (kind === "combination" && !visited.has(id)) {
+      visited.add(id);
+      combinations.get(id)?.forEach(collect);
+    }
+  }
+  for (const item of catalog.resources) if (item.kind === "identity") item.tools.forEach(collect);
+  return skillIds;
+}
+
+interface IdentityServices {
+  home: string;
+  chase: Pick<ChaseRuntime, "listAdapters">;
+  accounts: Pick<HarnessAccountManager, "records">;
+  adaptersReady?: () => Promise<unknown>;
+  cache: CatalogCache;
+  tags: Pick<UserTagsService, "update">;
+  changed(event: { kind: string; id: string }): void;
+}
+
+function resolveGatewayNativeProtocols(row: Gateway, gatewayById: ReadonlyMap<string, Gateway>): GatewayProtocol[] {
+  if (isExternalGateway(row)) return [row.protocol];
+  if (isProviderGateway(row)) return getProviderNativeProtocols(row);
+  const routes = row.virtualModels?.length
+    ? row.virtualModels.filter(vm => vm.exposed !== false).flatMap(vm => vm.routes)
+    : row.routes;
+  const out: GatewayProtocol[] = [];
+  for (const route of routes) {
+    if (route.enabled === false) continue;
+    const target = gatewayById.get(route.gatewayId);
+    if (!target || !isProviderGateway(target)) continue;
+    for (const protocol of getProviderNativeProtocols(target)) {
+      if (!out.includes(protocol)) out.push(protocol);
+    }
+  }
+  return out;
+}
+
+export function identityMethods({ home, chase, accounts, adaptersReady, cache, tags, changed }: IdentityServices) {
+  const writes = new SerialQueue();
+  async function read(input: IdentitiesListInput, includeInventory = false) {
+    await adaptersReady?.();
+    const kinds: Kind[] = includeInventory ? ["identity", "harness", "skill", "mcp", "combination", "gateway"]
+      : ["identity", "harness", "mcp", "combination", "gateway"];
+    const emptyLinks: Awaited<ReturnType<typeof readHarnessNativeLinks>> = { skills: {}, mcps: {} };
+    const [catalog, tagStore, records, marketIdentities, nativeLinks] = await Promise.all([
+      cache.read(kinds),
+      readUserTagsFile(home),
+      accounts.records(),
+      readMarketIdentityIds(home),
+      includeInventory ? readHarnessNativeLinks(home).catch(() => emptyLinks) : Promise.resolve(emptyLinks),
+    ]);
+    const skillIds = referencedSkillIds(catalog);
+    if (!includeInventory) {
+      const skills = await cache.readSkills(skillIds);
+      catalog.resources.push(...skills.resources);
+      catalog.errors.push(...skills.errors);
+    }
+    const capabilities = new Map(chase.listAdapters().map(adapter => [adapter.targetId, adapter.capabilities]));
+    const accountById = new Map(records.map(account => [account.id, account]));
+    const identities: IdentitiesListResult["identities"] = [];
+
+    for (const resource of catalog.resources) {
+      if (resource.kind !== "identity" && resource.kind !== "harness") continue;
+      const defaultIdentity = resource.kind === "harness";
+      if (defaultIdentity && input.includeDefault === false) continue;
+      const ref: CoreIdentityRef = defaultIdentity ? { harness: resource.id } : { identity: resource.id };
+      const { harness, identity, gateway, options, issues, tools } = resolveIdentity(catalog.resources, ref);
+      const identityIssues: CoreIdentityIssue[] = [...issues];
+      const adapter = harness && capabilities.get(harness.targetId);
+      if (harness && adapter) {
+        const { targetId, id: harnessId } = harness;
+        const supportedProtocols = adapter.supportedModelProtocols ?? [];
+        if (gateway && !getGatewayIngressProtocols(gateway).some(protocol => supportedProtocols.includes(protocol))) {
+          identityIssues.push({ code: "GATEWAY_PROTOCOL_INCOMPATIBLE", severity: "error",
+            details: { targetId, ...(gateway.protocol ? { protocol: gateway.protocol } : {}), supportedProtocols } });
+        }
+      }
+      if (identity?.accountId && harness) {
+        const { accountId } = identity;
+        const account = accountById.get(accountId);
+        const code = adapter && adapter.identityLogin !== true ? DETAIL_CODES.IDENTITY_LOGIN_UNSUPPORTED
+          : !account ? DETAIL_CODES.ACCOUNT_NOT_FOUND
+          : account.targetId !== harness.targetId ? DETAIL_CODES.ACCOUNT_TARGET_MISMATCH : undefined;
+        if (code) identityIssues.push({ code, severity: "error",
+          details: { accountId, targetId: harness.targetId, harnessId: harness.id, accountTargetId: account?.targetId } });
+      }
+      if (identity?.accountPool && harness && adapter && adapter.identityLogin !== true) {
+        identityIssues.push({ code: DETAIL_CODES.IDENTITY_LOGIN_UNSUPPORTED, severity: "error",
+          details: { targetId: harness.targetId, harnessId: harness.id } });
+      }
+      const marker = defaultIdentity ? undefined : resource.document[MARKET_MARKER];
+      const fromMarket = Boolean(marker) || (!defaultIdentity && marketIdentities.has(resource.id));
+      const categories = resource.categories;
+      const tags = identity?.tags;
+      const userTags = resolveResourceUserTags(tagStore, resource.kind, resource.id);
+      identities.push({
+        ref, id: resource.id, default: defaultIdentity,
+        name: defaultIdentity ? `${resource.label ?? resource.name} · 本机原生` : resource.name,
+        ...(defaultIdentity && { isNativeDefault: true as const, nativeExtensions: resource.nativeExtensions !== false }),
+        harnessId: harness?.id ?? (defaultIdentity ? resource.id : resource.harness),
+        targetId: harness?.targetId, description: resource.description, avatar: identity?.avatar,
+        gateway: identity?.gateway, gatewayName: gateway?.name,
+        model: options.model, reasoningEffort: options.reasoningEffort, accountId: identity?.accountId,
+        ...(identity?.accountPool && { accountPool: true }),
+        ...(options.contextWindowTokens !== undefined && { contextWindowTokens: options.contextWindowTokens }),
+        ...(identity?.permissionMode && { permissionMode: identity.permissionMode }),
+        tools: identity?.tools.map(({ kind, id }) => ({ kind, id })), tags,
+        userTags, fromMarket, marketCategories: fromMarket ? categories ?? [] : [],
+        issues: identityIssues,
+        ...(input.includeDocument && { document: defaultIdentity ? { specVersion: "1", harness: resource.id } : resource.document }),
+        ...(input.includeSystemPrompt && { systemPrompt: options.systemPrompt }),
+        ...(input.includeResolvedTools && { resolvedTools: tools.map(({ tool: { kind, id, name, targetId, digest }, sources }) =>
+          ({ kind, id, name, targetId, digest, sources })) }),
+      });
+    }
+    const issues = includeInventory ? catalog.errors.filter(issue => issue.kind !== "skill" || skillIds.has(issue.file)) : catalog.errors;
+    const adapterCapabilities: Record<string, AdapterCapabilitySummary> = Object.fromEntries(
+      [...capabilities].map(([targetId, { supportedModelProtocols, identityLogin, openDesktop, openDesktopDirectory,
+        openTui, tuiResume, modelOverride, contextWindowOverride, dispatchOnly, reasoningEfforts, permissionModes }]) => [
+        targetId, {
+          supportedModelProtocols: supportedModelProtocols ?? [],
+          modelOverride,
+          ...(contextWindowOverride !== undefined && { contextWindowOverride }),
+          ...(dispatchOnly !== undefined && { dispatchOnly }),
+          ...(reasoningEfforts !== undefined && { reasoningEfforts }),
+          ...(permissionModes !== undefined && { permissionModes }),
+          ...(identityLogin !== undefined && { identityLogin }),
+          ...(openDesktop !== undefined && { openDesktop }),
+          ...(openDesktopDirectory !== undefined && { openDesktopDirectory }),
+          ...(openTui !== undefined && { openTui }),
+          ...(tuiResume !== undefined && { tuiResume }),
+        },
+      ]),
+    );
+    return { identities, issues, resources: catalog.resources, adapterCapabilities, records, tagStore, nativeLinks };
+  }
+
+  async function get(ref: CoreIdentityRef) {
+    const { identities, adapterCapabilities } = await read({ includeDocument: true });
+    const item = identities.find(item => item.ref.identity === ref.identity && item.ref.harness === ref.harness);
+    if (!item) throw notFound("Identity not found.");
+    return { ...withDocument(item), adapterCapabilities };
+  }
+
+  async function write(id: string, document: Document, createOnly: boolean, userTags?: string[], replace = false) {
+    if (createOnly) await assertIdentityIdAvailable(home, id);
+    const commit = () => writeResource(home, "identity", id, document, { createOnly, replace });
+    if (userTags === undefined) await commit();
+    else await tags.update("identity", id, userTags, commit);
+    changed({ kind: "identity", id });
+    return get({ identity: id });
+  }
+
+  async function save({ id, document: raw, create, userTags: rawTags, expectedDocument, preservePublicLabels, replaceDocument }: IdentitySaveInput) {
+    const marketAdopted = !create && (await readMarketIdentityIds(home)).has(id);
+    const document = identityDocument(id, raw, { preservePublicLabels: preservePublicLabels || marketAdopted });
+    const userTags = rawTags === undefined ? undefined : normalizeUserTags(rawTags);
+    if (create) {
+      delete document[MARKET_MARKER];
+      return write(id, document, true, userTags);
+    }
+    await requireIdentityFile(home, id);
+    const current = await readResource(home, "identity", id);
+    if (expectedDocument !== undefined && !isDeepStrictEqual(current.document, expectedDocument)) {
+      throw conflict("身份配置已更改，请重新预览。", { code: "MERGE_STATE_CHANGED" });
+    }
+    document[MARKET_MARKER] = current.document[MARKET_MARKER];
+    if (replaceDocument) return write(id, document, false, userTags, true);
+    if ((document[MARKET_MARKER] || marketAdopted) && (!Array.isArray(document.categories) || !document.categories.length) && current.categories?.length) {
+      document.categories = current.categories;
+    }
+    if (marketAdopted && !Object.hasOwn(raw, "tags") && Array.isArray(current.document.tags) && current.document.tags.length) {
+      const preserved = identityDocument(id, { specVersion: "1", harness: document.harness, tags: current.document.tags }, { preservePublicLabels: true }).tags;
+      if (preserved) document.tags = preserved;
+    }
+    const patch = { ...clearedFields, ...document };
+    if (!document[MARKET_MARKER] && !marketAdopted) {
+      for (const field of ["tags", "categories"] as const) {
+        if (!Object.hasOwn(raw, field)) delete patch[field];
+        else if (!preservePublicLabels) patch[field] = raw[field];
+      }
+    }
+    return write(id, patch, false, userTags);
+  }
+
+  async function withCombination(tools: Selection[], combinationId: string) {
+    await readResource(home, "combination", combinationId).catch(error => missingResource(error, "Combination"));
+    if (tools.some(tool => tool.kind === "combination" && tool.id === combinationId)) return tools;
+    return [...tools, { kind: "combination", id: combinationId } satisfies Selection];
+  }
+
+  async function attachCombination({ identity, combinationId }: IdentityAttachCombinationInput) {
+    await requireIdentityFile(home, identity);
+    const { document } = await readResource(home, "identity", identity);
+    const tools = (document.tools ?? []) as Selection[];
+    const updated = await withCombination(tools, combinationId);
+    return updated === tools ? get({ identity }) : write(identity, { tools: updated }, false);
+  }
+
+  async function copy({ newId, name, combinationId, ...ref }: IdentityCopyInput) {
+    const source = await get(ref);
+    const document = identityDocument(newId, { ...source.document, ...(name !== undefined && { name }) });
+    delete document[MARKET_MARKER];
+    if (combinationId !== undefined)
+      document.tools = await withCombination((document.tools ?? []) as Selection[], combinationId);
+    let userTags: string[];
+    try { userTags = normalizeUserTags(source.userTags); }
+    catch { throw failedPrecondition("源身份的标签超过保存上限，请先整理后再复制。", { code: "IDENTITY_TAGS_LIMIT" }); }
+    return write(newId, document, true, userTags);
+  }
+
+  async function remove({ identity, removeBrowsers }: IdentityRemoveInput) {
+    const file = await requireIdentityFile(home, identity);
+    const browserRoot = join(home, "browsers");
+    if (removeBrowsers) {
+      const directory = await lstat(browserRoot).catch((error: NodeJS.ErrnoException) => {
+        if (error.code !== "ENOENT") throw error;
+      });
+      if (directory && !directory.isDirectory()) throw invalidArgument("Expected a regular browser profiles directory.");
+    }
+    await unlink(file);
+    changed({ kind: "identity", id: identity });
+    await tags.update("identity", identity).catch(() => undefined);
+    if (removeBrowsers) await rm(join(browserRoot, identity), { recursive: true, force: true });
+    return { removed: true as const };
+  }
+
+  async function setUserTags({ userTags: raw, ...ref }: IdentityUserTagsInput): Promise<IdentityUserTagsResult> {
+    const [kind, id] = ref.identity === undefined ? ["harness", ref.harness] as const : ["identity", ref.identity] as const;
+    await readResource(home, kind, id).catch(error => missingResource(error, "Identity"));
+    const userTags = normalizeUserTags(raw);
+    await tags.update(kind, id, userTags);
+    return { ref, userTags };
+  }
+
+  return {
+    "identities.derive": params => writes.run(async () => {
+      const { source, id, name, model, route, contextWindowTokens, reasoningEffort: requestedEffort } =
+        parseWithSchema(deriveInput, params, "identities.derive");
+      const ref = source.kind === "identity" ? { identity: source.identityId } : { harness: source.harnessId };
+      const { resources, records, adapterCapabilities } = await read({});
+      const { identity, harness } = resolveIdentity(resources, ref, {}, true);
+      if (!harness || (source.kind === "identity" && !identity)) throw notFound("Identity source or engine was not found.");
+      const previous = resolveSessionRoute(identity), selected = route ?? previous;
+      const gateway = selected.mode === "gateway" ? resources.find((row): row is Gateway => row.kind === "gateway" && row.id === selected.gatewayId) : undefined;
+      if (selected.mode === "gateway" && !gateway) throw notFound("Gateway not found.");
+      const caps = adapterCapabilities[harness.targetId];
+      const supported = caps?.supportedModelProtocols ?? [];
+      const compatible = gateway ? getGatewayIngressProtocols(gateway).filter(protocol => supported.includes(protocol)) : [];
+      const gatewayProtocol = gateway
+        ? ((isProviderGateway(gateway) ? getProviderNativeProtocols(gateway).find(p => compatible.includes(p)) : undefined) ?? compatible[0])
+        : undefined;
+      if (gateway && !gatewayProtocol)
+        throw failedPrecondition("Gateway protocol is incompatible with the engine.", { code: "GATEWAY_PROTOCOL_INCOMPATIBLE" });
+      if (selected.mode === "account") {
+        const account = records.find(({ id }) => id === selected.accountId);
+        if (!account) throw notFound("Account not found.", { code: DETAIL_CODES.ACCOUNT_NOT_FOUND, accountId: selected.accountId });
+        if (account.targetId !== harness.targetId) throw failedPrecondition("Account does not match the engine.", { code: DETAIL_CODES.ACCOUNT_TARGET_MISMATCH });
+        if (!caps?.identityLogin) throw failedPrecondition("Engine does not support managed accounts.", { code: DETAIL_CODES.IDENTITY_LOGIN_UNSUPPORTED });
+      }
+      if (selected.mode === "account-pool" && caps?.identityLogin !== true)
+        throw failedPrecondition("Engine does not support managed accounts.", { code: DETAIL_CODES.IDENTITY_LOGIN_UNSUPPORTED });
+      const { description, avatar, systemPrompt, tools } = identity ?? {};
+      let reasoningEffort = requestedEffort ?? identity?.reasoningEffort;
+      if (requestedEffort !== undefined && caps?.reasoningEfforts?.length && !caps.reasoningEfforts.includes(requestedEffort))
+        reasoningEffort = undefined;
+      const defaultModel = gateway && isProviderGateway(gateway)
+        ? (resolveProviderModelEndpoint(gateway, undefined, gatewayProtocol).endpoint.defaultModel ?? gateway.defaultModel)
+        : gateway?.defaultModel;
+      const document = identityDocument(id, { specVersion: "1", name, harness: harness.id, description, avatar, systemPrompt, reasoningEffort, tools,
+        contextWindowTokens,
+        model: model ?? (JSON.stringify(selected) === JSON.stringify(previous) ? identity?.model ?? defaultModel : defaultModel),
+        ...(selected.mode === "gateway" && { gateway: selected.gatewayId }),
+        ...(selected.mode === "account" && { accountId: selected.accountId }),
+        ...(selected.mode === "account-pool" && { accountPool: true }) });
+      try { return displayIdentity(await write(id, document, true)); }
+      catch (error) {
+        if (isVortexError(error) && error.code === "ALREADY_EXISTS") throw alreadyExists("Identity ID is already in use.", { code: "ID_EXISTS" });
+        throw error;
+      }
+    }),
+    "identities.deriveCatalog": async params => {
+      parseWithSchema(z.strictObject({}), params ?? {}, "identities.deriveCatalog");
+      const { identities, resources, records, adapterCapabilities } = await read({});
+      const harnesses = resources.flatMap(row => row.kind === "harness" ? [{ id: row.id, name: row.label ?? row.name, targetId: row.targetId }] : []);
+      const allGateways = resources.filter((row): row is Gateway => row.kind === "gateway");
+      const gatewayById = new Map(allGateways.map(row => [row.id, row]));
+      const gateways = allGateways.map(row => {
+        const entryKind = row.entryKind ?? "provider";
+        const base = {
+          id: row.id, name: row.name, entryKind,
+          ...(row.protocol !== undefined && { protocol: row.protocol }),
+          ...(row.defaultModel !== undefined && { defaultModel: row.defaultModel }),
+          protocols: getGatewayIngressProtocols(row),
+          nativeProtocols: resolveGatewayNativeProtocols(row, gatewayById),
+        };
+        if (isGatewayGroup(row)) {
+          const allRoutes = row.virtualModels?.length ? row.virtualModels.flatMap(vm => vm.routes) : row.routes;
+          const routeCount = allRoutes.filter(r => r.enabled !== false).length;
+          const virtualModelCount = row.virtualModels?.length
+            ? row.virtualModels.filter(vm => vm.exposed !== false).length : undefined;
+          return {
+            ...base,
+            routeCount,
+            ...(virtualModelCount !== undefined && { virtualModelCount }),
+            models: collectGroupModels(row, allGateways),
+          };
+        }
+        if (!isProviderGateway(row)) {
+          return {
+            ...base,
+            models: row.models?.map(({ id, contextLength, maxOutputTokens }) => ({
+              id,
+              ...(contextLength !== undefined && { contextLength }),
+              ...(maxOutputTokens !== undefined && { maxOutputTokens }),
+              protocols: [row.protocol],
+            })),
+          };
+        }
+        return {
+          ...base,
+          defaultModelsByProtocol: Object.fromEntries(resolveProviderProtocolEndpoints(row)
+            .filter(({ defaultModel }) => defaultModel !== undefined).map(({ protocol, defaultModel }) => [protocol, defaultModel])),
+          models: collectProviderModels(row).map(({ id, protocol, protocols, contextLength, maxOutputTokens }) => ({
+            id, protocol, protocols,
+            ...(contextLength !== undefined && { contextLength }),
+            ...(maxOutputTokens !== undefined && { maxOutputTokens }),
+          })),
+        };
+      });
+      return { harnesses, gateways,
+        accounts: records.flatMap(account => harnesses.filter(harness => harness.targetId === account.targetId)
+          .map(harness => ({ id: account.id, label: account.label, harnessId: harness.id }))),
+        sources: identities.filter(item => !item.default).map(displayIdentity),
+        adapterCapabilities,
+        adapterProtocols: Object.fromEntries(Object.entries(adapterCapabilities).map(([id, caps]) => [id, caps.supportedModelProtocols])) };
+    },
+    "identities.list": async (params): Promise<IdentitiesListResult> => {
+      const { identities, issues } = await read(parseWithSchema(listInput, params ?? {}, "identities.list"));
+      return { identities, issues };
+    },
+    "identities.catalog": async (params): Promise<IdentitiesCatalogResult> => {
+      parseWithSchema(catalogInput, params ?? {}, "identities.catalog");
+      const { identities, issues, resources, adapterCapabilities, tagStore, nativeLinks } = await read({ includeDocument: true }, true);
+      const tools: IdentityCatalogTool[] = resources
+        .filter((resource): resource is Skill | Mcp | Combination =>
+          resource.kind === "skill" || resource.kind === "mcp" || resource.kind === "combination")
+        .map((resource) => {
+          const userTags = resolveResourceUserTags(tagStore, resource.kind, resource.id);
+          const harnessSource =
+            resource.kind === "skill"
+              ? nativeLinks.skills[resource.id]
+              : resource.kind === "mcp"
+                ? readMcpHarnessSource(resource.document) ?? nativeLinks.mcps[resource.id]
+                : undefined;
+          return {
+            ...resource,
+            userTags,
+            ...(harnessSource ? { harnessSource } : {}),
+            ...(resource.kind === "combination" ? { itemCount: resource.items.length } : {}),
+          };
+        });
+      const allGateways = resources.filter((resource): resource is Gateway => resource.kind === "gateway");
+      const gatewayById = new Map(allGateways.map(row => [row.id, row]));
+      const catalogGateways: IdentityCatalogGateway[] = allGateways.map(row => ({
+        ...row,
+        protocols: getGatewayIngressProtocols(row),
+        nativeProtocols: resolveGatewayNativeProtocols(row, gatewayById),
+        ...(isGatewayGroup(row) ? { aggregatedModels: collectGroupModels(row, allGateways) } : {}),
+      }));
+      return {
+        identities: identities.map(withDocument),
+        harnesses: resources.filter((resource): resource is Harness => resource.kind === "harness"),
+        tools,
+        gateways: catalogGateways,
+        adapterProtocols: Object.fromEntries(Object.entries(adapterCapabilities).map(([id, caps]) => [id, caps.supportedModelProtocols])),
+        adapterCapabilities,
+        issues,
+      };
+    },
+    "identities.get": params => get(parseWithSchema(getInput, params, "identities.get")),
+    "identities.save": params => writes.run(() => save(parseWithSchema(saveInput, params, "identities.save"))),
+    "identities.copy": params => writes.run(() => copy(parseWithSchema(copyInput, params, "identities.copy"))),
+    "identities.attachCombination": params => writes.run(() => attachCombination(parseWithSchema(attachInput, params, "identities.attachCombination"))),
+    "identities.remove": params => writes.run(() => remove(parseWithSchema(removeInput, params, "identities.remove"))),
+    "identities.userTags.set": params => writes.run(() => setUserTags(parseWithSchema(userTagsInput, params, "identities.userTags.set"))),
+  } satisfies Record<"identities.list" | (typeof IDENTITY_CORE_METHODS)[number], RpcHandler>;
+}

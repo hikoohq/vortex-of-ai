@@ -1,0 +1,27 @@
+node_modules/
+dist/
+*.tsbuildinfo
+.DS_Store
+out/
+.tmp/
+/packages/ai-sky-shell/desktop/ui/tools.js
+/packages/ai-sky-shell/desktop/ui/harness.js
+/packages/ai-sky-shell/desktop/ui/styles.css
+/packages/ai-sky-shell/desktop/ui/feedback-orb.js
+/packages/ai-sky-shell/desktop/ui/feedback-orb.css
+/packages/ai-sky-shell/desktop/ui/notification-center.js
+/packages/ai-sky-shell/desktop/ui/notification-center.css
+/packages/ai-sky-shell/desktop/ui/terminal-drawer.js
+/packages/ai-sky-shell/desktop/ui/terminal-drawer.css
+/packages/ai-sky-shell/desktop/ui/assets/
+/packages/ai-weaver-ui/gallery/build/
+
+# Release signing keys & local env files (never commit secrets)
+*.p12
+*.p8
+*.pem
+*.key
+*.cer
+*.certSigningRequest
+release.env
+.hikoo-release-keys/

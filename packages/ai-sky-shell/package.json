@@ -1,0 +1,54 @@
+{
+  "name": "@hikoo-core/ai-sky-shell",
+  "version": "0.1.0",
+  "description": "AI的穹顶 · Sky of AI — Unified cross-platform Electron desktop shell supporting main and standalone plugin modes.",
+  "license": "AGPL-3.0-only",
+  "type": "module",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./preload": "./dist/preload.cjs"
+  },
+  "files": [
+    "dist",
+    "desktop"
+  ],
+  "scripts": {
+    "desktop:dev": "electron ./desktop",
+    "build": "tsc -p tsconfig.json && node scripts/build-ui.mjs",
+    "typecheck": "tsc -b tsconfig.json && tsc -p tsconfig.ui.json --noEmit",
+    "test": "node --test dist/*.test.js",
+    "clean": "node -e \"for (const path of ['dist', 'tsconfig.tsbuildinfo']) require('node:fs').rmSync(path, { recursive: true, force: true })\"",
+    "pack:desktop": "pnpm run build && node scripts/pack-desktop.mjs",
+    "pack:installer": "node scripts/pack-installer.mjs"
+  },
+  "dependencies": {
+    "@hikoo-core/ai-law-contracts": "workspace:*",
+    "@hikoo-core/ai-scroll-spec": "workspace:*",
+    "@hikoo-core/ai-throne-runtime": "workspace:*",
+    "@hikoo-core/ai-tide-core": "workspace:*",
+    "@hikoo-core/ai-weaver-ui": "workspace:*"
+  },
+  "peerDependencies": {
+    "electron": "^45.5.0"
+  },
+  "peerDependenciesMeta": {
+    "electron": {
+      "optional": true
+    }
+  },
+  "devDependencies": {
+    "@electron/packager": "^19.1.1",
+    "@types/react": "^19.3.3",
+    "@types/react-dom": "^19.3.0",
+    "@xterm/addon-fit": "0.11.0",
+    "@xterm/addon-web-links": "0.12.0",
+    "@xterm/xterm": "6.0.0",
+    "electron": "45.5.0",
+    "esbuild": "0.28.2",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1"
+  }
+}

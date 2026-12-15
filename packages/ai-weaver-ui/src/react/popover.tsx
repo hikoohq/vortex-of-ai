@@ -1,0 +1,392 @@
+import {
+  useCallback,
+  useEffect,
+  useId,
+  useLayoutEffect,
+  useRef,
+  useState,
+  type ReactNode,
+} from "react";
+import { createPortal } from "react-dom";
+import { isBrowser } from "../html.js";
+import { dialogStack, ESCAPE_PRIORITY_POPOVER } from "./dialog-stack.js";
+import { useSurfaceScopeActive } from "./surface-scope.js";
+
+export interface AnchoredPopoverOptions {
+  align?: "start" | "end";
+  /** Gap between anchor and popover in px. */
+  offset?: number;
+  /** Match the anchor width as a minimum. Default true. */
+  matchWidth?: boolean;
+  /** Optional minimum popover width in px (clamped to available viewport width). */
+  minWidth?: number;
+}
+
+/**
+ * Renders an anchored popover into `document.body` so it escapes drawers, modals,
+ * transformed layers, and scrolling containers with zero clipping.
+ */
+export function PopoverPortal({ children }: { children: ReactNode }) {
+  const scopeActive = useSurfaceScopeActive();
+  if (!scopeActive) return null;
+  if (!isBrowser() || typeof document === "undefined" || !document.body) {
+    return <>{children}</>;
+  }
+  return createPortal(children, document.body);
+}
+
+/**
+ * Positions a `position: fixed` popover under its anchor so it escapes
+ * scrolling list panes and drawers, flips above when there is more room above,
+ * clamps max-height to available viewport space, and stays within the viewport.
+ *
+ * `onClose(restoreFocus)` fires on Escape (true) and outside pointer (false).
+ */
+export function useAnchoredPopover<A extends HTMLElement, P extends HTMLElement>(
+  open: boolean,
+  onClose: (restoreFocus: boolean) => void,
+  { align = "start", offset = 6, matchWidth = true, minWidth }: AnchoredPopoverOptions = {},
+) {
+  const scopeActive = useSurfaceScopeActive();
+  const effectiveOpen = open && scopeActive;
+  const anchorRef = useRef<A | null>(null);
+  const popoverRef = useRef<P | null>(null);
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
+  const prevScopeActiveRef = useRef(scopeActive);
+
+  useEffect(() => {
+    const wasActive = prevScopeActiveRef.current;
+    prevScopeActiveRef.current = scopeActive;
+    if (wasActive && !scopeActive && open) {
+      onCloseRef.current(false);
+    }
+  }, [scopeActive, open]);
+
+  const place = useCallback(() => {
+    const anchor = anchorRef.current;
+    const pop = popoverRef.current;
+    if (!anchor || !pop) return;
+    const rect = anchor.getBoundingClientRect();
+    const viewW = document.documentElement.clientWidth;
+    const viewH = window.innerHeight;
+    const pad = 8;
+    const maxW = Math.max(160, viewW - pad * 2);
+
+    pop.style.maxWidth = `${maxW}px`;
+    const floorW = Math.max(matchWidth ? Math.round(rect.width) : 0, minWidth ?? 0);
+    if (floorW > 0) pop.style.minWidth = `${Math.min(floorW, maxW)}px`;
+    pop.style.maxHeight = "";
+
+    const inBody = pop.parentElement === document.body;
+    let originLeft = 0;
+    let originTop = 0;
+    let naturalH = pop.offsetHeight;
+    if (!inBody) {
+      pop.style.left = "0px";
+      pop.style.top = "0px";
+      const origin = pop.getBoundingClientRect();
+      originLeft = origin.left;
+      originTop = origin.top;
+      naturalH = origin.height;
+    }
+
+    const spaceBelow = viewH - rect.bottom - offset - pad;
+    const spaceAbove = rect.top - offset - pad;
+    const openAbove = naturalH > spaceBelow && spaceAbove > spaceBelow;
+    const availableHeight = openAbove ? spaceAbove : spaceBelow;
+    const cappedMaxH = Math.max(120, Math.floor(Math.min(availableHeight, viewH * 0.68)));
+    pop.style.maxHeight = `${cappedMaxH}px`;
+
+    const width = inBody ? pop.offsetWidth : pop.getBoundingClientRect().width;
+    const height = inBody ? pop.offsetHeight : pop.getBoundingClientRect().height;
+    let left = align === "end" ? rect.right - width : rect.left;
+    left = Math.min(Math.max(pad, left), Math.max(pad, viewW - width - pad));
+    let top = openAbove ? rect.top - height - offset : rect.bottom + offset;
+    top = Math.min(Math.max(pad, top), Math.max(pad, viewH - height - pad));
+
+    pop.style.left = `${Math.round(left - originLeft)}px`;
+    pop.style.top = `${Math.round(top - originTop)}px`;
+    pop.style.transformOrigin = `${align === "end" ? "right" : "left"} ${openAbove ? "bottom" : "top"}`;
+    pop.dataset.placement = openAbove ? "top" : "bottom";
+    pop.dataset.placed = "true";
+  }, [align, offset, matchWidth, minWidth]);
+
+  useLayoutEffect(() => {
+    if (effectiveOpen) place();
+  }, [effectiveOpen, place]);
+
+  useEffect(() => {
+    if (!effectiveOpen) return;
+    let ro: ResizeObserver | null = null;
+    let popRaf = 0;
+    let lastPopW: number | null = null;
+    let lastPopH: number | null = null;
+    const pop = popoverRef.current;
+    if (typeof ResizeObserver !== "undefined" && pop) {
+      ro = new ResizeObserver((entries) => {
+        for (const entry of entries) {
+          if (entry.target !== pop) continue;
+          const w = Math.round(entry.borderBoxSize?.[0]?.inlineSize ?? entry.contentRect.width);
+          const h = Math.round(entry.borderBoxSize?.[0]?.blockSize ?? entry.contentRect.height);
+          if (lastPopW === null || lastPopH === null) {
+            lastPopW = w;
+            lastPopH = h;
+          } else if (Math.abs(w - lastPopW) >= 1 || Math.abs(h - lastPopH) >= 1) {
+            lastPopW = w;
+            lastPopH = h;
+            if (!popRaf) {
+              popRaf = window.requestAnimationFrame(() => {
+                popRaf = 0;
+                place();
+              });
+            }
+          }
+        }
+      });
+      ro.observe(pop);
+    }
+    const inside = (target: EventTarget | null) =>
+      target instanceof Node &&
+      Boolean(anchorRef.current?.contains(target) || popoverRef.current?.contains(target));
+    const onPointer = (event: PointerEvent) => {
+      if (!inside(event.target)) onCloseRef.current(false);
+    };
+    const unregOverlay = dialogStack.registerOverlay();
+    const unregEsc = dialogStack.registerEscapeInterceptor(
+      () => anchorRef.current ?? popoverRef.current,
+      () => {
+        onCloseRef.current(true);
+        return true;
+      },
+      ESCAPE_PRIORITY_POPOVER,
+    );
+    const closeIfObscured = () => {
+      const topLayer = dialogStack.topLayer();
+      if (!topLayer) return;
+      const ownerLayer = anchorRef.current?.closest?.("[data-dialog-stack-layer='true']") ?? null;
+      if (ownerLayer !== topLayer) {
+        onCloseRef.current(false);
+      }
+    };
+    closeIfObscured();
+    const unsubStack = dialogStack.subscribe(closeIfObscured);
+    const onScroll = (event: Event) => {
+      if (!(event.target instanceof Node && popoverRef.current?.contains(event.target))) place();
+    };
+    document.addEventListener("pointerdown", onPointer, true);
+    document.addEventListener("scroll", onScroll, true);
+    window.addEventListener("resize", place);
+    return () => {
+      if (popRaf) window.cancelAnimationFrame(popRaf);
+      ro?.disconnect();
+      unregOverlay();
+      unregEsc();
+      unsubStack();
+      document.removeEventListener("pointerdown", onPointer, true);
+      document.removeEventListener("scroll", onScroll, true);
+      window.removeEventListener("resize", place);
+    };
+  }, [effectiveOpen, place]);
+
+  return { anchorRef, popoverRef, place };
+}
+
+export interface PaperTooltipProps {
+  /** Tooltip label. Blank disables the tooltip without remounting children. */
+  label: string;
+  /** Preferred side relative to the anchor; flips automatically if tighter. Default "top". */
+  placement?: "top" | "bottom";
+  /** Hover enter delay in ms (fine pointer only). Default 80. */
+  delayMs?: number;
+  className?: string;
+  children: ReactNode;
+}
+
+function matchesFocusVisible(el: HTMLElement): boolean {
+  try {
+    return el.matches(":focus-visible");
+  } catch {
+    return false;
+  }
+}
+
+function findTooltipTarget(anchor: HTMLElement): HTMLElement {
+  const active = document.activeElement;
+  if (active instanceof HTMLElement && anchor.contains(active)) return active;
+  const focusable = anchor.querySelector<HTMLElement>(
+    'button, a[href], input, select, textarea, [tabindex]:not([tabindex="-1"])',
+  );
+  return focusable ?? anchor;
+}
+
+/**
+ * Portal-based paper-and-ink tooltip escaping overflow/scroll clipping.
+ * Opens on fine-pointer hover (80ms enter / 0ms leave) and keyboard `:focus-visible`,
+ * works cleanly around disabled/busy controls without `cloneElement`, and dismisses
+ * immediately on Escape, scroll, or pointerdown.
+ */
+export function PaperTooltip({
+  label,
+  placement = "top",
+  delayMs = 80,
+  className = "",
+  children,
+}: PaperTooltipProps) {
+  const scopeActive = useSurfaceScopeActive();
+  const trimmed = label.trim();
+  const tooltipId = useId();
+  const [open, setOpen] = useState(false);
+  const [pending, setPending] = useState(false);
+  const anchorRef = useRef<HTMLSpanElement | null>(null);
+  const tipRef = useRef<HTMLDivElement | null>(null);
+  const timerRef = useRef<number | null>(null);
+
+  const clearTimer = useCallback(() => {
+    if (timerRef.current !== null) {
+      window.clearTimeout(timerRef.current);
+      timerRef.current = null;
+    }
+  }, []);
+
+  const closeNow = useCallback(() => {
+    clearTimer();
+    setPending(false);
+    setOpen(false);
+  }, [clearTimer]);
+
+  const scheduleOpen = useCallback(() => {
+    if (!trimmed || !scopeActive) return;
+    clearTimer();
+    if (delayMs <= 0) {
+      setPending(false);
+      setOpen(true);
+      return;
+    }
+    setPending(true);
+    timerRef.current = window.setTimeout(() => {
+      timerRef.current = null;
+      setPending(false);
+      setOpen(true);
+    }, delayMs);
+  }, [trimmed, scopeActive, delayMs, clearTimer]);
+
+  useEffect(() => {
+    if (!trimmed || !scopeActive) closeNow();
+  }, [trimmed, scopeActive, closeNow]);
+
+  useEffect(() => clearTimer, [clearTimer]);
+
+  const place = useCallback(() => {
+    const anchor = anchorRef.current;
+    const tip = tipRef.current;
+    if (!anchor || !tip) return;
+    const rect = anchor.getBoundingClientRect();
+    const viewW = document.documentElement.clientWidth;
+    const viewH = window.innerHeight;
+    const pad = 8;
+    const offset = 7;
+
+    tip.style.left = "0px";
+    tip.style.top = "0px";
+
+    const origin = tip.getBoundingClientRect();
+    const width = origin.width;
+    const height = origin.height;
+    const spaceAbove = rect.top - offset - pad;
+    const spaceBelow = viewH - rect.bottom - offset - pad;
+    const resolved: "top" | "bottom" =
+      placement === "bottom"
+        ? height > spaceBelow && spaceAbove > spaceBelow
+          ? "top"
+          : "bottom"
+        : height > spaceAbove && spaceBelow > spaceAbove
+          ? "bottom"
+          : "top";
+
+    const rawLeft = rect.left + rect.width / 2 - width / 2;
+    const left = Math.min(Math.max(pad, rawLeft), Math.max(pad, viewW - width - pad));
+    const rawTop = resolved === "top" ? rect.top - height - offset : rect.bottom + offset;
+    const top = Math.min(Math.max(pad, rawTop), Math.max(pad, viewH - height - pad));
+
+    tip.style.left = `${Math.round(left - origin.left)}px`;
+    tip.style.top = `${Math.round(top - origin.top)}px`;
+    tip.dataset.placement = resolved;
+    tip.dataset.placed = "true";
+  }, [placement]);
+
+  useLayoutEffect(() => {
+    if (open && trimmed) place();
+  }, [open, trimmed, label, place]);
+
+  useEffect(() => {
+    const anchor = anchorRef.current;
+    if (!open || !trimmed || !anchor) return;
+    const target = findTooltipTarget(anchor);
+    const prev = target.getAttribute("aria-describedby") ?? "";
+    const tokens = prev.split(/\s+/).filter(Boolean);
+    if (!tokens.includes(tooltipId)) {
+      target.setAttribute("aria-describedby", [...tokens, tooltipId].join(" "));
+    }
+    return () => {
+      const cur = target.getAttribute("aria-describedby") ?? "";
+      const next = cur
+        .split(/\s+/)
+        .filter((token) => token && token !== tooltipId);
+      if (next.length) target.setAttribute("aria-describedby", next.join(" "));
+      else target.removeAttribute("aria-describedby");
+    };
+  }, [open, trimmed, tooltipId]);
+
+  useLayoutEffect(() => {
+    if ((!open && !pending) || !trimmed) return;
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key !== "Escape") return;
+      if (open) event.preventDefault();
+      closeNow();
+    };
+    const onScroll = () => closeNow();
+    const onPointerDown = () => closeNow();
+    document.addEventListener("keydown", onKey, true);
+    document.addEventListener("scroll", onScroll, true);
+    document.addEventListener("pointerdown", onPointerDown, true);
+    if (open) window.addEventListener("resize", place);
+    return () => {
+      document.removeEventListener("keydown", onKey, true);
+      document.removeEventListener("scroll", onScroll, true);
+      document.removeEventListener("pointerdown", onPointerDown, true);
+      if (open) window.removeEventListener("resize", place);
+    };
+  }, [open, pending, trimmed, closeNow, place]);
+
+  return (
+    <span
+      ref={anchorRef}
+      className={className ? `sp-tooltip-anchor ${className}` : "sp-tooltip-anchor"}
+      onPointerEnter={(event) => {
+        if (event.pointerType === "touch") return;
+        scheduleOpen();
+      }}
+      onPointerLeave={closeNow}
+      onPointerDown={closeNow}
+      onFocus={(event) => {
+        if (!trimmed || !scopeActive) return;
+        if (event.target instanceof HTMLElement && matchesFocusVisible(event.target)) {
+          clearTimer();
+          setPending(false);
+          setOpen(true);
+        }
+      }}
+      onBlur={closeNow}
+    >
+      {children}
+      {open && trimmed && scopeActive && (
+        <PopoverPortal>
+          <div ref={tipRef} id={tooltipId} role="tooltip" className="sp-tooltip">
+            {trimmed}
+          </div>
+        </PopoverPortal>
+      )}
+    </span>
+  );
+}

@@ -1,0 +1,461 @@
+import * as assert from "node:assert/strict";
+import { test } from "node:test";
+import {
+  VortexError, alreadyExists, failedPrecondition, invalidArgument, notFound, type ShellHostBridge, type UiPreferences,
+} from "@hikoo-core/ai-law-contracts";
+import { createShellUiBridge, formatHikooHomeDisplay, resolveViewportTier } from "./bridge.js";
+import {
+  expandDirectoryTilde,
+  normalizePastedDirectoryPath,
+  validateDirectoryPathFormat,
+} from "./inputs.js";
+import { applyUiPreferences } from "../theme.js";
+import { i18n } from "../i18n.js";
+import { formatVortexError, formatVortexErrorDetail } from "./errors.js";
+import { formatHarnessUnavailableError, resolveHarnessEntryHint } from "./harness-detail.js";
+import { applyTurnEventToLiveTurn, transcriptFoldKey } from "./SessionTranscriptView.js";
+
+const prefs: UiPreferences = {
+  locale: "zh-CN",
+  theme: "day",
+  density: "compact",
+  motion: "system",
+};
+
+test("createShellUiBridge degrades cleanly when absent and strips Electron views", async () => {
+  assert.equal(createShellUiBridge(null), null);
+  assert.equal(createShellUiBridge(undefined), null);
+
+  const raw: ShellHostBridge = {
+    platform: "darwin",
+    invoke: async <T,>(method: string) => ({ method }) as T,
+    onEvent: () => () => undefined,
+    getPreferences: async () => prefs,
+    setPreferences: async (patch) => ({ ...prefs, ...patch }),
+    onPreferencesChange: () => () => undefined,
+    chooseDirectory: async () => "/tmp/project",
+    chooseDirectoryTarget: async () => ({
+      path: "/tmp/project",
+      dev: "1",
+      ino: "2",
+      parentDev: "1",
+      parentIno: "1",
+    }),
+    chooseFile: async () => ["/tmp/a.txt"],
+    openExternal: async () => undefined,
+    views: {
+      mount: async () => ({ id: "v", url: "http://localhost" }),
+      setBounds: async () => undefined,
+      show: async () => undefined,
+      hide: async () => undefined,
+      dispose: async () => undefined,
+      capture: async () => null,
+    },
+  };
+
+  const bridge = createShellUiBridge(raw)!;
+  assert.equal(bridge.nodeId, "local");
+  assert.equal(bridge.platform, "darwin");
+  assert.equal("views" in bridge, false);
+  assert.deepEqual(await bridge.invoke("ping"), { method: "ping" });
+  assert.equal(await bridge.chooseDirectory?.(), "/tmp/project");
+  assert.deepEqual(await bridge.chooseDirectoryTarget?.(), {
+    path: "/tmp/project",
+    dev: "1",
+    ino: "2",
+    parentDev: "1",
+    parentIno: "1",
+  });
+
+  // Bridge without optional host directory dialog omits chooseDirectory & chooseDirectoryTarget cleanly.
+  const remoteRaw = {
+    ...raw,
+    chooseDirectory: undefined,
+    chooseDirectoryTarget: undefined,
+  } as unknown as ShellHostBridge;
+  const remoteBridge = createShellUiBridge(remoteRaw)!;
+  assert.equal(remoteBridge.chooseDirectory, undefined);
+  assert.equal(remoteBridge.chooseDirectoryTarget, undefined);
+});
+
+test("resolveViewportTier maps mobile/tablet/desktop breakpoints", () => {
+  assert.equal(resolveViewportTier(375), "mobile");
+  assert.equal(resolveViewportTier(639), "mobile");
+  assert.equal(resolveViewportTier(640), "tablet");
+  assert.equal(resolveViewportTier(1023), "tablet");
+  assert.equal(resolveViewportTier(1024), "desktop");
+});
+
+test("formatVortexError maps standard VortexError codes, Zod issues, and domain overrides", () => {
+  const exists = formatVortexError(alreadyExists("Skill already exists: demo"));
+  assert.match(exists, /同名项目已存在/);
+  assert.doesNotMatch(exists, /Skill already exists: demo/);
+
+  const internalFetch = formatVortexError(new VortexError("INTERNAL", "fetch failed"));
+  assert.match(internalFetch, /这次操作没能完成/);
+  assert.doesNotMatch(internalFetch, /fetch failed|复制错误详情/i);
+
+  const sysRefused = formatVortexError(new VortexError("INTERNAL", "Internal error.", { sysCode: "ECONNREFUSED" }));
+  assert.match(sysRefused, /连接失败，本机对应的服务没有响应/);
+  assert.doesNotMatch(sysRefused, /ECONNREFUSED|Internal error/i);
+
+  // Item 2: narrow compatibility mappings for unmodified as-ai@6f3e3db (distinct inputs & copy)
+  const rawMismatch = formatVortexError("VortexError: Workspace registration does not match.");
+  assert.match(rawMismatch, /登记记录不一致/);
+  assert.doesNotMatch(rawMismatch, /VortexError|Workspace registration/);
+  const groupExists = formatVortexError(alreadyExists("Workspace already has a project group."));
+  assert.match(groupExists, /已绑定其他项目组.*更换工作区/);
+  assert.notEqual(groupExists, exists);
+
+  // Item 3: Chinese primary messages only allow explicit whitelisted sources, never CJK-in-path English errors or native TypeError
+  const missingCjkRoot = formatVortexError(notFound("Workspace rootPath does not exist: /Users/alice/研发项目"));
+  assert.equal(missingCjkRoot, "未找到对应记录");
+  assert.doesNotMatch(missingCjkRoot, /Workspace|rootPath|\/Users\/|研发项目/);
+  const missingCjkDetail = formatVortexErrorDetail(notFound("Workspace rootPath does not exist: /Users/alice/研发项目"));
+  assert.match(missingCjkDetail, /NOT_FOUND · Workspace rootPath does not exist: \[LOCAL_PATH\]/);
+
+  const whitelistedZh = formatVortexError(failedPrecondition("请先启用成员并恢复项目组。", { userFacing: true }));
+  assert.equal(whitelistedZh, "请先启用成员并恢复项目组。");
+  const unwhitelistedZh = formatVortexError(failedPrecondition("发送失败（ECONNREFUSED 127.0.0.1:4312）"));
+  assert.doesNotMatch(unwhitelistedZh, /ECONNREFUSED/);
+
+  const nativeTypeError = formatVortexError(new TypeError("Cannot read properties of undefined (reading 'foo')"));
+  assert.match(nativeTypeError, /这次操作没能完成/);
+  assert.doesNotMatch(nativeTypeError, /Cannot read properties|TypeError/);
+
+  assert.match(
+    formatVortexError(failedPrecondition("Not authorized", { code: "MACOS_PERMISSION_DENIED" })),
+    /系统设置 → 隐私与安全性.*辅助功能/,
+  );
+  assert.match(
+    formatVortexError(failedPrecondition("Unsupported", { code: "CLI_UNSUPPORTED", engineName: "Codex" })),
+    /Codex 启动失败.*命途/,
+  );
+  assert.match(
+    formatVortexError(failedPrecondition("Unverified", { code: "DELIVERY_UNVERIFIED", memberName: "Sol1" })),
+    /消息可能已发给 Sol1.*确认没收到再重发/,
+  );
+  assert.match(
+    formatVortexError(failedPrecondition("Incompatible Throne protocol.", { code: "PROTOCOL_INCOMPATIBLE" })),
+    /旧版 Hikoo 后台服务.*退出 Hikoo 与后台服务/,
+  );
+  assert.match(
+    formatVortexError(new Error("Host bridge (__vortexShell) is unavailable.")),
+    /页面暂时无法连接 Hikoo 后台服务/,
+  );
+  assert.doesNotMatch(
+    formatVortexError(new Error("Host bridge (__vortexShell) is unavailable.")),
+    /__vortexShell/,
+  );
+  assert.match(formatVortexError(new Error("fetch failed")), /网络请求失败/);
+  assert.doesNotMatch(formatVortexError(new Error("fetch failed")), /fetch failed/i);
+  assert.match(formatVortexError(new Error("Unexpected token '<', \"<html>\" is not valid JSON")), /返回的数据格式异常/);
+  assert.match(formatVortexError(new Error("TypeError: Cannot read properties of undefined")), /这次操作没能完成/);
+  assert.doesNotMatch(formatVortexError(new Error("TypeError: Cannot read properties of undefined")), /TypeError/);
+
+  const detail = formatVortexErrorDetail(
+    new VortexError("INTERNAL", "Bearer secret-token-123 /Users/alice/private/key.pem\n    at foo.ts:1:1", { sysCode: "ECONNREFUSED" }),
+  );
+  assert.match(detail, /INTERNAL · ECONNREFUSED/);
+  assert.match(detail, /Bearer \[REDACTED\]/);
+  assert.match(detail, /\[LOCAL_PATH\]/);
+  assert.doesNotMatch(detail, /secret-token-123|\/Users\/alice|at foo\.ts/);
+
+  // Item 4: redact named OAuth/API credentials in both query/kv and JSON formats while preserving field names
+  const oauthDetail = formatVortexErrorDetail(
+    new Error("oauth callback access_token=测试占位值&token=abc123 secret:my-sec password=\"pw 99\" api_key=key_val"),
+  );
+  assert.match(oauthDetail, /access_token=\*\*\*/);
+  assert.match(oauthDetail, /token=\*\*\*/);
+  assert.match(oauthDetail, /secret:\*\*\*/);
+  assert.match(oauthDetail, /password=\*\*\*/);
+  assert.match(oauthDetail, /api_key=\*\*\*/);
+  assert.doesNotMatch(oauthDetail, /测试占位值|abc123|my-sec|pw 99|key_val/);
+
+  const oauthJsonDetail = formatVortexErrorDetail(
+    new Error('OAuth response {"access_token":"测试占位值","refresh_token": "rt-secret-99","id_token":"idt-77"}'),
+  );
+  assert.match(oauthJsonDetail, /"access_token":"\*\*\*"/);
+  assert.match(oauthJsonDetail, /"refresh_token": "\*\*\*"/);
+  assert.match(oauthJsonDetail, /"id_token":"\*\*\*"/);
+  assert.doesNotMatch(oauthJsonDetail, /测试占位值|rt-secret-99|idt-77/);
+
+  const zodErr = invalidArgument("Invalid parameters", {
+    issues: [
+      { path: "name", message: "Required" },
+      { path: "rootPath", message: "Must be absolute" },
+    ],
+  });
+  const formattedZod = formatVortexError(zodErr);
+  assert.match(formattedZod, /参数无效/);
+  assert.match(formattedZod, /name: Required；rootPath: Must be absolute/);
+
+  const precond = failedPrecondition("Unconfirmed", { code: "GATEWAY_UNCONFIRMED" });
+  assert.equal(
+    formatVortexError(precond, { GATEWAY_UNCONFIRMED: "请先在网关页签认目标地址。" }),
+    "请先在网关页签认目标地址。",
+  );
+  assert.equal(
+    formatVortexError(alreadyExists("dup"), { ALREADY_EXISTS: "工作区标识已存在。" }),
+    "工作区标识已存在。",
+  );
+  assert.equal(formatVortexError(new Error("Plain failure")), "Plain failure");
+
+  const notExec = invalidArgument("Not executable", { code: "ENTRY_NOT_EXECUTABLE" });
+  assert.match(formatVortexError(notExec), /无法作为 AI 引擎启动/);
+  assert.match(formatVortexError(notExec), /\.app/);
+  assert.match(formatVortexError(notExec), /（错误编号 HN-\d{4}）$/);
+  assert.match(formatVortexErrorDetail(notExec), /^HN-\d{4} · INVALID_ARGUMENT · ENTRY_NOT_EXECUTABLE/);
+  assert.equal(
+    formatVortexError(notExec, { ENTRY_NOT_EXECUTABLE: "自定义不可执行提示" }),
+    "自定义不可执行提示",
+  );
+
+  const cliHint = resolveHarnessEntryHint({ kind: "cli" });
+  const desktopHint = resolveHarnessEntryHint({ kind: "desktop" });
+  assert.match(cliHint.hint, /CLI 引擎/);
+  assert.match(cliHint.placeholder, /^\//);
+  assert.match(desktopHint.hint, /桌面端引擎/);
+  assert.match(desktopHint.placeholder, /\.app$/);
+  assert.match(formatHarnessUnavailableError("Raw failure", "ENTRY_NOT_EXECUTABLE"), /无法作为 AI 引擎启动/);
+  assert.equal(formatHarnessUnavailableError("Custom error", "UNKNOWN_CODE"), "Custom error");
+  const prevLocale = i18n.get();
+  try {
+    i18n.set("en");
+    assert.match(formatHarnessUnavailableError("Raw failure", "ENTRY_NOT_EXECUTABLE"), /cannot be launched as an AI engine/i);
+    assert.match(
+      formatVortexError(failedPrecondition("Workspace registration does not match.", { code: "WORKSPACE_NOT_FOUND" })),
+      /does not match its registration/i,
+    );
+    assert.match(
+      formatVortexError(failedPrecondition("Workspace not found.", { code: "WORKSPACE_NOT_FOUND" })),
+      /Workspace not found/i,
+    );
+    assert.doesNotMatch(formatVortexError(new VortexError("INTERNAL", "fetch failed")), /fetch failed|copy the error details/i);
+    assert.match(
+      formatVortexError(failedPrecondition("Protocol mismatch", { code: "PROTOCOL_INCOMPATIBLE" })),
+      /Quit Hikoo & Background Service/i,
+    );
+  } finally {
+    i18n.set(prevLocale);
+  }
+
+  const wsMismatch = formatVortexError(
+    failedPrecondition("Workspace registration does not match.", { code: "WORKSPACE_NOT_FOUND" }),
+  );
+  assert.match(wsMismatch, /工作区目录与登记记录不一致/);
+  assert.doesNotMatch(wsMismatch, /Workspace registration does not match/);
+  assert.match(
+    formatVortexError(failedPrecondition("Workspace not found.", { code: "WORKSPACE_NOT_FOUND" })),
+    /未找到对应工作区/,
+  );
+  assert.match(formatVortexError(failedPrecondition("Login required", { code: "LOGIN_REQUIRED" })), /命途/);
+  assert.match(
+    formatVortexError(failedPrecondition("Harness missing", { code: "HARNESS_UNAVAILABLE" })),
+    /AI 引擎当前不可用/,
+  );
+  assert.equal(
+    formatVortexError(failedPrecondition("Workspace registration does not match.", { code: "WORKSPACE_NOT_FOUND" }), {
+      WORKSPACE_NOT_FOUND: "自定义覆盖文案",
+    }),
+    "自定义覆盖文案",
+  );
+});
+
+test("applyTurnEventToLiveTurn merges deltas/tools by callId and keeps stable fold keys", () => {
+  let live = applyTurnEventToLiveTurn(null, { type: "turn-started", messageId: "m-1" });
+  live = applyTurnEventToLiveTurn(live, { type: "reasoning-delta", messageId: "m-1", delta: "plan " });
+  live = applyTurnEventToLiveTurn(live, { type: "reasoning-delta", messageId: "m-1", delta: "ok" });
+  live = applyTurnEventToLiveTurn(live, {
+    type: "tool-update",
+    messageId: "m-1",
+    callId: "c-1",
+    name: "Bash",
+    status: "running",
+    input: "ls",
+  });
+  live = applyTurnEventToLiveTurn(live, {
+    type: "tool-update",
+    messageId: "m-1",
+    callId: "c-1",
+    name: "Bash",
+    status: "completed",
+    output: "done",
+  });
+  live = applyTurnEventToLiveTurn(live, { type: "text-delta", messageId: "m-1", delta: "hello" });
+  live = applyTurnEventToLiveTurn(live, { type: "notice", messageId: "steer-1", level: "info", code: "STEER_ACCEPTED", text: "steered" });
+
+  assert.equal(live?.messageId, "m-1");
+  assert.equal(live?.parts.length, 4);
+  assert.deepEqual(live?.parts[0], { type: "reasoning", text: "plan ok" });
+  assert.deepEqual(live?.parts[1], {
+    type: "tool",
+    callId: "c-1",
+    name: "Bash",
+    status: "completed",
+    input: "ls",
+    output: "done",
+  });
+  assert.deepEqual(live?.parts[2], { type: "text", text: "hello" });
+  assert.deepEqual(live?.parts[3], { type: "notice", level: "info", code: "STEER_ACCEPTED", text: "steered" });
+  assert.equal(transcriptFoldKey("m-1", live!.parts[1], 1), "m-1:tool:c-1");
+  assert.equal(transcriptFoldKey("m-1", live!.parts[0], 0), "m-1:reasoning:0");
+});
+
+test("applyUiPreferences preserves data-sp-frame on partial preference updates (M8-3)", () => {
+  const dataset: Record<string, string> = {};
+  const prevWin = (globalThis as Record<string, unknown>).window;
+  const prevDoc = (globalThis as Record<string, unknown>).document;
+  (globalThis as Record<string, unknown>).window = {};
+  (globalThis as Record<string, unknown>).document = { documentElement: { dataset } };
+  try {
+    applyUiPreferences({ windowFrame: "borderless" });
+    assert.equal(dataset.spFrame, "borderless");
+    applyUiPreferences({ theme: "night" });
+    assert.equal(dataset.spFrame, "borderless");
+    applyUiPreferences({ windowFrame: "book" });
+    assert.equal(dataset.spFrame, "book");
+    applyUiPreferences({ transcriptLayout: "editorial" });
+    assert.equal(dataset.spTranscriptLayout, "editorial");
+    applyUiPreferences({ theme: "day" });
+    assert.equal(dataset.spTranscriptLayout, "editorial");
+    applyUiPreferences({ transcriptLayout: "bubble" });
+    assert.equal(dataset.spTranscriptLayout, "bubble");
+  } finally {
+    if (prevWin === undefined) delete (globalThis as Record<string, unknown>).window;
+    else (globalThis as Record<string, unknown>).window = prevWin;
+    if (prevDoc === undefined) delete (globalThis as Record<string, unknown>).document;
+    else (globalThis as Record<string, unknown>).document = prevDoc;
+  }
+});
+
+test("createShellUiBridge uses invokeEnvelope to restore error code/details while legacy invoke stays readable (P2-1/P2-2)", async () => {
+  const raw: ShellHostBridge = {
+    platform: "darwin",
+    invokeEnvelope: async () => ({
+      ok: false,
+      error: { code: "CONFLICT", message: "Upstream updated", details: { code: "UPSTREAM_CHANGED", currentDigest: "abc" } },
+    }),
+    invoke: async () => { throw new Error("Upstream updated"); },
+    onEvent: () => () => undefined,
+    getPreferences: async () => prefs,
+    setPreferences: async (patch) => ({ ...prefs, ...patch }),
+    onPreferencesChange: () => () => undefined,
+    chooseDirectory: async () => null,
+    chooseFile: async () => null,
+    openExternal: async () => undefined,
+  };
+  const bridge = createShellUiBridge(raw)!;
+  await assert.rejects(bridge.invoke("market.update"), (err: unknown) => {
+    const e = err as Error & { code?: string; details?: Record<string, unknown> };
+    assert.deepEqual([e.message, e.code, e.details?.code], ["Upstream updated", "CONFLICT", "UPSTREAM_CHANGED"]);
+    assert.equal(formatVortexError(e, { UPSTREAM_CHANGED: "上游已更新，请先对比合并。" }), "上游已更新，请先对比合并。");
+    return true;
+  });
+  await assert.rejects(raw.invoke("market.update"), (err: unknown) => {
+    assert.equal(formatVortexError(err), "Upstream updated");
+    return true;
+  });
+});
+
+test("createShellUiBridge uses setPreferencesEnvelope to restore error code/details across contextBridge (#9)", async () => {
+  const raw: ShellHostBridge = {
+    platform: "darwin",
+    invoke: async <T,>() => ({}) as T,
+    onEvent: () => () => undefined,
+    getPreferences: async () => prefs,
+    setPreferences: async () => { throw new Error("Protected folder"); },
+    setPreferencesEnvelope: async (patch) => {
+      if (patch.defaultWorkspacesDir?.includes(".hikoo")) {
+        return {
+          ok: false,
+          error: {
+            code: "INVALID_ARGUMENT",
+            message: "Default workspaces directory cannot use a protected folder.",
+            details: { userFacing: true, reason: "protected_path" },
+          },
+        };
+      }
+      return { ok: true, result: { ...prefs, ...patch } };
+    },
+    onPreferencesChange: () => () => undefined,
+    chooseDirectory: async () => null,
+    chooseFile: async () => null,
+    openExternal: async () => undefined,
+  };
+  const bridge = createShellUiBridge(raw)!;
+  const saved = await bridge.setPreferences({ defaultWorkspacesDir: "/Users/alice/ws" });
+  assert.equal(saved.defaultWorkspacesDir, "/Users/alice/ws");
+  await assert.rejects(
+    bridge.setPreferences({ defaultWorkspacesDir: "/Users/alice/.hikoo/ws" }),
+    (err: unknown) => {
+      const e = err as Error & { code?: string; details?: Record<string, unknown> };
+      assert.equal(e.code, "INVALID_ARGUMENT");
+      assert.equal(e.details?.reason, "protected_path");
+      assert.equal(e.details?.userFacing, true);
+      return true;
+    },
+  );
+});
+
+test("createShellUiBridge forwards optional homeDir and DirectoryPickerField helpers normalize/expand/validate paths (#A1)", () => {
+  const baseRaw: ShellHostBridge = {
+    platform: "darwin",
+    homeDir: "/Users/alice 测",
+    invoke: async <T,>() => ({}) as T,
+    onEvent: () => () => undefined,
+    getPreferences: async () => prefs,
+    setPreferences: async (patch) => ({ ...prefs, ...patch }),
+    onPreferencesChange: () => () => undefined,
+    chooseDirectory: async () => null,
+    chooseFile: async () => null,
+    openExternal: async () => undefined,
+  };
+  assert.equal(createShellUiBridge(baseRaw)?.homeDir, "/Users/alice 测");
+  assert.equal(createShellUiBridge({ ...baseRaw, homeDir: undefined })?.homeDir, undefined);
+  assert.equal(
+    createShellUiBridge({ ...baseRaw, hikooHome: "/Volumes/Work/hikoo-sandbox" })?.hikooHome,
+    "/Volumes/Work/hikoo-sandbox",
+  );
+  assert.equal(createShellUiBridge({ ...baseRaw, hikooHome: undefined })?.hikooHome, undefined);
+
+  assert.equal(formatHikooHomeDisplay(undefined, "/Users/alice"), "~/.hikoo");
+  assert.equal(formatHikooHomeDisplay("/Users/alice/.hikoo", "/Users/alice"), "~/.hikoo");
+  assert.equal(formatHikooHomeDisplay("/Users/alice/.hikoo/", "/Users/alice/"), "~/.hikoo");
+  assert.equal(formatHikooHomeDisplay("C:\\Users\\alice\\.hikoo\\", "C:\\Users\\alice\\"), "~/.hikoo");
+  assert.equal(
+    formatHikooHomeDisplay("/Volumes/Data/sandbox/hikoo-home/", "/Users/alice"),
+    "/Volumes/Data/sandbox/hikoo-home",
+  );
+  assert.equal(formatHikooHomeDisplay("/tmp/custom-hikoo", undefined), "/tmp/custom-hikoo");
+
+  assert.equal(normalizePastedDirectoryPath("  \"/Users/alice/my proj\"\n"), "/Users/alice/my proj");
+  assert.equal(normalizePastedDirectoryPath(" '~/demo'\r\n"), "~/demo");
+  assert.equal(normalizePastedDirectoryPath("/tmp/plain"), "/tmp/plain");
+
+  assert.equal(expandDirectoryTilde("~/proj", "/Users/alice/"), "/Users/alice/proj");
+  assert.equal(expandDirectoryTilde("~/proj", "/Users/alice 测"), "/Users/alice 测/proj");
+  assert.equal(expandDirectoryTilde("~", "/Users/alice", false), "~");
+  assert.equal(expandDirectoryTilde("~", "/Users/alice", true), "/Users/alice");
+  assert.equal(expandDirectoryTilde("~\\work", "C:\\Users\\alice", false, "win32"), "C:\\Users\\alice\\work");
+  assert.equal(expandDirectoryTilde("~\\work", "/Users/alice", false, "darwin"), "~\\work");
+  assert.equal(expandDirectoryTilde("~\\work", "/Users/alice"), "~\\work");
+  assert.equal(expandDirectoryTilde("~/proj", undefined), "~/proj");
+
+  assert.equal(validateDirectoryPathFormat("", "/Users/alice", "darwin"), null);
+  assert.equal(validateDirectoryPathFormat("/Users/alice/demo", "/Users/alice", "darwin"), null);
+  assert.equal(validateDirectoryPathFormat("~/demo", "/Users/alice", "darwin"), null);
+  assert.equal(validateDirectoryPathFormat("~/demo", undefined, "darwin"), null);
+  assert.ok(validateDirectoryPathFormat("C:\\work\\repo", "/Users/alice", "darwin"));
+  assert.ok(validateDirectoryPathFormat("~\\repo", "/Users/alice", "darwin"));
+  assert.ok(validateDirectoryPathFormat("C:\\work\\repo", "/Users/alice"));
+  assert.equal(validateDirectoryPathFormat("C:\\work\\repo", "C:\\Users\\alice", "win32"), null);
+  assert.equal(validateDirectoryPathFormat("~\\repo", "C:\\Users\\alice", "win32"), null);
+  assert.equal(validateDirectoryPathFormat("\\\\server\\share", "C:\\Users\\alice", "win32"), null);
+  assert.ok(validateDirectoryPathFormat("/unix/only", "C:\\Users\\alice", "win32"));
+  assert.equal(validateDirectoryPathFormat("C:\\work\\repo", undefined), null);
+  assert.equal(validateDirectoryPathFormat("\\\\server\\share", undefined), null);
+  assert.ok(validateDirectoryPathFormat("relative/path", "/Users/alice"));
+  assert.ok(validateDirectoryPathFormat("/tmp/bad\0path", "/Users/alice"));
+  assert.ok(validateDirectoryPathFormat("/tmp/line1\nline2", "/Users/alice"));
+});

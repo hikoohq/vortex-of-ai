@@ -1,0 +1,100 @@
+import * as assert from "node:assert/strict";
+import { test } from "node:test";
+import { parseProxyImport } from "./proxy-import.js";
+
+const uuid = "00000000-0000-4000-8000-000000000001";
+const fakeKey = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+const password = "demo-pass-placeholder";
+const b64 = (value: string) => Buffer.from(value).toString("base64url");
+
+test("mixed proxy lines retain the selected default and separate all encrypted credentials", () => {
+  const result = parseProxyImport([
+    "198.51.100.10:6011:demo:with:colon",
+    "[2001:db8::1]:6011::demo-pass-placeholder",
+    "vless://" + uuid + "@proxy.example.com:443?security=reality&flow=xtls-rprx-vision&sni=example.com&pbk=" + fakeKey,
+    "vmess://" + b64(JSON.stringify({ id: uuid, add: "proxy.example.com", port: 443, net: "ws", tls: "tls", path: "/proxy" })),
+    "trojan://" + password + "@proxy.example.com:443",
+    "ss://" + b64("aes-128-gcm:" + password) + "@proxy.example.com:8388#Modern",
+    "ss://" + b64("2022-blake3-aes-128-gcm:" + password + ":demo-psk@proxy.example.com:8388"),
+    "vless://" + uuid + "@proxy.example.com:443?security=reality&type=ws",
+    "hysteria2://" + password + "@proxy.example.com:443",
+    "ss://" + b64("aes-128-gcm:" + password) + "@proxy.example.com:8388/?plugin=demo",
+    "http://demo:bad%09value@proxy.example.com:8080",
+  ].join("\n"), { defaultFourPartProtocol: "socks5" });
+  assert.deepEqual(result.nodes.map(n => n.node.protocol), ["socks5", "socks5", "vless", "vmess", "trojan", "ss", "ss"]);
+  assert.deepEqual(result.nodes.slice(0, 2).map(n => [n.fourPart, n.node.host, n.auth?.password]),
+    [[true, "198.51.100.10", "with:colon"], [true, "2001:db8::1", password]]);
+  assert.equal(result.nodes[2].secret?.uuid, uuid);
+  assert.equal(result.nodes[3].node.xray?.path, "/proxy");
+  assert.equal(result.nodes[5].secret?.password, password);
+  assert.equal(result.nodes[6].secret?.password, password + ":demo-psk");
+  assert.deepEqual(result.skippedUnsupported.map(row => row.type), ["vless", "hysteria2", "ss", "http"]);
+  assert.match(result.skippedUnsupported[0].reason, /REALITY/);
+  assert.doesNotMatch(JSON.stringify(result.nodes.map(n => n.node)) + JSON.stringify(result.skippedUnsupported), new RegExp(uuid + "|" + password));
+});
+
+test("YAML accepts each encrypted protocol with whitelisted transport options", () => {
+  const result = parseProxyImport([
+    "proxies:",
+    "  - {type: vless, server: proxy.example.com, port: 443, uuid: " + uuid + ", tls: true, servername: example.com, flow: xtls-rprx-vision, client-fingerprint: chrome, reality-opts: {public-key: " + fakeKey + ', short-id: "0123456789abcdef", spider-x: /}}',
+    "  - {type: vmess, server: proxy.example.com, port: 443, uuid: " + uuid + ", network: ws, tls: true, ws-opts: {path: /proxy, headers: {Host: example.com}}}",
+    "  - {type: trojan, server: proxy.example.com, port: 443, password: " + password + ", network: grpc, grpc-opts: {grpc-service-name: proxy}}",
+    "  - {type: ss, server: proxy.example.com, port: 8388, cipher: aes-128-gcm, password: " + password + "}",
+    "  - {type: vmess, server: proxy.example.com, port: 443, uuid: " + uuid + ", network: ws, ws-opts: {path: '//example.com'}}",
+  ].join("\n"));
+  assert.deepEqual(result.nodes.map(n => n.node.protocol), ["vless", "vmess", "trojan", "ss"]);
+  assert.equal(result.nodes[0].node.xray?.security, "reality");
+  assert.equal(result.nodes[0].node.xray?.realityPublicKey, fakeKey);
+  assert.equal(result.nodes[1].node.xray?.hostHeader, "example.com");
+  assert.equal(result.nodes[2].node.xray?.serviceName, "proxy");
+  assert.match(result.skippedUnsupported[0].reason, /path/);
+});
+
+test("encrypted transport options cannot expose their own authentication secret", () => {
+  const result = parseProxyImport([
+    "vless://" + uuid + "@proxy.example.com:443?security=tls&type=ws&path=/route/" + uuid,
+    "vmess://" + b64(JSON.stringify({ id: uuid, add: "proxy.example.com", port: 443, net: "ws", host: uuid + ".example.com" })),
+    "trojan://" + password + "@proxy.example.com:443?type=grpc&serviceName=service-" + password,
+    "vless://" + uuid + "@proxy.example.com:443?security=reality&sni=example.com&pbk=" + fakeKey + "&spx=/" + uuid,
+    "trojan://demo@proxy.example.com:443?type=ws&path=/demo",
+  ].join("\n"));
+  assert.equal(result.nodes.length, 1);
+  assert.equal(result.nodes[0].node.xray?.path, "/demo");
+  assert.deepEqual(result.skippedUnsupported.map(item => item.reason),
+    Array(4).fill("Encrypted node transport field must not embed its authentication secret."));
+  assert.doesNotMatch(JSON.stringify(result.skippedUnsupported), new RegExp(uuid + "|" + password));
+});
+
+test("plaintext exceptions and ciphers follow the locked kernel matrix", () => {
+  const result = parseProxyImport([
+    "vless://" + uuid + "@198.51.100.10:443",
+    "trojan://" + password + "@[2001:db8::1]:443?security=none",
+    "ss://" + b64("none:" + password) + "@proxy.example.com:8388",
+    "ss://" + b64("plain:" + password) + "@proxy.example.com:8388",
+    "trojan://" + password + "@proxy.example.com:443?allowInsecure=1",
+    "vless://" + uuid + "@[::ffff:127.0.0.1]:443",
+    "vless://" + uuid + "@[fc0::1]:443",
+    "trojan://" + password + "@proxy.local:443?security=none",
+    "trojan://" + password + "@[febf::1]:443?security=none",
+  ].join("\n"));
+  assert.deepEqual(result.nodes.map(item => item.node.host), ["::ffff:7f00:1", "proxy.local", "febf::1"]);
+  assert.deepEqual(result.skippedUnsupported.map(item => item.reason), [
+    "Plaintext VLESS or Trojan requires TLS or REALITY for public hosts in Xray-core v26.",
+    "Plaintext VLESS or Trojan requires TLS or REALITY for public hosts in Xray-core v26.",
+    "Unsupported proxy cipher.", "Unsupported proxy cipher.",
+    "TLS allowInsecure is not supported by Xray-core v26.",
+    "Plaintext VLESS or Trojan requires TLS or REALITY for public hosts in Xray-core v26.",
+  ]);
+});
+
+test("share links omit empty transport fields and filter blank ALPN entries", () => {
+  const vmess = { id: uuid, add: "proxy.example.com", port: 443, net: "xhttp", sni: "", alpn: "", fp: "", path: "", host: "", mode: "" };
+  const trojan = "trojan://" + password + "@proxy.example.com:443";
+  const result = parseProxyImport([
+    "vmess://" + b64(JSON.stringify(vmess)),
+    trojan + "?sni=&alpn=&fp=&host=&path=&serviceName=&mode=&sid=&spx=",
+    trojan + "?alpn=h2,%20,http%2F1.1",
+  ].join("\n"));
+  assert.deepEqual(result.skippedUnsupported, []);
+  assert.deepEqual(result.nodes.map(item => item.node.xray), [{ network: "xhttp" }, {}, { alpn: ["h2", "http/1.1"] }]);
+});

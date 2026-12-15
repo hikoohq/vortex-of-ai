@@ -1,0 +1,15 @@
+{
+  "extends": "../../tsconfig.base.json",
+  "compilerOptions": {
+    "rootDir": "src",
+    "outDir": "dist",
+    "composite": true
+  },
+  "include": ["src/**/*.ts", "src/**/*.cts"],
+  "references": [
+    { "path": "../ai-law-contracts" },
+    { "path": "../ai-scroll-spec" },
+    { "path": "../ai-tide-core" },
+    { "path": "../ai-throne-runtime" }
+  ]
+}

@@ -1,0 +1,694 @@
+import { useEffect, useState, type ReactNode } from "react";
+import {
+  DEFAULT_WORKSPACES_DIR_NAME,
+  defaultWorkspacesDirPath,
+  resolveDefaultWorkspacesDir,
+  type AiContextBadgeIcon,
+  type DefaultTerminalApp,
+  type DefaultWorkspacesDirErrorReason,
+  type TerminalAppsResult,
+  type TranscriptLayout,
+  type UiPreferences,
+} from "@hikoo-core/ai-law-contracts";
+import { sound } from "../sound.js";
+import { AiContextBadgeIconGlyph, normalizeAiContextBadgeIcon } from "./ai-context-indicator.js";
+import { useUiBridge, useUiPreferences } from "./bridge.js";
+import { Button, Notice } from "./controls.js";
+import { formatVortexError } from "./errors.js";
+import { DirectoryPickerField } from "./inputs.js";
+import type { TabDissolveMode } from "./tab-dissolve.js";
+
+const WORKSPACES_DIR_REASON_ZH: Record<DefaultWorkspacesDirErrorReason, string> = {
+  invalid_path: "请输入有效的目录路径（不能包含换行或控制字符）。",
+  relative_path: "请输入绝对目录路径（例如 ~/hikoo-workspaces 或 /path/to/dir），不能使用相对路径。",
+  volume_root: "不能将磁盘或卷根目录设为默认工作区目录，请选择具体子目录。",
+  protected_path: "该目录与受保护路径（如用户主目录、~/.hikoo、~/.ssh）重叠，请改选其他目录。",
+  not_directory: "该路径指向已有文件而非文件夹，请重新选择目录。",
+  broken_symlink: "该路径包含失效的符号链接，请改选有效目录。",
+};
+
+const WORKSPACES_DIR_REASON_EN: Record<DefaultWorkspacesDirErrorReason, string> = {
+  invalid_path: "Enter a valid folder path (no line breaks or control characters).",
+  relative_path: "Enter an absolute folder path (such as ~/hikoo-workspaces or /path/to/dir), not a relative path.",
+  volume_root: "Cannot use a disk or volume root as the default workspaces folder. Choose a subdirectory instead.",
+  protected_path: "This path overlaps a protected folder (such as your home root, ~/.hikoo, or ~/.ssh). Choose a different directory.",
+  not_directory: "Target path points to an existing file rather than a folder. Choose a directory instead.",
+  broken_symlink: "Target path contains a broken symbolic link. Choose a valid directory.",
+};
+
+export function formatDefaultWorkspacesDirError(err: unknown, zh: boolean): string {
+  const reason = (err as { details?: { reason?: unknown } } | null)?.details?.reason;
+  if (typeof reason === "string") {
+    const table = zh ? WORKSPACES_DIR_REASON_ZH : WORKSPACES_DIR_REASON_EN;
+    if (Object.hasOwn(table, reason)) {
+      return table[reason as DefaultWorkspacesDirErrorReason];
+    }
+  }
+  return formatVortexError(err);
+}
+
+export function DefaultWorkspacesDirSettingRow() {
+  const bridge = useUiBridge();
+  const { preferences, setPreferences } = useUiPreferences();
+  const zh = isZh(preferences.locale);
+  const t = (cn: string, en: string) => (zh ? cn : en);
+  const homeDir = bridge?.homeDir;
+  const platform = bridge?.platform;
+  const isWin = platform === "win32";
+
+  const configured = preferences.defaultWorkspacesDir?.trim() ?? "";
+  const isCustom = Boolean(configured);
+  const defaultHintLabel = isWin
+    ? `%USERPROFILE%\\${DEFAULT_WORKSPACES_DIR_NAME}`
+    : `~/${DEFAULT_WORKSPACES_DIR_NAME}`;
+  const defaultDisplay = homeDir ? defaultWorkspacesDirPath(homeDir, platform) : defaultHintLabel;
+  const effectiveDir = resolveDefaultWorkspacesDir(configured || undefined, homeDir, platform);
+
+  const [draft, setDraft] = useState(effectiveDir);
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState("");
+  const [savedNotice, setSavedNotice] = useState("");
+
+  useEffect(() => {
+    setDraft(effectiveDir);
+    setError("");
+  }, [effectiveDir]);
+
+  const trimmedDraft = draft.trim();
+  const dirty = trimmedDraft !== effectiveDir;
+
+  const saveDir = async (rawPath: string, successText?: string) => {
+    if (saving) return;
+    const nextRaw = rawPath.trim();
+    if (!nextRaw && !isCustom) {
+      setDraft(effectiveDir);
+      setError("");
+      setSavedNotice("");
+      return;
+    }
+    setSaving(true);
+    setError("");
+    setSavedNotice("");
+    try {
+      const updated = await setPreferences({ defaultWorkspacesDir: nextRaw } satisfies Partial<UiPreferences>);
+      const nextEffective = resolveDefaultWorkspacesDir(updated.defaultWorkspacesDir, homeDir, platform);
+      setDraft(nextEffective);
+      setSavedNotice(
+        successText ??
+          (nextRaw
+            ? t("默认工作区目录已保存。", "Default workspaces folder saved.")
+            : t("已恢复系统默认目录。", "Restored default folder.")),
+      );
+    } catch (err) {
+      setError(formatDefaultWorkspacesDirError(err, zh));
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const badgeText = isCustom
+    ? t("自定义", "Custom")
+    : effectiveDir !== defaultHintLabel
+      ? t(`默认 · ${defaultHintLabel}`, `Default · ${defaultHintLabel}`)
+      : t("默认", "Default");
+
+  return (
+    <div className="paper-settings-row" data-setting-row="defaultWorkspacesDir">
+      <h2>{t("默认工作区目录", "Default Workspaces Folder")}</h2>
+      <fieldset>
+        <div className="sp-wsdir-summary">
+          <span
+            className={`sp-tag sp-wsdir-badge${isCustom ? " is-custom" : ""}`}
+            data-wsdir-mode={isCustom ? "custom" : "default"}
+          >
+            {badgeText}
+          </span>
+          <code className="sp-wsdir-current" title={effectiveDir}>
+            {effectiveDir}
+          </code>
+        </div>
+        <div
+          className="sp-wsdir-control"
+          onKeyDown={(event) => {
+            if (
+              event.key === "Enter" &&
+              event.target instanceof HTMLInputElement &&
+              !event.nativeEvent?.isComposing &&
+              event.keyCode !== 229 &&
+              dirty &&
+              !saving
+            ) {
+              event.preventDefault();
+              void saveDir(draft);
+            }
+          }}
+        >
+          <DirectoryPickerField
+            id="sp-setting-default-workspaces-dir"
+            ariaLabel={t("默认工作区目录", "Default Workspaces Folder")}
+            value={draft}
+            placeholder={defaultDisplay}
+            title={t("选择默认工作区目录", "Choose Default Workspaces Folder")}
+            chooseLabel={t("选择目录…", "Choose folder…")}
+            createDirectory
+            disabled={saving}
+            invalid={Boolean(error)}
+            onChange={(next) => {
+              setDraft(next);
+              if (error) setError("");
+              if (savedNotice) setSavedNotice("");
+            }}
+            onPick={(chosen) => {
+              void saveDir(chosen);
+            }}
+          />
+          <div className="sp-wsdir-actions">
+            <Button
+              size="small"
+              variant="primary"
+              busy={saving}
+              disabled={saving || !dirty}
+              data-action="save-default-workspaces-dir"
+              onClick={() => void saveDir(draft)}
+            >
+              {t("保存", "Save")}
+            </Button>
+            <Button
+              size="small"
+              variant="quiet"
+              disabled={saving || !isCustom}
+              data-action="reset-default-workspaces-dir"
+              onClick={() => void saveDir("", t("已恢复系统默认目录。", "Restored default folder."))}
+            >
+              {t("恢复默认", "Reset to Default")}
+            </Button>
+          </div>
+        </div>
+        {error && <Notice tone="error" text={error} />}
+        {!error && savedNotice && <Notice tone="ok" text={savedNotice} quiet />}
+        <p className="paper-settings-status">
+          {t(
+            "新建工作区或项目组未手动选目录时，将自动在此下创建子目录；原始 Git 仓库保持原位不变。",
+            "New workspaces and project groups create subfolders here unless you pick another directory. Original Git repositories stay in place.",
+          )}
+        </p>
+      </fieldset>
+    </div>
+  );
+}
+
+export function DefaultTerminalSettingRow() {
+  const bridge = useUiBridge();
+  const { preferences, setPreferences } = useUiPreferences();
+  const zh = isZh(preferences.locale);
+  const t = (cn: string, en: string) => (zh ? cn : en);
+  const [apps, setApps] = useState<TerminalAppsResult["apps"]>([]);
+  const [embeddedSupported, setEmbeddedSupported] = useState<boolean>(() => bridge?.platform !== "win32");
+
+  const current: DefaultTerminalApp = preferences.defaultTerminalApp ?? "cli-workbench";
+
+  useEffect(() => {
+    if (!bridge) return;
+    let alive = true;
+    void bridge
+      .invoke<TerminalAppsResult>("locations.terminalApps", {})
+      .then((res) => {
+        if (!alive) return;
+        if (Array.isArray(res?.apps)) setApps(res.apps);
+        if (typeof res?.embeddedSupported === "boolean") setEmbeddedSupported(res.embeddedSupported);
+      })
+      .catch(() => {});
+    return () => {
+      alive = false;
+    };
+  }, [bridge]);
+
+  const handleSelect = (nextValue: DefaultTerminalApp) => {
+    void setPreferences({ defaultTerminalApp: nextValue } satisfies Partial<UiPreferences>);
+  };
+
+  const hasLaunchableExternal = apps.some((app) => app.launchable);
+  const workbenchOption: { value: DefaultTerminalApp; title: string; desc: string; disabled: boolean } = embeddedSupported
+    ? {
+        value: "cli-workbench",
+        title: t("内置 CLI 工作台（默认）", "Built-in CLI Workbench (default)"),
+        desc: t(
+          "在应用内「CLI 工作台」原位启动并保持跨应用实时共享，退出自动清理隔离挂载。",
+          "Launches inside the shared CLI Workbench tab/bookmark with live cross-app viewing.",
+        ),
+        disabled: false,
+      }
+    : {
+        value: "cli-workbench",
+        title: t("内置 CLI 工作台（Windows 暂不支持）", "Built-in CLI Workbench (Unsupported on Windows)"),
+        desc: t(
+          "Windows 平台暂不支持应用内 PTY 终端，发起启动时将自动改用外部终端。",
+          "In-app PTY terminals are not supported on Windows yet; launches will use an external terminal.",
+        ),
+        disabled: true,
+      };
+  const externalOptions: Array<{ value: DefaultTerminalApp; title: string; desc: string; disabled: boolean }> = [
+    ...(hasLaunchableExternal
+      ? [
+          {
+            value: "auto" as const,
+            title: embeddedSupported
+              ? t("自动检测外部终端", "Auto-detect external terminal")
+              : t("自动检测外部终端（推荐）", "Auto-detect external terminal (Recommended)"),
+            desc: t(
+              "按本机已安装终端自动择优拉起外部窗口。",
+              "Automatically picks the best available external terminal app on this machine.",
+            ),
+            disabled: false,
+          },
+        ]
+      : []),
+    ...apps.map((app) => ({
+      value: app.id,
+      title: app.launchable
+        ? app.name
+        : `${app.name} ${t("（暂不支持隔离命令直启）", "(Isolated launch unsupported)")}`,
+      desc: app.launchable
+        ? t("在外部终端应用「{name}」中直接打开已就绪的 AI CLI。", "Opens ready AI CLI inside {name}.").replace(
+            "{name}",
+            app.name,
+          )
+        : t(
+            "已检测到 {name}，但该终端暂不支持以隔离环境参数直接拉起 AI CLI，请改用内置 CLI 工作台或其他可直启终端。",
+            "{name} is installed, but it does not support isolated CLI command launch directly. Use CLI Workbench or another supported terminal.",
+          ).replace("{name}", app.name),
+      disabled: !app.launchable,
+    })),
+  ];
+  const options = embeddedSupported ? [workbenchOption, ...externalOptions] : [...externalOptions, workbenchOption];
+  const effectiveCurrent: DefaultTerminalApp =
+    !embeddedSupported && current === "cli-workbench" && hasLaunchableExternal ? "auto" : current;
+  const statusNote = !embeddedSupported && !hasLaunchableExternal
+    ? t(
+        "当前未检测到可用的 Windows Terminal 或 PowerShell，安装后将自动出现在此列表。",
+        "No launchable Windows Terminal or PowerShell was detected yet. Install one to use external terminal launches.",
+      )
+    : !embeddedSupported && current === "cli-workbench"
+      ? t(
+          "Windows 暂不支持内置 CLI 工作台，当前自动使用外部终端；也可在上方指定具体终端。",
+          "Built-in CLI Workbench is unsupported on Windows; external terminals are used automatically. You can pick a specific terminal above.",
+        )
+      : t(
+          "发起快捷启动时也可单次临时切换终端，不改此处默认设置。",
+          "You can still switch terminals per launch without changing this default.",
+        );
+
+  return (
+    <div className="paper-settings-row" data-setting-row="defaultTerminalApp">
+      <h2>{t("默认启动终端类型", "Default Launch Terminal")}</h2>
+      <fieldset>
+        {options.map((opt) => (
+          <label key={opt.value} className={opt.disabled ? "is-disabled" : undefined}>
+            <input
+              type="radio"
+              name="sp-setting-defaultTerminalApp"
+              value={opt.value}
+              checked={effectiveCurrent === opt.value}
+              disabled={opt.disabled}
+              onChange={() => handleSelect(opt.value)}
+            />
+            <span>
+              <strong>{opt.title}</strong>
+            </span>
+            <small>{opt.desc}</small>
+          </label>
+        ))}
+        <p className="paper-settings-status">{statusNote}</p>
+      </fieldset>
+    </div>
+  );
+}
+
+export interface StandaloneSettingsPanelProps {
+  className?: string;
+  /** Host-only: renders the Classic Book / Borderless high-efficiency window frame toggle. */
+  showWindowFrame?: boolean;
+  /** Render the global default workspaces directory row (default true for standalone windows). */
+  showDefaultWorkspacesDir?: boolean;
+  /** Render the global default launch terminal selector (default true for standalone windows). */
+  showDefaultTerminal?: boolean;
+  /** Optional plugin-specific preference sections rendered below shared appearance settings. */
+  children?: ReactNode;
+}
+
+interface SettingOption {
+  value: string;
+  checked: boolean;
+  title: ReactNode;
+  desc: string;
+}
+
+interface SettingRow {
+  name: "theme" | "windowFrame" | "density" | "transcriptLayout" | "aiContextBadgeIcon" | "locale" | "motion" | "sound" | "tabTransition" | "confirmBeforeSave";
+  heading: string;
+  note?: string;
+  extra?: ReactNode;
+  options: readonly SettingOption[];
+}
+
+function isZh(locale?: string): boolean {
+  return !locale || locale.toLowerCase().startsWith("zh");
+}
+
+/**
+ * Shared Appearance & Feel settings panel for standalone plugin windows'
+ * right-zone `设置` Tab and the host shell's `设置 → 外观与手感` Tab.
+ * Deliberately omits host-only preferences (e.g. startup landing page) unless
+ * explicitly enabled (such as `showWindowFrame` in the host shell) and omits
+ * top-level `<h1>` chrome so `PaperTabs` stays flush with the paper edge.
+ */
+export function StandaloneSettingsPanel({
+  className = "",
+  showWindowFrame = false,
+  showDefaultWorkspacesDir = true,
+  showDefaultTerminal = true,
+  children,
+}: StandaloneSettingsPanelProps) {
+  const { preferences, setPreferences } = useUiPreferences();
+  const zh = isZh(preferences.locale);
+  const t = (cn: string, en: string) => (zh ? cn : en);
+  const tabTransition: TabDissolveMode = preferences.tabTransition ?? "partition";
+  const windowFrame = preferences.windowFrame === "borderless" ? "borderless" : "book";
+  const transcriptLayout: TranscriptLayout = preferences.transcriptLayout === "editorial" ? "editorial" : "bubble";
+  const aiContextBadgeIcon: AiContextBadgeIcon = normalizeAiContextBadgeIcon(preferences.aiContextBadgeIcon);
+  const soundEnabled = preferences.sound === true;
+  const confirmBeforeSave = preferences.confirmBeforeSave !== false;
+
+  const rows: readonly SettingRow[] = [
+    {
+      name: "theme",
+      heading: t("书页明暗", "Theme"),
+      options: [
+        {
+          value: "day",
+          checked: preferences.theme === "day",
+          title: t("日间羊皮纸", "Day parchment"),
+          desc: t("温暖典雅的纸面与古铜金色线条。", "Warm parchment paper with antique gold rules."),
+        },
+        {
+          value: "night",
+          checked: preferences.theme === "night",
+          title: t("夜间靛墨", "Night indigo"),
+          desc: t("深蓝靛墨纸面与柔光浅金。", "Deep indigo paper with pale gold accents."),
+        },
+        {
+          value: "system",
+          checked: preferences.theme === "system",
+          title: t("跟随系统", "Follow system"),
+          desc: t("随系统外观自动切换日间与夜间。", "Matches your operating system appearance."),
+        },
+      ],
+    },
+    ...(showWindowFrame
+      ? [
+          {
+            name: "windowFrame" as const,
+            heading: t("主应用边框", "Window Frame"),
+            options: [
+              {
+                value: "book",
+                checked: windowFrame === "book",
+                title: t("经典书阁（默认）", "Classic book frame (default)"),
+                desc: t(
+                  "保留星空画布与古籍书框质感，适合沉浸阅读与翻页体验。",
+                  "Keeps the starry sky backdrop and antique book frame.",
+                ),
+              },
+              {
+                value: "borderless",
+                checked: windowFrame === "borderless",
+                title: t("简洁无边框（高屏效）", "Borderless (high efficiency)"),
+                desc: t(
+                  "去除外框与星空留白，最大化代码、会话与工作台有效显示面积。",
+                  "Removes outer frame margins to maximize canvas area for code and workbenches.",
+                ),
+              },
+            ],
+          },
+        ]
+      : []),
+    {
+      name: "density",
+      heading: t("排版密度", "Density"),
+      options: [
+        {
+          value: "compact",
+          checked: preferences.density === "compact",
+          title: t("紧凑工作台", "Compact"),
+          desc: t("适合并排查看列表、详情与表格数据。", "Higher information density for workbench views."),
+        },
+        {
+          value: "comfortable",
+          checked: preferences.density === "comfortable",
+          title: t("宽松书页", "Comfortable"),
+          desc: t("更舒展的行距与留白。", "More breathing room across panels and rows."),
+        },
+      ],
+    },
+    {
+      name: "transcriptLayout",
+      heading: t("对话排版", "Transcript Layout"),
+      options: [
+        {
+          value: "bubble",
+          checked: transcriptLayout === "bubble",
+          title: t("聊天气泡（默认）", "Chat bubbles (default)"),
+          desc: t("经典左右对话气泡，收发角色一眼分明。", "Classic left/right chat bubbles with clear sender contrast."),
+        },
+        {
+          value: "editorial",
+          checked: transcriptLayout === "editorial",
+          title: t("AI 对话流（宽版阅读）", "AI editorial stream (wide reading)"),
+          desc: t("助手回复去重框通栏排布，更适合阅读长文、代码块、表格与工具折叠。", "Full-width document flow for long replies, code blocks, tables, and tool folds."),
+        },
+      ],
+    },
+    {
+      name: "aiContextBadgeIcon",
+      heading: t("AI 上下文字段标记", "AI Context Field Indicator"),
+      options: (() => {
+        const iconTitle = (icon: Exclude<AiContextBadgeIcon, "off">, label: string) => (
+          <span className="sp-ai-ctx-preview">
+            <span className="sp-ai-ctx-preview-chip" aria-hidden="true">
+              <AiContextBadgeIconGlyph icon={icon} />
+            </span>
+            <span>{label}</span>
+          </span>
+        );
+        return [
+          {
+            value: "spark",
+            checked: aiContextBadgeIcon === "spark",
+            title: iconTitle("spark", t("星芒（默认）", "Spark (default)")),
+            desc: t("在真正进入提示词或工具定义的字段旁显示克制星芒图标。", "Show a subtle spark icon next to fields that enter AI prompts or tool definitions."),
+          },
+          {
+            value: "bot",
+            checked: aiContextBadgeIcon === "bot",
+            title: iconTitle("bot", t("小机器人", "Bot")),
+            desc: t("用极简机器人图标直观标明 AI 可见的输入项。", "Use a minimal bot icon to identify AI-visible fields."),
+          },
+          {
+            value: "eye",
+            checked: aiContextBadgeIcon === "eye",
+            title: iconTitle("eye", t("注视之眼", "Eye")),
+            desc: t("用注视之眼图标提示此字段会被 AI 读取。", "Use an eye icon to mark fields read by AI."),
+          },
+          {
+            value: "brain",
+            checked: aiContextBadgeIcon === "brain",
+            title: iconTitle("brain", t("思维脑图", "Brain")),
+            desc: t("用脑形线条图标标明写入模型上下文的内容。", "Use a brain glyph for fields injected into model context."),
+          },
+          {
+            value: "off",
+            checked: aiContextBadgeIcon === "off",
+            title: t("关闭（隐藏标记）", "Off (hide indicator)"),
+            desc: t("全站隐藏 AI 上下文字段标记图标，保持纯文字表单。", "Hide AI context field indicators across all views."),
+          },
+        ];
+      })(),
+    },
+    {
+      name: "locale",
+      heading: t("界面语言", "Language"),
+      options: [
+        {
+          value: "zh-CN",
+          checked: zh,
+          title: "简体中文",
+          desc: "以中文显示主窗口与工具界面。",
+        },
+        {
+          value: "en",
+          checked: !zh,
+          title: "English",
+          desc: "Display the host shell and tool windows in English.",
+        },
+      ],
+    },
+    {
+      name: "motion",
+      heading: t("动效档位", "Motion"),
+      options: [
+        {
+          value: "system",
+          checked: preferences.motion !== "reduced",
+          title: t("标准动效（跟随系统）", "Standard motion (follow system)"),
+          desc: t("保留物理阻尼、滑动墨线与柔和过渡动效。", "Enable physical damping, sliding ink bars, and gentle transitions."),
+        },
+        {
+          value: "reduced",
+          checked: preferences.motion === "reduced",
+          title: t("极简无动效", "Reduced motion"),
+          desc: t("关闭翻页、弹层与滑动过渡，改为即时切换，节省电量与降低眩晕感。", "Disable motion transitions and switch immediately."),
+        },
+      ],
+    },
+    {
+      name: "sound",
+      heading: t("书斋微音效", "Study Micro-Sounds"),
+      options: [
+        {
+          value: "off",
+          checked: !soundEnabled,
+          title: t("关闭（默认）", "Off (default)"),
+          desc: t("保持完全静音，所有按键与操作不发出声音。", "Stay completely silent across all actions."),
+        },
+        {
+          value: "on",
+          checked: soundEnabled,
+          title: t("开启", "On"),
+          desc: t("仅在发布、安装、合并、删除与任务完成等关键瞬间播放柔和物理微音，不随动效档位关闭。", "Play subtle tactile cues only on key moments such as install, merge, publish, delete, and task completion."),
+        },
+      ],
+      extra: (
+        <div className="sp-settings-sound-actions">
+          <Button
+            size="small"
+            onClick={() => sound.preview("stamp")}
+          >
+            {t("试听", "Preview")}
+          </Button>
+          <span className="paper-settings-status sp-settings-sound-hint">
+            {t("点击即可本地合成一声柔和木质落印微音（无需联网）。", "Synthesizes a soft local Web Audio cue on click.")}
+          </span>
+        </div>
+      ),
+    },
+    {
+      name: "tabTransition",
+      heading: t("页内 Tab 动效", "Tab Transition"),
+      note:
+        preferences.motion === "reduced"
+          ? t(
+              "已开启「极简无动效」，当前自动暂停溶解动画。",
+              "Reduced motion is active; dissolve transitions are currently paused.",
+            )
+          : undefined,
+      options: [
+        {
+          value: "partition",
+          checked: tabTransition === "partition",
+          title: t("分区溶解", "Partition dissolve"),
+          desc: t(
+            "从点击处所在小片区域起，其余区域错峰逐步溶解切换页内标签。",
+            "Paper partitions stagger-dissolve outward from the clicked tab.",
+          ),
+        },
+        {
+          value: "focusEdge",
+          checked: tabTransition === "focusEdge",
+          title: t("焦边溶解", "Focus-edge dissolve"),
+          desc: t(
+            "从点击处起火并沿未燃纸面生出多点星火焦边，逐帧燃尽旧页露出新内容。",
+            "Ignites from the click with multi-point sparks and charred paper edges burning away the old view.",
+          ),
+        },
+        {
+          value: "none",
+          checked: tabTransition === "none",
+          title: t("无动效", "None"),
+          desc: t("直接切换页内标签，不播放溶解过渡。", "Switch in-page tabs immediately without dissolve effects."),
+        },
+      ],
+    },
+    {
+      name: "confirmBeforeSave",
+      heading: t("保存与恢复二次确认", "Two-Click Save & Reset Confirmation"),
+      options: [
+        {
+          value: "on",
+          checked: confirmBeforeSave,
+          title: t("开启（默认）", "On (default)"),
+          desc: t(
+            "点击「保存」或「恢复已保存」需在 4 秒内再点一次确认，防误触；新建时单击直接创建。",
+            "Click Save or Reset twice within 4s to confirm; creating new items still submits in one click.",
+          ),
+        },
+        {
+          value: "off",
+          checked: !confirmBeforeSave,
+          title: t("关闭（单击直接生效）", "Off (single click)"),
+          desc: t(
+            "单击「保存」或「恢复已保存」立即生效，不再提示二次确认。",
+            "Single-click Save or Reset applies immediately without a second confirmation click.",
+          ),
+        },
+      ],
+    },
+  ];
+
+  const handleRowChange = (name: SettingRow["name"], value: string) => {
+    if (name === "sound") {
+      const enabled = value === "on";
+      void setPreferences({ sound: enabled });
+      if (enabled) sound.preview("knock");
+      return;
+    }
+    if (name === "confirmBeforeSave") {
+      void setPreferences({ confirmBeforeSave: value === "on" });
+      return;
+    }
+    void setPreferences({ [name]: value } as Partial<UiPreferences>);
+  };
+
+  return (
+    <div className={`paper-scroll-body${className ? ` ${className}` : ""}`}>
+      <div className="paper-settings sp-standalone-settings">
+        {rows.map((row) => (
+          <div className="paper-settings-row" key={row.name}>
+            <h2>{row.heading}</h2>
+            <fieldset>
+              {row.options.map((opt) => (
+                <label key={opt.value}>
+                  <input
+                    type="radio"
+                    name={`sp-setting-${row.name}`}
+                    value={opt.value}
+                    checked={opt.checked}
+                    onChange={() => handleRowChange(row.name, opt.value)}
+                  />
+                  <span>
+                    <strong>{opt.title}</strong>
+                  </span>
+                  <small>{opt.desc}</small>
+                </label>
+              ))}
+              {row.extra}
+              {row.note && <p className="paper-settings-status">{row.note}</p>}
+            </fieldset>
+          </div>
+        ))}
+        {showDefaultWorkspacesDir && <DefaultWorkspacesDirSettingRow />}
+        {showDefaultTerminal && <DefaultTerminalSettingRow />}
+        {children && <div className="sp-standalone-settings-extra">{children}</div>}
+      </div>
+    </div>
+  );
+}

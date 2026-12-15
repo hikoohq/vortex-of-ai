@@ -1,0 +1,381 @@
+/* Shared buttons and the "⋯" action menu.
+   One primary button per view; everything else is a default, quiet or menu action. */
+
+.sp-button {
+  --sp-button-bg: var(--sp-paper-raised, #fcf8f1);
+  --sp-button-bg-hover: var(--sp-raised-hover, #fffcf6);
+  --sp-button-bg-active: var(--sp-paper-sunken, #efe6d6);
+  --sp-button-line: var(--sp-line-strong, #57463038);
+  --sp-button-line-hover: var(--sp-line-hover, #57463052);
+  --sp-button-ink: var(--sp-ink, #2f2923);
+  position: relative;
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  min-width: 0;
+  min-height: var(--sp-control-height, 34px);
+  margin: 0;
+  padding: 0 14px;
+  border: 1px solid var(--sp-button-line);
+  border-radius: var(--sp-radius-m, 6px);
+  background: var(--sp-button-bg);
+  color: var(--sp-button-ink);
+  font-family: var(--sp-font-body, inherit);
+  font-size: var(--sp-text-control, .875rem);
+  font-weight: 600;
+  line-height: 1.2;
+  letter-spacing: 0;
+  text-align: center;
+  text-decoration: none;
+  white-space: nowrap;
+  cursor: pointer;
+  transition:
+    background-color var(--sp-dur-micro, 130ms) var(--sp-ease-out-fast, ease),
+    border-color var(--sp-dur-micro, 130ms) var(--sp-ease-out-fast, ease),
+    color var(--sp-dur-micro, 130ms) var(--sp-ease-out-fast, ease),
+    transform 100ms var(--sp-ease-out-fast, ease);
+}
+
+.sp-button:hover {
+  border-color: var(--sp-button-line-hover);
+  background: var(--sp-button-bg-hover);
+}
+
+.sp-button:active:not(:disabled) {
+  background: var(--sp-button-bg-active);
+  transform: scale(0.98);
+}
+
+.sp-button:focus-visible {
+  outline: 2px solid var(--sp-focus, #8b6a34);
+  outline-offset: 2px;
+}
+
+.sp-button > .icon,
+.sp-button > svg {
+  width: 1rem;
+  height: 1rem;
+  flex: none;
+}
+
+/* 1.1: the one primary button per view is brown and gold like 回到目录 by
+   day and pale blue by night (theme --sp-primary-*). */
+.sp-button--primary {
+  --sp-button-bg: var(--sp-primary-bg, linear-gradient(#a16b36, #855025));
+  --sp-button-bg-hover: var(--sp-primary-bg, linear-gradient(#a16b36, #855025));
+  --sp-button-bg-active: var(--sp-primary-bg, linear-gradient(#a16b36, #855025));
+  --sp-button-line: var(--sp-primary-line, #dfbe85);
+  --sp-button-line-hover: var(--sp-primary-line, #dfbe85);
+  --sp-button-ink: var(--sp-primary-ink, #fff8e9);
+  box-shadow: var(--sp-primary-shadow, inset 0 0 0 1.5px #e9c2866b);
+}
+
+.sp-button--primary:hover:not(:disabled) { filter: brightness(1.08); }
+.sp-button--primary:active:not(:disabled) { filter: brightness(.96); }
+
+.sp-button--quiet {
+  --sp-button-bg: transparent;
+  --sp-button-bg-hover: var(--sp-hover, #5746300d);
+  --sp-button-bg-active: var(--sp-pressed, #57463017);
+  --sp-button-line: transparent;
+  --sp-button-line-hover: transparent;
+  --sp-button-ink: var(--sp-ink-2, #62584b);
+  padding-inline: 10px;
+}
+
+.sp-button--quiet:hover {
+  color: var(--sp-ink, #2f2923);
+}
+
+.sp-button--danger {
+  --sp-button-ink: var(--sp-tone-error, #a6473a);
+  --sp-button-bg-hover: var(--sp-tone-error-soft, #a6473a14);
+}
+
+.sp-button--primary.sp-button--danger {
+  --sp-button-bg: var(--sp-tone-error, #a6473a);
+  --sp-button-bg-hover: var(--sp-tone-error, #a6473a);
+  --sp-button-bg-active: var(--sp-tone-error, #a6473a);
+  --sp-button-line: var(--sp-tone-error, #a6473a);
+  --sp-button-line-hover: var(--sp-tone-error, #a6473a);
+  --sp-button-ink: var(--sp-action-ink, #fbf8f1);
+  box-shadow: none;
+}
+
+.sp-button--icon {
+  width: var(--sp-control-height, 34px);
+  padding: 0;
+}
+
+.sp-button--small {
+  min-height: var(--sp-control-height-small, 28px);
+  padding: 0 10px;
+  gap: 4px;
+  font-size: var(--sp-text-meta, .8125rem);
+}
+
+.sp-button--small.sp-button--icon {
+  width: var(--sp-control-height-small, 28px);
+  padding: 0;
+}
+
+.sp-button--small > .icon,
+.sp-button--small > svg {
+  width: .9rem;
+  height: .9rem;
+}
+
+.sp-button--block {
+  display: flex;
+  width: 100%;
+}
+
+.sp-button:disabled,
+.sp-button[aria-disabled="true"] {
+  opacity: .48;
+  cursor: default;
+}
+
+.sp-button:disabled:hover,
+.sp-button[aria-disabled="true"]:hover {
+  border-color: var(--sp-button-line);
+  background: var(--sp-button-bg);
+}
+
+.sp-button[aria-busy="true"] {
+  color: transparent;
+  opacity: 1;
+  pointer-events: none;
+}
+
+.sp-button[aria-busy="true"] > * {
+  visibility: hidden;
+}
+
+.sp-button[aria-busy="true"]::after {
+  content: "";
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  width: 14px;
+  height: 14px;
+  margin: -7px 0 0 -7px;
+  border: 1.6px solid var(--sp-button-ink);
+  border-right-color: transparent;
+  border-radius: 50%;
+  animation: sp-button-spin 720ms linear infinite;
+}
+
+@keyframes sp-button-spin {
+  to { transform: rotate(360deg); }
+}
+
+.sp-button-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--sp-space-2, 8px);
+  min-width: 0;
+}
+
+.sp-button-row--end {
+  justify-content: flex-end;
+}
+
+.sp-more-icon {
+  display: block;
+  width: 1.1rem;
+  height: 1.1rem;
+  fill: currentColor;
+  stroke: none;
+}
+
+/* The "⋯" menu. The list is rendered into <body> while open, so it is never
+   clipped by scroll areas, drawers or page turns. */
+
+.sp-menu {
+  position: relative;
+  display: inline-flex;
+  flex: 0 0 auto;
+}
+
+.sp-action-menu-trigger {
+  flex: 0 0 auto;
+}
+
+.sp-menu-entry {
+  display: contents;
+}
+
+.sp-menu-item-check {
+  display: inline-grid;
+  place-items: center;
+  flex: none;
+  width: 14px;
+  height: 14px;
+  color: var(--sp-action);
+}
+
+.sp-menu-item-check > svg,
+.sp-menu-item-icon > svg {
+  width: 14px;
+  height: 14px;
+}
+
+.sp-menu-item-icon {
+  display: inline-grid;
+  place-items: center;
+  flex: none;
+  color: var(--sp-ink-2);
+}
+
+.sp-menu-item--danger .sp-menu-item-icon {
+  color: currentColor;
+}
+
+.sp-menu-item-body {
+  display: grid;
+  gap: 1px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.sp-menu-item-label {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.sp-menu-item-desc {
+  color: var(--sp-ink-3);
+  font-size: var(--sp-text-data-tiny);
+  font-weight: 400;
+  line-height: 1.35;
+  overflow-wrap: anywhere;
+}
+
+.sp-menu > template {
+  display: none;
+}
+
+.sp-menu-list {
+  position: fixed;
+  z-index: 2100;
+  display: grid;
+  min-width: 176px;
+  max-width: min(320px, calc(100vw - 16px));
+  max-height: min(420px, calc(100vh - 16px));
+  overflow-y: auto;
+  padding: 4px;
+  border: 1px solid var(--sp-line-strong, #57463038);
+  border-radius: var(--sp-radius-l, 10px);
+  background: var(--sp-paper, #f9f3e7);
+  box-shadow: var(--sp-shadow-pop, 0 12px 28px #38271329);
+  color: var(--sp-ink, #2f2923);
+  font-family: var(--sp-font-body, inherit);
+  overscroll-behavior: contain;
+}
+
+.sp-menu-list[hidden] {
+  display: none !important;
+}
+
+.sp-menu-item {
+  display: flex;
+  width: 100%;
+  min-height: 32px;
+  align-items: center;
+  gap: 8px;
+  margin: 0;
+  padding: 6px 10px;
+  border: 0;
+  border-radius: var(--sp-radius-m, 6px);
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  font-size: var(--sp-text-control, .875rem);
+  line-height: 1.35;
+  text-align: left;
+  cursor: pointer;
+}
+
+.sp-menu-item:hover,
+.sp-menu-item:focus-visible,
+.sp-menu-item.is-active {
+  outline: none;
+  background: var(--sp-hover, #5746300d);
+}
+
+.sp-menu-item > .icon,
+.sp-menu-item > svg {
+  width: 1rem;
+  height: 1rem;
+  flex: none;
+  color: var(--sp-ink-2, #62584b);
+}
+
+.sp-menu-item small {
+  margin-left: auto;
+  padding-left: 12px;
+  color: var(--sp-ink-3, #786d5e);
+  font-size: var(--sp-text-meta, .8125rem);
+}
+
+.sp-menu-item--danger {
+  color: var(--sp-tone-error, #a6473a);
+}
+
+.sp-menu-item--danger > .icon,
+.sp-menu-item--danger > svg {
+  color: currentColor;
+}
+
+.sp-menu-item[aria-disabled="true"],
+.sp-menu-item:disabled {
+  opacity: .48;
+  cursor: default;
+}
+
+.sp-menu-item[aria-disabled="true"]:hover,
+.sp-menu-item:disabled:hover {
+  background: transparent;
+}
+
+.sp-menu-separator {
+  height: 1px;
+  margin: 4px 6px;
+  border: 0;
+  background: var(--sp-line, #5746301f);
+}
+
+@media (pointer: coarse) {
+  .sp-button { min-height: 40px; }
+  .sp-button--icon { width: 40px; }
+  .sp-button.sp-button--small { min-height: 36px; }
+  .sp-button.sp-button--small.sp-button--icon { width: 36px; min-height: 36px; }
+  .sp-bar .sp-bar-back.sp-button.sp-button--small,
+  .sp-bar .sp-bar-actions .sp-button.sp-button--small,
+  .sp-button.sp-button--small.sp-action-menu-trigger,
+  .sp-button.sp-button--small.sp-button--icon.sp-action-menu-trigger {
+    min-height: 40px;
+  }
+  .sp-bar .sp-bar-back.sp-button.sp-button--small {
+    min-width: 40px;
+  }
+  .sp-button.sp-button--small.sp-button--icon.sp-action-menu-trigger {
+    width: 40px;
+    min-width: 40px;
+  }
+  .sp-menu-item { min-height: 40px; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .sp-button { transition: none; }
+  .sp-button:active:not(:disabled) { transform: none; }
+  .sp-button[aria-busy="true"]::after { animation-duration: 2s; }
+}
+
+:root[data-sp-reduced-motion="true"] .sp-button { transition: none; }
+:root[data-sp-reduced-motion="true"] .sp-button:active:not(:disabled) { transform: none; }
+:root[data-sp-reduced-motion="true"] .sp-button[aria-busy="true"]::after { animation-duration: 2s; }

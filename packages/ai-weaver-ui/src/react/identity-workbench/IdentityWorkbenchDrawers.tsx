@@ -1,0 +1,327 @@
+import { useEffect, useId, useRef, useState, type ChangeEvent } from "react";
+import { tr } from "../../i18n.js";
+import { AvatarBadge, resolveAvatarSrc, type AvatarBadgeTone } from "../avatar-badge.js";
+import { useUiBridge, useUiLocale } from "../bridge.js";
+import { Button, Notice } from "../controls.js";
+import { prepareAvatarUpload } from "../image-upload.js";
+import { Field } from "../inputs.js";
+import { LightDialog } from "../surfaces.js";
+import { formatIdentityError, type IdentityWorkbenchItem } from "./model.js";
+
+export interface SharedAvatarFieldProps {
+  id: string;
+  value: string;
+  displayName: string;
+  tone: AvatarBadgeTone;
+  readOnly?: boolean;
+  onChange: (next: string) => void;
+  onUploadingChange?: (busy: boolean) => void;
+}
+
+export function SharedAvatarField({
+  id,
+  value,
+  displayName,
+  tone,
+  readOnly = false,
+  onChange,
+  onUploadingChange,
+}: SharedAvatarFieldProps) {
+  useUiLocale();
+  const bridge = useUiBridge();
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const mountedRef = useRef(true);
+  const [uploading, setUploading] = useState(false);
+  const [uploadError, setUploadError] = useState<string | null>(null);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  const trimmed = value.trim();
+  const invalidUri =
+    trimmed.length > 0 && (trimmed.startsWith("vortex://") || resolveAvatarSrc(trimmed) === null);
+
+  const handleFilePicked = async (event: ChangeEvent<HTMLInputElement>) => {
+    const file = event.target.files?.[0];
+    event.target.value = "";
+    if (!file) return;
+    setUploadError(null);
+    if (!bridge) {
+      setUploadError(tr("shared.identity.avatarNoBridge", "当前环境未连接宿主桥接，无法上传本地图片。"));
+      return;
+    }
+    setUploading(true);
+    onUploadingChange?.(true);
+    try {
+      const prepared = await prepareAvatarUpload(file);
+      const res = await bridge.invoke<{ uri: string }>("avatars.import", {
+        dataBase64: prepared.dataBase64,
+        mimeType: prepared.mimeType,
+      });
+      if (!mountedRef.current) return;
+      if (typeof res?.uri === "string" && res.uri.trim()) {
+        onChange(res.uri.trim());
+      } else {
+        setUploadError(tr("shared.identity.avatarEmptyUri", "头像上传未返回有效地址。"));
+      }
+    } catch (err) {
+      if (!mountedRef.current) return;
+      setUploadError(formatIdentityError(err));
+    } finally {
+      if (mountedRef.current) {
+        setUploading(false);
+        onUploadingChange?.(false);
+      }
+    }
+  };
+
+  if (readOnly) {
+    return (
+      <Field label={tr("shared.identity.avatarLabel", "头像")}>
+        <div className="sp-idw-avatar-row">
+          <AvatarBadge src={trimmed || undefined} name={displayName} size="l" tone={tone} />
+          <span className="sp-field-hint">{tr("shared.identity.avatarLockedHint", "基类默认头像为只读。")}</span>
+        </div>
+      </Field>
+    );
+  }
+
+  return (
+    <Field
+      label={tr("shared.identity.avatarLabelOpt", "头像（可选）")}
+      htmlFor={id}
+      hint={tr("shared.identity.avatarHint", "支持上传本地 PNG/JPG/WebP（自动裁剪压缩）或填写图片 URL。")}
+    >
+      <div className="sp-idw-avatar-editor">
+        <AvatarBadge src={trimmed || undefined} name={displayName} size="xl" tone={tone} />
+        <div className="sp-idw-avatar-controls">
+          <div className="sp-idw-avatar-actions">
+            <input
+              ref={fileInputRef}
+              type="file"
+              accept="image/png,image/jpeg,image/webp"
+              className="sp-idw-sr-only"
+              tabIndex={-1}
+              aria-hidden="true"
+              onChange={(event) => void handleFilePicked(event)}
+            />
+            <Button size="small" busy={uploading} onClick={() => fileInputRef.current?.click()}>
+              {tr("shared.identity.avatarUpload", "上传图片…")}
+            </Button>
+            <Button
+              size="small"
+              variant="quiet"
+              disabled={!trimmed || uploading}
+              onClick={() => {
+                setUploadError(null);
+                onChange("");
+              }}
+            >
+              {tr("shared.identity.avatarClear", "清除")}
+            </Button>
+          </div>
+          <input
+            id={id}
+            className="sp-input sp-input--mono"
+            name="avatar"
+            value={value}
+            disabled={uploading}
+            placeholder="https://... / data:image/..."
+            onChange={(event) => {
+              setUploadError(null);
+              onChange(event.target.value);
+            }}
+          />
+          {invalidUri && <Notice tone="warn" text={tr("shared.identity.avatarInvalid", "头像地址格式无效。")} />}
+          {uploadError && <Notice tone="error" text={uploadError} />}
+        </div>
+      </div>
+    </Field>
+  );
+}
+
+export interface SharedCopyIdentityDrawerProps {
+  target: IdentityWorkbenchItem | null;
+  busy: boolean;
+  error: string | null;
+  onClose: () => void;
+  onSubmit: (newId: string, name: string) => void;
+}
+
+export function SharedCopyIdentityDrawer({
+  target,
+  busy,
+  error,
+  onClose,
+  onSubmit,
+}: SharedCopyIdentityDrawerProps) {
+  useUiLocale();
+  const idPrefix = useId();
+  const [cached, setCached] = useState<IdentityWorkbenchItem | null>(target);
+  const [newId, setNewId] = useState("");
+  const [copyName, setCopyName] = useState("");
+
+  useEffect(() => {
+    if (!target) return;
+    setCached(target);
+    setNewId("");
+    setCopyName(tr("shared.identity.copySuffix", "{name} 副本", { name: target.name }));
+  }, [target]);
+
+  const shown = target ?? cached;
+  const defaultCopyName = shown ? tr("shared.identity.copySuffix", "{name} 副本", { name: shown.name }) : "";
+  const hasDraft = Boolean(newId.trim()) || (Boolean(shown) && copyName !== defaultCopyName);
+
+  return (
+    <LightDialog
+      open={Boolean(target)}
+      onClose={onClose}
+      closeOnBackdrop={!hasDraft}
+      onExited={() => {
+        if (!target) setCached(null);
+      }}
+      size="sm"
+      busy={busy}
+      eyebrow={tr("shared.identity.copyEyebrow", "复制派生身份")}
+      title={shown ? tr("shared.identity.copyTitle", "复制「{name}」", { name: shown.name }) : undefined}
+      footer={
+        shown ? (
+          <>
+            <Button size="small" disabled={busy} onClick={onClose}>
+              {tr("shared.feedback.cancel", "取消")}
+            </Button>
+            <Button size="small" variant="primary" type="submit" form={`${idPrefix}-form`} busy={busy}>
+              {tr("shared.identity.copySubmit", "复制并打开")}
+            </Button>
+          </>
+        ) : undefined
+      }
+    >
+      {shown && (
+        <form
+          className="sp-form"
+          id={`${idPrefix}-form`}
+          onSubmit={(event) => {
+            event.preventDefault();
+            onSubmit(newId, copyName);
+          }}
+        >
+          <Notice
+            tone="info"
+            text={tr("shared.identity.copyNotice", "将生成一份独立的派生身份配置，不修改原身份，也不复制原身份浏览器数据。")}
+          />
+          <div className="sp-form-row">
+            <Field label={tr("shared.identity.copyNewId", "新身份 ID")} htmlFor={`${idPrefix}-new-id`} required>
+              <input
+                id={`${idPrefix}-new-id`}
+                className="sp-input sp-input--mono"
+                name="newId"
+                data-drawer-autofocus=""
+                placeholder="architect-copy"
+                value={newId}
+                required
+                onChange={(event) => setNewId(event.target.value)}
+              />
+            </Field>
+            <Field label={tr("shared.identity.copyName", "新显示名称")} htmlFor={`${idPrefix}-copy-name`}>
+              <input
+                id={`${idPrefix}-copy-name`}
+                className="sp-input"
+                name="copyName"
+                value={copyName}
+                onChange={(event) => setCopyName(event.target.value)}
+              />
+            </Field>
+          </div>
+          {error && <Notice tone="error" text={error} />}
+        </form>
+      )}
+    </LightDialog>
+  );
+}
+
+export interface SharedRemoveIdentityDrawerProps {
+  target: IdentityWorkbenchItem | null;
+  busy: boolean;
+  error: string | null;
+  onClose: () => void;
+  onSubmit: (removeBrowsers: boolean) => void;
+}
+
+export function SharedRemoveIdentityDrawer({
+  target,
+  busy,
+  error,
+  onClose,
+  onSubmit,
+}: SharedRemoveIdentityDrawerProps) {
+  useUiLocale();
+  const idPrefix = useId();
+  const [cached, setCached] = useState<IdentityWorkbenchItem | null>(target);
+  const [removeBrowsers, setRemoveBrowsers] = useState(false);
+
+  useEffect(() => {
+    if (!target) return;
+    setCached(target);
+    setRemoveBrowsers(false);
+  }, [target]);
+
+  const shown = target ?? cached;
+
+  return (
+    <LightDialog
+      open={Boolean(target)}
+      onClose={onClose}
+      onExited={() => {
+        if (!target) setCached(null);
+      }}
+      size="sm"
+      busy={busy}
+      eyebrow={tr("shared.identity.removeEyebrow", "删除派生身份")}
+      title={shown ? tr("shared.identity.removeTitle", "删除「{name}」", { name: shown.name }) : undefined}
+      footer={
+        shown ? (
+          <>
+            <Button size="small" disabled={busy} onClick={onClose}>
+              {tr("shared.feedback.cancel", "取消")}
+            </Button>
+            <Button size="small" variant="danger" type="submit" form={`${idPrefix}-form`} busy={busy}>
+              {tr("shared.identity.removeSubmit", "确认删除")}
+            </Button>
+          </>
+        ) : undefined
+      }
+    >
+      {shown && (
+        <form
+          className="sp-form"
+          id={`${idPrefix}-form`}
+          onSubmit={(event) => {
+            event.preventDefault();
+            onSubmit(removeBrowsers);
+          }}
+        >
+          <Notice
+            tone="warn"
+            title={tr("shared.identity.removeConfirmTitle", "确定删除派生身份「{name}」？", { name: shown.name })}
+            text={tr("shared.identity.removeConfirmText", "不会影响其父级基类 Harness 与原生配置。")}
+          />
+          <label className="sp-check">
+            <input
+              type="checkbox"
+              name="removeBrowsers"
+              checked={removeBrowsers}
+              onChange={(event) => setRemoveBrowsers(event.target.checked)}
+            />
+            <span>{tr("shared.identity.removeBrowsers", "同时删除此身份的独立浏览器配置目录")}</span>
+          </label>
+          {error && <Notice tone="error" text={error} />}
+        </form>
+      )}
+    </LightDialog>
+  );
+}

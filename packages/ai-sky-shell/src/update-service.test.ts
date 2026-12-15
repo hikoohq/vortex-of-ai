@@ -1,0 +1,220 @@
+import * as assert from "node:assert/strict";
+import { createHash, generateKeyPairSync, sign as cryptoSign } from "node:crypto";
+import { existsSync } from "node:fs";
+import { mkdtemp, readFile, readdir, rm } from "node:fs/promises";
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test } from "node:test";
+import { buildReleaseSignaturePayload, compareSemver, DesktopUpdateService, isValidFullSemver } from "./update-service.js";
+
+test("SemVer parser and comparator handle stable and prerelease versions", () => {
+  assert.equal(isValidFullSemver("0.3.10"), true);
+  assert.equal(isValidFullSemver("1.2.3-beta.1+build.4"), true);
+  assert.equal(isValidFullSemver("0.3"), false);
+  assert.equal(isValidFullSemver("1.0.0-01"), false);
+  assert.equal(compareSemver("0.3.9", "0.3.10"), -1);
+  assert.equal(compareSemver("0.3.10", "0.3.10"), 0);
+  assert.equal(compareSemver("0.3.10-beta.1", "0.3.10"), -1);
+  assert.equal(compareSemver("0.3.10-beta.2", "0.3.10-beta.10"), -1);
+  assert.equal(compareSemver("0.4.0", "0.3.99"), 1);
+});
+
+test("DesktopUpdateService checks /api/releases/latest, detects mandatory updates, and verifies SHA-256 on download", async (t) => {
+  const payload = Buffer.from("fake-hikoo-installer-bytes-v0.3.11");
+  const digest = createHash("sha256").update(payload).digest("hex");
+  let mode: "available" | "required" | "tampered" | "notfound" = "available";
+  let seenClientHeader = "";
+  let seenQuery = "";
+
+  const server = createServer((req, res) => {
+    const reqUrl = new URL(req.url ?? "/", "http://127.0.0.1");
+    seenClientHeader = String(req.headers["x-hikoo-client-version"] ?? "");
+    if (reqUrl.pathname === "/api/releases/latest") {
+      seenQuery = reqUrl.search;
+      if (mode === "notfound") {
+        res.writeHead(404, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ code: "NOT_FOUND" }));
+        return;
+      }
+      const origin = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+      res.writeHead(200, { "Content-Type": "application/json", "X-Hikoo-API-Version": "1" });
+      res.end(JSON.stringify({
+        id: "rel-1",
+        app_code: "desktop-main",
+        channel: "stable",
+        version: "0.3.11",
+        os: "macos",
+        arch: "arm64",
+        download_url: `${origin}/downloads/Hikoo-0.3.11-macos-arm64.dmg`,
+        github_release_url: "https://github.com/hikoohq/vortex-of-ai/releases/tag/v0.3.11",
+        sha256: digest,
+        file_size: payload.length,
+        min_supported_version: mode === "required" ? "0.3.11" : "0.3.9",
+        notes_md: "- Adds verified updates",
+        api_version: "1",
+      }));
+      return;
+    }
+    if (reqUrl.pathname === "/downloads/Hikoo-0.3.11-macos-arm64.dmg") {
+      const body = mode === "tampered" ? Buffer.from("tampered-hikoo-installer-bytes-v0!") : payload;
+      res.writeHead(200, { "Content-Type": "application/octet-stream", "Content-Length": String(body.length) });
+      res.end(body);
+      return;
+    }
+    res.writeHead(404).end();
+  });
+
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => new Promise<void>((resolve) => server.close(() => resolve())));
+  const origin = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  const downloadsDir = await mkdtemp(join(tmpdir(), "hikoo-update-test-"));
+  t.after(() => rm(downloadsDir, { recursive: true, force: true }));
+
+  const opened: string[] = [];
+  const revealed: string[] = [];
+  const svc = new DesktopUpdateService({
+    currentVersion: "0.3.10",
+    origin,
+    platform: "darwin",
+    arch: "arm64",
+    downloadsDir,
+    allowLoopbackHttp: true,
+    openPath: async (p) => { opened.push(p); return ""; },
+    showItemInFolder: (p) => { revealed.push(p); },
+  });
+
+  // 1. Optional update available
+  const s1 = await svc.checkForUpdates();
+  assert.equal(seenClientHeader, "0.3.10");
+  assert.match(seenQuery, /app_code=desktop-main/);
+  assert.match(seenQuery, /os=macos/);
+  assert.match(seenQuery, /arch=arm64/);
+  assert.equal(s1.status, "update-available");
+  assert.equal(s1.latest?.version, "0.3.11");
+  assert.equal(s1.minSupportedVersion, "0.3.9");
+
+  // 2. Tampered download is rejected and temporary .part file is cleaned up
+  mode = "tampered";
+  await assert.rejects(() => svc.downloadVerifiedUpdate(), /SHA-256 verification/);
+  assert.equal(svc.getState().downloadState, "error");
+  assert.deepEqual(await readdir(join(downloadsDir, "hikoo-updates")), []);
+
+  // 3. Valid download succeeds, matches SHA-256, and can be opened/revealed
+  mode = "available";
+  const s2 = await svc.downloadVerifiedUpdate();
+  assert.equal(s2.downloadState, "verified");
+  assert.equal(s2.verifiedSha256, digest);
+  assert.ok(s2.downloadedPath);
+  assert.deepEqual(await readFile(s2.downloadedPath!), payload);
+  await svc.openDownloadedUpdate();
+  svc.revealDownloadedUpdate();
+  assert.deepEqual(opened, [s2.downloadedPath]);
+  assert.deepEqual(revealed, [s2.downloadedPath]);
+
+  // 4. Mandatory update detected when currentVersion < min_supported_version
+  mode = "required";
+  const s3 = await svc.checkForUpdates();
+  assert.equal(s3.status, "update-required");
+  assert.equal(s3.minSupportedVersion, "0.3.11");
+
+  // 5. 404 yields unavailable without throwing
+  mode = "notfound";
+  const s4 = await svc.checkForUpdates();
+  assert.equal(s4.status, "unavailable");
+});
+
+test("DesktopUpdateService verifies Ed25519 release signatures and OS code signatures before accepting updates", async (t) => {
+  const tmpDir = await mkdtemp(join(tmpdir(), "hikoo-update-sig-test-"));
+  t.after(() => rm(tmpDir, { recursive: true, force: true }));
+
+  const { publicKey, privateKey } = generateKeyPairSync("ed25519");
+  const pubPem = publicKey.export({ type: "spki", format: "pem" }).toString();
+  const payload = Buffer.from("signed-hikoo-installer-bytes-v0.4.0");
+  const goodSha = createHash("sha256").update(payload).digest("hex");
+  const validSig = cryptoSign(
+    null,
+    buildReleaseSignaturePayload({ appCode: "desktop-main", channel: "stable", version: "0.4.0", os: "macos", arch: "arm64" }, goodSha),
+    privateKey,
+  ).toString("base64");
+
+  let servedSig: string | undefined = validSig;
+  const server = createServer((req, res) => {
+    const url = new URL(req.url ?? "/", "http://127.0.0.1");
+    if (url.pathname === "/api/releases/latest") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({
+        id: "rel-signed",
+        app_code: "desktop-main",
+        channel: "stable",
+        version: "0.4.0",
+        os: "macos",
+        arch: "arm64",
+        download_url: `${origin}/downloads/Hikoo-0.4.0.dmg`,
+        sha256: goodSha,
+        ...(servedSig ? { signature: servedSig } : {}),
+        file_size: payload.length,
+        update_available: true,
+      }));
+      return;
+    }
+    if (url.pathname === "/downloads/Hikoo-0.4.0.dmg") {
+      res.writeHead(200, { "Content-Type": "application/octet-stream", "Content-Length": String(payload.length) });
+      res.end(payload);
+      return;
+    }
+    res.writeHead(404).end();
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => new Promise<void>((resolve) => server.close(() => resolve())));
+  const address = server.address() as AddressInfo;
+  const origin = `http://127.0.0.1:${address.port}`;
+
+  // 1. Missing signature fails closed when releasePublicKeyPem is configured
+  servedSig = undefined;
+  const svcNoSig = new DesktopUpdateService({
+    currentVersion: "0.3.10",
+    origin,
+    platform: "darwin",
+    arch: "arm64",
+    downloadsDir: tmpDir,
+    allowLoopbackHttp: true,
+    releasePublicKeyPem: pubPem,
+  });
+  await svcNoSig.checkForUpdates();
+  await assert.rejects(() => svcNoSig.downloadVerifiedUpdate(), /Ed25519 release signature/);
+
+  // 2. Valid Ed25519 signature + failing OS signature hook fails closed
+  servedSig = validSig;
+  const svcBadOs = new DesktopUpdateService({
+    currentVersion: "0.3.10",
+    origin,
+    platform: "darwin",
+    arch: "arm64",
+    downloadsDir: tmpDir,
+    allowLoopbackHttp: true,
+    releasePublicKeyPem: pubPem,
+    verifyOsSignature: async () => { throw new Error("untrusted developer cert"); },
+  });
+  await svcBadOs.checkForUpdates();
+  await assert.rejects(() => svcBadOs.downloadVerifiedUpdate(), /OS code-signature verification/);
+
+  // 3. Valid Ed25519 signature + passing OS signature succeeds
+  let osVerifiedPath = "";
+  const svcGood = new DesktopUpdateService({
+    currentVersion: "0.3.10",
+    origin,
+    platform: "darwin",
+    arch: "arm64",
+    downloadsDir: tmpDir,
+    allowLoopbackHttp: true,
+    releasePublicKeyPem: pubPem,
+    verifyOsSignature: async (p) => { osVerifiedPath = p; },
+  });
+  await svcGood.checkForUpdates();
+  const dl = await svcGood.downloadVerifiedUpdate();
+  assert.equal(dl.downloadState, "verified");
+  assert.ok(osVerifiedPath.includes(".part-"));
+  assert.ok(dl.downloadedPath && existsSync(dl.downloadedPath));
+});

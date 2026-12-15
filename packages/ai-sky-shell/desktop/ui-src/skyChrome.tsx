@@ -1,0 +1,301 @@
+import { useEffect } from "react";
+import type { UiBridge, UiPreferences } from "@hikoo-core/ai-law-contracts";
+import { theme, tr } from "@hikoo-core/ai-weaver-ui";
+import {
+  Button,
+  EmptyState,
+  formatNotificationBadgeCount,
+  formatVortexError,
+  Notice,
+  useUiLocale,
+} from "@hikoo-core/ai-weaver-ui/react";
+import type { TerminalDockSummary } from "./TerminalDock.js";
+import {
+  fullPageTitle,
+  isSlotInstalled,
+  slotDescription,
+  slotForPageId,
+  slotTitle,
+  toolForSlot,
+  type ShellBookmarkSlot,
+  type ToolEntry,
+} from "./types.js";
+
+const SKELETON_LINES = ["title", "", "mid", "", "short"];
+
+export function useSkyChrome({
+  activePageId,
+  activePageRef,
+  tools,
+  toolsRef,
+  locale,
+  resolvedTheme,
+  windowFrame,
+  windowFrameRef,
+  bridge,
+  setPreferences,
+  terminalSummary,
+  notificationSummary,
+  serviceOffline = false,
+  onToggleNotifications,
+  onToggleTerminal,
+  onError,
+}: {
+  activePageId: string;
+  activePageRef: { current: string };
+  tools: readonly ToolEntry[];
+  toolsRef: { current: readonly ToolEntry[] };
+  locale: string;
+  resolvedTheme: "day" | "night";
+  windowFrame: "book" | "borderless";
+  windowFrameRef: { current: "book" | "borderless" };
+  bridge: UiBridge | null;
+  setPreferences: (patch: Partial<UiPreferences>) => Promise<UiPreferences>;
+  terminalSummary?: TerminalDockSummary;
+  notificationSummary?: { open: boolean; unreadCount: number };
+  /** True while the shell has lost its connection to the background service and is retrying. */
+  serviceOffline?: boolean;
+  onToggleNotifications?: () => void;
+  onToggleTerminal?: () => void;
+  onError: (message: string) => void;
+}): void {
+  useEffect(() => {
+    const isNight = resolvedTheme === "night";
+    const isBorderless = windowFrame === "borderless";
+    const appEl = document.getElementById("window-app-label");
+    const pageEl = document.getElementById("window-page-label");
+    const catalogBtn = document.getElementById("catalog-return");
+    const popoutBtn = document.getElementById("btn-popout-tool");
+    const popoutLabel = document.getElementById("popout-tool-label");
+    const notifBtn = document.getElementById("btn-sky-notifications");
+    const notifLabel = document.getElementById("sky-notifications-label");
+    const notifBadge = document.getElementById("sky-notifications-badge");
+    const termBtn = document.getElementById("btn-sky-terminal");
+    const termLabel = document.getElementById("sky-terminal-label");
+    const termBadge = document.getElementById("sky-terminal-badge");
+    const frameBtn = document.getElementById("btn-frame-toggle");
+    const frameLabel = document.getElementById("sky-frame-label");
+    const frameUse = document.querySelector("#sky-frame-icon use");
+    const themeBtn = document.getElementById("btn-sky-theme");
+    const themeLabel = document.getElementById("sky-theme-label");
+    const themeUse = document.querySelector("#sky-theme-icon use");
+
+    if (appEl) appEl.textContent = tr("sky.chrome.appLabel", "HIKOO · 如AI所书");
+    if (pageEl) {
+      pageEl.textContent = serviceOffline
+        ? `${fullPageTitle(activePageId)} · ${tr("sky.chrome.serviceReconnecting", "正在重新连接后台服务…")}`
+        : fullPageTitle(activePageId);
+      pageEl.classList.toggle("is-service-offline", serviceOffline);
+    }
+    if (catalogBtn) {
+      catalogBtn.textContent = tr("sky.chrome.returnCatalog", "回到目录");
+      catalogBtn.hidden = activePageId === "catalog";
+    }
+    const slot = slotForPageId(activePageId);
+    const activeTool = slot ? toolForSlot(tools, slot) : undefined;
+    const canStandalone = Boolean(
+      slot?.canStandalone &&
+        slot.standaloneTarget &&
+        isSlotInstalled(slot, tools) &&
+        (!activeTool?.modes || activeTool.modes.includes("standalone")),
+    );
+    if (popoutBtn) {
+      popoutBtn.hidden = !canStandalone;
+      popoutBtn.title = tr("sky.chrome.popoutTitle", "在独立窗口中打开当前工具");
+    }
+    if (popoutLabel) popoutLabel.textContent = tr("sky.chrome.popoutLabel", "独立窗口");
+    if (notifLabel) notifLabel.textContent = tr("sky.chrome.notificationsLabel", "消息");
+    if (notifBtn) {
+      const open = Boolean(notificationSummary?.open);
+      const unread = notificationSummary?.unreadCount ?? 0;
+      notifBtn.setAttribute("aria-expanded", String(open));
+      notifBtn.setAttribute("aria-pressed", String(open));
+      notifBtn.setAttribute(
+        "aria-label",
+        unread > 0
+          ? tr("sky.chrome.notificationsUnreadAria", "消息中心（{count} 条未读）", { count: unread })
+          : open
+            ? tr("sky.chrome.notificationsHideAria", "收起消息中心")
+            : tr("sky.chrome.notificationsOpenAria", "打开消息中心"),
+      );
+      notifBtn.title = open
+        ? tr("sky.chrome.notificationsHideTitle", "收起消息中心")
+        : tr("sky.chrome.notificationsOpenTitle", "打开消息中心（客户端重启 / 额度预警 / 系统提醒）");
+    }
+    if (notifBadge) {
+      const badgeText = formatNotificationBadgeCount(notificationSummary?.unreadCount ?? 0);
+      notifBadge.hidden = !badgeText;
+      notifBadge.textContent = badgeText;
+    }
+    if (termLabel) termLabel.textContent = tr("sky.chrome.terminalLabel", "终端");
+    if (termBtn) {
+      const open = Boolean(terminalSummary?.open);
+      const externalOnly = bridge?.platform === "win32";
+      termBtn.setAttribute("aria-pressed", String(open));
+      termBtn.setAttribute(
+        "aria-label",
+        externalOnly
+          ? open
+            ? tr("sky.chrome.terminalExternalHideAria", "收起外部终端面板")
+            : tr("sky.chrome.terminalExternalOpenAria", "展开外部终端面板")
+          : open
+            ? tr("sky.chrome.terminalHideAria", "收起内嵌终端面板")
+            : tr("sky.chrome.terminalOpenAria", "展开内嵌终端面板"),
+      );
+      termBtn.title = externalOnly
+        ? open
+          ? tr("sky.chrome.terminalExternalHideTitle", "收起外部终端面板 (Ctrl+`)")
+          : tr("sky.chrome.terminalExternalOpenTitle", "展开外部终端面板 (Ctrl+`)")
+        : open
+          ? tr("sky.chrome.terminalHideTitle", "收起内嵌终端 (Ctrl+` / ⌘J)")
+          : tr("sky.chrome.terminalOpenTitle", "展开内嵌终端 (Ctrl+` / ⌘J)");
+    }
+    if (termBadge) {
+      const count = terminalSummary?.runningCount ?? 0;
+      const tuiCount = terminalSummary?.tuiCount ?? 0;
+      termBadge.hidden = count <= 0;
+      termBadge.textContent = String(count);
+      termBadge.classList.toggle("is-tui", tuiCount > 0);
+    }
+    if (frameLabel) frameLabel.textContent = isBorderless ? tr("sky.chrome.frameBook", "书阁") : tr("sky.chrome.frameBorderless", "无边框");
+    frameUse?.setAttribute("href", `#i-frame-${isBorderless ? "book" : "borderless"}`);
+    if (frameBtn) {
+      frameBtn.setAttribute("aria-pressed", String(isBorderless));
+      frameBtn.setAttribute(
+        "aria-label",
+        isBorderless
+          ? tr("sky.chrome.frameBookAria", "切换回经典书阁边框模式")
+          : tr("sky.chrome.frameBorderlessAria", "切换为简洁无边框高屏效模式"),
+      );
+      frameBtn.title = isBorderless
+        ? tr("sky.chrome.frameBookTitle", "切回经典书阁边框（可在「设置 → 外观与手感」随时调整）")
+        : tr("sky.chrome.frameBorderlessTitle", "切换简洁无边框（高屏效），释放外框留白（可在设置随时切回）");
+    }
+    if (themeLabel) themeLabel.textContent = isNight ? tr("sky.chrome.themeDay", "日间") : tr("sky.chrome.themeNight", "夜间");
+    themeUse?.setAttribute("href", `#i-${isNight ? "sun" : "moon"}`);
+    if (themeBtn) {
+      themeBtn.title = isNight
+        ? tr("sky.chrome.themeDayTitle", "切换日间羊皮纸主题")
+        : tr("sky.chrome.themeNightTitle", "切换夜间靛墨主题");
+    }
+  }, [activePageId, tools, locale, resolvedTheme, windowFrame, terminalSummary, notificationSummary, serviceOffline]);
+
+  useEffect(() => {
+    const popoutBtn = document.getElementById("btn-popout-tool");
+    const notifBtn = document.getElementById("btn-sky-notifications");
+    const termBtn = document.getElementById("btn-sky-terminal");
+    const frameBtn = document.getElementById("btn-frame-toggle");
+    const themeBtn = document.getElementById("btn-sky-theme");
+    const onPopout = () => {
+      const slot = slotForPageId(activePageRef.current);
+      if (slot?.canStandalone && slot.standaloneTarget && isSlotInstalled(slot, toolsRef.current) && bridge) {
+        void bridge.invoke("shell.openTool", { pluginId: slot.standaloneTarget }).catch((error) => {
+          onError(formatVortexError(error));
+        });
+      }
+    };
+    const onNotificationsToggle = () => {
+      onToggleNotifications?.();
+    };
+    const onTerminalToggle = () => {
+      onToggleTerminal?.();
+    };
+    const onFrameToggle = () => {
+      const next = windowFrameRef.current === "borderless" ? "book" : "borderless";
+      void setPreferences({ windowFrame: next });
+    };
+    const onThemeToggle = () => {
+      const next = theme.mode() === "night" ? "day" : "night";
+      void setPreferences({ theme: next });
+    };
+    popoutBtn?.addEventListener("click", onPopout);
+    notifBtn?.addEventListener("click", onNotificationsToggle);
+    termBtn?.addEventListener("click", onTerminalToggle);
+    frameBtn?.addEventListener("click", onFrameToggle);
+    themeBtn?.addEventListener("click", onThemeToggle);
+    return () => {
+      popoutBtn?.removeEventListener("click", onPopout);
+      notifBtn?.removeEventListener("click", onNotificationsToggle);
+      termBtn?.removeEventListener("click", onTerminalToggle);
+      frameBtn?.removeEventListener("click", onFrameToggle);
+      themeBtn?.removeEventListener("click", onThemeToggle);
+    };
+  }, [bridge, setPreferences, toolsRef, activePageRef, windowFrameRef, onToggleNotifications, onToggleTerminal, onError]);
+}
+
+export function EmbeddedPlaceholder({
+  slot,
+  installed,
+  hasViews,
+  loadError,
+  onOpenTool,
+  onOpenPlugins,
+  onRetry,
+}: {
+  slot: ShellBookmarkSlot;
+  installed: boolean;
+  hasViews: boolean;
+  loadError?: string;
+  onOpenTool: (targetId: string) => void;
+  onOpenPlugins: () => void;
+  onRetry?: () => void;
+}) {
+  useUiLocale();
+  const title = slotTitle(slot);
+  const desc = slotDescription(slot);
+
+  return (
+    <div className="hikoo-embed-placeholder">
+      <div className="hikoo-embed-placeholder-inner">
+        {!installed ? (
+          <EmptyState
+            center
+            title={tr("sky.chrome.notInstalledTitle", "尚未安装「{title}」", { title })}
+            text={desc}
+            actions={
+              <Button size="small" variant="primary" onClick={onOpenPlugins}>
+                {tr("sky.chrome.installInPlugins", "前往插件管理安装")}
+              </Button>
+            }
+          />
+        ) : !hasViews ? (
+          <EmptyState
+            center
+            title={title}
+            text={tr("sky.chrome.desktopOnly", "嵌入视图需要在 Hikoo 桌面壳内运行。")}
+          />
+        ) : loadError ? (
+          <Notice
+            tone="error"
+            title={tr("sky.chrome.loadFailed", "无法加载插件页面")}
+            text={loadError}
+            actions={
+              <>
+                {onRetry && (
+                  <Button size="small" variant="primary" onClick={onRetry}>
+                    {tr("sky.chrome.reload", "重新载入")}
+                  </Button>
+                )}
+                {slot.canStandalone && slot.standaloneTarget && (
+                  <Button size="small" onClick={() => onOpenTool(slot.standaloneTarget!)}>
+                    {tr("sky.chrome.tryStandalone", "尝试独立窗口打开")}
+                  </Button>
+                )}
+              </>
+            }
+          />
+        ) : (
+          <div
+            className="sp-skeleton"
+            role="status"
+            aria-label={tr("sky.chrome.loadingPage", "正在载入书页…")}
+          >
+            {SKELETON_LINES.map((kind, idx) => (
+              <span key={idx} className={`sp-skeleton-line${kind ? ` is-${kind}` : ""}`} />
+            ))}
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}

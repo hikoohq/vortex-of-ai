@@ -1,0 +1,303 @@
+/* #6 Dedicated TranscriptReaderPage (100% --sp-* semantic tokens, HEX_COUNT = 0, single primary scroll, dual reduced-motion). */
+
+@keyframes sp-reader-enter {
+  from {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.sp-reader-page {
+  container: sp-reader / inline-size;
+  position: absolute;
+  inset: 0;
+  z-index: 40;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+  border: 1px solid var(--sp-line);
+  border-radius: var(--sp-radius-m);
+  background: var(--sp-paper);
+  color: var(--sp-ink);
+  animation: sp-reader-enter 135ms var(--sp-ease-out-fast, cubic-bezier(0.23, 1, 0.32, 1)) both;
+}
+
+.sp-reader-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px 12px;
+  flex: none;
+  min-height: 48px;
+  padding: 6px 14px;
+  border-bottom: 1px solid var(--sp-line);
+  background: var(--sp-paper-raised);
+  min-width: 0;
+}
+
+.sp-reader-lead {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: 1 1 160px;
+  min-width: min(160px, 100%);
+}
+
+.sp-reader-back {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex: none;
+  height: var(--sp-control-height-small, 26px);
+  padding: 0 9px 0 6px;
+  border: 1px solid var(--sp-line-strong);
+  border-radius: var(--sp-radius-m);
+  background: var(--sp-paper);
+  color: var(--sp-ink);
+  font-family: inherit;
+  font-size: var(--sp-text-data, 0.8125rem);
+  font-weight: 500;
+  white-space: nowrap;
+  cursor: pointer;
+  transition:
+    background-color 130ms ease,
+    border-color 130ms ease,
+    transform 130ms var(--sp-ease-out-fast, cubic-bezier(0.23, 1, 0.32, 1));
+}
+
+.sp-reader-back:active {
+  transform: scale(0.97);
+}
+
+.sp-reader-back:focus-visible,
+.sp-reader-meta-pill.is-interactive:focus-visible {
+  outline: 2px solid var(--sp-focus);
+  outline-offset: 1px;
+}
+
+.sp-reader-icon {
+  width: 15px;
+  height: 15px;
+  flex: none;
+}
+
+.sp-reader-sep {
+  width: 1px;
+  height: 16px;
+  flex: none;
+  background: var(--sp-line-strong);
+}
+
+.sp-reader-title {
+  margin: 0;
+  flex: 0 1 auto;
+  min-width: min(72px, 100%);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--sp-ink);
+  font-family: var(--sp-font-body, inherit);
+  font-size: var(--sp-text-body, 0.9375rem);
+  font-weight: 600;
+  line-height: 1.3;
+}
+
+.sp-reader-meta-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 300px;
+  height: 24px;
+  padding: 0 8px;
+  border: 1px solid var(--sp-line);
+  border-radius: 999px;
+  background: var(--sp-pane-tint);
+  color: var(--sp-ink-2);
+  font-family: inherit;
+  font-size: var(--sp-text-data-tiny, 0.6875rem);
+  font-variant-numeric: tabular-nums;
+  line-height: 1;
+}
+
+.sp-reader-meta-pill.is-interactive {
+  cursor: pointer;
+  transition:
+    background-color 130ms ease,
+    border-color 130ms ease,
+    color 130ms ease,
+    transform 130ms var(--sp-ease-out-fast, cubic-bezier(0.23, 1, 0.32, 1));
+}
+
+.sp-reader-meta-pill.is-interactive:active {
+  transform: scale(0.97);
+}
+
+.sp-reader-meta-pill.is-open {
+  border-color: var(--sp-line-gold);
+  background: var(--sp-selected);
+  color: var(--sp-ink);
+}
+
+.sp-reader-meta-text {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.sp-reader-chevron {
+  width: 12px;
+  height: 12px;
+  flex: none;
+  transition: transform 140ms var(--sp-ease-out-fast, cubic-bezier(0.23, 1, 0.32, 1));
+}
+
+.sp-reader-meta-pill.is-open .sp-reader-chevron {
+  transform: scaleY(-1);
+}
+
+.sp-reader-tools {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px;
+  flex: 0 1 auto;
+  min-width: 0;
+}
+
+.sp-reader-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.sp-reader-meta-drawer {
+  flex: none;
+  max-height: min(40vh, 300px);
+  overflow-x: hidden;
+  overflow-y: auto;
+  border-bottom: 1px solid var(--sp-line);
+  background: var(--sp-pane-tint);
+  animation: sp-reader-enter 120ms var(--sp-ease-out-fast, cubic-bezier(0.23, 1, 0.32, 1)) both;
+}
+
+.sp-reader-meta-drawer-inner {
+  max-width: 960px;
+  margin-inline: auto;
+  padding: 12px clamp(14px, 2.4vw, 24px);
+  display: grid;
+  gap: 10px;
+  min-width: 0;
+}
+
+.sp-reader-meta-drawer-inner .sp-props {
+  padding: 0;
+  border-bottom: 0;
+}
+
+/* Single primary scroll container for the entire reading surface */
+.sp-reader-body {
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 0;
+  overflow-x: hidden;
+  overflow-y: auto;
+  background: var(--sp-paper);
+}
+
+.sp-reader-inner {
+  box-sizing: border-box;
+  min-width: 0;
+  width: 100%;
+  padding: 18px clamp(14px, 2.8vw, 28px) 32px;
+}
+
+.sp-reader-inner--reading {
+  max-width: 860px;
+  margin-inline: auto;
+}
+
+.sp-reader-inner--full {
+  max-width: none;
+}
+
+.sp-reader-inner--full .spt-root[data-spt-layout="bubble"] .spt-body {
+  max-width: min(84%, 64rem);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .sp-reader-back:hover {
+    border-color: var(--sp-line-hover, var(--sp-line-strong));
+    background: var(--sp-raised-hover, var(--sp-paper-raised));
+  }
+
+  .sp-reader-meta-pill.is-interactive:hover {
+    border-color: var(--sp-line-strong);
+    color: var(--sp-ink);
+  }
+}
+
+@container sp-reader (max-width: 680px) {
+  .sp-reader-bar {
+    padding: 6px 10px;
+  }
+
+  .sp-reader-meta-pill {
+    max-width: 180px;
+  }
+
+  .sp-reader-width-toggle {
+    display: none;
+  }
+
+  .sp-reader-tools {
+    justify-content: flex-start;
+  }
+
+  .sp-reader-inner {
+    padding: 14px 12px 24px;
+  }
+}
+
+@media (pointer: coarse) {
+  .sp-reader-back {
+    min-height: 40px;
+    height: auto;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .sp-reader-page,
+  .sp-reader-meta-drawer {
+    animation: none !important;
+  }
+
+  .sp-reader-back,
+  .sp-reader-meta-pill,
+  .sp-reader-chevron {
+    transition: none !important;
+  }
+}
+
+:root[data-sp-reduced-motion="true"] .sp-reader-page,
+:root[data-sp-reduced-motion="true"] .sp-reader-meta-drawer {
+  animation: none !important;
+}
+
+:root[data-sp-reduced-motion="true"] .sp-reader-back,
+:root[data-sp-reduced-motion="true"] .sp-reader-meta-pill,
+:root[data-sp-reduced-motion="true"] .sp-reader-chevron {
+  transition: none !important;
+}

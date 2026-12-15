@@ -1,0 +1,96 @@
+/* 2.0 project-wide overlay scrollbars (see initOverlayScrollbars).
+   Imported by theme.css so every page that loads the theme gets them.
+   Native bars are hidden only once the script marks the root, so pages that
+   never start it keep their native scrollbars. Track: fully transparent. */
+
+:root {
+  --sp-scrollbar-thumb: linear-gradient(180deg, var(--sp-line-gold), var(--sp-gold));
+  --sp-scrollbar-thumb-x: linear-gradient(90deg, var(--sp-line-gold), var(--sp-gold));
+  --sp-scrollbar-edge: color-mix(in srgb, var(--sp-paper-raised) 66%, transparent);
+}
+
+:root[data-sp-theme="night"] {
+  --sp-scrollbar-thumb: linear-gradient(180deg, var(--sp-action-hover), var(--sp-action));
+  --sp-scrollbar-thumb-x: linear-gradient(90deg, var(--sp-action-hover), var(--sp-action));
+  --sp-scrollbar-edge: color-mix(in srgb, var(--sp-paper-sunken) 60%, transparent);
+}
+
+:root[data-sp-scrollbars="overlay"],
+:root[data-sp-scrollbars="overlay"] * {
+  scrollbar-width: none;
+}
+
+:root[data-sp-scrollbars="overlay"] ::-webkit-scrollbar {
+  display: none;
+  width: 0;
+  height: 0;
+  background: transparent;
+}
+
+.sp-scrollbar {
+  position: fixed;
+  z-index: 2300;
+  box-sizing: border-box;
+  width: 9px;
+  background: transparent;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 260ms ease;
+}
+
+.sp-scrollbar--x {
+  width: auto;
+  height: 9px;
+}
+
+.sp-scrollbar.is-visible,
+.sp-scrollbar.is-dragging {
+  opacity: 1;
+  pointer-events: auto;
+  transition-duration: 120ms;
+}
+
+.sp-scrollbar[hidden] { display: none; }
+
+.sp-scrollbar-thumb {
+  position: absolute;
+  top: 0;
+  right: 2px;
+  width: 5px;
+  min-height: 24px;
+  border-radius: 999px;
+  background: var(--sp-scrollbar-thumb);
+  box-shadow: 0 0 0 1px var(--sp-scrollbar-edge);
+  opacity: .82;
+  transition: width 120ms ease, opacity 120ms ease;
+}
+
+.sp-scrollbar--x .sp-scrollbar-thumb {
+  top: auto;
+  right: auto;
+  bottom: 2px;
+  left: 0;
+  width: auto;
+  height: 5px;
+  min-height: 0;
+  min-width: 24px;
+  background: var(--sp-scrollbar-thumb-x);
+  transition: height 120ms ease, opacity 120ms ease;
+}
+
+.sp-scrollbar:hover .sp-scrollbar-thumb,
+.sp-scrollbar.is-dragging .sp-scrollbar-thumb {
+  width: 7px;
+  opacity: 1;
+}
+
+.sp-scrollbar--x:hover .sp-scrollbar-thumb,
+.sp-scrollbar--x.is-dragging .sp-scrollbar-thumb {
+  width: auto;
+  height: 7px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .sp-scrollbar,
+  .sp-scrollbar-thumb { transition: none; }
+}

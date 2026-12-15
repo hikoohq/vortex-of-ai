@@ -1,0 +1,685 @@
+import { execFile } from "node:child_process";
+import { createHash, verify as cryptoVerify } from "node:crypto";
+import { createWriteStream } from "node:fs";
+import { mkdir, rename, rm } from "node:fs/promises";
+import { request as httpRequest, type IncomingMessage } from "node:http";
+import { request as httpsRequest } from "node:https";
+import { basename, join } from "node:path";
+import { promisify } from "node:util";
+import { failedPrecondition, invalidArgument, unavailable } from "@hikoo-core/ai-law-contracts";
+import { DEFAULT_PLATFORM_ORIGIN } from "@hikoo-core/ai-throne-runtime";
+
+const execFileAsync = promisify(execFile);
+
+export const UPDATE_CHANGED_EVENT = "shell.update.changed";
+
+export type UpdateChannel = "stable" | "beta";
+export type UpdateCheckStatus =
+  | "idle"
+  | "checking"
+  | "up-to-date"
+  | "update-available"
+  | "update-required"
+  | "unavailable"
+  | "error";
+export type UpdateDownloadState = "idle" | "downloading" | "verified" | "error";
+
+export interface LatestReleaseInfo {
+  id: string;
+  appCode: string;
+  channel: UpdateChannel;
+  version: string;
+  os: string;
+  arch: string;
+  downloadUrl: string;
+  githubReleaseUrl?: string;
+  sha256: string;
+  signature?: string;
+  fileSize?: number;
+  minSupportedVersion?: string;
+  notesMd?: string;
+  publishedAt?: string;
+  apiVersion?: string;
+}
+
+export interface DesktopUpdateState {
+  currentVersion: string;
+  appCode: string;
+  channel: UpdateChannel;
+  os: string;
+  arch: string;
+  origin: string;
+  downloadPageUrl: string;
+  status: UpdateCheckStatus;
+  latest?: LatestReleaseInfo;
+  minSupportedVersion?: string;
+  checkedAt?: string;
+  error?: string;
+  downloadState: UpdateDownloadState;
+  downloadedBytes: number;
+  totalBytes: number;
+  downloadedPath?: string;
+  verifiedSha256?: string;
+  downloadError?: string;
+}
+
+export interface DesktopUpdateServiceOptions {
+  currentVersion: string;
+  standalonePlugin?: string;
+  origin?: string;
+  channel?: UpdateChannel;
+  platform?: NodeJS.Platform;
+  arch?: string;
+  downloadsDir: string;
+  allowLoopbackHttp?: boolean;
+  /** Optional Ed25519 SPKI PEM public key used to verify release metadata signatures independently of the API host. */
+  releasePublicKeyPem?: string;
+  /** Require a valid Ed25519 release signature before accepting a downloaded update. */
+  requireSignature?: boolean;
+  /** Optional OS native code-signature verifier (defaults to platform verifier when verifyNativeSignature is true). */
+  verifyOsSignature?: (filePath: string, platform: NodeJS.Platform) => Promise<void>;
+  /** When true, runs native OS code-signature verification (codesign/spctl on macOS, Authenticode on Windows). */
+  verifyNativeSignature?: boolean;
+  onChange?: (state: DesktopUpdateState) => void;
+  openPath?: (filePath: string) => Promise<string>;
+  showItemInFolder?: (filePath: string) => void;
+}
+
+const PLUGIN_TO_APP_CODE: Record<string, string> = {
+  "hikoo.as-ai-has-written": "sub-as-ai-has-written",
+  "hikoo.gate-of-ai": "sub-gateway",
+  "hikoo.hand-of-ai": "sub-skill-mcp",
+  "hikoo.path-of-ai": "sub-identity",
+  "hikoo.echoes-of-ai": "sub-session",
+  "hikoo.library-of-ai": "sub-workspace",
+};
+
+const SEMVER_RE = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/;
+const SHA256_RE = /^[0-9a-f]{64}$/i;
+const MAX_METADATA_BYTES = 256 * 1024;
+const MAX_DOWNLOAD_BYTES = 1024 * 1024 * 1024; // 1 GiB safety cap
+const MAX_REDIRECTS = 5;
+
+export function mapAppCode(standalonePlugin?: string): string {
+  const key = standalonePlugin?.trim();
+  return (key && PLUGIN_TO_APP_CODE[key]) || "desktop-main";
+}
+
+export function mapReleasePlatform(platform: NodeJS.Platform = process.platform): "macos" | "windows" | "linux" {
+  if (platform === "darwin") return "macos";
+  if (platform === "win32") return "windows";
+  return "linux";
+}
+
+export function mapReleaseArch(arch: string = process.arch): "arm64" | "x64" {
+  return arch === "arm64" ? "arm64" : "x64";
+}
+
+export function isValidFullSemver(raw: string): boolean {
+  const trimmed = raw.trim().replace(/^v/, "");
+  const m = SEMVER_RE.exec(trimmed);
+  if (!m) return false;
+  if (m[4]) {
+    for (const id of m[4].split(".")) {
+      if (/^\d+$/.test(id) && id.length > 1 && id.startsWith("0")) return false;
+    }
+  }
+  return true;
+}
+
+export function compareSemver(aRaw: string, bRaw: string): number {
+  const aMatch = SEMVER_RE.exec(aRaw.trim().replace(/^v/, ""));
+  const bMatch = SEMVER_RE.exec(bRaw.trim().replace(/^v/, ""));
+  if (!aMatch || !bMatch) throw invalidArgument("Expected valid SemVer strings for comparison.");
+  for (let i = 1; i <= 3; i++) {
+    const diff = Number(aMatch[i]) - Number(bMatch[i]);
+    if (diff !== 0) return diff < 0 ? -1 : 1;
+  }
+  const aPre = aMatch[4];
+  const bPre = bMatch[4];
+  if (!aPre && !bPre) return 0;
+  if (!aPre) return 1;
+  if (!bPre) return -1;
+  const aParts = aPre.split(".");
+  const bParts = bPre.split(".");
+  const len = Math.max(aParts.length, bParts.length);
+  for (let i = 0; i < len; i++) {
+    if (i >= aParts.length) return -1;
+    if (i >= bParts.length) return 1;
+    const ap = aParts[i]!;
+    const bp = bParts[i]!;
+    if (ap === bp) continue;
+    const aNum = /^\d+$/.test(ap);
+    const bNum = /^\d+$/.test(bp);
+    if (aNum && bNum) return Number(ap) < Number(bp) ? -1 : 1;
+    if (aNum) return -1;
+    if (bNum) return 1;
+    return ap < bp ? -1 : 1;
+  }
+  return 0;
+}
+
+function isLoopback(hostname: string): boolean {
+  return hostname === "127.0.0.1" || hostname === "localhost" || hostname === "::1" || hostname === "[::1]";
+}
+
+function normalizeOrigin(raw: string | undefined, allowLoopback: boolean): { origin: string; allowLoopbackHttp: boolean } {
+  const candidate = (raw?.trim() || DEFAULT_PLATFORM_ORIGIN).replace(/\/+$/, "");
+  const url = new URL(candidate);
+  const loopback = isLoopback(url.hostname);
+  if (url.protocol !== "https:" && !(url.protocol === "http:" && loopback && allowLoopback)) {
+    throw invalidArgument("Update origin must use HTTPS (or loopback HTTP in test mode).");
+  }
+  if (url.username || url.password) throw invalidArgument("Update origin must not embed credentials.");
+  return { origin: url.origin, allowLoopbackHttp: url.protocol === "http:" && loopback };
+}
+
+function validateReleaseUrl(raw: string, allowLoopbackHttp: boolean): URL {
+  const url = new URL(raw);
+  if (url.username || url.password) throw failedPrecondition("Release download URL must not contain credentials.");
+  if (url.protocol === "https:") return url;
+  if (url.protocol === "http:" && allowLoopbackHttp && isLoopback(url.hostname)) return url;
+  throw failedPrecondition("Release download URL must use HTTPS.");
+}
+
+function safeDownloadFilename(url: URL, version: string, osName: string, arch: string): string {
+  const rawName = basename(decodeURIComponent(url.pathname || "")).replace(/[^A-Za-z0-9._-]/g, "_");
+  if (rawName && rawName !== "." && rawName !== ".." && rawName.length <= 160 && /\.[A-Za-z0-9]+$/.test(rawName)) {
+    return rawName;
+  }
+  const ext = osName === "macos" ? "dmg" : osName === "windows" ? "exe" : "tar.gz";
+  return `Hikoo-${version}-${osName}-${arch}.${ext}`;
+}
+
+function fetchJson(
+  url: URL,
+  headers: Record<string, string>,
+  timeoutMs = 15_000,
+): Promise<{ status: number; body: unknown; headers: IncomingMessage["headers"] }> {
+  const client = url.protocol === "https:" ? httpsRequest : httpRequest;
+  return new Promise((resolvePromise, reject) => {
+    const req = client(url, {
+      agent: false,
+      method: "GET",
+      headers: { Accept: "application/json", ...headers },
+      timeout: timeoutMs,
+      rejectUnauthorized: true,
+    }, (res) => {
+      const chunks: Buffer[] = [];
+      let total = 0;
+      res.on("data", (chunk: Buffer) => {
+        total += chunk.length;
+        if (total > MAX_METADATA_BYTES) {
+          req.destroy();
+          reject(unavailable("Update metadata response exceeded size limit."));
+          return;
+        }
+        chunks.push(chunk);
+      });
+      res.once("error", reject);
+      res.once("end", () => {
+        const text = Buffer.concat(chunks).toString("utf8").trim();
+        let parsed: unknown = null;
+        if (text) {
+          try { parsed = JSON.parse(text); } catch { parsed = text; }
+        }
+        resolvePromise({ status: res.statusCode ?? 0, body: parsed, headers: res.headers });
+      });
+    });
+    req.once("timeout", () => {
+      req.destroy(unavailable("Checking for updates timed out."));
+    });
+    req.once("error", reject);
+    req.end();
+  });
+}
+
+function openStreamWithRedirects(
+  url: URL,
+  allowLoopbackHttp: boolean,
+  headers: Record<string, string>,
+  redirectsLeft = MAX_REDIRECTS,
+): Promise<IncomingMessage> {
+  const client = url.protocol === "https:" ? httpsRequest : httpRequest;
+  return new Promise((resolvePromise, reject) => {
+    const req = client(url, {
+      agent: false,
+      method: "GET",
+      headers,
+      timeout: 30_000,
+      rejectUnauthorized: true,
+    }, (res) => {
+      const code = res.statusCode ?? 0;
+      if (code >= 300 && code < 400 && res.headers.location) {
+        res.resume();
+        if (redirectsLeft <= 0) {
+          reject(unavailable("Too many redirects while downloading update."));
+          return;
+        }
+        let next: URL;
+        try {
+          next = validateReleaseUrl(new URL(res.headers.location, url).toString(), allowLoopbackHttp);
+        } catch (error) {
+          reject(error);
+          return;
+        }
+        openStreamWithRedirects(next, allowLoopbackHttp, headers, redirectsLeft - 1).then(resolvePromise, reject);
+        return;
+      }
+      if (code !== 200) {
+        res.resume();
+        reject(unavailable(`Update download returned HTTP ${code}.`));
+        return;
+      }
+      resolvePromise(res);
+    });
+    req.once("timeout", () => req.destroy(unavailable("Update download timed out.")));
+    req.once("error", reject);
+    req.end();
+  });
+}
+
+export function buildReleaseSignaturePayload(
+  release: Pick<LatestReleaseInfo, "appCode" | "channel" | "version" | "os" | "arch">,
+  sha256Hex: string,
+): Buffer {
+  return Buffer.from(
+    `hikoo-release-v1\n${release.appCode}\n${release.channel}\n${release.version}\n${release.os}\n${release.arch}\n${sha256Hex.toLowerCase()}\n`,
+    "utf8",
+  );
+}
+
+export function verifyReleaseEd25519Signature(
+  release: Pick<LatestReleaseInfo, "appCode" | "channel" | "version" | "os" | "arch" | "signature">,
+  actualSha256: string,
+  publicKeyPem: string,
+): boolean {
+  const sig = release.signature?.trim();
+  if (!sig || !publicKeyPem.trim()) return false;
+  try {
+    const payload = buildReleaseSignaturePayload(release, actualSha256);
+    const sigBuf = Buffer.from(sig, "base64");
+    if (sigBuf.length === 0) return false;
+    return cryptoVerify(null, payload, publicKeyPem, sigBuf);
+  } catch {
+    return false;
+  }
+}
+
+export async function verifyNativeInstallerSignature(
+  filePath: string,
+  platform: NodeJS.Platform = process.platform,
+): Promise<void> {
+  if (platform === "darwin") {
+    if (filePath.endsWith(".dmg")) {
+      await execFileAsync("spctl", ["--assess", "--type", "open", "--context", "context:primary-signature", "-v", filePath], { timeout: 30_000 });
+      return;
+    }
+    await execFileAsync("codesign", ["--verify", "--deep", "--strict", filePath], { timeout: 30_000 });
+    return;
+  }
+  if (platform === "win32") {
+    const escaped = filePath.replace(/'/g, "''");
+    const { stdout } = await execFileAsync(
+      "powershell",
+      ["-NoProfile", "-NonInteractive", "-Command", `(Get-AuthenticodeSignature -FilePath '${escaped}').Status`],
+      { timeout: 30_000 },
+    );
+    if (stdout.trim() !== "Valid") {
+      throw new Error(`Windows Authenticode signature status is "${stdout.trim() || "Unknown"}"`);
+    }
+  }
+}
+
+export class DesktopUpdateService {
+  private readonly allowLoopbackHttp: boolean;
+  private readonly downloadsDir: string;
+  private readonly platform: NodeJS.Platform;
+  private readonly releasePublicKeyPem?: string;
+  private readonly requireSignature: boolean;
+  private readonly verifyOsSignatureFn?: (filePath: string, platform: NodeJS.Platform) => Promise<void>;
+  private readonly onChange?: (state: DesktopUpdateState) => void;
+  private readonly openPathFn?: (filePath: string) => Promise<string>;
+  private readonly showItemInFolderFn?: (filePath: string) => void;
+  private state: DesktopUpdateState;
+  private checkInFlight?: Promise<DesktopUpdateState>;
+  private downloadInFlight?: Promise<DesktopUpdateState>;
+
+  constructor(options: DesktopUpdateServiceOptions) {
+    const currentVersion = options.currentVersion.trim().replace(/^v/, "");
+    if (!isValidFullSemver(currentVersion)) {
+      throw invalidArgument(`Invalid currentVersion "${options.currentVersion}".`);
+    }
+    const envOrigin = process.env.HIKOO_MARKET_ORIGIN;
+    const allowLoopback = options.allowLoopbackHttp ?? Boolean(envOrigin && /^http:\/\/(127\.0\.0\.1|localhost)(:\d+)?/.test(envOrigin));
+    const normalized = normalizeOrigin(options.origin ?? envOrigin, allowLoopback);
+    this.allowLoopbackHttp = normalized.allowLoopbackHttp;
+    this.downloadsDir = options.downloadsDir;
+    this.platform = options.platform ?? process.platform;
+    this.releasePublicKeyPem = options.releasePublicKeyPem?.trim() || process.env.HIKOO_RELEASE_PUBLIC_KEY_PEM?.trim() || undefined;
+    this.requireSignature = Boolean(options.requireSignature || this.releasePublicKeyPem);
+    this.verifyOsSignatureFn = options.verifyOsSignature ?? (options.verifyNativeSignature ? verifyNativeInstallerSignature : undefined);
+    this.onChange = options.onChange;
+    this.openPathFn = options.openPath;
+    this.showItemInFolderFn = options.showItemInFolder;
+    const channel: UpdateChannel = options.channel === "beta" || process.env.HIKOO_UPDATE_CHANNEL === "beta" ? "beta" : "stable";
+    const osName = mapReleasePlatform(options.platform);
+    const arch = mapReleaseArch(options.arch);
+    this.state = {
+      currentVersion,
+      appCode: mapAppCode(options.standalonePlugin),
+      channel,
+      os: osName,
+      arch,
+      origin: normalized.origin,
+      downloadPageUrl: `${normalized.origin}/download?channel=${channel}`,
+      status: "idle",
+      downloadState: "idle",
+      downloadedBytes: 0,
+      totalBytes: 0,
+    };
+  }
+
+  getState(): DesktopUpdateState {
+    return {
+      ...this.state,
+      ...(this.state.latest ? { latest: { ...this.state.latest } } : {}),
+    };
+  }
+
+  private updateState(patch: Partial<DesktopUpdateState>): DesktopUpdateState {
+    this.state = { ...this.state, ...patch };
+    const snapshot = this.getState();
+    this.onChange?.(snapshot);
+    return snapshot;
+  }
+
+  async checkForUpdates(options?: { channel?: UpdateChannel }): Promise<DesktopUpdateState> {
+    if (options?.channel && options.channel !== this.state.channel) {
+      if (options.channel !== "stable" && options.channel !== "beta") {
+        throw invalidArgument("Update channel must be stable or beta.");
+      }
+      this.updateState({
+        channel: options.channel,
+        downloadPageUrl: `${this.state.origin}/download?channel=${options.channel}`,
+        downloadState: "idle",
+        downloadedBytes: 0,
+        totalBytes: 0,
+        downloadedPath: undefined,
+        verifiedSha256: undefined,
+        downloadError: undefined,
+      });
+    }
+    if (this.checkInFlight) return this.checkInFlight;
+    this.checkInFlight = this.runCheck().finally(() => {
+      this.checkInFlight = undefined;
+    });
+    return this.checkInFlight;
+  }
+
+  private async runCheck(): Promise<DesktopUpdateState> {
+    this.updateState({ status: "checking", error: undefined });
+    const url = new URL("/api/releases/latest", this.state.origin);
+    url.searchParams.set("app_code", this.state.appCode);
+    url.searchParams.set("channel", this.state.channel);
+    url.searchParams.set("os", this.state.os);
+    url.searchParams.set("arch", this.state.arch);
+    url.searchParams.set("client_version", this.state.currentVersion);
+
+    try {
+      const res = await fetchJson(url, { "X-Hikoo-Client-Version": this.state.currentVersion });
+      const checkedAt = new Date().toISOString();
+      if (res.status === 404) {
+        return this.updateState({
+          status: "unavailable",
+          latest: undefined,
+          minSupportedVersion: undefined,
+          checkedAt,
+          error: undefined,
+        });
+      }
+      if (res.status !== 200 || !res.body || typeof res.body !== "object" || Array.isArray(res.body)) {
+        const msg = typeof (res.body as Record<string, unknown> | null)?.message === "string"
+          ? String((res.body as Record<string, unknown>).message)
+          : `Release service returned HTTP ${res.status}.`;
+        return this.updateState({ status: "error", checkedAt, error: msg });
+      }
+      const raw = res.body as Record<string, unknown>;
+      const version = typeof raw.version === "string" ? raw.version.trim() : "";
+      const downloadUrlRaw = typeof raw.download_url === "string" ? raw.download_url.trim() : "";
+      const sha256 = typeof raw.sha256 === "string" ? raw.sha256.trim().toLowerCase() : "";
+      if (!isValidFullSemver(version) || !SHA256_RE.test(sha256) || !downloadUrlRaw) {
+        return this.updateState({
+          status: "error",
+          checkedAt,
+          error: "Release metadata is missing a valid version, HTTPS download URL, or SHA-256 digest.",
+        });
+      }
+      const validatedDownload = validateReleaseUrl(downloadUrlRaw, this.allowLoopbackHttp);
+      let githubReleaseUrl: string | undefined;
+      if (typeof raw.github_release_url === "string" && raw.github_release_url.trim()) {
+        try {
+          githubReleaseUrl = validateReleaseUrl(raw.github_release_url.trim(), this.allowLoopbackHttp).toString();
+        } catch { /* ignore invalid optional release page link */ }
+      }
+      const rawMin = typeof raw.min_supported_version === "string" ? raw.min_supported_version.trim() : "";
+      const headerMin = typeof res.headers["x-hikoo-min-client-version"] === "string"
+        ? res.headers["x-hikoo-min-client-version"].trim()
+        : "";
+      let minSupportedVersion: string | undefined;
+      if (isValidFullSemver(rawMin) && isValidFullSemver(headerMin)) {
+        minSupportedVersion = compareSemver(rawMin, headerMin) >= 0 ? rawMin : headerMin;
+      } else if (isValidFullSemver(rawMin)) {
+        minSupportedVersion = rawMin;
+      } else if (isValidFullSemver(headerMin)) {
+        minSupportedVersion = headerMin;
+      }
+
+      const latest: LatestReleaseInfo = {
+        id: typeof raw.id === "string" ? raw.id : "",
+        appCode: typeof raw.app_code === "string" ? raw.app_code : this.state.appCode,
+        channel: raw.channel === "beta" ? "beta" : "stable",
+        version,
+        os: typeof raw.os === "string" ? raw.os : this.state.os,
+        arch: typeof raw.arch === "string" ? raw.arch : this.state.arch,
+        downloadUrl: validatedDownload.toString(),
+        ...(githubReleaseUrl ? { githubReleaseUrl } : {}),
+        sha256,
+        ...(typeof raw.signature === "string" && raw.signature.trim() ? { signature: raw.signature.trim() } : {}),
+        ...(typeof raw.file_size === "number" && raw.file_size > 0 ? { fileSize: raw.file_size } : {}),
+        ...(minSupportedVersion ? { minSupportedVersion } : {}),
+        ...(typeof raw.notes_md === "string" ? { notesMd: raw.notes_md } : {}),
+        ...(typeof raw.published_at === "string" ? { publishedAt: raw.published_at } : {}),
+        ...(typeof raw.api_version === "string" ? { apiVersion: raw.api_version } : {}),
+      };
+
+      const updateRequired = raw.update_required === true ||
+        Boolean(minSupportedVersion && compareSemver(this.state.currentVersion, minSupportedVersion) < 0);
+      const updateAvailable = raw.update_available === true ||
+        compareSemver(this.state.currentVersion, latest.version) < 0;
+
+      const sameVerifiedArtifact = this.state.downloadState === "verified" && this.state.verifiedSha256 === latest.sha256;
+      return this.updateState({
+        status: updateRequired ? "update-required" : updateAvailable ? "update-available" : "up-to-date",
+        latest,
+        minSupportedVersion,
+        checkedAt,
+        error: undefined,
+        ...(sameVerifiedArtifact
+          ? {}
+          : {
+              downloadState: "idle",
+              downloadedBytes: 0,
+              totalBytes: latest.fileSize ?? 0,
+              downloadedPath: undefined,
+              verifiedSha256: undefined,
+              downloadError: undefined,
+            }),
+      });
+    } catch (error) {
+      return this.updateState({
+        status: "error",
+        checkedAt: new Date().toISOString(),
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+  }
+
+  async downloadVerifiedUpdate(): Promise<DesktopUpdateState> {
+    if (this.downloadInFlight) return this.downloadInFlight;
+    const latest = this.state.latest;
+    if (!latest) throw failedPrecondition("Check for updates before downloading an installer.");
+    if (this.state.downloadState === "verified" && this.state.verifiedSha256 === latest.sha256 && this.state.downloadedPath) {
+      return this.getState();
+    }
+    this.downloadInFlight = this.runDownload(latest).finally(() => {
+      this.downloadInFlight = undefined;
+    });
+    return this.downloadInFlight;
+  }
+
+  private async runDownload(latest: LatestReleaseInfo): Promise<DesktopUpdateState> {
+    const url = validateReleaseUrl(latest.downloadUrl, this.allowLoopbackHttp);
+    const filename = safeDownloadFilename(url, latest.version, latest.os, latest.arch);
+    const targetDir = join(this.downloadsDir, "hikoo-updates");
+    await mkdir(targetDir, { recursive: true, mode: 0o700 });
+    const finalPath = join(targetDir, filename);
+    const partPath = `${finalPath}.part-${Date.now()}`;
+
+    this.updateState({
+      downloadState: "downloading",
+      downloadedBytes: 0,
+      totalBytes: latest.fileSize ?? 0,
+      downloadedPath: undefined,
+      verifiedSha256: undefined,
+      downloadError: undefined,
+    });
+
+    try {
+      const stream = await openStreamWithRedirects(url, this.allowLoopbackHttp, {
+        "X-Hikoo-Client-Version": this.state.currentVersion,
+      });
+      const contentLen = Number.parseInt(String(stream.headers["content-length"] ?? "0"), 10);
+      const totalBytes = Number.isFinite(contentLen) && contentLen > 0 ? contentLen : (latest.fileSize ?? 0);
+      const hash = createHash("sha256");
+      const out = createWriteStream(partPath, { mode: 0o600 });
+      let downloadedBytes = 0;
+      let lastEmit = 0;
+
+      await new Promise<void>((resolvePromise, reject) => {
+        const fail = (err: unknown) => {
+          stream.destroy();
+          out.destroy();
+          reject(err);
+        };
+        stream.on("data", (chunk: Buffer) => {
+          downloadedBytes += chunk.length;
+          if (downloadedBytes > MAX_DOWNLOAD_BYTES) {
+            fail(unavailable("Update installer exceeded the maximum supported download size."));
+            return;
+          }
+          hash.update(chunk);
+          if (!out.write(chunk)) {
+            stream.pause();
+            out.once("drain", () => stream.resume());
+          }
+          const now = Date.now();
+          if (now - lastEmit >= 150) {
+            lastEmit = now;
+            this.updateState({ downloadedBytes, totalBytes });
+          }
+        });
+        stream.once("error", fail);
+        out.once("error", fail);
+        stream.once("end", () => out.end());
+        out.once("finish", () => resolvePromise());
+      });
+
+      const actualSha256 = hash.digest("hex").toLowerCase();
+      if (actualSha256 !== latest.sha256.toLowerCase()) {
+        await rm(partPath, { force: true });
+        const err = failedPrecondition(
+          `Downloaded installer failed SHA-256 verification (expected ${latest.sha256.slice(0, 12)}…, got ${actualSha256.slice(0, 12)}…).`,
+        );
+        this.updateState({
+          downloadState: "error",
+          downloadedBytes,
+          totalBytes,
+          downloadError: err.message,
+        });
+        throw err;
+      }
+
+      if (this.requireSignature) {
+        if (!this.releasePublicKeyPem || !verifyReleaseEd25519Signature(latest, actualSha256, this.releasePublicKeyPem)) {
+          await rm(partPath, { force: true });
+          const err = failedPrecondition(
+            "Downloaded installer failed Ed25519 release signature verification.",
+          );
+          this.updateState({
+            downloadState: "error",
+            downloadedBytes,
+            totalBytes,
+            downloadError: err.message,
+          });
+          throw err;
+        }
+      }
+
+      if (this.verifyOsSignatureFn) {
+        try {
+          await this.verifyOsSignatureFn(partPath, this.platform);
+        } catch (sigErr) {
+          await rm(partPath, { force: true });
+          const detail = sigErr instanceof Error ? sigErr.message : String(sigErr);
+          const err = failedPrecondition(`Downloaded installer failed OS code-signature verification: ${detail}`);
+          this.updateState({
+            downloadState: "error",
+            downloadedBytes,
+            totalBytes,
+            downloadError: err.message,
+          });
+          throw err;
+        }
+      }
+
+      await rename(partPath, finalPath);
+      return this.updateState({
+        downloadState: "verified",
+        downloadedBytes,
+        totalBytes: totalBytes || downloadedBytes,
+        downloadedPath: finalPath,
+        verifiedSha256: actualSha256,
+        downloadError: undefined,
+      });
+    } catch (error) {
+      await rm(partPath, { force: true }).catch(() => {});
+      const message = error instanceof Error ? error.message : String(error);
+      if (this.state.downloadState !== "error") {
+        this.updateState({ downloadState: "error", downloadError: message });
+      }
+      throw error;
+    }
+  }
+
+  async openDownloadedUpdate(): Promise<{ opened: true; path: string }> {
+    const filePath = this.state.downloadedPath;
+    if (this.state.downloadState !== "verified" || !filePath) {
+      throw failedPrecondition("No SHA-256 verified update installer is ready to open.");
+    }
+    if (!this.openPathFn) throw unavailable("Opening local installers is unavailable in this environment.");
+    const openErr = await this.openPathFn(filePath);
+    if (openErr) throw unavailable(`Could not open installer: ${openErr}`);
+    return { opened: true, path: filePath };
+  }
+
+  revealDownloadedUpdate(): { revealed: true; path: string } {
+    const filePath = this.state.downloadedPath;
+    if (this.state.downloadState !== "verified" || !filePath) {
+      throw failedPrecondition("No SHA-256 verified update installer is available.");
+    }
+    if (!this.showItemInFolderFn) throw unavailable("Revealing local files is unavailable in this environment.");
+    this.showItemInFolderFn(filePath);
+    return { revealed: true, path: filePath };
+  }
+}

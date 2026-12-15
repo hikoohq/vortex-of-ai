@@ -1,0 +1,248 @@
+import { strict as assert } from "node:assert";
+import { execFile, spawn } from "node:child_process";
+import { once } from "node:events";
+import { stat } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { Writable } from "node:stream";
+import { test } from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
+import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
+import type { TerminalAttachResult, TerminalDataEvent, TerminalExitEvent, TerminalSessionInfo } from "@hikoo-core/ai-law-contracts";
+import { PtyManager } from "../pty-manager.js";
+import { PtySession } from "../pty-session.js";
+import { TerminalService } from "../terminal-service.js";
+import { sandbox, temporaryDirectory } from "./daemon-fixture.js";
+
+const helper = fileURLToPath(new URL("../hikoo-pty-helper", import.meta.url));
+const supported = process.platform === "darwin" || process.platform === "linux";
+
+test("macOS PTY helper is universal and signed", { skip: process.platform !== "darwin" }, async () => {
+  const run = promisify(execFile);
+  const { stdout } = await run("xcrun", ["lipo", "-archs", helper]);
+  const archs = stdout.trim().split(/\s+/);
+  assert.ok(archs.includes("arm64") && archs.includes("x86_64"), `Unexpected architectures: ${stdout.trim()}`);
+  await run("/usr/bin/codesign", ["--verify", "--strict", helper]);
+});
+
+async function until(check: () => boolean) {
+  for (let i = 0; i < 250; i++) {
+    if (check()) return;
+    await delay(20);
+  }
+  assert.ok(check(), "Timed out waiting for PTY output");
+}
+
+test("Windows PTY and embedded TUI fail before looking at the cwd, helper or launch plan", async t => {
+  const path = await temporaryDirectory(t, "pty-"), missing = join(path, "missing");
+  const manager = new PtyManager(missing, "win32");
+  const error = { code: "NOT_SUPPORTED", details: { code: "TERMINAL_PLATFORM_UNSUPPORTED" } };
+  assert.equal(manager.supported, false);
+  assert.throws(() => new PtySession(missing, { cwd: missing }, () => {}, () => {}, undefined, "win32"), error);
+  await assert.rejects(manager.open({ cwd: missing }), error);
+  const methods = new TerminalService({
+    pty: manager, shellOnline: () => true, publish() {},
+    chase: { tuiConnection: async () => null, tuiPlan: () => undefined, reserveTui: () => () => undefined },
+  }, { plan: async () => assert.fail("Windows must check PTY capabilities before planning") }, path,
+  () => assert.fail("Windows must check PTY capabilities before resolving the adapter"), () => true).methods();
+  const host = { callerKind: "host", callerId: "host" } as const;
+  await assert.rejects(async () => methods["sessions.openTui"]({ surface: "workbench", harness: "fixture", cwd: missing }, host), error);
+  for (const terminalApp of ["windows-terminal", "powershell"]) {
+    await assert.rejects(async () => methods["sessions.openTuiExternal"]({ terminalApp, terminalId: "missing" }, host),
+      { code: "NOT_FOUND", message: "Workbench terminal not found." });
+  }
+  assert.deepEqual(manager.list(), []);
+});
+
+test("PTY distinguishes missing directories from launcher failures", { skip: !supported }, async t => {
+  const cwd = await temporaryDirectory(t, "pty-"), missing = join(cwd, "missing");
+  const manager = new PtyManager(missing);
+  await assert.rejects(manager.open({ cwd: missing }), {
+    code: "FAILED_PRECONDITION", details: { code: "TERMINAL_CWD_NOT_FOUND" },
+  });
+  await assert.rejects(manager.open({ cwd }), {
+    code: "UNAVAILABLE", details: { code: "TERMINAL_START_FAILED" },
+  });
+  assert.deepEqual(manager.list(), []);
+});
+
+test("PTY rejects an exec failure but accepts a command that starts and exits with 127", { skip: !supported }, async t => {
+  const cwd = await temporaryDirectory(t, "pty-"), manager = new PtyManager();
+  t.after(() => manager.disposeAll());
+  await assert.rejects(manager.open({ cwd, command: join(cwd, "missing-command") }), {
+    code: "UNAVAILABLE", details: { code: "TERMINAL_START_FAILED" },
+  });
+  const exited = new Promise<TerminalExitEvent>(resolve => manager.onExit(resolve));
+  const session = await manager.open({ cwd, command: process.execPath, args: ["-e", "process.exit(127)"] });
+  const result = await exited;
+  assert.equal(result.terminalId, session.terminalId);
+  assert.equal(result.exitCode, 127);
+});
+
+test("PTY handles inline ownership and retains a byte-bounded UTF-8 replay after normal exit", { skip: !supported, timeout: 8000 }, async t => {
+  assert.equal((await stat(helper)).mode & 0o777, 0o755);
+  const manager = new PtyManager(), chunks: TerminalDataEvent[] = [], exits: TerminalExitEvent[] = [];
+  const caller = { callerKind: "ui", callerId: "hikoo.as-ai-has-written", windowKind: "embedded" } as const;
+  const owner = "plugin:" + caller.callerId;
+  const { "terminal.attach": attach, "terminal.ack": ack } = new TerminalService({
+    pty: manager, shellOnline: () => true, publish() {},
+    chase: { tuiConnection: async () => null, tuiPlan: () => undefined, reserveTui: () => () => undefined },
+  }, { plan: async () => { throw new Error("unused"); } }, tmpdir(), () => { throw new Error("unused"); }, () => false).methods();
+  t.after(() => manager.disposeAll());
+  manager.onData(e => chunks.push(e));
+  manager.onExit((e, callerId) => { assert.equal(callerId, owner); exits.push(e); });
+  const session = await manager.open({ command: process.execPath, env: { PRIVATE_FIXTURE: "only-in-child" }, args: ["-e", [
+    'process.stdin.setRawMode(true);',
+    'process.stdout.write("pid=" + process.pid + "\\n");',
+    'const sample=Buffer.from("\\x1b[38;2;12;34;56m中文\\x1b[0m");',
+    'process.stdout.write(sample.subarray(0, 17));',
+    'setTimeout(()=>process.stdout.write(sample.subarray(17)),35);',
+    'process.stdin.on("data",data=>process.stdout.write("echo:"+data));',
+    'process.on("SIGWINCH",()=>process.stdout.write("size:"+process.stdout.getWindowSize().join("x")));',
+  ].join("\n")], kind: "tui", meta: { inline: true, workspaceId: "team", relayThreadId: "relay" } }, undefined, owner);
+  const text = () => chunks.map(e => e.data).join("");
+  const { terminalId } = session;
+  await until(() => text().includes("\x1b[38;2;12;34;56m中文\x1b[0m"));
+  const pid = Number(/pid=(\d+)/.exec(text())?.[1]);
+  assert.ok(pid > 1);
+  assert.ok(!JSON.stringify(session).includes("only-in-child"));
+  await manager.write(terminalId, "R 32 9\n");
+  await until(() => text().includes("echo:R 32 9"));
+  manager.resize(terminalId, 126, 42);
+  await until(() => text().includes("size:126x42"));
+  assert.throws(() => ack({ release: true }, caller), { code: "INVALID_ARGUMENT" });
+  assert.throws(() => attach({ terminalId }, { ...caller, callerId: "other" }), { code: "FORBIDDEN" });
+  const { replay, seq, session: { cols, rows, meta } } = attach({ terminalId }, caller);
+  assert.deepEqual({ replay, seq, cols, rows, inline: meta?.inline, relayThreadId: meta?.relayThreadId },
+    { replay: text(), seq: chunks.at(-1)?.seq, cols: 126, rows: 42, inline: true, relayThreadId: "relay" });
+  await Promise.all([manager.kill(terminalId), manager.kill(terminalId)]);
+  assert.deepEqual(exits.map(exit => exit.terminalId), [terminalId]);
+  assert.throws(() => process.kill(pid, 0), { code: "ESRCH" });
+
+  chunks.length = 0;
+  const { terminalId: normal } = await manager.open({ command: process.execPath, args: ["-e",
+    'process.stdout.write("start:" + "中".repeat(55_000) + ":尾");'] }, undefined, owner);
+  await until(() => exits.length === 2);
+  assert.equal(exits[1].exitCode, 0);
+  const result = manager.attach(normal);
+  assert.equal(result.session.status, "exited");
+  assert.equal(text(), "start:" + "中".repeat(55_000) + ":尾");
+  assert.ok(chunks.every(e => Buffer.byteLength(e.data) <= 16 * 1024));
+  assert.equal(result.seq, chunks.length);
+  const replaySize = Buffer.byteLength(result.replay);
+  assert.ok(replaySize <= 128 * 1024 && replaySize >= 128 * 1024 - 3);
+  assert.match(result.replay, /^中+:尾$/);
+});
+
+test("standalone daemon scopes terminal events and resyncs slow peers on ACK or exit", { skip: !supported, timeout: 8000 }, async t => {
+  const f = await sandbox(t), onOpened = t.mock.method(PtyManager.prototype, "onOpened");
+  await f.start();
+  const manager = onOpened.mock.calls[0].this as PtyManager;
+  const main = await f.connect("shell"), standalone = await f.connect("shell", undefined, true);
+  const [full, scoped] = [main, standalone].map(client => {
+    const events: Array<{ topic: string; payload: unknown; view?: number }> = [];
+    client.onEvent((topic, payload, _owner, view) => { if (topic.startsWith("terminal.")) events.push({ topic, payload, view }); });
+    return events;
+  });
+  const records = <T extends { terminalId: string }>(events: typeof full, topic: string, terminalId: string) =>
+    events.flatMap(e => e.topic === topic && (e.payload as T).terminalId === terminalId ? [{ ...e, payload: e.payload as T }] : []);
+  for (const kind of ["auth", "tui"] as const) {
+    const inline = kind === "tui";
+    const { terminalId } = await manager.open({ kind, meta: inline ? { inline } : undefined, command: process.execPath,
+      args: ["-e", 'process.stdin.once("data", () => { console.log("fixture-output"); process.stdin.pause(); });'] },
+    undefined, inline ? "plugin:hikoo.as-ai-has-written" : undefined);
+    const { attachId } = await main.call("vortex.core", "terminal.attach", { terminalId }) as TerminalAttachResult;
+    await main.call("vortex.core", "terminal.write", { terminalId, attachId, data: "go\n" });
+    await until(() => records(full, "terminal.exit", terminalId).length > 0);
+    await standalone.request("daemon.status");
+    const output = records<TerminalDataEvent>(full, "terminal.data", terminalId).map(e => e.payload);
+    assert.match(output.map(event => event.data).join(""), /fixture-output/);
+    assert.ok(output.every(event => event.attachId === attachId));
+    assert.deepEqual(scoped, []);
+  }
+
+  const { terminalId } = await manager.open({ command: process.execPath, kind: "tui", meta: { workbench: true }, args: ["-e", `
+    process.stdin.setRawMode(true);
+    console.log("ready");
+    process.stdin.on("data", data => {
+      if (String(data) !== "p") process.stdout.write("F".repeat(320 * 1024));
+      console.log("echo:" + data); if (String(data) === "q") process.exit(9);
+    });
+  `] });
+  const context = (webContentsId: number, windowKind: "standalone" | "host" = "standalone") =>
+    ({ callerKind: "host", callerId: "host", windowKind, webContentsId }) as const;
+  const call = (view: number, method: string, params: Record<string, unknown> = { terminalId }) =>
+    standalone.call("vortex.core", "terminal." + method, params, context(view));
+  const attach = async (view: number) => await call(view, "attach") as TerminalAttachResult;
+  const first = (await attach(1)).attachId, second = (await attach(2)).attachId;
+  const list = async (view: number) => (await call(view, "list", { scope: "workbench" }) as { sessions: TerminalSessionInfo[] }).sessions;
+  assert.ok(first && second && first !== second);
+  t.after(manager.onData(event => {
+    if (event.attachId === second) manager.ack(terminalId, Buffer.byteLength(event.data), second);
+  }));
+  const write = (data: string) => call(2, "write", { terminalId, attachId: second, data });
+  const output = () => records<TerminalDataEvent>(scoped, "terminal.data", terminalId);
+  const echoes = (value: string) => output()
+    .filter(({ payload }) => payload.data.includes("echo:" + value)).map(({ view, payload }) => [view, payload.attachId]);
+  await write("p");
+  await until(() => echoes("p").length === 2);
+  assert.deepEqual(echoes("p"), [[1, first], [2, second]]);
+  assert.match(manager.attach(terminalId).replay, /ready[\s\S]+echo:p/);
+  const release = (attachId: string) => ({ terminalId, attachId, release: true });
+  await assert.rejects(main.call("vortex.core", "terminal.ack", release(first), context(1, "host")), { code: "FORBIDDEN" });
+  await assert.rejects(call(1, "write", { terminalId, attachId: second, data: "x" }), { code: "FORBIDDEN" });
+  const exits = () => records<TerminalExitEvent>(scoped, "terminal.exit", terminalId).map(e => e.payload);
+  const packets = (attachId: string) => output().filter(row => row.payload.attachId === attachId).map(row => row.payload);
+  let slow = first;
+  for (const tail of ["t", "q"]) {
+    await write(tail);
+    await until(() => echoes(tail).length > 0);
+    assert.deepEqual(echoes(tail), [[2, second]]);
+    const received = packets(slow).filter(event => !event.resync);
+    const slowBytes = received.reduce((n, { data }) => n + Buffer.byteLength(data), 0);
+    assert.ok(slowBytes >= 256 * 1024 && slowBytes <= 272 * 1024);
+    const hints = () => output().filter(({ payload }) => payload.attachId === slow && payload.resync);
+    if (tail === "t") {
+      assert.deepEqual(hints(), []);
+      await call(1, "ack", { terminalId, attachId: slow, bytes: slowBytes });
+    } else await until(() => exits().length > 0);
+    const [{ view, payload: hint }] = hints();
+    assert.deepEqual([hints().length, view, hint.data, hint.seq], [1, 1, "", packets(second).at(-1)!.seq]);
+    assert.ok(hint.seq > received.at(-1)!.seq + 1);
+    if (tail === "t") await call(1, "ack", release(slow));
+    else assert.ok(scoped.findIndex(e => e.payload === hint) < scoped.findIndex(e => e.payload === exits()[0]));
+    const replay = await attach(1);
+    assert.deepEqual([replay.seq, replay.session.status], [hint.seq, tail === "t" ? "running" : "exited"]);
+    assert.ok(replay.replay.includes("echo:" + tail));
+    slow = replay.attachId!;
+  }
+  assert.ok(packets(second).every(({ resync, seq }, i, events) => !resync && (i === 0 || seq === events[i - 1].seq + 1)));
+  assert.deepEqual([exits()[0].exitCode, exits()[0].workbench], [9, true]);
+  assert.equal((await list(2))[0].status, "exited");
+  await call(2, "kill");
+  await until(() => exits().length === 2 && exits()[1].removed === true);
+  assert.deepEqual(await list(1), []);
+  assert.deepEqual(records(full, "terminal.data", terminalId), []);
+  assert.deepEqual(new Set(scoped.map(event => event.topic)), new Set(["terminal.opened", "terminal.data", "terminal.exit"]));
+});
+
+test("control pipe EOF reaps the terminal child even when it ignores HUP and TERM", { skip: !supported, timeout: 8000 }, async t => {
+  const child = spawn(helper, ["80", "24", "3", "--", process.execPath, "-e",
+    'process.on("SIGHUP",()=>{}); process.on("SIGTERM",()=>{}); process.stdout.write("pid="+process.pid+"\\n"); setInterval(()=>{},10_000);'],
+    { stdio: ["pipe", "pipe", "pipe", "pipe"] });
+  const closed = once(child, "close");
+  const control = child.stdio[3] as Writable;
+  t.after(async () => { control.end(); await closed; });
+  let text = "";
+  child.stdout!.on("data", chunk => { text += String(chunk); });
+  child.stderr!.resume();
+  const pidLine = /^pid=(\d+)\r?\n/m;
+  await until(() => pidLine.test(text));
+  const pid = Number(pidLine.exec(text)?.[1]);
+  assert.ok(pid > 1);
+  assert.equal(child.stdin!.writableEnded, false);
+  control.end();
+  assert.deepEqual(await closed, [null, "SIGKILL"]);
+  assert.throws(() => process.kill(pid, 0), { code: "ESRCH" });
+});

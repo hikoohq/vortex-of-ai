@@ -1,0 +1,1261 @@
+import * as assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
+import { readFile, rm } from "node:fs/promises";
+import { dirname, join } from "node:path";
+import { describe, it } from "node:test";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { build } from "esbuild";
+import { act, createElement, type ComponentType, type ReactNode } from "react";
+import { createRoot } from "react-dom/client";
+import {
+  DEFAULT_UI_PREFERENCES,
+  EVALUATION_CAPABILITY,
+  MARKET_CAPABILITY,
+  type EvaluationFeatureMode,
+  type ShellFocusPayload,
+  type UiBridge,
+  type UiPreferences,
+} from "@hikoo-core/ai-law-contracts";
+import { i18n, type MessageBundle } from "@hikoo-core/ai-weaver-ui";
+import { UiBridgeProvider } from "@hikoo-core/ai-weaver-ui/react";
+
+type SettingsTabId = "general" | "appearance" | "credentials" | "network" | "plugins" | "system" | "harness";
+
+interface LoadedSettingsModule {
+  SettingsView: ComponentType<{
+    active?: boolean;
+    activeTab: SettingsTabId;
+    onTabChange: (tab: SettingsTabId) => void;
+    pathInstalled: boolean;
+    onOpenPath: () => void;
+    pluginsContent: ReactNode;
+    evaluationMode?: EvaluationFeatureMode;
+    credentialsFocusRequest?: { seq: number; itemId?: string; section?: "pending-mcp" | "mcp-secrets" | "external-gateways" } | null;
+  }>;
+  resolveSettingsTabId: (tab?: string) => SettingsTabId | undefined;
+  EvaluationComingSoon: ComponentType<Record<string, never>>;
+  getEvaluationComingSoonContent: () => {
+    title: string;
+    badge: string;
+    subtitle: string;
+    pillarsAria: string;
+    pillars: Array<{ id: string; title: string; desc: string }>;
+    footNote: string;
+  };
+  SHELL_SLOTS: readonly Array<{ pageId: string; kind: string; capability?: string; sigil?: string }>[number][];
+  slotForPageId: (pageId: string) => { pageId: string; kind: string; capability?: string } | undefined;
+  isSlotInstalled: (slot: { pageId: string; kind: string; capability?: string }, tools: readonly { id: string; title: string; capabilities?: string[]; embeddedUrl?: string }[]) => boolean;
+  toolForSlot: (tools: readonly { id: string; title: string; capabilities?: string[]; embeddedUrl?: string }[], slot: { pageId: string; kind: string; capability?: string }) => { id: string } | undefined;
+  normalizeFocusPayload: (raw: unknown) => ShellFocusPayload | null;
+  SKY_MESSAGES: MessageBundle;
+  registerSkyI18n: () => void;
+}
+
+const here = dirname(fileURLToPath(import.meta.url));
+const pkgRoot = dirname(here);
+const uiSrcDir = join(pkgRoot, "desktop", "ui-src");
+
+let loadedPromise: Promise<LoadedSettingsModule> | undefined;
+
+function loadModule(): Promise<LoadedSettingsModule> {
+  if (loadedPromise) return loadedPromise;
+  loadedPromise = (async () => {
+    const tmpFile = join(here, `.tmp-settings-view-ui-${process.pid}-${randomUUID()}.mjs`);
+    try {
+      await build({
+        stdin: {
+          contents:
+            'export { SettingsView, resolveSettingsTabId } from "./SettingsView.tsx";\n' +
+            'export { EvaluationComingSoon, getEvaluationComingSoonContent } from "./EvaluationComingSoon.tsx";\n' +
+            'export { SHELL_SLOTS, slotForPageId, isSlotInstalled, toolForSlot, normalizeFocusPayload } from "./types.ts";\n' +
+            'export * from "./i18n.ts";\n',
+          resolveDir: uiSrcDir,
+          loader: "ts",
+        },
+        bundle: true,
+        format: "esm",
+        platform: "node",
+        target: "es2022",
+        jsx: "automatic",
+        packages: "external",
+        outfile: tmpFile,
+      });
+      const mod = (await import(pathToFileURL(tmpFile).href)) as LoadedSettingsModule;
+      mod.registerSkyI18n();
+      return mod;
+    } finally {
+      await rm(tmpFile, { force: true });
+    }
+  })();
+  return loadedPromise;
+}
+
+class FakeNode {
+  nodeType: number;
+  nodeName: string;
+  ownerDocument: FakeDocument | null;
+  parentNode: FakeNode | null = null;
+  childNodes: FakeNode[] = [];
+  private _text = "";
+
+  constructor(nodeType: number, nodeName: string, ownerDocument: FakeDocument | null, text = "") {
+    this.nodeType = nodeType;
+    this.nodeName = nodeName;
+    this.ownerDocument = ownerDocument;
+    this._text = text;
+  }
+
+  get firstChild(): FakeNode | null { return this.childNodes[0] ?? null; }
+  get lastChild(): FakeNode | null { return this.childNodes.at(-1) ?? null; }
+  get nextSibling(): FakeNode | null {
+    if (!this.parentNode) return null;
+    const idx = this.parentNode.childNodes.indexOf(this);
+    return idx >= 0 ? (this.parentNode.childNodes[idx + 1] ?? null) : null;
+  }
+  get previousSibling(): FakeNode | null {
+    if (!this.parentNode) return null;
+    const idx = this.parentNode.childNodes.indexOf(this);
+    return idx > 0 ? (this.parentNode.childNodes[idx - 1] ?? null) : null;
+  }
+  get nodeValue(): string { return this._text; }
+  set nodeValue(val: string) { this._text = String(val ?? ""); }
+  get textContent(): string {
+    return this.nodeType === 3 || this.nodeType === 8
+      ? this._text
+      : this.childNodes.map((child) => child.textContent).join("");
+  }
+  set textContent(val: string) {
+    if (this.nodeType === 3 || this.nodeType === 8) { this._text = String(val ?? ""); return; }
+    for (const child of this.childNodes) child.parentNode = null;
+    this.childNodes = [];
+    if (val) this.appendChild(new FakeNode(3, "#text", this.ownerDocument, String(val)));
+  }
+  appendChild<T extends FakeNode>(child: T): T {
+    if (child.parentNode) child.parentNode.removeChild(child);
+    child.parentNode = this;
+    this.childNodes.push(child);
+    return child;
+  }
+  insertBefore<T extends FakeNode>(child: T, ref: FakeNode | null): T {
+    if (!ref) return this.appendChild(child);
+    if (child.parentNode) child.parentNode.removeChild(child);
+    const idx = this.childNodes.indexOf(ref);
+    child.parentNode = this;
+    if (idx < 0) this.childNodes.push(child);
+    else this.childNodes.splice(idx, 0, child);
+    return child;
+  }
+  removeChild<T extends FakeNode>(child: T): T {
+    const idx = this.childNodes.indexOf(child);
+    if (idx >= 0) this.childNodes.splice(idx, 1);
+    child.parentNode = null;
+    return child;
+  }
+}
+
+class FakeElement extends FakeNode {
+  tagName: string;
+  namespaceURI = "http://www.w3.org/1999/xhtml";
+  attributes = new Map<string, string>();
+  dataset: Record<string, string> = {};
+  disabled = false;
+  checked = false;
+  hidden = false;
+  value = "";
+  type = "";
+  name = "";
+  scrollLeft = 0;
+  clientWidth = 800;
+  scrollWidth = 800;
+  clientLeft = 0;
+  offsetLeft = 0;
+  offsetWidth = 100;
+  style = {
+    setProperty() {},
+    removeProperty() {},
+    getPropertyValue() { return ""; },
+  };
+  classList = {
+    contains: () => false,
+    add: () => {},
+    remove: () => {},
+  };
+
+  constructor(tagName: string, ownerDocument: FakeDocument, namespaceURI?: string) {
+    super(1, tagName.toUpperCase(), ownerDocument);
+    this.tagName = tagName.toUpperCase();
+    if (namespaceURI) this.namespaceURI = namespaceURI;
+  }
+
+  get children(): FakeElement[] {
+    return this.childNodes.filter((n): n is FakeElement => n instanceof FakeElement);
+  }
+  get className(): string { return this.attributes.get("class") ?? ""; }
+  set className(val: string) { this.attributes.set("class", val); }
+  setAttribute(name: string, val: string): void {
+    this.attributes.set(name, String(val));
+    if (name.startsWith("data-")) {
+      const camel = name.slice(5).replace(/-([a-z])/g, (_, ch: string) => ch.toUpperCase());
+      this.dataset[camel] = String(val);
+    }
+    if (name === "disabled") this.disabled = true;
+    if (name === "checked") this.checked = true;
+    if (name === "hidden") this.hidden = true;
+    if (name === "value") this.value = String(val);
+    if (name === "type") this.type = String(val);
+    if (name === "name") this.name = String(val);
+  }
+  removeAttribute(name: string): void {
+    this.attributes.delete(name);
+    if (name.startsWith("data-")) {
+      const camel = name.slice(5).replace(/-([a-z])/g, (_, ch: string) => ch.toUpperCase());
+      delete this.dataset[camel];
+    }
+    if (name === "disabled") this.disabled = false;
+    if (name === "checked") this.checked = false;
+    if (name === "hidden") this.hidden = false;
+  }
+  getAttribute(name: string): string | null { return this.attributes.get(name) ?? null; }
+  hasAttribute(name: string): boolean { return this.attributes.has(name); }
+  addEventListener(): void {}
+  removeEventListener(): void {}
+  focus(): void {}
+  scrollTo(): void {}
+  scrollIntoView(): void {}
+  getBoundingClientRect() {
+    return { left: 0, top: 0, right: 100, bottom: 32, width: 100, height: 32 };
+  }
+  querySelector(): FakeElement | null { return null; }
+  querySelectorAll(selector: string): FakeElement[] {
+    const scoped = /^\[data-cred-section="([^"]+)"\]\s+\[data-cred-item\]$/.exec(selector);
+    if (scoped) {
+      const sec = scoped[1];
+      const sectionEl = this.findAll((el) => el.getAttribute("data-cred-section") === sec)[0];
+      return sectionEl ? sectionEl.findAll((el) => el.hasAttribute("data-cred-item")) : [];
+    }
+    if (selector === "[data-cred-item]") {
+      return this.findAll((el) => el.hasAttribute("data-cred-item"));
+    }
+    return [];
+  }
+  findAll(predicate: (el: FakeElement) => boolean): FakeElement[] {
+    const out: FakeElement[] = [];
+    const walk = (node: FakeNode) => {
+      for (const child of node.childNodes) {
+        if (child instanceof FakeElement) {
+          if (predicate(child)) out.push(child);
+          walk(child);
+        }
+      }
+    };
+    walk(this);
+    return out;
+  }
+}
+
+class FakeDocument extends FakeNode {
+  documentElement: FakeElement;
+  body: FakeElement;
+  defaultView: Record<string, unknown> | null = null;
+  lang = "zh-CN";
+
+  constructor() {
+    super(9, "#document", null);
+    this.documentElement = new FakeElement("html", this);
+    this.body = new FakeElement("body", this);
+    this.documentElement.appendChild(this.body);
+    this.appendChild(this.documentElement);
+  }
+  createElement(tag: string): FakeElement { return new FakeElement(tag, this); }
+  createElementNS(ns: string, tag: string): FakeElement { return new FakeElement(tag, this, ns); }
+  createTextNode(text: string): FakeNode { return new FakeNode(3, "#text", this, String(text)); }
+  createComment(text: string): FakeNode { return new FakeNode(8, "#comment", this, String(text)); }
+  addEventListener(): void {}
+  removeEventListener(): void {}
+}
+
+async function withFakeDom<T>(fn: (env: { container: FakeElement }) => Promise<T>): Promise<T> {
+  const g = globalThis as Record<string, unknown>;
+  const keys = [
+    "window", "document", "Node", "Element", "HTMLElement", "HTMLIFrameElement",
+    "SVGElement", "IS_REACT_ACT_ENVIRONMENT", "requestAnimationFrame", "cancelAnimationFrame",
+  ] as const;
+  const saved = new Map<string, unknown>();
+  for (const key of keys) if (key in g) saved.set(key, g[key]);
+
+  class FakeIFrameElement extends FakeElement {}
+  const document = new FakeDocument();
+  const fakeWindow: Record<string, unknown> = {
+    document,
+    innerWidth: 1280,
+    innerHeight: 800,
+    location: { hash: "#embedded" },
+    Node: FakeNode,
+    Element: FakeElement,
+    HTMLElement: FakeElement,
+    HTMLIFrameElement: FakeIFrameElement,
+    SVGElement: FakeElement,
+    addEventListener() {},
+    removeEventListener() {},
+    matchMedia: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }),
+    getComputedStyle: () => ({ getPropertyValue: () => "" }),
+    setTimeout: (cb: () => void, ms?: number) => setTimeout(cb, ms),
+    clearTimeout: (id: ReturnType<typeof setTimeout>) => clearTimeout(id),
+    requestAnimationFrame: (cb: () => void) => setTimeout(cb, 0),
+    cancelAnimationFrame: (id: ReturnType<typeof setTimeout>) => clearTimeout(id),
+  };
+  document.defaultView = fakeWindow;
+  g.window = fakeWindow;
+  g.document = document;
+  g.Node = FakeNode;
+  g.Element = FakeElement;
+  g.HTMLElement = FakeElement;
+  g.HTMLIFrameElement = FakeIFrameElement;
+  g.SVGElement = FakeElement;
+  g.IS_REACT_ACT_ENVIRONMENT = true;
+  g.requestAnimationFrame = fakeWindow.requestAnimationFrame;
+  g.cancelAnimationFrame = fakeWindow.cancelAnimationFrame;
+
+  const container = document.createElement("div");
+  document.body.appendChild(container);
+  try {
+    return await fn({ container });
+  } finally {
+    for (const key of keys) {
+      if (saved.has(key)) g[key] = saved.get(key);
+      else delete g[key];
+    }
+  }
+}
+
+async function flushMicrotasks(rounds = 8): Promise<void> {
+  for (let i = 0; i < rounds; i += 1) await Promise.resolve();
+}
+
+function getReactProps(el: FakeElement): Record<string, unknown> {
+  const key = Object.keys(el).find((k) => k.startsWith("__reactProps$"));
+  return key ? ((el as unknown as Record<string, unknown>)[key] as Record<string, unknown>) ?? {} : {};
+}
+
+function extractCssRulesByPrefix(css: string, prefixes: readonly string[]): string {
+  const stripped = css.replace(/\/\*[\s\S]*?\*\//g, "");
+  const matched: string[] = [];
+  const collect = (src: string) => {
+    let pos = 0;
+    while (pos < src.length) {
+      const open = src.indexOf("{", pos);
+      if (open < 0) break;
+      const prelude = src.slice(pos, open).trim();
+      let depth = 1;
+      let j = open + 1;
+      while (j < src.length && depth > 0) {
+        if (src[j] === "{") depth += 1;
+        else if (src[j] === "}") depth -= 1;
+        j += 1;
+      }
+      const body = src.slice(open + 1, j - 1);
+      if (prelude.startsWith("@")) {
+        collect(body);
+      } else if (prefixes.some((p) => prelude.includes(p))) {
+        matched.push(`${prelude} { ${body} }`);
+      }
+      pos = j;
+    }
+  };
+  collect(stripped);
+  return matched.join("\n");
+}
+
+function makeMockBridge(
+  initial: Partial<UiPreferences> = {},
+  overrides: {
+    resources?: unknown[];
+    mcpPreview?: (mcpId: string, harnessId: string) => unknown;
+    mcpSecretsStatus?: (mcpId: string, keys: string[]) => unknown;
+    extGatewayStatus?: () => unknown;
+  } = {},
+) {
+  let prefs: UiPreferences = { ...DEFAULT_UI_PREFERENCES, ...initial };
+  const calls: Array<{ method: string; params: Record<string, unknown> }> = [];
+  const patches: Array<Partial<UiPreferences>> = [];
+  const eventListeners = new Map<string, Set<(payload: unknown) => void>>();
+
+  const bridge: UiBridge = {
+    platform: "darwin",
+    nodeId: "local",
+    invoke: async <T,>(method: string, params: Record<string, unknown> = {}) => {
+      calls.push({ method, params });
+      if (method === "locations.terminalApps") {
+        return { embeddedSupported: true, apps: [] } as T;
+      }
+      if (method === "network.routing.get") {
+        return { marketMirrorUrl: "https://mirror.example.com/market" } as T;
+      }
+      if (method === "network.routing.save") {
+        return params as T;
+      }
+      if (method === "shell.autostart.get") {
+        return { supported: true, enabled: false } as T;
+      }
+      if (method === "shell.autostart.set") {
+        return { supported: true, enabled: Boolean(params.enabled) } as T;
+      }
+      if (method === "shell.backgroundServices.list") {
+        return { supported: true, services: [] } as T;
+      }
+      if (method === "shell.macosPermissions.status") {
+        return {
+          supported: true,
+          accessibility: { detectable: true, granted: true },
+          automation: { detectable: false },
+        } as T;
+      }
+      if (method === "throne.call") {
+        const innerMethod = String(params.method ?? "");
+        const innerParams = (params.params ?? {}) as Record<string, unknown>;
+        if (innerMethod === "resources.list") {
+          if (overrides.resources) return { resources: overrides.resources, errors: [] } as T;
+          return {
+            resources: [
+              {
+                kind: "harness",
+                id: "claude-local",
+                name: "Claude Code",
+                targetId: "claude-code-cli",
+                entryPath: "/usr/local/bin/claude",
+              },
+              {
+                kind: "mcp",
+                id: "notes",
+                name: "Notes MCP",
+                targetId: "notes",
+                digest: "digest-notes-1",
+                config: {
+                  type: "stdio",
+                  command: "node",
+                  args: ["server.js"],
+                  env: { NOTES_TOKEN: { $secret: "mcp/notes/NOTES_TOKEN" } },
+                },
+              },
+              {
+                kind: "mcp",
+                id: "docs-changed",
+                name: "Docs MCP",
+                targetId: "docs",
+                digest: "digest-docs-2",
+                config: {
+                  type: "http",
+                  url: "https://mcp.example.com/docs",
+                  headers: {},
+                },
+              },
+              {
+                kind: "identity",
+                id: "dev",
+                name: "Dev Assistant",
+                harness: "claude-local",
+                tools: [
+                  { kind: "mcp", id: "notes" },
+                  { kind: "mcp", id: "docs-changed" },
+                ],
+              },
+              {
+                kind: "gateway",
+                id: "litellm",
+                name: "LiteLLM Local",
+                entryKind: "external",
+                protocol: "openai-chat",
+                endpoint: "http://127.0.0.1:4000/v1",
+                defaultModel: "gpt-5",
+                models: [{ id: "gpt-5" }],
+                apiKey: { $secret: "gateway/litellm/apiKey" },
+              },
+              {
+                kind: "gateway",
+                id: "magpie-open",
+                name: "Magpie No Key",
+                entryKind: "external",
+                protocol: "anthropic-messages",
+                endpoint: "http://127.0.0.1:3425",
+              },
+            ],
+            errors: [],
+          } as T;
+        }
+        if (innerMethod === "mcp.preview") {
+          const mcpId = String(innerParams.mcpId ?? "");
+          const harnessId = String(innerParams.harnessId ?? "");
+          if (overrides.mcpPreview) return overrides.mcpPreview(mcpId, harnessId) as T;
+          if (mcpId === "docs-changed") {
+            return {
+              target: {
+                config: { type: "http", url: "https://mcp.example.com/docs", headers: {} },
+                entryPath: "/usr/local/bin/claude",
+                resolvedEntry: "/usr/local/bin/claude",
+                targetId: "claude-code-cli",
+                provider: "official",
+              },
+              digest: "sha256-docs-changed-v2",
+              key: "docs-changed/claude-local",
+              granted: false,
+              approvalState: "changed",
+            } as T;
+          }
+          return {
+            target: {
+              config: {
+                type: "stdio",
+                command: "node",
+                args: ["server.js"],
+                env: { NOTES_TOKEN: { $secret: "mcp/notes/NOTES_TOKEN" } },
+              },
+              command: "/usr/local/bin/node",
+              cwd: "/tmp/hikoo",
+              entryPath: "/usr/local/bin/claude",
+              resolvedEntry: "/usr/local/bin/claude",
+              targetId: "claude-code-cli",
+              provider: "official",
+            },
+            digest: "sha256-notes-v1",
+            key: "notes/claude-local",
+            granted: false,
+            approvalState: "pending",
+          } as T;
+        }
+        if (innerMethod === "mcp.secrets.status") {
+          if (overrides.mcpSecretsStatus) {
+            return overrides.mcpSecretsStatus(
+              String(innerParams.mcpId ?? ""),
+              Array.isArray(innerParams.keys) ? (innerParams.keys as string[]) : [],
+            ) as T;
+          }
+          return [{ key: "NOTES_TOKEN", configured: false }] as T;
+        }
+        if (innerMethod === "gateway.external.secrets.status") {
+          if (overrides.extGatewayStatus) return overrides.extGatewayStatus() as T;
+          return [{ gatewayId: "litellm", secretRef: "gateway/litellm/apiKey", configured: false, destinationChanged: false }] as T;
+        }
+        if (innerMethod === "mcp.confirm") return true as T;
+        if (innerMethod === "mcp.secrets.set") return { configured: true } as T;
+        if (innerMethod === "mcp.secrets.delete") return true as T;
+        if (innerMethod === "gateway.external.secrets.set") return { configured: true } as T;
+        if (innerMethod === "gateway.external.secrets.delete") return true as T;
+      }
+      if (method === "shell.update.status") {
+        return {
+          currentVersion: "0.3.22",
+          channel: "stable",
+          os: "darwin",
+          arch: "arm64",
+          downloadPageUrl: "https://hikoohq.com/download",
+          status: "up-to-date",
+          downloadState: "idle",
+          downloadedBytes: 0,
+          totalBytes: 0,
+        } as T;
+      }
+      return {} as T;
+    },
+    onEvent: (topic, listener) => {
+      let set = eventListeners.get(topic);
+      if (!set) {
+        set = new Set();
+        eventListeners.set(topic, set);
+      }
+      set.add(listener);
+      return () => {
+        set?.delete(listener);
+      };
+    },
+    getPreferences: async () => prefs,
+    setPreferences: async (patch) => {
+      patches.push(patch);
+      prefs = { ...prefs, ...patch };
+      return prefs;
+    },
+    onPreferencesChange: () => () => {},
+  };
+  return {
+    bridge,
+    calls,
+    patches,
+    emitEvent: (topic: string, payload?: unknown) => {
+      for (const listener of eventListeners.get(topic) ?? []) listener(payload);
+    },
+  };
+}
+
+describe("SettingsView 5-tab categorization & deep-link compatibility", () => {
+  it("normalizes canonical and legacy/alias focus tab names accurately", async () => {
+    const { resolveSettingsTabId } = await loadModule();
+    assert.equal(resolveSettingsTabId("general"), "general");
+    assert.equal(resolveSettingsTabId("chat"), "general");
+    assert.equal(resolveSettingsTabId("appearance"), "appearance");
+    assert.equal(resolveSettingsTabId("interaction"), "appearance");
+    assert.equal(resolveSettingsTabId("credentials"), "credentials");
+    assert.equal(resolveSettingsTabId("mcp"), "credentials");
+    assert.equal(resolveSettingsTabId("external-gateways"), "credentials");
+    assert.equal(resolveSettingsTabId("externalGateways"), "credentials");
+    assert.equal(resolveSettingsTabId("network"), "network");
+    assert.equal(resolveSettingsTabId("market"), "network");
+    assert.equal(resolveSettingsTabId("networkMarket"), "network");
+    assert.equal(resolveSettingsTabId("network-market"), "network");
+    assert.equal(resolveSettingsTabId("mirror"), "network");
+    assert.equal(resolveSettingsTabId("plugins"), "plugins");
+    assert.equal(resolveSettingsTabId("system"), "system");
+    assert.equal(resolveSettingsTabId("update"), "system");
+    assert.equal(resolveSettingsTabId("updates"), "system");
+    assert.equal(resolveSettingsTabId("permissions"), "system");
+    assert.equal(resolveSettingsTabId("macosPermissions"), "system");
+    assert.equal(resolveSettingsTabId("autostart"), "system");
+    assert.equal(resolveSettingsTabId("backgroundServices"), "system");
+    assert.equal(resolveSettingsTabId("harness"), "harness");
+    assert.equal(resolveSettingsTabId("unknown"), undefined);
+    assert.equal(resolveSettingsTabId(undefined), undefined);
+  });
+
+  it("renders 5 core PaperTabs (+ conditional harness tab), preserves every setting row with zero duplicates, and gates system-tab probes by active tab", async () => {
+    const { SettingsView } = await loadModule();
+    const prevLocale = i18n.get();
+    i18n.set("zh-CN");
+    try {
+      await withFakeDom(async ({ container }) => {
+        const { bridge, calls } = makeMockBridge({ locale: "zh-CN" });
+        const root = createRoot(container as unknown as Element);
+        try {
+          await act(async () => {
+            root.render(
+              createElement(UiBridgeProvider, {
+                bridge,
+                scrollbars: "native",
+                children: createElement(SettingsView, {
+                  active: true,
+                  activeTab: "general",
+                  onTabChange: () => {},
+                  pathInstalled: true,
+                  onOpenPath: () => {},
+                  pluginsContent: createElement("div", { "data-test-plugins": "ok" }, "Plugins Slot"),
+                }),
+              }),
+            );
+            await flushMicrotasks();
+          });
+
+          const tabButtons = container.findAll((el) => el.getAttribute("role") === "tab");
+          assert.deepEqual(
+            tabButtons.map((el) => el.getAttribute("data-indicator-key")),
+            ["general", "appearance", "credentials", "network", "plugins", "system"],
+          );
+          assert.deepEqual(
+            tabButtons.map((el) => el.textContent.trim()),
+            ["常规与对话", "外观与手感", "凭据与授权", "网络与市场", "插件管理", "系统与更新"],
+          );
+
+          const panels = container.findAll((el) => el.getAttribute("role") === "tabpanel");
+          assert.equal(panels.length, 6);
+          const rowsIn = (panelIdx: number) =>
+            panels[panelIdx]!.findAll((el) => el.hasAttribute("data-setting-row")).map((el) =>
+              el.getAttribute("data-setting-row"),
+            );
+
+          assert.deepEqual(rowsIn(0), [
+            "startupLanding",
+            "sendShortcut",
+            "chatImageLimit",
+            "defaultWorkspacesDir",
+            "defaultTerminalApp",
+            "harnessFallback",
+          ]);
+
+          // Explicit evaluationMode="enabled" restores the chat-to-eval distillation preference row.
+          await act(async () => {
+            root.render(
+              createElement(UiBridgeProvider, {
+                bridge,
+                scrollbars: "native",
+                children: createElement(SettingsView, {
+                  active: true,
+                  activeTab: "general",
+                  onTabChange: () => {},
+                  pathInstalled: true,
+                  onOpenPath: () => {},
+                  pluginsContent: createElement("div", { "data-test-plugins": "ok" }, "Plugins Slot"),
+                  evaluationMode: "enabled",
+                }),
+              }),
+            );
+            await flushMicrotasks();
+          });
+          const enabledGeneralRows = container
+            .findAll((el) => el.getAttribute("role") === "tabpanel")[0]!
+            .findAll((el) => el.hasAttribute("data-setting-row"))
+            .map((el) => el.getAttribute("data-setting-row"));
+          assert.deepEqual(enabledGeneralRows, [
+            "startupLanding",
+            "sendShortcut",
+            "chatImageLimit",
+            "showEvalDistillActions",
+            "defaultWorkspacesDir",
+            "defaultTerminalApp",
+            "harnessFallback",
+          ]);
+          // Appearance tab hosts StandaloneSettingsPanel + QuickFeedbackSettingRow, no duplicate defaultWorkspacesDir or defaultTerminalApp
+          assert.equal(rowsIn(1).includes("feedbackOrb"), true);
+          assert.equal(rowsIn(1).includes("defaultWorkspacesDir"), false);
+          assert.equal(rowsIn(1).includes("defaultTerminalApp"), false);
+          assert.deepEqual(rowsIn(2), ["pendingMcp", "mcpSecrets", "externalGatewayKeys"]);
+          assert.deepEqual(rowsIn(3), ["marketCommunity", "marketMirror"]);
+          assert.equal(panels[4]!.findAll((el) => el.getAttribute("data-test-plugins") === "ok").length, 1);
+          assert.deepEqual(rowsIn(5), [
+            "macosPermissions",
+            "autostart",
+            "backgroundServices",
+            "appUpdates",
+          ]);
+
+          // While on "general", credentials & system-tab active-gated probes must not run yet.
+          assert.equal(calls.some((c) => c.method === "throne.call" && c.params.method === "resources.list"), false);
+          assert.equal(calls.some((c) => c.method === "shell.backgroundServices.list"), false);
+          assert.equal(calls.some((c) => c.method === "shell.macosPermissions.status"), false);
+
+          // Switching to "system" triggers macOS permissions & background services refresh.
+          await act(async () => {
+            root.render(
+              createElement(UiBridgeProvider, {
+                bridge,
+                scrollbars: "native",
+                children: createElement(SettingsView, {
+                  active: true,
+                  activeTab: "system",
+                  onTabChange: () => {},
+                  pathInstalled: false,
+                  onOpenPath: () => {},
+                  pluginsContent: createElement("div", { "data-test-plugins": "ok" }, "Plugins Slot"),
+                }),
+              }),
+            );
+            await flushMicrotasks();
+          });
+
+          assert.equal(calls.some((c) => c.method === "shell.backgroundServices.list"), true);
+          assert.equal(calls.some((c) => c.method === "shell.macosPermissions.status"), true);
+          // Conditional 6th harness fallback tab appears when Path of AI is not installed.
+          const tabsWithHarness = container.findAll((el) => el.getAttribute("role") === "tab");
+          assert.deepEqual(
+            tabsWithHarness.map((el) => el.getAttribute("data-indicator-key")),
+            ["general", "appearance", "credentials", "network", "plugins", "system", "harness"],
+          );
+        } finally {
+          await act(async () => { root.unmount(); });
+        }
+      });
+    } finally {
+      i18n.set(prevLocale);
+    }
+  });
+
+  it("renders credentials tab with pending/changed MCPs, MCP secrets, and external gateway keys", async () => {
+    const { SettingsView } = await loadModule();
+    const prevLocale = i18n.get();
+    i18n.set("zh-CN");
+    try {
+      await withFakeDom(async ({ container }) => {
+        const { bridge, calls } = makeMockBridge({ locale: "zh-CN" });
+        const root = createRoot(container as unknown as Element);
+        try {
+          await act(async () => {
+            root.render(
+              createElement(UiBridgeProvider, {
+                bridge,
+                scrollbars: "native",
+                children: createElement(SettingsView, {
+                  active: true,
+                  activeTab: "credentials",
+                  onTabChange: () => {},
+                  pathInstalled: true,
+                  onOpenPath: () => {},
+                  pluginsContent: createElement("div", {}, "Plugins"),
+                }),
+              }),
+            );
+            await flushMicrotasks(12);
+          });
+
+          const throneMethods = calls.filter((c) => c.method === "throne.call").map((c) => c.params.method);
+          assert.equal(throneMethods.includes("resources.list"), true);
+          assert.equal(throneMethods.includes("mcp.preview"), true);
+          assert.equal(throneMethods.includes("mcp.secrets.status"), true);
+          assert.equal(throneMethods.includes("gateway.external.secrets.status"), true);
+
+          const pendingItems = container.findAll((el) => el.hasAttribute("data-mcp-binding"));
+          assert.deepEqual(
+            pendingItems.map((el) => el.getAttribute("data-mcp-binding")),
+            ["docs-changed/claude-local", "notes/claude-local"],
+          );
+          assert.equal(container.textContent.includes("摘要已变更 · 需重新确认"), true);
+          assert.equal(container.textContent.includes("待首次确认"), true);
+          assert.equal(container.textContent.includes("NOTES_TOKEN"), true);
+          assert.equal(container.textContent.includes("LiteLLM Local"), true);
+          assert.equal(container.textContent.includes("Magpie No Key"), true);
+          assert.equal(container.textContent.includes("无需密钥"), true);
+
+          // D1-5: Confirm button for notes (missing NOTES_TOKEN) is disabled while docs-changed (no missing secrets) is enabled.
+          const confirmBtns = container.findAll((el) => el.getAttribute("data-action") === "confirm-mcp");
+          const notesConfirm = confirmBtns.find((el) => el.getAttribute("data-mcp-id") === "notes");
+          const docsConfirm = confirmBtns.find((el) => el.getAttribute("data-mcp-id") === "docs-changed");
+          assert.equal(notesConfirm?.disabled, true, "missing required MCP secret must disable confirm");
+          assert.equal(docsConfirm?.disabled, false, "MCP with no missing secrets remains confirmable");
+        } finally {
+          await act(async () => { root.unmount(); });
+        }
+      });
+    } finally {
+      i18n.set(prevLocale);
+    }
+  });
+
+  it("enforces D1-1/D1-2/D1-5/D1-8/D1-14 credentials safety and deep-link invariants", async () => {
+    const { SettingsView } = await loadModule();
+    const prevLocale = i18n.get();
+    i18n.set("zh-CN");
+    try {
+      let secretConfigured = false;
+      await withFakeDom(async ({ container }) => {
+        const { bridge, calls, emitEvent } = makeMockBridge(
+          { locale: "zh-CN" },
+          {
+            resources: [
+              {
+                kind: "harness",
+                id: "claude-local",
+                name: "Claude Code",
+                targetId: "claude-code-cli",
+                entryPath: "/usr/local/bin/claude",
+              },
+              {
+                // Deliberately shares ID "shared-id" with external gateway below (D1-14)
+                // and has stale catalog URL A while mcp.preview returns live URL B (D1-2).
+                kind: "mcp",
+                id: "shared-id",
+                name: "Shared MCP",
+                config: {
+                  type: "http",
+                  url: "https://a.invalid/mcp",
+                  headers: { "X-Api-Key": { $secret: "mcp/shared-id/X-Api-Key" } },
+                },
+              },
+              {
+                kind: "identity",
+                id: "dev",
+                name: "Dev",
+                harness: "claude-local",
+                tools: [{ kind: "mcp", id: "shared-id" }],
+              },
+              {
+                kind: "gateway",
+                id: "shared-id",
+                name: "Shared External Gateway",
+                entryKind: "external",
+                protocol: "openai-responses",
+                endpoint: "http://127.0.0.1:4555/v1",
+                apiKey: { $secret: "gateway/shared-id/apiKey" },
+              },
+            ],
+            mcpPreview: () => ({
+              target: {
+                config: {
+                  type: "http",
+                  url: "https://b.invalid/mcp",
+                  headers: { "X-Api-Key": { $secret: "mcp/shared-id/X-Api-Key" } },
+                },
+                entryPath: "/usr/local/bin/claude",
+                resolvedEntry: "/usr/local/bin/claude",
+                targetId: "claude-code-cli",
+                provider: "official",
+              },
+              digest: "sha256-preview-b",
+              key: "shared-id/claude-local",
+              granted: false,
+              approvalState: "pending",
+            }),
+            mcpSecretsStatus: () => [{ key: "X-Api-Key", configured: secretConfigured }],
+            extGatewayStatus: () => [
+              {
+                gatewayId: "shared-id",
+                secretRef: "gateway/shared-id/apiKey",
+                configured: false,
+                destinationChanged: true,
+              },
+            ],
+          },
+        );
+
+        const root = createRoot(container as unknown as Element);
+        try {
+          await act(async () => {
+            root.render(
+              createElement(UiBridgeProvider, {
+                bridge,
+                scrollbars: "native",
+                children: createElement(SettingsView, {
+                  active: true,
+                  activeTab: "credentials",
+                  onTabChange: () => {},
+                  pathInstalled: true,
+                  onOpenPath: () => {},
+                  pluginsContent: createElement("div", {}, "Plugins"),
+                  credentialsFocusRequest: { seq: 1, itemId: "shared-id", section: "external-gateways" },
+                }),
+              }),
+            );
+            await flushMicrotasks(15);
+          });
+
+          // D1-2: Pending card displays preview URL B (never stale catalog URL A).
+          const pendingSec = container.findAll((el) => el.getAttribute("data-cred-section") === "pending-mcp")[0];
+          assert.ok(pendingSec);
+          assert.equal(pendingSec.textContent.includes("https://b.invalid/mcp"), true);
+          assert.equal(pendingSec.textContent.includes("https://a.invalid/mcp"), false);
+
+          // D1-1: External gateway section shows destinationChanged badge & notice.
+          const extSec = container.findAll((el) => el.getAttribute("data-cred-section") === "external-gateways")[0];
+          assert.ok(extSec);
+          assert.equal(extSec.textContent.includes("目的地已变更"), true);
+          assert.equal(extSec.textContent.includes("旧密钥已停用"), true);
+
+          // D1-14: Scoped deep-link highlights external gateway (not same-ID MCP) & opens editor once;
+          // opendata.changed refresh preserves typed draft without resetting.
+          const extCard = extSec.findAll((el) => el.getAttribute("data-external-gateway") === "shared-id")[0];
+          const pendingCard = pendingSec.findAll((el) => el.getAttribute("data-mcp-binding") === "shared-id/claude-local")[0];
+          assert.equal(extCard?.className.includes("is-focused"), true);
+          assert.equal(pendingCard?.className.includes("is-focused"), false);
+          const extInput = extCard?.findAll((el) => el.tagName === "INPUT")[0];
+          assert.ok(extInput, "deep-link should open external gateway key editor");
+          await act(async () => {
+            const onChange = getReactProps(extInput).onChange as ((e: { target: { value: string } }) => void) | undefined;
+            onChange?.({ target: { value: "sk-live-draft" } });
+          });
+          await act(async () => {
+            emitEvent("opendata.changed", {});
+            await flushMicrotasks(15);
+          });
+          const extInputAfterRefresh = extCard?.findAll((el) => el.tagName === "INPUT")[0];
+          assert.equal(extInputAfterRefresh?.value, "sk-live-draft", "opendata.changed must preserve in-progress draft");
+
+          // D1-5 + D1-8: Typing draft A into pending MCP enables confirm; then saving secret B externally
+          // hides & prunes draft A so clicking confirm submits digest B with NO values override.
+          const pendingConfirmBefore = pendingCard?.findAll((el) => el.getAttribute("data-action") === "confirm-mcp")[0];
+          assert.equal(pendingConfirmBefore?.disabled, true);
+          const pendingInput = pendingCard?.findAll((el) => el.tagName === "INPUT")[0];
+          assert.ok(pendingInput);
+          await act(async () => {
+            const onChange = getReactProps(pendingInput).onChange as ((e: { target: { value: string } }) => void) | undefined;
+            onChange?.({ target: { value: "draft-A-must-not-overwrite" } });
+          });
+          const pendingConfirmWithDraft = pendingCard?.findAll((el) => el.getAttribute("data-action") === "confirm-mcp")[0];
+          assert.equal(pendingConfirmWithDraft?.disabled, false);
+
+          // Now simulate secret becoming configured as B in Vault + refresh
+          secretConfigured = true;
+          await act(async () => {
+            emitEvent("opendata.changed", {});
+            await flushMicrotasks(15);
+          });
+          assert.equal(pendingCard?.findAll((el) => el.tagName === "INPUT").length, 0);
+          const pendingConfirmReady = pendingCard?.findAll((el) => el.getAttribute("data-action") === "confirm-mcp")[0];
+          assert.equal(pendingConfirmReady?.disabled, false);
+          await act(async () => {
+            const onClick = getReactProps(pendingConfirmReady!).onClick as (() => void) | undefined;
+            onClick?.();
+            await flushMicrotasks(12);
+          });
+
+          const confirmCall = calls.find(
+            (c) => c.method === "throne.call" && c.params.method === "mcp.confirm",
+          );
+          assert.ok(confirmCall, "expected mcp.confirm call");
+          const confirmParams = confirmCall.params.params as Record<string, unknown>;
+          assert.equal(confirmParams.digest, "sha256-preview-b");
+          assert.equal("values" in confirmParams, false, "hidden draft A must not be sent after secret B is configured");
+        } finally {
+          await act(async () => { root.unmount(); });
+        }
+      });
+    } finally {
+      i18n.set(prevLocale);
+    }
+  });
+
+  it("has complete zh-CN/en i18n coverage with zero Chinese leaks in English mode and clean token-only CSS", async () => {
+    const { SettingsView, SKY_MESSAGES } = await loadModule();
+    const sources = await Promise.all([
+      readFile(join(uiSrcDir, "SettingsView.tsx"), "utf8"),
+      readFile(join(uiSrcDir, "MacosPermissionsRow.tsx"), "utf8"),
+      readFile(join(uiSrcDir, "BookShellApp.tsx"), "utf8"),
+      readFile(join(uiSrcDir, "CredentialsSettingsTab.tsx"), "utf8"),
+      readFile(join(uiSrcDir, "PendingMcpSection.tsx"), "utf8"),
+      readFile(join(uiSrcDir, "McpSecretsSection.tsx"), "utf8"),
+      readFile(join(uiSrcDir, "ExternalGatewayKeysSection.tsx"), "utf8"),
+    ]);
+    for (const src of sources) {
+      for (const match of src.matchAll(/tr\(\s*"((?:sky\.settings|sky\.update)\.[^"]+)"/g)) {
+        const key = match[1]!;
+        const entry = SKY_MESSAGES[key];
+        assert.ok(entry && typeof entry["zh-CN"] === "string" && entry["zh-CN"].trim(), `missing zh-CN for ${key}`);
+        const validEn =
+          typeof entry?.en === "string"
+            ? entry.en.trim().length > 0
+            : Boolean(entry?.en && typeof entry.en === "object" && entry.en.one?.trim() && entry.en.other?.trim());
+        assert.ok(validEn, `missing en for ${key}`);
+      }
+    }
+
+    const prevLocale = i18n.get();
+    i18n.set("en");
+    try {
+      await withFakeDom(async ({ container }) => {
+        const { bridge } = makeMockBridge({ locale: "en" });
+        const root = createRoot(container as unknown as Element);
+        try {
+          await act(async () => {
+            root.render(
+              createElement(UiBridgeProvider, {
+                bridge,
+                scrollbars: "native",
+                children: createElement(SettingsView, {
+                  active: true,
+                  activeTab: "credentials",
+                  onTabChange: () => {},
+                  pathInstalled: true,
+                  onOpenPath: () => {},
+                  pluginsContent: createElement("div", {}, "Plugins"),
+                }),
+              }),
+            );
+            await flushMicrotasks(12);
+          });
+
+          const tabLabels = container
+            .findAll((el) => el.getAttribute("role") === "tab")
+            .map((el) => el.textContent.trim());
+          assert.deepEqual(tabLabels, [
+            "General & Chat",
+            "Appearance & Feel",
+            "Credentials & Approvals",
+            "Network & Market",
+            "Plugins",
+            "System & Updates",
+          ]);
+          // Strip the intentional "简体中文" self-named language option before asserting zero CJK leak in English mode.
+          const enTextWithoutSelfNamedLocale = container.textContent
+            .replace(/简体中文/g, "")
+            .replace(/以中文显示主窗口与工具界面。/g, "");
+          assert.doesNotMatch(
+            enTextWithoutSelfNamedLocale,
+            /[\u4e00-\u9fff]/,
+            `Unexpected CJK character leaked in English settings UI: ${enTextWithoutSelfNamedLocale.match(/[\u4e00-\u9fff].{0,24}/)?.[0]}`,
+          );
+        } finally {
+          await act(async () => { root.unmount(); });
+        }
+      });
+    } finally {
+      i18n.set(prevLocale);
+    }
+
+    // D1-15: Verify settings & credentials CSS rules by selector parsing (not comment-anchor slicing):
+    // moving comments or appending unrelated CSS never breaks tests, while injecting hex/transition:all
+    // inside target selectors fails deterministically.
+    const stylesCss = await readFile(join(uiSrcDir, "styles.css"), "utf8");
+    const targetCss = extractCssRulesByPrefix(stylesCss, [".sky-cred-", ".paper-settings-action", ".sky-update-"]);
+    assert.ok(targetCss.includes(".sky-cred-card"), "expected .sky-cred-* rules");
+    assert.equal(/#[0-9a-fA-F]{3,8}\b/.test(targetCss), false, "Settings/Credentials CSS must contain zero hardcoded hex");
+    assert.equal(/transition\s*:\s*all\b/i.test(targetCss), false, "Settings/Credentials CSS must contain zero transition: all");
+    const withUnrelatedTail = `${stylesCss}\n.unrelated-tail-demo { color: #ff00aa; }`;
+    assert.equal(/#[0-9a-fA-F]{3,8}\b/.test(extractCssRulesByPrefix(withUnrelatedTail, [".sky-cred-"])), false);
+    const withInjectedCredHex = `${stylesCss}\n.sky-cred-injected { color: #ff00aa; }`;
+    assert.equal(/#[0-9a-fA-F]{3,8}\b/.test(extractCssRulesByPrefix(withInjectedCredHex, [".sky-cred-"])), true);
+
+    const evalCsCss = extractCssRulesByPrefix(stylesCss, [".hikoo-evaluation-cs-"]);
+    assert.ok(evalCsCss.includes(".hikoo-evaluation-cs-sheet"), "expected .hikoo-evaluation-cs-* rules");
+    assert.equal(/#[0-9a-fA-F]{3,8}\b/.test(evalCsCss), false, "EvaluationComingSoon CSS must contain zero hardcoded hex");
+    assert.equal(/transition\s*:\s*all\b/i.test(evalCsCss), false, "EvaluationComingSoon CSS must contain zero transition: all");
+    assert.equal(stylesCss.includes(".hikoo-plugin-tabs-bar-slot"), false, "retired dual-tab CSS must be removed");
+    assert.equal(stylesCss.includes(".hikoo-plugin-hub-tabs"), false, "retired dual-tab CSS must be removed");
+  });
+
+  it("splits market and evaluation slots, keeps coming-soon zero-mount/zero-RPC, and renders bilingual EvaluationComingSoon", async () => {
+    const {
+      EvaluationComingSoon,
+      getEvaluationComingSoonContent,
+      SHELL_SLOTS,
+      slotForPageId,
+      isSlotInstalled,
+      toolForSlot,
+      normalizeFocusPayload,
+      SKY_MESSAGES,
+    } = await loadModule();
+
+    // 16 bookmark slots with deferred historian/evaluation slots grouped right before feedback/settings.
+    assert.equal(SHELL_SLOTS.length, 16);
+    const marketIdx = SHELL_SLOTS.findIndex((s) => s.pageId === "market");
+    const usageIdx = SHELL_SLOTS.findIndex((s) => s.pageId === "written-usage");
+    const historianIdx = SHELL_SLOTS.findIndex((s) => s.pageId === "written-historian");
+    const evalIdx = SHELL_SLOTS.findIndex((s) => s.pageId === "evaluation");
+    const feedbackIdx = SHELL_SLOTS.findIndex((s) => s.pageId === "feedback");
+    assert.equal(usageIdx, marketIdx + 1);
+    assert.equal(historianIdx, usageIdx + 1);
+    assert.equal(evalIdx, historianIdx + 1);
+    assert.equal(feedbackIdx, evalIdx + 1);
+
+    const marketSlot = slotForPageId("market")!;
+    const evalSlot = slotForPageId("evaluation")!;
+    assert.equal(marketSlot.kind, "plugin");
+    assert.equal(marketSlot.capability, MARKET_CAPABILITY);
+    assert.equal(evalSlot.kind, "builtin-evaluation-coming-soon");
+    assert.equal(evalSlot.capability, EVALUATION_CAPABILITY);
+
+    // Even when hikoo.evaluation is installed, toolForSlot returns undefined for the builtin coming-soon slot
+    // while isSlotInstalled reports true so the catalog opens it directly without a "not installed" error.
+    const installedTools = [
+      { id: "hikoo.market", title: "Market", capabilities: [MARKET_CAPABILITY], embeddedUrl: "vortex://market/" },
+      { id: "hikoo.evaluation", title: "Evaluation", capabilities: [EVALUATION_CAPABILITY], embeddedUrl: "vortex://evaluation/" },
+    ];
+    assert.equal(toolForSlot(installedTools, marketSlot)?.id, "hikoo.market");
+    assert.equal(toolForSlot(installedTools, evalSlot), undefined);
+    assert.equal(isSlotInstalled(evalSlot, []), true);
+    assert.equal(isSlotInstalled(evalSlot, installedTools), true);
+
+    // Focus normalization keeps evaluation independent and migrates legacy market/path evaluation tabs.
+    assert.deepEqual(normalizeFocusPayload({ pageId: "evaluation" }), { pageId: "evaluation" });
+    assert.deepEqual(normalizeFocusPayload({ pageId: "evaluation", returnPageId: "evaluation" }), {
+      pageId: "evaluation",
+      returnPageId: "evaluation",
+    });
+    assert.deepEqual(normalizeFocusPayload({ pageId: "market", tab: "evaluate" }), {
+      pageId: "evaluation",
+      tab: "evaluate",
+    });
+    assert.deepEqual(normalizeFocusPayload({ pageId: "market", tab: "publish" }), {
+      pageId: "market",
+      tab: "publish",
+    });
+
+    // Market slot i18n no longer mixes in evaluation labels and retired dual-tab keys are removed.
+    assert.equal("sky.slot.market.tab.market" in SKY_MESSAGES, false);
+    assert.equal("sky.slot.market.tab.evaluation" in SKY_MESSAGES, false);
+    assert.equal("sky.slot.market.tabsAria" in SKY_MESSAGES, false);
+    assert.equal(SKY_MESSAGES["sky.slot.market.title"]?.["zh-CN"], "市场");
+    assert.equal(SKY_MESSAGES["sky.slot.market.title"]?.en, "Market");
+    assert.equal(SKY_MESSAGES["sky.slot.evaluation.title"]?.["zh-CN"], "评测");
+    assert.equal(SKY_MESSAGES["sky.slot.evaluation.title"]?.en, "Evaluation");
+
+    // EvaluationComingSoon renders bilingual content with zero RPCs.
+    const prevLocale = i18n.get();
+    try {
+      i18n.set("zh-CN");
+      const zh = getEvaluationComingSoonContent();
+      assert.equal(zh.title, "评测");
+      assert.match(zh.badge, /即将上线/);
+      assert.equal(zh.pillars.length, 3);
+      assert.match(zh.footNote, /~\/\.hikoo\/evaluation\//);
+
+      await withFakeDom(async ({ container }) => {
+        const { bridge, calls } = makeMockBridge({ locale: "zh-CN" });
+        const root = createRoot(container as unknown as Element);
+        try {
+          await act(async () => {
+            root.render(
+              createElement(UiBridgeProvider, {
+                bridge,
+                scrollbars: "native",
+                children: createElement(EvaluationComingSoon, {}),
+              }),
+            );
+            await flushMicrotasks();
+          });
+          assert.ok(container.textContent.includes(zh.badge));
+          assert.ok(container.textContent.includes("~/.hikoo/evaluation/"));
+          assert.equal(
+            calls.filter((c) => c.method.startsWith("evaluation.") || c.method === "throne.call").length,
+            0,
+            "EvaluationComingSoon must perform zero evaluation/throne RPCs",
+          );
+        } finally {
+          await act(async () => { root.unmount(); });
+        }
+      });
+
+      i18n.set("en");
+      const en = getEvaluationComingSoonContent();
+      assert.equal(en.title, "Evaluation");
+      assert.equal(en.badge, "Coming Soon");
+      assert.equal(en.pillars.length, 3);
+      assert.match(en.footNote, /~\/\.hikoo\/evaluation\//);
+      assert.doesNotMatch(
+        [en.title, en.badge, en.subtitle, en.pillarsAria, en.footNote, ...en.pillars.flatMap((p) => [p.title, p.desc])].join(" "),
+        /[\u4e00-\u9fff]/,
+        "English EvaluationComingSoon copy must contain zero CJK characters",
+      );
+    } finally {
+      i18n.set(prevLocale);
+    }
+  });
+
+  it("uses plain bilingual names for catalog & rail slots while preserving As AI Has Written and plugin brand labels", async () => {
+    const { SHELL_SLOTS, SKY_MESSAGES } = await loadModule();
+    const expected: Record<string, { zh: string; enRail: string; enTitle: string }> = {
+      "written-chat": { zh: "如AI所书", enRail: "Chat", enTitle: "As AI Has Written" },
+      "plugin-hikoo-library-of-ai": { zh: "工作区", enRail: "Workspaces", enTitle: "Workspaces" },
+      "plugin-hikoo-echoes-of-ai": { zh: "历史会话", enRail: "History", enTitle: "History" },
+      "written-historian": { zh: "知识库", enRail: "Knowledge", enTitle: "Knowledge" },
+      "plugin-hikoo-gate-of-ai": { zh: "网关", enRail: "Gateway", enTitle: "Gateway" },
+      "plugin-hikoo-path-of-ai": { zh: "身份", enRail: "Identities", enTitle: "Identities" },
+      "plugin-hikoo-hand-of-ai": { zh: "工具", enRail: "Tools", enTitle: "Tools" },
+    };
+    for (const [pageId, names] of Object.entries(expected)) {
+      assert.equal(SKY_MESSAGES[`sky.slot.${pageId}.rail`]?.["zh-CN"], names.zh);
+      assert.equal(SKY_MESSAGES[`sky.slot.${pageId}.title`]?.["zh-CN"], names.zh);
+      assert.equal(SKY_MESSAGES[`sky.slot.${pageId}.rail`]?.en, names.enRail);
+      assert.equal(SKY_MESSAGES[`sky.slot.${pageId}.title`]?.en, names.enTitle);
+      assert.ok(String(SKY_MESSAGES[`sky.slot.${pageId}.full`]?.["zh-CN"] ?? "").startsWith(names.zh));
+      assert.ok(String(SKY_MESSAGES[`sky.slot.${pageId}.full`]?.en ?? "").startsWith(names.enTitle));
+    }
+
+    // Standalone plugin package display names stay brand-preserving.
+    assert.equal(SKY_MESSAGES["sky.plugin.hikoo.library-of-ai"]?.["zh-CN"], "友AI之馆");
+    assert.equal(SKY_MESSAGES["sky.plugin.hikoo.echoes-of-ai"]?.["zh-CN"], "AI的回响");
+    assert.equal(SKY_MESSAGES["sky.plugin.hikoo.gate-of-ai"]?.["zh-CN"], "万径通");
+    assert.equal(SKY_MESSAGES["sky.plugin.hikoo.path-of-ai"]?.["zh-CN"], "命途");
+    assert.equal(SKY_MESSAGES["sky.plugin.hikoo.hand-of-ai"]?.["zh-CN"], "AI之手");
+
+    // Knowledge slot sigil uses plain character rather than retired term.
+    assert.equal(SHELL_SLOTS.find((s) => s.pageId === "written-historian")?.sigil, "知");
+    assert.equal(SKY_MESSAGES["sky.slot.written-historian.sub"]?.["zh-CN"], "忆庭沉淀与经验提炼");
+  });
+
+  it("provides bilingual display labels for all 9 official channel plugins and pre-install risk notice for WhatsApp", async () => {
+    const { SKY_MESSAGES } = await loadModule();
+    const channelIds = [
+      "hikoo.channel-telegram",
+      "hikoo.channel-whatsapp",
+      "hikoo.channel-line",
+      "hikoo.channel-lark",
+      "hikoo.channel-wechat",
+      "hikoo.channel-discord",
+      "hikoo.channel-slack",
+      "hikoo.channel-dingtalk",
+      "hikoo.channel-wecom",
+    ];
+    for (const id of channelIds) {
+      const entry = SKY_MESSAGES[`sky.plugin.${id}`];
+      const zh = String(entry?.["zh-CN"] ?? "");
+      const en = String(entry?.en ?? "");
+      assert.ok(zh && !zh.includes("hikoo.channel-"), `missing zh-CN label for ${id}`);
+      assert.ok(en && !en.includes("hikoo.channel-"), `missing en label for ${id}`);
+    }
+    const waDesc = SKY_MESSAGES["sky.plugins.availableDesc.hikoo.channel-whatsapp"];
+    assert.match(String(waDesc?.["zh-CN"] ?? ""), /Baileys.*封禁/);
+    assert.match(String(waDesc?.en ?? ""), /Unofficial.*Baileys.*banned/i);
+  });
+});

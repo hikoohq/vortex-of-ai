@@ -1,0 +1,1578 @@
+import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
+import {
+  FEEDBACK_CATEGORIES,
+  type FeedbackAttachmentInput,
+  type FeedbackCategory,
+  type FeedbackDiagnostics,
+  type FeedbackEndpointStatus,
+  type FeedbackExportResult,
+  type FeedbackOriginPageId,
+  type FeedbackPickImagesResult,
+  type FeedbackPrefillPayload,
+  type FeedbackSubmitFailure,
+  type FeedbackSubmitResult,
+  type FeedbackSubmitSuccess,
+} from "@hikoo-core/ai-law-contracts";
+import { tr } from "@hikoo-core/ai-weaver-ui";
+import {
+  AnimatedCollapse,
+  Button,
+  ConfigSectionCard,
+  DetailBar,
+  Field,
+  LightDialog,
+  Notice,
+  Select,
+  StatusBadge,
+  formatVortexError,
+  usePaperToast,
+  useUiBridge,
+  useUiLocale,
+  type SelectOptionItem,
+} from "@hikoo-core/ai-weaver-ui/react";
+import {
+  MAX_FEEDBACK_ATTACHMENTS,
+  compositeCaptureToAttachment,
+  estimateDataUrlBytes,
+  fileToFeedbackAttachment,
+  formatByteSize,
+  loadHtmlImage,
+  measureAttachment,
+  type FeedbackAttachmentItem,
+} from "./feedback-canvas.js";
+import type { QuickFeedbackHandoffEnvelope } from "../../src/quick-feedback-contract.js";
+import { FeedbackMosaicModal } from "./FeedbackMosaicModal.js";
+import { SKY_MESSAGES } from "./i18n.js";
+import { SHELL_SLOTS, slotTitle } from "./types.js";
+
+export interface FeedbackDraftState {
+  category: FeedbackCategory;
+  originPageId: FeedbackOriginPageId;
+  originLocked: boolean;
+  description: string;
+  contact: string;
+  attachments: FeedbackAttachmentItem[];
+  includeDiagnostics: boolean;
+  publishPublicIssue: boolean;
+  showDiagJson: boolean;
+  idempotencyKey: string;
+  captureWarn: string;
+}
+
+export interface FeedbackViewProps {
+  active: boolean;
+  lastOriginPageId: FeedbackOriginPageId;
+  draftRef: { current: FeedbackDraftState | null };
+  prefill: { seq: number; payload: FeedbackPrefillPayload } | null;
+  onConsumePrefill: (seq: number) => void;
+  handoff?: QuickFeedbackHandoffEnvelope | null;
+  onConsumeHandoff?: (seq: number) => void;
+  onRecapturePreviousPage: () => Promise<void>;
+  onReturnPreviousPage: () => void;
+}
+
+function makeId(): string {
+  return typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+    ? crypto.randomUUID()
+    : `fb-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+}
+
+function safeGithubIssueUrl(raw?: string): string | null {
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  if (!/^https:\/\/github\.com\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+\/issues\/[1-9]\d*\/?$/.test(trimmed)) {
+    return null;
+  }
+  try {
+    const parsed = new URL(trimmed);
+    return parsed.origin === "https://github.com" && parsed.href === trimmed
+      ? parsed.href.replace(/\/$/, "")
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+function formatGithubIssueRef(href: string | null, fallbackNumber?: number): string | null {
+  if (!href) return null;
+  const match = /^https:\/\/github\.com\/([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)\/issues\/([1-9]\d*)$/.exec(href);
+  if (!match) return href;
+  return `${match[1]}#${fallbackNumber ?? Number(match[2])}`;
+}
+
+const CATEGORY_LABEL_KEYS: Record<FeedbackCategory, { key: string; fallback: string }> = {
+  bug: { key: "sky.feedback.catBug", fallback: "缺陷异常" },
+  performance: { key: "sky.feedback.catPerformance", fallback: "性能卡顿" },
+  ux: { key: "sky.feedback.catUx", fallback: "交互体验" },
+  feature: { key: "sky.feedback.catFeature", fallback: "功能建议" },
+  other: { key: "sky.feedback.catOther", fallback: "其他" },
+};
+
+type CaptureWarnState =
+  | { kind: "partial" }
+  | { kind: "empty" }
+  | { kind: "custom"; text: string }
+  | null;
+
+interface ExportSuccessState {
+  filePath: string;
+  withDiagnostics: boolean;
+  attachmentCount: number;
+  hasUnredacted: boolean;
+}
+
+function collectMessageVariants(key: string): string[] {
+  const entry = SKY_MESSAGES[key];
+  if (!entry) return [];
+  const variants: string[] = [];
+  if (typeof entry["zh-CN"] === "string") variants.push(entry["zh-CN"]);
+  if (typeof entry.en === "string") variants.push(entry.en);
+  return variants;
+}
+
+const PARTIAL_CAPTURE_WARN_TEXTS = new Set(collectMessageVariants("sky.feedback.captureDegradedPartial"));
+const EMPTY_CAPTURE_WARN_TEXTS = new Set([
+  ...collectMessageVariants("sky.feedback.captureDegradedEmpty"),
+  ...collectMessageVariants("sky.quickFeedback.captureFailed"),
+  ...collectMessageVariants("sky.quickFeedback.captureFailedOffline"),
+]);
+
+function parseCaptureWarn(raw?: string): CaptureWarnState {
+  const trimmed = typeof raw === "string" ? raw.trim() : "";
+  if (!trimmed) return null;
+  if (PARTIAL_CAPTURE_WARN_TEXTS.has(trimmed)) return { kind: "partial" };
+  if (EMPTY_CAPTURE_WARN_TEXTS.has(trimmed)) return { kind: "empty" };
+  return { kind: "custom", text: trimmed };
+}
+
+function resolveCaptureWarn(
+  state: CaptureWarnState,
+  attachmentCount: number,
+): { title: string; text: string } | null {
+  if (!state) return null;
+  if (state.kind === "partial" && attachmentCount > 0) {
+    return {
+      title: tr("sky.feedback.captureDegradedTitle", "截图已降级保留"),
+      text: tr(
+        "sky.feedback.captureDegradedPartial",
+        "部分页面视图截图超时（800ms 上限），已自动保留其余已捕获画面，操作未阻塞。",
+      ),
+    };
+  }
+  if (state.kind === "empty" || state.kind === "partial") {
+    return {
+      title: tr("sky.feedback.captureDegradedEmptyTitle", "自动截图未捕获到画面"),
+      text: tr(
+        "sky.feedback.captureDegradedEmpty",
+        "本次自动截图超时，你仍可直接按 ⌘V / Ctrl+V 粘贴截图或点击「添加本地图片」。",
+      ),
+    };
+  }
+  return {
+    title:
+      attachmentCount > 0
+        ? tr("sky.feedback.captureDegradedTitle", "截图已降级保留")
+        : tr("sky.feedback.captureDegradedEmptyTitle", "自动截图未捕获到画面"),
+    text: state.text,
+  };
+}
+
+function isValidAttachmentInput(
+  input: FeedbackAttachmentInput | null | undefined,
+): input is FeedbackAttachmentInput {
+  if (!input || typeof input.dataUrl !== "string" || typeof input.mimeType !== "string") return false;
+  if (input.mimeType !== "image/png" && input.mimeType !== "image/jpeg" && input.mimeType !== "image/webp") {
+    return false;
+  }
+  return input.dataUrl.startsWith(`data:${input.mimeType};base64,`);
+}
+
+export function FeedbackView({
+  active,
+  lastOriginPageId,
+  draftRef,
+  prefill,
+  onConsumePrefill,
+  handoff = null,
+  onConsumeHandoff,
+  onRecapturePreviousPage,
+  onReturnPreviousPage,
+}: FeedbackViewProps) {
+  const bridge = useUiBridge();
+  const locale = useUiLocale();
+  const toast = usePaperToast();
+  const descId = useId();
+  const contactId = useId();
+  const originId = useId();
+  const publicIssueId = useId();
+  const scrollContainerRef = useRef<HTMLDivElement | null>(null);
+  const descRef = useRef<HTMLTextAreaElement | null>(null);
+  const contactRef = useRef<HTMLInputElement | null>(null);
+
+  const initialDraft = draftRef.current;
+  const [category, setCategory] = useState<FeedbackCategory>(initialDraft?.category ?? "bug");
+  const [originPageId, setOriginPageId] = useState<FeedbackOriginPageId>(
+    initialDraft?.originPageId ?? lastOriginPageId,
+  );
+  const [originLocked, setOriginLocked] = useState<boolean>(initialDraft?.originLocked ?? false);
+  const [description, setDescription] = useState(initialDraft?.description ?? "");
+  const [contact, setContact] = useState(initialDraft?.contact ?? "");
+  const [attachments, setAttachments] = useState<FeedbackAttachmentItem[]>(initialDraft?.attachments ?? []);
+  const [includeDiagnostics, setIncludeDiagnostics] = useState(initialDraft?.includeDiagnostics ?? true);
+  const [publishPublicIssue, setPublishPublicIssue] = useState(initialDraft?.publishPublicIssue ?? false);
+  const [showDiagJson, setShowDiagJson] = useState(initialDraft?.showDiagJson ?? false);
+
+  const [endpointStatus, setEndpointStatus] = useState<FeedbackEndpointStatus | null>(null);
+  const [diagnostics, setDiagnostics] = useState<FeedbackDiagnostics | null>(null);
+  const [diagLoading, setDiagLoading] = useState(false);
+
+  const [recapturing, setRecapturing] = useState(false);
+  const [submitting, setSubmitting] = useState(false);
+  const [exporting, setExporting] = useState(false);
+  const [copiedTicket, setCopiedTicket] = useState(false);
+
+  const [captureWarnState, setCaptureWarnState] = useState<CaptureWarnState>(() =>
+    parseCaptureWarn(initialDraft?.captureWarn),
+  );
+  const [shotNotice, setShotNotice] = useState<string>("");
+  const [formError, setFormError] = useState<string>("");
+  const [submitSuccess, setSubmitSuccess] = useState<FeedbackSubmitSuccess | null>(null);
+  const [submittedPublicOptIn, setSubmittedPublicOptIn] = useState(false);
+  const [submitFailure, setSubmitFailure] = useState<FeedbackSubmitFailure | null>(null);
+  const [exportSuccess, setExportSuccess] = useState<ExportSuccessState | null>(null);
+
+  const [mosaicTargetId, setMosaicTargetId] = useState<string | null>(null);
+  const [previewTargetId, setPreviewTargetId] = useState<string | null>(null);
+  const lastPreviewRef = useRef<FeedbackAttachmentItem | null>(null);
+
+  const consumedSeqRef = useRef(0);
+  const consumedHandoffSeqRef = useRef(0);
+  const draftVersionRef = useRef(0);
+  const idempotencyKeyRef = useRef(initialDraft?.idempotencyKey ?? makeId());
+  const diagRequestSeqRef = useRef(0);
+  const attachmentsRef = useRef(attachments);
+  attachmentsRef.current = attachments;
+  const descriptionRef = useRef(description);
+  descriptionRef.current = description;
+  const submittingRef = useRef(submitting);
+  submittingRef.current = submitting;
+  const mountedRef = useRef(true);
+  const prevActiveRef = useRef(active);
+  const submittedSuccessRef = useRef(false);
+
+  const captureWarnNotice = resolveCaptureWarn(captureWarnState, attachments.length);
+  const persistedCaptureWarn = captureWarnNotice?.text ?? "";
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  // Persist draft in BookShellApp ref so locale-triggered book rebuilds never clear user work.
+  useEffect(() => {
+    draftRef.current = {
+      category,
+      originPageId,
+      originLocked,
+      description,
+      contact,
+      attachments,
+      includeDiagnostics,
+      publishPublicIssue,
+      showDiagJson,
+      idempotencyKey: idempotencyKeyRef.current,
+      captureWarn: persistedCaptureWarn,
+    };
+  }, [
+    draftRef,
+    category,
+    originPageId,
+    originLocked,
+    description,
+    contact,
+    attachments,
+    includeDiagnostics,
+    publishPublicIssue,
+    showDiagJson,
+    persistedCaptureWarn,
+  ]);
+
+  const resetIdempotency = useCallback(() => {
+    idempotencyKeyRef.current = makeId();
+  }, []);
+
+  const markDraftChanged = useCallback(() => {
+    draftVersionRef.current += 1;
+    resetIdempotency();
+  }, [resetIdempotency]);
+
+  const refreshDiagnostics = useCallback(
+    async (origin: FeedbackOriginPageId) => {
+      if (!bridge) return;
+      const reqSeq = ++diagRequestSeqRef.current;
+      setDiagLoading(true);
+      try {
+        const result = await bridge.invoke<FeedbackDiagnostics>("shell.feedback.diagnostics", {
+          originPageId: origin,
+        });
+        if (diagRequestSeqRef.current === reqSeq && result) {
+          setDiagnostics(result);
+          setFormError((prev) =>
+            prev === tr("sky.feedback.diagNotReady", "诊断信息尚未就绪，请等待采集完成或取消勾选后再提交。")
+              ? ""
+              : prev,
+          );
+        }
+      } catch {
+        // Keep previous diagnostics snapshot if refresh fails transiently.
+      } finally {
+        if (diagRequestSeqRef.current === reqSeq) setDiagLoading(false);
+      }
+    },
+    [bridge],
+  );
+
+  // Sync default origin page only while the form is fresh (no locked capture, attachments, or typed draft).
+  useEffect(() => {
+    const hasActiveDraft = originLocked || description.trim().length > 0 || attachments.length > 0;
+    if (!hasActiveDraft && lastOriginPageId !== "feedback") {
+      setOriginPageId(lastOriginPageId);
+    }
+  }, [lastOriginPageId, originLocked, description, attachments.length]);
+
+  // When re-entering the Feedback tab after a completed submission, clear the old
+  // receipt and refresh origin/diagnostics (while preserving any new unsubmitted draft).
+  useEffect(() => {
+    const wasActive = prevActiveRef.current;
+    prevActiveRef.current = active;
+    if (active && !wasActive && submittedSuccessRef.current) {
+      submittedSuccessRef.current = false;
+      setSubmitSuccess(null);
+      setSubmittedPublicOptIn(false);
+      setSubmitFailure(null);
+      setExportSuccess(null);
+      setCopiedTicket(false);
+      if (!description.trim() && attachmentsRef.current.length === 0) {
+        setCaptureWarnState(null);
+        setShotNotice("");
+        setFormError("");
+        setOriginLocked(false);
+        const nextOrigin: FeedbackOriginPageId =
+          lastOriginPageId !== "feedback" ? lastOriginPageId : "written-chat";
+        setOriginPageId(nextOrigin);
+        resetIdempotency();
+        scrollContainerRef.current?.scrollTo({ top: 0 });
+        if (includeDiagnostics) {
+          void refreshDiagnostics(nextOrigin);
+        }
+      }
+    }
+  }, [active, description, lastOriginPageId, includeDiagnostics, refreshDiagnostics, resetIdempotency]);
+
+  // Load endpoint status & diagnostics whenever the Feedback page becomes active.
+  useEffect(() => {
+    if (!active || !bridge) return;
+    let alive = true;
+    void bridge
+      .invoke<FeedbackEndpointStatus>("shell.feedback.status", {})
+      .then((res) => {
+        if (alive && res) setEndpointStatus(res);
+      })
+      .catch(() => {
+        if (alive) setEndpointStatus({ configured: false, mode: "offline-only" });
+      });
+    return () => {
+      alive = false;
+    };
+  }, [active, bridge]);
+
+  useEffect(() => {
+    if (!active || !bridge || !includeDiagnostics) return;
+    if (!diagnostics || diagnostics.origin_page_id !== originPageId) {
+      void refreshDiagnostics(originPageId);
+    }
+  }, [active, bridge, includeDiagnostics, originPageId, diagnostics, refreshDiagnostics]);
+
+  // Consume one-shot capture prefill from the rail quick feedback button or recapture button.
+  useEffect(() => {
+    if (!prefill || prefill.seq <= consumedSeqRef.current) return;
+    consumedSeqRef.current = prefill.seq;
+    onConsumePrefill(prefill.seq);
+
+    const nextOrigin = prefill.payload.originPageId;
+    const isFull = attachmentsRef.current.length >= MAX_FEEDBACK_ATTACHMENTS;
+    if (!isFull) {
+      submittedSuccessRef.current = false;
+      setOriginLocked(true);
+      setOriginPageId(nextOrigin);
+      setSubmitSuccess(null);
+      setSubmittedPublicOptIn(false);
+      setSubmitFailure(null);
+      setExportSuccess(null);
+      setShotNotice("");
+      setFormError("");
+      markDraftChanged();
+      scrollContainerRef.current?.scrollTo({ top: 0 });
+    }
+
+    void compositeCaptureToAttachment(prefill.payload.capture, makeId()).then((shot) => {
+      if (!mountedRef.current) return;
+      if (shot) {
+        if (attachmentsRef.current.length >= MAX_FEEDBACK_ATTACHMENTS) {
+          setShotNotice(
+            tr("sky.feedback.shotLimitWarn", "最多只能附带 4 张截图，请先移除部分附件后再添加。"),
+          );
+        } else {
+          setAttachments((prev) => {
+            if (prev.length >= MAX_FEEDBACK_ATTACHMENTS) return prev;
+            const next = [shot, ...prev];
+            attachmentsRef.current = next;
+            return next;
+          });
+          markDraftChanged();
+        }
+        setCaptureWarnState(prefill.payload.capture.degraded ? { kind: "partial" } : null);
+      } else if (prefill.payload.capture.degraded) {
+        setCaptureWarnState({ kind: "empty" });
+      } else {
+        setCaptureWarnState(null);
+      }
+    });
+
+    if (!isFull && includeDiagnostics) void refreshDiagnostics(nextOrigin);
+  }, [prefill, onConsumePrefill, includeDiagnostics, refreshDiagnostics, markDraftChanged]);
+
+  // Consume one-shot lossless handoff draft from the quick feedback popover.
+  useEffect(() => {
+    if (!handoff || handoff.seq <= consumedHandoffSeqRef.current) return;
+    consumedHandoffSeqRef.current = handoff.seq;
+    onConsumeHandoff?.(handoff.seq);
+
+    const { draft } = handoff;
+    const isSubmittingOldDraft = submittingRef.current;
+    submittedSuccessRef.current = false;
+    setCategory(draft.category);
+    setPublishPublicIssue(Boolean(draft.publishPublicIssue));
+    setOriginPageId(draft.originPageId);
+    setOriginLocked(draft.originPageId !== "unknown");
+
+    const incomingDesc = draft.description;
+    if (isSubmittingOldDraft) {
+      // Old draft A is currently submitting in flight: keep new handoff B cleanly isolated
+      // without merging A's text into B so A's late receipt never clears or contaminates B.
+      descriptionRef.current = incomingDesc;
+      setDescription(incomingDesc);
+    } else if (incomingDesc.trim().length > 0) {
+      const existingDesc = descriptionRef.current;
+      if (existingDesc.trim().length === 0 || existingDesc.trim() === incomingDesc.trim()) {
+        descriptionRef.current = incomingDesc;
+        setDescription(incomingDesc);
+      } else {
+        const mergedDesc = `${incomingDesc.trimEnd()}\n\n---\n${existingDesc.trimStart()}`;
+        descriptionRef.current = mergedDesc;
+        setDescription(mergedDesc);
+        toast.push({
+          id: "feedback-handoff-merged",
+          tone: "info",
+          title: tr("sky.feedback.handoffMergedTitle", "已保留原有草稿并合并浮窗内容"),
+          text: tr(
+            "sky.feedback.handoffMergedDesc",
+            "快速反馈浮窗中的文字已置于顶部，完整页原有未提交草稿保留在分隔线下方。",
+          ),
+        });
+      }
+    }
+
+    setSubmitSuccess(null);
+    setSubmittedPublicOptIn(false);
+    setSubmitFailure(null);
+    setExportSuccess(null);
+    setCopiedTicket(false);
+    setShotNotice("");
+    setFormError("");
+    markDraftChanged();
+    scrollContainerRef.current?.scrollTo({ top: 0 });
+
+    // Always refresh or clear prior captureWarn according to this handoff's latest state.
+    setCaptureWarnState(
+      draft.screenshotRemoved && draft.attachments.length === 0
+        ? null
+        : parseCaptureWarn(draft.captureWarn),
+    );
+
+    // Synchronously enqueue valid handoff attachments so immediate submit/export always carries them;
+    // then backfill pixel dimensions asynchronously only for matching still-present items.
+    const baseAttachments = isSubmittingOldDraft ? [] : attachmentsRef.current;
+    const existingUrls = new Set(baseAttachments.map((item) => item.dataUrl));
+    const seenIncoming = new Set<string>();
+    const uniqueIncoming: FeedbackAttachmentItem[] = [];
+    for (const input of draft.attachments) {
+      if (!isValidAttachmentInput(input)) continue;
+      if (existingUrls.has(input.dataUrl) || seenIncoming.has(input.dataUrl)) continue;
+      seenIncoming.add(input.dataUrl);
+      uniqueIncoming.push({
+        name: input.name || "screenshot.png",
+        mimeType: input.mimeType,
+        dataUrl: input.dataUrl,
+        id: makeId(),
+        width: 0,
+        height: 0,
+        byteSize: estimateDataUrlBytes(input.dataUrl),
+        captured: true,
+        redacted: false,
+      });
+    }
+
+    if (isSubmittingOldDraft || uniqueIncoming.length > 0) {
+      const combined = [...uniqueIncoming, ...baseAttachments];
+      const capped = combined.slice(0, MAX_FEEDBACK_ATTACHMENTS);
+      attachmentsRef.current = capped;
+      setAttachments(capped);
+      if (combined.length > MAX_FEEDBACK_ATTACHMENTS) {
+        setShotNotice(
+          tr("sky.feedback.shotLimitWarn", "最多只能附带 4 张截图，请先移除部分附件后再添加。"),
+        );
+      }
+
+      const keptIds = new Set(capped.map((item) => item.id));
+      for (const item of uniqueIncoming) {
+        if (!keptIds.has(item.id)) continue;
+        void loadHtmlImage(item.dataUrl)
+          .then((img) => {
+            if (!mountedRef.current || !img.naturalWidth || !img.naturalHeight) return;
+            setAttachments((prev) => {
+              const idx = prev.findIndex((entry) => entry.id === item.id && entry.dataUrl === item.dataUrl);
+              if (idx < 0) return prev;
+              const target = prev[idx]!;
+              if (target.width === img.naturalWidth && target.height === img.naturalHeight) return prev;
+              const next = prev.slice();
+              next[idx] = { ...target, width: img.naturalWidth, height: img.naturalHeight };
+              attachmentsRef.current = next;
+              return next;
+            });
+          })
+          .catch(() => undefined);
+      }
+    }
+
+    if (includeDiagnostics) void refreshDiagnostics(draft.originPageId);
+  }, [handoff, onConsumeHandoff, includeDiagnostics, refreshDiagnostics, markDraftChanged, toast]);
+
+  // Page-level clipboard paste (⌘V / Ctrl+V) for screenshots.
+  useEffect(() => {
+    if (!active || mosaicTargetId || previewTargetId) return;
+    const onPaste = (event: ClipboardEvent) => {
+      const items = event.clipboardData?.items;
+      if (!items) return;
+      const imageFiles: File[] = [];
+      for (const item of Array.from(items)) {
+        if (item.kind === "file" && item.type.startsWith("image/")) {
+          const file = item.getAsFile();
+          if (file) imageFiles.push(file);
+        }
+      }
+      if (!imageFiles.length) return;
+      event.preventDefault();
+
+      void (async () => {
+        const added: FeedbackAttachmentItem[] = [];
+        let invalidCount = 0;
+        for (const file of imageFiles) {
+          const item = await fileToFeedbackAttachment(file, makeId());
+          if (item) added.push(item);
+          else invalidCount += 1;
+        }
+        if (added.length) {
+          let trimmed = false;
+          let inserted = false;
+          setAttachments((prev) => {
+            const room = MAX_FEEDBACK_ATTACHMENTS - prev.length;
+            if (room <= 0) {
+              trimmed = true;
+              return prev;
+            }
+            if (added.length > room) trimmed = true;
+            inserted = true;
+            const next = [...prev, ...added.slice(0, room)];
+            attachmentsRef.current = next;
+            return next;
+          });
+          if (inserted) markDraftChanged();
+          setShotNotice(
+            trimmed
+              ? tr("sky.feedback.shotLimitWarn", "最多只能附带 4 张截图，请先移除部分附件后再添加。")
+              : invalidCount > 0
+                ? tr("sky.feedback.shotInvalidWarn", "仅支持 ≤ 5 MB 的 PNG / JPEG / WebP 图片。")
+                : "",
+          );
+        } else if (invalidCount > 0) {
+          setShotNotice(tr("sky.feedback.shotInvalidWarn", "仅支持 ≤ 5 MB 的 PNG / JPEG / WebP 图片。"));
+        }
+      })();
+    };
+    window.addEventListener("paste", onPaste);
+    return () => window.removeEventListener("paste", onPaste);
+  }, [active, mosaicTargetId, previewTargetId, markDraftChanged]);
+
+  const originOptions = useMemo<SelectOptionItem[]>(
+    () => [
+      { value: "catalog", label: tr("sky.chrome.catalogTitle", "书阁目录") },
+      ...SHELL_SLOTS.map((slot) => ({ value: slot.pageId, label: slotTitle(slot) })),
+      { value: "unknown", label: tr("sky.feedback.originUnknown", "未指定 / 通用") },
+    ],
+    [locale],
+  );
+
+  const descriptionChars = useMemo(() => [...description.trim()].length, [description]);
+  const contactChars = useMemo(() => [...contact.trim()].length, [contact]);
+
+  const scrollToTop = useCallback(() => {
+    scrollContainerRef.current?.scrollTo({ top: 0, behavior: "smooth" });
+  }, []);
+
+  const focusField = useCallback((el: HTMLElement | null) => {
+    if (!el) return;
+    el.scrollIntoView({ block: "center", behavior: "smooth" });
+    el.focus({ preventScroll: true });
+  }, []);
+
+  const reportValidationError = useCallback(
+    (message: string, target?: HTMLElement | null) => {
+      setFormError(message);
+      toast.push({
+        id: "feedback-validation",
+        tone: "warn",
+        title: tr("sky.feedback.validationFailedTitle", "请先完善反馈内容"),
+        text: message,
+      });
+      if (target) focusField(target);
+      else scrollToTop();
+    },
+    [toast, focusField, scrollToTop],
+  );
+
+  const validateBeforeSend = (): boolean => {
+    if (descriptionChars < 10) {
+      const remaining = 10 - descriptionChars;
+      reportValidationError(
+        tr("sky.feedback.descTooShort", "请至少填写 10 个字符的说明（当前 {count} 字，还差 {remaining} 字）。", {
+          count: descriptionChars,
+          remaining,
+        }),
+        descRef.current,
+      );
+      return false;
+    }
+    if (descriptionChars > 4000) {
+      reportValidationError(
+        tr("sky.feedback.descTooLong", "说明不能超过 4000 个字符。"),
+        descRef.current,
+      );
+      return false;
+    }
+    if (contactChars > 128) {
+      reportValidationError(
+        tr("sky.feedback.contactHint", "联系方式最多 128 个字符。"),
+        contactRef.current,
+      );
+      return false;
+    }
+    if (includeDiagnostics && (!diagnostics || diagnostics.origin_page_id !== originPageId)) {
+      reportValidationError(
+        tr("sky.feedback.diagNotReady", "诊断信息尚未就绪，请等待采集完成或取消勾选后再提交。"),
+      );
+      return false;
+    }
+    setFormError("");
+    return true;
+  };
+
+  const buildPayload = (includePublicOptIn?: boolean) => ({
+    category,
+    description: descriptionRef.current.trim(),
+    ...(contact.trim() ? { contact: contact.trim() } : {}),
+    originPageId,
+    attachments: attachmentsRef.current.map(({ name, mimeType, dataUrl }) => ({
+      name,
+      mimeType,
+      dataUrl,
+    })),
+    includeDiagnostics,
+    ...(includeDiagnostics && diagnostics && diagnostics.origin_page_id === originPageId ? { diagnostics } : {}),
+    idempotencyKey: idempotencyKeyRef.current,
+    ...(includePublicOptIn !== undefined ? { publishPublicIssue: includePublicOptIn } : {}),
+  });
+
+  const handlePickLocalImages = async () => {
+    if (!bridge) return;
+    if (attachmentsRef.current.length >= MAX_FEEDBACK_ATTACHMENTS) {
+      setShotNotice(tr("sky.feedback.shotLimitWarn", "最多只能附带 4 张截图，请先移除部分附件后再添加。"));
+      return;
+    }
+    try {
+      const picked = await bridge.invoke<FeedbackPickImagesResult>("shell.feedback.pickImages", {});
+      if (!mountedRef.current || !picked) return;
+      const room = MAX_FEEDBACK_ATTACHMENTS - attachmentsRef.current.length;
+      const toAdd = picked.images.slice(0, Math.max(0, room));
+      const measured = await Promise.all(toAdd.map((item) => measureAttachment(item, makeId())));
+      if (!mountedRef.current) return;
+      if (measured.length) {
+        setAttachments((prev) => {
+          const next = [...prev, ...measured].slice(0, MAX_FEEDBACK_ATTACHMENTS);
+          attachmentsRef.current = next;
+          return next;
+        });
+        markDraftChanged();
+      }
+      if (picked.images.length > room) {
+        setShotNotice(tr("sky.feedback.shotLimitWarn", "最多只能附带 4 张截图，请先移除部分附件后再添加。"));
+      } else if (picked.skipped.length) {
+        setShotNotice(picked.skipped.join("；"));
+      } else {
+        setShotNotice("");
+      }
+    } catch (error) {
+      setShotNotice(formatVortexError(error));
+    }
+  };
+
+  const handleRecapture = async () => {
+    if (recapturing) return;
+    if (attachments.length >= MAX_FEEDBACK_ATTACHMENTS) {
+      setShotNotice(tr("sky.feedback.shotLimitWarn", "最多只能附带 4 张截图，请先移除部分附件后再添加。"));
+      return;
+    }
+    setRecapturing(true);
+    try {
+      await onRecapturePreviousPage();
+    } finally {
+      setRecapturing(false);
+    }
+  };
+
+  const handleSubmit = async () => {
+    if (!bridge || submittingRef.current || !validateBeforeSend()) return;
+    const optedInPublic = Boolean(endpointStatus?.configured) && publishPublicIssue;
+    const submitVersion = draftVersionRef.current;
+    const payload = buildPayload(optedInPublic);
+    submittingRef.current = true;
+    setSubmitting(true);
+    setSubmitFailure(null);
+    setSubmitSuccess(null);
+    setSubmittedPublicOptIn(false);
+    setExportSuccess(null);
+    try {
+      const result = await bridge.invoke<FeedbackSubmitResult>("shell.feedback.submit", payload);
+      if (!mountedRef.current) return;
+      const draftUnchanged = draftVersionRef.current === submitVersion;
+      if (result?.ok) {
+        setSubmitSuccess(result);
+        setSubmittedPublicOptIn(optedInPublic);
+        setCopiedTicket(false);
+        if (draftUnchanged) {
+          submittedSuccessRef.current = true;
+          // Clear the submitted form payload immediately so re-entering or submitting
+          // again never carries over stale text/screenshots or replays the old ticket.
+          setOriginLocked(false);
+          descriptionRef.current = "";
+          setDescription("");
+          attachmentsRef.current = [];
+          setAttachments([]);
+          setPublishPublicIssue(false);
+          setCaptureWarnState(null);
+          setShotNotice("");
+          setFormError("");
+          resetIdempotency();
+          draftRef.current = null;
+        }
+        toast.push({
+          id: "feedback-submit-result",
+          tone: "ok",
+          title: tr("sky.feedback.submitSuccessTitle", "反馈已收到"),
+          text: tr("sky.feedback.submitSuccessToast", "已提交，工单编号：{ticketNo}", {
+            ticketNo: result.ticket_no,
+          }),
+        });
+        scrollToTop();
+      } else if (result) {
+        if (draftUnchanged) {
+          setSubmitFailure(result);
+        }
+        const failMsg =
+          result.code === "RATE_LIMITED" && result.retryAfterSeconds
+            ? tr("sky.feedback.rateLimitedHint", "提交过于频繁，请约 {seconds} 秒后重试，或导出本地反馈包。", {
+                seconds: result.retryAfterSeconds,
+              })
+            : result.message;
+        toast.push({
+          id: "feedback-submit-result",
+          tone: "error",
+          title: tr("sky.feedback.submitFailedTitle", "在线提交未成功"),
+          text: failMsg,
+        });
+        if (draftUnchanged) scrollToTop();
+      }
+    } catch (error) {
+      if (!mountedRef.current) return;
+      const draftUnchanged = draftVersionRef.current === submitVersion;
+      const errMsg = formatVortexError(error);
+      if (draftUnchanged) {
+        setSubmitFailure({
+          ok: false,
+          code: "NETWORK_ERROR",
+          message: errMsg,
+          suggestOfflineExport: true,
+        });
+      }
+      toast.push({
+        id: "feedback-submit-result",
+        tone: "error",
+        title: tr("sky.feedback.submitFailedTitle", "在线提交未成功"),
+        text: errMsg,
+      });
+      if (draftUnchanged) scrollToTop();
+    } finally {
+      submittingRef.current = false;
+      if (mountedRef.current) setSubmitting(false);
+    }
+  };
+
+  const handleExport = async () => {
+    if (!bridge || exporting || !validateBeforeSend()) return;
+    const exportedAttachments = attachmentsRef.current;
+    const attachmentCount = exportedAttachments.length;
+    const hasUnredacted = exportedAttachments.some((item) => !item.redacted);
+    const exportedWithDiagnostics = includeDiagnostics;
+    setExporting(true);
+    setExportSuccess(null);
+    try {
+      const result = await bridge.invoke<FeedbackExportResult>("shell.feedback.export", buildPayload());
+      if (!mountedRef.current) return;
+      if (result && !result.canceled && result.filePath) {
+        setExportSuccess({
+          filePath: result.filePath,
+          withDiagnostics: exportedWithDiagnostics,
+          attachmentCount,
+          hasUnredacted,
+        });
+        setSubmitFailure(null);
+        toast.push({
+          id: "feedback-export-result",
+          tone: "ok",
+          title: tr("sky.feedback.exportSuccessTitle", "本地反馈包已导出"),
+          text: tr("sky.feedback.exportSuccessToast", "已导出本地反馈包 (.zip)"),
+        });
+        scrollToTop();
+      }
+    } catch (error) {
+      if (!mountedRef.current) return;
+      const errMsg = formatVortexError(error);
+      setFormError(errMsg);
+      toast.push({
+        id: "feedback-export-result",
+        tone: "error",
+        title: tr("sky.feedback.exportBtn", "导出本地反馈包 (.zip)"),
+        text: errMsg,
+      });
+    } finally {
+      if (mountedRef.current) setExporting(false);
+    }
+  };
+
+  const handleRevealExport = () => {
+    if (!bridge || !exportSuccess?.filePath) return;
+    void bridge.invoke("shell.feedback.revealExport", { filePath: exportSuccess.filePath }).catch(() => undefined);
+  };
+
+  const handleCopyTicket = () => {
+    if (!submitSuccess?.ticket_no) return;
+    void navigator.clipboard?.writeText(submitSuccess.ticket_no).then(() => {
+      setCopiedTicket(true);
+    }).catch(() => undefined);
+  };
+
+  const handleResetForm = () => {
+    submittedSuccessRef.current = false;
+    setOriginLocked(false);
+    draftRef.current = null;
+    setCategory("bug");
+    setOriginPageId(lastOriginPageId !== "feedback" ? lastOriginPageId : "written-chat");
+    descriptionRef.current = "";
+    setDescription("");
+    attachmentsRef.current = [];
+    setAttachments([]);
+    setPublishPublicIssue(false);
+    setCaptureWarnState(null);
+    setShotNotice("");
+    setFormError("");
+    setSubmitSuccess(null);
+    setSubmittedPublicOptIn(false);
+    setSubmitFailure(null);
+    setExportSuccess(null);
+    setCopiedTicket(false);
+    markDraftChanged();
+  };
+
+  const mosaicTarget = mosaicTargetId ? attachments.find((item) => item.id === mosaicTargetId) ?? null : null;
+  const previewTarget = previewTargetId ? attachments.find((item) => item.id === previewTargetId) ?? null : null;
+  if (previewTarget) lastPreviewRef.current = previewTarget;
+  const displayPreview = previewTarget ?? lastPreviewRef.current;
+  const isOnline = Boolean(endpointStatus?.configured);
+  const shotsAtLimit = attachments.length >= MAX_FEEDBACK_ATTACHMENTS;
+  const diagJsonText = useMemo(
+    () => (diagnostics ? JSON.stringify(diagnostics, null, 2) : ""),
+    [diagnostics],
+  );
+  const publicIssueHref = useMemo(
+    () => safeGithubIssueUrl(submitSuccess?.publicIssueUrl),
+    [submitSuccess?.publicIssueUrl],
+  );
+  const publicIssueNumber =
+    typeof submitSuccess?.publicIssueNumber === "number" &&
+    Number.isSafeInteger(submitSuccess.publicIssueNumber) &&
+    submitSuccess.publicIssueNumber > 0
+      ? submitSuccess.publicIssueNumber
+      : undefined;
+  const publicIssueRef = useMemo(
+    () => formatGithubIssueRef(publicIssueHref, publicIssueNumber),
+    [publicIssueHref, publicIssueNumber],
+  );
+  const publicIssueDegradedKind: "skipped" | "failed" | null = publicIssueHref
+    ? null
+    : submitSuccess?.publicIssueStatus === "failed"
+      ? "failed"
+      : submittedPublicOptIn && submitSuccess?.publicIssueStatus === "skipped"
+        ? "skipped"
+        : submittedPublicOptIn
+          ? "failed"
+          : null;
+
+  const handleOpenPublicIssue = () => {
+    if (!bridge?.openExternal || !publicIssueHref) return;
+    void bridge.openExternal(publicIssueHref).catch(() => undefined);
+  };
+
+  return (
+    <div ref={scrollContainerRef} className="paper-scroll-body hikoo-fb-scroll">
+      <div className="hikoo-fb-page">
+        <DetailBar
+          className="hikoo-fb-bar"
+          title={tr("sky.feedback.title", "问题反馈")}
+          subtitle={tr("sky.feedback.subtitle", "一键截图、本地打码脱敏，并可完整审阅脱敏诊断信息")}
+          actions={
+            <div className="hikoo-fb-bar-actions">
+              <StatusBadge tone={isOnline ? "ok" : "idle"}>
+                {isOnline
+                  ? tr("sky.feedback.statusOnline", "在线通道就绪")
+                  : tr("sky.feedback.statusOffline", "本地导出模式")}
+              </StatusBadge>
+              <Button size="small" onClick={onReturnPreviousPage}>
+                {tr("sky.feedback.returnPrevBtn", "返回上一页")}
+              </Button>
+            </div>
+          }
+        />
+
+        {submitSuccess && (
+          <Notice
+            tone="ok"
+            title={tr("sky.feedback.submitSuccessTitle", "反馈已收到")}
+            actions={
+              <div className="hikoo-fb-notice-actions">
+                {publicIssueHref && (
+                  <Button
+                    size="small"
+                    variant="primary"
+                    disabled={!bridge?.openExternal}
+                    onClick={handleOpenPublicIssue}
+                  >
+                    {publicIssueNumber
+                      ? tr("sky.feedback.openPublicIssueNumBtn", "查看公开 Issue #{number} ↗", {
+                          number: publicIssueNumber,
+                        })
+                      : tr("sky.feedback.openPublicIssueBtn", "查看公开 Issue ↗")}
+                  </Button>
+                )}
+                <Button size="small" onClick={handleCopyTicket}>
+                  {copiedTicket
+                    ? tr("sky.feedback.copiedTicketBtn", "已复制")
+                    : tr("sky.feedback.copyTicketBtn", "复制编号")}
+                </Button>
+                <Button size="small" variant="quiet" onClick={handleResetForm}>
+                  {tr("sky.feedback.newFeedbackBtn", "继续提交新反馈")}
+                </Button>
+              </div>
+            }
+          >
+            <div className="hikoo-fb-notice-stack">
+              <span className="hikoo-fb-notice-line">
+                {tr("sky.feedback.submitSuccessDesc", "感谢反馈！工单编号如下（已附带 {count} 张截图）：", {
+                  count: submitSuccess.attachments_count,
+                })}{" "}
+                <code className="hikoo-fb-ticket sp-selectable">{submitSuccess.ticket_no}</code>
+              </span>
+              {publicIssueHref ? (
+                <span className="hikoo-fb-notice-sub">
+                  {tr(
+                    "sky.feedback.publicIssueCreatedNote",
+                    "已同步至 hikoohq/hikoo 公开 Issue（仅含脱敏摘要，不含截图与联系方式）。",
+                  )}{" "}
+                  <code className="hikoo-fb-ticket sp-selectable">
+                    {publicIssueRef ?? publicIssueHref}
+                  </code>
+                </span>
+              ) : publicIssueDegradedKind === "skipped" ? (
+                <span className="hikoo-fb-notice-sub is-warn">
+                  {tr(
+                    "sky.feedback.publicIssueSkippedNote",
+                    "内部工单已保存；当前服务端未启用公开 Issue 同步，已仅保留私有工单。",
+                  )}
+                </span>
+              ) : publicIssueDegradedKind === "failed" ? (
+                <span className="hikoo-fb-notice-sub is-warn">
+                  {tr(
+                    "sky.feedback.publicIssueFailedNote",
+                    "内部工单已保存；同步至 hikoohq/hikoo 公开 Issue 暂时失败，我们仍会根据内部工单号跟进。",
+                  )}
+                </span>
+              ) : null}
+            </div>
+          </Notice>
+        )}
+
+        {exportSuccess && (
+          <Notice
+            tone="ok"
+            title={tr("sky.feedback.exportSuccessTitle", "本地反馈包已导出")}
+            actions={
+              <Button size="small" onClick={handleRevealExport}>
+                {tr("sky.feedback.revealBtn", "在访达中显示")}
+              </Button>
+            }
+          >
+            <span className="hikoo-fb-notice-line">
+              {exportSuccess.attachmentCount === 0
+                ? tr("sky.feedback.exportSuccessDescNoShots", "包含 feedback.json{diag}，保存路径：", {
+                    diag: exportSuccess.withDiagnostics
+                      ? tr("sky.feedback.exportSuccessWithDiagNoShots", " 与脱敏 diagnostics.json")
+                      : "",
+                  })
+                : exportSuccess.hasUnredacted
+                  ? tr(
+                      "sky.feedback.exportSuccessDescUnredacted",
+                      "包含 feedback.json、未打码原图{diag}（外部分享前请确认不含敏感信息），保存路径：",
+                      {
+                        diag: exportSuccess.withDiagnostics
+                          ? tr("sky.feedback.exportSuccessWithDiag", "与脱敏 diagnostics.json")
+                          : "",
+                      },
+                    )
+                  : tr("sky.feedback.exportSuccessDesc", "包含 feedback.json、已打码截图{diag}，保存路径：", {
+                      diag: exportSuccess.withDiagnostics
+                        ? tr("sky.feedback.exportSuccessWithDiag", "与脱敏 diagnostics.json")
+                        : "",
+                    })}
+              {" "}
+              <code className="hikoo-fb-path sp-selectable">{exportSuccess.filePath}</code>
+            </span>
+          </Notice>
+        )}
+
+        {captureWarnNotice && (
+          <Notice
+            tone="warn"
+            title={captureWarnNotice.title}
+            text={captureWarnNotice.text}
+          />
+        )}
+
+        {submitFailure && (
+          <Notice
+            tone="error"
+            title={tr("sky.feedback.submitFailedTitle", "在线提交未成功")}
+            text={
+              submitFailure.code === "RATE_LIMITED" && submitFailure.retryAfterSeconds
+                ? tr("sky.feedback.rateLimitedHint", "提交过于频繁，请约 {seconds} 秒后重试，或导出本地反馈包。", {
+                    seconds: submitFailure.retryAfterSeconds,
+                  })
+                : submitFailure.message
+            }
+            actions={
+              submitFailure.suggestOfflineExport ? (
+                <Button size="small" variant="primary" busy={exporting} onClick={() => void handleExport()}>
+                  {tr("sky.feedback.fallbackExportCta", "改用导出本地反馈包")}
+                </Button>
+              ) : undefined
+            }
+          />
+        )}
+
+        <ConfigSectionCard
+          title={tr("sky.feedback.cardDescTitle", "问题描述")}
+          subtitle={tr("sky.feedback.cardDescSub", "请选择分类并简要说明复现步骤或期望效果（10–4000 字）")}
+        >
+          <div className="hikoo-fb-form-grid">
+            <div className="hikoo-fb-row-split">
+              <Field label={tr("sky.feedback.catLabel", "问题分类")} required>
+                <div
+                  className="hikoo-fb-cat-group"
+                  role="radiogroup"
+                  aria-label={tr("sky.feedback.catLabel", "问题分类")}
+                >
+                  {FEEDBACK_CATEGORIES.map((item) => {
+                    const meta = CATEGORY_LABEL_KEYS[item];
+                    const selected = category === item;
+                    return (
+                      <button
+                        key={item}
+                        type="button"
+                        role="radio"
+                        aria-checked={selected}
+                        className={`hikoo-fb-pill-btn${selected ? " is-active" : ""}`}
+                        onClick={() => {
+                          setCategory(item);
+                          markDraftChanged();
+                        }}
+                      >
+                        {tr(meta.key, meta.fallback)}
+                      </button>
+                    );
+                  })}
+                </div>
+              </Field>
+
+              <Field
+                label={tr("sky.feedback.originLabel", "来源页面")}
+                htmlFor={originId}
+                hint={tr("sky.feedback.originHint", "自动记录触发截图时的所在书签页，也可按需切换。")}
+              >
+                <Select
+                  id={originId}
+                  size="small"
+                  options={originOptions}
+                  value={originPageId}
+                  onChange={(next) => {
+                    setOriginLocked(true);
+                    setOriginPageId(next as FeedbackOriginPageId);
+                    markDraftChanged();
+                  }}
+                />
+              </Field>
+            </div>
+
+            <Field
+              label={tr("sky.feedback.descLabel", "详细说明（至少 10 字）")}
+              htmlFor={descId}
+              required
+              error={formError || undefined}
+              hint={
+                descriptionChars < 10
+                  ? tr("sky.feedback.descCounterShort", "已填 {count} 字（至少需 10 字，还差 {remaining} 字）", {
+                      count: descriptionChars,
+                      remaining: 10 - descriptionChars,
+                    })
+                  : tr("sky.feedback.descCounter", "{count} / 4000 字", { count: descriptionChars })
+              }
+            >
+              <textarea
+                ref={descRef}
+                id={descId}
+                className="sp-input hikoo-fb-textarea"
+                rows={5}
+                maxLength={4500}
+                value={description}
+                placeholder={tr(
+                  "sky.feedback.descPlaceholder",
+                  "请描述发生了什么、如何复现以及期望结果（至少 10 个字）；本页可直接按 ⌘V / Ctrl+V 粘贴截图…",
+                )}
+                onChange={(event) => {
+                  descriptionRef.current = event.target.value;
+                  setDescription(event.target.value);
+                  if (formError) setFormError("");
+                  markDraftChanged();
+                }}
+              />
+            </Field>
+
+            <Field
+              label={tr("sky.feedback.contactLabel", "联系方式（可选）")}
+              htmlFor={contactId}
+              hint={tr("sky.feedback.contactHint", "可留空匿名提交；最多 128 个字符。")}
+            >
+              <input
+                ref={contactRef}
+                id={contactId}
+                type="text"
+                className="sp-input"
+                maxLength={128}
+                value={contact}
+                placeholder={tr("sky.feedback.contactPlaceholder", "邮箱 / 微信 / GitHub（仅用于回访跟进）")}
+                onChange={(event) => {
+                  setContact(event.target.value);
+                  if (formError) setFormError("");
+                  markDraftChanged();
+                }}
+              />
+            </Field>
+          </div>
+        </ConfigSectionCard>
+
+        <ConfigSectionCard
+          title={tr("sky.feedback.cardShotsTitle", "截图附件")}
+          count={`${attachments.length} / ${MAX_FEEDBACK_ATTACHMENTS}`}
+          subtitle={tr(
+            "sky.feedback.cardShotsSub",
+            "最多 4 张（PNG/JPEG/WebP，单张 ≤ 5 MB），支持 ⌘V / Ctrl+V 粘贴；提交的截图仅存于官方私有后台、不会进入公开 Issue，也可先在本地打码",
+          )}
+          actions={
+            <div className="hikoo-fb-card-actions">
+              <Button
+                size="small"
+                busy={recapturing}
+                disabled={shotsAtLimit}
+                onClick={() => void handleRecapture()}
+              >
+                {recapturing
+                  ? tr("sky.feedback.capturingBtn", "截图中…")
+                  : tr("sky.feedback.recaptureBtn", "重新截取上一页")}
+              </Button>
+              <Button
+                size="small"
+                disabled={shotsAtLimit}
+                onClick={() => void handlePickLocalImages()}
+              >
+                + {tr("sky.feedback.addLocalBtn", "添加本地图片")}
+              </Button>
+            </div>
+          }
+        >
+          {shotNotice && <Notice tone="warn" text={shotNotice} className="hikoo-fb-inline-notice" />}
+          {attachments.length === 0 ? (
+            <div className="hikoo-fb-shots-empty">
+              <p>{tr("sky.feedback.shotsEmpty", "尚未附带截图。可点击上方「重新截取上一页」「添加本地图片」，或直接按 ⌘V / Ctrl+V 粘贴截图。")}</p>
+            </div>
+          ) : (
+            <div className="hikoo-fb-shots-grid">
+              {attachments.map((shot, idx) => (
+                <article className="hikoo-fb-shot-card" key={shot.id}>
+                  <button
+                    type="button"
+                    className="hikoo-fb-shot-thumb-btn"
+                    onClick={() => setPreviewTargetId(shot.id)}
+                    aria-label={`${tr("sky.feedback.shotPreviewBtn", "预览")} #${idx + 1}`}
+                  >
+                    <img src={shot.dataUrl} alt={shot.name} className="hikoo-fb-shot-thumb" />
+                    {shot.redacted ? (
+                      <span className="hikoo-fb-shot-badge is-redacted">
+                        {tr("sky.feedback.shotBadgeRedacted", "已打码")}
+                      </span>
+                    ) : shot.captured ? (
+                      <span className="hikoo-fb-shot-badge">
+                        {tr("sky.feedback.shotBadgeCaptured", "自动截图")}
+                      </span>
+                    ) : null}
+                  </button>
+                  <div className="hikoo-fb-shot-meta">
+                    <span className="hikoo-fb-shot-name" title={shot.name}>
+                      #{idx + 1} · {shot.name}
+                    </span>
+                    <span className="hikoo-fb-shot-size">
+                      {shot.width && shot.height ? `${shot.width}×${shot.height} · ` : ""}
+                      {formatByteSize(shot.byteSize)}
+                    </span>
+                  </div>
+                  <div className="hikoo-fb-shot-actions">
+                    <Button size="small" onClick={() => setMosaicTargetId(shot.id)}>
+                      {tr("sky.feedback.shotMosaicBtn", "打码脱敏")}
+                    </Button>
+                    <Button size="small" variant="quiet" onClick={() => setPreviewTargetId(shot.id)}>
+                      {tr("sky.feedback.shotPreviewBtn", "预览")}
+                    </Button>
+                    <Button
+                      size="small"
+                      variant="quiet"
+                      onClick={() => {
+                        const next = attachmentsRef.current.filter((item) => item.id !== shot.id);
+                        attachmentsRef.current = next;
+                        setAttachments(next);
+                        if (next.length === 0) {
+                          setCaptureWarnState((prev) =>
+                            prev?.kind === "partial" ? { kind: "empty" } : prev,
+                          );
+                        }
+                        markDraftChanged();
+                      }}
+                    >
+                      {tr("sky.feedback.shotRemoveBtn", "移除")}
+                    </Button>
+                  </div>
+                </article>
+              ))}
+            </div>
+          )}
+        </ConfigSectionCard>
+
+        <ConfigSectionCard
+          title={tr("sky.feedback.cardDiagTitle", "脱敏诊断信息")}
+          subtitle={tr(
+            "sky.feedback.cardDiagSub",
+            "仅含 6 项宿主可枚举白名单字段（应用版本、运行环境、来源页、插件清单、脱敏外壳生命周期事件、采集时间），不含守护进程/插件自由日志、聊天正文、群规、Vault 密钥与用户名路径",
+          )}
+          actions={
+            includeDiagnostics ? (
+              <div className="hikoo-fb-card-actions">
+                <Button
+                  size="small"
+                  variant="quiet"
+                  busy={diagLoading}
+                  onClick={() => void refreshDiagnostics(originPageId)}
+                >
+                  {tr("sky.feedback.diagRefreshBtn", "刷新诊断")}
+                </Button>
+                <Button
+                  size="small"
+                  onClick={() => setShowDiagJson((open) => !open)}
+                  aria-expanded={showDiagJson}
+                >
+                  {showDiagJson
+                    ? tr("sky.feedback.diagHideJson", "收起发送内容")
+                    : tr("sky.feedback.diagShowJson", "查看完整发送内容")}
+                </Button>
+              </div>
+            ) : undefined
+          }
+        >
+          <label className="hikoo-checkbox-row hikoo-fb-diag-toggle">
+            <input
+              type="checkbox"
+              checked={includeDiagnostics}
+              onChange={(event) => {
+                setIncludeDiagnostics(event.target.checked);
+                if (!event.target.checked) {
+                  setFormError((prev) =>
+                    prev === tr("sky.feedback.diagNotReady", "诊断信息尚未就绪，请等待采集完成或取消勾选后再提交。")
+                      ? ""
+                      : prev,
+                  );
+                }
+                markDraftChanged();
+              }}
+            />
+            <span>{tr("sky.feedback.diagToggle", "附带脱敏诊断信息（推荐，默认开启，可关闭）")}</span>
+          </label>
+
+          {!includeDiagnostics ? (
+            <p className="hikoo-fb-diag-note">
+              {tr(
+                "sky.feedback.diagDisabledNote",
+                "已取消附带诊断信息：本次提交或导出仅包含您填写的问题描述、可选联系方式与已选截图。",
+              )}
+            </p>
+          ) : diagLoading && !diagnostics ? (
+            <p className="hikoo-fb-diag-note">{tr("sky.feedback.diagLoading", "正在采集并脱敏诊断信息…")}</p>
+          ) : diagnostics ? (
+            <>
+              <div className="hikoo-fb-diag-pills">
+                <span className="hikoo-fb-diag-pill">
+                  {diagnostics.app.name} v{diagnostics.app.version}
+                </span>
+                <span className="hikoo-fb-diag-pill">
+                  {diagnostics.environment.os} · {diagnostics.environment.arch}
+                </span>
+                <span className="hikoo-fb-diag-pill">
+                  {tr("sky.feedback.diagSummaryPlugins", "{count} 项插件状态", {
+                    count: diagnostics.plugins.length,
+                  })}
+                </span>
+                {diagnostics.recent_shell_events && diagnostics.recent_shell_events.length > 0 && (
+                  <span className="hikoo-fb-diag-pill">
+                    {tr("sky.feedback.diagSummaryShellEvents", "{count} 条外壳生命周期事件", {
+                      count: diagnostics.recent_shell_events.length,
+                    })}
+                  </span>
+                )}
+              </div>
+
+              <AnimatedCollapse open={showDiagJson}>
+                <div className="hikoo-fb-diag-viewer">
+                  <p className="hikoo-fb-diag-viewer-label">
+                    {tr("sky.feedback.diagJsonLabel", "以下为将要发送 / 导出的完整脱敏诊断 JSON（只读，可划选复制）：")}
+                  </p>
+                  <pre className="hikoo-fb-json sp-selectable">{diagJsonText}</pre>
+                </div>
+              </AnimatedCollapse>
+            </>
+          ) : null}
+        </ConfigSectionCard>
+
+        <ConfigSectionCard
+          title={tr("sky.feedback.cardPrivacyTitle", "隐私与公开追踪")}
+          subtitle={tr(
+            "sky.feedback.cardPrivacySub",
+            "敏感信息仅留官方后台；可按需将脱敏摘要同步至 hikoohq/hikoo 公开 Issue",
+          )}
+        >
+          <div className="hikoo-fb-privacy-banner" role="note">
+            <svg className="hikoo-fb-privacy-icon" viewBox="0 0 20 20" fill="none" aria-hidden="true">
+              <path
+                d="M10 2.5L4 5v4.6c0 3.7 2.55 6.95 6 7.9 3.45-.95 6-4.2 6-7.9V5l-6-2.5Z"
+                stroke="currentColor"
+                strokeWidth="1.5"
+                strokeLinejoin="round"
+              />
+              <path
+                d="M7.6 10.1l1.65 1.65 3.35-3.45"
+                stroke="currentColor"
+                strokeWidth="1.5"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+              />
+            </svg>
+            <p className="hikoo-fb-privacy-text">
+              {tr(
+                "sky.feedback.privacyNotice",
+                "敏感诊断、联系方式与截图仅保留在官方后台用于排查，绝不对外公开。",
+              )}
+            </p>
+          </div>
+
+          <div className="hikoo-fb-public-optin">
+            <label
+              className={`hikoo-checkbox-row hikoo-fb-public-toggle${!isOnline ? " is-disabled" : ""}`}
+              htmlFor={publicIssueId}
+            >
+              <input
+                id={publicIssueId}
+                type="checkbox"
+                checked={isOnline && publishPublicIssue}
+                disabled={!isOnline}
+                onChange={(event) => {
+                  setPublishPublicIssue(event.target.checked);
+                  markDraftChanged();
+                }}
+              />
+              <span>
+                {tr(
+                  "sky.feedback.publicIssueToggle",
+                  "同时将脱敏摘要发布为 hikoohq/hikoo 公开 Issue 以追踪处理进度",
+                )}
+              </span>
+            </label>
+            <p className="hikoo-fb-public-hint">
+              {tr(
+                "sky.feedback.publicIssueHint",
+                "公开 Issue 仅含工单号、分类、基础环境、服务端二次脱敏后的描述与脱敏外壳事件摘要，不包含截图、联系方式、插件清单与本机路径。",
+              )}
+            </p>
+            {!isOnline && (
+              <p className="hikoo-fb-public-offline">
+                {tr("sky.feedback.publicIssueOfflineHint", "仅在在线提交模式下可同步公开 Issue。")}
+              </p>
+            )}
+          </div>
+        </ConfigSectionCard>
+
+        <footer className="hikoo-fb-footer">
+          <span
+            className={`hikoo-fb-footer-hint${formError ? " is-error" : ""}`}
+            role={formError ? "alert" : undefined}
+          >
+            {formError
+              ? formError
+              : isOnline && endpointStatus?.displayOrigin
+                ? tr("sky.feedback.footerOnlineHint", "线上通道：{origin}（走全局代理设置）", {
+                    origin: endpointStatus.displayOrigin,
+                  })
+                : tr("sky.feedback.footerOfflineHint", "当前未配置线上反馈服务端，可直接导出本地 .zip 反馈包离线提交。")}
+          </span>
+          <div className="hikoo-fb-footer-actions">
+            <Button
+              variant={isOnline ? "default" : "primary"}
+              busy={exporting}
+              disabled={submitting}
+              onClick={() => void handleExport()}
+            >
+              {exporting
+                ? tr("sky.feedback.exportingBtn", "正在导出…")
+                : tr("sky.feedback.exportBtn", "导出本地反馈包 (.zip)")}
+            </Button>
+            {isOnline && (
+              <Button
+                variant="primary"
+                busy={submitting}
+                disabled={exporting}
+                onClick={() => void handleSubmit()}
+              >
+                {submitting
+                  ? tr("sky.feedback.submittingBtn", "提交中…")
+                  : tr("sky.feedback.submitBtn", "提交反馈")}
+              </Button>
+            )}
+          </div>
+        </footer>
+      </div>
+
+      <FeedbackMosaicModal
+        attachment={mosaicTarget}
+        onCancel={() => setMosaicTargetId(null)}
+        onApply={(next) => {
+          if (!mosaicTarget) return;
+          setAttachments((prev) => {
+            const updated = prev.map((item) =>
+              item.id === mosaicTarget.id
+                ? {
+                    ...item,
+                    dataUrl: next.dataUrl,
+                    mimeType: next.mimeType,
+                    width: next.width,
+                    height: next.height,
+                    byteSize: next.byteSize,
+                    redacted: true,
+                  }
+                : item,
+            );
+            attachmentsRef.current = updated;
+            return updated;
+          });
+          markDraftChanged();
+          setMosaicTargetId(null);
+        }}
+      />
+
+      <LightDialog
+        open={Boolean(previewTarget)}
+        onClose={() => setPreviewTargetId(null)}
+        size="lg"
+        title={displayPreview?.name ?? tr("sky.feedback.shotPreviewBtn", "预览")}
+        className="hikoo-fb-dialog"
+        footer={
+          <div className="hikoo-fb-dialog-foot">
+            {displayPreview && (
+              <Button
+                size="small"
+                onClick={() => {
+                  const id = displayPreview.id;
+                  setPreviewTargetId(null);
+                  setMosaicTargetId(id);
+                }}
+              >
+                {tr("sky.feedback.shotMosaicBtn", "打码脱敏")}
+              </Button>
+            )}
+            <Button size="small" variant="quiet" onClick={() => setPreviewTargetId(null)}>
+              {tr("sky.feedback.previewClose", "关闭预览")}
+            </Button>
+          </div>
+        }
+      >
+        {displayPreview && (
+          <div className="hikoo-fb-preview-body">
+            <img src={displayPreview.dataUrl} alt={displayPreview.name} className="hikoo-fb-preview-img" />
+          </div>
+        )}
+      </LightDialog>
+    </div>
+  );
+}

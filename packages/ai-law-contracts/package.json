@@ -1,0 +1,29 @@
+{
+  "name": "@hikoo-core/ai-law-contracts",
+  "version": "0.1.0",
+  "description": "AI之律 (Law of AI) — Zero-dependency pure TypeScript contracts for plugins, capabilities, RPC/IPC, UI bridge, and Harness adapters.",
+  "license": "Apache-2.0",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist",
+    "package.json",
+    "NOTICE"
+  ],
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "test": "node --test test/*.test.mjs",
+    "typecheck": "tsc -b tsconfig.json",
+    "clean": "node -e \"for (const path of ['dist', 'tsconfig.tsbuildinfo']) require('node:fs').rmSync(path, { recursive: true, force: true })\""
+  },
+  "engines": {
+    "node": ">=20"
+  }
+}

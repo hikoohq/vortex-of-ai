@@ -1,0 +1,25 @@
+{
+  "name": "@hikoo-core/ai-chase-runtime",
+  "version": "0.1.0",
+  "description": "逐AI之旅 · AIChase — Business-agnostic AI Harness adapter registry and session lifecycle runtime.",
+  "license": "AGPL-3.0-only",
+  "type": "module",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist"
+  ],
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "test": "node --test dist/*.test.js",
+    "typecheck": "tsc -b tsconfig.json",
+    "clean": "node -e \"for (const path of ['dist', 'tsconfig.tsbuildinfo']) require('node:fs').rmSync(path, { recursive: true, force: true })\""
+  },
+  "dependencies": {
+    "@hikoo-core/ai-law-contracts": "workspace:*"
+  }
+}

@@ -1,0 +1,455 @@
+/* Shared ProgressiveGuidePanel & GuideTriggerButton (paper-and-ink tokens only, zero hardcoded hex). */
+
+.sp-guide {
+  position: relative;
+  border: 1px solid var(--sp-line-gold, var(--sp-line-strong));
+  border-radius: var(--sp-radius-l, 10px);
+  background: var(--sp-paper-raised);
+  color: var(--sp-ink);
+  min-width: 0;
+}
+
+.sp-guide--collapsed {
+  padding: var(--sp-space-2, 8px) var(--sp-space-3, 12px);
+}
+
+.sp-guide-collapsed-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sp-space-2, 8px);
+}
+
+.sp-guide-collapsed-title {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--sp-space-2, 8px);
+  min-width: 0;
+  font-size: var(--sp-text-control, 0.875rem);
+}
+
+.sp-guide-summary {
+  color: var(--sp-ink-2);
+  font-size: var(--sp-text-data-small, 0.8125rem);
+}
+
+.sp-guide--expanded {
+  display: grid;
+  gap: var(--sp-space-3, 12px);
+  padding: var(--sp-space-4, 16px);
+}
+
+.sp-guide--compact.sp-guide--expanded,
+.sp-guide--steps-only.sp-guide--expanded {
+  padding: var(--sp-space-3, 12px);
+  gap: var(--sp-space-2, 8px);
+}
+
+.sp-guide--steps-only .sp-guide-head {
+  padding-bottom: var(--sp-space-2, 8px);
+}
+
+.sp-guide-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: var(--sp-space-3, 12px);
+  padding-bottom: var(--sp-space-3, 12px);
+  border-bottom: 1px solid var(--sp-line);
+}
+
+.sp-guide-head-main {
+  display: grid;
+  gap: 4px;
+  min-width: 0;
+  flex: 1 1 16rem;
+}
+
+.sp-guide-title-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--sp-space-2, 8px);
+}
+
+.sp-guide-title {
+  margin: 0;
+  font-family: var(--sp-font-title);
+  font-size: var(--sp-text-section, 1.0625rem);
+  font-weight: 600;
+  color: var(--sp-ink);
+  line-height: 1.3;
+}
+
+.sp-guide-progress {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 99px;
+  background: var(--sp-tag-bg);
+  color: var(--sp-tag-ink);
+  font-size: var(--sp-text-data-tiny, 0.75rem);
+  font-variant-numeric: tabular-nums;
+}
+
+.sp-guide-subtitle {
+  margin: 0;
+  font-size: var(--sp-text-data-small, 0.8125rem);
+  color: var(--sp-ink-2);
+  line-height: 1.45;
+}
+
+.sp-guide-head-actions {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--sp-space-2, 8px);
+  flex: none;
+}
+
+.sp-guide-icon {
+  width: 1rem;
+  height: 1rem;
+  flex: none;
+  color: var(--sp-gold);
+}
+
+.sp-guide-body {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1.15fr);
+  gap: var(--sp-space-4, 16px);
+  min-width: 0;
+}
+
+.sp-guide--compact .sp-guide-body,
+.sp-guide-body--steps-only {
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.sp-guide-col {
+  display: grid;
+  align-content: start;
+  gap: var(--sp-space-2, 8px);
+  min-width: 0;
+}
+
+.sp-guide-col-title {
+  margin: 0;
+  font-size: var(--sp-text-data-small, 0.8125rem);
+  font-weight: 600;
+  color: var(--sp-ink-2);
+  letter-spacing: 0.02em;
+}
+
+.sp-guide-questions {
+  display: grid;
+  gap: var(--sp-space-2, 8px);
+}
+
+.sp-guide-options {
+  display: grid;
+  gap: var(--sp-space-2, 8px);
+  padding-top: var(--sp-space-2, 8px);
+  border-top: 1px solid var(--sp-line);
+}
+
+.sp-guide-q {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--sp-space-2, 8px);
+  padding: var(--sp-space-2, 8px) var(--sp-space-3, 12px);
+  border: 1px solid var(--sp-line);
+  border-radius: var(--sp-radius-m, 6px);
+  background: var(--sp-paper);
+  cursor: pointer;
+  transition: border-color var(--sp-duration, 160ms) ease, background-color var(--sp-duration, 160ms) ease;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .sp-guide-q:hover {
+    border-color: var(--sp-line-hover, var(--sp-line-strong));
+    background: var(--sp-raised-hover, var(--sp-paper-raised));
+  }
+}
+
+.sp-guide-q:has(:focus-visible) {
+  outline: 2px solid var(--sp-focus);
+  outline-offset: 2px;
+}
+
+.sp-guide-q.is-checked {
+  border-color: var(--sp-line-gold, var(--sp-selected-bar));
+  background: var(--sp-selected);
+}
+
+.sp-guide-check {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  width: 17px;
+  height: 17px;
+  margin-top: 2px;
+  border: 1.5px solid var(--sp-control-line, var(--sp-line-strong));
+  border-radius: var(--sp-radius-s, 3px);
+  background: var(--sp-paper-raised);
+  color: var(--sp-primary-ink);
+  transition: background-color var(--sp-duration, 160ms) ease, border-color var(--sp-duration, 160ms) ease;
+}
+
+.sp-guide-check.is-radio {
+  border-radius: 99px;
+}
+
+.sp-guide-q.is-checked .sp-guide-check {
+  border-color: var(--sp-selected-bar, var(--sp-gold));
+  background: var(--sp-selected-bar, var(--sp-gold));
+}
+
+.sp-guide-check-svg {
+  width: 12px;
+  height: 12px;
+}
+
+.sp-guide-q-copy {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+}
+
+.sp-guide-q-prompt {
+  font-size: var(--sp-text-control, 0.875rem);
+  font-weight: 500;
+  color: var(--sp-ink);
+  line-height: 1.35;
+}
+
+.sp-guide-q-hint {
+  font-size: var(--sp-text-data-small, 0.8125rem);
+  color: var(--sp-ink-2);
+  line-height: 1.4;
+}
+
+.sp-guide-steps {
+  display: grid;
+  gap: var(--sp-space-2, 8px);
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.sp-guide-step {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--sp-space-3, 12px);
+  padding: var(--sp-space-2, 8px) var(--sp-space-3, 12px);
+  border: 1px solid var(--sp-line);
+  border-radius: var(--sp-radius-m, 6px);
+  background: var(--sp-paper);
+  min-width: 0;
+}
+
+.sp-guide-step[data-status="ready"] {
+  background: var(--sp-paper-deep);
+}
+
+.sp-guide-step-num {
+  flex: none;
+  font-family: var(--sp-font-mono);
+  font-size: var(--sp-text-data-tiny, 0.75rem);
+  font-weight: 600;
+  color: var(--sp-gold);
+  line-height: 1.7;
+  font-variant-numeric: tabular-nums;
+}
+
+.sp-guide-step-main {
+  display: grid;
+  gap: 3px;
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.sp-guide-step-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--sp-space-2, 8px);
+  font-size: var(--sp-text-control, 0.875rem);
+}
+
+.sp-guide-step-detail {
+  margin: 0;
+  font-size: var(--sp-text-data-small, 0.8125rem);
+  color: var(--sp-ink-2);
+  line-height: 1.4;
+}
+
+.sp-guide-step-action {
+  flex: none;
+  align-self: center;
+}
+
+.sp-guide-empty-hint {
+  margin: 0;
+  padding: var(--sp-space-2, 8px) var(--sp-space-3, 12px);
+  border: 1px dashed var(--sp-line-strong);
+  border-radius: var(--sp-radius-m, 6px);
+  font-size: var(--sp-text-data-small, 0.8125rem);
+  color: var(--sp-ink-2);
+}
+
+/* Compact header / PaperTabs.trailing trigger pill */
+.sp-guide-trigger {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: var(--sp-control-height-small, 26px);
+  padding: 0 10px;
+  border: 1px solid var(--sp-line-strong);
+  border-radius: 99px;
+  background: var(--sp-paper-raised);
+  color: var(--sp-ink-2);
+  font: inherit;
+  font-size: var(--sp-text-data-tiny, 0.75rem);
+  font-weight: 500;
+  line-height: 1;
+  white-space: nowrap;
+  cursor: pointer;
+  transition:
+    border-color var(--sp-duration, 160ms) ease,
+    background-color var(--sp-duration, 160ms) ease,
+    color var(--sp-duration, 160ms) ease,
+    transform 120ms cubic-bezier(0.23, 1, 0.32, 1);
+}
+
+.sp-guide-trigger:active {
+  transform: scale(0.97);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .sp-guide-trigger:hover {
+    border-color: var(--sp-line-gold, var(--sp-line-hover));
+    color: var(--sp-ink);
+    background: var(--sp-raised-hover, var(--sp-paper-raised));
+  }
+}
+
+.sp-guide-trigger.is-open {
+  border-color: var(--sp-line-gold, var(--sp-selected-bar));
+  background: var(--sp-selected);
+  color: var(--sp-ink);
+}
+
+.sp-guide-trigger:focus-visible {
+  outline: 2px solid var(--sp-focus);
+  outline-offset: 2px;
+}
+
+.sp-guide-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 99px;
+  background: var(--sp-gold);
+}
+
+/* Collapse empty plugin wrapper bands across all 6 apps when the guide renders in a Portal. */
+[class$="-guide-band"]:empty {
+  display: none;
+}
+
+.sp-guide--inline {
+  position: relative;
+  width: 100%;
+  max-width: 100%;
+  margin: 0 0 var(--sp-space-4, 16px);
+  box-shadow: none;
+}
+
+.sp-guide-popover {
+  position: fixed;
+  z-index: 2050;
+  margin: 0;
+  width: min(760px, calc(100vw - 24px));
+  max-width: min(760px, calc(100vw - 24px));
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  box-shadow: var(--sp-shadow-pop);
+}
+
+.sp-guide-popover.sp-guide--steps-only {
+  width: min(520px, calc(100vw - 24px));
+  max-width: min(520px, calc(100vw - 24px));
+}
+
+.sp-guide-popover[data-placed="true"] {
+  animation: sp-guide-pop-in 170ms var(--sp-ease-out-fast, cubic-bezier(0.23, 1, 0.32, 1)) both;
+}
+
+.sp-guide-popover:not([data-placed]) {
+  visibility: hidden;
+}
+
+.sp-guide-popover[data-placement="top"] {
+  --sp-guide-pop-y: 6px;
+}
+
+@keyframes sp-guide-pop-in {
+  from {
+    opacity: 0;
+    transform: translate3d(0, var(--sp-guide-pop-y, -6px), 0) scale(0.96);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+
+@media (max-width: 780px) {
+  .sp-guide-body {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+@media (max-width: 480px) {
+  .sp-guide-step {
+    flex-direction: column;
+    align-items: stretch;
+  }
+
+  .sp-guide-step-action {
+    align-self: flex-start;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .sp-guide-popover[data-placed="true"] {
+    animation: none;
+  }
+  .sp-guide-trigger,
+  .sp-guide-q,
+  .sp-guide-check {
+    transition: none;
+  }
+  .sp-guide-trigger:active {
+    transform: none;
+  }
+}
+
+:root[data-sp-reduced-motion="true"] .sp-guide-popover[data-placed="true"] {
+  animation: none;
+}
+
+:root[data-sp-reduced-motion="true"] .sp-guide-trigger,
+:root[data-sp-reduced-motion="true"] .sp-guide-q,
+:root[data-sp-reduced-motion="true"] .sp-guide-check {
+  transition: none;
+}
+
+:root[data-sp-reduced-motion="true"] .sp-guide-trigger:active {
+  transform: none;
+}

@@ -1,0 +1,3177 @@
+import * as assert from "node:assert/strict";
+import { describe, it } from "node:test";
+import { act, type ComponentType } from "react";
+import { createRoot } from "react-dom/client";
+import {
+  HARNESS_ACCOUNTS_CHANGED_EVENT,
+  VortexError,
+  type AdapterCapabilitySummary,
+  type HarnessAccountAuthStatusResult,
+  type HarnessAuthStartResult,
+  type UiBridge,
+  type UiPreferences,
+} from "@hikoo-core/ai-law-contracts";
+import { AccountAuthDialog } from "./account-auth-dialog.js";
+import { MarketCatalogList } from "./market-catalog-list.js";
+import { MarketInstallPanel } from "./market-install-panel.js";
+import { MarketPanel } from "./market-panel.js";
+import { PaperToastProvider } from "./paper-toast.js";
+import type { MarketInstaller, MarketPackage, MarketPin, MarketPreview } from "./market-preview-model.js";
+import { UiBridgeProvider } from "./bridge.js";
+import type { HarnessAdapterSummary, HarnessEntry } from "./harness-manager.js";
+import { HarnessAccountsPanel } from "./harness-accounts-panel.js";
+import { HarnessBaseDetail } from "./identity-workbench/HarnessBaseDetail.js";
+import { IdentityDerivedDetail } from "./identity-workbench/IdentityDerivedDetail.js";
+import { IdentityToolPicker } from "./identity-workbench/IdentityToolPicker.js";
+import { randomUUID } from "node:crypto";
+import { rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { build } from "esbuild";
+import { IdentityQuickLaunchDialog, type IdentityQuickLaunchResult } from "./identity-quick-launch-dialog.js";
+import { DefaultTerminalSettingRow } from "./standalone-settings.js";
+import {
+  createDraftFromIdentity,
+  normalizeWorkbenchItem,
+  type IdentityToolSelection,
+  type IdentityToolSummary,
+} from "./identity-workbench/model.js";
+
+class FakeNode {
+  nodeType: number;
+  nodeName: string;
+  ownerDocument: FakeDocument | null;
+  parentNode: FakeNode | null = null;
+  childNodes: FakeNode[] = [];
+  private _text = "";
+
+  constructor(nodeType: number, nodeName: string, ownerDocument: FakeDocument | null, text = "") {
+    this.nodeType = nodeType;
+    this.nodeName = nodeName;
+    this.ownerDocument = ownerDocument;
+    this._text = text;
+  }
+
+  get firstChild(): FakeNode | null { return this.childNodes[0] ?? null; }
+  get lastChild(): FakeNode | null { return this.childNodes[this.childNodes.length - 1] ?? null; }
+  get nextSibling(): FakeNode | null {
+    if (!this.parentNode) return null;
+    const idx = this.parentNode.childNodes.indexOf(this);
+    return idx >= 0 ? this.parentNode.childNodes[idx + 1] ?? null : null;
+  }
+  get previousSibling(): FakeNode | null {
+    if (!this.parentNode) return null;
+    const idx = this.parentNode.childNodes.indexOf(this);
+    return idx > 0 ? this.parentNode.childNodes[idx - 1] ?? null : null;
+  }
+  get nodeValue(): string { return this._text; }
+  set nodeValue(val: string) { this._text = String(val ?? ""); }
+  get textContent(): string {
+    if (this.nodeType === 3 || this.nodeType === 8) return this._text;
+    return this.childNodes.map((child) => child.textContent).join("");
+  }
+  set textContent(val: string) {
+    if (this.nodeType === 3 || this.nodeType === 8) { this._text = String(val ?? ""); return; }
+    for (const child of this.childNodes) child.parentNode = null;
+    this.childNodes = [];
+    if (val) this.appendChild(new FakeNode(3, "#text", this.ownerDocument, String(val)));
+  }
+  appendChild<T extends FakeNode>(child: T): T {
+    if (child.parentNode) child.parentNode.removeChild(child);
+    child.parentNode = this;
+    this.childNodes.push(child);
+    return child;
+  }
+  insertBefore<T extends FakeNode>(child: T, ref: FakeNode | null): T {
+    if (!ref) return this.appendChild(child);
+    if (child.parentNode) child.parentNode.removeChild(child);
+    const idx = this.childNodes.indexOf(ref);
+    child.parentNode = this;
+    if (idx < 0) this.childNodes.push(child);
+    else this.childNodes.splice(idx, 0, child);
+    return child;
+  }
+  removeChild<T extends FakeNode>(child: T): T {
+    const idx = this.childNodes.indexOf(child);
+    if (idx >= 0) this.childNodes.splice(idx, 1);
+    child.parentNode = null;
+    return child;
+  }
+  contains(other: FakeNode | null): boolean {
+    let cur: FakeNode | null = other;
+    while (cur) {
+      if (cur === this) return true;
+      cur = cur.parentNode;
+    }
+    return false;
+  }
+}
+
+class FakeElement extends FakeNode {
+  tagName: string;
+  namespaceURI: string;
+  attributes = new Map<string, string>();
+  dataset: Record<string, string> = {};
+  style: Record<string, unknown> = {
+    setProperty(name: string, val: string) {
+      this[name] = val;
+    },
+    removeProperty(name: string) {
+      delete this[name];
+      return "";
+    },
+  };
+  className = "";
+  disabled = false;
+  readOnly = false;
+  value = "";
+  checked = false;
+  tabIndex = 0;
+  private listeners = new Map<string, Set<(event: unknown) => void>>();
+
+  constructor(tagName: string, ownerDocument: FakeDocument, ns = "http://www.w3.org/1999/xhtml") {
+    super(1, tagName.toUpperCase(), ownerDocument);
+    this.tagName = tagName.toUpperCase();
+    this.namespaceURI = ns;
+  }
+
+  get children(): FakeElement[] {
+    return this.childNodes.filter((n): n is FakeElement => n instanceof FakeElement);
+  }
+
+  get classList() {
+    const tokens = () => this.className.split(/\s+/).filter(Boolean);
+    return {
+      contains: (cls: string) => tokens().includes(cls),
+      add: (...cls: string[]) => {
+        const set = new Set(tokens());
+        for (const item of cls) if (item) set.add(item);
+        this.className = Array.from(set).join(" ");
+      },
+      remove: (...cls: string[]) => {
+        const drop = new Set(cls);
+        this.className = tokens().filter((item) => !drop.has(item)).join(" ");
+      },
+      toggle: (cls: string, force?: boolean) => {
+        const has = tokens().includes(cls);
+        const next = force ?? !has;
+        if (next && !has) this.className = [...tokens(), cls].join(" ");
+        if (!next && has) this.className = tokens().filter((item) => item !== cls).join(" ");
+        return next;
+      },
+    };
+  }
+
+  setAttribute(name: string, val: string): void {
+    const str = String(val);
+    this.attributes.set(name, str);
+    if (name === "class") this.className = str;
+    if (name === "disabled") this.disabled = true;
+    if (name === "readonly") this.readOnly = true;
+  }
+  removeAttribute(name: string): void {
+    this.attributes.delete(name);
+    if (name === "class") this.className = "";
+    if (name === "disabled") this.disabled = false;
+    if (name === "readonly") this.readOnly = false;
+  }
+  getAttribute(name: string): string | null { return this.attributes.get(name) ?? null; }
+  hasAttribute(name: string): boolean { return this.attributes.has(name); }
+  addEventListener(type: string, listener: (event: unknown) => void): void {
+    let set = this.listeners.get(type);
+    if (!set) { set = new Set(); this.listeners.set(type, set); }
+    set.add(listener);
+  }
+  removeEventListener(type: string, listener: (event: unknown) => void): void {
+    this.listeners.get(type)?.delete(listener);
+  }
+  dispatchEvent(event: { type: string }): boolean {
+    for (const listener of this.listeners.get(event.type) ?? []) listener(event);
+    return true;
+  }
+  focus(): void { if (this.ownerDocument) this.ownerDocument.activeElement = this; }
+  blur(): void { if (this.ownerDocument?.activeElement === this) this.ownerDocument.activeElement = this.ownerDocument.body; }
+  getBoundingClientRect() {
+    return { top: 0, left: 0, right: 200, bottom: 32, width: 200, height: 32, x: 0, y: 0, toJSON: () => ({}) };
+  }
+  findAll(predicate: (el: FakeElement) => boolean): FakeElement[] {
+    const out: FakeElement[] = [];
+    const walk = (node: FakeNode) => {
+      for (const child of node.childNodes) {
+        if (child instanceof FakeElement) {
+          if (predicate(child)) out.push(child);
+          walk(child);
+        }
+      }
+    };
+    walk(this);
+    return out;
+  }
+  querySelector(selector: string): FakeElement | null { return this.querySelectorAll(selector)[0] ?? null; }
+  querySelectorAll(selector: string): FakeElement[] {
+    if (selector.includes("data-drawer-autofocus")) {
+      return this.findAll((el) => el.hasAttribute("data-drawer-autofocus") && !el.disabled);
+    }
+    return this.findAll((el) => el.tagName === selector.toUpperCase());
+  }
+}
+
+class FakeDocument extends FakeNode {
+  documentElement: FakeElement;
+  body: FakeElement;
+  activeElement: FakeElement | null = null;
+  defaultView: Record<string, unknown> | null = null;
+  private listeners = new Map<string, Set<(event: unknown) => void>>();
+
+  constructor() {
+    super(9, "#document", null);
+    this.documentElement = new FakeElement("html", this);
+    this.body = new FakeElement("body", this);
+    this.documentElement.appendChild(this.body);
+    this.appendChild(this.documentElement);
+    this.activeElement = this.body;
+  }
+
+  createElement(tag: string): FakeElement { return new FakeElement(tag, this); }
+  createElementNS(ns: string, tag: string): FakeElement { return new FakeElement(tag, this, ns); }
+  createTextNode(text: string): FakeNode { return new FakeNode(3, "#text", this, String(text)); }
+  createComment(text: string): FakeNode { return new FakeNode(8, "#comment", this, String(text)); }
+  addEventListener(type: string, listener: (event: unknown) => void): void {
+    let set = this.listeners.get(type);
+    if (!set) { set = new Set(); this.listeners.set(type, set); }
+    set.add(listener);
+  }
+  removeEventListener(type: string, listener: (event: unknown) => void): void {
+    this.listeners.get(type)?.delete(listener);
+  }
+  querySelector(selector: string): FakeElement | null { return this.documentElement.querySelector(selector); }
+  querySelectorAll(selector: string): FakeElement[] { return this.documentElement.querySelectorAll(selector); }
+}
+
+function getReactProps(el: FakeElement): Record<string, unknown> | undefined {
+  const key = Object.keys(el).find((k) => k.startsWith("__reactProps$"));
+  return key ? ((el as unknown as Record<string, unknown>)[key] as Record<string, unknown>) : undefined;
+}
+
+async function clickButton(btn: FakeElement): Promise<void> {
+  const props = getReactProps(btn);
+  const onClick = props?.onClick as ((event: { preventDefault: () => void; stopPropagation: () => void }) => void) | undefined;
+  assert.ok(onClick, `expected onClick handler on button "${btn.textContent}"`);
+  await act(async () => {
+    onClick({ preventDefault: () => {}, stopPropagation: () => {} });
+    await Promise.resolve();
+  });
+}
+
+async function withFakeDom<T>(fn: (env: { document: FakeDocument; container: FakeElement }) => Promise<T>): Promise<T> {
+  const g = globalThis as Record<string, unknown>;
+  const keys = [
+    "window", "document", "Node", "Element", "HTMLElement", "HTMLIFrameElement",
+    "SVGElement", "IS_REACT_ACT_ENVIRONMENT", "requestAnimationFrame", "cancelAnimationFrame",
+  ] as const;
+  const saved = new Map<string, unknown>();
+  for (const key of keys) if (key in g) saved.set(key, g[key]);
+
+  class FakeIFrameElement extends FakeElement {}
+  const document = new FakeDocument();
+  const winListeners = new Map<string, Set<(event: unknown) => void>>();
+  const fakeWindow: Record<string, unknown> = {
+    document,
+    innerWidth: 1280,
+    innerHeight: 800,
+    Node: FakeNode,
+    Element: FakeElement,
+    HTMLElement: FakeElement,
+    HTMLIFrameElement: FakeIFrameElement,
+    SVGElement: FakeElement,
+    addEventListener: (type: string, listener: (event: unknown) => void) => {
+      let set = winListeners.get(type);
+      if (!set) { set = new Set(); winListeners.set(type, set); }
+      set.add(listener);
+    },
+    removeEventListener: (type: string, listener: (event: unknown) => void) => {
+      winListeners.get(type)?.delete(listener);
+    },
+    matchMedia: () => ({ matches: false, addEventListener: () => {}, removeEventListener: () => {} }),
+    getComputedStyle: () => ({ getPropertyValue: () => "" }),
+    requestAnimationFrame: (cb: () => void) => setTimeout(cb, 0),
+    cancelAnimationFrame: (id: ReturnType<typeof setTimeout>) => clearTimeout(id),
+    setTimeout,
+    clearTimeout,
+  };
+  document.defaultView = fakeWindow;
+
+  g.window = fakeWindow;
+  g.document = document;
+  g.Node = FakeNode;
+  g.Element = FakeElement;
+  g.HTMLElement = FakeElement;
+  g.HTMLIFrameElement = FakeIFrameElement;
+  g.SVGElement = FakeElement;
+  g.IS_REACT_ACT_ENVIRONMENT = true;
+  g.requestAnimationFrame = fakeWindow.requestAnimationFrame;
+  g.cancelAnimationFrame = fakeWindow.cancelAnimationFrame;
+
+  const container = document.createElement("div");
+  document.body.appendChild(container);
+  try {
+    return await fn({ document, container });
+  } finally {
+    for (const key of keys) {
+      if (saved.has(key)) g[key] = saved.get(key);
+      else delete g[key];
+    }
+  }
+}
+
+const DEFAULT_PREFS: UiPreferences = { locale: "zh-CN", theme: "day", density: "compact", motion: "system" };
+
+function createMockBridge(invokeImpl: (method: string, params?: Record<string, unknown>) => Promise<unknown>) {
+  const listeners = new Map<string, Set<(payload: unknown) => void>>();
+  const bridge: UiBridge = {
+    nodeId: "local",
+    platform: "darwin",
+    invoke: <T,>(method: string, params?: Record<string, unknown>) => invokeImpl(method, params) as Promise<T>,
+    onEvent: (topic, listener) => {
+      let set = listeners.get(topic);
+      if (!set) { set = new Set(); listeners.set(topic, set); }
+      set.add(listener);
+      return () => { set?.delete(listener); };
+    },
+    getPreferences: async () => DEFAULT_PREFS,
+    setPreferences: async (patch) => ({ ...DEFAULT_PREFS, ...patch }),
+    onPreferencesChange: () => () => {},
+  };
+  const emit = (topic: string, payload: unknown) => {
+    for (const listener of listeners.get(topic) ?? []) listener(payload);
+  };
+  return { bridge, emit };
+}
+
+describe("AccountAuthDialog P0-11 status-read resilience & MarketInstallPanel error formatting (#5 W5-A)", () => {
+  it("preserves pending flow and shows Refresh Status instead of LOGIN_FAILED when auth.status fails", async () => {
+    await withFakeDom(async ({ document, container }) => {
+      let statusCallCount = 0;
+      let authenticatedCount = 0;
+      let closedCount = 0;
+
+      const { bridge, emit } = createMockBridge(async (method) => {
+        if (method === "harnessAccounts.auth.start") {
+          const res: HarnessAuthStartResult = {
+            flowId: "flow-1",
+            kind: "device-code",
+            userCode: "ABCD-1234",
+            verificationUri: "https://example.test/device",
+          };
+          return res;
+        }
+        if (method === "harnessAccounts.auth.status") {
+          statusCallCount += 1;
+          if (statusCallCount <= 2) {
+            throw new VortexError("INTERNAL", "fetch failed");
+          }
+          const ok: HarnessAccountAuthStatusResult = {
+            accountId: "acc-1",
+            targetId: "codex-cli",
+            supported: true,
+            state: "logged-in",
+            accountLabel: "alice@example.com",
+          };
+          return ok;
+        }
+        return {};
+      });
+
+      const root = createRoot(container as unknown as Element);
+      await act(async () => {
+        root.render(
+          <UiBridgeProvider bridge={bridge} scrollbars="native">
+            <AccountAuthDialog
+              open
+              targetId="codex-cli"
+              targetName="Codex"
+              account={{ id: "acc-1", label: "主力 Plus", lastAuthState: "logged-out" }}
+              onClose={() => { closedCount += 1; }}
+              onAuthenticated={() => { authenticatedCount += 1; }}
+            />
+          </UiBridgeProvider>,
+        );
+      });
+      await act(async () => { await Promise.resolve(); });
+
+      // Pending flow should display the one-time device code.
+      assert.match(document.body.textContent, /ABCD-1234/);
+
+      // Emit a non-terminal auth-changed event; status RPC rejects -> must NOT clear flow or show LOGIN_FAILED.
+      await act(async () => {
+        emit(HARNESS_ACCOUNTS_CHANGED_EVENT, {
+          action: "auth-changed",
+          accountId: "acc-1",
+          targetId: "codex-cli",
+          state: "unknown",
+        });
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      const afterFirstFail = document.body.textContent;
+      assert.equal(statusCallCount, 1);
+      assert.match(afterFirstFail, /ABCD-1234/, "device code flow must remain intact");
+      assert.match(afterFirstFail, /暂时没能查到最新登录状态/);
+      assert.doesNotMatch(afterFirstFail, /登录失败/);
+      assert.doesNotMatch(afterFirstFail, /重试登录/);
+
+      // Clicking 「刷新状态」 when RPC still fails keeps the flow open.
+      const refreshBtn1 = document.body.findAll((el) => el.tagName === "BUTTON" && el.textContent.includes("刷新状态"))[0];
+      assert.ok(refreshBtn1, "Refresh Status button must be rendered for non-terminal flow after read failure");
+      await clickButton(refreshBtn1);
+      assert.equal(statusCallCount, 2);
+      assert.match(document.body.textContent, /ABCD-1234/);
+      assert.doesNotMatch(document.body.textContent, /登录失败/);
+
+      // Clicking 「刷新状态」 once backend recovers completes login cleanly.
+      const refreshBtn2 = document.body.findAll((el) => el.tagName === "BUTTON" && el.textContent.includes("刷新状态"))[0];
+      assert.ok(refreshBtn2);
+      await clickButton(refreshBtn2);
+      assert.equal(statusCallCount, 3);
+      assert.equal(authenticatedCount, 1);
+      assert.equal(closedCount, 1);
+
+      await act(async () => { root.unmount(); });
+    });
+  });
+
+  it("keeps pending flow and lets Refresh Status confirm logged-in when status returns unknown without reason (#W5-A #1)", async () => {
+    await withFakeDom(async ({ document, container }) => {
+      const statusCalls: Array<{ accountId?: string; refresh?: boolean }> = [];
+      let authenticatedCount = 0;
+      let closedCount = 0;
+
+      const { bridge, emit } = createMockBridge(async (method, params) => {
+        if (method === "harnessAccounts.auth.start") {
+          return {
+            flowId: "flow-unknown-1",
+            kind: "browser",
+            authUrl: "https://example.test/browser-auth",
+          } satisfies HarnessAuthStartResult;
+        }
+        if (method === "harnessAccounts.auth.status") {
+          const callParams = (params ?? {}) as { accountId?: string; refresh?: boolean };
+          statusCalls.push(callParams);
+          if (statusCalls.length === 1) {
+            return {
+              accountId: "acc-u1",
+              targetId: "codex-cli",
+              supported: true,
+              state: "unknown",
+            } satisfies HarnessAccountAuthStatusResult;
+          }
+          return {
+            accountId: "acc-u1",
+            targetId: "codex-cli",
+            supported: true,
+            state: "logged-in",
+            accountLabel: "bob@example.com",
+          } satisfies HarnessAccountAuthStatusResult;
+        }
+        return {};
+      });
+
+      const root = createRoot(container as unknown as Element);
+      await act(async () => {
+        root.render(
+          <UiBridgeProvider bridge={bridge} scrollbars="native">
+            <AccountAuthDialog
+              open
+              targetId="codex-cli"
+              targetName="Codex"
+              account={{ id: "acc-u1", label: "主力账号", lastAuthState: "logged-out" }}
+              onClose={() => { closedCount += 1; }}
+              onAuthenticated={() => { authenticatedCount += 1; }}
+            />
+          </UiBridgeProvider>,
+        );
+      });
+      await act(async () => { await Promise.resolve(); });
+      assert.match(document.body.textContent, /https:\/\/example\.test\/browser-auth/);
+
+      // Core cleared pendingFlow and emitted unknown without reason after temporary status read failure.
+      await act(async () => {
+        emit(HARNESS_ACCOUNTS_CHANGED_EVENT, {
+          action: "auth-changed",
+          accountId: "acc-u1",
+          targetId: "codex-cli",
+          state: "unknown",
+        });
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      assert.equal(statusCalls.length, 1);
+      assert.match(document.body.textContent, /https:\/\/example\.test\/browser-auth/, "browser flow must stay open");
+      assert.doesNotMatch(document.body.textContent, /登录失败|重试登录/);
+
+      const refreshBtn = document.body.findAll((el) => el.tagName === "BUTTON" && el.textContent.includes("刷新状态"))[0];
+      assert.ok(refreshBtn, "Refresh Status button must be shown when state is unknown without reason");
+      await clickButton(refreshBtn);
+
+      assert.equal(statusCalls.length, 2);
+      assert.equal(statusCalls[1]?.refresh, true);
+      assert.equal(authenticatedCount, 1);
+      assert.equal(closedCount, 1);
+
+      await act(async () => { root.unmount(); });
+    });
+  });
+
+  it("still transitions to error phase on explicit LOGIN_EXPIRED event", async () => {
+    await withFakeDom(async ({ document, container }) => {
+      const { bridge, emit } = createMockBridge(async (method) => {
+        if (method === "harnessAccounts.auth.start") {
+          return { flowId: "flow-2", kind: "browser", authUrl: "https://example.test/auth" } satisfies HarnessAuthStartResult;
+        }
+        return {};
+      });
+
+      const root = createRoot(container as unknown as Element);
+      await act(async () => {
+        root.render(
+          <UiBridgeProvider bridge={bridge} scrollbars="native">
+            <AccountAuthDialog
+              open
+              targetId="claude-code-cli"
+              account={{ id: "acc-2", label: "团队 Pro", lastAuthState: "logged-out" }}
+              onClose={() => {}}
+            />
+          </UiBridgeProvider>,
+        );
+      });
+      await act(async () => { await Promise.resolve(); });
+      assert.match(document.body.textContent, /https:\/\/example\.test\/auth/);
+
+      await act(async () => {
+        emit(HARNESS_ACCOUNTS_CHANGED_EVENT, {
+          action: "auth-changed",
+          accountId: "acc-2",
+          targetId: "claude-code-cli",
+          state: "logged-out",
+          reason: "LOGIN_EXPIRED",
+        });
+        await Promise.resolve();
+      });
+
+      assert.match(document.body.textContent, /登录授权已超时/);
+      assert.match(document.body.textContent, /重试登录/);
+      assert.doesNotMatch(document.body.textContent, /https:\/\/example\.test\/auth/);
+
+      await act(async () => { root.unmount(); });
+    });
+  });
+
+  it("formats MarketInstallPanel ok:false errors through formatVortexError without raw English or code suffix", async () => {
+    await withFakeDom(async ({ document, container }) => {
+      const pin: MarketPin = { id: "skills/demo", version: "1.0.0", commit: "a".repeat(40) };
+      const pkg: MarketPackage = {
+        ...pin,
+        name: "Demo Skill",
+        type: "skill",
+        content_sha256: "b".repeat(64),
+        dependency_lock: [],
+        targets: [{ kind: "skill", id: "demo" }],
+      };
+      const preview: MarketPreview<MarketPackage> = {
+        pin,
+        catalog_revision: 1,
+        previewId: "prev-1",
+        ready: true,
+        packages: [pkg],
+        target: pkg,
+        gateways: [],
+        changes: [],
+        harnesses: [],
+        reviews: [],
+        issues: [],
+      };
+      const installer: MarketInstaller<MarketPackage> = {
+        preview: async () => preview,
+        install: async () => ({
+          ok: false,
+          error: { code: "INTERNAL", message: "fetch failed" },
+        }),
+      };
+      const { bridge } = createMockBridge(async () => ({}));
+
+      const root = createRoot(container as unknown as Element);
+      await act(async () => {
+        root.render(
+          <UiBridgeProvider bridge={bridge} scrollbars="native">
+            <MarketInstallPanel
+              pin={pin}
+              versions={[{ id: pin.id, version: pin.version, commit_sha: pin.commit, content_sha256: pkg.content_sha256 }]}
+              installer={installer}
+              onSelect={() => {}}
+              active
+              onCancel={() => {}}
+              onInstalled={() => {}}
+              onBusy={() => {}}
+            />
+          </UiBridgeProvider>,
+        );
+      });
+      // Wait for preview timer (0ms) + promise resolution
+      await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      });
+
+      const installBtn = document.body.findAll((el) => el.tagName === "BUTTON" && el.textContent.includes("确认安装"))[0];
+      assert.ok(installBtn, "expected Confirm installation button");
+      await clickButton(installBtn);
+
+      const alertEl = document.body.findAll((el) => el.getAttribute("role") === "alert")[0];
+      assert.ok(alertEl, "expected alert banner on install failure");
+      assert.match(alertEl.textContent, /这次操作没能完成/);
+      assert.doesNotMatch(alertEl.textContent, /fetch failed|\(INTERNAL\)/i);
+
+      await act(async () => { root.unmount(); });
+    });
+  });
+
+  it("renders friendly engine name for newly added CLI target and browser auth URL copy button (§1.3)", async () => {
+    await withFakeDom(async ({ document, container }) => {
+      const { bridge } = createMockBridge(async (method) => {
+        if (method === "harnessAccounts.auth.start") {
+          const started: HarnessAuthStartResult = {
+            flowId: "flow-qoder-1",
+            kind: "browser",
+            authUrl: "https://auth.qoder.example/oauth/authorize?state=xyz123",
+          };
+          return started;
+        }
+        return {};
+      });
+
+      const root = createRoot(container as unknown as Element);
+      await act(async () => {
+        root.render(
+          <UiBridgeProvider bridge={bridge} scrollbars="native">
+            <AccountAuthDialog
+              open
+              targetId="qoder-cn-cli"
+              account={{ id: "acc-q1", label: "Qoder 主力账号", lastAuthState: "logged-out" }}
+              onClose={() => {}}
+            />
+          </UiBridgeProvider>,
+        );
+      });
+
+      const bodyText = document.body.textContent;
+      assert.match(bodyText, /Qoder CN/);
+      assert.doesNotMatch(bodyText, /qoder-cn-cli/);
+      assert.match(bodyText, /https:\/\/auth\.qoder\.example\/oauth\/authorize\?state=xyz123/);
+      const copyBtn = document.body.findAll((el) => el.tagName === "BUTTON" && el.textContent.includes("复制链接"))[0];
+      assert.ok(copyBtn, "expected Copy URL button for browser auth flow");
+
+      await act(async () => { root.unmount(); });
+    });
+  });
+
+  it("renders dedicated local desktop login card with prominent WorkBuddy keygen and zero hollow quota card (§1.3)", async () => {
+    await withFakeDom(async ({ document, container }) => {
+      const { bridge } = createMockBridge(async () => ({}));
+      const workbuddyHarness: HarnessEntry = {
+        id: "workbuddy-main",
+        name: "WorkBuddy",
+        targetId: "workbuddy-desktop",
+        entryPath: "/Applications/WorkBuddy.app",
+        resolvedEntry: "/Applications/WorkBuddy.app",
+        available: true,
+        granted: true,
+        approvalState: "granted",
+        usedBy: [],
+        quota: null,
+      };
+      const baseCaps = {
+        detect: true,
+        launch: true,
+        resume: false,
+        interrupt: false,
+        history: false,
+        mcp: false,
+        skills: false,
+        modelOverride: false,
+        isolatedProfile: false,
+      };
+      const adapters: HarnessAdapterSummary[] = [
+        {
+          targetId: "workbuddy-desktop",
+          displayName: "WorkBuddy",
+          kind: "desktop",
+          capabilities: {
+            ...baseCaps,
+            identityLogin: false,
+            openDesktop: true,
+            externalKeyConfig: "workbuddy-models-json",
+          },
+          supportsOfflineQuota: false,
+        },
+        {
+          targetId: "custom-apikey-cli",
+          displayName: "Custom API CLI",
+          kind: "cli",
+          capabilities: {
+            ...baseCaps,
+            identityLogin: false,
+          },
+          supportsOfflineQuota: false,
+        },
+      ];
+
+      let openDesktopCount = 0;
+      let keygenCount = 0;
+      const root = createRoot(container as unknown as Element);
+      await act(async () => {
+        root.render(
+          <UiBridgeProvider bridge={bridge} scrollbars="native">
+            <HarnessBaseDetail
+              harness={workbuddyHarness}
+              adapters={adapters}
+              derivedChildren={[]}
+              issues={[]}
+              notice={null}
+              busyKey={null}
+              nativeAssets={null}
+              nativeLoading={false}
+              nativeBusy={false}
+              isMobile={false}
+              requestedSubTab={{ seq: 1, tab: "accounts" }}
+              onBack={() => {}}
+              onApprove={() => {}}
+              onSaved={async () => {}}
+              onRequestRemove={() => {}}
+              onToggleNativeOptions={() => {}}
+              onSyncNative={() => {}}
+              onRefreshQuota={() => {}}
+              onOpenGateKeygen={() => { keygenCount += 1; }}
+              onAccountsChanged={() => {}}
+              onDirtyChange={() => {}}
+              onSelectDerived={() => {}}
+              onCreateDerived={() => {}}
+              onLaunch={() => {}}
+              onOpenDesktop={() => { openDesktopCount += 1; }}
+              onOpenShellDebug={() => {}}
+            />
+          </UiBridgeProvider>,
+        );
+      });
+
+      const desktopCard = document.body.findAll(
+        (el) => el.getAttribute("data-desktop-login-card") === "workbuddy-desktop",
+      )[0];
+      assert.ok(desktopCard, "expected dedicated desktop login card for workbuddy-desktop");
+      assert.doesNotMatch(document.body.textContent, /暂未提供/);
+      assert.doesNotMatch(document.body.textContent, /本机原装额度/);
+
+      const openAppBtn = document.body.findAll(
+        (el) => el.tagName === "BUTTON" && el.getAttribute("data-action") === "desktop-login-open",
+      )[0];
+      assert.ok(openAppBtn, "expected Open desktop app CTA button");
+      await clickButton(openAppBtn);
+      assert.equal(openDesktopCount, 1);
+
+      const keygenBtn = document.body.findAll(
+        (el) => el.tagName === "BUTTON" && el.getAttribute("data-action") === "open-gate-keygen",
+      )[0];
+      assert.ok(keygenBtn, "expected prominent Gate of AI keygen button for WorkBuddy");
+      await clickButton(keygenBtn);
+      assert.equal(keygenCount, 1);
+
+      // Re-render for pure API Key non-desktop CLI engine -> dedicated API Key card, zero 暂未提供.
+      const apiKeyHarness: HarnessEntry = {
+        ...workbuddyHarness,
+        id: "apikey-main",
+        name: "Custom API CLI",
+        targetId: "custom-apikey-cli",
+        entryPath: "/usr/local/bin/custom-cli",
+        resolvedEntry: "/usr/local/bin/custom-cli",
+      };
+      await act(async () => {
+        root.render(
+          <UiBridgeProvider bridge={bridge} scrollbars="native">
+            <HarnessBaseDetail
+              harness={apiKeyHarness}
+              adapters={adapters}
+              derivedChildren={[]}
+              issues={[]}
+              notice={null}
+              busyKey={null}
+              nativeAssets={null}
+              nativeLoading={false}
+              nativeBusy={false}
+              isMobile={false}
+              requestedSubTab={{ seq: 2, tab: "accounts" }}
+              onBack={() => {}}
+              onApprove={() => {}}
+              onSaved={async () => {}}
+              onRequestRemove={() => {}}
+              onToggleNativeOptions={() => {}}
+              onSyncNative={() => {}}
+              onRefreshQuota={() => {}}
+              onAccountsChanged={() => {}}
+              onDirtyChange={() => {}}
+              onSelectDerived={() => {}}
+              onCreateDerived={() => {}}
+              onLaunch={() => {}}
+              onOpenDesktop={() => {}}
+              onOpenShellDebug={() => {}}
+            />
+          </UiBridgeProvider>,
+        );
+      });
+
+      const apiKeyCard = document.body.findAll(
+        (el) => el.getAttribute("data-apikey-engine-card") === "custom-apikey-cli",
+      )[0];
+      assert.ok(apiKeyCard, "expected dedicated API Key mode card for non-desktop CLI without identityLogin");
+      assert.doesNotMatch(document.body.textContent, /暂未提供/);
+
+      await act(async () => { root.unmount(); });
+    });
+  });
+
+  it("renders IdentityToolPicker with combinations prioritized, Harness source groups, and live tag filtering (§1.4)", async () => {
+    await withFakeDom(async ({ document, container }) => {
+      const { bridge } = createMockBridge(async () => ({}));
+      const catalogTools: IdentityToolSummary[] = [
+        { kind: "combination", id: "combo-fe", name: "前端组合", tags: ["frontend"], itemCount: 4 },
+        { kind: "skill", id: "skill-hikoo", name: "Hikoo Review", tags: ["review"] },
+        {
+          kind: "skill",
+          id: "skill-claude",
+          name: "Claude UI Polish",
+          tags: ["frontend"],
+          userTags: ["主力"],
+          harnessSource: {
+            harnessId: "claude-native",
+            targetId: "claude-code-cli",
+            displayName: "Claude Code",
+            sourcePath: "/Users/me/.claude/skills/ui",
+          },
+        },
+        {
+          kind: "mcp",
+          id: "mcp-kimi",
+          name: "Kimi Docs MCP",
+          tags: ["docs"],
+          harnessSource: {
+            harnessId: "kimi-native",
+            targetId: "kimi-cli",
+            displayName: "Kimi",
+            sourcePath: "/Users/me/.kimi/mcp.json",
+          },
+        },
+      ];
+      const toggled: IdentityToolSelection[] = [];
+      const root = createRoot(container as unknown as Element);
+      await act(async () => {
+        root.render(
+          <UiBridgeProvider bridge={bridge} scrollbars="native">
+            <IdentityToolPicker
+              idPrefix="test-picker"
+              tools={catalogTools}
+              selectedTools={[{ kind: "combination", id: "combo-fe" }]}
+              onToggleTool={(kind, id) => { toggled.push({ kind, id }); }}
+            />
+          </UiBridgeProvider>,
+        );
+      });
+
+      // Default tab prioritizes combinations with item count badge.
+      assert.ok(
+        document.body.findAll((el) => el.getAttribute("data-tool-section") === "combination").length === 1,
+        "expected combination section active by default",
+      );
+      assert.match(document.body.textContent, /4 项/);
+
+      // Switch to Skill tab -> secondary grouping by Hikoo Managed and Claude Code.
+      const skillTab = document.body.findAll(
+        (el) => el.tagName === "BUTTON" && el.textContent.includes("Skill (2)"),
+      )[0];
+      assert.ok(skillTab, "expected Skill (2) tab");
+      await clickButton(skillTab);
+
+      const hikooGroup = document.body.findAll(
+        (el) => el.getAttribute("data-tool-source-group") === "__hikoo__",
+      )[0];
+      const claudeGroup = document.body.findAll(
+        (el) => el.getAttribute("data-tool-source-group") === "native:claude-code-cli",
+      )[0];
+      assert.ok(hikooGroup, "expected Hikoo Managed source group");
+      assert.ok(claudeGroup, "expected Claude Code source group");
+
+      // Click tag pill #主力 -> narrows Skill view to only Claude UI Polish.
+      const tagBtn = document.body.findAll(
+        (el) => el.tagName === "BUTTON" && el.textContent.includes("#主力"),
+      )[0];
+      assert.ok(tagBtn, "expected #主力 tag filter pill");
+      await clickButton(tagBtn);
+      assert.equal(
+        document.body.findAll((el) => el.getAttribute("data-tool-id") === "skill-claude").length,
+        1,
+      );
+      assert.equal(
+        document.body.findAll((el) => el.getAttribute("data-tool-id") === "skill-hikoo").length,
+        0,
+      );
+
+      // Click tool chip -> calls onToggleTool with exact kind & id.
+      const chip = document.body.findAll(
+        (el) => el.tagName === "BUTTON" && el.getAttribute("data-tool-id") === "skill-claude",
+      )[0];
+      assert.ok(chip);
+      await clickButton(chip);
+      assert.deepEqual(toggled, [{ kind: "skill", id: "skill-claude" }]);
+
+      await act(async () => { root.unmount(); });
+    });
+  });
+
+  it("collapses install form when target release is already installed and up to date", async () => {
+    await withFakeDom(async ({ document, container }) => {
+      const pin: MarketPin = { id: "identity-templates/architect-lead", version: "1.0.0", commit: "a".repeat(40) };
+      const pkg: MarketPackage = {
+        ...pin,
+        name: "架构负责人",
+        type: "identity_template",
+        content_sha256: "b".repeat(64),
+        dependency_lock: [],
+        targets: [{ kind: "identity", id: "architect-lead" }],
+        identityInstances: [{
+          localId: "architect-lead",
+          base: { version: pin.version },
+        }],
+      };
+      const preview: MarketPreview<MarketPackage> = {
+        pin,
+        catalog_revision: 1,
+        previewId: "prev-installed",
+        ready: true,
+        packages: [pkg],
+        target: pkg,
+        gateways: [],
+        changes: [{
+          packageId: pin.id,
+          action: "reuse",
+          target: { kind: "identity", id: "architect-lead" },
+          fields: [],
+          confirmed: true,
+        }],
+        harnesses: [],
+        reviews: [],
+        issues: [],
+      };
+      const installer: MarketInstaller<MarketPackage> = {
+        preview: async () => preview,
+        install: async () => ({ ok: true, target: pkg, packages: [pkg] }),
+      };
+      const { bridge } = createMockBridge(async () => ({}));
+
+      const root = createRoot(container as unknown as Element);
+      await act(async () => {
+        root.render(
+          <UiBridgeProvider bridge={bridge} scrollbars="native">
+            <MarketInstallPanel
+              pin={pin}
+              versions={[{ id: pin.id, version: pin.version, commit_sha: pin.commit, content_sha256: pkg.content_sha256 }]}
+              installer={installer}
+              onSelect={() => {}}
+              active
+              onCancel={() => {}}
+              onInstalled={() => {}}
+              onBusy={() => {}}
+              onViewLocal={() => {}}
+              onUninstallLocal={async () => {}}
+            />
+          </UiBridgeProvider>,
+        );
+      });
+      await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      });
+
+      assert.match(document.body.textContent, /已安装在本机/);
+      assert.match(document.body.textContent, /architect-lead/);
+      assert.equal(document.body.findAll((el) => el.tagName === "FIELDSET").length, 0, "setup fieldset should stay collapsed");
+      assert.equal(
+        document.body.findAll((el) => el.tagName === "BUTTON" && el.textContent.includes("确认安装")).length,
+        0,
+        "redundant Confirm installation button should be hidden when already installed",
+      );
+
+      const expandBtn = document.body.findAll((el) => el.tagName === "BUTTON" && el.textContent.includes("另装新副本或调整配置"))[0];
+      assert.ok(expandBtn, "expected expand reinstall options button");
+      await clickButton(expandBtn);
+      assert.equal(document.body.findAll((el) => el.tagName === "FIELDSET").length, 1, "setup fieldset should expand on demand");
+
+      await act(async () => { root.unmount(); });
+    });
+  });
+
+  it("renders browserProfile Option A notice with one-click switch and passes removeBrowsers on identity uninstall", async () => {
+    await withFakeDom(async ({ container, document }) => {
+      const pin = { id: "identity-templates/chief-secretary", version: "1.0.0", commit: "c".repeat(40) };
+      const previewCalls: Array<Record<string, unknown> | undefined> = [];
+      const uninstalled: Array<{ target: { kind: string; id: string }; options?: { removeBrowsers?: boolean } }> = [];
+      const basePkg: MarketPackage = {
+        ...pin,
+        name: "Chief Secretary",
+        type: "identity_template",
+        content_sha256: "d".repeat(64),
+        dependency_lock: [],
+        targets: [{ kind: "identity", id: "chief-secretary" }],
+        identityInstances: [{ localId: "chief-secretary", base: { version: "1.0.0" } }],
+        browserProfile: {
+          localId: "chief-secretary",
+          status: "reused-same-origin",
+          suggestedLocalId: "chief-secretary-2",
+          priorMarketId: pin.id,
+        },
+      };
+      const installer: MarketInstaller<MarketPackage> = {
+        preview: async (request) => {
+          previewCalls.push(request.options as Record<string, unknown> | undefined);
+          return {
+            pin,
+            catalog_revision: 2,
+            previewId: "prev-browser-option-a",
+            ready: true,
+            packages: [basePkg],
+            target: basePkg,
+            gateways: [],
+            changes: [{
+              packageId: pin.id,
+              action: "create",
+              target: { kind: "identity", id: "chief-secretary" },
+              fields: [],
+              confirmed: true,
+            }],
+            harnesses: [],
+            reviews: [],
+            issues: [],
+          };
+        },
+        install: async () => ({ ok: true, target: basePkg, packages: [basePkg] }),
+      };
+      const { bridge } = createMockBridge(async () => ({}));
+      const root = createRoot(container as unknown as Element);
+      await act(async () => {
+        root.render(
+          <UiBridgeProvider bridge={bridge} scrollbars="native">
+            <MarketInstallPanel
+              pin={pin}
+              versions={[{ id: pin.id, version: pin.version, commit_sha: pin.commit, content_sha256: basePkg.content_sha256 }]}
+              installer={installer}
+              onSelect={() => {}}
+              active
+              onCancel={() => {}}
+              onInstalled={() => {}}
+              onBusy={() => {}}
+              onUninstallLocal={async (target, options) => {
+                uninstalled.push({ target, options });
+              }}
+            />
+          </UiBridgeProvider>,
+        );
+      });
+      await act(async () => { await new Promise((resolve) => setTimeout(resolve, 20)); });
+
+      assert.match(document.body.textContent, /将复用本机残留的/);
+      const switchBtn = document.body.findAll((el) => el.tagName === "BUTTON" && el.textContent.includes("改用全新 ID（chief-secretary-2）"))[0];
+      assert.ok(switchBtn, "expected one-click switch to clean local ID button");
+      await clickButton(switchBtn);
+      await act(async () => { await new Promise((resolve) => setTimeout(resolve, 200)); });
+      assert.deepEqual(previewCalls.at(-1)?.localIds, { [pin.id]: "chief-secretary-2" });
+
+      const uninstallBtn = document.body.findAll((el) => el.tagName === "BUTTON" && el.textContent.trim() === "卸载")[0];
+      assert.ok(uninstallBtn, "expected Uninstall button");
+      await clickButton(uninstallBtn);
+      assert.match(document.body.textContent, /同时删除独立浏览器资料/);
+      const checkbox = document.body.findAll((el) => el.tagName === "INPUT" && getReactProps(el)?.type === "checkbox")[0];
+      assert.ok(checkbox, "expected removeBrowsers checkbox in uninstall confirm");
+      const onChange = getReactProps(checkbox)?.onChange as ((event: { target: { checked: boolean } }) => void) | undefined;
+      assert.ok(onChange, "expected onChange handler on removeBrowsers checkbox");
+      await act(async () => {
+        onChange({ target: { checked: true } });
+        await Promise.resolve();
+      });
+      const confirmBtn = document.body.findAll((el) => el.tagName === "BUTTON" && el.textContent.includes("确认卸载"))[0];
+      assert.ok(confirmBtn, "expected Confirm uninstall button");
+      await clickButton(confirmBtn);
+      assert.deepEqual(uninstalled, [{ target: { kind: "identity", id: "chief-secretary" }, options: { removeBrowsers: true } }]);
+
+      await act(async () => { root.unmount(); });
+    });
+  });
+
+  it("renders group template blueprint overview and plain-language overwrite choices (keep existing / save as new copy)", async () => {
+    await withFakeDom(async ({ document, container }) => {
+      const pin: MarketPin = { id: "group-templates/hands-on-lead-squad", version: "1.0.0", commit: "c".repeat(40) };
+      const identPkg: MarketPackage = {
+        id: "identity-templates/architect-lead",
+        name: "架构负责人",
+        type: "identity_template",
+        version: "1.0.0",
+        commit: "d".repeat(40),
+        content_sha256: "e".repeat(64),
+        dependency_lock: [],
+        targets: [{ kind: "identity", id: "architect-lead" }],
+      };
+      const groupPkg: MarketPackage = {
+        id: pin.id,
+        name: "全能负责人精干小队",
+        type: "group_template",
+        version: pin.version,
+        commit: pin.commit,
+        content_sha256: "f".repeat(64),
+        dependency_lock: [],
+        targets: [{ kind: "group-template", id: "hands-on-lead-squad" }],
+        groupSource: {
+          description: "适合小规模、目标明确、以结果为导向的项目。",
+          leadMemberId: "lead",
+          rules: "负责人统一承接明确目标并拍板交付。",
+          members: [
+            {
+              id: "lead",
+              name: "全能负责人",
+              role: "统筹分工与进度，同时负责业务方案与拍板。",
+              identity: "architect-lead",
+              instructions: "收到目标后自主拆解分工。",
+            },
+          ],
+        },
+      };
+      const previewCalls: Array<Record<string, unknown> | undefined> = [];
+      const installer: MarketInstaller = {
+        preview: async (request) => {
+          previewCalls.push(request.options as Record<string, unknown> | undefined);
+          const kept = request.options?.keepExisting?.includes(identPkg.id);
+          const renamed = request.options?.localIds?.[identPkg.id];
+          return {
+            pin,
+            catalog_revision: 1,
+            previewId: "2".repeat(64),
+            ready: Boolean(kept || renamed),
+            packages: [identPkg, groupPkg],
+            target: groupPkg,
+            gateways: [],
+            changes: [
+              {
+                packageId: identPkg.id,
+                action: kept ? "reuse" : renamed ? "create" : "replace",
+                target: { kind: "identity", id: renamed ?? "architect-lead" },
+                fields: kept ? [] : [{ path: "harness", before: "codex-cli", after: "claude-code-cli" }],
+                confirmationId: kept || renamed ? undefined : "3".repeat(64),
+                confirmed: Boolean(kept || renamed),
+                canKeepExisting: !kept && !renamed,
+                suggestedLocalId: !kept && !renamed ? "architect-lead-2" : undefined,
+              },
+              {
+                packageId: groupPkg.id,
+                action: "create",
+                target: { kind: "group-template", id: "hands-on-lead-squad" },
+                fields: [{ path: "name", after: "全能负责人精干小队" }],
+                confirmed: true,
+              },
+            ],
+            harnesses: [],
+            reviews: [],
+            issues: [],
+          };
+        },
+        install: async () => ({ ok: true, target: groupPkg, packages: [identPkg, groupPkg] }),
+      };
+      const { bridge } = createMockBridge(async () => ({}));
+      const root = createRoot(container as unknown as Element);
+      await act(async () => {
+        root.render(
+          <UiBridgeProvider bridge={bridge} scrollbars="native">
+            <MarketInstallPanel
+              pin={pin}
+              versions={[{ id: pin.id, version: pin.version, commit_sha: pin.commit, content_sha256: groupPkg.content_sha256 }]}
+              installer={installer}
+              onSelect={() => {}}
+              active
+              onCancel={() => {}}
+              onInstalled={() => {}}
+              onBusy={() => {}}
+            />
+          </UiBridgeProvider>,
+        );
+      });
+      await act(async () => { await new Promise((resolve) => setTimeout(resolve, 20)); });
+
+      const text = document.body.textContent;
+      assert.match(text, /模板内容预览/);
+      assert.match(text, /适合小规模、目标明确、以结果为导向的项目/);
+      assert.match(text, /统筹分工与进度，同时负责业务方案与拍板/);
+      assert.match(text, /负责人统一承接明确目标并拍板交付/);
+      assert.match(text, /本机已有身份配置「架构负责人（architect-lead）」/);
+
+      const keepBtn = document.body.findAll((el) => el.tagName === "BUTTON" && el.textContent.includes("保留本机现有配置"))[0];
+      assert.ok(keepBtn, "expected keep-existing button");
+      await clickButton(keepBtn);
+      await act(async () => { await new Promise((resolve) => setTimeout(resolve, 200)); });
+      assert.deepEqual(previewCalls.at(-1)?.keepExisting, [identPkg.id]);
+      assert.match(document.body.textContent, /已选择保留本机现有配置/);
+
+      const undoBtn = document.body.findAll((el) => el.tagName === "BUTTON" && el.textContent.includes("改回查看差异"))[0];
+      assert.ok(undoBtn, "expected undo keep-existing button");
+      await clickButton(undoBtn);
+      await act(async () => { await new Promise((resolve) => setTimeout(resolve, 200)); });
+
+      const copyBtn = document.body.findAll((el) => el.tagName === "BUTTON" && el.textContent.includes("另存为新副本（architect-lead-2）"))[0];
+      assert.ok(copyBtn, "expected save-as-new-copy button");
+      await clickButton(copyBtn);
+      await act(async () => { await new Promise((resolve) => setTimeout(resolve, 200)); });
+      assert.deepEqual(previewCalls.at(-1)?.localIds, { [identPkg.id]: "architect-lead-2" });
+
+      await act(async () => { root.unmount(); });
+    });
+  });
+
+  it("resets installed receipt and refreshes preview when MarketInstallPanel becomes active again, and flags stale preview on option error", async () => {
+    await withFakeDom(async ({ document, container }) => {
+      const pin: MarketPin = { id: "skills/refresh-demo", version: "1.0.0", commit: "c".repeat(40) };
+      const pkg: MarketPackage = {
+        ...pin,
+        name: "Refresh Demo Skill",
+        type: "skill",
+        content_sha256: "d".repeat(64),
+        dependency_lock: [],
+        targets: [{ kind: "skill", id: "refresh-demo" }],
+      };
+      const basePreview: MarketPreview<MarketPackage> = {
+        pin,
+        catalog_revision: 1,
+        previewId: "prev-refresh-1",
+        ready: true,
+        packages: [pkg],
+        target: pkg,
+        gateways: [],
+        changes: [],
+        harnesses: [],
+        reviews: [],
+        issues: [],
+      };
+      let previewCount = 0;
+      let failNextPreview = false;
+      const installer: MarketInstaller<MarketPackage> = {
+        preview: async () => {
+          previewCount += 1;
+          if (failNextPreview) throw new Error("无效的本地 ID");
+          return { ...basePreview, previewId: `prev-refresh-${previewCount}` };
+        },
+        install: async () => ({
+          ok: true,
+          target: pkg,
+          packages: [pkg],
+        }),
+      };
+      const { bridge } = createMockBridge(async () => ({}));
+      const versions = [{ id: pin.id, version: pin.version, commit_sha: pin.commit, content_sha256: pkg.content_sha256 }];
+
+      const renderPanel = (active: boolean) => (
+        <UiBridgeProvider bridge={bridge} scrollbars="native">
+          <MarketInstallPanel
+            pin={pin}
+            versions={versions}
+            installer={installer}
+            onSelect={() => {}}
+            active={active}
+            onCancel={() => {}}
+            onInstalled={() => {}}
+            onBusy={() => {}}
+          />
+        </UiBridgeProvider>
+      );
+
+      const root = createRoot(container as unknown as Element);
+      await act(async () => { root.render(renderPanel(true)); });
+      await act(async () => { await new Promise((resolve) => setTimeout(resolve, 20)); });
+      assert.equal(previewCount, 1);
+
+      // Install succeeds and renders the installed receipt view.
+      const installBtn = document.body.findAll((el) => el.tagName === "BUTTON" && el.textContent.includes("确认安装"))[0];
+      assert.ok(installBtn, "expected Confirm installation button");
+      await clickButton(installBtn);
+      await act(async () => { await Promise.resolve(); });
+      assert.match(document.body.textContent, /已安装 Refresh Demo Skill/);
+
+      // Leaving and returning to the Market tab resets the stale receipt and triggers a fresh preview.
+      await act(async () => { root.render(renderPanel(false)); });
+      await act(async () => { root.render(renderPanel(true)); });
+      await act(async () => { await new Promise((resolve) => setTimeout(resolve, 20)); });
+      assert.equal(previewCount, 2);
+      assert.doesNotMatch(document.body.textContent, /已安装 1 项配置/);
+
+      // If editing options causes preview to fail, the error banner clearly flags the stale preview below.
+      failNextPreview = true;
+      const retryOrInput = document.body.findAll((el) => el.tagName === "INPUT" && Boolean(el.getAttribute("class")?.includes("sp-input")))[0];
+      assert.ok(retryOrInput, "expected local ID input");
+      const onInputChange = getReactProps(retryOrInput)?.onChange as ((event: { target: { value: string } }) => void) | undefined;
+      assert.ok(onInputChange, "expected onChange handler on local ID input");
+      await act(async () => {
+        onInputChange({ target: { value: "bad id" } });
+        await Promise.resolve();
+      });
+      await act(async () => { await new Promise((resolve) => setTimeout(resolve, 220)); });
+      const alertEl = document.body.findAll((el) => el.getAttribute("role") === "alert")[0];
+      assert.ok(alertEl, "expected preview error alert");
+      assert.match(alertEl.textContent, /下方差异预览仍为修改参数前的旧结果/);
+
+      await act(async () => { root.unmount(); });
+    });
+  });
+
+  it("MarketPanel calls market.list with refresh:true on every active re-entry", async () => {
+    await withFakeDom(async ({ container }) => {
+      const listCalls: Array<{ refresh?: boolean; types?: string[] }> = [];
+      const commit1 = "a".repeat(40);
+      const commit2 = "b".repeat(40);
+      const makeCatalog = (version: string, commit: string) => ({
+        catalog_revision: version === "1.0.0" ? 1 : 2,
+        items: [{
+          id: "skills/alpha",
+          name: "Alpha Skill",
+          summary: "desc",
+          type: "skill",
+          version,
+          commit_sha: commit,
+          content_sha256: "e".repeat(64),
+          source: "official",
+          categories: ["研发"],
+          tags: ["git"],
+          dependency_lock: [],
+        }],
+        releases: [{
+          id: "skills/alpha",
+          version,
+          commit_sha: commit,
+          content_sha256: "e".repeat(64),
+        }],
+        taxonomy: {},
+      });
+
+      const { bridge } = createMockBridge(async (method, params) => {
+        if (method === "market.list") {
+          const p = (params ?? {}) as { refresh?: boolean; types?: string[] };
+          listCalls.push(p);
+          return listCalls.length === 1 ? makeCatalog("1.0.0", commit1) : makeCatalog("1.1.0", commit2);
+        }
+        return {};
+      });
+
+      const renderMarket = (active: boolean) => (
+        <UiBridgeProvider bridge={bridge} scrollbars="native">
+          <MarketPanel bookmark="hand" active={active} onInstalled={() => {}} />
+        </UiBridgeProvider>
+      );
+
+      const root = createRoot(container as unknown as Element);
+      await act(async () => { root.render(renderMarket(true)); });
+      await act(async () => { await new Promise((resolve) => setTimeout(resolve, 20)); });
+      assert.equal(listCalls.length, 1);
+      assert.equal(listCalls[0].refresh, true);
+
+      // Deactivate and reactivate: second activation MUST also fetch latest (refresh: true).
+      await act(async () => { root.render(renderMarket(false)); });
+      await act(async () => { root.render(renderMarket(true)); });
+      await act(async () => { await new Promise((resolve) => setTimeout(resolve, 20)); });
+      assert.equal(listCalls.length, 2);
+      assert.equal(listCalls[1].refresh, true);
+
+      await act(async () => { root.unmount(); });
+    });
+  });
+
+  it("MarketPanel renders icon refresh button and reports manual refresh outcomes", async () => {
+    await withFakeDom(async ({ document, container }) => {
+      let calls = 0;
+      const commit1 = "c".repeat(40);
+      const commit2 = "d".repeat(40);
+      const makeCatalog = (rev: number, version: string, commit: string) => ({
+        catalog_revision: rev,
+        items: [{
+          id: "skills/alpha",
+          name: "Alpha Skill",
+          summary: "desc",
+          type: "skill",
+          version,
+          commit_sha: commit,
+          content_sha256: "f".repeat(64),
+          source: "official",
+          categories: ["研发"],
+          tags: ["git"],
+          dependency_lock: [],
+        }],
+        releases: [{
+          id: "skills/alpha",
+          version,
+          commit_sha: commit,
+          content_sha256: "f".repeat(64),
+        }],
+        taxonomy: {},
+      });
+
+      const { bridge } = createMockBridge(async (method) => {
+        if (method === "market.list") {
+          calls += 1;
+          // 1st (initial) & 2nd (manual, unchanged) -> rev 1; 3rd (manual, updated) -> rev 2
+          return calls <= 2 ? makeCatalog(1, "1.0.0", commit1) : makeCatalog(2, "1.1.0", commit2);
+        }
+        return {};
+      });
+
+      const root = createRoot(container as unknown as Element);
+      await act(async () => {
+        root.render(
+          <UiBridgeProvider bridge={bridge} scrollbars="native">
+            <PaperToastProvider>
+              <MarketPanel bookmark="hand" active onInstalled={() => {}} />
+            </PaperToastProvider>
+          </UiBridgeProvider>,
+        );
+      });
+      await act(async () => { await new Promise((resolve) => setTimeout(resolve, 20)); });
+      assert.equal(calls, 1);
+
+      const refreshBtn = container.findAll((el) => el.getAttribute("data-action") === "refresh-catalog")[0] ?? null;
+      assert.ok(refreshBtn, "Expected refresh catalog button");
+      assert.ok(
+        refreshBtn.findAll((el) => el.tagName === "SVG" && el.className.includes("sp-market-refresh-icon")).length === 1,
+        "Expected refresh icon inside button",
+      );
+
+      // Manual refresh with no changes -> info toast
+      await clickButton(refreshBtn);
+      await act(async () => { await new Promise((resolve) => setTimeout(resolve, 20)); });
+      assert.equal(calls, 2);
+      assert.ok(document.body.textContent.includes("目录已是最新"), "Expected up-to-date toast");
+
+      // Manual refresh with catalog update -> ok toast
+      await clickButton(refreshBtn);
+      await act(async () => { await new Promise((resolve) => setTimeout(resolve, 20)); });
+      assert.equal(calls, 3);
+      assert.ok(document.body.textContent.includes("目录已更新"), "Expected refreshed toast");
+
+      await act(async () => { root.unmount(); });
+    });
+  });
+
+  it("MarketCatalogList keeps open detail intact and shows a notice when filters hide the selected item", async () => {
+    await withFakeDom(async ({ document, container }) => {
+      const opened: string[] = [];
+      let cleared = 0;
+      const items = [
+        {
+          id: "skills/alpha",
+          name: "Alpha Skill",
+          summary: "first",
+          type: "skill",
+          version: "1.0.0",
+          commit_sha: "1".repeat(40),
+          source: "official",
+          categories: ["研发"],
+          tags: ["alpha"],
+        },
+        {
+          id: "skills/beta",
+          name: "Beta Skill",
+          summary: "second",
+          type: "skill",
+          version: "1.0.0",
+          commit_sha: "2".repeat(40),
+          source: "official",
+          categories: ["产品"],
+          tags: ["beta"],
+        },
+      ];
+      const { bridge } = createMockBridge(async () => ({}));
+      const root = createRoot(container as unknown as Element);
+      await act(async () => {
+        root.render(
+          <UiBridgeProvider bridge={bridge} scrollbars="native">
+            <MarketCatalogList
+              title="市场"
+              catalog={{ items }}
+              loading={false}
+              error=""
+              selectionKey="skills/alpha"
+              selectedId="skills/alpha"
+              onRefresh={() => {}}
+              onOpen={(row) => opened.push(row.id)}
+              onClearSelection={() => { cleared += 1; }}
+              detail={<section className="market-inspector">Alpha Detail Content</section>}
+            />
+          </UiBridgeProvider>,
+        );
+      });
+      await act(async () => { await Promise.resolve(); });
+
+      // Search for "beta" hides "skills/alpha" from the list, but must NOT auto-jump or clear detail.
+      const searchInput = document.body.findAll((el) => el.tagName === "INPUT" && getReactProps(el)?.type === "search")[0];
+      assert.ok(searchInput, "expected search input");
+      const onSearchChange = getReactProps(searchInput)?.onChange as ((event: { target: { value: string } }) => void) | undefined;
+      assert.ok(onSearchChange, "expected search onChange handler");
+      await act(async () => {
+        onSearchChange({ target: { value: "beta" } });
+        await Promise.resolve();
+      });
+
+      assert.deepEqual(opened, []);
+      assert.equal(cleared, 0);
+      assert.match(document.body.textContent, /Alpha Detail Content/);
+      assert.match(document.body.textContent, /当前筛选无此条目/);
+
+      // Clicking "全部" on TagBookmarkBar while search still hides Alpha must NOT auto-jump to Beta either.
+      const allBookmarkBtn = document.body.findAll((el) => el.tagName === "BUTTON" && Boolean(el.getAttribute("class")?.includes("sp-tbm-tab--all")))[0];
+      assert.ok(allBookmarkBtn, "expected All tab on TagBookmarkBar");
+      await clickButton(allBookmarkBtn);
+      assert.deepEqual(opened, []);
+      assert.equal(cleared, 0);
+      assert.match(document.body.textContent, /Alpha Detail Content/);
+      assert.match(document.body.textContent, /当前筛选无此条目/);
+
+      await act(async () => { root.unmount(); });
+    });
+  });
+
+  it("MarketCatalogList distinguishes historical releases hidden by filters from items removed from catalog", async () => {
+    await withFakeDom(async ({ document, container }) => {
+      const { bridge } = createMockBridge(async () => ({}));
+      const root = createRoot(container as unknown as Element);
+
+      // Selected item exists only in catalog.releases (historical pin) and is filtered out.
+      await act(async () => {
+        root.render(
+          <UiBridgeProvider bridge={bridge} scrollbars="native">
+            <MarketCatalogList
+              title="市场"
+              catalog={{
+                items: [{
+                  id: "skills/beta", name: "Beta", summary: "second", type: "skill",
+                  version: "1.0.0", commit_sha: "2".repeat(40), source: "official", categories: ["产品"], tags: ["beta"],
+                }],
+                releases: [{
+                  id: "skills/legacy", version: "0.9.0", commit_sha: "9".repeat(40),
+                }],
+              }}
+              loading={false}
+              error=""
+              selectionKey="skills/legacy"
+              selectedId="skills/legacy"
+              onRefresh={() => {}}
+              onOpen={() => {}}
+              detail={<section className="market-inspector">Legacy Detail</section>}
+            />
+          </UiBridgeProvider>,
+        );
+      });
+      const searchInput = document.body.findAll((el) => el.tagName === "INPUT" && getReactProps(el)?.type === "search")[0];
+      assert.ok(searchInput, "expected search input");
+      const onSearchChange = getReactProps(searchInput)?.onChange as ((event: { target: { value: string } }) => void) | undefined;
+      await act(async () => {
+        onSearchChange?.({ target: { value: "beta" } });
+        await Promise.resolve();
+      });
+      assert.match(document.body.textContent, /当前筛选无此条目/);
+
+      // Selected item exists in neither items nor releases -> show explicit removed-from-catalog notice.
+      await act(async () => {
+        root.render(
+          <UiBridgeProvider bridge={bridge} scrollbars="native">
+            <MarketCatalogList
+              title="市场"
+              catalog={{
+                items: [{
+                  id: "skills/beta", name: "Beta", summary: "second", type: "skill",
+                  version: "1.0.0", commit_sha: "2".repeat(40), source: "official", categories: ["产品"], tags: ["beta"],
+                }],
+                releases: [],
+              }}
+              loading={false}
+              error=""
+              selectionKey="skills/deleted"
+              selectedId="skills/deleted"
+              onRefresh={() => {}}
+              onOpen={() => {}}
+              detail={<section className="market-inspector">Deleted Detail</section>}
+            />
+          </UiBridgeProvider>,
+        );
+      });
+      assert.match(document.body.textContent, /该条目已不在当前目录中/);
+
+      await act(async () => { root.unmount(); });
+    });
+  });
+
+  it("MarketPanel protects dirty edits across refresh and catches up to latest once edits clear", async () => {
+    await withFakeDom(async ({ document, container }) => {
+      const commit1 = "1".repeat(40);
+      const commit2 = "2".repeat(40);
+      const sha1 = "a".repeat(64);
+      const sha2 = "b".repeat(64);
+      let listCount = 0;
+      const makePkg = (version: string, commit: string, sha: string): MarketPackage => ({
+        id: "skills/alpha",
+        name: "Alpha Skill",
+        type: "skill",
+        version,
+        commit,
+        content_sha256: sha,
+        dependency_lock: [],
+        targets: [{ kind: "skill", id: "alpha" }],
+      });
+      const { bridge } = createMockBridge(async (method, params) => {
+        if (method === "market.list") {
+          listCount += 1;
+          const v2 = listCount >= 2;
+          return {
+            catalog_revision: v2 ? 2 : 1,
+            items: [{
+              id: "skills/alpha", name: "Alpha Skill", summary: "desc", type: "skill",
+              version: v2 ? "1.1.0" : "1.0.0", commit_sha: v2 ? commit2 : commit1, content_sha256: v2 ? sha2 : sha1,
+              source: "official", categories: ["研发"], tags: ["git"], dependency_lock: [],
+            }],
+            releases: [
+              { id: "skills/alpha", version: "1.0.0", commit_sha: commit1, content_sha256: sha1 },
+              ...(v2 ? [{ id: "skills/alpha", version: "1.1.0", commit_sha: commit2, content_sha256: sha2 }] : []),
+            ],
+            taxonomy: {},
+          };
+        }
+        if (method === "market.preview") {
+          const req = params as { id: string; version: string; commit: string };
+          const pkg = req.version === "1.1.0" ? makePkg("1.1.0", commit2, sha2) : makePkg("1.0.0", commit1, sha1);
+          return {
+            pin: { id: req.id, version: req.version, commit: req.commit },
+            catalog_revision: req.version === "1.1.0" ? 2 : 1,
+            previewId: `prev-${req.version}`,
+            ready: true,
+            packages: [pkg],
+            target: pkg,
+            gateways: [],
+            changes: [],
+            harnesses: [],
+            reviews: [],
+            issues: [],
+          } satisfies MarketPreview<MarketPackage>;
+        }
+        return {};
+      });
+
+      const root = createRoot(container as unknown as Element);
+      await act(async () => {
+        root.render(
+          <UiBridgeProvider bridge={bridge} scrollbars="native">
+            <MarketPanel bookmark="hand" active onInstalled={() => {}} />
+          </UiBridgeProvider>,
+        );
+      });
+      await act(async () => { await new Promise((resolve) => setTimeout(resolve, 30)); });
+
+      // Open Alpha v1.0.0 (following latest).
+      const cardBtn = document.body.findAll((el) => el.tagName === "BUTTON" && el.textContent.includes("Alpha Skill"))[0];
+      assert.ok(cardBtn, "expected Alpha Skill card");
+      await clickButton(cardBtn);
+      await act(async () => { await new Promise((resolve) => setTimeout(resolve, 30)); });
+      assert.match(document.body.textContent, /v1\.0\.0/);
+
+      // Edit local ID so the panel becomes dirty.
+      const idInput = document.body.findAll((el) => el.tagName === "INPUT" && Boolean(el.getAttribute("class")?.includes("sp-input--mono")))[0];
+      assert.ok(idInput, "expected local ID input");
+      const onIdChange = getReactProps(idInput)?.onChange as ((event: { target: { value: string } }) => void) | undefined;
+      await act(async () => {
+        onIdChange?.({ target: { value: "alpha-custom" } });
+        await Promise.resolve();
+      });
+
+      // Click Refresh catalog -> v1.1.0 arrives, but dirty panel MUST stay on v1.0.0!
+      const refreshBtn = document.body.findAll((el) => el.tagName === "BUTTON" && el.textContent.includes("刷新目录"))[0];
+      assert.ok(refreshBtn, "expected Refresh catalog button");
+      await clickButton(refreshBtn);
+      await act(async () => { await new Promise((resolve) => setTimeout(resolve, 220)); });
+      assert.match(document.body.textContent, /v1\.0\.0/);
+      assert.equal(getReactProps(idInput)?.value, "alpha-custom");
+
+      // Clear local ID edit (dirty -> false) -> selection immediately catches up to v1.1.0!
+      await act(async () => {
+        onIdChange?.({ target: { value: "" } });
+        await Promise.resolve();
+      });
+      await act(async () => { await new Promise((resolve) => setTimeout(resolve, 40)); });
+      assert.match(document.body.textContent, /v1\.1\.0/);
+
+      await act(async () => { root.unmount(); });
+    });
+  });
+
+  it("MarketPanel deep-links template and updatable rows to Official Market and degrades cleanly when shell.navigate fails", async () => {
+    await withFakeDom(async ({ document, container }) => {
+      const commit = "3".repeat(40);
+      const sha = "c".repeat(64);
+      const calls: Array<{ method: string; params: Record<string, unknown> | undefined }> = [];
+      let failNavigate = false;
+      const { bridge } = createMockBridge(async (method, params) => {
+        calls.push({ method, params });
+        if (method === "market.list") {
+          const isIdentity = Array.isArray(params?.types) && (params.types as string[]).includes("identity_template");
+          const row = isIdentity
+            ? { id: "identities/dev", name: "Dev Identity", summary: "id", type: "identity_template", version: "1.2.0", commit_sha: commit, content_sha256: sha, source: "official", categories: [], tags: [], dependency_lock: [] }
+            : { id: "skills/up", name: "Updatable Skill", summary: "sk", type: "skill", version: "2.0.0", commit_sha: commit, content_sha256: sha, source: "official", categories: [], tags: [], dependency_lock: [], local_status: "updatable" };
+          return { catalog_revision: 1, items: [row], releases: [{ id: row.id, version: row.version, commit_sha: commit, content_sha256: sha }], taxonomy: {} };
+        }
+        if (method === "shell.navigate") {
+          if (failNavigate) throw new Error("Host routing requires a host window.");
+          return true;
+        }
+        return {};
+      });
+
+      const root = createRoot(container as unknown as Element);
+      await act(async () => {
+        root.render(
+          <UiBridgeProvider bridge={bridge} scrollbars="native">
+            <PaperToastProvider>
+              <MarketPanel bookmark="identity" active onInstalled={() => {}} />
+            </PaperToastProvider>
+          </UiBridgeProvider>,
+        );
+      });
+      await act(async () => { await new Promise((resolve) => setTimeout(resolve, 30)); });
+
+      const idCard = document.body.findAll((el) => el.tagName === "BUTTON" && el.textContent.includes("Dev Identity"))[0];
+      assert.ok(idCard, "expected Dev Identity card");
+      await clickButton(idCard);
+      await clickButton(idCard);
+      const navs = calls.filter((c) => c.method === "shell.navigate").map((c) => c.params ?? {});
+      assert.equal(navs.length, 2);
+      assert.equal(navs[0].pageId, "market");
+      assert.equal(navs[0].tab, "market");
+      assert.equal(navs[0].itemId, "identities/dev");
+      assert.equal(navs[0].intentVersion, "1.2.0");
+      assert.equal(navs[0].intentCommit, commit);
+      assert.equal(navs[0].returnPageId, "plugin-hikoo-path-of-ai");
+      assert.notEqual(navs[0].intentId, navs[1].intentId);
+      assert.equal(calls.some((c) => c.method === "market.preview"), false);
+
+      failNavigate = true;
+      await act(async () => {
+        root.render(
+          <UiBridgeProvider bridge={bridge} scrollbars="native">
+            <PaperToastProvider>
+              <MarketPanel bookmark="hand" active onInstalled={() => {}} />
+            </PaperToastProvider>
+          </UiBridgeProvider>,
+        );
+      });
+      await act(async () => { await new Promise((resolve) => setTimeout(resolve, 30)); });
+
+      const skillCard = document.body.findAll((el) => el.tagName === "BUTTON" && el.textContent.includes("Updatable Skill"))[0];
+      assert.ok(skillCard, "expected Updatable Skill card");
+      await clickButton(skillCard);
+      await act(async () => { await new Promise((resolve) => setTimeout(resolve, 20)); });
+      const lastNav = calls.filter((c) => c.method === "shell.navigate").at(-1)?.params ?? {};
+      assert.equal(lastNav.itemId, "skills/up");
+      assert.equal(lastNav.returnPageId, "plugin-hikoo-hand-of-ai");
+      assert.match(document.body.textContent, /请在桌面主壳中打开官方市场以安装或升级该条目/);
+      assert.equal(calls.some((c) => c.method === "market.preview"), false);
+
+      await act(async () => { root.unmount(); });
+    });
+  });
+
+  it("enables unified launch for pure desktop & dual-capability engines and enforces route/combo boundaries in DOM", async () => {
+    await withFakeDom(async ({ container, document }) => {
+      const invoked: Array<{ method: string; params: Record<string, unknown> | undefined }> = [];
+      const launched: IdentityQuickLaunchResult[] = [];
+      const baseCaps = {
+        detect: true,
+        launch: true,
+        resume: true,
+        interrupt: true,
+        history: true,
+        mcp: true,
+        skills: true,
+        modelOverride: true,
+        isolatedProfile: true,
+      };
+      const cursorHarness: HarnessEntry = {
+        id: "cursor",
+        name: "Cursor",
+        targetId: "cursor-desktop",
+        entryPath: "/Applications/Cursor.app",
+        available: true,
+        granted: true,
+        approvalState: "granted",
+        resolvedEntry: "/Applications/Cursor.app",
+        usedBy: [],
+      };
+      const codexHarness: HarnessEntry = {
+        id: "codex",
+        name: "Codex",
+        targetId: "codex-cli",
+        entryPath: "/usr/local/bin/codex",
+        available: true,
+        granted: true,
+        approvalState: "granted",
+        resolvedEntry: "/usr/local/bin/codex",
+        usedBy: [],
+      };
+      const adapters: HarnessAdapterSummary[] = [
+        {
+          targetId: "cursor-desktop",
+          displayName: "Cursor",
+          kind: "desktop",
+          capabilities: { ...baseCaps, openTui: false, openDesktop: true, openDesktopDirectory: true },
+        },
+        {
+          targetId: "antigravity-desktop",
+          displayName: "Antigravity",
+          kind: "desktop",
+          capabilities: { ...baseCaps, openTui: false, openDesktop: true, openDesktopDirectory: false },
+        },
+        {
+          targetId: "codex-cli",
+          displayName: "Codex",
+          kind: "cli",
+          capabilities: { ...baseCaps, openTui: true, tuiResume: true, openDesktop: true, openDesktopDirectory: true },
+        },
+      ];
+      const capabilitiesByTarget: Record<string, AdapterCapabilitySummary> = Object.fromEntries(
+        adapters.map((a) => [
+          a.targetId,
+          {
+            modelOverride: a.capabilities?.modelOverride ?? true,
+            openTui: a.capabilities?.openTui,
+            tuiResume: a.capabilities?.tuiResume,
+            openDesktop: a.capabilities?.openDesktop,
+            openDesktopDirectory: a.capabilities?.openDesktopDirectory,
+            supportedModelProtocols: ["openai-responses" as const],
+          },
+        ]),
+      );
+
+      let desktopOpenResult: { opened: boolean; directoryApplied?: boolean } | null = null;
+      const { bridge } = createMockBridge(async (method, params) => {
+        invoked.push({ method, params });
+        if (method === "core.identities.catalog") {
+          return {
+            identities: [
+              {
+                ref: { harness: "cursor" },
+                id: "cursor",
+                name: "Cursor",
+                default: true,
+                harnessId: "cursor",
+                targetId: "cursor-desktop",
+                userTags: [],
+                fromMarket: false,
+                marketCategories: [],
+                issues: [],
+                document: { specVersion: "1", harness: "cursor" },
+              },
+              {
+                ref: { harness: "antigravity" },
+                id: "antigravity",
+                name: "Antigravity",
+                default: true,
+                harnessId: "antigravity",
+                targetId: "antigravity-desktop",
+                userTags: [],
+                fromMarket: false,
+                marketCategories: [],
+                issues: [],
+                document: { specVersion: "1", harness: "antigravity" },
+              },
+              {
+                ref: { identity: "codex-gw" },
+                id: "codex-gw",
+                name: "Codex Gateway",
+                default: false,
+                harnessId: "codex",
+                targetId: "codex-cli",
+                gateway: "gw-1",
+                userTags: [],
+                fromMarket: false,
+                marketCategories: [],
+                issues: [],
+                document: { specVersion: "1", harness: "codex", gateway: "gw-1" },
+              },
+            ],
+            adapterCapabilities: capabilitiesByTarget,
+            issues: [],
+            tools: [],
+            gateways: [],
+          };
+        }
+        if (method === "harnesses.list") {
+          return { harnesses: [cursorHarness, codexHarness], adapters };
+        }
+        if (method === "locations.terminalApps") {
+          return { apps: [{ id: "terminal", name: "Terminal", launchable: true }], defaultApp: "terminal" };
+        }
+        if (method === "locations.openDesktop") {
+          return desktopOpenResult ?? { opened: true, directoryApplied: params?.cwd ? true : undefined };
+        }
+        return {};
+      });
+
+      const root = createRoot(container as unknown as Element);
+
+      // 1. HarnessBaseDetail for pure desktop Cursor -> top-bar Launch button MUST be enabled!
+      await act(async () => {
+        root.render(
+          <UiBridgeProvider bridge={bridge} scrollbars="native">
+            <HarnessBaseDetail
+              harness={cursorHarness}
+              adapters={adapters}
+              derivedChildren={[]}
+              issues={[]}
+              notice={null}
+              busyKey={null}
+              nativeAssets={null}
+              nativeLoading={false}
+              nativeBusy={false}
+              isMobile={false}
+              onBack={() => {}}
+              onApprove={() => {}}
+              onSaved={async () => {}}
+              onRequestRemove={() => {}}
+              onToggleNativeOptions={() => {}}
+              onSyncNative={() => {}}
+              onRefreshQuota={() => {}}
+              onAccountsChanged={() => {}}
+              onDirtyChange={() => {}}
+              onSelectDerived={() => {}}
+              onCreateDerived={() => {}}
+              onLaunch={() => {}}
+              onOpenDesktop={() => {}}
+              onOpenShellDebug={() => {}}
+            />
+          </UiBridgeProvider>,
+        );
+      });
+      const baseLaunchBtn = document.body.findAll(
+        (el) => el.tagName === "BUTTON" && el.getAttribute("data-action") === "launch-base-identity",
+      )[0];
+      assert.ok(baseLaunchBtn, "expected base launch button");
+      assert.equal(baseLaunchBtn.getAttribute("disabled"), null, "pure desktop base harness launch must be enabled");
+
+      // 2. IdentityDerivedDetail for dual-capability Codex + gateway -> top-bar Launch ENABLED, desktop shortcut DISABLED with boundary!
+      const codexGwItem = normalizeWorkbenchItem({
+        ref: { identity: "codex-gw" },
+        id: "codex-gw",
+        name: "Codex Gateway",
+        default: false,
+        harnessId: "codex",
+        targetId: "codex-cli",
+        gateway: "gw-1",
+        userTags: [],
+        fromMarket: false,
+        marketCategories: [],
+        issues: [],
+        document: { specVersion: "1", harness: "codex", name: "Codex Gateway", gateway: "gw-1" },
+      });
+      await act(async () => {
+        root.render(
+          <UiBridgeProvider bridge={bridge} scrollbars="native">
+            <IdentityDerivedDetail
+              creating={false}
+              selected={codexGwItem}
+              draft={createDraftFromIdentity("codex", codexGwItem)}
+              basicDirty={false}
+              toolsPromptDirty={false}
+              draftChangeToken={1}
+              savingSection={null}
+              busyKey={null}
+              checkingAccountId={null}
+              notice={null}
+              harnesses={[cursorHarness, codexHarness]}
+              adaptersByTarget={new Map(adapters.map((a) => [a.targetId, a]))}
+              adapterCapabilities={capabilitiesByTarget}
+              tools={[]}
+              gateways={[{ id: "gw-1", name: "GW", protocol: "openai-responses", protocols: ["openai-responses"] }]}
+              gatewaysById={new Map([["gw-1", { id: "gw-1", name: "GW", protocol: "openai-responses", protocols: ["openai-responses"] }]])}
+              accounts={[]}
+              accountsById={new Map()}
+              harnessQuotasById={new Map()}
+              allTags={[]}
+              isMobile={false}
+              onBack={() => {}}
+              onCancelCreate={() => {}}
+              onDraftChange={() => {}}
+              onResetSection={() => {}}
+              onSaveSection={() => {}}
+              onCreateSave={() => {}}
+              onSaveUserTags={async () => {}}
+              onJumpBase={() => {}}
+              onRefreshAccountStatus={() => {}}
+              onReloadAccounts={() => {}}
+              onCopy={() => {}}
+              onRemove={() => {}}
+              onLaunch={() => {}}
+              onOpenDesktop={() => {}}
+              onOpenBrowser={() => {}}
+              onOpenShellDebug={() => {}}
+            />
+          </UiBridgeProvider>,
+        );
+      });
+      const derivedLaunchBtn = document.body.findAll(
+        (el) => el.tagName === "BUTTON" && el.getAttribute("data-action") === "launch-derived-identity",
+      )[0];
+      assert.ok(derivedLaunchBtn, "expected derived launch button");
+      assert.equal(derivedLaunchBtn.getAttribute("disabled"), null, "dual-capability gateway identity must keep CLI launch enabled");
+      const supplyBeforeModel = document.body.findAll(
+        (el) =>
+          el.classList.contains("sp-idw-supply-box") ||
+          (el.tagName === "INPUT" && (el.getAttribute("id") ?? "").endsWith("-model")),
+      );
+      assert.equal(supplyBeforeModel.length, 2, "expected both supply box and model input");
+      assert.ok(
+        supplyBeforeModel[0]?.classList.contains("sp-idw-supply-box"),
+        "supply mode box must render before model override field",
+      );
+
+      // 3. IdentityQuickLaunchDialog for pure desktop Cursor with directory -> auto-selects native-desktop & invokes locations.openDesktop with cwd
+      await act(async () => {
+        root.render(
+          <UiBridgeProvider bridge={bridge} scrollbars="native">
+            <IdentityQuickLaunchDialog
+              mode="identity"
+              open
+              identity={{ harness: "cursor" }}
+              defaultCwd="/work/demo"
+              onClose={() => {}}
+              onLaunched={(res) => { launched.push(res); }}
+            />
+          </UiBridgeProvider>,
+        );
+      });
+      await act(async () => { await new Promise((resolve) => setTimeout(resolve, 30)); });
+      const bodyEl = document.body.findAll((el) => el.getAttribute("data-quick-launch-mode") === "identity")[0];
+      assert.equal(bodyEl?.getAttribute("data-launch-target"), "native-desktop");
+      assert.equal(
+        document.body.findAll((el) => el.getAttribute("aria-label") === "启动方式").length,
+        0,
+        "pure-desktop single-option launch target select must stay hidden (Bear-B2)",
+      );
+      const submitBtn = document.body.findAll(
+        (el) => el.tagName === "BUTTON" && el.getAttribute("data-action") === "quick-launch-submit",
+      )[0];
+      assert.ok(submitBtn && submitBtn.getAttribute("disabled") === null, "pure desktop quick-launch submit should be enabled");
+      await clickButton(submitBtn);
+      await act(async () => { await new Promise((resolve) => setTimeout(resolve, 20)); });
+      const desktopCall = invoked.find((c) => c.method === "locations.openDesktop");
+      assert.deepEqual(desktopCall?.params, { harness: "cursor", cwd: "/work/demo" });
+      assert.equal(launched[0]?.mode, "desktop");
+      assert.equal(launched[0]?.directoryApplied, true);
+
+      // 4. IdentityQuickLaunchDialog for Antigravity (openDesktopDirectory: false) -> hides cwd, shows no-dir notice, omits cwd on launch
+      invoked.length = 0;
+      await act(async () => {
+        root.render(
+          <UiBridgeProvider bridge={bridge} scrollbars="native">
+            <IdentityQuickLaunchDialog
+              mode="identity"
+              open={false}
+              identity={{ harness: "antigravity" }}
+              onClose={() => {}}
+            />
+          </UiBridgeProvider>,
+        );
+      });
+      await act(async () => {
+        root.render(
+          <UiBridgeProvider bridge={bridge} scrollbars="native">
+            <IdentityQuickLaunchDialog
+              mode="identity"
+              open
+              identity={{ harness: "antigravity" }}
+              defaultCwd="/work/ignored"
+              onClose={() => {}}
+            />
+          </UiBridgeProvider>,
+        );
+      });
+      await act(async () => { await new Promise((resolve) => setTimeout(resolve, 30)); });
+      assert.match(document.body.textContent, /不支持直接按目录打开/);
+      assert.equal(
+        document.body.findAll((el) => el.getAttribute("aria-label") === "启动方式").length,
+        0,
+        "pure-desktop no-dir dialog must hide single-option target select",
+      );
+      const agSubmit = document.body.findAll(
+        (el) => el.tagName === "BUTTON" && el.getAttribute("data-action") === "quick-launch-submit",
+      )[0];
+      await clickButton(agSubmit);
+      await act(async () => { await new Promise((resolve) => setTimeout(resolve, 20)); });
+      assert.deepEqual(invoked.find((c) => c.method === "locations.openDesktop")?.params, { harness: "antigravity" });
+
+      // 5. Bull-10 UI guard: opened: false surfaces error and keeps dialog open
+      desktopOpenResult = { opened: false, directoryApplied: false };
+      let closedOnFailure = false;
+      let launchedOnFailure = false;
+      await act(async () => {
+        root.render(
+          <UiBridgeProvider bridge={bridge} scrollbars="native">
+            <IdentityQuickLaunchDialog
+              mode="identity"
+              open={false}
+              identity={{ harness: "cursor" }}
+              onClose={() => {}}
+            />
+          </UiBridgeProvider>,
+        );
+      });
+      await act(async () => {
+        root.render(
+          <UiBridgeProvider bridge={bridge} scrollbars="native">
+            <IdentityQuickLaunchDialog
+              mode="identity"
+              open
+              identity={{ harness: "cursor" }}
+              defaultCwd="/work/fail"
+              onClose={() => { closedOnFailure = true; }}
+              onLaunched={() => { launchedOnFailure = true; }}
+            />
+          </UiBridgeProvider>,
+        );
+      });
+      await act(async () => { await new Promise((resolve) => setTimeout(resolve, 30)); });
+      const failSubmit = document.body.findAll(
+        (el) => el.tagName === "BUTTON" && el.getAttribute("data-action") === "quick-launch-submit",
+      )[0];
+      await clickButton(failSubmit);
+      await act(async () => { await new Promise((resolve) => setTimeout(resolve, 20)); });
+      assert.equal(closedOnFailure, false, "dialog must stay open when openDesktop returns opened: false");
+      assert.equal(launchedOnFailure, false, "onLaunched must not fire when openDesktop returns opened: false");
+      assert.match(document.body.textContent, /未能打开原生桌面端/);
+      desktopOpenResult = null;
+
+      // 6. Bear-B1: pure-desktop no-dir Launch tab primary button invokes onOpenDesktop directly with no duplicate desktop button
+      const agHarness: HarnessEntry = {
+        ...cursorHarness,
+        id: "antigravity",
+        name: "Antigravity",
+        targetId: "antigravity-desktop",
+        entryPath: "/Applications/Antigravity.app",
+        resolvedEntry: "/Applications/Antigravity.app",
+      };
+      let agDirectOpenCount = 0;
+      let agDialogLaunchCount = 0;
+      await act(async () => {
+        root.render(
+          <UiBridgeProvider bridge={bridge} scrollbars="native">
+            <HarnessBaseDetail
+              harness={agHarness}
+              adapters={adapters}
+              derivedChildren={[]}
+              issues={[]}
+              notice={null}
+              busyKey={null}
+              nativeAssets={null}
+              nativeLoading={false}
+              nativeBusy={false}
+              isMobile={false}
+              requestedSubTab={{ seq: 1, tab: "launch" }}
+              onBack={() => {}}
+              onApprove={() => {}}
+              onSaved={async () => {}}
+              onRequestRemove={() => {}}
+              onToggleNativeOptions={() => {}}
+              onSyncNative={() => {}}
+              onRefreshQuota={() => {}}
+              onAccountsChanged={() => {}}
+              onDirtyChange={() => {}}
+              onSelectDerived={() => {}}
+              onCreateDerived={() => {}}
+              onLaunch={() => { agDialogLaunchCount += 1; }}
+              onOpenDesktop={() => { agDirectOpenCount += 1; }}
+              onOpenShellDebug={() => {}}
+            />
+          </UiBridgeProvider>,
+        );
+      });
+      const agPrimaryLaunch = document.body.findAll(
+        (el) => el.tagName === "BUTTON" && el.getAttribute("data-action") === "launch-base-cli",
+      )[0];
+      assert.ok(agPrimaryLaunch, "expected launch tab primary button for Antigravity");
+      await clickButton(agPrimaryLaunch);
+      assert.equal(agDirectOpenCount, 1, "pure-desktop no-dir primary button must call onOpenDesktop directly");
+      assert.equal(agDialogLaunchCount, 0, "pure-desktop no-dir primary button must not open empty modal");
+      assert.equal(
+        document.body.findAll((el) => el.tagName === "BUTTON" && el.textContent.trim() === "打开原生桌面端").length,
+        0,
+        "must not render duplicate secondary Open Desktop App button when primary already invokes desktop directly",
+      );
+
+      await act(async () => { root.unmount(); });
+    });
+  });
+
+  it("honestly degrades DefaultTerminalSettingRow, IdentityQuickLaunchDialog, and CliWorkbench on Windows", async () => {
+    await withFakeDom(async ({ document, container }) => {
+      const invoked: Array<{ method: string; params?: Record<string, unknown> }> = [];
+      let savedPrefs: UiPreferences = { ...DEFAULT_PREFS, defaultTerminalApp: "cli-workbench" };
+      const winApps = [
+        { id: "windows-terminal" as const, name: "Windows Terminal", launchable: true },
+        { id: "powershell" as const, name: "PowerShell", launchable: true },
+      ];
+      const baseBridge = createMockBridge(async (method, params) => {
+        invoked.push({ method, params });
+        if (method === "locations.terminalApps") {
+          return { apps: winApps, defaultApp: "windows-terminal", embeddedSupported: false };
+        }
+        if (method === "terminal.list") return { sessions: [] };
+        if (method === "core.identities.catalog") {
+          return {
+            identities: [
+              {
+                ref: { harness: "claude" },
+                id: "claude",
+                name: "Claude Code",
+                default: true,
+                targetId: "claude-code-cli",
+                harnessId: "claude",
+                issues: [],
+                document: { specVersion: "1", harness: "claude" },
+              },
+            ],
+            adapterCapabilities: {
+              "claude-code-cli": { openTui: true, tuiResume: true, openDesktop: false },
+            },
+            issues: [],
+            tools: [],
+            gateways: [],
+          };
+        }
+        if (method === "harnesses.list") {
+          return {
+            harnesses: [{ id: "claude", name: "Claude Code", targetId: "claude-code-cli", entryPath: "C:\\Tools\\claude.exe" }],
+            adapters: [{ targetId: "claude-code-cli", capabilities: { openTui: true, tuiResume: true, openDesktop: false } }],
+          };
+        }
+        if (method === "sessions.openTuiExternal") {
+          return { opened: true, terminalApp: "windows-terminal", recordId: "rec-win-1", nativeSessionId: null };
+        }
+        if (method === "sessions.openTui") {
+          throw new Error("sessions.openTui must never be invoked on Windows");
+        }
+        return {};
+      }).bridge;
+      const winBridge: UiBridge = {
+        ...baseBridge,
+        platform: "win32",
+        homeDir: "C:\\Users\\demo",
+        getPreferences: async () => savedPrefs,
+        setPreferences: async (patch) => {
+          savedPrefs = { ...savedPrefs, ...patch };
+          return savedPrefs;
+        },
+      };
+
+      const flushMicrotasks = async (rounds = 8) => {
+        for (let i = 0; i < rounds; i += 1) await Promise.resolve();
+      };
+      const root = createRoot(container as unknown as Element);
+
+      // 1. DefaultTerminalSettingRow disables cli-workbench, defaults check to auto on Windows, and allows Windows Terminal
+      await act(async () => {
+        root.render(
+          <UiBridgeProvider bridge={winBridge} scrollbars="native">
+            <DefaultTerminalSettingRow />
+          </UiBridgeProvider>,
+        );
+      });
+      await act(async () => { await flushMicrotasks(); });
+      const radios = document.body.findAll((el) => {
+        if (el.tagName !== "INPUT") return false;
+        const props = getReactProps(el);
+        return props?.name === "sp-setting-defaultTerminalApp" || el.getAttribute("name") === "sp-setting-defaultTerminalApp";
+      });
+      const radioVal = (el: FakeElement) => String(getReactProps(el)?.value ?? (el.value || el.getAttribute("value") || ""));
+      const wbRadio = radios.find((el) => radioVal(el) === "cli-workbench");
+      const autoRadio = radios.find((el) => radioVal(el) === "auto");
+      const wtRadio = radios.find((el) => radioVal(el) === "windows-terminal");
+      const psRadio = radios.find((el) => radioVal(el) === "powershell");
+      assert.equal(wbRadio?.disabled, true, "cli-workbench radio must be disabled on Windows");
+      assert.equal(getReactProps(autoRadio!)?.checked, true, "auto radio should be checked by default on Windows");
+      assert.equal(wtRadio?.disabled, false, "windows-terminal radio must be enabled on Windows");
+      assert.equal(psRadio?.disabled, false, "powershell radio must be enabled on Windows");
+      assert.match(document.body.textContent, /Windows 暂不支持/);
+
+      // 2. IdentityQuickLaunchDialog auto-routes to sessions.openTuiExternal on Windows
+      let launchedResult: IdentityQuickLaunchResult | null = null;
+      await act(async () => {
+        root.render(
+          <UiBridgeProvider bridge={winBridge} scrollbars="native">
+            <IdentityQuickLaunchDialog
+              mode="identity"
+              identity={{ harness: "claude" }}
+              defaultCwd="C:\\Users\\demo\\repo"
+              open
+              onClose={() => {}}
+              onLaunched={(res) => { launchedResult = res; }}
+            />
+          </UiBridgeProvider>,
+        );
+      });
+      await act(async () => { await flushMicrotasks(); });
+      assert.match(document.body.textContent, /Windows 暂不支持内置终端/);
+      const submitBtn = document.body.findAll(
+        (el) => el.tagName === "BUTTON" && el.getAttribute("data-action") === "quick-launch-submit",
+      )[0];
+      assert.ok(submitBtn && !submitBtn.disabled, "quick launch submit should be enabled with external terminal");
+      await clickButton(submitBtn);
+      await act(async () => { await flushMicrotasks(); });
+      assert.equal(invoked.some((c) => c.method === "sessions.openTui"), false);
+      const extCall = invoked.find((c) => c.method === "sessions.openTuiExternal");
+      assert.ok(extCall, "expected sessions.openTuiExternal call");
+      assert.equal(extCall.params?.terminalApp, "auto");
+      assert.equal((launchedResult as IdentityQuickLaunchResult | null)?.mode, "external");
+
+      // 3. CliWorkbench renders Windows external-terminal notice and launches card via sessions.openTuiExternal
+      const here = dirname(fileURLToPath(import.meta.url));
+      const tmpCliBundle = join(tmpdir(), `.tmp-cli-workbench-win-${process.pid}-${randomUUID()}.mjs`);
+      let CliWorkbench!: ComponentType<{
+        surface: "host" | "standalone";
+        active: boolean;
+        prefillCwd?: { seq: number; cwd: string } | null;
+      }>;
+      try {
+        await build({
+          entryPoints: [join(here, "../terminal/CliWorkbench.js")],
+          bundle: true,
+          format: "esm",
+          platform: "node",
+          target: "es2022",
+          outfile: tmpCliBundle,
+          plugins: [
+            {
+              name: "stub-xterm-and-share-react",
+              setup(b) {
+                b.onResolve({ filter: /^@xterm\// }, () => ({ path: "xterm", namespace: "stub" }));
+                b.onResolve({ filter: /^(react($|\/)|react-dom($|\/)|@hikoo-core\/ai-law-contracts$)/ }, (args) => ({
+                  path: import.meta.resolve(args.path),
+                  external: true,
+                }));
+                b.onResolve({ filter: /^\.\.\/(i18n|react\/)/ }, (args) => ({
+                  path: pathToFileURL(join(dirname(args.importer), args.path)).href,
+                  external: true,
+                }));
+                b.onLoad({ filter: /.*/, namespace: "stub" }, () => ({
+                  contents: "export class Terminal{}; export class FitAddon{}; export class WebLinksAddon{};",
+                  loader: "js",
+                }));
+              },
+            },
+          ],
+        });
+        ({ CliWorkbench } = (await import(pathToFileURL(tmpCliBundle).href)) as { CliWorkbench: typeof CliWorkbench });
+      } finally {
+        await rm(tmpCliBundle, { force: true });
+      }
+      invoked.length = 0;
+      await act(async () => {
+        root.render(
+          <UiBridgeProvider bridge={winBridge} scrollbars="native">
+            <CliWorkbench surface="host" active prefillCwd={{ seq: 1, cwd: "C:\\Users\\demo\\repo" }} />
+          </UiBridgeProvider>,
+        );
+      });
+      await act(async () => { await flushMicrotasks(); });
+      assert.match(document.body.textContent, /Windows 外部终端模式/);
+      assert.match(document.body.textContent, /Windows Terminal/);
+      const cardBtn = document.body.findAll(
+        (el) => el.tagName === "BUTTON" && el.className.includes("sp-cli-recent-card"),
+      )[0];
+      assert.ok(cardBtn && !cardBtn.disabled, "expected launchable identity card");
+      await clickButton(cardBtn);
+      await act(async () => { await flushMicrotasks(); });
+      assert.equal(invoked.some((c) => c.method === "sessions.openTui"), false);
+      const wbExtCall = invoked.find((c) => c.method === "sessions.openTuiExternal");
+      assert.ok(wbExtCall, "clicking identity card on Windows must invoke sessions.openTuiExternal");
+      assert.equal(wbExtCall.params?.terminalApp, "windows-terminal");
+      assert.match(document.body.textContent, /已在外部终端（Windows Terminal）打开/);
+
+      await act(async () => { root.unmount(); });
+    });
+  });
+
+  it("renders avatar images in MarketInstallPanel header, ChangeRow, and OverwriteCard with click-to-enlarge instead of raw base64", async () => {
+    await withFakeDom(async ({ document, container }) => {
+      const sampleAvatar = `data:image/jpeg;base64,${Buffer.alloc(2048, 0xcd).toString("base64")}`;
+      const pin: MarketPin = { id: "identity-templates/dragon-sol", version: "1.0.0", commit: "c".repeat(40) };
+      const pkg: MarketPackage = {
+        ...pin,
+        name: "大龙女",
+        type: "identity_template",
+        content_sha256: "d".repeat(64),
+        dependency_lock: [],
+        targets: [{ kind: "identity", id: "dragon-sol" }],
+        identitySource: {
+          description: "纯人物基础身份",
+          avatar: sampleAvatar,
+        },
+      };
+      const preview: MarketPreview<MarketPackage> = {
+        pin,
+        catalog_revision: 1,
+        previewId: "prev-avatar-1",
+        ready: true,
+        packages: [pkg],
+        target: pkg,
+        gateways: [],
+        changes: [
+          {
+            packageId: pkg.id,
+            target: { kind: "identity", id: "dragon-sol" },
+            action: "create",
+            confirmed: true,
+            fields: [
+              { path: "name", after: "大龙女" },
+              { path: "avatar", after: sampleAvatar },
+            ],
+          },
+          {
+            packageId: pkg.id,
+            target: { kind: "identity", id: "dragon-sol-copy" },
+            action: "replace",
+            confirmed: false,
+            confirmationId: "confirm-avatar-replace",
+            fields: [
+              { path: "avatar", before: "avatar://local.webp", after: sampleAvatar },
+            ],
+          },
+        ],
+        harnesses: [],
+        reviews: [],
+        issues: [],
+      };
+      const installer: MarketInstaller<MarketPackage> = {
+        preview: async () => preview,
+        install: async () => ({ ok: true, target: pkg, packages: [pkg] }),
+      };
+      const { bridge } = createMockBridge(async () => ({}));
+
+      const root = createRoot(container as unknown as Element);
+      await act(async () => {
+        root.render(
+          <UiBridgeProvider bridge={bridge} scrollbars="native">
+            <MarketInstallPanel
+              pin={pin}
+              versions={[{ id: pin.id, version: pin.version, commit_sha: pin.commit, content_sha256: pkg.content_sha256 }]}
+              installer={installer}
+              onSelect={() => {}}
+              active
+              onCancel={() => {}}
+              onInstalled={() => {}}
+              onBusy={() => {}}
+            />
+          </UiBridgeProvider>,
+        );
+      });
+      await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      });
+
+      const imgs = document.body.findAll((el) => el.tagName === "IMG");
+      const dataImgs = imgs.filter((el) => el.getAttribute("src") === sampleAvatar);
+      const localImgs = imgs.filter((el) => el.getAttribute("src") === "vortex://avatars/local.webp");
+      // Header + ChangeRow + OverwriteCard after = 3 data URI images, plus 1 local avatar in OverwriteCard before
+      assert.equal(dataImgs.length, 3, "expected header, ChangeRow, and OverwriteCard to render avatar <img>");
+      assert.equal(localImgs.length, 1, "expected local avatar:// before value to render <img>");
+
+      const pres = document.body.findAll((el) => el.tagName === "PRE");
+      assert.equal(
+        pres.some((el) => el.textContent.includes("data:image/jpeg;base64,")),
+        false,
+        "must never dump raw base64 avatar text into <pre>",
+      );
+
+      const trigger = document.body.findAll((el) => el.tagName === "BUTTON" && el.getAttribute("aria-label") === "点击放大查看")[0];
+      assert.ok(trigger, "expected click-to-enlarge avatar button");
+      assert.equal(trigger.getAttribute("aria-expanded"), "false");
+      await clickButton(trigger);
+      assert.equal(trigger.getAttribute("aria-expanded"), "true");
+
+      await act(async () => { root.unmount(); });
+    });
+  });
+
+  it("R2 CliWorkbench removes desktop-only grey cards and shows restrained guidance for mixed & desktop-only catalogs", async () => {
+      const here = dirname(fileURLToPath(import.meta.url));
+      const tmpCliBundle = join(tmpdir(), `.tmp-cli-workbench-r2-${process.pid}-${randomUUID()}.mjs`);
+      let CliWorkbench!: ComponentType<{
+        surface: "host" | "standalone";
+        active: boolean;
+        onOpenIdentities?: () => void;
+      }>;
+      try {
+        await build({
+          entryPoints: [join(here, "../terminal/CliWorkbench.js")],
+          bundle: true,
+          format: "esm",
+          platform: "node",
+          target: "es2022",
+          outfile: tmpCliBundle,
+          plugins: [
+            {
+              name: "stub-xterm-r2",
+              setup(b) {
+                b.onResolve({ filter: /^@xterm\// }, () => ({ path: "xterm", namespace: "stub" }));
+                b.onResolve({ filter: /^(react($|\/)|react-dom($|\/)|@hikoo-core\/ai-law-contracts$)/ }, (args) => ({
+                  path: import.meta.resolve(args.path),
+                  external: true,
+                }));
+                b.onResolve({ filter: /^\.\.\/(i18n|react\/)/ }, (args) => ({
+                  path: pathToFileURL(join(dirname(args.importer), args.path)).href,
+                  external: true,
+                }));
+                b.onLoad({ filter: /.*/, namespace: "stub" }, () => ({
+                  contents: "export class Terminal{}; export class FitAddon{}; export class WebLinksAddon{};",
+                  loader: "js",
+                }));
+              },
+            },
+          ],
+        });
+        ({ CliWorkbench } = (await import(pathToFileURL(tmpCliBundle).href)) as { CliWorkbench: typeof CliWorkbench });
+
+        await withFakeDom(async ({ document, container }) => {
+          const flushMicrotasks = async (rounds = 8) => {
+            for (let i = 0; i < rounds; i += 1) await Promise.resolve();
+          };
+          let catalogItems: Array<Record<string, unknown>> = [
+            {
+              ref: { harness: "codex-main" },
+              id: "codex-main",
+              default: true,
+              name: "Codex 本机",
+              harnessId: "codex-main",
+              targetId: "codex-cli",
+              issues: [],
+            },
+            {
+              ref: { harness: "ag-desktop" },
+              id: "ag-desktop",
+              default: true,
+              name: "Antigravity 桌面",
+              harnessId: "ag-desktop",
+              targetId: "antigravity-desktop",
+              issues: [],
+            },
+          ];
+          const caps: Record<string, AdapterCapabilitySummary> = {
+            "codex-cli": { supportedModelProtocols: ["openai-responses"], modelOverride: true, openTui: true },
+            "antigravity-desktop": { supportedModelProtocols: [], modelOverride: false, openTui: false, openDesktop: true },
+          };
+          const bridge = createMockBridge(async (method) => {
+            if (method === "terminal.list") return { sessions: [] };
+            if (method === "core.identities.catalog") return { identities: catalogItems, adapterCapabilities: caps };
+            if (method === "locations.terminalApps") return { apps: [], defaultApp: null, embeddedSupported: true };
+            return {};
+          }).bridge;
+
+          let openedPath = 0;
+          const root = createRoot(container as unknown as Element);
+
+          // 1. Mixed catalog -> only CLI card rendered, zero desktop-only grey cards, restrained guide bar shown
+          await act(async () => {
+            root.render(
+              <UiBridgeProvider bridge={bridge} scrollbars="native">
+                <CliWorkbench surface="host" active onOpenIdentities={() => { openedPath += 1; }} />
+              </UiBridgeProvider>,
+            );
+          });
+          await act(async () => { await flushMicrotasks(); });
+
+          const mixedCards = document.body.findAll(
+            (el) => el.tagName === "BUTTON" && el.className.includes("sp-cli-recent-card"),
+          );
+          assert.equal(mixedCards.length, 1, "only CLI-capable card should be rendered");
+          assert.match(mixedCards[0].textContent, /Codex 本机/);
+          assert.equal(document.body.findAll((el) => el.getAttribute("data-desktop-only") === "true").length, 0);
+          const guideBar = document.body.findAll((el) => el.getAttribute("data-cli-desktop-guide") === "bar")[0];
+          assert.ok(guideBar, "expected restrained desktop-only guidance bar");
+          assert.equal(
+            document.body.findAll((el) => el.getAttribute("data-action") === "cli-desktop-guide-launch").length,
+            0,
+            "mixed state desktop guide bar must not duplicate the + Launch button",
+          );
+          const pathBtn = document.body.findAll((el) => el.getAttribute("data-action") === "cli-desktop-guide-path")[0];
+          assert.ok(pathBtn, "expected Path of AI quick jump button");
+          await clickButton(pathBtn);
+          assert.equal(openedPath, 1);
+
+          // 2. Desktop-only catalog -> zero quick cards, clear empty guidance card (keeps primary + Launch CTA)
+          catalogItems = [catalogItems[1]];
+          await act(async () => {
+            root.render(
+              <UiBridgeProvider bridge={bridge} scrollbars="native">
+                <CliWorkbench key="desktop-only" surface="host" active onOpenIdentities={() => { openedPath += 1; }} />
+              </UiBridgeProvider>,
+            );
+          });
+          await act(async () => { await flushMicrotasks(); });
+
+          assert.equal(
+            document.body.findAll((el) => el.tagName === "BUTTON" && el.className.includes("sp-cli-recent-card")).length,
+            0,
+          );
+          const emptyGuide = document.body.findAll((el) => el.getAttribute("data-cli-desktop-guide") === "empty")[0];
+          assert.ok(emptyGuide, "expected empty desktop-only guidance card");
+          assert.equal(
+            document.body.findAll((el) => el.getAttribute("data-action") === "cli-desktop-guide-launch").length,
+            1,
+            "0-CLI empty guidance card must retain primary + Launch CTA",
+          );
+
+          await act(async () => { root.unmount(); });
+        });
+      } finally {
+        await rm(tmpCliBundle, { force: true });
+      }
+    });
+
+    it("R3A/R3B/R3C renders persistent 4 core specs, single-layer remaining quota with reset 5h, and removes conflicting supply pills", async () => {
+      await withFakeDom(async ({ document, container }) => {
+        const flushMicrotasks = async (rounds = 8) => {
+          for (let i = 0; i < rounds; i += 1) await Promise.resolve();
+        };
+        const pastIso = new Date(Date.now() - 60_000).toISOString();
+        const futureIso = new Date(Date.now() + 2 * 3_600_000).toISOString();
+        const harness: HarnessEntry = {
+          id: "codex-main",
+          name: "Codex 本机",
+          targetId: "codex-cli",
+          entryPath: "/usr/local/bin/codex",
+          available: true,
+          granted: true,
+          resolvedEntry: "/usr/local/bin/codex",
+          usedBy: [],
+          quota: {
+            scope: "harness",
+            scopeId: "codex-main",
+            state: "exhausted",
+            source: "adapter-query",
+            checkedAt: pastIso,
+            windows: [
+              { key: "5h", windowMinutes: 300, usedPercent: 100, resetsAt: pastIso },
+              { key: "7d", windowMinutes: 10080, usedPercent: 20, resetsAt: futureIso },
+            ],
+          },
+        };
+        const adapter: HarnessAdapterSummary = {
+          targetId: "codex-cli",
+          displayName: "Codex",
+          kind: "cli",
+          supportsOfflineQuota: true,
+          capabilities: {
+            detect: true,
+            launch: true,
+            resume: true,
+            interrupt: true,
+            history: true,
+            mcp: true,
+            skills: true,
+            modelOverride: true,
+            isolatedProfile: true,
+            openTui: true,
+            identityLogin: true,
+            reasoningEfforts: ["low", "medium", "high"],
+            supportedModelProtocols: ["openai-responses"],
+          },
+        };
+        const item = normalizeWorkbenchItem({
+          ref: { identity: "architect" },
+          id: "architect",
+          default: false,
+          name: "架构猫猫",
+          harnessId: "codex-main",
+          targetId: "codex-cli",
+          model: "gpt-5.2-codex",
+          reasoningEffort: "high",
+          userTags: [],
+          fromMarket: false,
+          marketCategories: [],
+          issues: [],
+          document: {
+            specVersion: "1",
+            harness: "codex-main",
+            name: "架构猫猫",
+            model: "gpt-5.2-codex",
+            reasoningEffort: "high",
+          },
+        });
+        const draft = createDraftFromIdentity("codex-main", item);
+        const bridge = createMockBridge(async (method) => {
+          if (method === "harnesses.listModels") return { models: [], source: "static" };
+          if (method === "harnessAccounts.list") return { accounts: [] };
+          return {};
+        }).bridge;
+
+        const root = createRoot(container as unknown as Element);
+
+        // 1. IdentityDerivedDetail: 4 core specs + single-layer remaining quota + zero supply QuotaStatusPill
+        await act(async () => {
+          root.render(
+            <UiBridgeProvider bridge={bridge} scrollbars="native">
+              <IdentityDerivedDetail
+                creating={false}
+                selected={item}
+                draft={draft}
+                basicDirty={false}
+                toolsPromptDirty={false}
+                draftChangeToken={0}
+                savingSection={null}
+                busyKey={null}
+                checkingAccountId={null}
+                notice={null}
+                harnesses={[harness]}
+                adaptersByTarget={new Map([[adapter.targetId, adapter]])}
+                tools={[]}
+                gateways={[]}
+                gatewaysById={new Map()}
+                accounts={[]}
+                accountsById={new Map()}
+                harnessQuotasById={new Map([["codex-main", harness.quota!]])}
+                allTags={[]}
+                isMobile={false}
+                onBack={() => {}}
+                onCancelCreate={() => {}}
+                onDraftChange={() => {}}
+                onResetSection={() => {}}
+                onSaveSection={() => {}}
+                onCreateSave={() => {}}
+                onSaveUserTags={async () => {}}
+                onJumpBase={() => {}}
+                onRefreshAccountStatus={() => {}}
+                onRefreshQuotaScope={() => {}}
+                onReloadAccounts={() => {}}
+                onCopy={() => {}}
+                onRemove={() => {}}
+                onLaunch={() => {}}
+                onOpenDesktop={() => {}}
+                onOpenBrowser={() => {}}
+                onOpenShellDebug={() => {}}
+              />
+            </UiBridgeProvider>,
+          );
+        });
+        await act(async () => { await flushMicrotasks(); });
+
+        const derivedSpecKeys = document.body
+          .findAll((el) => Boolean(el.getAttribute("data-spec-key")))
+          .map((el) => el.getAttribute("data-spec-key"));
+        assert.deepEqual(derivedSpecKeys, ["provider", "model", "effort", "context"]);
+        assert.match(document.body.textContent, /272K/);
+        // Single-layer remaining quota: expired 5h preserved as 100% + 已重置, 7d as 80%
+        assert.equal(document.body.findAll((el) => el.className.includes("sp-quota-pill")).length, 0, "supply section must not render conflicting QuotaStatusPill");
+        const quotaOverview = document.body.findAll((el) => el.className.includes("sp-qgrid") && el.className.includes("sp-qgrid--overview"));
+        assert.equal(quotaOverview.length, 1);
+        assert.match(quotaOverview[0].textContent, /100%/);
+        assert.match(quotaOverview[0].textContent, /已重置/);
+        assert.match(quotaOverview[0].textContent, /80%/);
+
+        // Switching to Tools & Prompt sub-tab keeps 4 core specs & single-layer quota visible
+        const toolsTab = document.body.findAll(
+          (el) => el.tagName === "BUTTON" && el.getAttribute("role") === "tab" && /工具组合与提示词/.test(el.textContent),
+        )[0];
+        assert.ok(toolsTab);
+        await clickButton(toolsTab);
+        assert.equal(document.body.findAll((el) => Boolean(el.getAttribute("data-spec-key"))).length, 4);
+        assert.equal(document.body.findAll((el) => el.className.includes("sp-qgrid") && el.className.includes("sp-qgrid--overview")).length, 1);
+
+        // 1b. BULL-P2-2: gateway supply mode with unset gateway must NOT fall back to native harness quota
+        await act(async () => {
+          root.render(
+            <UiBridgeProvider bridge={bridge} scrollbars="native">
+              <IdentityDerivedDetail
+                creating={false}
+                selected={item}
+                draft={{ ...draft, supplyMode: "gateway", gateway: "" }}
+                basicDirty={false}
+                toolsPromptDirty={false}
+                draftChangeToken={0}
+                savingSection={null}
+                busyKey={null}
+                checkingAccountId={null}
+                notice={null}
+                harnesses={[harness]}
+                adaptersByTarget={new Map([[adapter.targetId, adapter]])}
+                tools={[]}
+                gateways={[]}
+                gatewaysById={new Map()}
+                accounts={[]}
+                accountsById={new Map()}
+                harnessQuotasById={new Map([["codex-main", harness.quota!]])}
+                gatewayQuotasById={new Map()}
+                allTags={[]}
+                isMobile={false}
+                onBack={() => {}}
+                onCancelCreate={() => {}}
+                onDraftChange={() => {}}
+                onResetSection={() => {}}
+                onSaveSection={() => {}}
+                onCreateSave={() => {}}
+                onSaveUserTags={async () => {}}
+                onJumpBase={() => {}}
+                onRefreshAccountStatus={() => {}}
+                onRefreshQuotaScope={() => {}}
+                onReloadAccounts={() => {}}
+                onCopy={() => {}}
+                onRemove={() => {}}
+                onLaunch={() => {}}
+                onOpenDesktop={() => {}}
+                onOpenBrowser={() => {}}
+                onOpenShellDebug={() => {}}
+              />
+            </UiBridgeProvider>,
+          );
+        });
+        await act(async () => { await flushMicrotasks(); });
+        assert.equal(
+          document.body.findAll((el) => el.getAttribute("data-quota-scope") === "harness").length,
+          0,
+          "unset gateway supply mode must not fall back to native harness quota",
+        );
+
+        // 2. HarnessBaseDetail: UX-1a merges live harnessQuota even when harness.quota is absent + no duplicate in Accounts tab + no 52px hole
+        const harnessWithoutInlineQuota: HarnessEntry = {
+          ...harness,
+          quota: undefined,
+        };
+        const liveFullNoResetQuota = {
+          scope: "harness" as const,
+          scopeId: "codex-main",
+          state: "ok" as const,
+          source: "adapter-query" as const,
+          checkedAt: new Date().toISOString(),
+          windows: [{ key: "5h", windowMinutes: 300, usedPercent: 0 }],
+        };
+        await act(async () => {
+          root.render(
+            <UiBridgeProvider bridge={bridge} scrollbars="native">
+              <HarnessBaseDetail
+                harness={harnessWithoutInlineQuota}
+                harnessQuota={liveFullNoResetQuota}
+                adapters={[adapter]}
+                derivedChildren={[]}
+                issues={[]}
+                notice={null}
+                busyKey={null}
+                nativeAssets={null}
+                nativeLoading={false}
+                nativeBusy={false}
+                isMobile={false}
+                onBack={() => {}}
+                onApprove={() => {}}
+                onSaved={async () => {}}
+                onRequestRemove={() => {}}
+                onToggleNativeOptions={() => {}}
+                onSyncNative={() => {}}
+                onRefreshQuota={() => {}}
+                onAccountsChanged={() => {}}
+                onDirtyChange={() => {}}
+                onSelectDerived={() => {}}
+                onCreateDerived={() => {}}
+                onLaunch={() => {}}
+                onOpenDesktop={() => {}}
+                onOpenShellDebug={() => {}}
+              />
+            </UiBridgeProvider>,
+          );
+        });
+        await act(async () => { await flushMicrotasks(); });
+
+        assert.deepEqual(
+          document.body.findAll((el) => Boolean(el.getAttribute("data-spec-key"))).map((el) => el.getAttribute("data-spec-key")),
+          ["provider", "model", "effort", "context"],
+        );
+        assert.equal(
+          document.body.findAll((el) => el.className.includes("sp-ha-quota-reset-slot")).length,
+          0,
+          "full window with no countdown must not reserve a 52px trailing hole",
+        );
+        const accountsTab = document.body.findAll(
+          (el) => el.tagName === "BUTTON" && el.getAttribute("role") === "tab" && /账号池与额度/.test(el.textContent),
+        )[0];
+        assert.ok(accountsTab);
+        await clickButton(accountsTab);
+        assert.equal(
+          document.body.findAll((el) => el.getAttribute("data-quota-scope") === "harness").length,
+          1,
+          "native quota must render only once at the top overview, not duplicated in Accounts tab",
+        );
+
+        await act(async () => { root.unmount(); });
+      });
+    });
+
+    it("J0, B14, B15 DOM regression: strict accountIds reorder, partial pool refresh notice, and gateway 429 vs hard exhausted rendering", async () => {
+      await withFakeDom(async ({ document, container }) => {
+        const flush = () => new Promise<void>((resolve) => setTimeout(resolve, 0));
+        const calls: Array<{ method: string; params: Record<string, unknown> }> = [];
+        const updatedQuotas: Array<{ accountId: string; snapshot: unknown }> = [];
+        const nowIso = new Date().toISOString();
+        const futureIso = new Date(Date.now() + 90_000).toISOString();
+
+        const makeAcc = (id: string, label: string, rank: number, priority: number) => ({
+          id,
+          targetId: "codex-cli",
+          label,
+          rank,
+          priority,
+          enabled: true,
+          lastAuthState: "logged-in" as const,
+          createdAt: nowIso,
+          updatedAt: nowIso,
+          usedBy: [],
+          quota: {
+            scope: "account" as const,
+            scopeId: id,
+            state: "ok" as const,
+            source: "adapter-query" as const,
+            checkedAt: nowIso,
+            windows: [{ key: "5h", usedPercent: 20, resetsAt: futureIso }],
+          },
+        });
+
+        const accounts = [
+          makeAcc("acc-1", "Alpha", 1, 0),
+          makeAcc("acc-2", "Beta", 2, 1),
+          makeAcc("acc-3", "Gamma", 3, 2),
+          makeAcc("acc-4", "Delta", 4, 3),
+        ];
+
+        const bridge: UiBridge = {
+          invoke: async <T,>(method: string, params?: unknown): Promise<T> => {
+            const record = (params ?? {}) as Record<string, unknown>;
+            calls.push({ method, params: record });
+            if (method === "harnessAccounts.reorder") {
+              const keys = Object.keys(record).sort();
+              if (keys.join(",") !== "accountIds,targetId") {
+                throw new VortexError("INVALID_ARGUMENT", `strict schema rejected keys: ${keys.join(",")}`);
+              }
+              return {
+                accounts,
+                pool: {
+                  targetId: "codex-cli",
+                  selectedAccountId: "acc-2",
+                  fallbackUsed: false,
+                  exhausted: false,
+                  candidates: [],
+                },
+              } as T;
+            }
+            if (method === "harnessAccounts.pool.refresh") {
+              return {
+                targetId: "codex-cli",
+                results: [
+                  { accountId: "acc-1", snapshot: accounts[0]!.quota },
+                  { accountId: "acc-2", snapshot: accounts[1]!.quota },
+                  { accountId: "acc-3", snapshot: accounts[2]!.quota },
+                  { accountId: "acc-4", snapshot: null, error: "FAILED_PRECONDITION" },
+                ],
+                pool: {
+                  targetId: "codex-cli",
+                  selectedAccountId: "acc-1",
+                  fallbackUsed: false,
+                  exhausted: false,
+                  candidates: [],
+                },
+              } as T;
+            }
+            return {} as T;
+          },
+          onEvent: () => () => {},
+          getPreferences: async () => ({} as UiPreferences),
+          setPreferences: async () => ({} as UiPreferences),
+          onPreferencesChange: () => () => {},
+        };
+
+        const root = createRoot(container as unknown as Element);
+
+        await act(async () => {
+          root.render(
+            <UiBridgeProvider bridge={bridge} scrollbars="native">
+              <HarnessAccountsPanel
+                harnessId="codex-main"
+                targetId="codex-cli"
+                targetName="Codex"
+                accounts={accounts}
+                loading={false}
+                onReload={async () => {}}
+                onQuotaUpdated={(accountId, snapshot) => {
+                  updatedQuotas.push({ accountId, snapshot });
+                }}
+              />
+            </UiBridgeProvider>,
+          );
+        });
+        await act(async () => { await flush(); });
+
+        // J0: click move-down on row #1 -> strict bridge must receive { targetId, accountIds } (no orderedIds)
+        const moveDownBtn = document.body.findAll(
+          (el) => el.tagName === "BUTTON" && el.getAttribute("data-action") === "quota-matrix-move-down",
+        )[0];
+        assert.ok(moveDownBtn, "expected move-down button");
+        await clickButton(moveDownBtn);
+        await act(async () => { await flush(); });
+
+        const reorderCall = calls.find((c) => c.method === "harnessAccounts.reorder");
+        assert.ok(reorderCall, "expected harnessAccounts.reorder call");
+        assert.deepEqual(Object.keys(reorderCall.params).sort(), ["accountIds", "targetId"]);
+        assert.deepEqual(reorderCall.params.accountIds, ["acc-2", "acc-1", "acc-3", "acc-4"]);
+
+        // B14: click refresh-all -> 3 ok + 1 FAILED_PRECONDITION shows warn notice and does NOT wipe acc-4 snapshot
+        const refreshAllBtn = document.body.findAll(
+          (el) => el.tagName === "BUTTON" && el.getAttribute("data-action") === "quota-matrix-refresh-all",
+        )[0];
+        assert.ok(refreshAllBtn, "expected refresh-all button");
+        await clickButton(refreshAllBtn);
+        await act(async () => { await flush(); });
+
+        assert.deepEqual(
+          updatedQuotas.map((u) => u.accountId),
+          ["acc-1", "acc-2", "acc-3"],
+          "failed refresh item must not overwrite existing account snapshot with null",
+        );
+        const warnNotices = document.body.findAll(
+          (el) => el.getAttribute("data-tone") === "warn" && /3 个成功/.test(el.textContent) && /1 个失败/.test(el.textContent),
+        );
+        assert.ok(warnNotices.length > 0, "expected partial failure warn notice");
+
+        // B15: IdentityDerivedDetail distinguishes gateway 429 (rateLimited: true) from hard exhausted
+        const harness: HarnessEntry = {
+          id: "codex-main",
+          name: "Codex",
+          targetId: "codex-cli",
+          entryPath: "/usr/local/bin/codex",
+          resolvedEntry: "/usr/local/bin/codex",
+          available: true,
+          granted: true,
+          usedBy: [],
+        };
+        const adapter: HarnessAdapterSummary = {
+          targetId: "codex-cli",
+          displayName: "Codex",
+          kind: "cli",
+          supportsOfflineQuota: true,
+          capabilities: {
+            detect: true,
+            launch: true,
+            resume: true,
+            interrupt: true,
+            history: true,
+            mcp: true,
+            skills: true,
+            modelOverride: true,
+            isolatedProfile: true,
+            openTui: true,
+            identityLogin: true,
+          },
+        };
+        const gwItem = normalizeWorkbenchItem({
+          ref: { identity: "gw-coder" },
+          id: "gw-coder",
+          default: false,
+          name: "网关编程猫",
+          harnessId: "codex-main",
+          targetId: "codex-cli",
+          gateway: "gw-1",
+          userTags: [],
+          fromMarket: false,
+          marketCategories: [],
+          issues: [],
+          document: { specVersion: "1", harness: "codex-main", name: "网关编程猫", gateway: "gw-1" },
+        });
+        const gwDraft = createDraftFromIdentity("codex-main", gwItem);
+        const gateway = { id: "gw-1", name: "Test GW", protocol: "openai-responses" as const, enabled: true };
+        const rateLimitedGwQuota = new Map([
+          [
+            "gw-1",
+            {
+              scope: "gateway" as const,
+              scopeId: "gw-1",
+              state: "low" as const,
+              rateLimited: true,
+              remaining: 18,
+              unit: "usd" as const,
+              source: "runtime-error" as const,
+              checkedAt: nowIso,
+              resetsAt: futureIso,
+            },
+          ],
+        ]);
+
+        await act(async () => {
+          root.render(
+            <UiBridgeProvider bridge={bridge} scrollbars="native">
+              <IdentityDerivedDetail
+                creating={false}
+                selected={gwItem}
+                draft={gwDraft}
+                basicDirty={false}
+                toolsPromptDirty={false}
+                draftChangeToken={0}
+                savingSection={null}
+                busyKey={null}
+                checkingAccountId={null}
+                notice={null}
+                harnesses={[harness]}
+                adaptersByTarget={new Map([["codex-cli", adapter]])}
+                tools={[]}
+                gateways={[gateway]}
+                gatewaysById={new Map([["gw-1", gateway]])}
+                accounts={[]}
+                accountsById={new Map()}
+                harnessQuotasById={new Map()}
+                gatewayQuotasById={rateLimitedGwQuota}
+                allTags={[]}
+                isMobile={false}
+                onBack={() => {}}
+                onCancelCreate={() => {}}
+                onDraftChange={() => {}}
+                onResetSection={() => {}}
+                onSaveSection={() => {}}
+                onCreateSave={() => {}}
+                onSaveUserTags={async () => {}}
+                onJumpBase={() => {}}
+                onRefreshAccountStatus={() => {}}
+                onReloadAccounts={() => {}}
+                onCopy={() => {}}
+                onRemove={() => {}}
+                onLaunch={() => {}}
+                onOpenDesktop={() => {}}
+                onOpenBrowser={() => {}}
+                onOpenShellDebug={() => {}}
+              />
+            </UiBridgeProvider>,
+          );
+        });
+        await act(async () => { await flush(); });
+
+        assert.ok(
+          document.body.findAll((el) => el.getAttribute("data-quota-state") === "rate_limited").length > 0,
+          "gateway 429 rateLimited snapshot must render as rate_limited in IdentityDerivedDetail",
+        );
+
+        await act(async () => { root.unmount(); });
+      });
+    });
+});

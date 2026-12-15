@@ -1,0 +1,42 @@
+export {
+  CliWorkbench,
+  type CliWorkbenchProps,
+} from "./CliWorkbench.js";
+export {
+  countRunningWorkbenchSessions,
+  formatWorkbenchCapsuleLabel,
+  isWorkbenchTerminalSession,
+  markWorkbenchSessionExited,
+  mergeWorkbenchSessionList,
+  partitionCliLaunchCards,
+  planCliWorkbenchLaunchIntent,
+  reorderCardsForPreferredHarness,
+  removeWorkbenchSession,
+  upsertWorkbenchSession,
+  type CliLaunchCardCandidate,
+  type CliLaunchCardPartition,
+  type CliWorkbenchLaunchIntent,
+  type CliWorkbenchLaunchPlan,
+  type WorkbenchTerminalMeta,
+  type WorkbenchTerminalSession,
+} from "./cli-workbench-model.js";
+export {
+  EmbeddedTerminalView,
+  type EmbeddedTerminalViewProps,
+} from "./EmbeddedTerminalView.js";
+export {
+  TerminalPanel,
+  type TerminalPanelHandle,
+  type TerminalPanelProps,
+} from "./TerminalPanel.js";
+export {
+  DAY_TERMINAL_THEME,
+  NIGHT_TERMINAL_THEME,
+  TERMINAL_DEFAULT_FONT_SIZE,
+  TERMINAL_FONT_FAMILY,
+  TERMINAL_MAX_FONT_SIZE,
+  TERMINAL_MIN_FONT_SIZE,
+  clampTerminalFontSize,
+  resolveTerminalTheme,
+  type TerminalSurfaceMode,
+} from "./terminal-themes.js";

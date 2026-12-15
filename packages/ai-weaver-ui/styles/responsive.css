@@ -1,0 +1,124 @@
+/* Responsive layout helpers & React primitive extensions (S-15 three-tier layout). */
+
+.sp-bar-back {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex: none;
+}
+
+.sp-confirm-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 1200;
+  display: grid;
+  place-items: center;
+  padding: 24px 16px;
+  background: rgba(24, 18, 12, 0.36);
+}
+
+.sp-confirm-backdrop[data-scoped-portal="true"] {
+  position: absolute;
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.sp-confirm-backdrop[data-scoped-portal="true"] > .sp-confirm--modal {
+  width: min(380px, 100%);
+}
+
+.sp-confirm-backdrop[hidden] {
+  display: none;
+}
+
+:root[data-sp-theme="night"] .sp-confirm-backdrop {
+  background: rgba(4, 8, 22, 0.56);
+}
+
+.sp-confirm-backdrop:not([data-stack-depth="0"]) {
+  background: rgba(24, 18, 12, 0.22);
+}
+
+:root[data-sp-theme="night"] .sp-confirm-backdrop:not([data-stack-depth="0"]) {
+  background: rgba(4, 8, 22, 0.34);
+}
+
+.sp-confirm--modal {
+  position: relative;
+  z-index: auto;
+  width: min(380px, calc(100vw - 32px));
+}
+
+.sp-tag-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.sp-tag-remove {
+  display: inline-grid;
+  place-items: center;
+  width: 14px;
+  height: 14px;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background: transparent;
+  color: inherit;
+  font-size: 12px;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.sp-tag-remove:hover {
+  background: var(--sp-hover, #57463014);
+}
+
+/* Tablet tier (< 1024px): third auxiliary pane degrades to an overlay drawer. */
+@media (max-width: 1023px) {
+  .sp-responsive-aside {
+    position: fixed;
+    inset: 0 0 0 auto;
+    z-index: 1100;
+    width: min(440px, 92vw);
+    max-width: 100vw;
+    box-shadow: var(--sp-shadow-pop, 0 12px 28px #38271329);
+  }
+}
+
+/* Mobile tier (< 640px): single-pane list/detail, zero desktop min-width overflow. */
+@media (max-width: 639px) {
+  .sld-root .sld-list-inner,
+  .sld-root .sld-detail-inner {
+    min-width: 0;
+  }
+
+  .sld-root .sld-rail {
+    display: none;
+  }
+
+  .sld-root[data-sld-mode="list"],
+  .sld-root[data-sld-mode="detail"] {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .sld-root[data-sld-mode="list"] .sld-detail-panel,
+  .sld-root[data-sld-mode="detail"] .sld-list-panel {
+    display: none;
+  }
+
+  .sp-responsive-aside {
+    width: 100vw;
+  }
+
+  .sp-confirm,
+  .sp-confirm--modal {
+    left: auto;
+    right: auto;
+    width: calc(100vw - 16px);
+    max-width: none;
+  }
+
+  .sp-page {
+    padding-inline: 12px;
+  }
+}

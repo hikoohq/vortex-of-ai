@@ -1,0 +1,587 @@
+/* Shared application shell: book frame, page surface, capability navigation
+   and content containers. Business pages supply their own navigation items,
+   page markup, data and permissions. */
+
+.workspace {
+  --book-top: clamp(3.5rem, 14.6vh, 9.5rem);
+  --book-end: max(var(--rail-width), clamp(5.2rem, 10.7vw, 10rem));
+  --book-bottom: clamp(1rem, 5vh, 3.5rem);
+  --book-start: clamp(.85rem, 4.9vw, 5.5rem);
+  --book-page-top: clamp(1.1rem, 2.4vw, 1.9rem);
+  --book-page-inline: clamp(1rem, 2.9vw, 2.625rem);
+  --book-paper: #f3ecdf;
+  /* 1.2: the page, the page under a turn and the bookmarks read these, so
+     night mode only swaps variables (see the block after this rule). */
+  --book-sheet:
+    radial-gradient(ellipse at 28% 31%, #f6f1e7, transparent 72%),
+    linear-gradient(100deg, #ebe3d5, var(--paper) 33%, #f2ece1 82%, #eee7db);
+  --book-turn-lift: #fff;
+  --book-frame-filter: none;
+  --bookmark-ink: #52493b;
+  --bookmark-line: #b7a281;
+  --bookmark-face: linear-gradient(90deg, #d6c8ad, #ebe0cb 16%, #ece1cd 83%, #dcd0b8);
+  --bookmark-shadow: inset 0 0 0 2px #faf0d796, inset -4px 0 0 #bca88742, 0 2px 4px #231d3342;
+  --bookmark-hover-line: #c5ad80;
+  --bookmark-hover-ink: #52493b;
+  --bookmark-hover-shadow: inset 0 0 0 2px #faf0d7c4, inset -4px 0 0 #bca88742, 0 3px 7px #231d3352;
+  --bookmark-open-ink: #352d21;
+  --bookmark-open-line: #c5ad80;
+  --bookmark-open-face: linear-gradient(90deg, #eee6d7, #faf4e8 46%, #f3e6c8);
+  --bookmark-open-shadow: inset 0 0 0 2px #fff5e0bc, 0 2px 6px #231d3360;
+  --frame-scale: clamp(.34px, min(.0625vw, .10vh), .85px);
+  --frame-edge: calc(44 * var(--frame-scale));
+  --frame-foot: calc(23 * var(--frame-scale));
+  position: relative;
+  display: grid;
+  grid-template-areas: "content navigation";
+  grid-template-columns: minmax(0, 1fr) var(--rail-width);
+  grid-template-rows: minmax(0, 1fr);
+  height: 100vh;
+  height: 100dvh;
+  padding: var(--book-top) calc(var(--book-end) - var(--rail-width)) var(--book-bottom) var(--book-start);
+  isolation: isolate;
+  /* 1.2: a deep-space night sky backdrop — near black above, a lit blue
+     horizon, two layers of stars. Drawn in CSS, the same by day and night. */
+  background-color: #04050d;
+  background-image:
+    url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='360' height='260'%3E%3Ccircle cx='116.6' cy='39.2' r='0.78' fill='%23ffffff' opacity='0.29'/%3E%3Ccircle cx='131.6' cy='15.1' r='0.70' fill='%23ffffff' opacity='0.27'/%3E%3Ccircle cx='25.1' cy='23.6' r='0.66' fill='%23ffffff' opacity='0.75'/%3E%3Ccircle cx='80.4' cy='163.1' r='0.92' fill='%23ffffff' opacity='0.60'/%3E%3Ccircle cx='351.5' cy='12.1' r='0.88' fill='%23ffffff' opacity='0.42'/%3E%3Ccircle cx='42.4' cy='80.2' r='0.86' fill='%23ffffff' opacity='0.36'/%3E%3Ccircle cx='230.0' cy='96.8' r='0.72' fill='%23ffffff' opacity='0.29'/%3E%3Ccircle cx='74.1' cy='176.9' r='0.66' fill='%23ffffff' opacity='0.44'/%3E%3Ccircle cx='163.1' cy='77.9' r='0.85' fill='%23ffffff' opacity='0.67'/%3E%3Ccircle cx='206.8' cy='136.6' r='0.89' fill='%23ffffff' opacity='0.69'/%3E%3Ccircle cx='352.9' cy='30.7' r='0.66' fill='%23ffffff' opacity='0.70'/%3E%3Ccircle cx='176.0' cy='10.2' r='0.78' fill='%23ffffff' opacity='0.71'/%3E%3Ccircle cx='315.2' cy='81.6' r='0.80' fill='%23ffffff' opacity='0.61'/%3E%3Ccircle cx='164.2' cy='218.4' r='0.92' fill='%23ffffff' opacity='0.53'/%3E%3Ccircle cx='21.8' cy='182.4' r='0.77' fill='%23cdd8ff' opacity='0.85'/%3E%3Ccircle cx='102.5' cy='100.3' r='0.78' fill='%23ffffff' opacity='0.26'/%3E%3Ccircle cx='60.5' cy='30.4' r='0.48' fill='%23ffffff' opacity='0.71'/%3E%3Ccircle cx='89.1' cy='101.6' r='0.89' fill='%23ffffff' opacity='0.30'/%3E%3Ccircle cx='197.8' cy='229.7' r='0.86' fill='%23ffffff' opacity='0.77'/%3E%3Ccircle cx='149.5' cy='93.3' r='0.89' fill='%23ffffff' opacity='0.82'/%3E%3Ccircle cx='63.4' cy='60.3' r='0.57' fill='%23ffffff' opacity='0.54'/%3E%3Ccircle cx='94.6' cy='1.1' r='0.66' fill='%23ffffff' opacity='0.47'/%3E%3Ccircle cx='343.1' cy='179.5' r='0.71' fill='%23ffffff' opacity='0.62'/%3E%3Ccircle cx='19.4' cy='233.9' r='0.84' fill='%23cdd8ff' opacity='0.77'/%3E%3Ccircle cx='141.3' cy='103.7' r='0.50' fill='%23ffffff' opacity='0.63'/%3E%3Ccircle cx='24.2' cy='54.3' r='0.53' fill='%23ffffff' opacity='0.45'/%3E%3Ccircle cx='0.1' cy='39.3' r='0.50' fill='%23ffffff' opacity='0.47'/%3E%3Ccircle cx='314.8' cy='159.7' r='0.52' fill='%23ffffff' opacity='0.40'/%3E%3Ccircle cx='131.1' cy='31.9' r='0.87' fill='%23ffffff' opacity='0.85'/%3E%3Ccircle cx='174.2' cy='22.3' r='0.50' fill='%23ffffff' opacity='0.46'/%3E%3Ccircle cx='298.4' cy='42.0' r='0.46' fill='%23ffffff' opacity='0.82'/%3E%3Ccircle cx='52.8' cy='141.2' r='0.46' fill='%23cdd8ff' opacity='0.57'/%3E%3Ccircle cx='310.8' cy='181.0' r='0.58' fill='%23ffffff' opacity='0.47'/%3E%3Ccircle cx='277.9' cy='138.5' r='0.84' fill='%23ffffff' opacity='0.45'/%3E%3C/svg%3E"),
+    url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='980' height='700'%3E%3Cdefs%3E%3CradialGradient id='g'%3E%3Cstop offset='0' stop-color='%23fff' stop-opacity='1'/%3E%3Cstop offset='1' stop-color='%23b9c8ff' stop-opacity='0'/%3E%3C/radialGradient%3E%3C/defs%3E%3Ccircle cx='443.3' cy='391.8' r='4.4' fill='url%28%23g%29' opacity='0.40'/%3E%3Ccircle cx='443.3' cy='391.8' r='1.46' fill='%23ffffff' opacity='0.74'/%3E%3Ccircle cx='575.6' cy='129.3' r='3.8' fill='url%28%23g%29' opacity='0.44'/%3E%3Ccircle cx='575.6' cy='129.3' r='1.26' fill='%23cdd8ff' opacity='0.80'/%3E%3Ccircle cx='92.2' cy='212.4' r='3.1' fill='url%28%23g%29' opacity='0.48'/%3E%3Ccircle cx='92.2' cy='212.4' r='1.05' fill='%23ffffff' opacity='0.87'/%3E%3Ccircle cx='41.0' cy='687.5' r='4.4' fill='url%28%23g%29' opacity='0.45'/%3E%3Ccircle cx='41.0' cy='687.5' r='1.48' fill='%23ffffff' opacity='0.81'/%3E%3Ccircle cx='154.3' cy='10.5' r='3.8' fill='url%28%23g%29' opacity='0.32'/%3E%3Ccircle cx='154.3' cy='10.5' r='1.26' fill='%23ffffff' opacity='0.57'/%3E%3Ccircle cx='237.1' cy='21.1' r='3.7' fill='url%28%23g%29' opacity='0.40'/%3E%3Ccircle cx='237.1' cy='21.1' r='1.23' fill='%23cdd8ff' opacity='0.73'/%3E%3Ccircle cx='508.7' cy='448.2' r='3.7' fill='url%28%23g%29' opacity='0.45'/%3E%3Ccircle cx='508.7' cy='448.2' r='1.25' fill='%23ffffff' opacity='0.81'/%3E%3Ccircle cx='272.6' cy='698.4' r='4.5' fill='url%28%23g%29' opacity='0.49'/%3E%3Ccircle cx='272.6' cy='698.4' r='1.50' fill='%23cdd8ff' opacity='0.89'/%3E%3Ccircle cx='309.0' cy='160.8' r='3.4' fill='url%28%23g%29' opacity='0.32'/%3E%3Ccircle cx='309.0' cy='160.8' r='1.14' fill='%23cdd8ff' opacity='0.58'/%3E%3C/svg%3E"),
+    radial-gradient(70% 36% at 18% 60%, rgba(78, 122, 235, .34), transparent 70%),
+    radial-gradient(60% 34% at 86% 64%, rgba(112, 112, 214, .30), transparent 72%),
+    linear-gradient(180deg, #02030a 0%, #050917 18%, #0b1434 36%, #1a2a6a 54%, #2d3f92 63%, #24317a 70%, #141c48 80%, #0a0e24 91%, #06070f 100%);
+  background-size: 360px 260px, 980px 700px, 100% 100%, 100% 100%, 100% 100%;
+  background-repeat: repeat, repeat, no-repeat, no-repeat, no-repeat;
+  background-position: 0 0, 140px 60px, 0 0, 0 0, 0 0;
+}
+
+:root[data-sp-theme="night"] .workspace {
+  --book-paper: #111a42;
+  --book-sheet:
+    radial-gradient(90% 70% at 72% 0%, rgba(90, 120, 230, .13), transparent 70%),
+    linear-gradient(180deg, #0c1431 0%, #121c45 58%, #0e1638 100%);
+  --book-turn-lift: #2b3a7a;
+  --book-frame-filter: brightness(.74) saturate(.9);
+  --bookmark-ink: #b9c2e6;
+  --bookmark-line: rgba(176, 192, 255, .3);
+  --bookmark-face: linear-gradient(90deg, #080d24, #0f1739 16%, #111a40 83%, #0c1333);
+  --bookmark-shadow: inset 0 0 0 2px rgba(176, 192, 255, .06), inset -4px 0 0 rgba(0, 0, 0, .22), 0 2px 4px rgba(0, 2, 12, .5);
+  --bookmark-hover-line: rgba(176, 192, 255, .45);
+  --bookmark-hover-ink: #e3e8fb;
+  --bookmark-hover-shadow: inset 0 0 0 2px rgba(176, 192, 255, .1), inset -4px 0 0 rgba(0, 0, 0, .22), 0 3px 7px rgba(0, 2, 12, .6);
+  --bookmark-open-ink: #f3f5ff;
+  --bookmark-open-line: rgba(216, 189, 134, .62);
+  --bookmark-open-face: linear-gradient(90deg, #0f1840, #142050 46%, #18245a);
+  --bookmark-open-shadow: inset 0 0 0 2px rgba(216, 189, 134, .14), 0 2px 6px rgba(0, 2, 12, .6);
+}
+
+/* Window title outside the book frame: a mark, the app name and the open page. */
+.sp-window-title {
+  position: absolute;
+  top: max(10px, calc((var(--book-top) - var(--frame-edge)) / 2 - 20px));
+  left: max(8px, calc(var(--book-start) - var(--frame-edge) + 6px));
+  z-index: 3;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+  pointer-events: none;
+}
+
+.sp-window-mark {
+  flex: none;
+  width: 28px;
+  height: 28px;
+  color: #d8bd86;
+}
+
+.sp-window-text {
+  display: grid;
+  min-width: 0;
+  gap: 1px;
+  line-height: 1.15;
+}
+
+.sp-window-app {
+  color: #93a0d0;
+  font-size: 11px;
+  font-weight: 500;
+  letter-spacing: .14em;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.sp-window-page {
+  color: #eef1ff;
+  font-size: 15px;
+  font-weight: 600;
+  letter-spacing: .02em;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.workspace::before {
+  content: "";
+  position: absolute;
+  top: calc(var(--book-top) - var(--frame-edge));
+  right: calc(var(--book-end) - var(--frame-edge));
+  bottom: calc(var(--book-bottom) - var(--frame-foot));
+  left: calc(var(--book-start) - var(--frame-edge));
+  z-index: -1;
+  border: solid transparent;
+  border-width: calc(150 * var(--frame-scale)) calc(88 * var(--frame-scale));
+  border-image: url("../assets/book-frame-tiles.png") 150 88 repeat;
+  filter: var(--book-frame-filter);
+  pointer-events: none;
+}
+
+.workspace.is-rail-hidden {
+  grid-template-areas: "content";
+  grid-template-columns: minmax(0, 1fr);
+  padding-right: var(--book-end);
+}
+
+.work-area,
+.capability-rail {
+  min-width: 0;
+  min-height: 0;
+}
+
+.work-area {
+  grid-area: content;
+  position: relative;
+  background: var(--book-sheet);
+  background-color: var(--book-paper);
+}
+
+.page-turn-stage {
+  position: absolute;
+  inset: 0;
+  z-index: 3;
+  overflow: clip;
+  container-type: inline-size;
+  pointer-events: none;
+  --grabfold-paper: var(--book-paper);
+  --grabfold-lift: var(--book-turn-lift);
+}
+
+.page-turn-face-image {
+  position: absolute;
+  left: 0;
+  top: 0;
+  width: 100%;
+  height: 100%;
+  background-color: var(--paper);
+  background-position: left top;
+  background-repeat: no-repeat;
+  background-size: cover;
+  pointer-events: none;
+}
+
+.page-back-print {
+  background: url("../assets/page-back-print.jpg") 32% 58% / cover no-repeat;
+  opacity: .74;
+  mix-blend-mode: multiply;
+}
+
+:root[data-sp-theme="night"] .page-back-print {
+  opacity: .16;
+  mix-blend-mode: screen;
+}
+
+.page-back-print.page-back-ginkgo {
+  background-image: url("../assets/page-back-ginkgo.jpg");
+}
+
+.page-turn-underneath {
+  position: absolute;
+  inset: 0;
+  overflow: clip;
+  background: var(--book-sheet);
+  background-color: var(--book-paper);
+}
+
+.page-turn-stage .grabfold-leaf > .grabfold-slot {
+  background: var(--book-sheet);
+  background-color: var(--book-paper);
+}
+
+.capability-rail {
+  position: relative;
+  grid-area: navigation;
+  display: flex;
+  flex-direction: column;
+  overflow: visible;
+  background: none;
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+}
+
+.catalog-return {
+  position: absolute;
+  z-index: 2;
+  /* 2.1: protruding top bookmark seated cleanly above the outer book frame,
+     never overlapping the inner scrollwork border or page header. */
+  bottom: calc(100% - var(--book-top) + var(--frame-edge) - 1px);
+  right: calc(var(--book-end) - var(--frame-edge) + 12rem);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: clamp(5.8rem, 9.5vw, 7.8rem);
+  min-height: clamp(1.9rem, 3.6vh, 2.25rem);
+  padding: .24rem .9rem .28rem;
+  border: 1px solid #dfbe85;
+  border-bottom: 0;
+  border-radius: 7px 7px 0 0;
+  color: #fff8e9;
+  background: linear-gradient(180deg, #b07339, #885225);
+  box-shadow:
+    inset 0 1px 0 #f5dbb0a8,
+    inset 1.5px 0 0 #e9c28658,
+    inset -1.5px 0 0 #e9c28658,
+    0 -3px 12px #140f2052;
+  font-size: .84rem;
+  font-weight: 680;
+  letter-spacing: .02em;
+  line-height: 1;
+  white-space: nowrap;
+  transition: filter 140ms var(--motion), transform 140ms var(--motion);
+}
+
+.catalog-return:hover { filter: brightness(1.09); transform: translateY(-2px); }
+.catalog-return:active { filter: brightness(.96); transform: translateY(0); }
+
+.capability-tabs {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  align-content: start;
+  gap: 4px;
+  padding: clamp(.5rem, 2.4vh, 1.4rem) 0 .45rem;
+  overflow-x: hidden;
+  overflow-y: auto;
+  scrollbar-width: none;
+}
+
+.capability-tabs button {
+  position: relative;
+  z-index: 1;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: .12rem;
+  min-height: clamp(2.45rem, 5.1vh, 3.1rem);
+  margin-right: .45rem;
+  padding: .18rem .4rem .22rem .22rem;
+  border: 1px solid var(--bookmark-line);
+  border-left: 0;
+  border-radius: 0 99px 99px 0;
+  color: var(--bookmark-ink);
+  background: var(--bookmark-face);
+  box-shadow: var(--bookmark-shadow);
+  font-size: .74rem;
+  font-weight: 640;
+  line-height: 1.25;
+  text-align: center;
+}
+
+.capability-tabs button .icon { width: 1.05rem; height: 1.05rem; }
+.capability-tabs button span { max-width: 100%; white-space: nowrap; overflow-wrap: anywhere; }
+.workspace:lang(en) { --rail-width: clamp(5.55rem, 7.2vw, 6.1rem); }
+.capability-tabs button:lang(en) { font-size: .68rem; }
+.capability-tabs button:focus-visible { z-index: 4; outline-offset: -3px; }
+
+.capability-tabs button:not([aria-selected="true"]):hover {
+  border-color: var(--bookmark-hover-line);
+  color: var(--bookmark-hover-ink);
+  box-shadow: var(--bookmark-hover-shadow);
+  transform: translateX(1px);
+}
+
+.capability-tabs button[aria-selected="true"] {
+  z-index: 3;
+  margin-right: 0;
+  padding-right: .62rem;
+  border-color: var(--bookmark-open-line);
+  color: var(--bookmark-open-ink);
+  font-weight: 700;
+  background: var(--bookmark-open-face);
+  box-shadow: var(--bookmark-open-shadow);
+}
+
+.capability-tabs button[aria-selected="true"] .icon { stroke-width: 1.8; }
+
+.capability-tabs button[aria-selected="true"]::after {
+  content: "";
+  position: absolute;
+  top: 5px;
+  right: 6px;
+  width: .53rem;
+  height: .53rem;
+  border: 1px solid #fae4a5;
+  border-radius: 50%;
+  background: radial-gradient(circle at 37% 37%, #f2d48e, #af7932 71%);
+}
+
+.capability-pages,
+.capability-page { height: 100%; }
+
+.capability-page {
+  overflow: auto;
+  padding: clamp(1.5rem, 5vw, 4.25rem) clamp(1rem, 5vw, 4.5rem) 2rem;
+  background: transparent;
+}
+
+.capability-page:focus-visible { outline-offset: -3px; }
+
+.capability-page.book-embedded-page {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  overflow: hidden;
+  padding: 0;
+  background: none;
+}
+
+.capability-pages { container-type: inline-size; }
+
+.capability-page.book-tab-page {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  overflow: hidden;
+  padding: var(--book-page-top) var(--book-page-inline) 0;
+  padding: clamp(1.1rem, 2.4cqw, 1.9rem) clamp(1rem, 2.9cqw, 2.625rem) 0;
+  background-color: var(--book-paper);
+  background-image:
+    var(--paper-noise),
+    var(--paper-sheet-glow),
+    var(--paper-sheet-fade);
+  background-repeat: repeat, no-repeat, no-repeat;
+  background-size: 160px 160px, auto, auto;
+}
+
+.capability-page.book-tab-page > * { min-height: 0; }
+
+.capability-page.book-tab-page > .book-tab-page-body,
+.capability-page.book-embedded-page > .book-embedded-page-body {
+  flex: 1;
+  min-height: 0;
+}
+
+@media (max-width: 55rem) {
+  .workspace {
+    --book-top: clamp(4.25rem, 8.8vh, 5.2rem);
+    --book-bottom: clamp(.85rem, 3.2vh, 2.2rem);
+    --book-end: var(--rail-width);
+    --book-start: clamp(.4rem, 2.2vw, 1.2rem);
+    --rail-width: clamp(4.65rem, 10.6vw, 5.15rem);
+  }
+
+  .sp-window-title {
+    top: max(8px, calc((var(--book-top) - var(--frame-edge)) / 2 - 14px));
+    gap: 8px;
+  }
+
+  .sp-window-mark {
+    width: 24px;
+    height: 24px;
+  }
+
+  .sp-window-app {
+    font-size: 10px;
+  }
+
+  .sp-window-page {
+    font-size: 13.5px;
+  }
+
+  .capability-tabs button {
+    margin-right: .28rem;
+    padding: .16rem .26rem .18rem .16rem;
+    font-size: .66rem;
+  }
+
+  .capability-tabs button span {
+    white-space: nowrap;
+    overflow-wrap: normal;
+    line-height: 1.15;
+  }
+
+  /* English bookmark names are longer than the Chinese ones: a slightly
+     wider rail and a smaller label so no name runs off the window. */
+  .workspace:lang(en) { --rail-width: clamp(4.85rem, 11vw, 5.25rem); }
+  .capability-tabs button:lang(en) { font-size: .62rem; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .catalog-return,
+  .capability-tabs button {
+    transition: none;
+  }
+}
+
+/* Wave 8: Borderless high-efficiency frame mode (keeps 11 locked bookmarks & semantic tokens) */
+:root[data-sp-frame="borderless"] {
+  background: var(--sp-paper-deep);
+}
+
+:root[data-sp-frame="borderless"] .workspace {
+  --book-top: 40px;
+  --book-bottom: 0px;
+  --book-start: 0px;
+  --book-end: var(--rail-width);
+  --frame-edge: 0px;
+  --frame-foot: 0px;
+  --rail-width: clamp(4.8rem, 6vw, 5.3rem);
+  padding: var(--book-top) 0 0 0;
+  background-color: var(--sp-paper-deep);
+  background-image: none;
+}
+
+:root[data-sp-frame="borderless"] .workspace:lang(en) {
+  --rail-width: clamp(5.15rem, 6.6vw, 5.6rem);
+}
+
+:root[data-sp-frame="borderless"] .capability-tabs button:lang(en) {
+  font-size: .68rem;
+}
+
+:root[data-sp-frame="borderless"] .workspace.is-rail-hidden {
+  padding-right: 0;
+}
+
+:root[data-sp-frame="borderless"] .workspace::before {
+  display: none;
+}
+
+:root[data-sp-frame="borderless"] .work-area {
+  border-top: 1px solid var(--sp-line);
+}
+
+:root[data-sp-frame="borderless"] .sp-window-title {
+  top: 0;
+  left: 12px;
+  height: var(--book-top);
+  gap: 8px;
+}
+
+:root[data-sp-frame="borderless"] .sp-window-mark {
+  width: 20px;
+  height: 20px;
+  color: var(--sp-gold);
+}
+
+:root[data-sp-frame="borderless"] .sp-window-text {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+}
+
+:root[data-sp-frame="borderless"] .sp-window-app {
+  color: var(--sp-ink-3);
+  font-size: 11px;
+  letter-spacing: .1em;
+}
+
+:root[data-sp-frame="borderless"] .sp-window-page {
+  color: var(--sp-ink);
+  font-size: 13.5px;
+}
+
+:root[data-sp-frame="borderless"] .catalog-return {
+  top: 6px;
+  bottom: auto;
+  min-width: auto;
+  min-height: 28px;
+  height: 28px;
+  padding: 0 11px;
+  border: 1px solid var(--sp-primary-line);
+  border-radius: 999px;
+  background: var(--sp-primary-bg);
+  color: var(--sp-primary-ink);
+  box-shadow: none;
+  font-size: 0.75rem;
+  font-weight: 600;
+}
+
+:root[data-sp-frame="borderless"] .catalog-return:hover {
+  transform: none;
+  filter: brightness(1.06);
+}
+
+:root[data-sp-frame="borderless"] .capability-rail {
+  border-top: 1px solid var(--sp-line);
+  border-left: 1px solid var(--sp-line);
+  background: var(--sp-paper-deep);
+}
+
+:root[data-sp-frame="borderless"] .capability-tabs {
+  padding: 6px 4px;
+  gap: 3px;
+}
+
+:root[data-sp-frame="borderless"] .capability-tabs button {
+  min-height: clamp(2.35rem, 4.9vh, 2.95rem);
+  margin-right: 0;
+  padding: .22rem .18rem;
+  border: 1px solid transparent;
+  border-radius: var(--sp-radius-m);
+  background: transparent;
+  color: var(--sp-ink-2);
+  box-shadow: none;
+}
+
+:root[data-sp-frame="borderless"] .capability-tabs button:not([aria-selected="true"]):hover {
+  border-color: var(--sp-line);
+  background: var(--sp-hover);
+  color: var(--sp-ink);
+  box-shadow: none;
+  transform: none;
+}
+
+:root[data-sp-frame="borderless"] .capability-tabs button[aria-selected="true"] {
+  padding-right: .18rem;
+  border-color: var(--sp-line-gold);
+  background: var(--sp-paper-raised);
+  color: var(--sp-ink);
+  box-shadow: inset 3px 0 0 var(--sp-selected-bar);
+}
+
+:root[data-sp-frame="borderless"] .capability-tabs button[aria-selected="true"]::after {
+  display: none;
+}
+
+@media (max-width: 55rem) {
+  :root[data-sp-frame="borderless"] .workspace {
+    --book-top: 40px;
+    --book-bottom: 0px;
+    --book-start: 0px;
+    --book-end: var(--rail-width);
+    --rail-width: clamp(4.55rem, 10.5vw, 5.05rem);
+  }
+
+  :root[data-sp-frame="borderless"] .workspace:lang(en) {
+    --rail-width: clamp(4.85rem, 11vw, 5.2rem);
+  }
+
+  :root[data-sp-frame="borderless"] .capability-tabs button:lang(en) {
+    font-size: .62rem;
+  }
+
+  :root[data-sp-frame="borderless"] .sp-window-app {
+    display: none;
+  }
+
+  :root[data-sp-frame="borderless"] .sp-window-mark {
+    width: 18px;
+    height: 18px;
+  }
+
+  :root[data-sp-frame="borderless"] .sp-window-page {
+    font-size: 13px;
+  }
+}

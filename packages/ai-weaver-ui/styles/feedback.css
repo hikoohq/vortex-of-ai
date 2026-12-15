@@ -1,0 +1,428 @@
+/* Shared feedback: status, inline notices, empty states, loading, steps, confirm. */
+
+/* Status: a dot plus a word. The word carries the meaning; the dot only helps scanning.
+   Tones: idle (未开始), info (待配置/静态提示), working (工作中), waiting (等你回复), ok (正常/已完成), error (出错了). */
+
+.sp-status {
+  --sp-status-dot: var(--sp-tone-idle, #9a8e7c);
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  color: var(--sp-ink-2, #62584b);
+  font-size: var(--sp-text-meta, .8125rem);
+  font-weight: 500;
+  line-height: 1.35;
+  white-space: nowrap;
+}
+
+.sp-status::before {
+  content: "";
+  width: 7px;
+  height: 7px;
+  flex: none;
+  border-radius: 50%;
+  background: var(--sp-status-dot);
+}
+
+.sp-status[data-tone="idle"]::before {
+  background: transparent;
+  box-shadow: inset 0 0 0 1.5px var(--sp-tone-idle, #9a8e7c);
+}
+
+.sp-status[data-tone="info"] { --sp-status-dot: var(--sp-tone-info, var(--sp-tone-working)); }
+.sp-status[data-tone="working"] { --sp-status-dot: var(--sp-tone-working, #46679f); }
+.sp-status[data-tone="waiting"] { --sp-status-dot: var(--sp-tone-waiting, #b7791f); }
+.sp-status[data-tone="ok"] { --sp-status-dot: var(--sp-tone-ok, #4d7c56); }
+.sp-status[data-tone="error"] {
+  --sp-status-dot: var(--sp-tone-error, #a6473a);
+  color: var(--sp-tone-error, #a6473a);
+}
+
+/* A working state can last hours; pulse a few times to draw the eye, then rest on the solid dot. */
+.sp-status[data-tone="working"]::before {
+  animation: sp-status-pulse 1.8s ease-in-out 5;
+}
+
+@keyframes sp-status-pulse {
+  0%, 100% { opacity: 1; }
+  50% { opacity: .35; }
+}
+
+.sp-status--plain::before {
+  display: none;
+}
+
+/* Inline notice: only where something needs the user's attention, next to it. */
+
+.sp-notice {
+  --sp-notice-tone: var(--sp-action, #3b4166);
+  --sp-notice-bg: var(--sp-tone-info-soft, #3b41660f);
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  min-width: 0;
+  margin: 0;
+  padding: 10px 12px;
+  border-radius: var(--sp-radius-m, 6px);
+  background: var(--sp-notice-bg);
+  color: var(--sp-ink, #2f2923);
+  font-size: var(--sp-text-control, .875rem);
+  line-height: 1.55;
+}
+
+.sp-notice[data-tone="ok"] {
+  --sp-notice-tone: var(--sp-tone-ok, #4d7c56);
+  --sp-notice-bg: var(--sp-tone-ok-soft, #4d7c561a);
+}
+
+.sp-notice[data-tone="warn"] {
+  --sp-notice-tone: var(--sp-tone-waiting, #b7791f);
+  --sp-notice-bg: var(--sp-tone-waiting-soft, #b7791f1a);
+}
+
+.sp-notice[data-tone="error"] {
+  --sp-notice-tone: var(--sp-tone-error, #a6473a);
+  --sp-notice-bg: var(--sp-tone-error-soft, #a6473a14);
+}
+
+.sp-notice-icon {
+  width: 16px;
+  height: 16px;
+  flex: none;
+  margin-top: 2px;
+  color: var(--sp-notice-tone);
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.7;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.sp-notice-body {
+  display: grid;
+  min-width: 0;
+  flex: 1;
+  gap: 2px;
+  overflow-wrap: anywhere;
+  user-select: text;
+  -webkit-user-select: text;
+}
+
+.sp-notice-title {
+  font-weight: 600;
+}
+
+.sp-notice-text {
+  color: var(--sp-ink-2, #62584b);
+}
+
+.sp-notice-title + .sp-notice-text {
+  font-size: var(--sp-text-meta, .8125rem);
+}
+
+.sp-notice-actions {
+  display: flex;
+  flex: none;
+  flex-wrap: wrap;
+  align-self: center;
+  gap: 6px;
+}
+
+@media (max-width: 639px) {
+  .sp-notice {
+    flex-wrap: wrap;
+  }
+
+  .sp-notice-actions {
+    flex-basis: 100%;
+    padding-inline-start: 26px;
+  }
+}
+
+.sp-notice--quiet {
+  padding: 0;
+  background: transparent;
+}
+
+/* Empty states say what will appear here and offer one next step. Left-aligned,
+   in the flow of the page, never a dashed box in the middle of nowhere. */
+
+.sp-empty {
+  display: grid;
+  justify-items: start;
+  gap: 6px;
+  min-width: 0;
+  padding: var(--sp-space-5, 24px) 0;
+}
+
+.sp-empty-title {
+  margin: 0;
+  color: var(--sp-ink, #2f2923);
+  font-family: var(--sp-font-body, inherit);
+  font-size: 1rem;
+  font-weight: 600;
+  letter-spacing: 0;
+  line-height: 1.35;
+}
+
+.sp-empty-text {
+  max-width: 34rem;
+  margin: 0;
+  color: var(--sp-ink-2, #62584b);
+  font-size: var(--sp-text-body, .9375rem);
+  line-height: var(--sp-leading-body, 1.65);
+}
+
+.sp-empty-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--sp-space-2, 8px);
+  margin-top: var(--sp-space-2, 8px);
+}
+
+.sp-empty--inline {
+  gap: 4px;
+  padding: var(--sp-space-3, 12px) 0;
+}
+
+.sp-empty--inline .sp-empty-title {
+  font-family: var(--sp-font-body, inherit);
+  font-size: var(--sp-text-control, .875rem);
+  letter-spacing: 0;
+  line-height: 1.45;
+}
+
+.sp-empty--inline .sp-empty-text {
+  font-size: var(--sp-text-meta, .8125rem);
+  line-height: 1.55;
+}
+
+.sp-empty--inline .sp-empty-actions {
+  margin-top: 4px;
+}
+
+.sp-empty--center {
+  justify-items: center;
+  text-align: center;
+}
+
+/* Loading placeholders sit where the content will appear. */
+
+.sp-skeleton {
+  display: grid;
+  gap: 10px;
+  padding: var(--sp-space-2, 8px) 0;
+}
+
+.sp-skeleton-line {
+  position: relative;
+  overflow: hidden;
+  width: 100%;
+  height: 11px;
+  border-radius: 3px;
+  background: var(--sp-shimmer, #57463010);
+}
+
+/* The highlight slides with transform so the compositor animates it; moving background-position
+   repainted every frame on the main thread (the 0.3.2 idle CPU/GPU burn). */
+.sp-skeleton-line::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(90deg, transparent, var(--sp-shimmer-strong, #5746301c), transparent);
+  transform: translateX(-100%);
+  animation: sp-skeleton-shimmer 1.4s ease infinite;
+}
+
+.sp-skeleton-line.is-short { width: 38%; }
+.sp-skeleton-line.is-mid { width: 64%; }
+.sp-skeleton-line.is-title { width: 46%; height: 18px; margin-bottom: 4px; }
+
+@keyframes sp-skeleton-shimmer {
+  to { transform: translateX(100%); }
+}
+
+.sp-spinner {
+  display: inline-block;
+  width: 14px;
+  height: 14px;
+  flex: none;
+  border: 1.6px solid currentColor;
+  border-right-color: transparent;
+  border-radius: 50%;
+  vertical-align: -2px;
+  animation: sp-feedback-spin 720ms linear infinite;
+}
+
+@keyframes sp-feedback-spin {
+  to { transform: rotate(360deg); }
+}
+
+/* Steps: a checklist or a staged result (saved → written → started → in effect). */
+
+.sp-steps {
+  display: grid;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.sp-step {
+  position: relative;
+  display: grid;
+  grid-template-columns: 22px minmax(0, 1fr) auto;
+  column-gap: 12px;
+  padding: 7px 0 9px;
+}
+
+.sp-step::before {
+  content: "";
+  position: absolute;
+  top: 31px;
+  bottom: -5px;
+  left: 10.5px;
+  width: 1px;
+  background: var(--sp-line-strong, #57463038);
+}
+
+.sp-step:last-child::before {
+  display: none;
+}
+
+.sp-step-mark {
+  display: grid;
+  grid-row: 1 / span 2;
+  width: 22px;
+  height: 22px;
+  place-items: center;
+  border: 1px solid var(--sp-line-strong, #57463038);
+  border-radius: 50%;
+  background: var(--sp-paper-raised, #fcf8f1);
+  color: var(--sp-ink-2, #62584b);
+  font-size: .75rem;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  line-height: 1;
+}
+
+.sp-step-mark svg {
+  width: 12px;
+  height: 12px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 2.2;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.sp-step-title {
+  grid-column: 2;
+  min-width: 0;
+  color: var(--sp-ink, #2f2923);
+  font-size: var(--sp-text-control, .875rem);
+  font-weight: 600;
+  line-height: 22px;
+}
+
+.sp-step-detail {
+  grid-column: 2;
+  min-width: 0;
+  margin: 0;
+  color: var(--sp-ink-2, #62584b);
+  font-size: var(--sp-text-meta, .8125rem);
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+  user-select: text;
+  -webkit-user-select: text;
+}
+
+.sp-step-aside {
+  grid-row: 1 / span 2;
+  grid-column: 3;
+  align-self: center;
+}
+
+.sp-step[data-state="done"] .sp-step-mark {
+  border-color: var(--sp-tone-ok, #4d7c56);
+  background: var(--sp-tone-ok, #4d7c56);
+  color: var(--sp-action-ink, #fbf8f1);
+}
+
+.sp-step[data-state="current"] .sp-step-mark {
+  border-color: var(--sp-tone-working, #46679f);
+  color: var(--sp-tone-working, #46679f);
+  box-shadow: 0 0 0 3px var(--sp-tone-working-soft, #46679f14);
+}
+
+.sp-step[data-state="error"] .sp-step-mark {
+  border-color: var(--sp-tone-error, #a6473a);
+  background: var(--sp-tone-error, #a6473a);
+  color: var(--sp-action-ink, #fbf8f1);
+}
+
+.sp-step[data-state="todo"] .sp-step-title {
+  color: var(--sp-ink-2, #62584b);
+  font-weight: 500;
+}
+
+.sp-step[data-state="error"] .sp-step-detail {
+  color: var(--sp-tone-error, #a6473a);
+}
+
+/* Lightweight confirm: a small card next to the button that asked. */
+
+.sp-confirm {
+  position: fixed;
+  z-index: 2100;
+  display: grid;
+  gap: 10px;
+  width: min(300px, calc(100vw - 16px));
+  padding: 14px;
+  border: 1px solid var(--sp-line-strong, #57463038);
+  border-radius: var(--sp-radius-l, 10px);
+  background: var(--sp-paper, #f9f3e7);
+  box-shadow: var(--sp-shadow-pop, 0 12px 28px #38271329);
+  color: var(--sp-ink, #2f2923);
+  font-family: var(--sp-font-body, inherit);
+}
+
+.sp-confirm-title {
+  margin: 0;
+  font-size: var(--sp-text-control, .875rem);
+  font-weight: 600;
+  line-height: 1.45;
+}
+
+.sp-confirm-text {
+  margin: 0;
+  color: var(--sp-ink-2, #62584b);
+  font-size: var(--sp-text-meta, .8125rem);
+  line-height: 1.55;
+}
+
+.sp-confirm-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .sp-status[data-tone="working"]::before,
+  .sp-skeleton-line {
+    animation: none;
+  }
+
+  .sp-spinner {
+    animation-duration: 2s;
+  }
+}
+
+:root[data-sp-reduced-motion="true"] .sp-status[data-tone="working"]::before,
+:root[data-sp-reduced-motion="true"] .sp-skeleton-line {
+  animation: none;
+}
+
+:root[data-sp-reduced-motion="true"] .sp-spinner {
+  animation-duration: 2s;
+}

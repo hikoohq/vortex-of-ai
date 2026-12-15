@@ -1,0 +1,535 @@
+import type { BrowserWindow, NativeImage, WebContentsView } from "electron";
+import {
+  callerKey,
+  CORE_QUOTA_CHANGED_EVENT,
+  forbidden,
+  invalidArgument,
+  isOfficialPluginId,
+  NOTIFICATIONS_CHANGED_EVENT,
+  WORKSPACE_SERVICES_CHANGED_EVENT,
+  unavailable,
+  type EmbeddedViewBounds,
+  type ShellCapturedViewImage,
+  type UiPreferences,
+} from "@hikoo-core/ai-law-contracts";
+import { guardNavigation, sameDocument } from "./ipc.js";
+import { capturePageWithTimeout, createCaptureGate, sharedCaptureGate, type CaptureGate } from "./capture-image.js";
+import { SKY_IPC } from "./channels.js";
+import { settleWithin } from "./settle.js";
+
+export interface EmbeddedViewFactory {
+  createView(options: { preloadPath: string; partition: string; official: boolean }): WebContentsView;
+}
+
+export interface MountEmbeddedViewOptions {
+  id: string;
+  url: string;
+  /** Optional plugin ID that scopes IPC calls from this embedded view strictly to that plugin. */
+  pluginId?: string;
+  bounds?: EmbeddedViewBounds;
+  visible?: boolean;
+}
+
+/** Longest a plugin page may take to bind and load before the mount fails with a retryable error. */
+export const MOUNT_TIMEOUT_MS = 15_000;
+const MAIN_APP_VIEW_ID = "plugin-hikoo-as-ai-has-written";
+
+export type ShellOverlayLayer =
+  | "terminal-drawer"
+  | "evaluation-drawer"
+  | "market-publish-drawer"
+  | "notification-center"
+  | "quick-feedback";
+
+export const SHELL_OVERLAY_ORDER: readonly ShellOverlayLayer[] = Object.freeze([
+  "terminal-drawer",
+  "evaluation-drawer",
+  "market-publish-drawer",
+  "notification-center",
+  "quick-feedback",
+]);
+
+export type EmbeddedViewEvent =
+  | { state: "gone"; reason: string; exitCode?: number }
+  | { state: "unresponsive" }
+  | { state: "responsive" }
+  | { state: "reclaimed"; idleMs: number; hash?: string };
+
+interface ManagedView {
+  id: string;
+  pluginId?: string;
+  url: URL;
+  ready: Promise<void>;
+  loaded: boolean;
+  view: WebContentsView;
+  visible: boolean;
+  keepAliveSupported: boolean;
+  keepAlive: boolean;
+  modalOpen: boolean;
+  blockingModalOpen: boolean;
+  hiddenAt?: number;
+  lastActiveAt: number;
+  bounds: EmbeddedViewBounds;
+}
+
+export class EmbeddedViewManager {
+  private readonly hostWindow: BrowserWindow;
+  private readonly preloadPath: string;
+  private readonly createView: EmbeddedViewFactory["createView"];
+  private readonly bindView?: (view: WebContentsView, url: URL, pluginId?: string) => Promise<void>;
+  private readonly encodeCapture?: (image: NativeImage) => string;
+  private readonly captureGate: CaptureGate;
+  private readonly mountTimeoutMs: number;
+  private readonly onViewEvent?: (id: string, event: EmbeddedViewEvent) => void;
+  private readonly onActiveModalChange?: () => void;
+  private readonly reclaimExemptIds: ReadonlySet<string>;
+  private readonly reclaimRetainCount: number;
+  private readonly reclaimIdleMs: number;
+  private readonly reclaimIntervalMs: number;
+  private readonly now: () => number;
+  private reclaimTimer?: ReturnType<typeof setInterval>;
+  private readonly views = new Map<string, ManagedView>();
+  private readonly pendingEvents = new Map<string, Map<string, unknown>>();
+  private readonly overlayViews = new Map<ShellOverlayLayer, WebContentsView>();
+  private activeTarget: "host" | string = "host";
+  private blurTarget: "host" | string | null = null;
+
+  private readonly onHostBlur = (): void => {
+    this.blurTarget = this.activeTarget;
+  };
+
+  private readonly onHostFocus = (): void => {
+    this.restoreFocus();
+  };
+
+  private readonly onHostWebContentsFocus = (): void => {
+    if (this.blurTarget !== null) return;
+    if (!this.hostWindow.isDestroyed() && this.hostWindow.isFocused()) {
+      this.activeTarget = "host";
+    }
+  };
+
+  constructor(options: {
+    window: BrowserWindow;
+    bindView?: (view: WebContentsView, url: URL, pluginId?: string) => Promise<void>;
+    preloadPath: string;
+    createView: EmbeddedViewFactory["createView"];
+    encodeCapture?: (image: NativeImage) => string;
+    captureGate?: CaptureGate;
+    captureTimeoutMs?: number;
+    mountTimeoutMs?: number;
+    /** Called when a mounted page's renderer exits or stops/resumes answering input. */
+    onViewEvent?: (id: string, event: EmbeddedViewEvent) => void;
+    onActiveModalChange?: () => void;
+    reclaimExemptIds?: readonly string[];
+    reclaimRetainCount?: number;
+    reclaimIdleMs?: number;
+    reclaimIntervalMs?: number;
+    now?: () => number;
+  }) {
+    this.hostWindow = options.window;
+    this.bindView = options.bindView;
+    this.preloadPath = options.preloadPath;
+    this.createView = options.createView;
+    this.encodeCapture = options.encodeCapture;
+    this.captureGate = options.captureGate ??
+      (options.captureTimeoutMs ? createCaptureGate({ timeoutMs: options.captureTimeoutMs }) : sharedCaptureGate);
+    this.mountTimeoutMs = options.mountTimeoutMs ?? MOUNT_TIMEOUT_MS;
+    this.onViewEvent = options.onViewEvent;
+    this.onActiveModalChange = options.onActiveModalChange;
+    this.reclaimExemptIds = new Set([MAIN_APP_VIEW_ID, ...(options.reclaimExemptIds ?? [])]);
+    this.reclaimRetainCount = options.reclaimRetainCount ?? 2;
+    this.reclaimIdleMs = options.reclaimIdleMs ?? 5 * 60_000;
+    this.reclaimIntervalMs = options.reclaimIntervalMs ?? 60_000;
+    this.now = options.now ?? Date.now;
+    this.hostWindow.on("blur", this.onHostBlur);
+    this.hostWindow.on("focus", this.onHostFocus);
+    this.hostWindow.webContents.on("focus", this.onHostWebContentsFocus);
+  }
+
+  restoreFocus(): boolean {
+    const target = this.blurTarget ?? this.activeTarget;
+    this.blurTarget = null;
+    if (!target || target === "host") return false;
+    const managed = this.views.get(target);
+    if (!managed || !managed.visible || managed.view.webContents.isDestroyed()) {
+      if (this.activeTarget === target) this.activeTarget = "host";
+      return false;
+    }
+    this.activeTarget = target;
+    managed.view.webContents.focus();
+    return true;
+  }
+
+  async mount(options: MountEmbeddedViewOptions): Promise<{ id: string; url: string }> {
+    const id = options.id.trim();
+    if (!id) throw invalidArgument("Embedded view id must be non-empty.");
+
+    let parsed: URL;
+    try {
+      parsed = new URL(options.url);
+    } catch {
+      throw invalidArgument(`Invalid embedded view URL: ${options.url}`);
+    }
+    if (!["http:", "https:", "vortex:"].includes(parsed.protocol)) {
+      throw forbidden(`Unsupported embedded view protocol: ${parsed.protocol}`);
+    }
+
+    const existing = this.views.get(id);
+    if (existing) {
+      if (!sameDocument(existing.url, parsed.href) || existing.pluginId !== options.pluginId?.trim()) {
+        throw forbidden("View ID is already bound to another document.");
+      }
+      if (options.bounds) this.setBounds(id, options.bounds);
+      if (options.visible === true) this.show(id);
+      else if (options.visible === false) this.hide(id);
+      await existing.ready;
+      return { id, url: existing.url.href };
+    }
+
+    const view = this.createView({
+      preloadPath: this.preloadPath,
+      partition: `persist:vortex-view-${id}`,
+      official: isOfficialPluginId(options.pluginId?.trim()),
+    });
+
+    guardNavigation(view.webContents, parsed);
+
+    const bounds: EmbeddedViewBounds = options.bounds ?? { x: 0, y: 0, width: 0, height: 0 };
+    view.setBackgroundColor?.("#00000000");
+    view.setBounds(bounds);
+    view.setVisible(options.visible !== false);
+    this.hostWindow.contentView.addChildView(view);
+    this.ensureOverlayOnTop();
+
+    const loading = Promise.resolve().then(async () => {
+      await this.bindView?.(view, parsed, options.pluginId?.trim());
+      await view.webContents.loadURL(parsed.href);
+      if (this.views.get(id) !== managed) return;
+      managed.loaded = true;
+      const pending = this.pendingEvents.get(id);
+      this.pendingEvents.delete(id);
+      if (pending) for (const [topic, payload] of pending) this.sendEvent(id, topic, payload);
+    });
+    const now = this.now();
+    const managed: ManagedView = {
+      id,
+      pluginId: options.pluginId?.trim() || undefined,
+      url: parsed,
+      ready: settleWithin(loading, this.mountTimeoutMs, () =>
+        unavailable("插件页面加载超时，请重试。", { viewId: id, timeoutMs: this.mountTimeoutMs })),
+      loaded: false,
+      view,
+      visible: options.visible !== false,
+      keepAliveSupported: false,
+      keepAlive: false,
+      modalOpen: false,
+      blockingModalOpen: false,
+      lastActiveAt: now,
+      bounds,
+    };
+    this.views.set(id, managed);
+    if (!managed.visible) this.pause(managed, now);
+    this.syncReclaimTimer();
+    this.onActiveModalChange?.();
+    const report = (event: EmbeddedViewEvent) => {
+      if (this.views.get(id) === managed) this.onViewEvent?.(id, event);
+    };
+    view.webContents.on("render-process-gone", (_event, details) => {
+      if (this.views.get(id) !== managed) return;
+      this.dispose(id);
+      this.onViewEvent?.(id, { state: "gone", reason: details.reason, exitCode: details.exitCode });
+    });
+    view.webContents.on("unresponsive", () => report({ state: "unresponsive" }));
+    view.webContents.on("responsive", () => report({ state: "responsive" }));
+    view.webContents.on("focus", () => {
+      if (this.blurTarget !== null) return;
+      if (
+        !this.hostWindow.isDestroyed() &&
+        this.hostWindow.isFocused() &&
+        this.views.get(id) === managed &&
+        managed.visible
+      ) {
+        this.activeTarget = id;
+      }
+    });
+
+    try {
+      await managed.ready;
+    } catch (error) {
+      if (this.views.get(id) === managed) this.dispose(id);
+      throw error;
+    }
+    return { id, url: parsed.href };
+  }
+
+  getPluginIdForWebContents(webContentsId: number): string | undefined {
+    for (const managed of this.views.values()) {
+      if (!managed.view.webContents.isDestroyed() && managed.view.webContents.id === webContentsId) {
+        return managed.pluginId;
+      }
+    }
+    return undefined;
+  }
+
+  isVisibleWebContents(webContentsId: number): boolean {
+    for (const managed of this.views.values()) {
+      if (managed.view.webContents.id === webContentsId) return managed.visible && managed.loaded;
+    }
+    return false;
+  }
+
+  previewParentBounds(webContentsId: number): EmbeddedViewBounds | undefined {
+    const managed = [...this.views.values()].find(item => item.view.webContents.id === webContentsId);
+    if (managed?.visible && managed.loaded && !managed.modalOpen) return managed.bounds;
+  }
+
+  sendToWebContents(webContentsId: number, topic: string, payload: unknown): boolean {
+    for (const [id, managed] of this.views) {
+      if (managed.view.webContents.id === webContentsId) return this.sendEvent(id, topic, payload);
+    }
+    return false;
+  }
+
+  setBounds(id: string, bounds: EmbeddedViewBounds): void {
+    const managed = this.views.get(id);
+    if (!managed) return;
+    managed.bounds = {
+      x: Math.round(bounds.x),
+      y: Math.round(bounds.y),
+      width: Math.max(0, Math.round(bounds.width)),
+      height: Math.max(0, Math.round(bounds.height)),
+    };
+    managed.view.setBounds(managed.bounds);
+  }
+
+  show(id: string): void {
+    const managed = this.views.get(id);
+    if (!managed) return;
+    if (!managed.visible) {
+      managed.visible = true;
+      managed.hiddenAt = undefined;
+      managed.lastActiveAt = this.now();
+      managed.view.setVisible(true);
+      this.dispatchEvent(id, "shell.visibility", { visible: true });
+    }
+    this.ensureOverlayOnTop();
+    this.syncReclaimTimer();
+    this.onActiveModalChange?.();
+  }
+
+  hide(id: string): void {
+    const managed = this.views.get(id);
+    if (!managed || !managed.visible) return;
+    managed.visible = false;
+    if (this.activeTarget === id) this.activeTarget = "host";
+    if (this.blurTarget === id) this.blurTarget = null;
+    managed.view.setVisible(false);
+    this.pause(managed, this.now());
+    this.syncReclaimTimer();
+    this.onActiveModalChange?.();
+  }
+
+  private pause(managed: ManagedView, now: number): void {
+    managed.hiddenAt = now;
+    managed.lastActiveAt = now;
+    managed.view.webContents.setBackgroundThrottling?.(true);
+    this.dispatchEvent(managed.id, "shell.visibility", { visible: false });
+  }
+
+  isActiveViewModalOpen(): boolean {
+    const active = this.getVisibleViewInfo();
+    return active !== null && this.views.get(active.id)?.modalOpen === true;
+  }
+
+  isActiveViewBlockingModalOpen(): boolean {
+    const active = this.getVisibleViewInfo();
+    return active !== null && this.views.get(active.id)?.blockingModalOpen === true;
+  }
+
+  setKeepAliveForWebContents(
+    webContentsId: number,
+    keepAlive: boolean,
+    _reason?: string,
+    modalOpen = false,
+    blockingModalOpen = modalOpen,
+  ): void {
+    const managed = [...this.views.values()].find(({ view }) => view.webContents.id === webContentsId);
+    if (!managed) return;
+    if (!managed.visible && managed.keepAlive && !keepAlive) managed.hiddenAt = this.now();
+    const modalChanged = managed.modalOpen !== modalOpen || managed.blockingModalOpen !== blockingModalOpen;
+    managed.keepAliveSupported = true;
+    managed.keepAlive = keepAlive;
+    managed.modalOpen = modalOpen;
+    managed.blockingModalOpen = blockingModalOpen;
+    this.syncReclaimTimer();
+    if (managed.visible && modalChanged) this.onActiveModalChange?.();
+  }
+
+  private reclaimCandidates(): ManagedView[] {
+    return [...this.views.values()]
+      .filter(view => !view.visible && !this.reclaimExemptIds.has(view.id))
+      .sort((a, b) => b.lastActiveAt - a.lastActiveAt)
+      .slice(this.reclaimRetainCount)
+      .filter(view => view.keepAliveSupported && !view.keepAlive);
+  }
+
+  private syncReclaimTimer(): void {
+    const needsTimer = this.reclaimCandidates().length > 0;
+    if (needsTimer && !this.reclaimTimer) {
+      this.reclaimTimer = setInterval(() => this.reclaimIdleViews(), this.reclaimIntervalMs);
+      this.reclaimTimer.unref?.();
+    } else if (!needsTimer && this.reclaimTimer) {
+      clearInterval(this.reclaimTimer);
+      this.reclaimTimer = undefined;
+    }
+  }
+
+  private reclaimIdleViews(): void {
+    const now = this.now();
+    for (const { id, view, hiddenAt } of this.reclaimCandidates()) {
+      if (hiddenAt === undefined || now - hiddenAt < this.reclaimIdleMs) continue;
+      let hash: string | undefined;
+      try { hash = new URL(view.webContents.getURL()).hash; } catch {}
+      const idleMs = Math.max(0, now - hiddenAt);
+      this.dispose(id);
+      this.onViewEvent?.(id, { state: "reclaimed", idleMs, ...(hash ? { hash } : {}) });
+    }
+    this.syncReclaimTimer();
+  }
+
+  setOverlayView(layer: ShellOverlayLayer, view: WebContentsView | null): void {
+    if (view) this.overlayViews.set(layer, view);
+    else this.overlayViews.delete(layer);
+    this.ensureOverlayOnTop();
+  }
+
+  ensureOverlayOnTop(): void {
+    if (this.overlayViews.size === 0 || this.hostWindow.isDestroyed()) return;
+    const ordered: WebContentsView[] = [];
+    for (const layer of SHELL_OVERLAY_ORDER) {
+      const view = this.overlayViews.get(layer);
+      if (view && !view.webContents.isDestroyed()) ordered.push(view);
+    }
+    if (ordered.length === 0) return;
+    const content = this.hostWindow.contentView;
+    const children = content.children;
+    const start = children.length - ordered.length;
+    const alreadyOrdered =
+      start >= 0 && ordered.every((view, index) => children[start + index] === view);
+    if (alreadyOrdered) return;
+    for (const view of ordered) content.addChildView(view);
+  }
+
+  getVisibleViewInfo(): { id: string; bounds: EmbeddedViewBounds } | null {
+    for (const managed of Array.from(this.views.values()).reverse()) {
+      if (managed.visible && !managed.view.webContents.isDestroyed() && managed.bounds.width > 0 && managed.bounds.height > 0)
+        return { id: managed.id, bounds: { ...managed.bounds } };
+    }
+    return null;
+  }
+
+  async capture(id: string, timeoutMs?: number): Promise<ShellCapturedViewImage | null> {
+    const managed = this.views.get(id);
+    if (!managed || !managed.visible || managed.view.webContents.isDestroyed()) return null;
+    if (managed.bounds.width <= 0 || managed.bounds.height <= 0) return null;
+    try {
+      const image = timeoutMs !== undefined
+        ? await capturePageWithTimeout(() => managed.view.webContents.capturePage(), timeoutMs)
+        : await this.captureGate(() => managed.view.webContents.capturePage(), managed.view.webContents.id);
+      if (!image || image.isEmpty() || managed.view.webContents.isDestroyed()) return null;
+      return {
+        dataUrl: this.encodeCapture?.(image) ?? image.toDataURL(),
+        width: managed.bounds.width,
+        height: managed.bounds.height,
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  broadcastPreferences(prefs: UiPreferences): void {
+    for (const managed of this.views.values()) {
+      if (managed.pluginId && !managed.view.webContents.isDestroyed() && sameDocument(managed.url, managed.view.webContents.getURL())) {
+        managed.view.webContents.send(SKY_IPC.PREFS_CHANGED, prefs);
+      }
+    }
+  }
+
+  sendEvent(id: string, topic: string, payload: unknown): boolean {
+    const managed = this.views.get(id);
+    if (!managed) return false;
+    const contents = managed.view.webContents;
+    if (contents.isDestroyed() || !sameDocument(managed.url, contents.getURL())) return false;
+    contents.send(SKY_IPC.EVENT, topic, payload);
+    return true;
+  }
+
+  dispatchEvent(id: string, topic: string, payload: unknown): void {
+    if (this.views.get(id)?.loaded && this.sendEvent(id, topic, payload)) return;
+    let pending = this.pendingEvents.get(id);
+    if (!pending) this.pendingEvents.set(id, (pending = new Map()));
+    pending.set(topic, payload);
+  }
+
+  /** `staggerMs` spaces deliveries out (visible views first) so all pages do not refetch at once. */
+  broadcastEvent(topic: string, payload: unknown, ownerCallerId?: string, staggerMs = 0): void {
+    if (topic === NOTIFICATIONS_CHANGED_EVENT) return;
+    const officialOnly = topic === CORE_QUOTA_CHANGED_EVENT || topic === WORKSPACE_SERVICES_CHANGED_EVENT;
+    const targets = [...this.views.values()]
+      .filter((managed) => managed.pluginId &&
+        (!officialOnly || isOfficialPluginId(managed.pluginId)) &&
+        (!ownerCallerId || ownerCallerId === callerKey({ callerKind: "plugin", callerId: managed.pluginId })))
+      .sort((a, b) => Number(b.visible) - Number(a.visible));
+    targets.forEach((managed, index) => {
+      if (!staggerMs || index === 0) this.sendEvent(managed.id, topic, payload);
+      else setTimeout(() => this.sendEvent(managed.id, topic, payload), index * staggerMs).unref?.();
+    });
+  }
+
+  /** Hides every view, e.g. before the host page reloads and rebuilds its own view state. */
+  hideAll(): void {
+    for (const id of this.views.keys()) this.hide(id);
+  }
+
+  dispose(id: string): void {
+    this.pendingEvents.delete(id);
+    if (this.activeTarget === id) this.activeTarget = "host";
+    if (this.blurTarget === id) this.blurTarget = null;
+    const managed = this.views.get(id);
+    if (!managed) return;
+    this.views.delete(id);
+    try {
+      this.hostWindow.contentView.removeChildView(managed.view);
+    } catch {
+      // ignore if window is already closing
+    }
+    if (!managed.view.webContents.isDestroyed()) {
+      managed.view.webContents.close();
+    }
+    this.syncReclaimTimer();
+    this.onActiveModalChange?.();
+  }
+
+  disposePlugin(pluginId: string): void {
+    for (const view of this.views.values()) if (view.pluginId === pluginId) this.dispose(view.id);
+  }
+
+  disposeAll(): void {
+    if (!this.hostWindow.isDestroyed()) {
+      this.hostWindow.off("blur", this.onHostBlur);
+      this.hostWindow.off("focus", this.onHostFocus);
+      if (!this.hostWindow.webContents.isDestroyed()) {
+        this.hostWindow.webContents.off("focus", this.onHostWebContentsFocus);
+      }
+    }
+    this.activeTarget = "host";
+    this.blurTarget = null;
+    this.pendingEvents.clear();
+    this.overlayViews.clear();
+    for (const id of Array.from(this.views.keys())) {
+      this.dispose(id);
+    }
+    this.syncReclaimTimer();
+  }
+}

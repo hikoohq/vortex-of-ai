@@ -1,0 +1,1198 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Hikoo open resource v1. Select the definition for the directory.",
+  "$defs": {
+    "id": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9-]{0,63}$",
+      "not": {
+        "pattern": "^(con|prn|aux|nul|com[1-9]|lpt[1-9])$"
+      }
+    },
+    "version": {
+      "type": "string",
+      "pattern": "^1(?:\\.\\d+){0,2}$"
+    },
+    "gatewayModelMappings": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["id"],
+        "properties": {
+          "id": { "type": "string", "pattern": "\\S" },
+          "requestModel": { "type": "string", "pattern": "\\S" },
+          "contextLength": { "type": "integer", "minimum": 1 },
+          "maxOutputTokens": { "type": "integer", "minimum": 1 }
+        }
+      }
+    },
+    "providerProtocolEndpoint": {
+      "type": "object",
+      "required": ["upstreamUrl"],
+      "properties": {
+        "upstreamUrl": { "type": "string", "pattern": "^https?://", "format": "uri" },
+        "enabled": { "type": "boolean" },
+        "defaultModel": { "type": "string", "pattern": "\\S" },
+        "models": { "$ref": "#/$defs/gatewayModelMappings" },
+        "headers": { "type": "object", "additionalProperties": { "type": "string" } }
+      }
+    },
+    "gatewayGroupRoute": {
+      "type": "object",
+      "required": ["gatewayId"],
+      "properties": {
+        "gatewayId": { "$ref": "#/$defs/id" },
+        "model": { "type": "string", "pattern": "\\S" },
+        "enabled": { "type": "boolean" }
+      }
+    },
+    "skill": {
+      "type": "object",
+      "required": [
+        "specVersion"
+      ],
+      "properties": {
+        "specVersion": {
+          "$ref": "#/$defs/version"
+        },
+        "name": {
+          "type": "string",
+          "pattern": "\\S"
+        },
+        "tags": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "description": {
+          "type": "string",
+          "pattern": "\\S"
+        },
+        "targetId": {
+          "$ref": "#/$defs/id"
+        }
+      }
+    },
+    "mcp": {
+      "type": "object",
+      "required": [
+        "specVersion"
+      ],
+      "properties": {
+        "specVersion": {
+          "$ref": "#/$defs/version"
+        },
+        "name": {
+          "type": "string",
+          "pattern": "\\S"
+        },
+        "tags": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "description": {
+          "type": "string",
+          "pattern": "\\S"
+        },
+        "targetId": {
+          "$ref": "#/$defs/id"
+        }
+      },
+      "oneOf": [
+        {
+          "required": [
+            "command"
+          ],
+          "properties": {
+            "type": {
+              "const": "stdio"
+            },
+            "command": {
+              "type": "string",
+              "pattern": "\\S"
+            },
+            "args": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "cwd": {
+              "type": "string",
+              "pattern": "\\S"
+            },
+            "env": {
+              "type": "object",
+              "propertyNames": {
+                "type": "string",
+                "minLength": 1,
+                "pattern": "^[^/\\u0000\\r\\n=]+$"
+              },
+              "additionalProperties": {
+                "oneOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "object",
+                    "required": [
+                      "$secret"
+                    ],
+                    "properties": {
+                      "$secret": {
+                        "type": "string",
+                        "pattern": "^mcp/[a-z0-9][a-z0-9-]{0,63}/[^/\\u0000\\r\\n=]+$"
+                      }
+                    }
+                  }
+                ]
+              }
+            }
+          }
+        },
+        {
+          "required": [
+            "type",
+            "url"
+          ],
+          "properties": {
+            "type": {
+              "enum": [
+                "http",
+                "sse"
+              ]
+            },
+            "url": {
+              "type": "string",
+              "pattern": "^https?://",
+              "format": "uri"
+            },
+            "headers": {
+              "type": "object",
+              "propertyNames": {
+                "type": "string",
+                "minLength": 1,
+                "pattern": "^[^/\\u0000\\r\\n=]+$"
+              },
+              "additionalProperties": {
+                "oneOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "object",
+                    "required": [
+                      "$secret"
+                    ],
+                    "properties": {
+                      "$secret": {
+                        "type": "string",
+                        "pattern": "^mcp/[a-z0-9][a-z0-9-]{0,63}/[^/\\u0000\\r\\n=]+$"
+                      }
+                    }
+                  }
+                ]
+              }
+            }
+          }
+        }
+      ]
+    },
+    "combination": {
+      "type": "object",
+      "required": [
+        "specVersion",
+        "name",
+        "items"
+      ],
+      "properties": {
+        "specVersion": {
+          "$ref": "#/$defs/version"
+        },
+        "name": {
+          "type": "string",
+          "pattern": "\\S"
+        },
+        "tags": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "description": {
+          "type": "string",
+          "pattern": "\\S"
+        },
+        "items": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": [
+              "kind",
+              "id"
+            ],
+            "properties": {
+              "kind": {
+                "enum": [
+                  "skill",
+                  "mcp"
+                ]
+              },
+              "id": {
+                "$ref": "#/$defs/id"
+              },
+              "version": {
+                "type": "string"
+              }
+            }
+          }
+        }
+      }
+    },
+    "harness": {
+      "type": "object",
+      "required": [
+        "specVersion",
+        "id",
+        "targetId",
+        "entryPath"
+      ],
+      "properties": {
+        "specVersion": {
+          "$ref": "#/$defs/version"
+        },
+        "name": {
+          "type": "string",
+          "pattern": "\\S"
+        },
+        "tags": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "description": {
+          "type": "string",
+          "pattern": "\\S"
+        },
+        "id": {
+          "$ref": "#/$defs/id"
+        },
+        "targetId": {
+          "$ref": "#/$defs/id"
+        },
+        "entryPath": {
+          "type": "string",
+          "pattern": "\\S"
+        },
+        "label": {
+          "type": "string",
+          "pattern": "\\S"
+        }
+      }
+    },
+    "selection": {
+      "type": "object",
+      "required": [
+        "kind",
+        "id"
+      ],
+      "properties": {
+        "kind": {
+          "enum": [
+            "skill",
+            "mcp",
+            "combination"
+          ]
+        },
+        "id": {
+          "$ref": "#/$defs/id"
+        },
+        "version": {
+          "type": "string"
+        }
+      }
+    },
+    "identity": {
+      "type": "object",
+      "required": [
+        "specVersion",
+        "harness"
+      ],
+      "not": {
+        "required": ["gateway", "accountId"],
+        "properties": { "gateway": { "pattern": "\\S" } }
+      },
+      "properties": {
+        "specVersion": {
+          "$ref": "#/$defs/version"
+        },
+        "name": {
+          "type": "string",
+          "pattern": "\\S"
+        },
+        "description": {
+          "type": "string",
+          "pattern": "\\S"
+        },
+        "tags": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "harness": {
+          "$ref": "#/$defs/id"
+        },
+        "model": {
+          "type": "string"
+        },
+        "reasoningEffort": {
+          "type": "string"
+        },
+        "contextWindowTokens": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        },
+        "permissionMode": {
+          "enum": ["inherit", "read-only", "edits", "full-access"]
+        },
+        "systemPrompt": {
+          "type": "string"
+        },
+        "tools": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/selection"
+          }
+        },
+        "gateway": {
+          "type": "string"
+        },
+        "accountId": {
+          "$ref": "#/$defs/id"
+        }
+      }
+    },
+    "gateway": {
+      "type": "object",
+      "required": [
+        "specVersion"
+      ],
+      "properties": {
+        "specVersion": {
+          "$ref": "#/$defs/version"
+        },
+        "name": {
+          "type": "string",
+          "pattern": "\\S"
+        },
+        "description": {
+          "type": "string",
+          "pattern": "\\S"
+        },
+        "tags": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "categories": { "type": "array", "maxItems": 16, "items": { "type": "string", "minLength": 1, "maxLength": 40 } },
+        "entryKind": {
+          "enum": [
+            "provider",
+            "group",
+            "external"
+          ]
+        },
+        "protocol": {
+          "enum": [
+            "openai-chat",
+            "openai-responses",
+            "anthropic-messages"
+          ]
+        },
+        "defaultModel": {
+          "type": "string",
+          "pattern": "\\S"
+        },
+        "timeoutMs": {
+          "type": "integer",
+          "minimum": 5000,
+          "maximum": 600000
+        }
+      },
+      "oneOf": [
+        {
+          "required": [
+            "upstreamUrl",
+            "protocol"
+          ],
+          "properties": {
+            "entryKind": {
+              "const": "provider"
+            },
+            "upstreamUrl": {
+              "type": "string",
+              "pattern": "^https?://",
+              "format": "uri"
+            },
+            "authMode": {
+              "enum": [
+                "api-key",
+                "none"
+              ]
+            },
+            "authHeader": {
+              "type": "string",
+              "pattern": "^[!#$%&'*+\\-.^_`|~0-9A-Za-z]+$"
+            },
+            "authPrefix": {
+              "type": "string"
+            },
+            "headers": {
+              "type": "object",
+              "additionalProperties": {
+                "type": "string"
+              }
+            },
+            "models": {
+              "$ref": "#/$defs/gatewayModelMappings"
+            },
+            "endpoints": {
+              "type": "object",
+              "propertyNames": { "enum": ["openai-chat", "openai-responses", "anthropic-messages"] },
+              "additionalProperties": { "$ref": "#/$defs/providerProtocolEndpoint" }
+            },
+            "adapter": {
+              "type": "string",
+              "pattern": "^[a-z0-9][a-z0-9._/-]{0,127}$"
+            },
+            "proxy": {
+              "type": "object",
+              "required": [
+                "mode"
+              ],
+              "properties": {
+                "mode": {
+                  "enum": [
+                    "default",
+                    "direct",
+                    "node",
+                    "custom"
+                  ]
+                },
+                "nodeId": { "$ref": "#/$defs/id" },
+                "url": {
+                  "type": "string",
+                  "pattern": "^(https?|socks5h?)://"
+                }
+              },
+              "allOf": [
+                {
+                  "if": { "properties": { "mode": { "const": "node" } } },
+                  "then": { "required": ["nodeId"] },
+                  "else": { "not": { "required": ["nodeId"] } }
+                },
+                {
+                  "if": { "properties": { "mode": { "const": "custom" } } },
+                  "then": { "required": ["url"] },
+                  "else": { "not": { "required": ["url"] } }
+                }
+              ]
+            }
+          }
+        },
+        {
+          "required": ["entryKind"],
+          "not": { "required": ["endpoints"] },
+          "anyOf": [
+            { "required": ["routes"], "properties": { "routes": { "minItems": 1 } } },
+            { "required": ["virtualModels"], "properties": { "virtualModels": { "minItems": 1 } } }
+          ],
+          "properties": {
+            "entryKind": {
+              "const": "group"
+            },
+            "strategy": {
+              "enum": [
+                "priority",
+                "round-robin",
+                "smart-reset"
+              ]
+            },
+            "routes": {
+              "type": "array",
+              "items": { "$ref": "#/$defs/gatewayGroupRoute" }
+            },
+            "virtualModels": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "required": ["id", "routes"],
+                "properties": {
+                  "id": { "type": "string", "pattern": "\\S" },
+                  "displayName": { "type": "string", "pattern": "\\S" },
+                  "exposed": { "type": "boolean" },
+                  "strategy": { "enum": ["priority", "round-robin", "smart-reset"] },
+                  "routes": {
+                    "type": "array",
+                    "minItems": 1,
+                    "items": { "$ref": "#/$defs/gatewayGroupRoute" }
+                  }
+                }
+              }
+            },
+            "failover": {
+              "type": "object",
+              "properties": {
+                "cooldownMs": {
+                  "type": "integer",
+                  "minimum": 5000,
+                  "maximum": 600000
+                },
+                "maxAttempts": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 10
+                },
+                "retryableStatuses": {
+                  "type": "array",
+                  "minItems": 1,
+                  "items": {
+                    "type": "integer",
+                    "minimum": 400,
+                    "maximum": 599
+                  }
+                }
+              }
+            }
+          }
+        },
+        {
+          "required": ["entryKind", "protocol", "endpoint"],
+          "properties": {
+            "entryKind": { "const": "external" },
+            "endpoint": { "type": "string", "pattern": "^https?://[^/?#@\\s]+(?:/[^?#\\s]*)?$", "format": "uri" },
+            "models": { "$ref": "#/$defs/gatewayModelMappings" },
+            "apiKey": {
+              "type": "object",
+              "required": ["$secret"],
+              "properties": { "$secret": { "type": "string", "pattern": "^gateway/[a-z0-9][a-z0-9-]{0,63}/apiKey$" } },
+              "additionalProperties": false
+            }
+          },
+          "not": {
+            "anyOf": [
+              { "required": ["upstreamUrl"] }, { "required": ["authMode"] }, { "required": ["subscriptionTarget"] },
+              { "required": ["authHeader"] }, { "required": ["authPrefix"] }, { "required": ["headers"] },
+              { "required": ["endpoints"] }, { "required": ["adapter"] }, { "required": ["proxy"] },
+              { "required": ["routes"] }, { "required": ["virtualModels"] }, { "required": ["strategy"] },
+              { "required": ["failover"] }
+            ]
+          }
+        }
+      ]
+    },
+    "stringList": { "type": "array", "items": { "type": "string" } },
+    "resourceTagMap": { "type": "object", "additionalProperties": { "$ref": "#/$defs/stringList" } },
+    "userTags": {
+      "type": "object", "required": ["specVersion", "items"],
+      "properties": {
+        "specVersion": { "const": "1" }, "migratedLegacy": { "type": "boolean" },
+        "items": { "$ref": "#/$defs/resourceTagMap" }, "categories": { "$ref": "#/$defs/resourceTagMap" }
+      }
+    },
+    "networkRouting": {
+      "type": "object", "required": ["specVersion", "nodes", "rules"],
+      "properties": {
+        "specVersion": { "const": "1" }, "defaultNodeId": { "$ref": "#/$defs/id" },
+        "harnessLockdown": { "type": "boolean" }, "marketMirrorUrl": { "type": "string", "pattern": "^https://" },
+        "nodes": {
+          "type": "array",
+          "items": {
+            "type": "object", "required": ["id", "name", "protocol", "host", "port"],
+            "properties": {
+              "id": { "$ref": "#/$defs/id" }, "name": { "type": "string", "pattern": "\\S", "maxLength": 120 },
+              "protocol": { "enum": ["http", "https", "socks5", "socks5h", "vless", "vmess", "trojan", "ss"] },
+              "host": { "type": "string", "pattern": "\\S" }, "port": { "type": "integer", "minimum": 1, "maximum": 65535 },
+              "hasAuth": { "type": "boolean" }, "enabled": { "type": "boolean" }, "xray": { "type": "object" }
+            },
+            "not": { "anyOf": [{ "required": ["username"] }, { "required": ["password"] }, { "required": ["uuid"] }] }
+          }
+        },
+        "rules": {
+          "type": "array",
+          "items": {
+            "type": "object", "required": ["id", "kind", "label", "domains", "nodeId"],
+            "properties": {
+              "id": { "$ref": "#/$defs/id" }, "kind": { "enum": ["provider", "channel", "custom"] },
+              "label": { "type": "string", "pattern": "\\S", "maxLength": 120 },
+              "domains": { "type": "array", "minItems": 1, "items": { "type": "string", "pattern": "\\S" } },
+              "nodeId": { "$ref": "#/$defs/id" }, "enabled": { "type": "boolean" }
+            }
+          }
+        }
+      }
+    },
+    "echoSources": {
+      "type": "object", "required": ["specVersion"],
+      "properties": {
+        "specVersion": { "$ref": "#/$defs/version" },
+        "includeStandalone": { "type": "boolean", "default": true }, "includeNative": { "type": "boolean", "default": true },
+        "disabledWorkspaces": { "type": "array", "items": { "$ref": "#/$defs/id" } },
+        "disabledTargets": { "type": "array", "items": { "$ref": "#/$defs/id" } }
+      }
+    },
+    "echoMeta": {
+      "type": "object", "required": ["specVersion"],
+      "properties": {
+        "specVersion": { "$ref": "#/$defs/version" },
+        "entries": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "object", "properties": { "note": { "type": "string" }, "updatedAt": { "type": "string" } }
+          }
+        }
+      }
+    },
+    "knowledgeFrontmatter": {
+      "type": "object", "required": ["source", "createdAt"],
+      "properties": {
+        "source": { "enum": ["manual", "workspace", "echoes"] }, "createdAt": { "type": "string" },
+        "updatedAt": { "type": "string" }, "provider": { "type": "string" }, "topic": { "type": "string" },
+        "sessions": { "$ref": "#/$defs/stringList" }, "tags": { "$ref": "#/$defs/stringList" }
+      }
+    },
+    "historian": {
+      "$ref": "#/$defs/workspaceHistorianConfig", "required": ["specVersion"],
+      "properties": { "specVersion": { "$ref": "#/$defs/version" } }
+    },
+    "workspace": {
+      "type": "object",
+      "required": [
+        "specVersion",
+        "name",
+        "rootPath"
+      ],
+      "properties": {
+        "specVersion": {
+          "$ref": "#/$defs/version"
+        },
+        "name": {
+          "type": "string",
+          "pattern": "\\S"
+        },
+        "description": {
+          "type": "string",
+          "pattern": "\\S"
+        },
+        "tags": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "rootPath": {
+          "type": "string",
+          "pattern": "\\S"
+        }
+      }
+    },
+    "workspaceHistorianConfig": {
+      "type": "object", "not": { "required": ["identityId", "harnessId"] },
+      "properties": {
+        "enabled": { "type": "boolean" }, "promptOnClose": { "type": "boolean" },
+        "identityId": { "$ref": "#/$defs/id" }, "harnessId": { "$ref": "#/$defs/id" },
+        "overrideName": { "type": "string", "pattern": "^(?![\\s\\S]*[\\u0000-\\u001f\\u007f-\\u009f\\u2028\\u2029])\\s*\\S(?:.{0,78}\\S)?\\s*$" },
+        "overrideAvatar": { "type": "string", "pattern": "^(?:avatar://(?![^/]*\\.\\.)[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}\\.(?:png|jpe?g|webp)$|https://[^/?#\\s@]+(?:[/?#]|$)|data:image/(?:png|jpeg|webp);base64,[A-Za-z0-9+/]+=*$)" },
+        "autoIntervalMinutes": { "type": "integer", "minimum": 0, "maximum": 10080 },
+        "repoDocsRelPath": { "type": "string", "pattern": "^(?!\\s*(?:/|[A-Za-z]:))(?![\\s\\S]*\\.\\.)[^\\\\\\u0000-\\u001f\\u007f-\\u009f]*$" },
+        "defaultInstruction": { "type": "string", "maxLength": 400, "pattern": "^[^\\u0000-\\u0008\\u000b\\u000c\\u000e-\\u001f\\u007f-\\u009f]*$" }
+      }
+    },
+    "workspaceServicePortNumber": { "type": "integer", "minimum": 1024, "maximum": 65535 },
+    "workspacePortRange": {
+      "type": "object",
+      "required": ["start", "end"],
+      "description": "Inclusive range. The reader also verifies that start is at most end.",
+      "properties": {
+        "start": { "$ref": "#/$defs/workspaceServicePortNumber" },
+        "end": { "$ref": "#/$defs/workspaceServicePortNumber" }
+      }
+    },
+    "workspaceServiceEnvKey": {
+      "type": "string",
+      "pattern": "^[A-Za-z_][A-Za-z0-9_]{0,63}$",
+      "description": "Reserved keys are rejected case-insensitively by the reader."
+    },
+    "workspaceService": {
+      "type": "object",
+      "required": ["id", "name", "command"],
+      "properties": {
+        "id": { "$ref": "#/$defs/id" },
+        "name": { "type": "string", "pattern": "^(?![\\s\\S]*[\\u0000-\\u001f\\u007f-\\u009f\\u2028\\u2029])\\s*\\S(?:.{0,78}\\S)?\\s*$" },
+        "command": {
+          "oneOf": [
+            { "type": "string", "maxLength": 2048, "pattern": "^(?![\\s\\S]*\\u0000)[\\s\\S]*\\S" },
+            {
+              "type": "array", "minItems": 1, "maxItems": 64,
+              "prefixItems": [{ "type": "string", "pattern": "^(?!.*[\\u0000-\\u001f\\u007f-\\u009f])[^\\u0000-\\u001f\\u007f-\\u009f]*\\S[^\\u0000-\\u001f\\u007f-\\u009f]*$" }],
+              "items": { "type": "string", "pattern": "^[^\\u0000]*$" }
+            }
+          ]
+        },
+        "cwd": {
+          "type": "string",
+          "pattern": "^(?:|(?![A-Za-z]:)(?!.*(?:^|/)\\.{1,2}(?:/|$))[^/\\\\\\u0000-\\u001f\\u007f-\\u009f]+(?:/[^/\\\\\\u0000-\\u001f\\u007f-\\u009f]+)*)$"
+        },
+        "env": {
+          "type": "object",
+          "maxProperties": 64,
+          "propertyNames": { "$ref": "#/$defs/workspaceServiceEnvKey" },
+          "additionalProperties": { "type": "string", "maxLength": 4096, "pattern": "^[^\\u0000]*$" }
+        },
+        "port": {
+          "type": "object",
+          "properties": {
+            "preferred": { "$ref": "#/$defs/workspaceServicePortNumber" },
+            "envVar": { "$ref": "#/$defs/workspaceServiceEnvKey" },
+            "protocol": { "enum": ["http", "https", "tcp"] }
+          }
+        },
+        "urlTemplate": { "type": "string", "maxLength": 512, "pattern": "^(?:https?|tcp)://[^\\u0000-\\u001f\\u007f-\\u009f]*$" },
+        "healthPath": { "type": "string", "maxLength": 256, "pattern": "^/[^\\s\\u0000-\\u001f\\u007f-\\u009f]*$" },
+        "autoStart": { "type": "boolean" }
+      }
+    },
+    "workspaceFile": {
+      "type": "object",
+      "required": [
+        "specVersion",
+        "id",
+        "name",
+        "repos"
+      ],
+      "properties": {
+        "specVersion": {
+          "$ref": "#/$defs/version"
+        },
+        "id": {
+          "$ref": "#/$defs/id"
+        },
+        "name": {
+          "type": "string",
+          "pattern": "\\S"
+        },
+        "description": { "type": "string" },
+        "archived": { "type": "boolean" },
+        "cowPolicy": { "enum": ["auto", "copy"] },
+        "clonedPaths": {
+          "type": "array",
+          "maxItems": 256,
+          "items": {
+            "type": "object",
+            "required": ["path", "clonedFrom", "clonedAt"],
+            "properties": {
+              "path": {
+                "type": "string",
+                "pattern": "^(?!\\.hikoo(?:/|$))(?![A-Za-z]:)(?!.*(?:^|/)\\.{1,2}(?:/|$))[^/\\\\\\u0000-\\u001f\\u007f-\\u009f]+(?:/[^/\\\\\\u0000-\\u001f\\u007f-\\u009f]+)*$"
+              },
+              "clonedFrom": { "type": "string", "pattern": "^(?:/|[A-Za-z]:[/\\\\]|\\\\\\\\)" },
+              "clonedAt": { "type": "string", "format": "date-time" }
+            }
+          }
+        },
+        "defaultClonePaths": { "type": "array", "maxItems": 32, "items": { "type": "string", "pattern": "\\S" } },
+        "exportExcludes": { "type": "array", "maxItems": 64, "items": { "type": "string", "pattern": "\\S" } },
+        "historian": { "$ref": "#/$defs/workspaceHistorianConfig" },
+        "portRange": { "$ref": "#/$defs/workspacePortRange" },
+        "services": {
+          "type": "array", "maxItems": 32,
+          "description": "Each service ID must be unique within the workspace.",
+          "items": { "$ref": "#/$defs/workspaceService" }
+        },
+        "sandbox": {
+          "type": "object",
+          "properties": {
+            "enabled": { "type": "boolean" },
+            "extraWritePaths": { "type": "array", "maxItems": 32, "items": { "type": "string" } }
+          }
+        },
+        "repos": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": [
+              "id",
+              "path"
+            ],
+            "properties": {
+              "id": {
+                "$ref": "#/$defs/id"
+              },
+              "path": {
+                "type": "string",
+                "pattern": "\\S"
+              },
+              "defaultBranch": {
+                "type": "string",
+                "pattern": "\\S"
+              }
+            }
+          }
+        }
+      }
+    },
+    "group": {
+      "type": "object",
+      "required": [
+        "specVersion",
+        "name",
+        "leadMemberId",
+        "members",
+        "rules"
+      ],
+      "properties": {
+        "specVersion": {
+          "$ref": "#/$defs/version"
+        },
+        "name": {
+          "type": "string",
+          "pattern": "\\S"
+        },
+        "avatar": { "type": "string", "pattern": "^(?:avatar://(?![^/]*\\.\\.)[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}\\.(?:png|jpe?g|webp)$|https://[^/?#\\s@]+(?:[/?#]|$)|data:image/(?:png|jpeg|webp);base64,[A-Za-z0-9+/]+=*$)" },
+        "leadMemberId": {
+          "$ref": "#/$defs/id"
+        },
+        "members": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": [
+              "id",
+              "name",
+              "role"
+            ],
+            "properties": {
+              "id": {
+                "$ref": "#/$defs/id"
+              },
+              "name": {
+                "type": "string",
+                "pattern": "\\S"
+              },
+              "identity": {
+                "$ref": "#/$defs/id"
+              },
+              "harness": {
+                "$ref": "#/$defs/id"
+              },
+              "role": {
+                "type": "string"
+              },
+              "instructions": {
+                "type": "string"
+              },
+              "tools": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/$defs/selection"
+                }
+              },
+              "cwd": {
+                "type": "string",
+                "pattern": "\\S"
+              }
+            },
+            "oneOf": [
+              {
+                "required": [
+                  "identity"
+                ],
+                "not": {
+                  "required": [
+                    "harness"
+                  ]
+                }
+              },
+              {
+                "required": [
+                  "harness"
+                ],
+                "not": {
+                  "required": [
+                    "identity"
+                  ]
+                }
+              }
+            ]
+          }
+        },
+        "sharedTools": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/selection"
+          }
+        },
+        "rules": {
+          "type": "string"
+        }
+      }
+    },
+    "cursors": {
+      "type": "object",
+      "propertyNames": {
+        "$ref": "#/$defs/id"
+      },
+      "additionalProperties": {
+        "type": "integer",
+        "minimum": 0,
+        "maximum": 9007199254740991
+      }
+    },
+    "sessionIndex": {
+      "type": "object",
+      "required": [
+        "specVersion",
+        "current",
+        "records"
+      ],
+      "properties": {
+        "specVersion": {
+          "$ref": "#/$defs/version"
+        },
+        "current": {
+          "type": "string",
+          "pattern": "\\S"
+        },
+        "records": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": [
+              "id",
+              "harnessId",
+              "targetId",
+              "harnessDir",
+              "nativeSessionId",
+              "createdAt"
+            ],
+            "properties": {
+              "id": {
+                "type": "string",
+                "pattern": "\\S"
+              },
+              "identity": {
+                "$ref": "#/$defs/id"
+              },
+              "harness": {
+                "$ref": "#/$defs/id"
+              },
+              "harnessId": {
+                "$ref": "#/$defs/id"
+              },
+              "targetId": {
+                "$ref": "#/$defs/id"
+              },
+              "harnessDir": {
+                "type": "string",
+                "pattern": "\\S"
+              },
+              "nativeSessionId": {
+                "type": "string",
+                "pattern": "\\S"
+              },
+              "createdAt": {
+                "type": "string",
+                "format": "date-time"
+              }
+            },
+            "oneOf": [
+              {
+                "required": [
+                  "identity"
+                ],
+                "not": {
+                  "required": [
+                    "harness"
+                  ]
+                }
+              },
+              {
+                "required": [
+                  "harness"
+                ],
+                "not": {
+                  "required": [
+                    "identity"
+                  ]
+                }
+              }
+            ]
+          }
+        }
+      }
+    },
+    "event": {
+      "type": "object",
+      "required": [
+        "seq",
+        "id",
+        "ts"
+      ],
+      "properties": {
+        "seq": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        },
+        "id": {
+          "type": "string",
+          "pattern": "\\S"
+        },
+        "ts": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "oneOf": [
+        {
+          "type": "object",
+          "required": [
+            "type",
+            "from",
+            "text",
+            "mentions",
+            "rootUserMessageId"
+          ],
+          "properties": {
+            "type": {
+              "const": "message"
+            },
+            "from": {
+              "$ref": "#/$defs/id"
+            },
+            "text": {
+              "type": "string",
+              "pattern": "\\S"
+            },
+            "mentions": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/id"
+              }
+            },
+            "rootUserMessageId": {
+              "type": "string",
+              "pattern": "\\S"
+            },
+            "handledMessageId": {
+              "type": "string",
+              "pattern": "\\S"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "type",
+            "from",
+            "messageId"
+          ],
+          "properties": {
+            "type": {
+              "const": "ack"
+            },
+            "from": {
+              "$ref": "#/$defs/id"
+            },
+            "messageId": {
+              "type": "string",
+              "pattern": "\\S"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "type",
+            "messageId",
+            "to",
+            "status",
+            "auto"
+          ],
+          "properties": {
+            "type": {
+              "const": "delivery"
+            },
+            "messageId": {
+              "type": "string",
+              "pattern": "\\S"
+            },
+            "to": {
+              "$ref": "#/$defs/id"
+            },
+            "status": {
+              "enum": [
+                "queued",
+                "delivered",
+                "unverified",
+                "failed"
+              ]
+            },
+            "auto": {
+              "type": "boolean"
+            },
+            "reason": {
+              "type": "string",
+              "pattern": "\\S"
+            }
+          }
+        }
+      ]
+    }
+  },
+  "anyOf": [
+    {
+      "$ref": "#/$defs/skill"
+    },
+    {
+      "$ref": "#/$defs/mcp"
+    },
+    {
+      "$ref": "#/$defs/combination"
+    },
+    {
+      "$ref": "#/$defs/harness"
+    },
+    {
+      "$ref": "#/$defs/identity"
+    },
+    {
+      "$ref": "#/$defs/gateway"
+    },
+    {
+      "$ref": "#/$defs/workspace"
+    },
+    {
+      "$ref": "#/$defs/workspaceFile"
+    },
+    {
+      "$ref": "#/$defs/group"
+    },
+    {
+      "$ref": "#/$defs/event"
+    },
+    {
+      "$ref": "#/$defs/cursors"
+    },
+    {
+      "$ref": "#/$defs/sessionIndex"
+    }
+  ]
+}

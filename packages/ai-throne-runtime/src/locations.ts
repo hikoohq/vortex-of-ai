@@ -1,0 +1,273 @@
+import { lstat, realpath, rm } from "node:fs/promises";
+import { homedir } from "node:os";
+import { delimiter, dirname, extname, isAbsolute, join, resolve } from "node:path";
+import { DETAIL_CODES, failedPrecondition, invalidArgument, notSupported, supportsEmbeddedTerminal, type HarnessAdapter, type HarnessInstallation,
+  type RpcCallContext } from "@hikoo-core/ai-law-contracts";
+import { checkId, object, readCatalog, readResource, resolveIdentity, resolveSessionRoute, worktreePath,
+  type Harness, type IdentityRef, type SessionRoute } from "@hikoo-core/ai-scroll-spec";
+import { buildIsolatedEnv, findPathExecutables, runProcess } from "@hikoo-core/ai-tide-core";
+import { ensureSessionProfile, sessionProfile, type Services } from "./session-helpers.js";
+import { ensureMemberDirectory, existingLocation, memberWorkspace, workspaceMember } from "./session-records.js";
+
+import { planBrowser, writeBrowserLauncher, writeLauncher } from "./launchers.js";
+import type { HarnessAccountManager } from "./harness-accounts.js";
+import type { EmbeddedTerminals } from "./pty-manager.js";
+import { terminalPlatformUnsupported } from "./pty-session.js";
+import { discoverDefaultWindowsTerminal, launchWindowsTerminal, openExternalTui } from "./terminal-apps.js";
+
+export { writeLauncher } from "./launchers.js";
+
+export async function openExternalAt(cwd: string) {
+  if (!isAbsolute(cwd)) throw invalidArgument("Terminal cwd must be absolute.");
+  const dir = await realpath(cwd);
+  if (!(await lstat(dir)).isDirectory()) throw invalidArgument("Terminal cwd must be a directory.");
+  const opened = process.platform === "win32"
+    ? await launchWindowsTerminal(await discoverDefaultWindowsTerminal(), dir)
+    : (await runProcess("open", ["-a", "Terminal", dir])).code === 0;
+  if (!opened) throw failedPrecondition("Could not open the system terminal.");
+  return { opened: true as const, mode: "external" as const };
+}
+
+const identifier = (value: unknown, field: string) => {
+  try { return checkId(value); } catch { throw invalidArgument("Invalid " + field + "."); }
+};
+function requireNativeDesktop(route: SessionRoute) {
+  if (route.mode === "gateway")
+    throw failedPrecondition(
+      "Gateway-routed identities use an isolated local gateway endpoint and cannot be opened directly in the native desktop app.",
+      { code: "GATEWAY_DESKTOP_UNSUPPORTED", gatewayId: route.gatewayId },
+    );
+  if (route.mode === "account" || route.mode === "account-pool")
+    throw failedPrecondition("Open the managed Harness account in a terminal.", { code: DETAIL_CODES.IDENTITY_DESKTOP_UNSUPPORTED });
+}
+export class Locations {
+  constructor(private readonly home: string, private readonly privateRoot: string,
+    private readonly adapterFor: (target: string) => HarnessAdapter,
+    private readonly confirm: (harness: Harness) => Promise<{ entry: string }>,
+    private readonly accounts: HarnessAccountManager,
+    private readonly chase: Services["chase"],
+    private readonly terminals?: EmbeddedTerminals) {}
+  async openBrowser(params: Record<string, unknown>) {
+    if (Object.keys(params).some((key) => key !== "identity")) throw invalidArgument("Expected a saved identity.");
+    let identity: string;
+    try { identity = checkId(params.identity); } catch { throw invalidArgument("Invalid identity."); }
+    await readResource(this.home, "identity", identity);
+    const plan = await planBrowser(this.home, identity), result = await runProcess("open", [...plan.args, "about:blank"]);
+    if (result.code !== 0) throw failedPrecondition("Could not open the identity browser.");
+    return { ...plan, warnings: plan.isolated ? [] : [{ code: "BROWSER_NOT_ISOLATED" }] };
+  }
+  private async resolveTarget(params: Record<string, unknown>, actionLabel: string, allowCwd = false) {
+    const worktreeLocation = params.worktree !== undefined;
+    const memberLocation = params.workspaceId !== undefined || params.memberId !== undefined;
+    const allowed = worktreeLocation ? ["workspaceId", "worktree", "identity", "harness"]
+      : memberLocation ? ["workspaceId", "memberId"] : allowCwd ? ["identity", "harness", "cwd"] : ["identity", "harness"];
+    if (Object.keys(params).some((key) => !allowed.includes(key))) throw invalidArgument("Unsupported location parameter.");
+    let ref: IdentityRef, cwd = homedir(), root: string | undefined;
+    let member: { root: string; workspaceId: string; memberId: string } | undefined;
+    if (!worktreeLocation && memberLocation) {
+      const m = await workspaceMember(this.home, identifier(params.workspaceId, "workspaceId"), identifier(params.memberId, "memberId"));
+      ref = m.member.identity ? { identity: m.member.identity } : { harness: m.member.harness! };
+      cwd = resolve(m.root, m.member.cwd ?? ".");
+      root = m.root;
+      member = { root, workspaceId: m.registration.id, memberId: m.member.id };
+    } else {
+      if ((params.identity !== undefined) === (params.harness !== undefined)) throw invalidArgument("Expected exactly one identity or harness.");
+      ref = params.identity !== undefined ? { identity: identifier(params.identity, "identity") } : { harness: identifier(params.harness, "harness") };
+      if (worktreeLocation) {
+        const worktree = object(params.worktree, "worktree"), proto = Object.getPrototypeOf(worktree);
+        if ((proto !== Object.prototype && proto !== null) || Object.keys(worktree).some(key => key !== "memberId" && key !== "repoId"))
+          throw invalidArgument("Expected worktree memberId and repoId.");
+        const workspaceId = identifier(params.workspaceId, "workspaceId");
+        const member = identifier(worktree.memberId, "worktree.memberId"), repo = identifier(worktree.repoId, "worktree.repoId");
+        const workspace = await memberWorkspace(this.home, workspaceId);
+        root = await realpath(workspace.root);
+        cwd = await existingLocation(root, worktreePath(root, member, repo));
+        if (cwd === root || !await lstat(join(cwd, ".git")).then(info => info.isFile(), () => false))
+          throw failedPrecondition("Expected a linked Git worktree.", { code: "WORKTREE_NOT_LINKED" });
+      } else if (params.cwd !== undefined) {
+        if (typeof params.cwd !== "string" || !isAbsolute(params.cwd)) throw invalidArgument("Desktop cwd must be absolute.");
+        const directory = await realpath(params.cwd).catch(() => undefined);
+        if (!directory || !(await lstat(directory).catch(() => undefined))?.isDirectory())
+          throw invalidArgument("Desktop cwd must be a directory.");
+        cwd = directory;
+      }
+    }
+    const resolved = resolveIdentity((await readCatalog(this.home)).resources, ref);
+    if (resolved.issues.some((issue) => issue.severity === "error")) throw failedPrecondition(`Resolve identity issues before ${actionLabel}.`, { issues: resolved.issues });
+    const harness = resolved.harness!;
+    return { harness, identity: resolved.identity, route: resolveSessionRoute(resolved.identity), cwd, member, root };
+  }
+  private async location(params: Record<string, unknown>) {
+    const target = await this.resolveTarget(params, "opening a terminal");
+    if (target.route.mode === "gateway") {
+      throw failedPrecondition(
+        "This identity uses a model gateway and does not use native CLI subscription login. Configure gateway credentials in Gate of AI.",
+        { code: DETAIL_CODES.GATEWAY_LOGIN_NOT_APPLICABLE, gatewayId: target.route.gatewayId },
+      );
+    }
+    const { entry } = await this.confirm(target.harness);
+    const adapter = this.adapterFor(target.harness.targetId);
+    const installation = await adapter.probe(entry);
+    if (!installation.available) throw failedPrecondition("Harness installation is unavailable.");
+    return this.prepareLocation(target, adapter, installation, entry);
+  }
+  private async prepareLocation(target: Awaited<ReturnType<Locations["resolveTarget"]>>, adapter: HarnessAdapter, installation: HarnessInstallation,
+    entry = target.harness.entryPath) {
+    const poolAccount = target.route.mode === "account-pool"
+      ? await this.accounts.selectPoolAccount(adapter, installation, target.identity?.model) : undefined;
+    const accountId = target.route.mode === "account" ? target.route.accountId : poolAccount?.id;
+    const prepare = async () => {
+      const profile = await sessionProfile({ home: this.home, privateRoot: this.privateRoot, accounts: this.accounts },
+        adapter, target.route, target.member, target.identity?.id, target.harness, poolAccount?.id);
+      const { targetDir: harnessDir, identityProfileDir, accountProfilesRoot, cleanProfilesRoot, nativeOptions } = profile;
+      const usesHarnessDir = Boolean(target.member || cleanProfilesRoot || accountProfilesRoot);
+      const location = await adapter.resolveLocation({ installation, harnessDir: usesHarnessDir ? harnessDir : undefined,
+        identityProfileDir, ...nativeOptions });
+      if (harnessDir && usesHarnessDir) {
+        await ensureSessionProfile(profile, target.member?.root);
+        if (target.root) await existingLocation(target.root, target.cwd);
+        const releaseAccountSession = accountProfilesRoot
+          ? this.chase.reserveAccountSession(target.harness.targetId, location.environment) : undefined;
+        try {
+          await adapter.shareLogin({ nativeDir: location.nativeDir, harnessDir, identityProfileDir, installation, ...nativeOptions });
+        } catch (error) {
+          if (identityProfileDir || (error as { details?: { code?: string } })?.details?.code !== DETAIL_CODES.LOGIN_REQUIRED) throw error;
+        } finally {
+          releaseAccountSession?.();
+        }
+      }
+      const envRoot = accountProfilesRoot ?? target.member?.root ?? cleanProfilesRoot;
+      if (envRoot && location.environment.tempDir) await ensureMemberDirectory(envRoot, location.environment.tempDir);
+      return { ...location, cwd: target.cwd, identity: target.identity,
+        entryPath: adapter.kind === "cli" && extname(target.harness.entryPath).toLowerCase() === ".app" ? entry : target.harness.entryPath,
+        isolatedLogin: accountId !== undefined };
+    };
+    return accountId ? this.accounts.withAccountLock(accountId, prepare) : prepare();
+  }
+  async openDesktop(params: Record<string, unknown>, caller: RpcCallContext) {
+    if (caller.callerKind === "ui" && Object.keys(params).some(key => !["identity", "harness", "cwd"].includes(key)))
+      throw invalidArgument("Expected an identity or harness.");
+    const allowCwd = caller.callerKind === "plugin" || caller.callerKind === "ui" || caller.callerKind === "host";
+    const target = await this.resolveTarget(params, "opening the desktop app", allowCwd);
+    requireNativeDesktop(target.route);
+    const adapter = this.adapterFor(target.harness.targetId);
+    if (params.worktree !== undefined && adapter.capabilities.openDesktopDirectory === false) {
+      throw notSupported("This harness desktop app cannot open a specific worktree directory directly.",
+        { code: DETAIL_CODES.DESKTOP_DIRECTORY_UNSUPPORTED });
+    }
+    if (!adapter.capabilities.openDesktop || !adapter.openDesktop) {
+      throw notSupported("This harness does not support opening a desktop app.");
+    }
+    const directoryRequested = params.worktree !== undefined || params.cwd !== undefined || target.member !== undefined;
+    const shouldOpenDirectory = directoryRequested && adapter.capabilities.openDesktopDirectory !== false;
+    const { entry } = await this.confirm(target.harness);
+    const cwd = target.root ? await existingLocation(target.root, target.cwd) : target.cwd;
+    const installation = await adapter.probe(entry);
+    if (!installation.available) throw failedPrecondition("Harness installation is unavailable.");
+    const options = await this.desktopOptions(target, adapter, installation);
+    const result = await adapter.openDesktop({ installation, cwd: shouldOpenDirectory ? cwd : homedir(),
+      openDirectory: shouldOpenDirectory, ...options });
+    return params.cwd === undefined ? result
+      : { ...result, directoryApplied: result.opened && shouldOpenDirectory ? (result.directoryApplied ?? true) : false };
+  }
+  private async desktopOptions(target: Awaited<ReturnType<Locations["resolveTarget"]>>, adapter: HarnessAdapter, installation: HarnessInstallation) {
+    const nativeExtensions = target.identity ? undefined : target.harness.nativeExtensions !== false;
+    const location = nativeExtensions === false && adapter.capabilities.isolatedProfile
+      ? await this.prepareLocation(target, adapter, installation) : undefined;
+    return { ...(nativeExtensions !== undefined && { nativeExtensions }), ...(location && { environment: location.environment }) };
+  }
+  async recover(params: Record<string, unknown>) {
+    const { action, confirmed, ...targetParams } = params;
+    if (action !== "reload-mcp" && action !== "reopen-desktop") throw invalidArgument("Unknown host recovery action.");
+    if (confirmed !== undefined && typeof confirmed !== "boolean") throw invalidArgument("confirmed must be a boolean.");
+    if (Object.hasOwn(targetParams, "worktree")) throw invalidArgument("Unsupported location parameter.");
+    const target = await this.resolveTarget(targetParams, "recovering the harness host");
+    const adapter = this.adapterFor(target.harness.targetId);
+    if (!adapter.capabilities.recoveryActions?.includes(action) || !adapter.recover) throw notSupported("Host recovery unavailable.");
+    if (action === "reopen-desktop") {
+      requireNativeDesktop(target.route);
+      if (confirmed !== true) throw failedPrecondition("Confirm before reopening the desktop app.", { code: DETAIL_CODES.RECOVERY_CONFIRM_REQUIRED, action });
+      if (!adapter.capabilities.openDesktop) throw notSupported("This harness does not support opening a desktop app.");
+    }
+    const { entry } = await this.confirm(target.harness);
+    const cwd = target.root ? await existingLocation(target.root, target.cwd) : target.cwd;
+    const installation = await adapter.probe(entry);
+    if (!installation.available) throw failedPrecondition("Harness installation is unavailable.");
+    if (action === "reopen-desktop") {
+      const { environment } = await this.desktopOptions(target, adapter, installation);
+      return adapter.recover({ action, installation, cwd, ...(environment && { environment }) });
+    }
+    if (target.route.mode === "account" || target.route.mode === "account-pool") {
+      const { environment } = await this.prepareLocation(target, adapter, installation);
+      return adapter.recover({ action, installation, cwd, environment });
+    }
+    const profile = await sessionProfile({ home: this.home, privateRoot: this.privateRoot, accounts: this.accounts },
+      adapter, target.route, target.member, target.identity?.id, target.harness);
+    await ensureSessionProfile(profile, target.root);
+    const { environment } = await adapter.resolveLocation({ installation, harnessDir: profile.targetDir, identityProfileDir: profile.identityProfileDir,
+      ...profile.nativeOptions });
+    return adapter.recover({ action, installation, cwd, environment });
+  }
+  async openTerminal(params: Record<string, unknown>, caller: RpcCallContext) {
+    const { mode, ...locationParams } = params;
+    if (caller.callerKind === "ui" && Object.keys(locationParams).some(key => key !== "identity" && key !== "harness"))
+      throw invalidArgument("Expected an identity or harness.");
+    if (mode !== undefined && mode !== "embedded" && mode !== "external")
+      throw invalidArgument("Invalid terminal mode.");
+    if (mode === "embedded" && !(this.terminals?.pty.supported ?? supportsEmbeddedTerminal(process.platform)))
+      throw terminalPlatformUnsupported();
+    const location = await this.location(locationParams);
+    const env: Record<string, string> = { ...location.environment.env,
+      PATH: dirname(location.entryPath) + delimiter + (process.env.PATH ?? "") };
+    if (process.platform === "win32") {
+      const app = await discoverDefaultWindowsTerminal();
+      const powerShell = app.launch === "wt" ? app.powerShell : app.executable;
+      const shellEnv = buildIsolatedEnv(process.env, env);
+      delete shellEnv.ELECTRON_RUN_AS_NODE;
+      const launch = await openExternalTui(this.privateRoot, app, {
+        cwd: location.cwd, env: shellEnv, command: powerShell ?? process.env.COMSPEC ?? "cmd.exe",
+        args: powerShell ? ["-NoLogo"] : [],
+      });
+      void launch.done.catch(() => {});
+      return { opened: true as const, mode: "external" as const,
+        warnings: location.identity ? [{ code: "BROWSER_NOT_ISOLATED" }] : [] };
+    }
+    const shell = process.env.SHELL ?? (await findPathExecutables(["zsh", "bash", "sh"]))[0];
+    if (!shell) throw failedPrecondition("No interactive shell is available.");
+    let browserFile: string | undefined, isolated: boolean | undefined;
+    if (location.identity) {
+      const browser = await planBrowser(this.home, location.identity.id); isolated = browser.isolated;
+      browserFile = await writeBrowserLauncher(this.privateRoot, browser);
+      if (browserFile) env.BROWSER = browserFile;
+    }
+    const shellEnv = location.isolatedLogin ? buildIsolatedEnv(process.env, env) : env;
+    delete shellEnv.ELECTRON_RUN_AS_NODE;
+    const warnings = isolated === false ? [{ code: "BROWSER_NOT_ISOLATED" }] : [];
+    const cleanBrowser = async () => { if (browserFile) await rm(browserFile, { force: true }); };
+    if (mode !== "external" && this.terminals?.pty.supported && this.terminals.shellOnline()) {
+      try {
+        const { terminalId } = await this.terminals.pty.open({
+          kind: "shell", title: location.identity?.name, cwd: location.cwd,
+          command: shell, args: ["-i"], env: shellEnv, focus: true,
+        }, () => { void cleanBrowser().catch(() => {}); });
+        return { opened: true as const, mode: "embedded" as const, terminalId, warnings };
+      } catch (error) {
+        await cleanBrowser();
+        throw error;
+      }
+    }
+    const file = await writeLauncher(this.privateRoot, `const {spawn} = require('node:child_process');
+const {rm} = require('node:fs/promises');
+const env = {...${location.isolatedLogin ? "{TERM: process.env.TERM || 'xterm-256color'}" : "process.env"},...${JSON.stringify(shellEnv)}}; delete env.ELECTRON_RUN_AS_NODE;
+const child = spawn(${JSON.stringify(shell)}, ['-i'], {stdio:'inherit', cwd:${JSON.stringify(location.cwd)}, env});
+const cleanup = async () => {for (const file of [process.argv[1],${JSON.stringify(browserFile ?? null)}].filter(Boolean)) await rm(file,{force:true});};
+child.on('error', e => {console.error(e.message); process.exitCode=1; void cleanup();});
+child.on('exit', code => {process.exitCode=code || 0; void cleanup();});\n`);
+    const result = await runProcess("open", ["-a", "Terminal", file]);
+    if (result.code !== 0) {
+      await rm(file, { force: true }); await cleanBrowser();
+      throw failedPrecondition("Could not open the system terminal.");
+    }
+    return { opened: true as const, mode: "external" as const, warnings };
+  }
+}

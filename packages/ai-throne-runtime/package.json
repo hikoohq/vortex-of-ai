@@ -1,0 +1,41 @@
+{
+  "name": "@hikoo-core/ai-throne-runtime",
+  "version": "0.1.0",
+  "description": "AI之座 · Throne of AI — Zero-business-coupling plugin lifecycle, capability registry, and JSON-RPC router.",
+  "license": "AGPL-3.0-only",
+  "type": "module",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist",
+    "bin",
+    "official-key.pem",
+    "revocations-key.pem"
+  ],
+  "scripts": {
+    "build": "tsc -p tsconfig.json && node scripts/bundle-worker.mjs",
+    "test": "node --test dist/test/*.test.js",
+    "typecheck": "tsc -b tsconfig.json",
+    "clean": "node -e \"for (const path of ['dist', 'tsconfig.tsbuildinfo']) require('node:fs').rmSync(path, { recursive: true, force: true })\""
+  },
+  "dependencies": {
+    "@hikoo-core/ai-chase-runtime": "workspace:*",
+    "@hikoo-core/ai-law-contracts": "workspace:*",
+    "@hikoo-core/ai-scroll-spec": "workspace:*",
+    "@hikoo-core/ai-tide-core": "workspace:*",
+    "@modelcontextprotocol/sdk": "1.32.2",
+    "semver": "7.8.6",
+    "tar": "7.5.24"
+  },
+  "devDependencies": {
+    "@types/semver": "^7.8.0",
+    "esbuild": "0.28.2"
+  },
+  "bin": {
+    "hikoo": "./bin/hikoo.mjs"
+  }
+}

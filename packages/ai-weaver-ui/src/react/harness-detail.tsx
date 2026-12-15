@@ -1,0 +1,1557 @@
+import { useCallback, useEffect, useId, useMemo, useRef, useState, type FormEvent, type ReactNode } from "react";
+import {
+  CORE_QUOTA_CHANGED_EVENT,
+  HARNESS_ACCOUNTS_CHANGED_EVENT,
+  type HarnessAccountsChangedEvent,
+  type HarnessAccountsListResult,
+  type HarnessAccountSummary,
+  type QuotaChangedEvent,
+} from "@hikoo-core/ai-law-contracts";
+import { stripHarnessDisplaySuffix } from "../avatar.js";
+import { tr } from "../i18n.js";
+import { AvatarBadge } from "./avatar-badge.js";
+import { formatHikooHomeDisplay, useUiBridge, useUiEvent, useUiLocale } from "./bridge.js";
+import {
+  ConfigSectionCard,
+  ConfigSubTabPanel,
+  ConfigSubTabs,
+  CreateGuideBanner,
+  LockedPreviewGrid,
+  SaveBoundaryPill,
+} from "./config-card.js";
+import { Button, EmptyState, Notice, StatusBadge, type NoticeTone, type StatusTone } from "./controls.js";
+import { formatVortexError } from "./errors.js";
+import { HarnessAccountsPanel } from "./harness-accounts-panel.js";
+import {
+  HarnessInstallGuideCard,
+  HarnessUninstalledGuideList,
+  selectUninstalledGuideAdapters,
+} from "./harness-install-guide.js";
+import { Field, Select } from "./inputs.js";
+import { DetailBar, PropList } from "./layout.js";
+import {
+  AccountQuotaSlot,
+  createQuotaOverlayTracker,
+  recordQuotaOverlay,
+  resolveFreshQuota,
+} from "./quota-display.js";
+import type {
+  DiscoveredHarnessItem,
+  HarnessAdapterSummary,
+  HarnessApprovalState,
+  HarnessEntry,
+  HarnessNativeAssetsResult,
+} from "./harness-manager.js";
+
+export type HarnessDetailSubTab = "overview" | "accounts";
+
+export interface HarnessStatusMeta {
+  key: "unavailable" | HarnessApprovalState;
+  tone: StatusTone;
+  label: string;
+}
+
+export interface HarnessDetailPaneProps {
+  selected: HarnessEntry | null;
+  selectedStatus: HarnessStatusMeta | null;
+  adapters: readonly HarnessAdapterSummary[];
+  issues: ReadonlyArray<{ file: string; message: string }>;
+  notice: { tone: NoticeTone; title?: string; text: string } | null;
+  busyId: string | null;
+  nativeAssets: HarnessNativeAssetsResult | null;
+  nativeLoading: boolean;
+  nativeBusy: boolean;
+  isMobile: boolean;
+  actionButtons: ReactNode;
+  requestedSubTab?: { seq: number; tab: HarnessDetailSubTab } | null;
+  onBack: () => void;
+  onApprove: (entry: HarnessEntry) => void;
+  onSaved: (entry: HarnessEntry, isEdit: boolean) => Promise<void>;
+  onRequestRemove: (entry: HarnessEntry) => void;
+  onToggleNativeOptions: (
+    entry: HarnessEntry,
+    patch: { nativeExtensions?: boolean; shareNativeAssets?: boolean },
+  ) => void;
+  onSyncNative: (entry: HarnessEntry) => void;
+  onRefreshQuota?: (entry: HarnessEntry) => void;
+  onRescan?: () => void;
+  rescanning?: boolean;
+  onAccountsChanged?: () => void;
+  onDirtyChange?: (dirty: boolean) => void;
+}
+
+export function resolveHarnessEntryHint(
+  adapter?: Pick<HarnessAdapterSummary, "kind">,
+): { hint: string; placeholder: string } {
+  if (adapter?.kind === "desktop") {
+    return {
+      hint: tr(
+        "shared.harness.fieldEntryPathHintDesktop",
+        "桌面端引擎须填写应用程序绝对路径（如 macOS /Applications/xxx.app 或应用可执行主程序），不支持普通目录或非可执行文件。",
+      ),
+      placeholder: "/Applications/Antigravity.app",
+    };
+  }
+  if (adapter?.kind === "cli") {
+    return {
+      hint: tr(
+        "shared.harness.fieldEntryPathHintCli",
+        "CLI 引擎须填写可执行二进制文件绝对路径（如 /usr/local/bin/codex；部分桌面配套引擎如 Kimi 也支持其 macOS .app 包），不支持普通目录或无执行权限文件。",
+      ),
+      placeholder: "/usr/local/bin/codex",
+    };
+  }
+  return {
+    hint: tr(
+      "shared.harness.fieldEntryPathHint",
+      "须为绝对路径（CLI 可执行文件或受支持的 macOS .app 包），不支持普通目录或无执行权限文件。",
+    ),
+    placeholder: "/usr/local/bin/codex",
+  };
+}
+
+export function formatHarnessUnavailableError(rawError?: string, errorCode?: string): string {
+  const fallback = rawError?.trim() || tr("shared.harness.unavailableText", "请检查入口路径是否存在且可执行。");
+  if (errorCode) {
+    return formatVortexError({ details: { code: errorCode }, message: fallback });
+  }
+  if (rawError?.includes("ENTRY_NOT_EXECUTABLE")) {
+    return formatVortexError({ details: { code: "ENTRY_NOT_EXECUTABLE" }, message: rawError });
+  }
+  return fallback;
+}
+
+export function formatHarnessSavedNotice(
+  entry: Pick<HarnessEntry, "name" | "available" | "granted">,
+  isEdit: boolean,
+): string {
+  const trustedNow = entry.available && entry.granted;
+  return isEdit
+    ? trustedNow
+      ? tr("shared.harness.savedEditTrusted", "已保存「{name}」并信任生效，可直接启动。", { name: entry.name })
+      : tr("shared.harness.savedEdit", "已更新「{name}」；当前尚未信任，请在详情页核对。", { name: entry.name })
+    : trustedNow
+      ? tr("shared.harness.savedCreateTrusted", "已登记「{name}」并信任生效，可直接启动。", { name: entry.name })
+      : tr("shared.harness.savedCreate", "已登记「{name}」；当前尚未信任生效，请在详情页核对。", { name: entry.name });
+}
+
+export function HarnessTrustPathSummary({
+  entry,
+  state,
+  adapters,
+}: {
+  entry: Pick<HarnessEntry, "resolvedEntry" | "targetId" | "previousResolvedEntry" | "previousTargetId">;
+  state: "changed" | "pending";
+  adapters?: readonly HarnessAdapterSummary[];
+}) {
+  useUiLocale();
+  const prevTargetId = state === "changed" ? entry.previousTargetId?.trim() : undefined;
+  const prevPath = state === "changed" ? entry.previousResolvedEntry?.trim() : undefined;
+  const adapterChanged = Boolean(prevTargetId && prevTargetId !== entry.targetId);
+  const formatTarget = (id: string) => {
+    const name = adapters?.find((adapter) => adapter.targetId === id)?.displayName;
+    return name && name !== id ? `${name} (${id})` : id;
+  };
+  return (
+    <dl className="sp-harness-trust-paths" data-trust-paths={state}>
+      {adapterChanged && prevTargetId && (
+        <div className="sp-harness-trust-path-row">
+          <dt className="sp-harness-trust-path-label">
+            {tr("shared.harness.fieldAdapterChanged", "适配器变更")}
+          </dt>
+          <dd className="sp-harness-trust-path-val">
+            <span className="sp-harness-trust-path sp-harness-trust-path--changed">
+              {`${formatTarget(prevTargetId)} → ${formatTarget(entry.targetId)}`}
+            </span>
+          </dd>
+        </div>
+      )}
+      {prevPath && (
+        <div className="sp-harness-trust-path-row">
+          <dt className="sp-harness-trust-path-label">
+            {tr("shared.harness.fieldPreviousPath", "上次信任路径")}
+          </dt>
+          <dd className="sp-harness-trust-path-val">
+            <code className="sp-harness-trust-path sp-harness-trust-path--prev" data-trust-path="previous">
+              {prevPath}
+            </code>
+          </dd>
+        </div>
+      )}
+      <div className="sp-harness-trust-path-row">
+        <dt className="sp-harness-trust-path-label">
+          {tr("shared.harness.fieldCurrentPath", "当前解析路径")}
+        </dt>
+        <dd className="sp-harness-trust-path-val">
+          <code className="sp-harness-trust-path" data-trust-path="current">
+            {entry.resolvedEntry}
+          </code>
+        </dd>
+      </div>
+    </dl>
+  );
+}
+
+function useAdapterOptions(adapters: readonly HarnessAdapterSummary[], targetId: string) {
+  const locale = useUiLocale();
+  return useMemo(() => {
+    const opts = adapters.map((adapter) => ({
+      value: adapter.targetId,
+      label: `${adapter.displayName} (${adapter.targetId})`,
+    }));
+    if (targetId && !opts.some((opt) => opt.value === targetId)) {
+      opts.push({
+        value: targetId,
+        label: `${targetId}${tr("shared.harness.fieldAdapterMissing", "（未装适配器）")}`,
+      });
+    }
+    return opts;
+  }, [adapters, targetId, locale]);
+}
+
+export function HarnessDetailPane({
+  selected,
+  selectedStatus,
+  adapters,
+  issues,
+  notice,
+  busyId,
+  nativeAssets,
+  nativeLoading,
+  nativeBusy,
+  isMobile,
+  actionButtons,
+  requestedSubTab,
+  onBack,
+  onApprove,
+  onSaved,
+  onRequestRemove,
+  onToggleNativeOptions,
+  onSyncNative,
+  onRefreshQuota,
+  onRescan,
+  rescanning = false,
+  onAccountsChanged,
+  onDirtyChange,
+}: HarnessDetailPaneProps) {
+  useUiLocale();
+  const bridge = useUiBridge();
+  const idPrefix = useId();
+  const [formTargetId, setFormTargetId] = useState("");
+  const [formLabel, setFormLabel] = useState("");
+  const [formEntryPath, setFormEntryPath] = useState("");
+  const [saving, setSaving] = useState(false);
+  const [saveError, setSaveError] = useState<string | null>(null);
+  const [subTab, setSubTab] = useState<HarnessDetailSubTab>("overview");
+  const [accounts, setAccounts] = useState<HarnessAccountSummary[]>([]);
+  const [accountsLoading, setAccountsLoading] = useState(false);
+  const accountsSeqRef = useRef(0);
+  const quotaOverlayRef = useRef(createQuotaOverlayTracker());
+  const onDirtyChangeRef = useRef(onDirtyChange);
+  onDirtyChangeRef.current = onDirtyChange;
+
+  const selectedAdapter = selected ? adapters.find((a) => a.targetId === selected.targetId) : undefined;
+  const supportsAccounts = Boolean(selectedAdapter?.capabilities?.identityLogin);
+  const selectedTargetId = selected?.targetId ?? null;
+
+  const loadAccounts = useCallback(async () => {
+    if (!bridge || !selectedTargetId || !supportsAccounts) {
+      setAccounts([]);
+      setAccountsLoading(false);
+      return;
+    }
+    const seq = ++accountsSeqRef.current;
+    const quotaSinceSeq = quotaOverlayRef.current.seq;
+    setAccountsLoading(true);
+    try {
+      // Strictly reads cached account registry + identity references (P-1a: 0 CLI spawns).
+      const res = await bridge.invoke<HarnessAccountsListResult>("harnessAccounts.list", {
+        targetId: selectedTargetId,
+      });
+      if (seq !== accountsSeqRef.current) return;
+      setAccounts(
+        (res?.accounts ?? []).map((acc) => ({
+          ...acc,
+          quota: resolveFreshQuota(quotaOverlayRef.current, quotaSinceSeq, "account", acc.id, acc.quota ?? null),
+        })),
+      );
+    } catch {
+      if (seq !== accountsSeqRef.current) return;
+      setAccounts([]);
+    } finally {
+      if (seq === accountsSeqRef.current) setAccountsLoading(false);
+    }
+  }, [bridge, selectedTargetId, supportsAccounts]);
+
+  useEffect(() => {
+    setAccounts([]);
+    void loadAccounts();
+  }, [loadAccounts]);
+
+  useUiEvent<HarnessAccountsChangedEvent>(HARNESS_ACCOUNTS_CHANGED_EVENT, (event) => {
+    if (!supportsAccounts || !selectedTargetId) return;
+    if (event?.targetId && event.targetId !== selectedTargetId) return;
+    void loadAccounts();
+  });
+
+  useUiEvent<{ kind?: string }>("opendata.changed", (payload) => {
+    if (!supportsAccounts || !selectedTargetId) return;
+    if (payload?.kind && payload.kind !== "identity") return;
+    void loadAccounts();
+  });
+
+  useUiEvent("throne.reconnected", () => {
+    if (!supportsAccounts || !selectedTargetId) return;
+    void loadAccounts();
+  });
+
+  useUiEvent<QuotaChangedEvent>(CORE_QUOTA_CHANGED_EVENT, (event) => {
+    if (!supportsAccounts || !event || event.scope !== "account" || !event.scopeId) return;
+    const nextQuota = event.snapshot ?? null;
+    recordQuotaOverlay(quotaOverlayRef.current, "account", event.scopeId, nextQuota);
+    setAccounts((prev) =>
+      prev.some((acc) => acc.id === event.scopeId)
+        ? prev.map((acc) => (acc.id === event.scopeId ? { ...acc, quota: nextQuota } : acc))
+        : prev,
+    );
+  });
+
+  useEffect(() => {
+    if (!requestedSubTab) return;
+    setSubTab(requestedSubTab.tab === "accounts" && supportsAccounts ? "accounts" : "overview");
+  }, [requestedSubTab?.seq, requestedSubTab?.tab, supportsAccounts]);
+
+  useEffect(() => {
+    if (!supportsAccounts && subTab !== "overview") {
+      setSubTab("overview");
+    }
+  }, [supportsAccounts, subTab]);
+
+  useEffect(() => {
+    if (!selected) return;
+    setFormTargetId(selected.targetId);
+    setFormLabel(selected.label ?? "");
+    setFormEntryPath(selected.entryPath);
+    setSaveError(null);
+  }, [selected?.id, selected?.targetId, selected?.label, selected?.entryPath]);
+
+  const adapterOptions = useAdapterOptions(adapters, formTargetId);
+  const targetOrPathChanged = Boolean(
+    selected &&
+      (formTargetId.trim() !== selected.targetId ||
+        formEntryPath !== selected.entryPath),
+  );
+  const isDirty = Boolean(
+    selected &&
+      (targetOrPathChanged ||
+        formLabel.trim() !== (selected.label ?? "").trim()),
+  );
+
+  useEffect(() => {
+    onDirtyChangeRef.current?.(isDirty);
+  }, [isDirty]);
+
+  useEffect(() => () => {
+    onDirtyChangeRef.current?.(false);
+  }, []);
+
+  if (!selected || !selectedStatus) {
+    return (
+      <div className="sp-harness-detail">
+        <div className="sp-harness-empty-detail">
+          {notice && <Notice tone={notice.tone} title={notice.title} text={notice.text} />}
+          <EmptyState
+            center
+            title={tr("shared.harness.emptyDetailTitle", "选择或登记一个 Harness")}
+            text={tr(
+              "shared.harness.emptyDetailText",
+              "点击左侧卡片查看详情与信任状态，或扫描本机已安装的 AI 工具。",
+            )}
+            actions={actionButtons}
+          />
+        </div>
+      </div>
+    );
+  }
+
+  const adapterName = selectedAdapter?.displayName ?? selected.targetId;
+  const effectiveSubTab: HarnessDetailSubTab = supportsAccounts ? subTab : "overview";
+  const shareEnabled = nativeAssets ? nativeAssets.shareNativeAssets : selected.shareNativeAssets !== false;
+  const nativeExtEnabled = nativeAssets ? nativeAssets.nativeExtensions : selected.nativeExtensions !== false;
+  const supportsIsolation = nativeAssets ? nativeAssets.isolatedProfile : selected.isolatedProfile !== false;
+  const nativeCount = nativeAssets
+    ? nativeAssets.skills.length + nativeAssets.mcps.length + nativeAssets.plugins.length
+    : (selected.nativeSummary
+        ? selected.nativeSummary.skills + selected.nativeSummary.mcps + selected.nativeSummary.plugins
+        : 0);
+
+  const handleReset = () => {
+    setFormTargetId(selected.targetId);
+    setFormLabel(selected.label ?? "");
+    setFormEntryPath(selected.entryPath);
+    setSaveError(null);
+  };
+
+  const handlePickExecutable = async () => {
+    if (!bridge?.chooseFile) return;
+    const files = await bridge.chooseFile({
+      title: tr("shared.harness.pickExecutableTitle", "选择本机 AI 引擎执行入口"),
+      multiSelect: false,
+    });
+    if (files?.[0]) setFormEntryPath(files[0]);
+  };
+
+  const handleSaveEdit = async (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    if (!bridge || saving || !isDirty) return;
+    setSaving(true);
+    setSaveError(null);
+    try {
+      const saved = await bridge.invoke<HarnessEntry>("harnesses.save", {
+        id: selected.id,
+        targetId: formTargetId.trim(),
+        entryPath: targetOrPathChanged ? formEntryPath.trim() : selected.entryPath,
+        label: formLabel.trim(),
+        create: false,
+        confirm: targetOrPathChanged,
+        shareNativeAssets: shareEnabled,
+        nativeExtensions: supportsIsolation ? nativeExtEnabled : true,
+      });
+      await onSaved(saved, true);
+    } catch (error) {
+      setSaveError(formatVortexError(error));
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  return (
+    <div className="sp-harness-detail">
+      <DetailBar
+        leading={
+          <AvatarBadge
+            name={selected.name}
+            size="s"
+            tone={selectedStatus.tone === "ok" ? "gold" : "seal"}
+          />
+        }
+        title={selected.name}
+        subtitle={`${adapterName} · ${selected.id}`}
+        onBack={isMobile ? onBack : undefined}
+        actions={
+          <>
+            {selected.available && selectedStatus.key !== "granted" && (
+              <Button
+                size="small"
+                variant="primary"
+                busy={busyId === `approve:${selected.id}`}
+                disabled={Boolean(busyId) || saving}
+                onClick={() => onApprove(selected)}
+              >
+                {selectedStatus.key === "changed"
+                  ? tr("shared.harness.reapprove", "重新确认信任")
+                  : tr("shared.harness.approve", "确认信任")}
+              </Button>
+            )}
+            <Button
+              size="small"
+              variant="danger"
+              disabled={Boolean(busyId) || saving}
+              onClick={() => onRequestRemove(selected)}
+            >
+              {tr("shared.action.remove", "移除")}
+            </Button>
+          </>
+        }
+      />
+
+      <div className="sp-harness-detail-body">
+        {notice && <Notice tone={notice.tone} title={notice.title} text={notice.text} />}
+        {issues.length > 0 && (
+          <Notice
+            tone="warn"
+            title={tr("shared.harness.issuesTitle", "部分 Harness 声明文件异常")}
+            text={issues.map((item) => `${item.file}: ${item.message}`).join("；")}
+          />
+        )}
+        {!selected.available ? (
+          <>
+            <Notice
+              tone="error"
+              title={tr("shared.harness.unavailableTitle", "执行入口不可用")}
+              text={formatHarnessUnavailableError(selected.error, selected.errorCode)}
+            />
+            {selectedAdapter?.installGuide && (
+              <HarnessInstallGuideCard
+                adapterName={adapterName}
+                targetId={selected.targetId}
+                kind={selectedAdapter.kind}
+                guide={selectedAdapter.installGuide}
+                compact
+                onRescan={onRescan}
+                rescanning={rescanning}
+              />
+            )}
+          </>
+        ) : selectedStatus.key === "changed" ? (
+          <Notice
+            tone="warn"
+            title={tr("shared.harness.changedTitle", "程序有变化，需要重新确认信任")}
+            text={tr(
+              "shared.harness.changedText",
+              "这个工具的程序位置或适配器和上次信任时不一样了。请核对下面的实际位置，确认无误后重新信任。",
+            )}
+            actions={
+              <Button
+                size="small"
+                variant="primary"
+                busy={busyId === `approve:${selected.id}`}
+                onClick={() => onApprove(selected)}
+              >
+                {tr("shared.harness.verifyReapprove", "核对并重新信任")}
+              </Button>
+            }
+          >
+            <HarnessTrustPathSummary entry={selected} state="changed" adapters={adapters} />
+          </Notice>
+        ) : selectedStatus.key === "pending" ? (
+          <Notice
+            tone="info"
+            title={tr("shared.harness.pendingTitle", "还没有确认信任")}
+            text={tr(
+              "shared.harness.pendingText",
+              "第一次使用前，请核对下面的程序位置，确认是你自己装的那个，再点「确认信任」。",
+            )}
+            actions={
+              <Button
+                size="small"
+                variant="primary"
+                busy={busyId === `approve:${selected.id}`}
+                onClick={() => onApprove(selected)}
+              >
+                {tr("shared.harness.approveNow", "确认信任")}
+              </Button>
+            }
+          >
+            <HarnessTrustPathSummary entry={selected} state="pending" adapters={adapters} />
+          </Notice>
+        ) : (
+          <Notice
+            tone="ok"
+            title={tr("shared.harness.trustedTitle", "已信任生效")}
+            text={tr("shared.harness.trustedText", "已在本机记录该引擎的入口、解析路径与适配器绑定；官方标准升级会自动平滑续信，若被改为未知路径会提醒你重新确认。")}
+          />
+        )}
+
+        {supportsAccounts && (
+          <ConfigSubTabs<HarnessDetailSubTab>
+            idPrefix={`${idPrefix}-sub`}
+            ariaLabel={tr("shared.harness.subtabsAria", "Harness 详情分区")}
+            value={effectiveSubTab}
+            onChange={setSubTab}
+            items={[
+              {
+                id: "overview",
+                label: tr("shared.harness.tabOverview", "配置与原生能力"),
+                dirty: isDirty,
+              },
+              {
+                id: "accounts",
+                label: tr("shared.harness.tabAccounts", "官方账号"),
+                badge: accounts.length,
+              },
+            ]}
+          />
+        )}
+
+        <ConfigSubTabPanel id="overview" activeValue={effectiveSubTab} idPrefix={`${idPrefix}-sub`}>
+        <form onSubmit={(event) => void handleSaveEdit(event)}>
+          <ConfigSectionCard
+            title={tr("shared.harness.cardTargetTitle", "执行目标与配置")}
+            subtitle={tr(
+              "shared.harness.cardTargetSub",
+              "可以修改显示名称、适配器或程序位置；修改程序位置或适配器后保存将一步生效并信任。",
+            )}
+            dirty={isDirty}
+            badge={
+              isDirty ? (
+                <SaveBoundaryPill
+                  variant="dirty"
+                  dot
+                  label={tr("shared.harness.pillUnsaved", "有未保存改动")}
+                />
+              ) : (
+                <SaveBoundaryPill
+                  variant="effect"
+                  label={tr("shared.harness.pillNextSession", "保存生效")}
+                />
+              )
+            }
+            footHint={
+              isDirty
+                ? targetOrPathChanged
+                  ? tr("shared.harness.unsavedTrustFootHint", "已修改引擎或路径，点击右侧「保存并信任」一步落盘生效。")
+                  : tr("shared.harness.unsavedFootHint", "存在未保存修改，点击右侧「保存修改」落盘。")
+                : tr("shared.harness.cleanFootHint", "当前配置与磁盘一致。")
+            }
+            footActions={
+              <>
+                <Button size="small" disabled={!isDirty || saving} onClick={handleReset}>
+                  {tr("shared.action.reset", "还原")}
+                </Button>
+                <Button
+                  size="small"
+                  variant="primary"
+                  type="submit"
+                  busy={saving}
+                  disabled={!isDirty || !formEntryPath.trim() || !formTargetId.trim() || Boolean(busyId)}
+                >
+                  {targetOrPathChanged
+                    ? tr("shared.harness.saveAndTrust", "保存并信任")
+                    : tr("shared.harness.saveChanges", "保存修改")}
+                </Button>
+              </>
+            }
+          >
+            <PropList
+              items={[
+                {
+                  label: tr("shared.harness.filterTrust", "信任状态"),
+                  value: <StatusBadge tone={selectedStatus.tone}>{selectedStatus.label}</StatusBadge>,
+                },
+                { label: tr("shared.harness.fieldId", "登记 ID"), value: selected.id, mono: true },
+                selectedStatus.key === "changed" && selected.previousTargetId && selected.previousTargetId !== selected.targetId
+                  ? { label: tr("shared.harness.fieldPreviousAdapter", "上次适配引擎"), value: selected.previousTargetId, mono: true }
+                  : null,
+                selectedStatus.key === "changed" && selected.previousResolvedEntry
+                  ? { label: tr("shared.harness.fieldPreviousPath", "上次信任路径"), value: selected.previousResolvedEntry, mono: true }
+                  : null,
+                { label: tr("shared.harness.fieldResolvedPath", "解析真实路径"), value: selected.resolvedEntry, mono: true },
+                selected.digest
+                  ? { label: tr("shared.harness.fieldDigest", "目标摘要"), value: `${selected.digest.slice(0, 16)}…`, mono: true }
+                  : null,
+              ]}
+            />
+            <AccountQuotaSlot
+              className="sp-harness-native-quota"
+              quota={selected.quota}
+              title={tr("shared.quota.nativeTitle", "本机原装额度")}
+              refreshing={busyId === `quota:${selected.id}`}
+              onRefresh={onRefreshQuota ? () => onRefreshQuota(selected) : undefined}
+            />
+            {saveError && <Notice tone="error" text={saveError} />}
+            <div className="sp-form">
+              <div className="sp-form-row">
+                <Field label={tr("shared.harness.fieldAdapter", "适配引擎")} htmlFor={`${idPrefix}-target`} required>
+                  {adapterOptions.length > 0 ? (
+                    <Select
+                      id={`${idPrefix}-target`}
+                      ariaLabel={tr("shared.harness.fieldAdapter", "适配引擎")}
+                      options={adapterOptions}
+                      value={formTargetId}
+                      onChange={setFormTargetId}
+                    />
+                  ) : (
+                    <input
+                      id={`${idPrefix}-target`}
+                      className="sp-input sp-input--mono"
+                      value={formTargetId}
+                      required
+                      onChange={(event) => setFormTargetId(event.target.value)}
+                    />
+                  )}
+                </Field>
+                <Field label={tr("shared.harness.fieldLabel", "显示名称（可选）")} htmlFor={`${idPrefix}-label`}>
+                  <input
+                    id={`${idPrefix}-label`}
+                    className="sp-input"
+                    value={formLabel}
+                    placeholder={tr("shared.harness.fieldLabelPlaceholder", "例如 Codex 本机")}
+                    onChange={(event) => setFormLabel(event.target.value)}
+                  />
+                </Field>
+              </div>
+              {(() => {
+                const entryMeta = resolveHarnessEntryHint(adapters.find((a) => a.targetId === formTargetId));
+                return (
+                  <Field
+                    label={tr("shared.harness.fieldEntryPath", "可执行入口路径")}
+                    htmlFor={`${idPrefix}-entry`}
+                    required
+                    hint={entryMeta.hint}
+                  >
+                    <div className="sp-harness-file-row">
+                      <input
+                        id={`${idPrefix}-entry`}
+                        className="sp-input sp-input--mono"
+                        value={formEntryPath}
+                        placeholder={entryMeta.placeholder}
+                        required
+                        onChange={(event) => setFormEntryPath(event.target.value)}
+                      />
+                      {bridge?.chooseFile && (
+                        <Button size="small" onClick={() => void handlePickExecutable()}>
+                          {tr("shared.action.browse", "浏览…")}
+                        </Button>
+                      )}
+                    </div>
+                  </Field>
+                );
+              })()}
+            </div>
+          </ConfigSectionCard>
+        </form>
+
+        <ConfigSectionCard
+          title={tr("shared.harness.cardNativeTitle", "原生能力与只读共享")}
+          count={nativeCount}
+          subtitle={tr(
+            "shared.harness.cardNativeSub",
+            "只读挂载原生 Skills 与 MCP，原工具目录与配置始终原地不动、绝不改动。",
+          )}
+          badge={
+            <SaveBoundaryPill
+              variant="instant"
+              label={tr("shared.harness.pillInstant", "即时生效")}
+            />
+          }
+          actions={
+            <Button
+              size="small"
+              busy={nativeBusy}
+              disabled={Boolean(busyId) || nativeLoading || nativeAssets?.supported === false}
+              onClick={() => onSyncNative(selected)}
+            >
+              {tr("shared.harness.resync", "刷新同步")}
+            </Button>
+          }
+        >
+          <div className="sp-harness-native-box">
+            <div className="sp-harness-toggle-list">
+              <label className="sp-harness-toggle-row">
+                <span className="sp-harness-toggle-copy">
+                  <strong>{tr("shared.harness.shareToggleTitle", "共享原生 Skills 与 MCP 到 Hikoo（跨引擎可用）")}</strong>
+                  <span className="sp-meta sp-harness-share-desc">
+                    {tr(
+                      "shared.harness.shareToggleDesc",
+                      "只读挂载本机已有 Skills 与 MCP 供多工具共用（索引位于当前数据目录 {hikooHome}），绝不改动或删除原工具文件。\n随时可在「命途」一键关闭（关闭仅断开关联，原工具目录 100% 完好）。",
+                      { hikooHome: formatHikooHomeDisplay(bridge?.hikooHome, bridge?.homeDir) },
+                    )}
+                  </span>
+                </span>
+                <span className="sp-harness-switch">
+                  <input
+                    type="checkbox"
+                    role="switch"
+                    checked={shareEnabled}
+                    disabled={nativeBusy || Boolean(busyId)}
+                    onChange={(event) => onToggleNativeOptions(selected, { shareNativeAssets: event.target.checked })}
+                  />
+                  <span className="sp-harness-switch-track" aria-hidden="true" />
+                </span>
+              </label>
+
+              <label className={`sp-harness-toggle-row${!supportsIsolation ? " is-disabled" : ""}`}>
+                <span className="sp-harness-toggle-copy">
+                  <strong>{tr("shared.harness.extToggleTitle", "本机原生引擎直通原生插件与配置")}</strong>
+                  <span className="sp-meta">
+                    {supportsIsolation
+                      ? tr(
+                          "shared.harness.extToggleDesc",
+                          "开启时「本机原生引擎（默认）」与项目组默认席位直接加载该引擎原生扩展；关闭则切隔离纯净模式（仅共享登录凭证）。",
+                        )
+                      : tr(
+                          "shared.harness.extToggleNoIso",
+                          "该桌面端引擎由宿主应用统一承载原生插件，暂不支持单会话隔离；仍可随时开关上方的 Skills / MCP 跨引擎软链。",
+                        )}
+                  </span>
+                </span>
+                <span className="sp-harness-switch">
+                  <input
+                    type="checkbox"
+                    role="switch"
+                    checked={supportsIsolation ? nativeExtEnabled : true}
+                    disabled={nativeBusy || Boolean(busyId) || !supportsIsolation}
+                    onChange={(event) => onToggleNativeOptions(selected, { nativeExtensions: event.target.checked })}
+                  />
+                  <span className="sp-harness-switch-track" aria-hidden="true" />
+                </span>
+              </label>
+            </div>
+
+            {nativeAssets?.warnings && nativeAssets.warnings.length > 0 && (
+              <Notice
+                tone="warn"
+                title={tr("shared.harness.nativeWarningsTitle", "部分原生配置已安全跳过")}
+                text={nativeAssets.warnings.join("；")}
+              />
+            )}
+
+            {nativeLoading && !nativeAssets ? (
+              <p className="sp-meta">{tr("shared.harness.nativeScanning", "正在扫描本机原生插件、Skills 与 MCP…")}</p>
+            ) : nativeAssets?.supported === false ? (
+              <p className="sp-meta">
+                {tr("shared.harness.nativeUnsupported", "当前适配器版本暂未声明原生资产扫描能力，请更新至最新官方适配器。")}
+              </p>
+            ) : nativeAssets ? (
+              <div className="sp-harness-native-groups">
+                <div className="sp-harness-native-group">
+                  <div className="sp-harness-native-group-head">
+                    <strong>{tr("shared.harness.skillsGroup", "标准 Skills（零复制软链 · 跨引擎可用）")}</strong>
+                    <span className="sp-harness-badge">{nativeAssets.skills.length}</span>
+                  </div>
+                  {nativeAssets.skills.length === 0 ? (
+                    <p className="sp-meta">{tr("shared.harness.skillsEmpty", "未在该引擎目录发现标准 Skill（含 SKILL.md）。")}</p>
+                  ) : (
+                    <ul className="sp-harness-asset-list">
+                      {nativeAssets.skills.map((skill) => (
+                        <li key={skill.id} className="sp-harness-asset-row">
+                          <div className="sp-harness-asset-main">
+                            <div className="sp-harness-asset-title">
+                              <strong>{skill.name}</strong>
+                              {skill.origin === "plugin" && (
+                                <span className="sp-harness-badge">{tr("shared.harness.fromPlugin", "来自原生插件")}</span>
+                              )}
+                              <StatusBadge tone={skill.linked ? "ok" : "idle"} plain={!skill.linked}>
+                                {skill.linked
+                                  ? tr("shared.harness.symlinked", "已软链")
+                                  : shareEnabled
+                                    ? tr("shared.harness.notLinked", "未关联")
+                                    : tr("shared.harness.notShared", "未开启共享")}
+                              </StatusBadge>
+                            </div>
+                            <span className="sp-mono sp-harness-path">{skill.sourcePath}</span>
+                          </div>
+                        </li>
+                      ))}
+                    </ul>
+                  )}
+                </div>
+
+                <div className="sp-harness-native-group">
+                  <div className="sp-harness-native-group-head">
+                    <strong>{tr("shared.harness.mcpsGroup", "标准 MCP（受管映射 · 凭据入 Vault）")}</strong>
+                    <span className="sp-harness-badge">{nativeAssets.mcps.length}</span>
+                  </div>
+                  {nativeAssets.mcps.length === 0 ? (
+                    <p className="sp-meta">{tr("shared.harness.mcpsEmpty", "未在该引擎配置发现可共享的标准 MCP（已自动过滤 hikoo-*）。")}</p>
+                  ) : (
+                    <ul className="sp-harness-asset-list">
+                      {nativeAssets.mcps.map((mcp) => (
+                        <li key={mcp.id} className="sp-harness-asset-row">
+                          <div className="sp-harness-asset-main">
+                            <div className="sp-harness-asset-title">
+                              <strong>{mcp.name}</strong>
+                              <StatusBadge tone={mcp.linked ? "ok" : "idle"} plain={!mcp.linked}>
+                                {mcp.linked
+                                  ? tr("shared.harness.mapped", "已映射")
+                                  : shareEnabled
+                                    ? tr("shared.harness.notLinked", "未关联")
+                                    : tr("shared.harness.notShared", "未开启共享")}
+                              </StatusBadge>
+                            </div>
+                            <span className="sp-mono sp-harness-path">{mcp.sourcePath}</span>
+                          </div>
+                        </li>
+                      ))}
+                    </ul>
+                  )}
+                </div>
+
+                <div className="sp-harness-native-group">
+                  <div className="sp-harness-native-group-head">
+                    <strong>{tr("shared.harness.pluginsGroup", "原生私有插件与扩展")}</strong>
+                    <span className="sp-harness-badge">{nativeAssets.plugins.length}</span>
+                  </div>
+                  {nativeAssets.plugins.length === 0 ? (
+                    <p className="sp-meta">{tr("shared.harness.pluginsEmpty", "未检测到该引擎的原生私有插件或扩展。")}</p>
+                  ) : (
+                    <ul className="sp-harness-asset-list">
+                      {nativeAssets.plugins.map((plugin) => (
+                        <li key={`${plugin.name}:${plugin.sourcePath}`} className="sp-harness-asset-row">
+                          <div className="sp-harness-asset-main">
+                            <div className="sp-harness-asset-title">
+                              <strong>{plugin.name}</strong>
+                              <StatusBadge tone={nativeExtEnabled || !supportsIsolation ? "working" : "idle"} plain>
+                                {tr("shared.harness.nativeOnly", "仅本引擎可用")}
+                              </StatusBadge>
+                            </div>
+                            {plugin.sourcePath && <span className="sp-mono sp-harness-path">{plugin.sourcePath}</span>}
+                          </div>
+                        </li>
+                      ))}
+                    </ul>
+                  )}
+                </div>
+              </div>
+            ) : null}
+          </div>
+        </ConfigSectionCard>
+
+        <ConfigSectionCard
+          title={tr("shared.harness.cardUsageTitle", "引用此 Harness 的身份")}
+          count={selected.usedBy.length}
+        >
+          {selected.usedBy.length > 0 ? (
+            <ul className="sp-harness-usage-list">
+              {selected.usedBy.map((item) => (
+                <li key={item.id}>
+                  <strong>{item.name}</strong>
+                  <span className="sp-mono sp-meta sp-selectable">{item.id}</span>
+                </li>
+              ))}
+            </ul>
+          ) : (
+            <p className="sp-meta">
+              {tr(
+                "shared.harness.usageEmpty",
+                "当前尚无自定义身份引用该 Harness（可直接使用其本机原生引擎；如需独立账号、模型网关或工具组合，可在「命途」新建自定义身份）。",
+              )}
+            </p>
+          )}
+        </ConfigSectionCard>
+        </ConfigSubTabPanel>
+
+        {supportsAccounts && (
+          <ConfigSubTabPanel id="accounts" activeValue={effectiveSubTab} idPrefix={`${idPrefix}-sub`}>
+            <HarnessAccountsPanel
+              harnessId={selected.id}
+              targetId={selected.targetId}
+              targetName={adapterName}
+              accounts={accounts}
+              loading={accountsLoading}
+              onReload={loadAccounts}
+              onQuotaUpdated={(accountId, snapshot) => {
+                recordQuotaOverlay(quotaOverlayRef.current, "account", accountId, snapshot);
+                setAccounts((prev) =>
+                  prev.map((acc) => (acc.id === accountId ? { ...acc, quota: snapshot } : acc)),
+                );
+              }}
+              onChanged={onAccountsChanged}
+            />
+          </ConfigSubTabPanel>
+        )}
+      </div>
+    </div>
+  );
+}
+
+export interface HarnessCreatePaneProps {
+  adapters: readonly HarnessAdapterSummary[];
+  isMobile: boolean;
+  labelDraft: string;
+  onLabelDraftChange: (label: string) => void;
+  onCancel: () => void;
+  onSaved: (entry: HarnessEntry, isEdit: boolean) => Promise<void>;
+  onDirtyChange?: (dirty: boolean) => void;
+}
+
+export function HarnessCreatePane({
+  adapters,
+  isMobile,
+  labelDraft,
+  onLabelDraftChange,
+  onCancel,
+  onSaved,
+  onDirtyChange,
+}: HarnessCreatePaneProps) {
+  useUiLocale();
+  const bridge = useUiBridge();
+  const idPrefix = useId();
+  const [formTargetId, setFormTargetId] = useState(adapters[0]?.targetId ?? "");
+  const [formId, setFormId] = useState("");
+  const [formEntryPath, setFormEntryPath] = useState("");
+  const [shareNativeAssets, setShareNativeAssets] = useState(true);
+  const [nativeExtensions, setNativeExtensions] = useState(true);
+  const [saving, setSaving] = useState(false);
+  const [errorText, setErrorText] = useState<string | null>(null);
+  const onDirtyChangeRef = useRef(onDirtyChange);
+  onDirtyChangeRef.current = onDirtyChange;
+
+  useEffect(() => {
+    if (!formTargetId && adapters[0]?.targetId) setFormTargetId(adapters[0].targetId);
+  }, [formTargetId, adapters]);
+
+  const adapterOptions = useAdapterOptions(adapters, formTargetId);
+  const selectedAdapter = adapters.find((adapter) => adapter.targetId === formTargetId) ?? null;
+  const supportsIsolation = selectedAdapter?.capabilities?.isolatedProfile !== false;
+  const isDirty = Boolean(formId.trim() || labelDraft.trim() || formEntryPath.trim());
+
+  useEffect(() => {
+    onDirtyChangeRef.current?.(isDirty);
+  }, [isDirty]);
+
+  useEffect(() => () => {
+    onDirtyChangeRef.current?.(false);
+  }, []);
+
+  const handlePickExecutable = async () => {
+    if (!bridge?.chooseFile) return;
+    const files = await bridge.chooseFile({
+      title: tr("shared.harness.pickExecutableTitle", "选择本机 AI 引擎执行入口"),
+      multiSelect: false,
+    });
+    if (files?.[0]) setFormEntryPath(files[0]);
+  };
+
+  const handleSubmit = async (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    if (!bridge || saving) return;
+    setSaving(true);
+    setErrorText(null);
+    try {
+      const trimmedId = formId.trim();
+      const saved = await bridge.invoke<HarnessEntry>("harnesses.save", {
+        ...(trimmedId ? { id: trimmedId } : {}),
+        targetId: formTargetId.trim(),
+        entryPath: formEntryPath.trim(),
+        label: labelDraft.trim(),
+        create: true,
+        confirm: true,
+        shareNativeAssets,
+        nativeExtensions: supportsIsolation ? nativeExtensions : true,
+      });
+      await onSaved(saved, false);
+    } catch (error) {
+      setErrorText(formatVortexError(error));
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  return (
+    <div className="sp-harness-detail">
+      <DetailBar
+        leading={<AvatarBadge name={labelDraft.trim() || "H"} size="s" tone="gold" />}
+        title={tr("shared.harness.createTitle", "手动登记 AI 引擎")}
+        subtitle={tr("shared.harness.createSub", "填写可执行入口并一步完成登记与信任，随后可查看原生能力只读共享")}
+        onBack={isMobile ? onCancel : undefined}
+        actions={
+          <Button size="small" disabled={saving} onClick={onCancel}>
+            {tr("shared.action.cancel", "取消")}
+          </Button>
+        }
+      />
+
+      <div className="sp-harness-detail-body">
+        <CreateGuideBanner>
+          {tr(
+            "shared.harness.createGuide",
+            "填好下面的基本信息并点「登记并信任」后，将一步生效并打开详情页，可直接启动或调整自带 Skills / MCP 共享。",
+          )}
+        </CreateGuideBanner>
+
+        <form onSubmit={(event) => void handleSubmit(event)}>
+          <ConfigSectionCard
+            title={tr("shared.harness.cardTargetTitle", "执行目标与配置")}
+            dirty={isDirty}
+            badge={
+              <SaveBoundaryPill
+                variant="dirty"
+                dot
+                label={tr("shared.harness.pillUnsaved", "有未保存改动")}
+              />
+            }
+            footActions={
+              <>
+                <Button size="small" disabled={saving} onClick={onCancel}>
+                  {tr("shared.action.cancel", "取消")}
+                </Button>
+                <Button
+                  size="small"
+                  variant="primary"
+                  type="submit"
+                  busy={saving}
+                  disabled={!formTargetId.trim() || !formEntryPath.trim()}
+                >
+                  {tr("shared.harness.submitRegister", "登记并信任")}
+                </Button>
+              </>
+            }
+          >
+            {errorText && <Notice tone="error" text={errorText} />}
+            <div className="sp-form">
+              <div className="sp-form-row">
+                <Field label={tr("shared.harness.fieldAdapter", "适配引擎")} htmlFor={`${idPrefix}-target`} required>
+                  {adapterOptions.length > 0 ? (
+                    <Select
+                      id={`${idPrefix}-target`}
+                      ariaLabel={tr("shared.harness.fieldAdapter", "适配引擎")}
+                      options={adapterOptions}
+                      value={formTargetId}
+                      onChange={setFormTargetId}
+                    />
+                  ) : (
+                    <input
+                      id={`${idPrefix}-target`}
+                      className="sp-input sp-input--mono"
+                      value={formTargetId}
+                      required
+                      placeholder="codex-cli"
+                      onChange={(event) => setFormTargetId(event.target.value)}
+                    />
+                  )}
+                </Field>
+                <Field label={tr("shared.harness.fieldIdOpt", "登记 ID（可选，留空自动生成）")} htmlFor={`${idPrefix}-id`}>
+                  <input
+                    id={`${idPrefix}-id`}
+                    className="sp-input sp-input--mono"
+                    value={formId}
+                    placeholder="codex-local"
+                    onChange={(event) => setFormId(event.target.value)}
+                  />
+                </Field>
+              </div>
+              <Field label={tr("shared.harness.fieldLabel", "显示名称（可选）")} htmlFor={`${idPrefix}-label`}>
+                <input
+                  id={`${idPrefix}-label`}
+                  className="sp-input"
+                  value={labelDraft}
+                  placeholder={tr("shared.harness.fieldLabelPlaceholder", "例如 Codex 本机")}
+                  onChange={(event) => onLabelDraftChange(event.target.value)}
+                />
+              </Field>
+              {(() => {
+                const entryMeta = resolveHarnessEntryHint(adapters.find((a) => a.targetId === formTargetId));
+                return (
+                  <Field
+                    label={tr("shared.harness.fieldEntryPath", "可执行入口路径")}
+                    htmlFor={`${idPrefix}-entry`}
+                    required
+                    hint={entryMeta.hint}
+                  >
+                    <div className="sp-harness-file-row">
+                      <input
+                        id={`${idPrefix}-entry`}
+                        className="sp-input sp-input--mono"
+                        value={formEntryPath}
+                        required
+                        placeholder={entryMeta.placeholder}
+                        onChange={(event) => setFormEntryPath(event.target.value)}
+                      />
+                      {bridge?.chooseFile && (
+                        <Button size="small" onClick={() => void handlePickExecutable()}>
+                          {tr("shared.action.browse", "浏览…")}
+                        </Button>
+                      )}
+                    </div>
+                  </Field>
+                );
+              })()}
+              <div className="sp-harness-native-opts">
+                <strong className="sp-harness-native-opts-title">
+                  {tr("shared.harness.scanDefaultsTitle", "登记默认原生关联选项")}
+                </strong>
+                <label className="sp-harness-check-row">
+                  <input
+                    type="checkbox"
+                    checked={shareNativeAssets}
+                    disabled={saving}
+                    onChange={(event) => setShareNativeAssets(event.target.checked)}
+                  />
+                  <span>
+                    <strong>{tr("shared.harness.shareToggleTitle", "共享原生 Skills 与 MCP 到 Hikoo（跨引擎可用）")}</strong>
+                    <span className="sp-meta sp-harness-share-desc">
+                      {tr(
+                        "shared.harness.shareToggleDesc",
+                        "只读挂载本机已有 Skills 与 MCP 供多工具共用（索引位于当前数据目录 {hikooHome}），绝不改动或删除原工具文件。\n随时可在「命途」一键关闭（关闭仅断开关联，原工具目录 100% 完好）。",
+                        { hikooHome: formatHikooHomeDisplay(bridge?.hikooHome, bridge?.homeDir) },
+                      )}
+                    </span>
+                  </span>
+                </label>
+                <label className={`sp-harness-check-row${!supportsIsolation ? " is-disabled" : ""}`}>
+                  <input
+                    type="checkbox"
+                    checked={supportsIsolation ? nativeExtensions : true}
+                    disabled={saving || !supportsIsolation}
+                    onChange={(event) => setNativeExtensions(event.target.checked)}
+                  />
+                  <span>
+                    <strong>{tr("shared.harness.extToggleTitle", "本机原生引擎直通原生插件与配置")}</strong>
+                    <span className="sp-meta">
+                      {supportsIsolation
+                        ? tr("shared.harness.extToggleDesc", "")
+                        : tr("shared.harness.extToggleNoIso", "")}
+                    </span>
+                  </span>
+                </label>
+              </div>
+            </div>
+          </ConfigSectionCard>
+        </form>
+
+        <LockedPreviewGrid
+          lockedLabel={tr("shared.harness.pillLocked", "登记后解锁")}
+          items={[
+            {
+              id: "trust",
+              title: tr("shared.harness.lockedTrustTitle", "信任与程序指纹"),
+              description: tr("shared.harness.lockedTrustDesc", "登记提交时会同步记录入口、解析路径与适配器绑定并完成本机信任；后续官方升级平滑续信，异常改动即时拦截。"),
+            },
+            {
+              id: "native",
+              title: tr("shared.harness.lockedNativeTitle", "原生 Skills / MCP 只读共享扫描"),
+              description: tr("shared.harness.lockedNativeDesc", "只读挂载原工具 Skills 与 MCP（原目录零改动），并支持随时一键开关与对账。"),
+            },
+          ]}
+        />
+      </div>
+    </div>
+  );
+}
+
+export interface HarnessScanPaneProps {
+  harnesses: readonly HarnessEntry[];
+  adapters: readonly HarnessAdapterSummary[];
+  discovered: readonly DiscoveredHarnessItem[];
+  discovering: boolean;
+  focusTargetId?: string | null;
+  isMobile: boolean;
+  onClose: () => void;
+  onRescan: () => Promise<void>;
+  onSaved: (entry: HarnessEntry, isEdit: boolean) => Promise<void>;
+}
+
+const VERSIONED_HARNESS_PATH = /(?:\/|\\)claude-code(?:\/|\\)\d+\.\d+/i;
+
+export function isVersionedHarnessPath(entryPath: string): boolean {
+  return VERSIONED_HARNESS_PATH.test(entryPath);
+}
+
+export function groupDiscoveredHarnesses(
+  discovered: readonly DiscoveredHarnessItem[],
+  registeredByKey: ReadonlyMap<string, string>,
+): Array<{ targetId: string; primary: DiscoveredHarnessItem; extras: DiscoveredHarnessItem[] }> {
+  const byTarget = new Map<string, DiscoveredHarnessItem[]>();
+  for (const item of discovered) {
+    const list = byTarget.get(item.targetId) ?? [];
+    list.push(item);
+    byTarget.set(item.targetId, list);
+  }
+  const rank = (item: DiscoveredHarnessItem) => {
+    const reg = registeredByKey.get(`${item.targetId}\0${item.resolvedEntry}`) ?? item.registeredId;
+    if (reg) return 3;
+    if (item.available && !isVersionedHarnessPath(item.entryPath)) return 2;
+    if (item.available) return 1;
+    return 0;
+  };
+  return [...byTarget.entries()].map(([targetId, items]) => {
+    const ordered = [...items].sort((a, b) => rank(b) - rank(a));
+    return { targetId, primary: ordered[0], extras: ordered.slice(1) };
+  });
+}
+
+export function HarnessScanPane({
+  harnesses,
+  adapters,
+  discovered,
+  discovering,
+  focusTargetId,
+  isMobile,
+  onClose,
+  onRescan,
+  onSaved,
+}: HarnessScanPaneProps) {
+  useUiLocale();
+  const bridge = useUiBridge();
+  const [shareNativeAssets, setShareNativeAssets] = useState(true);
+  const [nativeExtensions, setNativeExtensions] = useState(true);
+  const [busyKey, setBusyKey] = useState<string | null>(null);
+  const [expandedTargets, setExpandedTargets] = useState<ReadonlySet<string>>(() => new Set());
+  const [notice, setNotice] = useState<{ tone: NoticeTone; text: string } | null>(null);
+
+  const registeredByKey = useMemo(
+    () => new Map(harnesses.map((entry) => [`${entry.targetId}\0${entry.resolvedEntry}`, entry.id])),
+    [harnesses],
+  );
+  const harnessById = useMemo(
+    () => new Map(harnesses.map((entry) => [entry.id, entry])),
+    [harnesses],
+  );
+  const groupedDiscovered = useMemo(
+    () => groupDiscoveredHarnesses(discovered, registeredByKey),
+    [discovered, registeredByKey],
+  );
+  const registeredTargetIds = useMemo(
+    () => new Set(harnesses.map((entry) => entry.targetId)),
+    [harnesses],
+  );
+  const discoveredTargetIds = useMemo(
+    () => new Set(discovered.filter((item) => item.available).map((item) => item.targetId)),
+    [discovered],
+  );
+  const uninstalledGuides = useMemo(
+    () => selectUninstalledGuideAdapters(adapters, registeredTargetIds, discoveredTargetIds),
+    [adapters, registeredTargetIds, discoveredTargetIds],
+  );
+
+  const handleRegisterDiscovered = async (
+    item: DiscoveredHarnessItem,
+    registeredEntry?: HarnessEntry,
+  ) => {
+    if (!bridge || busyKey) return;
+    const key = `reg:${item.targetId}:${item.entryPath}`;
+    setBusyKey(key);
+    setNotice(null);
+    try {
+      const adapterInfo = adapters.find((adapter) => adapter.targetId === item.targetId);
+      const supportsIsolation = adapterInfo?.capabilities?.isolatedProfile !== false;
+      const expectedResolvedEntry = item.resolvedEntry?.trim() ? item.resolvedEntry : undefined;
+      const saved = await bridge.invoke<HarnessEntry>(
+        "harnesses.save",
+        registeredEntry
+          ? {
+              id: registeredEntry.id,
+              targetId: registeredEntry.targetId,
+              entryPath: registeredEntry.entryPath,
+              ...(registeredEntry.label !== undefined ? { label: registeredEntry.label } : {}),
+              create: false,
+              confirm: true,
+              ...(expectedResolvedEntry ? { expectedResolvedEntry } : {}),
+              shareNativeAssets: registeredEntry.shareNativeAssets !== false,
+              nativeExtensions: registeredEntry.nativeExtensions !== false,
+            }
+          : {
+              targetId: item.targetId,
+              entryPath: item.entryPath,
+              label: stripHarnessDisplaySuffix(item.displayName),
+              create: true,
+              confirm: true,
+              ...(expectedResolvedEntry ? { expectedResolvedEntry } : {}),
+              shareNativeAssets,
+              nativeExtensions: supportsIsolation ? nativeExtensions : true,
+            },
+      );
+      await onSaved(saved, Boolean(registeredEntry));
+    } catch (error) {
+      setNotice({ tone: "error", text: formatVortexError(error) });
+    } finally {
+      setBusyKey(null);
+    }
+  };
+
+  const renderDiscoverRow = (item: DiscoveredHarnessItem, isExtra = false) => {
+    const key = `reg:${item.targetId}:${item.entryPath}`;
+    const registeredId =
+      registeredByKey.get(`${item.targetId}\0${item.resolvedEntry}`) ?? item.registeredId;
+    const registeredEntry = registeredId ? harnessById.get(registeredId) : undefined;
+    const registeredState = registeredEntry
+      ? !registeredEntry.available
+        ? "unavailable"
+        : (registeredEntry.approvalState ?? (registeredEntry.granted ? "granted" : "pending"))
+      : registeredId
+        ? "unloaded"
+        : null;
+    const versioned = isVersionedHarnessPath(item.entryPath);
+    const cleanName = stripHarnessDisplaySuffix(item.displayName);
+    const itemDisplayName = item.version ? `${cleanName} ${item.version}` : cleanName;
+    const regAria = tr("shared.harness.registerOneClickAria", "一键登记并信任 {name}", {
+      name: itemDisplayName,
+    });
+    const trustAria = tr("shared.harness.trustOneClickAria", "一键信任 {name}", {
+      name: itemDisplayName,
+    });
+    return (
+      <div className={`sp-harness-discover-row${isExtra ? " sp-harness-discover-row--extra" : ""}`} key={key}>
+        <div className="sp-harness-discover-main">
+          <div className="sp-harness-discover-head">
+            <strong>{cleanName}</strong>
+            <span className="sp-harness-badge">{item.targetId}</span>
+            {item.version && <span className="sp-meta">{item.version}</span>}
+          </div>
+          <span className="sp-mono sp-harness-path">{item.entryPath}</span>
+          {versioned && (
+            <span className="sp-meta sp-harness-version-warn">
+              {tr("shared.harness.versionedPathWarn", "路径含版本号，应用自动升级后如失效请重新扫描")}
+            </span>
+          )}
+          {!item.available && item.reason && <span className="sp-field-error">{item.reason}</span>}
+        </div>
+        <div className="sp-harness-discover-end">
+          {registeredState === "granted" && registeredId ? (
+            <StatusBadge tone="ok">
+              {tr("shared.harness.registeredBadge", "已登记 ({id})", { id: registeredId })}
+            </StatusBadge>
+          ) : registeredState === "unloaded" && registeredId ? (
+            <StatusBadge tone="waiting">
+              {tr("shared.harness.registeredPendingRefresh", "已登记 · 请刷新 ({id})", { id: registeredId })}
+            </StatusBadge>
+          ) : (registeredState === "pending" || registeredState === "changed") && registeredEntry ? (
+            <>
+              <StatusBadge tone="waiting">
+                {registeredState === "changed"
+                  ? tr("shared.harness.statusChangedShort", "需重新确认")
+                  : tr("shared.harness.statusPending", "待确认")}
+              </StatusBadge>
+              <Button
+                size="small"
+                variant="primary"
+                aria-label={trustAria}
+                busy={busyKey === key}
+                disabled={Boolean(busyKey) || !item.available}
+                onClick={() => void handleRegisterDiscovered(item, registeredEntry)}
+              >
+                {registeredState === "changed"
+                  ? tr("shared.harness.retrustOneClick", "核对并信任")
+                  : tr("shared.harness.trustOneClick", "一键信任")}
+              </Button>
+            </>
+          ) : registeredState === "unavailable" ? (
+            <StatusBadge tone="error">
+              {tr("shared.harness.statusUnavailable", "不可用")}
+            </StatusBadge>
+          ) : (
+            <Button
+              size="small"
+              variant="primary"
+              aria-label={regAria}
+              busy={busyKey === key}
+              disabled={Boolean(busyKey) || !item.available}
+              onClick={() => void handleRegisterDiscovered(item)}
+            >
+              {tr("shared.harness.registerOneClick", "一键启用")}
+            </Button>
+          )}
+        </div>
+      </div>
+    );
+  };
+
+  return (
+    <div className="sp-harness-detail">
+      <DetailBar
+        leading={<AvatarBadge name="S" size="s" tone="ink" />}
+        title={tr("shared.harness.scanTitle", "扫描本机 AI 引擎安装")}
+        subtitle={tr("shared.harness.scanSub", "自动找出你电脑上的命令行和桌面版 AI 工具，点一下就能登记并信任生效")}
+        onBack={isMobile ? onClose : undefined}
+        actions={
+          <>
+            <Button size="small" busy={discovering} disabled={Boolean(busyKey)} onClick={() => void onRescan()}>
+              {tr("shared.harness.rescan", "重新扫描")}
+            </Button>
+            <Button size="small" disabled={Boolean(busyKey)} onClick={onClose}>
+              {tr("shared.action.close", "关闭")}
+            </Button>
+          </>
+        }
+      />
+
+      <div className="sp-harness-detail-body">
+        {notice && <Notice tone={notice.tone} text={notice.text} />}
+
+        <ConfigSectionCard
+          title={tr("shared.harness.scanDefaultsTitle", "登记默认原生关联选项")}
+          subtitle={tr("shared.harness.scanDefaultsSub", "登记时默认关联原生能力（登记后可随时一键关闭，绝不修改原文件）。")}
+          badge={
+            <SaveBoundaryPill
+              variant="effect"
+              label={tr("shared.harness.pillNextSession", "保存生效")}
+            />
+          }
+        >
+          <div className="sp-harness-native-opts">
+            <label className="sp-harness-check-row">
+              <input
+                type="checkbox"
+                checked={shareNativeAssets}
+                disabled={Boolean(busyKey)}
+                onChange={(event) => setShareNativeAssets(event.target.checked)}
+              />
+              <span>
+                <strong>{tr("shared.harness.shareToggleTitle", "共享原生 Skills 与 MCP 到 Hikoo（跨引擎可用）")}</strong>
+                <span className="sp-meta sp-harness-share-desc">
+                  {tr(
+                    "shared.harness.shareToggleDesc",
+                    "只读挂载本机已有 Skills 与 MCP 供多工具共用（索引位于当前数据目录 {hikooHome}），绝不改动或删除原工具文件。\n随时可在「命途」一键关闭（关闭仅断开关联，原工具目录 100% 完好）。",
+                    { hikooHome: formatHikooHomeDisplay(bridge?.hikooHome, bridge?.homeDir) },
+                  )}
+                </span>
+              </span>
+            </label>
+            <label className="sp-harness-check-row">
+              <input
+                type="checkbox"
+                checked={nativeExtensions}
+                disabled={Boolean(busyKey)}
+                onChange={(event) => setNativeExtensions(event.target.checked)}
+              />
+              <span>
+                <strong>{tr("shared.harness.extToggleTitle", "本机原生引擎直通原生插件与配置")}</strong>
+                <span className="sp-meta">{tr("shared.harness.extToggleDesc", "")}</span>
+              </span>
+            </label>
+          </div>
+        </ConfigSectionCard>
+
+        <ConfigSectionCard
+          title={tr("shared.harness.discoveredTitle", "已发现的本机安装")}
+          count={groupedDiscovered.length}
+        >
+          {groupedDiscovered.length === 0 ? (
+            <p className="sp-meta">
+              {discovering
+                ? tr("shared.harness.scanningText", "正在扫描本机已安装的 CLI 与桌面端 AI 引擎…")
+                : tr("shared.harness.discoveredEmpty", "暂未自动发现本机安装；若位于自定义路径，请点击上方「手动登记」。")}
+            </p>
+          ) : (
+            <div className="sp-harness-discover-list">
+              {groupedDiscovered.map(({ targetId, primary, extras }) => {
+                const expanded = expandedTargets.has(targetId);
+                return (
+                  <div className="sp-harness-discover-group" key={targetId}>
+                    {renderDiscoverRow(primary)}
+                    {extras.length > 0 && (
+                      <div className="sp-harness-discover-fold">
+                        <button
+                          type="button"
+                          className="sp-harness-fold-toggle"
+                          aria-expanded={expanded}
+                          onClick={() =>
+                            setExpandedTargets((prev) => {
+                              const next = new Set(prev);
+                              if (next.has(targetId)) next.delete(targetId);
+                              else next.add(targetId);
+                              return next;
+                            })
+                          }
+                        >
+                          {expanded
+                            ? tr("shared.harness.hideExtras", "收起其余 {count} 个旧版本 / 备用入口", { count: extras.length })
+                            : tr("shared.harness.showExtras", "展开其余 {count} 个旧版本 / 备用入口", { count: extras.length })}
+                        </button>
+                        {expanded && (
+                          <div className="sp-harness-discover-extras">
+                            {extras.map((extra) => renderDiscoverRow(extra, true))}
+                          </div>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </ConfigSectionCard>
+
+        {uninstalledGuides.length > 0 && (
+          <ConfigSectionCard
+            title={tr("shared.installGuide.sectionTitle", "还没装的工具 · 安装方法")}
+            count={uninstalledGuides.length}
+            subtitle={tr(
+              "shared.installGuide.sectionSub",
+              "下面这些工具 Hikoo 能识别，但你的电脑上还没装。装好并登录后，点上方「重新扫描」就能接入。",
+            )}
+          >
+            <HarnessUninstalledGuideList
+              items={uninstalledGuides}
+              focusTargetId={focusTargetId}
+              discovering={discovering}
+              onRescan={() => void onRescan()}
+            />
+          </ConfigSectionCard>
+        )}
+      </div>
+    </div>
+  );
+}

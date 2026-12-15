@@ -1,0 +1,1811 @@
+import { randomUUID } from "node:crypto";
+import { constants as fsConstants, existsSync } from "node:fs";
+import { lstat, open, realpath } from "node:fs/promises";
+import { homedir } from "node:os";
+import { dirname, isAbsolute, join, resolve } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
+import { fileURLToPath } from "node:url";
+import type * as Electron from "electron";
+import {
+  callerKey,
+  CORE_QUOTA_CHANGED_EVENT,
+  EVALUATION_CAPABILITY,
+  failedPrecondition,
+  FEEDBACK_PREFILL_EVENT,
+  forbidden,
+  MARKET_CAPABILITY,
+  normalizeLegacyBookmarkPageId,
+  normalizeScenarioRef,
+  NOTIFICATIONS_CHANGED_EVENT,
+  PLATFORM_ACCOUNT_CHANGED_EVENT,
+  PLATFORM_CONTRIBUTION_AUTH_CHANGED_EVENT,
+  PREVIEW_CHANGED_EVENT,
+  WORKSPACE_SERVICES_CHANGED_EVENT,
+  invalidArgument,
+  isEvaluationFeatureEnabled,
+  isOfficialPluginId,
+  isMarketBrowseMethod,
+  isValidPluginId,
+  isValidHikooId,
+  isVortexError,
+  notFound,
+  notSupported,
+  SHELL_BOOKMARK_PAGE_IDS,
+  type MarketPage,
+  type DirectoryDialogOptions,
+  type EmbeddedViewBounds,
+  type EvaluationFeatureMode,
+  type FeedbackPrefillPayload,
+  type FileDialogOptions,
+  type RpcCallContext,
+  type SelectedDirectoryTarget,
+  type ShellCapturedViewImage,
+  type ShellEntryConfig,
+  type ShellFocusPayload,
+  type ShellInvokeEnvelope,
+  type ShellMainSection,
+  type ShellNavigatePayload,
+  type UiPreferences,
+  uiPreferencesEqual,
+} from "@hikoo-core/ai-law-contracts";
+import { resolveHikooHome } from "@hikoo-core/ai-scroll-spec";
+import {
+  flushProcessLog,
+  isCoreMethod,
+} from "@hikoo-core/ai-throne-runtime";
+import { bindWindowIpc, guardNavigation, sameDocument, type WindowHandlers } from "./ipc.js";
+import type { DesktopAutostart } from "./autostart.js";
+import { capturePageWithTimeout, createCaptureEncoder, sharedCaptureGate } from "./capture-image.js";
+import { bindContextMenu } from "./context-menu.js";
+import { uiCoreMethod } from "./core-ui-method.js";
+import {
+  capabilityPluginId,
+  capabilityPluginPage,
+  invalidatePluginPages,
+  listPluginTools,
+  pluginManagementRoutes,
+  pluginPage,
+  type PluginPage,
+  type SkyThrone,
+} from "./plugin-page.js";
+import { communityPinSchema } from "@hikoo-core/ai-tide-core";
+import { SKY_IPC } from "./channels.js";
+import { feedbackOriginPageId, FeedbackService, sanitizeQuickFeedbackDraft } from "./feedback-service.js";
+import { getMacosPermissionsStatus, openMacosPermissionPane } from "./macos-permissions.js";
+import {
+  ShellOverlayViewsController,
+  type ManagedOverlayLayer,
+  type ShellOverlayAnchor,
+  type ShellOverlayState,
+} from "./overlay-views.js";
+import { PreferencesStore, validateWorkspaceDirectoryPatch } from "./preferences.js";
+import { PreviewViewManager } from "./preview-view-manager.js";
+import { prepareSkyProtocol, registerStaticProtocol, type StaticProtocolRegistry } from "./protocol.js";
+import {
+  FEEDBACK_HANDOFF_EVENT,
+  type QuickFeedbackHandoffEnvelope,
+  type QuickFeedbackOverlaySession,
+  type ShellQuickFeedbackAnchor,
+} from "./quick-feedback-contract.js";
+import { terminalEventAudience } from "./terminal-events.js";
+import { DesktopUpdateService, UPDATE_CHANGED_EVENT, type UpdateChannel } from "./update-service.js";
+import { EmbeddedViewManager, type MountEmbeddedViewOptions } from "./views.js";
+import { forwardConsole, logShell, watchHostWindow } from "./watchdog.js";
+
+const ALLOWED_EXTERNAL_PROTOCOLS = new Set(["http:", "https:", "mailto:"]);
+const WRITTEN_VIEW_ID = "plugin-hikoo-as-ai-has-written";
+const GROUPS_PLUGIN_ID = "hikoo.as-ai-has-written";
+const MAIN_SECTIONS = new Set(["chat", "secretary", "groups", "templates", "historian", "usage"]);
+const UNSAFE_NAVIGATION_LINE = /[\x00-\x1f\x7f-\x9f\u2028\u2029]/;
+const RECONNECT_STAGGER_MS = 400;
+const CLOSED_OVERLAY_STATE: Readonly<ShellOverlayState> = Object.freeze({
+  notificationOpen: false,
+  terminalOpen: false,
+  evaluationOpen: false,
+  marketPublishOpen: false,
+  quickFeedbackOpen: false,
+  quickFeedbackAvailable: false,
+});
+
+function mainSectionPayload(params: Record<string, unknown>) {
+  const { section, workspaceId, secretaryId } = params;
+  if (typeof section !== "string" || !MAIN_SECTIONS.has(section) ||
+      (workspaceId !== undefined && typeof workspaceId !== "string") ||
+      (secretaryId !== undefined && typeof secretaryId !== "string")) {
+    throw invalidArgument("Expected a main section and optional workspaceId or secretaryId strings.");
+  }
+  return { section, ...(workspaceId !== undefined ? { workspaceId } : {}), ...(secretaryId !== undefined ? { secretaryId } : {}) };
+}
+
+function isLegacyEvaluationOverlayRoute(pageId: unknown, tab: unknown): boolean {
+  return tab === "evaluate" && (pageId === "path-evaluation" || pageId === "plugin-hikoo-path-of-ai");
+}
+
+function normalizeNavigatePayload(params: Record<string, unknown>): ShellFocusPayload {
+  const { pageId, section, tab, returnPageId, selectedHarnessId, cwd } = params;
+  if (section !== undefined && (typeof section !== "string" || !MAIN_SECTIONS.has(section)))
+    throw invalidArgument("Invalid main section.");
+  const legacyMarketEvaluation = pageId === "market" &&
+    (tab === "evaluate" || tab === "evaluation" || tab === "scenarios");
+  let target = typeof pageId === "string" ? normalizeLegacyBookmarkPageId(pageId) : undefined;
+  if (pageId === undefined && section !== undefined) {
+    target = "written-" + section;
+  } else if (legacyMarketEvaluation || isLegacyEvaluationOverlayRoute(pageId, tab)) {
+    target = "evaluation";
+  } else if (pageId === "plugin-hikoo-path-of-ai" && tab === "publish") {
+    target = "market";
+  }
+  const page = SHELL_BOOKMARK_PAGE_IDS.find((id) => id === target);
+  if (!page) throw invalidArgument("Expected a valid bookmark pageId or main section.");
+  if (pageId !== undefined && section !== undefined && page !== "written-" + section) throw invalidArgument("pageId does not match section.");
+  const payload: ShellFocusPayload = { pageId: page };
+  if (page.startsWith("written-")) payload.section = page.slice("written-".length) as ShellMainSection;
+  for (const key of [
+    "workspaceId",
+    "secretaryId",
+    "tab",
+    "itemId",
+    "intentId",
+    "intentVersion",
+    "intentCommit",
+    "action",
+  ] as const) {
+    const value = params[key];
+    if (value === undefined) continue;
+    if (typeof value !== "string" || !value.trim() || value.length > 128 || UNSAFE_NAVIGATION_LINE.test(value))
+      throw invalidArgument(key + " must be a single line of at most 128 characters.");
+    payload[key] = value;
+  }
+  if (returnPageId !== undefined) {
+    const migrated = typeof returnPageId === "string" ? normalizeLegacyBookmarkPageId(returnPageId) : undefined;
+    // Return targets accept the evaluation alias and otherwise require canonical IDs.
+    const normalizedReturn = migrated === "evaluation" ? migrated : returnPageId;
+    const returnPage = SHELL_BOOKMARK_PAGE_IDS.find((id) => id === normalizedReturn);
+    if (!returnPage) throw invalidArgument("Invalid returnPageId.");
+    payload.returnPageId = returnPage;
+  }
+  if (params.companionScenarioRef !== undefined) {
+    const ref = normalizeScenarioRef(params.companionScenarioRef);
+    if (!ref) throw invalidArgument("Invalid companionScenarioRef.");
+    payload.companionScenarioRef = ref;
+  }
+  if (selectedHarnessId !== undefined) {
+    if (!isValidHikooId(selectedHarnessId)) throw invalidArgument("Invalid selectedHarnessId.");
+    payload.selectedHarnessId = selectedHarnessId;
+  }
+  if (cwd !== undefined) {
+    if (typeof cwd !== "string" || !cwd.trim() || cwd.length > 1024 || UNSAFE_NAVIGATION_LINE.test(cwd))
+      throw invalidArgument("cwd must be a non-empty single line of at most 1024 characters.");
+    payload.cwd = cwd;
+  }
+  if (params.firstTask !== undefined) {
+    const rawTask = params.firstTask;
+    if (
+      typeof rawTask !== "string" ||
+      !rawTask.trim() ||
+      rawTask.length > 2000 ||
+      /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]/.test(rawTask)
+    ) {
+      throw invalidArgument("firstTask must be plain text of at most 2000 characters.");
+    }
+    payload.firstTask = rawTask.trim();
+  }
+  if (payload.tab === "resume-seat" && (page !== "written-chat" ||
+      !isValidHikooId(payload.workspaceId) || !isValidHikooId(payload.itemId) || !payload.intentId)) {
+    throw invalidArgument("A seat resume requires its workspace, member and record in the chat view.");
+  }
+  return payload;
+}
+
+export interface SkyInvokeContext extends RpcCallContext {
+  readonly webContentsId: number;
+  readonly pluginId?: string;
+}
+
+export type SkyInvokeHandler = (
+  method: string,
+  params: Record<string, unknown>,
+  context: SkyInvokeContext,
+) => Promise<unknown> | unknown;
+
+export interface LaunchSkyShellOptions {
+  entry: ShellEntryConfig;
+  /** Optional directory for persisted shell preferences (defaults to Electron `app.getPath("userData")`). */
+  userDataDir?: string;
+  /** Resolved open data root for this Hikoo instance. */
+  hikooHome?: string;
+  /** Optional local directory to serve under `vortex://app/` when `entry.entryUrl` is a directory path. */
+  staticRootDir?: string;
+  /** Optional named static host mounts served as `vortex://<host>/...` (e.g. plugin UI directories). */
+  staticMounts?: Record<string, string>;
+  avatarsDir?: string;
+  getShellLogPath?: () => string | undefined;
+  /** Optional custom Electron preload path (defaults to Sky Shell's bundled `dist/preload.cjs`). */
+  preloadPath?: string;
+  /** Optional ThroneRuntime to automatically route scoped plugin/host calls and events. */
+  throne?: SkyThrone;
+  evaluationMode?: EvaluationFeatureMode;
+  preferences?: PreferencesStore;
+  openTool?: (pluginId: string) => Promise<void>;
+  closeTool?: (pluginId: string) => void | Promise<void>;
+  autostart?: {
+    get(): Promise<{ supported: boolean; enabled: boolean }>;
+    set(enabled: boolean): Promise<{ supported: boolean; enabled: boolean }>;
+    listBackgroundServices?: DesktopAutostart["listBackgroundServices"];
+    removeBackgroundServices?: DesktopAutostart["removeBackgroundServices"];
+  };
+  /** Optional custom handler for `window.__vortexShell.invoke(method, params)`. */
+  invokeHandler?: SkyInvokeHandler;
+  /** Semantic version of the desktop shell (defaults to Electron `app.getVersion()`). */
+  appVersion?: string;
+  /** Standalone plugin ID when packaged as a single-plugin sub-app. */
+  standalonePlugin?: string;
+  /** Optional explicit update service override (useful for testing). */
+  updateService?: DesktopUpdateService;
+  /** Optional Ed25519 SPKI PEM public key for verifying desktop release metadata signatures. */
+  releasePublicKeyPem?: string;
+  /** When true, verify downloaded installers with native OS signature checks (defaults to app.isPackaged). */
+  verifyNativeUpdateSignature?: boolean;
+  /** Optional explicit Electron module injection (useful for testing). */
+  electron?: typeof Electron;
+  /** Optional runtime window icon (used on Windows/Linux so running windows show the open-book icon). */
+  windowIcon?: string | Electron.NativeImage;
+}
+
+export interface SkyShellInstance {
+  readonly window: Electron.BrowserWindow;
+  readonly preferences: PreferencesStore;
+  readonly views: EmbeddedViewManager;
+  readonly staticProtocol?: StaticProtocolRegistry;
+  emitEvent(topic: string, payload?: unknown, ownerCallerId?: string): void;
+  dispatchNavigate(payload: ShellNavigatePayload): void;
+  close(): Promise<void>;
+}
+
+export function defaultPreloadPath(): string {
+  const here = dirname(fileURLToPath(import.meta.url));
+  return join(here, "preload.cjs");
+}
+
+function toEnvelopeError(error: unknown): ShellInvokeEnvelope["error"] {
+  if (isVortexError(error)) {
+    return {
+      code: error.code,
+      message: error.message,
+      ...(error.details ? { details: error.details } : {}),
+    };
+  }
+  return {
+    code: "INTERNAL",
+    message: error instanceof Error ? error.message : String(error),
+  };
+}
+
+/** Navigation & host-rail state that only the host window reads; changing it must not re-render plugin pages. */
+function samePagePreferences(a: UiPreferences, b: UiPreferences): boolean {
+  return uiPreferencesEqual({
+    ...a,
+    lastPageId: b.lastPageId,
+    startupLanding: b.startupLanding,
+    feedbackOrb: b.feedbackOrb,
+    feedbackOrbBottomRatio: b.feedbackOrbBottomRatio,
+  }, b);
+}
+
+function syncNativeTheme(
+  nativeTheme: Electron.NativeTheme,
+  prefs: UiPreferences,
+): void {
+  if (prefs.theme === "day") nativeTheme.themeSource = "light";
+  else if (prefs.theme === "night") nativeTheme.themeSource = "dark";
+  else nativeTheme.themeSource = "system";
+}
+
+export function resolveWindowBackgroundColor(
+  prefs: UiPreferences,
+  standalone: boolean,
+  shouldUseDarkColors: boolean,
+): string {
+  const isDark = prefs.theme === "night" || (prefs.theme === "system" && shouldUseDarkColors);
+  return standalone || prefs.windowFrame === "borderless" ? (isDark ? "#0f1739" : "#f3ecdf") : "#04050d";
+}
+
+export function canMainWindowReceiveEvent(
+  topic: string,
+  ownerCallerId: string | undefined,
+  standalone: boolean,
+  pluginId?: string,
+): boolean {
+  const platformAccount = topic === PLATFORM_ACCOUNT_CHANGED_EVENT || topic === PLATFORM_CONTRIBUTION_AUTH_CHANGED_EVENT;
+  if (topic === NOTIFICATIONS_CHANGED_EVENT) return !ownerCallerId && !standalone && !pluginId;
+  if (topic === CORE_QUOTA_CHANGED_EVENT || topic === WORKSPACE_SERVICES_CHANGED_EVENT)
+    return !ownerCallerId && (!pluginId || isOfficialPluginId(pluginId));
+  if (!ownerCallerId) return !platformAccount;
+  if (!standalone && platformAccount) return true;
+  return ownerCallerId === callerKey(pluginId ? { callerKind: "plugin", callerId: pluginId } : { callerKind: "host", callerId: "host" });
+}
+
+export async function launchSkyShell(
+  options: LaunchSkyShellOptions,
+): Promise<SkyShellInstance> {
+  const electron = options.electron ?? ((await import("electron")) as unknown as typeof Electron);
+  const { app, BrowserWindow, WebContentsView, dialog, ipcMain, nativeTheme, protocol, shell } =
+    electron;
+
+  const evaluationEnabled = isEvaluationFeatureEnabled(options.evaluationMode);
+  const preloadPath = resolve(options.preloadPath ?? defaultPreloadPath());
+
+  if (!app.isReady()) prepareSkyProtocol(protocol);
+  await app.whenReady();
+  const encodeCapture = createCaptureEncoder(electron.nativeImage);
+
+  const dataDir = resolve(options.userDataDir ?? app.getPath("userData"));
+  const preferences = options.preferences ?? new PreferencesStore({
+    filePath: join(dataDir, "ui-preferences.json"),
+    validatePatch: patch => validateWorkspaceDirectoryPatch(patch, options.hikooHome ?? resolveHikooHome()),
+  });
+  const initialPrefs = await preferences.load();
+  syncNativeTheme(nativeTheme, initialPrefs);
+
+  let targetUrl = options.entry.entryUrl;
+  const standalone = options.entry.mode === "standalone";
+  const builtinHarness = standalone && options.entry.builtinTarget === "harness";
+  const pluginId = standalone && !builtinHarness ? options.entry.pluginId : undefined;
+  if (standalone && !builtinHarness && (!isValidPluginId(pluginId) || pluginId === "app"))
+    throw invalidArgument("A standalone tool requires its own plugin ID.");
+  const local = !/^[a-z][a-z0-9+.-]*:\/\//i.test(targetUrl);
+  const staticDir = options.staticRootDir ?? (local && existsSync(targetUrl) ? targetUrl : undefined);
+  const mounts = options.avatarsDir ? { avatars: options.avatarsDir, ...options.staticMounts } : options.staticMounts;
+  const staticProtocol = registerStaticProtocol(electron.session.defaultSession.protocol, {
+    rootDir: !pluginId ? staticDir : undefined, mounts,
+  });
+  const page = pluginId && options.throne ? await pluginPage(options.throne, pluginId) : undefined;
+  if (builtinHarness) {
+    targetUrl = staticProtocol.urlFor("app", "harness.html");
+  } else if (page) {
+    staticProtocol.mountVersion(page.id, page.mountKey, page.root);
+    targetUrl = page.url;
+  } else if (local && staticDir) {
+    targetUrl = staticProtocol.mount(pluginId ?? "app", staticDir);
+  }
+  const documentUrl = new URL(targetUrl);
+  if (!["vortex:", "https:", "http:"].includes(documentUrl.protocol) || documentUrl.username || documentUrl.password ||
+      (documentUrl.protocol === "vortex:" && documentUrl.hostname !== (pluginId ?? "app"))) {
+    throw forbidden("The entry document does not match its window identity.");
+  }
+  const isDark = initialPrefs.theme === "night" ||
+    (initialPrefs.theme === "system" && nativeTheme.shouldUseDarkColors);
+  const userHome = homedir();
+  const homeArguments = [
+    `--hikoo-user-home=${userHome}`,
+    `--hikoo-home=${options.hikooHome ?? resolveHikooHome()}`,
+  ];
+  const mainWindow = new BrowserWindow({
+    title: options.entry.title,
+    width: options.entry.width ?? (standalone ? 1080 : 1380),
+    height: options.entry.height ?? (standalone ? 740 : 880),
+    minWidth: options.entry.minWidth ?? 760,
+    minHeight: options.entry.minHeight ?? 540,
+    backgroundColor:
+      options.entry.backgroundColor ??
+      resolveWindowBackgroundColor(initialPrefs, standalone, nativeTheme.shouldUseDarkColors),
+    ...(process.platform !== "darwin" && options.windowIcon ? { icon: options.windowIcon } : {}),
+    show: false,
+    webPreferences: {
+      preload: preloadPath,
+      ...(pluginId ? { partition: "persist:vortex-tool-" + pluginId } : {}),
+      additionalArguments: [
+        ...(!pluginId || (page && isOfficialPluginId(page.id)) ? homeArguments : []),
+        ...(!standalone ? [`--hikoo-initial-prefs=${JSON.stringify({
+          frame: initialPrefs.windowFrame === "borderless" ? "borderless" : "book",
+          theme: isDark ? "night" : "day",
+          density: initialPrefs.density === "comfortable" ? "comfortable" : "compact",
+        })}`] : []),
+      ],
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: true,
+      spellcheck: false,
+    },
+  });
+
+  const bindNativeContextMenu = (contents: Electron.WebContents) =>
+    bindContextMenu(contents, mainWindow, electron, () => preferences.get().locale);
+  bindNativeContextMenu(mainWindow.webContents);
+  staticProtocol.useSession(mainWindow.webContents.session.protocol);
+  const pages = new Map<number, { version: string; mountKey: string; documentId: string }>();
+  let hostDocument = randomUUID();
+  let activeBookmark = "catalog", activeFeedbackPageId = "catalog", bookmarkRevision = 0;
+  let preview: PreviewViewManager | undefined;
+  let overlayViews: ShellOverlayViewsController | undefined;
+  let pendingQuickFeedbackOpen: symbol | undefined;
+  let quickFeedbackOpen = false;
+  let mountedEvaluationPluginId: string | undefined;
+  let mountedMarketPublishPluginId: string | undefined;
+  let hostDialogOpen = false, hostBlockingModalOpen = false, notificationOpen = false, evaluationOpen = false, marketPublishOpen = false, pageTurnInFlight = false, terminalDockOpen = false, nativeDialogs = 0;
+  const workbenchWindows = new Set<number>();
+  const terminalOverlayWindows = new Set<number>();
+  if (page) pages.set(mainWindow.webContents.id, { ...page, documentId: randomUUID() });
+  const sendMainEvent = (topic: string, payload: unknown) => {
+    if (!mainWindow.isDestroyed() && sameDocument(documentUrl, mainWindow.webContents.getURL())) {
+      mainWindow.webContents.send(SKY_IPC.EVENT, topic, payload);
+    }
+  };
+  const closeQuickFeedback = () => {
+    pendingQuickFeedbackOpen = undefined;
+    overlayViews?.setQuickFeedback({ open: false });
+  };
+  const navigateMain = (payload: ShellFocusPayload) => {
+    closeQuickFeedback();
+    sendMainEvent("shell.navigate", payload);
+  };
+  const isBlockingModalActive = () => hostBlockingModalOpen || views.isActiveViewBlockingModalOpen() || nativeDialogs > 0;
+  const syncOverlayModalSuspension = () => {
+    const suspended = isBlockingModalActive();
+    if (suspended) pendingQuickFeedbackOpen = undefined;
+    overlayViews?.setModalSuspended(suspended);
+  };
+  const bindTerminalShortcut = (contents: Electron.WebContents) => {
+    if (standalone) return;
+    contents.on("before-input-event", (event, input) => {
+      if (input.type !== "keyDown") return;
+      const shortcut = (input.control && !input.meta && !input.alt && input.code === "Backquote") ||
+        (process.platform === "darwin" && input.meta && !input.control && !input.alt && !input.shift && input.key.toLowerCase() === "j");
+      if (!shortcut) return;
+      if (isBlockingModalActive()) return;
+      event.preventDefault();
+      if (input.isAutoRepeat || mainWindow.isDestroyed()) return;
+      if (overlayViews) {
+        overlayViews.setTerminal({ toggle: true });
+        return;
+      }
+      if (contents !== mainWindow.webContents && contents.isFocused()) mainWindow.webContents.focus();
+      sendMainEvent("shell.terminal.toggle", { source: "shortcut" });
+    });
+  };
+  bindTerminalShortcut(mainWindow.webContents);
+  const views = new EmbeddedViewManager({
+    window: mainWindow,
+    preloadPath,
+    encodeCapture,
+    onViewEvent(id, event) {
+      if (event.state === "reclaimed") {
+        logShell("info", `view reclaimed: id=${id} idleMs=${event.idleMs}`);
+      } else {
+        logShell(event.state === "responsive" ? "info" : event.state === "gone" ? "error" : "warn",
+          `embedded view ${id} ${event.state}${event.state === "gone" ? `: ${event.reason} (exit ${event.exitCode})` : ""}`);
+      }
+      sendMainEvent("shell.view.state", { id, ...event });
+    },
+    onActiveModalChange: () => {
+      preview?.refresh();
+      syncOverlayModalSuspension();
+    },
+    async bindView(view, url, id) {
+      bindNativeContextMenu(view.webContents);
+      staticProtocol.useSession(view.webContents.session.protocol);
+      bindTerminalShortcut(view.webContents);
+      forwardConsole(view.webContents, `view ${id ?? url.host}`, ["error"]);
+      if (!id) return;
+      const page = options.throne ? await pluginPage(options.throne, id) : undefined;
+      if (!page || !sameDocument(new URL(page.url), url.href) || (page.modes && !page.modes.includes("embedded"))) {
+        throw forbidden("The embedded document does not match the plugin UI entry.");
+      }
+      staticProtocol.mountVersion(id, page.mountKey, page.root);
+      const contentsId = view.webContents.id;
+      pages.set(contentsId, { ...page, documentId: randomUUID() });
+      view.webContents.once("destroyed", () => pages.delete(contentsId));
+      bindWindowIpc(ipcMain, view.webContents, url, ipcHandlers);
+      watchPage(view.webContents, { callerId: id, callerKind: "ui", windowKind: "embedded", expectedPluginVersion: page.version, webContentsId: contentsId });
+    },
+    createView: ({ preloadPath: viewPreload, partition, official }) =>
+      new WebContentsView({
+        webPreferences: {
+          preload: viewPreload,
+          partition,
+          ...(official && { additionalArguments: homeArguments }),
+          contextIsolation: true,
+          nodeIntegration: false,
+          sandbox: true,
+          spellcheck: false,
+        },
+      }),
+  });
+
+  const sendToPage = (contentsId: number, topic: string, payload: unknown) => {
+    if (contentsId === mainWindow.webContents.id) sendMainEvent(topic, payload);
+    else if (!overlayViews?.sendToWebContents(contentsId, topic, payload)) {
+      views.sendToWebContents(contentsId, topic, payload);
+    }
+  };
+  if (!standalone) {
+    preview = new PreviewViewManager({
+      create: partition => {
+        const view = new WebContentsView({
+          webPreferences: { partition, sandbox: true, nodeIntegration: false, contextIsolation: true, spellcheck: false },
+        });
+        bindNativeContextMenu(view.webContents);
+        return view;
+      },
+      mount: view => { mainWindow.contentView.addChildView(view); views.ensureOverlayOnTop(); },
+      unmount: view => { if (!mainWindow.isDestroyed()) mainWindow.contentView.removeChildView(view); },
+      isCurrent: ({ webContentsId, documentId }) => !mainWindow.isDestroyed() && documentId ===
+        (webContentsId === mainWindow.webContents.id ? hostDocument : pages.get(webContentsId)?.documentId),
+      surface: owner => {
+        if (mainWindow.isDestroyed() || !mainWindow.isVisible() || mainWindow.isMinimized() ||
+          hostDialogOpen || notificationOpen || evaluationOpen || marketPublishOpen || quickFeedbackOpen ||
+          pageTurnInFlight || terminalDockOpen || nativeDialogs) return;
+        const { width, height } = mainWindow.getContentBounds();
+        const viewport = { x: 0, y: 0, width, height };
+        const parent = owner.webContentsId === mainWindow.webContents.id ? viewport : views.previewParentBounds(owner.webContentsId);
+        const contents = electron.webContents.fromId(owner.webContentsId);
+        if (parent && contents && !contents.isDestroyed()) return { parent, window: viewport, zoom: contents.getZoomFactor() };
+      },
+      changed: (owner, event) => sendToPage(owner.webContentsId, PREVIEW_CHANGED_EVENT, event),
+      openExternal: url => shell.openExternal(url),
+    });
+    const refreshPreview = () => preview?.refresh();
+    mainWindow.on("hide", refreshPreview).on("minimize", refreshPreview).on("show", refreshPreview)
+      .on("restore", refreshPreview).on("resize", refreshPreview);
+  }
+
+  async function withNativeDialog<T>(show: () => Promise<T>): Promise<T> {
+    nativeDialogs++;
+    preview?.refresh();
+    syncOverlayModalSuspension();
+    try { return await show(); }
+    finally { nativeDialogs--; preview?.refresh(); syncOverlayModalSuspension(); }
+  }
+
+  function watchPage(contents: Electron.WebContents, context: SkyInvokeContext) {
+    const release = () => {
+      preview?.releaseOwner(context.webContentsId);
+      if (terminalOverlayWindows.delete(context.webContentsId)) {
+        void options.throne?.call(
+          "vortex.core",
+          "terminal.ack",
+          { release: true },
+          { callerId: "host", callerKind: "host", windowKind: "host" },
+        ).catch(() => {});
+      }
+      if (workbenchWindows.delete(context.webContentsId)) {
+        void options.throne?.call("vortex.core", "terminal.ack", { release: true }, context).catch(() => {});
+      }
+    };
+    const replaceDocument = () => {
+      const bound = pages.get(context.webContentsId);
+      if (bound) pages.set(context.webContentsId, { ...bound, documentId: randomUUID() });
+      else if (contents === mainWindow.webContents) hostDocument = randomUUID();
+      release();
+    };
+    contents.once("destroyed", release);
+    contents.on("render-process-gone", replaceDocument);
+    contents.on("did-start-navigation", (_event, _url, inPage, mainFrame) => {
+      if (mainFrame && !inPage) replaceDocument();
+    });
+  }
+
+  const feedback = standalone ? undefined : new FeedbackService({
+    appVersion: options.appVersion ?? app.getVersion(), window: mainWindow, dialog, shell, throne: options.throne,
+    getPreferences: () => preferences.get(),
+    getShellLogPath: options.getShellLogPath, flushShellLog: flushProcessLog,
+  });
+  let updateService: DesktopUpdateService | undefined;
+  if (!standalone) {
+    if (options.updateService) {
+      updateService = options.updateService;
+    } else {
+      const resolvedVersion = options.appVersion ?? app.getVersion();
+      const resolvedReleasePubKey = options.releasePublicKeyPem?.trim() || process.env.HIKOO_RELEASE_PUBLIC_KEY_PEM?.trim() || undefined;
+      const isPackaged = Boolean(app.isPackaged);
+      try {
+        updateService = new DesktopUpdateService({
+          currentVersion: resolvedVersion,
+          standalonePlugin: options.standalonePlugin,
+          downloadsDir: app.getPath("downloads"),
+          releasePublicKeyPem: resolvedReleasePubKey,
+          requireSignature: Boolean(resolvedReleasePubKey || (isPackaged && process.env.HIKOO_ALLOW_UNSIGNED_UPDATES !== "1")),
+          verifyNativeSignature: options.verifyNativeUpdateSignature ?? isPackaged,
+          onChange: (state) => sendMainEvent(UPDATE_CHANGED_EVENT, state),
+          openPath: (filePath) => shell.openPath(filePath),
+          showItemInFolder: (filePath) => shell.showItemInFolder(filePath),
+        });
+      } catch (error) {
+        logShell("warn", `update checker disabled: ${error instanceof Error ? error.message : String(error)}`);
+      }
+    }
+  }
+  const overlayRoot = staticDir ?? mounts?.app;
+  if (!standalone && overlayRoot &&
+      existsSync(join(overlayRoot, "notification-center.html")) &&
+      existsSync(join(overlayRoot, "terminal-drawer.html"))) {
+    overlayViews = new ShellOverlayViewsController({
+      window: mainWindow,
+      views,
+      preferences,
+      staticProtocol,
+      preloadPath,
+      homeArguments,
+      initialPrefsArg: () => {
+        const cur = preferences.get();
+        const dark = cur.theme === "night" || (cur.theme === "system" && nativeTheme.shouldUseDarkColors);
+        return `--hikoo-initial-prefs=${JSON.stringify({
+          frame: cur.windowFrame === "borderless" ? "borderless" : "book",
+          theme: dark ? "night" : "day",
+          density: cur.density === "comfortable" ? "comfortable" : "compact",
+        })}`;
+      },
+      WebContentsView,
+      hasQuickFeedbackOverlay: ["quick-feedback.html", "quick-feedback.js", "quick-feedback.css"]
+        .every(file => existsSync(join(overlayRoot, file))),
+      resolveEvaluationDocument: async () => {
+        if (!evaluationEnabled || !options.throne) return undefined;
+        const evalPage = await capabilityPluginPage(options.throne, EVALUATION_CAPABILITY, "evaluation");
+        if (!evalPage || (evalPage.modes && !evalPage.modes.includes("embedded"))) return undefined;
+        staticProtocol.mountVersion(evalPage.id, evalPage.mountKey, evalPage.root);
+        const evalUrl = new URL(evalPage.url);
+        evalUrl.hash = "overlay=evaluation";
+        return { url: evalUrl, meta: evalPage };
+      },
+      resolveMarketPublishDocument: async () => {
+        if (!options.throne) return undefined;
+        const marketPage = await capabilityPluginPage(options.throne, MARKET_CAPABILITY, "market");
+        if (!marketPage || (marketPage.modes && !marketPage.modes.includes("embedded"))) return undefined;
+        staticProtocol.mountVersion(marketPage.id, marketPage.mountKey, marketPage.root);
+        const publishUrl = new URL(marketPage.url);
+        publishUrl.hash = "overlay=publish";
+        return { url: publishUrl, meta: marketPage };
+      },
+      bindOverlayView(view, url, layer: ManagedOverlayLayer, meta?: unknown) {
+        bindNativeContextMenu(view.webContents);
+        if (layer === "evaluation-drawer" || layer === "market-publish-drawer") {
+          const pluginOverlayPage = meta as PluginPage | undefined;
+          const contentsId = view.webContents.id;
+          if (pluginOverlayPage) {
+            if (layer === "evaluation-drawer") mountedEvaluationPluginId = pluginOverlayPage.id;
+            else mountedMarketPublishPluginId = pluginOverlayPage.id;
+            pages.set(contentsId, { version: pluginOverlayPage.version, mountKey: pluginOverlayPage.mountKey, documentId: randomUUID() });
+            view.webContents.once("destroyed", () => pages.delete(contentsId));
+          }
+          bindTerminalShortcut(view.webContents);
+          forwardConsole(view.webContents, `overlay ${layer}`, ["error"]);
+          bindWindowIpc(ipcMain, view.webContents, url, ipcHandlers);
+          watchPage(view.webContents, {
+            callerId: pluginOverlayPage?.id ?? "",
+            callerKind: "ui",
+            windowKind: "embedded",
+            expectedPluginVersion: pluginOverlayPage?.version,
+            webContentsId: contentsId,
+          });
+          return;
+        }
+        if (layer === "terminal-drawer") terminalOverlayWindows.add(view.webContents.id);
+        bindTerminalShortcut(view.webContents);
+        forwardConsole(view.webContents, `overlay ${layer}`, ["error"]);
+        const handlers = layer === "quick-feedback"
+          ? ipcHandlers.filter(([channel]) =>
+            channel === SKY_IPC.INVOKE || channel === SKY_IPC.PREFS_GET || channel === SKY_IPC.OPEN_EXTERNAL)
+          : ipcHandlers;
+        bindWindowIpc(ipcMain, view.webContents, url, handlers);
+        watchPage(view.webContents, {
+          callerId: "host",
+          callerKind: "host",
+          windowKind: "host",
+          webContentsId: view.webContents.id,
+        });
+      },
+      onStateChange(state) {
+        notificationOpen = state.notificationOpen;
+        if (notificationOpen) pendingQuickFeedbackOpen = undefined;
+        terminalDockOpen = state.terminalOpen;
+        evaluationOpen = state.evaluationOpen;
+        marketPublishOpen = state.marketPublishOpen;
+        quickFeedbackOpen = state.quickFeedbackOpen;
+        preview?.refresh();
+        sendMainEvent("shell.overlay.state", state);
+      },
+    });
+    mainWindow.on("resize", () => overlayViews?.refreshBounds());
+  }
+  let feedbackCaptureInFlight = false;
+  let quickFeedbackSessionSeq = 0;
+  let handoffSeq = 0;
+  let pendingFeedbackHandoff: QuickFeedbackHandoffEnvelope | null = null;
+
+  async function captureFeedbackSnapshot(
+    originOverride?: unknown,
+    hideQuickFeedback = false,
+  ): Promise<FeedbackPrefillPayload | null> {
+    if (standalone || !feedback || feedbackCaptureInFlight || mainWindow.isDestroyed()) return null;
+    feedbackCaptureInFlight = true;
+    try {
+      const originPageId = feedbackOriginPageId(originOverride ?? activeFeedbackPageId ?? activeBookmark);
+      if (hideQuickFeedback) {
+        overlayViews?.setQuickFeedbackTemporarilyHidden(true);
+        await delay(32);
+        if (mainWindow.isDestroyed() || !quickFeedbackOpen || isBlockingModalActive()) return null;
+      }
+      const capturedAt = new Date().toISOString();
+      const { width, height } = mainWindow.getContentBounds();
+      const visible = views.getVisibleViewInfo();
+      const [image, embeddedImage] = await Promise.all([
+        capturePageWithTimeout(() => mainWindow.webContents.capturePage(), 800),
+        visible && views.capture(visible.id, 800),
+      ]);
+      if (mainWindow.isDestroyed()) return null;
+      let shellImage: ShellCapturedViewImage | null = null;
+      try {
+        if (image && !image.isEmpty()) shellImage = { dataUrl: encodeCapture(image), width, height };
+      } catch {}
+      const embedded = visible && embeddedImage ? { viewId: visible.id, image: embeddedImage, bounds: visible.bounds } : null;
+      return {
+        originPageId,
+        capture: {
+          capturedAt, originPageId, viewport: { width, height }, shell: shellImage, embedded,
+          degraded: !shellImage || Boolean(visible && !embedded),
+        },
+      };
+    } finally {
+      if (hideQuickFeedback) overlayViews?.setQuickFeedbackTemporarilyHidden(false);
+      feedbackCaptureInFlight = false;
+    }
+  }
+
+  async function captureAndOpenFeedback(originOverride?: unknown): Promise<boolean> {
+    const payload = await captureFeedbackSnapshot(originOverride);
+    if (!payload || mainWindow.isDestroyed()) return false;
+    activeFeedbackPageId = "feedback";
+    overlayViews?.setNotification({ open: false });
+    navigateMain({ pageId: "feedback" });
+    sendMainEvent(FEEDBACK_PREFILL_EVENT, payload);
+    return true;
+  }
+
+  function canOpenQuickFeedback(controller: ShellOverlayViewsController): boolean {
+    return controller.isQuickFeedbackAvailable() && !mainWindow.isDestroyed() && !isBlockingModalActive() &&
+      activeFeedbackPageId !== "feedback" && preferences.get().feedbackOrb !== false;
+  }
+
+  async function setQuickFeedback(params: Record<string, unknown>): Promise<Readonly<ShellOverlayState>> {
+    const controller = overlayViews;
+    if (!controller) return CLOSED_OVERLAY_STATE;
+    const open = params.toggle === true ? !quickFeedbackOpen : params.open;
+    if (open === false) {
+      closeQuickFeedback();
+      return controller.getState();
+    }
+    if (open !== true || quickFeedbackOpen || pendingQuickFeedbackOpen || feedbackCaptureInFlight ||
+        !canOpenQuickFeedback(controller)) return controller.getState();
+
+    controller.setNotification({ open: false });
+    const request = Symbol();
+    pendingQuickFeedbackOpen = request;
+    try {
+      const originPageId = feedbackOriginPageId(params.originPageId ?? activeFeedbackPageId);
+      const snapshot = params.capture === false ? null : await captureFeedbackSnapshot(originPageId);
+      if (pendingQuickFeedbackOpen !== request || !canOpenQuickFeedback(controller)) return controller.getState();
+      const session: QuickFeedbackOverlaySession = {
+        seq: ++quickFeedbackSessionSeq,
+        originPageId,
+        capture: snapshot?.capture ?? null,
+      };
+      return controller.setQuickFeedback({ open: true, session });
+    } finally {
+      if (pendingQuickFeedbackOpen === request) pendingQuickFeedbackOpen = undefined;
+    }
+  }
+
+  const emitEvent = (topic: string, payload?: unknown, ownerCallerId?: string, terminalWebContentsId?: number): void => {
+    const audience = terminalEventAudience(topic, payload, standalone);
+    if (audience) {
+      if (audience === "peer") {
+        if (terminalWebContentsId !== undefined && workbenchWindows.has(terminalWebContentsId)) sendToPage(terminalWebContentsId, topic, payload);
+        return;
+      }
+      if (audience === "workbench") {
+        if (!ownerCallerId) for (const contents of workbenchWindows) sendToPage(contents, topic, payload);
+        return;
+      }
+      if (audience === "main") {
+        if (ownerCallerId) {
+          views.broadcastEvent(topic, payload, ownerCallerId);
+          return;
+        }
+        const openedPayload = payload as { focus?: boolean; session?: { terminalId?: string } } | undefined;
+        if (topic === "terminal.opened" && openedPayload?.focus !== false && !mainWindow.isDestroyed()) {
+          if (overlayViews) {
+            overlayViews.setTerminal({
+              open: true,
+              focusTerminalId: openedPayload?.session?.terminalId,
+            });
+          } else {
+            mainWindow.webContents.focus();
+          }
+        }
+        sendMainEvent(topic, payload);
+        overlayViews?.sendToLayer("terminal-drawer", topic, payload);
+      }
+      return;
+    }
+    if (options.throne && topic === "throne.plugin.updated") {
+      const id = (payload as { pluginId?: unknown } | undefined)?.pluginId;
+      invalidatePluginPages(options.throne, isValidPluginId(id) ? id : undefined);
+      if (mountedEvaluationPluginId && id === mountedEvaluationPluginId) {
+        mountedEvaluationPluginId = undefined;
+        overlayViews?.disposeLayer("evaluation-drawer");
+      }
+      if (mountedMarketPublishPluginId && id === mountedMarketPublishPluginId) {
+        mountedMarketPublishPluginId = undefined;
+        overlayViews?.disposeLayer("market-publish-drawer");
+      }
+    } else if (options.throne && (topic === "throne.reconnected" || topic === "throne.registry.changed")) {
+      invalidatePluginPages(options.throne);
+    }
+    const platformAccountEvent = topic === PLATFORM_ACCOUNT_CHANGED_EVENT || topic === PLATFORM_CONTRIBUTION_AUTH_CHANGED_EVENT;
+    if ((topic === "harness.session.event" || platformAccountEvent) && !ownerCallerId) return;
+    if (canMainWindowReceiveEvent(topic, ownerCallerId, standalone, pluginId)) {
+      sendMainEvent(topic, payload);
+      if (!ownerCallerId && topic === NOTIFICATIONS_CHANGED_EVENT) {
+        overlayViews?.sendToLayer("notification-center", topic, payload);
+      } else if (!ownerCallerId && topic === "throne.reconnected") {
+        overlayViews?.broadcastEvent(topic, payload);
+      }
+    }
+    if (topic !== NOTIFICATIONS_CHANGED_EVENT) {
+      views.broadcastEvent(topic, payload, ownerCallerId, topic === "throne.reconnected" ? RECONNECT_STAGGER_MS : 0);
+      const evalOwnerKey = mountedEvaluationPluginId
+        ? callerKey({ callerKind: "plugin", callerId: mountedEvaluationPluginId })
+        : undefined;
+      if (!ownerCallerId || (evalOwnerKey && ownerCallerId === evalOwnerKey)) {
+        overlayViews?.sendToLayer("evaluation-drawer", topic, payload);
+      }
+      const marketPublishOwnerKey = mountedMarketPublishPluginId
+        ? callerKey({ callerKind: "plugin", callerId: mountedMarketPublishPluginId })
+        : undefined;
+      if (!ownerCallerId || (marketPublishOwnerKey && ownerCallerId === marketPublishOwnerKey)) {
+        overlayViews?.sendToLayer("market-publish-drawer", topic, payload);
+      }
+    }
+    if (topic === "throne.community.revoked" && !standalone && !mainWindow.isDestroyed() && options.throne) {
+      const row = payload as { pluginId: string; reason: string };
+      const throne = options.throne;
+      const zh = preferences.get().locale.startsWith("zh");
+      void withNativeDialog(() => dialog.showMessageBox(mainWindow, {
+        type: "warning", title: zh ? "社区插件已停用" : "Community plugin disabled",
+        message: row.pluginId, detail: row.reason,
+        buttons: zh ? ["关闭", "卸载插件", "撤销信任"] : ["Close", "Uninstall plugin", "Remove trust"], cancelId: 0, defaultId: 0,
+      })).then(({ response }) => response === 1 ? throne.uninstallCommunityPlugin?.(row.pluginId)
+        : response === 2 ? throne.untrustPublisher?.({ id: row.pluginId }) : undefined)
+        .catch(error => dialog.showErrorBox(zh ? "AI 市集" : "Market of AI", error instanceof Error ? error.message : String(error)));
+    }
+  };
+
+  let viewPrefs = initialPrefs;
+  const unsubscribePrefs = preferences.subscribe((nextPrefs) => {
+    syncNativeTheme(nativeTheme, nextPrefs);
+    if (nextPrefs.feedbackOrb === false) closeQuickFeedback();
+    if (!mainWindow.isDestroyed() && sameDocument(documentUrl, mainWindow.webContents.getURL())) {
+      mainWindow.webContents.send(SKY_IPC.PREFS_CHANGED, nextPrefs);
+    }
+    overlayViews?.broadcastPreferences(nextPrefs);
+    if (samePagePreferences(viewPrefs, nextPrefs)) return;
+    viewPrefs = nextPrefs;
+    views.broadcastPreferences(nextPrefs);
+  });
+
+  const resolveSenderContext = (sender: Electron.WebContents): SkyInvokeContext => {
+    const embeddedPluginId = views.getPluginIdForWebContents(sender.id);
+    if (embeddedPluginId) {
+      return {
+        callerId: embeddedPluginId,
+        callerKind: "ui",
+        pluginId: embeddedPluginId,
+        windowKind: "embedded",
+        expectedPluginVersion: pages.get(sender.id)?.version,
+        webContentsId: sender.id,
+      };
+    }
+    const overlayLayer = overlayViews?.isOverlayWebContents(sender.id);
+    if (overlayLayer === "evaluation-drawer") {
+      if (!mountedEvaluationPluginId) throw forbidden("No active evaluation plugin for overlay drawer.");
+      return {
+        callerId: mountedEvaluationPluginId,
+        callerKind: "ui",
+        pluginId: mountedEvaluationPluginId,
+        windowKind: "embedded",
+        expectedPluginVersion: pages.get(sender.id)?.version,
+        webContentsId: sender.id,
+      };
+    }
+    if (overlayLayer === "market-publish-drawer") {
+      if (!mountedMarketPublishPluginId) throw forbidden("No active market plugin for publish overlay drawer.");
+      return {
+        callerId: mountedMarketPublishPluginId,
+        callerKind: "ui",
+        pluginId: mountedMarketPublishPluginId,
+        windowKind: "embedded",
+        expectedPluginVersion: pages.get(sender.id)?.version,
+        webContentsId: sender.id,
+      };
+    }
+    if (overlayLayer) {
+      return {
+        callerId: "host",
+        callerKind: "host",
+        windowKind: "host",
+        webContentsId: sender.id,
+      };
+    }
+    if (sender.id === mainWindow.webContents.id) {
+      if (pluginId) {
+        return {
+          callerId: pluginId,
+          callerKind: "ui",
+          pluginId,
+          windowKind: "standalone",
+          expectedPluginVersion: pages.get(sender.id)?.version,
+          webContentsId: sender.id,
+        };
+      }
+      return {
+        callerId: "host",
+        callerKind: "host",
+        windowKind: standalone ? "standalone" : "host",
+        webContentsId: sender.id,
+      };
+    }
+    throw forbidden("Unrecognized WebContents sender.");
+  };
+
+  function marketPageForPlugin(ctx: SkyInvokeContext): MarketPage | undefined {
+    if (!standalone && !views.isVisibleWebContents(ctx.webContentsId)) return;
+    switch (ctx.pluginId) {
+      case "hikoo.hand-of-ai": return standalone || activeBookmark === "plugin-hikoo-hand-of-ai" ? "hand" : undefined;
+      case "hikoo.gate-of-ai": return standalone || activeBookmark === "plugin-hikoo-gate-of-ai" ? "gate" : undefined;
+      case "hikoo.path-of-ai": return standalone || activeBookmark === "plugin-hikoo-path-of-ai" ? "identity" : undefined;
+      case "hikoo.as-ai-has-written":
+        if (activeBookmark === "written-secretary") return "secretary";
+        if (activeBookmark === "written-templates") return "templates";
+        return;
+    }
+  }
+
+  async function resolveMarketProviderId(): Promise<string | undefined> {
+    if (!options.throne) return undefined;
+    return capabilityPluginId(options.throne, MARKET_CAPABILITY, "market");
+  }
+
+  async function delegate(id: string, method: string, params: Record<string, unknown>, context: SkyInvokeContext) {
+    const result = await options.throne!.call(id, method, params, context);
+    if (id === "vortex.core" && (
+      method === "terminal.list" && params.scope === "workbench" ||
+      method === "sessions.openTui" && params.surface === "workbench" ||
+      method === "terminal.attach" && (result as { attachId?: string } | undefined)?.attachId
+    )) {
+      if (electron.webContents.fromId(context.webContentsId)) workbenchWindows.add(context.webContentsId);
+      else void options.throne!.call("vortex.core", "terminal.ack", { release: true }, context).catch(() => {});
+    }
+    return result;
+  }
+
+  async function reviewCommunityPublisher(params: Record<string, unknown>, stillVisible: () => boolean) {
+    const throne = options.throne;
+    if (!throne?.reviewMarketPublisher || !throne.confirmMarketPublisher || !preferences.get().showCommunityExecutablePlugins || !stillVisible()) {
+      throw forbidden("This window cannot review a community publisher.");
+    }
+    const pin = communityPinSchema.parse(params);
+    const review = await throne.reviewMarketPublisher(pin);
+    const zh = preferences.get().locale.startsWith("zh");
+    const details = [
+      "@" + review.ownerGithub + " (#" + review.ownerGithubId + ")",
+      "Git: " + review.build.source_repo + " @ " + review.build.source_commit,
+      (zh ? "构建证明 " : "Build proof ") + review.build.build_mode,
+      (zh ? "归档摘要 " : "Archive SHA-256 ") + review.archiveSha256,
+      (zh ? "能力 " : "Capability ") + (review.kind === "channel" ? "channel.provider" : "harness.adapter"),
+      ...(review.targetId ? [(zh ? "Harness 目标 " : "Harness target ") + review.targetId] : []),
+      (zh ? "出站主机 " : "Egress hosts ") + (review.egressHosts.join(", ") || (zh ? "无" : "None")),
+      ...(review.previousSpki ? [(zh ? "旧 SPKI " : "Previous SPKI ") + review.previousSpki] : []),
+      (zh ? "新 SPKI " : "New SPKI ") + review.nextSpki,
+    ];
+    let confirmed = false;
+    if (stillVisible() && !mainWindow.isDestroyed()) {
+      const selection = await withNativeDialog(() => dialog.showMessageBox(mainWindow, {
+        type: "warning", title: zh ? "市场发布者信任" : "Market of AI publisher trust",
+        message: (review.previousSpki ? (zh ? "发布者密钥已轮换" : "Publisher key rotated") : (zh ? "信任社区发布者" : "Trust community publisher")) +
+          "\n" + review.pluginId + " @ " + review.version,
+        detail: details.join("\n"), buttons: zh ? ["取消", "确认信任"] : ["Cancel", "Confirm trust"], cancelId: 0, defaultId: 0,
+      }));
+      confirmed = selection.response === 1 && stillVisible() && preferences.get().showCommunityExecutablePlugins === true;
+    }
+    return throne.confirmMarketPublisher(review.token, confirmed);
+  }
+
+  const routeInvoke = async (
+    method: string,
+    params: Record<string, unknown>,
+    invokeContext: SkyInvokeContext,
+  ): Promise<unknown> => {
+    const isMainHost = invokeContext.callerKind === "host" && invokeContext.webContentsId === mainWindow.webContents.id;
+    const controller = overlayViews;
+    const isQuickFeedbackOverlay = !standalone && controller?.isOverlayWebContents(invokeContext.webContentsId) === "quick-feedback";
+    if (isQuickFeedbackOverlay) {
+      switch (method) {
+        case "shell.feedback.status":
+        case "shell.feedback.submit":
+        case "shell.feedback.capture":
+        case "shell.feedback.expandToFull":
+          break;
+        case "shell.overlay.quickFeedbackState":
+          return controller.getQuickFeedbackState();
+        case "shell.overlay.syncLayout":
+          controller.syncLayout({
+            quickFeedbackHeight: typeof params.quickFeedbackHeight === "number" ? params.quickFeedbackHeight : undefined,
+          });
+          return true;
+        case "shell.overlay.setQuickFeedback":
+          if (params.open === false && Object.keys(params).length === 1) return setQuickFeedback({ open: false });
+          throw forbidden("The quick feedback overlay may only close itself.");
+        default:
+          throw forbidden("This method is unavailable to the quick feedback overlay.");
+      }
+    }
+    if (method.startsWith("preview.")) {
+      if (!preview) throw forbidden("Preview requires the main Hikoo window.");
+      const { pluginId, windowKind, webContentsId } = invokeContext;
+      if (isMainHost) return preview.invoke({ webContentsId, documentId: hostDocument }, method, params);
+      const bound = pages.get(webContentsId);
+      if (pluginId !== GROUPS_PLUGIN_ID || windowKind !== "embedded" || !bound || !isOfficialPluginId(pluginId))
+        throw forbidden("Preview requires the official project groups document.");
+      const current = options.throne && await pluginPage(options.throne, pluginId);
+      if (!current?.privileges?.includes("groups") || current.mountKey !== bound.mountKey ||
+        pages.get(webContentsId) !== bound) throw forbidden("The project groups document was replaced.");
+      return preview.invoke({ webContentsId, documentId: bound.documentId }, method, params);
+    }
+    if (method === "shell.overlay.evaluationState" || method === "shell.overlay.setEvaluation") {
+      const overlayLayer = overlayViews?.isOverlayWebContents(invokeContext.webContentsId);
+      const allowed = !standalone && (
+        invokeContext.callerKind === "host" ||
+        overlayLayer === "evaluation-drawer" ||
+        overlayLayer === "market-publish-drawer" ||
+        (invokeContext.windowKind === "embedded" && isOfficialPluginId(invokeContext.pluginId))
+      );
+      if (!allowed) throw forbidden("Evaluation overlay controls require an official Hikoo window.");
+      if (method === "shell.overlay.evaluationState") {
+        const controller = evaluationEnabled ? overlayViews : undefined;
+        return {
+          available: Boolean(controller),
+          ...(controller?.getEvaluationState() ?? { open: false, request: null }),
+        };
+      }
+      const closedState = { notificationOpen: false, terminalOpen: false, evaluationOpen: false, marketPublishOpen: false };
+      if (!evaluationEnabled) return { ...(overlayViews?.getState() ?? closedState), evaluationOpen: false };
+      const rawReq = params.request && typeof params.request === "object" && !Array.isArray(params.request)
+        ? (params.request as Record<string, unknown>)
+        : undefined;
+      if (params.open !== false && marketPublishOpen) {
+        await overlayViews?.setMarketPublish({ open: false });
+      }
+      return (await overlayViews?.setEvaluation({
+        open: typeof params.open === "boolean" ? params.open : undefined,
+        toggle: params.toggle === true,
+        request: rawReq ? { ...rawReq, originBookmark: rawReq.originBookmark ?? activeBookmark } : undefined,
+      })) ?? closedState;
+    }
+    if (method === "shell.overlay.marketPublishState" || method === "shell.overlay.setMarketPublish") {
+      const overlayLayer = overlayViews?.isOverlayWebContents(invokeContext.webContentsId);
+      const allowed = !standalone && (
+        invokeContext.callerKind === "host" ||
+        overlayLayer === "market-publish-drawer" ||
+        overlayLayer === "evaluation-drawer" ||
+        (invokeContext.windowKind === "embedded" && isOfficialPluginId(invokeContext.pluginId))
+      );
+      if (!allowed) throw forbidden("Market publish overlay controls require an official Hikoo window.");
+      if (method === "shell.overlay.marketPublishState") {
+        return {
+          available: Boolean(overlayViews),
+          ...(overlayViews?.getMarketPublishState() ?? { open: false, request: null }),
+        };
+      }
+      const rawReq = params.request && typeof params.request === "object" && !Array.isArray(params.request)
+        ? (params.request as Record<string, unknown>)
+        : undefined;
+      if (params.open !== false && evaluationOpen) {
+        await overlayViews?.setEvaluation({ open: false });
+      }
+      return (await overlayViews?.setMarketPublish({
+        open: typeof params.open === "boolean" ? params.open : undefined,
+        toggle: params.toggle === true,
+        request: rawReq ? { ...rawReq, originBookmark: rawReq.originBookmark ?? activeBookmark } : undefined,
+      })) ?? { notificationOpen: false, terminalOpen: false, evaluationOpen: false, marketPublishOpen: false };
+    }
+    if (method.startsWith("shell.overlay.")) {
+      if (invokeContext.callerKind !== "host" || standalone) throw forbidden("Overlay controls require the main Hikoo host.");
+      switch (method) {
+        case "shell.overlay.state":
+          return {
+            available: Boolean(overlayViews),
+            ...(overlayViews?.getState() ?? CLOSED_OVERLAY_STATE),
+          };
+        case "shell.overlay.quickFeedbackState":
+          if (!isMainHost) throw forbidden("Quick feedback state requires the main host or quick feedback window.");
+          return overlayViews?.getQuickFeedbackState() ?? { available: false, open: false, session: null };
+        case "shell.overlay.syncLayout": {
+          overlayViews?.syncLayout({
+            stageBounds: params.stageBounds as EmbeddedViewBounds | undefined,
+            notificationAnchor: params.notificationAnchor as ShellOverlayAnchor | undefined,
+            quickFeedbackAnchor: params.quickFeedbackAnchor as ShellQuickFeedbackAnchor | undefined,
+            quickFeedbackHeight: typeof params.quickFeedbackHeight === "number" ? params.quickFeedbackHeight : undefined,
+            terminalRatio: typeof params.terminalRatio === "number" ? params.terminalRatio : undefined,
+          });
+          return true;
+        }
+        case "shell.overlay.setNotification":
+          return overlayViews?.setNotification({
+            open: typeof params.open === "boolean" ? params.open : undefined,
+            toggle: params.toggle === true,
+          }) ?? { notificationOpen: false, terminalOpen: false };
+        case "shell.overlay.setQuickFeedback":
+          return setQuickFeedback(params);
+        case "shell.overlay.setTerminal":
+          return overlayViews?.setTerminal({
+            open: typeof params.open === "boolean" ? params.open : undefined,
+            toggle: params.toggle === true,
+            focusTerminalId: typeof params.focusTerminalId === "string" ? params.focusTerminalId : undefined,
+          }) ?? { notificationOpen: false, terminalOpen: false };
+        case "shell.overlay.dragTerminal": {
+          const action = params.action;
+          const screenY = params.screenY;
+          if ((action !== "start" && action !== "move" && action !== "end") || typeof screenY !== "number") {
+            throw invalidArgument("Invalid terminal drag payload.");
+          }
+          return overlayViews?.dragTerminal({ action, screenY }) ?? { ratio: 0.38, height: 0 };
+        }
+        default:
+          throw notFound("Unknown overlay method.");
+      }
+    }
+    if (method.startsWith("shell.feedback.")) {
+      if (!feedback || (!isMainHost && !isQuickFeedbackOverlay)) throw forbidden("Feedback requires the main host window.");
+      switch (method) {
+        case "shell.feedback.status": return feedback.endpointStatus();
+        case "shell.feedback.submit":
+          return feedback.submitFeedback(isQuickFeedbackOverlay ? { ...params, includeDiagnostics: false } : params);
+        case "shell.feedback.capture": return captureFeedbackSnapshot(params.originPageId, isQuickFeedbackOverlay);
+        case "shell.feedback.expandToFull": {
+          if (mainWindow.isDestroyed()) return false;
+          const envelope = { seq: ++handoffSeq, draft: sanitizeQuickFeedbackDraft(params.draft) };
+          pendingFeedbackHandoff = envelope;
+          activeFeedbackPageId = "feedback";
+          closeQuickFeedback();
+          overlayViews?.setNotification({ open: false });
+          mainWindow.webContents.focus();
+          sendMainEvent("shell.navigate", { pageId: "feedback" });
+          sendMainEvent(FEEDBACK_HANDOFF_EVENT, envelope);
+          return true;
+        }
+        case "shell.feedback.diagnostics": return feedback.collectFeedbackDiagnostics(params.originPageId);
+        case "shell.feedback.export": return feedback.exportFeedbackBundle(params);
+        case "shell.feedback.revealExport": return feedback.revealLastExportedBundle(params.filePath);
+        case "shell.feedback.pickImages": return withNativeDialog(() => feedback.pickFeedbackImages());
+        case "shell.feedback.captureAndOpen": return captureAndOpenFeedback(params.originPageId);
+        case "shell.feedback.consumeHandoff": {
+          const handoff = pendingFeedbackHandoff;
+          if (!handoff || (params.seq !== undefined && params.seq !== handoff.seq)) return null;
+          pendingFeedbackHandoff = null;
+          return handoff;
+        }
+        default: throw notFound("Unknown feedback method.");
+      }
+    }
+    if (method.startsWith("shell.update.")) {
+      if (!updateService || !isMainHost) throw forbidden("Update checks require the main host window.");
+      switch (method) {
+        case "shell.update.status": return updateService.getState();
+        case "shell.update.check": {
+          const channel = params.channel === "beta" ? "beta" : params.channel === "stable" ? "stable" : undefined;
+          return updateService.checkForUpdates(channel ? { channel: channel as UpdateChannel } : undefined);
+        }
+        case "shell.update.download": return updateService.downloadVerifiedUpdate();
+        case "shell.update.open": return updateService.openDownloadedUpdate();
+        case "shell.update.reveal": return updateService.revealDownloadedUpdate();
+        default: throw notFound("Unknown update method.");
+      }
+    }
+    const focusTerminal = () => {
+      if (params.terminalId !== undefined && (typeof params.terminalId !== "string" || !params.terminalId.trim()))
+        throw invalidArgument("Invalid terminalId.");
+      if (overlayViews) {
+        overlayViews.setTerminal({
+          open: true,
+          focusTerminalId: typeof params.terminalId === "string" ? params.terminalId : undefined,
+        });
+        return true;
+      }
+      mainWindow.webContents.focus();
+      sendMainEvent("shell.terminal.focus", { terminalId: params.terminalId });
+      return true;
+    };
+    if (invokeContext.pluginId) {
+      const embeddedOfficial = !standalone && invokeContext.windowKind === "embedded" && isOfficialPluginId(invokeContext.pluginId);
+      const navigate = method === "shell.navigate" && embeddedOfficial;
+      const focus = method === "shell.focusTerminal" && embeddedOfficial;
+      const marketProviderId = await resolveMarketProviderId();
+      const evaluationProviderId = options.throne
+        ? await capabilityPluginId(options.throne, EVALUATION_CAPABILITY, "evaluation")
+        : undefined;
+      const isMarketPlugin = Boolean(marketProviderId && invokeContext.pluginId === marketProviderId);
+      const isEvaluationPlugin = Boolean(evaluationProviderId && invokeContext.pluginId === evaluationProviderId);
+      const overlayLayer = overlayViews?.isOverlayWebContents(invokeContext.webContentsId);
+      const isEvalOverlay = overlayLayer === "evaluation-drawer";
+      const isMarketPublishOverlay = overlayLayer === "market-publish-drawer";
+      const openHarness = method === "shell.openTool" &&
+        (isMarketPlugin || isEvaluationPlugin || isEvalOverlay || isMarketPublishOverlay || invokeContext.pluginId === "hikoo.path-of-ai") &&
+        params.pluginId === "harness" && (standalone ? invokeContext.webContentsId === mainWindow.webContents.id
+          : (isEvalOverlay ? evaluationOpen : isMarketPublishOverlay ? marketPublishOpen : views.isVisibleWebContents(invokeContext.webContentsId)));
+      if (!navigate && !focus && !openHarness && (method.startsWith("throne.") || method.startsWith("shell.")))
+        throw forbidden("Host routing requires a host window.");
+      const expectedPage = pages.get(invokeContext.webContentsId);
+      if (expectedPage && options.throne) {
+        const active = await pluginPage(options.throne, invokeContext.pluginId);
+        if (active?.mountKey !== expectedPage.mountKey) {
+          throw failedPrecondition("The plugin was updated. Keep your draft and reopen the tool before submitting.", {
+            windowVersion: expectedPage.version, activeVersion: active?.version,
+          });
+        }
+      }
+      if (navigate) {
+        const payload = normalizeNavigatePayload(params);
+        if (payload.tab === "resume-seat" && (invokeContext.pluginId !== "hikoo.library-of-ai" ||
+            !expectedPage || !views.isVisibleWebContents(invokeContext.webContentsId))) {
+          throw forbidden("Seat resume navigation requires the visible Library workspace page.");
+        }
+        const fromEvalDrawer = overlayLayer === "evaluation-drawer";
+        const fromMarketPublishDrawer = overlayLayer === "market-publish-drawer";
+        const publishOverlayRoute = payload.pageId === "market" && payload.tab === "publish";
+        if (fromEvalDrawer) {
+          await overlayViews?.setEvaluation({ open: false });
+        }
+        if (fromMarketPublishDrawer) {
+          await overlayViews?.setMarketPublish({ open: false });
+        }
+        if (overlayViews && publishOverlayRoute && !fromMarketPublishDrawer) {
+          const next = await overlayViews.setMarketPublish({
+            open: true,
+            request: {
+              ...payload,
+              originBookmark: activeBookmark,
+            },
+          });
+          if (next.marketPublishOpen) return true;
+        } else if (evaluationEnabled && overlayViews && !fromEvalDrawer &&
+          isLegacyEvaluationOverlayRoute(params.pageId, params.tab)) {
+          const next = await overlayViews.setEvaluation({
+            open: true,
+            request: {
+              ...payload,
+              originBookmark: activeBookmark,
+            },
+          });
+          if (next.evaluationOpen) return true;
+        }
+        navigateMain(payload);
+        return true;
+      }
+      if (focus) return focusTerminal();
+      if (openHarness && options.openTool) {
+        await options.openTool("harness");
+        return true;
+      }
+      if (method === "market.community.trust") {
+        const pin = communityPinSchema.parse(params), revision = bookmarkRevision;
+        const visible = () => bookmarkRevision === revision && (isMarketPlugin
+          ? standalone && invokeContext.webContentsId === mainWindow.webContents.id || views.isVisibleWebContents(invokeContext.webContentsId)
+          : pin.id.startsWith("channels/") && marketPageForPlugin(invokeContext) === "secretary");
+        return reviewCommunityPublisher(pin, visible);
+      }
+      if (isMarketBrowseMethod(method) && !isMarketPlugin) {
+        const market = marketPageForPlugin(invokeContext);
+        if (!market || !expectedPage || !options.throne || !marketProviderId) throw forbidden("This document cannot invoke the market.");
+        return options.throne.call(marketProviderId, method, params, {
+          ...invokeContext, marketCaller: { page: market, document: expectedPage.documentId + ":" + bookmarkRevision },
+        });
+      }
+      if (options.throne) {
+        const coreMethod = uiCoreMethod(method, invokeContext.pluginId);
+        return delegate(coreMethod ? "vortex.core" : invokeContext.pluginId, coreMethod ?? method, params, invokeContext);
+      }
+    }
+    if (invokeContext.callerKind === "host" && !standalone && method === "shell.navigate") {
+      const payload = normalizeNavigatePayload(params);
+      overlayViews?.setNotification({ open: false });
+      if (!mainWindow.isDestroyed()) mainWindow.webContents.focus();
+      navigateMain(payload);
+      return true;
+    }
+    if (invokeContext.callerKind === "host" && !standalone && method === "shell.focusTerminal") return focusTerminal();
+    if (isMainHost && method === "shell.syncHostContext") {
+      if (typeof params.dialogOpen === "boolean") hostDialogOpen = params.dialogOpen;
+      if (typeof params.blockingModalOpen === "boolean") hostBlockingModalOpen = params.blockingModalOpen;
+      if (typeof params.pageTurnInFlight === "boolean") pageTurnInFlight = params.pageTurnInFlight;
+      if (typeof params.terminalDockOpen === "boolean") terminalDockOpen = params.terminalDockOpen;
+      if (typeof params.activePageId === "string" && activeFeedbackPageId !== params.activePageId) {
+        activeFeedbackPageId = params.activePageId;
+        closeQuickFeedback();
+      }
+      preview?.refresh();
+      syncOverlayModalSuspension();
+      return true;
+    }
+    if (isMainHost && method === "shell.setBookmarkPage") {
+      const page = params.pageId;
+      if (standalone || (page !== "catalog" && !SHELL_BOOKMARK_PAGE_IDS.some(id => id === page))) {
+        throw invalidArgument("Expected a bookmark from the main window.");
+      }
+      activeFeedbackPageId = page as string;
+      if (activeBookmark !== page) {
+        closeQuickFeedback();
+        preview?.hide();
+        void overlayViews?.setEvaluation({ open: false });
+        void overlayViews?.setMarketPublish({ open: false });
+        activeBookmark = page as string;
+        bookmarkRevision++;
+      }
+      return true;
+    }
+    if (isMainHost && method === "shell.setMainSection") {
+      preview?.hide();
+      views.dispatchEvent(WRITTEN_VIEW_ID, "shell.section", mainSectionPayload(params));
+      return true;
+    }
+    if (isMainHost && method === "shell.dispatchFocus") {
+      const payload = normalizeNavigatePayload(params);
+      const targetViewId = typeof params.targetViewId === "string" &&
+        (params.targetViewId.startsWith("plugin-") || params.targetViewId === "market" || params.targetViewId === "evaluation")
+        ? params.targetViewId
+        : payload.pageId;
+      if (payload.section) {
+        preview?.hide();
+        if (payload.tab !== "resume-seat") views.dispatchEvent(WRITTEN_VIEW_ID, "shell.section", mainSectionPayload({ ...payload }));
+        views.dispatchEvent(WRITTEN_VIEW_ID, "shell.focus", payload);
+      } else if (targetViewId.startsWith("plugin-") || targetViewId === "market" || targetViewId === "evaluation") {
+        views.dispatchEvent(targetViewId, "shell.focus", payload);
+      }
+      return true;
+    }
+    if (isMainHost && method === "shell.autostart.get")
+      return options.autostart?.get() ?? { supported: false, enabled: false };
+    if (isMainHost && method === "shell.autostart.set") {
+      if (typeof params.enabled !== "boolean") throw invalidArgument("Expected an enabled boolean.");
+      return options.autostart?.set(params.enabled) ?? { supported: false, enabled: false };
+    }
+    if (method.startsWith("shell.backgroundServices.")) {
+      if (!isMainHost || standalone) throw forbidden("后台服务管理仅供 Hikoo 主窗口使用。");
+      if (method === "shell.backgroundServices.list")
+        return options.autostart?.listBackgroundServices?.() ?? { supported: false, services: [] };
+      if (method === "shell.backgroundServices.remove") {
+        if (!Array.isArray(params.labels) || !params.labels.every(label => typeof label === "string"))
+          throw invalidArgument("请选择要清理的后台服务。");
+        return options.autostart?.removeBackgroundServices?.(params.labels) ?? { removed: [], skipped: [] };
+      }
+      throw notFound("后台服务管理操作不存在。");
+    }
+    if (method.startsWith("shell.macosPermissions.")) {
+      if (!isMainHost || standalone) {
+        throw forbidden("macOS 权限检测与系统设置跳转仅供 Hikoo 主窗口使用。");
+      }
+      if (method === "shell.macosPermissions.status") {
+        return getMacosPermissionsStatus(params, {
+          platform: process.platform,
+          systemPreferences: process.platform === "darwin" ? electron.systemPreferences : undefined,
+        });
+      }
+      if (method === "shell.macosPermissions.open") {
+        return openMacosPermissionPane(params, {
+          platform: process.platform,
+          openExternal: (url) => shell.openExternal(url),
+        });
+      }
+      throw notFound(`Unknown macOS permissions method "${method}".`);
+    }
+    if (invokeContext.callerKind === "host" && options.throne) {
+      if (method === "market.community.trust") {
+        if (!isMainHost) throw forbidden("Community trust review requires the main host window.");
+        const pin = communityPinSchema.parse(params), revision = bookmarkRevision;
+        return reviewCommunityPublisher(pin, () => pin.id.startsWith("harness-adapters/") && bookmarkRevision === revision &&
+          (builtinHarness || !standalone && activeBookmark === "harness"));
+      }
+      if ((method === "throne.call" || method === "throne.callCapability") && String(params.method).startsWith("market.community.")) {
+        throw forbidden("Private market staging is available only to the host service.");
+      }
+      if ((method === "throne.callCapability" && params.capability === MARKET_CAPABILITY ||
+           method === "throne.call") && isMarketBrowseMethod(params.method)) {
+        const marketProviderId = await resolveMarketProviderId();
+        if (!isMainHost || !marketProviderId ||
+            (params.pluginId !== undefined && params.pluginId !== marketProviderId) ||
+            (!builtinHarness && (standalone || activeBookmark !== "harness"))) {
+          throw forbidden("The host market requires the active Harness bookmark.");
+        }
+        const payload = params.params && typeof params.params === "object" && !Array.isArray(params.params)
+          ? params.params as Record<string, unknown> : {};
+        return options.throne.call(marketProviderId, String(params.method), payload, {
+          ...invokeContext, marketCaller: { page: "harness", document: hostDocument + ":" + bookmarkRevision },
+        });
+      }
+      const coreMethod = isCoreMethod(method) ? method : uiCoreMethod(method);
+      if (coreMethod) return delegate("vortex.core", coreMethod, params, invokeContext);
+      if (isMainHost && method === "shell.listTools") return listPluginTools(options.throne);
+      const route = pluginManagementRoutes.get(method);
+      if (route) {
+        if (!isMainHost) throw forbidden("Plugin management requires the main host window.");
+        const throne = options.throne;
+        const changesPages = ["throne.plugins.install", "throne.plugins.installBundled", "throne.plugins.rollback", "throne.plugins.setEnabled", "throne.plugins.uninstall"].includes(method);
+        if (changesPages) invalidatePluginPages(throne);
+        try {
+          const result = route(throne, params);
+          if (result === undefined) throw notSupported(`Plugin management route "${method}" is unavailable.`);
+          const response = await result;
+          if (isValidPluginId(params.id) && (method === "throne.plugins.uninstall" ||
+              (method === "throne.plugins.setEnabled" && params.enabled === false))) {
+            views.disposePlugin(params.id);
+            await options.closeTool?.(params.id);
+          }
+          return response;
+        } finally { if (changesPages) invalidatePluginPages(throne); }
+      }
+    }
+    if (isMainHost && method === "shell.openTool" && options.openTool) {
+      if (typeof params.pluginId !== "string") throw invalidArgument("A plugin ID is required.");
+      await options.openTool(params.pluginId);
+      return true;
+    }
+    if (options.invokeHandler) return options.invokeHandler(method, params, invokeContext);
+    if (options.throne) {
+      if (method === "throne.listPlugins") {
+        if (!isMainHost) throw forbidden("Listing plugins requires the main host window.");
+        return options.throne.listPlugins();
+      }
+      if (method === "throne.listCapabilities") {
+        if (!isMainHost) throw forbidden("Listing capabilities requires the main host window.");
+        return options.throne.listCapabilities();
+      }
+      if (method === "throne.call") {
+        const pluginId = typeof params.pluginId === "string" ? params.pluginId : "";
+        if (!isMainHost && pluginId !== "vortex.core") {
+          throw forbidden("Overlay views may only invoke vortex.core methods.");
+        }
+        const targetMethod = typeof params.method === "string" ? params.method : "";
+        const inner =
+          params.params && typeof params.params === "object" && !Array.isArray(params.params)
+            ? (params.params as Record<string, unknown>)
+            : {};
+        return options.throne.call(pluginId, targetMethod, inner, invokeContext);
+      }
+      if (method === "throne.callCapability") {
+        if (!isMainHost) throw forbidden("Capability calls require the main host window.");
+        const capability = typeof params.capability === "string" ? params.capability : "";
+        const targetMethod = typeof params.method === "string" ? params.method : "";
+        const inner =
+          params.params && typeof params.params === "object" && !Array.isArray(params.params)
+            ? (params.params as Record<string, unknown>)
+            : {};
+        const pluginId = typeof params.pluginId === "string" ? params.pluginId : undefined;
+        return options.throne.callCapability(capability, targetMethod, inner, pluginId, invokeContext);
+      }
+    }
+    throw notFound(`No shell invoke handler registered for method "${method}".`, { method });
+  };
+
+  const requireHostSender = (event: Electron.IpcMainInvokeEvent): void => {
+    const ctx = resolveSenderContext(event.sender);
+    if (ctx.callerKind !== "host" || ctx.webContentsId !== mainWindow.webContents.id) {
+      throw forbidden("Only the host window may manage embedded views.");
+    }
+  };
+
+  const ipcHandlers: WindowHandlers = [
+    [
+      SKY_IPC.INVOKE,
+      async (
+        event: Electron.IpcMainInvokeEvent,
+        method: unknown,
+        params: unknown,
+      ): Promise<ShellInvokeEnvelope> => {
+        if (typeof method !== "string" || !method.trim()) {
+          return { ok: false, error: toEnvelopeError(invalidArgument("Method name is required.")) };
+        }
+        const safeParams =
+          params && typeof params === "object" && !Array.isArray(params)
+            ? (params as Record<string, unknown>)
+            : {};
+        try {
+          const invokeContext = resolveSenderContext(event.sender);
+          const result = await routeInvoke(method.trim(), safeParams, invokeContext);
+          return { ok: true, result };
+        } catch (error) {
+          return { ok: false, error: toEnvelopeError(error) };
+        }
+      },
+    ],
+    [SKY_IPC.PREFS_GET, () => preferences.get()],
+    [SKY_IPC.VIEW_KEEP_ALIVE, (event: Electron.IpcMainInvokeEvent, keepAlive: unknown, reason: unknown, modalOpen: unknown, blockingModalOpen?: unknown) => {
+      views.setKeepAliveForWebContents(
+        event.sender.id,
+        Boolean(keepAlive),
+        typeof reason === "string" ? reason : undefined,
+        Boolean(modalOpen),
+        typeof blockingModalOpen === "boolean" ? blockingModalOpen : Boolean(modalOpen),
+      );
+    }],
+    [
+      SKY_IPC.CAPTURE_PAGE,
+      async (event: Electron.IpcMainInvokeEvent, rect?: unknown): Promise<ShellCapturedViewImage | null> => {
+        const { sender } = event;
+        if (sender.isDestroyed()) return null;
+        resolveSenderContext(sender);
+        const viewport = sender === mainWindow.webContents
+          ? mainWindow.getContentBounds()
+          : mainWindow.contentView.children.find(
+              view => view instanceof WebContentsView && view.webContents === sender,
+            )?.getBounds();
+        if (!viewport) return null;
+        const zoom = sender.getZoomFactor();
+        let bounds: EmbeddedViewBounds | undefined;
+        if (rect !== undefined) {
+          if (!rect || typeof rect !== "object" || Array.isArray(rect)) return null;
+          const { x, y, width, height } = rect as EmbeddedViewBounds;
+          if (![x, y, width, height].every(Number.isSafeInteger) || x < 0 || y < 0 || width <= 0 || height <= 0) return null;
+          // Avoid rounding an exact DIP edge outward due to floating-point residue.
+          const epsilon = 1e-6;
+          const left = Math.floor(x * zoom + epsilon);
+          const top = Math.floor(y * zoom + epsilon);
+          const right = Math.ceil((x + width) * zoom - epsilon);
+          const bottom = Math.ceil((y + height) * zoom - epsilon);
+          if (!(left >= 0 && top >= 0 && right > left && bottom > top &&
+              right <= viewport.width && bottom <= viewport.height)) return null;
+          bounds = { x: left, y: top, width: right - left, height: bottom - top };
+        }
+        try {
+          const image = await sharedCaptureGate(() => sender.capturePage(bounds), sender.id);
+          if (!image || image.isEmpty() || sender.isDestroyed()) return null;
+          const capturedDip = bounds ?? { x: 0, y: 0, width: viewport.width, height: viewport.height };
+          const { x, y, width, height } = capturedDip;
+          return {
+            dataUrl: encodeCapture(image),
+            width,
+            height,
+            bounds: { x: x / zoom, y: y / zoom, width: width / zoom, height: height / zoom },
+          };
+        } catch {
+          return null;
+        }
+      },
+    ],
+    [
+      SKY_IPC.PREFS_SET,
+      async (event: Electron.IpcMainInvokeEvent, patch: Partial<UiPreferences>): Promise<ShellInvokeEnvelope<UiPreferences>> => {
+        try {
+          if (patch && ["showCommunityExecutablePlugins", "marketInstallPing"].some(key => Object.hasOwn(patch, key))) requireHostSender(event);
+          return { ok: true, result: await preferences.update(patch ?? {}) };
+        } catch (error) {
+          return { ok: false, error: toEnvelopeError(error) };
+        }
+      },
+    ],
+    [
+      SKY_IPC.DIALOG_DIRECTORY,
+      async (_event: Electron.IpcMainInvokeEvent, dialogOpts: DirectoryDialogOptions = {}) => {
+        const properties: Array<"openDirectory" | "createDirectory"> = ["openDirectory"];
+        if (dialogOpts.createDirectory !== false) properties.push("createDirectory");
+        const path = dialogOpts.defaultPath;
+        const expandHome = path?.startsWith("~/") || (process.platform === "win32" && path?.startsWith("~\\"));
+        const result = await withNativeDialog(() => dialog.showOpenDialog(mainWindow, {
+          title: dialogOpts.title,
+          defaultPath: path === "~" ? userHome : expandHome && path ? join(userHome, path.slice(2)) : path,
+          properties,
+        }));
+        return result.canceled ? null : (result.filePaths[0] ?? null);
+      },
+    ],
+    [
+      SKY_IPC.DIALOG_DIRECTORY_TARGET,
+      async (_event: Electron.IpcMainInvokeEvent, dialogOpts: DirectoryDialogOptions = {}) => {
+        const properties: Array<"openDirectory" | "createDirectory"> = ["openDirectory"];
+        if (dialogOpts.createDirectory !== false) properties.push("createDirectory");
+        const result = await withNativeDialog(() => dialog.showOpenDialog(mainWindow, {
+          title: dialogOpts.title,
+          defaultPath: dialogOpts.defaultPath,
+          properties,
+        }));
+        if (result.canceled || !result.filePaths[0]) return null;
+        return inspectSelectedDirectoryTarget(result.filePaths[0]);
+      },
+    ],
+    [
+      SKY_IPC.DIALOG_FILE,
+      async (_event: Electron.IpcMainInvokeEvent, dialogOpts: FileDialogOptions = {}) => {
+        const properties: Array<"openFile" | "multiSelections"> = ["openFile"];
+        if (dialogOpts.multiSelect) properties.push("multiSelections");
+        const result = await withNativeDialog(() => dialog.showOpenDialog(mainWindow, {
+          title: dialogOpts.title,
+          defaultPath: dialogOpts.defaultPath,
+          filters: dialogOpts.filters,
+          properties,
+        }));
+        return result.canceled ? null : result.filePaths;
+      },
+    ],
+    [
+      SKY_IPC.OPEN_EXTERNAL,
+      async (_event: Electron.IpcMainInvokeEvent, target: unknown) => {
+        if (typeof target !== "string" || !target.trim()) {
+          throw invalidArgument("External URL must be a non-empty string.");
+        }
+        const parsed = new URL(target);
+        if (!ALLOWED_EXTERNAL_PROTOCOLS.has(parsed.protocol)) {
+          throw forbidden(`Protocol "${parsed.protocol}" is not permitted for openExternal.`);
+        }
+        await shell.openExternal(parsed.href);
+      },
+    ],
+    [
+      SKY_IPC.VIEW_MOUNT,
+      (event: Electron.IpcMainInvokeEvent, mountOpts: MountEmbeddedViewOptions) => {
+        requireHostSender(event);
+        return views.mount(mountOpts);
+      },
+    ],
+    [
+      SKY_IPC.VIEW_BOUNDS,
+      (event: Electron.IpcMainInvokeEvent, id: string, bounds: EmbeddedViewBounds) => {
+        requireHostSender(event);
+        views.setBounds(id, bounds);
+        preview?.refresh();
+      },
+    ],
+    [
+      SKY_IPC.VIEW_SHOW,
+      (event: Electron.IpcMainInvokeEvent, id: string) => {
+        requireHostSender(event);
+        views.show(id);
+      },
+    ],
+    [
+      SKY_IPC.VIEW_HIDE,
+      (event: Electron.IpcMainInvokeEvent, id: string) => {
+        requireHostSender(event);
+        views.hide(id);
+      },
+    ],
+    [
+      SKY_IPC.VIEW_DISPOSE,
+      (event: Electron.IpcMainInvokeEvent, id: string) => {
+        requireHostSender(event);
+        views.dispose(id);
+      },
+    ],
+    [
+      SKY_IPC.VIEW_CAPTURE,
+      (event: Electron.IpcMainInvokeEvent, id: string) => {
+        requireHostSender(event);
+        return views.capture(id);
+      },
+    ],
+  ];
+
+  bindWindowIpc(ipcMain, mainWindow.webContents, documentUrl, standalone ? ipcHandlers : [
+    ...ipcHandlers,
+    [SKY_IPC.FEEDBACK_CAPTURE_AND_OPEN, (_event: Electron.IpcMainInvokeEvent, originOverride?: unknown) => captureAndOpenFeedback(originOverride)],
+  ]);
+  guardNavigation(mainWindow.webContents, documentUrl);
+  if (!standalone) mainWindow.on("page-title-updated", event => event.preventDefault());
+  watchHostWindow(dialog, mainWindow, { label: pluginId ? `window ${pluginId}` : "host window", beforeReload: () => views.hideAll() });
+  mainWindow.once("ready-to-show", () => {
+    mainWindow.show();
+  });
+  const unsubscribeEvents = options.throne?.onEvent?.(emitEvent);
+  watchPage(mainWindow.webContents, resolveSenderContext(mainWindow.webContents));
+  let startupUpdateTimer: ReturnType<typeof setTimeout> | undefined;
+  if (updateService && process.env.HIKOO_DISABLE_UPDATE_CHECK !== "1" && !process.env.HIKOO_SMOKE_READY_FILE) {
+    startupUpdateTimer = setTimeout(() => {
+      startupUpdateTimer = undefined;
+      if (!mainWindow.isDestroyed()) void updateService.checkForUpdates().catch(() => {});
+    }, 8_000);
+    startupUpdateTimer.unref?.();
+  }
+  const cleanup = () => {
+    if (startupUpdateTimer) { clearTimeout(startupUpdateTimer); startupUpdateTimer = undefined; }
+    unsubscribeEvents?.(); unsubscribePrefs(); preview?.dispose(); overlayViews?.dispose(); views.disposeAll();
+    if (!standalone) {
+      void options.throne?.call("vortex.core", "terminal.ack", { release: true },
+        { callerId: "host", callerKind: "host", windowKind: "host" }).catch(() => {});
+    }
+  };
+  mainWindow.once("closed", cleanup);
+  try { await mainWindow.loadURL(targetUrl); }
+  catch (error) {
+    if (!mainWindow.isDestroyed()) mainWindow.destroy();
+    throw error;
+  }
+
+  return {
+    window: mainWindow,
+    preferences,
+    views,
+    staticProtocol,
+    emitEvent,
+    dispatchNavigate(payload: ShellNavigatePayload) {
+      navigateMain(normalizeNavigatePayload({ ...payload }));
+    },
+    async close() {
+      if (!mainWindow.isDestroyed()) mainWindow.close();
+    },
+  };
+}
+
+/**
+ * Capture the selected directory's canonical path and OS identity (`dev`, `ino`, `parentDev`, `parentIno`)
+ * immediately when the native directory chooser resolves, rejecting symlinks and non-directories.
+ */
+export async function inspectSelectedDirectoryTarget(rawPath: string): Promise<SelectedDirectoryTarget> {
+  if (typeof rawPath !== "string" || !rawPath || !isAbsolute(rawPath) || rawPath.includes("\0")) {
+    throw invalidArgument("Selected directory must be a valid absolute path.");
+  }
+  const resolved = resolve(rawPath);
+  const oDir = fsConstants.O_DIRECTORY ?? 0;
+  const oNoFollow = fsConstants.O_NOFOLLOW ?? 0;
+  let dirFh: Awaited<ReturnType<typeof open>> | undefined;
+  let parentFh: Awaited<ReturnType<typeof open>> | undefined;
+  try {
+    let dirDev: bigint;
+    let dirIno: bigint;
+    if (process.platform !== "win32" && oDir) {
+      dirFh = await open(resolved, fsConstants.O_RDONLY | oDir | oNoFollow);
+      const st = await dirFh.stat({ bigint: true });
+      if (!st.isDirectory()) throw forbidden("Selected target is not a regular directory.");
+      dirDev = st.dev;
+      dirIno = st.ino;
+    } else {
+      const st = await lstat(resolved, { bigint: true });
+      if (st.isSymbolicLink() || !st.isDirectory()) throw forbidden("Selected target must be a regular directory.");
+      dirDev = st.dev;
+      dirIno = st.ino;
+    }
+    const realDir = await realpath(resolved);
+    const parentPath = dirname(realDir);
+    let parentDev: bigint;
+    let parentIno: bigint;
+    if (process.platform !== "win32" && oDir) {
+      parentFh = await open(parentPath, fsConstants.O_RDONLY | oDir | oNoFollow);
+      const pst = await parentFh.stat({ bigint: true });
+      if (!pst.isDirectory()) throw forbidden("Parent directory of selected target is invalid.");
+      parentDev = pst.dev;
+      parentIno = pst.ino;
+    } else {
+      const pst = await lstat(parentPath, { bigint: true });
+      if (!pst.isDirectory()) throw forbidden("Parent directory of selected target is invalid.");
+      parentDev = pst.dev;
+      parentIno = pst.ino;
+    }
+    // Re-verify realDir still points to the exact same inode as opened dirFh.
+    const recheck = await lstat(realDir, { bigint: true });
+    if (recheck.isSymbolicLink() || !recheck.isDirectory() || recheck.dev !== dirDev || recheck.ino !== dirIno) {
+      throw forbidden("Selected directory identity changed during inspection.");
+    }
+    return {
+      path: realDir,
+      dev: dirDev.toString(),
+      ino: dirIno.toString(),
+      parentDev: parentDev.toString(),
+      parentIno: parentIno.toString(),
+    };
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === "ELOOP" || code === "ENOTDIR") {
+      throw forbidden("Selected target must be a regular directory, not a symlink.");
+    }
+    throw error;
+  } finally {
+    await parentFh?.close().catch(() => {});
+    await dirFh?.close().catch(() => {});
+  }
+}

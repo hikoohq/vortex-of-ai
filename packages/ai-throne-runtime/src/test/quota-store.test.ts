@@ -1,0 +1,448 @@
+import * as assert from "node:assert/strict";
+import { lstat, mkdir, readFile, realpath } from "node:fs/promises";
+import { join } from "node:path";
+import { PassThrough } from "node:stream";
+import { test } from "node:test";
+import { CORE_QUOTA_CHANGED_EVENT, callerKey, type HarnessConfigureGatewayOptions, type HarnessConfigureGatewayResult,
+  type HarnessQuotaUpdate, type QuotaChangedEvent, type QuotaGetResult, type QuotaListResult } from "@hikoo-core/ai-law-contracts";
+import { readSessionIndex, writeResource } from "@hikoo-core/ai-scroll-spec";
+import { JsonRpcPeer, LineTransport } from "@hikoo-core/ai-tide-core";
+import { adapterMethods } from "@hikoo-core/ai-tide-core/adapter";
+import { ThroneClient } from "../client.js";
+import { QuotaStore } from "../quota-store.js";
+import { ThroneRuntime } from "../runtime.js";
+import { accountProfilesPath, accountQuotaProfiles, memberAccountProfile } from "../session-helpers.js";
+import { gatewayWizardTimeoutMs, QODER_WIZARD_CLIENT_TIMEOUT_MS, QODER_WIZARD_PROBE_TIMEOUT_MS } from "../turn-rpc.js";
+import { bridgeAdapter, host, owner, setupSessions } from "./session-fixture.js";
+
+test("quota updates checkedAt in memory and emits a heartbeat on the next newer observation", async t => {
+  const { home, privateRoot } = await setupSessions(t), start = Date.UTC(2026, 0, 1);
+  let now = start;
+  const at = (ms: number) => new Date(ms).toISOString();
+  const row = { source: "adapter-query", state: "ok", bucket: "claude", remaining: 65, checkedAt: at(start) } as const;
+  const initial = new QuotaStore(home, privateRoot, undefined, () => now);
+  initial.record("harness", "local", row);
+  await initial.dispose();
+
+  const emit = t.mock.fn<(event: QuotaChangedEvent) => void>(), store = new QuotaStore(home, privateRoot, emit, () => now);
+  await store.load();
+  const file = join(home, "cache", "quota-snapshots.json");
+  const persistedAt = async () => JSON.parse(await readFile(file, "utf8")).items[0].checkedAt;
+  now += 59_999;
+  const recent = { ...row, checkedAt: at(now) };
+  store.record("harness", "local", recent);
+  assert.equal(store.get("harness", "local", "claude")?.checkedAt, recent.checkedAt);
+  await store.dispose();
+  assert.equal(await persistedAt(), row.checkedAt);
+
+  now += 1;
+  store.record("harness", "local", row);
+  store.record("harness", "local", recent);
+  assert.equal(emit.mock.callCount(), 0);
+  store.record("harness", "local", { ...row, checkedAt: at(now) });
+  assert.equal(emit.mock.calls[0]?.arguments[0].snapshot.checkedAt, at(now));
+  await store.dispose();
+  assert.equal(await persistedAt(), at(now));
+
+  now += 1;
+  store.record("harness", "local", { ...row, checkedAt: at(now), remaining: 55 });
+  assert.deepEqual(emit.mock.calls.map(({ arguments: [event] }) => event.snapshot.remaining), [65, 55]);
+  await store.dispose();
+});
+
+test("quota cache persists sanitized monotonic observations and projects expiry", async t => {
+  const { home, privateRoot } = await setupSessions(t), now = Date.UTC(2026, 0, 1);
+  t.mock.timers.enable({ apis: ["Date"], now });
+  const emit = t.mock.fn<(event: QuotaChangedEvent) => void>(), store = new QuotaStore(home, privateRoot, emit);
+  const at = (ms: number) => new Date(now + ms).toISOString(), file = join(home, "cache", "quota-snapshots.json");
+  const row = { state: "low", source: "harness-event", checkedAt: at(0), message: "Paid credits in use acct@example.invalid", apiKey: "fixture-secret",
+    windows: [
+      { key: "5h", usedPercent: 100, resetsAt: at(60_000) },
+      { key: "7d", usedPercent: 100, resetsAt: at(120_000) },
+      { key: "30d", remaining: 9, limit: 10, resetsAt: at(180_000) },
+      { key: "rpm", usedPercent: 25, resetsAt: at(60_000) },
+      { key: "daily", usedPercent: 5, windowMinutes: 1440 },
+    ] } satisfies HarnessQuotaUpdate & { apiKey: string };
+  const accountFingerprint = "a".repeat(16);
+  const first = store.record("account", "paid", { ...row, remaining: 7, unit: "credits", paidCreditsFallback: true, accountFingerprint,
+    windows: [row.windows[0], { ...row.windows[1], usedPercent: 85 }] });
+  store.record("account", "unlimited", { ...row, resetsAt: at(60_000) });
+  store.record("account", "empty", { ...row, remaining: 0, unit: "credits", message: undefined });
+  store.record("account", "limited", { ...row, source: "runtime-error", remaining: 7, unit: "credits",
+    windows: [{ key: "5h", usedPercent: 100 }], message: "HTTP 429\nretry" });
+  assert.deepEqual(store.record("account", "paid", { ...row, checkedAt: at(-1) }), first);
+  await store.dispose();
+  assert.equal((await lstat(file)).mode & 0o777, 0o600);
+  const persisted = await readFile(file, "utf8");
+  assert.doesNotMatch(persisted, /fixture-secret|acct@example.invalid|HTTP 429/);
+  const reboot = new QuotaStore(home, privateRoot);
+  await reboot.load();
+  assert.equal(reboot.get("account", "paid", undefined, accountFingerprint)?.paidCreditsFallback, true);
+  assert.equal(reboot.get("account", "paid", undefined, "b".repeat(16)), null);
+  assert.deepEqual(emit.mock.calls.map(({ arguments: [{ snapshot: { message, ...snapshot } }] }) => snapshot), reboot.list());
+  const lookup = (id: string) => reboot.get("account", id), states = () => reboot.list().map(quota => quota.state);
+  assert.deepEqual(states(), ["low", "low", "exhausted", "exhausted"]);
+  assert.deepEqual([lookup("limited")?.resetsAt, lookup("limited")?.message], [at(120_000), undefined]);
+  t.mock.timers.tick(60_000);
+  const reset5h = { key: "5h", usedPercent: 0, resetElapsed: true };
+  const reset7d = { key: "7d", usedPercent: 0, resetElapsed: true };
+  assert.deepEqual(states(), ["low", "low", "exhausted", "exhausted"]);
+  assert.deepEqual([lookup("unlimited")?.windows, lookup("unlimited")?.resetsAt, lookup("unlimited")?.message, lookup("paid")?.message],
+    [[reset5h, row.windows[1], row.windows[2], row.windows[4]], at(120_000), undefined, undefined]);
+  t.mock.timers.tick(60_000);
+  assert.deepEqual(states(), ["ok", "ok", "exhausted", "ok"]);
+  assert.deepEqual([lookup("limited")?.windows, lookup("limited")?.resetsAt, lookup("limited")?.message], [undefined, undefined, undefined]);
+  assert.deepEqual([lookup("unlimited")?.windows, lookup("unlimited")?.resetsAt],
+    [[reset5h, reset7d, row.windows[2], row.windows[4]], at(180_000)]);
+  t.mock.timers.tick(2 * 24 * 60 * 60_000);
+  assert.deepEqual([lookup("unlimited")?.windows, lookup("unlimited")?.resetsAt, lookup("unlimited")?.message],
+    [[reset5h, reset7d, { key: "30d", remaining: 10, limit: 10, usedPercent: 0, resetElapsed: true }, row.windows[4]], undefined, undefined]);
+  assert.equal(lookup("empty")?.state, "exhausted");
+  const expiredReboot = new QuotaStore(home, privateRoot);
+  await expiredReboot.load();
+  assert.deepEqual(expiredReboot.list(), reboot.list());
+  assert.equal(await readFile(file, "utf8"), persisted);
+  await reboot.invalidate("account", "limited");
+  assert.equal(lookup("limited"), null);
+});
+
+test("quota limits offline profiles and plugin events to their authorized scope", async t => {
+  const { home, privateRoot, adapter: { targetId } } = await setupSessions(t), seen: string[] = [];
+  const own = join(privateRoot, "harness-accounts", targetId, "work"), member = memberAccountProfile(privateRoot, targetId, "project", "lead", "work");
+  await writeResource(home, "identity", "daily", { harness: "local", accountId: "work" });
+  await Promise.all([own, member, join(accountProfilesPath(home), targetId, "daily")].map(dir => mkdir(dir, { recursive: true })));
+  assert.deepEqual(await accountQuotaProfiles(privateRoot, targetId, "work"), [own, await realpath(member)]);
+  const runtime = new ThroneRuntime({ rootDir: home, canObserveEvent: (_, id) => id === "hikoo.probe" });
+  t.after(() => runtime.stopAll());
+  for (const id of ["hikoo.probe", "example.probe"]) {
+    runtime.registerModule({ manifest: { manifestVersion: 1, protocolMajor: 1, id, name: id, version: "1.0.0", kind: "capability" },
+      activate: ({ host }) => ({ dispose: host.onEvent(CORE_QUOTA_CHANGED_EVENT, () => seen.push(id)) }) });
+    await runtime.start(id);
+  }
+  runtime.emitEvent(CORE_QUOTA_CHANGED_EVENT);
+  assert.deepEqual(seen, ["hikoo.probe"]);
+});
+
+test("runtime cooldown keeps the last periodic observation across restarts", async t => {
+  const { home, privateRoot } = await setupSessions(t), now = Date.UTC(2026, 0, 1);
+  t.mock.timers.enable({ apis: ["Date"], now });
+  const store = new QuotaStore(home, privateRoot);
+  const read = (store: QuotaStore) => store.get("account", "work");
+  const success = store.record("account", "work", {
+    source: "adapter-query", state: "ok", checkedAt: new Date(now).toISOString(),
+    remaining: 25, windows: [
+      { key: "5h", usedPercent: 45, resetsAt: new Date(now + 60_000).toISOString() },
+      { key: "7d", usedPercent: 20, windowMinutes: 10080 },
+    ],
+  });
+  t.mock.timers.tick(1);
+  store.observe("account", "work", {
+    source: "runtime-error", state: "exhausted", checkedAt: new Date().toISOString(),
+    remaining: 0, windows: [{ key: "rpm", usedPercent: 100 }],
+  });
+  const cooldown = (await store.refresh("account", "work", async () => null)).snapshot;
+  assert.equal(cooldown?.source, "runtime-error");
+  assert.equal(cooldown.state, "exhausted");
+  await store.dispose();
+
+  const reopened = new QuotaStore(home, privateRoot);
+  await reopened.load();
+  assert.equal(read(reopened)?.state, "exhausted");
+  t.mock.timers.tick(120_000);
+  const recovered = read(reopened);
+  assert.deepEqual(recovered, read(store));
+  assert.deepEqual(recovered, {
+    ...success, windows: [{ key: "5h", usedPercent: 0, resetElapsed: true }, success?.windows?.[1]],
+  });
+  await reopened.invalidate("account", "work");
+  assert.equal(read(reopened), null);
+});
+
+test("short quota windows use their observation time when no reset is declared", async t => {
+  const { home, privateRoot } = await setupSessions(t), now = Date.UTC(2026, 0, 1);
+  t.mock.timers.enable({ apis: ["Date"], now });
+  const store = new QuotaStore(home, privateRoot);
+  const short = { key: "burst", usedPercent: 100, windowMinutes: 15 };
+  const cycle = { key: "5h", usedPercent: 20, windowMinutes: 300 };
+  store.record("harness", "local", { source: "harness-event", state: "exhausted", checkedAt: new Date(now).toISOString(),
+    windows: [short, cycle] });
+  t.mock.timers.tick(15 * 60_000 - 1);
+  assert.deepEqual(store.get("harness", "local")?.windows, [short, cycle]);
+  t.mock.timers.tick(1);
+  assert.equal(store.get("harness", "local")?.state, "ok");
+  assert.deepEqual(store.get("harness", "local")?.windows, [cycle]);
+  t.mock.timers.tick(5 * 60 * 60_000);
+  assert.deepEqual(store.get("harness", "local")?.windows, [cycle]);
+  await store.dispose();
+});
+
+test("quota RPC reads active native sessions and stays cold without a profile", async t => {
+  const f = await setupSessions(t), ref = { scope: "harness", scopeId: "local" } as const;
+  const offline = t.mock.fn(async () => null);
+  Object.assign(f.adapter, { readQuotaOffline: offline });
+  await writeResource(f.home, "harness", "local", { targetId: f.adapter.targetId, entryPath: f.entryPath, nativeExtensions: false });
+  assert.deepEqual(await f.core("quota.refresh", ref), { snapshot: null });
+  assert.deepEqual([offline.mock.callCount(), f.adapter.opened.length], [0, 0]);
+  await f.confirm();
+  const { id } = await f.call<{ id: string }>("sessions.open", { harness: "local", cwd: f.workspace }, host);
+  f.chase.getSession(id, callerKey(host))!.readQuota = async () => ({ state: "exhausted", source: "harness-event",
+    checkedAt: new Date().toISOString(), remaining: 20, resetsAt: new Date(0).toISOString(), message: "cooldown\nnext" });
+  const { snapshot } = await f.core<QuotaGetResult>("quota.refresh", ref);
+  assert.deepEqual([snapshot?.scope, snapshot?.scopeId, snapshot?.remaining, snapshot?.state, snapshot?.message, offline.mock.callCount()], ["harness", "local", 20, "ok", "cooldown next", 0]);
+  assert.deepEqual(await f.core<QuotaListResult>("quota.list", { scope: "harness" }, owner), { items: [snapshot] });
+  assert.deepEqual(await f.core("quota.get", ref), { snapshot });
+  await assert.rejects(f.core("quota.refresh", ref, { callerKind: "plugin", callerId: "example.third-party" }), { code: "FORBIDDEN" });
+});
+
+test("native quota RPC discards stale events and active sessions after a fingerprint change", async t => {
+  const f = await setupSessions(t), ref = { scope: "harness", scopeId: "local" } as const;
+  const first = "a".repeat(16), next = "b".repeat(16);
+  let fingerprint = first;
+  const listeners: Array<(row: HarnessQuotaUpdate) => void> = [];
+  const update = (accountFingerprint: string, remaining: number): HarnessQuotaUpdate => ({
+    accountFingerprint, remaining, source: "harness-event", state: "ok", checkedAt: new Date().toISOString(),
+  });
+  Object.assign(f.adapter, { readAccountFingerprint: async () => fingerprint });
+  const remote = await bridgeAdapter(f, "vortex.adapter.fingerprint", [...adapterMethods, "adapter.auth.fingerprint"]);
+  assert.equal(await remote.readAccountFingerprint?.(), first);
+  const open = f.adapter.openSession.bind(f.adapter);
+  t.mock.method(f.adapter, "openSession", async (options: Parameters<typeof open>[0]) => {
+    const session = await open(options), connected = fingerprint;
+    session.onQuota = listener => { listeners.push(listener); return () => {}; };
+    session.readQuota = async () => update(connected, connected === first ? 10 : 20);
+    return session;
+  });
+  await f.confirm();
+  const launch = () => f.call("sessions.open", { harness: "local", cwd: f.workspace }, host);
+  const get = () => f.core<QuotaGetResult>("quota.get", ref).then(result => result.snapshot?.remaining);
+  await launch();
+  listeners[0](update(first, 10));
+  assert.equal(await get(), 10);
+  fingerprint = next;
+  assert.deepEqual(await f.core("quota.list", { scope: "harness" }, owner), { items: [] });
+  listeners[0](update(first, 99));
+  assert.equal(await get(), undefined);
+  assert.equal(await f.chase.readActiveSessionQuota("harness", "local", undefined, next), null);
+  await launch();
+  const refreshed = await f.core<QuotaGetResult>("quota.refresh", ref);
+  assert.deepEqual([refreshed.snapshot?.accountFingerprint, refreshed.snapshot?.remaining], [next, 20]);
+  listeners[0](update(first, 99));
+  assert.equal(await get(), 20);
+});
+
+test("native quota RPC attributes runtime errors to the served family and restores the planned bucket", async t => {
+  const f = await setupSessions(t), ref = { scope: "harness", scopeId: "local" } as const;
+  Object.assign(f.adapter, { kind: "desktop" });
+  f.adapter.capabilities.quotaBuckets = "model-family";
+  const listeners: ((update: HarnessQuotaUpdate) => void)[] = [];
+  const open = f.adapter.openSession.bind(f.adapter);
+  f.adapter.openSession = async options => {
+    const session = await open(options);
+    session.onQuota = listener => { listeners.push(listener); return () => {}; };
+    session.readQuota = async () => ({ state: "ok", source: "adapter-query",
+      checkedAt: new Date().toISOString(), servedModel: options.model });
+    return session;
+  };
+  await f.confirm();
+  const opened = await f.call<{ id: string; recordId: string; quotaScope?: { scope: string; id: string; bucket: string } }>("sessions.openMember", {
+    workspaceId: "project", memberId: "lead", extra: { model: "claude-opus-5-5-high" },
+  });
+  assert.deepEqual(opened.quotaScope, { scope: "harness", id: "local", bucket: "claude" });
+  const record = (await readSessionIndex(f.workspace, "lead"))!.records[0];
+  assert.equal((record["x-vortex"] as { quotaBucket?: string }).quotaBucket, "claude");
+  listeners[0]({ source: "runtime-error", state: "exhausted", checkedAt: new Date().toISOString(),
+    servedModel: "gemini-4-neon-xhigh" });
+  assert.equal((await f.core<QuotaGetResult>("quota.get", { ...ref, bucket: "gemini" })).snapshot?.state, "exhausted");
+  assert.equal((await f.core<QuotaGetResult>("quota.refresh", { ...ref, bucket: "claude" })).snapshot?.state, "ok");
+  assert.equal((await f.core<QuotaGetResult>("quota.get", ref)).snapshot, null);
+  await assert.rejects(f.core("quota.get", { ...ref, bucket: "invalid:bucket" }), { code: "INVALID_ARGUMENT" });
+  await f.call("harness.closeSession", { sessionId: opened.id });
+  const resumed = await f.call<typeof opened>("sessions.resume", {
+    recordId: opened.recordId, workspaceId: "project", memberId: "lead",
+  });
+  assert.deepEqual(resumed.quotaScope, opened.quotaScope);
+  delete f.adapter.capabilities.quotaBuckets;
+  listeners[1]({ source: "runtime-error", state: "exhausted", checkedAt: new Date().toISOString(),
+    bucket: "claude", servedModel: "claude-opus-5-5-high" });
+  assert.equal((await f.core<QuotaGetResult>("quota.get", ref)).snapshot?.state, "exhausted");
+  assert.equal((await f.core<QuotaGetResult>("quota.get", { ...ref, bucket: "claude" })).snapshot?.state, "ok");
+});
+
+test("quota buckets persist independently and harness invalidation drops a pending bucket refresh", async t => {
+  const { home, privateRoot } = await setupSessions(t);
+  const emit = t.mock.fn<(event: QuotaChangedEvent) => void>();
+  const store = new QuotaStore(home, privateRoot, emit);
+  const row = { source: "harness-event", state: "ok", checkedAt: new Date().toISOString() } as const;
+  store.record("harness", "local", row);
+  store.record("harness", "local", { ...row, state: "exhausted", bucket: "gemini" });
+  store.record("harness", "local", { ...row, bucket: "claude" });
+  assert.deepEqual(emit.mock.calls.map(call => call.arguments[0].bucket), [undefined, "gemini", "claude"]);
+  await store.dispose();
+  const restored = new QuotaStore(home, privateRoot);
+  await restored.load();
+  assert.equal(restored.get("harness", "local")?.state, "ok");
+  assert.equal(restored.get("harness", "local", "gemini")?.state, "exhausted");
+  await restored.invalidate("harness", "local", "gemini");
+  assert.equal(restored.get("harness", "local", "gemini"), null);
+  assert.equal(restored.get("harness", "local", "claude")?.state, "ok");
+  let reading!: () => void, finish!: (row: HarnessQuotaUpdate) => void;
+  const started = new Promise<void>(resolve => { reading = resolve; });
+  const pending = new Promise<HarnessQuotaUpdate>(resolve => { finish = resolve; });
+  const refresh = restored.refresh("harness", "local", () => { reading(); return pending; }, "claude");
+  await started;
+  await restored.invalidate("harness", "local");
+  finish(row);
+  assert.equal((await refresh).snapshot, null);
+  const reopened = new QuotaStore(home, privateRoot);
+  await reopened.load();
+  assert.deepEqual(reopened.list(), []);
+});
+
+test("a manual refresh promotes a queued observation, bounds callers and drops writes after scope invalidation", async t => {
+  const { home, privateRoot } = await setupSessions(t);
+  const store = new QuotaStore(home, privateRoot);
+  const at = (offset: number) => new Date(Date.UTC(2026, 0, 1) + offset).toISOString();
+  const update = (remaining: number, offset: number): HarnessQuotaUpdate =>
+    ({ remaining, checkedAt: at(offset), state: "ok", source: "harness-event" });
+  let finish!: (value: HarnessQuotaUpdate) => void, notifyStarted!: () => void;
+  const pending = new Promise<HarnessQuotaUpdate>(resolve => { finish = resolve; });
+  const started = new Promise<void>(resolve => { notifyStarted = resolve; });
+  const read = t.mock.fn(async () => { notifyStarted(); return pending; });
+  store.observe("account", "work", update(10, 1));
+  const flights = Array.from({ length: 16 }, () => store.refresh("account", "work", read));
+  assert.throws(() => store.refresh("account", "work", read), { code: "BUSY" });
+  await started;
+  assert.equal(store.get("account", "work")?.remaining, 10);
+  assert.equal(read.mock.callCount(), 1);
+  await store.invalidate("account", "work");
+  const replacement = await store.refresh("account", "work", async () => update(60, 2));
+  finish(update(4, 3));
+  assert.ok((await Promise.all(flights)).every(row => row.snapshot?.remaining === 60));
+  assert.equal(replacement.snapshot?.remaining, 60);
+  await store.dispose();
+});
+
+test("manual cooldown survives workers and persisted reload, while invalidation starts a new generation", async t => {
+  const { home, privateRoot } = await setupSessions(t);
+  t.mock.timers.enable({ apis: ["Date"], now: Date.UTC(2026, 0, 1) });
+  const store = new QuotaStore(home, privateRoot);
+  const read = (remaining: number) => t.mock.fn(async (_current: () => boolean, generation: number) => ({
+    source: "adapter-query" as const, state: "ok" as const, remaining,
+    checkedAt: new Date().toISOString(), cooldownUntil: new Date(Date.now() + 600_000).toISOString(),
+    message: String(generation),
+  }));
+  const oldWorker = read(11);
+  const first = await store.refresh("account", "work", oldWorker);
+  t.mock.timers.tick(61_000);
+  const newWorker = read(42);
+  assert.deepEqual(await store.refresh("account", "work", newWorker), first);
+  assert.equal(newWorker.mock.callCount(), 0);
+  await store.dispose();
+  const reloaded = new QuotaStore(home, privateRoot);
+  await reloaded.load();
+  assert.equal((await reloaded.refresh("account", "work", newWorker)).snapshot?.cooldownUntil, first.snapshot?.cooldownUntil);
+  assert.equal(newWorker.mock.callCount(), 0);
+  await reloaded.invalidate("account", "work");
+  const afterLogin = await reloaded.refresh("account", "work", newWorker);
+  assert.equal(afterLogin.snapshot?.remaining, 42);
+  assert.equal(newWorker.mock.calls[0].arguments[1], 1);
+  t.mock.timers.tick(600_000);
+  await reloaded.refresh("account", "work", newWorker);
+  assert.equal(newWorker.mock.calls[1].arguments[1], 1);
+  await reloaded.dispose();
+});
+
+test("gateway wizard accepts only privileged loopback calls and omits credential fields", async t => {
+  const caller = { callerId: "hikoo.gate-of-ai", callerKind: "plugin" } as const;
+  const f = await setupSessions(t, { pluginId: caller.callerId }, undefined, "qoder-cli");
+  const apiKey = "sk-hikoo-g-" + "a".repeat(24) + "-" + "b".repeat(64);
+  const probeToken = "hikoo-loopback-probe-" + "f".repeat(24);
+  const wizard = t.mock.fn(async (options: HarnessConfigureGatewayOptions) => ({
+    ok: true, saved: options.phase === "commit", stage: "destination",
+    stages: [{ stage: "destination", status: "done", detail: [options.apiKey, options.probeToken].filter(Boolean).join(" ") }],
+    apiKey: options.apiKey,
+  } satisfies HarnessConfigureGatewayResult & { apiKey?: string }));
+  Object.assign(f.adapter, { configureGateway: wizard });
+  const input = { targetId: "qoder-cli", baseUrl: "http://127.0.0.1:18321/v1", modelId: "fixture", apiKey, probeToken, phase: "commit" };
+  const run = (params: Record<string, unknown> = input) => f.core<HarnessConfigureGatewayResult>("harnesses.configureGateway", params, caller);
+  await assert.rejects(f.core("harnesses.configureGateway", input, owner), { code: "FORBIDDEN" });
+  for (const baseUrl of ["http://127.0.0.1.evil.invalid:18321/v1", "http://127.0.0.1:18321@other.invalid", "http://127.0.0.1:18321/v1?other=1"])
+    await assert.rejects(run({ ...input, baseUrl }), { code: "INVALID_ARGUMENT" });
+  for (const invalid of [{ phase: "probe" }, { phase: "probe", apiKey: undefined, probeToken: undefined }, { apiKey: undefined },
+    { probeToken: undefined }, { phase: undefined }])
+    await assert.rejects(run({ ...input, ...invalid }), { code: "INVALID_ARGUMENT" });
+  assert.equal((await run()).errorCode, "DRIVER_UNAVAILABLE");
+  await f.confirm();
+  const result = await run();
+  assert.equal(wizard.mock.calls[0].arguments[0].entryPath, f.entryPath);
+  assert.equal(result.saved, true);
+  assert.equal(result.stages[0].detail, "[REDACTED] [REDACTED]");
+  assert.ok(!JSON.stringify(result).includes(apiKey));
+  const probed = await run({ ...input, phase: "probe", apiKey: undefined });
+  assert.equal(probed.saved, false);
+  assert.equal(probed.stages[0].detail, "[REDACTED]");
+  assert.ok(!JSON.stringify(probed).includes(probeToken));
+});
+
+test("Qoder wizard RPCs use bounded login timeouts across ThroneClient and worker calls without loosening other RPCs", async t => {
+  assert.equal(gatewayWizardTimeoutMs("gateways.externalConfig.runWizard", { targetId: "qoder-cn-cli" }), QODER_WIZARD_CLIENT_TIMEOUT_MS);
+  assert.equal(gatewayWizardTimeoutMs("gateways.externalConfig.runWizard", { targetId: "qoder-cli" }), QODER_WIZARD_CLIENT_TIMEOUT_MS);
+  assert.equal(gatewayWizardTimeoutMs("gateways.externalConfig.runWizard", { targetId: "traework-desktop" }), undefined);
+  assert.equal(gatewayWizardTimeoutMs("harnesses.configureGateway", { targetId: "qoder-cli", phase: "probe" }), QODER_WIZARD_PROBE_TIMEOUT_MS);
+  assert.equal(gatewayWizardTimeoutMs("harnesses.configureGateway", { targetId: "qoder-cn-cli", phase: "commit" }), undefined);
+  assert.equal(gatewayWizardTimeoutMs("harnesses.configureGateway", { targetId: "traework-cn-desktop", phase: "probe" }), undefined);
+
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const c2s = new PassThrough(), s2c = new PassThrough();
+  const clientPeer = new JsonRpcPeer(new LineTransport({ input: s2c, output: c2s }));
+  const serverPeer = new JsonRpcPeer(new LineTransport({ input: c2s, output: s2c }));
+  t.after(() => { clientPeer.close(); serverPeer.close(); });
+  const client = Reflect.construct(ThroneClient, [clientPeer, "shell", {}]) as ThroneClient;
+
+  // Simulate Qoder login finishing at 150s (past the standard 120s RPC timeout) and returning a saved receipt.
+  serverPeer.onRequest("plugins.call", ({ params }) => new Promise((resolve) => {
+    const targetId = (params as Record<string, unknown> | undefined)?.targetId;
+    if (targetId === "qoder-cn-cli") {
+      setTimeout(() => resolve({ ok: true, saved: true, stage: "readback", stages: [{ stage: "login", status: "done" }] }), 150_000);
+    }
+  }));
+  serverPeer.onRequest("host.callCapability", ({ params }) => new Promise((resolve) => {
+    const targetId = (params as Record<string, unknown> | undefined)?.targetId;
+    if (targetId === "qoder-cli") {
+      setTimeout(() => resolve({ ok: true, saved: false, stage: "destination", stages: [{ stage: "login", status: "done" }] }), 150_000);
+    }
+  }));
+
+  const qoderClientCall = client.call("hikoo.gate-of-ai", "gateways.externalConfig.runWizard", { targetId: "qoder-cn-cli" }) as Promise<HarnessConfigureGatewayResult>;
+  const traeClientCall = client.call("hikoo.gate-of-ai", "gateways.externalConfig.runWizard", { targetId: "traework-desktop" });
+  const qoderHangCall = client.call("hikoo.gate-of-ai", "gateways.externalConfig.runWizard", { targetId: "qoder-cli" });
+  const workerProbeCall = clientPeer.call<HarnessConfigureGatewayResult>(
+    "host.callCapability",
+    { capability: "hikoo.core", method: "harnesses.configureGateway", params: { targetId: "qoder-cli", phase: "probe" } },
+    gatewayWizardTimeoutMs("harnesses.configureGateway", { targetId: "qoder-cli", phase: "probe" }) ?? 120_000,
+  );
+  const workerHangCall = clientPeer.call<HarnessConfigureGatewayResult>(
+    "host.callCapability",
+    { capability: "hikoo.core", method: "harnesses.configureGateway", params: { targetId: "qoder-cn-cli", phase: "probe" } },
+    gatewayWizardTimeoutMs("harnesses.configureGateway", { targetId: "qoder-cn-cli", phase: "probe" }) ?? 120_000,
+  );
+  const traeRejected = assert.rejects(traeClientCall, { code: "TIMEOUT" });
+  const workerHangRejected = assert.rejects(workerHangCall, { code: "TIMEOUT" });
+  const clientHangRejected = assert.rejects(qoderHangCall, { code: "TIMEOUT" });
+
+  // Non-Qoder call still times out at 120s, while Qoder calls survive through 150s login completion.
+  t.mock.timers.tick(120_000);
+  await traeRejected;
+  t.mock.timers.tick(30_000);
+  const [clientResult, workerResult] = await Promise.all([qoderClientCall, workerProbeCall]);
+  assert.equal(clientResult.ok, true);
+  assert.equal(clientResult.saved, true);
+  assert.equal(workerResult.ok, true);
+  assert.equal(workerResult.stage, "destination");
+
+  // Unanswered Qoder calls still fail at their bounded timeouts (720s worker, 780s client).
+  t.mock.timers.tick(QODER_WIZARD_PROBE_TIMEOUT_MS - 150_000);
+  await workerHangRejected;
+  t.mock.timers.tick(QODER_WIZARD_CLIENT_TIMEOUT_MS - QODER_WIZARD_PROBE_TIMEOUT_MS);
+  await clientHangRejected;
+});

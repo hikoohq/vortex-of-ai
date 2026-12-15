@@ -1,0 +1,164 @@
+import * as assert from "node:assert/strict";
+import { EventEmitter } from "node:events";
+import { lstat, mkdir, mkdtemp, realpath, rm, symlink, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { test, type TestContext } from "node:test";
+import type * as Electron from "electron";
+import {
+  isVortexError,
+  PLATFORM_ACCOUNT_CHANGED_EVENT,
+  PLATFORM_CONTRIBUTION_AUTH_CHANGED_EVENT,
+  type ShellNavigatePayload,
+} from "@hikoo-core/ai-law-contracts";
+import { flushProcessLog } from "@hikoo-core/ai-throne-runtime";
+import { canMainWindowReceiveEvent, findDeepLinkArg, inspectSelectedDirectoryTarget, launchSkyDesktop, parseMarketInstallUri,
+  type SkyShellInstance, type SkyThrone } from "./index.js";
+
+const commit = "4f45b18c1234567890abcdef1234567890abcdef";
+const item = "skills/xhs-copywriting-basics";
+const link = `hikoo://install?id=${encodeURIComponent(item)}&version=1.1.0&commit=${commit}`;
+
+test("install links preserve the exact pin and reject missing, duplicate or malformed fields", () => {
+  assert.deepEqual(parseMarketInstallUri(link.replace(commit, commit.toUpperCase())),
+    { id: item, version: "1.1.0", commit });
+  const invalidLinks = [
+    [link.split("&commit=")[0], "commit"],
+    [link.replace(commit, "latest"), "commit"],
+    [link.replace(encodeURIComponent(item), "skills/../bad"), "id"],
+    [link + "&id=skills/other", "id"],
+  ];
+  for (const [url, field] of invalidLinks) {
+    assert.throws(() => parseMarketInstallUri(url),
+      error => isVortexError(error) && error.code === "INVALID_ARGUMENT" && error.details?.field === field);
+  }
+  assert.equal(findDeepLinkArg(["Hikoo", "--hikoo-home", link, "--open", "harness"]), undefined);
+  assert.equal(findDeepLinkArg(["Hikoo.exe", "--background", link, "--original-process-start-time=1"]), link);
+  assert.equal(findDeepLinkArg(["Hikoo", "--ozone-platform=wayland", link, "--disable-gpu"]), link);
+});
+
+const throne: SkyThrone = {
+  listPlugins: async () => [], listCapabilities: async () => [],
+  getPluginManifest: async () => undefined, getPluginBaseDir: async () => undefined,
+  call: async () => null, callCapability: async () => null,
+};
+
+async function launchFixture(t: TestContext, argv: string[], defaultTool?: string) {
+  const home = await mkdtemp(join(tmpdir(), "sky-install-"));
+  const registrations: string[] = [], errors: string[] = [], windows: string[] = [];
+  const activations: string[] = [], navigation: ShellNavigatePayload[] = [];
+  let ready = false, minimized = false, finishReady!: () => void;
+  const readyPromise = new Promise<void>(resolve => { finishReady = resolve; });
+  const noop = () => {};
+  const app = Object.assign(new EventEmitter(), {
+    isPackaged: true, isReady: () => ready, whenReady: () => readyPromise,
+    requestSingleInstanceLock: () => true, setAsDefaultProtocolClient: (scheme: string) => registrations.push(scheme),
+    setPath: noop, setDesktopName: noop, setAppUserModelId: noop, focus: noop,
+  });
+  const electron = {
+    app, protocol: { registerSchemesAsPrivileged: noop },
+    dialog: { showMessageBox: ({ message }: { message: string }) => { errors.push(message); return new Promise(() => {}); } },
+  } as unknown as typeof Electron;
+  const desktop = launchSkyDesktop({
+    home, argv, defaultTool, electron, throne,
+    entry: { mode: "main", appId: "com.hikoohq.desktop", title: "Hikoo", entryUrl: "vortex://app/" },
+    launchShell: async ({ entry }) => {
+      windows.push(entry.mode === "main" ? "app" : entry.builtinTarget!);
+      return {
+        window: {
+          isDestroyed: () => false, isMinimized: () => minimized, once: noop,
+          restore: () => { minimized = false; activations.push("restore"); },
+          show: () => activations.push("show"), focus: () => activations.push("focus"),
+          webContents: { focus: noop },
+        },
+        views: { restoreFocus: () => false },
+        dispatchNavigate: (payload: ShellNavigatePayload) => navigation.push(payload),
+      } as unknown as SkyShellInstance;
+    },
+  });
+  const finishStartup = () => { ready = true; finishReady(); return desktop; };
+  t.after(() => finishStartup().finally(() => { flushProcessLog(); return rm(home, { recursive: true, force: true }); }));
+  return {
+    registrations, windows, errors, activations, navigation,
+    ready: finishStartup,
+    openUrl(url: string) {
+      let prevented = false;
+      app.emit("open-url", { preventDefault() { prevented = true; } }, url);
+      return prevented;
+    },
+    async secondInstance(...args: string[]) {
+      app.emit("second-instance", {}, ["Hikoo", ...args], home);
+      await new Promise<void>(resolve => setImmediate(resolve));
+    },
+    minimize() { minimized = true; },
+  };
+}
+
+test("desktop merges duplicate cold requests and reopens a fresh pinned preview for each hot request", async t => {
+  const shell = await launchFixture(t, ["Hikoo", "--background", link]);
+  assert.deepEqual(shell.registrations, ["hikoo"]);
+  assert.equal(shell.openUrl("https://example.test"), false);
+  assert.equal(shell.openUrl(link), true);
+  assert.deepEqual(shell.windows, []);
+  await shell.ready();
+  assert.equal(shell.navigation.length, 1);
+  const changedLink = link.replace("1.1.0", "1.2.0");
+  shell.minimize();
+  assert.equal(shell.openUrl(changedLink), true);
+  await shell.secondInstance("--disable-gpu", changedLink);
+  assert.deepEqual(shell.windows, ["app"]);
+  assert.ok(shell.activations.includes("restore"));
+  assert.deepEqual(shell.navigation.map(({ intentId, ...pin }) => {
+    assert.ok(intentId);
+    return pin;
+  }), ["1.1.0", "1.2.0", "1.2.0"].map(intentVersion => ({
+    pageId: "market", tab: "market", itemId: item, intentVersion, intentCommit: commit,
+  })));
+  assert.equal(new Set(shell.navigation.map(pin => pin.intentId)).size, 3);
+  assert.deepEqual(shell.errors, []);
+});
+
+test("invalid cold and hot links show an error without opening a preview, and Harness still opens", async t => {
+  const malformed = link.split("&commit=")[0];
+  const shell = await launchFixture(t, ["Hikoo", malformed]);
+  await shell.ready();
+  await shell.secondInstance(malformed);
+  assert.deepEqual(shell.navigation, []);
+  assert.equal(shell.errors.length, 2);
+  assert.ok(shell.errors.every(message => /commit/.test(message)));
+  await shell.secondInstance("--open", "harness");
+  assert.deepEqual(shell.windows, ["app", "harness"]);
+});
+
+test("standalone launches keep their own default tool and leave hikoo links to the main desktop", async t => {
+  const shell = await launchFixture(t, ["Hikoo", link], "harness");
+  await shell.ready();
+  assert.equal(shell.openUrl(link), false);
+  await shell.secondInstance(link);
+  assert.deepEqual(shell.registrations, []);
+  assert.deepEqual(shell.windows, ["harness"]);
+  assert.deepEqual(shell.navigation, []);
+  for (const ev of [PLATFORM_ACCOUNT_CHANGED_EVENT, PLATFORM_CONTRIBUTION_AUTH_CHANGED_EVENT])
+    assert.deepEqual([canMainWindowReceiveEvent(ev, "plugin:hikoo.path-of-ai", false), canMainWindowReceiveEvent(ev, "plugin:hikoo.path-of-ai", true, "hikoo.path-of-ai"),
+      canMainWindowReceiveEvent(ev, "plugin:hikoo.path-of-ai", true, "hikoo.hand-of-ai"), canMainWindowReceiveEvent(ev, "plugin:hikoo.path-of-ai", true),
+      canMainWindowReceiveEvent(ev, undefined, false)], [true, true, false, false, false]);
+});
+
+test("the selected directory and its parent are bound to real identities", async t => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), "sky-directory-")));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const path = join(root, "chosen"), file = join(root, "file");
+  await mkdir(path);
+  await writeFile(file, "fixture");
+  const [chosen, parent, target] = await Promise.all([
+    lstat(path, { bigint: true }), lstat(dirname(path), { bigint: true }), inspectSelectedDirectoryTarget(path),
+  ]);
+  assert.deepEqual(target, { path, dev: String(chosen.dev), ino: String(chosen.ino),
+    parentDev: String(parent.dev), parentIno: String(parent.ino) });
+  await assert.rejects(inspectSelectedDirectoryTarget(file), { code: "FORBIDDEN" });
+  if (process.platform !== "win32") {
+    const symlinkPath = join(root, "link");
+    await symlink(path, symlinkPath);
+    await assert.rejects(inspectSelectedDirectoryTarget(symlinkPath), { code: "FORBIDDEN" });
+  }
+});

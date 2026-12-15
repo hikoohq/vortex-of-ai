@@ -1,0 +1,558 @@
+import { spawn } from "node:child_process";
+import { randomUUID } from "node:crypto";
+import { once } from "node:events";
+import { closeSync, constants } from "node:fs";
+import { lstat, open, readFile, rm } from "node:fs/promises";
+import { connect } from "node:net";
+import { join } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
+import { fileURLToPath } from "node:url";
+import {
+  failedPrecondition,
+  forbidden,
+  HOST_MCP_BY_SCOPE,
+  isVortexError,
+  unavailable,
+  type CapabilityDeclaration,
+  type PluginManifest,
+  type PluginStatus,
+  type RpcCallContext,
+  type RpcHandler,
+} from "@hikoo-core/ai-law-contracts";
+import { JsonRpcPeer, LineTransport, hikooEnv, unpackedPath, type CommunityMaterial, type CommunityPin } from "@hikoo-core/ai-tide-core";
+import { checkId, resolveHikooHome } from "@hikoo-core/ai-scroll-spec";
+import { servicePaths, type ServicePaths } from "./local-security.js";
+import { openDaemonStderrLog } from "./plugin-logger.js";
+import { gatewayWizardTimeoutMs, isTurnRpc } from "./turn-rpc.js";
+import type { InstalledRelease, PluginInventory, PluginVerifyParams, PluginVerifyResult, ReleaseSignature } from "./installer.js";
+
+export type ClientRole = "shell" | "cli" | "control" | "member";
+
+const incompatibleDaemon = () => failedPrecondition(
+  "检测到旧版 Hikoo 后台服务仍在运行，与当前版本不兼容。请先在系统托盘选择「退出 Hikoo 与后台服务」，再重新打开 Hikoo。",
+  { code: "PROTOCOL_INCOMPATIBLE" },
+);
+
+/**
+ * Host roles authenticate with the token in the private directory. A running service without that
+ * file predates it, so the client reports it as an incompatible service.
+ */
+async function readHostToken(file: string | undefined) {
+  if (!file) throw forbidden("Host roles require the local service paths.");
+  let raw: string;
+  try {
+    raw = await readFile(file, "utf8");
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") throw incompatibleDaemon();
+    throw error;
+  }
+  let token: unknown;
+  try { token = (JSON.parse(raw) as { token?: unknown } | null)?.token; } catch { token = undefined; }
+  if (typeof token === "string" && /^[a-f\d]{64}$/.test(token)) return token;
+  throw forbidden("Invalid local daemon identity.");
+}
+export interface MarketPublisherReview {
+  token: string;
+  pluginId: string;
+  version: string;
+  archiveSha256: string;
+  ownerGithub: string;
+  ownerGithubId: string;
+  build: CommunityMaterial["build"];
+  egressHosts: string[];
+  targetId?: string;
+  kind: "channel" | "harness_adapter";
+  previousSpki: string | null;
+  nextSpki: string;
+}
+export const protocolMajor = 1;
+export interface DaemonLock {
+  close(): Promise<void>;
+}
+interface ClientIdentity {
+  clientId?: string;
+  memberKey?: string;
+  member?: NonNullable<RpcCallContext["member"]>;
+}
+function resolveClientId(options: ConnectOptions): string {
+  if (options.clientId) {
+    const id = options.clientId.startsWith("cli/") ? options.clientId : "cli/" + options.clientId;
+    if (!/^cli\/[a-zA-Z0-9._-]{1,64}$/.test(id)) throw forbidden("Invalid CLI client ID.");
+    return id;
+  }
+  return "cli/" + randomUUID();
+}
+function pidAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (e) {
+    return (e as NodeJS.ErrnoException).code === "EPERM";
+  }
+}
+function endpointAlive(endpoint: string): Promise<boolean> {
+  return new Promise((done) => {
+    const s = connect(endpoint);
+    let settled = false;
+    const finish = (ok: boolean) => {
+      if (settled) return;
+      settled = true;
+      s.destroy();
+      done(ok);
+    };
+    s.once("connect", () => finish(true));
+    s.once("error", () => finish(false));
+    s.setTimeout(300, () => finish(false));
+  });
+}
+async function removeStaleLock(lockPath: string, expectedToken?: string): Promise<boolean> {
+  const guard = lockPath + ".cleanup";
+  let acquired = false;
+  for (let i = 0; i < 2 && !acquired; i++) {
+    try {
+      const f = await open(guard, constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY, 0o600);
+      await f.close();
+      acquired = true;
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code !== "EEXIST") return false;
+      const st = await lstat(guard).catch(() => undefined);
+      if (st && Date.now() - st.mtimeMs > 10_000) await rm(guard, { force: true }).catch(() => {});
+      else return false;
+    }
+  }
+  if (!acquired) return false;
+  try {
+    const raw = await readFile(lockPath, "utf8").catch(() => undefined);
+    if (raw === undefined) return true;
+    let currentToken: string | undefined;
+    try {
+      currentToken = (JSON.parse(raw) as { token?: string }).token;
+    } catch {}
+    if (currentToken !== expectedToken) return false;
+    await rm(lockPath, { force: true });
+    return true;
+  } finally {
+    await rm(guard, { force: true }).catch(() => {});
+  }
+}
+export async function takeDaemonLock(paths: ServicePaths): Promise<DaemonLock | undefined> {
+  const token = randomUUID();
+  const payload = JSON.stringify({ pid: process.pid, token, startedAt: Date.now() }) + "\n";
+  for (let attempt = 0; attempt < 3; attempt++) {
+    try {
+      const f = await open(paths.lock, constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY, 0o600);
+      try {
+        await f.writeFile(payload, "utf8");
+      } finally {
+        await f.close();
+      }
+      let closed = false;
+      return {
+        async close() {
+          if (closed) return;
+          closed = true;
+          try {
+            const current = JSON.parse(await readFile(paths.lock, "utf8")) as { token?: string };
+            if (current.token === token) await rm(paths.lock, { force: true });
+          } catch {
+            // Lock already removed or replaced.
+          }
+        },
+      };
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw e;
+      let stale = false;
+      let inspectedToken: string | undefined;
+      try {
+        const st = await lstat(paths.lock);
+        if (!st.isFile()) throw forbidden("Unexpected daemon lock file.");
+        const raw = await readFile(paths.lock, "utf8");
+        const info = raw.trim()
+          ? (JSON.parse(raw) as { pid?: number; token?: string; startedAt?: number })
+          : {};
+        inspectedToken = typeof info.token === "string" ? info.token : undefined;
+        const age = Date.now() - (typeof info.startedAt === "number" ? info.startedAt : st.mtimeMs);
+        if (typeof info.pid === "number" && !pidAlive(info.pid)) {
+          stale = true;
+        } else if (age > 15_000 && !(await endpointAlive(paths.endpoint))) {
+          stale = true;
+        }
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code === "ENOENT") continue;
+        if (err instanceof SyntaxError) {
+          const st = await lstat(paths.lock).catch(() => undefined);
+          if (st && Date.now() - st.mtimeMs > 3_000) stale = true;
+        } else {
+          throw err;
+        }
+      }
+      if (!stale) return undefined;
+      if (!(await removeStaleLock(paths.lock, inspectedToken))) return undefined;
+    }
+  }
+  return undefined;
+}
+export interface ConnectOptions {
+  home?: string;
+  role?: ClientRole;
+  standalone?: boolean;
+  autoSpawn?: boolean;
+  waitForService?: boolean;
+  restartGraceMs?: number;
+  /** Optional stable `cli` client ID for reconnectable session ownership. */
+  clientId?: string;
+}
+type ClientEvent = (topic: string, payload: unknown, owner?: string, terminalWebContentsId?: number) => void;
+const RECONNECT_BACKOFF_MS = [1_000, 2_000, 5_000, 10_000, 30_000];
+const RESTART_GRACE_MS = 29_900;
+const daemonStartMessage = "Hikoo 后台服务未能启动。请彻底退出后重新打开 Hikoo。";
+
+function invalidDiscovery() {
+  return failedPrecondition(
+    "Hikoo 后台服务的本地运行文件已损坏（可能是上次异常退出导致）。请重新打开 Hikoo 尝试自动恢复；如仍失败，请彻底退出后重试。",
+    { code: "DAEMON_DISCOVERY_INVALID" },
+  );
+}
+
+export class ThroneClient {
+  private readonly listeners = new Set<ClientEvent>();
+  private readonly requestHandlers = new Map<string, { handler: RpcHandler; off: () => void }>();
+  private reconnecting?: Promise<JsonRpcPeer>;
+  private reconnectLoop?: Promise<void>;
+  private closed = false;
+  private awaitingRestart = false;
+  private sawQuittingDuringRestart = false;
+  private restartTimer?: ReturnType<typeof setTimeout>;
+  readonly clientId?: string;
+  readonly member?: RpcCallContext["member"];
+  private constructor(
+    private peer: JsonRpcPeer,
+    readonly role: ClientRole,
+    private readonly options: ConnectOptions,
+    private readonly identity?: ClientIdentity,
+  ) {
+    this.clientId = role === "cli" ? identity?.clientId : undefined;
+    this.member = identity?.member;
+    this.listen(peer);
+  }
+  static async connect(options: ConnectOptions = {}) {
+    const role = options.role ?? "cli";
+    let identity: ClientIdentity | undefined =
+      role === "cli" ? { clientId: resolveClientId(options) } : undefined;
+    if (role === "member") {
+      const memberKeyFile = hikooEnv.memberKeyFile;
+      if (!memberKeyFile) throw forbidden("A member key file is required.");
+      const value = JSON.parse(await readFile(memberKeyFile, "utf8"));
+      const scope: unknown = value.scope === undefined ? "member" : value.scope;
+      if (scope !== "member" && scope !== "secretary" && scope !== "relay") throw forbidden("Invalid member scope.");
+      const hostMcpName = HOST_MCP_BY_SCOPE[scope];
+      if (value.hostMcpName !== undefined && value.hostMcpName !== hostMcpName)
+        throw forbidden("Host MCP does not match the session scope.");
+      const member: NonNullable<RpcCallContext["member"]> = {
+        scope, hostMcpName,
+        workspaceId: scope === "member" ? checkId(value.workspaceId) : "",
+        memberId: scope === "member" ? checkId(value.memberId) : "",
+        recordId: checkId(value.recordId),
+        ownerPluginId: value.ownerPluginId,
+      };
+      if (typeof member.ownerPluginId !== "string" || !member.ownerPluginId)
+        throw forbidden("Invalid member owner.");
+      if (typeof value.token !== "string" || !value.token) throw forbidden("Invalid member key.");
+      identity = { memberKey: value.token, member };
+    }
+    const peer = await this.openPeer(options, identity);
+    return new ThroneClient(peer, role, options, identity);
+  }
+  private static async openPeer(options: ConnectOptions, identity?: ClientIdentity) {
+    if (options.role === "member") {
+      const endpoint = hikooEnv.daemonEndpoint;
+      if (!endpoint) throw forbidden("A daemon endpoint is required.");
+      return this.authenticate(endpoint, {
+        protocol: protocolMajor, role: "member", recordId: identity!.member!.recordId, memberKey: identity!.memberKey,
+      });
+    }
+    const configuredHome = resolveHikooHome(options.home);
+    const paths = await servicePaths(configuredHome);
+    const role = options.role ?? "cli";
+    let launched = false;
+    let waitingForDiscovery = false;
+    let lastSystemCode: "ENOENT" | "ECONNREFUSED" | undefined;
+    const deadline = Date.now() + (options.waitForService ? 75_000 : 8_000);
+    while (Date.now() < deadline) {
+      try {
+        return await this.attach(paths, role, identity, options.standalone);
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException).code;
+        const detailCode = isVortexError(error) ? error.details?.code : undefined;
+        const unusableDiscovery = detailCode === "PROTOCOL_INCOMPATIBLE" || detailCode === "DAEMON_DISCOVERY_INVALID";
+        if (code === "ENOENT" || code === "ECONNREFUSED") lastSystemCode = code;
+        else if (!unusableDiscovery) throw error;
+        if (unusableDiscovery && waitingForDiscovery) {
+          await delay(80);
+          continue;
+        }
+        const free = await takeDaemonLock(paths);
+        if (unusableDiscovery && !free) throw error;
+        if (free) {
+          try {
+            if (unusableDiscovery) {
+              // Check only the local service's endpoint. A new daemon will replace the old
+              // discovery record atomically once it has acquired the lock and is listening.
+              if (await endpointAlive(paths.endpoint)) throw error;
+              waitingForDiscovery = true;
+            }
+          } finally {
+            await free.close();
+          }
+          if (options.autoSpawn === false && !options.waitForService)
+            throw unavailable("Hikoo 后台服务未运行。请重新打开 Hikoo 后重试。", { code: "DAEMON_STOPPED" });
+          if (!launched && options.autoSpawn !== false) {
+            const stderr = openDaemonStderrLog(paths.privateRoot);
+            try {
+              const child = spawn(
+                process.execPath,
+                [unpackedPath(fileURLToPath(new URL("./daemon-entry.mjs", import.meta.url))), "--hikoo-home", paths.home],
+                {
+                  detached: true,
+                  stdio: ["ignore", "ignore", stderr],
+                  windowsHide: true,
+                  env: { ...process.env, HIKOO_HOME: configuredHome, ELECTRON_RUN_AS_NODE: "1" },
+                },
+              );
+              await once(child, "spawn");
+              child.unref();
+              launched = true;
+            } catch {
+              throw unavailable(daemonStartMessage, { code: "DAEMON_START_FAILED", stage: "spawn" });
+            } finally {
+              if (stderr !== "ignore") closeSync(stderr);
+            }
+          }
+        }
+        await delay(80);
+      }
+    }
+    throw unavailable(daemonStartMessage, { code: "DAEMON_START_FAILED", stage: "wait", sysCode: lastSystemCode });
+  }
+  private static async attach(
+    paths: { discovery: string; endpoint?: string; hostToken?: string },
+    role: Exclude<ClientRole, "member">,
+    identity?: ClientIdentity,
+    standalone?: boolean,
+  ) {
+    const raw = await readFile(paths.discovery, "utf8");
+    let discovery: { protocol?: unknown; token?: unknown; endpoint?: unknown } | null;
+    try {
+      discovery = JSON.parse(raw);
+    } catch {
+      throw invalidDiscovery();
+    }
+    if (!discovery || typeof discovery.protocol !== "number") throw invalidDiscovery();
+    if (discovery.protocol !== protocolMajor) throw incompatibleDaemon();
+    if (
+      typeof discovery.token !== "string" ||
+      !/^[a-f\d]{64}$/.test(discovery.token) ||
+      typeof discovery.endpoint !== "string" ||
+      (paths.endpoint !== undefined && discovery.endpoint !== paths.endpoint)
+    )
+      throw forbidden("Invalid local daemon identity.");
+    const token = role === "shell" || role === "control" ? await readHostToken(paths.hostToken) : discovery.token;
+    return this.authenticate(discovery.endpoint, {
+      protocol: protocolMajor, token, role,
+      ...(role === "shell" ? { standalone } : {}),
+      ...(role === "cli" ? { clientId: identity!.clientId } : {}),
+    });
+  }
+  private static async authenticate(endpoint: string, params: Record<string, unknown>) {
+    const socket = connect(endpoint);
+    await new Promise<void>((ok, fail) => {
+      socket.once("connect", ok);
+      socket.once("error", fail);
+    });
+    const peer = new JsonRpcPeer(
+      new LineTransport({ input: socket, output: socket, onClose: () => socket.destroy() }),
+    );
+    try {
+      await peer.call("auth", params, 4000);
+      return peer;
+    } catch (error) {
+      socket.destroy();
+      throw error;
+    }
+  }
+  get isClosed(): boolean { return this.closed; }
+
+  private armRestartGrace() {
+    this.clearRestartGrace();
+    this.awaitingRestart = true;
+    this.restartTimer = setTimeout(() => {
+      const restartFailed = this.peer.isClosed && this.sawQuittingDuringRestart;
+      this.clearRestartGrace();
+      if (restartFailed) {
+        this.closed = true;
+        this.emit("daemon.quitting", {});
+      }
+    }, this.options.restartGraceMs ?? RESTART_GRACE_MS).unref();
+  }
+
+  private clearRestartGrace() {
+    this.awaitingRestart = false;
+    this.sawQuittingDuringRestart = false;
+    clearTimeout(this.restartTimer);
+    this.restartTimer = undefined;
+  }
+
+  private listen(peer: JsonRpcPeer) {
+    for (const [method, entry] of this.requestHandlers) entry.off = peer.onRequest(method, entry.handler);
+    if (this.role === "shell")
+      peer.onClose(() => {
+        if (this.closed) return;
+        this.emit("throne.disconnected", {});
+        this.keepReconnecting();
+      });
+    peer.onNotification("event", (p) => {
+      const { topic, owner } = p;
+      if (typeof topic !== "string" || (owner !== undefined && typeof owner !== "string")) return;
+      if (owner === undefined) {
+        if (topic === "daemon.restarting" && this.role === "shell" && this.options.standalone === true) this.armRestartGrace();
+        if (topic === "daemon.quitting") {
+          if (this.awaitingRestart) this.sawQuittingDuringRestart = true;
+          else this.closed = true;
+        }
+      }
+      this.emit(topic, p.payload, owner, typeof p.terminalWebContentsId === "number" ? p.terminalWebContentsId : undefined);
+    });
+  }
+  private emit(topic: string, payload: unknown, owner?: string, terminalWebContentsId?: number) {
+    for (const listener of this.listeners) {
+      try { listener(topic, payload, owner, terminalWebContentsId); } catch {}
+    }
+  }
+  /** Retries with backoff until the daemon is back, so a shell never stays silently offline. */
+  private keepReconnecting() {
+    this.reconnectLoop ??= (async () => {
+      for (let attempt = 0; !this.closed && this.peer.isClosed; attempt++) {
+        try {
+          await this.reconnect();
+          return;
+        } catch {
+          const wait = RECONNECT_BACKOFF_MS[Math.min(attempt, RECONNECT_BACKOFF_MS.length - 1)];
+          if (!this.closed) await delay(wait, undefined, { ref: false });
+        }
+      }
+    })().finally(() => {
+      this.reconnectLoop = undefined;
+    });
+  }
+  private reconnect() {
+    const options = this.awaitingRestart ? { ...this.options, autoSpawn: false, waitForService: false } : this.options;
+    return (this.reconnecting ??= ThroneClient.openPeer(options, this.identity)
+      .then((peer) => {
+        if (this.closed) {
+          peer.close();
+          throw unavailable("Client closed.");
+        }
+        this.listen(peer);
+        this.peer = peer;
+        this.clearRestartGrace();
+        this.emit("throne.reconnected", {});
+        return peer;
+      })
+      .finally(() => {
+        this.reconnecting = undefined;
+      }));
+  }
+  async request<T = unknown>(
+    method: string,
+    params: Record<string, unknown> = {},
+    timeoutMs?: number,
+  ): Promise<T> {
+    if (this.closed) throw unavailable("Client closed.");
+    if (this.peer.isClosed) await this.reconnect();
+    // Reconnect before a new request. Never retry a submitted call with an unknown outcome.
+    const defaultTimeout =
+      (method === "plugins.call" || method === "capabilities.call")
+        ? (isTurnRpc(params.method, params.params) ? 0 : gatewayWizardTimeoutMs(params.method, params.params) ?? 120_000)
+        : method === "plugins.install"
+          ? 180_000
+          : 120_000;
+    return this.peer.call<T>(method, params, timeoutMs ?? defaultTimeout);
+  }
+  listPlugins() {
+    return this.request<PluginStatus[]>("plugins.list");
+  }
+  listCapabilities() {
+    return this.request<CapabilityDeclaration[]>("capabilities.list");
+  }
+  getPluginManifest(id: string) {
+    return this.request<PluginManifest | undefined>("plugins.manifest", { id });
+  }
+  getPluginDescriptor(id: string) {
+    return this.request<{ manifest: PluginManifest; baseDir: string } | undefined>("plugins.describe", {
+      id,
+    });
+  }
+  getPluginBaseDir(id: string) {
+    return this.request<string | undefined>("plugins.directory", { id });
+  }
+  getPluginInventory() { return this.request<PluginInventory>("plugins.inventory"); }
+  verifyPluginRelease(params: PluginVerifyParams) { return this.request<PluginVerifyResult>("plugins.verify", params); }
+  installPlugin(params: { source: string; signature: ReleaseSignature; allowAdapter?: boolean }) { return this.request<InstalledRelease>("plugins.install", params); }
+  setPluginEnabled(params: { id: string; enabled: boolean }) { return this.request<{ id: string; enabled: boolean }>("plugins.setEnabled", params); }
+  uninstallPlugin(params: { id: string }) { return this.request<{ id: string; removed: boolean }>("plugins.uninstall", params); }
+  /** Installs an app-shipped plugin that is installed only on request, such as a channel. */
+  installBundledPlugin(params: { id: string }) { return this.request<InstalledRelease | undefined>("plugins.installBundled", params); }
+  rollbackPlugin(params: { id: string; version: string; target: string }) { return this.request<InstalledRelease>("plugins.rollback", params); }
+  trustPublisher(params: { id: string; publicKey?: string; publicKeyPath?: string }) { return this.request<boolean>("plugins.trust", params); }
+  untrustPublisher(params: { id: string }) { return this.request<boolean>("plugins.untrust", params); }
+  reviewMarketPublisher(pin: CommunityPin) { return this.request<MarketPublisherReview>("plugins.marketTrustReview", pin); }
+  confirmMarketPublisher(token: string, confirmed: boolean) { return this.request<boolean>("plugins.marketTrustCommit", { token, confirmed }); }
+  uninstallCommunityPlugin(id: string) { return this.request<boolean>("plugins.uninstallCommunity", { id }); }
+  call(id: string, method: string, params: Record<string, unknown>, context?: RpcCallContext) {
+    return this.request("plugins.call", {
+      id,
+      method,
+      params,
+      ...(this.role === "shell" ? { window: context } : {}),
+    });
+  }
+  callCapability(
+    capability: string,
+    method: string,
+    params: Record<string, unknown>,
+    id?: string,
+    context?: RpcCallContext,
+  ) {
+    return this.request("capabilities.call", {
+      capability,
+      method,
+      params,
+      id,
+      ...(this.role === "shell" ? { window: context } : {}),
+    });
+  }
+  onEvent(listener: ClientEvent) {
+    this.listeners.add(listener);
+    return () => {
+      this.listeners.delete(listener);
+    };
+  }
+  onRequest(method: string, handler: RpcHandler): () => void {
+    const entry = { handler, off: this.peer.onRequest(method, handler) };
+    this.requestHandlers.set(method, entry);
+    return () => {
+      if (this.requestHandlers.get(method) !== entry) return;
+      this.requestHandlers.delete(method);
+      entry.off();
+    };
+  }
+  close() {
+    this.closed = true;
+    this.clearRestartGrace();
+    this.listeners.clear();
+    for (const { off } of this.requestHandlers.values()) off();
+    this.requestHandlers.clear();
+    this.peer.close();
+  }
+}

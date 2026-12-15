@@ -1,0 +1,100 @@
+/* 2.0 drag-to-resize rail for ListDetailLayout (imported by list-detail.css).
+   A 12px invisible grip sits on the rail line; it lights up on hover/drag. */
+
+.sld-resizer {
+  position: absolute;
+  z-index: 1;
+  top: 0;
+  bottom: 0;
+  left: 50%;
+  width: 12px;
+  transform: translateX(-50%);
+  cursor: col-resize;
+  touch-action: none;
+}
+
+.sld-resizer::after {
+  content: "";
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 50%;
+  width: 2px;
+  border-radius: 1px;
+  background: var(--sp-line-gold);
+  opacity: 0;
+  transform: translateX(-50%);
+  transition: opacity var(--sp-duration) ease;
+}
+
+.sld-resizer:hover::after,
+.sld-resizer[data-dragging]::after,
+.sld-resizer:focus-visible::after {
+  opacity: 1;
+}
+
+.sld-resizer:focus-visible {
+  outline: none;
+}
+
+/* The knob stays clickable above the grip. */
+.sld-rail .sld-rail-knob { z-index: 2; }
+
+/* While dragging: no column animation, no accidental text selection. */
+.sld-root[data-sld-dragging] {
+  cursor: col-resize;
+  transition: none;
+}
+
+.sld-root[data-sld-dragging] .sld-list-panel,
+.sld-root[data-sld-dragging] .sld-detail-panel {
+  pointer-events: none;
+}
+
+/* Near an edge: preview the snap. The pane about to fold away fades, the
+   grip turns vermilion and a small slip says what releasing will do. */
+.sld-root[data-sld-snap="detail"] .sld-list-panel,
+.sld-root[data-sld-snap="list"] .sld-detail-panel {
+  opacity: .35;
+  transition: opacity 120ms ease;
+}
+
+.sld-root[data-sld-snap] .sld-resizer::after {
+  width: 3px;
+  background: var(--sp-seal);
+  opacity: 1;
+}
+
+.sld-root[data-sld-snap] .sld-resizer::before {
+  position: absolute;
+  z-index: 3;
+  top: 50%;
+  padding: 4px 10px;
+  border: 1px solid var(--sp-line-strong);
+  border-radius: 999px;
+  color: var(--sp-seal);
+  background: var(--sp-paper-raised);
+  box-shadow: var(--sp-shadow-pop);
+  font-size: var(--sp-text-meta);
+  font-weight: 600;
+  white-space: nowrap;
+  pointer-events: none;
+  transform: translateY(-50%);
+}
+
+.sld-root[data-sld-snap="detail"] .sld-resizer::before {
+  content: attr(data-snap-detail);
+  left: calc(100% + 8px);
+}
+
+.sld-root[data-sld-snap="list"] .sld-resizer::before {
+  content: attr(data-snap-list);
+  right: calc(100% + 8px);
+}
+
+.sld-root[data-sld-snap] .sld-rail .sld-rail-knob,
+.sld-root[data-sld-dragging] .sld-rail .sld-rail-knob { opacity: 0; pointer-events: none; }
+
+@media (pointer: coarse) {
+  .sld-resizer { width: 24px; }
+}

@@ -1,0 +1,563 @@
+import { detailErrorRef, errorRef, type VortexErrorCode } from "@hikoo-core/ai-law-contracts";
+import { i18n } from "../i18n.js";
+
+export interface VortexErrorIssue {
+  readonly path?: string;
+  readonly message?: string;
+}
+
+export interface VortexErrorLike {
+  readonly code?: string;
+  readonly name?: string;
+  readonly message?: string;
+  readonly details?: {
+    readonly code?: string;
+    readonly sysCode?: string;
+    readonly userFacing?: boolean;
+    readonly localized?: boolean;
+    readonly issues?: readonly VortexErrorIssue[];
+    readonly [key: string]: unknown;
+  };
+}
+
+export type VortexErrorOverrides = Readonly<
+  Record<string, string | ((error: VortexErrorLike) => string)>
+>;
+
+const ZH_MESSAGES: Record<VortexErrorCode, string> = {
+  INVALID_ARGUMENT: "参数无效，请检查输入项",
+  NOT_FOUND: "未找到对应记录",
+  ALREADY_EXISTS: "同名项目已存在，请更换 ID 或名称",
+  CONFLICT: "数据已变化或发生冲突，请刷新后重试",
+  FAILED_PRECONDITION: "缺少必要前置条件，无法执行此操作",
+  UNAUTHORIZED: "尚未通过身份认证",
+  FORBIDDEN: "当前上下文无权执行此操作",
+  UNAVAILABLE: "服务暂不可用，请稍后重试",
+  NOT_SUPPORTED: "当前环境不支持此操作",
+  TIMEOUT: "操作超时，请稍后重试",
+  BUSY: "服务正忙，请稍后重试",
+  INTERNAL: "这次操作没能完成，暂时无法确定原因。请稍后重试一次；如果反复失败，请重启 Hikoo 后再试，或前往「反馈」页提交问题。",
+};
+
+const EN_MESSAGES: Record<VortexErrorCode, string> = {
+  INVALID_ARGUMENT: "Invalid argument — please check the input fields",
+  NOT_FOUND: "Requested item was not found",
+  ALREADY_EXISTS: "An item with this identifier already exists",
+  CONFLICT: "Data changed or conflicted — refresh and try again",
+  FAILED_PRECONDITION: "A required precondition is not met",
+  UNAUTHORIZED: "Authentication is required",
+  FORBIDDEN: "Permission denied in the current context",
+  UNAVAILABLE: "Service is temporarily unavailable",
+  NOT_SUPPORTED: "This operation is not supported",
+  TIMEOUT: "Operation timed out",
+  BUSY: "Service is busy — please try again shortly",
+  INTERNAL: "This action could not be completed due to an unknown error. Please try again shortly, or restart Hikoo if the issue persists.",
+};
+
+type DetailMessageEntry = string | ((error: VortexErrorLike) => string);
+
+const WORKSPACE_MISMATCH_RE = /registration does not match/i;
+const WORKSPACE_GROUP_EXISTS_RE = /workspace already (?:has|contains) a project group/i;
+const NATIVE_JS_ERROR_NAMES = new Set(["TypeError", "SyntaxError", "ReferenceError", "RangeError"]);
+const LOCAL_PATH_RE = /(?:\/Users\/|\/home\/|[A-Za-z]:\\Users\\|\/Volumes\/|\/private\/|\/tmp\/|\/var\/)[^\s"'`<>|]*/;
+const TECH_NOISE_RE =
+  /\b(?:ECONNREFUSED|ENOTFOUND|ETIMEDOUT|EACCES|EPERM|ENOENT|ENOSPC|ECONNRESET|EPIPE|__vortexShell|restart_member|UPSTREAM_HTTP_ERROR)\b|(?:^|\s)(?:SyntaxError|TypeError|ReferenceError|RangeError|VortexError):|rootPath does not exist|Cannot read propert(?:y|ies) of|Cannot set propert(?:y|ies) of|\bis not a function\b|\bis not defined\b|\bis not iterable\b|\n\s*at\s+/i;
+const GENERIC_EN_NOISE_RE =
+  /^(?:internal error\.?|fetch failed|unknown error\.?|failed|error|forbidden|unauthorized|not found|unavailable|timeout|busy)$/i;
+const COMPLETE_ZH_SENTENCE_RE = /[。！？]$/;
+const NAMED_CREDENTIAL_RE =
+  /(\\"|["']?)\b(access_token|refresh_token|id_token|api_key|apikey|client_secret|app_secret|bot_token|auth_token|token|secret|password|passwd|pwd)\1(\s*[=:]\s*)(?:\\"(?:\\\\.|[^"\\])*\\"|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s,&;)}\]]+)/gi;
+
+function readDetailLabel(err: VortexErrorLike, ...keys: string[]): string {
+  const details = err.details;
+  if (!details) return "";
+  for (const key of keys) {
+    const val = details[key];
+    if (typeof val === "string" && val.trim()) return val.trim();
+  }
+  return "";
+}
+
+const ZH_DETAIL_MESSAGES: Readonly<Record<string, DetailMessageEntry>> = {
+  ENTRY_NOT_EXECUTABLE:
+    "所选路径无法作为 AI 引擎启动。请选择有效的引擎程序文件（或 macOS 下的 .app 应用），不要选择普通文件夹或无执行权限的文件。",
+  WORKSPACE_NOT_FOUND: (err) =>
+    WORKSPACE_MISMATCH_RE.test(err.message ?? "")
+      ? "所选工作区目录与登记记录不一致（缺少或损坏 .hikoo/workspace.json），请前往「友AI之馆」重新登记或修复该工作区后再试。"
+      : "未找到对应工作区，可能已被移除，请刷新后重选。",
+  LOGIN_REQUIRED: (err) => {
+    const engine = readDetailLabel(err, "engineName", "targetName", "harnessName");
+    const isShare =
+      err.details?.shareLogin === true ||
+      err.details?.operation === "share" ||
+      /sharing credentials/i.test(err.message ?? "");
+    if (isShare) {
+      const target = engine || "所选 AI 引擎";
+      return `无法共享 ${target} 的登录状态，因为它在本机还没登录。请先在 ${target} 中完成登录，再回到「命途」重试。`;
+    }
+    if (engine) {
+      return `${engine} 尚未完成登录认证，请先在 ${engine} 中完成登录，或前往「命途」检查登录后再试。`;
+    }
+    return "当前身份尚未完成登录认证，请先前往「命途」完成登录后再试。";
+  },
+  HARNESS_UNAVAILABLE: "所选 AI 引擎当前不可用，请前往「命途」检查可执行路径与状态后再试。",
+  HARNESS_PATH_MISMATCH: (err) => {
+    const actual = typeof err.details?.actualResolvedEntry === "string" && err.details.actualResolvedEntry.trim() ? err.details.actualResolvedEntry : "";
+    const expected = typeof err.details?.expectedResolvedEntry === "string" && err.details.expectedResolvedEntry.trim() ? err.details.expectedResolvedEntry : "";
+    return actual && expected
+      ? `程序实际解析位置（${actual}）与扫描时看到的（${expected}）不一致，为安全起见未保存也未信任。请点「重新扫描」核对后再试。`
+      : "程序实际解析位置与预期不一致，为安全起见未保存也未信任。请重新扫描核对后再试。";
+  },
+  GATEWAY_PROVIDER_UNAVAILABLE: "所选模型网关服务暂不可用，请前往「万径通」检查网关配置与网络状态。",
+  LOCATION_REMOVED: "目标目录或工作区位置已不存在，请核对目录路径或重新登记。",
+  ACCOUNT_NOT_FOUND: "身份没能保存，选中的官方账号已失效或被删除。请刷新账号列表，重新选择一个可用账号后再保存。",
+  ACCOUNT_TARGET_MISMATCH: "身份没能保存，当前选中的账号不属于所选 AI 引擎。请重新选择该引擎下的账号后再保存。",
+  ID_EXISTS: (err) => {
+    const id = readDetailLabel(err, "id");
+    return id
+      ? `身份没能保存，ID「${id}」已被使用。请换一个 ID 再保存。`
+      : "身份没能保存，该 ID 已被使用。请换一个 ID 再保存。";
+  },
+  ACCOUNT_IN_USE: "该账号正被其他身份或会话使用，请先解除关联或停止相关会话后再操作。",
+  SESSION_RECORD_MISSING: "原会话记录已缺失或未建立，请重新启动会话或换代开启新会话。",
+  MACOS_PERMISSION_DENIED:
+    "消息没发出，Hikoo 缺少 macOS 桌面控制权限。请打开「系统设置 → 隐私与安全性」，在「辅助功能」和「自动化」中勾选允许 Hikoo，完成后再重发。",
+  CLI_UNSUPPORTED: (err) => {
+    const engine = readDetailLabel(err, "engineName", "targetName", "harnessName") || "所选 AI 引擎";
+    return `${engine} 启动失败，当前选中的程序版本与 Hikoo 不兼容。请升级 ${engine}，或在「命途」重新选择可用程序路径。`;
+  },
+  DELIVERY_UNVERIFIED: (err) => {
+    const target = readDetailLabel(err, "memberName", "engineName", "targetName") || "对应 AI 引擎";
+    return `消息可能已发给 ${target}，但 Hikoo 没收到确认。请先打开对应会话看一眼，确认没收到再重发。`;
+  },
+  STREAM_INTERRUPTED: (err) => {
+    const engine = readDetailLabel(err, "engineName", "targetName", "harnessName") || "所选 AI 引擎";
+    return `${engine} 的回复意外中断了。请先打开对应会话看看内容是否已生成，再决定是否重试。`;
+  },
+  MODEL_REQUIRED: (err) => {
+    const engine = readDetailLabel(err, "engineName", "targetName", "harnessName");
+    return engine
+      ? `消息没发出，因为 ${engine} 客户端里还没有选择可用模型。请先打开 ${engine} 选好模型，再回来重发。`
+      : "消息没发出，还没有选择可用模型。请先选择可用模型后再试。";
+  },
+  PROCESS_EXITED: (err) => {
+    const engine = readDetailLabel(err, "engineName", "targetName", "harnessName") || "AI 引擎";
+    return `${engine} 客户端意外退出了。请重新打开 ${engine} 并检查其状态后再试。`;
+  },
+  REPLY_UNVERIFIED: (err) => {
+    const engine = readDetailLabel(err, "engineName", "targetName", "harnessName") || "对应 AI 引擎";
+    return `暂时无法确认 ${engine} 是否已经回复。请打开 ${engine} 客户端查看对应会话，确认情况后再决定是否重发。`;
+  },
+  PLUGIN_DIGEST_MISMATCH:
+    "插件未安装，安装包文件可能损坏或与发布签名不匹配。请重新下载后再试；如仍失败，请联系插件作者。",
+  PLUGIN_SIGNATURE_INVALID:
+    "插件未安装，安装包文件可能损坏或与发布签名不匹配。请重新下载后再试；如仍失败，请联系插件作者。",
+  PLUGIN_PUBLISHER_UNTRUSTED:
+    "插件未安装，尚未信任该发布者的公钥。请先在「发布者公钥管理」中导入并信任公钥后再试。",
+  PLUGIN_DOWNGRADE_BLOCKED:
+    "安装接口不允许直接覆盖为更旧版本。请关闭抽屉并在插件主列表中展开历史版本执行「回滚」。",
+  VAULT_MASTER_KEY_INVALID:
+    "无法读取本机保存的密钥，密钥文件已损坏。请不要删除现有数据目录，建议从备份恢复或联系支持。",
+  SECRET_REQUIRED: "无法完成连接，因为还没有填写所需密钥。请到对应服务设置中补全密钥后再试。",
+  API_KEY_MISSING: "无法完成连接，因为还没有填写所需密钥。请到对应服务设置中补全密钥后再试。",
+  GATEWAY_KEY_MISSING: "该模型网关尚未配置 API 密钥，请前往桌面壳「设置 → 凭据与授权」或网关设置录入密钥后再试。",
+  GATEWAY_KEY_DESTINATION_CHANGED:
+    "该网关的端点地址、协议或密钥引用已变更，旧密钥已停用。请前往桌面壳「设置 → 凭据与授权」核对地址并重新录入密钥。",
+  BINARY_CONFLICT: (err) => {
+    const name = readDetailLabel(err, "name", "file", "path");
+    return name
+      ? `Skill 没能更新，因为新版和本机目录里都有名为「${name}」的文件且格式不同。请先将本机的这个文件改名或移出 Skill 目录，再重新更新。`
+      : "Skill 没能更新，因为新版和本机目录里有同名文件且格式不同。请先将本机冲突文件改名或移出 Skill 目录，再重新更新。";
+  },
+  PROTOCOL_INCOMPATIBLE:
+    "检测到旧版 Hikoo 后台服务仍在运行，与当前版本不兼容。请先在系统托盘选择「退出 Hikoo 与后台服务」，再重新打开 Hikoo。",
+  DAEMON_DISCOVERY_INVALID:
+    "Hikoo 后台服务的本地运行文件已损坏（可能是上次异常退出导致）。请重新打开 Hikoo 尝试自动恢复；如仍失败，请彻底退出后重试。",
+  DAEMON_START_FAILED:
+    "Hikoo 后台服务未能启动。请彻底退出后重新打开 Hikoo；如果仍打不开，请查看日志目录中的启动日志。",
+  DAEMON_STOPPED: "Hikoo 后台服务未运行。请重新打开 Hikoo 后重试。",
+  TERMINAL_CWD_NOT_FOUND: "终端没能打开，因为当前工作目录已不存在。请重新选择有效目录后再开终端。",
+  TERMINAL_START_FAILED: "终端启动失败，未能拉起系统命令行。请重试，或在「设置」中检查默认终端配置。",
+  TERMINAL_PLATFORM_UNSUPPORTED: "当前系统（Windows）暂不支持内置终端，请改用外部终端（Windows Terminal / PowerShell）打开。",
+  SHELL_BRIDGE_UNAVAILABLE: "页面暂时无法连接 Hikoo 后台服务。请重新打开页面或重启 Hikoo。",
+};
+
+const EN_DETAIL_MESSAGES: Readonly<Record<string, DetailMessageEntry>> = {
+  ENTRY_NOT_EXECUTABLE:
+    "Selected path cannot be launched as an AI engine. Choose a valid executable program (or a supported macOS .app bundle), not a regular folder or non-executable file.",
+  WORKSPACE_NOT_FOUND: (err) =>
+    WORKSPACE_MISMATCH_RE.test(err.message ?? "")
+      ? "The selected workspace directory does not match its registration (missing or invalid .hikoo/workspace.json). Re-register or repair it in Library of AI and try again."
+      : "Workspace not found — it may have been removed. Refresh and choose another workspace.",
+  LOGIN_REQUIRED: (err) => {
+    const engine = readDetailLabel(err, "engineName", "targetName", "harnessName");
+    const isShare =
+      err.details?.shareLogin === true ||
+      err.details?.operation === "share" ||
+      /sharing credentials/i.test(err.message ?? "");
+    if (isShare) {
+      const target = engine || "the selected AI engine";
+      return `Cannot share login state for ${target} because it is not signed in locally. Sign in to ${target} first, then retry in Path of AI.`;
+    }
+    if (engine) {
+      return `${engine} requires sign-in before continuing. Sign in to ${engine} or in Path of AI and try again.`;
+    }
+    return "Authentication is required for this identity. Sign in from Path of AI and try again.";
+  },
+  HARNESS_UNAVAILABLE: "The selected AI engine is currently unavailable. Check its executable path and status in Path of AI.",
+  HARNESS_PATH_MISMATCH: (err) => {
+    const actual = typeof err.details?.actualResolvedEntry === "string" && err.details.actualResolvedEntry.trim() ? err.details.actualResolvedEntry : "";
+    const expected = typeof err.details?.expectedResolvedEntry === "string" && err.details.expectedResolvedEntry.trim() ? err.details.expectedResolvedEntry : "";
+    return actual && expected
+      ? `Resolved executable path (${actual}) does not match the scanned path (${expected}), so it was neither saved nor trusted. Click Rescan and try again.`
+      : "Resolved executable path does not match the expected path, so it was neither saved nor trusted. Rescan and try again.";
+  },
+  GATEWAY_PROVIDER_UNAVAILABLE: "The selected model gateway is currently unavailable. Check gateway settings and connectivity.",
+  LOCATION_REMOVED: "The target directory or workspace location no longer exists. Verify the path or re-register it.",
+  ACCOUNT_NOT_FOUND: "Could not save identity because the selected official account is no longer available. Refresh accounts and select another one.",
+  ACCOUNT_TARGET_MISMATCH: "Could not save identity because the selected account does not belong to the chosen AI engine. Pick an account for that engine and try again.",
+  ID_EXISTS: (err) => {
+    const id = readDetailLabel(err, "id");
+    return id
+      ? `Could not save identity because ID "${id}" is already in use. Choose another ID and try again.`
+      : "Could not save identity because this ID is already in use. Choose another ID and try again.";
+  },
+  ACCOUNT_IN_USE: "This account is still referenced by another identity or active session. Unbind or stop it first.",
+  SESSION_RECORD_MISSING: "The previous session record is missing. Restart or rotate to a new session.",
+  MACOS_PERMISSION_DENIED:
+    "Message was not sent because Hikoo lacks macOS desktop control permissions. Open System Settings → Privacy & Security, enable Hikoo under Accessibility and Automation, then try again.",
+  CLI_UNSUPPORTED: (err) => {
+    const engine = readDetailLabel(err, "engineName", "targetName", "harnessName") || "The selected AI engine";
+    return `${engine} failed to start because the selected binary version is incompatible with Hikoo. Upgrade ${engine} or choose another executable path in Path of AI.`;
+  },
+  DELIVERY_UNVERIFIED: (err) => {
+    const target = readDetailLabel(err, "memberName", "engineName", "targetName") || "the AI engine";
+    return `Your message may have reached ${target}, but Hikoo did not receive confirmation. Check the conversation first before resending.`;
+  },
+  STREAM_INTERRUPTED: (err) => {
+    const engine = readDetailLabel(err, "engineName", "targetName", "harnessName") || "The AI engine";
+    return `${engine}'s reply was interrupted unexpectedly. Check the conversation to see whether the response was generated before retrying.`;
+  },
+  MODEL_REQUIRED: (err) => {
+    const engine = readDetailLabel(err, "engineName", "targetName", "harnessName");
+    return engine
+      ? `Message was not sent because no model is selected in ${engine}. Open ${engine}, choose a model, and resend.`
+      : "Message was not sent because no model is selected. Choose a model and try again.";
+  },
+  PROCESS_EXITED: (err) => {
+    const engine = readDetailLabel(err, "engineName", "targetName", "harnessName") || "The AI engine";
+    return `${engine} exited unexpectedly. Reopen ${engine}, check its status, and try again.`;
+  },
+  REPLY_UNVERIFIED: (err) => {
+    const engine = readDetailLabel(err, "engineName", "targetName", "harnessName") || "the AI engine";
+    return `Could not confirm whether ${engine} replied. Open ${engine} to check the conversation before resending.`;
+  },
+  PLUGIN_DIGEST_MISMATCH:
+    "Plugin was not installed because the archive may be corrupted or does not match its release signature. Download it again or contact the publisher.",
+  PLUGIN_SIGNATURE_INVALID:
+    "Plugin was not installed because the archive may be corrupted or does not match its release signature. Download it again or contact the publisher.",
+  PLUGIN_PUBLISHER_UNTRUSTED:
+    "Plugin was not installed because its publisher key is not trusted yet. Trust the publisher key first and try again.",
+  PLUGIN_DOWNGRADE_BLOCKED:
+    "Install does not allow downgrading directly. Close this drawer and use Rollback from the plugin list instead.",
+  VAULT_MASTER_KEY_INVALID:
+    "Cannot read locally stored secrets because the vault key file is corrupted. Do not delete your data directory; restore from backup or contact support.",
+  SECRET_REQUIRED: "Cannot connect because a required secret or API key is missing. Add it in settings and try again.",
+  API_KEY_MISSING: "Cannot connect because a required secret or API key is missing. Add it in settings and try again.",
+  GATEWAY_KEY_MISSING: "API key is not configured for this gateway. Add it in Desktop Settings → Credentials & Approvals and try again.",
+  GATEWAY_KEY_DESTINATION_CHANGED:
+    "This gateway's endpoint, protocol, or secret reference changed, so the previous key is blocked. Re-enter the API key in Desktop Settings → Credentials & Approvals.",
+  BINARY_CONFLICT: (err) => {
+    const name = readDetailLabel(err, "name", "file", "path");
+    return name
+      ? `Could not update Skill because both the new release and your local folder contain "${name}" in incompatible formats. Rename or move the local file out of the Skill folder and retry.`
+      : "Could not update Skill because a local file conflicts with the new release in an incompatible format. Move or rename the conflicting file and retry.";
+  },
+  PROTOCOL_INCOMPATIBLE:
+    "An older Hikoo background service is still running and is incompatible with this version. Choose \"Quit Hikoo & Background Service\" from the system tray, then reopen Hikoo.",
+  DAEMON_DISCOVERY_INVALID:
+    "Hikoo's local background service state file is corrupted (likely from an unexpected exit). Reopen Hikoo to recover automatically, or quit completely and try again.",
+  DAEMON_START_FAILED:
+    "Hikoo's background service could not start. Quit Hikoo completely and reopen it; if the issue persists, check the startup log in the log folder.",
+  DAEMON_STOPPED: "Hikoo's background service is not running. Reopen Hikoo and try again.",
+  TERMINAL_CWD_NOT_FOUND: "Could not open terminal because the working directory no longer exists. Choose a valid folder and try again.",
+  TERMINAL_START_FAILED: "Could not start the terminal shell. Try again or check your default terminal settings.",
+  TERMINAL_PLATFORM_UNSUPPORTED: "Built-in terminals are not supported on Windows yet. Open in an external terminal (Windows Terminal / PowerShell) instead.",
+  SHELL_BRIDGE_UNAVAILABLE: "This page cannot connect to Hikoo's background service right now. Reopen the page or restart Hikoo.",
+};
+
+const ZH_SYS_CODE_MESSAGES: Readonly<Record<string, string>> = {
+  ECONNREFUSED: "连接失败，本机对应的服务没有响应。请先确认相关应用已打开，再重试。",
+  ENOTFOUND: "无法连接目标服务，找不到对应的网络地址。请检查网络连接、代理或接口地址后重试。",
+  ETIMEDOUT: "连接超时，目标服务长时间没有响应。请检查网络或服务状态后重试。",
+  EACCES: "操作被系统拒绝，Hikoo 没有所需文件或目录的访问权限。请检查权限后重试。",
+  EPERM: "操作被系统拒绝，Hikoo 没有所需文件或目录的访问权限。请检查权限后重试。",
+  ENOENT: "找不到所需的文件或目录。请确认路径仍然存在后再重试。",
+  ENOSPC: "当前磁盘空间不足，操作未能完成。清理出一些空间后再重试。",
+};
+
+const EN_SYS_CODE_MESSAGES: Readonly<Record<string, string>> = {
+  ECONNREFUSED: "Connection failed — the local service did not respond. Make sure the app or service is running, then try again.",
+  ENOTFOUND: "Could not reach the service — host address not found. Check your network, proxy, or endpoint settings and try again.",
+  ETIMEDOUT: "Connection timed out — the service did not respond in time. Check your network or service status and try again.",
+  EACCES: "Permission denied — Hikoo does not have access to the required file or directory. Check permissions and try again.",
+  EPERM: "Permission denied — Hikoo does not have access to the required file or directory. Check permissions and try again.",
+  ENOENT: "The required file or directory could not be found. Verify the path still exists and try again.",
+  ENOSPC: "Not enough disk space to complete this operation. Free up some space and try again.",
+};
+
+function readSystemCode(error: unknown, err: VortexErrorLike): string | undefined {
+  if (typeof err.details?.sysCode === "string" && Object.hasOwn(ZH_SYS_CODE_MESSAGES, err.details.sysCode)) {
+    return err.details.sysCode;
+  }
+  let cur: unknown = error;
+  for (let depth = 0; depth <= 2 && cur && typeof cur === "object"; depth += 1) {
+    const rec = cur as { code?: unknown; cause?: unknown };
+    if (typeof rec.code === "string" && Object.hasOwn(ZH_SYS_CODE_MESSAGES, rec.code)) {
+      return rec.code;
+    }
+    cur = rec.cause;
+  }
+  return undefined;
+}
+
+function isWhitelistedUserMessage(err: VortexErrorLike): boolean {
+  return err.details?.userFacing === true || err.details?.localized === true;
+}
+
+function hasTechnicalNoise(msg: string): boolean {
+  return TECH_NOISE_RE.test(msg) || LOCAL_PATH_RE.test(msg);
+}
+
+function isReadableEnBusinessMessage(msg: string): boolean {
+  return Boolean(msg) && !GENERIC_EN_NOISE_RE.test(msg) && !hasTechnicalNoise(msg);
+}
+
+function isNativeJsRuntimeError(error: unknown, err: VortexErrorLike | null): boolean {
+  if (
+    error instanceof TypeError ||
+    error instanceof SyntaxError ||
+    error instanceof ReferenceError ||
+    error instanceof RangeError
+  ) {
+    return true;
+  }
+  return Boolean(err?.name && NATIVE_JS_ERROR_NAMES.has(err.name));
+}
+
+function workspaceMismatchText(zh: boolean): string {
+  return zh
+    ? "所选工作区目录与登记记录不一致（缺少或损坏 .hikoo/workspace.json），请前往「友AI之馆」重新登记或修复该工作区后再试。"
+    : "The selected workspace directory does not match its registration (missing or invalid .hikoo/workspace.json). Re-register or repair it in Library of AI and try again.";
+}
+
+function workspaceGroupExistsText(zh: boolean): string {
+  return zh
+    ? "所选工作区已绑定其他项目组，请更换工作区或新建工作区。"
+    : "The selected workspace already belongs to another project group. Choose another workspace or create a new one.";
+}
+
+function mapRawTechnicalFallback(raw: string, zh: boolean): string | undefined {
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  if (WORKSPACE_MISMATCH_RE.test(trimmed)) {
+    return workspaceMismatchText(zh);
+  }
+  if (WORKSPACE_GROUP_EXISTS_RE.test(trimmed)) {
+    return workspaceGroupExistsText(zh);
+  }
+  if (/skill link escapes its root|file is outside its resource root/i.test(trimmed)) {
+    return zh
+      ? "技能或资源目录包含指向外部路径的符号链接，已被安全策略拦截。"
+      : "A skill or resource folder contains a symlink pointing outside its root and was blocked for safety.";
+  }
+  if (/unsupported or cyclic skill entry/i.test(trimmed)) {
+    return zh
+      ? "技能目录存在循环软链接或不支持的文件类型，无法读取。"
+      : "A skill folder contains a cyclic symlink or unsupported entry and could not be read.";
+  }
+  if (/invalid vault master key/i.test(trimmed)) {
+    return (zh ? ZH_DETAIL_MESSAGES : EN_DETAIL_MESSAGES).VAULT_MASTER_KEY_INVALID as string;
+  }
+  if (/plugin archive digest mismatch|invalid release signature/i.test(trimmed)) {
+    return (zh ? ZH_DETAIL_MESSAGES : EN_DETAIL_MESSAGES).PLUGIN_DIGEST_MISMATCH as string;
+  }
+  if (/__vortexShell/i.test(trimmed)) {
+    return (zh ? ZH_DETAIL_MESSAGES : EN_DETAIL_MESSAGES).SHELL_BRIDGE_UNAVAILABLE as string;
+  }
+  if (/^fetch failed$/i.test(trimmed)) {
+    return zh
+      ? "网络请求失败，无法连接到服务。请检查网络或确认相关服务已启动后重试。"
+      : "Network request failed. Check your connection or make sure the service is running, then try again.";
+  }
+  if (/unexpected end of json input|unexpected token .+ in json|is not valid json/i.test(trimmed)) {
+    return zh
+      ? "返回的数据格式异常，暂时无法解析。请重试一次；如反复失败，请重启 Hikoo。"
+      : "Received malformed data that could not be parsed. Please try again or restart Hikoo.";
+  }
+  const sysTable = zh ? ZH_SYS_CODE_MESSAGES : EN_SYS_CODE_MESSAGES;
+  const sysMatch = trimmed.match(/\b(ECONNREFUSED|ENOTFOUND|ETIMEDOUT|EACCES|EPERM|ENOENT|ENOSPC)\b/);
+  if (sysMatch && Object.hasOwn(sysTable, sysMatch[1])) {
+    return sysTable[sysMatch[1]];
+  }
+  if (hasTechnicalNoise(trimmed) || GENERIC_EN_NOISE_RE.test(trimmed)) {
+    return (zh ? ZH_MESSAGES : EN_MESSAGES).INTERNAL;
+  }
+  return undefined;
+}
+
+function sanitizeDiagnosticText(text: string): string {
+  return text
+    .split(/\r?\n/)[0]
+    .replace(/\bBearer\s+[A-Za-z0-9._~+/=-]+/gi, "Bearer [REDACTED]")
+    .replace(NAMED_CREDENTIAL_RE, (_m, q: string, key: string, sep: string) =>
+      q ? `${q}${key}${q}${sep}${q}***${q}` : `${key}${sep}***`,
+    )
+    .replace(/\b(?:sk|pk|ghp|gho|glpat|xoxb|xoxp)-[A-Za-z0-9_-]{8,}\b/g, "[REDACTED]")
+    .replace(/\b\d{6,}:[A-Za-z0-9_-]{20,}\b/g, "[REDACTED]")
+    .replace(/(?:\/Users\/|\/home\/|[A-Za-z]:\\Users\\)[^\s"'`<>|]+/g, "[LOCAL_PATH]")
+    .trim();
+}
+
+/**
+ * Extracts a sanitized one-line diagnostic detail string (for secondary "Details / Copy error"
+ * surfaces) without leaking tokens, API keys, stack traces, or private home paths.
+ */
+export function formatVortexErrorDetail(error: unknown): string {
+  if (error == null) return "";
+  const err = asErrorLike(error);
+  if (!err) return sanitizeDiagnosticText(String(error));
+  const parts: string[] = [];
+  const ref = errorRef(err);
+  if (ref) parts.push(ref);
+  if (typeof err.code === "string" && err.code) parts.push(err.code);
+  if (typeof err.details?.code === "string" && err.details.code && err.details.code !== err.code) {
+    parts.push(err.details.code);
+  }
+  const sysCode = readSystemCode(error, err);
+  if (sysCode && !parts.includes(sysCode)) parts.push(sysCode);
+  const rawMsg =
+    (typeof err.message === "string" && err.message.trim()) ||
+    (error instanceof Error && error.message.trim()) ||
+    "";
+  const cleanMsg = rawMsg ? sanitizeDiagnosticText(rawMsg) : "";
+  if (cleanMsg) parts.push(cleanMsg);
+  return parts.join(" · ");
+}
+
+function asErrorLike(error: unknown): VortexErrorLike | null {
+  if (!error || typeof error !== "object") return null;
+  const record = error as VortexErrorLike & { cause?: unknown };
+  if (typeof record.code === "string" || record.details !== undefined) return record;
+  if (record.cause && typeof record.cause === "object") {
+    const cause = record.cause as VortexErrorLike;
+    if (typeof cause.code === "string" || cause.details !== undefined) return cause;
+  }
+  return record;
+}
+
+function formatIssues(issues: readonly VortexErrorIssue[] | undefined, zh: boolean): string {
+  if (!Array.isArray(issues) || issues.length === 0) return "";
+  const parts = issues
+    .map((issue) => {
+      const path = typeof issue?.path === "string" && issue.path.trim() ? issue.path.trim() : "";
+      const msg = typeof issue?.message === "string" && issue.message.trim() ? issue.message.trim() : "";
+      if (path && msg) return `${path}: ${msg}`;
+      return msg || path;
+    })
+    .filter(Boolean);
+  return parts.join(zh ? "；" : "; ");
+}
+
+function resolveOverride(
+  overrides: VortexErrorOverrides | undefined,
+  key: string | undefined,
+  err: VortexErrorLike,
+): string | undefined {
+  if (!overrides || !key || !Object.hasOwn(overrides, key)) return undefined;
+  const entry = overrides[key];
+  return typeof entry === "function" ? entry(err) : entry;
+}
+
+/**
+ * User-facing text for an error. Built-in copy for a registered detail code ends with the error's
+ * public reference, which users quote when reporting a problem. Caller overrides and raw text passed
+ * through unchanged are returned as they are.
+ */
+export function formatVortexError(error: unknown, overrides?: VortexErrorOverrides): string {
+  const err = asErrorLike(error);
+  const detailCode = typeof err?.details?.code === "string" ? err.details.code : undefined;
+  const text = formatVortexErrorText(error, overrides);
+  const ref = detailErrorRef(err);
+  if (!ref || (overrides && detailCode && Object.hasOwn(overrides, detailCode)) || text.includes(ref) ||
+    text === (typeof err?.message === "string" ? err.message.trim() : undefined)) return text;
+  return i18n.get().toLowerCase().startsWith("zh") ? `${text}（错误编号 ${ref}）` : `${text} (error ${ref})`;
+}
+
+function formatVortexErrorText(error: unknown, overrides?: VortexErrorOverrides): string {
+  const zh = i18n.get().toLowerCase().startsWith("zh");
+  const err = asErrorLike(error);
+  if (!err) {
+    if (error == null) return zh ? "未知错误" : "Unknown error";
+    const text = String(error);
+    return mapRawTechnicalFallback(text, zh) ?? text;
+  }
+
+  const detailCode = typeof err.details?.code === "string" ? err.details.code : undefined;
+  const code = typeof err.code === "string" ? err.code : undefined;
+
+  const customDetail = resolveOverride(overrides, detailCode, err);
+  if (customDetail) return customDetail;
+
+  const detailTable = zh ? ZH_DETAIL_MESSAGES : EN_DETAIL_MESSAGES;
+  if (detailCode && Object.hasOwn(detailTable, detailCode)) {
+    const entry = detailTable[detailCode];
+    return typeof entry === "function" ? entry(err) : entry;
+  }
+
+  const customCode = resolveOverride(overrides, code, err);
+  if (!customCode && code && Object.hasOwn(detailTable, code)) {
+    const entry = detailTable[code];
+    return typeof entry === "function" ? entry(err) : entry;
+  }
+
+  const sysCode = !customCode ? readSystemCode(error, err) : undefined;
+  if (sysCode) {
+    const sysOverride = resolveOverride(overrides, sysCode, err);
+    if (sysOverride) return sysOverride;
+    return (zh ? ZH_SYS_CODE_MESSAGES : EN_SYS_CODE_MESSAGES)[sysCode];
+  }
+
+  const table = zh ? ZH_MESSAGES : EN_MESSAGES;
+  const base = customCode ?? (code && Object.hasOwn(table, code) ? table[code as VortexErrorCode] : undefined);
+
+  const issueText = formatIssues(err.details?.issues, zh);
+  if (base) {
+    if (issueText) return zh ? `${base}：${issueText}` : `${base}: ${issueText}`;
+    const rawMsg = typeof err.message === "string" ? err.message.trim() : "";
+    if (!customCode && rawMsg) {
+      if (WORKSPACE_MISMATCH_RE.test(rawMsg)) return workspaceMismatchText(zh);
+      if (code === "ALREADY_EXISTS" && WORKSPACE_GROUP_EXISTS_RE.test(rawMsg)) return workspaceGroupExistsText(zh);
+    }
+    if (rawMsg && rawMsg !== base && !customCode) {
+      if (zh) {
+        if (isWhitelistedUserMessage(err) && !hasTechnicalNoise(rawMsg)) {
+          return COMPLETE_ZH_SENTENCE_RE.test(rawMsg) ? rawMsg : `${base}（${rawMsg}）`;
+        }
+      } else if (isReadableEnBusinessMessage(rawMsg)) {
+        return `${base} (${rawMsg})`;
+      }
+    }
+    return base;
+  }
+
+  if (issueText) return issueText;
+  const fallbackRaw =
+    (error instanceof Error && error.message) ||
+    (typeof err.message === "string" && err.message) ||
+    String(error);
+  const mappedFallback = mapRawTechnicalFallback(fallbackRaw, zh);
+  if (mappedFallback) return mappedFallback;
+  if (isNativeJsRuntimeError(error, err)) return (zh ? ZH_MESSAGES : EN_MESSAGES).INTERNAL;
+  return fallbackRaw;
+}

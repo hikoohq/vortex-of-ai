@@ -1,0 +1,29 @@
+{
+  "name": "vortex-of-ai",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Vortex of AI — Clean modular TypeScript foundation for multi-platform AI desktop apps and plugins.",
+  "packageManager": "pnpm@10.31.0",
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "desktop:dev": "pnpm --filter @hikoo-core/ai-sky-shell run desktop:dev",
+    "build": "pnpm -r build",
+    "typecheck": "pnpm -r typecheck",
+    "test": "pnpm run build && pnpm run test:unit",
+    "test:unit": "pnpm -r --if-present test && node --test scripts/ui-smoke/*.test.mjs scripts/release/*.test.mjs",
+    "verify": "pnpm run build && node packages/ai-tide-core/scripts/check-repo-health.mjs && pnpm run typecheck && pnpm run check:no-native-select && pnpm run test:unit",
+    "check:no-native-select": "node packages/ai-tide-core/scripts/check-boundaries.mjs --no-native-select packages/ai-weaver-ui/src packages/ai-sky-shell/desktop/ui-src",
+    "clean": "pnpm -r clean",
+    "pack:desktop": "pnpm --filter @hikoo-core/ai-sky-shell run pack:desktop",
+    "release:prepare": "node scripts/release/prepare-release.mjs",
+    "release:local": "node scripts/release/local-release.mjs",
+    "release:sync-platform": "node scripts/release/sync-github-release.mjs"
+  },
+  "devDependencies": {
+    "@types/node": "^22.15.0",
+    "typescript": "^5.8.3"
+  }
+}

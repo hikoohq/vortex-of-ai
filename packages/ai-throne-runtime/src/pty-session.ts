@@ -1,0 +1,309 @@
+import { spawn } from "node:child_process";
+import { randomUUID } from "node:crypto";
+import { statSync } from "node:fs";
+import { constants, homedir } from "node:os";
+import { basename, resolve } from "node:path";
+import type { Readable, Writable } from "node:stream";
+import { StringDecoder } from "node:string_decoder";
+import {
+  DETAIL_CODES, failedPrecondition, notSupported, supportsEmbeddedTerminal, unavailable, type RpcCallContext, type TerminalAttachResult,
+  type TerminalDataEvent, type TerminalExitEvent,
+  type TerminalOpenOptions, type TerminalSessionInfo, type TerminalSignal,
+} from "@hikoo-core/ai-law-contracts";
+import { buildIsolatedEnv } from "@hikoo-core/ai-tide-core";
+
+const BATCH_BYTES = 16 * 1024;
+const REPLAY_BYTES = 128 * 1024;
+const HIGH_WATER_BYTES = 256 * 1024;
+const LOW_WATER_BYTES = 64 * 1024;
+
+export type TerminalPeer = NonNullable<RpcCallContext["terminalPeer"]>;
+type Attachment = { owner: TerminalPeer; bytes: number; lastSeq?: number };
+
+function dimension(value: number | undefined, fallback: number, min: number, max: number) {
+  return typeof value === "number" && Number.isFinite(value) ? Math.max(min, Math.min(max, Math.trunc(value))) : fallback;
+}
+
+function size(cols?: number, rows?: number) {
+  return { cols: dimension(cols, 80, 20, 500), rows: dimension(rows, 24, 5, 200) };
+}
+
+const terminalStartFailed = () => unavailable(
+  "终端启动失败，未能拉起系统命令行。请重试，或在「设置」中检查默认终端配置。",
+  { code: "TERMINAL_START_FAILED" },
+);
+
+export const terminalPlatformUnsupported = () => notSupported(
+  "当前系统暂不支持内置终端，请改用外部终端（Windows Terminal / PowerShell）。",
+  { code: DETAIL_CODES.TERMINAL_PLATFORM_UNSUPPORTED },
+);
+
+function cwdError(cwd: string) {
+  try {
+    if (statSync(cwd, { throwIfNoEntry: false })?.isDirectory()) return;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOTDIR") return terminalStartFailed();
+  }
+  return failedPrecondition(
+    "终端没能打开，因为当前工作目录已不存在。请重新选择有效目录后再开终端。",
+    { code: "TERMINAL_CWD_NOT_FOUND" },
+  );
+}
+
+// A cut immediately before a continuation byte would split a code point.
+function boundary(bytes: Buffer, at: number, step: -1 | 1) {
+  while (at < bytes.length && (bytes[at] & 0xc0) === 0x80) at += step;
+  return at;
+}
+
+export class PtySession {
+  private readonly session: TerminalSessionInfo;
+  private readonly input: Writable;
+  private readonly output: Readable;
+  private readonly control: Writable;
+  private readonly decoder = new StringDecoder("utf8");
+  private readonly replay: Buffer[] = [];
+  private replaySize = 0;
+  private seq = 0;
+  private pending = "";
+  private pendingSize = 0;
+  private flushTimer?: ReturnType<typeof setTimeout>;
+  private attached = false;
+  private unackedBytes = 0;
+  private readonly peers = new Map<string, Attachment>();
+  private paused = false;
+  readonly ready: Promise<void>;
+  readonly closed: Promise<void>;
+
+  constructor(
+    helper: string, options: TerminalOpenOptions,
+    private readonly onData: (event: TerminalDataEvent, peer?: TerminalPeer) => void,
+    onExit: (event: TerminalExitEvent) => void,
+    readonly owner?: string,
+    platform: NodeJS.Platform = process.platform,
+  ) {
+    if (!supportsEmbeddedTerminal(platform)) throw terminalPlatformUnsupported();
+    const terminalId = randomUUID(), dims = size(options.cols, options.rows);
+    const command = options.command ?? (process.env.SHELL || "/bin/zsh");
+    const cwd = resolve(options.cwd ?? homedir());
+    const directoryError = cwdError(cwd);
+    if (directoryError) throw directoryError;
+    const env = buildIsolatedEnv(process.env, {
+      HOME: process.env.HOME || homedir(), USER: process.env.USER, LOGNAME: process.env.LOGNAME,
+      TERM: "xterm-256color", COLORTERM: "truecolor", LANG: process.env.LANG || "en_US.UTF-8",
+      ...options.env,
+    });
+    let child: ReturnType<typeof spawn>;
+    try {
+      child = spawn(helper, [String(dims.cols), String(dims.rows), "3", "--", command,
+        ...(options.args ?? (options.command ? [] : ["-l"]))], { cwd, env, stdio: ["pipe", "pipe", "pipe", "pipe"] });
+    } catch {
+      throw terminalStartFailed();
+    }
+    this.session = {
+      terminalId, kind: options.kind ?? "shell", title: options.title ?? basename(command), cwd, command,
+      ...dims, status: "running", pid: child.pid, createdAt: new Date().toISOString(),
+      ...(options.meta && { meta: { ...options.meta } }),
+    };
+    this.input = child.stdin!;
+    this.output = child.stdout!;
+    this.control = child.stdio[3] as Writable;
+    // Closing a terminal can race an in-flight pipe write.
+    this.input.on("error", () => {});
+    this.control.on("error", () => {});
+    this.output.on("data", (chunk: Buffer) => this.append(this.decoder.write(chunk)));
+    child.once("exit", () => {
+      this.unackedBytes = 0;
+      this.resumeOutput();
+    });
+    let started = false;
+    this.ready = new Promise<void>((resolve, reject) => {
+      let failed = false;
+      const onFailure = () => {
+        if (started || failed) return;
+        failed = true;
+        reject(cwdError(cwd) ?? terminalStartFailed());
+      };
+      child.on("error", onFailure);
+      child.stderr!.once("data", onFailure);
+      child.stderr!.once("end", () => {
+        if (failed) return;
+        started = true;
+        resolve();
+      });
+    });
+    this.closed = new Promise<void>((resolve) => {
+      child.once("close", (exitCode, signal) => {
+        this.append(this.decoder.end());
+        this.flush();
+        this.detach();
+        const exitedAt = new Date().toISOString();
+        Object.assign(this.session, { status: "exited", exitCode, signal, exitedAt });
+        for (const [attachId, peer] of this.peers) this.resyncPeer(attachId, peer);
+        this.peers.clear();
+        resolve();
+        if (started) onExit({ terminalId, exitCode, signal, exitedAt, ...(this.workbench && { workbench: true }) });
+      });
+    });
+  }
+
+  get info(): TerminalSessionInfo {
+    const { meta, ...snapshot } = this.session;
+    return { ...snapshot, ...(meta && { meta: { ...meta } }) };
+  }
+
+  get isAttached(): boolean { return this.attached; }
+  get workbench(): boolean { return this.session.meta?.workbench === true; }
+
+  attach(owner?: TerminalPeer): TerminalAttachResult {
+    this.flush();
+    const attachId = owner && randomUUID();
+    if (owner && attachId) this.peers.set(attachId, { owner, bytes: 0, lastSeq: this.seq });
+    else {
+      this.attached = true;
+      this.unackedBytes = 0;
+    }
+    this.resumeOutput();
+    return { session: this.info, replay: Buffer.concat(this.replay, this.replaySize).toString("utf8"), seq: this.seq,
+      ...(attachId && { attachId }) };
+  }
+
+  ownsAttachment(attachId: string, owner: TerminalPeer): boolean {
+    const attached = this.peers.get(attachId)?.owner;
+    return attached?.connectionId === owner.connectionId && attached.webContentsId === owner.webContentsId;
+  }
+
+  ack(bytes: number, attachId?: string): void {
+    if (attachId) {
+      const peer = this.peers.get(attachId);
+      if (peer) {
+        peer.bytes = Math.max(0, peer.bytes - bytes);
+        if (peer.bytes < HIGH_WATER_BYTES) this.resyncPeer(attachId, peer);
+      }
+      return;
+    }
+    if (!this.attached || !Number.isFinite(bytes) || bytes <= 0) return;
+    this.unackedBytes = Math.max(0, this.unackedBytes - bytes);
+    if (this.paused && this.unackedBytes <= LOW_WATER_BYTES) this.resumeOutput();
+  }
+
+  detach(attachId?: string): void {
+    if (attachId) {
+      this.peers.delete(attachId);
+      return;
+    }
+    this.attached = false;
+    this.unackedBytes = 0;
+    this.resumeOutput();
+  }
+
+  detachPeer(owner: TerminalPeer): void {
+    for (const [attachId, peer] of this.peers) {
+      if (peer.owner.connectionId === owner.connectionId &&
+        (owner.webContentsId === undefined || owner.webContentsId === peer.owner.webContentsId)) this.detach(attachId);
+    }
+  }
+
+  write(data: string): Promise<void> {
+    this.requireRunning();
+    if (this.paused && data.includes("\x03")) {
+      this.unackedBytes = 0;
+      this.resumeOutput();
+      if (this.pendingSize > 0) this.flush();
+    }
+    return new Promise<void>((resolve, reject) => this.input.write(data, error => error ? reject(error) : resolve()));
+  }
+
+  resize(cols: number, rows: number): void {
+    this.requireRunning();
+    const next = size(cols, rows);
+    if (next.cols === this.session.cols && next.rows === this.session.rows) return;
+    this.control.write("R " + next.cols + " " + next.rows + "\n");
+    Object.assign(this.session, next);
+  }
+
+  kill(signal?: TerminalSignal): Promise<void> {
+    if (!this.control.destroyed && !this.control.writableEnded) {
+      if (signal) this.control.end("K " + constants.signals[signal] + "\n");
+      else this.control.end();
+    }
+    this.peers.clear();
+    this.detach();
+    return this.closed;
+  }
+
+  private pauseOutput() {
+    this.paused = true;
+    this.output.pause();
+  }
+
+  private resumeOutput() {
+    if (!this.paused) return;
+    this.paused = false;
+    this.output.resume();
+  }
+
+  private requireRunning() {
+    if (this.session.status !== "running" || this.control.writableEnded) throw failedPrecondition("Terminal has exited.");
+  }
+
+  private append(text: string) {
+    if (!text) return;
+    this.pending += text;
+    this.pendingSize += Buffer.byteLength(text);
+    if (this.pendingSize >= BATCH_BYTES) this.flush();
+    else this.flushTimer ??= setTimeout(() => this.flush(), 16);
+  }
+
+  private resyncPeer(attachId: string, peer: Attachment) {
+    if (peer.lastSeq === undefined || peer.lastSeq === this.seq) return;
+    // Pause this attachment until the viewer requests a fresh replay.
+    peer.lastSeq = undefined;
+    this.onData({ terminalId: this.session.terminalId, attachId, seq: this.seq, data: "", resync: true }, peer.owner);
+  }
+
+  private flush() {
+    clearTimeout(this.flushTimer);
+    this.flushTimer = undefined;
+    let bytes = Buffer.from(this.pending);
+    this.pending = "";
+    this.pendingSize = 0;
+    while (bytes.length) {
+      const end = boundary(bytes, Math.min(bytes.length, BATCH_BYTES), -1);
+      const chunk = bytes.subarray(0, end);
+      bytes = bytes.subarray(end);
+      this.remember(chunk);
+      const event = { terminalId: this.session.terminalId, data: chunk.toString("utf8"), seq: ++this.seq };
+      if (this.workbench) {
+        for (const [attachId, peer] of this.peers) {
+          if (peer.bytes >= HIGH_WATER_BYTES || peer.lastSeq !== event.seq - 1) continue;
+          peer.lastSeq = event.seq;
+          peer.bytes += chunk.length;
+          this.onData({ ...event, attachId }, peer.owner);
+        }
+        continue;
+      }
+      if (this.attached) {
+        this.unackedBytes += chunk.length;
+        if (!this.paused && this.unackedBytes >= HIGH_WATER_BYTES) this.pauseOutput();
+      }
+      this.onData(event);
+    }
+  }
+
+  private remember(chunk: Buffer) {
+    this.replay.push(chunk);
+    this.replaySize += chunk.length;
+    while (this.replaySize > REPLAY_BYTES) {
+      const oldest = this.replay[0], excess = this.replaySize - REPLAY_BYTES;
+      if (excess >= oldest.length) {
+        this.replay.shift();
+        this.replaySize -= oldest.length;
+      } else {
+        const start = boundary(oldest, excess, 1);
+        this.replay[0] = oldest.subarray(start);
+        this.replaySize -= start;
+      }
+    }
+  }
+}

@@ -1,0 +1,160 @@
+/* Shared tags: read-only labels and the tag editor block. */
+
+.sp-tags {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+}
+
+.sp-tag {
+  display: inline-block;
+  min-width: 0;
+  max-width: min(12rem, 100%);
+  height: 22px;
+  padding: 0 7px;
+  overflow: hidden;
+  border: 1px solid transparent;
+  border-radius: var(--sp-radius-s, 2px);
+  background: var(--sp-tag-bg);
+  color: var(--sp-tag-ink);
+  font-size: var(--sp-text-meta, .8125rem);
+  font-weight: 500;
+  line-height: 20px;
+  vertical-align: middle;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.sp-tag-text {
+  display: block;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.sp-tag-more {
+  padding: 0 4px;
+  background: transparent;
+  color: var(--sp-ink-3, #786d5e);
+}
+
+.sp-tags--nowrap {
+  flex-wrap: nowrap;
+  overflow: hidden;
+}
+
+.sp-tag-editor {
+  display: grid;
+  gap: 8px;
+  min-width: 0;
+}
+
+.sp-tag-editor-view {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.sp-tag-editor-empty {
+  color: var(--sp-ink-3, #786d5e);
+  font-size: var(--sp-text-meta, .8125rem);
+}
+
+.sp-tag-editor-form {
+  display: grid;
+  gap: 8px;
+  min-width: 0;
+}
+
+.sp-tag-editor-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  align-items: center;
+  gap: 6px;
+}
+
+.sp-tag-editor-status {
+  margin: 0;
+  margin-right: auto;
+  color: var(--sp-ink-2, #62584b);
+  font-size: var(--sp-text-meta, .8125rem);
+}
+
+.sp-tag-editor-status[data-tone="error"] {
+  color: var(--sp-tone-error, #a6473a);
+}
+
+.sp-tag-editor-status[data-tone="ok"] {
+  color: var(--sp-tone-ok);
+}
+
+/* Two-tier visual distinction: Market Categories (read-only) vs User Local Tags (HEX_COUNT = 0). */
+
+.sp-tag--category {
+  border: 1px solid var(--sp-line-strong);
+  background: var(--sp-pane-tint);
+  color: var(--sp-ink-2);
+}
+
+.sp-tag--user {
+  border: 1px solid color-mix(in srgb, var(--sp-seal) 38%, transparent);
+  background: var(--sp-seal-soft);
+  color: var(--sp-seal);
+}
+
+.sp-market-source-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.sp-market-source-pill {
+  display: inline-flex;
+  align-items: center;
+  height: 22px;
+  padding: 0 8px;
+  border: 1px solid var(--sp-line);
+  border-radius: var(--sp-radius-s);
+  background: var(--sp-paper-deep);
+  color: var(--sp-ink-2);
+  font-size: var(--sp-text-data-small);
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+.sp-token-input {
+  display: grid;
+  gap: var(--sp-space-2);
+  min-width: 0;
+}
+
+.sp-token-input-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.sp-token-presets {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.sp-token-preset {
+  min-height: 22px;
+  padding: 0 7px;
+  font-size: var(--sp-text-data-tiny);
+}
+
+.sp-dual-strip {
+  gap: 5px;
+}

@@ -1,0 +1,141 @@
+import { tr } from "../../i18n.js";
+import { Notice } from "../controls.js";
+import type {
+  UnifiedUsageBudgetStatus,
+  UnifiedUsageNativeMeta,
+  UnifiedUsageSourceFilter,
+  UsagePerspective,
+} from "./types.js";
+import { fmtBudgetUsd, fmtCompactTokens, fmtCount, fmtUsd } from "./usage-format.js";
+
+export function UsageStatusBanners({
+  perspective,
+  validCustom,
+  error,
+  showDegradedNotice,
+  budgetStatus,
+  hasLegacyBuckets,
+}: {
+  perspective: UsagePerspective;
+  validCustom: boolean;
+  error: string | null;
+  showDegradedNotice: boolean;
+  budgetStatus: UnifiedUsageBudgetStatus | null;
+  hasLegacyBuckets: boolean;
+}) {
+  return (
+    <>
+      {!validCustom && (
+        <Notice
+          tone="warn"
+          text={tr("shared.usage.invalidCustom", "请选择有效的自定义日期区间（开始日期不得晚于结束日期）。")}
+        />
+      )}
+      {error && <Notice tone="error" text={error} />}
+
+      {showDegradedNotice && (
+        <Notice
+          tone="info"
+          title={tr("shared.usage.degradedTitle", "万径通 当前未运行或未安装")}
+          text={tr(
+            "shared.usage.degradedText",
+            "当前完整展示本机离线日志、官方账号池与核心运行时 Token 消耗；网关实流与 API 美元费用估算需万径通 在线。",
+          )}
+        />
+      )}
+
+      {perspective === "gateway" && budgetStatus && budgetStatus.alertLevel !== "none" && (
+        <Notice
+          tone={budgetStatus.alertLevel === "over" ? "error" : "warn"}
+          title={
+            budgetStatus.alertLevel === "over"
+              ? tr("shared.usage.budgetOverTitle", "网关费用或用量已超过预算上限")
+              : tr("shared.usage.budgetWarnTitle", "网关费用或用量接近预算上限")
+          }
+          text={tr(
+            "shared.usage.budgetNotice",
+            "本月已消耗 {month}（预测月底 {projected}）；今日 {today} · {tokens} Token。",
+            {
+              month: fmtBudgetUsd(
+                budgetStatus.monthUsd,
+                budgetStatus.monthUnpricedRequests,
+                budgetStatus.monthUsdKnown,
+              ),
+              projected: fmtUsd(budgetStatus.projectedMonthUsd),
+              today: fmtBudgetUsd(
+                budgetStatus.todayUsd,
+                budgetStatus.todayUnpricedRequests,
+                budgetStatus.todayUsdKnown,
+              ),
+              tokens: fmtCompactTokens(budgetStatus.todayTokens),
+            },
+          )}
+        />
+      )}
+
+      {hasLegacyBuckets && (
+        <Notice
+          tone="info"
+          text={tr(
+            "shared.usage.legacyBuckets",
+            "当前区间包含历史汇总桶，部分细粒度延迟与结构指标仅覆盖升级后的记录。",
+          )}
+        />
+      )}
+    </>
+  );
+}
+
+export function shouldShowUsageNativeMetaStrip(
+  perspective: UsagePerspective,
+  effectiveSource: UnifiedUsageSourceFilter,
+  nativeMeta?: UnifiedUsageNativeMeta | null,
+): boolean {
+  return Boolean(nativeMeta) && perspective !== "account-pool" && effectiveSource !== "gateway";
+}
+
+export function UsageNativeMetaStrip({
+  nativeMeta,
+  effectiveSource,
+}: {
+  nativeMeta: UnifiedUsageNativeMeta;
+  effectiveSource: UnifiedUsageSourceFilter;
+}) {
+  const indexedFiles = Object.values(nativeMeta.targets).reduce(
+    (sum, item) => sum + (item?.files ?? 0),
+    0,
+  );
+  const scanText =
+    nativeMeta.cacheHit && nativeMeta.filesScanned === 0
+      ? tr("shared.usage.nativeCacheHit", "已复用 {files} 份本地日志缓存", {
+          files: fmtCount(indexedFiles),
+        })
+      : tr("shared.usage.nativeScan", "增量扫描 {scanned}{ofTotal} 份本地日志{hit}", {
+          scanned: fmtCount(nativeMeta.filesScanned),
+          ofTotal: indexedFiles > nativeMeta.filesScanned ? ` / ${fmtCount(indexedFiles)}` : "",
+          hit: nativeMeta.cacheHit ? tr("shared.usage.nativeHitSuffix", "（部分命中缓存）") : "",
+        });
+
+  return (
+    <>
+      <div className="sp-usage-native-strip sp-meta">
+        <span>
+          {tr("shared.usage.nativeStrip", "{scan} · {ms}ms", {
+            scan: scanText,
+            ms: Math.round(nativeMeta.scanDurationMs),
+          })}
+        </span>
+        {effectiveSource === "all" && nativeMeta.dedupedNativeCount > 0 && (
+          <span className="sp-usage-dedup-tag">
+            {tr("shared.usage.nativeDedup", "已自动去重 {count} 条重复记录", {
+              count: fmtCount(nativeMeta.dedupedNativeCount),
+            })}
+          </span>
+        )}
+      </div>
+      {nativeMeta.notices && nativeMeta.notices.length > 0 && (
+        <Notice tone="info" text={nativeMeta.notices.join(" ")} />
+      )}
+    </>
+  );
+}

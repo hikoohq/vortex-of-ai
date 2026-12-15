@@ -1,0 +1,347 @@
+/* Shared paper-ink Markdown typography for documents and chat transcripts. */
+.sp-markdown {
+  min-width: 0;
+  max-width: 100%;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  line-height: var(--sp-leading-body, 1.65);
+  user-select: text;
+  -webkit-user-select: text;
+}
+
+.sp-markdown .md-h {
+  margin: 1.05em 0 0.42em;
+  font-family: var(--sp-font-title, serif);
+  font-weight: 600;
+  color: var(--sp-ink);
+  line-height: 1.35;
+}
+
+.sp-markdown .md-h1 {
+  font-size: 1.25rem;
+  letter-spacing: -0.015em;
+  padding-bottom: 4px;
+  border-bottom: 1px solid var(--sp-line);
+}
+
+.sp-markdown .md-h2 {
+  font-size: 1.08rem;
+  letter-spacing: -0.015em;
+  padding-bottom: 3px;
+  border-bottom: 1px solid var(--sp-line);
+}
+
+.sp-markdown .md-h3 {
+  font-size: 0.96rem;
+}
+
+.sp-markdown .md-h4,
+.sp-markdown .md-h5,
+.sp-markdown .md-h6 {
+  font-size: 0.88rem;
+}
+
+.sp-markdown .md-p {
+  margin: 0.52em 0;
+}
+
+.sp-markdown .md-ul,
+.sp-markdown .md-ol {
+  margin: 0.42em 0;
+  padding-left: 1.35em;
+}
+
+.sp-markdown .md-li {
+  margin: 0.22em 0;
+}
+
+.sp-markdown .md-li.is-task {
+  list-style: none;
+  margin-left: -1.1em;
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+}
+
+.sp-markdown .md-task-box {
+  margin: 0;
+  accent-color: var(--sp-gold);
+}
+
+.sp-markdown .md-blockquote {
+  min-width: 0;
+  max-width: 100%;
+  margin: 0.6em 0;
+  padding: 4px 12px;
+  border-left: 3px solid var(--sp-line-gold);
+  border-radius: 0 var(--sp-radius-s, 4px) var(--sp-radius-s, 4px) 0;
+  background: var(--sp-pane-tint);
+  color: var(--sp-ink-2);
+}
+
+.sp-markdown .md-blockquote > :first-child {
+  margin-top: 0;
+}
+
+.sp-markdown .md-blockquote > :last-child {
+  margin-bottom: 0;
+}
+
+.sp-markdown .md-hr {
+  margin: 0.85em 0;
+  border: 0;
+  border-top: 1px solid var(--sp-line-strong);
+}
+
+.sp-markdown .md-code {
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: var(--sp-paper-sunken);
+  font-family: var(--sp-font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+  font-size: 0.88em;
+}
+
+.sp-markdown .md-code-block {
+  min-width: 0;
+  max-width: 100%;
+  margin: 0.65em 0;
+  border: 1px solid var(--sp-line-strong);
+  border-radius: var(--sp-radius-m, 8px);
+  background: var(--sp-paper-sunken);
+  overflow: hidden;
+}
+
+.sp-markdown .md-code-lang {
+  padding: 3px 10px;
+  border-bottom: 1px solid var(--sp-line);
+  color: var(--sp-ink-3);
+  font-family: var(--sp-font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+  font-size: var(--sp-text-data-tiny, 0.75rem);
+}
+
+.sp-markdown .md-pre {
+  margin: 0;
+  padding: 9px 11px;
+  max-width: 100%;
+  overflow-x: auto;
+  white-space: pre;
+  font-family: var(--sp-font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+  font-size: var(--sp-text-data-small, 0.8125rem);
+  line-height: 1.5;
+}
+
+.sp-markdown .md-table-wrap {
+  min-width: 0;
+  max-width: 100%;
+  margin: 0.65em 0;
+  overflow-x: auto;
+}
+
+.sp-markdown .md-table {
+  width: max-content;
+  min-width: 100%;
+  border-collapse: collapse;
+  font-size: var(--sp-text-data-small, 0.8125rem);
+}
+
+.sp-markdown .md-table th,
+.sp-markdown .md-table td {
+  padding: 5px 8px;
+  border: 1px solid var(--sp-line-strong);
+  text-align: left;
+  vertical-align: top;
+}
+
+.sp-markdown .md-table th {
+  background: var(--sp-paper-sunken);
+  font-weight: 600;
+}
+
+.sp-markdown .md-doc-link {
+  display: inline;
+  padding: 0 2px;
+  border: 0;
+  border-bottom: 1px solid var(--sp-line-gold);
+  border-radius: var(--sp-radius-s, 2px);
+  background: transparent;
+  color: var(--sp-action);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+  transition:
+    color var(--sp-dur-micro, 130ms) var(--sp-ease-out-fast, ease-out),
+    background-color var(--sp-dur-micro, 130ms) var(--sp-ease-out-fast, ease-out);
+}
+
+.sp-markdown .md-link {
+  border-radius: var(--sp-radius-s, 2px);
+  color: var(--sp-action);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+  transition: color var(--sp-dur-micro, 130ms) var(--sp-ease-out-fast, ease-out);
+}
+
+.sp-markdown .md-doc-link:focus-visible,
+.sp-markdown .md-link:focus-visible {
+  outline: 2px solid var(--sp-focus);
+  outline-offset: 2px;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .sp-markdown .md-doc-link:hover {
+    color: var(--sp-action-hover);
+    background: var(--sp-tag-bg);
+  }
+
+  .sp-markdown .md-link:hover {
+    color: var(--sp-action-hover);
+  }
+}
+
+.sp-markdown .md-file-ref {
+  display: inline;
+  padding: 0 4px;
+  margin: 0 1px;
+  border: 1px solid var(--sp-line-gold);
+  border-radius: 4px;
+  background: var(--sp-tag-bg);
+  color: var(--sp-ink);
+  font-family: var(--sp-font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+  font-size: 0.88em;
+}
+
+.sp-markdown .md-blocked-link {
+  color: var(--sp-ink-3);
+  text-decoration: line-through;
+}
+
+.sp-markdown .md-image-placeholder {
+  display: inline-block;
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: var(--sp-tag-bg);
+  color: var(--sp-ink-2);
+  font-size: var(--sp-text-data-tiny, 0.75rem);
+}
+
+/* Compact restrained scale inside chat bubbles and transcript feeds. */
+.sp-markdown--chat .md-h {
+  margin: 0.65em 0 0.25em;
+  padding-bottom: 0;
+  border-bottom: 0;
+  font-family: var(--sp-font-body, sans-serif);
+}
+
+.sp-markdown--chat .md-h1 {
+  font-size: 1.12em;
+}
+
+.sp-markdown--chat .md-h2 {
+  font-size: 1.05em;
+}
+
+.sp-markdown--chat .md-h3,
+.sp-markdown--chat .md-h4,
+.sp-markdown--chat .md-h5,
+.sp-markdown--chat .md-h6 {
+  font-size: 0.98em;
+}
+
+.sp-markdown--chat .md-p {
+  margin: 0.55em 0;
+}
+
+.sp-markdown--chat .md-ul,
+.sp-markdown--chat .md-ol {
+  margin: 0.3em 0;
+  padding-left: 1.25em;
+}
+
+.sp-markdown--chat .md-li {
+  margin: 0.14em 0;
+}
+
+.sp-markdown--chat .md-blockquote {
+  margin: 0.42em 0;
+  padding: 3px 10px;
+}
+
+.sp-markdown--chat .md-hr {
+  margin: 0.6em 0;
+}
+
+.sp-markdown--chat .md-code-block,
+.sp-markdown--chat .md-table-wrap {
+  margin: 0.45em 0;
+}
+
+.sp-markdown--chat .md-pre {
+  padding: 7px 10px;
+}
+
+.sp-markdown > :first-child {
+  margin-top: 0;
+}
+
+.sp-markdown > :last-child {
+  margin-bottom: 0;
+}
+
+/* User chat bubble contrast adaptation (day dark-indigo & night light-blue action surface). */
+.spt-root:not([data-spt-mode="history"]):not([data-spt-layout="editorial"]) .spt-message.is-user .spt-bubble .sp-markdown .md-h,
+.spt-root:not([data-spt-mode="history"]):not([data-spt-layout="editorial"]) .spt-message.is-user .spt-bubble .sp-markdown .md-link,
+.spt-root:not([data-spt-mode="history"]):not([data-spt-layout="editorial"]) .spt-message.is-user .spt-bubble .sp-markdown .md-doc-link {
+  color: inherit;
+}
+
+.spt-root:not([data-spt-mode="history"]):not([data-spt-layout="editorial"]) .spt-message.is-user .spt-bubble .sp-markdown .md-doc-link {
+  border-bottom-color: color-mix(in srgb, currentColor 55%, transparent);
+}
+
+.spt-root:not([data-spt-mode="history"]):not([data-spt-layout="editorial"]) .spt-message.is-user .spt-bubble .sp-markdown .md-doc-link:hover {
+  background: color-mix(in srgb, currentColor 16%, transparent);
+}
+
+.spt-root:not([data-spt-mode="history"]):not([data-spt-layout="editorial"]) .spt-message.is-user .spt-bubble .sp-markdown .md-code,
+.spt-root:not([data-spt-mode="history"]):not([data-spt-layout="editorial"]) .spt-message.is-user .spt-bubble .sp-markdown .md-code-block,
+.spt-root:not([data-spt-mode="history"]):not([data-spt-layout="editorial"]) .spt-message.is-user .spt-bubble .sp-markdown .md-table th,
+.spt-root:not([data-spt-mode="history"]):not([data-spt-layout="editorial"]) .spt-message.is-user .spt-bubble .sp-markdown .md-blockquote,
+.spt-root:not([data-spt-mode="history"]):not([data-spt-layout="editorial"]) .spt-message.is-user .spt-bubble .sp-markdown .md-image-placeholder {
+  background: color-mix(in srgb, currentColor 12%, transparent);
+  color: inherit;
+}
+
+.spt-root:not([data-spt-mode="history"]):not([data-spt-layout="editorial"]) .spt-message.is-user .spt-bubble .sp-markdown .md-code-block,
+.spt-root:not([data-spt-mode="history"]):not([data-spt-layout="editorial"]) .spt-message.is-user .spt-bubble .sp-markdown .md-code-lang,
+.spt-root:not([data-spt-mode="history"]):not([data-spt-layout="editorial"]) .spt-message.is-user .spt-bubble .sp-markdown .md-table th,
+.spt-root:not([data-spt-mode="history"]):not([data-spt-layout="editorial"]) .spt-message.is-user .spt-bubble .sp-markdown .md-table td,
+.spt-root:not([data-spt-mode="history"]):not([data-spt-layout="editorial"]) .spt-message.is-user .spt-bubble .sp-markdown .md-hr {
+  border-color: color-mix(in srgb, currentColor 26%, transparent);
+}
+
+.spt-root:not([data-spt-mode="history"]):not([data-spt-layout="editorial"]) .spt-message.is-user .spt-bubble .sp-markdown .md-blockquote {
+  border-left-color: color-mix(in srgb, currentColor 55%, transparent);
+}
+
+.spt-root:not([data-spt-mode="history"]):not([data-spt-layout="editorial"]) .spt-message.is-user .spt-bubble .sp-markdown .md-code-lang,
+.spt-root:not([data-spt-mode="history"]):not([data-spt-layout="editorial"]) .spt-message.is-user .spt-bubble .sp-markdown .md-blocked-link {
+  color: color-mix(in srgb, currentColor 74%, transparent);
+}
+
+.spt-root:not([data-spt-mode="history"]):not([data-spt-layout="editorial"]) .spt-message.is-user .spt-bubble .sp-markdown .md-file-ref {
+  background: color-mix(in srgb, currentColor 14%, transparent);
+  border-color: color-mix(in srgb, currentColor 38%, transparent);
+  color: inherit;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .sp-markdown .md-doc-link,
+  .sp-markdown .md-link {
+    transition: none;
+  }
+}
+
+:root[data-sp-reduced-motion="true"] .sp-markdown .md-doc-link,
+:root[data-sp-reduced-motion="true"] .sp-markdown .md-link {
+  transition: none;
+}

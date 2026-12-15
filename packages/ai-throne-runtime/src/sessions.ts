@@ -1,0 +1,804 @@
+import { randomUUID } from "node:crypto";
+import { realpath } from "node:fs/promises";
+import { isAbsolute, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import { isDeepStrictEqual } from "node:util";
+import { DETAIL_CODES, callerKey, busy, conflict, failedPrecondition, forbidden, invalidArgument, notSupported, unavailable,
+  isValidAccountFingerprint, isValidHikooId, isValidQuotaBucket, normalizeModelFamilyBucket,
+  type HarnessAdapter, type HarnessCapabilities, type HarnessHistoryResult, type HarnessInstallation, type HarnessModelEndpoint,
+  type HarnessSession, type HarnessSessionOptions, type RpcCallContext } from "@hikoo-core/ai-law-contracts";
+import { acquireWorkspaceArtifactLock, collectProviderModels, configDigest, freezeTools,
+  getGatewayIngressProtocols, getProviderNativeProtocols, isExternalGateway, isGatewayGroup, isProviderGateway, object, readCatalog, readResource,
+  resolveIdentity, resolveProviderModelEndpoint, resolveSessionRoute, workspacePaths,
+  type GatewayProtocol, type IdentityExtra, type ProviderGateway, type SessionRecord, type SessionRoute } from "@hikoo-core/ai-scroll-spec";
+import type { SessionPlan } from "@hikoo-core/ai-chase-runtime";
+import { isPathWithin, redactLogText, unpackedPath } from "@hikoo-core/ai-tide-core";
+import { checkNativeSessionId } from "@hikoo-core/ai-tide-core/adapter";
+import { accountLoginRequired, existingAccountDir } from "./harness-accounts.js";
+import { prepareHarnessEgress, type HarnessEgress } from "./harness-egress.js";
+import { isPlaywrightMcpServer, playwrightBrowsersPath, prepareWorkspaceSandbox, workspaceSandboxEnvKeys } from "./harness-workspace-sandbox.js";
+import { privateDirectory } from "./local-security.js";
+import { existingLocation, memberWorkspace, registeredWorkspace, SessionRecords, workspaceMember, type IndexedSessionRecord } from "./session-records.js";
+import { buildExternalGatewayEndpoint, collectMemberExtraDirs, directCaller, existingQuotaProfile, fields, id, isSessionRecordId,
+  memberAccountProfile, parseHostMcpParam, parseSavedHostMcp, poolAccountProfile, reference, requireSameSessionRoute,
+  requireSavedRoute, savedPoolAccountId, sessionLocation, string, validateIssuedGatewayEndpoint,
+  type Input, type PluginLease, type Services, type SessionDestination } from "./session-helpers.js";
+
+export type { PluginLease, SessionDestination } from "./session-helpers.js";
+type PlanMode = "open" | "openMember" | "resume" | "workbenchOpen" | "workbenchResume";
+type ActiveRecord = { workspaceId?: string; memberId?: string; pending?: boolean; release: () => Promise<void>; released?: true };
+type PoolBinding = { accountId: string; accountFingerprint?: string; installation: HarnessInstallation };
+type PreviousPoolTurn = { harnessId: string; targetId: string; memberRoot?: string; recordId?: string; session: HarnessSession };
+const poolHistoryLimit = 20;
+const poolHistoryPrefix = "以下是上一账号的近期对话，仅用于续接。\n";
+
+function continuationFromHistory(history?: HarnessHistoryResult): string | undefined {
+  const lines: string[] = [];
+  let remaining = 8_000 - poolHistoryPrefix.length;
+  for (const message of (history?.messages ?? []).slice(-poolHistoryLimit).reverse()) {
+    if (message.role !== "user" && message.role !== "assistant") continue;
+    const text = redactLogText(message.parts.flatMap(part => part.type === "text" ? [part.text] : []).join("\n")
+      .replace(/-----BEGIN [^\n]*PRIVATE KEY-----[\s\S]*?(?:-----END [^\n]*PRIVATE KEY-----|$)/g, "[REDACTED]")
+      .replace(/^\s*(?:set-cookie|cookie):[^\n]*/gim, "[REDACTED]"))
+      .replace(/\b(?:sk-[\w-]{8,}|gh[pousr]_[\w]{8,}|eyJ[\w-]+\.[\w-]+\.[\w-]+)\b/g, "[REDACTED]").trim();
+    if (!text) continue;
+    const line = (message.role === "user" ? "用户：" : "助手：") + text;
+    lines.unshift(line.slice(0, remaining));
+    remaining -= line.length + 1;
+    if (remaining <= 0) break;
+  }
+  return lines.length ? poolHistoryPrefix + lines.join("\n") : undefined;
+}
+
+function validateHostMcpOptions(hostMcp: Input["hostMcp"], { omitTools, assessmentWorkspace, relayThreadId }: Record<string, unknown>) {
+  if (!hostMcp) return;
+  if (omitTools === true) throw invalidArgument("A tool-free session cannot mount host MCP.");
+  if (assessmentWorkspace === true) throw invalidArgument("An assessment workspace cannot mount host MCP.");
+  if (relayThreadId !== undefined && hostMcp !== "hikoo-relay")
+    throw invalidArgument("A relay thread can only mount its relay host MCP.");
+}
+
+export class SessionPlanner {
+  private readonly records: SessionRecords;
+  private readonly active = new Map<string, ActiveRecord>();
+  constructor(private readonly services: Services) { this.records = new SessionRecords(services.home, services.privateRoot); }
+  async activeInWorkspace(params: Record<string, unknown>, caller: RpcCallContext) {
+    directCaller(caller); fields(params, ["workspaceId", "includePending"]);
+    if (params.includePending !== undefined && typeof params.includePending !== "boolean") throw invalidArgument("Invalid includePending.");
+    const workspaceId = id(params.workspaceId, "workspaceId");
+    await registeredWorkspace(this.services.home, workspaceId);
+    return [...this.active].filter(([, m]) => m.workspaceId === workspaceId && (!m.pending || params.includePending === true))
+      .map(([recordId, m]) => ({ memberId: m.memberId!, recordId }));
+  }
+  async plan(params: Record<string, unknown>, caller: RpcCallContext, mode: PlanMode, replacing?: SessionPlan["release"]): Promise<SessionPlan> {
+    let input = mode === "workbenchResume"
+      ? await this.workbenchResume(await this.records.findForWorkbench(string(params.recordId, "recordId")), caller)
+      : await this.input(params, caller, mode === "workbenchOpen" ? "open" : mode);
+    if (mode === "workbenchOpen") input = { ...input, workbench: true, extra: {}, omitTools: false, hostMcp: false };
+    return this.planInput(input, replacing);
+  }
+
+  private async planInput(input: Input, replacing?: SessionPlan["release"], previousPool?: PreviousPoolTurn): Promise<SessionPlan> {
+    const { caller } = input;
+    if (previousPool) input = { ...input, member: await this.currentPoolMember(input, previousPool.memberRoot) };
+    const catalog = await readCatalog(this.services.home);
+    if (input.record && !catalog.resources.some((r) => r.kind === "harness" && r.id === input.record!.harnessId))
+      throw failedPrecondition("The original Harness installation was removed.", { code: DETAIL_CODES.LOCATION_REMOVED });
+    const extra = { ...input.extra, tools: [
+      ...(input.extra.tools ?? []), ...(input.member?.group.sharedTools ?? []), ...(input.member?.member.tools ?? []),
+    ] };
+    const resolved = resolveIdentity(catalog.resources, input.ref, extra, input.omitTools);
+    if (resolved.issues.some((issue) => issue.severity === "error"))
+      throw failedPrecondition("Resolve identity issues before continuing.", { issues: resolved.issues });
+    const harness = resolved.harness!;
+    if (input.workbench && input.nativeSessionId) {
+      const nativeId = input.nativeSessionId;
+      const entry = await this.records.findWorkbenchNative(harness.targetId, nativeId);
+      if (entry) {
+        const recorded = await this.workbenchResume(entry, caller);
+        if (recorded.ref.identity !== input.ref.identity || recorded.ref.harness !== input.ref.harness ||
+            entry.record.harnessId !== harness.id || await realpath(input.cwd).catch(() => undefined) !== recorded.cwd) {
+          throw conflict("The native session is bound to another identity, Harness or directory.",
+            { code: DETAIL_CODES.SESSION_RECORD_CONFLICT, recordId: entry.record.id });
+        }
+        input = recorded;
+      } else if (this.services.vault.sessionOwner(configDigest([harness.targetId, nativeId]))) {
+        throw failedPrecondition("The native session is bound but its original record is missing.",
+          { code: DETAIL_CODES.SESSION_RECORD_MISSING, nativeSessionId: nativeId });
+      }
+    }
+    const previousHarness = input.record ?? previousPool;
+    if (previousHarness && (harness.id !== previousHarness.harnessId || harness.targetId !== previousHarness.targetId))
+      throw failedPrecondition("The original Harness installation changed.", { code: DETAIL_CODES.LOCATION_REMOVED });
+    const gateway = resolved.gateway;
+    const currentRoute = resolveSessionRoute(resolved.identity);
+    if (input.record) requireSavedRoute(input.record, currentRoute);
+    if (previousPool) requireSameSessionRoute({ mode: "account-pool" }, currentRoute);
+    const targetAdapter = this.services.adapterFor(harness.targetId);
+    const requireTuiResume = () => {
+      if (input.workbench && (input.nativeSessionId || input.record?.nativeSessionId) && targetAdapter.capabilities.tuiResume !== true)
+        throw notSupported("This harness does not support resuming an interactive CLI session.",
+          { code: "TUI_RESUME_UNSUPPORTED", targetId: harness.targetId });
+    };
+    if (currentRoute.mode !== "account-pool") requireTuiResume();
+    if (input.assessmentWorkspace && targetAdapter.capabilities.assessmentWorkspace !== true) {
+      throw notSupported("This Harness cannot confine assessment tools to a workspace.");
+    }
+    if (input.omitTools && targetAdapter.capabilities.toolFreeSessions !== true) {
+      throw notSupported(`Harness "${harness.targetId}" cannot guarantee a tool-free session.`, {
+        code: "ADAPTER_TOOL_FREE_UNSUPPORTED", targetId: harness.targetId,
+      });
+    }
+    if (targetAdapter.capabilities.mcp !== true) {
+      const tools = resolved.tools.filter(({ tool }) => tool.kind === "mcp").map(({ tool }) => tool.targetId);
+      if (tools.length) throw notSupported(`Harness "${harness.targetId}" does not support MCP servers.`,
+        { code: "ADAPTER_MCP_UNSUPPORTED", targetId: harness.targetId, tools });
+    }
+    const destination = await this.services.confirm(harness, resolved.tools, Boolean(input.record));
+    const accounts = this.services.accounts;
+    let pool: PoolBinding | undefined;
+    let continuation: string | undefined;
+    if (currentRoute.mode === "account-pool") {
+      if (!input.record && input.nativeSessionId)
+        throw invalidArgument("Resume a recorded session to use an account pool.");
+      const installation = await targetAdapter.probe(destination.entry);
+      if (!installation.available) throw failedPrecondition(installation.reason ?? "Harness installation is unavailable.");
+      const { id: accountId, accountFingerprint } = await accounts.selectPoolAccount(targetAdapter, installation, resolved.options.model);
+      pool = { accountId, accountFingerprint, installation };
+      const savedFingerprint = (input.record?.["x-vortex"] as { resolvedAccountFingerprint?: unknown } | undefined)?.resolvedAccountFingerprint;
+      if (input.record && (savedPoolAccountId(input.record) !== accountId ||
+          (isValidAccountFingerprint(savedFingerprint) && savedFingerprint !== accountFingerprint))) {
+        const record = input.record;
+        const active = this.active.get(record.id);
+        if (active && active.release !== replacing) throw busy("This session record is already open.");
+        if (!input.workbench) {
+          const owner = this.services.vault.sessionOwner(configDigest([record.targetId, record.nativeSessionId]));
+          if (owner && caller.callerKind !== "host" && owner !== callerKey(caller))
+            throw forbidden("Native session belongs to another caller.");
+          continuation = await this.poolContinuation(input, targetAdapter, installation, record);
+        }
+        input = { ...input, record: undefined, nativeSessionId: undefined, predecessorRecordId: record.id,
+          title: input.title ?? (typeof record.title === "string" ? record.title : undefined) };
+      } else if (previousPool) {
+        const record = previousPool.recordId ? await this.records.find(previousPool.recordId, caller,
+          input.member?.registration.id, input.member?.member.id).catch(() => undefined) : undefined;
+        continuation = await this.poolContinuation(input, targetAdapter, installation, record, previousPool.session);
+      }
+      requireTuiResume();
+    }
+    const resumesNativeSession = Boolean(input.nativeSessionId || input.record?.nativeSessionId);
+    if (!input.workbench && resumesNativeSession && !targetAdapter.capabilities.resume) {
+      throw notSupported(`Harness "${harness.targetId}" does not support resuming an existing native session.`);
+    }
+    if (!input.workbench && input.nativeSessionId) {
+      const existingOwner = this.services.vault.sessionOwner(configDigest([harness.targetId, input.nativeSessionId]));
+      if (existingOwner && caller.callerKind !== "host" && existingOwner !== callerKey(caller)) {
+        throw forbidden("Native session belongs to another caller.");
+      }
+      if (existingOwner) {
+        const existingRecord = await this.records.findByNative(harness.targetId, input.nativeSessionId);
+        if (existingRecord) requireSavedRoute(existingRecord, currentRoute);
+      }
+    }
+    let sessionProtocol: GatewayProtocol | undefined;
+    if (gateway) {
+      const supported = targetAdapter.capabilities.supportedModelProtocols ?? [];
+      const compatible = getGatewayIngressProtocols(gateway).filter(protocol => supported.includes(protocol));
+      const model = resolved.options.model;
+      let preferred: GatewayProtocol[] | undefined;
+      if (isProviderGateway(gateway)) {
+        const modelProtos = model ? collectProviderModels(gateway).find(({ id }) => id === model)?.protocols : undefined;
+        preferred = modelProtos?.length ? modelProtos : getProviderNativeProtocols(gateway);
+      } else if (isGatewayGroup(gateway)) {
+        const providersById = new Map(catalog.resources
+          .filter((r): r is ProviderGateway => r.kind === "gateway" && isProviderGateway(r))
+          .map(r => [r.id, r]));
+        const exposed = gateway.virtualModels?.filter(vm => vm.exposed !== false);
+        const targetVm = exposed?.length
+          ? exposed.find(vm => vm.id === (model ?? gateway.defaultModel)) ?? exposed[0]
+          : undefined;
+        const routes = (targetVm?.routes ?? gateway.routes).filter(r => r.enabled !== false);
+        const firstRoute = routes.find(r => providersById.has(r.gatewayId));
+        const firstTarget = firstRoute && providersById.get(firstRoute.gatewayId);
+        if (firstTarget) {
+          const epProto = resolveProviderModelEndpoint(firstTarget, firstRoute.model ?? model).endpoint.protocol;
+          preferred = [epProto, ...getProviderNativeProtocols(firstTarget).filter(p => p !== epProto)];
+        }
+      }
+      sessionProtocol = preferred?.find(protocol => compatible.includes(protocol)) ?? compatible[0];
+      if (!sessionProtocol) {
+        throw notSupported(
+          `Harness "${harness.targetId}" does not support gateway "${gateway.id}".`,
+          {
+            code: "GATEWAY_PROTOCOL_INCOMPATIBLE",
+            targetId: harness.targetId,
+            ...(gateway.protocol ? { protocol: gateway.protocol } : {}),
+            supportedProtocols: supported,
+          },
+        );
+      }
+    }
+    const workspaceRoot = input.member?.root ?? input.profileMember?.root;
+    const unlockWorkspace = workspaceRoot ? await acquireWorkspaceArtifactLock(workspaceRoot) : undefined;
+    let releaseAccountSession: (() => void) | undefined;
+    const releaseOnError = async (error: unknown): Promise<never> => {
+      releaseAccountSession?.();
+      await unlockWorkspace?.();
+      throw error;
+    };
+    const locate = async () => {
+      const location = await sessionLocation(this.services, input, destination, currentRoute, resolved.identity?.id, pool);
+      releaseAccountSession = location.releaseAccountSession;
+      if (!gateway && !pool) {
+        const { adapter, installation, environment } = location;
+        const status = await adapter.loginStatus({ installation, environment, model: resolved.options.model });
+        if (currentRoute.mode === "account") {
+          await accounts.recordLoginStatus(currentRoute.accountId, status);
+          if (status.state === "logged-out") throw accountLoginRequired(currentRoute.accountId);
+        } else if (status.state === "logged-out") {
+          throw failedPrecondition("Log in with the CLI before starting this session.", { code: DETAIL_CODES.LOGIN_REQUIRED });
+        }
+      }
+      return location;
+    };
+    const accountId = currentRoute.mode === "account" ? currentRoute.accountId : pool?.accountId;
+    const { installation, environment, harnessDir } = await (accountId
+      ? accounts.withAccountLock(accountId, locate) : locate()).catch(releaseOnError);
+    const skippedSkills = targetAdapter.capabilities.skills === true ? [] :
+      resolved.tools.flatMap(({ tool }) => tool.kind === "skill" ? [tool.targetId] : []);
+    const toolsToFreeze = skippedSkills.length ? resolved.tools.filter(({ tool }) => tool.kind !== "skill") : resolved.tools;
+    const frozen = await this.services.freeze(toolsToFreeze, caller, input.member ? workspacePaths(input.member.root).runs : undefined)
+      .catch(releaseOnError);
+    let pluginLease: PluginLease | undefined;
+    let gatewayLeaseId: string | undefined;
+    let modelEndpoint: HarnessModelEndpoint | undefined;
+    let invalidatedReason: string | null = null;
+    const invalidationListeners = new Set<(reason: string) => void>();
+    let offPluginExit: (() => void) | undefined;
+    let claimed = false;
+
+    const cleanupPreClaim = async () => {
+      releaseAccountSession?.();
+      offPluginExit?.();
+      offPluginExit = undefined;
+      invalidationListeners.clear();
+      try {
+        if (gatewayLeaseId && pluginLease) {
+          const leaseId = gatewayLeaseId;
+          gatewayLeaseId = undefined;
+          try {
+            await pluginLease.call(
+              "gateway.revokeEndpoint",
+              { leaseId },
+              { callerKind: "plugin", callerId: "vortex.core" },
+            );
+          } catch {}
+        }
+      } finally {
+        try {
+          if (pluginLease) {
+            const lease = pluginLease;
+            pluginLease = undefined;
+            lease.release();
+          }
+        } finally {
+          await this.services.release(frozen.id, caller).catch(() => {});
+        }
+      }
+    };
+
+    try {
+      if (gateway && isExternalGateway(gateway)) {
+        modelEndpoint = buildExternalGatewayEndpoint(gateway, this.services.vault);
+      } else if (gateway) {
+        if (!this.services.gatewayProvider || !this.services.leasePlugin) {
+          throw failedPrecondition("Model gateway service is unavailable.", { code: DETAIL_CODES.GATEWAY_PROVIDER_UNAVAILABLE });
+        }
+        const providerId = this.services.gatewayProvider();
+        pluginLease = await this.services.leasePlugin(providerId);
+        offPluginExit = pluginLease.onExit(() => {
+          if (invalidatedReason !== null) return;
+          invalidatedReason = `Gateway plugin "${providerId}" exited.`;
+          for (const listener of [...invalidationListeners]) {
+            try {
+              listener(invalidatedReason);
+            } catch {}
+          }
+          invalidationListeners.clear();
+        });
+        const issued = await pluginLease.call<{ leaseId?: unknown; endpoint?: unknown }>(
+          "gateway.issueEndpoint",
+          { gatewayId: gateway.id, targetId: harness.targetId, protocol: sessionProtocol!,
+            ...(resolved.identity && { identityId: resolved.identity.id }),
+            workspaceId: input.member?.registration.id ?? input.profileMember?.workspaceId,
+            memberId: input.member?.member.id ?? input.profileMember?.memberId,
+            workspacePath: await realpath(workspaceRoot ?? input.cwd).catch(() => workspaceRoot ?? input.cwd) },
+          { callerKind: "plugin", callerId: "vortex.core" },
+        );
+        if (typeof issued?.leaseId === "string" && issued.leaseId.trim()) {
+          gatewayLeaseId = issued.leaseId.trim();
+        }
+        if (!gatewayLeaseId) {
+          throw failedPrecondition("Gateway plugin returned a missing leaseId.", {
+            code: "GATEWAY_ENDPOINT_INVALID",
+            gatewayId: gateway.id,
+          });
+        }
+        modelEndpoint = validateIssuedGatewayEndpoint(gateway, issued.endpoint, sessionProtocol!);
+        if (invalidatedReason !== null) {
+          throw unavailable(invalidatedReason);
+        }
+      }
+
+      const recordId = input.record?.id ?? randomUUID();
+      const previous = this.active.get(recordId);
+      if (previous && previous.release !== replacing) {
+        throw busy("This session record is already open.");
+      }
+      let egress: HarnessEgress | undefined;
+      const release = async () => {
+        if (active.released) return;
+        active.released = true;
+        releaseAccountSession?.();
+        offPluginExit?.();
+        offPluginExit = undefined;
+        invalidationListeners.clear();
+        try {
+          if (gatewayLeaseId && pluginLease) {
+            const leaseId = gatewayLeaseId;
+            gatewayLeaseId = undefined;
+            try {
+              await pluginLease.call(
+                "gateway.revokeEndpoint",
+                { leaseId },
+                { callerKind: "plugin", callerId: "vortex.core" },
+              );
+            } catch {}
+          }
+        } finally {
+          try {
+            if (pluginLease) {
+              const lease = pluginLease;
+              pluginLease = undefined;
+              lease.release();
+            }
+          } finally {
+            if (this.active.get(recordId) === active) {
+              if (previous && !previous.released) this.active.set(recordId, previous);
+              else this.active.delete(recordId);
+            }
+            try { await egress?.release(); }
+            finally {
+              try { if (!input.workbench) await this.services.memberKeys.revoke(recordId); }
+              finally { await this.services.release(frozen.id, caller); }
+            }
+          }
+        }
+      };
+      const memberId = input.member?.member.id ?? input.profileMember?.memberId;
+      const workspaceId = input.member?.registration.id ?? input.profileMember?.workspaceId;
+      const active: ActiveRecord = { release, workspaceId, memberId, pending: Boolean(input.handoff || input.poolSwitch) };
+      this.active.set(recordId, active);
+      claimed = true;
+      const onInvalidated: SessionPlan["onInvalidated"] = gateway
+        ? (listener) => {
+            if (invalidatedReason !== null) {
+              listener(invalidatedReason);
+              return () => {};
+            }
+            invalidationListeners.add(listener);
+            return () => {
+              invalidationListeners.delete(listener);
+            };
+          }
+        : undefined;
+      try {
+        const registered = input.member ?? (input.profileMember && await memberWorkspace(this.services.home, input.profileMember.workspaceId));
+        const registeredRoot = registered && await realpath(registered.root);
+        const workspace = registered && registeredRoot && memberId ? await prepareWorkspaceSandbox(registeredRoot, registered.workspace,
+          memberId, harnessDir, environment, this.services.home, this.services.privateRoot, installation.kind,
+          harness.targetId === "codex-cli" && !environment?.configDir,
+          !input.omitTools && !input.assessmentWorkspace && resolved.options.permissionMode === "read-only",
+          input.hostMcp ? join(this.services.privateRoot, "members", recordId + ".key") : undefined) : undefined;
+        const spawnPrefix = 'workspaceSandboxLaunch' in targetAdapter.capabilities && targetAdapter.capabilities.workspaceSandboxLaunch === true;
+        egress = await prepareHarnessEgress(this.services.network, destination.entry, installation.kind, workspace?.environment ?? environment,
+          this.services.privateRoot, { workspace, spawnPrefix });
+        const plan = await this.finish(
+          input, destination, egress, harnessDir,
+          resolved, frozen, recordId, release, currentRoute, targetAdapter.capabilities, modelEndpoint, onInvalidated, accountId, pool?.accountFingerprint,
+        );
+        if (skippedSkills.length) (plan.warnings ??= []).push({
+          code: "ADAPTER_SKILLS_UNSUPPORTED",
+          message: `Harness "${harness.targetId}" does not support mounting skills: ${skippedSkills.join(", ")}.`,
+        });
+        if (accountId) {
+          plan.serializeOpen = work => accounts.withAccountLock(accountId, async () => {
+            const identity = await readResource(this.services.home, "identity", resolved.identity!.id).catch(error => {
+              if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+            });
+            requireSameSessionRoute(currentRoute, resolveSessionRoute(identity?.kind === "identity" ? identity : undefined));
+            const record = await accounts.resolveAccount(targetAdapter.targetId, accountId);
+            if (record.lastAuthState === "logged-out" || (pool && record.enabled === false)) throw accountLoginRequired(accountId);
+            if (pool) {
+              const latest = await readResource(this.services.home, "harness", harness.id);
+              if (identity?.kind !== "identity" || identity.harness !== harness.id || latest.kind !== "harness" ||
+                  latest.targetId !== harness.targetId || latest.entryPath !== harness.entryPath)
+                throw failedPrecondition("The original Harness installation changed.", { code: DETAIL_CODES.LOCATION_REMOVED });
+              if (previousPool && input.member) {
+                const member = await this.currentPoolMember(input, previousPool.memberRoot);
+                if (!isDeepStrictEqual(member?.group.sharedTools, input.member.group.sharedTools) ||
+                    !isDeepStrictEqual(member?.member.tools, input.member.member.tools))
+                  throw failedPrecondition("The member tool authorization changed during session startup.");
+              }
+              if (record.accountFingerprint !== pool.accountFingerprint ||
+                  (pool.accountFingerprint && targetAdapter.readAccountFingerprint &&
+                    await this.readPoolFingerprint(targetAdapter, accountId) !== pool.accountFingerprint))
+                throw failedPrecondition("The Harness account login changed during session startup.");
+            }
+            return work();
+          });
+        }
+        if (pool && !input.workbench) {
+          const binding = pool;
+          if (continuation) plan.continuation = continuation;
+          plan.prepareNextTurn = async current => {
+            const decision = await accounts.resolvePool(harness.targetId);
+            if (decision.selectedAccountId === binding.accountId && current.quotaScopeIsCurrent() &&
+                await this.poolLoginMatches(binding, targetAdapter, harness.id, current.command) && current.quotaScopeIsCurrent()) return;
+            if (current.command) throw failedPrecondition("The current account is unavailable for native commands.");
+            const { state } = await current.session.status();
+            if (state !== "idle" && state !== "error") throw busy("The current account session is active.");
+            return this.planInput({ ...input, record: undefined, nativeSessionId: undefined, handoff: undefined,
+              poolSwitch: true, predecessorRecordId: current.recordId }, undefined, {
+              session: current.session, recordId: current.recordId, harnessId: harness.id,
+              targetId: harness.targetId, memberRoot: registeredRoot,
+            });
+          };
+        }
+        return plan;
+      } catch (error) {
+        await release();
+        throw error;
+      }
+    } catch (error) {
+      if (!claimed) await cleanupPreClaim();
+      throw error;
+    } finally {
+      await unlockWorkspace?.();
+    }
+  }
+
+  private async currentPoolMember(input: Input, originalRoot: string | undefined): Promise<Input["member"]> {
+    const saved = input.member;
+    if (!saved) return;
+    if (!this.services.canOpenMember(input.caller)) throw forbidden("Member sessions require an official project-group capability.");
+    const fresh = await workspaceMember(this.services.home, saved.registration.id, saved.member.id);
+    if (fresh.root !== saved.root || await realpath(fresh.root).catch(() => undefined) !== originalRoot ||
+        fresh.member.identity !== input.ref.identity || fresh.member.harness !== input.ref.harness)
+      throw failedPrecondition("The original member assignment changed.", { code: DETAIL_CODES.SESSION_ROUTE_CHANGED });
+    return fresh;
+  }
+
+  private async readPoolFingerprint(adapter: HarnessAdapter, accountId: string): Promise<string | null> {
+    const configDir = await existingAccountDir(this.services.privateRoot, adapter.targetId, accountId).catch(() => undefined);
+    return configDir && adapter.readAccountFingerprint
+      ? adapter.readAccountFingerprint({ environment: { configDir } }).catch(() => null) : null;
+  }
+
+  private async poolLoginMatches(binding: PoolBinding, adapter: HarnessAdapter, harnessId: string, command: boolean): Promise<boolean> {
+    const { accountId, accountFingerprint } = binding;
+    const account = await this.services.accounts.resolveAccount(adapter.targetId, accountId);
+    if (account.enabled === false || account.lastAuthState === "logged-out" || account.accountFingerprint !== accountFingerprint) return false;
+    if (!command && accountFingerprint && adapter.readAccountFingerprint)
+      return await this.readPoolFingerprint(adapter, accountId) === accountFingerprint;
+    const status = await this.services.accounts.status({ accountId, harnessId, refresh: true });
+    return status.accountFingerprint === accountFingerprint && status.supported &&
+      (command ? status.state === "logged-in" : status.state !== "logged-out");
+  }
+
+  private async poolContinuation(input: Input, adapter: HarnessAdapter, installation: HarnessInstallation,
+    record?: SessionRecord, live?: HarnessSession): Promise<string | undefined> {
+    const liveHistory = continuationFromHistory(await live?.history?.({ limit: poolHistoryLimit }).catch(() => undefined));
+    if (liveHistory) return liveHistory;
+    if (!record?.nativeSessionId || !adapter.readHistory) return;
+    const { home, privateRoot } = this.services;
+    const accountId = savedPoolAccountId(record);
+    const member = input.profileMember ?? (input.member && {
+      workspaceId: input.member.registration.id, memberId: input.member.member.id,
+    });
+    const expected = member
+      ? memberAccountProfile(privateRoot, record.targetId, member.workspaceId, member.memberId, accountId)
+      : poolAccountProfile(home, record.targetId, id(record.identity, "identity"), accountId);
+    if (record.harnessDir !== expected || !await existingQuotaProfile(member ? privateRoot : home, expected)) return;
+    const history = await (async () => {
+      const identityProfileDir = await existingAccountDir(privateRoot, record.targetId, accountId);
+      if (!identityProfileDir) return;
+      const { environment } = await adapter.resolveLocation({ installation, harnessDir: expected, identityProfileDir });
+      return adapter.readHistory!({ entryPath: installation.entryPath, environment, cwd: input.cwd,
+        nativeSessionId: checkNativeSessionId(record.nativeSessionId), limit: poolHistoryLimit });
+    })().catch(() => undefined);
+    return continuationFromHistory(history);
+  }
+  private async workbenchResume({ record, workspace, cwd: externalCwd, owner }: IndexedSessionRecord, caller: RpcCallContext): Promise<Input> {
+    if (!record.nativeSessionId) throw failedPrecondition("The record has no native session ID.");
+    const saved = object(record["x-vortex"] ?? {}, "record configuration");
+    const boundOwner = this.services.vault.sessionOwner(configDigest([record.targetId, record.nativeSessionId]));
+    const sourceOwner = owner ?? saved.sessionOwner;
+    if (!boundOwner) throw failedPrecondition("The original native session binding is missing.",
+      { code: DETAIL_CODES.SESSION_RECORD_MISSING, recordId: record.id });
+    if ((sourceOwner !== undefined && sourceOwner !== boundOwner) ||
+        (sourceOwner === undefined && boundOwner.startsWith("plugin:") && typeof saved.ownerPluginId === "string" &&
+          boundOwner !== "plugin:" + saved.ownerPluginId)) {
+      throw conflict("The session record disagrees with its native owner.", { code: DETAIL_CODES.SESSION_RECORD_CONFLICT, recordId: record.id });
+    }
+    const savedCwd = workspace ? saved.cwd ?? record.cwd : externalCwd;
+    if (typeof savedCwd !== "string" || !savedCwd.trim()) throw failedPrecondition("The original session directory was not recorded.");
+    const cwd = workspace ? resolve(workspace.root, savedCwd) : savedCwd;
+    if (!isAbsolute(cwd)) throw invalidArgument("Record cwd must be absolute.");
+    return { caller, ref: reference(record), record, cwd: await existingLocation(workspace?.root ?? cwd, cwd), profileMember: workspace &&
+      { root: workspace.root, workspaceId: workspace.id, memberId: workspace.memberId },
+      workbench: true, extra: {}, omitTools: false, hostMcp: false,
+      ...(saved.assessmentWorkspace === true && { assessmentWorkspace: true }) };
+  }
+
+  private async input(params: Record<string, unknown>, caller: RpcCallContext, mode: "open" | "openMember" | "resume"): Promise<Input> {
+    directCaller(caller);
+    fields(params, mode === "open" ? ["identity", "harness", "cwd", "extra", "hostMcp", "nativeSessionId", "omitTools", "handoff", "relayThreadId", "assessmentWorkspace", "predecessorRecordId"] : mode === "openMember"
+      ? ["workspaceId", "memberId", "extra", "hostMcp", "handoff", "predecessorRecordId"] : ["workspaceId", "memberId", "recordId"]);
+    const predecessorRecordId = params.predecessorRecordId;
+    if (predecessorRecordId !== undefined) {
+      if (!this.services.canOpenMember(caller)) throw forbidden("Session predecessors require the official groups capability.");
+      if (!isSessionRecordId(predecessorRecordId)) throw invalidArgument("Invalid predecessorRecordId.");
+    }
+    let handoff: Input["handoff"];
+    if (params.handoff !== undefined) {
+      if (!this.services.canOpenMember(caller)) throw forbidden("Private handoff requires the official groups capability.");
+      const input = object(params.handoff, "handoff");
+      fields(input, ["previousRecordId", "prompt"]);
+      const prompt = string(input.prompt, "handoff prompt");
+      if (prompt.length > 12_000) throw invalidArgument("Handoff prompt is too long.");
+      const previousRecordId = input.previousRecordId;
+      if (previousRecordId !== undefined && !isSessionRecordId(previousRecordId)) throw invalidArgument("Invalid handoff.previousRecordId.");
+      if (predecessorRecordId && previousRecordId && predecessorRecordId !== previousRecordId)
+        throw invalidArgument("predecessorRecordId and handoff.previousRecordId must match.");
+      if (mode === "openMember" && !previousRecordId && !predecessorRecordId)
+        throw invalidArgument("A member handoff requires a previous record.");
+      handoff = { prompt, previousRecordId };
+    }
+    let rawExtra: Record<string, unknown>;
+    try { rawExtra = object(params.extra === undefined ? {} : params.extra, "extra"); }
+    catch { throw invalidArgument("extra must be an object."); }
+    fields(rawExtra, ["model", "reasoningEffort", "systemPrompt", "tools", "title", "contextWindowTokens"]);
+    const { contextWindowTokens } = rawExtra;
+    if (contextWindowTokens !== undefined &&
+        (typeof contextWindowTokens !== "number" || !Number.isSafeInteger(contextWindowTokens) || contextWindowTokens <= 0)) {
+      throw invalidArgument("extra.contextWindowTokens must be a positive safe integer.");
+    }
+    let title: string | undefined;
+    if (rawExtra.title !== undefined) {
+      if (typeof rawExtra.title !== "string") throw invalidArgument("extra.title must be a non-empty string.");
+      const normalized = rawExtra.title.replace(/[\r\n\u0000-\u001f\u007f]+/g, " ").replace(/\s+/g, " ").trim();
+      if (!normalized) throw invalidArgument("extra.title must be a non-empty string.");
+      title = Array.from(normalized).slice(0, 120).join("");
+    }
+    const { title: _ignoredTitle, ...extraWithoutTitle } = rawExtra;
+    let extra = extraWithoutTitle as IdentityExtra;
+    if (extra.tools !== undefined && !Array.isArray(extra.tools)) throw invalidArgument("extra.tools must be an array.");
+    if (mode === "open") {
+      const cwd = string(params.cwd, "cwd");
+      if (!isAbsolute(cwd)) throw invalidArgument("cwd must be absolute.");
+      let nativeSessionId: string | undefined;
+      if (params.nativeSessionId !== undefined) {
+        if (handoff || predecessorRecordId) throw invalidArgument("Handoff and session predecessors require a new session.");
+        nativeSessionId = string(params.nativeSessionId, "nativeSessionId").trim();
+        if (
+          nativeSessionId.length > 256 ||
+          nativeSessionId === "." ||
+          nativeSessionId === ".." ||
+          /[\\/\u0000-\u001f\u007f-\u009f]/.test(nativeSessionId)
+        ) {
+          throw invalidArgument("Invalid nativeSessionId.");
+        }
+      }
+      const relayThreadId = params.relayThreadId === undefined ? undefined : id(params.relayThreadId, "relayThreadId");
+      if (relayThreadId && !this.services.canOpenMember(caller)) throw forbidden("Relay sessions require an official project-group capability.");
+      const hostMcp = parseHostMcpParam(params.hostMcp, relayThreadId === undefined ? "hikoo-secretary" : "hikoo-relay");
+      if (hostMcp && !this.services.canOpenMember(caller)) throw forbidden("Host MCP sessions require an official project-group capability.");
+      if (params.omitTools !== undefined && typeof params.omitTools !== "boolean") throw invalidArgument("omitTools must be a boolean.");
+      if (params.assessmentWorkspace !== undefined) {
+        const canAssess = this.services.canOpenAssessment
+          ? this.services.canOpenAssessment(caller)
+          : caller.callerKind === "plugin" && Boolean(caller.callerPrivileges?.includes("evaluation"));
+        if (!canAssess) throw forbidden("Assessment workspaces require an official evaluation capability.");
+        if (params.assessmentWorkspace !== true || nativeSessionId || params.omitTools || handoff || relayThreadId) {
+          throw invalidArgument("Expected a new assessment workspace without host MCP.");
+        }
+      }
+      validateHostMcpOptions(hostMcp, params);
+      return { caller, ref: reference(params), cwd, extra, title, ...(nativeSessionId ? { nativeSessionId } : {}),
+        hostMcp, relayThreadId, omitTools: params.omitTools === true, handoff, predecessorRecordId,
+        ...(params.assessmentWorkspace === true && { assessmentWorkspace: true }) };
+    }
+    if ((params.workspaceId === undefined) !== (params.memberId === undefined)) throw invalidArgument("workspaceId and memberId must be supplied together.");
+    if (params.workspaceId !== undefined && !this.services.canOpenMember(caller)) throw forbidden("Member sessions require an official project-group capability.");
+    const member = params.workspaceId === undefined ? undefined : await workspaceMember(this.services.home,
+      id(params.workspaceId, "workspaceId"), id(params.memberId, "memberId"));
+    if (mode === "openMember" && !member) throw invalidArgument("A workspace and member are required.");
+    const record = mode === "resume" ? await this.records.find(string(params.recordId, "recordId"), caller,
+      member?.registration.id, member?.member.id) : undefined;
+    if (record) {
+      const owner = this.services.vault.sessionOwner(configDigest([record.targetId, record.nativeSessionId]));
+      if (caller.callerKind !== "host" && owner !== callerKey(caller)) throw forbidden("Session record belongs to another caller.");
+    }
+    const saved = record ? object(record["x-vortex"] ?? {}, "record configuration") : undefined;
+    if (saved?.extra !== undefined) extra = object(saved.extra, "record extra") as IdentityExtra;
+    const cwd = member ? resolve(member.root, saved?.cwd === undefined ? member.member.cwd ?? "." : string(saved.cwd, "record cwd")) : string(record?.cwd, "record cwd");
+    if (member && !isPathWithin(member.root, cwd)) throw invalidArgument("Member cwd must stay inside its workspace.");
+    const hostMcp = mode === "resume"
+      ? parseSavedHostMcp(saved?.hostMcp)
+      : parseHostMcpParam(params.hostMcp, "hikoo-group-chat");
+    if (hostMcp && !this.services.canOpenMember(caller)) throw forbidden("Host MCP sessions require an official project-group capability.");
+    if (saved) validateHostMcpOptions(hostMcp, saved);
+    if (hostMcp === "hikoo-secretary" && member)
+      throw invalidArgument("Secretary host MCP cannot be used on a member session.");
+    if (hostMcp === "hikoo-group-chat" && !member) throw invalidArgument("Group chat host MCP requires a member session.");
+    if (hostMcp === "hikoo-relay" && (member || !isValidHikooId(saved?.relayThreadId)))
+      throw invalidArgument("Relay host MCP requires a relay thread session.");
+    return { caller, ref: reference(record ?? member!.member), cwd, extra, title: mode === "resume" ? undefined : title,
+      member, record, hostMcp, omitTools: saved?.omitTools === true, handoff, predecessorRecordId,
+      ...(saved?.assessmentWorkspace === true && { assessmentWorkspace: true }) };
+  }
+  private async finish(input: Input, destination: SessionDestination, egress: HarnessEgress, harnessDir: string,
+    { options, tools, identity, gateway }: Pick<ReturnType<typeof resolveIdentity>, "options" | "tools" | "identity" | "gateway">,
+    frozen: Awaited<ReturnType<typeof freezeTools>>, recordId: string, release: () => Promise<void>,
+    route: SessionRoute, { quotaBuckets, contextWindowOverride }: HarnessCapabilities, modelEndpoint?: HarnessModelEndpoint,
+    onInvalidated?: SessionPlan["onInvalidated"], accountId?: string, accountFingerprint?: string): Promise<SessionPlan> {
+    const mcpServers = await this.services.servers(frozen, destination);
+    const env = egress.environment.env;
+    if (egress.wrapMcpCommand && env?.HIKOO_SANDBOX_TMP_ROOT && env.TMPDIR) {
+      const playwright = mcpServers.filter(isPlaywrightMcpServer);
+      if (playwright.length) {
+        await privateDirectory(join(env.HIKOO_SANDBOX_TMP_ROOT, "pw-home"));
+        const defaults = { HOME: join(env.TMPDIR, "pw-home"), PLAYWRIGHT_BROWSERS_PATH: playwrightBrowsersPath() };
+        const keys = ["TMPDIR", "TMP", "TEMP", ...workspaceSandboxEnvKeys, "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY"];
+        const inherited = Object.fromEntries(keys.filter(key => env[key] !== undefined).map(key => [key, env[key]]));
+        for (const server of playwright)
+          server.command = await egress.wrapMcpCommand(server.command, { ...defaults, ...inherited }, server.env);
+      }
+    }
+    const warnings: NonNullable<SessionPlan["warnings"]> = egress.warning ? [egress.warning] : [];
+    const { quotaBucket: savedBucket, ...saved } = (input.record?.["x-vortex"] ?? {}) as Record<string, unknown>;
+    const { permissionMode, contextWindowTokens, ...modelOptions } = options;
+    const effectiveModel = options.model ?? modelEndpoint?.defaultModelId;
+    const endpointModel = modelEndpoint?.models?.find(({ id }) => id === effectiveModel);
+    const explicitOverride = contextWindowOverride === true ? contextWindowTokens : undefined;
+    const configuredContextWindowTokens = explicitOverride ?? endpointModel?.contextLength;
+    const requestModel = gateway && isExternalGateway(gateway)
+      ? endpointModel?.requestModel ?? effectiveModel
+      : effectiveModel;
+    const bucket = route.mode === "native" && quotaBuckets === "model-family"
+      ? normalizeModelFamilyBucket(effectiveModel) ?? (isValidQuotaBucket(savedBucket) ? savedBucket : undefined) : undefined;
+    let ownerPluginId: string | undefined;
+    if (input.member || input.hostMcp) {
+      ownerPluginId = typeof saved.ownerPluginId === "string" ? saved.ownerPluginId
+        : input.hostMcp ? this.services.memberOwner(input.caller) : input.caller.callerId;
+      if (input.hostMcp && (!this.services.canOpenMember({ callerKind: "plugin", callerId: ownerPluginId }) ||
+        (input.caller.callerKind !== "host" && ownerPluginId !== input.caller.callerId))) throw forbidden("Invalid host MCP owner.");
+      if (input.hostMcp) {
+        if (mcpServers.some((m) => m.name === input.hostMcp)) warnings.push({ code: "HOST_MCP_NAME_CONFLICT" });
+        else {
+          const scope = input.member ? "member" : input.hostMcp === "hikoo-relay" ? "relay" : "secretary";
+          const key = await this.services.memberKeys.issue({
+            scope, workspaceId: input.member?.registration.id ?? "", memberId: input.member?.member.id ?? "",
+            recordId, ownerPluginId, hostMcpName: input.hostMcp,
+          }, input.member?.root);
+          mcpServers.push({ name: input.hostMcp, transport: "stdio", command: process.execPath,
+            args: [unpackedPath(fileURLToPath(new URL("./host-mcp.mjs", import.meta.url)))],
+            env: { ELECTRON_RUN_AS_NODE: "1", HIKOO_MEMBER_KEY_FILE: key.file,
+              HIKOO_HOST_MCP_NAME: input.hostMcp,
+              ...(this.services.daemonEndpoint && { HIKOO_DAEMON_ENDPOINT: this.services.daemonEndpoint }) } });
+        }
+      }
+    }
+    const resolvedTools = tools.map(({ tool: { kind, targetId, digest } }) => ({ kind, targetId, digest }))
+      .sort((a, b) => {
+        const left = a.kind + ":" + a.targetId, right = b.kind + ":" + b.targetId;
+        return left < right ? -1 : left > right ? 1 : 0;
+      });
+    const predecessorRecordId = input.predecessorRecordId ?? input.handoff?.previousRecordId;
+    const previousRecordId = (input.handoff || input.poolSwitch) && predecessorRecordId;
+    const record: SessionRecord = { ...input.record, id: recordId, ...input.ref, harnessId: destination.harness.id,
+      targetId: destination.harness.targetId, harnessDir, nativeSessionId: input.record?.nativeSessionId ?? input.nativeSessionId ?? "",
+      createdAt: input.record?.createdAt ?? new Date().toISOString(),
+      ...(input.title ? { title: input.title } : {}),
+      "x-vortex": { ...saved, cwd: input.cwd, extra: input.extra, hostMcp: input.hostMcp, ownerPluginId, route, resolvedTools,
+        ...(route.mode === "account-pool" && { resolvedAccountId: accountId, resolvedAccountFingerprint: accountFingerprint }),
+        ...(bucket && { quotaBucket: bucket }),
+        ...(!input.record && { attachedNative: Boolean(input.nativeSessionId) }),
+        ...(input.relayThreadId && { relayThreadId: input.relayThreadId }),
+        ...(predecessorRecordId && predecessorRecordId !== recordId && { predecessorRecordId }),
+        ...(input.omitTools ? { omitTools: true } : {}),
+        ...(input.assessmentWorkspace && { assessmentWorkspace: true }) } };
+    const bindNative = input.workbench && input.record ? undefined : async (nativeSessionId: string) => {
+      const key = configDigest([record.targetId, nativeSessionId]);
+      const owner = this.services.vault.sessionOwner(key);
+      if (input.workbench && owner) throw conflict("The native session acquired a record during startup. Retry from the original record.",
+        { code: DETAIL_CODES.SESSION_RECORD_CONFLICT });
+      if (!owner) await this.services.vault.claimSession(key, callerKey(input.caller));
+      else if (input.caller.callerKind !== "host" && owner !== callerKey(input.caller)) throw forbidden("Native session belongs to another caller.");
+      (record["x-vortex"] as Record<string, unknown>).sessionOwner = owner ?? callerKey(input.caller);
+      record.nativeSessionId = nativeSessionId;
+      await this.records.save(record, input.caller, input.cwd, input.member ? { root: input.member.root,
+        memberId: input.member.member.id, previousRecordId } : undefined);
+      const active = this.active.get(recordId);
+      if (active) active.pending = false;
+    };
+    const member = input.member;
+    const rollbackOpen = member && previousRecordId
+      ? () => this.records.restoreCurrent(member.root, member.member.id, recordId, previousRecordId)
+      : undefined;
+    const extraDirs = input.member ? await collectMemberExtraDirs(input.member, input.cwd) : [];
+    const quotaScope: SessionPlan["quotaScope"] = accountId ? { scope: "account", scopeId: accountId,
+      ...(accountFingerprint && { accountFingerprint }) }
+      : route.mode === "native" ? { scope: "harness", scopeId: destination.harness.id, ...(bucket && { bucket }) } : undefined;
+    const workspacePath = member?.root ?? input.profileMember?.root ?? input.cwd;
+    return {
+      targetId: record.targetId,
+      recordId,
+      warnings,
+      usageAttribution: {
+        workspaceId: member?.registration.id ?? input.profileMember?.workspaceId,
+        memberId: member?.member.id ?? input.profileMember?.memberId,
+        identityId: identity?.id, harnessId: record.harnessId, targetId: record.targetId,
+        routeMode: route.mode === "account-pool" ? "account" : route.mode, ...(route.mode === "gateway" && { gatewayId: route.gatewayId }),
+        ...(accountId !== undefined && { accountId }),
+        workspacePath: await realpath(workspacePath).catch(() => workspacePath), recordId, configuredModel: effectiveModel,
+      },
+      workbenchMeta: {
+        identityId: identity?.id,
+        harnessId: destination.harness.id,
+        identityName: identity?.name ?? destination.harness.label ?? destination.harness.name,
+        supplySummary: route.mode === "gateway" ? gateway?.name ?? route.gatewayId
+          : accountId ?? "native",
+        toolCount: frozen.skills.length + frozen.mcp.length,
+      },
+      ...(quotaScope && { quotaScope }),
+      ...(configuredContextWindowTokens !== undefined && { configuredContextWindowTokens }),
+      options: {
+        ...modelOptions,
+        ...(contextWindowOverride === true && configuredContextWindowTokens !== undefined && { contextWindowTokens: configuredContextWindowTokens }),
+        ...(!input.omitTools && !input.assessmentWorkspace && permissionMode && { permissionMode }),
+        ...(input.omitTools ? { omitTools: true } : {}),
+        ...(input.title ? { title: input.title } : {}),
+        ...(requestModel ? { model: requestModel } : {}),
+        ...(modelEndpoint ? { modelEndpoint } : {}),
+        environment: egress.environment,
+        entryPath: egress.entryPath,
+        cwd: input.cwd,
+        ...(input.assessmentWorkspace && { assessmentWorkspace: true }),
+        ...(extraDirs.length ? { extraDirs } : {}),
+        action: input.record || input.nativeSessionId ? "resume" : "new",
+        nativeSessionId: input.record?.nativeSessionId ?? input.nativeSessionId,
+        skills: frozen.skills.map((s) => {
+          const source = tools.find(({ tool }) => tool.kind === "skill" && tool.id === s.id)?.tool;
+          const text = source?.description?.replace(/[\p{Cc}\u2028\u2029]+/gu, " ").trim() ?? "";
+          const description = Array.from(text).slice(0, 160).join("");
+          return { name: s.targetId, dirPath: s.path, entryFile: join(s.path, "SKILL.md"),
+            ...(description && description !== s.targetId ? { description } : {}) };
+        }),
+        mcpServers,
+      },
+      bindNative,
+      rollbackOpen,
+      initialPrompt: input.handoff?.prompt,
+      release,
+      ...(egress.fallback ? { retryOnLaunchError: (error: unknown, options: HarnessSessionOptions) => {
+        const fallback = egress.fallback?.(error);
+        if (!fallback) return;
+        warnings.push(fallback.warning);
+        return { ...options, entryPath: fallback.entryPath, environment: fallback.environment };
+      } } : {}),
+      ...(onInvalidated ? { onInvalidated } : {}),
+    };
+  }
+}

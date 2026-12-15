@@ -1,0 +1,445 @@
+[
+  {
+    "path": "gateways/local-models.json",
+    "data": {
+      "specVersion": "1.1", "entryKind": "external", "protocol": "openai-responses",
+      "endpoint": "http://127.0.0.1:9000/v1/", "name": "Local models", "defaultModel": "example-model",
+      "models": [{ "id": "example-model", "requestModel": "example-v2", "contextLength": 32768, "maxOutputTokens": 8192 }],
+      "apiKey": { "$secret": "gateway/local-models/apiKey" }, "x-example": { "region": "local" }
+    },
+    "readable": true
+  },
+  {
+    "path": "gateways/legacy-group.json",
+    "data": { "specVersion": "1", "entryKind": "group", "protocol": "openai-chat", "routes": [{ "gatewayId": "primary-provider" }] },
+    "readable": true
+  },
+  {
+    "path": "gateways/model-group.json",
+    "data": { "specVersion": "1", "entryKind": "group", "routes": [{ "gatewayId": "primary-provider" }] },
+    "readable": true
+  },
+  {
+    "path": "gateways/local-messages.json",
+    "data": { "specVersion": "1", "entryKind": "external", "protocol": "anthropic-messages", "endpoint": "http://127.0.0.1:9000" },
+    "readable": true
+  },
+  {
+    "path": "gateways/invalid-query.json",
+    "data": { "specVersion": "1", "entryKind": "external", "protocol": "openai-chat", "endpoint": "https://example.org/v1?flag" },
+    "readable": false
+  },
+  {
+    "path": "user-tags.json", "definition": "userTags",
+    "data": { "specVersion": "1", "items": { "session:example-session": ["Reviewed"] }, "x-example": { "color": "green" } },
+    "readable": true
+  },
+  {
+    "path": "network-routing.json", "definition": "networkRouting",
+    "data": {
+      "specVersion": "1", "defaultNodeId": "system",
+      "nodes": [{ "id": "office", "name": "Office", "protocol": "socks5", "host": "proxy.example.org", "port": 1080 }],
+      "rules": [{ "id": "office-rule", "kind": "custom", "label": "Office", "domains": ["*.example.org"], "nodeId": "office" }]
+    },
+    "readable": true
+  },
+  {
+    "path": "echoes/sources.json", "definition": "echoSources",
+    "data": { "specVersion": "1", "includeStandalone": true, "includeNative": false, "disabledWorkspaces": ["private"] },
+    "readable": true
+  },
+  {
+    "path": "echoes/meta.json", "definition": "echoMeta",
+    "data": { "specVersion": "1", "entries": { "example-session": { "note": "Design review", "updatedAt": "2026-12-13T12:00:00Z" } } },
+    "readable": true
+  },
+  {
+    "path": "knowledge/decisions.md", "definition": "knowledgeFrontmatter",
+    "contents": "---\nsource: manual\ncreatedAt: \"2026-12-13T12:00:00Z\"\nx-example: green\n---\n\n# Design decisions\n\nAdopt the public gateway format.\n",
+    "readable": true
+  },
+  {
+    "path": "historian.json", "definition": "historian",
+    "data": { "specVersion": "1", "enabled": true, "identityId": "daily", "autoIntervalMinutes": 45 },
+    "readable": true
+  },
+  {
+    "path": "skills/hello/SKILL.md",
+    "contents": "---\nname: Hello\ndescription: Print a greeting\n---\nHello\n",
+    "readable": true
+  },
+  {
+    "path": "skills/minimal/SKILL.md",
+    "contents": "Hello\n",
+    "readable": true,
+    "warnings": [
+      "name",
+      "description"
+    ]
+  },
+  {
+    "path": "mcp/writer.json",
+    "data": {
+      "specVersion": "1",
+      "command": "writer",
+      "args": [
+        "serve"
+      ],
+      "env": {
+        "TOKEN": {
+          "$secret": "mcp/writer/TOKEN"
+        }
+      }
+    },
+    "readable": true
+  },
+  {
+    "path": "mcp/notes.json",
+    "data": {
+      "specVersion": "1.1",
+      "type": "http",
+      "url": "https://example.org/mcp",
+      "x-demo": {
+        "color": "green"
+      }
+    },
+    "readable": true
+  },
+  {
+    "path": "combinations/daily.json",
+    "data": {
+      "specVersion": "1",
+      "name": "Daily",
+      "items": [
+        {
+          "kind": "skill",
+          "id": "hello"
+        },
+        {
+          "kind": "mcp",
+          "id": "writer"
+        }
+      ]
+    },
+    "readable": true
+  },
+  {
+    "path": "harnesses/local.json",
+    "data": {
+      "specVersion": "1",
+      "id": "local",
+      "targetId": "codex-cli",
+      "entryPath": "/opt/tools/codex"
+    },
+    "readable": true
+  },
+  {
+    "path": "mcp/con.json",
+    "data": {
+      "specVersion": "1",
+      "command": "writer"
+    },
+    "readable": false
+  },
+  {
+    "path": "mcp/writer.json",
+    "data": {
+      "specVersion": "2",
+      "command": "writer"
+    },
+    "readable": false
+  },
+  {
+    "path": "mcp/writer.json",
+    "data": {
+      "specVersion": "1",
+      "command": "writer",
+      "env": {
+        "TOKEN": {
+          "$secret": "mcp/other/TOKEN"
+        }
+      }
+    },
+    "readable": false, "semanticError": "The secret reference belongs to another MCP."
+  },
+  {
+    "path": "combinations/pinned.json",
+    "data": {
+      "specVersion": "1",
+      "name": "Pinned",
+      "items": [
+        {
+          "kind": "skill",
+          "id": "hello",
+          "version": "1.0"
+        }
+      ]
+    },
+    "readable": true,
+    "runnable": false
+  },
+  {
+    "definition": "identity",
+    "path": "identities/daily.json",
+    "data": {
+      "specVersion": "1",
+      "harness": "local",
+      "accountId": "daily-account",
+      "tools": [
+        {
+          "kind": "skill",
+          "id": "hello"
+        }
+      ],
+      "x-demo": {
+        "color": "green"
+      }
+    },
+    "readable": true
+  },
+  {
+    "definition": "identity",
+    "path": "identities/daily.json",
+    "data": {
+      "specVersion": "1",
+      "harness": "local",
+      "tools": [
+        {
+          "kind": "skill",
+          "id": "hello"
+        }
+      ],
+      "x-demo": {
+        "color": "green"
+      },
+      "accountId": "daily-account",
+      "gateway": "public-gateway"
+    },
+    "readable": false
+  },
+  {
+    "definition": "workspace",
+    "path": "workspaces/site.json",
+    "data": {
+      "specVersion": "1",
+      "name": "Website",
+      "rootPath": "/projects/website"
+    },
+    "readable": true
+  },
+  {
+    "definition": "workspace",
+    "path": "workspaces/site.json",
+    "data": {
+      "specVersion": "1",
+      "name": "Website",
+      "rootPath": "relative/path"
+    },
+    "readable": false, "semanticError": "The workspace root must be absolute on the host."
+  },
+  {
+    "definition": "workspaceFile",
+    "path": "/projects/website/.hikoo/workspace.json",
+    "data": {
+      "specVersion": "1",
+      "id": "site",
+      "name": "Website",
+      "historian": { "enabled": true, "harnessId": "local", "repoDocsRelPath": "" },
+      "repos": [
+        {
+          "id": "web",
+          "path": "/projects/web",
+          "defaultBranch": "main"
+        }
+      ]
+    },
+    "readable": true
+  },
+  {
+    "definition": "workspaceFile",
+    "path": "/projects/website/.hikoo/workspace.json",
+    "data": {
+      "specVersion": "1",
+      "id": "site",
+      "name": "Website",
+      "repos": [
+        {
+          "id": "../web",
+          "path": "/projects/web",
+          "defaultBranch": "main"
+        }
+      ]
+    },
+    "readable": false
+  },
+  {
+    "definition": "workspaceFile", "path": "/projects/website/.hikoo/workspace.json",
+    "data": { "specVersion": "1", "id": "site", "name": "Website", "repos": [], "historian": { "identityId": "daily", "harnessId": "local" } },
+    "readable": false
+  },
+  {
+    "definition": "workspaceFile",
+    "path": "/projects/website/.hikoo/workspace.json",
+    "data": {
+      "specVersion": "1",
+      "id": "site",
+      "name": "Website",
+      "repos": [],
+      "portRange": { "start": 4100, "end": 4110, "x-team": "website" },
+      "services": [
+        {
+          "id": "web",
+          "name": "Development server",
+          "command": ["node", "web.js"],
+          "cwd": "web",
+          "env": { "APP_MODE": "development" },
+          "port": { "preferred": 4100, "envVar": "PORT", "protocol": "http" },
+          "urlTemplate": "http://127.0.0.1:{port}",
+          "healthPath": "/health",
+          "autoStart": true
+        }
+      ]
+    },
+    "readable": true
+  },
+  {
+    "definition": "workspaceFile",
+    "path": "/projects/website/.hikoo/workspace.json",
+    "data": {
+      "specVersion": "1",
+      "id": "site",
+      "name": "Website",
+      "repos": [],
+      "services": [{ "id": "web", "name": "Web", "command": "node web.js", "port": { "envVar": "node_options" } }]
+    },
+    "readable": false,
+    "semanticError": "Reserved environment variable names are rejected regardless of case."
+  },
+  {
+    "definition": "group",
+    "path": "/projects/website/.hikoo/group.json",
+    "data": {
+      "specVersion": "1",
+      "name": "Website",
+      "leadMemberId": "lead",
+      "members": [
+        {
+          "id": "lead",
+          "name": "Lead",
+          "harness": "local",
+          "role": "Coordination"
+        }
+      ],
+      "sharedTools": [],
+      "rules": ""
+    },
+    "readable": true
+  },
+  {
+    "definition": "group",
+    "path": "/projects/website/.hikoo/group.json",
+    "data": {
+      "specVersion": "1",
+      "name": "Website",
+      "leadMemberId": "lead",
+      "members": [
+        {
+          "id": "lead",
+          "name": "Lead",
+          "harness": "local",
+          "role": "Coordination",
+          "identity": "daily"
+        }
+      ],
+      "sharedTools": [],
+      "rules": ""
+    },
+    "readable": false
+  },
+  {
+    "definition": "event",
+    "path": "/projects/website/.hikoo/messages/events.jsonl",
+    "data": {
+      "seq": 1,
+      "id": "message-1",
+      "ts": "2026-11-26T12:00:00Z",
+      "type": "message",
+      "from": "user",
+      "text": "Hello",
+      "mentions": [],
+      "rootUserMessageId": "message-1"
+    },
+    "readable": true
+  },
+  {
+    "definition": "event",
+    "path": "/projects/website/.hikoo/messages/events.jsonl",
+    "data": {
+      "seq": 0,
+      "id": "message-1",
+      "ts": "2026-11-26T12:00:00Z",
+      "type": "message",
+      "from": "user",
+      "text": "Hello",
+      "mentions": [],
+      "rootUserMessageId": "message-1"
+    },
+    "readable": false
+  },
+  {
+    "definition": "cursors",
+    "path": "/projects/website/.hikoo/messages/cursors.json",
+    "data": {
+      "lead": 1
+    },
+    "readable": true
+  },
+  {
+    "definition": "cursors",
+    "path": "/projects/website/.hikoo/messages/cursors.json",
+    "data": {
+      "lead": -1
+    },
+    "readable": false
+  },
+  {
+    "definition": "sessionIndex",
+    "path": "/projects/website/.hikoo/sessions/lead.json",
+    "data": {
+      "specVersion": "1",
+      "current": "r1",
+      "records": [
+        {
+          "id": "r1",
+          "harness": "local",
+          "harnessId": "local",
+          "targetId": "codex",
+          "harnessDir": "/projects/website/.hikoo/harness/lead/codex",
+          "nativeSessionId": "native-1",
+          "createdAt": "2026-11-26T12:00:00Z"
+        }
+      ]
+    },
+    "readable": true
+  },
+  {
+    "definition": "sessionIndex",
+    "path": "/projects/website/.hikoo/sessions/lead.json",
+    "data": {
+      "specVersion": "1",
+      "current": "missing",
+      "records": [
+        {
+          "id": "r1",
+          "harness": "local",
+          "harnessId": "local",
+          "targetId": "codex",
+          "harnessDir": "/projects/website/.hikoo/harness/lead/codex",
+          "nativeSessionId": "native-1",
+          "createdAt": "2026-11-26T12:00:00Z"
+        }
+      ]
+    },
+    "readable": false, "semanticError": "The current session must refer to a record."
+  }
+]

@@ -1,0 +1,34 @@
+{
+  "name": "@hikoo-core/ai-scroll-spec",
+  "version": "0.1.0",
+  "description": "Hikoo open resource format and verified runtime copies",
+  "license": "Apache-2.0",
+  "type": "module",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./schema.json": "./schema.json"
+  },
+  "files": [
+    "dist",
+    "schema.json",
+    "SPEC.md",
+    "examples.json",
+    "NOTICE"
+  ],
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "test": "node --test dist/*.test.js",
+    "typecheck": "tsc -b tsconfig.json",
+    "clean": "node -e \"for (const path of ['dist', 'tsconfig.tsbuildinfo']) require('node:fs').rmSync(path, { recursive: true, force: true })\""
+  },
+  "dependencies": {
+    "@hikoo-core/ai-law-contracts": "workspace:*",
+    "yaml": "2.8.0"
+  },
+  "engines": {
+    "node": ">=20"
+  }
+}

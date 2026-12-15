@@ -1,0 +1,1718 @@
+import {
+  formatContextWindowTokens,
+  isIdentityPermissionMode,
+  resolveModelContextWindow,
+  supportsDesktopDirectory,
+  supportsDesktopLaunch,
+  supportsTuiLaunch,
+  supportsTuiResume,
+  type AdapterCapabilitySummary,
+  type CoreIdentityIssue,
+  type CoreIdentityItem,
+  type CoreIdentityRef,
+  type CoreIdentityToolSource,
+  type DefaultTerminalApp,
+  type ExternalOpenTuiInput,
+  type ExternalTerminalAppId,
+  type GatewayProtocol,
+  type HarnessAccountSummary,
+  type HarnessCapabilities,
+  type HarnessesListModelsResult,
+  type IdentityPermissionMode,
+  type MarketProvenance,
+  type WorkbenchOpenTuiInput,
+} from "@hikoo-core/ai-law-contracts";
+import { tr } from "../../i18n.js";
+import { extractMarketCategories } from "../asset-origin.js";
+import { formatVortexError, type VortexErrorOverrides } from "../errors.js";
+import type { HarnessAdapterSummary, HarnessEntry } from "../harness-manager.js";
+import type { NoticeTone } from "../controls.js";
+import {
+  getGatewayIngressProtocolsUi,
+  getGatewayNativeProtocolsUi,
+  isGatewayCompatibleWithProtocols,
+  parseContextWindowTokensInput,
+  resolvePreferredGatewayDefaultModel,
+  resolveReasoningEffortOptions,
+  validPositiveInt,
+  type GatewayCatalogModelSource,
+  type GatewayEndpointSummary,
+  type InheritedContextWindowSource,
+  type ModelCandidateItem,
+  type ModelEffortCapabilities,
+} from "../model-effort-model.js";
+
+export type IdentitySupplyMode = "native" | "account" | "gateway";
+export type OfficialAccountMode = "pool" | "fixed";
+
+export interface IdentityToolSelection {
+  kind: "skill" | "mcp" | "combination";
+  id: string;
+  version?: string;
+}
+
+export interface IdentityToolSummary {
+  kind: "skill" | "mcp" | "combination";
+  id: string;
+  name: string;
+  description?: string;
+  tags?: string[];
+  userTags?: string[];
+  harnessSource?: CoreIdentityToolSource;
+  itemCount?: number;
+}
+
+export interface IdentityGatewaySummary {
+  id: string;
+  name: string;
+  entryKind?: "provider" | "group" | "external";
+  protocol?: GatewayProtocol;
+  protocols?: GatewayProtocol[];
+  nativeProtocols?: GatewayProtocol[];
+  endpoints?: Partial<Record<GatewayProtocol, GatewayEndpointSummary>>;
+  defaultModel?: string;
+  defaultModelsByProtocol?: Partial<Record<GatewayProtocol, string>>;
+  models?: GatewayCatalogModelSource[];
+  aggregatedModels?: GatewayCatalogModelSource[];
+  virtualModels?: Array<{ id: string; displayName?: string; name?: string; exposed?: boolean }>;
+  routes?: Array<{ model?: string; enabled?: boolean }>;
+  routeCount?: number;
+  virtualModelCount?: number;
+}
+
+export interface IdentityWorkbenchItem extends Omit<CoreIdentityItem, "document"> {
+  document: Record<string, unknown>;
+}
+
+export interface IdentityCatalogResponse {
+  identities: CoreIdentityItem[];
+  issues: Array<{ kind?: string; file: string; message: string }>;
+  tools?: IdentityToolSummary[];
+  gateways?: IdentityGatewaySummary[];
+  adapterCapabilities?: Record<string, AdapterCapabilitySummary>;
+}
+
+export interface IdentityLaunchRequest {
+  ref: CoreIdentityRef;
+  identityName?: string;
+  harnessId?: string;
+  defaultCwd?: string;
+}
+
+export interface TerminalAppInfo {
+  id: string;
+  name: string;
+  launchable: boolean;
+}
+
+export interface TerminalAppsResponse {
+  apps: TerminalAppInfo[];
+  defaultApp: string | null;
+}
+
+export interface IdentityDraft {
+  id: string;
+  name: string;
+  avatar: string;
+  harness: string;
+  model: string;
+  reasoningEffort: string;
+  contextWindowTokens: string;
+  permissionMode: IdentityPermissionMode;
+  supplyMode: IdentitySupplyMode;
+  accountPool: boolean;
+  accountId: string;
+  gateway: string;
+  systemPrompt: string;
+  draftUserTags: string[];
+  tools: IdentityToolSelection[];
+}
+
+export type IdentityEditSection = "basic" | "toolsPrompt";
+
+export interface IdentityNoticeMessage {
+  tone: NoticeTone;
+  title?: string;
+  text: string;
+}
+
+export interface IdentityOverrideChip {
+  key: "permission" | "supply" | "model" | "effort" | "tools" | "prompt";
+  label: string;
+  tone: "default" | "accent" | "warn";
+}
+
+export interface IdentityPermissionSupport {
+  known: boolean;
+  supported: boolean;
+  supportedModes: readonly Exclude<IdentityPermissionMode, "inherit">[];
+}
+
+export interface IdentityWorkbenchTreeGroup {
+  harnessId: string;
+  harness: HarnessEntry | null;
+  defaultIdentity: IdentityWorkbenchItem | null;
+  children: IdentityWorkbenchItem[];
+  isOrphan: boolean;
+}
+
+export interface IdentityTreeFilter {
+  query: string;
+  supply?: readonly string[];
+  origin?: readonly string[];
+  tags?: readonly string[];
+  onlyIssues?: boolean;
+}
+
+export const IDENTITY_PROTOCOL_LABELS: Record<GatewayProtocol, string> = {
+  "openai-chat": "OpenAI Chat",
+  "openai-responses": "OpenAI Responses",
+  "anthropic-messages": "Anthropic Messages",
+};
+
+export function identityRefKey(ref: CoreIdentityRef): string {
+  return ref.identity ? `identity:${ref.identity}` : `harness:${ref.harness}`;
+}
+
+export function normalizeWorkbenchItem(item: CoreIdentityItem): IdentityWorkbenchItem {
+  const doc =
+    item.document && typeof item.document === "object" && !Array.isArray(item.document)
+      ? item.document
+      : {
+          specVersion: "1",
+          harness: item.harnessId ?? item.ref.harness ?? "",
+          ...(item.name && !item.default ? { name: item.name } : {}),
+          ...(item.avatar ? { avatar: item.avatar } : {}),
+          ...(item.model ? { model: item.model } : {}),
+          ...(item.reasoningEffort ? { reasoningEffort: item.reasoningEffort } : {}),
+          ...(validPositiveInt(item.contextWindowTokens) !== undefined
+            ? { contextWindowTokens: item.contextWindowTokens }
+            : {}),
+          ...(item.permissionMode && item.permissionMode !== "inherit" ? { permissionMode: item.permissionMode } : {}),
+          ...(item.gateway ? { gateway: item.gateway } : {}),
+          ...(item.accountPool ? { accountPool: true } : {}),
+          ...(item.accountId ? { accountId: item.accountId } : {}),
+          ...(item.systemPrompt ? { systemPrompt: item.systemPrompt } : {}),
+          ...(item.tools ? { tools: item.tools } : {}),
+        };
+  return { ...item, document: doc };
+}
+
+export function readIdentityAvatar(doc?: Record<string, unknown>): string {
+  return typeof doc?.avatar === "string" ? doc.avatar.trim() : "";
+}
+
+export function readIdentityAccountId(doc?: Record<string, unknown>): string {
+  return typeof doc?.accountId === "string" ? doc.accountId.trim() : "";
+}
+
+export function readIdentityAccountPool(doc?: Record<string, unknown>, fallback?: unknown): boolean {
+  if (doc?.accountPool === true) return true;
+  if (doc?.accountPool === false) return false;
+  if (readIdentityAccountId(doc)) return false;
+  return fallback === true;
+}
+
+export function readIdentityContextWindowTokens(
+  doc?: Record<string, unknown>,
+  fallback?: unknown,
+): number | undefined {
+  return validPositiveInt(doc?.contextWindowTokens) ?? validPositiveInt(fallback);
+}
+
+export function readIdentityPermissionMode(
+  doc?: Record<string, unknown>,
+  fallback?: unknown,
+): IdentityPermissionMode {
+  if (isIdentityPermissionMode(doc?.permissionMode)) return doc.permissionMode;
+  if (isIdentityPermissionMode(fallback)) return fallback;
+  return "inherit";
+}
+
+export function normalizePermissionModeForDocument(
+  mode: IdentityPermissionMode,
+): Exclude<IdentityPermissionMode, "inherit"> | undefined {
+  return mode === "inherit" ? undefined : mode;
+}
+
+export function permissionModeLabel(mode: IdentityPermissionMode): string {
+  switch (mode) {
+    case "read-only":
+      return tr("shared.identity.perm.readOnly", "只读分析");
+    case "edits":
+      return tr("shared.identity.perm.edits", "允许改文件");
+    case "full-access":
+      return tr("shared.identity.perm.fullAccess", "完全自主执行");
+    default:
+      return tr("shared.identity.perm.inherit", "跟随引擎默认");
+  }
+}
+
+export function permissionModeShortLabel(mode: Exclude<IdentityPermissionMode, "inherit">): string {
+  switch (mode) {
+    case "read-only":
+      return tr("shared.identity.override.permReadOnly", "权限 · 只读");
+    case "edits":
+      return tr("shared.identity.override.permEdits", "权限 · 改文件");
+    case "full-access":
+      return tr("shared.identity.override.permFullAccess", "权限 · 完全自主");
+  }
+}
+
+export function evaluateIdentityPermissionSupport(
+  mode: IdentityPermissionMode,
+  capability?: Pick<AdapterCapabilitySummary, "permissionModes">,
+): IdentityPermissionSupport {
+  if (!capability) {
+    return { known: false, supported: true, supportedModes: [] };
+  }
+  const supportedModes = capability.permissionModes ?? [];
+  if (mode === "inherit") {
+    return { known: true, supported: true, supportedModes };
+  }
+  return {
+    known: true,
+    supported: supportedModes.includes(mode),
+    supportedModes,
+  };
+}
+
+export function readIdentityUserTags(item: Pick<IdentityWorkbenchItem, "userTags" | "tags">): string[] {
+  if (Array.isArray(item.userTags)) return item.userTags;
+  if (Array.isArray(item.tags)) return item.tags;
+  return [];
+}
+
+export function readIdentityMarketCategories(
+  item: Pick<IdentityWorkbenchItem, "fromMarket" | "marketCategories" | "marketProvenance">,
+): string[] {
+  return extractMarketCategories(item);
+}
+
+export { formatMarketSourceLabel } from "../asset-origin.js";
+
+export function resolveIdentitySupplyMode(
+  gatewayId: string,
+  accountId: string,
+  accountPool = false,
+): IdentitySupplyMode {
+  if (gatewayId.trim()) return "gateway";
+  if (accountPool || accountId.trim()) return "account";
+  return "native";
+}
+
+export function getIdentitySupplyMode(item: IdentityWorkbenchItem): IdentitySupplyMode {
+  if (item.default) return "native";
+  const gw = typeof item.document.gateway === "string" ? item.document.gateway : item.gateway ?? "";
+  const acc = readIdentityAccountId(item.document) || item.accountId || "";
+  const pool = readIdentityAccountPool(item.document, item.accountPool);
+  return resolveIdentitySupplyMode(gw, acc, pool);
+}
+
+export function getIdentityParentHarnessId(item: IdentityWorkbenchItem): string {
+  if (item.ref.harness) return item.ref.harness;
+  if (typeof item.document.harness === "string" && item.document.harness.trim()) {
+    return item.document.harness.trim();
+  }
+  return item.harnessId ?? "";
+}
+
+export function identityErrorOverrides(): VortexErrorOverrides {
+  return {
+    IDENTITY_LOGIN_UNSUPPORTED: tr("shared.identity.err.loginUnsupported", "该适配引擎暂不支持独立官方账号池登录。"),
+    ACCOUNT_POOL_EXHAUSTED: tr(
+      "shared.identity.err.poolExhausted",
+      "当前引擎账号顺序池中所有已启用账号额度均已耗尽，请等待窗口重置或新增账号。",
+    ),
+    LOGIN_REQUIRED: tr("shared.identity.err.loginRequired", "请先完成该账号的登录授权后再启动。"),
+    GATEWAY_LOGIN_NOT_APPLICABLE: tr("shared.identity.err.gatewayLoginNa", "网关路由身份无需本地订阅登录，请直接启动 CLI 工作台或在万径通配置凭据。"),
+    IDENTITY_DESKTOP_UNSUPPORTED: tr("shared.identity.err.desktopUnsupported", "独立账号身份请在 CLI 工作台或终端中打开。"),
+    GATEWAY_DESKTOP_UNSUPPORTED: tr(
+      "shared.launch.desktopGatewayBoundary",
+      "原生桌面端无法注入万径通隔离网关配置，请改用终端 CLI 启动或切回原生路由。",
+    ),
+    TUI_RESUME_UNSUPPORTED: tr("shared.tui.resumeUnsupportedHint", "当前引擎暂不支持在终端中续接历史会话。"),
+    IDENTITY_TAGS_LIMIT: tr("shared.identity.err.tagsLimit", "源身份标签数量超出上限，请先整理后再复制。"),
+  };
+}
+
+export function formatIdentityError(error: unknown): string {
+  return formatVortexError(error, identityErrorOverrides());
+}
+
+export function identityIssueTone(issues: readonly CoreIdentityIssue[]): "ok" | "waiting" | "error" {
+  if (!issues.length) return "ok";
+  return issues.some((issue) => issue.severity === "error") ? "error" : "waiting";
+}
+
+export function identityToolKindLabel(kind: IdentityToolSelection["kind"]): string {
+  if (kind === "skill") return "Skill";
+  if (kind === "mcp") return "MCP";
+  return tr("shared.identity.toolKindCombo", "组合");
+}
+
+export function describeIdentityIssue(issue: CoreIdentityIssue): { title: string; text: string } {
+  const d = issue.details ?? {};
+  switch (issue.code) {
+    case "HARNESS_NOT_FOUND":
+      return {
+        title: tr("shared.identity.issue.harnessMissingTitle", "基类 Harness 未登记"),
+        text: tr("shared.identity.issue.harnessMissingText", "未找到 ID 为「{id}」的基类 Harness，请重新登记或更换基类。", {
+          id: String(d.id ?? ""),
+        }),
+      };
+    case "TOOL_NOT_FOUND":
+      return {
+        title: tr("shared.identity.issue.toolMissingTitle", "引用的工具未安装"),
+        text: tr("shared.identity.issue.toolMissingText", "找不到 {kind}「{id}」，请前往 AI之手安装或移除该引用。", {
+          kind: String(d.kind ?? "tool"),
+          id: String(d.id ?? ""),
+        }),
+      };
+    case "TOOL_CONFLICT":
+      return {
+        title: tr("shared.identity.issue.toolConflictTitle", "挂载工具名称冲突"),
+        text: tr("shared.identity.issue.toolConflictText", "工具「{key}」存在同名冲突，请检查所选组合。", {
+          key: String(d.targetKey ?? d.id ?? ""),
+        }),
+      };
+    case "GATEWAY_NOT_FOUND":
+      return {
+        title: tr("shared.identity.issue.gatewayMissingTitle", "模型网关不存在"),
+        text: tr("shared.identity.issue.gatewayMissingText", "未找到网关「{id}」，请在万径通确认或切换模型来源。", {
+          id: String(d.id ?? ""),
+        }),
+      };
+    case "GATEWAY_PROTOCOL_INCOMPATIBLE": {
+      const supported = Array.isArray(d.supportedProtocols) ? (d.supportedProtocols as string[]) : [];
+      return {
+        title: tr("shared.identity.issue.gatewayProtoTitle", "网关协议与基类引擎不兼容"),
+        text: tr(
+          "shared.identity.issue.gatewayProtoText",
+          "引擎 {targetId} 仅支持 {supported}，当前网关为 {protocol}。",
+          {
+            targetId: String(d.targetId ?? ""),
+            supported: supported.length ? supported.join(" / ") : tr("shared.identity.none", "无"),
+            protocol: String(d.protocol ?? ""),
+          },
+        ),
+      };
+    }
+    case "ACCOUNT_NOT_FOUND":
+      return {
+        title: tr("shared.identity.issue.accountMissingTitle", "官方账号不存在"),
+        text: tr("shared.identity.issue.accountMissingText", "未找到账号「{id}」，请重新绑定官方账号。", {
+          id: String(d.id ?? d.accountId ?? ""),
+        }),
+      };
+    case "ACCOUNT_TARGET_MISMATCH":
+      return {
+        title: tr("shared.identity.issue.accountMismatchTitle", "账号与基类引擎不匹配"),
+        text: tr(
+          "shared.identity.issue.accountMismatchText",
+          "账号「{accountId}」属于 {accountTargetId}，与当前引擎 {harnessTargetId} 不匹配。",
+          {
+            accountId: String(d.accountId ?? ""),
+            accountTargetId: String(d.accountTargetId ?? ""),
+            harnessTargetId: String(d.harnessTargetId ?? ""),
+          },
+        ),
+      };
+    case "IDENTITY_LOGIN_UNSUPPORTED":
+      return {
+        title: tr("shared.identity.issue.loginUnsupportedTitle", "基类不支持独立账号登录"),
+        text: tr("shared.identity.issue.loginUnsupportedText", "引擎 {targetId} 暂不支持独立官方账号池。", {
+          targetId: String(d.targetId ?? ""),
+        }),
+      };
+    case "ACCOUNT_POOL_EXHAUSTED":
+      return {
+        title: tr("shared.identity.issue.poolExhaustedTitle", "账号顺序池已耗尽"),
+        text: tr(
+          "shared.identity.issue.poolExhaustedText",
+          "该引擎账号顺序池暂无剩余额度，请检查账号池或等待周期重置。",
+        ),
+      };
+    case "ACCOUNT_POOL_EMPTY":
+      return {
+        title: tr("shared.identity.issue.poolEmptyTitle", "账号顺序池为空"),
+        text: tr(
+          "shared.identity.issue.poolEmptyText",
+          "当前身份已设为跟随账号顺序池，但该引擎尚未登录任何可用官方账号。",
+        ),
+      };
+    default:
+      return {
+        title: issue.code,
+        text: tr("shared.identity.issue.defaultText", "请核对身份配置并重新保存。"),
+      };
+  }
+}
+
+export function normalizeToolsList(raw: unknown): IdentityToolSelection[] {
+  if (!Array.isArray(raw)) return [];
+  const out: IdentityToolSelection[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== "object") continue;
+    const obj = item as Record<string, unknown>;
+    const kind = obj.kind;
+    const id = typeof obj.id === "string" ? obj.id.trim() : "";
+    if ((kind === "skill" || kind === "mcp" || kind === "combination") && id) {
+      out.push(
+        typeof obj.version === "string" && obj.version.trim()
+          ? { kind, id, version: obj.version.trim() }
+          : { kind, id },
+      );
+    }
+  }
+  return out;
+}
+
+export function createDraftFromIdentity(
+  defaultHarnessId: string,
+  item?: IdentityWorkbenchItem,
+): IdentityDraft {
+  const doc = item?.document ?? { specVersion: "1", harness: defaultHarnessId };
+  const gateway = typeof doc.gateway === "string" ? doc.gateway.trim() : "";
+  const accountId = item?.default ? "" : readIdentityAccountId(doc);
+  const accountPool = item?.default ? false : readIdentityAccountPool(doc, item?.accountPool);
+  const supplyMode: IdentitySupplyMode = item?.default
+    ? "native"
+    : resolveIdentitySupplyMode(gateway, accountId, accountPool);
+  const savedContextTokens = item?.default
+    ? undefined
+    : readIdentityContextWindowTokens(doc, item?.contextWindowTokens);
+  return {
+    id: item?.ref.identity ?? "",
+    name: typeof doc.name === "string" ? doc.name : "",
+    avatar: readIdentityAvatar(doc),
+    harness: typeof doc.harness === "string" ? doc.harness : defaultHarnessId,
+    model: typeof doc.model === "string" ? doc.model : "",
+    reasoningEffort: typeof doc.reasoningEffort === "string" ? doc.reasoningEffort : "",
+    contextWindowTokens: savedContextTokens !== undefined ? String(savedContextTokens) : "",
+    permissionMode: item?.default ? "inherit" : readIdentityPermissionMode(doc, item?.permissionMode),
+    supplyMode,
+    accountPool: supplyMode === "account" ? accountPool : false,
+    accountId: supplyMode === "account" && !accountPool ? accountId : "",
+    gateway: supplyMode === "gateway" ? gateway : "",
+    systemPrompt: typeof doc.systemPrompt === "string" ? doc.systemPrompt : "",
+    draftUserTags: item ? readIdentityUserTags(item) : [],
+    tools: normalizeToolsList(doc.tools),
+  };
+}
+
+export function isIdentityBasicDirty(draft: IdentityDraft, selected?: IdentityWorkbenchItem): boolean {
+  if (!selected || selected.default) return false;
+  const doc = selected.document;
+  const savedGateway = typeof doc.gateway === "string" ? doc.gateway.trim() : "";
+  const savedAccountId = readIdentityAccountId(doc);
+  const savedAccountPool = readIdentityAccountPool(doc, selected.accountPool);
+  const savedMode = resolveIdentitySupplyMode(savedGateway, savedAccountId, savedAccountPool);
+  const draftGateway = draft.supplyMode === "gateway" ? draft.gateway.trim() : "";
+  const draftAccountPool = draft.supplyMode === "account" ? draft.accountPool : false;
+  const draftAccountId = draft.supplyMode === "account" && !draftAccountPool ? draft.accountId.trim() : "";
+  const savedContextTokens = readIdentityContextWindowTokens(doc, selected.contextWindowTokens);
+  const savedContextStr = savedContextTokens !== undefined ? String(savedContextTokens) : "";
+  return (
+    draft.name !== String(doc.name ?? "") ||
+    draft.avatar.trim() !== readIdentityAvatar(doc).trim() ||
+    draft.harness !== String(doc.harness ?? "") ||
+    draft.model !== String(doc.model ?? "") ||
+    draft.reasoningEffort !== String(doc.reasoningEffort ?? "") ||
+    draft.contextWindowTokens.trim() !== savedContextStr ||
+    draft.permissionMode !== readIdentityPermissionMode(doc, selected.permissionMode) ||
+    draft.supplyMode !== savedMode ||
+    draftGateway !== savedGateway ||
+    draftAccountPool !== savedAccountPool ||
+    draftAccountId !== (savedAccountPool ? "" : savedAccountId)
+  );
+}
+
+export function isIdentityToolsPromptDirty(draft: IdentityDraft, selected?: IdentityWorkbenchItem): boolean {
+  if (!selected || selected.default) return false;
+  const savedTools = normalizeToolsList(selected.document.tools);
+  const draftTools = normalizeToolsList(draft.tools);
+  return (
+    JSON.stringify(draftTools) !== JSON.stringify(savedTools) ||
+    draft.systemPrompt !== String(selected.document.systemPrompt ?? "")
+  );
+}
+
+export function isIdentityEntranceDirty(draft: IdentityDraft, selected?: IdentityWorkbenchItem): boolean {
+  if (!selected || selected.default) return false;
+  const savedGateway = typeof selected.document.gateway === "string" ? selected.document.gateway.trim() : "";
+  const savedAccountId = readIdentityAccountId(selected.document);
+  const savedAccountPool = readIdentityAccountPool(selected.document, selected.accountPool);
+  const savedMode = resolveIdentitySupplyMode(savedGateway, savedAccountId, savedAccountPool);
+  const savedHarness = String(selected.document.harness ?? "");
+  const draftGateway = draft.supplyMode === "gateway" ? draft.gateway.trim() : "";
+  const draftAccountPool = draft.supplyMode === "account" ? draft.accountPool : false;
+  const draftAccountId = draft.supplyMode === "account" && !draftAccountPool ? draft.accountId.trim() : "";
+  return (
+    draft.harness !== savedHarness ||
+    draft.permissionMode !== readIdentityPermissionMode(selected.document, selected.permissionMode) ||
+    draft.supplyMode !== savedMode ||
+    draftGateway !== savedGateway ||
+    draftAccountPool !== savedAccountPool ||
+    draftAccountId !== (savedAccountPool ? "" : savedAccountId)
+  );
+}
+
+function applySupplyToDocument(doc: Record<string, unknown>, draft: IdentityDraft): void {
+  delete doc.login;
+  if (draft.supplyMode === "gateway") {
+    const gw = draft.gateway.trim();
+    if (gw) doc.gateway = gw;
+    else delete doc.gateway;
+    delete doc.accountId;
+    delete doc.accountPool;
+  } else if (draft.supplyMode === "account") {
+    delete doc.gateway;
+    if (draft.accountPool) {
+      doc.accountPool = true;
+      delete doc.accountId;
+    } else {
+      delete doc.accountPool;
+      const acc = draft.accountId.trim();
+      if (acc) doc.accountId = acc;
+      else delete doc.accountId;
+    }
+  } else {
+    delete doc.gateway;
+    delete doc.accountId;
+    delete doc.accountPool;
+  }
+}
+
+export function buildIdentitySectionDocument(
+  draft: IdentityDraft,
+  selected: IdentityWorkbenchItem,
+  section: IdentityEditSection,
+  options?: { supportsContextWindowOverride?: boolean },
+): Record<string, unknown> {
+  const doc: Record<string, unknown> = { ...selected.document };
+  delete doc.localCategories;
+  delete doc.userTags;
+  delete doc.login;
+  if (section === "basic") {
+    doc.harness = draft.harness;
+    for (const field of ["name", "model", "reasoningEffort"] as const) {
+      const value = draft[field];
+      if (value) doc[field] = value;
+      else delete doc[field];
+    }
+    const parsedContext =
+      options?.supportsContextWindowOverride === false
+        ? { kind: "empty" as const }
+        : parseContextWindowTokensInput(draft.contextWindowTokens);
+    if (parsedContext.kind === "valid") doc.contextWindowTokens = parsedContext.tokens;
+    else delete doc.contextWindowTokens;
+    const avatarVal = draft.avatar.trim();
+    if (avatarVal) doc.avatar = avatarVal;
+    else delete doc.avatar;
+    const permVal = normalizePermissionModeForDocument(draft.permissionMode);
+    if (permVal) doc.permissionMode = permVal;
+    else delete doc.permissionMode;
+    applySupplyToDocument(doc, draft);
+  } else {
+    doc.tools = normalizeToolsList(draft.tools);
+    if (draft.systemPrompt) doc.systemPrompt = draft.systemPrompt;
+    else delete doc.systemPrompt;
+  }
+  return doc;
+}
+
+export function buildIdentityCreateDocument(
+  draft: IdentityDraft,
+  options?: { supportsContextWindowOverride?: boolean },
+): Record<string, unknown> {
+  const doc: Record<string, unknown> = {
+    specVersion: "1",
+    harness: draft.harness,
+  };
+  for (const field of ["name", "model", "reasoningEffort", "systemPrompt"] as const) {
+    if (draft[field]) doc[field] = draft[field];
+  }
+  const parsedContext =
+    options?.supportsContextWindowOverride === false
+      ? { kind: "empty" as const }
+      : parseContextWindowTokensInput(draft.contextWindowTokens);
+  if (parsedContext.kind === "valid") doc.contextWindowTokens = parsedContext.tokens;
+  const avatarVal = draft.avatar.trim();
+  if (avatarVal) doc.avatar = avatarVal;
+  const permVal = normalizePermissionModeForDocument(draft.permissionMode);
+  if (permVal) doc.permissionMode = permVal;
+  const tools = normalizeToolsList(draft.tools);
+  if (tools.length > 0) doc.tools = tools;
+  applySupplyToDocument(doc, draft);
+  return doc;
+}
+
+export function mergeSavedSectionDraft(
+  prev: IdentityDraft,
+  fresh: IdentityDraft,
+  savedSection: IdentityEditSection,
+  prevSelected?: IdentityWorkbenchItem,
+): IdentityDraft {
+  if (!prevSelected) return fresh;
+  if (savedSection === "toolsPrompt" && isIdentityBasicDirty(prev, prevSelected)) {
+    return {
+      ...fresh,
+      name: prev.name,
+      avatar: prev.avatar,
+      harness: prev.harness,
+      model: prev.model,
+      reasoningEffort: prev.reasoningEffort,
+      contextWindowTokens: prev.contextWindowTokens,
+      permissionMode: prev.permissionMode,
+      supplyMode: prev.supplyMode,
+      accountPool: prev.accountPool,
+      accountId: prev.accountId,
+      gateway: prev.gateway,
+    };
+  }
+  if (savedSection === "basic" && isIdentityToolsPromptDirty(prev, prevSelected)) {
+    return {
+      ...fresh,
+      tools: prev.tools,
+      systemPrompt: prev.systemPrompt,
+    };
+  }
+  return fresh;
+}
+
+export function describeIdentityOverrides(
+  item: IdentityWorkbenchItem,
+  accountsById: ReadonlyMap<string, HarnessAccountSummary>,
+  gatewaysById: ReadonlyMap<string, IdentityGatewaySummary>,
+): IdentityOverrideChip[] {
+  if (item.default) return [];
+  const chips: IdentityOverrideChip[] = [];
+  const permissionMode = readIdentityPermissionMode(item.document, item.permissionMode);
+  if (permissionMode === "full-access") {
+    chips.push({
+      key: "permission",
+      label: permissionModeShortLabel("full-access"),
+      tone: "warn",
+    });
+  }
+  const mode = getIdentitySupplyMode(item);
+  if (mode === "gateway") {
+    const gwId = (typeof item.document.gateway === "string" ? item.document.gateway : item.gateway) ?? "";
+    const gw = gatewaysById.get(gwId);
+    chips.push({
+      key: "supply",
+      label: tr("shared.identity.override.gateway", "网关 · {name}", { name: gw?.name ?? item.gatewayName ?? gwId }),
+      tone: gw ? "accent" : "warn",
+    });
+  } else if (mode === "account") {
+    if (readIdentityAccountPool(item.document, item.accountPool)) {
+      chips.push({
+        key: "supply",
+        label: tr("shared.identity.override.accountPool", "账号 · 顺序池"),
+        tone: "accent",
+      });
+    } else {
+      const accId = readIdentityAccountId(item.document) || item.accountId || "";
+      const acc = accountsById.get(accId);
+      chips.push({
+        key: "supply",
+        label: tr("shared.identity.override.account", "账号 · {name}", { name: acc?.label ?? accId }),
+        tone: acc ? "accent" : "warn",
+      });
+    }
+  }
+  if (permissionMode === "edits" || permissionMode === "read-only") {
+    chips.push({
+      key: "permission",
+      label: permissionModeShortLabel(permissionMode),
+      tone: permissionMode === "edits" ? "accent" : "default",
+    });
+  }
+  const model = typeof item.document.model === "string" ? item.document.model.trim() : item.model?.trim() ?? "";
+  if (model) {
+    chips.push({
+      key: "model",
+      label: model,
+      tone: "default",
+    });
+  }
+  const effort =
+    typeof item.document.reasoningEffort === "string"
+      ? item.document.reasoningEffort.trim()
+      : item.reasoningEffort?.trim() ?? "";
+  if (effort) {
+    chips.push({
+      key: "effort",
+      label: tr("shared.identity.override.effort", "思考 · {value}", { value: effort }),
+      tone: "default",
+    });
+  }
+  const tools = normalizeToolsList(item.document.tools ?? item.tools);
+  if (tools.length > 0) {
+    chips.push({
+      key: "tools",
+      label: tr("shared.identity.override.tools", "{count} 项工具", { count: tools.length }),
+      tone: "default",
+    });
+  }
+  const prompt =
+    typeof item.document.systemPrompt === "string"
+      ? item.document.systemPrompt.trim()
+      : item.systemPrompt?.trim() ?? "";
+  if (prompt) {
+    chips.push({
+      key: "prompt",
+      label: tr("shared.identity.override.prompt", "系统提示词"),
+      tone: "default",
+    });
+  }
+  return chips;
+}
+
+export function evaluateIdentitySupplyDiagnostics(
+  draft: IdentityDraft,
+  harnesses: readonly HarnessEntry[],
+  adaptersByTarget: ReadonlyMap<string, HarnessAdapterSummary>,
+  gatewaysById: ReadonlyMap<string, IdentityGatewaySummary>,
+  accountsById: ReadonlyMap<string, HarnessAccountSummary>,
+  allAccounts?: readonly HarnessAccountSummary[],
+): IdentityNoticeMessage | null {
+  const harness = harnesses.find((h) => h.id === draft.harness);
+  const adapter = harness ? adaptersByTarget.get(harness.targetId) : undefined;
+  if (draft.supplyMode === "gateway" && draft.gateway.trim()) {
+    const gw = gatewaysById.get(draft.gateway.trim());
+    if (!gw) {
+      return {
+        tone: "error",
+        title: tr("shared.identity.issue.gatewayMissingTitle", "模型网关不存在"),
+        text: tr("shared.identity.issue.gatewayMissingText", "未找到网关「{id}」，请在万径通确认或切换模型来源。", {
+          id: draft.gateway.trim(),
+        }),
+      };
+    }
+    const supported = adapter?.capabilities?.supportedModelProtocols;
+    if (supported !== undefined && !isGatewayCompatibleWithProtocols(gw, supported)) {
+      const gwProtocols = getGatewayIngressProtocolsUi(gw);
+      return {
+        tone: "error",
+        title: tr("shared.identity.issue.gatewayProtoTitle", "网关协议与基类引擎不兼容"),
+        text: tr(
+          "shared.identity.issue.gatewayProtoText",
+          "引擎 {targetId} 仅支持 {supported}，当前网关为 {protocol}。",
+          {
+            targetId: harness?.targetId ?? draft.harness,
+            supported: supported.length ? supported.join(" / ") : tr("shared.identity.issue.gatewayProtoNone", "无自定义模型协议"),
+            protocol: gwProtocols.join(" / ") || gw.protocol || "",
+          },
+        ),
+      };
+    }
+  }
+  if (draft.supplyMode === "account" && draft.accountPool) {
+    if (harness && adapter && !adapter.capabilities?.identityLogin) {
+      return {
+        tone: "error",
+        title: tr("shared.identity.issue.loginUnsupportedTitle", "基类不支持独立账号登录"),
+        text: tr("shared.identity.issue.loginUnsupportedText", "引擎 {targetId} 暂不支持独立官方账号池。", {
+          targetId: harness.targetId,
+        }),
+      };
+    }
+    if (harness && allAccounts) {
+      const usable = allAccounts.filter(
+        (acc) => acc.targetId === harness.targetId && acc.enabled !== false && acc.lastAuthState !== "logged-out",
+      );
+      if (usable.length === 0) {
+        return {
+          tone: "warn",
+          title: tr("shared.identity.accountPoolEmptyWarnTitle", "该引擎账号顺序池暂无可用账号"),
+          text: tr(
+            "shared.identity.accountPoolEmptyWarnText",
+            "请前往基类「账号池与额度」添加并登录至少 1 个官方账号，保存后即可按序自动调度。",
+          ),
+        };
+      }
+    }
+    return null;
+  }
+  if (draft.supplyMode === "account" && draft.accountId.trim()) {
+    const acc = accountsById.get(draft.accountId.trim());
+    if (!acc) {
+      return {
+        tone: "error",
+        title: tr("shared.identity.issue.accountMissingTitle", "官方账号不存在"),
+        text: tr("shared.identity.issue.accountMissingText", "未找到账号「{id}」，请重新绑定官方账号。", {
+          id: draft.accountId.trim(),
+        }),
+      };
+    }
+    if (harness && acc.targetId !== harness.targetId) {
+      return {
+        tone: "error",
+        title: tr("shared.identity.issue.accountMismatchTitle", "账号与基类引擎不匹配"),
+        text: tr(
+          "shared.identity.issue.accountMismatchText",
+          "账号「{accountId}」属于 {accountTargetId}，与当前引擎 {harnessTargetId} 不匹配。",
+          {
+            accountId: acc.label,
+            accountTargetId: acc.targetId,
+            harnessTargetId: harness.targetId,
+          },
+        ),
+      };
+    }
+  }
+  return null;
+}
+
+export function buildIdentityInheritanceTree(
+  harnesses: readonly HarnessEntry[],
+  identities: readonly IdentityWorkbenchItem[],
+  filter: IdentityTreeFilter,
+): IdentityWorkbenchTreeGroup[] {
+  const q = filter.query.trim().toLocaleLowerCase();
+  const supplyFilter = filter.supply && filter.supply.length > 0 ? new Set(filter.supply) : null;
+  const originFilter = filter.origin && filter.origin.length > 0 ? new Set(filter.origin) : null;
+  const tagFilter = filter.tags && filter.tags.length > 0 ? new Set(filter.tags) : null;
+  const hasChildOnlyFilter = Boolean(supplyFilter || originFilter || tagFilter || filter.onlyIssues);
+
+  const defaultByHarness = new Map<string, IdentityWorkbenchItem>();
+  const childrenByHarness = new Map<string, IdentityWorkbenchItem[]>();
+  const knownHarnessIds = new Set(harnesses.map((h) => h.id));
+  const orphanChildren: IdentityWorkbenchItem[] = [];
+
+  for (const item of identities) {
+    if (item.default) {
+      const hId = getIdentityParentHarnessId(item);
+      if (hId) defaultByHarness.set(hId, item);
+      continue;
+    }
+    const parentId = getIdentityParentHarnessId(item);
+    if (parentId && knownHarnessIds.has(parentId)) {
+      const bucket = childrenByHarness.get(parentId) ?? [];
+      bucket.push(item);
+      childrenByHarness.set(parentId, bucket);
+    } else {
+      orphanChildren.push(item);
+    }
+  }
+
+  const matchesIdentity = (item: IdentityWorkbenchItem): boolean => {
+    if (supplyFilter && !supplyFilter.has(getIdentitySupplyMode(item))) return false;
+    if (originFilter && !originFilter.has(item.fromMarket ? "market" : "local")) return false;
+    if (tagFilter) {
+      const itemTags = new Set(readIdentityUserTags(item));
+      let matched = false;
+      for (const wanted of tagFilter) {
+        if (itemTags.has(wanted)) {
+          matched = true;
+          break;
+        }
+      }
+      if (!matched) return false;
+    }
+    if (filter.onlyIssues && item.issues.length === 0) return false;
+    if (!q) return true;
+    const haystack = [
+      item.name,
+      item.id,
+      item.ref.identity ?? "",
+      item.harnessId ?? "",
+      item.targetId ?? "",
+      item.model ?? "",
+      item.gatewayName ?? "",
+      item.gateway ?? "",
+      ...readIdentityUserTags(item),
+    ]
+      .join(" ")
+      .toLocaleLowerCase();
+    return haystack.includes(q);
+  };
+
+  const matchesHarness = (h: HarnessEntry): boolean => {
+    if (hasChildOnlyFilter) {
+      if (originFilter) return false;
+      if (filter.onlyIssues && h.available && h.granted && h.approvalState !== "changed") return false;
+      if (supplyFilter && !supplyFilter.has("native")) return false;
+      if (tagFilter) {
+        const def = defaultByHarness.get(h.id);
+        if (!def) return false;
+        const defTags = new Set(readIdentityUserTags(def));
+        let ok = false;
+        for (const wanted of tagFilter) {
+          if (defTags.has(wanted)) {
+            ok = true;
+            break;
+          }
+        }
+        if (!ok) return false;
+      }
+    }
+    if (!q) return true;
+    const haystack = [h.name, h.label ?? "", h.id, h.targetId, h.entryPath].join(" ").toLocaleLowerCase();
+    return haystack.includes(q);
+  };
+
+  const groups: IdentityWorkbenchTreeGroup[] = [];
+  for (const harness of harnesses) {
+    const rawChildren = (childrenByHarness.get(harness.id) ?? []).slice().sort((a, b) =>
+      a.name.localeCompare(b.name, undefined, { sensitivity: "base" }),
+    );
+    const harnessDirectMatch = matchesHarness(harness);
+    const filteredChildren = q
+      ? harnessDirectMatch && !hasChildOnlyFilter
+        ? rawChildren
+        : rawChildren.filter(matchesIdentity)
+      : rawChildren.filter(matchesIdentity);
+
+    if (harnessDirectMatch || filteredChildren.length > 0) {
+      groups.push({
+        harnessId: harness.id,
+        harness,
+        defaultIdentity: defaultByHarness.get(harness.id) ?? null,
+        children: filteredChildren,
+        isOrphan: false,
+      });
+    }
+  }
+
+  const filteredOrphans = orphanChildren
+    .filter(matchesIdentity)
+    .sort((a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: "base" }));
+  if (filteredOrphans.length > 0) {
+    groups.push({
+      harnessId: "__orphan__",
+      harness: null,
+      defaultIdentity: null,
+      children: filteredOrphans,
+      isOrphan: true,
+    });
+  }
+
+  return groups;
+}
+
+export function identityHasCombination(item: Pick<IdentityWorkbenchItem, "document" | "tools">, combinationId: string): boolean {
+  if (!combinationId) return false;
+  const tools = normalizeToolsList(item.document?.tools ?? item.tools);
+  return tools.some((tool) => tool.kind === "combination" && tool.id === combinationId);
+}
+
+export function partitionIdentitiesForCombination(
+  identities: readonly IdentityWorkbenchItem[],
+  combinationId: string,
+): { mounted: IdentityWorkbenchItem[]; others: IdentityWorkbenchItem[] } {
+  const mounted: IdentityWorkbenchItem[] = [];
+  const others: IdentityWorkbenchItem[] = [];
+  for (const item of identities) {
+    if (!item.default && identityHasCombination(item, combinationId)) {
+      mounted.push(item);
+    } else {
+      others.push(item);
+    }
+  }
+  return { mounted, others };
+}
+
+export function prioritizePreferredIdentities(
+  identities: readonly IdentityWorkbenchItem[],
+  preferredRefs?: readonly CoreIdentityRef[],
+): { ordered: IdentityWorkbenchItem[]; preferredKeys: Set<string> } {
+  const rank = new Map<string, number>();
+  let nextRank = 0;
+  for (const ref of preferredRefs ?? []) {
+    const key = identityRefKey(ref).trim();
+    if (!key || rank.has(key)) continue;
+    rank.set(key, nextRank++);
+  }
+  if (rank.size === 0) {
+    return { ordered: [...identities], preferredKeys: new Set<string>() };
+  }
+  const preferred: { item: IdentityWorkbenchItem; order: number }[] = [];
+  const rest: IdentityWorkbenchItem[] = [];
+  const preferredKeys = new Set<string>();
+  for (const item of identities) {
+    const key = identityRefKey(item.ref);
+    const order = rank.get(key);
+    if (order !== undefined) {
+      preferred.push({ item, order });
+      preferredKeys.add(key);
+    } else {
+      rest.push(item);
+    }
+  }
+  preferred.sort((a, b) => a.order - b.order);
+  return {
+    ordered: [...preferred.map((entry) => entry.item), ...rest],
+    preferredKeys,
+  };
+}
+
+export function suggestForkedIdentityId(
+  sourceId: string,
+  suffix: string,
+  existingIds: ReadonlySet<string>,
+): string {
+  const cleanPart = (raw: string, fallback: string) =>
+    raw
+      .trim()
+      .toLocaleLowerCase()
+      .replace(/[^a-z0-9_-]+/g, "-")
+      .replace(/^-+|-+$/g, "")
+      .slice(0, 24) || fallback;
+  const base = `${cleanPart(sourceId, "identity")}-${cleanPart(suffix, "combo")}`.replace(/-+/g, "-").slice(0, 48);
+  const safeBase = /^[a-z0-9]/.test(base) ? base : `id-${base}`;
+  if (!existingIds.has(safeBase)) return safeBase;
+  for (let i = 2; i < 1000; i += 1) {
+    const candidate = `${safeBase.slice(0, 44)}-${i}`;
+    if (!existingIds.has(candidate)) return candidate;
+  }
+  return `${safeBase.slice(0, 40)}-${Date.now().toString(36)}`;
+}
+
+export function formatShortDirectoryName(cwd: string | undefined): string {
+  if (!cwd) return "";
+  const trimmed = cwd.trim().replace(/[\\/]+$/, "");
+  if (!trimmed) return cwd.trim();
+  const parts = trimmed.split(/[\\/]/).filter(Boolean);
+  return parts[parts.length - 1] ?? trimmed;
+}
+
+export function middleTruncatePath(path: string, maxLen = 44): string {
+  if (!path || path.length <= maxLen) return path;
+  const keepStart = Math.max(8, Math.floor((maxLen - 1) * 0.42));
+  const keepEnd = Math.max(10, maxLen - 1 - keepStart);
+  return `${path.slice(0, keepStart)}…${path.slice(-keepEnd)}`;
+}
+
+export type QuickLaunchTarget = DefaultTerminalApp | "native-desktop";
+
+export type QuickLaunchCapabilities = Pick<
+  HarnessCapabilities,
+  "openTui" | "tuiResume" | "openDesktop" | "openDesktopDirectory"
+>;
+
+export type QuickLaunchBlockReason =
+  | "handoff-resume-unsupported"
+  | "pure-desktop-gateway"
+  | "pure-desktop-account"
+  | "terminal-platform-unsupported"
+  | "engine-unsupported";
+
+export interface QuickLaunchStateInput {
+  hasTarget: boolean;
+  capabilities?: QuickLaunchCapabilities | null;
+  routeMode: IdentitySupplyMode;
+  isHandoffResume: boolean;
+  /** True only when resuming by recordId (which carries saved identity & cwd on the backend). */
+  isRecordResume?: boolean;
+  isCombination: boolean;
+  preferredTerminal: DefaultTerminalApp;
+  selectedTarget: QuickLaunchTarget;
+  /** Whether the host platform supports built-in PTY terminals (false on Windows). Defaults to true. */
+  embeddedTerminalSupported?: boolean;
+  /** Whether at least one launchable external terminal app was detected. Defaults to true. */
+  hasLaunchableExternalTerminal?: boolean;
+  /** Launchable external terminal app IDs detected on this machine. When provided, uninstalled external IDs fall back to "auto". */
+  availableExternalTerminalIds?: readonly ExternalTerminalAppId[];
+}
+
+export interface QuickLaunchState {
+  canTui: boolean;
+  canDesktop: boolean;
+  desktopSelectable: boolean;
+  desktopDisabledReason: "gateway" | "account" | null;
+  desktopDirectorySupported: boolean;
+  resolvedTarget: QuickLaunchTarget | null;
+  effectiveIsDesktop: boolean;
+  requiresCwd: boolean;
+  showCwdField: boolean;
+  canLaunch: boolean;
+  blockReason: QuickLaunchBlockReason | null;
+  showCombinationDesktopWarning: boolean;
+  showDesktopNoDirNotice: boolean;
+}
+
+export function evaluateQuickLaunchState(input: QuickLaunchStateInput): QuickLaunchState {
+  const { hasTarget, capabilities, routeMode, isHandoffResume, isCombination, preferredTerminal, selectedTarget } = input;
+  const isRecordResume = input.isRecordResume ?? isHandoffResume;
+  const embeddedTerminalSupported = input.embeddedTerminalSupported ?? true;
+  const hasLaunchableExternalTerminal = input.hasLaunchableExternalTerminal ?? true;
+  const availableExternalTerminalIds = input.availableExternalTerminalIds;
+  const canUseAnyTerminal = embeddedTerminalSupported || hasLaunchableExternalTerminal;
+  const isTerminalChoiceAvailable = (choice: DefaultTerminalApp): boolean => {
+    if (choice === "cli-workbench") return embeddedTerminalSupported;
+    if (choice === "auto") return hasLaunchableExternalTerminal;
+    return !availableExternalTerminalIds || availableExternalTerminalIds.includes(choice);
+  };
+  const effectivePreferredTerminal: DefaultTerminalApp = isTerminalChoiceAvailable(preferredTerminal)
+    ? preferredTerminal
+    : hasLaunchableExternalTerminal
+      ? "auto"
+      : "cli-workbench";
+
+  if (!hasTarget) {
+    const resolvedTarget: QuickLaunchTarget | null = !canUseAnyTerminal
+      ? null
+      : selectedTarget !== "native-desktop" && isTerminalChoiceAvailable(selectedTarget)
+        ? selectedTarget
+        : effectivePreferredTerminal;
+    return {
+      canTui: canUseAnyTerminal,
+      canDesktop: false,
+      desktopSelectable: false,
+      desktopDisabledReason: null,
+      desktopDirectorySupported: false,
+      resolvedTarget,
+      effectiveIsDesktop: false,
+      requiresCwd: !isRecordResume && resolvedTarget !== null,
+      showCwdField: !isRecordResume && resolvedTarget !== null,
+      canLaunch: isRecordResume && resolvedTarget !== null,
+      blockReason: isRecordResume && resolvedTarget === null ? "terminal-platform-unsupported" : null,
+      showCombinationDesktopWarning: false,
+      showDesktopNoDirNotice: false,
+    };
+  }
+
+  const rawCanTui = isHandoffResume ? supportsTuiResume(capabilities) : supportsTuiLaunch(capabilities);
+  const canTui = rawCanTui && canUseAnyTerminal;
+  const canDesktop = !isHandoffResume && supportsDesktopLaunch(capabilities);
+  const desktopDirectorySupported = canDesktop && supportsDesktopDirectory(capabilities);
+  const desktopDisabledReason: "gateway" | "account" | null =
+    canDesktop && routeMode !== "native" ? routeMode : null;
+  const desktopSelectable = canDesktop && desktopDisabledReason === null;
+
+  const defaultTarget: QuickLaunchTarget | null = canTui
+    ? effectivePreferredTerminal
+    : desktopSelectable
+      ? "native-desktop"
+      : null;
+
+  let resolvedTarget: QuickLaunchTarget | null;
+  if (selectedTarget === "native-desktop" && desktopSelectable) {
+    resolvedTarget = "native-desktop";
+  } else if (
+    selectedTarget !== "native-desktop" &&
+    canTui &&
+    isTerminalChoiceAvailable(selectedTarget)
+  ) {
+    resolvedTarget = selectedTarget;
+  } else {
+    resolvedTarget = defaultTarget;
+  }
+
+  const effectiveIsDesktop = resolvedTarget === "native-desktop";
+  const canLaunch = resolvedTarget !== null;
+
+  let blockReason: QuickLaunchBlockReason | null = null;
+  if (!canLaunch) {
+    if (rawCanTui && !canUseAnyTerminal) blockReason = "terminal-platform-unsupported";
+    else if (isHandoffResume) blockReason = "handoff-resume-unsupported";
+    else if (desktopDisabledReason === "gateway") blockReason = "pure-desktop-gateway";
+    else if (desktopDisabledReason === "account") blockReason = "pure-desktop-account";
+    else blockReason = "engine-unsupported";
+  }
+
+  const showCwdField = !isRecordResume && canLaunch && (!effectiveIsDesktop || desktopDirectorySupported);
+  const requiresCwd = !isRecordResume && canLaunch && !effectiveIsDesktop;
+  const showDesktopNoDirNotice = canLaunch && effectiveIsDesktop && !desktopDirectorySupported;
+  const showCombinationDesktopWarning = isCombination && canLaunch && effectiveIsDesktop;
+
+  return {
+    canTui,
+    canDesktop,
+    desktopSelectable,
+    desktopDisabledReason,
+    desktopDirectorySupported,
+    resolvedTarget,
+    effectiveIsDesktop,
+    requiresCwd,
+    showCwdField,
+    canLaunch,
+    blockReason,
+    showCombinationDesktopWarning,
+    showDesktopNoDirNotice,
+  };
+}
+
+export function formatDesktopLaunchNotice(result: {
+  cwd?: string;
+  directoryApplied?: boolean;
+}): { tone: "ok" | "info"; text: string } {
+  if (result.directoryApplied === false) {
+    return {
+      tone: "info",
+      text: tr(
+        "shared.launch.desktopOpenedNoDirNotice",
+        "已在原生桌面端唤起主窗口（该桌面端不支持直接按目录打开）。",
+      ),
+    };
+  }
+  if (result.cwd && result.directoryApplied === true) {
+    return {
+      tone: "ok",
+      text: tr("shared.launch.desktopOpenedWithDirNotice", "已在原生桌面端打开目录：{cwd}", {
+        cwd: result.cwd,
+      }),
+    };
+  }
+  return {
+    tone: "ok",
+    text: tr("shared.identity.desktopOpened", "已在原生桌面端打开。"),
+  };
+}
+
+export type QuickLaunchRpcRequest =
+  | { method: "sessions.openTui"; params: WorkbenchOpenTuiInput }
+  | { method: "sessions.openTuiExternal"; params: ExternalOpenTuiInput }
+  | { method: "locations.openDesktop"; params: CoreIdentityRef & { cwd?: string } };
+
+export interface BuildQuickLaunchRequestInput {
+  terminalApp: QuickLaunchTarget;
+  targetRef: CoreIdentityRef;
+  cwd?: string;
+  recordId?: string | null;
+  nativeSessionId?: string | null;
+  supportsDesktopDirectory?: boolean;
+}
+
+export function resolveHandoffResumeIds(input: {
+  mode: "identity" | "combination" | "workspace" | "handoff";
+  lockedIdentity?: CoreIdentityRef | null;
+  targetRef: CoreIdentityRef;
+  recordId?: string | null;
+  nativeSessionId?: string | null;
+}): { recordId?: string; nativeSessionId?: string } {
+  if (input.mode !== "handoff") return {};
+  if (input.lockedIdentity && identityRefKey(input.lockedIdentity) !== identityRefKey(input.targetRef)) return {};
+  const trimmedRecordId = input.recordId?.trim();
+  if (trimmedRecordId) return { recordId: trimmedRecordId };
+  const trimmedNativeId = input.nativeSessionId?.trim();
+  return trimmedNativeId ? { nativeSessionId: trimmedNativeId } : {};
+}
+
+export function buildQuickLaunchRequest(input: BuildQuickLaunchRequestInput): QuickLaunchRpcRequest {
+  if (input.terminalApp === "native-desktop") {
+    const trimmedCwd = input.cwd?.trim();
+    const includeCwd = Boolean(trimmedCwd) && input.supportsDesktopDirectory !== false;
+    return {
+      method: "locations.openDesktop",
+      params: {
+        ...input.targetRef,
+        ...(includeCwd && trimmedCwd ? { cwd: trimmedCwd } : {}),
+      },
+    };
+  }
+  const trimmedRecordId = input.recordId?.trim();
+  if (trimmedRecordId) {
+    return input.terminalApp === "cli-workbench"
+      ? { method: "sessions.openTui", params: { surface: "workbench", recordId: trimmedRecordId } }
+      : { method: "sessions.openTuiExternal", params: { terminalApp: input.terminalApp, recordId: trimmedRecordId } };
+  }
+  const trimmedCwd = (input.cwd ?? "").trim();
+  const trimmedNativeId = input.nativeSessionId?.trim();
+  const launchTarget = {
+    ...input.targetRef,
+    cwd: trimmedCwd,
+    ...(trimmedNativeId ? { nativeSessionId: trimmedNativeId } : {}),
+  };
+  return input.terminalApp === "cli-workbench"
+    ? { method: "sessions.openTui", params: { surface: "workbench", ...launchTarget } }
+    : { method: "sessions.openTuiExternal", params: { terminalApp: input.terminalApp, ...launchTarget } };
+}
+
+export interface IdentityCoreSpecItem {
+  key: "provider" | "model" | "effort" | "context";
+  label: string;
+  value: string;
+  subtext?: string;
+  badge?: string;
+  mono?: boolean;
+  muted?: boolean;
+  tooltip?: string;
+}
+
+export interface InheritedContextWindowResolution {
+  tokens: number;
+  source: InheritedContextWindowSource;
+}
+
+function findGatewayModelMapping(
+  gateway: IdentityGatewaySummary,
+  modelId: string,
+  supportedProtocols?: readonly GatewayProtocol[],
+): { contextLength?: number; requestModel?: string } | undefined {
+  const matchInList = (
+    list?: ReadonlyArray<{ id: string; requestModel?: string; contextLength?: number }>,
+  ): { contextLength?: number; requestModel?: string } | undefined => {
+    if (!list?.length) return undefined;
+    const hit =
+      list.find((m) => m.id === modelId) ??
+      list.find((m) => m.requestModel === modelId);
+    if (!hit) return undefined;
+    return {
+      contextLength: validPositiveInt(hit.contextLength),
+      requestModel: hit.requestModel?.trim() || undefined,
+    };
+  };
+
+  if (gateway.entryKind === "group") {
+    return matchInList(gateway.aggregatedModels) ?? matchInList(gateway.models);
+  }
+
+  if (gateway.endpoints && gateway.entryKind !== "external") {
+    const enabled = getGatewayNativeProtocolsUi(gateway);
+    const supportedSet = supportedProtocols?.length ? new Set(supportedProtocols) : null;
+    const ordered = supportedSet
+      ? [...enabled.filter((p) => supportedSet.has(p)), ...enabled.filter((p) => !supportedSet.has(p))]
+      : enabled;
+    for (const protocol of ordered) {
+      const ep = gateway.endpoints[protocol];
+      const list = ep?.models ?? (protocol === gateway.protocol ? gateway.models : undefined);
+      const hit = matchInList(list);
+      if (hit) return hit;
+      if (ep?.defaultModel === modelId) return {};
+    }
+    return undefined;
+  }
+
+  return matchInList(gateway.models);
+}
+
+export function resolveInheritedContextWindow(input: {
+  effectiveModel?: string;
+  supplyMode: IdentitySupplyMode;
+  gateway?: IdentityGatewaySummary | null;
+  supportedProtocols?: readonly GatewayProtocol[];
+  candidates?: readonly ModelCandidateItem[];
+  discovered?: HarnessesListModelsResult | null;
+}): InheritedContextWindowResolution | undefined {
+  const model = input.effectiveModel?.trim() || undefined;
+  let mappedRequestModel: string | undefined;
+
+  if (model) {
+    if (input.supplyMode === "gateway" && input.gateway) {
+      const mapping = findGatewayModelMapping(input.gateway, model, input.supportedProtocols);
+      let gatewayTokens = mapping?.contextLength;
+      mappedRequestModel = mapping?.requestModel;
+      if (mapping === undefined && input.candidates?.length) {
+        const candidate =
+          input.candidates.find((c) => c.id === model) ??
+          input.candidates.find((c) => c.requestModel === model);
+        gatewayTokens = validPositiveInt(candidate?.contextLength);
+        if (candidate?.requestModel) mappedRequestModel = candidate.requestModel;
+      }
+      if (gatewayTokens !== undefined) {
+        return { tokens: gatewayTokens, source: "gateway" };
+      }
+    } else {
+      const discoveredList =
+        input.discovered && !("degraded" in input.discovered) ? input.discovered.models : undefined;
+      const fromDiscovered = validPositiveInt(discoveredList?.find((m) => m.id === model)?.contextWindowTokens);
+      const fromCandidate = validPositiveInt(input.candidates?.find((c) => c.id === model)?.contextWindowTokens);
+      const nativeTokens = fromDiscovered ?? fromCandidate;
+      if (nativeTokens !== undefined) {
+        return { tokens: nativeTokens, source: "native" };
+      }
+    }
+  }
+
+  const staticTokens =
+    (mappedRequestModel ? resolveModelContextWindow(mappedRequestModel) : undefined) ??
+    (model && model !== mappedRequestModel ? resolveModelContextWindow(model) : undefined);
+  return staticTokens !== undefined ? { tokens: staticTokens, source: "static" } : undefined;
+}
+
+export function resolveEffectiveContextSpec(input: {
+  effectiveModel?: string;
+  supplyMode: IdentitySupplyMode;
+  gateway?: IdentityGatewaySummary | null;
+  supportedProtocols?: readonly GatewayProtocol[];
+  candidates?: readonly ModelCandidateItem[];
+  discovered?: HarnessesListModelsResult | null;
+  explicitContextWindowTokens?: number;
+  supportsContextWindowOverride?: boolean;
+}): IdentityCoreSpecItem {
+  const label = tr("shared.identity.specs.context", "上下文大小");
+  const explicitOverride =
+    input.supportsContextWindowOverride === true
+      ? validPositiveInt(input.explicitContextWindowTokens)
+      : undefined;
+
+  if (explicitOverride !== undefined) {
+    const formatted = formatContextWindowTokens(explicitOverride);
+    if (formatted) {
+      return {
+        key: "context",
+        label,
+        value: formatted,
+        badge: tr("shared.identity.specs.overrideTag", "覆写"),
+        mono: true,
+        tooltip: `${formatted} (${explicitOverride.toLocaleString("en-US")} tokens)`,
+      };
+    }
+  }
+
+  const resolvedTokens = resolveInheritedContextWindow(input)?.tokens;
+  const formatted = formatContextWindowTokens(resolvedTokens);
+  if (formatted && resolvedTokens !== undefined) {
+    return {
+      key: "context",
+      label,
+      value: formatted,
+      mono: true,
+      tooltip: `${formatted} (${resolvedTokens.toLocaleString("en-US")} tokens)`,
+    };
+  }
+
+  const undeclared = tr("shared.identity.specs.contextUndeclared", "未声明");
+  const followDefault = tr("shared.identity.specs.contextFollowDefault", "跟随模型默认");
+  return {
+    key: "context",
+    label,
+    value: undeclared,
+    subtext: followDefault,
+    muted: true,
+    tooltip: tr("shared.identity.specs.contextUndeclaredFull", "未声明 / 跟随模型默认"),
+  };
+}
+
+export function resolveDerivedCoreSpecs(input: {
+  draft: Pick<IdentityDraft, "supplyMode" | "gateway" | "accountId" | "model" | "reasoningEffort" | "harness"> & {
+    accountPool?: boolean;
+    contextWindowTokens?: string;
+  };
+  engineName: string;
+  gateway?: IdentityGatewaySummary | null;
+  account?: HarnessAccountSummary | null;
+  poolActiveAccount?: HarnessAccountSummary | null;
+  poolExhausted?: boolean;
+  poolUnavailable?: boolean;
+  candidates: readonly ModelCandidateItem[];
+  discovered?: HarnessesListModelsResult | null;
+  capabilities?: ModelEffortCapabilities | null;
+}): readonly IdentityCoreSpecItem[] {
+  const {
+    draft,
+    engineName,
+    gateway,
+    account,
+    poolActiveAccount,
+    poolExhausted,
+    poolUnavailable,
+    candidates,
+    discovered,
+    capabilities,
+  } = input;
+
+  // 1. Provider
+  let providerSpec: IdentityCoreSpecItem;
+  if (draft.supplyMode === "gateway") {
+    const gwName = gateway?.name?.trim() || draft.gateway.trim();
+    providerSpec = gwName
+      ? {
+          key: "provider",
+          label: tr("shared.identity.specs.provider", "供应商"),
+          value: tr("shared.identity.specs.providerGateway", "万径通 · {name}", { name: gwName }),
+        }
+      : {
+          key: "provider",
+          label: tr("shared.identity.specs.provider", "供应商"),
+          value: tr("shared.identity.specs.providerGatewayUnset", "万径通 · 未选择"),
+          muted: true,
+        };
+  } else if (draft.supplyMode === "account") {
+    if (draft.accountPool) {
+      providerSpec = poolActiveAccount
+        ? {
+            key: "provider",
+            label: tr("shared.identity.specs.provider", "供应商"),
+            value: tr("shared.identity.specs.providerAccountPoolActive", "顺序池 · #{rank} {name}", {
+              rank: poolActiveAccount.rank ?? 1,
+              name: poolActiveAccount.label,
+            }),
+          }
+        : poolExhausted
+          ? {
+              key: "provider",
+              label: tr("shared.identity.specs.provider", "供应商"),
+              value: tr("shared.identity.specs.providerAccountPoolExhausted", "顺序池 · 已耗尽"),
+              muted: true,
+            }
+          : poolUnavailable
+            ? {
+                key: "provider",
+                label: tr("shared.identity.specs.provider", "供应商"),
+                value: tr("shared.identity.specs.providerAccountPoolUnavailable", "顺序池 · 暂无可用"),
+                muted: true,
+              }
+            : {
+                key: "provider",
+                label: tr("shared.identity.specs.provider", "供应商"),
+                value: tr("shared.identity.specs.providerAccountPool", "官方账号顺序池"),
+              };
+    } else {
+      const accName = account?.label?.trim() || draft.accountId.trim();
+      providerSpec = accName
+        ? {
+            key: "provider",
+            label: tr("shared.identity.specs.provider", "供应商"),
+            value: tr("shared.identity.specs.providerAccount", "官方账号 · {name}", { name: accName }),
+          }
+        : {
+            key: "provider",
+            label: tr("shared.identity.specs.provider", "供应商"),
+            value: tr("shared.identity.specs.providerAccountUnset", "官方账号 · 未绑定"),
+            muted: true,
+          };
+    }
+  } else {
+    providerSpec = {
+      key: "provider",
+      label: tr("shared.identity.specs.provider", "供应商"),
+      value: tr("shared.identity.specs.providerNative", "引擎原生 · {name}", { name: engineName }),
+    };
+  }
+
+  // 2. Model
+  const explicitModel = draft.model.trim();
+  const gatewayDefaultModel =
+    draft.supplyMode === "gateway"
+      ? resolvePreferredGatewayDefaultModel(gateway, capabilities?.supportedModelProtocols)
+      : undefined;
+  const uniqueDiscoveredModel =
+    draft.supplyMode !== "gateway" && candidates.length === 1 ? candidates[0]?.id.trim() : undefined;
+  const effectiveModel = explicitModel || gatewayDefaultModel || uniqueDiscoveredModel || undefined;
+  const inheritedTag = tr("shared.identity.specs.inheritedTag", "继承");
+
+  const modelSpec: IdentityCoreSpecItem = explicitModel
+    ? {
+        key: "model",
+        label: tr("shared.identity.specs.model", "模型"),
+        value: explicitModel,
+        mono: true,
+      }
+    : effectiveModel
+      ? {
+          key: "model",
+          label: tr("shared.identity.specs.model", "模型"),
+          value: effectiveModel,
+          badge: inheritedTag,
+          mono: true,
+        }
+      : {
+          key: "model",
+          label: tr("shared.identity.specs.model", "模型"),
+          value: tr("shared.identity.specs.engineDefault", "引擎默认"),
+          badge: inheritedTag,
+          muted: true,
+        };
+
+  // 3. Reasoning effort
+  const explicitEffort = draft.reasoningEffort.trim();
+  const effortState = resolveReasoningEffortOptions({
+    model: effectiveModel ?? "",
+    candidates,
+    discovered,
+    capabilities,
+    currentValue: explicitEffort,
+  });
+  const effortSpec: IdentityCoreSpecItem =
+    effortState.mode === "unsupported"
+      ? {
+          key: "effort",
+          label: tr("shared.identity.specs.effort", "思考程度"),
+          value: tr("shared.identity.specs.unsupported", "不支持"),
+          muted: true,
+        }
+      : explicitEffort
+        ? {
+            key: "effort",
+            label: tr("shared.identity.specs.effort", "思考程度"),
+            value: explicitEffort,
+            mono: true,
+          }
+        : {
+            key: "effort",
+            label: tr("shared.identity.specs.effort", "思考程度"),
+            value: tr("shared.identity.specs.engineDefault", "引擎默认"),
+            muted: true,
+          };
+
+  // 4. Context window (explicit override > gateway/discovered > static table)
+  const parsedContext = parseContextWindowTokensInput(draft.contextWindowTokens ?? "");
+  const contextSpec = resolveEffectiveContextSpec({
+    effectiveModel,
+    supplyMode: draft.supplyMode,
+    gateway,
+    supportedProtocols: capabilities?.supportedModelProtocols,
+    candidates,
+    discovered,
+    explicitContextWindowTokens: parsedContext.kind === "valid" ? parsedContext.tokens : undefined,
+    supportsContextWindowOverride: capabilities?.contextWindowOverride === true,
+  });
+
+  return [providerSpec, modelSpec, effortSpec, contextSpec];
+}
+
+export function resolveBaseCoreSpecs(input: {
+  engineName: string;
+  candidates?: readonly ModelCandidateItem[];
+  discovered?: HarnessesListModelsResult | null;
+  capabilities?: ModelEffortCapabilities | null;
+}): readonly IdentityCoreSpecItem[] {
+  const { engineName, candidates = [], discovered, capabilities } = input;
+
+  const providerSpec: IdentityCoreSpecItem = {
+    key: "provider",
+    label: tr("shared.identity.specs.provider", "供应商"),
+    value: tr("shared.identity.specs.providerNative", "引擎原生 · {name}", { name: engineName }),
+  };
+
+  const uniqueModel = candidates.length === 1 ? candidates[0]?.id.trim() : undefined;
+  const modelSpec: IdentityCoreSpecItem = uniqueModel
+    ? {
+        key: "model",
+        label: tr("shared.identity.specs.model", "模型"),
+        value: uniqueModel,
+        mono: true,
+      }
+    : {
+        key: "model",
+        label: tr("shared.identity.specs.model", "模型"),
+        value: tr("shared.identity.specs.engineDefault", "引擎默认"),
+        muted: true,
+      };
+
+  const effortState = resolveReasoningEffortOptions({
+    model: uniqueModel ?? "",
+    candidates,
+    discovered,
+    capabilities,
+    currentValue: "",
+  });
+  const effortSpec: IdentityCoreSpecItem =
+    effortState.mode === "unsupported"
+      ? {
+          key: "effort",
+          label: tr("shared.identity.specs.effort", "思考程度"),
+          value: tr("shared.identity.specs.unsupported", "不支持"),
+          muted: true,
+        }
+      : {
+          key: "effort",
+          label: tr("shared.identity.specs.effort", "思考程度"),
+          value: tr("shared.identity.specs.engineDefault", "引擎默认"),
+          muted: true,
+        };
+
+  const contextSpec = resolveEffectiveContextSpec({
+    effectiveModel: uniqueModel,
+    supplyMode: "native",
+    candidates,
+    discovered,
+  });
+
+  return [providerSpec, modelSpec, effortSpec, contextSpec];
+}

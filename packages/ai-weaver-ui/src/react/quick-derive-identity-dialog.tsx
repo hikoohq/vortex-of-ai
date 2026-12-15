@@ -1,0 +1,408 @@
+import { useEffect, useMemo, useRef, useState } from "react";
+import type { AdapterCapabilitySummary, GatewayProtocol } from "@hikoo-core/ai-law-contracts";
+import { tr } from "../i18n.js";
+import { useUiBridge, useUiLocale } from "./bridge.js";
+import { Button, Notice } from "./controls.js";
+import { formatVortexError } from "./errors.js";
+import { Field, Select, type SelectOptionItem } from "./inputs.js";
+import { ContextWindowOverrideField, ModelOverrideField, useModelAndEffortData } from "./model-effort-fields.js";
+import {
+  buildGroupedGatewayOptions,
+  isGatewayCompatibleWithProtocols,
+  resolveContextWindowFieldState,
+  resolvePreferredGatewayDefaultModel,
+  validPositiveInt,
+} from "./model-effort-model.js";
+import { PaperSegmented } from "./sliding-indicator.js";
+import { LightDialog } from "./surfaces.js";
+import { resolveInheritedContextWindow, suggestForkedIdentityId } from "./identity-workbench/model.js";
+
+export interface DeriveCatalogResponse {
+  harnesses: Array<{ id: string; name: string; targetId: string }>;
+  gateways: Array<{
+    id: string;
+    name: string;
+    entryKind?: "provider" | "group" | "external";
+    protocol?: GatewayProtocol;
+    protocols?: GatewayProtocol[];
+    nativeProtocols?: GatewayProtocol[];
+    routeCount?: number;
+    virtualModelCount?: number;
+    defaultModel?: string;
+    defaultModelsByProtocol?: Partial<Record<GatewayProtocol, string>>;
+    models?: Array<{
+      id: string;
+      displayName?: string;
+      contextLength?: number;
+      maxOutputTokens?: number;
+      protocol?: GatewayProtocol;
+      protocols?: GatewayProtocol[];
+    }>;
+  }>;
+  accounts: Array<{ id: string; label: string; harnessId: string }>;
+  sources: DerivedIdentityResult[];
+  adapterProtocols: Record<string, GatewayProtocol[]>;
+  adapterCapabilities?: Record<string, AdapterCapabilitySummary>;
+}
+
+export interface DerivedIdentityResult {
+  id: string;
+  ref: { identity: string };
+  name: string;
+  harnessId?: string;
+  targetId?: string;
+  avatar?: string;
+  description?: string;
+  model?: string;
+  reasoningEffort?: string;
+  contextWindowTokens?: number;
+  gateway?: string;
+  gatewayName?: string;
+  accountId?: string;
+}
+
+export interface QuickDeriveIdentityDialogProps {
+  open: boolean;
+  onClose: () => void;
+  onCreated: (created: DerivedIdentityResult) => void;
+  onRefreshCatalog?: () => Promise<void> | void;
+  onScanHarness?: () => void;
+  catalogRefreshSeq?: number;
+  preferredHarnessId?: string | null;
+  invoke?: <T = unknown>(method: string, params?: unknown) => Promise<T>;
+  title?: string;
+}
+
+export function isDeriveIdExistsError(error: unknown): boolean {
+  if (!error || typeof error !== "object") return false;
+  const err = error as Record<string, unknown>;
+  const details = err.details as Record<string, unknown> | undefined;
+  const data = err.data as Record<string, unknown> | undefined;
+  return details?.code === "ID_EXISTS" || data?.code === "ID_EXISTS";
+}
+
+const REJECT_CODES = new Set(["INVALID_ARGUMENT", "NOT_FOUND", "FAILED_PRECONDITION", "FORBIDDEN", "ALREADY_EXISTS"]);
+
+export function resolveQuickDerivePreviewModel(input: {
+  mode: "harness" | "identity";
+  model: string;
+  supply: "native" | "account" | "gateway";
+  gatewayId: string;
+  accountId: string;
+  preferredGatewayDefault?: string;
+  candidates: readonly { id: string }[];
+  selectedSource?: Pick<DerivedIdentityResult, "model" | "gateway" | "accountId"> | null;
+  allowModelOverride?: boolean;
+}): { effectiveModel?: string; inheritedPlaceholderModel?: string } {
+  const explicit = input.allowModelOverride !== false ? input.model.trim() : "";
+  const sourceModel = input.mode === "identity" ? (input.selectedSource?.model?.trim() || undefined) : undefined;
+  const sameRoute =
+    input.mode === "identity" &&
+    Boolean(input.selectedSource) &&
+    (input.selectedSource?.gateway
+      ? input.supply === "gateway" && input.gatewayId === input.selectedSource.gateway
+      : input.selectedSource?.accountId
+        ? input.supply === "account" && input.accountId === input.selectedSource.accountId
+        : input.supply === "native");
+  const gwDefault = input.supply === "gateway" ? (input.preferredGatewayDefault?.trim() || undefined) : undefined;
+  const inheritedFromDerive = sameRoute ? (sourceModel ?? gwDefault) : gwDefault;
+  const uniqueDiscovered =
+    input.supply !== "gateway" && input.candidates.length === 1
+      ? (input.candidates[0]?.id.trim() || undefined)
+      : undefined;
+  return {
+    effectiveModel: explicit || inheritedFromDerive || uniqueDiscovered || undefined,
+    inheritedPlaceholderModel: inheritedFromDerive,
+  };
+}
+
+export function QuickDeriveIdentityDialog({
+  open,
+  onClose,
+  onCreated,
+  onRefreshCatalog,
+  onScanHarness,
+  catalogRefreshSeq = 0,
+  preferredHarnessId,
+  invoke: invokeProp,
+  title,
+}: QuickDeriveIdentityDialogProps) {
+  useUiLocale();
+  const bridge = useUiBridge();
+  const invoke = useMemo(() => invokeProp ?? (bridge ? bridge.invoke.bind(bridge) : null), [invokeProp, bridge]);
+  const [catalog, setCatalog] = useState<DeriveCatalogResponse | null>(null);
+  const [loading, setLoading] = useState(false);
+  const [mode, setMode] = useState<"harness" | "identity">("harness");
+  const [harnessId, setHarnessId] = useState("");
+  const [sourceId, setSourceId] = useState("");
+  const [name, setName] = useState("");
+  const [id, setId] = useState("");
+  const [idTouched, setIdTouched] = useState(false);
+  const [supply, setSupply] = useState<"native" | "account" | "gateway">("native");
+  const [accountId, setAccountId] = useState("");
+  const [gatewayId, setGatewayId] = useState("");
+  const [model, setModel] = useState("");
+  const [contextWindowTokens, setContextWindowTokens] = useState("");
+  const [submitting, setSubmitting] = useState(false);
+  const [error, setError] = useState("");
+  const uncertainIdRef = useRef<string | null>(null);
+  const lastRefreshSeqRef = useRef(catalogRefreshSeq);
+
+  useEffect(() => {
+    if (!open) {
+      setCatalog(null);
+      setHarnessId("");
+      setSourceId("");
+      lastRefreshSeqRef.current = catalogRefreshSeq;
+      return;
+    }
+    setError(""); setName(""); setId(""); setIdTouched(false); setModel(""); setContextWindowTokens(""); setSupply("native"); setAccountId(""); setGatewayId("");
+    uncertainIdRef.current = null;
+    lastRefreshSeqRef.current = catalogRefreshSeq;
+    if (!invoke) return;
+    let alive = true;
+    setLoading(true);
+    invoke<DeriveCatalogResponse>("core.identities.deriveCatalog", {})
+      .then((res) => { if (!alive) return; setCatalog(res); setMode("harness"); setHarnessId(res.harnesses[0]?.id ?? ""); setSourceId(res.sources[0]?.id ?? ""); })
+      .catch((err) => alive && setError(formatVortexError(err)))
+      .finally(() => alive && setLoading(false));
+    return () => { alive = false; };
+  }, [open, invoke]);
+
+  useEffect(() => {
+    if (!open || !invoke || !catalogRefreshSeq || catalogRefreshSeq === lastRefreshSeqRef.current) return;
+    lastRefreshSeqRef.current = catalogRefreshSeq;
+    let alive = true;
+    invoke<DeriveCatalogResponse>("core.identities.deriveCatalog", {})
+      .then((res) => {
+        if (!alive) return;
+        setCatalog(res);
+        setError("");
+        if (preferredHarnessId && res.harnesses.some((h) => h.id === preferredHarnessId)) {
+          setMode("harness");
+          setHarnessId(preferredHarnessId);
+          setContextWindowTokens("");
+        } else {
+          setHarnessId((prev) => (prev && res.harnesses.some((h) => h.id === prev) ? prev : (res.harnesses[0]?.id ?? "")));
+        }
+        setSourceId((prev) => (prev && res.sources.some((s) => s.id === prev) ? prev : (res.sources[0]?.id ?? "")));
+      })
+      .catch(() => undefined);
+    return () => { alive = false; };
+  }, [open, invoke, catalogRefreshSeq, preferredHarnessId]);
+
+  const selectedSource = useMemo(() => catalog?.sources.find((s) => s.id === sourceId) ?? null, [catalog, sourceId]);
+  const activeHarnessId = mode === "harness" ? harnessId : (selectedSource?.harnessId ?? "");
+  const activeTargetId = useMemo(
+    () => (mode === "identity" && selectedSource?.targetId) || catalog?.harnesses.find((h) => h.id === activeHarnessId)?.targetId || "",
+    [catalog, mode, selectedSource, activeHarnessId],
+  );
+  const compatibleGateways = useMemo(() => {
+    if (!catalog) return [];
+    const allowed = activeTargetId ? catalog.adapterProtocols?.[activeTargetId] : undefined;
+    return allowed !== undefined
+      ? catalog.gateways.filter((g) => isGatewayCompatibleWithProtocols(g, allowed))
+      : catalog.gateways;
+  }, [catalog, activeTargetId]);
+  const matchingAccounts = useMemo(() => (catalog?.accounts ?? []).filter((a) => !activeHarnessId || a.harnessId === activeHarnessId), [catalog, activeHarnessId]);
+  const existingIds = useMemo(() => new Set((catalog?.sources ?? []).map((s) => s.id)), [catalog]);
+
+  useEffect(() => {
+    if (!open || idTouched) return;
+    const base = mode === "harness" ? (activeHarnessId || "identity") : (sourceId || "identity");
+    if (base) setId(suggestForkedIdentityId(base, name.trim() || "custom", existingIds));
+  }, [open, idTouched, mode, activeHarnessId, sourceId, name, existingIds]);
+
+  const activeCapabilities = activeTargetId ? catalog?.adapterCapabilities?.[activeTargetId] : undefined;
+  const gatewayOptions = useMemo<SelectOptionItem[]>(() => {
+    const supported = activeCapabilities?.supportedModelProtocols;
+    return buildGroupedGatewayOptions(compatibleGateways, { supportedProtocols: supported });
+  }, [activeCapabilities?.supportedModelProtocols, compatibleGateways]);
+
+  const applySource = (nextId: string, nextMode: "harness" | "identity") => {
+    setError("");
+    if (nextMode === "harness") { setHarnessId(nextId); setSupply("native"); setAccountId(""); setGatewayId(""); setContextWindowTokens(""); return; }
+    setSourceId(nextId);
+    const src = catalog?.sources.find((s) => s.id === nextId);
+    const srcTargetId = src?.targetId || catalog?.harnesses.find((h) => h.id === src?.harnessId)?.targetId || "";
+    const srcSupportsCtx = Boolean(
+      srcTargetId && catalog?.adapterCapabilities?.[srcTargetId]?.contextWindowOverride === true,
+    );
+    const srcCtxTokens = srcSupportsCtx ? validPositiveInt(src?.contextWindowTokens) : undefined;
+    setContextWindowTokens(srcCtxTokens !== undefined ? String(srcCtxTokens) : "");
+    if (src?.gateway) { setSupply("gateway"); setGatewayId(src.gateway); setAccountId(""); }
+    else if (src?.accountId) { setSupply("account"); setAccountId(src.accountId); setGatewayId(""); }
+    else { setSupply("native"); setAccountId(""); setGatewayId(""); }
+  };
+
+  const handleSubmit = async () => {
+    if (!invoke || submitting) return;
+    const trimmedName = name.trim(), trimmedId = id.trim();
+    if (!trimmedName) return setError(tr("shared.qderive.errName", "请填写新身份名称。"));
+    if (!trimmedId) return setError(tr("shared.launch.errNeedNewId", "请填写新身份 ID。"));
+    if (mode === "harness" && !harnessId) return setError(tr("shared.launch.errPickBase", "请选择父级基类引擎。"));
+    if (mode === "identity" && !sourceId) return setError(tr("shared.launch.errPickSource", "请选择要复制的源身份。"));
+    if (supply === "account" && !accountId) return setError(tr("shared.qderive.errAccount", "请选择官方账号。"));
+    if (supply === "gateway" && !gatewayId) return setError(tr("shared.qderive.errGateway", "请选择模型网关。"));
+    if (contextWindowState.invalid) {
+      return setError(
+        tr("shared.identity.contextWindowInvalid", "请输入正整数 token 数（如 200000 或 1M），或留空继承默认。"),
+      );
+    }
+    setSubmitting(true); setError("");
+    const route = supply === "gateway" ? { mode: "gateway" as const, gatewayId } : supply === "account" ? { mode: "account" as const, accountId } : { mode: "native" as const };
+    const allowModelOverride = activeCapabilities?.modelOverride !== false;
+    const payload = {
+      source: mode === "harness" ? { kind: "harness" as const, harnessId } : { kind: "identity" as const, identityId: sourceId },
+      id: trimmedId,
+      name: trimmedName,
+      ...(allowModelOverride && model.trim() ? { model: model.trim() } : {}),
+      ...(contextWindowState.effectiveOverrideTokens !== undefined
+        ? { contextWindowTokens: contextWindowState.effectiveOverrideTokens }
+        : {}),
+      route,
+    };
+    try {
+      const created = await invoke<DerivedIdentityResult>("core.identities.derive", payload);
+      uncertainIdRef.current = null;
+      onCreated(created);
+      onClose();
+    } catch (err) {
+      if (isDeriveIdExistsError(err) && uncertainIdRef.current === trimmedId) {
+        uncertainIdRef.current = null;
+        try {
+          const refreshed = await invoke<DeriveCatalogResponse>("core.identities.deriveCatalog", {});
+          const found = refreshed?.sources.find((s) => s.id === trimmedId);
+          if (found) {
+            setCatalog(refreshed);
+            await onRefreshCatalog?.();
+            onCreated(found);
+            onClose();
+            return;
+          }
+        } catch { /* fall through to show ID_EXISTS warning */ }
+      }
+      if (!REJECT_CODES.has(String((err as Record<string, unknown> | null)?.code ?? ""))) uncertainIdRef.current = trimmedId;
+      setError(isDeriveIdExistsError(err) ? tr("shared.launch.idExistsWarn", "该 ID 已存在，请换一个。") : formatVortexError(err));
+    } finally { setSubmitting(false); }
+  };
+
+  const selectedGw = compatibleGateways.find((g) => g.id === gatewayId);
+  const preferredGwDefault = resolvePreferredGatewayDefaultModel(
+    selectedGw,
+    activeCapabilities?.supportedModelProtocols,
+  );
+  const modelOverrideUnsupported = activeCapabilities?.modelOverride === false;
+  const modelData = useModelAndEffortData({
+    supplyMode: supply,
+    harnessId: open ? activeHarnessId : "",
+    accountId: open ? accountId : "",
+    gateway: selectedGw,
+    capabilities: activeCapabilities,
+    readOnly: !open || loading || submitting,
+    invoke: invokeProp,
+  });
+  const { effectiveModel, inheritedPlaceholderModel } = resolveQuickDerivePreviewModel({
+    mode,
+    model,
+    supply,
+    gatewayId,
+    accountId,
+    preferredGatewayDefault: preferredGwDefault,
+    candidates: modelData.candidates,
+    selectedSource,
+    allowModelOverride: !modelOverrideUnsupported,
+  });
+  const inheritedContext = useMemo(
+    () =>
+      resolveInheritedContextWindow({
+        effectiveModel,
+        supplyMode: supply,
+        gateway: selectedGw,
+        supportedProtocols: activeCapabilities?.supportedModelProtocols,
+        candidates: modelData.candidates,
+        discovered: modelData.discovered,
+      }),
+    [
+      activeCapabilities?.supportedModelProtocols,
+      effectiveModel,
+      modelData.candidates,
+      modelData.discovered,
+      selectedGw,
+      supply,
+    ],
+  );
+  const contextWindowState = useMemo(
+    () =>
+      resolveContextWindowFieldState({
+        value: contextWindowTokens,
+        capabilities: activeCapabilities,
+        inheritedTokens: inheritedContext?.tokens,
+      }),
+    [activeCapabilities, contextWindowTokens, inheritedContext?.tokens],
+  );
+  return (
+    <LightDialog open={open} onClose={onClose} size="md" busy={submitting} title={title ?? tr("shared.identity.newDerivedTitle", "快速派生新身份")} footer={
+      <div className="sp-qderive-actions">
+        <Button size="small" disabled={submitting} onClick={onClose}>{tr("shared.action.cancel", "取消")}</Button>
+        <Button size="small" variant="primary" busy={submitting} disabled={loading || !catalog} onClick={() => void handleSubmit()}>{tr("shared.identity.createSubmit", "创建并使用")}</Button>
+      </div>
+    }>
+      <div className="sp-qderive-form">
+        {error && <Notice tone="error" text={error} />}
+        <PaperSegmented size="small" ariaLabel={tr("shared.qderive.modeAria", "派生方式")} value={mode} onChange={(next) => { setMode(next); setError(""); applySource(next === "harness" ? harnessId : sourceId, next); }} options={[{ value: "harness", label: tr("shared.launch.comboTabCreate", "基于引擎新建") }, { value: "identity", label: tr("shared.launch.comboTabFork", "复制已有身份"), disabled: !(catalog?.sources.length) }]} />
+        <Field label={mode === "harness" ? tr("shared.identity.fieldParentBase", "基类引擎") : tr("shared.launch.forkSource", "源身份")} required>
+          <Select searchable disabled={loading || submitting} value={mode === "harness" ? harnessId : sourceId} onChange={(val) => applySource(val, mode)} options={mode === "harness" ? (catalog?.harnesses ?? []).map((h) => ({ value: h.id, label: h.name, description: h.targetId })) : (catalog?.sources ?? []).map((s) => ({ value: s.id, label: s.name, description: [s.targetId ?? s.harnessId, s.model].filter(Boolean).join(" · ") }))} />
+          {!loading && catalog && mode === "harness" && catalog.harnesses.length === 0 && onScanHarness && (
+            <div className="sp-empty-scan-bar" role="status">
+              <span className="sp-empty-scan-bar-text" title={tr("shared.identity.emptyScanHint", "扫描并一键启用电脑上已装的 AI 工具，完成后会自动回到这份草稿并帮你选中。")}>
+                {tr("shared.identity.emptyScanBtn", "尚未登记本机 AI 工具 · 一键扫描登记")}
+              </span>
+              <button
+                type="button"
+                className="sp-empty-scan-bar-btn"
+                title={tr("shared.identity.emptyScanHint", "扫描并一键启用电脑上已装的 AI 工具，完成后会自动回到这份草稿并帮你选中。")}
+                onClick={onScanHarness}
+              >
+                {tr("shared.identity.scanNow", "扫描本机引擎")}
+              </button>
+            </div>
+          )}
+        </Field>
+        <div className="sp-qderive-row">
+          <Field label={tr("shared.identity.fieldName", "显示名称")} required><input className="sp-input" data-drawer-autofocus value={name} disabled={submitting} placeholder={tr("shared.identity.fieldNamePh", "例如 架构评审员")} onChange={(e) => { setName(e.target.value); setError(""); }} /></Field>
+          <Field label={tr("shared.identity.fieldId", "身份 ID")} required><input className="sp-input sp-mono" value={id} disabled={submitting} onChange={(e) => { setIdTouched(true); uncertainIdRef.current = null; setId(e.target.value); setError(""); }} /></Field>
+        </div>
+        <Field label={tr("shared.identity.fieldSupply", "账号与模型供给")}>
+          <PaperSegmented size="small" ariaLabel={tr("shared.identity.fieldSupply", "账号与模型供给")} value={supply} onChange={(next) => { setSupply(next); setError(""); }} options={[{ value: "native", label: tr("shared.identity.supplyNative", "本机原生") }, { value: "account", label: tr("shared.identity.supplyAccount", "官方账号"), disabled: matchingAccounts.length === 0 }, { value: "gateway", label: tr("shared.identity.supplyGateway", "万径通模型组"), disabled: compatibleGateways.length === 0 }]} />
+        </Field>
+        {supply === "account" && <Field label={tr("shared.identity.fieldAccount", "官方账号")} required><Select disabled={submitting} value={accountId} onChange={(val) => { setAccountId(val); setError(""); }} options={matchingAccounts.map((a) => ({ value: a.id, label: a.label }))} placeholder={tr("shared.identity.selectAccountPh", "选择官方账号…")} /></Field>}
+        {supply === "gateway" && <Field label={tr("shared.identity.fieldGateway", "选择模型组")} required><Select searchable disabled={submitting} value={gatewayId} onChange={(val) => { setGatewayId(val); setError(""); }} options={gatewayOptions} placeholder={tr("shared.identity.selectGatewayPh", "选择一个万径通模型组…")} /></Field>}
+        <div className="sp-qderive-row">
+          <ModelOverrideField
+            value={modelOverrideUnsupported ? "" : model}
+            onChange={(val) => { setModel(val); setError(""); }}
+            candidates={modelData.candidates}
+            defaultModelHint={supply === "gateway" ? preferredGwDefault : undefined}
+            placeholder={
+              inheritedPlaceholderModel ||
+              tr("shared.identity.inheritPlaceholder", "留空沿用默认")
+            }
+            loading={modelData.loading}
+            disabled={submitting}
+            modelOverride={activeCapabilities?.modelOverride}
+          />
+          <ContextWindowOverrideField
+            value={contextWindowTokens}
+            onChange={(val) => { setContextWindowTokens(val); setError(""); }}
+            capabilities={activeCapabilities}
+            supplyMode={supply}
+            inheritedTokens={inheritedContext?.tokens}
+            inheritedSource={inheritedContext?.source}
+            disabled={submitting}
+          />
+        </div>
+      </div>
+    </LightDialog>
+  );
+}

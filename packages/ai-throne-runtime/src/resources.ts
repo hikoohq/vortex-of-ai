@@ -1,0 +1,1118 @@
+import { realpath, rm } from "node:fs/promises";
+import { isAbsolute, join, resolve } from "node:path";
+import {
+  DETAIL_CODES, callerKey,
+  failedPrecondition,
+  forbidden,
+  invalidArgument,
+  isValidAccountFingerprint,
+  isValidPluginId,
+  isValidQuotaBucket,
+  isVortexError,
+  normalizeModelFamilyBucket,
+  notFound,
+  notSupported,
+  quotaScopeKey,
+  type BuiltinMcpListResult,
+  type GatewayQuotaSnapshot,
+  type HarnessRecoverResult,
+  type NotificationCenterSnapshot,
+  type HarnessMcpServer,
+  type HarnessAdapter,
+  type HarnessInstallation,
+  type HarnessConfigureGatewayResult,
+  type HarnessesListModelsResult,
+  type HarnessReadQuotaOptions,
+  type HarnessAccountPoolRefreshResult,
+  type HarnessAccountRecord,
+  type HostMcpStaleStatus,
+  type PluginModule,
+  type QuotaChangedEvent,
+  type QuotaGetResult,
+  type QuotaListResult,
+  type RpcCallContext,
+  type RpcHandler,
+  type UnifiedQuotaSnapshot,
+  type WorkspaceServicesChangedEvent,
+} from "@hikoo-core/ai-law-contracts";
+import {
+  checkId,
+  configDigest,
+  freezeTools,
+  gatewayDestinationDigest,
+  isExternalGateway,
+  object,
+  readCatalog,
+  readResource,
+  removeResource,
+  resolveTools,
+  string as nonEmptyString,
+  type Binding,
+  type Harness,
+  type Mcp,
+  type Selection,
+  type ResolvedTool,
+} from "@hikoo-core/ai-scroll-spec";
+import type { ChaseRuntime, SessionPlan } from "@hikoo-core/ai-chase-runtime";
+import { findPathExecutables, isExecutableFile, KeyedSerialQueue, parseWithSchema, readJsonFile, redactSecrets, SerialQueue, hikooIdSchema, writeJsonAtomic, z } from "@hikoo-core/ai-tide-core";
+import { checkMcp } from "./mcp-check.js";
+import { SecretVault } from "./vault.js";
+import { MemberKeys } from "./member-keys.js";
+import { SessionPlanner, type PluginLease } from "./sessions.js";
+import { registeredWorkspace } from "./session-records.js";
+import type { SessionHistory } from "./session-history.js";
+import { accountQuotaProfiles, cleanProfilesPath, existingQuotaProfile, type Services } from "./session-helpers.js";
+import { existingAccountDir, HarnessAccountManager, poolInput } from "./harness-accounts.js";
+import { GatewayAuthManager } from "./gateway-auth.js";
+import { PlatformAccountGateway } from "./platform-auth.js";
+import { HostTextService } from "./host-text.js";
+import { Locations } from "./locations.js";
+import { WorkspaceLocations, type WorkspaceDesktopServices } from "./workspace-locations.js";
+import { checkRunRoot } from "./material-root.js";
+import { Harnesses } from "./harnesses.js";
+import { bindHarness, harnessApproval, matchesHarnessAdapter, resolveHarnessEntry, safeHarnessFile, untrustedHarnessDirectories,
+  type HarnessApproval, type HarnessBinding, type HarnessPreview, type HarnessRegistration } from "./harness-trust.js";
+import { importAvatar } from "./avatars.js";
+import { NetworkService } from "./network-service.js";
+import { UserTagsService } from "./user-tags-service.js";
+import { identityMethods } from "./identities-service.js";
+import { CatalogCache } from "./catalog-cache.js";
+import { assertCorePolicy, canConfirmHarness, type CoreAuthority, type CoreMethod, type CORE_BASE_POLICY } from "./core-policy.js";
+import { TerminalService, type TerminalServices } from "./terminal-service.js";
+import { QuotaStore, storedQuotaScope } from "./quota-store.js";
+import { projectRuntimeUsage, TurnUsageStore } from "./turn-usage-store.js";
+import { UnifiedUsageService } from "./unified-usage.js";
+import { usageAccountBindings } from "./usage-merge.js";
+import type { NativeUsageReader } from "./usage-native-scanner.js";
+import { Notifications } from "./notifications.js";
+import { WorkspaceServiceSupervisor } from "./workspace-service-supervisor.js";
+
+const quotaScope = z.enum([...storedQuotaScope.options, "gateway"]);
+const quotaListInput = z.strictObject({ scope: quotaScope.optional() });
+const quotaGetInput = z.strictObject({ scope: quotaScope, scopeId: hikooIdSchema,
+  bucket: z.string().refine(isValidQuotaBucket).optional() });
+const externalKeyStatusInput = z.strictObject({ gatewayIds: z.array(hikooIdSchema).optional() });
+const externalKeyIdInput = z.strictObject({ gatewayId: hikooIdSchema });
+const externalKeySetInput = externalKeyIdInput.extend({
+  value: z.string().refine(value => Boolean(value.trim()) && !/[\x00\r\n]/.test(value)),
+});
+const runtimeUsageInput = z.strictObject({
+  workspaceId: hikooIdSchema.optional(), range: z.enum(["today", "7d", "30d", "90d"]).default("90d"),
+  includeGateway: z.boolean().default(false),
+});
+const wizardText = z.string().trim().min(1).max(160).refine(value => !/[\x00-\x1f\x7f]/.test(value));
+const configureGatewayInput = z.strictObject({
+  targetId: z.enum([
+    "qoder-cli", "qoder-cn-cli", "traework-desktop", "traework-cn-desktop",
+    "workbuddy-desktop", "workbuddy-ai-desktop", "codebuddy-cli", "codebuddy-cn-cli",
+  ]),
+  baseUrl: z.string().regex(/^http:\/\/127\.0\.0\.1:[1-9]\d{0,4}(?:\/v1)?\/?$/).refine(value => URL.canParse(value)),
+  modelId: wizardText, modelName: wizardText.optional(), apiKey: z.string().regex(/^sk-hikoo-g-[a-f0-9]{24}-[a-f0-9]{64}$/).optional(),
+  phase: z.enum(["probe", "commit"]).optional(),
+  probeToken: z.string().regex(/^hikoo-loopback-probe-[a-f0-9]{24}$/).optional(),
+  protocol: z.enum(["openai-chat", "openai-responses", "anthropic-messages"]).optional(), timeoutMs: z.number().int().positive().max(660_000).optional(),
+}).refine(({ targetId, phase, probeToken, apiKey }) => {
+  if (phase === "probe") return Boolean(probeToken) && apiKey === undefined;
+  if (phase === "commit") return Boolean(apiKey && probeToken);
+  if (targetId === "workbuddy-desktop" || targetId === "workbuddy-ai-desktop" ||
+      targetId === "codebuddy-cli" || targetId === "codebuddy-cn-cli") {
+    return probeToken === undefined;
+  }
+  return apiKey === undefined && probeToken === undefined;
+}, "Invalid gateway wizard credentials for this phase.");
+const wizardResult = z.object({
+  ok: z.boolean(), saved: z.boolean(), stage: wizardText,
+  stages: z.array(z.object({ stage: wizardText, status: z.enum(["done", "skipped", "waiting-login", "aborted", "failed"]),
+    detail: z.string().max(1024).optional() })).max(24),
+  requiresLogin: z.boolean().optional(), errorCode: z.enum(["LOGIN_REQUIRED", "LOOPBACK_ABORT", "UNSUPPORTED", "DRIVER_UNAVAILABLE", "FAILED"]).optional(),
+  message: z.string().max(1024).optional(),
+});
+const listModelsInput = z.strictObject({ harnessId: hikooIdSchema, accountId: hikooIdSchema.optional() });
+const modelDiscoveryTimeoutMs = 60_000;
+type QuotaChase = Pick<ChaseRuntime, "onSessionQuota" | "sessionQuotaScope" | "clearSessionQuotaScope" |
+  "readActiveSessionQuota" | "sessionModel" | "sessionQuotaBucketMode" | "adapters">;
+type StoredQuotaScope = z.infer<typeof storedQuotaScope>;
+type GatewayQuotaReport = Omit<GatewayQuotaSnapshot, "state"> & { state: GatewayQuotaSnapshot["state"] | "rate_limited" };
+
+type Destination = { harness: Harness; entry: string; provider: string };
+type HarnessDestination = Destination & { root: string; adapter: HarnessAdapter };
+type VerifyOfficialAdapter = (targetId: string, provider: string, adapter: HarnessAdapter) => Promise<boolean> | boolean;
+interface RunRecord {
+  callerId: string;
+  owner: { ref: string; label: string };
+  materialsId: string;
+  skillCount: number;
+  mcpCount: number;
+  createdAt: string;
+  root: string;
+  attached: boolean;
+}
+function rpcString(value: unknown, name: string): string {
+  if (typeof value !== "string") throw invalidArgument(name + " must be a string.");
+  return value;
+}
+
+export class OpenResources {
+  downloadProxy(target: URL) { return this.network.downloadProxy(target); }
+  private readonly runs = new Map<string, RunRecord>();
+  private readonly runWriter = new SerialQueue();
+  private readonly sessions: SessionPlanner;
+  private readonly locations: Locations;
+  private readonly workspaceLocations: WorkspaceLocations;
+  private readonly workspaceServices: WorkspaceServiceSupervisor;
+  private readonly terminals?: TerminalService;
+  private readonly harnessAccounts: HarnessAccountManager;
+  private readonly chase: QuotaChase;
+  private readonly adaptersReady?: () => Promise<unknown>;
+  private readonly quota: QuotaStore;
+  private readonly quotaFingerprints = new KeyedSerialQueue();
+  private closing = false;
+  readonly turnUsage: TurnUsageStore;
+  private readonly unifiedUsage: UnifiedUsageService;
+  private readonly gatewayQuotaServices: Pick<Services, "gatewayProvider" | "leasePlugin">;
+  private readonly gatewayWizards = new Set<string>();
+  private readonly offQuota: () => void;
+  readonly notifications: Notifications;
+  private readonly reopening = new Map<string, { harnessId: string; operation: Promise<HarnessRecoverResult> }>();
+  private readonly gatewayAuth: GatewayAuthManager;
+  private readonly platformAccount: PlatformAccountGateway;
+  private readonly hostText: HostTextService;
+  private readonly harnesses: Harnesses;
+  private readonly network: NetworkService;
+  private readonly tags: UserTagsService;
+  private readonly catalog: CatalogCache;
+  private readonly identities: ReturnType<typeof identityMethods>;
+  private readonly hostMcp: Record<"hostMcp.status" | "hostMcp.reload" | "hostMcp.builtin.list", RpcHandler>;
+  private readonly adapterFor: (target: string) => HarnessAdapter;
+  private readonly authority: CoreAuthority;
+  private readonly isVerifiedOfficialAdapter: VerifyOfficialAdapter;
+  private readonly untrustedHarnessRoots: readonly string[];
+  private readonly harnessDiscoveries = new WeakMap<HarnessAdapter, Promise<HarnessInstallation[]>>();
+  private readonly delegateSecretary?: (params: Record<string, unknown>, caller: RpcCallContext) => Promise<unknown> | unknown;
+  private readonly requestRestart?: (caller: RpcCallContext) => Promise<{ restarting: true }> | { restarting: true };
+  constructor(
+    readonly home: string,
+    private readonly vault: SecretVault,
+    private readonly providerFor: (targetId: string) => string | Promise<string>,
+    private readonly privateRoot: string,
+    services: { adapterFor(target: string): HarnessAdapter; memberKeys: MemberKeys; daemonEndpoint?: string;
+      chase: Pick<ChaseRuntime, "listAdapters"> & Services["chase"] & QuotaChase;
+      adaptersReady?(): Promise<unknown>;
+      nativeUsage?: NativeUsageReader;
+      authority?: CoreAuthority;
+      isVerifiedOfficialAdapter?: VerifyOfficialAdapter;
+      untrustedHarnessDirectories?: readonly string[];
+      memberOwner(caller: RpcCallContext): string;
+      hostMcpStatus?(): { items: HostMcpStaleStatus[] };
+      refreshHostMcp?(): Promise<void>;
+      notificationsChanged?(snapshot: NotificationCenterSnapshot): void;
+      listBuiltinMcp?(): Promise<BuiltinMcpListResult>;
+      openDataChanged?(event: { kind: string; id?: string }): void;
+      runtimeDir?: string;
+      workspaceServicesChanged?(event: WorkspaceServicesChangedEvent): void;
+      gatewayProvider?(): string;
+      leasePlugin?(pluginId: string): Promise<PluginLease>;
+      harnessAccounts?: Pick<ConstructorParameters<typeof HarnessAccountManager>[0], "adapterFor" | "emit">;
+      quota?: { emit(payload: QuotaChangedEvent): void };
+      gatewayAuth?: Partial<Pick<ConstructorParameters<typeof GatewayAuthManager>[0], "adapterFor" | "emit" | "openBrowser">>;
+      terminals?: TerminalServices;
+      workspaceDesktop?: WorkspaceDesktopServices;
+      delegateSecretary?: OpenResources["delegateSecretary"];
+      platformAccount?: Partial<Pick<ConstructorParameters<typeof PlatformAccountGateway>[0], "origin" | "callbackPath" | "contributionCallbackPath" | "allowedMarket" | "allowedEvaluation" | "emit" | "emitContributionAuth" | "openBrowser">>;
+      requestRestart?(caller: RpcCallContext): Promise<{ restarting: true }> | { restarting: true } },
+  ) {
+    this.chase = services.chase;
+    this.gatewayQuotaServices = { gatewayProvider: services.gatewayProvider, leasePlugin: services.leasePlugin };
+    this.adaptersReady = services.adaptersReady;
+    this.adapterFor = services.adapterFor;
+    this.authority = services.authority ?? { isOfficial: () => false, hasPrivilege: () => false };
+    this.isVerifiedOfficialAdapter = services.isVerifiedOfficialAdapter ?? (() => false);
+    this.untrustedHarnessRoots = services.untrustedHarnessDirectories ?? untrustedHarnessDirectories(home);
+    this.catalog = new CatalogCache(home);
+    const changed = (event: { kind: string; id?: string }) => {
+      this.catalog.invalidate(event.kind, event.id);
+      services.openDataChanged?.(event);
+    };
+    this.workspaceServices = new WorkspaceServiceSupervisor(home, services.runtimeDir ?? join(home, "runtime"), {
+      emit: services.workspaceServicesChanged, openDataChanged: changed,
+    });
+    this.quota = new QuotaStore(home, privateRoot, services.quota?.emit);
+    this.turnUsage = new TurnUsageStore(privateRoot);
+    this.offQuota = services.chase.onSessionQuota((id, { bucket: reportedBucket, servedModel, ...quota }) => {
+      const scope = services.chase.sessionQuotaScope(id);
+      if (!scope) return;
+      const bucket = scope.scope === "harness" && services.chase.sessionQuotaBucketMode(id) === "model-family"
+        ? reportedBucket ?? normalizeModelFamilyBucket(servedModel ?? services.chase.sessionModel(id)) ?? scope.bucket : undefined;
+      void this.syncQuotaFingerprint(scope.scope, scope.scopeId).then(expected => {
+        if (this.closing || quota.accountFingerprint !== expected ||
+            services.chase.sessionQuotaScope(id) !== scope) return;
+        this.quota.observe(scope.scope, scope.scopeId, { ...quota, ...(bucket !== undefined && { bucket }) });
+      }).catch(() => {});
+    });
+    this.harnesses = new Harnesses(home, vault, (harness, allowAutoRenew) => this.previewHarness(harness, allowAutoRenew),
+      async harness => {
+        const { entry, provider } = await this.harnessDestination(harness);
+        return bindHarness(harness, entry, provider);
+      }, services.chase, services.adaptersReady, changed,
+      id => this.cachedQuota("harness", id), id => this.clearQuota("harness", id));
+    this.delegateSecretary = services.delegateSecretary;
+    this.requestRestart = services.requestRestart;
+    this.network = new NetworkService(home, vault, changed, { privateRoot });
+    this.tags = new UserTagsService(home, (c) =>
+      c.callerKind === "host" || (c.callerKind === "plugin" && this.authority.isOfficial(c.callerId)), changed);
+    this.harnessAccounts = new HarnessAccountManager({ home, privateRoot,
+      adapterFor: async (target) => services.chase.adapters.get(target), emit: () => {},
+      getQuota: account => this.cachedQuota("account", account.id, undefined, account), clearQuota: id => this.clearQuota("account", id),
+      ...services.harnessAccounts, confirm: (harness) => this.confirmSession(harness, [], false), terminals: services.terminals });
+    this.unifiedUsage = new UnifiedUsageService(privateRoot, {
+      native: services.nativeUsage,
+      runtime: now => this.turnUsage.entries(now),
+      resources: async () => (await this.catalog.read(["workspace", "identity"])).resources,
+      accounts: async () => new Map((await this.harnessAccounts.records()).map(row => [row.id, row.label])),
+      leasePlugin: services.leasePlugin && (id => {
+        if (!this.authority.hasPrivilege(id, "gateway")) throw notSupported("The official gateway is unavailable.");
+        return services.leasePlugin!(id);
+      }),
+    });
+    this.identities = identityMethods({
+      home, chase: services.chase, accounts: this.harnessAccounts, adaptersReady: services.adaptersReady,
+      cache: this.catalog, tags: this.tags, changed,
+    });
+    this.sessions = new SessionPlanner({ home, privateRoot, vault, ...services, network: this.network, accounts: this.harnessAccounts,
+      canOpenMember: (c) => c.callerKind === "host" ||
+        (c.callerKind === "plugin" && this.authority.hasPrivilege(c.callerId, "groups")),
+      canOpenAssessment: (c) => c.callerKind === "plugin" && this.authority.hasPrivilege(c.callerId, "evaluation"),
+      confirm: (harness, tools, resume) => this.confirmSession(harness, tools, resume),
+      freeze: (tools, caller, runsDir) => this.freezeResolved(tools, caller, true, undefined, runsDir),
+      servers: (frozen, destination) => Promise.all(frozen.mcp.map(async (m) => (await this.material(m, destination)).server)),
+      release: (id, caller) => this.release(id, caller, true),
+    });
+    this.locations = new Locations(home, privateRoot, services.adapterFor,
+      (harness) => this.confirmSession(harness, [], false), this.harnessAccounts, services.chase, services.terminals);
+    this.workspaceLocations = new WorkspaceLocations(home, services.workspaceDesktop);
+    if (services.terminals)
+      this.terminals = new TerminalService(services.terminals, this.sessions, privateRoot, services.adapterFor, caller =>
+        caller?.callerKind === "host" ||
+        caller?.callerKind === "ui" && ["embedded", "standalone"].some(kind => kind === caller.windowKind) &&
+          (this.authority.hasPrivilege(caller.callerId, "harness") || this.authority.hasPrivilege(caller.callerId, "identity-auth")));
+    this.notifications = new Notifications(join(home, "cache", "notification-state.json"), async () => {
+      const { harnesses } = await this.harnesses.list();
+      const stale = new Map(services.hostMcpStatus?.().items.map(item => [item.targetId, item]));
+      return harnesses.flatMap(harness => {
+        const adapter = services.chase.adapters.get(harness.targetId);
+        if (!harness.available || !harness.granted || !adapter?.recover || !adapter.capabilities.openDesktop ||
+          !adapter.capabilities.recoveryActions?.includes("reopen-desktop")) return [];
+        const status = stale.get(harness.targetId);
+        return [{ harnessId: harness.id, targetId: harness.targetId, displayName: harness.name, available: true,
+          stale: status?.stale, currentVersion: status?.connectedAdapterVersion, targetVersion: status?.adapterVersion }];
+      });
+    }, snapshot => services.notificationsChanged?.(snapshot));
+    this.hostMcp = {
+      "hostMcp.status": () => services.hostMcpStatus?.() ?? { items: [] },
+      "hostMcp.builtin.list": () => services.listBuiltinMcp?.() ?? { items: [] },
+      "hostMcp.reload": async ({ targetId, harnessId, action, confirmed }) => {
+        const target = checkId(targetId);
+        const selected = harnessId === undefined ? undefined : checkId(harnessId);
+        if (action !== "reload-mcp" && action !== "reopen-desktop") throw invalidArgument("Unknown host recovery action.");
+        if (confirmed !== undefined && typeof confirmed !== "boolean") throw invalidArgument("confirmed must be a boolean.");
+        if (action === "reopen-desktop" && confirmed !== true)
+          throw failedPrecondition("Confirm before reopening the desktop app.", { code: DETAIL_CODES.RECOVERY_CONFIRM_REQUIRED, action });
+        const { harnesses } = await this.harnesses.list();
+        const candidates = harnesses.filter(item => item.targetId === target && item.available && item.granted &&
+          (selected === undefined || item.id === selected));
+        const [harness] = candidates;
+        if (!harness) throw failedPrecondition("A signed and available Harness is required.", { targetId: target });
+        if (action === "reopen-desktop" && candidates.length > 1)
+          throw failedPrecondition("Select a registered Harness to restart.", { targetId: target });
+        const recover = () => this.locations.recover({ harness: harness.id, action, confirmed });
+        if (action === "reload-mcp") return recover();
+        return this.reopenDesktop(target, harness.id, recover, services.refreshHostMcp);
+      },
+    };
+    this.gatewayAuth = new GatewayAuthManager({ home, vault, adapterFor: services.adapterFor, ...services.gatewayAuth });
+    this.platformAccount = new PlatformAccountGateway({ home, vault, ...services.platformAccount });
+    this.hostText = new HostTextService({
+      home,
+      vault,
+      allowed: services.platformAccount?.allowedMarket,
+      gatewayProvider: services.gatewayProvider,
+      leasePlugin: services.leasePlugin,
+    });
+  }
+  private async reopenDesktop(target: string, harnessId: string, recover: () => Promise<HarnessRecoverResult>, refresh?: () => Promise<void>): Promise<HarnessRecoverResult> {
+    const existing = this.reopening.get(target);
+    if (existing) return existing.harnessId === harnessId ? existing.operation
+      : { recovered: false, action: "reopen-desktop", reason: "busy" };
+    const operation = recover().then(async result => {
+      if (result.recovered) await refresh?.().catch(error => console.error("Could not refresh bridge status:", error));
+      return result;
+    }).finally(() => this.reopening.delete(target));
+    this.reopening.set(target, { harnessId, operation });
+    return operation;
+  }
+
+  migrateLegacyUserTags(): Promise<boolean> {
+    return this.tags.migrateLegacy();
+  }
+
+  enableCatalogWatch(): void { this.catalog.enableWatch(); }
+  invalidateCatalog(kind?: string, id?: string): void { this.catalog.invalidate(kind, id); }
+
+  async dispose() {
+    this.closing = true;
+    this.catalog.invalidate();
+    this.offQuota();
+    try { await this.terminals?.dispose(); }
+    finally { await this.workspaceServices.dispose(); }
+    this.gatewayAuth.dispose();
+    this.platformAccount.dispose();
+    await Promise.all([this.harnessAccounts.dispose(), this.hostText.dispose(), this.network.dispose(), this.quota.dispose(), this.turnUsage.dispose()]);
+  }
+  private resolveGatewayOwner(caller: RpcCallContext, providerId: unknown): string {
+    if (caller.callerKind === "plugin") {
+      if (providerId !== undefined && providerId !== caller.callerId)
+        throw forbidden("Cannot access credentials owned by another gateway provider.");
+      return caller.callerId;
+    }
+    if (!isValidPluginId(providerId) || !this.authority.hasPrivilege(providerId, "gateway"))
+      throw forbidden("Host gateway requests must specify a verified official gateway providerId.");
+    return providerId;
+  }
+  private gatewayRequest(params: Record<string, unknown>, caller: RpcCallContext) {
+    this.resolveGatewayOwner(caller, params.providerId);
+    return params;
+  }
+  private get runsFile() {
+    return this.privateRoot ? join(this.privateRoot, "runs.json") : undefined;
+  }
+  private persistRuns() {
+    const file = this.runsFile;
+    if (!file) return Promise.resolve();
+    const snapshot = [...this.runs.values()];
+    return this.runWriter.run(() => writeJsonAtomic(file, snapshot));
+  }
+  /** Restore recorded ownership. Sessions of an ended daemon are gone, so their runs become releasable by the owner. */
+  async recover(): Promise<void> {
+    await Promise.all([
+      this.quota.load(), this.notifications.load(), this.turnUsage.recover(),
+      this.workspaceServices.recover().catch(error => console.warn("[throne:ports] Could not recover the port registry.", error)),
+    ]);
+    await this.notifications.restoreQuota(await this.storedQuotas());
+    const saved = this.runsFile ? await readJsonFile<RunRecord[]>(this.runsFile, []) : [];
+    for (const run of Array.isArray(saved) ? saved : []) {
+      if (run && typeof run.materialsId === "string" && typeof run.root === "string" && typeof run.callerId === "string")
+        this.runs.set(run.materialsId, { ...run, attached: false });
+    }
+    await this.persistRuns();
+    await this.network.recover();
+  }
+  private async harnessDestination<T extends HarnessRegistration>(harness: T, { resume = false, requireExecutable = true } = {}) {
+    if (!isAbsolute(harness.entryPath)) throw invalidArgument("Harness entryPath must be absolute.");
+    const provider = await this.providerFor(harness.targetId);
+    const adapter = this.adapterFor(harness.targetId);
+    const { root, entry } = await resolveHarnessEntry(harness.entryPath, adapter).catch((error: unknown) => {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+      throw failedPrecondition(resume ? "The original Harness installation was removed." : "The Harness entry file does not exist. Reinstall the CLI or update the Harness entry.",
+        resume ? { code: DETAIL_CODES.LOCATION_REMOVED } : { harnessId: harness.id, entryPath: harness.entryPath });
+    });
+    if (requireExecutable && adapter.kind === "cli" && !(await isExecutableFile(entry))) {
+      throw failedPrecondition("The Harness entry is not an executable file.", {
+        code: DETAIL_CODES.ENTRY_NOT_EXECUTABLE, harnessId: harness.id, entryPath: harness.entryPath,
+      });
+    }
+    return { harness, entry, root, provider, adapter };
+  }
+  private async readHarness(id: unknown) {
+    return await readResource(this.home, "harness", checkId(id)) as Harness;
+  }
+  async destination(harnessId: unknown): Promise<Destination> {
+    return this.harnessDestination(await this.readHarness(harnessId), { requireExecutable: false });
+  }
+  private async binding(mcp: Mcp, d: Destination) {
+    const c = mcp.config;
+    let command: string | undefined, cwd: string | undefined;
+    if (c.type === "stdio") {
+      if (c.cwd && !isAbsolute(c.cwd)) throw invalidArgument("An MCP working directory must be absolute.");
+      cwd = await realpath(c.cwd ?? this.home);
+      const path =
+        isAbsolute(c.command) || /[\\/]/.test(c.command)
+          ? resolve(cwd, c.command)
+          : (await findPathExecutables([c.command]))[0];
+      if (!path) throw failedPrecondition("MCP executable not found.");
+      command = await realpath(path);
+    }
+    const target = {
+      config: c,
+      command,
+      cwd,
+      entryPath: d.harness.entryPath,
+      resolvedEntry: d.entry,
+      targetId: d.harness.targetId,
+      provider: d.provider,
+    };
+    const digest = configDigest(target);
+    const key = mcp.id + "/" + d.harness.id;
+    const approvalState = this.vault.confirmationState(key, digest);
+    return { target, digest, key, granted: approvalState === "granted", approvalState };
+  }
+  async preview(id: unknown, installation: unknown) {
+    const m = (await readResource(this.home, "mcp", checkId(id))) as Mcp;
+    const d = await this.destination(installation);
+    return this.binding(m, d);
+  }
+  private async mcpSecretKeys(mcpId: string) {
+    const { config } = await readResource(this.home, "mcp", mcpId) as Mcp;
+    return Object.entries(config.type === "stdio" ? config.env : config.headers)
+      .flatMap(([key, value]) => typeof value === "string" ? [] : [key]);
+  }
+  private async declaredMcpKey(mcpId: string, key: unknown) {
+    if (typeof key !== "string" || !(await this.mcpSecretKeys(mcpId)).includes(key))
+      throw invalidArgument("Unrecognized credential key.");
+    return key;
+  }
+  private async material(m: Mcp, d: Destination) {
+    const bound = await this.binding(m, d);
+    if (!bound.granted)
+      throw failedPrecondition("Confirm this MCP target and harness before continuing.", {
+        mcpId: m.id,
+        harnessId: d.harness.id,
+      });
+    const sensitive: string[] = [];
+    const values = (v: Record<string, Binding>) =>
+      Object.fromEntries(
+        Object.entries(v).map(([key, value]) => {
+          if (typeof value === "string") return [key, value];
+          const path = "mcp/" + m.id + "/" + key;
+          if (value.$secret !== path) throw forbidden("MCP secret key mismatch.");
+          const clear = this.vault.decrypt(path);
+          sensitive.push(clear);
+          return [key, clear];
+        }),
+      );
+    const c = m.config;
+    const server: HarnessMcpServer =
+      c.type === "stdio"
+        ? {
+            name: m.targetId,
+            transport: "stdio",
+            command: bound.target.command!,
+            args: c.args,
+            cwd: bound.target.cwd,
+            env: values(c.env),
+          }
+        : { name: m.targetId, transport: c.type, url: c.url, headers: values(c.headers) };
+    return { server, sensitive };
+  }
+  private async freeze(selections: unknown, caller: RpcCallContext, attached: boolean, label?: string) {
+    if (!Array.isArray(selections)) throw invalidArgument("Expected a tool selection array.");
+    const catalog = await readCatalog(this.home, ["skill", "mcp", "combination"]);
+    const { tools, issues } = resolveTools(catalog.resources, selections as Selection[]);
+    if (issues.some((issue) => issue.severity === "error"))
+      throw failedPrecondition("Resolve tool issues before continuing.", { issues });
+    return this.freezeResolved(tools, caller, attached, label);
+  }
+  private async freezeResolved(tools: ResolvedTool[], caller: RpcCallContext, attached: boolean, label?: string, runsDir?: string) {
+    const frozen = await freezeTools(this.home, tools, runsDir);
+    this.runs.set(frozen.id, {
+      callerId: callerKey(caller),
+      owner: { ref: caller.callerId, label: label || caller.callerId },
+      materialsId: frozen.id,
+      skillCount: frozen.skills.length,
+      mcpCount: frozen.mcp.length,
+      createdAt: new Date().toISOString(),
+      root: frozen.root,
+      attached,
+    });
+    await this.persistRuns();
+    return frozen;
+  }
+  private async release(id: string, ctx: RpcCallContext, closing = false) {
+    const run = this.runs.get(id);
+    if (!run || run.callerId !== callerKey(ctx)) throw forbidden("Unknown material run.");
+    if (run.attached && !closing)
+      throw failedPrecondition("Close the owning session to release these materials.");
+    if (await checkRunRoot(this.home, run)) await rm(run.root, { recursive: true });
+    this.runs.delete(id);
+    await this.persistRuns();
+    return true;
+  }
+  plan(p: Record<string, unknown>, caller: RpcCallContext, mode: "open" | "openMember" | "resume"): Promise<SessionPlan> {
+    return this.sessions.plan(p, caller, mode);
+  }
+  activeInWorkspace(p: Record<string, unknown>, caller: RpcCallContext) { return this.sessions.activeInWorkspace(p, caller); }
+  confirmHistoryHarness(harness: Harness) { return this.confirmSession(harness, [], true); }
+
+  private discoverForRenewal(adapter: HarnessAdapter) {
+    const running = this.harnessDiscoveries.get(adapter);
+    if (running) return running;
+    let timer: ReturnType<typeof setTimeout>;
+    const work = Promise.race([
+      Promise.resolve().then(() => adapter.discover()),
+      new Promise<HarnessInstallation[]>(resolve => { timer = setTimeout(() => resolve([]), 5_000); }),
+    ]).catch(() => []).finally(() => {
+      clearTimeout(timer);
+      this.harnessDiscoveries.delete(adapter);
+    });
+    this.harnessDiscoveries.set(adapter, work);
+    return work;
+  }
+
+  private async renewHarness(d: HarnessDestination, bound: HarnessBinding, previousDigest: string): Promise<HarnessApproval | undefined> {
+    const { harness, entry, adapter, provider } = d;
+    const { id, targetId, entryPath } = harness;
+    const verified = () => this.isVerifiedOfficialAdapter(targetId, provider, adapter);
+    if (!await verified()) return;
+    const file = await safeHarnessFile(entryPath, d, adapter, this.untrustedHarnessRoots);
+    if (!file) return;
+
+    const sameFile = async (path: string, resolved: { root: string; entry: string }) => {
+      if (resolved.entry !== entry) return false;
+      const current = await safeHarnessFile(path, resolved, adapter, this.untrustedHarnessRoots);
+      return current?.dev === file.dev && current.ino === file.ino;
+    };
+    let candidate: string | undefined;
+    for (const item of await this.discoverForRenewal(adapter)) {
+      if (!matchesHarnessAdapter(adapter, item) || item.available !== true || !isAbsolute(item.entryPath)) continue;
+      const resolved = await resolveHarnessEntry(item.entryPath, adapter).catch(() => undefined);
+      if (resolved && await sameFile(item.entryPath, resolved)) {
+        candidate = item.entryPath;
+        break;
+      }
+    }
+    if (candidate === undefined) return;
+
+    return this.harnesses.withRegistrationLock(async () => {
+      const current = await this.readHarness(id);
+      if (current.targetId !== targetId || current.entryPath !== entryPath || !await verified()) return;
+      if (candidate !== entryPath && !await sameFile(candidate, await resolveHarnessEntry(candidate, adapter))) return;
+      const latest = await this.harnessDestination(current);
+      if (latest.provider !== provider || latest.adapter !== adapter || latest.root !== d.root || !await sameFile(entryPath, latest) ||
+          this.chase.adapters.get(targetId) !== adapter) return;
+      await this.vault.confirmHarness(id, bound.digest, bound.target, previousDigest);
+      return harnessApproval(this.vault, id, bound.digest);
+    });
+  }
+
+  private async evaluateHarnessTrust(d: HarnessDestination, allowAutoRenew: boolean, migrateLegacy = false): Promise<HarnessPreview> {
+    const { harness, entry, provider } = d;
+    const bound = bindHarness(harness, entry, provider);
+    const previous = this.vault.confirmedHarness(harness.id);
+    const approval = harnessApproval(this.vault, harness.id, bound.digest, previous);
+    if (migrateLegacy && approval.approvalState === "granted" && !previous) {
+      const migrated = await this.harnesses.withRegistrationLock(async () => {
+        if (this.vault.legacyHarnessConfirmationState(harness.id, bound.digest) !== "granted")
+          return harnessApproval(this.vault, harness.id, bound.digest);
+        const latest = await this.harnessDestination(await this.readHarness(harness.id));
+        if (bindHarness(latest.harness, latest.entry, latest.provider).digest !== bound.digest) {
+          return harnessApproval(this.vault, harness.id);
+        }
+        await this.vault.migrateLegacyHarness(harness.id, bound.digest, bound.target);
+        return harnessApproval(this.vault, harness.id, bound.digest);
+      });
+      return { ...bound, ...migrated };
+    }
+    if (allowAutoRenew && approval.approvalState === "changed" && previous?.meta?.targetId === harness.targetId &&
+        previous.meta.provider === provider) {
+      const renewed = await this.renewHarness(d, bound, previous.digest).catch(() => undefined);
+      if (renewed) return { ...bound, ...renewed };
+    }
+    return { ...bound, ...approval };
+  }
+
+  private async previewHarness(harness: Harness, allowAutoRenew: boolean) {
+    return this.evaluateHarnessTrust(await this.harnessDestination(harness), allowAutoRenew, allowAutoRenew);
+  }
+  async harnessPreview(harnessId: unknown) {
+    const preview = await this.previewHarness(await this.readHarness(harnessId), true);
+    return { ...preview, granted: preview.approvalState === "granted" };
+  }
+  private async confirmSession(harness: Harness, tools: ResolvedTool[], resume: boolean) {
+    const d = await this.harnessDestination(harness, { resume });
+    if ((await this.evaluateHarnessTrust(d, true)).approvalState !== "granted")
+      throw failedPrecondition("Confirm this Harness target before continuing.", { harnessId: harness.id });
+    for (const { tool } of tools) if (tool.kind === "mcp") {
+      const bound = await this.binding(tool, d);
+      if (!bound.granted) throw failedPrecondition("Confirm this MCP target and Harness before continuing.", { mcpId: tool.id, harnessId: harness.id });
+    }
+    return d;
+  }
+  reconcileNativeAssets() { return this.harnesses.reconcileNativeAssets(); }
+
+  private async listHarnessModels({ harnessId, accountId }: z.infer<typeof listModelsInput>): Promise<HarnessesListModelsResult> {
+    const degraded: HarnessesListModelsResult = { models: [], degraded: true };
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let expired = false;
+    const deadline = Date.now() + modelDiscoveryTimeoutMs;
+    const discover = async (): Promise<HarnessesListModelsResult> => {
+      await this.adaptersReady?.();
+      const harness = await this.readHarness(harnessId);
+      const available = this.chase.adapters.get(harness.targetId);
+      if (!available?.listModels || available.capabilities.modelOverride !== true || expired) return degraded;
+      const { adapter, entry } = await this.confirmSession(harness, [], false);
+      if (!adapter.listModels || expired) return degraded;
+      const isolatedConfig = !accountId && harness.nativeExtensions === false;
+      let identityProfileDir: string | undefined;
+      let harnessDir: string | undefined;
+      if (accountId) {
+        const account = await this.harnessAccounts.resolveAccount(adapter.targetId, accountId);
+        if (account.lastAuthState === "logged-out") return degraded;
+        identityProfileDir = await existingAccountDir(this.privateRoot, adapter.targetId, accountId);
+        if (!identityProfileDir) return degraded;
+      } else if (isolatedConfig) {
+        harnessDir = await existingQuotaProfile(this.home, join(cleanProfilesPath(this.home), adapter.targetId, harnessId));
+        if (!harnessDir) return degraded;
+      }
+      if (expired) return degraded;
+      const installation = await adapter.probe(entry);
+      if (!installation.available || expired) return degraded;
+      const { environment } = await adapter.resolveLocation({
+        installation, identityProfileDir, harnessDir, ...(isolatedConfig && { isolatedConfig, nativeExtensions: false }),
+      });
+      if (expired) return degraded;
+      return adapter.listModels({ entryPath: entry, environment, timeoutMs: Math.max(1, deadline - Date.now()) });
+    };
+    try {
+      return await Promise.race([
+        new Promise<HarnessesListModelsResult>(resolve => {
+          timer = setTimeout(() => { expired = true; resolve(degraded); }, modelDiscoveryTimeoutMs);
+        }),
+        discover(),
+      ]);
+    } catch {
+      return degraded;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  private clearQuota(scope: z.infer<typeof storedQuotaScope>, scopeId: string) {
+    this.chase.clearSessionQuotaScope(scope, scopeId);
+    return this.quota.invalidate(scope, scopeId);
+  }
+
+  private syncQuotaFingerprint(scope: StoredQuotaScope, scopeId: string, knownAccount?: HarnessAccountRecord) {
+    return this.quotaFingerprints.run(quotaScopeKey({ scope, id: scopeId }), async () => {
+      if (this.closing) return null;
+      const account = scope === "account" ? knownAccount ?? (await this.harnessAccounts.records()).find(row => row.id === scopeId) : undefined;
+      const harness = scope === "harness" ? (await this.catalog.read(["harness"])).resources
+        .find((row): row is Harness => row.kind === "harness" && row.id === scopeId) : undefined;
+      const targetId = account?.targetId ?? harness?.targetId;
+      const adapter = targetId ? this.chase.adapters.get(targetId) : undefined;
+      if (!adapter?.readAccountFingerprint) return undefined;
+      const isolated = Boolean(account) || harness?.nativeExtensions === false;
+      const configDir = account ? await existingAccountDir(this.privateRoot, adapter.targetId, scopeId).catch(() => undefined)
+        : isolated ? await existingQuotaProfile(this.home, join(cleanProfilesPath(this.home), adapter.targetId, scopeId)) : undefined;
+      let fingerprint: string | null = null;
+      if (!isolated || configDir) {
+        try { fingerprint = await adapter.readAccountFingerprint(configDir ? { environment: { configDir } } : undefined); }
+        catch { return null; }
+      }
+      if (this.closing) return null;
+      const expected = isValidAccountFingerprint(fingerprint) ? fingerprint : null;
+      await this.quota.setActiveFingerprint(scope, scopeId, expected);
+      return expected;
+    });
+  }
+
+  private async cachedQuota(scope: StoredQuotaScope, scopeId: string, bucket?: string, account?: HarnessAccountRecord) {
+    const expected = await this.syncQuotaFingerprint(scope, scopeId, account);
+    const snapshot = this.quota.get(scope, scopeId, bucket);
+    return snapshot?.accountFingerprint === expected ? snapshot : null;
+  }
+
+  private async storedQuotas(scope?: StoredQuotaScope): Promise<UnifiedQuotaSnapshot[]> {
+    const verified = new Map<string, ReturnType<OpenResources["syncQuotaFingerprint"]>>();
+    const result = await Promise.all(this.quota.list({ scope }).map(async item => {
+      if (item.scope === "gateway") return null;
+      const id = quotaScopeKey({ scope: item.scope, id: item.scopeId });
+      const fingerprint = verified.get(id) ?? this.syncQuotaFingerprint(item.scope, item.scopeId);
+      verified.set(id, fingerprint);
+      const expected = await fingerprint;
+      const snapshot = this.quota.get(item.scope, item.scopeId, item.bucket);
+      return snapshot?.accountFingerprint === expected ? snapshot : null;
+    }));
+    return result.filter(snapshot => snapshot !== null);
+  }
+
+  private async refreshPool(targetId: string): Promise<HarnessAccountPoolRefreshResult> {
+    const accounts = (await this.harnessAccounts.records()).filter(record =>
+      record.targetId === targetId && record.enabled !== false && record.lastAuthState !== "logged-out");
+    const results: HarnessAccountPoolRefreshResult["results"] = [];
+    const pending = accounts.entries();
+    await Promise.all(Array.from({ length: Math.min(3, accounts.length) }, async () => {
+      for (const [index, { id: accountId }] of pending) {
+        try {
+          const { snapshot } = await this.refreshQuota("account", accountId);
+          results[index] = { accountId, snapshot };
+        } catch (error) {
+          results[index] = { accountId, snapshot: null, error: isVortexError(error) ? error.code : "UNAVAILABLE" };
+        }
+      }
+    }));
+    return { targetId, results, pool: await this.harnessAccounts.resolvePool(targetId) };
+  }
+
+  private async gatewayQuotas(refresh: boolean, scopeId?: string): Promise<UnifiedQuotaSnapshot[]> {
+    const { gatewayProvider, leasePlugin } = this.gatewayQuotaServices;
+    let lease: PluginLease | undefined;
+    try {
+      const provider = gatewayProvider?.();
+      if (!provider || !leasePlugin) return [];
+      const { resources } = await this.catalog.read(["gateway"]);
+      const externalIds = new Set(resources.flatMap(gateway => gateway.kind === "gateway" && isExternalGateway(gateway) ? [gateway.id] : []));
+      if (scopeId && externalIds.has(scopeId)) return [];
+      lease = await leasePlugin(provider);
+      const { snapshots } = await lease.call<{ snapshots: GatewayQuotaReport[] }>("gateways.quota.get",
+        scopeId ? { ids: [scopeId], refresh } : { refresh }, { callerKind: "plugin", callerId: "vortex.core" });
+      return snapshots.filter(({ gatewayId }) => !externalIds.has(gatewayId)).map(({ gatewayId, state, ...snapshot }) => ({
+        ...snapshot, scope: "gateway", scopeId: gatewayId, state: state === "rate_limited" ? "low" : state,
+        ...(state === "rate_limited" && { rateLimited: true }),
+      }));
+    } catch {
+      return [];
+    } finally {
+      lease?.release();
+    }
+  }
+
+  private async getQuota({ scope, scopeId, bucket }: z.infer<typeof quotaGetInput>, refresh: boolean): Promise<QuotaGetResult> {
+    if (scope === "gateway") {
+      const items = await this.gatewayQuotas(refresh, scopeId);
+      return { snapshot: items.find(item => item.scopeId === scopeId && item.bucket === bucket) ?? null };
+    }
+    return refresh ? this.refreshQuota(scope, scopeId, bucket) : { snapshot: await this.cachedQuota(scope, scopeId, bucket) };
+  }
+
+  private async refreshQuota(scope: StoredQuotaScope, scopeId: string, bucket?: string): Promise<QuotaGetResult> {
+    await this.adaptersReady?.();
+    const expectedFingerprint = await this.syncQuotaFingerprint(scope, scopeId);
+    if (expectedFingerprint === null) return { snapshot: null };
+    const result = await this.quota.refresh(scope, scopeId, async (current, generation) => {
+      const refresh = async (targetId: string, offline: () => Promise<HarnessReadQuotaOptions | undefined>) => {
+        const active = await this.chase.readActiveSessionQuota(scope, scopeId, bucket, expectedFingerprint);
+        if (active) return active.accountFingerprint === expectedFingerprint &&
+          (expectedFingerprint === undefined || await this.syncQuotaFingerprint(scope, scopeId) === expectedFingerprint)
+          ? active : null;
+        if (!current()) return null;
+        const adapter = this.chase.adapters.get(targetId);
+        if (!adapter?.readQuotaOffline || !current()) return null;
+        const bucketed = scope === "harness" && adapter.capabilities.quotaBuckets === "model-family";
+        if (bucket && !bucketed) return null;
+        const options = await offline();
+        if (!options || !current()) return null;
+        const update = await adapter.readQuotaOffline({ ...options, manual: true, generation,
+          ...(expectedFingerprint !== undefined && { expectedFingerprint }) }).catch(() => null);
+        if (update?.accountFingerprint !== expectedFingerprint || (expectedFingerprint !== undefined &&
+            await this.syncQuotaFingerprint(scope, scopeId) !== expectedFingerprint)) return null;
+        if (!update || !bucketed) return update;
+        return (update.bucket ?? normalizeModelFamilyBucket(update.servedModel)) === bucket ? update : null;
+      };
+      if (scope === "account") {
+        return this.harnessAccounts.withAccountLock(scopeId, async () => {
+          if (!current()) return null;
+          const account = await this.harnessAccounts.requireRecord(scopeId);
+          if (account.lastAuthState === "logged-out") return null;
+          return refresh(account.targetId, async () => {
+            const extraDirs = await accountQuotaProfiles(this.privateRoot, account.targetId, scopeId, this.home);
+            if (!extraDirs.length) return;
+            const configDir = await existingAccountDir(this.privateRoot, account.targetId, scopeId);
+            const catalog = await readCatalog(this.home, ["harness"]);
+            let entryPath: string | undefined;
+            if (configDir && account.lastAuthState === "logged-in") {
+              for (const harness of catalog.resources) {
+                if (harness.kind !== "harness" || harness.targetId !== account.targetId) continue;
+                const confirmed = await this.confirmSession(harness, [], false).catch(() => undefined);
+                if (confirmed) { entryPath = confirmed.entry; break; }
+              }
+            }
+            return { extraDirs, ...(configDir && { environment: { configDir } }), entryPath };
+          });
+        });
+      }
+      const harness = await readResource(this.home, "harness", scopeId).catch(error => {
+        if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+        throw notFound("Harness not found.", { harnessId: scopeId });
+      }) as Harness;
+      const update = await refresh(harness.targetId, async () => {
+        const entryPath = (await this.confirmSession(harness, [], false).catch(() => undefined))?.entry;
+        if (harness.nativeExtensions !== false) return { entryPath };
+        const configDir = await existingQuotaProfile(this.home, join(cleanProfilesPath(this.home), harness.targetId, scopeId));
+        return configDir ? { entryPath, environment: { configDir } } : undefined;
+      });
+      if (!update) return null;
+      const latest = await readResource(this.home, "harness", scopeId).catch(() => undefined);
+      return latest?.kind === "harness" && latest.targetId === harness.targetId
+        && latest.entryPath === harness.entryPath && latest.nativeExtensions === harness.nativeExtensions ? update : null;
+    }, bucket);
+    return result.snapshot?.accountFingerprint === expectedFingerprint ? result : { snapshot: null };
+  }
+
+  private async configureGateway({ targetId, ...options }: z.infer<typeof configureGatewayInput>): Promise<HarnessConfigureGatewayResult> {
+    const fail = (errorCode: NonNullable<HarnessConfigureGatewayResult["errorCode"]>, message: string): HarnessConfigureGatewayResult =>
+      ({ ok: false, saved: false, stage: "preflight", stages: [], errorCode, message });
+    if (this.gatewayWizards.has(targetId)) return fail("FAILED", "该引擎已有一个配置向导在运行。");
+    this.gatewayWizards.add(targetId);
+    try {
+      await this.adaptersReady?.();
+      const adapter = this.chase.adapters.get(targetId);
+      if (!adapter?.configureGateway) return fail("UNSUPPORTED", "此引擎暂不提供自动配置向导。");
+      const { resources } = await readCatalog(this.home, ["harness"]);
+      let entryPath: string | undefined;
+      for (const harness of resources) {
+        if (harness.kind !== "harness" || harness.targetId !== targetId) continue;
+        entryPath = (await this.confirmSession(harness, [], false).catch(() => undefined))?.entry;
+        if (entryPath) break;
+      }
+      if (adapter.kind === "cli" && !entryPath) return fail("DRIVER_UNAVAILABLE", "请先确认此命令行引擎的安装入口。");
+      const result = wizardResult.safeParse(await adapter.configureGateway({ ...options, entryPath }));
+      if (!result.success) return fail("FAILED", "配置向导返回了无效的结果。");
+      const clean = (value: string) => redactSecrets(value, [options.apiKey, options.probeToken]);
+      const { stages, stage, message, ...rest } = result.data;
+      return { ...rest, stage: clean(stage), ...(message && { message: clean(message) }),
+        stages: stages.map(({ stage, detail, status }) => ({ stage: clean(stage), status, ...(detail && { detail: clean(detail) }) })) };
+    } catch {
+      return fail("FAILED", "配置向导未能完成，请检查引擎状态后重试。");
+    } finally {
+      this.gatewayWizards.delete(targetId);
+    }
+  }
+
+  plugin(history?: Pick<SessionHistory, "archive">): PluginModule {
+    const baseHandlers = {
+      ...this.network.methods(),
+      ...this.tags.methods(),
+      ...this.hostMcp,
+      ...this.notifications.methods(),
+      ...this.workspaceServices.methods(),
+      "sessions.archive": (p, c) => {
+        if (!history) throw notSupported("Session archiving is unavailable.");
+        return history.archive(p, c!);
+      },
+      ...this.identities,
+      "harnesses.list": () => this.harnesses.list(),
+      "harnesses.listModels": (p) => this.listHarnessModels(parseWithSchema(listModelsInput, p, "harnesses.listModels")),
+      "harnesses.configureGateway": (p) => this.configureGateway(parseWithSchema(configureGatewayInput, p, "harnesses.configureGateway")),
+      "harnesses.discover": (p) => this.harnesses.discover(p.targetId),
+      "harnesses.save": (p, caller) => {
+        if (p.confirm === true && !canConfirmHarness(caller, this.authority)) throw forbidden("Insufficient authority to confirm a Harness.");
+        return this.harnesses.save(p);
+      },
+      "harnesses.remove": (p) => this.harnesses.remove(p.id),
+      "harnesses.nativeAssets": (p) => this.harnesses.nativeAssets(p.id),
+      "harnesses.syncNativeAssets": (p) => this.harnesses.syncNativeAssets(p.id),
+      "harnesses.setNativeOptions": (p) => this.harnesses.setNativeOptions(p),
+      "harnesses.nativeLinks": () => this.harnesses.nativeLinks(),
+      "harnesses.unlinkNativeAsset": (p) => this.harnesses.unlinkNativeAsset(p.kind, p.id),
+      "harness.preview": (p) => this.harnessPreview(p.harnessId),
+      "harness.confirm": (p) => this.harnesses.confirm(p.harnessId, rpcString(p.digest, "digest")),
+      "mcp.secrets.status": async (p) => {
+        const mcpId = checkId(p.mcpId);
+        if (p.keys !== undefined && !Array.isArray(p.keys)) throw invalidArgument("Expected credential keys.");
+        return this.vault.mcpSecretsStatus(mcpId, p.keys ?? await this.mcpSecretKeys(mcpId));
+      },
+      "mcp.secrets.set": async (p) => {
+        const mcpId = checkId(p.mcpId), key = await this.declaredMcpKey(mcpId, p.key);
+        return this.vault.mcpSecretSet(mcpId, key, p.value);
+      },
+      "mcp.secrets.delete": (p) => this.vault.mcpSecretDelete(checkId(p.mcpId), p.key),
+      "mcp.secrets.read": async (p) => {
+        const mcpId = checkId(p.mcpId), key = await this.declaredMcpKey(mcpId, p.key);
+        return this.vault.mcpSecretRead(mcpId, key);
+      },
+      "gateway.external.secrets.status": async (p) => {
+        const { gatewayIds } = parseWithSchema(externalKeyStatusInput, p, "gateway.external.secrets.status");
+        const selected = gatewayIds && new Set(gatewayIds);
+        const { resources } = await this.catalog.read(["gateway"]);
+        return resources.flatMap(gateway => gateway.kind === "gateway" && isExternalGateway(gateway) && gateway.apiKey &&
+          (!selected || selected.has(gateway.id)) ? [this.vault.externalGatewayKeyStatus(gateway.id, gatewayDestinationDigest(gateway))] : []);
+      },
+      "gateway.external.secrets.set": async (p) => {
+        const { gatewayId, value } = parseWithSchema(externalKeySetInput, p, "gateway.external.secrets.set");
+        const gateway = await readResource(this.home, "gateway", gatewayId).catch(error => {
+          if ((error as NodeJS.ErrnoException).code === "ENOENT") throw notFound("Gateway configuration was not found.");
+          throw error;
+        });
+        if (gateway.kind !== "gateway" || !isExternalGateway(gateway) || !gateway.apiKey)
+          throw failedPrecondition("The external gateway must declare an API key reference.", { gatewayId });
+        return this.vault.setExternalGatewayKey(gatewayId, gatewayDestinationDigest(gateway), value);
+      },
+      "gateway.external.secrets.delete": (p) => {
+        const { gatewayId } = parseWithSchema(externalKeyIdInput, p, "gateway.external.secrets.delete");
+        return this.vault.deleteExternalGatewayKey(gatewayId);
+      },
+      "gateway.auth.status": (p, c) => this.gatewayAuth.status(this.gatewayRequest(p, c!)),
+      "gateway.auth.start": (p, c) => this.gatewayAuth.start(this.gatewayRequest(p, c!)),
+      "gateway.auth.cancel": (p, c) => this.gatewayAuth.cancel(this.gatewayRequest(p, c!)),
+      "gateway.auth.logout": (p, c) => this.gatewayAuth.logout(this.gatewayRequest(p, c!)),
+      "gateway.authorizeSubscription": (p, c) => this.gatewayAuth.authorizeSubscription(this.gatewayRequest(p, c!)),
+      "harnessAccounts.list": (p) => this.harnessAccounts.list(p),
+      "harnessAccounts.create": (p) => this.harnessAccounts.create(p),
+      "harnessAccounts.update": (p) => this.harnessAccounts.update(p),
+      "harnessAccounts.reorder": (p) => this.harnessAccounts.reorder(p),
+      "harnessAccounts.setPrimary": (p) => this.harnessAccounts.setPrimary(p),
+      "harnessAccounts.pool.resolve": (p) => this.harnessAccounts.resolvePool(parseWithSchema(poolInput, p, "harnessAccounts.pool.resolve").targetId),
+      "harnessAccounts.pool.refresh": (p) => this.refreshPool(parseWithSchema(poolInput, p, "harnessAccounts.pool.refresh").targetId),
+      "harnessAccounts.remove": (p) => this.harnessAccounts.remove(p),
+      "harnessAccounts.auth.status": (p) => this.harnessAccounts.status(p),
+      "harnessAccounts.auth.start": (p) => this.harnessAccounts.start(p),
+      "harnessAccounts.auth.cancel": (p) => this.harnessAccounts.cancel(p),
+      "harnessAccounts.auth.logout": (p) => this.harnessAccounts.logout(p),
+      "platform.account.status": (_p, c) => this.platformAccount.status(c),
+      "platform.account.start": (_p, c) => this.platformAccount.start(c),
+      "platform.account.cancel": (_p, c) => this.platformAccount.cancel(c),
+      "platform.account.logout": (_p, c) => this.platformAccount.logout(c),
+      "platform.account.request": (p, c) => this.platformAccount.request(p, c),
+      "platform.contribution.authorize": (p, c) => this.platformAccount.authorizeContribution(p, c),
+      "platform.contribution.cancel": (p, c) => this.platformAccount.cancelContributionAuth(p, c),
+      "host.text.status": (p, c) => this.hostText.status(p, c),
+      "host.text.complete": (p, c) => this.hostText.complete(p, c),
+      "host.text.cancel": (p, c) => this.hostText.cancel(p, c),
+      "quota.list": async (p): Promise<QuotaListResult> => {
+        const { scope } = parseWithSchema(quotaListInput, p, "quota.list");
+        return { items: scope === "gateway" ? await this.gatewayQuotas(false) : await this.storedQuotas(scope) };
+      },
+      "quota.get": (p) => this.getQuota(parseWithSchema(quotaGetInput, p, "quota.get"), false),
+      "quota.refresh": (p) => this.getQuota(parseWithSchema(quotaGetInput, p, "quota.refresh"), true),
+      "usage.runtime.entries": async () => {
+        const accounts = usageAccountBindings((await this.catalog.read(["identity"])).resources);
+        return this.turnUsage.entries().map(row => projectRuntimeUsage(row, accounts));
+      },
+      "usage.runtime.summary": async (p, caller) => {
+        if (caller?.callerKind === "plugin" && this.authority.hasPrivilege(caller.callerId, "groups") &&
+            !hikooIdSchema.safeParse(p.workspaceId).success) throw forbidden("A registered workspaceId is required.");
+        const { workspaceId, range, includeGateway } = parseWithSchema(runtimeUsageInput, p, "usage.runtime.summary");
+        if (workspaceId) await registeredWorkspace(this.home, workspaceId);
+        const accounts = usageAccountBindings((await this.catalog.read(["identity"])).resources);
+        return this.turnUsage.summary(workspaceId, range, includeGateway, accounts);
+      },
+      "usage.unified.summary": p => this.unifiedUsage.summary(p),
+      "usage.unified.ledger": p => this.unifiedUsage.ledger(p),
+      "usage.unified.refresh": p => this.unifiedUsage.refresh(p),
+      "materials.list": (_, c) => ({
+        materials: [...this.runs.values()]
+          .filter((r) => r.callerId === callerKey(c!))
+          .map(({ root, ...r }) => r),
+      }),
+      "materials.prepare": async (p, c) => {
+        const f = await this.freeze(
+          p.selections ?? [],
+          c!,
+          false,
+          p.label === undefined ? undefined : rpcString(p.label, "label"),
+        );
+        return {
+          materialsId: f.id,
+          skills: f.skills,
+          mcp: f.mcp.map((m) => ({ id: m.id, targetId: m.targetId, digest: m.digest })),
+        };
+      },
+      "materials.release": (p, c) => this.release(nonEmptyString(p.materialsId, "materialsId"), c!),
+      "resources.list": () => this.catalog.read(),
+      "avatars.import": (p) => importAvatar(this.home, p),
+      "locations.openTerminal": (p, c) => this.locations.openTerminal(p, c!),
+      "locations.openDesktop": (p, c) => this.locations.openDesktop(p, c!),
+      "locations.recover": (p) => this.locations.recover(p),
+      "locations.trashItem": (p, c) => this.workspaceLocations.trash(p, c!),
+      "locations.revealInFileManager": (p) => this.workspaceLocations.reveal(p),
+      "browsers.open": (p) => this.locations.openBrowser(p),
+      "mcp.preview": (p) => this.preview(p.mcpId, p.harnessId),
+      "mcp.confirm": async (p) => {
+        const digest = rpcString(p.digest, "digest");
+        const b = await this.preview(p.mcpId, p.harnessId);
+        if (digest !== b.digest)
+          throw failedPrecondition("MCP configuration changed. Review it again.");
+        const values = object(p.values ?? {}, "credential values");
+        const config = b.target.config;
+        const refs = Object.values(config.type === "stdio" ? config.env : config.headers).flatMap((v) =>
+          typeof v === "string" ? [] : [v.$secret],
+        );
+        for (const [key, value] of Object.entries(values))
+          if (!refs.includes(key) || typeof value !== "string")
+            throw invalidArgument("Unrecognized credential key.");
+        await this.vault.confirm(b.key, b.digest, values as Record<string, string>);
+        return true;
+      },
+      "mcp.remove": async (p) => {
+        const id = checkId(p.mcpId);
+        const removed = await removeResource(this.home, "mcp", id);
+        if (removed) this.catalog.invalidate("mcp", id);
+        await this.vault.forgetMcp(id);
+        return removed;
+      },
+      "mcp.check": async (p) => {
+        const m = (await readResource(this.home, "mcp", checkId(p.mcpId))) as Mcp;
+        const d = await this.destination(p.harnessId);
+        const { server, sensitive } = await this.material(m, d);
+        return checkMcp(server, sensitive);
+      },
+      "secrets.set": (p, c) => this.vault.set(nonEmptyString(p.key, "key"), rpcString(p.value, "value"), c!),
+      "secrets.delete": (p, c) => this.vault.delete(nonEmptyString(p.key, "key"), c!),
+      "secrets.status": (p, c) => {
+        if (!Array.isArray(p.keys) || !p.keys.every((key) => typeof key === "string"))
+          throw invalidArgument("Expected credential keys.");
+        if (p.keys.some((key) => key.startsWith("mcp/"))) assertCorePolicy("mcp.secrets.status", c, this.authority);
+        return this.vault.status(p.keys, c!);
+      },
+      "secrets.readOwn": (p, c) => this.vault.readOwn(nonEmptyString(p.key, "key"), c!),
+      "gateway.status": (p, c) => {
+        const owner = this.resolveGatewayOwner(c!, p.providerId);
+        if (!Array.isArray(p.gatewayIds)) throw invalidArgument("Expected gatewayIds array.");
+        return this.vault.gatewayStatus(owner, p.gatewayIds as string[]);
+      },
+      "gateway.commit": (p, c) => {
+        return this.vault.gatewayCommit(c!.callerId, p as unknown as Parameters<SecretVault["gatewayCommit"]>[1]);
+      },
+      "gateway.revokeConfirmation": (p, c) => {
+        const owner = this.resolveGatewayOwner(c!, p.providerId);
+        return this.vault.gatewayRevokeConfirmation(owner, p.gatewayId as string);
+      },
+      "gateway.forget": (p, c) => {
+        const owner = this.resolveGatewayOwner(c!, p.providerId);
+        const gatewayId = checkId(p.gatewayId);
+        this.gatewayAuth.forget(gatewayId);
+        return this.vault.gatewayForget(owner, gatewayId);
+      },
+      "gateway.readAuthorized": (p, c) => {
+        return this.vault.gatewayReadAuthorized(c!.callerId, p as unknown as Parameters<SecretVault["gatewayReadAuthorized"]>[1]);
+      },
+      "secretary.delegate": (p, c) => {
+        if (!this.delegateSecretary) throw notSupported("Secretary delegation is unavailable in this environment.");
+        return this.delegateSecretary(p, c!);
+      },
+      "app.restart": async (_p, c) => {
+        if (!this.requestRestart) {
+          throw notSupported("Desktop shell restart is unavailable in this environment.");
+        }
+        return this.requestRestart(c!);
+      },
+    } satisfies Record<keyof typeof CORE_BASE_POLICY, RpcHandler>;
+    const handlers = { ...baseHandlers, ...this.terminals?.methods() };
+    const guarded = Object.fromEntries(Object.entries(handlers).map(([method, handler]) => {
+      const invoke: RpcHandler = async (p, caller) => {
+        assertCorePolicy(method as CoreMethod, caller, this.authority);
+        try {
+          return await handler(p, caller);
+        } catch (error) {
+          if (isVortexError(error) && error.details?.code === "MACOS_PERMISSION_DENIED") {
+            void this.notifications.system("MACOS_PERMISSION_DENIED", "macos", "macOS permission required",
+              "Check app permissions in System Settings.").catch(console.error);
+          }
+          throw error;
+        }
+      };
+      return [method, invoke];
+    }));
+    return {
+      manifest: {
+        manifestVersion: 1,
+        protocolMajor: 1,
+        id: "vortex.core",
+        name: "Throne resources",
+        version: "1.0.0",
+        kind: "capability",
+        capabilities: [{ name: "hikoo.core", version: 1, methods: Object.keys(guarded) }],
+      },
+      activate: () => ({ methods: guarded }),
+    };
+  }
+}
