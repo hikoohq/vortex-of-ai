@@ -8,8 +8,8 @@ import { test } from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
 import { buildReleasesLatestDoc, validateReleasesLatestDoc } from "./generate-releases-latest.mjs";
-import { checkPreflight } from "./preflight-check.mjs";
-import { ALL_PINNED_REPOS, APPS, artifactFormat, assertUniqueAssetNames, normalizeArtifactFilename, RELEASE_TARGETS } from "./release-catalog.mjs";
+import { checkPinnedReposAlignment, checkPreflight, extractContractVersion } from "./preflight-check.mjs";
+import { ALL_PINNED_REPOS, APPS, artifactFormat, assertUniqueAssetNames, CORE_PLUGIN_REPOS, normalizeArtifactFilename, RELEASE_TARGETS } from "./release-catalog.mjs";
 import { collectGitHubReleaseEntries } from "./sync-github-release.mjs";
 
 const pins = { schemaVersion: 1, repos: Object.fromEntries(ALL_PINNED_REPOS.map((repo) => [repo, "a".repeat(40)])) };
@@ -136,6 +136,7 @@ childProcess.execFileSync = (command, args, options) => {
     assert.equal(args[0], process.env.npm_execpath);
     assert.ok(!options.shell);
     const name = value("--name");
+    writeFileSync(join(value("--out"), "..", "desktop-args.json"), JSON.stringify(args));
     const directory = join(value("--out"), [name, value("--platform"), value("--arch")].join("-"));
     mkdirSync(directory, { recursive: true });
     writeFileSync(join(directory, name), "#!/bin/sh\nexit 0\n", { mode: 0o755 });
@@ -179,15 +180,20 @@ syncBuiltinESMExports();
     });
     assert.ifError(result.error);
     assert.equal(result.status, 0, `${app.name}\n${result.stderr}`);
+    const desktopArgs = JSON.parse(await readFile(join(out, "desktop-args.json"), "utf8"));
+    const desktopIconArg = desktopArgs[desktopArgs.indexOf("--icon") + 1];
+    assert.equal(basename(desktopIconArg), `${app.iconName}.png`);
     const installerArgs = JSON.parse(await readFile(join(out, "installer-args.json"), "utf8"));
     const { values } = parseArgs({ args: installerArgs, strict: false, options: {
       "app-name": { type: "string" },
       "bundle-id": { type: "string" },
       "standalone-plugin": { type: "string" },
+      icon: { type: "string" },
     } });
     assert.equal(values["app-name"], app.name);
     assert.equal(values["bundle-id"], app.bundleId);
     assert.equal(values["standalone-plugin"], app.pluginId);
+    assert.equal(basename(values.icon), `${app.iconName}.png`);
     if (app.pluginId) assert.notEqual(values["bundle-id"], mainBundleId);
     const manifest = JSON.parse(await readFile(join(out, "release-manifest.json"), "utf8"));
     const artifact = `desktop/${app.filenamePrefix}-linux-x64-installer.tar.gz`;
@@ -278,13 +284,17 @@ test("release sync binds assets to the catalog and requires the complete matrix 
     RELEASE_TARGETS.map(({ os, arch }) => ({ appCode: "desktop-main", os, arch })));
 });
 
-test("tag pushes force all apps, signing, and platform registration", () => {
+test("tag pushes force all apps, signing, platform registration, and desktop version parity", () => {
   const env = {
     ...signingEnv, ...push, APPS: "main-only", CHANNEL: "stable", DRY_RUN: "true",
     ALLOW_UNSIGNED_DRY_RUN: "true", ALLOW_UNSIGNED_PUBLISH: "true", SKIP_PLATFORM_REGISTER: "true",
     RELEASE_VERSION: "9.9.9",
   };
-  const out = checkPreflight({ pins, desktopVersion, env });
+  assert.throws(
+    () => checkPreflight({ pins, desktopVersion, env }),
+    /Desktop package\.json version \(0\.4\.1\) does not match release version \(0\.4\.2-beta\.1\)/,
+  );
+  const out = checkPreflight({ pins, desktopVersion: "0.4.2-beta.1", env });
   assert.equal(out.apps_mode, "all");
   assert.equal(out.release_version, "0.4.2-beta.1");
   assert.equal(out.release_tag, "v0.4.2-beta.1");
@@ -391,4 +401,68 @@ test("manual preflight keeps prereleases on beta and bounds the minimum supporte
       ...env, CHANNEL: "beta", MIN_SUPPORTED_VERSION: minimum,
     } }).min_supported_version, minimum);
   }
+});
+
+test("checkPinnedReposAlignment validates all 7 vortex.ref files and all 19 version points across 8 checked-out repos", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "hikoo-preflight-align-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const targetVersion = "0.1.0";
+  const vortexSha = pins.repos["vortex-of-ai"];
+
+  await mkdir(join(root, "vortex-of-ai", "packages/ai-sky-shell/desktop"), { recursive: true });
+  await writeFile(
+    join(root, "vortex-of-ai", "packages/ai-sky-shell/desktop/package.json"),
+    JSON.stringify({ version: targetVersion }),
+  );
+  for (const repo of CORE_PLUGIN_REPOS) {
+    await mkdir(join(root, repo, "src"), { recursive: true });
+    await writeFile(join(root, repo, "vortex.ref"), `${vortexSha}\n`);
+    await writeFile(join(root, repo, "package.json"), JSON.stringify({ version: targetVersion }));
+    await writeFile(join(root, repo, "plugin.json"), JSON.stringify({ version: targetVersion }));
+    const contractSource = repo === "hand-of-ai"
+      ? `export const PLUGIN_VERSION = "${targetVersion}" as const;\nexport const M = { manifestVersion: PLUGIN_MANIFEST_VERSION, version: PLUGIN_VERSION };\n`
+      : `export const M = { manifestVersion: PLUGIN_MANIFEST_VERSION, version: '${targetVersion}' };\n`;
+    await writeFile(join(root, repo, "src/contract.ts"), contractSource);
+  }
+  await mkdir(join(root, "market-of-ai"), { recursive: true });
+  await writeFile(join(root, "market-of-ai", "vortex.ref"), `${vortexSha}\n`);
+
+  assert.equal(extractContractVersion(`export const PLUGIN_VERSION = "0.1.0" as const;`), "0.1.0");
+  assert.equal(extractContractVersion(`manifestVersion: PLUGIN_MANIFEST_VERSION, version: '0.1.0'`), "0.1.0");
+
+  const ok = await checkPinnedReposAlignment({ pins, reposDir: root, releaseVersion: targetVersion });
+  assert.equal(ok.checkedDownstreamRefs, 7);
+  assert.equal(ok.checkedCorePlugins, 6);
+
+  // Any single vortex.ref mismatch must fail.
+  await writeFile(join(root, "market-of-ai", "vortex.ref"), "b".repeat(40) + "\n");
+  await assert.rejects(
+    checkPinnedReposAlignment({ pins, reposDir: root, releaseVersion: targetVersion }),
+    /market-of-ai\/vortex\.ref/,
+  );
+  await writeFile(join(root, "market-of-ai", "vortex.ref"), `${vortexSha}\n`);
+
+  // Any single src/contract.ts version drift must fail.
+  await writeFile(
+    join(root, "gate-of-ai", "src/contract.ts"),
+    `export const M = { manifestVersion: PLUGIN_MANIFEST_VERSION, version: "0.1.0-beta.1" };\n`,
+  );
+  await assert.rejects(
+    checkPinnedReposAlignment({ pins, reposDir: root, releaseVersion: targetVersion }),
+    /gate-of-ai\/src\/contract\.ts/,
+  );
+  await writeFile(
+    join(root, "gate-of-ai", "src/contract.ts"),
+    `export const M = { manifestVersion: PLUGIN_MANIFEST_VERSION, version: "${targetVersion}" };\n`,
+  );
+
+  // Desktop package.json drift must fail.
+  await writeFile(
+    join(root, "vortex-of-ai", "packages/ai-sky-shell/desktop/package.json"),
+    JSON.stringify({ version: "0.1.0-beta.1" }),
+  );
+  await assert.rejects(
+    checkPinnedReposAlignment({ pins, reposDir: root, releaseVersion: targetVersion }),
+    /vortex-of-ai\/packages\/ai-sky-shell\/desktop\/package\.json/,
+  );
 });

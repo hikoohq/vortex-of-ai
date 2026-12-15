@@ -1,9 +1,9 @@
 import * as assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
-import { access, mkdir, mkdtemp, readFile, realpath, rename, rm, symlink, writeFile } from "node:fs/promises";
+import { access, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, symlink, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { promisify } from "node:util";
 import { DesktopAutostart, isAutostartAllowed } from "./autostart.js";
@@ -12,9 +12,18 @@ async function fixture(t: TestContext) {
   const root = await realpath(await mkdtemp(join(process.cwd(), ".autostart-")));
   t.after(() => rm(root, { recursive: true, force: true }));
   const osHome = join(root, "user"), temp = join(root, "temp"), agents = join(osHome, "Library", "LaunchAgents");
-  const original = { HOME: process.env.HOME, TMPDIR: process.env.TMPDIR };
+  const original = { HOME: process.env.HOME, USERPROFILE: process.env.USERPROFILE, TMPDIR: process.env.TMPDIR,
+    TMP: process.env.TMP, TEMP: process.env.TEMP,
+    XDG_CONFIG_HOME: process.env.XDG_CONFIG_HOME, HIKOO_DISABLE_AUTOSTART: process.env.HIKOO_DISABLE_AUTOSTART,
+    HIKOO_NO_LAUNCH_AGENT: process.env.HIKOO_NO_LAUNCH_AGENT };
   process.env.HOME = osHome;
+  process.env.USERPROFILE = osHome;
   process.env.TMPDIR = temp;
+  process.env.TMP = temp;
+  process.env.TEMP = temp;
+  process.env.XDG_CONFIG_HOME = join(osHome, ".config");
+  delete process.env.HIKOO_DISABLE_AUTOSTART;
+  delete process.env.HIKOO_NO_LAUNCH_AGENT;
   t.after(() => {
     for (const [key, value] of Object.entries(original)) {
       if (value === undefined) delete process.env[key]; else process.env[key] = value;
@@ -50,6 +59,185 @@ test("isolated and opted-out homes never register or persist an autostart prefer
   assert.equal(await isAutostartAllowed(defaultHome, {}), false);
   assert.deepEqual(await startup.listBackgroundServices(), { supported: true, services: [] });
   assert.equal(await realpath(agents), agents);
+});
+
+test("managed service actions skip an isolated home or explicit opt-out on all platforms", async t => {
+  const { defaultHome, temp } = await fixture(t);
+  const isolated = join(temp, ".hikoo");
+  await Promise.all([mkdir(isolated), mkdir(defaultHome)]);
+  const command = t.mock.fn(async () => ({ stdout: "" }));
+  for (const platform of ["darwin", "linux", "win32"] as const) {
+    const startup = new DesktopAutostart(isolated, process.execPath, command, platform);
+    assert.equal(await startup.stopManagedService(), false);
+    await startup.refreshService();
+    for (const setting of ["HIKOO_NO_LAUNCH_AGENT", "HIKOO_DISABLE_AUTOSTART"]) {
+      const optedOut = new DesktopAutostart(defaultHome, process.execPath, command, platform);
+      process.env[setting] = "1";
+      assert.equal(await optedOut.stopManagedService(), false);
+      await optedOut.refreshService();
+      delete process.env[setting];
+    }
+  }
+  assert.equal(command.mock.callCount(), 0);
+});
+
+test("managed service stop targets the current label and propagates unexpected failures", async t => {
+  const { defaultHome } = await fixture(t);
+  await mkdir(defaultHome);
+  const label = "com.hikoohq.throne." + createHash("sha256").update(defaultHome).digest("hex").slice(0, 12);
+  const cases = [
+    ["darwin", "launchctl", ["bootout", "gui/" + process.getuid?.() + "/" + label], [3, 113]],
+    ["linux", "systemctl", ["--user", "stop", label + ".service"], [5]],
+    ["win32", "schtasks.exe", ["/End", "/TN", label, "/HRESULT"], [0x80070002, 0x8004130b]],
+  ] as const;
+  for (const [platform, file, args, absentCodes] of cases) {
+    if (platform === "darwin" && !process.getuid) continue;
+    let code: number | undefined;
+    const command = t.mock.fn(async () => {
+      if (code !== undefined) throw Object.assign(Error("service command failed"), { code });
+      return { stdout: "" };
+    });
+    const startup = new DesktopAutostart(defaultHome, process.execPath, command, platform);
+    assert.equal(await startup.stopManagedService(), true);
+    assert.deepEqual(command.mock.calls[0].arguments, [file, args]);
+    for (const absent of absentCodes) {
+      code = absent;
+      assert.equal(await startup.stopManagedService(), false);
+    }
+    code = 7;
+    await assert.rejects(startup.stopManagedService(), /service command failed/);
+  }
+});
+
+test("refresh reloads the current executable without enabling opted-out preferences", async t => {
+  const { defaultHome, agents, osHome } = await fixture(t);
+  await mkdir(join(defaultHome, "desktop"), { recursive: true });
+  const label = "com.hikoohq.throne." + createHash("sha256").update(defaultHome).digest("hex").slice(0, 12);
+  const file = join(defaultHome, "desktop", "autostart.json");
+  await writeFile(file, '{"enabled":false}');
+  for (const platform of ["darwin", "linux", "win32"] as const) {
+    if (platform === "darwin" && !process.getuid) continue;
+    const executable = platform === "linux" ? "/opt/new application/Hikoo" : join(osHome, "new application", "Hikoo");
+    const command = t.mock.fn(async (_file: string, args: string[]) =>
+      ({ stdout: args[0] === "list" ? '  "PID" = 1234;' : "" }));
+    const startup = new DesktopAutostart(defaultHome, executable, command, platform);
+    // The fixture can live on a mounted build volume. Admission has its own test.
+    if (platform === "darwin") t.mock.method(startup, "allowed", async () => true);
+    await startup.refreshService();
+    assert.equal(command.mock.callCount(), 0);
+    await writeFile(file, '{"enabled":true}');
+    await startup.refreshService();
+    const commands = command.mock.calls.map(({ arguments: args }) => args);
+    if (platform === "darwin") {
+      const plist = join(agents, label + ".plist"), domain = "gui/" + process.getuid!();
+      assert.ok((await readFile(plist, "utf8")).includes("<string>" + executable + "</string>"));
+      assert.deepEqual(commands.slice(-2), [
+        ["launchctl", ["bootout", domain + "/" + label]], ["launchctl", ["bootstrap", domain, plist]],
+      ]);
+    } else if (platform === "linux") {
+      const unit = label + ".service";
+      assert.ok((await readFile(join(osHome, ".config", "systemd", "user", unit), "utf8")).includes('ExecStart="' + executable + '"'));
+      assert.ok(commands.some(([, args]) => args.includes("daemon-reload")));
+      assert.deepEqual(commands.at(-1), ["systemctl", ["--user", "restart", unit]]);
+    } else {
+      const task = join(defaultHome, "desktop", "autostart-task.xml");
+      assert.ok((await readFile(task, "utf8")).includes("<Command>" + executable + "</Command>"));
+      assert.ok(commands.some(([, args]) => args[0] === "/Create" && args.includes(task)));
+      assert.deepEqual(commands.at(-1), ["schtasks.exe", ["/Run", "/TN", label]]);
+    }
+    await writeFile(file, '{"enabled":false}');
+  }
+  assert.deepEqual(JSON.parse(await readFile(file, "utf8")), { enabled: false });
+});
+
+test("ensure reloads a changed definition and uses the daemon entry from the target bundle", async t => {
+  const { defaultHome, agents, osHome } = await fixture(t);
+  await mkdir(defaultHome);
+  const previousVersion = process.env.HIKOO_APP_VERSION;
+  process.env.HIKOO_APP_VERSION = "0.1.0-beta.1";
+  t.after(() => {
+    if (previousVersion === undefined) delete process.env.HIKOO_APP_VERSION;
+    else process.env.HIKOO_APP_VERSION = previousVersion;
+  });
+  const label = "com.hikoohq.throne." + createHash("sha256").update(defaultHome).digest("hex").slice(0, 12);
+  for (const platform of ["darwin", "linux", "win32"] as const) {
+    if (platform === "darwin" && !process.getuid) continue;
+    const target = join(osHome, "updated App");
+    const executable = platform === "darwin" ? join(target + ".app", "Contents", "MacOS", "Hikoo") : join(target, "Hikoo");
+    const resources = platform === "darwin" ? join(dirname(executable), "..", "Resources") : join(target, "resources");
+    const entry = join(resources, "app.asar.unpacked", "node_modules", "@hikoo-core", "ai-throne-runtime", "dist", "service-entry.mjs");
+    await mkdir(dirname(entry), { recursive: true });
+    await writeFile(entry, "");
+    const command = t.mock.fn(async (_file: string, args: string[]) =>
+      ({ stdout: args[0] === "list" ? '  "PID" = 1234;' : "" }));
+    const previous = new DesktopAutostart(defaultHome, join(osHome, "previous", "Hikoo"), command, platform);
+    if (platform === "darwin") t.mock.method(previous, "allowed", async () => true);
+    await previous.ensure();
+    command.mock.resetCalls();
+    const current = new DesktopAutostart(defaultHome, executable, command, platform);
+    if (platform === "darwin") t.mock.method(current, "allowed", async () => true);
+    await current.ensure();
+    const actions = command.mock.calls.map(({ arguments: [, args] }) => args[0] === "--user" ? args[1] : args[0]);
+    if (platform === "darwin") {
+      assert.deepEqual(actions.slice(-2), ["bootout", "bootstrap"]);
+      const plist = await readFile(join(agents, label + ".plist"), "utf8");
+      assert.ok(plist.includes("<string>" + entry + "</string>"));
+      assert.ok(plist.includes("<key>HIKOO_APP_VERSION</key><string>0.1.0-beta.1</string>"));
+    } else if (platform === "linux") {
+      assert.deepEqual(actions, ["daemon-reload", "enable", "restart"]);
+      const unit = await readFile(join(osHome, ".config", "systemd", "user", label + ".service"), "utf8");
+      assert.ok(unit.includes(entry.replaceAll("\\", "\\\\")));
+      assert.ok(unit.includes('Environment="HIKOO_APP_VERSION=0.1.0-beta.1"'));
+    } else {
+      assert.deepEqual(actions, ["/End", "/Create", "/Change", "/Run"]);
+      const task = await readFile(join(defaultHome, "desktop", "autostart-task.xml"), "utf8");
+      assert.ok(task.includes(entry));
+    }
+    command.mock.resetCalls();
+    await current.ensure();
+    assert.equal(command.mock.calls.some(({ arguments: [, args] }) =>
+      args.includes("bootout") || args.includes("restart") || args.includes("/End") || args.includes("/Create")), false);
+  }
+});
+
+test("temporary macOS executables cannot register autostart", async t => {
+  const { defaultHome, agents } = await fixture(t);
+  await mkdir(defaultHome);
+  const command = t.mock.fn(async () => ({ stdout: "" }));
+  for (const path of [
+    "/Volumes/Hikoo/Hikoo.app/Contents/MacOS/Hikoo",
+    "/private/var/folders/a/t/AppTranslocation/id/d/Hikoo.app/Contents/MacOS/Hikoo",
+  ]) {
+    const startup = new DesktopAutostart(defaultHome, path, command, "darwin");
+    assert.equal(await startup.enabled(), false);
+    await startup.ensure();
+    await startup.refreshService();
+  }
+  assert.equal(command.mock.callCount(), 0);
+  assert.deepEqual(await readdir(agents), []);
+});
+
+test("resume launches the registered definition without writing a standalone executable", async t => {
+  const { defaultHome, agents } = await fixture(t);
+  await mkdir(defaultHome);
+  const label = "com.hikoohq.throne." + createHash("sha256").update(defaultHome).digest("hex").slice(0, 12);
+  const plist = join(agents, label + ".plist");
+  const definition = "<plist><dict><key>Label</key><string>" + label + "</string></dict></plist>";
+  await writeFile(plist, definition);
+  const command = t.mock.fn(async (_file: string, _args: string[]) => ({ stdout: "" }));
+  for (const [platform, file, args] of [
+    ["darwin", "launchctl", ["bootstrap", "gui/" + process.getuid?.(), plist]],
+    ["linux", "systemctl", ["--user", "start", label + ".service"]],
+    ["win32", "schtasks.exe", ["/Run", "/TN", label]],
+  ] as const) {
+    if (platform === "darwin" && !process.getuid) continue;
+    command.mock.resetCalls();
+    const startup = new DesktopAutostart(defaultHome, "/Volumes/Standalone/Standalone", command, platform);
+    assert.equal(await startup.resumeManagedService(), true);
+    assert.deepEqual(command.mock.calls.map(call => call.arguments), [[file, args]]);
+  }
+  assert.equal(await readFile(plist, "utf8"), definition);
+  await assert.rejects(access(join(defaultHome, "desktop")), { code: "ENOENT" });
 });
 
 test("background cleanup rechecks classification, protects the current service and keeps plists after bootout errors", async t => {

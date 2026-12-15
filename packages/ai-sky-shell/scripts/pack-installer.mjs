@@ -5,12 +5,58 @@ import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
+import { findReleaseApp, resolveDesktopIconPath } from "../../../scripts/release/release-catalog.mjs";
 
 const MAIN_APP = "Hikoo";
 const MAIN_BUNDLE_ID = "com.hikoohq.desktop";
 const MAIN_DEB_PACKAGE = "hikoo-desktop";
+const FAMILY_DIR = "Hikoo";
+const LINUX_FAMILY_DIR = "hikoo";
 const pkgRoot = fileURLToPath(new URL("../", import.meta.url));
+const desktopDir = join(pkgRoot, "desktop");
 const scripts = fileURLToPath(new URL("./installers/", import.meta.url));
+
+export function deriveLinuxSlug(bundleId, isMainApp) {
+  if (typeof bundleId !== "string" || !/^[a-z][a-z0-9-]*(\.[a-z0-9][a-z0-9-]*)+$/.test(bundleId)) {
+    throw Error("Expected a valid --bundle-id.");
+  }
+  if (isMainApp) return LINUX_FAMILY_DIR;
+
+  const prefix = "com.hikoohq.";
+  const slug = bundleId.startsWith(prefix)
+    ? bundleId.slice(prefix.length)
+    : bundleId.replaceAll(".", "-");
+  if (!/^[a-z0-9][a-z0-9.-]*$/.test(slug) || slug === LINUX_FAMILY_DIR || slug === "." || slug === "..") {
+    throw Error(`Invalid or reserved Linux install slug: ${slug}.`);
+  }
+  return slug;
+}
+
+export function toDebianVersion(version) {
+  const clean = String(version ?? "").trim().replace(/^v/, "");
+  const plus = clean.indexOf("+");
+  const core = plus === -1 ? clean : clean.slice(0, plus);
+  const build = plus === -1 ? "" : `+${clean.slice(plus + 1).replaceAll("-", ".")}`;
+  const dash = core.indexOf("-");
+  if (dash === -1) return `${core}${build}`;
+  const base = core.slice(0, dash);
+  const prerelease = core.slice(dash + 1).replaceAll("-", ".");
+  return `${base}~${prerelease}${build}`;
+}
+
+export function resolveInstallerIconPath(meta, explicitIcon) {
+  if (explicitIcon) {
+    const resolved = resolve(explicitIcon);
+    if (!existsSync(resolved)) throw Error(`Installer icon file not found: ${resolved}`);
+    return resolved;
+  }
+  const app = meta.isMainApp
+    ? findReleaseApp({ appCode: "desktop-main" })
+    : findReleaseApp({ bundleId: meta.bundleId, name: meta.appName });
+  if (!app) return undefined;
+  const candidate = resolveDesktopIconPath(desktopDir, app, meta.platform);
+  return existsSync(candidate) ? candidate : undefined;
+}
 
 export function deriveDebPackageName(bundleId, isMainApp) {
   if (typeof bundleId !== "string" || !/^[a-z][a-z0-9-]*(\.[a-z0-9][a-z0-9-]*)+$/.test(bundleId)) {
@@ -50,6 +96,7 @@ export function resolveInstallerMetadata({ inputDir, appName, bundleId, standalo
   if (bundleId === undefined) bundleId = MAIN_BUNDLE_ID;
   const isMainApp = !standalone && bundleId === MAIN_BUNDLE_ID;
   const debPackageName = deriveDebPackageName(bundleId, isMainApp);
+  const linuxSlug = deriveLinuxSlug(bundleId, isMainApp);
 
   return {
     appName,
@@ -59,17 +106,19 @@ export function resolveInstallerMetadata({ inputDir, appName, bundleId, standalo
     executable: inputPlatform === "win32" ? `${appName}.exe` : appName,
     isMainApp,
     registerProtocol: isMainApp,
-    winInstallDirName: appName,
+    winInstallDirName: `${FAMILY_DIR}\\${appName}`,
     winUninstallKey: `Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\${bundleId}`,
-    winShortcutName: `${appName}.lnk`,
+    winShortcutName: `${FAMILY_DIR}\\${appName}.lnk`,
     desktopFileName: `${bundleId}.desktop`,
     debPackageName,
-    linuxOptDirName: isMainApp ? MAIN_APP : debPackageName,
+    linuxSlug,
+    linuxOptDirName: `${LINUX_FAMILY_DIR}/${linuxSlug}`,
     linuxBinName: isMainApp ? "hikoo" : debPackageName,
+    linuxIconName: bundleId,
   };
 }
 
-export function buildNsisArgs(stagedApp, stagedArtifact, scriptPath, meta) {
+export function buildNsisArgs(stagedApp, stagedArtifact, scriptPath, meta, iconPath, version) {
   return [
     "-NOCD",
     `-DAPP_DIR=${stagedApp}`,
@@ -78,6 +127,8 @@ export function buildNsisArgs(stagedApp, stagedArtifact, scriptPath, meta) {
     `-DAPP_EXE=${meta.executable}`,
     `-DBUNDLE_ID=${meta.bundleId}`,
     `-DINSTALL_DIR_NAME=${meta.winInstallDirName}`,
+    ...(version ? [`-DAPP_VERSION=${version}`] : []),
+    ...(iconPath ? [`-DAPP_ICON=${iconPath}`] : []),
     ...(meta.registerProtocol ? ["-DREGISTER_PROTOCOL=1"] : []),
     scriptPath,
   ];
@@ -89,6 +140,7 @@ export function renderLinuxInstallScript(template, meta) {
     ["app_name", MAIN_APP, meta.appName],
     ["app_exec", MAIN_APP, meta.executable],
     ["bundle_id", MAIN_BUNDLE_ID, meta.bundleId],
+    ["app_slug", LINUX_FAMILY_DIR, meta.linuxSlug],
     ["register_protocol", "1", meta.registerProtocol ? "1" : "0"],
   ];
   for (const [key, defaultValue, value] of assignments) {
@@ -158,19 +210,28 @@ async function signWindowsBinary(filePath, tempDir, { wantWinSign, timestampUrl 
   }
 }
 
-export async function stageLinuxDeb(appSource, debRoot, meta, version) {
+export async function stageLinuxDeb(appSource, debRoot, meta, version, iconPath) {
   const debArch = meta.arch === "arm64" ? "arm64" : "amd64";
   const appPath = `/opt/${meta.linuxOptDirName}`;
-  const optDir = join(debRoot, "opt", meta.linuxOptDirName);
+  const optDir = join(debRoot, "opt", ...meta.linuxOptDirName.split("/"));
   const binDir = join(debRoot, "usr", "bin");
   const appsDir = join(debRoot, "usr", "share", "applications");
   const controlDir = join(debRoot, "DEBIAN");
   const description = meta.isMainApp ? "Hikoo AI Desktop Workspace" : `${meta.appName} standalone app`;
+  const resolvedIcon = resolveInstallerIconPath({ ...meta, platform: "linux" }, iconPath);
   await mkdir(optDir, { recursive: true });
   await mkdir(binDir, { recursive: true });
   await mkdir(appsDir, { recursive: true });
   await mkdir(controlDir, { recursive: true });
   await cp(appSource, optDir, { recursive: true, verbatimSymlinks: true });
+
+  if (resolvedIcon) {
+    const iconsDir = join(debRoot, "usr", "share", "icons", "hicolor", "512x512", "apps");
+    await mkdir(iconsDir, { recursive: true });
+    const iconDest = join(iconsDir, `${meta.linuxIconName}.png`);
+    await copyFile(resolvedIcon, iconDest);
+    await chmod(iconDest, 0o644);
+  }
 
   const launcher = join(binDir, meta.linuxBinName);
   await writeFile(launcher, `#!/bin/sh\nexec "${appPath}/${meta.executable}" "$@"\n`, { mode: 0o755 });
@@ -183,6 +244,7 @@ export async function stageLinuxDeb(appSource, debRoot, meta, version) {
       `Name=${meta.appName}`,
       `Comment=${description}`,
       `Exec=/usr/bin/${meta.linuxBinName}${meta.registerProtocol ? " %u" : ""}`,
+      ...(resolvedIcon ? [`Icon=${meta.linuxIconName}`] : []),
       "Terminal=false",
       "Categories=Development;Utility;",
       ...(meta.registerProtocol ? ["MimeType=x-scheme-handler/hikoo;"] : []),
@@ -195,7 +257,7 @@ export async function stageLinuxDeb(appSource, debRoot, meta, version) {
     join(controlDir, "control"),
     [
       `Package: ${meta.debPackageName}`,
-      `Version: ${version}`,
+      `Version: ${toDebianVersion(version)}`,
       "Section: utils",
       "Priority: optional",
       `Architecture: ${debArch}`,
@@ -217,6 +279,7 @@ export async function stageLinuxDeb(appSource, debRoot, meta, version) {
       "set -e",
       `if [ -f "${appPath}/chrome-sandbox" ]; then chown root:root "${appPath}/chrome-sandbox" && chmod 4755 "${appPath}/chrome-sandbox"; fi`,
       "if command -v update-desktop-database >/dev/null 2>&1; then update-desktop-database /usr/share/applications || true; fi",
+      "if command -v gtk-update-icon-cache >/dev/null 2>&1; then gtk-update-icon-cache -f -t /usr/share/icons/hicolor >/dev/null 2>&1 || true; fi",
       "",
     ].join("\n"),
     { mode: 0o755 },
@@ -228,14 +291,14 @@ export async function stageLinuxDeb(appSource, debRoot, meta, version) {
       "#!/bin/sh",
       "set -e",
       "if command -v update-desktop-database >/dev/null 2>&1; then update-desktop-database /usr/share/applications || true; fi",
+      "if command -v gtk-update-icon-cache >/dev/null 2>&1; then gtk-update-icon-cache -f -t /usr/share/icons/hicolor >/dev/null 2>&1 || true; fi",
       "",
     ].join("\n"),
     { mode: 0o755 },
   );
 }
 
-async function buildLinuxAppImage(appSource, outputFile, stage, meta) {
-  const appDir = join(stage, `${meta.appName}.AppDir`);
+export async function stageLinuxAppImage(appSource, appDir, meta, iconPath) {
   const libDir = join(appDir, "usr", "lib", meta.linuxBinName);
   await mkdir(libDir, { recursive: true });
   await cp(appSource, libDir, { recursive: true, verbatimSymlinks: true });
@@ -260,10 +323,15 @@ async function buildLinuxAppImage(appSource, outputFile, stage, meta) {
     ].join("\n"),
     { mode: 0o644 },
   );
-  const iconPng = join(pkgRoot, "desktop", "tray@2x.png");
-  if (existsSync(iconPng)) {
+  const iconPng = resolveInstallerIconPath({ ...meta, platform: "linux" }, iconPath);
+  if (iconPng) {
     await copyFile(iconPng, join(appDir, `${meta.linuxBinName}.png`));
   }
+}
+
+async function buildLinuxAppImage(appSource, outputFile, stage, meta, iconPath) {
+  const appDir = join(stage, `${meta.appName}.AppDir`);
+  await stageLinuxAppImage(appSource, appDir, meta, iconPath);
   const appImageArch = meta.arch === "arm64" ? "aarch64" : "x86_64";
   run("appimagetool", [appDir, outputFile], { ...process.env, ARCH: appImageArch });
   await chmod(outputFile, 0o755);
@@ -279,6 +347,7 @@ async function main() {
       "app-name": { type: "string" },
       "bundle-id": { type: "string" },
       "standalone-plugin": { type: "string" },
+      icon: { type: "string" },
       "win-sign": { type: "boolean", default: false },
       "require-signed": { type: "boolean", default: false },
       "timestamp-url": { type: "string" },
@@ -318,16 +387,18 @@ async function main() {
       await signWindowsBinary(join(stagedApp, executable), stage, signing);
       const artifact = `${basename(input)}-setup.exe`;
       const stagedArtifact = join(stage, artifact);
+      const winIcon = resolveInstallerIconPath(meta, values.icon);
       const makensisBin =
         hasCommand("makensis")
           ? "makensis"
           : ["C:\\Program Files (x86)\\NSIS\\makensis.exe", "C:\\Program Files\\NSIS\\makensis.exe"].find((p) => existsSync(p)) ?? "makensis";
-      run(makensisBin, buildNsisArgs(stagedApp, stagedArtifact, join(scripts, "hikoo.nsi"), meta));
+      run(makensisBin, buildNsisArgs(stagedApp, stagedArtifact, join(scripts, "hikoo.nsi"), meta, winIcon, version));
       await signWindowsBinary(stagedArtifact, stage, signing);
       const destination = join(out, artifact);
       await copyFile(stagedArtifact, destination, constants.COPYFILE_EXCL);
       produced.push(destination);
     } else {
+      const linuxIcon = resolveInstallerIconPath(meta, values.icon);
       for (const fmt of requestedFormats) {
         let artifact;
         if (fmt === "tar.gz") {
@@ -336,8 +407,13 @@ async function main() {
           await cp(input, join(tarStage, "app"), { recursive: true, verbatimSymlinks: true });
           const template = await readFile(join(scripts, "install-linux.sh"), "utf8");
           await writeFile(join(tarStage, "install.sh"), renderLinuxInstallScript(template, meta), { mode: 0o755 });
+          const tarMembers = ["install.sh", "app"];
+          if (linuxIcon) {
+            await copyFile(linuxIcon, join(tarStage, "icon.png"));
+            tarMembers.push("icon.png");
+          }
           artifact = `${basename(input)}-installer.tar.gz`;
-          run("tar", ["--no-xattrs", "-czf", join(stage, artifact), "-C", tarStage, "install.sh", "app"], {
+          run("tar", ["--no-xattrs", "-czf", join(stage, artifact), "-C", tarStage, ...tarMembers], {
             ...process.env,
             COPYFILE_DISABLE: "1",
           });
@@ -345,12 +421,12 @@ async function main() {
           if (!hasCommand("dpkg-deb")) throw Error("Linux .deb packaging requires dpkg-deb.");
           artifact = `${basename(input)}.deb`;
           const debRoot = join(stage, "deb-root");
-          await stageLinuxDeb(input, debRoot, meta, version);
+          await stageLinuxDeb(input, debRoot, meta, version, linuxIcon);
           run("dpkg-deb", ["--build", "--root-owner-group", debRoot, join(stage, artifact)]);
         } else if (fmt === "appimage") {
           if (!hasCommand("appimagetool")) throw Error("Linux AppImage packaging requires appimagetool.");
           artifact = `${basename(input)}.AppImage`;
-          await buildLinuxAppImage(input, join(stage, artifact), stage, meta);
+          await buildLinuxAppImage(input, join(stage, artifact), stage, meta, linuxIcon);
         } else {
           throw Error(`Unsupported Linux installer format: ${fmt}`);
         }

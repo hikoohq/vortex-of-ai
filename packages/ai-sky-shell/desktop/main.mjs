@@ -1,6 +1,10 @@
+import { execFile } from "node:child_process";
 import { existsSync, mkdirSync, realpathSync, readFileSync } from "node:fs";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
+
+const execFileAsync = promisify(execFile);
 
 if (process.argv.includes("--throne-service")) {
   await import(new URL("../node_modules/@hikoo-core/ai-throne-runtime/dist/service-entry.mjs", import.meta.url).href);
@@ -10,7 +14,16 @@ if (process.argv.includes("--throne-service")) {
   const { servicePaths, ThroneClient } = await import("@hikoo-core/ai-throne-runtime");
   const { bundledPluginsDirectory, ensureMacLoginShellPath, writeJsonAtomic } = await import("@hikoo-core/ai-tide-core");
   await ensureMacLoginShellPath();
-  const { DesktopAutostart, launchSkyDesktop } = await import("../dist/index.js");
+  const {
+    DesktopAutostart,
+    dismissRelocatePrompt,
+    formatMacosRelocateError,
+    inspectMacosAppLocation,
+    isRelocatePromptDismissed,
+    launchSkyDesktop,
+    recoverIncompatibleDaemon,
+    relocateMacosAppToFamilyDir,
+  } = await import("../dist/index.js");
   const index = process.argv.indexOf("--hikoo-home"), privateArg = process.argv.indexOf("--hikoo-private-home");
   if (privateArg >= 0 && process.argv[privateArg + 1]) process.env.HIKOO_PRIVATE_HOME = process.argv[privateArg + 1];
   const root = resolveHikooHome(index < 0 ? undefined : process.argv[index + 1]);
@@ -19,17 +32,17 @@ if (process.argv.includes("--throne-service")) {
   mkdirSync(root, { recursive: true, mode: 0o700 });
   const home = realpathSync(root);
   const electron = await import("electron");
-  const { app, Menu, Tray, nativeImage, dialog } = electron;
+  const { app, Menu, Tray, nativeImage, dialog, shell } = electron;
   const smokeReadyFile = process.env.HIKOO_SMOKE_READY_FILE;
   const isolated = Boolean(smokeReadyFile && process.env.HIKOO_NO_LAUNCH_AGENT === "1");
+  const background = process.argv.includes("--background");
   if (isolated) {
     if (process.env.HOME) app.setPath("home", process.env.HOME);
     process.once("SIGTERM", () => app.quit());
   }
   const product = JSON.parse(readFileSync(new URL("./package.json", import.meta.url), "utf8"));
-  if (typeof product.version === "string" && product.version.trim()) {
-    process.env.HIKOO_APP_VERSION = product.version.trim();
-  }
+  const appVersion = typeof product.version === "string" && product.version.trim() ? product.version.trim() : undefined;
+  if (appVersion) process.env.HIKOO_APP_VERSION = appVersion;
   function loadBundledReleasePublicKey() {
     if (process.env.HIKOO_RELEASE_PUBLIC_KEY_PEM?.trim()) {
       return process.env.HIKOO_RELEASE_PUBLIC_KEY_PEM.trim();
@@ -59,13 +72,26 @@ if (process.argv.includes("--throne-service")) {
     ? appName
     : `如AI所书 · Hikoo ${product.version}${product.build ? ` (${product.build})` : ""}`);
   const report = (e) => dialog.showErrorBox(appName, e instanceof Error ? e.message : String(e));
-  const startupCodes = new Set(["PROTOCOL_INCOMPATIBLE", "DAEMON_DISCOVERY_INVALID", "DAEMON_START_FAILED", "DAEMON_STOPPED"]);
+  const startupCodes = new Set([
+    "PROTOCOL_INCOMPATIBLE",
+    "DAEMON_VERSION_NEWER",
+    "HOST_TOKEN_MISSING",
+    "DAEMON_DISCOVERY_INVALID",
+    "DAEMON_START_FAILED",
+    "DAEMON_STOPPED",
+  ]);
+  const isErrorCode = (error, code) => isVortexError(error) && error.details?.code === code;
+  const isProtocolIncompatible = (error) => isErrorCode(error, "PROTOCOL_INCOMPATIBLE");
+  async function resolveLogDirectory() {
+    const paths = await servicePaths(home).catch(() => undefined);
+    const dir = paths && join(paths.privateRoot, "logs");
+    return dir && existsSync(dir) ? dir : undefined;
+  }
   async function reportStartup(error) {
     const message = isVortexError(error) && startupCodes.has(error.details?.code)
       ? error.message : "Hikoo 未能启动。请彻底退出后重新打开 Hikoo。";
-    const paths = await servicePaths(home).catch(() => undefined);
-    const directory = paths && join(paths.privateRoot, "logs");
-    report(directory && existsSync(directory) ? message + "\n\n启动日志目录\n" + directory : message);
+    const directory = await resolveLogDirectory();
+    report(directory ? message + "\n\n启动日志目录\n" + directory : message);
   }
   let client, tray;
   let restarting = false;
@@ -95,6 +121,7 @@ if (process.argv.includes("--throne-service")) {
   }
   const startup = standalonePlugin ? undefined : new DesktopAutostart(home, process.execPath);
   const loadDesktopIcon = (filename) => {
+    if (typeof filename !== "string" || !filename || /[/\\]/.test(filename)) return undefined;
     const base = fileURLToPath(new URL(`./${filename}`, import.meta.url));
     for (const iconFile of [base, base.replace(/([/\\])app\.asar([/\\])/, "$1app.asar.unpacked$2")]) {
       if (!existsSync(iconFile)) continue;
@@ -103,7 +130,7 @@ if (process.argv.includes("--throne-service")) {
     }
     return undefined;
   };
-  if (process.platform === "darwin") {
+  if (!standalonePlugin && process.platform === "darwin") {
     app.once("ready", () => {
       const openDockIcon = loadDesktopIcon("Hikoo-open.png");
       if (openDockIcon) app.dock?.setIcon(openDockIcon);
@@ -111,7 +138,123 @@ if (process.argv.includes("--throne-service")) {
   }
   const runtimeWindowIcon = process.platform === "darwin"
     ? undefined
-    : loadDesktopIcon(process.platform === "win32" ? "Hikoo-open.ico" : "Hikoo-open.png");
+    : standalonePlugin
+      ? (typeof product.runtimeIcon === "string" && product.runtimeIcon.trim()
+          ? loadDesktopIcon(product.runtimeIcon.trim())
+          : undefined)
+      : loadDesktopIcon(process.platform === "win32" ? "Hikoo-open.ico" : "Hikoo-open.png");
+
+  const baseConnectionOptions = () => ({
+    home,
+    role: "shell",
+    standalone: Boolean(standalonePlugin),
+    ...(appVersion ? { expectedVersion: appVersion } : {}),
+  });
+
+  function probeExistingDaemon(connectionOptions) {
+    return ThroneClient.connect({
+      ...connectionOptions,
+      existingOnly: true,
+    });
+  }
+
+  async function maybeRelocateMacosApp() {
+    if (background) return false;
+    const inspection = await inspectMacosAppLocation({
+      execPath: process.execPath,
+      appName,
+      isPackaged: app.isPackaged,
+      isolated,
+    });
+    if (!inspection.shouldPrompt) return false;
+    if (!inspection.fromReadOnlyVolume && await isRelocatePromptDismissed(home, appBundleId, inspection.sourceBundlePath)) {
+      return false;
+    }
+    const buttons = inspection.fromReadOnlyVolume
+      ? ["移至 /Applications/Hikoo/ 并重新打开", "直接运行"]
+      : ["移至 /Applications/Hikoo/ 并重新打开", "暂不移动", "不再提示"];
+    const { response } = await dialog.showMessageBox({
+      type: "question",
+      title: appName,
+      message: `建议将 ${appName} 安装到 /Applications/Hikoo/`,
+      detail: inspection.fromReadOnlyVolume
+        ? `当前正从临时镜像或下载位置运行 ${appName}。一键移入 /Applications/Hikoo/${appName}.app 可统一收纳 Hikoo 家族应用，且绝不会覆盖同目录下其他已安装应用。`
+        : `将 ${appName} 移入 /Applications/Hikoo/${appName}.app 可与 Hikoo 家族其他应用统一收纳管理，仅替换当前应用且不会影响同目录下其他应用。`,
+      buttons,
+      defaultId: 0,
+      cancelId: 1,
+    });
+    if (response === 2 && !inspection.fromReadOnlyVolume) {
+      await dismissRelocatePrompt(home, appBundleId, inspection.sourceBundlePath).catch(() => {});
+      return false;
+    }
+    if (response !== 0) return false;
+    let relocated;
+    try {
+      relocated = await relocateMacosAppToFamilyDir({
+        sourceBundlePath: inspection.sourceBundlePath,
+        appName,
+        expectedBundleId: appBundleId,
+        execBasename: basename(process.execPath),
+        onRelocated: async (targetExecPath) => {
+          if (standalonePlugin) return;
+          const targetStartup = new DesktopAutostart(home, targetExecPath);
+          if (!(await targetStartup.enabled())) return;
+          // Only refresh managed autostart when compatible daemon is running or daemon is confirmed stopped.
+          try {
+            const probe = await probeExistingDaemon(baseConnectionOptions());
+            probe.close();
+          } catch (probeError) {
+            if (!isErrorCode(probeError, "DAEMON_STOPPED")) return;
+          }
+          await targetStartup.refreshService();
+        },
+      });
+    } catch (error) {
+      const formatted = formatMacosRelocateError(error, appName);
+      await dialog.showMessageBox({
+        type: "warning",
+        title: appName,
+        message: "无法自动移入 /Applications/Hikoo/",
+        detail: formatted.message,
+        buttons: ["继续运行"],
+      });
+      return false;
+    }
+
+    app.releaseSingleInstanceLock();
+    const relaunchArgs = process.argv.slice(1).filter((arg) => arg !== "--background" && !arg.startsWith("-psn_"));
+    try {
+      await execFileAsync(
+        "/usr/bin/open",
+        ["-n", relocated.targetBundlePath, ...(relaunchArgs.length ? ["--args", ...relaunchArgs] : [])],
+      );
+    } catch (openError) {
+      const relocked = app.requestSingleInstanceLock({ tool: null, background: false });
+      const reason = openError instanceof Error ? openError.message : String(openError);
+      await dialog.showMessageBox({
+        type: "warning",
+        title: appName,
+        message: `已移入 /Applications/Hikoo/${appName}.app，但未能自动重新打开`,
+        detail: `${reason}\n\n请直接从 ${relocated.targetBundlePath} 手动打开 ${appName}。`,
+        buttons: [relocked ? "继续运行当前窗口" : "退出"],
+      });
+      if (!relocked) {
+        quitting = true;
+        app.exit(0);
+        return true;
+      }
+      return false;
+    }
+
+    if (inspection.shouldTrashSourceAfterRelocate) {
+      await shell.trashItem(inspection.sourceBundlePath).catch(() => {});
+    }
+    quitting = true;
+    app.exit(0);
+    return true;
+  }
+
   let desktop, refreshMenu;
   const autostart = startup ? {
     async get() {
@@ -142,6 +285,137 @@ if (process.argv.includes("--throne-service")) {
       if (!quitting) console.error("[sky:desktop] Could not preinstall bundled plugins:", error);
     });
   }
+  async function connectThroneOnce(connectionOptions, forceRefreshManaged = false) {
+    if (standalonePlugin) {
+      return ThroneClient.connect({
+        ...connectionOptions,
+        autoSpawn: true,
+        waitForService: false,
+      });
+    }
+    const managed = app.isPackaged && (await startup.enabled());
+    if (managed && !background) {
+      if (forceRefreshManaged) {
+        await startup.refreshService();
+      } else {
+        // Read-only probe before ensure(): only compatible live daemon or DAEMON_STOPPED may enter ensure().
+        try {
+          const probe = await probeExistingDaemon(connectionOptions);
+          probe.close();
+        } catch (probeError) {
+          if (!isErrorCode(probeError, "DAEMON_STOPPED")) throw probeError;
+        }
+        await startup.ensure();
+      }
+    }
+    return ThroneClient.connect({
+      ...connectionOptions,
+      autoSpawn: !managed,
+      waitForService: managed,
+    });
+  }
+  async function recoverAndReconnectThrone(connectionOptions, initialError) {
+    if (isolated || background) throw initialError;
+    const logDir = await resolveLogDirectory();
+    const detailLines = [
+      initialError instanceof Error ? initialError.message : String(initialError),
+      "",
+      `当前数据目录：${home}`,
+      "点击「一键重启后台服务并重试」后，Hikoo 会先严格校验进程归属当前用户及同一数据目录，再安全重启并重连。",
+      ...(logDir ? ["", `启动日志目录：${logDir}`] : []),
+    ];
+    while (true) {
+      const buttons = logDir
+        ? ["一键重启后台服务并重试", "打开日志目录", "退出"]
+        : ["一键重启后台服务并重试", "退出"];
+      const cancelId = buttons.length - 1;
+      const { response } = await dialog.showMessageBox({
+        type: "warning",
+        title: appName,
+        message: "检测到不兼容的 Hikoo 后台服务正在运行",
+        detail: detailLines.join("\n"),
+        buttons,
+        defaultId: 0,
+        cancelId,
+      });
+      if (logDir && response === 1) {
+        await shell.openPath(logDir).catch(() => {});
+        continue;
+      }
+      if (response !== 0) {
+        quitting = true;
+        app.exit(0);
+        return undefined;
+      }
+      break;
+    }
+
+    // Side-effect-free read-only reconnect check before stopping or signaling anything.
+    try {
+      return await probeExistingDaemon(connectionOptions);
+    } catch (recheckError) {
+      if (isErrorCode(recheckError, "DAEMON_STOPPED")) {
+        return connectThroneOnce(connectionOptions, !standalonePlugin);
+      }
+      if (!isProtocolIncompatible(recheckError)) {
+        throw recheckError;
+      }
+    }
+
+    let stoppedManaged = false;
+    const managedHelper = startup ?? new DesktopAutostart(home, process.execPath);
+    const stopManagedService = async () => {
+      const stopped = await managedHelper.stopManagedService();
+      if (stopped) stoppedManaged = true;
+      return stopped;
+    };
+    const recovery = await recoverIncompatibleDaemon({ home, stopManagedService });
+    if (recovery.status !== "recovered" && recovery.status !== "cleaned-stale") {
+      const errorLines = [
+        recovery.message,
+        ...(stoppedManaged ? ["", "注：原系统开机自启后台服务已暂停，可打开主应用 Hikoo 恢复自启。"] : []),
+        ...(recovery.refusedPids?.length
+          ? ["", ...recovery.refusedPids.map((item) => `PID ${item.pid}：${item.reason}`)]
+          : []),
+        ...(logDir ? ["", `启动日志目录：${logDir}`] : []),
+      ];
+      dialog.showErrorBox(appName, errorLines.join("\n"));
+      quitting = true;
+      app.exit(1);
+      return undefined;
+    }
+
+    try {
+      const reconnected = await connectThroneOnce(connectionOptions, !standalonePlugin);
+      if (standalonePlugin && stoppedManaged) {
+        const resumed = await managedHelper.resumeManagedService().catch(() => false);
+        if (!resumed) {
+          console.warn("[sky:desktop] Managed background service was paused during standalone recovery; open Hikoo to re-enable autostart.");
+          await dialog.showMessageBox({
+            type: "info",
+            title: appName,
+            message: "后台服务已恢复，原开机自启暂未自动接续",
+            detail: "独立应用恢复期间已暂停系统开机自启后台服务；如需恢复开机自启，请打开主应用 Hikoo。",
+            buttons: ["知道了"],
+          }).catch(() => {});
+        }
+      }
+      return reconnected;
+    } catch (retryError) {
+      if (isProtocolIncompatible(retryError)) {
+        const retryLines = [
+          "已完成一次后台服务恢复尝试，但重连后仍检测到不兼容的后台服务。",
+          "请彻底退出旧版 Hikoo 后台服务（如有托盘图标请选择「退出 Hikoo 与后台服务」）后再重新打开。",
+          ...(logDir ? ["", `启动日志目录：${logDir}`] : []),
+        ];
+        dialog.showErrorBox(appName, retryLines.join("\n"));
+        quitting = true;
+        app.exit(1);
+        return undefined;
+      }
+      throw retryError;
+    }
+  }
   void launchSkyDesktop({
     electron,
     home,
@@ -160,28 +434,26 @@ if (process.argv.includes("--throne-service")) {
       entryUrl: fileURLToPath(new URL("./ui/", import.meta.url)),
     },
     throne: async () => {
-      const connectionOptions = { home, role: "shell", standalone: Boolean(standalonePlugin) };
+      if (await maybeRelocateMacosApp()) {
+        return new Promise(() => {});
+      }
+      const connectionOptions = baseConnectionOptions();
+      try {
+        client = await connectThroneOnce(connectionOptions, false);
+      } catch (error) {
+        if (!isProtocolIncompatible(error)) throw error;
+        const recovered = await recoverAndReconnectThrone(connectionOptions, error);
+        if (!recovered) return new Promise(() => {});
+        client = recovered;
+      }
+      await syncBundledPlugins(client);
       if (standalonePlugin) {
-        client = await ThroneClient.connect({
-          ...connectionOptions,
-          autoSpawn: true,
-          waitForService: false,
-        });
-        await syncBundledPlugins(client);
         client.onEvent((topic, _payload, owner) => {
           if (owner !== undefined) return;
           if (topic === "daemon.quitting" && client.isClosed) app.quit();
         });
         return client;
       }
-      const managed = app.isPackaged && (await startup.enabled());
-      if (managed && !process.argv.includes("--background")) await startup.ensure();
-      client = await ThroneClient.connect({
-        ...connectionOptions,
-        autoSpawn: !managed,
-        waitForService: managed,
-      });
-      await syncBundledPlugins(client);
       client.onEvent((topic, _payload, owner) => {
         if (owner !== undefined) return;
         if (topic === "daemon.restarting") {
@@ -231,8 +503,9 @@ if (process.argv.includes("--throne-service")) {
       app.exit(0);
       return;
     }
-    if (isolated) console.error("[ERROR] [shell] Isolated desktop startup failed:", e);
-    else {
+    if (isolated || background) {
+      console.error(`[ERROR] [shell] ${isolated ? "Isolated" : "Background"} desktop startup failed:`, e);
+    } else {
       console.error("[ERROR] [shell] Desktop startup failed:", e);
       await reportStartup(e);
     }

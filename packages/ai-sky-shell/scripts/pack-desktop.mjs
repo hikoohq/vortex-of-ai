@@ -9,6 +9,7 @@ import { fileURLToPath } from "node:url";
 import { parseArgs, promisify } from "node:util";
 // The packager runs inside the vortex workspace, so it reaches the shared release helpers directly.
 import { formatNotices, packageNoticesForTree } from "../../ai-tide-core/scripts/release-notices.mjs";
+import { findReleaseApp, resolveDesktopIconPath } from "../../../scripts/release/release-catalog.mjs";
 
 const { values } = parseArgs({
   args: process.argv.slice(process.argv[2] === "--" ? 3 : 2),
@@ -88,9 +89,15 @@ if (standalonePlugin && (!isValidPluginId(standalonePlugin) || standalonePlugin 
   throw Error("Invalid --standalone-plugin ID.");
 if (standalonePlugin && (!values.name?.trim() || !values["bundle-id"]?.trim()))
   throw Error("Standalone packaging requires explicit --name and --bundle-id.");
-const defaultIconFile = platform === "win32" ? "Hikoo.ico" : platform === "linux" ? "Hikoo.png" : "Hikoo.icns";
-const iconPath = values.icon ? resolve(values.icon) : join(root, "desktop", defaultIconFile);
-if (values.icon && !existsSync(iconPath)) throw Error(`Icon file not found: ${iconPath}`);
+const desktopDir = join(root, "desktop");
+const catalogApp = standalonePlugin
+  ? findReleaseApp({ pluginId: standalonePlugin, bundleId: values["bundle-id"]?.trim(), name: values.name?.trim() })
+  : findReleaseApp({ appCode: "desktop-main" });
+const defaultIconPath = catalogApp
+  ? resolveDesktopIconPath(desktopDir, catalogApp, platform)
+  : join(desktopDir, platform === "win32" ? "Hikoo.ico" : platform === "linux" ? "Hikoo.png" : "Hikoo.icns");
+const iconPath = values.icon ? resolve(values.icon) : defaultIconPath;
+if (!existsSync(iconPath)) throw Error(`Icon file not found: ${iconPath}`);
 await mkdir(out, { recursive: true });
 const temp = await mkdtemp(join(out, ".desktop-"));
 try {
@@ -131,6 +138,20 @@ try {
   const appTitle = values.title?.trim() || undefined;
   const pkgName = standalonePlugin ? standalonePlugin.replace(/[^a-z0-9-]+/gi, "-").toLowerCase() : product.name;
   const build = values.build ?? new Date().toISOString().replace(/[-:.TZ]/g, "");
+  const standaloneRuntimeIconFile = standalonePlugin && platform !== "darwin"
+    ? (platform === "win32" ? "app-icon.ico" : "app-icon.png")
+    : undefined;
+  const standaloneRuntimeIconSource = standaloneRuntimeIconFile
+    ? (
+        (platform === "win32" && iconPath.toLowerCase().endsWith(".ico")) ||
+        (platform === "linux" && iconPath.toLowerCase().endsWith(".png"))
+          ? iconPath
+          : (catalogApp ? resolveDesktopIconPath(desktopDir, catalogApp, platform) : undefined)
+      )
+    : undefined;
+  const hasStandaloneRuntimeIcon = Boolean(
+    standaloneRuntimeIconFile && standaloneRuntimeIconSource && existsSync(standaloneRuntimeIconSource),
+  );
   const stagedProduct = {
     ...product,
     name: pkgName,
@@ -140,6 +161,7 @@ try {
     ...(values["bundle-id"] || standalonePlugin ? { appBundleId } : {}),
     ...(standalonePlugin ? { standalonePlugin } : {}),
     ...(appTitle ? { title: appTitle } : {}),
+    ...(hasStandaloneRuntimeIcon ? { runtimeIcon: standaloneRuntimeIconFile } : {}),
   };
   await writeFile(join(stage, "desktop", "package.json"), JSON.stringify(stagedProduct) + "\n");
   for (const file of [
@@ -148,12 +170,20 @@ try {
     "node_modules/.pnpm-workspace-state-v1.json",
     "node_modules/.pnpm/lock.yaml",
     "desktop/ui-src",
+    "desktop/icons",
     "desktop/Hikoo.icns",
     "desktop/Hikoo.ico",
     "desktop/Hikoo.png",
-    ...(platform === "win32" ? ["desktop/Hikoo-open.png"] : ["desktop/Hikoo-open.ico"]),
+    ...(standalonePlugin
+      ? ["desktop/Hikoo-open.png", "desktop/Hikoo-open.ico", "desktop/tray.png", "desktop/tray@2x.png"]
+      : platform === "win32"
+        ? ["desktop/Hikoo-open.png"]
+        : ["desktop/Hikoo-open.ico"]),
   ])
     await rm(join(stage, file), { recursive: true, force: true });
+  if (hasStandaloneRuntimeIcon) {
+    await copyFile(standaloneRuntimeIconSource, join(stage, "desktop", standaloneRuntimeIconFile));
+  }
   const devFilePattern = /\.(?:map|ts|tsx|cts|mts|md)$/i;
   // License files stay even as Markdown: bundled packages must keep them, and the legal notices below read them.
   const licenseFilePattern = /^(?:licen[cs]e|copying|notice)(?:[.-].*)?$/i;
@@ -379,17 +409,40 @@ try {
     }
     if (values.dmg) {
       const dmgPath = path + ".dmg";
-      for (let attempt = 1; attempt <= 4; attempt++) {
-        try {
-          await run("hdiutil", ["create", "-volname", appName, "-srcfolder", app, "-format", "ULFO", dmgPath]);
-          break;
-        } catch (err) {
-          const text = [err?.message, err?.stderr, err?.stdout].filter(Boolean).join("\n");
-          if (attempt === 4 || !/Resource busy|temporarily unavailable/i.test(text)) throw err;
-          await rm(dmgPath, { force: true }).catch(() => {});
-          console.warn(`[pack-desktop] hdiutil create hit transient Resource busy (attempt ${attempt}/4); retrying in ${attempt * 4}s...`);
-          await sleep(attempt * 4_000);
+      const dmgStage = join(temp, `dmg-${basename(path)}`);
+      await mkdir(dmgStage, { recursive: true });
+      await run("ditto", [app, join(dmgStage, `${appName}.app`)]);
+      // Never place a Hikoo/ folder inside the DMG: dragging it into /Applications would overwrite sibling apps.
+      await writeFile(
+        join(dmgStage, "Install to Applications-Hikoo.txt"),
+        [
+          `Install ${appName} into /Applications/Hikoo/`,
+          "",
+          `1. Open ${appName}.app directly and confirm the prompt to move it safely into /Applications/Hikoo/${appName}.app (recommended; preserves sibling Hikoo apps).`,
+          `2. Or drag ${appName}.app manually into /Applications/Hikoo/ (create the Hikoo folder inside /Applications first if needed).`,
+          "",
+          `安装 ${appName} 到 /Applications/Hikoo/：`,
+          `1. 直接打开 ${appName}.app，按提示一键安全移入 /Applications/Hikoo/${appName}.app（推荐，不会覆盖同目录其他 Hikoo 应用）。`,
+          `2. 或手动将 ${appName}.app 拖入 /Applications/Hikoo/ 目录中（如目录不存在请先新建）。`,
+          "",
+        ].join("\n"),
+        "utf8",
+      );
+      try {
+        for (let attempt = 1; attempt <= 4; attempt++) {
+          try {
+            await run("hdiutil", ["create", "-volname", appName, "-srcfolder", dmgStage, "-format", "ULFO", dmgPath]);
+            break;
+          } catch (err) {
+            const text = [err?.message, err?.stderr, err?.stdout].filter(Boolean).join("\n");
+            if (attempt === 4 || !/Resource busy|temporarily unavailable/i.test(text)) throw err;
+            await rm(dmgPath, { force: true }).catch(() => {});
+            console.warn(`[pack-desktop] hdiutil create hit transient Resource busy (attempt ${attempt}/4); retrying in ${attempt * 4}s...`);
+            await sleep(attempt * 4_000);
+          }
         }
+      } finally {
+        await rm(dmgStage, { recursive: true, force: true });
       }
       if (values.identity && values.identity !== "-") {
         await run("codesign", ["--force", "--sign", values.identity, "--timestamp", dmgPath]);

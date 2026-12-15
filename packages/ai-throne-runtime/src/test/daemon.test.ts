@@ -2,7 +2,7 @@ import * as assert from "node:assert/strict";
 import { generateKeyPairSync } from "node:crypto";
 import { once } from "node:events";
 import { existsSync } from "node:fs";
-import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
+import { mkdir, readFile, realpath, rename, writeFile } from "node:fs/promises";
 import { createRequire, syncBuiltinESMExports } from "node:module";
 import { createConnection, createServer } from "node:net";
 import { join } from "node:path";
@@ -50,6 +50,17 @@ test("scoped Host MCP uses its injected endpoint and key without daemon discover
   const { digest } = await control.call("vortex.core", "harness.preview", harness) as { digest: string };
   await control.call("vortex.core", "harness.confirm", { ...harness, digest });
   const paths = await servicePaths(f.home);
+
+  await t.test("auth identifies a protocol mismatch separately from invalid credentials", async () => {
+    const socket = createConnection(paths.endpoint);
+    await once(socket, "connect");
+    const peer = new JsonRpcPeer(new LineTransport({ input: socket, output: socket }));
+    try {
+      await assert.rejects(peer.call("auth", { protocol: protocolMajor + 1, role: "cli" }), {
+        code: "FAILED_PRECONDITION", details: { code: "PROTOCOL_INCOMPATIBLE" },
+      });
+    } finally { socket.destroy(); }
+  });
 
   await t.test("privileged roles still require the daemon token", async () => {
     const socket = createConnection(paths.endpoint);
@@ -203,7 +214,7 @@ test("daemon discovery preserves a listening service with an incompatible or cor
   await once(service.listen(endpoint), "listening");
   t.after(() => new Promise<void>(resolve => service.close(() => resolve())));
   for (const [contents, code, message] of [
-    [JSON.stringify({ protocol: protocolMajor + 1 }), "PROTOCOL_INCOMPATIBLE", /退出 Hikoo 与后台服务/],
+    [JSON.stringify({ protocol: protocolMajor + 1 }), "PROTOCOL_INCOMPATIBLE", /一键重启后台服务并重试.*退出 Hikoo 与后台服务/],
     ['{"token":"fixture-private-token",', "DAEMON_DISCOVERY_INVALID", /本地运行文件已损坏/],
     ["null", "DAEMON_DISCOVERY_INVALID", /本地运行文件已损坏/],
   ] as const) {
@@ -215,18 +226,96 @@ test("daemon discovery preserves a listening service with an incompatible or cor
   }
 });
 
+test("desktop rejects an older or unversioned daemon and preserves a newer daemon", async t => {
+  const f = await sandbox(t);
+  setTestEnv(t, "HIKOO_APP_VERSION", "");
+  const paths = await servicePaths(f.home);
+  const options = { home: f.home, role: "shell", expectedVersion: "0.1.0", autoSpawn: false } as const;
+  for (const [version, code] of [
+    [undefined, "PROTOCOL_INCOMPATIBLE"],
+    ["0.1.0-beta.1", "PROTOCOL_INCOMPATIBLE"],
+    ["0.2.0", "DAEMON_VERSION_NEWER"],
+  ] as const) {
+    await f.start({ version, adapterPackages: [] });
+    const discovery = await readFile(paths.discovery, "utf8");
+    const lock = await readFile(paths.lock, "utf8");
+    assert.equal(JSON.parse(discovery).version, version);
+    const details = code === "DAEMON_VERSION_NEWER" ? { code, daemonVersion: version, expectedVersion: "0.1.0" } : { code };
+    await assert.rejects(ThroneClient.connect(options), { details });
+    await assert.rejects(ThroneClient.connect({ ...options, existingOnly: true }), { details });
+    assert.equal(await readFile(paths.discovery, "utf8"), discovery);
+    assert.equal(await readFile(paths.lock, "utf8"), lock);
+    const cli = await f.connect("cli");
+    try {
+      const status = await cli.request<{ version?: string }>("daemon.status");
+      assert.equal(status.version, version);
+    } finally { cli.close(); }
+  }
+  // A newer major protocol still needs to report the version direction.
+  const newer = JSON.parse(await readFile(paths.discovery, "utf8"));
+  await writeFile(paths.discovery, JSON.stringify({ ...newer, protocol: protocolMajor + 1 }));
+  await assert.rejects(ThroneClient.connect(options), {
+    details: { code: "DAEMON_VERSION_NEWER", daemonVersion: "0.2.0", expectedVersion: "0.1.0" },
+  });
+  await f.start({ version: options.expectedVersion, adapterPackages: [] });
+  const current = await ThroneClient.connect({ ...options, existingOnly: true });
+  try {
+    assert.equal((await current.request<{ version: string }>("daemon.status")).version, "0.1.0");
+  } finally { current.close(); }
+});
+
+test("an existing daemon with a different private directory reports HOST_TOKEN_MISSING", async t => {
+  const f = await sandbox(t);
+  const paths = await servicePaths(f.home);
+  await f.start({ version: "0.1.0", adapterPackages: [] });
+  const lock = await readFile(paths.lock, "utf8");
+  const otherPrivateHome = join(await realpath(f.root), "different private home");
+  setTestEnv(t, "HIKOO_PRIVATE_HOME", otherPrivateHome);
+  const options = { home: f.home, role: "shell", expectedVersion: "0.1.0" } as const;
+  const missingToken = {
+    code: "FAILED_PRECONDITION", details: { code: "HOST_TOKEN_MISSING", privateRoot: join(otherPrivateHome, paths.tag) },
+    message: /HIKOO_PRIVATE_HOME.*XDG_STATE_HOME/,
+  };
+  await assert.rejects(ThroneClient.connect({ ...options, existingOnly: true }), missingToken);
+  assert.equal(existsSync(otherPrivateHome), false);
+  await assert.rejects(ThroneClient.connect(options), missingToken);
+  assert.equal(await readFile(paths.lock, "utf8"), lock);
+  assert.ok(await readFile(paths.hostToken, "utf8"));
+});
+
+test("an existing-only recheck leaves an absent home and a stopped daemon's lock untouched", async t => {
+  const f = await sandbox(t);
+  const options = { home: f.home, role: "shell", expectedVersion: "0.1.0", existingOnly: true } as const;
+  await assert.rejects(ThroneClient.connect(options), { details: { code: "DAEMON_STOPPED" } });
+  assert.equal(existsSync(f.home), false);
+  const paths = await servicePaths(f.home);
+  const discovery = JSON.stringify({ protocol: protocolMajor, version: "0.1.0-beta.1" });
+  const lock = JSON.stringify({ pid: 99999999, token: "old-lock", startedAt: 1 });
+  await writeFile(paths.discovery, discovery);
+  await writeFile(paths.lock, lock);
+  await assert.rejects(ThroneClient.connect(options), { details: { code: "DAEMON_STOPPED" } });
+  assert.equal(await readFile(paths.discovery, "utf8"), discovery);
+  assert.equal(await readFile(paths.lock, "utf8"), lock);
+});
+
 test("daemon auto-start replaces stale discovery records", async (t) => {
   const root = await temporaryDirectory(t, "vc-");
   setTestEnv(t, "HIKOO_PRIVATE_HOME", join(root, "p"));
   setTestEnv(t, "HIKOO_ADAPTER_PACKAGES", "");
-  for (const [name, contents] of [["old", JSON.stringify({ protocol: protocolMajor - 1 })], ["bad", "{"]]) {
+  setTestEnv(t, "HIKOO_APP_VERSION", "0.1.0");
+  for (const name of ["old", "bad", "missing-host-token"]) {
     const home = join(root, name);
-    const { discovery, lock } = await servicePaths(home);
+    const { discovery, lock, endpoint } = await servicePaths(home);
+    const contents = name === "bad" ? "{" : JSON.stringify({
+      protocol: name === "old" ? protocolMajor - 1 : protocolMajor,
+      version: "0.1.0", token: "aa".repeat(32), endpoint,
+    });
     await writeFile(discovery, contents, { mode: 0o600 });
     const client = await ThroneClient.connect({ home, role: "control", autoSpawn: true });
     try {
-      const status = await client.request<{ protocol: number }>("daemon.status");
+      const status = await client.request<{ protocol: number; version: string }>("daemon.status");
       assert.equal(status.protocol, protocolMajor);
+      assert.equal(status.version, "0.1.0");
     } finally {
       try {
         await client.request("daemon.shutdown");

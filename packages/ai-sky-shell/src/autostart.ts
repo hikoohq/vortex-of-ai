@@ -1,6 +1,6 @@
 import { execFile } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { lstat, mkdir, readFile, readdir, realpath, rename, rm, writeFile } from "node:fs/promises";
+import { lstat, mkdir, readFile, readdir, realpath, rename, rm, stat, writeFile } from "node:fs/promises";
 import { homedir, tmpdir, userInfo } from "node:os";
 import { dirname, isAbsolute, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -9,6 +9,7 @@ import { failedPrecondition } from "@hikoo-core/ai-law-contracts";
 import { SerialQueue, isPathWithin, readJsonFile, unpackedPath, writeJsonAtomic } from "@hikoo-core/ai-tide-core";
 
 const exec = promisify(execFile);
+type CommandError = { code?: number | string; stderr?: string };
 const xml = (s: string) =>
   s.replace(
     /[<>&"']/g,
@@ -22,6 +23,7 @@ const labelPattern = /^com\.hikoohq\.throne\.[0-9a-f]{12}$/;
 const defaultHome = () => join(homedir(), ".hikoo");
 const agentsDir = () => join(homedir(), "Library", "LaunchAgents");
 const jobDomain = () => "gui/" + process.getuid!();
+const temporaryMacExecutable = (path: string) => path.startsWith("/Volumes/") || path.includes("/AppTranslocation/");
 const absent = (error: NodeJS.ErrnoException) => {
   if (error.code !== "ENOENT" && error.code !== "ENOTDIR") throw error;
   return undefined;
@@ -40,11 +42,11 @@ async function checkedAgentsDir() {
 const temporaryRoots = async () =>
   (await Promise.all(["/tmp", "/private/tmp", "/var/folders", "/private/var/folders", tmpdir()].map(canonical))).filter(root => root !== undefined);
 
-export async function isAutostartAllowed(home: string, env = process.env) {
+export async function isAutostartAllowed(home: string, env = process.env, platform = process.platform) {
   if (env.HIKOO_NO_LAUNCH_AGENT === "1" || env.HIKOO_DISABLE_AUTOSTART === "1") return false;
-  if (process.platform !== "darwin") return true;
   const actual = await canonical(home);
-  return actual !== undefined && actual === await canonical(defaultHome()) &&
+  return actual !== undefined &&
+    (platform !== "darwin" || actual === await canonical(defaultHome())) &&
     !(await temporaryRoots()).some(root => isPathWithin(root, actual));
 }
 
@@ -67,13 +69,22 @@ export class DesktopAutostart {
     private readonly home: string,
     private readonly executable: string,
     private readonly command: (file: string, args: string[]) => Promise<{ stdout: string }> = exec,
+    private readonly platform = process.platform,
   ) {
     this.label = serviceLabel(home);
     this.state = join(home, "desktop", "autostart.json");
   }
-  allowed() { return isAutostartAllowed(this.home); }
+  async allowed() {
+    if (!await isAutostartAllowed(this.home, process.env, this.platform)) return false;
+    if (this.platform !== "darwin") return true;
+    return !temporaryMacExecutable(this.executable) &&
+      !temporaryMacExecutable(await canonical(this.executable) ?? this.executable);
+  }
+  private async preferenceEnabled() {
+    return (await readJsonFile(this.state, { enabled: true })).enabled;
+  }
   async enabled() {
-    return await this.allowed() && (await readJsonFile(this.state, { enabled: true })).enabled;
+    return await this.allowed() && await this.preferenceEnabled();
   }
   ensure() {
     return this.queue.run(async () => { if (await this.enabled()) await this.apply(true); });
@@ -84,6 +95,71 @@ export class DesktopAutostart {
       await this.apply(enabled);
       await writeJsonAtomic(this.state, { enabled });
     });
+  }
+
+  /** Returns false when this home has no service to stop. Other command failures propagate. */
+  stopManagedService(): Promise<boolean> {
+    return this.queue.run(async () => {
+      if (!await isAutostartAllowed(this.home, process.env, this.platform)) return false;
+      if (this.platform === "darwin") return this.bootout(this.label);
+      if (this.platform === "linux") {
+        try {
+          await this.command("systemctl", ["--user", "stop", this.label + ".service"]);
+          return true;
+        } catch (error) {
+          const { code, stderr } = error as CommandError;
+          if (code === "ENOENT" || code === 5 || /Unit \S+ (?:not loaded|not found)\.\s*$/.test(stderr ?? "")) return false;
+          throw error;
+        }
+      }
+      if (this.platform === "win32") return this.endTask();
+      return false;
+    });
+  }
+
+  refreshService(): Promise<void> {
+    return this.queue.run(async () => { if (await this.enabled()) await this.apply(true, true); });
+  }
+
+  /** Starts the existing definition, preserving the executable registered by the main app. */
+  resumeManagedService(): Promise<boolean> {
+    return this.queue.run(async () => {
+      if (!await isAutostartAllowed(this.home, process.env, this.platform) || !await this.preferenceEnabled()) return false;
+      if (this.platform === "darwin") {
+        const directory = await checkedAgentsDir();
+        if (!directory) return false;
+        const plist = join(directory, this.label + ".plist");
+        if (!(await lstat(plist).catch(absent))?.isFile()) return false;
+        await this.command("launchctl", ["bootstrap", jobDomain(), plist]);
+      } else if (this.platform === "linux") {
+        await this.command("systemctl", ["--user", "start", this.label + ".service"]);
+      } else if (this.platform === "win32") {
+        await this.command("schtasks.exe", ["/Run", "/TN", this.label]);
+      } else return false;
+      return true;
+    });
+  }
+
+  private async bootout(label: string): Promise<boolean> {
+    try {
+      await this.command("launchctl", ["bootout", jobDomain() + "/" + label]);
+      return true;
+    } catch (error) {
+      const { code, stderr } = error as CommandError;
+      if (code === 3 || code === 113 || /Could not find (?:specified )?service|No such process/i.test(stderr ?? "")) return false;
+      throw error;
+    }
+  }
+
+  private async endTask(): Promise<boolean> {
+    try {
+      await this.command("schtasks.exe", ["/End", "/TN", this.label, "/HRESULT"]);
+      return true;
+    } catch (error) {
+      const { code } = error as CommandError;
+      if (typeof code === "number" && [0x80070002, 0x8004130b].includes(code >>> 0)) return false;
+      throw error;
+    }
   }
 
   private async serviceContext() {
@@ -128,7 +204,7 @@ export class DesktopAutostart {
   }
 
   async listBackgroundServices(): Promise<BackgroundServicesListResult> {
-    if (process.platform !== "darwin") return { supported: false, services: [] };
+    if (this.platform !== "darwin") return { supported: false, services: [] };
     const directory = await checkedAgentsDir();
     if (!directory) return { supported: true, services: [] };
     const names = await readdir(directory).catch(absent) ?? [];
@@ -141,7 +217,7 @@ export class DesktopAutostart {
   removeBackgroundServices(labels: string[]): Promise<BackgroundServicesRemoveResult> {
     return this.queue.run(async () => {
       const result: BackgroundServicesRemoveResult = { removed: [], skipped: [] };
-      if (process.platform !== "darwin" || !labels.length) return result;
+      if (this.platform !== "darwin" || !labels.length) return result;
       const directory = await checkedAgentsDir();
       if (!directory) return { ...result, skipped: [...new Set(labels)].map(label => ({ label, reason: "后台服务目录不存在" })) };
       const context = await this.serviceContext();
@@ -150,9 +226,7 @@ export class DesktopAutostart {
         const row = await this.service(directory, label, context);
         if (!row.removable) { result.skipped.push({ label, reason: row.reason! }); continue; }
         try {
-          await this.command("launchctl", ["bootout", jobDomain() + "/" + label]).catch(error => {
-            if (error.code !== 3 && error.code !== 113 && !/Could not find (?:specified )?service|No such process/i.test(error.stderr ?? "")) throw error;
-          });
+          await this.bootout(label);
           if (await checkedAgentsDir() !== directory) throw Error("后台服务目录已变化");
           await rm(row.plistPath, { force: true });
           result.removed.push(label);
@@ -179,11 +253,19 @@ export class DesktopAutostart {
     }
     return true;
   }
-  private async apply(enabled: boolean) {
-    const serviceEntry = unpackedPath(fileURLToPath(new URL("./service-entry.mjs", import.meta.resolve("@hikoo-core/ai-throne-runtime"))));
-    const args = [this.executable, serviceEntry, "--throne-service", "--hikoo-home", this.home];
+  private async serviceEntry() {
+    const executableDir = dirname(this.executable);
+    const resources = this.platform === "darwin" ? join(executableDir, "..", "Resources") : join(executableDir, "resources");
+    const packaged = join(resources, "app.asar.unpacked", "node_modules", "@hikoo-core", "ai-throne-runtime", "dist", "service-entry.mjs");
+    if ((await stat(packaged).catch(absent))?.isFile()) return packaged;
+    return unpackedPath(fileURLToPath(new URL("./service-entry.mjs", import.meta.resolve("@hikoo-core/ai-throne-runtime"))));
+  }
+
+  private async apply(enabled: boolean, refresh = false) {
+    const args = enabled ? [this.executable, await this.serviceEntry(), "--throne-service", "--hikoo-home", this.home] : [];
     if (process.env.HIKOO_PRIVATE_HOME) args.push("--hikoo-private-home", process.env.HIKOO_PRIVATE_HOME);
-    if (process.platform === "darwin") {
+    const version = process.env.HIKOO_APP_VERSION?.trim();
+    if (this.platform === "darwin") {
       const file = join(agentsDir(), this.label + ".plist"),
         domain = jobDomain(),
         job = domain + "/" + this.label;
@@ -191,40 +273,45 @@ export class DesktopAutostart {
         await this.command("launchctl", ["disable", job]);
         return;
       }
-      await this.put(
+      const changed = await this.put(
         file,
         '<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict><key>Label</key><string>' +
           this.label +
-          "</string><key>EnvironmentVariables</key><dict><key>ELECTRON_RUN_AS_NODE</key><string>1</string></dict><key>ProgramArguments</key><array>" +
+          "</string><key>EnvironmentVariables</key><dict><key>ELECTRON_RUN_AS_NODE</key><string>1</string>" +
+          (version ? "<key>HIKOO_APP_VERSION</key><string>" + xml(version) + "</string>" : "") +
+          "</dict><key>ProgramArguments</key><array>" +
           args.map((s) => "<string>" + xml(s) + "</string>").join("") +
           "</array><key>RunAtLoad</key><true/><key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict></dict></plist>",
       );
       await this.command("launchctl", ["enable", job]);
       const loaded = await this.command("launchctl", ["list", this.label]).then(({ stdout }) => stdout, () => undefined);
       if (loaded !== undefined) {
-        if (/^\s*"PID"\s*=\s*[1-9]\d*;/m.test(loaded)) return;
-        // A stopped job still holds its old executable path if the application moved.
-        await this.command("launchctl", ["bootout", job]);
+        if (!changed && !refresh && /^\s*"PID"\s*=\s*[1-9]\d*;/m.test(loaded)) return;
+        await this.bootout(this.label);
       }
       await this.command("launchctl", ["bootstrap", domain, file]);
-    } else if (process.platform === "linux") {
+    } else if (this.platform === "linux") {
       const name = this.label + ".service",
         file = join(process.env.XDG_CONFIG_HOME || join(homedir(), ".config"), "systemd", "user", name);
       if (!enabled) {
-        await exec("systemctl", ["--user", "disable", name]);
+        await this.command("systemctl", ["--user", "disable", name]);
         return;
       }
       const changed = await this.put(
         file,
-        "[Unit]\nDescription=Hikoo Throne\n[Service]\nEnvironment=ELECTRON_RUN_AS_NODE=1\nExecStart=" +
+        "[Unit]\nDescription=Hikoo Throne\n[Service]\nEnvironment=ELECTRON_RUN_AS_NODE=1\n" +
+          (version ? "Environment=" + unitArg("HIKOO_APP_VERSION=" + version) + "\n" : "") + "ExecStart=" +
           args.map(unitArg).join(" ") +
           "\nRestart=on-failure\nRestartSec=3\n[Install]\nWantedBy=default.target\n",
       );
-      if (changed) await exec("systemctl", ["--user", "daemon-reload"]);
-      await exec("systemctl", ["--user", "enable", "--now", name]);
-    } else if (process.platform === "win32") {
+      if (changed || refresh) {
+        await this.command("systemctl", ["--user", "daemon-reload"]);
+        await this.command("systemctl", ["--user", "enable", name]);
+        await this.command("systemctl", ["--user", "restart", name]);
+      } else await this.command("systemctl", ["--user", "enable", "--now", name]);
+    } else if (this.platform === "win32") {
       if (!enabled) {
-        await exec("schtasks.exe", ["/Change", "/TN", this.label, "/Disable"]);
+        await this.command("schtasks.exe", ["/Change", "/TN", this.label, "/Disable"]);
         return;
       }
       const taskArgs = args
@@ -246,13 +333,15 @@ export class DesktopAutostart {
         "</Arguments></Exec></Actions></Task>";
       const f = join(this.home, "desktop", "autostart-task.xml");
       const changed = await this.put(f, task);
-      const exists = await exec("schtasks.exe", ["/Query", "/TN", this.label]).then(
+      const reload = changed || refresh;
+      if (reload) await this.endTask();
+      const exists = !reload && await this.command("schtasks.exe", ["/Query", "/TN", this.label]).then(
         () => true,
         () => false,
       );
-      if (changed || !exists) await exec("schtasks.exe", ["/Create", "/F", "/TN", this.label, "/XML", f]);
-      await exec("schtasks.exe", ["/Change", "/TN", this.label, "/Enable"]);
-      await exec("schtasks.exe", ["/Run", "/TN", this.label]);
+      if (!exists) await this.command("schtasks.exe", ["/Create", "/F", "/TN", this.label, "/XML", f]);
+      await this.command("schtasks.exe", ["/Change", "/TN", this.label, "/Enable"]);
+      await this.command("schtasks.exe", ["/Run", "/TN", this.label]);
     } else throw Error("Unsupported desktop platform.");
   }
 }

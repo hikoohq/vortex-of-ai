@@ -4,9 +4,10 @@ import { once } from "node:events";
 import { closeSync, constants } from "node:fs";
 import { lstat, open, readFile, rm } from "node:fs/promises";
 import { connect } from "node:net";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
+import semver from "semver";
 import {
   failedPrecondition,
   forbidden,
@@ -29,21 +30,24 @@ import type { InstalledRelease, PluginInventory, PluginVerifyParams, PluginVerif
 export type ClientRole = "shell" | "cli" | "control" | "member";
 
 const incompatibleDaemon = () => failedPrecondition(
-  "检测到旧版 Hikoo 后台服务仍在运行，与当前版本不兼容。请先在系统托盘选择「退出 Hikoo 与后台服务」，再重新打开 Hikoo。",
+  "Hikoo 后台服务与当前版本不兼容。可以在启动提示中选择「一键重启后台服务并重试」。如有托盘图标，也可以选择「退出 Hikoo 与后台服务」，再重新打开 Hikoo。若没有托盘或恢复按钮，请先打开桌面版 Hikoo 进行恢复。",
   { code: "PROTOCOL_INCOMPATIBLE" },
 );
 
-/**
- * Host roles authenticate with the token in the private directory. A running service without that
- * file predates it, so the client reports it as an incompatible service.
- */
 async function readHostToken(file: string | undefined) {
   if (!file) throw forbidden("Host roles require the local service paths.");
   let raw: string;
   try {
     raw = await readFile(file, "utf8");
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") throw incompatibleDaemon();
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+      const privateRoot = dirname(file);
+      throw failedPrecondition(
+        "Hikoo 后台服务凭据缺失。当前私有目录为 " + privateRoot +
+        "。请检查客户端与后台服务的 HIKOO_PRIVATE_HOME、XDG_STATE_HOME 设置是否一致。",
+        { code: "HOST_TOKEN_MISSING", privateRoot },
+      );
+    }
     throw error;
   }
   let token: unknown;
@@ -91,8 +95,8 @@ function pidAlive(pid: number): boolean {
     return (e as NodeJS.ErrnoException).code === "EPERM";
   }
 }
-function endpointAlive(endpoint: string): Promise<boolean> {
-  return new Promise((done) => {
+function endpointAlive(endpoint: string, requireDefiniteAbsence = false): Promise<boolean> {
+  return new Promise((done, reject) => {
     const s = connect(endpoint);
     let settled = false;
     const finish = (ok: boolean) => {
@@ -102,8 +106,20 @@ function endpointAlive(endpoint: string): Promise<boolean> {
       done(ok);
     };
     s.once("connect", () => finish(true));
-    s.once("error", () => finish(false));
-    s.setTimeout(300, () => finish(false));
+    const uncertain = (error: Error) => {
+      if (settled) return;
+      settled = true;
+      s.destroy();
+      reject(error);
+    };
+    s.once("error", (error: NodeJS.ErrnoException) => {
+      if (requireDefiniteAbsence && error.code !== "ENOENT" && error.code !== "ECONNREFUSED") uncertain(error);
+      else finish(false);
+    });
+    s.setTimeout(300, () => {
+      if (requireDefiniteAbsence) uncertain(unavailable("未能确认 Hikoo 后台服务是否已停止。", { code: "DAEMON_START_FAILED" }));
+      else finish(false);
+    });
   });
 }
 async function removeStaleLock(lockPath: string, expectedToken?: string): Promise<boolean> {
@@ -197,6 +213,9 @@ export interface ConnectOptions {
   home?: string;
   role?: ClientRole;
   standalone?: boolean;
+  expectedVersion?: string;
+  /** Attempt to attach once, without creating directories, taking a lock or spawning a daemon. */
+  existingOnly?: boolean;
   autoSpawn?: boolean;
   waitForService?: boolean;
   restartGraceMs?: number;
@@ -214,6 +233,9 @@ function invalidDiscovery() {
     { code: "DAEMON_DISCOVERY_INVALID" },
   );
 }
+
+const daemonStopped = () =>
+  unavailable("Hikoo 后台服务未运行。请重新打开 Hikoo 后重试。", { code: "DAEMON_STOPPED" });
 
 export class ThroneClient {
   private readonly listeners = new Set<ClientEvent>();
@@ -262,7 +284,8 @@ export class ThroneClient {
       identity = { memberKey: value.token, member };
     }
     const peer = await this.openPeer(options, identity);
-    return new ThroneClient(peer, role, options, identity);
+    const { existingOnly, ...reconnectOptions } = options;
+    return new ThroneClient(peer, role, reconnectOptions, identity);
   }
   private static async openPeer(options: ConnectOptions, identity?: ClientIdentity) {
     if (options.role === "member") {
@@ -273,19 +296,32 @@ export class ThroneClient {
       });
     }
     const configuredHome = resolveHikooHome(options.home);
-    const paths = await servicePaths(configuredHome);
     const role = options.role ?? "cli";
+    const requestedVersion = options.expectedVersion ?? (role === "shell" ? process.env.HIKOO_APP_VERSION : undefined);
+    const expectedVersion = semver.valid(requestedVersion?.trim());
+    if (options.existingOnly) {
+      try {
+        const paths = await servicePaths(configuredHome, { create: false });
+        return await this.attach(paths, role, identity, options.standalone, expectedVersion, true);
+      } catch (error) {
+        const { code } = error as NodeJS.ErrnoException;
+        if (code === "ENOENT" || code === "ECONNREFUSED") throw daemonStopped();
+        throw error;
+      }
+    }
+    const paths = await servicePaths(configuredHome);
     let launched = false;
     let waitingForDiscovery = false;
     let lastSystemCode: "ENOENT" | "ECONNREFUSED" | undefined;
     const deadline = Date.now() + (options.waitForService ? 75_000 : 8_000);
     while (Date.now() < deadline) {
       try {
-        return await this.attach(paths, role, identity, options.standalone);
+        return await this.attach(paths, role, identity, options.standalone, expectedVersion);
       } catch (error) {
         const code = (error as NodeJS.ErrnoException).code;
         const detailCode = isVortexError(error) ? error.details?.code : undefined;
-        const unusableDiscovery = detailCode === "PROTOCOL_INCOMPATIBLE" || detailCode === "DAEMON_DISCOVERY_INVALID";
+        const unusableDiscovery = detailCode === "PROTOCOL_INCOMPATIBLE" || detailCode === "DAEMON_DISCOVERY_INVALID" ||
+          detailCode === "HOST_TOKEN_MISSING";
         if (code === "ENOENT" || code === "ECONNREFUSED") lastSystemCode = code;
         else if (!unusableDiscovery) throw error;
         if (unusableDiscovery && waitingForDiscovery) {
@@ -306,7 +342,7 @@ export class ThroneClient {
             await free.close();
           }
           if (options.autoSpawn === false && !options.waitForService)
-            throw unavailable("Hikoo 后台服务未运行。请重新打开 Hikoo 后重试。", { code: "DAEMON_STOPPED" });
+            throw daemonStopped();
           if (!launched && options.autoSpawn !== false) {
             const stderr = openDaemonStderrLog(paths.privateRoot);
             try {
@@ -336,33 +372,63 @@ export class ThroneClient {
     throw unavailable(daemonStartMessage, { code: "DAEMON_START_FAILED", stage: "wait", sysCode: lastSystemCode });
   }
   private static async attach(
-    paths: { discovery: string; endpoint?: string; hostToken?: string },
+    paths: ServicePaths,
     role: Exclude<ClientRole, "member">,
     identity?: ClientIdentity,
     standalone?: boolean,
+    expectedVersion?: string | null,
+    existingOnly = false,
+  ) {
+    const { endpoint, token } = await this.readDiscovery(paths, role, expectedVersion).catch(async error => {
+      if (!existingOnly) throw error;
+      // The discovery or credential check can fail before a connection was attempted.
+      const detailCode = isVortexError(error) ? error.details?.code : undefined;
+      const missingDiscovery = (error as NodeJS.ErrnoException).code === "ENOENT";
+      if (missingDiscovery || detailCode === "PROTOCOL_INCOMPATIBLE" || detailCode === "DAEMON_VERSION_NEWER" ||
+        detailCode === "DAEMON_DISCOVERY_INVALID" || detailCode === "HOST_TOKEN_MISSING") {
+        if (!await endpointAlive(paths.endpoint, true)) throw daemonStopped();
+        if (missingDiscovery) throw invalidDiscovery();
+      }
+      throw error;
+    });
+    return this.authenticate(endpoint, {
+      protocol: protocolMajor, token, role,
+      ...(role === "shell" ? { standalone } : {}),
+      ...(role === "cli" ? { clientId: identity!.clientId } : {}),
+    });
+  }
+  private static async readDiscovery(
+    paths: ServicePaths, role: Exclude<ClientRole, "member">, expectedVersion?: string | null,
   ) {
     const raw = await readFile(paths.discovery, "utf8");
-    let discovery: { protocol?: unknown; token?: unknown; endpoint?: unknown } | null;
+    let discovery: { protocol?: unknown; token?: unknown; endpoint?: unknown; version?: unknown } | null;
     try {
       discovery = JSON.parse(raw);
     } catch {
       throw invalidDiscovery();
     }
     if (!discovery || typeof discovery.protocol !== "number") throw invalidDiscovery();
+    if (expectedVersion) {
+      if (discovery.version === undefined) throw incompatibleDaemon();
+      const daemonVersion = typeof discovery.version === "string" && semver.valid(discovery.version);
+      if (!daemonVersion) throw invalidDiscovery();
+      const order = semver.compare(daemonVersion, expectedVersion);
+      if (order > 0) throw failedPrecondition(
+        "正在运行的 Hikoo 后台服务版本更高。请使用新版 Hikoo 打开。",
+        { code: "DAEMON_VERSION_NEWER", daemonVersion, expectedVersion },
+      );
+      if (order < 0) throw incompatibleDaemon();
+    }
     if (discovery.protocol !== protocolMajor) throw incompatibleDaemon();
     if (
       typeof discovery.token !== "string" ||
       !/^[a-f\d]{64}$/.test(discovery.token) ||
       typeof discovery.endpoint !== "string" ||
-      (paths.endpoint !== undefined && discovery.endpoint !== paths.endpoint)
+      discovery.endpoint !== paths.endpoint
     )
       throw forbidden("Invalid local daemon identity.");
     const token = role === "shell" || role === "control" ? await readHostToken(paths.hostToken) : discovery.token;
-    return this.authenticate(discovery.endpoint, {
-      protocol: protocolMajor, token, role,
-      ...(role === "shell" ? { standalone } : {}),
-      ...(role === "cli" ? { clientId: identity!.clientId } : {}),
-    });
+    return { endpoint: discovery.endpoint, token };
   }
   private static async authenticate(endpoint: string, params: Record<string, unknown>) {
     const socket = connect(endpoint);
@@ -378,6 +444,7 @@ export class ThroneClient {
       return peer;
     } catch (error) {
       socket.destroy();
+      if (isVortexError(error) && error.details?.code === "PROTOCOL_INCOMPATIBLE") throw incompatibleDaemon();
       throw error;
     }
   }

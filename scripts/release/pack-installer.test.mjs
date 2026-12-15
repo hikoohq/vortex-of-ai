@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { existsSync } from "node:fs";
-import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
+import { copyFile, mkdir, mkdtemp, readdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, relative, sep } from "node:path";
 import { test } from "node:test";
@@ -9,15 +9,20 @@ import { fileURLToPath } from "node:url";
 import {
   buildNsisArgs,
   deriveDebPackageName,
+  deriveLinuxSlug,
   renderLinuxInstallScript,
+  resolveInstallerIconPath,
   resolveInstallerMetadata,
+  stageLinuxAppImage,
   stageLinuxDeb,
+  toDebianVersion,
 } from "../../packages/ai-sky-shell/scripts/pack-installer.mjs";
 import { APPS } from "./release-catalog.mjs";
 
 const installer = new URL("../../packages/ai-sky-shell/scripts/pack-installer.mjs", import.meta.url);
 const nsisScript = new URL("./installers/hikoo.nsi", installer);
 const linuxScript = new URL("./installers/install-linux.sh", installer);
+const desktopDir = fileURLToPath(new URL("../../packages/ai-sky-shell/desktop", import.meta.url));
 const expectedPackages = {
   "desktop-main": "hikoo-desktop",
   "sub-gateway": "hikoo-gate-of-ai",
@@ -25,6 +30,14 @@ const expectedPackages = {
   "sub-identity": "hikoo-path-of-ai",
   "sub-workspace": "hikoo-library-of-ai",
   "sub-session": "hikoo-echoes-of-ai",
+};
+const expectedLinuxSlugs = {
+  "desktop-main": "hikoo",
+  "sub-gateway": "gate-of-ai",
+  "sub-skill-mcp": "hand-of-ai",
+  "sub-identity": "path-of-ai",
+  "sub-workspace": "library-of-ai",
+  "sub-session": "echoes-of-ai",
 };
 
 function metadata(app, platform = "linux") {
@@ -49,22 +62,29 @@ function run(command, args, options) {
   return result;
 }
 
-test("the six release apps have distinct installer identities", () => {
+test("the six release apps have distinct installer identities under the Hikoo family directories", () => {
   const apps = APPS.map((app) => {
     const linux = metadata(app);
     const win = metadata(app, "win32");
     const main = app.appCode === "desktop-main";
     assert.equal(linux.debPackageName, expectedPackages[app.appCode]);
     assert.match(linux.debPackageName, /^[a-z0-9][a-z0-9.+-]+$/);
+    assert.equal(linux.linuxSlug, expectedLinuxSlugs[app.appCode]);
+    assert.equal(linux.linuxOptDirName, `hikoo/${expectedLinuxSlugs[app.appCode]}`);
+    assert.equal(linux.linuxIconName, app.bundleId);
+    assert.equal(win.winInstallDirName, `Hikoo\\${app.name}`);
+    assert.equal(win.winShortcutName, `Hikoo\\${app.name}.lnk`);
     assert.equal(linux.registerProtocol, main);
     assert.equal(win.registerProtocol, main);
     assert.equal(linux.executable, app.name);
     assert.equal(win.executable, `${app.name}.exe`);
+    assert.ok(resolveInstallerIconPath(linux), `Linux PNG icon should resolve for ${app.name}`);
+    assert.ok(resolveInstallerIconPath(win), `Windows ICO icon should resolve for ${app.name}`);
     return linux;
   });
   for (const field of [
-    "debPackageName", "linuxBinName", "linuxOptDirName", "desktopFileName",
-    "winInstallDirName", "winUninstallKey", "winShortcutName",
+    "debPackageName", "linuxBinName", "linuxSlug", "linuxOptDirName", "linuxIconName",
+    "desktopFileName", "winInstallDirName", "winUninstallKey", "winShortcutName",
   ]) {
     assert.equal(new Set(apps.map((app) => app[field])).size, APPS.length, field);
   }
@@ -74,6 +94,7 @@ test("the six release apps have distinct installer identities", () => {
   assert.equal(main.bundleId, "com.hikoohq.desktop");
   assert.equal(main.registerProtocol, true);
   assert.equal(deriveDebPackageName("org.example.standalone", false), "org-example-standalone");
+  assert.equal(deriveLinuxSlug("org.example.standalone", false), "org-example-standalone");
 });
 
 test("installer metadata rejects mismatched names and invalid or reserved standalone identities", () => {
@@ -93,15 +114,19 @@ test("installer metadata rejects mismatched names and invalid or reserved standa
     assert.throws(() => resolveInstallerMetadata({ inputDir: `${name}-linux-x64`, bundleId }), /application name|build directory/);
   }
   assert.throws(() => deriveDebPackageName("com.hikoohq.desktop", false), /reserved/);
+  assert.throws(() => deriveLinuxSlug("com.hikoohq.hikoo", false), /reserved/);
 });
 
-test("NSIS gets one argument per identity field and guards protocol operations", async () => {
+test("NSIS uses Hikoo family install/Start Menu paths, migrates verified legacy flat installs, sets registry metadata, and never recursively deletes parent dirs", async () => {
   const scriptPath = fileURLToPath(nsisScript);
   for (const app of APPS) {
-    const args = buildNsisArgs("staged app", "setup file.exe", scriptPath, metadata(app, "win32"));
+    const winMeta = metadata(app, "win32");
+    const icon = resolveInstallerIconPath(winMeta);
+    const args = buildNsisArgs("staged app", "setup file.exe", scriptPath, winMeta, icon, "0.1.0");
     for (const arg of [
       "-DAPP_DIR=staged app", "-DOUTPUT_FILE=setup file.exe",
-      `-DAPP_NAME=${app.name}`, `-DAPP_EXE=${app.name}.exe`, `-DBUNDLE_ID=${app.bundleId}`, `-DINSTALL_DIR_NAME=${app.name}`,
+      `-DAPP_NAME=${app.name}`, `-DAPP_EXE=${app.name}.exe`, `-DBUNDLE_ID=${app.bundleId}`,
+      `-DINSTALL_DIR_NAME=Hikoo\\${app.name}`, "-DAPP_VERSION=0.1.0", `-DAPP_ICON=${icon}`,
     ]) {
       assert.ok(args.includes(arg), arg);
     }
@@ -110,7 +135,41 @@ test("NSIS gets one argument per identity field and guards protocol operations",
   }
 
   const source = await readFile(nsisScript, "utf8");
-  assert.doesNotMatch(source, /Hikoo\.(exe|lnk)\b|Programs\\Hikoo\b/i);
+  assert.doesNotMatch(source, /Hikoo\.(exe|lnk)\b/i);
+  for (const regField of ["DisplayName", "DisplayVersion", "Publisher", "DisplayIcon", "InstallLocation", "UninstallString"]) {
+    assert.match(source, new RegExp(`WriteRegStr HKCU "\\$\\{UNINSTALL\\}" "${regField}"`), regField);
+  }
+  assert.match(source, /CreateDirectory "\$\{SM_FAMILY_DIR\}"/);
+  assert.match(source, /!define SHORTCUT "\$\{SM_FAMILY_DIR\}\\\$\{APP_NAME\}\.lnk"/);
+  assert.match(source, /RMDir "\$\{SM_FAMILY_DIR\}"/);
+  assert.match(source, /RMDir "\$LOCALAPPDATA\\Programs\\\$\{FAMILY_DIR_NAME\}"/);
+  assert.match(source, /退出 Hikoo 与后台服务/);
+
+  // Legacy flat install migration must read previous UninstallString BEFORE overwriting it and guard deletions.
+  const readOldIdx = source.indexOf('ReadRegStr $1 HKCU "${UNINSTALL}" "UninstallString"');
+  const writeNewIdx = source.indexOf('WriteRegStr HKCU "${UNINSTALL}" "UninstallString"');
+  const legacyGuardIdx = source.indexOf('StrCmp $1 \'"${LEGACY_UNINSTALLER}"\' 0 skip_legacy_cleanup');
+  const legacyDeleteIdx = source.indexOf('RMDir /r "${LEGACY_DIR}\\app"');
+  assert.ok(readOldIdx > 0 && writeNewIdx > readOldIdx, "must read old UninstallString before overwriting");
+  assert.ok(legacyGuardIdx > writeNewIdx && legacyDeleteIdx > legacyGuardIdx, "legacy cleanup must be guarded by exact legacy UninstallString match");
+  assert.match(source, /StrCmp "\$INSTDIR" "\$\{LEGACY_DIR\}" skip_legacy_cleanup 0/);
+  assert.match(source, /Delete "\$\{LEGACY_UNINSTALLER\}"/);
+  assert.match(source, /Delete "\$\{LEGACY_SHORTCUT\}"/);
+  assert.match(source, /RMDir "\$\{LEGACY_DIR\}"/);
+  const legacyIfErrorsIdx = source.indexOf("IfErrors legacy_cleanup_busy 0");
+  const legacyParentRmdirIdx = source.indexOf('RMDir "${LEGACY_DIR}"');
+  assert.ok(
+    legacyDeleteIdx < legacyIfErrorsIdx && legacyIfErrorsIdx < legacyParentRmdirIdx,
+    "IfErrors must check targeted legacy deletions before non-recursive parent RMDir",
+  );
+
+  // Redline: RMDir /r may ONLY target "$INSTDIR\app" or verified "${LEGACY_DIR}\app", NEVER parent/family directories.
+  const recursiveDeletes = source
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => /^RMDir\s+\/r\b/i.test(line));
+  assert.deepEqual(recursiveDeletes, ['RMDir /r "${LEGACY_DIR}\\app"', 'RMDir /r "$INSTDIR\\app"']);
+
   const guards = [];
   const protocolOperations = new Set();
   for (const sourceLine of source.split(/\r?\n/)) {
@@ -131,20 +190,22 @@ test("NSIS gets one argument per identity field and guards protocol operations",
 test("Linux installer rendering rejects incomplete templates", async () => {
   const template = await readFile(linuxScript, "utf8");
   const gate = metadata(APPS.find((app) => app.appCode === "sub-gateway"));
-  for (const assignment of ["app_name", "app_exec", "bundle_id", "register_protocol"]) {
+  for (const assignment of ["app_name", "app_exec", "bundle_id", "app_slug", "register_protocol"]) {
     const incomplete = template.replace(new RegExp(`^${assignment}=.*$`, "m"), "");
     assert.throws(() => renderLinuxInstallScript(incomplete, gate), new RegExp(assignment));
   }
 });
 
-test("Linux installers run through sh, coexist, and uninstall in isolation", {
+test("Linux installers run through sh, coexist under hikoo/<slug> with icons, and uninstall in isolation", {
   skip: process.platform === "win32" && "Requires POSIX sh.",
 }, async (t) => {
   const template = await readFile(linuxScript, "utf8");
   const main = metadata(APPS.find((app) => app.appCode === "desktop-main"));
   const gate = metadata(APPS.find((app) => app.appCode === "sub-gateway"));
   const root = await tempFixture(t);
+  const familyDir = join(root, "data home", "hikoo");
   const applications = join(root, "data home", "applications");
+  const iconsDir = join(root, "data home", "icons", "hicolor", "512x512", "apps");
   const configHome = join(root, "config home");
   const associations = join(configHome, "mimeapps.list");
   const calls = join(configHome, "xdg-mime.calls");
@@ -159,7 +220,7 @@ printf '[Default Applications]\n%s=%s;\n' "$3" "$2" > "$XDG_CONFIG_HOME/mimeapps
 `, { mode: 0o755 });
 
   function installScript(app, ...args) {
-    const scriptPath = args.length ? `data home/${app.bundleId}/install.sh` : `${app.appName}/install.sh`;
+    const scriptPath = args.length ? `data home/hikoo/${app.linuxSlug}/install.sh` : `${app.appName}/install.sh`;
     const result = run("sh", ["-c", `
 root=$(pwd -P)
 export HOME="$root/home" XDG_DATA_HOME="$root/data home" XDG_CONFIG_HOME="$root/config home" PATH="$root/bin:$PATH"
@@ -174,6 +235,7 @@ exec sh "$script" "$@"
     const source = join(root, app.appName);
     await mkdir(join(source, "app"), { recursive: true });
     await writeFile(join(source, "app", app.executable), "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+    await copyFile(resolveInstallerIconPath(app), join(source, "icon.png"));
     await writeFile(join(source, "install.sh"), renderLinuxInstallScript(template, app));
   }
 
@@ -182,16 +244,20 @@ exec sh "$script" "$@"
   const mainEntry = await readFile(mainDesktop, "utf8");
   const mainAssociations = await readFile(associations, "utf8");
   const mainMimeCommand = `default ${main.desktopFileName} x-scheme-handler/hikoo\n`;
+  assert.match(mainEntry, /^Icon=com\.hikoohq\.desktop$/m);
   assert.match(mainEntry, /^MimeType=x-scheme-handler\/hikoo;$/m);
+  assert.ok(existsSync(join(iconsDir, `${main.bundleId}.png`)));
   assert.ok(mainAssociations.includes(`x-scheme-handler/hikoo=${main.desktopFileName};`));
 
   installScript(gate);
-  const gateDir = join(root, "data home", gate.bundleId);
+  const gateDir = join(familyDir, gate.linuxSlug);
   const gateDesktop = join(applications, gate.desktopFileName);
   const gateEntry = await readFile(gateDesktop, "utf8");
   assert.ok(existsSync(join(gateDir, "app", "Gate of AI")));
+  assert.ok(existsSync(join(iconsDir, `${gate.bundleId}.png`)));
   assert.match(gateEntry, /^Name=Gate of AI$/m);
-  assert.match(gateEntry, /^Exec=\/usr\/bin\/env "[^\n]+\/com\.hikoohq\.gate-of-ai\/app\/Gate of AI"$/m);
+  assert.match(gateEntry, /^Icon=com\.hikoohq\.gate-of-ai$/m);
+  assert.match(gateEntry, /^Exec=\/usr\/bin\/env "[^\n]+\/hikoo\/gate-of-ai\/app\/Gate of AI"$/m);
   assert.doesNotMatch(gateEntry, /^MimeType=/m);
   assert.equal(await readFile(associations, "utf8"), mainAssociations);
   assert.equal(await readFile(calls, "utf8"), mainMimeCommand);
@@ -199,15 +265,106 @@ exec sh "$script" "$@"
   installScript(gate, "--uninstall");
   assert.equal(existsSync(gateDir), false);
   assert.equal(existsSync(gateDesktop), false);
-  assert.ok(existsSync(join(root, "data home", main.bundleId, "app", "Hikoo")));
+  assert.equal(existsSync(join(iconsDir, `${gate.bundleId}.png`)), false);
+  // Family parent directory and main app must stay intact while sibling remains.
+  assert.equal(existsSync(familyDir), true);
+  assert.ok(existsSync(join(familyDir, main.linuxSlug, "app", "Hikoo")));
+  assert.ok(existsSync(join(iconsDir, `${main.bundleId}.png`)));
   assert.equal(await readFile(mainDesktop, "utf8"), mainEntry);
   assert.equal(await readFile(associations, "utf8"), mainAssociations);
   assert.equal(await readFile(calls, "utf8"), mainMimeCommand);
 
   installScript(main, "--uninstall");
-  assert.equal(existsSync(join(root, "data home", main.bundleId)), false);
+  assert.equal(existsSync(join(familyDir, main.linuxSlug)), false);
+  assert.equal(existsSync(familyDir), false, "empty hikoo family directory should be cleanly rmdir'd");
   assert.equal(existsSync(mainDesktop), false);
+  assert.equal(existsSync(join(iconsDir, `${main.bundleId}.png`)), false);
   assert.doesNotMatch(await readFile(associations, "utf8"), /x-scheme-handler\/hikoo/);
+});
+
+test("Linux installer migrates verified legacy flat install, guards symlink redirection, and verifies desktop Exec ownership on uninstall", {
+  skip: process.platform === "win32" && "Requires POSIX sh.",
+}, async (t) => {
+  const template = await readFile(linuxScript, "utf8");
+  const gate = metadata(APPS.find((app) => app.appCode === "sub-gateway"));
+  const hand = metadata(APPS.find((app) => app.appCode === "sub-skill-mcp"));
+  const root = await tempFixture(t);
+  const dataHome = join(root, "data home");
+  const familyDir = join(dataHome, "hikoo");
+  const applications = join(dataHome, "applications");
+  const configHome = join(root, "config home");
+  await Promise.all([mkdir(configHome), mkdir(join(root, "home"))]);
+
+  function runSh(scriptPath, ...args) {
+    return spawnSync("sh", ["-c", `
+root=$(pwd -P)
+export HOME="$root/home" XDG_DATA_HOME="$root/data home" XDG_CONFIG_HOME="$root/config home"
+script=$1
+shift
+exec sh "$script" "$@"
+`, "sh", scriptPath, ...args], { cwd: root, encoding: "utf8" });
+  }
+
+  for (const app of [gate, hand]) {
+    const source = join(root, app.appName);
+    await mkdir(join(source, "app"), { recursive: true });
+    await writeFile(join(source, "app", app.executable), "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+    await copyFile(resolveInstallerIconPath(app), join(source, "icon.png"));
+    await writeFile(join(source, "install.sh"), renderLinuxInstallScript(template, app));
+  }
+
+  // 1) Pre-populate verified legacy flat install at $XDG_DATA_HOME/<bundleId> and install Hand as sibling.
+  const legacyGateDir = join(dataHome, gate.bundleId);
+  await mkdir(join(legacyGateDir, "app"), { recursive: true });
+  await writeFile(join(legacyGateDir, "app", gate.executable), "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+  await writeFile(join(legacyGateDir, "install.sh"), "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+
+  assert.equal(runSh(`${hand.appName}/install.sh`).status, 0);
+  assert.equal(runSh(`${gate.appName}/install.sh`).status, 0);
+  assert.equal(existsSync(legacyGateDir), false, "verified legacy flat install should be cleaned up after upgrade");
+  assert.equal(existsSync(join(familyDir, gate.linuxSlug, "app", gate.executable)), true);
+  assert.equal(existsSync(join(familyDir, hand.linuxSlug, "app", hand.executable)), true);
+
+  // 2) Uninstall must preserve .desktop if Exec now belongs to another location.
+  const gateDesktop = join(applications, gate.desktopFileName);
+  const customDesktop = "[Desktop Entry]\nType=Application\nName=Gate of AI\nExec=/opt/hikoo/gate-of-ai/Gate of AI\n";
+  await writeFile(gateDesktop, customDesktop);
+  assert.equal(runSh(`data home/hikoo/${gate.linuxSlug}/install.sh`, "--uninstall").status, 0);
+  assert.equal(await readFile(gateDesktop, "utf8"), customDesktop);
+
+  // 3) Symlink redirecting gate-of-ai to hand-of-ai must be refused on both install and uninstall without harming Hand.
+  await symlink(join(familyDir, hand.linuxSlug), join(familyDir, gate.linuxSlug));
+  const blockedInstall = runSh(`${gate.appName}/install.sh`);
+  assert.notEqual(blockedInstall.status, 0);
+  const blockedUninstall = runSh(`${gate.appName}/install.sh`, "--uninstall");
+  assert.notEqual(blockedUninstall.status, 0);
+  assert.equal(existsSync(join(familyDir, hand.linuxSlug, "app", hand.executable)), true);
+});
+
+test("toDebianVersion maps SemVer prereleases to dpkg tilde ordering and leaves stable versions unchanged", async (t) => {
+  assert.equal(toDebianVersion("0.1.0"), "0.1.0");
+  assert.equal(toDebianVersion("v0.1.0"), "0.1.0");
+  assert.equal(toDebianVersion("0.1.0-beta.1"), "0.1.0~beta.1");
+  assert.equal(toDebianVersion("0.1.0-rc.1+build-2"), "0.1.0~rc.1+build.2");
+
+  const root = await tempFixture(t);
+  const main = metadata(APPS.find((app) => app.appCode === "desktop-main"));
+  const input = join(root, "Hikoo-linux-x64");
+  const debBeta = join(root, "deb-beta");
+  const debStable = join(root, "deb-stable");
+  await mkdir(input);
+  await writeFile(join(input, main.executable), "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+  await stageLinuxDeb(input, debBeta, main, "0.1.0-beta.1");
+  await stageLinuxDeb(input, debStable, main, "0.1.0");
+  const betaControl = await readFile(join(debBeta, "DEBIAN", "control"), "utf8");
+  const stableControl = await readFile(join(debStable, "DEBIAN", "control"), "utf8");
+  assert.equal(/^Version: (.+)$/m.exec(betaControl)?.[1], "0.1.0~beta.1");
+  assert.equal(/^Version: (.+)$/m.exec(stableControl)?.[1], "0.1.0");
+
+  const dpkgCheck = spawnSync("dpkg", ["--compare-versions", "0.1.0~beta.1", "lt", "0.1.0"], { stdio: "ignore" });
+  if (dpkgCheck.error?.code !== "ENOENT") {
+    assert.equal(dpkgCheck.status, 0, "dpkg must sort 0.1.0~beta.1 strictly before 0.1.0");
+  }
 });
 
 function assertDisjoint(ownedPaths, paths) {
@@ -217,10 +374,11 @@ function assertDisjoint(ownedPaths, paths) {
   }
 }
 
-test("Debian package metadata and payload paths are unique across the six applications", async (t) => {
+test("Debian packages and AppImage staging use /opt/hikoo/<slug> and distinct per-app icons across all six apps", async (t) => {
   const root = await tempFixture(t);
   const paths = new Set();
   const archivePaths = new Set();
+  const trayIconBytes = await readFile(join(desktopDir, "tray@2x.png"));
   const dpkg = spawnSync("dpkg-deb", ["--version"], { stdio: "ignore" });
   const hasDpkg = dpkg.error?.code !== "ENOENT";
   if (hasDpkg) {
@@ -232,7 +390,8 @@ test("Debian package metadata and payload paths are unique across the six applic
     const meta = metadata(app);
     const packageName = expectedPackages[app.appCode];
     const main = app.appCode === "desktop-main";
-    const optName = main ? "Hikoo" : packageName;
+    const slug = expectedLinuxSlugs[app.appCode];
+    const optName = `hikoo/${slug}`;
     const binName = main ? "hikoo" : packageName;
     const desktopFile = `${app.bundleId}.desktop`;
     const input = join(root, `${app.name}-linux-x64`);
@@ -247,16 +406,32 @@ test("Debian package metadata and payload paths are unique across the six applic
     assert.ok(launcher.includes(`exec "/opt/${optName}/${app.name}" "$@"\n`));
     const desktop = await readFile(join(debRoot, "usr", "share", "applications", desktopFile), "utf8");
     assert.equal(/^Exec=(.+)$/m.exec(desktop)?.[1], `/usr/bin/${binName}${main ? " %u" : ""}`);
+    assert.equal(/^Icon=(.+)$/m.exec(desktop)?.[1], app.bundleId);
     assert.equal(/^MimeType=(.+)$/m.exec(desktop)?.[1], main ? "x-scheme-handler/hikoo;" : undefined);
     const postinst = await readFile(join(debRoot, "DEBIAN", "postinst"), "utf8");
     assert.ok(postinst.includes(`chmod 4755 "/opt/${optName}/chrome-sandbox"`));
+    const postrm = await readFile(join(debRoot, "DEBIAN", "postrm"), "utf8");
+    assert.doesNotMatch(postrm, /rm\s+-rf?\s+\/opt\/hikoo/i);
+
+    const stagedIcon = await readFile(join(debRoot, "usr", "share", "icons", "hicolor", "512x512", "apps", `${app.bundleId}.png`));
+    const expectedIcon = await readFile(resolveInstallerIconPath(meta));
+    assert.deepEqual(stagedIcon, expectedIcon);
+
+    // AppImage staging must use the app's own 512x512 icon, never tray@2x.png.
+    const appDir = join(root, `appimage-${slug}`);
+    await stageLinuxAppImage(input, appDir, meta);
+    const appImageIcon = await readFile(join(appDir, `${binName}.png`));
+    assert.deepEqual(appImageIcon, expectedIcon);
+    assert.notDeepEqual(appImageIcon, trayIconBytes);
+
     const files = (await readdir(debRoot, { recursive: true, withFileTypes: true }))
       .filter((entry) => !entry.isDirectory())
       .map((entry) => relative(debRoot, join(entry.parentPath, entry.name)).split(sep).join("/"))
       .filter((file) => !file.startsWith("DEBIAN/"));
     assert.ok(files.includes(`opt/${optName}/${app.name}`));
-    const optRoots = (await readdir(join(debRoot, "opt"))).map((dir) => `opt/${dir}`);
-    assertDisjoint([...optRoots, ...files], paths);
+    assert.ok(files.includes(`usr/share/icons/hicolor/512x512/apps/${app.bundleId}.png`));
+    const optAppDirs = (await readdir(join(debRoot, "opt", "hikoo"))).map((dir) => `opt/hikoo/${dir}`);
+    assertDisjoint([...optAppDirs, ...files], paths);
 
     if (hasDpkg) {
       const identity = ["--app-name", app.name, "--bundle-id", app.bundleId];

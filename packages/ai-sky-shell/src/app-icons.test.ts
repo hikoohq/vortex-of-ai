@@ -1,45 +1,90 @@
 import * as assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { readdirSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 
-const desktopDir = join(dirname(fileURLToPath(import.meta.url)), "..", "desktop");
+const pkgDir = join(dirname(fileURLToPath(import.meta.url)), "..");
+const desktopDir = join(pkgDir, "desktop");
+const iconsDir = join(desktopDir, "icons");
 
-test("desktop closed/idle and open/running app icons are present with valid binary headers", () => {
-  const icns = readFileSync(join(desktopDir, "Hikoo.icns"));
-  assert.equal(icns.subarray(0, 4).toString("ascii"), "icns");
-  assert.ok(icns.length > 50_000, "Hikoo.icns should include full macOS iconset resolutions");
+const STANDALONE_ICON_NAMES = [
+  "Gate-of-AI",
+  "Hand-of-AI",
+  "Path-of-AI",
+  "Library-of-AI",
+  "Echoes-of-AI",
+];
 
-  const pngMagic = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
-  for (const name of ["Hikoo.png", "Hikoo-open.png"]) {
+const PNG_MAGIC = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+const ICO_MAGIC = Buffer.from([0x00, 0x00, 0x01, 0x00]);
+
+function assertValidIconSet(dir: string, baseName: string) {
+  const icns = readFileSync(join(dir, `${baseName}.icns`));
+  assert.equal(icns.subarray(0, 4).toString("ascii"), "icns", `${baseName}.icns header`);
+  assert.ok(icns.length > 50_000, `${baseName}.icns should include full macOS iconset resolutions`);
+
+  const png = readFileSync(join(dir, `${baseName}.png`));
+  assert.deepEqual(png.subarray(0, 8), PNG_MAGIC, `${baseName}.png must be a valid PNG`);
+  assert.equal(png.readUInt32BE(16), 512, `${baseName}.png width must be 512`);
+  assert.equal(png.readUInt32BE(20), 512, `${baseName}.png height must be 512`);
+  assert.ok(png.length > 10_000, `${baseName}.png must be non-empty high-res PNG`);
+
+  const ico = readFileSync(join(dir, `${baseName}.ico`));
+  assert.deepEqual(ico.subarray(0, 4), ICO_MAGIC, `${baseName}.ico must be a valid ICO`);
+  assert.ok(ico.readUInt16LE(4) >= 5, `${baseName}.ico must embed multiple taskbar resolutions`);
+}
+
+test("desktop closed/idle, open/running, and all 5 standalone app icons have valid binary headers", () => {
+  assertValidIconSet(desktopDir, "Hikoo");
+
+  for (const name of ["Hikoo-open.png"]) {
     const data = readFileSync(join(desktopDir, name));
-    assert.deepEqual(data.subarray(0, 8), pngMagic, `${name} must be a valid PNG`);
+    assert.deepEqual(data.subarray(0, 8), PNG_MAGIC, `${name} must be a valid PNG`);
     assert.ok(data.length > 10_000, `${name} must be non-empty high-res PNG`);
   }
-
-  const icoMagic = Buffer.from([0x00, 0x00, 0x01, 0x00]);
-  for (const name of ["Hikoo.ico", "Hikoo-open.ico"]) {
-    const data = readFileSync(join(desktopDir, name));
-    assert.deepEqual(data.subarray(0, 4), icoMagic, `${name} must be a valid ICO`);
-    assert.ok(data.readUInt16LE(4) >= 5, `${name} must embed multiple taskbar resolutions`);
-  }
+  const openIco = readFileSync(join(desktopDir, "Hikoo-open.ico"));
+  assert.deepEqual(openIco.subarray(0, 4), ICO_MAGIC, "Hikoo-open.ico must be a valid ICO");
+  assert.ok(openIco.readUInt16LE(4) >= 5, "Hikoo-open.ico must embed multiple taskbar resolutions");
 
   // Idle (closed book) and running (open book) assets must be distinct binaries.
-  assert.notDeepEqual(
-    readFileSync(join(desktopDir, "Hikoo.png")),
-    readFileSync(join(desktopDir, "Hikoo-open.png")),
-  );
+  const mainPng = readFileSync(join(desktopDir, "Hikoo.png"));
+  assert.notDeepEqual(mainPng, readFileSync(join(desktopDir, "Hikoo-open.png")));
   assert.notDeepEqual(
     readFileSync(join(desktopDir, "Hikoo.ico")),
-    readFileSync(join(desktopDir, "Hikoo-open.ico")),
+    openIco,
   );
+
+  // All 5 standalone apps must ship valid, distinct icon sets with no preview/1024 bloat files.
+  const files = readdirSync(iconsDir).sort();
+  const expectedFiles = STANDALONE_ICON_NAMES.flatMap((name) => [
+    `${name}.icns`,
+    `${name}.ico`,
+    `${name}.png`,
+  ]).sort();
+  assert.deepEqual(files, expectedFiles);
+
+  for (const name of STANDALONE_ICON_NAMES) {
+    assertValidIconSet(iconsDir, name);
+    assert.notDeepEqual(
+      readFileSync(join(iconsDir, `${name}.png`)),
+      mainPng,
+      `${name}.png must not reuse the main Hikoo icon`,
+    );
+  }
 });
 
-test("desktop main entry switches to open-book icon on launch across macOS, Windows, and Linux", () => {
+test("main entry and pack-desktop isolate standalone icons and avoid unsafe macOS DMG folders", () => {
   const mainSource = readFileSync(join(desktopDir, "main.mjs"), "utf8");
+  assert.match(mainSource, /if\s*\(!standalonePlugin\s*&&\s*process\.platform\s*===\s*"darwin"\)/);
   assert.match(mainSource, /Hikoo-open\.png/);
   assert.match(mainSource, /Hikoo-open\.ico/);
+  assert.match(mainSource, /product\.runtimeIcon/);
   assert.match(mainSource, /app\.dock\?\.setIcon/);
   assert.match(mainSource, /windowIcon:\s*runtimeWindowIcon/);
+
+  const packDesktopSource = readFileSync(join(pkgDir, "scripts", "pack-desktop.mjs"), "utf8");
+  assert.match(packDesktopSource, /"desktop\/icons"/);
+  assert.match(packDesktopSource, /"desktop\/Hikoo-open\.png",\s*"desktop\/Hikoo-open\.ico"/);
+  assert.doesNotMatch(packDesktopSource, /join\(dmgStage,\s*["']Hikoo["']\)/);
 });

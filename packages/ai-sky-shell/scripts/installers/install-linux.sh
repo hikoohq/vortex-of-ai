@@ -4,6 +4,7 @@ set -eu
 app_name='Hikoo'
 app_exec='Hikoo'
 bundle_id='com.hikoohq.desktop'
+app_slug='hikoo'
 register_protocol='1'
 
 desktop_id=${bundle_id}.desktop
@@ -12,14 +13,56 @@ data_home=${XDG_DATA_HOME:-$HOME/.local/share}
 config_home=${XDG_CONFIG_HOME:-$HOME/.config}
 case "$data_home" in /*) ;; *) data_home=$HOME/.local/share ;; esac
 case "$config_home" in /*) ;; *) config_home=$HOME/.config ;; esac
-install_dir=$data_home/$bundle_id
+family_dir=$data_home/hikoo
+install_dir=$family_dir/$app_slug
 applications=$data_home/applications
+icons_dir=$data_home/icons/hicolor/512x512/apps
+icon_file=$icons_dir/${bundle_id}.png
 desktop_file=$applications/$desktop_id
 binary=$install_dir/app/$app_exec
+
+# xdg-utils 1.1 splits Exec without interpreting quotes. Common paths can
+# run directly. For other paths the desktop entry reader handles the quoting.
+case "$binary" in
+    *[!a-zA-Z0-9_./-]*)
+        exec_path=$(printf '%s' "$binary" | sed -e 's/\\/\\\\\\\\/g' -e 's/["`$]/\\\\&/g' -e 's/%/%%/g')
+        desktop_exec="/usr/bin/env \"$exec_path\""
+        ;;
+    *) desktop_exec=$binary ;;
+esac
+if [ "$register_protocol" = 1 ]; then desktop_exec="$desktop_exec %u"; fi
+
+verify_target_paths() {
+    if [ -L "$family_dir" ] || [ -L "$install_dir" ] || [ -L "$install_dir/app" ]; then
+        printf 'Refusing symbolic link path under %s.\n' "$family_dir" >&2
+        exit 1
+    fi
+    if [ -d "$family_dir" ]; then
+        real_data=$(CDPATH= cd -- "$data_home" && pwd -P)
+        real_family=$(CDPATH= cd -- "$family_dir" && pwd -P)
+        if [ "$real_family" != "$real_data/hikoo" ]; then
+            printf 'Refusing redirected family directory: %s\n' "$family_dir" >&2
+            exit 1
+        fi
+        if [ -d "$install_dir" ]; then
+            real_install=$(CDPATH= cd -- "$install_dir" && pwd -P)
+            if [ "$real_install" != "$real_family/$app_slug" ]; then
+                printf 'Refusing redirected %s install directory: %s\n' "$app_name" "$install_dir" >&2
+                exit 1
+            fi
+        fi
+    fi
+}
 
 refresh_desktop_database() {
     if command -v update-desktop-database >/dev/null 2>&1; then
         update-desktop-database "$applications"
+    fi
+}
+
+refresh_icon_cache() {
+    if command -v gtk-update-icon-cache >/dev/null 2>&1 && [ -d "$data_home/icons/hicolor" ]; then
+        gtk-update-icon-cache -f -t "$data_home/icons/hicolor" >/dev/null 2>&1 || true
     fi
 }
 
@@ -54,12 +97,21 @@ remove_associations() {
 }
 
 if [ "${1:-}" = "--uninstall" ] && [ "$#" -eq 1 ]; then
-    rm -f "$desktop_file"
-    if [ "$register_protocol" = 1 ]; then remove_associations; fi
-    if [ -d "$applications" ]; then refresh_desktop_database; fi
+    verify_target_paths
+    owns_desktop=1
+    if [ -f "$desktop_file" ] && ! grep -Fxq "Exec=$desktop_exec" "$desktop_file"; then
+        owns_desktop=0
+    fi
+    if [ "$owns_desktop" = 1 ]; then
+        rm -f "$desktop_file" "$icon_file"
+        if [ "$register_protocol" = 1 ]; then remove_associations; fi
+        if [ -d "$applications" ]; then refresh_desktop_database; fi
+        refresh_icon_cache
+    fi
     rm -rf "$install_dir/app"
     rm -f "$install_dir/install.sh"
     rmdir "$install_dir" 2>/dev/null || true
+    rmdir "$family_dir" 2>/dev/null || true
     exit 0
 fi
 if [ "$#" -ne 0 ]; then
@@ -77,6 +129,7 @@ case "$binary" in
 '*) printf '%s install path contains an unsupported desktop entry character.\n' "$app_name" >&2; exit 1 ;;
 esac
 
+verify_target_paths
 mkdir -p "$install_dir" "$applications"
 stage=$(mktemp -d "$install_dir/.install.XXXXXX")
 cleanup() {
@@ -90,16 +143,11 @@ trap 'exit 1' HUP INT TERM
 
 cp -Rp "$source_dir/app" "$stage/app"
 cp "$source_dir/install.sh" "$stage/install.sh"
-# xdg-utils 1.1 splits Exec without interpreting quotes. Common paths can
-# run directly. For other paths the desktop entry reader handles the quoting.
-case "$binary" in
-    *[!a-zA-Z0-9_./-]*)
-        exec_path=$(printf '%s' "$binary" | sed -e 's/\\/\\\\\\\\/g' -e 's/["`$]/\\\\&/g' -e 's/%/%%/g')
-        desktop_exec="/usr/bin/env \"$exec_path\""
-        ;;
-    *) desktop_exec=$binary ;;
-esac
-if [ "$register_protocol" = 1 ]; then desktop_exec="$desktop_exec %u"; fi
+has_icon=0
+if [ -f "$source_dir/icon.png" ]; then
+    cp "$source_dir/icon.png" "$stage/icon.png"
+    has_icon=1
+fi
 {
     cat <<EOF
 [Desktop Entry]
@@ -108,15 +156,30 @@ Name=$app_name
 Exec=$desktop_exec
 Terminal=false
 EOF
+    if [ "$has_icon" = 1 ]; then printf 'Icon=%s\n' "$bundle_id"; fi
     if [ "$register_protocol" = 1 ]; then printf 'MimeType=%s;\n' "$scheme"; fi
 } > "$stage/$desktop_id"
 
 if [ -d "$install_dir/app" ]; then mv "$install_dir/app" "$stage/previous"; fi
 mv "$stage/app" "$install_dir/app"
 mv -f "$stage/install.sh" "$install_dir/install.sh"
+if [ "$has_icon" = 1 ]; then
+    mkdir -p "$icons_dir"
+    mv -f "$stage/icon.png" "$icon_file"
+fi
 mv -f "$stage/$desktop_id" "$desktop_file"
 refresh_desktop_database
+refresh_icon_cache
 if [ "$register_protocol" = 1 ] && command -v xdg-mime >/dev/null 2>&1; then
     xdg-mime default "$desktop_id" "$scheme"
+fi
+
+# Clean up verified legacy flat install ($data_home/$bundle_id) after new install succeeds.
+legacy_dir=$data_home/$bundle_id
+if [ "$legacy_dir" != "$install_dir" ] && [ ! -L "$legacy_dir" ] && [ -d "$legacy_dir" ] \
+    && [ ! -L "$legacy_dir/app" ] && [ -x "$legacy_dir/app/$app_exec" ] && [ -f "$legacy_dir/install.sh" ]; then
+    rm -rf "$legacy_dir/app"
+    rm -f "$legacy_dir/install.sh"
+    rmdir "$legacy_dir" 2>/dev/null || true
 fi
 printf 'Installed %s at %s\n' "$app_name" "$binary"

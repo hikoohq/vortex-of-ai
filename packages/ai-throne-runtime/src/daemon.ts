@@ -3,6 +3,7 @@ import { chmod, lstat, readFile, rm, stat } from "node:fs/promises";
 import { createServer, type Socket } from "node:net";
 import { dirname, isAbsolute, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import semver from "semver";
 import {
   DETAIL_CODES, callerKey,
   CHANNEL_PROVIDER_CAPABILITY,
@@ -73,9 +74,11 @@ function isDroppableStreamEvent(topic: string, payload: unknown): boolean {
 
 export async function startThroneDaemon(
   options: { home?: string; officialKey?: string; adapterPackages?: string[];
+    version?: string;
     revocationAuthority?: string; marketOrigin?: string; openMarketBrowser?: (url: string) => Promise<void>;
     idleTimeoutMs?: number; adapterIdleTimeoutMs?: number } = {},
 ) {
+  const version = semver.valid(options.version?.trim() || process.env.HIKOO_APP_VERSION?.trim()) ?? undefined;
   const paths = await servicePaths(options.home);
   const lock = await takeDaemonLock(paths);
   if (!lock) return;
@@ -577,7 +580,9 @@ export async function startThroneDaemon(
         if (shellPeers.delete(socket) && shellPeers.size === 0) pty.detach();
       });
       peer.onRequest("auth", async (p) => {
-        if (authenticated || p.protocol !== protocolMajor) throw failedPrecondition("Incompatible handshake.");
+        if (authenticated) throw failedPrecondition("Incompatible handshake.");
+        if (p.protocol !== protocolMajor)
+          throw failedPrecondition("Incompatible handshake.", { code: "PROTOCOL_INCOMPATIBLE" });
         if (typeof p.role !== "string" || !["cli", "shell", "control", "member"].includes(p.role))
           throw forbidden("Throne authentication failed.");
         const requested = p.role as ClientRole;
@@ -647,6 +652,7 @@ export async function startThroneDaemon(
       handle("daemon.status", () => ({
         pid: process.pid,
         protocol: protocolMajor,
+        ...(version && { version }),
         home: paths.home,
         ...(installer.loadErrors.size ? { pluginErrors: Object.fromEntries(installer.loadErrors) } : {}),
       }));
@@ -777,6 +783,7 @@ export async function startThroneDaemon(
     await writeJsonAtomic(paths.hostToken, { token: hostToken }, { mode: 0o600 });
     await writeJsonAtomic(paths.discovery, {
       protocol: protocolMajor,
+      ...(version && { version }),
       endpoint: paths.endpoint,
       token,
       pid: process.pid,

@@ -1,8 +1,18 @@
+import { existsSync } from "node:fs";
 import { appendFile, readFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
-import { compareSemver, GITHUB_ORG_RE, GITHUB_REPO_RE, isStrictSemver, SHA40_RE, validatePinsDoc } from "./release-catalog.mjs";
+import {
+  compareSemver,
+  CORE_PLUGIN_REPOS,
+  GITHUB_ORG_RE,
+  GITHUB_REPO_RE,
+  isStrictSemver,
+  MAIN_REPO,
+  SHA40_RE,
+  validatePinsDoc,
+} from "./release-catalog.mjs";
 
 const releaseToken = "HIKOO_RELEASES_TOKEN";
 const ed25519Secrets = ["HIKOO_RELEASE_PRIVATE_KEY_PEM", "HIKOO_RELEASE_PUBLIC_KEY_PEM"];
@@ -13,6 +23,96 @@ const macosSecrets = [
 const windowsSecrets = ["WIN_CSC_LINK", "WIN_CSC_KEY_PASSWORD"];
 const platformSecrets = ["HIKOO_PLATFORM_ORIGIN", "HIKOO_INTERNAL_SECRET"];
 const releaseSecrets = [releaseToken, ...ed25519Secrets, ...macosSecrets, ...windowsSecrets, ...platformSecrets];
+
+const DOWNSTREAM_REPOS = Object.freeze([...CORE_PLUGIN_REPOS, "market-of-ai"]);
+
+export function extractContractVersion(source) {
+  const constMatch = /\bexport\s+const\s+PLUGIN_VERSION\s*=\s*["']([^"']+)["']/.exec(source);
+  if (constMatch) return constMatch[1];
+  const manifestIdx = source.indexOf("PLUGIN_MANIFEST_VERSION");
+  const slice = manifestIdx >= 0 ? source.slice(manifestIdx) : source;
+  const fieldMatch = /\bversion\s*:\s*["']([^"']+)["']/.exec(slice);
+  return fieldMatch?.[1];
+}
+
+export async function checkPinnedReposAlignment({ pins, reposDir, releaseVersion }) {
+  const repos = validatePinsDoc(pins);
+  const root = resolve(reposDir);
+  if (!isStrictSemver(releaseVersion)) {
+    throw new Error(`Release version must be strict SemVer, got "${releaseVersion}".`);
+  }
+  const expectedVortexSha = repos[MAIN_REPO];
+  const errors = [];
+
+  const desktopPkgPath = join(root, MAIN_REPO, "packages/ai-sky-shell/desktop/package.json");
+  if (!existsSync(desktopPkgPath)) {
+    errors.push(`${MAIN_REPO}/packages/ai-sky-shell/desktop/package.json: file is missing`);
+  } else {
+    const desktopPkg = JSON.parse(await readFile(desktopPkgPath, "utf8"));
+    if (desktopPkg.version !== releaseVersion) {
+      errors.push(
+        `${MAIN_REPO}/packages/ai-sky-shell/desktop/package.json: version "${desktopPkg.version}" !== release version "${releaseVersion}"`,
+      );
+    }
+  }
+
+  for (const repo of DOWNSTREAM_REPOS) {
+    const refPath = join(root, repo, "vortex.ref");
+    if (!existsSync(refPath)) {
+      errors.push(`${repo}/vortex.ref: file is missing`);
+      continue;
+    }
+    const actualRef = (await readFile(refPath, "utf8")).trim();
+    if (actualRef !== expectedVortexSha) {
+      errors.push(`${repo}/vortex.ref: "${actualRef}" !== pinned ${MAIN_REPO} SHA "${expectedVortexSha}"`);
+    }
+  }
+
+  for (const repo of CORE_PLUGIN_REPOS) {
+    const pkgPath = join(root, repo, "package.json");
+    if (!existsSync(pkgPath)) {
+      errors.push(`${repo}/package.json: file is missing`);
+    } else {
+      const pkg = JSON.parse(await readFile(pkgPath, "utf8"));
+      if (pkg.version !== releaseVersion) {
+        errors.push(`${repo}/package.json: version "${pkg.version}" !== release version "${releaseVersion}"`);
+      }
+    }
+
+    const manifestPath = join(root, repo, "plugin.json");
+    if (!existsSync(manifestPath)) {
+      errors.push(`${repo}/plugin.json: file is missing`);
+    } else {
+      const manifest = JSON.parse(await readFile(manifestPath, "utf8"));
+      if (manifest.version !== releaseVersion) {
+        errors.push(`${repo}/plugin.json: version "${manifest.version}" !== release version "${releaseVersion}"`);
+      }
+    }
+
+    const contractPath = join(root, repo, "src/contract.ts");
+    if (!existsSync(contractPath)) {
+      errors.push(`${repo}/src/contract.ts: file is missing`);
+    } else {
+      const contractVersion = extractContractVersion(await readFile(contractPath, "utf8"));
+      if (contractVersion !== releaseVersion) {
+        errors.push(
+          `${repo}/src/contract.ts: version "${contractVersion ?? "<missing>"}" !== release version "${releaseVersion}"`,
+        );
+      }
+    }
+  }
+
+  if (errors.length > 0) {
+    throw new Error(`Pinned repository alignment check failed:\n  - ${errors.join("\n  - ")}`);
+  }
+
+  return {
+    releaseVersion,
+    vortexSha: expectedVortexSha,
+    checkedDownstreamRefs: DOWNSTREAM_REPOS.length,
+    checkedCorePlugins: CORE_PLUGIN_REPOS.length,
+  };
+}
 
 export function checkPreflight({ pins, desktopVersion, env = process.env }) {
   const plaintext = releaseSecrets.filter((name) => (env[name] ?? "") !== "");
@@ -35,6 +135,18 @@ export function checkPreflight({ pins, desktopVersion, env = process.env }) {
 
   const version = tagPush ? /^v(.+)$/.exec(env.GITHUB_REF_NAME ?? "")?.[1] : env.RELEASE_VERSION || desktopVersion;
   if (!isStrictSemver(version)) throw new Error("Release version must be strict SemVer (tag pushes require a v prefix).");
+  const dryRun = manual && env.DRY_RUN === "true";
+  if (desktopVersion !== undefined) {
+    if (!isStrictSemver(desktopVersion)) {
+      throw new Error(`Desktop package version must be strict SemVer, got "${desktopVersion}".`);
+    }
+    if ((tagPush || !dryRun) && desktopVersion !== version) {
+      throw new Error(
+        `Desktop package.json version (${desktopVersion}) does not match release version (${version}).`,
+      );
+    }
+  }
+
   const appsMode = manual ? env.APPS || "all" : "all";
   if (appsMode !== "all" && appsMode !== "main-only") throw new Error("apps must be all or main-only.");
   const prerelease = version.split("+")[0].includes("-");
@@ -55,7 +167,6 @@ export function checkPreflight({ pins, desktopVersion, env = process.env }) {
   }
   if (!GITHUB_ORG_RE.test(env.HIKOO_GITHUB_ORG || "hikoohq")) throw new Error("Invalid HIKOO_GITHUB_ORG.");
   const isSameRepo = releaseRepo.toLowerCase() === env.GITHUB_REPOSITORY?.toLowerCase();
-  const dryRun = manual && env.DRY_RUN === "true";
   if (appsMode === "main-only" && !dryRun) throw new Error("apps=main-only is only allowed when dry_run=true.");
   const unsignedBuild = manual && (dryRun ? env.ALLOW_UNSIGNED_DRY_RUN === "true" : env.ALLOW_UNSIGNED_PUBLISH === "true");
   const unsignedDryRun = dryRun && unsignedBuild;
@@ -91,12 +202,31 @@ async function main() {
   const { values } = parseArgs({ options: {
     pins: { type: "string" },
     "vortex-dir": { type: "string" },
+    "repos-dir": { type: "string" },
+    "release-version": { type: "string" },
     "github-output": { type: "string" },
   } });
-  if (!values.pins || !values["vortex-dir"]) throw new Error("Pass --pins and --vortex-dir.");
+  if (!values.pins || (!values["vortex-dir"] && !values["repos-dir"])) {
+    throw new Error("Pass --pins and either --vortex-dir or --repos-dir.");
+  }
   const pins = JSON.parse(await readFile(values.pins, "utf8"));
+  if (values["repos-dir"] && !values["vortex-dir"]) {
+    const reposDir = resolve(values["repos-dir"]);
+    const desktop = JSON.parse(await readFile(join(reposDir, MAIN_REPO, "packages/ai-sky-shell/desktop/package.json"), "utf8"));
+    const releaseVersion = values["release-version"]?.trim() || desktop.version;
+    const alignment = await checkPinnedReposAlignment({ pins, reposDir, releaseVersion });
+    console.log(JSON.stringify(alignment, null, 2));
+    return;
+  }
   const desktop = JSON.parse(await readFile(join(values["vortex-dir"], "packages/ai-sky-shell/desktop/package.json"), "utf8"));
   const outputs = checkPreflight({ pins, desktopVersion: desktop.version });
+  if (values["repos-dir"]) {
+    await checkPinnedReposAlignment({
+      pins,
+      reposDir: values["repos-dir"],
+      releaseVersion: values["release-version"]?.trim() || outputs.release_version,
+    });
+  }
   if (values["github-output"]) {
     await appendFile(values["github-output"], Object.entries(outputs).map(([key, value]) => `${key}=${value}\n`).join(""));
   }
@@ -104,5 +234,8 @@ async function main() {
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  main().catch((error) => { console.error(error.message); process.exitCode = 1; });
+  main().catch((error) => {
+    console.error(error instanceof Error ? error.message : String(error));
+    process.exit(1);
+  });
 }

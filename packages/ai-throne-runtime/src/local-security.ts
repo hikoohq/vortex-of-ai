@@ -9,18 +9,18 @@ import { resolveHikooHome } from "@hikoo-core/ai-scroll-spec";
 /** File in the private directory that holds the token for Hikoo's own host roles (`shell`, `control`). */
 export const hostTokenFile = "daemon-host.json";
 
-export async function privateDirectory(path: string) {
-  await mkdir(path, { recursive: true, mode: 0o700 });
+export async function privateDirectory(path: string, create = true) {
+  if (create) await mkdir(path, { recursive: true, mode: 0o700 });
   const st = await lstat(path);
   if (!st.isDirectory()) throw forbidden("Expected a private directory.");
   return realpath(path);
 }
 
-export async function servicePaths(override?: string) {
+export async function servicePaths(override?: string, { create = true } = {}) {
   const root = resolveHikooHome(override ?? hikooEnv.home);
-  await mkdir(root, { recursive: true, mode: 0o700 });
+  if (create) await mkdir(root, { recursive: true, mode: 0o700 });
   const home = await realpath(root);
-  const runtime = await privateDirectory(join(home, "runtime"));
+  const runtime = await privateDirectory(join(home, "runtime"), create);
   const tag = createHash("sha256").update(home).digest("hex").slice(0, 20);
   const base =
     hikooEnv.privateHome ||
@@ -31,7 +31,11 @@ export async function servicePaths(override?: string) {
         : join(process.env.XDG_STATE_HOME || join(homedir(), ".local", "state"), "hikoo", "private"));
   if (!isAbsolute(base) || isPathWithin(home, base))
     throw forbidden("Private credentials require a location outside the open data root.");
-  const privateRoot = await privateDirectory(join(base, tag));
+  const configuredPrivateRoot = join(base, tag);
+  const privateRoot = await privateDirectory(configuredPrivateRoot, create).catch(error => {
+    if (!create && error.code === "ENOENT") return configuredPrivateRoot;
+    throw error;
+  });
   if (isPathWithin(home, privateRoot))
     throw forbidden("Private credentials resolve inside the open data root.");
   let endpoint = join(runtime, "throne.sock");
@@ -50,7 +54,7 @@ export async function servicePaths(override?: string) {
       const parent = process.env.TMPDIR || process.env.XDG_RUNTIME_DIR || tmpdir();
       if (!parent || !isAbsolute(parent))
         throw failedPrecondition("A local runtime directory is required for the socket.");
-      endpoint = join(await privateDirectory(join(await realpath(parent), "hikoo-" + tag)), "s");
+      endpoint = join(await privateDirectory(join(await realpath(parent), "hikoo-" + tag), create), "s");
       if (Buffer.byteLength(endpoint) > 96) throw failedPrecondition("Local socket path is too long.");
     }
   }

@@ -6,7 +6,15 @@ import { basename, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { releaseStatement } from "../../packages/ai-law-contracts/dist/plugin.js";
-import { artifactFormat, assertSingleSpkiPublicKeyPem, assertUniqueAssetNames, CORE_PLUGIN_REPOS, normalizeArtifactFilename } from "./release-catalog.mjs";
+import {
+  artifactFormat,
+  assertSingleSpkiPublicKeyPem,
+  assertUniqueAssetNames,
+  CORE_PLUGIN_REPOS,
+  findReleaseApp,
+  normalizeArtifactFilename,
+  resolveDesktopIconPath,
+} from "./release-catalog.mjs";
 
 const string = { type: "string" }, flag = { type: "boolean" };
 const { values } = parseArgs({ options: {
@@ -165,7 +173,12 @@ try {
   const defaultDesktopPkg = await readJson(join(root, "packages/ai-sky-shell/desktop/package.json"));
   const appVersion = values["app-version"]?.trim() || standaloneManifest?.version || defaultDesktopPkg.version || undefined;
   const appTitle = values["app-title"]?.trim() || (standaloneManifest ? (standaloneManifest.ui?.title ?? standaloneManifest.name) : undefined);
-  const icon = values.icon ? resolve(values.icon) : undefined;
+  const desktopDir = join(root, "packages/ai-sky-shell/desktop");
+  const catalogApp = standalonePlugin
+    ? findReleaseApp({ pluginId: standalonePlugin, bundleId, name: appName })
+    : findReleaseApp({ appCode: "desktop-main" });
+  const resolvedDefaultIcon = catalogApp ? resolveDesktopIconPath(desktopDir, catalogApp, platform) : undefined;
+  const icon = values.icon ? resolve(values.icon) : (resolvedDefaultIcon && existsSync(resolvedDefaultIcon) ? resolvedDefaultIcon : undefined);
   const desktopArtifacts = [];
   if (bundled) {
     const desktopOut = join(out, "desktop"), formats = ["dmg", "zip"].filter(name => values[name]).map(name => "--" + name);
@@ -201,6 +214,7 @@ try {
           ...(standalonePlugin ? ["--standalone-plugin", standalonePlugin] : []),
           ...(appVersion ? ["--version", appVersion] : []),
           ...(values["installer-formats"] ? ["--formats", values["installer-formats"]] : []),
+          ...(icon ? ["--icon", icon] : []),
           ...(values["win-sign"] ? ["--win-sign"] : []),
           ...(values["require-signed"] ? ["--require-signed"] : []),
         ];
