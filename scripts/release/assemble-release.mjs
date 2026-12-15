@@ -46,7 +46,7 @@ const runPnpm = (args, opts) => {
     if (!execPath || !existsSync(execPath)) {
       throw new Error("Windows assembly requires npm_execpath to point to an existing pnpm.cjs or pnpm.exe file.");
     }
-    if (/\.cjs$/i.test(execPath)) {
+    if (/\.(?:c|m)?js$/i.test(execPath)) {
       return execFileSync(process.execPath, [resolve(execPath), ...args], opts);
     }
     if (/\.exe$/i.test(execPath)) {
