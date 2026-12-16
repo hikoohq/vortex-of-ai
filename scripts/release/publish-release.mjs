@@ -73,7 +73,15 @@ export function signReleasePayload(payload, privateKeyPem, publicKeyPem) {
   return sigBuf.toString("base64");
 }
 
-export async function verifyReleaseDir(releaseDir, { requireSigned = false, requireChecksums = false } = {}) {
+export async function verifyReleaseDir(
+  releaseDir,
+  {
+    requireSigned = false,
+    requireMacosSigned = requireSigned,
+    requireWindowsSigned = requireSigned,
+    requireChecksums = false,
+  } = {},
+) {
   const dir = resolve(releaseDir);
   const manifestPath = join(dir, "release-manifest.json");
   const sumsPath = join(dir, "SHA256SUMS.txt");
@@ -127,13 +135,11 @@ export async function verifyReleaseDir(releaseDir, { requireSigned = false, requ
     if ((requireChecksums || sumsMap.has(artifact.path)) && sumsMap.get(artifact.path) !== actualSha) {
       throw new Error(`SHA256SUMS.txt mismatch for ${artifact.path}`);
     }
-    if (requireSigned) {
-      if (osName === "macos" && (artifact.signed !== true || artifact.notarized !== true)) {
-        throw new Error(`macOS artifact ${artifact.path} must be signed and notarized when --require-signed is enabled.`);
-      }
-      if (osName === "windows" && artifact.signed !== true) {
-        throw new Error(`Windows artifact ${artifact.path} must be Authenticode-signed when --require-signed is enabled.`);
-      }
+    if (osName === "macos" && requireMacosSigned && (artifact.signed !== true || artifact.notarized !== true)) {
+      throw new Error(`macOS artifact ${artifact.path} must be signed and notarized when --require-signed or --require-macos-signed is enabled.`);
+    }
+    if (osName === "windows" && requireWindowsSigned && artifact.signed !== true) {
+      throw new Error(`Windows artifact ${artifact.path} must be Authenticode-signed when --require-signed or --require-windows-signed is enabled.`);
     }
     verifiedArtifacts.push({
       ...artifact,
@@ -173,6 +179,7 @@ export function buildReleasePayloads(verifiedList, options) {
     signingPrivateKeyPem = "",
     signingPublicKeyPem = "",
     requireSigned = false,
+    requireMetadataSigned = requireSigned,
   } = options;
   const normalizedBase = downloadBaseUrl?.trim().replace(/\/+$/, "");
   const repo = githubRepo?.trim();
@@ -180,8 +187,8 @@ export function buildReleasePayloads(verifiedList, options) {
   const ghReleaseUrl = repo && releaseTag ? `https://github.com/${repo}/releases/tag/${encodeURIComponent(releaseTag)}` : "";
   const privPem = signingPrivateKeyPem?.trim() || "";
   const pubPem = signingPublicKeyPem?.trim() || "";
-  if (requireSigned && !privPem) {
-    throw new Error("--require-signed requires --signing-key (or HIKOO_RELEASE_PRIVATE_KEY_PEM) to sign release metadata.");
+  if (requireMetadataSigned && !privPem) {
+    throw new Error("--require-signed / --require-metadata-signed requires --signing-key (or HIKOO_RELEASE_PRIVATE_KEY_PEM) to sign release metadata.");
   }
 
   return verifiedList.map((entry) => {
@@ -469,6 +476,9 @@ async function main() {
       "upload-github": { type: "boolean", default: false },
       "skip-platform": { type: "boolean", default: false },
       "require-signed": { type: "boolean", default: false },
+      "require-macos-signed": { type: "boolean", default: false },
+      "require-windows-signed": { type: "boolean", default: false },
+      "require-metadata-signed": { type: "boolean", default: false },
       "dry-run": { type: "boolean", default: false },
     },
   });
@@ -498,9 +508,17 @@ async function main() {
     ? await readFile(resolve(signingPubFile), "utf8")
     : (process.env.HIKOO_RELEASE_PUBLIC_KEY_PEM?.trim() || "");
   const requireSigned = Boolean(values["require-signed"]);
+  const requireMacosSigned = requireSigned || Boolean(values["require-macos-signed"]);
+  const requireWindowsSigned = requireSigned || Boolean(values["require-windows-signed"]);
+  const requireMetadataSigned = requireSigned || Boolean(values["require-metadata-signed"]);
   const verified = [];
   for (const dir of releaseDirs) {
-    verified.push(await verifyReleaseDir(dir, { requireSigned, requireChecksums: requireAllApps }));
+    verified.push(await verifyReleaseDir(dir, {
+      requireSigned,
+      requireMacosSigned,
+      requireWindowsSigned,
+      requireChecksums: requireAllApps,
+    }));
   }
   if (requireAllApps) assertCompleteReleaseMatrix(verified, signingPublicKeyPem);
   assertUniqueAssetNames(verified.flatMap(({ artifacts }) => artifacts.map(({ filename }) => filename)));
@@ -517,6 +535,7 @@ async function main() {
     signingPrivateKeyPem,
     signingPublicKeyPem,
     requireSigned,
+    requireMetadataSigned,
   });
   const latestOut = values["releases-latest-out"] ?? (githubRepo ? "releases-latest.json" : undefined);
   let latestDoc = latestOut && buildReleasesLatestDoc(verified, { tag, channel, githubRepo, notes: notesMd, requireAllApps });

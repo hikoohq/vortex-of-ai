@@ -287,7 +287,8 @@ test("release sync binds assets to the catalog and requires the complete matrix 
 test("tag pushes force all apps, signing, platform registration, and desktop version parity", () => {
   const env = {
     ...signingEnv, ...push, APPS: "main-only", CHANNEL: "stable", DRY_RUN: "true",
-    ALLOW_UNSIGNED_DRY_RUN: "true", ALLOW_UNSIGNED_PUBLISH: "true", SKIP_PLATFORM_REGISTER: "true",
+    ALLOW_UNSIGNED_DRY_RUN: "true", ALLOW_UNSIGNED_PUBLISH: "true", ALLOW_UNSIGNED_WINDOWS: "true",
+    SKIP_PLATFORM_REGISTER: "true",
     RELEASE_VERSION: "9.9.9",
   };
   assert.throws(
@@ -303,6 +304,10 @@ test("tag pushes force all apps, signing, platform registration, and desktop ver
   assert.equal(out.unsigned_build, false);
   assert.equal(out.macos_signed, true);
   assert.equal(out.windows_signed, true);
+  assert.equal(out.require_macos_signed, true);
+  assert.equal(out.require_windows_signed, true);
+  assert.equal(out.require_metadata_signed, true);
+  assert.equal(out.use_release_app_token, false);
   assert.equal(out.skip_platform, false);
   assert.equal(out.hikoo_sha, push.GITHUB_SHA);
   assert.equal(out.vortex_sha, pins.repos["vortex-of-ai"]);
@@ -311,6 +316,7 @@ test("tag pushes force all apps, signing, platform registration, and desktop ver
   assert.equal(checkPreflight({ pins, env: { ...env, GITHUB_REF_NAME: "v0.4.2+build-1" } }).channel, "stable");
   assert.throws(() => checkPreflight({ pins, env: { ...env, GITHUB_REF_NAME: "v0.4.2-beta.01" } }), /strict SemVer/);
   assert.throws(() => checkPreflight({ pins, env: { ...env, HAS_MACOS_CERTIFICATE_P12: "" } }), /MACOS_CERTIFICATE_P12/);
+  assert.throws(() => checkPreflight({ pins, env: { ...env, HAS_WIN_CSC_LINK: "" } }), /WIN_CSC_LINK/);
   assert.throws(() => checkPreflight({ pins, env: { ...env, HAS_HIKOO_INTERNAL_SECRET: "false" } }), /HIKOO_INTERNAL_SECRET/);
 });
 
@@ -326,7 +332,12 @@ test("preflight outputs the full triggering Hikoo commit and rejects malformed S
 test("preflight rejects plaintext credentials and malformed presence markers without exposing values", () => {
   const env = { ...manual, DRY_RUN: "true", ALLOW_UNSIGNED_DRY_RUN: "true" };
   const value = "fixture credential";
-  for (const marker of [...Object.keys(signingEnv), "HAS_HIKOO_RELEASES_TOKEN"]) {
+  for (const marker of [
+    ...Object.keys(signingEnv),
+    "HAS_HIKOO_RELEASES_TOKEN",
+    "HAS_HIKOO_RELEASE_APP_ID",
+    "HAS_HIKOO_RELEASE_APP_PRIVATE_KEY",
+  ]) {
     const original = marker.slice(4);
     for (const name of [marker, original]) {
       assert.throws(() => checkPreflight({ pins, desktopVersion, env: { ...env, [name]: value } }),
@@ -374,6 +385,68 @@ test("allowing unsigned installers still requires official metadata signatures f
   assert.equal(out.unsigned_build, true);
   assert.equal(out.macos_signed, false);
   assert.equal(out.windows_signed, false);
+  assert.equal(out.require_macos_signed, false);
+  assert.equal(out.require_windows_signed, false);
+  assert.equal(out.require_metadata_signed, true);
+});
+
+test("allow_unsigned_windows strictly keeps macOS and metadata signing mandatory on publish and dry run", () => {
+  const macOnlySigningEnv = { ...signingEnv };
+  delete macOnlySigningEnv.HAS_WIN_CSC_LINK;
+  delete macOnlySigningEnv.HAS_WIN_CSC_KEY_PASSWORD;
+
+  for (const dryRun of ["false", "true"]) {
+    const env = { ...manual, ...macOnlySigningEnv, DRY_RUN: dryRun, ALLOW_UNSIGNED_WINDOWS: "true" };
+    const out = checkPreflight({ pins, desktopVersion, env });
+    assert.equal(out.unsigned_build, false);
+    assert.equal(out.macos_signed, true);
+    assert.equal(out.windows_signed, false);
+    assert.equal(out.require_macos_signed, true);
+    assert.equal(out.require_windows_signed, false);
+    assert.equal(out.require_metadata_signed, true);
+
+    // Dropping any single macOS signing/notarization secret must fail immediately.
+    for (const missingKey of [
+      "HAS_MACOS_CERTIFICATE_P12",
+      "HAS_MACOS_CERTIFICATE_PASSWORD",
+      "HAS_MACOS_SIGN_IDENTITY",
+      "HAS_APPLE_API_KEY_P8",
+      "HAS_APPLE_API_KEY_ID",
+      "HAS_APPLE_API_ISSUER",
+    ]) {
+      assert.throws(
+        () => checkPreflight({ pins, desktopVersion, env: { ...env, [missingKey]: "false" } }),
+        new RegExp(missingKey.slice(4)),
+      );
+    }
+  }
+});
+
+test("preflight validates release GitHub App secret pairing and enables app token only on same-repo publish", () => {
+  const base = { ...manual, ...signingEnv };
+  assert.throws(
+    () => checkPreflight({ pins, desktopVersion, env: { ...base, HAS_HIKOO_RELEASE_APP_ID: "true" } }),
+    /Half-configured release GitHub App secrets/,
+  );
+  assert.throws(
+    () => checkPreflight({ pins, desktopVersion, env: { ...base, HAS_HIKOO_RELEASE_APP_PRIVATE_KEY: "true" } }),
+    /Half-configured release GitHub App secrets/,
+  );
+  const withApp = {
+    ...base,
+    HAS_HIKOO_RELEASE_APP_ID: "true",
+    HAS_HIKOO_RELEASE_APP_PRIVATE_KEY: "true",
+  };
+  assert.equal(checkPreflight({ pins, desktopVersion, env: withApp }).use_release_app_token, true);
+  assert.equal(checkPreflight({ pins, desktopVersion, env: { ...withApp, DRY_RUN: "true" } }).use_release_app_token, false);
+  assert.equal(
+    checkPreflight({
+      pins,
+      desktopVersion,
+      env: { ...withApp, HIKOO_RELEASE_REPO: "example/releases", HAS_HIKOO_RELEASES_TOKEN: "true" },
+    }).use_release_app_token,
+    false,
+  );
 });
 test("manual preflight uses a strict SemVer version override", () => {
   const env = { ...manual, DRY_RUN: "true", ALLOW_UNSIGNED_DRY_RUN: "true" };

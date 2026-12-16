@@ -15,6 +15,7 @@ import {
 } from "./release-catalog.mjs";
 
 const releaseToken = "HIKOO_RELEASES_TOKEN";
+const releaseAppSecrets = ["HIKOO_RELEASE_APP_ID", "HIKOO_RELEASE_APP_PRIVATE_KEY"];
 const ed25519Secrets = ["HIKOO_RELEASE_PRIVATE_KEY_PEM", "HIKOO_RELEASE_PUBLIC_KEY_PEM"];
 const macosSecrets = [
   "MACOS_CERTIFICATE_P12", "MACOS_CERTIFICATE_PASSWORD", "MACOS_SIGN_IDENTITY",
@@ -22,7 +23,7 @@ const macosSecrets = [
 ];
 const windowsSecrets = ["WIN_CSC_LINK", "WIN_CSC_KEY_PASSWORD"];
 const platformSecrets = ["HIKOO_PLATFORM_ORIGIN", "HIKOO_INTERNAL_SECRET"];
-const releaseSecrets = [releaseToken, ...ed25519Secrets, ...macosSecrets, ...windowsSecrets, ...platformSecrets];
+const releaseSecrets = [releaseToken, ...releaseAppSecrets, ...ed25519Secrets, ...macosSecrets, ...windowsSecrets, ...platformSecrets];
 
 const DOWNSTREAM_REPOS = Object.freeze([...CORE_PLUGIN_REPOS, "market-of-ai"]);
 
@@ -170,11 +171,23 @@ export function checkPreflight({ pins, desktopVersion, env = process.env }) {
   if (appsMode === "main-only" && !dryRun) throw new Error("apps=main-only is only allowed when dry_run=true.");
   const unsignedBuild = manual && (dryRun ? env.ALLOW_UNSIGNED_DRY_RUN === "true" : env.ALLOW_UNSIGNED_PUBLISH === "true");
   const unsignedDryRun = dryRun && unsignedBuild;
+  const allowUnsignedWindows = manual && env.ALLOW_UNSIGNED_WINDOWS === "true";
+  const requireMacosSigned = !unsignedBuild;
+  const requireWindowsSigned = !unsignedBuild && !allowUnsignedWindows;
+  const requireMetadataSigned = !unsignedDryRun;
   const skipPlatform = manual && env.SKIP_PLATFORM_REGISTER === "true";
+  const hasReleaseAppId = present.has("HIKOO_RELEASE_APP_ID");
+  const hasReleaseAppKey = present.has("HIKOO_RELEASE_APP_PRIVATE_KEY");
+  if (hasReleaseAppId !== hasReleaseAppKey) {
+    throw new Error(
+      "Half-configured release GitHub App secrets: HIKOO_RELEASE_APP_ID and HIKOO_RELEASE_APP_PRIVATE_KEY must be set together.",
+    );
+  }
   const required = [
     ...(!dryRun && !isSameRepo ? [releaseToken] : []),
-    ...(!unsignedDryRun ? ed25519Secrets : []),
-    ...(!unsignedBuild ? [...macosSecrets, ...windowsSecrets] : []),
+    ...(requireMetadataSigned ? ed25519Secrets : []),
+    ...(requireMacosSigned ? macosSecrets : []),
+    ...(requireWindowsSigned ? windowsSecrets : []),
     ...(!dryRun && !skipPlatform ? platformSecrets : []),
   ];
   const missing = required.filter((name) => !present.has(name));
@@ -190,8 +203,12 @@ export function checkPreflight({ pins, desktopVersion, env = process.env }) {
     min_supported_version: minSupportedVersion,
     dry_run: dryRun,
     unsigned_build: unsignedBuild,
-    macos_signed: !unsignedDryRun && macosSecrets.every((name) => present.has(name)),
-    windows_signed: !unsignedDryRun && windowsSecrets.every((name) => present.has(name)),
+    macos_signed: requireMetadataSigned && macosSecrets.every((name) => present.has(name)),
+    windows_signed: requireMetadataSigned && windowsSecrets.every((name) => present.has(name)),
+    require_macos_signed: requireMacosSigned,
+    require_windows_signed: requireWindowsSigned,
+    require_metadata_signed: requireMetadataSigned,
+    use_release_app_token: !dryRun && isSameRepo && hasReleaseAppId && hasReleaseAppKey,
     skip_platform: skipPlatform,
     release_repo: releaseRepo,
     is_same_repo: isSameRepo,

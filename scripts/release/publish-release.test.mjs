@@ -124,12 +124,40 @@ test("verifyReleaseDir validates checksums, enforces signing/notarization, and r
     }),
   );
   await assert.rejects(() => verifyReleaseDir(unsignedDir, { requireSigned: true }), /signed and notarized/);
+  await assert.rejects(
+    () => verifyReleaseDir(unsignedDir, { requireMacosSigned: true, requireWindowsSigned: false }),
+    /signed and notarized/,
+  );
+
+  // Per-platform flags allow unsigned Windows while still enforcing signed & notarized macOS
+  const winUnsignedDir = join(root, "win-unsigned");
+  await mkdir(join(winUnsignedDir, "desktop"), { recursive: true });
+  const exeBytes = Buffer.from("unsigned-win-setup-exe");
+  const exeSha = sha256(exeBytes);
+  await writeFile(join(winUnsignedDir, "desktop", "Hikoo-win32-x64-setup.exe"), exeBytes);
+  await writeFile(
+    join(winUnsignedDir, "release-manifest.json"),
+    JSON.stringify({
+      desktop: {
+        platform: "win32",
+        arch: "x64",
+        appVersion: "0.3.11",
+        artifacts: [{ format: "exe", path: "desktop/Hikoo-win32-x64-setup.exe", sha256: exeSha, bytes: exeBytes.length, signed: false }],
+      },
+    }),
+  );
+  const winVerified = await verifyReleaseDir(winUnsignedDir, { requireMacosSigned: true, requireWindowsSigned: false });
+  assert.equal(winVerified.os, "windows");
+  await assert.rejects(
+    () => verifyReleaseDir(winUnsignedDir, { requireMacosSigned: false, requireWindowsSigned: true }),
+    /Authenticode-signed/,
+  );
 
   const { publicKey, privateKey } = generateKeyPairSync("ed25519");
   const privPem = privateKey.export({ type: "pkcs8", format: "pem" }).toString();
   const pubPem = publicKey.export({ type: "spki", format: "pem" }).toString();
 
-  // requireSigned refuses to build unsigned payloads without an Ed25519 signing key.
+  // requireSigned / requireMetadataSigned refuses to build unsigned payloads without an Ed25519 signing key.
   assert.throws(
     () =>
       buildReleasePayloads([verified], {
@@ -137,6 +165,16 @@ test("verifyReleaseDir validates checksums, enforces signing/notarization, and r
         tag: "v0.3.11",
         githubRepo: "hikoohq/vortex-of-ai",
         requireSigned: true,
+      }),
+    /requires --signing-key/,
+  );
+  assert.throws(
+    () =>
+      buildReleasePayloads([verified], {
+        channel: "stable",
+        tag: "v0.3.11",
+        githubRepo: "hikoohq/vortex-of-ai",
+        requireMetadataSigned: true,
       }),
     /requires --signing-key/,
   );
