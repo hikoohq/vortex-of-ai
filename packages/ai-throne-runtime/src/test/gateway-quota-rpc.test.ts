@@ -18,11 +18,12 @@ test("official plugin windows read and refresh gateway quota through Core only",
   await writePluginFixture(directory(gateway), { id: gateway, privileges: ["gateway"],
     capabilities: [{ name: "gateway", version: 1, methods: [method] }] }, `async ctx => {
     const { createRpcMethods } = await import(${JSON.stringify(import.meta.resolve("@hikoo-core/ai-tide-core/plugin"))});
-    return { methods: createRpcMethods(ctx, { "${method}": { access: "trusted", handler: ({ ids, refresh }, caller) => {
+    return { methods: createRpcMethods(ctx, { "${method}": { access: "trusted", handler: ({ ids, refresh, auto }, caller) => {
       if (caller.callerKind !== "plugin" || caller.callerId !== "vortex.core") throw Error("Expected Core");
+      if (auto && (refresh !== true || ids?.length !== 1 || ids[0] !== "provider")) throw Error("Expected targeted auto refresh");
       return { snapshots: !ids || ids.includes("provider") ? [{
         gatewayId: "provider", checkedAt: "${checkedAt}", source: "adapter-query",
-        state: refresh ? "rate_limited" : "ok", remaining: refresh ? 1 : 5, unit: "credits",
+        state: refresh ? "rate_limited" : "ok", remaining: auto ? 2 : refresh ? 1 : 5, unit: "credits",
         ...(refresh && { resetsAt: "${resetsAt}" }),
       }] : [] };
     } } }) };
@@ -41,6 +42,9 @@ test("official plugin windows read and refresh gateway quota through Core only",
   assert.deepEqual(await call("quota.get", ref, written), { snapshot });
   assert.deepEqual(await call("quota.refresh", ref, written), {
     snapshot: { ...snapshot, state: "low", remaining: 1, resetsAt, rateLimited: true },
+  });
+  assert.deepEqual(await call("quota.refresh", { ...ref, auto: true }, written), {
+    snapshot: { ...snapshot, state: "low", remaining: 2, resetsAt, rateLimited: true },
   });
   assert.deepEqual(await call("quota.list", {}), { items: [] });
   await assert.rejects(shell.call(gateway, method, { refresh: true }, ui(path)), { code: "FORBIDDEN" });

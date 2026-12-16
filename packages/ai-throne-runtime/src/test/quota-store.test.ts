@@ -1,10 +1,11 @@
 import * as assert from "node:assert/strict";
 import { lstat, mkdir, readFile, realpath, writeFile } from "node:fs/promises";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { PassThrough } from "node:stream";
 import { test } from "node:test";
-import { CORE_QUOTA_CHANGED_EVENT, callerKey, resolveHarnessAccountPool, type HarnessConfigureGatewayOptions, type HarnessConfigureGatewayResult,
-  type HarnessQuotaUpdate, type QuotaChangedEvent, type QuotaGetResult, type QuotaListResult } from "@hikoo-core/ai-law-contracts";
+import { CORE_QUOTA_CHANGED_EVENT, callerKey, resolveHarnessAccountPool, type HarnessAccountPoolRefreshResult,
+  type HarnessConfigureGatewayOptions, type HarnessConfigureGatewayResult, type HarnessQuotaUpdate, type HarnessReadQuotaOptions,
+  type QuotaChangedEvent, type QuotaGetResult, type QuotaListResult } from "@hikoo-core/ai-law-contracts";
 import { readSessionIndex, writeResource } from "@hikoo-core/ai-scroll-spec";
 import { JsonRpcPeer, LineTransport } from "@hikoo-core/ai-tide-core";
 import { adapterMethods } from "@hikoo-core/ai-tide-core/adapter";
@@ -243,6 +244,236 @@ test("quota RPC reads active native sessions and stays cold without a profile", 
   assert.deepEqual(await f.core<QuotaListResult>("quota.list", { scope: "harness" }, owner), { items: [snapshot] });
   assert.deepEqual(await f.core("quota.get", ref), { snapshot });
   await assert.rejects(f.core("quota.refresh", ref, { callerKind: "plugin", callerId: "example.third-party" }), { code: "FORBIDDEN" });
+});
+
+test("automatic quota refresh respects both TTLs and an exhausted window's reset", async t => {
+  const { core, adapter } = await setupSessions(t);
+  t.mock.timers.enable({ apis: ["Date"], now: Date.UTC(2026, 0, 1) });
+  let values: Partial<HarnessQuotaUpdate> = { remaining: 75 };
+  const read = t.mock.fn(async (_options: HarnessReadQuotaOptions): Promise<HarnessQuotaUpdate> => ({
+    checkedAt: new Date().toISOString(), source: "adapter-query", state: "ok", ...values,
+  }));
+  Object.assign(adapter, { readQuotaOffline: read });
+  const refresh = (auto = true) => core<QuotaGetResult>("quota.refresh", { scope: "harness", scopeId: "local", auto });
+  for (const [mode, ttl] of [["offline", 60_000], ["manual-online", 5 * 60_000]] as const) {
+    adapter.capabilities.quotaMode = mode;
+    const initial = await refresh(false);
+    const reads = read.mock.callCount();
+    t.mock.timers.tick(ttl - 1);
+    assert.deepEqual(await refresh(), initial);
+    assert.equal(read.mock.callCount(), reads);
+    t.mock.timers.tick(1);
+    assert.notEqual((await refresh()).snapshot?.checkedAt, initial.snapshot?.checkedAt);
+    assert.equal(read.mock.calls[reads].arguments[0].manual, true);
+  }
+  for (const expiredQuota of ["window", "balance"]) {
+    t.mock.timers.tick(1);
+    const resetsAt = new Date(Date.now() + 30_000).toISOString();
+    values = expiredQuota === "window" ? { windows: [{ key: "5h", usedPercent: 100, resetsAt }] } : { remaining: 0, resetsAt };
+    assert.equal((await refresh(false)).snapshot?.state, "exhausted");
+    values = { remaining: 60 };
+    t.mock.timers.tick(29_999);
+    assert.equal((await refresh()).snapshot?.state, "exhausted");
+    t.mock.timers.tick(1);
+    assert.equal((await refresh()).snapshot?.remaining, 60);
+  }
+});
+
+test("automatic quota backs off failures without replacing valid cache and manual success resets the backoff", async t => {
+  const { core, adapter } = await setupSessions(t);
+  t.mock.timers.enable({ apis: ["Date"], now: Date.UTC(2026, 0, 1) });
+  let values: Partial<HarnessQuotaUpdate> = { remaining: 75 };
+  let throws = false;
+  const read = t.mock.fn(async (): Promise<HarnessQuotaUpdate> => {
+    if (throws) throw new Error("Quota adapter unavailable");
+    return { checkedAt: new Date().toISOString(), source: "adapter-query", state: "ok", ...values };
+  });
+  Object.assign(adapter, { readQuotaOffline: read });
+  const refresh = (auto = true) => core<QuotaGetResult>("quota.refresh", { scope: "harness", scopeId: "local", ...(auto && { auto }) });
+  const assertSkipped = async (cached: QuotaGetResult) => {
+    const count = read.mock.callCount();
+    assert.deepEqual(await refresh(), cached);
+    assert.equal(read.mock.callCount(), count);
+  };
+  for (const [errorKind, base] of [["transient", 60_000], ["parse", 10 * 60_000]] as const) {
+    values = { remaining: 75 };
+    const cached = await refresh(false);
+    t.mock.timers.tick(60_000);
+    values = { state: "unknown", errorKind };
+    const count = read.mock.callCount();
+    assert.deepEqual(await refresh(), cached);
+    t.mock.timers.tick(base - 1);
+    await assertSkipped(cached);
+    t.mock.timers.tick(1);
+    assert.deepEqual(await refresh(), cached);
+    assert.equal(read.mock.callCount(), count + 2);
+    t.mock.timers.tick(2 * base - 1);
+    await assertSkipped(cached);
+    t.mock.timers.tick(1);
+    assert.deepEqual(await refresh(), cached);
+    assert.equal(read.mock.callCount(), count + 3);
+  }
+
+  values = { remaining: 75 };
+  const cached = await refresh(false);
+  t.mock.timers.tick(60_000);
+  values = { source: "runtime-error", state: "exhausted", resetsAt: new Date(Date.now() + 180_000).toISOString() };
+  assert.deepEqual(await refresh(), cached);
+  t.mock.timers.tick(179_999);
+  await assertSkipped(cached);
+  t.mock.timers.tick(1);
+  throws = true;
+  const count = read.mock.callCount();
+  assert.deepEqual(await refresh(), cached);
+  assert.equal(read.mock.callCount(), count + 1);
+  await assertSkipped(cached);
+  throws = false;
+  values = { remaining: 60 };
+  assert.equal((await refresh(false)).snapshot?.remaining, 60);
+  t.mock.timers.tick(60_000);
+  values = { remaining: 55 };
+  assert.equal((await refresh()).snapshot?.remaining, 55);
+});
+
+test("manual callers share a retry after a failed automatic flight and an unchanged read keeps the backoff", { timeout: 5000 }, async t => {
+  const { core, adapter } = await setupSessions(t);
+  t.mock.timers.enable({ apis: ["Date"], now: Date.UTC(2026, 0, 1) });
+  const ref = { scope: "harness", scopeId: "local" };
+  const refresh = (auto = false) => core<QuotaGetResult>("quota.refresh", { ...ref, ...(auto && { auto }) });
+  const observation: HarnessQuotaUpdate = { checkedAt: new Date().toISOString(), source: "adapter-query", state: "ok", remaining: 75 };
+  let reply = async (): Promise<HarnessQuotaUpdate> => observation;
+  const read = t.mock.fn(() => reply());
+  Object.assign(adapter, { readQuotaOffline: read });
+  const cached = await refresh();
+
+  let reading!: () => void, release!: () => void, bothJoining!: () => void;
+  const readingAuto = new Promise<void>(resolve => { reading = resolve; });
+  const holdAuto = new Promise<void>(resolve => { release = resolve; });
+  const joined = new Promise<void>(resolve => { bothJoining = resolve; });
+  t.signal.addEventListener("abort", release, { once: true });
+  const storeRefresh = QuotaStore.prototype.refresh;
+  let manualCalls = 0;
+  t.mock.method(QuotaStore.prototype, "refresh", function (this: QuotaStore, ...args: Parameters<typeof storeRefresh>) {
+    const result = storeRefresh.apply(this, args);
+    if (!args[4] && ++manualCalls === 2) bothJoining();
+    return result;
+  });
+  reply = async () => {
+    reply = async () => observation;
+    reading();
+    await holdAuto;
+    return { source: "adapter-query", state: "unknown", errorKind: "parse", checkedAt: new Date().toISOString() };
+  };
+
+  t.mock.timers.tick(60_000);
+  const automatic = refresh(true);
+  await readingAuto;
+  const manual = Promise.all([refresh(), refresh()]);
+  try {
+    await joined;
+    assert.equal(read.mock.callCount(), 2);
+  } finally {
+    release();
+  }
+  assert.deepEqual(await automatic, cached);
+  assert.deepEqual(await manual, [{ snapshot: null }, { snapshot: null }]);
+  assert.equal(read.mock.callCount(), 3);
+  assert.deepEqual(await core("quota.get", ref), cached);
+  t.mock.timers.tick(60_000);
+  assert.deepEqual(await refresh(true), cached);
+  assert.equal(read.mock.callCount(), 3);
+
+  reply = async () => ({ ...observation, checkedAt: new Date().toISOString(), remaining: 60 });
+  assert.equal((await refresh()).snapshot?.remaining, 60);
+  t.mock.timers.tick(60_000);
+  assert.equal((await refresh(true)).snapshot?.checkedAt, new Date().toISOString());
+  assert.equal(read.mock.callCount(), 5);
+});
+
+test("automatic quota skips ineligible accounts, permanent outcomes, and adapters without an offline read", async t => {
+  const f = await setupSessions(t);
+  let outcome: Partial<HarnessQuotaUpdate> = {};
+  const read = t.mock.fn(async (): Promise<HarnessQuotaUpdate> => ({
+    checkedAt: new Date().toISOString(), source: "adapter-query", state: "ok", ...outcome,
+  }));
+  const withQuota = Object.assign(f.adapter, { readQuotaOffline: read as typeof read | undefined });
+  await f.confirm();
+  for (const id of ["disabled", "logged-out"]) await f.core("harnessAccounts.create", { id, label: id, targetId: f.adapter.targetId });
+  await f.core("harnessAccounts.auth.status", { accountId: "disabled", refresh: true });
+  await f.core("harnessAccounts.update", { accountId: "disabled", enabled: false });
+  const account = (scopeId: string) => f.core("quota.refresh", { scope: "account", scopeId, auto: true });
+  for (const id of ["disabled", "logged-out", "missing"]) assert.deepEqual(await account(id), { snapshot: null });
+  const ref = { scope: "harness", scopeId: "local" };
+  const refresh = () => f.core<QuotaGetResult>("quota.refresh", { ...ref, auto: true });
+  withQuota.readQuotaOffline = undefined;
+  assert.deepEqual(await refresh(), { snapshot: null });
+  assert.equal(read.mock.callCount(), 0);
+  withQuota.readQuotaOffline = read;
+  for (const terminal of [{ state: "unsupported" }, { state: "unknown", errorKind: "auth" },
+    { state: "unsupported", errorKind: "retired" }] as const) {
+    outcome = terminal;
+    const result = await f.core<QuotaGetResult>("quota.refresh", ref);
+    assert.equal(result.snapshot?.state, terminal.state);
+    assert.equal(result.snapshot?.errorKind, "errorKind" in terminal ? terminal.errorKind : undefined);
+    const count = read.mock.callCount();
+    assert.deepEqual(await refresh(), result);
+    assert.equal(read.mock.callCount(), count);
+  }
+});
+
+test("automatic quota coalesces duplicate scopes and queues at most three reads while manual refresh bypasses the queue", { timeout: 5000 }, async t => {
+  const f = await setupSessions(t), targetId = f.adapter.targetId;
+  await f.confirm();
+  const first = ["one", "two", "three"], ids = [...first, "manual", "queued"];
+  for (const id of ids) {
+    await f.core("harnessAccounts.create", { id, label: id, targetId });
+    await f.core("harnessAccounts.auth.status", { accountId: id, refresh: true });
+  }
+  let start!: () => void, release!: () => void;
+  const started = new Promise<void>(resolve => { start = resolve; });
+  const hold = new Promise<void>(resolve => { release = resolve; });
+  const reads: string[] = [];
+  Object.assign(f.adapter, { readQuotaOffline: async ({ environment }: HarnessReadQuotaOptions): Promise<HarnessQuotaUpdate> => {
+    const accountId = basename(environment!.configDir!);
+    reads.push(accountId);
+    if (first.includes(accountId)) {
+      if (reads.length === first.length) start();
+      await hold;
+    }
+    return { checkedAt: new Date().toISOString(), state: "ok", source: "adapter-query", remaining: 70 };
+  } });
+  const refresh = (scopeId: string, auto = true) => f.core<QuotaGetResult>("quota.refresh", { scope: "account", scopeId, auto });
+  const flights = first.map(id => refresh(id));
+  try {
+    await started;
+    flights.push(refresh("manual"), refresh("queued"));
+    assert.deepEqual(await refresh(first[0]), { snapshot: null });
+    assert.equal((await refresh("manual", false)).snapshot?.remaining, 70);
+    assert.deepEqual([...reads].sort(), [...first, "manual"].sort());
+  } finally { release(); }
+  assert.ok((await Promise.all(flights)).every(result => result.snapshot?.remaining === 70 || result.snapshot === null));
+  assert.deepEqual([...reads].sort(), [...ids].sort());
+  const pool = await f.core<HarnessAccountPoolRefreshResult>("harnessAccounts.pool.refresh", { targetId, auto: true });
+  assert.deepEqual(pool.results.map(row => row.snapshot?.remaining), ids.map(() => 70));
+  assert.deepEqual([...reads].sort(), [...ids].sort());
+});
+
+test("a native fingerprint change discards automatic quota backoff along with the old cache", async t => {
+  const { adapter, core } = await setupSessions(t);
+  let fingerprint = "a".repeat(16), failure = true;
+  const read = t.mock.fn(async (): Promise<HarnessQuotaUpdate> => ({
+    checkedAt: new Date().toISOString(), source: "adapter-query", accountFingerprint: fingerprint,
+    ...(failure ? { state: "unknown", errorKind: "parse" } : { state: "ok", remaining: 45 }),
+  }));
+  Object.assign(adapter, { readAccountFingerprint: async () => fingerprint, readQuotaOffline: read });
+  const refresh = () => core<QuotaGetResult>("quota.refresh", { scope: "harness", scopeId: "local", auto: true });
+  assert.deepEqual(await refresh(), { snapshot: null });
+  assert.deepEqual(await refresh(), { snapshot: null });
+  assert.equal(read.mock.callCount(), 1);
+  fingerprint = "b".repeat(16);
+  failure = false;
+  assert.equal((await refresh()).snapshot?.accountFingerprint, fingerprint);
+  assert.equal(read.mock.callCount(), 2);
 });
 
 test("native quota RPC discards stale events and active sessions after a fingerprint change", async t => {

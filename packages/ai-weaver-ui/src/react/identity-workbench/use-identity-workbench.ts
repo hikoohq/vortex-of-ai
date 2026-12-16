@@ -36,6 +36,14 @@ import {
   resolveFreshQuota,
 } from "../quota-display.js";
 import {
+  isFreshValidQuotaSnapshot,
+  isSnapshotAutoRefreshSkippable,
+  resolveAutoRefreshResetsAt,
+  resolveHarnessAutoRefreshTier,
+  useAutoQuotaRefresh,
+  type AutoQuotaRefreshTarget,
+} from "../quota-components/index.js";
+import {
   formatPoolRefreshNotice,
   summarizePoolRefreshResults,
 } from "./account-pool-view.js";
@@ -108,6 +116,47 @@ const RELEVANT_OPENDATA_KINDS = new Set([
   "user-tags",
 ]);
 
+export function selectBatchRefreshQuotaScopes(input: {
+  gateways: readonly Pick<IdentityGatewaySummary, "id" | "entryKind">[];
+  accounts: readonly Pick<HarnessAccountSummary, "id" | "targetId" | "enabled" | "lastAuthState" | "quota">[];
+  harnesses: readonly Pick<HarnessEntry, "id" | "targetId" | "available" | "quota">[];
+  gatewayQuotasById: ReadonlyMap<string, UnifiedQuotaSnapshot>;
+  harnessQuotasById: ReadonlyMap<string, UnifiedQuotaSnapshot>;
+  adaptersByTarget: ReadonlyMap<string, Parameters<typeof resolveHarnessAutoRefreshTier>[0]>;
+  adapterCapabilities: Record<string, Parameters<typeof resolveHarnessAutoRefreshTier>[0]>;
+}): { gatewayIds: string[]; accountIds: string[]; harnessIds: string[] } {
+  const gatewayIds = input.gateways
+    .filter(
+      (gw) =>
+        gw.entryKind !== "external" &&
+        gw.entryKind !== "group" &&
+        input.gatewayQuotasById.get(gw.id)?.state !== "unsupported",
+    )
+    .map((gw) => gw.id);
+  const accountIds = input.accounts
+    .filter(
+      (acc) =>
+        acc.enabled !== false &&
+        acc.lastAuthState !== "logged-out" &&
+        acc.quota?.state !== "unsupported" &&
+        resolveHarnessAutoRefreshTier(
+          input.adaptersByTarget.get(acc.targetId) ?? input.adapterCapabilities[acc.targetId],
+        ) !== null,
+    )
+    .map((acc) => acc.id);
+  const harnessIds = input.harnesses
+    .filter(
+      (h) =>
+        h.available &&
+        (input.harnessQuotasById.get(h.id)?.state ?? h.quota?.state) !== "unsupported" &&
+        resolveHarnessAutoRefreshTier(
+          input.adaptersByTarget.get(h.targetId) ?? input.adapterCapabilities[h.targetId],
+        ) !== null,
+    )
+    .map((h) => h.id);
+  return { gatewayIds, accountIds, harnessIds };
+}
+
 export function useIdentityWorkbenchController(options: {
   active?: boolean;
   initialRef?: CoreIdentityRef | null;
@@ -165,6 +214,13 @@ export function useIdentityWorkbenchController(options: {
 
   const activeRef = useRef(active);
   activeRef.current = active;
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
   const loadedOnceRef = useRef(false);
   const staleWhileHiddenRef = useRef(false);
   const loadSeqRef = useRef(0);
@@ -935,31 +991,172 @@ export function useIdentityWorkbenchController(options: {
     [bridge, loadAll, nativeBusy, onChanged],
   );
 
+  const applySilentQuotaSnapshot = useCallback(
+    (scope: QuotaScopeKind, scopeId: string, snap: UnifiedQuotaSnapshot | null) => {
+      if (!mountedRef.current || !snap) return;
+      if (!recordQuotaOverlay(quotaOverlayRef.current, scope, scopeId, snap)) return;
+      if (scope === "gateway") {
+        setGatewayQuotas((prev) => {
+          const cur = prev.find((item) => item.scopeId === scopeId);
+          if (cur && cur.checkedAt === snap.checkedAt && cur.state === snap.state) return prev;
+          return cur
+            ? prev.map((item) => (item.scopeId === scopeId ? snap : item))
+            : [...prev, snap];
+        });
+      } else if (scope === "account") {
+        setAccounts((prev) => {
+          const cur = prev.find((item) => item.id === scopeId);
+          if (!cur || (cur.quota?.checkedAt === snap.checkedAt && cur.quota?.state === snap.state)) return prev;
+          return prev.map((item) => (item.id === scopeId ? { ...item, quota: snap } : item));
+        });
+      } else {
+        setHarnesses((prev) => {
+          const cur = prev.find((item) => item.id === scopeId);
+          if (!cur || (cur.quota?.checkedAt === snap.checkedAt && cur.quota?.state === snap.state)) return prev;
+          return prev.map((item) => (item.id === scopeId ? { ...item, quota: snap } : item));
+        });
+        setHarnessQuotas((prev) => {
+          const cur = prev.find((item) => item.scopeId === scopeId);
+          if (cur && cur.checkedAt === snap.checkedAt && cur.state === snap.state) return prev;
+          return cur
+            ? prev.map((item) => (item.scopeId === scopeId ? snap : item))
+            : [...prev, snap];
+        });
+      }
+    },
+    [],
+  );
+
+  const autoQuotaTargets = useMemo<AutoQuotaRefreshTarget[]>(() => {
+    if (!bridge) return [];
+    const list: AutoQuotaRefreshTarget[] = [];
+
+    for (const acc of accounts) {
+      if (acc.enabled === false || acc.lastAuthState === "logged-out") continue;
+      if (isSnapshotAutoRefreshSkippable(acc.quota)) continue;
+      const tier = resolveHarnessAutoRefreshTier(
+        adaptersByTarget.get(acc.targetId) ?? adapterCapabilities[acc.targetId],
+      );
+      if (!tier) continue;
+      list.push({
+        key: `account:${acc.id}`,
+        tier,
+        checkedAt: acc.quota?.checkedAt ?? null,
+        resetsAt: resolveAutoRefreshResetsAt(acc.quota),
+        refresh: async () => {
+          const res = await bridge.invoke<QuotaGetResult>("quota.refresh", {
+            scope: "account",
+            scopeId: acc.id,
+            auto: true,
+          });
+          applySilentQuotaSnapshot("account", acc.id, res?.snapshot ?? null);
+          return res?.snapshot?.checkedAt ?? null;
+        },
+      });
+    }
+
+    for (const h of harnesses) {
+      if (!h.available) continue;
+      const quota = harnessQuotasById.get(h.id) ?? h.quota ?? null;
+      if (isSnapshotAutoRefreshSkippable(quota)) continue;
+      const tier = resolveHarnessAutoRefreshTier(
+        adaptersByTarget.get(h.targetId) ?? adapterCapabilities[h.targetId],
+      );
+      if (!tier) continue;
+      list.push({
+        key: `harness:${h.id}`,
+        tier,
+        checkedAt: quota?.checkedAt ?? null,
+        resetsAt: resolveAutoRefreshResetsAt(quota),
+        refresh: async () => {
+          const res = await bridge.invoke<QuotaGetResult>("quota.refresh", {
+            scope: "harness",
+            scopeId: h.id,
+            auto: true,
+          });
+          applySilentQuotaSnapshot("harness", h.id, res?.snapshot ?? null);
+          return res?.snapshot?.checkedAt ?? null;
+        },
+      });
+    }
+
+    for (const gw of gateways) {
+      if (gw.entryKind === "external" || gw.entryKind === "group") continue;
+      const quota = gatewayQuotasById.get(gw.id) ?? null;
+      if (isSnapshotAutoRefreshSkippable(quota)) continue;
+      list.push({
+        key: `gateway:${gw.id}`,
+        tier: "online",
+        checkedAt: quota?.checkedAt ?? null,
+        resetsAt: resolveAutoRefreshResetsAt(quota),
+        refresh: async () => {
+          const res = await bridge.invoke<QuotaGetResult>("quota.refresh", {
+            scope: "gateway",
+            scopeId: gw.id,
+            auto: true,
+          });
+          applySilentQuotaSnapshot("gateway", gw.id, res?.snapshot ?? null);
+          return res?.snapshot?.checkedAt ?? null;
+        },
+      });
+    }
+
+    return list;
+  }, [
+    accounts,
+    adapterCapabilities,
+    adaptersByTarget,
+    applySilentQuotaSnapshot,
+    bridge,
+    gatewayQuotasById,
+    gateways,
+    harnessQuotasById,
+    harnesses,
+  ]);
+
+  const autoQuota = useAutoQuotaRefresh({
+    active,
+    targets: autoQuotaTargets,
+  });
+
   const refreshQuotaScope = useCallback(
     async (scope: QuotaScopeKind, scopeId: string): Promise<void> => {
       if (!bridge || !scopeId) return;
       const key = `quota:${scope}:${scopeId}`;
+      const prevCheckedAt =
+        scope === "gateway"
+          ? gatewayQuotasById.get(scopeId)?.checkedAt ?? null
+          : scope === "account"
+            ? accounts.find((item) => item.id === scopeId)?.quota?.checkedAt ?? null
+            : (harnessQuotasById.get(scopeId) ?? harnesses.find((item) => item.id === scopeId)?.quota)?.checkedAt ?? null;
       setBusyKey(key);
       try {
         const res = await bridge.invoke<QuotaGetResult>("quota.refresh", { scope, scopeId });
         const snap = res?.snapshot ?? null;
-        recordQuotaOverlay(quotaOverlayRef.current, scope, scopeId, snap);
-        if (scope === "gateway") {
-          setGatewayQuotas((prev) => {
-            if (!snap) return prev.filter((item) => item.scopeId !== scopeId);
-            return prev.some((item) => item.scopeId === scopeId)
-              ? prev.map((item) => (item.scopeId === scopeId ? snap : item))
-              : [...prev, snap];
-          });
-        } else if (scope === "account") {
-          setAccounts((prev) => prev.map((item) => (item.id === scopeId ? { ...item, quota: snap } : item)));
-        } else {
-          setHarnesses((prev) => prev.map((item) => (item.id === scopeId ? { ...item, quota: snap } : item)));
-          setHarnessQuotas((prev) => {
-            if (!snap) return prev.filter((item) => item.scopeId !== scopeId);
-            return prev.some((item) => item.scopeId === scopeId)
-              ? prev.map((item) => (item.scopeId === scopeId ? snap : item))
-              : [...prev, snap];
+        if (snap && recordQuotaOverlay(quotaOverlayRef.current, scope, scopeId, snap)) {
+          if (scope === "gateway") {
+            setGatewayQuotas((prev) =>
+              prev.some((item) => item.scopeId === scopeId)
+                ? prev.map((item) => (item.scopeId === scopeId ? snap : item))
+                : [...prev, snap],
+            );
+          } else if (scope === "account") {
+            setAccounts((prev) => prev.map((item) => (item.id === scopeId ? { ...item, quota: snap } : item)));
+          } else {
+            setHarnesses((prev) => prev.map((item) => (item.id === scopeId ? { ...item, quota: snap } : item)));
+            setHarnessQuotas((prev) =>
+              prev.some((item) => item.scopeId === scopeId)
+                ? prev.map((item) => (item.scopeId === scopeId ? snap : item))
+                : [...prev, snap],
+            );
+          }
+        }
+        if (isFreshValidQuotaSnapshot(snap, prevCheckedAt)) {
+          autoQuota.markRefreshed(`${scope}:${scopeId}`);
+        } else if (!snap || snap.stale || snap.errorKind) {
+          setNotice({
+            tone: "warn",
+            text: tr("shared.identity.quotaRefreshFallback", "未取得最新额度，已保留上次缓存。"),
           });
         }
       } catch (error) {
@@ -969,70 +1166,73 @@ export function useIdentityWorkbenchController(options: {
         setBusyKey((cur) => (cur === key ? null : cur));
       }
     },
-    [bridge],
+    [accounts, autoQuota, bridge, gatewayQuotasById, harnessQuotasById, harnesses],
   );
 
   const refreshAllSupportedQuotas = useCallback(async (): Promise<void> => {
     if (!bridge || refreshingAllQuotas) return;
     setRefreshingAllQuotas(true);
     try {
-      // P-1a compliant: strictly explicit user click; only refreshes supported gateways & logged-in/supported adapters.
-      const gatewayIds = gateways
-        .filter((gw) => gw.entryKind !== "external" && gatewayQuotasById.get(gw.id)?.state !== "unsupported")
-        .map((gw) => gw.id);
-      const accountIds = accounts
-        .filter(
-          (acc) =>
-            acc.lastAuthState !== "logged-out" &&
-            acc.quota?.state !== "unsupported" &&
-            adaptersByTarget.get(acc.targetId)?.supportsOfflineQuota === true,
-        )
-        .map((acc) => acc.id);
-      const harnessIds = harnesses
-        .filter(
-          (h) =>
-            h.available &&
-            (harnessQuotasById.get(h.id)?.state ?? h.quota?.state) !== "unsupported" &&
-            adaptersByTarget.get(h.targetId)?.supportsOfflineQuota === true,
-        )
-        .map((h) => h.id);
+      // Explicit user click; refreshes supported gateways & enabled logged-in adapters immediately.
+      const { gatewayIds, accountIds, harnessIds } = selectBatchRefreshQuotaScopes({
+        gateways,
+        accounts,
+        harnesses,
+        gatewayQuotasById,
+        harnessQuotasById,
+        adaptersByTarget,
+        adapterCapabilities,
+      });
 
       const tasks: Promise<unknown>[] = [];
       for (const gatewayId of gatewayIds) {
+        const prevCheckedAt = gatewayQuotasById.get(gatewayId)?.checkedAt ?? null;
         tasks.push(
           bridge.invoke<QuotaGetResult>("quota.refresh", { scope: "gateway", scopeId: gatewayId }).then((res) => {
             const snap = res?.snapshot ?? null;
-            recordQuotaOverlay(quotaOverlayRef.current, "gateway", gatewayId, snap);
-            setGatewayQuotas((prev) => {
-              if (!snap) return prev.filter((item) => item.scopeId !== gatewayId);
-              return prev.some((item) => item.scopeId === gatewayId)
-                ? prev.map((item) => (item.scopeId === gatewayId ? snap : item))
-                : [...prev, snap];
-            });
+            if (snap && recordQuotaOverlay(quotaOverlayRef.current, "gateway", gatewayId, snap)) {
+              setGatewayQuotas((prev) =>
+                prev.some((item) => item.scopeId === gatewayId)
+                  ? prev.map((item) => (item.scopeId === gatewayId ? snap : item))
+                  : [...prev, snap],
+              );
+            }
+            if (isFreshValidQuotaSnapshot(snap, prevCheckedAt)) {
+              autoQuota.markRefreshed(`gateway:${gatewayId}`);
+            }
           }),
         );
       }
       for (const accountId of accountIds) {
+        const prevCheckedAt = accounts.find((a) => a.id === accountId)?.quota?.checkedAt ?? null;
         tasks.push(
           bridge.invoke<QuotaGetResult>("quota.refresh", { scope: "account", scopeId: accountId }).then((res) => {
             const snap = res?.snapshot ?? null;
-            recordQuotaOverlay(quotaOverlayRef.current, "account", accountId, snap);
-            setAccounts((prev) => prev.map((item) => (item.id === accountId ? { ...item, quota: snap } : item)));
+            if (snap && recordQuotaOverlay(quotaOverlayRef.current, "account", accountId, snap)) {
+              setAccounts((prev) => prev.map((item) => (item.id === accountId ? { ...item, quota: snap } : item)));
+            }
+            if (isFreshValidQuotaSnapshot(snap, prevCheckedAt)) {
+              autoQuota.markRefreshed(`account:${accountId}`);
+            }
           }),
         );
       }
       for (const harnessId of harnessIds) {
+        const prevCheckedAt = (harnessQuotasById.get(harnessId) ?? harnesses.find((h) => h.id === harnessId)?.quota)?.checkedAt ?? null;
         tasks.push(
           bridge.invoke<QuotaGetResult>("quota.refresh", { scope: "harness", scopeId: harnessId }).then((res) => {
             const snap = res?.snapshot ?? null;
-            recordQuotaOverlay(quotaOverlayRef.current, "harness", harnessId, snap);
-            setHarnesses((prev) => prev.map((item) => (item.id === harnessId ? { ...item, quota: snap } : item)));
-            setHarnessQuotas((prev) => {
-              if (!snap) return prev.filter((item) => item.scopeId !== harnessId);
-              return prev.some((item) => item.scopeId === harnessId)
-                ? prev.map((item) => (item.scopeId === harnessId ? snap : item))
-                : [...prev, snap];
-            });
+            if (snap && recordQuotaOverlay(quotaOverlayRef.current, "harness", harnessId, snap)) {
+              setHarnesses((prev) => prev.map((item) => (item.id === harnessId ? { ...item, quota: snap } : item)));
+              setHarnessQuotas((prev) =>
+                prev.some((item) => item.scopeId === harnessId)
+                  ? prev.map((item) => (item.scopeId === harnessId ? snap : item))
+                  : [...prev, snap],
+              );
+            }
+            if (isFreshValidQuotaSnapshot(snap, prevCheckedAt)) {
+              autoQuota.markRefreshed(`harness:${harnessId}`);
+            }
           }),
         );
       }
@@ -1040,7 +1240,7 @@ export function useIdentityWorkbenchController(options: {
     } finally {
       setRefreshingAllQuotas(false);
     }
-  }, [accounts, adaptersByTarget, bridge, gatewayQuotasById, gateways, harnessQuotasById, harnesses, refreshingAllQuotas]);
+  }, [accounts, adapterCapabilities, adaptersByTarget, autoQuota, bridge, gatewayQuotasById, gateways, harnessQuotasById, harnesses, refreshingAllQuotas]);
 
   const refreshHarnessQuota = useCallback(
     async (entry: HarnessEntry) => {
@@ -1052,6 +1252,7 @@ export function useIdentityWorkbenchController(options: {
   const refreshAccountPool = useCallback(
     async (targetId: string): Promise<void> => {
       if (!bridge || !targetId) return;
+      const prevCheckedById = new Map(accounts.map((acc) => [acc.id, acc.quota?.checkedAt ?? null]));
       const key = `quota:pool:${targetId}`;
       setBusyKey(key);
       try {
@@ -1061,9 +1262,13 @@ export function useIdentityWorkbenchController(options: {
         if (res && Array.isArray(res.results)) {
           const updatedMap = new Map<string, UnifiedQuotaSnapshot | null>();
           for (const item of res.results) {
-            if (item.error) continue;
-            recordQuotaOverlay(quotaOverlayRef.current, "account", item.accountId, item.snapshot ?? null);
-            updatedMap.set(item.accountId, item.snapshot ?? null);
+            if (item.error || !item.snapshot) continue;
+            if (recordQuotaOverlay(quotaOverlayRef.current, "account", item.accountId, item.snapshot)) {
+              updatedMap.set(item.accountId, item.snapshot);
+            }
+            if (isFreshValidQuotaSnapshot(item.snapshot, prevCheckedById.get(item.accountId) ?? null)) {
+              autoQuota.markRefreshed(`account:${item.accountId}`);
+            }
           }
           if (updatedMap.size > 0) {
             setAccounts((prev) =>
@@ -1081,7 +1286,7 @@ export function useIdentityWorkbenchController(options: {
         setBusyKey((cur) => (cur === key ? null : cur));
       }
     },
-    [bridge, loadAll],
+    [autoQuota, bridge, loadAll],
   );
 
   const refreshAccountStatus = useCallback(

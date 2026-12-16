@@ -18,6 +18,7 @@ import {
   HarnessManagerPanel,
   Notice,
   PaperTabs,
+  QuotaAutoRefreshSettingRow,
   StandaloneSettingsPanel,
   StatusBadge,
   formatVortexError,
@@ -418,6 +419,8 @@ function GeneralSettingsTab({
             </fieldset>
           </div>
         )}
+
+        <QuotaAutoRefreshSettingRow />
 
         <DefaultWorkspacesDirSettingRow />
 
@@ -1167,7 +1170,12 @@ export function SettingsView({
       id: "appearance",
       label: tr("sky.settings.tabAppearance", "外观与手感"),
       content: (
-        <StandaloneSettingsPanel showWindowFrame showDefaultWorkspacesDir={false} showDefaultTerminal={false}>
+        <StandaloneSettingsPanel
+          showWindowFrame
+          showQuotaAutoRefresh={false}
+          showDefaultWorkspacesDir={false}
+          showDefaultTerminal={false}
+        >
           <QuickFeedbackSettingRow />
         </StandaloneSettingsPanel>
       ),

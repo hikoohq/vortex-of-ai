@@ -324,10 +324,45 @@ export function DefaultTerminalSettingRow() {
   );
 }
 
+export function QuotaAutoRefreshSettingRow() {
+  const { preferences, setPreferences } = useUiPreferences();
+  const zh = isZh(preferences.locale);
+  const t = (cn: string, en: string) => (zh ? cn : en);
+  const enabled = preferences.quotaAutoRefresh !== false;
+
+  return (
+    <div className="paper-settings-row" data-setting-row="quotaAutoRefresh">
+      <h2>{t("自动刷新剩余额度", "Auto-Refresh Remaining Quota")}</h2>
+      <fieldset>
+        <label>
+          <input
+            type="checkbox"
+            checked={enabled}
+            onChange={(event) => void setPreferences({ quotaAutoRefresh: event.target.checked })}
+          />
+          <span>
+            <strong>
+              {t("页面可见时自动分层刷新剩余额度", "Automatically refresh remaining quota while visible")}
+            </strong>
+          </span>
+          <small>
+            {t(
+              "打开含额度视图先秒出本地缓存，并按档位在后台静默更新：本地离线引擎（如 Codex、Claude Code）每 60 秒，在线查额引擎与万径通 API 供应商每 5 分钟；页面隐藏自动暂停，切回前台按需补刷。关闭后仅保留实时事件更新与手动刷新。",
+              "Shows cached quota immediately on open, then refreshes silently while visible: every 60s for local offline engines (e.g. Codex, Claude Code) and every 5m for online engines and Gate of AI API providers. Pauses while hidden and refreshes stale items when returning. When off, only live events and manual refresh update quota.",
+            )}
+          </small>
+        </label>
+      </fieldset>
+    </div>
+  );
+}
+
 export interface StandaloneSettingsPanelProps {
   className?: string;
   /** Host-only: renders the Classic Book / Borderless high-efficiency window frame toggle. */
   showWindowFrame?: boolean;
+  /** Render the global quota auto-refresh toggle row (default true for standalone windows). */
+  showQuotaAutoRefresh?: boolean;
   /** Render the global default workspaces directory row (default true for standalone windows). */
   showDefaultWorkspacesDir?: boolean;
   /** Render the global default launch terminal selector (default true for standalone windows). */
@@ -365,6 +400,7 @@ function isZh(locale?: string): boolean {
 export function StandaloneSettingsPanel({
   className = "",
   showWindowFrame = false,
+  showQuotaAutoRefresh = true,
   showDefaultWorkspacesDir = true,
   showDefaultTerminal = true,
   children,
@@ -685,6 +721,7 @@ export function StandaloneSettingsPanel({
             </fieldset>
           </div>
         ))}
+        {showQuotaAutoRefresh && <QuotaAutoRefreshSettingRow />}
         {showDefaultWorkspacesDir && <DefaultWorkspacesDirSettingRow />}
         {showDefaultTerminal && <DefaultTerminalSettingRow />}
         {children && <div className="sp-standalone-settings-extra">{children}</div>}

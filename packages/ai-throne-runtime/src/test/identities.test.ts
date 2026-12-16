@@ -8,13 +8,14 @@ import { writeJsonAtomic } from "@hikoo-core/ai-tide-core";
 import { sandbox, writePluginFixture } from "./daemon-fixture.js";
 import { setupSessions } from "./session-fixture.js";
 
-test("identity catalogs report explicit TUI and desktop launch capabilities", async t => {
+test("identity catalogs report explicit launch capabilities and the adapter quota tier", async t => {
   const { adapter, core } = await setupSessions(t);
-  Object.assign(adapter.capabilities, { openTui: true, tuiResume: false, openDesktop: true, openDesktopDirectory: false });
+  Object.assign(adapter, { readQuotaOffline: async () => null });
+  Object.assign(adapter.capabilities, { openTui: true, tuiResume: false, openDesktop: true, openDesktopDirectory: false, quotaMode: "manual-online" });
   const catalog = await core<IdentitiesCatalogResult>("identities.catalog", {});
-  const { openTui, tuiResume, openDesktop, openDesktopDirectory } = catalog.adapterCapabilities![adapter.targetId];
-  assert.deepEqual({ openTui, tuiResume, openDesktop, openDesktopDirectory },
-    { openTui: true, tuiResume: false, openDesktop: true, openDesktopDirectory: false });
+  const { openTui, tuiResume, openDesktop, openDesktopDirectory, quotaMode, supportsOfflineQuota } = catalog.adapterCapabilities![adapter.targetId];
+  assert.deepEqual({ openTui, tuiResume, openDesktop, openDesktopDirectory, quotaMode, supportsOfflineQuota },
+    { openTui: true, tuiResume: false, openDesktop: true, openDesktopDirectory: false, quotaMode: "manual-online", supportsOfflineQuota: true });
 });
 
 test("harness defaults persist, leave trust and quota intact, and never materialize in native children", async t => {
@@ -162,7 +163,7 @@ test("core identity RPCs share the catalog and preserve data through concurrent 
   assert.deepEqual(catalog.gateways.find(g => g.id === "chat")?.protocols, ["anthropic-messages"]);
   assert.deepEqual(catalog.adapterCapabilities?.fixture, {
     supportedModelProtocols: ["openai-chat"], modelOverride: true, dispatchOnly: true, reasoningEfforts: ["low", "high"],
-    permissionModes: ["read-only", "full-access"],
+    permissionModes: ["read-only", "full-access"], supportsOfflineQuota: false,
   });
   for (const field of ["includeDefault", "includeDocument", "includeResolvedTools", "includeSystemPrompt"])
     await assert.rejects(list({ [field]: "true" }), { code: "INVALID_ARGUMENT" });

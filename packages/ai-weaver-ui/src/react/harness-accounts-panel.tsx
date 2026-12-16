@@ -1,4 +1,4 @@
-import { useMemo, useState, type FormEvent } from "react";
+import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import type {
   HarnessAccountAuthStatusResult,
   HarnessAccountPoolRefreshResult,
@@ -28,8 +28,14 @@ import {
   type PoolRefreshSummary,
 } from "./identity-workbench/account-pool-view.js";
 import {
+  isFreshValidQuotaSnapshot,
+  isSnapshotAutoRefreshSkippable,
   QuotaMetricGrid,
   QuotaPoolMatrix,
+  resolveAutoRefreshResetsAt,
+  useAutoQuotaRefresh,
+  type AutoQuotaRefreshTarget,
+  type QuotaAutoRefreshTier,
   type QuotaPoolMatrixRow,
 } from "./quota-components/index.js";
 import { middleTruncateText } from "./quota-display.js";
@@ -89,6 +95,10 @@ export interface HarnessAccountsPanelProps {
   targetName: string;
   accounts: readonly HarnessAccountSummary[];
   loading: boolean;
+  /** Whether the panel is currently visible (defaults to true). */
+  active?: boolean;
+  /** Tier for standalone automatic quota refresh; omit/null when parent manages auto refresh. */
+  quotaTier?: QuotaAutoRefreshTier | null;
   onReload: () => Promise<void>;
   onQuotaUpdated?: (accountId: string, snapshot: UnifiedQuotaSnapshot | null) => void;
   onChanged?: () => void;
@@ -116,12 +126,24 @@ export function HarnessAccountsPanel({
   targetName,
   accounts,
   loading,
+  active = true,
+  quotaTier = null,
   onReload,
   onQuotaUpdated,
   onChanged,
 }: HarnessAccountsPanelProps) {
   const locale = useUiLocale();
   const bridge = useUiBridge();
+  const mountedRef = useRef(true);
+  const onQuotaUpdatedRef = useRef(onQuotaUpdated);
+  onQuotaUpdatedRef.current = onQuotaUpdated;
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   const [notice, setNotice] = useState<AccountPanelNotice | null>(null);
   const [busyKey, setBusyKey] = useState<string | null>(null);
@@ -166,8 +188,42 @@ export function HarnessAccountsPanel({
     }));
   };
 
+  const autoQuotaTargets = useMemo<AutoQuotaRefreshTarget[]>(() => {
+    if (!bridge || !quotaTier) return [];
+    const list: AutoQuotaRefreshTarget[] = [];
+    for (const acc of orderedAccounts) {
+      if (acc.enabled === false || acc.lastAuthState === "logged-out") continue;
+      if (isSnapshotAutoRefreshSkippable(acc.quota)) continue;
+      list.push({
+        key: `account:${acc.id}`,
+        tier: quotaTier,
+        checkedAt: acc.quota?.checkedAt ?? null,
+        resetsAt: resolveAutoRefreshResetsAt(acc.quota),
+        refresh: async () => {
+          const res = await bridge.invoke<QuotaGetResult>("quota.refresh", {
+            scope: "account",
+            scopeId: acc.id,
+            auto: true,
+          });
+          const snap = res?.snapshot ?? null;
+          if (mountedRef.current && snap && (snap.checkedAt !== acc.quota?.checkedAt || snap.state !== acc.quota?.state)) {
+            onQuotaUpdatedRef.current?.(acc.id, snap);
+          }
+          return snap?.checkedAt ?? null;
+        },
+      });
+    }
+    return list;
+  }, [bridge, orderedAccounts, quotaTier]);
+
+  const autoQuota = useAutoQuotaRefresh({
+    active: active && Boolean(quotaTier),
+    targets: autoQuotaTargets,
+  });
+
   const handleRefreshAccountQuota = async (accountId: string) => {
     if (!bridge || busyKey) return;
+    const prevCheckedAt = accountsById.get(accountId)?.quota?.checkedAt ?? null;
     setBusyKey(`quota:${accountId}`);
     setNotice(null);
     try {
@@ -175,7 +231,19 @@ export function HarnessAccountsPanel({
         scope: "account",
         scopeId: accountId,
       });
-      onQuotaUpdated?.(accountId, res?.snapshot ?? null);
+      const snap = res?.snapshot ?? null;
+      if (snap) {
+        onQuotaUpdated?.(accountId, snap);
+      }
+      if (isFreshValidQuotaSnapshot(snap, prevCheckedAt)) {
+        autoQuota.markRefreshed(`account:${accountId}`);
+      } else if (!snap || snap.stale || snap.errorKind) {
+        setNotice({
+          tone: "warn",
+          kind: "checkedOne",
+          text: tr("shared.harnessAccounts.quotaRefreshFallback", "未取得最新额度，已保留上次缓存。"),
+        });
+      }
     } catch (error) {
       setNotice({ tone: "error", kind: "error", error });
       throw error;
@@ -186,6 +254,7 @@ export function HarnessAccountsPanel({
 
   const handleRefreshAllQuotas = async () => {
     if (!bridge || busyKey || orderedAccounts.length === 0) return;
+    const prevCheckedById = new Map(orderedAccounts.map((acc) => [acc.id, acc.quota?.checkedAt ?? null]));
     setBusyKey("quota:all");
     setNotice(null);
     try {
@@ -194,8 +263,11 @@ export function HarnessAccountsPanel({
       });
       const results = Array.isArray(res?.results) ? res.results : [];
       for (const item of results) {
-        if (!item.error) {
-          onQuotaUpdated?.(item.accountId, item.snapshot ?? null);
+        if (!item.error && item.snapshot) {
+          onQuotaUpdated?.(item.accountId, item.snapshot);
+          if (isFreshValidQuotaSnapshot(item.snapshot, prevCheckedById.get(item.accountId) ?? null)) {
+            autoQuota.markRefreshed(`account:${item.accountId}`);
+          }
         }
       }
       await onReload();

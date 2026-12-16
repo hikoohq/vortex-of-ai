@@ -6,6 +6,16 @@ export type QuotaSource = "adapter-query" | "response-header" | "harness-event" 
 export type QuotaUnit = "usd" | "cny" | "credits" | "requests" | "tokens" | "percent";
 export type QuotaAlertLevel = "low" | "exhausted";
 export const CORE_QUOTA_CHANGED_EVENT = "core.quota.changed" as const;
+export const QUOTA_AUTO_REFRESH_OFFLINE_MS = 60_000;
+export const QUOTA_AUTO_REFRESH_ONLINE_MS = 5 * 60_000;
+
+export interface QuotaRefreshInput {
+  scope: QuotaScopeKind;
+  scopeId: string;
+  bucket?: string;
+  /** Applies automatic freshness, backoff, concurrency, and cached fallback. */
+  auto?: boolean;
+}
 
 export interface QuotaWindow {
   key: string;

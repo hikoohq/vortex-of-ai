@@ -662,6 +662,7 @@ describe("SettingsView 5-tab categorization & deep-link compatibility", () => {
             "startupLanding",
             "sendShortcut",
             "chatImageLimit",
+            "quotaAutoRefresh",
             "defaultWorkspacesDir",
             "defaultTerminalApp",
             "harnessFallback",
@@ -695,12 +696,14 @@ describe("SettingsView 5-tab categorization & deep-link compatibility", () => {
             "sendShortcut",
             "chatImageLimit",
             "showEvalDistillActions",
+            "quotaAutoRefresh",
             "defaultWorkspacesDir",
             "defaultTerminalApp",
             "harnessFallback",
           ]);
-          // Appearance tab hosts StandaloneSettingsPanel + QuickFeedbackSettingRow, no duplicate defaultWorkspacesDir or defaultTerminalApp
+          // Appearance tab hosts StandaloneSettingsPanel + QuickFeedbackSettingRow, no duplicate defaultWorkspacesDir, defaultTerminalApp, or quotaAutoRefresh
           assert.equal(rowsIn(1).includes("feedbackOrb"), true);
+          assert.equal(rowsIn(1).includes("quotaAutoRefresh"), false);
           assert.equal(rowsIn(1).includes("defaultWorkspacesDir"), false);
           assert.equal(rowsIn(1).includes("defaultTerminalApp"), false);
           assert.deepEqual(rowsIn(2), ["pendingMcp", "mcpSecrets", "externalGatewayKeys"]);
@@ -1257,5 +1260,59 @@ describe("SettingsView 5-tab categorization & deep-link compatibility", () => {
     const waDesc = SKY_MESSAGES["sky.plugins.availableDesc.hikoo.channel-whatsapp"];
     assert.match(String(waDesc?.["zh-CN"] ?? ""), /Baileys.*封禁/);
     assert.match(String(waDesc?.en ?? ""), /Unofficial.*Baileys.*banned/i);
+  });
+
+  it("mounts QuotaAutoRefreshSettingRow in General tab without duplicating it in Appearance tab", async () => {
+    const { SettingsView } = await loadModule();
+    await withFakeDom(async ({ container }) => {
+      const { bridge, patches } = makeMockBridge({ locale: "zh-CN" });
+      const root = createRoot(container as unknown as Element);
+      const renderTab = async (activeTab: SettingsTabId) => {
+        await act(async () => {
+          root.render(
+            createElement(UiBridgeProvider, {
+              bridge,
+              scrollbars: "native",
+              children: createElement(SettingsView, {
+                active: true,
+                activeTab,
+                onTabChange: () => {},
+                pathInstalled: true,
+                onOpenPath: () => {},
+                pluginsContent: null,
+              }),
+            }),
+          );
+          await flushMicrotasks();
+        });
+      };
+
+      try {
+        await renderTab("general");
+        const panels = container.findAll((el) => el.getAttribute("role") === "tabpanel");
+        const generalRows = panels[0]!.findAll((el) => el.getAttribute("data-setting-row") === "quotaAutoRefresh");
+        assert.equal(generalRows.length, 1, "General tab should render one quotaAutoRefresh row");
+        assert.match(generalRows[0]!.textContent, /自动刷新剩余额度/);
+        const checkbox = generalRows[0]!.findAll((el) => el.tagName === "INPUT" && el.type === "checkbox")[0];
+        assert.ok(checkbox, "expected quotaAutoRefresh checkbox");
+        assert.equal(checkbox.checked, true, "enabled by default");
+
+        await act(async () => {
+          checkbox.checked = false;
+          const onChange = getReactProps(checkbox).onChange as ((ev: unknown) => void) | undefined;
+          assert.equal(typeof onChange, "function");
+          onChange!({ target: checkbox, currentTarget: checkbox });
+          await flushMicrotasks();
+        });
+        assert.deepEqual(patches, [{ quotaAutoRefresh: false }]);
+
+        await renderTab("appearance");
+        const appearancePanel = container.findAll((el) => el.getAttribute("role") === "tabpanel")[1]!;
+        const appearanceRows = appearancePanel.findAll((el) => el.getAttribute("data-setting-row") === "quotaAutoRefresh");
+        assert.equal(appearanceRows.length, 0, "Appearance tab must not duplicate quotaAutoRefresh row");
+      } finally {
+        await act(async () => { root.unmount(); });
+      }
+    });
   });
 });

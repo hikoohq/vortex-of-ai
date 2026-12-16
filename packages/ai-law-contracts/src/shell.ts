@@ -90,6 +90,7 @@ export interface UiPreferences {
   chatImageLimit?: number;
   showEvalDistillActions?: boolean;
   showCommunityExecutablePlugins?: boolean;
+  quotaAutoRefresh?: boolean;
   /**
    * Whether installing market content sends the anonymous install count (the item ID only). On unless
    * set to false; `HIKOO_DISABLE_INSTALL_PING=1` also turns it off.
@@ -117,6 +118,7 @@ export const DEFAULT_UI_PREFERENCES: UiPreferences = Object.freeze({
   chatImageLimit: DEFAULT_CHAT_IMAGE_LIMIT,
   showEvalDistillActions: false,
   showCommunityExecutablePlugins: false,
+  quotaAutoRefresh: true,
   marketInstallPing: true,
   confirmBeforeSave: true,
   feedbackOrb: true,
@@ -174,6 +176,9 @@ export function sanitizeUiPreferences(
   const showCommunityExecutablePlugins = typeof input?.showCommunityExecutablePlugins === "boolean"
     ? input.showCommunityExecutablePlugins
     : base.showCommunityExecutablePlugins === true;
+  const quotaAutoRefresh = typeof input?.quotaAutoRefresh === "boolean"
+    ? input.quotaAutoRefresh
+    : base.quotaAutoRefresh !== false;
   const marketInstallPing = typeof input?.marketInstallPing === "boolean"
     ? input.marketInstallPing
     : base.marketInstallPing !== false;
@@ -200,7 +205,7 @@ export function sanitizeUiPreferences(
   return {
     locale, theme, density, motion, sound, startupLanding, sendShortcut, tabTransition, windowFrame, transcriptLayout,
     aiContextBadgeIcon, chatImageLimit, showEvalDistillActions, showCommunityExecutablePlugins, marketInstallPing, confirmBeforeSave,
-    feedbackOrb, defaultTerminalApp,
+    quotaAutoRefresh, feedbackOrb, defaultTerminalApp,
     ...(lastPageId ? { lastPageId } : {}),
     ...(savedRatio === undefined ? {} : { feedbackOrbBottomRatio: Math.round(Math.max(0, Math.min(1, savedRatio)) * 10_000) / 10_000 }),
     ...(defaultWorkspacesDir === undefined ? {} : { defaultWorkspacesDir }),
@@ -215,6 +220,7 @@ export function uiPreferencesEqual(a: UiPreferences, b: UiPreferences): boolean 
     a.aiContextBadgeIcon === b.aiContextBadgeIcon && a.chatImageLimit === b.chatImageLimit &&
     a.showEvalDistillActions === b.showEvalDistillActions &&
     a.showCommunityExecutablePlugins === b.showCommunityExecutablePlugins &&
+    a.quotaAutoRefresh === b.quotaAutoRefresh &&
     a.marketInstallPing === b.marketInstallPing &&
     a.confirmBeforeSave === b.confirmBeforeSave &&
     a.feedbackOrb === b.feedbackOrb && a.feedbackOrbBottomRatio === b.feedbackOrbBottomRatio &&

@@ -65,6 +65,11 @@ function sanitize(input: unknown) {
 
 type StoredQuotaSnapshot = NonNullable<ReturnType<typeof sanitize>>;
 
+export function isSuccessfulQuotaRead(snapshot?: UnifiedQuotaSnapshot): boolean {
+  return Boolean(snapshot && !snapshot.errorKind && !snapshot.stale &&
+    snapshot.state !== "unknown" && snapshot.state !== "unsupported" && !isRuntimeQuotaCooldown(snapshot));
+}
+
 export class QuotaStore {
   private readonly file: string;
   private readonly legacyFile: string;
@@ -80,6 +85,7 @@ export class QuotaStore {
   constructor(
     home: string, privateRoot: string, private readonly emit?: (event: QuotaChangedEvent) => void,
     private readonly now = () => Date.now(),
+    private readonly onInvalidate?: (scope: Scope, scopeId: string, bucket?: string) => void,
   ) {
     this.file = join(home, "cache", "quota-snapshots.json");
     this.legacyFile = join(privateRoot, "quota-cache.json");
@@ -131,13 +137,33 @@ export class QuotaStore {
     if (!flight.observation || Date.parse(update.checkedAt) >= Date.parse(flight.observation.checkedAt)) flight.observation = update;
   }
 
-  refresh(scope: Scope, scopeId: string, read: QuotaRead, bucket?: string): Promise<QuotaGetResult> {
+  refresh(scope: Scope, scopeId: string, read: QuotaRead, bucket?: string, auto = false): Promise<QuotaReadResult> {
     const id = key(scope, scopeId, bucket);
     const flight = this.flights.get(id) ?? this.schedule(scope, scopeId, bucket);
     if (flight.requests >= 16) throw busy("此账号的额度刷新请求过多，请稍后再试。");
     flight.requests++;
-    flight.read ??= read;
-    return flight.result;
+    if (!flight.read) {
+      flight.read = read;
+      flight.auto = auto;
+    }
+    if (auto || !flight.auto) return flight.result;
+
+    const generation = this.scopeGeneration(scope, scopeId, bucket);
+    return flight.manualResult ??= flight.result.then(async result => {
+      if (!flight.completed || this.scopeGeneration(scope, scopeId, bucket) !== generation) return { snapshot: null };
+      if (isSuccessfulQuotaRead(result.observation)) return result;
+      // The automatic flight is closed before its manual waiters start a shared retry.
+      const manual = await this.refresh(scope, scopeId, read, bucket);
+      return manual.observation ? manual : { snapshot: null };
+    });
+  }
+
+  private scopeGeneration(scope: Scope, scopeId: string, bucket?: string): number {
+    return this.generations.get(key(scope, scopeId, bucket)) ?? this.generations.get(key(scope, scopeId)) ?? 0;
+  }
+
+  hasInFlight(scope: Scope, scopeId: string, bucket?: string): boolean {
+    return this.flights.has(key(scope, scopeId, bucket));
   }
 
   private schedule(scope: Scope, scopeId: string, bucket?: string): QuotaFlight {
@@ -145,17 +171,21 @@ export class QuotaStore {
     const current = () => this.flights.get(id) === flight;
     const flight: QuotaFlight = { started: false, requests: 0, result: Promise.resolve().then(async () => {
       try {
+        let observation: UnifiedQuotaSnapshot | undefined;
         flight.started = true;
         if (current() && flight.observation) this.record(scope, scopeId, flight.observation);
         if (current() && flight.read) {
           const before = this.latestObservation(id);
-          const update = await flight.read(current, this.generations.get(id) ?? this.generations.get(key(scope, scopeId)) ?? 0);
+          const update = await flight.read(current, this.scopeGeneration(scope, scopeId, bucket));
           if (update && current() && this.latestObservation(id) === before) {
             const { bucket: _reportedBucket, ...report } = update;
             this.record(scope, scopeId, { ...report, ...(bucket && { bucket }) });
+            const after = this.latestObservation(id);
+            if (current() && after !== before) observation = after;
           }
         }
-        return { snapshot: this.get(scope, scopeId, bucket) };
+        flight.completed = current();
+        return { snapshot: this.get(scope, scopeId, bucket), observation };
       } finally {
         if (current()) this.flights.delete(id);
       }
@@ -230,12 +260,16 @@ export class QuotaStore {
   }
 
   get(scope: Scope, scopeId: string, bucket?: string, expectedFingerprint?: string): UnifiedQuotaSnapshot | null {
-    const id = key(scope, scopeId, bucket);
     const now = Date.now();
+    const snapshot = this.getObservation(scope, scopeId, bucket, expectedFingerprint, now);
+    return snapshot && projectQuotaSnapshot(snapshot, now);
+  }
+
+  getObservation(scope: Scope, scopeId: string, bucket?: string, expectedFingerprint?: string, now = Date.now()): UnifiedQuotaSnapshot | null {
+    const id = key(scope, scopeId, bucket);
     const cooldown = this.runtimeCooldowns.get(id);
     const snapshot = cooldown && runtimeQuotaCooldownEndsAt(cooldown) > now ? cooldown : this.items.get(id);
-    if (!snapshot || !this.acceptsFingerprint(scope, scopeId, snapshot.accountFingerprint, expectedFingerprint)) return null;
-    return projectQuotaSnapshot(snapshot, now);
+    return snapshot && this.acceptsFingerprint(scope, scopeId, snapshot.accountFingerprint, expectedFingerprint) ? snapshot : null;
   }
 
   invalidate(scope: Scope, scopeId: string, bucket?: string): Promise<void> {
@@ -244,6 +278,7 @@ export class QuotaStore {
   }
 
   private async invalidateObservations(scope: Scope, scopeId: string, bucket?: string): Promise<void> {
+    this.onInvalidate?.(scope, scopeId, bucket);
     const id = key(scope, scopeId, bucket);
     const keys = new Set([id]);
     if (bucket === undefined) {
@@ -280,10 +315,14 @@ export class QuotaStore {
 }
 
 type QuotaRead = (current: () => boolean, generation: number) => Promise<HarnessQuotaUpdate | null>;
+type QuotaReadResult = QuotaGetResult & { observation?: UnifiedQuotaSnapshot };
 interface QuotaFlight {
   requests: number;
   started: boolean;
+  completed?: boolean;
+  auto?: boolean;
   observation?: HarnessQuotaUpdate;
   read?: QuotaRead;
-  result: Promise<QuotaGetResult>;
+  result: Promise<QuotaReadResult>;
+  manualResult?: Promise<QuotaReadResult>;
 }

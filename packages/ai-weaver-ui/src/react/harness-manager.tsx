@@ -42,6 +42,14 @@ import {
   recordQuotaOverlay,
   resolveFreshQuota,
 } from "./quota-display.js";
+import {
+  isFreshValidQuotaSnapshot,
+  isSnapshotAutoRefreshSkippable,
+  resolveAutoRefreshResetsAt,
+  resolveHarnessAutoRefreshTier,
+  useAutoQuotaRefresh,
+  type AutoQuotaRefreshTarget,
+} from "./quota-components/index.js";
 import { WorkbenchList, type WorkbenchCardProps } from "./workbench-list.js";
 import { EMPTY_FILTER_STATE, type FilterState } from "./workbench-model.js";
 
@@ -209,6 +217,13 @@ export function HarnessManagerPanel({ active = true, onChanged, focusRequest, on
   const nativeSeqRef = useRef(0);
   const activeRef = useRef(active);
   activeRef.current = active;
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
   const loadedOnceRef = useRef(false);
   const dirtyRef = useRef(false);
   const refreshTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -635,8 +650,57 @@ export function HarnessManagerPanel({ active = true, onChanged, focusRequest, on
     void loadNativeAssets(selectedHarnessId);
   }, [active, selectedHarnessId, loadNativeAssets]);
 
+  const autoQuotaTargets = useMemo<AutoQuotaRefreshTarget[]>(() => {
+    if (!bridge) return [];
+    const list: AutoQuotaRefreshTarget[] = [];
+    for (const h of harnesses) {
+      if (!h.available || isSnapshotAutoRefreshSkippable(h.quota)) continue;
+      const tier = resolveHarnessAutoRefreshTier(adapters.find((a) => a.targetId === h.targetId));
+      if (!tier) continue;
+      list.push({
+        key: `harness:${h.id}`,
+        tier,
+        checkedAt: h.quota?.checkedAt ?? null,
+        resetsAt: resolveAutoRefreshResetsAt(h.quota),
+        refresh: async () => {
+          const quotaSinceSeq = quotaOverlayRef.current.seq;
+          const res = await bridge.invoke<QuotaGetResult>("quota.refresh", {
+            scope: "harness",
+            scopeId: h.id,
+            auto: true,
+          });
+          if (!mountedRef.current || !res?.snapshot) return res?.snapshot?.checkedAt ?? null;
+          const nextQuota = resolveFreshQuota(
+            quotaOverlayRef.current,
+            quotaSinceSeq,
+            "harness",
+            h.id,
+            res.snapshot,
+          );
+          if (nextQuota && recordQuotaOverlay(quotaOverlayRef.current, "harness", h.id, nextQuota)) {
+            setHarnesses((prev) => {
+              const cur = prev.find((item) => item.id === h.id);
+              if (!cur || (cur.quota?.checkedAt === nextQuota.checkedAt && cur.quota?.state === nextQuota.state)) {
+                return prev;
+              }
+              return prev.map((item) => (item.id === h.id ? { ...item, quota: nextQuota } : item));
+            });
+          }
+          return nextQuota?.checkedAt ?? res.snapshot.checkedAt ?? null;
+        },
+      });
+    }
+    return list;
+  }, [adapters, bridge, harnesses]);
+
+  const autoQuota = useAutoQuotaRefresh({
+    active,
+    targets: autoQuotaTargets,
+  });
+
   const handleRefreshNativeQuota = async (entry: HarnessEntry) => {
     if (!bridge || busyId) return;
+    const prevCheckedAt = entry.quota?.checkedAt ?? null;
     setBusyId(`quota:${entry.id}`);
     const quotaSinceSeq = quotaOverlayRef.current.seq;
     try {
@@ -644,17 +708,29 @@ export function HarnessManagerPanel({ active = true, onChanged, focusRequest, on
         scope: "harness",
         scopeId: entry.id,
       });
-      const nextQuota = resolveFreshQuota(
-        quotaOverlayRef.current,
-        quotaSinceSeq,
-        "harness",
-        entry.id,
-        res?.snapshot ?? null,
-      );
-      recordQuotaOverlay(quotaOverlayRef.current, "harness", entry.id, nextQuota);
-      setHarnesses((prev) =>
-        prev.map((item) => (item.id === entry.id ? { ...item, quota: nextQuota } : item)),
-      );
+      const rawSnap = res?.snapshot ?? null;
+      const nextQuota = rawSnap
+        ? resolveFreshQuota(
+            quotaOverlayRef.current,
+            quotaSinceSeq,
+            "harness",
+            entry.id,
+            rawSnap,
+          )
+        : null;
+      if (nextQuota && recordQuotaOverlay(quotaOverlayRef.current, "harness", entry.id, nextQuota)) {
+        setHarnesses((prev) =>
+          prev.map((item) => (item.id === entry.id ? { ...item, quota: nextQuota } : item)),
+        );
+      }
+      if (isFreshValidQuotaSnapshot(rawSnap, prevCheckedAt)) {
+        autoQuota.markRefreshed(`harness:${entry.id}`);
+      } else if (!rawSnap || rawSnap.stale || rawSnap.errorKind) {
+        setNotice({
+          tone: "warn",
+          text: tr("shared.harness.quotaRefreshFallback", "未取得最新额度，已保留上次缓存。"),
+        });
+      }
     } catch (error) {
       setNotice({ tone: "error", text: formatVortexError(error) });
     } finally {
@@ -937,6 +1013,7 @@ export function HarnessManagerPanel({ active = true, onChanged, focusRequest, on
             />
           ) : (
             <HarnessDetailPane
+              active={active}
               selected={selected}
               selectedStatus={selectedStatus}
               adapters={adapters}

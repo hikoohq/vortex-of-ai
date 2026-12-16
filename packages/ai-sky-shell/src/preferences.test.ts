@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
-import { DEFAULT_UI_PREFERENCES, forbidden, sanitizeUiPreferences, unavailable, type UiPreferences } from "@hikoo-core/ai-law-contracts";
+import { DEFAULT_UI_PREFERENCES, forbidden, sanitizeUiPreferences, uiPreferencesEqual, unavailable, type UiPreferences } from "@hikoo-core/ai-law-contracts";
 import { resolveDesktopTarget, resolveDesktopUserDataDir } from "./desktop.js";
 import { uiCoreMethod } from "./core-ui-method.js";
 import { PreferencesStore, validateWorkspaceDirectoryPatch } from "./preferences.js";
@@ -21,7 +21,7 @@ test("desktop preferences persist typed values and broadcast only changes", asyn
   for (const [field, before, after] of [
     ["sound", false, true], ["startupLanding", "catalog", "written-chat"], ["windowFrame", "book", "borderless"], ["transcriptLayout", "bubble", "editorial"],
     ["confirmBeforeSave", true, false], ["feedbackOrb", true, false], ["aiContextBadgeIcon", "spark", "eye"], ["chatImageLimit", 10, 20],
-    ["showEvalDistillActions", false, true], ["defaultTerminalApp", "cli-workbench", "ghostty"],
+    ["showEvalDistillActions", false, true], ["defaultTerminalApp", "cli-workbench", "ghostty"], ["quotaAutoRefresh", true, false],
   ] as const) {
     assert.equal(initial[field], before);
     const count = observations.length, patch = { [field]: after };
@@ -34,19 +34,23 @@ test("desktop preferences persist typed values and broadcast only changes", asyn
   for (let i = 0; i < 2; i++) await store.applyExternal({ transcriptLayout: "bubble" });
   assert.deepEqual(observations.slice(count).map(prefs => prefs.transcriptLayout), ["bubble"]);
   assert.equal((await reload()).transcriptLayout, "editorial");
+  assert.equal((await reload()).quotaAutoRefresh, false);
+  assert.equal(DEFAULT_UI_PREFERENCES.quotaAutoRefresh, true);
+  assert.equal(uiPreferencesEqual(initial, { ...initial, quotaAutoRefresh: false }), false);
   assert.equal(initial.feedbackOrbBottomRatio, undefined);
   await store.update({ feedbackOrbBottomRatio: 0.123456 });
   assert.equal((await reload()).feedbackOrbBottomRatio, 0.1235);
   assert.equal(sanitizeUiPreferences({ feedbackOrbBottomRatio: Infinity }, await reload()).feedbackOrbBottomRatio, 0.1235);
   for (const [input, expected] of [[-0.1, 0], [1.1, 1]]) assert.equal(sanitizeUiPreferences({ feedbackOrbBottomRatio: input }).feedbackOrbBottomRatio, expected);
-  await writeFile(filePath, JSON.stringify({ sound: "true", windowFrame: "invalid", transcriptLayout: "invalid", confirmBeforeSave: "false", showEvalDistillActions: "true" }));
+  await writeFile(filePath, JSON.stringify({ sound: "true", windowFrame: "invalid", transcriptLayout: "invalid", confirmBeforeSave: "false", showEvalDistillActions: "true", quotaAutoRefresh: "false" }));
   const restored = await reload();
   assert.deepEqual([restored.sound, restored.confirmBeforeSave, restored.showEvalDistillActions], [false, true, false]);
+  assert.equal(restored.quotaAutoRefresh, true);
   const invalid = await new PreferencesStore({ filePath, defaults: { sound: true, windowFrame: "borderless" } }).load();
   assert.deepEqual([invalid.sound, invalid.windowFrame, invalid.transcriptLayout], [true, "book", "bubble"]);
   await writeFile(filePath, JSON.stringify({ lastPageId: "harness", defaultTerminalApp: "invalid" }));
   const migrated = await reload();
-  assert.deepEqual([migrated.lastPageId, migrated.defaultTerminalApp], ["plugin-hikoo-path-of-ai", "cli-workbench"]);
+  assert.deepEqual([migrated.lastPageId, migrated.defaultTerminalApp, migrated.quotaAutoRefresh], ["plugin-hikoo-path-of-ai", "cli-workbench", true]);
   let remote = sanitizeUiPreferences({ theme: "night" }, DEFAULT_UI_PREFERENCES);
   const wtLog: Array<[string, boolean | undefined]> = [];
   const wt = new PreferencesStore({ writeThrough: async patch => (remote = sanitizeUiPreferences(patch, remote)) });

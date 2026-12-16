@@ -19,7 +19,7 @@ const PERSPECTIVE_CONFIGS: Readonly<Record<UsagePerspective, UsagePerspectiveCon
   global: {
     defaultSource: "all",
     defaultGroupBy: "workspace",
-    groupByOptions: ["workspace", "member", "identity", "account", "target", "model", "source", "date"],
+    groupByOptions: ["workspace", "member", "identity", "account", "provider", "target", "model", "source", "date"],
     chartViews: ["tokens", "cost", "cache", "requests"],
     filterFields: ["workspace", "member", "identity", "account", "model", "target"],
     showSourceSwitcher: true,

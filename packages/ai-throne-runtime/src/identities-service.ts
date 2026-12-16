@@ -140,7 +140,7 @@ export function identityMethods({ home, chase, accounts, adaptersReady, cache, t
       catalog.resources.push(...skills.resources);
       catalog.errors.push(...skills.errors);
     }
-    const capabilities = new Map(chase.listAdapters().map(adapter => [adapter.targetId, adapter.capabilities]));
+    const adapters = new Map(chase.listAdapters().map(adapter => [adapter.targetId, adapter]));
     const accountById = new Map(records.map(account => [account.id, account]));
     const identities: IdentitiesListResult["identities"] = [];
 
@@ -151,7 +151,7 @@ export function identityMethods({ home, chase, accounts, adaptersReady, cache, t
       const ref: CoreIdentityRef = defaultIdentity ? { harness: resource.id } : { identity: resource.id };
       const { harness, identity, gateway, options, issues, tools } = resolveIdentity(catalog.resources, ref);
       const identityIssues: CoreIdentityIssue[] = [...issues];
-      const adapter = harness && capabilities.get(harness.targetId);
+      const adapter = harness && adapters.get(harness.targetId)?.capabilities;
       if (harness && adapter) {
         const { targetId, id: harnessId } = harness;
         const supportedProtocols = adapter.supportedModelProtocols ?? [];
@@ -202,8 +202,10 @@ export function identityMethods({ home, chase, accounts, adaptersReady, cache, t
     }
     const issues = includeInventory ? catalog.errors.filter(issue => issue.kind !== "skill" || skillIds.has(issue.file)) : catalog.errors;
     const adapterCapabilities: Record<string, AdapterCapabilitySummary> = Object.fromEntries(
-      [...capabilities].map(([targetId, { supportedModelProtocols, identityLogin, openDesktop, openDesktopDirectory,
-        openTui, tuiResume, modelOverride, contextWindowOverride, dispatchOnly, reasoningEfforts, permissionModes }]) => [
+      [...adapters.values()].map(({ targetId, supportsOfflineQuota, capabilities: {
+        supportedModelProtocols, identityLogin, openDesktop, openDesktopDirectory, openTui, tuiResume,
+        modelOverride, contextWindowOverride, dispatchOnly, reasoningEfforts, permissionModes, quotaMode,
+      } }) => [
         targetId, {
           supportedModelProtocols: supportedModelProtocols ?? [],
           modelOverride,
@@ -216,6 +218,8 @@ export function identityMethods({ home, chase, accounts, adaptersReady, cache, t
           ...(openDesktopDirectory !== undefined && { openDesktopDirectory }),
           ...(openTui !== undefined && { openTui }),
           ...(tuiResume !== undefined && { tuiResume }),
+          ...(quotaMode !== undefined && { quotaMode }),
+          supportsOfflineQuota: supportsOfflineQuota === true,
         },
       ]),
     );

@@ -98,13 +98,27 @@ export function recordQuotaOverlay(
   scope: QuotaScopeKind,
   scopeId: string,
   snapshot: UnifiedQuotaSnapshot | null,
-): void {
+): boolean {
+  const key = quotaOverlayKey(scope, scopeId);
+  const existing = tracker.entries.get(key);
+  if (
+    snapshot !== null &&
+    existing?.snapshot &&
+    !hasMismatchedFingerprint(existing, snapshot)
+  ) {
+    const existingMs = Date.parse(existing.snapshot.checkedAt);
+    const nextMs = Date.parse(snapshot.checkedAt);
+    if (!Number.isNaN(existingMs) && !Number.isNaN(nextMs) && nextMs < existingMs) {
+      return false;
+    }
+  }
   const accountFingerprint = normalizedFingerprint(snapshot);
-  tracker.entries.set(quotaOverlayKey(scope, scopeId), {
+  tracker.entries.set(key, {
     seq: ++tracker.seq,
     snapshot,
     ...(accountFingerprint ? { accountFingerprint } : {}),
   });
+  return true;
 }
 
 export function resolveFreshQuota(

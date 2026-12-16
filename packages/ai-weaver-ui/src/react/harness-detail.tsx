@@ -35,6 +35,7 @@ import {
   recordQuotaOverlay,
   resolveFreshQuota,
 } from "./quota-display.js";
+import { resolveHarnessAutoRefreshTier } from "./quota-components/index.js";
 import type {
   DiscoveredHarnessItem,
   HarnessAdapterSummary,
@@ -52,6 +53,7 @@ export interface HarnessStatusMeta {
 }
 
 export interface HarnessDetailPaneProps {
+  active?: boolean;
   selected: HarnessEntry | null;
   selectedStatus: HarnessStatusMeta | null;
   adapters: readonly HarnessAdapterSummary[];
@@ -210,6 +212,7 @@ function useAdapterOptions(adapters: readonly HarnessAdapterSummary[], targetId:
 }
 
 export function HarnessDetailPane({
+  active = true,
   selected,
   selectedStatus,
   adapters,
@@ -915,11 +918,13 @@ export function HarnessDetailPane({
         {supportsAccounts && (
           <ConfigSubTabPanel id="accounts" activeValue={effectiveSubTab} idPrefix={`${idPrefix}-sub`}>
             <HarnessAccountsPanel
+              active={active && effectiveSubTab === "accounts"}
               harnessId={selected.id}
               targetId={selected.targetId}
               targetName={adapterName}
               accounts={accounts}
               loading={accountsLoading}
+              quotaTier={resolveHarnessAutoRefreshTier(selectedAdapter)}
               onReload={loadAccounts}
               onQuotaUpdated={(accountId, snapshot) => {
                 recordQuotaOverlay(quotaOverlayRef.current, "account", accountId, snapshot);

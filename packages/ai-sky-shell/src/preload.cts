@@ -54,7 +54,21 @@ const CH_VIEW_CAPTURE = "vortex:view:capture";
 type EventListener = (payload: unknown) => void;
 const eventListeners = new Map<string, Set<EventListener>>();
 const pendingEvents = new Map<string, unknown>();
+const stickyEvents = new Map<string, unknown>();
+
+function mirrorShellVisibility(payload: unknown): void {
+  const visible = (payload as { visible?: unknown } | null)?.visible;
+  if (typeof visible !== "boolean") return;
+  const doc = (globalThis as { document?: { documentElement?: { dataset?: Record<string, string> } } }).document;
+  const dataset = doc?.documentElement?.dataset;
+  if (dataset) dataset.spViewHidden = visible ? "false" : "true";
+}
+
 ipcRenderer.on(CH_EVENT, (_event: IpcRendererEvent, topic: string, payload: unknown) => {
+  if (topic === "shell.visibility") {
+    stickyEvents.set(topic, payload);
+    mirrorShellVisibility(payload);
+  }
   const listeners = eventListeners.get(topic);
   if (listeners?.size) {
     pendingEvents.delete(topic);
@@ -124,7 +138,12 @@ const bridge: ShellHostBridge = {
     eventListeners.set(topic, listeners);
     const handler = (payload: unknown) => listener(payload);
     listeners.add(handler);
-    if (pendingEvents.has(topic)) {
+    if (stickyEvents.has(topic)) {
+      queueMicrotask(() => {
+        if (!listeners.has(handler) || !stickyEvents.has(topic)) return;
+        handler(stickyEvents.get(topic));
+      });
+    } else if (pendingEvents.has(topic)) {
       queueMicrotask(() => {
         if (!listeners.has(handler) || !pendingEvents.has(topic)) return;
         const payload = pendingEvents.get(topic);

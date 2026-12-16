@@ -1,0 +1,1066 @@
+import * as assert from "node:assert/strict";
+import { describe, it } from "node:test";
+import { act } from "react";
+import { createRoot } from "react-dom/client";
+import {
+  DEFAULT_UI_PREFERENCES,
+  QUOTA_AUTO_REFRESH_OFFLINE_MS,
+  QUOTA_AUTO_REFRESH_ONLINE_MS,
+  type UiBridge,
+  type UiPreferences,
+} from "@hikoo-core/ai-law-contracts";
+import { i18n } from "../i18n.js";
+import { UiBridgeProvider, useUiPreferences } from "./bridge.js";
+import {
+  createAutoQuotaScheduler,
+  isFreshValidQuotaSnapshot,
+  isSnapshotAutoRefreshSkippable,
+  resolveAutoRefreshResetsAt,
+  resolveHarnessAutoRefreshTier,
+  type AutoQuotaRefreshTarget,
+} from "./quota-components/auto-refresh-scheduler.js";
+import { selectBatchRefreshQuotaScopes } from "./identity-workbench/use-identity-workbench.js";
+import { createQuotaOverlayTracker, recordQuotaOverlay } from "./quota-display.js";
+import { getUsagePerspectiveConfig } from "./usage/usage-options.js";
+import { useAutoQuotaRefresh } from "./quota-components/use-auto-quota-refresh.js";
+import { QuotaAutoRefreshSettingRow, StandaloneSettingsPanel } from "./standalone-settings.js";
+
+interface ScheduledTimer {
+  id: number;
+  atMs: number;
+  fn: () => void;
+}
+
+class FakeClock {
+  nowMs: number;
+  private nextId = 1;
+  private timers = new Map<number, ScheduledTimer>();
+
+  constructor(startMs = Date.parse("2026-12-16T00:00:00.000Z")) {
+    this.nowMs = startMs;
+  }
+
+  now = (): number => this.nowMs;
+
+  setTimer = (fn: () => void, ms: number): ReturnType<typeof setTimeout> => {
+    const id = this.nextId++;
+    this.timers.set(id, { id, atMs: this.nowMs + Math.max(0, ms), fn });
+    return id as unknown as ReturnType<typeof setTimeout>;
+  };
+
+  clearTimer = (handle: ReturnType<typeof setTimeout>): void => {
+    this.timers.delete(handle as unknown as number);
+  };
+
+  get activeTimerCount(): number {
+    return this.timers.size;
+  }
+
+  nextDueDelayMs(): number | null {
+    let earliest = Infinity;
+    for (const timer of this.timers.values()) {
+      if (timer.atMs < earliest) earliest = timer.atMs;
+    }
+    return Number.isFinite(earliest) ? earliest - this.nowMs : null;
+  }
+
+  async advanceBy(ms: number): Promise<void> {
+    const targetMs = this.nowMs + ms;
+    while (true) {
+      let next: ScheduledTimer | null = null;
+      for (const timer of this.timers.values()) {
+        if (timer.atMs <= targetMs && (!next || timer.atMs < next.atMs || (timer.atMs === next.atMs && timer.id < next.id))) {
+          next = timer;
+        }
+      }
+      if (!next) break;
+      this.timers.delete(next.id);
+      this.nowMs = Math.max(this.nowMs, next.atMs);
+      next.fn();
+      await flushMicrotasks();
+    }
+    this.nowMs = targetMs;
+    await flushMicrotasks();
+  }
+}
+
+async function flushMicrotasks(rounds = 6): Promise<void> {
+  for (let i = 0; i < rounds; i += 1) {
+    await Promise.resolve();
+  }
+}
+
+class FakeNode {
+  nodeType: number;
+  nodeName: string;
+  ownerDocument: FakeDocument | null;
+  parentNode: FakeNode | null = null;
+  childNodes: FakeNode[] = [];
+  private _text = "";
+
+  constructor(nodeType: number, nodeName: string, ownerDocument: FakeDocument | null, text = "") {
+    this.nodeType = nodeType;
+    this.nodeName = nodeName;
+    this.ownerDocument = ownerDocument;
+    this._text = text;
+  }
+
+  get firstChild(): FakeNode | null { return this.childNodes[0] ?? null; }
+  get nextSibling(): FakeNode | null {
+    if (!this.parentNode) return null;
+    const idx = this.parentNode.childNodes.indexOf(this);
+    return idx >= 0 ? (this.parentNode.childNodes[idx + 1] ?? null) : null;
+  }
+  get nodeValue(): string { return this._text; }
+  set nodeValue(val: string) { this._text = String(val ?? ""); }
+  get textContent(): string {
+    if (this.nodeType === 3 || this.nodeType === 8) return this._text;
+    return this.childNodes.map((child) => child.textContent).join("");
+  }
+  set textContent(val: string) {
+    if (this.nodeType === 3 || this.nodeType === 8) { this._text = String(val ?? ""); return; }
+    for (const child of this.childNodes) child.parentNode = null;
+    this.childNodes = [];
+    if (val) this.appendChild(new FakeNode(3, "#text", this.ownerDocument, String(val)));
+  }
+  appendChild<T extends FakeNode>(child: T): T {
+    if (child.parentNode) child.parentNode.removeChild(child);
+    child.parentNode = this;
+    this.childNodes.push(child);
+    return child;
+  }
+  insertBefore<T extends FakeNode>(child: T, ref: FakeNode | null): T {
+    if (!ref) return this.appendChild(child);
+    if (child.parentNode) child.parentNode.removeChild(child);
+    const idx = this.childNodes.indexOf(ref);
+    if (idx < 0) return this.appendChild(child);
+    child.parentNode = this;
+    this.childNodes.splice(idx, 0, child);
+    return child;
+  }
+  removeChild<T extends FakeNode>(child: T): T {
+    const idx = this.childNodes.indexOf(child);
+    if (idx >= 0) {
+      this.childNodes.splice(idx, 1);
+      child.parentNode = null;
+    }
+    return child;
+  }
+}
+
+class FakeElement extends FakeNode {
+  tagName: string;
+  namespaceURI: string;
+  attributes = new Map<string, string>();
+  style: Record<string, string> = {};
+  dataset: Record<string, string> = {};
+  value = "";
+  checked = false;
+  disabled = false;
+  private listeners = new Map<string, Set<(event: unknown) => void>>();
+
+  constructor(tag: string, ownerDocument: FakeDocument, ns = "http://www.w3.org/1999/xhtml") {
+    super(1, tag.toUpperCase(), ownerDocument);
+    this.tagName = tag.toUpperCase();
+    this.namespaceURI = ns;
+  }
+
+  get className(): string { return this.attributes.get("class") ?? ""; }
+  set className(val: string) { this.attributes.set("class", val); }
+  get id(): string { return this.attributes.get("id") ?? ""; }
+  set id(val: string) { this.attributes.set("id", String(val ?? "")); }
+  get type(): string { return this.attributes.get("type") ?? ""; }
+  set type(val: string) { this.attributes.set("type", String(val ?? "")); }
+
+  setAttribute(name: string, val: string): void {
+    this.attributes.set(name, String(val));
+    if (name === "disabled") this.disabled = true;
+    if (name === "checked") this.checked = true;
+  }
+  removeAttribute(name: string): void {
+    this.attributes.delete(name);
+    if (name === "disabled") this.disabled = false;
+    if (name === "checked") this.checked = false;
+  }
+  getAttribute(name: string): string | null { return this.attributes.get(name) ?? null; }
+  hasAttribute(name: string): boolean { return this.attributes.has(name); }
+  addEventListener(type: string, listener: (event: unknown) => void): void {
+    let set = this.listeners.get(type);
+    if (!set) {
+      set = new Set();
+      this.listeners.set(type, set);
+    }
+    set.add(listener);
+  }
+  removeEventListener(type: string, listener: (event: unknown) => void): void {
+    this.listeners.get(type)?.delete(listener);
+  }
+  dispatchEvent(event: Record<string, unknown>): boolean {
+    const type = String(event.type ?? "");
+    const target = event.target ?? this;
+    const enriched = {
+      bubbles: true,
+      cancelable: true,
+      defaultPrevented: false,
+      preventDefault() { this.defaultPrevented = true; },
+      stopPropagation() {},
+      ...event,
+      target,
+      currentTarget: this,
+    };
+    for (const listener of this.listeners.get(type) ?? []) listener(enriched);
+    if (enriched.bubbles && this.parentNode instanceof FakeElement) {
+      this.parentNode.dispatchEvent(enriched);
+    } else if (enriched.bubbles && this.ownerDocument) {
+      this.ownerDocument.dispatchEvent(enriched);
+    }
+    return !enriched.defaultPrevented;
+  }
+  findAll(predicate: (el: FakeElement) => boolean): FakeElement[] {
+    const out: FakeElement[] = [];
+    const walk = (node: FakeNode) => {
+      for (const child of node.childNodes) {
+        if (child instanceof FakeElement) {
+          if (predicate(child)) out.push(child);
+          walk(child);
+        }
+      }
+    };
+    walk(this);
+    return out;
+  }
+}
+
+class FakeInputElement extends FakeElement {}
+class FakeButtonElement extends FakeElement {}
+class FakeIFrameElement extends FakeElement {}
+
+class FakeDocument extends FakeNode {
+  documentElement: FakeElement;
+  body: FakeElement;
+  activeElement: FakeElement | null = null;
+  hidden = false;
+  defaultView: Record<string, unknown> | null = null;
+  private listeners = new Map<string, Set<(event: unknown) => void>>();
+
+  constructor() {
+    super(9, "#document", null);
+    this.documentElement = new FakeElement("html", this);
+    this.body = new FakeElement("body", this);
+    this.documentElement.appendChild(this.body);
+    this.appendChild(this.documentElement);
+    this.activeElement = this.body;
+  }
+
+  createElement(tag: string): FakeElement {
+    const lower = tag.toLowerCase();
+    if (lower === "input") return new FakeInputElement(tag, this);
+    if (lower === "button") return new FakeButtonElement(tag, this);
+    return new FakeElement(tag, this);
+  }
+  createElementNS(ns: string, tag: string): FakeElement { return new FakeElement(tag, this, ns); }
+  createTextNode(text: string): FakeNode { return new FakeNode(3, "#text", this, String(text)); }
+  createComment(text: string): FakeNode { return new FakeNode(8, "#comment", this, String(text)); }
+  querySelectorAll(): FakeElement[] { return []; }
+  addEventListener(type: string, listener: (event: unknown) => void): void {
+    let set = this.listeners.get(type);
+    if (!set) {
+      set = new Set();
+      this.listeners.set(type, set);
+    }
+    set.add(listener);
+  }
+  removeEventListener(type: string, listener: (event: unknown) => void): void {
+    this.listeners.get(type)?.delete(listener);
+  }
+  dispatchEvent(event: Record<string, unknown>): boolean {
+    const type = String(event.type ?? "");
+    for (const listener of this.listeners.get(type) ?? []) listener(event);
+    return true;
+  }
+}
+
+function reactProps(el: FakeElement): Record<string, unknown> {
+  const key = Object.keys(el).find((k) => k.startsWith("__reactProps$"));
+  return key ? ((el as unknown as Record<string, unknown>)[key] as Record<string, unknown>) ?? {} : {};
+}
+
+function toggleCheckbox(el: FakeElement, nextChecked: boolean): void {
+  el.checked = nextChecked;
+  const props = reactProps(el);
+  if (typeof props.onChange === "function") {
+    (props.onChange as (event: unknown) => void)({ target: el, currentTarget: el });
+    return;
+  }
+  el.dispatchEvent({ type: "change", target: el });
+}
+
+async function withFakeDom(fn: (ctx: { doc: FakeDocument; container: FakeElement }) => Promise<void>): Promise<void> {
+  const g = globalThis as Record<string, unknown>;
+  const saved = {
+    window: g.window,
+    document: g.document,
+    Node: g.Node,
+    Element: g.Element,
+    HTMLElement: g.HTMLElement,
+    HTMLInputElement: g.HTMLInputElement,
+    HTMLButtonElement: g.HTMLButtonElement,
+    HTMLIFrameElement: g.HTMLIFrameElement,
+    IS_REACT_ACT_ENVIRONMENT: g.IS_REACT_ACT_ENVIRONMENT,
+  };
+  const doc = new FakeDocument();
+  const win = {
+    document: doc,
+    innerWidth: 1280,
+    innerHeight: 800,
+    Node: FakeNode,
+    Element: FakeElement,
+    HTMLElement: FakeElement,
+    HTMLInputElement: FakeInputElement,
+    HTMLTextAreaElement: FakeElement,
+    HTMLIFrameElement: FakeIFrameElement,
+    HTMLButtonElement: FakeButtonElement,
+    SVGElement: FakeElement,
+    matchMedia: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }),
+    addEventListener() {},
+    removeEventListener() {},
+  };
+  doc.defaultView = win;
+  g.window = win;
+  g.document = doc;
+  g.Node = FakeNode;
+  g.Element = FakeElement;
+  g.HTMLElement = FakeElement;
+  g.HTMLInputElement = FakeInputElement;
+  g.HTMLButtonElement = FakeButtonElement;
+  g.HTMLIFrameElement = FakeIFrameElement;
+  g.IS_REACT_ACT_ENVIRONMENT = true;
+  const container = doc.createElement("div");
+  doc.body.appendChild(container);
+  try {
+    await fn({ doc, container });
+  } finally {
+    for (const [k, v] of Object.entries(saved)) {
+      if (v === undefined) delete g[k];
+      else g[k] = v;
+    }
+  }
+}
+
+describe("auto-refresh scheduler helpers", () => {
+  it("resolves harness auto-refresh tier cleanly from adapter metadata", () => {
+    assert.equal(resolveHarnessAutoRefreshTier(null), null);
+    assert.equal(resolveHarnessAutoRefreshTier(undefined), null);
+    assert.equal(resolveHarnessAutoRefreshTier({}), null);
+    assert.equal(resolveHarnessAutoRefreshTier({ supportsOfflineQuota: false, quotaMode: "offline" }), null);
+    assert.equal(resolveHarnessAutoRefreshTier({ supportsOfflineQuota: true, quotaMode: "offline" }), "offline");
+    assert.equal(resolveHarnessAutoRefreshTier({ supportsOfflineQuota: true, quotaMode: "manual-online" }), "online");
+    assert.equal(resolveHarnessAutoRefreshTier({ capabilities: { quotaMode: "manual-online" } }), "online");
+    assert.equal(resolveHarnessAutoRefreshTier({ capabilities: { quotaMode: "offline" } }), "offline");
+    assert.equal(resolveHarnessAutoRefreshTier({ supportsOfflineQuota: true }), "offline");
+  });
+
+  it("identifies skippable snapshots and earliest post-observation resetsAt", () => {
+    assert.equal(isSnapshotAutoRefreshSkippable(null), false);
+    assert.equal(isSnapshotAutoRefreshSkippable({ state: "ok" }), false);
+    assert.equal(isSnapshotAutoRefreshSkippable({ state: "rate_limited" }), false);
+    assert.equal(isSnapshotAutoRefreshSkippable({ state: "unsupported" }), true);
+    assert.equal(isSnapshotAutoRefreshSkippable({ state: "error", errorKind: "auth" }), true);
+    assert.equal(isSnapshotAutoRefreshSkippable({ state: "error", errorKind: "retired" }), true);
+
+    assert.equal(
+      resolveAutoRefreshResetsAt({
+        state: "exhausted",
+        checkedAt: "2026-12-16T00:00:00.000Z",
+        resetsAt: "2026-12-16T00:02:00.000Z",
+      }),
+      "2026-12-16T00:02:00.000Z",
+    );
+    assert.equal(
+      resolveAutoRefreshResetsAt({
+        state: "rate_limited",
+        checkedAt: "2026-12-16T00:00:00.000Z",
+        resetsAt: "2026-12-16T00:01:30.000Z",
+      }),
+      "2026-12-16T00:01:30.000Z",
+    );
+    assert.equal(
+      resolveAutoRefreshResetsAt({
+        state: "exhausted",
+        checkedAt: "2026-12-16T00:02:00.000Z",
+        resetsAt: "2026-12-16T00:01:00.000Z",
+      }),
+      null,
+    );
+    assert.equal(
+      resolveAutoRefreshResetsAt({
+        state: "ok",
+        source: "adapter-query",
+        checkedAt: "2026-12-16T00:00:00.000Z",
+        windows: [
+          { key: "7d", usedPercent: 100, resetsAt: "2026-12-17T00:00:00.000Z" },
+          { key: "5h", usedPercent: 100, resetsAt: "2026-12-16T01:00:00.000Z" },
+        ],
+      }),
+      "2026-12-16T01:00:00.000Z",
+    );
+    assert.equal(
+      resolveAutoRefreshResetsAt({
+        state: "unsupported",
+        checkedAt: "2026-12-16T00:00:00.000Z",
+        resetsAt: "2026-12-16T00:05:00.000Z",
+      }),
+      null,
+    );
+  });
+
+  it("validates fresh manual quota snapshots, enforces monotonic recordQuotaOverlay, and exposes global provider usage groupBy", () => {
+    const t0 = "2026-12-16T00:00:00.000Z";
+    const t1 = "2026-12-16T00:01:00.000Z";
+    assert.equal(isFreshValidQuotaSnapshot(null, t0), false);
+    assert.equal(isFreshValidQuotaSnapshot({ state: "ok", checkedAt: t0 }, t0), false, "same checkedAt fallback is not fresh");
+    assert.equal(isFreshValidQuotaSnapshot({ state: "ok", checkedAt: t1, stale: true }, t0), false);
+    assert.equal(isFreshValidQuotaSnapshot({ state: "unknown", checkedAt: t1, errorKind: "transient" }, t0), false);
+    assert.equal(isFreshValidQuotaSnapshot({ state: "unsupported", checkedAt: t1 }, t0), false);
+    assert.equal(isFreshValidQuotaSnapshot({ state: "ok", checkedAt: t1 }, t0), true);
+    assert.equal(isFreshValidQuotaSnapshot({ state: "ok", checkedAt: t0 }, null), true);
+
+    const tracker = createQuotaOverlayTracker();
+    const newer = {
+      scope: "account" as const,
+      scopeId: "acc-1",
+      state: "ok" as const,
+      remaining: 90,
+      source: "adapter-query" as const,
+      checkedAt: t1,
+    };
+    const older = {
+      scope: "account" as const,
+      scopeId: "acc-1",
+      state: "low" as const,
+      remaining: 15,
+      source: "adapter-query" as const,
+      checkedAt: t0,
+    };
+    assert.equal(recordQuotaOverlay(tracker, "account", "acc-1", newer), true);
+    assert.equal(recordQuotaOverlay(tracker, "account", "acc-1", older), false, "older response must not overwrite newer snapshot");
+    assert.equal(tracker.entries.get("account:acc-1")?.snapshot?.remaining, 90);
+    assert.equal(recordQuotaOverlay(tracker, "account", "acc-1", null), true, "explicit null clear still succeeds");
+    assert.equal(tracker.entries.get("account:acc-1")?.snapshot, null);
+
+    assert.equal(getUsagePerspectiveConfig("global").groupByOptions.includes("provider"), true);
+
+    // M6/M9: batch refresh includes accounts & harnesses via capabilities.quotaMode or adapterCapabilities fallback and excludes disabled/logged-out/external
+    const batch = selectBatchRefreshQuotaScopes({
+      gateways: [
+        { id: "gw-ok", entryKind: "provider" },
+        { id: "gw-ext", entryKind: "external" },
+        { id: "gw-grp", entryKind: "group" },
+      ],
+      accounts: [
+        { id: "acc-mode-only", targetId: "codex-cli", enabled: true, lastAuthState: "logged-in" },
+        { id: "acc-cap-fallback", targetId: "gemini-cli", enabled: true, lastAuthState: "logged-in" },
+        { id: "acc-disabled", targetId: "codex-cli", enabled: false, lastAuthState: "logged-in" },
+        { id: "acc-logged-out", targetId: "codex-cli", enabled: true, lastAuthState: "logged-out" },
+      ],
+      harnesses: [
+        { id: "h-codex", targetId: "codex-cli", available: true },
+        { id: "h-gemini", targetId: "gemini-cli", available: true },
+        { id: "h-offline", targetId: "codex-cli", available: false },
+      ],
+      gatewayQuotasById: new Map(),
+      harnessQuotasById: new Map(),
+      adaptersByTarget: new Map([
+        ["codex-cli", { capabilities: { quotaMode: "offline" } }],
+      ]),
+      adapterCapabilities: {
+        "gemini-cli": { quotaMode: "manual-online", supportsOfflineQuota: true },
+      },
+    });
+    assert.deepEqual(batch, {
+      gatewayIds: ["gw-ok"],
+      accountIds: ["acc-mode-only", "acc-cap-fallback"],
+      harnessIds: ["h-codex", "h-gemini"],
+    });
+  });
+});
+
+describe("createAutoQuotaScheduler", () => {
+  it("supports two-tier cadence, cache-instant fresh delay, and immediate async stale refresh", async () => {
+    const clock = new FakeClock(Date.parse("2026-12-16T00:05:00.000Z"));
+    const calls: Array<{ key: string; at: number }> = [];
+    const scheduler = createAutoQuotaScheduler({
+      now: clock.now,
+      setTimer: clock.setTimer,
+      clearTimer: clock.clearTimer,
+    });
+
+    const freshOfflineCheckedAt = new Date(clock.nowMs - 10_000).toISOString();
+    const freshOnlineCheckedAt = new Date(clock.nowMs - 60_000).toISOString();
+    const targets: AutoQuotaRefreshTarget[] = [
+      {
+        key: "account:fresh-offline",
+        tier: "offline",
+        checkedAt: freshOfflineCheckedAt,
+        refresh: async () => {
+          calls.push({ key: "account:fresh-offline", at: clock.nowMs });
+          return new Date(clock.nowMs).toISOString();
+        },
+      },
+      {
+        key: "gateway:fresh-online",
+        tier: "online",
+        checkedAt: freshOnlineCheckedAt,
+        refresh: async () => {
+          calls.push({ key: "gateway:fresh-online", at: clock.nowMs });
+          return new Date(clock.nowMs).toISOString();
+        },
+      },
+      {
+        key: "account:uncached",
+        tier: "offline",
+        checkedAt: null,
+        refresh: async () => {
+          calls.push({ key: "account:uncached", at: clock.nowMs });
+          return new Date(clock.nowMs).toISOString();
+        },
+      },
+    ];
+
+    scheduler.setTargets(targets);
+    assert.equal(clock.activeTimerCount, 0, "inactive scheduler keeps zero timers");
+
+    scheduler.setActive(true);
+    assert.equal(calls.length, 0, "first paint does not refresh synchronously");
+    assert.equal(clock.activeTimerCount, 1, "single timer scheduled");
+
+    await clock.advanceBy(0);
+    assert.deepEqual(calls.map((c) => c.key), ["account:uncached"]);
+    assert.equal(clock.activeTimerCount, 1);
+    assert.equal(clock.nextDueDelayMs(), QUOTA_AUTO_REFRESH_OFFLINE_MS - 10_000);
+
+    await clock.advanceBy(QUOTA_AUTO_REFRESH_OFFLINE_MS - 10_000);
+    assert.deepEqual(calls.map((c) => c.key), ["account:uncached", "account:fresh-offline"]);
+
+    // Advance 10s more: account:uncached hits its 60s cadence; gateway:fresh-online still waits until 300s - 60s = 240s.
+    await clock.advanceBy(10_000);
+    assert.deepEqual(calls.map((c) => c.key), ["account:uncached", "account:fresh-offline", "account:uncached"]);
+
+    // Advance 180s more (total 240s elapsed): gateway:fresh-online hits 5m cadence.
+    await clock.advanceBy(QUOTA_AUTO_REFRESH_ONLINE_MS - 60_000 - 60_000);
+    assert.ok(calls.some((c) => c.key === "gateway:fresh-online"), "online target refreshed on 5m tier");
+
+    scheduler.dispose();
+    assert.equal(clock.activeTimerCount, 0);
+  });
+
+  it("pauses with zero timers when inactive, refreshes stale targets immediately on return, and preserves fresh countdown", async () => {
+    const clock = new FakeClock(Date.parse("2026-12-16T01:00:00.000Z"));
+    const calls: string[] = [];
+    const scheduler = createAutoQuotaScheduler({
+      now: clock.now,
+      setTimer: clock.setTimer,
+      clearTimer: clock.clearTimer,
+    });
+
+    scheduler.setTargets([
+      {
+        key: "account:offline-1",
+        tier: "offline",
+        checkedAt: new Date(clock.nowMs).toISOString(),
+        refresh: async () => {
+          calls.push("offline-1");
+          return new Date(clock.nowMs).toISOString();
+        },
+      },
+      {
+        key: "gateway:online-1",
+        tier: "online",
+        checkedAt: new Date(clock.nowMs).toISOString(),
+        refresh: async () => {
+          calls.push("online-1");
+          return new Date(clock.nowMs).toISOString();
+        },
+      },
+    ]);
+    scheduler.setActive(true);
+    assert.equal(clock.activeTimerCount, 1);
+
+    // Go inactive (tab/window hidden)
+    scheduler.setActive(false);
+    assert.equal(clock.activeTimerCount, 0, "hidden state clears timer completely");
+
+    // 90s pass in background: offline (60s) becomes stale; online (300s) still has 210s left
+    await clock.advanceBy(90_000);
+    assert.deepEqual(calls, [], "zero requests while inactive");
+
+    // Return to foreground
+    scheduler.setActive(true);
+    await clock.advanceBy(0);
+    assert.deepEqual(calls, ["offline-1"], "stale target catches up immediately on return");
+    assert.equal(clock.activeTimerCount, 1);
+    assert.equal(clock.nextDueDelayMs(), 60_000, "next due is offline-1 in 60s (online-1 still 210s away)");
+
+    scheduler.dispose();
+  });
+
+  it("catches errors silently with exponential backoff and lets markRefreshed reset cadence and backoff", async () => {
+    const clock = new FakeClock(Date.parse("2026-12-16T02:00:00.000Z"));
+    let shouldFail = true;
+    let calls = 0;
+    const scheduler = createAutoQuotaScheduler({
+      now: clock.now,
+      setTimer: clock.setTimer,
+      clearTimer: clock.clearTimer,
+      intervalsMs: { offline: 10_000 },
+    });
+
+    scheduler.setTargets([
+      {
+        key: "account:flaky",
+        tier: "offline",
+        checkedAt: null,
+        refresh: async () => {
+          calls += 1;
+          if (shouldFail) throw new Error("network down");
+          return new Date(clock.nowMs).toISOString();
+        },
+      },
+    ]);
+    scheduler.setActive(true);
+
+    // First failure -> 60s backoff
+    await clock.advanceBy(0);
+    assert.equal(calls, 1);
+    assert.equal(clock.nextDueDelayMs(), 60_000);
+
+    // Second failure at +60s -> 120s backoff
+    await clock.advanceBy(60_000);
+    assert.equal(calls, 2);
+    assert.equal(clock.nextDueDelayMs(), 120_000);
+
+    // Manual refresh clears backoff & resets timer to normal 10s interval
+    shouldFail = false;
+    scheduler.markRefreshed("account:flaky");
+    assert.equal(clock.nextDueDelayMs(), 10_000);
+
+    await clock.advanceBy(10_000);
+    assert.equal(calls, 3);
+    assert.equal(clock.nextDueDelayMs(), 10_000);
+
+    scheduler.dispose();
+  });
+
+  it("enforces maxConcurrency, single-flight dedupe, and wakes at resetsAt", async () => {
+    const clock = new FakeClock(Date.parse("2026-12-16T03:00:00.000Z"));
+    const started: string[] = [];
+    const resolvers = new Map<string, () => void>();
+    const scheduler = createAutoQuotaScheduler({
+      maxConcurrency: 2,
+      now: clock.now,
+      setTimer: clock.setTimer,
+      clearTimer: clock.clearTimer,
+    });
+
+    const mkTarget = (key: string): AutoQuotaRefreshTarget => ({
+      key,
+      tier: "online",
+      checkedAt: null,
+      refresh: () =>
+        new Promise<string>((resolve) => {
+          started.push(key);
+          resolvers.set(key, () => resolve(new Date(clock.nowMs).toISOString()));
+        }),
+    });
+
+    scheduler.setTargets([
+      mkTarget("k1"),
+      mkTarget("k1"), // duplicate key must be deduped
+      mkTarget("k2"),
+      mkTarget("k3"),
+      {
+        key: "k-reset",
+        tier: "online",
+        checkedAt: new Date(clock.nowMs).toISOString(),
+        resetsAt: new Date(clock.nowMs + 25_000).toISOString(),
+        refresh: async () => {
+          started.push("k-reset");
+          return new Date(clock.nowMs).toISOString();
+        },
+      },
+    ]);
+    scheduler.setActive(true);
+
+    await clock.advanceBy(0);
+    assert.deepEqual(started, ["k1", "k2"]);
+    assert.equal(clock.activeTimerCount, 0, "no timer while concurrency slots are full");
+
+    resolvers.get("k1")!();
+    await flushMicrotasks();
+    await clock.advanceBy(0);
+    assert.deepEqual(started, ["k1", "k2", "k3"]);
+
+    resolvers.get("k2")!();
+    resolvers.get("k3")!();
+    await flushMicrotasks();
+    assert.equal(clock.nextDueDelayMs(), 25_000, "schedules early wakeup at resetsAt");
+
+    await clock.advanceBy(25_000);
+    assert.deepEqual(started, ["k1", "k2", "k3", "k-reset"]);
+
+    scheduler.dispose();
+  });
+});
+
+describe("useAutoQuotaRefresh, preferencesReady, and QuotaAutoRefreshSettingRow", () => {
+  it("gates polling on preferencesReady, dual visibility (document.hidden + shell.visibility), and quotaAutoRefresh toggle", async () => {
+    await withFakeDom(async ({ doc, container }) => {
+      const clock = new FakeClock(Date.parse("2026-12-16T04:00:00.000Z"));
+      const origSetTimeout = globalThis.setTimeout;
+      const origClearTimeout = globalThis.clearTimeout;
+      const origDateNow = Date.now;
+      (globalThis as unknown as Record<string, unknown>).setTimeout = clock.setTimer;
+      (globalThis as unknown as Record<string, unknown>).clearTimeout = clock.clearTimer;
+      Date.now = clock.now;
+
+      let resolvePrefs!: (prefs: UiPreferences) => void;
+      const eventListeners = new Map<string, Set<(payload: unknown) => void>>();
+      const prefListeners = new Set<(prefs: UiPreferences) => void>();
+      let currentPrefs: UiPreferences = { ...DEFAULT_UI_PREFERENCES, quotaAutoRefresh: true };
+
+      const bridge: UiBridge = {
+        nodeId: "local",
+        platform: "darwin",
+        invoke: async <T,>() => ({}) as T,
+        onEvent(name, handler) {
+          let set = eventListeners.get(name);
+          if (!set) {
+            set = new Set();
+            eventListeners.set(name, set);
+          }
+          set.add(handler);
+          return () => set?.delete(handler);
+        },
+        getPreferences: () => new Promise<UiPreferences>((resolve) => { resolvePrefs = resolve; }),
+        setPreferences: async (patch) => {
+          currentPrefs = { ...currentPrefs, ...patch };
+          for (const cb of prefListeners) cb(currentPrefs);
+          return currentPrefs;
+        },
+        onPreferencesChange(handler) {
+          prefListeners.add(handler);
+          return () => prefListeners.delete(handler);
+        },
+        openExternal: async () => undefined,
+      };
+
+      const refreshes: number[] = [];
+      let latestReady = false;
+      const targetCheckedAt = new Date(clock.nowMs - 120_000).toISOString();
+
+      function Harness() {
+        const { preferencesReady } = useUiPreferences();
+        latestReady = preferencesReady;
+        useAutoQuotaRefresh({
+          active: true,
+          targets: [
+            {
+              key: "account:a1",
+              tier: "offline",
+              checkedAt: targetCheckedAt,
+              refresh: async () => {
+                refreshes.push(clock.nowMs);
+                return new Date(clock.nowMs).toISOString();
+              },
+            },
+          ],
+        });
+        return null;
+      }
+
+      const root = createRoot(container as unknown as Element);
+      try {
+        await act(async () => {
+          root.render(
+            <UiBridgeProvider bridge={bridge} scrollbars="native">
+              <Harness />
+            </UiBridgeProvider>,
+          );
+          await flushMicrotasks();
+        });
+
+        // While getPreferences() is still pending, preferencesReady is false -> zero requests / zero timers.
+        assert.equal(latestReady, false);
+        await clock.advanceBy(1_000);
+        assert.equal(refreshes.length, 0);
+
+        // Resolve preferences with quotaAutoRefresh: false -> still zero requests.
+        currentPrefs = { ...DEFAULT_UI_PREFERENCES, quotaAutoRefresh: false };
+        await act(async () => {
+          resolvePrefs(currentPrefs);
+          await flushMicrotasks();
+        });
+        assert.equal(latestReady, true);
+        await clock.advanceBy(120_000);
+        assert.equal(refreshes.length, 0, "disabled switch prevents any automatic refresh");
+
+        // Enable switch -> stale target catches up immediately.
+        await act(async () => {
+          await bridge.setPreferences({ quotaAutoRefresh: true });
+          await flushMicrotasks();
+        });
+        await clock.advanceBy(0);
+        assert.equal(refreshes.length, 1);
+
+        // Hide via document.hidden -> pauses completely.
+        await act(async () => {
+          doc.hidden = true;
+          doc.dispatchEvent({ type: "visibilitychange" });
+          await flushMicrotasks();
+        });
+        await clock.advanceBy(120_000);
+        assert.equal(refreshes.length, 1, "document.hidden pauses polling");
+
+        // Show via document.hidden = false -> stale target refreshes immediately.
+        await act(async () => {
+          doc.hidden = false;
+          doc.dispatchEvent({ type: "visibilitychange" });
+          await flushMicrotasks();
+        });
+        await clock.advanceBy(0);
+        assert.equal(refreshes.length, 2);
+
+        // Hide via Electron shell.visibility -> pauses completely.
+        await act(async () => {
+          for (const cb of eventListeners.get("shell.visibility") ?? []) cb({ visible: false });
+          await flushMicrotasks();
+        });
+        await clock.advanceBy(120_000);
+        assert.equal(refreshes.length, 2, "shell.visibility hidden pauses polling");
+
+        // Restore via Electron shell.visibility -> stale target refreshes immediately.
+        await act(async () => {
+          for (const cb of eventListeners.get("shell.visibility") ?? []) cb({ visible: true });
+          await flushMicrotasks();
+        });
+        await clock.advanceBy(0);
+        assert.equal(refreshes.length, 3);
+      } finally {
+        await act(async () => { root.unmount(); });
+        globalThis.setTimeout = origSetTimeout;
+        globalThis.clearTimeout = origClearTimeout;
+        Date.now = origDateNow;
+      }
+    });
+  });
+
+  it("sets preferencesReady true immediately when bridge is absent and defaults quotaAutoRefresh to true", async () => {
+    await withFakeDom(async ({ container }) => {
+      let observedReady = false;
+      let observedAuto: boolean | undefined;
+
+      function Probe() {
+        const { preferences, preferencesReady } = useUiPreferences();
+        observedReady = preferencesReady;
+        observedAuto = preferences.quotaAutoRefresh;
+        return null;
+      }
+
+      const root = createRoot(container as unknown as Element);
+      try {
+        await act(async () => {
+          root.render(
+            <UiBridgeProvider bridge={null} scrollbars="native">
+              <Probe />
+            </UiBridgeProvider>,
+          );
+          await flushMicrotasks();
+        });
+        assert.equal(observedReady, true);
+        assert.equal(observedAuto, true);
+      } finally {
+        await act(async () => { root.unmount(); });
+      }
+    });
+  });
+
+  it("recovers preferencesReady when getPreferences rejects and honors initial dataset.spViewHidden", async () => {
+    await withFakeDom(async ({ doc, container }) => {
+      const clock = new FakeClock(Date.parse("2026-12-16T05:00:00.000Z"));
+      const origSetTimeout = globalThis.setTimeout;
+      const origClearTimeout = globalThis.clearTimeout;
+      const origDateNow = Date.now;
+      (globalThis as unknown as Record<string, unknown>).setTimeout = clock.setTimer;
+      (globalThis as unknown as Record<string, unknown>).clearTimeout = clock.clearTimer;
+      Date.now = clock.now;
+
+      doc.documentElement.dataset.spViewHidden = "true";
+      const eventListeners = new Map<string, Set<(payload: unknown) => void>>();
+      const bridge: UiBridge = {
+        nodeId: "local",
+        platform: "darwin",
+        invoke: async <T,>() => ({}) as T,
+        onEvent(name, handler) {
+          let set = eventListeners.get(name);
+          if (!set) {
+            set = new Set();
+            eventListeners.set(name, set);
+          }
+          set.add(handler);
+          return () => set?.delete(handler);
+        },
+        getPreferences: async () => { throw new Error("bridge offline"); },
+        setPreferences: async (patch) => ({ ...DEFAULT_UI_PREFERENCES, ...patch }),
+        onPreferencesChange: () => () => undefined,
+        openExternal: async () => undefined,
+      };
+
+      let observedReady = false;
+      let calls = 0;
+
+      function Probe() {
+        observedReady = useUiPreferences().preferencesReady;
+        useAutoQuotaRefresh({
+          active: true,
+          targets: [
+            {
+              key: "harness:codex",
+              tier: "offline",
+              checkedAt: null,
+              refresh: async () => {
+                calls += 1;
+                return new Date(clock.nowMs).toISOString();
+              },
+            },
+          ],
+        });
+        return null;
+      }
+
+      const root = createRoot(container as unknown as Element);
+      try {
+        await act(async () => {
+          root.render(
+            <UiBridgeProvider bridge={bridge} scrollbars="native">
+              <Probe />
+            </UiBridgeProvider>,
+          );
+          await flushMicrotasks();
+        });
+        assert.equal(observedReady, true, "preferencesReady flips true even if getPreferences rejects");
+        await clock.advanceBy(120_000);
+        assert.equal(calls, 0, "initial dataset.spViewHidden='true' prevents polling");
+
+        await act(async () => {
+          for (const cb of eventListeners.get("shell.visibility") ?? []) cb({ visible: true });
+          await flushMicrotasks();
+        });
+        await clock.advanceBy(0);
+        assert.equal(calls, 1, "shell.visibility visible=true resumes polling");
+      } finally {
+        await act(async () => { root.unmount(); });
+        globalThis.setTimeout = origSetTimeout;
+        globalThis.clearTimeout = origClearTimeout;
+        Date.now = origDateNow;
+      }
+    });
+  });
+
+  it("renders QuotaAutoRefreshSettingRow in zh-CN/en and persists toggles via bridge.setPreferences", async () => {
+    const prevLocale = i18n.get();
+    try {
+      await withFakeDom(async ({ container }) => {
+        let currentPrefs: UiPreferences = { ...DEFAULT_UI_PREFERENCES, quotaAutoRefresh: true };
+        const patches: Partial<UiPreferences>[] = [];
+        const prefListeners = new Set<(prefs: UiPreferences) => void>();
+        const bridge: UiBridge = {
+          nodeId: "local",
+          platform: "darwin",
+          invoke: async <T,>() => ({}) as T,
+          onEvent: () => () => undefined,
+          getPreferences: async () => currentPrefs,
+          setPreferences: async (patch) => {
+            patches.push(patch);
+            currentPrefs = { ...currentPrefs, ...patch };
+            for (const cb of prefListeners) cb(currentPrefs);
+            return currentPrefs;
+          },
+          onPreferencesChange(handler) {
+            prefListeners.add(handler);
+            return () => prefListeners.delete(handler);
+          },
+          openExternal: async () => undefined,
+        };
+
+        const root = createRoot(container as unknown as Element);
+        try {
+          i18n.set("zh-CN");
+          await act(async () => {
+            root.render(
+              <UiBridgeProvider bridge={bridge} scrollbars="native">
+                <QuotaAutoRefreshSettingRow />
+              </UiBridgeProvider>,
+            );
+            await flushMicrotasks();
+          });
+
+          const row = container.findAll((el) => el.getAttribute("data-setting-row") === "quotaAutoRefresh")[0];
+          assert.ok(row, "expected quotaAutoRefresh setting row");
+          assert.match(row.textContent, /自动刷新剩余额度/);
+          assert.match(row.textContent, /每 60 秒.*每 5 分钟/);
+          const input = row.findAll((el) => el.tagName === "INPUT")[0];
+          assert.ok(input);
+          assert.equal(input.checked, true);
+
+          await act(async () => {
+            toggleCheckbox(input, false);
+            await flushMicrotasks();
+          });
+          assert.deepEqual(patches, [{ quotaAutoRefresh: false }]);
+          assert.equal(input.checked, false);
+
+          // English copy
+          i18n.set("en");
+          await act(async () => {
+            await bridge.setPreferences({ locale: "en", quotaAutoRefresh: true });
+            await flushMicrotasks();
+          });
+          assert.match(row.textContent, /Auto-Refresh Remaining Quota/);
+          assert.match(row.textContent, /60s.*5m/);
+          assert.equal(input.checked, true);
+
+          // StandaloneSettingsPanel includes row by default and omits when showQuotaAutoRefresh={false}
+          await act(async () => {
+            root.render(
+              <UiBridgeProvider bridge={bridge} scrollbars="native">
+                <StandaloneSettingsPanel />
+              </UiBridgeProvider>,
+            );
+            await flushMicrotasks();
+          });
+          assert.equal(
+            container.findAll((el) => el.getAttribute("data-setting-row") === "quotaAutoRefresh").length,
+            1,
+          );
+
+          await act(async () => {
+            root.render(
+              <UiBridgeProvider bridge={bridge} scrollbars="native">
+                <StandaloneSettingsPanel showQuotaAutoRefresh={false} />
+              </UiBridgeProvider>,
+            );
+            await flushMicrotasks();
+          });
+          assert.equal(
+            container.findAll((el) => el.getAttribute("data-setting-row") === "quotaAutoRefresh").length,
+            0,
+          );
+        } finally {
+          await act(async () => { root.unmount(); });
+        }
+      });
+    } finally {
+      i18n.set(prevLocale);
+    }
+  });
+});

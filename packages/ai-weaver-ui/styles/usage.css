@@ -873,6 +873,22 @@
   .sp-usage-filter-item {
     max-width: none;
   }
+
+  .sp-usage-row-cell {
+    flex-wrap: wrap;
+    align-items: flex-start;
+    row-gap: 4px;
+  }
+
+  .sp-usage-row-btn {
+    flex: 1 1 100%;
+    width: 100%;
+  }
+
+  .sp-usage-row-extra {
+    max-width: 100%;
+    flex-wrap: wrap;
+  }
 }
 
 @media (max-width: 520px) {

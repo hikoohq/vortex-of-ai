@@ -830,3 +830,64 @@ test("quick feedback closes on navigation and disabling the rail and cannot open
   assert.equal(await isOpen(), false);
   assert.equal((await open()).quickFeedbackOpen, false);
 });
+
+test("preload caches latest shell.visibility event for late subscribers and mirrors spViewHidden dataset", async () => {
+  const preload = await readFile(new URL("./preload.cjs", import.meta.url), "utf8");
+  const ipcListeners = new Map<string, Array<(event: unknown, ...args: unknown[]) => void>>();
+  let exposed: ShellHostBridge | undefined;
+  const dataset: Record<string, string> = {};
+  const sandboxElectron = {
+    contextBridge: {
+      exposeInMainWorld(name: string, api: ShellHostBridge) {
+        if (name === VORTEX_BRIDGE_GLOBAL) exposed = api;
+      },
+    },
+    ipcRenderer: {
+      on(channel: string, listener: (event: unknown, ...args: unknown[]) => void) {
+        const list = ipcListeners.get(channel) ?? [];
+        list.push(listener);
+        ipcListeners.set(channel, list);
+      },
+      removeListener() {},
+      invoke: async () => undefined,
+    },
+  };
+  runInNewContext(preload, {
+    exports: {},
+    module: { exports: {} },
+    require: (id: string) => {
+      if (id === "electron") return sandboxElectron;
+      throw new Error(`Unexpected require: ${id}`);
+    },
+    process: { argv: [], platform: "darwin" },
+    document: { documentElement: { dataset } },
+    queueMicrotask,
+    console,
+  });
+  assert.ok(exposed, "expected preload to expose __vortexShell");
+
+  // Main process emits hidden mount visibility BEFORE React mounts/subscribes.
+  for (const listener of ipcListeners.get(SKY_IPC.EVENT) ?? []) {
+    listener({}, "shell.visibility", { visible: false });
+  }
+  assert.equal(dataset.spViewHidden, "true", "mirrors hidden state synchronously to dataset");
+
+  // Multiple late subscribers (UiBridgeProvider + useAutoQuotaRefresh) both receive latest visibility.
+  const seenA: unknown[] = [];
+  const seenB: unknown[] = [];
+  const unsubA = exposed.onEvent("shell.visibility", (payload) => seenA.push(payload));
+  const unsubB = exposed.onEvent("shell.visibility", (payload) => seenB.push(payload));
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.deepEqual(seenA, [{ visible: false }]);
+  assert.deepEqual(seenB, [{ visible: false }]);
+
+  // Later show event updates dataset and delivers to live subscribers.
+  for (const listener of ipcListeners.get(SKY_IPC.EVENT) ?? []) {
+    listener({}, "shell.visibility", { visible: true });
+  }
+  assert.equal(dataset.spViewHidden, "false");
+  assert.deepEqual(seenA, [{ visible: false }, { visible: true }]);
+  assert.deepEqual(seenB, [{ visible: false }, { visible: true }]);
+  unsubA();
+  unsubB();
+});

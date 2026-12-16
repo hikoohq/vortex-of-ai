@@ -48,6 +48,7 @@ function readInitialPreferences(): UiPreferences {
     aiContextBadgeIcon: normalizeAiContextBadgeIcon(ds?.spAiContextIcon),
     chatImageLimit: DEFAULT_CHAT_IMAGE_LIMIT,
     showEvalDistillActions: false,
+    quotaAutoRefresh: true,
     confirmBeforeSave: true,
     feedbackOrb: true,
   };
@@ -55,6 +56,7 @@ function readInitialPreferences(): UiPreferences {
 
 interface UiPreferencesContextValue {
   readonly preferences: UiPreferences;
+  readonly preferencesReady: boolean;
   setPreferences(patch: Partial<UiPreferences>): Promise<UiPreferences>;
 }
 
@@ -63,6 +65,7 @@ interface UiPreferencesContextValue {
 const UiBridgeContext = createContext<UiBridge | null>(null);
 const UiPreferencesContext = createContext<UiPreferencesContextValue>({
   preferences: readInitialPreferences(),
+  preferencesReady: true,
   setPreferences: async (patch) => ({ ...readInitialPreferences(), ...patch }),
 });
 
@@ -203,6 +206,7 @@ export function UiBridgeProvider({
   const [preferences, setPreferencesState] = useState<UiPreferences>(
     readInitialPreferences,
   );
+  const [preferencesReady, setPreferencesReady] = useState<boolean>(() => !bridge);
   const prefsRef = useRef(preferences);
   prefsRef.current = preferences;
   const appliedRef = useRef(false);
@@ -216,13 +220,23 @@ export function UiBridgeProvider({
   }, []);
 
   useEffect(() => {
-    if (!bridge) return;
+    if (!bridge) {
+      setPreferencesReady(true);
+      return;
+    }
+    setPreferencesReady(false);
     let active = true;
     const sync = (next: UiPreferences) => {
       if (active) commit(next);
     };
 
-    void bridge.getPreferences().then(sync).catch(() => undefined);
+    void bridge
+      .getPreferences()
+      .then(sync)
+      .catch(() => undefined)
+      .finally(() => {
+        if (active) setPreferencesReady(true);
+      });
     const unsubscribe = bridge.onPreferencesChange(sync);
     // Embedded pages hear when the shell hides them; theme.css pauses animations while hidden.
     const unsubscribeVisibility = bridge.onEvent("shell.visibility", (payload) => {
@@ -290,8 +304,8 @@ export function UiBridgeProvider({
   );
 
   const preferencesValue = useMemo<UiPreferencesContextValue>(
-    () => ({ preferences, setPreferences }),
-    [preferences, setPreferences],
+    () => ({ preferences, preferencesReady, setPreferences }),
+    [preferences, preferencesReady, setPreferences],
   );
 
   return (
@@ -316,10 +330,11 @@ export function useUiBridge(): UiBridge | null {
 
 export function useUiPreferences(): {
   preferences: UiPreferences;
+  preferencesReady: boolean;
   setPreferences: (patch: Partial<UiPreferences>) => Promise<UiPreferences>;
 } {
-  const { preferences, setPreferences } = useContext(UiPreferencesContext);
-  return { preferences, setPreferences };
+  const { preferences, preferencesReady, setPreferences } = useContext(UiPreferencesContext);
+  return { preferences, preferencesReady, setPreferences };
 }
 
 export function useUiEvent<T = unknown>(
