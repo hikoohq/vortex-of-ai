@@ -11,6 +11,7 @@ import {
   parseContextWindowTokensInput,
   resolveContextWindowFieldState,
   resolveModelCandidates,
+  resolveModelCatalogGrouping,
   resolvePreferredGatewayDefaultModel,
   resolveReasoningEffortOptions,
   shouldProbeHarnessModels,
@@ -81,6 +82,32 @@ describe("Phase 2B model and reasoningEffort linkage helpers", () => {
       modelOverride: true,
     });
     assert.deepEqual(degraded, []);
+  });
+
+  it("uses declared engine grouping and groups gateway catalogs only across distinct providers", () => {
+    const discovered: HarnessesListModelsResult = {
+      grouping: "provider",
+      models: [{ id: "one", providerId: "provider-one" }, { id: "two", providerId: "provider-two" }],
+      source: "protocol",
+    };
+    assert.equal(resolveModelCatalogGrouping({ supplyMode: "native", discovered }), "provider");
+    assert.equal(resolveModelCatalogGrouping({ supplyMode: "account", discovered: { ...discovered, grouping: undefined } }), "none");
+    assert.equal(resolveModelCatalogGrouping({ supplyMode: "account", discovered: { models: [], degraded: true } }), "none");
+
+    const gateway = {
+      entryKind: "group" as const,
+      defaultModel: "one",
+      models: [
+        { id: "one", providerId: "source-one", providerName: " Primary " },
+        { id: "alias", providerName: "primary" },
+        { id: "two", providerId: " source-two ", providerName: " " },
+      ],
+    };
+    const candidates = resolveModelCandidates({ supplyMode: "gateway", gateway });
+    assert.deepEqual(candidates.map(({ providerId }) => providerId), ["Primary", "primary", "source-two"]);
+    assert.equal(resolveModelCatalogGrouping({ supplyMode: "gateway", gateway, candidates }), "provider");
+    assert.equal(resolveModelCatalogGrouping({ supplyMode: "gateway", gateway, candidates: candidates.slice(0, 2) }), "none");
+    assert.equal(resolveModelCatalogGrouping({ supplyMode: "gateway", gateway: { ...gateway, entryKind: "provider" }, candidates }), "none");
   });
 
   it("disables model and effort overrides when adapter modelOverride is false without losing saved value", () => {
@@ -198,6 +225,31 @@ describe("Phase 2B model and reasoningEffort linkage helpers", () => {
     );
   });
 
+  it("offers clearing a saved effort on an unsupported model and stops at an empty catalog declaration", () => {
+    const discovered: HarnessesListModelsResult = {
+      models: [{ id: "claude-haiku", reasoningEfforts: [] }],
+      reasoningEfforts: ["high"],
+      source: "protocol",
+    };
+    const candidates = resolveModelCandidates({ supplyMode: "native", discovered });
+    const capabilities = { reasoningEfforts: ["high"] };
+    const modelEffort = resolveReasoningEffortOptions({
+      model: "claude-haiku", currentValue: "high", candidates, discovered, capabilities,
+    });
+    assert.equal(modelEffort.mode, "unsupported");
+    assert.equal(modelEffort.unsupportedCurrent, true);
+    assert.equal(modelEffort.disabled, false);
+    assert.deepEqual(modelEffort.supported, []);
+    assert.deepEqual(modelEffort.options.map(({ value }) => value), ["", "high"]);
+
+    const catalogEffort = resolveReasoningEffortOptions({
+      model: "undeclared", candidates, discovered: { ...discovered, reasoningEfforts: [] }, capabilities,
+    });
+    assert.deepEqual(catalogEffort, {
+      mode: "unsupported", supported: [], options: [], unsupportedCurrent: false, disabled: true,
+    });
+  });
+
   it("gates harness model probing strictly by supplyMode, capability, and required identifiers", () => {
     assert.equal(shouldProbeHarnessModels({ supplyMode: "native", harnessId: "codex", capabilities: { modelOverride: true } }), true);
     assert.equal(shouldProbeHarnessModels({ supplyMode: "account", harnessId: "codex", accountId: "acc-1", capabilities: { modelOverride: true } }), true);
@@ -243,8 +295,10 @@ describe("Phase 2B model and reasoningEffort linkage helpers", () => {
       routeCount: 2,
       virtualModelCount: 2,
       aggregatedModels: [
-        { id: "deepseek-chat", contextLength: 131072, protocols: ["openai-chat"] as const },
-        { id: "claude-sonnet-4-6", displayName: "Sonnet 4.6", contextLength: 200000, protocols: ["anthropic-messages"] as const },
+        { id: "deepseek-chat", providerId: "deepseek", providerName: "DeepSeek",
+          contextLength: 131072, protocols: ["openai-chat"] as const },
+        { id: "claude-sonnet-4-6", providerId: "anthropic", providerName: "Anthropic", displayName: "Sonnet 4.6",
+          contextLength: 200000, protocols: ["anthropic-messages"] as const },
       ],
     };
     const defaultProvider = {
@@ -271,6 +325,7 @@ describe("Phase 2B model and reasoningEffort linkage helpers", () => {
 
     const models = extractGatewayModelCandidates(customGroup, ["anthropic-messages"]);
     assert.deepEqual(models.map((m) => m.id), ["claude-sonnet-4-6", "deepseek-chat"]);
+    assert.deepEqual(models.map((m) => m.providerId), ["Anthropic", "DeepSeek"]);
     assert.equal(models[0]?.contextLength, 200000);
     assert.equal(models[0]?.recommended, true);
     assert.equal(models[1]?.contextLength, 131072);

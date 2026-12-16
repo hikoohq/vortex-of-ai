@@ -3,16 +3,16 @@ import { readFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
-import { createElement } from "react";
+import { act, createElement, useState } from "react";
+import { createRoot } from "react-dom/client";
 import { renderToStaticMarkup } from "react-dom/server";
 import {
   CascadingModelSelect,
   ModelEffortCascader,
   filterCascadingModels,
-  inferModelGroup,
   normalizeCascadingModelOptions,
   partitionCascadingModels,
-  resolveCascadingEnterAction,
+  resolveCascadingViewMode,
   resolveDerivedInheritedBaseDefaults,
   toCascadingModelOptions,
   type CascadingModelOption,
@@ -27,129 +27,64 @@ import { resolveQuickDerivePreviewModel } from "./quick-derive-identity-dialog.j
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 
-describe("CascadingModelSelect pure grouping & search helpers", () => {
-  it("infers provider and model families cleanly and preserves explicit group names", () => {
-    assert.equal(inferModelGroup("claude-sonnet-4-5"), "Anthropic");
-    assert.equal(inferModelGroup("gpt-5"), "OpenAI");
-    assert.equal(inferModelGroup("o3-mini"), "OpenAI");
-    assert.equal(inferModelGroup("gemini-2.5-pro"), "Google");
-    assert.equal(inferModelGroup("deepseek-r1"), "DeepSeek");
-    assert.equal(inferModelGroup("anthropic/claude-opus-4"), "Anthropic");
-    assert.equal(inferModelGroup("openai/gpt-4.1"), "OpenAI");
-    assert.equal(inferModelGroup("custom-model", "My Custom Vendor"), "My Custom Vendor");
-    assert.equal(inferModelGroup("custom-model", "xai"), "xAI");
-  });
-
-  it("partitions multi-vendor lists into two-column groups and degrades single-group catalogs to singleColumn", () => {
-    const multi: CascadingModelOption[] = [
-      { id: "claude-sonnet-4-5", contextLength: 200_000, isDefault: true },
-      { id: "gpt-5", contextLength: 400_000 },
-      { id: "gemini-2.5-pro", contextLength: 1_000_000 },
-      { id: "mystery-model-1" },
+describe("CascadingModelSelect pure grouping, Plan A view modes & search helpers", () => {
+  it("never guesses vendors from model prefixes; only groups when grouping === 'provider' and >= 2 real providers", () => {
+    const mixedIds: CascadingModelOption[] = [
+      { id: "claude-sonnet-4-5", contextLength: 200_000, isDefault: true, reasoningEfforts: ["low", "high"] },
+      { id: "gpt-5", contextLength: 400_000, reasoningEfforts: ["medium", "high"] },
+      { id: "gemini-2.5-pro", contextLength: 1_000_000, reasoningEfforts: [] },
+      { id: "anthropic/claude-opus-4" },
     ];
-    const part = partitionCascadingModels(multi);
-    assert.equal(part.singleColumn, false);
+    // Default grouping = "none" => 0 fake vendor buckets
+    const nonePart = partitionCascadingModels(mixedIds);
+    assert.equal(nonePart.providerGrouped, false);
+    assert.equal(nonePart.groups.length, 0);
+    assert.equal(nonePart.flat[0]?.contextBadge, "200K");
+    assert.equal(nonePart.flat[2]?.contextBadge, "1M");
+
+    // grouping = "provider" with < 2 real providers => degrades cleanly to single column
+    const singleProvider = partitionCascadingModels(
+      [
+        { id: "claude-sonnet-4-5", group: "Anthropic" },
+        { id: "claude-opus-4", group: "anthropic" },
+      ],
+      "provider",
+    );
+    assert.equal(singleProvider.providerGrouped, false);
+    assert.equal(singleProvider.groups.length, 0);
+
+    // grouping = "provider" with >= 2 real providers => two-column real provider buckets
+    const multiProvider = partitionCascadingModels(
+      [
+        { id: "claude-sonnet-4-5", group: "Anthropic" },
+        { id: "gpt-5", group: "OpenAI" },
+        { id: "gemini-2.5-pro", group: "Google" },
+        { id: "mystery-model-1" },
+      ],
+      "provider",
+    );
+    assert.equal(multiProvider.providerGrouped, true);
     assert.deepEqual(
-      part.groups.map((g) => g.label),
+      multiProvider.groups.map((g) => g.label),
       ["Anthropic", "OpenAI", "Google", "其他模型"],
     );
-    assert.equal(part.flat[0]?.contextBadge, "200K");
-    assert.equal(part.flat[2]?.contextBadge, "1M");
 
-    const single = partitionCascadingModels([
-      { id: "claude-sonnet-4-5" },
-      { id: "claude-opus-4" },
-      { id: "claude-haiku-4" },
-    ]);
-    assert.equal(single.singleColumn, true);
-    assert.equal(single.groups.length, 1);
-    assert.equal(single.groups[0]?.label, "Anthropic");
-
-    // P2-D4: vendor prefix casing merges into a single selectable group
-    const mixedCase = partitionCascadingModels([
-      { id: "acme/test" },
-      { id: "ACME/model" },
-    ]);
-    assert.equal(mixedCase.singleColumn, true);
-    assert.equal(mixedCase.groups.length, 1);
-    assert.deepEqual(
-      mixedCase.groups[0]?.items.map((item) => item.id),
-      ["acme/test", "ACME/model"],
+    // Mode resolution: Model -> Effort vs Provider -> Model vs Single
+    assert.equal(
+      resolveCascadingViewMode({ partition: nonePart, effortEnabled: true }),
+      "model-effort",
     );
-  });
-
-  it("handles Enter key inside forms without unintended submit and respects IME composition (R5)", () => {
-    assert.deepEqual(
-      resolveCascadingEnterAction({
-        isComposing: true,
-        showMenu: true,
-        activeIndex: 0,
-        visibleCount: 2,
-        allowCustom: true,
-        trimmedValue: "gpt-5",
-        hasOnCommit: false,
-      }),
-      { kind: "ignore" },
+    assert.equal(
+      resolveCascadingViewMode({ partition: multiProvider, effortEnabled: true }),
+      "provider-model",
     );
-    assert.deepEqual(
-      resolveCascadingEnterAction({
-        isComposing: false,
-        showMenu: true,
-        activeIndex: 1,
-        visibleCount: 2,
-        allowCustom: true,
-        trimmedValue: "gpt-5",
-        hasOnCommit: false,
+    assert.equal(
+      resolveCascadingViewMode({
+        partition: partitionCascadingModels([{ id: "m-1", reasoningEfforts: [] }]),
+        effortEnabled: true,
+        capabilities: { modelOverride: true, reasoningEfforts: ["high"] },
       }),
-      { kind: "select", index: 1 },
-    );
-    assert.deepEqual(
-      resolveCascadingEnterAction({
-        isComposing: false,
-        showMenu: true,
-        activeIndex: -1,
-        visibleCount: 0,
-        allowCustom: true,
-        trimmedValue: "my-custom-model",
-        hasOnCommit: false,
-      }),
-      { kind: "commit-custom", value: "my-custom-model" },
-    );
-    assert.deepEqual(
-      resolveCascadingEnterAction({
-        isComposing: false,
-        showMenu: false,
-        activeIndex: -1,
-        visibleCount: 0,
-        allowCustom: true,
-        trimmedValue: "my-custom-model",
-        hasOnCommit: true,
-      }),
-      { kind: "commit-custom", value: "my-custom-model" },
-    );
-    assert.deepEqual(
-      resolveCascadingEnterAction({
-        isComposing: false,
-        showMenu: true,
-        activeIndex: -1,
-        visibleCount: 0,
-        allowCustom: true,
-        trimmedValue: "",
-        hasOnCommit: false,
-      }),
-      { kind: "close" },
-    );
-    assert.deepEqual(
-      resolveCascadingEnterAction({
-        isComposing: false,
-        showMenu: false,
-        activeIndex: -1,
-        visibleCount: 0,
-        allowCustom: true,
-        trimmedValue: "gpt-5",
-        hasOnCommit: false,
-      }),
-      { kind: "passthrough" },
+      "single",
     );
   });
 
@@ -208,7 +143,7 @@ describe("CascadingModelSelect pure grouping & search helpers", () => {
     assert.equal(vendorHits[0]?.id, "google/gemini-2.5-pro");
   });
 
-  it("converts ModelCandidateItem[] into CascadingModelOption[] preserving metadata", () => {
+  it("converts ModelCandidateItem[] into CascadingModelOption[] preserving tri-state reasoningEfforts", () => {
     const opts = toCascadingModelOptions(
       [
         {
@@ -219,26 +154,37 @@ describe("CascadingModelSelect pure grouping & search helpers", () => {
           recommended: true,
           reasoningEfforts: ["low", "medium", "high"],
         },
+        {
+          id: "claude-haiku-4-5",
+          reasoningEfforts: [],
+        },
+        {
+          id: "legacy-model",
+        },
       ],
       "gpt-5",
     );
-    assert.equal(opts.length, 1);
+    assert.equal(opts.length, 3);
     assert.equal(opts[0]?.group, "openai");
     assert.equal(opts[0]?.isDefault, true);
     assert.equal(opts[0]?.recommended, true);
     assert.equal(opts[0]?.contextLength, 256_000);
+    assert.deepEqual(opts[0]?.reasoningEfforts, ["low", "medium", "high"]);
+    assert.deepEqual(opts[1]?.reasoningEfforts, [], "empty [] must be preserved distinctly from undefined");
+    assert.equal(opts[2]?.reasoningEfforts, undefined);
   });
 
-  it("renders CascadingModelSelect and ModelEffortCascader with zero native <select> or <datalist>", () => {
+  it("renders Plan A unified ModelEffortCascader with single trigger, effort pill, and zero duplicate effort dropdown", () => {
     const html = renderToStaticMarkup(
       createElement(ModelEffortCascader, {
+        idPrefix: "plan-a",
         modelValue: "claude-sonnet-4-5",
         onModelChange: () => {},
         effortValue: "high",
         onEffortChange: () => {},
         candidates: [
-          { id: "claude-sonnet-4-5", reasoningEfforts: ["low", "medium", "high"] },
-          { id: "gpt-5", reasoningEfforts: ["low", "high"] },
+          { id: "claude-sonnet-4-5", label: "Claude Sonnet 4.5", reasoningEfforts: ["low", "medium", "high"] },
+          { id: "gpt-5", label: "GPT-5", reasoningEfforts: ["low", "high"] },
         ],
         capabilities: { modelOverride: true, reasoningEfforts: ["low", "medium", "high"] },
       }),
@@ -247,6 +193,9 @@ describe("CascadingModelSelect pure grouping & search helpers", () => {
     assert.equal(html.includes("<datalist"), false);
     assert.equal(html.includes('role="combobox"'), true);
     assert.equal(html.includes('data-me-cascader="form"'), true);
+    assert.equal(html.includes('data-me-view="model-effort"'), true);
+    assert.equal(html.includes('data-cmodel-effort-pill="high"'), true);
+    assert.equal(html.includes("plan-a-effort"), false, "Plan A must NOT render duplicate side-by-side effort dropdown");
 
     const inlineHtml = renderToStaticMarkup(
       createElement(CascadingModelSelect, {
@@ -470,6 +419,7 @@ describe("Track 2 TODO #4, #5, #6 UI regressions", () => {
     assert.equal(emptyEffortFormHtml.includes("no-effort"), true);
     assert.equal(emptyEffortFormHtml.includes("t2-empty-effort-effort"), false);
 
+    // Legacy unsupported effort on model-capable engine surfaces inline clear action without a duplicate second dropdown
     const legacyEffortFormHtml = renderToStaticMarkup(
       createElement(ModelEffortCascader, {
         idPrefix: "t2-legacy-effort",
@@ -481,9 +431,10 @@ describe("Track 2 TODO #4, #5, #6 UI regressions", () => {
         capabilities: { modelOverride: true, reasoningEfforts: [] },
       }),
     );
-    assert.equal(legacyEffortFormHtml.includes("no-effort"), false);
-    assert.equal(legacyEffortFormHtml.includes("t2-legacy-effort-effort"), true);
+    assert.equal(legacyEffortFormHtml.includes("no-effort"), true);
+    assert.equal(legacyEffortFormHtml.includes("sp-me-effort-clear-link"), true);
 
+    // Supported effort uses unified Plan A single control (no second dropdown)
     const supportedEffortFormHtml = renderToStaticMarkup(
       createElement(ModelEffortCascader, {
         idPrefix: "t2-supported-effort",
@@ -495,18 +446,36 @@ describe("Track 2 TODO #4, #5, #6 UI regressions", () => {
         capabilities: { modelOverride: true, reasoningEfforts: ["off", "low", "high"] },
       }),
     );
-    assert.equal(supportedEffortFormHtml.includes("no-effort"), false);
-    assert.equal(supportedEffortFormHtml.includes("t2-supported-effort-effort"), true);
+    assert.equal(supportedEffortFormHtml.includes("no-effort"), true);
+    assert.equal(supportedEffortFormHtml.includes('data-me-view="model-effort"'), true);
+    assert.equal(supportedEffortFormHtml.includes("t2-supported-effort-effort"), false);
+
+    // Freeform fallback with non-empty effort and zero candidates preserves editable effort input
+    const freeformEffortFormHtml = renderToStaticMarkup(
+      createElement(ModelEffortCascader, {
+        idPrefix: "t2-freeform-effort",
+        modelValue: "",
+        effortValue: "custom-level",
+        candidates: [],
+        onModelChange: () => {},
+        onEffortChange: () => {},
+        capabilities: { modelOverride: true },
+      }),
+    );
+    assert.equal(freeformEffortFormHtml.includes("no-effort"), false);
+    assert.equal(freeformEffortFormHtml.includes("t2-freeform-effort-effort"), true);
   });
 });
 
 describe("CascadingModelSelect static CSS craft gates", () => {
-  it("has zero hardcoded hex colors and zero transition: all", async () => {
+  it("has zero hardcoded hex colors, zero transition: all, and theme.css tokens only", async () => {
     const cssPath = join(__dirname, "..", "..", "styles", "cascading-model-select.css");
     const css = await readFile(cssPath, "utf8");
     const withoutComments = css.replace(/\/\*[\s\S]*?\*\//g, "");
     assert.equal(/#[0-9a-fA-F]{3,8}\b/.test(withoutComments), false, "must have zero hardcoded hex colors");
     assert.equal(/\btransition\s*:\s*all\b/i.test(withoutComments), false, "must have zero transition: all");
+    assert.equal(withoutComments.includes("--sp-dur-micro"), false, "must use theme.css --sp-duration instead of --sp-dur-micro");
+    assert.equal(withoutComments.includes("--sp-ease-out-fast"), false, "must use theme.css --motion instead of --sp-ease-out-fast");
   });
 
   it("guards narrow mobile containers against horizontal overflow (R12 / UX-2)", async () => {
@@ -515,5 +484,749 @@ describe("CascadingModelSelect static CSS craft gates", () => {
     assert.equal(harnessCss.includes("grid-template-columns: minmax(0, 1fr);"), true);
     assert.equal(workbenchCss.includes(".sp-idw-usage-jump"), true);
     assert.equal(workbenchCss.includes("overflow: hidden;"), true);
+  });
+});
+
+/* ---- Interactive DOM Harness for B1 / B4 / B10 Real Event Regressions ---- */
+
+class CModelFakeNode {
+  nodeType: number;
+  nodeName: string;
+  ownerDocument: CModelFakeDocument | null;
+  parentNode: CModelFakeNode | null = null;
+  childNodes: CModelFakeNode[] = [];
+  private _text = "";
+
+  constructor(nodeType: number, nodeName: string, ownerDocument: CModelFakeDocument | null, text = "") {
+    this.nodeType = nodeType;
+    this.nodeName = nodeName;
+    this.ownerDocument = ownerDocument;
+    this._text = text;
+  }
+
+  get firstChild(): CModelFakeNode | null {
+    return this.childNodes[0] ?? null;
+  }
+  get lastChild(): CModelFakeNode | null {
+    return this.childNodes[this.childNodes.length - 1] ?? null;
+  }
+  get nextSibling(): CModelFakeNode | null {
+    if (!this.parentNode) return null;
+    const idx = this.parentNode.childNodes.indexOf(this);
+    return idx >= 0 ? (this.parentNode.childNodes[idx + 1] ?? null) : null;
+  }
+  get previousSibling(): CModelFakeNode | null {
+    if (!this.parentNode) return null;
+    const idx = this.parentNode.childNodes.indexOf(this);
+    return idx > 0 ? (this.parentNode.childNodes[idx - 1] ?? null) : null;
+  }
+  get parentElement(): CModelFakeElement | null {
+    return this.parentNode instanceof CModelFakeElement ? this.parentNode : null;
+  }
+  get nodeValue(): string {
+    return this._text;
+  }
+  set nodeValue(val: string) {
+    this._text = String(val ?? "");
+  }
+  get textContent(): string {
+    if (this.nodeType === 3 || this.nodeType === 8) return this._text;
+    return this.childNodes.map((child) => child.textContent).join("");
+  }
+  set textContent(val: string) {
+    if (this.nodeType === 3 || this.nodeType === 8) {
+      this._text = String(val ?? "");
+      return;
+    }
+    for (const child of this.childNodes) child.parentNode = null;
+    this.childNodes = [];
+    if (val) this.appendChild(new CModelFakeNode(3, "#text", this.ownerDocument, String(val)));
+  }
+  appendChild<T extends CModelFakeNode>(child: T): T {
+    if (child.parentNode) child.parentNode.removeChild(child);
+    child.parentNode = this;
+    this.childNodes.push(child);
+    return child;
+  }
+  insertBefore<T extends CModelFakeNode>(child: T, ref: CModelFakeNode | null): T {
+    if (!ref) return this.appendChild(child);
+    if (child.parentNode) child.parentNode.removeChild(child);
+    const idx = this.childNodes.indexOf(ref);
+    child.parentNode = this;
+    if (idx < 0) this.childNodes.push(child);
+    else this.childNodes.splice(idx, 0, child);
+    return child;
+  }
+  removeChild<T extends CModelFakeNode>(child: T): T {
+    const idx = this.childNodes.indexOf(child);
+    if (idx >= 0) this.childNodes.splice(idx, 1);
+    child.parentNode = null;
+    return child;
+  }
+  contains(other: CModelFakeNode | null): boolean {
+    let cur: CModelFakeNode | null = other;
+    while (cur) {
+      if (cur === this) return true;
+      cur = cur.parentNode;
+    }
+    return false;
+  }
+}
+
+class CModelFakeElement extends CModelFakeNode {
+  tagName: string;
+  namespaceURI = "http://www.w3.org/1999/xhtml";
+  attributes = new Map<string, string>();
+  style: Record<string, unknown> = {
+    setProperty: () => {},
+    removeProperty: () => {},
+    getPropertyValue: () => "",
+  };
+  dataset: Record<string, string> = {};
+  value = "";
+  selectionStart = 0;
+  selectionEnd = 0;
+  disabled = false;
+  readOnly = false;
+  tabIndex = 0;
+  inert = false;
+  offsetWidth = 360;
+  offsetHeight = 280;
+  private listeners = new Map<string, Set<(event: unknown) => void>>();
+
+  constructor(tagName: string, ownerDocument: CModelFakeDocument, namespaceURI?: string) {
+    super(1, tagName.toUpperCase(), ownerDocument);
+    this.tagName = tagName.toUpperCase();
+    if (namespaceURI) this.namespaceURI = namespaceURI;
+  }
+
+  get children(): CModelFakeElement[] {
+    return this.childNodes.filter((n): n is CModelFakeElement => n instanceof CModelFakeElement);
+  }
+  get isConnected(): boolean {
+    let cur: CModelFakeNode | null = this;
+    while (cur) {
+      if (cur === this.ownerDocument) return true;
+      cur = cur.parentNode;
+    }
+    return false;
+  }
+  get className(): string {
+    return this.attributes.get("class") ?? "";
+  }
+  set className(val: string) {
+    this.attributes.set("class", val);
+  }
+  get classList() {
+    const read = () => new Set((this.attributes.get("class") ?? "").split(/\s+/).filter(Boolean));
+    const write = (set: Set<string>) => {
+      if (set.size === 0) this.attributes.delete("class");
+      else this.attributes.set("class", [...set].join(" "));
+    };
+    return {
+      contains: (name: string) => read().has(name),
+      add: (...names: string[]) => {
+        const set = read();
+        for (const n of names) if (n) set.add(n);
+        write(set);
+      },
+      remove: (...names: string[]) => {
+        const set = read();
+        for (const n of names) set.delete(n);
+        write(set);
+      },
+    };
+  }
+  get id(): string {
+    return this.attributes.get("id") ?? "";
+  }
+  set id(val: string) {
+    this.attributes.set("id", val);
+  }
+  get name(): string {
+    return this.attributes.get("name") ?? "";
+  }
+  set name(val: string) {
+    this.attributes.set("name", String(val ?? ""));
+  }
+  setAttribute(name: string, val: string): void {
+    const str = String(val);
+    this.attributes.set(name, str);
+    if (name === "disabled") this.disabled = true;
+    if (name === "readonly") this.readOnly = true;
+    if (name === "tabindex") this.tabIndex = Number(str);
+  }
+  removeAttribute(name: string): void {
+    this.attributes.delete(name);
+    if (name === "disabled") this.disabled = false;
+    if (name === "readonly") this.readOnly = false;
+    if (name === "tabindex") this.tabIndex = 0;
+  }
+  getAttribute(name: string): string | null {
+    return this.attributes.get(name) ?? null;
+  }
+  hasAttribute(name: string): boolean {
+    return this.attributes.has(name);
+  }
+  matchesSingle(part: string): boolean {
+    const s = part.trim();
+    if (!s) return false;
+    if (s.startsWith(".")) {
+      return s
+        .slice(1)
+        .split(".")
+        .filter(Boolean)
+        .every((cls) => this.classList.contains(cls));
+    }
+    if (s.startsWith("#")) return this.id === s.slice(1);
+    const attrEq = /^\[([^=\]]+)=['"]?([^'"\]]+)['"]?\]$/.exec(s);
+    if (attrEq) return this.getAttribute(attrEq[1]!) === attrEq[2];
+    const attrHas = /^\[([^\]]+)\]$/.exec(s);
+    if (attrHas) return this.hasAttribute(attrHas[1]!);
+    if (s === "button:not(:disabled)") return this.tagName === "BUTTON" && !this.disabled;
+    if (s === 'input:not(:disabled):not([type="hidden"])') {
+      return this.tagName === "INPUT" && !this.disabled && this.getAttribute("type") !== "hidden";
+    }
+    if (s === "select:not(:disabled)") return this.tagName === "SELECT" && !this.disabled;
+    if (s === "textarea:not(:disabled)") return this.tagName === "TEXTAREA" && !this.disabled;
+    if (s === '[tabindex]:not([tabindex="-1"])') {
+      return this.hasAttribute("tabindex") && this.getAttribute("tabindex") !== "-1";
+    }
+    return this.tagName === s.toUpperCase();
+  }
+  matches(selector: string): boolean {
+    return selector.split(",").some((part) => this.matchesSingle(part));
+  }
+  closest(selector: string): CModelFakeElement | null {
+    let cur: CModelFakeNode | null = this;
+    while (cur) {
+      if (cur instanceof CModelFakeElement && cur.matches(selector)) return cur;
+      cur = cur.parentNode;
+    }
+    return null;
+  }
+  addEventListener(type: string, listener: (event: unknown) => void): void {
+    let set = this.listeners.get(type);
+    if (!set) {
+      set = new Set();
+      this.listeners.set(type, set);
+    }
+    set.add(listener);
+  }
+  removeEventListener(type: string, listener: (event: unknown) => void): void {
+    this.listeners.get(type)?.delete(listener);
+  }
+  dispatchEvent(event: { type: string }): boolean {
+    for (const listener of this.listeners.get(event.type) ?? []) listener(event);
+    return true;
+  }
+  focus(): void {
+    if (this.ownerDocument) this.ownerDocument.activeElement = this;
+  }
+  blur(): void {
+    if (this.ownerDocument?.activeElement === this) this.ownerDocument.activeElement = this.ownerDocument.body;
+  }
+  scrollIntoView(opts?: unknown): void {
+    this.ownerDocument?.scrollCalls.push({ el: this, id: this.id, opts });
+  }
+  getBoundingClientRect() {
+    return { top: 40, left: 20, right: 320, bottom: 72, width: 300, height: 32, x: 20, y: 40, toJSON: () => ({}) };
+  }
+  findAll(predicate: (el: CModelFakeElement) => boolean): CModelFakeElement[] {
+    const out: CModelFakeElement[] = [];
+    const walk = (node: CModelFakeNode) => {
+      for (const child of node.childNodes) {
+        if (child instanceof CModelFakeElement) {
+          if (predicate(child)) out.push(child);
+          walk(child);
+        }
+      }
+    };
+    walk(this);
+    return out;
+  }
+  querySelector(selector: string): CModelFakeElement | null {
+    return this.querySelectorAll(selector)[0] ?? null;
+  }
+  querySelectorAll(selector: string): CModelFakeElement[] {
+    return this.findAll((el) => el.matches(selector));
+  }
+}
+
+class CModelFakeDocument extends CModelFakeNode {
+  documentElement: CModelFakeElement;
+  body: CModelFakeElement;
+  activeElement: CModelFakeElement | null = null;
+  defaultView: Record<string, unknown> | null = null;
+  scrollCalls: Array<{ el: CModelFakeElement; id: string; opts: unknown }> = [];
+  private listeners = new Map<string, Set<(event: unknown) => void>>();
+
+  constructor() {
+    super(9, "#document", null);
+    this.documentElement = new CModelFakeElement("html", this);
+    this.documentElement.offsetWidth = 1280;
+    (this.documentElement as unknown as { clientWidth: number }).clientWidth = 1280;
+    this.body = new CModelFakeElement("body", this);
+    this.documentElement.appendChild(this.body);
+    this.appendChild(this.documentElement);
+    this.activeElement = this.body;
+  }
+  createElement(tag: string): CModelFakeElement {
+    return new CModelFakeElement(tag, this);
+  }
+  createElementNS(ns: string, tag: string): CModelFakeElement {
+    return new CModelFakeElement(tag, this, ns);
+  }
+  createTextNode(text: string): CModelFakeNode {
+    return new CModelFakeNode(3, "#text", this, String(text));
+  }
+  createComment(text: string): CModelFakeNode {
+    return new CModelFakeNode(8, "#comment", this, String(text));
+  }
+  getElementById(id: string): CModelFakeElement | null {
+    return this.documentElement.findAll((el) => el.id === id)[0] ?? null;
+  }
+  addEventListener(type: string, listener: (event: unknown) => void): void {
+    let set = this.listeners.get(type);
+    if (!set) {
+      set = new Set();
+      this.listeners.set(type, set);
+    }
+    set.add(listener);
+  }
+  removeEventListener(type: string, listener: (event: unknown) => void): void {
+    this.listeners.get(type)?.delete(listener);
+  }
+  dispatchDocumentEvent(type: string, event: Record<string, unknown>): void {
+    for (const listener of [...(this.listeners.get(type) ?? [])]) {
+      listener({ type, ...event });
+    }
+  }
+  querySelector(selector: string): CModelFakeElement | null {
+    return this.documentElement.querySelector(selector);
+  }
+  querySelectorAll(selector: string): CModelFakeElement[] {
+    return this.documentElement.querySelectorAll(selector);
+  }
+}
+
+async function withCModelFakeDom<T>(
+  fn: (env: { document: CModelFakeDocument; container: CModelFakeElement }) => Promise<T>,
+): Promise<T> {
+  const g = globalThis as Record<string, unknown>;
+  const keys = [
+    "window",
+    "document",
+    "Node",
+    "Element",
+    "HTMLElement",
+    "HTMLIFrameElement",
+    "SVGElement",
+    "IS_REACT_ACT_ENVIRONMENT",
+    "requestAnimationFrame",
+    "cancelAnimationFrame",
+  ] as const;
+  const saved = new Map<string, unknown>();
+  for (const key of keys) {
+    if (key in g) saved.set(key, g[key]);
+  }
+  class FakeIFrameElement extends CModelFakeElement {}
+  const document = new CModelFakeDocument();
+  const fakeWindow: Record<string, unknown> = {
+    document,
+    innerWidth: 1280,
+    innerHeight: 800,
+    Node: CModelFakeNode,
+    Element: CModelFakeElement,
+    HTMLElement: CModelFakeElement,
+    HTMLIFrameElement: FakeIFrameElement,
+    SVGElement: CModelFakeElement,
+    addEventListener: () => {},
+    removeEventListener: () => {},
+    matchMedia: () => ({ matches: false, addEventListener: () => {}, removeEventListener: () => {} }),
+    getComputedStyle: () => ({ maxWidth: "", getPropertyValue: () => "" }),
+    requestAnimationFrame: (cb: () => void) => setTimeout(cb, 0),
+    cancelAnimationFrame: (id: ReturnType<typeof setTimeout>) => clearTimeout(id),
+  };
+  document.defaultView = fakeWindow;
+  g.window = fakeWindow;
+  g.document = document;
+  g.Node = CModelFakeNode;
+  g.Element = CModelFakeElement;
+  g.HTMLElement = CModelFakeElement;
+  g.HTMLIFrameElement = FakeIFrameElement;
+  g.SVGElement = CModelFakeElement;
+  g.IS_REACT_ACT_ENVIRONMENT = true;
+  g.requestAnimationFrame = fakeWindow.requestAnimationFrame;
+  g.cancelAnimationFrame = fakeWindow.cancelAnimationFrame;
+
+  const container = document.createElement("div");
+  document.body.appendChild(container);
+  try {
+    return await fn({ document, container });
+  } finally {
+    for (const key of keys) {
+      if (saved.has(key)) g[key] = saved.get(key);
+      else delete g[key];
+    }
+  }
+}
+
+function getReactProps(el: CModelFakeElement): Record<string, unknown> | undefined {
+  const key = Object.keys(el).find((k) => k.startsWith("__reactProps$"));
+  return key ? (el as unknown as Record<string, Record<string, unknown>>)[key] : undefined;
+}
+
+function fireClick(document: CModelFakeDocument, el: CModelFakeElement) {
+  document.dispatchDocumentEvent("pointerdown", { target: el });
+  let cur: CModelFakeElement | null = el;
+  let stopped = false;
+  const event = {
+    target: el,
+    currentTarget: el,
+    preventDefault: () => {},
+    stopPropagation: () => {
+      stopped = true;
+    },
+  };
+  while (cur && !stopped) {
+    const onClick = getReactProps(cur)?.onClick as ((e: typeof event) => void) | undefined;
+    if (onClick) onClick({ ...event, currentTarget: cur });
+    cur = cur.parentElement;
+  }
+}
+
+function fireChange(el: CModelFakeElement, nextValue: string) {
+  el.value = nextValue;
+  el.selectionStart = nextValue.length;
+  el.selectionEnd = nextValue.length;
+  const onChange = getReactProps(el)?.onChange as ((e: { target: CModelFakeElement }) => void) | undefined;
+  onChange?.({ target: el });
+}
+
+function fireKeyDown(
+  el: CModelFakeElement,
+  key: string,
+  opts: { shiftKey?: boolean; isComposing?: boolean; keyCode?: number } = {},
+) {
+  let defaultPrevented = false;
+  const event = {
+    key,
+    shiftKey: Boolean(opts.shiftKey),
+    keyCode: opts.keyCode ?? 0,
+    target: el,
+    currentTarget: el,
+    nativeEvent: { isComposing: Boolean(opts.isComposing) },
+    preventDefault: () => {
+      defaultPrevented = true;
+    },
+    stopPropagation: () => {},
+  };
+  let cur: CModelFakeElement | null = el;
+  while (cur) {
+    const onKeyDown = getReactProps(cur)?.onKeyDown as ((e: typeof event) => void) | undefined;
+    if (onKeyDown) onKeyDown({ ...event, currentTarget: cur });
+    cur = cur.parentElement;
+  }
+  return { defaultPrevented };
+}
+
+describe("CascadingModelSelect real interactive regressions (B1 / B4 / B10)", () => {
+  it("B1: unifies committable target across keyboard, mouse, allowCustom=false, exact-ID Enter, and IME", async () => {
+    await withCModelFakeDom(async ({ document, container }) => {
+      const pairs: Array<[string, string]> = [];
+      const options: CascadingModelOption[] = [
+        { id: "plain", label: "Plain Model", reasoningEfforts: [] },
+        { id: "smart", label: "Smart Model", reasoningEfforts: ["low", "high"] },
+      ];
+      const capabilities = { modelOverride: true, reasoningEfforts: ["high"] };
+
+      function Harness({ initialModel, allowCustom }: { initialModel: string; allowCustom: boolean }) {
+        const [model, setModel] = useState(initialModel);
+        const [effort, setEffort] = useState("");
+        return createElement(CascadingModelSelect, {
+          id: "b1-trigger",
+          value: model,
+          effortValue: effort,
+          options,
+          capabilities,
+          allowCustom,
+          onChange: setModel,
+          onSelectPair: (m: string, e: string) => {
+            pairs.push([m, e]);
+            setModel(m);
+            setEffort(e);
+          },
+        });
+      }
+
+      const root = createRoot(container as unknown as Element);
+
+      // 1) Selected plain:[], search 0-match "custom-z" -> keyboard (->, Down, Enter) and mouse click commit ("custom-z", "high")
+      await act(async () => {
+        root.render(createElement(Harness, { initialModel: "plain", allowCustom: true }));
+      });
+      const trigger = document.getElementById("b1-trigger")!;
+      await act(async () => {
+        fireClick(document, trigger);
+      });
+      let search = document.querySelector(".sp-cmodel-search-input")!;
+      await act(async () => {
+        fireChange(search, "custom-z");
+      });
+      assert.equal(document.querySelector(".sp-cmodel-efforts-model")?.textContent, "custom-z");
+      await act(async () => {
+        fireKeyDown(search, "ArrowRight");
+      });
+      await act(async () => {
+        fireKeyDown(search, "ArrowDown");
+      });
+      await act(async () => {
+        fireKeyDown(search, "Enter");
+      });
+      assert.deepEqual(pairs, [["custom-z", "high"]]);
+      assert.equal(document.querySelector(".sp-cmodel")?.getAttribute("data-cmodel-open"), "false");
+
+      // Re-open, search "custom-z", click "high" button directly -> identical pair ("custom-z", "high")
+      pairs.length = 0;
+      await act(async () => {
+        root.render(createElement(Harness, { key: "mouse-run", initialModel: "plain", allowCustom: true }));
+      });
+      await act(async () => {
+        fireClick(document, document.getElementById("b1-trigger")!);
+      });
+      search = document.querySelector(".sp-cmodel-search-input")!;
+      await act(async () => {
+        fireChange(search, "custom-z");
+      });
+      const highBtn = document.querySelector('[data-cmodel-effort="high"]')!;
+      await act(async () => {
+        fireClick(document, highBtn);
+      });
+      assert.deepEqual(pairs, [["custom-z", "high"]]);
+      assert.equal(document.querySelector(".sp-cmodel")?.getAttribute("data-cmodel-open"), "false");
+
+      // 2) allowCustom=false + 0-match search -> ZERO clickable effort buttons, keyboard ->/Enter yields 0 callbacks
+      pairs.length = 0;
+      await act(async () => {
+        root.render(createElement(Harness, { key: "nocustom", initialModel: "plain", allowCustom: false }));
+      });
+      await act(async () => {
+        fireClick(document, document.getElementById("b1-trigger")!);
+      });
+      search = document.querySelector(".sp-cmodel-search-input")!;
+      await act(async () => {
+        fireChange(search, "custom-z");
+      });
+      assert.equal(document.querySelectorAll("[data-cmodel-effort]").length, 0);
+      await act(async () => {
+        fireKeyDown(search, "ArrowRight");
+        fireKeyDown(search, "Enter");
+      });
+      assert.deepEqual(pairs, []);
+      assert.equal(document.querySelector(".sp-cmodel")?.getAttribute("data-cmodel-open"), "false");
+
+      // 3) Selected smart, type exact ID "plain" + Enter -> commits ("plain", "") and closes (never silent close)
+      //    Also verify IME composing Enter is ignored.
+      pairs.length = 0;
+      await act(async () => {
+        root.render(createElement(Harness, { key: "exact", initialModel: "smart", allowCustom: true }));
+      });
+      await act(async () => {
+        fireClick(document, document.getElementById("b1-trigger")!);
+      });
+      search = document.querySelector(".sp-cmodel-search-input")!;
+      await act(async () => {
+        fireChange(search, "plain");
+      });
+      await act(async () => {
+        fireKeyDown(search, "Enter", { isComposing: true });
+      });
+      assert.deepEqual(pairs, []);
+      assert.equal(document.querySelector(".sp-cmodel")?.getAttribute("data-cmodel-open"), "true");
+      await act(async () => {
+        fireKeyDown(search, "Enter");
+      });
+      assert.deepEqual(pairs, [["plain", ""]]);
+      assert.equal(document.querySelector(".sp-cmodel")?.getAttribute("data-cmodel-open"), "false");
+
+      await act(async () => {
+        root.unmount();
+      });
+    });
+  });
+
+  it("B4: supports keyboard-only Mode 2 provider + inline effort selection with ARIA activedescendant and scroll sync", async () => {
+    await withCModelFakeDom(async ({ document, container }) => {
+      const pairs: Array<[string, string]> = [];
+      const options: CascadingModelOption[] = [
+        { id: "p1-model", label: "P1 Model", group: "ProviderOne", reasoningEfforts: ["low", "high"] },
+        { id: "p2-model", label: "P2 Model", group: "ProviderTwo", reasoningEfforts: ["low", "high"] },
+      ];
+
+      function Harness() {
+        const [model, setModel] = useState("");
+        const [effort, setEffort] = useState("");
+        return createElement(CascadingModelSelect, {
+          id: "b4-trigger",
+          value: model,
+          effortValue: effort,
+          options,
+          grouping: "provider",
+          onChange: setModel,
+          onSelectPair: (m: string, e: string) => {
+            pairs.push([m, e]);
+            setModel(m);
+            setEffort(e);
+          },
+        });
+      }
+
+      const root = createRoot(container as unknown as Element);
+      await act(async () => {
+        root.render(createElement(Harness));
+      });
+      const trigger = document.getElementById("b4-trigger")!;
+      trigger.focus();
+
+      // Open via Enter on trigger
+      await act(async () => {
+        fireKeyDown(trigger, "Enter");
+      });
+      const search = document.querySelector(".sp-cmodel-search-input")!;
+      assert.equal(document.activeElement, search);
+      assert.ok(search.getAttribute("aria-controls"), "search input must declare aria-controls");
+      const initialDesc = search.getAttribute("aria-activedescendant");
+      assert.ok(initialDesc && document.getElementById(initialDesc), "initial aria-activedescendant must resolve");
+
+      // Switch to second provider via ArrowRight
+      document.scrollCalls.length = 0;
+      await act(async () => {
+        fireKeyDown(search, "ArrowRight");
+      });
+      const activeGroupTab = document.querySelector(".sp-cmodel-group-btn.is-active");
+      assert.equal(activeGroupTab?.getAttribute("data-cmodel-group"), "ProviderTwo");
+      assert.ok(document.scrollCalls.length > 0, "switching provider must scroll active items into view");
+
+      // Enter inline effort chips -> ArrowRight (low) -> ArrowRight (high)
+      await act(async () => {
+        fireKeyDown(search, "Enter");
+      });
+      const chip0Id = search.getAttribute("aria-activedescendant");
+      assert.ok(chip0Id?.includes("-inline-effort-") && document.getElementById(chip0Id));
+
+      await act(async () => {
+        fireKeyDown(search, "ArrowRight");
+      });
+      await act(async () => {
+        fireKeyDown(search, "ArrowRight");
+      });
+      const highChipId = search.getAttribute("aria-activedescendant");
+      const highChip = highChipId ? document.getElementById(highChipId) : null;
+      assert.equal(highChip?.getAttribute("data-cmodel-inline-effort"), "high");
+
+      // Commit ("p2-model", "high") via Enter
+      await act(async () => {
+        fireKeyDown(search, "Enter");
+      });
+      assert.deepEqual(pairs, [["p2-model", "high"]]);
+      assert.equal(document.querySelector(".sp-cmodel")?.getAttribute("data-cmodel-open"), "false");
+      assert.equal(document.activeElement, trigger);
+
+      // Verify Escape closes and restores focus without firing callbacks
+      pairs.length = 0;
+      await act(async () => {
+        fireKeyDown(trigger, "ArrowDown");
+      });
+      const search2 = document.querySelector(".sp-cmodel-search-input")!;
+      await act(async () => {
+        fireKeyDown(search2, "Escape");
+      });
+      assert.deepEqual(pairs, []);
+      assert.equal(document.querySelector(".sp-cmodel")?.getAttribute("data-cmodel-open"), "false");
+      assert.equal(document.activeElement, trigger);
+
+      await act(async () => {
+        root.unmount();
+      });
+    });
+  });
+
+  it("B10: toggles cleanly via chevron without bouncing and hands Tab/Shift+Tab focus off cleanly", async () => {
+    await withCModelFakeDom(async ({ document, container }) => {
+      const options: CascadingModelOption[] = [
+        { id: "m-1", label: "Model One" },
+        { id: "m-2", label: "Model Two" },
+      ];
+
+      function PageHarness() {
+        const [val, setVal] = useState("m-1");
+        return createElement(
+          "div",
+          null,
+          createElement("input", { id: "prev-field", type: "text" }),
+          createElement(CascadingModelSelect, {
+            id: "b10-trigger",
+            value: val,
+            options,
+            clearable: true,
+            onChange: setVal,
+          }),
+          createElement("button", { id: "next-field", type: "button" }, "Next"),
+        );
+      }
+
+      const root = createRoot(container as unknown as Element);
+      await act(async () => {
+        root.render(createElement(PageHarness));
+      });
+      const trigger = document.getElementById("b10-trigger")!;
+      const chevron = document.querySelector(".sp-cmodel-chevron-btn")!;
+      const prevField = document.getElementById("prev-field")!;
+      const nextField = document.getElementById("next-field")!;
+
+      // Open via trigger, then click chevron once -> must close and STAY closed (no true->false->true bounce)
+      await act(async () => {
+        fireClick(document, trigger);
+      });
+      assert.equal(document.querySelector(".sp-cmodel")?.getAttribute("data-cmodel-open"), "true");
+      await act(async () => {
+        fireClick(document, chevron);
+      });
+      assert.equal(document.querySelector(".sp-cmodel")?.getAttribute("data-cmodel-open"), "false");
+
+      // Click chevron again -> opens cleanly
+      await act(async () => {
+        fireClick(document, chevron);
+      });
+      assert.equal(document.querySelector(".sp-cmodel")?.getAttribute("data-cmodel-open"), "true");
+
+      // Tab from search input -> closes and moves focus to #next-field (NOT document.body)
+      let search = document.querySelector(".sp-cmodel-search-input")!;
+      assert.equal(document.activeElement, search);
+      let tabRes: { defaultPrevented: boolean } = { defaultPrevented: false };
+      await act(async () => {
+        tabRes = fireKeyDown(search, "Tab");
+      });
+      assert.equal(tabRes.defaultPrevented, true);
+      assert.equal(document.querySelector(".sp-cmodel")?.getAttribute("data-cmodel-open"), "false");
+      assert.equal(document.activeElement, nextField);
+
+      // Re-open, Shift+Tab from search input -> closes and moves focus to #prev-field (NOT document.body)
+      await act(async () => {
+        fireClick(document, trigger);
+      });
+      search = document.querySelector(".sp-cmodel-search-input")!;
+      await act(async () => {
+        tabRes = fireKeyDown(search, "Tab", { shiftKey: true });
+      });
+      assert.equal(tabRes.defaultPrevented, true);
+      assert.equal(document.querySelector(".sp-cmodel")?.getAttribute("data-cmodel-open"), "false");
+      assert.equal(document.activeElement, prevField);
+
+      await act(async () => {
+        root.unmount();
+      });
+    });
   });
 });

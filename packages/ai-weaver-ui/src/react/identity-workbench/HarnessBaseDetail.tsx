@@ -769,7 +769,12 @@ export function HarnessBaseDetail({
                 </Field>
                 <ModelEffortCascader
                   idPrefix={`${idPrefix}-base-defaults`}
-                  modelLabel={cmodelTr("shared.cmodel.baseDefaultModelLabel", "基类默认模型（可选）")}
+                  modelLabel={
+                    modelEffort.candidates.some((c) => (c.reasoningEfforts?.length ?? 0) > 0) ||
+                    (draftAdapter?.capabilities?.reasoningEfforts?.length ?? 0) > 0
+                      ? cmodelTr("shared.cmodel.baseDefaultModelEffortLabel", "基类默认模型与思考强度（可选）")
+                      : cmodelTr("shared.cmodel.baseDefaultModelLabel", "基类默认模型（可选）")
+                  }
                   effortLabel={cmodelTr("shared.cmodel.baseDefaultEffortLabel", "基类默认思考程度（可选）")}
                   modelValue={formDefaultModel}
                   onModelChange={setFormDefaultModel}
@@ -780,7 +785,12 @@ export function HarnessBaseDetail({
                   )}
                   effortValue={formDefaultEffort}
                   onEffortChange={setFormDefaultEffort}
+                  onPairChange={(nextModel, nextEffort) => {
+                    setFormDefaultModel(nextModel);
+                    setFormDefaultEffort(nextEffort);
+                  }}
                   effortInheritLabel={cmodelTr("shared.cmodel.baseNativeDefault", "留空跟随引擎原生默认")}
+                  grouping={draftTargetChanged ? "none" : modelEffort.grouping}
                   candidates={modelEffort.candidates}
                   discovered={draftTargetChanged ? null : modelEffort.discovered}
                   capabilities={draftTargetChanged ? draftAdapter?.capabilities : effectiveCapabilities}

@@ -97,12 +97,50 @@ test("model context lengths survive gateway validation and keep protocol-specifi
   assert.equal(gatewayDestinationDigest(bareGroup), gatewayDestinationDigest(legacyGroup));
   assert.deepEqual(getGatewayIngressProtocols(bareGroup), ["openai-chat", "openai-responses", "anthropic-messages"]);
   assert.deepEqual(collectGroupModels(bareGroup, [withLimit]), [
-    { id: "common", contextLength: 128_000, maxOutputTokens: 16_384, protocols: ["openai-chat", "anthropic-messages"] },
+    { id: "common", providerId: withLimit.id, providerName: withLimit.name,
+      contextLength: 128_000, maxOutputTokens: 16_384, protocols: ["openai-chat", "anthropic-messages"] },
   ]);
   const smaller = validate({ ...config, endpoints: { "anthropic-messages": { upstreamUrl: "https://provider.example/messages", models: [{ ...native, contextLength: 32_000, maxOutputTokens: 4_096 }] } } });
   assert.deepEqual([collectProviderModels(smaller)[0]?.contextLength, collectProviderModels(smaller)[0]?.maxOutputTokens], [32_000, 4_096]);
   const passthrough = validateGateway("pass", { specVersion: "1", protocol: "openai-chat", upstreamUrl: "https://provider.example/pass" });
   const withDefault = validateGateway("def", { specVersion: "1", entryKind: "group", defaultModel: "public", routes: [{ gatewayId: "pass" }] });
   assert.ok(isGatewayGroup(withDefault));
-  assert.deepEqual(collectGroupModels(withDefault, [passthrough]).map(m => m.id), ["public"]);
+  assert.deepEqual(collectGroupModels(withDefault, [passthrough]), [
+    { id: "public", providerId: passthrough.id, providerName: passthrough.name, protocols: ["openai-chat"] },
+  ]);
+});
+
+test("model groups identify the first enabled provider for virtual and directly routed models", () => {
+  const first = validateGateway("first", {
+    specVersion: "1", name: "First", protocol: "openai-chat", upstreamUrl: "https://first.example/v1",
+  });
+  const second = validateGateway("second", {
+    specVersion: "1", name: "Second", protocol: "anthropic-messages", upstreamUrl: "https://second.example/v1",
+  });
+  const disabledRoute = { gatewayId: first.id, model: "shared", enabled: false };
+  const routes = [
+    disabledRoute,
+    { gatewayId: "missing", model: "shared" },
+    { gatewayId: second.id, model: "shared" },
+    { gatewayId: first.id, model: "shared" },
+    { gatewayId: first.id, model: "first-only" },
+  ];
+
+  const routed = collectGroupModels({ routes }, [first, second]);
+  assert.deepEqual(routed.map(({ id, providerId, providerName, protocols }) => [id, providerId, providerName, protocols]), [
+    ["shared", "second", "Second", ["anthropic-messages", "openai-chat"]],
+    ["first-only", "first", "First", ["openai-chat"]],
+  ]);
+  assert.deepEqual(collectGroupModels({
+    routes: [],
+    virtualModels: [
+      { id: "alias", displayName: "Public Alias", routes },
+      { id: "unassigned", routes: [disabledRoute] },
+      { id: "private", exposed: false, routes },
+    ],
+  }, [first, second]), [
+    { id: "alias", displayName: "Public Alias", providerId: "second", providerName: "Second",
+      protocols: ["anthropic-messages", "openai-chat"] },
+    { id: "unassigned", protocols: [] },
+  ]);
 });

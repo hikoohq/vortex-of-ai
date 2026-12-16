@@ -3,13 +3,18 @@ import { formatContextWindowTokens, type HarnessesListModelsResult } from "@hiko
 import { tr } from "../i18n.js";
 import { useUiBridge, useUiLocale } from "./bridge.js";
 import { Field, Select } from "./inputs.js";
-import { CascadingModelSelect, toCascadingModelOptions } from "./cascading-model-select.js";
+import {
+  CascadingModelSelect,
+  toCascadingModelOptions,
+  type CascadingModelGrouping,
+} from "./cascading-model-select.js";
 import { PaperCombobox, type PaperComboboxOption } from "./paper-combobox.js";
 import {
   CONTEXT_WINDOW_PRESETS,
   parseContextWindowTokensInput,
   resolveContextWindowFieldState,
   resolveModelCandidates,
+  resolveModelCatalogGrouping,
   resolveReasoningEffortOptions,
   shouldProbeHarnessModels,
   type GatewayModelSource,
@@ -180,6 +185,7 @@ export interface ModelOverrideFieldProps {
   onChange: (value: string) => void;
   onCommit?: (value: string) => void;
   candidates: readonly ModelCandidateItem[];
+  grouping?: CascadingModelGrouping;
   defaultModelHint?: string;
   placeholder?: string;
   loading?: boolean;
@@ -197,6 +203,7 @@ export function ModelOverrideField({
   onChange,
   onCommit,
   candidates,
+  grouping = "none",
   defaultModelHint,
   placeholder,
   loading = false,
@@ -226,6 +233,7 @@ export function ModelOverrideField({
         name={name}
         value={value}
         options={cascadingOptions}
+        grouping={grouping}
         onChange={onChange}
         onCommit={onCommit}
         placeholder={resolvedPlaceholder}
@@ -473,9 +481,20 @@ export function useModelAndEffortData(options: {
       options.capabilities?.supportedModelProtocols,
     ],
   );
+  const grouping = useMemo(
+    () =>
+      resolveModelCatalogGrouping({
+        supplyMode: options.supplyMode,
+        gateway: options.gateway,
+        discovered: discovery.result,
+        candidates,
+      }),
+    [options.supplyMode, options.gateway, discovery.result, candidates],
+  );
   return {
     candidates,
     discovered: discovery.result,
+    grouping,
     loading: discovery.loading,
   };
 }

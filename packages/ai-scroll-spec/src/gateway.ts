@@ -212,6 +212,8 @@ export function getGatewayIngressProtocols(gw: { entryKind?: GatewayEntryKind; p
 export interface GatewayCatalogModel {
   id: string;
   displayName?: string;
+  providerId?: string;
+  providerName?: string;
   contextLength?: number;
   maxOutputTokens?: number;
   protocols: GatewayProtocol[];
@@ -253,6 +255,7 @@ export function collectGroupModels(
     for (const vm of group.virtualModels) {
       if (vm.exposed === false) continue;
       const protocols: GatewayProtocol[] = [];
+      let firstProvider: ProviderGateway | undefined;
       let contextLength: number | undefined;
       let primaryMaxOutput: number | undefined;
       let minMaxOutput: number | undefined;
@@ -262,6 +265,7 @@ export function collectGroupModels(
         const idx = enabledIdx++;
         const target = byId.get(route.gatewayId);
         if (!target || !isProviderGateway(target)) continue;
+        firstProvider ??= target;
         const match = route.model !== undefined
           ? findProviderModel(target, route.model)
           : findProviderModel(target, vm.id)
@@ -278,6 +282,7 @@ export function collectGroupModels(
       out.push({
         id: vm.id,
         ...(vm.displayName !== undefined ? { displayName: vm.displayName } : {}),
+        ...(firstProvider ? { providerId: firstProvider.id, providerName: firstProvider.name } : {}),
         ...(contextLength !== undefined ? { contextLength } : {}),
         ...(maxOutputTokens !== undefined ? { maxOutputTokens } : {}),
         protocols,
@@ -288,7 +293,10 @@ export function collectGroupModels(
 
   const models = new Map<string, GatewayCatalogModel>();
   const groupProtocols: GatewayProtocol[] = [];
-  const upsert = (entry: { id: string; contextLength?: number; maxOutputTokens?: number; protocols: readonly GatewayProtocol[] }) => {
+  const upsert = (
+    provider: ProviderGateway,
+    entry: { id: string; contextLength?: number; maxOutputTokens?: number; protocols: readonly GatewayProtocol[] },
+  ) => {
     const existing = models.get(entry.id);
     if (existing) {
       mergeProtocols(existing.protocols, entry.protocols);
@@ -297,13 +305,15 @@ export function collectGroupModels(
     } else {
       models.set(entry.id, {
         id: entry.id,
+        providerId: provider.id,
+        providerName: provider.name,
         ...(entry.contextLength !== undefined ? { contextLength: entry.contextLength } : {}),
         ...(entry.maxOutputTokens !== undefined ? { maxOutputTokens: entry.maxOutputTokens } : {}),
         protocols: [...entry.protocols],
       });
     }
   };
-  let canServeDefaultModel = false;
+  let defaultProvider: ProviderGateway | undefined;
   for (const route of group.routes) {
     if (route.enabled === false) continue;
     const target = byId.get(route.gatewayId);
@@ -311,9 +321,9 @@ export function collectGroupModels(
     const native = getProviderNativeProtocols(target);
     mergeProtocols(groupProtocols, native);
     if (route.model) {
-      canServeDefaultModel = true;
+      defaultProvider ??= target;
       const match = findProviderModel(target, route.model);
-      upsert({
+      upsert(target, {
         id: route.model,
         contextLength: match?.contextLength,
         maxOutputTokens: match?.maxOutputTokens,
@@ -321,14 +331,19 @@ export function collectGroupModels(
       });
     } else {
       const targetModels = modelsFor(target);
-      if (targetModels.length === 0) canServeDefaultModel = true;
+      if (targetModels.length === 0) defaultProvider ??= target;
       for (const m of targetModels) {
-        upsert({ id: m.id, contextLength: m.contextLength, maxOutputTokens: m.maxOutputTokens, protocols: m.protocols });
+        upsert(target, { id: m.id, contextLength: m.contextLength, maxOutputTokens: m.maxOutputTokens, protocols: m.protocols });
       }
     }
   }
-  if (group.defaultModel && canServeDefaultModel && !models.has(group.defaultModel)) {
-    models.set(group.defaultModel, { id: group.defaultModel, protocols: [...groupProtocols] });
+  if (group.defaultModel && defaultProvider && !models.has(group.defaultModel)) {
+    models.set(group.defaultModel, {
+      id: group.defaultModel,
+      providerId: defaultProvider.id,
+      providerName: defaultProvider.name,
+      protocols: [...groupProtocols],
+    });
   }
   return [...models.values()];
 }

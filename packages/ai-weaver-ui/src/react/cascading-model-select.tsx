@@ -14,53 +14,118 @@ import { Field, Select, type SelectOptionItem } from "./inputs.js";
 import {
   filterCascadingModels,
   partitionCascadingModels,
-  resolveCascadingEnterAction,
+  resolveCascadingViewMode,
   toCascadingModelOptions,
+  type CascadingModelGrouping,
   type CascadingModelOption,
   type NormalizedCascadingModelOption,
 } from "./cascading-model-model.js";
 import {
+  resolveOptionReasoningEfforts,
   resolveReasoningEffortOptions,
   type ModelCandidateItem,
   type ModelEffortCapabilities,
 } from "./model-effort-model.js";
+import { DIALOG_FOCUSABLE_SELECTOR } from "./dialog-stack.js";
 import { PopoverPortal, useAnchoredPopover } from "./popover.js";
 
 export type {
-  CascadingEnterAction,
   CascadingModelGroup,
+  CascadingModelGrouping,
   CascadingModelOption,
   CascadingModelPartition,
+  CascadingViewMode,
   NormalizedCascadingModelOption,
 } from "./cascading-model-model.js";
 export {
   filterCascadingModels,
-  inferModelGroup,
   normalizeCascadingModelOptions,
   partitionCascadingModels,
-  resolveCascadingEnterAction,
+  resolveCascadingViewMode,
   resolveDerivedInheritedBaseDefaults,
   toCascadingModelOptions,
 } from "./cascading-model-model.js";
 export { cmodelTr } from "./cascading-model-messages.js";
+
+type ResolvedCascadingTarget =
+  | { kind: "option"; option: NormalizedCascadingModelOption; index: number }
+  | { kind: "custom"; id: string }
+  | { kind: "inherit"; id: string };
+
+function moveFocusRelativeToAnchor(
+  anchor: HTMLElement | null,
+  boundary: HTMLElement | null,
+  reverse: boolean,
+): boolean {
+  if (!anchor) return false;
+  const dialog =
+    typeof anchor.closest === "function"
+      ? anchor.closest<HTMLElement>('[role="dialog"], [role="alertdialog"]')
+      : null;
+  const doc = anchor.ownerDocument ?? (typeof document !== "undefined" ? document : null);
+  const scope = dialog ?? doc?.body ?? doc?.documentElement ?? null;
+  if (!scope) {
+    anchor.focus({ preventScroll: true });
+    return true;
+  }
+  const focusables = Array.from(scope.querySelectorAll<HTMLElement>(DIALOG_FOCUSABLE_SELECTOR)).filter((el) => {
+    if (el.hasAttribute("disabled") || el.tabIndex < 0) return false;
+    if (el !== anchor && boundary?.contains(el)) return false;
+    if (typeof el.closest === "function" && el.closest("[inert], [hidden], .paper-popover, .sp-menu-list")) {
+      return false;
+    }
+    return true;
+  });
+  const idx = focusables.indexOf(anchor);
+  if (idx >= 0 && focusables.length > 0) {
+    const nextIdx = dialog
+      ? (idx + (reverse ? -1 : 1) + focusables.length) % focusables.length
+      : idx + (reverse ? -1 : 1);
+    const target = focusables[nextIdx];
+    if (target) {
+      target.focus({ preventScroll: true });
+      return true;
+    }
+  }
+  anchor.focus({ preventScroll: true });
+  return true;
+}
 
 export interface CascadingModelSelectProps {
   id?: string;
   name?: string;
   value: string;
   options: readonly CascadingModelOption[];
+  /** Explicit catalog grouping declared by adapter/gateway. Defaults to "none" (zero prefix guessing). */
+  grouping?: CascadingModelGrouping;
   onChange: (value: string) => void;
-  /** Fired when user selects an option, clicks custom apply, clears, or presses Enter. */
+  /** Fired when user selects an option, applies custom ID, clears, or presses Enter. */
   onCommit?: (value: string) => void;
+  /** Plan A unified reasoning effort value (optional). */
+  effortValue?: string;
+  /** Plan A reasoning effort change callback (optional; enables effort cascade unless explicitly disabled). */
+  onEffortChange?: (effort: string) => void;
+  /** Atomic callback fired when user selects (model, effort) in one step. */
+  onSelectPair?: (model: string, effort: string) => void;
+  /** Explicitly opt into/out of Plan A effort cascade. Defaults to true when onEffortChange or onSelectPair is passed. */
+  enableEffortCascade?: boolean;
+  /** Label for blank / default effort choice inside the effort pane. */
+  effortInheritLabel?: string;
+  /** Optional catalog result used when an option leaves reasoningEfforts undefined. */
+  discovered?: HarnessesListModelsResult | null;
+  /** Optional adapter capabilities used as final fallback when neither model nor catalog declares reasoningEfforts. */
+  capabilities?: ModelEffortCapabilities | null;
+  /** Effective model hint when value is blank (highlights inherited default row & resolves effort fallback). */
+  defaultModelHint?: string;
   placeholder?: string;
   ariaLabel?: string;
   ariaInvalid?: boolean;
   maxLength?: number;
   disabled?: boolean;
   readOnly?: boolean;
-  /** Allow typing and committing arbitrary custom model IDs not present in `options`. Default true. */
+  /** Allow typing and applying arbitrary custom model IDs not present in `options`. Default true. */
   allowCustom?: boolean;
-  /** Show an inline clear button when a value is present. Default false. */
+  /** Show an inline clear button when a value (or effort) is present. Default false. */
   clearable?: boolean;
   loading?: boolean;
   emptyHint?: string;
@@ -72,20 +137,27 @@ export interface CascadingModelSelectProps {
 }
 
 /**
- * Shared cascading model selector:
- * - Two-column provider/family → model browse view when 2+ groups exist (degrades to
- *   horizontal group chips + list on <= 520px mobile viewports).
- * - Automatically degrades to a crisp single-column list for single-group catalogs.
- * - Immediately switches to flat fuzzy search across all groups while typing.
- * - Supports custom manual model ID entry and full keyboard accessibility.
+ * Shared Plan A cascading model selector driven strictly by declared catalog metadata:
+ * - Mode 1 ("model-effort"): Model list → per-model real reasoning effort cascade in one step.
+ * - Mode 2 ("provider-model"): Real multi-provider rail (only when grouping === "provider" and >= 2 real providers) → models.
+ * - Mode 3 ("single"): Clean single-column list with embedded search and custom model ID entry.
  */
 export function CascadingModelSelect({
   id,
   name,
   value,
   options,
+  grouping = "none",
   onChange,
   onCommit,
+  effortValue = "",
+  onEffortChange,
+  onSelectPair,
+  enableEffortCascade,
+  effortInheritLabel,
+  discovered,
+  capabilities,
+  defaultModelHint,
   placeholder,
   ariaLabel,
   ariaInvalid = false,
@@ -105,28 +177,57 @@ export function CascadingModelSelect({
   const locale = useUiLocale();
   const baseId = useId();
   const [open, setOpen] = useState(false);
-  const [typedSinceOpen, setTypedSinceOpen] = useState(false);
+  const [searchQuery, setSearchQuery] = useState("");
   const [activeGroupId, setActiveGroupId] = useState<string>("");
   const [activeIndex, setActiveIndex] = useState(-1);
+  const [highlightedModelId, setHighlightedModelId] = useState<string>("");
+  const [activeEffortIdx, setActiveEffortIdx] = useState(-1);
+  const [activeInlineEffortIdx, setActiveInlineEffortIdx] = useState(-1);
+  const rootRef = useRef<HTMLDivElement | null>(null);
+  const groupsRef = useRef<HTMLDivElement | null>(null);
   const listRef = useRef<HTMLDivElement | null>(null);
-  const suppressFocusOpenRef = useRef(false);
+  const effortsRef = useRef<HTMLDivElement | null>(null);
+  const searchInputRef = useRef<HTMLInputElement | null>(null);
+
+  const effortEnabled = enableEffortCascade ?? Boolean(onEffortChange || onSelectPair);
 
   const partition = useMemo(() => {
     void locale;
-    return partitionCascadingModels(options);
-  }, [options, locale]);
+    return partitionCascadingModels(options, grouping);
+  }, [options, grouping, locale]);
+
+  const viewMode = useMemo(
+    () =>
+      resolveCascadingViewMode({
+        partition,
+        effortEnabled,
+        discovered,
+        capabilities,
+        effortValue,
+      }),
+    [partition, effortEnabled, discovered, capabilities, effortValue],
+  );
 
   const trimmedValue = value.trim();
-  const isSearchMode = typedSinceOpen && trimmedValue.length > 0;
+  const trimmedEffort = effortValue.trim();
+  const trimmedQuery = searchQuery.trim();
+  const isSearchMode = trimmedQuery.length > 0;
+
+  const selectedOption = useMemo(
+    () => (trimmedValue ? partition.flat.find((opt) => opt.id === trimmedValue) : undefined),
+    [partition.flat, trimmedValue],
+  );
 
   const matchedGroupForValue = useMemo(() => {
-    if (!trimmedValue) return "";
+    if (!trimmedValue || !partition.providerGrouped) return "";
     const hit = partition.flat.find((opt) => opt.id === trimmedValue);
-    return hit ? hit.resolvedGroup.toLowerCase() : "";
-  }, [partition.flat, trimmedValue]);
+    if (!hit) return "";
+    const key = (hit.resolvedGroup ?? "").toLowerCase();
+    return partition.groups.find((g) => g.id === key || g.items.some((i) => i.id === trimmedValue))?.id ?? "";
+  }, [partition, trimmedValue]);
 
   const resolvedGroupId = useMemo(() => {
-    if (partition.groups.length === 0) return "";
+    if (!partition.providerGrouped || partition.groups.length === 0) return "";
     if (activeGroupId && partition.groups.some((g) => g.id === activeGroupId)) {
       return activeGroupId;
     }
@@ -134,7 +235,7 @@ export function CascadingModelSelect({
       return matchedGroupForValue;
     }
     return partition.groups[0]!.id;
-  }, [partition.groups, activeGroupId, matchedGroupForValue]);
+  }, [partition, activeGroupId, matchedGroupForValue]);
 
   const activeGroup = useMemo(
     () => partition.groups.find((g) => g.id === resolvedGroupId) ?? partition.groups[0] ?? null,
@@ -142,85 +243,332 @@ export function CascadingModelSelect({
   );
 
   const searchMatches = useMemo(
-    () => (isSearchMode ? filterCascadingModels(partition.flat, trimmedValue) : []),
-    [isSearchMode, partition.flat, trimmedValue],
+    () => (isSearchMode ? filterCascadingModels(partition.flat, trimmedQuery) : []),
+    [isSearchMode, partition.flat, trimmedQuery],
   );
 
   const visibleItems: NormalizedCascadingModelOption[] = useMemo(() => {
     if (isSearchMode) return searchMatches;
-    if (partition.singleColumn) return partition.flat;
-    return activeGroup?.items ?? [];
-  }, [isSearchMode, searchMatches, partition.singleColumn, partition.flat, activeGroup]);
+    if (partition.providerGrouped) return activeGroup?.items ?? [];
+    return partition.flat;
+  }, [isSearchMode, searchMatches, partition.providerGrouped, partition.flat, activeGroup]);
 
   const exactMatchExists = useMemo(
-    () => Boolean(trimmedValue && partition.flat.some((opt) => opt.id === trimmedValue)),
-    [trimmedValue, partition.flat],
+    () => Boolean(trimmedQuery && partition.flat.some((opt) => opt.id === trimmedQuery)),
+    [trimmedQuery, partition.flat],
   );
 
-  const showCustomAction = allowCustom && isSearchMode && trimmedValue.length > 0 && !exactMatchExists;
-  const isTwoColumn = !isSearchMode && !partition.singleColumn && partition.groups.length >= 2;
+  const showCustomAction = allowCustom && isSearchMode && trimmedQuery.length > 0 && !exactMatchExists;
+  const isProviderCascade = viewMode === "provider-model" && !isSearchMode && partition.groups.length >= 2;
+  const isEffortCascade = viewMode === "model-effort";
+  const isTwoColumn = isProviderCascade || isEffortCascade;
+  const clampedActiveIndex =
+    visibleItems.length > 0 && activeIndex >= 0 ? Math.min(activeIndex, visibleItems.length - 1) : -1;
+
+  const resolvedTarget = useMemo<ResolvedCascadingTarget | null>(() => {
+    if (visibleItems.length > 0) {
+      if (clampedActiveIndex >= 0 && visibleItems[clampedActiveIndex]) {
+        return { kind: "option", option: visibleItems[clampedActiveIndex]!, index: clampedActiveIndex };
+      }
+      if (isSearchMode) {
+        const exactIdx = visibleItems.findIndex((opt) => opt.id === trimmedQuery);
+        const idx = exactIdx >= 0 ? exactIdx : 0;
+        return { kind: "option", option: visibleItems[idx]!, index: idx };
+      }
+      if (highlightedModelId) {
+        const idx = visibleItems.findIndex((opt) => opt.id === highlightedModelId);
+        if (idx >= 0) return { kind: "option", option: visibleItems[idx]!, index: idx };
+      }
+      if (trimmedValue) {
+        const idx = visibleItems.findIndex((opt) => opt.id === trimmedValue);
+        if (idx >= 0) return { kind: "option", option: visibleItems[idx]!, index: idx };
+      }
+      const hint = defaultModelHint?.trim();
+      if (hint) {
+        const idx = visibleItems.findIndex((opt) => opt.id === hint);
+        if (idx >= 0) return { kind: "option", option: visibleItems[idx]!, index: idx };
+      }
+      return { kind: "option", option: visibleItems[0]!, index: 0 };
+    }
+    if (isSearchMode) {
+      return showCustomAction ? { kind: "custom", id: trimmedQuery } : null;
+    }
+    if (partition.flat.length === 0 && isEffortCascade) {
+      return { kind: "inherit", id: trimmedValue };
+    }
+    return null;
+  }, [
+    visibleItems,
+    clampedActiveIndex,
+    isSearchMode,
+    trimmedQuery,
+    highlightedModelId,
+    trimmedValue,
+    defaultModelHint,
+    showCustomAction,
+    partition.flat.length,
+    isEffortCascade,
+  ]);
+
+  const highlightedOption = resolvedTarget?.kind === "option" ? resolvedTarget.option : undefined;
+  const resolvedTargetModelId =
+    resolvedTarget?.kind === "option"
+      ? resolvedTarget.option.id
+      : resolvedTarget
+        ? resolvedTarget.id
+        : null;
+
+  const highlightedEffortState = useMemo(() => {
+    if (!resolvedTarget) return null;
+    return resolveOptionReasoningEfforts({
+      option: resolvedTarget.kind === "option" ? resolvedTarget.option : null,
+      discovered,
+      capabilities,
+    });
+  }, [resolvedTarget, discovered, capabilities]);
+
+  const currentEffortCheck = useMemo(() => {
+    if (!effortEnabled || !trimmedEffort) return { unsupported: false };
+    const effectiveId = trimmedValue || defaultModelHint?.trim() || "";
+    const matched = effectiveId ? partition.flat.find((opt) => opt.id === effectiveId) : undefined;
+    const state = resolveOptionReasoningEfforts({
+      option: matched ?? null,
+      discovered,
+      capabilities,
+    });
+    const unsupported =
+      state.mode === "unsupported" ||
+      (state.mode === "select" && !state.supported.includes(trimmedEffort));
+    return { unsupported };
+  }, [effortEnabled, trimmedEffort, trimmedValue, defaultModelHint, partition.flat, discovered, capabilities]);
 
   const canShowPopover =
     !disabled &&
     !readOnly &&
-    (partition.flat.length > 0 || showCustomAction || loading);
+    (partition.flat.length > 0 || allowCustom || loading || isEffortCascade);
   const showMenu = open && canShowPopover;
 
   useEffect(() => {
     if (disabled || readOnly) {
       setOpen(false);
-      setTypedSinceOpen(false);
+      setSearchQuery("");
       setActiveIndex(-1);
+      setActiveEffortIdx(-1);
+      setActiveInlineEffortIdx(-1);
     }
   }, [disabled, readOnly]);
 
-  const restoreInputFocus = () => {
-    const input = anchorRef.current;
-    if (!input) return;
-    if (typeof document !== "undefined" && document.activeElement !== input) {
-      suppressFocusOpenRef.current = true;
-      try {
-        input.focus();
-      } finally {
-        suppressFocusOpenRef.current = false;
-      }
-      return;
-    }
-    input.focus();
+  const restoreTriggerFocus = () => {
+    anchorRef.current?.focus();
   };
 
   const close = (restoreFocus: boolean) => {
     setOpen(false);
-    setTypedSinceOpen(false);
+    setSearchQuery("");
     setActiveIndex(-1);
-    if (restoreFocus) restoreInputFocus();
+    setActiveEffortIdx(-1);
+    setActiveInlineEffortIdx(-1);
+    if (restoreFocus) restoreTriggerFocus();
   };
 
-  const { anchorRef, popoverRef, place } = useAnchoredPopover<HTMLInputElement, HTMLDivElement>(
+  const { anchorRef, popoverRef, place } = useAnchoredPopover<HTMLButtonElement, HTMLDivElement>(
     showMenu,
     close,
     {
       align,
-      matchWidth: true,
-      minWidth: isTwoColumn ? 420 : 240,
+      matchWidth: false,
+      minWidth: isTwoColumn ? 440 : 300,
+      maxWidth: isTwoColumn ? 520 : 380,
+      boundaryRef: rootRef,
     },
   );
 
-  const clampedActiveIndex = visibleItems.length ? Math.min(activeIndex, visibleItems.length - 1) : -1;
+  useEffect(() => {
+    if (!showMenu) return;
+    place();
+  }, [showMenu, isTwoColumn, isSearchMode, visibleItems.length, resolvedGroupId, resolvedTargetModelId, place]);
 
   useEffect(() => {
-    if (showMenu) place();
-  }, [showMenu, isTwoColumn, isSearchMode, visibleItems.length, resolvedGroupId, place]);
+    if (!showMenu) return;
+    const input = searchInputRef.current;
+    if (input && typeof document !== "undefined" && document.activeElement !== input) {
+      input.focus({ preventScroll: true });
+    }
+  }, [showMenu]);
 
   useEffect(() => {
-    if (!showMenu || clampedActiveIndex < 0) return;
+    if (!showMenu || resolvedTarget?.kind !== "option") return;
     const node = listRef.current?.querySelector<HTMLElement>(
-      `[data-cmodel-idx="${clampedActiveIndex}"]`,
+      `[data-cmodel-idx="${resolvedTarget.index}"]`,
     );
-    node?.scrollIntoView?.({ block: "nearest" });
-  }, [showMenu, clampedActiveIndex]);
+    node?.scrollIntoView?.({ block: "nearest", inline: "nearest" });
+  }, [showMenu, resolvedTarget]);
 
-  const moveSelection = (from: number, step: number): number => {
+  useEffect(() => {
+    if (!showMenu || !isEffortCascade || activeEffortIdx < 0) return;
+    const node = effortsRef.current?.querySelector<HTMLElement>(
+      `[data-cmodel-effort-idx="${activeEffortIdx}"]`,
+    );
+    node?.scrollIntoView?.({ block: "nearest", inline: "nearest" });
+  }, [showMenu, isEffortCascade, activeEffortIdx]);
+
+  useEffect(() => {
+    if (!showMenu || isEffortCascade || activeInlineEffortIdx < 0 || resolvedTarget?.kind !== "option") return;
+    const node = listRef.current?.querySelector<HTMLElement>(
+      `[data-cmodel-inline-idx="${resolvedTarget.index}-${activeInlineEffortIdx}"]`,
+    );
+    node?.scrollIntoView?.({ block: "nearest", inline: "nearest" });
+  }, [showMenu, isEffortCascade, activeInlineEffortIdx, resolvedTarget]);
+
+  useEffect(() => {
+    if (!showMenu || !isProviderCascade || !resolvedGroupId) return;
+    const node = Array.from(groupsRef.current?.querySelectorAll<HTMLElement>("[data-cmodel-group-id]") ?? []).find(
+      (el) => el.getAttribute("data-cmodel-group-id") === resolvedGroupId,
+    );
+    node?.scrollIntoView?.({ block: "nearest", inline: "nearest" });
+  }, [showMenu, isProviderCascade, resolvedGroupId]);
+
+  const openPopover = () => {
+    if (!canShowPopover) return;
+    setSearchQuery("");
+    setActiveEffortIdx(-1);
+    setActiveInlineEffortIdx(-1);
+    const nextGroupId = matchedGroupForValue || resolvedGroupId;
+    if (matchedGroupForValue) setActiveGroupId(matchedGroupForValue);
+    const initialItems = partition.providerGrouped
+      ? (partition.groups.find((g) => g.id === nextGroupId)?.items ?? partition.groups[0]?.items ?? [])
+      : partition.flat;
+    const initialId = trimmedValue || defaultModelHint?.trim() || "";
+    let initialIdx = initialId ? initialItems.findIndex((o) => o.id === initialId) : -1;
+    if (initialIdx < 0 && initialItems.length > 0) {
+      initialIdx = initialItems.findIndex((o) => !o.disabled);
+    }
+    setHighlightedModelId(initialIdx >= 0 ? initialItems[initialIdx]!.id : initialId);
+    setActiveIndex(initialIdx);
+    setOpen(true);
+  };
+
+  const commitValueOnly = (nextVal: string) => {
+    onChange(nextVal);
+    onCommit?.(nextVal);
+    setOpen(false);
+    setSearchQuery("");
+    setActiveIndex(-1);
+    setActiveEffortIdx(-1);
+    setActiveInlineEffortIdx(-1);
+    restoreTriggerFocus();
+  };
+
+  const commitPair = (nextModel: string, nextEffort: string) => {
+    if (onSelectPair) {
+      onSelectPair(nextModel, nextEffort);
+    } else {
+      onChange(nextModel);
+      onEffortChange?.(nextEffort);
+    }
+    onCommit?.(nextModel);
+    setOpen(false);
+    setSearchQuery("");
+    setActiveIndex(-1);
+    setActiveEffortIdx(-1);
+    setActiveInlineEffortIdx(-1);
+    restoreTriggerFocus();
+  };
+
+  const selectModelRow = (opt: NormalizedCascadingModelOption | undefined, forceDirect = false) => {
+    if (!opt || opt.disabled) return;
+    if (!effortEnabled) {
+      commitValueOnly(opt.id);
+      return;
+    }
+    const rowEfforts = resolveOptionReasoningEfforts({ option: opt, discovered, capabilities });
+    if (isEffortCascade && !forceDirect && rowEfforts.mode === "select") {
+      setHighlightedModelId(opt.id);
+      setActiveEffortIdx(-1);
+      return;
+    }
+    const nextEffort =
+      rowEfforts.mode === "unsupported"
+        ? ""
+        : rowEfforts.mode === "select"
+          ? (rowEfforts.supported.includes(trimmedEffort) ? trimmedEffort : "")
+          : trimmedEffort;
+    commitPair(opt.id, nextEffort);
+  };
+
+  const applyCustomModel = (customId: string) => {
+    const clean = customId.trim();
+    if (!clean) return;
+    if (!effortEnabled) {
+      commitValueOnly(clean);
+      return;
+    }
+    const fallbackEfforts = resolveOptionReasoningEfforts({ option: null, discovered, capabilities });
+    const nextEffort =
+      fallbackEfforts.mode === "unsupported"
+        ? ""
+        : fallbackEfforts.mode === "select"
+          ? (fallbackEfforts.supported.includes(trimmedEffort) ? trimmedEffort : "")
+          : trimmedEffort;
+    commitPair(clean, nextEffort);
+  };
+
+  const effortChoices = useMemo<Array<{ value: string; label: string; isDefault: boolean }>>(() => {
+    if (!highlightedEffortState || highlightedEffortState.mode !== "select") return [];
+    const defaultLabel = effortInheritLabel || cmodelTr("shared.cmodel.effortFollowDefault", "跟随默认");
+    return [
+      { value: "", label: defaultLabel, isDefault: true },
+      ...highlightedEffortState.supported.map((level) => ({
+        value: level,
+        label: level,
+        isDefault: false,
+      })),
+    ];
+  }, [highlightedEffortState, effortInheritLabel, locale]);
+
+  const inlineEffortChoices = useMemo<Array<{ value: string; label: string }>>(() => {
+    if (isEffortCascade || !effortEnabled || resolvedTarget?.kind !== "option") return [];
+    const rowState = resolveOptionReasoningEfforts({
+      option: resolvedTarget.option,
+      discovered,
+      capabilities,
+    });
+    if (rowState.mode !== "select" || rowState.supported.length === 0) return [];
+    return [
+      { value: "", label: cmodelTr("shared.cmodel.defaultEffortChip", "默认") },
+      ...rowState.supported.map((level) => ({ value: level, label: level })),
+    ];
+  }, [isEffortCascade, effortEnabled, resolvedTarget, discovered, capabilities, locale]);
+
+  const activeDescendantId = useMemo(() => {
+    if (!showMenu) return undefined;
+    if (isEffortCascade && activeEffortIdx >= 0 && effortChoices[activeEffortIdx]) {
+      return `${baseId}-effort-${activeEffortIdx}`;
+    }
+    if (
+      !isEffortCascade &&
+      activeInlineEffortIdx >= 0 &&
+      resolvedTarget?.kind === "option" &&
+      inlineEffortChoices[activeInlineEffortIdx]
+    ) {
+      return `${baseId}-inline-effort-${resolvedTarget.index}-${activeInlineEffortIdx}`;
+    }
+    if (resolvedTarget?.kind === "option") {
+      return `${baseId}-opt-${resolvedTarget.index}`;
+    }
+    return undefined;
+  }, [
+    showMenu,
+    isEffortCascade,
+    activeEffortIdx,
+    effortChoices,
+    activeInlineEffortIdx,
+    resolvedTarget,
+    inlineEffortChoices,
+    baseId,
+  ]);
+
+  const moveModelIndex = (from: number, step: number): number => {
     if (!visibleItems.length) return -1;
     let next = from < 0 ? (step > 0 ? -1 : visibleItems.length) : from;
     for (let i = 0; i < visibleItems.length; i += 1) {
@@ -231,117 +579,189 @@ export function CascadingModelSelect({
   };
 
   const stepGroup = (delta: number) => {
-    if (!isTwoColumn || partition.groups.length < 2) return;
+    if (!isProviderCascade || partition.groups.length < 2) return;
     const idx = partition.groups.findIndex((g) => g.id === resolvedGroupId);
     const nextIdx = (Math.max(0, idx) + delta + partition.groups.length) % partition.groups.length;
-    setActiveGroupId(partition.groups[nextIdx]!.id);
-    setActiveIndex(0);
+    const nextGroup = partition.groups[nextIdx]!;
+    setActiveGroupId(nextGroup.id);
+    const nextModelIdx = nextGroup.items.findIndex((item) => !item.disabled);
+    setActiveIndex(nextModelIdx);
+    setHighlightedModelId(nextModelIdx >= 0 ? nextGroup.items[nextModelIdx]!.id : "");
+    setActiveInlineEffortIdx(-1);
   };
 
-  const commitValue = (nextVal: string) => {
-    onChange(nextVal);
-    onCommit?.(nextVal);
-    setOpen(false);
-    setTypedSinceOpen(false);
-    setActiveIndex(-1);
-    restoreInputFocus();
+  const onTriggerKeyDown = (event: KeyboardEvent<HTMLButtonElement>) => {
+    if (event.nativeEvent.isComposing || event.keyCode === 229) return;
+    if (event.key === "ArrowDown" || event.key === "ArrowUp" || event.key === "Enter" || event.key === " ") {
+      if (!showMenu && canShowPopover) {
+        event.preventDefault();
+        openPopover();
+      }
+    } else if (event.key === "Escape" && showMenu) {
+      event.preventDefault();
+      close(true);
+    }
   };
 
-  const selectOption = (opt: NormalizedCascadingModelOption | undefined) => {
-    if (!opt || opt.disabled) return;
-    commitValue(opt.id);
-  };
-
-  const onKeyDown = (event: KeyboardEvent<HTMLElement>) => {
+  const onPopoverKeyDown = (event: KeyboardEvent<HTMLElement>) => {
     if (event.nativeEvent.isComposing || event.keyCode === 229) return;
     if (event.key === "Escape") {
-      if (showMenu) {
+      event.preventDefault();
+      close(true);
+      return;
+    }
+    if (event.key === "Tab") {
+      close(false);
+      if (moveFocusRelativeToAnchor(anchorRef.current, rootRef.current, event.shiftKey)) {
         event.preventDefault();
-        close(true);
-      } else if (open) {
-        setOpen(false);
-        setTypedSinceOpen(false);
-        setActiveIndex(-1);
       }
       return;
     }
     if (event.key === "ArrowDown") {
-      if (!visibleItems.length) {
-        if (!open && canShowPopover) setOpen(true);
+      event.preventDefault();
+      if (isEffortCascade && activeEffortIdx >= 0 && effortChoices.length > 0) {
+        setActiveEffortIdx((idx) => (idx + 1) % effortChoices.length);
         return;
       }
-      event.preventDefault();
-      if (!open) {
-        setOpen(true);
-        setActiveIndex(moveSelection(-1, 1));
-      } else {
-        setActiveIndex((idx) => moveSelection(idx, 1));
+      if (!isEffortCascade && activeInlineEffortIdx >= 0 && inlineEffortChoices.length > 0) {
+        setActiveInlineEffortIdx((idx) => (idx + 1) % inlineEffortChoices.length);
+        return;
+      }
+      const baseIdx = resolvedTarget?.kind === "option" ? resolvedTarget.index : clampedActiveIndex;
+      const next = moveModelIndex(baseIdx, 1);
+      setActiveIndex(next);
+      if (next >= 0 && visibleItems[next]) {
+        setHighlightedModelId(visibleItems[next]!.id);
+        setActiveEffortIdx(-1);
+        setActiveInlineEffortIdx(-1);
       }
       return;
     }
     if (event.key === "ArrowUp") {
-      if (!visibleItems.length) return;
       event.preventDefault();
-      if (!open) {
-        setOpen(true);
-        setActiveIndex(moveSelection(-1, -1));
-      } else {
-        setActiveIndex((idx) => moveSelection(idx, -1));
+      if (isEffortCascade && activeEffortIdx >= 0 && effortChoices.length > 0) {
+        setActiveEffortIdx((idx) => (idx - 1 + effortChoices.length) % effortChoices.length);
+        return;
+      }
+      if (!isEffortCascade && activeInlineEffortIdx >= 0 && inlineEffortChoices.length > 0) {
+        setActiveInlineEffortIdx((idx) => (idx - 1 + inlineEffortChoices.length) % inlineEffortChoices.length);
+        return;
+      }
+      const baseIdx = resolvedTarget?.kind === "option" ? resolvedTarget.index : clampedActiveIndex;
+      const next = moveModelIndex(baseIdx, -1);
+      setActiveIndex(next);
+      if (next >= 0 && visibleItems[next]) {
+        setHighlightedModelId(visibleItems[next]!.id);
+        setActiveEffortIdx(-1);
+        setActiveInlineEffortIdx(-1);
       }
       return;
     }
-    if ((event.key === "ArrowLeft" || event.key === "ArrowRight") && showMenu && isTwoColumn && !typedSinceOpen) {
-      const input = anchorRef.current;
-      const caretAtEdge =
-        !input ||
-        (event.target !== input) ||
-        (input.selectionStart === input.selectionEnd &&
-          ((event.key === "ArrowLeft" && input.selectionStart === 0) ||
-            (event.key === "ArrowRight" && input.selectionEnd === input.value.length)));
-      if (caretAtEdge) {
+    if (event.key === "ArrowRight") {
+      if (!isEffortCascade && activeInlineEffortIdx >= 0 && inlineEffortChoices.length > 0) {
         event.preventDefault();
-        stepGroup(event.key === "ArrowRight" ? 1 : -1);
+        setActiveInlineEffortIdx((idx) => (idx + 1) % inlineEffortChoices.length);
+        return;
+      }
+      const searchEl = searchInputRef.current;
+      const caretAtEnd =
+        !searchEl ||
+        event.target !== searchEl ||
+        (searchEl.selectionStart === searchEl.selectionEnd && searchEl.selectionEnd === searchEl.value.length);
+      if (isEffortCascade && caretAtEnd && resolvedTarget && effortChoices.length > 0) {
+        event.preventDefault();
+        setActiveEffortIdx((idx) => (idx >= 0 ? (idx + 1) % effortChoices.length : 0));
+        return;
+      }
+      if (isProviderCascade && caretAtEnd) {
+        event.preventDefault();
+        stepGroup(1);
+      }
+      return;
+    }
+    if (event.key === "ArrowLeft") {
+      if (isEffortCascade && activeEffortIdx >= 0) {
+        event.preventDefault();
+        setActiveEffortIdx(-1);
+        return;
+      }
+      if (!isEffortCascade && activeInlineEffortIdx >= 0) {
+        event.preventDefault();
+        setActiveInlineEffortIdx((idx) => (idx > 0 ? idx - 1 : -1));
+        return;
+      }
+      const searchEl = searchInputRef.current;
+      const caretAtStart =
+        !searchEl ||
+        event.target !== searchEl ||
+        (searchEl.selectionStart === searchEl.selectionEnd && searchEl.selectionStart === 0);
+      if (isProviderCascade && caretAtStart) {
+        event.preventDefault();
+        stepGroup(-1);
       }
       return;
     }
     if (event.key === "Enter") {
-      const action = resolveCascadingEnterAction({
-        isComposing: Boolean(event.nativeEvent.isComposing || event.keyCode === 229),
-        showMenu,
-        activeIndex: clampedActiveIndex,
-        visibleCount: visibleItems.length,
-        allowCustom,
-        trimmedValue,
-        hasOnCommit: Boolean(onCommit),
-      });
-      if (action.kind === "select") {
-        event.preventDefault();
-        selectOption(visibleItems[action.index]);
-      } else if (action.kind === "commit-custom") {
-        event.preventDefault();
-        commitValue(action.value);
-      } else if (action.kind === "close") {
-        event.preventDefault();
-        setOpen(false);
-        setTypedSinceOpen(false);
-        setActiveIndex(-1);
+      event.preventDefault();
+      if (isEffortCascade && activeEffortIdx >= 0 && effortChoices[activeEffortIdx]) {
+        if (resolvedTargetModelId !== null) {
+          commitPair(resolvedTargetModelId, effortChoices[activeEffortIdx]!.value);
+        } else {
+          close(true);
+        }
+        return;
       }
-      return;
-    }
-    if (event.key === "Tab") {
-      setOpen(false);
-      setTypedSinceOpen(false);
-      setActiveIndex(-1);
+      if (
+        !isEffortCascade &&
+        activeInlineEffortIdx >= 0 &&
+        resolvedTarget?.kind === "option" &&
+        inlineEffortChoices[activeInlineEffortIdx]
+      ) {
+        commitPair(resolvedTarget.option.id, inlineEffortChoices[activeInlineEffortIdx]!.value);
+        return;
+      }
+      if (resolvedTarget?.kind === "option") {
+        const opt = resolvedTarget.option;
+        if (opt.disabled) return;
+        if (isEffortCascade) {
+          const rowEfforts = resolveOptionReasoningEfforts({ option: opt, discovered, capabilities });
+          if (rowEfforts.mode === "select") {
+            setActiveIndex(resolvedTarget.index);
+            setHighlightedModelId(opt.id);
+            setActiveEffortIdx(0);
+            return;
+          }
+        } else if (effortEnabled && inlineEffortChoices.length > 0) {
+          setActiveIndex(resolvedTarget.index);
+          setHighlightedModelId(opt.id);
+          setActiveInlineEffortIdx(0);
+          return;
+        }
+        selectModelRow(opt, true);
+        return;
+      }
+      if (resolvedTarget?.kind === "custom") {
+        applyCustomModel(resolvedTarget.id);
+        return;
+      }
+      if (resolvedTarget?.kind === "inherit" && isEffortCascade && effortChoices.length > 0) {
+        setActiveEffortIdx(0);
+        return;
+      }
+      close(true);
     }
   };
 
-  const hasClear = clearable && Boolean(trimmedValue) && !disabled && !readOnly;
-  const hasToggle = !disabled && !readOnly && (partition.flat.length > 0 || loading);
-  const inputClasses = [
-    "sp-input",
-    "sp-cmodel-input",
-    size === "small" ? "sp-cmodel-input--small" : "",
-    mono ? "sp-input--mono" : "",
+  const hasClearableValue = Boolean(trimmedValue || (effortEnabled && trimmedEffort));
+  const hasClear = clearable && hasClearableValue && !disabled && !readOnly;
+  const hasToggle = !disabled && !readOnly && canShowPopover;
+
+  const displayLabel = selectedOption?.label || trimmedValue;
+  const useMonoTrigger = Boolean(trimmedValue && !selectedOption?.label && mono);
+  const triggerClasses = [
+    "sp-cmodel-trigger",
+    size === "small" ? "sp-cmodel-trigger--small" : "",
+    readOnly ? "is-readonly" : "",
     hasClear && hasToggle ? "has-both-actions" : hasClear || hasToggle ? "has-end-action" : "",
     inputClassName,
   ]
@@ -350,71 +770,68 @@ export function CascadingModelSelect({
 
   const defaultBadgeText = cmodelTr("shared.cmodel.defaultBadge", "默认");
   const recommendedBadgeText = cmodelTr("shared.cmodel.recommendedBadge", "推荐");
+  const defaultChipText = cmodelTr("shared.cmodel.defaultEffortChip", "默认");
+
+  const effortHeaderModelLabel =
+    resolvedTarget?.kind === "option"
+      ? (resolvedTarget.option.label || resolvedTarget.option.id)
+      : resolvedTarget?.kind === "custom"
+        ? resolvedTarget.id
+        : resolvedTarget?.kind === "inherit"
+          ? (resolvedTarget.id || defaultModelHint?.trim() || cmodelTr("shared.cmodel.effortFollowDefault", "跟随默认"))
+          : cmodelTr("shared.cmodel.noMatches", "未找到匹配的预设模型");
 
   return (
     <div
+      ref={rootRef}
       className={`sp-cmodel${size === "small" ? " sp-cmodel--small" : ""}${className ? ` ${className}` : ""}`}
       data-cmodel-open={showMenu ? "true" : "false"}
+      data-cmodel-view={viewMode}
     >
-      <input
+      {name && <input type="hidden" name={name} value={value} disabled={disabled} />}
+      <button
         ref={anchorRef}
         id={id}
-        name={name}
-        type="text"
+        type="button"
         role="combobox"
-        aria-autocomplete="list"
+        aria-haspopup="listbox"
         aria-expanded={showMenu}
         aria-controls={showMenu ? `${baseId}-list` : undefined}
-        aria-activedescendant={
-          showMenu && clampedActiveIndex >= 0 ? `${baseId}-opt-${clampedActiveIndex}` : undefined
-        }
+        aria-activedescendant={activeDescendantId}
         aria-label={ariaLabel}
         aria-invalid={ariaInvalid || undefined}
-        className={inputClasses}
-        value={value}
-        placeholder={placeholder}
-        maxLength={maxLength}
+        className={triggerClasses}
         disabled={disabled}
-        readOnly={readOnly}
-        autoComplete="off"
-        spellCheck={false}
-        onFocus={() => {
-          setTypedSinceOpen(false);
-          if (suppressFocusOpenRef.current) {
-            suppressFocusOpenRef.current = false;
-            return;
-          }
-          if (canShowPopover) {
-            if (matchedGroupForValue) setActiveGroupId(matchedGroupForValue);
-            setOpen(true);
-          }
-        }}
+        title={
+          trimmedValue
+            ? trimmedEffort && effortEnabled
+              ? `${displayLabel} (${trimmedValue}) · ${trimmedEffort}`
+              : selectedOption?.label
+                ? `${selectedOption.label} (${trimmedValue})`
+                : trimmedValue
+            : placeholder
+        }
         onClick={() => {
-          if (canShowPopover && !open) {
-            setTypedSinceOpen(false);
-            if (matchedGroupForValue) setActiveGroupId(matchedGroupForValue);
-            setOpen(true);
-          }
+          if (readOnly || disabled) return;
+          if (open) close(true);
+          else openPopover();
         }}
-        onBlur={(event) => {
-          const next = event.relatedTarget as Node | null;
-          if (next && (anchorRef.current?.contains(next) || popoverRef.current?.contains(next))) return;
-          if (!showMenu || next !== null) {
-            setOpen(false);
-            setTypedSinceOpen(false);
-            setActiveIndex(-1);
-          }
-        }}
-        onChange={(event) => {
-          onChange(event.target.value);
-          if (!disabled && !readOnly) {
-            setTypedSinceOpen(true);
-            setOpen(true);
-            setActiveIndex(-1);
-          }
-        }}
-        onKeyDown={onKeyDown}
-      />
+        onKeyDown={onTriggerKeyDown}
+      >
+        <span
+          className={`sp-cmodel-trigger-value${trimmedValue ? (useMonoTrigger ? " is-mono" : "") : " is-placeholder"}`}
+        >
+          {trimmedValue ? displayLabel : (placeholder ?? "")}
+        </span>
+        {effortEnabled && trimmedEffort && (
+          <span
+            className={`sp-cmodel-trigger-effort${currentEffortCheck.unsupported ? " is-invalid" : ""}`}
+            data-cmodel-effort-pill={trimmedEffort}
+          >
+            {trimmedEffort}
+          </span>
+        )}
+      </button>
 
       {(hasClear || hasToggle) && (
         <span className="sp-cmodel-end-actions">
@@ -425,7 +842,10 @@ export function CascadingModelSelect({
               aria-label={cmodelTr("shared.cmodel.clear", "清空")}
               title={cmodelTr("shared.cmodel.clear", "清空")}
               onMouseDown={(event) => event.preventDefault()}
-              onClick={() => commitValue("")}
+              onClick={() => {
+                if (effortEnabled) commitPair("", "");
+                else commitValueOnly("");
+              }}
             >
               <svg viewBox="0 0 12 12" aria-hidden="true">
                 <path d="M3 3l6 6M9 3L3 9" vectorEffect="non-scaling-stroke" />
@@ -440,14 +860,8 @@ export function CascadingModelSelect({
               aria-label={cmodelTr("shared.cmodel.toggle", "展开模型列表")}
               onMouseDown={(event) => event.preventDefault()}
               onClick={() => {
-                if (open) {
-                  close(true);
-                } else {
-                  setTypedSinceOpen(false);
-                  if (matchedGroupForValue) setActiveGroupId(matchedGroupForValue);
-                  setOpen(true);
-                  anchorRef.current?.focus();
-                }
+                if (open) close(true);
+                else openPopover();
               }}
             >
               <svg viewBox="0 0 12 12" aria-hidden="true">
@@ -462,26 +876,67 @@ export function CascadingModelSelect({
         <PopoverPortal>
           <div
             ref={popoverRef}
-            className={`paper-popover sp-cmodel-popover${isTwoColumn ? " is-cascading" : " is-single"}${isSearchMode ? " is-searching" : ""}`}
-            data-cmodel-mode={isSearchMode ? "search" : isTwoColumn ? "cascade" : "single"}
-            onKeyDown={onKeyDown}
+            className={`paper-popover sp-cmodel-popover${isTwoColumn ? " is-cascading" : " is-single"}${isEffortCascade ? " is-effort-cascade" : ""}`}
+            onKeyDown={onPopoverKeyDown}
           >
-            {isSearchMode && (
-              <div className="sp-cmodel-search-head">
-                <span className="sp-cmodel-search-title">
-                  {cmodelTr("shared.cmodel.searchResults", "匹配结果（{count}）", {
-                    count: visibleItems.length,
-                  })}
-                </span>
-              </div>
-            )}
+            <div className="sp-cmodel-search-bar">
+              <svg className="sp-cmodel-search-icon" viewBox="0 0 16 16" aria-hidden="true">
+                <circle cx="7" cy="7" r="4.5" vectorEffect="non-scaling-stroke" />
+                <path d="M10.4 10.4L13.6 13.6" vectorEffect="non-scaling-stroke" />
+              </svg>
+              <input
+                ref={searchInputRef}
+                type="text"
+                className="sp-cmodel-search-input"
+                value={searchQuery}
+                maxLength={maxLength}
+                placeholder={cmodelTr("shared.cmodel.searchPlaceholder", "搜索模型或输入自定义 ID…")}
+                aria-label={cmodelTr("shared.cmodel.searchAria", "搜索模型")}
+                aria-controls={isEffortCascade && activeEffortIdx >= 0 ? `${baseId}-efforts` : `${baseId}-list`}
+                aria-activedescendant={activeDescendantId}
+                autoComplete="off"
+                spellCheck={false}
+                onChange={(event) => {
+                  const next = event.target.value;
+                  setSearchQuery(next);
+                  setHighlightedModelId("");
+                  setActiveIndex(next.trim() ? 0 : -1);
+                  setActiveEffortIdx(-1);
+                  setActiveInlineEffortIdx(-1);
+                }}
+              />
+              {isSearchMode && (
+                <>
+                  <span className="sp-cmodel-search-count">{visibleItems.length}</span>
+                  <button
+                    type="button"
+                    className="sp-cmodel-icon-btn"
+                    aria-label={cmodelTr("shared.cmodel.clearSearch", "清除搜索")}
+                    onMouseDown={(event) => event.preventDefault()}
+                    onClick={() => {
+                      setSearchQuery("");
+                      setHighlightedModelId("");
+                      setActiveIndex(-1);
+                      setActiveEffortIdx(-1);
+                      setActiveInlineEffortIdx(-1);
+                      searchInputRef.current?.focus();
+                    }}
+                  >
+                    <svg viewBox="0 0 12 12" aria-hidden="true">
+                      <path d="M3 3l6 6M9 3L3 9" vectorEffect="non-scaling-stroke" />
+                    </svg>
+                  </button>
+                </>
+              )}
+            </div>
 
             <div className="sp-cmodel-body">
-              {isTwoColumn && (
+              {isProviderCascade && (
                 <div
+                  ref={groupsRef}
                   className="sp-cmodel-groups"
                   role="tablist"
-                  aria-label={cmodelTr("shared.cmodel.groupsAria", "供应商与模型家族")}
+                  aria-label={cmodelTr("shared.cmodel.groupsAria", "供应商列表")}
                 >
                   {partition.groups.map((group) => {
                     const isActive = group.id === activeGroup?.id;
@@ -494,11 +949,20 @@ export function CascadingModelSelect({
                         aria-selected={isActive}
                         className={`sp-cmodel-group-btn${isActive ? " is-active" : ""}${hasSelectedItem ? " has-selected" : ""}`}
                         data-cmodel-group={group.label}
+                        data-cmodel-group-id={group.id}
                         title={group.label}
                         onMouseDown={(event) => event.preventDefault()}
+                        onMouseEnter={() => {
+                          if (group.id !== activeGroup?.id) {
+                            setActiveGroupId(group.id);
+                            setActiveIndex(-1);
+                            setActiveInlineEffortIdx(-1);
+                          }
+                        }}
                         onClick={() => {
                           setActiveGroupId(group.id);
                           setActiveIndex(-1);
+                          setActiveInlineEffortIdx(-1);
                         }}
                       >
                         <span className="sp-cmodel-group-name">{group.label}</span>
@@ -524,17 +988,24 @@ export function CascadingModelSelect({
                   <div className="sp-cmodel-empty">
                     {isSearchMode
                       ? cmodelTr("shared.cmodel.noMatches", "未找到匹配的预设模型")
-                      : (emptyHint ?? cmodelTr("shared.cmodel.empty", "暂无预设模型，可直接手动输入模型 ID"))}
+                      : (emptyHint ?? cmodelTr("shared.cmodel.empty", "暂无预设模型，可在上方直接输入自定义模型 ID"))}
                   </div>
                 ) : (
                   visibleItems.map((opt, index) => {
                     const selected = opt.id === trimmedValue;
-                    const highlighted = index === clampedActiveIndex;
+                    const highlighted = resolvedTarget?.kind === "option" && resolvedTarget.index === index;
                     const showLabel = Boolean(opt.label && opt.label !== opt.id);
+                    const rowEfforts = effortEnabled
+                      ? resolveOptionReasoningEfforts({ option: opt, discovered, capabilities })
+                      : null;
+                    const hasRowEfforts = rowEfforts?.mode === "select" && rowEfforts.supported.length > 0;
+                    const showInlineEfforts =
+                      effortEnabled && !isEffortCascade && hasRowEfforts && (selected || highlighted);
                     const metaParts = [
                       opt.description ?? "",
-                      isSearchMode && partition.groups.length > 1 ? opt.resolvedGroup : "",
+                      isSearchMode && partition.providerGrouped && opt.resolvedGroup ? opt.resolvedGroup : "",
                     ].filter(Boolean);
+
                     return (
                       <div
                         key={opt.id}
@@ -548,40 +1019,104 @@ export function CascadingModelSelect({
                         title={showLabel ? `${opt.label} (${opt.id})` : opt.id}
                         onMouseDown={(event) => event.preventDefault()}
                         onMouseEnter={() => {
-                          if (!opt.disabled) setActiveIndex(index);
+                          if (opt.disabled) return;
+                          if (index !== clampedActiveIndex) setActiveInlineEffortIdx(-1);
+                          setActiveIndex(index);
+                          setHighlightedModelId(opt.id);
+                          if (isEffortCascade) {
+                            setActiveEffortIdx(-1);
+                          }
                         }}
-                        onClick={() => selectOption(opt)}
+                        onClick={() => selectModelRow(opt, false)}
+                        onDoubleClick={() => {
+                          if (isEffortCascade) selectModelRow(opt, true);
+                        }}
                       >
-                        <div className="sp-cmodel-option-main">
-                          <span className="sp-cmodel-option-id sp-mono">
-                            {showLabel ? opt.label : opt.id}
-                          </span>
-                          {(showLabel || metaParts.length > 0) && (
-                            <span className="sp-cmodel-option-sub">
-                              {showLabel && <span className="sp-mono">{opt.id}</span>}
-                              {showLabel && metaParts.length > 0 && <span aria-hidden="true">·</span>}
-                              {metaParts.length > 0 && <span>{metaParts.join(" · ")}</span>}
+                        <div className="sp-cmodel-option-row">
+                          <div className="sp-cmodel-option-main">
+                            <span className={`sp-cmodel-option-title${showLabel ? "" : " is-raw-id"}`}>
+                              {showLabel ? opt.label : opt.id}
                             </span>
-                          )}
+                            {(showLabel || metaParts.length > 0) && (
+                              <span className="sp-cmodel-option-sub">
+                                {showLabel && <span className="sp-cmodel-option-sub-id">{opt.id}</span>}
+                                {showLabel && metaParts.length > 0 && <span aria-hidden="true">·</span>}
+                                {metaParts.length > 0 && <span>{metaParts.join(" · ")}</span>}
+                              </span>
+                            )}
+                          </div>
+                          <div className="sp-cmodel-option-badges">
+                            {opt.contextBadge && (
+                              <span className="sp-cmodel-pill sp-mono">{opt.contextBadge}</span>
+                            )}
+                            {opt.isDefault && (
+                              <span className="sp-cmodel-pill is-default">{defaultBadgeText}</span>
+                            )}
+                            {!opt.isDefault && opt.recommended && (
+                              <span className="sp-cmodel-pill is-recommended">{recommendedBadgeText}</span>
+                            )}
+                            {selected && (
+                              <span className="sp-cmodel-check" aria-hidden="true">
+                                <svg viewBox="0 0 12 12">
+                                  <path d="M2.2 6.3L4.8 9l5-5.8" vectorEffect="non-scaling-stroke" />
+                                </svg>
+                              </span>
+                            )}
+                            {isEffortCascade && hasRowEfforts && (
+                              <span className="sp-cmodel-arrow" aria-hidden="true">
+                                <svg viewBox="0 0 10 10">
+                                  <path d="M3.5 2L6.8 5L3.5 8" vectorEffect="non-scaling-stroke" />
+                                </svg>
+                              </span>
+                            )}
+                          </div>
                         </div>
-                        <div className="sp-cmodel-option-badges">
-                          {opt.contextBadge && (
-                            <span className="sp-cmodel-pill sp-mono">{opt.contextBadge}</span>
-                          )}
-                          {opt.isDefault && (
-                            <span className="sp-cmodel-pill is-default">{defaultBadgeText}</span>
-                          )}
-                          {!opt.isDefault && opt.recommended && (
-                            <span className="sp-cmodel-pill is-recommended">{recommendedBadgeText}</span>
-                          )}
-                          {selected && (
-                            <span className="sp-cmodel-check" aria-hidden="true">
-                              <svg viewBox="0 0 12 12">
-                                <path d="M2.2 6.3L4.8 9l5-5.8" vectorEffect="non-scaling-stroke" />
-                              </svg>
-                            </span>
-                          )}
-                        </div>
+
+                        {showInlineEfforts && rowEfforts && (
+                          <div className="sp-cmodel-inline-efforts" onClick={(event) => event.stopPropagation()}>
+                            <button
+                              id={`${baseId}-inline-effort-${index}-0`}
+                              type="button"
+                              className={`sp-cmodel-effort-chip${selected && !trimmedEffort ? " is-selected" : ""}${highlighted && activeInlineEffortIdx === 0 ? " is-active" : ""}`}
+                              data-cmodel-inline-effort=""
+                              data-cmodel-inline-idx={`${index}-0`}
+                              aria-current={highlighted && activeInlineEffortIdx === 0 ? "true" : undefined}
+                              onMouseDown={(event) => event.preventDefault()}
+                              onMouseEnter={() => {
+                                setActiveIndex(index);
+                                setHighlightedModelId(opt.id);
+                                setActiveInlineEffortIdx(0);
+                              }}
+                              onClick={() => commitPair(opt.id, "")}
+                            >
+                              {defaultChipText}
+                            </button>
+                            {rowEfforts.supported.map((level, levelIdx) => {
+                              const chipIdx = levelIdx + 1;
+                              const isChipActive = highlighted && activeInlineEffortIdx === chipIdx;
+                              return (
+                                <button
+                                  key={level}
+                                  id={`${baseId}-inline-effort-${index}-${chipIdx}`}
+                                  type="button"
+                                  className={`sp-cmodel-effort-chip${selected && trimmedEffort === level ? " is-selected" : ""}${isChipActive ? " is-active" : ""}`}
+                                  data-cmodel-inline-effort={level}
+                                  data-cmodel-inline-idx={`${index}-${chipIdx}`}
+                                  aria-current={isChipActive ? "true" : undefined}
+                                  onMouseDown={(event) => event.preventDefault()}
+                                  onMouseEnter={() => {
+                                    setActiveIndex(index);
+                                    setHighlightedModelId(opt.id);
+                                    setActiveInlineEffortIdx(chipIdx);
+                                  }}
+                                  onClick={() => commitPair(opt.id, level)}
+                                >
+                                  {level}
+                                </button>
+                              );
+                            })}
+                          </div>
+                        )}
                       </div>
                     );
                   })
@@ -593,18 +1128,123 @@ export function CascadingModelSelect({
                     className="sp-cmodel-custom-row"
                     data-cmodel-custom="true"
                     onMouseDown={(event) => event.preventDefault()}
-                    onClick={() => commitValue(trimmedValue)}
+                    onClick={() => applyCustomModel(trimmedQuery)}
                   >
-                    <span className="sp-cmodel-custom-label">
-                      {cmodelTr("shared.cmodel.useCustom", "使用自定义模型 ID：")}
-                      <code className="sp-mono">{trimmedValue}</code>
+                    <span className="sp-cmodel-custom-main">
+                      <span className="sp-cmodel-custom-label">
+                        {cmodelTr("shared.cmodel.useCustom", "使用自定义模型 ID：")}
+                        <code className="sp-mono">{trimmedQuery}</code>
+                      </span>
+                      <span className="sp-cmodel-custom-hint">
+                        {cmodelTr("shared.cmodel.customHint", "回车或点击直接应用自定义 ID")}
+                      </span>
                     </span>
-                    <span className="sp-cmodel-custom-hint">
-                      {cmodelTr("shared.cmodel.customHint", "回车直接应用自定义 ID")}
+                    <span className="sp-cmodel-custom-apply">
+                      {cmodelTr("shared.cmodel.applyCustom", "应用")}
                     </span>
                   </button>
                 )}
               </div>
+
+              {isEffortCascade && (
+                <div
+                  ref={effortsRef}
+                  id={`${baseId}-efforts`}
+                  className="sp-cmodel-efforts"
+                  role="listbox"
+                  aria-label={cmodelTr("shared.cmodel.effortsAria", "思考强度档位")}
+                  data-cmodel-effort-pane="true"
+                >
+                  <div className="sp-cmodel-efforts-head">
+                    <span className="sp-cmodel-efforts-kicker">
+                      {cmodelTr("shared.cmodel.effortPaneTitle", "思考强度")}
+                    </span>
+                    <span className="sp-cmodel-efforts-model" title={effortHeaderModelLabel}>
+                      {effortHeaderModelLabel}
+                    </span>
+                  </div>
+
+                  {resolvedTarget && highlightedEffortState?.mode === "select" ? (
+                    <div className="sp-cmodel-efforts-list">
+                      {effortChoices.map((choice, idx) => {
+                        const isTargetSelected =
+                          resolvedTargetModelId === trimmedValue && trimmedEffort === choice.value;
+                        const isActiveEffort = idx === activeEffortIdx;
+                        return (
+                          <button
+                            key={choice.value || "__default__"}
+                            id={`${baseId}-effort-${idx}`}
+                            type="button"
+                            role="option"
+                            aria-selected={isTargetSelected}
+                            data-cmodel-effort={choice.value || "default"}
+                            data-cmodel-effort-idx={idx}
+                            className={`sp-cmodel-effort-btn${isTargetSelected ? " is-selected" : ""}${isActiveEffort ? " is-active" : ""}`}
+                            onMouseDown={(event) => event.preventDefault()}
+                            onMouseEnter={() => setActiveEffortIdx(idx)}
+                            onClick={() => {
+                              if (resolvedTargetModelId !== null) {
+                                commitPair(resolvedTargetModelId, choice.value);
+                              }
+                            }}
+                          >
+                            <span className={`sp-cmodel-effort-btn-label${choice.isDefault ? "" : " is-level"}`}>
+                              {choice.label}
+                            </span>
+                            {isTargetSelected && (
+                              <span className="sp-cmodel-check" aria-hidden="true">
+                                <svg viewBox="0 0 12 12">
+                                  <path d="M2.2 6.3L4.8 9l5-5.8" vectorEffect="non-scaling-stroke" />
+                                </svg>
+                              </span>
+                            )}
+                          </button>
+                        );
+                      })}
+                      {resolvedTargetModelId === trimmedValue && currentEffortCheck.unsupported && (
+                        <div className="sp-cmodel-effort-warn" role="status">
+                          <span>
+                            {cmodelTr(
+                              "shared.cmodel.effortOutOfRangeShort",
+                              "当前档位「{value}」不受当前模型支持",
+                              { value: trimmedEffort },
+                            )}
+                          </span>
+                        </div>
+                      )}
+                    </div>
+                  ) : resolvedTarget && highlightedEffortState?.mode === "unsupported" ? (
+                    <div className="sp-cmodel-effort-unsupported" data-cmodel-effort-unsupported="true">
+                      <span className="sp-cmodel-effort-unsupported-title">
+                        {cmodelTr("shared.cmodel.effortUnsupportedModel", "该模型不支持思考强度调节")}
+                      </span>
+                      <span className="sp-cmodel-effort-unsupported-hint">
+                        {cmodelTr(
+                          "shared.cmodel.effortUnsupportedHint",
+                          "点击模型直接选用，并自动清除思考强度覆写。",
+                        )}
+                      </span>
+                      {highlightedOption && (
+                        <button
+                          type="button"
+                          className="sp-cmodel-direct-btn"
+                          data-cmodel-direct-select="true"
+                          onMouseDown={(event) => event.preventDefault()}
+                          onClick={() => commitPair(highlightedOption.id, "")}
+                        >
+                          {cmodelTr("shared.cmodel.selectModelDirect", "直接选用此模型")}
+                        </button>
+                      )}
+                    </div>
+                  ) : (
+                    <div className="sp-cmodel-empty">
+                      {!resolvedTarget && isSearchMode
+                        ? cmodelTr("shared.cmodel.noMatches", "未找到匹配的预设模型")
+                        : cmodelTr("shared.cmodel.hoverToPickEffort", "选择左侧模型以配置思考强度")}
+                    </div>
+                  )}
+                </div>
+              )}
             </div>
           </div>
         </PopoverPortal>
@@ -625,7 +1265,11 @@ export interface ModelEffortCascaderProps {
   effortLabel?: string;
   effortValue: string;
   onEffortChange: (value: string) => void;
+  /** Optional atomic callback updating both model and effort in a single state update. */
+  onPairChange?: (model: string, effort: string) => void;
   effortInheritLabel?: string;
+  /** Explicit catalog grouping ("none" default; "provider" for multi-provider catalogs). */
+  grouping?: CascadingModelGrouping;
   /** Candidate data & capability matrix */
   candidates: readonly ModelCandidateItem[];
   discovered?: HarnessesListModelsResult | null;
@@ -642,8 +1286,12 @@ export interface ModelEffortCascaderProps {
 }
 
 /**
- * Unified `Model → Reasoning Effort` cascading form control for base Harness
+ * Unified Plan A `Model → Reasoning Effort` cascading form control for base Harness
  * defaults, derived identities, and Path of AI editor forms.
+ * Renders a single integrated trigger + two-column cascade popover instead of two
+ * competing dropdowns; only falls back to a secondary effort input when the engine
+ * is pure freeform with zero preset model candidates or when model override itself
+ * is unsupported while effort override remains configurable.
  */
 export function ModelEffortCascader({
   idPrefix,
@@ -655,7 +1303,9 @@ export function ModelEffortCascader({
   effortLabel,
   effortValue,
   onEffortChange,
+  onPairChange,
   effortInheritLabel,
+  grouping,
   candidates,
   discovered,
   capabilities,
@@ -673,6 +1323,10 @@ export function ModelEffortCascader({
   const prefix = idPrefix ?? autoId;
 
   const modelUnsupported = capabilities?.modelOverride === false;
+  const resolvedGrouping: CascadingModelGrouping =
+    grouping ??
+    (discovered && !("degraded" in discovered) ? (discovered.grouping ?? "none") : "none");
+
   const resolvedModelOptions = useMemo(
     () => (modelUnsupported ? [] : toCascadingModelOptions(candidates, defaultModelHint)),
     [modelUnsupported, candidates, defaultModelHint],
@@ -691,6 +1345,23 @@ export function ModelEffortCascader({
     [modelForEffort, candidates, discovered, capabilities, effortValue],
   );
 
+  const partition = useMemo(
+    () => partitionCascadingModels(resolvedModelOptions, resolvedGrouping),
+    [resolvedModelOptions, resolvedGrouping],
+  );
+
+  const viewMode = useMemo(
+    () =>
+      resolveCascadingViewMode({
+        partition,
+        effortEnabled: !modelUnsupported,
+        discovered,
+        capabilities,
+        effortValue,
+      }),
+    [partition, modelUnsupported, discovered, capabilities, effortValue],
+  );
+
   const resolvedEffortOptions = useMemo<SelectOptionItem[]>(() => {
     if (!effortInheritLabel) return effortState.options;
     return effortState.options.map((opt) =>
@@ -698,7 +1369,27 @@ export function ModelEffortCascader({
     );
   }, [effortState.options, effortInheritLabel]);
 
-  const resolvedModelLabel = modelLabel ?? tr("shared.identity.fieldModel", "模型覆写（可选）");
+  const showSecondaryEffortField =
+    (modelUnsupported && (effortState.mode === "select" || Boolean(effortValue.trim()))) ||
+    (!modelUnsupported &&
+      resolvedModelOptions.length === 0 &&
+      effortState.mode === "freeform" &&
+      Boolean(effortValue.trim()));
+
+  const handleSelectPair = (nextModel: string, nextEffort: string) => {
+    if (onPairChange) {
+      onPairChange(nextModel, nextEffort);
+    } else {
+      onModelChange(nextModel);
+      onEffortChange(nextEffort);
+    }
+  };
+
+  const resolvedModelLabel =
+    modelLabel ??
+    (viewMode === "model-effort"
+      ? cmodelTr("shared.cmodel.unifiedModelEffortLabel", "模型与思考强度（可选）")
+      : tr("shared.identity.fieldModel", "模型覆写（可选）"));
   const resolvedEffortLabel = effortLabel ?? tr("shared.identity.fieldEffort", "思考强度覆写（可选）");
   const resolvedModelPlaceholder = modelUnsupported
     ? tr("shared.identity.modelUnsupported", "当前适配器不支持模型覆写")
@@ -708,13 +1399,35 @@ export function ModelEffortCascader({
       ? tr("shared.identity.effortUnsupported", "当前适配器不支持思考强度覆写")
       : (effortInheritLabel ?? tr("shared.identity.effortInherit", "留空继承默认"));
 
-  const computedModelHint =
+  const baseModelHint =
     modelHint ??
     (modelUnsupported
       ? tr("shared.identity.modelUnsupported", "当前适配器不支持模型覆写")
       : loading && resolvedModelOptions.length === 0
         ? cmodelTr("shared.cmodel.probing", "正在探测模型候选…")
         : undefined);
+
+  const unifiedEffortWarning =
+    !showSecondaryEffortField && effortState.unsupportedCurrent && effortValue.trim() ? (
+      <span className="sp-me-effort-warn-row" role="status">
+        <span>
+          {tr("shared.identity.effortOutOfRange", "当前值「{value}」不在支持档位内，可改选或留空继承。", {
+            value: effortValue.trim(),
+          })}
+        </span>
+        {!disabled && !readOnly && (
+          <button
+            type="button"
+            className="sp-me-effort-clear-link"
+            onClick={() => handleSelectPair(modelValue, "")}
+          >
+            {cmodelTr("shared.cmodel.clearEffort", "清除档位")}
+          </button>
+        )}
+      </span>
+    ) : null;
+
+  const computedModelHint = unifiedEffortWarning ?? baseModelHint;
 
   const effortHint = effortState.unsupportedCurrent
     ? tr("shared.identity.effortOutOfRange", "当前值「{value}」不在支持档位内，可改选或留空继承。", {
@@ -724,12 +1437,11 @@ export function ModelEffortCascader({
       ? tr("shared.identity.effortUnsupported", "当前适配器不支持思考强度覆写")
       : undefined;
 
-  const showFormEffort = effortState.mode === "select" || Boolean(effortValue.trim());
-
   return (
     <div
-      className={`sp-me-cascader sp-me-cascader--form${showFormEffort ? "" : " no-effort"}${className ? ` ${className}` : ""}`}
+      className={`sp-me-cascader sp-me-cascader--form${showSecondaryEffortField ? "" : " no-effort"}${className ? ` ${className}` : ""}`}
       data-me-cascader="form"
+      data-me-view={viewMode}
     >
       <Field label={resolvedModelLabel} htmlFor={`${prefix}-model`} hint={computedModelHint}>
         <CascadingModelSelect
@@ -739,9 +1451,19 @@ export function ModelEffortCascader({
           mono
           value={modelValue}
           options={resolvedModelOptions}
+          grouping={resolvedGrouping}
           onChange={onModelChange}
+          effortValue={effortValue}
+          onEffortChange={onEffortChange}
+          onSelectPair={handleSelectPair}
+          enableEffortCascade={!modelUnsupported && !showSecondaryEffortField}
+          effortInheritLabel={effortInheritLabel}
+          discovered={discovered}
+          capabilities={capabilities}
+          defaultModelHint={defaultModelHint}
           placeholder={resolvedModelPlaceholder}
           ariaLabel={resolvedModelLabel}
+          ariaInvalid={Boolean(!showSecondaryEffortField && effortState.unsupportedCurrent)}
           disabled={disabled || modelUnsupported}
           readOnly={readOnly}
           clearable={clearable && !modelUnsupported}
@@ -749,7 +1471,7 @@ export function ModelEffortCascader({
         />
       </Field>
 
-      {showFormEffort && (
+      {showSecondaryEffortField && (
         <Field label={resolvedEffortLabel} htmlFor={`${prefix}-effort`} hint={effortHint}>
           {effortState.mode === "freeform" ? (
             <input

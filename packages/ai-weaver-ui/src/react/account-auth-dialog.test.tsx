@@ -2121,7 +2121,8 @@ describe("AccountAuthDialog P0-11 status-read resilience & MarketInstallPanel er
       const supplyBeforeModel = document.body.findAll(
         (el) =>
           el.classList.contains("sp-idw-supply-box") ||
-          (el.tagName === "INPUT" && (el.getAttribute("id") ?? "").endsWith("-model")),
+          ((el.tagName === "INPUT" || el.getAttribute("role") === "combobox") &&
+            (el.getAttribute("id") ?? "").endsWith("-model")),
       );
       assert.equal(supplyBeforeModel.length, 2, "expected both supply box and model input");
       assert.ok(

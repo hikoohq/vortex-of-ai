@@ -6,6 +6,7 @@ import {
   useRef,
   useState,
   type ReactNode,
+  type RefObject,
 } from "react";
 import { createPortal } from "react-dom";
 import { isBrowser } from "../html.js";
@@ -20,6 +21,10 @@ export interface AnchoredPopoverOptions {
   matchWidth?: boolean;
   /** Optional minimum popover width in px (clamped to available viewport width). */
   minWidth?: number;
+  /** Optional maximum popover width in px (clamped to available viewport width). */
+  maxWidth?: number;
+  /** Optional enclosing element whose descendants count as inside the anchor for outside-click dismissal. */
+  boundaryRef?: RefObject<HTMLElement | null>;
 }
 
 /**
@@ -45,12 +50,14 @@ export function PopoverPortal({ children }: { children: ReactNode }) {
 export function useAnchoredPopover<A extends HTMLElement, P extends HTMLElement>(
   open: boolean,
   onClose: (restoreFocus: boolean) => void,
-  { align = "start", offset = 6, matchWidth = true, minWidth }: AnchoredPopoverOptions = {},
+  { align = "start", offset = 6, matchWidth = true, minWidth, maxWidth, boundaryRef }: AnchoredPopoverOptions = {},
 ) {
   const scopeActive = useSurfaceScopeActive();
   const effectiveOpen = open && scopeActive;
   const anchorRef = useRef<A | null>(null);
   const popoverRef = useRef<P | null>(null);
+  const boundaryRefHolder = useRef(boundaryRef);
+  boundaryRefHolder.current = boundaryRef;
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
   const prevScopeActiveRef = useRef(scopeActive);
@@ -71,11 +78,31 @@ export function useAnchoredPopover<A extends HTMLElement, P extends HTMLElement>
     const viewW = document.documentElement.clientWidth;
     const viewH = window.innerHeight;
     const pad = 8;
-    const maxW = Math.max(160, viewW - pad * 2);
+    const viewMaxW = Math.max(160, viewW - pad * 2);
 
-    pop.style.maxWidth = `${maxW}px`;
-    const floorW = Math.max(matchWidth ? Math.round(rect.width) : 0, minWidth ?? 0);
-    if (floorW > 0) pop.style.minWidth = `${Math.min(floorW, maxW)}px`;
+    let effectiveCapW = viewMaxW;
+    if (maxWidth !== undefined) {
+      effectiveCapW = Math.max(160, Math.min(maxWidth, viewMaxW));
+      pop.style.maxWidth = `${effectiveCapW}px`;
+    } else {
+      pop.style.maxWidth = "";
+      const computed = typeof window !== "undefined" ? window.getComputedStyle?.(pop) : null;
+      const cssMaxW = computed
+        ? Number.parseFloat(computed.maxWidth || computed.getPropertyValue?.("max-width") || "")
+        : Number.NaN;
+      if (Number.isFinite(cssMaxW) && cssMaxW > 0) {
+        effectiveCapW = Math.min(cssMaxW, viewMaxW);
+        if (cssMaxW > viewMaxW) pop.style.maxWidth = `${viewMaxW}px`;
+      } else {
+        pop.style.maxWidth = `${viewMaxW}px`;
+      }
+    }
+
+    const floorW = Math.min(
+      Math.max(matchWidth ? Math.round(rect.width) : 0, minWidth ?? 0),
+      effectiveCapW,
+    );
+    pop.style.minWidth = floorW > 0 ? `${floorW}px` : "";
     pop.style.maxHeight = "";
 
     const inBody = pop.parentElement === document.body;
@@ -110,7 +137,7 @@ export function useAnchoredPopover<A extends HTMLElement, P extends HTMLElement>
     pop.style.transformOrigin = `${align === "end" ? "right" : "left"} ${openAbove ? "bottom" : "top"}`;
     pop.dataset.placement = openAbove ? "top" : "bottom";
     pop.dataset.placed = "true";
-  }, [align, offset, matchWidth, minWidth]);
+  }, [align, offset, matchWidth, minWidth, maxWidth]);
 
   useLayoutEffect(() => {
     if (effectiveOpen) place();
@@ -148,7 +175,11 @@ export function useAnchoredPopover<A extends HTMLElement, P extends HTMLElement>
     }
     const inside = (target: EventTarget | null) =>
       target instanceof Node &&
-      Boolean(anchorRef.current?.contains(target) || popoverRef.current?.contains(target));
+      Boolean(
+        anchorRef.current?.contains(target) ||
+          boundaryRefHolder.current?.current?.contains(target) ||
+          popoverRef.current?.contains(target),
+      );
     const onPointer = (event: PointerEvent) => {
       if (!inside(event.target)) onCloseRef.current(false);
     };

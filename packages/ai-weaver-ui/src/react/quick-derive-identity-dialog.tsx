@@ -423,6 +423,7 @@ export function QuickDeriveIdentityDialog({
             value={modelOverrideUnsupported ? "" : model}
             onChange={(val) => { setModel(val); setError(""); }}
             candidates={modelData.candidates}
+            grouping={modelData.grouping}
             defaultModelHint={supply === "gateway" ? preferredGwDefault : activeHarnessRecord?.defaultModel}
             placeholder={
               inheritedPlaceholderModel

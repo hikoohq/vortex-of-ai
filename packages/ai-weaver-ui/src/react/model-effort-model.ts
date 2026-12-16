@@ -1,4 +1,8 @@
-import type { GatewayProtocol, HarnessesListModelsResult } from "@hikoo-core/ai-law-contracts";
+import type {
+  GatewayProtocol,
+  HarnessModelCatalogGrouping,
+  HarnessesListModelsResult,
+} from "@hikoo-core/ai-law-contracts";
 import { tr } from "../i18n.js";
 import type { PaperComboboxOption } from "./paper-combobox.js";
 import type { SelectOptionItem } from "./inputs.js";
@@ -27,6 +31,8 @@ export interface GatewayEndpointSummary {
 
 export interface GatewayCatalogModelSource {
   id: string;
+  providerId?: string;
+  providerName?: string;
   requestModel?: string;
   contextLength?: number;
   maxOutputTokens?: number;
@@ -491,7 +497,7 @@ export function extractGatewayModelCandidates(
     idRaw?: string,
     labelRaw?: string,
     itemProtocols?: readonly GatewayProtocol[],
-    meta?: { requestModel?: string; contextLength?: number },
+    meta?: Pick<GatewayCatalogModelSource, "requestModel" | "contextLength" | "providerId" | "providerName">,
   ) => {
     const id = idRaw?.trim() ?? "";
     if (!id) return;
@@ -500,12 +506,14 @@ export function extractGatewayModelCandidates(
     );
     const requestModel = meta?.requestModel?.trim() || undefined;
     const contextLength = validPositiveInt(meta?.contextLength);
+    const providerId = meta?.providerName?.trim() || meta?.providerId?.trim();
     const existing = byId.get(id);
     if (existing) {
       if (!existing.label && labelRaw?.trim() && labelRaw.trim() !== id) {
         existing.label = labelRaw.trim();
       }
       if (!existing.requestModel && requestModel) existing.requestModel = requestModel;
+      if (!existing.providerId && providerId) existing.providerId = providerId;
       if (existing.contextLength === undefined && contextLength !== undefined) {
         existing.contextLength = contextLength;
       }
@@ -518,6 +526,7 @@ export function extractGatewayModelCandidates(
     const entry: ModelCandidateItem & { _protocols: GatewayProtocol[] } = {
       id,
       ...(requestModel ? { requestModel } : {}),
+      ...(providerId ? { providerId } : {}),
       ...(contextLength !== undefined ? { contextLength } : {}),
       ...(label && label !== id ? { label } : {}),
       _protocols: [...validProtos],
@@ -546,10 +555,7 @@ export function extractGatewayModelCandidates(
   } else if (isGroup && Array.isArray(gateway.aggregatedModels)) {
     for (const m of gateway.aggregatedModels) {
       const protos = m?.protocols?.length ? m.protocols : m?.protocol ? [m.protocol] : undefined;
-      add(m?.id, m?.displayName ?? m?.label ?? m?.name, protos, {
-        requestModel: m?.requestModel,
-        contextLength: m?.contextLength,
-      });
+      add(m?.id, m?.displayName ?? m?.label ?? m?.name, protos, m);
     }
   } else if (isGroup && Array.isArray(gateway.virtualModels) && gateway.virtualModels.length > 0) {
     for (const vm of gateway.virtualModels) {
@@ -574,10 +580,7 @@ export function extractGatewayModelCandidates(
     if (Array.isArray(gateway.models)) {
       for (const m of gateway.models) {
         const protos = m?.protocols?.length ? m.protocols : m?.protocol ? [m.protocol] : fallbackProto;
-        add(m?.id, m?.displayName ?? m?.label ?? m?.name, protos, {
-          requestModel: m?.requestModel,
-          contextLength: m?.contextLength,
-        });
+        add(m?.id, m?.displayName ?? m?.label ?? m?.name, protos, m);
       }
     }
     if (Array.isArray(gateway.routes)) {
@@ -633,12 +636,26 @@ export function resolveModelCandidates(input: {
       ...(item.label?.trim() ? { label: item.label.trim() } : {}),
       ...(item.providerId?.trim() ? { providerId: item.providerId.trim() } : {}),
       ...(contextWindowTokens !== undefined ? { contextWindowTokens } : {}),
-      ...(Array.isArray(item.reasoningEfforts) && item.reasoningEfforts.length
-        ? { reasoningEfforts: item.reasoningEfforts }
-        : {}),
+      ...(Array.isArray(item.reasoningEfforts) ? { reasoningEfforts: item.reasoningEfforts } : {}),
     });
   }
   return out;
+}
+
+export function resolveModelCatalogGrouping(input: {
+  supplyMode: ModelSupplyMode;
+  gateway?: GatewayModelSource | null;
+  discovered?: HarnessesListModelsResult | null;
+  candidates?: readonly ModelCandidateItem[];
+}): HarnessModelCatalogGrouping {
+  if (input.supplyMode === "gateway") {
+    if (input.gateway?.entryKind !== "group") return "none";
+    const candidates = input.candidates ?? extractGatewayModelCandidates(input.gateway);
+    const providers = new Set(candidates.map((item) => item.providerId?.trim().toLowerCase()).filter(Boolean));
+    return providers.size >= 2 ? "provider" : "none";
+  }
+  const discovered = input.discovered;
+  return discovered && !("degraded" in discovered) ? (discovered.grouping ?? "none") : "none";
 }
 
 export function toModelComboboxOptions(
@@ -685,9 +702,27 @@ export function shouldProbeHarnessModels(input: {
 
 export type ReasoningEffortFieldMode = "select" | "freeform" | "unsupported";
 
-export interface ResolvedReasoningEffortState {
+export interface ResolvedOptionReasoningEfforts {
   mode: ReasoningEffortFieldMode;
   supported: readonly string[];
+}
+
+export function resolveOptionReasoningEfforts(input: {
+  option?: { reasoningEfforts?: readonly string[] } | null;
+  discovered?: HarnessesListModelsResult | null;
+  capabilities?: ModelEffortCapabilities | null;
+}): ResolvedOptionReasoningEfforts {
+  const discovered = input.discovered;
+  const discoveredEfforts = discovered && !("degraded" in discovered) ? discovered.reasoningEfforts : undefined;
+  const declaredEfforts = [input.option?.reasoningEfforts, discoveredEfforts, input.capabilities?.reasoningEfforts]
+    .find(Array.isArray);
+  if (!declaredEfforts) return { mode: "freeform", supported: [] };
+
+  const supported = [...new Set(declaredEfforts.map((level) => level.trim()).filter(Boolean))];
+  return { mode: supported.length > 0 ? "select" : "unsupported", supported };
+}
+
+export interface ResolvedReasoningEffortState extends ResolvedOptionReasoningEfforts {
   options: SelectOptionItem[];
   unsupportedCurrent: boolean;
   disabled: boolean;
@@ -702,61 +737,38 @@ export function resolveReasoningEffortOptions(input: {
 }): ResolvedReasoningEffortState {
   const current = input.currentValue?.trim() ?? "";
   const inheritLabel = tr("shared.identity.effortInherit", "留空继承默认");
-
-  if (input.capabilities?.modelOverride === false) {
-    return {
-      mode: "unsupported",
-      supported: [],
-      options: current ? [{ value: "", label: inheritLabel }, { value: current, label: current }] : [],
-      unsupportedCurrent: Boolean(current),
-      disabled: true,
-    };
-  }
-
+  const modelUnsupported = input.capabilities?.modelOverride === false;
   const trimmedModel = input.model.trim();
   const matchedModel = trimmedModel ? input.candidates.find((c) => c.id === trimmedModel) : undefined;
-  const discoveredEfforts =
-    input.discovered && !("degraded" in input.discovered) ? input.discovered.reasoningEfforts : undefined;
-  const capEfforts = input.capabilities?.reasoningEfforts;
-  const rawSupported =
-    (matchedModel?.reasoningEfforts?.length ? matchedModel.reasoningEfforts : undefined) ??
-    (discoveredEfforts?.length ? discoveredEfforts : undefined) ??
-    (capEfforts?.length ? capEfforts : undefined) ??
-    [];
+  const resolved: ResolvedOptionReasoningEfforts = modelUnsupported
+    ? { mode: "unsupported", supported: [] }
+    : resolveOptionReasoningEfforts({
+        option: matchedModel,
+        discovered: input.discovered,
+        capabilities: input.capabilities,
+      });
 
-  const seen = new Set<string>();
-  const supported: string[] = [];
-  for (const level of rawSupported) {
-    const trimmed = level.trim();
-    if (!trimmed || seen.has(trimmed)) continue;
-    seen.add(trimmed);
-    supported.push(trimmed);
-  }
-
-  if (supported.length === 0) {
-    const explicitlyUnsupported = Array.isArray(capEfforts) && capEfforts.length === 0;
-    if (explicitlyUnsupported) {
-      return {
-        mode: "unsupported",
-        supported: [],
-        options: current ? [{ value: "", label: inheritLabel }, { value: current, label: current }] : [],
-        unsupportedCurrent: Boolean(current),
-        disabled: !current,
-      };
-    }
+  if (resolved.mode === "unsupported") {
     return {
-      mode: "freeform",
-      supported: [],
+      ...resolved,
+      options: current ? [{ value: "", label: inheritLabel }, { value: current, label: current }] : [],
+      unsupportedCurrent: Boolean(current),
+      disabled: modelUnsupported || !current,
+    };
+  }
+  if (resolved.mode === "freeform") {
+    return {
+      ...resolved,
       options: [],
       unsupportedCurrent: false,
       disabled: false,
     };
   }
 
-  const unsupportedCurrent = Boolean(current && !seen.has(current));
+  const unsupportedCurrent = Boolean(current && !resolved.supported.includes(current));
   const options: SelectOptionItem[] = [
     { value: "", label: inheritLabel },
-    ...supported.map((level) => ({ value: level, label: level })),
+    ...resolved.supported.map((level) => ({ value: level, label: level })),
   ];
   if (unsupportedCurrent) {
     options.push({
@@ -766,8 +778,7 @@ export function resolveReasoningEffortOptions(input: {
     });
   }
   return {
-    mode: "select",
-    supported,
+    ...resolved,
     options,
     unsupportedCurrent,
     disabled: false,

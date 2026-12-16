@@ -1,15 +1,24 @@
-import { formatContextWindowTokens } from "@hikoo-core/ai-law-contracts";
+import {
+  formatContextWindowTokens,
+  type HarnessModelCatalogGrouping,
+  type HarnessesListModelsResult,
+} from "@hikoo-core/ai-law-contracts";
 import { cmodelTr } from "./cascading-model-messages.js";
 import {
   GATEWAY_PROTOCOL_SHORT,
   formatGatewayProtocolsShort,
+  resolveOptionReasoningEfforts,
   type ModelCandidateItem,
+  type ModelEffortCapabilities,
 } from "./model-effort-model.js";
+
+export type CascadingModelGrouping = HarnessModelCatalogGrouping;
+export type CascadingViewMode = "model-effort" | "provider-model" | "single";
 
 export interface CascadingModelOption {
   id: string;
   label?: string;
-  /** Provider or model family used for the left-column cascade. */
+  /** Explicit provider ID or name used for the provider column. */
   group?: string;
   description?: string;
   reasoningEfforts?: readonly string[];
@@ -20,7 +29,7 @@ export interface CascadingModelOption {
 }
 
 export interface NormalizedCascadingModelOption extends CascadingModelOption {
-  resolvedGroup: string;
+  resolvedGroup?: string;
   contextBadge?: string;
 }
 
@@ -33,120 +42,7 @@ export interface CascadingModelGroup {
 export interface CascadingModelPartition {
   groups: CascadingModelGroup[];
   flat: NormalizedCascadingModelOption[];
-  /** True when only one group exists, so the UI degrades cleanly to a single column. */
-  singleColumn: boolean;
-}
-
-const KNOWN_PROVIDER_LABELS: Readonly<Record<string, string>> = {
-  anthropic: "Anthropic",
-  claude: "Anthropic",
-  openai: "OpenAI",
-  google: "Google",
-  gemini: "Google",
-  vertex: "Google",
-  deepseek: "DeepSeek",
-  qwen: "Qwen",
-  alibaba: "Qwen",
-  dashscope: "Qwen",
-  xai: "xAI",
-  "x-ai": "xAI",
-  grok: "xAI",
-  moonshot: "Moonshot",
-  moonshotai: "Moonshot",
-  kimi: "Moonshot",
-  zhipu: "GLM",
-  zai: "GLM",
-  "z-ai": "GLM",
-  glm: "GLM",
-  minimax: "MiniMax",
-  meta: "Meta",
-  "meta-llama": "Meta",
-  mistral: "Mistral",
-  mistralai: "Mistral",
-  cohere: "Cohere",
-  perplexity: "Perplexity",
-  bytedance: "ByteDance",
-  volcengine: "ByteDance",
-  doubao: "ByteDance",
-  tencent: "Tencent",
-  hunyuan: "Tencent",
-  baidu: "Baidu",
-  stepfun: "StepFun",
-  "01-ai": "01.AI",
-  ollama: "Ollama",
-  lmstudio: "LM Studio",
-  vllm: "vLLM",
-  openrouter: "OpenRouter",
-  azure: "Azure OpenAI",
-  bedrock: "AWS Bedrock",
-  amazon: "Amazon",
-  nvidia: "NVIDIA",
-  microsoft: "Microsoft",
-  github: "GitHub",
-  copilot: "GitHub Copilot",
-};
-
-const MODEL_PREFIX_FAMILIES: ReadonlyArray<readonly [RegExp, string]> = [
-  [/^(?:claude|anthropic)[-_./:\s]/i, "Anthropic"],
-  [/^(?:claude)$/i, "Anthropic"],
-  [/^(?:gpt|chatgpt|codex|o[134](?:[-_.]|$)|davinci|text-embedding)/i, "OpenAI"],
-  [/^(?:gemini|gemma|learnlm|imagen|veo)/i, "Google"],
-  [/^(?:deepseek)/i, "DeepSeek"],
-  [/^(?:qwen|qwq|qvq)/i, "Qwen"],
-  [/^(?:grok)/i, "xAI"],
-  [/^(?:kimi|moonshot)/i, "Moonshot"],
-  [/^(?:glm|chatglm|codegeex)/i, "GLM"],
-  [/^(?:minimax|abab)/i, "MiniMax"],
-  [/^(?:llama|codellama)/i, "Meta"],
-  [/^(?:mistral|mixtral|codestral|devstral|pixtral|ministral|magistral)/i, "Mistral"],
-  [/^(?:doubao|seed[-_]|ep-)/i, "ByteDance"],
-  [/^(?:hunyuan)/i, "Tencent"],
-  [/^(?:ernie)/i, "Baidu"],
-  [/^(?:step[-_])/i, "StepFun"],
-  [/^(?:yi[-_])/i, "01.AI"],
-  [/^(?:sonar|pplx)/i, "Perplexity"],
-  [/^(?:command|c4ai)/i, "Cohere"],
-  [/^(?:nova[-_]|titan[-_])/i, "Amazon"],
-  [/^(?:phi[-_])/i, "Microsoft"],
-  [/^(?:nemotron)/i, "NVIDIA"],
-];
-
-function prettifyProviderToken(raw: string): string {
-  const cleaned = raw.trim();
-  if (!cleaned) return "";
-  const lower = cleaned.toLowerCase();
-  if (KNOWN_PROVIDER_LABELS[lower]) return KNOWN_PROVIDER_LABELS[lower];
-  return cleaned;
-}
-
-/**
- * Infers a clean provider or model-family group label from explicit `group` metadata,
- * slash-prefixed vendor namespaces (e.g. `anthropic/claude-sonnet-4`), or known model prefixes.
- */
-export function inferModelGroup(id: string, explicitGroup?: string): string {
-  const explicit = explicitGroup?.trim();
-  if (explicit) return prettifyProviderToken(explicit);
-
-  const trimmedId = id.trim();
-  const slashIdx = trimmedId.indexOf("/");
-  if (slashIdx > 0 && slashIdx < trimmedId.length - 1) {
-    const prefix = trimmedId.slice(0, slashIdx).trim();
-    if (prefix && !prefix.includes(" ")) {
-      const normalized = KNOWN_PROVIDER_LABELS[prefix.toLowerCase()];
-      if (normalized) return normalized;
-      // Capitalize short ASCII vendor slugs like "fireworks" -> "Fireworks"
-      if (/^[a-z][a-z0-9_-]{1,24}$/.test(prefix)) {
-        return prefix.charAt(0).toUpperCase() + prefix.slice(1);
-      }
-      return prefix;
-    }
-  }
-
-  for (const [pattern, family] of MODEL_PREFIX_FAMILIES) {
-    if (pattern.test(trimmedId)) return family;
-  }
-
-  return cmodelTr("shared.cmodel.groupOther", "其他模型");
+  providerGrouped: boolean;
 }
 
 export function normalizeCascadingModelOptions(
@@ -167,53 +63,63 @@ export function normalizeCascadingModelOptions(
       id,
       ...(item.label?.trim() ? { label: item.label.trim() } : { label: undefined }),
       ...(item.description?.trim() ? { description: item.description.trim() } : { description: undefined }),
-      resolvedGroup: inferModelGroup(id, item.group),
+      resolvedGroup: item.group?.trim() || undefined,
       ...(contextBadge ? { contextBadge } : {}),
     });
   }
   return out;
 }
 
-/**
- * Partitions normalized model options into ordered provider/family groups.
- * Automatically degrades to single-column mode when there is only 1 group (or empty).
- */
 export function partitionCascadingModels(
   options: readonly CascadingModelOption[],
+  grouping: CascadingModelGrouping = "none",
 ): CascadingModelPartition {
   const flat = normalizeCascadingModelOptions(options);
-  if (flat.length === 0) {
-    return { groups: [], flat: [], singleColumn: true };
-  }
-  const otherLabel = cmodelTr("shared.cmodel.groupOther", "其他模型");
-  const otherKey = otherLabel.toLowerCase();
-  const byKey = new Map<string, { label: string; items: NormalizedCascadingModelOption[] }>();
-  const keyOrder: string[] = [];
+  const ungroupedPartition: CascadingModelPartition = { groups: [], flat, providerGrouped: false };
+  if (grouping !== "provider") return ungroupedPartition;
+
+  const providers = new Map<string, CascadingModelGroup>();
+  const ungrouped: NormalizedCascadingModelOption[] = [];
   for (const item of flat) {
-    const groupKey = item.resolvedGroup.toLowerCase();
-    let bucket = byKey.get(groupKey);
-    if (!bucket) {
-      bucket = { label: item.resolvedGroup, items: [] };
-      byKey.set(groupKey, bucket);
-      keyOrder.push(groupKey);
+    const label = item.resolvedGroup;
+    if (!label) {
+      ungrouped.push(item);
+      continue;
     }
-    bucket.items.push(item);
+    const id = label.toLowerCase();
+    const group = providers.get(id);
+    if (group) group.items.push(item);
+    else providers.set(id, { id, label, items: [item] });
   }
-  // Place fallback "Other Models" group at the end when mixed with named groups.
-  const orderedKeys = [
-    ...keyOrder.filter((key) => key !== otherKey),
-    ...keyOrder.filter((key) => key === otherKey),
-  ];
-  const groups: CascadingModelGroup[] = orderedKeys.map((key) => {
-    const bucket = byKey.get(key)!;
-    return {
-      id: key,
-      label: bucket.label,
-      items: bucket.items,
-    };
-  });
-  const singleColumn = groups.length <= 1;
-  return { groups, flat, singleColumn };
+  if (providers.size < 2) return ungroupedPartition;
+
+  const groups = [...providers.values()];
+  if (ungrouped.length > 0) {
+    const label = cmodelTr("shared.cmodel.groupOther", "其他模型");
+    let id = label.toLowerCase();
+    while (providers.has(id)) id += "-";
+    groups.push({ id, label, items: ungrouped });
+  }
+  return { groups, flat, providerGrouped: true };
+}
+
+export function resolveCascadingViewMode(input: {
+  partition: CascadingModelPartition;
+  effortEnabled?: boolean;
+  discovered?: HarnessesListModelsResult | null;
+  capabilities?: ModelEffortCapabilities | null;
+  effortValue?: string;
+}): CascadingViewMode {
+  const { partition, discovered, capabilities } = input;
+  if (partition.providerGrouped) return "provider-model";
+  if (!input.effortEnabled) return "single";
+
+  if (partition.flat.some((option) => resolveOptionReasoningEfforts({ option, discovered, capabilities }).mode === "select")) {
+    return "model-effort";
+  }
+  const fallback = resolveOptionReasoningEfforts({ discovered, capabilities });
+  if (partition.flat.length === 0 && fallback.mode === "select") return "model-effort";
+  return input.effortValue?.trim() && fallback.mode !== "freeform" ? "model-effort" : "single";
 }
 
 /**
@@ -235,35 +141,6 @@ export function resolveDerivedInheritedBaseDefaults(input: {
   };
 }
 
-export type CascadingEnterAction =
-  | { kind: "ignore" }
-  | { kind: "select"; index: number }
-  | { kind: "commit-custom"; value: string }
-  | { kind: "close" }
-  | { kind: "passthrough" };
-
-export function resolveCascadingEnterAction(input: {
-  isComposing: boolean;
-  showMenu: boolean;
-  activeIndex: number;
-  visibleCount: number;
-  allowCustom: boolean;
-  trimmedValue: string;
-  hasOnCommit: boolean;
-}): CascadingEnterAction {
-  if (input.isComposing) return { kind: "ignore" };
-  if (input.showMenu && input.activeIndex >= 0 && input.activeIndex < input.visibleCount) {
-    return { kind: "select", index: input.activeIndex };
-  }
-  if (input.allowCustom && input.trimmedValue && (input.showMenu || input.hasOnCommit)) {
-    return { kind: "commit-custom", value: input.trimmedValue };
-  }
-  if (input.showMenu) {
-    return { kind: "close" };
-  }
-  return { kind: "passthrough" };
-}
-
 /**
  * Flat multi-token fuzzy/substring search across id, label, group, and description.
  * Ranks exact & prefix matches ahead of word-boundary and general substring matches.
@@ -281,7 +158,7 @@ export function filterCascadingModels(
     const item = flat[i]!;
     const id = item.id.toLowerCase();
     const label = (item.label ?? "").toLowerCase();
-    const group = item.resolvedGroup.toLowerCase();
+    const group = item.resolvedGroup?.toLowerCase() ?? "";
     const desc = (item.description ?? "").toLowerCase();
     const haystack = `${id} ${label} ${group} ${desc}`;
 
@@ -320,7 +197,7 @@ export function toCascadingModelOptions(
       ...(item.label && item.label !== item.id ? { label: item.label } : {}),
       ...(item.providerId ? { group: item.providerId } : {}),
       ...(protoText ? { description: protoText } : {}),
-      ...(item.reasoningEfforts?.length ? { reasoningEfforts: item.reasoningEfforts } : {}),
+      ...(Array.isArray(item.reasoningEfforts) ? { reasoningEfforts: item.reasoningEfforts } : {}),
       ...(typeof contextLength === "number" && Number.isSafeInteger(contextLength) && contextLength > 0
         ? { contextLength }
         : {}),
