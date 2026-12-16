@@ -42,7 +42,9 @@ on("new", (params) => {
   }
   return { sessionId: "native", ...model("vendor/model-a") };
 });
-on("load", ({ sessionId }) => {
+on("load", (params) => {
+  const { sessionId } = params;
+  opened = params;
   for (const [role, text] of [["user", "Q1"], ["agent", "A1"], ["user", "Q2"], ["agent", "A2"]])
     update(sessionId, role + "_message", text);
   if (commandScenario) return { availableCommands: [{ name: "compact" }] };

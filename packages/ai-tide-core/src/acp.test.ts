@@ -170,8 +170,9 @@ test("ACP sessions pass prompt, extra dirs, model and one-time permissions; auth
 
 test("ACP uses the append extension or prefixes system instructions once for a new session", async t => {
   const { cwd, connect, resume } = await fakeAgent(t);
-  for (const { scenario, options, systemPrompt, first, append } of [
-    { scenario: "prompt-append", options: agent, systemPrompt: "  identity  ", first: "first", append: true },
+  for (const { scenario, options, systemPrompt, first, antigravityAppend } of [
+    { scenario: "prompt-append", options: agent, systemPrompt: "  identity  ", first: "first", antigravityAppend: true },
+    { scenario: "prompt-append", options: resume, systemPrompt: "  identity  ", first: "first", antigravityAppend: true },
     { scenario: "prompt-fallback", options: agent, systemPrompt: "  identity  ", first: "[System Instructions]\nidentity\n\nfirst" },
     { scenario: "prompt-fallback", options: resume, systemPrompt: "  identity  ", first: "first" },
     { scenario: "prompt-fallback", options: agent, systemPrompt: "  ", first: "first" },
@@ -181,8 +182,9 @@ test("ACP uses the append extension or prefixes system instructions once for a n
       await assert.rejects(session.send(" "), { code: "INVALID_ARGUMENT" });
       const firstReply = JSON.parse((await session.send("first")).text!);
       const secondReply = JSON.parse((await session.send("second")).text!);
-      assert.deepEqual(firstReply.opened?.systemPrompt, append
-        ? { mode: "append", content: [{ type: "text", text: "identity" }] } : undefined);
+      assert.equal(firstReply.opened?.systemPrompt, undefined);
+      assert.deepEqual(firstReply.opened?._meta, antigravityAppend
+        ? { antigravity: { systemPrompt: { append: "identity" } } } : undefined);
       assert.deepEqual([firstReply.sent, secondReply.sent], [first, "second"]);
     } finally {
       await session.close();

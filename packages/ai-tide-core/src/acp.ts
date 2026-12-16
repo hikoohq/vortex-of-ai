@@ -1258,7 +1258,9 @@ export async function openAcpSession(
   const { peer, agentCapabilities } = connection;
   const sessionCaps = asRecord(agentCapabilities.sessionCapabilities);
   const antigravity = asRecord(asRecord(agentCapabilities._meta)?.antigravity);
-  const supportsSystemPrompt = asRecord(sessionCaps?.systemPrompt) !== null || Boolean(asRecord(antigravity?.systemPrompt)?.append);
+  const supportsSessionSystemPrompt = asRecord(sessionCaps?.systemPrompt) !== null;
+  const supportsAntigravitySystemPrompt = Boolean(asRecord(antigravity?.systemPrompt)?.append);
+  const supportsSystemPrompt = supportsSessionSystemPrompt || supportsAntigravitySystemPrompt;
   const systemPrompt = options.systemPrompt?.trim();
   const resume = Boolean(options.resume && options.nativeSessionId?.trim());
   const requestedId = resume ? options.nativeSessionId!.trim() : undefined;
@@ -1280,10 +1282,20 @@ export async function openAcpSession(
     if (options.extraDirs?.length && asRecord(sessionCaps?.additionalDirectories) !== null) {
       params.additionalDirectories = options.extraDirs.map((dir) => resolve(dir));
     }
-    if (systemPrompt && supportsSystemPrompt) {
+    if (systemPrompt && supportsSessionSystemPrompt) {
       params.systemPrompt = {
         mode: "append",
         content: [{ type: "text", text: systemPrompt }],
+      };
+    } else if (systemPrompt && supportsAntigravitySystemPrompt) {
+      const existingMeta = asRecord(params._meta);
+      const existingAntigravity = asRecord(existingMeta?.antigravity);
+      params._meta = {
+        ...existingMeta,
+        antigravity: {
+          ...existingAntigravity,
+          systemPrompt: { append: systemPrompt },
+        },
       };
     }
 
