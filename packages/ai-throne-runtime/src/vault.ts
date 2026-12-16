@@ -77,24 +77,24 @@ export interface GatewayStatusEntry {
   apiKeyConfigured: boolean;
   subscriptionAuthorized: boolean;
 }
-export interface GatewayCommitInput {
-  gatewayId: string;
-  digest?: string;
-  apiKey?: string;
-  clearApiKey?: boolean;
-}
 export interface MasterKeyProvider {
   loadOrCreateKey(privateRoot: string): Promise<Buffer>;
 }
 const nonEmptyString = z.string().refine((v) => v.trim().length > 0, "Expected a non-empty string.");
-const gatewayCommitSchema = z
+const gatewayProxyCredential = z.string().refine(value => !/[\x00\r\n]/.test(value) && Buffer.byteLength(value) <= 255);
+export const gatewayCommitSchema = z
   .object({
     gatewayId: hikooIdSchema,
     digest: nonEmptyString.optional(),
     apiKey: z.string().optional(),
     clearApiKey: z.boolean().optional(),
+    managementKey: z.string().min(1).max(4096).refine(value => !/[\x00\r\n]/.test(value)).nullable().optional(),
+    proxyAuth: z.strictObject({ username: gatewayProxyCredential, password: gatewayProxyCredential })
+      .refine(({ username, password }) => Boolean(username || password)).nullable().optional(),
+    userTags: z.array(z.string()).optional(),
   })
   .refine((v) => !(v.clearApiKey === true && v.apiKey), "Cannot set and clear API key in the same commit.");
+type GatewayCommitInput = z.infer<typeof gatewayCommitSchema>;
 const gatewayReadAuthorizedSchema = z.object({
   gatewayId: hikooIdSchema,
   expectedDigest: nonEmptyString.optional(),
@@ -405,16 +405,23 @@ export class SecretVault {
       }),
     );
   }
-  async gatewayCommit(ownerPluginId: string, rawInput: GatewayCommitInput): Promise<GatewayStatusEntry> {
-    const input = parseWithSchema(gatewayCommitSchema, rawInput, "gateway.commit");
+  async gatewayCommit(ownerPluginId: string, input: GatewayCommitInput): Promise<GatewayStatusEntry> {
     const { gatewayId } = input;
     const confirmKey = this.gatewayConfirmKey(ownerPluginId, gatewayId);
     const secretPath = this.gatewaySecretPath(ownerPluginId, gatewayId);
-    const sealed = input.clearApiKey !== true && input.apiKey ? this.seal(secretPath, input.apiKey) : undefined;
+    const namespace = `plugins/${ownerPluginId}/`;
+    const records = [
+      [secretPath, input.clearApiKey ? null : input.apiKey || undefined],
+      [`${namespace}management-key:${gatewayId}`, input.managementKey],
+      [`${namespace}proxy:${gatewayId}`, input.proxyAuth ? JSON.stringify(input.proxyAuth) : input.proxyAuth],
+    ] as const;
+    const changes = records.map(([path, value]) => [path, typeof value === "string" ? this.seal(path, value) : value] as const);
     let result!: GatewayStatusEntry;
     await this.mutate((s) => {
-      if (input.clearApiKey === true) delete s.secrets[secretPath];
-      else if (sealed) s.secrets[secretPath] = sealed;
+      for (const [path, value] of changes) {
+        if (value === null) delete s.secrets[path];
+        else if (value !== undefined) s.secrets[path] = value;
+      }
       // Older gateway releases still read this status field.
       if (input.digest !== undefined) s.confirmed[confirmKey] = input.digest;
       result = {

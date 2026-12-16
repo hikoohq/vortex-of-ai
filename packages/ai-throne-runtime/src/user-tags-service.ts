@@ -1,10 +1,10 @@
-import { lstat, mkdir, readFile, readdir, readlink, stat } from "node:fs/promises";
+import { lstat, mkdir, readFile, readdir, readlink, rm, stat } from "node:fs/promises";
 import { isAbsolute, join, resolve } from "node:path";
 import { failedPrecondition, invalidArgument, isValidHikooId, isVortexError, MARKET_MARKER, type RpcCallContext, type RpcHandler, type UserTagKind } from "@hikoo-core/ai-law-contracts";
 import { assertWritableSpecVersion, directories, harnessNativeLinksPath, normalizeUserTags, readLenientTags,
   readMarketAdoptedIds, readUserTagsFile, resolveResourceUserTags, SKILL_FRONTMATTER_MAX_ALIASES, splitFrontmatter,
   userTagKey, userTagsPath, validateUserTagsFile, type Document, type MarketAdoptedIdSets } from "@hikoo-core/ai-scroll-spec";
-import { SerialQueue, writeJsonAtomic } from "@hikoo-core/ai-tide-core";
+import { readJsonFile, SerialQueue, writeJsonAtomic } from "@hikoo-core/ai-tide-core";
 
 function record(value: unknown): Document | undefined {
   if (value && typeof value === "object" && !Array.isArray(value)) return value as Document;
@@ -239,48 +239,66 @@ export class UserTagsService {
   }
 
   update(kind: UserTagKind, id: unknown, tags?: string[], writeResource?: () => Promise<void>) {
-    const key = userTagKey(kind, id);
+    return this.writeTags(kind, new Map([[id, tags]]), async changed => {
+      if (!changed) return false;
+      await writeResource?.();
+      return tags ?? true;
+    });
+  }
+
+  updateMany<T>(kind: UserTagKind, tags: ReadonlyMap<string, string[]>, publish: () => Promise<T>): Promise<T> {
+    return tags.size ? this.writeTags(kind, tags, publish) : publish();
+  }
+
+  private writeTags<T>(kind: UserTagKind, tagsById: ReadonlyMap<unknown, string[] | undefined>, publish: (changed: boolean) => Promise<T>) {
+    const updates = [...tagsById].map(([id, tags]) => [userTagKey(kind, id), tags] as const);
     return this.writes.run(async () => {
       const path = userTagsPath(this.home);
-      const store = await readUserTagsFile(this.home);
-      const previous = writeResource && structuredClone(store);
-      if (tags !== undefined) store.items[key] = tags;
-      else if (Object.hasOwn(store.items, key) || Object.hasOwn(store.categories ?? {}, key)) delete store.items[key];
-      else return false;
-      if (tags !== undefined && !store.migratedLegacy) (store.categories ??= {})[key] = [];
-      else if (store.categories) {
-        delete store.categories[key];
-        if (!Object.keys(store.categories).length) delete store.categories;
+      const previous = await readJsonFile<unknown>(path);
+      const store = validateUserTagsFile(previous === undefined ? { specVersion: "1", items: {} } : previous);
+      const changedIds: string[] = [];
+      for (const [key, tags] of updates) {
+        if (tags !== undefined) store.items[key] = tags;
+        else if (Object.hasOwn(store.items, key) || Object.hasOwn(store.categories ?? {}, key)) delete store.items[key];
+        else continue;
+        if (tags !== undefined && !store.migratedLegacy) (store.categories ??= {})[key] = [];
+        else if (store.categories) delete store.categories[key];
+        changedIds.push(key.slice(kind.length + 1));
       }
+      if (!changedIds.length) return publish(false);
+      if (store.categories && !Object.keys(store.categories).length) delete store.categories;
       await writeJsonAtomic(path, store);
-      if (writeResource && previous) {
+      let result: T;
+      try {
+        result = await publish(true);
+      } catch (error) {
         try {
-          await writeResource();
-        } catch (error) {
-          try { await writeJsonAtomic(path, previous); }
-          catch { throw failedPrecondition("Resource write failed and user tags could not be restored."); }
-          throw error;
+          if (previous === undefined) await rm(path, { force: true });
+          else await writeJsonAtomic(path, previous);
+        } catch {
+          throw failedPrecondition("Resource write failed and user tags could not be restored.");
         }
+        throw error;
       }
-      this.changed({ kind: "user-tags", resourceKind: kind, id: key.slice(kind.length + 1) });
-      return tags ?? true;
+      for (const id of changedIds) this.changed({ kind: "user-tags", resourceKind: kind, id });
+      return result;
     });
   }
 
   methods() {
     return {
-      "tags.list": async (_params, caller) => {
+      "tags.list": (_params, caller) => this.writes.run(async () => {
         const canReadCategories = Boolean(caller && this.official(caller));
         const { specVersion, migratedLegacy, items, categories } = await readUserTagsFile(this.home);
         return { specVersion, ...(migratedLegacy && { migratedLegacy: true }), items, ...(canReadCategories && categories && { categories }) };
-      },
-      "tags.get": async (params, caller) => {
+      }),
+      "tags.get": (params, caller) => this.writes.run(async () => {
         const canReadCategories = Boolean(caller && this.official(caller));
         const kind = params.kind as UserTagKind, key = userTagKey(kind, params.id);
         const id = key.slice(kind.length + 1);
         const store = await readUserTagsFile(this.home);
         return resolveResourceUserTags(canReadCategories ? store : { specVersion: store.specVersion, items: store.items }, kind, id);
-      },
+      }),
       "tags.set": (params) => {
         if (!Array.isArray(params.tags)) throw invalidArgument("Expected a user tag array.");
         return this.update(params.kind as UserTagKind, params.id, normalizeUserTags(params.tags));

@@ -1,12 +1,12 @@
 import * as assert from "node:assert/strict";
-import { readFile, writeFile } from "node:fs/promises";
+import { mkdir, readFile, rename, rmdir, writeFile } from "node:fs/promises";
 import { createServer, request } from "node:http";
 import { join } from "node:path";
 import { json, text } from "node:stream/consumers";
 import { test, type TestContext } from "node:test";
 import { PROXY_NODE_DIRECT, type NetworkEgressEndpoint, type NetworkRoutingConfig, type UserTagsStoreFile } from "@hikoo-core/ai-law-contracts";
 import { EgressProxyServer } from "@hikoo-core/ai-tide-core/net";
-import { writeResource } from "@hikoo-core/ai-scroll-spec";
+import { readUserTagsFile, writeResource } from "@hikoo-core/ai-scroll-spec";
 import { listenLoopback } from "./daemon-fixture.js";
 import { setupSessions, owner } from "./session-fixture.js";
 
@@ -84,6 +84,31 @@ test("migrated proxy credentials stay in the Vault while a pinned endpoint follo
   assert.deepEqual(await through(endpoint.url, destination), ["second", destination, authorization]);
   assert.deepEqual(await through(endpoint.url, first + "/local"), ["first", "/local", null]);
   await assert.rejects(core("network.egress.endpoint", {}, { callerId: "member", callerKind: "member" }), { code: "FORBIDDEN" });
+});
+
+test("gateway commit batches credential changes and restores tags on a Vault write failure", async t => {
+  const gate = { callerKind: "plugin", callerId: "hikoo.gate-of-ai" } as const;
+  const { core, home, privateRoot, vault } = await setupSessions(t, { pluginId: gate.callerId });
+  const gatewayId = "provider", tagKey = `gateway:${gatewayId}`;
+  const commit = (patch: Record<string, unknown>) => core("gateway.commit", { gatewayId, ...patch }, gate);
+  const key = `plugins/${gate.callerId}/${gatewayId}`, management = `plugins/${gate.callerId}/management-key:${gatewayId}`;
+  const proxy = `plugins/${gate.callerId}/proxy:${gatewayId}`;
+  await commit({ apiKey: "old-key", managementKey: "old-management", proxyAuth: { username: "old", password: "fixture" }, digest: "old" });
+  const oldTags = ["legacy ".repeat(7).trim()];
+  await writeFile(join(home, "user-tags.json"), JSON.stringify({ specVersion: "1", items: { [tagKey]: oldTags } }));
+  const patch = { apiKey: "new-key", managementKey: null, proxyAuth: null, userTags: ["tag"], digest: "new" };
+  const file = join(privateRoot, "vault.json");
+  await rename(file, file + ".old");
+  await mkdir(file);
+  try { await assert.rejects(commit(patch)); }
+  finally { await rmdir(file); await rename(file + ".old", file); }
+  assert.deepEqual((await readUserTagsFile(home)).items[tagKey], oldTags);
+  assert.deepEqual([vault.readOwn(key, gate), vault.readOwn(management, gate), JSON.parse(vault.readOwn(proxy, gate))],
+    ["old-key", "old-management", { username: "old", password: "fixture" }]);
+  await commit(patch);
+  assert.deepEqual((await readUserTagsFile(home)).items[tagKey], ["tag"]);
+  assert.equal(vault.readOwn(key, gate), "new-key");
+  assert.ok(vault.status([management, proxy], gate).every(value => !value.configured));
 });
 
 test("sidecar tags keep category reads official and serialize independent edits", async (t) => {

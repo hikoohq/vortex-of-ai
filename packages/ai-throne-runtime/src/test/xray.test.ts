@@ -7,9 +7,10 @@ import { test, type TestContext } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { crc32 } from "node:zlib";
 import { DETAIL_CODES, XRAY_VERSION } from "@hikoo-core/ai-law-contracts";
-import { validateNetworkRoutingConfig } from "@hikoo-core/ai-scroll-spec";
+import { readUserTagsFile, validateNetworkRoutingConfig } from "@hikoo-core/ai-scroll-spec";
 import { NetworkService } from "../network-service.js";
 import { downloadHttps } from "../public-download.js";
+import { UserTagsService } from "../user-tags-service.js";
 import { SecretVault } from "../vault.js";
 import { extractXrayBinary, verifyXrayDigest } from "../xray-kernel.js";
 import { temporaryDirectory } from "./daemon-fixture.js";
@@ -23,7 +24,8 @@ async function fixture(t: TestContext, idleMs = 500) {
   const home = join(root, "home"), privateRoot = join(root, "private");
   await mkdir(privateRoot, { mode: 0o700 });
   const vault = await SecretVault.open(privateRoot);
-  const network = new NetworkService(home, vault, () => {}, { privateRoot, idleMs, discoverXray: async () => [] });
+  const network = new NetworkService(home, vault, new UserTagsService(home, () => true, () => {}), () => {},
+    { privateRoot, idleMs, discoverXray: async () => [] });
   t.after(() => network.dispose());
   return { root, home, privateRoot, vault, network, methods: network.methods() };
 }
@@ -106,22 +108,29 @@ test("saving routing publishes a validated credential batch and keeps it out of 
   const config = { specVersion: "1", defaultNodeId: "direct", rules: [], nodes: [node,
     { ...node, id: "encrypted", protocol: "vless", port: 443, xray: { security: "tls" } }, { ...node, id: "removed" }] };
   const auth = { username: "example Proxy", password };
-  const saved = await save({ ...config, nodeAuth: { web: auth, encrypted: { uuid }, removed: auth } });
+  const saved = await save({ ...config, nodeAuth: { web: auth, encrypted: { uuid }, removed: auth },
+    nodeUserTags: { web: [" local ", "local"], direct: ["built-in"] } });
   assert.deepEqual(saved.nodes.map(({ hasAuth }) => hasAuth), [true, true, true]);
   const routingFile = join(home, "network-routing.json"), baseline = await readFile(routingFile, "utf8");
-  assert.doesNotMatch(baseline, new RegExp(["nodeAuth", auth.username, password, uuid].join("|")));
+  assert.doesNotMatch(baseline, new RegExp(["nodeAuth", "nodeUserTags", auth.username, password, uuid].join("|")));
+  assert.deepEqual(saved.nodeUserTags, { web: ["local"], direct: ["built-in"] });
   const reveal = (nodeId: string) => methods["network.nodes.revealSecret"]({ nodeId });
-  const next = { ...saved, nodes: saved.nodes.slice(0, 2) };
+  const { nodeUserTags: _tags, ...routing } = saved;
+  const next = { ...routing, nodes: saved.nodes.slice(0, 2) };
   for (const nodeAuth of [{ web: null, encrypted: { password } }, { web: null, removed: null }]) {
     await assert.rejects(save({ config: next, nodeAuth }), { code: "INVALID_ARGUMENT" });
   }
   assert.equal(await readFile(routingFile, "utf8"), baseline);
   assert.deepEqual(await reveal("web"), { nodeId: "web", hasAuth: true, ...auth, uuid: null });
 
+  await assert.rejects(save({ config: next, nodeAuth: { web: null }, nodeUserTags: { removed: ["missing"] } }), { code: "INVALID_ARGUMENT" });
+  await writeFile(routingFile, JSON.stringify({ ...routing, nodeAuth: { web: auth }, nodeUserTags: { web: ["stale"] }, listenPort: 12345 }));
   const edited = await save({ config: next, nodeAuth: { web: null } });
   assert.deepEqual(edited.nodes.map(({ hasAuth }) => hasAuth), [false, true]);
   assert.deepEqual(await methods["network.routing.get"](), edited);
+  assert.doesNotMatch(await readFile(routingFile, "utf8"), /nodeAuth|nodeUserTags|listenPort/);
   const vault = await SecretVault.open(privateRoot);
+  assert.deepEqual((await readUserTagsFile(home)).items, { "proxy-node:web": ["local"], "proxy-node:direct": ["built-in"] });
   assert.deepEqual([vault.proxyNodeSecret("web"), vault.proxyNodeSecret("encrypted"), vault.proxyNodeSecret("removed")],
     [undefined, { uuid }, undefined]);
   assert.deepEqual(await methods["network.nodes.setAuth"]({ nodeId: "web", ...auth }), { nodeId: "web", hasAuth: true });
@@ -151,7 +160,7 @@ test("one headless kernel tracks live routes and removes private config after id
   assert.equal(installed.state, "stopped");
   const { importToken, nodes } = methods["network.nodes.importParse"]({ raw: "trojan://" + password + "@proxy.example.com:443" });
   const { config, importedIds: [nodeId] } = await methods["network.nodes.importCommit"]({ importToken, items: nodes });
-  await methods["network.routing.save"]({ config: { ...config, defaultNodeId: nodeId } });
+  await methods["network.routing.save"]({ config: { ...config, defaultNodeId: nodeId }, nodeUserTags: { [nodeId]: ["before"] } });
   const { url } = await methods["network.egress.endpoint"]({});
   assert.equal((await methods["network.kernel.status"]()).pid, null);
 
@@ -172,9 +181,11 @@ test("one headless kernel tracks live routes and removes private config after id
 
     const routingFile = join(home, "network-routing.json"), original = await readFile(routingFile, "utf8");
     await assert.rejects(methods["network.routing.save"]({ config: { ...config, defaultNodeId: nodeId, harnessLockdown: true },
-      nodeAuth: { [nodeId]: { password: "invalid-fixture-password" } } }), { details: { code: DETAIL_CODES.PROXY_KERNEL_START_FAILED } });
+      nodeAuth: { [nodeId]: { password: "invalid-fixture-password" } }, nodeUserTags: { [nodeId]: ["failed"] } }),
+    { details: { code: DETAIL_CODES.PROXY_KERNEL_START_FAILED } });
     assert.equal(await readFile(routingFile, "utf8"), original);
     assert.deepEqual(vault.proxyNodeSecret(nodeId), { password });
+    assert.deepEqual((await readUserTagsFile(home)).items["proxy-node:" + nodeId], ["before"]);
     assert.deepEqual(JSON.parse(await readFile(runtimeFile, "utf8")), built);
     (await proxyConnect(url)).destroy();
   } finally { tunnel.destroy(); }

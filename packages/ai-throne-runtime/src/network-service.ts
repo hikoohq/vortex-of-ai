@@ -3,52 +3,24 @@ import { join } from "node:path";
 import {
   invalidArgument, isEncryptedProxyProtocol, notFound, PROXY_NODE_DIRECT, PROXY_NODE_SYSTEM, unavailable,
   type NetworkEgressEndpoint, type NetworkRoutingConfig, type ProxyKernelInstallParams, type ProxyNode,
-  type ProxyNodeSecret, type RpcHandler,
+  type RpcHandler,
 } from "@hikoo-core/ai-law-contracts";
 import {
   assertWritableSpecVersion, checkId, networkRoutingPath, normalizeGatewayProxyUrl, readNetworkRoutingConfig, resolveEgressNode,
-  validateNetworkRoutingConfig, writeNetworkRoutingConfig,
+  validateNetworkRoutingSave, validateProxyNodeSecret, validateStandardProxyAuth, writeNetworkRoutingConfig,
 } from "@hikoo-core/ai-scroll-spec";
-import { hikooIdSchema, parseWithSchema, readJsonFile, SerialQueue, z } from "@hikoo-core/ai-tide-core";
+import { readJsonFile, SerialQueue } from "@hikoo-core/ai-tide-core";
 import {
   EgressProxyServer, parseProxyImport, probeProxyEndpoint, probeProxyNode, resolveEgressProxy,
-  type ProxyAuthCredentials,
 } from "@hikoo-core/ai-tide-core/net";
 import { NetworkImports } from "./network-imports.js";
 import { RequiredDownloadProxyError, type DownloadProxy } from "./public-download.js";
+import type { UserTagsService } from "./user-tags-service.js";
 import type { SecretVault } from "./vault.js";
 import { XrayManager } from "./xray-manager.js";
 
 interface ProxyLease { url: string; release(): Promise<void> }
 type Changed = (event: { kind: string; id?: string }) => void;
-const control = /[\x00-\x1f\x7f]/;
-const nodeAuthSchema = z.record(hikooIdSchema, z.strictObject({
-  username: z.string().optional(), password: z.string().optional(), uuid: z.string().optional(),
-}).nullable()).optional();
-
-function proxyAuth(username: unknown, password: unknown): ProxyAuthCredentials {
-  if (typeof username !== "string" || typeof password !== "string" || (!username && !password) ||
-      control.test(username + password) || Buffer.byteLength(username) > 255 || Buffer.byteLength(password) > 255)
-    throw invalidArgument("Expected proxy credentials.");
-  return { username, password };
-}
-
-function inputSecret(node: ProxyNode, params: Record<string, unknown>): ProxyNodeSecret {
-  const { username, password, uuid } = params;
-  if (node.protocol === "vless" || node.protocol === "vmess") {
-    if (username !== undefined || password !== undefined || typeof uuid !== "string" || !/^[!-~]{1,128}$/.test(uuid))
-      throw invalidArgument("Expected only the proxy UUID.");
-    return { uuid };
-  }
-  if (node.protocol === "trojan" || node.protocol === "ss") {
-    if (username !== undefined || uuid !== undefined || typeof password !== "string" ||
-        !password || control.test(password) || Buffer.byteLength(password) > 512)
-      throw invalidArgument("Expected only the proxy password.");
-    return { password };
-  }
-  if (uuid !== undefined) throw invalidArgument("Standard proxy nodes do not use a UUID.");
-  return proxyAuth(username ?? "", password ?? "");
-}
 
 function installParams(params: Record<string, unknown>): ProxyKernelInstallParams {
   if (params.mode === "local" && typeof params.binaryPath === "string" && Object.keys(params).every(k => k === "mode" || k === "binaryPath"))
@@ -66,7 +38,8 @@ export class NetworkService {
   private readonly xray: XrayManager;
   private disposed = false;
 
-  constructor(private readonly home: string, private readonly vault: SecretVault, private readonly changed: Changed,
+  constructor(private readonly home: string, private readonly vault: SecretVault, private readonly tags: Pick<UserTagsService, "updateMany">,
+    private readonly changed: Changed,
     options: { privateRoot?: string; idleMs?: number; discoverXray?: () => Promise<string[]> } = {}) {
     this.xray = new XrayManager(home, options.privateRoot ? join(options.privateRoot, "xray-runtime") : join(home, "runtime", "xray"),
       id => vault.proxyNodeSecret(id), target => this.kernelDownloadProxy(target), options.idleMs, options.discoverXray);
@@ -84,7 +57,7 @@ export class NetworkService {
       const raw = this.vault.legacyDefaultProxyRecord();
       if (raw && !this.vault.hasProxyNodeAuth(id)) {
         const { username = "", password = "" } = JSON.parse(raw);
-        if (username || password) await this.vault.setProxyNodeAuth(id, proxyAuth(username, password));
+        if (username || password) await this.vault.setProxyNodeAuth(id, validateStandardProxyAuth(username, password));
       }
       config.nodes.push({ ...imported, id, name: "原默认代理", enabled: proxy.enabled, hasAuth: this.vault.hasProxyNodeAuth(id) });
       if (proxy.enabled) config.defaultNodeId = id;
@@ -221,40 +194,31 @@ export class NetworkService {
     await lease?.release();
   }
 
-  private async saveRouting({ config, nodeAuth, ...flat }: Record<string, unknown>) {
-    const document = config ?? flat;
-    if (typeof document === "object" && Object.hasOwn(document, "nodeAuth"))
-      throw invalidArgument("Supply nodeAuth alongside config.");
-    const candidate = validateNetworkRoutingConfig(document);
-    const nodes = new Map(candidate.nodes.map(node => [node.id, node]));
-    const records = new Map<string, ProxyNodeSecret | null>();
-    for (const [id, secret] of Object.entries(parseWithSchema(nodeAuthSchema, nodeAuth, "nodeAuth") ?? {})) {
-      const node = nodes.get(id);
-      if (!node) throw invalidArgument("Unknown proxy node in nodeAuth: " + id);
-      records.set(id, secret === null ? null : inputSecret(node, secret));
-    }
+  private async saveRouting(params: Record<string, unknown>) {
+    const { config: candidate, nodeAuth, nodeUserTags } = validateNetworkRoutingSave(params);
     const file = networkRoutingPath(this.home);
     const previous = await readJsonFile<unknown>(file).catch(error => {
       if (!(error instanceof SyntaxError)) throw error;
     });
     assertWritableSpecVersion(previous, file);
 
-    const saved = await this.vault.commitProxyNodeSecrets(records, () => {
+    const publish = () => this.vault.commitProxyNodeSecrets(nodeAuth, () => {
       const next = this.withAuth(candidate);
       return this.xray.syncConfig(next, () => writeNetworkRoutingConfig(this.home, next));
-    }, new Set(nodes.keys()));
+    }, new Set(candidate.nodes.map(node => node.id)));
+    const saved = await (nodeUserTags === undefined ? publish() : this.tags.updateMany("proxy-node", nodeUserTags, publish));
     const enabled = new Set(saved.nodes.filter(node => node.enabled !== false &&
-      !(records.get(node.id) === null && isEncryptedProxyProtocol(node.protocol))).map(node => node.id));
+      !(nodeAuth.get(node.id) === null && isEncryptedProxyProtocol(node.protocol))).map(node => node.id));
     for (const id of this.endpoints.keys()) {
       if (id && id !== PROXY_NODE_DIRECT && id !== PROXY_NODE_SYSTEM && !enabled.has(id)) await this.invalidate(id).catch(() => undefined);
     }
     this.changed({ kind: "network-routing" });
-    return saved;
+    return { ...saved, ...(nodeUserTags && { nodeUserTags: Object.fromEntries(nodeUserTags) }) };
   }
 
   private async saveNodeAuth(params: Record<string, unknown>, clear: boolean) {
     const id = checkId(params.nodeId), config = await this.loadConfig();
-    const secret = clear ? null : inputSecret(this.node(id, config), params);
+    const secret = clear ? null : validateProxyNodeSecret(this.node(id, config), params);
     const result = await this.vault.commitProxyNodeSecrets(new Map([[id, secret]]), () =>
       this.xray.syncConfig(config, async () => ({ nodeId: id, hasAuth: !clear })));
     if (clear && config.nodes.some(node => node.id === id && isEncryptedProxyProtocol(node.protocol)))

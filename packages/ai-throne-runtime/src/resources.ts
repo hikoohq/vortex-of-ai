@@ -46,6 +46,7 @@ import {
   freezeTools,
   gatewayDestinationDigest,
   isExternalGateway,
+  normalizeUserTags,
   object,
   readCatalog,
   readResource,
@@ -61,7 +62,7 @@ import {
 import type { ChaseRuntime, SessionPlan } from "@hikoo-core/ai-chase-runtime";
 import { findPathExecutables, isExecutableFile, KeyedSerialQueue, parseWithSchema, readJsonFile, redactSecrets, SerialQueue, hikooIdSchema, writeJsonAtomic, z } from "@hikoo-core/ai-tide-core";
 import { checkMcp } from "./mcp-check.js";
-import { SecretVault } from "./vault.js";
+import { gatewayCommitSchema, SecretVault } from "./vault.js";
 import { MemberKeys } from "./member-keys.js";
 import { SessionPlanner, type PluginLease } from "./sessions.js";
 import { registeredWorkspace } from "./session-records.js";
@@ -282,7 +283,7 @@ export class OpenResources {
       id => this.cachedQuota("harness", id), id => this.clearQuota("harness", id));
     this.delegateSecretary = services.delegateSecretary;
     this.requestRestart = services.requestRestart;
-    this.network = new NetworkService(home, vault, changed, { privateRoot });
+    this.network = new NetworkService(home, vault, this.tags, changed, { privateRoot });
     this.harnessAccounts = new HarnessAccountManager({ home, privateRoot,
       adapterFor: async (target) => services.chase.adapters.get(target), emit: () => {},
       getQuota: account => this.cachedQuota("account", account.id, undefined, account), clearQuota: id => this.clearQuota("account", id),
@@ -1178,7 +1179,10 @@ export class OpenResources {
         return this.vault.gatewayStatus(owner, p.gatewayIds as string[]);
       },
       "gateway.commit": (p, c) => {
-        return this.vault.gatewayCommit(c!.callerId, p as unknown as Parameters<SecretVault["gatewayCommit"]>[1]);
+        const input = parseWithSchema(gatewayCommitSchema, p, "gateway.commit");
+        const commit = () => this.vault.gatewayCommit(c!.callerId, input);
+        if (input.userTags === undefined) return commit();
+        return this.tags.updateMany("gateway", new Map([[input.gatewayId, normalizeUserTags(input.userTags)]]), commit);
       },
       "gateway.revokeConfirmation": (p, c) => {
         const owner = this.resolveGatewayOwner(c!, p.providerId);

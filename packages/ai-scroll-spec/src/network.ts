@@ -5,10 +5,11 @@ import { dirname, join } from "node:path";
 import { domainToASCII } from "node:url";
 import {
   invalidArgument, isVortexError, isEncryptedProxyProtocol, PROXY_NODE_DIRECT, PROXY_NODE_PROTOCOLS, PROXY_NODE_SYSTEM,
-  validateProxyNodeXrayOptions, type NetworkRoutingConfig, type ProxyNode, type ProxyNodeProtocol, type VendorRouteRule,
+  validateProxyNodeXrayOptions, type NetworkRoutingConfig, type ProxyNode, type ProxyNodeProtocol, type ProxyNodeSecret, type VendorRouteRule,
 } from "@hikoo-core/ai-law-contracts";
 import { resolveHikooHome } from "./files.js";
 import { assertWritableSpecVersion, checkId, object, rejectSecretFields, shortLine, strings, type Document } from "./primitives.js";
+import { normalizeUserTags } from "./user-tags.js";
 
 export function networkRoutingPath(home?: string): string {
   return join(resolveHikooHome(home), "network-routing.json");
@@ -107,7 +108,7 @@ function validateNode(raw: unknown): ProxyNode {
 }
 
 export function validateNetworkRoutingConfig(value: unknown): NetworkRoutingConfig {
-  const doc = object(value, "network-routing.json");
+  const { nodeAuth: _nodeAuth, nodeUserTags: _nodeUserTags, listenPort: _listenPort, ...doc } = object(value, "network-routing.json");
   rejectSecretFields(doc, "network-routing.json");
   if (doc.specVersion !== "1" || !Array.isArray(doc.nodes) || !Array.isArray(doc.rules))
     throw invalidArgument("Invalid network-routing.json configuration.");
@@ -146,6 +147,62 @@ export function validateNetworkRoutingConfig(value: unknown): NetworkRoutingConf
     ...(harnessLockdown !== undefined ? { harnessLockdown } : {}),
     ...(marketMirrorUrl !== undefined ? { marketMirrorUrl } : {}),
   };
+}
+
+const credentialControl = /[\x00-\x1f\x7f]/;
+
+export function validateStandardProxyAuth(username: unknown, password: unknown): { username: string; password: string } {
+  if (typeof username !== "string" || typeof password !== "string" || (!username && !password) ||
+      credentialControl.test(username + password) || Buffer.byteLength(username) > 255 || Buffer.byteLength(password) > 255)
+    throw invalidArgument("Expected proxy credentials.");
+  return { username, password };
+}
+
+export function validateProxyNodeSecret(node: ProxyNode, { username, password, uuid }: Document): ProxyNodeSecret {
+  if (node.protocol === "vless" || node.protocol === "vmess") {
+    if (username !== undefined || password !== undefined || typeof uuid !== "string" || !/^[!-~]{1,128}$/.test(uuid))
+      throw invalidArgument("Expected only the proxy UUID.");
+    return { uuid };
+  }
+  if (node.protocol === "trojan" || node.protocol === "ss") {
+    if (username !== undefined || uuid !== undefined || typeof password !== "string" ||
+        !password || credentialControl.test(password) || Buffer.byteLength(password) > 512)
+      throw invalidArgument("Expected only the proxy password.");
+    return { password };
+  }
+  if (uuid !== undefined) throw invalidArgument("Standard proxy nodes do not use a UUID.");
+  return validateStandardProxyAuth(username ?? "", password ?? "");
+}
+
+export function validateNetworkRoutingSave({ config, nodeAuth, nodeUserTags, listenPort, ...flat }: Document) {
+  const document = object(config ?? flat, "network-routing.json");
+  if (Object.hasOwn(document, "nodeAuth") || Object.hasOwn(document, "nodeUserTags"))
+    throw invalidArgument("Supply nodeAuth and nodeUserTags alongside config.");
+  if (listenPort !== undefined || Object.hasOwn(document, "listenPort"))
+    throw invalidArgument("Supply listenPort alongside config through the Gateway.");
+  const routing = validateNetworkRoutingConfig(document);
+  const nodes = new Map(routing.nodes.map(node => [node.id, node]));
+  const credentials = new Map<string, ProxyNodeSecret | null>();
+  if (nodeAuth !== undefined) for (const [id, secret] of Object.entries(object(nodeAuth, "nodeAuth"))) {
+    const node = nodes.get(id);
+    if (!node) throw invalidArgument("Unknown proxy node in nodeAuth: " + id);
+    if (secret === null) credentials.set(id, null);
+    else {
+      const fields = object(secret, "nodeAuth credential");
+      if (Object.entries(fields).some(([key, value]) =>
+        !["username", "password", "uuid"].includes(key) || (value !== undefined && typeof value !== "string")))
+        throw invalidArgument("Invalid nodeAuth credential fields.");
+      credentials.set(id, validateProxyNodeSecret(node, fields));
+    }
+  }
+  const tags = new Map<string, string[]>();
+  if (nodeUserTags !== undefined) for (const [id, values] of Object.entries(object(nodeUserTags, "nodeUserTags"))) {
+    if (!nodes.has(id) && id !== PROXY_NODE_DIRECT && id !== PROXY_NODE_SYSTEM)
+      throw invalidArgument("Unknown proxy node in nodeUserTags: " + id);
+    if (!Array.isArray(values)) throw invalidArgument("Expected a proxy node user tag array.");
+    tags.set(id, normalizeUserTags(values));
+  }
+  return { config: routing, nodeAuth: credentials, nodeUserTags: nodeUserTags === undefined ? undefined : tags };
 }
 
 async function readNetworkRoutingDocument(file: string): Promise<unknown> {
