@@ -447,6 +447,20 @@ test("preflight validates release GitHub App secret pairing and enables app toke
     }).use_release_app_token,
     false,
   );
+  // REQUIRE_RELEASE_APP_TOKEN=true fails fast on same-repo publish if App secrets are missing,
+  // while still allowing dry runs and cross-repo releases.
+  assert.throws(
+    () => checkPreflight({ pins, desktopVersion, env: { ...base, REQUIRE_RELEASE_APP_TOKEN: "true" } }),
+    /HIKOO_RELEASE_APP_ID.*HIKOO_RELEASE_APP_PRIVATE_KEY/,
+  );
+  assert.equal(
+    checkPreflight({ pins, desktopVersion, env: { ...withApp, REQUIRE_RELEASE_APP_TOKEN: "true" } }).use_release_app_token,
+    true,
+  );
+  assert.equal(
+    checkPreflight({ pins, desktopVersion, env: { ...base, DRY_RUN: "true", REQUIRE_RELEASE_APP_TOKEN: "true" } }).use_release_app_token,
+    false,
+  );
 });
 test("manual preflight uses a strict SemVer version override", () => {
   const env = { ...manual, DRY_RUN: "true", ALLOW_UNSIGNED_DRY_RUN: "true" };

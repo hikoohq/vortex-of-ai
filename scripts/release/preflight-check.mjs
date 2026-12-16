@@ -178,6 +178,7 @@ export function checkPreflight({ pins, desktopVersion, env = process.env }) {
   const skipPlatform = manual && env.SKIP_PLATFORM_REGISTER === "true";
   const hasReleaseAppId = present.has("HIKOO_RELEASE_APP_ID");
   const hasReleaseAppKey = present.has("HIKOO_RELEASE_APP_PRIVATE_KEY");
+  const requireReleaseAppToken = !dryRun && isSameRepo && env.REQUIRE_RELEASE_APP_TOKEN === "true";
   if (hasReleaseAppId !== hasReleaseAppKey) {
     throw new Error(
       "Half-configured release GitHub App secrets: HIKOO_RELEASE_APP_ID and HIKOO_RELEASE_APP_PRIVATE_KEY must be set together.",
@@ -185,6 +186,7 @@ export function checkPreflight({ pins, desktopVersion, env = process.env }) {
   }
   const required = [
     ...(!dryRun && !isSameRepo ? [releaseToken] : []),
+    ...(requireReleaseAppToken ? releaseAppSecrets : []),
     ...(requireMetadataSigned ? ed25519Secrets : []),
     ...(requireMacosSigned ? macosSecrets : []),
     ...(requireWindowsSigned ? windowsSecrets : []),
