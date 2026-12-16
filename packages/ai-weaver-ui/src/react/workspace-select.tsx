@@ -1,11 +1,11 @@
 import { useEffect, useId, useMemo, useRef, useState, type KeyboardEvent, type MutableRefObject } from "react";
 import {
-  isValidHikooId,
   workspaceRootPathKey,
   type WorkspaceCreateTargetInput,
   type WorkspaceInspectTargetsResult,
   type WorkspaceTargetMode,
 } from "@hikoo-core/ai-law-contracts";
+import { slugifyHikooId, validateHikooIdInput } from "../hikoo-id.js";
 import { tr } from "../i18n.js";
 import { wct } from "../workspace-create-messages.js";
 import { useUiBridge, useUiLocale } from "./bridge.js";
@@ -13,7 +13,10 @@ import { Button } from "./controls.js";
 import { dialogStack, ESCAPE_PRIORITY_POPOVER, moveDialogFocusFromAnchor } from "./dialog-stack.js";
 import { TokenListInput } from "./dual-tag-fields.js";
 import { formatVortexError } from "./errors.js";
+import { Field, focusFormField } from "./inputs.js";
+import { usePaperToast } from "./paper-toast.js";
 import { PopoverPortal, useAnchoredPopover } from "./popover.js";
+import { ResourceIdField } from "./resource-id-field.js";
 import {
   buildWorkspaceCreateTargetsPayload,
   getTargetsBlockingError,
@@ -74,7 +77,6 @@ export const RECENT_WORKSPACES_STORAGE_KEY = "hikoo.recentWorkspaces.v1";
 const MAX_RECENT_WORKSPACES = 20;
 const MAX_VISIBLE_ROW_TAGS = 3;
 const MAX_COLLAPSED_FILTER_TAGS = 6;
-const RESERVED_HIKOO_ID_RE = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])$/;
 
 function resolveStorage(override?: StorageLike | null): StorageLike | null {
   if (override !== undefined) return override;
@@ -183,33 +185,16 @@ export function deriveWorkspaceNameFromPath(rootPath: string): string {
 }
 
 /**
- * Derives a compliant Hikoo kebab-case workspace ID from a name, avoiding reserved names
- * and collisions against `existingIds`. Returns `""` when no ASCII slug can be formed
- * (callers can leave ID blank for backend auto-generation).
+ * Derives a compliant Hikoo kebab-case workspace ID from a name using the shared
+ * `slugifyHikooId` rules (including reserved-name avoidance, collision suffixing,
+ * and deterministic `ws-xxxx` fallback for non-ASCII names).
  */
 export function deriveWorkspaceIdFromName(
   name: string,
   existingIds?: readonly string[] | ReadonlySet<string>,
 ): string {
-  const slug = name
-    .normalize("NFKD")
-    .replace(/[\u0300-\u036f]/g, "")
-    .toLowerCase()
-    .replace(/[^a-z0-9]+/g, "-")
-    .replace(/^-+|-+$/g, "")
-    .slice(0, 64)
-    .replace(/-+$/, "");
-  if (!slug) return "";
-  let base = RESERVED_HIKOO_ID_RE.test(slug) ? `${slug}-ws` : slug;
-  if (!isValidHikooId(base)) return "";
-  const taken = existingIds instanceof Set ? existingIds : new Set(existingIds ?? []);
-  if (!taken.has(base)) return base;
-  for (let suffix = 2; suffix < 1000; suffix += 1) {
-    const tail = `-${suffix}`;
-    const candidate = `${base.slice(0, Math.max(1, 64 - tail.length)).replace(/-+$/, "")}${tail}`;
-    if (isValidHikooId(candidate) && !taken.has(candidate)) return candidate;
-  }
-  return "";
+  if (!name.trim()) return "";
+  return slugifyHikooId(name, { fallbackPrefix: "ws", existingIds });
 }
 
 /** Formats a root path compactly (tildifying homeDir and middle-truncating long middle segments). */
@@ -495,6 +480,7 @@ export function WorkspaceSelect({
 }: WorkspaceSelectProps) {
   useUiLocale();
   const bridge = useUiBridge();
+  const toast = usePaperToast();
   const baseId = useId();
   const [open, setOpen] = useState(false);
   const [query, setQuery] = useState("");
@@ -519,8 +505,12 @@ export function WorkspaceSelect({
   const [draftTags, setDraftTags] = useState<string[]>([]);
   const [nameEdited, setNameEdited] = useState(false);
   const [idEdited, setIdEdited] = useState(false);
+  const [createSeq, setCreateSeq] = useState(0);
+  const [createSubmitted, setCreateSubmitted] = useState(false);
   const [createBusy, setCreateBusy] = useState(false);
-  const [createError, setCreateError] = useState("");
+  const pushCreateError = (msg: string) => {
+    if (msg) toast.push({ tone: "error", text: msg });
+  };
 
   const searchRef = useRef<HTMLInputElement | null>(null);
   const listRef = useRef<HTMLDivElement | null>(null);
@@ -554,7 +544,7 @@ export function WorkspaceSelect({
       () => {
         if (createBusy) return true;
         setCreateOpen(false);
-        setCreateError("");
+        setCreateSubmitted(false);
         anchorRef.current?.focus();
         return true;
       },
@@ -641,14 +631,15 @@ export function WorkspaceSelect({
     setDraftTags([]);
     setNameEdited(false);
     setIdEdited(false);
-    setCreateError("");
+    setCreateSubmitted(false);
+    setCreateSeq((n) => n + 1);
     setCreateOpen(true);
   };
 
   const closeQuickCreate = (restoreFocus = false) => {
     if (createBusy) return;
     setCreateOpen(false);
-    setCreateError("");
+    setCreateSubmitted(false);
     if (restoreFocus) anchorRef.current?.focus();
   };
 
@@ -672,7 +663,6 @@ export function WorkspaceSelect({
 
   const handleTargetPathsChange = (nextPaths: string[]) => {
     setDraftTargetPaths(nextPaths);
-    setCreateError("");
   };
 
   const handleSuggestedTargetName = (suggestedName: string) => {
@@ -687,7 +677,6 @@ export function WorkspaceSelect({
   const handleDraftNameChange = (nextName: string) => {
     setDraftName(nextName);
     setNameEdited(Boolean(nextName.trim()));
-    setCreateError("");
     if (!idEdited) {
       setDraftId(nextName.trim() ? deriveWorkspaceIdFromName(nextName, existingIds) : "");
     }
@@ -695,8 +684,7 @@ export function WorkspaceSelect({
 
   const handleDraftIdChange = (nextId: string) => {
     setDraftId(nextId);
-    setIdEdited(Boolean(nextId.trim()));
-    setCreateError("");
+    setIdEdited(true);
   };
 
   const matchedExisting = useMemo(
@@ -732,7 +720,6 @@ export function WorkspaceSelect({
   const handleReuseExisting = async (): Promise<string | null> => {
     if (!matchedExisting || !matchedSelectable || createBusy) return null;
     setCreateBusy(true);
-    setCreateError("");
     try {
       if (matchedExisting.archived && onUnarchiveWorkspace) {
         await onUnarchiveWorkspace(matchedExisting.id);
@@ -743,7 +730,7 @@ export function WorkspaceSelect({
       anchorRef.current?.focus();
       return matchedExisting.id;
     } catch (err) {
-      setCreateError(formatVortexError(err));
+      pushCreateError(formatVortexError(err));
       return null;
     } finally {
       setCreateBusy(false);
@@ -752,9 +739,9 @@ export function WorkspaceSelect({
 
   const validatePendingCreate = (): string | null => {
     if (!createOpen) return null;
+    setCreateSubmitted(true);
     if (matchedExisting) {
       if (matchedSelectable) {
-        setCreateError("");
         return null;
       }
       const msg =
@@ -763,30 +750,27 @@ export function WorkspaceSelect({
           name: matchedExisting.name,
           id: matchedExisting.id,
         });
-      setCreateError(msg);
+      pushCreateError(msg);
       return msg;
     }
     const targetBlockingErr = getTargetsBlockingError(targetInspection, draftTargetPaths.length);
     if (targetBlockingErr) {
-      setCreateError(targetBlockingErr);
+      pushCreateError(targetBlockingErr);
       return targetBlockingErr;
     }
     const cleanName = draftName.trim();
-    const cleanId = draftId.trim();
     if (!cleanName) {
       const msg = tr("shared.workspace.errNameRequired", "请填写工作区名称。");
-      setCreateError(msg);
+      pushCreateError(msg);
+      focusFormField(`${baseId}-create-name`);
       return msg;
     }
-    if (cleanId && !isValidHikooId(cleanId)) {
-      const msg = tr(
-        "shared.workspace.errIdInvalid",
-        "工作区 ID 仅支持小写字母、数字和连字符（且不能以连字符开头）。",
-      );
-      setCreateError(msg);
-      return msg;
+    const idCheck = validateHikooIdInput(draftId, { required: false, existingIds });
+    if (!idCheck.valid) {
+      pushCreateError(idCheck.message);
+      focusFormField(`${baseId}-create-id`);
+      return idCheck.message;
     }
-    setCreateError("");
     return null;
   };
 
@@ -802,13 +786,11 @@ export function WorkspaceSelect({
     const effectiveStorageParentDir = !isDirectSingleInPlace ? draftStorageParentDir.trim() : "";
     const cleanName = draftName.trim();
     const cleanId = draftId.trim();
-    const explicitId = idEdited ? cleanId : "";
     setCreateBusy(true);
-    setCreateError("");
     try {
       const created = await onCreateWorkspace({
         name: cleanName,
-        ...(explicitId ? { id: explicitId } : {}),
+        ...(cleanId ? { id: cleanId } : {}),
         ...(targets.length ? { targets, targetMode: draftTargetMode } : {}),
         ...(effectiveStorageParentDir ? { storageParentDir: effectiveStorageParentDir } : {}),
         ...(draftTags.length ? { tags: draftTags } : {}),
@@ -819,7 +801,7 @@ export function WorkspaceSelect({
       anchorRef.current?.focus();
       return created.id;
     } catch (err) {
-      setCreateError(formatVortexError(err));
+      pushCreateError(formatVortexError(err));
       return null;
     } finally {
       setCreateBusy(false);
@@ -1305,14 +1287,12 @@ export function WorkspaceSelect({
             targetMode={draftTargetMode}
             onTargetModeChange={(mode) => {
               setDraftTargetMode(mode);
-              setCreateError("");
             }}
             storageParentDir={draftStorageParentDir}
             onStorageParentDirChange={(nextDir) => {
               setDraftStorageParentDir(nextDir);
-              setCreateError("");
             }}
-            nameOrIdSeed={idEdited ? draftId : draftName}
+            nameOrIdSeed={draftId.trim() || draftName}
             existingRootPaths={existingRootPaths}
             onInspectTargets={onInspectTargets}
             onInspectionChange={setTargetInspection}
@@ -1323,37 +1303,43 @@ export function WorkspaceSelect({
 
           {!matchedExisting && (
             <div className="sp-wsselect-create-grid">
-              <div className="sp-wsselect-create-field">
-                <label className="sp-wsselect-create-label" htmlFor={`${baseId}-create-name`}>
-                  {tr("shared.workspace.nameLabel", "工作区名称")}
-                  <span className="sp-wsselect-req" aria-hidden="true">*</span>
-                </label>
+              <Field
+                label={tr("shared.workspace.nameLabel", "工作区名称")}
+                htmlFor={`${baseId}-create-name`}
+                required
+                reserveMessageSlot={2}
+                error={
+                  createSubmitted && !draftName.trim()
+                    ? tr("shared.workspace.errNameRequired", "请填写工作区名称。")
+                    : undefined
+                }
+              >
                 <input
                   id={`${baseId}-create-name`}
                   type="text"
                   className="sp-input"
                   value={draftName}
                   disabled={createBusy}
+                  aria-invalid={(createSubmitted && !draftName.trim()) || undefined}
                   placeholder={tr("shared.workspace.namePlaceholder", "如：客户端迭代 / my-app")}
                   onChange={(event) => handleDraftNameChange(event.target.value)}
                   onKeyDown={onCreateInputKey}
                 />
-              </div>
-              <div className="sp-wsselect-create-field">
-                <label className="sp-wsselect-create-label" htmlFor={`${baseId}-create-id`}>
-                  {tr("shared.workspace.idLabel", "工作区 ID（可选）")}
-                </label>
-                <input
-                  id={`${baseId}-create-id`}
-                  type="text"
-                  className="sp-input sp-input--mono"
-                  value={draftId}
-                  disabled={createBusy}
-                  placeholder={tr("shared.workspace.idPlaceholder", "留空自动生成")}
-                  onChange={(event) => handleDraftIdChange(event.target.value)}
-                  onKeyDown={onCreateInputKey}
-                />
-              </div>
+              </Field>
+              <ResourceIdField
+                id={`${baseId}-create-id`}
+                label={tr("shared.workspace.idLabel", "工作区 ID（可选）")}
+                value={draftId}
+                onChange={handleDraftIdChange}
+                existingIds={existingIds}
+                required={false}
+                disabled={createBusy}
+                manual={idEdited}
+                onManualChange={setIdEdited}
+                resetKey={`ws-create-${createSeq}`}
+                placeholder={tr("shared.workspace.idPlaceholder", "留空自动生成")}
+                onKeyDown={onCreateInputKey}
+              />
             </div>
           )}
 
@@ -1406,12 +1392,6 @@ export function WorkspaceSelect({
                 tone="user"
               />
             </div>
-          )}
-
-          {createError && (
-            <p className="sp-wsselect-create-error" role="alert">
-              {createError}
-            </p>
           )}
 
           <div className="sp-wsselect-create-actions">

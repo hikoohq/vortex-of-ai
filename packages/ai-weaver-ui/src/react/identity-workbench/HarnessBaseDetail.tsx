@@ -33,6 +33,7 @@ import { HarnessInstallGuideCard } from "../harness-install-guide.js";
 import type { HarnessAdapterSummary, HarnessEntry } from "../harness-manager.js";
 import { Field, Select } from "../inputs.js";
 import { DetailBar, PropList } from "../layout.js";
+import { usePaperToast } from "../paper-toast.js";
 import { ModelEffortCascader, cmodelTr } from "../cascading-model-select.js";
 import { useModelAndEffortData } from "../model-effort-fields.js";
 import {
@@ -154,7 +155,7 @@ export function HarnessBaseDetail({
   harnessCapabilities,
   derivedChildren,
   issues,
-  notice,
+  notice: _notice,
   busyKey,
   nativeAssets,
   nativeLoading,
@@ -181,6 +182,7 @@ export function HarnessBaseDetail({
 }: HarnessBaseDetailProps) {
   const locale = useUiLocale();
   const bridge = useUiBridge();
+  const toast = usePaperToast();
   const idPrefix = useId();
 
   const [subTab, setSubTab] = useState<BaseHarnessSubTab>("install");
@@ -190,7 +192,6 @@ export function HarnessBaseDetail({
   const [formDefaultModel, setFormDefaultModel] = useState(harness.defaultModel ?? "");
   const [formDefaultEffort, setFormDefaultEffort] = useState(harness.defaultReasoningEffort ?? "");
   const [saving, setSaving] = useState(false);
-  const [saveError, setSaveError] = useState<string | null>(null);
 
   const [accounts, setAccounts] = useState<HarnessAccountSummary[]>([]);
   const [accountsLoading, setAccountsLoading] = useState(false);
@@ -339,7 +340,6 @@ export function HarnessBaseDetail({
     setFormEntryPath(harness.entryPath);
     setFormDefaultModel(harness.defaultModel ?? "");
     setFormDefaultEffort(harness.defaultReasoningEffort ?? "");
-    setSaveError(null);
   }, [harness.id, harness.targetId, harness.label, harness.entryPath, harness.defaultModel, harness.defaultReasoningEffort]);
 
   const targetOrPathChanged =
@@ -393,7 +393,6 @@ export function HarnessBaseDetail({
     event.preventDefault();
     if (!bridge || saving || !isDirty) return;
     setSaving(true);
-    setSaveError(null);
     try {
       const saved = await bridge.invoke<HarnessEntry>("harnesses.save", {
         id: harness.id,
@@ -409,7 +408,7 @@ export function HarnessBaseDetail({
       });
       await onSaved(saved, true);
     } catch (error) {
-      setSaveError(formatVortexError(error));
+      toast.push({ tone: "error", text: formatVortexError(error) });
     } finally {
       setSaving(false);
     }
@@ -496,7 +495,6 @@ export function HarnessBaseDetail({
       <div className="sp-harness-detail-body">
         <IdentityCoreSpecsBar specs={coreSpecs} quotaSlot={nativeQuotaNode} />
 
-        {notice && <Notice tone={notice.tone} title={notice.title} text={notice.text} />}
         {harnessIssues.length > 0 && (
           <Notice
             tone="warn"
@@ -659,7 +657,6 @@ export function HarnessBaseDetail({
                       setFormEntryPath(harness.entryPath);
                       setFormDefaultModel(harness.defaultModel ?? "");
                       setFormDefaultEffort(harness.defaultReasoningEffort ?? "");
-                      setSaveError(null);
                     }}
                   >
                     {tr("shared.action.reset", "还原")}
@@ -713,7 +710,6 @@ export function HarnessBaseDetail({
                     : null,
                 ]}
               />
-              {saveError && <Notice tone="error" text={saveError} />}
               <div className="sp-form">
                 <div className="sp-form-row">
                   <Field label={tr("shared.harness.fieldAdapter", "适配引擎")} htmlFor={`${idPrefix}-target`} required>

@@ -1,11 +1,12 @@
 import { useCallback, useEffect, useId, useRef, useState } from "react";
-import { tr, type NoticeTone } from "@hikoo-core/ai-weaver-ui";
+import { tr } from "@hikoo-core/ai-weaver-ui";
 import {
   Button,
   Drawer,
   Field,
-  Notice,
+  focusFormField,
   formatVortexError,
+  usePaperToast,
   useUiBridge,
   useUiLocale,
 } from "@hikoo-core/ai-weaver-ui/react";
@@ -34,6 +35,7 @@ export function PluginInstallDrawer({
 }: PluginInstallDrawerProps) {
   useUiLocale();
   const bridge = useUiBridge();
+  const toast = usePaperToast();
   const sourceInputId = useId();
   const sigInputId = useId();
   const allowId = useId();
@@ -48,7 +50,6 @@ export function PluginInstallDrawer({
   const [report, setReport] = useState<PluginVerifyResult | null>(null);
   const [verifying, setVerifying] = useState(false);
   const [installing, setInstalling] = useState(false);
-  const [status, setStatus] = useState<{ tone: NoticeTone; title?: string; text: string } | null>(null);
 
   const canPickFile = typeof bridge?.chooseFile === "function";
   const lastReverifyRef = useRef(reverifySeq);
@@ -58,7 +59,6 @@ export function PluginInstallDrawer({
   const invalidateReport = () => {
     verifySeqRef.current += 1;
     setReport(null);
-    setStatus(null);
     setAllowAdapter(false);
     setVerifying(false);
   };
@@ -72,7 +72,6 @@ export function PluginInstallDrawer({
     setSignatureJson("");
     setAllowAdapter(false);
     setReport(null);
-    setStatus(null);
     setVerifying(false);
     setInstalling(false);
   }, []);
@@ -93,12 +92,14 @@ export function PluginInstallDrawer({
     if (!bridge) return;
     const trimmedSource = source.trim();
     if (!trimmedSource) {
-      setStatus({
+      toast.push({
+        id: "sky-plugin-install-status",
         tone: "warn",
         text: sourceMode === "local"
           ? tr("sky.install.needLocal", "请先选择或填写本地 .tar.gz 安装包路径。")
           : tr("sky.install.needHttps", "请先填写 HTTPS 安装包链接。"),
       });
+      focusFormField(sourceInputId);
       return;
     }
 
@@ -108,18 +109,19 @@ export function PluginInstallDrawer({
         parsedInline = JSON.parse(signatureJson);
       } catch {
         setReport(null);
-        setStatus({
+        toast.push({
+          id: "sky-plugin-install-status",
           tone: "error",
           title: tr("sky.install.invalidSigTitle", "签名 JSON 格式无效"),
           text: tr("sky.install.invalidSigText", "请检查粘贴的 .signature.json 是否为合法 JSON 对象。"),
         });
+        focusFormField(sigInputId);
         return;
       }
     }
 
     const reqId = ++verifySeqRef.current;
     setVerifying(true);
-    setStatus(null);
     try {
       const result = await bridge.invoke<PluginVerifyResult>("throne.plugins.verify", {
         source: trimmedSource,
@@ -131,7 +133,8 @@ export function PluginInstallDrawer({
     } catch (error) {
       if (reqId !== verifySeqRef.current) return;
       setReport(null);
-      setStatus({
+      toast.push({
+        id: "sky-plugin-install-status",
         tone: "error",
         title: tr("sky.install.verifyFailed", "签名预检失败"),
         text: formatVortexError(error),
@@ -139,7 +142,7 @@ export function PluginInstallDrawer({
     } finally {
       if (reqId === verifySeqRef.current) setVerifying(false);
     }
-  }, [bridge, source, sourceMode, sigMode, signaturePath, signatureJson]);
+  }, [bridge, source, sourceMode, sigMode, signaturePath, signatureJson, sourceInputId, sigInputId, toast]);
 
   useEffect(() => {
     if (reverifySeq !== lastReverifyRef.current) {
@@ -181,7 +184,6 @@ export function PluginInstallDrawer({
   const handleInstall = async () => {
     if (!bridge || !report?.ok || !report.signature) return;
     setInstalling(true);
-    setStatus(null);
     try {
       await bridge.invoke("throne.plugins.install", {
         source: source.trim(),
@@ -192,7 +194,8 @@ export function PluginInstallDrawer({
       resetAll();
       onInstalled(installedSig);
     } catch (error) {
-      setStatus({
+      toast.push({
+        id: "sky-plugin-install-status",
         tone: "error",
         title: tr("sky.install.failedTitle", "安装或升级失败"),
         text: formatVortexError(error),
@@ -350,12 +353,6 @@ export function PluginInstallDrawer({
             />
             <span>{tr("sky.install.allowAdapter", "")}</span>
           </label>
-        )}
-
-        {status && (
-          <div className="hikoo-drawer-status" aria-live="polite">
-            <Notice tone={status.tone} title={status.title} text={status.text} />
-          </div>
         )}
 
         <div className="sp-form-actions">

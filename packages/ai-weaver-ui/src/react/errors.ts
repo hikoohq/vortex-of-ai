@@ -58,6 +58,7 @@ type DetailMessageEntry = string | ((error: VortexErrorLike) => string);
 
 const WORKSPACE_MISMATCH_RE = /registration does not match/i;
 const WORKSPACE_GROUP_EXISTS_RE = /workspace already (?:has|contains) a project group/i;
+const INVALID_RESOURCE_ID_RE = /invalid(?:\s+(?:hikoo\s+)?resource|\s+local\s+adapter)\s+id/i;
 const NATIVE_JS_ERROR_NAMES = new Set(["TypeError", "SyntaxError", "ReferenceError", "RangeError"]);
 const LOCAL_PATH_RE = /(?:\/Users\/|\/home\/|[A-Za-z]:\\Users\\|\/Volumes\/|\/private\/|\/tmp\/|\/var\/)[^\s"'`<>|]*/;
 const TECH_NOISE_RE =
@@ -357,9 +358,15 @@ function workspaceGroupExistsText(zh: boolean): string {
     : "The selected workspace already belongs to another project group. Choose another workspace or create a new one.";
 }
 
+function resourceIdErrorText(raw: string): string | undefined {
+  return INVALID_RESOURCE_ID_RE.test(raw) ? i18n.translate("shared.resourceId.error.invalidFormat") : undefined;
+}
+
 function mapRawTechnicalFallback(raw: string, zh: boolean): string | undefined {
   const trimmed = raw.trim();
   if (!trimmed) return undefined;
+  const resourceIdText = resourceIdErrorText(trimmed);
+  if (resourceIdText) return resourceIdText;
   if (WORKSPACE_MISMATCH_RE.test(trimmed)) {
     return workspaceMismatchText(zh);
   }
@@ -461,7 +468,8 @@ function formatIssues(issues: readonly VortexErrorIssue[] | undefined, zh: boole
   const parts = issues
     .map((issue) => {
       const path = typeof issue?.path === "string" && issue.path.trim() ? issue.path.trim() : "";
-      const msg = typeof issue?.message === "string" && issue.message.trim() ? issue.message.trim() : "";
+      const raw = typeof issue?.message === "string" ? issue.message.trim() : "";
+      const msg = resourceIdErrorText(raw) ?? raw;
       if (path && msg) return `${path}: ${msg}`;
       return msg || path;
     })
@@ -536,6 +544,8 @@ function formatVortexErrorText(error: unknown, overrides?: VortexErrorOverrides)
     if (issueText) return zh ? `${base}：${issueText}` : `${base}: ${issueText}`;
     const rawMsg = typeof err.message === "string" ? err.message.trim() : "";
     if (!customCode && rawMsg) {
+      const resourceIdText = resourceIdErrorText(rawMsg);
+      if (resourceIdText) return resourceIdText;
       if (WORKSPACE_MISMATCH_RE.test(rawMsg)) return workspaceMismatchText(zh);
       if (code === "ALREADY_EXISTS" && WORKSPACE_GROUP_EXISTS_RE.test(rawMsg)) return workspaceGroupExistsText(zh);
     }

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import {
   clampChatImageLimit,
   DEFAULT_CHAT_IMAGE_LIMIT,
@@ -22,6 +22,7 @@ import {
   StandaloneSettingsPanel,
   StatusBadge,
   formatVortexError,
+  usePaperToast,
   useUiBridge,
   useUiEvent,
   useUiLocale,
@@ -474,12 +475,15 @@ function GeneralSettingsTab({
 function NetworkMarketSettingsTab() {
   useUiLocale();
   const bridge = useUiBridge();
+  const toast = usePaperToast();
   const { preferences, setPreferences } = useUiPreferences();
 
   const [routingDoc, setRoutingDoc] = useState<NetworkRoutingDoc | null>(null);
   const [mirrorInput, setMirrorInput] = useState("");
   const [mirrorSaving, setMirrorSaving] = useState(false);
-  const [mirrorFeedback, setMirrorFeedback] = useState<{ tone: "ok" | "error"; text: string } | null>(null);
+  const setMirrorFeedback = (next: { tone: "ok" | "error"; text: string } | null) => {
+    if (next) toast.push({ tone: next.tone, text: next.text });
+  };
 
   useEffect(() => {
     if (!bridge) return;
@@ -580,7 +584,6 @@ function NetworkMarketSettingsTab() {
                 disabled={mirrorSaving}
                 onChange={(e) => {
                   setMirrorInput(e.target.value);
-                  if (mirrorFeedback) setMirrorFeedback(null);
                 }}
               />
             </Field>
@@ -602,7 +605,6 @@ function NetworkMarketSettingsTab() {
                 {tr("sky.settings.mirrorReset", "恢复官方默认")}
               </Button>
             </div>
-            {mirrorFeedback && <Notice tone={mirrorFeedback.tone} text={mirrorFeedback.text} />}
           </fieldset>
         </div>
       </div>
@@ -613,16 +615,29 @@ function NetworkMarketSettingsTab() {
 function SystemUpdatesSettingsTab({ active }: { active: boolean }) {
   useUiLocale();
   const bridge = useUiBridge();
+  const toast = usePaperToast();
 
   const [autostart, setAutostart] = useState<AutostartState | null>(null);
   const [autostartBusy, setAutostartBusy] = useState(false);
-  const [autostartError, setAutostartError] = useState("");
+  const setAutostartError = useCallback(
+    (msg: string) => {
+      if (msg) toast.push({ tone: "error", text: msg });
+    },
+    [toast],
+  );
 
   const [bgServices, setBgServices] = useState<BackgroundServicesListResult | null>(null);
+  const hasBgServicesRef = useRef(false);
+  hasBgServicesRef.current = bgServices !== null;
   const [bgLoading, setBgLoading] = useState(false);
   const [bgLoadError, setBgLoadError] = useState("");
   const [bgRemoving, setBgRemoving] = useState<string | "all" | null>(null);
-  const [bgFeedback, setBgFeedback] = useState<{ tone: "ok" | "warn" | "error"; text: string } | null>(null);
+  const setBgFeedback = useCallback(
+    (next: { tone: "ok" | "warn" | "error"; text: string } | null) => {
+      if (next) toast.push({ tone: next.tone, text: next.text });
+    },
+    [toast],
+  );
 
   const loadBackgroundServices = useCallback(async () => {
     if (!bridge) return;
@@ -635,14 +650,24 @@ function SystemUpdatesSettingsTab({ active }: { active: boolean }) {
         services: Array.isArray(res?.services) ? res.services : [],
       });
     } catch (err) {
-      setBgLoadError(formatVortexError(err));
+      const msg = formatVortexError(err);
+      if (hasBgServicesRef.current) {
+        toast.push({ id: "sky-bg-refresh-err", tone: "error", text: msg });
+      } else {
+        setBgLoadError(msg);
+      }
     } finally {
       setBgLoading(false);
     }
-  }, [bridge]);
+  }, [bridge, toast]);
 
   const [updateInfo, setUpdateInfo] = useState<DesktopUpdateStatus | null>(null);
-  const [updateActionError, setUpdateActionError] = useState("");
+  const setUpdateActionError = useCallback(
+    (msg: string) => {
+      if (msg) toast.push({ tone: "error", text: msg });
+    },
+    [toast],
+  );
 
   useUiEvent("shell.update.changed", (payload) => {
     if (payload && typeof payload === "object") {
@@ -811,7 +836,6 @@ function SystemUpdatesSettingsTab({ active }: { active: boolean }) {
                   : tr("sky.settings.autostartDesc", "")}
               </small>
             </label>
-            {autostartError && <Notice tone="error" text={autostartError} />}
           </fieldset>
         </div>
 
@@ -932,7 +956,6 @@ function SystemUpdatesSettingsTab({ active }: { active: boolean }) {
               </>
             )}
             {bgLoadError && <Notice tone="error" text={bgLoadError} />}
-            {bgFeedback && <Notice tone={bgFeedback.tone} text={bgFeedback.text} />}
           </fieldset>
         </div>
 
@@ -1077,7 +1100,6 @@ function SystemUpdatesSettingsTab({ active }: { active: boolean }) {
                   {updateInfo.downloadError && <Notice tone="error" text={updateInfo.downloadError} />}
                 </>
               )}
-            {updateActionError && <Notice tone="error" text={updateActionError} />}
           </fieldset>
         </div>
       </div>

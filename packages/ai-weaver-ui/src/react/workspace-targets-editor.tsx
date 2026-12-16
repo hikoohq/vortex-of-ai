@@ -14,9 +14,11 @@ import { Button } from "./controls.js";
 import { formatVortexError } from "./errors.js";
 import {
   expandDirectoryTilde,
+  focusFormField,
   normalizePastedDirectoryPath,
   validateDirectoryPathFormat,
 } from "./inputs.js";
+import { usePaperToast } from "./paper-toast.js";
 
 export type WorkspaceInspectedTarget = WorkspaceInspectTargetsResult["normalizedTargets"][number];
 
@@ -310,6 +312,7 @@ export function WorkspaceTargetsEditor({
 }: WorkspaceTargetsEditorProps) {
   useUiLocale();
   const bridge = useUiBridge();
+  const toast = usePaperToast();
   const { preferences } = useUiPreferences();
   const baseId = useId();
   const fieldId = id ?? `${baseId}-target-input`;
@@ -481,11 +484,16 @@ export function WorkspaceTargetsEditor({
     const formatErr = validateDirectoryPathFormat(expanded, homeDir, platform);
     if (formatErr) {
       setInputError(formatErr);
+      toast.push({ tone: "error", text: formatErr });
+      focusFormField(fieldId);
       return;
     }
     const key = targetMatchKey(expanded, platform);
     if (paths.some((p) => targetMatchKey(p, platform) === key)) {
-      setInputError(wct("targets.err.duplicatePath"));
+      const dupMsg = wct("targets.err.duplicatePath");
+      setInputError(dupMsg);
+      toast.push({ tone: "error", text: dupMsg });
+      focusFormField(fieldId);
       return;
     }
     const next = [...paths, expanded];
@@ -569,6 +577,8 @@ export function WorkspaceTargetsEditor({
     const formatErr = validateDirectoryPathFormat(trimmed, homeDir, platform);
     if (formatErr) {
       setStorageDraftError(formatErr);
+      toast.push({ tone: "error", text: formatErr });
+      focusFormField(`${fieldId}-storage`);
       return;
     }
     onStorageParentDirChange(trimmed);
@@ -627,6 +637,7 @@ export function WorkspaceTargetsEditor({
             placeholder={wct("targets.inputPlaceholder")}
             aria-label={wct("targets.label")}
             aria-invalid={Boolean(inputError) || undefined}
+            aria-describedby={`${fieldId}-err`}
             onChange={(event) => {
               setManualInput(expandDirectoryTilde(event.target.value, homeDir, false, platform));
               if (inputError) setInputError(null);
@@ -644,12 +655,16 @@ export function WorkspaceTargetsEditor({
             {wct("targets.addBtn")}
           </Button>
         </div>
-
-        {inputError && (
-          <p className="sp-wstargets-inline-err" role="alert">
-            {inputError}
-          </p>
-        )}
+        <p
+          id={`${fieldId}-err`}
+          className={`sp-field-slot sp-field-slot--1${inputError ? " sp-field-error" : " sp-field-slot--empty"}`}
+          data-state={inputError ? "error" : "empty"}
+          aria-live="polite"
+          aria-atomic="true"
+          title={inputError ?? undefined}
+        >
+          {inputError ?? null}
+        </p>
 
         {paths.length === 0 ? (
           <p className="sp-wstargets-empty" data-ws-targets-empty="">
@@ -1063,53 +1078,62 @@ export function WorkspaceTargetsEditor({
             </div>
 
             {editingStorage && (
-              <div className="sp-wstargets-storage-edit">
-                <input
-                  type="text"
-                  className="sp-input sp-input--mono sp-wstargets-storage-input"
-                  value={storageDraft}
-                  disabled={disabled}
-                  placeholder={wct("targets.storage.customInputPlaceholder")}
-                  aria-label={wct("targets.storage.chooseTitle")}
-                  onChange={(e) => {
-                    setStorageDraft(expandDirectoryTilde(e.target.value, homeDir, false, platform));
-                    setStorageDraftError(null);
-                  }}
-                  onKeyDown={(e) => {
-                    if (e.nativeEvent.isComposing || e.keyCode === 229) return;
-                    if (e.key === "Enter") {
-                      e.preventDefault();
-                      e.stopPropagation();
-                      handleApplyStorageDraft();
-                    } else if (e.key === "Escape") {
-                      e.preventDefault();
-                      e.stopPropagation();
+              <>
+                <div className="sp-wstargets-storage-edit">
+                  <input
+                    id={`${fieldId}-storage`}
+                    type="text"
+                    className="sp-input sp-input--mono sp-wstargets-storage-input"
+                    value={storageDraft}
+                    disabled={disabled}
+                    aria-invalid={Boolean(storageDraftError) || undefined}
+                    aria-describedby={`${fieldId}-storage-err`}
+                    placeholder={wct("targets.storage.customInputPlaceholder")}
+                    aria-label={wct("targets.storage.chooseTitle")}
+                    onChange={(e) => {
+                      setStorageDraft(expandDirectoryTilde(e.target.value, homeDir, false, platform));
+                      setStorageDraftError(null);
+                    }}
+                    onKeyDown={(e) => {
+                      if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+                      if (e.key === "Enter") {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        handleApplyStorageDraft();
+                      } else if (e.key === "Escape") {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        setEditingStorage(false);
+                        setStorageDraftError(null);
+                      }
+                    }}
+                  />
+                  <Button size="small" variant="primary" disabled={disabled} onClick={handleApplyStorageDraft}>
+                    {wct("targets.storage.applyBtn")}
+                  </Button>
+                  <Button
+                    size="small"
+                    variant="quiet"
+                    disabled={disabled}
+                    onClick={() => {
                       setEditingStorage(false);
                       setStorageDraftError(null);
-                    }
-                  }}
-                />
-                <Button size="small" variant="primary" disabled={disabled} onClick={handleApplyStorageDraft}>
-                  {wct("targets.storage.applyBtn")}
-                </Button>
-                <Button
-                  size="small"
-                  variant="quiet"
-                  disabled={disabled}
-                  onClick={() => {
-                    setEditingStorage(false);
-                    setStorageDraftError(null);
-                  }}
+                    }}
+                  >
+                    {wct("targets.storage.cancelBtn")}
+                  </Button>
+                </div>
+                <p
+                  id={`${fieldId}-storage-err`}
+                  className={`sp-field-slot sp-field-slot--1${storageDraftError ? " sp-field-error" : " sp-field-slot--empty"}`}
+                  data-state={storageDraftError ? "error" : "empty"}
+                  aria-live="polite"
+                  aria-atomic="true"
+                  title={storageDraftError ?? undefined}
                 >
-                  {wct("targets.storage.cancelBtn")}
-                </Button>
-              </div>
-            )}
-
-            {storageDraftError && (
-              <p className="sp-wstargets-inline-err" role="alert">
-                {storageDraftError}
-              </p>
+                  {storageDraftError ?? null}
+                </p>
+              </>
             )}
 
             {!compact && !customStorage && (

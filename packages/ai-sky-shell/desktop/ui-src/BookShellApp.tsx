@@ -36,6 +36,7 @@ import {
   dialogStack,
   formatVortexError,
   isSafeHttpsUrl,
+  usePaperToast,
   useUiBridge,
   useUiEvent,
   useUiLocale,
@@ -130,6 +131,7 @@ function normalizeOriginPageId(pageId: string): FeedbackOriginPageId {
 export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
   const bridge = useUiBridge();
   const locale = useUiLocale();
+  const toast = usePaperToast();
   const { preferences, setPreferences } = useUiPreferences();
   const resolvedTheme = useSyncExternalStore(subscribeTheme, getResolvedTheme, getResolvedTheme);
   const windowFrame: "book" | "borderless" =
@@ -763,7 +765,7 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
   }, [bookSignature]);
 
   const runRefresh = useCallback(
-    async (scope: { tools: boolean; resources: boolean; inventory: boolean }) => {
+    async (scope: { tools: boolean; resources: boolean; inventory: boolean; manual?: boolean }) => {
       if (!bridge) {
         setHubError(tr("sky.bridgeUnavailable", "页面暂时无法连接 Hikoo 后台服务。请重新打开页面或重启 Hikoo。"));
         return;
@@ -784,6 +786,11 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
         if (fetchInventory) dirtyFlagsRef.current.inventory = false;
 
         let nextTools = toolsRef.current;
+        const hadTools = lastSignaturesRef.current.tools !== "";
+        const hadResources = lastSignaturesRef.current.resources !== "";
+        const hadInventory = lastSignaturesRef.current.inventory !== "";
+        const manualErrors: string[] = [];
+
         const [toolsRes, catalogRes, invRes, prefsRes] = await Promise.allSettled([
           fetchTools ? bridge.invoke<ToolEntry[]>("shell.listTools") : Promise.resolve(null),
           fetchResources ? coreCall<{ resources: ResourceItem[] }>(bridge, "resources.list") : Promise.resolve(null),
@@ -802,7 +809,9 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
               setTools(nextTools);
             }
           } else if (toolsRes.status === "rejected") {
-            hubErrorsRef.current.tools = formatVortexError(toolsRes.reason);
+            const msg = formatVortexError(toolsRes.reason);
+            if (hadTools) manualErrors.push(msg);
+            else hubErrorsRef.current.tools = msg;
           }
         }
         if (fetchResources) {
@@ -817,7 +826,9 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
             setLastUpdated(new Date());
           } else if (catalogRes.status === "rejected") {
             dirtyFlagsRef.current.resources = true;
-            hubErrorsRef.current.resources = formatVortexError(catalogRes.reason);
+            const msg = formatVortexError(catalogRes.reason);
+            if (hadResources) manualErrors.push(msg);
+            else hubErrorsRef.current.resources = msg;
           }
         }
         if (fetchTools || fetchResources) {
@@ -834,8 +845,13 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
             setPluginInventoryError("");
           } else if (invRes.status === "rejected") {
             dirtyFlagsRef.current.inventory = true;
-            setPluginInventoryError(formatVortexError(invRes.reason));
+            const msg = formatVortexError(invRes.reason);
+            if (hadInventory) manualErrors.push(msg);
+            else setPluginInventoryError(msg);
           }
+        }
+        if (scope.manual && manualErrors.length > 0) {
+          toast.push({ id: "sky-hub-refresh-err", tone: "error", text: manualErrors[0]! });
         }
 
         if (fetchTools && toolsRes.status === "fulfilled") {
@@ -885,11 +901,11 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
         }
       }
     },
-    [bridge, pruneStale, setPreferences, syncActive],
+    [bridge, pruneStale, setPreferences, syncActive, toast],
   );
 
   const scheduleRefresh = useCallback(
-    (scope: Partial<{ tools: boolean; resources: boolean; inventory: boolean }>, immediate = false) => {
+    (scope: Partial<{ tools: boolean; resources: boolean; inventory: boolean; manual?: boolean }>, immediate = false) => {
       if (immediate) {
         if (refreshTimerRef.current) {
           clearTimeout(refreshTimerRef.current);
@@ -899,6 +915,7 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
           tools: Boolean(scope.tools || pendingDebounceRef.current.tools),
           resources: Boolean(scope.resources || pendingDebounceRef.current.resources),
           inventory: Boolean(scope.inventory || pendingDebounceRef.current.inventory),
+          manual: Boolean(scope.manual),
         };
         pendingDebounceRef.current.tools = false;
         pendingDebounceRef.current.resources = false;
@@ -922,8 +939,8 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
     [runRefresh],
   );
 
-  const refresh = useCallback(() => {
-    scheduleRefresh({ tools: true, resources: true, inventory: true }, true);
+  const refresh = useCallback((manual = false) => {
+    scheduleRefresh({ tools: true, resources: true, inventory: true, manual }, true);
   }, [scheduleRefresh]);
 
   flushDirtyForPageRef.current = (pageId: string) => {
@@ -952,10 +969,10 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
     (pluginId: string) => {
       if (!bridge) return;
       void bridge.invoke("shell.openTool", { pluginId }).catch((error) => {
-        setHubError(formatVortexError(error));
+        toast.push({ id: "sky-open-tool-err", tone: "error", text: formatVortexError(error) });
       });
     },
-    [bridge],
+    [bridge, toast],
   );
 
   const handleGotoPage = useCallback((pageId: string, focus?: Omit<ShellFocusPayload, "pageId">) => {
@@ -1467,7 +1484,7 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
               hubError={hubError}
               pluginErrorCount={pluginErrorCount}
               cliRunningCount={cliRunningCount}
-              onRefresh={() => void refresh()}
+              onRefresh={() => void refresh(true)}
               onGotoPage={handleGotoPage}
               onOpenSettingsPlugins={handleOpenSettingsPlugins}
               onOpenSettingsHarness={handleOpenSettingsHarness}
@@ -1550,7 +1567,7 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
                   inventory={pluginInventory}
                   inventoryError={pluginInventoryError}
                   hubError={hubError}
-                  onRefresh={() => void refresh()}
+                  onRefresh={() => void refresh(true)}
                 />
               }
             />

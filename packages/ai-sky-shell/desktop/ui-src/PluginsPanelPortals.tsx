@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useState } from "react";
 import { createPortal } from "react-dom";
-import { tr, type NoticeTone } from "@hikoo-core/ai-weaver-ui";
-import { useUiLocale } from "@hikoo-core/ai-weaver-ui/react";
+import { tr } from "@hikoo-core/ai-weaver-ui";
+import { usePaperToast, useUiLocale } from "@hikoo-core/ai-weaver-ui/react";
 import { PluginInstallDrawer } from "./PluginInstallDrawer.js";
 import { PluginsView } from "./PluginsView.js";
 import { PluginTrustDrawer } from "./PluginTrustDrawer.js";
@@ -26,12 +26,12 @@ export function PluginsTabContainer({
   onRefresh,
 }: PluginsTabContainerProps) {
   useUiLocale();
+  const toast = usePaperToast();
   const [drawer, setDrawer] = useState<"none" | "install" | "trust">("none");
   const [trustPrefillId, setTrustPrefillId] = useState<string | undefined>(undefined);
   const [returnToInstall, setReturnToInstall] = useState(false);
   const [reverifySeq, setReverifySeq] = useState(0);
   const [resetSeq, setResetSeq] = useState(0);
-  const [notice, setNotice] = useState<{ tone: NoticeTone; title?: string; text: string } | null>(null);
 
   useEffect(() => {
     if (!active) {
@@ -48,7 +48,8 @@ export function PluginsTabContainer({
     (sig: ReleaseSignature) => {
       setDrawer("none");
       setReturnToInstall(false);
-      setNotice({
+      toast.push({
+        id: "sky-plugins-action",
         tone: "ok",
         title: tr("sky.plugins.installedTitle", "已安装 {id} v{version}", {
           id: sig.pluginId,
@@ -61,7 +62,7 @@ export function PluginsTabContainer({
       });
       onRefresh();
     },
-    [onRefresh],
+    [onRefresh, toast],
   );
 
   return (
@@ -80,8 +81,6 @@ export function PluginsTabContainer({
           setReturnToInstall(false);
           setDrawer("trust");
         }}
-        notice={notice}
-        onNotice={setNotice}
       />
 
       {drawerHost &&

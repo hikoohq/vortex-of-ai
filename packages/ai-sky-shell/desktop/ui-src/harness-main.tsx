@@ -6,6 +6,7 @@ import { tr } from "@hikoo-core/ai-weaver-ui";
 import {
   createShellUiBridge,
   EmptyState,
+  PaperToastProvider,
   UiBridgeProvider,
   useUiLocale,
   useUiPreferences,
@@ -52,7 +53,9 @@ if (container) {
         </main>
       }
     >
-      <HarnessStandaloneApp />
+      <PaperToastProvider>
+        <HarnessStandaloneApp />
+      </PaperToastProvider>
     </UiBridgeProvider>,
   );
 }

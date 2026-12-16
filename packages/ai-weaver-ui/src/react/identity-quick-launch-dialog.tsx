@@ -9,13 +9,15 @@ import type {
   OpenTuiResult,
   TerminalAppsResult,
 } from "@hikoo-core/ai-law-contracts";
+import { slugifyHikooId, validateHikooIdInput } from "../hikoo-id.js";
 import { tr } from "../i18n.js";
 import { AvatarBadge } from "./avatar-badge.js";
 import { useUiBridge, useUiLocale, useUiPreferences } from "./bridge.js";
 import { Button, Notice, StatusBadge, type NoticeTone } from "./controls.js";
 import type { HarnessAdapterSummary, HarnessEntry } from "./harness-manager.js";
-import { DirectoryPickerField, Field, Select, type SelectOptionItem } from "./inputs.js";
+import { DirectoryPickerField, Field, Select, focusFormField, type SelectOptionItem } from "./inputs.js";
 import { usePaperToast } from "./paper-toast.js";
+import { ResourceIdField } from "./resource-id-field.js";
 import { PaperSegmented, type PaperSegmentedOption } from "./sliding-indicator.js";
 import { LightDialog } from "./surfaces.js";
 import {
@@ -225,6 +227,7 @@ export function IdentityQuickLaunchDialog({
   const [loadError, setLoadError] = useState<string | null>(null);
   const [submitBusy, setSubmitBusy] = useState(false);
   const [shellBusy, setShellBusy] = useState(false);
+  const [comboSubmitted, setComboSubmitted] = useState(false);
 
   const [selectedRefKey, setSelectedRefKey] = useState("");
   const [cwd, setCwd] = useState("");
@@ -288,13 +291,19 @@ export function IdentityQuickLaunchDialog({
     return map;
   }, [identities]);
 
+  const [comboIdEdited, setComboIdEdited] = useState(false);
+  const comboIdEditedRef = useRef(false);
+  comboIdEditedRef.current = comboIdEdited;
+
   const syncSuggestedForkFields = useCallback(
-    (sourceKey: string, allItems: readonly IdentityWorkbenchItem[]) => {
+    (sourceKey: string, allItems: readonly IdentityWorkbenchItem[], forceId = false) => {
       const src = allItems.find((item) => identityRefKey(item.ref) === sourceKey);
       const idSet = new Set(allItems.filter((i) => !i.default && i.ref.identity).map((i) => i.ref.identity!));
       const srcSlug = src?.ref.identity ?? src?.ref.harness ?? "identity";
       const suffix = combinationId || "combo";
-      setNewIdentityId(suggestForkedIdentityId(srcSlug, suffix, idSet));
+      if (forceId || !comboIdEditedRef.current) {
+        setNewIdentityId(suggestForkedIdentityId(srcSlug, suffix, idSet));
+      }
       const comboLabel = combinationName || combinationId || tr("shared.identity.toolKindCombo", "组合");
       setNewIdentityName(src ? `${src.name} · ${comboLabel}` : comboLabel);
     },
@@ -324,6 +333,8 @@ export function IdentityQuickLaunchDialog({
     wasOpenRef.current = true;
     userEditedCwdRef.current = false;
     lastSyncedModeKeyRef.current = "";
+    setComboIdEdited(false);
+    comboIdEditedRef.current = false;
 
     const seq = ++loadSeqRef.current;
     const initIdentity = identityPropRef.current;
@@ -332,6 +343,7 @@ export function IdentityQuickLaunchDialog({
     const initComboId = combinationIdRef.current;
     setLoading(true);
     setLoadError(null);
+    setComboSubmitted(false);
     setCliTerminalApp(preferredTerminalRef.current);
     setSelectedPrimaryMode(readRememberedLaunchMode(initIdentity) ?? "cli");
 
@@ -1009,6 +1021,18 @@ export function IdentityQuickLaunchDialog({
 
   const handleSubmitLaunch = async () => {
     if (!bridge || loading || submitBusy || shellBusy || !launchState.canLaunch) return;
+    if (mode === "combination" && combinationId && (comboStrategy === "fork" || comboStrategy === "create")) {
+      setComboSubmitted(true);
+      const idCheck = validateHikooIdInput(newIdentityId, {
+        required: true,
+        existingIds: existingIdentityIds,
+      });
+      if (!idCheck.valid) {
+        toast.push({ tone: "error", text: idCheck.message });
+        focusFormField(comboStrategy === "fork" ? `${idPrefix}-fork-id` : `${idPrefix}-create-id`);
+        return;
+      }
+    }
     setSubmitBusy(true);
     try {
       if (mode === "combination" && combinationId) {
@@ -1151,9 +1175,9 @@ export function IdentityQuickLaunchDialog({
     if (mode === "combination") {
       if (!combinationId) return false;
       if (comboStrategy === "mounted") return Boolean(selectedRefKey);
-      if (comboStrategy === "fork") return Boolean(forkSourceKey && newIdentityId.trim());
+      if (comboStrategy === "fork") return Boolean(forkSourceKey);
       if (comboStrategy === "attach") return Boolean(attachTargetId);
-      return Boolean(createBaseHarnessId && newIdentityId.trim());
+      return Boolean(createBaseHarnessId);
     }
     return Boolean(identity || selectedRefKey);
   }, [
@@ -1168,7 +1192,6 @@ export function IdentityQuickLaunchDialog({
     loadError,
     loading,
     mode,
-    newIdentityId,
     selectedRefKey,
     shellBusy,
     submitBusy,
@@ -1336,6 +1359,7 @@ export function IdentityQuickLaunchDialog({
               value={comboStrategy}
               onChange={(next) => {
                 setComboStrategy(next);
+                setComboSubmitted(false);
                 if (next === "fork" && forkSourceKey && !newIdentityId.trim()) {
                   syncSuggestedForkFields(forkSourceKey, identities);
                 }
@@ -1388,23 +1412,9 @@ export function IdentityQuickLaunchDialog({
                 </Field>
                 <div className="sp-form-row">
                   <Field
-                    label={tr("shared.launch.newId", "新身份 ID")}
-                    htmlFor={`${idPrefix}-fork-id`}
-                    required
-                    hint={
-                      existingIdentityIds.has(newIdentityId.trim())
-                        ? tr("shared.launch.idExistsWarn", "该 ID 已存在，请换一个。")
-                        : undefined
-                    }
+                    label={tr("shared.launch.newName", "新身份名称")}
+                    htmlFor={`${idPrefix}-fork-name`}
                   >
-                    <input
-                      id={`${idPrefix}-fork-id`}
-                      className="sp-input sp-input--mono"
-                      value={newIdentityId}
-                      onChange={(event) => setNewIdentityId(event.target.value)}
-                    />
-                  </Field>
-                  <Field label={tr("shared.launch.newName", "新身份名称")} htmlFor={`${idPrefix}-fork-name`}>
                     <input
                       id={`${idPrefix}-fork-name`}
                       className="sp-input"
@@ -1412,6 +1422,17 @@ export function IdentityQuickLaunchDialog({
                       onChange={(event) => setNewIdentityName(event.target.value)}
                     />
                   </Field>
+                  <ResourceIdField
+                    id={`${idPrefix}-fork-id`}
+                    label={tr("shared.launch.newId", "新身份 ID")}
+                    value={newIdentityId}
+                    onChange={setNewIdentityId}
+                    existingIds={existingIdentityIds}
+                    required
+                    showEmptyError={comboSubmitted}
+                    manual={comboIdEdited}
+                    onManualChange={setComboIdEdited}
+                  />
                 </div>
               </div>
             )}
@@ -1450,22 +1471,41 @@ export function IdentityQuickLaunchDialog({
                   />
                 </Field>
                 <div className="sp-form-row">
-                  <Field label={tr("shared.launch.newId", "新身份 ID")} htmlFor={`${idPrefix}-create-id`} required>
-                    <input
-                      id={`${idPrefix}-create-id`}
-                      className="sp-input sp-input--mono"
-                      value={newIdentityId}
-                      onChange={(event) => setNewIdentityId(event.target.value)}
-                    />
-                  </Field>
-                  <Field label={tr("shared.launch.newName", "新身份名称")} htmlFor={`${idPrefix}-create-name`}>
+                  <Field
+                    label={tr("shared.launch.newName", "新身份名称")}
+                    htmlFor={`${idPrefix}-create-name`}
+                  >
                     <input
                       id={`${idPrefix}-create-name`}
                       className="sp-input"
                       value={newIdentityName}
-                      onChange={(event) => setNewIdentityName(event.target.value)}
+                      onChange={(event) => {
+                        const nextName = event.target.value;
+                        setNewIdentityName(nextName);
+                        if (!comboIdEditedRef.current) {
+                          setNewIdentityId(
+                            nextName.trim()
+                              ? slugifyHikooId(nextName, {
+                                  fallbackPrefix: createBaseHarnessId || "identity",
+                                  existingIds: existingIdentityIds,
+                                })
+                              : "",
+                          );
+                        }
+                      }}
                     />
                   </Field>
+                  <ResourceIdField
+                    id={`${idPrefix}-create-id`}
+                    label={tr("shared.launch.newId", "新身份 ID")}
+                    value={newIdentityId}
+                    onChange={setNewIdentityId}
+                    existingIds={existingIdentityIds}
+                    required
+                    showEmptyError={comboSubmitted}
+                    manual={comboIdEdited}
+                    onManualChange={setComboIdEdited}
+                  />
                 </div>
               </div>
             )}

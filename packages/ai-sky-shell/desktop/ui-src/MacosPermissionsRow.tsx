@@ -2,9 +2,9 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { tr } from "@hikoo-core/ai-weaver-ui";
 import {
   Button,
-  Notice,
   StatusBadge,
   formatVortexError,
+  usePaperToast,
   useUiBridge,
   useUiLocale,
   type StatusTone,
@@ -24,13 +24,12 @@ export interface MacosPermissionsRowProps {
 export function MacosPermissionsRow({ active }: MacosPermissionsRowProps) {
   useUiLocale();
   const bridge = useUiBridge();
+  const toast = usePaperToast();
 
   const [status, setStatus] = useState<MacosPermissionsStatus | null>(null);
   const [initialPhase, setInitialPhase] = useState<"loading" | "ready" | "error">("loading");
   const [checkingMode, setCheckingMode] = useState<"recheck" | "prompt" | null>(null);
   const [openingPane, setOpeningPane] = useState<MacosPermissionPane | null>(null);
-  const [statusError, setStatusError] = useState("");
-  const [openError, setOpenError] = useState("");
 
   const mountedRef = useRef(true);
   const inFlightCountRef = useRef(0);
@@ -54,7 +53,6 @@ export function MacosPermissionsRow({ active }: MacosPermissionsRowProps) {
       inFlightCountRef.current += 1;
       if (!silent) {
         setCheckingMode(prompt ? "prompt" : "recheck");
-        setStatusError("");
       }
 
       try {
@@ -67,13 +65,11 @@ export function MacosPermissionsRow({ active }: MacosPermissionsRowProps) {
         }
         setStatus(res);
         setInitialPhase("ready");
-        setStatusError("");
-        setOpenError("");
       } catch (err) {
         if (!mountedRef.current || seq !== requestSeqRef.current) return;
         if (statusRef.current === null) setInitialPhase("error");
         if (!silent || statusRef.current === null) {
-          setStatusError(formatVortexError(err));
+          toast.push({ tone: "error", text: formatVortexError(err) });
         }
       } finally {
         inFlightCountRef.current = Math.max(0, inFlightCountRef.current - 1);
@@ -82,7 +78,7 @@ export function MacosPermissionsRow({ active }: MacosPermissionsRowProps) {
         }
       }
     },
-    [bridge],
+    [bridge, toast],
   );
 
   useEffect(() => {
@@ -117,16 +113,15 @@ export function MacosPermissionsRow({ active }: MacosPermissionsRowProps) {
     async (pane: MacosPermissionPane) => {
       if (!bridge || openingPane !== null) return;
       setOpeningPane(pane);
-      setOpenError("");
       try {
         await bridge.invoke<MacosPermissionsOpenResult>("shell.macosPermissions.open", { pane });
       } catch (err) {
-        if (mountedRef.current) setOpenError(formatVortexError(err));
+        if (mountedRef.current) toast.push({ tone: "error", text: formatVortexError(err) });
       } finally {
         if (mountedRef.current) setOpeningPane(null);
       }
     },
-    [bridge, openingPane],
+    [bridge, openingPane, toast],
   );
 
   if (!bridge) return null;
@@ -134,7 +129,6 @@ export function MacosPermissionsRow({ active }: MacosPermissionsRowProps) {
   if (status === null && bridge.platform !== "darwin") return null;
 
   const initialChecking = status === null && initialPhase === "loading";
-  const errorText = openError || statusError;
   const axDetectable = status?.accessibility.detectable === true;
   const axGranted = axDetectable ? status.accessibility.granted === true : false;
   const axNotGranted = axDetectable && status.accessibility.granted === false;
@@ -256,8 +250,6 @@ export function MacosPermissionsRow({ active }: MacosPermissionsRowProps) {
             "排障提示：重装或更新应用签名后若仍提示无权限，请先在系统设置中选中旧的 Hikoo 条目点击「−」移除，再重新勾选生效。",
           )}
         </p>
-
-        {errorText && <Notice tone="error" text={errorText} />}
       </fieldset>
     </div>
   );

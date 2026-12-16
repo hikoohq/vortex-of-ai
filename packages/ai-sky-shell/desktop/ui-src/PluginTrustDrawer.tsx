@@ -1,14 +1,15 @@
 import { useEffect, useId, useState, type FormEvent } from "react";
-import { tr, type NoticeTone } from "@hikoo-core/ai-weaver-ui";
+import { tr } from "@hikoo-core/ai-weaver-ui";
 import {
   Button,
   ConfirmDialog,
   Drawer,
   EmptyState,
   Field,
-  Notice,
   StatusBadge,
+  focusFormField,
   formatVortexError,
+  usePaperToast,
   useUiBridge,
   useUiLocale,
 } from "@hikoo-core/ai-weaver-ui/react";
@@ -35,6 +36,7 @@ export function PluginTrustDrawer({
 }: PluginTrustDrawerProps) {
   useUiLocale();
   const bridge = useUiBridge();
+  const toast = usePaperToast();
   const pluginIdInput = useId();
   const pemInput = useId();
 
@@ -44,7 +46,6 @@ export function PluginTrustDrawer({
   const [saving, setSaving] = useState(false);
   const [removingId, setRemovingId] = useState<string | null>(null);
   const [removing, setRemoving] = useState(false);
-  const [status, setStatus] = useState<{ tone: NoticeTone; text: string } | null>(null);
 
   const canPickFile = typeof bridge?.chooseFile === "function";
 
@@ -53,12 +54,10 @@ export function PluginTrustDrawer({
       setPluginId("");
       setPublicKey("");
       setPublicKeyPath("");
-      setStatus(null);
       setRemovingId(null);
       return;
     }
     if (initialPluginId) setPluginId(initialPluginId);
-    setStatus(null);
   }, [open, initialPluginId]);
 
   const pickKeyFile = async () => {
@@ -72,7 +71,6 @@ export function PluginTrustDrawer({
     if (files?.[0]) {
       setPublicKeyPath(files[0]);
       setPublicKey("");
-      setStatus(null);
     }
   };
 
@@ -82,21 +80,24 @@ export function PluginTrustDrawer({
     const id = pluginId.trim();
     if (!id) return;
     if (OFFICIAL_PREFIX.test(id)) {
-      setStatus({
+      toast.push({
+        id: "sky-plugin-trust-status",
         tone: "error",
         text: tr("sky.trust.officialReadonlyErr", ""),
       });
+      focusFormField(pluginIdInput);
       return;
     }
     if (!publicKey.trim() && !publicKeyPath.trim()) {
-      setStatus({
+      toast.push({
+        id: "sky-plugin-trust-status",
         tone: "warn",
         text: tr("sky.trust.needKey", "请粘贴 Ed25519 PEM 公钥或导入 .pem 文件。"),
       });
+      focusFormField(pemInput);
       return;
     }
     setSaving(true);
-    setStatus(null);
     try {
       await bridge.invoke("throne.plugins.trust", {
         id,
@@ -105,13 +106,15 @@ export function PluginTrustDrawer({
       setPluginId("");
       setPublicKey("");
       setPublicKeyPath("");
-      setStatus({
+      toast.push({
+        id: "sky-plugin-trust-status",
         tone: "ok",
         text: tr("sky.trust.trustedOk", "已信任 {id} 的发布者公钥。", { id }),
       });
       onChanged(id);
     } catch (error) {
-      setStatus({
+      toast.push({
+        id: "sky-plugin-trust-status",
         tone: "error",
         text: formatVortexError(error),
       });
@@ -127,14 +130,16 @@ export function PluginTrustDrawer({
     try {
       await bridge.invoke("throne.plugins.untrust", { id });
       setRemovingId(null);
-      setStatus({
+      toast.push({
+        id: "sky-plugin-trust-status",
         tone: "ok",
         text: tr("sky.trust.untrustedOk", "已移除 {id} 的发布者公钥信任。", { id }),
       });
       onChanged();
     } catch (error) {
       setRemovingId(null);
-      setStatus({
+      toast.push({
+        id: "sky-plugin-trust-status",
         tone: "error",
         text: formatVortexError(error),
       });
@@ -242,12 +247,6 @@ export function PluginTrustDrawer({
                 />
               )}
             </Field>
-
-            {status && (
-              <div className="hikoo-drawer-status" aria-live="polite">
-                <Notice tone={status.tone} text={status.text} />
-              </div>
-            )}
 
             <div className="sp-form-actions">
               <Button size="small" disabled={saving} onClick={onClose}>

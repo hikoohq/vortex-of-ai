@@ -4,6 +4,7 @@ import {
   Button,
   Notice,
   formatVortexError,
+  usePaperToast,
   useUiBridge,
   useUiEvent,
   useUiLocale,
@@ -56,14 +57,21 @@ function prefersReducedMotion(): boolean {
 export function CredentialsSettingsTab({ active, focusRequest }: CredentialsSettingsTabProps) {
   useUiLocale();
   const bridge = useUiBridge();
+  const toast = usePaperToast();
 
   const [summary, setSummary] = useState<CredentialsCatalogSummary>(EMPTY_SUMMARY);
+  const hasLoadedRef = useRef(false);
   const [previews, setPreviews] = useState<Record<string, McpBindingPreviewState>>({});
   const [mcpSecretConfigured, setMcpSecretConfigured] = useState<Record<string, boolean>>({});
   const [extGwStatusById, setExtGwStatusById] = useState<Record<string, ExternalGatewayKeyStatusState>>({});
   const [loading, setLoading] = useState(false);
   const [loadError, setLoadError] = useState("");
-  const [feedback, setFeedback] = useState("");
+  const setFeedback = useCallback(
+    (msg: string) => {
+      if (msg) toast.push({ tone: "ok", text: msg });
+    },
+    [toast],
+  );
   const [highlightedTarget, setHighlightedTarget] = useState<{ itemId: string; section: CredentialsFocusSection } | null>(null);
 
   const rootRef = useRef<HTMLDivElement | null>(null);
@@ -87,6 +95,7 @@ export function CredentialsSettingsTab({ active, focusRequest }: CredentialsSett
       const catalogRes = await coreCall<{ resources?: unknown[] }>(bridge, "resources.list", {});
       if (!mountedRef.current || seq !== reqSeqRef.current) return;
       const nextSummary = summarizeCredentialsCatalog(Array.isArray(catalogRes?.resources) ? catalogRes.resources : []);
+      hasLoadedRef.current = true;
       setSummary(nextSummary);
 
       const previewTasks = nextSummary.referencedBindings
@@ -172,13 +181,18 @@ export function CredentialsSettingsTab({ active, focusRequest }: CredentialsSett
       );
     } catch (err) {
       if (!mountedRef.current || seq !== reqSeqRef.current) return;
-      setLoadError(formatVortexError(err));
+      const msg = formatVortexError(err);
+      if (hasLoadedRef.current) {
+        toast.push({ id: "sky-cred-refresh-err", tone: "error", text: msg });
+      } else {
+        setLoadError(msg);
+      }
     } finally {
       if (mountedRef.current && seq === reqSeqRef.current) {
         setLoading(false);
       }
     }
-  }, [bridge]);
+  }, [bridge, toast]);
 
   useEffect(() => {
     if (!active || !bridge) return;
@@ -318,7 +332,6 @@ export function CredentialsSettingsTab({ active, focusRequest }: CredentialsSett
         </div>
 
         {loadError && <Notice tone="error" text={loadError} />}
-        {feedback && <Notice tone="ok" text={feedback} />}
 
         <PendingMcpSection
           bindings={summary.referencedBindings}

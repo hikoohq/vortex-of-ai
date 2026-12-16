@@ -181,6 +181,14 @@ export function IdentityWorkbench({
   const blockedQuickLaunchId =
     ctrl.selection?.kind === "derived" && ctrl.entranceDirty ? ctrl.selection.identityId : null;
 
+  const existingIdentityIds = useMemo(() => {
+    const set = new Set<string>();
+    for (const item of ctrl.identities) {
+      if (!item.default && item.ref.identity) set.add(item.ref.identity);
+    }
+    return set;
+  }, [ctrl.identities]);
+
   const selectedBaseChildren = useMemo(() => {
     if (!ctrl.selectedHarness) return [];
     const baseId = ctrl.selectedHarness.id;
@@ -287,8 +295,10 @@ export function IdentityWorkbench({
       return (
         <IdentityDerivedDetail
           creating={ctrl.creatingDerived}
+          createSessionKey={ctrl.createSeq}
           selected={ctrl.selectedIdentity}
           draft={ctrl.draft}
+          existingIdentityIds={existingIdentityIds}
           basicDirty={ctrl.basicDirty}
           toolsPromptDirty={ctrl.toolsPromptDirty}
           draftChangeToken={ctrl.draftChangeToken}
@@ -489,6 +499,7 @@ export function IdentityWorkbench({
 
       <SharedCopyIdentityDrawer
         target={ctrl.copyTarget}
+        existingIds={existingIdentityIds}
         busy={ctrl.copyBusy}
         error={ctrl.copyError}
         onClose={() => {

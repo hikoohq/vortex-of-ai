@@ -1,8 +1,10 @@
 import { useId, useState, type ClipboardEvent, type KeyboardEvent, type ReactNode } from "react";
 import { tr } from "../i18n.js";
+import { motion } from "../theme.js";
 import { useUiBridge, useUiLocale } from "./bridge.js";
 import { Button } from "./controls.js";
 import { PaperSelect } from "./paper-select.js";
+import { usePaperToast } from "./paper-toast.js";
 
 export function SearchInput({
   value,
@@ -53,38 +55,139 @@ export function SearchInput({
   );
 }
 
+export interface FieldProps {
+  label?: ReactNode;
+  htmlFor?: string;
+  required?: boolean;
+  hint?: ReactNode;
+  error?: ReactNode;
+  /**
+   * 预留静态固定高度消息槽位，确保 empty / hint / error 切换 0px 布局位移：
+   * - 未传/`false`：保持旧静态字段兼容，不额外增高无校验字段；
+   * - `true`：预留 2 行固定槽位（安全覆盖 2 列 `.sp-form-row`、390px 窄屏与英文文案）；
+   * - `1` | `2`：显式指定 1 行或 2 行固定槽位高度。
+   */
+  reserveMessageSlot?: boolean | 1 | 2;
+  /** 绑定控件 `aria-describedby` 用。 */
+  messageId?: string;
+  className?: string;
+  children: ReactNode;
+}
+
 export function Field({
   label,
   htmlFor,
   required = false,
   hint,
   error,
+  reserveMessageSlot,
+  messageId,
   className = "",
   children,
-}: {
-  label?: ReactNode;
-  htmlFor?: string;
-  required?: boolean;
-  hint?: ReactNode;
-  error?: ReactNode;
-  className?: string;
-  children: ReactNode;
-}) {
+}: FieldProps) {
+  const hasSlot = reserveMessageSlot === true || reserveMessageSlot === 1 || reserveMessageSlot === 2;
+  const slotLines = reserveMessageSlot === 1 ? 1 : 2;
+  const slotState: "error" | "hint" | "empty" = error ? "error" : hint ? "hint" : "empty";
+  const slotContent = error || hint || null;
+  const slotTitle = typeof slotContent === "string" && slotContent.trim() ? slotContent : undefined;
+
   return (
-    <div className={`sp-field${required ? " is-required" : ""}${className ? ` ${className}` : ""}`}>
+    <div
+      className={`sp-field${required ? " is-required" : ""}${className ? ` ${className}` : ""}`}
+      data-invalid={error ? "true" : undefined}
+    >
       {label && (
         <label className="sp-field-label" htmlFor={htmlFor}>
           {label}
         </label>
       )}
       {children}
-      {error ? (
-        <p className="sp-field-error">{error}</p>
+      {hasSlot ? (
+        <p
+          id={messageId}
+          className={`sp-field-slot${slotLines === 1 ? " sp-field-slot--1" : ""}${
+            slotState === "error"
+              ? " sp-field-error"
+              : slotState === "hint"
+                ? " sp-field-hint"
+                : " sp-field-slot--empty"
+          }`}
+          data-state={slotState}
+          aria-live="polite"
+          aria-atomic="true"
+          title={slotTitle}
+        >
+          {slotContent}
+        </p>
+      ) : error ? (
+        <p id={messageId} className="sp-field-error" data-state="error" title={typeof error === "string" ? error : undefined}>
+          {error}
+        </p>
       ) : hint ? (
-        <p className="sp-field-hint">{hint}</p>
+        <p id={messageId} className="sp-field-hint" data-state="hint" title={typeof hint === "string" ? hint : undefined}>
+          {hint}
+        </p>
       ) : null}
     </div>
   );
+}
+
+/** 平滑滚动到目标表单控件（遵循 reduced-motion）并 focus({ preventScroll: true })。 */
+export function focusFormField(target: string | HTMLElement | null | undefined): boolean {
+  if (!target || typeof document === "undefined") return false;
+  let el: HTMLElement | null = null;
+  if (typeof target === "string") {
+    el = typeof document.getElementById === "function" ? document.getElementById(target) : null;
+    if (!el && typeof document.querySelector === "function") {
+      try {
+        el = document.querySelector<HTMLElement>(target);
+      } catch {
+        el = null;
+      }
+    }
+  } else {
+    el = target;
+  }
+  if (!el) return false;
+
+  const reducedMotion =
+    motion.reduced() ||
+    document.documentElement?.getAttribute?.("data-sp-reduced-motion") === "true" ||
+    (typeof window !== "undefined" &&
+      typeof window.matchMedia === "function" &&
+      window.matchMedia("(prefers-reduced-motion: reduce)").matches);
+  const behavior: ScrollBehavior = reducedMotion ? "auto" : "smooth";
+  if (typeof el.scrollIntoView === "function") {
+    try {
+      el.scrollIntoView({ behavior, block: "center", inline: "nearest" });
+    } catch {
+      el.scrollIntoView();
+    }
+  }
+
+  let focusable: HTMLElement = el;
+  const tag = el.tagName?.toUpperCase();
+  const isControl =
+    tag === "INPUT" ||
+    tag === "TEXTAREA" ||
+    tag === "SELECT" ||
+    tag === "BUTTON" ||
+    el.tabIndex >= 0;
+  if (!isControl && typeof el.querySelector === "function") {
+    const inner = el.querySelector<HTMLElement>(
+      'input:not(:disabled):not([type="hidden"]), textarea:not(:disabled), select:not(:disabled), button:not(:disabled), [tabindex]:not([tabindex="-1"])',
+    );
+    if (inner) focusable = inner;
+  }
+
+  if (typeof focusable.focus === "function") {
+    try {
+      focusable.focus({ preventScroll: true });
+    } catch {
+      focusable.focus();
+    }
+  }
+  return true;
 }
 
 export interface SelectOptionItem {
@@ -103,6 +206,8 @@ export function Select({
   disabled = false,
   id,
   ariaLabel,
+  invalid = false,
+  ariaDescribedBy,
   size = "default",
   searchable,
   align = "start",
@@ -115,6 +220,8 @@ export function Select({
   disabled?: boolean;
   id?: string;
   ariaLabel?: string;
+  invalid?: boolean;
+  ariaDescribedBy?: string;
   size?: "default" | "small";
   searchable?: boolean;
   align?: "start" | "end";
@@ -138,6 +245,8 @@ export function Select({
       searchable={searchable ?? options.length >= 8}
       align={align}
       disabled={disabled}
+      ariaInvalid={invalid || undefined}
+      ariaDescribedBy={ariaDescribedBy}
       className={className}
     />
   );
@@ -195,16 +304,15 @@ function TagEditorInner({
   className = "",
 }: TagEditorProps) {
   useUiLocale();
+  const toast = usePaperToast();
   const [editing, setEditing] = useState(false);
   const [draft, setDraft] = useState<string[]>([]);
   const [input, setInput] = useState("");
   const [saving, setSaving] = useState(false);
-  const [error, setError] = useState("");
 
   const startEdit = () => {
     setDraft([...tags]);
     setInput("");
-    setError("");
     setEditing(true);
   };
 
@@ -223,13 +331,15 @@ function TagEditorInner({
     const pending = input.trim();
     const next = pending && creatable && !draft.includes(pending) ? [...draft, pending] : draft;
     setSaving(true);
-    setError("");
     try {
       await onSave(next);
       setEditing(false);
       setInput("");
     } catch (err) {
-      setError(err instanceof Error ? err.message : tr("shared.tag.failed", "标签没有保存，请重试。"));
+      toast.push({
+        tone: "error",
+        text: err instanceof Error ? err.message : tr("shared.tag.failed", "标签没有保存，请重试。"),
+      });
     } finally {
       setSaving(false);
     }
@@ -298,11 +408,6 @@ function TagEditorInner({
           </div>
         )}
         <div className="sp-tag-editor-actions">
-          {error && (
-            <p className="sp-tag-editor-status" data-tone="error" role="status">
-              {error}
-            </p>
-          )}
           <Button size="small" disabled={saving} onClick={() => setEditing(false)}>
             {tr("shared.tag.cancel", "取消")}
           </Button>
@@ -375,7 +480,8 @@ export function DirectoryPickerField({
 
   const formatError = touched ? validateDirectoryPathFormat(value, homeDir, platform) : null;
   const isInvalid = invalid || Boolean(formatError);
-  const displayNote = note || formatError || undefined;
+  const displayNote = formatError || note || "";
+  const noteId = id ? `${id}-note` : undefined;
 
   const commitTyped = (raw: string, expandBare = false) => {
     const expanded = expandDirectoryTilde(raw, homeDir, expandBare, platform);
@@ -430,7 +536,7 @@ export function DirectoryPickerField({
       <div className="sp-directory-main">
         <input
           id={id} name={name} type="text" className="sp-directory-input" value={value} disabled={disabled}
-          aria-label={ariaLabel ?? title} aria-invalid={isInvalid || undefined} title={value || undefined}
+          aria-label={ariaLabel ?? title} aria-invalid={isInvalid || undefined} aria-describedby={displayNote ? noteId : undefined} title={value || undefined}
           placeholder={placeholder ?? tr("shared.form.noDirectory", "还没有选择文件夹")}
           autoComplete="off" spellCheck={false}
           onChange={(e) => commitTyped(e.target.value, false)}
@@ -438,7 +544,15 @@ export function DirectoryPickerField({
           onBlur={handleBlur}
           onKeyDown={(e: KeyboardEvent<HTMLInputElement>) => { if (e.key === "Enter" && value.trim() === "~" && homeDir) commitTyped("~", true); }}
         />
-        {displayNote && <span className="sp-directory-note">{displayNote}</span>}
+        <span
+          id={noteId}
+          className={`sp-directory-note${displayNote ? "" : " sp-directory-note--empty"}`}
+          data-state={formatError ? "error" : displayNote ? "note" : "empty"}
+          title={displayNote || undefined}
+          aria-hidden={displayNote ? undefined : true}
+        >
+          {displayNote || "\u00a0"}
+        </span>
       </div>
       {canPick && <Button size="small" disabled={disabled} onClick={() => void handlePick()}>{chooseLabel}</Button>}
     </div>

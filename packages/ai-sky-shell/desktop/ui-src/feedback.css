@@ -591,9 +591,30 @@
   color: var(--sp-ink-2);
 }
 
-.hikoo-fb-footer-hint.is-error {
-  color: var(--sp-tone-error);
-  font-weight: 500;
+.hikoo-fb-receipt-dock {
+  position: fixed;
+  right: 20px;
+  bottom: 20px;
+  z-index: 40;
+  display: grid;
+  gap: 10px;
+  width: min(560px, calc(100vw - 24px));
+  max-width: calc(100vw - 24px);
+  pointer-events: auto;
+}
+
+.hikoo-fb-receipt-dock .sp-notice {
+  box-shadow: var(--sp-shadow-l, var(--sp-shadow-m));
+}
+
+@media (max-width: 640px) {
+  .hikoo-fb-receipt-dock {
+    left: 50%;
+    right: auto;
+    bottom: 12px;
+    transform: translateX(-50%);
+    width: calc(100vw - 24px);
+  }
 }
 
 /* LightDialog overrides for mosaic redaction and screenshot preview */

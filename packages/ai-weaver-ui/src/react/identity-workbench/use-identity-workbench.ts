@@ -197,6 +197,7 @@ export function useIdentityWorkbenchController(options: {
 
   const [draft, setDraft] = useState<IdentityDraft>(() => createDraftFromIdentity(""));
   const [createDirty, setCreateDirty] = useState(false);
+  const [createSeq, setCreateSeq] = useState(0);
   const [draftChangeToken, setDraftChangeToken] = useState(0);
   const [createHarnessLabelDraft, setCreateHarnessLabelDraft] = useState("");
   const [harnessPaneDirty, setHarnessPaneDirty] = useState(false);
@@ -205,7 +206,14 @@ export function useIdentityWorkbenchController(options: {
   const [busyKey, setBusyKey] = useState<string | null>(null);
   const [checkingAccountId, setCheckingAccountId] = useState<string | null>(null);
   const [savingSection, setSavingSection] = useState<null | "create" | IdentityEditSection>(null);
-  const [notice, setNotice] = useState<IdentityNoticeMessage | null>(null);
+  const notice: IdentityNoticeMessage | null = null;
+  const setNotice = useCallback(
+    (next: IdentityNoticeMessage | null) => {
+      if (!next) return;
+      toast.push({ tone: next.tone, title: next.title, text: next.text });
+    },
+    [toast],
+  );
   const [lastSync, setLastSync] = useState<Date | null>(null);
 
   const [copyTarget, setCopyTarget] = useState<IdentityWorkbenchItem | null>(null);
@@ -644,6 +652,7 @@ export function useIdentityWorkbenchController(options: {
         setHarnessPaneDirty(false);
         setCreateDirty(false);
         setDraft(createDraftFromIdentity(fallbackHarness));
+        setCreateSeq((n) => n + 1);
         setDraftChangeToken((n) => n + 1);
         setSelection({ kind: "create-derived", parentHarnessId: fallbackHarness || undefined });
       });
@@ -847,12 +856,12 @@ export function useIdentityWorkbenchController(options: {
         });
         onChanged?.();
       } catch (error) {
-        setCopyError(formatIdentityError(error));
+        toast.push({ tone: "error", text: formatIdentityError(error) });
       } finally {
         setCopyBusy(false);
       }
     },
-    [bridge, copyBusy, copyTarget, loadAll, onChanged],
+    [bridge, copyBusy, copyTarget, loadAll, onChanged, toast],
   );
 
   const submitRemoveIdentity = useCallback(
@@ -878,12 +887,12 @@ export function useIdentityWorkbenchController(options: {
         setNotice({ tone: "ok", text: tr("shared.identity.removed", "已删除派生身份。") });
         onChanged?.();
       } catch (error) {
-        setRemoveError(formatIdentityError(error));
+        toast.push({ tone: "error", text: formatIdentityError(error) });
       } finally {
         setRemoveBusy(false);
       }
     },
-    [bridge, loadAll, onChanged, removeBusy, removeTarget],
+    [bridge, loadAll, onChanged, removeBusy, removeTarget, toast],
   );
 
   const approveHarness = useCallback(
@@ -1435,6 +1444,7 @@ export function useIdentityWorkbenchController(options: {
     selectedHarness,
     selectedIdentity,
     creatingDerived,
+    createSeq,
     draft,
     basicDirty,
     entranceDirty,

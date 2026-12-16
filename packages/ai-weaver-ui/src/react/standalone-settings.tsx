@@ -13,9 +13,10 @@ import {
 import { sound } from "../sound.js";
 import { AiContextBadgeIconGlyph, normalizeAiContextBadgeIcon } from "./ai-context-indicator.js";
 import { useUiBridge, useUiPreferences } from "./bridge.js";
-import { Button, Notice } from "./controls.js";
+import { Button } from "./controls.js";
 import { formatVortexError } from "./errors.js";
 import { DirectoryPickerField } from "./inputs.js";
+import { usePaperToast } from "./paper-toast.js";
 import type { TabDissolveMode } from "./tab-dissolve.js";
 
 const WORKSPACES_DIR_REASON_ZH: Record<DefaultWorkspacesDirErrorReason, string> = {
@@ -49,6 +50,7 @@ export function formatDefaultWorkspacesDirError(err: unknown, zh: boolean): stri
 
 export function DefaultWorkspacesDirSettingRow() {
   const bridge = useUiBridge();
+  const toast = usePaperToast();
   const { preferences, setPreferences } = useUiPreferences();
   const zh = isZh(preferences.locale);
   const t = (cn: string, en: string) => (zh ? cn : en);
@@ -66,12 +68,11 @@ export function DefaultWorkspacesDirSettingRow() {
 
   const [draft, setDraft] = useState(effectiveDir);
   const [saving, setSaving] = useState(false);
-  const [error, setError] = useState("");
-  const [savedNotice, setSavedNotice] = useState("");
+  const [invalid, setInvalid] = useState(false);
 
   useEffect(() => {
     setDraft(effectiveDir);
-    setError("");
+    setInvalid(false);
   }, [effectiveDir]);
 
   const trimmedDraft = draft.trim();
@@ -82,25 +83,26 @@ export function DefaultWorkspacesDirSettingRow() {
     const nextRaw = rawPath.trim();
     if (!nextRaw && !isCustom) {
       setDraft(effectiveDir);
-      setError("");
-      setSavedNotice("");
+      setInvalid(false);
       return;
     }
     setSaving(true);
-    setError("");
-    setSavedNotice("");
+    setInvalid(false);
     try {
       const updated = await setPreferences({ defaultWorkspacesDir: nextRaw } satisfies Partial<UiPreferences>);
       const nextEffective = resolveDefaultWorkspacesDir(updated.defaultWorkspacesDir, homeDir, platform);
       setDraft(nextEffective);
-      setSavedNotice(
-        successText ??
+      toast.push({
+        tone: "ok",
+        text:
+          successText ??
           (nextRaw
             ? t("默认工作区目录已保存。", "Default workspaces folder saved.")
             : t("已恢复系统默认目录。", "Restored default folder.")),
-      );
+      });
     } catch (err) {
-      setError(formatDefaultWorkspacesDirError(err, zh));
+      setInvalid(true);
+      toast.push({ tone: "error", text: formatDefaultWorkspacesDirError(err, zh) });
     } finally {
       setSaving(false);
     }
@@ -152,11 +154,10 @@ export function DefaultWorkspacesDirSettingRow() {
             chooseLabel={t("选择目录…", "Choose folder…")}
             createDirectory
             disabled={saving}
-            invalid={Boolean(error)}
+            invalid={invalid}
             onChange={(next) => {
               setDraft(next);
-              if (error) setError("");
-              if (savedNotice) setSavedNotice("");
+              if (invalid) setInvalid(false);
             }}
             onPick={(chosen) => {
               void saveDir(chosen);
@@ -184,8 +185,6 @@ export function DefaultWorkspacesDirSettingRow() {
             </Button>
           </div>
         </div>
-        {error && <Notice tone="error" text={error} />}
-        {!error && savedNotice && <Notice tone="ok" text={savedNotice} quiet />}
         <p className="paper-settings-status">
           {t(
             "新建工作区或项目组未手动选目录时，将自动在此下创建子目录；原始 Git 仓库保持原位不变。",

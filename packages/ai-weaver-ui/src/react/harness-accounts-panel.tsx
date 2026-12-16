@@ -18,7 +18,8 @@ import {
 import { ActionMenu } from "./action-menu.js";
 import { useUiBridge, useUiLocale } from "./bridge.js";
 import { ConfigSectionCard, SaveBoundaryPill } from "./config-card.js";
-import { Button, ConfirmDialog, EmptyState, Notice, type NoticeTone, type StatusTone } from "./controls.js";
+import { Button, ConfirmDialog, EmptyState, type NoticeTone, type StatusTone } from "./controls.js";
+import { usePaperToast } from "./paper-toast.js";
 import {
   accountQuotaToDisplaySnapshot,
   buildAccountPoolView,
@@ -144,8 +145,12 @@ export function HarnessAccountsPanel({
       mountedRef.current = false;
     };
   }, []);
+  const toast = usePaperToast();
 
-  const [notice, setNotice] = useState<AccountPanelNotice | null>(null);
+  const setNotice = (next: AccountPanelNotice | null) => {
+    if (!next) return;
+    toast.push({ tone: next.tone, text: renderAccountPanelNotice(next, locale) });
+  };
   const [busyKey, setBusyKey] = useState<string | null>(null);
   const [expandedIds, setExpandedIds] = useState<Record<string, boolean>>({});
   const [userToggledExpand, setUserToggledExpand] = useState(false);
@@ -597,8 +602,6 @@ export function HarnessAccountsPanel({
           </div>
         }
       >
-        {notice && <Notice tone={notice.tone} text={renderAccountPanelNotice(notice, locale)} />}
-
         <QuotaPoolMatrix
           kind="accounts"
           title=""

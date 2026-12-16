@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { tr } from "@hikoo-core/ai-weaver-ui";
-import { Button, LightDialog, Notice, useUiLocale } from "@hikoo-core/ai-weaver-ui/react";
+import { Button, LightDialog, usePaperToast, useUiLocale } from "@hikoo-core/ai-weaver-ui/react";
 import {
   DEFAULT_MOSAIC_BLOCK_SIZE,
   applyMosaicBrush,
@@ -29,6 +29,7 @@ export interface FeedbackMosaicModalProps {
 
 export function FeedbackMosaicModal({ attachment, onCancel, onApply }: FeedbackMosaicModalProps) {
   useUiLocale();
+  const toast = usePaperToast();
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const originalImgRef = useRef<HTMLImageElement | null>(null);
   const originalPixelsRef = useRef<Uint8ClampedArray | null>(null);
@@ -45,7 +46,6 @@ export function FeedbackMosaicModal({ attachment, onCancel, onApply }: FeedbackM
   const [canUndo, setCanUndo] = useState(false);
   const [dirty, setDirty] = useState(false);
   const [ready, setReady] = useState(false);
-  const [encodeError, setEncodeError] = useState("");
   const [previewRect, setPreviewRect] = useState<DragRectPreview | null>(null);
 
   const hasCanvasDiff = useCallback((ctx: CanvasRenderingContext2D): boolean => {
@@ -61,7 +61,6 @@ export function FeedbackMosaicModal({ attachment, onCancel, onApply }: FeedbackM
     setReady(false);
     setCanUndo(false);
     setDirty(false);
-    setEncodeError("");
     setPreviewRect(null);
     originalPixelsRef.current = null;
     undoSnapshotRef.current = null;
@@ -118,7 +117,6 @@ export function FeedbackMosaicModal({ attachment, onCancel, onApply }: FeedbackM
     const pt = toCanvasPoint(event.clientX, event.clientY);
     if (!canvas || !ctx || !pt) return;
 
-    setEncodeError("");
     undoSnapshotRef.current = ctx.getImageData(0, 0, canvas.width, canvas.height);
     dragStateRef.current = {
       pointerId: event.pointerId,
@@ -225,7 +223,6 @@ export function FeedbackMosaicModal({ attachment, onCancel, onApply }: FeedbackM
     ctx.putImageData(snapshot, 0, 0);
     undoSnapshotRef.current = null;
     setCanUndo(false);
-    setEncodeError("");
     setDirty(hasCanvasDiff(ctx));
   };
 
@@ -240,7 +237,6 @@ export function FeedbackMosaicModal({ attachment, onCancel, onApply }: FeedbackM
     undoSnapshotRef.current = null;
     setCanUndo(false);
     setDirty(false);
-    setEncodeError("");
   };
 
   const handleApply = () => {
@@ -252,9 +248,11 @@ export function FeedbackMosaicModal({ attachment, onCancel, onApply }: FeedbackM
     }
     const encoded = encodeCanvasWithinLimit(canvas);
     if (!encoded) {
-      setEncodeError(
-        tr("sky.feedback.mosaicTooLarge", "打码后图片仍超过 5 MB 上限，请缩小截图尺寸或更换图片。"),
-      );
+      toast.push({
+        id: "feedback-mosaic-encode-error",
+        tone: "error",
+        text: tr("sky.feedback.mosaicTooLarge", "打码后图片仍超过 5 MB 上限，请缩小截图尺寸或更换图片。"),
+      });
       return;
     }
     onApply(encoded);
@@ -312,8 +310,6 @@ export function FeedbackMosaicModal({ attachment, onCancel, onApply }: FeedbackM
             </Button>
           </div>
         </div>
-
-        {encodeError && <Notice tone="error" text={encodeError} />}
 
         <div className="hikoo-fb-modal-canvas-wrap">
           <div className="hikoo-fb-modal-canvas-frame">

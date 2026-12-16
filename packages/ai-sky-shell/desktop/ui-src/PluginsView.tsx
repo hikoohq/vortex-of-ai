@@ -17,6 +17,7 @@ import {
   StatusBadge,
   WorkbenchList,
   useCardDensity,
+  usePaperToast,
   useUiBridge,
   useUiLocale,
   useViewportTier,
@@ -44,8 +45,8 @@ export interface PluginsViewProps {
   onRefresh: () => void;
   onOpenInstall: () => void;
   onOpenTrust: (pluginId?: string) => void;
-  notice: { tone: NoticeTone; title?: string; text: string } | null;
-  onNotice: (next: { tone: NoticeTone; title?: string; text: string } | null) => void;
+  notice?: { tone: NoticeTone; title?: string; text: string } | null;
+  onNotice?: (next: { tone: NoticeTone; title?: string; text: string } | null) => void;
 }
 
 interface RollbackTarget {
@@ -134,12 +135,17 @@ export function PluginsView({
   onRefresh,
   onOpenInstall,
   onOpenTrust,
-  notice,
   onNotice,
 }: PluginsViewProps) {
   const bridge = useUiBridge();
   const locale = useUiLocale();
   const tier = useViewportTier();
+  const toast = usePaperToast();
+
+  const notify = (next: { tone: NoticeTone; title?: string; text: string }) => {
+    toast.push({ id: "sky-plugins-action", tone: next.tone, title: next.title, text: next.text });
+    onNotice?.(next);
+  };
 
   const [mode, setMode] = useState<ListDetailMode>("split");
   const [mobileView, setMobileView] = useState<"list" | "detail">("list");
@@ -255,7 +261,7 @@ export function PluginsView({
       });
       setPendingSwitch(null);
       const name = pluginDisplayName(item);
-      onNotice({
+      notify({
         tone: "ok",
         title: isDowngrade
           ? tr("sky.plugins.rolledBackTitle", "已回滚 {name} 至 v{version}", { name, version: version.version })
@@ -265,7 +271,7 @@ export function PluginsView({
       onRefresh();
     } catch (error) {
       setPendingSwitch(null);
-      onNotice({
+      notify({
         tone: "error",
         title: tr("sky.plugins.switchFailed", "版本切换失败"),
         text: formatVortexError(error),
@@ -281,7 +287,7 @@ export function PluginsView({
     try {
       await bridge.invoke("throne.plugins.setEnabled", { id: item.id, enabled });
       const name = pluginDisplayName(item);
-      onNotice({
+      notify({
         tone: "ok",
         title: enabled
           ? tr("sky.plugins.enabledTitle", "已启用 {name}", { name })
@@ -292,7 +298,7 @@ export function PluginsView({
       });
       onRefresh();
     } catch (error) {
-      onNotice({
+      notify({
         tone: "error",
         title: enabled ? tr("sky.plugins.enableFailed", "启用插件失败") : tr("sky.plugins.disableFailed", "停用插件失败"),
         text: formatVortexError(error),
@@ -310,7 +316,7 @@ export function PluginsView({
       const name = pluginDisplayName(item);
       setPendingUninstall(null);
       if (selectedId === item.id) setSelectedId(null);
-      onNotice({
+      notify({
         tone: "ok",
         title: tr("sky.plugins.uninstalledTitle", "已卸载 {name}", { name }),
         text: tr("sky.plugins.uninstalledText", "已停止后台进程并移出安装记录；~/.hikoo 中的开放数据、文档与配置均已完整保留，随时可重新安装。"),
@@ -318,7 +324,7 @@ export function PluginsView({
       onRefresh();
     } catch (error) {
       setPendingUninstall(null);
-      onNotice({
+      notify({
         tone: "error",
         title: tr("sky.plugins.uninstallFailed", "卸载插件失败"),
         text: formatVortexError(error),
@@ -333,14 +339,14 @@ export function PluginsView({
     setInstallingId(item.id);
     try {
       await bridge.invoke("throne.plugins.installBundled", { id: item.id });
-      onNotice({
+      notify({
         tone: "ok",
         title: tr("sky.plugins.installedTitle", "已安装 {id} v{version}", { id: pluginDisplayName(item), version: item.activeVersion ?? "" }),
         text: tr("sky.plugins.installedBundledText", "签名校验通过。到「秘书 → 外部渠道」完成连接后即可使用。"),
       });
       onRefresh();
     } catch (error) {
-      onNotice({ tone: "error", title: tr("sky.plugins.installFailed", "安装插件失败"), text: formatVortexError(error) });
+      notify({ tone: "error", title: tr("sky.plugins.installFailed", "安装插件失败"), text: formatVortexError(error) });
     } finally {
       setInstallingId(null);
     }
@@ -358,7 +364,7 @@ export function PluginsView({
     try {
       await bridge.invoke("shell.openTool", { pluginId: target });
     } catch (error) {
-      onNotice({
+      notify({
         tone: "error",
         title: tr("sky.plugins.openWindowFailed", "打开独立窗口失败"),
         text: formatVortexError(error),
@@ -445,10 +451,9 @@ export function PluginsView({
               density={density}
               onDensityChange={setDensity}
             />
-            {view === "list" && (
+            {view === "list" && (hubError || inventoryError) && (
               <div className="sp-list-feedback">
-                {(hubError || inventoryError) && <Notice tone="error" text={hubError || inventoryError} />}
-                {notice && <Notice tone={notice.tone} title={notice.title} text={notice.text} />}
+                <Notice tone="error" text={hubError || inventoryError} />
               </div>
             )}
           </>
@@ -551,7 +556,6 @@ export function PluginsView({
                 />
                 <div className="sp-harness-detail-body">
                   {(hubError || inventoryError) && <Notice tone="error" text={hubError || inventoryError} />}
-                  {notice && <Notice tone={notice.tone} title={notice.title} text={notice.text} />}
                   {inventory && !inventory.officialKeyConfigured && (
                     <Notice
                       tone="warn"
@@ -661,7 +665,6 @@ export function PluginsView({
             ) : (
               <div className="sp-harness-empty-detail">
                 {(hubError || inventoryError) && <Notice tone="error" text={hubError || inventoryError} />}
-                {notice && <Notice tone={notice.tone} title={notice.title} text={notice.text} />}
                 <EmptyState
                   center
                   title={tr("sky.plugins.emptyDetailTitle", "选择或安装插件")}

@@ -15,7 +15,7 @@ import {
   type UiBridge,
 } from "@hikoo-core/ai-law-contracts";
 import { i18n } from "@hikoo-core/ai-weaver-ui";
-import { UiBridgeProvider } from "@hikoo-core/ai-weaver-ui/react";
+import { PaperToastProvider, UiBridgeProvider } from "@hikoo-core/ai-weaver-ui/react";
 import {
   QUICK_FEEDBACK_TOGGLE_COOLDOWN_MS,
   type QuickFeedbackHandoffDraft,
@@ -140,9 +140,9 @@ async function withPanel(bridge: UiBridge | null, run: (env: FakeDom & {
       const render = (props?: Partial<PanelProps>) => act(async () => {
         root.render(createElement(UiBridgeProvider, {
           bridge, scrollbars: "native",
-          children: createElement(QuickFeedbackPanel, {
+          children: createElement(PaperToastProvider, null, createElement(QuickFeedbackPanel, {
             mode: "overlay", visible: true, session, onClose: () => {}, ...props,
-          }),
+          })),
         }));
       });
       try { await run({ ...env, render }); }
@@ -286,7 +286,7 @@ async function withBookShell(
         await act(async () => {
           root.render(createElement(UiBridgeProvider, {
             bridge, scrollbars: "native",
-            children: createElement(BookShellApp, { views: null }),
+            children: createElement(PaperToastProvider, null, createElement(BookShellApp, { views: null })),
           }));
         });
         await run({ document, requests, emit });
@@ -583,7 +583,9 @@ test("retry after removing a screenshot and reopening on the same page keeps the
     await writeDescription(container, "截图里有隐私，移除后只提交文字反馈。");
     await click(container, "remove-shot");
     await click(container, "submit");
-    assert.match(container.textContent, /提交超时/);
+    assert.equal(container.findAll(el => el.className.includes("sp-notice")).length, 0);
+    assert.match(document.body.textContent, /提交超时/);
+    assert.match(element(container, "data-action", "quick-feedback-submit").textContent, /重试/);
     await click(container, "close");
     await render({ visible: false, session: firstSession });
     await render({ session: { ...firstSession, seq: 2 } });

@@ -7,6 +7,7 @@ import { DEFAULT_UI_PREFERENCES, type UiBridge, type UiPreferences } from "@hiko
 import { i18n, tr } from "../i18n.js";
 import { UiBridgeProvider } from "./bridge.js";
 import { formatVortexError } from "./errors.js";
+import { PaperToastProvider } from "./paper-toast.js";
 import {
   HarnessCreatePane,
   HarnessDetailPane,
@@ -445,7 +446,9 @@ describe("harness trust UI contracts and anti-tamper UX", () => {
       await act(async () => {
         root.render(
           <UiBridgeProvider bridge={bridge} scrollbars="native">
-            <HarnessScanPane harnesses={[pendingApp]} adapters={ADAPTERS} discovered={discovered} discovering={false} isMobile={false} onClose={noop} onRescan={noopAsync} onSaved={noopAsync} />
+            <PaperToastProvider>
+              <HarnessScanPane harnesses={[pendingApp]} adapters={ADAPTERS} discovered={discovered} discovering={false} isMobile={false} onClose={noop} onRescan={noopAsync} onSaved={noopAsync} />
+            </PaperToastProvider>
           </UiBridgeProvider>,
         );
         await Promise.resolve();

@@ -5,6 +5,7 @@ import { VORTEX_BRIDGE_GLOBAL, type ShellHostBridge } from "@hikoo-core/ai-law-c
 import {
   createShellUiBridge,
   NotificationCenterPanel,
+  PaperToastProvider,
   UiBridgeProvider,
   useUiBridge,
   useUiEvent,
@@ -64,7 +65,9 @@ const rootEl = document.getElementById("hikoo-notification-root");
 if (rootEl) {
   createRoot(rootEl).render(
     <UiBridgeProvider bridge={uiBridge}>
-      <NotificationCenterOverlayApp />
+      <PaperToastProvider>
+        <NotificationCenterOverlayApp />
+      </PaperToastProvider>
     </UiBridgeProvider>,
   );
 }

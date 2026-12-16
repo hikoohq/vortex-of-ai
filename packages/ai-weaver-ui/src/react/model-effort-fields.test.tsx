@@ -12,6 +12,7 @@ import {
 } from "./model-effort-fields.js";
 import type { ModelCandidateItem, ModelSupplyMode } from "./model-effort-model.js";
 import { PaperCombobox } from "./paper-combobox.js";
+import { PaperToastProvider } from "./paper-toast.js";
 import {
   QuickDeriveIdentityDialog,
   resolveQuickDerivePreviewModel,
@@ -597,12 +598,14 @@ describe("QuickDeriveIdentityDialog & useModelAndEffortData React behavior", () 
       try {
         await act(async () => {
           root.render(
-            <QuickDeriveIdentityDialog
-              open={true}
-              onClose={() => {}}
-              onCreated={() => {}}
-              invoke={invoke as QuickDeriveIdentityDialogPropsInvoke}
-            />,
+            <PaperToastProvider>
+              <QuickDeriveIdentityDialog
+                open={true}
+                onClose={() => {}}
+                onCreated={() => {}}
+                invoke={invoke as QuickDeriveIdentityDialogPropsInvoke}
+              />
+            </PaperToastProvider>,
           );
           await flushMicrotasks();
         });
@@ -1146,12 +1149,14 @@ describe("QuickDeriveIdentityDialog & useModelAndEffortData React behavior", () 
       try {
         await act(async () => {
           root.render(
-            <QuickDeriveIdentityDialog
-              open={true}
-              onClose={() => {}}
-              onCreated={() => {}}
-              invoke={invoke as QuickDeriveIdentityDialogPropsInvoke}
-            />,
+            <PaperToastProvider>
+              <QuickDeriveIdentityDialog
+                open={true}
+                onClose={() => {}}
+                onCreated={() => {}}
+                invoke={invoke as QuickDeriveIdentityDialogPropsInvoke}
+              />
+            </PaperToastProvider>,
           );
           await flushMicrotasks();
         });
@@ -1196,20 +1201,25 @@ describe("QuickDeriveIdentityDialog & useModelAndEffortData React behavior", () 
         assert.equal(derivePayloads.length, 0, "invalid contextWindowTokens must block derive submission");
         assert.equal(
           document.body.findAll((el) => el.classList.contains("sp-notice")).length,
+          0,
+          "zero-jitter submission error must not inject a top Notice banner",
+        );
+        assert.equal(
+          document.body.findAll((el) => el.classList.contains("sp-toast") && el.getAttribute("data-tone") === "error").length,
           1,
-          "expected top submission error Notice after invalid submit",
+          "expected error PaperToast after invalid submit",
         );
 
-        // M1 (UX-1): fixing input to valid "1M" immediately clears stale top error Notice
+        // Fixing input to valid "1M" immediately clears inline field error
         await act(async () => {
           (getReactProps(ctxInput)?.onChange as ((e: { target: { value: string } }) => void) | undefined)?.({
             target: { value: "1M" },
           });
         });
         assert.equal(
-          document.body.findAll((el) => el.classList.contains("sp-notice")).length,
-          0,
-          "stale top submission error Notice must clear immediately when input is corrected",
+          ctxInput.getAttribute("aria-invalid"),
+          null,
+          "inline contextWindowTokens invalid state must clear immediately when input is corrected",
         );
         await act(async () => {
           (getReactProps(submitBtn)?.onClick as (() => void) | undefined)?.();

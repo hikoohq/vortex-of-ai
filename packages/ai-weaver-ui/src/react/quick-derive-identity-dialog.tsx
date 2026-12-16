@@ -1,10 +1,13 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useId, useMemo, useRef, useState } from "react";
 import type { AdapterCapabilitySummary, GatewayProtocol } from "@hikoo-core/ai-law-contracts";
+import { validateHikooIdInput } from "../hikoo-id.js";
 import { tr } from "../i18n.js";
 import { useUiBridge, useUiLocale } from "./bridge.js";
-import { Button, Notice } from "./controls.js";
+import { Button } from "./controls.js";
 import { formatVortexError } from "./errors.js";
-import { Field, Select, type SelectOptionItem } from "./inputs.js";
+import { Field, Select, focusFormField, type SelectOptionItem } from "./inputs.js";
+import { usePaperToast } from "./paper-toast.js";
+import { ResourceIdField } from "./resource-id-field.js";
 import { cmodelTr } from "./cascading-model-messages.js";
 import { ContextWindowOverrideField, ModelOverrideField, useModelAndEffortData } from "./model-effort-fields.js";
 import {
@@ -143,6 +146,8 @@ export function QuickDeriveIdentityDialog({
 }: QuickDeriveIdentityDialogProps) {
   useUiLocale();
   const bridge = useUiBridge();
+  const toast = usePaperToast();
+  const idPrefix = useId();
   const invoke = useMemo(() => invokeProp ?? (bridge ? bridge.invoke.bind(bridge) : null), [invokeProp, bridge]);
   const [catalog, setCatalog] = useState<DeriveCatalogResponse | null>(null);
   const [loading, setLoading] = useState(false);
@@ -152,13 +157,14 @@ export function QuickDeriveIdentityDialog({
   const [name, setName] = useState("");
   const [id, setId] = useState("");
   const [idTouched, setIdTouched] = useState(false);
+  const [submitted, setSubmitted] = useState(false);
+  const [openSeq, setOpenSeq] = useState(0);
   const [supply, setSupply] = useState<"native" | "account" | "gateway">("native");
   const [accountId, setAccountId] = useState("");
   const [gatewayId, setGatewayId] = useState("");
   const [model, setModel] = useState("");
   const [contextWindowTokens, setContextWindowTokens] = useState("");
   const [submitting, setSubmitting] = useState(false);
-  const [error, setError] = useState("");
   const uncertainIdRef = useRef<string | null>(null);
   const lastRefreshSeqRef = useRef(catalogRefreshSeq);
 
@@ -167,10 +173,11 @@ export function QuickDeriveIdentityDialog({
       setCatalog(null);
       setHarnessId("");
       setSourceId("");
+      setSubmitted(false);
       lastRefreshSeqRef.current = catalogRefreshSeq;
       return;
     }
-    setError(""); setName(""); setId(""); setIdTouched(false); setModel(""); setContextWindowTokens(""); setSupply("native"); setAccountId(""); setGatewayId("");
+    setName(""); setId(""); setIdTouched(false); setSubmitted(false); setOpenSeq((n) => n + 1); setModel(""); setContextWindowTokens(""); setSupply("native"); setAccountId(""); setGatewayId("");
     uncertainIdRef.current = null;
     lastRefreshSeqRef.current = catalogRefreshSeq;
     if (!invoke) return;
@@ -178,10 +185,10 @@ export function QuickDeriveIdentityDialog({
     setLoading(true);
     invoke<DeriveCatalogResponse>("core.identities.deriveCatalog", {})
       .then((res) => { if (!alive) return; setCatalog(res); setMode("harness"); setHarnessId(res.harnesses[0]?.id ?? ""); setSourceId(res.sources[0]?.id ?? ""); })
-      .catch((err) => alive && setError(formatVortexError(err)))
+      .catch((err) => alive && toast.push({ tone: "error", text: formatVortexError(err) }))
       .finally(() => alive && setLoading(false));
     return () => { alive = false; };
-  }, [open, invoke]);
+  }, [open, invoke, toast]);
 
   useEffect(() => {
     if (!open || !invoke || !catalogRefreshSeq || catalogRefreshSeq === lastRefreshSeqRef.current) return;
@@ -191,7 +198,6 @@ export function QuickDeriveIdentityDialog({
       .then((res) => {
         if (!alive) return;
         setCatalog(res);
-        setError("");
         if (preferredHarnessId && res.harnesses.some((h) => h.id === preferredHarnessId)) {
           setMode("harness");
           setHarnessId(preferredHarnessId);
@@ -248,7 +254,6 @@ export function QuickDeriveIdentityDialog({
   }, [allowedProtocols, compatibleGateways]);
 
   const applySource = (nextId: string, nextMode: "harness" | "identity") => {
-    setError("");
     if (nextMode === "harness") { setHarnessId(nextId); setSupply("native"); setAccountId(""); setGatewayId(""); setContextWindowTokens(""); return; }
     setSourceId(nextId);
     const src = catalog?.sources.find((s) => s.id === nextId);
@@ -275,19 +280,49 @@ export function QuickDeriveIdentityDialog({
 
   const handleSubmit = async () => {
     if (!invoke || submitting) return;
-    const trimmedName = name.trim(), trimmedId = id.trim();
-    if (!trimmedName) return setError(tr("shared.qderive.errName", "请填写新身份名称。"));
-    if (!trimmedId) return setError(tr("shared.launch.errNeedNewId", "请填写新身份 ID。"));
-    if (mode === "harness" && !harnessId) return setError(tr("shared.launch.errPickBase", "请选择父级基类引擎。"));
-    if (mode === "identity" && !sourceId) return setError(tr("shared.launch.errPickSource", "请选择要复制的源身份。"));
-    if (supply === "account" && !accountId) return setError(tr("shared.qderive.errAccount", "请选择官方账号。"));
-    if (supply === "gateway" && !gatewayId) return setError(tr("shared.qderive.errGateway", "请选择模型网关。"));
-    if (contextWindowState.invalid) {
-      return setError(
-        tr("shared.identity.contextWindowInvalid", "请输入正整数 token 数（如 200000 或 1M），或留空继承默认。"),
-      );
+    setSubmitted(true);
+    const trimmedName = name.trim();
+    if (!trimmedName) {
+      toast.push({ tone: "error", text: tr("shared.qderive.errName", "请填写新身份名称。") });
+      focusFormField(`${idPrefix}-name`);
+      return;
     }
-    setSubmitting(true); setError("");
+    const idCheck = validateHikooIdInput(id, { required: true, existingIds });
+    if (!idCheck.valid) {
+      toast.push({ tone: "error", text: idCheck.message });
+      focusFormField(`${idPrefix}-id`);
+      return;
+    }
+    const trimmedId = id.trim();
+    if (mode === "harness" && !harnessId) {
+      toast.push({ tone: "error", text: tr("shared.launch.errPickBase", "请选择父级基类引擎。") });
+      focusFormField(`${idPrefix}-source`);
+      return;
+    }
+    if (mode === "identity" && !sourceId) {
+      toast.push({ tone: "error", text: tr("shared.launch.errPickSource", "请选择要复制的源身份。") });
+      focusFormField(`${idPrefix}-source`);
+      return;
+    }
+    if (supply === "account" && !accountId) {
+      toast.push({ tone: "error", text: tr("shared.qderive.errAccount", "请选择官方账号。") });
+      focusFormField(`${idPrefix}-account`);
+      return;
+    }
+    if (supply === "gateway" && !gatewayId) {
+      toast.push({ tone: "error", text: tr("shared.qderive.errGateway", "请选择模型网关。") });
+      focusFormField(`${idPrefix}-gateway`);
+      return;
+    }
+    if (contextWindowState.invalid) {
+      toast.push({
+        tone: "error",
+        text: tr("shared.identity.contextWindowInvalid", "请输入正整数 token 数（如 200000 或 1M），或留空继承默认。"),
+      });
+      focusFormField(`${idPrefix}-ctx`);
+      return;
+    }
+    setSubmitting(true);
     const route = supply === "gateway" ? { mode: "gateway" as const, gatewayId } : supply === "account" ? { mode: "account" as const, accountId } : { mode: "native" as const };
     const allowModelOverride = activeCapabilities?.modelOverride !== false;
     const payload = {
@@ -321,7 +356,10 @@ export function QuickDeriveIdentityDialog({
         } catch { /* fall through to show ID_EXISTS warning */ }
       }
       if (!REJECT_CODES.has(String((err as Record<string, unknown> | null)?.code ?? ""))) uncertainIdRef.current = trimmedId;
-      setError(isDeriveIdExistsError(err) ? tr("shared.launch.idExistsWarn", "该 ID 已存在，请换一个。") : formatVortexError(err));
+      toast.push({
+        tone: "error",
+        text: isDeriveIdExistsError(err) ? tr("shared.launch.idExistsWarn", "该 ID 已存在，请换一个。") : formatVortexError(err),
+      });
     } finally { setSubmitting(false); }
   };
 
@@ -389,10 +427,31 @@ export function QuickDeriveIdentityDialog({
       </div>
     }>
       <div className="sp-qderive-form">
-        {error && <Notice tone="error" text={error} />}
-        <PaperSegmented size="small" ariaLabel={tr("shared.qderive.modeAria", "派生方式")} value={mode} onChange={(next) => { setMode(next); setError(""); applySource(next === "harness" ? harnessId : sourceId, next); }} options={[{ value: "harness", label: tr("shared.launch.comboTabCreate", "基于引擎新建") }, { value: "identity", label: tr("shared.launch.comboTabFork", "复制已有身份"), disabled: !(catalog?.sources.length) }]} />
-        <Field label={mode === "harness" ? tr("shared.identity.fieldParentBase", "基类引擎") : tr("shared.launch.forkSource", "源身份")} required>
-          <Select searchable disabled={loading || submitting} value={mode === "harness" ? harnessId : sourceId} onChange={(val) => applySource(val, mode)} options={mode === "harness" ? (catalog?.harnesses ?? []).map((h) => ({ value: h.id, label: h.name, description: h.targetId })) : (catalog?.sources ?? []).map((s) => ({ value: s.id, label: s.name, description: [s.targetId ?? s.harnessId, s.model].filter(Boolean).join(" · ") }))} />
+        <PaperSegmented size="small" ariaLabel={tr("shared.qderive.modeAria", "派生方式")} value={mode} onChange={(next) => { setMode(next); applySource(next === "harness" ? harnessId : sourceId, next); }} options={[{ value: "harness", label: tr("shared.launch.comboTabCreate", "基于引擎新建") }, { value: "identity", label: tr("shared.launch.comboTabFork", "复制已有身份"), disabled: !(catalog?.sources.length) }]} />
+        <Field
+          label={mode === "harness" ? tr("shared.identity.fieldParentBase", "基类引擎") : tr("shared.launch.forkSource", "源身份")}
+          htmlFor={`${idPrefix}-source`}
+          messageId={`${idPrefix}-source-msg`}
+          reserveMessageSlot={1}
+          error={
+            submitted && mode === "harness" && !harnessId
+              ? tr("shared.launch.errPickBase", "请选择父级基类引擎。")
+              : submitted && mode === "identity" && !sourceId
+                ? tr("shared.launch.errPickSource", "请选择要复制的源身份。")
+                : undefined
+          }
+          required
+        >
+          <Select
+            id={`${idPrefix}-source`}
+            searchable
+            disabled={loading || submitting}
+            invalid={Boolean(submitted && ((mode === "harness" && !harnessId) || (mode === "identity" && !sourceId)))}
+            ariaDescribedBy={submitted && ((mode === "harness" && !harnessId) || (mode === "identity" && !sourceId)) ? `${idPrefix}-source-msg` : undefined}
+            value={mode === "harness" ? harnessId : sourceId}
+            onChange={(val) => applySource(val, mode)}
+            options={mode === "harness" ? (catalog?.harnesses ?? []).map((h) => ({ value: h.id, label: h.name, description: h.targetId })) : (catalog?.sources ?? []).map((s) => ({ value: s.id, label: s.name, description: [s.targetId ?? s.harnessId, s.model].filter(Boolean).join(" · ") }))}
+          />
           {!loading && catalog && mode === "harness" && catalog.harnesses.length === 0 && onScanHarness && (
             <div className="sp-empty-scan-bar" role="status">
               <span className="sp-empty-scan-bar-text" title={tr("shared.identity.emptyScanHint", "扫描并一键启用电脑上已装的 AI 工具，完成后会自动回到这份草稿并帮你选中。")}>
@@ -410,18 +469,88 @@ export function QuickDeriveIdentityDialog({
           )}
         </Field>
         <div className="sp-qderive-row">
-          <Field label={tr("shared.identity.fieldName", "显示名称")} required><input className="sp-input" data-drawer-autofocus value={name} disabled={submitting} placeholder={tr("shared.identity.fieldNamePh", "例如 架构评审员")} onChange={(e) => { setName(e.target.value); setError(""); }} /></Field>
-          <Field label={tr("shared.identity.fieldId", "身份 ID")} required><input className="sp-input sp-mono" value={id} disabled={submitting} onChange={(e) => { setIdTouched(true); uncertainIdRef.current = null; setId(e.target.value); setError(""); }} /></Field>
+          <Field
+            label={tr("shared.identity.fieldName", "显示名称")}
+            htmlFor={`${idPrefix}-name`}
+            required
+            reserveMessageSlot={2}
+            error={submitted && !name.trim() ? tr("shared.qderive.errName", "请填写新身份名称。") : undefined}
+          >
+            <input
+              id={`${idPrefix}-name`}
+              className="sp-input"
+              data-drawer-autofocus=""
+              value={name}
+              disabled={submitting}
+              aria-invalid={(submitted && !name.trim()) || undefined}
+              placeholder={tr("shared.identity.fieldNamePh", "例如 架构评审员")}
+              onChange={(e) => { setName(e.target.value); }}
+            />
+          </Field>
+          <ResourceIdField
+            id={`${idPrefix}-id`}
+            label={tr("shared.identity.fieldId", "身份 ID")}
+            value={id}
+            onChange={(next) => { uncertainIdRef.current = null; setId(next); }}
+            existingIds={existingIds}
+            required
+            disabled={submitting}
+            showEmptyError={submitted}
+            manual={idTouched}
+            onManualChange={setIdTouched}
+            resetKey={`qderive-${openSeq}`}
+          />
         </div>
         <Field label={tr("shared.identity.fieldSupply", "账号与模型供给")}>
-          <PaperSegmented size="small" ariaLabel={tr("shared.identity.fieldSupply", "账号与模型供给")} value={supply} onChange={(next) => { setSupply(next); setError(""); }} options={[{ value: "native", label: tr("shared.identity.supplyNative", "本机原生") }, { value: "account", label: tr("shared.identity.supplyAccount", "官方账号"), disabled: matchingAccounts.length === 0 }, { value: "gateway", label: tr("shared.identity.supplyGateway", "万径通模型组"), disabled: compatibleGateways.length === 0 }]} />
+          <PaperSegmented size="small" ariaLabel={tr("shared.identity.fieldSupply", "账号与模型供给")} value={supply} onChange={(next) => { setSupply(next); }} options={[{ value: "native", label: tr("shared.identity.supplyNative", "本机原生") }, { value: "account", label: tr("shared.identity.supplyAccount", "官方账号"), disabled: matchingAccounts.length === 0 }, { value: "gateway", label: tr("shared.identity.supplyGateway", "万径通模型组"), disabled: compatibleGateways.length === 0 }]} />
         </Field>
-        {supply === "account" && <Field label={tr("shared.identity.fieldAccount", "官方账号")} required><Select disabled={submitting} value={accountId} onChange={(val) => { setAccountId(val); setError(""); }} options={matchingAccounts.map((a) => ({ value: a.id, label: a.label }))} placeholder={tr("shared.identity.selectAccountPh", "选择官方账号…")} /></Field>}
-        {supply === "gateway" && <Field label={tr("shared.identity.fieldGateway", "选择模型组")} required><Select searchable disabled={submitting} value={gatewayId} onChange={(val) => { setGatewayId(val); setError(""); }} options={gatewayOptions} placeholder={tr("shared.identity.selectGatewayPh", "选择一个万径通模型组…")} /></Field>}
+        {supply === "account" && (
+          <Field
+            label={tr("shared.identity.fieldAccount", "官方账号")}
+            htmlFor={`${idPrefix}-account`}
+            messageId={`${idPrefix}-account-msg`}
+            reserveMessageSlot={1}
+            error={submitted && !accountId ? tr("shared.qderive.errAccount", "请选择官方账号。") : undefined}
+            required
+          >
+            <Select
+              id={`${idPrefix}-account`}
+              disabled={submitting}
+              invalid={Boolean(submitted && !accountId)}
+              ariaDescribedBy={submitted && !accountId ? `${idPrefix}-account-msg` : undefined}
+              value={accountId}
+              onChange={(val) => { setAccountId(val); }}
+              options={matchingAccounts.map((a) => ({ value: a.id, label: a.label }))}
+              placeholder={tr("shared.identity.selectAccountPh", "选择官方账号…")}
+            />
+          </Field>
+        )}
+        {supply === "gateway" && (
+          <Field
+            label={tr("shared.identity.fieldGateway", "选择模型组")}
+            htmlFor={`${idPrefix}-gateway`}
+            messageId={`${idPrefix}-gateway-msg`}
+            reserveMessageSlot={1}
+            error={submitted && !gatewayId ? tr("shared.qderive.errGateway", "请选择模型网关。") : undefined}
+            required
+          >
+            <Select
+              id={`${idPrefix}-gateway`}
+              searchable
+              disabled={submitting}
+              invalid={Boolean(submitted && !gatewayId)}
+              ariaDescribedBy={submitted && !gatewayId ? `${idPrefix}-gateway-msg` : undefined}
+              value={gatewayId}
+              onChange={(val) => { setGatewayId(val); }}
+              options={gatewayOptions}
+              placeholder={tr("shared.identity.selectGatewayPh", "选择一个万径通模型组…")}
+            />
+          </Field>
+        )}
         <div className="sp-qderive-row">
           <ModelOverrideField
             value={modelOverrideUnsupported ? "" : model}
-            onChange={(val) => { setModel(val); setError(""); }}
+            onChange={(val) => { setModel(val); }}
             candidates={modelData.candidates}
             grouping={modelData.grouping}
             defaultModelHint={supply === "gateway" ? preferredGwDefault : activeHarnessRecord?.defaultModel}
@@ -441,8 +570,9 @@ export function QuickDeriveIdentityDialog({
             modelOverride={activeCapabilities?.modelOverride}
           />
           <ContextWindowOverrideField
+            id={`${idPrefix}-ctx`}
             value={contextWindowTokens}
-            onChange={(val) => { setContextWindowTokens(val); setError(""); }}
+            onChange={(val) => { setContextWindowTokens(val); }}
             capabilities={activeCapabilities}
             supplyMode={supply}
             inheritedTokens={inheritedContext?.tokens}

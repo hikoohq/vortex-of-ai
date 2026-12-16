@@ -18,7 +18,7 @@ import type {
   TerminalSessionInfo,
 } from "@hikoo-core/ai-law-contracts";
 import { tr } from "@hikoo-core/ai-weaver-ui";
-import { formatVortexError, useUiBridge, useUiEvent, useUiLocale } from "@hikoo-core/ai-weaver-ui/react";
+import { formatVortexError, usePaperToast, useUiBridge, useUiEvent, useUiLocale } from "@hikoo-core/ai-weaver-ui/react";
 import {
   TERMINAL_DEFAULT_FONT_SIZE,
   TerminalPanel,
@@ -113,6 +113,7 @@ export function TerminalDock({
   const isOverlay = mode === "overlay";
   const bridge = useUiBridge();
   const locale = useUiLocale();
+  const toast = usePaperToast();
   const zh = isZhLocale(locale);
   const panelRef = useRef<TerminalPanelHandle | null>(null);
   const shellRef = useRef<HTMLDivElement | null>(null);
@@ -139,7 +140,6 @@ export function TerminalDock({
   const [dockError, setDockError] = useState<string | null>(null);
   const [terminalCaps, setTerminalCaps] = useState<TerminalAppsResult | null>(null);
   const [openingExternal, setOpeningExternal] = useState(false);
-  const [externalNotice, setExternalNotice] = useState<string | null>(null);
   const embeddedSupported = terminalCaps?.embeddedSupported ?? bridge?.platform !== "win32";
   const externalApps = terminalCaps?.apps ?? EMPTY_TERMINAL_APPS;
   const defaultExternalApp = terminalCaps?.defaultApp ?? null;
@@ -677,38 +677,48 @@ export function TerminalDock({
   const handleOpenSystemExternal = useCallback(async () => {
     if (!bridge || openingExternal) return;
     setOpeningExternal(true);
-    setDockError(null);
-    setExternalNotice(null);
     try {
       await coreCall(bridge, "terminal.openExternal", externalLaunchDir ? { cwd: externalLaunchDir } : {});
-      setExternalNotice(
-        preferredExternalApp
+      toast.push({
+        id: "sky-terminal-external",
+        tone: "ok",
+        text: preferredExternalApp
           ? tr("sky.terminal.openedExternalNamed", "已在外部终端（{app}）打开。", {
               app: preferredExternalApp.name,
             })
           : tr("sky.terminal.openedExternalGeneric", "已在系统外部终端打开。"),
-      );
+      });
     } catch (error) {
-      reportError(error);
+      const msg = formatVortexError(error);
+      toast.push({ id: "sky-terminal-external", tone: "error", text: msg });
+      onError?.(msg);
     } finally {
       setOpeningExternal(false);
     }
-  }, [bridge, externalLaunchDir, openingExternal, preferredExternalApp, reportError]);
+  }, [bridge, externalLaunchDir, onError, openingExternal, preferredExternalApp, toast]);
 
   const handleOpenExternal = useCallback(
     (terminalId: string) => {
       if (!bridge) return;
-      void coreCall(bridge, "terminal.openExternal", { terminalId }).catch(reportError);
+      void coreCall(bridge, "terminal.openExternal", { terminalId }).catch((error) => {
+        const msg = formatVortexError(error);
+        toast.push({ id: "sky-terminal-external", tone: "error", text: msg });
+        onError?.(msg);
+      });
     },
-    [bridge, reportError],
+    [bridge, onError, toast],
   );
 
   const handleOpenExternalUrl = useCallback(
     (url: string) => {
       if (!bridge?.openExternal) return;
-      void bridge.openExternal(url).catch(reportError);
+      void bridge.openExternal(url).catch((error) => {
+        const msg = formatVortexError(error);
+        toast.push({ id: "sky-terminal-external", tone: "error", text: msg });
+        onError?.(msg);
+      });
     },
-    [bridge, reportError],
+    [bridge, onError, toast],
   );
 
   const handleFontSizeChange = useCallback((next: number) => {
@@ -959,11 +969,6 @@ export function TerminalDock({
                       "sky.terminal.noExternalDetected",
                       "未检测到可用的 Windows Terminal 或 PowerShell，请先安装后重试。",
                     )}
-                  </p>
-                )}
-                {externalNotice && (
-                  <p className="sky-term-unsupported-status" role="status">
-                    {externalNotice}
                   </p>
                 )}
               </div>

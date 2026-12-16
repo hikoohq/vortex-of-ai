@@ -5,8 +5,34 @@ import { useUiLocale } from "./bridge.js";
 import { Button } from "./controls.js";
 import { Field } from "./inputs.js";
 import { PaperCombobox, type PaperComboboxEntry } from "./paper-combobox.js";
+import { usePaperToast } from "./paper-toast.js";
 
 export const DEFAULT_MARKET_CATEGORY_PRESETS = OFFICIAL_MARKET_CATEGORIES;
+
+const MARKET_CATEGORY_I18N_KEYS: Readonly<Record<string, string>> = {
+  "秘书": "shared.market.cat.secretary",
+  "忆庭": "shared.market.cat.historian",
+  "协作管理": "shared.market.cat.coordination",
+  "知识沉淀": "shared.market.cat.knowledge",
+  "研发": "shared.market.cat.rnd",
+  "架构": "shared.market.cat.architecture",
+  "工程": "shared.market.cat.engineering",
+  "设计": "shared.market.cat.design",
+  "产品": "shared.market.cat.product",
+  "审校": "shared.market.cat.review",
+  "运维": "shared.market.cat.ops",
+  "测试": "shared.market.cat.testing",
+  "模型网关": "shared.market.cat.gateway",
+  "外部渠道": "shared.market.cat.channel",
+  "Harness 适配器": "shared.market.cat.adapter",
+  "通用": "shared.market.cat.general",
+};
+
+/** Display-only localized label for official market category tokens; stored values stay canonical. */
+export function formatMarketCategoryLabel(category: string): string {
+  const key = MARKET_CATEGORY_I18N_KEYS[category];
+  return key ? tr(key, category) : category;
+}
 
 export function normalizeTokenList(
   raw: readonly string[],
@@ -54,6 +80,9 @@ export interface TokenListInputProps {
   /** When false, only entries present in `options` or `presets` may be committed (e.g. official market shelf categories). */
   allowCustom?: boolean;
   disabled?: boolean;
+  invalid?: boolean;
+  ariaDescribedBy?: string;
+  formatLabel?: (value: string) => string;
   tone?: "category" | "user";
   className?: string;
 }
@@ -75,34 +104,57 @@ export function TokenListInput({
   maxQuickPresets = 12,
   allowCustom = true,
   disabled = false,
+  invalid = false,
+  ariaDescribedBy,
+  formatLabel,
   tone = "user",
   className = "",
 }: TokenListInputProps) {
-  useUiLocale();
+  const locale = useUiLocale();
+  const toast = usePaperToast();
   const autoId = useId();
   const inputId = id ?? autoId;
   const [draft, setDraft] = useState("");
-  const [feedback, setFeedback] = useState("");
+  const labelOf = (val: string) => (formatLabel ? formatLabel(val) : val);
 
   const availableOptions = useMemo(() => {
     const chosen = new Set(values);
-    const merged: PaperComboboxEntry[] = [...options];
-    for (const preset of presets) merged.push(preset);
-    return merged.filter((entry) => !chosen.has(typeof entry === "string" ? entry : entry.value));
-  }, [options, presets, values]);
+    const merged: PaperComboboxEntry[] = [];
+    const seen = new Set<string>();
+    for (const entry of options) {
+      const val = typeof entry === "string" ? entry : entry.value;
+      if (chosen.has(val) || seen.has(val)) continue;
+      seen.add(val);
+      merged.push(typeof entry === "string" ? (formatLabel ? formatLabel(entry) : entry) : entry);
+    }
+    for (const preset of presets) {
+      if (chosen.has(preset) || seen.has(preset)) continue;
+      seen.add(preset);
+      merged.push(formatLabel ? formatLabel(preset) : preset);
+    }
+    return merged;
+  }, [options, presets, values, formatLabel, locale]);
 
   const quickPresets = useMemo(
     () => presets.filter((item) => !values.includes(item)),
     [presets, values],
   );
 
-  const allowedSet = useMemo(() => {
-    if (allowCustom) return null;
-    const set = new Set<string>();
-    for (const entry of options) set.add(typeof entry === "string" ? entry : entry.value);
-    for (const preset of presets) set.add(preset);
-    return set;
-  }, [allowCustom, options, presets]);
+  const { allowedSet, labelToValue } = useMemo(() => {
+    const map = new Map<string, string>();
+    const set = allowCustom ? null : new Set<string>();
+    for (const entry of options) {
+      const val = typeof entry === "string" ? entry : entry.value;
+      const lbl = typeof entry === "string" ? (formatLabel ? formatLabel(entry) : entry) : (entry.label ?? val);
+      set?.add(val);
+      map.set(lbl.toLowerCase(), val);
+    }
+    for (const preset of presets) {
+      set?.add(preset);
+      map.set((formatLabel ? formatLabel(preset) : preset).toLowerCase(), preset);
+    }
+    return { allowedSet: set, labelToValue: map };
+  }, [allowCustom, options, presets, formatLabel, locale]);
 
   const atLimit = values.length >= maxItems;
 
@@ -115,7 +167,8 @@ export function TokenListInput({
     }
     let next = [...values];
     let lastReason: string | undefined;
-    for (const part of parts) {
+    for (const rawPart of parts) {
+      const part = labelToValue.get(rawPart.toLowerCase()) ?? rawPart;
       if (allowedSet && !allowedSet.has(part)) {
         lastReason = "not-allowed";
         continue;
@@ -127,26 +180,38 @@ export function TokenListInput({
     if (next.length !== values.length) {
       onChange(next);
       setDraft("");
-      setFeedback(
-        lastReason === "not-allowed"
-          ? tr("shared.tags.officialOnly", "仅支持从预设官方分类选项中选择。")
-          : "",
-      );
+      if (lastReason === "not-allowed") {
+        toast.push({
+          id: "token-list-input-warn",
+          tone: "warn",
+          text: tr("shared.tags.officialOnly", "仅支持从预设官方分类选项中选择。"),
+        });
+      }
     } else if (lastReason === "not-allowed") {
-      setFeedback(tr("shared.tags.officialOnly", "仅支持从预设官方分类选项中选择。"));
+      toast.push({
+        id: "token-list-input-warn",
+        tone: "warn",
+        text: tr("shared.tags.officialOnly", "仅支持从预设官方分类选项中选择。"),
+      });
     } else if (lastReason === "limit") {
-      setFeedback(tr("shared.tags.limit", "最多只能添加 {max} 项。", { max: maxItems }));
+      toast.push({
+        id: "token-list-input-warn",
+        tone: "warn",
+        text: tr("shared.tags.limit", "最多只能添加 {max} 项。", { max: maxItems }),
+      });
     } else if (lastReason === "too-long") {
-      setFeedback(tr("shared.tags.tooLong", "单条长度不超过 {max} 字。", { max: maxLength }));
+      toast.push({
+        id: "token-list-input-warn",
+        tone: "warn",
+        text: tr("shared.tags.tooLong", "单条长度不超过 {max} 字。", { max: maxLength }),
+      });
     } else {
       setDraft("");
-      setFeedback("");
     }
   };
 
   const remove = (target: string) => {
     if (disabled) return;
-    setFeedback("");
     onChange(values.filter((item) => item !== target));
   };
 
@@ -156,71 +221,68 @@ export function TokenListInput({
     <div className={`sp-token-input${className ? ` ${className}` : ""}`}>
       {values.length > 0 && (
         <div className="sp-tags">
-          {values.map((item) => (
-            <span className={`${tokenClass} sp-tag-chip`} key={item}>
-              <span title={item}>{item}</span>
-              {!disabled && (
+          {values.map((item) => {
+            const display = labelOf(item);
+            return (
+              <span className={`${tokenClass} sp-tag-chip`} key={item}>
+                <span title={display}>{display}</span>
                 <button
                   type="button"
                   className="sp-tag-remove"
-                  aria-label={tr("shared.tags.remove", "移除 {item}", { item })}
+                  disabled={disabled}
+                  aria-label={tr("shared.tags.remove", "移除 {item}", { item: display })}
                   onClick={() => remove(item)}
                 >
                   ×
                 </button>
-              )}
-            </span>
-          ))}
+              </span>
+            );
+          })}
         </div>
       )}
-      {!disabled && (
-        <div className="sp-token-input-row">
-          <PaperCombobox
-            id={inputId}
-            value={draft}
-            options={availableOptions}
-            onChange={(val) => {
-              setDraft(val);
-              if (feedback) setFeedback("");
-            }}
-            onCommit={commit}
-            placeholder={
-              atLimit
-                ? tr("shared.tags.limitReached", "已达上限（{max} 项）", { max: maxItems })
-                : (placeholder ?? tr("shared.tags.placeholder", "输入或选择后按回车添加"))
-            }
-            ariaLabel={ariaLabel}
-            maxLength={maxLength}
-            disabled={disabled || atLimit}
-            size="small"
-          />
-          <Button
-            size="small"
-            disabled={disabled || atLimit || !draft.trim()}
-            onClick={() => commit(draft)}
-          >
-            {addLabel ?? tr("shared.tags.add", "添加")}
-          </Button>
-        </div>
-      )}
-      {!disabled && !atLimit && quickPresets.length > 0 && (
+      <div className="sp-token-input-row">
+        <PaperCombobox
+          id={inputId}
+          value={draft}
+          options={availableOptions}
+          onChange={(val) => {
+            setDraft(val);
+          }}
+          onCommit={commit}
+          placeholder={
+            atLimit
+              ? tr("shared.tags.limitReached", "已达上限（{max} 项）", { max: maxItems })
+              : (placeholder ?? tr("shared.tags.placeholder", "输入或选择后按回车添加"))
+          }
+          ariaLabel={ariaLabel}
+          ariaInvalid={invalid || undefined}
+          ariaDescribedBy={ariaDescribedBy}
+          maxLength={maxLength}
+          disabled={disabled || atLimit}
+          size="small"
+        />
+        <Button
+          size="small"
+          disabled={disabled || atLimit || !draft.trim()}
+          onClick={() => commit(draft)}
+        >
+          {addLabel ?? tr("shared.tags.add", "添加")}
+        </Button>
+      </div>
+      {!atLimit && quickPresets.length > 0 && (
         <div className="sp-token-presets">
           {quickPresets.slice(0, maxQuickPresets).map((preset) => (
             <button
               key={preset}
               type="button"
               className="paper-chip sp-token-preset"
+              disabled={disabled}
               onClick={() => commit(preset)}
             >
-              + {preset}
+              + {labelOf(preset)}
             </button>
           ))}
         </div>
-      )}
-      {feedback && (
-        <p className="sp-tag-editor-status" data-tone="error" role="status">
-          {feedback}
-        </p>
       )}
     </div>
   );
@@ -282,11 +344,14 @@ export function MarketCategoryList({
         )}
         {clean.length > 0 ? (
           <div className="sp-tags">
-            {clean.map((cat) => (
-              <span className="sp-tag sp-tag--category" key={cat} title={cat}>
-                {cat}
-              </span>
-            ))}
+            {clean.map((cat) => {
+              const display = formatMarketCategoryLabel(cat);
+              return (
+                <span className="sp-tag sp-tag--category" key={cat} title={display}>
+                  {display}
+                </span>
+              );
+            })}
           </div>
         ) : (
           <span className="sp-tag-editor-empty">
@@ -349,15 +414,14 @@ function UserTagEditorInner({
   const fieldId = useId();
   const [saving, setSaving] = useState(false);
   const [pending, setPending] = useState<string[] | null>(null);
-  const [status, setStatus] = useState<{ tone: "ok" | "error"; text: string } | null>(null);
   const incoming = useMemo(() => sanitizeDisplayTokens(userTags), [userTags]);
   const displayed = pending ?? incoming;
   const overLimit = displayed.length > maxItems;
   const hasTooLong = displayed.some((item) => item.length > 40);
   const title = label ?? tr("shared.tags.userTags", "我的标签");
+  const toast = usePaperToast();
   const resolvedHint = hint ?? tr("shared.tags.userTagsHint", "仅本机生效，升级不覆盖、导出不外泄。");
   const resolvedPlaceholder = placeholder ?? tr("shared.tags.userTagsPlaceholder", "添加本机标签（如 主力、前端常用）…");
-  const savingText = tr("shared.tags.saving", "正在保存本机标签…");
   const savedText = tr("shared.tags.savedInstant", "已即时保存到本机");
   const failedText = tr("shared.tag.failed", "标签没有保存，请重试。");
 
@@ -379,19 +443,18 @@ function UserTagEditorInner({
     if (!onSave || saving) return;
     if (next.length > maxItems || next.some((item) => item.length > 40)) {
       setPending(next);
-      setStatus(null);
       return;
     }
     setPending(next);
     setSaving(true);
-    setStatus(null);
     try {
       await onSave(next);
       setPending(null);
-      setStatus({ tone: "ok", text: savedText });
+      toast.push({ id: `user-tags-${fieldId}`, tone: "ok", text: savedText });
     } catch (err) {
       setPending(null);
-      setStatus({
+      toast.push({
+        id: `user-tags-${fieldId}`,
         tone: "error",
         text: err instanceof Error ? err.message : failedText,
       });
@@ -400,14 +463,12 @@ function UserTagEditorInner({
     }
   };
 
-  const statusTone = saving ? "info" : limitWarning ? "error" : (status?.tone ?? "info");
-  const statusText = saving ? savingText : (limitWarning ?? status?.text);
-
   return (
     <Field
       label={title}
       htmlFor={fieldId}
       hint={resolvedHint}
+      error={limitWarning ?? undefined}
       className={`sp-dual-field sp-dual-field--user${className ? ` ${className}` : ""}`}
     >
       <TokenListInput
@@ -422,11 +483,6 @@ function UserTagEditorInner({
         disabled={saving}
         tone="user"
       />
-      {statusText && (
-        <p className="sp-tag-editor-status" data-tone={statusTone} role="status">
-          {statusText}
-        </p>
-      )}
     </Field>
   );
 }

@@ -22,6 +22,7 @@ import {
   type MarketProvenance,
   type WorkbenchOpenTuiInput,
 } from "@hikoo-core/ai-law-contracts";
+import { normalizeHikooIdInput, slugifyHikooId } from "../../hikoo-id.js";
 import { tr } from "../../i18n.js";
 import { resolveDerivedInheritedBaseDefaults } from "../cascading-model-model.js";
 import { extractMarketCategories } from "../asset-origin.js";
@@ -1116,20 +1117,11 @@ export function suggestForkedIdentityId(
   existingIds: ReadonlySet<string>,
 ): string {
   const cleanPart = (raw: string, fallback: string) =>
-    raw
-      .trim()
-      .toLocaleLowerCase()
-      .replace(/[^a-z0-9_-]+/g, "-")
-      .replace(/^-+|-+$/g, "")
-      .slice(0, 24) || fallback;
-  const base = `${cleanPart(sourceId, "identity")}-${cleanPart(suffix, "combo")}`.replace(/-+/g, "-").slice(0, 48);
-  const safeBase = /^[a-z0-9]/.test(base) ? base : `id-${base}`;
-  if (!existingIds.has(safeBase)) return safeBase;
-  for (let i = 2; i < 1000; i += 1) {
-    const candidate = `${safeBase.slice(0, 44)}-${i}`;
-    if (!existingIds.has(candidate)) return candidate;
-  }
-  return `${safeBase.slice(0, 40)}-${Date.now().toString(36)}`;
+    normalizeHikooIdInput(raw.replace(/[^a-zA-Z0-9-]+/g, "-")).slice(0, 24) || fallback;
+  return slugifyHikooId(`${cleanPart(sourceId, "identity")}-${cleanPart(suffix, "combo")}`, {
+    existingIds,
+    maxLength: 48,
+  });
 }
 
 export function formatShortDirectoryName(cwd: string | undefined): string {

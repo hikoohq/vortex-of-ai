@@ -1,12 +1,15 @@
 import { useEffect, useId, useMemo, useRef, useState, type FormEvent, type ReactNode } from "react";
 import { isValidHikooId, OFFICIAL_MARKET_CATEGORIES } from "@hikoo-core/ai-law-contracts";
+import { validateHikooIdInput } from "../hikoo-id.js";
 import { tr } from "../i18n.js";
 import { sound } from "../sound.js";
 import { useUiBridge, useUiLocale } from "./bridge.js";
 import { Button, Notice } from "./controls.js";
-import { normalizeTokenList, TokenListInput, UserTagEditor } from "./dual-tag-fields.js";
+import { formatMarketCategoryLabel, normalizeTokenList, TokenListInput, UserTagEditor } from "./dual-tag-fields.js";
 import { formatVortexError } from "./errors.js";
-import { Field } from "./inputs.js";
+import { Field, focusFormField } from "./inputs.js";
+import { usePaperToast } from "./paper-toast.js";
+import { ResourceIdField } from "./resource-id-field.js";
 import { Drawer } from "./surfaces.js";
 
 const EMPTY_STRINGS: readonly string[] = [];
@@ -84,6 +87,7 @@ export function DownloadCategoryDialog({
   onConfirm,
 }: DownloadCategoryDialogProps) {
   useUiLocale();
+  const toast = usePaperToast();
   const idFieldId = useId();
   const showIdInput = allowRenameId ?? Boolean(localIdSuggestion);
   const suggestedId = useMemo(
@@ -97,7 +101,8 @@ export function DownloadCategoryDialog({
   const [userTags, setUserTags] = useState<string[]>([]);
   const [localId, setLocalId] = useState("");
   const [submitting, setSubmitting] = useState(false);
-  const [error, setError] = useState("");
+  const [submitted, setSubmitted] = useState(false);
+  const [openSeq, setOpenSeq] = useState(0);
   const wasOpenRef = useRef(false);
 
   useEffect(() => {
@@ -106,33 +111,26 @@ export function DownloadCategoryDialog({
     if (!opening) return;
     setUserTags(normalizeTokenList(defaultUserTags, 32));
     setLocalId(suggestedId);
-    setError("");
+    setSubmitted(false);
+    setOpenSeq((n) => n + 1);
     setSubmitting(false);
   }, [open, suggestedId, defaultUserTags]);
 
   const trimmedId = localId.trim();
-  const idConflict = showIdInput && Boolean(trimmedId) && existingSet.has(trimmedId);
-  const idInvalid = showIdInput && Boolean(trimmedId) && !isValidHikooId(trimmedId);
 
   const handleSubmit = async (event: FormEvent) => {
     event.preventDefault();
     if (submitting) return;
+    setSubmitted(true);
     if (showIdInput) {
-      if (!trimmedId) {
-        setError(tr("shared.market.downloadIdRequired", "请填写本地标识 ID。"));
-        return;
-      }
-      if (idInvalid) {
-        setError(tr("shared.market.downloadIdInvalid", "本地 ID 需以小写字母或数字开头，仅含小写字母、数字与连字符 -，且不能使用保留名。"));
-        return;
-      }
-      if (idConflict) {
-        setError(tr("shared.market.downloadIdConflict", "本地已存在标识「{id}」，请更换名称以避免覆盖。", { id: trimmedId }));
+      const idCheck = validateHikooIdInput(localId, { required: true, existingIds: existingSet });
+      if (!idCheck.valid) {
+        toast.push({ tone: "error", text: idCheck.message });
+        focusFormField(idFieldId);
         return;
       }
     }
     setSubmitting(true);
-    setError("");
     try {
       await onConfirm({
         userTags: normalizeTokenList(userTags, 32),
@@ -141,7 +139,7 @@ export function DownloadCategoryDialog({
       sound.play("stamp");
       onClose();
     } catch (err) {
-      setError(formatVortexError(err));
+      toast.push({ tone: "error", text: formatVortexError(err) });
     } finally {
       setSubmitting(false);
     }
@@ -173,9 +171,7 @@ export function DownloadCategoryDialog({
             </span>
             {cleanMarketCats.length > 0 && (
               <span className="sp-tags">
-                {cleanMarketCats.map((cat) => (
-                  <span className="sp-tag sp-tag--category" key={cat}>{cat}</span>
-                ))}
+                {cleanMarketCats.map((cat) => <span className="sp-tag sp-tag--category" key={cat}>{formatMarketCategoryLabel(cat)}</span>)}
               </span>
             )}
           </div>
@@ -190,31 +186,9 @@ export function DownloadCategoryDialog({
         />
 
         {showIdInput && (
-          <Field
-            label={tr("shared.market.localIdLabel", "本地保存标识（ID）")}
-            required
-            htmlFor={idFieldId}
-            error={
-              idConflict
-                ? tr("shared.market.downloadIdConflictShort", "该本地 ID 已存在，请调整后再下载。")
-                : idInvalid
-                  ? tr("shared.market.downloadIdInvalid", "本地 ID 需以小写字母或数字开头，仅含小写字母、数字与连字符 -，且不能使用保留名。")
-                  : undefined
-            }
-            hint={tr("shared.market.localIdHint", "仅用于本机目录命名，不改变上游追踪关系。")}
-          >
-            <input
-              id={idFieldId}
-              className="sp-input"
-              value={localId}
-              maxLength={64}
-              disabled={submitting}
-              onChange={(e) => {
-                setLocalId(e.target.value);
-                if (error) setError("");
-              }}
-            />
-          </Field>
+          <ResourceIdField id={idFieldId} label={tr("shared.market.localIdLabel", "本地保存标识（ID）")} value={localId} onChange={setLocalId}
+            existingIds={existingSet} required disabled={submitting} showEmptyError={submitted} resetKey={`dl-${openSeq}-${suggestedId}`}
+            hint={tr("shared.market.localIdHint", "仅用于本机目录命名，不改变上游追踪关系。")} />
         )}
 
         <UserTagEditor
@@ -234,21 +208,9 @@ export function DownloadCategoryDialog({
 
         {children && <div className="sp-market-domain-slot">{children}</div>}
 
-        {error && <Notice tone="error" text={error} />}
-
         <div className="sp-form-actions">
-          <Button size="small" disabled={submitting} onClick={onClose}>
-            {tr("shared.feedback.cancel", "取消")}
-          </Button>
-          <Button
-            size="small"
-            variant="primary"
-            type="submit"
-            busy={submitting}
-            disabled={idConflict || idInvalid}
-          >
-            {confirmLabel ?? tr("shared.market.downloadConfirm", "确认下载到本地")}
-          </Button>
+          <Button size="small" disabled={submitting} onClick={onClose}>{tr("shared.feedback.cancel", "取消")}</Button>
+          <Button size="small" variant="primary" type="submit" busy={submitting}>{confirmLabel ?? tr("shared.market.downloadConfirm", "确认下载到本地")}</Button>
         </div>
       </form>
     </Drawer>
@@ -299,12 +261,6 @@ export interface PublishCategoryDialogProps {
   ) => Promise<PublishCategoryReceipt | void> | PublishCategoryReceipt | void;
 }
 
-const DEFAULT_STRIPPED_ITEMS = [
-  "我的标签（userTags）",
-  "本地 Fork 追踪头（x-hikoo-market）",
-  "全部 Vault 密钥、API Key 与敏感凭据",
-] as const;
-
 /**
  * Shared drawer invoked ONLY when exporting/packaging a resource for Market of AI.
  * Strictly separates market shelf classification from private userTags and honestly describes
@@ -324,7 +280,7 @@ export function PublishCategoryDialog({
   initialMarketTags = EMPTY_STRINGS,
   defaultOutputDir = "",
   showOutputDir = true,
-  strippedItems = DEFAULT_STRIPPED_ITEMS,
+  strippedItems,
   confirmLabel,
   fixed = true,
   children,
@@ -332,11 +288,18 @@ export function PublishCategoryDialog({
 }: PublishCategoryDialogProps) {
   useUiLocale();
   const bridge = useUiBridge();
+  const toast = usePaperToast();
   const catId = useId();
+  const catMsgId = `${catId}-msg`;
   const versionId = useId();
   const descId = useId();
   const tagsId = useId();
   const dirId = useId();
+  const resolvedStrippedItems = strippedItems ?? [
+    tr("shared.market.publishStripUserTags", "我的标签（userTags）"),
+    tr("shared.market.publishStripForkHeader", "本地 Fork 追踪头（x-hikoo-market）"),
+    tr("shared.market.publishStripVaultSecrets", "全部 Vault 密钥、API Key 与敏感凭据"),
+  ];
 
   const [marketCategories, setMarketCategories] = useState<string[]>([]);
   const [version, setVersion] = useState(initialVersion);
@@ -344,7 +307,8 @@ export function PublishCategoryDialog({
   const [marketTags, setMarketTags] = useState<string[]>([]);
   const [outputDir, setOutputDir] = useState(defaultOutputDir);
   const [submitting, setSubmitting] = useState(false);
-  const [error, setError] = useState("");
+  const [catError, setCatError] = useState<string | undefined>(undefined);
+  const [versionError, setVersionError] = useState<string | undefined>(undefined);
   const [receipt, setReceipt] = useState<PublishCategoryReceipt | null>(null);
   const [copiedKey, setCopiedKey] = useState("");
   const wasOpenRef = useRef(false);
@@ -365,7 +329,8 @@ export function PublishCategoryDialog({
     setDescription(initialDescription || "");
     setMarketTags(normalizeTokenList(initialMarketTags, 16));
     setOutputDir(defaultOutputDir || "");
-    setError("");
+    setCatError(undefined);
+    setVersionError(undefined);
     setSubmitting(false);
     setReceipt(null);
     setCopiedKey("");
@@ -376,7 +341,7 @@ export function PublishCategoryDialog({
       await navigator.clipboard?.writeText(text);
       setCopiedKey(key);
     } catch {
-      setError(tr("shared.market.copyFailed", "无法写入剪贴板，请手动选中复制。"));
+      toast.push({ tone: "error", text: tr("shared.market.copyFailed", "无法写入剪贴板，请手动选中复制。") });
     }
   };
 
@@ -390,7 +355,7 @@ export function PublishCategoryDialog({
       });
       if (picked) setOutputDir(picked);
     } catch (err) {
-      setError(formatVortexError(err));
+      toast.push({ tone: "error", text: formatVortexError(err) });
     }
   };
 
@@ -402,27 +367,35 @@ export function PublishCategoryDialog({
   const handleSubmit = async (event: FormEvent) => {
     event.preventDefault();
     if (submitting) return;
+    setCatError(undefined);
+    setVersionError(undefined);
     const cleanCats = normalizeTokenList(marketCategories, 16);
     if (cleanCats.length === 0) {
-      setError(tr("shared.market.publishCategoryRequired", "请至少选择 1 项市场分类。"));
+      const msg = tr("shared.market.publishCategoryRequired", "请至少选择 1 项市场分类。");
+      setCatError(msg);
+      toast.push({ tone: "error", text: msg });
+      focusFormField(catId);
       return;
     }
     const invalidCats = cleanCats.filter((cat) => !officialSet.has(cat));
     if (invalidCats.length > 0) {
-      setError(
-        tr("shared.market.publishCategoryInvalid", "市场分类仅支持官方选项，请移除：{items}", {
-          items: invalidCats.join("、"),
-        }),
-      );
+      const msg = tr("shared.market.publishCategoryInvalid", "市场分类仅支持官方选项，请移除：{items}", {
+        items: invalidCats.join("、"),
+      });
+      setCatError(msg);
+      toast.push({ tone: "error", text: msg });
+      focusFormField(catId);
       return;
     }
     const cleanVersion = version.trim();
     if (cleanVersion && !/^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/.test(cleanVersion)) {
-      setError(tr("shared.market.publishVersionInvalid", "版本号请使用语义化格式（如 1.0.0）。"));
+      const msg = tr("shared.market.publishVersionInvalid", "版本号请使用语义化格式（如 1.0.0）。");
+      setVersionError(msg);
+      toast.push({ tone: "error", text: msg });
+      focusFormField(versionId);
       return;
     }
     setSubmitting(true);
-    setError("");
     try {
       const cleanTags = normalizeTokenList(marketTags, 16);
       const outcome = await onConfirm({
@@ -440,7 +413,7 @@ export function PublishCategoryDialog({
         onClose();
       }
     } catch (err) {
-      setError(formatVortexError(err));
+      toast.push({ tone: "error", text: formatVortexError(err) });
     } finally {
       setSubmitting(false);
     }
@@ -516,8 +489,6 @@ export function PublishCategoryDialog({
             </section>
           )}
 
-          {error && <Notice tone="error" text={error} />}
-
           <div className="sp-form-actions">
             <Button size="small" onClick={() => setReceipt(null)}>
               {tr("shared.market.publishBackToEdit", "返回调整")}
@@ -544,9 +515,7 @@ export function PublishCategoryDialog({
             title={tr("shared.market.publishStripTitle", "导出前将自动剥离以下本机私密信息")}
           >
             <ul className="sp-publish-strip-list">
-              {strippedItems.map((item) => (
-                <li key={item}>{item}</li>
-              ))}
+              {resolvedStrippedItems.map((item) => <li key={item}>{item}</li>)}
             </ul>
           </Notice>
 
@@ -554,6 +523,9 @@ export function PublishCategoryDialog({
             label={tr("shared.market.publishCategoryLabel", "市场分类")}
             required
             htmlFor={catId}
+            messageId={catMsgId}
+            reserveMessageSlot={2}
+            error={catError}
             hint={tr("shared.market.publishCategoryHint", "仅用于市场分类浏览，不影响你本机的「我的标签」。")}
           >
             <TokenListInput
@@ -563,39 +535,28 @@ export function PublishCategoryDialog({
               presets={officialCategories}
               maxQuickPresets={Math.max(16, officialCategories.length)}
               allowCustom={false}
-              onChange={(next) => {
-                setMarketCategories(next);
-                if (error) setError("");
-              }}
+              invalid={Boolean(catError)}
+              ariaDescribedBy={catMsgId}
+              formatLabel={formatMarketCategoryLabel}
+              onChange={(next) => { setMarketCategories(next); if (catError) setCatError(undefined); }}
               placeholder={tr("shared.market.publishCategoryPlaceholder", "选择官方货架分类（至少 1 项）…")}
-            ariaLabel={tr("shared.market.publishCategoryLabel", "市场分类")}
-            maxItems={16}
-            disabled={submitting}
-            tone="category"
-          />
-        </Field>
-
-        <div className="sp-form-row">
-          <Field label={tr("shared.market.publishVersionLabel", "发布版本号")} htmlFor={versionId}>
-            <input
-              id={versionId}
-              className="sp-input"
-              value={version}
-              placeholder="1.0.0"
+              ariaLabel={tr("shared.market.publishCategoryLabel", "市场分类")}
+              maxItems={16}
               disabled={submitting}
-              onChange={(e) => setVersion(e.target.value)}
+              tone="category"
             />
           </Field>
+
+        <div className="sp-form-row">
+          <Field label={tr("shared.market.publishVersionLabel", "发布版本号")} htmlFor={versionId} reserveMessageSlot={2} error={versionError}>
+            <input id={versionId} className="sp-input" value={version} placeholder="1.0.0" disabled={submitting}
+              aria-invalid={Boolean(versionError) || undefined}
+              onChange={(e) => { setVersion(e.target.value); if (versionError) setVersionError(undefined); }} />
+          </Field>
           <Field label={tr("shared.market.publishDescLabel", "对外简介（选填）")} htmlFor={descId}>
-            <input
-              id={descId}
-              className="sp-input"
-              value={description}
-              maxLength={240}
+            <input id={descId} className="sp-input" value={description} maxLength={240} disabled={submitting}
               placeholder={tr("shared.market.publishDescPlaceholder", "写给其他用户看：适合做什么、有哪些核心特点")}
-              disabled={submitting}
-              onChange={(e) => setDescription(e.target.value)}
-            />
+              onChange={(e) => setDescription(e.target.value)} />
           </Field>
         </div>
 
@@ -648,8 +609,6 @@ export function PublishCategoryDialog({
 
         {children && <div className="sp-market-domain-slot">{children}</div>}
 
-        {error && <Notice tone="error" text={error} />}
-
         <div className="sp-form-actions">
           <Button size="small" disabled={submitting} onClick={onClose}>
             {tr("shared.feedback.cancel", "取消")}
@@ -659,7 +618,6 @@ export function PublishCategoryDialog({
             variant="primary"
             type="submit"
             busy={submitting}
-            disabled={marketCategories.length === 0}
           >
             {confirmLabel ?? (outputDir.trim()
               ? tr("shared.market.publishConfirm", "导出脱敏市场发布包")

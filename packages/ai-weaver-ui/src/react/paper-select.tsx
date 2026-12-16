@@ -34,6 +34,8 @@ export interface PaperSelectProps {
   hideLabel?: boolean;
   align?: "start" | "end";
   disabled?: boolean;
+  ariaInvalid?: boolean;
+  ariaDescribedBy?: string;
   id?: string;
   className?: string;
 }
@@ -79,6 +81,8 @@ export function PaperSelect({
   hideLabel = false,
   align = "start",
   disabled = false,
+  ariaInvalid,
+  ariaDescribedBy,
   id,
   className = "",
 }: PaperSelectProps) {
@@ -257,6 +261,8 @@ export function PaperSelect({
         aria-controls={open ? `${baseId}-list` : undefined}
         aria-activedescendant={open && activeIndex >= 0 ? `${baseId}-opt-${activeIndex}` : undefined}
         aria-label={`${label}: ${display}`}
+        aria-invalid={ariaInvalid ? "true" : undefined}
+        aria-describedby={ariaDescribedBy}
         disabled={disabled}
         onClick={() => (open ? close(false) : openList())}
         onKeyDown={onTriggerKey}

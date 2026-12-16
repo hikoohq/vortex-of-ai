@@ -9,6 +9,7 @@ import {
   StatusBadge,
   formatVortexError,
   readRememberedLaunchCwd,
+  usePaperToast,
   useUiBridge,
   useUiLocale,
   type DiscoveredHarnessItem,
@@ -110,6 +111,7 @@ export function CatalogOnboardingWizard({
 }: CatalogOnboardingWizardProps) {
   const bridge = useUiBridge();
   useUiLocale();
+  const toast = usePaperToast();
   const headingId = useId();
 
   const [step, setStep] = useState<OnboardingStepId>(initialStep);
@@ -121,7 +123,6 @@ export function CatalogOnboardingWizard({
   const [checkedKeys, setCheckedKeys] = useState<ReadonlySet<string>>(() => new Set());
   const [trusting, setTrusting] = useState(false);
   const [batchResult, setBatchResult] = useState<OnboardingTrustBatchResult | null>(null);
-  const [step2Notice, setStep2Notice] = useState<string | null>(null);
   const [selectedHarnessId, setSelectedHarnessId] = useState<string | null>(null);
   const [selectedHarnessLabel, setSelectedHarnessLabel] = useState<string | null>(null);
   const [codeCwd, setCodeCwd] = useState<string>(() => readRememberedLaunchCwd(null));
@@ -181,22 +182,21 @@ export function CatalogOnboardingWizard({
       setHasScanned(true);
     } catch (error) {
       if (seq !== discoverSeqRef.current) return;
-      setDiscoverError(
-        tr("sky.onboarding.discoverError", "扫描本机工具失败：{error}", {
-          error: formatVortexError(error),
-        }),
-      );
+      const msg = tr("sky.onboarding.discoverError", "扫描本机工具失败：{error}", {
+        error: formatVortexError(error),
+      });
+      setDiscoverError(msg);
+      toast.push({ id: "sky-onboarding-discover-error", tone: "error", text: msg });
       setHasScanned(true);
     } finally {
       if (seq === discoverSeqRef.current) setDiscovering(false);
     }
-  }, [bridge]);
+  }, [bridge, toast]);
 
   useEffect(() => {
     if (open && !wasOpenRef.current) {
       setStep(initialStep);
       setBatchResult(null);
-      setStep2Notice(null);
       setHasScanned(false);
       userTouchedTokensRef.current.clear();
       mismatchedIdsRef.current.clear();
@@ -261,7 +261,6 @@ export function CatalogOnboardingWizard({
     if (!bridge || trusting || actionableSelected.length === 0) return;
     setTrusting(true);
     setBatchResult(null);
-    setStep2Notice(null);
     try {
       const result = await trustSelectedHarnesses(bridge, actionableSelected);
       setBatchResult(result);
@@ -299,11 +298,13 @@ export function CatalogOnboardingWizard({
 
       const totalReady = result.succeededCount + result.skippedTrustedCount;
       if (result.mismatchCount === 0 && result.failedCount === 0 && totalReady > 0) {
-        setStep2Notice(
-          tr("sky.onboarding.trustOk", "已连上 {count} 个 AI 工具，挑一件事开始吧。", {
+        toast.push({
+          id: "sky-onboarding-trust-ok",
+          tone: "ok",
+          text: tr("sky.onboarding.trustOk", "已连上 {count} 个 AI 工具，挑一件事开始吧。", {
             count: totalReady,
           }),
-        );
+        });
         setStep(2);
       } else if (result.mismatchCount === 0) {
         void runDiscover();
@@ -427,7 +428,7 @@ export function CatalogOnboardingWizard({
             )}
           </div>
 
-          {discoverError && <Notice tone="error" text={discoverError} />}
+          {discoverError && candidates.length === 0 && <Notice tone="error" text={discoverError} />}
 
           {mismatchOutcomes.length > 0 && (
             <div className="hikoo-onboard-feedback" role="alert" data-onboarding-mismatch="">
@@ -718,8 +719,6 @@ export function CatalogOnboardingWizard({
         </div>
       ) : (
         <div className="hikoo-onboard-body" data-onboarding-pane="step2">
-          {step2Notice && <Notice tone="ok" text={step2Notice} />}
-
           <div className="hikoo-onboard-pane-head">
             <div>
               <h3 className="hikoo-onboard-pane-title">

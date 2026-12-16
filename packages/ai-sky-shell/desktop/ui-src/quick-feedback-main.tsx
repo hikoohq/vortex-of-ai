@@ -4,6 +4,7 @@ import { createRoot } from "react-dom/client";
 import { VORTEX_BRIDGE_GLOBAL, type ShellHostBridge } from "@hikoo-core/ai-law-contracts";
 import {
   createShellUiBridge,
+  PaperToastProvider,
   UiBridgeProvider,
   useUiBridge,
   useUiEvent,
@@ -165,7 +166,9 @@ const rootEl =
 if (rootEl) {
   createRoot(rootEl).render(
     <UiBridgeProvider bridge={uiBridge}>
-      <QuickFeedbackOverlayApp />
+      <PaperToastProvider>
+        <QuickFeedbackOverlayApp />
+      </PaperToastProvider>
     </UiBridgeProvider>,
   );
 }

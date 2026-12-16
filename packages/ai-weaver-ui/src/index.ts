@@ -1,5 +1,6 @@
 export * from "./html.js";
 export * from "./i18n.js";
+export * from "./hikoo-id.js";
 export * from "./theme.js";
 export * from "./sound.js";
 export * from "./folding-sheet.js";

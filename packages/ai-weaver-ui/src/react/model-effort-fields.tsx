@@ -434,7 +434,7 @@ export function ContextWindowOverrideField({
   };
 
   return (
-    <Field label={fieldLabel} htmlFor={id} hint={hint} error={error}>
+    <Field label={fieldLabel} htmlFor={id} hint={hint} error={error} reserveMessageSlot={2}>
       <PaperCombobox
         id={id}
         name={name}

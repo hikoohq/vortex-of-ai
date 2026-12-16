@@ -1,5 +1,6 @@
-import { memo, useCallback, useId, useMemo, useRef, useState, type ReactNode } from "react";
+import { memo, useCallback, useEffect, useId, useMemo, useRef, useState, type ReactNode } from "react";
 import type { AdapterCapabilitySummary, HarnessAccountSummary, QuotaScopeKind, UnifiedQuotaSnapshot } from "@hikoo-core/ai-law-contracts";
+import { validateHikooIdInput } from "../../hikoo-id.js";
 import { tr } from "../../i18n.js";
 import { AccountAuthDialog, harnessAccountStateMeta } from "../account-auth-dialog.js";
 import { ActionMenu, type ActionMenuItem } from "../action-menu.js";
@@ -19,7 +20,9 @@ import {
 import { Button, Notice, StatusBadge } from "../controls.js";
 import { MarketCategoryList, UserTagEditor } from "../dual-tag-fields.js";
 import type { HarnessAdapterSummary, HarnessEntry } from "../harness-manager.js";
-import { Field, Select, type SelectOptionItem } from "../inputs.js";
+import { Field, Select, focusFormField, type SelectOptionItem } from "../inputs.js";
+import { usePaperToast } from "../paper-toast.js";
+import { ResourceIdField } from "../resource-id-field.js";
 import {
   ModelEffortCascader,
   cmodelTr,
@@ -54,7 +57,7 @@ import {
   unifiedLaunchUnsupportedHint,
 } from "../tui-support.js";
 import { IdentityCoreSpecsBar } from "./IdentityCoreSpecsBar.js";
-import { SharedAvatarField } from "./IdentityWorkbenchDrawers.js";
+import { isInvalidAvatarUri, SharedAvatarField } from "./IdentityWorkbenchDrawers.js";
 import { IdentityToolPicker } from "./IdentityToolPicker.js";
 import { PermissionModeField } from "./PermissionModeField.js";
 import { identityToolKey, resolveToolSource } from "./tool-picker-model.js";
@@ -89,15 +92,17 @@ type DerivedSubTab = "basic" | "toolsPrompt" | "launch" | "issues";
 
 export interface IdentityDerivedDetailProps {
   creating: boolean;
+  createSessionKey?: number;
   selected: IdentityWorkbenchItem | null;
   draft: IdentityDraft;
+  existingIdentityIds?: ReadonlySet<string>;
   basicDirty: boolean;
   toolsPromptDirty: boolean;
   draftChangeToken: number;
   savingSection: null | "create" | IdentityEditSection;
   busyKey: string | null;
   checkingAccountId: string | null;
-  notice: IdentityNoticeMessage | null;
+  notice?: IdentityNoticeMessage | null;
   harnesses: readonly HarnessEntry[];
   adaptersByTarget: ReadonlyMap<string, HarnessAdapterSummary>;
   adapterCapabilities?: Readonly<Record<string, AdapterCapabilitySummary>>;
@@ -137,15 +142,17 @@ export interface IdentityDerivedDetailProps {
 
 export const IdentityDerivedDetail = memo(function IdentityDerivedDetail({
   creating,
+  createSessionKey = 0,
   selected,
   draft,
+  existingIdentityIds,
   basicDirty,
   toolsPromptDirty,
   draftChangeToken,
   savingSection,
   busyKey,
   checkingAccountId,
-  notice,
+  notice: _notice,
   harnesses,
   adaptersByTarget,
   adapterCapabilities,
@@ -183,12 +190,18 @@ export const IdentityDerivedDetail = memo(function IdentityDerivedDetail({
   onOpenShellDebug,
 }: IdentityDerivedDetailProps) {
   const locale = useUiLocale();
+  const toast = usePaperToast();
   const idPrefix = useId();
   const [subTab, setSubTab] = useState<DerivedSubTab>("basic");
   const [avatarUploading, setAvatarUploading] = useState(false);
   const [addAccountOpen, setAddAccountOpen] = useState(false);
   const [gatewayFocusPulse, setGatewayFocusPulse] = useState(false);
+  const [createSubmitted, setCreateSubmitted] = useState(false);
   const supplyBoxRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    setCreateSubmitted(false);
+  }, [creating, createSessionKey, selected?.ref.identity]);
 
   const matchedHarness = harnesses.find((h) => h.id === draft.harness);
   const matchedAdapter = matchedHarness ? adaptersByTarget.get(matchedHarness.targetId) : undefined;
@@ -274,6 +287,11 @@ export const IdentityDerivedDetail = memo(function IdentityDerivedDetail({
       }),
     [draft.contextWindowTokens, effectiveCapability, inheritedContext?.tokens],
   );
+  const [basicSubmitted, setBasicSubmitted] = useState(false);
+  useEffect(() => {
+    setBasicSubmitted(false);
+  }, [creating, selected?.ref.identity]);
+
   const supplyDiag = useMemo(
     () =>
       evaluateIdentitySupplyDiagnostics(
@@ -287,18 +305,82 @@ export const IdentityDerivedDetail = memo(function IdentityDerivedDetail({
       ),
     [accounts, accountsById, adaptersByTarget, draft, gatewaysById, harnessCapabilities, harnesses],
   );
+
+  const showSubmitErrors = creating ? createSubmitted : basicSubmitted;
+  const harnessFieldError =
+    showSubmitErrors && !draft.harness.trim()
+      ? tr("shared.launch.errPickBase", "请选择父级基类引擎。")
+      : undefined;
+  const accountFieldError =
+    showSubmitErrors && draft.supplyMode === "account" && !draft.accountPool && !draft.accountId.trim()
+      ? tr("shared.qderive.errAccount", "请选择官方账号。")
+      : undefined;
+  const gatewayFieldError =
+    showSubmitErrors && draft.supplyMode === "gateway" && !draft.gateway.trim()
+      ? tr("shared.qderive.errGateway", "请选择模型网关。")
+      : undefined;
+
   const supplyBlocked = supplyDiag?.tone === "error";
-  const supplyIncomplete =
-    (draft.supplyMode === "account" && !draft.accountPool && !draft.accountId.trim()) ||
-    (draft.supplyMode === "gateway" && !draft.gateway.trim());
-  const canCreate = Boolean(
-    draft.id.trim() &&
-      draft.harness.trim() &&
-      !avatarUploading &&
-      !supplyIncomplete &&
-      !supplyBlocked &&
-      !contextWindowState.invalid,
-  );
+  const canCreateClick = !avatarUploading && !supplyBlocked && savingSection === null;
+  const validateBasicFields = (): boolean => {
+    if (isInvalidAvatarUri(draft.avatar)) {
+      toast.push({ tone: "error", text: tr("shared.identity.avatarInvalid", "头像地址格式无效。") });
+      focusFormField(`${idPrefix}-avatar`);
+      return false;
+    }
+    if (!draft.harness.trim()) {
+      toast.push({ tone: "error", text: tr("shared.launch.errPickBase", "请选择父级基类引擎。") });
+      focusFormField(`${idPrefix}-harness`);
+      return false;
+    }
+    if (draft.supplyMode === "account" && !draft.accountPool && !draft.accountId.trim()) {
+      toast.push({ tone: "error", text: tr("shared.qderive.errAccount", "请选择官方账号。") });
+      focusFormField(`${idPrefix}-account`);
+      return false;
+    }
+    if (draft.supplyMode === "gateway" && !draft.gateway.trim()) {
+      toast.push({ tone: "error", text: tr("shared.qderive.errGateway", "请选择模型网关。") });
+      focusFormField(`${idPrefix}-gateway`);
+      return false;
+    }
+    if (supplyDiag?.tone === "error") {
+      toast.push({
+        tone: "error",
+        text: supplyDiag.text || supplyDiag.title || tr("shared.identity.supplyBlocked", "当前供给配置不兼容，请调整后再保存。"),
+      });
+      return false;
+    }
+    if (contextWindowState.invalid) {
+      toast.push({
+        tone: "error",
+        text: tr("shared.identity.contextWindowInvalid", "请输入正整数 token 数（如 200000 或 1M），或留空继承默认。"),
+      });
+      focusFormField(`${idPrefix}-context-window`);
+      return false;
+    }
+    return true;
+  };
+  const handleCreateSubmit = () => {
+    if (!canCreateClick) return;
+    setCreateSubmitted(true);
+    const idCheck = validateHikooIdInput(draft.id, {
+      required: true,
+      existingIds: existingIdentityIds,
+    });
+    if (!idCheck.valid) {
+      toast.push({ tone: "error", text: idCheck.message });
+      focusFormField(`${idPrefix}-id`);
+      return;
+    }
+    if (!validateBasicFields()) return;
+    onCreateSave();
+  };
+  const handleBasicSectionSave = () => {
+    if (avatarUploading || savingSection !== null) return;
+    setBasicSubmitted(true);
+    if (!validateBasicFields()) return;
+    onSaveSection("basic");
+  };
 
   const overrides = useMemo(
     () => (selected && !creating ? describeIdentityOverrides(selected, accountsById, gatewaysById) : []),
@@ -756,21 +838,21 @@ export const IdentityDerivedDetail = memo(function IdentityDerivedDetail({
         creating ? (
           <CardSaveBar
             mode="create"
-            dirty={canCreate}
+            dirty={canCreateClick}
             saving={savingSection === "create"}
-            canSave={canCreate}
+            canSave={canCreateClick}
             saveLabel={tr("shared.identity.createSubmit", "创建派生身份")}
             cancelLabel={tr("shared.feedback.cancel", "取消")}
             onCancel={onCancelCreate}
-            onSave={onCreateSave}
+            onSave={handleCreateSubmit}
           />
         ) : (
           <CardSaveBar
             dirty={basicDirty}
             saving={savingSection === "basic"}
-            canSave={!avatarUploading && !supplyIncomplete && !supplyBlocked && !contextWindowState.invalid && savingSection === null}
+            canSave={!avatarUploading && !supplyBlocked && savingSection === null}
             changeToken={draftChangeToken}
-            onSave={() => onSaveSection("basic")}
+            onSave={handleBasicSectionSave}
             onReset={() => onResetSection("basic")}
           />
         )
@@ -784,21 +866,9 @@ export const IdentityDerivedDetail = memo(function IdentityDerivedDetail({
       <div className="sp-form">
         <div className="sp-form-row">
           <Field
-            label={tr("shared.identity.fieldId", "身份 ID")}
-            htmlFor={`${idPrefix}-id`}
-            required={creating}
-            hint={creating ? tr("shared.identity.fieldIdHint", "小写字母、数字、连字符或下划线，创建后不可更改。") : undefined}
+            label={tr("shared.identity.fieldName", "显示名称")}
+            htmlFor={`${idPrefix}-name`}
           >
-            <input
-              id={`${idPrefix}-id`}
-              className="sp-input sp-input--mono"
-              value={draft.id}
-              readOnly={!creating}
-              placeholder="frontend-architect"
-              onChange={(event) => onDraftChange((prev) => ({ ...prev, id: event.target.value }))}
-            />
-          </Field>
-          <Field label={tr("shared.identity.fieldName", "显示名称")} htmlFor={`${idPrefix}-name`}>
             <input
               id={`${idPrefix}-name`}
               className="sp-input"
@@ -807,6 +877,26 @@ export const IdentityDerivedDetail = memo(function IdentityDerivedDetail({
               onChange={(event) => onDraftChange((prev) => ({ ...prev, name: event.target.value }))}
             />
           </Field>
+          <ResourceIdField
+            id={`${idPrefix}-id`}
+            label={tr("shared.identity.fieldId", "身份 ID")}
+            value={draft.id}
+            onChange={(nextId) => onDraftChange((prev) => ({ ...prev, id: nextId }))}
+            sourceName={creating ? draft.name : undefined}
+            fallbackPrefix="identity"
+            existingIds={existingIdentityIds}
+            required={creating}
+            readOnly={!creating}
+            showEmptyError={createSubmitted}
+            resetKey={creating ? `create-${createSessionKey}` : `edit-${selected?.ref.identity ?? ""}`}
+            reserveMessageSlot={creating ? 2 : false}
+            placeholder="frontend-architect"
+            hint={
+              creating
+                ? tr("shared.identity.fieldIdHint", "仅支持小写字母、数字和连字符 -，创建后不可更改。")
+                : undefined
+            }
+          />
         </div>
 
         <SharedAvatarField
@@ -818,11 +908,20 @@ export const IdentityDerivedDetail = memo(function IdentityDerivedDetail({
           onUploadingChange={setAvatarUploading}
         />
 
-        <Field label={tr("shared.identity.fieldParentBase", "父级基类 Harness")} htmlFor={`${idPrefix}-harness`} required>
+        <Field
+          label={tr("shared.identity.fieldParentBase", "父级基类 Harness")}
+          htmlFor={`${idPrefix}-harness`}
+          messageId={`${idPrefix}-harness-msg`}
+          reserveMessageSlot={1}
+          error={harnessFieldError}
+          required
+        >
           <div className="sp-idw-inline-row">
             <Select
               id={`${idPrefix}-harness`}
               ariaLabel={tr("shared.identity.fieldParentBase", "父级基类 Harness")}
+              invalid={Boolean(harnessFieldError)}
+              ariaDescribedBy={harnessFieldError ? `${idPrefix}-harness-msg` : undefined}
               options={harnessOptions}
               value={draft.harness}
               onChange={handleHarnessChange}
@@ -976,11 +1075,19 @@ export const IdentityDerivedDetail = memo(function IdentityDerivedDetail({
                 </div>
               ) : (
                 <>
-                  <Field label={tr("shared.identity.fieldAccount", "绑定官方账号")} htmlFor={`${idPrefix}-account`}>
+                  <Field
+                    label={tr("shared.identity.fieldAccount", "绑定官方账号")}
+                    htmlFor={`${idPrefix}-account`}
+                    messageId={`${idPrefix}-account-msg`}
+                    reserveMessageSlot={1}
+                    error={accountFieldError}
+                  >
                     <div className="sp-idw-inline-row">
                       <Select
                         id={`${idPrefix}-account`}
                         ariaLabel={tr("shared.identity.fieldAccount", "绑定官方账号")}
+                        invalid={Boolean(accountFieldError)}
+                        ariaDescribedBy={accountFieldError ? `${idPrefix}-account-msg` : undefined}
                         options={accountOptions}
                         value={draft.accountId}
                         placeholder={tr("shared.identity.selectAccountPh", "选择一个已登录的官方账号…")}
@@ -1042,10 +1149,18 @@ export const IdentityDerivedDetail = memo(function IdentityDerivedDetail({
           )}
 
           {draft.supplyMode === "gateway" && (
-            <Field label={tr("shared.identity.fieldGateway", "选择模型组")} htmlFor={`${idPrefix}-gateway`}>
+            <Field
+              label={tr("shared.identity.fieldGateway", "选择模型组")}
+              htmlFor={`${idPrefix}-gateway`}
+              messageId={`${idPrefix}-gateway-msg`}
+              reserveMessageSlot={1}
+              error={gatewayFieldError}
+            >
               <Select
                 id={`${idPrefix}-gateway`}
                 ariaLabel={tr("shared.identity.fieldGateway", "选择模型组")}
+                invalid={Boolean(gatewayFieldError)}
+                ariaDescribedBy={gatewayFieldError ? `${idPrefix}-gateway-msg` : undefined}
                 options={gatewayOptions}
                 value={draft.gateway}
                 placeholder={tr("shared.identity.selectGatewayPh", "选择一个万径通模型组…")}
@@ -1263,8 +1378,8 @@ export const IdentityDerivedDetail = memo(function IdentityDerivedDetail({
                   size="small"
                   variant="primary"
                   busy={savingSection === "create"}
-                  disabled={!canCreate}
-                  onClick={onCreateSave}
+                  disabled={!canCreateClick}
+                  onClick={handleCreateSubmit}
                 >
                   {tr("shared.identity.createSubmit", "创建派生身份")}
                 </Button>
@@ -1338,8 +1453,6 @@ export const IdentityDerivedDetail = memo(function IdentityDerivedDetail({
             quotaSlot={quotaOverviewNode}
           />
         )}
-
-        {notice && <Notice tone={notice.tone} title={notice.title} text={notice.text} />}
 
         {creating ? (
           <>

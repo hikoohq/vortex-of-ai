@@ -21,6 +21,7 @@ export interface PaperComboboxProps {
   placeholder?: string;
   ariaLabel?: string;
   ariaInvalid?: boolean;
+  ariaDescribedBy?: string;
   maxLength?: number;
   disabled?: boolean;
   readOnly?: boolean;
@@ -83,6 +84,7 @@ export function PaperCombobox({
   placeholder,
   ariaLabel,
   ariaInvalid = false,
+  ariaDescribedBy,
   maxLength,
   disabled = false,
   readOnly = false,
@@ -238,7 +240,8 @@ export function PaperCombobox({
         aria-controls={showMenu ? `${baseId}-list` : undefined}
         aria-activedescendant={showMenu && activeIndex >= 0 ? `${baseId}-opt-${activeIndex}` : undefined}
         aria-label={ariaLabel}
-        aria-invalid={ariaInvalid || undefined}
+        aria-invalid={ariaInvalid ? "true" : undefined}
+        aria-describedby={ariaDescribedBy}
         className={inputClasses.join(" ")}
         value={value}
         placeholder={placeholder}

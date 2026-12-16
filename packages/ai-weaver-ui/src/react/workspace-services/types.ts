@@ -195,7 +195,7 @@ export function parsePortNumber(raw: string): number | null {
 export function validatePortRangeInputs(
   startText: string,
   endText: string,
-): { ok: true; value: WorkspacePortRange | null } | { ok: false; error: string } {
+): { ok: true; value: WorkspacePortRange | null } | { ok: false; error: string; field: "start" | "end" | "both" } {
   const startTrimmed = startText.trim();
   const endTrimmed = endText.trim();
   if (!startTrimmed && !endTrimmed) {
@@ -204,6 +204,7 @@ export function validatePortRangeInputs(
   if (!startTrimmed || !endTrimmed) {
     return {
       ok: false,
+      field: !startTrimmed ? "start" : "end",
       error: tr(
         "shared.services.range.errBoth",
         "起始端口与结束端口需同时填写，或全部留空使用默认池。",
@@ -213,8 +214,15 @@ export function validatePortRangeInputs(
   const start = parsePortNumber(startTrimmed);
   const end = parsePortNumber(endTrimmed);
   if (start === null || end === null || start > end) {
+    const field: "start" | "end" | "both" =
+      start === null && end !== null
+        ? "start"
+        : start !== null && end === null
+          ? "end"
+          : "both";
     return {
       ok: false,
+      field,
       error: tr(
         "shared.services.range.errBounds",
         "端口须为 1024–65535 之间的整数，且起始端口不得大于结束端口。",

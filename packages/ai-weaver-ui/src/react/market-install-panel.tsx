@@ -12,6 +12,7 @@ import { Button } from "./controls.js";
 import { formatVortexError } from "./errors.js";
 import { DirectoryPickerField, Select } from "./inputs.js";
 import { PaperSelect } from "./paper-select.js";
+import { usePaperToast } from "./paper-toast.js";
 import { HarnessManagerPanel } from "./harness-manager.js";
 import { blocksMarketAdoption, marketPin, marketTypeName } from "./market-model.js";
 import { MarketPackageFields } from "./market-package-fields.js";
@@ -742,21 +743,21 @@ export function MarketInstallPanel<P extends MarketPackage>({
 }: Props<P>) {
   const en = useUiLocale().startsWith("en");
   const bridge = useUiBridge();
+  const toast = usePaperToast();
   const [options, setOptions] = useState<MarketOptions>({});
   const [attempt, setAttempt] = useState(0);
   const [reply, setReply] = useState<{ request: MarketPreviewRequest; attempt: number; refreshKey: number; preview: MarketPreview<P> }>();
   const [error, setError] = useState("");
+  const [actionFailed, setActionFailed] = useState(false);
   const [saving, setSaving] = useState(false);
   const [installed, setInstalled] = useState<Extract<MarketInstallResult<P>, { ok: true }>>();
   const [readbackError, setReadbackError] = useState("");
   const [readingBack, setReadingBack] = useState(false);
   const [manageHarness, setManageHarness] = useState(false);
   const [manageHarnessSeq, setManageHarnessSeq] = useState(0);
-  const [harnessWindowError, setHarnessWindowError] = useState(false);
   const [confirmUninstall, setConfirmUninstall] = useState<MarketTarget | null>(null);
   const [removeBrowsers, setRemoveBrowsers] = useState(false);
   const [uninstallingKey, setUninstallingKey] = useState<string | null>(null);
-  const [uninstallNotice, setUninstallNotice] = useState("");
   const [reinstallExpanded, setReinstallExpanded] = useState(false);
   const savingRef = useRef(false);
   const wasActiveRef = useRef(active);
@@ -786,6 +787,7 @@ export function MarketInstallPanel<P extends MarketPackage>({
     if (!active || !installer || installed) return;
     let live = true;
     setError("");
+    setActionFailed(false);
     // Cancelling the timer also coalesces hash/focus delivery and StrictMode's mount probe.
     const timeout = window.setTimeout(() => {
       void installer.preview(request).then(next => {
@@ -802,11 +804,13 @@ export function MarketInstallPanel<P extends MarketPackage>({
 
   function retry() {
     setError("");
+    setActionFailed(false);
     setAttempt(value => value + 1);
   }
 
   function edit(next: MarketOptions) {
     setError("");
+    setActionFailed(false);
     setOptions((previous) => {
       let keepExisting = next.keepExisting;
       if (keepExisting && keepExisting.length > 0) {
@@ -853,6 +857,7 @@ export function MarketInstallPanel<P extends MarketPackage>({
 
   function keepExistingPkg(packageId: string) {
     setError("");
+    setActionFailed(false);
     setOptions(previous => {
       const kept = new Set(previous.keepExisting ?? []);
       kept.add(packageId);
@@ -869,6 +874,7 @@ export function MarketInstallPanel<P extends MarketPackage>({
 
   function unkeepExistingPkg(packageId: string) {
     setError("");
+    setActionFailed(false);
     setOptions(previous => {
       const kept = (previous.keepExisting ?? []).filter((id) => id !== packageId);
       return {
@@ -881,6 +887,7 @@ export function MarketInstallPanel<P extends MarketPackage>({
 
   function saveAsNewCopy(packageId: string, nextLocalId: string) {
     setError("");
+    setActionFailed(false);
     setOptions(previous => {
       const kept = (previous.keepExisting ?? []).filter((id) => id !== packageId);
       return {
@@ -955,24 +962,27 @@ export function MarketInstallPanel<P extends MarketPackage>({
   );
   const showSetupForm = !alreadyInstalledUpToDate || reinstallExpanded;
 
+  function pushActionError(message: string) {
+    setActionFailed(true);
+    toast.push({ id: "market-install-action-error", tone: "error", text: message });
+  }
   async function runUninstall(target: MarketTarget) {
     if (!onUninstallLocal || savingRef.current) return;
     const key = `${target.kind}:${target.id}`;
     savingRef.current = true;
     setUninstallingKey(key);
-    setError("");
-    setUninstallNotice("");
+    setActionFailed(false);
     onBusy(true);
     try {
       await onUninstallLocal(target, target.kind === "identity" ? { removeBrowsers } : undefined);
       setConfirmUninstall(null);
       setRemoveBrowsers(false);
       setReinstallExpanded(false);
-      setUninstallNotice(en ? `Uninstalled “${target.id}”.` : `已卸载「${target.id}」。`);
+      toast.push({ id: "market-uninstall-ok", tone: "ok", text: en ? `Uninstalled “${target.id}”.` : `已卸载「${target.id}」。` });
       setOptions({});
       setAttempt((value) => value + 1);
     } catch (failure) {
-      setError(formatError(failure));
+      pushActionError(formatError(failure));
     } finally {
       savingRef.current = false;
       setUninstallingKey(null);
@@ -982,19 +992,19 @@ export function MarketInstallPanel<P extends MarketPackage>({
 
   const invalidRelease = preview?.packages.some(p => (p.type === "channel" || p.type === "harness_adapter")
     && (!p.pluginRelease?.signatureValid || !p.pluginRelease.targetCompatible || p.pluginRelease.action === "downgrade-blocked"));
-  const ready = active && current && preview?.ready && !readOnly && !invalidRelease && !error && !installed && !saving;
+  const ready = active && current && preview?.ready && !readOnly && !invalidRelease && !error && !actionFailed && !installed && !saving;
   async function trustPublisher(pkg: P) {
     if (!bridge || !active || !current || readOnly || savingRef.current || !pkg.communityPluginRelease?.trustIntent) return;
     savingRef.current = true;
     setSaving(true);
-    setError("");
+    setActionFailed(false);
     onBusy(true);
     try {
       if (await bridge.invoke<boolean>("market.community.trust", { id: pkg.id, version: pkg.version, commit: pkg.commit })) {
         setOptions(previous => ({ ...previous, confirmations: [] }));
         setAttempt(previous => previous + 1);
       }
-    } catch (failure) { setError(formatError(failure)); }
+    } catch (failure) { pushActionError(formatError(failure)); }
     finally { savingRef.current = false; setSaving(false); onBusy(false); }
   }
   async function install() {
@@ -1012,19 +1022,14 @@ export function MarketInstallPanel<P extends MarketPackage>({
         setOptions({});
         await readBack(result);
       } else {
-        setError(
-          formatError({
-            code: result.error.code,
-            message: result.error.message,
-            details: {
-              code: result.error.code,
-              ...(result.error.packageId ? { packageId: result.error.packageId } : {}),
-            },
-          }),
-        );
+        pushActionError(formatError({
+          code: result.error.code,
+          message: result.error.message,
+          details: { code: result.error.code, ...(result.error.packageId ? { packageId: result.error.packageId } : {}) },
+        }));
       }
     } catch (failure) {
-      setError(formatError(failure));
+      pushActionError(formatError(failure));
     } finally {
       savingRef.current = false;
       setSaving(false);
@@ -1109,7 +1114,6 @@ export function MarketInstallPanel<P extends MarketPackage>({
           : "下方差异预览仍为修改参数前的旧结果；修正上方配置或点击「重新预览」后将刷新。"}
       </p>}
     </div>}
-    {uninstallNotice && <p className="market-field-note" role="status">{uninstallNotice}</p>}
     {!current && !error && <p role="status">{en ? "Checking pinned resources and local settings…" : "正在核验锁定资源与本机配置…"}</p>}
     {preview && installedCopies.length > 0 && (
       <section className="market-installed-box" aria-label={en ? "Installed on this machine" : "已安装在本机"}>
@@ -1145,6 +1149,7 @@ export function MarketInstallPanel<P extends MarketPackage>({
                       disabled={saving || Boolean(uninstallingKey)}
                       onClick={() => {
                         setError("");
+    setActionFailed(false);
                         setRemoveBrowsers(false);
                         setConfirmUninstall(target);
                       }}
@@ -1274,11 +1279,17 @@ export function MarketInstallPanel<P extends MarketPackage>({
           })}
           {openHarnessRegistration ? <>
             <Button size="small" onClick={() => {
-              setHarnessWindowError(false);
-              void openHarnessRegistration().catch(() => setHarnessWindowError(true));
+              void openHarnessRegistration().catch(() => {
+                toast.push({
+                  id: "market-harness-window-err",
+                  tone: "error",
+                  text: en
+                    ? "Open the registration form from Hikoo Path or Settings → Local Engines."
+                    : "请从 Hikoo「命途」或「设置 → 本机引擎兜底」打开登记表单。",
+                });
+              });
             }}>去扫描 / 登记本机引擎</Button>
             <p className="market-field-note">如果刚装了新的 AI 工具，点这里扫描并确认信任；完成后回到这里点「重新预览」。</p>
-            {harnessWindowError && <p role="alert">请从 Hikoo「命途」或「设置 → 本机引擎兜底」打开登记表单。</p>}
           </> : <>
             {allowHarnessRegistration && (
               <Button
@@ -1434,7 +1445,7 @@ export function MarketInstallPanel<P extends MarketPackage>({
           {en ? "Install another copy or adjust configuration" : "另装新副本或调整配置"}
         </Button>
       )}
-      {(error || preview?.issues.length || invalidRelease) ? <Button disabled={saving} onClick={retry}>{en ? "Refresh preview" : "重新预览"}</Button> : null}
+      {(error || actionFailed || preview?.issues.length || invalidRelease) ? <Button disabled={saving} onClick={retry}>{en ? "Refresh preview" : "重新预览"}</Button> : null}
       <Button variant="quiet" disabled={saving} onClick={onCancel}>{alreadyInstalledUpToDate ? (en ? "Back to market" : "返回市场") : (en ? "Cancel" : "取消")}</Button>
     </div>
     {allowHarnessRegistration && manageHarness && (

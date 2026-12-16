@@ -20,6 +20,7 @@ import type {
   UsageDimensionGroupBy,
   UsageTableSortKey,
 } from "./types.js";
+import { usePaperToast } from "../paper-toast.js";
 import { UsageBreakdownTable } from "./UsageBreakdownTable.js";
 import { TokenStructureBar, UsageBurnHeatmap, UsageTrendChart } from "./UsageCharts.js";
 import { buildActiveFilterChips, UsageFilterBar, type UsageFilterBarValues } from "./UsageFilterBar.js";
@@ -80,6 +81,7 @@ export function UsageDashboard<TSummary extends UnifiedUsageSummary = UnifiedUsa
   id,
 }: UsageDashboardProps<TSummary>) {
   const locale = useUiLocale();
+  const toast = usePaperToast();
   const cfg = getUsagePerspectiveConfig(perspective);
   const hasInitialWorkspace = Boolean(initialFilters?.workspaceId || initialFilters?.workspacePath);
 
@@ -100,6 +102,8 @@ export function UsageDashboard<TSummary extends UnifiedUsageSummary = UnifiedUsa
   const [sortDir, setSortDir] = useState<"desc" | "asc">("desc");
 
   const [summaryState, setSummaryState] = useState<{ data: TSummary; filterKey: string } | null>(null);
+  const summaryStateRef = useRef(summaryState);
+  summaryStateRef.current = summaryState;
   const [cachedFacets, setCachedFacets] = useState<UnifiedUsageFacets | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -215,16 +219,30 @@ export function UsageDashboard<TSummary extends UnifiedUsageSummary = UnifiedUsa
       } catch (err) {
         if (req === requestSeq.current) {
           const msg = formatVortexError(err);
-          setSummaryState(null);
-          setError(msg);
-          onSummaryLoadedRef.current?.(null);
+          const cur = summaryStateRef.current;
+          const matchesSameContext = Boolean(
+            cur &&
+              cur.filterKey === activeFilterKey &&
+              cur.data.range === range &&
+              (range !== "custom" || (cur.data.fromDate === customFrom && cur.data.toDate === customTo)) &&
+              cur.data.groupBy === groupBy &&
+              cur.data.gatewayId === scopedGatewayId &&
+              (cur.data.source ?? effectiveSource) === effectiveSource,
+          );
+          if (matchesSameContext) {
+            toast.push({ id: "usage-refresh-err", tone: "error", text: msg });
+          } else {
+            setSummaryState(null);
+            setError(msg);
+            onSummaryLoadedRef.current?.(null);
+          }
           onStatusRef.current?.(msg, true);
         }
       } finally {
         if (req === requestSeq.current) setLoading(false);
       }
     },
-    [activeFilterKey, currentQuery, dataSource, perspective, validCustom],
+    [activeFilterKey, currentQuery, customFrom, customTo, dataSource, effectiveSource, groupBy, perspective, range, scopedGatewayId, toast, validCustom],
   );
 
   useEffect(() => {

@@ -10,7 +10,7 @@ import { act, createElement, type ComponentType } from "react";
 import { createRoot } from "react-dom/client";
 import { DEFAULT_UI_PREFERENCES, type UiBridge, type UiPreferences } from "@hikoo-core/ai-law-contracts";
 import { i18n, type MessageBundle } from "@hikoo-core/ai-weaver-ui";
-import { UiBridgeProvider } from "@hikoo-core/ai-weaver-ui/react";
+import { PaperToastProvider, UiBridgeProvider } from "@hikoo-core/ai-weaver-ui/react";
 import type { MacosPermissionsStatus } from "./macos-permissions.js";
 
 interface LoadedUiModule {
@@ -358,17 +358,17 @@ function renderRow(
   return createElement(UiBridgeProvider, {
     bridge,
     scrollbars: "native",
-    children: createElement(Row, { active }),
+    children: createElement(PaperToastProvider, null, createElement(Row, { active })),
   });
 }
 
 describe("MacosPermissionsRow UI behavior", () => {
-  it("renders ungranted & granted accessibility states, honest automation info badge, buttons, and inline error notices", async () => {
+  it("renders ungranted & granted accessibility states, honest automation info badge, buttons, and toast error notices", async () => {
     const { MacosPermissionsRow } = await loadUiModule();
     const prevLocale = i18n.get();
     i18n.set("zh-CN");
     try {
-      await withFakeDom(async ({ container }) => {
+      await withFakeDom(async ({ document, container }) => {
         const calls: Array<{ method: string; params: Record<string, unknown> | undefined }> = [];
         let nextStatus = makeStatus({ accessibility: { detectable: true, granted: false } });
         let failNextOpen = false;
@@ -454,12 +454,17 @@ describe("MacosPermissionsRow UI behavior", () => {
           await clickButton(recheckBtn);
           assert.deepEqual(calls.at(-1), { method: "shell.macosPermissions.status", params: { prompt: false } });
 
-          // Open failure surfaces an inline alert notice.
+          // Open failure surfaces a floating error toast without inserting an inline notice.
           failNextOpen = true;
           await clickButton(openAutoBtn);
-          const alert = container.findAll((el) => el.getAttribute("role") === "alert")[0];
-          assert.ok(alert, "expected inline error notice when open fails");
+          const alert = document.body.findAll((el) => el.getAttribute("role") === "alert")[0];
+          assert.ok(alert, "expected error toast when open fails");
           assert.match(alert.textContent, /System Settings unavailable/);
+          assert.equal(
+            container.findAll((el) => el.className.includes("sp-notice")).length,
+            0,
+            "open failure must not insert a jitter-causing inline notice",
+          );
         } finally {
           await act(async () => { root.unmount(); });
         }

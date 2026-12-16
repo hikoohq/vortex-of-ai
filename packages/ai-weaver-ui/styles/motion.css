@@ -572,13 +572,31 @@
   outline-offset: -1px;
 }
 
+@keyframes sp-toast-in-top {
+  from {
+    opacity: 0;
+    transform: translate3d(0, -10px, 0) scale(0.97);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+
 @media (max-width: 640px) {
   .sp-toast-viewport {
     left: 50%;
     right: auto;
-    bottom: calc(var(--sp-space-3) + 28px);
+    top: max(var(--sp-space-3), env(safe-area-inset-top));
+    bottom: auto;
     transform: translateX(-50%);
     align-items: center;
+    width: min(360px, calc(100vw - 24px));
+    max-width: calc(100vw - 24px);
+  }
+
+  .sp-toast {
+    animation-name: sp-toast-in-top;
   }
 }
 

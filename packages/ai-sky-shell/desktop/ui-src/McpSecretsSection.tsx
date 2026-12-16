@@ -2,9 +2,9 @@ import { useState } from "react";
 import { tr } from "@hikoo-core/ai-weaver-ui";
 import {
   Button,
-  Notice,
   StatusBadge,
   formatVortexError,
+  usePaperToast,
   useUiLocale,
 } from "@hikoo-core/ai-weaver-ui/react";
 import type { McpSecretGroup } from "./credentials-model.js";
@@ -27,25 +27,19 @@ export function McpSecretsSection({
   onDeleteSecret,
 }: McpSecretsSectionProps) {
   const locale = useUiLocale();
+  const toast = usePaperToast();
   const listSep = locale.toLowerCase().startsWith("zh") ? "、" : ", ";
   const [editingRef, setEditingRef] = useState<string | null>(null);
   const [draftValue, setDraftValue] = useState("");
   const [showPlain, setShowPlain] = useState(false);
   const [confirmClearRef, setConfirmClearRef] = useState<string | null>(null);
   const [busyRef, setBusyRef] = useState<string | null>(null);
-  const [errorsByRef, setErrorsByRef] = useState<Record<string, string>>({});
 
   const beginEdit = (secretRef: string) => {
     setEditingRef(secretRef);
     setDraftValue("");
     setShowPlain(false);
     setConfirmClearRef(null);
-    setErrorsByRef((prev) => {
-      if (!prev[secretRef]) return prev;
-      const next = { ...prev };
-      delete next[secretRef];
-      return next;
-    });
   };
 
   const cancelEdit = () => {
@@ -57,23 +51,15 @@ export function McpSecretsSection({
   const handleSave = async (mcpId: string, key: string, secretRef: string) => {
     if (busyRef) return;
     if (!draftValue.trim()) {
-      setErrorsByRef((prev) => ({
-        ...prev,
-        [secretRef]: tr("sky.settings.credSecretEmptyErr", "请输入非空密钥值。"),
-      }));
+      toast.push({ tone: "error", text: tr("sky.settings.credSecretEmptyErr", "请输入非空密钥值。") });
       return;
     }
     setBusyRef(secretRef);
-    setErrorsByRef((prev) => {
-      const next = { ...prev };
-      delete next[secretRef];
-      return next;
-    });
     try {
       await onSaveSecret(mcpId, key, draftValue);
       cancelEdit();
     } catch (err) {
-      setErrorsByRef((prev) => ({ ...prev, [secretRef]: formatVortexError(err) }));
+      toast.push({ tone: "error", text: formatVortexError(err) });
     } finally {
       setBusyRef(null);
     }
@@ -82,17 +68,12 @@ export function McpSecretsSection({
   const handleDelete = async (mcpId: string, key: string, secretRef: string) => {
     if (busyRef) return;
     setBusyRef(secretRef);
-    setErrorsByRef((prev) => {
-      const next = { ...prev };
-      delete next[secretRef];
-      return next;
-    });
     try {
       await onDeleteSecret(mcpId, key);
       setConfirmClearRef(null);
       if (editingRef === secretRef) cancelEdit();
     } catch (err) {
-      setErrorsByRef((prev) => ({ ...prev, [secretRef]: formatVortexError(err) }));
+      toast.push({ tone: "error", text: formatVortexError(err) });
     } finally {
       setBusyRef(null);
     }
@@ -163,7 +144,6 @@ export function McpSecretsSection({
                       const isEditing = editingRef === ref.secretRef;
                       const isConfirmClear = confirmClearRef === ref.secretRef;
                       const isBusy = busyRef === ref.secretRef;
-                      const errText = errorsByRef[ref.secretRef];
 
                       return (
                         <div key={ref.secretRef} className="sky-cred-secret-row" data-mcp-secret-ref={ref.secretRef}>
@@ -288,8 +268,6 @@ export function McpSecretsSection({
                               </div>
                             </div>
                           )}
-
-                          {errText && <Notice tone="error" text={errText} />}
                         </div>
                       );
                     })}

@@ -10,6 +10,7 @@ import {
 } from "@hikoo-core/ai-law-contracts";
 import { i18n } from "../i18n.js";
 import { UiBridgeProvider } from "./bridge.js";
+import { PaperToastProvider } from "./paper-toast.js";
 import { DefaultWorkspacesDirSettingRow, formatDefaultWorkspacesDirError } from "./standalone-settings.js";
 import {
   WorkspaceSelect,
@@ -403,7 +404,7 @@ describe("DefaultWorkspacesDirSettingRow", () => {
     const prevLocale = i18n.get();
     i18n.set("zh-CN");
     try {
-      await withFakeDom(async ({ container }) => {
+      await withFakeDom(async ({ document, container }) => {
         const { bridge, patches } = makeBridge({
           homeDir: "/Users/tester",
           onSetPreferences: (patch, current) => {
@@ -427,7 +428,9 @@ describe("DefaultWorkspacesDirSettingRow", () => {
           await act(async () => {
             root.render(
               <UiBridgeProvider bridge={bridge} scrollbars="native">
-                <DefaultWorkspacesDirSettingRow />
+                <PaperToastProvider>
+                  <DefaultWorkspacesDirSettingRow />
+                </PaperToastProvider>
               </UiBridgeProvider>,
             );
             await flushMicrotasks();
@@ -457,7 +460,7 @@ describe("DefaultWorkspacesDirSettingRow", () => {
           });
           assert.equal(patches.length, 0);
 
-          // Click Save on protected path -> shared Notice error renders without clobbering config
+          // Click Save on protected path -> zero-jitter PaperToast error renders without clobbering config
           const saveBtn = container.findAll((el) => el.getAttribute("data-action") === "save-default-workspaces-dir")[0]!;
           assert.equal(saveBtn.disabled, false);
           await act(async () => {
@@ -465,9 +468,10 @@ describe("DefaultWorkspacesDirSettingRow", () => {
             await flushMicrotasks();
           });
 
-          const alertEl = container.findAll((el) => el.getAttribute("role") === "alert")[0];
-          assert.ok(alertEl, "validation alert must render");
-          assert.ok(alertEl.className.includes("sp-notice"));
+          assert.equal(container.findAll((el) => el.className.includes("sp-notice")).length, 0);
+          const alertEl = document.body.findAll((el) => el.getAttribute("role") === "alert")[0];
+          assert.ok(alertEl, "validation error toast must render");
+          assert.ok(alertEl.className.includes("sp-toast"));
           assert.match(alertEl.textContent, /受保护路径/);
           assert.equal(currentCode.textContent, "/Users/tester/hikoo-workspaces");
           assert.equal(badge.getAttribute("data-wsdir-mode"), "default");
@@ -479,7 +483,7 @@ describe("DefaultWorkspacesDirSettingRow", () => {
             await flushMicrotasks();
           });
 
-          assert.equal(container.findAll((el) => el.getAttribute("role") === "alert").length, 0);
+          assert.equal(container.findAll((el) => el.className.includes("sp-notice")).length, 0);
           assert.equal(currentCode.textContent, "/Volumes/Work/hikoo-ws");
           assert.equal(badge.getAttribute("data-wsdir-mode"), "custom");
           assert.equal(resetBtn.disabled, false);
@@ -536,7 +540,7 @@ describe("WorkspaceSelect auto-prefill quick-create flow", () => {
     const prevLocale = i18n.get();
     i18n.set("zh-CN");
     try {
-      await withFakeDom(async ({ container }) => {
+      await withFakeDom(async ({ document, container }) => {
         const createdInputs: WorkspaceQuickCreateInput[] = [];
         const pickQueue = [
           "/var/folders/demo/legacy-manual",
@@ -641,7 +645,7 @@ describe("WorkspaceSelect auto-prefill quick-create flow", () => {
           assert.equal(container.findAll((el) => el.className.split(/\s+/).includes("sp-wsselect-dup")).length, 0);
           assert.equal(previewCode().textContent, "/var/folders/demo/hikoo-workspaces/alpha-app-2");
 
-          // Submitting blank ASCII draft without editing ID omits id, rootPath, and targets
+          // Submitting blank ASCII draft sends the displayed & validated derived ID (consistency)
           const submitBtn1 = container.findAll((el) => el.tagName === "BUTTON" && el.textContent.includes("创建并选中"))[0]!;
           await act(async () => {
             clickElement(submitBtn1);
@@ -649,7 +653,7 @@ describe("WorkspaceSelect auto-prefill quick-create flow", () => {
           });
           assert.equal(createdInputs.length, 1);
           assert.equal(createdInputs[0]?.name, "Alpha App");
-          assert.equal(Object.hasOwn(createdInputs[0]!, "id"), false);
+          assert.equal(createdInputs[0]?.id, "alpha-app-2");
           assert.equal(Object.hasOwn(createdInputs[0]!, "rootPath"), false);
           assert.equal(Object.hasOwn(createdInputs[0]!, "targets"), false);
 
@@ -701,13 +705,15 @@ describe("WorkspaceSelect auto-prefill quick-create flow", () => {
           assert.deepEqual(createdInputs[1]?.targets, [{ sourcePath: "/var/folders/demo/monorepo" }]);
           assert.equal(createdInputs[1]?.storageParentDir, "/Volumes/FastSSD/hikoo-custom");
 
-          // Re-open quick create: test pure Chinese name shows honest ws-<自动生成> storage preview
+          // Re-open quick create: pure Chinese name derives a deterministic ws-xxxx ID matching preview and payload
           const quickBtn3 = container.findAll((el) => el.className.includes("sp-wsselect-quick-btn"))[0]!;
           await act(async () => { clickElement(quickBtn3); });
           const nameInput3 = container.findAll((el) => el.id.endsWith("-create-name"))[0]!;
+          const idInput3 = container.findAll((el) => el.id.endsWith("-create-id"))[0]!;
           await act(async () => { setReactInputValue(nameInput3, "中文工作区"); });
-          assert.equal(container.findAll((el) => el.getAttribute("data-root-mode") === "auto-dynamic").length, 1);
-          assert.equal(previewCode().textContent, "/var/folders/demo/hikoo-workspaces/ws-<自动生成>");
+          const derivedZhId = idInput3.value;
+          assert.match(derivedZhId, /^ws-[a-z0-9]{4,}$/);
+          assert.equal(previewCode().textContent, `/var/folders/demo/hikoo-workspaces/${derivedZhId}`);
 
           const submitBtn3 = container.findAll((el) => el.tagName === "BUTTON" && el.textContent.includes("创建并选中"))[0]!;
           assert.equal(submitBtn3.disabled, false);
@@ -717,8 +723,26 @@ describe("WorkspaceSelect auto-prefill quick-create flow", () => {
           });
           assert.equal(createdInputs.length, 3);
           assert.equal(createdInputs[2]?.name, "中文工作区");
-          assert.equal(Object.hasOwn(createdInputs[2]!, "id"), false);
+          assert.equal(createdInputs[2]?.id, derivedZhId);
           assert.equal(Object.hasOwn(createdInputs[2]!, "rootPath"), false);
+
+          // Explicitly clearing the ID input switches to backend auto-dynamic preview (ws-<自动生成>) and omits id
+          const quickBtn4 = container.findAll((el) => el.className.includes("sp-wsselect-quick-btn"))[0]!;
+          await act(async () => { clickElement(quickBtn4); });
+          const nameInput4 = container.findAll((el) => el.id.endsWith("-create-name"))[0]!;
+          const idInput4 = container.findAll((el) => el.id.endsWith("-create-id"))[0]!;
+          await act(async () => { setReactInputValue(nameInput4, "中文工作区"); });
+          await act(async () => { setReactInputValue(idInput4, ""); });
+          assert.equal(container.findAll((el) => el.getAttribute("data-root-mode") === "auto-dynamic").length, 1);
+          assert.equal(previewCode().textContent, "/var/folders/demo/hikoo-workspaces/ws-<自动生成>");
+          const submitBtn4 = container.findAll((el) => el.tagName === "BUTTON" && el.textContent.includes("创建并选中"))[0]!;
+          await act(async () => {
+            clickElement(submitBtn4);
+            await flushMicrotasks();
+          });
+          assert.equal(createdInputs.length, 4);
+          assert.equal(createdInputs[3]?.name, "中文工作区");
+          assert.equal(Object.hasOwn(createdInputs[3]!, "id"), false);
         } finally {
           await act(async () => { root.unmount(); });
         }

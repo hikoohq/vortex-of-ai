@@ -1,7 +1,8 @@
 import { useEffect, useId, useMemo, useRef, useState } from "react";
 import { tr } from "../i18n.js";
 import { useUiLocale } from "./bridge.js";
-import { Button, EmptyState, Notice, StatusBadge } from "./controls.js";
+import { Button, EmptyState, StatusBadge } from "./controls.js";
+import { usePaperToast } from "./paper-toast.js";
 import {
   formatKnowledgeTargetPath,
   type HistorianTierOption,
@@ -83,6 +84,7 @@ export function KnowledgeBrowser({
   className = "",
 }: KnowledgeBrowserProps) {
   const locale = useUiLocale();
+  const toast = usePaperToast();
   const newPathId = useId();
   const editorId = useId();
 
@@ -101,7 +103,9 @@ export function KnowledgeBrowser({
   const [newPath, setNewPath] = useState("");
   const [draft, setDraft] = useState("");
   const [saving, setSaving] = useState(false);
-  const [status, setStatus] = useState<{ tone: "ok" | "error"; text: string } | null>(null);
+  const setStatus = (next: { tone: "ok" | "error"; text: string } | null) => {
+    if (next) toast.push({ tone: next.tone, text: next.text });
+  };
   const readGenRef = useRef(0);
   const onDirtyChangeRef = useRef(onDirtyChange);
   onDirtyChangeRef.current = onDirtyChange;
@@ -394,7 +398,7 @@ export function KnowledgeBrowser({
         </div>
       </div>
 
-      <div className={`sp-knowledge-body${detail || creating || Boolean(status) ? " has-detail" : ""}`}>
+      <div className={`sp-knowledge-body${detail || creating ? " has-detail" : ""}`}>
         <div className="sp-knowledge-list">
           {filtered.length === 0 ? (
             <EmptyState
@@ -452,7 +456,6 @@ export function KnowledgeBrowser({
                   </Button>
                 </div>
               </div>
-              {status && <Notice tone={status.tone} text={status.text} />}
               <div className="sp-form-row">
                 <Field label={tr("shared.historian.tierLabel", "落盘层级")}>
                   <Select
@@ -552,8 +555,6 @@ export function KnowledgeBrowser({
                 </div>
               )}
 
-              {status && <Notice tone={status.tone} text={status.text} />}
-
               {editing ? (
                 <textarea
                   id={editorId}
@@ -568,7 +569,6 @@ export function KnowledgeBrowser({
             </div>
           ) : (
             <div className="sp-knowledge-placeholder">
-              {status && <Notice tone={status.tone} text={status.text} />}
               <span>{tr("shared.knowledge.selectHint", "从左侧选择一篇 Markdown 笔记查看或编辑。")}</span>
             </div>
           )}

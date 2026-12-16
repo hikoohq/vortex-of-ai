@@ -154,8 +154,9 @@ describe("WorkspaceSelect pure helpers", () => {
 
     assert.equal(deriveWorkspaceIdFromName("My Cool App!"), "my-cool-app");
     assert.equal(deriveWorkspaceIdFromName("Café 2026"), "cafe-2026");
-    assert.equal(deriveWorkspaceIdFromName("con"), "con-ws");
-    assert.equal(deriveWorkspaceIdFromName("口袋便笺"), "");
+    assert.equal(deriveWorkspaceIdFromName("con"), "con-1");
+    assert.match(deriveWorkspaceIdFromName("口袋便笺"), /^ws-[a-z0-9]{4,}$/);
+    assert.equal(deriveWorkspaceIdFromName("   "), "");
     assert.equal(deriveWorkspaceIdFromName("Beta App", ["beta-app"]), "beta-app-2");
     assert.equal(deriveWorkspaceIdFromName("Beta App", new Set(["beta-app", "beta-app-2"])), "beta-app-3");
     const veryLong = "a".repeat(80);

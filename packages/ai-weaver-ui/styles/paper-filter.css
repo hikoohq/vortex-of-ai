@@ -153,6 +153,9 @@
 
 .paper-select-trigger:hover:not(:disabled) { border-color: var(--sp-line-hover); }
 .paper-select-trigger[aria-expanded="true"] { border-color: var(--sp-line-gold); box-shadow: 0 0 0 3px var(--sp-focus-ring); }
+.paper-select-trigger[aria-invalid="true"] { border-color: var(--sp-tone-error); }
+.paper-select-trigger[aria-invalid="true"]:focus-visible,
+.paper-select-trigger[aria-invalid="true"][aria-expanded="true"] { box-shadow: 0 0 0 3px var(--sp-error-ring); }
 .paper-select-trigger:disabled { opacity: .55; }
 
 .paper-select-trigger:focus-visible {

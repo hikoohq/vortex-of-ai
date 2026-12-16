@@ -8,6 +8,7 @@ import {
   type QuotaChangedEvent,
 } from "@hikoo-core/ai-law-contracts";
 import { stripHarnessDisplaySuffix } from "../avatar.js";
+import { validateHikooIdInput } from "../hikoo-id.js";
 import { tr } from "../i18n.js";
 import { AvatarBadge } from "./avatar-badge.js";
 import { formatHikooHomeDisplay, useUiBridge, useUiEvent, useUiLocale } from "./bridge.js";
@@ -27,8 +28,10 @@ import {
   HarnessUninstalledGuideList,
   selectUninstalledGuideAdapters,
 } from "./harness-install-guide.js";
-import { Field, Select } from "./inputs.js";
+import { Field, Select, focusFormField, type SelectOptionItem } from "./inputs.js";
 import { DetailBar, PropList } from "./layout.js";
+import { usePaperToast } from "./paper-toast.js";
+import { ResourceIdField } from "./resource-id-field.js";
 import {
   AccountQuotaSlot,
   createQuotaOverlayTracker,
@@ -217,7 +220,7 @@ export function HarnessDetailPane({
   selectedStatus,
   adapters,
   issues,
-  notice,
+  notice: _notice,
   busyId,
   nativeAssets,
   nativeLoading,
@@ -239,12 +242,12 @@ export function HarnessDetailPane({
 }: HarnessDetailPaneProps) {
   useUiLocale();
   const bridge = useUiBridge();
+  const toast = usePaperToast();
   const idPrefix = useId();
   const [formTargetId, setFormTargetId] = useState("");
   const [formLabel, setFormLabel] = useState("");
   const [formEntryPath, setFormEntryPath] = useState("");
   const [saving, setSaving] = useState(false);
-  const [saveError, setSaveError] = useState<string | null>(null);
   const [subTab, setSubTab] = useState<HarnessDetailSubTab>("overview");
   const [accounts, setAccounts] = useState<HarnessAccountSummary[]>([]);
   const [accountsLoading, setAccountsLoading] = useState(false);
@@ -335,7 +338,6 @@ export function HarnessDetailPane({
     setFormTargetId(selected.targetId);
     setFormLabel(selected.label ?? "");
     setFormEntryPath(selected.entryPath);
-    setSaveError(null);
   }, [selected?.id, selected?.targetId, selected?.label, selected?.entryPath]);
 
   const adapterOptions = useAdapterOptions(adapters, formTargetId);
@@ -362,7 +364,6 @@ export function HarnessDetailPane({
     return (
       <div className="sp-harness-detail">
         <div className="sp-harness-empty-detail">
-          {notice && <Notice tone={notice.tone} title={notice.title} text={notice.text} />}
           <EmptyState
             center
             title={tr("shared.harness.emptyDetailTitle", "选择或登记一个 Harness")}
@@ -392,7 +393,6 @@ export function HarnessDetailPane({
     setFormTargetId(selected.targetId);
     setFormLabel(selected.label ?? "");
     setFormEntryPath(selected.entryPath);
-    setSaveError(null);
   };
 
   const handlePickExecutable = async () => {
@@ -408,7 +408,6 @@ export function HarnessDetailPane({
     event.preventDefault();
     if (!bridge || saving || !isDirty) return;
     setSaving(true);
-    setSaveError(null);
     try {
       const saved = await bridge.invoke<HarnessEntry>("harnesses.save", {
         id: selected.id,
@@ -422,7 +421,7 @@ export function HarnessDetailPane({
       });
       await onSaved(saved, true);
     } catch (error) {
-      setSaveError(formatVortexError(error));
+      toast.push({ tone: "error", text: formatVortexError(error) });
     } finally {
       setSaving(false);
     }
@@ -469,7 +468,6 @@ export function HarnessDetailPane({
       />
 
       <div className="sp-harness-detail-body">
-        {notice && <Notice tone={notice.tone} title={notice.title} text={notice.text} />}
         {issues.length > 0 && (
           <Notice
             tone="warn"
@@ -642,7 +640,6 @@ export function HarnessDetailPane({
               refreshing={busyId === `quota:${selected.id}`}
               onRefresh={onRefreshQuota ? () => onRefreshQuota(selected) : undefined}
             />
-            {saveError && <Notice tone="error" text={saveError} />}
             <div className="sp-form">
               <div className="sp-form-row">
                 <Field label={tr("shared.harness.fieldAdapter", "适配引擎")} htmlFor={`${idPrefix}-target`} required>
@@ -943,6 +940,7 @@ export function HarnessDetailPane({
 
 export interface HarnessCreatePaneProps {
   adapters: readonly HarnessAdapterSummary[];
+  existingIds?: readonly string[] | ReadonlySet<string>;
   isMobile: boolean;
   labelDraft: string;
   onLabelDraftChange: (label: string) => void;
@@ -953,6 +951,7 @@ export interface HarnessCreatePaneProps {
 
 export function HarnessCreatePane({
   adapters,
+  existingIds,
   isMobile,
   labelDraft,
   onLabelDraftChange,
@@ -962,6 +961,7 @@ export function HarnessCreatePane({
 }: HarnessCreatePaneProps) {
   useUiLocale();
   const bridge = useUiBridge();
+  const toast = usePaperToast();
   const idPrefix = useId();
   const [formTargetId, setFormTargetId] = useState(adapters[0]?.targetId ?? "");
   const [formId, setFormId] = useState("");
@@ -969,7 +969,7 @@ export function HarnessCreatePane({
   const [shareNativeAssets, setShareNativeAssets] = useState(true);
   const [nativeExtensions, setNativeExtensions] = useState(true);
   const [saving, setSaving] = useState(false);
-  const [errorText, setErrorText] = useState<string | null>(null);
+  const [submitted, setSubmitted] = useState(false);
   const onDirtyChangeRef = useRef(onDirtyChange);
   onDirtyChangeRef.current = onDirtyChange;
 
@@ -977,7 +977,10 @@ export function HarnessCreatePane({
     if (!formTargetId && adapters[0]?.targetId) setFormTargetId(adapters[0].targetId);
   }, [formTargetId, adapters]);
 
-  const adapterOptions = useAdapterOptions(adapters, formTargetId);
+  const adapterOptions = useMemo<SelectOptionItem[]>(
+    () => adapters.map((adapter) => ({ value: adapter.targetId, label: adapter.displayName, description: adapter.targetId })),
+    [adapters],
+  );
   const selectedAdapter = adapters.find((adapter) => adapter.targetId === formTargetId) ?? null;
   const supportsIsolation = selectedAdapter?.capabilities?.isolatedProfile !== false;
   const isDirty = Boolean(formId.trim() || labelDraft.trim() || formEntryPath.trim());
@@ -1002,8 +1005,20 @@ export function HarnessCreatePane({
   const handleSubmit = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
     if (!bridge || saving) return;
+    setSubmitted(true);
+    const targetCheck = validateHikooIdInput(formTargetId, { required: true });
+    if (!targetCheck.valid) {
+      toast.push({ tone: "error", text: targetCheck.message });
+      focusFormField(`${idPrefix}-target`);
+      return;
+    }
+    const idCheck = validateHikooIdInput(formId, { required: false, existingIds });
+    if (!idCheck.valid) {
+      toast.push({ tone: "error", text: idCheck.message });
+      focusFormField(`${idPrefix}-id`);
+      return;
+    }
     setSaving(true);
-    setErrorText(null);
     try {
       const trimmedId = formId.trim();
       const saved = await bridge.invoke<HarnessEntry>("harnesses.save", {
@@ -1018,7 +1033,7 @@ export function HarnessCreatePane({
       });
       await onSaved(saved, false);
     } catch (error) {
-      setErrorText(formatVortexError(error));
+      toast.push({ tone: "error", text: formatVortexError(error) });
     } finally {
       setSaving(false);
     }
@@ -1074,48 +1089,56 @@ export function HarnessCreatePane({
               </>
             }
           >
-            {errorText && <Notice tone="error" text={errorText} />}
             <div className="sp-form">
-              <div className="sp-form-row">
-                <Field label={tr("shared.harness.fieldAdapter", "适配引擎")} htmlFor={`${idPrefix}-target`} required>
-                  {adapterOptions.length > 0 ? (
-                    <Select
-                      id={`${idPrefix}-target`}
-                      ariaLabel={tr("shared.harness.fieldAdapter", "适配引擎")}
-                      options={adapterOptions}
-                      value={formTargetId}
-                      onChange={setFormTargetId}
-                    />
-                  ) : (
-                    <input
-                      id={`${idPrefix}-target`}
-                      className="sp-input sp-input--mono"
-                      value={formTargetId}
-                      required
-                      placeholder="codex-cli"
-                      onChange={(event) => setFormTargetId(event.target.value)}
-                    />
-                  )}
-                </Field>
-                <Field label={tr("shared.harness.fieldIdOpt", "登记 ID（可选，留空自动生成）")} htmlFor={`${idPrefix}-id`}>
-                  <input
-                    id={`${idPrefix}-id`}
-                    className="sp-input sp-input--mono"
-                    value={formId}
-                    placeholder="codex-local"
-                    onChange={(event) => setFormId(event.target.value)}
+              {adapterOptions.length > 0 ? (
+                <Field
+                  label={tr("shared.harness.fieldAdapter", "适配引擎")}
+                  htmlFor={`${idPrefix}-target`}
+                  required
+                >
+                  <Select
+                    id={`${idPrefix}-target`}
+                    ariaLabel={tr("shared.harness.fieldAdapter", "适配引擎")}
+                    options={adapterOptions}
+                    value={formTargetId}
+                    onChange={setFormTargetId}
                   />
                 </Field>
-              </div>
-              <Field label={tr("shared.harness.fieldLabel", "显示名称（可选）")} htmlFor={`${idPrefix}-label`}>
-                <input
-                  id={`${idPrefix}-label`}
-                  className="sp-input"
-                  value={labelDraft}
-                  placeholder={tr("shared.harness.fieldLabelPlaceholder", "例如 Codex 本机")}
-                  onChange={(event) => onLabelDraftChange(event.target.value)}
+              ) : (
+                <ResourceIdField
+                  id={`${idPrefix}-target`}
+                  label={tr("shared.harness.fieldAdapter", "适配引擎")}
+                  value={formTargetId}
+                  onChange={setFormTargetId}
+                  required
+                  disabled={saving}
+                  showEmptyError={submitted}
+                  placeholder="codex-cli"
                 />
-              </Field>
+              )}
+              <div className="sp-form-row">
+                <Field label={tr("shared.harness.fieldLabel", "显示名称（可选）")} htmlFor={`${idPrefix}-label`}>
+                  <input
+                    id={`${idPrefix}-label`}
+                    className="sp-input"
+                    value={labelDraft}
+                    placeholder={tr("shared.harness.fieldLabelPlaceholder", "例如 Codex 本机")}
+                    onChange={(event) => onLabelDraftChange(event.target.value)}
+                  />
+                </Field>
+                <ResourceIdField
+                  id={`${idPrefix}-id`}
+                  label={tr("shared.harness.fieldIdOpt", "登记 ID（可选，留空自动生成）")}
+                  value={formId}
+                  onChange={setFormId}
+                  sourceName={labelDraft}
+                  fallbackPrefix="harness"
+                  existingIds={existingIds}
+                  required={false}
+                  disabled={saving}
+                  placeholder="codex-local"
+                />
+              </div>
               {(() => {
                 const entryMeta = resolveHarnessEntryHint(adapters.find((a) => a.targetId === formTargetId));
                 return (
@@ -1260,11 +1283,14 @@ export function HarnessScanPane({
 }: HarnessScanPaneProps) {
   useUiLocale();
   const bridge = useUiBridge();
+  const toast = usePaperToast();
   const [shareNativeAssets, setShareNativeAssets] = useState(true);
   const [nativeExtensions, setNativeExtensions] = useState(true);
   const [busyKey, setBusyKey] = useState<string | null>(null);
   const [expandedTargets, setExpandedTargets] = useState<ReadonlySet<string>>(() => new Set());
-  const [notice, setNotice] = useState<{ tone: NoticeTone; text: string } | null>(null);
+  const setNotice = (next: { tone: NoticeTone; text: string } | null) => {
+    if (next) toast.push({ tone: next.tone, text: next.text });
+  };
 
   const registeredByKey = useMemo(
     () => new Map(harnesses.map((entry) => [`${entry.targetId}\0${entry.resolvedEntry}`, entry.id])),
@@ -1443,8 +1469,6 @@ export function HarnessScanPane({
       />
 
       <div className="sp-harness-detail-body">
-        {notice && <Notice tone={notice.tone} text={notice.text} />}
-
         <ConfigSectionCard
           title={tr("shared.harness.scanDefaultsTitle", "登记默认原生关联选项")}
           subtitle={tr("shared.harness.scanDefaultsSub", "登记时默认关联原生能力（登记后可随时一键关闭，绝不修改原文件）。")}

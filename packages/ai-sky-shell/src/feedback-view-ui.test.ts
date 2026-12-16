@@ -731,7 +731,12 @@ describe("FeedbackView dual-track privacy notice, public Issue opt-in, and recei
           const imageUrls = container.findAll(el => el.tagName === "IMG" && el.classList.contains("hikoo-fb-shot-thumb"))
             .map(el => el.getAttribute("src"));
           assert.deepEqual(imageUrls, expectedImages);
-          assert.match(container.textContent, /最多只能附带 4 张截图/);
+          assert.ok(
+            document.body.findAll(el => el.getAttribute("role") === "status" && el.getAttribute("data-tone") === "warn")
+              .some(el => /最多只能附带 4 张截图/.test(el.textContent)),
+            "expected screenshot limit warning via toast",
+          );
+          assert.equal(container.findAll(el => el.classList.contains("hikoo-fb-inline-notice")).length, 0);
 
           await render({ ...handoff, draft: { ...handoff.draft, description: "重复投递不应覆盖正文" } });
           assert.deepEqual(consumed, [7]);

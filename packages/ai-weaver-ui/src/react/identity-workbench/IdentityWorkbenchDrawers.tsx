@@ -1,10 +1,13 @@
 import { useEffect, useId, useRef, useState, type ChangeEvent } from "react";
+import { validateHikooIdInput } from "../../hikoo-id.js";
 import { tr } from "../../i18n.js";
 import { AvatarBadge, resolveAvatarSrc, type AvatarBadgeTone } from "../avatar-badge.js";
 import { useUiBridge, useUiLocale } from "../bridge.js";
 import { Button, Notice } from "../controls.js";
 import { prepareAvatarUpload } from "../image-upload.js";
-import { Field } from "../inputs.js";
+import { Field, focusFormField } from "../inputs.js";
+import { usePaperToast } from "../paper-toast.js";
+import { ResourceIdField } from "../resource-id-field.js";
 import { LightDialog } from "../surfaces.js";
 import { formatIdentityError, type IdentityWorkbenchItem } from "./model.js";
 
@@ -18,6 +21,11 @@ export interface SharedAvatarFieldProps {
   onUploadingChange?: (busy: boolean) => void;
 }
 
+export function isInvalidAvatarUri(value: string): boolean {
+  const trimmed = value.trim();
+  return trimmed.length > 0 && (trimmed.startsWith("vortex://") || resolveAvatarSrc(trimmed) === null);
+}
+
 export function SharedAvatarField({
   id,
   value,
@@ -29,10 +37,10 @@ export function SharedAvatarField({
 }: SharedAvatarFieldProps) {
   useUiLocale();
   const bridge = useUiBridge();
+  const toast = usePaperToast();
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const mountedRef = useRef(true);
   const [uploading, setUploading] = useState(false);
-  const [uploadError, setUploadError] = useState<string | null>(null);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -42,16 +50,18 @@ export function SharedAvatarField({
   }, []);
 
   const trimmed = value.trim();
-  const invalidUri =
-    trimmed.length > 0 && (trimmed.startsWith("vortex://") || resolveAvatarSrc(trimmed) === null);
+  const invalidUri = isInvalidAvatarUri(value);
+  const msgId = `${id}-msg`;
 
   const handleFilePicked = async (event: ChangeEvent<HTMLInputElement>) => {
     const file = event.target.files?.[0];
     event.target.value = "";
     if (!file) return;
-    setUploadError(null);
     if (!bridge) {
-      setUploadError(tr("shared.identity.avatarNoBridge", "当前环境未连接宿主桥接，无法上传本地图片。"));
+      toast.push({
+        tone: "error",
+        text: tr("shared.identity.avatarNoBridge", "当前环境未连接宿主桥接，无法上传本地图片。"),
+      });
       return;
     }
     setUploading(true);
@@ -66,11 +76,14 @@ export function SharedAvatarField({
       if (typeof res?.uri === "string" && res.uri.trim()) {
         onChange(res.uri.trim());
       } else {
-        setUploadError(tr("shared.identity.avatarEmptyUri", "头像上传未返回有效地址。"));
+        toast.push({
+          tone: "error",
+          text: tr("shared.identity.avatarEmptyUri", "头像上传未返回有效地址。"),
+        });
       }
     } catch (err) {
       if (!mountedRef.current) return;
-      setUploadError(formatIdentityError(err));
+      toast.push({ tone: "error", text: formatIdentityError(err) });
     } finally {
       if (mountedRef.current) {
         setUploading(false);
@@ -94,6 +107,9 @@ export function SharedAvatarField({
     <Field
       label={tr("shared.identity.avatarLabelOpt", "头像（可选）")}
       htmlFor={id}
+      messageId={msgId}
+      reserveMessageSlot={2}
+      error={invalidUri ? tr("shared.identity.avatarInvalid", "头像地址格式无效。") : undefined}
       hint={tr("shared.identity.avatarHint", "支持上传本地 PNG/JPG/WebP（自动裁剪压缩）或填写图片 URL。")}
     >
       <div className="sp-idw-avatar-editor">
@@ -117,7 +133,6 @@ export function SharedAvatarField({
               variant="quiet"
               disabled={!trimmed || uploading}
               onClick={() => {
-                setUploadError(null);
                 onChange("");
               }}
             >
@@ -130,14 +145,13 @@ export function SharedAvatarField({
             name="avatar"
             value={value}
             disabled={uploading}
+            aria-invalid={invalidUri || undefined}
+            aria-describedby={msgId}
             placeholder="https://... / data:image/..."
             onChange={(event) => {
-              setUploadError(null);
               onChange(event.target.value);
             }}
           />
-          {invalidUri && <Notice tone="warn" text={tr("shared.identity.avatarInvalid", "头像地址格式无效。")} />}
-          {uploadError && <Notice tone="error" text={uploadError} />}
         </div>
       </div>
     </Field>
@@ -146,35 +160,53 @@ export function SharedAvatarField({
 
 export interface SharedCopyIdentityDrawerProps {
   target: IdentityWorkbenchItem | null;
+  existingIds?: ReadonlySet<string>;
   busy: boolean;
-  error: string | null;
+  error?: string | null;
   onClose: () => void;
   onSubmit: (newId: string, name: string) => void;
 }
 
 export function SharedCopyIdentityDrawer({
   target,
+  existingIds,
   busy,
-  error,
+  error: _error,
   onClose,
   onSubmit,
 }: SharedCopyIdentityDrawerProps) {
   useUiLocale();
+  const toast = usePaperToast();
   const idPrefix = useId();
   const [cached, setCached] = useState<IdentityWorkbenchItem | null>(target);
   const [newId, setNewId] = useState("");
   const [copyName, setCopyName] = useState("");
+  const [submitted, setSubmitted] = useState(false);
+  const [openSeq, setOpenSeq] = useState(0);
 
   useEffect(() => {
     if (!target) return;
     setCached(target);
     setNewId("");
     setCopyName(tr("shared.identity.copySuffix", "{name} 副本", { name: target.name }));
+    setSubmitted(false);
+    setOpenSeq((n) => n + 1);
   }, [target]);
 
   const shown = target ?? cached;
   const defaultCopyName = shown ? tr("shared.identity.copySuffix", "{name} 副本", { name: shown.name }) : "";
   const hasDraft = Boolean(newId.trim()) || (Boolean(shown) && copyName !== defaultCopyName);
+
+  const handleCopySubmit = () => {
+    setSubmitted(true);
+    const check = validateHikooIdInput(newId, { required: true, existingIds });
+    if (!check.valid) {
+      toast.push({ tone: "error", text: check.message });
+      focusFormField(`${idPrefix}-new-id`);
+      return;
+    }
+    onSubmit(newId, copyName);
+  };
 
   return (
     <LightDialog
@@ -205,9 +237,10 @@ export function SharedCopyIdentityDrawer({
         <form
           className="sp-form"
           id={`${idPrefix}-form`}
+          noValidate
           onSubmit={(event) => {
             event.preventDefault();
-            onSubmit(newId, copyName);
+            handleCopySubmit();
           }}
         >
           <Notice
@@ -215,29 +248,34 @@ export function SharedCopyIdentityDrawer({
             text={tr("shared.identity.copyNotice", "将生成一份独立的派生身份配置，不修改原身份，也不复制原身份浏览器数据。")}
           />
           <div className="sp-form-row">
-            <Field label={tr("shared.identity.copyNewId", "新身份 ID")} htmlFor={`${idPrefix}-new-id`} required>
-              <input
-                id={`${idPrefix}-new-id`}
-                className="sp-input sp-input--mono"
-                name="newId"
-                data-drawer-autofocus=""
-                placeholder="architect-copy"
-                value={newId}
-                required
-                onChange={(event) => setNewId(event.target.value)}
-              />
-            </Field>
-            <Field label={tr("shared.identity.copyName", "新显示名称")} htmlFor={`${idPrefix}-copy-name`}>
+            <Field
+              label={tr("shared.identity.copyName", "新显示名称")}
+              htmlFor={`${idPrefix}-copy-name`}
+            >
               <input
                 id={`${idPrefix}-copy-name`}
                 className="sp-input"
                 name="copyName"
+                data-drawer-autofocus=""
                 value={copyName}
                 onChange={(event) => setCopyName(event.target.value)}
               />
             </Field>
+            <ResourceIdField
+              id={`${idPrefix}-new-id`}
+              name="newId"
+              label={tr("shared.identity.copyNewId", "新身份 ID")}
+              value={newId}
+              onChange={setNewId}
+              sourceName={copyName}
+              fallbackPrefix={shown.ref.identity || "identity"}
+              existingIds={existingIds}
+              required
+              showEmptyError={submitted}
+              resetKey={`copy-${openSeq}-${shown.ref.identity ?? shown.name}`}
+              placeholder="architect-copy"
+            />
           </div>
-          {error && <Notice tone="error" text={error} />}
         </form>
       )}
     </LightDialog>
@@ -247,7 +285,7 @@ export function SharedCopyIdentityDrawer({
 export interface SharedRemoveIdentityDrawerProps {
   target: IdentityWorkbenchItem | null;
   busy: boolean;
-  error: string | null;
+  error?: string | null;
   onClose: () => void;
   onSubmit: (removeBrowsers: boolean) => void;
 }
@@ -255,7 +293,7 @@ export interface SharedRemoveIdentityDrawerProps {
 export function SharedRemoveIdentityDrawer({
   target,
   busy,
-  error,
+  error: _error,
   onClose,
   onSubmit,
 }: SharedRemoveIdentityDrawerProps) {
@@ -319,7 +357,6 @@ export function SharedRemoveIdentityDrawer({
             />
             <span>{tr("shared.identity.removeBrowsers", "同时删除此身份的独立浏览器配置目录")}</span>
           </label>
-          {error && <Notice tone="error" text={error} />}
         </form>
       )}
     </LightDialog>

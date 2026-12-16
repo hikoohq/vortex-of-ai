@@ -2,6 +2,7 @@ import { useCallback, useId, useMemo, useRef, useState } from "react";
 import { tr } from "../i18n.js";
 import { useUiLocale } from "./bridge.js";
 import { appendToken, normalizeTokenList } from "./dual-tag-fields.js";
+import { usePaperToast } from "./paper-toast.js";
 import { PopoverPortal, useAnchoredPopover } from "./popover.js";
 
 export interface TagBookmarkOption {
@@ -127,12 +128,18 @@ export function TagBookmarkBar({
   className = "",
 }: TagBookmarkBarProps) {
   useUiLocale();
+  const toast = usePaperToast();
   const [open, setOpen] = useState(false);
   const [moreOpen, setMoreOpen] = useState(false);
   const [moreQuery, setMoreQuery] = useState("");
   const [draft, setDraft] = useState("");
   const [busy, setBusy] = useState(false);
-  const [feedback, setFeedback] = useState("");
+  const setFeedback = useCallback(
+    (msg: string) => {
+      if (msg) toast.push({ tone: "error", text: msg });
+    },
+    [toast],
+  );
   const inputRef = useRef<HTMLInputElement | null>(null);
   const popoverId = useId();
   const morePopoverId = useId();
@@ -442,7 +449,6 @@ export function TagBookmarkBar({
                     placeholder={tr("shared.tagBookmark.inputPlaceholder", "输入新标签名，回车即收藏…")}
                     onChange={(e) => {
                       setDraft(e.target.value);
-                      if (feedback) setFeedback("");
                     }}
                     onKeyDown={(e) => {
                       if (e.key === "Enter") {
@@ -485,12 +491,6 @@ export function TagBookmarkBar({
                 ) : (
                   <p className="sp-tbm-popover-empty">
                     {tr("shared.tagBookmark.popoverEmpty", "还没有标签，在上方输入名称回车即可创建并收藏。")}
-                  </p>
-                )}
-
-                {feedback && (
-                  <p className="sp-tbm-feedback" role="alert">
-                    {feedback}
                   </p>
                 )}
               </div>

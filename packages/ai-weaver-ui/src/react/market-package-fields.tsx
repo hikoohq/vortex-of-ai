@@ -1,6 +1,7 @@
 import type { ReactNode } from "react";
 import { Button } from "./controls.js";
 import { Select } from "./inputs.js";
+import { ResourceIdField } from "./resource-id-field.js";
 import type { MarketAuthMode, MarketGateway, MarketIdentityOptions, MarketOptions, MarketPreview, MarketPackage, MarketProtocol, MarketProviderOptions } from "./market-preview-model.js";
 const Field = ({ label, children }: { label: string; children: ReactNode }) => <div className="sp-field"><span className="sp-field-label">{label}</span>{children}</div>;
 const loginLabels = { harness: "沿用本机 AI 引擎登录", identity: "使用独立托管账号" };
@@ -29,34 +30,24 @@ export function MarketPackageFields({ pkg, gateways, options, effectiveOptions, 
   const gatewayId = currentIdentity.gatewayId === null ? "" : currentIdentity.gatewayId ?? identity?.gatewayId ?? "";
   const isIdentityPkg = pkg.type === "identity_template" || Boolean(identity);
   const isProviderPkg = pkg.type === "provider_preset" || Boolean(provider);
-  const idFieldLabel = tiered
-    ? "档位本地 ID 前缀（可选）"
-    : isIdentityPkg
-      ? "身份 ID"
-      : isProviderPkg
-        ? "网关 ID"
-        : pkg.type === "group_template"
-          ? "模板 ID"
-          : pkg.type === "secretary_template"
-            ? "秘书 ID"
-            : "本地资源 ID";
+  const idFieldLabel = tiered ? "档位本地 ID 前缀（可选）"
+    : isIdentityPkg ? "身份 ID"
+    : isProviderPkg ? "网关 ID"
+    : pkg.type === "group_template" ? "模板 ID"
+    : pkg.type === "secretary_template" ? "秘书 ID"
+    : "本地资源 ID";
   const effectiveLogin = identity ? (currentIdentity.login ?? identity.login) : undefined;
-  const showLoginField = Boolean(
-    identity &&
-      effectiveLogin &&
-      (identity.loginModes.length > 1 || !identity.loginModes.includes(effectiveLogin)),
-  );
+  const showLoginField = Boolean(identity && effectiveLogin && (identity.loginModes.length > 1 || !identity.loginModes.includes(effectiveLogin)));
   if (pkg.type === "harness_adapter" || pkg.type === "channel") return null;
+  const optionalLocalId = tiered || pkg.type === "skill" || pkg.type === "mcp" || isIdentityPkg;
   return <div className="market-fields">
-    <Field label={idFieldLabel}>
-      <input className="sp-input sp-input--mono" value={options.localIds?.[id] ?? (tiered ? "" : actualTarget)}
-        placeholder={tiered ? "留空沿用各档位的本地 ID" : undefined}
-        onChange={e => {
-          const localIds = { ...options.localIds, [id]: e.target.value };
-          if ((tiered || pkg.type === "skill" || pkg.type === "mcp" || isIdentityPkg) && !e.target.value) delete localIds[id];
-          onChange({ ...options, localIds });
-        }} />
-    </Field>
+    <ResourceIdField label={idFieldLabel} value={options.localIds?.[id] ?? (tiered ? "" : actualTarget)} required={!optionalLocalId}
+      placeholder={tiered ? "留空沿用各档位的本地 ID" : undefined} resetKey={id}
+      onChange={(nextId) => {
+        const localIds = { ...options.localIds, [id]: nextId };
+        if (optionalLocalId && !nextId) delete localIds[id];
+        onChange({ ...options, localIds });
+      }} />
     {pkg.browserProfile && (() => {
       const bp = pkg.browserProfile;
       const priorDesc = bp.priorMarketId ? `其他模板（${bp.priorMarketId}）` : "来源未知或本机自建身份";

@@ -5,6 +5,7 @@ import { VORTEX_BRIDGE_GLOBAL, type ShellHostBridge } from "@hikoo-core/ai-law-c
 import { theme } from "@hikoo-core/ai-weaver-ui";
 import {
   createShellUiBridge,
+  PaperToastProvider,
   UiBridgeProvider,
   useUiBridge,
   useUiEvent,
@@ -69,7 +70,9 @@ const rootEl = document.getElementById("hikoo-terminal-root");
 if (rootEl) {
   createRoot(rootEl).render(
     <UiBridgeProvider bridge={uiBridge}>
-      <TerminalDrawerOverlayApp />
+      <PaperToastProvider>
+        <TerminalDrawerOverlayApp />
+      </PaperToastProvider>
     </UiBridgeProvider>,
   );
 }

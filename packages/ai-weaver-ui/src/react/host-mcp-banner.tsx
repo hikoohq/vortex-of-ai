@@ -8,6 +8,7 @@ import { tr } from "../i18n.js";
 import { useUiBridge, useUiEvent, useUiLocale } from "./bridge.js";
 import { Button, ConfirmDialog, Notice } from "./controls.js";
 import { formatVortexError } from "./errors.js";
+import { usePaperToast } from "./paper-toast.js";
 
 export interface HostMcpReloadBannerProps {
   /** Optional controlled list of host MCP statuses. When omitted, auto-loads via `hostMcp.status` & `hostMcp.stale.changed`. */
@@ -68,14 +69,19 @@ export function HostMcpReloadBanner({
 }: HostMcpReloadBannerProps) {
   useUiLocale();
   const bridge = useUiBridge();
+  const toast = usePaperToast();
   const controlled = controlledItems !== undefined;
 
   const [fetchedItems, setFetchedItems] = useState<HostMcpStaleStatus[]>([]);
   const [busyKey, setBusyKey] = useState<string | null>(null);
-  const [error, setError] = useState("");
+  const setError = useCallback(
+    (msg: string) => {
+      if (msg) toast.push({ tone: "error", text: msg });
+    },
+    [toast],
+  );
   const [confirmReopenTarget, setConfirmReopenTarget] = useState<HostMcpStaleStatus | null>(null);
   const [reopenSuggestedIds, setReopenSuggestedIds] = useState<Record<string, boolean>>({});
-  const [feedbackById, setFeedbackById] = useState<Record<string, string>>({});
 
   const loadStatus = useCallback(async () => {
     if (controlled || !bridge) return;
@@ -99,7 +105,6 @@ export function HostMcpReloadBanner({
     if (Array.isArray(payload?.items)) {
       setFetchedItems(payload.items);
       setError("");
-      if (payload.items.every((item) => !item.stale)) setFeedbackById({});
     } else {
       void loadStatus();
     }
@@ -125,12 +130,6 @@ export function HostMcpReloadBanner({
     if (busyKey) return;
     setBusyKey(key);
     setError("");
-    setFeedbackById((prev) => {
-      if (!Object.hasOwn(prev, item.targetId)) return prev;
-      const next = { ...prev };
-      delete next[item.targetId];
-      return next;
-    });
     try {
       const res = onReload
         ? await onReload(item.targetId, action, confirmed)
@@ -153,13 +152,14 @@ export function HostMcpReloadBanner({
         stillStale &&
         (item.reason === "BRIDGE_VERSION_MISMATCH" || res?.suggestedAction === "reopen-desktop" || res?.recovered === false)
       ) {
-        setFeedbackById((prev) => ({
-          ...prev,
-          [item.targetId]: tr(
+        toast.push({
+          id: `host-mcp-reload-${item.targetId}`,
+          tone: "info",
+          text: tr(
             "shared.hostMcp.reloadedNeedReopen",
             "已刷新工具清单缓存；如需切换新版桥接进程，请点击「重启宿主以刷新」。",
           ),
-        }));
+        });
       }
     } catch (err) {
       const details = (err as { details?: { code?: string } })?.details;
@@ -215,17 +215,9 @@ export function HostMcpReloadBanner({
                 )}
               </>
             }
-          >
-            {feedbackById[item.targetId] && (
-              <p className="sp-host-mcp-feedback" role="status">
-                {feedbackById[item.targetId]}
-              </p>
-            )}
-          </Notice>
+          />
         );
       })}
-
-      {error && <Notice tone="error" text={error} />}
 
       <ConfirmDialog
         open={Boolean(confirmReopenTarget)}

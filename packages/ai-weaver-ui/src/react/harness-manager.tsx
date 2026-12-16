@@ -21,11 +21,11 @@ import {
   Button,
   ConfirmDialog,
   EmptyState,
-  Notice,
   type NoticeTone,
 } from "./controls.js";
 import { formatVortexError } from "./errors.js";
 import { FilterBar, type FilterField, type FilterSortOption } from "./filter-bar.js";
+import { usePaperToast } from "./paper-toast.js";
 import {
   HarnessCreatePane,
   HarnessDetailPane,
@@ -176,6 +176,7 @@ const APPROVAL_RANK: Record<"unavailable" | HarnessApprovalState, number> = {
  */
 export function HarnessManagerPanel({ active = true, onChanged, focusRequest, onReturnDraft, refreshKey = 0, className = "" }: HarnessManagerPanelProps) {
   const bridge = useUiBridge();
+  const toast = usePaperToast();
   const locale = useUiLocale();
   const tier = useViewportTier();
 
@@ -189,7 +190,14 @@ export function HarnessManagerPanel({ active = true, onChanged, focusRequest, on
   const [nativeAssets, setNativeAssets] = useState<HarnessNativeAssetsResult | null>(null);
   const [nativeLoading, setNativeLoading] = useState(false);
   const [nativeBusy, setNativeBusy] = useState(false);
-  const [notice, setNotice] = useState<{ tone: NoticeTone; title?: string; text: string } | null>(null);
+  const notice: { tone: NoticeTone; title?: string; text: string } | null = null;
+  const setNotice = useCallback(
+    (next: { tone: NoticeTone; title?: string; text: string } | null) => {
+      if (!next) return;
+      toast.push({ tone: next.tone, title: next.title, text: next.text });
+    },
+    [toast],
+  );
 
   const [mode, setMode] = useState<ListDetailMode>("split");
   const [mobileView, setMobileView] = useState<"list" | "detail">("list");
@@ -929,11 +937,6 @@ export function HarnessManagerPanel({ active = true, onChanged, focusRequest, on
               density={density}
               onDensityChange={setDensity}
             />
-            {view === "list" && notice && (
-              <div className="sp-list-feedback">
-                <Notice tone={notice.tone} title={notice.title} text={notice.text} />
-              </div>
-            )}
           </>
         }
         list={
@@ -1000,6 +1003,7 @@ export function HarnessManagerPanel({ active = true, onChanged, focusRequest, on
           ) : rightMode === "create" ? (
             <HarnessCreatePane
               adapters={adapters}
+              existingIds={harnesses.map((h) => h.id)}
               isMobile={tier === "mobile"}
               labelDraft={createLabelDraft}
               onLabelDraftChange={setCreateLabelDraft}

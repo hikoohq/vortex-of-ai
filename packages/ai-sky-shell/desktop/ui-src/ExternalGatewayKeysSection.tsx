@@ -5,6 +5,7 @@ import {
   Notice,
   StatusBadge,
   formatVortexError,
+  usePaperToast,
   useUiLocale,
 } from "@hikoo-core/ai-weaver-ui/react";
 import type { ExternalGatewayCredentialItem } from "./credentials-model.js";
@@ -40,12 +41,12 @@ export function ExternalGatewayKeysSection({
   onDeleteKey,
 }: ExternalGatewayKeysSectionProps) {
   useUiLocale();
+  const toast = usePaperToast();
   const [editingId, setEditingId] = useState<string | null>(null);
   const [draftValue, setDraftValue] = useState("");
   const [showPlain, setShowPlain] = useState(false);
   const [confirmClearId, setConfirmClearId] = useState<string | null>(null);
   const [busyId, setBusyId] = useState<string | null>(null);
-  const [errorsById, setErrorsById] = useState<Record<string, string>>({});
   const lastConsumedFocusSeqRef = useRef(0);
 
   // D1-14: Consume each deep-link focusSeq at most once so ordinary opendata.changed refreshes
@@ -78,12 +79,6 @@ export function ExternalGatewayKeysSection({
     setDraftValue("");
     setShowPlain(false);
     setConfirmClearId(null);
-    setErrorsById((prev) => {
-      if (!prev[gatewayId]) return prev;
-      const next = { ...prev };
-      delete next[gatewayId];
-      return next;
-    });
   };
 
   const cancelEdit = () => {
@@ -95,23 +90,15 @@ export function ExternalGatewayKeysSection({
   const handleSave = async (gatewayId: string) => {
     if (busyId) return;
     if (!draftValue.trim()) {
-      setErrorsById((prev) => ({
-        ...prev,
-        [gatewayId]: tr("sky.settings.credSecretEmptyErr", "请输入非空密钥值。"),
-      }));
+      toast.push({ tone: "error", text: tr("sky.settings.credSecretEmptyErr", "请输入非空密钥值。") });
       return;
     }
     setBusyId(gatewayId);
-    setErrorsById((prev) => {
-      const next = { ...prev };
-      delete next[gatewayId];
-      return next;
-    });
     try {
       await onSaveKey(gatewayId, draftValue);
       cancelEdit();
     } catch (err) {
-      setErrorsById((prev) => ({ ...prev, [gatewayId]: formatVortexError(err) }));
+      toast.push({ tone: "error", text: formatVortexError(err) });
     } finally {
       setBusyId(null);
     }
@@ -120,17 +107,12 @@ export function ExternalGatewayKeysSection({
   const handleDelete = async (gatewayId: string) => {
     if (busyId) return;
     setBusyId(gatewayId);
-    setErrorsById((prev) => {
-      const next = { ...prev };
-      delete next[gatewayId];
-      return next;
-    });
     try {
       await onDeleteKey(gatewayId);
       setConfirmClearId(null);
       if (editingId === gatewayId) cancelEdit();
     } catch (err) {
-      setErrorsById((prev) => ({ ...prev, [gatewayId]: formatVortexError(err) }));
+      toast.push({ tone: "error", text: formatVortexError(err) });
     } finally {
       setBusyId(null);
     }
@@ -191,7 +173,6 @@ export function ExternalGatewayKeysSection({
               const isConfirmClear = confirmClearId === gw.id;
               const isBusy = busyId === gw.id;
               const isFocused = focusItemId === gw.id;
-              const errText = errorsById[gw.id];
 
               return (
                 <li
@@ -365,8 +346,6 @@ export function ExternalGatewayKeysSection({
                       </div>
                     </div>
                   )}
-
-                  {errText && <Notice tone="error" text={errText} />}
                 </li>
               );
             })}

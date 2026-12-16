@@ -422,14 +422,16 @@ describe("AccountAuthDialog P0-11 status-read resilience & MarketInstallPanel er
       await act(async () => {
         root.render(
           <UiBridgeProvider bridge={bridge} scrollbars="native">
-            <AccountAuthDialog
-              open
-              targetId="codex-cli"
-              targetName="Codex"
-              account={{ id: "acc-1", label: "主力 Plus", lastAuthState: "logged-out" }}
-              onClose={() => { closedCount += 1; }}
-              onAuthenticated={() => { authenticatedCount += 1; }}
-            />
+            <PaperToastProvider>
+              <AccountAuthDialog
+                open
+                targetId="codex-cli"
+                targetName="Codex"
+                account={{ id: "acc-1", label: "主力 Plus", lastAuthState: "logged-out" }}
+                onClose={() => { closedCount += 1; }}
+                onAuthenticated={() => { authenticatedCount += 1; }}
+              />
+            </PaperToastProvider>
           </UiBridgeProvider>,
         );
       });
@@ -641,16 +643,18 @@ describe("AccountAuthDialog P0-11 status-read resilience & MarketInstallPanel er
       await act(async () => {
         root.render(
           <UiBridgeProvider bridge={bridge} scrollbars="native">
-            <MarketInstallPanel
-              pin={pin}
-              versions={[{ id: pin.id, version: pin.version, commit_sha: pin.commit, content_sha256: pkg.content_sha256 }]}
-              installer={installer}
-              onSelect={() => {}}
-              active
-              onCancel={() => {}}
-              onInstalled={() => {}}
-              onBusy={() => {}}
-            />
+            <PaperToastProvider>
+              <MarketInstallPanel
+                pin={pin}
+                versions={[{ id: pin.id, version: pin.version, commit_sha: pin.commit, content_sha256: pkg.content_sha256 }]}
+                installer={installer}
+                onSelect={() => {}}
+                active
+                onCancel={() => {}}
+                onInstalled={() => {}}
+                onBusy={() => {}}
+              />
+            </PaperToastProvider>
           </UiBridgeProvider>,
         );
       });
@@ -663,10 +667,20 @@ describe("AccountAuthDialog P0-11 status-read resilience & MarketInstallPanel er
       assert.ok(installBtn, "expected Confirm installation button");
       await clickButton(installBtn);
 
-      const alertEl = document.body.findAll((el) => el.getAttribute("role") === "alert")[0];
-      assert.ok(alertEl, "expected alert banner on install failure");
-      assert.match(alertEl.textContent, /这次操作没能完成/);
-      assert.doesNotMatch(alertEl.textContent, /fetch failed|\(INTERNAL\)/i);
+      const toastEl = document.body.findAll((el) => el.getAttribute("role") === "alert" && el.className.includes("sp-toast"))[0];
+      assert.ok(toastEl, "expected error toast on install failure");
+      assert.match(toastEl.textContent, /这次操作没能完成/);
+      assert.doesNotMatch(toastEl.textContent, /fetch failed|\(INTERNAL\)/i);
+      assert.equal(
+        container.findAll((el) => el.className.includes("market-issue") && el.getAttribute("role") === "alert").length,
+        0,
+        "install failure must not insert an inline alert banner",
+      );
+      assert.equal(installBtn.disabled, true, "ready must remain blocked until preview is refreshed");
+      assert.ok(
+        container.findAll((el) => el.tagName === "BUTTON" && el.textContent.includes("重新预览")).length > 0,
+        "expected Refresh preview button after install failure",
+      );
 
       await act(async () => { root.unmount(); });
     });
@@ -3164,17 +3178,19 @@ describe("AccountAuthDialog P0-11 status-read resilience & MarketInstallPanel er
         await act(async () => {
           root.render(
             <UiBridgeProvider bridge={bridge} scrollbars="native">
-              <HarnessAccountsPanel
-                harnessId="codex-main"
-                targetId="codex-cli"
-                targetName="Codex"
-                accounts={accounts}
-                loading={false}
-                onReload={async () => {}}
-                onQuotaUpdated={(accountId, snapshot) => {
-                  updatedQuotas.push({ accountId, snapshot });
-                }}
-              />
+              <PaperToastProvider>
+                <HarnessAccountsPanel
+                  harnessId="codex-main"
+                  targetId="codex-cli"
+                  targetName="Codex"
+                  accounts={accounts}
+                  loading={false}
+                  onReload={async () => {}}
+                  onQuotaUpdated={(accountId, snapshot) => {
+                    updatedQuotas.push({ accountId, snapshot });
+                  }}
+                />
+              </PaperToastProvider>
             </UiBridgeProvider>,
           );
         });

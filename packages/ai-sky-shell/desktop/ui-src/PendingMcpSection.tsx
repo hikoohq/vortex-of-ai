@@ -5,6 +5,7 @@ import {
   Notice,
   StatusBadge,
   formatVortexError,
+  usePaperToast,
   useUiLocale,
 } from "@hikoo-core/ai-weaver-ui/react";
 import {
@@ -40,11 +41,11 @@ export function PendingMcpSection({
   onConfirm,
 }: PendingMcpSectionProps) {
   const locale = useUiLocale();
+  const toast = usePaperToast();
   const listSep = locale.toLowerCase().startsWith("zh") ? "、" : ", ";
   const [secretDrafts, setSecretDrafts] = useState<Record<string, string>>({});
   const [busyKey, setBusyKey] = useState<string | null>(null);
   const [showGranted, setShowGranted] = useState(false);
-  const [rowErrors, setRowErrors] = useState<Record<string, string>>({});
   const prevDigestsRef = useRef<Record<string, string>>({});
 
   // D1-8: Automatically prune hidden/stale drafts when a secret becomes configured in Vault
@@ -108,11 +109,6 @@ export function PendingMcpSection({
   ) => {
     if (busyKey) return;
     setBusyKey(binding.bindingKey);
-    setRowErrors((prev) => {
-      const next = { ...prev };
-      delete next[binding.bindingKey];
-      return next;
-    });
     // D1-8: Submit only currently visible, still-unconfigured refs from the reviewed preview config.
     const values: Record<string, string> = {};
     for (const ref of visibleMissingRefs) {
@@ -133,7 +129,7 @@ export function PendingMcpSection({
         return next;
       });
     } catch (err) {
-      setRowErrors((prev) => ({ ...prev, [binding.bindingKey]: formatVortexError(err) }));
+      toast.push({ tone: "error", text: formatVortexError(err) });
     } finally {
       setBusyKey(null);
     }
@@ -196,7 +192,6 @@ export function PendingMcpSection({
               const execSummary = previewConfig
                 ? formatMcpConfigExecutionSummary(previewConfig, preview?.target?.command)
                 : "";
-              const rowError = rowErrors[binding.bindingKey];
               const previewReady = !binding.harnessMissing && Boolean(preview?.digest && previewConfig) && !state?.error;
               const canConfirm = previewReady && unfilledMissingSecrets.length === 0;
 
@@ -282,7 +277,6 @@ export function PendingMcpSection({
                       )}
                     />
                   )}
-                  {rowError && <Notice tone="error" text={rowError} />}
 
                   {previewReady && missingSecrets.length > 0 && (
                     <div className="sky-cred-inline-secrets">

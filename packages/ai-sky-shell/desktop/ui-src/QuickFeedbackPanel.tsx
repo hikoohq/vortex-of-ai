@@ -15,7 +15,9 @@ import { tr } from "@hikoo-core/ai-weaver-ui";
 import {
   Button,
   Notice,
+  focusFormField,
   formatVortexError,
+  usePaperToast,
   useUiBridge,
   useUiLocale,
 } from "@hikoo-core/ai-weaver-ui/react";
@@ -153,6 +155,7 @@ export function QuickFeedbackPanel({
 }: QuickFeedbackPanelProps) {
   const bridge = useUiBridge();
   useUiLocale();
+  const toast = usePaperToast();
 
   const titleId = useId();
   const descId = useId();
@@ -557,23 +560,26 @@ export function QuickFeedbackPanel({
   const validateForSubmit = useCallback((): boolean => {
     if (descriptionChars < MIN_DESCRIPTION_CHARS) {
       const remaining = MIN_DESCRIPTION_CHARS - descriptionChars;
-      setFormError(
-        tr("sky.feedback.descTooShort", "请至少填写 10 个字符的说明（当前 {count} 字，还差 {remaining} 字）。", {
-          count: descriptionChars,
-          remaining,
-        }),
+      const msg = tr(
+        "sky.feedback.descTooShort",
+        "请至少填写 10 个字符的说明（当前 {count} 字，还差 {remaining} 字）。",
+        { count: descriptionChars, remaining },
       );
-      descRef.current?.focus({ preventScroll: true });
+      setFormError(msg);
+      toast.push({ id: "quick-feedback-validation", tone: "error", text: msg });
+      focusFormField(descId);
       return false;
     }
     if (descriptionChars > MAX_DESCRIPTION_CHARS) {
-      setFormError(tr("sky.feedback.descTooLong", "说明不能超过 4000 个字符。"));
-      descRef.current?.focus({ preventScroll: true });
+      const msg = tr("sky.feedback.descTooLong", "说明不能超过 4000 个字符。");
+      setFormError(msg);
+      toast.push({ id: "quick-feedback-validation", tone: "error", text: msg });
+      focusFormField(descId);
       return false;
     }
     setFormError("");
     return true;
-  }, [descriptionChars]);
+  }, [descriptionChars, descId, toast]);
 
   const handleSubmit = useCallback(async () => {
     if (!bridge || submittingRef.current || expandingRef.current || !isOnline) return;
@@ -637,6 +643,18 @@ export function QuickFeedbackPanel({
         }
       } else if (result && draftUnchanged) {
         setSubmitFailure(result);
+        const failMsg =
+          result.code === "RATE_LIMITED" && result.retryAfterSeconds
+            ? tr("sky.feedback.rateLimitedHint", "提交过于频繁，请约 {seconds} 秒后重试，或导出本地反馈包。", {
+                seconds: result.retryAfterSeconds,
+              })
+            : result.message;
+        toast.push({
+          id: "quick-feedback-submit-err",
+          tone: "error",
+          title: tr("sky.feedback.submitFailedTitle", "在线提交未成功"),
+          text: failMsg,
+        });
       }
     } catch (error) {
       if (
@@ -644,18 +662,25 @@ export function QuickFeedbackPanel({
         draftVersionRef.current === frozen.draftVersion &&
         lastSessionSeqRef.current === frozen.sessionSeq
       ) {
+        const msg = formatVortexError(error);
         setSubmitFailure({
           ok: false,
           code: "NETWORK_ERROR",
-          message: formatVortexError(error),
+          message: msg,
           suggestOfflineExport: true,
+        });
+        toast.push({
+          id: "quick-feedback-submit-err",
+          tone: "error",
+          title: tr("sky.feedback.submitFailedTitle", "在线提交未成功"),
+          text: msg,
         });
       }
     } finally {
       submittingRef.current = false;
       if (mountedRef.current) setSubmitting(false);
     }
-  }, [bridge, isOnline, validateForSubmit, waitForPendingComposite, clearDraftState]);
+  }, [bridge, isOnline, validateForSubmit, waitForPendingComposite, clearDraftState, toast]);
 
   const handleExpandToFull = useCallback(async () => {
     if (expandingRef.current || submittingRef.current) return;
@@ -769,14 +794,6 @@ export function QuickFeedbackPanel({
       descRef.current?.focus({ preventScroll: true });
     });
   }, [clearDraftState]);
-
-  const failureText = submitFailure
-    ? submitFailure.code === "RATE_LIMITED" && submitFailure.retryAfterSeconds
-      ? tr("sky.feedback.rateLimitedHint", "提交过于频繁，请约 {seconds} 秒后重试，或导出本地反馈包。", {
-          seconds: submitFailure.retryAfterSeconds,
-        })
-      : submitFailure.message
-    : "";
 
   const shotCapturedLabel = tr("sky.quickFeedback.shotCaptured", "已附当前页截图");
   const showFullReceipt = Boolean(submitSuccess && !receiptInline);
@@ -906,36 +923,6 @@ export function QuickFeedbackPanel({
           <div className="sky-qf-form">
             {receiptInline && receiptNotice}
 
-            {submitFailure && (
-              <Notice
-                tone="error"
-                title={tr("sky.feedback.submitFailedTitle", "在线提交未成功")}
-                text={failureText}
-                actions={
-                  <div className="sky-qf-fail-actions">
-                    <Button
-                      size="small"
-                      disabled={submitting || expanding || !isOnline}
-                      onClick={() => void handleSubmit()}
-                    >
-                      {tr("sky.quickFeedback.retryBtn", "重试")}
-                    </Button>
-                    {submitFailure.suggestOfflineExport && (
-                      <Button
-                        size="small"
-                        variant="primary"
-                        busy={expanding}
-                        disabled={submitting || (!onExpandToFull && !bridge)}
-                        onClick={() => void handleExpandToFull()}
-                      >
-                        {tr("sky.quickFeedback.expandExportBtn", "带草稿转完整页导 .zip →")}
-                      </Button>
-                    )}
-                  </div>
-                }
-              />
-            )}
-
             {!hasBridge ? (
               <Notice
                 tone="warn"
@@ -994,6 +981,7 @@ export function QuickFeedbackPanel({
                 rows={4}
                 value={description}
                 aria-invalid={Boolean(formError) || undefined}
+                aria-describedby={`${descId}-meta`}
                 placeholder={tr(
                   "sky.quickFeedback.descPlaceholder",
                   "简单描述遇到的问题、卡顿或建议（至少 10 字，⌘/Ctrl + Enter 提交）…",
@@ -1010,11 +998,11 @@ export function QuickFeedbackPanel({
               />
               <div className="sky-qf-desc-meta">
                 {formError ? (
-                  <span className="sky-qf-error" role="alert">
+                  <span id={`${descId}-meta`} className="sky-qf-error" role="alert" title={formError}>
                     {formError}
                   </span>
                 ) : (
-                  <span className="sky-qf-shortcut-hint">
+                  <span id={`${descId}-meta`} className="sky-qf-shortcut-hint">
                     {tr("sky.quickFeedback.shortcutHint", "⌘/Ctrl + Enter 提交")}
                   </span>
                 )}
@@ -1164,7 +1152,9 @@ export function QuickFeedbackPanel({
             >
               {submitting
                 ? tr("sky.quickFeedback.submittingBtn", "提交中…")
-                : tr("sky.quickFeedback.submitBtn", "提交反馈")}
+                : submitFailure
+                  ? tr("sky.quickFeedback.retryBtn", "重试")
+                  : tr("sky.quickFeedback.submitBtn", "提交反馈")}
             </Button>
           )}
           <button
@@ -1176,7 +1166,9 @@ export function QuickFeedbackPanel({
           >
             {expanding
               ? tr("sky.quickFeedback.expandingLink", "正在展开完整反馈页…")
-              : tr("sky.quickFeedback.expandLink", "展开详细反馈（打码 / 诊断 / 离线导出）→")}
+              : submitFailure?.suggestOfflineExport
+                ? tr("sky.quickFeedback.expandExportBtn", "带草稿转完整页导 .zip →")
+                : tr("sky.quickFeedback.expandLink", "展开详细反馈（打码 / 诊断 / 离线导出）→")}
           </button>
         </footer>
       )}

@@ -1,14 +1,16 @@
 import { useEffect, useId, useMemo, useState, type FormEvent } from "react";
 import {
-  isValidHikooId,
   type WorkspaceServiceProtocol,
   type WorkspaceServiceSpec,
 } from "@hikoo-core/ai-law-contracts";
+import { validateHikooIdInput } from "../../hikoo-id.js";
 import { tr } from "../../i18n.js";
 import { useUiLocale } from "../bridge.js";
-import { Button, Notice } from "../controls.js";
-import { Field } from "../inputs.js";
+import { Button } from "../controls.js";
+import { Field, focusFormField } from "../inputs.js";
 import { PaperSelect, type PaperSelectOption } from "../paper-select.js";
+import { usePaperToast } from "../paper-toast.js";
+import { ResourceIdField } from "../resource-id-field.js";
 import { LightDialog } from "../surfaces.js";
 import {
   buildServiceSpecFromForm,
@@ -19,7 +21,6 @@ import {
   isValidServiceEnvKey,
   parseEnvLines,
   parsePortNumber,
-  slugifyServiceId,
   validateHealthPathInput,
   validateUrlTemplateInput,
 } from "./types.js";
@@ -122,14 +123,17 @@ export function ServiceFormModal({
   initialSpec,
   existingIds,
   saving,
-  submitError,
+  submitError: _submitError,
   onDirtyChange,
   onSubmit,
   onClose,
 }: ServiceFormModalProps) {
   useUiLocale();
+  const toast = usePaperToast();
   const idPrefix = useId();
   const isEdit = Boolean(initialSpec);
+  const [submitted, setSubmitted] = useState(false);
+  const [openSeq, setOpenSeq] = useState(0);
   const initialCommandDisplay = useMemo(
     () => (initialSpec ? formatCommandDisplay(initialSpec.command) : ""),
     [initialSpec],
@@ -150,6 +154,8 @@ export function ServiceFormModal({
     if (!open) return;
     setDraft(makeInitialDraft(initialSpec));
     setErrors({});
+    setSubmitted(false);
+    setOpenSeq((n) => n + 1);
   }, [open, initialSpec]);
 
   const dirty = open && !draftEqual(draft, initialDraft);
@@ -167,7 +173,6 @@ export function ServiceFormModal({
     setDraft((prev) => ({
       ...prev,
       name: value,
-      ...(!isEdit && !prev.idTouched ? { id: slugifyServiceId(value) } : {}),
     }));
     if (errors.name) setErrors((prev) => ({ ...prev, name: undefined }));
   };
@@ -175,6 +180,7 @@ export function ServiceFormModal({
   const handleSubmit = (event: FormEvent) => {
     event.preventDefault();
     if (saving) return;
+    setSubmitted(true);
 
     const nextErrors: FormErrors = {};
     const nameTrimmed = draft.name.trim();
@@ -183,15 +189,11 @@ export function ServiceFormModal({
     }
 
     const idTrimmed = isEdit && initialSpec ? initialSpec.id : draft.id.trim();
-    if (!isValidHikooId(idTrimmed)) {
-      nextErrors.id = tr(
-        "shared.services.form.errId",
-        "服务 ID 须为 1–64 位小写字母、数字或连字符，且以字母或数字开头。",
-      );
-    } else if (!isEdit && existingIds.includes(idTrimmed)) {
-      nextErrors.id = tr("shared.services.form.errIdDup", "服务 ID「{id}」已存在，请更换其他 ID。", {
-        id: idTrimmed,
-      });
+    if (!isEdit) {
+      const idCheck = validateHikooIdInput(draft.id, { required: true, existingIds });
+      if (!idCheck.valid) {
+        nextErrors.id = idCheck.message;
+      }
     }
 
     const preserveArgv = Boolean(
@@ -266,6 +268,23 @@ export function ServiceFormModal({
 
     if (Object.values(nextErrors).some(Boolean)) {
       setErrors(nextErrors);
+      const firstField: Array<[keyof FormErrors, string]> = [
+        ["name", `${idPrefix}-name`],
+        ["id", `${idPrefix}-id`],
+        ["command", `${idPrefix}-command`],
+        ["cwd", `${idPrefix}-cwd`],
+        ["preferred", `${idPrefix}-preferred`],
+        ["envVar", `${idPrefix}-envVar`],
+        ["healthPath", `${idPrefix}-healthPath`],
+        ["urlTemplate", `${idPrefix}-urlTemplate`],
+        ["env", `${idPrefix}-env`],
+      ];
+      const hit = firstField.find(([key]) => Boolean(nextErrors[key]));
+      if (hit) {
+        const msg = nextErrors[hit[0]];
+        if (msg) toast.push({ tone: "error", text: msg });
+        focusFormField(hit[1]);
+      }
       return;
     }
 
@@ -318,12 +337,12 @@ export function ServiceFormModal({
       }
     >
       <form id={formId} className="sp-form" onSubmit={handleSubmit} noValidate>
-        {submitError && <Notice tone="error" text={submitError} />}
         <div className="sp-ws-form-grid">
           <Field
             label={tr("shared.services.form.nameLabel", "服务名称")}
             htmlFor={`${idPrefix}-name`}
             required
+            reserveMessageSlot={2}
             error={errors.name}
           >
             <input
@@ -341,42 +360,39 @@ export function ServiceFormModal({
             />
           </Field>
 
-          <Field
+          <ResourceIdField
+            id={`${idPrefix}-id`}
+            name="id"
             label={tr("shared.services.form.idLabel", "服务 ID")}
-            htmlFor={`${idPrefix}-id`}
+            value={draft.id}
+            onChange={(nextId) => {
+              patch({ id: nextId });
+              if (errors.id) setErrors((prev) => ({ ...prev, id: undefined }));
+            }}
+            sourceName={isEdit ? undefined : draft.name}
+            fallbackPrefix="service"
+            existingIds={isEdit ? undefined : existingIds}
             required
+            readOnly={isEdit}
+            disabled={saving || isEdit}
+            showEmptyError={submitted}
+            manual={isEdit ? true : draft.idTouched}
+            onManualChange={(nextManual) => patch({ idTouched: nextManual })}
+            resetKey={`svc-${openSeq}-${initialSpec?.id ?? "new"}`}
+            placeholder={tr("shared.services.form.idPlaceholder", "例如 web-preview")}
             hint={
               isEdit
                 ? tr("shared.services.form.idLockedHint", "已有服务 ID 不可更改；修改配置后重启服务生效。")
                 : tr("shared.services.form.idHint", "1–64 位小写字母、数字或连字符，工作区内唯一。")
             }
-            error={errors.id}
-          >
-            <input
-              id={`${idPrefix}-id`}
-              name="id"
-              type="text"
-              className="sp-input sp-input--mono"
-              maxLength={64}
-              value={draft.id}
-              placeholder={tr("shared.services.form.idPlaceholder", "例如 web-preview")}
-              disabled={saving || isEdit}
-              readOnly={isEdit}
-              spellCheck={false}
-              autoComplete="off"
-              aria-invalid={Boolean(errors.id) || undefined}
-              onChange={(e) => {
-                patch({ id: e.target.value.toLowerCase(), idTouched: true });
-                if (errors.id) setErrors((prev) => ({ ...prev, id: undefined }));
-              }}
-            />
-          </Field>
+          />
         </div>
 
         <Field
           label={tr("shared.services.form.commandLabel", "启动命令")}
           htmlFor={`${idPrefix}-command`}
           required
+          reserveMessageSlot={2}
           hint={
             isArgvOriginal
               ? tr(
@@ -409,6 +425,7 @@ export function ServiceFormModal({
         <Field
           label={tr("shared.services.form.cwdLabel", "相对目录（可选）")}
           htmlFor={`${idPrefix}-cwd`}
+          reserveMessageSlot={2}
           error={errors.cwd}
         >
           <input
@@ -455,6 +472,7 @@ export function ServiceFormModal({
           <Field
             label={tr("shared.services.form.preferredLabel", "偏好端口（可选）")}
             htmlFor={`${idPrefix}-preferred`}
+            reserveMessageSlot={2}
             error={errors.preferred}
           >
             <input
@@ -478,6 +496,7 @@ export function ServiceFormModal({
           <Field
             label={tr("shared.services.form.envVarLabel", "端口环境变量名")}
             htmlFor={`${idPrefix}-envVar`}
+            reserveMessageSlot={2}
             error={errors.envVar}
           >
             <input
@@ -504,6 +523,7 @@ export function ServiceFormModal({
           <Field
             label={tr("shared.services.form.healthPathLabel", "健康检查路径（可选）")}
             htmlFor={`${idPrefix}-healthPath`}
+            reserveMessageSlot={2}
             hint={
               draft.protocol === "tcp"
                 ? tr(
@@ -536,6 +556,7 @@ export function ServiceFormModal({
           <Field
             label={tr("shared.services.form.urlTemplateLabel", "URL 模板（可选）")}
             htmlFor={`${idPrefix}-urlTemplate`}
+            reserveMessageSlot={2}
             error={errors.urlTemplate}
           >
             <input
@@ -561,6 +582,7 @@ export function ServiceFormModal({
         <Field
           label={tr("shared.services.form.envLabel", "普通环境变量（可选，每行 KEY=VALUE）")}
           htmlFor={`${idPrefix}-env`}
+          reserveMessageSlot={2}
           hint={
             hasMultilineEnv
               ? tr(

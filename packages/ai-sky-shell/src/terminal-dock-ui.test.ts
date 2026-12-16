@@ -13,7 +13,7 @@ import {
   type UiBridge,
 } from "@hikoo-core/ai-law-contracts";
 import { type MessageBundle } from "@hikoo-core/ai-weaver-ui";
-import { UiBridgeProvider } from "@hikoo-core/ai-weaver-ui/react";
+import { PaperToastProvider, UiBridgeProvider } from "@hikoo-core/ai-weaver-ui/react";
 
 interface LoadedDockModule {
   TerminalDock: ComponentType<{
@@ -311,7 +311,11 @@ describe("TerminalDock Windows honest degradation", () => {
           createElement(UiBridgeProvider, {
             bridge,
             scrollbars: "native",
-            children: createElement(TerminalDock, { mode: "overlay", resolvedTheme: "day", controlledOpen: true }),
+            children: createElement(
+              PaperToastProvider,
+              null,
+              createElement(TerminalDock, { mode: "overlay", resolvedTheme: "day", controlledOpen: true }),
+            ),
           }),
         );
       });
@@ -339,6 +343,11 @@ describe("TerminalDock Windows honest degradation", () => {
       const extCall = coreMethods.find((c) => c.method === "terminal.openExternal");
       assert.deepEqual(extCall, { method: "terminal.openExternal", params: { cwd: "C:\\Users\\demo" } });
       assert.match(document.body.textContent, /已在外部终端（Windows Terminal）打开/);
+      assert.equal(
+        container.findAll((el) => el.className.includes("sky-term-unsupported-status")).length,
+        0,
+        "external open receipt must surface via Toast without inserting a DOM paragraph",
+      );
 
       // Works even when bridge.homeDir is absent (falls back to daemon homedir via {})
       coreMethods.length = 0;

@@ -132,7 +132,6 @@ function BookmarkPanel({ bookmark, active, onInstalled, onViewLocal, onUninstall
       } catch (err) {
         if (!live) return;
         const message = formatVortexError(err);
-        setError(message);
         if (!catalogRef.current) {
           try {
             const cached = await client.list(false);
@@ -141,9 +140,10 @@ function BookmarkPanel({ bookmark, active, onInstalled, onViewLocal, onUninstall
             // Keep the primary refresh error visible when no local cache is available.
           }
         }
+        if (!catalogRef.current) setError(message);
         if (isManual) {
           toast.push({
-            tone: "warn",
+            tone: catalogRef.current ? "warn" : "error",
             title: en ? "Refresh failed" : "目录刷新失败",
             text: catalogRef.current
               ? (en ? `${message} Showing cached catalog.` : `${message} 当前仍显示本地缓存。`)
@@ -235,7 +235,7 @@ function BookmarkPanel({ bookmark, active, onInstalled, onViewLocal, onUninstall
     followLatestRef.current = false;
     setSelection(undefined);
   }, []);
-  const unavailable = !bridge ? (en ? "Desktop connection unavailable." : "无法连接桌面后台服务。") : error;
+  const unavailable = !bridge ? (en ? "Desktop connection unavailable." : "无法连接桌面后台服务。") : (catalog ? "" : error);
   return <MarketCatalogList title={en ? scope.en : scope.title} catalog={catalog} quickField={quickField}
     loading={loading} busy={busy} error={unavailable} selectionKey={selectKey} selectedId={selection?.id}
     actions={publishMeta && bridge ? (

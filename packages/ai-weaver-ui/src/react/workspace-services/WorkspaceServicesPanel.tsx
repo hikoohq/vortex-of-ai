@@ -11,8 +11,9 @@ import { tr } from "../../i18n.js";
 import { useUiBridge, useUiEvent, useUiLocale } from "../bridge.js";
 import { ConfigSectionCard, SaveBoundaryPill } from "../config-card.js";
 import { Button, ConfirmDialog, EmptyState, Notice } from "../controls.js";
-import { Field } from "../inputs.js";
+import { Field, focusFormField } from "../inputs.js";
 import { AnimatedCollapse } from "../motion-primitives.js";
+import { usePaperToast } from "../paper-toast.js";
 import { ServiceCard, type ServiceLogsState } from "./ServiceCard.js";
 import { ServiceFormModal } from "./ServiceFormModal.js";
 import {
@@ -57,6 +58,7 @@ export function WorkspaceServicesPanel({
 }: WorkspaceServicesPanelProps) {
   useUiLocale();
   const bridge = useUiBridge();
+  const toast = usePaperToast();
   const idPrefix = useId();
 
   const [services, setServices] = useState<WorkspaceServiceSnapshot[]>([]);
@@ -65,6 +67,7 @@ export function WorkspaceServicesPanel({
   const [rangeStartText, setRangeStartText] = useState("");
   const [rangeEndText, setRangeEndText] = useState("");
   const [rangeError, setRangeError] = useState<string | null>(null);
+  const [rangeErrorField, setRangeErrorField] = useState<"start" | "end" | "both" | null>(null);
   const [rangeOpen, setRangeOpen] = useState(() => mode === "detail");
   const [savingRange, setSavingRange] = useState(false);
 
@@ -72,7 +75,12 @@ export function WorkspaceServicesPanel({
   const [loadedOnce, setLoadedOnce] = useState(false);
   const [hasValidSnapshot, setHasValidSnapshot] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
-  const [actionError, setActionError] = useState<string | null>(null);
+  const setActionError = useCallback(
+    (msg: string | null) => {
+      if (msg) toast.push({ tone: "error", text: msg });
+    },
+    [toast],
+  );
   const [busyByService, setBusyByService] = useState<
     ReadonlyMap<string, "start" | "stop" | "restart" | "delete">
   >(() => new Map());
@@ -87,7 +95,13 @@ export function WorkspaceServicesPanel({
   const [modalOpen, setModalOpen] = useState(false);
   const [editingSpec, setEditingSpec] = useState<WorkspaceServiceSpec | null>(null);
   const [savingModal, setSavingModal] = useState(false);
-  const [modalSubmitError, setModalSubmitError] = useState<string | null>(null);
+  const modalSubmitError: string | null = null;
+  const setModalSubmitError = useCallback(
+    (msg: string | null) => {
+      if (msg) toast.push({ tone: "error", text: msg });
+    },
+    [toast],
+  );
   const [modalDirty, setModalDirty] = useState(false);
 
   const [confirmState, setConfirmState] = useState<ConfirmState>(null);
@@ -111,6 +125,7 @@ export function WorkspaceServicesPanel({
   globalOpenRef.current = globalOpen;
   const loadedOnceRef = useRef(false);
   const hasValidSnapshotRef = useRef(false);
+  const hasGlobalSnapshotRef = useRef(false);
   const servicesRef = useRef(services);
   servicesRef.current = services;
   const portsRef = useRef(ports);
@@ -239,6 +254,7 @@ export function WorkspaceServicesPanel({
           setRangeStartText(res?.portRange ? String(res.portRange.start) : "");
           setRangeEndText(res?.portRange ? String(res.portRange.end) : "");
           setRangeError(null);
+          setRangeErrorField(null);
         }
         loadedOnceRef.current = true;
         hasValidSnapshotRef.current = true;
@@ -248,14 +264,18 @@ export function WorkspaceServicesPanel({
       } catch (err) {
         if (!isCurrentContext(gen, wsId) || !activeRef.current || seq !== listSeqRef.current) return;
         const msg = formatWorkspaceServiceError(err);
-        setLoadError(msg);
+        if (hasValidSnapshotRef.current) {
+          toast.push({ id: "ws-services-refresh-err", tone: "error", text: msg });
+        } else {
+          setLoadError(msg);
+        }
         loadedOnceRef.current = true;
         setLoadedOnce(true);
       } finally {
         if (isCurrentContext(gen, wsId) && seq === listSeqRef.current) setLoading(false);
       }
     },
-    [bridge, workspaceId, isCurrentContext, reportSummary],
+    [bridge, workspaceId, isCurrentContext, reportSummary, toast],
   );
 
   const loadGlobalPorts = useCallback(
@@ -270,14 +290,20 @@ export function WorkspaceServicesPanel({
         const res = await bridge.invoke<WorkspacePortsListResponse>("workspace.ports.list", {});
         if (!isCurrentContext(gen, wsId) || !activeRef.current || seq !== globalSeqRef.current) return;
         setGlobalLeases(Array.isArray(res?.leases) ? res.leases : []);
+        hasGlobalSnapshotRef.current = true;
       } catch (err) {
         if (!isCurrentContext(gen, wsId) || !activeRef.current || seq !== globalSeqRef.current) return;
-        setGlobalError(formatWorkspaceServiceError(err));
+        const msg = formatWorkspaceServiceError(err);
+        if (hasGlobalSnapshotRef.current) {
+          if (!silent) toast.push({ id: "ws-global-ports-refresh-err", tone: "error", text: msg });
+        } else {
+          setGlobalError(msg);
+        }
       } finally {
         if (isCurrentContext(gen, wsId) && seq === globalSeqRef.current) setGlobalLoading(false);
       }
     },
-    [bridge, showGlobalPorts, workspaceId, isCurrentContext],
+    [bridge, showGlobalPorts, workspaceId, isCurrentContext, toast],
   );
 
   const loadLogs = useCallback(
@@ -669,11 +695,15 @@ export function WorkspaceServicesPanel({
       const validated = validatePortRangeInputs(rangeStartText, rangeEndText);
       if (!validated.ok) {
         setRangeError(validated.error);
+        setRangeErrorField(validated.field);
+        toast.push({ tone: "error", text: validated.error });
+        focusFormField(validated.field === "end" ? `${idPrefix}-range-end` : `${idPrefix}-range-start`);
         return;
       }
       nextRange = validated.value;
     }
     setRangeError(null);
+    setRangeErrorField(null);
     if (samePortRange(savedPortRange ?? null, nextRange)) {
       setRangeStartText(nextRange ? String(nextRange.start) : "");
       setRangeEndText(nextRange ? String(nextRange.end) : "");
@@ -701,6 +731,7 @@ export function WorkspaceServicesPanel({
       if (!isCurrentContext(gen, wsId)) return;
       const msg = formatWorkspaceServiceError(err);
       setRangeError(msg);
+      toast.push({ tone: "error", text: msg });
       onStatusRef.current?.(msg, true);
     } finally {
       if (isCurrentContext(gen, wsId)) setSavingRange(false);
@@ -855,7 +886,6 @@ export function WorkspaceServicesPanel({
       )}
 
       {loadError && <Notice tone="error" text={loadError} />}
-      {actionError && !loadError && <Notice tone="error" text={actionError} />}
 
       {/* 1. Managed Services */}
       <ConfigSectionCard
@@ -1136,10 +1166,11 @@ export function WorkspaceServicesPanel({
                   value={rangeStartText}
                   placeholder={tr("shared.services.range.startPlaceholder", "例如 4100")}
                   disabled={readOnly || savingRange || !hasValidSnapshot}
-                  aria-invalid={Boolean(rangeError) || undefined}
+                  aria-invalid={(rangeErrorField === "start" || rangeErrorField === "both") || undefined}
+                  aria-describedby={rangeError ? `${idPrefix}-range-err` : undefined}
                   onChange={(e) => {
                     setRangeStartText(e.target.value.replace(/[^\d]/g, ""));
-                    if (rangeError) setRangeError(null);
+                    if (rangeError) { setRangeError(null); setRangeErrorField(null); }
                   }}
                 />
               </Field>
@@ -1157,19 +1188,25 @@ export function WorkspaceServicesPanel({
                   value={rangeEndText}
                   placeholder={tr("shared.services.range.endPlaceholder", "例如 4999")}
                   disabled={readOnly || savingRange || !hasValidSnapshot}
-                  aria-invalid={Boolean(rangeError) || undefined}
+                  aria-invalid={(rangeErrorField === "end" || rangeErrorField === "both") || undefined}
+                  aria-describedby={rangeError ? `${idPrefix}-range-err` : undefined}
                   onChange={(e) => {
                     setRangeEndText(e.target.value.replace(/[^\d]/g, ""));
-                    if (rangeError) setRangeError(null);
+                    if (rangeError) { setRangeError(null); setRangeErrorField(null); }
                   }}
                 />
               </Field>
             </div>
-            {rangeError && (
-              <p className="sp-field-error" role="alert">
-                {rangeError}
-              </p>
-            )}
+            <p
+              id={`${idPrefix}-range-err`}
+              className={`sp-field-slot sp-field-slot--1${rangeError ? " sp-field-error" : " sp-field-slot--empty"}`}
+              data-state={rangeError ? "error" : "empty"}
+              aria-live="polite"
+              aria-atomic="true"
+              title={rangeError ?? undefined}
+            >
+              {rangeError ?? null}
+            </p>
             {!readOnly && (
               <div className="sp-ws-range-actions">
                 {savedPortRange && (

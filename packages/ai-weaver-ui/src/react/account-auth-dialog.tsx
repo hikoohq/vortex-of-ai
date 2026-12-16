@@ -12,7 +12,8 @@ import { i18n, tr } from "../i18n.js";
 import { useUiBridge, useUiEvent, useUiLocale } from "./bridge.js";
 import { Button, Notice, StatusBadge, type StatusTone } from "./controls.js";
 import { formatVortexError, type VortexErrorLike } from "./errors.js";
-import { Field } from "./inputs.js";
+import { Field, focusFormField } from "./inputs.js";
+import { usePaperToast } from "./paper-toast.js";
 import { LightDialog } from "./surfaces.js";
 
 type StartResponse = HarnessAuthStartResult & { warnings?: Array<{ code: string }> };
@@ -235,6 +236,7 @@ export function AccountAuthDialog({
 }: AccountAuthDialogProps) {
   useUiLocale();
   const bridge = useUiBridge();
+  const toast = usePaperToast();
   const labelInputId = useId();
 
   const [label, setLabel] = useState("");
@@ -245,7 +247,7 @@ export function AccountAuthDialog({
   const [flow, setFlow] = useState<StartResponse | null>(null);
   const [phase, setPhase] = useState<"name" | "starting" | "pending" | "error">("name");
   const [errorText, setErrorText] = useState<string | null>(null);
-  const [statusCheckWarn, setStatusCheckWarn] = useState<string | null>(null);
+  const [needsManualRefresh, setNeedsManualRefresh] = useState(false);
   const [checking, setChecking] = useState(false);
   const [cancelling, setCancelling] = useState(false);
   const [copied, setCopied] = useState(false);
@@ -274,7 +276,7 @@ export function AccountAuthDialog({
       setActiveAccount(target);
       setPhase("starting");
       setErrorText(null);
-      setStatusCheckWarn(null);
+      setNeedsManualRefresh(false);
       setFlow(null);
       setCopied(false);
       setCopiedUrl(false);
@@ -284,7 +286,7 @@ export function AccountAuthDialog({
           ...(harnessId ? { harnessId } : {}),
         });
         if (!mountedRef.current || !openRef.current) return;
-        setStatusCheckWarn(null);
+        setNeedsManualRefresh(false);
         setFlow(result);
         setPhase("pending");
       } catch (error) {
@@ -305,7 +307,7 @@ export function AccountAuthDialog({
     setCopied(false);
     setCopiedUrl(false);
     setErrorText(null);
-    setStatusCheckWarn(null);
+    setNeedsManualRefresh(false);
     setFlow(null);
     if (account) {
       const target = {
@@ -333,7 +335,7 @@ export function AccountAuthDialog({
     if (!current || event.accountId !== current.id) return;
     if (event.action !== "auth-changed") return;
     if (event.state === "logged-in") {
-      setStatusCheckWarn(null);
+      setNeedsManualRefresh(false);
       setFlow(null);
       setPhase("name");
       onAuthenticated?.(current);
@@ -341,33 +343,41 @@ export function AccountAuthDialog({
       return;
     }
     if (event.reason === "LOGIN_EXPIRED" || event.reason === "LOGIN_FAILED") {
-      setStatusCheckWarn(null);
+      setNeedsManualRefresh(false);
       setFlow(null);
       setPhase("error");
       setErrorText(describeAccountAuthReason(event.reason));
       return;
     }
+    const notifyStatusReadFailed = () => {
+      setNeedsManualRefresh(true);
+      toast.push({
+        id: "harness-account-status-warn",
+        tone: "warn",
+        text: tr(
+          "shared.harnessAccounts.statusReadFailed",
+          "暂时没能查到最新登录状态。如果你正在浏览器或终端里完成登录，请放心继续，完成后回来点「刷新状态」即可。",
+        ),
+      });
+    };
+
     if ((phaseRef.current === "pending" || phaseRef.current === "starting") && bridge) {
       // One-shot cached status read (no refresh / no CLI spawn) to confirm whether backend flow ended.
       void bridge
         .invoke<HarnessAccountAuthStatusResult>("harnessAccounts.auth.status", { accountId: current.id })
         .then((status) => {
           if (!mountedRef.current || !openRef.current || activeAccountRef.current?.id !== current.id) return;
-          setStatusCheckWarn(null);
           if (status.state === "logged-in") {
+            setNeedsManualRefresh(false);
             setFlow(null);
             setPhase("name");
             onAuthenticated?.({ ...current, accountLabel: status.accountLabel ?? current.accountLabel });
             onClose();
           } else if (!status.pendingFlow) {
             if (status.state === "unknown" && !status.reason) {
-              setStatusCheckWarn(
-                tr(
-                  "shared.harnessAccounts.statusReadFailed",
-                  "暂时没能查到最新登录状态。如果你正在浏览器或终端里完成登录，请放心继续，完成后回来点「刷新状态」即可。",
-                ),
-              );
+              notifyStatusReadFailed();
             } else {
+              setNeedsManualRefresh(false);
               setFlow(null);
               setPhase("error");
               setErrorText(describeAccountAuthReason(status.reason));
@@ -377,12 +387,7 @@ export function AccountAuthDialog({
         .catch(() => {
           if (!mountedRef.current || !openRef.current || activeAccountRef.current?.id !== current.id) return;
           // P0-11: Do not clear `flow` or report login failure when status polling itself fails.
-          setStatusCheckWarn(
-            tr(
-              "shared.harnessAccounts.statusReadFailed",
-              "暂时没能查到最新登录状态。如果你正在浏览器或终端里完成登录，请放心继续，完成后回来点「刷新状态」即可。",
-            ),
-          );
+          notifyStatusReadFailed();
         });
     }
   });
@@ -404,8 +409,15 @@ export function AccountAuthDialog({
       await startAuthFor(created);
     } catch (error) {
       if (!mountedRef.current) return;
-      setPhase(activeAccountRef.current ? "error" : "name");
-      setErrorText(formatAccountError(error));
+      const msg = formatAccountError(error);
+      if (activeAccountRef.current) {
+        setPhase("error");
+        setErrorText(msg);
+      } else {
+        setPhase("name");
+        toast.push({ id: "harness-account-auth-error", tone: "error", text: msg });
+        focusFormField(labelInputId);
+      }
     }
   };
 
@@ -421,39 +433,51 @@ export function AccountAuthDialog({
         ...(harnessId ? { harnessId } : {}),
       });
       if (!mountedRef.current || !openRef.current || activeAccountRef.current?.id !== current.id) return;
-      setStatusCheckWarn(null);
       if (status.state === "logged-in") {
+        setNeedsManualRefresh(false);
         setFlow(null);
         setPhase("name");
         onAuthenticated?.({ ...current, accountLabel: status.accountLabel ?? current.accountLabel });
         onClose();
       } else if (status.reason === "LOGIN_EXPIRED" || status.reason === "LOGIN_FAILED") {
+        setNeedsManualRefresh(false);
         setFlow(null);
         setPhase("error");
         setErrorText(describeAccountAuthReason(status.reason));
       } else if (!status.pendingFlow && status.state === "unknown" && !status.reason) {
-        setStatusCheckWarn(
-          tr(
+        setNeedsManualRefresh(true);
+        toast.push({
+          id: "harness-account-status-warn",
+          tone: "warn",
+          text: tr(
             "shared.harnessAccounts.statusReadFailed",
             "暂时没能查到最新登录状态。如果你正在浏览器或终端里完成登录，请放心继续，完成后回来点「刷新状态」即可。",
           ),
-        );
+        });
       } else if (!status.pendingFlow && flow?.kind !== "terminal") {
+        setNeedsManualRefresh(false);
         setFlow(null);
         setPhase("error");
         setErrorText(describeAccountAuthReason(status.reason));
       } else if (status.reason) {
-        setErrorText(describeAccountAuthReason(status.reason));
+        toast.push({
+          id: "harness-account-auth-warn",
+          tone: "warn",
+          text: describeAccountAuthReason(status.reason),
+        });
       }
     } catch {
       if (!mountedRef.current || !openRef.current || activeAccountRef.current?.id !== current.id) return;
       // Keep the active login flow open; let the user retry refreshing status once complete.
-      setStatusCheckWarn(
-        tr(
+      setNeedsManualRefresh(true);
+      toast.push({
+        id: "harness-account-status-warn",
+        tone: "warn",
+        text: tr(
           "shared.harnessAccounts.statusReadFailed",
           "暂时没能查到最新登录状态。如果你正在浏览器或终端里完成登录，请放心继续，完成后回来点「刷新状态」即可。",
         ),
-      );
+      });
     } finally {
       if (mountedRef.current) setChecking(false);
     }
@@ -470,7 +494,7 @@ export function AccountAuthDialog({
       await bridge.invoke("harnessAccounts.auth.cancel", { accountId: current.id }).catch(() => undefined);
       if (!mountedRef.current) return;
       setFlow(null);
-      setStatusCheckWarn(null);
+      setNeedsManualRefresh(false);
       if (closeAfter) {
         onClose();
       } else {
@@ -557,7 +581,6 @@ export function AccountAuthDialog({
                 onChange={(e) => setLabel(e.target.value)}
               />
             </Field>
-            {errorText && <Notice tone="error" text={errorText} />}
             <div className="sp-ha-dialog-actions">
               <Button onClick={onClose}>{tr("shared.action.cancel", "取消")}</Button>
               <Button type="submit" variant="primary" disabled={!label.trim()}>
@@ -571,8 +594,7 @@ export function AccountAuthDialog({
           <div className="sp-ha-dialog-state">
             <StatusBadge tone="working">{tr("shared.harnessAccounts.state.pending", "登录中")}</StatusBadge>
             <p className="sp-meta">{tr("shared.harnessAccounts.starting", "正在拉起官方登录流程…")}</p>
-            {statusCheckWarn && <Notice tone="info" text={statusCheckWarn} />}
-            {statusCheckWarn && activeAccount && (
+            {needsManualRefresh && activeAccount && (
               <div className="sp-ha-dialog-actions">
                 <Button variant="primary" busy={checking} onClick={() => void handleRefreshStatus()}>
                   {tr("shared.harnessAccounts.refreshStatus", "刷新状态")}
@@ -656,13 +678,10 @@ export function AccountAuthDialog({
               </div>
             )}
 
-            {statusCheckWarn && <Notice tone="info" text={statusCheckWarn} />}
-            {errorText && <Notice tone="warn" text={errorText} />}
-
             <div className="sp-ha-dialog-actions">
-              {(flow.kind === "terminal" || Boolean(statusCheckWarn)) && (
+              {(flow.kind === "terminal" || needsManualRefresh) && (
                 <Button variant="primary" busy={checking} onClick={() => void handleRefreshStatus()}>
-                  {statusCheckWarn
+                  {needsManualRefresh
                     ? tr("shared.harnessAccounts.refreshStatus", "刷新状态")
                     : tr("shared.harnessAccounts.checkAll", "检查状态")}
                 </Button>

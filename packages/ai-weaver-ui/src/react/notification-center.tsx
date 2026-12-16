@@ -10,8 +10,9 @@ import {
 } from "@hikoo-core/ai-law-contracts";
 import { tr } from "../i18n.js";
 import { useUiBridge, useUiEvent, useUiLocale } from "./bridge.js";
-import { Button, EmptyState, Notice, StatusBadge } from "./controls.js";
+import { Button, EmptyState, StatusBadge } from "./controls.js";
 import { formatVortexError } from "./errors.js";
+import { usePaperToast } from "./paper-toast.js";
 import {
   formatFreshnessAgo,
   formatQuotaAmount,
@@ -284,15 +285,20 @@ export function NotificationCenterPanel({
 }: NotificationCenterPanelProps) {
   const locale = useUiLocale();
   const bridge = useUiBridge();
+  const toast = usePaperToast();
 
   const [snapshot, setSnapshot] = useState<NotificationCenterSnapshot>(EMPTY_NOTIFICATION_SNAPSHOT);
   const [loading, setLoading] = useState(false);
   const [category, setCategory] = useState<NotificationFilterCategory>("all");
   const [confirmKey, setConfirmKey] = useState<string | null>(null);
   const [busyKey, setBusyKey] = useState<string | null>(null);
-  const [feedbackByKey, setFeedbackByKey] = useState<Record<string, { tone: "warn" | "error" | "ok"; text: string }>>({});
   const [quickRestartOpen, setQuickRestartOpen] = useState(false);
-  const [globalError, setGlobalError] = useState("");
+  const setGlobalError = useCallback(
+    (msg: string) => {
+      if (msg) toast.push({ tone: "error", text: msg });
+    },
+    [toast],
+  );
   const seqRef = useRef(0);
 
   const applySnapshot = useCallback(
@@ -425,12 +431,6 @@ export function NotificationCenterPanel({
     if (!bridge || busyKey) return;
     setBusyKey(key);
     setGlobalError("");
-    setFeedbackByKey((prev) => {
-      if (!Object.hasOwn(prev, key)) return prev;
-      const next = { ...prev };
-      delete next[key];
-      return next;
-    });
     try {
       const res = await bridge.invoke<{ recovered?: boolean; reason?: string }>("hostMcp.reload", {
         targetId,
@@ -441,36 +441,29 @@ export function NotificationCenterPanel({
       setConfirmKey(null);
       if (res?.recovered === false) {
         const rawReason = res.reason?.trim();
-        setFeedbackByKey((prev) => ({
-          ...prev,
-          [key]: {
-            tone: "warn",
-            text:
-              rawReason === "busy"
-                ? tr("shared.notifications.restartBusy", "同类型客户端正在重启中，请稍候完成后再试。")
-                : rawReason ||
-                  tr("shared.notifications.restartPending", "已拉起「{name}」，正在等待桥接重新对齐…", {
-                    name: displayName,
-                  }),
-          },
-        }));
+        toast.push({
+          id: `nc-recover-${key}`,
+          tone: "warn",
+          text:
+            rawReason === "busy"
+              ? tr("shared.notifications.restartBusy", "同类型客户端正在重启中，请稍候完成后再试。")
+              : rawReason ||
+                tr("shared.notifications.restartPending", "已拉起「{name}」，正在等待桥接重新对齐…", {
+                  name: displayName,
+                }),
+        });
       } else {
-        setFeedbackByKey((prev) => ({
-          ...prev,
-          [key]: {
-            tone: "ok",
-            text: tr("shared.notifications.restartDone", "已重启「{name}」并完成对齐。", {
-              name: displayName,
-            }),
-          },
-        }));
+        toast.push({
+          id: `nc-recover-${key}`,
+          tone: "ok",
+          text: tr("shared.notifications.restartDone", "已重启「{name}」并完成对齐。", {
+            name: displayName,
+          }),
+        });
       }
       await loadSnapshot();
     } catch (err) {
-      setFeedbackByKey((prev) => ({
-        ...prev,
-        [key]: { tone: "error", text: formatVortexError(err) },
-      }));
+      toast.push({ id: `nc-recover-${key}`, tone: "error", text: formatVortexError(err) });
     } finally {
       setBusyKey(null);
     }
@@ -562,12 +555,6 @@ export function NotificationCenterPanel({
         />
       </div>
 
-      {globalError && (
-        <div className="sp-nc-global-error">
-          <Notice tone="error" text={globalError} />
-        </div>
-      )}
-
       <div className="sp-nc-list" role="list">
         {loading && activeItems.length === 0 ? (
           <div className="sp-nc-empty">
@@ -602,7 +589,6 @@ export function NotificationCenterPanel({
               (act): act is Extract<NotificationAction, { kind: "recover-harness" }> =>
                 act.kind === "recover-harness" && confirmKey === `${itemKey}:${act.targetId}:${act.action}`,
             );
-            const feedback = feedbackByKey[itemKey];
             const tone: "info" | "waiting" | "error" =
               item.severity === "error" ? "error" : item.severity === "warn" ? "waiting" : "info";
 
@@ -730,12 +716,6 @@ export function NotificationCenterPanel({
                     </div>
                   )
                 )}
-
-                {feedback && (
-                  <p className={`sp-nc-feedback is-${feedback.tone}`} role="status">
-                    {feedback.text}
-                  </p>
-                )}
               </article>
             );
           })
@@ -768,7 +748,6 @@ export function NotificationCenterPanel({
               {snapshot.restartTargets.map((target) => {
                 const key = `target:${target.harnessId}`;
                 const confirming = confirmKey === key;
-                const feedback = feedbackByKey[key];
                 return (
                   <li key={target.harnessId} className="sp-nc-target-row">
                     <div className="sp-nc-target-head">
@@ -810,12 +789,6 @@ export function NotificationCenterPanel({
                         }
                         onCancel={() => setConfirmKey(null)}
                       />
-                    )}
-
-                    {feedback && (
-                      <p className={`sp-nc-feedback is-${feedback.tone}`} role="status">
-                        {feedback.text}
-                      </p>
                     )}
                   </li>
                 );

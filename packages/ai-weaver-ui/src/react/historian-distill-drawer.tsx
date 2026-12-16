@@ -14,9 +14,10 @@ import type {
 import { tr } from "../i18n.js";
 import { AvatarBadge } from "./avatar-badge.js";
 import { useUiLocale } from "./bridge.js";
-import { Button, Notice, StatusBadge } from "./controls.js";
+import { Button, StatusBadge } from "./controls.js";
 import { formatIdentitySummary, IdentitySelect, type IdentityOption } from "./identity-select.js";
 import { Field, Select } from "./inputs.js";
+import { usePaperToast } from "./paper-toast.js";
 import { Drawer } from "./surfaces.js";
 
 export type {
@@ -172,6 +173,7 @@ export function HistorianDistillDrawer({
   savedActionLabel,
 }: HistorianDistillDrawerProps) {
   useUiLocale();
+  const toast = usePaperToast();
   const instructionId = useId();
   const fileInputId = useId();
   const draftId = useId();
@@ -193,7 +195,9 @@ export function HistorianDistillDrawer({
   const [draft, setDraft] = useState<HistorianDistillDraftResult | null>(null);
   const [draftText, setDraftText] = useState("");
   const [saving, setSaving] = useState(false);
-  const [error, setError] = useState("");
+  const setError = (msg: string) => {
+    if (msg) toast.push({ tone: "error", text: msg });
+  };
   const [savedResult, setSavedResult] = useState<{
     tier: KnowledgeTier;
     repoId?: string;
@@ -402,10 +406,18 @@ export function HistorianDistillDrawer({
         content: draftText,
       });
       const resolvedRepoId = saved?.repoId ?? selectedTierOption.repoId;
-      setSavedResult({
+      const nextSaved = {
         tier: saved?.tier ?? selectedTierOption.tier,
         ...(resolvedRepoId ? { repoId: resolvedRepoId } : {}),
         relativePath: saved?.relativePath ?? normalizedPath,
+      };
+      setSavedResult(nextSaved);
+      toast.push({
+        id: "historian-distill-saved",
+        tone: "ok",
+        text: tr("shared.historian.savedOk", "已写入开放知识库：{path}", {
+          path: formatKnowledgeTargetPath(selectedTierOption, nextSaved.relativePath),
+        }),
       });
     } catch (err) {
       setError(err instanceof Error ? err.message : tr("shared.historian.saveFailed", "保存笔记失败，请检查文件名后重试。"));
@@ -607,30 +619,6 @@ export function HistorianDistillDrawer({
           </div>
         )}
 
-        {error && <Notice tone="error" text={error} />}
-
-        {savedResult && (
-          <div className="sp-historian-saved">
-            <Notice
-              tone="ok"
-              text={tr("shared.historian.savedOk", "已写入开放知识库：{path}", {
-                path: formatKnowledgeTargetPath(selectedTierOption, savedResult.relativePath),
-              })}
-            />
-            {onOpenSaved && (
-              <div className="sp-historian-saved-actions">
-                <Button
-                  size="small"
-                  variant="primary"
-                  onClick={() => onOpenSaved(savedResult)}
-                >
-                  {savedActionLabel ?? tr("shared.historian.openSaved", "去知识沉淀查看 →")}
-                </Button>
-              </div>
-            )}
-          </div>
-        )}
-
         {!draft ? (
           <div className="sp-form-actions">
             <Button disabled={distilling} onClick={onClose}>
@@ -667,6 +655,11 @@ export function HistorianDistillDrawer({
               onChange={(event) => setDraftText(event.target.value)}
             />
             <div className="sp-form-actions">
+              {savedResult && onOpenSaved && (
+                <Button size="small" onClick={() => onOpenSaved(savedResult)}>
+                  {savedActionLabel ?? tr("shared.historian.openSaved", "去知识沉淀查看 →")}
+                </Button>
+              )}
               <Button size="small" disabled={saving || distilling} onClick={() => void handleDistill()}>
                 {tr("shared.historian.regenerate", "重新提炼")}
               </Button>
