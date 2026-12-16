@@ -189,9 +189,60 @@ export interface IdentityNoticeMessage {
 }
 
 export interface IdentityOverrideChip {
-  key: "permission" | "supply" | "model" | "effort" | "tools" | "prompt";
+  key: "permission" | "supply" | "model" | "effort" | "context" | "tools" | "prompt";
   label: string;
+  title?: string;
   tone: "default" | "accent" | "warn";
+}
+
+export interface DescribeIdentityOverridesOptions {
+  /** Parent base harness used for inherited defaultModel and capability awareness. */
+  harness?: Pick<HarnessEntry, "id" | "targetId" | "defaultModel" | "capabilities"> | null;
+  /** Effective capabilities of the parent harness (falls back to `harness?.capabilities`). */
+  capabilities?: Pick<HarnessCapabilities, "contextWindowOverride" | "supportedModelProtocols"> | null;
+}
+
+export const CORE_OVERRIDE_CHIP_KEYS: ReadonlySet<IdentityOverrideChip["key"]> = new Set([
+  "supply",
+  "permission",
+  "model",
+  "effort",
+  "context",
+]);
+
+export const SIDEBAR_INLINE_CHIP_LIMIT = 3;
+
+export interface PartitionedOverrideChips {
+  visible: IdentityOverrideChip[];
+  folded: IdentityOverrideChip[];
+  foldedTitle: string;
+}
+
+/**
+ * Partitions override chips for the tree sidebar:
+ * core chips (`supply`, `permission`, `model`, `effort`, `context`) are never folded;
+ * only secondary overrides (`tools`, `prompt`) fold into `+N` when total chips exceed the compact inline budget.
+ */
+export function partitionSidebarOverrideChips(
+  chips: readonly IdentityOverrideChip[],
+): PartitionedOverrideChips {
+  if (chips.length <= SIDEBAR_INLINE_CHIP_LIMIT) {
+    return { visible: [...chips], folded: [], foldedTitle: "" };
+  }
+  const visible: IdentityOverrideChip[] = [];
+  const folded: IdentityOverrideChip[] = [];
+  for (const chip of chips) {
+    if (CORE_OVERRIDE_CHIP_KEYS.has(chip.key)) {
+      visible.push(chip);
+    } else {
+      folded.push(chip);
+    }
+  }
+  return {
+    visible,
+    folded,
+    foldedTitle: folded.map((chip) => chip.title ?? chip.label).join(" · "),
+  };
 }
 
 export interface IdentityPermissionSupport {
@@ -789,6 +840,7 @@ export function describeIdentityOverrides(
   item: IdentityWorkbenchItem,
   accountsById: ReadonlyMap<string, HarnessAccountSummary>,
   gatewaysById: ReadonlyMap<string, IdentityGatewaySummary>,
+  options?: DescribeIdentityOverridesOptions,
 ): IdentityOverrideChip[] {
   if (item.default) return [];
   const chips: IdentityOverrideChip[] = [];
@@ -808,9 +860,10 @@ export function describeIdentityOverrides(
     });
   }
   const mode = getIdentitySupplyMode(item);
+  let gw: IdentityGatewaySummary | undefined;
   if (mode === "gateway") {
     const gwId = (typeof item.document.gateway === "string" ? item.document.gateway : item.gateway) ?? "";
-    const gw = gatewaysById.get(gwId);
+    gw = gatewaysById.get(gwId);
     chips.push({
       key: "supply",
       label: tr("shared.identity.override.gateway", "网关 · {name}", { name: gw?.name ?? item.gatewayName ?? gwId }),
@@ -855,7 +908,50 @@ export function describeIdentityOverrides(
   if (effort) {
     chips.push({
       key: "effort",
-      label: tr("shared.identity.override.effort", "思考 · {value}", { value: effort }),
+      label: effort,
+      title: tr("shared.identity.override.effortTitle", "思考档位 · {value}", { value: effort }),
+      tone: "default",
+    });
+  }
+  const effectiveCap = options?.capabilities ?? options?.harness?.capabilities;
+  const supportedProtocols = effectiveCap?.supportedModelProtocols;
+  const explicitContextTokens =
+    effectiveCap?.contextWindowOverride === false
+      ? undefined
+      : readIdentityContextWindowTokens(item.document, item.contextWindowTokens);
+  const gatewayDefaultModel =
+    mode === "gateway" ? resolvePreferredGatewayDefaultModel(gw, supportedProtocols) : undefined;
+  const { inheritedBaseModel } = resolveDerivedInheritedBaseDefaults({
+    supplyMode: mode,
+    harnessDefaultModel: options?.harness?.defaultModel,
+  });
+  const effectiveModel = model || gatewayDefaultModel || inheritedBaseModel || undefined;
+  const inheritedContextTokens =
+    explicitContextTokens === undefined
+      ? resolveInheritedContextWindow({
+          effectiveModel,
+          supplyMode: mode,
+          gateway: mode === "gateway" ? gw : undefined,
+          supportedProtocols,
+        })?.tokens
+      : undefined;
+  const contextTokens = explicitContextTokens ?? inheritedContextTokens;
+  const contextLabel = formatContextWindowTokens(contextTokens);
+  if (contextTokens !== undefined && contextLabel) {
+    const tokenCount = contextTokens.toLocaleString("en-US");
+    chips.push({
+      key: "context",
+      label: contextLabel,
+      title:
+        explicitContextTokens !== undefined
+          ? tr("shared.identity.override.contextOverrideTitle", "上下文窗口 · {value}（覆写，{tokens} tokens）", {
+              value: contextLabel,
+              tokens: tokenCount,
+            })
+          : tr("shared.identity.override.contextTitle", "上下文窗口 · {value}（{tokens} tokens）", {
+              value: contextLabel,
+              tokens: tokenCount,
+            }),
       tone: "default",
     });
   }

@@ -246,6 +246,7 @@ const MOCK_GATEWAYS: IdentityGatewaySummary[] = [
     models: [
       { id: "claude-sonnet-4", protocol: "anthropic-messages", contextLength: 200_000 },
       { id: "claude-opus-4[1m]", protocol: "anthropic-messages", contextLength: 1_000_000 },
+      { id: "custom-reasoning-512k", protocol: "anthropic-messages", contextLength: 512_000 },
     ],
   },
 ];
@@ -271,6 +272,8 @@ function buildInitialHarnesses(): HarnessEntry[] {
       usedBy: [
         { id: "claude-reviewer", name: "代码审查员" },
         { id: "claude-builder", name: "全自动施工员" },
+        { id: "claude-gateway-512k", name: "长上下文推理师（512K）" },
+        { id: "claude-plain", name: "基础继承身份" },
       ],
     },
     {
@@ -493,6 +496,22 @@ function buildInitialIdentities(): CoreIdentityItem[] {
       ["施工"],
     ),
     makeDerivedItem(
+      "claude-gateway-512k",
+      "长上下文推理师（512K）",
+      "claude",
+      "claude-code-cli",
+      { gateway: "gw-anthropic", model: "custom-reasoning-512k", reasoningEffort: "max" },
+      ["推理", "长上下文"],
+    ),
+    makeDerivedItem(
+      "claude-plain",
+      "基础继承身份",
+      "claude",
+      "claude-code-cli",
+      {},
+      ["默认"],
+    ),
+    makeDerivedItem(
       "codex-editor",
       "架构重构助手（网关）",
       "codex",
@@ -500,9 +519,14 @@ function buildInitialIdentities(): CoreIdentityItem[] {
       {
         gateway: "gw-primary",
         model: "gpt-5-codex",
+        reasoningEffort: "xhigh",
         contextWindowTokens: 1_000_000,
         permissionMode: "edits",
-        tools: [{ kind: "combination", id: "ui-polish-kit" }],
+        tools: [
+          { kind: "combination", id: "ui-polish-kit" },
+          { kind: "skill", id: "code-review" },
+        ],
+        systemPrompt: "Lead large architectural refactors with strict backwards compatibility.",
       },
       ["重构"],
     ),
@@ -511,7 +535,7 @@ function buildInitialIdentities(): CoreIdentityItem[] {
       "Codex 独立账号",
       "codex",
       "codex-cli",
-      { accountId: "acc-codex-work", permissionMode: "edits" },
+      { accountId: "acc-codex-work", permissionMode: "edits", model: "internal-preview-v0" },
       ["多账号"],
     ),
     makeDerivedItem(

@@ -489,6 +489,9 @@ export function IdentityWorkbench({
             accounts={ctrl.accounts}
             accountsById={ctrl.accountsById}
             gatewaysById={ctrl.gatewaysById}
+            adaptersByTarget={ctrl.adaptersByTarget}
+            adapterCapabilities={ctrl.adapterCapabilities}
+            harnessCapabilities={ctrl.harnessCapabilities}
             harnessQuotasById={ctrl.harnessQuotasById}
             gatewayQuotasById={ctrl.gatewayQuotasById}
             refreshingAllQuotas={ctrl.refreshingAllQuotas}

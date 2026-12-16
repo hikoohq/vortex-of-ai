@@ -48,8 +48,8 @@ export const IdentityCoreSpecsBar = memo(function IdentityCoreSpecsBar({
           )}
           {secondaryOverrides.length > 0 && (
             <div className="sp-idw-override-list">
-              {secondaryOverrides.map((chip) => (
-                <span key={chip.key} className={`sp-idw-chip is-${chip.tone}`} title={chip.label}>
+              {secondaryOverrides.map((chip, idx) => (
+                <span key={`${chip.key}-${idx}`} className={`sp-idw-chip is-${chip.tone}`} title={chip.title ?? chip.label}>
                   {chip.label}
                 </span>
               ))}

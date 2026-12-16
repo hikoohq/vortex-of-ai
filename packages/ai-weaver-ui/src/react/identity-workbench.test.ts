@@ -3,7 +3,11 @@ import * as assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { createElement } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
 import type { HarnessEntry } from "./harness-manager.js";
+import { IdentityCoreSpecsBar } from "./identity-workbench/IdentityCoreSpecsBar.js";
+import { IdentityTreeSidebar } from "./identity-workbench/IdentityTreeSidebar.js";
 import {
   buildDerivedIdentitySaveRequest,
   buildIdentityCreateDocument,
@@ -23,6 +27,7 @@ import {
   middleTruncatePath,
   normalizeWorkbenchItem,
   partitionIdentitiesForCombination,
+  partitionSidebarOverrideChips,
   readIdentityPermissionMode,
   resolveBaseCoreSpecs,
   resolveDerivedCoreSpecs,
@@ -118,20 +123,32 @@ describe("IdentityWorkbench pure model", () => {
     assert.deepEqual(groups[2].children.map((c) => c.id), ["orphan-bot"]);
   });
 
-  it("summarizes override chips relative to base harness", () => {
-    const gwMap = new Map<string, IdentityGatewaySummary>([
-      ["gw-deepseek", { id: "gw-deepseek", name: "DeepSeek", protocol: "openai-chat" }],
-    ]);
-    const item = makeDerived("arch", "codex", {
-      gateway: "gw-deepseek",
-      model: "deepseek-chat",
-      reasoningEffort: "high",
-      tools: [{ kind: "combination", id: "web-kit" }, { kind: "skill", id: "emil" }],
-      systemPrompt: "Be concise.",
-    });
-    const chips = describeIdentityOverrides(item, new Map(), gwMap);
-    assert.deepEqual(chips.map((c) => c.key), ["supply", "model", "effort", "tools", "prompt"]);
-    assert.equal(chips[0].tone, "accent");
+  it("summarizes override chips relative to base harness with raw effort and context values", () => {
+    const prev = i18n.get();
+    i18n.set("zh-CN");
+    try {
+      const gwMap = new Map<string, IdentityGatewaySummary>([
+        ["gw-deepseek", { id: "gw-deepseek", name: "DeepSeek", protocol: "openai-chat" }],
+      ]);
+      const item = makeDerived("arch", "codex", {
+        gateway: "gw-deepseek",
+        model: "deepseek-chat",
+        reasoningEffort: "high",
+        tools: [{ kind: "combination", id: "web-kit" }, { kind: "skill", id: "emil" }],
+        systemPrompt: "Be concise.",
+      });
+      const chips = describeIdentityOverrides(item, new Map(), gwMap);
+      assert.deepEqual(chips.map((c) => c.key), ["supply", "model", "effort", "context", "tools", "prompt"]);
+      assert.equal(chips[0].tone, "accent");
+      const effortChip = chips.find((c) => c.key === "effort");
+      assert.equal(effortChip?.label, "high");
+      assert.equal(effortChip?.title, "思考档位 · high");
+      const contextChip = chips.find((c) => c.key === "context");
+      assert.equal(contextChip?.label, "128K");
+      assert.equal(contextChip?.title, "上下文窗口 · 128K（128,000 tokens）");
+    } finally {
+      i18n.set(prev);
+    }
   });
 
   it("handles permissionMode draft dirty check, inherit stripping, override chip priority, and capability-driven support", () => {
@@ -634,6 +651,9 @@ describe("CliWorkbench pure session state", () => {
       "shared.identity.perm.fallbackNone",
       "shared.identity.perm.fallbackPartial",
       "shared.identity.override.permFullAccess",
+      "shared.identity.override.effortTitle",
+      "shared.identity.override.contextTitle",
+      "shared.identity.override.contextOverrideTitle",
       "shared.launch.cwdRememberHint",
       "shared.launch.resumeRecordTitle",
       "shared.tui.unsupportedHint",
@@ -1019,7 +1039,7 @@ describe("R2 CLI launch card partitioning & R3A 4-core-specs resolution", () => 
         { tokens: 272_000, source: "native" },
       );
 
-      // Draft dirty check, full document save/clear/capability filtering, and no left-tree context chip
+      // Draft dirty check, full document save/clear/capability filtering, and prefix-free context chip
       const withCtxItem = makeDerived("big-ctx", "codex", {
         model: "gpt-5-codex",
         contextWindowTokens: 1_000_000,
@@ -1036,6 +1056,9 @@ describe("R2 CLI launch card partitioning & R3A 4-core-specs resolution", () => 
       assert.equal(isIdentityBasicDirty(ctxDraft, withCtxItem), false);
       const chipsWithCtx = describeIdentityOverrides(withCtxItem, new Map(), new Map());
       assert.equal(chipsWithCtx.some((c) => c.label.includes("上下文") || c.label.includes("Context")), false);
+      const ctxChip = chipsWithCtx.find((c) => c.key === "context");
+      assert.equal(ctxChip?.label, "1M");
+      assert.match(ctxChip?.title ?? "", /上下文窗口 · 1M.*覆写.*1,000,000/);
 
       const editedCtxDraft = { ...ctxDraft, contextWindowTokens: "512K" };
       assert.equal(isIdentityBasicDirty(editedCtxDraft, withCtxItem), true);
@@ -1340,5 +1363,274 @@ describe("Per-install capability resolution & primary launch mode state", () => 
     assert.equal(matchHarnessNativeAssets(assetsA, "harness-b"), null);
     assert.equal(matchHarnessNativeAssets(null, "harness-b"), null);
     assert.equal(matchHarnessNativeAssets(assetsA, null), null);
+  });
+});
+
+describe("IdentityTreeSidebar derived override chips (#287)", () => {
+  it("resolves context chip with strict priority (explicit > gateway > static) and omits when unknown", () => {
+    const prev = i18n.get();
+    try {
+      i18n.set("zh-CN");
+      const gateway: IdentityGatewaySummary = {
+        id: "gw-multi",
+        name: "Multi GW",
+        protocol: "openai-chat",
+        endpoints: {
+          "openai-chat": {
+            enabled: true,
+            defaultModel: "gw-custom-512k",
+            models: [
+              { id: "gw-custom-512k", contextLength: 512_000 },
+              { id: "claude-opus-4", contextLength: 512_000 },
+              { id: "alias-1m", requestModel: "claude-sonnet-4-6[1m]" },
+            ],
+          },
+          "anthropic-messages": {
+            enabled: true,
+            defaultModel: "claude-opus-4",
+            models: [{ id: "claude-opus-4", contextLength: 200_000 }],
+          },
+        },
+      };
+      const gwMap = new Map<string, IdentityGatewaySummary>([[gateway.id, gateway]]);
+
+      // 1. Explicit contextWindowTokens overrides gateway contextLength & static table
+      const explicitItem = makeDerived("explicit-1m", "codex", {
+        gateway: "gw-multi",
+        model: "claude-opus-4",
+        reasoningEffort: "xhigh",
+        contextWindowTokens: 1_000_000,
+        document: {
+          specVersion: "1",
+          harness: "codex",
+          name: "Explicit 1M",
+          gateway: "gw-multi",
+          model: "claude-opus-4",
+          reasoningEffort: "xhigh",
+          contextWindowTokens: 1_000_000,
+        },
+      });
+      const explicitChips = describeIdentityOverrides(explicitItem, new Map(), gwMap, {
+        capabilities: { contextWindowOverride: true, supportedModelProtocols: ["openai-chat"] },
+      });
+      assert.equal(explicitChips.find((c) => c.key === "effort")?.label, "xhigh");
+      assert.equal(explicitChips.find((c) => c.key === "effort")?.title, "思考档位 · xhigh");
+      assert.equal(explicitChips.find((c) => c.key === "context")?.label, "1M");
+      assert.equal(explicitChips.find((c) => c.key === "context")?.title, "上下文窗口 · 1M（覆写，1,000,000 tokens）");
+
+      // 1b. When engine explicitly forbids contextWindowOverride, stale override falls back to gateway endpoint
+      const unsupportedChips = describeIdentityOverrides(explicitItem, new Map(), gwMap, {
+        capabilities: { contextWindowOverride: false, supportedModelProtocols: ["anthropic-messages"] },
+      });
+      assert.equal(unsupportedChips.find((c) => c.key === "context")?.label, "200K");
+      assert.equal(unsupportedChips.find((c) => c.key === "context")?.title, "上下文窗口 · 200K（200,000 tokens）");
+
+      // 2. Gateway contextLength wins over static model table and works via gateway defaultModel
+      const gwDefaultItem = makeDerived("gw-default", "codex", {
+        gateway: "gw-multi",
+        reasoningEffort: "max",
+      });
+      const gwDefaultChips = describeIdentityOverrides(gwDefaultItem, new Map(), gwMap, {
+        capabilities: { supportedModelProtocols: ["openai-chat"] },
+      });
+      assert.equal(gwDefaultChips.find((c) => c.key === "effort")?.label, "max");
+      assert.equal(gwDefaultChips.find((c) => c.key === "context")?.label, "512K");
+
+      // 3. Static resolveModelContextWindow fallback (direct model, alias requestModel, and inherited base defaultModel)
+      const aliasItem = makeDerived("gw-alias", "codex", { gateway: "gw-multi", model: "alias-1m" });
+      assert.equal(
+        describeIdentityOverrides(aliasItem, new Map(), gwMap, {
+          capabilities: { supportedModelProtocols: ["openai-chat"] },
+        }).find((c) => c.key === "context")?.label,
+        "1M",
+      );
+      const inheritedBaseItem = makeDerived("base-inherit-model", "claude", { permissionMode: "read-only" });
+      const baseHarness = { ...makeHarness("claude", "claude-code-cli", "Claude Code"), defaultModel: "claude-sonnet-4" };
+      assert.equal(
+        describeIdentityOverrides(inheritedBaseItem, new Map(), new Map(), { harness: baseHarness }).find(
+          (c) => c.key === "context",
+        )?.label,
+        "200K",
+      );
+
+      // 4. Unknown model omits context chip completely
+      const unknownItem = makeDerived("unknown-model", "codex", { model: "internal-preview-v0", reasoningEffort: "high" });
+      const unknownChips = describeIdentityOverrides(unknownItem, new Map(), new Map());
+      assert.equal(unknownChips.some((c) => c.key === "context"), false);
+      assert.equal(unknownChips.find((c) => c.key === "effort")?.label, "high");
+
+      // 5. EN locale keeps raw values and localized titles
+      i18n.set("en");
+      const enChips = describeIdentityOverrides(explicitItem, new Map(), gwMap, {
+        capabilities: { contextWindowOverride: true, supportedModelProtocols: ["openai-chat"] },
+      });
+      assert.equal(enChips.find((c) => c.key === "effort")?.label, "xhigh");
+      assert.equal(enChips.find((c) => c.key === "effort")?.title, "Reasoning effort · xhigh");
+      assert.equal(enChips.find((c) => c.key === "context")?.label, "1M");
+      assert.equal(enChips.find((c) => c.key === "context")?.title, "Context window · 1M (override, 1,000,000 tokens)");
+    } finally {
+      i18n.set(prev);
+    }
+  });
+
+  it("never folds core chips into +N and folds only tools/prompt when exceeding inline budget", () => {
+    const prev = i18n.get();
+    i18n.set("zh-CN");
+    try {
+      const gwMap = new Map<string, IdentityGatewaySummary>([
+        ["gw-1", { id: "gw-1", name: "Primary", protocol: "openai-responses" }],
+      ]);
+
+      // All 5 core chips + 2 secondary -> all 5 core stay visible, only tools & prompt fold into +2
+      const fullItem = makeDerived("full-5-core", "codex", {
+        gateway: "gw-1",
+        permissionMode: "full-access",
+        model: "gpt-5-codex",
+        reasoningEffort: "high",
+        contextWindowTokens: 1_000_000,
+        tools: [{ kind: "combination", id: "kit-a" }, { kind: "skill", id: "skill-b" }],
+        systemPrompt: "Be strict.",
+        document: {
+          specVersion: "1",
+          harness: "codex",
+          name: "Full 5 Core",
+          gateway: "gw-1",
+          permissionMode: "full-access",
+          model: "gpt-5-codex",
+          reasoningEffort: "high",
+          contextWindowTokens: 1_000_000,
+          tools: [{ kind: "combination", id: "kit-a" }, { kind: "skill", id: "skill-b" }],
+          systemPrompt: "Be strict.",
+        },
+      });
+      const fullPart = partitionSidebarOverrideChips(describeIdentityOverrides(fullItem, new Map(), gwMap));
+      assert.deepEqual(fullPart.visible.map((c) => c.key), ["permission", "supply", "model", "effort", "context"]);
+      assert.deepEqual(fullPart.folded.map((c) => c.key), ["tools", "prompt"]);
+      assert.equal(fullPart.foldedTitle, "2 项工具 · 系统提示词");
+
+      // 5 core chips with no secondary -> zero +N
+      const coreOnly = describeIdentityOverrides(fullItem, new Map(), gwMap).filter(
+        (c) => c.key !== "tools" && c.key !== "prompt",
+      );
+      const coreOnlyPart = partitionSidebarOverrideChips(coreOnly);
+      assert.equal(coreOnlyPart.visible.length, 5);
+      assert.equal(coreOnlyPart.folded.length, 0);
+
+      // Secondary-only (tools + prompt, 0 core) -> never folded into a lonely +2
+      const toolsOnlyItem = makeDerived("tools-only", "cursor", {
+        tools: [{ kind: "combination", id: "ui-kit" }],
+        systemPrompt: "Review UI.",
+      });
+      const toolsOnlyPart = partitionSidebarOverrideChips(describeIdentityOverrides(toolsOnlyItem, new Map(), gwMap));
+      assert.deepEqual(toolsOnlyPart.visible.map((c) => c.key), ["tools", "prompt"]);
+      assert.equal(toolsOnlyPart.folded.length, 0);
+
+      // Compact row with 3 total (permission + tools + prompt) stays inline without pointless +N
+      const compact3 = makeDerived("compact-3", "cursor", {
+        permissionMode: "read-only",
+        tools: [{ kind: "skill", id: "lint" }],
+        systemPrompt: "Check lint.",
+      });
+      const compact3Part = partitionSidebarOverrideChips(describeIdentityOverrides(compact3, new Map(), gwMap));
+      assert.deepEqual(compact3Part.visible.map((c) => c.key), ["permission", "tools", "prompt"]);
+      assert.equal(compact3Part.folded.length, 0);
+    } finally {
+      i18n.set(prev);
+    }
+  });
+
+  it("renders all core chips in IdentityTreeSidebar without prefixes and avoids duplicating them in IdentityCoreSpecsBar", () => {
+    const prev = i18n.get();
+    i18n.set("zh-CN");
+    try {
+      const harness = makeHarness("codex", "codex-cli", "Codex CLI");
+      const gwMap = new Map<string, IdentityGatewaySummary>([
+        ["gw-main", { id: "gw-main", name: "主力网关", protocol: "openai-responses" }],
+      ]);
+      const item = makeDerived("refactor-bot", "codex", {
+        name: "重构助手",
+        gateway: "gw-main",
+        permissionMode: "edits",
+        model: "gpt-5-codex",
+        reasoningEffort: "xhigh",
+        contextWindowTokens: 1_000_000,
+        tools: [{ kind: "combination", id: "ui-polish-kit" }],
+        systemPrompt: "Strict refactor mode.",
+        document: {
+          specVersion: "1",
+          harness: "codex",
+          name: "重构助手",
+          gateway: "gw-main",
+          permissionMode: "edits",
+          model: "gpt-5-codex",
+          reasoningEffort: "xhigh",
+          contextWindowTokens: 1_000_000,
+          tools: [{ kind: "combination", id: "ui-polish-kit" }],
+          systemPrompt: "Strict refactor mode.",
+        },
+      });
+
+      const sidebarHtml = renderToStaticMarkup(
+        createElement(IdentityTreeSidebar, {
+          harnesses: [harness],
+          identities: [item],
+          accountsById: new Map(),
+          gatewaysById: gwMap,
+          harnessCapabilities: {
+            codex: { modelOverride: true, contextWindowOverride: true, supportedModelProtocols: ["openai-responses"] },
+          },
+          allTags: [],
+          selection: { kind: "derived", identityId: "refactor-bot" },
+          loading: false,
+          filter: { query: "", values: {}, sort: "" },
+          onFilterChange: () => {},
+          onSelectBase: () => {},
+          onSelectDerived: () => {},
+          onCreateDerived: () => {},
+          onScanHarness: () => {},
+          onRegisterHarness: () => {},
+          onRefresh: () => {},
+          onQuickLaunch: () => {},
+        }),
+      );
+
+      for (const key of ["supply", "permission", "model", "effort", "context"]) {
+        assert.match(sidebarHtml, new RegExp(`data-override-chip="${key}"`), `expected core chip ${key}`);
+      }
+      assert.match(sidebarHtml, /data-override-chip="effort" title="思考档位 · xhigh">xhigh</);
+      assert.match(sidebarHtml, /data-override-chip="context" title="上下文窗口 · 1M（覆写，1,000,000 tokens）">1M</);
+      assert.match(sidebarHtml, /data-override-overflow="2" title="1 项工具 · 系统提示词"[^>]*>\+2</);
+      assert.equal(sidebarHtml.includes(">思考 ·"), false);
+      assert.equal(sidebarHtml.includes(">上下文 ·"), false);
+
+      // Right-hand IdentityCoreSpecsBar secondaryOverrides keeps only permission/tools/prompt (never duplicates effort/context)
+      const allOverrides = describeIdentityOverrides(item, new Map(), gwMap);
+      const secondaryOverrides = allOverrides.filter(
+        (chip) => chip.key === "permission" || chip.key === "tools" || chip.key === "prompt",
+      );
+      assert.deepEqual(secondaryOverrides.map((c) => c.key), ["permission", "tools", "prompt"]);
+      const barHtml = renderToStaticMarkup(
+        createElement(IdentityCoreSpecsBar, {
+          specs: resolveDerivedCoreSpecs({
+            draft: createDraftFromIdentity("codex", item),
+            engineName: "Codex",
+            gateway: gwMap.get("gw-main"),
+            candidates: [],
+            capabilities: { modelOverride: true, contextWindowOverride: true, reasoningEfforts: ["high", "xhigh"] },
+          }),
+          secondaryOverrides,
+        }),
+      );
+      assert.equal((barHtml.match(/sp-idw-override-list[\s\S]*?<\/div>/)?.[0] ?? "").includes("xhigh"), false);
+      assert.equal((barHtml.match(/sp-idw-override-list[\s\S]*?<\/div>/)?.[0] ?? "").includes(">1M<"), false);
+
+      // CSS ensures natural wrapping instead of horizontal clipping
+      const css = readFileSync(join(stylesDir, "identity-workbench.css"), "utf8");
+      const overrideRowRule = css.match(/\.sp-idw-override-row\s*\{[^}]*\}/)?.[0] ?? "";
+      assert.match(overrideRowRule, /flex-wrap\s*:\s*wrap/);
+      assert.equal(/overflow\s*:\s*hidden/.test(overrideRowRule), false);
+    } finally {
+      i18n.set(prev);
+    }
   });
 });

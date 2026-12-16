@@ -1,12 +1,16 @@
 import { memo, useMemo, useState } from "react";
-import type { HarnessAccountSummary, UnifiedQuotaSnapshot } from "@hikoo-core/ai-law-contracts";
+import type {
+  AdapterCapabilitySummary,
+  HarnessAccountSummary,
+  UnifiedQuotaSnapshot,
+} from "@hikoo-core/ai-law-contracts";
 import { tr } from "../../i18n.js";
 import { AvatarBadge } from "../avatar-badge.js";
 import { buildOriginFilterField, originBadgeLabel } from "../asset-origin.js";
 import { useUiLocale } from "../bridge.js";
 import { Button, EmptyState, StatusBadge } from "../controls.js";
 import { FilterBar, type FilterField } from "../filter-bar.js";
-import type { HarnessEntry } from "../harness-manager.js";
+import type { HarnessAdapterSummary, HarnessEntry } from "../harness-manager.js";
 import { QuotaRefreshButton } from "../quota-display.js";
 import { QuotaInlineBadge } from "../quota-components/index.js";
 import type { FilterState } from "../workbench-model.js";
@@ -22,7 +26,9 @@ import {
   getIdentitySupplyMode,
   identityIssueTone,
   isIdentityPendingSetup,
+  partitionSidebarOverrideChips,
   readIdentityAccountPool,
+  resolveEffectiveHarnessCapabilities,
   type IdentityGatewaySummary,
   type IdentityLaunchRequest,
   type IdentityWorkbenchItem,
@@ -49,6 +55,9 @@ export interface IdentityTreeSidebarProps {
   accounts?: readonly HarnessAccountSummary[];
   accountsById: ReadonlyMap<string, HarnessAccountSummary>;
   gatewaysById: ReadonlyMap<string, IdentityGatewaySummary>;
+  adaptersByTarget?: ReadonlyMap<string, Pick<HarnessAdapterSummary, "capabilities">>;
+  adapterCapabilities?: Readonly<Record<string, AdapterCapabilitySummary>>;
+  harnessCapabilities?: Readonly<Record<string, AdapterCapabilitySummary>>;
   harnessQuotasById?: ReadonlyMap<string, UnifiedQuotaSnapshot>;
   gatewayQuotasById?: ReadonlyMap<string, UnifiedQuotaSnapshot>;
   refreshingAllQuotas?: boolean;
@@ -96,6 +105,9 @@ export const IdentityTreeSidebar = memo(function IdentityTreeSidebar({
   accounts,
   accountsById,
   gatewaysById,
+  adaptersByTarget,
+  adapterCapabilities,
+  harnessCapabilities,
   harnessQuotasById,
   gatewayQuotasById,
   refreshingAllQuotas = false,
@@ -308,6 +320,16 @@ export const IdentityTreeSidebar = memo(function IdentityTreeSidebar({
               const isCollapsed = collapsedIds.has(group.harnessId) && !filter.query.trim();
               const isBaseSelected = selection?.kind === "base" && selection.harnessId === group.harnessId;
               const status = group.harness ? harnessTone(group.harness) : null;
+              const groupCapabilities = group.harness
+                ? resolveEffectiveHarnessCapabilities({
+                    harnessId: group.harness.id,
+                    targetId: group.harness.targetId,
+                    harness: group.harness,
+                    harnessCapabilities,
+                    adapterCapabilities,
+                    adaptersByTarget,
+                  })
+                : undefined;
 
               return (
                 <div
@@ -479,9 +501,15 @@ export const IdentityTreeSidebar = memo(function IdentityTreeSidebar({
                         group.children.map((item) => {
                           const id = item.ref.identity ?? item.id;
                           const isSelected = selection?.kind === "derived" && selection.identityId === id;
-                          const overrides = describeIdentityOverrides(item, accountsById, gatewaysById);
-                          const visibleChips = overrides.slice(0, 2);
-                          const extraChipCount = overrides.length - visibleChips.length;
+                          const overrides = describeIdentityOverrides(item, accountsById, gatewaysById, {
+                            harness: group.harness,
+                            capabilities: groupCapabilities,
+                          });
+                          const {
+                            visible: visibleChips,
+                            folded: foldedChips,
+                            foldedTitle,
+                          } = partitionSidebarOverrideChips(overrides);
                           const tone = identityIssueTone(item.issues);
 
                           return (
@@ -519,17 +547,25 @@ export const IdentityTreeSidebar = memo(function IdentityTreeSidebar({
                                   <span className="sp-idw-override-row">
                                     {visibleChips.length > 0 ? (
                                       <>
-                                        {visibleChips.map((chip) => (
+                                        {visibleChips.map((chip, idx) => (
                                           <span
-                                            key={chip.key}
+                                            key={`${chip.key}-${idx}`}
                                             className={`sp-idw-chip is-${chip.tone} is-${chip.key}`}
-                                            title={chip.label}
+                                            data-override-chip={chip.key}
+                                            title={chip.title ?? chip.label}
                                           >
                                             {chip.label}
                                           </span>
                                         ))}
-                                        {extraChipCount > 0 && (
-                                          <span className="sp-idw-chip is-default">+{extraChipCount}</span>
+                                        {foldedChips.length > 0 && (
+                                          <span
+                                            className="sp-idw-chip is-default is-overflow"
+                                            data-override-overflow={foldedChips.length}
+                                            title={foldedTitle}
+                                            aria-label={foldedTitle}
+                                          >
+                                            +{foldedChips.length}
+                                          </span>
                                         )}
                                       </>
                                     ) : (

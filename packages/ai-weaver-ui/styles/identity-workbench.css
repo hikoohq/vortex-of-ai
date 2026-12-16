@@ -357,14 +357,26 @@
 
 .sp-idw-derived-row {
   display: flex;
-  align-items: center;
+  align-items: flex-start;
   gap: 4px;
   min-width: 0;
-  padding: 5px 6px;
+  padding: 6px;
   border: 1px solid transparent;
   border-radius: var(--sp-radius-m);
   background: transparent;
   color: var(--sp-ink);
+}
+
+.sp-idw-derived-row > .sp-idw-row-end {
+  margin-top: 1px;
+}
+
+.sp-idw-derived-select {
+  align-items: flex-start;
+}
+
+.sp-idw-derived-select > .sp-avatar-badge {
+  margin-top: 2px;
 }
 
 .sp-idw-derived-row.is-selected {
@@ -375,15 +387,16 @@
 
 .sp-idw-override-row {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 4px;
+  gap: 3px 4px;
   min-width: 0;
-  overflow: hidden;
 }
 
 .sp-idw-chip {
   flex: 0 1 auto;
-  max-width: 150px;
+  min-width: 0;
+  max-width: min(100%, 168px);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -411,6 +424,40 @@
   max-width: 100%;
   overflow: hidden;
   text-overflow: ellipsis;
+}
+
+.sp-idw-chip.is-model,
+.sp-idw-chip.is-effort,
+.sp-idw-chip.is-context {
+  font-family: var(--sp-font-mono);
+  font-size: 0.66rem;
+  line-height: 1.42;
+  font-variant-numeric: tabular-nums;
+}
+
+.sp-idw-chip.is-effort,
+.sp-idw-chip.is-context,
+.sp-idw-chip.is-overflow {
+  flex: 0 0 auto;
+  max-width: 100%;
+  font-variant-numeric: tabular-nums;
+}
+
+.sp-idw-chip.is-effort {
+  background: var(--sp-tone-info-soft);
+  color: var(--sp-tone-info-ink);
+}
+
+.sp-idw-chip.is-context {
+  background: var(--sp-paper-deep);
+  color: var(--sp-ink-2);
+  box-shadow: inset 0 0 0 1px var(--sp-line-strong);
+}
+
+.sp-idw-chip.is-overflow {
+  background: var(--sp-paper-deep);
+  color: var(--sp-ink-3);
+  box-shadow: inset 0 0 0 1px var(--sp-line);
 }
 
 .sp-idw-inherit-hint {
