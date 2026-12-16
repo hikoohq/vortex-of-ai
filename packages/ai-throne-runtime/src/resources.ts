@@ -272,7 +272,9 @@ export class OpenResources {
         this.quota.observe(scope.scope, scope.scopeId, { ...quota, ...(bucket !== undefined && { bucket }) });
       }).catch(() => {});
     });
-    this.harnesses = new Harnesses(home, vault, (harness, allowAutoRenew) => this.previewHarness(harness, allowAutoRenew),
+    this.tags = new UserTagsService(home, (c) =>
+      c.callerKind === "host" || (c.callerKind === "plugin" && this.authority.isOfficial(c.callerId)), changed);
+    this.harnesses = new Harnesses(home, vault, this.tags, (harness, allowAutoRenew) => this.previewHarness(harness, allowAutoRenew),
       async harness => {
         const { entry, provider } = await this.harnessDestination(harness);
         return bindHarness(harness, entry, provider);
@@ -281,8 +283,6 @@ export class OpenResources {
     this.delegateSecretary = services.delegateSecretary;
     this.requestRestart = services.requestRestart;
     this.network = new NetworkService(home, vault, changed, { privateRoot });
-    this.tags = new UserTagsService(home, (c) =>
-      c.callerKind === "host" || (c.callerKind === "plugin" && this.authority.isOfficial(c.callerId)), changed);
     this.harnessAccounts = new HarnessAccountManager({ home, privateRoot,
       adapterFor: async (target) => services.chase.adapters.get(target), emit: () => {},
       getQuota: account => this.cachedQuota("account", account.id, undefined, account), clearQuota: id => this.clearQuota("account", id),

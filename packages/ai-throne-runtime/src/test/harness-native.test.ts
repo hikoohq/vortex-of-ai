@@ -9,7 +9,7 @@ import { validateIssuedGatewayEndpoint } from "../session-helpers.js";
 import { host, setupSessions } from "./session-fixture.js";
 
 test("native sync links real Skills, puts MCP credentials in Vault and excludes unlinked assets", async t => {
-  const { root, home, adapter, core, vault } = await setupSessions(t);
+  const { root, home, adapter, core, entryPath, vault } = await setupSessions(t);
   const sourcePath = join(root, "native", "skill"), md = join(sourcePath, "SKILL.md"), own = join(home, "cycle");
   await mkdir(sourcePath); await writeFile(md, "---\nname: fixture\ndescription: Fixture skill\n---\n");
   await mkdir(own); await writeFile(join(own, "SKILL.md"), "must not link");
@@ -51,7 +51,7 @@ test("native sync links real Skills, puts MCP credentials in Vault and excludes 
   await mkdir(sourcePath); await writeFile(md, "---\nname: fixture\ndescription: Fixture skill\n---\n");
   assert.equal((await sync()).skills[0].linked, false);
   const toggle = (shareNativeAssets: boolean) => core<HarnessNativeAssetsResult>("harnesses.setNativeOptions", { id: "local", shareNativeAssets });
-  await toggle(false);
+  await core("harnesses.save", { targetId: adapter.targetId, entryPath, shareNativeAssets: false });
   await assert.rejects(lstat(mcpPath), { code: "ENOENT" });
   assert.equal(vault.mcpSecretsStatus(id, ["Authorization"])[0].configured, false);
   assert.equal((await toggle(true)).skills[0].linked, true);

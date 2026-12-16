@@ -65,6 +65,12 @@ type State = {
   revokedLegacyHarnesses?: Record<string, true>;
   sessionOwners?: Record<string, string>;
 };
+const proxyNodePrefix = "proxy-node/";
+
+function staleProxyNodeSecrets(state: State, retained: ReadonlySet<string>) {
+  return Object.keys(state.secrets).filter(path => path.startsWith(proxyNodePrefix) && !retained.has(path.slice(proxyNodePrefix.length)));
+}
+
 export interface GatewayStatusEntry {
   gatewayId: string;
   confirmedDigest: string | null;
@@ -186,7 +192,7 @@ export class SecretVault {
     return Buffer.concat([decipher.update(Buffer.from(e.data, "base64")), decipher.final()]).toString("utf8");
   }
   hasProxyNodeAuth(id: string): boolean {
-    return Object.hasOwn(this.state.secrets, "proxy-node/" + checkId(id));
+    return Object.hasOwn(this.state.secrets, proxyNodePrefix + checkId(id));
   }
   proxyNodeAuth(id: string): ProxyAuthCredentials | undefined {
     const secret = this.proxyNodeSecret(id);
@@ -194,44 +200,43 @@ export class SecretVault {
       return { username: secret.username, password: secret.password };
   }
   setProxyNodeAuth(id: string, auth: ProxyAuthCredentials) {
-    return this.setProxyNodeSecret(id, auth);
+    return this.storeSecret(proxyNodePrefix + checkId(id), JSON.stringify(auth));
   }
   proxyNodeSecret(id: string): ProxyNodeSecret | undefined {
-    if (this.hasProxyNodeAuth(id)) return JSON.parse(this.decrypt("proxy-node/" + checkId(id)));
+    if (this.hasProxyNodeAuth(id)) return JSON.parse(this.decrypt(proxyNodePrefix + checkId(id)));
   }
-  setProxyNodeSecret(id: string, secret: ProxyNodeSecret) {
-    return this.storeSecret("proxy-node/" + checkId(id), JSON.stringify(secret));
-  }
-  commitProxyNodeSecrets<T>(records: ReadonlyMap<string, ProxyNodeSecret>, publish: () => Promise<T>): Promise<T> {
-    if (!records.size) return publish();
+  commitProxyNodeSecrets<T>(records: ReadonlyMap<string, ProxyNodeSecret | null>, publish: () => Promise<T>,
+    retained?: ReadonlySet<string>): Promise<T> {
+    if (!records.size && !retained) return publish();
     return this.queue.run(async () => {
       const previous = this.state;
+      const stale = retained ? staleProxyNodeSecrets(previous, retained) : [];
+      if (!records.size && !stale.length) return publish();
       const next = structuredClone(previous);
+      for (const path of stale) delete next.secrets[path];
       for (const [id, secret] of records) {
-        const path = "proxy-node/" + checkId(id);
-        next.secrets[path] = this.seal(path, JSON.stringify(secret));
+        const path = proxyNodePrefix + checkId(id);
+        if (secret === null) delete next.secrets[path];
+        else next.secrets[path] = this.seal(path, JSON.stringify(secret));
       }
       await writeJsonAtomic(this.file, next);
       this.state = next;
       try {
         return await publish();
       } catch (error) {
-        await writeJsonAtomic(this.file, previous);
+        try { await writeJsonAtomic(this.file, previous); }
+        catch { throw failedPrecondition("Routing save failed and the Vault could not be restored."); }
         this.state = previous;
         throw error;
       }
     });
   }
   pruneProxyNodeSecrets(ids: ReadonlySet<string>) {
-    const stale = Object.keys(this.state.secrets)
-      .filter(path => path.startsWith("proxy-node/") && !ids.has(path.slice("proxy-node/".length)));
-    if (!stale.length) return;
     return this.mutate(next => {
+      const stale = staleProxyNodeSecrets(next, ids);
+      if (!stale.length) return false;
       for (const path of stale) delete next.secrets[path];
     });
-  }
-  clearProxyNodeAuth(id: string) {
-    return this.eraseSecret("proxy-node/" + checkId(id));
   }
   legacyDefaultProxyRecord(): string | undefined {
     const key = "plugins/hikoo.gate-of-ai/proxy:_default";

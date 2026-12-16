@@ -6,10 +6,10 @@ import {
   type ProxyNodeSecret, type RpcHandler,
 } from "@hikoo-core/ai-law-contracts";
 import {
-  checkId, normalizeGatewayProxyUrl, readNetworkRoutingConfig, resolveEgressNode,
+  assertWritableSpecVersion, checkId, networkRoutingPath, normalizeGatewayProxyUrl, readNetworkRoutingConfig, resolveEgressNode,
   validateNetworkRoutingConfig, writeNetworkRoutingConfig,
 } from "@hikoo-core/ai-scroll-spec";
-import { readJsonFile, SerialQueue } from "@hikoo-core/ai-tide-core";
+import { hikooIdSchema, parseWithSchema, readJsonFile, SerialQueue, z } from "@hikoo-core/ai-tide-core";
 import {
   EgressProxyServer, parseProxyImport, probeProxyEndpoint, probeProxyNode, resolveEgressProxy,
   type ProxyAuthCredentials,
@@ -22,6 +22,9 @@ import { XrayManager } from "./xray-manager.js";
 interface ProxyLease { url: string; release(): Promise<void> }
 type Changed = (event: { kind: string; id?: string }) => void;
 const control = /[\x00-\x1f\x7f]/;
+const nodeAuthSchema = z.record(hikooIdSchema, z.strictObject({
+  username: z.string().optional(), password: z.string().optional(), uuid: z.string().optional(),
+}).nullable()).optional();
 
 function proxyAuth(username: unknown, password: unknown): ProxyAuthCredentials {
   if (typeof username !== "string" || typeof password !== "string" || (!username && !password) ||
@@ -93,13 +96,11 @@ export class NetworkService {
     return await readNetworkRoutingConfig(this.home) ?? this.migrate();
   }
 
-  async config(): Promise<NetworkRoutingConfig> {
-    return await readNetworkRoutingConfig(this.home) ?? this.writes.run(() => this.loadConfig());
-  }
+  config(): Promise<NetworkRoutingConfig> { return this.writes.run(() => this.loadConfig()); }
 
   async recover() {
     await this.xray.recover();
-    // A crash between the Vault commit and routing publication can only leave unreferenced encrypted entries.
+    // Remove encrypted records for nodes absent from the last published routing config.
     await this.writes.run(async () => {
       const config = await readNetworkRoutingConfig(this.home).catch(() => undefined);
       if (config) await this.vault.pruneProxyNodeSecrets(new Set(config.nodes.map(n => n.id)));
@@ -220,6 +221,48 @@ export class NetworkService {
     await lease?.release();
   }
 
+  private async saveRouting({ config, nodeAuth, ...flat }: Record<string, unknown>) {
+    const document = config ?? flat;
+    if (typeof document === "object" && Object.hasOwn(document, "nodeAuth"))
+      throw invalidArgument("Supply nodeAuth alongside config.");
+    const candidate = validateNetworkRoutingConfig(document);
+    const nodes = new Map(candidate.nodes.map(node => [node.id, node]));
+    const records = new Map<string, ProxyNodeSecret | null>();
+    for (const [id, secret] of Object.entries(parseWithSchema(nodeAuthSchema, nodeAuth, "nodeAuth") ?? {})) {
+      const node = nodes.get(id);
+      if (!node) throw invalidArgument("Unknown proxy node in nodeAuth: " + id);
+      records.set(id, secret === null ? null : inputSecret(node, secret));
+    }
+    const file = networkRoutingPath(this.home);
+    const previous = await readJsonFile<unknown>(file).catch(error => {
+      if (!(error instanceof SyntaxError)) throw error;
+    });
+    assertWritableSpecVersion(previous, file);
+
+    const saved = await this.vault.commitProxyNodeSecrets(records, () => {
+      const next = this.withAuth(candidate);
+      return this.xray.syncConfig(next, () => writeNetworkRoutingConfig(this.home, next));
+    }, new Set(nodes.keys()));
+    const enabled = new Set(saved.nodes.filter(node => node.enabled !== false &&
+      !(records.get(node.id) === null && isEncryptedProxyProtocol(node.protocol))).map(node => node.id));
+    for (const id of this.endpoints.keys()) {
+      if (id && id !== PROXY_NODE_DIRECT && id !== PROXY_NODE_SYSTEM && !enabled.has(id)) await this.invalidate(id).catch(() => undefined);
+    }
+    this.changed({ kind: "network-routing" });
+    return saved;
+  }
+
+  private async saveNodeAuth(params: Record<string, unknown>, clear: boolean) {
+    const id = checkId(params.nodeId), config = await this.loadConfig();
+    const secret = clear ? null : inputSecret(this.node(id, config), params);
+    const result = await this.vault.commitProxyNodeSecrets(new Map([[id, secret]]), () =>
+      this.xray.syncConfig(config, async () => ({ nodeId: id, hasAuth: !clear })));
+    if (clear && config.nodes.some(node => node.id === id && isEncryptedProxyProtocol(node.protocol)))
+      await this.invalidate(id).catch(() => undefined);
+    this.changed({ kind: "network-routing", id });
+    return result;
+  }
+
   async dispose(): Promise<void> {
     this.disposed = true;
     await this.writes.run(async () => {
@@ -233,40 +276,16 @@ export class NetworkService {
 
   methods() {
     return {
-      "network.routing.get": async () => this.withAuth(await this.config()),
-      "network.routing.save": p => this.writes.run(async () => {
-        const config = await writeNetworkRoutingConfig(this.home, this.withAuth(validateNetworkRoutingConfig(p.config ?? p)));
-        const retained = new Set(config.nodes.map(node => node.id));
-        await this.vault.pruneProxyNodeSecrets(retained);
-        const enabled = new Set(config.nodes.filter(node => node.enabled !== false).map(node => node.id));
-        for (const id of this.endpoints.keys()) {
-          if (id && id !== PROXY_NODE_DIRECT && id !== PROXY_NODE_SYSTEM && !enabled.has(id)) await this.invalidate(id);
-        }
-        await this.xray.syncConfig(config);
-        this.changed({ kind: "network-routing" });
-        return config;
-      }),
-      "network.nodes.setAuth": p => this.writes.run(async () => {
-        const id = checkId(p.nodeId), config = await this.loadConfig();
-        await this.vault.setProxyNodeSecret(id, inputSecret(this.node(id, config), p));
-        await this.xray.syncConfig(config);
-        this.changed({ kind: "network-routing", id });
-        return { nodeId: id, hasAuth: true };
-      }),
-      "network.nodes.clearAuth": p => this.writes.run(async () => {
-        const id = checkId(p.nodeId), config = await this.loadConfig();
-        await this.vault.clearProxyNodeAuth(id);
-        if (config.nodes.some(n => n.id === id && isEncryptedProxyProtocol(n.protocol))) await this.invalidate(id);
-        await this.xray.syncConfig(config);
-        this.changed({ kind: "network-routing", id });
-        return { nodeId: id, hasAuth: false };
-      }),
-      "network.nodes.revealSecret": async p => {
-        const node = this.node(checkId(p.nodeId), await this.config());
+      "network.routing.get": () => this.writes.run(async () => this.withAuth(await this.loadConfig())),
+      "network.routing.save": p => this.writes.run(() => this.saveRouting(p)),
+      "network.nodes.setAuth": p => this.writes.run(() => this.saveNodeAuth(p, false)),
+      "network.nodes.clearAuth": p => this.writes.run(() => this.saveNodeAuth(p, true)),
+      "network.nodes.revealSecret": p => this.writes.run(async () => {
+        const node = this.node(checkId(p.nodeId), await this.loadConfig());
         const auth = this.vault.proxyNodeSecret(node.id);
         return { nodeId: node.id, hasAuth: this.hasSecret(node), username: auth?.username ?? null,
           password: auth?.password ?? null, uuid: auth?.uuid ?? null };
-      },
+      }),
       "network.nodes.test": p => this.test(p.nodeId),
       "network.nodes.importParse": p => this.imports.preview(p),
       "network.nodes.importCommit": p => this.writes.run(async () => {

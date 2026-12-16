@@ -99,14 +99,44 @@ test("an unsuccessful routing publication rolls the staged Vault batch back", as
   assert.equal(JSON.parse(await readFile(original, "utf8")).nodes.length, baseline.nodes.length);
 });
 
+test("saving routing publishes a validated credential batch and keeps it out of the routing file", async t => {
+  const { home, methods, privateRoot } = await fixture(t);
+  const save = methods["network.routing.save"];
+  const node = { id: "web", name: "Web", protocol: "http", host: "proxy.example.com", port: 8080 };
+  const config = { specVersion: "1", defaultNodeId: "direct", rules: [], nodes: [node,
+    { ...node, id: "encrypted", protocol: "vless", port: 443, xray: { security: "tls" } }, { ...node, id: "removed" }] };
+  const auth = { username: "example Proxy", password };
+  const saved = await save({ ...config, nodeAuth: { web: auth, encrypted: { uuid }, removed: auth } });
+  assert.deepEqual(saved.nodes.map(({ hasAuth }) => hasAuth), [true, true, true]);
+  const routingFile = join(home, "network-routing.json"), baseline = await readFile(routingFile, "utf8");
+  assert.doesNotMatch(baseline, new RegExp(["nodeAuth", auth.username, password, uuid].join("|")));
+  const reveal = (nodeId: string) => methods["network.nodes.revealSecret"]({ nodeId });
+  const next = { ...saved, nodes: saved.nodes.slice(0, 2) };
+  for (const nodeAuth of [{ web: null, encrypted: { password } }, { web: null, removed: null }]) {
+    await assert.rejects(save({ config: next, nodeAuth }), { code: "INVALID_ARGUMENT" });
+  }
+  assert.equal(await readFile(routingFile, "utf8"), baseline);
+  assert.deepEqual(await reveal("web"), { nodeId: "web", hasAuth: true, ...auth, uuid: null });
+
+  const edited = await save({ config: next, nodeAuth: { web: null } });
+  assert.deepEqual(edited.nodes.map(({ hasAuth }) => hasAuth), [false, true]);
+  assert.deepEqual(await methods["network.routing.get"](), edited);
+  const vault = await SecretVault.open(privateRoot);
+  assert.deepEqual([vault.proxyNodeSecret("web"), vault.proxyNodeSecret("encrypted"), vault.proxyNodeSecret("removed")],
+    [undefined, { uuid }, undefined]);
+  assert.deepEqual(await methods["network.nodes.setAuth"]({ nodeId: "web", ...auth }), { nodeId: "web", hasAuth: true });
+  assert.deepEqual(await methods["network.nodes.clearAuth"]({ nodeId: "web" }), { nodeId: "web", hasAuth: false });
+});
+
 test("one headless kernel tracks live routes and removes private config after idle", {
   skip: process.platform === "win32" && "The fixture uses a POSIX executable script.",
 }, async t => {
-  const { root, privateRoot, methods } = await fixture(t);
+  const { root, home, privateRoot, vault, methods } = await fixture(t);
   const binary = join(root, "xray");
   await writeFile(binary, "#!" + process.execPath + "\n" + [
     'if (process.argv[2] === "version") { console.log("Xray ' + XRAY_VERSION.slice(1) + '"); process.exit(0); }',
     'const doc = JSON.parse(require("node:fs").readFileSync(process.argv[4]));',
+    'if (doc.outbounds[1].settings.servers[0].password === "invalid-fixture-password") process.exit(1);',
     'for (const inbound of doc.inbounds) require("node:net").createServer(socket => {',
     '  let step = 0; socket.on("data", data => {',
     '    if (step === 0) socket.write(Buffer.from([5, 2]));',
@@ -139,6 +169,14 @@ test("one headless kernel tracks live routes and removes private config after id
     assert.equal(built.routing.rules[0].outboundTag, "out-" + nodeId);
     await delay(600);
     assert.equal((await methods["network.kernel.status"]()).pid, state.pid);
+
+    const routingFile = join(home, "network-routing.json"), original = await readFile(routingFile, "utf8");
+    await assert.rejects(methods["network.routing.save"]({ config: { ...config, defaultNodeId: nodeId, harnessLockdown: true },
+      nodeAuth: { [nodeId]: { password: "invalid-fixture-password" } } }), { details: { code: DETAIL_CODES.PROXY_KERNEL_START_FAILED } });
+    assert.equal(await readFile(routingFile, "utf8"), original);
+    assert.deepEqual(vault.proxyNodeSecret(nodeId), { password });
+    assert.deepEqual(JSON.parse(await readFile(runtimeFile, "utf8")), built);
+    (await proxyConnect(url)).destroy();
   } finally { tunnel.destroy(); }
 
   for (let tries = 0; tries < 30 && (await methods["network.kernel.status"]()).state !== "stopped"; tries++) await delay(60);

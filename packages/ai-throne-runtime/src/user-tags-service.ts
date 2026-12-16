@@ -258,7 +258,7 @@ export class UserTagsService {
           await writeResource();
         } catch (error) {
           try { await writeJsonAtomic(path, previous); }
-          catch { throw failedPrecondition("Identity write failed and user tags could not be restored."); }
+          catch { throw failedPrecondition("Resource write failed and user tags could not be restored."); }
           throw error;
         }
       }

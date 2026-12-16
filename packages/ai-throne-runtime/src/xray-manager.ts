@@ -122,7 +122,7 @@ export class XrayManager {
   private readonly kernel: XrayKernel;
   private readonly queue = new SerialQueue();
   private readonly holders = new Map<string, Holder>();
-  private readonly nodes = new Map<string, ActiveNode>();
+  private nodes = new Map<string, ActiveNode>();
   private process?: { child: ChildProcess; binary: XrayBinary };
   private installing?: AbortController;
   private disposed = false;
@@ -284,26 +284,47 @@ export class XrayManager {
     return changed;
   }
 
-  syncConfig(config: NetworkRoutingConfig) {
+  syncConfig<T>(config: NetworkRoutingConfig, publish: () => Promise<T>): Promise<T> {
     return this.queue.run(async () => {
-      if (this.disposed) return;
+      if (this.disposed) return publish();
       const enabled = new Map(config.nodes.filter(n => n.enabled !== false && isEncryptedProxyProtocol(n.protocol)).map(n => [n.id, n]));
       const routes = new Set([config.defaultNodeId, ...config.rules.filter(r => r.enabled !== false).map(r => r.nodeId)]);
+      const expired: string[] = [];
+      const retained = new Set<string>();
       for (const [id, holder] of this.holders) {
         const node = enabled.get(holder.nodeId);
-        if (!node || !this.readSecret(node) || (id.startsWith("route:") && !routes.has(node.id))) this.removeHolder(id);
+        if (!node || !this.readSecret(node) || (id.startsWith("route:") && !routes.has(node.id))) expired.push(id);
+        else retained.add(holder.nodeId);
       }
-      let changed = this.prune();
+      const nodes = new Map<string, ActiveNode>();
+      let changed = false;
       for (const [id, entry] of this.nodes) {
+        if (!retained.has(id)) continue;
         const node = enabled.get(id)!;
         const secret = this.readSecret(node)!;
         const digest = this.digest(node, secret);
-        if (entry.digest !== digest) {
-          this.nodes.set(id, { ...entry, node, secret, digest });
-          changed = true;
-        }
+        changed ||= entry.digest !== digest;
+        nodes.set(id, entry.digest === digest ? entry : { ...entry, node, secret, digest });
       }
-      if (changed) await this.reconcile();
+      changed ||= nodes.size !== this.nodes.size;
+      const current = this.process;
+      const binary = changed && current && !hasExited(current.child) ? current.binary : undefined;
+      const lastError = this.lastError;
+      try {
+        if (changed && !nodes.size) await this.stop();
+        else if (binary) await this.restart(binary, [...nodes.values()]);
+        const result = await publish();
+        this.nodes = nodes;
+        for (const id of expired) this.removeHolder(id);
+        return result;
+      } catch (error) {
+        if (binary) {
+          try { await this.restart(binary); }
+          catch { throw unavailable("The previous Xray configuration could not be restored.", { code: DETAIL_CODES.PROXY_KERNEL_START_FAILED }); }
+          this.lastError = lastError;
+        }
+        throw error;
+      }
     });
   }
 
@@ -339,9 +360,8 @@ export class XrayManager {
     await rm(this.runtimeDir, { recursive: true, force: true });
   }
 
-  private async restart(binary: XrayBinary) {
+  private async restart(binary: XrayBinary, nodes = [...this.nodes.values()]) {
     await this.stop();
-    const nodes = [...this.nodes.values()];
     try {
       await mkdir(this.runtimeDir, { recursive: true, mode: 0o700 });
       await chmod(this.runtimeDir, 0o700);

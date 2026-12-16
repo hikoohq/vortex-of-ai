@@ -233,6 +233,36 @@ test("harness defaults persist, leave trust and quota intact, and never material
   assert.deepEqual(await core("quota.get", quotaRef), quota);
 });
 
+test("saving an existing harness by entry merges options and tags, including omitted and cleared fields", async t => {
+  const { home, entryPath, core, adapter } = await setupSessions(t);
+  const registration = { entryPath, targetId: adapter.targetId };
+  type Entry = HarnessDefaults & {
+    id: string; label?: string; nativeExtensions: boolean; shareNativeAssets: boolean; userTags: string[]; quota: unknown;
+  };
+  const save = (patch: Record<string, unknown>) => core<Entry>("harnesses.save", { ...registration, ...patch });
+  const list = async () => (await core<{ harnesses: Entry[] }>("harnesses.list", {})).harnesses[0];
+  await save({ label: "Original", userTags: ["old"] });
+  Object.assign(adapter, { readQuotaOffline: async () => ({
+    source: "adapter-query", state: "ok", remaining: 64, checkedAt: new Date().toISOString(),
+  }) });
+  const quota = await core<QuotaGetResult>("quota.refresh", { scope: "harness", scopeId: "local" });
+  assert.equal(quota.snapshot?.remaining, 64);
+
+  const edited = await save({ label: " Renamed ", nativeExtensions: false, shareNativeAssets: false,
+    defaultModel: "native-model", defaultReasoningEffort: "high", userTags: [" local ", "local"] });
+  assert.deepEqual([edited.id, edited.label, edited.nativeExtensions, edited.shareNativeAssets, edited.defaultModel,
+    edited.defaultReasoningEffort, edited.userTags, edited.quota], ["local", "Renamed", false, false, "native-model", "high", ["local"], null]);
+  assert.deepEqual((await list()).userTags, ["local"]);
+  assert.equal((await readResource(home, "harness", "local")).document.label, "Renamed");
+
+  await assert.rejects(save({ label: "Invalid edit", userTags: ["bad\ntag"] }), { code: "INVALID_ARGUMENT" });
+  const unchanged = await save({});
+  assert.deepEqual([unchanged.label, unchanged.userTags], ["Renamed", ["local"]]);
+  const cleared = await save({ label: " ", userTags: [] });
+  assert.deepEqual([cleared.label, cleared.userTags, cleared.defaultModel], [undefined, [], "native-model"]);
+  assert.deepEqual((await list()).userTags, []);
+});
+
 test("identity derivation and editing persist or clear context windows and report adapter support", async t => {
   const { home, adapter, core } = await setupSessions(t);
   adapter.capabilities.contextWindowOverride = true;
