@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { hasIdentityNamePlaceholder, resolveIdentityNameTemplate } from "@hikoo-core/ai-law-contracts";
 import {
   AvatarBadge,
   AvatarValuePreview,
@@ -16,7 +17,7 @@ import { blocksMarketAdoption, marketPin, marketTypeName } from "./market-model.
 import { MarketPackageFields } from "./market-package-fields.js";
 import { MarketReleaseNotice } from "./market-release-notice.js";
 import { MarketOrgChartView } from "./market-org-chart-view.js";
-import { sameMarketPin, type MarketChange, type MarketInstaller, type MarketInstallResult, type MarketOptions, type MarketPluginRelease,
+import { sameMarketPin, type MarketChange, type MarketGroupTemplateSource, type MarketInstaller, type MarketInstallResult, type MarketOptions, type MarketPluginRelease,
   type MarketPackage, type MarketPin, type MarketPreview, type MarketPreviewRequest, type MarketRelease, type MarketTarget } from "./market-preview-model.js";
 
 const actionLabels = { create: "新建", reuse: "沿用", replace: "更新" };
@@ -309,8 +310,21 @@ function TemplateBlueprintOverview({
       const identDisplay = identPkg
         ? `${identPkg.name}（${effectiveIdentId}）`
         : effectiveIdentId || member.harness;
-      return identDisplay ? { label: identDisplay } : undefined;
+      return identDisplay ? { label: identDisplay, name: identPkg?.name } : undefined;
     };
+    const resolveMemberDisplayName = (member: MarketGroupTemplateSource["members"][number]) => {
+      if (member.resolvedName?.trim()) return member.resolvedName.trim();
+      const raw = member.overrideName?.trim() || member.name;
+      const identName = resolveMemberIdentity(member)?.name;
+      return resolveIdentityNameTemplate(raw, identName, [member.identity, member.harness, member.id]) || member.id;
+    };
+    const resolvedMembers = group.members.map((member) => ({
+      ...member,
+      name: resolveMemberDisplayName(member),
+      isDynamicName: hasIdentityNamePlaceholder(member.overrideName?.trim() || member.name),
+    }));
+    const leadDisplayName = leadMember ? resolveMemberDisplayName(leadMember) : undefined;
+    const patrolDisplayName = patrolMember ? resolveMemberDisplayName(patrolMember) : undefined;
     return (
       <section className="market-blueprint" aria-label={en ? "Group template contents" : "项目组模板内容预览"}>
         <div className="market-blueprint-head-row">
@@ -347,7 +361,7 @@ function TemplateBlueprintOverview({
         <div className="market-blueprint-meta">
           {leadMember && (
             <span className="market-blueprint-pill">
-              {en ? "Lead: " : "默认负责人："}{leadMember.name}
+              {en ? "Lead: " : "默认负责人："}{leadDisplayName}
             </span>
           )}
           <span className="market-blueprint-pill">
@@ -357,7 +371,7 @@ function TemplateBlueprintOverview({
             <span className="market-blueprint-pill">
               {en
                 ? `Patrol every ${group.patrol.intervalMinutes ?? 10}m`
-                : `定时巡检：每 ${group.patrol.intervalMinutes ?? 10} 分钟${patrolMember ? `（${patrolMember.name}）` : ""}`}
+                : `定时巡检：每 ${group.patrol.intervalMinutes ?? 10} 分钟${patrolMember ? `（${patrolDisplayName}）` : ""}`}
             </span>
           )}
         </div>
@@ -370,7 +384,7 @@ function TemplateBlueprintOverview({
                 patrol: group.patrol,
                 idleWatch: group.idleWatch,
                 orgChart: group.orgChart,
-                members: group.members,
+                members: resolvedMembers,
               }}
               en={en}
               resolveIdentity={resolveMemberIdentity}
@@ -381,7 +395,7 @@ function TemplateBlueprintOverview({
           <div className="market-blueprint-block">
             <span className="market-blueprint-label">{en ? "Roles & responsibilities" : "成员岗位"}</span>
             <ul className="market-blueprint-members">
-              {group.members.map((member) => {
+              {resolvedMembers.map((member) => {
                 const isLead = member.id === group.leadMemberId;
                 const identDisplay = resolveMemberIdentity(member)?.label;
                 return (
@@ -389,6 +403,11 @@ function TemplateBlueprintOverview({
                     <div className="market-blueprint-member-head">
                       <strong>{member.name}</strong>
                       {isLead && <span className="market-blueprint-lead">{en ? "Lead" : "负责人"}</span>}
+                      {member.isDynamicName && (
+                        <span className="market-blueprint-member-ident">
+                          {en ? "Dynamic name" : "称谓随身份联动"}
+                        </span>
+                      )}
                       {identDisplay && (
                         <span className="market-blueprint-member-ident">
                           {en ? "Identity: " : "绑定身份："}{identDisplay}
@@ -450,7 +469,7 @@ function TemplateBlueprintOverview({
 
   if (target.secretarySource) {
     const sec = target.secretarySource;
-    const isDynamicName = Boolean(sec.name?.includes("{identity}"));
+    const isDynamicName = hasIdentityNamePlaceholder(sec.name);
     const displayName = sec.resolvedName?.trim() || sec.name?.trim();
     const showInstalledName = Boolean(displayName && (isDynamicName || displayName !== target.name));
     return (

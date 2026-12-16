@@ -1,7 +1,16 @@
 import { realpath } from "node:fs/promises";
 import { isAbsolute } from "node:path";
-import type { GatewayUsageFeed, UnifiedUsageFacets, UnifiedUsageGroupBy, UnifiedUsageHeatmapCell, UnifiedUsageLedgerEntry,
-  UnifiedUsageLedgerQuery, UnifiedUsageQuery, UnifiedUsageRow } from "@hikoo-core/ai-law-contracts";
+import {
+  resolveIdentityNameTemplate,
+  type GatewayUsageFeed,
+  type UnifiedUsageFacets,
+  type UnifiedUsageGroupBy,
+  type UnifiedUsageHeatmapCell,
+  type UnifiedUsageLedgerEntry,
+  type UnifiedUsageLedgerQuery,
+  type UnifiedUsageQuery,
+  type UnifiedUsageRow,
+} from "@hikoo-core/ai-law-contracts";
 import { readGroup, type Resource } from "@hikoo-core/ai-scroll-spec";
 import { isPathWithin, redactLogText } from "@hikoo-core/ai-tide-core";
 import { inWindow, type UsageBucket, type UsageWindow } from "./usage-stats.js";
@@ -50,7 +59,8 @@ export async function usageLabels(resources: readonly Resource[], accountLabels:
   const groups = await Promise.all(workspaces.map(async row => [row.id, await readGroup(row.rootPath).catch(() => undefined)] as const));
   const memberNames = new Map(groups.map(([id, group]) => [id, new Map(group?.members.map(member => {
     const identity = member.identity ? identityNames.get(member.identity) : member.harness;
-    const name = (member.overrideName?.trim() || member.name).replaceAll("{identity}", () => identity ?? "");
+    const raw = member.overrideName?.trim() || member.name;
+    const name = resolveIdentityNameTemplate(raw, identity, [member.identity, member.harness, member.id]);
     return [member.id, safeUsageText(name)];
   }))]));
   const gateways = new Map(Object.entries(feed?.gatewayNames ?? {}));

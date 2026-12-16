@@ -4,6 +4,40 @@ import type { GatewayProtocol, HarnessCapabilities, HarnessDefaults } from "./ha
 export const IDENTITY_PERMISSION_MODES = ["inherit", "read-only", "edits", "full-access"] as const;
 export type IdentityPermissionMode = (typeof IDENTITY_PERMISSION_MODES)[number];
 
+export const IDENTITY_NAME_PLACEHOLDER = "{identity}" as const;
+
+export function hasIdentityNamePlaceholder(value: string | null | undefined): boolean {
+  return typeof value === "string" && value.includes(IDENTITY_NAME_PLACEHOLDER);
+}
+
+/**
+ * Expands `{identity}` placeholders in a dynamic member or secretary display name template.
+ * - Static names without `{identity}` are returned unchanged.
+ * - Non-empty `identityName` replaces `{identity}` via callback (safe against `$&` / `$1` sequences)
+ *   and strips any nested `{identity}` tokens inside `identityName`.
+ * - Missing/empty `identityName` strips `{identity}` and collapses extra whitespace.
+ * - If the rendered string is empty, falls back to the first non-empty string in `fallbacks`.
+ */
+export function resolveIdentityNameTemplate(
+  rawTemplate: string,
+  identityName?: string | null,
+  fallbacks?: readonly (string | null | undefined)[],
+): string {
+  if (!rawTemplate.includes(IDENTITY_NAME_PLACEHOLDER)) return rawTemplate;
+  const cleanedIdentity = (identityName ?? "").replaceAll(IDENTITY_NAME_PLACEHOLDER, "").trim();
+  const rendered = cleanedIdentity
+    ? rawTemplate.replaceAll(IDENTITY_NAME_PLACEHOLDER, () => cleanedIdentity).trim()
+    : rawTemplate.replaceAll(IDENTITY_NAME_PLACEHOLDER, "").replace(/\s+/gu, " ").trim();
+  if (rendered) return rendered;
+  if (fallbacks) {
+    for (const candidate of fallbacks) {
+      const trimmed = candidate?.trim();
+      if (trimmed) return trimmed;
+    }
+  }
+  return "";
+}
+
 export function isIdentityPermissionMode(value: unknown): value is IdentityPermissionMode {
   return IDENTITY_PERMISSION_MODES.some(mode => mode === value);
 }
