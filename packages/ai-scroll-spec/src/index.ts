@@ -17,7 +17,7 @@ export * from "./market-merge.js";
 export {
   MARKET_CATALOG_LAYOUT, assertPublicMarketAsset, cleanMarketSkillMarkdown,
   evaluationLocalScenariosDir, evaluationRunsDir, evaluationStateDir,
-  marketCatalogCacheDir, marketIntakeCacheDir, marketPathParts,
+  marketCatalogCacheDir, marketIntakeCacheDir, marketPackageCacheDir, marketPathParts,
   marketSkillFiles, marketStateDir, readLocalMarketAsset, readMarketAdoptedIds,
   type MarketAdoptedIdSets,
 } from "./market-assets.js";

@@ -327,8 +327,7 @@
     "identity": {
       "type": "object",
       "required": [
-        "specVersion",
-        "harness"
+        "specVersion"
       ],
       "not": {
         "required": ["gateway", "accountId"],
@@ -353,7 +352,7 @@
           }
         },
         "harness": {
-          "$ref": "#/$defs/id"
+          "oneOf": [{ "$ref": "#/$defs/id" }, { "const": "" }]
         },
         "model": {
           "type": "string"
@@ -368,6 +367,18 @@
         },
         "permissionMode": {
           "enum": ["inherit", "read-only", "edits", "full-access"]
+        },
+        "marketRecommendations": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "harness": { "$ref": "#/$defs/id" },
+            "model": { "type": "string", "pattern": "\\S" },
+            "reasoningEffort": { "type": "string", "pattern": "\\S" },
+            "gateway": { "$ref": "#/$defs/id" },
+            "gatewayProtocol": { "enum": ["openai-chat", "openai-responses", "anthropic-messages"] },
+            "permissionMode": { "enum": ["read-only", "edits", "full-access"] }
+          }
         },
         "systemPrompt": {
           "type": "string"

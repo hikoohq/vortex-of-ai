@@ -89,7 +89,7 @@ async function validateEntryPath(path: string): Promise<void> {
 type IdentityReference = { id: string; name: string; harness: string };
 
 async function readIdentityReferences(home: string, catalog: Catalog): Promise<IdentityReference[]> {
-  const identities = catalog.resources.flatMap((r) => r.kind === "identity"
+  const identities = catalog.resources.flatMap((r) => r.kind === "identity" && r.harness
     ? [{ id: r.id, name: r.name, harness: r.harness }] : []);
   for (const error of catalog.errors) {
     if (error.kind !== "identity" || !error.file.endsWith(".json")) continue;

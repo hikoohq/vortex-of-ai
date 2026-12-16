@@ -1,8 +1,9 @@
 import { isAbsolute } from "node:path";
 import { IDENTITY_PERMISSION_MODES, invalidArgument, isIdentityPermissionMode, isValidHikooId,
-  type HarnessDefaults, type IdentityPermissionMode } from "@hikoo-core/ai-law-contracts";
+  type HarnessDefaults, type IdentityMarketRecommendations, type IdentityPermissionMode } from "@hikoo-core/ai-law-contracts";
 import type { Issue } from "./issues.js";
 import {
+  GATEWAY_PROTOCOL_ORDER,
   isGatewayGroup,
   validateGateway,
   validateGatewayGroupCatalog,
@@ -43,11 +44,12 @@ export interface Harness extends Entry<"harness">, HarnessDefaults {
   targetId: string; entryPath: string; label?: string; nativeExtensions?: boolean; shareNativeAssets?: boolean;
 }
 export interface Identity extends Entry<"identity"> {
-  harness: string; model?: string; reasoningEffort?: string; systemPrompt?: string;
+  harness?: string; model?: string; reasoningEffort?: string; systemPrompt?: string;
   contextWindowTokens?: number;
   permissionMode?: IdentityPermissionMode;
   tools: Selection[]; gateway?: string; accountId?: string; accountPool?: true;
   avatar?: string;
+  marketRecommendations?: IdentityMarketRecommendations;
 }
 export interface WorkspaceEntry extends Entry<"workspace"> { rootPath: string }
 export type Resource = Skill | Mcp | Combination | Harness | Identity | WorkspaceEntry | Gateway;
@@ -130,6 +132,28 @@ export function parseHarnessDefault(value: unknown, field: keyof HarnessDefaults
   return value.trim() || undefined;
 }
 
+function parseMarketRecommendations(value: unknown): IdentityMarketRecommendations {
+  const { harness, model, reasoningEffort, gateway, gatewayProtocol, permissionMode, ...unknownFields } =
+    object(value, "marketRecommendations");
+  if (Object.keys(unknownFields).length) throw invalidArgument("Unsupported marketRecommendations field.");
+  const protocol = GATEWAY_PROTOCOL_ORDER.find(protocol => protocol === gatewayProtocol);
+  if (gatewayProtocol !== undefined && protocol === undefined) {
+    throw invalidArgument("Unsupported marketRecommendations.gatewayProtocol.");
+  }
+  const permission = isIdentityPermissionMode(permissionMode) && permissionMode !== "inherit" ? permissionMode : undefined;
+  if (permissionMode !== undefined && permission === undefined) {
+    throw invalidArgument("Unsupported marketRecommendations.permissionMode.");
+  }
+  return {
+    ...(harness !== undefined && { harness: checkId(harness) }),
+    ...(model !== undefined && { model: string(model, "marketRecommendations.model") }),
+    ...(reasoningEffort !== undefined && { reasoningEffort: string(reasoningEffort, "marketRecommendations.reasoningEffort") }),
+    ...(gateway !== undefined && { gateway: checkId(gateway) }),
+    ...(protocol !== undefined && { gatewayProtocol: protocol }),
+    ...(permission !== undefined && { permissionMode: permission }),
+  };
+}
+
 export function parseJson(kind: Exclude<Kind, "skill">, id: string, value: unknown): Exclude<Resource, Skill> {
   if (kind === "gateway") return validateGateway(id, value);
   let doc = versioned(value);
@@ -162,8 +186,11 @@ export function parseJson(kind: Exclude<Kind, "skill">, id: string, value: unkno
     }
     const avatar = doc.avatar === undefined ? undefined : validateAvatarUri(doc.avatar);
     const contextWindowTokens = parseContextWindowTokens(doc.contextWindowTokens);
-    return { ...fields, ...options, kind, harness: checkId(doc.harness), tools: parseSelections(doc.tools),
+    const harness = doc.harness === undefined || doc.harness === "" ? undefined : checkId(doc.harness);
+    const marketRecommendations = doc.marketRecommendations === undefined ? undefined : parseMarketRecommendations(doc.marketRecommendations);
+    return { ...fields, ...options, kind, harness, tools: parseSelections(doc.tools),
       ...(contextWindowTokens !== undefined && { contextWindowTokens }),
+      ...(marketRecommendations !== undefined && { marketRecommendations }),
       ...(accountPool === true && { accountPool }),
       ...(accountId && { accountId }), ...(permissionMode && { permissionMode }), ...(avatar !== undefined ? { avatar } : {}) };
   }
@@ -275,9 +302,12 @@ export function resolveIdentity(catalog: readonly Resource[], ref: IdentityRef, 
     identity = catalog.find((r): r is Identity => r.kind === "identity" && r.id === input.identity);
     if (!identity) invalid("identity");
   }
-  const harnessId = identity?.harness ?? input?.harness;
+  const harnessId = identity ? identity.harness : input?.harness;
   harness = catalog.find((r): r is Harness => r.kind === "harness" && r.id === harnessId);
-  if (!harness) issues.push({ code: "HARNESS_NOT_FOUND", severity: "error", details: { id: harnessId } });
+  if (identity && !harnessId) {
+    const recommendedTargetId = identity.marketRecommendations?.harness;
+    issues.push({ code: "HARNESS_UNCONFIGURED", severity: "error", details: { ...(recommendedTargetId && { recommendedTargetId }) } });
+  } else if (!harness) issues.push({ code: "HARNESS_NOT_FOUND", severity: "error", details: { id: harnessId } });
   const nativeDefaults = identity?.gateway?.trim() ? undefined : harness;
   const nonBlank = (value: string | undefined) => typeof value === "string" && !value.trim() ? undefined : value;
   const values = {

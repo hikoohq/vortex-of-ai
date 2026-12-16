@@ -422,7 +422,7 @@ export class HarnessAccountManager {
     const { resources } = await readCatalog(this.options.home, ["identity"]);
     const usage = new Map<string, HarnessAccountUsageRef[]>();
     for (const identity of resources) {
-      if (identity.kind !== "identity" || !identity.accountId) continue;
+      if (identity.kind !== "identity" || !identity.accountId || !identity.harness) continue;
       const rows = usage.get(identity.accountId) ?? [];
       rows.push({ identityId: identity.id, identityName: identity.name, harnessId: identity.harness });
       usage.set(identity.accountId, rows);

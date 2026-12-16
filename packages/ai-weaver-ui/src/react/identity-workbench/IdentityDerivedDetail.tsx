@@ -71,6 +71,8 @@ import {
   identityRefKey,
   identityToolKindLabel,
   isIdentityEntranceDirty,
+  isIdentityPendingSetup,
+  permissionModeShortLabel,
   readIdentityMarketCategories,
   readIdentityUserTags,
   resolveDerivedCoreSpecs,
@@ -239,7 +241,21 @@ export const IdentityDerivedDetail = memo(function IdentityDerivedDetail({
   const supportsDesktop = supportsDesktopLaunch(effectiveCapability);
   const supportsDesktopDir = supportsDesktopDirectory(effectiveCapability);
   const issues = selected?.issues ?? [];
-  const hasErrorIssue = issues.some((issue) => issue.severity === "error");
+  const pendingSetup = !creating && isIdentityPendingSetup(selected);
+  const marketRec = !creating ? selected?.marketRecommendations : undefined;
+  const recommendedHarnessEntry = useMemo(
+    () => (marketRec?.harness ? harnesses.find((h) => h.targetId === marketRec.harness) : undefined),
+    [harnesses, marketRec?.harness],
+  );
+  const recommendedGatewayEntry = useMemo(
+    () => (marketRec?.gateway ? gatewaysById.get(marketRec.gateway) : undefined),
+    [gatewaysById, marketRec?.gateway],
+  );
+  const diagnosticIssues = useMemo(
+    () => issues.filter((issue) => issue.code !== "HARNESS_UNCONFIGURED"),
+    [issues],
+  );
+  const hasErrorIssue = diagnosticIssues.some((issue) => issue.severity === "error");
   const savedMode = selected ? getIdentitySupplyMode(selected) : "native";
   const entranceDirty = !creating && selected ? isIdentityEntranceDirty(draft, selected) : false;
   const gatewayDefaultModel =
@@ -307,8 +323,9 @@ export const IdentityDerivedDetail = memo(function IdentityDerivedDetail({
   );
 
   const showSubmitErrors = creating ? createSubmitted : basicSubmitted;
+  const requiresHarnessOnSave = creating || !pendingSetup || draft.supplyMode !== "native";
   const harnessFieldError =
-    showSubmitErrors && !draft.harness.trim()
+    showSubmitErrors && requiresHarnessOnSave && !draft.harness.trim()
       ? tr("shared.launch.errPickBase", "请选择父级基类引擎。")
       : undefined;
   const accountFieldError =
@@ -328,7 +345,7 @@ export const IdentityDerivedDetail = memo(function IdentityDerivedDetail({
       focusFormField(`${idPrefix}-avatar`);
       return false;
     }
-    if (!draft.harness.trim()) {
+    if (requiresHarnessOnSave && !draft.harness.trim()) {
       toast.push({ tone: "error", text: tr("shared.launch.errPickBase", "请选择父级基类引擎。") });
       focusFormField(`${idPrefix}-harness`);
       return false;
@@ -799,7 +816,7 @@ export const IdentityDerivedDetail = memo(function IdentityDerivedDetail({
     selectedAccount,
   ]);
   const identityId = selected?.ref.identity ?? draft.id;
-  const effectiveSubTab: DerivedSubTab = subTab === "issues" && issues.length === 0 ? "basic" : subTab;
+  const effectiveSubTab: DerivedSubTab = subTab === "issues" && diagnosticIssues.length === 0 ? "basic" : subTab;
   const effectiveTargetId = matchedHarness?.targetId ?? selected?.targetId;
   const desktopAllowedForRoute = supportsDesktop && savedMode === "native";
   const directDesktopOnly = !supportsTui && supportsDesktop && !supportsDesktopDir;
@@ -914,7 +931,7 @@ export const IdentityDerivedDetail = memo(function IdentityDerivedDetail({
           messageId={`${idPrefix}-harness-msg`}
           reserveMessageSlot={1}
           error={harnessFieldError}
-          required
+          required={requiresHarnessOnSave}
         >
           <div className="sp-idw-inline-row">
             <Select
@@ -922,6 +939,7 @@ export const IdentityDerivedDetail = memo(function IdentityDerivedDetail({
               ariaLabel={tr("shared.identity.fieldParentBase", "父级基类 Harness")}
               invalid={Boolean(harnessFieldError)}
               ariaDescribedBy={harnessFieldError ? `${idPrefix}-harness-msg` : undefined}
+              placeholder={tr("shared.identity.selectHarnessPh", "请选择本机 AI 引擎…")}
               options={harnessOptions}
               value={draft.harness}
               onChange={handleHarnessChange}
@@ -932,6 +950,27 @@ export const IdentityDerivedDetail = memo(function IdentityDerivedDetail({
               </Button>
             )}
           </div>
+          {marketRec?.harness && (
+            <div className="sp-idw-rec-hint" data-rec-field="harness">
+              <span className="sp-idw-rec-label">
+                {tr("shared.identity.rec.harness", "模板推荐：{value}", {
+                  value: recommendedHarnessEntry
+                    ? `${recommendedHarnessEntry.name} (${marketRec.harness})`
+                    : marketRec.harness,
+                })}
+              </span>
+              {recommendedHarnessEntry && draft.harness !== recommendedHarnessEntry.id && (
+                <button
+                  type="button"
+                  className="sp-idw-rec-apply"
+                  data-action="apply-rec-harness"
+                  onClick={() => handleHarnessChange(recommendedHarnessEntry.id)}
+                >
+                  {tr("shared.identity.rec.applyHarness", "选用推荐引擎")}
+                </button>
+              )}
+            </div>
+          )}
         </Field>
 
         <div
@@ -1178,6 +1217,38 @@ export const IdentityDerivedDetail = memo(function IdentityDerivedDetail({
           )}
 
           {supplyDiag && <Notice tone={supplyDiag.tone} title={supplyDiag.title} text={supplyDiag.text} />}
+          {(marketRec?.gateway || marketRec?.gatewayProtocol) && (
+            <div className="sp-idw-rec-hint" data-rec-field="supply">
+              <span className="sp-idw-rec-label">
+                {tr("shared.identity.rec.supply", "模板推荐：{value}", {
+                  value: [
+                    recommendedGatewayEntry?.name ?? marketRec.gateway,
+                    marketRec.gatewayProtocol,
+                  ]
+                    .filter(Boolean)
+                    .join(" · "),
+                })}
+              </span>
+              {recommendedGatewayEntry && (draft.supplyMode !== "gateway" || draft.gateway !== recommendedGatewayEntry.id) && (
+                <button
+                  type="button"
+                  className="sp-idw-rec-apply"
+                  data-action="apply-rec-gateway"
+                  onClick={() =>
+                    onDraftChange((prev) => ({
+                      ...prev,
+                      supplyMode: "gateway",
+                      gateway: recommendedGatewayEntry.id,
+                      accountPool: false,
+                      accountId: "",
+                    }))
+                  }
+                >
+                  {tr("shared.identity.rec.applyGateway", "选用推荐网关")}
+                </button>
+              )}
+            </div>
+          )}
         </div>
 
         <ModelEffortCascader
@@ -1218,6 +1289,45 @@ export const IdentityDerivedDetail = memo(function IdentityDerivedDetail({
           loading={modelEffort.loading}
         />
 
+        {(marketRec?.model || marketRec?.reasoningEffort) && (
+          <div className="sp-idw-rec-group">
+            {marketRec.model && (
+              <div className="sp-idw-rec-hint" data-rec-field="model">
+                <span className="sp-idw-rec-label">
+                  {tr("shared.identity.rec.model", "模板推荐：{value}", { value: marketRec.model })}
+                </span>
+                {draft.model.trim() !== marketRec.model && (
+                  <button
+                    type="button"
+                    className="sp-idw-rec-apply"
+                    data-action="apply-rec-model"
+                    onClick={() => onDraftChange((prev) => ({ ...prev, model: marketRec.model ?? "" }))}
+                  >
+                    {tr("shared.identity.rec.applyValue", "一键填入")}
+                  </button>
+                )}
+              </div>
+            )}
+            {marketRec.reasoningEffort && (
+              <div className="sp-idw-rec-hint" data-rec-field="reasoningEffort">
+                <span className="sp-idw-rec-label">
+                  {tr("shared.identity.rec.effort", "模板推荐思考强度：{value}", { value: marketRec.reasoningEffort })}
+                </span>
+                {draft.reasoningEffort.trim() !== marketRec.reasoningEffort && (
+                  <button
+                    type="button"
+                    className="sp-idw-rec-apply"
+                    data-action="apply-rec-effort"
+                    onClick={() => onDraftChange((prev) => ({ ...prev, reasoningEffort: marketRec.reasoningEffort ?? "" }))}
+                  >
+                    {tr("shared.identity.rec.applyValue", "一键填入")}
+                  </button>
+                )}
+              </div>
+            )}
+          </div>
+        )}
+
         <ContextWindowOverrideField
           id={`${idPrefix}-context-window`}
           value={draft.contextWindowTokens}
@@ -1235,6 +1345,25 @@ export const IdentityDerivedDetail = memo(function IdentityDerivedDetail({
           engineName={matchedAdapter?.displayName ?? matchedHarness?.name ?? matchedHarness?.targetId}
           onChange={(permissionMode) => onDraftChange((prev) => ({ ...prev, permissionMode }))}
         />
+        {marketRec?.permissionMode && (
+          <div className="sp-idw-rec-hint" data-rec-field="permissionMode">
+            <span className="sp-idw-rec-label">
+              {tr("shared.identity.rec.permission", "模板推荐执行权限：{value}", {
+                value: permissionModeShortLabel(marketRec.permissionMode),
+              })}
+            </span>
+            {draft.permissionMode !== marketRec.permissionMode && (
+              <button
+                type="button"
+                className="sp-idw-rec-apply"
+                data-action="apply-rec-permission"
+                onClick={() => onDraftChange((prev) => ({ ...prev, permissionMode: marketRec.permissionMode! }))}
+              >
+                {tr("shared.identity.rec.applyValue", "一键填入")}
+              </button>
+            )}
+          </div>
+        )}
 
         {creating && (
           <UserTagEditor
@@ -1439,6 +1568,33 @@ export const IdentityDerivedDetail = memo(function IdentityDerivedDetail({
       />
 
       <div className="sp-harness-detail-body">
+        {pendingSetup && (
+          <Notice
+            tone="info"
+            title={tr("shared.identity.pendingSetupBannerTitle", "待配置本机 AI 引擎")}
+            text={tr(
+              "shared.identity.pendingSetupBannerText",
+              "该身份已从市场下载落盘，请选择本机 AI 引擎并保存后即可使用。",
+            )}
+            actions={
+              recommendedHarnessEntry && draft.harness !== recommendedHarnessEntry.id ? (
+                <Button
+                  size="small"
+                  variant="primary"
+                  data-action="banner-apply-rec-harness"
+                  onClick={() => {
+                    setSubTab("basic");
+                    handleHarnessChange(recommendedHarnessEntry.id);
+                  }}
+                >
+                  {tr("shared.identity.rec.applyHarnessNamed", "选用推荐引擎（{name}）", {
+                    name: recommendedHarnessEntry.name,
+                  })}
+                </Button>
+              ) : undefined
+            }
+          />
+        )}
         {!creating && selected && (
           <IdentityCoreSpecsBar
             specs={coreSpecs}
@@ -1484,9 +1640,9 @@ export const IdentityDerivedDetail = memo(function IdentityDerivedDetail({
                   {
                     id: "issues",
                     label: tr("shared.identity.tabIssues", "诊断"),
-                    badge: issues.length > 0 ? issues.length : undefined,
+                    badge: diagnosticIssues.length > 0 ? diagnosticIssues.length : undefined,
                     badgeTone: hasErrorIssue ? "error" : "warn",
-                    hidden: issues.length === 0,
+                    hidden: diagnosticIssues.length === 0,
                   },
                 ]}
               />
@@ -1660,15 +1816,15 @@ export const IdentityDerivedDetail = memo(function IdentityDerivedDetail({
                 </ConfigSectionCard>
               </ConfigSubTabPanel>
 
-              {issues.length > 0 && (
+              {diagnosticIssues.length > 0 && (
                 <ConfigSubTabPanel id="issues" activeValue={effectiveSubTab} idPrefix={`${idPrefix}-der-sub`}>
                   <ConfigSectionCard
                     title={tr("shared.identity.tabIssues", "配置诊断")}
-                    count={issues.length}
+                    count={diagnosticIssues.length}
                     tone="danger"
                   >
                     <div className="sp-idw-issues-stack">
-                      {issues.map((issue, idx) => {
+                      {diagnosticIssues.map((issue, idx) => {
                         const desc = describeIdentityIssue(issue);
                         return (
                           <Notice

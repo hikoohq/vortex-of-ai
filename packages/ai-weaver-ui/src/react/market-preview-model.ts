@@ -14,10 +14,33 @@ export interface MarketProviderOptions {
   protocol?: MarketProtocol; upstreamUrl?: string; authMode?: MarketAuthMode;
   subscriptionTarget?: string; defaultModel?: string; apiKey?: string;
 }
+export type MarketMergeChoice = "keep-local" | "use-upstream";
+export type MarketMergeFieldKind = "upstream" | "local" | "conflict" | "historical-drift";
+export type MarketMergeStatus = "install" | "up-to-date" | "fast-forward" | "three-way" | "conflicts";
+export interface MarketMergeFieldItem {
+  id: string;
+  path: string;
+  kind: MarketMergeFieldKind;
+  base: unknown;
+  local: unknown;
+  upstream: unknown;
+  defaultChoice: MarketMergeChoice | null;
+}
+export interface MarketUpgradeItem {
+  packageId: string;
+  type: string;
+  name: string;
+  localId: string;
+  baseVersion?: string;
+  targetVersion: string;
+  status: MarketMergeStatus | "skipped";
+  fields: MarketMergeFieldItem[];
+}
 export interface MarketOptions {
   harnesses?: Record<string, string>; localIds?: Record<string, string>; identities?: Record<string, MarketIdentityOptions>;
   secretaries?: Record<string, { applyRecommendedGovernance?: boolean }>; workspace?: string; providers?: Record<string, MarketProviderOptions>;
   routes?: Record<string, Record<string, Record<string, string>>>; confirmations?: string[]; keepExisting?: string[];
+  choices?: Record<string, Record<string, MarketMergeChoice>>;
 }
 export interface MarketEffectiveOptions {
   workspace?: string;
@@ -88,6 +111,8 @@ export interface MarketProviderSource {
 }
 export interface MarketPackage extends MarketPin {
   name: string; type: string; content_sha256: string; dependency_lock: MarketRelease[];
+  source?: "official" | "community";
+  ownerGithub?: string;
   targets: MarketTarget[];
   publishedPurpose?: string;
   secretarySource?: { name?: string; resolvedName?: string; description?: string; avatar?: string; soul?: string; memory?: string; dispatchOnly?: boolean; patrolIntervalMinutes?: number; recommendedGovernance?: MarketSecretaryGovernance; applyRecommendedGovernance?: boolean };
@@ -131,14 +156,16 @@ export interface MarketChange {
   fields: { path: string; before?: unknown; after?: unknown }[];
   confirmationId?: string; confirmed: boolean;
   canKeepExisting?: boolean; suggestedLocalId?: string;
+  collision?: true;
 }
-interface MarketIssue { code: string; message: string; packageId?: string }
+interface MarketIssue { code: string; message: string; packageId?: string; field?: string }
 export interface MarketPreview<P extends MarketPackage = MarketPackage> {
   pin: MarketPin; catalog_revision: number; previewId: string; ready: boolean;
   packages: P[]; target: P; gateways: MarketGateway[]; changes: MarketChange[];
   harnesses: { key: string; packageId: string; targetId: string; harnessId?: string; matches: HarnessChoice[]; alternatives: HarnessChoice[] }[];
-  reviews: { confirmationId: string; packageId: string; label: string; value: string; confirmed: boolean }[];
+  reviews: { confirmationId: string; packageId: string; kind?: string; label: string; value: string; confirmed: boolean }[];
   issues: MarketIssue[]; effectiveOptions?: MarketEffectiveOptions;
+  upgrades?: MarketUpgradeItem[];
 }
 export type MarketPreviewRequest = MarketPin & { options?: MarketOptions };
 export type MarketInstallRequest = MarketPreviewRequest & { previewId: string };

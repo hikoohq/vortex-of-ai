@@ -12,6 +12,7 @@ import {
   type UiPreferences,
 } from "@hikoo-core/ai-law-contracts";
 import { AccountAuthDialog } from "./account-auth-dialog.js";
+import { Button } from "./controls.js";
 import { MarketCatalogList } from "./market-catalog-list.js";
 import { MarketInstallPanel } from "./market-install-panel.js";
 import { MarketPanel } from "./market-panel.js";
@@ -39,11 +40,16 @@ import { QuickDeriveIdentityDialog } from "./quick-derive-identity-dialog.js";
 import { IdentityWorkbench } from "./identity-workbench/IdentityWorkbench.js";
 import { DefaultTerminalSettingRow } from "./standalone-settings.js";
 import {
+  buildIdentityInheritanceTree,
+  buildIdentitySectionDocument,
   createDraftFromIdentity,
+  identityIssueTone,
+  isIdentityPendingSetup,
   normalizeWorkbenchItem,
   type IdentityDraft,
   type IdentityToolSelection,
   type IdentityToolSummary,
+  type IdentityWorkbenchItem,
 } from "./identity-workbench/model.js";
 
 class FakeNode {
@@ -663,8 +669,8 @@ describe("AccountAuthDialog P0-11 status-read resilience & MarketInstallPanel er
         await new Promise((resolve) => setTimeout(resolve, 20));
       });
 
-      const installBtn = document.body.findAll((el) => el.tagName === "BUTTON" && el.textContent.includes("确认安装"))[0];
-      assert.ok(installBtn, "expected Confirm installation button");
+      const installBtn = document.body.findAll((el) => el.tagName === "BUTTON" && el.getAttribute("data-action") === "market-install-primary")[0];
+      assert.ok(installBtn, "expected primary download/install button");
       await clickButton(installBtn);
 
       const toastEl = document.body.findAll((el) => el.getAttribute("role") === "alert" && el.className.includes("sp-toast"))[0];
@@ -1052,12 +1058,12 @@ describe("AccountAuthDialog P0-11 status-read resilience & MarketInstallPanel er
       assert.match(document.body.textContent, /architect-lead/);
       assert.equal(document.body.findAll((el) => el.tagName === "FIELDSET").length, 0, "setup fieldset should stay collapsed");
       assert.equal(
-        document.body.findAll((el) => el.tagName === "BUTTON" && el.textContent.includes("确认安装")).length,
+        document.body.findAll((el) => el.tagName === "BUTTON" && el.getAttribute("data-action") === "market-install-primary").length,
         0,
-        "redundant Confirm installation button should be hidden when already installed",
+        "redundant download button should be hidden when already installed",
       );
 
-      const expandBtn = document.body.findAll((el) => el.tagName === "BUTTON" && el.textContent.includes("另装新副本或调整配置"))[0];
+      const expandBtn = document.body.findAll((el) => el.tagName === "BUTTON" && el.textContent.includes("另装新副本"))[0];
       assert.ok(expandBtn, "expected expand reinstall options button");
       await clickButton(expandBtn);
       assert.equal(document.body.findAll((el) => el.tagName === "FIELDSET").length, 1, "setup fieldset should expand on demand");
@@ -1264,7 +1270,7 @@ describe("AccountAuthDialog P0-11 status-read resilience & MarketInstallPanel er
       assert.match(text, /适合小规模、目标明确、以结果为导向的项目/);
       assert.match(text, /统筹分工与进度，同时负责业务方案与拍板/);
       assert.match(text, /负责人统一承接明确目标并拍板交付/);
-      assert.match(text, /本机已有身份配置「架构负责人（architect-lead）」/);
+      assert.match(text, /本机已有同名身份配置「架构负责人（architect-lead）」/);
 
       const keepBtn = document.body.findAll((el) => el.tagName === "BUTTON" && el.textContent.includes("保留本机现有配置"))[0];
       assert.ok(keepBtn, "expected keep-existing button");
@@ -1273,7 +1279,7 @@ describe("AccountAuthDialog P0-11 status-read resilience & MarketInstallPanel er
       assert.deepEqual(previewCalls.at(-1)?.keepExisting, [identPkg.id]);
       assert.match(document.body.textContent, /已选择保留本机现有配置/);
 
-      const undoBtn = document.body.findAll((el) => el.tagName === "BUTTON" && el.textContent.includes("改回查看差异"))[0];
+      const undoBtn = document.body.findAll((el) => el.tagName === "BUTTON" && el.textContent.includes("改回查看选项"))[0];
       assert.ok(undoBtn, "expected undo keep-existing button");
       await clickButton(undoBtn);
       await act(async () => { await new Promise((resolve) => setTimeout(resolve, 200)); });
@@ -1350,18 +1356,18 @@ describe("AccountAuthDialog P0-11 status-read resilience & MarketInstallPanel er
       assert.equal(previewCount, 1);
 
       // Install succeeds and renders the installed receipt view.
-      const installBtn = document.body.findAll((el) => el.tagName === "BUTTON" && el.textContent.includes("确认安装"))[0];
-      assert.ok(installBtn, "expected Confirm installation button");
+      const installBtn = document.body.findAll((el) => el.tagName === "BUTTON" && el.getAttribute("data-action") === "market-install-primary")[0];
+      assert.ok(installBtn, "expected primary download/install button");
       await clickButton(installBtn);
       await act(async () => { await Promise.resolve(); });
-      assert.match(document.body.textContent, /已安装 Refresh Demo Skill/);
+      assert.match(document.body.textContent, /已下载并安装 Refresh Demo Skill/);
 
       // Leaving and returning to the Market tab resets the stale receipt and triggers a fresh preview.
       await act(async () => { root.render(renderPanel(false)); });
       await act(async () => { root.render(renderPanel(true)); });
       await act(async () => { await new Promise((resolve) => setTimeout(resolve, 20)); });
       assert.equal(previewCount, 2);
-      assert.doesNotMatch(document.body.textContent, /已安装 1 项配置/);
+      assert.doesNotMatch(document.body.textContent, /已落盘 1 项资源/);
 
       // If editing options causes preview to fail, the error banner clearly flags the stale preview below.
       failNextPreview = true;
@@ -1376,13 +1382,75 @@ describe("AccountAuthDialog P0-11 status-read resilience & MarketInstallPanel er
       await act(async () => { await new Promise((resolve) => setTimeout(resolve, 220)); });
       const alertEl = document.body.findAll((el) => el.getAttribute("role") === "alert")[0];
       assert.ok(alertEl, "expected preview error alert");
-      assert.match(alertEl.textContent, /下方差异预览仍为修改参数前的旧结果/);
+      assert.match(alertEl.textContent, /下方预览仍为修改参数前的旧结果/);
 
       await act(async () => { root.unmount(); });
     });
   });
 
-  it("MarketPanel calls market.list with refresh:true on every active re-entry", async () => {
+  it("groups pendingSetup market identities separately with waiting tone and keeps draft.harness empty", () => {
+    const harness: HarnessEntry = {
+      id: "antigravity-local",
+      name: "Antigravity",
+      targetId: "antigravity-desktop",
+      entryPath: "/usr/local/bin/antigravity",
+      resolvedEntry: "/usr/local/bin/antigravity",
+      available: true,
+      granted: true,
+      approvalState: "granted",
+      usedBy: [],
+      quota: null,
+    };
+    const pendingItem = normalizeWorkbenchItem({
+      ref: { identity: "neko-architect" },
+      id: "neko-architect",
+      name: "架构猫猫",
+      default: false,
+      userTags: [],
+      fromMarket: true,
+      marketCategories: [],
+      pendingSetup: true,
+      marketRecommendations: {
+        harness: "antigravity-desktop",
+        model: "gemini-4-neon-xhigh",
+        reasoningEffort: "high",
+      },
+      issues: [{ code: "HARNESS_UNCONFIGURED", severity: "error", details: { recommendedTargetId: "antigravity-desktop" } }],
+      document: { specVersion: "1", name: "架构猫猫", model: "gemini-4-neon-xhigh" },
+    });
+    const brokenOrphan = normalizeWorkbenchItem({
+      ref: { identity: "broken-id" },
+      id: "broken-id",
+      name: "损坏基类身份",
+      default: false,
+      harnessId: "deleted-harness",
+      userTags: [],
+      fromMarket: false,
+      marketCategories: [],
+      issues: [{ code: "HARNESS_NOT_FOUND", severity: "error", details: { id: "deleted-harness" } }],
+      document: { specVersion: "1", name: "损坏基类身份", harness: "deleted-harness" },
+    });
+
+    assert.equal(isIdentityPendingSetup(pendingItem), true);
+    assert.equal(isIdentityPendingSetup(brokenOrphan), false);
+    assert.equal(identityIssueTone(pendingItem.issues), "waiting");
+    assert.equal(identityIssueTone(brokenOrphan.issues), "error");
+
+    const groups = buildIdentityInheritanceTree([harness], [pendingItem, brokenOrphan], { query: "" });
+    const pendingGroup = groups.find((g) => g.isPendingSetup);
+    const orphanGroup = groups.find((g) => g.isOrphan);
+    assert.ok(pendingGroup, "expected dedicated pendingSetup group");
+    assert.deepEqual(pendingGroup.children.map((c) => c.id), ["neko-architect"]);
+    assert.ok(orphanGroup, "expected separate orphan group for missing harness IDs");
+    assert.deepEqual(orphanGroup.children.map((c) => c.id), ["broken-id"]);
+
+    const existingDraft = createDraftFromIdentity(harness.id, pendingItem);
+    assert.equal(existingDraft.harness, "", "pendingSetup identity must not silently prefill unrelated first harness");
+    const newDraft = createDraftFromIdentity(harness.id);
+    assert.equal(newDraft.harness, harness.id, "newly created identity should still default to first harness");
+  });
+
+  it("MarketPanel uses refresh:false on initial/re-entry loads and refresh:true only on manual refresh", async () => {
     await withFakeDom(async ({ container }) => {
       const listCalls: Array<{ refresh?: boolean; types?: string[] }> = [];
       const commit1 = "a".repeat(40);
@@ -1430,14 +1498,22 @@ describe("AccountAuthDialog P0-11 status-read resilience & MarketInstallPanel er
       await act(async () => { root.render(renderMarket(true)); });
       await act(async () => { await new Promise((resolve) => setTimeout(resolve, 20)); });
       assert.equal(listCalls.length, 1);
-      assert.equal(listCalls[0].refresh, true);
+      assert.equal(listCalls[0].refresh, false);
 
-      // Deactivate and reactivate: second activation MUST also fetch latest (refresh: true).
+      // Deactivate and reactivate: automatic re-entry reads local snapshot (refresh: false).
       await act(async () => { root.render(renderMarket(false)); });
       await act(async () => { root.render(renderMarket(true)); });
       await act(async () => { await new Promise((resolve) => setTimeout(resolve, 20)); });
       assert.equal(listCalls.length, 2);
-      assert.equal(listCalls[1].refresh, true);
+      assert.equal(listCalls[1].refresh, false);
+
+      // Manual refresh button explicitly triggers refresh: true.
+      const refreshBtn = container.findAll((el) => el.getAttribute("data-action") === "refresh-catalog")[0] ?? null;
+      assert.ok(refreshBtn, "expected refresh button");
+      await clickButton(refreshBtn);
+      await act(async () => { await new Promise((resolve) => setTimeout(resolve, 20)); });
+      assert.equal(listCalls.length, 3);
+      assert.equal(listCalls[2].refresh, true);
 
       await act(async () => { root.unmount(); });
     });
@@ -1815,24 +1891,61 @@ describe("AccountAuthDialog P0-11 status-read resilience & MarketInstallPanel er
     });
   });
 
-  it("MarketPanel deep-links template and updatable rows to Official Market and degrades cleanly when shell.navigate fails", async () => {
+  it("MarketPanel opens templates and updatable rows in place without shell.navigate and handles community MCP security confirmation", async () => {
     await withFakeDom(async ({ document, container }) => {
       const commit = "3".repeat(40);
       const sha = "c".repeat(64);
       const calls: Array<{ method: string; params: Record<string, unknown> | undefined }> = [];
-      let failNavigate = false;
+      const installedResults: Array<unknown> = [];
       const { bridge } = createMockBridge(async (method, params) => {
         calls.push({ method, params });
         if (method === "market.list") {
           const isIdentity = Array.isArray(params?.types) && (params.types as string[]).includes("identity_template");
           const row = isIdentity
-            ? { id: "identities/dev", name: "Dev Identity", summary: "id", type: "identity_template", version: "1.2.0", commit_sha: commit, content_sha256: sha, source: "official", categories: [], tags: [], dependency_lock: [] }
-            : { id: "skills/up", name: "Updatable Skill", summary: "sk", type: "skill", version: "2.0.0", commit_sha: commit, content_sha256: sha, source: "official", categories: [], tags: [], dependency_lock: [], local_status: "updatable" };
+            ? { id: "identity-templates/dev", name: "Dev Identity", summary: "id", type: "identity_template", version: "1.2.0", commit_sha: commit, content_sha256: sha, source: "official", categories: [], tags: [], dependency_lock: [] }
+            : { id: "mcps/community-audit", name: "Community Audit MCP", summary: "mcp", type: "mcp", version: "2.0.0", commit_sha: commit, content_sha256: sha, source: "community", owner_github: "community-demo", categories: [], tags: [], dependency_lock: [], local_status: "updatable" };
           return { catalog_revision: 1, items: [row], releases: [{ id: row.id, version: row.version, commit_sha: commit, content_sha256: sha }], taxonomy: {} };
         }
-        if (method === "shell.navigate") {
-          if (failNavigate) throw new Error("Host routing requires a host window.");
-          return true;
+        if (method === "market.preview") {
+          const p = (params ?? {}) as { id: string; version: string; commit: string; options?: { confirmations?: string[] } };
+          if (p.id === "identity-templates/dev") {
+            const pkg: MarketPackage = {
+              id: p.id, version: p.version, commit: p.commit, content_sha256: sha,
+              name: "Dev Identity", type: "identity_template", source: "official",
+              dependency_lock: [], targets: [{ kind: "identity", id: "dev" }],
+              identitySource: { description: "Dev role" },
+            };
+            return {
+              pin: { id: p.id, version: p.version, commit: p.commit },
+              catalog_revision: 1, previewId: "prev-id-1", ready: true,
+              packages: [pkg], target: pkg, gateways: [], harnesses: [], reviews: [], issues: [],
+              changes: [{ packageId: p.id, target: { kind: "identity", id: "dev" }, action: "create", fields: [], confirmed: true }],
+            } satisfies MarketPreview<MarketPackage>;
+          }
+          const confirmed = Boolean(p.options?.confirmations?.includes("rev-community-mcp"));
+          const pkg: MarketPackage = {
+            id: p.id, version: p.version, commit: p.commit, content_sha256: sha,
+            name: "Community Audit MCP", type: "mcp", source: "community", ownerGithub: "community-demo",
+            dependency_lock: [], targets: [{ kind: "mcp", id: "community-audit" }],
+            mcpSource: { transport: "stdio", command: "npx", args: ["-y", "audit-mcp"], envKeys: ["AUDIT_API_TOKEN"] },
+          };
+          return {
+            pin: { id: p.id, version: p.version, commit: p.commit },
+            catalog_revision: 1, previewId: confirmed ? "prev-mcp-confirmed" : "prev-mcp-unconfirmed",
+            ready: confirmed,
+            packages: [pkg], target: pkg, gateways: [], harnesses: [], issues: [],
+            reviews: [{ confirmationId: "rev-community-mcp", packageId: p.id, kind: "tools", label: "允许运行社区 MCP", value: "npx -y audit-mcp (@community-demo)", confirmed }],
+            changes: [{ packageId: p.id, target: { kind: "mcp", id: "community-audit" }, action: "create", fields: [], confirmed: true }],
+          } satisfies MarketPreview<MarketPackage>;
+        }
+        if (method === "market.install") {
+          const p = (params ?? {}) as { id: string; version: string; commit: string; previewId: string };
+          const pkg: MarketPackage = {
+            id: p.id, version: p.version, commit: p.commit, content_sha256: sha,
+            name: "Community Audit MCP", type: "mcp", source: "community", ownerGithub: "community-demo",
+            dependency_lock: [], targets: [{ kind: "mcp", id: "community-audit" }],
+          };
+          return { ok: true, target: pkg, packages: [pkg] };
         }
         return {};
       });
@@ -1842,7 +1955,7 @@ describe("AccountAuthDialog P0-11 status-read resilience & MarketInstallPanel er
         root.render(
           <UiBridgeProvider bridge={bridge} scrollbars="native">
             <PaperToastProvider>
-              <MarketPanel bookmark="identity" active onInstalled={() => {}} />
+              <MarketPanel bookmark="identity" active onInstalled={(r) => { installedResults.push(r); }} />
             </PaperToastProvider>
           </UiBridgeProvider>,
         );
@@ -1852,39 +1965,402 @@ describe("AccountAuthDialog P0-11 status-read resilience & MarketInstallPanel er
       const idCard = document.body.findAll((el) => el.tagName === "BUTTON" && el.textContent.includes("Dev Identity"))[0];
       assert.ok(idCard, "expected Dev Identity card");
       await clickButton(idCard);
-      await clickButton(idCard);
-      const navs = calls.filter((c) => c.method === "shell.navigate").map((c) => c.params ?? {});
-      assert.equal(navs.length, 2);
-      assert.equal(navs[0].pageId, "market");
-      assert.equal(navs[0].tab, "market");
-      assert.equal(navs[0].itemId, "identities/dev");
-      assert.equal(navs[0].intentVersion, "1.2.0");
-      assert.equal(navs[0].intentCommit, commit);
-      assert.equal(navs[0].returnPageId, "plugin-hikoo-path-of-ai");
-      assert.notEqual(navs[0].intentId, navs[1].intentId);
-      assert.equal(calls.some((c) => c.method === "market.preview"), false);
+      await act(async () => { await new Promise((resolve) => setTimeout(resolve, 30)); });
+      assert.equal(calls.some((c) => c.method === "shell.navigate"), false, "must NOT navigate away to shell market");
+      assert.equal(calls.some((c) => c.method === "market.preview" && c.params?.id === "identity-templates/dev"), true);
 
-      failNavigate = true;
+      // Switch to hand bookmark with a community MCP: clicking install opens single security dialog, confirm executes preview + install,
+      // and post-install auto list reload MUST preserve the success page & single deduplicated CTA (T2-R1 + T2-R3).
+      let postActionClicks = 0;
       await act(async () => {
         root.render(
           <UiBridgeProvider bridge={bridge} scrollbars="native">
             <PaperToastProvider>
-              <MarketPanel bookmark="hand" active onInstalled={() => {}} />
+              <MarketPanel
+                bookmark="hand"
+                active
+                onInstalled={(r) => { installedResults.push(r); }}
+                onViewLocal={() => { postActionClicks += 1; }}
+                renderPostInstallActions={(pkg) => (
+                  <Button key={`custom-${pkg.id}`} size="small" variant="primary" onClick={() => { postActionClicks += 10; }}>
+                    前往 AI之手 查看
+                  </Button>
+                )}
+              />
             </PaperToastProvider>
           </UiBridgeProvider>,
         );
       });
       await act(async () => { await new Promise((resolve) => setTimeout(resolve, 30)); });
 
-      const skillCard = document.body.findAll((el) => el.tagName === "BUTTON" && el.textContent.includes("Updatable Skill"))[0];
-      assert.ok(skillCard, "expected Updatable Skill card");
-      await clickButton(skillCard);
+      const mcpCard = document.body.findAll((el) => el.tagName === "BUTTON" && el.textContent.includes("Community Audit MCP"))[0];
+      assert.ok(mcpCard, "expected Community Audit MCP card");
+      await clickButton(mcpCard);
+      await act(async () => { await new Promise((resolve) => setTimeout(resolve, 30)); });
+      assert.equal(calls.some((c) => c.method === "shell.navigate"), false);
+
+      const primaryBtn = document.body.findAll((el) => el.tagName === "BUTTON" && el.getAttribute("data-action") === "market-install-primary")[0];
+      assert.ok(primaryBtn, "expected primary download button");
+      await clickButton(primaryBtn);
       await act(async () => { await new Promise((resolve) => setTimeout(resolve, 20)); });
-      const lastNav = calls.filter((c) => c.method === "shell.navigate").at(-1)?.params ?? {};
-      assert.equal(lastNav.itemId, "skills/up");
-      assert.equal(lastNav.returnPageId, "plugin-hikoo-hand-of-ai");
-      assert.match(document.body.textContent, /请在桌面主壳中打开官方市场以安装或升级该条目/);
-      assert.equal(calls.some((c) => c.method === "market.preview"), false);
+      assert.equal(calls.some((c) => c.method === "market.install"), false, "must not install before confirming security dialog");
+      assert.match(document.body.textContent, /@community-demo/);
+      assert.match(document.body.textContent, /AUDIT_API_TOKEN/);
+      // Card already covers this package — review list must not duplicate the same command/source line.
+      assert.equal(document.body.findAll((el) => el.className.includes("market-security-review-list")).length, 0);
+
+      const previewCountBeforeConfirm = calls.filter((c) => c.method === "market.preview").length;
+      const confirmBtn = document.body.findAll((el) => el.tagName === "BUTTON" && el.getAttribute("data-action") === "market-security-confirm")[0];
+      assert.ok(confirmBtn, "expected security confirm button");
+      await clickButton(confirmBtn);
+      // Wait well past post-install automatic market.list(false) reload to verify success page persists (B1/UX-1 regression).
+      await act(async () => { await new Promise((resolve) => setTimeout(resolve, 120)); });
+      const installCall = calls.find((c) => c.method === "market.install");
+      assert.ok(installCall, "expected market.install after confirmation");
+      assert.equal(installCall?.params?.previewId, "prev-mcp-confirmed");
+      assert.equal(installedResults.length, 1);
+      // Only 1 additional preview (the confirmed preview before install); post-install list reload must NOT re-trigger preview.
+      assert.equal(calls.filter((c) => c.method === "market.preview").length, previewCountBeforeConfirm + 1);
+      const customPostBtn = document.body.findAll((el) => el.tagName === "BUTTON" && el.textContent.includes("前往 AI之手 查看"))[0];
+      assert.ok(customPostBtn, "expected host post-install CTA to remain visible after auto reload");
+      const dupDefaultBtn = document.body.findAll((el) => el.tagName === "BUTTON" && el.textContent.includes("在本机查看"));
+      assert.equal(dupDefaultBtn.length, 0, "must NOT duplicate default View Local button when custom CTA is provided");
+      await clickButton(customPostBtn);
+      assert.equal(postActionClicks, 10);
+
+      await act(async () => { root.unmount(); });
+    });
+  });
+
+  it("handles multi-copy suppression, gateway reuse & plugin view-local, choice pruning, security verification, and pendingSetup contextWindow preservation", async () => {
+    // T2-R5: pendingSetup identity (empty harness) preserves contextWindowTokens when renaming
+    const pendingItem: IdentityWorkbenchItem = {
+      id: "identity:pending-ctx",
+      ref: { identity: "pending-ctx" },
+      default: false,
+      name: "Pending Ctx",
+      pendingSetup: true,
+      contextWindowTokens: 128000,
+      document: { name: "Pending Ctx", model: "claude-sonnet-4-6", contextWindowTokens: 128000 },
+      issues: [{ code: "HARNESS_UNCONFIGURED", severity: "error", details: {} }],
+      userTags: [],
+      fromMarket: false,
+      marketCategories: [],
+    };
+    const draft = createDraftFromIdentity("claude-code", pendingItem);
+    assert.equal(draft.harness, "");
+    assert.equal(draft.contextWindowTokens, "128000");
+    const docUndefinedCap = buildIdentitySectionDocument({ ...draft, name: "Renamed Pending" }, pendingItem, "basic", {
+      supportsContextWindowOverride: undefined,
+    });
+    assert.equal(docUndefinedCap.name, "Renamed Pending");
+    assert.equal(docUndefinedCap.contextWindowTokens, 128000);
+    const docExplicitFalseCap = buildIdentitySectionDocument({ ...draft, harness: "no-ctx-cli" }, pendingItem, "basic", {
+      supportsContextWindowOverride: false,
+    });
+    assert.equal(docExplicitFalseCap.contextWindowTokens, undefined);
+
+    await withFakeDom(async ({ document, container }) => {
+      const { bridge } = createMockBridge(async () => ({}));
+      const root = createRoot(container as unknown as Element);
+
+      // T2-R1 (multi-copy) + T2-R8 (installed plugin view-only without uninstall) + RV-1 (onViewLocal passes pkg)
+      const viewed: Array<{ kind: string; id: string; pkgType: string }> = [];
+      const adapterPin: MarketPin = { id: "harness-adapters/demo-cli", version: "1.0.0", commit: "4".repeat(40) };
+      const adapterPkg: MarketPackage = {
+        id: adapterPin.id, version: adapterPin.version, commit: adapterPin.commit, content_sha256: "d".repeat(64),
+        name: "Demo CLI Adapter", type: "harness_adapter", source: "community", ownerGithub: "demo-author",
+        dependency_lock: [], targets: [{ kind: "plugin", id: "hikoo.adapter-demo" }],
+        pluginRelease: {
+          pluginId: "hikoo.adapter-demo", version: "1.0.0", target: "any", targetCompatible: true,
+          action: "reinstall", activeVersion: "1.0.0", activeTarget: "any",
+          archiveSha256: "e".repeat(64), signatureValid: true,
+        },
+        communityPluginRelease: {
+          ownerGithub: "demo-author", ownerGithubId: "42", sourceRepo: "demo/adapter", sourceCommit: "f".repeat(40),
+          buildMode: "github-actions", catalogPublisherSpkiSha256: "1234567890abcdef1234567890abcdef",
+          localPinnedSpkiSha256: "1234567890abcdef1234567890abcdef", localTrustStatus: "trusted",
+          isolationSupport: "enforced", declaredCapabilities: ["harness"],
+          egressHosts: ["api.demo.invalid"], revocationStatus: "clear", adoptable: true, trustIntent: false,
+        },
+      };
+      const adapterInstaller: MarketInstaller = {
+        preview: async () => ({
+          pin: adapterPin, catalog_revision: 1, previewId: "prev-adapter", ready: false,
+          packages: [adapterPkg], target: adapterPkg, gateways: [], harnesses: [], issues: [],
+          reviews: [{ confirmationId: "rev-adapter", packageId: adapterPin.id, kind: "tools", label: "允许运行社区插件", value: "demo", confirmed: false }],
+          changes: [{ packageId: adapterPin.id, target: { kind: "plugin", id: "hikoo.adapter-demo" }, action: "replace", fields: [], confirmed: true }],
+        }),
+        install: async () => ({ ok: true, target: adapterPkg, packages: [adapterPkg] }),
+      };
+
+      await act(async () => {
+        root.render(
+          <UiBridgeProvider bridge={bridge} scrollbars="native">
+            <PaperToastProvider>
+              <MarketInstallPanel
+                pin={adapterPin}
+                versions={[{ id: adapterPin.id, version: adapterPin.version, commit_sha: adapterPin.commit, content_sha256: adapterPkg.content_sha256 }]}
+                installer={adapterInstaller}
+                onSelect={() => {}}
+                active
+                onCancel={() => {}}
+                onInstalled={() => {}}
+                onBusy={() => {}}
+                onViewLocal={(target, pkg) => { viewed.push({ ...target, pkgType: pkg?.type ?? "" }); }}
+                onUninstallLocal={async () => {}}
+              />
+            </PaperToastProvider>
+          </UiBridgeProvider>,
+        );
+      });
+      await act(async () => { await new Promise((resolve) => setTimeout(resolve, 25)); });
+
+      // Installed plugin shows View Local button and NEVER shows Uninstall
+      const viewLocalBtn = document.body.findAll((el) => el.tagName === "BUTTON" && el.textContent.includes("去本地查看"))[0];
+      assert.ok(viewLocalBtn, "expected View Local button for installed plugin adapter");
+      assert.equal(document.body.findAll((el) => el.tagName === "BUTTON" && el.textContent.trim() === "卸载").length, 0);
+      await clickButton(viewLocalBtn);
+      assert.deepEqual(viewed, [{ kind: "plugin", id: "hikoo.adapter-demo", pkgType: "harness_adapter" }]);
+
+      // RV-1: installed channel plugin also forwards pkg.type === "channel" to onViewLocal and hides Uninstall
+      const chanPin: MarketPin = { id: "channels/community-trusted-webhook", version: "1.0.0", commit: "8".repeat(40) };
+      const chanPkg: MarketPackage = {
+        id: chanPin.id, version: chanPin.version, commit: chanPin.commit, content_sha256: "f".repeat(64),
+        name: "Trusted Webhook", type: "channel", source: "community", ownerGithub: "trusteddemo",
+        dependency_lock: [], targets: [{ kind: "plugin", id: "community.trusteddemo.community-trusted-webhook" }],
+        pluginRelease: {
+          pluginId: "community.trusteddemo.community-trusted-webhook", version: "1.0.0", target: "any", targetCompatible: true,
+          action: "reinstall", activeVersion: "1.0.0", activeTarget: "any",
+          archiveSha256: "e".repeat(64), signatureValid: true,
+        },
+      };
+      const chanInstaller: MarketInstaller = {
+        preview: async () => ({
+          pin: chanPin, catalog_revision: 1, previewId: "prev-chan", ready: true,
+          packages: [chanPkg], target: chanPkg, gateways: [], harnesses: [], reviews: [], issues: [], changes: [],
+        }),
+        install: async () => ({ ok: true, target: chanPkg, packages: [chanPkg] }),
+      };
+      await act(async () => {
+        root.render(
+          <UiBridgeProvider bridge={bridge} scrollbars="native">
+            <PaperToastProvider>
+              <MarketInstallPanel
+                key="channel-plugin-case"
+                pin={chanPin}
+                versions={[{ id: chanPin.id, version: chanPin.version, commit_sha: chanPin.commit, content_sha256: chanPkg.content_sha256 }]}
+                installer={chanInstaller}
+                onSelect={() => {}}
+                active
+                onCancel={() => {}}
+                onInstalled={() => {}}
+                onBusy={() => {}}
+                onViewLocal={(target, pkg) => { viewed.push({ ...target, pkgType: pkg?.type ?? "" }); }}
+                onUninstallLocal={async () => {}}
+              />
+            </PaperToastProvider>
+          </UiBridgeProvider>,
+        );
+      });
+      await act(async () => { await new Promise((resolve) => setTimeout(resolve, 25)); });
+      const chanViewBtn = document.body.findAll((el) => el.tagName === "BUTTON" && el.textContent.includes("去本地查看"))[0];
+      assert.ok(chanViewBtn, "expected View Local button for installed channel plugin");
+      assert.equal(document.body.findAll((el) => el.tagName === "BUTTON" && el.textContent.trim() === "卸载").length, 0);
+      await clickButton(chanViewBtn);
+      assert.deepEqual(viewed.at(-1), { kind: "plugin", id: "community.trusteddemo.community-trusted-webhook", pkgType: "channel" });
+
+      // Re-render adapter panel to test T2-R10 security confirmation dialog
+      await act(async () => {
+        root.render(
+          <UiBridgeProvider bridge={bridge} scrollbars="native">
+            <PaperToastProvider>
+              <MarketInstallPanel
+                key="adapter-security-case"
+                pin={adapterPin}
+                versions={[{ id: adapterPin.id, version: adapterPin.version, commit_sha: adapterPin.commit, content_sha256: adapterPkg.content_sha256 }]}
+                installer={adapterInstaller}
+                onSelect={() => {}}
+                active
+                onCancel={() => {}}
+                onInstalled={() => {}}
+                onBusy={() => {}}
+                onViewLocal={(target, pkg) => { viewed.push({ ...target, pkgType: pkg?.type ?? "" }); }}
+                onUninstallLocal={async () => {}}
+              />
+            </PaperToastProvider>
+          </UiBridgeProvider>,
+        );
+      });
+      await act(async () => { await new Promise((resolve) => setTimeout(resolve, 25)); });
+
+      // T2-R10: opening security dialog shows signature verification, trust status, SPKI short fingerprint, and no duplicate review list
+      const primaryAdapterBtn = document.body.findAll((el) => el.tagName === "BUTTON" && el.getAttribute("data-action") === "market-install-primary")[0];
+      assert.ok(primaryAdapterBtn);
+      await clickButton(primaryAdapterBtn);
+      await act(async () => { await new Promise((resolve) => setTimeout(resolve, 20)); });
+      assert.match(document.body.textContent, /宿主验签/);
+      assert.match(document.body.textContent, /1234567890abcdef/);
+      assert.match(document.body.textContent, /已信任/);
+      assert.equal(document.body.findAll((el) => el.className.includes("market-security-review-list")).length, 0);
+
+      // T2-R4 (stale choice pruning on localId change) + T2-R11 (auto-isolated removes dead switch-back button)
+      const seenOptions: Array<Record<string, unknown> | undefined> = [];
+      const conflictPin: MarketPin = { id: "identity-templates/writer", version: "2.0.0", commit: "5".repeat(40) };
+      const conflictPkg: MarketPackage = {
+        id: conflictPin.id, version: conflictPin.version, commit: conflictPin.commit, content_sha256: "a".repeat(64),
+        name: "Writer", type: "identity_template", source: "official", dependency_lock: [],
+        targets: [{ kind: "identity", id: "writer-a" }],
+        browserProfile: { status: "auto-isolated", localId: "writer-2", collidedLocalId: "writer" },
+      };
+      const conflictInstaller: MarketInstaller = {
+        preview: async (req) => {
+          seenOptions.push(req.options as Record<string, unknown> | undefined);
+          return {
+            pin: conflictPin, catalog_revision: 1, previewId: "prev-conflict", ready: true,
+            packages: [conflictPkg], target: conflictPkg, gateways: [], harnesses: [], reviews: [], issues: [],
+            changes: [{ packageId: conflictPin.id, target: { kind: "identity", id: req.options?.localIds?.[conflictPin.id] ?? "writer-a" }, action: "replace", fields: [], confirmed: false, collision: true, canKeepExisting: true, suggestedLocalId: "writer-b" }],
+            upgrades: [{
+              packageId: conflictPin.id, type: "identity_template", name: "Writer", localId: req.options?.localIds?.[conflictPin.id] ?? "writer-a",
+              baseVersion: "1.0.0", targetVersion: "2.0.0", status: "conflicts",
+              fields: [{ id: "name", path: "name", kind: "conflict", base: "v1", local: "custom-A", upstream: "v2", defaultChoice: null }],
+            }],
+          };
+        },
+        install: async () => ({ ok: true, target: conflictPkg, packages: [conflictPkg] }),
+      };
+
+      await act(async () => {
+        root.render(
+          <UiBridgeProvider bridge={bridge} scrollbars="native">
+            <PaperToastProvider>
+              <MarketInstallPanel
+                key="conflict-case"
+                pin={conflictPin}
+                versions={[{ id: conflictPin.id, version: conflictPin.version, commit_sha: conflictPin.commit, content_sha256: conflictPkg.content_sha256 }]}
+                installer={conflictInstaller}
+                onSelect={() => {}}
+                active
+                onCancel={() => {}}
+                onInstalled={() => {}}
+                onBusy={() => {}}
+              />
+            </PaperToastProvider>
+          </UiBridgeProvider>,
+        );
+      });
+      await act(async () => { await new Promise((resolve) => setTimeout(resolve, 25)); });
+
+      // T2-R11: dead switch-back button MUST NOT exist
+      assert.equal(document.body.findAll((el) => el.tagName === "BUTTON" && el.textContent.includes("改回 writer")).length, 0);
+
+      // Select "采纳新版" for copy A, then switch target via "另存为新副本（writer-b）": stale choice MUST be cleared!
+      const useUpstreamRadio = document.body.findAll((el) => el.tagName === "INPUT" && getReactProps(el)?.type === "radio")[1];
+      assert.ok(useUpstreamRadio, "expected use-upstream radio input");
+      const radioOnChange = getReactProps(useUpstreamRadio)?.onChange as (() => void) | undefined;
+      await act(async () => { radioOnChange?.(); });
+      await act(async () => { await new Promise((resolve) => setTimeout(resolve, 220)); });
+      assert.deepEqual((seenOptions.at(-1)?.choices as Record<string, unknown> | undefined)?.[conflictPin.id], { name: "use-upstream" });
+
+      const saveCopyBtn = document.body.findAll((el) => el.tagName === "BUTTON" && el.textContent.includes("另存为新副本（writer-b）"))[0];
+      assert.ok(saveCopyBtn, "expected save as new copy button");
+      await clickButton(saveCopyBtn);
+      await act(async () => { await new Promise((resolve) => setTimeout(resolve, 200)); });
+      assert.equal((seenOptions.at(-1)?.localIds as Record<string, string> | undefined)?.[conflictPin.id], "writer-b");
+      assert.equal((seenOptions.at(-1)?.choices as Record<string, unknown> | undefined)?.[conflictPin.id], undefined, "switching local copy MUST clear stale choices");
+
+      // T2-R4 + D1 R2: keepExistingPkg MUST preserve explicit localIds[pkgId] instead of deleting it
+      const keepBtn = document.body.findAll((el) => el.tagName === "BUTTON" && el.textContent.includes("保留本机现有配置"))[0];
+      if (keepBtn) {
+        await clickButton(keepBtn);
+        await act(async () => { await new Promise((resolve) => setTimeout(resolve, 200)); });
+        assert.equal((seenOptions.at(-1)?.localIds as Record<string, string> | undefined)?.[conflictPin.id], "writer-b");
+        assert.deepEqual(seenOptions.at(-1)?.keepExisting, [conflictPin.id]);
+      }
+
+      // T2-R1 (multi-copy MARKET_COPY_REQUIRED suppression) + T2-R2 (provider_preset gateway reuse fallback)
+      const gwPin: MarketPin = { id: "provider-presets/cerebras", version: "1.0.0", commit: "6".repeat(40) };
+      const gwPkg: MarketPackage = {
+        id: gwPin.id, version: gwPin.version, commit: gwPin.commit, content_sha256: "b".repeat(64),
+        name: "Cerebras", type: "provider_preset", source: "official", dependency_lock: [],
+        targets: [{ kind: "gateway", id: "cerebras" }],
+      };
+      const gwInstaller: MarketInstaller = {
+        preview: async () => ({
+          pin: gwPin, catalog_revision: 1, previewId: "prev-gw", ready: true,
+          packages: [gwPkg], target: gwPkg, gateways: [], harnesses: [], reviews: [], issues: [],
+          changes: [{ packageId: gwPin.id, target: { kind: "gateway", id: "cerebras" }, action: "reuse", fields: [], confirmed: true }],
+        }),
+        install: async () => ({ ok: true, target: gwPkg, packages: [gwPkg] }),
+      };
+      await act(async () => {
+        root.render(
+          <UiBridgeProvider bridge={bridge} scrollbars="native">
+            <PaperToastProvider>
+              <MarketInstallPanel
+                key="gw-reuse-case"
+                pin={gwPin}
+                versions={[{ id: gwPin.id, version: gwPin.version, commit_sha: gwPin.commit, content_sha256: gwPkg.content_sha256 }]}
+                installer={gwInstaller}
+                onSelect={() => {}}
+                active
+                onCancel={() => {}}
+                onInstalled={() => {}}
+                onBusy={() => {}}
+                onViewLocal={(target, pkg) => { viewed.push({ ...target, pkgType: pkg?.type ?? "" }); }}
+              />
+            </PaperToastProvider>
+          </UiBridgeProvider>,
+        );
+      });
+      await act(async () => { await new Promise((resolve) => setTimeout(resolve, 25)); });
+      assert.match(document.body.textContent, /已安装在本机/);
+      assert.match(document.body.textContent, /去本地查看/);
+      assert.doesNotMatch(document.body.textContent, /下载并安装/);
+
+      const multiPin: MarketPin = { id: "mcps/community-audit", version: "1.0.0", commit: "7".repeat(40) };
+      const multiPkg: MarketPackage = {
+        id: multiPin.id, version: multiPin.version, commit: multiPin.commit, content_sha256: "c".repeat(64),
+        name: "Community Audit", type: "mcp", source: "community", ownerGithub: "community-demo", dependency_lock: [],
+        targets: [],
+        mcpInstances: [
+          { localId: "community-audit", base: { version: "1.0.0" } },
+          { localId: "community-audit-t2", base: { version: "1.0.0" } },
+        ],
+      };
+      const multiInstaller: MarketInstaller = {
+        preview: async () => ({
+          pin: multiPin, catalog_revision: 1, previewId: "prev-multi", ready: false,
+          packages: [multiPkg], target: multiPkg, gateways: [], harnesses: [], reviews: [],
+          issues: [{ code: "MARKET_COPY_REQUIRED", message: "请选择要操作的本机副本，或另填本机 ID。" }],
+          changes: [],
+        }),
+        install: async () => ({ ok: true, target: multiPkg, packages: [multiPkg] }),
+      };
+      await act(async () => {
+        root.render(
+          <UiBridgeProvider bridge={bridge} scrollbars="native">
+            <PaperToastProvider>
+              <MarketInstallPanel
+                key="multi-copy-case"
+                pin={multiPin}
+                versions={[{ id: multiPin.id, version: multiPin.version, commit_sha: multiPin.commit, content_sha256: multiPkg.content_sha256 }]}
+                installer={multiInstaller}
+                onSelect={() => {}}
+                active
+                onCancel={() => {}}
+                onInstalled={() => {}}
+                onBusy={() => {}}
+                onViewLocal={(target, pkg) => { viewed.push({ ...target, pkgType: pkg?.type ?? "" }); }}
+              />
+            </PaperToastProvider>
+          </UiBridgeProvider>,
+        );
+      });
+      await act(async () => { await new Promise((resolve) => setTimeout(resolve, 25)); });
+      assert.match(document.body.textContent, /community-audit-t2/);
+      assert.doesNotMatch(document.body.textContent, /MARKET_COPY_REQUIRED/);
+      assert.doesNotMatch(document.body.textContent, /安装前需处理/);
 
       await act(async () => { root.unmount(); });
     });

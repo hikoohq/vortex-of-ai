@@ -9,6 +9,38 @@ import { writeJsonAtomic } from "@hikoo-core/ai-tide-core";
 import { sandbox, writePluginFixture } from "./daemon-fixture.js";
 import { setupSessions } from "./session-fixture.js";
 
+test("pending market identities can be edited, but require a Harness for routing and derivation", async t => {
+  const { core } = await setupSessions(t);
+  const id = "downloaded";
+  const marketRecommendations = { harness: "fixture", model: "recommended-model", permissionMode: "full-access" };
+  const save = (document: Record<string, unknown>, create = false) =>
+    core<CoreIdentityDocumentItem>("identities.save", { id, document: { specVersion: "1", ...document }, create });
+  const saved = await save({ model: "recommended-model", marketRecommendations }, true);
+  assert.equal(saved.pendingSetup, true);
+  assert.deepEqual(saved.marketRecommendations, marketRecommendations);
+  assert.equal(saved.permissionMode, undefined);
+
+  const sources = async () => (await core<{ sources: { id: string }[] }>("identities.deriveCatalog", {})).sources;
+  assert.ok(!(await sources()).some(source => source.id === id));
+  const edited = await save({ name: "Renamed", model: "recommended-model", harness: "" });
+  assert.equal(edited.name, "Renamed");
+  assert.equal(edited.pendingSetup, true);
+  assert.equal(Object.hasOwn(edited.document, "harness"), false);
+  assert.deepEqual(edited.marketRecommendations, marketRecommendations);
+  for (const route of [{ gateway: "preset" }, { accountId: "work" }, { accountPool: true }]) {
+    await assert.rejects(save(route), { code: "FAILED_PRECONDITION", details: { code: "HARNESS_UNCONFIGURED" } });
+  }
+  const copied = await core<CoreIdentityDocumentItem>("identities.copy", { identity: id, newId: "local-copy" });
+  assert.equal(copied.pendingSetup, true);
+  assert.equal(Object.hasOwn(copied.document, "marketRecommendations"), false);
+
+  const configured = await save({ harness: "local", model: "recommended-model" });
+  assert.equal(configured.pendingSetup, false);
+  assert.deepEqual(configured.marketRecommendations, marketRecommendations);
+  assert.ok((await sources()).some(source => source.id === id));
+  assert.equal((await save({ harness: "" })).pendingSetup, true);
+});
+
 test("identity catalogs report explicit launch capabilities and the adapter quota tier", async t => {
   const { adapter, core } = await setupSessions(t);
   Object.assign(adapter, { readQuotaOffline: async () => null });

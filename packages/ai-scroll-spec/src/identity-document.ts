@@ -72,6 +72,7 @@ export function identityDocument(id: string, value: unknown, { preservePublicLab
   const doc = { ...object(value, "document") };
   if (Object.hasOwn(doc, "id")) doc.id = id;
   for (const field of ["login", "category", "localCategories", "userTags"]) delete doc[field];
+  if (doc.harness === "") delete doc.harness;
   if (doc.permissionMode === undefined || doc.permissionMode === "" || doc.permissionMode === "inherit") delete doc.permissionMode;
   if (doc.contextWindowTokens === undefined) delete doc.contextWindowTokens;
   for (const field of ["tags", "categories"] as const) {

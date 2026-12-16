@@ -69,6 +69,15 @@ export interface CoreIdentityResolvedTool {
   sources: string[];
 }
 
+export interface IdentityMarketRecommendations {
+  harness?: string;
+  model?: string;
+  reasoningEffort?: string;
+  gateway?: string;
+  gatewayProtocol?: GatewayProtocol;
+  permissionMode?: Exclude<IdentityPermissionMode, "inherit">;
+}
+
 export interface CoreIdentityItem extends HarnessDefaults {
   ref: CoreIdentityRef;
   id: string;
@@ -94,6 +103,8 @@ export interface CoreIdentityItem extends HarnessDefaults {
   fromMarket: boolean;
   marketCategories: string[];
   marketProvenance?: MarketProvenance;
+  readonly marketRecommendations?: IdentityMarketRecommendations;
+  readonly pendingSetup?: boolean;
   issues: CoreIdentityIssue[];
   document?: Record<string, unknown>;
   systemPrompt?: string;

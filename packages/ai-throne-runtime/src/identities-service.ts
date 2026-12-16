@@ -66,7 +66,7 @@ const attachInput: z.ZodType<IdentityAttachCombinationInput> = identityRef.exten
 const removeInput: z.ZodType<IdentityRemoveInput> = identityRef.extend({ removeBrowsers: z.boolean().optional() });
 
 const clearedFields = Object.fromEntries([
-  "name", "description", "tags", "model", "reasoningEffort", "contextWindowTokens", "systemPrompt", "tools", "gateway", "accountId", "accountPool", "login",
+  "name", "description", "tags", "harness", "model", "reasoningEffort", "contextWindowTokens", "systemPrompt", "tools", "gateway", "accountId", "accountPool", "login",
   "avatar", "categories", "category", "localCategories", "userTags", "permissionMode",
 ].map(field => [field, undefined]));
 
@@ -210,13 +210,14 @@ export function identityMethods({ home, chase, accounts, inspectHarness, adapter
       const categories = resource.categories;
       const tags = identity?.tags;
       const userTags = resolveResourceUserTags(tagStore, resource.kind, resource.id);
+      const harnessId = defaultIdentity ? resource.id : resource.harness;
       identities.push({
         ref, id: resource.id, default: defaultIdentity,
         name: defaultIdentity ? `${resource.label ?? resource.name} · 本机原生` : resource.name,
         ...(defaultIdentity && { isNativeDefault: true as const, nativeExtensions: resource.nativeExtensions !== false,
           ...(resource.defaultModel !== undefined && { defaultModel: resource.defaultModel }),
           ...(resource.defaultReasoningEffort !== undefined && { defaultReasoningEffort: resource.defaultReasoningEffort }) }),
-        harnessId: harness?.id ?? (defaultIdentity ? resource.id : resource.harness),
+        harnessId, pendingSetup: !defaultIdentity && !harnessId,
         targetId: harness?.targetId, description: resource.description, avatar: identity?.avatar,
         gateway: identity?.gateway, gatewayName: gateway?.name,
         model: options.model, reasoningEffort: options.reasoningEffort, accountId: identity?.accountId,
@@ -225,6 +226,7 @@ export function identityMethods({ home, chase, accounts, inspectHarness, adapter
         ...(identity?.permissionMode && { permissionMode: identity.permissionMode }),
         tools: identity?.tools.map(({ kind, id }) => ({ kind, id })), tags,
         userTags, fromMarket, marketCategories: fromMarket ? categories ?? [] : [],
+        ...(identity?.marketRecommendations !== undefined && { marketRecommendations: identity.marketRecommendations }),
         issues: identityIssues,
         ...(input.includeDocument && { document: defaultIdentity ? { specVersion: "1", harness: resource.id } : resource.document }),
         ...(input.includeSystemPrompt && { systemPrompt: options.systemPrompt }),
@@ -255,7 +257,9 @@ export function identityMethods({ home, chase, accounts, inspectHarness, adapter
 
   async function validateSavedRoute(identity: Identity, previous?: Identity) {
     const route = resolveSessionRoute(identity);
-    if (route.mode === "native" || (identity.harness === previous?.harness && isDeepStrictEqual(route, resolveSessionRoute(previous)))) return;
+    if (route.mode === "native") return;
+    if (!identity.harness) throw failedPrecondition("Configure a Harness for this identity first.", { code: "HARNESS_UNCONFIGURED" });
+    if (identity.harness === previous?.harness && isDeepStrictEqual(route, resolveSessionRoute(previous))) return;
     await adaptersReady?.();
     const harness = await readResource(home, "harness", identity.harness).catch(error => missingResource(error, "Harness")) as Harness;
     const { capabilities } = await inspectHarness(harness);
@@ -284,6 +288,9 @@ export function identityMethods({ home, chase, accounts, inspectHarness, adapter
     }
     await validateSavedRoute(identity, current as Identity);
     document[MARKET_MARKER] = current.document[MARKET_MARKER];
+    if (!replaceDocument || document.marketRecommendations === undefined) {
+      document.marketRecommendations = current.document.marketRecommendations;
+    }
     if (replaceDocument) return write(id, document, false, userTags, true);
     if ((document[MARKET_MARKER] || marketAdopted) && (!Array.isArray(document.categories) || !document.categories.length) && current.categories?.length) {
       document.categories = current.categories;
@@ -320,6 +327,7 @@ export function identityMethods({ home, chase, accounts, inspectHarness, adapter
     const source = await get(ref);
     const document = identityDocument(newId, { ...source.document, ...(name !== undefined && { name }) });
     delete document[MARKET_MARKER];
+    delete document.marketRecommendations;
     if (combinationId !== undefined)
       document.tools = await withCombination((document.tools ?? []) as Selection[], combinationId);
     let userTags: string[];
@@ -440,7 +448,7 @@ export function identityMethods({ home, chase, accounts, inspectHarness, adapter
       return { harnesses, gateways,
         accounts: records.flatMap(account => harnesses.filter(harness => harness.targetId === account.targetId)
           .map(harness => ({ id: account.id, label: account.label, harnessId: harness.id }))),
-        sources: identities.filter(item => !item.default).map(displayIdentity),
+        sources: identities.filter(item => !item.default && !item.pendingSetup).map(displayIdentity),
         adapterCapabilities, harnessCapabilities,
         adapterProtocols: Object.fromEntries(Object.entries(adapterCapabilities).map(([id, caps]) => [id, caps.supportedModelProtocols])) };
     },

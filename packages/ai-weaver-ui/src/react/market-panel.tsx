@@ -7,13 +7,14 @@ import { sameMarketPin, type MarketInstallResult, type MarketPackage, type Marke
 import { useUiBridge, useUiEvent, useUiLocale } from "./bridge.js";
 import { Button } from "./controls.js";
 import { formatVortexError } from "./errors.js";
+import { useHostSurface } from "./paper-tabs.js";
 import { usePaperToast } from "./paper-toast.js";
 
 interface Props {
   bookmark: MarketBookmark;
   active: boolean;
   onInstalled: (result: Extract<MarketInstallResult, { ok: true }>) => void | Promise<void>;
-  onViewLocal?: (target: MarketTarget) => void;
+  onViewLocal?: (target: MarketTarget, pkg?: MarketPackage) => void;
   onUninstallLocal?: (target: MarketTarget, options?: { removeBrowsers?: boolean }) => Promise<void>;
   renderPostInstallActions?: (pkg: MarketPackage) => ReactNode;
 }
@@ -25,8 +26,6 @@ const publishMetaByBookmark: Partial<Record<MarketBookmark, { mode: string; retu
   templates: { mode: "group_template", returnPageId: "written-templates" },
   secretary: { mode: "secretary_template", returnPageId: "written-secretary" },
 };
-
-const ONE_PAGE_MARKET_TYPES = new Set(["identity_template", "group_template", "secretary_template"]);
 
 function revisionModeForTargetKind(kind: string): string | undefined {
   switch (kind) {
@@ -60,6 +59,7 @@ export function MarketPanel(props: Props) {
 
 function BookmarkPanel({ bookmark, active, onInstalled, onViewLocal, onUninstallLocal, renderPostInstallActions }: Props) {
   const bridge = useUiBridge();
+  const surface = useHostSurface();
   const en = useUiLocale().startsWith("en");
   const toast = usePaperToast();
   const client = useMemo(() => bridge && bookmarkMarketClient(bridge, bookmark), [bookmark, bridge]);
@@ -77,7 +77,6 @@ function BookmarkPanel({ bookmark, active, onInstalled, onViewLocal, onUninstall
   const followLatestRef = useRef(false);
   const lastRefreshAtRef = useRef(0);
   const manualRefreshRef = useRef(false);
-  const navIntentSeqRef = useRef(0);
   busyRef.current = busy;
   const scope = bookmarkMarkets[bookmark];
   const applyCatalog = useCallback((next: BookmarkCatalog, allowAdvanceLatest: boolean) => {
@@ -108,7 +107,7 @@ function BookmarkPanel({ bookmark, active, onInstalled, onViewLocal, onUninstall
       manualRefreshRef.current = false;
       const beforeSig = catalogSignature(catalogRef.current);
       try {
-        const next = await client.list(true);
+        const next = await client.list(isManual);
         if (!live) return;
         lastRefreshAtRef.current = Date.now();
         applyCatalog(next, true);
@@ -132,7 +131,7 @@ function BookmarkPanel({ bookmark, active, onInstalled, onViewLocal, onUninstall
       } catch (err) {
         if (!live) return;
         const message = formatVortexError(err);
-        if (!catalogRef.current) {
+        if (isManual && !catalogRef.current) {
           try {
             const cached = await client.list(false);
             if (live && cached) applyCatalog(cached, false);
@@ -189,8 +188,7 @@ function BookmarkPanel({ bookmark, active, onInstalled, onViewLocal, onUninstall
     ?? catalog?.items.find(i => sameMarketPin(marketPin(i), selection)));
   const distinctTypes = useMemo(() => new Set((catalog?.items ?? []).map((item) => item.type)), [catalog?.items]);
   const quickField = distinctTypes.size > 1 ? "type" : "category";
-  const allowHarnessRegistration = bookmark === "secretary" || bookmark === "templates";
-  const publishMeta = publishMetaByBookmark[bookmark];
+  const publishMeta = surface === "standalone" ? undefined : publishMetaByBookmark[bookmark];
   const openMarketPublish = (actionMode: string, itemId?: string) => {
     if (!bridge || !publishMeta) return;
     void bridge.invoke("shell.navigate", {
@@ -206,25 +204,9 @@ function BookmarkPanel({ bookmark, active, onInstalled, onViewLocal, onUninstall
     setDirty(nextDirty);
   }, []);
   const handleOpenRow = useCallback((row: BookmarkCatalog["items"][number]) => {
-    if (bridge && bookmark !== "harness" && (ONE_PAGE_MARKET_TYPES.has(row.type) || row.local_status === "updatable")) {
-      void bridge.invoke("shell.navigate", {
-        pageId: "market",
-        tab: "market",
-        itemId: row.id,
-        ...(row.version ? { intentVersion: row.version } : {}),
-        ...(row.commit_sha ? { intentCommit: row.commit_sha } : {}),
-        intentId: `bookmark:${bookmark}:${Date.now()}-${++navIntentSeqRef.current}`,
-        ...(publishMeta?.returnPageId ? { returnPageId: publishMeta.returnPageId } : {}),
-      }).catch(() => toast.push({
-        tone: "warn",
-        title: en ? "Open in Official Market" : "请在官方市场中打开",
-        text: en ? "Open Official Market in the desktop shell to install or upgrade this item." : "请在桌面主壳中打开官方市场以安装或升级该条目。",
-      }));
-      return;
-    }
     followLatestRef.current = true;
     setSelection(marketPin(row));
-  }, [bookmark, bridge, en, publishMeta?.returnPageId, toast]);
+  }, []);
   const handleSelectVersion = useCallback((nextPin: MarketPin) => {
     followLatestRef.current = Boolean(
       catalogRef.current?.items.some(item => sameMarketPin(marketPin(item), nextPin)),
@@ -245,7 +227,7 @@ function BookmarkPanel({ bookmark, active, onInstalled, onViewLocal, onUninstall
     ) : undefined}
     onRefresh={() => { manualRefreshRef.current = true; setRefresh(n => n + 1); }} onOpen={handleOpenRow} onClearSelection={handleClearSelection}
     detail={selection && selectedRelease && <MarketInstallPanel key={selectKey} pin={selection} versions={versions}
-      expectedDigest={selectedRelease.content_sha256} installer={client} active={active && !loading} onSelect={handleSelectVersion}
+      expectedDigest={selectedRelease.content_sha256} installer={client} active={active} onSelect={handleSelectVersion}
       onBusy={setBusy} onDirtyChange={handleDirtyChange} onCancel={handleClearSelection}
       onInstalled={async (result) => { await onInstalled(result); setRefresh(n => n + 1); }}
       onViewLocal={onViewLocal}
@@ -259,12 +241,14 @@ function BookmarkPanel({ bookmark, active, onInstalled, onViewLocal, onUninstall
           </Button>
         );
       } : undefined}
-      allowHarnessRegistration={allowHarnessRegistration}
-      renderResultActions={pkg => <>
-        {pkg.id === selection.id && renderPostInstallActions?.(pkg)}
-        {onViewLocal && pkg.id === selection.id && pkg.targets.map(target =>
-          <Button key={target.kind + "/" + target.id} size="small" onClick={() => onViewLocal(target)}>
+      renderResultActions={pkg => {
+        if (pkg.id !== selection.id) return null;
+        const custom = renderPostInstallActions?.(pkg);
+        const hasCustom = Array.isArray(custom) ? custom.some(Boolean) : Boolean(custom);
+        if (hasCustom) return custom;
+        return onViewLocal ? pkg.targets.map(target =>
+          <Button key={target.kind + "/" + target.id} size="small" onClick={() => onViewLocal(target, pkg)}>
             {en ? "View local resource" : "在本机查看"} {target.id}
-          </Button>)}
-      </>} />} />;
+          </Button>) : null;
+      }} />} />;
 }

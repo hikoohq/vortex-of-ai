@@ -46,6 +46,7 @@ export interface IdentityWorkbenchProps {
   onLaunch?: (request: IdentityLaunchRequest) => void;
   onLaunched?: (result: IdentityQuickLaunchResult) => void;
   onChanged?: () => void;
+  onUserSelect?: () => void;
   onOpenPublish?: (item: IdentityWorkbenchItem) => void;
   renderIdentityActions?: (item: IdentityWorkbenchItem) => ReactNode;
   getIdentityMoreActions?: (item: IdentityWorkbenchItem) => readonly ActionMenuItem[];
@@ -61,6 +62,7 @@ export function IdentityWorkbench({
   onLaunch,
   onLaunched,
   onChanged,
+  onUserSelect,
   onOpenPublish,
   renderIdentityActions,
   getIdentityMoreActions,
@@ -97,10 +99,39 @@ export function IdentityWorkbench({
   const [pendingReturnPageId, setPendingReturnPageId] = useState<ShellBookmarkPageId | null>(null);
   const [scanFocusTargetId, setScanFocusTargetId] = useState<string | null>(null);
 
+  const rootRef = useRef<HTMLDivElement | null>(null);
   const subTabSeqRef = useRef(0);
   const lastFocusSeqRef = useRef<number | null>(null);
   const pendingReturnPageRef = useRef<ShellBookmarkPageId | null>(null);
   pendingReturnPageRef.current = pendingReturnPageId;
+
+  const selectionScrollKey = useMemo(() => {
+    const sel = ctrl.selection;
+    if (!sel) return "empty";
+    if (sel.kind === "derived") return `derived:${sel.identityId}`;
+    if (sel.kind === "base") return `base:${sel.harnessId}`;
+    if (sel.kind === "create-derived") return `create:${sel.parentHarnessId ?? ""}`;
+    return sel.kind;
+  }, [ctrl.selection]);
+
+  const prevScrollKeyRef = useRef<string>(selectionScrollKey);
+  const prevMobileViewRef = useRef<"list" | "detail">(mobileView);
+  const prevFocusSeqForScrollRef = useRef<number | null>(focusRequest?.seq ?? null);
+  useEffect(() => {
+    const keyChanged = prevScrollKeyRef.current !== selectionScrollKey;
+    const revealedOnMobile = prevMobileViewRef.current !== "detail" && mobileView === "detail";
+    const focusChanged = focusRequest?.seq !== undefined && focusRequest.seq !== prevFocusSeqForScrollRef.current;
+    prevScrollKeyRef.current = selectionScrollKey;
+    prevMobileViewRef.current = mobileView;
+    if (focusRequest?.seq !== undefined) prevFocusSeqForScrollRef.current = focusRequest.seq;
+    if (!keyChanged && !revealedOnMobile && !focusChanged) return;
+    const detailPanel = rootRef.current?.querySelector<HTMLElement>(".sld-detail-panel");
+    if (!detailPanel) return;
+    if (typeof detailPanel.scrollTo === "function") {
+      detailPanel.scrollTo({ top: 0, behavior: "auto" });
+    }
+    detailPanel.scrollTop = 0;
+  }, [selectionScrollKey, mobileView, focusRequest?.seq]);
 
   const effectiveMode: ListDetailMode = tier === "mobile" ? mobileView : mode;
 
@@ -402,6 +433,7 @@ export function IdentityWorkbench({
 
   return (
     <div
+      ref={rootRef}
       className={`sp-idw-root${className ? ` ${className}` : ""}`}
       data-identity-workbench=""
       data-surface={surface}
@@ -467,14 +499,17 @@ export function IdentityWorkbench({
             filter={filter}
             onFilterChange={setFilter}
             onSelectBase={(id) => {
+              onUserSelect?.();
               ctrl.selectBase(id);
               revealDetail();
             }}
             onSelectDerived={(id) => {
+              onUserSelect?.();
               ctrl.selectDerived(id);
               revealDetail();
             }}
             onCreateDerived={(parentId) => {
+              onUserSelect?.();
               ctrl.startCreateDerived(parentId);
               revealDetail();
             }}

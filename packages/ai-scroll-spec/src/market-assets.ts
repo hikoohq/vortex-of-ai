@@ -27,6 +27,10 @@ export function marketCatalogCacheDir(home: string): string {
   return join(home, "cache", "market", "objects.git");
 }
 
+export function marketPackageCacheDir(home: string): string {
+  return join(home, "cache", "market", "packages");
+}
+
 /** Root directory for Market of AI confined publication intake files (`~/.hikoo/cache/market/intake`). */
 export function marketIntakeCacheDir(home: string): string {
   return join(home, "cache", "market", "intake");
@@ -72,7 +76,7 @@ export function marketAssetFingerprint(kind: MarketResourceKind, rawAsset: unkno
   return configDigest(payload);
 }
 
-const privateFields = new Set(["localCategories", "userTags", "accountId", "permissionMode", MARKET_MARKER]);
+const privateFields = new Set(["localCategories", "userTags", "accountId", "permissionMode", "marketRecommendations", MARKET_MARKER]);
 const credentialKey = /(?:^|[-_])(?:api[-_]?key|access[-_]?(?:key|token)|private[-_]?key|token|secret|password)$|^(?:authorization|proxy-authorization|cookie|set-cookie)$/i;
 
 function marketCredentialView(value: unknown): unknown {

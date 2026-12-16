@@ -121,6 +121,7 @@ const ZH_DETAIL_MESSAGES: Readonly<Record<string, DetailMessageEntry>> = {
     return "当前身份尚未完成登录认证，请先前往「命途」完成登录后再试。";
   },
   HARNESS_UNAVAILABLE: "所选 AI 引擎当前不可用，请前往「命途」检查可执行路径与状态后再试。",
+  HARNESS_UNCONFIGURED: "该身份尚未配置 AI 引擎（待配置），请先前往「命途」为其绑定本机 AI 引擎后再试。",
   HARNESS_PATH_MISMATCH: (err) => {
     const actual = typeof err.details?.actualResolvedEntry === "string" && err.details.actualResolvedEntry.trim() ? err.details.actualResolvedEntry : "";
     const expected = typeof err.details?.expectedResolvedEntry === "string" && err.details.expectedResolvedEntry.trim() ? err.details.expectedResolvedEntry : "";
@@ -256,6 +257,7 @@ const EN_DETAIL_MESSAGES: Readonly<Record<string, DetailMessageEntry>> = {
     return "Authentication is required for this identity. Sign in from Path of AI and try again.";
   },
   HARNESS_UNAVAILABLE: "The selected AI engine is currently unavailable. Check its executable path and status in Path of AI.",
+  HARNESS_UNCONFIGURED: "This identity does not have an AI engine configured yet. Configure an engine in Path of AI first.",
   HARNESS_PATH_MISMATCH: (err) => {
     const actual = typeof err.details?.actualResolvedEntry === "string" && err.details.actualResolvedEntry.trim() ? err.details.actualResolvedEntry : "";
     const expected = typeof err.details?.expectedResolvedEntry === "string" && err.details.expectedResolvedEntry.trim() ? err.details.expectedResolvedEntry : "";

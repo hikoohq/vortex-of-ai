@@ -21,6 +21,7 @@ import {
   describeIdentityOverrides,
   getIdentitySupplyMode,
   identityIssueTone,
+  isIdentityPendingSetup,
   readIdentityAccountPool,
   type IdentityGatewaySummary,
   type IdentityLaunchRequest,
@@ -311,7 +312,7 @@ export const IdentityTreeSidebar = memo(function IdentityTreeSidebar({
               return (
                 <div
                   key={group.harnessId}
-                  className={`sp-idw-tree-group${group.isOrphan ? " is-orphan" : ""}`}
+                  className={`sp-idw-tree-group${group.isOrphan ? " is-orphan" : ""}${group.isPendingSetup ? " is-pending-setup" : ""}`}
                   data-harness-group={group.harnessId}
                 >
                   {group.harness ? (
@@ -426,6 +427,27 @@ export const IdentityTreeSidebar = memo(function IdentityTreeSidebar({
                           </svg>
                         </button>
                       </div>
+                    </div>
+                  ) : group.isPendingSetup ? (
+                    <div className="sp-idw-pending-head">
+                      <button
+                        type="button"
+                        className="sp-idw-pending-toggle"
+                        aria-expanded={!isCollapsed}
+                        onClick={() => toggleGroup(group.harnessId)}
+                      >
+                        <svg
+                          className={`sp-idw-caret${isCollapsed ? " is-collapsed" : ""}`}
+                          viewBox="0 0 16 16"
+                          aria-hidden="true"
+                        >
+                          <path d="M4.5 6.25L8 9.75l3.5-3.5" />
+                        </svg>
+                        <StatusBadge tone="waiting">
+                          {tr("shared.identity.pendingSetupGroupTitle", "待配置")}
+                        </StatusBadge>
+                      </button>
+                      <span className="sp-idw-count-num">{group.children.length}</span>
                     </div>
                   ) : (
                     <div className="sp-idw-orphan-head">
@@ -589,35 +611,46 @@ export const IdentityTreeSidebar = memo(function IdentityTreeSidebar({
                               </button>
 
                               <div className="sp-idw-row-end">
-                                <button
-                                  type="button"
-                                  className="sp-idw-mini-btn"
-                                  disabled={blockedQuickLaunchId === id}
-                                  title={
-                                    blockedQuickLaunchId === id
-                                      ? tr(
-                                          "shared.identity.entranceDirtyHint",
-                                          "基类、供给方式或执行权限存在未保存改动，请先保存后再启动。",
-                                        )
-                                      : tr("shared.identity.quickLaunch", "快捷启动")
-                                  }
-                                  aria-label={tr("shared.identity.quickLaunchAria", "启动 {name}", {
-                                    name: item.name,
-                                  })}
-                                  onClick={(event) => {
-                                    event.stopPropagation();
-                                    if (blockedQuickLaunchId === id) return;
-                                    onQuickLaunch({
-                                      ref: { identity: id },
-                                      identityName: item.name,
-                                      harnessId: group.harness?.id ?? item.harnessId,
-                                    });
-                                  }}
-                                >
-                                  <svg className="sp-idw-ico" viewBox="0 0 16 16" aria-hidden="true">
-                                    <path d="M5 3.5l7 4.5-7 4.5V3.5z" fill="currentColor" stroke="none" />
-                                  </svg>
-                                </button>
+                                {(() => {
+                                  const pendingSetup = isIdentityPendingSetup(item);
+                                  const launchDisabled = pendingSetup || blockedQuickLaunchId === id;
+                                  return (
+                                    <button
+                                      type="button"
+                                      className="sp-idw-mini-btn"
+                                      disabled={launchDisabled}
+                                      title={
+                                        pendingSetup
+                                          ? tr(
+                                              "shared.identity.pendingLaunchHint",
+                                              "该身份尚未绑定本机 AI 引擎，请先选择基类引擎并保存。",
+                                            )
+                                          : blockedQuickLaunchId === id
+                                            ? tr(
+                                                "shared.identity.entranceDirtyHint",
+                                                "基类、供给方式或执行权限存在未保存改动，请先保存后再启动。",
+                                              )
+                                            : tr("shared.identity.quickLaunch", "快捷启动")
+                                      }
+                                      aria-label={tr("shared.identity.quickLaunchAria", "启动 {name}", {
+                                        name: item.name,
+                                      })}
+                                      onClick={(event) => {
+                                        event.stopPropagation();
+                                        if (launchDisabled) return;
+                                        onQuickLaunch({
+                                          ref: { identity: id },
+                                          identityName: item.name,
+                                          harnessId: group.harness?.id ?? item.harnessId,
+                                        });
+                                      }}
+                                    >
+                                      <svg className="sp-idw-ico" viewBox="0 0 16 16" aria-hidden="true">
+                                        <path d="M5 3.5l7 4.5-7 4.5V3.5z" fill="currentColor" stroke="none" />
+                                      </svg>
+                                    </button>
+                                  );
+                                })()}
                               </div>
                             </div>
                           );

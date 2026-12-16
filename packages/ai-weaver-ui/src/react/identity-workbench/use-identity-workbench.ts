@@ -635,6 +635,9 @@ export function useIdentityWorkbenchController(options: {
         if (target) {
           setDraft(createDraftFromIdentity(harnessesRef.current[0]?.id ?? "", target));
           setDraftChangeToken((n) => n + 1);
+        } else {
+          // Bump loadSeq and fetch fresh catalog so stale in-flight loads cannot overwrite this focus target.
+          void loadAll();
         }
       });
     },
@@ -726,9 +729,10 @@ export function useIdentityWorkbenchController(options: {
   }, []);
 
   const supportsContextWindowOverrideForHarness = useCallback(
-    (harnessId: string) => {
+    (harnessId: string): boolean | undefined => {
+      if (!harnessId.trim()) return undefined;
       const matched = harnessesRef.current.find((h) => h.id === harnessId);
-      if (!matched) return false;
+      if (!matched) return undefined;
       const cap = resolveEffectiveHarnessCapabilities({
         harnessId: matched.id,
         targetId: matched.targetId,

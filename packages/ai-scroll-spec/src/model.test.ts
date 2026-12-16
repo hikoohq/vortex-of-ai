@@ -22,6 +22,24 @@ const harness = parseJson("harness", "local", { specVersion: "1", id: "local", t
 const localIdentity = (patch: Record<string, unknown> = {}) =>
   parseJson("identity", "daily", { specVersion: "1", harness: "local", ...patch }) as Identity;
 
+test("identities without a Harness retain recommendations without resolving them as bindings", () => {
+  const marketRecommendations = { harness: "local", model: "recommended-model", reasoningEffort: "high",
+    gateway: "preset", gatewayProtocol: "openai-chat", permissionMode: "full-access" };
+  for (const value of [undefined, ""]) {
+    const identity = localIdentity({ harness: value, marketRecommendations });
+    const resolved = resolveIdentity([harness, identity], { identity: "daily" });
+    assert.equal(resolved.harness, undefined);
+    assert.deepEqual(resolved.options, {});
+    assert.deepEqual(identity.marketRecommendations, marketRecommendations);
+    assert.deepEqual(resolved.issues, [{ code: "HARNESS_UNCONFIGURED", severity: "error",
+      details: { recommendedTargetId: "local" } }]);
+  }
+  assert.equal(resolveIdentity([localIdentity()], { identity: "daily" }).issues[0]?.code, "HARNESS_NOT_FOUND");
+  for (const invalid of [{ apiKey: "fixture" }, { unknown: true }, { gatewayProtocol: "invalid" }, { permissionMode: "inherit" }]) {
+    assert.throws(() => localIdentity({ marketRecommendations: invalid }), { code: "INVALID_ARGUMENT" });
+  }
+});
+
 type ExampleSchema = {
   $ref?: string; type?: string; const?: unknown; enum?: unknown[]; pattern?: string; maxLength?: number;
   minimum?: number; maximum?: number; minItems?: number; maxItems?: number; items?: ExampleSchema;

@@ -53,7 +53,8 @@ test("retains priority changes and applies explicit choices after transport", ()
 });
 
 test("separates the raw market fingerprint from private metadata and mapped provider baselines", () => {
-  const identity = { harness: "local", accountId: "work", "x-demo": { accountId: "nested" } };
+  const identity = { harness: "local", accountId: "work", marketRecommendations: { model: "recommended-model" },
+    "x-demo": { accountId: "nested" } };
   assert.deepEqual(stripPrivateMarketFields(identity), { harness: "local", "x-demo": {} });
   assert.throws(() => assertPublicMarketAsset("identity-template", identity), { code: "INVALID_ARGUMENT" });
   const permission = { harness: "local", permissionMode: "full-access" };

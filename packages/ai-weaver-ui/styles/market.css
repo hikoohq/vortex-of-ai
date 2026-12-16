@@ -215,50 +215,171 @@
 .market-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 16px; }
 .market-sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
 .market-plugin-release { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 5px 12px; margin: 10px 0; }
-.market-plugin-release dt { color: var(--sp-ink-2); }
-.market-plugin-release dd { margin: 0; overflow-wrap: anywhere; }
-.market-harness-overlay {
-  position: fixed;
-  inset: 0;
-  z-index: 60;
-  display: flex;
-  flex-direction: column;
-  min-height: 0;
-  background: var(--sp-paper);
+.market-plugin-release dt { color: var(--sp-ink-2); white-space: nowrap; }
+.market-plugin-release dd { margin: 0; min-width: 0; overflow-wrap: anywhere; }
+.market-field-actions { margin-top: 6px; display: flex; flex-wrap: wrap; gap: 6px; }
+.market-installed-result-list {
+  list-style: none;
+  margin: 10px 0 14px;
+  padding: 0;
+  display: grid;
+  gap: 8px;
 }
-.market-harness-overlay-header {
+.market-installed-result-list > li {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: 8px 14px;
-  padding: 10px 16px;
-  border-bottom: 1px solid var(--sp-line);
+  gap: 8px 12px;
+  padding: 8px 10px;
+  border: 1px solid var(--sp-line);
+  border-radius: var(--sp-radius-m, 6px);
   background: var(--sp-paper-raised);
-  flex-shrink: 0;
+  min-width: 0;
 }
-.market-harness-overlay-title {
-  display: flex;
+.market-result-actions {
+  display: inline-flex;
+  flex-wrap: wrap;
   align-items: center;
+  gap: 6px;
+}
+.market-conflict-card {
+  padding: 10px 12px;
+  border: 1px solid color-mix(in srgb, var(--sp-tone-waiting) 42%, var(--sp-line));
+  border-radius: var(--sp-radius-m, 6px);
+  background: var(--sp-paper-raised);
+  display: grid;
   gap: 10px;
+  min-width: 0;
 }
-.market-harness-overlay-title h3 {
-  margin: 0;
-  font-size: 1rem;
+.market-conflict-fields {
+  display: grid;
+  gap: 10px;
+  min-width: 0;
 }
-.market-harness-overlay-header .market-field-note {
-  margin: 0;
+.market-conflict-field {
+  padding-top: 8px;
+  border-top: 1px solid var(--sp-line);
+  display: grid;
+  gap: 8px;
+  min-width: 0;
 }
-.market-harness-overlay-body {
-  flex: 1 1 auto;
-  min-height: 0;
-  overflow: hidden;
+.market-conflict-field:first-child {
+  padding-top: 0;
+  border-top: 0;
+}
+.market-conflict-field-head {
   display: flex;
-  flex-direction: column;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px 10px;
 }
-.market-harness-overlay-body > * {
-  flex: 1 1 auto;
-  min-height: 0;
+.market-conflict-field-label {
+  font-weight: 600;
+  color: var(--sp-ink);
+  font-size: var(--sp-text-data-small);
+}
+.market-conflict-radios {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.market-conflict-radio {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 9px;
+  border: 1px solid var(--sp-line);
+  border-radius: var(--sp-radius-s, 4px);
+  background: var(--sp-paper);
+  color: var(--sp-ink-2);
+  font-size: var(--sp-text-data-tiny);
+  cursor: pointer;
+  white-space: nowrap;
+  transition: border-color 140ms ease, background-color 140ms ease, color 140ms ease;
+}
+.market-conflict-radio input {
+  margin: 0;
+}
+.market-conflict-radio.is-selected {
+  border-color: var(--sp-accent);
+  background: var(--sp-accent-soft);
+  color: var(--sp-ink);
+  font-weight: 600;
+}
+.market-conflict-compare {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+@media (max-width: 560px) {
+  .market-conflict-compare {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+.market-conflict-col {
+  padding: 6px 8px;
+  border: 1px solid var(--sp-line);
+  border-radius: var(--sp-radius-s, 4px);
+  background: var(--sp-paper);
+  min-width: 0;
+}
+.market-conflict-col-title {
+  display: block;
+  margin-bottom: 4px;
+  color: var(--sp-ink-3);
+  font-size: var(--sp-text-data-tiny);
+  font-weight: 600;
+}
+.market-conflict-col-val pre {
+  margin: 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font: inherit;
+  font-size: var(--sp-text-data-small);
+  color: var(--sp-ink);
+}
+.market-security-dialog-body {
+  display: grid;
+  gap: 10px;
+  min-width: 0;
+}
+.market-security-lead {
+  margin: 0;
+  color: var(--sp-ink-2);
+  font-size: var(--sp-text-data-small);
+  line-height: 1.55;
+}
+.market-security-card {
+  padding: 10px 12px;
+  border: 1px solid color-mix(in srgb, var(--sp-tone-waiting) 42%, var(--sp-line));
+  border-radius: var(--sp-radius-m, 6px);
+  background: var(--sp-paper-raised);
+  min-width: 0;
+}
+.market-security-card-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px 8px;
+  margin-bottom: 4px;
+}
+.market-security-review-list {
+  margin: 0;
+  padding-inline-start: 1.25rem;
+  color: var(--sp-ink-2);
+  font-size: var(--sp-text-data-small);
+  display: grid;
+  gap: 4px;
+  overflow-wrap: anywhere;
+}
+.market-security-dialog-foot {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 8px;
 }
 
 .market-blueprint {
@@ -872,4 +993,47 @@
   padding: 12px 16px;
   overflow: auto;
   flex: 1 1 auto;
+}
+
+/* Market cards on narrow split panes and 390px mobile viewports: keep titles readable when status/source badges appear */
+.sp-market-market [data-sld-list-compact="true"] .paper-card-head {
+  flex-wrap: wrap;
+  align-items: flex-start;
+  row-gap: 6px;
+  column-gap: 8px;
+}
+.sp-market-market [data-sld-list-compact="true"] .paper-card-heading {
+  flex: 1 1 160px;
+  min-width: 0;
+}
+.sp-market-market [data-sld-list-compact="true"] .paper-card-title {
+  white-space: normal;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+}
+.sp-market-market [data-sld-list-compact="true"] .paper-card-status {
+  max-width: 100%;
+}
+
+@media (max-width: 639px) {
+  .sp-market-market .paper-card-head {
+    flex-wrap: wrap;
+    align-items: flex-start;
+    row-gap: 6px;
+    column-gap: 8px;
+  }
+  .sp-market-market .paper-card-heading {
+    flex: 1 1 160px;
+    min-width: 0;
+  }
+  .sp-market-market .paper-card-title {
+    white-space: normal;
+    display: -webkit-box;
+    -webkit-line-clamp: 2;
+    -webkit-box-orient: vertical;
+  }
+  .sp-market-market .paper-card-status {
+    max-width: 100%;
+  }
 }

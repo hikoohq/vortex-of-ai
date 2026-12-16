@@ -207,6 +207,7 @@ export interface IdentityWorkbenchTreeGroup {
   defaultIdentity: IdentityWorkbenchItem | null;
   children: IdentityWorkbenchItem[];
   isOrphan: boolean;
+  isPendingSetup?: boolean;
 }
 
 export interface IdentityTreeFilter {
@@ -393,9 +394,22 @@ export function formatIdentityError(error: unknown): string {
   return formatVortexError(error, identityErrorOverrides());
 }
 
+export function isIdentityPendingSetup(
+  item: Pick<IdentityWorkbenchItem, "default" | "pendingSetup" | "harnessId" | "ref" | "document" | "issues"> | null | undefined,
+): boolean {
+  if (!item || item.default) return false;
+  if (item.pendingSetup === true) return true;
+  if (item.issues?.some((issue) => issue.code === "HARNESS_UNCONFIGURED")) return true;
+  const docHarness = typeof item.document?.harness === "string" ? item.document.harness.trim() : "";
+  const harnessId = typeof item.harnessId === "string" ? item.harnessId.trim() : "";
+  return !docHarness && !harnessId;
+}
+
 export function identityIssueTone(issues: readonly CoreIdentityIssue[]): "ok" | "waiting" | "error" {
   if (!issues.length) return "ok";
-  return issues.some((issue) => issue.severity === "error") ? "error" : "waiting";
+  return issues.some((issue) => issue.severity === "error" && issue.code !== "HARNESS_UNCONFIGURED")
+    ? "error"
+    : "waiting";
 }
 
 export function identityToolKindLabel(kind: IdentityToolSelection["kind"]): string {
@@ -407,6 +421,22 @@ export function identityToolKindLabel(kind: IdentityToolSelection["kind"]): stri
 export function describeIdentityIssue(issue: CoreIdentityIssue): { title: string; text: string } {
   const d = issue.details ?? {};
   switch (issue.code) {
+    case "HARNESS_UNCONFIGURED": {
+      const recTarget = typeof d.recommendedTargetId === "string" ? d.recommendedTargetId.trim() : "";
+      return {
+        title: tr("shared.identity.issue.harnessUnconfiguredTitle", "待配置本机 AI 引擎"),
+        text: recTarget
+          ? tr(
+              "shared.identity.issue.harnessUnconfiguredRecText",
+              "该身份已从市场下载落盘，请选择本机 AI 引擎（模板推荐：{target}）并保存后即可使用。",
+              { target: recTarget },
+            )
+          : tr(
+              "shared.identity.issue.harnessUnconfiguredText",
+              "该身份已从市场下载落盘，请选择本机 AI 引擎并保存后即可使用。",
+            ),
+      };
+    }
     case "HARNESS_NOT_FOUND":
       return {
         title: tr("shared.identity.issue.harnessMissingTitle", "基类 Harness 未登记"),
@@ -539,7 +569,9 @@ export function createDraftFromIdentity(
     id: item?.ref.identity ?? "",
     name: typeof doc.name === "string" ? doc.name : "",
     avatar: readIdentityAvatar(doc),
-    harness: typeof doc.harness === "string" ? doc.harness : defaultHarnessId,
+    harness: item
+      ? (typeof doc.harness === "string" ? doc.harness : "")
+      : defaultHarnessId,
     model: typeof doc.model === "string" ? doc.model : "",
     reasoningEffort: typeof doc.reasoningEffort === "string" ? doc.reasoningEffort : "",
     contextWindowTokens: savedContextTokens !== undefined ? String(savedContextTokens) : "",
@@ -648,7 +680,9 @@ export function buildIdentitySectionDocument(
   delete doc.userTags;
   delete doc.login;
   if (section === "basic") {
-    doc.harness = draft.harness;
+    const trimmedHarness = draft.harness.trim();
+    if (trimmedHarness) doc.harness = trimmedHarness;
+    else delete doc.harness;
     for (const field of ["name", "model", "reasoningEffort"] as const) {
       const value = draft[field];
       if (value) doc[field] = value;
@@ -741,6 +775,13 @@ export function describeIdentityOverrides(
 ): IdentityOverrideChip[] {
   if (item.default) return [];
   const chips: IdentityOverrideChip[] = [];
+  if (isIdentityPendingSetup(item)) {
+    chips.push({
+      key: "supply",
+      label: tr("shared.identity.override.pendingSetup", "待配置引擎"),
+      tone: "warn",
+    });
+  }
   const permissionMode = readIdentityPermissionMode(item.document, item.permissionMode);
   if (permissionMode === "full-access") {
     chips.push({
@@ -942,12 +983,17 @@ export function buildIdentityInheritanceTree(
   const defaultByHarness = new Map<string, IdentityWorkbenchItem>();
   const childrenByHarness = new Map<string, IdentityWorkbenchItem[]>();
   const knownHarnessIds = new Set(harnesses.map((h) => h.id));
+  const pendingSetupChildren: IdentityWorkbenchItem[] = [];
   const orphanChildren: IdentityWorkbenchItem[] = [];
 
   for (const item of identities) {
     if (item.default) {
       const hId = getIdentityParentHarnessId(item);
       if (hId) defaultByHarness.set(hId, item);
+      continue;
+    }
+    if (isIdentityPendingSetup(item)) {
+      pendingSetupChildren.push(item);
       continue;
     }
     const parentId = getIdentityParentHarnessId(item);
@@ -1017,6 +1063,20 @@ export function buildIdentityInheritanceTree(
   };
 
   const groups: IdentityWorkbenchTreeGroup[] = [];
+  const filteredPendingSetup = pendingSetupChildren
+    .filter(matchesIdentity)
+    .sort((a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: "base" }));
+  if (filteredPendingSetup.length > 0) {
+    groups.push({
+      harnessId: "__pending_setup__",
+      harness: null,
+      defaultIdentity: null,
+      children: filteredPendingSetup,
+      isOrphan: false,
+      isPendingSetup: true,
+    });
+  }
+
   for (const harness of harnesses) {
     const rawChildren = (childrenByHarness.get(harness.id) ?? []).slice().sort((a, b) =>
       a.name.localeCompare(b.name, undefined, { sensitivity: "base" }),

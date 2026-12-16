@@ -35,7 +35,14 @@ export function HarnessPage({ surface, active = true, onChanged }: HarnessPagePr
       id: "market",
       label: tr("sky.harness.tabMarket", "市场"),
       content: (
-        <MarketPanel bookmark="harness" active={active && activeTab === "market"} onInstalled={async result => {
+        <MarketPanel
+          bookmark="harness"
+          active={active && activeTab === "market"}
+          onViewLocal={() => {
+            setActiveTab("installed");
+            setRefreshKey(n => n + 1);
+          }}
+          onInstalled={async result => {
           const release = result.target.pluginRelease;
           const inventory = await bridge?.invoke<PluginInventory>("throne.plugins.inventory");
           const installed = inventory?.plugins.find(p => p.id === release?.pluginId);
