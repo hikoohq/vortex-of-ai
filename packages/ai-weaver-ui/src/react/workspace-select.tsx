@@ -382,6 +382,7 @@ export interface WorkspaceSelectProps {
   onInspectTargets?: (input: {
     paths: string[];
     mode: WorkspaceTargetMode;
+    storageParentDir?: string;
   }) => Promise<WorkspaceInspectTargetsResult>;
   /** Optional handler to unarchive an already-registered archived workspace detected by path. */
   onUnarchiveWorkspace?: (workspaceId: string) => Promise<void>;

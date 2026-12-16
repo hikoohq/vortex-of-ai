@@ -1182,6 +1182,11 @@
   border: 1px solid var(--sp-line);
   background: color-mix(in srgb, var(--sp-paper) 72%, transparent);
   min-width: 0;
+  transition: border-color var(--sp-dur-micro, 130ms) var(--sp-ease-out-fast, cubic-bezier(0.23, 1, 0.32, 1));
+}
+
+.sp-wstargets-storage[data-cross-volume="true"] {
+  border-color: var(--sp-tone-waiting-border, color-mix(in srgb, var(--sp-tone-waiting) 42%, var(--sp-line)));
 }
 
 .sp-wstargets-storage-line {
@@ -1218,8 +1223,9 @@
 .sp-wstargets-storage-actions {
   display: inline-flex;
   flex: none;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 8px;
+  gap: 4px 8px;
   margin-inline-start: auto;
 }
 
@@ -1271,6 +1277,129 @@
   line-height: 1.4;
 }
 
+/* Cross-volume CoW warning callout inside .sp-wstargets-storage */
+.sp-wstargets-xvol-collapse {
+  min-width: 0;
+}
+
+.sp-wstargets-xvol {
+  display: grid;
+  gap: 6px;
+  margin-top: 2px;
+  padding: 8px 10px;
+  border: 1px solid var(--sp-tone-waiting-border, color-mix(in srgb, var(--sp-tone-waiting) 42%, var(--sp-line)));
+  border-radius: calc(var(--sp-radius-m) - 2px);
+  background: var(--sp-tone-waiting-soft);
+  color: var(--sp-ink);
+  min-width: 0;
+}
+
+.sp-wstargets-xvol-head {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  min-width: 0;
+}
+
+.sp-wstargets-xvol-icon {
+  flex: none;
+  width: 14px;
+  height: 14px;
+  margin-top: 2px;
+  color: var(--sp-tone-waiting);
+}
+
+.sp-wstargets-xvol-title {
+  min-width: 0;
+  color: var(--sp-tone-waiting-ink, var(--sp-ink));
+  font-size: var(--sp-text-data-small, var(--sp-text-data-tiny));
+  font-weight: 600;
+  line-height: 1.4;
+  text-wrap: pretty;
+}
+
+.sp-wstargets-xvol-desc,
+.sp-wstargets-xvol-readonly-hint {
+  margin: 0;
+  color: var(--sp-ink-2);
+  font-size: var(--sp-text-data-tiny);
+  line-height: 1.48;
+  text-wrap: pretty;
+  overflow-wrap: anywhere;
+}
+
+.sp-wstargets-xvol-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.sp-wstargets-xvol-volumes {
+  display: grid;
+  gap: 5px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  min-width: 0;
+}
+
+.sp-wstargets-xvol-volume {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 5px 8px;
+  padding: 6px 8px;
+  border: 1px solid color-mix(in srgb, var(--sp-tone-waiting-border, var(--sp-line)) 65%, var(--sp-line));
+  border-radius: calc(var(--sp-radius-m) - 2px);
+  background: color-mix(in srgb, var(--sp-paper-raised) 82%, transparent);
+  min-width: 0;
+}
+
+.sp-wstargets-xvol-volume-meta {
+  display: flex;
+  flex: 1 1 130px;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 6px;
+  min-width: 0;
+}
+
+.sp-wstargets-xvol-root {
+  min-width: 0;
+  color: var(--sp-ink);
+  font-size: var(--sp-text-data-tiny);
+  font-weight: 600;
+  overflow-wrap: anywhere;
+  user-select: text;
+  -webkit-user-select: text;
+}
+
+.sp-wstargets-xvol-count {
+  flex: none;
+  color: var(--sp-ink-2);
+  font-size: var(--sp-text-data-tiny);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.sp-wstargets-xvol-readonly {
+  color: var(--sp-ink-3);
+  font-size: var(--sp-text-data-tiny);
+}
+
+.sp-wstargets-xvol-btn {
+  max-width: 100%;
+  height: auto;
+  padding-block: 4px;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  text-align: left;
+  line-height: 1.35;
+}
+
 @media (max-width: 520px) {
   .sp-wsselect-row {
     flex-wrap: wrap;
@@ -1289,6 +1418,13 @@
   .sp-wstargets-storage-actions {
     margin-inline-start: 0;
   }
+  .sp-wstargets-xvol-volume {
+    align-items: flex-start;
+  }
+  .sp-wstargets-xvol-btn {
+    width: 100%;
+    justify-content: flex-start;
+  }
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -1300,6 +1436,7 @@
   .sp-wstargets-remove,
   .sp-wstargets-mode,
   .sp-wstargets-radio-dot,
+  .sp-wstargets-storage,
   .sp-wstargets-link-btn {
     transition: none;
   }
@@ -1316,6 +1453,7 @@
 :root[data-sp-reduced-motion="true"] .sp-wstargets-remove,
 :root[data-sp-reduced-motion="true"] .sp-wstargets-mode,
 :root[data-sp-reduced-motion="true"] .sp-wstargets-radio-dot,
+:root[data-sp-reduced-motion="true"] .sp-wstargets-storage,
 :root[data-sp-reduced-motion="true"] .sp-wstargets-link-btn {
   transition: none;
 }

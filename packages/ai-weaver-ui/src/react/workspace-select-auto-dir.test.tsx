@@ -751,4 +751,253 @@ describe("WorkspaceSelect auto-prefill quick-create flow", () => {
       i18n.set(prevLocale);
     }
   });
+
+  it("shows cross-volume warning, 1-click same-volume switch, 0ms in-place mask, and multi-volume suggestions", async () => {
+    const prevLocale = i18n.get();
+    i18n.set("zh-CN");
+    try {
+      await withFakeDom(async ({ container }) => {
+        const inspectCalls: Array<{ paths: string[]; mode: string; storageParentDir?: string }> = [];
+        let holdNextInspect: (() => void) | null = null;
+        const { bridge } = makeBridge({
+          homeDir: "/var/folders/demo",
+          platform: "darwin",
+        });
+
+        const root = createRoot(container as unknown as Element);
+        try {
+          await act(async () => {
+            root.render(
+              <UiBridgeProvider bridge={bridge} scrollbars="native">
+                <WorkspaceSelect
+                  options={EXISTING}
+                  allWorkspaces={EXISTING}
+                  value=""
+                  onChange={() => {}}
+                  onInspectTargets={async (input) => {
+                    inspectCalls.push(input);
+                    if (holdNextInspect) {
+                      await new Promise<void>((resolve) => {
+                        holdNextInspect = resolve;
+                      });
+                    }
+                    const effectiveStorage = input.storageParentDir || "/var/folders/demo/hikoo-workspaces";
+                    const isExternalStorage = effectiveStorage.startsWith("/Volumes/LocalDisk");
+                    const hasExt = input.paths.some((p) => p.startsWith("/Volumes/LocalDisk"));
+                    const hasSys = input.paths.some((p) => !p.startsWith("/Volumes/LocalDisk"));
+                    const normalizedTargets = input.paths.map((p) => {
+                      const ext = p.startsWith("/Volumes/LocalDisk");
+                      const isCross =
+                        input.mode === "isolated-copy" && ((ext && !isExternalStorage) || (!ext && isExternalStorage));
+                      return {
+                        sourcePath: p,
+                        suggestedName: p.split("/").pop() || "repo",
+                        isGitRepo: true,
+                        relation: "standalone" as const,
+                        ...(isCross ? { crossVolume: true } : {}),
+                      };
+                    });
+                    const crossPaths = normalizedTargets.filter((r) => r.crossVolume).map((r) => r.sourcePath);
+                    if (input.mode !== "isolated-copy" || crossPaths.length === 0) {
+                      return { normalizedTargets, warnings: [], errors: [] };
+                    }
+                    const volumes = [];
+                    if (hasExt) {
+                      volumes.push({
+                        volumeRoot: "/Volumes/LocalDisk",
+                        suggestedStorageParentDir: "/Volumes/LocalDisk/hikoo-workspaces",
+                        sourcePaths: input.paths.filter((p) => p.startsWith("/Volumes/LocalDisk")),
+                        matchesStorage: isExternalStorage,
+                      });
+                    }
+                    if (hasSys) {
+                      volumes.push({
+                        volumeRoot: "/",
+                        suggestedStorageParentDir: "/var/folders/demo/hikoo-workspaces",
+                        sourcePaths: input.paths.filter((p) => !p.startsWith("/Volumes/LocalDisk")),
+                        matchesStorage: !isExternalStorage,
+                      });
+                    }
+                    const primary = volumes.find((v) => !v.matchesStorage && v.suggestedStorageParentDir);
+                    return {
+                      normalizedTargets,
+                      warnings: [],
+                      errors: [],
+                      crossVolume: {
+                        storageParentDir: effectiveStorage,
+                        crossVolumeSourcePaths: crossPaths,
+                        multipleSourceVolumes: volumes.length > 1,
+                        ...(primary?.suggestedStorageParentDir
+                          ? { suggestedStorageParentDir: primary.suggestedStorageParentDir }
+                          : {}),
+                        volumes,
+                      },
+                    };
+                  }}
+                  onCreateWorkspace={async (input) => ({
+                    id: input.id ?? "ws-xvol",
+                    name: input.name,
+                    rootPath: `${input.storageParentDir ?? "/var/folders/demo/hikoo-workspaces"}/ws-xvol`,
+                  })}
+                />
+              </UiBridgeProvider>,
+            );
+            await flushMicrotasks();
+          });
+
+          // Open quick-create and add an external-volume repository
+          const quickBtn = container.findAll((el) => el.className.includes("sp-wsselect-quick-btn"))[0]!;
+          await act(async () => { clickElement(quickBtn); });
+          const targetInput = container.findAll((el) => el.id.endsWith("-create-targets"))[0]!;
+          const addBtn = container.findAll((el) => el.getAttribute("data-action") === "add-workspace-target")[0]!;
+
+          await act(async () => { setReactInputValue(targetInput, "/Volumes/LocalDisk/ext-alpha"); });
+          await act(async () => {
+            clickElement(addBtn);
+            await flushMicrotasks();
+          });
+
+          // Cross-volume callout & row badge appear, while Create stays enabled (non-blocking)
+          assert.equal(container.findAll((el) => el.hasAttribute("data-ws-cross-volume")).length, 1);
+          assert.equal(container.findAll((el) => el.hasAttribute("data-ws-target-cross-volume")).length, 1);
+          const submitBtn = container.findAll((el) => el.tagName === "BUTTON" && el.textContent.includes("创建并选中"))[0]!;
+          assert.equal(submitBtn.disabled, false);
+
+          // 1-click switch to suggested external storage dir triggers re-inspect and smoothly collapses alert
+          const switchBtn = container.findAll((el) => el.getAttribute("data-action") === "switch-same-volume-storage")[0]!;
+          assert.equal(switchBtn.getAttribute("data-target-storage"), "/Volumes/LocalDisk/hikoo-workspaces");
+          await act(async () => {
+            clickElement(switchBtn);
+            await flushMicrotasks();
+          });
+          assert.equal(inspectCalls.at(-1)?.storageParentDir, "/Volumes/LocalDisk/hikoo-workspaces");
+          const collapseAfterSwitch = container.findAll((el) => el.className.includes("sp-wstargets-xvol-collapse"))[0];
+          assert.equal(collapseAfterSwitch?.getAttribute("data-open"), "false");
+          assert.equal(collapseAfterSwitch?.getAttribute("aria-hidden"), "true");
+          assert.equal(container.findAll((el) => el.getAttribute("data-cross-volume") === "true").length, 0);
+          assert.equal(container.findAll((el) => el.hasAttribute("data-ws-target-cross-volume")).length, 0);
+          assert.equal(container.findAll((el) => el.getAttribute("data-root-mode") === "custom").length, 1);
+          // After exit collapse finishes (150ms), the alert unmounts cleanly
+          await act(async () => {
+            await new Promise((r) => setTimeout(r, 180));
+          });
+          assert.equal(container.findAll((el) => el.hasAttribute("data-ws-cross-volume")).length, 0);
+
+          // Add a system-volume source too -> multi-volume breakdown with 1-click reset back to default dir
+          await act(async () => { setReactInputValue(targetInput, "/var/folders/demo/sys-gamma"); });
+          await act(async () => {
+            clickElement(addBtn);
+            await flushMicrotasks();
+          });
+          const xvolBanner = container.findAll((el) => el.hasAttribute("data-ws-cross-volume"))[0]!;
+          assert.equal(xvolBanner.getAttribute("data-multi-volume"), "true");
+          assert.equal(container.findAll((el) => el.hasAttribute("data-ws-cross-volume-row")).length, 2);
+
+          // Clicking the system-volume button matching effectiveDefaultDir cleanly clears custom storage ("auto")
+          const switchBackBtn = container.findAll(
+            (el) => el.getAttribute("data-action") === "switch-same-volume-storage",
+          )[0]!;
+          assert.equal(switchBackBtn.getAttribute("data-target-storage"), "/var/folders/demo/hikoo-workspaces");
+          await act(async () => {
+            clickElement(switchBackBtn);
+            await flushMicrotasks();
+          });
+          assert.equal(inspectCalls.at(-1)?.storageParentDir, undefined);
+          assert.equal(container.findAll((el) => el.getAttribute("data-root-mode") === "auto").length, 1);
+          assert.equal(container.findAll((el) => el.getAttribute("data-cross-volume") === "true").length, 1);
+
+          // Switching to in-place hides cross-volume banner at 0ms even while inspect is still in-flight
+          holdNextInspect = () => {};
+          const inPlaceBtn = container.findAll((el) => el.getAttribute("data-ws-target-mode") === "in-place")[0]!;
+          await act(async () => {
+            clickElement(inPlaceBtn);
+          });
+          const collapseOnInPlace = container.findAll((el) => el.className.includes("sp-wstargets-xvol-collapse"))[0];
+          assert.equal(collapseOnInPlace?.getAttribute("data-open"), "false");
+          assert.equal(container.findAll((el) => el.getAttribute("data-cross-volume") === "true").length, 0);
+          assert.equal(container.findAll((el) => el.hasAttribute("data-ws-target-cross-volume")).length, 0);
+          // Stale-while-revalidate keeps existing row badges rendered without showing "正在检查…" flash
+          assert.equal(container.findAll((el) => el.className.includes("sp-wstargets-status")).length, 0);
+          assert.ok(container.findAll((el) => el.className.includes("sp-wstargets-badge")).length >= 2);
+          const release = holdNextInspect as (() => void) | null;
+          holdNextInspect = null;
+          await act(async () => {
+            release?.();
+            await flushMicrotasks();
+            await new Promise((r) => setTimeout(r, 180));
+          });
+          assert.equal(container.findAll((el) => el.hasAttribute("data-ws-cross-volume")).length, 0);
+        } finally {
+          await act(async () => { root.unmount(); });
+        }
+      });
+
+      // Read-only source volume in EN locale renders honest hint with no switch button
+      i18n.set("en");
+      await withFakeDom(async ({ container }) => {
+        const { bridge } = makeBridge({
+          homeDir: "/var/folders/demo",
+          platform: "darwin",
+          initialPrefs: { locale: "en" },
+        });
+        const root = createRoot(container as unknown as Element);
+        try {
+          await act(async () => {
+            root.render(
+              <UiBridgeProvider bridge={bridge} scrollbars="native">
+                <WorkspaceSelect
+                  options={EXISTING}
+                  allWorkspaces={EXISTING}
+                  value=""
+                  onChange={() => {}}
+                  onInspectTargets={async ({ paths }) => ({
+                    normalizedTargets: paths.map((p) => ({
+                      sourcePath: p,
+                      suggestedName: "readonly-repo",
+                      isGitRepo: true,
+                      relation: "standalone" as const,
+                      crossVolume: true,
+                    })),
+                    warnings: [],
+                    errors: [],
+                    crossVolume: {
+                      storageParentDir: "/var/folders/demo/hikoo-workspaces",
+                      crossVolumeSourcePaths: paths,
+                      multipleSourceVolumes: false,
+                      volumes: [
+                        {
+                          volumeRoot: "/Volumes/ReadOnlyDMG",
+                          sourcePaths: paths,
+                          matchesStorage: false,
+                        },
+                      ],
+                    },
+                  })}
+                  onCreateWorkspace={async (input) => ({ id: input.id ?? "ws-ro", name: input.name })}
+                />
+              </UiBridgeProvider>,
+            );
+            await flushMicrotasks();
+          });
+          const quickBtn = container.findAll((el) => el.className.includes("sp-wsselect-quick-btn"))[0]!;
+          await act(async () => { clickElement(quickBtn); });
+          const targetInput = container.findAll((el) => el.id.endsWith("-create-targets"))[0]!;
+          const addBtn = container.findAll((el) => el.getAttribute("data-action") === "add-workspace-target")[0]!;
+          await act(async () => { setReactInputValue(targetInput, "/Volumes/ReadOnlyDMG/repo"); });
+          await act(async () => {
+            clickElement(addBtn);
+            await flushMicrotasks();
+          });
+          const xvol = container.findAll((el) => el.hasAttribute("data-ws-cross-volume"))[0]!;
+          assert.match(xvol.textContent, /Copy-on-Write unavailable/);
+          assert.match(xvol.textContent, /No writable same-volume parent folder/);
+          assert.equal(container.findAll((el) => el.getAttribute("data-action") === "switch-same-volume-storage").length, 0);
+        } finally {
+          await act(async () => { root.unmount(); });
+        }
+      });
+    } finally {
+      i18n.set(prevLocale);
+    }
+  });
 });

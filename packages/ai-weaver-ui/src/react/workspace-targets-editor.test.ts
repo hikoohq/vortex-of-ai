@@ -9,6 +9,8 @@ import {
   deriveWorkspaceNameFromTargets,
   getTargetsBlockingError,
   hasBlockingTargetIssues,
+  normalizeStorageSwitchTarget,
+  resolveActiveCrossVolume,
   resolveEffectiveTargetPreview,
 } from "./workspace-targets-editor.js";
 
@@ -134,5 +136,54 @@ describe("WorkspaceTargetsEditor pure helpers", () => {
     assert.equal(preview.isDirectSingleInPlace, true);
     assert.equal(preview.directInPlacePath, "/tmp/real-repo");
     assert.equal(preview.mergedAliasesToSingle, true);
+  });
+
+  it("handles cross-volume mode masking, non-blocking validation, and default-dir normalization", () => {
+    const crossInspect: WorkspaceInspectTargetsResult = {
+      normalizedTargets: [
+        {
+          sourcePath: "/Volumes/LocalDisk/repo-a",
+          suggestedName: "repo-a",
+          isGitRepo: true,
+          relation: "standalone",
+          crossVolume: true,
+        },
+      ],
+      warnings: [],
+      errors: [],
+      crossVolume: {
+        storageParentDir: "/Users/alice/hikoo-workspaces",
+        crossVolumeSourcePaths: ["/Volumes/LocalDisk/repo-a"],
+        multipleSourceVolumes: false,
+        suggestedStorageParentDir: "/Volumes/LocalDisk/hikoo-workspaces",
+        volumes: [
+          {
+            volumeRoot: "/Volumes/LocalDisk",
+            suggestedStorageParentDir: "/Volumes/LocalDisk/hikoo-workspaces",
+            sourcePaths: ["/Volumes/LocalDisk/repo-a"],
+            matchesStorage: false,
+          },
+        ],
+      },
+    };
+
+    // Non-blocking: user may still proceed cross-volume if desired
+    assert.equal(hasBlockingTargetIssues(crossInspect, 1), false);
+    assert.equal(getTargetsBlockingError({ loading: false, result: crossInspect, error: null }, 1), null);
+
+    // Active only in isolated-copy with >= 1 target; immediately masked in in-place mode
+    assert.equal(resolveActiveCrossVolume(crossInspect, "isolated-copy", 1), crossInspect.crossVolume);
+    assert.equal(resolveActiveCrossVolume(crossInspect, "in-place", 1), null);
+    assert.equal(resolveActiveCrossVolume(crossInspect, "isolated-copy", 0), null);
+
+    // Switching back to effectiveDefaultDir cleanly normalizes to ""
+    assert.equal(
+      normalizeStorageSwitchTarget("/private/var/demo/hikoo-workspaces/", "/var/demo/hikoo-workspaces", "darwin"),
+      "",
+    );
+    assert.equal(
+      normalizeStorageSwitchTarget("/Volumes/LocalDisk/hikoo-workspaces", "/var/demo/hikoo-workspaces", "darwin"),
+      "/Volumes/LocalDisk/hikoo-workspaces",
+    );
   });
 });

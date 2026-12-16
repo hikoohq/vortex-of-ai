@@ -79,6 +79,25 @@ function readDetailLabel(err: VortexErrorLike, ...keys: string[]): string {
   return "";
 }
 
+function readCowPathLabel(err: VortexErrorLike): string {
+  const rel = readDetailLabel(err, "relativePath");
+  if (rel && rel !== ".") return rel;
+  return readDetailLabel(err, "path");
+}
+
+function readCowSpecialFileKind(fsCode: string, zh: boolean): string {
+  switch (fsCode) {
+    case "ERR_FS_CP_FIFO_PIPE":
+      return zh ? "命名管道（FIFO）文件" : "named pipe (FIFO)";
+    case "ERR_FS_CP_SOCKET":
+      return zh ? "Unix 套接字（Socket）文件" : "Unix socket";
+    case "ERR_FS_CP_SYMLINK_TO_SUBDIRECTORY":
+      return zh ? "指向自身子目录的符号链接" : "symlink pointing into its own subdirectory";
+    default:
+      return zh ? "不支持普通复制的特殊文件" : "unsupported special file";
+  }
+}
+
 const ZH_DETAIL_MESSAGES: Readonly<Record<string, DetailMessageEntry>> = {
   ENTRY_NOT_EXECUTABLE:
     "所选路径无法作为 AI 引擎启动。请选择有效的引擎程序文件（或 macOS 下的 .app 应用），不要选择普通文件夹或无执行权限的文件。",
@@ -181,6 +200,37 @@ const ZH_DETAIL_MESSAGES: Readonly<Record<string, DetailMessageEntry>> = {
   TERMINAL_START_FAILED: "终端启动失败，未能拉起系统命令行。请重试，或在「设置」中检查默认终端配置。",
   TERMINAL_PLATFORM_UNSUPPORTED: "当前系统（Windows）暂不支持内置终端，请改用外部终端（Windows Terminal / PowerShell）打开。",
   SHELL_BRIDGE_UNAVAILABLE: "页面暂时无法连接 Hikoo 后台服务。请重新打开页面或重启 Hikoo。",
+  COW_COPY_SPECIAL_FILE: (err) => {
+    const fsCode = readDetailLabel(err, "fsCode");
+    const kind = readCowSpecialFileKind(fsCode, true);
+    const target = readCowPathLabel(err);
+    const where = target ? `「${target}」` : "";
+    return `复制工作区失败：源目录包含${kind}${where}，无法通过普通复制克隆。请移除该文件、将工作区存放位置切到同卷以启用零拷贝，或改用「直接原地修改」。`;
+  },
+  COW_COPY_PERMISSION_DENIED: (err) => {
+    const fsCode = readDetailLabel(err, "fsCode");
+    const target = readCowPathLabel(err);
+    const where = target ? `（${target}）` : "";
+    if (fsCode === "EROFS") {
+      return `复制工作区失败：目标存放卷为只读文件系统${where}，无法写入工作区副本。请更换到可写的存放目录后重试。`;
+    }
+    return `复制工作区失败：没有权限读取源目录或写入目标目录${where}。请检查文件与目录权限后重试。`;
+  },
+  COW_COPY_NO_SPACE: (err) => {
+    const fsCode = readDetailLabel(err, "fsCode");
+    const target = readCowPathLabel(err);
+    const where = target ? `（${target}）` : "";
+    const reason = fsCode === "EDQUOT" ? "目标磁盘配额已满" : "目标磁盘可用空间不足";
+    return `复制工作区失败：${reason}${where}。跨卷普通复制需要双倍空间，请清理磁盘空间，或将工作区切到源目录同卷以启用零拷贝。`;
+  },
+  COW_COPY_FAILED: (err) => {
+    const target = readCowPathLabel(err);
+    const fsCode = readDetailLabel(err, "fsCode");
+    const detail = [target, fsCode].filter(Boolean).join(" · ");
+    return detail
+      ? `复制工作区文件失败（${detail}）。请检查源目录与目标存放目录是否完整可访问后重试。`
+      : "复制工作区文件失败。请检查源目录与目标存放目录是否完整可访问后重试。";
+  },
 };
 
 const EN_DETAIL_MESSAGES: Readonly<Record<string, DetailMessageEntry>> = {
@@ -285,6 +335,37 @@ const EN_DETAIL_MESSAGES: Readonly<Record<string, DetailMessageEntry>> = {
   TERMINAL_START_FAILED: "Could not start the terminal shell. Try again or check your default terminal settings.",
   TERMINAL_PLATFORM_UNSUPPORTED: "Built-in terminals are not supported on Windows yet. Open in an external terminal (Windows Terminal / PowerShell) instead.",
   SHELL_BRIDGE_UNAVAILABLE: "This page cannot connect to Hikoo's background service right now. Reopen the page or restart Hikoo.",
+  COW_COPY_SPECIAL_FILE: (err) => {
+    const fsCode = readDetailLabel(err, "fsCode");
+    const kind = readCowSpecialFileKind(fsCode, false);
+    const target = readCowPathLabel(err);
+    const where = target ? ` ("${target}")` : "";
+    return `Failed to copy workspace: the source folder contains a ${kind}${where} that cannot be cloned via standard copy. Remove it, switch workspace storage to the same volume for Copy-on-Write, or use in-place mode.`;
+  },
+  COW_COPY_PERMISSION_DENIED: (err) => {
+    const fsCode = readDetailLabel(err, "fsCode");
+    const target = readCowPathLabel(err);
+    const where = target ? ` (${target})` : "";
+    if (fsCode === "EROFS") {
+      return `Failed to copy workspace: the destination volume is read-only${where}. Choose a writable storage folder and try again.`;
+    }
+    return `Failed to copy workspace: permission denied while accessing ${target ? `"${target}"` : "the source or destination folder"}. Check folder permissions and try again.`;
+  },
+  COW_COPY_NO_SPACE: (err) => {
+    const fsCode = readDetailLabel(err, "fsCode");
+    const target = readCowPathLabel(err);
+    const where = target ? ` (${target})` : "";
+    const reason = fsCode === "EDQUOT" ? "disk quota exceeded" : "not enough free disk space";
+    return `Failed to copy workspace: ${reason}${where}. Cross-volume copy requires full duplicate space — free up space or switch storage to the source volume for Copy-on-Write.`;
+  },
+  COW_COPY_FAILED: (err) => {
+    const target = readCowPathLabel(err);
+    const fsCode = readDetailLabel(err, "fsCode");
+    const detail = [target, fsCode].filter(Boolean).join(" · ");
+    return detail
+      ? `Failed to copy workspace files (${detail}). Verify that the source and destination folders are intact and accessible, then try again.`
+      : "Failed to copy workspace files. Verify that the source and destination folders are intact and accessible, then try again.";
+  },
 };
 
 const ZH_SYS_CODE_MESSAGES: Readonly<Record<string, string>> = {

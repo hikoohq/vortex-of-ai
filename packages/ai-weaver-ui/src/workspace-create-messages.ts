@@ -71,6 +71,10 @@ const WORKSPACE_CREATE_MESSAGES: Record<string, MsgEntry> = {
     "zh-CN": "不可用",
     en: "Invalid",
   },
+  "targets.badge.crossVolume": {
+    "zh-CN": "跨卷",
+    en: "Cross-volume",
+  },
   "targets.targetNamePreview": {
     "zh-CN": "工作区内目录名：{name}",
     en: "Workspace folder: {name}",
@@ -167,6 +171,10 @@ const WORKSPACE_CREATE_MESSAGES: Record<string, MsgEntry> = {
     "zh-CN": "单独切换位置…",
     en: "Change location…",
   },
+  "targets.storage.enterPathBtn": {
+    "zh-CN": "输入路径",
+    en: "Enter path",
+  },
   "targets.storage.chooseTitle": {
     "zh-CN": "选择本次工作区存放父目录",
     en: "Choose parent folder for this workspace",
@@ -174,6 +182,46 @@ const WORKSPACE_CREATE_MESSAGES: Record<string, MsgEntry> = {
   "targets.storage.resetBtn": {
     "zh-CN": "恢复默认",
     en: "Reset default",
+  },
+  "targets.crossVolume.title": {
+    "zh-CN": "无法使用 APFS/reflink 零拷贝（跨卷存放）",
+    en: "Copy-on-Write unavailable (different volume)",
+  },
+  "targets.crossVolume.singleDesc": {
+    "zh-CN": "所选源目录与当前存放目录跨卷，将退回普通复制，耗时更长且占用双倍磁盘空间。",
+    en: "Selected source folders are on a different volume from the current storage location. Hikoo will fall back to standard copy, which is slower and uses double disk space.",
+  },
+  "targets.crossVolume.multiDesc": {
+    "zh-CN": "当前所选源目录分布于多个磁盘卷，单一工作区目录无法同时全部零拷贝。可按需切换至目标卷，或保持跨卷继续创建。",
+    en: "Selected source folders span multiple volumes, so one workspace folder cannot use Copy-on-Write for all of them. Switch to a preferred volume below or continue with standard copy.",
+  },
+  "targets.crossVolume.readonlyHint": {
+    "zh-CN": "源目录所在磁盘卷暂不可写或无可用推荐目录，可点击「单独切换位置…」手动选择，或保持跨卷继续创建。",
+    en: "No writable same-volume parent folder is available for the source volume. Pick a folder via “Change location…” or continue with standard copy.",
+  },
+  "targets.crossVolume.switchTo": {
+    "zh-CN": "一键切换至 {dir}",
+    en: "Switch to {dir}",
+  },
+  "targets.crossVolume.switchToRecommended": {
+    "zh-CN": "一键切换至 {dir}（推荐）",
+    en: "Switch to {dir} (Recommended)",
+  },
+  "targets.crossVolume.volumeCountOne": {
+    "zh-CN": "1 个目录",
+    en: "1 folder",
+  },
+  "targets.crossVolume.volumeCountMany": {
+    "zh-CN": "{count} 个目录",
+    en: "{count} folders",
+  },
+  "targets.crossVolume.volumeCurrent": {
+    "zh-CN": "当前存放卷",
+    en: "Current volume",
+  },
+  "targets.crossVolume.volumeReadonly": {
+    "zh-CN": "无可写推荐目录",
+    en: "No writable folder",
   },
   "targets.storage.customInputPlaceholder": {
     "zh-CN": "输入本次存放父目录（留空恢复默认）",

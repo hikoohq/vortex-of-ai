@@ -5,6 +5,7 @@ import {
   suggestWorkspaceRootPath,
   workspaceRootPathKey,
   type WorkspaceCreateTargetInput,
+  type WorkspaceCrossVolumeInfo,
   type WorkspaceInspectTargetsResult,
   type WorkspaceTargetMode,
 } from "@hikoo-core/ai-law-contracts";
@@ -18,6 +19,7 @@ import {
   normalizePastedDirectoryPath,
   validateDirectoryPathFormat,
 } from "./inputs.js";
+import { AnimatedCollapse } from "./motion-primitives.js";
 import { usePaperToast } from "./paper-toast.js";
 
 export type WorkspaceInspectedTarget = WorkspaceInspectTargetsResult["normalizedTargets"][number];
@@ -47,6 +49,7 @@ export interface WorkspaceTargetsEditorProps {
   onInspectTargets?: (input: {
     paths: string[];
     mode: WorkspaceTargetMode;
+    storageParentDir?: string;
   }) => Promise<WorkspaceInspectTargetsResult>;
   /** Fires whenever live inspection state changes. */
   onInspectionChange?: (state: WorkspaceTargetsInspectionState) => void;
@@ -262,6 +265,32 @@ export function convergeExpandAggregate(
   return out;
 }
 
+/** Returns active cross-volume details only in isolated-copy mode with selected targets (0ms mode mask). */
+export function resolveActiveCrossVolume(
+  inspection: WorkspaceInspectTargetsResult | null,
+  targetMode: WorkspaceTargetMode,
+  targetsCount: number,
+): WorkspaceCrossVolumeInfo | null {
+  if (targetMode !== "isolated-copy" || targetsCount === 0) return null;
+  const info = inspection?.crossVolume;
+  if (!info || info.crossVolumeSourcePaths.length === 0) return null;
+  return info;
+}
+
+/** Normalizes a selected storage parent dir against the active default so switching back to default resets cleanly to "". */
+export function normalizeStorageSwitchTarget(
+  targetDir: string,
+  effectiveDefaultDir: string,
+  platform?: string,
+): string {
+  const clean = targetDir.trim();
+  if (!clean) return "";
+  if (effectiveDefaultDir && targetMatchKey(clean, platform) === targetMatchKey(effectiveDefaultDir, platform)) {
+    return "";
+  }
+  return clean;
+}
+
 /** Converts selected paths into structured `WorkspaceCreateTargetInput[]` for `workspaces.create` / `workspaces.quickCreate`. */
 export function buildWorkspaceCreateTargetsPayload(paths: readonly string[]): WorkspaceCreateTargetInput[] {
   return paths
@@ -284,6 +313,25 @@ const FOLDER_ICON = (
     aria-hidden="true"
   >
     <path d="M4.8 5.5h5l2 2h7.4a1.8 1.8 0 0 1 1.8 1.8v7.9a1.8 1.8 0 0 1-1.8 1.8H4.8A1.8 1.8 0 0 1 3 17.2V7.3a1.8 1.8 0 0 1 1.8-1.8Z" />
+  </svg>
+);
+
+const ALERT_ICON = (
+  <svg
+    className="sp-wstargets-xvol-icon"
+    width="14"
+    height="14"
+    viewBox="0 0 24 24"
+    fill="none"
+    stroke="currentColor"
+    strokeWidth="1.8"
+    strokeLinecap="round"
+    strokeLinejoin="round"
+    aria-hidden="true"
+  >
+    <path d="M10.3 4.3 2.6 18a1.9 1.9 0 0 0 1.7 2.8h15.4a1.9 1.9 0 0 0 1.7-2.8L13.7 4.3a1.9 1.9 0 0 0-3.4 0Z" />
+    <path d="M12 9.5v4.5" />
+    <circle cx="12" cy="17" r="0.8" fill="currentColor" stroke="none" />
   </svg>
 );
 
@@ -335,6 +383,8 @@ export function WorkspaceTargetsEditor({
   const [storageDraftError, setStorageDraftError] = useState<string | null>(null);
 
   const reqSeqRef = useRef(0);
+  const lastResultRef = useRef<WorkspaceInspectTargetsResult | null>(null);
+  const lastCrossVolumeRef = useRef<WorkspaceCrossVolumeInfo | null>(null);
   const onInspectionChangeRef = useRef(onInspectionChange);
   onInspectionChangeRef.current = onInspectionChange;
   const onSuggestedNameRef = useRef(onSuggestedName);
@@ -342,18 +392,27 @@ export function WorkspaceTargetsEditor({
   const onInspectTargetsRef = useRef(onInspectTargets);
   onInspectTargetsRef.current = onInspectTargets;
 
+  const effectiveDefaultDir = useMemo(
+    () => resolveDefaultWorkspacesDir(preferences.defaultWorkspacesDir, homeDir, platform),
+    [preferences.defaultWorkspacesDir, homeDir, platform],
+  );
+  const customStorage = storageParentDir.trim();
+  const effectiveParentDir = customStorage || effectiveDefaultDir;
+
   const pathsKey = paths.join("\0");
   const hasInspectBackend = Boolean(onInspectTargets || bridge?.invoke);
 
   useEffect(() => {
     const seq = ++reqSeqRef.current;
     if (paths.length === 0) {
+      lastResultRef.current = null;
       const idle: WorkspaceTargetsInspectionState = { loading: false, result: null, error: null };
       setInspectState(idle);
       onInspectionChangeRef.current?.(idle);
       return;
     }
     if (!hasInspectBackend) {
+      lastResultRef.current = null;
       const idle: WorkspaceTargetsInspectionState = { loading: false, result: null, error: null };
       setInspectState(idle);
       onInspectionChangeRef.current?.(idle);
@@ -362,7 +421,7 @@ export function WorkspaceTargetsEditor({
 
     const loadingState: WorkspaceTargetsInspectionState = {
       loading: true,
-      result: null,
+      result: lastResultRef.current,
       error: null,
     };
     setInspectState(loadingState);
@@ -370,14 +429,17 @@ export function WorkspaceTargetsEditor({
 
     const runInspect = async () => {
       try {
+        const payload = {
+          paths: [...paths],
+          mode: targetMode,
+          ...(customStorage ? { storageParentDir: customStorage } : {}),
+        };
         const raw = onInspectTargetsRef.current
-          ? await onInspectTargetsRef.current({ paths: [...paths], mode: targetMode })
-          : await bridge!.invoke<WorkspaceInspectTargetsResult>("workspaces.inspectTargets", {
-              paths: [...paths],
-              mode: targetMode,
-            });
+          ? await onInspectTargetsRef.current(payload)
+          : await bridge!.invoke<WorkspaceInspectTargetsResult>("workspaces.inspectTargets", payload);
         if (seq !== reqSeqRef.current) return;
         if (!isValidInspectResult(raw)) {
+          lastResultRef.current = null;
           const invalid: WorkspaceTargetsInspectionState = {
             loading: false,
             result: null,
@@ -387,6 +449,7 @@ export function WorkspaceTargetsEditor({
           onInspectionChangeRef.current?.(invalid);
           return;
         }
+        lastResultRef.current = raw;
         const next: WorkspaceTargetsInspectionState = { loading: false, result: raw, error: null };
         setInspectState(next);
         onInspectionChangeRef.current?.(next);
@@ -394,6 +457,7 @@ export function WorkspaceTargetsEditor({
         if (suggested) onSuggestedNameRef.current?.(suggested);
       } catch (err) {
         if (seq !== reqSeqRef.current) return;
+        lastResultRef.current = null;
         const next: WorkspaceTargetsInspectionState = {
           loading: false,
           result: null,
@@ -406,7 +470,7 @@ export function WorkspaceTargetsEditor({
 
     void runInspect();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [pathsKey, targetMode, hasInspectBackend, bridge, platform]);
+  }, [pathsKey, targetMode, customStorage, effectiveDefaultDir, hasInspectBackend, bridge, platform]);
 
   // Seed aggregate child repo selections when aggregate rows appear
   useEffect(() => {
@@ -434,12 +498,6 @@ export function WorkspaceTargetsEditor({
     });
   }, [inspectState.result, paths, platform]);
 
-  const effectiveDefaultDir = useMemo(
-    () => resolveDefaultWorkspacesDir(preferences.defaultWorkspacesDir, homeDir, platform),
-    [preferences.defaultWorkspacesDir, homeDir, platform],
-  );
-  const customStorage = storageParentDir.trim();
-  const effectiveParentDir = customStorage || effectiveDefaultDir;
   const trimmedSeed = nameOrIdSeed.trim();
   const isDynamicAuto = Boolean(trimmedSeed) && !hasAsciiWorkspaceSlug(trimmedSeed);
   const effectivePreview = useMemo(
@@ -447,6 +505,13 @@ export function WorkspaceTargetsEditor({
     [paths, inspectState.result, targetMode],
   );
   const { isDirectSingleInPlace, directInPlacePath, effectiveCount, mergedAliasesToSingle } = effectivePreview;
+  const activeCrossVolume = isDirectSingleInPlace
+    ? null
+    : resolveActiveCrossVolume(inspectState.result, targetMode, paths.length);
+  if (activeCrossVolume) {
+    lastCrossVolumeRef.current = activeCrossVolume;
+  }
+  const renderedCrossVolume = activeCrossVolume ?? lastCrossVolumeRef.current;
 
   const previewStoragePath = useMemo(() => {
     if (isDynamicAuto) {
@@ -555,7 +620,7 @@ export function WorkspaceTargetsEditor({
         })
         .catch(() => null);
       if (chosen) {
-        onStorageParentDirChange(chosen);
+        onStorageParentDirChange(normalizeStorageSwitchTarget(chosen, effectiveDefaultDir, platform));
         setEditingStorage(false);
         setStorageDraftError(null);
       }
@@ -581,7 +646,15 @@ export function WorkspaceTargetsEditor({
       focusFormField(`${fieldId}-storage`);
       return;
     }
-    onStorageParentDirChange(trimmed);
+    onStorageParentDirChange(normalizeStorageSwitchTarget(trimmed, effectiveDefaultDir, platform));
+    setEditingStorage(false);
+    setStorageDraftError(null);
+  };
+
+  const handleQuickSwitchStorage = (targetDir: string) => {
+    if (disabled) return;
+    const nextDir = normalizeStorageSwitchTarget(targetDir, effectiveDefaultDir, platform);
+    onStorageParentDirChange(nextDir);
     setEditingStorage(false);
     setStorageDraftError(null);
   };
@@ -748,6 +821,14 @@ export function WorkspaceTargetsEditor({
                       {badgeText && (
                         <span className={`sp-wstargets-badge sp-wstargets-badge--${badgeTone}`}>
                           {badgeText}
+                        </span>
+                      )}
+                      {targetMode === "isolated-copy" && row?.crossVolume && !rowErr && (
+                        <span
+                          className="sp-wstargets-badge sp-wstargets-badge--warn"
+                          data-ws-target-cross-volume=""
+                        >
+                          {wct("targets.badge.crossVolume")}
                         </span>
                       )}
                       <button
@@ -946,7 +1027,7 @@ export function WorkspaceTargetsEditor({
           </div>
         )}
 
-        {inspectState.loading && (
+        {inspectState.loading && !inspectState.result && (
           <p className="sp-wstargets-status" role="status">
             {wct("targets.inspecting")}
           </p>
@@ -1019,7 +1100,11 @@ export function WorkspaceTargetsEditor({
       )}
 
       {/* 3. Demoted system storage location hint line */}
-      <div className="sp-wstargets-storage" data-root-mode={rootModeAttr}>
+      <div
+        className="sp-wstargets-storage"
+        data-root-mode={rootModeAttr}
+        data-cross-volume={activeCrossVolume ? "true" : undefined}
+      >
         {isDirectSingleInPlace ? (
           <>
             <div className="sp-wstargets-storage-line">
@@ -1059,6 +1144,21 @@ export function WorkspaceTargetsEditor({
                 >
                   {wct("targets.storage.changeBtn")}
                 </button>
+                {canPickDir && !editingStorage && (
+                  <button
+                    type="button"
+                    className="sp-wstargets-link-btn"
+                    disabled={disabled}
+                    data-action="edit-workspace-storage"
+                    onClick={() => {
+                      setStorageDraft(customStorage);
+                      setStorageDraftError(null);
+                      setEditingStorage(true);
+                    }}
+                  >
+                    {wct("targets.storage.enterPathBtn")}
+                  </button>
+                )}
                 {customStorage && (
                   <button
                     type="button"
@@ -1135,6 +1235,102 @@ export function WorkspaceTargetsEditor({
                 </p>
               </>
             )}
+
+            <AnimatedCollapse
+              open={Boolean(activeCrossVolume)}
+              unmountOnExit
+              className="sp-wstargets-xvol-collapse"
+            >
+              {renderedCrossVolume && (
+                <div
+                  className="sp-wstargets-xvol"
+                  role="status"
+                  data-ws-cross-volume=""
+                  data-multi-volume={renderedCrossVolume.multipleSourceVolumes ? "true" : "false"}
+                >
+                  <div className="sp-wstargets-xvol-head">
+                    {ALERT_ICON}
+                    <span className="sp-wstargets-xvol-title">{wct("targets.crossVolume.title")}</span>
+                  </div>
+                  <p className="sp-wstargets-xvol-desc">
+                    {renderedCrossVolume.multipleSourceVolumes
+                      ? wct("targets.crossVolume.multiDesc")
+                      : wct("targets.crossVolume.singleDesc")}
+                  </p>
+
+                  {renderedCrossVolume.multipleSourceVolumes && renderedCrossVolume.volumes.length > 0 ? (
+                    <ul className="sp-wstargets-xvol-volumes">
+                      {renderedCrossVolume.volumes.map((vol) => {
+                        const count = vol.sourcePaths.length;
+                        const countLabel =
+                          count === 1
+                            ? wct("targets.crossVolume.volumeCountOne")
+                            : wct("targets.crossVolume.volumeCountMany", { count });
+                        const isRecommended =
+                          !vol.matchesStorage &&
+                          Boolean(vol.suggestedStorageParentDir) &&
+                          vol.suggestedStorageParentDir === renderedCrossVolume.suggestedStorageParentDir;
+                        return (
+                          <li key={vol.volumeRoot} className="sp-wstargets-xvol-volume" data-ws-cross-volume-row="">
+                            <div className="sp-wstargets-xvol-volume-meta">
+                              <code className="sp-wstargets-xvol-root sp-mono" title={vol.volumeRoot}>
+                                {vol.volumeRoot}
+                              </code>
+                              <span className="sp-wstargets-xvol-count">{countLabel}</span>
+                              {vol.matchesStorage && (
+                                <span className="sp-wstargets-badge sp-wstargets-badge--neutral">
+                                  {wct("targets.crossVolume.volumeCurrent")}
+                                </span>
+                              )}
+                              {!vol.matchesStorage && !vol.suggestedStorageParentDir && (
+                                <span className="sp-wstargets-xvol-readonly">
+                                  {wct("targets.crossVolume.volumeReadonly")}
+                                </span>
+                              )}
+                            </div>
+                            {!vol.matchesStorage && vol.suggestedStorageParentDir && (
+                              <Button
+                                size="small"
+                                variant={isRecommended ? "primary" : "quiet"}
+                                disabled={disabled}
+                                className="sp-wstargets-xvol-btn"
+                                data-action="switch-same-volume-storage"
+                                data-target-storage={vol.suggestedStorageParentDir}
+                                onClick={() => handleQuickSwitchStorage(vol.suggestedStorageParentDir!)}
+                              >
+                                {isRecommended
+                                  ? wct("targets.crossVolume.switchToRecommended", {
+                                      dir: vol.suggestedStorageParentDir,
+                                    })
+                                  : wct("targets.crossVolume.switchTo", { dir: vol.suggestedStorageParentDir })}
+                              </Button>
+                            )}
+                          </li>
+                        );
+                      })}
+                    </ul>
+                  ) : renderedCrossVolume.suggestedStorageParentDir ? (
+                    <div className="sp-wstargets-xvol-actions">
+                      <Button
+                        size="small"
+                        variant="primary"
+                        disabled={disabled}
+                        className="sp-wstargets-xvol-btn"
+                        data-action="switch-same-volume-storage"
+                        data-target-storage={renderedCrossVolume.suggestedStorageParentDir}
+                        onClick={() => handleQuickSwitchStorage(renderedCrossVolume.suggestedStorageParentDir!)}
+                      >
+                        {wct("targets.crossVolume.switchTo", {
+                          dir: renderedCrossVolume.suggestedStorageParentDir,
+                        })}
+                      </Button>
+                    </div>
+                  ) : (
+                    <p className="sp-wstargets-xvol-readonly-hint">{wct("targets.crossVolume.readonlyHint")}</p>
+                  )}
+                </div>
+              )}
+            </AnimatedCollapse>
 
             {!compact && !customStorage && (
               <p className="sp-wstargets-storage-note">{wct("targets.storage.defaultHint")}</p>
