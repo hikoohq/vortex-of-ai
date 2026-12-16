@@ -70,6 +70,7 @@ export interface MarketPublisherReview {
   nextSpki: string;
 }
 export const protocolMajor = 1;
+export const DEFAULT_CONNECT_TIMEOUT_MS = 40_000;
 export interface DaemonLock {
   close(): Promise<void>;
 }
@@ -189,8 +190,8 @@ export async function takeDaemonLock(paths: ServicePaths): Promise<DaemonLock | 
           : {};
         inspectedToken = typeof info.token === "string" ? info.token : undefined;
         const age = Date.now() - (typeof info.startedAt === "number" ? info.startedAt : st.mtimeMs);
-        if (typeof info.pid === "number" && !pidAlive(info.pid)) {
-          stale = true;
+        if (typeof info.pid === "number") {
+          stale = !pidAlive(info.pid);
         } else if (age > 15_000 && !(await endpointAlive(paths.endpoint))) {
           stale = true;
         }
@@ -218,6 +219,7 @@ export interface ConnectOptions {
   existingOnly?: boolean;
   autoSpawn?: boolean;
   waitForService?: boolean;
+  connectTimeoutMs?: number;
   restartGraceMs?: number;
   /** Optional stable `cli` client ID for reconnectable session ownership. */
   clientId?: string;
@@ -311,9 +313,13 @@ export class ThroneClient {
     }
     const paths = await servicePaths(configuredHome);
     let launched = false;
-    let waitingForDiscovery = false;
+    let spawnedExit: { code: number | null; signal: NodeJS.Signals | null } | undefined;
+    let replacingDiscovery = false;
     let lastSystemCode: "ENOENT" | "ECONNREFUSED" | undefined;
-    const deadline = Date.now() + (options.waitForService ? 75_000 : 8_000);
+    const timeout = options.connectTimeoutMs;
+    const deadline = Date.now() + (timeout !== undefined && Number.isFinite(timeout) && timeout > 0
+      ? timeout
+      : options.waitForService ? 75_000 : DEFAULT_CONNECT_TIMEOUT_MS);
     while (Date.now() < deadline) {
       try {
         return await this.attach(paths, role, identity, options.standalone, expectedVersion);
@@ -324,26 +330,31 @@ export class ThroneClient {
           detailCode === "HOST_TOKEN_MISSING";
         if (code === "ENOENT" || code === "ECONNREFUSED") lastSystemCode = code;
         else if (!unusableDiscovery) throw error;
-        if (unusableDiscovery && waitingForDiscovery) {
+        // Let our child acquire the lock and replace any stale discovery before probing again.
+        if (launched && !spawnedExit && (!unusableDiscovery || replacingDiscovery)) {
           await delay(80);
           continue;
         }
         const free = await takeDaemonLock(paths);
-        if (unusableDiscovery && !free) throw error;
+        try {
+          if (unusableDiscovery && await endpointAlive(paths.endpoint)) throw error;
+        } finally {
+          await free?.close();
+        }
         if (free) {
-          try {
-            if (unusableDiscovery) {
-              // Check only the local service's endpoint. A new daemon will replace the old
-              // discovery record atomically once it has acquired the lock and is listening.
-              if (await endpointAlive(paths.endpoint)) throw error;
-              waitingForDiscovery = true;
-            }
-          } finally {
-            await free.close();
+          if (launched && spawnedExit) {
+            throw unavailable(daemonStartMessage, {
+              code: "DAEMON_START_FAILED",
+              stage: "exit",
+              ...(spawnedExit.code !== null ? { exitCode: spawnedExit.code } : {}),
+              ...(spawnedExit.signal !== null ? { signal: spawnedExit.signal } : {}),
+              ...(lastSystemCode ? { sysCode: lastSystemCode } : {}),
+            });
           }
           if (options.autoSpawn === false && !options.waitForService)
             throw daemonStopped();
           if (!launched && options.autoSpawn !== false) {
+            replacingDiscovery = unusableDiscovery;
             const stderr = openDaemonStderrLog(paths.privateRoot);
             try {
               const child = spawn(
@@ -356,6 +367,7 @@ export class ThroneClient {
                   env: { ...process.env, HIKOO_HOME: configuredHome, ELECTRON_RUN_AS_NODE: "1" },
                 },
               );
+              child.once("exit", (code, signal) => { spawnedExit = { code, signal }; });
               await once(child, "spawn");
               child.unref();
               launched = true;

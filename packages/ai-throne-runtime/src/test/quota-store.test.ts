@@ -14,6 +14,7 @@ import { QuotaStore } from "../quota-store.js";
 import { ThroneRuntime } from "../runtime.js";
 import { accountProfilesPath, accountQuotaProfiles, memberAccountProfile } from "../session-helpers.js";
 import { gatewayWizardTimeoutMs, QODER_WIZARD_CLIENT_TIMEOUT_MS, QODER_WIZARD_PROBE_TIMEOUT_MS } from "../turn-rpc.js";
+import { sandbox } from "./daemon-fixture.js";
 import { bridgeAdapter, host, owner, setupSessions } from "./session-fixture.js";
 
 test("quota updates checkedAt in memory and emits a heartbeat on the next newer observation", async t => {
@@ -674,12 +675,13 @@ test("Qoder wizard RPCs use bounded login timeouts across ThroneClient and worke
   assert.equal(gatewayWizardTimeoutMs("harnesses.configureGateway", { targetId: "qoder-cn-cli", phase: "commit" }), undefined);
   assert.equal(gatewayWizardTimeoutMs("harnesses.configureGateway", { targetId: "traework-cn-desktop", phase: "probe" }), undefined);
 
+  const { home } = await sandbox(t);
   t.mock.timers.enable({ apis: ["setTimeout"] });
   const c2s = new PassThrough(), s2c = new PassThrough();
   const clientPeer = new JsonRpcPeer(new LineTransport({ input: s2c, output: c2s }));
   const serverPeer = new JsonRpcPeer(new LineTransport({ input: c2s, output: s2c }));
-  t.after(() => { clientPeer.close(); serverPeer.close(); });
-  const client = Reflect.construct(ThroneClient, [clientPeer, "shell", {}]) as ThroneClient;
+  const client = Reflect.construct(ThroneClient, [clientPeer, "shell", { home, autoSpawn: false }]) as ThroneClient;
+  t.after(() => { client.close(); serverPeer.close(); });
 
   // Simulate Qoder login finishing at 150s (past the standard 120s RPC timeout) and returning a saved receipt.
   serverPeer.onRequest("plugins.call", ({ params }) => new Promise((resolve) => {

@@ -28,8 +28,8 @@ import { MarketReleaseNotice } from "./market-release-notice.js";
 
 function RefreshCatalogIcon({ spinning }: { spinning: boolean }) {
   return (
-    <svg className={spinning ? "sp-market-refresh-icon sp-market-refresh-icon--spin" : "sp-market-refresh-icon"} viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-      <path d="M13.5 8a5.5 5.5 0 1 1-1.45-3.72" /><path d="M13.5 2.75v2.75h-2.75" />
+    <svg className={spinning ? "sp-market-refresh-icon sp-market-refresh-icon--spin" : "sp-market-refresh-icon"} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      <path d="M19.5 12a7.5 7.5 0 1 1-2.2-5.3" /><path d="M17.3 2.9v3.8h-3.8" />
     </svg>
   );
 }
@@ -185,10 +185,10 @@ export function MarketCatalogList<T extends MarketCatalogRow>({
       ) : undefined}
       listActions={<>
         {actions}
-        <Button size="small" className="sp-market-refresh-btn" data-action="refresh-catalog" busy={loading} disabled={busy}
+        <Button size="small" className="sp-market-refresh-btn" data-action="refresh-catalog" disabled={busy || loading} data-loading={loading || undefined}
           title={en ? "Fetch latest catalog from market" : "从市场拉取最新目录"} onClick={onRefresh}>
           <RefreshCatalogIcon spinning={loading} />
-          <span>{loading ? (en ? "Refreshing…" : "刷新中…") : (en ? "Refresh catalog" : "刷新目录")}</span>
+          <span className="sp-market-refresh-label" data-sizer={en ? "Refresh catalog" : "刷新目录"}>{loading ? (en ? "Refreshing…" : "刷新中…") : (en ? "Refresh catalog" : "刷新目录")}</span>
         </Button>
       </>}
       listToolbar={<FilterBar state={filter} onChange={handleFilterChange} fields={toolbarFields}

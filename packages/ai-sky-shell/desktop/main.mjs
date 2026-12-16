@@ -68,9 +68,7 @@ if (process.argv.includes("--throne-service")) {
     : undefined;
   const appName = product.productName || "Hikoo";
   const appBundleId = product.appBundleId || "com.hikoohq.desktop";
-  const appTitle = product.title || (standalonePlugin
-    ? appName
-    : `如AI所书 · Hikoo ${product.version}${product.build ? ` (${product.build})` : ""}`);
+  const appTitle = product.title || appName;
   const report = (e) => dialog.showErrorBox(appName, e instanceof Error ? e.message : String(e));
   const startupCodes = new Set([
     "PROTOCOL_INCOMPATIBLE",

@@ -729,13 +729,14 @@ export function QuotaRefreshButton({
   };
 
   const defaultLabel = tr("shared.quota.refresh", "刷新额度");
+  const idleLabel = label ?? defaultLabel;
   const text = isSpinning
     ? tr("shared.quota.refreshing", "刷新中…")
     : phase === "ok"
       ? tr("shared.quota.refreshDone", "已刷新")
       : phase === "error"
         ? tr("shared.quota.refreshFailed", "刷新失败")
-        : (label ?? defaultLabel);
+        : idleLabel;
 
   return (
     <button
@@ -763,12 +764,20 @@ export function QuotaRefreshButton({
           </svg>
         ) : (
           <svg viewBox="0 0 24 24" className={`sp-quota-refresh-svg${isSpinning ? " is-spin" : ""}`}>
-            <path d="M20 11a8 8 0 1 0 2 5.3" />
-            <path d="M20 4v7h-7" />
+            <path d="M19.5 12a7.5 7.5 0 1 1-2.2-5.3" />
+            <path d="M17.3 2.9v3.8h-3.8" />
           </svg>
         )}
       </span>
-      {!iconOnly && <span className="sp-quota-refresh-text">{text}</span>}
+      {!iconOnly && (
+        <span
+          className="sp-quota-refresh-text"
+          data-sizer={idleLabel}
+          data-sizer-min={idleLabel !== defaultLabel ? defaultLabel : undefined}
+        >
+          {text}
+        </span>
+      )}
     </button>
   );
 }

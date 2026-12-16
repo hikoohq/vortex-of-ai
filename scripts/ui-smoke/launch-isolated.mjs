@@ -27,8 +27,7 @@ const within = (path, parent) => path === parent || path.startsWith(parent + "/"
 const liveApp = path => ["/Applications", join(homedir(), "Applications"), join(userInfo().homedir, "Applications")]
   .some(parent => within(path, parent)) || /^\/Volumes\/[^/]+\/Applications(?:\/|$)/.test(path);
 
-const titleOf = product => product.title || (product.standalonePlugin ? product.productName :
-  `如AI所书 · Hikoo ${product.version}${product.build ? ` (${product.build})` : ""}`);
+const titleOf = product => product.title || product.productName || "Hikoo";
 
 async function application(app) {
   if (!app) {

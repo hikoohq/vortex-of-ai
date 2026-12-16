@@ -125,13 +125,12 @@ test("a packaged desktop startup error is returned by start and stops its daemon
 }, async t => {
   const base = await mkdtemp(join(tmpdir(), "sk-"));
   const app = join(base, "Preview.app"), contents = join(app, "Contents");
-  const appRoot = join(contents, "Resources", "app"), dir = join(base, "r");
+  const appRoot = join(contents, "Resources", "app");
   const runtime = join(appRoot, "node_modules/@hikoo-core/ai-throne-runtime/dist");
   t.after(() => rm(base, { recursive: true, force: true }));
   for (const subdir of [join(contents, "MacOS"), join(appRoot, "desktop"), runtime]) await mkdir(subdir, { recursive: true });
   await writeFile(join(contents, "Info.plist"),
     '<plist version="1.0"><dict><key>CFBundleExecutable</key><string>Smoke</string><key>CFBundleName</key><string>Package Name</string></dict></plist>');
-  await writeFile(join(appRoot, "desktop", "package.json"), JSON.stringify({ title: "Fixture desktop title" }));
   await writeFile(join(contents, "MacOS", "Smoke"), `#!/bin/sh
 if [ "$ELECTRON_RUN_AS_NODE" = "1" ]; then exec "$SMOKE_TEST_NODE" "$@"; fi
 echo '[ERROR] [shell] Isolated desktop startup failed: fixture' >&2
@@ -145,16 +144,26 @@ exit 1
     renameSync(path + ".tmp", path);
     setInterval(() => {}, 1000);
   `);
-  assert.throws(() => execFileSync(process.execPath, [cli, "start", "--dir", dir, "--app", app], {
-    encoding: "utf8", env: { ...process.env, SMOKE_TEST_NODE: process.execPath },
-  }), error => {
-    assert.equal(error.status, 1);
-    const result = JSON.parse(error.stdout);
-    assert.deepEqual([result.ok, result.running, result.errorCount, result.appTitle], [false, false, 1, "Fixture desktop title"]);
-    assert.equal(result.logFile, join(result.rootDir, "launch.log"));
-    return true;
-  });
-  assertExited((await readJson(join(dir, "s/runtime/daemon.json"))).pid);
+  const product = { name: "hikoo-desktop", productName: "Hikoo", version: "0.1.0", build: "20261216010359342" };
+  for (const [metadata, expectedTitle] of [
+    [product, "Hikoo"],
+    [{ ...product, title: "Fixture desktop title" }, "Fixture desktop title"],
+  ]) {
+    await t.test(`reports the window title ${expectedTitle}`, async () => {
+      const dir = await mkdtemp(join(base, "r-"));
+      await writeFile(join(appRoot, "desktop", "package.json"), JSON.stringify(metadata));
+      assert.throws(() => execFileSync(process.execPath, [cli, "start", "--dir", dir, "--app", app], {
+        encoding: "utf8", env: { ...process.env, SMOKE_TEST_NODE: process.execPath },
+      }), error => {
+        assert.equal(error.status, 1);
+        const result = JSON.parse(error.stdout);
+        assert.deepEqual([result.ok, result.running, result.errorCount, result.appTitle], [false, false, 1, expectedTitle]);
+        assert.equal(result.logFile, join(result.rootDir, "launch.log"));
+        return true;
+      });
+      assertExited((await readJson(join(dir, "s/runtime/daemon.json"))).pid);
+    });
+  }
 });
 
 test("status and cleanup preserve a private directory that was never started", { skip: process.platform === "win32" }, async t => {

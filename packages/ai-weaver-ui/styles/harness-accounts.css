@@ -463,6 +463,7 @@
   position: relative;
   display: inline-flex;
   align-items: center;
+  justify-content: center;
   gap: 5px;
   padding: 3px 9px;
   border: 1px solid var(--sp-line-strong);
@@ -485,7 +486,6 @@
   padding: 4px;
   width: 26px;
   height: 26px;
-  justify-content: center;
 }
 
 .sp-quota-refresh-btn.is-icon-only::before {
@@ -524,6 +524,10 @@
   cursor: default;
 }
 
+.sp-quota-refresh-btn.is-spinning:disabled {
+  opacity: 1;
+}
+
 .sp-quota-refresh-btn:focus-visible {
   outline: 2px solid var(--sp-focus);
   outline-offset: 1px;
@@ -549,6 +553,7 @@
 }
 
 .sp-quota-refresh-svg {
+  display: block;
   width: 13px;
   height: 13px;
   fill: none;
@@ -556,10 +561,35 @@
   stroke-width: 1.85;
   stroke-linecap: round;
   stroke-linejoin: round;
+  transform-origin: center;
 }
 
 .sp-quota-refresh-svg.is-spin {
-  animation: sp-quota-spin 640ms linear infinite;
+  animation: sp-quota-spin 900ms linear infinite;
+}
+
+.sp-quota-refresh-text {
+  display: inline-flex;
+  flex-direction: column;
+  align-items: center;
+}
+
+.sp-quota-refresh-text::before,
+.sp-quota-refresh-text::after {
+  height: 0;
+  line-height: 0;
+  visibility: hidden;
+  overflow: hidden;
+  pointer-events: none;
+  user-select: none;
+}
+
+.sp-quota-refresh-text::before {
+  content: attr(data-sizer);
+}
+
+.sp-quota-refresh-text::after {
+  content: attr(data-sizer-min);
 }
 
 @keyframes sp-quota-spin {

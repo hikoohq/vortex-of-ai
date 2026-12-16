@@ -60,10 +60,29 @@
   gap: 5px;
   white-space: nowrap;
 }
-.sp-market-refresh-icon {
+.sp-button.sp-market-refresh-btn[data-loading="true"]:disabled {
+  opacity: 1;
+}
+.sp-market-refresh-label {
+  display: inline-flex;
+  flex-direction: column;
+  align-items: center;
+}
+.sp-market-refresh-label::after {
+  content: attr(data-sizer);
+  height: 0;
+  line-height: 0;
+  visibility: hidden;
+  overflow: hidden;
+  pointer-events: none;
+  user-select: none;
+}
+.sp-market-refresh-btn > .sp-market-refresh-icon {
+  display: block;
   width: 14px;
   height: 14px;
   flex-shrink: 0;
+  transform-origin: center;
 }
 .sp-market-refresh-icon--spin {
   animation: sp-market-spin 0.9s linear infinite;
@@ -74,6 +93,9 @@
 }
 @media (prefers-reduced-motion: reduce) {
   .sp-market-refresh-icon--spin { animation: none; }
+}
+:root[data-sp-reduced-motion="true"] .sp-market-refresh-icon--spin {
+  animation: none;
 }
 .sp-market-error { padding: 10px; color: var(--sp-tone-waiting); overflow-wrap: anywhere; }
 .sp-market-detail-wrap {

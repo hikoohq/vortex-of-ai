@@ -1468,6 +1468,55 @@ describe("AccountAuthDialog P0-11 status-read resilience & MarketInstallPanel er
     });
   });
 
+  it("MarketCatalogList refresh button keeps its own concentric spinning icon visible while loading", async () => {
+    await withFakeDom(async ({ container }) => {
+      const { bridge } = createMockBridge(async () => ({}));
+      const root = createRoot(container as unknown as Element);
+
+      const renderLoading = async (loading: boolean) => {
+        await act(async () => {
+          root.render(
+            <UiBridgeProvider bridge={bridge} scrollbars="native">
+              <MarketCatalogList
+                title="市场"
+                catalog={{ items: [] }}
+                loading={loading}
+                error=""
+                onRefresh={() => {}}
+                onOpen={() => {}}
+              />
+            </UiBridgeProvider>,
+          );
+        });
+      };
+
+      await renderLoading(true);
+      const refreshBtn = container.findAll((el) => el.getAttribute("data-action") === "refresh-catalog")[0] ?? null;
+      assert.ok(refreshBtn, "Expected refresh catalog button");
+      assert.equal(refreshBtn.disabled, true);
+      assert.equal(refreshBtn.getAttribute("aria-busy"), null);
+      assert.equal(refreshBtn.getAttribute("data-loading"), "true");
+      const svg = refreshBtn.findAll((el) => el.tagName === "SVG")[0] ?? null;
+      assert.ok(svg, "Expected refresh SVG");
+      assert.ok(svg.className.includes("sp-market-refresh-icon--spin"), "Expected spinning icon class while loading");
+      const labelEl = refreshBtn.findAll((el) => el.className.includes("sp-market-refresh-label"))[0] ?? null;
+      assert.ok(labelEl, "Expected refresh label span");
+      assert.equal(labelEl.textContent, "刷新中…");
+      assert.equal(labelEl.getAttribute("data-sizer"), "刷新目录");
+
+      await renderLoading(false);
+      const idleBtn = container.findAll((el) => el.getAttribute("data-action") === "refresh-catalog")[0] ?? null;
+      assert.ok(idleBtn);
+      assert.equal(idleBtn.disabled, false);
+      assert.equal(idleBtn.getAttribute("aria-busy"), null);
+      assert.equal(idleBtn.getAttribute("data-loading"), null);
+      const idleSvg = idleBtn.findAll((el) => el.tagName === "SVG")[0] ?? null;
+      assert.ok(idleSvg && !idleSvg.className.includes("sp-market-refresh-icon--spin"));
+
+      await act(async () => { root.unmount(); });
+    });
+  });
+
   it("MarketCatalogList keeps open detail intact and shows a notice when filters hide the selected item", async () => {
     await withFakeDom(async ({ document, container }) => {
       const opened: string[] = [];

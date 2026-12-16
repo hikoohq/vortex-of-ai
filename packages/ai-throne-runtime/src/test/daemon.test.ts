@@ -1,7 +1,7 @@
 import * as assert from "node:assert/strict";
 import { generateKeyPairSync } from "node:crypto";
 import { once } from "node:events";
-import { existsSync } from "node:fs";
+import { existsSync, writeFileSync } from "node:fs";
 import { mkdir, readFile, realpath, rename, writeFile } from "node:fs/promises";
 import { createRequire, syncBuiltinESMExports } from "node:module";
 import { createConnection, createServer } from "node:net";
@@ -13,7 +13,7 @@ import { WORKSPACE_SERVICES_CHANGED_EVENT, type HarnessMcpServer, type HarnessSu
   type OfficialPrivilege, type RpcWindowKind, type WorkspaceServicesChangedEvent, type WorkspaceServicesRpc } from "@hikoo-core/ai-law-contracts";
 import { createWorkspace, removeResource, writeResource, type Catalog } from "@hikoo-core/ai-scroll-spec";
 import { isProcessAlive, JsonRpcPeer, LineTransport } from "@hikoo-core/ai-tide-core";
-import { protocolMajor, takeDaemonLock, ThroneClient } from "../client.js";
+import { DEFAULT_CONNECT_TIMEOUT_MS, protocolMajor, takeDaemonLock, ThroneClient } from "../client.js";
 import { assertCorePolicy } from "../core-policy.js";
 import { servicePaths } from "../local-security.js";
 import { checkMcp } from "../mcp-check.js";
@@ -196,7 +196,7 @@ test("workspace service RPC and change events reach the host and both official l
 test("daemon locking recovers a stale lock and yields exactly one live owner", async (t) => {
   const f = await sandbox(t), paths = await servicePaths(f.home);
   await mkdir(paths.runtime, { recursive: true });
-  await writeFile(paths.lock, JSON.stringify({ pid: 99999999, token: "dead-lock", startedAt: Date.now() - 60_000 }));
+  await writeFile(paths.lock, JSON.stringify({ pid: 99999999, token: "dead-lock", startedAt: Date.now() }));
   const locks = await Promise.all(Array.from({ length: 3 }, () => takeDaemonLock(paths)));
   const owners = locks.filter(lock => lock != null);
   for (const lock of owners) t.after(() => lock.close());
@@ -204,6 +204,108 @@ test("daemon locking recovers a stale lock and yields exactly one live owner", a
   const current = JSON.parse(await readFile(paths.lock, "utf8"));
   assert.equal(current.pid, process.pid);
   assert.notEqual(current.token, "dead-lock");
+});
+
+test("daemon auto-start distinguishes early exit from a readiness timeout", async t => {
+  assert.equal(DEFAULT_CONNECT_TIMEOUT_MS, 40_000);
+  const childProcess = createRequire(import.meta.url)("node:child_process") as typeof import("node:child_process");
+  const spawn = childProcess.spawn;
+  for (const { name, program, staleDiscovery, connectTimeoutMs, details } of [
+    {
+      name: "reports a child exit on a fresh home", program: "process.exit(1)", connectTimeoutMs: 800,
+      details: { stage: "exit", exitCode: 1, sysCode: "ENOENT" },
+    },
+    {
+      name: "reports a child exit with stale discovery", program: "process.exit(1)", connectTimeoutMs: 800,
+      staleDiscovery: true, details: { stage: "exit", exitCode: 1 },
+    },
+    {
+      name: "times out while the child remains alive", program: "setInterval(() => {}, 1000)", connectTimeoutMs: 200,
+      details: { stage: "wait", sysCode: "ENOENT" },
+    },
+  ]) {
+    await t.test(name, { timeout: 2_000 }, async t => {
+      const { home } = await sandbox(t);
+      if (staleDiscovery) await writeFile((await servicePaths(home)).discovery, "{", { mode: 0o600 });
+      let child: ReturnType<typeof spawn> | undefined;
+      const spy = t.mock.method(childProcess, "spawn", (...args: Parameters<typeof spawn>) => {
+        child = spawn(args[0], ["-e", program], args[2]);
+        return child;
+      });
+      syncBuiltinESMExports();
+      try {
+        await assert.rejects(ThroneClient.connect({ home, role: "shell", autoSpawn: true, connectTimeoutMs }), {
+          code: "UNAVAILABLE", details: { code: "DAEMON_START_FAILED", ...details },
+        });
+      } finally {
+        spy.mock.restore();
+        syncBuiltinESMExports();
+        if (child?.pid && child.exitCode === null && child.signalCode === null) {
+          child.ref();
+          const exited = once(child, "exit");
+          child.kill();
+          await exited;
+        }
+      }
+    });
+  }
+});
+
+test("contending clients preserve a live startup lock and wait for its daemon", async t => {
+  const childProcess = createRequire(import.meta.url)("node:child_process") as typeof import("node:child_process");
+  const expectedVersion = "0.1.0";
+  for (const [name, version] of [
+    ["connects to the compatible daemon once it listens", expectedVersion],
+    ["preserves the error from a listening older daemon", "0.1.0-beta.1"],
+  ]) {
+    await t.test(name, { timeout: 4_000 }, async t => {
+      const { home } = await sandbox(t), paths = await servicePaths(home);
+      const oldLock = JSON.stringify({ pid: process.pid, token: "contender", startedAt: Date.now() - 20_000 });
+      const child = new childProcess.ChildProcess();
+      const yielded = once(child, "exit");
+      const spy = t.mock.method(childProcess, "spawn", () => {
+        writeFileSync(paths.lock, oldLock, { flag: "wx", mode: 0o600 });
+        setImmediate(() => {
+          child.emit("spawn");
+          child.emit("exit", 0, null);
+        });
+        return child;
+      });
+      syncBuiltinESMExports();
+      const options = { home, role: "cli", expectedVersion } as const;
+      const connecting = ThroneClient.connect({ ...options, autoSpawn: true, connectTimeoutMs: 2_000 });
+      void connecting.catch(() => {});
+      try {
+        await yielded;
+        await assert.rejects(ThroneClient.connect({ ...options, autoSpawn: false, connectTimeoutMs: 150 }), {
+          code: "UNAVAILABLE", details: { code: "DAEMON_START_FAILED", stage: "wait", sysCode: "ENOENT" },
+        });
+        assert.equal(await readFile(paths.lock, "utf8"), oldLock);
+
+        const service = createServer(socket => {
+          const peer = new JsonRpcPeer(new LineTransport({ input: socket, output: socket }));
+          peer.onRequest("auth", () => ({}));
+          peer.onRequest("daemon.status", () => ({ version }));
+        });
+        await writeFile(paths.discovery, JSON.stringify({
+          protocol: protocolMajor, version, endpoint: paths.endpoint, token: "ab".repeat(32),
+        }), { mode: 0o600 });
+        await once(service.listen(paths.endpoint), "listening");
+        t.after(() => new Promise<void>(resolve => service.close(() => resolve())));
+        if (version === expectedVersion) {
+          const client = await connecting;
+          assert.deepEqual(await client.request("daemon.status"), { version });
+        } else {
+          await assert.rejects(connecting, { code: "FAILED_PRECONDITION", details: { code: "PROTOCOL_INCOMPATIBLE" } });
+        }
+        assert.equal(await readFile(paths.lock, "utf8"), oldLock);
+      } finally {
+        spy.mock.restore();
+        syncBuiltinESMExports();
+        await connecting.then(client => client.close(), () => {});
+      }
+    });
+  }
 });
 
 test("daemon discovery preserves a listening service with an incompatible or corrupt record", async (t) => {
