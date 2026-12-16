@@ -23,6 +23,11 @@ export interface WorkspaceServicesSummary {
   externalPortCount: number;
 }
 
+export interface WorkspacePortRangeDraft {
+  readonly start: string;
+  readonly end: string;
+}
+
 export interface WorkspaceServicesPanelProps {
   /** Target workspace ID */
   workspaceId: string;
@@ -34,6 +39,16 @@ export interface WorkspaceServicesPanelProps {
   readOnly?: boolean;
   /** Active flag: false pauses active fetching/events; true loads and tracks updates (default true) */
   active?: boolean;
+  /** Controlled port-range draft merged into an enclosing page's bottom `PageSaveBar`. */
+  portRangeDraft?: WorkspacePortRangeDraft;
+  /** Controlled draft change callback paired with `portRangeDraft`. */
+  onPortRangeDraftChange?: (next: WorkspacePortRangeDraft) => void;
+  /** Hide the standalone bottom `PageSaveBar` (defaults to true when controlled via `portRangeDraft` + `onPortRangeDraftChange`). */
+  hidePortRangeSaveBar?: boolean;
+  /** Optional external validation error for controlled port-range inputs. */
+  portRangeError?: string | null;
+  /** Optional callback invoked when persisted `portRange` is loaded or refreshed. */
+  onPortRangeLoaded?: (range: WorkspacePortRange | undefined) => void;
   /** Summary count callback for top-bar green dot / tab badge */
   onSummaryChange?: (summary: WorkspaceServicesSummary) => void;
   /** Unsaved form draft dirty callback */

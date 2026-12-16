@@ -430,13 +430,18 @@
   min-width: 0;
 }
 
-.sp-ws-range-actions {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: flex-end;
-  gap: 8px;
-  min-width: 0;
+.sp-ws-root > .sp-page-save-bar {
+  padding-inline: 14px;
+  border: 1px solid var(--sp-line-strong);
+  border-radius: var(--sp-radius-l);
+}
+
+.sp-ws-root > .sp-page-save-bar[data-dirty="true"] {
+  border-color: var(--sp-tone-waiting-border);
+}
+
+.sp-ws-root > .sp-page-save-bar[data-has-error="true"] {
+  border-color: var(--sp-tone-error-border);
 }
 
 /* ---- External & Global Leases ------------------------------------------- */

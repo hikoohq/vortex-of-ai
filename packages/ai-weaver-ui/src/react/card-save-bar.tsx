@@ -4,60 +4,24 @@ import { useUiLocale, useUiPreferences } from "./bridge.js";
 import { Button } from "./controls.js";
 import { dialogStack, ESCAPE_PRIORITY_SAVE_BAR } from "./dialog-stack.js";
 import { useKeepViewAlive } from "./keep-alive.js";
+import {
+  deepEqualSlice,
+  stepTwoClickConfirm,
+  type CardSaveArmedAction,
+  type TwoClickStepResult,
+} from "./page-save-bar.js";
 
-export type CardSaveArmedAction = "save" | "reset";
+export {
+  deepEqualSlice,
+  stepTwoClickConfirm,
+  type CardSaveArmedAction,
+  type TwoClickStepResult,
+};
 
-export interface TwoClickStepResult {
-  readonly nextArmed: CardSaveArmedAction | null;
-  readonly execute: CardSaveArmedAction | null;
-}
-
-/** Pure transition for the two-click Save/Reset confirmation state machine. */
-export function stepTwoClickConfirm(
-  armed: CardSaveArmedAction | null,
-  action: CardSaveArmedAction,
-  requireConfirm: boolean,
-): TwoClickStepResult {
-  if (!requireConfirm) {
-    return { nextArmed: null, execute: action };
-  }
-  if (armed === action) {
-    return { nextArmed: null, execute: action };
-  }
-  return { nextArmed: action, execute: null };
-}
-
-/** Structural equality for section card slices (primitives, arrays, Date, Set, plain objects). */
-export function deepEqualSlice(a: unknown, b: unknown): boolean {
-  if (Object.is(a, b)) return true;
-  if (typeof a !== typeof b || a === null || b === null || typeof a !== "object") return false;
-  if (a instanceof Date || b instanceof Date) {
-    return a instanceof Date && b instanceof Date && a.getTime() === b.getTime();
-  }
-  if (a instanceof Set || b instanceof Set) {
-    if (!(a instanceof Set && b instanceof Set) || a.size !== b.size) return false;
-    for (const v of a) if (!b.has(v)) return false;
-    return true;
-  }
-  if (Array.isArray(a) || Array.isArray(b)) {
-    if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
-    for (let i = 0; i < a.length; i += 1) if (!deepEqualSlice(a[i], b[i])) return false;
-    return true;
-  }
-  const objA = a as Record<string, unknown>;
-  const objB = b as Record<string, unknown>;
-  const keysA = Object.keys(objA);
-  const keysB = Object.keys(objB);
-  if (keysA.length !== keysB.length) return false;
-  for (const key of keysA) {
-    if (!Object.prototype.hasOwnProperty.call(objB, key) || !deepEqualSlice(objA[key], objB[key])) {
-      return false;
-    }
-  }
-  return true;
-}
-
-/** Merges a single card's partial patch onto the latest server entity baseline without touching sibling card drafts. */
+/**
+ * @deprecated Scheduled for removal in Phase 3; pages now save via unified bottom `PageSaveBar`.
+ * Merges a single card's partial patch onto the latest server entity baseline without touching sibling card drafts.
+ */
 export function mergeCardPatch<TEntity extends Record<string, unknown>>(
   latestBaseline: TEntity,
   patch: Partial<TEntity>,
@@ -65,6 +29,7 @@ export function mergeCardPatch<TEntity extends Record<string, unknown>>(
   return { ...latestBaseline, ...patch };
 }
 
+/** @deprecated Scheduled for removal in Phase 3; use `PageDraftSyncInput` from `page-save-bar`. */
 export interface SectionCardSyncInput<TSlice> {
   readonly draft: TSlice;
   readonly baseline: TSlice;
@@ -73,6 +38,7 @@ export interface SectionCardSyncInput<TSlice> {
   readonly isEqual?: (a: TSlice, b: TSlice) => boolean;
 }
 
+/** @deprecated Scheduled for removal in Phase 3; use `PageDraftSyncOutput`. */
 export interface SectionCardSyncOutput<TSlice> {
   readonly draft: TSlice;
   readonly baseline: TSlice;
@@ -81,6 +47,7 @@ export interface SectionCardSyncOutput<TSlice> {
 }
 
 /**
+ * @deprecated Scheduled for removal in Phase 3; use `reconcilePageDraftSync`.
  * Reconciles a card's local draft against a refreshed server slice:
  * - On entity switch (`entityChanged`): always resets draft & baseline to `nextServer`.
  * - When clean (`draft` matches previous `baseline`): adopts `nextServer` silently.
@@ -109,6 +76,7 @@ export function reconcileSectionCardSync<TSlice>({
   };
 }
 
+/** @deprecated Scheduled for removal in Phase 3; use `PageDraftCommitState`. */
 export interface SectionCardCommitState<TSlice> {
   readonly draft: TSlice;
   readonly baseline: TSlice;
@@ -117,6 +85,7 @@ export interface SectionCardCommitState<TSlice> {
 }
 
 /**
+ * @deprecated Scheduled for removal in Phase 3; use `reconcilePageDraftCommit`.
  * Applies a save acknowledgement to card state:
  * - Ignores no-arg/undefined calls so unsent local edits are never marked clean.
  * - Ignores stale acknowledgements whose `submittedEntityKey` does not match the active entity.
@@ -136,12 +105,14 @@ export function reconcileSectionCardCommit<TSlice>(
   };
 }
 
+/** @deprecated Scheduled for removal in Phase 3; use `UsePageDraftStateOptions`. */
 export interface UseSectionCardStateOptions<TSlice> {
   isEqual?: (a: TSlice, b: TSlice) => boolean;
   /** Optional entity identity key; changing it resets the card cleanly to the new entity's server slice. */
   entityKey?: string | number | null;
 }
 
+/** @deprecated Scheduled for removal in Phase 3; use `PageDraftState`. */
 export interface SectionCardState<TSlice> {
   readonly draft: TSlice;
   readonly baseline: TSlice;
@@ -155,6 +126,7 @@ export interface SectionCardState<TSlice> {
   commit: (savedSlice: TSlice, submittedEntityKey?: string | number | null) => void;
 }
 
+/** @deprecated Scheduled for removal in Phase 3; use `usePageDraftState`. */
 export function useSectionCardState<TSlice>(
   serverSlice: TSlice,
   options: UseSectionCardStateOptions<TSlice> = {},
@@ -239,6 +211,7 @@ export function useSectionCardState<TSlice>(
   };
 }
 
+/** @deprecated Scheduled for removal in Phase 3; use `PageSaveBarProps`. */
 export interface CardSaveBarProps {
   dirty: boolean;
   saving?: boolean;
@@ -261,6 +234,7 @@ export interface CardSaveBarProps {
   className?: string;
 }
 
+/** @deprecated Scheduled for removal in Phase 3; use page-level `PageSaveBar`. */
 export function CardSaveBar({
   dirty,
   saving = false,

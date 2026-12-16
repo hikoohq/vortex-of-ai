@@ -9,10 +9,11 @@ import {
 } from "@hikoo-core/ai-law-contracts";
 import { tr } from "../../i18n.js";
 import { useUiBridge, useUiEvent, useUiLocale } from "../bridge.js";
-import { ConfigSectionCard, SaveBoundaryPill } from "../config-card.js";
+import { ConfigSectionCard } from "../config-card.js";
 import { Button, ConfirmDialog, EmptyState, Notice } from "../controls.js";
 import { Field, focusFormField } from "../inputs.js";
 import { AnimatedCollapse } from "../motion-primitives.js";
+import { PageSaveBar } from "../page-save-bar.js";
 import { usePaperToast } from "../paper-toast.js";
 import { ServiceCard, type ServiceLogsState } from "./ServiceCard.js";
 import { ServiceFormModal } from "./ServiceFormModal.js";
@@ -50,6 +51,11 @@ export function WorkspaceServicesPanel({
   showGlobalPorts = false,
   readOnly = false,
   active = true,
+  portRangeDraft,
+  onPortRangeDraftChange,
+  hidePortRangeSaveBar,
+  portRangeError,
+  onPortRangeLoaded,
   onSummaryChange,
   onDirtyChange,
   onOpenUrl,
@@ -139,16 +145,28 @@ export function WorkspaceServicesPanel({
   const onDirtyChangeRef = useRef(onDirtyChange);
   const onOpenUrlRef = useRef(onOpenUrl);
   const onStatusRef = useRef(onStatus);
+  const onPortRangeLoadedRef = useRef(onPortRangeLoaded);
   onSummaryChangeRef.current = onSummaryChange;
   onDirtyChangeRef.current = onDirtyChange;
   onOpenUrlRef.current = onOpenUrl;
   onStatusRef.current = onStatus;
+  onPortRangeLoadedRef.current = onPortRangeLoaded;
+
+  const isPortRangeControlled = portRangeDraft !== undefined && onPortRangeDraftChange !== undefined;
+  const isPortRangeControlledRef = useRef(isPortRangeControlled);
+  isPortRangeControlledRef.current = isPortRangeControlled;
+  const showStandaloneSaveBar = !readOnly && !hidePortRangeSaveBar && !isPortRangeControlled;
+
+  const effectiveStartText = isPortRangeControlled ? portRangeDraft.start : rangeStartText;
+  const effectiveEndText = isPortRangeControlled ? portRangeDraft.end : rangeEndText;
+  const effectiveRangeError = isPortRangeControlled ? (portRangeError ?? null) : rangeError;
+  const effectiveRangeErrorField = isPortRangeControlled ? (portRangeError ? "both" : null) : rangeErrorField;
 
   const portRangeDirty = useMemo(() => {
     const savedStart = savedPortRange ? String(savedPortRange.start) : "";
     const savedEnd = savedPortRange ? String(savedPortRange.end) : "";
-    return rangeStartText.trim() !== savedStart || rangeEndText.trim() !== savedEnd;
-  }, [savedPortRange, rangeStartText, rangeEndText]);
+    return effectiveStartText.trim() !== savedStart || effectiveEndText.trim() !== savedEnd;
+  }, [savedPortRange, effectiveStartText, effectiveEndText]);
 
   const portRangeDirtyRef = useRef(portRangeDirty);
   portRangeDirtyRef.current = portRangeDirty;
@@ -156,7 +174,7 @@ export function WorkspaceServicesPanel({
   const expandedLogsRef = useRef(expandedLogs);
   expandedLogsRef.current = expandedLogs;
 
-  const anyDirty = !readOnly && (portRangeDirty || modalDirty);
+  const anyDirty = !readOnly && (isPortRangeControlled ? modalDirty : portRangeDirty || modalDirty);
   useEffect(() => {
     onDirtyChangeRef.current?.(anyDirty);
   }, [anyDirty]);
@@ -249,8 +267,9 @@ export function WorkspaceServicesPanel({
         setServices(nextServices);
         setPorts(nextPorts);
         setSavedPortRange(res?.portRange);
+        onPortRangeLoadedRef.current?.(res?.portRange);
         // Never clobber unsaved port-range edits on live refresh events.
-        if (options.forceSyncRange || !portRangeDirtyRef.current) {
+        if (!isPortRangeControlledRef.current && (options.forceSyncRange || !portRangeDirtyRef.current)) {
           setRangeStartText(res?.portRange ? String(res.portRange.start) : "");
           setRangeEndText(res?.portRange ? String(res.portRange.end) : "");
           setRangeError(null);
@@ -686,22 +705,19 @@ export function WorkspaceServicesPanel({
     }
   };
 
-  const handleSavePortRange = async (clearToDefault = false) => {
+  const handleSavePortRange = async () => {
     if (!bridge || readOnly || !hasValidSnapshotRef.current) return;
     const gen = generationRef.current;
     const wsId = workspaceId;
-    let nextRange: WorkspacePortRange | null = null;
-    if (!clearToDefault) {
-      const validated = validatePortRangeInputs(rangeStartText, rangeEndText);
-      if (!validated.ok) {
-        setRangeError(validated.error);
-        setRangeErrorField(validated.field);
-        toast.push({ tone: "error", text: validated.error });
-        focusFormField(validated.field === "end" ? `${idPrefix}-range-end` : `${idPrefix}-range-start`);
-        return;
-      }
-      nextRange = validated.value;
+    const validated = validatePortRangeInputs(rangeStartText, rangeEndText);
+    if (!validated.ok) {
+      setRangeError(validated.error);
+      setRangeErrorField(validated.field);
+      toast.push({ tone: "error", text: validated.error });
+      focusFormField(validated.field === "end" ? `${idPrefix}-range-end` : `${idPrefix}-range-start`);
+      return;
     }
+    const nextRange = validated.value;
     setRangeError(null);
     setRangeErrorField(null);
     if (samePortRange(savedPortRange ?? null, nextRange)) {
@@ -736,6 +752,13 @@ export function WorkspaceServicesPanel({
     } finally {
       if (isCurrentContext(gen, wsId)) setSavingRange(false);
     }
+  };
+
+  const handleResetPortRange = () => {
+    setRangeStartText(savedPortRange ? String(savedPortRange.start) : "");
+    setRangeEndText(savedPortRange ? String(savedPortRange.end) : "");
+    setRangeError(null);
+    setRangeErrorField(null);
   };
 
   const handleToggleLogs = (serviceId: string) => {
@@ -1103,13 +1126,6 @@ export function WorkspaceServicesPanel({
       <ConfigSectionCard
         title={tr("shared.services.section.portRange", "工作区端口段")}
         dirty={!readOnly && portRangeDirty}
-        badge={
-          readOnly ? (
-            <SaveBoundaryPill state="locked" />
-          ) : (
-            <SaveBoundaryPill state={portRangeDirty ? "dirty" : "active"} />
-          )
-        }
         subtitle={
           savedPortRange
             ? tr("shared.services.meta.portRangeValue", "端口段 {start}–{end}", {
@@ -1163,14 +1179,19 @@ export function WorkspaceServicesPanel({
                   inputMode="numeric"
                   className="sp-input sp-input--mono"
                   maxLength={5}
-                  value={rangeStartText}
+                  value={effectiveStartText}
                   placeholder={tr("shared.services.range.startPlaceholder", "例如 4100")}
-                  disabled={readOnly || savingRange || !hasValidSnapshot}
-                  aria-invalid={(rangeErrorField === "start" || rangeErrorField === "both") || undefined}
-                  aria-describedby={rangeError ? `${idPrefix}-range-err` : undefined}
+                  disabled={readOnly || savingRange || (!isPortRangeControlled && !hasValidSnapshot)}
+                  aria-invalid={(effectiveRangeErrorField === "start" || effectiveRangeErrorField === "both") || undefined}
+                  aria-describedby={effectiveRangeError ? `${idPrefix}-range-err` : undefined}
                   onChange={(e) => {
-                    setRangeStartText(e.target.value.replace(/[^\d]/g, ""));
-                    if (rangeError) { setRangeError(null); setRangeErrorField(null); }
+                    const nextStart = e.target.value.replace(/[^\d]/g, "");
+                    if (isPortRangeControlled) {
+                      onPortRangeDraftChange({ start: nextStart, end: effectiveEndText });
+                    } else {
+                      setRangeStartText(nextStart);
+                      if (rangeError) { setRangeError(null); setRangeErrorField(null); }
+                    }
                   }}
                 />
               </Field>
@@ -1185,67 +1206,33 @@ export function WorkspaceServicesPanel({
                   inputMode="numeric"
                   className="sp-input sp-input--mono"
                   maxLength={5}
-                  value={rangeEndText}
+                  value={effectiveEndText}
                   placeholder={tr("shared.services.range.endPlaceholder", "例如 4999")}
-                  disabled={readOnly || savingRange || !hasValidSnapshot}
-                  aria-invalid={(rangeErrorField === "end" || rangeErrorField === "both") || undefined}
-                  aria-describedby={rangeError ? `${idPrefix}-range-err` : undefined}
+                  disabled={readOnly || savingRange || (!isPortRangeControlled && !hasValidSnapshot)}
+                  aria-invalid={(effectiveRangeErrorField === "end" || effectiveRangeErrorField === "both") || undefined}
+                  aria-describedby={effectiveRangeError ? `${idPrefix}-range-err` : undefined}
                   onChange={(e) => {
-                    setRangeEndText(e.target.value.replace(/[^\d]/g, ""));
-                    if (rangeError) { setRangeError(null); setRangeErrorField(null); }
+                    const nextEnd = e.target.value.replace(/[^\d]/g, "");
+                    if (isPortRangeControlled) {
+                      onPortRangeDraftChange({ start: effectiveStartText, end: nextEnd });
+                    } else {
+                      setRangeEndText(nextEnd);
+                      if (rangeError) { setRangeError(null); setRangeErrorField(null); }
+                    }
                   }}
                 />
               </Field>
             </div>
             <p
               id={`${idPrefix}-range-err`}
-              className={`sp-field-slot sp-field-slot--1${rangeError ? " sp-field-error" : " sp-field-slot--empty"}`}
-              data-state={rangeError ? "error" : "empty"}
+              className={`sp-field-slot sp-field-slot--1${effectiveRangeError ? " sp-field-error" : " sp-field-slot--empty"}`}
+              data-state={effectiveRangeError ? "error" : "empty"}
               aria-live="polite"
               aria-atomic="true"
-              title={rangeError ?? undefined}
+              title={effectiveRangeError ?? undefined}
             >
-              {rangeError ?? null}
+              {effectiveRangeError ?? null}
             </p>
-            {!readOnly && (
-              <div className="sp-ws-range-actions">
-                {savedPortRange && (
-                  <Button
-                    size="small"
-                    variant="quiet"
-                    disabled={savingRange}
-                    data-action="port-range-clear"
-                    onClick={() => void handleSavePortRange(true)}
-                  >
-                    {tr("shared.services.action.clearRange", "恢复默认")}
-                  </Button>
-                )}
-                {portRangeDirty && (
-                  <Button
-                    size="small"
-                    disabled={savingRange}
-                    data-action="port-range-reset"
-                    onClick={() => {
-                      setRangeStartText(savedPortRange ? String(savedPortRange.start) : "");
-                      setRangeEndText(savedPortRange ? String(savedPortRange.end) : "");
-                      setRangeError(null);
-                    }}
-                  >
-                    {tr("shared.services.action.reset", "还原")}
-                  </Button>
-                )}
-                <Button
-                  size="small"
-                  variant="primary"
-                  busy={savingRange}
-                  disabled={!portRangeDirty || !hasValidSnapshot}
-                  data-action="port-range-save"
-                  onClick={() => void handleSavePortRange(false)}
-                >
-                  {tr("shared.services.action.saveRange", "保存端口段")}
-                </Button>
-              </div>
-            )}
           </div>
         </AnimatedCollapse>
       </ConfigSectionCard>
@@ -1391,6 +1378,34 @@ export function WorkspaceServicesPanel({
             </div>
           </AnimatedCollapse>
         </ConfigSectionCard>
+      )}
+
+      {/* Standalone bottom PageSaveBar (omitted when port range is controlled by an enclosing page) */}
+      {showStandaloneSaveBar && (
+        <PageSaveBar
+          mode="edit"
+          dirty={portRangeDirty}
+          saving={savingRange}
+          canSave={hasValidSnapshot}
+          dirtySections={
+            portRangeDirty
+              ? [
+                  {
+                    id: "port-range",
+                    label: tr("shared.services.section.portRange", "工作区端口段"),
+                    onJump: () => {
+                      if (mode === "drawer") setRangeOpen(true);
+                      focusFormField(`${idPrefix}-range-start`);
+                    },
+                  },
+                ]
+              : undefined
+          }
+          errorText={rangeError}
+          changeToken={`${rangeStartText}:${rangeEndText}`}
+          onSave={() => void handleSavePortRange()}
+          onReset={handleResetPortRange}
+        />
       )}
 
       {/* Create / Edit Service Modal */}

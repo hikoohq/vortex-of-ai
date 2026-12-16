@@ -1131,7 +1131,24 @@ describe("WorkspaceServicesPanel React behavior", () => {
           assert.deepEqual(savedList[0]?.env, { MODE: "dev\nEXTRA=value" });
           assert.equal(savedList[0]?.["x-keep"], "preserved");
 
-          // Save custom portRange and then clear back to default
+          // Verify zero SaveBoundaryPill and zero inline port-range save buttons
+          assert.equal(
+            container.findAll((el) => el.className.includes("spc-pill")).length,
+            0,
+            "WorkspaceServicesPanel must not render SaveBoundaryPill",
+          );
+          assert.equal(
+            container.findAll((el) => el.getAttribute("data-action") === "port-range-save").length,
+            0,
+            "WorkspaceServicesPanel must not render card-inline port-range save button",
+          );
+          assert.equal(
+            container.findAll((el) => el.getAttribute("data-page-save-bar") === "true").length,
+            1,
+            "Standalone WorkspaceServicesPanel must render exactly one bottom PageSaveBar",
+          );
+
+          // Save custom portRange via bottom PageSaveBar (two-click confirm default) and then clear back to default
           const startInput = container.findAll((el) => el.getAttribute("name") === "portRangeStart")[0];
           const endInput = container.findAll((el) => el.getAttribute("name") === "portRangeEnd")[0];
           assert.ok(startInput && endInput);
@@ -1139,10 +1156,14 @@ describe("WorkspaceServicesPanel React behavior", () => {
             setReactInputValue(startInput, "4300");
             setReactInputValue(endInput, "4399");
           });
-          const saveRangeBtn = container.findAll((el) => el.getAttribute("data-action") === "port-range-save")[0];
-          assert.ok(saveRangeBtn);
+          const saveBarBtn = container.findAll((el) => el.getAttribute("data-action") === "page-save")[0];
+          assert.ok(saveBarBtn);
           await act(async () => {
-            clickElement(saveRangeBtn);
+            clickElement(saveBarBtn);
+          });
+          assert.equal(saveBarBtn.getAttribute("data-confirm-armed"), "true");
+          await act(async () => {
+            clickElement(saveBarBtn);
             await flushMicrotasks();
           });
           assert.deepEqual(savedPayloads.at(-1), {
@@ -1150,16 +1171,96 @@ describe("WorkspaceServicesPanel React behavior", () => {
             portRange: { start: 4300, end: 4399 },
           });
 
-          const clearRangeBtn = container.findAll((el) => el.getAttribute("data-action") === "port-range-clear")[0];
-          assert.ok(clearRangeBtn);
+          // Clear both inputs back to empty -> bottom PageSaveBar submits portRange: null
           await act(async () => {
-            clickElement(clearRangeBtn);
+            setReactInputValue(startInput, "");
+            setReactInputValue(endInput, "");
+          });
+          await act(async () => {
+            clickElement(saveBarBtn);
+          });
+          await act(async () => {
+            clickElement(saveBarBtn);
             await flushMicrotasks();
           });
           assert.deepEqual(savedPayloads.at(-1), {
             workspaceId: "ws-edit",
             portRange: null,
           });
+        } finally {
+          await act(async () => {
+            root.unmount();
+          });
+        }
+      });
+    } finally {
+      i18n.set(prevLocale);
+    }
+  });
+
+  it("supports controlled portRangeDraft + onPortRangeDraftChange without rendering standalone PageSaveBar", async () => {
+    const prevLocale = i18n.get();
+    i18n.set("zh-CN");
+    try {
+      await withFakeDom(async ({ container }) => {
+        const draftHistory: Array<{ start: string; end: string }> = [];
+        const loadedRanges: Array<{ start: number; end: number } | undefined> = [];
+        const dirtyHistory: boolean[] = [];
+        let saveCalls = 0;
+
+        const { bridge } = createTestBridge(async (method) => {
+          if (method === "workspace.services.list") {
+            return {
+              workspaceId: "ws-ctrl",
+              portRange: { start: 4400, end: 4499 },
+              services: [],
+              ports: [],
+            };
+          }
+          if (method === "workspace.services.save") {
+            saveCalls += 1;
+            return { workspaceId: "ws-ctrl", services: [], stoppedServiceIds: [] };
+          }
+          return {};
+        });
+
+        const root = createRoot(container as unknown as Element);
+        try {
+          await act(async () => {
+            root.render(
+              <UiBridgeProvider bridge={bridge} scrollbars="native">
+                <WorkspaceServicesPanel
+                  workspaceId="ws-ctrl"
+                  mode="detail"
+                  portRangeDraft={{ start: "4400", end: "4499" }}
+                  onPortRangeDraftChange={(next) => draftHistory.push(next)}
+                  portRangeError="起始端口不得大于结束端口"
+                  onPortRangeLoaded={(range) => loadedRanges.push(range)}
+                  onDirtyChange={(dirty) => dirtyHistory.push(dirty)}
+                />
+              </UiBridgeProvider>,
+            );
+            await flushMicrotasks();
+          });
+
+          assert.equal(
+            container.findAll((el) => el.getAttribute("data-page-save-bar") === "true").length,
+            0,
+            "Controlled mode must hide standalone PageSaveBar so enclosing page owns the single bottom save bar",
+          );
+          assert.deepEqual(loadedRanges, [{ start: 4400, end: 4499 }]);
+          assert.match(container.textContent, /起始端口不得大于结束端口/);
+
+          const startInput = container.findAll((el) => el.getAttribute("name") === "portRangeStart")[0];
+          assert.ok(startInput);
+          assert.equal(startInput.value, "4400");
+          await act(async () => {
+            setReactInputValue(startInput, "4500");
+            await flushMicrotasks();
+          });
+          assert.deepEqual(draftHistory, [{ start: "4500", end: "4499" }]);
+          assert.equal(saveCalls, 0);
+          assert.equal(dirtyHistory.at(-1), false, "Controlled port-range draft dirty is owned by parent");
         } finally {
           await act(async () => {
             root.unmount();

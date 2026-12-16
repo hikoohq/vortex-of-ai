@@ -5,27 +5,47 @@ import { useSlidingIndicator } from "./sliding-indicator.js";
 import { SurfaceScopeProvider } from "./surface-scope.js";
 
 export {
-  CardSaveBar,
   deepEqualSlice,
+  PageSaveBar,
+  reconcilePageDraftCommit,
+  reconcilePageDraftSync,
+  shouldHandleSaveBarShortcut,
+  stepTwoClickConfirm,
+  usePageDraftState,
+  type CardSaveArmedAction,
+  type PageDraftCommitState,
+  type PageDraftState,
+  type PageDraftSyncInput,
+  type PageDraftSyncOutput,
+  type PageSaveArmedAction,
+  type PageSaveBarDirtySection,
+  type PageSaveBarProps,
+  type SaveBarShortcutCheckInput,
+  type TwoClickStepResult,
+  type UsePageDraftStateOptions,
+} from "./page-save-bar.js";
+
+export {
+  CardSaveBar,
   mergeCardPatch,
   reconcileSectionCardCommit,
   reconcileSectionCardSync,
-  stepTwoClickConfirm,
   useSectionCardState,
-  type CardSaveArmedAction,
   type CardSaveBarProps,
   type SectionCardCommitState,
   type SectionCardState,
   type SectionCardSyncInput,
   type SectionCardSyncOutput,
-  type TwoClickStepResult,
   type UseSectionCardStateOptions,
 } from "./card-save-bar.js";
 
+/** @deprecated Scheduled for removal in Phase 3; cards no longer render save boundary pills. */
 export type SaveBoundaryVariant = "dirty" | "instant" | "effect" | "locked";
+/** @deprecated Scheduled for removal in Phase 3; cards no longer render save boundary pills. */
 export type SaveBoundaryState = "active" | "dirty" | "pending" | "instant" | "locked";
 export type ConfigSectionTone = "default" | "highlight" | "danger";
 
+/** @deprecated Scheduled for removal in Phase 3; cards no longer render save boundary pills. */
 export interface SaveBoundaryPillProps {
   /** Unified #26 four+one state: active (saved), dirty (save to apply), pending (new draft), instant, locked. */
   state?: SaveBoundaryState;
@@ -54,6 +74,7 @@ function defaultPillLabel(kind: SaveBoundaryState | SaveBoundaryVariant): string
   }
 }
 
+/** @deprecated Scheduled for removal in Phase 3; cards no longer render save boundary pills. */
 export function SaveBoundaryPill({ state, variant, label, dot, className = "" }: SaveBoundaryPillProps) {
   useUiLocale();
   const kind: SaveBoundaryState | SaveBoundaryVariant = state ?? variant ?? "active";
@@ -277,7 +298,7 @@ export function LockedPreviewGrid({ items, lockedLabel, ariaLabel, className = "
           <div key={item.id} className="spc-locked-card">
             <div className="spc-locked-card-head">
               <span className="spc-locked-card-title">{item.title}</span>
-              {item.badge != null ? <span inert>{item.badge}</span> : lockedLabel !== undefined && <SaveBoundaryPill variant="locked" label={lockedLabel} />}
+              {item.badge != null ? <span inert>{item.badge}</span> : lockedLabel !== undefined && <span className="spc-locked-label">{lockedLabel}</span>}
             </div>
             {item.description !== undefined && <p className="spc-locked-card-desc">{item.description}</p>}
           </div>

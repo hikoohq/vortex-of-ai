@@ -1,0 +1,751 @@
+import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
+import { tr } from "../i18n.js";
+import { useUiBridge, useUiLocale, useUiPreferences } from "./bridge.js";
+import { Button } from "./controls.js";
+import { dialogStack, ESCAPE_PRIORITY_SAVE_BAR } from "./dialog-stack.js";
+import { useKeepViewAlive } from "./keep-alive.js";
+import { useSurfaceScopeActive } from "./surface-scope.js";
+
+export type PageSaveArmedAction = "save" | "reset";
+/** @deprecated Alias preserved for Phase 1–2 compatibility; prefer `PageSaveArmedAction`. */
+export type CardSaveArmedAction = PageSaveArmedAction;
+
+export interface TwoClickStepResult {
+  readonly nextArmed: PageSaveArmedAction | null;
+  readonly execute: PageSaveArmedAction | null;
+}
+
+/** Pure transition for the two-click Save/Reset confirmation state machine. */
+export function stepTwoClickConfirm(
+  armed: PageSaveArmedAction | null,
+  action: PageSaveArmedAction,
+  requireConfirm: boolean,
+): TwoClickStepResult {
+  if (!requireConfirm) {
+    return { nextArmed: null, execute: action };
+  }
+  if (armed === action) {
+    return { nextArmed: null, execute: action };
+  }
+  return { nextArmed: action, execute: null };
+}
+
+/** Structural equality for page draft slices (primitives, arrays, Date, Set, Map, plain objects). */
+export function deepEqualSlice(a: unknown, b: unknown): boolean {
+  if (Object.is(a, b)) return true;
+  if (typeof a !== typeof b || a === null || b === null || typeof a !== "object") return false;
+  if (a instanceof Date || b instanceof Date) {
+    return a instanceof Date && b instanceof Date && a.getTime() === b.getTime();
+  }
+  if (a instanceof Set || b instanceof Set) {
+    if (!(a instanceof Set && b instanceof Set) || a.size !== b.size) return false;
+    for (const v of a) if (!b.has(v)) return false;
+    return true;
+  }
+  if (a instanceof Map || b instanceof Map) {
+    if (!(a instanceof Map && b instanceof Map) || a.size !== b.size) return false;
+    for (const [k, v] of a.entries()) {
+      if (!b.has(k) || !deepEqualSlice(v, b.get(k))) return false;
+    }
+    return true;
+  }
+  if (Array.isArray(a) || Array.isArray(b)) {
+    if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i += 1) if (!deepEqualSlice(a[i], b[i])) return false;
+    return true;
+  }
+  const objA = a as Record<string, unknown>;
+  const objB = b as Record<string, unknown>;
+  const keysA = Object.keys(objA);
+  const keysB = Object.keys(objB);
+  if (keysA.length !== keysB.length) return false;
+  for (const key of keysA) {
+    if (!Object.prototype.hasOwnProperty.call(objB, key) || !deepEqualSlice(objA[key], objB[key])) {
+      return false;
+    }
+  }
+  return true;
+}
+
+export interface PageDraftSyncInput<TDraft> {
+  readonly draft: TDraft;
+  readonly baseline: TDraft;
+  readonly nextServer: TDraft;
+  readonly entityChanged: boolean;
+  readonly isEqual?: (a: TDraft, b: TDraft) => boolean;
+}
+
+export interface PageDraftSyncOutput<TDraft> {
+  readonly draft: TDraft;
+  readonly baseline: TDraft;
+  readonly dirty: boolean;
+  readonly synced: boolean;
+}
+
+/**
+ * Reconciles a page's aggregated local draft against a refreshed server snapshot:
+ * - On entity switch (`entityChanged`): always resets `draft` and `baseline` to `nextServer`.
+ * - When clean (`draft` equals previous `baseline`): adopts `nextServer` silently.
+ * - When dirty: preserves user `draft` while advancing `baseline` to `nextServer`.
+ */
+export function reconcilePageDraftSync<TDraft>({
+  draft,
+  baseline,
+  nextServer,
+  entityChanged,
+  isEqual = deepEqualSlice,
+}: PageDraftSyncInput<TDraft>): PageDraftSyncOutput<TDraft> {
+  if (entityChanged) {
+    return { draft: nextServer, baseline: nextServer, dirty: false, synced: true };
+  }
+  const wasClean = isEqual(draft, baseline);
+  if (wasClean) {
+    const changed = !isEqual(baseline, nextServer);
+    return { draft: nextServer, baseline: nextServer, dirty: false, synced: changed };
+  }
+  return {
+    draft,
+    baseline: nextServer,
+    dirty: !isEqual(draft, nextServer),
+    synced: false,
+  };
+}
+
+export interface PageDraftCommitState<TDraft> {
+  readonly draft: TDraft;
+  readonly baseline: TDraft;
+  readonly entityKey: string | number | null | undefined;
+  readonly changeToken: number;
+}
+
+/**
+ * Applies a save acknowledgement to page draft state:
+ * - Ignores `undefined` calls so unsent local edits are never marked clean.
+ * - Ignores stale acknowledgements whose `submittedEntityKey` does not match the active entity.
+ * - Advances `baseline` to the saved snapshot while preserving any post-submit local edits.
+ */
+export function reconcilePageDraftCommit<TDraft>(
+  prev: PageDraftCommitState<TDraft>,
+  savedDraft: TDraft,
+  submittedEntityKey?: string | number | null,
+): PageDraftCommitState<TDraft> {
+  if (savedDraft === undefined) return prev;
+  if (submittedEntityKey !== undefined && !Object.is(submittedEntityKey, prev.entityKey)) return prev;
+  return {
+    ...prev,
+    baseline: savedDraft,
+    changeToken: prev.changeToken + 1,
+  };
+}
+
+export interface UsePageDraftStateOptions<TDraft> {
+  isEqual?: (a: TDraft, b: TDraft) => boolean;
+  /** Entity identity key; changing it resets the draft cleanly to the new entity's server snapshot. */
+  entityKey?: string | number | null;
+  /** Automatically keep the enclosing embedded view alive while dirty (default true). */
+  keepAlive?: boolean;
+}
+
+export interface PageDraftState<TDraft> {
+  readonly draft: TDraft;
+  readonly baseline: TDraft;
+  readonly dirty: boolean;
+  /** Monotonic sequence counter; pass to `<PageSaveBar changeToken={pageDraft.changeToken} />`. */
+  readonly changeToken: number;
+  setDraft: (next: TDraft | ((prev: TDraft) => TDraft)) => void;
+  patchDraft: (patch: Partial<TDraft>) => void;
+  /** Reverts `draft` back to `baseline`. */
+  reset: () => void;
+  /** Advances saved `baseline` to the committed snapshot; ignores stale entity keys and keeps post-submit edits. */
+  commit: (savedDraft: TDraft, submittedEntityKey?: string | number | null) => void;
+  /** Replaces both `draft` and `baseline` immediately. */
+  replace: (nextSnapshot: TDraft) => void;
+}
+
+/**
+ * Page-level aggregated draft state hook replacing per-card `useSectionCardState`:
+ * - Entity switches reset cleanly with zero stale-entity frame flash.
+ * - Clean state silently absorbs server refreshes; dirty state preserves user edits and advances baseline.
+ * - Automatically registers `useKeepViewAlive(dirty, "dirty")` so unsaved views are never reclaimed.
+ */
+export function usePageDraftState<TDraft>(
+  serverSnapshot: TDraft,
+  options: UsePageDraftStateOptions<TDraft> = {},
+): PageDraftState<TDraft> {
+  const { isEqual = deepEqualSlice, entityKey, keepAlive = true } = options;
+  const isEqualRef = useRef(isEqual);
+  isEqualRef.current = isEqual;
+
+  const [state, setState] = useState<PageDraftCommitState<TDraft>>(() => ({
+    draft: serverSnapshot,
+    baseline: serverSnapshot,
+    entityKey,
+    changeToken: 0,
+  }));
+
+  // Synchronous reset when entityKey changes so switching items never flashes the previous entity's draft.
+  if (!Object.is(state.entityKey, entityKey)) {
+    setState((prev) => ({
+      draft: serverSnapshot,
+      baseline: serverSnapshot,
+      entityKey,
+      changeToken: prev.changeToken + 1,
+    }));
+  }
+
+  useEffect(() => {
+    setState((prev) => {
+      const entityChanged = !Object.is(prev.entityKey, entityKey);
+      const eq = isEqualRef.current;
+      if (!entityChanged && eq(prev.baseline, serverSnapshot)) return prev;
+      const next = reconcilePageDraftSync({
+        draft: prev.draft,
+        baseline: prev.baseline,
+        nextServer: serverSnapshot,
+        entityChanged,
+        isEqual: eq,
+      });
+      return {
+        draft: next.draft,
+        baseline: next.baseline,
+        entityKey,
+        changeToken: entityChanged || next.synced ? prev.changeToken + 1 : prev.changeToken,
+      };
+    });
+  }, [serverSnapshot, entityKey]);
+
+  const setDraft = useCallback((next: TDraft | ((prev: TDraft) => TDraft)) => {
+    setState((prev) => {
+      const resolved = typeof next === "function" ? (next as (p: TDraft) => TDraft)(prev.draft) : next;
+      if (Object.is(resolved, prev.draft)) return prev;
+      return { ...prev, draft: resolved, changeToken: prev.changeToken + 1 };
+    });
+  }, []);
+
+  const patchDraft = useCallback((patch: Partial<TDraft>) => {
+    setState((prev) => {
+      const current = prev.draft as Record<string, unknown>;
+      const entries = Object.entries(patch as Record<string, unknown>);
+      if (entries.length === 0 || entries.every(([k, v]) => Object.is(current[k], v))) {
+        return prev;
+      }
+      return {
+        ...prev,
+        draft: { ...current, ...(patch as Record<string, unknown>) } as TDraft,
+        changeToken: prev.changeToken + 1,
+      };
+    });
+  }, []);
+
+  const reset = useCallback(() => {
+    setState((prev) => ({
+      ...prev,
+      draft: prev.baseline,
+      changeToken: prev.changeToken + 1,
+    }));
+  }, []);
+
+  const commit = useCallback((savedDraft: TDraft, submittedEntityKey?: string | number | null) => {
+    setState((prev) => reconcilePageDraftCommit(prev, savedDraft, submittedEntityKey));
+  }, []);
+
+  const replace = useCallback((nextSnapshot: TDraft) => {
+    setState((prev) => ({
+      ...prev,
+      draft: nextSnapshot,
+      baseline: nextSnapshot,
+      changeToken: prev.changeToken + 1,
+    }));
+  }, []);
+
+  const dirty = Object.is(state.entityKey, entityKey) ? !isEqual(state.draft, state.baseline) : false;
+  useKeepViewAlive(keepAlive && dirty, "dirty");
+
+  return {
+    draft: Object.is(state.entityKey, entityKey) ? state.draft : serverSnapshot,
+    baseline: Object.is(state.entityKey, entityKey) ? state.baseline : serverSnapshot,
+    dirty,
+    changeToken: state.changeToken,
+    setDraft,
+    patchDraft,
+    reset,
+    commit,
+    replace,
+  };
+}
+
+export interface SaveBarShortcutCheckInput {
+  readonly enableShortcut: boolean;
+  readonly surfaceActive: boolean;
+  readonly barElement: HTMLElement | null;
+  readonly dialogStackSize: number;
+  readonly topDialogLayer: HTMLElement | null;
+  readonly key: string;
+  readonly metaKey: boolean;
+  readonly ctrlKey: boolean;
+  readonly altKey: boolean;
+  readonly shiftKey: boolean;
+  readonly isComposing?: boolean;
+  readonly keyCode?: number;
+}
+
+/**
+ * Pure predicate deciding whether a `Cmd/Ctrl+S` keydown event targets this `PageSaveBar`:
+ * - Requires `enableShortcut` and an active `SurfaceScope`.
+ * - Ignores IME composition and modified combos (Alt/Shift).
+ * - Blocks when a modal/dialog sits above this save bar (`dialogStackSize > 0` and bar is not inside `topDialogLayer`).
+ * - Ignores detached, `[hidden]`, or `[inert]` save bars.
+ */
+export function shouldHandleSaveBarShortcut({
+  enableShortcut,
+  surfaceActive,
+  barElement,
+  dialogStackSize,
+  topDialogLayer,
+  key,
+  metaKey,
+  ctrlKey,
+  altKey,
+  shiftKey,
+  isComposing,
+  keyCode,
+}: SaveBarShortcutCheckInput): boolean {
+  if (!enableShortcut || !surfaceActive) return false;
+  if (isComposing || keyCode === 229) return false;
+  if (!(metaKey || ctrlKey) || altKey || shiftKey) return false;
+  if (key.toLowerCase() !== "s") return false;
+  if (!barElement || !barElement.isConnected) return false;
+  if (typeof barElement.closest === "function" && barElement.closest("[hidden], [inert]")) return false;
+  if (dialogStackSize > 0) {
+    if (!topDialogLayer || !topDialogLayer.contains(barElement)) return false;
+  }
+  return true;
+}
+
+export interface PageSaveBarDirtySection {
+  readonly id: string;
+  readonly label: string;
+  /** Optional: clicking switches directly to that sub-tab or scrolls to that card. */
+  readonly onJump?: () => void;
+}
+
+export interface PageSaveBarProps {
+  mode?: "edit" | "create";
+  dirty: boolean;
+  saving?: boolean;
+  canSave?: boolean;
+  /** Cross-card / cross-sub-tab dirty summary (e.g. ["基础信息", "成员", "组织架构"]). */
+  dirtySections?: readonly PageSaveBarDirtySection[];
+  /** Clean-state or custom status copy. */
+  statusText?: ReactNode;
+  /** Inline validation error message when save/validation fails. */
+  errorText?: ReactNode;
+  saveLabel?: string;
+  saveConfirmLabel?: string;
+  resetLabel?: string;
+  resetConfirmLabel?: string;
+  cancelLabel?: string;
+  onSave: () => void | Promise<void>;
+  onReset?: () => void;
+  onCancel?: () => void;
+  /** Any change sequence token; changing it auto-disarms two-click confirmation. */
+  changeToken?: unknown;
+  /** Defaults to global `UiPreferences.confirmBeforeSave !== false` (`create` mode never requires two-click confirm). */
+  confirmBeforeSave?: boolean;
+  /** Auto-disarm timeout in milliseconds (default 4000). */
+  confirmTimeoutMs?: number;
+  /** Enable `Cmd/Ctrl+S` shortcut (default true; gated by `SurfaceScopeActive` and `dialogStack`). */
+  enableShortcut?: boolean;
+  /** Default `"always"` (persistent at bottom in edit mode to avoid layout jumps; clean state disables buttons and shows saved copy). */
+  visibility?: "always" | "dirty-only";
+  className?: string;
+}
+
+function isMacPlatform(bridgePlatform?: string): boolean {
+  if (bridgePlatform) return bridgePlatform === "darwin";
+  if (typeof navigator !== "undefined") {
+    return /mac/i.test(navigator.platform || navigator.userAgent || "");
+  }
+  return false;
+}
+
+function hasRenderableContent(value: ReactNode): boolean {
+  return value !== null && value !== undefined && value !== false && value !== "";
+}
+
+export function PageSaveBar({
+  mode = "edit",
+  dirty,
+  saving = false,
+  canSave = true,
+  dirtySections,
+  statusText,
+  errorText,
+  saveLabel,
+  saveConfirmLabel,
+  resetLabel,
+  resetConfirmLabel,
+  cancelLabel,
+  onSave,
+  onReset,
+  onCancel,
+  changeToken,
+  confirmBeforeSave,
+  confirmTimeoutMs = 4000,
+  enableShortcut = true,
+  visibility = "always",
+  className = "",
+}: PageSaveBarProps) {
+  useUiLocale();
+  useKeepViewAlive(dirty, "dirty");
+  const bridge = useUiBridge();
+  const surfaceActive = useSurfaceScopeActive();
+  const { preferences } = useUiPreferences();
+  const barRef = useRef<HTMLDivElement | null>(null);
+  const [armed, setArmed] = useState<PageSaveArmedAction | null>(null);
+  const prevTokenRef = useRef(changeToken);
+
+  const hasError = hasRenderableContent(errorText);
+  const visible = mode === "create" || visibility === "always" || dirty || saving || hasError;
+  const requireConfirm =
+    mode !== "create" &&
+    (confirmBeforeSave !== undefined ? confirmBeforeSave : preferences.confirmBeforeSave !== false);
+
+  // Auto-disarm when edits continue, dirty clears, saving starts, surface becomes inactive, or confirm disables.
+  useEffect(() => {
+    const tokenChanged = !Object.is(prevTokenRef.current, changeToken);
+    prevTokenRef.current = changeToken;
+    if (
+      armed !== null &&
+      (tokenChanged ||
+        !dirty ||
+        saving ||
+        !requireConfirm ||
+        !surfaceActive ||
+        !visible ||
+        (armed === "save" && !canSave))
+    ) {
+      setArmed(null);
+    }
+  }, [armed, changeToken, dirty, saving, canSave, requireConfirm, surfaceActive, visible]);
+
+  // Auto-disarm after timeout, on Escape (prioritized before closing enclosing dialogs), or outside pointerdown.
+  useEffect(() => {
+    if (armed === null) return;
+    const timer = setTimeout(() => setArmed(null), confirmTimeoutMs);
+    const unregEsc = dialogStack.registerEscapeInterceptor(
+      () => barRef.current,
+      () => {
+        setArmed(null);
+        return true;
+      },
+      ESCAPE_PRIORITY_SAVE_BAR,
+    );
+    const onPointerDown = (event: PointerEvent) => {
+      const target = event.target as Node | null;
+      if (barRef.current && target && !barRef.current.contains(target)) {
+        setArmed(null);
+      }
+    };
+    document.addEventListener("pointerdown", onPointerDown, true);
+    return () => {
+      clearTimeout(timer);
+      unregEsc();
+      document.removeEventListener("pointerdown", onPointerDown, true);
+    };
+  }, [armed, confirmTimeoutMs]);
+
+  const handleAction = useCallback(
+    (action: PageSaveArmedAction) => {
+      if (saving) return;
+      if (action === "save" && (!canSave || (mode === "edit" && !dirty))) return;
+      if (action === "reset" && (!dirty || !onReset)) return;
+      const step = stepTwoClickConfirm(armed, action, requireConfirm);
+      setArmed(step.nextArmed);
+      if (step.execute === "save") {
+        void onSave();
+      } else if (step.execute === "reset") {
+        onReset?.();
+      }
+    },
+    [armed, canSave, dirty, mode, onReset, onSave, requireConfirm, saving],
+  );
+
+  const handleActionRef = useRef(handleAction);
+  handleActionRef.current = handleAction;
+
+  // Global Cmd/Ctrl+S shortcut, strictly scoped to active SurfaceScope and top dialog layer.
+  useEffect(() => {
+    if (!enableShortcut || !surfaceActive || !visible || typeof document === "undefined") return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      const matched = shouldHandleSaveBarShortcut({
+        enableShortcut,
+        surfaceActive,
+        barElement: barRef.current,
+        dialogStackSize: dialogStack.size(),
+        topDialogLayer: dialogStack.topLayer(),
+        key: event.key,
+        metaKey: event.metaKey,
+        ctrlKey: event.ctrlKey,
+        altKey: event.altKey,
+        shiftKey: event.shiftKey,
+        isComposing: event.isComposing,
+        keyCode: event.keyCode,
+      });
+      if (!matched) return;
+      event.preventDefault();
+      if (event.repeat) return;
+      handleActionRef.current("save");
+    };
+    document.addEventListener("keydown", onKeyDown);
+    return () => {
+      document.removeEventListener("keydown", onKeyDown);
+    };
+  }, [enableShortcut, surfaceActive, visible]);
+
+  if (!visible) return null;
+
+  const activeSections = dirty && dirtySections && dirtySections.length > 0 ? dirtySections : [];
+  const shortcutAttr = enableShortcut ? "Meta+S Control+S" : undefined;
+  const shortcutHint = isMacPlatform(bridge?.platform) ? "⌘S" : "Ctrl+S";
+  const showShortcutHint = enableShortcut && !saving && canSave && (mode === "create" || dirty);
+
+  const renderSections = () => {
+    if (activeSections.length === 0) return null;
+    return (
+      <div className="sp-page-save-bar-sections">
+        {activeSections.map((section) =>
+          section.onJump ? (
+            <button
+              key={section.id}
+              type="button"
+              className="sp-page-save-bar-chip is-jumpable"
+              title={tr("shared.pageSaveBar.jumpSection", "前往「{label}」", { label: section.label })}
+              onClick={section.onJump}
+            >
+              {section.label}
+            </button>
+          ) : (
+            <span key={section.id} className="sp-page-save-bar-chip" title={section.label}>
+              {section.label}
+            </span>
+          ),
+        )}
+      </div>
+    );
+  };
+
+  const renderStatus = () => {
+    const summaryRow = (() => {
+      if (mode === "create") {
+        if (hasRenderableContent(statusText)) {
+          return <span className="sp-page-save-bar-copy">{statusText}</span>;
+        }
+        return (
+          <span className="sp-page-save-bar-copy is-muted">
+            {saving
+              ? tr("shared.pageSaveBar.saving", "正在保存…")
+              : tr("shared.pageSaveBar.creating", "草稿尚未创建")}
+          </span>
+        );
+      }
+
+      if (saving) {
+        return (
+          <span className="sp-page-save-bar-copy">
+            {tr("shared.pageSaveBar.saving", "正在保存…")}
+          </span>
+        );
+      }
+
+      if (dirty) {
+        return (
+          <span className="sp-page-save-bar-copy is-dirty">
+            <span className="spc-dirty-dot" aria-hidden="true" />
+            <span>
+              {hasRenderableContent(statusText)
+                ? statusText
+                : activeSections.length > 0
+                  ? tr("shared.pageSaveBar.dirtyCount", "有 {count} 处未保存改动", {
+                      count: activeSections.length,
+                    })
+                  : tr("shared.config.unsaved", "有未保存改动")}
+            </span>
+          </span>
+        );
+      }
+
+      return (
+        <span className="sp-page-save-bar-copy is-saved">
+          <svg className="sp-page-save-bar-check" viewBox="0 0 16 16" aria-hidden="true">
+            <path d="M3.5 8.5 6.5 11.5 12.5 5" />
+          </svg>
+          <span>
+            {hasRenderableContent(statusText)
+              ? statusText
+              : tr("shared.pageSaveBar.saved", "所有更改已保存")}
+          </span>
+        </span>
+      );
+    })();
+
+    return (
+      <div className="sp-page-save-bar-status">
+        {hasError ? (
+          <div className="sp-page-save-bar-error" role="alert">
+            <span className="sp-page-save-bar-error-dot" aria-hidden="true" />
+            <span className="sp-page-save-bar-error-text">{errorText}</span>
+          </div>
+        ) : (
+          <div className="sp-page-save-bar-summary">{summaryRow}</div>
+        )}
+        {renderSections()}
+      </div>
+    );
+  };
+
+  if (mode === "create") {
+    const createText = saveLabel ?? tr("shared.config.create", "创建");
+    return (
+      <div
+        ref={barRef}
+        role="region"
+        aria-label={tr("shared.pageSaveBar.region", "页面保存栏")}
+        className={`sp-page-save-bar${className ? ` ${className}` : ""}`}
+        data-page-save-bar="true"
+        data-mode="create"
+        data-dirty={dirty ? "true" : "false"}
+        data-saving={saving ? "true" : "false"}
+        data-armed="none"
+        data-has-error={hasError ? "true" : "false"}
+      >
+        {renderStatus()}
+        <div className="sp-page-save-bar-actions">
+          {showShortcutHint && (
+            <kbd className="sp-page-save-bar-kbd" aria-hidden="true">
+              {shortcutHint}
+            </kbd>
+          )}
+          {onCancel && (
+            <Button size="small" disabled={saving} data-action="page-cancel" onClick={onCancel}>
+              {cancelLabel ?? tr("shared.action.cancel", "取消")}
+            </Button>
+          )}
+          <Button
+            size="small"
+            variant="primary"
+            busy={saving}
+            disabled={!canSave}
+            data-action="page-save"
+            aria-keyshortcuts={shortcutAttr}
+            onClick={() => handleAction("save")}
+          >
+            {createText}
+          </Button>
+        </div>
+      </div>
+    );
+  }
+
+  const idleSave = saveLabel ?? tr("shared.config.save", "保存");
+  const confirmSave = saveConfirmLabel ?? tr("shared.config.saveConfirm", "再点一次保存");
+  const idleReset = resetLabel ?? tr("shared.config.reset", "恢复已保存");
+  const confirmReset = resetConfirmLabel ?? tr("shared.config.resetConfirm", "再点一次恢复");
+  const saveArmed = armed === "save";
+  const resetArmed = armed === "reset";
+
+  return (
+    <div
+      ref={barRef}
+      role="region"
+      aria-label={tr("shared.pageSaveBar.region", "页面保存栏")}
+      className={`sp-page-save-bar${className ? ` ${className}` : ""}`}
+      data-page-save-bar="true"
+      data-mode="edit"
+      data-dirty={dirty ? "true" : "false"}
+      data-saving={saving ? "true" : "false"}
+      data-armed={armed ?? "none"}
+      data-has-error={hasError ? "true" : "false"}
+    >
+      {renderStatus()}
+      <div className="sp-page-save-bar-actions">
+        {showShortcutHint && (
+          <kbd className="sp-page-save-bar-kbd" aria-hidden="true">
+            {shortcutHint}
+          </kbd>
+        )}
+        {onCancel && (
+          <Button size="small" disabled={saving} data-action="page-cancel" onClick={onCancel}>
+            {cancelLabel ?? tr("shared.action.cancel", "取消")}
+          </Button>
+        )}
+        {onReset && (
+          <Button
+            size="small"
+            className={`sp-page-save-bar-reset-btn${resetArmed ? " is-armed" : ""}`}
+            disabled={!dirty || saving}
+            data-action="page-reset"
+            data-confirm-armed={resetArmed ? "true" : "false"}
+            onClick={() => handleAction("reset")}
+          >
+            {requireConfirm ? (
+              <span className="sp-page-save-bar-label-stack">
+                <span
+                  className="sp-page-save-bar-label"
+                  data-active={resetArmed ? "false" : "true"}
+                  aria-hidden={resetArmed || undefined}
+                >
+                  {idleReset}
+                </span>
+                <span
+                  className="sp-page-save-bar-label"
+                  data-active={resetArmed ? "true" : "false"}
+                  aria-hidden={!resetArmed || undefined}
+                >
+                  {confirmReset}
+                </span>
+              </span>
+            ) : (
+              idleReset
+            )}
+          </Button>
+        )}
+        <Button
+          size="small"
+          variant="primary"
+          className={`sp-page-save-bar-save-btn${saveArmed ? " is-armed" : ""}`}
+          busy={saving}
+          disabled={!dirty || !canSave}
+          data-action="page-save"
+          data-confirm-armed={saveArmed ? "true" : "false"}
+          aria-keyshortcuts={shortcutAttr}
+          onClick={() => handleAction("save")}
+        >
+          {requireConfirm ? (
+            <span className="sp-page-save-bar-label-stack">
+              <span
+                className="sp-page-save-bar-label"
+                data-active={saveArmed ? "false" : "true"}
+                aria-hidden={saveArmed || undefined}
+              >
+                {idleSave}
+              </span>
+              <span
+                className="sp-page-save-bar-label"
+                data-active={saveArmed ? "true" : "false"}
+                aria-hidden={!saveArmed || undefined}
+              >
+                {confirmSave}
+              </span>
+            </span>
+          ) : (
+            idleSave
+          )}
+        </Button>
+      </div>
+      <span className="sr-only" role="status" aria-live="polite">
+        {saveArmed ? confirmSave : resetArmed ? confirmReset : ""}
+      </span>
+    </div>
+  );
+}

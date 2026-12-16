@@ -373,11 +373,10 @@ export interface UserTagEditorProps {
   /** Optional quick presets shown beneath the combobox; defaults to first 6 suggestions. */
   presets?: readonly string[];
   /**
-   * Immediate standalone save callback (recommended for all saved resources — including
-   * read-only/official/market items — so adding/removing a tag persists instantly without a form Save button).
+   * Immediate standalone save callback (for non-form contexts without a page-level `PageSaveBar`).
    */
   onSave?: (next: string[]) => Promise<void> | void;
-  /** Draft-mode change callback (used when creating an unsaved resource without an ID yet). */
+  /** Draft-mode change callback (recommended for detail/create pages saved via the bottom `PageSaveBar`). */
   onChange?: (next: string[]) => void;
   label?: string;
   hint?: string;
@@ -420,7 +419,12 @@ function UserTagEditorInner({
   const hasTooLong = displayed.some((item) => item.length > 40);
   const title = label ?? tr("shared.tags.userTags", "我的标签");
   const toast = usePaperToast();
-  const resolvedHint = hint ?? tr("shared.tags.userTagsHint", "仅本机生效，升级不覆盖、导出不外泄。");
+  const isDraftMode = Boolean(onChange && !onSave);
+  const resolvedHint =
+    hint ??
+    (isDraftMode
+      ? tr("shared.tags.userTagsDraftHint", "随底部「保存」一并落盘本机；升级不覆盖、导出不外泄。")
+      : tr("shared.tags.userTagsHint", "仅本机生效，升级不覆盖、导出不外泄。"));
   const resolvedPlaceholder = placeholder ?? tr("shared.tags.userTagsPlaceholder", "添加本机标签（如 主力、前端常用）…");
   const savedText = tr("shared.tags.savedInstant", "已即时保存到本机");
   const failedText = tr("shared.tag.failed", "标签没有保存，请重试。");
@@ -489,7 +493,8 @@ function UserTagEditorInner({
 
 /**
  * 「我的标签」: user's private local tags (warm paper/vermilion style).
- * Always interactive even on read-only/official/market resources; persists independently via `onSave`.
+ * Always interactive even on read-only/official/market resources; pass `onChange` to join page-level `PageSaveBar` draft state,
+ * or `onSave` for standalone immediate persistence.
  */
 export function UserTagEditor(props: UserTagEditorProps) {
   return <UserTagEditorInner key={props.itemKey} {...props} />;
