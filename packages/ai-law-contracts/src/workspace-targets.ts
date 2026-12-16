@@ -7,6 +7,28 @@ export interface WorkspaceCreateTargetInput {
   targetName?: string;
 }
 
+export interface WorkspaceInspectTargetsInput {
+  paths: string[];
+  mode?: WorkspaceTargetMode;
+  storageParentDir?: string;
+}
+
+export interface WorkspaceVolumeSuggestion {
+  volumeRoot: string;
+  suggestedStorageParentDir?: string;
+  sourcePaths: string[];
+  matchesStorage: boolean;
+}
+
+export interface WorkspaceCrossVolumeInfo {
+  storageParentDir: string;
+  crossVolumeSourcePaths: string[];
+  multipleSourceVolumes: boolean;
+  suggestedStorageParentDir?: string;
+  /** Larger source groups come first, with ties ordered by volume root. */
+  volumes: WorkspaceVolumeSuggestion[];
+}
+
 export interface WorkspaceInspectTargetsResult {
   normalizedTargets: Array<{
     sourcePath: string;
@@ -16,9 +38,12 @@ export interface WorkspaceInspectTargetsResult {
     parentSourcePath?: string;
     childRepos?: Array<{ sourcePath: string; name: string }>;
     conflictNote?: string;
+    crossVolume?: boolean;
   }>;
   warnings: string[];
   errors: Array<{ sourcePath: string; code: string; message: string }>;
+  /** Present when an isolated copy has at least one source on a different volume. */
+  crossVolume?: WorkspaceCrossVolumeInfo;
 }
 
 export interface WorkspaceCleanupSummary {
