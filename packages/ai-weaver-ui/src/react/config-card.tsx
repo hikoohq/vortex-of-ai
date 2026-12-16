@@ -12,7 +12,6 @@ export {
   shouldHandleSaveBarShortcut,
   stepTwoClickConfirm,
   usePageDraftState,
-  type CardSaveArmedAction,
   type PageDraftCommitState,
   type PageDraftState,
   type PageDraftSyncInput,
@@ -25,68 +24,7 @@ export {
   type UsePageDraftStateOptions,
 } from "./page-save-bar.js";
 
-export {
-  CardSaveBar,
-  mergeCardPatch,
-  reconcileSectionCardCommit,
-  reconcileSectionCardSync,
-  useSectionCardState,
-  type CardSaveBarProps,
-  type SectionCardCommitState,
-  type SectionCardState,
-  type SectionCardSyncInput,
-  type SectionCardSyncOutput,
-  type UseSectionCardStateOptions,
-} from "./card-save-bar.js";
-
-/** @deprecated Scheduled for removal in Phase 3; cards no longer render save boundary pills. */
-export type SaveBoundaryVariant = "dirty" | "instant" | "effect" | "locked";
-/** @deprecated Scheduled for removal in Phase 3; cards no longer render save boundary pills. */
-export type SaveBoundaryState = "active" | "dirty" | "pending" | "instant" | "locked";
 export type ConfigSectionTone = "default" | "highlight" | "danger";
-
-/** @deprecated Scheduled for removal in Phase 3; cards no longer render save boundary pills. */
-export interface SaveBoundaryPillProps {
-  /** Unified #26 four+one state: active (saved), dirty (save to apply), pending (new draft), instant, locked. */
-  state?: SaveBoundaryState;
-  /** Legacy prop preserved for backward compatibility when `state` is omitted. */
-  variant?: SaveBoundaryVariant;
-  /** Optional text override; defaults to C5 bilingual label for `state`. */
-  label?: ReactNode;
-  /** Shows warm-amber dirty dot; defaults to `true` when `state === "dirty"`. */
-  dot?: boolean;
-  className?: string;
-}
-
-function defaultPillLabel(kind: SaveBoundaryState | SaveBoundaryVariant): string {
-  switch (kind) {
-    case "active":
-      return tr("shared.config.state.active", "生效中");
-    case "dirty":
-    case "effect":
-      return tr("shared.config.state.dirty", "保存后生效");
-    case "pending":
-      return tr("shared.config.state.pending", "待保存");
-    case "instant":
-      return tr("shared.config.state.instant", "即时生效");
-    case "locked":
-      return tr("shared.config.state.locked", "只读");
-  }
-}
-
-/** @deprecated Scheduled for removal in Phase 3; cards no longer render save boundary pills. */
-export function SaveBoundaryPill({ state, variant, label, dot, className = "" }: SaveBoundaryPillProps) {
-  useUiLocale();
-  const kind: SaveBoundaryState | SaveBoundaryVariant = state ?? variant ?? "active";
-  const showDot = dot ?? (state === "dirty");
-  const resolvedLabel = label !== undefined ? label : defaultPillLabel(kind);
-  return (
-    <span className={`spc-pill is-${kind}${className ? ` ${className}` : ""}`} data-boundary-state={kind}>
-      {showDot && <span className="spc-dirty-dot" aria-hidden="true" />}
-      {resolvedLabel}
-    </span>
-  );
-}
 
 export interface ConfigSectionCardProps {
   title: ReactNode;

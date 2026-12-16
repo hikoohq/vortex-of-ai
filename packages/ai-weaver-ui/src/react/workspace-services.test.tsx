@@ -1131,11 +1131,11 @@ describe("WorkspaceServicesPanel React behavior", () => {
           assert.deepEqual(savedList[0]?.env, { MODE: "dev\nEXTRA=value" });
           assert.equal(savedList[0]?.["x-keep"], "preserved");
 
-          // Verify zero SaveBoundaryPill and zero inline port-range save buttons
+          // Verify zero legacy boundary pills and zero inline port-range save buttons
           assert.equal(
             container.findAll((el) => el.className.includes("spc-pill")).length,
             0,
-            "WorkspaceServicesPanel must not render SaveBoundaryPill",
+            "WorkspaceServicesPanel must not render legacy boundary pills",
           );
           assert.equal(
             container.findAll((el) => el.getAttribute("data-action") === "port-range-save").length,

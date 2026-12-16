@@ -7,8 +7,6 @@ import { useKeepViewAlive } from "./keep-alive.js";
 import { useSurfaceScopeActive } from "./surface-scope.js";
 
 export type PageSaveArmedAction = "save" | "reset";
-/** @deprecated Alias preserved for Phase 1–2 compatibility; prefer `PageSaveArmedAction`. */
-export type CardSaveArmedAction = PageSaveArmedAction;
 
 export interface TwoClickStepResult {
   readonly nextArmed: PageSaveArmedAction | null;
@@ -163,7 +161,7 @@ export interface PageDraftState<TDraft> {
 }
 
 /**
- * Page-level aggregated draft state hook replacing per-card `useSectionCardState`:
+ * Page-level aggregated draft state hook:
  * - Entity switches reset cleanly with zero stale-entity frame flash.
  * - Clean state silently absorbs server refreshes; dirty state preserves user edits and advances baseline.
  * - Automatically registers `useKeepViewAlive(dirty, "dirty")` so unsaved views are never reclaimed.

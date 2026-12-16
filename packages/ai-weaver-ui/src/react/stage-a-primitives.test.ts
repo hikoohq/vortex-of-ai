@@ -2,11 +2,10 @@ import * as assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import {
   deepEqualSlice,
-  mergeCardPatch,
-  reconcileSectionCardCommit,
-  reconcileSectionCardSync,
+  reconcilePageDraftCommit,
+  reconcilePageDraftSync,
   stepTwoClickConfirm,
-} from "./card-save-bar.js";
+} from "./page-save-bar.js";
 import { resolveVisibleSubTabValue } from "./config-card.js";
 import {
   createDialogStack,
@@ -121,8 +120,8 @@ describe("#26 Stage A foundation primitives", () => {
     assert.deepEqual(stepTwoClickConfirm(null, "reset", false), { nextArmed: null, execute: "reset" });
   });
 
-  it("reconciles per-card drafts cleanly without clobbering dirty siblings and merges partial patches", () => {
-    const cleanSync = reconcileSectionCardSync({
+  it("reconciles page drafts cleanly without clobbering dirty edits", () => {
+    const cleanSync = reconcilePageDraftSync({
       draft: { name: "A", tags: ["x"] },
       baseline: { name: "A", tags: ["x"] },
       nextServer: { name: "A2", tags: ["x"] },
@@ -130,7 +129,7 @@ describe("#26 Stage A foundation primitives", () => {
     });
     assert.deepEqual(cleanSync, { draft: { name: "A2", tags: ["x"] }, baseline: { name: "A2", tags: ["x"] }, dirty: false, synced: true });
 
-    const dirtyPreserved = reconcileSectionCardSync({
+    const dirtyPreserved = reconcilePageDraftSync({
       draft: { name: "Local" },
       baseline: { name: "A" },
       nextServer: { name: "Remote" },
@@ -140,28 +139,27 @@ describe("#26 Stage A foundation primitives", () => {
     assert.equal(dirtyPreserved.baseline.name, "Remote");
     assert.equal(dirtyPreserved.dirty, true);
 
-    const entitySwitch = reconcileSectionCardSync({
+    const entitySwitch = reconcilePageDraftSync({
       draft: { name: "Local" },
       baseline: { name: "A" },
       nextServer: { name: "EntityB" },
       entityChanged: true,
     });
     assert.deepEqual(entitySwitch, { draft: { name: "EntityB" }, baseline: { name: "EntityB" }, dirty: false, synced: true });
-    assert.deepEqual(mergeCardPatch({ id: "g1", name: "Old", rules: "R1" }, { rules: "R2" }), { id: "g1", name: "Old", rules: "R2" });
   });
 
   it("commits only submitted snapshots for the active entity while preserving post-submit edits", () => {
     const edited = { draft: { name: "a2" }, baseline: { name: "a0" }, entityKey: "A", changeToken: 2 };
-    const afterCommit = reconcileSectionCardCommit(edited, { name: "a1" }, "A");
+    const afterCommit = reconcilePageDraftCommit(edited, { name: "a1" }, "A");
     assert.deepEqual(afterCommit.draft, { name: "a2" });
     assert.deepEqual(afterCommit.baseline, { name: "a1" });
     assert.equal(deepEqualSlice(afterCommit.draft, afterCommit.baseline), false);
 
-    assert.equal(reconcileSectionCardCommit(edited, undefined as never, "A"), edited);
+    assert.equal(reconcilePageDraftCommit(edited, undefined as never, "A"), edited);
     const entityB = { draft: { name: "b1" }, baseline: { name: "b0" }, entityKey: "B", changeToken: 4 };
-    assert.equal(reconcileSectionCardCommit(entityB, { name: "a1" }, "A"), entityB);
+    assert.equal(reconcilePageDraftCommit(entityB, { name: "a1" }, "A"), entityB);
 
-    const cleanAck = reconcileSectionCardCommit(
+    const cleanAck = reconcilePageDraftCommit(
       { draft: { name: "a1" }, baseline: { name: "a0" }, entityKey: "A", changeToken: 1 },
       { name: "a1" },
       "A",

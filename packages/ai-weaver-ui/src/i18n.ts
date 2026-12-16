@@ -45,7 +45,6 @@ export const DEFAULT_MESSAGES: MessageBundle = {
   "shared.dialog.close": { "zh-CN": "关闭弹窗", en: "Close dialog" },
   "shared.dialog.title": { "zh-CN": "弹窗", en: "Dialog" },
   "shared.config.unsaved": { "zh-CN": "有未保存改动", en: "Unsaved changes" },
-  "shared.config.state.active": { "zh-CN": "生效中", en: "Active" },
   "shared.tagBookmark.aria": { "zh-CN": "我的收藏标签栏", en: "My tag bookmarks bar" },
   "shared.tagBookmark.groupAria": { "zh-CN": "按我的标签切换", en: "Switch by my tags" },
   "shared.tagBookmark.emptyHint": {
@@ -76,10 +75,6 @@ export const DEFAULT_MESSAGES: MessageBundle = {
   "shared.tagBookmark.moreAria": { "zh-CN": "更多收藏标签", en: "More bookmark tags" },
   "shared.tagBookmark.moreSearch": { "zh-CN": "筛选标签…", en: "Filter tags…" },
   "shared.tagBookmark.moreEmpty": { "zh-CN": "没有匹配的标签", en: "No matching tags" },
-  "shared.config.state.dirty": { "zh-CN": "保存后生效", en: "Save to apply" },
-  "shared.config.state.pending": { "zh-CN": "待保存", en: "Unsaved draft" },
-  "shared.config.state.instant": { "zh-CN": "即时生效", en: "Instant" },
-  "shared.config.state.locked": { "zh-CN": "只读", en: "Read-only" },
   "shared.config.save": { "zh-CN": "保存", en: "Save" },
   "shared.config.saveConfirm": { "zh-CN": "再点一次保存", en: "Click again to save" },
   "shared.config.create": { "zh-CN": "创建", en: "Create" },
