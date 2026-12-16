@@ -17,6 +17,7 @@ import {
   Field,
   HarnessManagerPanel,
   Notice,
+  PageSaveBar,
   PaperTabs,
   QuotaAutoRefreshSettingRow,
   StandaloneSettingsPanel,
@@ -481,6 +482,7 @@ function NetworkMarketSettingsTab() {
   const [routingDoc, setRoutingDoc] = useState<NetworkRoutingDoc | null>(null);
   const [mirrorInput, setMirrorInput] = useState("");
   const [mirrorSaving, setMirrorSaving] = useState(false);
+  const [mirrorError, setMirrorError] = useState<string | null>(null);
   const setMirrorFeedback = (next: { tone: "ok" | "error"; text: string } | null) => {
     if (next) toast.push({ tone: next.tone, text: next.text });
   };
@@ -494,6 +496,7 @@ function NetworkMarketSettingsTab() {
         if (!alive || !res) return;
         setRoutingDoc(res);
         setMirrorInput(typeof res.marketMirrorUrl === "string" ? res.marketMirrorUrl : "");
+        setMirrorError(null);
       })
       .catch(() => undefined);
     return () => {
@@ -501,11 +504,14 @@ function NetworkMarketSettingsTab() {
     };
   }, [bridge]);
 
+  const savedMirror = typeof routingDoc?.marketMirrorUrl === "string" ? routingDoc.marketMirrorUrl.trim() : "";
+  const mirrorDirty = mirrorInput.trim() !== savedMirror;
+
   const handleSaveMirror = async (rawValue: string) => {
     if (!bridge || mirrorSaving) return;
     const trimmed = rawValue.trim();
     setMirrorSaving(true);
-    setMirrorFeedback(null);
+    setMirrorError(null);
     try {
       const latest = await bridge.invoke<NetworkRoutingDoc>("network.routing.get", {});
       const next: NetworkRoutingDoc = { ...latest };
@@ -522,14 +528,16 @@ function NetworkMarketSettingsTab() {
           : tr("sky.settings.mirrorRestored", "已恢复默认官方市场源。"),
       });
     } catch (err) {
-      setMirrorFeedback({ tone: "error", text: formatVortexError(err) });
+      const msg = formatVortexError(err);
+      setMirrorError(msg);
+      setMirrorFeedback({ tone: "error", text: msg });
     } finally {
       setMirrorSaving(false);
     }
   };
 
   return (
-    <div className="paper-scroll-body">
+    <div className="paper-scroll-body sky-settings-scroll-savebar">
       <div className="paper-settings sp-standalone-settings">
         <div className="paper-settings-row" data-setting-row="marketCommunity">
           <h2>{tr("sky.settings.marketTitle", "市场")}</h2>
@@ -584,30 +592,30 @@ function NetworkMarketSettingsTab() {
                 disabled={mirrorSaving}
                 onChange={(e) => {
                   setMirrorInput(e.target.value);
+                  if (mirrorError) setMirrorError(null);
                 }}
               />
             </Field>
-            <div className="sky-settings-actions">
-              <Button
-                size="small"
-                variant="primary"
-                busy={mirrorSaving}
-                disabled={mirrorSaving}
-                onClick={() => void handleSaveMirror(mirrorInput)}
-              >
-                {tr("sky.settings.mirrorSave", "保存镜像地址")}
-              </Button>
-              <Button
-                size="small"
-                disabled={mirrorSaving || (!mirrorInput.trim() && !routingDoc?.marketMirrorUrl)}
-                onClick={() => void handleSaveMirror("")}
-              >
-                {tr("sky.settings.mirrorReset", "恢复官方默认")}
-              </Button>
-            </div>
           </fieldset>
         </div>
       </div>
+      <PageSaveBar
+        mode="edit"
+        dirty={mirrorDirty}
+        saving={mirrorSaving}
+        dirtySections={
+          mirrorDirty
+            ? [{ id: "market-mirror", label: tr("sky.settings.mirrorTitle", "市场镜像源（可选）") }]
+            : undefined
+        }
+        errorText={mirrorError}
+        changeToken={mirrorInput}
+        onSave={() => void handleSaveMirror(mirrorInput)}
+        onReset={() => {
+          setMirrorInput(savedMirror);
+          setMirrorError(null);
+        }}
+      />
     </div>
   );
 }

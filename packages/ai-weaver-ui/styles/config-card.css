@@ -290,6 +290,9 @@
 
 /* Unified Page-Level Sticky Bottom Save Bar (.sp-page-save-bar*) — token-pure (HEX_COUNT = 0),
    Day/Night WCAG AA >= 4.5:1, sticky in-flow non-occluding, 390px safe, dual reduced-motion. */
+.sp-inspector:has(> .sp-page-save-bar) {
+  flex: 1 0 auto;
+}
 .sp-page-save-bar {
   container-type: inline-size;
   container-name: sp-page-save-bar;
@@ -297,6 +300,7 @@
   bottom: 0;
   z-index: 6;
   margin-top: auto;
+  box-sizing: border-box;
   display: flex;
   flex-wrap: wrap;
   align-items: center;

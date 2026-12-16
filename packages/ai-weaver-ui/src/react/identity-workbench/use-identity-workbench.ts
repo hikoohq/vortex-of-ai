@@ -50,6 +50,7 @@ import {
 } from "./account-pool-view.js";
 import {
   buildIdentityCreateDocument,
+  buildIdentityFullDocument,
   buildIdentitySectionDocument,
   createDraftFromIdentity,
   formatDesktopLaunchNotice,
@@ -59,6 +60,7 @@ import {
   isIdentityBasicDirty,
   isIdentityEntranceDirty,
   isIdentityToolsPromptDirty,
+  isIdentityUserTagsDirty,
   mergeSavedSectionDraft,
   normalizeWorkbenchItem,
   readIdentityUserTags,
@@ -267,10 +269,11 @@ export function useIdentityWorkbenchController(options: {
   const basicDirty = !creatingDerived && selectedIdentity ? isIdentityBasicDirty(draft, selectedIdentity) : false;
   const entranceDirty = !creatingDerived && selectedIdentity ? isIdentityEntranceDirty(draft, selectedIdentity) : false;
   const toolsPromptDirty = !creatingDerived && selectedIdentity ? isIdentityToolsPromptDirty(draft, selectedIdentity) : false;
+  const userTagsDirty = !creatingDerived && selectedIdentity ? isIdentityUserTagsDirty(draft, selectedIdentity) : false;
   const anyDirty = creatingDerived
     ? createDirty
     : selection?.kind === "derived"
-      ? basicDirty || toolsPromptDirty
+      ? basicDirty || toolsPromptDirty || userTagsDirty
       : harnessPaneDirty;
 
   const anyDirtyRef = useRef(anyDirty);
@@ -402,12 +405,17 @@ export function useIdentityWorkbenchController(options: {
           const prevSelected = identitiesRef.current.find(
             (item) => !item.default && item.ref.identity === currentSel.identityId,
           );
-          if (!prevSelected || JSON.stringify(latest.document) !== JSON.stringify(prevSelected.document)) {
+          if (
+            !prevSelected ||
+            JSON.stringify(latest.document) !== JSON.stringify(prevSelected.document) ||
+            JSON.stringify(readIdentityUserTags(latest)) !== JSON.stringify(readIdentityUserTags(prevSelected))
+          ) {
             const fresh = createDraftFromIdentity(nextHarnesses[0]?.id ?? "", latest);
             setDraft((prev) => {
               const keepBasic = prevSelected ? isIdentityBasicDirty(prev, prevSelected) : false;
               const keepTools = prevSelected ? isIdentityToolsPromptDirty(prev, prevSelected) : false;
-              if (!keepBasic && !keepTools) return fresh;
+              const keepTags = prevSelected ? isIdentityUserTagsDirty(prev, prevSelected) : false;
+              if (!keepBasic && !keepTools && !keepTags) return fresh;
               return {
                 ...fresh,
                 ...(keepBasic
@@ -426,6 +434,7 @@ export function useIdentityWorkbenchController(options: {
                     }
                   : {}),
                 ...(keepTools ? { tools: prev.tools, systemPrompt: prev.systemPrompt } : {}),
+                ...(keepTags ? { draftUserTags: prev.draftUserTags } : {}),
               };
             });
           }
@@ -746,6 +755,50 @@ export function useIdentityWorkbenchController(options: {
     [adapterCapabilities, adaptersByTarget, harnessCapabilities],
   );
 
+  const resetDerivedIdentity = useCallback(() => {
+    const sel = selectionRef.current;
+    if (sel?.kind !== "derived") return;
+    const current = identitiesRef.current.find(
+      (item) => !item.default && item.ref.identity === sel.identityId,
+    );
+    if (!current) return;
+    setDraft(createDraftFromIdentity(harnessesRef.current[0]?.id ?? "", current));
+    setDraftChangeToken((n) => n + 1);
+    setNotice(null);
+  }, []);
+
+  const saveDerivedIdentity = useCallback(async () => {
+    if (!bridge || !selectedIdentity || selectedIdentity.default || savingSection !== null) return;
+    const identityId = selectedIdentity.ref.identity;
+    if (!identityId) return;
+    setSavingSection("basic");
+    setNotice(null);
+    try {
+      const supportsContextWindowOverride = supportsContextWindowOverrideForHarness(draftRef.current.harness);
+      const savedRaw = await bridge.invoke<CoreIdentityItem>("core.identities.save", {
+        id: identityId,
+        document: buildIdentityFullDocument(draftRef.current, selectedIdentity, {
+          supportsContextWindowOverride,
+        }),
+        create: false,
+        userTags: draftRef.current.draftUserTags,
+      });
+      const saved = normalizeWorkbenchItem(savedRaw);
+      setIdentities((prev) =>
+        prev.map((item) => (identityRefKey(item.ref) === identityRefKey(saved.ref) ? saved : item)),
+      );
+      setDraft(createDraftFromIdentity(harnessesRef.current[0]?.id ?? "", saved));
+      setDraftChangeToken((n) => n + 1);
+      setNotice({ tone: "ok", text: tr("shared.identity.saved", "身份配置已保存。") });
+      onChanged?.();
+      void loadAll();
+    } catch (error) {
+      setNotice({ tone: "error", text: formatIdentityError(error) });
+    } finally {
+      setSavingSection(null);
+    }
+  }, [bridge, loadAll, onChanged, savingSection, selectedIdentity, supportsContextWindowOverrideForHarness]);
+
   const saveDerivedSection = useCallback(
     async (section: IdentityEditSection) => {
       if (!bridge || !selectedIdentity || selectedIdentity.default || savingSection !== null) return;
@@ -968,13 +1021,14 @@ export function useIdentityWorkbenchController(options: {
       setHarnessPaneDirty(false);
       await loadAll();
       setSelection({ kind: "base", harnessId: entry.id });
+      void loadNativeAssets(entry.id);
       onChanged?.();
       setNotice({
         tone: "ok",
         text: formatHarnessSavedNotice(entry, isEdit),
       });
     },
-    [loadAll, onChanged],
+    [loadAll, loadNativeAssets, onChanged],
   );
 
   const toggleHarnessNativeOptions = useCallback(
@@ -1453,6 +1507,7 @@ export function useIdentityWorkbenchController(options: {
     basicDirty,
     entranceDirty,
     toolsPromptDirty,
+    userTagsDirty,
     anyDirty,
     draftChangeToken,
     createHarnessLabelDraft,
@@ -1490,6 +1545,8 @@ export function useIdentityWorkbenchController(options: {
     startRegisterHarness,
     updateDraft,
     resetSection,
+    resetDerivedIdentity,
+    saveDerivedIdentity,
     saveDerivedSection,
     createDerivedIdentity,
     saveUserTags,

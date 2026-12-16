@@ -660,6 +660,10 @@ body {
 #window-page-label.is-service-offline { color: var(--sp-tone-waiting, #b7791f); }
 
 /* Settings shared action row & chat image attachment limit stepper (Settings → General & Chat) */
+.sky-settings-scroll-savebar {
+  display: flex;
+  flex-direction: column;
+}
 .sky-settings-actions {
   display: flex;
   flex-wrap: wrap;

@@ -329,7 +329,7 @@ describe("harness trust UI contracts and anti-tamper UX", () => {
         await act(async () => {
           (reactProps(labelInput)?.onChange as (e: { target: { value: string } }) => void)({ target: { value: "Renamed" } });
         });
-        assert.ok(document.body.findAll((el) => el.tagName === "BUTTON" && el.getAttribute("type") === "submit")[0]?.textContent.includes("保存修改"));
+        assert.ok(document.body.findAll((el) => el.getAttribute("data-action") === "page-save")[0]?.textContent.includes("保存修改"));
         await act(async () => {
           (reactProps(form)?.onSubmit as (e: { preventDefault: () => void }) => void)({ preventDefault: noop });
           await Promise.resolve();
@@ -343,7 +343,7 @@ describe("harness trust UI contracts and anti-tamper UX", () => {
         await act(async () => {
           (reactProps(entryInput)?.onChange as (e: { target: { value: string } }) => void)({ target: { value: "/usr/local/bin/codex" } });
         });
-        assert.ok(document.body.findAll((el) => el.tagName === "BUTTON" && el.getAttribute("type") === "submit")[0]?.textContent.includes("保存并信任"));
+        assert.ok(document.body.findAll((el) => el.getAttribute("data-action") === "page-save")[0]?.textContent.includes("保存并信任"));
         await act(async () => {
           (reactProps(form)?.onSubmit as (e: { preventDefault: () => void }) => void)({ preventDefault: noop });
           await Promise.resolve();

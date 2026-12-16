@@ -13,7 +13,6 @@ import {
   ListDetailLayout,
   Notice,
   PropList,
-  SaveBoundaryPill,
   StatusBadge,
   WorkbenchList,
   useCardDensity,
@@ -581,12 +580,6 @@ export function PluginsView({
                   <ConfigSectionCard
                     title={tr("sky.plugins.cardInfoTitle", "插件概览与签名")}
                     subtitle={tr("sky.plugins.cardInfoSub", "")}
-                    badge={
-                      <SaveBoundaryPill
-                        variant="instant"
-                        label={tr("sky.plugins.pillInstant", "启停即时生效")}
-                      />
-                    }
                   >
                     <PropList
                       items={[
@@ -614,12 +607,6 @@ export function PluginsView({
                     title={tr("sky.plugins.cardVersionsTitle", "已安装版本与回滚")}
                     count={selected.versions.length}
                     subtitle={tr("sky.plugins.cardVersionsSub", "")}
-                    badge={
-                      <SaveBoundaryPill
-                        variant="effect"
-                        label={tr("sky.plugins.pillHotSwap", "热替换生效")}
-                      />
-                    }
                   >
                     {selected.versions.length > 0 ? (
                       <div className="hikoo-version-list" role="list">

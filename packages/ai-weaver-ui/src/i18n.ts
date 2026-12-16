@@ -1066,6 +1066,7 @@ export const DEFAULT_MESSAGES: MessageBundle = {
   "shared.identity.promptPh": { "zh-CN": "输入该身份的行为规范、角色边界或工作偏好…", en: "Specify role instructions, constraints, or preferences…" },
   "shared.identity.secTagsTitle": { "zh-CN": "我的标签", en: "My Tags" },
   "shared.identity.secTagsSub": { "zh-CN": "私人标签仅本机生效，即时保存且绝不随分享外泄。", en: "Private local tags saved immediately and never shared upstream." },
+  "shared.identity.secTagsSubDraft": { "zh-CN": "私人标签仅本机生效，随底部「保存」一并落盘且绝不随分享外泄。", en: "Private local tags saved together via the bottom Save bar and never shared upstream." },
   "shared.identity.secLaunchTitle": { "zh-CN": "启动交互环境与独立浏览器", en: "Launch Environment & Isolated Browser" },
   "shared.identity.secLaunchSub": { "zh-CN": "自动应用此派生身份的账号/网关、模型、提示词与工具组合，并在退出后清理临时挂载。", en: "Applies this identity's account/gateway, model, prompt, and tools; cleans up temporary mounts on exit." },
   "shared.identity.secLaunchSubUnified": { "zh-CN": "CLI 启动会自动应用此派生身份的账号/网关、模型、提示词与工具组合（退出后清理临时挂载）；也可直接唤起原生桌面端。", en: "CLI launch applies this identity's account/gateway, model, prompt, and tools (cleaning up temporary mounts on exit); you can also launch the native desktop app directly." },

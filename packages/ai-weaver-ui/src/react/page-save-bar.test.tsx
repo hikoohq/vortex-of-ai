@@ -810,6 +810,8 @@ describe("PageSaveBar static CSS craft gates", () => {
     assert.deepEqual(hexMatches, [], "config-card.css must have 0 hardcoded hex colors");
     assert.equal(/transition\s*:\s*all\b/i.test(css), false, "config-card.css must not use transition: all");
     assert.match(css, /\.sp-page-save-bar\s*\{[\s\S]*position:\s*sticky;/, "PageSaveBar must use sticky positioning");
+    assert.match(css, /\.sp-page-save-bar\s*\{[\s\S]*box-sizing:\s*border-box;/, "PageSaveBar must use border-box sizing");
+    assert.match(css, /\.sp-inspector:has\(>\s*\.sp-page-save-bar\)/, "Inspector with PageSaveBar must flex-grow to pin bottom bar on short views");
     assert.equal(/\.sp-page-save-bar\s*\{[^}]*position:\s*fixed/i.test(css), false, "PageSaveBar must never use position: fixed");
     assert.match(css, /@media\s*\(prefers-reduced-motion:\s*reduce\)[\s\S]*\.sp-page-save-bar/);
     assert.match(css, /:root\[data-sp-reduced-motion="true"\]\s*\.sp-page-save-bar/);

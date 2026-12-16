@@ -17,7 +17,7 @@ import {
 } from "./account-auth-dialog.js";
 import { ActionMenu } from "./action-menu.js";
 import { useUiBridge, useUiLocale } from "./bridge.js";
-import { ConfigSectionCard, SaveBoundaryPill } from "./config-card.js";
+import { ConfigSectionCard } from "./config-card.js";
 import { Button, ConfirmDialog, EmptyState, type NoticeTone, type StatusTone } from "./controls.js";
 import { usePaperToast } from "./paper-toast.js";
 import {
@@ -580,7 +580,6 @@ export function HarnessAccountsPanel({
           "shared.harnessAccounts.poolCardSub",
           "按 #1 → #2 → #3 顺序调度：新会话与空闲下一轮优先选取首个有免费订阅额度的启用账号，免费窗口全满时才降级付费积分。",
         )}
-        badge={<SaveBoundaryPill variant="instant" label={tr("shared.harness.pillInstant", "即时生效")} />}
         actions={
           <div className="sp-ha-head-actions">
             <Button

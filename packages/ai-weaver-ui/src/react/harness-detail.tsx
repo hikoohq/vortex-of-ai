@@ -18,9 +18,12 @@ import {
   ConfigSubTabs,
   CreateGuideBanner,
   LockedPreviewGrid,
-  SaveBoundaryPill,
+  PageSaveBar,
+  usePageDraftState,
+  type PageSaveBarDirtySection,
 } from "./config-card.js";
 import { Button, EmptyState, Notice, StatusBadge, type NoticeTone, type StatusTone } from "./controls.js";
+import { UserTagEditor } from "./dual-tag-fields.js";
 import { formatVortexError } from "./errors.js";
 import { HarnessAccountsPanel } from "./harness-accounts-panel.js";
 import {
@@ -232,7 +235,7 @@ export function HarnessDetailPane({
   onApprove,
   onSaved,
   onRequestRemove,
-  onToggleNativeOptions,
+  onToggleNativeOptions: _onToggleNativeOptions,
   onSyncNative,
   onRefreshQuota,
   onRescan,
@@ -244,9 +247,31 @@ export function HarnessDetailPane({
   const bridge = useUiBridge();
   const toast = usePaperToast();
   const idPrefix = useId();
-  const [formTargetId, setFormTargetId] = useState("");
-  const [formLabel, setFormLabel] = useState("");
-  const [formEntryPath, setFormEntryPath] = useState("");
+  const savedShareEnabled = nativeAssets ? nativeAssets.shareNativeAssets : (selected?.shareNativeAssets !== false);
+  const savedNativeExtEnabled = nativeAssets ? nativeAssets.nativeExtensions : (selected?.nativeExtensions !== false);
+  const supportsIsolation = nativeAssets ? nativeAssets.isolatedProfile : (selected?.isolatedProfile !== false);
+  const savedUserTags = useMemo(() => selected?.userTags ?? [], [selected?.userTags]);
+
+  const serverDraft = useMemo(
+    () => ({
+      targetId: selected?.targetId ?? "",
+      label: selected?.label ?? "",
+      entryPath: selected?.entryPath ?? "",
+      shareNativeAssets: savedShareEnabled,
+      nativeExtensions: savedNativeExtEnabled,
+      userTags: savedUserTags,
+    }),
+    [selected?.targetId, selected?.label, selected?.entryPath, savedShareEnabled, savedNativeExtEnabled, savedUserTags],
+  );
+  const pageDraft = usePageDraftState(serverDraft, { entityKey: selected?.id ?? null });
+  const {
+    targetId: formTargetId,
+    label: formLabel,
+    entryPath: formEntryPath,
+    shareNativeAssets: formShareNativeAssets,
+    nativeExtensions: formNativeExtensions,
+    userTags: formUserTags,
+  } = pageDraft.draft;
   const [saving, setSaving] = useState(false);
   const [subTab, setSubTab] = useState<HarnessDetailSubTab>("overview");
   const [accounts, setAccounts] = useState<HarnessAccountSummary[]>([]);
@@ -333,24 +358,26 @@ export function HarnessDetailPane({
     }
   }, [supportsAccounts, subTab]);
 
-  useEffect(() => {
-    if (!selected) return;
-    setFormTargetId(selected.targetId);
-    setFormLabel(selected.label ?? "");
-    setFormEntryPath(selected.entryPath);
-  }, [selected?.id, selected?.targetId, selected?.label, selected?.entryPath]);
-
   const adapterOptions = useAdapterOptions(adapters, formTargetId);
   const targetOrPathChanged = Boolean(
     selected &&
       (formTargetId.trim() !== selected.targetId ||
         formEntryPath !== selected.entryPath),
   );
-  const isDirty = Boolean(
+  const targetDirty = Boolean(
     selected &&
       (targetOrPathChanged ||
         formLabel.trim() !== (selected.label ?? "").trim()),
   );
+  const tagsDirty = Boolean(
+    selected && JSON.stringify(formUserTags) !== JSON.stringify(savedUserTags),
+  );
+  const nativeDirty = Boolean(
+    selected &&
+      (formShareNativeAssets !== savedShareEnabled ||
+        (supportsIsolation && formNativeExtensions !== savedNativeExtEnabled)),
+  );
+  const isDirty = targetDirty || tagsDirty || nativeDirty;
 
   useEffect(() => {
     onDirtyChangeRef.current?.(isDirty);
@@ -380,9 +407,8 @@ export function HarnessDetailPane({
 
   const adapterName = selectedAdapter?.displayName ?? selected.targetId;
   const effectiveSubTab: HarnessDetailSubTab = supportsAccounts ? subTab : "overview";
-  const shareEnabled = nativeAssets ? nativeAssets.shareNativeAssets : selected.shareNativeAssets !== false;
-  const nativeExtEnabled = nativeAssets ? nativeAssets.nativeExtensions : selected.nativeExtensions !== false;
-  const supportsIsolation = nativeAssets ? nativeAssets.isolatedProfile : selected.isolatedProfile !== false;
+  const shareEnabled = formShareNativeAssets;
+  const nativeExtEnabled = formNativeExtensions;
   const nativeCount = nativeAssets
     ? nativeAssets.skills.length + nativeAssets.mcps.length + nativeAssets.plugins.length
     : (selected.nativeSummary
@@ -390,9 +416,7 @@ export function HarnessDetailPane({
         : 0);
 
   const handleReset = () => {
-    setFormTargetId(selected.targetId);
-    setFormLabel(selected.label ?? "");
-    setFormEntryPath(selected.entryPath);
+    pageDraft.reset();
   };
 
   const handlePickExecutable = async () => {
@@ -401,12 +425,12 @@ export function HarnessDetailPane({
       title: tr("shared.harness.pickExecutableTitle", "选择本机 AI 引擎执行入口"),
       multiSelect: false,
     });
-    if (files?.[0]) setFormEntryPath(files[0]);
+    if (files?.[0]) pageDraft.patchDraft({ entryPath: files[0] });
   };
 
-  const handleSaveEdit = async (event: FormEvent<HTMLFormElement>) => {
-    event.preventDefault();
-    if (!bridge || saving || !isDirty) return;
+  const handleSaveEdit = async (event?: FormEvent<HTMLFormElement>) => {
+    event?.preventDefault();
+    if (!bridge || saving || !isDirty || !formEntryPath.trim() || !formTargetId.trim() || Boolean(busyId)) return;
     setSaving(true);
     try {
       const saved = await bridge.invoke<HarnessEntry>("harnesses.save", {
@@ -418,7 +442,19 @@ export function HarnessDetailPane({
         confirm: targetOrPathChanged,
         shareNativeAssets: shareEnabled,
         nativeExtensions: supportsIsolation ? nativeExtEnabled : true,
+        ...(tagsDirty ? { userTags: formUserTags } : {}),
       });
+      pageDraft.commit(
+        {
+          targetId: saved.targetId,
+          label: saved.label ?? "",
+          entryPath: saved.entryPath,
+          shareNativeAssets: saved.shareNativeAssets !== false,
+          nativeExtensions: saved.nativeExtensions !== false,
+          userTags: saved.userTags ?? formUserTags,
+        },
+        selected.id,
+      );
       await onSaved(saved, true);
     } catch (error) {
       toast.push({ tone: "error", text: formatVortexError(error) });
@@ -426,6 +462,22 @@ export function HarnessDetailPane({
       setSaving(false);
     }
   };
+
+  const dirtySections: PageSaveBarDirtySection[] = [];
+  if (targetDirty || tagsDirty) {
+    dirtySections.push({
+      id: "target",
+      label: tr("shared.harness.cardTargetTitle", "执行目标与配置"),
+      onJump: () => setSubTab("overview"),
+    });
+  }
+  if (nativeDirty) {
+    dirtySections.push({
+      id: "native",
+      label: tr("shared.harness.cardNativeTitle", "原生能力与只读共享"),
+      onJump: () => setSubTab("overview"),
+    });
+  }
 
   return (
     <div className="sp-harness-detail">
@@ -573,46 +625,7 @@ export function HarnessDetailPane({
               "shared.harness.cardTargetSub",
               "可以修改显示名称、适配器或程序位置；修改程序位置或适配器后保存将一步生效并信任。",
             )}
-            dirty={isDirty}
-            badge={
-              isDirty ? (
-                <SaveBoundaryPill
-                  variant="dirty"
-                  dot
-                  label={tr("shared.harness.pillUnsaved", "有未保存改动")}
-                />
-              ) : (
-                <SaveBoundaryPill
-                  variant="effect"
-                  label={tr("shared.harness.pillNextSession", "保存生效")}
-                />
-              )
-            }
-            footHint={
-              isDirty
-                ? targetOrPathChanged
-                  ? tr("shared.harness.unsavedTrustFootHint", "已修改引擎或路径，点击右侧「保存并信任」一步落盘生效。")
-                  : tr("shared.harness.unsavedFootHint", "存在未保存修改，点击右侧「保存修改」落盘。")
-                : tr("shared.harness.cleanFootHint", "当前配置与磁盘一致。")
-            }
-            footActions={
-              <>
-                <Button size="small" disabled={!isDirty || saving} onClick={handleReset}>
-                  {tr("shared.action.reset", "还原")}
-                </Button>
-                <Button
-                  size="small"
-                  variant="primary"
-                  type="submit"
-                  busy={saving}
-                  disabled={!isDirty || !formEntryPath.trim() || !formTargetId.trim() || Boolean(busyId)}
-                >
-                  {targetOrPathChanged
-                    ? tr("shared.harness.saveAndTrust", "保存并信任")
-                    : tr("shared.harness.saveChanges", "保存修改")}
-                </Button>
-              </>
-            }
+            dirty={targetDirty || tagsDirty}
           >
             <PropList
               items={[
@@ -649,7 +662,7 @@ export function HarnessDetailPane({
                       ariaLabel={tr("shared.harness.fieldAdapter", "适配引擎")}
                       options={adapterOptions}
                       value={formTargetId}
-                      onChange={setFormTargetId}
+                      onChange={(nextTarget) => pageDraft.patchDraft({ targetId: nextTarget })}
                     />
                   ) : (
                     <input
@@ -657,7 +670,7 @@ export function HarnessDetailPane({
                       className="sp-input sp-input--mono"
                       value={formTargetId}
                       required
-                      onChange={(event) => setFormTargetId(event.target.value)}
+                      onChange={(event) => pageDraft.patchDraft({ targetId: event.target.value })}
                     />
                   )}
                 </Field>
@@ -667,7 +680,7 @@ export function HarnessDetailPane({
                     className="sp-input"
                     value={formLabel}
                     placeholder={tr("shared.harness.fieldLabelPlaceholder", "例如 Codex 本机")}
-                    onChange={(event) => setFormLabel(event.target.value)}
+                    onChange={(event) => pageDraft.patchDraft({ label: event.target.value })}
                   />
                 </Field>
               </div>
@@ -687,7 +700,7 @@ export function HarnessDetailPane({
                         value={formEntryPath}
                         placeholder={entryMeta.placeholder}
                         required
-                        onChange={(event) => setFormEntryPath(event.target.value)}
+                        onChange={(event) => pageDraft.patchDraft({ entryPath: event.target.value })}
                       />
                       {bridge?.chooseFile && (
                         <Button size="small" onClick={() => void handlePickExecutable()}>
@@ -698,6 +711,11 @@ export function HarnessDetailPane({
                   </Field>
                 );
               })()}
+              <UserTagEditor
+                itemKey={`harness-detail:${selected.id}`}
+                userTags={formUserTags}
+                onChange={(userTags) => pageDraft.patchDraft({ userTags })}
+              />
             </div>
           </ConfigSectionCard>
         </form>
@@ -705,16 +723,11 @@ export function HarnessDetailPane({
         <ConfigSectionCard
           title={tr("shared.harness.cardNativeTitle", "原生能力与只读共享")}
           count={nativeCount}
+          dirty={nativeDirty}
           subtitle={tr(
             "shared.harness.cardNativeSub",
             "只读挂载原生 Skills 与 MCP，原工具目录与配置始终原地不动、绝不改动。",
           )}
-          badge={
-            <SaveBoundaryPill
-              variant="instant"
-              label={tr("shared.harness.pillInstant", "即时生效")}
-            />
-          }
           actions={
             <Button
               size="small"
@@ -744,8 +757,8 @@ export function HarnessDetailPane({
                     type="checkbox"
                     role="switch"
                     checked={shareEnabled}
-                    disabled={nativeBusy || Boolean(busyId)}
-                    onChange={(event) => onToggleNativeOptions(selected, { shareNativeAssets: event.target.checked })}
+                    disabled={saving || nativeBusy || Boolean(busyId)}
+                    onChange={(event) => pageDraft.patchDraft({ shareNativeAssets: event.target.checked })}
                   />
                   <span className="sp-harness-switch-track" aria-hidden="true" />
                 </span>
@@ -771,8 +784,8 @@ export function HarnessDetailPane({
                     type="checkbox"
                     role="switch"
                     checked={supportsIsolation ? nativeExtEnabled : true}
-                    disabled={nativeBusy || Boolean(busyId) || !supportsIsolation}
-                    onChange={(event) => onToggleNativeOptions(selected, { nativeExtensions: event.target.checked })}
+                    disabled={saving || nativeBusy || Boolean(busyId) || !supportsIsolation}
+                    onChange={(event) => pageDraft.patchDraft({ nativeExtensions: event.target.checked })}
                   />
                   <span className="sp-harness-switch-track" aria-hidden="true" />
                 </span>
@@ -934,6 +947,21 @@ export function HarnessDetailPane({
           </ConfigSubTabPanel>
         )}
       </div>
+      <PageSaveBar
+        mode="edit"
+        dirty={isDirty}
+        saving={saving}
+        canSave={Boolean(formEntryPath.trim() && formTargetId.trim() && !busyId)}
+        dirtySections={dirtySections}
+        saveLabel={
+          targetOrPathChanged
+            ? tr("shared.harness.saveAndTrust", "保存并信任")
+            : tr("shared.harness.saveChanges", "保存修改")
+        }
+        changeToken={pageDraft.changeToken}
+        onSave={() => void handleSaveEdit()}
+        onReset={handleReset}
+      />
     </div>
   );
 }
@@ -1002,8 +1030,8 @@ export function HarnessCreatePane({
     if (files?.[0]) setFormEntryPath(files[0]);
   };
 
-  const handleSubmit = async (event: FormEvent<HTMLFormElement>) => {
-    event.preventDefault();
+  const handleSubmit = async (event?: FormEvent<HTMLFormElement>) => {
+    event?.preventDefault();
     if (!bridge || saving) return;
     setSubmitted(true);
     const targetCheck = validateHikooIdInput(formTargetId, { required: true });
@@ -1065,29 +1093,6 @@ export function HarnessCreatePane({
           <ConfigSectionCard
             title={tr("shared.harness.cardTargetTitle", "执行目标与配置")}
             dirty={isDirty}
-            badge={
-              <SaveBoundaryPill
-                variant="dirty"
-                dot
-                label={tr("shared.harness.pillUnsaved", "有未保存改动")}
-              />
-            }
-            footActions={
-              <>
-                <Button size="small" disabled={saving} onClick={onCancel}>
-                  {tr("shared.action.cancel", "取消")}
-                </Button>
-                <Button
-                  size="small"
-                  variant="primary"
-                  type="submit"
-                  busy={saving}
-                  disabled={!formTargetId.trim() || !formEntryPath.trim()}
-                >
-                  {tr("shared.harness.submitRegister", "登记并信任")}
-                </Button>
-              </>
-            }
           >
             <div className="sp-form">
               {adapterOptions.length > 0 ? (
@@ -1225,6 +1230,16 @@ export function HarnessCreatePane({
           ]}
         />
       </div>
+      <PageSaveBar
+        mode="create"
+        dirty={isDirty}
+        saving={saving}
+        canSave={Boolean(formTargetId.trim() && formEntryPath.trim())}
+        saveLabel={tr("shared.harness.submitRegister", "登记并信任")}
+        cancelLabel={tr("shared.action.cancel", "取消")}
+        onCancel={onCancel}
+        onSave={() => void handleSubmit()}
+      />
     </div>
   );
 }
@@ -1472,12 +1487,6 @@ export function HarnessScanPane({
         <ConfigSectionCard
           title={tr("shared.harness.scanDefaultsTitle", "登记默认原生关联选项")}
           subtitle={tr("shared.harness.scanDefaultsSub", "登记时默认关联原生能力（登记后可随时一键关闭，绝不修改原文件）。")}
-          badge={
-            <SaveBoundaryPill
-              variant="effect"
-              label={tr("shared.harness.pillNextSession", "保存生效")}
-            />
-          }
         >
           <div className="sp-harness-native-opts">
             <label className="sp-harness-check-row">

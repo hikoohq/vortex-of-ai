@@ -623,6 +623,11 @@ export function isIdentityToolsPromptDirty(draft: IdentityDraft, selected?: Iden
   );
 }
 
+export function isIdentityUserTagsDirty(draft: IdentityDraft, selected?: IdentityWorkbenchItem): boolean {
+  if (!selected || selected.default) return false;
+  return JSON.stringify(draft.draftUserTags) !== JSON.stringify(readIdentityUserTags(selected));
+}
+
 export function isIdentityEntranceDirty(draft: IdentityDraft, selected?: IdentityWorkbenchItem): boolean {
   if (!selected || selected.default) return false;
   const savedGateway = typeof selected.document.gateway === "string" ? selected.document.gateway.trim() : "";
@@ -706,6 +711,43 @@ export function buildIdentitySectionDocument(
     if (draft.systemPrompt) doc.systemPrompt = draft.systemPrompt;
     else delete doc.systemPrompt;
   }
+  return doc;
+}
+
+/** Builds the complete identity document combining basic + tools/prompt fields for single-RPC `identities.save`. */
+export function buildIdentityFullDocument(
+  draft: IdentityDraft,
+  selected: IdentityWorkbenchItem,
+  options?: { supportsContextWindowOverride?: boolean },
+): Record<string, unknown> {
+  const doc: Record<string, unknown> = { ...selected.document };
+  delete doc.localCategories;
+  delete doc.userTags;
+  delete doc.login;
+  const trimmedHarness = draft.harness.trim();
+  if (trimmedHarness) doc.harness = trimmedHarness;
+  else delete doc.harness;
+  for (const field of ["name", "model", "reasoningEffort"] as const) {
+    const value = draft[field];
+    if (value) doc[field] = value;
+    else delete doc[field];
+  }
+  const parsedContext =
+    options?.supportsContextWindowOverride === false
+      ? { kind: "empty" as const }
+      : parseContextWindowTokensInput(draft.contextWindowTokens);
+  if (parsedContext.kind === "valid") doc.contextWindowTokens = parsedContext.tokens;
+  else delete doc.contextWindowTokens;
+  const avatarVal = draft.avatar.trim();
+  if (avatarVal) doc.avatar = avatarVal;
+  else delete doc.avatar;
+  const permVal = normalizePermissionModeForDocument(draft.permissionMode);
+  if (permVal) doc.permissionMode = permVal;
+  else delete doc.permissionMode;
+  applySupplyToDocument(doc, draft);
+  doc.tools = normalizeToolsList(draft.tools);
+  if (draft.systemPrompt) doc.systemPrompt = draft.systemPrompt;
+  else delete doc.systemPrompt;
   return doc;
 }
 

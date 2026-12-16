@@ -332,6 +332,7 @@ export function IdentityWorkbench({
           existingIdentityIds={existingIdentityIds}
           basicDirty={ctrl.basicDirty}
           toolsPromptDirty={ctrl.toolsPromptDirty}
+          userTagsDirty={ctrl.userTagsDirty}
           draftChangeToken={ctrl.draftChangeToken}
           savingSection={ctrl.savingSection}
           busyKey={ctrl.busyKey}
@@ -359,6 +360,8 @@ export function IdentityWorkbench({
             else ctrl.setSelection(null);
           }}
           onDraftChange={ctrl.updateDraft}
+          onSaveAll={() => void ctrl.saveDerivedIdentity()}
+          onResetAll={ctrl.resetDerivedIdentity}
           onResetSection={ctrl.resetSection}
           onSaveSection={(section) => void ctrl.saveDerivedSection(section)}
           onCreateSave={() => void ctrl.createDerivedIdentity()}

@@ -7,15 +7,15 @@ import { ActionMenu, type ActionMenuItem } from "../action-menu.js";
 import { AiContextIndicator } from "../ai-context-indicator.js";
 import { AvatarBadge } from "../avatar-badge.js";
 import { useUiLocale } from "../bridge.js";
-import { CardSaveBar } from "../card-save-bar.js";
 import {
   ConfigSectionCard,
   ConfigSubTabPanel,
   ConfigSubTabs,
   CreateGuideBanner,
   LockedPreviewGrid,
-  SaveBoundaryPill,
+  PageSaveBar,
   type LockedPreviewItem,
+  type PageSaveBarDirtySection,
 } from "../config-card.js";
 import { Button, Notice, StatusBadge } from "../controls.js";
 import { MarketCategoryList, UserTagEditor } from "../dual-tag-fields.js";
@@ -72,9 +72,9 @@ import {
   identityToolKindLabel,
   isIdentityEntranceDirty,
   isIdentityPendingSetup,
+  isIdentityUserTagsDirty,
   permissionModeShortLabel,
   readIdentityMarketCategories,
-  readIdentityUserTags,
   resolveDerivedCoreSpecs,
   resolveEffectiveHarnessCapabilities,
   resolveInheritedContextWindow,
@@ -100,6 +100,7 @@ export interface IdentityDerivedDetailProps {
   existingIdentityIds?: ReadonlySet<string>;
   basicDirty: boolean;
   toolsPromptDirty: boolean;
+  userTagsDirty?: boolean;
   draftChangeToken: number;
   savingSection: null | "create" | IdentityEditSection;
   busyKey: string | null;
@@ -124,10 +125,12 @@ export interface IdentityDerivedDetailProps {
   onBack: () => void;
   onCancelCreate: () => void;
   onDraftChange: (updater: (prev: IdentityDraft) => IdentityDraft) => void;
-  onResetSection: (section: IdentityEditSection) => void;
-  onSaveSection: (section: IdentityEditSection) => void;
+  onSaveAll?: () => void;
+  onResetAll?: () => void;
+  onResetSection?: (section: IdentityEditSection) => void;
+  onSaveSection?: (section: IdentityEditSection) => void;
   onCreateSave: () => void;
-  onSaveUserTags: (target: IdentityWorkbenchItem, nextTags: string[]) => Promise<void>;
+  onSaveUserTags?: (target: IdentityWorkbenchItem, nextTags: string[]) => Promise<void>;
   onJumpBase: (harnessId: string, subTab?: "install" | "accounts") => void;
   onRefreshAccountStatus: (accountId: string, harnessId?: string) => void;
   onRefreshQuotaScope?: (scope: QuotaScopeKind, scopeId: string) => void | Promise<unknown>;
@@ -150,6 +153,7 @@ export const IdentityDerivedDetail = memo(function IdentityDerivedDetail({
   existingIdentityIds,
   basicDirty,
   toolsPromptDirty,
+  userTagsDirty: userTagsDirtyProp,
   draftChangeToken,
   savingSection,
   busyKey,
@@ -174,10 +178,12 @@ export const IdentityDerivedDetail = memo(function IdentityDerivedDetail({
   onBack,
   onCancelCreate,
   onDraftChange,
+  onSaveAll,
+  onResetAll,
   onResetSection,
   onSaveSection,
   onCreateSave,
-  onSaveUserTags,
+  onSaveUserTags: _onSaveUserTags,
   onJumpBase,
   onRefreshAccountStatus,
   onRefreshQuotaScope,
@@ -392,12 +398,64 @@ export const IdentityDerivedDetail = memo(function IdentityDerivedDetail({
     if (!validateBasicFields()) return;
     onCreateSave();
   };
-  const handleBasicSectionSave = () => {
+  const userTagsDirty =
+    userTagsDirtyProp !== undefined
+      ? userTagsDirtyProp
+      : !creating && selected
+        ? isIdentityUserTagsDirty(draft, selected)
+        : false;
+  const pageDirty = basicDirty || toolsPromptDirty || userTagsDirty;
+
+  const handlePageSave = () => {
     if (avatarUploading || savingSection !== null) return;
     setBasicSubmitted(true);
-    if (!validateBasicFields()) return;
-    onSaveSection("basic");
+    if (!validateBasicFields()) {
+      setSubTab("basic");
+      return;
+    }
+    if (onSaveAll) {
+      onSaveAll();
+    } else if (basicDirty) {
+      onSaveSection?.("basic");
+    } else {
+      onSaveSection?.("toolsPrompt");
+    }
   };
+
+  const handlePageReset = () => {
+    if (onResetAll) {
+      onResetAll();
+    } else {
+      onResetSection?.("basic");
+      onResetSection?.("toolsPrompt");
+    }
+  };
+
+  const dirtySections = useMemo<PageSaveBarDirtySection[]>(() => {
+    const out: PageSaveBarDirtySection[] = [];
+    if (basicDirty) {
+      out.push({
+        id: "basic",
+        label: tr("shared.identity.secBasicTitle", "身份与覆写配置"),
+        onJump: () => setSubTab("basic"),
+      });
+    }
+    if (userTagsDirty) {
+      out.push({
+        id: "tags",
+        label: tr("shared.identity.secTagsTitle", "我的标签"),
+        onJump: () => setSubTab("basic"),
+      });
+    }
+    if (toolsPromptDirty) {
+      out.push({
+        id: "toolsPrompt",
+        label: tr("shared.identity.tabToolsPrompt", "工具组合与提示词"),
+        onJump: () => setSubTab("toolsPrompt"),
+      });
+    }
+    return out;
+  }, [basicDirty, toolsPromptDirty, userTagsDirty]);
 
   const overrides = useMemo(
     () => (selected && !creating ? describeIdentityOverrides(selected, accountsById, gatewaysById) : []),
@@ -842,38 +900,6 @@ export const IdentityDerivedDetail = memo(function IdentityDerivedDetail({
       title={tr("shared.identity.secBasicTitle", "身份与覆写配置")}
       subtitle={tr("shared.identity.secBasicSub", "留空字段默认继承父级基类；仅需填写相对基类覆写的项。")}
       dirty={creating ? false : basicDirty}
-      badge={
-        creating ? (
-          <SaveBoundaryPill state="pending" />
-        ) : basicDirty ? (
-          <SaveBoundaryPill state="dirty" />
-        ) : (
-          <SaveBoundaryPill state="active" />
-        )
-      }
-      footActions={
-        creating ? (
-          <CardSaveBar
-            mode="create"
-            dirty={canCreateClick}
-            saving={savingSection === "create"}
-            canSave={canCreateClick}
-            saveLabel={tr("shared.identity.createSubmit", "创建派生身份")}
-            cancelLabel={tr("shared.feedback.cancel", "取消")}
-            onCancel={onCancelCreate}
-            onSave={handleCreateSubmit}
-          />
-        ) : (
-          <CardSaveBar
-            dirty={basicDirty}
-            saving={savingSection === "basic"}
-            canSave={!avatarUploading && !supplyBlocked && savingSection === null}
-            changeToken={draftChangeToken}
-            onSave={handleBasicSectionSave}
-            onReset={() => onResetSection("basic")}
-          />
-        )
-      }
     >
       {creating && (
         <CreateGuideBanner>
@@ -1383,27 +1409,6 @@ export const IdentityDerivedDetail = memo(function IdentityDerivedDetail({
       count={draft.tools.length}
       subtitle={tr("shared.identity.secToolsSub", "为该派生身份挂载 Skill / MCP / 工具组合，并附加专属系统提示词。")}
       dirty={creating ? false : toolsPromptDirty}
-      badge={
-        creating ? (
-          <SaveBoundaryPill state="pending" />
-        ) : toolsPromptDirty ? (
-          <SaveBoundaryPill state="dirty" />
-        ) : (
-          <SaveBoundaryPill state="active" />
-        )
-      }
-      footActions={
-        !creating ? (
-          <CardSaveBar
-            dirty={toolsPromptDirty}
-            saving={savingSection === "toolsPrompt"}
-            canSave={savingSection === null}
-            changeToken={draftChangeToken}
-            onSave={() => onSaveSection("toolsPrompt")}
-            onReset={() => onResetSection("toolsPrompt")}
-          />
-        ) : undefined
-      }
     >
       <div className="sp-form">
         <IdentityToolPicker
@@ -1495,75 +1500,55 @@ export const IdentityDerivedDetail = memo(function IdentityDerivedDetail({
             : `${identityId} · ${harnessTitle}`
         }
         onBack={isMobile ? onBack : undefined}
-        meta={!creating && selected && (basicDirty || toolsPromptDirty) ? <SaveBoundaryPill state="dirty" /> : undefined}
         actions={
-          <>
-            {creating ? (
-              <>
-                <Button size="small" variant="quiet" disabled={savingSection !== null} onClick={onCancelCreate}>
-                  {tr("shared.feedback.cancel", "取消")}
-                </Button>
-                <Button
-                  size="small"
-                  variant="primary"
-                  busy={savingSection === "create"}
-                  disabled={!canCreateClick}
-                  onClick={handleCreateSubmit}
-                >
-                  {tr("shared.identity.createSubmit", "创建派生身份")}
-                </Button>
-              </>
-            ) : (
-              selected && (
-                <>
-                  <Button
-                    size="small"
-                    variant="primary"
-                    data-action="launch-derived-identity"
-                    disabled={entranceDirty || !canLaunchAny}
-                    title={launchDisabledTitle}
-                    onClick={() =>
-                      onLaunch({
-                        ref: { identity: identityId },
-                        identityName: selected.name,
-                        harnessId: draft.harness,
-                      })
-                    }
-                  >
-                    {tr("shared.identity.launchBtn", "启动")}
-                  </Button>
-                  {renderIdentityActions?.(selected)}
-                  <ActionMenu
-                    ariaLabel={tr("shared.action.more", "更多操作")}
-                    items={[
-                      {
-                        id: "copy",
-                        label: tr("shared.identity.copyBtn", "复制"),
-                        onSelect: onCopy,
-                      },
-                      ...(getIdentityMoreActions?.(selected) ?? []),
-                      ...(!renderIdentityActions && !getIdentityMoreActions && onOpenPublish
-                        ? [
-                            {
-                              id: "publish",
-                              label: tr("shared.identity.publishBtn", "发布"),
-                              onSelect: () => onOpenPublish(selected),
-                            },
-                          ]
-                        : []),
-                      {
-                        id: "remove",
-                        label: tr("shared.identity.deleteBtn", "删除"),
-                        danger: true,
-                        separatorBefore: true,
-                        onSelect: onRemove,
-                      },
-                    ]}
-                  />
-                </>
-              )
-            )}
-          </>
+          !creating && selected ? (
+            <>
+              <Button
+                size="small"
+                variant="primary"
+                data-action="launch-derived-identity"
+                disabled={entranceDirty || !canLaunchAny}
+                title={launchDisabledTitle}
+                onClick={() =>
+                  onLaunch({
+                    ref: { identity: identityId },
+                    identityName: selected.name,
+                    harnessId: draft.harness,
+                  })
+                }
+              >
+                {tr("shared.identity.launchBtn", "启动")}
+              </Button>
+              {renderIdentityActions?.(selected)}
+              <ActionMenu
+                ariaLabel={tr("shared.action.more", "更多操作")}
+                items={[
+                  {
+                    id: "copy",
+                    label: tr("shared.identity.copyBtn", "复制"),
+                    onSelect: onCopy,
+                  },
+                  ...(getIdentityMoreActions?.(selected) ?? []),
+                  ...(!renderIdentityActions && !getIdentityMoreActions && onOpenPublish
+                    ? [
+                        {
+                          id: "publish",
+                          label: tr("shared.identity.publishBtn", "发布"),
+                          onSelect: () => onOpenPublish(selected),
+                        },
+                      ]
+                    : []),
+                  {
+                    id: "remove",
+                    label: tr("shared.identity.deleteBtn", "删除"),
+                    danger: true,
+                    separatorBefore: true,
+                    onSelect: onRemove,
+                  },
+                ]}
+              />
+            </>
+          ) : undefined
         }
       />
 
@@ -1629,7 +1614,7 @@ export const IdentityDerivedDetail = memo(function IdentityDerivedDetail({
                 value={effectiveSubTab}
                 onChange={setSubTab}
                 items={[
-                  { id: "basic", label: tr("shared.identity.tabBasicOverride", "基本与覆写"), dirty: basicDirty },
+                  { id: "basic", label: tr("shared.identity.tabBasicOverride", "基本与覆写"), dirty: basicDirty || userTagsDirty },
                   {
                     id: "toolsPrompt",
                     label: tr("shared.identity.tabToolsPrompt", "工具组合与提示词"),
@@ -1678,15 +1663,15 @@ export const IdentityDerivedDetail = memo(function IdentityDerivedDetail({
                 {basicCard}
                 <ConfigSectionCard
                   title={tr("shared.identity.secTagsTitle", "我的标签")}
-                  subtitle={tr("shared.identity.secTagsSub", "私人标签仅本机生效，即时保存且绝不随分享外泄。")}
-                  badge={<SaveBoundaryPill state="instant" />}
+                  subtitle={tr("shared.identity.secTagsSubDraft", "私人标签仅本机生效，随底部「保存」一并落盘且绝不随分享外泄。")}
+                  dirty={userTagsDirty}
                 >
                   <div className="sp-form">
                     <UserTagEditor
                       itemKey={identityRefKey(selected.ref)}
-                      userTags={readIdentityUserTags(selected)}
+                      userTags={draft.draftUserTags}
                       suggestions={[...allTags]}
-                      onSave={(nextTags) => onSaveUserTags(selected, nextTags)}
+                      onChange={(draftUserTags) => onDraftChange((prev) => ({ ...prev, draftUserTags }))}
                     />
                     {selected.fromMarket && (
                       <MarketCategoryList
@@ -1737,13 +1722,6 @@ export const IdentityDerivedDetail = memo(function IdentityDerivedDetail({
                               "shared.identity.secLaunchSubUnsupported",
                               "当前引擎暂不支持交互式 CLI 或原生桌面端启动，仍可使用独立隔离浏览器。",
                             )
-                  }
-                  badge={
-                    entranceDirty ? (
-                      <SaveBoundaryPill state="dirty" label={tr("shared.identity.saveBeforeLaunch", "先保存改动")} />
-                    ) : canLaunchAny ? (
-                      <SaveBoundaryPill state="instant" label={tr("shared.identity.readyToLaunch", "即刻启动")} />
-                    ) : undefined
                   }
                 >
                   <div className="sp-idw-launch-actions">
@@ -1843,6 +1821,32 @@ export const IdentityDerivedDetail = memo(function IdentityDerivedDetail({
           )
         )}
       </div>
+
+      {creating ? (
+        <PageSaveBar
+          mode="create"
+          dirty={Boolean(draft.id.trim() || draft.name.trim() || draft.systemPrompt.trim() || draft.tools.length > 0 || draft.draftUserTags.length > 0)}
+          saving={savingSection === "create"}
+          canSave={canCreateClick}
+          saveLabel={tr("shared.identity.createSubmit", "创建派生身份")}
+          cancelLabel={tr("shared.feedback.cancel", "取消")}
+          onCancel={onCancelCreate}
+          onSave={handleCreateSubmit}
+        />
+      ) : (
+        selected && (
+          <PageSaveBar
+            mode="edit"
+            dirty={pageDirty}
+            saving={savingSection !== null}
+            canSave={!avatarUploading && !supplyBlocked && savingSection === null}
+            dirtySections={dirtySections}
+            changeToken={draftChangeToken}
+            onSave={handlePageSave}
+            onReset={handlePageReset}
+          />
+        )
+      )}
 
       {matchedHarness && (
         <AccountAuthDialog

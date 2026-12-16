@@ -92,6 +92,7 @@ export interface HarnessEntry {
   shareNativeAssets?: boolean;
   isolatedProfile?: boolean;
   nativeSummary?: HarnessNativeSummary;
+  userTags?: string[];
   quota?: UnifiedQuotaSnapshot | null;
   capabilities?: AdapterCapabilitySummary;
 }
