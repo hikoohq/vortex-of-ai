@@ -462,11 +462,19 @@
   min-width: 0;
 }
 
-.sp-wsdir-actions {
+.sp-wsdir-standalone {
   display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 8px;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.sp-standalone-settings-scroll--savebar {
+  display: flex;
+  flex-direction: column;
+}
+
+.sp-standalone-settings-scroll--savebar > .sp-standalone-settings {
+  flex: 1 0 auto;
 }
 
 @media (max-width: 820px) {

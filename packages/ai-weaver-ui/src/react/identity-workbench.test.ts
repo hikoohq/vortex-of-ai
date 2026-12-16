@@ -5,9 +5,10 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { HarnessEntry } from "./harness-manager.js";
 import {
+  buildDerivedIdentitySaveRequest,
   buildIdentityCreateDocument,
+  buildIdentityFullDocument,
   buildIdentityInheritanceTree,
-  buildIdentitySectionDocument,
   buildQuickLaunchRequest,
   createDraftFromIdentity,
   describeIdentityOverrides,
@@ -18,7 +19,7 @@ import {
   formatShortDirectoryName,
   isIdentityBasicDirty,
   isIdentityEntranceDirty,
-  mergeSavedSectionDraft,
+  matchHarnessNativeAssets,
   middleTruncatePath,
   normalizeWorkbenchItem,
   partitionIdentitiesForCombination,
@@ -29,6 +30,7 @@ import {
   resolveEffectiveHarnessCapabilities,
   resolveHandoffResumeIds,
   resolveInheritedContextWindow,
+  shouldApplyIdentitySaveToDraft,
   suggestForkedIdentityId,
   type IdentityGatewaySummary,
   type IdentityWorkbenchItem,
@@ -165,7 +167,7 @@ describe("IdentityWorkbench pure model", () => {
     assert.equal(isIdentityBasicDirty(resetToInherit, baseItem), true);
     assert.equal(isIdentityEntranceDirty(resetToInherit, baseItem), true);
     assert.equal(isIdentityEntranceDirty(draft, baseItem), false);
-    const savedDoc = buildIdentitySectionDocument(resetToInherit, baseItem, "basic");
+    const savedDoc = buildIdentityFullDocument(resetToInherit, baseItem);
     assert.equal("permissionMode" in savedDoc, false);
 
     // D1-10: editing/renaming a non-market identity preserves public open-format tags, categories, and x-* extensions.
@@ -182,10 +184,9 @@ describe("IdentityWorkbench pure model", () => {
         localCategories: ["legacy-local"],
       },
     });
-    const renamedDoc = buildIdentitySectionDocument(
+    const renamedDoc = buildIdentityFullDocument(
       { ...createDraftFromIdentity("claude", taggedItem), name: "Renamed" },
       taggedItem,
-      "basic",
     );
     assert.equal(renamedDoc.name, "Renamed");
     assert.deepEqual(renamedDoc.tags, ["coding", "local"]);
@@ -229,31 +230,10 @@ describe("IdentityWorkbench pure model", () => {
       true,
     );
 
-    const pendingDowngrade = { ...draft, permissionMode: "read-only" as const, systemPrompt: "Updated prompt" };
-    const savedTools = makeDerived("builder", "claude", {
-      gateway: "gw-1",
-      permissionMode: "full-access",
-      systemPrompt: "Updated prompt",
-    });
-    const afterToolsSave = mergeSavedSectionDraft(
-      pendingDowngrade,
-      createDraftFromIdentity("claude", savedTools),
-      "toolsPrompt",
-      baseItem,
-    );
-    assert.equal(afterToolsSave.permissionMode, "read-only");
-    assert.equal(afterToolsSave.systemPrompt, "Updated prompt");
-    assert.equal(isIdentityEntranceDirty(afterToolsSave, savedTools), true);
-
-    const savedBasic = makeDerived("builder", "claude", { gateway: "gw-1", permissionMode: "read-only" });
-    const afterBasicSave = mergeSavedSectionDraft(
-      pendingDowngrade,
-      createDraftFromIdentity("claude", savedBasic),
-      "basic",
-      baseItem,
-    );
-    assert.equal(afterBasicSave.permissionMode, "read-only");
-    assert.equal(afterBasicSave.systemPrompt, "Updated prompt");
+    const combinedDraft = { ...draft, permissionMode: "read-only" as const, systemPrompt: "Updated prompt" };
+    const fullDoc = buildIdentityFullDocument(combinedDraft, baseItem);
+    assert.equal(fullDoc.permissionMode, "read-only");
+    assert.equal(fullDoc.systemPrompt, "Updated prompt");
   });
 
   it("partitions identities for combination quick launch (zero temp override) & suggests unique IDs", () => {
@@ -1039,7 +1019,7 @@ describe("R2 CLI launch card partitioning & R3A 4-core-specs resolution", () => 
         { tokens: 272_000, source: "native" },
       );
 
-      // Draft dirty check, document save/clear/capability filtering, mergeSavedSectionDraft, and no left-tree context chip
+      // Draft dirty check, full document save/clear/capability filtering, and no left-tree context chip
       const withCtxItem = makeDerived("big-ctx", "codex", {
         model: "gpt-5-codex",
         contextWindowTokens: 1_000_000,
@@ -1059,26 +1039,22 @@ describe("R2 CLI launch card partitioning & R3A 4-core-specs resolution", () => 
 
       const editedCtxDraft = { ...ctxDraft, contextWindowTokens: "512K" };
       assert.equal(isIdentityBasicDirty(editedCtxDraft, withCtxItem), true);
-      const savedEditedDoc = buildIdentitySectionDocument(editedCtxDraft, withCtxItem, "basic", {
+      const savedEditedDoc = buildIdentityFullDocument(editedCtxDraft, withCtxItem, {
         supportsContextWindowOverride: true,
       });
       assert.equal(savedEditedDoc.contextWindowTokens, 512_000);
 
       // Switching to / saving on an engine without contextWindowOverride strips contextWindowTokens
-      const savedUnsupportedDoc = buildIdentitySectionDocument(
+      const savedUnsupportedDoc = buildIdentityFullDocument(
         { ...editedCtxDraft, harness: "antigravity" },
         withCtxItem,
-        "basic",
         { supportsContextWindowOverride: false },
       );
       assert.equal("contextWindowTokens" in savedUnsupportedDoc, false);
 
       const clearedCtxDraft = { ...ctxDraft, contextWindowTokens: "" };
-      const savedClearedDoc = buildIdentitySectionDocument(clearedCtxDraft, withCtxItem, "basic");
+      const savedClearedDoc = buildIdentityFullDocument(clearedCtxDraft, withCtxItem);
       assert.equal("contextWindowTokens" in savedClearedDoc, false);
-
-      const merged = mergeSavedSectionDraft(editedCtxDraft, createDraftFromIdentity("codex", withCtxItem), "toolsPrompt", withCtxItem);
-      assert.equal(merged.contextWindowTokens, "512K");
 
       const createdWithCtx = buildIdentityCreateDocument(
         {
@@ -1272,5 +1248,97 @@ describe("Per-install capability resolution & primary launch mode state", () => 
       [loadingNonResume.canTui, loadingNonResume.canDesktop, loadingNonResume.showCwdField, loadingNonResume.canLaunch, loadingNonResume.primaryMode],
       [false, false, false, false, null],
     );
+  });
+
+  it("B10: buildDerivedIdentitySaveRequest omits untouched legacy >40-char userTags and sends explicit [] when cleared", () => {
+    const legacyTag = "a".repeat(41);
+    const item = makeDerived("legacy-tag-id", "claude", {
+      name: "Original",
+      userTags: [legacyTag],
+    });
+    const baseDraft = createDraftFromIdentity("claude", item);
+
+    // Renaming without modifying tags must omit `userTags` so backend preserves legacy tags
+    const renameReq = buildDerivedIdentitySaveRequest({ ...baseDraft, name: "Renamed" }, item);
+    assert.equal(renameReq.id, "legacy-tag-id");
+    assert.equal(renameReq.create, false);
+    assert.equal(renameReq.document.name, "Renamed");
+    assert.equal("userTags" in renameReq, false);
+
+    // Modifying tags includes `userTags`
+    const editedTagsReq = buildDerivedIdentitySaveRequest({ ...baseDraft, draftUserTags: ["valid-tag"] }, item);
+    assert.deepEqual(editedTagsReq.userTags, ["valid-tag"]);
+
+    // Clearing tags explicitly sends `[]`
+    const clearedTagsReq = buildDerivedIdentitySaveRequest({ ...baseDraft, draftUserTags: [] }, item);
+    assert.deepEqual(clearedTagsReq.userTags, []);
+  });
+
+  it("B04: shouldApplyIdentitySaveToDraft refuses late responses when user edited further or switched entities", () => {
+    const itemA = makeDerived("id-a", "claude", { name: "Alpha" });
+    const submittedDraft = { ...createDraftFromIdentity("claude", itemA), name: "Alpha Saved" };
+
+    // Same identity & unchanged draft -> safe to reset draft from server response
+    assert.equal(
+      shouldApplyIdentitySaveToDraft({
+        currentSelection: { kind: "derived", identityId: "id-a" },
+        currentDraft: { ...submittedDraft },
+        submittedIdentityId: "id-a",
+        submittedDraft,
+      }),
+      true,
+    );
+
+    // Same identity but user kept typing while save was in flight -> must NOT clobber newer edit
+    assert.equal(
+      shouldApplyIdentitySaveToDraft({
+        currentSelection: { kind: "derived", identityId: "id-a" },
+        currentDraft: { ...submittedDraft, name: "Alpha Newer Edit" },
+        submittedIdentityId: "id-a",
+        submittedDraft,
+      }),
+      false,
+    );
+
+    // Switched to identity B -> must NOT overwrite B's draft
+    assert.equal(
+      shouldApplyIdentitySaveToDraft({
+        currentSelection: { kind: "derived", identityId: "id-b" },
+        currentDraft: { ...submittedDraft },
+        submittedIdentityId: "id-a",
+        submittedDraft,
+      }),
+      false,
+    );
+
+    // Switched to base harness -> must NOT touch draft
+    assert.equal(
+      shouldApplyIdentitySaveToDraft({
+        currentSelection: { kind: "base", identityId: undefined },
+        currentDraft: { ...submittedDraft },
+        submittedIdentityId: "id-a",
+        submittedDraft,
+      }),
+      false,
+    );
+  });
+
+  it("B05: matchHarnessNativeAssets drops stale assets belonging to a different harness id", () => {
+    const assetsA = {
+      id: "harness-a",
+      targetId: "codex-cli",
+      supported: true,
+      isolatedProfile: true,
+      shareNativeAssets: true,
+      nativeExtensions: true,
+      skills: [],
+      mcps: [],
+      plugins: [],
+      warnings: [],
+    };
+    assert.equal(matchHarnessNativeAssets(assetsA, "harness-a"), assetsA);
+    assert.equal(matchHarnessNativeAssets(assetsA, "harness-b"), null);
+    assert.equal(matchHarnessNativeAssets(null, "harness-b"), null);
+    assert.equal(matchHarnessNativeAssets(assetsA, null), null);
   });
 });

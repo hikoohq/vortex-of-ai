@@ -18,6 +18,7 @@ import {
   type HarnessAccountSummary,
   type HarnessCapabilities,
   type HarnessesListModelsResult,
+  type HarnessNativeAssetsResult,
   type IdentityPermissionMode,
   type MarketProvenance,
   type WorkbenchOpenTuiInput,
@@ -180,8 +181,6 @@ export interface IdentityDraft {
   draftUserTags: string[];
   tools: IdentityToolSelection[];
 }
-
-export type IdentityEditSection = "basic" | "toolsPrompt";
 
 export interface IdentityNoticeMessage {
   tone: NoticeTone;
@@ -674,44 +673,13 @@ function applySupplyToDocument(doc: Record<string, unknown>, draft: IdentityDraf
   }
 }
 
-export function buildIdentitySectionDocument(
-  draft: IdentityDraft,
-  selected: IdentityWorkbenchItem,
-  section: IdentityEditSection,
-  options?: { supportsContextWindowOverride?: boolean },
-): Record<string, unknown> {
-  const doc: Record<string, unknown> = { ...selected.document };
-  delete doc.localCategories;
-  delete doc.userTags;
-  delete doc.login;
-  if (section === "basic") {
-    const trimmedHarness = draft.harness.trim();
-    if (trimmedHarness) doc.harness = trimmedHarness;
-    else delete doc.harness;
-    for (const field of ["name", "model", "reasoningEffort"] as const) {
-      const value = draft[field];
-      if (value) doc[field] = value;
-      else delete doc[field];
-    }
-    const parsedContext =
-      options?.supportsContextWindowOverride === false
-        ? { kind: "empty" as const }
-        : parseContextWindowTokensInput(draft.contextWindowTokens);
-    if (parsedContext.kind === "valid") doc.contextWindowTokens = parsedContext.tokens;
-    else delete doc.contextWindowTokens;
-    const avatarVal = draft.avatar.trim();
-    if (avatarVal) doc.avatar = avatarVal;
-    else delete doc.avatar;
-    const permVal = normalizePermissionModeForDocument(draft.permissionMode);
-    if (permVal) doc.permissionMode = permVal;
-    else delete doc.permissionMode;
-    applySupplyToDocument(doc, draft);
-  } else {
-    doc.tools = normalizeToolsList(draft.tools);
-    if (draft.systemPrompt) doc.systemPrompt = draft.systemPrompt;
-    else delete doc.systemPrompt;
-  }
-  return doc;
+/** Returns `nativeAssets` only when its `id` matches `harnessId`, preventing stale cross-harness leakage. */
+export function matchHarnessNativeAssets(
+  nativeAssets: HarnessNativeAssetsResult | null | undefined,
+  harnessId: string | null | undefined,
+): HarnessNativeAssetsResult | null {
+  if (!nativeAssets || !harnessId) return null;
+  return nativeAssets.id === harnessId ? nativeAssets : null;
 }
 
 /** Builds the complete identity document combining basic + tools/prompt fields for single-RPC `identities.save`. */
@@ -751,6 +719,46 @@ export function buildIdentityFullDocument(
   return doc;
 }
 
+export interface DerivedIdentitySaveRequest {
+  id: string;
+  document: Record<string, unknown>;
+  create: false;
+  userTags?: string[];
+}
+
+/**
+ * Builds the `core.identities.save` request for an existing derived identity.
+ * Only attaches `userTags` when the user actually modified tags (preserving legacy
+ * tags > 40 chars during unrelated edits while still sending `[]` when cleared).
+ */
+export function buildDerivedIdentitySaveRequest(
+  draft: IdentityDraft,
+  selected: IdentityWorkbenchItem,
+  options?: { supportsContextWindowOverride?: boolean },
+): DerivedIdentitySaveRequest {
+  return {
+    id: selected.ref.identity ?? "",
+    document: buildIdentityFullDocument(draft, selected, options),
+    create: false,
+    ...(isIdentityUserTagsDirty(draft, selected) ? { userTags: draft.draftUserTags } : {}),
+  };
+}
+
+/**
+ * Determines whether a late-resolving `core.identities.save` response may reset
+ * the active workbench draft without clobbering another entity or newer edits.
+ */
+export function shouldApplyIdentitySaveToDraft(input: {
+  currentSelection: { kind: string; identityId?: string } | null;
+  currentDraft: IdentityDraft;
+  submittedIdentityId: string;
+  submittedDraft: IdentityDraft;
+}): boolean {
+  if (input.currentSelection?.kind !== "derived") return false;
+  if (input.currentSelection.identityId !== input.submittedIdentityId) return false;
+  return JSON.stringify(input.currentDraft) === JSON.stringify(input.submittedDraft);
+}
+
 export function buildIdentityCreateDocument(
   draft: IdentityDraft,
   options?: { supportsContextWindowOverride?: boolean },
@@ -775,39 +783,6 @@ export function buildIdentityCreateDocument(
   if (tools.length > 0) doc.tools = tools;
   applySupplyToDocument(doc, draft);
   return doc;
-}
-
-export function mergeSavedSectionDraft(
-  prev: IdentityDraft,
-  fresh: IdentityDraft,
-  savedSection: IdentityEditSection,
-  prevSelected?: IdentityWorkbenchItem,
-): IdentityDraft {
-  if (!prevSelected) return fresh;
-  if (savedSection === "toolsPrompt" && isIdentityBasicDirty(prev, prevSelected)) {
-    return {
-      ...fresh,
-      name: prev.name,
-      avatar: prev.avatar,
-      harness: prev.harness,
-      model: prev.model,
-      reasoningEffort: prev.reasoningEffort,
-      contextWindowTokens: prev.contextWindowTokens,
-      permissionMode: prev.permissionMode,
-      supplyMode: prev.supplyMode,
-      accountPool: prev.accountPool,
-      accountId: prev.accountId,
-      gateway: prev.gateway,
-    };
-  }
-  if (savedSection === "basic" && isIdentityToolsPromptDirty(prev, prevSelected)) {
-    return {
-      ...fresh,
-      tools: prev.tools,
-      systemPrompt: prev.systemPrompt,
-    };
-  }
-  return fresh;
 }
 
 export function describeIdentityOverrides(

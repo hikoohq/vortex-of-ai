@@ -12,7 +12,7 @@ import {
 import { i18n } from "../i18n.js";
 import { UiBridgeProvider } from "./bridge.js";
 import { PaperToastProvider } from "./paper-toast.js";
-import { DefaultWorkspacesDirSettingRow, formatDefaultWorkspacesDirError } from "./standalone-settings.js";
+import { DefaultWorkspacesDirSettingRow, StandaloneSettingsPanel, formatDefaultWorkspacesDirError } from "./standalone-settings.js";
 import {
   WorkspaceSelect,
   findWorkspaceByRootPath,
@@ -401,7 +401,7 @@ describe("DefaultWorkspacesDirSettingRow", () => {
     assert.match(enMsg, /protected folder/i);
   });
 
-  it("displays default ~/hikoo-workspaces, guards Enter on buttons/IME, rejects protected paths, saves custom path, and resets to default", async () => {
+  it("displays default ~/hikoo-workspaces, has 0 inline save buttons, drafts chosen directory, validates/saves/restores default via bottom PageSaveBar", async () => {
     const prevLocale = i18n.get();
     i18n.set("zh-CN");
     try {
@@ -445,10 +445,14 @@ describe("DefaultWorkspacesDirSettingRow", () => {
           const currentCode = container.findAll((el) => el.className.includes("sp-wsdir-current"))[0]!;
           assert.equal(currentCode.textContent, "/Users/tester/hikoo-workspaces");
 
-          const resetBtn = container.findAll((el) => el.getAttribute("data-action") === "reset-default-workspaces-dir")[0]!;
-          assert.equal(resetBtn.disabled, true);
+          // UX Issue 1: zero inline save / reset buttons; unified bottom PageSaveBar present
+          assert.equal(container.findAll((el) => el.getAttribute("data-action") === "save-default-workspaces-dir").length, 0);
+          assert.equal(container.findAll((el) => el.getAttribute("data-action") === "reset-default-workspaces-dir").length, 0);
+          const saveBar = container.findAll((el) => el.getAttribute("data-page-save-bar") === "true")[0];
+          assert.ok(saveBar, "bottom PageSaveBar must render");
+          assert.equal(saveBar.getAttribute("data-dirty"), "false");
 
-          // Enter on Choose folder button or during IME composition must NOT submit draft (#13)
+          // Typing protected path marks bottom PageSaveBar dirty without immediate submit
           const dirInput = container.findAll((el) => el.id === "sp-setting-default-workspaces-dir")[0]!;
           await act(async () => {
             setReactInputValue(dirInput, "/Users/tester/.hikoo/workspaces");
@@ -456,49 +460,99 @@ describe("DefaultWorkspacesDirSettingRow", () => {
           const chooseBtn = container.findAll((el) => el.tagName === "BUTTON" && el.textContent.includes("选择目录"))[0]!;
           await act(async () => {
             pressKey(chooseBtn, "Enter");
-            pressKey(dirInput, "Enter", { isComposing: true });
+            pressKey(dirInput, "Enter");
             await flushMicrotasks();
           });
-          assert.equal(patches.length, 0);
+          assert.equal(patches.length, 0, "Enter must not bypass bottom PageSaveBar");
+          assert.equal(saveBar.getAttribute("data-dirty"), "true");
 
-          // Click Save on protected path -> zero-jitter PaperToast error renders without clobbering config
-          const saveBtn = container.findAll((el) => el.getAttribute("data-action") === "save-default-workspaces-dir")[0]!;
-          assert.equal(saveBtn.disabled, false);
+          // Two-click confirm on PageSaveBar save button -> rejects protected path without clobbering config
+          const pageSaveBtn = () => container.findAll((el) => el.getAttribute("data-action") === "page-save")[0]!;
           await act(async () => {
-            clickElement(saveBtn);
+            clickElement(pageSaveBtn());
+            await flushMicrotasks();
+          });
+          assert.equal(patches.length, 0, "first click arms confirmation");
+          await act(async () => {
+            clickElement(pageSaveBtn());
             await flushMicrotasks();
           });
 
           assert.equal(container.findAll((el) => el.className.includes("sp-notice")).length, 0);
-          const alertEl = document.body.findAll((el) => el.getAttribute("role") === "alert")[0];
+          const alertEl = document.body.findAll((el) => el.getAttribute("role") === "alert" && el.className.includes("sp-toast"))[0];
           assert.ok(alertEl, "validation error toast must render");
-          assert.ok(alertEl.className.includes("sp-toast"));
           assert.match(alertEl.textContent, /受保护路径/);
+          const barAlertEl = container.findAll((el) => el.getAttribute("role") === "alert" && el.className.includes("sp-page-save-bar-error"))[0];
+          assert.ok(barAlertEl, "PageSaveBar inline error alert must render");
+          assert.match(barAlertEl.textContent, /受保护路径/);
+          assert.equal(saveBar.getAttribute("data-has-error"), "true");
           assert.equal(currentCode.textContent, "/Users/tester/hikoo-workspaces");
           assert.equal(badge.getAttribute("data-wsdir-mode"), "default");
-          assert.equal(resetBtn.disabled, true);
 
-          // Pick a valid directory via chooseDirectory -> saves immediately and enables Reset
+          // Pick a valid directory via chooseDirectory -> fills draft ONLY (0 immediate save!)
+          const patchCountBeforePick = patches.length;
           await act(async () => {
             clickElement(chooseBtn);
             await flushMicrotasks();
           });
+          assert.equal(patches.length, patchCountBeforePick, "onPick must fill draft instead of saving immediately");
+          assert.equal(dirInput.value, "/Volumes/Work/hikoo-ws");
+          assert.equal(saveBar.getAttribute("data-dirty"), "true");
 
-          assert.equal(container.findAll((el) => el.className.includes("sp-notice")).length, 0);
+          // Confirm save via bottom PageSaveBar -> persists custom path
+          await act(async () => {
+            clickElement(pageSaveBtn());
+            await flushMicrotasks();
+          });
+          await act(async () => {
+            clickElement(pageSaveBtn());
+            await flushMicrotasks();
+          });
           assert.equal(currentCode.textContent, "/Volumes/Work/hikoo-ws");
           assert.equal(badge.getAttribute("data-wsdir-mode"), "custom");
-          assert.equal(resetBtn.disabled, false);
+          assert.equal(saveBar.getAttribute("data-dirty"), "false");
 
-          // Click Reset to Default -> clears defaultWorkspacesDir
+          // Clear path and confirm save via bottom PageSaveBar -> restores system default
           await act(async () => {
-            clickElement(resetBtn);
+            setReactInputValue(dirInput, "");
+          });
+          assert.equal(saveBar.getAttribute("data-dirty"), "true");
+          await act(async () => {
+            clickElement(pageSaveBtn());
+            await flushMicrotasks();
+          });
+          await act(async () => {
+            clickElement(pageSaveBtn());
             await flushMicrotasks();
           });
 
           assert.equal(patches.at(-1)?.defaultWorkspacesDir, "");
           assert.equal(currentCode.textContent, "/Users/tester/hikoo-workspaces");
           assert.equal(badge.getAttribute("data-wsdir-mode"), "default");
-          assert.equal(resetBtn.disabled, true);
+
+          // StandaloneSettingsPanel mounts single page-level PageSaveBar when showDefaultWorkspacesDir is true, and none when false
+          await act(async () => {
+            root.render(
+              <UiBridgeProvider bridge={bridge} scrollbars="native">
+                <PaperToastProvider>
+                  <StandaloneSettingsPanel />
+                </PaperToastProvider>
+              </UiBridgeProvider>,
+            );
+            await flushMicrotasks();
+          });
+          assert.equal(container.findAll((el) => el.getAttribute("data-page-save-bar") === "true").length, 1);
+          await act(async () => {
+            root.render(
+              <UiBridgeProvider bridge={bridge} scrollbars="native">
+                <PaperToastProvider>
+                  <StandaloneSettingsPanel showDefaultWorkspacesDir={false} />
+                </PaperToastProvider>
+              </UiBridgeProvider>,
+            );
+            await flushMicrotasks();
+          });
+          assert.equal(container.findAll((el) => el.getAttribute("data-page-save-bar") === "true").length, 0);
         } finally {
           await act(async () => { root.unmount(); });
         }

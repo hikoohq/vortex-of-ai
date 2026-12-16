@@ -17,7 +17,7 @@ import {
 } from "./identity-workbench/account-pool-view.js";
 import {
   buildIdentityCreateDocument,
-  buildIdentitySectionDocument,
+  buildIdentityFullDocument,
   createDraftFromIdentity,
   describeIdentityOverrides,
   isIdentityBasicDirty,
@@ -429,7 +429,7 @@ describe("Stage 1B account sequential pool workbench model & panel integration",
     assert.equal(isIdentityBasicDirty(fixedDraft, item), true);
     assert.equal(isIdentityEntranceDirty(fixedDraft, item), true);
 
-    const fixedDoc = buildIdentitySectionDocument(fixedDraft, item, "basic");
+    const fixedDoc = buildIdentityFullDocument(fixedDraft, item);
     assert.equal(fixedDoc.accountPool, undefined);
     assert.equal(fixedDoc.accountId, "acc-2");
 

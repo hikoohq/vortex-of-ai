@@ -425,10 +425,6 @@
   box-shadow: 0 0 0 2px var(--sp-error-ring);
 }
 @container sp-page-save-bar (max-width: 480px) {
-  .sp-page-save-bar {
-    padding: 10px var(--sp-space-3, 12px);
-    padding-bottom: max(10px, env(safe-area-inset-bottom));
-  }
   .sp-page-save-bar-status {
     flex: 1 1 100%;
   }
@@ -447,16 +443,6 @@
   .sp-page-save-bar {
     padding: 10px var(--sp-space-3, 12px);
     padding-bottom: max(10px, env(safe-area-inset-bottom));
-  }
-  .sp-page-save-bar-status {
-    flex: 1 1 100%;
-  }
-  .sp-page-save-bar-actions {
-    width: 100%;
-    justify-content: flex-end;
-  }
-  .sp-page-save-bar-kbd {
-    display: none;
   }
 }
 @media (pointer: coarse) {

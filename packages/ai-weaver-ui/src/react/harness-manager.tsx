@@ -312,6 +312,7 @@ export function HarnessManagerPanel({ active = true, onChanged, focusRequest, on
         return;
       }
       const seq = ++nativeSeqRef.current;
+      setNativeAssets((prev) => (prev?.id === harnessId ? prev : null));
       setNativeLoading(true);
       try {
         const res = await bridge.invoke<HarnessNativeAssetsResult>("harnesses.nativeAssets", { id: harnessId });
@@ -749,34 +750,6 @@ export function HarnessManagerPanel({ active = true, onChanged, focusRequest, on
     }
   };
 
-  const handleToggleNativeOptions = async (
-    entry: HarnessEntry,
-    patch: { nativeExtensions?: boolean; shareNativeAssets?: boolean },
-  ) => {
-    if (!bridge || nativeBusy) return;
-    setNativeBusy(true);
-    setNotice(null);
-    try {
-      const res = await bridge.invoke<HarnessNativeAssetsResult>("harnesses.setNativeOptions", { id: entry.id, ...patch });
-      if (res) setNativeAssets(res);
-      await loadList();
-      onChanged?.();
-      if (patch.shareNativeAssets === false) {
-        setNotice({ tone: "ok", text: tr("shared.harness.nativeOff", "已断开该引擎的受管 Skills 软链与 MCP 映射，原 Harness 目录与配置文件 100% 保留未改动。") });
-      } else if (patch.shareNativeAssets === true) {
-        setNotice({ tone: "ok", text: tr("shared.harness.nativeOn", "已重新软链关联本机原生 Skills 与 MCP（敏感凭据自动写入 Vault）。") });
-      } else if (patch.nativeExtensions === false) {
-        setNotice({ tone: "ok", text: tr("shared.harness.extOff", "已切为纯净模式：本机原生引擎仅共享登录凭证，不加载原生插件与扩展配置。") });
-      } else if (patch.nativeExtensions === true) {
-        setNotice({ tone: "ok", text: tr("shared.harness.extOn", "已开启原生插件直通：本机原生引擎与项目组默认席位将直接沿用原引擎扩展。") });
-      }
-    } catch (error) {
-      setNotice({ tone: "error", text: formatVortexError(error) });
-    } finally {
-      setNativeBusy(false);
-    }
-  };
-
   const handleSyncNativeAssets = async (entry: HarnessEntry) => {
     if (!bridge || nativeBusy) return;
     setNativeBusy(true);
@@ -1038,7 +1011,6 @@ export function HarnessManagerPanel({ active = true, onChanged, focusRequest, on
               onSaved={handleSaved}
               onDirtyChange={setPaneDirty}
               onRequestRemove={setConfirmRemove}
-              onToggleNativeOptions={(entry, patch) => void handleToggleNativeOptions(entry, patch)}
               onSyncNative={(entry) => void handleSyncNativeAssets(entry)}
               onRefreshQuota={(entry) => void handleRefreshNativeQuota(entry)}
               onRescan={() => {

@@ -79,7 +79,6 @@ import {
   resolveEffectiveHarnessCapabilities,
   resolveInheritedContextWindow,
   type IdentityDraft,
-  type IdentityEditSection,
   type IdentityGatewaySummary,
   type IdentityLaunchRequest,
   type IdentityNoticeMessage,
@@ -102,7 +101,7 @@ export interface IdentityDerivedDetailProps {
   toolsPromptDirty: boolean;
   userTagsDirty?: boolean;
   draftChangeToken: number;
-  savingSection: null | "create" | IdentityEditSection;
+  saving: boolean;
   busyKey: string | null;
   checkingAccountId: string | null;
   notice?: IdentityNoticeMessage | null;
@@ -127,10 +126,7 @@ export interface IdentityDerivedDetailProps {
   onDraftChange: (updater: (prev: IdentityDraft) => IdentityDraft) => void;
   onSaveAll?: () => void;
   onResetAll?: () => void;
-  onResetSection?: (section: IdentityEditSection) => void;
-  onSaveSection?: (section: IdentityEditSection) => void;
   onCreateSave: () => void;
-  onSaveUserTags?: (target: IdentityWorkbenchItem, nextTags: string[]) => Promise<void>;
   onJumpBase: (harnessId: string, subTab?: "install" | "accounts") => void;
   onRefreshAccountStatus: (accountId: string, harnessId?: string) => void;
   onRefreshQuotaScope?: (scope: QuotaScopeKind, scopeId: string) => void | Promise<unknown>;
@@ -155,7 +151,7 @@ export const IdentityDerivedDetail = memo(function IdentityDerivedDetail({
   toolsPromptDirty,
   userTagsDirty: userTagsDirtyProp,
   draftChangeToken,
-  savingSection,
+  saving,
   busyKey,
   checkingAccountId,
   notice: _notice,
@@ -180,10 +176,7 @@ export const IdentityDerivedDetail = memo(function IdentityDerivedDetail({
   onDraftChange,
   onSaveAll,
   onResetAll,
-  onResetSection,
-  onSaveSection,
   onCreateSave,
-  onSaveUserTags: _onSaveUserTags,
   onJumpBase,
   onRefreshAccountStatus,
   onRefreshQuotaScope,
@@ -344,7 +337,7 @@ export const IdentityDerivedDetail = memo(function IdentityDerivedDetail({
       : undefined;
 
   const supplyBlocked = supplyDiag?.tone === "error";
-  const canCreateClick = !avatarUploading && !supplyBlocked && savingSection === null;
+  const canCreateClick = !avatarUploading && !supplyBlocked && !saving;
   const validateBasicFields = (): boolean => {
     if (isInvalidAvatarUri(draft.avatar)) {
       toast.push({ tone: "error", text: tr("shared.identity.avatarInvalid", "头像地址格式无效。") });
@@ -407,28 +400,17 @@ export const IdentityDerivedDetail = memo(function IdentityDerivedDetail({
   const pageDirty = basicDirty || toolsPromptDirty || userTagsDirty;
 
   const handlePageSave = () => {
-    if (avatarUploading || savingSection !== null) return;
+    if (avatarUploading || saving) return;
     setBasicSubmitted(true);
     if (!validateBasicFields()) {
       setSubTab("basic");
       return;
     }
-    if (onSaveAll) {
-      onSaveAll();
-    } else if (basicDirty) {
-      onSaveSection?.("basic");
-    } else {
-      onSaveSection?.("toolsPrompt");
-    }
+    onSaveAll?.();
   };
 
   const handlePageReset = () => {
-    if (onResetAll) {
-      onResetAll();
-    } else {
-      onResetSection?.("basic");
-      onResetSection?.("toolsPrompt");
-    }
+    onResetAll?.();
   };
 
   const dirtySections = useMemo<PageSaveBarDirtySection[]>(() => {
@@ -1826,7 +1808,7 @@ export const IdentityDerivedDetail = memo(function IdentityDerivedDetail({
         <PageSaveBar
           mode="create"
           dirty={Boolean(draft.id.trim() || draft.name.trim() || draft.systemPrompt.trim() || draft.tools.length > 0 || draft.draftUserTags.length > 0)}
-          saving={savingSection === "create"}
+          saving={saving}
           canSave={canCreateClick}
           saveLabel={tr("shared.identity.createSubmit", "创建派生身份")}
           cancelLabel={tr("shared.feedback.cancel", "取消")}
@@ -1838,8 +1820,8 @@ export const IdentityDerivedDetail = memo(function IdentityDerivedDetail({
           <PageSaveBar
             mode="edit"
             dirty={pageDirty}
-            saving={savingSection !== null}
-            canSave={!avatarUploading && !supplyBlocked && savingSection === null}
+            saving={saving}
+            canSave={!avatarUploading && !supplyBlocked && !saving}
             dirtySections={dirtySections}
             changeToken={draftChangeToken}
             onSave={handlePageSave}

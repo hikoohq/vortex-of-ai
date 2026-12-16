@@ -701,7 +701,12 @@ describe("SettingsView 5-tab categorization & deep-link compatibility", () => {
             "defaultTerminalApp",
             "harnessFallback",
           ]);
+          // UX Issue 1: General tab mounts bottom PageSaveBar with 0 inline defaultWorkspacesDir save/reset buttons
+          assert.equal(panels[0]!.findAll((el) => el.getAttribute("data-page-save-bar") === "true").length, 1);
+          assert.equal(panels[0]!.findAll((el) => el.getAttribute("data-action") === "save-default-workspaces-dir").length, 0);
+          assert.equal(panels[0]!.findAll((el) => el.getAttribute("data-action") === "reset-default-workspaces-dir").length, 0);
           // Appearance tab hosts StandaloneSettingsPanel + QuickFeedbackSettingRow, no duplicate defaultWorkspacesDir, defaultTerminalApp, or quotaAutoRefresh
+          assert.equal(panels[1]!.findAll((el) => el.getAttribute("data-page-save-bar") === "true").length, 0);
           assert.equal(rowsIn(1).includes("feedbackOrb"), true);
           assert.equal(rowsIn(1).includes("quotaAutoRefresh"), false);
           assert.equal(rowsIn(1).includes("defaultWorkspacesDir"), false);

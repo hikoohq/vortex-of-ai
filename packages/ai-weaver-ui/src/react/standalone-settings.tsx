@@ -1,4 +1,4 @@
-import { useEffect, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useState, type ReactNode } from "react";
 import {
   DEFAULT_WORKSPACES_DIR_NAME,
   defaultWorkspacesDirPath,
@@ -16,6 +16,7 @@ import { useUiBridge, useUiPreferences } from "./bridge.js";
 import { Button } from "./controls.js";
 import { formatVortexError } from "./errors.js";
 import { DirectoryPickerField } from "./inputs.js";
+import { PageSaveBar } from "./page-save-bar.js";
 import { usePaperToast } from "./paper-toast.js";
 import type { TabDissolveMode } from "./tab-dissolve.js";
 
@@ -48,7 +49,23 @@ export function formatDefaultWorkspacesDirError(err: unknown, zh: boolean): stri
   return formatVortexError(err);
 }
 
-export function DefaultWorkspacesDirSettingRow() {
+export interface DefaultWorkspacesDirDraftState {
+  draft: string;
+  setDraft: (next: string) => void;
+  effectiveDir: string;
+  defaultDisplay: string;
+  defaultHintLabel: string;
+  isCustom: boolean;
+  dirty: boolean;
+  saving: boolean;
+  errorText: string | null;
+  changeToken: string;
+  heading: string;
+  save: () => Promise<void>;
+  reset: () => void;
+}
+
+export function useDefaultWorkspacesDirDraft(): DefaultWorkspacesDirDraftState {
   const bridge = useUiBridge();
   const toast = usePaperToast();
   const { preferences, setPreferences } = useUiPreferences();
@@ -66,47 +83,85 @@ export function DefaultWorkspacesDirSettingRow() {
   const defaultDisplay = homeDir ? defaultWorkspacesDirPath(homeDir, platform) : defaultHintLabel;
   const effectiveDir = resolveDefaultWorkspacesDir(configured || undefined, homeDir, platform);
 
-  const [draft, setDraft] = useState(effectiveDir);
+  const [draft, setDraftRaw] = useState(effectiveDir);
   const [saving, setSaving] = useState(false);
-  const [invalid, setInvalid] = useState(false);
+  const [errorText, setErrorText] = useState<string | null>(null);
 
   useEffect(() => {
-    setDraft(effectiveDir);
-    setInvalid(false);
+    setDraftRaw(effectiveDir);
+    setErrorText(null);
   }, [effectiveDir]);
 
-  const trimmedDraft = draft.trim();
-  const dirty = trimmedDraft !== effectiveDir;
+  const setDraft = useCallback((next: string) => {
+    setDraftRaw(next);
+    setErrorText(null);
+  }, []);
 
-  const saveDir = async (rawPath: string, successText?: string) => {
+  const dirty = draft.trim() !== effectiveDir;
+
+  const reset = useCallback(() => {
+    setDraftRaw(effectiveDir);
+    setErrorText(null);
+  }, [effectiveDir]);
+
+  const save = useCallback(async () => {
     if (saving) return;
-    const nextRaw = rawPath.trim();
+    const nextRaw = draft.trim();
     if (!nextRaw && !isCustom) {
-      setDraft(effectiveDir);
-      setInvalid(false);
+      setDraftRaw(effectiveDir);
+      setErrorText(null);
       return;
     }
     setSaving(true);
-    setInvalid(false);
+    setErrorText(null);
     try {
       const updated = await setPreferences({ defaultWorkspacesDir: nextRaw } satisfies Partial<UiPreferences>);
       const nextEffective = resolveDefaultWorkspacesDir(updated.defaultWorkspacesDir, homeDir, platform);
-      setDraft(nextEffective);
+      setDraftRaw(nextEffective);
       toast.push({
         tone: "ok",
-        text:
-          successText ??
-          (nextRaw
-            ? t("默认工作区目录已保存。", "Default workspaces folder saved.")
-            : t("已恢复系统默认目录。", "Restored default folder.")),
+        text: nextRaw
+          ? t("默认工作区目录已保存。", "Default workspaces folder saved.")
+          : t("已恢复系统默认目录。", "Restored default folder."),
       });
     } catch (err) {
-      setInvalid(true);
-      toast.push({ tone: "error", text: formatDefaultWorkspacesDirError(err, zh) });
+      const msg = formatDefaultWorkspacesDirError(err, zh);
+      setErrorText(msg);
+      toast.push({ tone: "error", text: msg });
     } finally {
       setSaving(false);
     }
+  }, [draft, effectiveDir, homeDir, isCustom, platform, saving, setPreferences, toast, zh]);
+
+  return {
+    draft,
+    setDraft,
+    effectiveDir,
+    defaultDisplay,
+    defaultHintLabel,
+    isCustom,
+    dirty,
+    saving,
+    errorText,
+    changeToken: draft,
+    heading: t("默认工作区目录", "Default Workspaces Folder"),
+    save,
+    reset,
   };
+}
+
+export interface DefaultWorkspacesDirSettingRowProps {
+  /** Controlled page-level draft state; when omitted, mounts a local PageSaveBar below the row. */
+  draft?: DefaultWorkspacesDirDraftState;
+}
+
+export function DefaultWorkspacesDirSettingRow({ draft: controlledDraft }: DefaultWorkspacesDirSettingRowProps = {}) {
+  const { preferences } = useUiPreferences();
+  const zh = isZh(preferences.locale);
+  const t = (cn: string, en: string) => (zh ? cn : en);
+  const internalDraft = useDefaultWorkspacesDirDraft();
+  const state = controlledDraft ?? internalDraft;
+  const { effectiveDir, defaultDisplay, defaultHintLabel, isCustom, saving, errorText } = state;
 
   const badgeText = isCustom
     ? t("自定义", "Custom")
@@ -114,9 +169,9 @@ export function DefaultWorkspacesDirSettingRow() {
       ? t(`默认 · ${defaultHintLabel}`, `Default · ${defaultHintLabel}`)
       : t("默认", "Default");
 
-  return (
+  const rowNode = (
     <div className="paper-settings-row" data-setting-row="defaultWorkspacesDir">
-      <h2>{t("默认工作区目录", "Default Workspaces Folder")}</h2>
+      <h2>{state.heading}</h2>
       <fieldset>
         <div className="sp-wsdir-summary">
           <span
@@ -129,69 +184,46 @@ export function DefaultWorkspacesDirSettingRow() {
             {effectiveDir}
           </code>
         </div>
-        <div
-          className="sp-wsdir-control"
-          onKeyDown={(event) => {
-            if (
-              event.key === "Enter" &&
-              event.target instanceof HTMLInputElement &&
-              !event.nativeEvent?.isComposing &&
-              event.keyCode !== 229 &&
-              dirty &&
-              !saving
-            ) {
-              event.preventDefault();
-              void saveDir(draft);
-            }
-          }}
-        >
+        <div className="sp-wsdir-control">
           <DirectoryPickerField
             id="sp-setting-default-workspaces-dir"
-            ariaLabel={t("默认工作区目录", "Default Workspaces Folder")}
-            value={draft}
+            ariaLabel={state.heading}
+            value={state.draft}
             placeholder={defaultDisplay}
             title={t("选择默认工作区目录", "Choose Default Workspaces Folder")}
             chooseLabel={t("选择目录…", "Choose folder…")}
             createDirectory
             disabled={saving}
-            invalid={invalid}
-            onChange={(next) => {
-              setDraft(next);
-              if (invalid) setInvalid(false);
-            }}
-            onPick={(chosen) => {
-              void saveDir(chosen);
-            }}
+            invalid={Boolean(errorText)}
+            onChange={state.setDraft}
+            onPick={state.setDraft}
           />
-          <div className="sp-wsdir-actions">
-            <Button
-              size="small"
-              variant="primary"
-              busy={saving}
-              disabled={saving || !dirty}
-              data-action="save-default-workspaces-dir"
-              onClick={() => void saveDir(draft)}
-            >
-              {t("保存", "Save")}
-            </Button>
-            <Button
-              size="small"
-              variant="quiet"
-              disabled={saving || !isCustom}
-              data-action="reset-default-workspaces-dir"
-              onClick={() => void saveDir("", t("已恢复系统默认目录。", "Restored default folder."))}
-            >
-              {t("恢复默认", "Reset to Default")}
-            </Button>
-          </div>
         </div>
         <p className="paper-settings-status">
           {t(
-            "新建工作区或项目组未手动选目录时，将自动在此下创建子目录；原始 Git 仓库保持原位不变。",
-            "New workspaces and project groups create subfolders here unless you pick another directory. Original Git repositories stay in place.",
+            "新建工作区或项目组未手动选目录时，将自动在此下创建子目录；原始 Git 仓库保持原位不变。修改后请点击底部「保存」生效，清空路径并保存可恢复系统默认目录。",
+            "New workspaces and project groups create subfolders here unless you pick another directory. Original Git repositories stay in place. Click Save below to apply, or clear the path and save to restore the system default.",
           )}
         </p>
       </fieldset>
+    </div>
+  );
+
+  if (controlledDraft) return rowNode;
+
+  return (
+    <div className="sp-wsdir-standalone">
+      {rowNode}
+      <PageSaveBar
+        mode="edit"
+        dirty={state.dirty}
+        saving={state.saving}
+        dirtySections={state.dirty ? [{ id: "default-workspaces-dir", label: state.heading }] : undefined}
+        errorText={state.errorText}
+        changeToken={state.changeToken}
+        onSave={() => void state.save()}
+        onReset={state.reset}
+      />
     </div>
   );
 }
@@ -413,6 +445,7 @@ export function StandaloneSettingsPanel({
   const aiContextBadgeIcon: AiContextBadgeIcon = normalizeAiContextBadgeIcon(preferences.aiContextBadgeIcon);
   const soundEnabled = preferences.sound === true;
   const confirmBeforeSave = preferences.confirmBeforeSave !== false;
+  const wsDirDraft = useDefaultWorkspacesDirDraft();
 
   const rows: readonly SettingRow[] = [
     {
@@ -694,7 +727,9 @@ export function StandaloneSettingsPanel({
   };
 
   return (
-    <div className={`paper-scroll-body${className ? ` ${className}` : ""}`}>
+    <div
+      className={`paper-scroll-body${showDefaultWorkspacesDir ? " sp-standalone-settings-scroll--savebar" : ""}${className ? ` ${className}` : ""}`}
+    >
       <div className="paper-settings sp-standalone-settings">
         {rows.map((row) => (
           <div className="paper-settings-row" key={row.name}>
@@ -721,10 +756,24 @@ export function StandaloneSettingsPanel({
           </div>
         ))}
         {showQuotaAutoRefresh && <QuotaAutoRefreshSettingRow />}
-        {showDefaultWorkspacesDir && <DefaultWorkspacesDirSettingRow />}
+        {showDefaultWorkspacesDir && <DefaultWorkspacesDirSettingRow draft={wsDirDraft} />}
         {showDefaultTerminal && <DefaultTerminalSettingRow />}
         {children && <div className="sp-standalone-settings-extra">{children}</div>}
       </div>
+      {showDefaultWorkspacesDir && (
+        <PageSaveBar
+          mode="edit"
+          dirty={wsDirDraft.dirty}
+          saving={wsDirDraft.saving}
+          dirtySections={
+            wsDirDraft.dirty ? [{ id: "default-workspaces-dir", label: wsDirDraft.heading }] : undefined
+          }
+          errorText={wsDirDraft.errorText}
+          changeToken={wsDirDraft.changeToken}
+          onSave={() => void wsDirDraft.save()}
+          onReset={wsDirDraft.reset}
+        />
+      )}
     </div>
   );
 }

@@ -49,9 +49,8 @@ import {
   summarizePoolRefreshResults,
 } from "./account-pool-view.js";
 import {
+  buildDerivedIdentitySaveRequest,
   buildIdentityCreateDocument,
-  buildIdentityFullDocument,
-  buildIdentitySectionDocument,
   createDraftFromIdentity,
   formatDesktopLaunchNotice,
   formatIdentityError,
@@ -61,13 +60,12 @@ import {
   isIdentityEntranceDirty,
   isIdentityToolsPromptDirty,
   isIdentityUserTagsDirty,
-  mergeSavedSectionDraft,
   normalizeWorkbenchItem,
   readIdentityUserTags,
   resolveEffectiveHarnessCapabilities,
+  shouldApplyIdentitySaveToDraft,
   type IdentityCatalogResponse,
   type IdentityDraft,
-  type IdentityEditSection,
   type IdentityGatewaySummary,
   type IdentityNoticeMessage,
   type IdentityToolSummary,
@@ -207,7 +205,11 @@ export function useIdentityWorkbenchController(options: {
   const [loading, setLoading] = useState(false);
   const [busyKey, setBusyKey] = useState<string | null>(null);
   const [checkingAccountId, setCheckingAccountId] = useState<string | null>(null);
-  const [savingSection, setSavingSection] = useState<null | "create" | IdentityEditSection>(null);
+  const [saving, setSaving] = useState(false);
+  const savingRef = useRef(false);
+  savingRef.current = saving;
+  const createSeqRef = useRef(createSeq);
+  createSeqRef.current = createSeq;
   const notice: IdentityNoticeMessage | null = null;
   const setNotice = useCallback(
     (next: IdentityNoticeMessage | null) => {
@@ -460,6 +462,7 @@ export function useIdentityWorkbenchController(options: {
         return;
       }
       const seq = ++nativeSeqRef.current;
+      setNativeAssets((prev) => (prev?.id === harnessId ? prev : null));
       setNativeLoading(true);
       try {
         const res = await bridge.invoke<HarnessNativeAssetsResult>("harnesses.nativeAssets", { id: harnessId });
@@ -703,40 +706,6 @@ export function useIdentityWorkbenchController(options: {
     setDraftChangeToken((n) => n + 1);
   }, []);
 
-  const resetSection = useCallback((section: IdentityEditSection) => {
-    const sel = selectionRef.current;
-    if (sel?.kind !== "derived") return;
-    const current = identitiesRef.current.find(
-      (item) => !item.default && item.ref.identity === sel.identityId,
-    );
-    if (!current) return;
-    const fresh = createDraftFromIdentity(harnessesRef.current[0]?.id ?? "", current);
-    setDraft((prev) =>
-      section === "basic"
-        ? {
-            ...prev,
-            name: fresh.name,
-            avatar: fresh.avatar,
-            harness: fresh.harness,
-            model: fresh.model,
-            reasoningEffort: fresh.reasoningEffort,
-            contextWindowTokens: fresh.contextWindowTokens,
-            permissionMode: fresh.permissionMode,
-            supplyMode: fresh.supplyMode,
-            accountPool: fresh.accountPool,
-            accountId: fresh.accountId,
-            gateway: fresh.gateway,
-          }
-        : {
-            ...prev,
-            tools: fresh.tools,
-            systemPrompt: fresh.systemPrompt,
-          },
-    );
-    setDraftChangeToken((n) => n + 1);
-    setNotice(null);
-  }, []);
-
   const supportsContextWindowOverrideForHarness = useCallback(
     (harnessId: string): boolean | undefined => {
       if (!harnessId.trim()) return undefined;
@@ -768,91 +737,87 @@ export function useIdentityWorkbenchController(options: {
   }, []);
 
   const saveDerivedIdentity = useCallback(async () => {
-    if (!bridge || !selectedIdentity || selectedIdentity.default || savingSection !== null) return;
+    if (!bridge || !selectedIdentity || selectedIdentity.default || savingRef.current) return;
     const identityId = selectedIdentity.ref.identity;
     if (!identityId) return;
-    setSavingSection("basic");
+    const submittedIdentity = selectedIdentity;
+    const submittedName = selectedIdentity.name || identityId;
+    const submittedDraft = draftRef.current;
+    savingRef.current = true;
+    setSaving(true);
     setNotice(null);
     try {
-      const supportsContextWindowOverride = supportsContextWindowOverrideForHarness(draftRef.current.harness);
-      const savedRaw = await bridge.invoke<CoreIdentityItem>("core.identities.save", {
-        id: identityId,
-        document: buildIdentityFullDocument(draftRef.current, selectedIdentity, {
-          supportsContextWindowOverride,
-        }),
-        create: false,
-        userTags: draftRef.current.draftUserTags,
+      const supportsContextWindowOverride = supportsContextWindowOverrideForHarness(submittedDraft.harness);
+      const payload = buildDerivedIdentitySaveRequest(submittedDraft, submittedIdentity, {
+        supportsContextWindowOverride,
       });
+      const savedRaw = await bridge.invoke<CoreIdentityItem>("core.identities.save", { ...payload });
       const saved = normalizeWorkbenchItem(savedRaw);
       setIdentities((prev) =>
         prev.map((item) => (identityRefKey(item.ref) === identityRefKey(saved.ref) ? saved : item)),
       );
-      setDraft(createDraftFromIdentity(harnessesRef.current[0]?.id ?? "", saved));
-      setDraftChangeToken((n) => n + 1);
-      setNotice({ tone: "ok", text: tr("shared.identity.saved", "身份配置已保存。") });
+      const stillViewingSame =
+        selectionRef.current?.kind === "derived" && selectionRef.current.identityId === identityId;
+      setDraft((prev) =>
+        shouldApplyIdentitySaveToDraft({
+          currentSelection: selectionRef.current,
+          currentDraft: prev,
+          submittedIdentityId: identityId,
+          submittedDraft,
+        })
+          ? createDraftFromIdentity(harnessesRef.current[0]?.id ?? "", saved)
+          : prev,
+      );
+      if (stillViewingSame) {
+        setDraftChangeToken((n) => n + 1);
+        setNotice({ tone: "ok", text: tr("shared.identity.saved", "身份配置已保存。") });
+      } else {
+        setNotice({
+          tone: "ok",
+          text: tr("shared.identity.savedNamed", "身份「{name}」配置已保存。", {
+            name: saved.name || submittedName,
+          }),
+        });
+      }
       onChanged?.();
       void loadAll();
     } catch (error) {
-      setNotice({ tone: "error", text: formatIdentityError(error) });
+      const stillViewingSame =
+        selectionRef.current?.kind === "derived" && selectionRef.current.identityId === identityId;
+      const errText = formatIdentityError(error);
+      setNotice({
+        tone: "error",
+        text: stillViewingSame ? errText : `${submittedName}: ${errText}`,
+      });
     } finally {
-      setSavingSection(null);
+      savingRef.current = false;
+      setSaving(false);
     }
-  }, [bridge, loadAll, onChanged, savingSection, selectedIdentity, supportsContextWindowOverrideForHarness]);
-
-  const saveDerivedSection = useCallback(
-    async (section: IdentityEditSection) => {
-      if (!bridge || !selectedIdentity || selectedIdentity.default || savingSection !== null) return;
-      const identityId = selectedIdentity.ref.identity;
-      if (!identityId) return;
-      setSavingSection(section);
-      setNotice(null);
-      try {
-        const supportsContextWindowOverride = supportsContextWindowOverrideForHarness(draftRef.current.harness);
-        const savedRaw = await bridge.invoke<CoreIdentityItem>("core.identities.save", {
-          id: identityId,
-          document: buildIdentitySectionDocument(draftRef.current, selectedIdentity, section, {
-            supportsContextWindowOverride,
-          }),
-          create: false,
-        });
-        const saved = normalizeWorkbenchItem(savedRaw);
-        const prevSelected = selectedIdentity;
-        setIdentities((prev) =>
-          prev.map((item) => (identityRefKey(item.ref) === identityRefKey(saved.ref) ? saved : item)),
-        );
-        const fresh = createDraftFromIdentity(harnessesRef.current[0]?.id ?? "", saved);
-        setDraft((prev) => mergeSavedSectionDraft(prev, fresh, section, prevSelected));
-        setDraftChangeToken((n) => n + 1);
-        setNotice({ tone: "ok", text: tr("shared.identity.saved", "身份配置已保存。") });
-        onChanged?.();
-        void loadAll();
-      } catch (error) {
-        setNotice({ tone: "error", text: formatIdentityError(error) });
-      } finally {
-        setSavingSection(null);
-      }
-    },
-    [bridge, loadAll, onChanged, savingSection, selectedIdentity, supportsContextWindowOverrideForHarness],
-  );
+  }, [bridge, loadAll, onChanged, selectedIdentity, setNotice, supportsContextWindowOverrideForHarness]);
 
   const createDerivedIdentity = useCallback(async () => {
-    if (!bridge || savingSection !== null) return;
-    const id = draftRef.current.id.trim();
+    if (!bridge || savingRef.current) return;
+    const submittedDraft = draftRef.current;
+    const id = submittedDraft.id.trim();
     if (!id) return;
-    setSavingSection("create");
+    const submittedCreateSeq = createSeqRef.current;
+    savingRef.current = true;
+    setSaving(true);
     setNotice(null);
     try {
-      const supportsContextWindowOverride = supportsContextWindowOverrideForHarness(draftRef.current.harness);
+      const supportsContextWindowOverride = supportsContextWindowOverrideForHarness(submittedDraft.harness);
       const savedRaw = await bridge.invoke<CoreIdentityItem>("core.identities.save", {
         id,
-        document: buildIdentityCreateDocument(draftRef.current, { supportsContextWindowOverride }),
+        document: buildIdentityCreateDocument(submittedDraft, { supportsContextWindowOverride }),
         create: true,
-        ...(draftRef.current.draftUserTags.length > 0 ? { userTags: draftRef.current.draftUserTags } : {}),
+        ...(submittedDraft.draftUserTags.length > 0 ? { userTags: submittedDraft.draftUserTags } : {}),
       });
       const saved = normalizeWorkbenchItem(savedRaw);
-      setCreateDirty(false);
+      const stillInCreate =
+        selectionRef.current?.kind === "create-derived" && createSeqRef.current === submittedCreateSeq;
+      if (stillInCreate) setCreateDirty(false);
       await loadAll();
-      if (saved.ref.identity) {
+      if (stillInCreate && saved.ref.identity) {
         setSelection({ kind: "derived", identityId: saved.ref.identity });
         setDraft(createDraftFromIdentity(harnessesRef.current[0]?.id ?? "", saved));
         setDraftChangeToken((n) => n + 1);
@@ -865,27 +830,10 @@ export function useIdentityWorkbenchController(options: {
     } catch (error) {
       setNotice({ tone: "error", text: formatIdentityError(error) });
     } finally {
-      setSavingSection(null);
+      savingRef.current = false;
+      setSaving(false);
     }
-  }, [bridge, loadAll, onChanged, savingSection, supportsContextWindowOverrideForHarness]);
-
-  const saveUserTags = useCallback(
-    async (target: IdentityWorkbenchItem, nextTags: string[]) => {
-      if (!bridge) return;
-      const res = await bridge.invoke<{ ref: CoreIdentityRef; userTags: string[] }>("core.identities.userTags.set", {
-        ...target.ref,
-        userTags: nextTags,
-      });
-      const savedTags = res?.userTags ?? nextTags;
-      setIdentities((prev) =>
-        prev.map((item) =>
-          identityRefKey(item.ref) === identityRefKey(target.ref) ? { ...item, userTags: savedTags } : item,
-        ),
-      );
-      onChanged?.();
-    },
-    [bridge, onChanged],
-  );
+  }, [bridge, loadAll, onChanged, setNotice, supportsContextWindowOverrideForHarness]);
 
   const submitCopyIdentity = useCallback(
     async (newId: string, name: string) => {
@@ -1029,27 +977,6 @@ export function useIdentityWorkbenchController(options: {
       });
     },
     [loadAll, loadNativeAssets, onChanged],
-  );
-
-  const toggleHarnessNativeOptions = useCallback(
-    async (entry: HarnessEntry, patch: { nativeExtensions?: boolean; shareNativeAssets?: boolean }) => {
-      if (!bridge || nativeBusy) return;
-      setNativeBusy(true);
-      try {
-        const res = await bridge.invoke<HarnessNativeAssetsResult>("harnesses.setNativeOptions", {
-          id: entry.id,
-          ...patch,
-        });
-        if (res) setNativeAssets(res);
-        await loadAll();
-        onChanged?.();
-      } catch (error) {
-        setNotice({ tone: "error", text: formatVortexError(error) });
-      } finally {
-        setNativeBusy(false);
-      }
-    },
-    [bridge, loadAll, nativeBusy, onChanged],
   );
 
   const syncHarnessNativeAssets = useCallback(
@@ -1516,7 +1443,7 @@ export function useIdentityWorkbenchController(options: {
     loading,
     busyKey,
     checkingAccountId,
-    savingSection,
+    saving,
     notice,
     setNotice,
     lastSync,
@@ -1544,18 +1471,14 @@ export function useIdentityWorkbenchController(options: {
     startScanHarness,
     startRegisterHarness,
     updateDraft,
-    resetSection,
     resetDerivedIdentity,
     saveDerivedIdentity,
-    saveDerivedSection,
     createDerivedIdentity,
-    saveUserTags,
     submitCopyIdentity,
     submitRemoveIdentity,
     approveHarness,
     removeHarness,
     onHarnessSaved,
-    toggleHarnessNativeOptions,
     syncHarnessNativeAssets,
     refreshHarnessQuota,
     refreshQuotaScope,

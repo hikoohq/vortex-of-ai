@@ -24,6 +24,7 @@ import {
 import {
   formatDesktopLaunchNotice,
   getIdentityParentHarnessId,
+  matchHarnessNativeAssets,
   type IdentityLaunchRequest,
   type IdentityWorkbenchItem,
 } from "./model.js";
@@ -277,7 +278,7 @@ export function IdentityWorkbench({
           issues={ctrl.catalogIssues}
           notice={ctrl.notice}
           busyKey={ctrl.busyKey}
-          nativeAssets={ctrl.nativeAssets}
+          nativeAssets={matchHarnessNativeAssets(ctrl.nativeAssets, ctrl.selectedHarness.id)}
           nativeLoading={ctrl.nativeLoading}
           nativeBusy={ctrl.nativeBusy}
           isMobile={tier === "mobile"}
@@ -292,7 +293,6 @@ export function IdentityWorkbench({
           }}
           onSaved={handleHarnessSaved}
           onRequestRemove={(entry) => ctrl.setConfirmRemoveHarness(entry)}
-          onToggleNativeOptions={(entry, patch) => void ctrl.toggleHarnessNativeOptions(entry, patch)}
           onSyncNative={(entry) => void ctrl.syncHarnessNativeAssets(entry)}
           onRefreshQuota={(entry) => ctrl.refreshHarnessQuota(entry)}
           onRescan={() => {
@@ -334,7 +334,7 @@ export function IdentityWorkbench({
           toolsPromptDirty={ctrl.toolsPromptDirty}
           userTagsDirty={ctrl.userTagsDirty}
           draftChangeToken={ctrl.draftChangeToken}
-          savingSection={ctrl.savingSection}
+          saving={ctrl.saving}
           busyKey={ctrl.busyKey}
           checkingAccountId={ctrl.checkingAccountId}
           notice={ctrl.notice}
@@ -362,10 +362,7 @@ export function IdentityWorkbench({
           onDraftChange={ctrl.updateDraft}
           onSaveAll={() => void ctrl.saveDerivedIdentity()}
           onResetAll={ctrl.resetDerivedIdentity}
-          onResetSection={ctrl.resetSection}
-          onSaveSection={(section) => void ctrl.saveDerivedSection(section)}
           onCreateSave={() => void ctrl.createDerivedIdentity()}
-          onSaveUserTags={ctrl.saveUserTags}
           onJumpBase={(harnessId, subTab) => {
             ctrl.selectBase(harnessId);
             if (subTab) {

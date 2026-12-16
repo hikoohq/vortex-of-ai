@@ -55,6 +55,7 @@ import {
 import { IdentityCoreSpecsBar } from "./IdentityCoreSpecsBar.js";
 import { quotaToDisplaySnapshot } from "./account-pool-view.js";
 import {
+  matchHarnessNativeAssets,
   resolveBaseCoreSpecs,
   resolveEffectiveHarnessCapabilities,
   type IdentityLaunchRequest,
@@ -83,10 +84,6 @@ export interface HarnessBaseDetailProps {
   onApprove: (entry: HarnessEntry) => void;
   onSaved: (entry: HarnessEntry, isEdit: boolean) => Promise<void>;
   onRequestRemove: (entry: HarnessEntry) => void;
-  onToggleNativeOptions?: (
-    entry: HarnessEntry,
-    patch: { nativeExtensions?: boolean; shareNativeAssets?: boolean },
-  ) => void;
   onSyncNative: (entry: HarnessEntry) => void;
   onRefreshQuota: (entry: HarnessEntry) => void | Promise<unknown>;
   onRescan?: () => void;
@@ -169,7 +166,6 @@ export function HarnessBaseDetail({
   onApprove,
   onSaved,
   onRequestRemove,
-  onToggleNativeOptions: _onToggleNativeOptions,
   onSyncNative,
   onRefreshQuota,
   onRescan,
@@ -189,9 +185,10 @@ export function HarnessBaseDetail({
   const idPrefix = useId();
 
   const [subTab, setSubTab] = useState<BaseHarnessSubTab>("install");
-  const savedShareEnabled = nativeAssets ? nativeAssets.shareNativeAssets : harness.shareNativeAssets !== false;
-  const savedNativeExtEnabled = nativeAssets ? nativeAssets.nativeExtensions : harness.nativeExtensions !== false;
-  const supportsIsolation = nativeAssets ? nativeAssets.isolatedProfile : harness.isolatedProfile !== false;
+  const matchedNativeAssets = matchHarnessNativeAssets(nativeAssets, harness.id);
+  const savedShareEnabled = matchedNativeAssets ? matchedNativeAssets.shareNativeAssets : harness.shareNativeAssets !== false;
+  const savedNativeExtEnabled = matchedNativeAssets ? matchedNativeAssets.nativeExtensions : harness.nativeExtensions !== false;
+  const supportsIsolation = matchedNativeAssets ? matchedNativeAssets.isolatedProfile : harness.isolatedProfile !== false;
   const savedUserTags = useMemo(() => harness.userTags ?? [], [harness.userTags]);
 
   const serverDraft = useMemo(
@@ -403,8 +400,8 @@ export function HarnessBaseDetail({
 
   const shareEnabled = formShareNativeAssets;
   const nativeExtEnabled = formNativeExtensions;
-  const nativeCount = nativeAssets
-    ? nativeAssets.skills.length + nativeAssets.mcps.length + nativeAssets.plugins.length
+  const nativeCount = matchedNativeAssets
+    ? matchedNativeAssets.skills.length + matchedNativeAssets.mcps.length + matchedNativeAssets.plugins.length
     : harness.nativeSummary
       ? harness.nativeSummary.skills + harness.nativeSummary.mcps + harness.nativeSummary.plugins
       : 0;
@@ -435,8 +432,12 @@ export function HarnessBaseDetail({
         defaultReasoningEffort: formDefaultEffort.trim(),
         create: false,
         confirm: targetOrPathChanged,
-        shareNativeAssets: shareEnabled,
-        nativeExtensions: supportsIsolation ? nativeExtEnabled : true,
+        ...(nativeDirty
+          ? {
+              shareNativeAssets: shareEnabled,
+              nativeExtensions: supportsIsolation ? nativeExtEnabled : true,
+            }
+          : {}),
         ...(tagsDirty ? { userTags: formUserTags } : {}),
       });
       pageDraft.commit(
@@ -1106,7 +1107,7 @@ export function HarnessBaseDetail({
               <Button
                 size="small"
                 busy={nativeBusy}
-                disabled={Boolean(busyKey) || nativeLoading || nativeAssets?.supported === false}
+                disabled={Boolean(busyKey) || nativeLoading || matchedNativeAssets?.supported === false}
                 onClick={() => onSyncNative(harness)}
               >
                 {tr("shared.harness.resync", "刷新同步")}
@@ -1166,32 +1167,32 @@ export function HarnessBaseDetail({
                 </label>
               </div>
 
-              {nativeAssets?.warnings && nativeAssets.warnings.length > 0 && (
+              {matchedNativeAssets?.warnings && matchedNativeAssets.warnings.length > 0 && (
                 <Notice
                   tone="warn"
                   title={tr("shared.harness.nativeWarningsTitle", "部分原生配置已安全跳过")}
-                  text={nativeAssets.warnings.join("；")}
+                  text={matchedNativeAssets.warnings.join("；")}
                 />
               )}
 
-              {nativeLoading && !nativeAssets ? (
+              {nativeLoading && !matchedNativeAssets ? (
                 <p className="sp-meta">{tr("shared.harness.nativeScanning", "正在扫描本机原生插件、Skills 与 MCP…")}</p>
-              ) : nativeAssets?.supported === false ? (
+              ) : matchedNativeAssets?.supported === false ? (
                 <p className="sp-meta">
                   {tr("shared.harness.nativeUnsupported", "当前适配器版本暂未声明原生资产扫描能力。")}
                 </p>
-              ) : nativeAssets ? (
+              ) : matchedNativeAssets ? (
                 <div className="sp-harness-native-groups">
                   <div className="sp-harness-native-group">
                     <div className="sp-harness-native-group-head">
                       <strong>{tr("shared.harness.skillsGroup", "标准 Skills（零复制软链 · 跨引擎可用）")}</strong>
-                      <span className="sp-harness-badge">{nativeAssets.skills.length}</span>
+                      <span className="sp-harness-badge">{matchedNativeAssets.skills.length}</span>
                     </div>
-                    {nativeAssets.skills.length === 0 ? (
+                    {matchedNativeAssets.skills.length === 0 ? (
                       <p className="sp-meta">{tr("shared.harness.skillsEmpty", "未在该引擎目录发现标准 Skill。")}</p>
                     ) : (
                       <ul className="sp-harness-asset-list">
-                        {nativeAssets.skills.map((skill) => (
+                        {matchedNativeAssets.skills.map((skill) => (
                           <li key={skill.id} className="sp-harness-asset-row">
                             <div className="sp-harness-asset-main">
                               <div className="sp-harness-asset-title">
@@ -1213,13 +1214,13 @@ export function HarnessBaseDetail({
                   <div className="sp-harness-native-group">
                     <div className="sp-harness-native-group-head">
                       <strong>{tr("shared.harness.mcpsGroup", "标准 MCP（受管映射 · 凭据入 Vault）")}</strong>
-                      <span className="sp-harness-badge">{nativeAssets.mcps.length}</span>
+                      <span className="sp-harness-badge">{matchedNativeAssets.mcps.length}</span>
                     </div>
-                    {nativeAssets.mcps.length === 0 ? (
+                    {matchedNativeAssets.mcps.length === 0 ? (
                       <p className="sp-meta">{tr("shared.harness.mcpsEmpty", "未发现可共享的标准 MCP。")}</p>
                     ) : (
                       <ul className="sp-harness-asset-list">
-                        {nativeAssets.mcps.map((mcp) => (
+                        {matchedNativeAssets.mcps.map((mcp) => (
                           <li key={mcp.id} className="sp-harness-asset-row">
                             <div className="sp-harness-asset-main">
                               <div className="sp-harness-asset-title">
@@ -1241,13 +1242,13 @@ export function HarnessBaseDetail({
                   <div className="sp-harness-native-group">
                     <div className="sp-harness-native-group-head">
                       <strong>{tr("shared.harness.pluginsGroup", "原生私有插件与扩展")}</strong>
-                      <span className="sp-harness-badge">{nativeAssets.plugins.length}</span>
+                      <span className="sp-harness-badge">{matchedNativeAssets.plugins.length}</span>
                     </div>
-                    {nativeAssets.plugins.length === 0 ? (
+                    {matchedNativeAssets.plugins.length === 0 ? (
                       <p className="sp-meta">{tr("shared.harness.pluginsEmpty", "未检测到原生私有插件。")}</p>
                     ) : (
                       <ul className="sp-harness-asset-list">
-                        {nativeAssets.plugins.map((plugin) => (
+                        {matchedNativeAssets.plugins.map((plugin) => (
                           <li key={`${plugin.name}:${plugin.sourcePath}`} className="sp-harness-asset-row">
                             <div className="sp-harness-asset-main">
                               <div className="sp-harness-asset-title">

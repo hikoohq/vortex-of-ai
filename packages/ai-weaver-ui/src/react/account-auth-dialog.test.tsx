@@ -40,8 +40,8 @@ import { QuickDeriveIdentityDialog } from "./quick-derive-identity-dialog.js";
 import { IdentityWorkbench } from "./identity-workbench/IdentityWorkbench.js";
 import { DefaultTerminalSettingRow } from "./standalone-settings.js";
 import {
+  buildIdentityFullDocument,
   buildIdentityInheritanceTree,
-  buildIdentitySectionDocument,
   createDraftFromIdentity,
   identityIssueTone,
   isIdentityPendingSetup,
@@ -804,7 +804,6 @@ describe("AccountAuthDialog P0-11 status-read resilience & MarketInstallPanel er
               onApprove={() => {}}
               onSaved={async () => {}}
               onRequestRemove={() => {}}
-              onToggleNativeOptions={() => {}}
               onSyncNative={() => {}}
               onRefreshQuota={() => {}}
               onOpenGateKeygen={() => { keygenCount += 1; }}
@@ -869,7 +868,6 @@ describe("AccountAuthDialog P0-11 status-read resilience & MarketInstallPanel er
               onApprove={() => {}}
               onSaved={async () => {}}
               onRequestRemove={() => {}}
-              onToggleNativeOptions={() => {}}
               onSyncNative={() => {}}
               onRefreshQuota={() => {}}
               onAccountsChanged={() => {}}
@@ -2050,12 +2048,12 @@ describe("AccountAuthDialog P0-11 status-read resilience & MarketInstallPanel er
     const draft = createDraftFromIdentity("claude-code", pendingItem);
     assert.equal(draft.harness, "");
     assert.equal(draft.contextWindowTokens, "128000");
-    const docUndefinedCap = buildIdentitySectionDocument({ ...draft, name: "Renamed Pending" }, pendingItem, "basic", {
+    const docUndefinedCap = buildIdentityFullDocument({ ...draft, name: "Renamed Pending" }, pendingItem, {
       supportsContextWindowOverride: undefined,
     });
     assert.equal(docUndefinedCap.name, "Renamed Pending");
     assert.equal(docUndefinedCap.contextWindowTokens, 128000);
-    const docExplicitFalseCap = buildIdentitySectionDocument({ ...draft, harness: "no-ctx-cli" }, pendingItem, "basic", {
+    const docExplicitFalseCap = buildIdentityFullDocument({ ...draft, harness: "no-ctx-cli" }, pendingItem, {
       supportsContextWindowOverride: false,
     });
     assert.equal(docExplicitFalseCap.contextWindowTokens, undefined);
@@ -2523,7 +2521,6 @@ describe("AccountAuthDialog P0-11 status-read resilience & MarketInstallPanel er
               onApprove={() => {}}
               onSaved={async () => {}}
               onRequestRemove={() => {}}
-              onToggleNativeOptions={() => {}}
               onSyncNative={() => {}}
               onRefreshQuota={() => {}}
               onAccountsChanged={() => {}}
@@ -2568,7 +2565,7 @@ describe("AccountAuthDialog P0-11 status-read resilience & MarketInstallPanel er
               basicDirty={false}
               toolsPromptDirty={false}
               draftChangeToken={1}
-              savingSection={null}
+              saving={false}
               busyKey={null}
               checkingAccountId={null}
               notice={null}
@@ -2586,10 +2583,7 @@ describe("AccountAuthDialog P0-11 status-read resilience & MarketInstallPanel er
               onBack={() => {}}
               onCancelCreate={() => {}}
               onDraftChange={() => {}}
-              onResetSection={() => {}}
-              onSaveSection={() => {}}
               onCreateSave={() => {}}
-              onSaveUserTags={async () => {}}
               onJumpBase={() => {}}
               onRefreshAccountStatus={() => {}}
               onReloadAccounts={() => {}}
@@ -2778,7 +2772,6 @@ describe("AccountAuthDialog P0-11 status-read resilience & MarketInstallPanel er
               onApprove={() => {}}
               onSaved={async () => {}}
               onRequestRemove={() => {}}
-              onToggleNativeOptions={() => {}}
               onSyncNative={() => {}}
               onRefreshQuota={() => {}}
               onAccountsChanged={() => {}}
@@ -3382,7 +3375,7 @@ describe("AccountAuthDialog P0-11 status-read resilience & MarketInstallPanel er
                 basicDirty={false}
                 toolsPromptDirty={false}
                 draftChangeToken={0}
-                savingSection={null}
+                saving={false}
                 busyKey={null}
                 checkingAccountId={null}
                 notice={null}
@@ -3399,11 +3392,8 @@ describe("AccountAuthDialog P0-11 status-read resilience & MarketInstallPanel er
                 onBack={() => {}}
                 onCancelCreate={() => {}}
                 onDraftChange={() => {}}
-                onResetSection={() => {}}
-                onSaveSection={() => {}}
                 onCreateSave={() => {}}
-                onSaveUserTags={async () => {}}
-                onJumpBase={() => {}}
+                  onJumpBase={() => {}}
                 onRefreshAccountStatus={() => {}}
                 onRefreshQuotaScope={() => {}}
                 onReloadAccounts={() => {}}
@@ -3452,7 +3442,7 @@ describe("AccountAuthDialog P0-11 status-read resilience & MarketInstallPanel er
                 basicDirty={false}
                 toolsPromptDirty={false}
                 draftChangeToken={0}
-                savingSection={null}
+                saving={false}
                 busyKey={null}
                 checkingAccountId={null}
                 notice={null}
@@ -3470,11 +3460,8 @@ describe("AccountAuthDialog P0-11 status-read resilience & MarketInstallPanel er
                 onBack={() => {}}
                 onCancelCreate={() => {}}
                 onDraftChange={() => {}}
-                onResetSection={() => {}}
-                onSaveSection={() => {}}
                 onCreateSave={() => {}}
-                onSaveUserTags={async () => {}}
-                onJumpBase={() => {}}
+                  onJumpBase={() => {}}
                 onRefreshAccountStatus={() => {}}
                 onRefreshQuotaScope={() => {}}
                 onReloadAccounts={() => {}}
@@ -3527,8 +3514,7 @@ describe("AccountAuthDialog P0-11 status-read resilience & MarketInstallPanel er
                 onApprove={() => {}}
                 onSaved={async () => {}}
                 onRequestRemove={() => {}}
-                onToggleNativeOptions={() => {}}
-                onSyncNative={() => {}}
+                  onSyncNative={() => {}}
                 onRefreshQuota={() => {}}
                 onAccountsChanged={() => {}}
                 onDirtyChange={() => {}}
@@ -3776,7 +3762,7 @@ describe("AccountAuthDialog P0-11 status-read resilience & MarketInstallPanel er
                 basicDirty={false}
                 toolsPromptDirty={false}
                 draftChangeToken={0}
-                savingSection={null}
+                saving={false}
                 busyKey={null}
                 checkingAccountId={null}
                 notice={null}
@@ -3794,11 +3780,8 @@ describe("AccountAuthDialog P0-11 status-read resilience & MarketInstallPanel er
                 onBack={() => {}}
                 onCancelCreate={() => {}}
                 onDraftChange={() => {}}
-                onResetSection={() => {}}
-                onSaveSection={() => {}}
                 onCreateSave={() => {}}
-                onSaveUserTags={async () => {}}
-                onJumpBase={() => {}}
+                  onJumpBase={() => {}}
                 onRefreshAccountStatus={() => {}}
                 onReloadAccounts={() => {}}
                 onCopy={() => {}}
@@ -4252,8 +4235,7 @@ describe("AccountAuthDialog P0-11 status-read resilience & MarketInstallPanel er
                 onApprove={() => {}}
                 onSaved={async () => {}}
                 onRequestRemove={() => {}}
-                onToggleNativeOptions={() => {}}
-                onSyncNative={() => {}}
+                  onSyncNative={() => {}}
                 onRefreshQuota={() => {}}
                 onAccountsChanged={() => {}}
                 onDirtyChange={() => {}}
@@ -4292,8 +4274,7 @@ describe("AccountAuthDialog P0-11 status-read resilience & MarketInstallPanel er
                 onApprove={() => {}}
                 onSaved={async () => {}}
                 onRequestRemove={() => {}}
-                onToggleNativeOptions={() => {}}
-                onSyncNative={() => {}}
+                  onSyncNative={() => {}}
                 onRefreshQuota={() => {}}
                 onAccountsChanged={() => {}}
                 onDirtyChange={() => {}}
@@ -4328,8 +4309,7 @@ describe("AccountAuthDialog P0-11 status-read resilience & MarketInstallPanel er
                 onApprove={() => {}}
                 onSaved={async () => {}}
                 onRequestRemove={() => {}}
-                onToggleNativeOptions={() => {}}
-                onSyncNative={() => {}}
+                  onSyncNative={() => {}}
                 onRefreshQuota={() => {}}
                 onAccountsChanged={() => {}}
                 onDirtyChange={() => {}}
@@ -4704,7 +4684,7 @@ describe("AccountAuthDialog P0-11 status-read resilience & MarketInstallPanel er
                   allTags={[]}
                   tools={[]}
                   notice={null}
-                  savingSection={null}
+                  saving={false}
                   busyKey={null}
                   checkingAccountId={null}
                   isMobile={false}
@@ -4712,10 +4692,7 @@ describe("AccountAuthDialog P0-11 status-read resilience & MarketInstallPanel er
                   onDraftChange={(updater) => { latestDraft = updater(latestDraft); }}
                   onCreateSave={() => {}}
                   onCancelCreate={() => {}}
-                  onSaveSection={() => {}}
-                  onResetSection={() => {}}
-                  onSaveUserTags={async () => {}}
-                  onJumpBase={() => {}}
+                      onJumpBase={() => {}}
                   onRefreshAccountStatus={() => {}}
                   onReloadAccounts={() => {}}
                   onCopy={() => {}}
@@ -4755,7 +4732,7 @@ describe("AccountAuthDialog P0-11 status-read resilience & MarketInstallPanel er
                   allTags={[]}
                   tools={[]}
                   notice={null}
-                  savingSection={null}
+                  saving={false}
                   busyKey={null}
                   checkingAccountId={null}
                   isMobile={false}
@@ -4763,10 +4740,7 @@ describe("AccountAuthDialog P0-11 status-read resilience & MarketInstallPanel er
                   onDraftChange={(updater) => { latestDraft = updater(latestDraft); }}
                   onCreateSave={() => {}}
                   onCancelCreate={() => {}}
-                  onSaveSection={() => {}}
-                  onResetSection={() => {}}
-                  onSaveUserTags={async () => {}}
-                  onJumpBase={() => {}}
+                      onJumpBase={() => {}}
                   onRefreshAccountStatus={() => {}}
                   onReloadAccounts={() => {}}
                   onCopy={() => {}}

@@ -664,6 +664,9 @@ body {
   display: flex;
   flex-direction: column;
 }
+.sky-settings-scroll-savebar > .sp-standalone-settings {
+  flex: 1 0 auto;
+}
 .sky-settings-actions {
   display: flex;
   flex-wrap: wrap;

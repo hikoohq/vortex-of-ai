@@ -23,6 +23,7 @@ import {
   StandaloneSettingsPanel,
   StatusBadge,
   formatVortexError,
+  useDefaultWorkspacesDirDraft,
   usePaperToast,
   useUiBridge,
   useUiEvent,
@@ -218,6 +219,7 @@ function GeneralSettingsTab({
 }) {
   useUiLocale();
   const { preferences, setPreferences } = useUiPreferences();
+  const wsDirDraft = useDefaultWorkspacesDirDraft();
 
   const startupLanding: StartupLanding = preferences.startupLanding ?? "catalog";
   const sendShortcut: SendShortcut = preferences.sendShortcut ?? "enter";
@@ -238,7 +240,7 @@ function GeneralSettingsTab({
   };
 
   return (
-    <div className="paper-scroll-body">
+    <div className="paper-scroll-body sky-settings-scroll-savebar">
       <div className="paper-settings sp-standalone-settings">
         <div className="paper-settings-row" data-setting-row="startupLanding">
           <h2>{tr("sky.settings.landingTitle", "启动默认落点")}</h2>
@@ -424,7 +426,7 @@ function GeneralSettingsTab({
 
         <QuotaAutoRefreshSettingRow />
 
-        <DefaultWorkspacesDirSettingRow />
+        <DefaultWorkspacesDirSettingRow draft={wsDirDraft} />
 
         <DefaultTerminalSettingRow />
 
@@ -469,6 +471,18 @@ function GeneralSettingsTab({
           </fieldset>
         </div>
       </div>
+      <PageSaveBar
+        mode="edit"
+        dirty={wsDirDraft.dirty}
+        saving={wsDirDraft.saving}
+        dirtySections={
+          wsDirDraft.dirty ? [{ id: "default-workspaces-dir", label: wsDirDraft.heading }] : undefined
+        }
+        errorText={wsDirDraft.errorText}
+        changeToken={wsDirDraft.changeToken}
+        onSave={() => void wsDirDraft.save()}
+        onReset={wsDirDraft.reset}
+      />
     </div>
   );
 }

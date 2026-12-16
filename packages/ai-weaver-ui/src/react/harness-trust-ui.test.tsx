@@ -225,7 +225,7 @@ function baseDetailProps(harness: HarnessEntry): ComponentProps<typeof HarnessBa
     harness, adapters: ADAPTERS, derivedChildren: [], issues: [], notice: null, busyKey: null,
     nativeAssets: null, nativeLoading: false, nativeBusy: false, isMobile: false,
     onBack: noop, onApprove: noop, onSaved: noopAsync, onRequestRemove: noop,
-    onToggleNativeOptions: noop, onSyncNative: noop, onRefreshQuota: noop,
+    onSyncNative: noop, onRefreshQuota: noop,
     onAccountsChanged: noop, onDirtyChange: noop, onSelectDerived: noop,
     onCreateDerived: noop, onLaunch: noop, onOpenDesktop: noop, onOpenShellDebug: noop,
   };
@@ -238,7 +238,7 @@ function detailPaneProps(selected: HarnessEntry): ComponentProps<typeof HarnessD
     adapters: ADAPTERS, issues: [], notice: null, busyId: null, nativeAssets: null,
     nativeLoading: false, nativeBusy: false, isMobile: false, actionButtons: null,
     onBack: noop, onApprove: noop, onSaved: noopAsync, onRequestRemove: noop,
-    onToggleNativeOptions: noop, onSyncNative: noop,
+    onSyncNative: noop,
   };
 }
 
@@ -553,6 +553,89 @@ describe("harness trust UI contracts and anti-tamper UX", () => {
       });
 
       await act(async () => { root.unmount(); });
+    });
+  });
+
+  it("B05: HarnessBaseDetail ignores stale nativeAssets from harness A when editing harness B", async () => {
+    await withFakeDom(async ({ container, document }) => {
+      const harnessB = makeHarness({
+        id: "harness-b",
+        name: "Harness B",
+        label: "Harness B",
+        granted: true,
+        approvalState: "granted",
+        shareNativeAssets: false,
+        nativeExtensions: false,
+      });
+      const staleAssetsA = {
+        id: "harness-a",
+        targetId: "codex-cli",
+        supported: true,
+        isolatedProfile: true,
+        shareNativeAssets: true,
+        nativeExtensions: true,
+        skills: [],
+        mcps: [],
+        plugins: [],
+        warnings: [],
+      };
+      const savedPayloads: Array<Record<string, unknown>> = [];
+      const { bridge } = createMockBridge(async (method, params) => {
+        if (method === "harnesses.save") {
+          savedPayloads.push(params ?? {});
+          return { ...harnessB, label: String(params?.label ?? harnessB.label), name: String(params?.label ?? harnessB.name) };
+        }
+        if (method === "harnessAccounts.list") return { accounts: [] };
+        return {};
+      });
+      let dirtyFlag = false;
+      const root = createRoot(container as unknown as Element);
+      try {
+        await act(async () => {
+          root.render(
+            <UiBridgeProvider bridge={bridge} scrollbars="native">
+              <HarnessBaseDetail
+                {...baseDetailProps(harnessB)}
+                nativeAssets={staleAssetsA}
+                onDirtyChange={(d) => { dirtyFlag = d; }}
+              />
+            </UiBridgeProvider>,
+          );
+          await Promise.resolve();
+          await Promise.resolve();
+        });
+
+        assert.equal(dirtyFlag, false, "stale nativeAssets from harness A must not mark harness B dirty");
+
+        // Edit only label on harness B and save via bottom PageSaveBar (2-click confirm default)
+        const labelInput = document.body.findAll(
+          (el) => el.tagName === "INPUT" && (el as unknown as { value?: string }).value === "Harness B",
+        )[0];
+        assert.ok(labelInput, "label input should render");
+        await act(async () => {
+          (reactProps(labelInput)?.onChange as (e: { target: { value: string } }) => void)({ target: { value: "Harness B Renamed" } });
+        });
+        assert.equal(dirtyFlag, true);
+
+        const saveBtn = document.body.findAll((el) => el.getAttribute("data-action") === "page-save")[0];
+        assert.ok(saveBtn, "PageSaveBar save button should render");
+        await act(async () => {
+          (reactProps(saveBtn)?.onClick as () => void)();
+        });
+        await act(async () => {
+          (reactProps(saveBtn)?.onClick as () => void)();
+          await Promise.resolve();
+          await Promise.resolve();
+        });
+
+        assert.equal(savedPayloads.length, 1);
+        assert.equal(savedPayloads[0]?.id, "harness-b");
+        assert.equal(savedPayloads[0]?.label, "Harness B Renamed");
+        assert.equal("shareNativeAssets" in (savedPayloads[0] ?? {}), false, "untouched native options must not be overwritten by stale A assets");
+        assert.equal("nativeExtensions" in (savedPayloads[0] ?? {}), false);
+      } finally {
+        await act(async () => { root.unmount(); });
+      }
     });
   });
 });

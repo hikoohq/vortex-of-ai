@@ -1179,6 +1179,7 @@ export const DEFAULT_MESSAGES: MessageBundle = {
   "shared.identity.issue.loginUnsupportedText": { "zh-CN": "引擎 {targetId} 暂不支持独立官方账号池。", en: "Engine {targetId} does not support isolated official account pools yet." },
   "shared.identity.issue.defaultText": { "zh-CN": "请核对身份配置并重新保存。", en: "Review the identity configuration and save again." },
   "shared.identity.saved": { "zh-CN": "身份配置已保存。", en: "Identity configuration saved." },
+  "shared.identity.savedNamed": { "zh-CN": "身份「{name}」配置已保存。", en: "Identity “{name}” saved." },
   "shared.identity.created": { "zh-CN": "已创建派生身份「{name}」。", en: "Derived identity “{name}” created." },
   "shared.identity.copied": { "zh-CN": "已复制身份「{name}」。", en: "Identity “{name}” duplicated." },
   "shared.identity.removed": { "zh-CN": "已删除派生身份。", en: "Derived identity removed." },
