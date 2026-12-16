@@ -31,6 +31,7 @@ import {
   TERMINAL_HOST_EVENTS,
   notSupported,
   type ChannelStatusResponse,
+  type PluginLogger,
   type RpcCallContext,
   type TerminalDataEvent,
   type TerminalExitEvent,
@@ -57,6 +58,7 @@ import { PtyManager } from "./pty-manager.js";
 import type { TerminalPeer } from "./pty-session.js";
 import { createSecretaryDelegate } from "./secretary-delegate.js";
 import { usageDirectories } from "./usage-dirs.js";
+import { defaultLogger, withRpcInternalLogging } from "./plugin-logger.js";
 
 const MAX_SOCKET_BACKLOG_BYTES = 4 * 1024 * 1024;
 const DROPPABLE_HARNESS_EVENT_TYPES = new Set(["text-delta", "reasoning-delta"]);
@@ -76,8 +78,9 @@ export async function startThroneDaemon(
   options: { home?: string; officialKey?: string; adapterPackages?: string[];
     version?: string;
     revocationAuthority?: string; marketOrigin?: string; openMarketBrowser?: (url: string) => Promise<void>;
-    idleTimeoutMs?: number; adapterIdleTimeoutMs?: number } = {},
+    idleTimeoutMs?: number; adapterIdleTimeoutMs?: number; logger?: PluginLogger } = {},
 ) {
+  const rpcLogger = options.logger ?? defaultLogger("daemon");
   const version = semver.valid(options.version?.trim() || process.env.HIKOO_APP_VERSION?.trim()) ?? undefined;
   const paths = await servicePaths(options.home);
   const lock = await takeDaemonLock(paths);
@@ -579,7 +582,7 @@ export async function startThroneDaemon(
         pty.detachPeer({ connectionId });
         if (shellPeers.delete(socket) && shellPeers.size === 0) pty.detach();
       });
-      peer.onRequest("auth", async (p) => {
+      peer.onRequest("auth", withRpcInternalLogging(rpcLogger, () => ({ method: "auth", callerRole: role }), async (p) => {
         if (authenticated) throw failedPrecondition("Incompatible handshake.");
         if (p.protocol !== protocolMajor)
           throw failedPrecondition("Incompatible handshake.", { code: "PROTOCOL_INCOMPATIBLE" });
@@ -606,16 +609,18 @@ export async function startThroneDaemon(
         authenticated = true;
         clearTimeout(timer);
         return true;
-      });
+      }));
       function handle(method: string, fn: (p: Record<string, unknown>) => unknown, admin = false) {
-        peer.onRequest(method, async (p) => {
+        peer.onRequest(method, withRpcInternalLogging(rpcLogger, p => ({
+          method, targetPlugin: p.id, targetCapability: p.capability, targetMethod: p.method, callerRole: role,
+        }), async (p) => {
           if (!authenticated || (admin && (role === "cli" || role === "member")))
             throw forbidden("Insufficient service authority.");
           if (role === "member") {
             member = (await memberKeys!.authorize(member!.recordId, memberKey, method, p)).member;
           }
           return fn(p);
-        });
+        }));
       }
       function caller(p: Record<string, unknown>): RpcCallContext {
         if (role === "member") return { callerId: cliId, callerKind: "member", member };

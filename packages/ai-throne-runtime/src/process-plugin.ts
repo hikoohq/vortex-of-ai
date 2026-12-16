@@ -13,6 +13,7 @@ import {
 import { buildIsolatedEnv, JsonRpcPeer, LineTransport, redactLogText, runProcess, spawnOwned, stopOwned, unpackedPath } from "@hikoo-core/ai-tide-core";
 import { communityCli, communityWorker, needsCommunitySandbox, type CommunityScope } from "./community-sandbox.js";
 import { fetchCommunity } from "./community-egress.js";
+import { flushProcessLog, withRpcInternalLogging } from "./plugin-logger.js";
 import { isTurnRpc } from "./turn-rpc.js";
 
 export interface ProcessPluginOptions {
@@ -91,6 +92,7 @@ export async function spawnProcessPlugin(
     const tag = /^\[(DEBUG|INFO|WARN|ERROR)\]\s+/.exec(line);
     const level = tag ? tag[1].toLowerCase() as keyof PluginContext["logger"] : "warn";
     options.context.logger[level](redactLogText(tag ? line.slice(tag[0].length) : line), { source: "stderr" });
+    if (level === "error") flushProcessLog();
   };
   const flushStderr = () => {
     if (!stderrBuf) return;
@@ -121,11 +123,14 @@ export async function spawnProcessPlugin(
   const peer = new JsonRpcPeer(transport, {
     defaultTimeoutMs: options.timeoutMs ?? 120_000,
   });
+  const handle = (method: string, fn: RpcHandler) => peer.onRequest(method, withRpcInternalLogging(options.context.logger, p => ({
+    method, targetPlugin: p.pluginId, targetCapability: p.capability, targetMethod: p.method,
+  }), fn));
 
   const ownedCli = new Map<AbortController, ReturnType<typeof runProcess>>();
   const outgoing = new Set<AbortController>();
   let closing = false;
-  peer.onRequest("host.fetchCommunity", async params => {
+  handle("host.fetchCommunity", async params => {
     const scope = options.community;
     if (closing || !scope?.alive() || !scope.egressHosts.length) throw forbidden("Community HTTPS is unavailable for this worker.");
     const abort = new AbortController();
@@ -133,7 +138,7 @@ export async function spawnProcessPlugin(
     try { return await fetchCommunity(params, scope.egressHosts, abort.signal); }
     finally { outgoing.delete(abort); }
   });
-  peer.onRequest("host.execApprovedCli", async ({ file, args, cwd, timeoutMs }) => {
+  handle("host.execApprovedCli", async ({ file, args, cwd, timeoutMs }) => {
     const scope = options.community;
     if (closing || !scope?.alive() || !scope.cli || typeof file !== "string" ||
       !Array.isArray(args) || args.length > 128 || !args.every(arg => typeof arg === "string" && arg.length <= 65_536) ||
@@ -167,7 +172,7 @@ export async function spawnProcessPlugin(
   const channel = options.community && options.manifest.kind === "capability";
   const permitted = (cap: string) => !options.community || channel && (cap === "channel.bridge" || cap === "hikoo.core");
   const available = () => options.context.host.listCapabilities().filter(cap => permitted(cap.name));
-  peer.onRequest("host.callCapability", async (params) => {
+  handle("host.callCapability", (params) => {
     const capability = String(params.capability ?? "");
     const method = String(params.method ?? "");
     const innerParams =
@@ -192,8 +197,8 @@ export async function spawnProcessPlugin(
       pluginId ? { pluginId } : undefined,
     );
   });
-  peer.onRequest("host.listCapabilities", available);
-  peer.onRequest("host.listCapabilityProviders", (params) => {
+  handle("host.listCapabilities", available);
+  handle("host.listCapabilityProviders", (params) => {
     const capability = String(params.capability ?? "");
     return permitted(capability) ? options.context.host.listCapabilityProviders(capability) : [];
   });

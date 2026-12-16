@@ -4,7 +4,7 @@ import {
 } from "node:fs";
 import { dirname, join } from "node:path";
 import { inspect } from "node:util";
-import type { PluginLogger } from "@hikoo-core/ai-law-contracts";
+import { isVortexError, type PluginLogger, type RpcHandler } from "@hikoo-core/ai-law-contracts";
 import { redactLogText, hikooEnv } from "@hikoo-core/ai-tide-core";
 
 const flushIntervalMs = 32;
@@ -121,8 +121,80 @@ export function configureProcessLogFile(privateRoot: string, name?: string) {
 }
 
 export function formatPluginLogText(message: string, meta?: Record<string, unknown>): string {
-  const text = meta ? `${message} ${inspect(meta, { breakLength: Infinity, customInspect: false })}` : message;
+  const text = meta ? `${message} ${inspect(meta, {
+    breakLength: Infinity, customInspect: false,
+    ...(meta.rpcCode === "INTERNAL" && { maxStringLength: Infinity }),
+  })}` : message;
   return redactLogText(text).replace(/[\r\n\u2028\u2029]+/g, " ");
+}
+
+type RpcLogContext = {
+  method: string; targetPlugin?: unknown; targetCapability?: unknown; targetMethod?: unknown; callerRole?: unknown;
+};
+
+export function sanitizeRpcContextValue(value: unknown): string | undefined {
+  if (typeof value !== "string") return undefined;
+  return redactLogText(value).split("?", 1)[0].replace(/[\x00-\x1f\x7f\u2028\u2029]+/g, " ").slice(0, 160);
+}
+
+type RpcErrorFields = {
+  message?: unknown; name?: unknown; stack?: unknown; code?: unknown; detailCode?: unknown;
+  details?: { code?: unknown; sysCode?: unknown }; cause?: unknown;
+};
+const errorFields = (value: unknown) =>
+  value !== null && typeof value === "object" ? value as RpcErrorFields : undefined;
+
+export function logRpcInternalError(
+  logger: Pick<PluginLogger, "error">,
+  { method, targetPlugin, targetCapability, targetMethod, callerRole }: RpcLogContext,
+  error: unknown,
+): void {
+  try {
+    if (isVortexError(error) && error.code !== "INTERNAL") return;
+    const fields = errorFields(error), cause = errorFields(fields?.cause), rootCause = errorFields(cause?.cause);
+    const code = fields?.detailCode ?? fields?.details?.code ?? fields?.details?.sysCode ??
+      fields?.code ?? cause?.code ?? rootCause?.code ?? fields?.name;
+    const message = typeof fields?.message === "string" ? fields.message
+      : fields || typeof error === "function" ? "Non-Error value thrown." : String(error);
+    const stack = [fields?.stack, cause?.stack, rootCause?.stack]
+      .filter((value): value is string => typeof value === "string").join("\nCaused by: ");
+    const meta: Record<string, unknown> = {
+      rpcCode: "INTERNAL",
+      errorCode: sanitizeRpcContextValue(typeof code === "number" ? String(code) : code) ?? "INTERNAL",
+    };
+    const replacements: [string, string][] = [];
+    for (const [key, value] of Object.entries({ method, targetPlugin, targetCapability, targetMethod, callerRole })) {
+      const safe = sanitizeRpcContextValue(value);
+      if (typeof value !== "string" || safe === undefined) continue;
+      meta[key] = safe;
+      if (safe !== value) replacements.push([value, safe]);
+    }
+    // V8 also includes method names in stack frame aliases.
+    const redact = (text: string) => {
+      for (const [raw, safe] of replacements) text = text.replaceAll(raw, () => safe);
+      return redactLogText(text);
+    };
+    meta.message = redact(message);
+    if (stack) meta.stack = redact(stack);
+    try { logger.error("RPC internal error", meta); }
+    finally { flushProcessLog(); }
+  } catch {
+    // Log failures cannot alter the original RPC error.
+  }
+}
+
+export function withRpcInternalLogging(
+  logger: Pick<PluginLogger, "error">,
+  context: (params: Record<string, unknown>) => RpcLogContext,
+  handle: RpcHandler,
+): RpcHandler {
+  return async (params, caller) => {
+    try { return await handle(params, caller); }
+    catch (error) {
+      logRpcInternalError(logger, context(params), error);
+      throw error;
+    }
+  };
 }
 
 export function defaultLogger(pluginId: string): PluginLogger {

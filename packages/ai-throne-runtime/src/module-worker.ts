@@ -14,10 +14,11 @@ import {
   type PluginLogger,
   type PluginModule,
   type RpcCallContext,
+  type RpcHandler,
 } from "@hikoo-core/ai-law-contracts";
 import { string as nonEmptyString } from "@hikoo-core/ai-scroll-spec";
 import { isPathWithin, JsonRpcPeer, LineTransport } from "@hikoo-core/ai-tide-core";
-import { formatPluginLogText } from "./plugin-logger.js";
+import { formatPluginLogText, withRpcInternalLogging } from "./plugin-logger.js";
 import { gatewayWizardTimeoutMs, isTurnRpc } from "./turn-rpc.js";
 
 const peer = new JsonRpcPeer(
@@ -41,6 +42,12 @@ const logger: PluginLogger = {
   error: (message, meta) => writeLog("ERROR", message, meta),
 };
 let instance: PluginInstance | undefined;
+let activePluginId: string | undefined;
+function handle(method: string, fn: RpcHandler) {
+  peer.onRequest(method, withRpcInternalLogging(logger, p => ({
+    method, targetPlugin: method === "plugin.activate" ? p.pluginId : activePluginId, targetMethod: p.method,
+  }), fn));
+}
 type Registry = {
   capabilities: CapabilityDeclaration[];
   providers: Record<string, CapabilityProviderInfo[]>;
@@ -53,7 +60,7 @@ const listeners = new Map<string, Set<(payload: unknown) => void>>();
 peer.onNotification("host.event", ({ topic, payload }) => {
   if (typeof topic === "string") for (const fn of listeners.get(topic) ?? []) fn(payload);
 });
-peer.onRequest("plugin.activate", async (p) => {
+handle("plugin.activate", async (p) => {
   if (instance) throw invalidArgument("Plugin already active.");
   const module = nonEmptyString(p.module, "module"), pluginId = nonEmptyString(p.pluginId, "pluginId");
   const homeDir = nonEmptyString(p.homeDir, "homeDir"), dataDir = nonEmptyString(p.dataDir, "dataDir");
@@ -124,15 +131,16 @@ peer.onRequest("plugin.activate", async (p) => {
       },
     },
   };
+  activePluginId = pluginId;
   instance = await mod.activate(context);
   return { methods: Object.keys(instance.methods ?? {}), uiUrl: instance.uiUrl };
 });
-peer.onRequest("plugin.call", async ({ method, params, context }) => {
+handle("plugin.call", ({ method, params, context }) => {
   if (!instance?.methods || typeof method !== "string" || !Object.hasOwn(instance.methods, method))
     throw notSupported("Unknown plugin method.");
   return instance.methods[method](params as Record<string, unknown>, context as RpcCallContext);
 });
-peer.onRequest("plugin.dispose", async () => {
+handle("plugin.dispose", async () => {
   const current = instance;
   instance = undefined;
   await current?.dispose?.();
