@@ -31,7 +31,6 @@ import {
   TERMINAL_HOST_EVENTS,
   notSupported,
   type ChannelStatusResponse,
-  type PluginLogger,
   type RpcCallContext,
   type TerminalDataEvent,
   type TerminalExitEvent,
@@ -78,9 +77,9 @@ export async function startThroneDaemon(
   options: { home?: string; officialKey?: string; adapterPackages?: string[];
     version?: string;
     revocationAuthority?: string; marketOrigin?: string; openMarketBrowser?: (url: string) => Promise<void>;
-    idleTimeoutMs?: number; adapterIdleTimeoutMs?: number; logger?: PluginLogger } = {},
+    idleTimeoutMs?: number; adapterIdleTimeoutMs?: number } = {},
 ) {
-  const rpcLogger = options.logger ?? defaultLogger("daemon");
+  const rpcLogger = defaultLogger("daemon");
   const version = semver.valid(options.version?.trim() || process.env.HIKOO_APP_VERSION?.trim()) ?? undefined;
   const paths = await servicePaths(options.home);
   const lock = await takeDaemonLock(paths);

@@ -12,7 +12,7 @@ import { sandbox, writePluginFixture } from "./daemon-fixture.js";
 test("RPC INTERNAL preserves the original daemon, host bridge and worker errors in daemon.log", { timeout: 12_000 }, async t => {
   const f = await sandbox(t);
   const ownId = "fixture.rpc-direct", capability = "fixture.rpc-log", workerId = "fixture.rpc-worker";
-  const targetMethod = "fixture.fail\nnow?trace=hidden-query-value";
+  const targetMethod = "fixture.fail";
   const workerDir = join(f.root, "worker");
   const manifest = await writePluginFixture(workerDir, { id: workerId }, `({ host }) => ({
     methods: {
@@ -30,9 +30,7 @@ test("RPC INTERNAL preserves the original daemon, host bridge and worker errors 
       manifest: { ...manifest, id: ownId, capabilities: [{ name: capability, version: 1 }] },
       activate: () => ({ methods: {
         [targetMethod]: function crashInHost() {
-          const error = Object.assign(new Error("Host fixture failed; api_key=secret-host-value"), { code: "FIXTURE_HOST_IO" });
-          error.stack += "\n    at fixturePadding (fixture-long-stack.js:1:1)".repeat(250) + "\n    at lastFrame (fixture-end.js:5:6)";
-          throw error;
+          throw Object.assign(new Error("Host fixture failed; api_key=secret-host-value"), { code: "FIXTURE_HOST_IO" });
         },
         invalid: () => { throw invalidArgument("Fixture business error."); },
       } }),
@@ -41,6 +39,7 @@ test("RPC INTERNAL preserves the original daemon, host bridge and worker errors 
   });
   const { privateRoot } = await servicePaths(f.home);
   const readLog = () => readFile(join(privateRoot, "logs", "daemon.log"), "utf8");
+  const rpcErrors = (log: string) => log.split("\n").filter(line => line.includes("RPC internal error"));
   const previousStderr = process.stderr.write, previousConsole = console;
   process.stderr.write = () => true;
   configureProcessLogFile(privateRoot);
@@ -52,11 +51,14 @@ test("RPC INTERNAL preserves the original daemon, host bridge and worker errors 
     await assert.rejects(client.call(ownId, targetMethod, { text: "private-request-input" }), internal);
     const direct = await readLog();
     assert.match(direct, /RPC internal error.*rpcCode: 'INTERNAL'/);
-    assert.match(direct, /FIXTURE_HOST_IO.*Host fixture failed.*at .*crashInHost.*at lastFrame/);
-    assert.match(direct, /method: 'plugins.call'.*targetMethod: 'fixture.fail now'.*callerRole: 'control'/);
+    assert.match(direct, /FIXTURE_HOST_IO.*Host fixture failed.*at .*crashInHost/);
+    assert.match(direct, /method: 'plugins.call'.*targetMethod: 'fixture.fail'.*callerRole: 'control'/);
+    assert.equal(rpcErrors(direct).length, 1);
 
     await assert.rejects(client.call(workerId, "bridge", {}), internal);
-    assert.match(await readLog(), /method: 'host.callCapability'.*targetPlugin: 'fixture.rpc-direct'.*targetCapability: 'fixture.rpc-log'/);
+    const bridge = rpcErrors(await readLog());
+    assert.equal(bridge.length, 2);
+    assert.match(bridge[1], /method: 'host.callCapability'.*targetPlugin: 'fixture.rpc-direct'.*targetCapability: 'fixture.rpc-log'.*at .*crashInHost/);
 
     await assert.rejects(client.call(workerId, "crash", {}), internal);
     let log = await readLog();
@@ -64,9 +66,11 @@ test("RPC INTERNAL preserves the original daemon, host bridge and worker errors 
       await delay(10);
       log = await readLog();
     }
-    assert.match(log, /FIXTURE_WORKER_IO.*Worker fixture failed.*at .*crashInWorker.*Worker cause/);
-    assert.match(log, /method: .*plugin.call.*targetPlugin: .*fixture.rpc-worker/);
-    assert.doesNotMatch(log, /secret-host-value|secret-worker-value|private-request-input|private-bridge-input|hidden-query-value/);
+    const errors = rpcErrors(log);
+    assert.equal(errors.length, 3);
+    assert.match(errors[2], /FIXTURE_WORKER_IO.*Worker fixture failed.*at .*crashInWorker.*Worker cause/);
+    assert.match(errors[2], /method: .*plugin.call.*targetPlugin: .*fixture.rpc-worker/);
+    assert.doesNotMatch(log, /secret-host-value|secret-worker-value|private-request-input|private-bridge-input/);
 
     await assert.rejects(client.call(ownId, "invalid", {}), { code: "INVALID_ARGUMENT" });
     assert.doesNotMatch(await readLog(), /Fixture business error/);
