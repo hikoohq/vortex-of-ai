@@ -24,6 +24,7 @@ import { useUiBridge, useUiEvent } from "../bridge.js";
 import { formatVortexError } from "../errors.js";
 import { formatHarnessSavedNotice } from "../harness-detail.js";
 import { formatAccountError, formatAccountStatusRefresh } from "../account-auth-dialog.js";
+import { usePaperToast } from "../paper-toast.js";
 import type {
   DiscoveredHarnessItem,
   HarnessAdapterSummary,
@@ -51,6 +52,7 @@ import {
   buildIdentityCreateDocument,
   buildIdentitySectionDocument,
   createDraftFromIdentity,
+  formatDesktopLaunchNotice,
   formatIdentityError,
   getIdentityParentHarnessId,
   identityRefKey,
@@ -60,6 +62,7 @@ import {
   mergeSavedSectionDraft,
   normalizeWorkbenchItem,
   readIdentityUserTags,
+  resolveEffectiveHarnessCapabilities,
   type IdentityCatalogResponse,
   type IdentityDraft,
   type IdentityEditSection,
@@ -165,6 +168,7 @@ export function useIdentityWorkbenchController(options: {
 }) {
   const { active = true, initialRef, refreshKey = 0, onChanged } = options;
   const bridge = useUiBridge();
+  const toast = usePaperToast();
 
   const [harnesses, setHarnesses] = useState<HarnessEntry[]>([]);
   const [adapters, setAdapters] = useState<HarnessAdapterSummary[]>([]);
@@ -172,6 +176,7 @@ export function useIdentityWorkbenchController(options: {
   const [tools, setTools] = useState<IdentityToolSummary[]>([]);
   const [gateways, setGateways] = useState<IdentityGatewaySummary[]>([]);
   const [adapterCapabilities, setAdapterCapabilities] = useState<Record<string, AdapterCapabilitySummary>>({});
+  const [harnessCapabilities, setHarnessCapabilities] = useState<Record<string, AdapterCapabilitySummary>>({});
   const [catalogIssues, setCatalogIssues] = useState<Array<{ kind?: string; file: string; message: string }>>([]);
   const [accounts, setAccounts] = useState<HarnessAccountSummary[]>([]);
   const [harnessQuotas, setHarnessQuotas] = useState<UnifiedQuotaSnapshot[]>([]);
@@ -340,6 +345,7 @@ export function useIdentityWorkbenchController(options: {
         if (Array.isArray(catalogRes.value.tools)) setTools(catalogRes.value.tools);
         if (Array.isArray(catalogRes.value.gateways)) setGateways(catalogRes.value.gateways);
         if (catalogRes.value.adapterCapabilities) setAdapterCapabilities(catalogRes.value.adapterCapabilities);
+        setHarnessCapabilities(catalogRes.value.harnessCapabilities ?? {});
       } else if (harnessRes.status === "rejected") {
         setNotice({ tone: "error", text: formatIdentityError(catalogRes.reason) });
       }
@@ -714,10 +720,17 @@ export function useIdentityWorkbenchController(options: {
     (harnessId: string) => {
       const matched = harnessesRef.current.find((h) => h.id === harnessId);
       if (!matched) return false;
-      const cap = adapterCapabilities[matched.targetId] ?? adaptersByTarget.get(matched.targetId)?.capabilities;
+      const cap = resolveEffectiveHarnessCapabilities({
+        harnessId: matched.id,
+        targetId: matched.targetId,
+        harness: matched,
+        harnessCapabilities,
+        adapterCapabilities,
+        adaptersByTarget,
+      });
       return cap?.contextWindowOverride === true;
     },
-    [adapterCapabilities, adaptersByTarget],
+    [adapterCapabilities, adaptersByTarget, harnessCapabilities],
   );
 
   const saveDerivedSection = useCallback(
@@ -1320,20 +1333,20 @@ export function useIdentityWorkbenchController(options: {
     async (ref: CoreIdentityRef) => {
       if (!bridge || busyKey) return;
       setBusyKey("desktop");
-      setNotice(null);
       try {
         const res = await bridge.invoke<HarnessOpenDesktopResult>("locations.openDesktop", ref);
         if (res?.opened === false) {
           throw new Error(tr("shared.launch.errDesktopOpenFailed", "未能打开原生桌面端，请检查本机客户端是否可用。"));
         }
-        setNotice({ tone: "ok", text: tr("shared.identity.desktopOpened", "已在原生桌面端打开。") });
+        const feedback = formatDesktopLaunchNotice(res ?? {});
+        toast.push({ id: "idw-desktop-launch", tone: feedback.tone, text: feedback.text });
       } catch (error) {
-        setNotice({ tone: "error", text: formatIdentityError(error) });
+        toast.push({ id: "idw-desktop-launch", tone: "error", text: formatIdentityError(error) });
       } finally {
         setBusyKey(null);
       }
     },
-    [bridge, busyKey],
+    [bridge, busyKey, toast],
   );
 
   const openBrowserForIdentity = useCallback(
@@ -1364,17 +1377,24 @@ export function useIdentityWorkbenchController(options: {
     async (ref: CoreIdentityRef) => {
       if (!bridge || busyKey) return;
       setBusyKey("shell-debug");
-      setNotice(null);
       try {
         await bridge.invoke("locations.openTerminal", ref);
-        setNotice({ tone: "ok", text: tr("shared.identity.shellDebugOpened", "已打开纯 Shell 调试环境。") });
+        toast.push({
+          id: "idw-shell-debug",
+          tone: "ok",
+          text: tr("shared.identity.shellDebugOpened", "已打开纯 Shell 调试环境。"),
+        });
       } catch (error) {
-        setNotice({ tone: "error", text: formatIdentityError(error) });
+        toast.push({
+          id: "idw-shell-debug",
+          tone: "error",
+          text: formatIdentityError(error),
+        });
       } finally {
         setBusyKey(null);
       }
     },
-    [bridge, busyKey],
+    [bridge, busyKey, toast],
   );
 
   const counts = useMemo(() => {
@@ -1392,6 +1412,7 @@ export function useIdentityWorkbenchController(options: {
     adapters,
     adaptersByTarget,
     adapterCapabilities,
+    harnessCapabilities,
     identities,
     tools,
     gateways,

@@ -2,6 +2,7 @@ import { useCallback, useEffect, useId, useMemo, useRef, useState, type FormEven
 import {
   CORE_QUOTA_CHANGED_EVENT,
   HARNESS_ACCOUNTS_CHANGED_EVENT,
+  type AdapterCapabilitySummary,
   type HarnessAccountsChangedEvent,
   type HarnessAccountsListResult,
   type HarnessAccountSummary,
@@ -51,6 +52,7 @@ import { IdentityCoreSpecsBar } from "./IdentityCoreSpecsBar.js";
 import { quotaToDisplaySnapshot } from "./account-pool-view.js";
 import {
   resolveBaseCoreSpecs,
+  resolveEffectiveHarnessCapabilities,
   type IdentityLaunchRequest,
   type IdentityNoticeMessage,
   type IdentityWorkbenchItem,
@@ -63,6 +65,7 @@ export interface HarnessBaseDetailProps {
   /** Live quota snapshot merged from `quota.list` / `quota.changed`; falls back to `harness.quota`. */
   harnessQuota?: UnifiedQuotaSnapshot | null;
   adapters: readonly HarnessAdapterSummary[];
+  harnessCapabilities?: Readonly<Record<string, AdapterCapabilitySummary>>;
   derivedChildren: readonly IdentityWorkbenchItem[];
   issues: ReadonlyArray<{ kind?: string; file: string; message: string }>;
   notice: IdentityNoticeMessage | null;
@@ -148,6 +151,7 @@ export function HarnessBaseDetail({
   harness,
   harnessQuota,
   adapters,
+  harnessCapabilities,
   derivedChildren,
   issues,
   notice,
@@ -195,28 +199,46 @@ export function HarnessBaseDetail({
   const onDirtyChangeRef = useRef(onDirtyChange);
   onDirtyChangeRef.current = onDirtyChange;
 
-  const adapter = adapters.find((a) => a.targetId === harness.targetId);
+  const adaptersByTarget = useMemo(() => {
+    const map = new Map<string, HarnessAdapterSummary>();
+    for (const item of adapters) map.set(item.targetId, item);
+    return map;
+  }, [adapters]);
+
+  const adapter = adaptersByTarget.get(harness.targetId);
   const draftTargetId = formTargetId.trim();
   const draftTargetChanged = draftTargetId !== harness.targetId;
-  const draftAdapter = adapters.find((a) => a.targetId === draftTargetId);
+  const draftAdapter = adaptersByTarget.get(draftTargetId);
+  const effectiveCapabilities = useMemo(
+    () =>
+      resolveEffectiveHarnessCapabilities({
+        harnessId: harness.id,
+        targetId: harness.targetId,
+        harness,
+        harnessCapabilities,
+        adaptersByTarget,
+      }),
+    [adaptersByTarget, harness, harnessCapabilities],
+  );
   const adapterName = resolveAccountEngineName(harness.targetId, adapter?.displayName);
-  const supportsAccounts = Boolean(adapter?.capabilities?.identityLogin);
-  const supportsTui = supportsTuiLaunch(adapter?.capabilities);
-  const supportsDesktop = supportsDesktopLaunch(adapter?.capabilities);
-  const supportsDesktopDir = supportsDesktopDirectory(adapter?.capabilities);
-  const isDesktopEngine = adapter?.kind === "desktop" || harness.targetId.endsWith("-desktop");
+  const supportsAccounts = Boolean(effectiveCapabilities?.identityLogin);
+  const supportsTui = supportsTuiLaunch(effectiveCapabilities);
+  const supportsDesktop = supportsDesktopLaunch(effectiveCapabilities);
+  const supportsDesktopDir = supportsDesktopDirectory(effectiveCapabilities);
+  const isPureDesktopInstance = !supportsTui && supportsDesktop;
+  const isDesktopEngine = adapter?.kind === "desktop" || harness.targetId.endsWith("-desktop") || isPureDesktopInstance;
   const status = resolveBaseStatus(harness);
   const desktopLoginMeta = resolveDesktopLoginCardMeta(harness);
   const resolvedQuota = harnessQuota !== undefined ? harnessQuota : (harness.quota ?? null);
   const hasNativeQuota = hasVisibleQuota(resolvedQuota);
   const showNativeQuotaCard = hasNativeQuota || adapter?.supportsOfflineQuota === true;
-  const externalKeyConfig = adapter?.capabilities?.externalKeyConfig;
+  const externalKeyConfig = effectiveCapabilities?.externalKeyConfig;
   const isAutoModelsJsonKeygen =
     externalKeyConfig === "workbuddy-models-json" || externalKeyConfig === "codebuddy-models-json";
   const modelEffort = useModelAndEffortData({
     supplyMode: "native",
     harnessId: !draftTargetChanged && harness.available && status.key === "granted" ? harness.id : undefined,
-    capabilities: draftAdapter?.capabilities,
+    capabilities: draftTargetChanged ? draftAdapter?.capabilities : effectiveCapabilities,
   });
   const coreSpecs = useMemo(() => {
     void locale;
@@ -224,14 +246,14 @@ export function HarnessBaseDetail({
       engineName: adapterName,
       candidates: draftTargetChanged ? [] : modelEffort.candidates,
       discovered: draftTargetChanged ? null : modelEffort.discovered,
-      capabilities: adapter?.capabilities,
+      capabilities: effectiveCapabilities,
       defaultModel: harness.defaultModel,
       defaultReasoningEffort: harness.defaultReasoningEffort,
     });
   }, [
-    adapter?.capabilities,
     adapterName,
     draftTargetChanged,
+    effectiveCapabilities,
     harness.defaultModel,
     harness.defaultReasoningEffort,
     locale,
@@ -761,7 +783,7 @@ export function HarnessBaseDetail({
                   effortInheritLabel={cmodelTr("shared.cmodel.baseNativeDefault", "留空跟随引擎原生默认")}
                   candidates={modelEffort.candidates}
                   discovered={draftTargetChanged ? null : modelEffort.discovered}
-                  capabilities={draftAdapter?.capabilities}
+                  capabilities={draftTargetChanged ? draftAdapter?.capabilities : effectiveCapabilities}
                   loading={modelEffort.loading}
                   disabled={saving}
                 />

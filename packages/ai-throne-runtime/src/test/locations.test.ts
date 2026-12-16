@@ -3,7 +3,8 @@ import { lstat, mkdir, readFile, readdir, realpath, rename, rm, symlink, writeFi
 import { homedir } from "node:os";
 import { basename, delimiter, dirname, join } from "node:path";
 import { test } from "node:test";
-import { timeoutError, type HarnessLocationOptions, type HarnessOpenDesktopOptions, type HarnessOpenDesktopResult, type HarnessRecoverOptions } from "@hikoo-core/ai-law-contracts";
+import { timeoutError, type HarnessInstallationCapabilityOverride, type HarnessLocationOptions, type HarnessOpenDesktopOptions,
+  type HarnessOpenDesktopResult, type HarnessRecoverOptions } from "@hikoo-core/ai-law-contracts";
 import { createWorkspace, harnessPath, readGroup, workspacePaths, worktreePath, writeGroup, writeResource } from "@hikoo-core/ai-scroll-spec";
 import { quitMacApp, runProcess } from "@hikoo-core/ai-tide-core";
 import { writeLauncher } from "../locations.js";
@@ -359,10 +360,14 @@ test("desktop launch applies validated directories and reports a main-window lau
   assert.deepEqual(await core("locations.openDesktop", { workspaceId: "project", memberId: "lead" }, owner), response);
   assert.deepEqual(lastDirectory(), { cwd: actual, openDirectory: true });
 
-  Object.assign(adapter.capabilities, { openDesktopDirectory: false });
+  const probe = adapter.probe.bind(adapter);
+  let capabilities: HarnessInstallationCapabilityOverride = { openDesktopDirectory: false };
+  t.mock.method(adapter, "probe", async (entry: string) => ({ ...await probe(entry), capabilities }));
   assert.deepEqual(await open({ cwd: actual }), { opened: true, directoryApplied: false });
   assert.deepEqual(lastDirectory(), { cwd: homedir(), openDirectory: false });
   const launches = desktop.mock.callCount();
+  capabilities = { openDesktop: false };
+  await assert.rejects(open(), { code: "NOT_SUPPORTED" });
   for (const invalid of [{ cwd: "relative" }, { cwd: entryPath }, { cwd: join(root, "missing") },
     { workspaceId: "project" }, { memberId: "lead" }, { worktree: { memberId: "lead", repoId: "app" } }]) {
     await assert.rejects(open(invalid), { code: "INVALID_ARGUMENT" });

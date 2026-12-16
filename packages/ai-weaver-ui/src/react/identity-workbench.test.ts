@@ -12,6 +12,7 @@ import {
   createDraftFromIdentity,
   describeIdentityOverrides,
   evaluateIdentityPermissionSupport,
+  evaluateIdentitySupplyDiagnostics,
   evaluateQuickLaunchState,
   formatDesktopLaunchNotice,
   formatShortDirectoryName,
@@ -25,6 +26,7 @@ import {
   resolveBaseCoreSpecs,
   resolveDerivedCoreSpecs,
   resolveEffectiveContextSpec,
+  resolveEffectiveHarnessCapabilities,
   resolveHandoffResumeIds,
   resolveInheritedContextWindow,
   suggestForkedIdentityId,
@@ -657,9 +659,13 @@ describe("CliWorkbench pure session state", () => {
       "shared.tui.unsupportedHint",
       "shared.tui.resumeUnsupportedHint",
       "shared.tui.desktopOnlyBadge",
-      "shared.launch.targetDesktop",
-      "shared.launch.targetDesktopGatewayDisabled",
-      "shared.launch.targetDesktopAccountDisabled",
+      "shared.launch.fieldLaunchMode",
+      "shared.launch.fieldTerminalApp",
+      "shared.launch.modeCli",
+      "shared.launch.modeDesktop",
+      "shared.launch.modeCliHint",
+      "shared.launch.modeDesktopHint",
+      "shared.launch.externalTerminalOverrideHint",
       "shared.launch.unsupportedHint",
       "shared.launch.desktopGatewayBoundary",
       "shared.launch.desktopAccountBoundary",
@@ -690,7 +696,6 @@ describe("CliWorkbench pure session state", () => {
       "shared.launch.windowsExternalNotice",
       "shared.launch.windowsExternalNoticeGeneric",
       "shared.launch.windowsNoTerminalBlock",
-      "shared.launch.externalOverrideHint",
       "shared.launch.shellDebugExternal",
       "shared.cli.externalModePill",
       "shared.cli.windowsExternalBanner",
@@ -759,6 +764,11 @@ describe("UI craft CSS static red-line audit (identity-workbench.css + terminal.
           css.includes(':root[data-sp-reduced-motion="true"] .sp-idw-perm-card'),
           true,
           `${filename} must honor data-sp-reduced-motion="true" on .sp-idw-perm-card`,
+        );
+        assert.equal(
+          css.includes(".sp-iql-hint-slot"),
+          true,
+          `${filename} must style reserved .sp-iql-hint-slot for zero-jitter primary mode hints`,
         );
       }
     });
@@ -1092,5 +1102,175 @@ describe("R2 CLI launch card partitioning & R3A 4-core-specs resolution", () => 
     } finally {
       i18n.set(prev);
     }
+  });
+});
+
+describe("Per-install capability resolution & primary launch mode state", () => {
+  it("resolves harness capabilities with strict priority and cleans dependent flags", () => {
+    const adapterCaps = {
+      detect: true,
+      launch: true,
+      resume: true,
+      interrupt: true,
+      history: true,
+      mcp: true,
+      skills: true,
+      modelOverride: true,
+      isolatedProfile: true,
+      identityLogin: true,
+      openTui: true,
+      tuiResume: true,
+      openDesktop: true,
+      openDesktopDirectory: true,
+      supportedModelProtocols: ["openai-responses" as const],
+    };
+    const adaptersByTarget = new Map([["codex-cli", { capabilities: adapterCaps }]]);
+    const adapterCapabilities = {
+      "codex-cli": { openTui: true, tuiResume: true, openDesktop: true, openDesktopDirectory: true, supportedModelProtocols: ["openai-responses" as const] },
+    };
+    const harnessCapabilities = {
+      "codex-cli-only": { openTui: true, openDesktop: false, supportedModelProtocols: ["openai-responses" as const] },
+      "kimi-app": { openTui: false, openDesktop: true, openDesktopDirectory: false, supportedModelProtocols: [] },
+    };
+
+    // Priority: harness.capabilities > harnessCapabilities > adapterCapabilities > adaptersByTarget
+    const pureCliCodex = resolveEffectiveHarnessCapabilities({
+      harnessId: "codex-cli-only",
+      targetId: "codex-cli",
+      harnessCapabilities,
+      adapterCapabilities,
+      adaptersByTarget,
+    });
+    assert.equal(pureCliCodex?.openTui, true);
+    assert.equal(pureCliCodex?.openDesktop, false);
+    assert.equal(pureCliCodex?.openDesktopDirectory, false, "openDesktop=false must force openDesktopDirectory=false");
+    assert.equal(pureCliCodex?.identityLogin, true, "adapter-level metadata must still be preserved");
+
+    const kimiApp = resolveEffectiveHarnessCapabilities({
+      harnessId: "kimi-app",
+      targetId: "kimi-cli",
+      harnessCapabilities,
+      adapterCapabilities: {
+        "kimi-cli": { openTui: true, tuiResume: true, openDesktop: true, openDesktopDirectory: false, supportedModelProtocols: ["openai-chat"] },
+      },
+    });
+    assert.equal(kimiApp?.openTui, false);
+    assert.equal(kimiApp?.tuiResume, false, "openTui=false must force tuiResume=false");
+    assert.equal(kimiApp?.openDesktop, true);
+    assert.deepEqual(kimiApp?.supportedModelProtocols, []);
+
+    const entryOverride = resolveEffectiveHarnessCapabilities({
+      harnessId: "codex-cli-only",
+      targetId: "codex-cli",
+      harness: {
+        id: "codex-cli-only",
+        targetId: "codex-cli",
+        capabilities: {
+          openTui: true,
+          tuiResume: true,
+          openDesktop: true,
+          openDesktopDirectory: true,
+          modelOverride: true,
+          supportedModelProtocols: ["openai-responses"],
+        },
+      },
+      harnessCapabilities,
+      adapterCapabilities,
+      adaptersByTarget,
+    });
+    assert.equal(entryOverride?.openDesktop, true, "harness.capabilities takes highest precedence over harnessCapabilities");
+
+    // Per-install empty supportedModelProtocols rejects gateway binding in supply diagnostics
+    const kimiHarness: HarnessEntry = {
+      ...makeHarness("kimi-app", "kimi-cli", "Kimi (Kimi.app)"),
+      capabilities: {
+        openTui: false,
+        tuiResume: false,
+        openDesktop: true,
+        openDesktopDirectory: false,
+        modelOverride: false,
+        supportedModelProtocols: [],
+      },
+    };
+    const kimiAdapter = { targetId: "kimi-cli", displayName: "Kimi", capabilities: adapterCaps };
+    const diag = evaluateIdentitySupplyDiagnostics(
+      { ...createDraftFromIdentity("kimi-app"), supplyMode: "gateway", gateway: "gw-1" },
+      [kimiHarness],
+      new Map([["kimi-cli", kimiAdapter]]),
+      new Map([["gw-1", { id: "gw-1", name: "GW", protocol: "openai-responses", protocols: ["openai-responses"] }]]),
+      new Map(),
+    );
+    assert.equal(diag?.tone, "error");
+  });
+
+  it("exposes primaryMode and showPrimaryModeSwitch accurately across dual, pure-desktop, pure-cli, gateway, and handoff states", () => {
+    const base = {
+      hasTarget: true,
+      routeMode: "native" as const,
+      isHandoffResume: false,
+      isCombination: false,
+      preferredTerminal: "cli-workbench" as const,
+      selectedTarget: "cli-workbench" as const,
+    };
+
+    const dualCli = evaluateQuickLaunchState({
+      ...base,
+      capabilities: { openTui: true, tuiResume: true, openDesktop: true, openDesktopDirectory: true },
+    });
+    assert.deepEqual([dualCli.primaryMode, dualCli.showPrimaryModeSwitch], ["cli", true]);
+
+    const dualDesktop = evaluateQuickLaunchState({
+      ...base,
+      capabilities: { openTui: true, tuiResume: true, openDesktop: true, openDesktopDirectory: true },
+      selectedTarget: "native-desktop",
+    });
+    assert.deepEqual([dualDesktop.primaryMode, dualDesktop.showPrimaryModeSwitch], ["desktop", true]);
+
+    const dualGateway = evaluateQuickLaunchState({
+      ...base,
+      routeMode: "gateway",
+      capabilities: { openTui: true, tuiResume: true, openDesktop: true, openDesktopDirectory: true },
+      selectedTarget: "native-desktop",
+    });
+    assert.deepEqual(
+      [dualGateway.primaryMode, dualGateway.showPrimaryModeSwitch, dualGateway.desktopSelectable, dualGateway.desktopDisabledReason],
+      ["cli", true, false, "gateway"],
+    );
+
+    const pureCli = evaluateQuickLaunchState({
+      ...base,
+      capabilities: { openTui: true, tuiResume: true, openDesktop: false },
+    });
+    assert.deepEqual([pureCli.primaryMode, pureCli.showPrimaryModeSwitch], ["cli", false]);
+
+    const pureDesktop = evaluateQuickLaunchState({
+      ...base,
+      capabilities: { openTui: false, openDesktop: true, openDesktopDirectory: false },
+    });
+    assert.deepEqual([pureDesktop.primaryMode, pureDesktop.showPrimaryModeSwitch], ["desktop", false]);
+
+    const pureDesktopBlocked = evaluateQuickLaunchState({
+      ...base,
+      routeMode: "gateway",
+      capabilities: { openTui: false, openDesktop: true },
+    });
+    assert.deepEqual([pureDesktopBlocked.primaryMode, pureDesktopBlocked.showPrimaryModeSwitch], [null, false]);
+
+    const handoffDual = evaluateQuickLaunchState({
+      ...base,
+      isHandoffResume: true,
+      capabilities: { openTui: true, tuiResume: true, openDesktop: true },
+    });
+    assert.deepEqual([handoffDual.primaryMode, handoffDual.showPrimaryModeSwitch], ["cli", false]);
+
+    const loadingNonResume = evaluateQuickLaunchState({
+      ...base,
+      hasTarget: false,
+      capabilities: undefined,
+    });
+    assert.deepEqual(
+      [loadingNonResume.canTui, loadingNonResume.canDesktop, loadingNonResume.showCwdField, loadingNonResume.canLaunch, loadingNonResume.primaryMode],
+      [false, false, false, false, null],
+    );
   });
 });

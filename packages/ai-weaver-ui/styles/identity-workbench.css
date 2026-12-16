@@ -1485,6 +1485,18 @@
 }
 
 /* ── IdentityQuickLaunchDialog ── */
+.paper-drawer.sp-iql-dialog {
+  align-self: start;
+  margin-top: clamp(24px, 10vh, 96px);
+  max-height: min(82vh, calc(100vh - clamp(48px, 14vh, 136px)));
+}
+
+.paper-drawer-layer[data-scoped-portal="true"] > .paper-drawer.sp-iql-dialog {
+  align-self: start;
+  margin-top: clamp(16px, 8%, 72px);
+  max-height: calc(100% - clamp(32px, 12%, 96px));
+}
+
 .sp-iql-body {
   display: grid;
   gap: var(--sp-space-4, 16px);
@@ -1536,11 +1548,46 @@
   background: var(--sp-selected);
 }
 
+.sp-iql-identity-option > .sp-avatar-badge,
+.sp-iql-locked-card > .sp-avatar-badge,
+.sp-iql-identity-option > .sp-status,
+.sp-iql-locked-card > .sp-status {
+  flex: 0 0 auto;
+}
+
 .sp-iql-option-copy {
   display: grid;
   gap: 2px;
   flex: 1 1 auto;
   min-width: 0;
+}
+
+.sp-iql-mode-group {
+  display: grid;
+  gap: var(--sp-space-2, 8px);
+  min-width: 0;
+}
+
+.sp-iql-hint-slot {
+  display: flex;
+  align-items: flex-start;
+  box-sizing: border-box;
+  min-height: calc(2.9em + 14px);
+  padding: 6px 10px;
+  border: 1px solid var(--sp-line);
+  border-radius: var(--sp-radius-s);
+  background: var(--sp-paper-sunken);
+  color: var(--sp-ink-2);
+  font-size: var(--sp-text-data-small);
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+  min-width: 0;
+}
+
+.sp-iql-hint-slot.is-warn {
+  border-color: var(--sp-tone-waiting-border);
+  background: var(--sp-tone-waiting-soft);
+  color: var(--sp-tone-waiting-ink);
 }
 
 .sp-iql-env-fields {
@@ -1562,13 +1609,34 @@
   justify-content: space-between;
   gap: 8px;
   width: 100%;
+  min-width: 0;
 }
 
 .sp-iql-footer-start,
 .sp-iql-footer-end {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 8px;
+  min-width: 0;
+}
+
+@media (max-width: 639px) {
+  .paper-drawer.sp-iql-dialog {
+    margin-top: clamp(12px, 5vh, 36px);
+    max-height: min(86vh, calc(100vh - clamp(24px, 8vh, 60px)));
+  }
+}
+
+@media (max-width: 440px) {
+  .sp-iql-footer-end {
+    margin-inline-start: auto;
+    justify-content: flex-end;
+  }
+
+  .sp-iql-hint-slot {
+    min-height: calc(4.35em + 14px);
+  }
 }
 
 @media (hover: hover) and (pointer: fine) {

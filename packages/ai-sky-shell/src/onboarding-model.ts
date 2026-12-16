@@ -1,5 +1,10 @@
 import {
+  classifyHarnessInstallSource,
   isValidHikooId,
+  registeredHarnessDisplayNames,
+  sanitizeHarnessInstallLabel,
+  stripLegacyHarnessDisplaySuffix,
+  type HarnessInstallationCapabilityOverride,
   type OnboardingAction,
   type ShellBookmarkPageId,
   type ShellFocusPayload,
@@ -64,6 +69,7 @@ export interface OnboardingHarnessLike {
   available: boolean;
   granted: boolean;
   approvalState?: "granted" | "pending" | "changed";
+  capabilities?: HarnessInstallationCapabilityOverride;
 }
 
 export interface OnboardingDiscoveredLike {
@@ -73,6 +79,8 @@ export interface OnboardingDiscoveredLike {
   entryPath: string;
   resolvedEntry?: string;
   version?: string | null;
+  configDir?: string | null;
+  capabilities?: HarnessInstallationCapabilityOverride;
   available: boolean;
   registeredId: string | null;
 }
@@ -91,6 +99,7 @@ export interface OnboardingCandidateItem {
   status: OnboardingHarnessStatus;
   needsTrustAction: boolean;
   defaultChecked: boolean;
+  launchUnavailable?: true;
 }
 
 export function normalizeComparablePath(input: string): string {
@@ -115,11 +124,42 @@ function pathsMatch(actualResolvedEntry: string, expectedResolvedEntry: string):
   return Boolean(comparablePath) && comparablePath === normalizeComparablePath(expectedResolvedEntry) && sameWhitespace;
 }
 
+function semverParts(version: string | null): string[] | undefined {
+  const match = /^v?(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-([\da-z-]+(?:\.[\da-z-]+)*))?(?:\+[\da-z-]+(?:\.[\da-z-]+)*)?$/i
+    .exec(version?.trim() ?? "");
+  if (!match) return;
+  const prerelease = match[4]?.split(".") ?? [];
+  if (prerelease.some(part => /^0\d+$/.test(part))) return;
+  return [...match.slice(1, 4), ...prerelease];
+}
+
+function compareSemver(a: string[] | undefined, b: string[] | undefined): number {
+  if (!a || !b) return Number(Boolean(a)) - Number(Boolean(b));
+  for (let i = 0; i < Math.min(a.length, b.length); i++) {
+    if (a[i] === b[i]) continue;
+    const numericA = /^\d+$/.test(a[i]), numericB = /^\d+$/.test(b[i]);
+    if (numericA !== numericB) return numericA ? -1 : 1;
+    if (numericA && a[i].length !== b[i].length) return a[i].length - b[i].length;
+    return a[i] > b[i] ? 1 : -1;
+  }
+  if (a.length === 3 || b.length === 3) return b.length - a.length;
+  return a.length - b.length;
+}
+
+function desktopOnly(capabilities?: HarnessInstallationCapabilityOverride): boolean {
+  return capabilities?.openTui === false && capabilities.openDesktop === true;
+}
+
+function launchUnavailable(capabilities?: HarnessInstallationCapabilityOverride): boolean {
+  return capabilities?.openTui === false && capabilities.openDesktop === false;
+}
+
 export function mergeOnboardingCandidates(
   harnesses: readonly OnboardingHarnessLike[],
   discovered: readonly OnboardingDiscoveredLike[],
 ): OnboardingCandidateItem[] {
   const byId = new Map(harnesses.map((harness) => [harness.id, harness]));
+  const registeredNames = registeredHarnessDisplayNames(harnesses);
   const byPath = new Map<string, OnboardingHarnessLike>();
   for (const harness of harnesses) {
     const pathKey = harnessPathKey(harness.targetId, harness.resolvedEntry || harness.entryPath);
@@ -128,6 +168,7 @@ export function mergeOnboardingCandidates(
   }
 
   const candidates: OnboardingCandidateItem[] = [];
+  const defaults = new Map<string, { item: OnboardingCandidateItem; version?: string[]; standaloneCli: boolean }>();
   const seenIds = new Set<string>();
   const seenPaths = new Set<string>();
   function addCandidate(targetId: string, displayName: string, registered?: OnboardingHarnessLike, found?: OnboardingDiscoveredLike) {
@@ -154,11 +195,13 @@ export function mergeOnboardingCandidates(
     const discoveredExactMatch = Boolean(
       found && pathsMatch(expectedResolvedEntry, found.resolvedEntry || found.entryPath),
     );
-    candidates.push({
+    const capabilities = found?.capabilities ?? registered?.capabilities;
+    const kind = desktopOnly(capabilities) ? "desktop" : found?.kind;
+    const item: OnboardingCandidateItem = {
       key: registeredId ? "harness:" + registeredId : pathKey,
       targetId,
-      displayName: registered?.label || registered?.name || displayName,
-      ...(found && { kind: found.kind }),
+      displayName: (registered && registeredNames.get(registered.id)) || registered?.label || registered?.name || displayName,
+      ...(kind && { kind }),
       version: found?.version ?? null,
       entryPath,
       expectedResolvedEntry,
@@ -167,8 +210,21 @@ export function mergeOnboardingCandidates(
       registeredId,
       status,
       needsTrustAction: status !== "trusted",
-      defaultChecked: discoveredExactMatch && status !== "trusted" && status !== "changed",
-    });
+      defaultChecked: false,
+      ...(launchUnavailable(capabilities) && { launchUnavailable: true }),
+    };
+    candidates.push(item);
+    if (!found || !discoveredExactMatch || status === "trusted" || status === "changed" || item.launchUnavailable) return;
+    const configDir = normalizeComparablePath(found.configDir ?? "");
+    const configKey = /^(?:[a-z]:[\\/]|\\\\)/i.test(configDir) ? configDir.replace(/\\/g, "/").toLowerCase() : configDir;
+    const group = `${targetId}\0${configKey}`;
+    const preferred = defaults.get(group);
+    const version = semverParts(item.version);
+    const standaloneCli = kind === "cli" && classifyHarnessInstallSource(found.entryPath, found.resolvedEntry).originKind === "cli";
+    if (!preferred || (compareSemver(version, preferred.version) || Number(standaloneCli) - Number(preferred.standaloneCli) ||
+        Number(status === "pending") - Number(preferred.item.status === "pending")) > 0) {
+      defaults.set(group, { item, version, standaloneCli });
+    }
   }
 
   // If discovery reports an alias and a registered path, keep the registration.
@@ -183,6 +239,7 @@ export function mergeOnboardingCandidates(
   for (const harness of harnesses) {
     if (harness.available) addCandidate(harness.targetId, harness.name, harness);
   }
+  for (const { item } of defaults.values()) item.defaultChecked = true;
   return candidates.sort((a, b) => Number(a.status === "trusted") - Number(b.status === "trusted"));
 }
 
@@ -242,7 +299,7 @@ async function trustHarness(
       }>("harnesses.save", {
         targetId,
         entryPath: item.entryPath,
-        label: displayName.trim().replace(/\s+\((?:cli|desktop)\)$/i, ""),
+        label: sanitizeHarnessInstallLabel(stripLegacyHarnessDisplaySuffix(displayName)),
         create: true,
         confirm: true,
         expectedResolvedEntry,
@@ -303,6 +360,7 @@ export async function trustSelectedHarnesses(
   const outcomes: OnboardingTrustItemOutcome[] = [];
   const trustedIds = new Set<string>();
   let preferredCliId: string | undefined;
+  let firstLaunchableId: string | undefined;
   let succeededCount = 0;
   let skippedTrustedCount = 0;
   let mismatchCount = 0;
@@ -317,7 +375,10 @@ export async function trustSelectedHarnesses(
         else skippedTrustedCount++;
         if (isValidHikooId(outcome.harnessId)) {
           trustedIds.add(outcome.harnessId);
-          if (isCli(item.targetId, item.kind)) preferredCliId ??= outcome.harnessId;
+          if (!item.launchUnavailable) {
+            firstLaunchableId ??= outcome.harnessId;
+            if (isCli(item.targetId, item.kind)) preferredCliId ??= outcome.harnessId;
+          }
         }
         break;
       case "path-mismatch": mismatchCount++; break;
@@ -327,7 +388,7 @@ export async function trustSelectedHarnesses(
   const trustedHarnessIds = [...trustedIds];
   return {
     outcomes, trustedHarnessIds, succeededCount, skippedTrustedCount, mismatchCount, failedCount,
-    recommendedHarnessId: preferredCliId ?? trustedHarnessIds[0] ?? null,
+    recommendedHarnessId: preferredCliId ?? firstLaunchableId ?? null,
   };
 }
 
@@ -369,9 +430,9 @@ export function pickPreferredTrustedHarnessId(
   harnesses: readonly OnboardingHarnessLike[],
   preferredId?: string | null,
 ): string | undefined {
-  const trusted = harnesses.filter((harness) => harness.available && harness.granted && isValidHikooId(harness.id));
+  const trusted = harnesses.filter((harness) => harness.available && harness.granted && isValidHikooId(harness.id) && !launchUnavailable(harness.capabilities));
   return trusted.find((harness) => harness.id === preferredId)?.id ??
-    trusted.find((harness) => isCli(harness.targetId))?.id ?? trusted[0]?.id;
+    trusted.find((harness) => !desktopOnly(harness.capabilities) && isCli(harness.targetId))?.id ?? trusted[0]?.id;
 }
 
 export function buildOnboardingScenarioNavigation({ scenario, selectedHarnessId, cwd, installedPageIds }: {

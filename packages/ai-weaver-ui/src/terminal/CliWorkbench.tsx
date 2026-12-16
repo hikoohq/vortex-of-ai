@@ -28,10 +28,12 @@ import {
   middleTruncatePath,
   normalizeToolsList,
   normalizeWorkbenchItem,
+  resolveEffectiveHarnessCapabilities,
   type IdentityCatalogResponse,
   type IdentityWorkbenchItem,
 } from "../react/identity-workbench/model.js";
 import { DirectoryPickerField } from "../react/inputs.js";
+import { usePaperToast } from "../react/paper-toast.js";
 import { PopoverPortal, useAnchoredPopover } from "../react/popover.js";
 import { supportsDesktopLaunch, supportsTuiLaunch } from "../react/tui-support.js";
 import { EmbeddedTerminalView, type TerminalReadinessState } from "./EmbeddedTerminalView.js";
@@ -109,6 +111,7 @@ export function CliWorkbench({
 }: CliWorkbenchProps) {
   const locale = useUiLocale();
   const bridge = useUiBridge();
+  const toast = usePaperToast();
   const { preferences } = useUiPreferences();
   const zh = !locale || locale.toLowerCase().startsWith("zh");
 
@@ -116,12 +119,12 @@ export function CliWorkbench({
   const [activeId, setActiveId] = useState<string | null>(null);
   const [identities, setIdentities] = useState<IdentityWorkbenchItem[]>([]);
   const [adapterCapabilities, setAdapterCapabilities] = useState<Record<string, AdapterCapabilitySummary>>({});
+  const [harnessCapabilities, setHarnessCapabilities] = useState<Record<string, AdapterCapabilitySummary>>({});
   const [sessionsLoaded, setSessionsLoaded] = useState(false);
   const [identitiesLoaded, setIdentitiesLoaded] = useState(false);
   const [preferredHarnessId, setPreferredHarnessId] = useState<string | null>(null);
   const [highlightedCardKey, setHighlightedCardKey] = useState<string | null>(null);
   const [onboardingHint, setOnboardingHint] = useState<string | null>(null);
-  const [launchNotice, setLaunchNotice] = useState<{ tone: "ok" | "info"; text: string } | null>(null);
   const [refreshedIntentSeq, setRefreshedIntentSeq] = useState<number | null>(null);
   const [terminalApps, setTerminalApps] = useState<TerminalAppsResult["apps"]>([]);
   const [defaultExternalAppId, setDefaultExternalAppId] = useState<TerminalAppsResult["defaultApp"]>(null);
@@ -196,6 +199,7 @@ export function CliWorkbench({
       if (catalogRes.status === "fulfilled") {
         setIdentities((catalogRes.value?.identities ?? []).map(normalizeWorkbenchItem));
         setAdapterCapabilities(catalogRes.value?.adapterCapabilities ?? {});
+        setHarnessCapabilities(catalogRes.value?.harnessCapabilities ?? {});
         setIdentitiesLoaded(true);
       }
       if (appsRes.status === "fulfilled") {
@@ -332,13 +336,19 @@ export function CliWorkbench({
       const key = identityRefKey(live.ref);
       if (seen.has(key)) return;
       seen.add(key);
-      const caps = live.targetId ? adapterCapabilities[live.targetId] : undefined;
+      const parentHarnessId = getIdentityParentHarnessId(live);
+      const caps = resolveEffectiveHarnessCapabilities({
+        harnessId: parentHarnessId,
+        targetId: live.targetId,
+        harnessCapabilities,
+        adapterCapabilities,
+      });
       picked.push({
         key,
         ref: live.ref,
         name: live.name,
         avatar: live.avatar,
-        harnessId: getIdentityParentHarnessId(live),
+        harnessId: parentHarnessId,
         targetId: live.targetId,
         tuiSupported: supportsTuiLaunch(caps),
         desktopSupported: supportsDesktopLaunch(caps),
@@ -370,7 +380,7 @@ export function CliWorkbench({
     }
 
     return reorderCardsForPreferredHarness(picked, preferredHarnessId);
-  }, [adapterCapabilities, identities, identityById, preferredHarnessId, recentVersion]);
+  }, [adapterCapabilities, harnessCapabilities, identities, identityById, preferredHarnessId, recentVersion]);
 
   const {
     launchable: recentCards,
@@ -516,7 +526,8 @@ export function CliWorkbench({
           const launchedAppName =
             terminalApps.find((app) => app.id === extRes?.terminalApp)?.name ??
             preferredExternalApp!.name;
-          setLaunchNotice({
+          toast.push({
+            id: "cli-launch-receipt",
             tone: "ok",
             text: tr("shared.cli.externalLaunchedNotice", "已在外部终端（{app}）打开「{name}」。", {
               app: launchedAppName,
@@ -552,7 +563,7 @@ export function CliWorkbench({
         setLaunchingCardKey(null);
       }
     },
-    [bridge, embeddedSupported, launchingCardKey, loadWorkbenchState, preferredExternalApp, terminalApps],
+    [bridge, embeddedSupported, launchingCardKey, loadWorkbenchState, preferredExternalApp, terminalApps, toast],
   );
 
   useEffect(() => {
@@ -756,7 +767,8 @@ export function CliWorkbench({
     (result: IdentityQuickLaunchResult) => {
       setRecentVersion((n) => n + 1);
       if (result.mode === "desktop") {
-        setLaunchNotice(formatDesktopLaunchNotice(result));
+        const feedback = formatDesktopLaunchNotice(result);
+        toast.push({ id: "cli-launch-receipt", tone: feedback.tone, text: feedback.text });
         return;
       }
       if (result.mode === "external") {
@@ -767,7 +779,8 @@ export function CliWorkbench({
           tr("shared.cli.launchExternalShort", "外部终端");
         const identityLabel =
           result.identityName?.trim() || result.identityRef.identity || result.identityRef.harness || "CLI";
-        setLaunchNotice({
+        toast.push({
+          id: "cli-launch-receipt",
           tone: "ok",
           text: tr("shared.cli.externalLaunchedNotice", "已在外部终端（{app}）打开「{name}」。", {
             app: appName,
@@ -776,14 +789,13 @@ export function CliWorkbench({
         });
         return;
       }
-      setLaunchNotice(null);
       if (result.mode === "embedded" && result.terminalId) {
         dismissedIdsRef.current.delete(result.terminalId);
         setActiveId(result.terminalId);
         void loadWorkbenchState();
       }
     },
-    [loadWorkbenchState, preferredExternalApp?.name, terminalApps],
+    [loadWorkbenchState, preferredExternalApp?.name, terminalApps, toast],
   );
 
   const activeSessionConfirm = confirmCloseId
@@ -1067,21 +1079,6 @@ export function CliWorkbench({
             {workbenchError}
           </span>
           <button type="button" className="sp-term-pill-btn" onClick={() => setWorkbenchError(null)}>
-            {tr("shared.action.close", "关闭")}
-          </button>
-        </div>
-      )}
-
-      {launchNotice && (
-        <div
-          className={`sp-term-banner is-status is-${launchNotice.tone}`}
-          role="status"
-          data-cli-launch-notice={launchNotice.tone}
-        >
-          <span className="sp-term-banner-text sp-selectable" title={launchNotice.text}>
-            {launchNotice.text}
-          </span>
-          <button type="button" className="sp-term-pill-btn" onClick={() => setLaunchNotice(null)}>
             {tr("shared.action.close", "关闭")}
           </button>
         </div>

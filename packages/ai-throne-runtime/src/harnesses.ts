@@ -1,12 +1,15 @@
 import { constants } from "node:fs";
 import { access, lstat, realpath, stat } from "node:fs/promises";
 import { extname, isAbsolute, join, resolve } from "node:path";
-import { DETAIL_CODES, alreadyExists, failedPrecondition, invalidArgument, isVortexError, notFound, type UnifiedQuotaSnapshot } from "@hikoo-core/ai-law-contracts";
+import { DETAIL_CODES, alreadyExists, disambiguateHarnessInstallations, failedPrecondition, invalidArgument, isVortexError,
+  mergeHarnessCapabilities, notFound, registeredHarnessDisplayNames, type UnifiedQuotaSnapshot } from "@hikoo-core/ai-law-contracts";
 import type { ChaseRuntime } from "@hikoo-core/ai-chase-runtime";
 import { checkId, directories, parseHarnessDefault, readCatalog, readHarnessNativeLinks, readResource, removeResource, writeResource,
   type Catalog, type Harness } from "@hikoo-core/ai-scroll-spec";
 import { nonEmptyStringSchema, parseWithSchema, readJsonFile, SerialQueue, hikooIdSchema, z } from "@hikoo-core/ai-tide-core";
 import { legacyHarnessConfirmationKey, type SecretVault } from "./vault.js";
+import { invalidateHarnessCapabilities, readHarnessCapabilities, rememberHarnessCapabilities,
+  reportedHarnessCapabilities } from "./harness-capabilities.js";
 import { HarnessNative } from "./harness-native.js";
 import { harnessApproval, matchesHarnessAdapter, resolveHarnessEntry, type HarnessBinding, type HarnessPreview,
   type HarnessRegistration } from "./harness-trust.js";
@@ -134,6 +137,21 @@ export class Harnesses {
 
   withRegistrationLock<T>(work: () => Promise<T>) { return this.writes.run(work); }
 
+  async inspect(harness: Harness) {
+    const adapter = this.chase.adapters.get(harness.targetId);
+    const preview = adapter && await this.preview(harness, false).catch(() => undefined);
+    const resolvedEntry = preview?.target.resolvedEntry ?? await normalizedEntry(harness.entryPath);
+    const capabilities = adapter && await readHarnessCapabilities(adapter, resolvedEntry, preview?.approvalState === "granted");
+    return { resolvedEntry, capabilities };
+  }
+
+  private async invalidateCapabilities(harness: HarnessRegistration) {
+    const adapter = this.chase.adapters.get(harness.targetId);
+    if (!adapter) return;
+    const resolved = await resolveHarnessEntry(harness.entryPath, adapter).catch(() => undefined);
+    if (resolved) invalidateHarnessCapabilities(adapter, resolved.entry);
+  }
+
   private async describe(harness: Harness, identities: IdentityReference[], ledger?: Awaited<ReturnType<HarnessNative["ledger"]>>,
     allowAutoRenew = true) {
     const { id, name, label, targetId, entryPath, defaultModel, defaultReasoningEffort } = harness;
@@ -146,14 +164,17 @@ export class Harnesses {
     try {
       await validateEntryPath(entryPath);
       const { approvalState, digest, target, previousResolvedEntry, previousTargetId } = await this.preview(harness, allowAutoRenew);
+      const adapter = this.chase.adapters.get(targetId);
+      const capabilities = adapter && await readHarnessCapabilities(adapter, target.resolvedEntry, approvalState === "granted");
       return {
-        ...entry, available: true, granted: approvalState === "granted", approvalState, digest,
+        ...entry, available: true as const, granted: approvalState === "granted", approvalState, digest,
+        ...(capabilities && { capabilities }),
         resolvedEntry: target.resolvedEntry, ...(previousResolvedEntry !== undefined && { previousResolvedEntry, previousTargetId }),
       };
     } catch (error) {
       const errorCode = isVortexError(error) ? error.details?.code : undefined;
       return {
-        ...entry, available: false, granted: false,
+        ...entry, available: false as const, granted: false,
         ...harnessApproval(this.vault, id),
         resolvedEntry: await normalizedEntry(entryPath), error: error instanceof Error ? error.message : String(error),
         ...(errorCode ? { errorCode } : {}),
@@ -166,7 +187,12 @@ export class Harnesses {
     const identities = await readIdentityReferences(this.home, catalog);
     await this.adaptersReady?.();
     const ledger = await this.native.ledger();
-    const harnesses = await Promise.all(catalog.resources.filter((r) => r.kind === "harness").map((h) => this.describe(h, identities, ledger)));
+    const rows = await Promise.all(catalog.resources.filter((r) => r.kind === "harness").map((h) => this.describe(h, identities, ledger)));
+    const names = registeredHarnessDisplayNames(rows);
+    const harnesses = rows.map(row => {
+      const name = names.get(row.id);
+      return name ? { ...row, name, label: name } : row;
+    });
     return { harnesses, adapters: this.chase.listAdapters(), issues: catalog.errors };
   }
 
@@ -185,11 +211,17 @@ export class Harnesses {
     const registered = await registrations(catalog);
     const discovered = await Promise.all(installations.flat().map(async ({ adapter, item }) => {
       const absolute = resolve(item.entryPath);
-      const { root, entry } = await resolveHarnessEntry(absolute, adapter).catch(() => ({ root: absolute, entry: absolute }));
+      const resolved = await resolveHarnessEntry(absolute, adapter).catch(() => undefined);
+      if (resolved) rememberHarnessCapabilities(adapter, resolved.entry, item);
+      const { root, entry } = resolved ?? { root: absolute, entry: absolute };
       const registeredId = registered.get(item.targetId + "\0" + root)?.id ?? null;
-      return { ...item, resolvedEntry: entry, registeredId };
+      const override = reportedHarnessCapabilities(item);
+      const { openTui, tuiResume, openDesktop, openDesktopDirectory, identityLogin, supportedModelProtocols } = adapter.capabilities;
+      const capabilities = override && mergeHarnessCapabilities(
+        { openTui, tuiResume, openDesktop, openDesktopDirectory, identityLogin, supportedModelProtocols }, override);
+      return { ...item, ...(capabilities && { capabilities }), resolvedEntry: entry, registeredId };
     }));
-    return { adapters: this.chase.listAdapters(), discovered };
+    return { adapters: this.chase.listAdapters(), discovered: disambiguateHarnessInstallations(discovered) };
   }
 
   private async bindForSave(harness: HarnessRegistration, { confirm, expectedResolvedEntry }: z.infer<typeof saveSchema>) {
@@ -249,11 +281,17 @@ export class Harnesses {
       }
       if (hasDefaultsPatch) this.changed({ kind: "harness", id });
       if (bound) await this.vault.confirmHarness(id, bound.digest, bound.target);
-      if (existing && !hasDefaultsPatch) return this.describe(existing, identities, undefined, false);
-      const harness = await this.read(id);
-      if (!input.confirm) await this.adaptersReady?.();
+      await this.invalidateCapabilities(registration);
+      if (previous && (previous.targetId !== targetId || previous.entryPath !== entryPath)) await this.invalidateCapabilities(previous);
+      const reuseRegistration = existing && !hasDefaultsPatch;
+      const harness = reuseRegistration ? existing : await this.read(id);
+      if (!reuseRegistration && !input.confirm) await this.adaptersReady?.();
       if (!existing && !defaultsOnly) await this.native.sync(harness, previous?.shareNativeAssets === false && shareNativeAssets);
-      return this.describe(harness, identities, undefined, false);
+      const row = await this.describe(harness, identities, undefined, false);
+      const siblings = await Promise.all(catalog.resources.filter((other): other is Harness => other.kind === "harness" && other.targetId === targetId && other.id !== id)
+        .map(async other => ({ ...other, resolvedEntry: await normalizedEntry(other.entryPath) })));
+      const name = registeredHarnessDisplayNames([row, ...siblings]).get(id);
+      return name ? { ...row, name, label: name } : row;
     });
   }
 
@@ -261,9 +299,11 @@ export class Harnesses {
     const id = checkId(idValue);
     return this.writes.run(async () => {
       const identities = await readIdentityReferences(this.home, await readCatalog(this.home, ["identity"]));
+      const harness = await this.read(id).catch(() => undefined);
       const legacyDigest = this.vault.confirmationState(legacyHarnessConfirmationKey(id)) === "pending" ? undefined
-        : (await this.read(id).then(harness => this.bind(harness)).catch(() => undefined))?.digest;
+        : (harness && await this.bind(harness).catch(() => undefined))?.digest;
       const removed = await removeResource(this.home, "harness", id);
+      if (harness) await this.invalidateCapabilities(harness);
       await this.vault.forgetHarness(id, legacyDigest);
       if (removed) await this.clearQuota?.(id);
       await this.native.remove(id);

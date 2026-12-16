@@ -3,8 +3,9 @@ import { join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import {
   alreadyExists, conflict, isVortexError, DETAIL_CODES, failedPrecondition, invalidArgument, MARKET_MARKER, notFound,
+  registeredHarnessDisplayNames,
   type AdapterCapabilitySummary, type CoreIdentityDocumentItem, type CoreIdentityIssue, type CoreIdentityItem, type CoreIdentityRef,
-  type IDENTITY_CORE_METHODS, type IdentitiesCatalogInput, type IdentitiesListInput, type IdentitiesListResult,
+  type HarnessAccountRecord, type IDENTITY_CORE_METHODS, type IdentitiesCatalogInput, type IdentitiesListInput, type IdentitiesListResult,
   type IdentityAttachCombinationInput, type IdentityCopyInput, type IdentityRemoveInput, type IdentitySaveInput, type IdentityUserTagsInput,
   type IdentityUserTagsResult, type RpcHandler,
 } from "@hikoo-core/ai-law-contracts";
@@ -12,14 +13,15 @@ import type { ChaseRuntime } from "@hikoo-core/ai-chase-runtime";
 import {
   assertIdentityIdAvailable, collectGroupModels, collectProviderModels, getGatewayIngressProtocols, getProviderNativeProtocols,
   identityDocument, isExternalGateway, isGatewayGroup, isProviderGateway,
-  normalizeUserTags, readHarnessNativeLinks, readMcpHarnessSource, readResource, readUserTagsFile,
+  normalizeUserTags, parseJson, readHarnessNativeLinks, readMcpHarnessSource, readResource, readUserTagsFile,
   requireIdentityFile, resolveProviderModelEndpoint, resolveProviderProtocolEndpoints, resolveSessionRoute, resolveIdentity,
   resolveResourceUserTags, writeResource,
   type Catalog, type Combination, type Document, type Gateway, type GatewayProtocol, type Harness, type IdentitiesCatalogResult,
-  type IdentityCatalogGateway, type IdentityCatalogTool, type Kind, type Mcp, type Selection, type Skill,
+  type Identity, type IdentityCatalogGateway, type IdentityCatalogTool, type Kind, type Mcp, type Selection, type SessionRoute, type Skill,
 } from "@hikoo-core/ai-scroll-spec";
 import { nonEmptyStringSchema, parseWithSchema, SerialQueue, hikooIdSchema, z } from "@hikoo-core/ai-tide-core";
 import type { CatalogCache } from "./catalog-cache.js";
+import { summarizeHarnessCapabilities } from "./harness-capabilities.js";
 import type { HarnessAccountManager } from "./harness-accounts.js";
 import { readMarketIdentityIds, type UserTagsService } from "./user-tags-service.js";
 
@@ -96,6 +98,7 @@ interface IdentityServices {
   home: string;
   chase: Pick<ChaseRuntime, "listAdapters">;
   accounts: Pick<HarnessAccountManager, "records">;
+  inspectHarness(harness: Harness): Promise<{ resolvedEntry: string; capabilities?: AdapterCapabilitySummary }>;
   adaptersReady?: () => Promise<unknown>;
   cache: CatalogCache;
   tags: Pick<UserTagsService, "update">;
@@ -120,7 +123,27 @@ function resolveGatewayNativeProtocols(row: Gateway, gatewayById: ReadonlyMap<st
   return out;
 }
 
-export function identityMethods({ home, chase, accounts, adaptersReady, cache, tags, changed }: IdentityServices) {
+function validateIdentityRoute(route: SessionRoute, harness: Harness, caps?: AdapterCapabilitySummary, gateway?: Gateway,
+  account?: HarnessAccountRecord): GatewayProtocol | undefined {
+  if (route.mode === "gateway") {
+    if (!gateway) throw notFound("Gateway not found.");
+    const supportedProtocols = caps?.supportedModelProtocols ?? [];
+    const compatible = getGatewayIngressProtocols(gateway).filter(protocol => supportedProtocols.includes(protocol));
+    const native = isProviderGateway(gateway) ? getProviderNativeProtocols(gateway).find(protocol => compatible.includes(protocol)) : undefined;
+    const protocol = native ?? compatible[0];
+    if (!protocol) throw failedPrecondition("Gateway protocol is incompatible with the engine.", { code: "GATEWAY_PROTOCOL_INCOMPATIBLE" });
+    return protocol;
+  }
+  if (route.mode === "account") {
+    if (!account) throw notFound("Account not found.", { code: DETAIL_CODES.ACCOUNT_NOT_FOUND, accountId: route.accountId });
+    if (account.targetId !== harness.targetId)
+      throw failedPrecondition("Account does not match the engine.", { code: DETAIL_CODES.ACCOUNT_TARGET_MISMATCH });
+  }
+  if ((route.mode === "account" || route.mode === "account-pool") && caps?.identityLogin !== true)
+    throw failedPrecondition("Engine does not support managed accounts.", { code: DETAIL_CODES.IDENTITY_LOGIN_UNSUPPORTED });
+}
+
+export function identityMethods({ home, chase, accounts, inspectHarness, adaptersReady, cache, tags, changed }: IdentityServices) {
   const writes = new SerialQueue();
   async function read(input: IdentitiesListInput, includeInventory = false) {
     await adaptersReady?.();
@@ -140,21 +163,30 @@ export function identityMethods({ home, chase, accounts, adaptersReady, cache, t
       catalog.resources.push(...skills.resources);
       catalog.errors.push(...skills.errors);
     }
-    const adapters = new Map(chase.listAdapters().map(adapter => [adapter.targetId, adapter]));
+    const adaptersByTarget = new Map(chase.listAdapters().map(adapter =>
+      [adapter.targetId, summarizeHarnessCapabilities(adapter.capabilities, adapter.supportsOfflineQuota === true)]));
+    const harnessRows = catalog.resources.filter((row): row is Harness => row.kind === "harness");
+    const installations = await Promise.all(harnessRows.map(async row => ({ ...row, ...await inspectHarness(row) })));
+    const capabilitiesByHarness = new Map(installations.flatMap(row => row.capabilities ? [[row.id, row.capabilities] as const] : []));
+    const names = registeredHarnessDisplayNames(installations);
+    const resources = catalog.resources.map(row => {
+      const name = row.kind === "harness" && names.get(row.id);
+      return name ? { ...row, name, label: name } : row;
+    });
     const accountById = new Map(records.map(account => [account.id, account]));
     const identities: IdentitiesListResult["identities"] = [];
 
-    for (const resource of catalog.resources) {
+    for (const resource of resources) {
       if (resource.kind !== "identity" && resource.kind !== "harness") continue;
       const defaultIdentity = resource.kind === "harness";
       if (defaultIdentity && input.includeDefault === false) continue;
       const ref: CoreIdentityRef = defaultIdentity ? { harness: resource.id } : { identity: resource.id };
-      const { harness, identity, gateway, options, issues, tools } = resolveIdentity(catalog.resources, ref);
+      const { harness, identity, gateway, options, issues, tools } = resolveIdentity(resources, ref);
       const identityIssues: CoreIdentityIssue[] = [...issues];
-      const adapter = harness && adapters.get(harness.targetId)?.capabilities;
+      const adapter = harness && (capabilitiesByHarness.get(harness.id) ?? adaptersByTarget.get(harness.targetId));
       if (harness && adapter) {
-        const { targetId, id: harnessId } = harness;
-        const supportedProtocols = adapter.supportedModelProtocols ?? [];
+        const { targetId } = harness;
+        const supportedProtocols = adapter.supportedModelProtocols;
         if (gateway && !getGatewayIngressProtocols(gateway).some(protocol => supportedProtocols.includes(protocol))) {
           identityIssues.push({ code: "GATEWAY_PROTOCOL_INCOMPATIBLE", severity: "error",
             details: { targetId, ...(gateway.protocol ? { protocol: gateway.protocol } : {}), supportedProtocols } });
@@ -201,36 +233,15 @@ export function identityMethods({ home, chase, accounts, adaptersReady, cache, t
       });
     }
     const issues = includeInventory ? catalog.errors.filter(issue => issue.kind !== "skill" || skillIds.has(issue.file)) : catalog.errors;
-    const adapterCapabilities: Record<string, AdapterCapabilitySummary> = Object.fromEntries(
-      [...adapters.values()].map(({ targetId, supportsOfflineQuota, capabilities: {
-        supportedModelProtocols, identityLogin, openDesktop, openDesktopDirectory, openTui, tuiResume,
-        modelOverride, contextWindowOverride, dispatchOnly, reasoningEfforts, permissionModes, quotaMode,
-      } }) => [
-        targetId, {
-          supportedModelProtocols: supportedModelProtocols ?? [],
-          modelOverride,
-          ...(contextWindowOverride !== undefined && { contextWindowOverride }),
-          ...(dispatchOnly !== undefined && { dispatchOnly }),
-          ...(reasoningEfforts !== undefined && { reasoningEfforts }),
-          ...(permissionModes !== undefined && { permissionModes }),
-          ...(identityLogin !== undefined && { identityLogin }),
-          ...(openDesktop !== undefined && { openDesktop }),
-          ...(openDesktopDirectory !== undefined && { openDesktopDirectory }),
-          ...(openTui !== undefined && { openTui }),
-          ...(tuiResume !== undefined && { tuiResume }),
-          ...(quotaMode !== undefined && { quotaMode }),
-          supportsOfflineQuota: supportsOfflineQuota === true,
-        },
-      ]),
-    );
-    return { identities, issues, resources: catalog.resources, adapterCapabilities, records, tagStore, nativeLinks };
+    return { identities, issues, resources, records, tagStore, nativeLinks,
+      adapterCapabilities: Object.fromEntries(adaptersByTarget), harnessCapabilities: Object.fromEntries(capabilitiesByHarness) };
   }
 
   async function get(ref: CoreIdentityRef) {
-    const { identities, adapterCapabilities } = await read({ includeDocument: true });
+    const { identities, adapterCapabilities, harnessCapabilities } = await read({ includeDocument: true });
     const item = identities.find(item => item.ref.identity === ref.identity && item.ref.harness === ref.harness);
     if (!item) throw notFound("Identity not found.");
-    return { ...withDocument(item), adapterCapabilities };
+    return { ...withDocument(item), adapterCapabilities, harnessCapabilities };
   }
 
   async function write(id: string, document: Document, createOnly: boolean, userTags?: string[], replace = false) {
@@ -242,11 +253,27 @@ export function identityMethods({ home, chase, accounts, adaptersReady, cache, t
     return get({ identity: id });
   }
 
+  async function validateSavedRoute(identity: Identity, previous?: Identity) {
+    const route = resolveSessionRoute(identity);
+    if (route.mode === "native" || (identity.harness === previous?.harness && isDeepStrictEqual(route, resolveSessionRoute(previous)))) return;
+    await adaptersReady?.();
+    const harness = await readResource(home, "harness", identity.harness).catch(error => missingResource(error, "Harness")) as Harness;
+    const { capabilities } = await inspectHarness(harness);
+    const adapter = chase.listAdapters().find(row => row.targetId === harness.targetId);
+    const caps = capabilities ?? (adapter && summarizeHarnessCapabilities(adapter.capabilities));
+    const gateway = route.mode === "gateway"
+      ? await readResource(home, "gateway", route.gatewayId).catch(error => missingResource(error, "Gateway")) as Gateway : undefined;
+    const account = route.mode === "account" ? (await accounts.records()).find(row => row.id === route.accountId) : undefined;
+    validateIdentityRoute(route, harness, caps, gateway, account);
+  }
+
   async function save({ id, document: raw, create, userTags: rawTags, expectedDocument, preservePublicLabels, replaceDocument }: IdentitySaveInput) {
     const marketAdopted = !create && (await readMarketIdentityIds(home)).has(id);
     const document = identityDocument(id, raw, { preservePublicLabels: preservePublicLabels || marketAdopted });
+    const identity = parseJson("identity", id, document) as Identity;
     const userTags = rawTags === undefined ? undefined : normalizeUserTags(rawTags);
     if (create) {
+      await validateSavedRoute(identity);
       delete document[MARKET_MARKER];
       return write(id, document, true, userTags);
     }
@@ -255,6 +282,7 @@ export function identityMethods({ home, chase, accounts, adaptersReady, cache, t
     if (expectedDocument !== undefined && !isDeepStrictEqual(current.document, expectedDocument)) {
       throw conflict("身份配置已更改，请重新预览。", { code: "MERGE_STATE_CHANGED" });
     }
+    await validateSavedRoute(identity, current as Identity);
     document[MARKET_MARKER] = current.document[MARKET_MARKER];
     if (replaceDocument) return write(id, document, false, userTags, true);
     if ((document[MARKET_MARKER] || marketAdopted) && (!Array.isArray(document.categories) || !document.categories.length) && current.categories?.length) {
@@ -329,28 +357,14 @@ export function identityMethods({ home, chase, accounts, adaptersReady, cache, t
       const { source, id, name, model, route, contextWindowTokens, reasoningEffort: requestedEffort } =
         parseWithSchema(deriveInput, params, "identities.derive");
       const ref = source.kind === "identity" ? { identity: source.identityId } : { harness: source.harnessId };
-      const { resources, records, adapterCapabilities } = await read({});
+      const { resources, records, adapterCapabilities, harnessCapabilities } = await read({});
       const { identity, harness } = resolveIdentity(resources, ref, {}, true);
       if (!harness || (source.kind === "identity" && !identity)) throw notFound("Identity source or engine was not found.");
       const previous = resolveSessionRoute(identity), selected = route ?? previous;
       const gateway = selected.mode === "gateway" ? resources.find((row): row is Gateway => row.kind === "gateway" && row.id === selected.gatewayId) : undefined;
-      if (selected.mode === "gateway" && !gateway) throw notFound("Gateway not found.");
-      const caps = adapterCapabilities[harness.targetId];
-      const supported = caps?.supportedModelProtocols ?? [];
-      const compatible = gateway ? getGatewayIngressProtocols(gateway).filter(protocol => supported.includes(protocol)) : [];
-      const gatewayProtocol = gateway
-        ? ((isProviderGateway(gateway) ? getProviderNativeProtocols(gateway).find(p => compatible.includes(p)) : undefined) ?? compatible[0])
-        : undefined;
-      if (gateway && !gatewayProtocol)
-        throw failedPrecondition("Gateway protocol is incompatible with the engine.", { code: "GATEWAY_PROTOCOL_INCOMPATIBLE" });
-      if (selected.mode === "account") {
-        const account = records.find(({ id }) => id === selected.accountId);
-        if (!account) throw notFound("Account not found.", { code: DETAIL_CODES.ACCOUNT_NOT_FOUND, accountId: selected.accountId });
-        if (account.targetId !== harness.targetId) throw failedPrecondition("Account does not match the engine.", { code: DETAIL_CODES.ACCOUNT_TARGET_MISMATCH });
-        if (!caps?.identityLogin) throw failedPrecondition("Engine does not support managed accounts.", { code: DETAIL_CODES.IDENTITY_LOGIN_UNSUPPORTED });
-      }
-      if (selected.mode === "account-pool" && caps?.identityLogin !== true)
-        throw failedPrecondition("Engine does not support managed accounts.", { code: DETAIL_CODES.IDENTITY_LOGIN_UNSUPPORTED });
+      const caps = harnessCapabilities[harness.id] ?? adapterCapabilities[harness.targetId];
+      const account = selected.mode === "account" ? records.find(({ id }) => id === selected.accountId) : undefined;
+      const gatewayProtocol = validateIdentityRoute(selected, harness, caps, gateway, account);
       const { description, avatar, systemPrompt, tools } = identity ?? {};
       let reasoningEffort = requestedEffort ?? identity?.reasoningEffort;
       if (requestedEffort !== undefined && caps?.reasoningEfforts?.length && !caps.reasoningEfforts.includes(requestedEffort))
@@ -372,7 +386,7 @@ export function identityMethods({ home, chase, accounts, adaptersReady, cache, t
     }),
     "identities.deriveCatalog": async params => {
       parseWithSchema(z.strictObject({}), params ?? {}, "identities.deriveCatalog");
-      const { identities, resources, records, adapterCapabilities } = await read({});
+      const { identities, resources, records, adapterCapabilities, harnessCapabilities } = await read({});
       const harnesses = resources.flatMap(row => row.kind === "harness" ? [{
         id: row.id, name: row.label ?? row.name, targetId: row.targetId,
         ...(row.defaultModel !== undefined && { defaultModel: row.defaultModel }),
@@ -427,7 +441,7 @@ export function identityMethods({ home, chase, accounts, adaptersReady, cache, t
         accounts: records.flatMap(account => harnesses.filter(harness => harness.targetId === account.targetId)
           .map(harness => ({ id: account.id, label: account.label, harnessId: harness.id }))),
         sources: identities.filter(item => !item.default).map(displayIdentity),
-        adapterCapabilities,
+        adapterCapabilities, harnessCapabilities,
         adapterProtocols: Object.fromEntries(Object.entries(adapterCapabilities).map(([id, caps]) => [id, caps.supportedModelProtocols])) };
     },
     "identities.list": async (params): Promise<IdentitiesListResult> => {
@@ -436,7 +450,8 @@ export function identityMethods({ home, chase, accounts, adaptersReady, cache, t
     },
     "identities.catalog": async (params): Promise<IdentitiesCatalogResult> => {
       parseWithSchema(catalogInput, params ?? {}, "identities.catalog");
-      const { identities, issues, resources, adapterCapabilities, tagStore, nativeLinks } = await read({ includeDocument: true }, true);
+      const { identities, issues, resources, adapterCapabilities, harnessCapabilities, tagStore, nativeLinks } =
+        await read({ includeDocument: true }, true);
       const tools: IdentityCatalogTool[] = resources
         .filter((resource): resource is Skill | Mcp | Combination =>
           resource.kind === "skill" || resource.kind === "mcp" || resource.kind === "combination")
@@ -469,7 +484,7 @@ export function identityMethods({ home, chase, accounts, adaptersReady, cache, t
         tools,
         gateways: catalogGateways,
         adapterProtocols: Object.fromEntries(Object.entries(adapterCapabilities).map(([id, caps]) => [id, caps.supportedModelProtocols])),
-        adapterCapabilities,
+        adapterCapabilities, harnessCapabilities,
         issues,
       };
     },

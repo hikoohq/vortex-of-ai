@@ -1,8 +1,9 @@
 import * as assert from "node:assert/strict";
 import { mkdir, readFile, rename, symlink, writeFile } from "node:fs/promises";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { test } from "node:test";
-import type { CoreIdentityDocumentItem, HarnessDefaults, IdentitiesListResult, QuotaGetResult } from "@hikoo-core/ai-law-contracts";
+import type { AdapterCapabilitySummary, CoreIdentityDocumentItem, HarnessDefaults, HarnessInstallation, IdentitiesListResult,
+  QuotaGetResult } from "@hikoo-core/ai-law-contracts";
 import { harnessNativeLinksPath, readResource, readUserTagsFile, removeResource, writeResource, type IdentitiesCatalogResult } from "@hikoo-core/ai-scroll-spec";
 import { writeJsonAtomic } from "@hikoo-core/ai-tide-core";
 import { sandbox, writePluginFixture } from "./daemon-fixture.js";
@@ -16,6 +17,139 @@ test("identity catalogs report explicit launch capabilities and the adapter quot
   const { openTui, tuiResume, openDesktop, openDesktopDirectory, quotaMode, supportsOfflineQuota } = catalog.adapterCapabilities![adapter.targetId];
   assert.deepEqual({ openTui, tuiResume, openDesktop, openDesktopDirectory, quotaMode, supportsOfflineQuota },
     { openTui: true, tuiResume: false, openDesktop: true, openDesktopDirectory: false, quotaMode: "manual-online", supportsOfflineQuota: true });
+});
+
+test("registered auto names distinguish installation paths without rewriting labels or approvals", async t => {
+  const { home, root, start, connect } = await sandbox(t);
+  const targetId = "codex-cli", entryPath = join(root, "codex"), adapterDir = join(root, "codex-adapter");
+  await writePluginFixture(adapterDir, { id: "vortex.adapter.codex-name-test", kind: "harness-adapter" }, `() => ({ methods: {
+    "adapter.info": () => ({ targetId: "codex-cli", displayName: "Codex", kind: "cli", cliVersionRange: "1.x",
+      loginSharing: "relogin", capabilities: { openTui: true } }),
+  } })`);
+  const desktopPath = join(root, "Codex.app", "Contents", "MacOS", "codex");
+  await mkdir(dirname(desktopPath), { recursive: true });
+  await Promise.all([entryPath, desktopPath].map(path => writeFile(path, "Fixture", { mode: 0o755 })));
+  const oldLabel = "Codex (Desktop / CLI)";
+  for (const [id, path, label] of [["local", entryPath, oldLabel], ["desktop", desktopPath, oldLabel], ["custom", entryPath, "Daily coding"]]) {
+    await writeResource(home, "harness", id, { id, targetId, entryPath: path, label });
+  }
+  const options = { adapterPackages: [adapterDir] };
+  await start(options);
+  let client = await connect("control");
+  const core = <T>(method: string, params: Record<string, unknown> = {}) => client.call("vortex.core", method, params) as Promise<T>;
+  const approvals = new Map<string, string>();
+  for (const id of ["local", "desktop"]) {
+    const { digest } = await core<{ digest: string }>("harness.preview", { harnessId: id });
+    await core("harness.confirm", { harnessId: id, digest });
+    approvals.set(id, digest);
+  }
+  const list = () => core<{ harnesses: { id: string; name: string; label: string; granted: boolean; digest: string }[] }>("harnesses.list");
+  const { harnesses } = await list();
+  const cli = harnesses.find(row => row.id === "local")!, desktop = harnesses.find(row => row.id === "desktop")!;
+  assert.match(cli.label, /^Codex CLI \(/);
+  assert.equal(desktop.label, "Codex (Codex.app)");
+  assert.equal(harnesses.find(row => row.id === "custom")?.name, "Daily coding");
+  client.close();
+  await start(options);
+  client = await connect("control");
+  const restarted = (await list()).harnesses;
+  const catalog = await core<IdentitiesCatalogResult>("identities.catalog");
+  const identities = await core<IdentitiesListResult>("identities.list");
+  for (const { id, label } of [cli, desktop]) {
+    const installation = restarted.find(row => row.id === id);
+    assert.deepEqual([installation?.label, installation?.granted, installation?.digest], [label, true, approvals.get(id)]);
+    assert.equal(catalog.harnesses.find(row => row.id === id)?.label, label);
+    for (const result of [catalog, identities])
+      assert.equal(result.identities.find(row => row.ref.harness === id)?.name, `${label} · 本机原生`);
+    assert.equal((await readResource(home, "harness", id)).document.label, oldLabel);
+  }
+});
+
+test("discovery and identity catalogs project capabilities by installation without probing unconfirmed paths", async t => {
+  const { adapter, core, home, root, entryPath } = await setupSessions(t);
+  const desktopPath = join(root, "daimon");
+  await writeFile(desktopPath, "Fixture", { mode: 0o755 });
+  const registration = { id: "desktop", targetId: adapter.targetId, entryPath: desktopPath };
+  await writeResource(home, "harness", "desktop", registration);
+  await writeResource(home, "gateway", "fixture-gateway", { entryKind: "external", protocol: "openai-chat", endpoint: "https://example.invalid/v1" });
+  await writeResource(home, "identity", "old-route", { harness: "desktop", gateway: "fixture-gateway" });
+  Object.assign(adapter.capabilities, { openTui: true, tuiResume: true, openDesktop: true, openDesktopDirectory: true, identityLogin: true,
+    supportedModelProtocols: ["openai-chat"] });
+
+  let appInstalled = true;
+  let versionAvailable = true;
+  const installation = (path: string): HarnessInstallation => ({
+    targetId: adapter.targetId, kind: adapter.kind, entryPath: path, displayName: "Fixture",
+    ...(path === desktopPath && !versionAvailable ? { version: null, available: false, reason: "VERSION_PROBE_TIMEOUT" }
+      : { version: "1.2.3", available: true }),
+    capabilities: path === desktopPath ? { openTui: false, openDesktop: appInstalled, openDesktopDirectory: false,
+      identityLogin: false, supportedModelProtocols: [] }
+      : { openDesktop: false },
+  });
+  const probe = t.mock.method(adapter, "probe", async (path: string) => installation(path));
+  t.mock.method(adapter, "discover", async () => [installation(entryPath), installation(desktopPath)]);
+  const catalog = () => core<IdentitiesCatalogResult>("identities.catalog", {});
+  await catalog();
+  assert.equal(probe.mock.callCount(), 0);
+
+  type Projected = { harnessCapabilities: Record<string, AdapterCapabilitySummary> };
+  const { digest } = await core<{ digest: string }>("harness.preview", { harnessId: "desktop" });
+  await core("harness.confirm", { harnessId: "desktop", digest });
+  const [full, deriveCatalog, get] = await Promise.all([catalog(), core<Projected>("identities.deriveCatalog", {}),
+    core<Projected>("identities.get", { identity: "old-route" })]);
+  const desktop = full.harnessCapabilities!.desktop;
+  assert.equal(probe.mock.callCount(), 1);
+  assert.deepEqual([desktop.openTui, desktop.tuiResume, desktop.openDesktop, desktop.openDesktopDirectory,
+    desktop.identityLogin, desktop.supportedModelProtocols], [false, false, true, false, false, []]);
+  assert.deepEqual(deriveCatalog.harnessCapabilities.desktop, desktop);
+  assert.deepEqual(get.harnessCapabilities.desktop, desktop);
+  assert.deepEqual(full.adapterCapabilities![adapter.targetId].supportedModelProtocols, ["openai-chat"]);
+  assert.ok(full.identities.find(row => row.id === "old-route")?.issues?.some(issue => issue.code === "GATEWAY_PROTOCOL_INCOMPATIBLE"));
+  const deriveDesktop = (route: Record<string, unknown>) => core("identities.derive", {
+    id: "rejected", name: "Fixture", source: { kind: "harness", harnessId: "desktop" }, route,
+  });
+  const gatewayRoute = { mode: "gateway", gatewayId: "fixture-gateway" };
+  const incompatibleGateway = { details: { code: "GATEWAY_PROTOCOL_INCOMPATIBLE" } };
+  const saveIdentity = (id: string, document: Record<string, unknown>, create = false) =>
+    core("identities.save", { id, create, document: { specVersion: "1", ...document } });
+  await assert.rejects(deriveDesktop(gatewayRoute), incompatibleGateway);
+
+  await core("harnessAccounts.create", { id: "fixture-account", targetId: adapter.targetId, label: "Fixture" });
+  const routes = [
+    [gatewayRoute, { gateway: "fixture-gateway" }, incompatibleGateway],
+    [{ mode: "account", accountId: "fixture-account" }, { accountId: "fixture-account" }, { details: { code: "IDENTITY_LOGIN_UNSUPPORTED" } }],
+    [{ mode: "account-pool" }, { accountPool: true }, { details: { code: "IDENTITY_LOGIN_UNSUPPORTED" } }],
+  ] as const;
+  for (const [route, document, error] of routes) {
+    await assert.rejects(deriveDesktop(route), error);
+    await assert.rejects(saveIdentity("rejected", { harness: "desktop", ...document }, true), error);
+    await assert.rejects(readFile(join(home, "identities", "rejected.json")), { code: "ENOENT" });
+  }
+  await saveIdentity("working", { harness: "local", gateway: "fixture-gateway" }, true);
+  await assert.rejects(saveIdentity("working", { harness: "desktop", gateway: "fixture-gateway" }), incompatibleGateway);
+  assert.equal((await readResource(home, "identity", "working")).document.harness, "local");
+  await saveIdentity("old-route", { harness: "desktop" });
+  assert.equal((await readResource(home, "identity", "old-route")).document.gateway, undefined);
+
+  appInstalled = false;
+  versionAvailable = false;
+  const { discovered } = await core<{ discovered: HarnessInstallation[] }>("harnesses.discover", {});
+  assert.equal(new Set(discovered.map(row => row.displayName)).size, discovered.length);
+  const { harnesses } = await core<{ harnesses: { id: string; capabilities: AdapterCapabilitySummary }[] }>("harnesses.list", {});
+  const afterDiscovery = harnesses.find(row => row.id === "desktop")?.capabilities;
+  assert.deepEqual([afterDiscovery?.openTui, afterDiscovery?.openDesktop, afterDiscovery?.identityLogin, afterDiscovery?.supportedModelProtocols],
+    [false, false, false, []]);
+  assert.equal(probe.mock.callCount(), 1);
+  assert.deepEqual((await catalog()).harnessCapabilities?.desktop, afterDiscovery);
+  await assert.rejects(deriveDesktop(gatewayRoute), incompatibleGateway);
+  const afterProbe = await core<{ capabilities: AdapterCapabilitySummary }>("harnesses.save", registration);
+  assert.deepEqual(afterProbe.capabilities, afterDiscovery);
+
+  appInstalled = true;
+  versionAvailable = true;
+  const saved = await core<{ capabilities: AdapterCapabilitySummary }>("harnesses.save", registration);
+  assert.equal(saved.capabilities.openDesktop, true);
+  assert.equal(saved.capabilities.identityLogin, false);
 });
 
 test("harness defaults persist, leave trust and quota intact, and never materialize in native children", async t => {

@@ -10,7 +10,7 @@ const ENGINE_INITIALS: Readonly<Record<string, string>> = {
   kimi: "KM",
   zcode: "ZC",
 };
-const HARNESS_DISPLAY_SUFFIX = /\s*[（(]\s*(?:desktop\s*\/\s*cli|cli\s*\/\s*desktop|desktop|cli)\s*[)）]/gi;
+const HARNESS_DISPLAY_SUFFIX = /\s*[（(]\s*(?:desktop\s*\/\s*cli|cli\s*\/\s*desktop)\s*[)）]/gi;
 
 export function stripHarnessDisplaySuffix(name: string): string {
   const cleaned = name.replace(HARNESS_DISPLAY_SUFFIX, "").replace(/\s{2,}/g, " ").trim();

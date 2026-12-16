@@ -60,7 +60,7 @@ const MOCK_ADAPTERS: HarnessAdapterSummary[] = [
   },
   {
     targetId: "codex-cli",
-    displayName: "Codex (Desktop / CLI)",
+    displayName: "Codex",
     kind: "cli",
     capabilities: {
       ...BASE_CAPS,
@@ -71,6 +71,38 @@ const MOCK_ADAPTERS: HarnessAdapterSummary[] = [
       openDesktopDirectory: true,
       supportedModelProtocols: ["openai-responses", "openai-chat"],
       permissionModes: ["read-only", "edits", "full-access"],
+    },
+  },
+  {
+    targetId: "kimi-cli",
+    displayName: "Kimi",
+    kind: "cli",
+    capabilities: {
+      ...BASE_CAPS,
+      openTui: true,
+      tuiResume: true,
+      openDesktop: true,
+      openDesktopDirectory: false,
+      identityLogin: true,
+      supportedModelProtocols: ["openai-chat", "anthropic-messages"],
+      reasoningEfforts: undefined,
+      permissionModes: undefined,
+    },
+  },
+  {
+    targetId: "zcode-cli",
+    displayName: "ZCode",
+    kind: "cli",
+    capabilities: {
+      ...BASE_CAPS,
+      openTui: true,
+      tuiResume: true,
+      openDesktop: true,
+      openDesktopDirectory: false,
+      identityLogin: false,
+      supportedModelProtocols: ["openai-chat", "anthropic-messages"],
+      reasoningEfforts: undefined,
+      permissionModes: undefined,
     },
   },
   {
@@ -156,6 +188,41 @@ const MOCK_CAPABILITIES: Record<string, AdapterCapabilitySummary> = Object.fromE
   ]),
 );
 
+const MOCK_HARNESS_CAPABILITIES: Record<string, AdapterCapabilitySummary> = {
+  claude: { ...MOCK_CAPABILITIES["claude-code-cli"] },
+  codex: { ...MOCK_CAPABILITIES["codex-cli"] },
+  "codex-chatgpt": { ...MOCK_CAPABILITIES["codex-cli"] },
+  "codex-cli-only": {
+    ...MOCK_CAPABILITIES["codex-cli"],
+    openDesktop: false,
+    openDesktopDirectory: false,
+  },
+  "kimi-cli": { ...MOCK_CAPABILITIES["kimi-cli"] },
+  "kimi-app": {
+    ...MOCK_CAPABILITIES["kimi-cli"],
+    openTui: false,
+    tuiResume: false,
+    openDesktop: true,
+    openDesktopDirectory: false,
+    identityLogin: false,
+    supportedModelProtocols: [],
+  },
+  "zcode-cli": { ...MOCK_CAPABILITIES["zcode-cli"] },
+  "zcode-app": {
+    ...MOCK_CAPABILITIES["zcode-cli"],
+    openTui: false,
+    tuiResume: false,
+    openDesktop: true,
+    openDesktopDirectory: false,
+    identityLogin: false,
+    supportedModelProtocols: [],
+  },
+  cursor: { ...MOCK_CAPABILITIES["cursor-desktop"] },
+  antigravity: { ...MOCK_CAPABILITIES["antigravity-desktop"] },
+  gemini: { ...MOCK_CAPABILITIES["gemini-cli"] },
+  trae: { ...MOCK_CAPABILITIES["trae-cli"] },
+};
+
 const MOCK_GATEWAYS: IdentityGatewaySummary[] = [
   {
     id: "gw-primary",
@@ -193,13 +260,14 @@ function buildInitialHarnesses(): HarnessEntry[] {
   return [
     {
       id: "claude",
-      name: "Claude Code",
+      name: "Claude Code CLI",
       targetId: "claude-code-cli",
-      entryPath: "/usr/local/bin/claude",
+      entryPath: "/opt/homebrew/bin/claude",
       available: true,
       granted: true,
       approvalState: "granted",
-      resolvedEntry: "/usr/local/bin/claude",
+      resolvedEntry: "/opt/homebrew/bin/claude",
+      capabilities: MOCK_HARNESS_CAPABILITIES.claude,
       usedBy: [
         { id: "claude-reviewer", name: "代码审查员" },
         { id: "claude-builder", name: "全自动施工员" },
@@ -207,17 +275,90 @@ function buildInitialHarnesses(): HarnessEntry[] {
     },
     {
       id: "codex",
-      name: "Codex",
+      name: "Codex CLI (Homebrew)",
       targetId: "codex-cli",
-      entryPath: "/usr/local/bin/codex",
+      entryPath: "/opt/homebrew/bin/codex",
       available: true,
       granted: true,
       approvalState: "granted",
-      resolvedEntry: "/usr/local/bin/codex",
+      resolvedEntry: "/opt/homebrew/bin/codex",
+      capabilities: MOCK_HARNESS_CAPABILITIES.codex,
       usedBy: [
         { id: "codex-editor", name: "架构重构助手（网关）" },
         { id: "codex-account", name: "Codex 独立账号" },
       ],
+    },
+    {
+      id: "codex-chatgpt",
+      name: "Codex (ChatGPT.app)",
+      targetId: "codex-cli",
+      entryPath: "/Applications/ChatGPT.app/Contents/SharedSupport/CodexCLI.app/Contents/MacOS/codex",
+      available: true,
+      granted: true,
+      approvalState: "granted",
+      resolvedEntry: "/Applications/ChatGPT.app/Contents/SharedSupport/CodexCLI.app/Contents/MacOS/codex",
+      capabilities: MOCK_HARNESS_CAPABILITIES["codex-chatgpt"],
+      usedBy: [],
+    },
+    {
+      id: "codex-cli-only",
+      name: "Codex CLI (/Volumes/Work)",
+      targetId: "codex-cli",
+      entryPath: "/Volumes/Work/bin/codex",
+      available: true,
+      granted: true,
+      approvalState: "granted",
+      resolvedEntry: "/Volumes/Work/bin/codex",
+      capabilities: MOCK_HARNESS_CAPABILITIES["codex-cli-only"],
+      usedBy: [],
+    },
+    {
+      id: "kimi-cli",
+      name: "Kimi CLI (Homebrew)",
+      targetId: "kimi-cli",
+      entryPath: "/opt/homebrew/bin/kimi",
+      available: true,
+      granted: true,
+      approvalState: "granted",
+      resolvedEntry: "/opt/homebrew/bin/kimi",
+      capabilities: MOCK_HARNESS_CAPABILITIES["kimi-cli"],
+      usedBy: [],
+    },
+    {
+      id: "kimi-app",
+      name: "Kimi (Kimi.app)",
+      targetId: "kimi-cli",
+      entryPath: "/Applications/Kimi.app/Contents/Resources/kimi-daimon",
+      available: true,
+      granted: true,
+      approvalState: "granted",
+      resolvedEntry: "/Applications/Kimi.app/Contents/Resources/kimi-daimon",
+      capabilities: MOCK_HARNESS_CAPABILITIES["kimi-app"],
+      usedBy: [],
+    },
+    {
+      id: "zcode-cli",
+      name: "ZCode CLI (Homebrew)",
+      targetId: "zcode-cli",
+      entryPath: "/opt/homebrew/bin/zcode",
+      available: true,
+      granted: true,
+      approvalState: "granted",
+      resolvedEntry: "/opt/homebrew/bin/zcode",
+      capabilities: MOCK_HARNESS_CAPABILITIES["zcode-cli"],
+      usedBy: [],
+    },
+    {
+      id: "zcode-app",
+      name: "ZCode (ZCode.app)",
+      targetId: "zcode-cli",
+      entryPath: "/Applications/ZCode.app/Contents/Resources/bin/zcode",
+      available: true,
+      granted: true,
+      approvalState: "granted",
+      resolvedEntry: "/Applications/ZCode.app/Contents/Resources/bin/zcode",
+      capabilities: MOCK_HARNESS_CAPABILITIES["zcode-app"],
+      usedBy: [],
     },
     {
       id: "cursor",
@@ -228,6 +369,7 @@ function buildInitialHarnesses(): HarnessEntry[] {
       granted: true,
       approvalState: "granted",
       resolvedEntry: "/Applications/Cursor.app",
+      capabilities: MOCK_HARNESS_CAPABILITIES.cursor,
       usedBy: [{ id: "cursor-dev", name: "Cursor 日常开发" }],
     },
     {
@@ -239,6 +381,7 @@ function buildInitialHarnesses(): HarnessEntry[] {
       granted: true,
       approvalState: "granted",
       resolvedEntry: "/Applications/Antigravity.app",
+      capabilities: MOCK_HARNESS_CAPABILITIES.antigravity,
       usedBy: [{ id: "ag-gateway", name: "Antigravity（网关边界测试）" }],
     },
     {
@@ -250,6 +393,7 @@ function buildInitialHarnesses(): HarnessEntry[] {
       granted: true,
       approvalState: "granted",
       resolvedEntry: "/usr/local/bin/gemini",
+      capabilities: MOCK_HARNESS_CAPABILITIES.gemini,
       usedBy: [{ id: "gemini-longname", name: "超长名称压力测试身份 · Super-Long-Enterprise-Workspace-Identity" }],
     },
     {
@@ -261,6 +405,7 @@ function buildInitialHarnesses(): HarnessEntry[] {
       granted: true,
       approvalState: "granted",
       resolvedEntry: "/usr/local/bin/trae",
+      capabilities: MOCK_HARNESS_CAPABILITIES.trae,
       usedBy: [],
     },
   ];
@@ -493,6 +638,7 @@ function createMockIdentityBridge(): { bridge: UiBridge } {
             tools: MOCK_TOOLS,
             gateways: MOCK_GATEWAYS,
             adapterCapabilities: MOCK_CAPABILITIES,
+            harnessCapabilities: MOCK_HARNESS_CAPABILITIES,
           } as TResult;
         case "core.identities.deriveCatalog":
           return {
@@ -504,6 +650,7 @@ function createMockIdentityBridge(): { bridge: UiBridge } {
               Object.entries(MOCK_CAPABILITIES).map(([k, v]) => [k, v.supportedModelProtocols]),
             ),
             adapterCapabilities: MOCK_CAPABILITIES,
+            harnessCapabilities: MOCK_HARNESS_CAPABILITIES,
           } as TResult;
         case "core.identities.derive": {
           const id = String(params?.id ?? "").trim();
@@ -646,7 +793,9 @@ function createMockIdentityBridge(): { bridge: UiBridge } {
               ? params.harness
               : identities.find((i) => !i.default && i.ref.identity === params?.identity)?.harnessId;
           const target = harnesses.find((h) => h.id === harnessId)?.targetId;
-          const caps = target ? MOCK_CAPABILITIES[target] : undefined;
+          const caps =
+            (harnessId ? MOCK_HARNESS_CAPABILITIES[harnessId] : undefined) ??
+            (target ? MOCK_CAPABILITIES[target] : undefined);
           const hasCwd = typeof params?.cwd === "string" && params.cwd.trim().length > 0;
           return {
             opened: true,
@@ -820,14 +969,16 @@ export function IdentityWorkbenchShowcase({
   const { bridge } = useMemo(() => createMockIdentityBridge(), []);
   const [publishTarget, setPublishTarget] = useState<IdentityWorkbenchItem | null>(null);
   const [showcaseMode, setShowcaseMode] = useState<"identities" | "cli">("identities");
+  const [identityLaunchOpen, setIdentityLaunchOpen] = useState(false);
   const [comboDialogOpen, setComboDialogOpen] = useState(false);
   const [handoffDialogOpen, setHandoffDialogOpen] = useState(false);
   const [quickDeriveOpen, setQuickDeriveOpen] = useState(false);
   const [workbenchRefreshKey, setWorkbenchRefreshKey] = useState(0);
 
-  const handleLaunched = (res: IdentityQuickLaunchResult) => {
+  const handleLaunched = (res: IdentityQuickLaunchResult, skipDesktopToast = false) => {
     const label = res.identityName ?? res.identityRef.identity ?? res.identityRef.harness ?? "";
     if (res.mode === "desktop") {
+      if (skipDesktopToast) return;
       notify(
         res.directoryApplied === false
           ? t([`桌面端主窗口已唤起「${label}」（不支持按目录打开）`, `Opened desktop main window for "${label}" (folder not applied)`])
@@ -892,6 +1043,13 @@ export function IdentityWorkbenchShowcase({
         </Button>
         <Button
           size="small"
+          data-gallery-action="open-identity-launch"
+          onClick={() => setIdentityLaunchOpen(true)}
+        >
+          {t(["预览启动身份弹窗", "Preview Launch Dialog"])}
+        </Button>
+        <Button
+          size="small"
           data-gallery-action="open-combo-launch"
           onClick={() => setComboDialogOpen(true)}
         >
@@ -916,9 +1074,9 @@ export function IdentityWorkbenchShowcase({
         {showcaseMode === "identities" ? (
           <IdentityWorkbench
             surface={surface}
-            initialRef={{ harness: "cursor" }}
+            initialRef={{ harness: "codex-chatgpt" }}
             refreshKey={workbenchRefreshKey}
-            onLaunched={handleLaunched}
+            onLaunched={(res) => handleLaunched(res, true)}
             onOpenPublish={(item) => setPublishTarget(item)}
           />
         ) : (
@@ -926,13 +1084,20 @@ export function IdentityWorkbenchShowcase({
         )}
       </div>
       <IdentityQuickLaunchDialog
+        mode="identity"
+        open={identityLaunchOpen}
+        defaultCwd="/Users/demo/project"
+        onClose={() => setIdentityLaunchOpen(false)}
+        onLaunched={(res) => handleLaunched(res)}
+      />
+      <IdentityQuickLaunchDialog
         mode="combination"
         combinationId="ui-polish-kit"
         combinationName="UI Polish Kit"
         open={comboDialogOpen}
         defaultCwd="/Users/demo/project"
         onClose={() => setComboDialogOpen(false)}
-        onLaunched={handleLaunched}
+        onLaunched={(res) => handleLaunched(res)}
       />
       <IdentityQuickLaunchDialog
         mode="handoff"
@@ -942,7 +1107,7 @@ export function IdentityWorkbenchShowcase({
         open={handoffDialogOpen}
         defaultCwd="/Users/demo/project"
         onClose={() => setHandoffDialogOpen(false)}
-        onLaunched={handleLaunched}
+        onLaunched={(res) => handleLaunched(res)}
       />
       <QuickDeriveIdentityDialog
         open={quickDeriveOpen}

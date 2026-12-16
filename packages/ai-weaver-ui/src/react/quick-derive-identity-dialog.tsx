@@ -16,7 +16,11 @@ import {
 } from "./model-effort-model.js";
 import { PaperSegmented } from "./sliding-indicator.js";
 import { LightDialog } from "./surfaces.js";
-import { resolveInheritedContextWindow, suggestForkedIdentityId } from "./identity-workbench/model.js";
+import {
+  resolveEffectiveHarnessCapabilities,
+  resolveInheritedContextWindow,
+  suggestForkedIdentityId,
+} from "./identity-workbench/model.js";
 
 export interface DeriveCatalogResponse {
   harnesses: Array<{
@@ -50,6 +54,7 @@ export interface DeriveCatalogResponse {
   sources: DerivedIdentityResult[];
   adapterProtocols: Record<string, GatewayProtocol[]>;
   adapterCapabilities?: Record<string, AdapterCapabilitySummary>;
+  harnessCapabilities?: Record<string, AdapterCapabilitySummary>;
 }
 
 export interface DerivedIdentityResult {
@@ -206,14 +211,30 @@ export function QuickDeriveIdentityDialog({
     () => (mode === "identity" && selectedSource?.targetId) || catalog?.harnesses.find((h) => h.id === activeHarnessId)?.targetId || "",
     [catalog, mode, selectedSource, activeHarnessId],
   );
+  const activeCapabilities = useMemo(
+    () =>
+      resolveEffectiveHarnessCapabilities({
+        harnessId: activeHarnessId || undefined,
+        targetId: activeTargetId || undefined,
+        harnessCapabilities: catalog?.harnessCapabilities,
+        adapterCapabilities: catalog?.adapterCapabilities,
+      }),
+    [activeHarnessId, activeTargetId, catalog?.adapterCapabilities, catalog?.harnessCapabilities],
+  );
+  const allowedProtocols =
+    activeCapabilities?.supportedModelProtocols ??
+    (activeTargetId ? catalog?.adapterProtocols?.[activeTargetId] : undefined);
+  const supportsAccounts = activeCapabilities?.identityLogin !== false;
   const compatibleGateways = useMemo(() => {
     if (!catalog) return [];
-    const allowed = activeTargetId ? catalog.adapterProtocols?.[activeTargetId] : undefined;
-    return allowed !== undefined
-      ? catalog.gateways.filter((g) => isGatewayCompatibleWithProtocols(g, allowed))
+    return allowedProtocols !== undefined
+      ? catalog.gateways.filter((g) => isGatewayCompatibleWithProtocols(g, allowedProtocols))
       : catalog.gateways;
-  }, [catalog, activeTargetId]);
-  const matchingAccounts = useMemo(() => (catalog?.accounts ?? []).filter((a) => !activeHarnessId || a.harnessId === activeHarnessId), [catalog, activeHarnessId]);
+  }, [allowedProtocols, catalog]);
+  const matchingAccounts = useMemo(
+    () => (supportsAccounts ? (catalog?.accounts ?? []).filter((a) => !activeHarnessId || a.harnessId === activeHarnessId) : []),
+    [catalog, activeHarnessId, supportsAccounts],
+  );
   const existingIds = useMemo(() => new Set((catalog?.sources ?? []).map((s) => s.id)), [catalog]);
 
   useEffect(() => {
@@ -222,11 +243,9 @@ export function QuickDeriveIdentityDialog({
     if (base) setId(suggestForkedIdentityId(base, name.trim() || "custom", existingIds));
   }, [open, idTouched, mode, activeHarnessId, sourceId, name, existingIds]);
 
-  const activeCapabilities = activeTargetId ? catalog?.adapterCapabilities?.[activeTargetId] : undefined;
   const gatewayOptions = useMemo<SelectOptionItem[]>(() => {
-    const supported = activeCapabilities?.supportedModelProtocols;
-    return buildGroupedGatewayOptions(compatibleGateways, { supportedProtocols: supported });
-  }, [activeCapabilities?.supportedModelProtocols, compatibleGateways]);
+    return buildGroupedGatewayOptions(compatibleGateways, { supportedProtocols: allowedProtocols });
+  }, [allowedProtocols, compatibleGateways]);
 
   const applySource = (nextId: string, nextMode: "harness" | "identity") => {
     setError("");
@@ -234,13 +253,23 @@ export function QuickDeriveIdentityDialog({
     setSourceId(nextId);
     const src = catalog?.sources.find((s) => s.id === nextId);
     const srcTargetId = src?.targetId || catalog?.harnesses.find((h) => h.id === src?.harnessId)?.targetId || "";
-    const srcSupportsCtx = Boolean(
-      srcTargetId && catalog?.adapterCapabilities?.[srcTargetId]?.contextWindowOverride === true,
-    );
+    const srcCaps = resolveEffectiveHarnessCapabilities({
+      harnessId: src?.harnessId,
+      targetId: srcTargetId || undefined,
+      harnessCapabilities: catalog?.harnessCapabilities,
+      adapterCapabilities: catalog?.adapterCapabilities,
+    });
+    const srcSupportsCtx = srcCaps?.contextWindowOverride === true;
     const srcCtxTokens = srcSupportsCtx ? validPositiveInt(src?.contextWindowTokens) : undefined;
     setContextWindowTokens(srcCtxTokens !== undefined ? String(srcCtxTokens) : "");
-    if (src?.gateway) { setSupply("gateway"); setGatewayId(src.gateway); setAccountId(""); }
-    else if (src?.accountId) { setSupply("account"); setAccountId(src.accountId); setGatewayId(""); }
+    const srcProtocols = srcCaps?.supportedModelProtocols ?? (srcTargetId ? catalog?.adapterProtocols?.[srcTargetId] : undefined);
+    const srcGw = src?.gateway ? catalog?.gateways.find((g) => g.id === src.gateway) : undefined;
+    const srcGatewayAllowed =
+      Boolean(src?.gateway) &&
+      (srcProtocols === undefined || (Boolean(srcGw) && isGatewayCompatibleWithProtocols(srcGw!, srcProtocols)));
+    const srcAccountAllowed = Boolean(src?.accountId) && srcCaps?.identityLogin !== false;
+    if (srcGatewayAllowed && src?.gateway) { setSupply("gateway"); setGatewayId(src.gateway); setAccountId(""); }
+    else if (srcAccountAllowed && src?.accountId) { setSupply("account"); setAccountId(src.accountId); setGatewayId(""); }
     else { setSupply("native"); setAccountId(""); setGatewayId(""); }
   };
 

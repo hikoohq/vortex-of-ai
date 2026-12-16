@@ -88,6 +88,28 @@ export interface HarnessCapabilities {
   subscriptionOAuth?: boolean;
 }
 
+export type HarnessInstallationCapabilityOverride = Partial<Pick<HarnessCapabilities,
+  "openTui" | "tuiResume" | "openDesktop" | "openDesktopDirectory" | "supportedModelProtocols" | "identityLogin">>;
+
+export function mergeHarnessCapabilities<T extends Partial<HarnessCapabilities>>(
+  base: T, override?: HarnessInstallationCapabilityOverride | null,
+): T {
+  const capabilities = { ...base };
+  if (override) {
+    for (const key of ["openTui", "tuiResume", "openDesktop", "identityLogin"] as const) {
+      if (typeof override[key] === "boolean") capabilities[key] = base[key] === true && override[key];
+    }
+    if (typeof override.openDesktopDirectory === "boolean")
+      capabilities.openDesktopDirectory = base.openDesktop === true && base.openDesktopDirectory !== false && override.openDesktopDirectory;
+    const protocols = override.supportedModelProtocols;
+    if (Array.isArray(protocols))
+      capabilities.supportedModelProtocols = (base.supportedModelProtocols ?? []).filter(protocol => protocols.includes(protocol));
+  }
+  if (capabilities.openTui === false) capabilities.tuiResume = false;
+  if (capabilities.openDesktop === false) capabilities.openDesktopDirectory = false;
+  return capabilities;
+}
+
 export interface HarnessInstallation {
   targetId: string;
   displayName: string;
@@ -96,6 +118,7 @@ export interface HarnessInstallation {
   version: string | null;
   available: boolean;
   configDir?: string | null;
+  capabilities?: HarnessInstallationCapabilityOverride;
   reason?: string;
 }
 

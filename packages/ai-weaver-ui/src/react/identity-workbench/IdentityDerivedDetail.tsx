@@ -71,6 +71,7 @@ import {
   readIdentityMarketCategories,
   readIdentityUserTags,
   resolveDerivedCoreSpecs,
+  resolveEffectiveHarnessCapabilities,
   resolveInheritedContextWindow,
   type IdentityDraft,
   type IdentityEditSection,
@@ -100,6 +101,7 @@ export interface IdentityDerivedDetailProps {
   harnesses: readonly HarnessEntry[];
   adaptersByTarget: ReadonlyMap<string, HarnessAdapterSummary>;
   adapterCapabilities?: Readonly<Record<string, AdapterCapabilitySummary>>;
+  harnessCapabilities?: Readonly<Record<string, AdapterCapabilitySummary>>;
   tools: readonly IdentityToolSummary[];
   gateways: readonly IdentityGatewaySummary[];
   gatewaysById: ReadonlyMap<string, IdentityGatewaySummary>;
@@ -147,6 +149,7 @@ export const IdentityDerivedDetail = memo(function IdentityDerivedDetail({
   harnesses,
   adaptersByTarget,
   adapterCapabilities,
+  harnessCapabilities,
   tools,
   gateways,
   gatewaysById,
@@ -189,12 +192,21 @@ export const IdentityDerivedDetail = memo(function IdentityDerivedDetail({
 
   const matchedHarness = harnesses.find((h) => h.id === draft.harness);
   const matchedAdapter = matchedHarness ? adaptersByTarget.get(matchedHarness.targetId) : undefined;
-  const catalogCap = matchedHarness ? adapterCapabilities?.[matchedHarness.targetId] : undefined;
-  const adapterCap = matchedAdapter?.capabilities;
-  const matchedCapability = catalogCap ?? adapterCap;
+  const effectiveCapability = useMemo(
+    () =>
+      resolveEffectiveHarnessCapabilities({
+        harnessId: matchedHarness?.id ?? draft.harness,
+        targetId: matchedHarness?.targetId ?? selected?.targetId,
+        harness: matchedHarness,
+        harnessCapabilities,
+        adapterCapabilities,
+        adaptersByTarget,
+      }),
+    [adapterCapabilities, adaptersByTarget, draft.harness, harnessCapabilities, matchedHarness, selected?.targetId],
+  );
   const permissionCapability =
-    catalogCap !== undefined || adapterCap !== undefined
-      ? { permissionModes: catalogCap?.permissionModes ?? adapterCap?.permissionModes }
+    effectiveCapability !== undefined
+      ? { permissionModes: effectiveCapability.permissionModes }
       : undefined;
   const selectedGateway = draft.gateway.trim() ? gatewaysById.get(draft.gateway.trim()) : undefined;
   const poolNowMs = useAccountPoolExpiryClock(accounts);
@@ -207,21 +219,19 @@ export const IdentityDerivedDetail = memo(function IdentityDerivedDetail({
     harnessId: draft.harness,
     accountId: draft.supplyMode === "account" && draft.accountPool ? (accountPoolView?.activeAccount?.id ?? "") : draft.accountId,
     gateway: selectedGateway,
-    capabilities: matchedCapability,
+    capabilities: effectiveCapability,
   });
-  const supportsAccounts = Boolean(matchedAdapter?.capabilities?.identityLogin ?? matchedCapability?.identityLogin);
-  const effectiveLaunchCapabilities =
-    catalogCap || adapterCap ? { ...adapterCap, ...catalogCap } : undefined;
-  const supportsTui = supportsTuiLaunch(effectiveLaunchCapabilities);
-  const supportsDesktop = supportsDesktopLaunch(effectiveLaunchCapabilities);
-  const supportsDesktopDir = supportsDesktopDirectory(effectiveLaunchCapabilities);
+  const supportsAccounts = Boolean(effectiveCapability?.identityLogin);
+  const supportsTui = supportsTuiLaunch(effectiveCapability);
+  const supportsDesktop = supportsDesktopLaunch(effectiveCapability);
+  const supportsDesktopDir = supportsDesktopDirectory(effectiveCapability);
   const issues = selected?.issues ?? [];
   const hasErrorIssue = issues.some((issue) => issue.severity === "error");
   const savedMode = selected ? getIdentitySupplyMode(selected) : "native";
   const entranceDirty = !creating && selected ? isIdentityEntranceDirty(draft, selected) : false;
   const gatewayDefaultModel =
     draft.supplyMode === "gateway"
-      ? resolvePreferredGatewayDefaultModel(selectedGateway, matchedCapability?.supportedModelProtocols)
+      ? resolvePreferredGatewayDefaultModel(selectedGateway, effectiveCapability?.supportedModelProtocols)
       : undefined;
   const { inheritedBaseModel, inheritedBaseEffort } = resolveDerivedInheritedBaseDefaults({
     supplyMode: draft.supplyMode,
@@ -242,14 +252,14 @@ export const IdentityDerivedDetail = memo(function IdentityDerivedDetail({
         effectiveModel,
         supplyMode: draft.supplyMode,
         gateway: selectedGateway,
-        supportedProtocols: matchedCapability?.supportedModelProtocols,
+        supportedProtocols: effectiveCapability?.supportedModelProtocols,
         candidates: modelEffort.candidates,
         discovered: modelEffort.discovered,
       }),
     [
       draft.supplyMode,
+      effectiveCapability?.supportedModelProtocols,
       effectiveModel,
-      matchedCapability?.supportedModelProtocols,
       modelEffort.candidates,
       modelEffort.discovered,
       selectedGateway,
@@ -259,21 +269,35 @@ export const IdentityDerivedDetail = memo(function IdentityDerivedDetail({
     () =>
       resolveContextWindowFieldState({
         value: draft.contextWindowTokens,
-        capabilities: matchedCapability,
+        capabilities: effectiveCapability,
         inheritedTokens: inheritedContext?.tokens,
       }),
-    [draft.contextWindowTokens, inheritedContext?.tokens, matchedCapability],
+    [draft.contextWindowTokens, effectiveCapability, inheritedContext?.tokens],
   );
+  const supplyDiag = useMemo(
+    () =>
+      evaluateIdentitySupplyDiagnostics(
+        draft,
+        harnesses,
+        adaptersByTarget,
+        gatewaysById,
+        accountsById,
+        accounts,
+        harnessCapabilities,
+      ),
+    [accounts, accountsById, adaptersByTarget, draft, gatewaysById, harnessCapabilities, harnesses],
+  );
+  const supplyBlocked = supplyDiag?.tone === "error";
   const supplyIncomplete =
     (draft.supplyMode === "account" && !draft.accountPool && !draft.accountId.trim()) ||
     (draft.supplyMode === "gateway" && !draft.gateway.trim());
   const canCreate = Boolean(
-    draft.id.trim() && draft.harness.trim() && !avatarUploading && !supplyIncomplete && !contextWindowState.invalid,
-  );
-
-  const supplyDiag = useMemo(
-    () => evaluateIdentitySupplyDiagnostics(draft, harnesses, adaptersByTarget, gatewaysById, accountsById, accounts),
-    [accounts, accountsById, adaptersByTarget, draft, gatewaysById, harnesses],
+    draft.id.trim() &&
+      draft.harness.trim() &&
+      !avatarUploading &&
+      !supplyIncomplete &&
+      !supplyBlocked &&
+      !contextWindowState.invalid,
   );
 
   const overrides = useMemo(
@@ -374,7 +398,7 @@ export const IdentityDerivedDetail = memo(function IdentityDerivedDetail({
 
   const gatewayOptions = useMemo<SelectOptionItem[]>(() => {
     void locale;
-    const supported = matchedCapability?.supportedModelProtocols;
+    const supported = effectiveCapability?.supportedModelProtocols;
     const compatible = supported
       ? gateways.filter((gw) => isGatewayCompatibleWithProtocols(gw, supported))
       : gateways;
@@ -382,7 +406,7 @@ export const IdentityDerivedDetail = memo(function IdentityDerivedDetail({
       supportedProtocols: supported,
       currentGatewayId: draft.gateway,
     });
-  }, [draft.gateway, gateways, locale, matchedCapability?.supportedModelProtocols]);
+  }, [draft.gateway, effectiveCapability?.supportedModelProtocols, gateways, locale]);
 
   const accountModeOptions = useMemo<readonly PaperSegmentedOption<OfficialAccountMode>[]>(() => {
     void locale;
@@ -392,6 +416,9 @@ export const IdentityDerivedDetail = memo(function IdentityDerivedDetail({
     ];
   }, [locale]);
 
+  const supportsGateway =
+    effectiveCapability?.supportedModelProtocols === undefined ||
+    effectiveCapability.supportedModelProtocols.length > 0;
   const supplyOptions = useMemo<readonly PaperSegmentedOption<IdentitySupplyMode>[]>(() => {
     void locale;
     return [
@@ -399,11 +426,15 @@ export const IdentityDerivedDetail = memo(function IdentityDerivedDetail({
       {
         value: "account",
         label: tr("shared.identity.supplyAccount", "独立官方账号"),
-        disabled: Boolean(matchedHarness && !supportsAccounts),
+        disabled: Boolean(matchedHarness && !supportsAccounts && draft.supplyMode !== "account"),
       },
-      { value: "gateway", label: tr("shared.identity.supplyGateway", "万径通模型组") },
+      {
+        value: "gateway",
+        label: tr("shared.identity.supplyGateway", "万径通模型组"),
+        disabled: Boolean(matchedHarness && !supportsGateway && draft.supplyMode !== "gateway"),
+      },
     ];
-  }, [locale, matchedHarness, supportsAccounts]);
+  }, [draft.supplyMode, locale, matchedHarness, supportsAccounts, supportsGateway]);
 
   const toolsByKey = useMemo(() => {
     const map = new Map<string, IdentityToolSummary>();
@@ -434,16 +465,33 @@ export const IdentityDerivedDetail = memo(function IdentityDerivedDetail({
 
   const handleHarnessChange = (nextHarnessId: string) => {
     const nextHarness = harnesses.find((h) => h.id === nextHarnessId);
-    const nextCatalogCap = nextHarness ? adapterCapabilities?.[nextHarness.targetId] : undefined;
-    const nextAdapterCap = nextHarness ? adaptersByTarget.get(nextHarness.targetId)?.capabilities : undefined;
-    const nextSupportsAcc = Boolean(nextAdapterCap?.identityLogin ?? nextCatalogCap?.identityLogin);
-    const nextSupportsContextOverride = (nextCatalogCap ?? nextAdapterCap)?.contextWindowOverride === true;
+    const nextCap = resolveEffectiveHarnessCapabilities({
+      harnessId: nextHarnessId,
+      targetId: nextHarness?.targetId,
+      harness: nextHarness,
+      harnessCapabilities,
+      adapterCapabilities,
+      adaptersByTarget,
+    });
+    const nextSupportsAcc = Boolean(nextCap?.identityLogin);
+    const nextProtocols = nextCap?.supportedModelProtocols;
+    const nextSupportsContextOverride = nextCap?.contextWindowOverride === true;
     onDraftChange((prev) => {
       const prevAcc = prev.accountId.trim() ? accountsById.get(prev.accountId.trim()) : undefined;
       const incompatibleAccount =
         (prev.accountPool && !nextSupportsAcc) ||
         (Boolean(prev.accountId.trim()) &&
           (!nextSupportsAcc || !nextHarness || (prevAcc ? prevAcc.targetId !== nextHarness.targetId : true)));
+      const prevGwId = prev.gateway.trim();
+      const prevGw = prevGwId ? gatewaysById.get(prevGwId) : undefined;
+      const incompatibleGateway =
+        nextProtocols !== undefined &&
+        (nextProtocols.length === 0
+          ? prev.supplyMode === "gateway" || Boolean(prevGwId)
+          : Boolean(prevGwId) && (!prevGw || !isGatewayCompatibleWithProtocols(prevGw, nextProtocols)));
+      let nextSupplyMode = prev.supplyMode;
+      if (incompatibleAccount && nextSupplyMode === "account") nextSupplyMode = "native";
+      if (incompatibleGateway && nextSupplyMode === "gateway") nextSupplyMode = "native";
       return {
         ...prev,
         harness: nextHarnessId,
@@ -452,9 +500,10 @@ export const IdentityDerivedDetail = memo(function IdentityDerivedDetail({
           ? {
               accountPool: false,
               accountId: "",
-              supplyMode: prev.supplyMode === "account" ? "native" : prev.supplyMode,
             }
           : {}),
+        ...(incompatibleGateway ? { gateway: "" } : {}),
+        ...(nextSupplyMode !== prev.supplyMode ? { supplyMode: nextSupplyMode } : {}),
       };
     });
   };
@@ -479,18 +528,18 @@ export const IdentityDerivedDetail = memo(function IdentityDerivedDetail({
         : false,
       candidates: modelEffort.candidates,
       discovered: modelEffort.discovered,
-      capabilities: matchedCapability,
+      capabilities: effectiveCapability,
       harnessDefaultModel: inheritedBaseModel,
       harnessDefaultEffort: inheritedBaseEffort,
     });
   }, [
     accountPoolView,
     draft,
+    effectiveCapability,
     harnessTitle,
     isAccountPoolMode,
     locale,
     matchedAdapter?.displayName,
-    matchedCapability,
     modelEffort.candidates,
     modelEffort.discovered,
     selectedAccount,
@@ -719,7 +768,7 @@ export const IdentityDerivedDetail = memo(function IdentityDerivedDetail({
           <CardSaveBar
             dirty={basicDirty}
             saving={savingSection === "basic"}
-            canSave={!avatarUploading && !supplyIncomplete && !contextWindowState.invalid && savingSection === null}
+            canSave={!avatarUploading && !supplyIncomplete && !supplyBlocked && !contextWindowState.invalid && savingSection === null}
             changeToken={draftChangeToken}
             onSave={() => onSaveSection("basic")}
             onReset={() => onResetSection("basic")}
@@ -1044,7 +1093,7 @@ export const IdentityDerivedDetail = memo(function IdentityDerivedDetail({
           }
           candidates={modelEffort.candidates}
           discovered={modelEffort.discovered}
-          capabilities={matchedCapability}
+          capabilities={effectiveCapability}
           defaultModelHint={draft.supplyMode === "gateway" ? gatewayDefaultModel : inheritedBaseModel}
           effectiveModel={effectiveModel}
           loading={modelEffort.loading}
@@ -1054,7 +1103,7 @@ export const IdentityDerivedDetail = memo(function IdentityDerivedDetail({
           id={`${idPrefix}-context-window`}
           value={draft.contextWindowTokens}
           onChange={(contextWindowTokens) => onDraftChange((prev) => ({ ...prev, contextWindowTokens }))}
-          capabilities={matchedCapability}
+          capabilities={effectiveCapability}
           supplyMode={draft.supplyMode}
           inheritedTokens={inheritedContext?.tokens}
           inheritedSource={inheritedContext?.source}

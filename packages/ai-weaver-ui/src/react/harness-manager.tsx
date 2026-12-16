@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   CORE_QUOTA_CHANGED_EVENT,
+  type AdapterCapabilitySummary,
   type HarnessCapabilities,
   type HarnessInstallGuide,
   type HarnessInstallation,
@@ -92,6 +93,7 @@ export interface HarnessEntry {
   isolatedProfile?: boolean;
   nativeSummary?: HarnessNativeSummary;
   quota?: UnifiedQuotaSnapshot | null;
+  capabilities?: AdapterCapabilitySummary;
 }
 
 export interface DiscoveredHarnessItem extends HarnessInstallation {

@@ -91,6 +91,57 @@ export interface IdentityCatalogResponse {
   tools?: IdentityToolSummary[];
   gateways?: IdentityGatewaySummary[];
   adapterCapabilities?: Record<string, AdapterCapabilitySummary>;
+  harnessCapabilities?: Record<string, AdapterCapabilitySummary>;
+}
+
+export type EffectiveHarnessCapabilities = Partial<HarnessCapabilities>;
+
+export interface ResolveEffectiveHarnessCapabilitiesInput {
+  harnessId?: string | null;
+  targetId?: string | null;
+  harness?: Pick<HarnessEntry, "id" | "targetId" | "capabilities"> | null;
+  harnessCapabilities?: Readonly<Record<string, Partial<HarnessCapabilities>>> | null;
+  adapterCapabilities?: Readonly<Record<string, Partial<HarnessCapabilities>>> | null;
+  adaptersByTarget?: ReadonlyMap<string, Pick<HarnessAdapterSummary, "capabilities">> | null;
+}
+
+function mergeDefinedCapabilities(
+  base: Partial<HarnessCapabilities> | undefined,
+  override: Partial<HarnessCapabilities> | undefined,
+): Partial<HarnessCapabilities> | undefined {
+  if (!base) {
+    if (!override) return undefined;
+    const copy: Partial<HarnessCapabilities> = { ...override };
+    if (copy.openTui === false) copy.tuiResume = false;
+    if (copy.openDesktop === false) copy.openDesktopDirectory = false;
+    return copy;
+  }
+  if (!override) return { ...base };
+  const merged: Partial<HarnessCapabilities> = { ...base };
+  for (const [key, value] of Object.entries(override)) {
+    if (value !== undefined) {
+      (merged as Record<string, unknown>)[key] = value;
+    }
+  }
+  if (override.openTui === false) merged.tuiResume = false;
+  if (override.openDesktop === false) merged.openDesktopDirectory = false;
+  return merged;
+}
+
+export function resolveEffectiveHarnessCapabilities(
+  input: ResolveEffectiveHarnessCapabilitiesInput,
+): EffectiveHarnessCapabilities | undefined {
+  const effectiveHarnessId = input.harnessId?.trim() || input.harness?.id?.trim() || "";
+  const effectiveTargetId = input.targetId?.trim() || input.harness?.targetId?.trim() || "";
+  const adapterCap = effectiveTargetId ? input.adaptersByTarget?.get(effectiveTargetId)?.capabilities : undefined;
+  const catalogAdapterCap = effectiveTargetId ? input.adapterCapabilities?.[effectiveTargetId] : undefined;
+  const catalogHarnessCap = effectiveHarnessId ? input.harnessCapabilities?.[effectiveHarnessId] : undefined;
+  const entryCap = input.harness?.capabilities;
+
+  let resolved = mergeDefinedCapabilities(adapterCap, catalogAdapterCap);
+  resolved = mergeDefinedCapabilities(resolved, catalogHarnessCap);
+  resolved = mergeDefinedCapabilities(resolved, entryCap);
+  return resolved;
 }
 
 export interface IdentityLaunchRequest {
@@ -778,9 +829,18 @@ export function evaluateIdentitySupplyDiagnostics(
   gatewaysById: ReadonlyMap<string, IdentityGatewaySummary>,
   accountsById: ReadonlyMap<string, HarnessAccountSummary>,
   allAccounts?: readonly HarnessAccountSummary[],
+  harnessCapabilities?: Readonly<Record<string, AdapterCapabilitySummary>>,
 ): IdentityNoticeMessage | null {
   const harness = harnesses.find((h) => h.id === draft.harness);
-  const adapter = harness ? adaptersByTarget.get(harness.targetId) : undefined;
+  const effectiveCap = harness
+    ? resolveEffectiveHarnessCapabilities({
+        harnessId: harness.id,
+        targetId: harness.targetId,
+        harness,
+        harnessCapabilities,
+        adaptersByTarget,
+      })
+    : undefined;
   if (draft.supplyMode === "gateway" && draft.gateway.trim()) {
     const gw = gatewaysById.get(draft.gateway.trim());
     if (!gw) {
@@ -792,7 +852,7 @@ export function evaluateIdentitySupplyDiagnostics(
         }),
       };
     }
-    const supported = adapter?.capabilities?.supportedModelProtocols;
+    const supported = effectiveCap?.supportedModelProtocols;
     if (supported !== undefined && !isGatewayCompatibleWithProtocols(gw, supported)) {
       const gwProtocols = getGatewayIngressProtocolsUi(gw);
       return {
@@ -811,7 +871,7 @@ export function evaluateIdentitySupplyDiagnostics(
     }
   }
   if (draft.supplyMode === "account" && draft.accountPool) {
-    if (harness && adapter && !adapter.capabilities?.identityLogin) {
+    if (harness && effectiveCap && !effectiveCap.identityLogin) {
       return {
         tone: "error",
         title: tr("shared.identity.issue.loginUnsupportedTitle", "基类不支持独立账号登录"),
@@ -1088,6 +1148,7 @@ export function middleTruncatePath(path: string, maxLen = 44): string {
 }
 
 export type QuickLaunchTarget = DefaultTerminalApp | "native-desktop";
+export type QuickLaunchPrimaryMode = "cli" | "desktop";
 
 export type QuickLaunchCapabilities = Pick<
   HarnessCapabilities,
@@ -1122,6 +1183,8 @@ export interface QuickLaunchStateInput {
 export interface QuickLaunchState {
   canTui: boolean;
   canDesktop: boolean;
+  primaryMode: QuickLaunchPrimaryMode | null;
+  showPrimaryModeSwitch: boolean;
   desktopSelectable: boolean;
   desktopDisabledReason: "gateway" | "account" | null;
   desktopDirectorySupported: boolean;
@@ -1154,6 +1217,25 @@ export function evaluateQuickLaunchState(input: QuickLaunchStateInput): QuickLau
       : "cli-workbench";
 
   if (!hasTarget) {
+    if (!isRecordResume) {
+      return {
+        canTui: false,
+        canDesktop: false,
+        primaryMode: null,
+        showPrimaryModeSwitch: false,
+        desktopSelectable: false,
+        desktopDisabledReason: null,
+        desktopDirectorySupported: false,
+        resolvedTarget: null,
+        effectiveIsDesktop: false,
+        requiresCwd: false,
+        showCwdField: false,
+        canLaunch: false,
+        blockReason: null,
+        showCombinationDesktopWarning: false,
+        showDesktopNoDirNotice: false,
+      };
+    }
     const resolvedTarget: QuickLaunchTarget | null = !canUseAnyTerminal
       ? null
       : selectedTarget !== "native-desktop" && isTerminalChoiceAvailable(selectedTarget)
@@ -1162,15 +1244,17 @@ export function evaluateQuickLaunchState(input: QuickLaunchStateInput): QuickLau
     return {
       canTui: canUseAnyTerminal,
       canDesktop: false,
+      primaryMode: resolvedTarget !== null ? "cli" : null,
+      showPrimaryModeSwitch: false,
       desktopSelectable: false,
       desktopDisabledReason: null,
       desktopDirectorySupported: false,
       resolvedTarget,
       effectiveIsDesktop: false,
-      requiresCwd: !isRecordResume && resolvedTarget !== null,
-      showCwdField: !isRecordResume && resolvedTarget !== null,
-      canLaunch: isRecordResume && resolvedTarget !== null,
-      blockReason: isRecordResume && resolvedTarget === null ? "terminal-platform-unsupported" : null,
+      requiresCwd: false,
+      showCwdField: false,
+      canLaunch: resolvedTarget !== null,
+      blockReason: resolvedTarget === null ? "terminal-platform-unsupported" : null,
       showCombinationDesktopWarning: false,
       showDesktopNoDirNotice: false,
     };
@@ -1179,6 +1263,7 @@ export function evaluateQuickLaunchState(input: QuickLaunchStateInput): QuickLau
   const rawCanTui = isHandoffResume ? supportsTuiResume(capabilities) : supportsTuiLaunch(capabilities);
   const canTui = rawCanTui && canUseAnyTerminal;
   const canDesktop = !isHandoffResume && supportsDesktopLaunch(capabilities);
+  const showPrimaryModeSwitch = !isHandoffResume && canTui && canDesktop;
   const desktopDirectorySupported = canDesktop && supportsDesktopDirectory(capabilities);
   const desktopDisabledReason: "gateway" | "account" | null =
     canDesktop && routeMode !== "native" ? routeMode : null;
@@ -1204,6 +1289,8 @@ export function evaluateQuickLaunchState(input: QuickLaunchStateInput): QuickLau
   }
 
   const effectiveIsDesktop = resolvedTarget === "native-desktop";
+  const primaryMode: QuickLaunchPrimaryMode | null =
+    resolvedTarget === null ? null : effectiveIsDesktop ? "desktop" : "cli";
   const canLaunch = resolvedTarget !== null;
 
   let blockReason: QuickLaunchBlockReason | null = null;
@@ -1223,6 +1310,8 @@ export function evaluateQuickLaunchState(input: QuickLaunchStateInput): QuickLau
   return {
     canTui,
     canDesktop,
+    primaryMode,
+    showPrimaryModeSwitch,
     desktopSelectable,
     desktopDisabledReason,
     desktopDirectorySupported,

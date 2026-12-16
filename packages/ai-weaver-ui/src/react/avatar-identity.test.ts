@@ -135,6 +135,8 @@ describe("Batch C avatar, scan grouping, and derive error helpers", () => {
     assert.equal(avatarGlyph("青鸾秘书").text, "青");
     assert.equal(stripHarnessDisplaySuffix("Claude (Desktop / CLI)"), "Claude");
     assert.equal(stripHarnessDisplaySuffix("Codex (CLI / Desktop)"), "Codex");
+    assert.equal(stripHarnessDisplaySuffix("Codex CLI (/Volumes/Work) (cli)"), "Codex CLI (/Volumes/Work) (cli)");
+    assert.equal(stripHarnessDisplaySuffix("Codex CLI (/Volumes/Work) (Desktop)"), "Codex CLI (/Volumes/Work) (Desktop)");
   });
 
   it("groups discovered harnesses by targetId preferring registered then non-versioned stable path", () => {

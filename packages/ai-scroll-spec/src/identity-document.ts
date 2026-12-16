@@ -29,6 +29,7 @@ export interface IdentitiesCatalogResult extends IdentitiesListResult {
   gateways: IdentityCatalogGateway[];
   adapterProtocols?: Record<string, GatewayProtocol[]>;
   adapterCapabilities?: Record<string, AdapterCapabilitySummary>;
+  harnessCapabilities?: Record<string, AdapterCapabilitySummary>;
 }
 
 const identityFile = (home: string, id: string) => join(home, directories.identity, checkId(id) + ".json");

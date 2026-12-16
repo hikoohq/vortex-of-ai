@@ -15,6 +15,7 @@ import { useUiBridge, useUiLocale, useUiPreferences } from "./bridge.js";
 import { Button, Notice, StatusBadge, type NoticeTone } from "./controls.js";
 import type { HarnessAdapterSummary, HarnessEntry } from "./harness-manager.js";
 import { DirectoryPickerField, Field, Select, type SelectOptionItem } from "./inputs.js";
+import { usePaperToast } from "./paper-toast.js";
 import { PaperSegmented, type PaperSegmentedOption } from "./sliding-indicator.js";
 import { LightDialog } from "./surfaces.js";
 import {
@@ -33,12 +34,13 @@ import {
   normalizeWorkbenchItem,
   partitionIdentitiesForCombination,
   prioritizePreferredIdentities,
+  resolveEffectiveHarnessCapabilities,
   resolveHandoffResumeIds,
   suggestForkedIdentityId,
   type IdentityCatalogResponse,
   type IdentitySupplyMode,
   type IdentityWorkbenchItem,
-  type QuickLaunchCapabilities,
+  type QuickLaunchPrimaryMode,
   type QuickLaunchTarget,
 } from "./identity-workbench/model.js";
 
@@ -88,13 +90,29 @@ export interface RecentLaunchedIdentity {
 type ComboStrategy = "mounted" | "fork" | "attach" | "create";
 
 const LAST_CWD_PREFIX = "hikoo.launch.lastCwd.";
+const LAST_MODE_PREFIX = "hikoo.launch.lastMode.";
 const LAST_GLOBAL_CWD_KEY = "hikoo.launch.lastGlobalCwd";
 const LAST_IDENTITY_KEY = "hikoo.launch.lastIdentity";
 const RECENT_IDENTITIES_KEY = "hikoo.launch.recentIdentities";
 const MAX_RECENT_IDENTITIES = 8;
 
+const CLI_MODE_ICON = (
+  <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.65" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+    <rect x="2" y="3" width="12" height="10" rx="2" />
+    <path d="M5 6.5 7 8 5 9.5M8.5 9.5h2.5" />
+  </svg>
+);
+
+const DESKTOP_MODE_ICON = (
+  <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.65" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+    <rect x="2" y="2.75" width="12" height="8.5" rx="1.75" />
+    <path d="M5.5 13.5h5M8 11.25v2.25" />
+  </svg>
+);
+
 function readStorage(key: string): string {
   try {
+    if (typeof window === "undefined" || !window.localStorage) return "";
     return window.localStorage.getItem(key) ?? "";
   } catch {
     return "";
@@ -103,10 +121,30 @@ function readStorage(key: string): string {
 
 function writeStorage(key: string, value: string): void {
   try {
+    if (typeof window === "undefined" || !window.localStorage) return;
     if (value) window.localStorage.setItem(key, value);
   } catch {
     // Ignore restricted storage errors.
   }
+}
+
+function readRememberedLaunchModeByKey(key: string): QuickLaunchPrimaryMode | null {
+  if (!key) return null;
+  const saved = readStorage(`${LAST_MODE_PREFIX}${key}`);
+  return saved === "cli" || saved === "desktop" ? saved : null;
+}
+
+export function readRememberedLaunchMode(ref?: CoreIdentityRef | null): QuickLaunchPrimaryMode | null {
+  return ref ? readRememberedLaunchModeByKey(identityRefKey(ref)) : null;
+}
+
+export function recordRememberedLaunchMode(
+  refOrKey: CoreIdentityRef | string,
+  mode: QuickLaunchPrimaryMode,
+): void {
+  const key = typeof refOrKey === "string" ? refOrKey.trim() : identityRefKey(refOrKey);
+  if (!key) return;
+  writeStorage(`${LAST_MODE_PREFIX}${key}`, mode);
 }
 
 export function readRecentLaunchedIdentities(): RecentLaunchedIdentity[] {
@@ -169,6 +207,7 @@ export function IdentityQuickLaunchDialog({
 }: IdentityQuickLaunchDialogProps) {
   const locale = useUiLocale();
   const bridge = useUiBridge();
+  const toast = usePaperToast();
   const { preferences } = useUiPreferences();
   const idPrefix = useId();
 
@@ -176,7 +215,9 @@ export function IdentityQuickLaunchDialog({
 
   const [identities, setIdentities] = useState<IdentityWorkbenchItem[]>([]);
   const [harnesses, setHarnesses] = useState<HarnessEntry[]>([]);
-  const [adapterCapabilities, setAdapterCapabilities] = useState<Record<string, QuickLaunchCapabilities>>({});
+  const [adapters, setAdapters] = useState<HarnessAdapterSummary[]>([]);
+  const [adapterCapabilities, setAdapterCapabilities] = useState<Record<string, AdapterCapabilitySummary>>({});
+  const [harnessCapabilities, setHarnessCapabilities] = useState<Record<string, AdapterCapabilitySummary>>({});
   const [terminalApps, setTerminalApps] = useState<TerminalAppsResult["apps"]>([]);
   const [defaultExternalAppId, setDefaultExternalAppId] = useState<TerminalAppsResult["defaultApp"]>(null);
   const [embeddedSupported, setEmbeddedSupported] = useState<boolean>(() => bridge?.platform !== "win32");
@@ -184,16 +225,17 @@ export function IdentityQuickLaunchDialog({
   const [loadError, setLoadError] = useState<string | null>(null);
   const [submitBusy, setSubmitBusy] = useState(false);
   const [shellBusy, setShellBusy] = useState(false);
-  const [actionError, setActionError] = useState<string | null>(null);
 
   const [selectedRefKey, setSelectedRefKey] = useState("");
   const [cwd, setCwd] = useState("");
-  const [terminalApp, setTerminalApp] = useState<QuickLaunchTarget>(preferredTerminal);
+  const [selectedPrimaryMode, setSelectedPrimaryMode] = useState<QuickLaunchPrimaryMode>("cli");
+  const [cliTerminalApp, setCliTerminalApp] = useState<DefaultTerminalApp>(preferredTerminal);
 
   const cwdRef = useRef(cwd);
   cwdRef.current = cwd;
   const userEditedCwdRef = useRef(false);
   const wasOpenRef = useRef(false);
+  const lastSyncedModeKeyRef = useRef("");
 
   const handleCwdChange = useCallback((next: string) => {
     userEditedCwdRef.current = true;
@@ -281,6 +323,7 @@ export function IdentityQuickLaunchDialog({
     if (wasOpenRef.current) return;
     wasOpenRef.current = true;
     userEditedCwdRef.current = false;
+    lastSyncedModeKeyRef.current = "";
 
     const seq = ++loadSeqRef.current;
     const initIdentity = identityPropRef.current;
@@ -289,8 +332,8 @@ export function IdentityQuickLaunchDialog({
     const initComboId = combinationIdRef.current;
     setLoading(true);
     setLoadError(null);
-    setActionError(null);
-    setTerminalApp(preferredTerminalRef.current);
+    setCliTerminalApp(preferredTerminalRef.current);
+    setSelectedPrimaryMode(readRememberedLaunchMode(initIdentity) ?? "cli");
 
     const initialCwd = initDefaultCwd || readRememberedLaunchCwd(initIdentity);
     cwdRef.current = initialCwd;
@@ -306,29 +349,23 @@ export function IdentityQuickLaunchDialog({
         const nextIdentities =
           catRes.status === "fulfilled" ? (catRes.value.identities ?? []).map(normalizeWorkbenchItem) : [];
         const nextHarnesses = harRes.status === "fulfilled" ? (harRes.value.harnesses ?? []) : [];
+        const nextAdapters = harRes.status === "fulfilled" ? (harRes.value.adapters ?? []) : [];
         const nextApps = appsRes.status === "fulfilled" ? (appsRes.value.apps ?? []) : [];
         const nextDefaultExternal = appsRes.status === "fulfilled" ? (appsRes.value.defaultApp ?? null) : null;
         const nextEmbeddedSupported =
           appsRes.status === "fulfilled" && typeof appsRes.value.embeddedSupported === "boolean"
             ? appsRes.value.embeddedSupported
             : bridge?.platform !== "win32";
-        const mergedCapabilities: Record<string, QuickLaunchCapabilities> = {};
-        if (harRes.status === "fulfilled") {
-          for (const adapter of harRes.value.adapters ?? []) {
-            if (adapter.targetId && adapter.capabilities) {
-              mergedCapabilities[adapter.targetId] = adapter.capabilities;
-            }
-          }
-        }
-        if (catRes.status === "fulfilled" && catRes.value.adapterCapabilities) {
-          for (const [tid, cap] of Object.entries(catRes.value.adapterCapabilities as Record<string, AdapterCapabilitySummary>)) {
-            mergedCapabilities[tid] = { ...mergedCapabilities[tid], ...cap };
-          }
-        }
+        const nextAdapterCaps: Record<string, AdapterCapabilitySummary> =
+          catRes.status === "fulfilled" && catRes.value.adapterCapabilities ? catRes.value.adapterCapabilities : {};
+        const nextHarnessCaps: Record<string, AdapterCapabilitySummary> =
+          catRes.status === "fulfilled" && catRes.value.harnessCapabilities ? catRes.value.harnessCapabilities : {};
 
         setIdentities(nextIdentities);
         setHarnesses(nextHarnesses);
-        setAdapterCapabilities(mergedCapabilities);
+        setAdapters(nextAdapters);
+        setAdapterCapabilities(nextAdapterCaps);
+        setHarnessCapabilities(nextHarnessCaps);
         setTerminalApps(nextApps);
         setDefaultExternalAppId(nextDefaultExternal);
         setEmbeddedSupported(nextEmbeddedSupported);
@@ -483,11 +520,84 @@ export function IdentityQuickLaunchDialog({
         : undefined
       : lockedIdentityItem ?? identityByKey.get(selectedRefKey);
 
+  const harnessById = useMemo(() => {
+    const map = new Map<string, HarnessEntry>();
+    for (const h of harnesses) map.set(h.id, h);
+    return map;
+  }, [harnesses]);
+
+  const adaptersByTarget = useMemo(() => {
+    const map = new Map<string, HarnessAdapterSummary>();
+    for (const adapter of adapters) map.set(adapter.targetId, adapter);
+    return map;
+  }, [adapters]);
+
   const harnessTargetById = useMemo(() => {
     const map = new Map<string, string>();
     for (const h of harnesses) map.set(h.id, h.targetId);
     return map;
   }, [harnesses]);
+
+  const effectiveHarnessId = useMemo(() => {
+    const resolveItemHarness = (item?: IdentityWorkbenchItem) =>
+      item ? getIdentityParentHarnessId(item) || undefined : undefined;
+    if (isRecordResume) {
+      return resolveItemHarness(lockedIdentityItem) || identity?.harness || undefined;
+    }
+    if (mode === "combination") {
+      if (comboStrategy === "mounted") return resolveItemHarness(identityByKey.get(selectedRefKey));
+      if (comboStrategy === "fork") return resolveItemHarness(identityByKey.get(forkSourceKey));
+      if (comboStrategy === "attach") {
+        const target = attachableDerived.find((item) => (item.ref.identity ?? item.id) === attachTargetId);
+        return resolveItemHarness(target);
+      }
+      return createBaseHarnessId || undefined;
+    }
+    return resolveItemHarness(activeIdentityItem) || identity?.harness || undefined;
+  }, [
+    activeIdentityItem,
+    attachTargetId,
+    attachableDerived,
+    comboStrategy,
+    createBaseHarnessId,
+    forkSourceKey,
+    identity?.harness,
+    identityByKey,
+    isRecordResume,
+    lockedIdentityItem,
+    mode,
+    selectedRefKey,
+  ]);
+
+  const activeTargetRefKey = useMemo(() => {
+    if (isRecordResume) {
+      return identity ? identityRefKey(identity) : lockedIdentityItem ? identityRefKey(lockedIdentityItem.ref) : "";
+    }
+    if (mode === "combination") {
+      if (comboStrategy === "mounted") return selectedRefKey;
+      if (comboStrategy === "fork") return forkSourceKey;
+      if (comboStrategy === "attach") return attachTargetId ? `identity:${attachTargetId}` : "";
+      return createBaseHarnessId ? `harness:${createBaseHarnessId}` : "";
+    }
+    return identity ? identityRefKey(identity) : selectedRefKey;
+  }, [
+    attachTargetId,
+    comboStrategy,
+    createBaseHarnessId,
+    forkSourceKey,
+    identity,
+    isRecordResume,
+    lockedIdentityItem,
+    mode,
+    selectedRefKey,
+  ]);
+
+  useEffect(() => {
+    if (!open || loading || !activeTargetRefKey) return;
+    if (activeTargetRefKey === lastSyncedModeKeyRef.current) return;
+    lastSyncedModeKeyRef.current = activeTargetRefKey;
+    setSelectedPrimaryMode(readRememberedLaunchModeByKey(activeTargetRefKey) ?? "cli");
+  }, [activeTargetRefKey, loading, open]);
 
   const effectiveTargetId = useMemo(() => {
     const resolveItemTarget = (item?: IdentityWorkbenchItem) =>
@@ -506,7 +616,7 @@ export function IdentityQuickLaunchDialog({
     }
     return (
       resolveItemTarget(activeIdentityItem) ??
-      (identity?.harness ? harnessTargetById.get(identity.harness) : undefined) ??
+      (effectiveHarnessId ? harnessTargetById.get(effectiveHarnessId) : undefined) ??
       targetId
     );
   }, [
@@ -515,6 +625,7 @@ export function IdentityQuickLaunchDialog({
     attachableDerived,
     comboStrategy,
     createBaseHarnessId,
+    effectiveHarnessId,
     forkSourceKey,
     harnessTargetById,
     identity?.harness,
@@ -559,7 +670,26 @@ export function IdentityQuickLaunchDialog({
     selectedRefKey,
   ]);
 
-  const effectiveCapabilities = effectiveTargetId ? adapterCapabilities[effectiveTargetId] : undefined;
+  const effectiveHarness = effectiveHarnessId ? harnessById.get(effectiveHarnessId) : undefined;
+  const effectiveCapabilities = useMemo(
+    () =>
+      resolveEffectiveHarnessCapabilities({
+        harnessId: effectiveHarnessId,
+        targetId: effectiveTargetId,
+        harness: effectiveHarness,
+        harnessCapabilities,
+        adapterCapabilities,
+        adaptersByTarget,
+      }),
+    [
+      adapterCapabilities,
+      adaptersByTarget,
+      effectiveHarness,
+      effectiveHarnessId,
+      effectiveTargetId,
+      harnessCapabilities,
+    ],
+  );
   const launchableExternalIds = useMemo(
     () => terminalApps.filter((app) => app.launchable).map((app) => app.id),
     [terminalApps],
@@ -573,23 +703,28 @@ export function IdentityQuickLaunchDialog({
     [defaultExternalAppId, terminalApps],
   );
 
+  const requestedTarget: QuickLaunchTarget =
+    selectedPrimaryMode === "desktop" ? "native-desktop" : cliTerminalApp;
+
   const launchState = useMemo(
     () =>
       evaluateQuickLaunchState({
-        hasTarget: !loading && Boolean(effectiveTargetId),
+        hasTarget: !loading && Boolean(effectiveHarnessId || effectiveTargetId),
         capabilities: effectiveCapabilities,
         routeMode: effectiveRouteMode,
         isHandoffResume,
         isRecordResume,
         isCombination: mode === "combination",
-        preferredTerminal,
-        selectedTarget: terminalApp,
+        preferredTerminal: cliTerminalApp,
+        selectedTarget: requestedTarget,
         embeddedTerminalSupported: embeddedSupported,
         hasLaunchableExternalTerminal: loading ? true : hasLaunchableExternal,
         availableExternalTerminalIds: loading ? undefined : launchableExternalIds,
       }),
     [
+      cliTerminalApp,
       effectiveCapabilities,
+      effectiveHarnessId,
       effectiveRouteMode,
       effectiveTargetId,
       embeddedSupported,
@@ -599,8 +734,7 @@ export function IdentityQuickLaunchDialog({
       launchableExternalIds,
       loading,
       mode,
-      preferredTerminal,
-      terminalApp,
+      requestedTarget,
     ],
   );
 
@@ -614,73 +748,119 @@ export function IdentityQuickLaunchDialog({
   }, [launchState.resolvedTarget, preferredExternalApp, terminalApps]);
 
   const effectiveLaunchTarget: QuickLaunchTarget =
-    launchState.resolvedTarget ?? (launchState.canDesktop ? "native-desktop" : terminalApp);
+    launchState.resolvedTarget ?? (launchState.canDesktop ? "native-desktop" : cliTerminalApp);
 
-  const launchTargetOptions = useMemo<SelectOptionItem[]>(() => {
+  const effectiveCliTerminal: DefaultTerminalApp =
+    launchState.resolvedTarget && launchState.resolvedTarget !== "native-desktop"
+      ? launchState.resolvedTarget
+      : cliTerminalApp;
+
+  const primaryModeOptions = useMemo<readonly PaperSegmentedOption<QuickLaunchPrimaryMode>[]>(() => {
     void locale;
-    const opts: SelectOptionItem[] = [];
-    if (launchState.canTui) {
-      const workbenchOption: SelectOptionItem = embeddedSupported
-        ? { value: "cli-workbench", label: tr("shared.launch.terminalWorkbench", "内置 CLI 工作台（推荐）") }
-        : {
-            value: "cli-workbench",
-            label: tr("shared.launch.terminalWorkbenchUnsupported", "内置 CLI 工作台（Windows 暂不支持）"),
-            disabled: true,
-          };
-      const externalOpts: SelectOptionItem[] = [];
-      if (hasLaunchableExternal) {
-        externalOpts.push({
-          value: "auto",
-          label: embeddedSupported
-            ? tr("shared.launch.terminalAuto", "自动检测外部终端")
-            : tr("shared.launch.terminalAutoRecommended", "自动检测外部终端（推荐）"),
-        });
-      }
-      for (const app of terminalApps) {
-        externalOpts.push({
-          value: app.id,
-          label: app.launchable
-            ? app.name
-            : `${app.name} ${tr("shared.launch.appUnavailable", "（暂不支持隔离命令直启）")}`,
-          disabled: !app.launchable,
-        });
-      }
-      if (embeddedSupported) {
-        opts.push(workbenchOption, ...externalOpts);
-      } else {
-        opts.push(...externalOpts, workbenchOption);
-      }
-    }
-    if (launchState.canDesktop) {
-      opts.push({
-        value: "native-desktop",
-        label:
-          launchState.desktopDisabledReason === "gateway"
-            ? tr("shared.launch.targetDesktopGatewayDisabled", "原生桌面端（不支持隔离网关路由）")
-            : launchState.desktopDisabledReason === "account"
-              ? tr("shared.launch.targetDesktopAccountDisabled", "原生桌面端（不支持独立账号池）")
-              : tr("shared.launch.targetDesktop", "原生桌面端（外部程序）"),
+    return [
+      {
+        value: "cli",
+        label: tr("shared.launch.modeCli", "CLI 终端"),
+        icon: CLI_MODE_ICON,
+      },
+      {
+        value: "desktop",
+        label: tr("shared.launch.modeDesktop", "原生桌面端"),
+        icon: DESKTOP_MODE_ICON,
         disabled: !launchState.desktopSelectable,
+        title: launchState.desktopDisabledReason
+          ? desktopRouteBoundaryHint(launchState.desktopDisabledReason)
+          : undefined,
+      },
+    ];
+  }, [launchState.desktopDisabledReason, launchState.desktopSelectable, locale]);
+
+  const primaryModeHint = useMemo<{ tone: "info" | "warn"; text: string }>(() => {
+    void locale;
+    if (launchState.desktopDisabledReason) {
+      return { tone: "warn", text: desktopRouteBoundaryHint(launchState.desktopDisabledReason) };
+    }
+    if (launchState.showCombinationDesktopWarning) {
+      return {
+        tone: "warn",
+        text: tr(
+          "shared.launch.desktopComboBoundary",
+          "原生桌面端无法在启动时动态挂载工具组合的 Skills / MCP；点击启动仅唤起外部程序（如需携带组合工具运行，请改选 CLI 终端启动）。",
+        ),
+      };
+    }
+    if (launchState.primaryMode === "desktop") {
+      if (launchState.showDesktopNoDirNotice) {
+        return {
+          tone: "info",
+          text: tr(
+            "shared.launch.desktopNoDirNotice",
+            "该桌面端不支持直接按目录打开，将直接唤起程序主窗口（无需填写工作目录）。",
+          ),
+        };
+      }
+      return {
+        tone: "info",
+        text: tr(
+          "shared.launch.modeDesktopHint",
+          "直接唤起本机原生桌面客户端，沿用桌面端原生配置与登录态。",
+        ),
+      };
+    }
+    return {
+      tone: "info",
+      text: tr(
+        "shared.launch.modeCliHint",
+        "以隔离配置与挂载工具启动交互式 CLI，支持内置工作台或外部终端。",
+      ),
+    };
+  }, [
+    launchState.desktopDisabledReason,
+    launchState.primaryMode,
+    launchState.showCombinationDesktopWarning,
+    launchState.showDesktopNoDirNotice,
+    locale,
+  ]);
+
+  const cliTerminalOptions = useMemo<SelectOptionItem[]>(() => {
+    void locale;
+    if (!launchState.canTui) return [];
+    const opts: SelectOptionItem[] = [];
+    const workbenchOption: SelectOptionItem = embeddedSupported
+      ? { value: "cli-workbench", label: tr("shared.launch.terminalWorkbench", "内置 CLI 工作台（推荐）") }
+      : {
+          value: "cli-workbench",
+          label: tr("shared.launch.terminalWorkbenchUnsupported", "内置 CLI 工作台（Windows 暂不支持）"),
+          disabled: true,
+        };
+    const externalOpts: SelectOptionItem[] = [];
+    if (hasLaunchableExternal) {
+      externalOpts.push({
+        value: "auto",
+        label: embeddedSupported
+          ? tr("shared.launch.terminalAuto", "自动检测外部终端")
+          : tr("shared.launch.terminalAutoRecommended", "自动检测外部终端（推荐）"),
       });
     }
-    if (
-      launchState.resolvedTarget &&
-      !opts.some((opt) => opt.value === launchState.resolvedTarget)
-    ) {
-      opts.push({ value: launchState.resolvedTarget, label: launchState.resolvedTarget });
+    for (const app of terminalApps) {
+      externalOpts.push({
+        value: app.id,
+        label: app.launchable
+          ? app.name
+          : `${app.name} ${tr("shared.launch.appUnavailable", "（暂不支持隔离命令直启）")}`,
+        disabled: !app.launchable,
+      });
+    }
+    if (embeddedSupported) {
+      opts.push(workbenchOption, ...externalOpts);
+    } else {
+      opts.push(...externalOpts, workbenchOption);
+    }
+    if (effectiveCliTerminal && !opts.some((opt) => opt.value === effectiveCliTerminal)) {
+      opts.push({ value: effectiveCliTerminal, label: effectiveCliTerminal });
     }
     return opts;
-  }, [
-    embeddedSupported,
-    hasLaunchableExternal,
-    launchState.canDesktop,
-    launchState.canTui,
-    launchState.desktopDisabledReason,
-    launchState.desktopSelectable,
-    launchState.resolvedTarget,
-    locale,
-    terminalApps,
-  ]);
+  }, [effectiveCliTerminal, embeddedSupported, hasLaunchableExternal, launchState.canTui, locale, terminalApps]);
 
   const blockNotice: { tone: NoticeTone; text: string } | null = useMemo(() => {
     void locale;
@@ -706,27 +886,19 @@ export function IdentityQuickLaunchDialog({
     }
   }, [launchState.blockReason, locale]);
 
-  const showLaunchTargetPicker = launchState.canLaunch && launchTargetOptions.length > 1;
+  const showCliTerminalPicker =
+    launchState.canLaunch && !launchState.effectiveIsDesktop && cliTerminalOptions.length > 1;
 
-  const launchTargetHint = useMemo(() => {
+  const cliTerminalHint = useMemo(() => {
     void locale;
-    if (launchState.canTui && launchState.desktopDisabledReason) {
-      return desktopRouteBoundaryHint(launchState.desktopDisabledReason);
-    }
-    if (!embeddedSupported && launchState.canTui) {
+    if (!embeddedSupported) {
       return tr(
-        "shared.launch.externalOverrideHint",
-        "Windows 下将使用外部终端启动，可按本次需要切换终端或原生桌面端。",
-      );
-    }
-    if (launchState.canTui && launchState.canDesktop) {
-      return tr(
-        "shared.launch.dualOverrideHint",
-        "默认沿用终端偏好，可在内置 CLI 工作台、外部终端与原生桌面端之间自由切换（仅本次生效）。",
+        "shared.launch.externalTerminalOverrideHint",
+        "Windows 下将使用外部终端启动，此处切换仅对本次启动生效。",
       );
     }
     return tr("shared.launch.terminalOverrideHint", "默认沿用全局设置，此处切换仅对本次启动生效。");
-  }, [embeddedSupported, launchState.canDesktop, launchState.canTui, launchState.desktopDisabledReason, locale]);
+  }, [embeddedSupported, locale]);
 
   const launchResolvedIdentity = async (
     targetRef: CoreIdentityRef,
@@ -757,6 +929,7 @@ export function IdentityQuickLaunchDialog({
         throw new Error(tr("shared.launch.errDesktopOpenFailed", "未能打开原生桌面端，请检查本机客户端是否可用。"));
       }
       if (!useRecordId) {
+        recordRememberedLaunchMode(key, "desktop");
         recordRecentLaunchedIdentity({
           key,
           ref: targetRef,
@@ -786,6 +959,7 @@ export function IdentityQuickLaunchDialog({
           : targetRef;
       const resolvedName = res?.session?.meta?.identityName ?? targetName;
       if (!useRecordId) {
+        recordRememberedLaunchMode(key, "cli");
         recordRecentLaunchedIdentity({
           key,
           ref: targetRef,
@@ -811,6 +985,7 @@ export function IdentityQuickLaunchDialog({
 
     const extRes = await bridge.invoke<ExternalOpenTuiResult>(request.method, request.params);
     if (!useRecordId) {
+      recordRememberedLaunchMode(key, "cli");
       recordRecentLaunchedIdentity({
         key,
         ref: targetRef,
@@ -833,9 +1008,8 @@ export function IdentityQuickLaunchDialog({
   };
 
   const handleSubmitLaunch = async () => {
-    if (!bridge || submitBusy || !launchState.canLaunch) return;
+    if (!bridge || loading || submitBusy || shellBusy || !launchState.canLaunch) return;
     setSubmitBusy(true);
-    setActionError(null);
     try {
       if (mode === "combination" && combinationId) {
         if (comboStrategy === "mounted") {
@@ -942,30 +1116,37 @@ export function IdentityQuickLaunchDialog({
         resumeIds.nativeSessionId,
       );
     } catch (error) {
-      setActionError(formatIdentityError(error));
+      toast.push({
+        id: "iql-launch-error",
+        tone: "error",
+        text: formatIdentityError(error),
+      });
     } finally {
       setSubmitBusy(false);
     }
   };
 
   const handleOpenShellDebug = async () => {
-    if (!bridge || shellBusy || submitBusy) return;
+    if (!bridge || loading || shellBusy || submitBusy || !canOpenShellDebug) return;
     const targetRef = identity ?? activeIdentityItem?.ref;
     if (!targetRef) return;
     setShellBusy(true);
-    setActionError(null);
     try {
       await bridge.invoke("locations.openTerminal", targetRef);
       onClose();
     } catch (error) {
-      setActionError(formatIdentityError(error));
+      toast.push({
+        id: "iql-shell-error",
+        tone: "error",
+        text: formatIdentityError(error),
+      });
     } finally {
       setShellBusy(false);
     }
   };
 
   const canSubmit = useMemo(() => {
-    if (loading || submitBusy || Boolean(loadError) || !launchState.canLaunch) return false;
+    if (loading || submitBusy || shellBusy || Boolean(loadError) || !launchState.canLaunch) return false;
     if (isRecordResume) return true;
     if (mode === "combination") {
       if (!combinationId) return false;
@@ -989,6 +1170,7 @@ export function IdentityQuickLaunchDialog({
     mode,
     newIdentityId,
     selectedRefKey,
+    shellBusy,
     submitBusy,
   ]);
 
@@ -1017,6 +1199,8 @@ export function IdentityQuickLaunchDialog({
         : tr("shared.launch.ctaLaunch", "立即启动");
 
   const canOpenShellDebug =
+    !loading &&
+    !loadError &&
     mode !== "combination" &&
     !isRecordResume &&
     Boolean(identity || activeIdentityItem) &&
@@ -1029,6 +1213,7 @@ export function IdentityQuickLaunchDialog({
       onClose={onClose}
       onExited={onExited}
       size="md"
+      className="sp-iql-dialog"
       busy={submitBusy || shellBusy}
       eyebrow={
         mode === "combination"
@@ -1073,9 +1258,13 @@ export function IdentityQuickLaunchDialog({
         </div>
       }
     >
-      <div className="sp-iql-body" data-quick-launch-mode={mode} data-launch-target={effectiveLaunchTarget}>
+      <div
+        className="sp-iql-body"
+        data-quick-launch-mode={mode}
+        data-launch-primary-mode={launchState.primaryMode ?? "none"}
+        data-launch-target={effectiveLaunchTarget}
+      >
         {loadError && <Notice tone="error" text={loadError} />}
-        {actionError && <Notice tone="error" text={actionError} />}
         {blockNotice && <Notice tone={blockNotice.tone} text={blockNotice.text} />}
         {!embeddedSupported && !loading && !hasLaunchableExternal && !blockNotice && (
           <Notice
@@ -1103,7 +1292,7 @@ export function IdentityQuickLaunchDialog({
             }
           />
         )}
-        {launchState.showCombinationDesktopWarning && (
+        {!launchState.showPrimaryModeSwitch && launchState.showCombinationDesktopWarning && (
           <Notice
             tone="warn"
             text={
@@ -1119,7 +1308,7 @@ export function IdentityQuickLaunchDialog({
             }
           />
         )}
-        {launchState.showDesktopNoDirNotice && (
+        {!launchState.showPrimaryModeSwitch && launchState.showDesktopNoDirNotice && (
           <Notice
             tone="info"
             text={tr(
@@ -1147,7 +1336,6 @@ export function IdentityQuickLaunchDialog({
               value={comboStrategy}
               onChange={(next) => {
                 setComboStrategy(next);
-                setActionError(null);
                 if (next === "fork" && forkSourceKey && !newIdentityId.trim()) {
                   syncSuggestedForkFields(forkSourceKey, identities);
                 }
@@ -1357,7 +1545,33 @@ export function IdentityQuickLaunchDialog({
           </div>
         )}
 
-        {(launchState.showCwdField || showLaunchTargetPicker) && (
+        {launchState.showPrimaryModeSwitch && (
+          <div className="sp-iql-mode-group" data-launch-primary-mode-switch="">
+            <Field
+              label={tr("shared.launch.fieldLaunchMode", "启动方式")}
+              htmlFor={`${idPrefix}-launch-mode-cli`}
+            >
+              <PaperSegmented<QuickLaunchPrimaryMode>
+                idPrefix={`${idPrefix}-launch-mode`}
+                fullWidth
+                overflow="wrap"
+                ariaLabel={tr("shared.launch.fieldLaunchMode", "启动方式")}
+                options={primaryModeOptions}
+                value={launchState.primaryMode ?? "cli"}
+                onChange={(next) => setSelectedPrimaryMode(next)}
+              />
+            </Field>
+            <div
+              className={`sp-iql-hint-slot${primaryModeHint.tone === "warn" ? " is-warn" : ""}`}
+              data-launch-hint-tone={primaryModeHint.tone}
+              role={primaryModeHint.tone === "warn" ? "status" : undefined}
+            >
+              {primaryModeHint.text}
+            </div>
+          </div>
+        )}
+
+        {(launchState.showCwdField || showCliTerminalPicker) && (
           <div className="sp-form sp-iql-env-fields">
             {launchState.showCwdField && (
               <Field
@@ -1386,18 +1600,21 @@ export function IdentityQuickLaunchDialog({
               </Field>
             )}
 
-            {showLaunchTargetPicker && (
+            {showCliTerminalPicker && (
               <Field
-                label={tr("shared.launch.fieldTerminal", "启动方式")}
+                label={tr("shared.launch.fieldTerminalApp", "终端应用")}
                 htmlFor={`${idPrefix}-term`}
-                hint={launchTargetHint}
+                hint={cliTerminalHint}
               >
                 <Select
                   id={`${idPrefix}-term`}
-                  ariaLabel={tr("shared.launch.fieldTerminal", "启动方式")}
-                  options={launchTargetOptions}
-                  value={effectiveLaunchTarget}
-                  onChange={(val) => setTerminalApp(val as QuickLaunchTarget)}
+                  ariaLabel={tr("shared.launch.fieldTerminalApp", "终端应用")}
+                  options={cliTerminalOptions}
+                  value={effectiveCliTerminal}
+                  onChange={(val) => {
+                    setSelectedPrimaryMode("cli");
+                    setCliTerminalApp(val as DefaultTerminalApp);
+                  }}
                 />
               </Field>
             )}

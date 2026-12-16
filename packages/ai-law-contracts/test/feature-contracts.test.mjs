@@ -2,10 +2,62 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
   EVALUATION_COMING_SOON_CODE, EVALUATION_FEATURE_MODE, HISTORIAN_COMING_SOON_CODE, HISTORIAN_FEATURE_MODE,
-  SHELL_BOOKMARK_PAGE_IDS, formatContextWindowTokens, isEvaluationFeatureEnabled, isHistorianFeatureEnabled,
+  SHELL_BOOKMARK_PAGE_IDS, classifyHarnessInstallSource, disambiguateHarnessInstallations, formatContextWindowTokens,
+  formatHarnessInstallName, isEvaluationFeatureEnabled, isHistorianFeatureEnabled, mergeHarnessCapabilities, nameDiscoveredHarnessInstallations,
   isPeriodicQuotaWindow, isValidQuotaBucket, normalizeModelFamilyBucket, projectExpiredPeriodicWindow, projectQuotaSnapshot,
-  quotaAlertDedupKey, quotaScopeKey, resolveModelContextWindow, sanitizeUiPreferences, validateAdapterInfo,
+  quotaAlertDedupKey, quotaScopeKey, registeredHarnessDisplayNames, resolveModelContextWindow, sanitizeUiPreferences, validateAdapterInfo,
 } from "@hikoo-core/ai-law-contracts";
+
+test("installation names retain the outer app and the original package or volume source", () => {
+  const names = { appBaseName: "Codex", cliName: "Codex CLI" };
+  const app = "/Applications/ChatGPT.app/Contents/Resources/CodexCLI.app/Contents/MacOS/codex";
+  const npmEntry = "/tools/node_modules/codex/bin/codex";
+  const cli = { targetId: "codex-cli", entryPath: "/opt/homebrew/bin/codex", kind: "cli", version: "1.2.3", available: true,
+    displayName: formatHarnessInstallName(names, classifyHarnessInstallSource("/opt/homebrew/bin/codex", npmEntry)) };
+  const bundled = { ...cli, entryPath: app, displayName: formatHarnessInstallName(names, classifyHarnessInstallSource(app)) };
+  assert.deepEqual(nameDiscoveredHarnessInstallations([cli], names).map(row => row.displayName), ["Codex CLI"]);
+  assert.deepEqual(nameDiscoveredHarnessInstallations([cli, bundled], names).map(row => row.displayName),
+    ["Codex CLI (Homebrew)", "Codex (ChatGPT.app)"]);
+  assert.equal(nameDiscoveredHarnessInstallations([{ ...cli, displayName: "Old discovery label" }], names)[0].displayName, "Codex CLI");
+  assert.equal(nameDiscoveredHarnessInstallations([{ ...bundled, displayName: "Codex CLI (older app label)" }], names)[0].displayName,
+    "Codex CLI (older app label)");
+  assert.equal(classifyHarnessInstallSource("/usr/local/bin/codex", npmEntry).sourceLabel, "npm");
+  assert.equal(classifyHarnessInstallSource("/Volumes/Work/bin/codex", npmEntry).sourceLabel, "/Volumes/Work");
+  assert.equal(classifyHarnessInstallSource("/Users/example/Library/Application Support/Claude/claude-code/2.1.0/claude").appBundleName,
+    "Claude.app");
+});
+
+test("duplicate installation names use distinguishable directories and stay safe to save", () => {
+  const entries = ["/install/alpha/bin/cli", "/install/beta/bin/cli"].map(entryPath => ({
+    targetId: "sample-cli", displayName: "Sample CLI", entryPath, version: "1.0.0",
+  }));
+  assert.deepEqual(disambiguateHarnessInstallations(entries).map(row => row.displayName),
+    ["Sample CLI (alpha/bin)", "Sample CLI (beta/bin)"]);
+  const names = disambiguateHarnessInstallations(entries.map(row => ({ ...row, displayName: "Sample\u2028" + "🚀".repeat(35) })));
+  assert.equal(new Set(names.map(row => row.displayName)).size, entries.length);
+  assert.ok(names.every(row => row.displayName.length <= 60 && !/[\p{Cc}\u2028\u2029]/u.test(row.displayName)));
+});
+
+test("duplicated automatic registration labels follow each actual installation source", () => {
+  const names = registeredHarnessDisplayNames([
+    { id: "one", name: "Codex CLI (Homebrew)", targetId: "codex-cli", entryPath: "/opt/homebrew/bin/codex" },
+    { id: "two", name: "Codex CLI (Homebrew)", targetId: "codex-cli", entryPath: "/Volumes/Work/cli/codex" },
+  ]);
+  assert.deepEqual([...names], [["one", "Codex CLI (Homebrew)"], ["two", "Codex CLI (/Volumes/Work)"]]);
+});
+
+test("installation overrides narrow launch, managed accounts and gateway protocols", () => {
+  const base = { openTui: true, tuiResume: true, openDesktop: true, openDesktopDirectory: true,
+    supportedModelProtocols: ["openai-chat"], identityLogin: true };
+  const restricted = mergeHarnessCapabilities(base, { openTui: false, openDesktop: false, identityLogin: false, supportedModelProtocols: [] });
+  assert.deepEqual(restricted, {
+    openTui: false, tuiResume: false, openDesktop: false, openDesktopDirectory: false, supportedModelProtocols: [], identityLogin: false,
+  });
+  assert.deepEqual(mergeHarnessCapabilities(restricted, { ...base, supportedModelProtocols: ["anthropic-messages"] }), restricted);
+  assert.deepEqual(mergeHarnessCapabilities(base, { supportedModelProtocols: ["anthropic-messages", "openai-chat"] }).supportedModelProtocols,
+    ["openai-chat"]);
+  assert.equal(base.openTui, true);
+});
 
 test("historian defaults to coming soon and supports the enabled mode", () => {
   assert.equal(HISTORIAN_FEATURE_MODE, "coming-soon");

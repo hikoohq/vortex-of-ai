@@ -299,7 +299,7 @@ export class OpenResources {
     });
     this.identities = identityMethods({
       home, chase: services.chase, accounts: this.harnessAccounts, adaptersReady: services.adaptersReady,
-      cache: this.catalog, tags: this.tags, changed,
+      cache: this.catalog, tags: this.tags, changed, inspectHarness: harness => this.harnesses.inspect(harness),
     });
     this.sessions = new SessionPlanner({ home, privateRoot, vault, ...services, network: this.network, accounts: this.harnessAccounts,
       canOpenMember: (c) => c.callerKind === "host" ||
@@ -323,7 +323,7 @@ export class OpenResources {
       const stale = new Map(services.hostMcpStatus?.().items.map(item => [item.targetId, item]));
       return harnesses.flatMap(harness => {
         const adapter = services.chase.adapters.get(harness.targetId);
-        if (!harness.available || !harness.granted || !adapter?.recover || !adapter.capabilities.openDesktop ||
+        if (!harness.available || !harness.granted || !adapter?.recover || !harness.capabilities?.openDesktop ||
           !adapter.capabilities.recoveryActions?.includes("reopen-desktop")) return [];
         const status = stale.get(harness.targetId);
         return [{ harnessId: harness.id, targetId: harness.targetId, displayName: harness.name, available: true,

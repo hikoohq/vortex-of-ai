@@ -1,7 +1,8 @@
 import { lstat, realpath, rm } from "node:fs/promises";
 import { homedir } from "node:os";
 import { delimiter, dirname, extname, isAbsolute, join, resolve } from "node:path";
-import { DETAIL_CODES, failedPrecondition, invalidArgument, notSupported, supportsEmbeddedTerminal, type HarnessAdapter, type HarnessInstallation,
+import { DETAIL_CODES, failedPrecondition, invalidArgument, mergeHarnessCapabilities, notSupported, supportsEmbeddedTerminal,
+  type HarnessAdapter, type HarnessInstallation,
   type RpcCallContext } from "@hikoo-core/ai-law-contracts";
 import { checkId, object, readCatalog, readResource, resolveIdentity, resolveSessionRoute, worktreePath,
   type Harness, type IdentityRef, type SessionRoute } from "@hikoo-core/ai-scroll-spec";
@@ -151,19 +152,21 @@ export class Locations {
     const target = await this.resolveTarget(params, "opening the desktop app", allowCwd);
     requireNativeDesktop(target.route);
     const adapter = this.adapterFor(target.harness.targetId);
-    if (params.worktree !== undefined && adapter.capabilities.openDesktopDirectory === false) {
-      throw notSupported("This harness desktop app cannot open a specific worktree directory directly.",
-        { code: DETAIL_CODES.DESKTOP_DIRECTORY_UNSUPPORTED });
-    }
     if (!adapter.capabilities.openDesktop || !adapter.openDesktop) {
       throw notSupported("This harness does not support opening a desktop app.");
     }
-    const directoryRequested = params.worktree !== undefined || params.cwd !== undefined || target.member !== undefined;
-    const shouldOpenDirectory = directoryRequested && adapter.capabilities.openDesktopDirectory !== false;
     const { entry } = await this.confirm(target.harness);
     const cwd = target.root ? await existingLocation(target.root, target.cwd) : target.cwd;
     const installation = await adapter.probe(entry);
     if (!installation.available) throw failedPrecondition("Harness installation is unavailable.");
+    const capabilities = mergeHarnessCapabilities(adapter.capabilities, installation.capabilities);
+    if (!capabilities.openDesktop) throw notSupported("This Harness installation cannot open a desktop app.");
+    if (params.worktree !== undefined && capabilities.openDesktopDirectory === false) {
+      throw notSupported("This harness desktop app cannot open a specific worktree directory directly.",
+        { code: DETAIL_CODES.DESKTOP_DIRECTORY_UNSUPPORTED });
+    }
+    const directoryRequested = params.worktree !== undefined || params.cwd !== undefined || target.member !== undefined;
+    const shouldOpenDirectory = directoryRequested && capabilities.openDesktopDirectory !== false;
     const options = await this.desktopOptions(target, adapter, installation);
     const result = await adapter.openDesktop({ installation, cwd: shouldOpenDirectory ? cwd : homedir(),
       openDirectory: shouldOpenDirectory, ...options });
@@ -194,6 +197,8 @@ export class Locations {
     const installation = await adapter.probe(entry);
     if (!installation.available) throw failedPrecondition("Harness installation is unavailable.");
     if (action === "reopen-desktop") {
+      const capabilities = mergeHarnessCapabilities(adapter.capabilities, installation.capabilities);
+      if (!capabilities.openDesktop) throw notSupported("This Harness installation cannot open a desktop app.");
       const { environment } = await this.desktopOptions(target, adapter, installation);
       return adapter.recover({ action, installation, cwd, ...(environment && { environment }) });
     }

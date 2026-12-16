@@ -11,6 +11,7 @@ import {
   type IdentityQuickLaunchResult,
 } from "../identity-quick-launch-dialog.js";
 import { ListDetailLayout, type ListDetailMode } from "../layout.js";
+import { usePaperToast } from "../paper-toast.js";
 import { EMPTY_FILTER_STATE, type FilterState } from "../workbench-model.js";
 import { HarnessBaseDetail, type BaseHarnessSubTab } from "./HarnessBaseDetail.js";
 import { HarnessCapabilityMatrix } from "./HarnessCapabilityMatrix.js";
@@ -67,6 +68,7 @@ export function IdentityWorkbench({
 }: IdentityWorkbenchProps) {
   useUiLocale();
   const bridge = useUiBridge();
+  const toast = usePaperToast();
   const tier = useViewportTier();
   const ctrl = useIdentityWorkbenchController({ active, initialRef, refreshKey, onChanged });
 
@@ -231,6 +233,7 @@ export function IdentityWorkbench({
           harness={ctrl.selectedHarness}
           harnessQuota={ctrl.harnessQuotasById.get(ctrl.selectedHarness.id) ?? ctrl.selectedHarness.quota ?? null}
           adapters={ctrl.adapters}
+          harnessCapabilities={ctrl.harnessCapabilities}
           derivedChildren={selectedBaseChildren}
           issues={ctrl.catalogIssues}
           notice={ctrl.notice}
@@ -296,6 +299,7 @@ export function IdentityWorkbench({
           harnesses={ctrl.harnesses}
           adaptersByTarget={ctrl.adaptersByTarget}
           adapterCapabilities={ctrl.adapterCapabilities}
+          harnessCapabilities={ctrl.harnessCapabilities}
           tools={ctrl.tools}
           gateways={ctrl.gateways}
           gatewaysById={ctrl.gatewaysById}
@@ -551,7 +555,8 @@ export function IdentityWorkbench({
         onLaunched={(res) => {
           setQuickLaunchTarget(null);
           if (res.mode === "desktop") {
-            ctrl.setNotice(formatDesktopLaunchNotice(res));
+            const feedback = formatDesktopLaunchNotice(res);
+            toast.push({ id: "idw-desktop-launch", tone: feedback.tone, text: feedback.text });
           }
           onLaunched?.(res);
         }}

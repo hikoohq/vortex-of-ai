@@ -29,11 +29,19 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { build } from "esbuild";
-import { IdentityQuickLaunchDialog, type IdentityQuickLaunchResult } from "./identity-quick-launch-dialog.js";
+import {
+  IdentityQuickLaunchDialog,
+  readRememberedLaunchMode,
+  recordRememberedLaunchMode,
+  type IdentityQuickLaunchResult,
+} from "./identity-quick-launch-dialog.js";
+import { QuickDeriveIdentityDialog } from "./quick-derive-identity-dialog.js";
+import { IdentityWorkbench } from "./identity-workbench/IdentityWorkbench.js";
 import { DefaultTerminalSettingRow } from "./standalone-settings.js";
 import {
   createDraftFromIdentity,
   normalizeWorkbenchItem,
+  type IdentityDraft,
   type IdentityToolSelection,
   type IdentityToolSummary,
 } from "./identity-workbench/model.js";
@@ -195,6 +203,26 @@ class FakeElement extends FakeNode {
   getBoundingClientRect() {
     return { top: 0, left: 0, right: 200, bottom: 32, width: 200, height: 32, x: 0, y: 0, toJSON: () => ({}) };
   }
+  matches(selector: string): boolean {
+    return selector.split(",").some((raw) => {
+      const part = raw.trim();
+      if (!part) return false;
+      const attrEq = /^\[([^=\]]+)=['"]?([^'"\]]+)['"]?\]$/.exec(part);
+      if (attrEq) return this.getAttribute(attrEq[1]) === attrEq[2];
+      const attrOnly = /^\[([^\]]+)\]$/.exec(part);
+      if (attrOnly) return this.hasAttribute(attrOnly[1]);
+      if (part.startsWith(".")) return this.classList.contains(part.slice(1));
+      return this.tagName === part.toUpperCase();
+    });
+  }
+  closest(selector: string): FakeElement | null {
+    let cur: FakeNode | null = this;
+    while (cur) {
+      if (cur instanceof FakeElement && cur.matches(selector)) return cur;
+      cur = cur.parentNode;
+    }
+    return null;
+  }
   findAll(predicate: (el: FakeElement) => boolean): FakeElement[] {
     const out: FakeElement[] = [];
     const walk = (node: FakeNode) => {
@@ -276,10 +304,17 @@ async function withFakeDom<T>(fn: (env: { document: FakeDocument; container: Fak
   class FakeIFrameElement extends FakeElement {}
   const document = new FakeDocument();
   const winListeners = new Map<string, Set<(event: unknown) => void>>();
+  const storageMap = new Map<string, string>();
   const fakeWindow: Record<string, unknown> = {
     document,
     innerWidth: 1280,
     innerHeight: 800,
+    localStorage: {
+      getItem: (k: string) => storageMap.get(k) ?? null,
+      setItem: (k: string, v: string) => { storageMap.set(k, String(v)); },
+      removeItem: (k: string) => { storageMap.delete(k); },
+      clear: () => { storageMap.clear(); },
+    },
     Node: FakeNode,
     Element: FakeElement,
     HTMLElement: FakeElement,
@@ -2169,33 +2204,37 @@ describe("AccountAuthDialog P0-11 status-read resilience & MarketInstallPanel er
       await act(async () => { await new Promise((resolve) => setTimeout(resolve, 20)); });
       assert.deepEqual(invoked.find((c) => c.method === "locations.openDesktop")?.params, { harness: "antigravity" });
 
-      // 5. Bull-10 UI guard: opened: false surfaces error and keeps dialog open
+      // 5. Bull-10 UI guard + zero-jitter toast red line: opened: false surfaces toast alert & keeps dialog open without inline alert
       desktopOpenResult = { opened: false, directoryApplied: false };
       let closedOnFailure = false;
       let launchedOnFailure = false;
       await act(async () => {
         root.render(
           <UiBridgeProvider bridge={bridge} scrollbars="native">
-            <IdentityQuickLaunchDialog
-              mode="identity"
-              open={false}
-              identity={{ harness: "cursor" }}
-              onClose={() => {}}
-            />
+            <PaperToastProvider>
+              <IdentityQuickLaunchDialog
+                mode="identity"
+                open={false}
+                identity={{ harness: "cursor" }}
+                onClose={() => {}}
+              />
+            </PaperToastProvider>
           </UiBridgeProvider>,
         );
       });
       await act(async () => {
         root.render(
           <UiBridgeProvider bridge={bridge} scrollbars="native">
-            <IdentityQuickLaunchDialog
-              mode="identity"
-              open
-              identity={{ harness: "cursor" }}
-              defaultCwd="/work/fail"
-              onClose={() => { closedOnFailure = true; }}
-              onLaunched={() => { launchedOnFailure = true; }}
-            />
+            <PaperToastProvider>
+              <IdentityQuickLaunchDialog
+                mode="identity"
+                open
+                identity={{ harness: "cursor" }}
+                defaultCwd="/work/fail"
+                onClose={() => { closedOnFailure = true; }}
+                onLaunched={() => { launchedOnFailure = true; }}
+              />
+            </PaperToastProvider>
           </UiBridgeProvider>,
         );
       });
@@ -2207,7 +2246,15 @@ describe("AccountAuthDialog P0-11 status-read resilience & MarketInstallPanel er
       await act(async () => { await new Promise((resolve) => setTimeout(resolve, 20)); });
       assert.equal(closedOnFailure, false, "dialog must stay open when openDesktop returns opened: false");
       assert.equal(launchedOnFailure, false, "onLaunched must not fire when openDesktop returns opened: false");
-      assert.match(document.body.textContent, /未能打开原生桌面端/);
+      const toastAlert = document.body.findAll((el) => el.classList.contains("sp-toast") && el.getAttribute("role") === "alert")[0];
+      assert.ok(toastAlert, "launch failure must surface via PaperToast alert");
+      assert.match(toastAlert.textContent, /未能打开原生桌面端/);
+      const iqlBodyAfterFail = document.body.findAll((el) => el.classList.contains("sp-iql-body"))[0];
+      assert.equal(
+        iqlBodyAfterFail?.findAll((el) => el.getAttribute("role") === "alert").length ?? 0,
+        0,
+        "launch failure must NOT inject an inline alert inside .sp-iql-body (zero DOM jitter)",
+      );
       desktopOpenResult = null;
 
       // 6. Bear-B1: pure-desktop no-dir Launch tab primary button invokes onOpenDesktop directly with no duplicate desktop button
@@ -2437,7 +2484,9 @@ describe("AccountAuthDialog P0-11 status-read resilience & MarketInstallPanel er
       await act(async () => {
         root.render(
           <UiBridgeProvider bridge={winBridge} scrollbars="native">
-            <CliWorkbench surface="host" active prefillCwd={{ seq: 1, cwd: "C:\\Users\\demo\\repo" }} />
+            <PaperToastProvider>
+              <CliWorkbench surface="host" active prefillCwd={{ seq: 1, cwd: "C:\\Users\\demo\\repo" }} />
+            </PaperToastProvider>
           </UiBridgeProvider>,
         );
       });
@@ -2455,6 +2504,11 @@ describe("AccountAuthDialog P0-11 status-read resilience & MarketInstallPanel er
       assert.ok(wbExtCall, "clicking identity card on Windows must invoke sessions.openTuiExternal");
       assert.equal(wbExtCall.params?.terminalApp, "windows-terminal");
       assert.match(document.body.textContent, /已在外部终端（Windows Terminal）打开/);
+      assert.equal(
+        document.body.findAll((el) => el.attributes.has("data-cli-launch-notice")).length,
+        0,
+        "external launch receipt must render in PaperToast without inserting inline sp-term-banner",
+      );
 
       await act(async () => { root.unmount(); });
     });
@@ -2627,10 +2681,18 @@ describe("AccountAuthDialog P0-11 status-read resilience & MarketInstallPanel er
           const caps: Record<string, AdapterCapabilitySummary> = {
             "codex-cli": { supportedModelProtocols: ["openai-responses"], modelOverride: true, openTui: true },
             "antigravity-desktop": { supportedModelProtocols: [], modelOverride: false, openTui: false, openDesktop: true },
+            "kimi-cli": { supportedModelProtocols: ["openai-chat"], modelOverride: true, openTui: true, openDesktop: true },
           };
+          let harnessCaps: Record<string, AdapterCapabilitySummary> | undefined = undefined;
           const bridge = createMockBridge(async (method) => {
             if (method === "terminal.list") return { sessions: [] };
-            if (method === "core.identities.catalog") return { identities: catalogItems, adapterCapabilities: caps };
+            if (method === "core.identities.catalog") {
+              return {
+                identities: catalogItems,
+                adapterCapabilities: caps,
+                ...(harnessCaps ? { harnessCapabilities: harnessCaps } : {}),
+              };
+            }
             if (method === "locations.terminalApps") return { apps: [], defaultApp: null, embeddedSupported: true };
             return {};
           }).bridge;
@@ -2688,6 +2750,49 @@ describe("AccountAuthDialog P0-11 status-read resilience & MarketInstallPanel er
             1,
             "0-CLI empty guidance card must retain primary + Launch CTA",
           );
+
+          // 3. Per-harness capabilities: Kimi CLI (openTui: true) stays launchable while Kimi (Kimi.app) (openTui: false, openDesktop: true) moves to desktopOnlyCount
+          catalogItems = [
+            {
+              ref: { harness: "kimi-cli" },
+              id: "kimi-cli",
+              default: true,
+              name: "Kimi CLI (Homebrew)",
+              harnessId: "kimi-cli",
+              targetId: "kimi-cli",
+              issues: [],
+            },
+            {
+              ref: { harness: "kimi-app" },
+              id: "kimi-app",
+              default: true,
+              name: "Kimi (Kimi.app)",
+              harnessId: "kimi-app",
+              targetId: "kimi-cli",
+              issues: [],
+            },
+          ];
+          harnessCaps = {
+            "kimi-cli": { supportedModelProtocols: ["openai-chat"], modelOverride: true, openTui: true, openDesktop: true, openDesktopDirectory: false },
+            "kimi-app": { supportedModelProtocols: [], modelOverride: false, openTui: false, openDesktop: true, openDesktopDirectory: false },
+          };
+          await act(async () => {
+            root.render(
+              <UiBridgeProvider bridge={bridge} scrollbars="native">
+                <CliWorkbench key="per-install-kimi" surface="host" active onOpenIdentities={() => { openedPath += 1; }} />
+              </UiBridgeProvider>,
+            );
+          });
+          await act(async () => { await flushMicrotasks(); });
+
+          const kimiCards = document.body.findAll(
+            (el) => el.tagName === "BUTTON" && el.className.includes("sp-cli-recent-card"),
+          );
+          assert.equal(kimiCards.length, 1, "only Kimi CLI should appear in CLI Workbench cards");
+          assert.match(kimiCards[0].textContent, /Kimi CLI \(Homebrew\)/);
+          const kimiGuideBar = document.body.findAll((el) => el.getAttribute("data-cli-desktop-guide") === "bar")[0];
+          assert.ok(kimiGuideBar, "Kimi (Kimi.app) must be counted in desktopOnlyCount guidance bar");
+          assert.match(kimiGuideBar.textContent, /1/);
 
           await act(async () => { root.unmount(); });
         });
@@ -3221,6 +3326,1024 @@ describe("AccountAuthDialog P0-11 status-read resilience & MarketInstallPanel er
         );
 
         await act(async () => { root.unmount(); });
+      });
+    });
+
+    it("supports primary CLI/Desktop segmented toggle, per-install capabilities, remembered mode, and zero-jitter toast errors", async () => {
+      await withFakeDom(async ({ document, container }) => {
+        const invoked: Array<{ method: string; params?: Record<string, unknown> }> = [];
+        const baseCaps = {
+          detect: true,
+          launch: true,
+          resume: true,
+          interrupt: true,
+          history: true,
+          mcp: true,
+          skills: true,
+          modelOverride: true,
+          isolatedProfile: true,
+          identityLogin: true,
+        };
+        const adapters: HarnessAdapterSummary[] = [
+          {
+            targetId: "codex-cli",
+            displayName: "Codex",
+            kind: "cli",
+            capabilities: {
+              ...baseCaps,
+              openTui: true,
+              tuiResume: true,
+              openDesktop: true,
+              openDesktopDirectory: true,
+              supportedModelProtocols: ["openai-responses"],
+            },
+          },
+          {
+            targetId: "kimi-cli",
+            displayName: "Kimi",
+            kind: "cli",
+            capabilities: {
+              ...baseCaps,
+              identityLogin: true,
+              openTui: true,
+              tuiResume: true,
+              openDesktop: true,
+              openDesktopDirectory: false,
+              supportedModelProtocols: ["openai-chat"],
+            },
+          },
+        ];
+        const harnessCapabilities: Record<string, AdapterCapabilitySummary> = {
+          "codex-chatgpt": {
+            identityLogin: true,
+            openTui: true,
+            tuiResume: true,
+            openDesktop: true,
+            openDesktopDirectory: true,
+            modelOverride: true,
+            supportedModelProtocols: ["openai-responses"],
+          },
+          "codex-cli-only": {
+            identityLogin: true,
+            openTui: true,
+            tuiResume: true,
+            openDesktop: false,
+            openDesktopDirectory: false,
+            modelOverride: true,
+            supportedModelProtocols: ["openai-responses"],
+          },
+          "kimi-cli": {
+            identityLogin: true,
+            openTui: true,
+            tuiResume: true,
+            openDesktop: true,
+            openDesktopDirectory: false,
+            modelOverride: true,
+            supportedModelProtocols: ["openai-chat"],
+          },
+          "kimi-app": {
+            identityLogin: false,
+            openTui: false,
+            tuiResume: false,
+            openDesktop: true,
+            openDesktopDirectory: false,
+            modelOverride: false,
+            supportedModelProtocols: [],
+          },
+        };
+        const harnesses: HarnessEntry[] = [
+          {
+            id: "codex-chatgpt",
+            name: "Codex (ChatGPT.app)",
+            targetId: "codex-cli",
+            entryPath: "/Applications/ChatGPT.app/Contents/SharedSupport/CodexCLI.app/Contents/MacOS/codex",
+            resolvedEntry: "/Applications/ChatGPT.app/Contents/SharedSupport/CodexCLI.app/Contents/MacOS/codex",
+            available: true,
+            granted: true,
+            approvalState: "granted",
+            usedBy: [],
+            capabilities: harnessCapabilities["codex-chatgpt"],
+          },
+          {
+            id: "codex-cli-only",
+            name: "Codex CLI (/Volumes/Work)",
+            targetId: "codex-cli",
+            entryPath: "/Volumes/Work/bin/codex",
+            resolvedEntry: "/Volumes/Work/bin/codex",
+            available: true,
+            granted: true,
+            approvalState: "granted",
+            usedBy: [],
+            capabilities: harnessCapabilities["codex-cli-only"],
+          },
+          {
+            id: "kimi-cli",
+            name: "Kimi CLI (Homebrew)",
+            targetId: "kimi-cli",
+            entryPath: "/opt/homebrew/bin/kimi",
+            resolvedEntry: "/opt/homebrew/bin/kimi",
+            available: true,
+            granted: true,
+            approvalState: "granted",
+            usedBy: [],
+            capabilities: harnessCapabilities["kimi-cli"],
+          },
+          {
+            id: "kimi-app",
+            name: "Kimi (Kimi.app)",
+            targetId: "kimi-cli",
+            entryPath: "/Applications/Kimi.app/Contents/Resources/kimi-daimon",
+            resolvedEntry: "/Applications/Kimi.app/Contents/Resources/kimi-daimon",
+            available: true,
+            granted: true,
+            approvalState: "granted",
+            usedBy: [],
+            capabilities: harnessCapabilities["kimi-app"],
+          },
+        ];
+        const identities = [
+          ...harnesses.map((h) => ({
+            ref: { harness: h.id },
+            id: h.id,
+            name: h.name,
+            default: true,
+            harnessId: h.id,
+            targetId: h.targetId,
+            userTags: [],
+            fromMarket: false,
+            marketCategories: [],
+            issues: [],
+            document: { specVersion: "1", harness: h.id },
+          })),
+          {
+            ref: { identity: "codex-gw" },
+            id: "codex-gw",
+            name: "Codex Gateway",
+            default: false,
+            harnessId: "codex-chatgpt",
+            targetId: "codex-cli",
+            gateway: "gw-1",
+            userTags: [],
+            fromMarket: false,
+            marketCategories: [],
+            issues: [],
+            document: { specVersion: "1", harness: "codex-chatgpt", name: "Codex Gateway", gateway: "gw-1" },
+          },
+        ];
+
+        const { bridge } = createMockBridge(async (method, params) => {
+          invoked.push({ method, params });
+          if (method === "core.identities.catalog") {
+            return {
+              identities,
+              issues: [],
+              tools: [],
+              gateways: [],
+              adapterCapabilities: {
+                "codex-cli": adapters[0].capabilities,
+                "kimi-cli": adapters[1].capabilities,
+              },
+              harnessCapabilities,
+            };
+          }
+          if (method === "harnesses.list") {
+            return { harnesses, adapters, issues: [] };
+          }
+          if (method === "locations.terminalApps") {
+            return {
+              apps: [
+                { id: "terminal", name: "Terminal", launchable: true },
+                { id: "iterm2", name: "iTerm2", launchable: true },
+              ],
+              defaultApp: "terminal",
+              embeddedSupported: true,
+            };
+          }
+          if (method === "locations.openDesktop") {
+            return { opened: true, directoryApplied: params?.cwd ? true : false };
+          }
+          return {};
+        });
+
+        const flush = async () => {
+          await new Promise((resolve) => setTimeout(resolve, 25));
+        };
+        const root = createRoot(container as unknown as Element);
+
+        // 1. Dual-capability Codex (ChatGPT.app): top-level segmented toggle + CLI terminal dropdown omits native-desktop + mode persistence
+        await act(async () => {
+          root.render(
+            <UiBridgeProvider bridge={bridge} scrollbars="native">
+              <PaperToastProvider>
+                <IdentityQuickLaunchDialog
+                  mode="identity"
+                  open
+                  identity={{ harness: "codex-chatgpt" }}
+                  defaultCwd="/work/repo"
+                  onClose={() => {}}
+                />
+              </PaperToastProvider>
+            </UiBridgeProvider>,
+          );
+        });
+        await act(async () => { await flush(); });
+
+        const modeSwitch = document.body.findAll((el) => el.hasAttribute("data-launch-primary-mode-switch"))[0];
+        assert.ok(modeSwitch, "dual-capability Codex (ChatGPT.app) must render top-level primary mode segmented switch");
+        const cliSegBtn = modeSwitch.findAll((el) => el.tagName === "BUTTON" && el.getAttribute("data-value") === "cli")[0];
+        const desktopSegBtn = modeSwitch.findAll((el) => el.tagName === "BUTTON" && el.getAttribute("data-value") === "desktop")[0];
+        assert.ok(cliSegBtn && desktopSegBtn, "expected CLI and Native Desktop segments");
+        assert.equal(desktopSegBtn.disabled, false);
+
+        // Terminal App select is visible in CLI mode and must NOT contain native-desktop
+        const findTermSelect = () =>
+          document.body.findAll(
+            (el) => el.tagName === "BUTTON" && (el.getAttribute("id") ?? "").endsWith("-term"),
+          );
+        const termSelectBtn = findTermSelect()[0];
+        assert.ok(termSelectBtn, "expected Terminal App select in CLI mode");
+        assert.match(termSelectBtn.getAttribute("aria-label") ?? "", /^终端应用:/);
+        await clickButton(termSelectBtn);
+        const popoverItems = document.body.findAll((el) => el.getAttribute("role") === "option");
+        assert.equal(
+          popoverItems.some((el) => el.textContent.includes("原生桌面端")),
+          false,
+          "Terminal App dropdown must never contain Native Desktop option",
+        );
+        const itermOpt = popoverItems.find((el) => el.textContent.includes("iTerm2"));
+        assert.ok(itermOpt, "expected iTerm2 option");
+        await clickButton(itermOpt);
+
+        // Toggle to Native Desktop -> terminal dropdown hides, primary CTA updates, toggle back preserves iTerm2
+        await clickButton(desktopSegBtn);
+        assert.equal(
+          findTermSelect().length,
+          0,
+          "Terminal App select must hide when Native Desktop mode is selected",
+        );
+        assert.equal(
+          document.body.findAll((el) => el.getAttribute("data-action") === "quick-launch-submit")[0]?.textContent.trim(),
+          "打开原生桌面端",
+        );
+        await clickButton(cliSegBtn);
+        assert.match(
+          findTermSelect()[0]?.textContent ?? "",
+          /iTerm2/,
+          "switching back to CLI mode must preserve previously selected terminal app",
+        );
+
+        // Switch to Native Desktop and submit -> persists hikoo.launch.lastMode.harness:codex-chatgpt = "desktop"
+        await clickButton(desktopSegBtn);
+        const submitDesktopBtn = document.body.findAll((el) => el.getAttribute("data-action") === "quick-launch-submit")[0];
+        await clickButton(submitDesktopBtn);
+        await act(async () => { await flush(); });
+        assert.deepEqual(invoked.find((c) => c.method === "locations.openDesktop")?.params, {
+          harness: "codex-chatgpt",
+          cwd: "/work/repo",
+        });
+        assert.equal(readRememberedLaunchMode({ harness: "codex-chatgpt" }), "desktop");
+
+        // Reopen same identity -> automatically restores Native Desktop mode
+        await act(async () => {
+          root.render(
+            <UiBridgeProvider bridge={bridge} scrollbars="native">
+              <PaperToastProvider>
+                <IdentityQuickLaunchDialog
+                  mode="identity"
+                  open={false}
+                  identity={{ harness: "codex-chatgpt" }}
+                  onClose={() => {}}
+                />
+              </PaperToastProvider>
+            </UiBridgeProvider>,
+          );
+        });
+        await act(async () => {
+          root.render(
+            <UiBridgeProvider bridge={bridge} scrollbars="native">
+              <PaperToastProvider>
+                <IdentityQuickLaunchDialog
+                  mode="identity"
+                  open
+                  identity={{ harness: "codex-chatgpt" }}
+                  defaultCwd="/work/repo"
+                  onClose={() => {}}
+                />
+              </PaperToastProvider>
+            </UiBridgeProvider>,
+          );
+        });
+        await act(async () => { await flush(); });
+        assert.equal(
+          document.body.findAll((el) => el.classList.contains("sp-iql-body"))[0]?.getAttribute("data-launch-primary-mode"),
+          "desktop",
+          "reopening must restore remembered primary launch mode for the same identity",
+        );
+
+        // 2. Dual-capability Codex + gateway route -> segmented control stays visible with Native Desktop disabled & warning hint slot
+        (window as unknown as { localStorage: { clear: () => void } }).localStorage.clear();
+        await act(async () => {
+          root.render(
+            <UiBridgeProvider bridge={bridge} scrollbars="native">
+              <PaperToastProvider>
+                <IdentityQuickLaunchDialog mode="identity" open={false} identity={{ identity: "codex-gw" }} onClose={() => {}} />
+              </PaperToastProvider>
+            </UiBridgeProvider>,
+          );
+        });
+        await act(async () => {
+          root.render(
+            <UiBridgeProvider bridge={bridge} scrollbars="native">
+              <PaperToastProvider>
+                <IdentityQuickLaunchDialog mode="identity" open identity={{ identity: "codex-gw" }} defaultCwd="" onClose={() => {}} />
+              </PaperToastProvider>
+            </UiBridgeProvider>,
+          );
+        });
+        await act(async () => { await flush(); });
+        const gwSwitch = document.body.findAll((el) => el.hasAttribute("data-launch-primary-mode-switch"))[0];
+        assert.ok(gwSwitch, "gateway-bound dual identity must still show primary mode switch with honest boundary");
+        const gwDesktopBtn = gwSwitch.findAll((el) => el.tagName === "BUTTON" && el.getAttribute("data-value") === "desktop")[0];
+        assert.equal(gwDesktopBtn?.disabled, true, "Native Desktop segment must be disabled on gateway route");
+        const gwHintSlot = gwSwitch.findAll((el) => el.classList.contains("sp-iql-hint-slot"))[0];
+        assert.equal(gwHintSlot?.getAttribute("data-launch-hint-tone"), "warn");
+        assert.match(gwHintSlot?.textContent ?? "", /万径通隔离网关/);
+
+        // Submitting without CWD triggers toast alert with zero inline error notice in .sp-iql-body
+        const gwSubmit = document.body.findAll((el) => el.getAttribute("data-action") === "quick-launch-submit")[0];
+        await clickButton(gwSubmit);
+        await act(async () => { await flush(); });
+        const missingCwdToast = document.body.findAll((el) => el.classList.contains("sp-toast") && el.getAttribute("role") === "alert")[0];
+        assert.ok(missingCwdToast, "missing CWD validation error must use PaperToast alert");
+        assert.match(missingCwdToast.textContent, /工作目录/);
+        assert.equal(
+          document.body.findAll((el) => el.classList.contains("sp-iql-body"))[0]?.findAll((el) => el.getAttribute("role") === "alert").length ?? 0,
+          0,
+          "missing CWD error must not inject inline alert into .sp-iql-body",
+        );
+
+        // 3. Pure-CLI Codex (/Volumes/Work) with per-install openDesktop=false -> hides primary switch & hides desktop button in detail
+        await act(async () => {
+          root.render(
+            <UiBridgeProvider bridge={bridge} scrollbars="native">
+              <PaperToastProvider>
+                <IdentityQuickLaunchDialog mode="identity" open={false} identity={{ harness: "codex-cli-only" }} onClose={() => {}} />
+              </PaperToastProvider>
+            </UiBridgeProvider>,
+          );
+        });
+        await act(async () => {
+          root.render(
+            <UiBridgeProvider bridge={bridge} scrollbars="native">
+              <PaperToastProvider>
+                <IdentityQuickLaunchDialog mode="identity" open identity={{ harness: "codex-cli-only" }} defaultCwd="/work/repo" onClose={() => {}} />
+              </PaperToastProvider>
+            </UiBridgeProvider>,
+          );
+        });
+        await act(async () => { await flush(); });
+        assert.equal(
+          document.body.findAll((el) => el.hasAttribute("data-launch-primary-mode-switch")).length,
+          0,
+          "pure-CLI Codex installation must hide primary mode switch",
+        );
+
+        // 4. Pure-Desktop Kimi (Kimi.app) per-install openTui=false -> hides switch, terminal picker, cwd, shell debug; launches desktop cleanly
+        invoked.length = 0;
+        await act(async () => {
+          root.render(
+            <UiBridgeProvider bridge={bridge} scrollbars="native">
+              <PaperToastProvider>
+                <IdentityQuickLaunchDialog mode="identity" open={false} identity={{ harness: "kimi-app" }} onClose={() => {}} />
+              </PaperToastProvider>
+            </UiBridgeProvider>,
+          );
+        });
+        await act(async () => {
+          root.render(
+            <UiBridgeProvider bridge={bridge} scrollbars="native">
+              <PaperToastProvider>
+                <IdentityQuickLaunchDialog mode="identity" open identity={{ harness: "kimi-app" }} defaultCwd="/work/ignored" onClose={() => {}} />
+              </PaperToastProvider>
+            </UiBridgeProvider>,
+          );
+        });
+        await act(async () => { await flush(); });
+        assert.equal(document.body.findAll((el) => el.hasAttribute("data-launch-primary-mode-switch")).length, 0);
+        assert.equal(findTermSelect().length, 0);
+        assert.equal(document.body.findAll((el) => el.getAttribute("data-action") === "open-shell-debug").length, 0);
+        const kimiSubmit = document.body.findAll((el) => el.getAttribute("data-action") === "quick-launch-submit")[0];
+        assert.equal(kimiSubmit?.textContent.trim(), "打开原生桌面端");
+        await clickButton(kimiSubmit);
+        await act(async () => { await flush(); });
+        assert.deepEqual(invoked.find((c) => c.method === "locations.openDesktop")?.params, { harness: "kimi-app" });
+
+        // 5. HarnessBaseDetail for Kimi (Kimi.app) vs pure-CLI Codex (/Volumes/Work)
+        await act(async () => {
+          root.render(
+            <UiBridgeProvider bridge={bridge} scrollbars="native">
+              <HarnessBaseDetail
+                harness={harnesses[3]}
+                adapters={adapters}
+                harnessCapabilities={harnessCapabilities}
+                derivedChildren={[]}
+                issues={[]}
+                notice={null}
+                busyKey={null}
+                nativeAssets={null}
+                nativeLoading={false}
+                nativeBusy={false}
+                isMobile={false}
+                requestedSubTab={{ seq: 1, tab: "launch" }}
+                onBack={() => {}}
+                onApprove={() => {}}
+                onSaved={async () => {}}
+                onRequestRemove={() => {}}
+                onToggleNativeOptions={() => {}}
+                onSyncNative={() => {}}
+                onRefreshQuota={() => {}}
+                onAccountsChanged={() => {}}
+                onDirtyChange={() => {}}
+                onSelectDerived={() => {}}
+                onCreateDerived={() => {}}
+                onLaunch={() => {}}
+                onOpenDesktop={() => {}}
+                onOpenShellDebug={() => {}}
+              />
+            </UiBridgeProvider>,
+          );
+        });
+        assert.match(document.body.textContent, /直接唤起原生桌面端/);
+        assert.match(document.body.textContent, /本机登录态/);
+        assert.doesNotMatch(document.body.textContent, /账号池与额度/);
+        assert.doesNotMatch(document.body.textContent, /纯 Shell 调试环境/);
+
+        // Standalone Kimi CLI keeps identityLogin:true -> "账号池与额度" tab
+        await act(async () => {
+          root.render(
+            <UiBridgeProvider bridge={bridge} scrollbars="native">
+              <HarnessBaseDetail
+                harness={harnesses[2]}
+                adapters={adapters}
+                harnessCapabilities={harnessCapabilities}
+                derivedChildren={[]}
+                issues={[]}
+                notice={null}
+                busyKey={null}
+                nativeAssets={null}
+                nativeLoading={false}
+                nativeBusy={false}
+                isMobile={false}
+                requestedSubTab={{ seq: 2, tab: "launch" }}
+                onBack={() => {}}
+                onApprove={() => {}}
+                onSaved={async () => {}}
+                onRequestRemove={() => {}}
+                onToggleNativeOptions={() => {}}
+                onSyncNative={() => {}}
+                onRefreshQuota={() => {}}
+                onAccountsChanged={() => {}}
+                onDirtyChange={() => {}}
+                onSelectDerived={() => {}}
+                onCreateDerived={() => {}}
+                onLaunch={() => {}}
+                onOpenDesktop={() => {}}
+                onOpenShellDebug={() => {}}
+              />
+            </UiBridgeProvider>,
+          );
+        });
+        assert.match(document.body.textContent, /账号池与额度/);
+
+        await act(async () => {
+          root.render(
+            <UiBridgeProvider bridge={bridge} scrollbars="native">
+              <HarnessBaseDetail
+                harness={harnesses[1]}
+                adapters={adapters}
+                harnessCapabilities={harnessCapabilities}
+                derivedChildren={[]}
+                issues={[]}
+                notice={null}
+                busyKey={null}
+                nativeAssets={null}
+                nativeLoading={false}
+                nativeBusy={false}
+                isMobile={false}
+                requestedSubTab={{ seq: 2, tab: "launch" }}
+                onBack={() => {}}
+                onApprove={() => {}}
+                onSaved={async () => {}}
+                onRequestRemove={() => {}}
+                onToggleNativeOptions={() => {}}
+                onSyncNative={() => {}}
+                onRefreshQuota={() => {}}
+                onAccountsChanged={() => {}}
+                onDirtyChange={() => {}}
+                onSelectDerived={() => {}}
+                onCreateDerived={() => {}}
+                onLaunch={() => {}}
+                onOpenDesktop={() => {}}
+                onOpenShellDebug={() => {}}
+              />
+            </UiBridgeProvider>,
+          );
+        });
+        assert.equal(
+          document.body.findAll((el) => el.tagName === "BUTTON" && el.textContent.trim() === "打开原生桌面端").length,
+          0,
+          "pure-CLI Codex detail must not render Open Desktop App button",
+        );
+
+        await act(async () => { root.unmount(); });
+      });
+    });
+
+    it("guards loading pure-desktop dialog, mutexes submit vs shell debug, and lets terminal override after remembered desktop fallback", async () => {
+      await withFakeDom(async ({ container, document }) => {
+        let resolveCatalog!: (value: unknown) => void;
+        let resolveShell!: (value: unknown) => void;
+        const calls: Array<{ method: string; params: Record<string, unknown> | undefined }> = [];
+        let failExternalOnce = true;
+
+        const kimiAppCap: AdapterCapabilitySummary = {
+          identityLogin: false,
+          openTui: false,
+          tuiResume: false,
+          openDesktop: true,
+          openDesktopDirectory: false,
+          modelOverride: false,
+          supportedModelProtocols: [],
+        };
+        const codexDualCap: AdapterCapabilitySummary = {
+          identityLogin: true,
+          openTui: true,
+          tuiResume: true,
+          openDesktop: true,
+          openDesktopDirectory: true,
+          modelOverride: true,
+          supportedModelProtocols: ["openai-responses"],
+        };
+        const harnesses: HarnessEntry[] = [
+          {
+            id: "kimi-app",
+            name: "Kimi (Kimi.app)",
+            targetId: "kimi-cli",
+            entryPath: "/Applications/Kimi.app/Contents/Resources/kimi-daimon",
+            resolvedEntry: "/Applications/Kimi.app/Contents/Resources/kimi-daimon",
+            available: true,
+            granted: true,
+            approvalState: "granted",
+            usedBy: [],
+            capabilities: kimiAppCap,
+          },
+          {
+            id: "codex-dual",
+            name: "Codex (ChatGPT.app)",
+            targetId: "codex-cli",
+            entryPath: "/Applications/ChatGPT.app/Contents/SharedSupport/CodexCLI.app/Contents/MacOS/codex",
+            resolvedEntry: "/Applications/ChatGPT.app/Contents/SharedSupport/CodexCLI.app/Contents/MacOS/codex",
+            available: true,
+            granted: true,
+            approvalState: "granted",
+            usedBy: [],
+            capabilities: codexDualCap,
+          },
+        ];
+        const catalogPayload = {
+          identities: [
+            { ref: { harness: "kimi-app" }, id: "kimi-app", name: "Kimi (Kimi.app)", default: true, harnessId: "kimi-app", targetId: "kimi-cli", userTags: [], fromMarket: false, marketCategories: [], issues: [] },
+            { ref: { harness: "codex-dual" }, id: "codex-dual", name: "Codex (ChatGPT.app)", default: true, harnessId: "codex-dual", targetId: "codex-cli", userTags: [], fromMarket: false, marketCategories: [], issues: [] },
+            { ref: { identity: "codex-gw" }, id: "codex-gw", name: "Codex 网关", default: false, harnessId: "codex-dual", targetId: "codex-cli", gateway: "gw-1", userTags: [], fromMarket: false, marketCategories: [], issues: [] },
+          ],
+          issues: [],
+          tools: [],
+          gateways: [{ id: "gw-1", name: "OpenAI", protocol: "openai-responses", protocols: ["openai-responses"] }],
+          adapterCapabilities: { "kimi-cli": { ...kimiAppCap, openTui: true }, "codex-cli": codexDualCap },
+          harnessCapabilities: { "kimi-app": kimiAppCap, "codex-dual": codexDualCap },
+        };
+
+        let deferCatalog = true;
+        let deferShell = false;
+        const { bridge } = createMockBridge(async (method, params) => {
+          calls.push({ method, params });
+          if (method === "core.identities.catalog") {
+            if (deferCatalog) return new Promise((resolve) => { resolveCatalog = resolve; });
+            return catalogPayload;
+          }
+          if (method === "harnesses.list") return { harnesses, adapters: [], issues: [] };
+          if (method === "locations.terminalApps") {
+            return { apps: [{ id: "iterm2", name: "iTerm2", launchable: true }], defaultApp: "iterm2", embeddedSupported: true };
+          }
+          if (method === "locations.openTerminal") {
+            if (deferShell) return new Promise((resolve) => { resolveShell = resolve; });
+            return { opened: true };
+          }
+          if (method === "sessions.openTuiExternal") {
+            if (failExternalOnce) {
+              failExternalOnce = false;
+              throw new Error("external failed");
+            }
+            return { opened: true, terminalApp: params?.terminalApp };
+          }
+          return {};
+        });
+
+        const root = createRoot(container as unknown as Element);
+
+        // 1. Loading pure-desktop identity must NOT expose CWD or Shell Debug
+        await act(async () => {
+          root.render(
+            <UiBridgeProvider bridge={bridge} scrollbars="native">
+              <PaperToastProvider>
+                <IdentityQuickLaunchDialog
+                  mode="identity"
+                  identity={{ harness: "kimi-app" }}
+                  defaultCwd="/work/repo"
+                  open
+                  onClose={() => {}}
+                />
+              </PaperToastProvider>
+            </UiBridgeProvider>,
+          );
+        });
+        assert.equal(document.body.findAll((el) => el.attributes.get("data-action") === "open-shell-debug").length, 0, "pure-desktop must not show Shell Debug while loading");
+        assert.equal(document.body.findAll((el) => el.tagName === "INPUT" && (el.attributes.get("id") ?? "").endsWith("-cwd")).length, 0, "pure-desktop must not show CWD while loading");
+        await act(async () => { resolveCatalog(catalogPayload); });
+        assert.equal(document.body.findAll((el) => el.attributes.get("data-action") === "open-shell-debug").length, 0);
+
+        // 2. Remembered desktop mode + gateway route -> auto fallback to CLI -> changing Select to iTerm2 works
+        deferCatalog = false;
+        recordRememberedLaunchMode({ identity: "codex-gw" }, "desktop");
+        let closeCount = 0;
+        await act(async () => {
+          root.render(
+            <UiBridgeProvider bridge={bridge} scrollbars="native">
+              <PaperToastProvider>
+                <IdentityQuickLaunchDialog
+                  mode="identity"
+                  identity={{ identity: "codex-gw" }}
+                  defaultCwd="/work/repo"
+                  open={false}
+                  onClose={() => {}}
+                />
+              </PaperToastProvider>
+            </UiBridgeProvider>,
+          );
+        });
+        await act(async () => {
+          root.render(
+            <UiBridgeProvider bridge={bridge} scrollbars="native">
+              <PaperToastProvider>
+                <IdentityQuickLaunchDialog
+                  mode="identity"
+                  identity={{ identity: "codex-gw" }}
+                  defaultCwd="/work/repo"
+                  open
+                  onClose={() => { closeCount += 1; }}
+                />
+              </PaperToastProvider>
+            </UiBridgeProvider>,
+          );
+        });
+        const termBtn = document.body.findAll((el) => el.tagName === "BUTTON" && (el.attributes.get("id") ?? "").endsWith("-term"))[0];
+        assert.ok(termBtn, "terminal select must render on gateway fallback");
+        await clickButton(termBtn);
+        const itermOpt = document.body.findAll((el) => el.attributes.get("role") === "option" && el.textContent.includes("iTerm2"))[0];
+        assert.ok(itermOpt, "iTerm2 option must be selectable");
+        await clickButton(itermOpt);
+        assert.match(termBtn.textContent, /iTerm2/, "Select must retain iTerm2 instead of snapping back");
+
+        const submitBtn = document.body.findAll((el) => el.attributes.get("data-action") === "quick-launch-submit")[0];
+        assert.ok(submitBtn);
+        // First submit fails -> remembered mode remains "desktop"
+        await clickButton(submitBtn);
+        assert.equal(readRememberedLaunchMode({ identity: "codex-gw" }), "desktop");
+        assert.equal(calls.filter((c) => c.method === "sessions.openTuiExternal").at(-1)?.params?.terminalApp, "iterm2");
+        // Second submit succeeds -> remembered mode updates to "cli"
+        await clickButton(submitBtn);
+        assert.equal(readRememberedLaunchMode({ identity: "codex-gw" }), "cli");
+        assert.equal(closeCount, 1);
+
+        // 3. Shell debug vs primary submit mutex
+        deferShell = true;
+        closeCount = 0;
+        calls.length = 0;
+        await act(async () => {
+          root.render(
+            <UiBridgeProvider bridge={bridge} scrollbars="native">
+              <PaperToastProvider>
+                <IdentityQuickLaunchDialog
+                  mode="identity"
+                  identity={{ harness: "codex-dual" }}
+                  defaultCwd="/work/repo"
+                  open={false}
+                  onClose={() => {}}
+                />
+              </PaperToastProvider>
+            </UiBridgeProvider>,
+          );
+        });
+        await act(async () => {
+          root.render(
+            <UiBridgeProvider bridge={bridge} scrollbars="native">
+              <PaperToastProvider>
+                <IdentityQuickLaunchDialog
+                  mode="identity"
+                  identity={{ harness: "codex-dual" }}
+                  defaultCwd="/work/repo"
+                  open
+                  onClose={() => { closeCount += 1; }}
+                />
+              </PaperToastProvider>
+            </UiBridgeProvider>,
+          );
+        });
+        const shellBtn = document.body.findAll((el) => el.attributes.get("data-action") === "open-shell-debug")[0];
+        const submitBtn2 = document.body.findAll((el) => el.attributes.get("data-action") === "quick-launch-submit")[0];
+        assert.ok(shellBtn && submitBtn2);
+        await clickButton(shellBtn);
+        assert.equal(submitBtn2.attributes.has("disabled"), true, "submit button must disable while shell debug is busy");
+        await clickButton(submitBtn2);
+        assert.equal(calls.filter((c) => c.method === "sessions.openTui" || c.method === "sessions.openTuiExternal" || c.method === "locations.openDesktop").length, 0);
+        await act(async () => { resolveShell({ opened: true }); });
+        assert.equal(closeCount, 1);
+
+        await act(async () => { root.unmount(); });
+      });
+    });
+
+    it("blocks incompatible gateway save on pure-desktop harness and routes shell debug receipts to PaperToast", async () => {
+      await withFakeDom(async ({ container, document }) => {
+        const kimiAppCap: AdapterCapabilitySummary = {
+          identityLogin: false,
+          openTui: false,
+          tuiResume: false,
+          openDesktop: true,
+          openDesktopDirectory: false,
+          modelOverride: false,
+          supportedModelProtocols: [],
+        };
+        const kimiCliCap: AdapterCapabilitySummary = {
+          identityLogin: true,
+          openTui: true,
+          tuiResume: true,
+          openDesktop: true,
+          openDesktopDirectory: false,
+          modelOverride: true,
+          supportedModelProtocols: ["openai-chat"],
+        };
+        const harnesses: HarnessEntry[] = [
+          {
+            id: "kimi-cli",
+            name: "Kimi CLI (Homebrew)",
+            targetId: "kimi-cli",
+            entryPath: "/opt/homebrew/bin/kimi",
+            resolvedEntry: "/opt/homebrew/bin/kimi",
+            available: true,
+            granted: true,
+            approvalState: "granted",
+            usedBy: [],
+            capabilities: kimiCliCap,
+          },
+          {
+            id: "kimi-app",
+            name: "Kimi (Kimi.app)",
+            targetId: "kimi-cli",
+            entryPath: "/Applications/Kimi.app/Contents/Resources/kimi-daimon",
+            resolvedEntry: "/Applications/Kimi.app/Contents/Resources/kimi-daimon",
+            available: true,
+            granted: true,
+            approvalState: "granted",
+            usedBy: [],
+            capabilities: kimiAppCap,
+          },
+        ];
+        const gateways = [{ id: "gw-1", name: "Chat Gateway", protocol: "openai-chat" as const, protocols: ["openai-chat" as const] }];
+        const harnessCapabilities = { "kimi-cli": kimiCliCap, "kimi-app": kimiAppCap };
+        const kimiAdapter: HarnessAdapterSummary = {
+          targetId: "kimi-cli",
+          displayName: "Kimi",
+          kind: "cli",
+          capabilities: {
+            detect: true,
+            launch: true,
+            resume: true,
+            interrupt: true,
+            history: true,
+            mcp: true,
+            skills: true,
+            isolatedProfile: true,
+            modelOverride: true,
+            identityLogin: true,
+            openTui: true,
+            tuiResume: true,
+            openDesktop: true,
+            openDesktopDirectory: false,
+            supportedModelProtocols: ["openai-chat"],
+          },
+        };
+        const { bridge } = createMockBridge(async (method) => {
+          if (method === "core.identities.deriveCatalog") {
+            return {
+              harnesses: harnesses.map((h) => ({ id: h.id, name: h.name, targetId: h.targetId })),
+              gateways,
+              accounts: [{ id: "acc-kimi", label: "Kimi Pro", harnessId: "kimi-cli" }],
+              sources: [],
+              adapterProtocols: { "kimi-cli": ["openai-chat"] },
+              adapterCapabilities: { "kimi-cli": kimiCliCap },
+              harnessCapabilities,
+            };
+          }
+          if (method === "core.identities.catalog") {
+            return {
+              identities: [
+                { ref: { harness: "kimi-cli" }, id: "kimi-cli", name: "Kimi CLI (Homebrew)", default: true, harnessId: "kimi-cli", targetId: "kimi-cli", userTags: [], fromMarket: false, marketCategories: [], issues: [] },
+              ],
+              issues: [],
+              tools: [],
+              gateways,
+              adapterCapabilities: { "kimi-cli": kimiCliCap },
+              harnessCapabilities,
+            };
+          }
+          if (method === "harnesses.list") return { harnesses: [harnesses[0]], adapters: [kimiAdapter], issues: [] };
+          if (method === "locations.openTerminal") return { opened: true };
+          if (method === "harnessAccounts.list") return { accounts: [] };
+          if (method === "quota.list") return { items: [] };
+          if (method === "harnesses.nativeAssets") {
+            return {
+              id: "kimi-cli",
+              targetId: "kimi-cli",
+              shareNativeAssets: true,
+              nativeExtensions: true,
+              isolatedProfile: true,
+              skills: [],
+              mcps: [],
+              plugins: [],
+            };
+          }
+          return {};
+        });
+
+        const root = createRoot(container as unknown as Element);
+        try {
+          // 1. Existing broken draft (kimi-app + gateway) blocks save while showing diagnostic
+          let latestDraft: IdentityDraft = { ...createDraftFromIdentity("kimi-app"), id: "bad-kimi", name: "Bad Kimi", supplyMode: "gateway", gateway: "gw-1" };
+          await act(async () => {
+            root.render(
+              <UiBridgeProvider bridge={bridge} scrollbars="native">
+                <IdentityDerivedDetail
+                  creating
+                  selected={null}
+                  draft={latestDraft}
+                  basicDirty
+                  toolsPromptDirty={false}
+                  draftChangeToken={1}
+                  harnesses={harnesses}
+                  adaptersByTarget={new Map([["kimi-cli", kimiAdapter]])}
+                  harnessCapabilities={harnessCapabilities}
+                  gateways={gateways}
+                  gatewaysById={new Map(gateways.map((g) => [g.id, g]))}
+                  accounts={[]}
+                  accountsById={new Map()}
+                  harnessQuotasById={new Map()}
+                  allTags={[]}
+                  tools={[]}
+                  notice={null}
+                  savingSection={null}
+                  busyKey={null}
+                  checkingAccountId={null}
+                  isMobile={false}
+                  onBack={() => {}}
+                  onDraftChange={(updater) => { latestDraft = updater(latestDraft); }}
+                  onCreateSave={() => {}}
+                  onCancelCreate={() => {}}
+                  onSaveSection={() => {}}
+                  onResetSection={() => {}}
+                  onSaveUserTags={async () => {}}
+                  onJumpBase={() => {}}
+                  onRefreshAccountStatus={() => {}}
+                  onReloadAccounts={() => {}}
+                  onCopy={() => {}}
+                  onRemove={() => {}}
+                  onLaunch={() => {}}
+                  onOpenDesktop={() => {}}
+                  onOpenBrowser={() => {}}
+                  onOpenShellDebug={() => {}}
+                />
+              </UiBridgeProvider>,
+            );
+          });
+          const createBtn = document.body.findAll((el) => el.tagName === "BUTTON" && el.textContent.includes("创建派生身份"))[0];
+          assert.ok(createBtn);
+          assert.equal(createBtn.attributes.has("disabled"), true, "incompatible gateway on Kimi.app must disable create/save");
+
+          // 1b. Switching parent harness from kimi-cli (with gateway) to kimi-app clears gateway and resets to native
+          latestDraft = { ...createDraftFromIdentity("kimi-cli"), id: "switch-kimi", name: "Switch Kimi", supplyMode: "gateway", gateway: "gw-1" };
+          await act(async () => {
+            root.render(
+              <UiBridgeProvider bridge={bridge} scrollbars="native">
+                <IdentityDerivedDetail
+                  creating
+                  selected={null}
+                  draft={latestDraft}
+                  basicDirty
+                  toolsPromptDirty={false}
+                  draftChangeToken={2}
+                  harnesses={harnesses}
+                  adaptersByTarget={new Map([["kimi-cli", kimiAdapter]])}
+                  harnessCapabilities={harnessCapabilities}
+                  gateways={gateways}
+                  gatewaysById={new Map(gateways.map((g) => [g.id, g]))}
+                  accounts={[]}
+                  accountsById={new Map()}
+                  harnessQuotasById={new Map()}
+                  allTags={[]}
+                  tools={[]}
+                  notice={null}
+                  savingSection={null}
+                  busyKey={null}
+                  checkingAccountId={null}
+                  isMobile={false}
+                  onBack={() => {}}
+                  onDraftChange={(updater) => { latestDraft = updater(latestDraft); }}
+                  onCreateSave={() => {}}
+                  onCancelCreate={() => {}}
+                  onSaveSection={() => {}}
+                  onResetSection={() => {}}
+                  onSaveUserTags={async () => {}}
+                  onJumpBase={() => {}}
+                  onRefreshAccountStatus={() => {}}
+                  onReloadAccounts={() => {}}
+                  onCopy={() => {}}
+                  onRemove={() => {}}
+                  onLaunch={() => {}}
+                  onOpenDesktop={() => {}}
+                  onOpenBrowser={() => {}}
+                  onOpenShellDebug={() => {}}
+                />
+              </UiBridgeProvider>,
+            );
+          });
+          const harnessSelect = document.body.findAll((el) => el.tagName === "BUTTON" && el.textContent.includes("Kimi CLI (Homebrew)"))[0];
+          assert.ok(harnessSelect);
+          await clickButton(harnessSelect);
+          const kimiAppOpt = document.body.findAll((el) => el.attributes.get("role") === "option" && el.textContent.includes("Kimi (Kimi.app)"))[0];
+          assert.ok(kimiAppOpt);
+          await clickButton(kimiAppOpt);
+          assert.equal(latestDraft.harness, "kimi-app");
+          assert.equal(latestDraft.supplyMode, "native");
+          assert.equal(latestDraft.gateway, "");
+
+          // 2. QuickDeriveIdentityDialog disables gateway & account when Kimi (Kimi.app) is selected
+          await act(async () => {
+            root.render(
+              <UiBridgeProvider bridge={bridge} scrollbars="native">
+                <QuickDeriveIdentityDialog open preferredHarnessId="kimi-app" onClose={() => {}} onCreated={() => {}} />
+              </UiBridgeProvider>,
+            );
+          });
+          const baseSelect = document.body.findAll((el) => el.tagName === "BUTTON" && el.textContent.includes("Kimi CLI"))[0];
+          if (baseSelect) {
+            await clickButton(baseSelect);
+            const appOpt = document.body.findAll((el) => el.attributes.get("role") === "option" && el.textContent.includes("Kimi (Kimi.app)"))[0];
+            assert.ok(appOpt);
+            await clickButton(appOpt);
+          }
+          const gwSeg = document.body.findAll((el) => el.tagName === "BUTTON" && el.textContent.includes("万径通模型组"))[0];
+          const accSeg = document.body.findAll((el) => el.tagName === "BUTTON" && el.textContent.includes("官方账号"))[0];
+          assert.equal(gwSeg?.attributes.has("disabled"), true, "QuickDerive must disable gateway for Kimi.app");
+          assert.equal(accSeg?.attributes.has("disabled"), true, "QuickDerive must disable account for Kimi.app");
+
+          // 3. IdentityWorkbench Shell Debug receipt goes to PaperToast without inserting page Notice
+          await act(async () => {
+            root.render(
+              <UiBridgeProvider bridge={bridge} scrollbars="native">
+                <PaperToastProvider>
+                  <IdentityWorkbench surface="standalone" initialRef={{ harness: "kimi-cli" }} />
+                </PaperToastProvider>
+              </UiBridgeProvider>,
+            );
+          });
+          await act(async () => { await Promise.resolve(); await Promise.resolve(); });
+          const launchTab = document.body.findAll((el) => el.attributes.get("role") === "tab" && el.textContent.includes("启动"))[0];
+          assert.ok(launchTab);
+          await clickButton(launchTab);
+          const detailShellBtn = document.body.findAll((el) => el.tagName === "BUTTON" && el.textContent.includes("纯 Shell 调试环境"))[0];
+          assert.ok(detailShellBtn);
+          await clickButton(detailShellBtn);
+          await act(async () => { await Promise.resolve(); await Promise.resolve(); });
+          const toastEl = document.body.findAll((el) => el.className.includes("sp-toast") && el.textContent.includes("已打开纯 Shell 调试环境"))[0];
+          assert.ok(toastEl, "Shell debug receipt must render in PaperToast");
+          assert.equal(
+            document.body.findAll((el) => el.className.includes("sp-notice") && el.textContent.includes("已打开纯 Shell 调试环境")).length,
+            0,
+            "Shell debug receipt must NOT insert an inline page Notice",
+          );
+        } finally {
+          await act(async () => { root.unmount(); });
+        }
       });
     });
 });

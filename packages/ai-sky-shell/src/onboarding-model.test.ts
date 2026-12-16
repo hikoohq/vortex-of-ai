@@ -8,7 +8,7 @@ import { build } from "esbuild";
 import { act, createElement, type ComponentType } from "react";
 import { createRoot } from "react-dom/client";
 import { renderToStaticMarkup } from "react-dom/server";
-import { DEFAULT_UI_PREFERENCES, type UiBridge } from "@hikoo-core/ai-law-contracts";
+import { DEFAULT_UI_PREFERENCES, disambiguateHarnessInstallations, type UiBridge } from "@hikoo-core/ai-law-contracts";
 import { i18n, tr } from "@hikoo-core/ai-weaver-ui";
 import { UiBridgeProvider } from "@hikoo-core/ai-weaver-ui/react";
 import {
@@ -138,7 +138,8 @@ test("trust skips approved registrations, previews pending ones, and saves+confi
   const calls: Array<[string, Record<string, unknown>]> = [];
   const ready = candidate({ key: "desktop", registeredId: "desktop", kind: "desktop", status: "trusted" });
   const pending = candidate({ key: "pending", registeredId: "pending", status: "pending" });
-  const fresh = candidate({ key: "fresh", entryPath: "/fresh/bin/codex", expectedResolvedEntry: "/fresh/codex" });
+  const fresh = candidate({ key: "fresh", entryPath: "/fresh/bin/codex", expectedResolvedEntry: "/fresh/codex",
+    displayName: "Codex (CLI / Desktop)" });
   const result = await trustSelectedHarnesses({
     async invoke<T>(method: string, params: Record<string, unknown> = {}): Promise<T> {
       calls.push([method, params]);
@@ -176,6 +177,67 @@ test("trust skips approved registrations, previews pending ones, and saves+confi
   assert.equal(result.succeededCount, 2);
   assert.equal(result.skippedTrustedCount, 1);
   assert.equal(result.recommendedHarnessId, "pending");
+});
+
+test("onboarding projects old labels and saves directory suffixes from discovery", async () => {
+  const entryPaths = ["/Volumes/Work/cli/codex", "/Volumes/Work/Desktop/codex"];
+  const old = entryPaths.map((entryPath, i) => registered({ id: `codex-${i}`, entryPath, resolvedEntry: entryPath,
+    label: "Codex (Desktop / CLI)", granted: true }));
+  const discovered = disambiguateHarnessInstallations(entryPaths.map(entryPath => ({
+    ...found({ entryPath, resolvedEntry: entryPath, displayName: "Codex CLI (/Volumes/Work)" }), version: "1.2.3",
+  })));
+  const expected = ["Codex CLI (/Volumes/Work) (cli)", "Codex CLI (/Volumes/Work) (Desktop)"];
+  assert.deepEqual(mergeOnboardingCandidates(old, discovered).map(row => row.displayName), expected);
+  const labels: unknown[] = [];
+  await trustSelectedHarnesses({ async invoke<T>(_method: string, params: Record<string, unknown> = {}) {
+    labels.push(params.label);
+    return { id: `codex-${labels.length}`, granted: true, resolvedEntry: params.expectedResolvedEntry } as T;
+  } }, mergeOnboardingCandidates([], discovered));
+  assert.deepEqual(labels, expected);
+});
+
+test("an install with neither launch mode never displaces a launchable CLI", async () => {
+  const capabilities = { openTui: false, openDesktop: false };
+  const unavailable = found({ entryPath: "/unavailable/codex", resolvedEntry: undefined, version: "2.0.0", capabilities });
+  const cli = found({ version: "1.0.0", capabilities: { openTui: true } });
+  const choices = [registered({ id: "unavailable", granted: true, capabilities }), registered({ granted: true })];
+  const checked = mergeOnboardingCandidates([], [unavailable, cli]).filter(item => item.defaultChecked);
+  assert.deepEqual(checked.map(item => item.entryPath), [cli.entryPath]);
+  assert.equal(pickPreferredTrustedHarnessId(choices, "unavailable"), "codex");
+  const selected = choices.map(row => candidate({ key: row.id, registeredId: row.id, status: "trusted",
+    ...(row.capabilities && { launchUnavailable: true }) }));
+  const unused = { async invoke(): Promise<never> { return assert.fail("Trusted items need no RPC"); } };
+  assert.equal((await trustSelectedHarnesses(unused, selected)).recommendedHarnessId, "codex");
+  assert.equal((await trustSelectedHarnesses(unused, selected.slice(0, 1))).recommendedHarnessId, null);
+});
+
+test("onboarding ranks installs sharing one data directory and keeps distinct native profiles checked", async () => {
+  const codexCli = found({ displayName: "Codex CLI (Homebrew)", entryPath: "/opt/homebrew/bin/codex",
+    resolvedEntry: undefined, configDir: "/user/.codex", version: "1.2.3" });
+  const codexApp = found({ displayName: "Codex (ChatGPT.app)", entryPath: "/Applications/ChatGPT.app/Contents/MacOS/codex",
+    resolvedEntry: undefined, configDir: "/user/.codex/", version: "1.2.3" });
+  for (const [version, winner] of [["1.2.3", codexCli], ["1.2.3-rc.2", codexCli], ["1.2.10", codexApp]] as const) {
+    const items = mergeOnboardingCandidates([], [{ ...codexApp, version }, codexCli]);
+    assert.deepEqual(items.map(row => row.displayName), [codexApp.displayName, codexCli.displayName]);
+    assert.deepEqual(items.filter(row => row.defaultChecked).map(row => row.entryPath), [winner.entryPath]);
+  }
+
+  const kimiApp = found({ targetId: "kimi-cli", displayName: "Kimi (Kimi.app)", entryPath: "/Applications/Kimi.app/Contents/kimi-daimon",
+    resolvedEntry: undefined, configDir: "/user/Library/Application Support/kimi-desktop/daimon-share",
+    capabilities: { openTui: false, openDesktop: true } });
+  const kimiCli = found({ targetId: "kimi-cli", displayName: "Kimi CLI (/Volumes/Work)", entryPath: "/Volumes/Work/bin/kimi",
+    resolvedEntry: undefined, configDir: "/user/.kimi-code" });
+  const selected = mergeOnboardingCandidates([], [kimiApp, kimiCli]).filter(row => row.defaultChecked);
+  assert.deepEqual(selected.map(({ kind, entryPath }) => [kind, entryPath]), [["desktop", kimiApp.entryPath], ["cli", kimiCli.entryPath]]);
+  const labels: unknown[] = [];
+  const result = await trustSelectedHarnesses({ async invoke<T>(method: string, params: Record<string, unknown> = {}) {
+    assert.equal(method, "harnesses.save");
+    labels.push(params.label);
+    return { id: params.entryPath === kimiApp.entryPath ? "kimi-app" : "kimi-cli", granted: true,
+      resolvedEntry: params.expectedResolvedEntry } as T;
+  } }, selected);
+  assert.deepEqual(labels, [kimiApp.displayName, kimiCli.displayName]);
+  assert.equal(result.recommendedHarnessId, "kimi-cli");
 });
 
 test("trust fails closed on HARNESS_PATH_MISMATCH, target mismatch, or changed preview paths", async () => {

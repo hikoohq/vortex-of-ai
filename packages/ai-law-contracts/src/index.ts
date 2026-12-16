@@ -5,6 +5,7 @@ export * from "./rpc.js";
 export * from "./secrets.js";
 export * from "./plugin.js";
 export * from "./harness.js";
+export * from "./install-source.js";
 export * from "./usage.js";
 export * from "./model-context.js";
 export * from "./harness-accounts.js";
