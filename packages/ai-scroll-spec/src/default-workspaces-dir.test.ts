@@ -1,10 +1,11 @@
 import * as assert from "node:assert/strict";
-import { mkdir, mkdtemp, realpath, rm, stat, symlink, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readFile, realpath, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, parse } from "node:path";
 import { test, type TestContext } from "node:test";
+import { failedPrecondition } from "@hikoo-core/ai-law-contracts";
 import {
-  allocatePlannedWorkspaceRootPath, allocateWorkspaceRootPath, planWorkspaceRootPath,
+  allocatePlannedWorkspaceRootPath, allocateWorkspaceRootPath, createWorkspaceInDefaultDir, planWorkspaceRootPath,
   readDefaultWorkspacesDir, validateDefaultWorkspacesDir,
 } from "./default-workspaces-dir.js";
 import { createWorkspace } from "./files.js";
@@ -64,4 +65,27 @@ test("approval can claim its published path only while the configured base and t
   const planned = await planWorkspaceRootPath(custom, "Example", home, userHome);
   assert.equal(await allocatePlannedWorkspaceRootPath(planned, home, userHome), planned);
   await assert.rejects(allocatePlannedWorkspaceRootPath(planned, home, userHome), { code: "FAILED_PRECONDITION" });
+});
+
+test("workspace preparation preserves its original error when rollback cannot remove a copy", {
+  skip: process.platform === "win32" || process.getuid?.() === 0,
+}, async t => {
+  const { home, base } = await fixture(t);
+  const locked = join(base, "project", "locked");
+  const copied = join(locked, "copied.txt");
+  const failure = failedPrecondition("Cannot copy a named pipe.", { code: "COW_COPY_SPECIAL_FILE", relativePath: "pipe" });
+  try {
+    await assert.rejects(createWorkspaceInDefaultDir(home, { id: "project", name: "Project", repos: [], storageParentDir: base }, {
+      async prepare(rootPath) {
+        const partial = join(rootPath, "locked");
+        await mkdir(partial);
+        await writeFile(join(partial, "copied.txt"), "partial copy");
+        await chmod(partial, 0o500);
+        throw failure;
+      },
+    }), error => error === failure);
+    assert.equal(await readFile(copied, "utf8"), "partial copy");
+  } finally {
+    await chmod(locked, 0o700).catch(() => undefined);
+  }
 });

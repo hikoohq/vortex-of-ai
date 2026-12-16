@@ -5,7 +5,6 @@ import {
   suggestWorkspaceRootPath,
   workspaceRootPathKey,
   type WorkspaceCreateTargetInput,
-  type WorkspaceCrossVolumeInfo,
   type WorkspaceInspectTargetsResult,
   type WorkspaceTargetMode,
 } from "@hikoo-core/ai-law-contracts";
@@ -19,7 +18,6 @@ import {
   normalizePastedDirectoryPath,
   validateDirectoryPathFormat,
 } from "./inputs.js";
-import { AnimatedCollapse } from "./motion-primitives.js";
 import { usePaperToast } from "./paper-toast.js";
 
 export type WorkspaceInspectedTarget = WorkspaceInspectTargetsResult["normalizedTargets"][number];
@@ -265,32 +263,6 @@ export function convergeExpandAggregate(
   return out;
 }
 
-/** Returns active cross-volume details only in isolated-copy mode with selected targets (0ms mode mask). */
-export function resolveActiveCrossVolume(
-  inspection: WorkspaceInspectTargetsResult | null,
-  targetMode: WorkspaceTargetMode,
-  targetsCount: number,
-): WorkspaceCrossVolumeInfo | null {
-  if (targetMode !== "isolated-copy" || targetsCount === 0) return null;
-  const info = inspection?.crossVolume;
-  if (!info || info.crossVolumeSourcePaths.length === 0) return null;
-  return info;
-}
-
-/** Normalizes a selected storage parent dir against the active default so switching back to default resets cleanly to "". */
-export function normalizeStorageSwitchTarget(
-  targetDir: string,
-  effectiveDefaultDir: string,
-  platform?: string,
-): string {
-  const clean = targetDir.trim();
-  if (!clean) return "";
-  if (effectiveDefaultDir && targetMatchKey(clean, platform) === targetMatchKey(effectiveDefaultDir, platform)) {
-    return "";
-  }
-  return clean;
-}
-
 /** Converts selected paths into structured `WorkspaceCreateTargetInput[]` for `workspaces.create` / `workspaces.quickCreate`. */
 export function buildWorkspaceCreateTargetsPayload(paths: readonly string[]): WorkspaceCreateTargetInput[] {
   return paths
@@ -384,7 +356,6 @@ export function WorkspaceTargetsEditor({
 
   const reqSeqRef = useRef(0);
   const lastResultRef = useRef<WorkspaceInspectTargetsResult | null>(null);
-  const lastCrossVolumeRef = useRef<WorkspaceCrossVolumeInfo | null>(null);
   const onInspectionChangeRef = useRef(onInspectionChange);
   onInspectionChangeRef.current = onInspectionChange;
   const onSuggestedNameRef = useRef(onSuggestedName);
@@ -404,19 +375,14 @@ export function WorkspaceTargetsEditor({
 
   useEffect(() => {
     const seq = ++reqSeqRef.current;
-    if (paths.length === 0) {
+    if (paths.length === 0 || !hasInspectBackend) {
       lastResultRef.current = null;
       const idle: WorkspaceTargetsInspectionState = { loading: false, result: null, error: null };
       setInspectState(idle);
       onInspectionChangeRef.current?.(idle);
-      return;
-    }
-    if (!hasInspectBackend) {
-      lastResultRef.current = null;
-      const idle: WorkspaceTargetsInspectionState = { loading: false, result: null, error: null };
-      setInspectState(idle);
-      onInspectionChangeRef.current?.(idle);
-      return;
+      return () => {
+        reqSeqRef.current += 1;
+      };
     }
 
     const loadingState: WorkspaceTargetsInspectionState = {
@@ -469,8 +435,11 @@ export function WorkspaceTargetsEditor({
     };
 
     void runInspect();
+    return () => {
+      reqSeqRef.current += 1;
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [pathsKey, targetMode, customStorage, effectiveDefaultDir, hasInspectBackend, bridge, platform]);
+  }, [pathsKey, targetMode, effectiveParentDir, hasInspectBackend, bridge, platform]);
 
   // Seed aggregate child repo selections when aggregate rows appear
   useEffect(() => {
@@ -505,13 +474,14 @@ export function WorkspaceTargetsEditor({
     [paths, inspectState.result, targetMode],
   );
   const { isDirectSingleInPlace, directInPlacePath, effectiveCount, mergedAliasesToSingle } = effectivePreview;
-  const activeCrossVolume = isDirectSingleInPlace
-    ? null
-    : resolveActiveCrossVolume(inspectState.result, targetMode, paths.length);
-  if (activeCrossVolume) {
-    lastCrossVolumeRef.current = activeCrossVolume;
-  }
-  const renderedCrossVolume = activeCrossVolume ?? lastCrossVolumeRef.current;
+  const activeCrossVolume =
+    targetMode === "isolated-copy" &&
+    paths.length > 0 &&
+    inspectState.result?.crossVolume &&
+    inspectState.result.crossVolume.crossVolumeSourcePaths.length > 0
+      ? inspectState.result.crossVolume
+      : null;
+  const actionsStale = disabled || inspectState.loading;
 
   const previewStoragePath = useMemo(() => {
     if (isDynamicAuto) {
@@ -609,6 +579,17 @@ export function WorkspaceTargetsEditor({
     }
   };
 
+  const applyStorageParentDir = (rawDir: string) => {
+    const clean = rawDir.trim();
+    const sameAsDefault =
+      Boolean(clean) &&
+      Boolean(effectiveDefaultDir) &&
+      targetMatchKey(clean, platform) === targetMatchKey(effectiveDefaultDir, platform);
+    onStorageParentDirChange(sameAsDefault ? "" : clean);
+    setEditingStorage(false);
+    setStorageDraftError(null);
+  };
+
   const handleChooseStorageParent = async () => {
     if (disabled) return;
     if (canPickDir && bridge?.chooseDirectory) {
@@ -619,11 +600,7 @@ export function WorkspaceTargetsEditor({
           createDirectory: true,
         })
         .catch(() => null);
-      if (chosen) {
-        onStorageParentDirChange(normalizeStorageSwitchTarget(chosen, effectiveDefaultDir, platform));
-        setEditingStorage(false);
-        setStorageDraftError(null);
-      }
+      if (chosen) applyStorageParentDir(chosen);
       return;
     }
     setStorageDraft(customStorage);
@@ -634,9 +611,7 @@ export function WorkspaceTargetsEditor({
   const handleApplyStorageDraft = () => {
     const trimmed = expandDirectoryTilde(normalizePastedDirectoryPath(storageDraft), homeDir, true, platform).trim();
     if (!trimmed) {
-      onStorageParentDirChange("");
-      setEditingStorage(false);
-      setStorageDraftError(null);
+      applyStorageParentDir("");
       return;
     }
     const formatErr = validateDirectoryPathFormat(trimmed, homeDir, platform);
@@ -646,17 +621,12 @@ export function WorkspaceTargetsEditor({
       focusFormField(`${fieldId}-storage`);
       return;
     }
-    onStorageParentDirChange(normalizeStorageSwitchTarget(trimmed, effectiveDefaultDir, platform));
-    setEditingStorage(false);
-    setStorageDraftError(null);
+    applyStorageParentDir(trimmed);
   };
 
   const handleQuickSwitchStorage = (targetDir: string) => {
-    if (disabled) return;
-    const nextDir = normalizeStorageSwitchTarget(targetDir, effectiveDefaultDir, platform);
-    onStorageParentDirChange(nextDir);
-    setEditingStorage(false);
-    setStorageDraftError(null);
+    if (actionsStale) return;
+    applyStorageParentDir(targetDir);
   };
 
   const rootModeAttr = isDirectSingleInPlace
@@ -872,24 +842,26 @@ export function WorkspaceTargetsEditor({
                           <Button
                             size="small"
                             variant="primary"
-                            disabled={disabled}
+                            disabled={actionsStale}
                             data-action="converge-keep-parent"
-                            onClick={() =>
+                            onClick={() => {
+                              if (actionsStale) return;
                               onPathsChange(
                                 convergeKeepParentOnly(paths, inspectState.result!, row.parentSourcePath!, platform),
-                              )
-                            }
+                              );
+                            }}
                           >
                             {wct("targets.action.keepParentRecommended")}
                           </Button>
                           <Button
                             size="small"
                             variant="quiet"
-                            disabled={disabled}
+                            disabled={actionsStale}
                             data-action="converge-keep-child"
-                            onClick={() =>
-                              onPathsChange(convergeKeepChildrenOnly(paths, row.parentSourcePath!, undefined, platform))
-                            }
+                            onClick={() => {
+                              if (actionsStale) return;
+                              onPathsChange(convergeKeepChildrenOnly(paths, row.parentSourcePath!, undefined, platform));
+                            }}
                           >
                             {wct("targets.action.keepChildOnly")}
                           </Button>
@@ -910,22 +882,24 @@ export function WorkspaceTargetsEditor({
                             <Button
                               size="small"
                               variant="primary"
-                              disabled={disabled}
+                              disabled={actionsStale}
                               data-action="converge-keep-selected-children"
-                              onClick={() =>
+                              onClick={() => {
+                                if (actionsStale) return;
                                 onPathsChange(
                                   convergeKeepChildrenOnly(paths, row.parentSourcePath!, undefined, platform),
-                                )
-                              }
+                                );
+                              }}
                             >
                               {wct("targets.action.keepSelectedChildrenRecommended")}
                             </Button>
                             <Button
                               size="small"
                               variant="quiet"
-                              disabled={disabled}
+                              disabled={actionsStale}
                               data-action="converge-keep-aggregate"
-                              onClick={() =>
+                              onClick={() => {
+                                if (actionsStale) return;
                                 onPathsChange(
                                   convergeKeepParentOnly(
                                     paths,
@@ -933,8 +907,8 @@ export function WorkspaceTargetsEditor({
                                     parentRow?.sourcePath ?? row.parentSourcePath!,
                                     platform,
                                   ),
-                                )
-                              }
+                                );
+                              }}
                             >
                               {wct("targets.action.keepAggregateOnly")}
                             </Button>
@@ -991,13 +965,14 @@ export function WorkspaceTargetsEditor({
                               <Button
                                 size="small"
                                 variant="primary"
-                                disabled={disabled || checkedChildPaths.length === 0}
+                                disabled={actionsStale || checkedChildPaths.length === 0}
                                 data-action="expand-aggregate-children"
-                                onClick={() =>
+                                onClick={() => {
+                                  if (actionsStale) return;
                                   onPathsChange(
                                     convergeExpandAggregate(paths, row.sourcePath, checkedChildPaths, platform),
-                                  )
-                                }
+                                  );
+                                }}
                               >
                                 {wct("targets.aggregate.apply", { count: checkedChildPaths.length })}
                               </Button>
@@ -1005,12 +980,13 @@ export function WorkspaceTargetsEditor({
                                 <Button
                                   size="small"
                                   variant="quiet"
-                                  disabled={disabled}
-                                  onClick={() =>
+                                  disabled={actionsStale}
+                                  onClick={() => {
+                                    if (actionsStale) return;
                                     onPathsChange(
                                       convergeKeepParentOnly(paths, inspectState.result!, row.sourcePath, platform),
-                                    )
-                                  }
+                                    );
+                                  }}
                                 >
                                   {wct("targets.action.keepAggregateOnly")}
                                 </Button>
@@ -1100,11 +1076,7 @@ export function WorkspaceTargetsEditor({
       )}
 
       {/* 3. Demoted system storage location hint line */}
-      <div
-        className="sp-wstargets-storage"
-        data-root-mode={rootModeAttr}
-        data-cross-volume={activeCrossVolume ? "true" : undefined}
-      >
+      <div className="sp-wstargets-storage" data-root-mode={rootModeAttr}>
         {isDirectSingleInPlace ? (
           <>
             <div className="sp-wstargets-storage-line">
@@ -1144,32 +1116,13 @@ export function WorkspaceTargetsEditor({
                 >
                   {wct("targets.storage.changeBtn")}
                 </button>
-                {canPickDir && !editingStorage && (
-                  <button
-                    type="button"
-                    className="sp-wstargets-link-btn"
-                    disabled={disabled}
-                    data-action="edit-workspace-storage"
-                    onClick={() => {
-                      setStorageDraft(customStorage);
-                      setStorageDraftError(null);
-                      setEditingStorage(true);
-                    }}
-                  >
-                    {wct("targets.storage.enterPathBtn")}
-                  </button>
-                )}
                 {customStorage && (
                   <button
                     type="button"
                     className="sp-wstargets-link-btn"
                     disabled={disabled}
                     data-action="reset-workspace-storage"
-                    onClick={() => {
-                      onStorageParentDirChange("");
-                      setEditingStorage(false);
-                      setStorageDraftError(null);
-                    }}
+                    onClick={() => applyStorageParentDir("")}
                   >
                     {wct("targets.storage.resetBtn")}
                   </button>
@@ -1236,101 +1189,95 @@ export function WorkspaceTargetsEditor({
               </>
             )}
 
-            <AnimatedCollapse
-              open={Boolean(activeCrossVolume)}
-              unmountOnExit
-              className="sp-wstargets-xvol-collapse"
-            >
-              {renderedCrossVolume && (
-                <div
-                  className="sp-wstargets-xvol"
-                  role="status"
-                  data-ws-cross-volume=""
-                  data-multi-volume={renderedCrossVolume.multipleSourceVolumes ? "true" : "false"}
-                >
-                  <div className="sp-wstargets-xvol-head">
-                    {ALERT_ICON}
-                    <span className="sp-wstargets-xvol-title">{wct("targets.crossVolume.title")}</span>
-                  </div>
-                  <p className="sp-wstargets-xvol-desc">
-                    {renderedCrossVolume.multipleSourceVolumes
-                      ? wct("targets.crossVolume.multiDesc")
-                      : wct("targets.crossVolume.singleDesc")}
-                  </p>
-
-                  {renderedCrossVolume.multipleSourceVolumes && renderedCrossVolume.volumes.length > 0 ? (
-                    <ul className="sp-wstargets-xvol-volumes">
-                      {renderedCrossVolume.volumes.map((vol) => {
-                        const count = vol.sourcePaths.length;
-                        const countLabel =
-                          count === 1
-                            ? wct("targets.crossVolume.volumeCountOne")
-                            : wct("targets.crossVolume.volumeCountMany", { count });
-                        const isRecommended =
-                          !vol.matchesStorage &&
-                          Boolean(vol.suggestedStorageParentDir) &&
-                          vol.suggestedStorageParentDir === renderedCrossVolume.suggestedStorageParentDir;
-                        return (
-                          <li key={vol.volumeRoot} className="sp-wstargets-xvol-volume" data-ws-cross-volume-row="">
-                            <div className="sp-wstargets-xvol-volume-meta">
-                              <code className="sp-wstargets-xvol-root sp-mono" title={vol.volumeRoot}>
-                                {vol.volumeRoot}
-                              </code>
-                              <span className="sp-wstargets-xvol-count">{countLabel}</span>
-                              {vol.matchesStorage && (
-                                <span className="sp-wstargets-badge sp-wstargets-badge--neutral">
-                                  {wct("targets.crossVolume.volumeCurrent")}
-                                </span>
-                              )}
-                              {!vol.matchesStorage && !vol.suggestedStorageParentDir && (
-                                <span className="sp-wstargets-xvol-readonly">
-                                  {wct("targets.crossVolume.volumeReadonly")}
-                                </span>
-                              )}
-                            </div>
-                            {!vol.matchesStorage && vol.suggestedStorageParentDir && (
-                              <Button
-                                size="small"
-                                variant={isRecommended ? "primary" : "quiet"}
-                                disabled={disabled}
-                                className="sp-wstargets-xvol-btn"
-                                data-action="switch-same-volume-storage"
-                                data-target-storage={vol.suggestedStorageParentDir}
-                                onClick={() => handleQuickSwitchStorage(vol.suggestedStorageParentDir!)}
-                              >
-                                {isRecommended
-                                  ? wct("targets.crossVolume.switchToRecommended", {
-                                      dir: vol.suggestedStorageParentDir,
-                                    })
-                                  : wct("targets.crossVolume.switchTo", { dir: vol.suggestedStorageParentDir })}
-                              </Button>
-                            )}
-                          </li>
-                        );
-                      })}
-                    </ul>
-                  ) : renderedCrossVolume.suggestedStorageParentDir ? (
-                    <div className="sp-wstargets-xvol-actions">
-                      <Button
-                        size="small"
-                        variant="primary"
-                        disabled={disabled}
-                        className="sp-wstargets-xvol-btn"
-                        data-action="switch-same-volume-storage"
-                        data-target-storage={renderedCrossVolume.suggestedStorageParentDir}
-                        onClick={() => handleQuickSwitchStorage(renderedCrossVolume.suggestedStorageParentDir!)}
-                      >
-                        {wct("targets.crossVolume.switchTo", {
-                          dir: renderedCrossVolume.suggestedStorageParentDir,
-                        })}
-                      </Button>
-                    </div>
-                  ) : (
-                    <p className="sp-wstargets-xvol-readonly-hint">{wct("targets.crossVolume.readonlyHint")}</p>
-                  )}
+            {activeCrossVolume && (
+              <div
+                className="sp-wstargets-callout sp-wstargets-callout--warn sp-wstargets-xvol"
+                role="status"
+                data-ws-cross-volume=""
+                data-multi-volume={activeCrossVolume.multipleSourceVolumes ? "true" : "false"}
+              >
+                <div className="sp-wstargets-xvol-head">
+                  {ALERT_ICON}
+                  <span className="sp-wstargets-xvol-title">{wct("targets.crossVolume.title")}</span>
                 </div>
-              )}
-            </AnimatedCollapse>
+                <p className="sp-wstargets-callout-text">
+                  {activeCrossVolume.multipleSourceVolumes
+                    ? wct("targets.crossVolume.multiDesc")
+                    : wct("targets.crossVolume.singleDesc")}
+                </p>
+
+                {activeCrossVolume.multipleSourceVolumes ? (
+                  <ul className="sp-wstargets-xvol-volumes">
+                    {activeCrossVolume.volumes.map((vol) => {
+                      const count = vol.sourcePaths.length;
+                      const countLabel =
+                        count === 1
+                          ? wct("targets.crossVolume.volumeCountOne")
+                          : wct("targets.crossVolume.volumeCountMany", { count });
+                      const isRecommended =
+                        !vol.matchesStorage &&
+                        Boolean(vol.suggestedStorageParentDir) &&
+                        vol.suggestedStorageParentDir === activeCrossVolume.suggestedStorageParentDir;
+                      return (
+                        <li key={vol.volumeRoot} className="sp-wstargets-xvol-volume" data-ws-cross-volume-row="">
+                          <div className="sp-wstargets-xvol-volume-meta">
+                            <code className="sp-wstargets-xvol-root sp-mono" title={vol.volumeRoot}>
+                              {vol.volumeRoot}
+                            </code>
+                            <span className="sp-wstargets-xvol-count">{countLabel}</span>
+                            {vol.matchesStorage && (
+                              <span className="sp-wstargets-badge sp-wstargets-badge--neutral">
+                                {wct("targets.crossVolume.volumeCurrent")}
+                              </span>
+                            )}
+                            {!vol.matchesStorage && !vol.suggestedStorageParentDir && (
+                              <span className="sp-wstargets-xvol-readonly">
+                                {wct("targets.crossVolume.volumeReadonly")}
+                              </span>
+                            )}
+                          </div>
+                          {!vol.matchesStorage && vol.suggestedStorageParentDir && (
+                            <Button
+                              size="small"
+                              variant={isRecommended ? "primary" : "quiet"}
+                              disabled={actionsStale}
+                              className="sp-wstargets-xvol-btn"
+                              data-action="switch-same-volume-storage"
+                              data-target-storage={vol.suggestedStorageParentDir}
+                              onClick={() => handleQuickSwitchStorage(vol.suggestedStorageParentDir!)}
+                            >
+                              {isRecommended
+                                ? wct("targets.crossVolume.switchToRecommended", {
+                                    dir: vol.suggestedStorageParentDir,
+                                  })
+                                : wct("targets.crossVolume.switchTo", { dir: vol.suggestedStorageParentDir })}
+                            </Button>
+                          )}
+                        </li>
+                      );
+                    })}
+                  </ul>
+                ) : activeCrossVolume.suggestedStorageParentDir ? (
+                  <div className="sp-wstargets-callout-actions">
+                    <Button
+                      size="small"
+                      variant="primary"
+                      disabled={actionsStale}
+                      className="sp-wstargets-xvol-btn"
+                      data-action="switch-same-volume-storage"
+                      data-target-storage={activeCrossVolume.suggestedStorageParentDir}
+                      onClick={() => handleQuickSwitchStorage(activeCrossVolume.suggestedStorageParentDir!)}
+                    >
+                      {wct("targets.crossVolume.switchTo", {
+                        dir: activeCrossVolume.suggestedStorageParentDir,
+                      })}
+                    </Button>
+                  </div>
+                ) : (
+                  <p className="sp-wstargets-callout-text">{wct("targets.crossVolume.readonlyHint")}</p>
+                )}
+              </div>
+            )}
 
             {!compact && !customStorage && (
               <p className="sp-wstargets-storage-note">{wct("targets.storage.defaultHint")}</p>

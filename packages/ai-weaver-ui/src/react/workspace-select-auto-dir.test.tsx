@@ -7,6 +7,7 @@ import {
   type DirectoryDialogOptions,
   type UiBridge,
   type UiPreferences,
+  type WorkspaceInspectTargetsResult,
 } from "@hikoo-core/ai-law-contracts";
 import { i18n } from "../i18n.js";
 import { UiBridgeProvider } from "./bridge.js";
@@ -863,7 +864,7 @@ describe("WorkspaceSelect auto-prefill quick-create flow", () => {
           const submitBtn = container.findAll((el) => el.tagName === "BUTTON" && el.textContent.includes("创建并选中"))[0]!;
           assert.equal(submitBtn.disabled, false);
 
-          // 1-click switch to suggested external storage dir triggers re-inspect and smoothly collapses alert
+          // 1-click switch to suggested external storage dir triggers re-inspect and clears alert immediately
           const switchBtn = container.findAll((el) => el.getAttribute("data-action") === "switch-same-volume-storage")[0]!;
           assert.equal(switchBtn.getAttribute("data-target-storage"), "/Volumes/LocalDisk/hikoo-workspaces");
           await act(async () => {
@@ -871,17 +872,9 @@ describe("WorkspaceSelect auto-prefill quick-create flow", () => {
             await flushMicrotasks();
           });
           assert.equal(inspectCalls.at(-1)?.storageParentDir, "/Volumes/LocalDisk/hikoo-workspaces");
-          const collapseAfterSwitch = container.findAll((el) => el.className.includes("sp-wstargets-xvol-collapse"))[0];
-          assert.equal(collapseAfterSwitch?.getAttribute("data-open"), "false");
-          assert.equal(collapseAfterSwitch?.getAttribute("aria-hidden"), "true");
-          assert.equal(container.findAll((el) => el.getAttribute("data-cross-volume") === "true").length, 0);
+          assert.equal(container.findAll((el) => el.hasAttribute("data-ws-cross-volume")).length, 0);
           assert.equal(container.findAll((el) => el.hasAttribute("data-ws-target-cross-volume")).length, 0);
           assert.equal(container.findAll((el) => el.getAttribute("data-root-mode") === "custom").length, 1);
-          // After exit collapse finishes (150ms), the alert unmounts cleanly
-          await act(async () => {
-            await new Promise((r) => setTimeout(r, 180));
-          });
-          assert.equal(container.findAll((el) => el.hasAttribute("data-ws-cross-volume")).length, 0);
 
           // Add a system-volume source too -> multi-volume breakdown with 1-click reset back to default dir
           await act(async () => { setReactInputValue(targetInput, "/var/folders/demo/sys-gamma"); });
@@ -904,17 +897,40 @@ describe("WorkspaceSelect auto-prefill quick-create flow", () => {
           });
           assert.equal(inspectCalls.at(-1)?.storageParentDir, undefined);
           assert.equal(container.findAll((el) => el.getAttribute("data-root-mode") === "auto").length, 1);
-          assert.equal(container.findAll((el) => el.getAttribute("data-cross-volume") === "true").length, 1);
+          assert.equal(container.findAll((el) => el.hasAttribute("data-ws-cross-volume")).length, 1);
 
-          // Switching to in-place hides cross-volume banner at 0ms even while inspect is still in-flight
+          // 006-B01: During in-flight re-inspect after removing external target, stale switch button is disabled
+          holdNextInspect = () => {};
+          const removeExtBtn = container.findAll((el) => el.className.includes("sp-wstargets-remove"))[0]!;
+          await act(async () => {
+            clickElement(removeExtBtn);
+          });
+          const staleSwitchBtn = container.findAll(
+            (el) => el.getAttribute("data-action") === "switch-same-volume-storage",
+          )[0];
+          assert.equal(staleSwitchBtn?.disabled, true);
+          const releaseRemove = holdNextInspect as (() => void) | null;
+          holdNextInspect = null;
+          await act(async () => {
+            releaseRemove?.();
+            await flushMicrotasks();
+          });
+          assert.equal(container.findAll((el) => el.hasAttribute("data-ws-cross-volume")).length, 0);
+
+          // Re-add external source, then verify 0ms immediate unmount when switching to in-place (006-B12)
+          await act(async () => { setReactInputValue(targetInput, "/Volumes/LocalDisk/ext-alpha"); });
+          await act(async () => {
+            clickElement(addBtn);
+            await flushMicrotasks();
+          });
+          assert.equal(container.findAll((el) => el.hasAttribute("data-ws-cross-volume")).length, 1);
+
           holdNextInspect = () => {};
           const inPlaceBtn = container.findAll((el) => el.getAttribute("data-ws-target-mode") === "in-place")[0]!;
           await act(async () => {
             clickElement(inPlaceBtn);
           });
-          const collapseOnInPlace = container.findAll((el) => el.className.includes("sp-wstargets-xvol-collapse"))[0];
-          assert.equal(collapseOnInPlace?.getAttribute("data-open"), "false");
-          assert.equal(container.findAll((el) => el.getAttribute("data-cross-volume") === "true").length, 0);
+          assert.equal(container.findAll((el) => el.hasAttribute("data-ws-cross-volume")).length, 0);
           assert.equal(container.findAll((el) => el.hasAttribute("data-ws-target-cross-volume")).length, 0);
           // Stale-while-revalidate keeps existing row badges rendered without showing "正在检查…" flash
           assert.equal(container.findAll((el) => el.className.includes("sp-wstargets-status")).length, 0);
@@ -924,9 +940,104 @@ describe("WorkspaceSelect auto-prefill quick-create flow", () => {
           await act(async () => {
             release?.();
             await flushMicrotasks();
-            await new Promise((r) => setTimeout(r, 180));
           });
           assert.equal(container.findAll((el) => el.hasAttribute("data-ws-cross-volume")).length, 0);
+        } finally {
+          await act(async () => { root.unmount(); });
+        }
+      });
+
+      // 006-B02: Closing quick-create cancels in-flight inspection so stale responses cannot overwrite the next card
+      await withFakeDom(async ({ container }) => {
+        const created: WorkspaceQuickCreateInput[] = [];
+        let resolveCardA: ((res: WorkspaceInspectTargetsResult) => void) | null = null;
+        const { bridge } = makeBridge({ homeDir: "/var/folders/demo", platform: "darwin" });
+        const root = createRoot(container as unknown as Element);
+        try {
+          await act(async () => {
+            root.render(
+              <UiBridgeProvider bridge={bridge} scrollbars="native">
+                <WorkspaceSelect
+                  options={EXISTING}
+                  allWorkspaces={EXISTING}
+                  value=""
+                  onChange={() => {}}
+                  onInspectTargets={async ({ paths }) => {
+                    if (paths.includes("/Volumes/LocalDisk/card-a-stale")) {
+                      return await new Promise<WorkspaceInspectTargetsResult>((resolve) => {
+                        resolveCardA = resolve;
+                      });
+                    }
+                    return {
+                      normalizedTargets: paths.map((p) => ({
+                        sourcePath: p,
+                        suggestedName: "card-b-fresh",
+                        isGitRepo: true,
+                        relation: "standalone" as const,
+                      })),
+                      warnings: [],
+                      errors: [],
+                    };
+                  }}
+                  onCreateWorkspace={async (input) => {
+                    created.push(input);
+                    return { id: input.id ?? "ws-b", name: input.name };
+                  }}
+                />
+              </UiBridgeProvider>,
+            );
+            await flushMicrotasks();
+          });
+
+          // Card A: add target (inspect stays in-flight), then cancel card A
+          const quickBtn = container.findAll((el) => el.className.includes("sp-wsselect-quick-btn"))[0]!;
+          await act(async () => { clickElement(quickBtn); });
+          const inputA = container.findAll((el) => el.id.endsWith("-create-targets"))[0]!;
+          const addA = container.findAll((el) => el.getAttribute("data-action") === "add-workspace-target")[0]!;
+          await act(async () => { setReactInputValue(inputA, "/Volumes/LocalDisk/card-a-stale"); });
+          await act(async () => { clickElement(addA); });
+          assert.ok(resolveCardA);
+          const cancelA = container.findAll((el) => el.tagName === "BUTTON" && el.textContent.trim() === "取消")[0]!;
+          await act(async () => { clickElement(cancelA); });
+
+          // Card B: reopen, add fresh target, let B finish, then resolve stale card A promise
+          await act(async () => { clickElement(quickBtn); });
+          const inputB = container.findAll((el) => el.id.endsWith("-create-targets"))[0]!;
+          const addB = container.findAll((el) => el.getAttribute("data-action") === "add-workspace-target")[0]!;
+          await act(async () => { setReactInputValue(inputB, "/var/folders/demo/card-b-fresh"); });
+          await act(async () => {
+            clickElement(addB);
+            await flushMicrotasks();
+          });
+          const nameB = container.findAll((el) => el.id.endsWith("-create-name"))[0]!;
+          await act(async () => { setReactInputValue(nameB, "Fresh Card B"); });
+
+          // Now settle stale card A response -> must NOT touch card B's name/ID/inspection or submit payload
+          const settleA = resolveCardA as ((res: WorkspaceInspectTargetsResult) => void) | null;
+          await act(async () => {
+            settleA?.({
+              normalizedTargets: [
+                {
+                  sourcePath: "/Volumes/LocalDisk/card-a-stale",
+                  suggestedName: "card-a-stale",
+                  isGitRepo: true,
+                  relation: "standalone",
+                },
+              ],
+              warnings: [],
+              errors: [],
+            });
+            await flushMicrotasks();
+          });
+          assert.equal(nameB.value, "Fresh Card B");
+          const submitB = container.findAll((el) => el.tagName === "BUTTON" && el.textContent.includes("创建并选中"))[0]!;
+          await act(async () => {
+            clickElement(submitB);
+            await flushMicrotasks();
+          });
+          assert.equal(created.length, 1);
+          assert.equal(created[0]?.name, "Fresh Card B");
+          assert.deepEqual(created[0]?.targets, [{ sourcePath: "/var/folders/demo/card-b-fresh" }]);
         } finally {
           await act(async () => { root.unmount(); });
         }

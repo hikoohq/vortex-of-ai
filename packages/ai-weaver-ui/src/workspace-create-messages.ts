@@ -171,10 +171,6 @@ const WORKSPACE_CREATE_MESSAGES: Record<string, MsgEntry> = {
     "zh-CN": "单独切换位置…",
     en: "Change location…",
   },
-  "targets.storage.enterPathBtn": {
-    "zh-CN": "输入路径",
-    en: "Enter path",
-  },
   "targets.storage.chooseTitle": {
     "zh-CN": "选择本次工作区存放父目录",
     en: "Choose parent folder for this workspace",

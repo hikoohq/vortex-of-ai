@@ -213,14 +213,18 @@ export async function createWorkspaceInDefaultDir(hikooHome: string,
       const prepared = await options.prepare?.(rootPath);
       return { ...await createWorkspace(hikooHome, { ownership: "managed", ...input, ...prepared, id, rootPath }, options.afterRegister), rootPath };
     } catch (error) {
-      if (options.prepare) {
-        const current = await lstat(rootPath).catch(() => undefined);
-        if (current?.dev === claimed.dev && current.ino === claimed.ino && await realpath(rootPath) === rootPath &&
-            !(await registeredPaths(hikooHome)).some(path => overlaps(path, rootPath))) {
-          await rm(rootPath, { recursive: true });
+      try {
+        if (options.prepare) {
+          const current = await lstat(rootPath);
+          if (current.dev === claimed.dev && current.ino === claimed.ino && await realpath(rootPath) === rootPath &&
+              !(await registeredPaths(hikooHome)).some(path => overlaps(path, rootPath))) {
+            await rm(rootPath, { recursive: true });
+          }
+        } else {
+          await releaseUnregisteredWorkspaceRoot(hikooHome, rootPath);
         }
-      } else {
-        await releaseUnregisteredWorkspaceRoot(hikooHome, rootPath);
+      } catch {
+        // Preserve the preparation or registration error if rollback fails.
       }
       throw error;
     }
