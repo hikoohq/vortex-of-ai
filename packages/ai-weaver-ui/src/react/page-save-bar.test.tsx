@@ -12,6 +12,7 @@ import { dialogStack } from "./dialog-stack.js";
 import { UserTagEditor } from "./dual-tag-fields.js";
 import { getKeepViewAliveSnapshot } from "./keep-alive.js";
 import {
+  computeToastSaveBarOffset,
   deepEqualSlice,
   PageSaveBar,
   reconcilePageDraftCommit,
@@ -21,6 +22,7 @@ import {
   usePageDraftState,
   type PageDraftState,
 } from "./page-save-bar.js";
+import { PaperCard } from "./paper-card.js";
 import { SurfaceScopeProvider } from "./surface-scope.js";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -804,6 +806,76 @@ describe("usePageDraftState & PageSaveBar React behavior", () => {
 });
 
 describe("PageSaveBar static CSS craft gates", () => {
+  it("computes desktop toast upward avoidance offset above visible bottom PageSaveBar without affecting hidden tabs or mobile", () => {
+    const mkBar = (
+      rect: { top: number; bottom: number; left: number; right: number; width: number; height: number },
+      opts: { hidden?: boolean; disconnected?: boolean } = {},
+    ) => ({
+      isConnected: !opts.disconnected,
+      closest: (selector: string) => (opts.hidden && selector.includes("hidden") ? ({} as Element) : null),
+      getBoundingClientRect: () => rect,
+    });
+
+    // Empty / no save bar -> 0
+    assert.equal(computeToastSaveBarOffset([], 800, 1280), 0);
+
+    // Visible 2-line save bar above 40px status bar: top=684..bottom=760 -> topFromBottom=116, +12 gap = 128, -52 base = 76
+    const dirtyBar = mkBar({ top: 684, bottom: 760, left: 320, right: 1260, width: 940, height: 76 });
+    assert.equal(computeToastSaveBarOffset([dirtyBar], 800, 1280), 76);
+
+    // Hidden keep-mounted tab save bar must NOT shift toasts
+    const hiddenBar = mkBar({ top: 684, bottom: 760, left: 320, right: 1260, width: 940, height: 76 }, { hidden: true });
+    assert.equal(computeToastSaveBarOffset([hiddenBar], 800, 1280), 0);
+
+    // Mobile <= 640px renders toasts at top -> 0 offset
+    assert.equal(computeToastSaveBarOffset([dirtyBar], 800, 390), 0);
+
+    // Bar sitting only in top half of viewport is ignored
+    const topBar = mkBar({ top: 120, bottom: 180, left: 320, right: 1260, width: 940, height: 60 });
+    assert.equal(computeToastSaveBarOffset([topBar], 800, 1280), 0);
+
+    // Picks tallest visible overlapping save bar and clamps to <= 35% of viewport height
+    const cleanBar = mkBar({ top: 704, bottom: 760, left: 320, right: 1260, width: 940, height: 56 });
+    assert.equal(computeToastSaveBarOffset([cleanBar, dirtyBar], 800, 1280), 76);
+  });
+
+  it("renders PaperCard badgeTooltip inside a portal-capable PaperTooltip anchor above card hit overlay", async () => {
+    await withFakeDom(async ({ container }) => {
+      const root = createRoot(container as unknown as Element);
+      try {
+        await act(async () => {
+          root.render(
+            <PaperCard
+              title="novel-lore-bible"
+              status={{ tone: "ok", label: "就绪" }}
+              badge={
+                <>
+                  <span className="paper-card-badge-icon" aria-hidden="true" />
+                  <span className="paper-card-badge-text">Antigravity</span>
+                </>
+              }
+              badgeTooltip="来自 Antigravity (Desktop) · 软链，跟随原目录实时同步"
+              onOpen={() => {}}
+            />,
+          );
+        });
+        const tipAnchors = container.findAll((el) =>
+          (el.getAttribute("class") ?? "").includes("paper-card-badge-tip"),
+        );
+        assert.equal(tipAnchors.length, 1);
+        const badges = container.findAll((el) =>
+          (el.getAttribute("class") ?? "").includes("paper-card-badge "),
+        );
+        assert.equal(badges.length, 1);
+        assert.equal(badges[0].getAttribute("title"), "");
+      } finally {
+        await act(async () => {
+          root.unmount();
+        });
+      }
+    });
+  });
+
   it("enforces 0 hardcoded hex colors, 0 transition:all, sticky positioning, and dual reduced-motion guards", async () => {
     const css = await readFile(join(pkgRoot, "styles", "config-card.css"), "utf8");
     const hexMatches = css.match(/#[0-9a-fA-F]{3,8}\b/g) ?? [];
@@ -815,5 +887,60 @@ describe("PageSaveBar static CSS craft gates", () => {
     assert.equal(/\.sp-page-save-bar\s*\{[^}]*position:\s*fixed/i.test(css), false, "PageSaveBar must never use position: fixed");
     assert.match(css, /@media\s*\(prefers-reduced-motion:\s*reduce\)[\s\S]*\.sp-page-save-bar/);
     assert.match(css, /:root\[data-sp-reduced-motion="true"\]\s*\.sp-page-save-bar/);
+
+    for (const file of ["identity-select.css", "paper-card.css", "workspace-select.css"]) {
+      const sheet = (await readFile(join(pkgRoot, "styles", file), "utf8")).replace(/\/\*[\s\S]*?\*\//g, "");
+      assert.deepEqual(sheet.match(/#[0-9a-fA-F]{3,8}\b/g) ?? [], [], `${file} must have 0 hardcoded hex colors`);
+      assert.equal(/transition\s*:\s*all\b/i.test(sheet), false, `${file} must not use transition: all`);
+    }
+
+    const paperCardCss = (await readFile(join(pkgRoot, "styles", "paper-card.css"), "utf8")).replace(
+      /\/\*[\s\S]*?\*\//g,
+      "",
+    );
+    assert.match(
+      paperCardCss,
+      /\.paper-card-head:has\(>\s*\.paper-card-status\)\s*>\s*\.paper-card-badge/,
+      "paper-card.css must use direct-child combinators so tooltip-wrapped badges are not double-capped",
+    );
+    assert.match(
+      paperCardCss,
+      /\.paper-card-badge-tip\s*>\s*\.paper-card-badge\s*\{[^}]*max-width:\s*100%/,
+      "tooltip-wrapped badge must fill its PaperTooltip anchor up to 100%",
+    );
+    const idSelectCss = (await readFile(join(pkgRoot, "styles", "identity-select.css"), "utf8")).replace(
+      /\/\*[\s\S]*?\*\//g,
+      "",
+    );
+    assert.match(
+      idSelectCss,
+      /\.paper-popover\.sp-idselect-popover\s*\{[^}]*overflow:\s*hidden;/,
+      "IdentitySelect popover must beat base .paper-popover specificity regardless of CSS import order",
+    );
+    const wsSelectCss = (await readFile(join(pkgRoot, "styles", "workspace-select.css"), "utf8")).replace(
+      /\/\*[\s\S]*?\*\//g,
+      "",
+    );
+    assert.match(
+      wsSelectCss,
+      /\.paper-popover\.sp-wsselect-popover\s*\{[^}]*overflow:\s*hidden;/,
+      "WorkspaceSelect popover must beat base .paper-popover specificity regardless of CSS import order",
+    );
+
+    const paperFilterCss = (await readFile(join(pkgRoot, "styles", "paper-filter.css"), "utf8")).replace(
+      /\/\*[\s\S]*?\*\//g,
+      "",
+    );
+    const scrollbarsCss = (await readFile(join(pkgRoot, "styles", "scrollbars.css"), "utf8")).replace(
+      /\/\*[\s\S]*?\*\//g,
+      "",
+    );
+    const popZ = Number(paperFilterCss.match(/\.paper-popover\s*\{[^}]*z-index:\s*(\d+)/)?.[1] ?? NaN);
+    const scrollZ = Number(scrollbarsCss.match(/\.sp-scrollbar\s*\{[^}]*z-index:\s*(\d+)/)?.[1] ?? NaN);
+    const tipZ = Number(paperFilterCss.match(/\.sp-tooltip\s*\{[^}]*z-index:\s*(\d+)/)?.[1] ?? NaN);
+    assert.ok(
+      Number.isFinite(popZ) && Number.isFinite(scrollZ) && Number.isFinite(tipZ) && tipZ > scrollZ && scrollZ > popZ,
+      `Expected tooltip z-index (${tipZ}) > overlay scrollbar (${scrollZ}) > popover (${popZ})`,
+    );
   });
 });

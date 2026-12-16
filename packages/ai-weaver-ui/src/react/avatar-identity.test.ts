@@ -1,5 +1,6 @@
 import * as assert from "node:assert/strict";
 import { describe, it } from "node:test";
+import { i18n } from "../i18n.js";
 import { avatarGlyph, stripHarnessDisplaySuffix } from "../avatar.js";
 import { resolveAvatarSrc } from "./avatar-badge.js";
 import { groupDiscoveredHarnesses, isVersionedHarnessPath } from "./harness-detail.js";
@@ -8,6 +9,7 @@ import {
   collectIdentityTags,
   filterIdentityOptions,
   formatIdentitySummary,
+  resolveIdentityQuotaTooltip,
   type IdentityOption,
 } from "./identity-select.js";
 
@@ -123,6 +125,27 @@ describe("IdentitySelect pure helpers", () => {
       ).length,
       1,
     );
+  });
+  it("resolves IdentitySelect quota tooltip labels with clear context in zh-CN and en", () => {
+    const prev = i18n.get();
+    try {
+      i18n.set("zh-CN");
+      assert.equal(resolveIdentityQuotaTooltip("ok", undefined), "额度正常");
+      assert.equal(resolveIdentityQuotaTooltip("ok", "88%"), "额度正常 · 剩余 88%");
+      assert.equal(resolveIdentityQuotaTooltip("ok", "额度正常 · 剩余 $12.50"), "额度正常 · 剩余 $12.50");
+      assert.equal(resolveIdentityQuotaTooltip("low", undefined), "额度偏低");
+      assert.equal(resolveIdentityQuotaTooltip("low", "余额偏低 31,721.55 credits"), "余额偏低 31,721.55 credits");
+      assert.equal(resolveIdentityQuotaTooltip("exhausted", undefined), "已耗尽");
+      assert.equal(resolveIdentityQuotaTooltip(undefined, undefined), "");
+
+      i18n.set("en");
+      assert.equal(resolveIdentityQuotaTooltip("ok", undefined), "Quota OK");
+      assert.equal(resolveIdentityQuotaTooltip("ok", "88%"), "Quota OK · 88% left");
+      assert.equal(resolveIdentityQuotaTooltip("low", undefined), "Low quota");
+      assert.equal(resolveIdentityQuotaTooltip("exhausted", undefined), "Exhausted");
+    } finally {
+      i18n.set(prev);
+    }
   });
 });
 

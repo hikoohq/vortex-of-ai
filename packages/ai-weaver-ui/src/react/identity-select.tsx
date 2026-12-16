@@ -3,7 +3,7 @@ import { tr } from "../i18n.js";
 import { AvatarBadge } from "./avatar-badge.js";
 import { useUiLocale } from "./bridge.js";
 import { moveDialogFocusFromAnchor } from "./dialog-stack.js";
-import { PopoverPortal, useAnchoredPopover } from "./popover.js";
+import { PaperTooltip, PopoverPortal, useAnchoredPopover } from "./popover.js";
 
 export interface IdentityOption {
   id: string;
@@ -171,6 +171,38 @@ const SEARCH_ICON = (
     <path d="m16 16 4.5 4.5" />
   </svg>
 );
+
+const QUOTA_LOW_ICON = (
+  <svg className="sp-idselect-quota-svg" viewBox="0 0 16 16" aria-hidden="true">
+    <path d="M8 2.4 13.7 12.6a.9.9 0 0 1-.8 1.3H3.1a.9.9 0 0 1-.8-1.3L8 2.4Z" />
+    <path d="M8 6.2v3.2" />
+    <circle cx="8" cy="11.5" r=".65" fill="currentColor" stroke="none" />
+  </svg>
+);
+
+const QUOTA_EXHAUSTED_ICON = (
+  <svg className="sp-idselect-quota-svg" viewBox="0 0 16 16" aria-hidden="true">
+    <circle cx="8" cy="8" r="5.5" />
+    <path d="M4.3 11.7 11.7 4.3" />
+  </svg>
+);
+
+export function resolveIdentityQuotaTooltip(
+  quotaState?: IdentityOption["quotaState"],
+  quotaText?: string,
+): string {
+  const trimmed = quotaText?.trim() ?? "";
+  if (!trimmed) {
+    if (quotaState === "ok") return tr("shared.quota.state.ok", "额度正常");
+    if (quotaState === "low") return tr("shared.quota.state.low", "额度偏低");
+    if (quotaState === "exhausted") return tr("shared.quota.state.exhausted", "已耗尽");
+    return "";
+  }
+  if (quotaState === "ok" && /^\d+(?:\.\d+)?%$/.test(trimmed)) {
+    return tr("shared.quota.state.okValue", "额度正常 · 剩余 {value}", { value: trimmed });
+  }
+  return trimmed;
+}
 
 const MAX_VISIBLE_PILLS = 4;
 
@@ -489,10 +521,15 @@ export function IdentitySelect({
                 const overflow = tagPills.length - shown.length;
                 const desc = entry.description?.trim() ?? "";
                 const showQuota = Boolean(entry.quotaState || entry.quotaText);
-                const fullTitle = [entry.name, summary || entry.id, desc, entry.quotaText]
+                const quotaTooltip = showQuota
+                  ? resolveIdentityQuotaTooltip(entry.quotaState, entry.quotaText)
+                  : "";
+                const fullTitle = [entry.name, summary || entry.id, desc, quotaTooltip]
                   .filter(Boolean)
                   .join(" · ");
-                const optionAriaLabel = [entry.name, summary || entry.id].filter(Boolean).join(" · ");
+                const optionAriaLabel = [entry.name, summary || entry.id, quotaTooltip]
+                  .filter(Boolean)
+                  .join(" · ");
 
                 return (
                   <div
@@ -524,10 +561,23 @@ export function IdentitySelect({
                           </span>
                         )}
                         {showQuota && (
-                          <span className={`sp-idselect-quota${entry.quotaState ? ` is-${entry.quotaState}` : ""}`}>
-                            <span className="sp-idselect-quota-dot" aria-hidden="true" />
-                            {entry.quotaText && <span>{entry.quotaText}</span>}
-                          </span>
+                          <PaperTooltip label={quotaTooltip} className="sp-idselect-quota-tip">
+                            <span
+                              className={`sp-idselect-quota${entry.quotaState ? ` is-${entry.quotaState}` : ""}`}
+                              role="img"
+                              aria-label={quotaTooltip}
+                              title=""
+                              data-quota-state={entry.quotaState ?? "unknown"}
+                            >
+                              {entry.quotaState === "low" ? (
+                                QUOTA_LOW_ICON
+                              ) : entry.quotaState === "exhausted" ? (
+                                QUOTA_EXHAUSTED_ICON
+                              ) : (
+                                <span className="sp-idselect-quota-dot" aria-hidden="true" />
+                              )}
+                            </span>
+                          </PaperTooltip>
                         )}
                       </div>
                       <div className="sp-idselect-option-meta">{summary || entry.id}</div>

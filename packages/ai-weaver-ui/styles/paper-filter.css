@@ -53,7 +53,7 @@
 
 .sp-tooltip {
   position: fixed;
-  z-index: 2200;
+  z-index: 2400;
   pointer-events: none;
   box-sizing: border-box;
   max-width: min(260px, calc(100vw - 16px));

@@ -480,7 +480,12 @@
   gap: var(--sp-space-2);
   width: min(360px, calc(100vw - 88px));
   max-width: calc(100vw - 88px);
+  transform: translate3d(0, calc(-1 * var(--sp-toast-bottom-offset, 0px)), 0);
   pointer-events: none;
+}
+
+.sp-toast-viewport[data-offset-animated="true"] {
+  transition: transform var(--sp-dur-panel) var(--sp-ease-out-fast);
 }
 
 .sp-toast {
@@ -632,7 +637,8 @@
   .sp-paper-segmented[data-ink-ready="true"] > .sp-paper-segmented-thumb,
   .sp-collapse,
   .sp-collapse[data-open="true"],
-  .sp-fold-chevron {
+  .sp-fold-chevron,
+  .sp-toast-viewport[data-offset-animated="true"] {
     transition: none !important;
   }
 }
@@ -666,6 +672,7 @@
 :root[data-sp-reduced-motion="true"] .sp-paper-segmented[data-ink-ready="true"] > .sp-paper-segmented-thumb,
 :root[data-sp-reduced-motion="true"] .sp-collapse,
 :root[data-sp-reduced-motion="true"] .sp-collapse[data-open="true"],
-:root[data-sp-reduced-motion="true"] .sp-fold-chevron {
+:root[data-sp-reduced-motion="true"] .sp-fold-chevron,
+:root[data-sp-reduced-motion="true"] .sp-toast-viewport[data-offset-animated="true"] {
   transition: none !important;
 }

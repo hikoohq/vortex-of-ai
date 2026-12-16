@@ -3,6 +3,7 @@ import {
   useCallback,
   useContext,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -12,6 +13,7 @@ import { tr } from "../i18n.js";
 import { sound, type StudySoundCue } from "../sound.js";
 import { motion } from "../theme.js";
 import { Button } from "./controls.js";
+import { computeToastSaveBarOffset, subscribePageSaveBarLayout } from "./page-save-bar.js";
 import { PopoverPortal } from "./popover.js";
 
 export type PaperToastTone = "info" | "ok" | "warn" | "error";
@@ -70,10 +72,72 @@ export function PaperToastViewport({
   onDismiss: (id: string) => void;
   onPauseChange?: (id: string, paused: boolean) => void;
 }) {
+  const viewportRef = useRef<HTMLDivElement | null>(null);
   const actedRef = useRef(new WeakSet<PaperToastItem>());
   const pauseReasonsRef = useRef(
     new Map<string, { hover: boolean; focus: boolean; paused: boolean }>(),
   );
+  const hasItems = items.length > 0;
+
+  useLayoutEffect(() => {
+    if (!hasItems || typeof document === "undefined" || typeof window === "undefined") return;
+    const viewportEl = viewportRef.current;
+    if (!viewportEl) return;
+
+    let ro: ResizeObserver | null = null;
+    let rafId = 0;
+
+    const measure = (): HTMLElement[] => {
+      const bars =
+        typeof document.querySelectorAll === "function"
+          ? Array.from(document.querySelectorAll<HTMLElement>(".sp-page-save-bar"))
+          : [];
+      const computedBottom =
+        typeof window.getComputedStyle === "function"
+          ? Number.parseFloat(window.getComputedStyle(viewportEl).bottom)
+          : Number.NaN;
+      const baseBottomPx = Number.isFinite(computedBottom) ? computedBottom : 52;
+      const offset = computeToastSaveBarOffset(bars, window.innerHeight, window.innerWidth, baseBottomPx);
+      viewportEl.style?.setProperty?.("--sp-toast-bottom-offset", `${offset}px`);
+      return bars;
+    };
+
+    const rebindObservers = () => {
+      ro?.disconnect();
+      const bars = measure();
+      if (typeof ResizeObserver !== "undefined" && bars.length > 0) {
+        ro = new ResizeObserver(() => {
+          measure();
+        });
+        for (const bar of bars) {
+          ro.observe(bar);
+        }
+      }
+    };
+
+    rebindObservers();
+    if (typeof window.requestAnimationFrame === "function") {
+      rafId = window.requestAnimationFrame(() => {
+        rafId = 0;
+        if (viewportRef.current === viewportEl && viewportEl.dataset) {
+          viewportEl.dataset.offsetAnimated = "true";
+        }
+      });
+    }
+    const unsubSaveBar = subscribePageSaveBarLayout(rebindObservers);
+    const onResize = () => {
+      measure();
+    };
+    window.addEventListener?.("resize", onResize);
+    return () => {
+      if (rafId && typeof window.cancelAnimationFrame === "function") {
+        window.cancelAnimationFrame(rafId);
+      }
+      ro?.disconnect();
+      unsubSaveBar();
+      window.removeEventListener?.("resize", onResize);
+    };
+  }, [hasItems]);
 
   useEffect(() => {
     const activeIds = new Set(items.map((item) => item.id));
@@ -103,6 +167,7 @@ export function PaperToastViewport({
   return (
     <PopoverPortal>
       <div
+        ref={viewportRef}
         className="sp-toast-viewport"
         role="region"
         aria-label={tr("shared.toast.region", "通知")}

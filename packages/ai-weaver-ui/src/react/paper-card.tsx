@@ -11,6 +11,7 @@ import {
 import { tr } from "../i18n.js";
 import { useUiLocale } from "./bridge.js";
 import type { StatusTone } from "./controls.js";
+import { PaperTooltip } from "./popover.js";
 import type { CardDensity } from "./workbench-model.js";
 
 export const CardDensityContext = createContext<CardDensity | undefined>(undefined);
@@ -26,8 +27,10 @@ export interface PaperCardProps {
   meta?: ReactNode;
   leading?: ReactNode;
   status?: { tone: StatusTone; label: string; icon?: "dot" | "check" };
-  /** Corner badge such as 默认 / 已安装. */
+  /** Corner badge such as 默认 / 已安装, or compact icon + short label. */
   badge?: ReactNode;
+  /** Optional portal-rendered PaperTooltip shown on hover/focus of `badge`. */
+  badgeTooltip?: string;
   /** Up to two lines of description, also visible in compact cards when requested. */
   summary?: ReactNode;
   showCompactSummary?: boolean;
@@ -67,6 +70,7 @@ export function PaperCard({
   leading,
   status,
   badge,
+  badgeTooltip,
   summary,
   showCompactSummary,
   composition,
@@ -160,15 +164,27 @@ export function PaperCard({
                 <span className="paper-card-status-label">{status.label}</span>
               </span>
             )}
-            {badge && (
-              <span
-                className={`paper-card-badge${typeof badge === "string" ? ` is-titled${onOpen ? " is-clickable" : ""}` : ""}`}
-                title={typeof badge === "string" ? badge : undefined}
-                onClick={typeof badge === "string" && onOpen ? onOpen : undefined}
-              >
-                {badge}
-              </span>
-            )}
+            {badge && (() => {
+              const tip = badgeTooltip?.trim() ?? "";
+              const isStringBadge = typeof badge === "string";
+              const clickable = Boolean(onOpen && (isStringBadge || tip));
+              const badgeEl = (
+                <span
+                  className={`paper-card-badge${isStringBadge || tip ? ` is-titled${clickable ? " is-clickable" : ""}` : ""}`}
+                  title={tip ? "" : isStringBadge ? badge : undefined}
+                  onClick={clickable ? onOpen : undefined}
+                >
+                  {isStringBadge ? <span className="paper-card-badge-text">{badge}</span> : badge}
+                </span>
+              );
+              return tip ? (
+                <PaperTooltip label={tip} className="paper-card-badge-tip">
+                  {badgeEl}
+                </PaperTooltip>
+              ) : (
+                badgeEl
+              );
+            })()}
           </div>
           {(expanded || showCompactSummary) && summary && <p className="paper-card-summary">{summary}</p>}
           {composition}
@@ -294,7 +310,11 @@ export function PaperDraftCard({
           title={typeof resolvedBadge === "string" ? resolvedBadge : undefined}
           onClick={typeof resolvedBadge === "string" && !ghost && onClick ? onClick : undefined}
         >
-          {resolvedBadge}
+          {typeof resolvedBadge === "string" ? (
+            <span className="paper-card-badge-text">{resolvedBadge}</span>
+          ) : (
+            resolvedBadge
+          )}
         </span>
       )}
     </div>

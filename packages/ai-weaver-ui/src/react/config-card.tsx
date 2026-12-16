@@ -5,12 +5,15 @@ import { useSlidingIndicator } from "./sliding-indicator.js";
 import { SurfaceScopeProvider } from "./surface-scope.js";
 
 export {
+  computeToastSaveBarOffset,
   deepEqualSlice,
+  notifyPageSaveBarLayout,
   PageSaveBar,
   reconcilePageDraftCommit,
   reconcilePageDraftSync,
   shouldHandleSaveBarShortcut,
   stepTwoClickConfirm,
+  subscribePageSaveBarLayout,
   usePageDraftState,
   type PageDraftCommitState,
   type PageDraftState,
@@ -20,6 +23,7 @@ export {
   type PageSaveBarDirtySection,
   type PageSaveBarProps,
   type SaveBarShortcutCheckInput,
+  type ToastSaveBarLike,
   type TwoClickStepResult,
   type UsePageDraftStateOptions,
 } from "./page-save-bar.js";

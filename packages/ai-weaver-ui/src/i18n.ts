@@ -519,6 +519,7 @@ export const DEFAULT_MESSAGES: MessageBundle = {
   "shared.quota.switchGateway": { "zh-CN": "切换模型网关", en: "Switch Model Gateway" },
   "shared.quota.breakdownTitle": { "zh-CN": "余额明细", en: "Balance Breakdown" },
   "shared.quota.state.ok": { "zh-CN": "额度正常", en: "Quota OK" },
+  "shared.quota.state.okValue": { "zh-CN": "额度正常 · 剩余 {value}", en: "Quota OK · {value} left" },
   "shared.quota.state.low": { "zh-CN": "额度偏低", en: "Low quota" },
   "shared.quota.state.paidCredits": { "zh-CN": "使用付费积分", en: "Using paid credits" },
   "shared.quota.state.exhausted": { "zh-CN": "已耗尽", en: "Exhausted" },

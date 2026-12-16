@@ -6,6 +6,73 @@ import { dialogStack, ESCAPE_PRIORITY_SAVE_BAR } from "./dialog-stack.js";
 import { useKeepViewAlive } from "./keep-alive.js";
 import { useSurfaceScopeActive } from "./surface-scope.js";
 
+const pageSaveBarLayoutListeners = new Set<() => void>();
+
+export function notifyPageSaveBarLayout(): void {
+  for (const listener of pageSaveBarLayoutListeners) {
+    try {
+      listener();
+    } catch {
+      // Never let a layout observer break save-bar rendering.
+    }
+  }
+}
+
+export function subscribePageSaveBarLayout(listener: () => void): () => void {
+  pageSaveBarLayoutListeners.add(listener);
+  return () => {
+    pageSaveBarLayoutListeners.delete(listener);
+  };
+}
+
+export interface ToastSaveBarLike {
+  readonly isConnected?: boolean;
+  closest?: (selector: string) => Element | null;
+  getBoundingClientRect?: () => {
+    readonly top: number;
+    readonly bottom: number;
+    readonly left: number;
+    readonly right: number;
+    readonly width: number;
+    readonly height: number;
+  };
+}
+
+/**
+ * Computes the extra upward offset (px) needed by `.sp-toast-viewport` so bottom-right
+ * desktop toasts stay clear above any visible bottom-anchored `PageSaveBar`.
+ */
+export function computeToastSaveBarOffset(
+  bars: Iterable<ToastSaveBarLike>,
+  viewportHeight: number,
+  viewportWidth?: number,
+  baseBottomPx = 52,
+  gapPx = 12,
+): number {
+  if (!Number.isFinite(viewportHeight) || viewportHeight <= 0) return 0;
+  if (typeof viewportWidth === "number" && Number.isFinite(viewportWidth) && viewportWidth > 0 && viewportWidth <= 640) {
+    return 0;
+  }
+  let maxOffset = 0;
+  for (const bar of bars) {
+    if (!bar || bar.isConnected === false) continue;
+    if (typeof bar.closest === "function" && bar.closest("[hidden], [inert]")) continue;
+    if (typeof bar.getBoundingClientRect !== "function") continue;
+    const rect = bar.getBoundingClientRect();
+    if (!rect || rect.width <= 0 || rect.height <= 0) continue;
+    if (rect.top >= viewportHeight || rect.bottom <= 0) continue;
+    if (rect.top < viewportHeight * 0.45) continue;
+    if (typeof viewportWidth === "number" && Number.isFinite(viewportWidth) && viewportWidth > 640) {
+      if (rect.right <= viewportWidth - 440 || rect.left >= viewportWidth - 56) continue;
+    }
+    const barTopFromBottom = viewportHeight - rect.top;
+    const needed = Math.ceil(barTopFromBottom + gapPx - baseBottomPx);
+    if (needed > maxOffset) maxOffset = needed;
+  }
+  const maxAllowed = Math.max(0, Math.floor(viewportHeight * 0.35));
+  return Math.min(maxAllowed, Math.max(0, maxOffset));
+}
+
 export type PageSaveArmedAction = "save" | "reset";
 
 export interface TwoClickStepResult {
@@ -405,9 +472,18 @@ export function PageSaveBar({
 
   const hasError = hasRenderableContent(errorText);
   const visible = mode === "create" || visibility === "always" || dirty || saving || hasError;
+  const dirtySectionCount = dirty && dirtySections ? dirtySections.length : 0;
   const requireConfirm =
     mode !== "create" &&
     (confirmBeforeSave !== undefined ? confirmBeforeSave : preferences.confirmBeforeSave !== false);
+
+  useEffect(() => {
+    if (!visible || !surfaceActive) return;
+    notifyPageSaveBarLayout();
+    return () => {
+      notifyPageSaveBarLayout();
+    };
+  }, [visible, surfaceActive, dirty, hasError, dirtySectionCount]);
 
   // Auto-disarm when edits continue, dirty clears, saving starts, surface becomes inactive, or confirm disables.
   useEffect(() => {

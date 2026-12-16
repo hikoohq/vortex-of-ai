@@ -99,7 +99,7 @@
   color: var(--sp-ink-3);
 }
 
-.sp-idselect-popover {
+.paper-popover.sp-idselect-popover {
   display: flex;
   flex-direction: column;
   width: min(26rem, calc(100vw - 16px));
@@ -233,16 +233,54 @@
 }
 
 .sp-idselect-option-top { display: flex; align-items: center; gap: 6px; min-width: 0; }
-.sp-idselect-option-name { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: var(--sp-text-control); font-weight: 600; color: var(--sp-ink); }
+.sp-idselect-option-name { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: var(--sp-text-control); font-weight: 600; color: var(--sp-ink); }
 .sp-idselect-badge { flex: none; padding: 0 5px; border-radius: 999px; background: var(--sp-tag-bg); color: var(--sp-tag-ink); font-size: var(--sp-text-data-tiny); line-height: 1.45; white-space: nowrap; }
 .sp-idselect-badge--warn { background: var(--sp-tone-waiting-soft); color: var(--sp-tone-waiting); }
-.sp-idselect-quota { display: inline-flex; align-items: center; gap: 4px; flex: none; color: var(--sp-ink-2); font-size: var(--sp-text-data-tiny); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.sp-idselect-quota-tip { flex: none; margin-inline-start: auto; }
+.sp-idselect-quota {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  width: 18px;
+  height: 18px;
+  border: 1px solid var(--sp-tone-idle-border);
+  border-radius: 999px;
+  background: var(--sp-tone-idle-soft);
+  color: var(--sp-tone-idle-ink);
+  transition: background-color 120ms ease, border-color 120ms ease;
+}
 .sp-idselect-quota-dot { width: 6px; height: 6px; border-radius: 999px; background: var(--sp-tone-idle); }
+.sp-idselect-quota-svg {
+  width: 11px;
+  height: 11px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.85;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+.sp-idselect-quota.is-ok {
+  border-color: var(--sp-tone-ok-border);
+  background: var(--sp-tone-ok-soft);
+  color: var(--sp-tone-ok-ink);
+}
 .sp-idselect-quota.is-ok .sp-idselect-quota-dot { background: var(--sp-tone-ok); }
-.sp-idselect-quota.is-low { color: var(--sp-tone-waiting); }
-.sp-idselect-quota.is-low .sp-idselect-quota-dot { background: var(--sp-tone-waiting); }
-.sp-idselect-quota.is-exhausted { color: var(--sp-tone-error); }
-.sp-idselect-quota.is-exhausted .sp-idselect-quota-dot { background: var(--sp-tone-error); }
+.sp-idselect-quota.is-low {
+  border-color: var(--sp-tone-waiting-border);
+  background: var(--sp-tone-waiting-soft);
+  color: var(--sp-tone-waiting-ink);
+}
+.sp-idselect-quota.is-exhausted {
+  border-color: var(--sp-tone-error-border);
+  background: var(--sp-tone-error-soft);
+  color: var(--sp-tone-error-ink);
+}
+@media (hover: hover) and (pointer: fine) {
+  .sp-idselect-quota.is-ok:hover { border-color: var(--sp-tone-ok); }
+  .sp-idselect-quota.is-low:hover { border-color: var(--sp-tone-waiting); }
+  .sp-idselect-quota.is-exhausted:hover { border-color: var(--sp-tone-error); }
+}
 .sp-idselect-option-extra { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 6px; margin-top: 2px; min-width: 0; }
 .sp-idselect-option-desc { flex: 1 1 120px; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--sp-ink-3); font-size: var(--sp-text-data-tiny); }
 .sp-idselect-footer { flex: none; padding: 6px; border-top: 1px solid var(--sp-line); background: var(--sp-paper-raised); }
@@ -370,13 +408,13 @@
 }
 
 @media (max-width: 480px) {
-  .sp-idselect-option-top { flex-wrap: wrap; gap: 2px 6px; }
   .sp-idselect-chosen-name { max-width: 78%; }
 }
 
 @media (prefers-reduced-motion: reduce) {
   .sp-idselect-trigger,
   .sp-idselect-option,
+  .sp-idselect-quota,
   .sp-idselect-footer-btn,
   .sp-idselect-scan-btn,
   .sp-empty-scan-bar-btn {
@@ -386,6 +424,7 @@
 
 :root[data-sp-reduced-motion="true"] .sp-idselect-trigger,
 :root[data-sp-reduced-motion="true"] .sp-idselect-option,
+:root[data-sp-reduced-motion="true"] .sp-idselect-quota,
 :root[data-sp-reduced-motion="true"] .sp-idselect-footer-btn,
 :root[data-sp-reduced-motion="true"] .sp-idselect-scan-btn,
 :root[data-sp-reduced-motion="true"] .sp-empty-scan-bar-btn {

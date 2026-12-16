@@ -185,7 +185,7 @@
   outline-offset: 1px;
 }
 
-.sp-wsselect-popover {
+.paper-popover.sp-wsselect-popover {
   display: flex;
   flex-direction: column;
   width: min(29rem, calc(100vw - 16px));
@@ -411,14 +411,15 @@
 
 .sp-wsselect-option-top {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 5px;
+  gap: 3px 5px;
   min-width: 0;
 }
 
 .sp-wsselect-option-name {
-  flex: 0 1 auto;
-  min-width: 0;
+  flex: 1 1 auto;
+  min-width: min(7.5rem, 48%);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -475,9 +476,10 @@
 
 .sp-wsselect-pill {
   display: inline-flex;
-  flex: none;
+  flex: 0 1 auto;
   align-items: center;
-  max-width: 96px;
+  min-width: 0;
+  max-width: 80px;
   padding: 0 6px;
   min-height: 17px;
   border-radius: 999px;
