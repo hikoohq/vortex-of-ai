@@ -1,53 +1,74 @@
-# Vortex of AI (`hikoohq/vortex-of-ai`)
+简体中文 | [English](./README_EN.md)
 
-Clean, zero-business-coupling TypeScript monorepo. Every bundle is strictly typed, cross-platform (macOS / Windows / Linux / Web where applicable), and organized as an acyclic dependency graph.
+[![Hikoo](https://img.shields.io/badge/Project-Hikoo-blue)](https://github.com/hikoohq/hikoo)
+[![Releases](https://img.shields.io/badge/Desktop-Releases-blue)](https://github.com/hikoohq/hikoo/releases)
+[![Website](https://img.shields.io/badge/Hikoo-Website-555)](https://hikoohq.com)
+[![License](https://img.shields.io/badge/License-AGPL--3.0%20%2F%20Apache--2.0-green)](./LICENSING.md)
 
-## Bundles
+# 核心基座 · Vortex of AI
 
-| Package | Directory | 中文 · 英文意象 | 职责 |
-| --- | --- | --- | --- |
-| `@hikoo-core/ai-law-contracts` | `packages/ai-law-contracts` | AI之律 · Law of AI | 零依赖纯 TS 契约与协议法典（插件 Manifest、能力接口、RPC/IPC 信封、UI 宿主桥协议、Harness 适配器契约） |
-| `@hikoo-core/ai-tide-core` | `packages/ai-tide-core` | AI的涌流 · Tide of AI | Node 底层传输与进程原语（跨平台进程/二进制发现、stdio 行流、双向 JSON-RPC Peer、原子 JSON 存储） |
-| `@hikoo-core/ai-weaver-ui` | `packages/ai-weaver-ui` | AI的织者 · Weaver of AI | 纯 TypeScript + CSS 多端公共界面组件库（古典典籍书册视觉，零 Swift、零业务耦合） |
-| `@hikoo-core/ai-scroll-spec` | `packages/ai-scroll-spec` | AI之卷 · Scroll of AI | 开放资源、运行时解析与 Skill 冻结。见 [规范](packages/ai-scroll-spec/SPEC.md)。 |
-| `@hikoo-core/ai-throne-runtime` | `packages/ai-throne-runtime` | AI之座 · Throne of AI | 极薄、无业务感知的插件运行时（发现、加载、隔离数据目录、能力注册表、RPC 路由、生命周期管理） |
-| `@hikoo-core/ai-chase-runtime` | `packages/ai-chase-runtime` | 逐AI之旅 · AIChase | 极薄、无业务感知的 Harness 编排运行时（管理适配器插件、安装探测、隔离会话执行与事件流） |
-| `@hikoo-core/ai-sky-shell` | `packages/ai-sky-shell` | AI的穹顶 · Sky of AI | 跨 macOS / Windows / Linux 统一 Electron 桌面壳（窗口、安全 IPC、插件页面承载、原生目录/主题能力，零业务逻辑） |
+Vortex 是 Hikoo 在 macOS、Windows 和 Linux 上共用的 TypeScript 桌面基座。产品功能由应用插件提供，底座按照无环的 L0–L4 依赖关系组织。
 
-Harness 适配器插件在 `market-of-ai` 的 `harness-adapters/` 维护。
+## L0–L4 分层架构
 
-## Dependency Graph (Strictly Acyclic, L0–L4)
+箭头从依赖方指向被依赖的包。
 
-```text
-L0  @hikoo-core/ai-law-contracts (zero deps, browser & Node safe)
-L1  ├── @hikoo-core/ai-scroll-spec    → ai-law-contracts
-    ├── @hikoo-core/ai-tide-core      → ai-law-contracts
-    └── @hikoo-core/ai-weaver-ui      → ai-law-contracts
-L2  @hikoo-core/ai-chase-runtime      → ai-law-contracts
-L3  @hikoo-core/ai-throne-runtime     → ai-law-contracts, ai-scroll-spec, ai-tide-core, ai-chase-runtime
-L4  @hikoo-core/ai-sky-shell          → ai-law-contracts, ai-scroll-spec, ai-tide-core, ai-weaver-ui, ai-throne-runtime
+```mermaid
+flowchart TB
+    Sky["L4 @hikoo-core/ai-sky-shell"]
+    Throne["L3 @hikoo-core/ai-throne-runtime"]
+    Chase["L2 @hikoo-core/ai-chase-runtime"]
+    Scroll["L1 @hikoo-core/ai-scroll-spec"]
+    Tide["L1 @hikoo-core/ai-tide-core"]
+    Weaver["L1 @hikoo-core/ai-weaver-ui"]
+    Law["L0 @hikoo-core/ai-law-contracts"]
+
+    Sky --> Law
+    Sky --> Scroll
+    Sky --> Tide
+    Sky --> Weaver
+    Sky --> Throne
+    Throne --> Law
+    Throne --> Scroll
+    Throne --> Tide
+    Throne --> Chase
+    Chase --> Law
+    Scroll --> Law
+    Tide --> Law
+    Weaver --> Law
 ```
 
-## Build & Verify
+## Workspace 包
+
+| 包 | 层级 | 目录 | 职责 | 许可 |
+| --- | --- | --- | --- | --- |
+| `@hikoo-core/ai-law-contracts` | L0 | [ai-law-contracts](./packages/ai-law-contracts/) | 插件清单、能力接口、跨进程消息与 Harness 契约 | Apache-2.0 |
+| `@hikoo-core/ai-scroll-spec` | L1 | [ai-scroll-spec](./packages/ai-scroll-spec/) | 开放资源格式、校验与读取，含 Skill 运行副本 | Apache-2.0，规范正文 CC-BY-4.0 |
+| `@hikoo-core/ai-tide-core` | L1 | [ai-tide-core](./packages/ai-tide-core/) | 进程与可执行文件发现、底层传输、JSON-RPC 和原子存储 | Apache-2.0 |
+| `@hikoo-core/ai-weaver-ui` | L1 | [ai-weaver-ui](./packages/ai-weaver-ui/) | 平台共用的 TypeScript 与 CSS 界面组件 | Apache-2.0 |
+| `@hikoo-core/ai-chase-runtime` | L2 | [ai-chase-runtime](./packages/ai-chase-runtime/) | Harness 安装探测、会话编排、执行隔离与事件流 | AGPL-3.0-only |
+| `@hikoo-core/ai-throne-runtime` | L3 | [ai-throne-runtime](./packages/ai-throne-runtime/) | 常驻守护进程、插件隔离与生命周期、能力路由和签名分发 | AGPL-3.0-only |
+| `@hikoo-core/ai-sky-shell` | L4 | [ai-sky-shell](./packages/ai-sky-shell/) | Electron 桌面壳、窗口与原生能力、安全 IPC 和插件承载 | AGPL-3.0-only |
+
+## 开放数据与扩展契约
+
+- `~/.hikoo` 是默认数据目录，`HIKOO_HOME` 可指定其他位置。[开放资源规范](./packages/ai-scroll-spec/SPEC.md) 定义工作区、身份、Skill、MCP 和网关等资源的存放与格式。
+- 常驻守护进程负责插件加载、能力授权和调用路由。插件在各自的 worker 中运行，拥有独立数据目录。官方引擎适配器与消息渠道由 [Market of AI](https://github.com/hikoohq/market-of-ai) 维护。
+
+## 本地开发与验证
+
+使用 Node.js 22.12 或更新版本与 pnpm 10.31.0，在仓库根目录执行。
 
 ```sh
-pnpm install
-pnpm typecheck
-pnpm build
+pnpm install --frozen-lockfile && pnpm run verify
 ```
 
-## Shared desktop entry
+`verify` 包含构建、依赖环与包边界检查、发布卫生检查、类型检查和单元测试。也可单独运行 `pnpm run build` 或 `pnpm run typecheck`。
 
-After building, `pnpm desktop:dev` opens the Hikoo tool list. `pnpm desktop:dev --open <pluginId>` opens the installed tool directly. Both commands use the same application icon and shell instance for the selected `HIKOO_HOME`. Reopening a tool focuses its existing window and keeps its draft.
+`pnpm desktop:dev` 启动桌面壳，连接当前数据目录的守护进程并默认显示目录页。`pnpm desktop:dev --open <pluginId>` 打开已安装且支持独立窗口的插件。
 
-The shell connects to the resident Throne Daemon for its selected home. Installed tools run in workers. The daemon owns the signed release registry, MCP credentials and confirmations, and live harness sessions. Closing a window leaves the daemon running. The packaged desktop registers a user-level service by default. The tray offers **Start at login** and **Quit Hikoo and background service**.
+可用 `node packages/ai-throne-runtime/dist/cli.js install <absolute-archive-path-or-https-url> <signature.json>` 安装受信任发布者签名的插件。社区插件通过 Market of AI 安装。首次安装第三方原生适配器时需单独确认。
 
-The CLI entry is `packages/ai-throne-runtime/dist/cli.js` after building. Its commands include `status`, `start`, `quit`, `trust <third-party-plugin-id> <public.pem>`, `install <absolute-archive-path-or-HTTPS-URL> <signature.json>`, and `rollback <id> <version> <target>`. The first install of a third-party native Harness adapter also requires `--allow-adapter`. Official plugin IDs use the public key embedded when packaging. Supply that key to `pnpm pack:desktop --key <public.pem> --out <directory>`. On macOS, `--identity` selects the signing identity.
+## 许可与隐私
 
-The main window lists MCP declarations even when no tool plugin is installed. Select an MCP and Harness installation to review the effective executable or URL, enter credentials, and check its connection. The underlying API uses `mcp.preview` then `mcp.confirm` with the preview digest. A changed target requires a new confirmation. Sessions open through `harness.openSession` using an installation ID, tool selections and the project directory. Session operations and events use the authenticated caller identity.
-
-Installed releases support ordinary calls draining on the old worker and adapter sessions pinning their original worker. A gateway declaring `exclusivePort` may implement `gateway.drain` to stop accepting connections and return true after its connections drain, and `gateway.resume` to reopen admission if the transfer is deferred. The operator may confirm an exclusive handoff with `--handoff`. A failed activation restores the previous version.
-
-## License and privacy
-
-Each package states its license in its `package.json`; [LICENSING.md](LICENSING.md) explains the split. [PRIVACY.md](PRIVACY.md) lists every network connection the app makes and how to turn each off.
+仓库根许可为 [AGPL-3.0-only](./LICENSE)。底层契约、开放格式实现、核心原语和共用界面组件采用 Apache-2.0。开放资源规范正文 [SPEC.md](./packages/ai-scroll-spec/SPEC.md) 采用 CC-BY-4.0。各包的许可分界见 [LICENSING.md](./LICENSING.md)，应用的联网行为见 [PRIVACY.md](./PRIVACY.md)。
