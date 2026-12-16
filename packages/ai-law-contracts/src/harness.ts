@@ -819,9 +819,29 @@ export interface HarnessListModelsOptions {
   timeoutMs?: number;
 }
 
+export type HarnessModelCatalogGrouping = "none" | "provider";
+
+export interface HarnessModelCatalogEntry {
+  id: string;
+  label?: string;
+  providerId?: string;
+  /**
+   * An empty array explicitly disables reasoning effort for this model. A nonempty array
+   * declares its supported efforts in adapter order, without duplicates.
+   * Only an omitted value allows fallback to catalog or adapter capability defaults.
+   */
+  reasoningEfforts?: readonly string[];
+  contextWindowTokens?: number;
+}
+
 export interface HarnessListModelsResult {
+  /**
+   * Defaults to "none". Group by provider only when the adapter declares "provider"
+   * and supplies at least two distinct nonempty provider IDs. Never infer IDs from model names.
+   */
+  grouping?: HarnessModelCatalogGrouping;
   /** A model's own reasoning choices take precedence over catalog and adapter defaults. */
-  models: Array<{ id: string; label?: string; providerId?: string; reasoningEfforts?: readonly string[]; contextWindowTokens?: number }>;
+  models: HarnessModelCatalogEntry[];
   reasoningEfforts?: readonly string[];
   source: "cli" | "protocol" | "config" | "static";
 }
