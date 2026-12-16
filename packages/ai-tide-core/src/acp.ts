@@ -120,6 +120,7 @@ export interface AcpStdioSessionOptions {
 }
 
 const STDERR_LIMIT = 4 * 1024;
+const MAX_ACP_COMMANDS = 256;
 const COMPLETE_STOPS = new Set(["end_turn", "max_tokens", "max_turn_requests", "refusal"]);
 const AUTH_ERROR_PATTERN = /\b(?:authentication required|not logged in|unauthorized|auth_required|authentication_error|invalid_api_key|incorrect api key|invalid (?:x-)?api[- ]?key|missing api key)\b|(?:^|[\s:(])(?:http\s*|status(?:\s+code)?[:=\s]+)401\b|\b401\s+(?:unauthorized|authentication|invalid)\b/i;
 
@@ -178,16 +179,39 @@ function asString(value: unknown): string | null {
   return typeof value === "string" && value.trim().length > 0 ? value.trim() : null;
 }
 
-function readAcpCommands(raw: unknown): HarnessNativeCommand[] | undefined {
+function acpCommandText(value: unknown, limit: number): string | undefined {
+  if (typeof value !== "string") return;
+  return value.replace(/[\p{Cc}\p{Zl}\p{Zp}]+/gu, " ").trim().slice(0, limit).trimEnd() || undefined;
+}
+
+function acpCommandSource(value: unknown): HarnessNativeCommand["source"] {
+  if (value === "builtin" || value === "project" || value === "skill") return value;
+  if (value === "command" || value === "user" || value === "workspace") return "project";
+}
+
+function isAcpCommandName(name: string): boolean {
+  return name.length > 0 && name.length <= 128 && !/[\s/\p{Cc}]/u.test(name);
+}
+
+export function readAcpCommands(raw: unknown): HarnessNativeCommand[] | undefined {
   if (!Array.isArray(raw)) return;
-  return raw.flatMap(item => {
+  const names = new Set<string>();
+  const commands: HarnessNativeCommand[] = [];
+  for (const item of raw) {
     const command = asRecord(item);
-    const name = asString(command?.name)?.trim().replace(/^\//, "");
-    if (!name || /[\s/]/.test(name)) return [];
-    const description = asString(command?.description);
-    const argHint = asString(asRecord(command?.input)?.hint);
-    return [{ name, dispatch: "prompt", ...(description && { description }), ...(argHint && { argHint }) }];
-  });
+    if (!command || typeof command.name !== "string") continue;
+    const name = command.name.replace(/^\//, "");
+    if (!isAcpCommandName(name)) continue;
+    const key = name.toLowerCase();
+    if (names.has(key)) continue;
+    names.add(key);
+    const description = acpCommandText(command.description, 240);
+    const argHint = acpCommandText(asRecord(command.input)?.hint, 120) ?? acpCommandText(command.argHint, 120);
+    const source = acpCommandSource(command.source) ?? acpCommandSource(asRecord(command._meta)?.source);
+    commands.push({ name, dispatch: "prompt", ...(description && { description }), ...(argHint && { argHint }), ...(source && { source }) });
+    if (commands.length === MAX_ACP_COMMANDS) break;
+  }
+  return commands;
 }
 
 export function acpCommandsUpdate(update: unknown) {
@@ -923,6 +947,15 @@ export class AcpStdioSession implements HarnessSession {
     if (!userText) throw invalidArgument("Message text must not be empty.");
     if (this.activeTurn) throw conflict(`${this.label} session already has an active turn.`);
     if (this.closing || this.connection.peer.isClosed) throw unavailable(`${this.label} session is closed.`);
+
+    if (this.pendingSystemPrompt && userText.startsWith("/")) {
+      const name = userText.slice(1).split(/\s/u, 1)[0];
+      const key = name.toLowerCase();
+      if (isAcpCommandName(name) && (options.nativeCommand === true ||
+          this.lastCommands?.some(command => command.name.toLowerCase() === key))) {
+        throw failedPrecondition(`${this.label} requires an initial regular message before running /${name}.`, { deliveryUncertain: false });
+      }
+    }
 
     const messageId = options.messageId ?? randomUUID();
     if (!this.readFileSize) this.transcriptBytes += Buffer.byteLength(userText);

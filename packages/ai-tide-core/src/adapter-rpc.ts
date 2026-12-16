@@ -279,6 +279,7 @@ export function serveHarnessAdapter(adapter: HarnessAdapter, context: PluginCont
         session(p.id).send(String(p.text), {
           messageId: typeof p.messageId === "string" ? p.messageId : undefined,
           ...(p.attachments === undefined ? {} : { attachments: p.attachments as HarnessImageAttachment[] }),
+          ...(typeof p.nativeCommand === "boolean" && { nativeCommand: p.nativeCommand }),
         }),
       "adapter.session.command": (p, caller) => {
         if (caller?.callerKind !== "plugin" || caller.callerId !== "vortex.chase")

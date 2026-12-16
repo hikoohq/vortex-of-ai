@@ -328,7 +328,10 @@ export async function remoteAdapter(
             return s;
           },
           send: async (text, o) => {
-            const result = await request<HarnessTurnResult>("send", { text, messageId: o?.messageId, ...(o?.attachments && { attachments: o.attachments }) });
+            const result = await request<HarnessTurnResult>("send", {
+              text, messageId: o?.messageId, ...(o?.attachments && { attachments: o.attachments }),
+              ...(o?.nativeCommand !== undefined && { nativeCommand: o.nativeCommand }),
+            });
             nativeId = result.nativeSessionId;
             if (lease.communitySession && nativeId && result.messages?.length) {
               await saveCommunityHistory(throne.layout.rootDir, info.targetId, nativeId, result.messages);

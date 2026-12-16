@@ -69,6 +69,34 @@ test("remoteAdapter releases lease once on mid-open exit and replays session-clo
   assert.deepEqual(lateEvents, [{ type: "session-closed", reason: "Adapter process exited." }]);
 });
 
+test("native prompt intent reaches an RPC-backed adapter session", async t => {
+  const { adapter, runtime, chase, call, entryPath, workspace } = await setupSessions(t);
+  const id = "vortex.adapter.native-prompt";
+  const sent: Array<{ text: string; nativeCommand?: boolean }> = [];
+  const open = adapter.openSession.bind(adapter);
+  adapter.openSession = async options => {
+    const session = await open(options);
+    const send = session.send.bind(session);
+    session.send = (text, sendOptions) => {
+      sent.push({ text, nativeCommand: sendOptions?.nativeCommand });
+      return send(text, sendOptions);
+    };
+    return session;
+  };
+  runtime.registerModule({
+    manifest: { id, name: id, manifestVersion: 1, protocolMajor: 1, version: "1.0.0", kind: "harness-adapter",
+      capabilities: [{ name: "harness.adapter", version: 1, methods: adapterMethods }] },
+    activate: context => serveHarnessAdapter(adapter, context),
+  });
+  const remote = await remoteAdapter(runtime, id);
+  chase.registerAdapter(remote, { replace: true });
+  const { id: sessionId } = await chase.openSession(remote.targetId, { action: "new", cwd: workspace, entryPath });
+  const host = { callerKind: "host", callerId: "host" } as const;
+  await call("harness.send", { sessionId, text: "/brief", nativeCommand: true }, host);
+  await call("harness.send", { sessionId, text: "Hello" }, host);
+  assert.deepEqual(sent, [{ text: "/brief", nativeCommand: true }, { text: "Hello", nativeCommand: undefined }]);
+});
+
 test("hot replacement drains the old worker only after its last lease", { timeout: 8_000 }, async (t) => {
   const { root, runtime } = await setupSessions(t), id = officialGw.callerId;
   async function release(version: string) {

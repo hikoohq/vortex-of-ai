@@ -154,6 +154,23 @@ test("adapter info accepts only booleans for an optional context window capabili
     { code: "INVALID_ARGUMENT" });
 });
 
+test("adapter info checks the optional native command contract", () => {
+  const parse = nativeCommands => validateAdapterInfo({ targetId: "native-test", displayName: "Native test",
+    cliVersionRange: "*", kind: "cli", loginSharing: "relogin", capabilities: { detect: true, nativeCommands } });
+  const command = { name: "review:security-v2.1", dispatch: "rpc", description: "Review changes", argHint: "[base]", source: "project" };
+  for (const commands of [undefined, [], [command, { name: "help", dispatch: "prompt" }]]) {
+    assert.deepEqual(parse(commands).capabilities.nativeCommands, commands);
+  }
+  for (const commands of [null, {}, [null], Array(1), [command, { ...command, name: command.name.toUpperCase() }]]) {
+    assert.throws(() => parse(commands), { code: "INVALID_ARGUMENT" });
+  }
+  for (const patch of [
+    ...["", "/review", "review/set", " review", "re\u0085view", "x".repeat(129)].map(name => ({ name })),
+    { dispatch: undefined }, { dispatch: "send" }, { description: "first\nsecond" }, { description: " " },
+    { argHint: null }, { argHint: "two\u2028lines" }, { source: "workspace" },
+  ]) assert.throws(() => parse([{ ...command, ...patch }]), { code: "INVALID_ARGUMENT" });
+});
+
 test("an elapsed cycle preserves its identity and restores only the window's declared capacity", () => {
   const observed = Object.freeze({
     key: "spark-5h", label: "Spark", poolId: "spark", group: "text", models: ["spark"],

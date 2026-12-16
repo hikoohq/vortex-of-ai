@@ -29,8 +29,9 @@ function caller(ctx?: RpcCallContext) {
   return callerKey(ctx);
 }
 function sendOptions(p: Record<string, unknown>): HarnessSendOptions {
-  const { attachments, messageId } = p;
-  const options = { messageId: messageId as string | undefined };
+  const { attachments, messageId, nativeCommand } = p;
+  const options = { messageId: messageId as string | undefined,
+    ...(typeof nativeCommand === "boolean" && { nativeCommand }) };
   if (attachments === undefined) return options;
   if (!Array.isArray(attachments) || attachments.length > MAX_CHAT_IMAGE_LIMIT)
     throw invalidArgument(`Expected up to ${MAX_CHAT_IMAGE_LIMIT} image attachments.`);

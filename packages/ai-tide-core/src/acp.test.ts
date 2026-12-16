@@ -7,7 +7,7 @@ import { fromJsonRpcError, VortexError, type HarnessMessagePart, type HarnessTur
 import {
   AcpReplayCollector, AcpTurnStream, buildAcpMcpServers, classifyAcpError, extractServedModel,
   findAcpModelOptionValue, isConfiguredAcpMcpPermission, listAcpNativeSessions, mergeNativeSessionLists,
-  openAcpSession, readAcpHistory,
+  openAcpSession, readAcpCommands, readAcpHistory,
 } from "./acp.js";
 import { cachedFileSize, checkNativeSessionId, linkLoginFile } from "./adapter.js";
 import { buildSessionMetrics, computeTokensPerSec, extractAcpPromptUsage, extractAcpUsageUpdate, mergeSessionMetrics, resolveModelContextWindow } from "./metrics.js";
@@ -28,6 +28,37 @@ test("ACP exposes commands sent before session/new returns and replaces them wit
   assert.deepEqual(events.find(event => event.type === "commands"), { type: "commands", commands: [] });
   assert.deepEqual((await session.status()).availableCommands, []);
 });
+
+test("ACP commands preserve the first valid name, source and a safe single line of metadata", () => {
+  assert.equal(readAcpCommands({}), undefined);
+  assert.deepEqual(readAcpCommands([
+    null, ...["/", "//help", " help", "too long", "ab/xy", "a\u0085b", "x".repeat(129)].map(name => ({ name })),
+    { name: "/Review:foo_bar-v2.1", source: "builtin", _meta: { source: "skill" },
+      description: "  First\r\nline\u0000here\u2028too  ", input: { hint: "[base]\t[head]" }, argHint: "fallback" },
+    { name: "review:FOO_BAR-v2.1", description: "duplicate" },
+    { name: "format", source: "unknown", _meta: { source: "workspace" }, input: { hint: " " }, argHint: "fallback" },
+    { name: "inspect", _meta: { source: "skill" } },
+    { name: "diff", source: "user" }, { name: "summarize", source: "command" },
+    { name: "help", source: "unknown", description: " \n ", argHint: 3 },
+  ]), [
+    { name: "Review:foo_bar-v2.1", description: "First line here too", argHint: "[base] [head]", source: "builtin", dispatch: "prompt" },
+    { name: "format", argHint: "fallback", source: "project", dispatch: "prompt" },
+    { name: "inspect", source: "skill", dispatch: "prompt" },
+    { name: "diff", source: "project", dispatch: "prompt" },
+    { name: "summarize", source: "project", dispatch: "prompt" },
+    { name: "help", dispatch: "prompt" },
+  ]);
+});
+
+test("ACP command limits retain the first 256 valid entries in wire order", () => {
+  const batch = Array.from({ length: 300 }, (_, index) => ({ name: `cmd-${index}` }));
+  const first = { ...batch[0], description: "x".repeat(241), argHint: "y".repeat(121) };
+  const commands = readAcpCommands([null, first, ...batch])!;
+  assert.deepEqual(commands.map(command => command.name), batch.slice(0, 256).map(command => command.name));
+  assert.equal(commands[0].description, "x".repeat(240));
+  assert.equal(commands[0].argHint, "y".repeat(120));
+});
+
 test("merged native archives prefer the current duplicate and apply one global limit", () => {
   const row = (nativeSessionId: string, updatedAt: string) => ({ nativeSessionId, updatedAt, targetId: "example" });
   const current = [row("same", "2026-12-01"), row("new", "2026-12-02")];
@@ -177,6 +208,53 @@ test("ACP retries fallback instructions only after a first prompt rejected befor
         await session.close();
       }
     });
+  }
+});
+
+test("ACP protects pending instructions before sending published or explicitly marked slash commands", async t => {
+  const { cwd, connect } = await fakeAgent(t);
+  const connection = await connect("prompt-commands");
+  const session = await openAcpSession(connection, { ...agent, cwd, systemPrompt: "identity" });
+  const rpc = t.mock.method(connection.peer, "call");
+  const events: HarnessTurnEvent[] = [];
+  t.after(session.onEvent(event => events.push(event)));
+
+  const refused = { code: "FAILED_PRECONDITION", details: { deliveryUncertain: false } };
+  await assert.rejects(session.send(" /CoMpAcT [focus] "), refused);
+  await assert.rejects(session.send("/brief [focus]", { nativeCommand: true }), refused);
+  assert.equal(rpc.mock.calls.some(call => call.arguments[0] === "session/prompt"), false);
+  assert.equal((await session.status()).state, "idle");
+  assert.deepEqual((await session.history()).messages, []);
+  assert.deepEqual(events, []);
+
+  const ordinary = await session.send("Apply the instructions");
+  assert.equal(JSON.parse(ordinary.text!).sent, "[System Instructions]\nidentity\n\nApply the instructions");
+  const command = await session.send("/compact [focus]");
+  assert.equal(command.complete, true);
+  assert.equal(JSON.parse(command.text!).sent, "/compact [focus]");
+  const marked = await session.send("/brief [focus]", { nativeCommand: true });
+  assert.equal(marked.complete, true);
+  assert.equal(JSON.parse(marked.text!).sent, "/brief [focus]");
+});
+
+test("ACP keeps ordinary slash-shaped input and existing command-ready paths", async t => {
+  const { cwd, connect, resume } = await fakeAgent(t);
+  for (const { scenario, options, systemPrompt, nativeCommand, input, expected } of [
+    { scenario: "prompt-commands", options: agent, systemPrompt: "identity", nativeCommand: true, input: "/compact/file",
+      expected: "[System Instructions]\nidentity\n\n/compact/file" },
+    { scenario: "prompt-commands", options: agent, systemPrompt: "identity", input: "/compact-other",
+      expected: "[System Instructions]\nidentity\n\n/compact-other" },
+    { scenario: "prompt-append-commands", options: agent, systemPrompt: "identity", input: "/compact", expected: "/compact" },
+    { scenario: "prompt-commands", options: resume, systemPrompt: "identity", input: "/compact", expected: "/compact" },
+    { scenario: "prompt-commands", options: agent, systemPrompt: undefined, input: "/compact", expected: "/compact" },
+  ]) {
+    const session = await openAcpSession(await connect(scenario), { ...options, cwd, systemPrompt });
+    try {
+      assert.ok((await session.status()).availableCommands?.some(command => command.name === "compact"));
+      assert.equal(JSON.parse((await session.send(input, { nativeCommand })).text!).sent, expected);
+    } finally {
+      await session.close();
+    }
   }
 });
 

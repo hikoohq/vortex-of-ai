@@ -452,6 +452,8 @@ export interface HarnessSendOptions {
   messageId?: string;
   signal?: AbortSignal;
   attachments?: HarnessImageAttachment[];
+  /** The prompt carries an explicit native slash command. */
+  nativeCommand?: boolean;
 }
 
 export type HarnessSteerOptions = HarnessSendOptions;
@@ -852,11 +854,11 @@ export type HarnessAdapterInfo = Pick<
 >;
 
 const nonEmptyText = (value: unknown): value is string => typeof value === "string" && !!value.trim();
+const singleLine = (value: unknown): value is string => nonEmptyText(value) && !/[\p{Cc}\p{Zl}\p{Zp}]/u.test(value);
 const nonEmptyObject = (value: unknown): value is Record<string, unknown> =>
   !!value && typeof value === "object" && !Array.isArray(value) && Object.keys(value).length > 0;
 
 function validateInstallGuide(input: unknown): HarnessInstallGuide {
-  const singleLine = (value: unknown): value is string => nonEmptyText(value) && !/[\p{Cc}\p{Zl}\p{Zp}]/u.test(value);
   if (!nonEmptyObject(input)) throw invalidArgument("Invalid Harness install guide.");
   const { summary, downloadUrl, installCommand, steps } = input;
   const url = typeof downloadUrl === "string" && URL.canParse(downloadUrl) ? new URL(downloadUrl) : undefined;
@@ -866,6 +868,24 @@ function validateInstallGuide(input: unknown): HarnessInstallGuide {
       !Array.isArray(steps) || steps.length < 1 || steps.length > 4 || !steps.every(singleLine))
     throw invalidArgument("Invalid Harness install guide.");
   return { summary, downloadUrl, steps, ...(installCommand !== undefined && { installCommand }) };
+}
+
+function validateNativeCommands(input: unknown): void {
+  if (!Array.isArray(input)) throw invalidArgument("Invalid Harness native commands.");
+  const names = new Set<string>();
+  for (const command of input) {
+    if (!nonEmptyObject(command)) throw invalidArgument("Invalid Harness native command.");
+    const { name, dispatch, description, argHint, source } = command;
+    if (typeof name !== "string" || !name.length || name.length > 128 || /[\s/\p{Cc}]/u.test(name) ||
+        (dispatch !== "prompt" && dispatch !== "rpc") ||
+        (description !== undefined && !singleLine(description)) ||
+        (argHint !== undefined && !singleLine(argHint)) ||
+        (source !== undefined && source !== "builtin" && source !== "project" && source !== "skill"))
+      throw invalidArgument("Invalid Harness native command.");
+    const key = name.toLowerCase();
+    if (names.has(key)) throw invalidArgument("Duplicate Harness native command: " + name);
+    names.add(key);
+  }
 }
 
 export function validateAdapterInfo(input: unknown): HarnessAdapterInfo {
@@ -878,7 +898,8 @@ export function validateAdapterInfo(input: unknown): HarnessAdapterInfo {
     throw invalidArgument("Invalid Harness adapter info.");
   const platforms = capabilities.openDesktopPlatforms;
   const { archiveSession, dispatchOnly, reasoningEfforts, externalKeyConfig, skillInjection, releaseTier,
-    quotaMode, quotaBuckets, workspaceSandboxLaunch } = capabilities;
+    quotaMode, quotaBuckets, workspaceSandboxLaunch, nativeCommands } = capabilities;
+  if (nativeCommands !== undefined) validateNativeCommands(nativeCommands);
   if (releaseTier !== undefined && releaseTier !== "ga" && releaseTier !== "beta" && releaseTier !== "launcher-only")
     throw invalidArgument("Invalid Harness release tier.");
   if (quotaMode !== undefined && quotaMode !== "offline" && quotaMode !== "manual-online")

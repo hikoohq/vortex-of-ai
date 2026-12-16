@@ -20,6 +20,7 @@ const peer = new JsonRpcPeer(new LineTransport({ input: process.stdin, output: p
 const on = (method, handler) => peer.onRequest("session/" + method, handler);
 const scenario = process.argv[2], useModes = scenario.startsWith("modes"), calls = [];
 const promptScenario = scenario.startsWith("prompt-");
+const commandScenario = scenario === "commands" || scenario.endsWith("-commands");
 const option = (id, currentValue, values) => ({ id, currentValue, options: values.map(value => ({ value })) });
 const model = (value) => ({ configOptions: [option("model", value, ["vendor/model-a", "vendor/model-b"])] });
 const mode = (value) => ({ configOptions: [{ ...option("approval_profile", value, ["default", "plan"]), category: "mode" }] });
@@ -27,14 +28,14 @@ const update = (sessionId, role, text) => peer.notify("session/update", { sessio
 const sessionCapabilities = { close: {}, list: {}, additionalDirectories: {}, ...(!promptScenario && { systemPrompt: {} }) };
 peer.onRequest("initialize", () => ({
   protocolVersion: 1, agentCapabilities: { loadSession: true, sessionCapabilities,
-    ...(scenario === "prompt-append" && { _meta: { antigravity: { systemPrompt: { append: true } } } }) },
+    ...(scenario.startsWith("prompt-append") && { _meta: { antigravity: { systemPrompt: { append: true } } } }) },
   ...(scenario === "auth" && { authMethods: [{ id: "login", name: "Sign in" }] }),
 }));
 let opened, cancel, turns = 0;
 on("new", (params) => {
   if (scenario === "auth") throw internalError("Authentication required");
   opened = params;
-  if (scenario === "commands") {
+  if (commandScenario) {
     for (const [sessionId, name] of [["other", "unrelated"], ["native", "/compact"]])
       peer.notify("session/update", { sessionId, update: { sessionUpdate: "available_commands_update", _meta: { huge: "x".repeat(100_000) },
         availableCommands: [{ name, description: "Reduce context", input: { hint: "[focus]" }, _meta: { hidden: true } }] } });
@@ -44,6 +45,7 @@ on("new", (params) => {
 on("load", ({ sessionId }) => {
   for (const [role, text] of [["user", "Q1"], ["agent", "A1"], ["user", "Q2"], ["agent", "A2"]])
     update(sessionId, role + "_message", text);
+  if (commandScenario) return { availableCommands: [{ name: "compact" }] };
   return useModes ? { modes: { currentModeId: "default", availableModes: [{ id: "default" }, { id: "yolo" }] } } : mode("default");
 });
 for (const method of ["set_config_option", "set_mode"]) on(method, (params) => {

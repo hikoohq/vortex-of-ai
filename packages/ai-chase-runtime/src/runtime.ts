@@ -138,6 +138,11 @@ function withTurnContextWindow(result: HarnessTurnResult, configuredWindow?: num
   return { ...result, metrics: withConfiguredContextWindow(result.metrics, configuredWindow) };
 }
 
+function nativeCommandNeedsContinuation() {
+  return failedPrecondition("Send a regular message to continue the session before running a native command.",
+    { deliveryUncertain: false });
+}
+
 function mergeMetrics(
   prev: HarnessSessionMetrics | undefined,
   patch: HarnessSessionMetrics | undefined,
@@ -689,7 +694,9 @@ export class ChaseRuntime {
     const metrics = mergeMetrics(entry?.lastMetrics, result.metrics, entry?.configuredContextWindowTokens);
     return metrics ? { ...result, metrics } : result;
   }
-  send(id: string, text: string, options?: HarnessSendOptions, owner = "host:host") {
+  async send(id: string, text: string, options?: HarnessSendOptions, owner = "host:host") {
+    if (options?.nativeCommand === true && this.getSession(id, owner) && this.sessions.get(id)?.continuation)
+      throw nativeCommandNeedsContinuation();
     return this.runTurn(id, owner, options, (session, sendOptions, continuation) =>
       session.send(continuation ? continuation + "\n\n本轮用户消息：\n" + text : text, sendOptions));
   }
@@ -747,6 +754,7 @@ export class ChaseRuntime {
             text: "已切换到顺序池中的另一账号。" }, owner);
         }
         if (this.sessions.get(id) !== entry || entry.closing) throw notFound("Harness session closed before dispatch.");
+        if (options?.nativeCommand === true && entry.continuation) throw nativeCommandNeedsContinuation();
       }
       if (turn.cancelled) return interrupted();
       turn.dispatched = true;
