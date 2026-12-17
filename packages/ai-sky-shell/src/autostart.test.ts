@@ -1,10 +1,12 @@
 import * as assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
+import { existsSync } from "node:fs";
 import { access, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, symlink, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
 import { promisify } from "node:util";
 import { DesktopAutostart, isAutostartAllowed } from "./autostart.js";
 
@@ -148,6 +150,72 @@ test("refresh reloads the current executable without enabling opted-out preferen
     await writeFile(file, '{"enabled":false}');
   }
   assert.deepEqual(JSON.parse(await readFile(file, "utf8")), { enabled: false });
+});
+
+test("refresh waits for the old LaunchAgent daemon lock before bootstrapping", {
+  skip: !process.getuid, timeout: 3_000,
+}, async t => {
+  const { defaultHome } = await fixture(t);
+  const lock = join(defaultHome, "runtime", "daemon.lock");
+  await mkdir(dirname(lock), { recursive: true });
+  await writeFile(lock, JSON.stringify({ pid: process.pid, token: "old" }));
+
+  let release: Promise<void> | undefined;
+  const command = t.mock.fn(async (_file: string, args: string[]) => {
+    if (args[0] === "bootout") release = delay(75).then(() => rm(lock));
+    if (args[0] === "bootstrap") assert.equal(existsSync(lock), false);
+    return { stdout: args[0] === "list" ? `  "PID" = ${process.pid};` : "" };
+  });
+  const startup = new DesktopAutostart(defaultHome, process.execPath, command, "darwin");
+  t.mock.method(startup, "allowed", async () => true);
+  try {
+    await startup.refreshService();
+    assert.deepEqual(command.mock.calls.slice(-2).map(({ arguments: [, args] }) => args[0]), ["bootout", "bootstrap"]);
+  } finally {
+    await release;
+  }
+});
+
+test("refresh bootstraps a LaunchAgent without a PID while an unrelated daemon holds the lock", {
+  skip: !process.getuid, timeout: 3_000,
+}, async t => {
+  const { defaultHome } = await fixture(t);
+  const lock = join(defaultHome, "runtime", "daemon.lock");
+  await mkdir(dirname(lock), { recursive: true });
+  await writeFile(lock, JSON.stringify({ pid: process.pid, token: "other" }));
+  const command = t.mock.fn(async (_file: string, args: string[]) => {
+    if (args[0] === "bootstrap") assert.equal(existsSync(lock), true);
+    return { stdout: args[0] === "list" ? '  "LastExitStatus" = 0;' : "" };
+  });
+  const startup = new DesktopAutostart(defaultHome, process.execPath, command, "darwin");
+  t.mock.method(startup, "allowed", async () => true);
+  await startup.refreshService();
+  assert.deepEqual(command.mock.calls.slice(-2).map(({ arguments: [, args] }) => args[0]), ["bootout", "bootstrap"]);
+});
+
+test("Windows retries registration with the new executable after a failed lock wait", async t => {
+  const { defaultHome, osHome } = await fixture(t);
+  await mkdir(defaultHome);
+  const command = t.mock.fn(async (_file: string, _args: string[]) => ({ stdout: "" }));
+  const previous = new DesktopAutostart(defaultHome, join(osHome, "previous", "Hikoo.exe"), command, "win32");
+  await previous.ensure();
+
+  const xml = join(defaultHome, "desktop", "autostart-task.xml");
+  const previousDefinition = await readFile(xml, "utf8");
+  const lock = join(defaultHome, "runtime", "daemon.lock");
+  await mkdir(lock, { recursive: true });
+  const executable = join(osHome, "updated", "Hikoo.exe");
+  const current = new DesktopAutostart(defaultHome, executable, command, "win32");
+  command.mock.resetCalls();
+  await assert.rejects(current.ensure(), { code: "FORBIDDEN" });
+  assert.equal(await readFile(xml, "utf8"), previousDefinition);
+  assert.deepEqual(command.mock.calls.map(({ arguments: [, args] }) => args[0]), ["/End"]);
+
+  await rm(lock, { recursive: true });
+  command.mock.resetCalls();
+  await current.ensure();
+  assert.deepEqual(command.mock.calls.map(({ arguments: [, args] }) => args[0]), ["/End", "/Create", "/Change", "/Run"]);
+  assert.ok((await readFile(xml, "utf8")).includes("<Command>" + executable + "</Command>"));
 });
 
 test("ensure reloads a changed definition and uses the daemon entry from the target bundle", async t => {

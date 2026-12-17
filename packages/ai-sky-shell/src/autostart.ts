@@ -6,6 +6,7 @@ import { dirname, isAbsolute, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { failedPrecondition } from "@hikoo-core/ai-law-contracts";
+import { waitForDaemonLockRelease } from "@hikoo-core/ai-throne-runtime";
 import { SerialQueue, isPathWithin, readJsonFile, unpackedPath, writeJsonAtomic } from "@hikoo-core/ai-tide-core";
 
 const exec = promisify(execFile);
@@ -261,6 +262,12 @@ export class DesktopAutostart {
     return unpackedPath(fileURLToPath(new URL("./service-entry.mjs", import.meta.resolve("@hikoo-core/ai-throne-runtime"))));
   }
 
+  private async waitForStoppedDaemon(expectedPid?: number) {
+    const lock = join(this.home, "runtime", "daemon.lock");
+    if (!await waitForDaemonLockRelease(lock, { timeoutMs: 10_000, expectedPid }))
+      throw failedPrecondition("Hikoo 后台服务仍在退出，请稍后重试。");
+  }
+
   private async apply(enabled: boolean, refresh = false) {
     const args = enabled ? [this.executable, await this.serviceEntry(), "--throne-service", "--hikoo-home", this.home] : [];
     if (process.env.HIKOO_PRIVATE_HOME) args.push("--hikoo-private-home", process.env.HIKOO_PRIVATE_HOME);
@@ -286,8 +293,9 @@ export class DesktopAutostart {
       await this.command("launchctl", ["enable", job]);
       const loaded = await this.command("launchctl", ["list", this.label]).then(({ stdout }) => stdout, () => undefined);
       if (loaded !== undefined) {
-        if (!changed && !refresh && /^\s*"PID"\s*=\s*[1-9]\d*;/m.test(loaded)) return;
-        await this.bootout(this.label);
+        const pid = /^\s*"PID"\s*=\s*([1-9]\d*);/m.exec(loaded)?.[1];
+        if (!changed && !refresh && pid) return;
+        if (await this.bootout(this.label) && pid) await this.waitForStoppedDaemon(Number(pid));
       }
       await this.command("launchctl", ["bootstrap", domain, file]);
     } else if (this.platform === "linux") {
@@ -332,9 +340,10 @@ export class DesktopAutostart {
         xml(taskArgs) +
         "</Arguments></Exec></Actions></Task>";
       const f = join(this.home, "desktop", "autostart-task.xml");
-      const changed = await this.put(f, task);
+      const changed = task !== await readFile(f, "utf8").catch(absent);
       const reload = changed || refresh;
-      if (reload) await this.endTask();
+      if (reload && await this.endTask()) await this.waitForStoppedDaemon();
+      if (changed) await this.put(f, task);
       const exists = !reload && await this.command("schtasks.exe", ["/Query", "/TN", this.label]).then(
         () => true,
         () => false,

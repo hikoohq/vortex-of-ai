@@ -1,7 +1,7 @@
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { once } from "node:events";
-import { closeSync, constants } from "node:fs";
+import { closeSync, constants, type BigIntStats } from "node:fs";
 import { lstat, open, readFile, rm } from "node:fs/promises";
 import { connect } from "node:net";
 import { dirname, join } from "node:path";
@@ -20,7 +20,7 @@ import {
   type RpcCallContext,
   type RpcHandler,
 } from "@hikoo-core/ai-law-contracts";
-import { JsonRpcPeer, LineTransport, hikooEnv, unpackedPath, type CommunityMaterial, type CommunityPin } from "@hikoo-core/ai-tide-core";
+import { JsonRpcPeer, LineTransport, hikooEnv, isProcessAlive, unpackedPath, type CommunityMaterial, type CommunityPin } from "@hikoo-core/ai-tide-core";
 import { checkId, resolveHikooHome } from "@hikoo-core/ai-scroll-spec";
 import { servicePaths, type ServicePaths } from "./local-security.js";
 import { openDaemonStderrLog } from "./plugin-logger.js";
@@ -87,15 +87,51 @@ function resolveClientId(options: ConnectOptions): string {
   }
   return "cli/" + randomUUID();
 }
-function pidAlive(pid: number): boolean {
-  if (!Number.isInteger(pid) || pid <= 0) return false;
+const validPid = (value: unknown): value is number =>
+  typeof value === "number" && Number.isInteger(value) && value > 0;
+const validToken = (value: unknown): value is string => typeof value === "string" && value.length > 0;
+
+function parseDaemonLock(raw: string) {
+  if (!raw.trim()) return {};
   try {
-    process.kill(pid, 0);
-    return true;
-  } catch (e) {
-    return (e as NodeJS.ErrnoException).code === "EPERM";
+    const info: { pid?: unknown; token?: unknown; startedAt?: unknown } = JSON.parse(raw);
+    if (!info || typeof info !== "object" || Array.isArray(info)) return undefined;
+    return {
+      pid: validPid(info.pid) ? info.pid : undefined,
+      token: validToken(info.token) ? info.token : undefined,
+      startedAt: typeof info.startedAt === "number" ? info.startedAt : undefined,
+    };
+  } catch {
+    return undefined;
   }
 }
+
+export async function waitForDaemonLockRelease(
+  lockPath: string,
+  { timeoutMs = 15_000, pollMs = 50, expectedToken, expectedPid }:
+    { timeoutMs?: number; pollMs?: number; expectedToken?: string; expectedPid?: number } = {},
+): Promise<boolean> {
+  const previousPid = validPid(expectedPid) ? expectedPid : undefined;
+  const previousToken = validToken(expectedToken) ? expectedToken : undefined;
+  const deadline = performance.now() + timeoutMs;
+  for (;;) {
+    try {
+      if (!(await lstat(lockPath)).isFile()) throw forbidden("Unexpected daemon lock file.");
+      const current = parseDaemonLock(await readFile(lockPath, "utf8"));
+      const pid = current?.pid, token = current?.token;
+      if (previousToken !== undefined && token !== undefined && token !== previousToken) return true;
+      if (pid !== undefined && ((previousPid !== undefined && pid !== previousPid) || !isProcessAlive(pid))) return true;
+      if (previousPid !== undefined && !isProcessAlive(previousPid)) return true;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return true;
+      throw error;
+    }
+    const remaining = deadline - performance.now();
+    if (remaining <= 0) return false;
+    await delay(Math.min(pollMs, remaining));
+  }
+}
+
 function endpointAlive(endpoint: string, requireDefiniteAbsence = false): Promise<boolean> {
   return new Promise((done, reject) => {
     const s = connect(endpoint);
@@ -123,7 +159,25 @@ function endpointAlive(endpoint: string, requireDefiniteAbsence = false): Promis
     });
   });
 }
-async function removeStaleLock(lockPath: string, expectedToken?: string): Promise<boolean> {
+type LockIdentity = Pick<BigIntStats, "dev" | "ino"> & { token?: string };
+
+async function removeMatchingLock(lockPath: string, expected: LockIdentity): Promise<boolean> {
+  try {
+    const st = await lstat(lockPath, { bigint: true });
+    if (!st.isFile() || st.dev !== expected.dev || st.ino !== expected.ino) return false;
+    const info = parseDaemonLock(await readFile(lockPath, "utf8"));
+    if (info?.token !== expected.token) return false;
+    const current = await lstat(lockPath, { bigint: true });
+    if (current.dev !== st.dev || current.ino !== st.ino) return false;
+    await rm(lockPath, { force: true });
+    return true;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return true;
+    throw error;
+  }
+}
+
+async function removeStaleLock(lockPath: string, expected: LockIdentity): Promise<boolean> {
   const guard = lockPath + ".cleanup";
   let acquired = false;
   for (let i = 0; i < 2 && !acquired; i++) {
@@ -140,15 +194,7 @@ async function removeStaleLock(lockPath: string, expectedToken?: string): Promis
   }
   if (!acquired) return false;
   try {
-    const raw = await readFile(lockPath, "utf8").catch(() => undefined);
-    if (raw === undefined) return true;
-    let currentToken: string | undefined;
-    try {
-      currentToken = (JSON.parse(raw) as { token?: string }).token;
-    } catch {}
-    if (currentToken !== expectedToken) return false;
-    await rm(lockPath, { force: true });
-    return true;
+    return await removeMatchingLock(lockPath, expected);
   } finally {
     await rm(guard, { force: true }).catch(() => {});
   }
@@ -159,53 +205,45 @@ export async function takeDaemonLock(paths: ServicePaths): Promise<DaemonLock | 
   for (let attempt = 0; attempt < 3; attempt++) {
     try {
       const f = await open(paths.lock, constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY, 0o600);
+      let lockStat: BigIntStats;
       try {
         await f.writeFile(payload, "utf8");
+        lockStat = await f.stat({ bigint: true });
       } finally {
         await f.close();
       }
+      if (lockStat.nlink <= 0n) return undefined;
+      const current = await lstat(paths.lock, { bigint: true }).catch((error: NodeJS.ErrnoException) => {
+        if (error.code === "ENOENT") return undefined;
+        throw error;
+      });
+      if (!current?.isFile() || current.dev !== lockStat.dev || current.ino !== lockStat.ino) return undefined;
       let closed = false;
       return {
         async close() {
           if (closed) return;
           closed = true;
-          try {
-            const current = JSON.parse(await readFile(paths.lock, "utf8")) as { token?: string };
-            if (current.token === token) await rm(paths.lock, { force: true });
-          } catch {
-            // Lock already removed or replaced.
-          }
+          await removeMatchingLock(paths.lock, { dev: lockStat.dev, ino: lockStat.ino, token }).catch(() => {});
         },
       };
     } catch (e) {
       if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw e;
-      let stale = false;
-      let inspectedToken: string | undefined;
-      try {
-        const st = await lstat(paths.lock);
-        if (!st.isFile()) throw forbidden("Unexpected daemon lock file.");
-        const raw = await readFile(paths.lock, "utf8");
-        const info = raw.trim()
-          ? (JSON.parse(raw) as { pid?: number; token?: string; startedAt?: number })
-          : {};
-        inspectedToken = typeof info.token === "string" ? info.token : undefined;
-        const age = Date.now() - (typeof info.startedAt === "number" ? info.startedAt : st.mtimeMs);
-        if (typeof info.pid === "number") {
-          stale = !pidAlive(info.pid);
-        } else if (age > 15_000 && !(await endpointAlive(paths.endpoint))) {
-          stale = true;
-        }
-      } catch (err) {
-        if ((err as NodeJS.ErrnoException).code === "ENOENT") continue;
-        if (err instanceof SyntaxError) {
-          const st = await lstat(paths.lock).catch(() => undefined);
-          if (st && Date.now() - st.mtimeMs > 3_000) stale = true;
-        } else {
-          throw err;
-        }
+    }
+    try {
+      const st = await lstat(paths.lock, { bigint: true });
+      if (!st.isFile()) throw forbidden("Unexpected daemon lock file.");
+      const info = parseDaemonLock(await readFile(paths.lock, "utf8"));
+      const age = Date.now() - (info?.startedAt ?? Number(st.mtimeMs));
+      if (!info) {
+        if (age <= 3_000) return undefined;
+      } else if (info.pid !== undefined) {
+        if (isProcessAlive(info.pid)) return undefined;
+      } else if (age <= 15_000 || await endpointAlive(paths.endpoint)) {
+        return undefined;
       }
-      if (!stale) return undefined;
-      if (!(await removeStaleLock(paths.lock, inspectedToken))) return undefined;
+      if (!(await removeStaleLock(paths.lock, { dev: st.dev, ino: st.ino, token: info?.token }))) return undefined;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
     }
   }
   return undefined;
@@ -546,9 +584,13 @@ export class ThroneClient {
     method: string,
     params: Record<string, unknown> = {},
     timeoutMs?: number,
+    options?: { reconnect?: boolean },
   ): Promise<T> {
     if (this.closed) throw unavailable("Client closed.");
-    if (this.peer.isClosed) await this.reconnect();
+    if (this.peer.isClosed) {
+      if (options?.reconnect === false) throw unavailable("Connection closed.");
+      await this.reconnect();
+    }
     // Reconnect before a new request. Never retry a submitted call with an unknown outcome.
     const defaultTimeout =
       (method === "plugins.call" || method === "capabilities.call")

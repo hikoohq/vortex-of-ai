@@ -1,8 +1,9 @@
 import * as assert from "node:assert/strict";
+import { spawn } from "node:child_process";
 import { generateKeyPairSync } from "node:crypto";
 import { once } from "node:events";
 import { existsSync, writeFileSync } from "node:fs";
-import { mkdir, readFile, realpath, rename, writeFile } from "node:fs/promises";
+import { lstat, mkdir, readFile, realpath, rename, rm, utimes, writeFile } from "node:fs/promises";
 import { createRequire, syncBuiltinESMExports } from "node:module";
 import { createConnection, createServer } from "node:net";
 import { join } from "node:path";
@@ -13,8 +14,9 @@ import { MARKET_PLUGIN_ID, WORKSPACE_SERVICES_CHANGED_EVENT, type HarnessMcpServ
   type OfficialPrivilege, type RpcWindowKind, type WorkspaceServicesChangedEvent, type WorkspaceServicesRpc } from "@hikoo-core/ai-law-contracts";
 import { createWorkspace, removeResource, writeResource, type Catalog } from "@hikoo-core/ai-scroll-spec";
 import { isProcessAlive, JsonRpcPeer, LineTransport } from "@hikoo-core/ai-tide-core";
-import { DEFAULT_CONNECT_TIMEOUT_MS, protocolMajor, takeDaemonLock, ThroneClient } from "../client.js";
+import { DEFAULT_CONNECT_TIMEOUT_MS, protocolMajor, takeDaemonLock, ThroneClient, waitForDaemonLockRelease } from "../client.js";
 import { assertCorePolicy } from "../core-policy.js";
+import { startThroneDaemon } from "../daemon.js";
 import { servicePaths } from "../local-security.js";
 import { checkMcp } from "../mcp-check.js";
 import { bundledFakeAdapter, packRelease, sandbox, setTestEnv, temporaryDirectory, writePluginFixture } from "./daemon-fixture.js";
@@ -229,6 +231,48 @@ test("workspace service RPC and change events reach the host and both official l
   assert.deepEqual(JSON.parse(await readFile(join(f.home, "runtime", "ports.json"), "utf8")).leases, []);
 });
 
+test("a retiring daemon preserves the replacement socket, credentials and lock", {
+  skip: process.platform === "win32", timeout: 8_000,
+}, async t => {
+  const f = await sandbox(t), paths = await servicePaths(f.home);
+  const files = [paths.discovery, paths.hostToken, paths.lock];
+  const readArtifacts = () => Promise.all(files.map(file => readFile(file, "utf8")));
+  const old = await f.start({ version: "1.0.0" });
+  const oldSocket = await lstat(paths.endpoint, { bigint: true });
+  const [oldDiscovery, oldHost] = await readArtifacts();
+  await rm(paths.lock);
+
+  const replacement = await startThroneDaemon({ home: f.home, version: "1.0.1" });
+  assert.ok(replacement);
+  try {
+    const socket = await lstat(paths.endpoint, { bigint: true });
+    const artifacts = await readArtifacts();
+    assert.notDeepEqual([socket.dev, socket.ino], [oldSocket.dev, oldSocket.ino]);
+    assert.equal(socket.mode & 0o777n, 0o600n);
+    assert.notEqual(JSON.parse(artifacts[0]).token, JSON.parse(oldDiscovery).token);
+    assert.notEqual(JSON.parse(artifacts[1]).token, JSON.parse(oldHost).token);
+
+    await old.stop();
+    const currentSocket = await lstat(paths.endpoint, { bigint: true });
+    assert.deepEqual([currentSocket.dev, currentSocket.ino], [socket.dev, socket.ino]);
+    assert.deepEqual(await readArtifacts(), artifacts);
+    for (const role of ["control", "cli"] as const) {
+      const client = await ThroneClient.connect({ home: f.home, role, existingOnly: true });
+      try {
+        assert.equal((await client.request<{ version: string }>("daemon.status")).version, "1.0.1");
+      } finally {
+        client.close();
+      }
+    }
+
+    await replacement.stop();
+    for (const file of [paths.endpoint, ...files])
+      await assert.rejects(lstat(file), { code: "ENOENT" });
+  } finally {
+    await replacement.stop();
+  }
+});
+
 test("daemon locking recovers a stale lock and yields exactly one live owner", async (t) => {
   const f = await sandbox(t), paths = await servicePaths(f.home);
   await mkdir(paths.runtime, { recursive: true });
@@ -240,6 +284,140 @@ test("daemon locking recovers a stale lock and yields exactly one live owner", a
   const current = JSON.parse(await readFile(paths.lock, "utf8"));
   assert.equal(current.pid, process.pid);
   assert.notEqual(current.token, "dead-lock");
+});
+
+test("a stale empty lock cannot authorize removal of a replacement lock", async t => {
+  const f = await sandbox(t), paths = await servicePaths(f.home);
+  const pending = join(paths.runtime, "pending.lock");
+  const old = new Date(Date.now() - 20_000);
+  await writeFile(paths.lock, "");
+  await utimes(paths.lock, old, old);
+  await writeFile(pending, "");
+  const replacement = await lstat(pending, { bigint: true });
+
+  const fs = createRequire(import.meta.url)("node:fs/promises") as typeof import("node:fs/promises");
+  const read = fs.readFile;
+  let replaced = false;
+  const spy = t.mock.method(fs, "readFile", async (...args: Parameters<typeof read>) => {
+    const contents = await read(...args);
+    if (!replaced && args[0] === paths.lock) {
+      await rename(pending, paths.lock);
+      replaced = true;
+    }
+    return contents;
+  });
+  syncBuiltinESMExports();
+  try {
+    assert.equal(await takeDaemonLock(paths), undefined);
+  } finally {
+    spy.mock.restore();
+    syncBuiltinESMExports();
+  }
+  const current = await lstat(paths.lock, { bigint: true });
+  assert.deepEqual([current.dev, current.ino], [replacement.dev, replacement.ino]);
+  assert.equal(await readFile(paths.lock, "utf8"), "");
+});
+
+test("a delayed lock writer abandons startup after another daemon takes ownership", {
+  skip: process.platform === "win32", timeout: 8_000,
+}, async t => {
+  const f = await sandbox(t), paths = await servicePaths(f.home);
+  const fs = createRequire(import.meta.url)("node:fs/promises") as typeof import("node:fs/promises");
+  const open = fs.open;
+  let markCreated!: () => void, resume!: () => void;
+  const created = new Promise<void>(resolve => { markCreated = resolve; });
+  const resumeWriting = new Promise<void>(resolve => { resume = resolve; });
+  let paused = false;
+  const spy = t.mock.method(fs, "open", async (...args: Parameters<typeof open>) => {
+    const file = await open(...args);
+    if (!paused && args[0] === paths.lock) {
+      paused = true;
+      markCreated();
+      await resumeWriting;
+    }
+    return file;
+  });
+  syncBuiltinESMExports();
+  const delayed = startThroneDaemon({ home: f.home, version: "1.0.0" });
+  try {
+    await Promise.race([created, delayed]);
+    const stale = new Date(Date.now() - 20_000);
+    await utimes(paths.lock, stale, stale);
+    await f.start({ version: "1.0.1" });
+    const files = [paths.discovery, paths.hostToken, paths.lock];
+    const published = await Promise.all(files.map(file => readFile(file, "utf8")));
+    const socket = await lstat(paths.endpoint, { bigint: true });
+
+    resume();
+    assert.equal(await delayed, undefined);
+
+    const current = await lstat(paths.endpoint, { bigint: true });
+    assert.deepEqual([current.dev, current.ino], [socket.dev, socket.ino]);
+    assert.deepEqual(await Promise.all(files.map(file => readFile(file, "utf8"))), published);
+    const control = await f.connect("control");
+    assert.equal((await control.request<{ version: string }>("daemon.status")).version, "1.0.1");
+  } finally {
+    resume();
+    spy.mock.restore();
+    syncBuiltinESMExports();
+    await delayed.then(daemon => daemon?.stop(), () => {});
+  }
+});
+
+test("a disconnected shell does not reconnect to deliver shutdown to the replacement daemon", {
+  skip: process.platform === "win32", timeout: 8_000,
+}, async t => {
+  const f = await sandbox(t), paths = await servicePaths(f.home);
+  const old = await f.start({ version: "1.0.0" });
+  const shell = await f.connect("shell");
+  await rm(paths.lock);
+  const replacement = await startThroneDaemon({ home: f.home, version: "1.0.1" });
+  assert.ok(replacement);
+  try {
+    const shutdown = new Promise<unknown>((resolve, reject) => {
+      const off = shell.onEvent(topic => {
+        if (topic !== "throne.disconnected") return;
+        off();
+        shell.request("daemon.shutdown", {}, 1_000, { reconnect: false }).then(resolve, reject);
+      });
+    });
+    await Promise.all([
+      assert.rejects(shutdown, { code: "UNAVAILABLE", message: "Connection closed." }),
+      old.stop(),
+    ]);
+    shell.close();
+    const control = await f.connect("control");
+    assert.equal((await control.request<{ version: string }>("daemon.status")).version, "1.0.1");
+  } finally {
+    await replacement.stop();
+  }
+});
+
+test("the daemon lock wait detects release, exit, replacement and timeout", async t => {
+  const f = await sandbox(t), { lock } = await servicePaths(f.home);
+  const wait = (options?: { expectedPid?: number; expectedToken?: string }) =>
+    waitForDaemonLockRelease(lock, { timeoutMs: 50, pollMs: 5, ...options });
+  assert.equal(await wait(), true);
+
+  const child = spawn(process.execPath, ["-e", ""]);
+  await once(child, "exit");
+  await writeFile(lock, JSON.stringify({ pid: child.pid, token: "previous" }));
+  assert.equal(await wait(), true);
+  await writeFile(lock, JSON.stringify({ pid: process.pid, token: "current" }));
+  assert.equal(await wait({ expectedToken: "previous", expectedPid: process.pid }), true);
+  assert.equal(await wait({ expectedPid: child.pid }), true);
+  assert.equal(await wait({ expectedToken: "current", expectedPid: process.pid }), false);
+  assert.equal(await wait({ expectedToken: "", expectedPid: -1 }), false);
+  await writeFile(lock, JSON.stringify({ pid: 0, token: "current" }));
+  assert.equal(await wait({ expectedToken: "current", expectedPid: 0 }), false);
+  await writeFile(lock, JSON.stringify({ pid: process.pid, token: "" }));
+  assert.equal(await wait({ expectedToken: "current", expectedPid: process.pid }), false);
+
+  const [released] = await Promise.all([
+    waitForDaemonLockRelease(lock, { timeoutMs: 1_000, pollMs: 5 }),
+    delay(25).then(() => rm(lock)),
+  ]);
+  assert.equal(released, true);
 });
 
 test("daemon auto-start distinguishes early exit from a readiness timeout", async t => {

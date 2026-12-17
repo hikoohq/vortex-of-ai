@@ -11,7 +11,7 @@ if (process.argv.includes("--throne-service")) {
 } else {
   const { resolveHikooHome } = await import("@hikoo-core/ai-scroll-spec");
   const { isVortexError } = await import("@hikoo-core/ai-law-contracts");
-  const { servicePaths, ThroneClient } = await import("@hikoo-core/ai-throne-runtime");
+  const { servicePaths, ThroneClient, waitForDaemonLockRelease } = await import("@hikoo-core/ai-throne-runtime");
   const { bundledPluginsDirectory, ensureMacLoginShellPath, writeJsonAtomic } = await import("@hikoo-core/ai-tide-core");
   await ensureMacLoginShellPath();
   const {
@@ -94,28 +94,29 @@ if (process.argv.includes("--throne-service")) {
   let client, tray;
   let restarting = false;
   let quitting = false;
-  const discoveryFile = join(home, "runtime", "daemon.json");
   const lockFile = join(home, "runtime", "daemon.lock");
-  async function waitDaemonStopped(timeoutMs = 5000) {
-    const deadline = Date.now() + timeoutMs;
-    while (Date.now() < deadline) {
-      if (!existsSync(discoveryFile) && !existsSync(lockFile)) return;
-      await new Promise((resolve) => setTimeout(resolve, 60));
-    }
-  }
   async function performRestart() {
     if (restarting) return;
     restarting = true;
     try {
-      await client?.request("daemon.shutdown").catch(() => {});
-      await waitDaemonStopped(5000);
-    } finally {
-      tray?.destroy();
+      let lock;
+      try { lock = JSON.parse(readFileSync(lockFile, "utf8")); } catch {}
+      await client?.request("daemon.shutdown", {}, 5_000, { reconnect: false }).catch(() => {});
       client?.close();
-      app.releaseSingleInstanceLock();
-      app.relaunch({ args: process.argv.slice(1).filter((arg) => arg !== "--background") });
-      app.exit(0);
+      const released = await waitForDaemonLockRelease(lockFile, {
+        expectedPid: lock?.pid,
+        expectedToken: lock?.token,
+      });
+      if (!released) throw Error("The Hikoo daemon lock was not released in time.");
+    } catch (error) {
+      console.error("[sky:desktop] Could not restart:", error);
+      app.quit();
+      return;
     }
+    tray?.destroy();
+    app.releaseSingleInstanceLock();
+    app.relaunch({ args: process.argv.slice(1).filter((arg) => arg !== "--background") });
+    app.exit(0);
   }
   const startup = standalonePlugin ? undefined : new DesktopAutostart(home, process.execPath);
   const loadDesktopIcon = (filename) => {

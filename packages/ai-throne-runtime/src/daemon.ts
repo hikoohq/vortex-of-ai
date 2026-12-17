@@ -1,5 +1,5 @@
 import { randomBytes, randomUUID } from "node:crypto";
-import { chmod, lstat, readFile, rm, stat } from "node:fs/promises";
+import { chmod, lstat, readFile, rename, rm, stat } from "node:fs/promises";
 import { createServer, type Socket } from "node:net";
 import { dirname, isAbsolute, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -71,6 +71,23 @@ function isDroppableStreamEvent(topic: string, payload: unknown): boolean {
   if (topic !== "harness.session.event") return false;
   const eventType = (payload as { event?: { type?: unknown } } | null)?.event?.type;
   return typeof eventType === "string" && DROPPABLE_HARNESS_EVENT_TYPES.has(eventType);
+}
+
+function ignoreMissing(error: NodeJS.ErrnoException) {
+  if (error.code !== "ENOENT") throw error;
+}
+
+async function removeIfOwnedJson(file: string, matches: (data: Record<string, unknown>) => boolean) {
+  try {
+    const st = await lstat(file, { bigint: true });
+    if (!st.isFile()) return;
+    const data = await readJsonFile<Record<string, unknown>>(file);
+    if (!data || typeof data !== "object" || Array.isArray(data) || !matches(data)) return;
+    const current = await lstat(file, { bigint: true });
+    if (current.dev === st.dev && current.ino === st.ino) await rm(file, { force: true });
+  } catch (error) {
+    if (!(error instanceof SyntaxError)) ignoreMissing(error as NodeJS.ErrnoException);
+  }
 }
 
 export async function startThroneDaemon(
@@ -185,6 +202,17 @@ export async function startThroneDaemon(
   const closed = new Promise<void>((done) => {
     acknowledgeStop = done;
   });
+  const token = randomBytes(32).toString("hex"), hostToken = randomBytes(32).toString("hex");
+  let boundSocket: { dev: bigint; ino: bigint } | undefined;
+  const cleanupOwnedArtifacts = async () => {
+    if (boundSocket) {
+      const current = await lstat(paths.endpoint, { bigint: true }).catch(ignoreMissing);
+      if (current && current.isSocket() && current.dev === boundSocket.dev && current.ino === boundSocket.ino)
+        await rm(paths.endpoint, { force: true });
+    }
+    await removeIfOwnedJson(paths.discovery, data => data.token === token && data.pid === process.pid);
+    await removeIfOwnedJson(paths.hostToken, data => data.token === hostToken);
+  };
   let stopping: Promise<void> | undefined;
   const stop = () =>
     (stopping ??= (async () => {
@@ -196,16 +224,17 @@ export async function startThroneDaemon(
       if (service.listening) await new Promise<void>((done) => service.close(() => done()));
       try {
         try {
-          try { await chase.shutdown(); }
-          finally { await resources?.dispose(); }
+          try {
+            try { await cleanupOwnedArtifacts(); }
+            finally { await chase.shutdown(); }
+          } finally { await resources?.dispose(); }
         } finally { await memberKeys?.close(); }
       } finally {
-        try { await runtime.stopAll(); await rm(paths.discovery, { force: true }); await rm(paths.hostToken, { force: true }); }
+        try { await runtime.stopAll(); }
         finally { await lock.close(); acknowledgeStop(); }
       }
     })());
   try {
-    const token = randomBytes(32).toString("hex"), hostToken = randomBytes(32).toString("hex");
     const vault = await SecretVault.open(paths.privateRoot);
     let official = options.officialKey;
     if (!official) {
@@ -767,24 +796,23 @@ export async function startThroneDaemon(
         return { installed };
       }, true);
     });
-    if (process.platform === "win32") {
-      await new Promise<void>((ok, fail) => {
-        service.once("error", fail);
-        service.listen(paths.endpoint, ok);
+    // libuv unlinks the path passed to listen() when closing a Unix socket.
+    const bindPath = process.platform === "win32" ? paths.endpoint
+      : join(dirname(paths.endpoint), ".s" + randomBytes(3).toString("hex"));
+    await new Promise<void>((ok, fail) => {
+      service.once("error", fail);
+      service.listen(bindPath, () => {
+        service.off("error", fail);
+        ok();
       });
-    } else {
-      try {
-        const st = await lstat(paths.endpoint);
-        if (!st.isSocket()) throw forbidden("Unexpected local socket file.");
-        await rm(paths.endpoint);
-      } catch (e) {
-        if ((e as NodeJS.ErrnoException).code !== "ENOENT") throw e;
-      }
-      await new Promise<void>((ok, fail) => {
-        service.once("error", fail);
-        service.listen(paths.endpoint, ok);
-      });
-      await chmod(paths.endpoint, 0o600);
+    });
+    if (process.platform !== "win32") {
+      await chmod(bindPath, 0o600);
+      const st = await lstat(bindPath, { bigint: true });
+      const current = await lstat(paths.endpoint).catch(ignoreMissing);
+      if (current && !current.isSocket()) throw forbidden("Unexpected local socket file.");
+      await rename(bindPath, paths.endpoint);
+      boundSocket = { dev: st.dev, ino: st.ino };
     }
     // The host token goes first, so a client that finds the discovery record also finds the token.
     await writeJsonAtomic(paths.hostToken, { token: hostToken }, { mode: 0o600 });
