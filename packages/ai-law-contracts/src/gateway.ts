@@ -2,6 +2,26 @@ import type { GatewayProtocol } from "./harness.js";
 import type { EgressPreset } from "./network.js";
 import type { QuotaMetadata, QuotaSource, QuotaState, QuotaUnit, QuotaWindow } from "./quota.js";
 
+export const PROVIDER_UPSTREAM_PROTOCOLS = [
+  "openai-chat",
+  "openai-responses",
+  "anthropic-messages",
+  "google-gemini",
+] as const;
+
+export type ProviderUpstreamProtocol = (typeof PROVIDER_UPSTREAM_PROTOCOLS)[number];
+
+export function isProviderUpstreamProtocol(value: unknown): value is ProviderUpstreamProtocol {
+  return typeof value === "string"
+    && (PROVIDER_UPSTREAM_PROTOCOLS as readonly string[]).includes(value);
+}
+
+export function isExecutableGatewayProtocol(value: unknown): value is GatewayProtocol {
+  return value === "openai-chat"
+    || value === "openai-responses"
+    || value === "anthropic-messages";
+}
+
 export const GATEWAY_PROVIDER_ADAPTER_CAPABILITY = "gateway.provider-adapter" as const;
 
 export const GATEWAY_PROVIDER_ADAPTER_METHODS = [
@@ -34,6 +54,8 @@ export interface ProviderAdapterInfo {
   supportedProtocols: GatewayProtocol[];
   defaultUpstreamUrl?: string;
   protocolUpstreamUrls?: Partial<Record<GatewayProtocol, string>>;
+  /** Base URLs for the adapter's native upstream protocols. */
+  upstreamProtocolUrls?: Partial<Record<ProviderUpstreamProtocol, string>>;
   regionalEndpoints?: ProviderRegionalEndpoint[];
   defaultEnabledProtocols?: GatewayProtocol[];
   quotaMode?: ProviderQuotaMode;
@@ -45,6 +67,22 @@ export interface ProviderAdapterInfo {
   defaultHeaders?: Record<string, string>;
   capabilities: ProviderAdapterCapabilities;
   egress?: EgressPreset;
+}
+
+export interface ProviderAdapterGatewaySnapshot {
+  id: string;
+  name: string;
+  protocol: GatewayProtocol;
+  upstreamUrl: string;
+  authMode: "api-key" | "none" | "subscription";
+  adapter?: string;
+  defaultModel?: string;
+}
+
+export interface ProviderAdapterHttpResponse {
+  status: number;
+  headers: Record<string, string>;
+  body: string;
 }
 
 export interface ProviderRequestPlan {
@@ -61,6 +99,9 @@ export interface GatewayRemoteModel {
   ownedBy?: string;
   contextLength?: number;
   maxOutputTokens?: number;
+  recommendedProtocol?: ProviderUpstreamProtocol;
+  supportedProtocols?: readonly ProviderUpstreamProtocol[];
+  reasoningEfforts?: readonly string[];
 }
 
 export interface ProviderModelListParseResult {
