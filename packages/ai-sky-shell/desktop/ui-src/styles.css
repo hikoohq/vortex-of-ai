@@ -1114,9 +1114,18 @@ body {
 
 .hikoo-onboard-head-actions {
   display: inline-flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: var(--sp-space-2, 8px);
+  justify-content: flex-end;
+  gap: 6px var(--sp-space-2, 8px);
   flex: none;
+  margin-left: auto;
+  max-width: 100%;
+}
+
+.sp-button--quiet.hikoo-onboard-suppress-btn {
+  --sp-button-ink: var(--sp-ink-3);
+  font-weight: 500;
 }
 
 .hikoo-onboard-body {
@@ -1667,6 +1676,11 @@ body {
 @media (max-width: 639px) {
   .hikoo-onboard {
     padding: var(--sp-space-3, 12px);
+  }
+
+  .hikoo-onboard-head-actions {
+    margin-left: 0;
+    justify-content: flex-start;
   }
 }
 

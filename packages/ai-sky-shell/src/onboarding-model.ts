@@ -16,6 +16,7 @@ export interface StoredOnboardingState {
   collapsed?: boolean;
   dismissed?: boolean;
   completed?: boolean;
+  suppressAutoOpen?: boolean;
   version?: number;
 }
 
@@ -26,11 +27,12 @@ export function parseStoredOnboardingState(raw: string | null | undefined): Stor
   try {
     const parsed: unknown = JSON.parse(raw);
     if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
-    const { collapsed, dismissed, completed, version } = parsed as Record<string, unknown>;
+    const { collapsed, dismissed, completed, suppressAutoOpen, version } = parsed as Record<string, unknown>;
     return {
       ...(typeof collapsed === "boolean" && { collapsed }),
       ...(typeof dismissed === "boolean" && { dismissed }),
       ...(typeof completed === "boolean" && { completed }),
+      ...(typeof suppressAutoOpen === "boolean" && { suppressAutoOpen }),
       ...(typeof version === "number" && Number.isSafeInteger(version) && { version }),
     };
   } catch {
@@ -42,13 +44,13 @@ export function serializeOnboardingState(state: StoredOnboardingState): string {
   return JSON.stringify(state);
 }
 
-export function shouldAutoOpenOnboarding({ loaded, trustedHarnessCount, stored }: {
+export function shouldAutoOpenOnboarding({ loaded, trustedHarnessCount, gatewayCount, stored }: {
   loaded: boolean;
   trustedHarnessCount: number;
+  gatewayCount: number;
   stored: StoredOnboardingState;
 }): boolean {
-  return loaded && trustedHarnessCount === 0 &&
-    stored.collapsed !== true && stored.dismissed !== true && stored.completed !== true;
+  return loaded && trustedHarnessCount === 0 && gatewayCount === 0 && stored.suppressAutoOpen !== true;
 }
 
 export function resolveInitialOnboardingStep(trustedHarnessCount: number): OnboardingStepId {

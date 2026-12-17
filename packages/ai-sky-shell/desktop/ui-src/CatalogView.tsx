@@ -40,8 +40,10 @@ import {
 } from "./types.js";
 
 export interface CatalogViewProps {
+  active?: boolean;
   tools: readonly ToolEntry[];
   resources: readonly ResourceItem[];
+  resourcesLoaded?: boolean;
   pluginInventory?: PluginInventory | null;
   refreshKey?: number;
   hubError: string;
@@ -92,8 +94,10 @@ function writeStoredOnboarding(next: StoredOnboardingState): void {
 }
 
 export function CatalogView({
+  active = true,
   tools,
   resources,
+  resourcesLoaded = true,
   pluginInventory = null,
   refreshKey = 0,
   hubError,
@@ -119,9 +123,14 @@ export function CatalogView({
   const [manualOpen, setManualOpen] = useState<boolean | null>(null);
   const [reopenStep, setReopenStep] = useState<OnboardingStepId>(1);
   const guideTriggerWrapRef = useRef<HTMLSpanElement | null>(null);
+  const prevActiveRef = useRef(active);
 
   const harnessResourceCount = useMemo(
     () => resources.filter((item) => item.kind === "harness").length,
+    [resources],
+  );
+  const gatewayCount = useMemo(
+    () => resources.filter((item) => item.kind === "gateway").length,
     [resources],
   );
   const pluginCount = pluginInventory?.plugins.filter((item) => item.source !== "available").length ?? 0;
@@ -198,48 +207,62 @@ export function CatalogView({
   const trustedHarnessCount = harnessOverview.loaded
     ? harnessOverview.harnesses.filter((item) => item.available && item.granted).length
     : harnessResourceCount;
+  const onboardingDataLoaded = harnessOverview.loaded && resourcesLoaded;
 
   const autoOpen = shouldAutoOpenOnboarding({
-    loaded: harnessOverview.loaded,
+    loaded: onboardingDataLoaded,
     trustedHarnessCount,
+    gatewayCount,
     stored: storedOnboarding,
   });
 
-  // Once first-launch auto-open triggers, keep the wizard open in this session so
-  // completing Step 1 trust transitions smoothly into Step 2 instead of closing early.
+  // Once auto-open triggers on the active catalog page, keep the wizard open in this session
+  // so completing Step 1 trust transitions smoothly into Step 2 instead of closing early.
   useEffect(() => {
-    if (autoOpen && manualOpen === null) {
+    if (active && autoOpen && manualOpen === null) {
       setReopenStep(1);
       setManualOpen(true);
     }
-  }, [autoOpen, manualOpen]);
+  }, [active, autoOpen, manualOpen]);
 
-  const wizardOpen = manualOpen !== null ? manualOpen : autoOpen;
+  // Leaving the catalog collapses the wizard for this session so returning after configuring
+  // an engine or gateway does not re-open a stale popover over the catalog.
+  useEffect(() => {
+    const wasActive = prevActiveRef.current;
+    prevActiveRef.current = active;
+    if (wasActive && !active && manualOpen === true) {
+      setManualOpen(false);
+    }
+  }, [active, manualOpen]);
+
+  const wizardOpen = active && (manualOpen !== null ? manualOpen : autoOpen);
   const initialWizardStep: OnboardingStepId =
     manualOpen === true ? reopenStep : resolveInitialOnboardingStep(trustedHarnessCount);
 
   const handleToggleWizard = useCallback(() => {
     if (wizardOpen) {
-      const next: StoredOnboardingState = { ...storedOnboarding, collapsed: true, dismissed: true, version: 2 };
-      writeStoredOnboarding(next);
-      setStoredOnboarding(next);
       setManualOpen(false);
       return;
     }
     setReopenStep(resolveInitialOnboardingStep(trustedHarnessCount));
     setManualOpen(true);
-  }, [storedOnboarding, trustedHarnessCount, wizardOpen]);
+  }, [trustedHarnessCount, wizardOpen]);
 
   const handleDismissWizard = useCallback(() => {
-    const next: StoredOnboardingState = { ...storedOnboarding, collapsed: true, dismissed: true, version: 2 };
+    setManualOpen(false);
+    guideTriggerWrapRef.current?.querySelector<HTMLButtonElement>("button")?.focus();
+  }, []);
+
+  const handleSuppressAutoOpen = useCallback(() => {
+    const next: StoredOnboardingState = { ...storedOnboarding, suppressAutoOpen: true, version: 3 };
     writeStoredOnboarding(next);
     setStoredOnboarding(next);
     setManualOpen(false);
     guideTriggerWrapRef.current?.querySelector<HTMLButtonElement>("button")?.focus();
   }, [storedOnboarding]);
 
-  // The guide floats under its trigger instead of pushing the catalog down. Escape closes it;
-  // outside clicks do not, so its own dropdown and folder picker keep working.
+  // The guide floats under its trigger instead of pushing the catalog down. Escape closes it
+  // for the current session; outside clicks do not, so its own dropdown and folder picker keep working.
   const { anchorRef: wizardAnchorRef, popoverRef: wizardPopoverRef } = useAnchoredPopover<
     HTMLSpanElement,
     HTMLDivElement
@@ -260,7 +283,7 @@ export function CatalogView({
 
   const handleCompleteAndNavigate = useCallback(
     (target: OnboardingScenarioTarget) => {
-      const next: StoredOnboardingState = { ...storedOnboarding, collapsed: true, completed: true, version: 2 };
+      const next: StoredOnboardingState = { ...storedOnboarding, completed: true, version: 3 };
       writeStoredOnboarding(next);
       setStoredOnboarding(next);
       setManualOpen(false);
@@ -279,6 +302,7 @@ export function CatalogView({
   }, [onRefresh]);
 
   const handleOpenPathManager = useCallback(() => {
+    setManualOpen(false);
     const slot = slotForPageId("plugin-hikoo-path-of-ai");
     if (slot && isSlotInstalled(slot, tools)) {
       onGotoPage("plugin-hikoo-path-of-ai", { action: "scan" });
@@ -287,7 +311,13 @@ export function CatalogView({
     }
   }, [onGotoPage, onOpenSettingsHarness, tools]);
 
+  const handleOpenPlugins = useCallback(() => {
+    setManualOpen(false);
+    onOpenMarketInstalled();
+  }, [onOpenMarketInstalled]);
+
   const handleOpenGate = useCallback(() => {
+    setManualOpen(false);
     if (installedPageIds.has("plugin-hikoo-gate-of-ai")) {
       onGotoPage("plugin-hikoo-gate-of-ai");
     } else {
@@ -314,7 +344,7 @@ export function CatalogView({
                   open={wizardOpen}
                   onToggle={handleToggleWizard}
                   label={tr("sky.catalog.quickGuide", "新手指引")}
-                  attention={harnessOverview.loaded && trustedHarnessCount === 0}
+                  attention={onboardingDataLoaded && trustedHarnessCount === 0 && gatewayCount === 0}
                 />
               </span>
             </div>
@@ -364,13 +394,16 @@ export function CatalogView({
                 initialStep={initialWizardStep}
                 harnesses={harnessOverview.harnesses}
                 adapters={harnessOverview.adapters}
+                gatewayCount={gatewayCount}
+                autoOpenSuppressed={storedOnboarding.suppressAutoOpen === true}
                 installedAdapterCount={installedAdapterCount}
                 installedPageIds={installedPageIds}
                 onDismiss={handleDismissWizard}
+                onSuppressAutoOpen={handleSuppressAutoOpen}
                 onCompleteAndNavigate={handleCompleteAndNavigate}
                 onHarnessesChanged={handleHarnessesChanged}
                 onOpenPathManager={handleOpenPathManager}
-                onOpenPlugins={onOpenMarketInstalled}
+                onOpenPlugins={handleOpenPlugins}
                 onOpenGate={handleOpenGate}
               />
             </div>

@@ -190,6 +190,8 @@ export const SKY_MESSAGES: MessageBundle = {
   "sky.onboarding.step1Label": { "zh-CN": "连上你的 AI 工具", en: "Connect your AI tools" },
   "sky.onboarding.step2Label": { "zh-CN": "挑一件事开始", en: "Pick something to start" },
   "sky.onboarding.skip": { "zh-CN": "稍后再说", en: "Skip for now" },
+  "sky.onboarding.suppressAutoOpen": { "zh-CN": "不再自动弹出", en: "Don't show automatically" },
+  "sky.onboarding.suppressAutoOpenTitle": { "zh-CN": "下次启动不再自动弹出，仍可随时点击「新手指引」重新打开", en: "Stop showing automatically at startup. You can reopen Getting Started anytime." },
   "sky.onboarding.collapse": { "zh-CN": "收起", en: "Close" },
   "sky.onboarding.step1Title": { "zh-CN": "连上你电脑里已装的 AI 工具", en: "Connect an AI tool on this computer" },
   "sky.onboarding.step1Desc": { "zh-CN": "勾选要用的工具，点「信任并启用」。信任就是允许 Hikoo 启动这个程序，请确认下面的程序位置是你自己装的那个。工具里已登录的账号会直接沿用，不用另填 API Key。", en: "Check the tools you want and click Trust & enable. Trusting a tool lets Hikoo launch it, so make sure each location below is the program you installed. Hikoo uses the account you already signed in with — no API key needed." },

@@ -685,14 +685,20 @@ test("expanding the DOM fallback transfers its draft and leaves a blank draft wh
     await toggle();
     const draft = "需转交到完整反馈页后再补充细节。";
     const fallback = () => element(document.body, "data-mode", "fallback");
+    assert.equal(element(fallback(), "data-field", "quick-feedback-public-issue").checked, true);
     await writeDescription(fallback(), draft);
     await click(fallback(), "expand");
     assert.ok(document.body.findAll(el => el.tagName === "TEXTAREA").some(el => el.value === draft));
+    const fullCheckboxes = document.body.findAll(
+      el => el.tagName === "INPUT" && (el.getAttribute("type") === "checkbox" || el.type === "checkbox"),
+    );
+    assert.equal(fullCheckboxes[1]?.checked, true, "handed-off FeedbackView must keep public Issue checked in online mode");
 
     await emit("shell.navigate", { pageId: "settings" });
     now += QUICK_FEEDBACK_TOGGLE_COOLDOWN_MS + 1;
     await toggle();
     assert.equal(descriptionField(fallback()).value, "");
+    assert.equal(element(fallback(), "data-field", "quick-feedback-public-issue").checked, true);
   });
 });
 

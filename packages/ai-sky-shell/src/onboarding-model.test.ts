@@ -48,19 +48,22 @@ function candidate(overrides: Partial<OnboardingCandidateItem> = {}): Onboarding
   };
 }
 
-test("auto-open honors old collapse state and skip/completion; manual entry uses available trust", () => {
+test("auto-open requires 0 trusted harnesses and 0 gateways unless suppressAutoOpen is persisted", () => {
   const legacy = parseStoredOnboardingState('{"collapsed":true,"checkedIds":["step-cli"]}');
   assert.deepEqual(legacy, { collapsed: true });
-  const state = { dismissed: true, completed: false, version: 1 };
+  const state = { dismissed: true, completed: false, suppressAutoOpen: true, version: 3 };
   assert.deepEqual(parseStoredOnboardingState(serializeOnboardingState(state)), state);
   assert.deepEqual(parseStoredOnboardingState("broken"), {});
-  const firstRun = { loaded: true, trustedHarnessCount: 0, stored: {} };
+  const firstRun = { loaded: true, trustedHarnessCount: 0, gatewayCount: 0, stored: {} };
   assert.equal(shouldAutoOpenOnboarding(firstRun), true);
-  for (const stored of [legacy, state, { completed: true }]) {
-    assert.equal(shouldAutoOpenOnboarding({ ...firstRun, stored }), false);
+  // Scheme A: legacy collapsed/dismissed/completed do not permanently block re-entry when still at 0 engines & 0 gateways.
+  for (const stored of [legacy, { dismissed: true, version: 2 }, { completed: true }]) {
+    assert.equal(shouldAutoOpenOnboarding({ ...firstRun, stored }), true);
   }
+  assert.equal(shouldAutoOpenOnboarding({ ...firstRun, stored: { suppressAutoOpen: true, version: 3 } }), false);
   assert.equal(shouldAutoOpenOnboarding({ ...firstRun, loaded: false }), false);
   assert.equal(shouldAutoOpenOnboarding({ ...firstRun, trustedHarnessCount: 1 }), false);
+  assert.equal(shouldAutoOpenOnboarding({ ...firstRun, gatewayCount: 1 }), false);
   assert.equal(resolveInitialOnboardingStep(0), 1);
   assert.equal(resolveInitialOnboardingStep(1), 2);
 });
@@ -358,7 +361,11 @@ test("CatalogOnboardingWizard renders previous and current paths for changed can
   try {
     await build({
       stdin: {
-        contents: 'export { CatalogOnboardingWizard } from "./CatalogOnboardingWizard.tsx";\nexport { registerSkyI18n } from "./i18n.ts";\n',
+        contents: [
+          'export { CatalogOnboardingWizard } from "./CatalogOnboardingWizard.tsx";',
+          'export { CatalogView } from "./CatalogView.tsx";',
+          'export { registerSkyI18n } from "./i18n.ts";',
+        ].join("\n"),
         resolveDir: uiSrcDir,
         loader: "ts",
       },
@@ -372,6 +379,7 @@ test("CatalogOnboardingWizard renders previous and current paths for changed can
     });
     const mod = (await import(pathToFileURL(tmpFile).href)) as {
       CatalogOnboardingWizard: ComponentType<Record<string, unknown>>;
+      CatalogView: ComponentType<Record<string, unknown>>;
       registerSkyI18n: () => void;
     };
     mod.registerSkyI18n();
@@ -503,8 +511,8 @@ test("CatalogOnboardingWizard renders previous and current paths for changed can
       createElementNS(ns: string, t: string) { return new ElStub(t, this, ns); }
       createTextNode(t: string) { return new NodeStub(3, "#text", this, String(t)); }
       createComment(t: string) { return new NodeStub(8, "#comment", this, String(t)); }
-      addEventListener() {}
-      removeEventListener() {}
+      addEventListener(_type: string, _fn: (event: Record<string, unknown>) => void) {}
+      removeEventListener(_type: string, _fn: (event: Record<string, unknown>) => void) {}
     }
     const g = globalThis as Record<string, unknown>;
     const domKeys = ["window", "document", "Node", "Element", "HTMLElement", "HTMLIFrameElement", "IS_REACT_ACT_ENVIRONMENT"] as const;
@@ -636,6 +644,264 @@ test("CatalogOnboardingWizard renders previous and current paths for changed can
       assert.equal(trustBtnAfterUserCheck.disabled, false);
 
       await act(async () => { root.unmount(); });
+    } finally {
+      for (const k of domKeys) {
+        if (savedDom.has(k)) g[k] = savedDom.get(k);
+        else delete g[k];
+      }
+    }
+
+    // Scheme A end-to-end CatalogView verification:
+    // 1. Auto-opens on 0 engines & 0 gateways only once resourcesLoaded=true.
+    // 2. "稍后再说" & Escape collapse for the current session only (remount auto-opens again).
+    // 3. "不再自动弹出" persists suppressAutoOpen=true (remount stays closed; manual trigger opens cleanly).
+    // 4. Configured gateway suppresses auto-open even with 0 engines and empty localStorage.
+    const listeners = new Map<string, Set<(event: Record<string, unknown>) => void>>();
+    const addListener = (type: string, fn: (event: Record<string, unknown>) => void) => {
+      let set = listeners.get(type);
+      if (!set) { set = new Set(); listeners.set(type, set); }
+      set.add(fn);
+    };
+    const removeListener = (type: string, fn: (event: Record<string, unknown>) => void) => {
+      listeners.get(type)?.delete(fn);
+    };
+    const dispatchDocEvent = (type: string, event: Record<string, unknown>) => {
+      for (const fn of [...(listeners.get(type) ?? [])]) fn(event);
+    };
+    class CatalogElStub extends ElStub {
+      dataset: Record<string, string> = {};
+      offsetWidth = 720;
+      offsetHeight = 420;
+      clientWidth = 1280;
+      get isConnected() {
+        let cur: NodeStub | null = this;
+        while (cur) { if (cur === this.ownerDocument) return true; cur = cur.parentNode; }
+        return false;
+      }
+      getBoundingClientRect() { return { left: 100, top: 80, right: 240, bottom: 112, width: 140, height: 32 }; }
+      contains(target: unknown): boolean {
+        let cur = target as NodeStub | null;
+        while (cur) { if (cur === this) return true; cur = cur.parentNode; }
+        return false;
+      }
+      closest() { return null; }
+      focus() {}
+      querySelector(sel: string) {
+        if (sel === "button") return this.findAll((el) => el.tagName === "BUTTON")[0] ?? null;
+        return null;
+      }
+    }
+    class CatalogDocStub extends DocStub {
+      constructor() {
+        super();
+        this.documentElement = new CatalogElStub("html", this);
+        this.body = new CatalogElStub("body", this);
+        this.childNodes = [];
+        this.documentElement.appendChild(this.body);
+        this.appendChild(this.documentElement);
+      }
+      override createElement(t: string) { return new CatalogElStub(t, this); }
+      override createElementNS(ns: string, t: string) { return new CatalogElStub(t, this, ns); }
+      override addEventListener(type: string, fn: (event: Record<string, unknown>) => void) { addListener(type, fn); }
+      override removeEventListener(type: string, fn: (event: Record<string, unknown>) => void) { removeListener(type, fn); }
+      querySelectorAll() { return []; }
+    }
+    const storageMap = new Map<string, string>();
+    const localStorageStub = {
+      getItem: (k: string) => storageMap.get(k) ?? null,
+      setItem: (k: string, v: string) => { storageMap.set(k, String(v)); },
+      removeItem: (k: string) => { storageMap.delete(k); },
+      clear: () => { storageMap.clear(); },
+    };
+    const catDoc = new CatalogDocStub();
+    const catWin = {
+      document: catDoc,
+      innerWidth: 1280,
+      innerHeight: 800,
+      localStorage: localStorageStub,
+      Node: NodeStub,
+      Element: CatalogElStub,
+      HTMLElement: CatalogElStub,
+      HTMLIFrameElement: IFrameStub,
+      getComputedStyle: () => ({ maxWidth: "", getPropertyValue: () => "" }),
+      addEventListener: () => {},
+      removeEventListener: () => {},
+      requestAnimationFrame: (cb: () => void) => { cb(); return 1; },
+      cancelAnimationFrame: () => {},
+    };
+    catDoc.defaultView = catWin;
+    Object.assign(g, {
+      window: catWin,
+      document: catDoc,
+      Node: NodeStub,
+      Element: CatalogElStub,
+      HTMLElement: CatalogElStub,
+      HTMLIFrameElement: IFrameStub,
+      IS_REACT_ACT_ENVIRONMENT: true,
+    });
+    try {
+      let currentLocale: "zh-CN" | "en" = "zh-CN";
+      let listedHarnesses: Array<Record<string, unknown>> = [];
+      const catBridge: UiBridge = {
+        ...stubBridge,
+        getPreferences: async () => ({ ...DEFAULT_UI_PREFERENCES, locale: currentLocale }),
+        invoke: async <T,>(method: string) => {
+          if (method === "harnesses.list") {
+            return { harnesses: listedHarnesses, adapters: [{ targetId: "codex-cli", displayName: "Codex", kind: "cli" }] } as T;
+          }
+          if (method === "harnesses.discover") {
+            return { adapters: [{ targetId: "codex-cli", displayName: "Codex", kind: "cli" }], discovered: [] } as T;
+          }
+          return {} as T;
+        },
+      };
+      const rProps = (el: ElStub) => {
+        const k = Object.keys(el).find((key) => key.startsWith("__reactProps$"));
+        return k ? ((el as unknown as Record<string, unknown>)[k] as Record<string, unknown>) : undefined;
+      };
+      const flush = async () => {
+        await act(async () => {
+          await Promise.resolve();
+          await Promise.resolve();
+          await new Promise<void>((resolve) => setTimeout(resolve, 0));
+        });
+      };
+      const mountCatalog = async (props: { resources?: Array<{ kind: string; id: string }>; resourcesLoaded?: boolean }) => {
+        const container = catDoc.createElement("div");
+        catDoc.body.appendChild(container);
+        const root = createRoot(container as unknown as Element);
+        const renderWith = async (nextProps = props) => {
+          await act(async () => {
+            root.render(
+              createElement(UiBridgeProvider, {
+                bridge: catBridge,
+                scrollbars: "native",
+                children: createElement(mod.CatalogView, {
+                  tools: [],
+                  resources: nextProps.resources ?? [],
+                  resourcesLoaded: nextProps.resourcesLoaded ?? true,
+                  hubError: "",
+                  onRefresh: () => {},
+                  onGotoPage: () => {},
+                  onOpenMarketInstalled: () => {},
+                  onOpenSettingsHarness: () => {},
+                  onOpenTool: () => {},
+                }),
+              }),
+            );
+          });
+          await flush();
+        };
+        await renderWith(props);
+        return {
+          renderWith,
+          unmount: async () => {
+            await act(async () => { root.unmount(); });
+            if (container.parentNode) container.parentNode.removeChild(container);
+          },
+        };
+      };
+      const wizardEl = () => catDoc.body.findAll((el) => el.getAttribute("data-onboarding-wizard") !== null)[0];
+      const actionBtn = (action: string) =>
+        catDoc.body.findAll((el) => el.tagName === "BUTTON" && el.getAttribute("data-action") === action)[0];
+
+      // 1) Wait until resourcesLoaded=true before deciding auto-open (prevents gateway race).
+      i18n.set("zh-CN");
+      const raceSession = await mountCatalog({ resources: [], resourcesLoaded: false });
+      assert.equal(Boolean(wizardEl()), false, "must not auto-open before resources finish loading");
+      await raceSession.renderWith({ resources: [{ kind: "gateway", id: "gw-1" }], resourcesLoaded: true });
+      assert.equal(Boolean(wizardEl()), false, "must not auto-open when at least 1 gateway is configured");
+      await raceSession.unmount();
+
+      // 1b) Trusted engine with 0 gateways must not auto-open.
+      listedHarnesses = [{
+        id: "codex-trusted",
+        name: "Codex",
+        targetId: "codex-cli",
+        entryPath: "/usr/local/bin/codex",
+        available: true,
+        granted: true,
+      }];
+      const trustedSession = await mountCatalog({ resources: [], resourcesLoaded: true });
+      assert.equal(Boolean(wizardEl()), false, "must not auto-open when at least 1 trusted engine is configured");
+      await trustedSession.unmount();
+      listedHarnesses = [];
+
+      // 1c) Legacy v2 storage from old "稍后再说" click must still auto-open when 0 engines & 0 gateways.
+      storageMap.set("hikoo.guide.sky-shell", JSON.stringify({ collapsed: true, dismissed: true, version: 2 }));
+      const legacySession = await mountCatalog({ resources: [], resourcesLoaded: true });
+      assert.equal(Boolean(wizardEl()), true, "legacy v2 dismissed state must still auto-open when 0 engines & 0 gateways");
+      // Top trigger button collapses for current session without persisting suppressAutoOpen.
+      const topTriggerLegacy = catDoc.body.findAll((el) => el.tagName === "BUTTON" && el.className.includes("sp-guide-trigger"))[0];
+      assert.ok(topTriggerLegacy, "expected GuideTriggerButton while open");
+      await act(async () => { (rProps(topTriggerLegacy)?.onClick as () => void)(); });
+      await flush();
+      assert.equal(Boolean(wizardEl()), false, "top trigger button collapses wizard for current session");
+      assert.equal(parseStoredOnboardingState(storageMap.get("hikoo.guide.sky-shell")).suppressAutoOpen, undefined);
+      await legacySession.unmount();
+      storageMap.clear();
+
+      // 2) Fresh launch with 0 engines & 0 gateways auto-opens and shows both actions; "稍后再说" is session-only.
+      const s1 = await mountCatalog({ resources: [], resourcesLoaded: true });
+      assert.equal(Boolean(wizardEl()), true, "must auto-open when 0 trusted engines and 0 gateways");
+      const dismissBtn1 = actionBtn("onboarding-dismiss");
+      const suppressBtn1 = actionBtn("onboarding-suppress-auto-open");
+      assert.ok(dismissBtn1 && dismissBtn1.textContent.includes("稍后再说"));
+      assert.ok(suppressBtn1 && suppressBtn1.textContent.includes("不再自动弹出"));
+      await act(async () => { (rProps(dismissBtn1)?.onClick as () => void)(); });
+      await flush();
+      assert.equal(Boolean(wizardEl()), false, "clicking 稍后再说 closes wizard for current session");
+      assert.equal(storageMap.get("hikoo.guide.sky-shell"), undefined, "稍后再说 must not persist permanent opt-out");
+      await s1.unmount();
+
+      // 3) Re-entry (second launch) auto-opens again; Escape closes for session only.
+      const s2 = await mountCatalog({ resources: [], resourcesLoaded: true });
+      assert.equal(Boolean(wizardEl()), true, "second entry must auto-open after previous session 稍后再说");
+      await act(async () => {
+        dispatchDocEvent("keydown", {
+          key: "Escape",
+          defaultPrevented: false,
+          preventDefault() { this.defaultPrevented = true; },
+          stopPropagation() {},
+          stopImmediatePropagation() {},
+        });
+      });
+      await flush();
+      assert.equal(Boolean(wizardEl()), false, "Escape closes wizard for current session");
+      assert.equal(storageMap.get("hikoo.guide.sky-shell"), undefined, "Escape must not persist permanent opt-out");
+      await s2.unmount();
+
+      // 4) Third entry in English: verify zero Chinese leakage, click "Don't show automatically" -> persisted.
+      currentLocale = "en";
+      i18n.set("en");
+      const s3 = await mountCatalog({ resources: [], resourcesLoaded: true });
+      const enWizard = wizardEl();
+      assert.equal(Boolean(enWizard), true, "third entry must still auto-open after previous session Escape");
+      assert.doesNotMatch(enWizard!.textContent, /[\u4e00-\u9fff]/, "English onboarding wizard must have zero Chinese leakage");
+      const suppressEn = actionBtn("onboarding-suppress-auto-open");
+      assert.ok(suppressEn && suppressEn.textContent.includes("Don't show automatically"));
+      await act(async () => { (rProps(suppressEn)?.onClick as () => void)(); });
+      await flush();
+      assert.equal(Boolean(wizardEl()), false);
+      assert.deepEqual(parseStoredOnboardingState(storageMap.get("hikoo.guide.sky-shell")), {
+        suppressAutoOpen: true,
+        version: 3,
+      });
+      await s3.unmount();
+
+      // 5) Fourth entry stays closed automatically, while manual trigger button reopens cleanly without redundant suppress button.
+      currentLocale = "zh-CN";
+      i18n.set("zh-CN");
+      const s4 = await mountCatalog({ resources: [], resourcesLoaded: true });
+      assert.equal(Boolean(wizardEl()), false, "must not auto-open once suppressAutoOpen=true");
+      const triggerBtn = catDoc.body.findAll((el) => el.tagName === "BUTTON" && el.className.includes("sp-guide-trigger"))[0];
+      assert.ok(triggerBtn, "expected GuideTriggerButton");
+      await act(async () => { (rProps(triggerBtn)?.onClick as () => void)(); });
+      await flush();
+      assert.equal(Boolean(wizardEl()), true, "manual trigger must still open onboarding wizard");
+      assert.equal(Boolean(actionBtn("onboarding-suppress-auto-open")), false, "already-suppressed wizard should not show redundant suppress button");
+      assert.ok(actionBtn("onboarding-dismiss")?.textContent.includes("收起"));
+      await s4.unmount();
     } finally {
       for (const k of domKeys) {
         if (savedDom.has(k)) g[k] = savedDom.get(k);

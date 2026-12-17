@@ -34,9 +34,12 @@ export interface CatalogOnboardingWizardProps {
   initialStep: OnboardingStepId;
   harnesses: readonly HarnessEntry[];
   adapters: readonly HarnessAdapterSummary[];
+  gatewayCount?: number;
+  autoOpenSuppressed?: boolean;
   installedAdapterCount: number;
   installedPageIds: ReadonlySet<string>;
   onDismiss: () => void;
+  onSuppressAutoOpen?: () => void;
   onCompleteAndNavigate: (target: OnboardingScenarioTarget) => void;
   onHarnessesChanged: () => void;
   onOpenPathManager: () => void;
@@ -100,9 +103,12 @@ export function CatalogOnboardingWizard({
   initialStep,
   harnesses,
   adapters,
+  gatewayCount = 0,
+  autoOpenSuppressed = false,
   installedAdapterCount,
   installedPageIds,
   onDismiss,
+  onSuppressAutoOpen,
   onCompleteAndNavigate,
   onHarnessesChanged,
   onOpenPathManager,
@@ -340,6 +346,8 @@ export function CatalogOnboardingWizard({
       item.status === "failed",
   );
   const hasAnyTrusted = trustedHarnesses.length > 0 || (batchResult?.trustedHarnessIds.length ?? 0) > 0;
+  const hasAnySetup = hasAnyTrusted || gatewayCount > 0;
+  const canSuppressAutoOpen = !hasAnySetup && !autoOpenSuppressed && Boolean(onSuppressAutoOpen);
   const engineOptions = trustedHarnesses.map((entry) => ({
     value: entry.id,
     label: entry.label?.trim() || entry.name || entry.id,
@@ -392,8 +400,28 @@ export function CatalogOnboardingWizard({
         </div>
 
         <div className="hikoo-onboard-head-actions">
-          <Button size="small" variant="quiet" data-action="onboarding-dismiss" onClick={onDismiss}>
-            {hasAnyTrusted
+          {canSuppressAutoOpen && (
+            <Button
+              size="small"
+              variant="quiet"
+              className="hikoo-onboard-suppress-btn"
+              data-action="onboarding-suppress-auto-open"
+              title={tr(
+                "sky.onboarding.suppressAutoOpenTitle",
+                "下次启动不再自动弹出，仍可随时点击「新手指引」重新打开",
+              )}
+              onClick={onSuppressAutoOpen}
+            >
+              {tr("sky.onboarding.suppressAutoOpen", "不再自动弹出")}
+            </Button>
+          )}
+          <Button
+            size="small"
+            variant={canSuppressAutoOpen ? "default" : "quiet"}
+            data-action="onboarding-dismiss"
+            onClick={onDismiss}
+          >
+            {hasAnySetup || autoOpenSuppressed
               ? tr("sky.onboarding.collapse", "收起")
               : tr("sky.onboarding.skip", "稍后再说")}
           </Button>

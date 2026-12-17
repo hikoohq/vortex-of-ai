@@ -880,7 +880,7 @@ export function FeedbackView({
     setDescription("");
     attachmentsRef.current = [];
     setAttachments([]);
-    setPublishPublicIssue(false);
+    setPublishPublicIssue(true);
     setCaptureWarnState(null);
     setShotNotice("");
     setDescError("");

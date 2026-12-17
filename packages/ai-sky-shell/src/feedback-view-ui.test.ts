@@ -911,4 +911,52 @@ describe("FeedbackView dual-track privacy notice, public Issue opt-in, and recei
       assert.doesNotMatch(warnings(), /截图已降级保留|已自动保留其余已捕获画面/);
     });
   });
+
+  it("resets the public GitHub Issue checkbox to checked when clicking new-feedback reset", async () => {
+    const { bridge } = makeFeedbackBridge({
+      locale: "zh-CN",
+      submitResponse: {
+        ok: true,
+        id: "fb-reset",
+        ticket_no: "FB-20261217-RESET1",
+        status: "received",
+        attachments_count: 0,
+        created_at: "2026-12-17T03:00:00Z",
+      },
+    });
+    await withFeedbackView(bridge, async ({ container, render }) => {
+      await render();
+      const textarea = findTextarea(container);
+      const onTextChange = getReactProps(textarea)?.onChange as (e: { target: { value: string } }) => void;
+      const publicCheckbox = findPublicCheckbox(container);
+      assert.equal(publicCheckbox.checked, true, "public Issue opt-in defaults to checked");
+
+      // Uncheck before submitting, submit, then click "继续提交新反馈" reset button.
+      const onToggle = getReactProps(publicCheckbox)?.onChange as (e: { target: { checked: boolean } }) => void;
+      await act(async () => {
+        onTextChange({ target: { value: "提交一次后再点击重置表单按钮，验证公开 Issue 勾选状态。" } });
+        onToggle({ target: { checked: false } });
+        await flushMicrotasks();
+      });
+      assert.equal(findPublicCheckbox(container).checked, false);
+
+      await clickFeedbackButton(container, /^提交反馈$/);
+      assert.equal(findPublicCheckbox(container).checked, true, "post-submit reset restores checked=true");
+
+      // Uncheck again while receipt is visible, then click "继续提交新反馈" (handleResetForm).
+      const toggleAgain = getReactProps(findPublicCheckbox(container))?.onChange as (e: { target: { checked: boolean } }) => void;
+      await act(async () => {
+        toggleAgain({ target: { checked: false } });
+        await flushMicrotasks();
+      });
+      assert.equal(findPublicCheckbox(container).checked, false);
+
+      await clickFeedbackButton(container, /^继续提交新反馈$/);
+      assert.equal(
+        findPublicCheckbox(container).checked,
+        true,
+        "handleResetForm must reset publishPublicIssue to true",
+      );
+    });
+  });
 });

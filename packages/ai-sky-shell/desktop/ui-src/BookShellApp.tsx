@@ -138,6 +138,8 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
 
   const [tools, setTools] = useState<ToolEntry[]>([]);
   const [resources, setResources] = useState<ResourceItem[]>([]);
+  const [resourcesLoaded, setResourcesLoaded] = useState(false);
+  const [landingResolved, setLandingResolved] = useState(false);
   const [pluginInventory, setPluginInventory] = useState<PluginInventory | null>(null);
   const [recoveringMarket, setRecoveringMarket] = useState(false);
   const [lastUpdated, setLastUpdated] = useState<Date | null>(null);
@@ -822,6 +824,7 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
               lastSignaturesRef.current.resources = sig;
               setResources(nextResources);
             }
+            setResourcesLoaded(true);
             setLastUpdated(new Date());
           } else if (catalogRes.status === "rejected") {
             dirtyFlagsRef.current.resources = true;
@@ -883,6 +886,7 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
               void setPreferences({ lastPageId: activePageRef.current });
             }
           }
+          setLandingResolved(true);
         } else if (fetchTools && activePageRef.current !== "catalog") {
           void syncActive(activePageRef.current, nextTools);
         }
@@ -1515,8 +1519,10 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
         createPortal(
           <SurfaceScopeProvider active={activePageId === "catalog"} portalContainer={slots.workArea}>
             <CatalogView
+              active={activePageId === "catalog" && landingResolved}
               tools={tools}
               resources={resources}
+              resourcesLoaded={resourcesLoaded}
               pluginInventory={pluginInventory}
               refreshKey={lastUpdated?.getTime() ?? 0}
               hubError={hubError}
