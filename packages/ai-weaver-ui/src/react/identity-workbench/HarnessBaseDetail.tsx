@@ -28,13 +28,14 @@ import { UserTagEditor } from "../dual-tag-fields.js";
 import { formatVortexError } from "../errors.js";
 import { HarnessAccountsPanel } from "../harness-accounts-panel.js";
 import {
+  HarnessReadonlyAdapterField,
   HarnessTrustPathSummary,
   formatHarnessUnavailableError,
   resolveHarnessEntryHint,
 } from "../harness-detail.js";
 import { HarnessInstallGuideCard } from "../harness-install-guide.js";
 import type { HarnessAdapterSummary, HarnessEntry } from "../harness-manager.js";
-import { Field, Select } from "../inputs.js";
+import { Field } from "../inputs.js";
 import { DetailBar, PropList } from "../layout.js";
 import { usePaperToast } from "../paper-toast.js";
 import { ModelEffortCascader, cmodelTr } from "../cascading-model-select.js";
@@ -193,7 +194,6 @@ export function HarnessBaseDetail({
 
   const serverDraft = useMemo(
     () => ({
-      targetId: harness.targetId,
       label: harness.label ?? "",
       entryPath: harness.entryPath,
       defaultModel: harness.defaultModel ?? "",
@@ -203,7 +203,6 @@ export function HarnessBaseDetail({
       userTags: savedUserTags,
     }),
     [
-      harness.targetId,
       harness.label,
       harness.entryPath,
       harness.defaultModel,
@@ -215,7 +214,6 @@ export function HarnessBaseDetail({
   );
   const pageDraft = usePageDraftState(serverDraft, { entityKey: harness.id });
   const {
-    targetId: formTargetId,
     label: formLabel,
     entryPath: formEntryPath,
     defaultModel: formDefaultModel,
@@ -240,9 +238,6 @@ export function HarnessBaseDetail({
   }, [adapters]);
 
   const adapter = adaptersByTarget.get(harness.targetId);
-  const draftTargetId = formTargetId.trim();
-  const draftTargetChanged = draftTargetId !== harness.targetId;
-  const draftAdapter = adaptersByTarget.get(draftTargetId);
   const effectiveCapabilities = useMemo(
     () =>
       resolveEffectiveHarnessCapabilities({
@@ -271,22 +266,21 @@ export function HarnessBaseDetail({
     externalKeyConfig === "workbuddy-models-json" || externalKeyConfig === "codebuddy-models-json";
   const modelEffort = useModelAndEffortData({
     supplyMode: "native",
-    harnessId: !draftTargetChanged && harness.available && status.key === "granted" ? harness.id : undefined,
-    capabilities: draftTargetChanged ? draftAdapter?.capabilities : effectiveCapabilities,
+    harnessId: harness.available && status.key === "granted" ? harness.id : undefined,
+    capabilities: effectiveCapabilities,
   });
   const coreSpecs = useMemo(() => {
     void locale;
     return resolveBaseCoreSpecs({
       engineName: adapterName,
-      candidates: draftTargetChanged ? [] : modelEffort.candidates,
-      discovered: draftTargetChanged ? null : modelEffort.discovered,
+      candidates: modelEffort.candidates,
+      discovered: modelEffort.discovered,
       capabilities: effectiveCapabilities,
       defaultModel: harness.defaultModel,
       defaultReasoningEffort: harness.defaultReasoningEffort,
     });
   }, [
     adapterName,
-    draftTargetChanged,
     effectiveCapabilities,
     harness.defaultModel,
     harness.defaultReasoningEffort,
@@ -367,11 +361,9 @@ export function HarnessBaseDetail({
     setSubTab(requestedSubTab.tab);
   }, [requestedSubTab?.seq, requestedSubTab?.tab]);
 
-  const targetOrPathChanged =
-    formTargetId.trim() !== harness.targetId ||
-    formEntryPath !== harness.entryPath;
+  const entryPathChanged = formEntryPath !== harness.entryPath;
   const installDirty =
-    targetOrPathChanged ||
+    entryPathChanged ||
     formLabel.trim() !== (harness.label ?? "").trim() ||
     formDefaultModel.trim() !== (harness.defaultModel ?? "").trim() ||
     formDefaultEffort.trim() !== (harness.defaultReasoningEffort ?? "").trim();
@@ -389,15 +381,6 @@ export function HarnessBaseDetail({
     onDirtyChangeRef.current(false);
   }, []);
 
-  const adapterOptions = useMemo(() => {
-    void locale;
-    const opts = adapters.map((a) => ({ value: a.targetId, label: `${a.displayName} (${a.targetId})` }));
-    if (formTargetId && !opts.some((opt) => opt.value === formTargetId)) {
-      opts.push({ value: formTargetId, label: `${formTargetId}${tr("shared.harness.fieldAdapterMissing", "（未装适配器）")}` });
-    }
-    return opts;
-  }, [adapters, formTargetId, locale]);
-
   const shareEnabled = formShareNativeAssets;
   const nativeExtEnabled = formNativeExtensions;
   const nativeCount = matchedNativeAssets
@@ -406,7 +389,7 @@ export function HarnessBaseDetail({
       ? harness.nativeSummary.skills + harness.nativeSummary.mcps + harness.nativeSummary.plugins
       : 0;
 
-  const entryMeta = resolveHarnessEntryHint(adapters.find((a) => a.targetId === formTargetId));
+  const entryMeta = resolveHarnessEntryHint(adapter);
   const harnessIssues = issues.filter((item) => !item.kind || item.kind === "harness");
 
   const handlePickExecutable = async () => {
@@ -420,18 +403,18 @@ export function HarnessBaseDetail({
 
   const handleSaveEdit = async (event?: FormEvent<HTMLFormElement>) => {
     event?.preventDefault();
-    if (!bridge || saving || !isDirty || !formEntryPath.trim() || !formTargetId.trim() || Boolean(busyKey)) return;
+    if (!bridge || saving || !isDirty || !formEntryPath.trim() || !harness.targetId.trim() || Boolean(busyKey)) return;
     setSaving(true);
     try {
       const saved = await bridge.invoke<HarnessEntry>("harnesses.save", {
         id: harness.id,
-        targetId: formTargetId.trim(),
-        entryPath: targetOrPathChanged ? formEntryPath.trim() : harness.entryPath,
+        targetId: harness.targetId,
+        entryPath: entryPathChanged ? formEntryPath.trim() : harness.entryPath,
         label: formLabel.trim(),
         defaultModel: formDefaultModel.trim(),
         defaultReasoningEffort: formDefaultEffort.trim(),
         create: false,
-        confirm: targetOrPathChanged,
+        confirm: entryPathChanged,
         ...(nativeDirty
           ? {
               shareNativeAssets: shareEnabled,
@@ -442,7 +425,6 @@ export function HarnessBaseDetail({
       });
       pageDraft.commit(
         {
-          targetId: saved.targetId,
           label: saved.label ?? "",
           entryPath: saved.entryPath,
           defaultModel: saved.defaultModel ?? "",
@@ -703,7 +685,7 @@ export function HarnessBaseDetail({
               title={tr("shared.harness.cardTargetTitle", "执行目标与配置")}
               subtitle={tr(
                 "shared.harness.cardTargetSub",
-                "可以修改显示名称、适配器或程序位置；修改程序位置或适配器后保存将一步生效并信任。",
+                "可以修改显示名称或程序位置；修改程序位置后保存将一步生效并信任。",
               )}
               dirty={installDirty || tagsDirty}
             >
@@ -744,25 +726,11 @@ export function HarnessBaseDetail({
               />
               <div className="sp-form">
                 <div className="sp-form-row">
-                  <Field label={tr("shared.harness.fieldAdapter", "适配引擎")} htmlFor={`${idPrefix}-target`} required>
-                    {adapterOptions.length > 0 ? (
-                      <Select
-                        id={`${idPrefix}-target`}
-                        ariaLabel={tr("shared.harness.fieldAdapter", "适配引擎")}
-                        options={adapterOptions}
-                        value={formTargetId}
-                        onChange={(nextTarget) => pageDraft.patchDraft({ targetId: nextTarget })}
-                      />
-                    ) : (
-                      <input
-                        id={`${idPrefix}-target`}
-                        className="sp-input sp-input--mono"
-                        value={formTargetId}
-                        required
-                        onChange={(event) => pageDraft.patchDraft({ targetId: event.target.value })}
-                      />
-                    )}
-                  </Field>
+                  <HarnessReadonlyAdapterField
+                    id={`${idPrefix}-target`}
+                    targetId={harness.targetId}
+                    adapter={adapter}
+                  />
                   <Field label={tr("shared.harness.fieldLabel", "显示名称（可选）")} htmlFor={`${idPrefix}-label`}>
                     <input
                       id={`${idPrefix}-label`}
@@ -799,7 +767,7 @@ export function HarnessBaseDetail({
                   idPrefix={`${idPrefix}-base-defaults`}
                   modelLabel={
                     modelEffort.candidates.some((c) => (c.reasoningEfforts?.length ?? 0) > 0) ||
-                    (draftAdapter?.capabilities?.reasoningEfforts?.length ?? 0) > 0
+                    (effectiveCapabilities?.reasoningEfforts?.length ?? 0) > 0
                       ? cmodelTr("shared.cmodel.baseDefaultModelEffortLabel", "基类默认模型与思考强度（可选）")
                       : cmodelTr("shared.cmodel.baseDefaultModelLabel", "基类默认模型（可选）")
                   }
@@ -817,10 +785,10 @@ export function HarnessBaseDetail({
                     pageDraft.patchDraft({ defaultModel: nextModel, defaultEffort: nextEffort });
                   }}
                   effortInheritLabel={cmodelTr("shared.cmodel.baseNativeDefault", "留空跟随引擎原生默认")}
-                  grouping={draftTargetChanged ? "none" : modelEffort.grouping}
+                  grouping={modelEffort.grouping}
                   candidates={modelEffort.candidates}
-                  discovered={draftTargetChanged ? null : modelEffort.discovered}
-                  capabilities={draftTargetChanged ? draftAdapter?.capabilities : effectiveCapabilities}
+                  discovered={modelEffort.discovered}
+                  capabilities={effectiveCapabilities}
                   loading={modelEffort.loading}
                   disabled={saving}
                 />
@@ -1362,10 +1330,10 @@ export function HarnessBaseDetail({
         mode="edit"
         dirty={isDirty}
         saving={saving}
-        canSave={Boolean(formEntryPath.trim() && formTargetId.trim() && !busyKey)}
+        canSave={Boolean(formEntryPath.trim() && harness.targetId.trim() && !busyKey)}
         dirtySections={dirtySections}
         saveLabel={
-          targetOrPathChanged
+          entryPathChanged
             ? tr("shared.harness.saveAndTrust", "保存并信任")
             : tr("shared.harness.saveChanges", "保存修改")
         }

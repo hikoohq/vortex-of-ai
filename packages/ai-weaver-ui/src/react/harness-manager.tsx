@@ -991,6 +991,7 @@ export function HarnessManagerPanel({ active = true, onChanged, focusRequest, on
           ) : rightMode === "create" ? (
             <HarnessCreatePane
               adapters={adapters}
+              discovered={discovered}
               existingIds={harnesses.map((h) => h.id)}
               isMobile={tier === "mobile"}
               labelDraft={createLabelDraft}

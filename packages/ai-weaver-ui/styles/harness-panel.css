@@ -230,6 +230,49 @@
   min-width: 0;
 }
 
+.sp-harness-adapter-readonly {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  min-height: var(--sp-control-height, 34px);
+  padding: 5px 10px;
+  border: 1px solid var(--sp-line);
+  border-radius: var(--sp-radius-m);
+  background: var(--sp-paper-sunken, var(--sp-pane-tint));
+  color: var(--sp-ink);
+  font-size: var(--sp-text-control);
+  line-height: 1.4;
+  box-sizing: border-box;
+  cursor: default;
+}
+
+.sp-harness-adapter-lock {
+  flex: none;
+  width: 13px;
+  height: 13px;
+  color: var(--sp-ink-3);
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.75;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.sp-harness-adapter-text {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  user-select: text;
+  -webkit-user-select: text;
+}
+
+.sp-harness-adapter-id {
+  color: var(--sp-ink-3);
+  font-size: var(--sp-text-meta);
+}
+
 .sp-harness-native-opts {
   display: grid;
   gap: var(--sp-space-2, 8px);

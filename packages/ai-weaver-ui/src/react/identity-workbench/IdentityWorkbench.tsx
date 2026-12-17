@@ -256,6 +256,8 @@ export function IdentityWorkbench({
       return (
         <HarnessCreatePane
           adapters={ctrl.adapters}
+          discovered={ctrl.discovered}
+          existingIds={ctrl.harnesses.map((h) => h.id)}
           isMobile={tier === "mobile"}
           labelDraft={ctrl.createHarnessLabelDraft}
           onLabelDraftChange={ctrl.setCreateHarnessLabelDraft}

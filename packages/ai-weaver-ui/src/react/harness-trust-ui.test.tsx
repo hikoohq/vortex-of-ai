@@ -1,6 +1,6 @@
 import * as assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { act, type ComponentProps } from "react";
+import { act, useState, type ComponentProps } from "react";
 import { createRoot } from "react-dom/client";
 import { renderToStaticMarkup } from "react-dom/server";
 import { DEFAULT_UI_PREFERENCES, type UiBridge, type UiPreferences } from "@hikoo-core/ai-law-contracts";
@@ -13,7 +13,9 @@ import {
   HarnessDetailPane,
   HarnessScanPane,
   HarnessTrustPathSummary,
+  formatHarnessAdapterDisplay,
   formatHarnessSavedNotice,
+  pickDiscoveredEntryPath,
 } from "./harness-detail.js";
 import {
   HarnessManagerPanel,
@@ -110,6 +112,16 @@ class MiniElement extends MiniNode {
   removeEventListener() {}
   querySelector() { return null; }
   querySelectorAll() { return []; }
+  getBoundingClientRect() { return { top: 0, left: 0, bottom: 32, right: 240, width: 240, height: 32 }; }
+  focus() {}
+  contains(node: MiniNode | null): boolean {
+    let cur = node;
+    while (cur) {
+      if (cur === this) return true;
+      cur = cur.parentNode;
+    }
+    return false;
+  }
   findAll(pred: (el: MiniElement) => boolean): MiniElement[] {
     const out: MiniElement[] = [];
     const walk = (n: MiniNode) => {
@@ -148,12 +160,24 @@ function reactProps(el: MiniElement): Record<string, unknown> | undefined {
 
 async function withFakeDom<T>(fn: (env: { document: MiniDocument; container: MiniElement }) => Promise<T>): Promise<T> {
   const g = globalThis as Record<string, unknown>;
-  const keys = ["window", "document", "Node", "Element", "HTMLElement", "HTMLIFrameElement", "IS_REACT_ACT_ENVIRONMENT"] as const;
+  const keys = [
+    "window",
+    "document",
+    "Node",
+    "Element",
+    "HTMLElement",
+    "HTMLIFrameElement",
+    "requestAnimationFrame",
+    "cancelAnimationFrame",
+    "IS_REACT_ACT_ENVIRONMENT",
+  ] as const;
   const saved = new Map<string, unknown>();
   for (const key of keys) if (key in g) saved.set(key, g[key]);
 
   class MiniIFrame extends MiniElement {}
   const document = new MiniDocument();
+  const raf = (cb: () => void) => { cb(); return 1; };
+  const caf = () => {};
   const fakeWindow = {
     document,
     innerWidth: 1280,
@@ -162,11 +186,23 @@ async function withFakeDom<T>(fn: (env: { document: MiniDocument; container: Min
     Element: MiniElement,
     HTMLElement: MiniElement,
     HTMLIFrameElement: MiniIFrame,
+    requestAnimationFrame: raf,
+    cancelAnimationFrame: caf,
     addEventListener: () => {},
     removeEventListener: () => {},
   };
   document.defaultView = fakeWindow;
-  Object.assign(g, { window: fakeWindow, document, Node: MiniNode, Element: MiniElement, HTMLElement: MiniElement, HTMLIFrameElement: MiniIFrame, IS_REACT_ACT_ENVIRONMENT: true });
+  Object.assign(g, {
+    window: fakeWindow,
+    document,
+    Node: MiniNode,
+    Element: MiniElement,
+    HTMLElement: MiniElement,
+    HTMLIFrameElement: MiniIFrame,
+    requestAnimationFrame: raf,
+    cancelAnimationFrame: caf,
+    IS_REACT_ACT_ENVIRONMENT: true,
+  });
 
   const container = document.createElement("div");
   document.body.appendChild(container);
@@ -553,6 +589,201 @@ describe("harness trust UI contracts and anti-tamper UX", () => {
       });
 
       await act(async () => { root.unmount(); });
+    });
+  });
+
+  it("locks adapter field read-only in edit panes and removes adapter-edit copy in ZH/EN", async () => {
+    const prev = i18n.get();
+    try {
+      i18n.set("zh-CN");
+      assert.equal(tr("shared.harness.cardTargetSub", "").includes("适配器"), false);
+      assert.equal(formatHarnessAdapterDisplay("codex-cli", ADAPTERS[0]), "Codex (codex-cli)");
+      assert.equal(formatHarnessAdapterDisplay("missing-cli"), "missing-cli（未装适配器）");
+
+      i18n.set("en");
+      assert.equal(tr("shared.harness.cardTargetSub", "").toLowerCase().includes("adapter"), false);
+      assert.equal(formatHarnessAdapterDisplay("codex-cli", ADAPTERS[0]), "Codex (codex-cli)");
+      assert.equal(formatHarnessAdapterDisplay("missing-cli"), "missing-cli (adapter missing)");
+    } finally {
+      i18n.set(prev);
+    }
+
+    await withFakeDom(async ({ document, container }) => {
+      const targetHarness = makeHarness({ granted: true, approvalState: "granted" });
+      const { bridge, calls } = createMockBridge(async (method, params) => {
+        if (method === "harnesses.save") return { ...targetHarness, label: String(params?.label ?? targetHarness.label) };
+        if (method === "harnessAccounts.list") return { accounts: [] };
+        return {};
+      });
+      const root = createRoot(container as unknown as Element);
+      try {
+        for (const renderView of [
+          () => <HarnessBaseDetail {...baseDetailProps(targetHarness)} />,
+          () => <HarnessDetailPane {...detailPaneProps(targetHarness)} />,
+        ]) {
+          calls.length = 0;
+          await act(async () => {
+            root.render(<UiBridgeProvider bridge={bridge} scrollbars="native">{renderView()}</UiBridgeProvider>);
+            await Promise.resolve();
+          });
+          const readonlyAdapter = document.body.findAll((el) => el.getAttribute("data-readonly-adapter") === "codex-cli");
+          assert.equal(readonlyAdapter.length, 1);
+          assert.equal(readonlyAdapter[0].textContent, "Codex (codex-cli)");
+          assert.equal(readonlyAdapter[0].getAttribute("aria-readonly"), "true");
+          assert.ok(document.body.textContent.includes("如需更换引擎请新建基类"));
+          // No editable select trigger or text input for -target in edit mode.
+          assert.equal(
+            document.body.findAll((el) => el.id.endsWith("-target") && (el.tagName === "BUTTON" || el.tagName === "INPUT")).length,
+            0,
+          );
+
+          // Saving a label change still sends harness.targetId for backend compatibility.
+          const labelInput = document.body.findAll((el) => el.tagName === "INPUT" && el.id.endsWith("-label"))[0]!;
+          const form = document.body.findAll((el) => el.tagName === "FORM")[0]!;
+          await act(async () => {
+            (reactProps(labelInput)?.onChange as (e: { target: { value: string } }) => void)({ target: { value: "Codex Primary" } });
+          });
+          await act(async () => {
+            (reactProps(form)?.onSubmit as (e: { preventDefault: () => void }) => void)({ preventDefault: noop });
+            await Promise.resolve();
+          });
+          const saveCall = calls.find((c) => c.method === "harnesses.save");
+          assert.equal(saveCall?.params?.targetId, "codex-cli");
+          assert.equal(saveCall?.params?.confirm, false);
+        }
+      } finally {
+        await act(async () => { root.unmount(); });
+      }
+    });
+  });
+
+  it("auto-syncs displayName and discovered entryPath when switching adapter in HarnessCreatePane without clobbering manual edits", async () => {
+    const extendedAdapters: HarnessAdapterSummary[] = [
+      { targetId: "codex-cli", displayName: "Codex", kind: "cli" },
+      { targetId: "claude-code-cli", displayName: "Claude Code", kind: "cli" },
+      { targetId: "cursor-desktop", displayName: "Cursor", kind: "desktop" },
+    ];
+    const discovered: DiscoveredHarnessItem[] = [
+      {
+        targetId: "codex-cli",
+        displayName: "Codex",
+        kind: "cli",
+        entryPath: "/opt/homebrew/bin/codex",
+        resolvedEntry: "/opt/homebrew/bin/codex",
+        version: "1.0.0",
+        available: true,
+        registeredId: null,
+      },
+      {
+        targetId: "claude-code-cli",
+        displayName: "Claude Code",
+        kind: "cli",
+        entryPath: "/Users/demo/.local/share/claude-code/2.1.0/claude",
+        resolvedEntry: "/Users/demo/.local/share/claude-code/2.1.0/claude",
+        version: "2.1.0",
+        available: true,
+        registeredId: null,
+      },
+      {
+        targetId: "claude-code-cli",
+        displayName: "Claude Code",
+        kind: "cli",
+        entryPath: "/usr/local/bin/claude",
+        resolvedEntry: "/usr/local/bin/claude",
+        version: "2.1.0",
+        available: true,
+        registeredId: null,
+      },
+    ];
+    assert.equal(pickDiscoveredEntryPath(discovered, "claude-code-cli"), "/usr/local/bin/claude");
+    assert.equal(pickDiscoveredEntryPath(discovered, "cursor-desktop"), "");
+
+    await withFakeDom(async ({ document, container }) => {
+      const { bridge } = createMockBridge(async (method) => {
+        if (method === "harnesses.discover") return { adapters: extendedAdapters, discovered };
+        return {};
+      });
+
+      function Wrapper() {
+        const [labelDraft, setLabelDraft] = useState("");
+        return (
+          <HarnessCreatePane
+            adapters={extendedAdapters}
+            isMobile={false}
+            labelDraft={labelDraft}
+            onLabelDraftChange={setLabelDraft}
+            onCancel={noop}
+            onSaved={noopAsync}
+          />
+        );
+      }
+
+      const selectAdapter = async (displayLabel: string) => {
+        const trigger = document.body.findAll((el) => el.className.includes("paper-select-trigger"))[0]!;
+        await act(async () => {
+          (reactProps(trigger)?.onClick as () => void)();
+          await Promise.resolve();
+        });
+        const option = document.body.findAll(
+          (el) => el.getAttribute("role") === "option" && el.textContent.includes(displayLabel),
+        )[0]!;
+        assert.ok(option, `option ${displayLabel} should render`);
+        await act(async () => {
+          (reactProps(option)?.onClick as () => void)();
+          await Promise.resolve();
+        });
+      };
+
+      const root = createRoot(container as unknown as Element);
+      try {
+        await act(async () => {
+          root.render(
+            <UiBridgeProvider bridge={bridge} scrollbars="native">
+              <Wrapper />
+            </UiBridgeProvider>,
+          );
+          await Promise.resolve();
+          await Promise.resolve();
+        });
+
+        const getLabelInput = () => document.body.findAll((el) => el.tagName === "INPUT" && el.id.endsWith("-label"))[0]!;
+        const getEntryInput = () => document.body.findAll((el) => el.tagName === "INPUT" && el.id.endsWith("-entry"))[0]!;
+
+        // Initial adapter auto-fills displayName and discovered path.
+        assert.equal(getLabelInput().value, "Codex");
+        assert.equal(getEntryInput().value, "/opt/homebrew/bin/codex");
+
+        // Switch to Claude Code -> updates both auto-filled label and discovered path (preferring non-versioned path).
+        await selectAdapter("Claude Code");
+        assert.equal(getLabelInput().value, "Claude Code");
+        assert.equal(getEntryInput().value, "/usr/local/bin/claude");
+
+        // Switch to uninstalled Cursor desktop -> updates label, clears auto-filled path, updates placeholder.
+        await selectAdapter("Cursor");
+        assert.equal(getLabelInput().value, "Cursor");
+        assert.equal(getEntryInput().value, "");
+        assert.equal(getEntryInput().getAttribute("placeholder"), "/Applications/Antigravity.app");
+
+        // Manual edits to label & entryPath are preserved across adapter switches.
+        await act(async () => {
+          (reactProps(getLabelInput())?.onChange as (e: { target: { value: string } }) => void)({ target: { value: "My Custom Engine" } });
+          (reactProps(getEntryInput())?.onChange as (e: { target: { value: string } }) => void)({ target: { value: "/custom/bin/tool" } });
+        });
+        await selectAdapter("Codex");
+        assert.equal(getLabelInput().value, "My Custom Engine");
+        assert.equal(getEntryInput().value, "/custom/bin/tool");
+
+        // Clearing fields and switching adapter resumes smart auto-fill.
+        await act(async () => {
+          (reactProps(getLabelInput())?.onChange as (e: { target: { value: string } }) => void)({ target: { value: "" } });
+          (reactProps(getEntryInput())?.onChange as (e: { target: { value: string } }) => void)({ target: { value: "" } });
+        });
+        await selectAdapter("Claude Code");
+        assert.equal(getLabelInput().value, "Claude Code");
+        assert.equal(getEntryInput().value, "/usr/local/bin/claude");
+      } finally {
+        await act(async () => { root.unmount(); });
+      }
     });
   });
 

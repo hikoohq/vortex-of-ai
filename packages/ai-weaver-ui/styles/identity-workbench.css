@@ -819,6 +819,10 @@
   .sp-idw-spec-cell {
     padding: 8px 10px;
   }
+
+  .sp-idw-overview-quota > .sp-qgrid--overview {
+    padding: 9px 10px 10px;
+  }
 }
 
 .sp-idw-inherit-bar {

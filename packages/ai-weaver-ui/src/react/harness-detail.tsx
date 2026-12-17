@@ -196,21 +196,67 @@ export function HarnessTrustPathSummary({
   );
 }
 
-function useAdapterOptions(adapters: readonly HarnessAdapterSummary[], targetId: string) {
-  const locale = useUiLocale();
-  return useMemo(() => {
-    const opts = adapters.map((adapter) => ({
-      value: adapter.targetId,
-      label: `${adapter.displayName} (${adapter.targetId})`,
-    }));
-    if (targetId && !opts.some((opt) => opt.value === targetId)) {
-      opts.push({
-        value: targetId,
-        label: `${targetId}${tr("shared.harness.fieldAdapterMissing", "（未装适配器）")}`,
-      });
-    }
-    return opts;
-  }, [adapters, targetId, locale]);
+export function formatHarnessAdapterDisplay(
+  targetId: string,
+  adapter?: Pick<HarnessAdapterSummary, "displayName">,
+): string {
+  if (adapter?.displayName) return `${adapter.displayName} (${targetId})`;
+  return `${targetId}${tr("shared.harness.fieldAdapterMissing", "（未装适配器）")}`;
+}
+
+export function pickDiscoveredEntryPath(
+  discovered: readonly DiscoveredHarnessItem[],
+  targetId: string,
+): string {
+  if (!targetId.trim()) return "";
+  const matches = discovered.filter(
+    (item) => item.targetId === targetId && item.available && Boolean(item.entryPath?.trim()),
+  );
+  if (matches.length === 0) return "";
+  const preferred = matches.find((item) => !isVersionedHarnessPath(item.entryPath)) ?? matches[0];
+  return preferred.entryPath.trim();
+}
+
+export function HarnessReadonlyAdapterField({
+  targetId,
+  adapter,
+  id,
+}: {
+  targetId: string;
+  adapter?: Pick<HarnessAdapterSummary, "displayName">;
+  id?: string;
+}) {
+  useUiLocale();
+  const fullText = formatHarnessAdapterDisplay(targetId, adapter);
+  return (
+    <Field
+      label={tr("shared.harness.fieldAdapter", "适配引擎")}
+      hint={tr("shared.harness.fieldAdapterReadonlyHint", "如需更换引擎请新建基类")}
+    >
+      <div
+        id={id}
+        className="sp-harness-adapter-readonly"
+        data-readonly-adapter={targetId}
+        aria-readonly="true"
+        title={fullText}
+      >
+        <svg className="sp-harness-adapter-lock" viewBox="0 0 16 16" aria-hidden="true">
+          <rect x="3.25" y="7.25" width="9.5" height="6.5" rx="1.5" />
+          <path d="M5.5 7.25V5a2.5 2.5 0 0 1 5 0v2.25" />
+        </svg>
+        <span className="sp-harness-adapter-text">
+          {adapter?.displayName ? (
+            <>
+              <span>{adapter.displayName}</span>{" "}
+              <span className="sp-mono sp-harness-adapter-id">{`(${targetId})`}</span>
+            </>
+          ) : (
+            fullText
+          )}
+        </span>
+      </div>
+    </Field>
+  );
 }
 
 export function HarnessDetailPane({
@@ -251,18 +297,16 @@ export function HarnessDetailPane({
 
   const serverDraft = useMemo(
     () => ({
-      targetId: selected?.targetId ?? "",
       label: selected?.label ?? "",
       entryPath: selected?.entryPath ?? "",
       shareNativeAssets: savedShareEnabled,
       nativeExtensions: savedNativeExtEnabled,
       userTags: savedUserTags,
     }),
-    [selected?.targetId, selected?.label, selected?.entryPath, savedShareEnabled, savedNativeExtEnabled, savedUserTags],
+    [selected?.label, selected?.entryPath, savedShareEnabled, savedNativeExtEnabled, savedUserTags],
   );
   const pageDraft = usePageDraftState(serverDraft, { entityKey: selected?.id ?? null });
   const {
-    targetId: formTargetId,
     label: formLabel,
     entryPath: formEntryPath,
     shareNativeAssets: formShareNativeAssets,
@@ -355,15 +399,10 @@ export function HarnessDetailPane({
     }
   }, [supportsAccounts, subTab]);
 
-  const adapterOptions = useAdapterOptions(adapters, formTargetId);
-  const targetOrPathChanged = Boolean(
-    selected &&
-      (formTargetId.trim() !== selected.targetId ||
-        formEntryPath !== selected.entryPath),
-  );
+  const entryPathChanged = Boolean(selected && formEntryPath !== selected.entryPath);
   const targetDirty = Boolean(
     selected &&
-      (targetOrPathChanged ||
+      (entryPathChanged ||
         formLabel.trim() !== (selected.label ?? "").trim()),
   );
   const tagsDirty = Boolean(
@@ -427,16 +466,16 @@ export function HarnessDetailPane({
 
   const handleSaveEdit = async (event?: FormEvent<HTMLFormElement>) => {
     event?.preventDefault();
-    if (!bridge || saving || !isDirty || !formEntryPath.trim() || !formTargetId.trim() || Boolean(busyId)) return;
+    if (!bridge || saving || !isDirty || !formEntryPath.trim() || !selected.targetId.trim() || Boolean(busyId)) return;
     setSaving(true);
     try {
       const saved = await bridge.invoke<HarnessEntry>("harnesses.save", {
         id: selected.id,
-        targetId: formTargetId.trim(),
-        entryPath: targetOrPathChanged ? formEntryPath.trim() : selected.entryPath,
+        targetId: selected.targetId,
+        entryPath: entryPathChanged ? formEntryPath.trim() : selected.entryPath,
         label: formLabel.trim(),
         create: false,
-        confirm: targetOrPathChanged,
+        confirm: entryPathChanged,
         ...(nativeDirty
           ? {
               shareNativeAssets: shareEnabled,
@@ -447,7 +486,6 @@ export function HarnessDetailPane({
       });
       pageDraft.commit(
         {
-          targetId: saved.targetId,
           label: saved.label ?? "",
           entryPath: saved.entryPath,
           shareNativeAssets: saved.shareNativeAssets !== false,
@@ -624,7 +662,7 @@ export function HarnessDetailPane({
             title={tr("shared.harness.cardTargetTitle", "执行目标与配置")}
             subtitle={tr(
               "shared.harness.cardTargetSub",
-              "可以修改显示名称、适配器或程序位置；修改程序位置或适配器后保存将一步生效并信任。",
+              "可以修改显示名称或程序位置；修改程序位置后保存将一步生效并信任。",
             )}
             dirty={targetDirty || tagsDirty}
           >
@@ -656,25 +694,11 @@ export function HarnessDetailPane({
             />
             <div className="sp-form">
               <div className="sp-form-row">
-                <Field label={tr("shared.harness.fieldAdapter", "适配引擎")} htmlFor={`${idPrefix}-target`} required>
-                  {adapterOptions.length > 0 ? (
-                    <Select
-                      id={`${idPrefix}-target`}
-                      ariaLabel={tr("shared.harness.fieldAdapter", "适配引擎")}
-                      options={adapterOptions}
-                      value={formTargetId}
-                      onChange={(nextTarget) => pageDraft.patchDraft({ targetId: nextTarget })}
-                    />
-                  ) : (
-                    <input
-                      id={`${idPrefix}-target`}
-                      className="sp-input sp-input--mono"
-                      value={formTargetId}
-                      required
-                      onChange={(event) => pageDraft.patchDraft({ targetId: event.target.value })}
-                    />
-                  )}
-                </Field>
+                <HarnessReadonlyAdapterField
+                  id={`${idPrefix}-target`}
+                  targetId={selected.targetId}
+                  adapter={selectedAdapter}
+                />
                 <Field label={tr("shared.harness.fieldLabel", "显示名称（可选）")} htmlFor={`${idPrefix}-label`}>
                   <input
                     id={`${idPrefix}-label`}
@@ -686,7 +710,7 @@ export function HarnessDetailPane({
                 </Field>
               </div>
               {(() => {
-                const entryMeta = resolveHarnessEntryHint(adapters.find((a) => a.targetId === formTargetId));
+                const entryMeta = resolveHarnessEntryHint(selectedAdapter);
                 return (
                   <Field
                     label={tr("shared.harness.fieldEntryPath", "可执行入口路径")}
@@ -952,10 +976,10 @@ export function HarnessDetailPane({
         mode="edit"
         dirty={isDirty}
         saving={saving}
-        canSave={Boolean(formEntryPath.trim() && formTargetId.trim() && !busyId)}
+        canSave={Boolean(formEntryPath.trim() && selected.targetId.trim() && !busyId)}
         dirtySections={dirtySections}
         saveLabel={
-          targetOrPathChanged
+          entryPathChanged
             ? tr("shared.harness.saveAndTrust", "保存并信任")
             : tr("shared.harness.saveChanges", "保存修改")
         }
@@ -969,6 +993,7 @@ export function HarnessDetailPane({
 
 export interface HarnessCreatePaneProps {
   adapters: readonly HarnessAdapterSummary[];
+  discovered?: readonly DiscoveredHarnessItem[];
   existingIds?: readonly string[] | ReadonlySet<string>;
   isMobile: boolean;
   labelDraft: string;
@@ -980,6 +1005,7 @@ export interface HarnessCreatePaneProps {
 
 export function HarnessCreatePane({
   adapters,
+  discovered,
   existingIds,
   isMobile,
   labelDraft,
@@ -995,16 +1021,115 @@ export function HarnessCreatePane({
   const [formTargetId, setFormTargetId] = useState(adapters[0]?.targetId ?? "");
   const [formId, setFormId] = useState("");
   const [formEntryPath, setFormEntryPath] = useState("");
+  const [localDiscovered, setLocalDiscovered] = useState<DiscoveredHarnessItem[]>([]);
   const [shareNativeAssets, setShareNativeAssets] = useState(true);
   const [nativeExtensions, setNativeExtensions] = useState(true);
   const [saving, setSaving] = useState(false);
   const [submitted, setSubmitted] = useState(false);
+  const [userEdited, setUserEdited] = useState(false);
   const onDirtyChangeRef = useRef(onDirtyChange);
   onDirtyChangeRef.current = onDirtyChange;
+  const onLabelDraftChangeRef = useRef(onLabelDraftChange);
+  onLabelDraftChangeRef.current = onLabelDraftChange;
+  const labelDraftRef = useRef(labelDraft);
+  labelDraftRef.current = labelDraft;
+  const entryPathRef = useRef(formEntryPath);
+  entryPathRef.current = formEntryPath;
+  const targetIdRef = useRef(formTargetId);
+  targetIdRef.current = formTargetId;
+  const autoLabelRef = useRef<string | null>(null);
+  const autoEntryPathRef = useRef<string | null>(null);
+  const entryPathTouchedRef = useRef(false);
+  const initialLabelSyncedRef = useRef(false);
+
+  const effectiveDiscovered = discovered && discovered.length > 0 ? discovered : localDiscovered;
+  const effectiveDiscoveredRef = useRef(effectiveDiscovered);
+  effectiveDiscoveredRef.current = effectiveDiscovered;
 
   useEffect(() => {
-    if (!formTargetId && adapters[0]?.targetId) setFormTargetId(adapters[0].targetId);
+    if (!formTargetId && adapters[0]?.targetId) {
+      setFormTargetId(adapters[0].targetId);
+    }
   }, [formTargetId, adapters]);
+
+  // Initial adapter sync: auto-fill empty display name for the initial selected adapter.
+  useEffect(() => {
+    if (initialLabelSyncedRef.current || !formTargetId) return;
+    const initialAdapter = adapters.find((adapter) => adapter.targetId === formTargetId);
+    if (!initialAdapter) return;
+    initialLabelSyncedRef.current = true;
+    if (labelDraftRef.current.trim() === "") {
+      autoLabelRef.current = initialAdapter.displayName || null;
+      if (initialAdapter.displayName) {
+        onLabelDraftChangeRef.current(initialAdapter.displayName);
+      }
+    }
+  }, [adapters, formTargetId]);
+
+  // Reuse parent discovery when available; otherwise run a lightweight one-shot discover on mount.
+  const hasParentDiscovered = Boolean(discovered && discovered.length > 0);
+  useEffect(() => {
+    if (hasParentDiscovered || !bridge) return;
+    let cancelled = false;
+    void bridge
+      .invoke<{ adapters?: HarnessAdapterSummary[]; discovered?: DiscoveredHarnessItem[] }>("harnesses.discover", {})
+      .then((res) => {
+        if (cancelled) return;
+        const items = Array.isArray(res?.discovered) ? res.discovered : [];
+        if (items.length > 0) setLocalDiscovered(items);
+      })
+      .catch(() => undefined);
+    return () => {
+      cancelled = true;
+    };
+  }, [bridge, hasParentDiscovered]);
+
+  // Populate discovered executable path when discovery arrives and the user has not manually typed one.
+  useEffect(() => {
+    if (effectiveDiscovered.length === 0 || !formTargetId || entryPathTouchedRef.current) return;
+    const curPath = entryPathRef.current;
+    const canAutoFill =
+      curPath.trim() === "" || (autoEntryPathRef.current !== null && curPath === autoEntryPathRef.current);
+    if (!canAutoFill) return;
+    const nextPath = pickDiscoveredEntryPath(effectiveDiscovered, formTargetId);
+    if (!nextPath && curPath.trim() === "") return;
+    autoEntryPathRef.current = nextPath || null;
+    if (nextPath !== curPath) {
+      entryPathRef.current = nextPath;
+      setFormEntryPath(nextPath);
+    }
+  }, [effectiveDiscovered, formTargetId]);
+
+  const handleTargetChange = useCallback(
+    (nextTargetId: string) => {
+      if (nextTargetId !== targetIdRef.current) setUserEdited(true);
+      targetIdRef.current = nextTargetId;
+      setFormTargetId(nextTargetId);
+
+      const nextAdapter = adapters.find((adapter) => adapter.targetId === nextTargetId) ?? null;
+      if (nextAdapter) {
+        const nextAutoLabel = nextAdapter.displayName;
+        const curLabel = labelDraftRef.current;
+        if (curLabel.trim() === "" || (autoLabelRef.current !== null && curLabel === autoLabelRef.current)) {
+          autoLabelRef.current = nextAutoLabel || null;
+          if (curLabel !== nextAutoLabel) {
+            labelDraftRef.current = nextAutoLabel;
+            onLabelDraftChangeRef.current(nextAutoLabel);
+          }
+        }
+      }
+
+      const curPath = entryPathRef.current;
+      if (curPath.trim() === "" || (autoEntryPathRef.current !== null && curPath === autoEntryPathRef.current)) {
+        const nextAutoPath = pickDiscoveredEntryPath(effectiveDiscoveredRef.current, nextTargetId);
+        autoEntryPathRef.current = nextAutoPath || null;
+        entryPathTouchedRef.current = false;
+        entryPathRef.current = nextAutoPath;
+        setFormEntryPath(nextAutoPath);
+      }
+    },
+    [adapters],
+  );
 
   const adapterOptions = useMemo<SelectOptionItem[]>(
     () => adapters.map((adapter) => ({ value: adapter.targetId, label: adapter.displayName, description: adapter.targetId })),
@@ -1012,7 +1137,13 @@ export function HarnessCreatePane({
   );
   const selectedAdapter = adapters.find((adapter) => adapter.targetId === formTargetId) ?? null;
   const supportsIsolation = selectedAdapter?.capabilities?.isolatedProfile !== false;
-  const isDirty = Boolean(formId.trim() || labelDraft.trim() || formEntryPath.trim());
+  const hasManualLabel = Boolean(labelDraft.trim() && labelDraft !== autoLabelRef.current);
+  const hasManualEntry = Boolean(formEntryPath.trim() && formEntryPath !== autoEntryPathRef.current);
+  const isDirty = Boolean(
+    hasManualLabel ||
+      hasManualEntry ||
+      (userEdited && (formId.trim() || labelDraft.trim() || formEntryPath.trim())),
+  );
 
   useEffect(() => {
     onDirtyChangeRef.current?.(isDirty);
@@ -1028,7 +1159,13 @@ export function HarnessCreatePane({
       title: tr("shared.harness.pickExecutableTitle", "选择本机 AI 引擎执行入口"),
       multiSelect: false,
     });
-    if (files?.[0]) setFormEntryPath(files[0]);
+    if (files?.[0]) {
+      setUserEdited(true);
+      entryPathTouchedRef.current = true;
+      autoEntryPathRef.current = null;
+      entryPathRef.current = files[0];
+      setFormEntryPath(files[0]);
+    }
   };
 
   const handleSubmit = async (event?: FormEvent<HTMLFormElement>) => {
@@ -1107,7 +1244,7 @@ export function HarnessCreatePane({
                     ariaLabel={tr("shared.harness.fieldAdapter", "适配引擎")}
                     options={adapterOptions}
                     value={formTargetId}
-                    onChange={setFormTargetId}
+                    onChange={handleTargetChange}
                   />
                 </Field>
               ) : (
@@ -1115,7 +1252,7 @@ export function HarnessCreatePane({
                   id={`${idPrefix}-target`}
                   label={tr("shared.harness.fieldAdapter", "适配引擎")}
                   value={formTargetId}
-                  onChange={setFormTargetId}
+                  onChange={handleTargetChange}
                   required
                   disabled={saving}
                   showEmptyError={submitted}
@@ -1129,7 +1266,13 @@ export function HarnessCreatePane({
                     className="sp-input"
                     value={labelDraft}
                     placeholder={tr("shared.harness.fieldLabelPlaceholder", "例如 Codex 本机")}
-                    onChange={(event) => onLabelDraftChange(event.target.value)}
+                    onChange={(event) => {
+                      const next = event.target.value;
+                      setUserEdited(true);
+                      autoLabelRef.current = null;
+                      labelDraftRef.current = next;
+                      onLabelDraftChange(next);
+                    }}
                   />
                 </Field>
                 <ResourceIdField
@@ -1161,7 +1304,14 @@ export function HarnessCreatePane({
                         value={formEntryPath}
                         required
                         placeholder={entryMeta.placeholder}
-                        onChange={(event) => setFormEntryPath(event.target.value)}
+                        onChange={(event) => {
+                          const next = event.target.value;
+                          setUserEdited(true);
+                          entryPathTouchedRef.current = true;
+                          autoEntryPathRef.current = null;
+                          entryPathRef.current = next;
+                          setFormEntryPath(next);
+                        }}
                       />
                       {bridge?.chooseFile && (
                         <Button size="small" onClick={() => void handlePickExecutable()}>
