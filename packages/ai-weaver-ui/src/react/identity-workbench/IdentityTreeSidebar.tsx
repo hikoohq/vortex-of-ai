@@ -645,6 +645,7 @@ export const IdentityTreeSidebar = memo(function IdentityTreeSidebar({
                                           <QuotaInlineBadge
                                             mode="pool"
                                             items={targetPool.inlineItems}
+                                            omitBucketPrefix
                                             showSourceBadge
                                             sourceKind="pool"
                                             focusable={false}
@@ -670,25 +671,39 @@ export const IdentityTreeSidebar = memo(function IdentityTreeSidebar({
                                         ? (typeof item.document.accountId === "string" ? item.document.accountId.trim() : "")
                                         : "";
                                     const fixedAcc = fixedAccId ? accountsById.get(fixedAccId) : undefined;
+                                    const rawEffectiveQuota =
+                                      supplyMode === "account" && fixedAcc
+                                        ? null
+                                        : resolveDerivedEffectiveQuota(
+                                            item,
+                                            accountsById,
+                                            gatewayQuotasById,
+                                            harnessQuotasById,
+                                            group.harness,
+                                            poolNowMs,
+                                          );
                                     const snap =
                                       supplyMode === "account" && fixedAcc
                                         ? accountQuotaToDisplaySnapshot(fixedAcc, undefined, poolNowMs, itemBuckets)
                                         : quotaToDisplaySnapshot(
-                                            resolveDerivedEffectiveQuota(
-                                              item,
-                                              accountsById,
-                                              gatewayQuotasById,
-                                              harnessQuotasById,
-                                              group.harness,
-                                              poolNowMs,
-                                            ),
+                                            rawEffectiveQuota,
                                             poolNowMs,
                                             itemBuckets,
                                           );
+                                    const fullSnap =
+                                      supplyMode === "account" && fixedAcc
+                                        ? fixedAcc.quota
+                                          ? quotaToDisplaySnapshot(fixedAcc.quota, poolNowMs)
+                                          : null
+                                        : rawEffectiveQuota
+                                          ? quotaToDisplaySnapshot(rawEffectiveQuota, poolNowMs)
+                                          : null;
                                     return (
                                       <QuotaInlineBadge
                                         mode="single"
                                         snapshot={snap}
+                                        fullSnapshot={fullSnap}
+                                        omitBucketPrefix
                                         showSourceBadge
                                         sourceKind={
                                           supplyMode === "gateway"

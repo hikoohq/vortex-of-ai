@@ -1,9 +1,11 @@
 import { useEffect, useId, useMemo, useRef, useState, type KeyboardEvent } from "react";
+import type { UnifiedQuotaSnapshot } from "@hikoo-core/ai-law-contracts";
 import { tr } from "../i18n.js";
 import { AvatarBadge } from "./avatar-badge.js";
 import { useUiLocale } from "./bridge.js";
 import { moveDialogFocusFromAnchor } from "./dialog-stack.js";
 import { PaperTooltip, PopoverPortal, useAnchoredPopover } from "./popover.js";
+import { buildQuotaTooltipWindows, formatQuotaTooltipWindowsText } from "./quota-display.js";
 
 export interface IdentityOption {
   id: string;
@@ -34,6 +36,12 @@ export interface IdentityOption {
   quotaState?: "ok" | "low" | "exhausted";
   /** Optional short sampled quota label (omit when unsampled). */
   quotaText?: string;
+  /** Optional identity-projected quota snapshot for inline label + hover tooltip. */
+  quota?: UnifiedQuotaSnapshot | null;
+  /** Optional untrimmed provider/account snapshot; hover tooltip expands every bucket with active ones pinned first. */
+  quotaFullSnapshot?: UnifiedQuotaSnapshot | null;
+  /** Identity single-bucket projection: omit redundant bucket prefixes in label/tooltip. */
+  quotaSingleBucket?: boolean;
   /** Custom secondary summary line; defaults to `harness · model · route · tools`. */
   summary?: string;
   disabled?: boolean;
@@ -520,10 +528,16 @@ export function IdentitySelect({
                 const shown = tagPills.slice(0, MAX_VISIBLE_PILLS);
                 const overflow = tagPills.length - shown.length;
                 const desc = entry.description?.trim() ?? "";
-                const showQuota = Boolean(entry.quotaState || entry.quotaText);
-                const quotaTooltip = showQuota
+                const showQuota = Boolean(entry.quotaState || entry.quotaText || entry.quota);
+                const baseQuotaTooltip = showQuota
                   ? resolveIdentityQuotaTooltip(entry.quotaState, entry.quotaText)
                   : "";
+                const fullQuotaTip = entry.quota
+                  ? buildQuotaTooltipWindows(entry.quota, entry.quotaFullSnapshot ?? null)
+                  : { rows: [], expanded: false };
+                const quotaTooltip = fullQuotaTip.expanded
+                  ? formatQuotaTooltipWindowsText(fullQuotaTip.rows)
+                  : baseQuotaTooltip;
                 const fullTitle = [entry.name, summary || entry.id, desc, quotaTooltip]
                   .filter(Boolean)
                   .join(" · ");

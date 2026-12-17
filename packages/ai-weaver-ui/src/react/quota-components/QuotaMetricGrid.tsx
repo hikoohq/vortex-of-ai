@@ -2,7 +2,9 @@ import { useState } from "react";
 import { tr } from "../../i18n.js";
 import { useUiBridge, useUiLocale } from "../bridge.js";
 import { Button, StatusBadge } from "../controls.js";
+import { PaperTooltip } from "../popover.js";
 import {
+  buildQuotaTooltipWindows,
   formatBurnRateHint,
   formatCompactResetSlot,
   formatCurrencyAmountIntl,
@@ -11,10 +13,12 @@ import {
   formatQuotaMessage,
   formatQuotaPercent,
   formatQuotaReset,
+  formatQuotaTooltipWindowsText,
   groupQuotaWindows,
   isSafeHttpsUrl,
   QuotaRefreshButton,
 } from "../quota-display.js";
+import { shouldOmitQuotaBucketPrefix } from "../quota-window-labels.js";
 import { useQuotaExpiryWakeup, useQuotaLocalClock } from "./hooks.js";
 import {
   earliestDisplayResetMs,
@@ -37,6 +41,8 @@ import {
  */
 export function QuotaMetricGrid({
   snapshot,
+  fullSnapshot,
+  omitBucketPrefix = false,
   title,
   subtitle,
   sourceLabel,
@@ -122,9 +128,12 @@ export function QuotaMetricGrid({
     : "idle";
 
   const freshnessText = projected ? formatFreshnessAgo(projected.checkedAt, nowMs) : null;
+  const omitPrefix = omitBucketPrefix && shouldOmitQuotaBucketPrefix(projected?.windows);
   const groupedWindows = projected
-    ? groupQuotaWindows(projected.windows, projected.bucketsGrouped)
+    ? groupQuotaWindows(projected.windows, projected.bucketsGrouped, { omitBucketPrefix: omitPrefix })
     : [];
+  const fullTip = buildQuotaTooltipWindows(projected, fullSnapshot ?? projected?.fullSnapshot ?? null, nowMs);
+  const fullTipText = fullTip.expanded ? formatQuotaTooltipWindowsText(fullTip.rows, nowMs) : "";
 
   const hasAmount =
     projected !== null &&
@@ -222,7 +231,7 @@ export function QuotaMetricGrid({
       actions,
   );
 
-  return (
+  const gridNode = (
     <section
       className={[
         "sp-qgrid",
@@ -332,7 +341,7 @@ export function QuotaMetricGrid({
                   >
                     <div className="sp-qgrid-tile-head">
                       <div className="sp-qgrid-tile-label-wrap">
-                        <span className="sp-qgrid-tile-label" title={row.label}>
+                        <span className="sp-qgrid-tile-label" title={fullTip.expanded ? fullTipText : row.fullLabel}>
                           {row.label}
                         </span>
                         {hasPoolModels && (
@@ -544,5 +553,12 @@ export function QuotaMetricGrid({
         </div>
       )}
     </section>
+  );
+  return fullTip.expanded && fullTipText ? (
+    <PaperTooltip label={fullTipText} className="sp-qgrid-fulltip-anchor">
+      {gridNode}
+    </PaperTooltip>
+  ) : (
+    gridNode
   );
 }

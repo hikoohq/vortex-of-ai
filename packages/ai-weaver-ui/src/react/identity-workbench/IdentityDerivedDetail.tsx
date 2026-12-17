@@ -890,6 +890,8 @@ export const IdentityDerivedDetail = memo(function IdentityDerivedDetail({
               name: poolActive.label,
             })}
             snapshot={snapVisible ? displaySnap : null}
+            fullSnapshot={poolActive.quota ? quotaToDisplaySnapshot(poolActive.quota, poolNowMs) : null}
+            omitBucketPrefix
             unsupportedReason={snapVisible ? undefined : "not-queried"}
             showSourceBadge
             sourceKind="pool"
@@ -1018,11 +1020,21 @@ export const IdentityDerivedDetail = memo(function IdentityDerivedDetail({
       effectiveQuotaScope.scope === "account" && selectedAccount
         ? accountQuotaToDisplaySnapshot(selectedAccount, undefined, poolNowMs, effectiveQuotaBuckets)
         : quotaToDisplaySnapshot(effectiveQuota, poolNowMs, effectiveQuotaBuckets);
+    const fullDisplaySnap =
+      effectiveQuotaScope.scope === "account" && selectedAccount
+        ? selectedAccount.quota
+          ? quotaToDisplaySnapshot(selectedAccount.quota, poolNowMs)
+          : null
+        : effectiveQuota
+          ? quotaToDisplaySnapshot(effectiveQuota, poolNowMs)
+          : null;
     return (
       <QuotaMetricGrid
         variant="overview"
         title={tr("shared.quota.slotTitle", "剩余额度")}
         snapshot={effectiveQuotaVisible ? displaySnap : null}
+        fullSnapshot={fullDisplaySnap}
+        omitBucketPrefix
         unsupportedReason={effectiveQuotaVisible ? undefined : "not-queried"}
         showSourceBadge
         sourceKind={effectiveQuotaScope.scope}

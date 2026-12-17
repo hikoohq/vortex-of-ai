@@ -3,10 +3,12 @@ import { describe, it } from "node:test";
 import type { UnifiedQuotaSnapshot } from "@hikoo-core/ai-law-contracts";
 import { i18n } from "../i18n.js";
 import {
+  buildQuotaTooltipWindows,
   formatBurnRateHint,
   formatCompactResetSlot,
   formatCurrencyAmountIntl,
   formatQuotaMessage,
+  formatQuotaTooltipWindowsText,
   groupQuotaWindows,
   hasVisibleQuota,
   isSafeHttpsUrl,
@@ -18,6 +20,7 @@ import {
   windowRemainingPercent,
   type QuotaSnapshotDisplay,
 } from "./quota-display.js";
+import { shouldOmitQuotaBucketPrefix, stripQuotaWindowBucketPrefix } from "./quota-window-labels.js";
 
 const T0 = Date.parse("2026-12-04T10:00:00.000Z");
 const T1 = Date.parse("2026-12-04T12:00:00.000Z");
@@ -347,5 +350,74 @@ describe("#1 quota-display projection & upstream 429 message preservation", () =
     const afterOneHour = projectQuotaForDisplay(shortNoReset, T0 + 3_600_000)!;
     assert.equal(afterOneHour.state, "ok");
     assert.deepEqual(afterOneHour.windows, [{ key: "5h", windowMinutes: 300, usedPercent: 35 }]);
+  });
+
+  it("omits redundant bucket prefixes only for single-bucket identity projections and keeps full prefixes for multi-bucket views and full-bucket tooltips", () => {
+    const H = 3_600_000;
+    const D = 24 * H;
+    const fullWindows = [
+      { key: "gemini-5h", label: "Gemini 5h", bucket: "gemini", usedPercent: 18, resetsAt: new Date(T0 + 4 * H).toISOString() },
+      { key: "gemini-weekly", label: "Gemini 7d", bucket: "gemini", usedPercent: 30, resetsAt: new Date(T0 + 6 * D).toISOString() },
+      { key: "gemini-argon-wtu-weekly", label: "Gemini Argon 7d", bucket: "gemini-argon", usedPercent: 40, resetsAt: new Date(T0 + 5 * D).toISOString() },
+      { key: "3p-5h", label: "Claude 5h", bucket: "3p", usedPercent: 100, resetsAt: new Date(T0 + 2 * H).toISOString() },
+      { key: "3p-weekly", label: "Claude 7d", bucket: "3p", usedPercent: 88, resetsAt: new Date(T0 + 4 * D).toISOString() },
+    ];
+
+    // 1. Generic single-bucket rule: all visible windows share one declared bucket
+    assert.equal(shouldOmitQuotaBucketPrefix(fullWindows, ["gemini"]), true);
+    assert.equal(shouldOmitQuotaBucketPrefix(fullWindows, ["3p"]), true);
+    assert.equal(shouldOmitQuotaBucketPrefix(fullWindows, ["gemini-argon"]), true);
+    // Multi-bucket / engine-level / unknown-model fallback keep prefixes
+    assert.equal(shouldOmitQuotaBucketPrefix(fullWindows), false);
+    assert.equal(shouldOmitQuotaBucketPrefix(fullWindows, ["gemini", "3p"]), false);
+    // Shared windows (no bucket) coexisting with a dedicated sub-bucket keep prefixes (Claude Code 5h/7d + Opus 7d)
+    const sharedPlusDedicated = [
+      { key: "5h", label: "5h" },
+      { key: "7d", label: "7d" },
+      { key: "7d-opus", label: "Opus 7d", bucket: "opus" },
+    ];
+    assert.equal(shouldOmitQuotaBucketPrefix(sharedPlusDedicated, ["opus"]), false);
+    assert.equal(shouldOmitQuotaBucketPrefix(sharedPlusDedicated), false);
+    assert.equal(shouldOmitQuotaBucketPrefix([]), false);
+
+    assert.equal(stripQuotaWindowBucketPrefix("Gemini 5h"), "5h");
+    assert.equal(stripQuotaWindowBucketPrefix("Claude 7d"), "7d");
+    assert.equal(stripQuotaWindowBucketPrefix("Gemini Argon 7d"), "7d");
+    assert.equal(stripQuotaWindowBucketPrefix("第三方 5h"), "5h");
+    assert.equal(stripQuotaWindowBucketPrefix("5h"), "5h");
+
+    // 2. groupQuotaWindows: single-bucket projection renders bare 5h/7d, multi-bucket keeps full prefixes
+    const single = groupQuotaWindows(fullWindows.filter((w) => w.bucket === "gemini"), false, { omitBucketPrefix: true });
+    assert.deepEqual(single.map((row) => row.label), ["5h", "7d"]);
+    assert.deepEqual(single.map((row) => row.fullLabel), ["Gemini 5h", "Gemini 7d"]);
+    const multi = groupQuotaWindows(fullWindows);
+    assert.deepEqual(multi.map((row) => row.label), [
+      "Gemini 5h", "Claude 5h", "Gemini 7d", "Gemini Argon 7d", "Claude 7d",
+    ]);
+
+    // 3. Full-bucket hover tooltip expands untrimmed snapshot: full prefixes, active windows pinned first, independent resets
+    const projected = { ...makeSnapshot({ state: "exhausted", windows: fullWindows.filter((w) => w.bucket === "3p") }) };
+    const fullSnap = makeSnapshot({ state: "exhausted", windows: fullWindows });
+    const tip = buildQuotaTooltipWindows(projected, fullSnap, T0);
+    assert.equal(tip.expanded, true);
+    assert.equal(tip.rows.length, 5);
+    assert.deepEqual(tip.rows.slice(0, 2).map((row) => row.key), ["3p-5h", "3p-weekly"]);
+    assert.deepEqual(tip.rows.map((row) => row.active), [true, true, false, false, false]);
+    assert.deepEqual(tip.rows.map((row) => row.label), [
+      "Claude 5h", "Claude 7d", "Gemini 5h", "Gemini 7d", "Gemini Argon 7d",
+    ]);
+    const text = formatQuotaTooltipWindowsText(tip.rows, T0);
+    assert.match(text, /^Claude 5h 0% 2h00m \(当前消耗\) · Claude 7d 12% 4d00h \(当前消耗\)/);
+    assert.match(text, /Gemini 5h 82% 4h00m/);
+    assert.match(text, /Gemini Argon 7d 60% 5d00h/);
+    // Distinct per-window reset countdowns preserved
+    assert.equal(tip.rows.find((row) => row.key === "gemini-5h")?.resetCompact, "4h00m");
+    assert.equal(tip.rows.find((row) => row.key === "gemini-argon-wtu-weekly")?.resetCompact, "5d00h");
+
+    // 4. Without extra full-snapshot windows the tooltip stays on the projected windows only
+    const notExpanded = buildQuotaTooltipWindows(projected, projected, T0);
+    assert.equal(notExpanded.expanded, false);
+    assert.deepEqual(notExpanded.rows.map((row) => row.key), ["3p-5h", "3p-weekly"]);
+    assert.deepEqual(notExpanded.rows.map((row) => row.active), [false, false]);
   });
 });

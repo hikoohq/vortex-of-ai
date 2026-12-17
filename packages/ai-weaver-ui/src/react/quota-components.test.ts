@@ -1068,6 +1068,42 @@ describe("Stage 1B account sequential pool workbench model & panel integration",
     assert.match(gridHtml, /Claude 7d/);
     assert.doesNotMatch(gridHtml, /sp-qgrid-meta-chip/, "header must not display competing top-level resetsAt when windows have own resetsAt");
 
+    // 8b. Single-bucket identity projection omits redundant bucket prefix; full snapshot expands tooltip title with active tags
+    const bucketGridSnapshot = {
+      state: "ok" as const,
+      checkedAt: nowIso,
+      windows: [
+        { key: "3p-5h", label: "Claude 5h", bucket: "3p", usedPercent: 25, resetsAt: f1 },
+        { key: "3p-weekly", label: "Claude 7d", bucket: "3p", usedPercent: 15, resetsAt: f2 },
+      ],
+    };
+    const singleGridHtml = renderToStaticMarkup(
+      createElement(QuotaMetricGrid, { title: "剩余额度", snapshot: bucketGridSnapshot, omitBucketPrefix: true }),
+    );
+    assert.match(singleGridHtml, /title="Claude 5h">5h</);
+    assert.match(singleGridHtml, /title="Claude 7d">7d</);
+    assert.doesNotMatch(singleGridHtml, />Claude 5h</);
+    const fullGridHtml = renderToStaticMarkup(
+      createElement(QuotaMetricGrid, {
+        title: "剩余额度",
+        snapshot: bucketGridSnapshot,
+        fullSnapshot: {
+          state: "ok",
+          checkedAt: nowIso,
+          windows: [
+            { key: "gemini-5h", label: "Gemini 5h", bucket: "gemini", usedPercent: 18, resetsAt: f1 },
+            { key: "gemini-argon-wtu-weekly", label: "Gemini Argon 7d", bucket: "gemini-argon", usedPercent: 40, resetsAt: f2 },
+            { key: "3p-5h", label: "Claude 5h", bucket: "3p", usedPercent: 25, resetsAt: f1 },
+            { key: "3p-weekly", label: "Claude 7d", bucket: "3p", usedPercent: 15, resetsAt: f2 },
+          ],
+        },
+        omitBucketPrefix: true,
+      }),
+    );
+    assert.match(fullGridHtml, /Claude 5h 75% [^"]*\(当前消耗\)/);
+    assert.match(fullGridHtml, /Gemini Argon 7d 60%/);
+    assert.doesNotMatch(fullGridHtml, /title="Claude 5h">5h</);
+
     // 9. resolveDraftQuotaBucketsSync priority order: gateway -> catalog -> saved -> rpc
     assert.deepEqual(
       resolveDraftQuotaBucketsSync({ supplyMode: "gateway", targetId: "antigravity-cli", effectiveModel: "claude-sonnet-4-6" }),
@@ -1212,8 +1248,10 @@ describe("Stage 1B account sequential pool workbench model & panel integration",
         onQuickLaunch: () => {},
       }),
     );
-    assert.match(sidebarHtml, /#2 · Claude 5h 75% · Claude 7d 85%/);
-    assert.match(sidebarHtml, /#1 · Gemini 5h 82% · Gemini 7d 70%/);
-    assert.match(sidebarHtml, /#1 · Gemini Argon 7d 60%/);
+    // Single-bucket derived identities omit redundant bucket prefixes (5h/7d only)
+    assert.match(sidebarHtml, /#2 · 5h 75% · 7d 85%/);
+    assert.doesNotMatch(sidebarHtml, /Claude 5h|Claude 7d|Gemini 5h|Gemini 7d|Gemini Argon 7d/);
+    assert.match(sidebarHtml, /#1 · 5h 82% · 7d 70%/);
+    assert.match(sidebarHtml, /#1 · 7d 60%/);
   });
 });

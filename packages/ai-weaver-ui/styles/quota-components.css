@@ -1596,3 +1596,20 @@
 :root[data-sp-reduced-motion="true"] .sp-qmatrix-icon-btn:active:not(:disabled) {
   transform: none;
 }
+
+/* Full-bucket hover tooltip (active projected windows pinned first and tagged) */
+.sp-qhover-windows--full .sp-qhover-win-row.is-active-bucket .sp-qhover-win-label {
+  font-weight: 600;
+  color: var(--sp-ink);
+}
+
+.sp-qhover-win-active {
+  grid-column: 1 / -1;
+  justify-self: start;
+}
+
+.sp-qgrid-fulltip-anchor {
+  display: block;
+  width: 100%;
+  min-width: 0;
+}

@@ -82,6 +82,26 @@ const KNOWN_ADAPTER_LABELS: Readonly<Record<string, QuotaWindowLabelEntry>> = {
   "session": ["shared.quota.win.session", "会话额度"],
 };
 
+export interface QuotaWindowLabelOptions {
+  /**
+   * When the visible identity-scoped projection contains windows from a single declared bucket,
+   * omit the redundant bucket prefix so `Gemini 5h` / `Claude 7d` / `Gemini Argon 7d` render as
+   * `5h` / `7d` / `7d`. Multi-bucket views (overview, shared + dedicated coexistence, full hover
+   * tooltip) must keep the full prefix.
+   */
+  omitBucketPrefix?: boolean;
+}
+
+const DURATION_TAIL_RE =
+  /^(.*\S)\s+((?:\d+(?:\.\d+)?[hdwm])|日额度|周额度|月额度|会话额度|daily|weekly|monthly|session)$/i;
+
+/** Strips a leading bucket/provider prefix from a duration label (`Gemini Argon 7d` → `7d`). */
+export function stripQuotaWindowBucketPrefix(label: string): string {
+  const trimmed = label.trim();
+  const match = trimmed.match(DURATION_TAIL_RE);
+  return match ? match[2] : trimmed;
+}
+
 /**
  * Resolves a concise, human-readable, locale-aware quota window title.
  * Normalizes known adapter labels (e.g. Antigravity CLI, Claude Code, Codex, Grok)
@@ -89,16 +109,47 @@ const KNOWN_ADAPTER_LABELS: Readonly<Record<string, QuotaWindowLabelEntry>> = {
  * preserves genuinely custom adapter labels (e.g. `GPT 5h`) verbatim, keeps concise bare
  * keys like `5h` / `7d`, and maps legacy raw machine keys cleanly.
  */
-export function formatQuotaWindowLabel(win: { key: string; label?: string }): string {
+export function formatQuotaWindowLabel(
+  win: { key: string; label?: string },
+  options?: QuotaWindowLabelOptions,
+): string {
   const explicit = win.label?.trim();
   const rawKey = win.key.trim();
   const lowerKey = rawKey.toLowerCase();
+  let resolved: string;
   if (explicit && explicit.toLowerCase() !== lowerKey) {
     const knownLabel = resolveWindowEntry(KNOWN_ADAPTER_LABELS[explicit.toLowerCase()]);
-    if (knownLabel) return knownLabel;
-    return explicit;
+    resolved = knownLabel ?? explicit;
+  } else {
+    const knownKey = resolveWindowEntry(KNOWN_WINDOW_KEYS[lowerKey] ?? KNOWN_ADAPTER_LABELS[lowerKey]);
+    resolved = knownKey ?? (explicit || rawKey);
   }
-  const knownKey = resolveWindowEntry(KNOWN_WINDOW_KEYS[lowerKey] ?? KNOWN_ADAPTER_LABELS[lowerKey]);
-  if (knownKey) return knownKey;
-  return explicit || rawKey;
+  return options?.omitBucketPrefix ? stripQuotaWindowBucketPrefix(resolved) : resolved;
+}
+
+/**
+ * Generic single-bucket rule: returns true only when every visible window belongs to the same
+ * declared non-empty bucket. Shared windows (no `bucket`) count as their own group, so a shared
+ * window coexisting with a dedicated sub-bucket yields `false` and keeps full prefixes.
+ */
+export function shouldOmitQuotaBucketPrefix(
+  windows: readonly { bucket?: string }[] | undefined | null,
+  buckets?: readonly string[] | null,
+): boolean {
+  if (!windows?.length) return false;
+  const normalizedBuckets = buckets
+    ?.map((bucket) => (typeof bucket === "string" ? bucket.trim() : ""))
+    .filter(Boolean);
+  const visible = normalizedBuckets?.length
+    ? windows.filter((win) => !win.bucket || normalizedBuckets.includes(win.bucket))
+    : windows;
+  if (!visible.length) return false;
+  let sharedBucket: string | undefined;
+  for (const win of visible) {
+    const bucket = win.bucket?.trim() || "";
+    if (!bucket) return false;
+    if (sharedBucket === undefined) sharedBucket = bucket;
+    else if (sharedBucket !== bucket) return false;
+  }
+  return sharedBucket !== undefined;
 }

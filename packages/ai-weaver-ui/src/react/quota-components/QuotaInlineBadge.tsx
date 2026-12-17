@@ -12,6 +12,7 @@ import { tr } from "../../i18n.js";
 import { useUiLocale } from "../bridge.js";
 import { PopoverPortal } from "../popover.js";
 import {
+  buildQuotaTooltipWindows,
   formatCompactResetSlot,
   formatCurrencyAmountIntl,
   formatFreshnessAgo,
@@ -19,7 +20,9 @@ import {
   formatQuotaPercent,
   formatQuotaReset,
   groupQuotaWindows,
+  type QuotaTooltipWindowRow,
 } from "../quota-display.js";
+import { shouldOmitQuotaBucketPrefix } from "../quota-window-labels.js";
 import { useSurfaceScopeActive } from "../surface-scope.js";
 import { useQuotaExpiryWakeup, useQuotaLocalClock } from "./hooks.js";
 import {
@@ -54,6 +57,7 @@ function summarizePool(
   locale: string,
   nowMs: number,
   explicitSummary?: string,
+  omitBucketPrefix = false,
 ): { text: string; tone: QuotaVisualTone; enabledCount: number } {
   const enabledItems = items.filter((item) => item.enabled);
   const enabledCount = enabledItems.length;
@@ -132,7 +136,9 @@ function summarizePool(
     };
   }
   if (target.snapshot && hasRenderableQuotaMetrics(target.snapshot, nowMs)) {
-    const summary = summarizeDisplayQuota(target.snapshot, locale, nowMs);
+    const summary = summarizeDisplayQuota(target.snapshot, locale, nowMs, {
+      omitBucketPrefix: omitBucketPrefix && shouldOmitQuotaBucketPrefix(target.snapshot.windows),
+    });
     return {
       text: `#${target.rank} · ${summary.text}`,
       tone: summary.tone,
@@ -191,6 +197,8 @@ function earliestPoolExpiryMs(
 export function QuotaInlineBadge({
   mode = "auto",
   snapshot,
+  fullSnapshot,
+  omitBucketPrefix = false,
   items,
   emptyLabel,
   hideWhenEmpty = false,
@@ -380,9 +388,10 @@ export function QuotaInlineBadge({
       )
     : null;
 
+  const singleFullSnapshot = fullSnapshot ?? projected?.fullSnapshot ?? null;
   const singleSummary = !isPoolMode
     ? projected && !isEmpty
-      ? summarizeDisplayQuota(projected, locale, nowMs)
+      ? summarizeDisplayQuota(projected, locale, nowMs, { omitBucketPrefix: omitBucketPrefix && shouldOmitQuotaBucketPrefix(projected.windows) })
       : {
           text:
             summaryText?.trim() ||
@@ -397,7 +406,7 @@ export function QuotaInlineBadge({
     : null;
 
   const poolSummary = isPoolMode
-    ? summarizePool(poolItems, locale, nowMs, summaryText)
+    ? summarizePool(poolItems, locale, nowMs, summaryText, omitBucketPrefix)
     : null;
 
   const badgeTone: QuotaVisualTone = isPoolMode
@@ -569,6 +578,7 @@ export function QuotaInlineBadge({
             <PoolHoverCardContent
               title={hoverSummaryTitle || tr("shared.quota.inline.poolTitle", "顺序池状态")}
               items={poolItems}
+              omitBucketPrefix={omitBucketPrefix}
               locale={locale}
               nowMs={nowMs}
             />
@@ -576,6 +586,8 @@ export function QuotaInlineBadge({
             <SingleHoverCardContent
               title={hoverSummaryTitle || tr("shared.quota.inline.singleTitle", "额度详情")}
               snapshot={projected!}
+              fullSnapshot={singleFullSnapshot}
+              omitBucketPrefix={omitBucketPrefix}
               locale={locale}
               nowMs={nowMs}
             />
@@ -643,11 +655,13 @@ export function QuotaInlineBadge({
 function PoolHoverCardContent({
   title,
   items,
+  omitBucketPrefix = false,
   locale,
   nowMs,
 }: {
   title: string;
   items: readonly QuotaInlinePoolItem[];
+  omitBucketPrefix?: boolean;
   locale: string;
   nowMs: number;
 }) {
@@ -667,17 +681,22 @@ function PoolHoverCardContent({
         {items.map((item) => {
           const dot = poolItemDotModifier(item, nowMs);
           const projected = item.snapshot ? projectDisplayQuota(item.snapshot, nowMs) : null;
+          const itemOmitPrefix = omitBucketPrefix && shouldOmitQuotaBucketPrefix(projected?.windows);
           const summary = projected
-            ? summarizeDisplayQuota(projected, locale, nowMs)
+            ? summarizeDisplayQuota(projected, locale, nowMs, { omitBucketPrefix: itemOmitPrefix })
             : null;
+          const itemFullTip = projected
+            ? buildQuotaTooltipWindows(projected, item.fullSnapshot ?? projected.fullSnapshot ?? null, nowMs)
+            : { rows: [], expanded: false };
           const grouped =
             item.enabled &&
             projected &&
+            !itemFullTip.expanded &&
             !item.summaryText?.trim() &&
             !projected.statusLabel?.trim() &&
             !projected.errorKind &&
             projected.state !== "rate_limited"
-              ? groupQuotaWindows(projected.windows, projected.bucketsGrouped)
+              ? groupQuotaWindows(projected.windows, projected.bucketsGrouped, { omitBucketPrefix: itemOmitPrefix })
               : [];
           const metricText = !item.enabled
             ? tr("shared.quota.state.disabled", "已停用")
@@ -721,7 +740,31 @@ function PoolHoverCardContent({
                   </span>
                 )}
               </div>
-              {grouped.length > 0 ? (
+              {item.enabled && itemFullTip.expanded ? (
+                <div className="sp-qhover-pool-wins sp-qhover-windows--full" data-quota-full-buckets="true">
+                  {itemFullTip.rows.map((row) => (
+                    <div
+                      key={row.id}
+                      className={`sp-qhover-pool-win is-${row.tone}${row.active ? " is-active-bucket" : ""}`}
+                      data-quota-window={row.key}
+                      data-quota-active-bucket={row.active ? "true" : undefined}
+                    >
+                      <span className="sp-qhover-pool-win-label" title={row.label}>
+                        {row.label}
+                        {row.active ? ` · ${tr("shared.quota.fullTooltip.active", "当前消耗")}` : ""}
+                      </span>
+                      <span className="sp-qhover-pool-win-val sp-mono">
+                        {row.remainingPct !== null ? `${formatQuotaPercent(row.remainingPct)}%` : "—"}
+                      </span>
+                      {row.resetCompact && (
+                        <span className="sp-qhover-pool-win-reset sp-mono" title={row.resetFull ?? undefined}>
+                          {row.resetCompact}
+                        </span>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              ) : grouped.length > 0 ? (
                 <div className="sp-qhover-pool-wins">
                   {projected?.paidCreditsFallback && summary?.text && (
                     <div className="sp-qhover-pool-win is-warn">
@@ -762,15 +805,25 @@ function PoolHoverCardContent({
 function SingleHoverCardContent({
   title,
   snapshot,
+  fullSnapshot,
+  omitBucketPrefix = false,
   locale,
   nowMs,
 }: {
   title: string;
   snapshot: QuotaDisplaySnapshot;
+  fullSnapshot?: QuotaDisplaySnapshot | null;
+  omitBucketPrefix?: boolean;
   locale: string;
   nowMs: number;
 }) {
-  const grouped = groupQuotaWindows(snapshot.windows, snapshot.bucketsGrouped);
+  const fullTip = buildQuotaTooltipWindows(snapshot, fullSnapshot, nowMs);
+  const omitPrefix = omitBucketPrefix && shouldOmitQuotaBucketPrefix(snapshot.windows);
+  const grouped = groupQuotaWindows(
+    snapshot.windows,
+    snapshot.bucketsGrouped,
+    { omitBucketPrefix: omitPrefix },
+  );
   const freshness = formatFreshnessAgo(snapshot.checkedAt, nowMs);
   const tone = resolveQuotaVisualTone(snapshot.state, {
     errorKind: snapshot.errorKind,
@@ -783,7 +836,7 @@ function SingleHoverCardContent({
     : null;
   const isRetryCooldown =
     snapshot.state === "rate_limited" || snapshot.source === "runtime-error";
-  const hasAnyWindowReset = grouped.some((row) => Boolean(row.resetsAt));
+  const hasAnyWindowReset = (fullTip.expanded ? fullTip.rows : grouped).some((row) => Boolean(row.resetsAt));
   const resetText =
     isRetryCooldown || !hasAnyWindowReset
       ? formatQuotaReset(
@@ -815,7 +868,13 @@ function SingleHoverCardContent({
         <span className={`sp-qhover-state is-${tone}`}>{stateLabel}</span>
       </div>
 
-      {grouped.length > 0 && (
+      {fullTip.expanded ? (
+        <div className="sp-qhover-windows sp-qhover-windows--full" data-quota-full-buckets="true">
+          {fullTip.rows.map((row) => (
+            <FullBucketTooltipRow key={row.id} row={row} nowMs={nowMs} />
+          ))}
+        </div>
+      ) : grouped.length > 0 && (
         <div className="sp-qhover-windows">
           {grouped.map((row) => {
             const pctText = row.remainingPct !== null ? `${formatQuotaPercent(row.remainingPct)}%` : "—";
@@ -858,6 +917,47 @@ function SingleHoverCardContent({
           {resetText && <span className="sp-mono">{resetText}</span>}
           {freshness && <span>{freshness}</span>}
         </div>
+      )}
+    </div>
+  );
+}
+
+function FullBucketTooltipRow({
+  row,
+  nowMs,
+}: {
+  row: QuotaTooltipWindowRow;
+  nowMs: number;
+}) {
+  void nowMs;
+  const pctText = row.remainingPct !== null ? `${formatQuotaPercent(row.remainingPct)}%` : "—";
+  return (
+    <div
+      className={`sp-qhover-win-row is-${row.tone}${row.active ? " is-active-bucket" : ""}`}
+      data-quota-window={row.key}
+      data-quota-active-bucket={row.active ? "true" : undefined}
+    >
+      <span className="sp-qhover-win-label" title={row.label}>
+        {row.label}
+      </span>
+      <span className="sp-qhover-win-track" aria-hidden="true">
+        <span
+          className="sp-qhover-win-fill"
+          style={{
+            transform: `scaleX(${Math.max(0, Math.min(1, (row.remainingPct ?? 0) / 100))})`,
+          }}
+        />
+      </span>
+      <span className="sp-qhover-win-val sp-mono">{pctText}</span>
+      {row.resetCompact && (
+        <span className="sp-qhover-win-reset sp-mono" title={row.resetFull ?? undefined}>
+          {row.resetCompact}
+        </span>
+      )}
+      {row.active && (
+        <span className="sp-qhover-chip is-active sp-qhover-win-active">
+          {tr("shared.quota.fullTooltip.active", "当前消耗")}
+        </span>
       )}
     </div>
   );

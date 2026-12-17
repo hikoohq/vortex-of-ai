@@ -20,6 +20,7 @@ import {
   windowRemainingPercent,
   windowUsedPercent,
 } from "../quota-display.js";
+import { shouldOmitQuotaBucketPrefix } from "../quota-window-labels.js";
 
 export type QuotaDisplayState = QuotaState | "rate_limited";
 
@@ -45,6 +46,8 @@ export interface QuotaDisplaySnapshot
   paidCreditsFallback?: boolean;
   unsupportedReason?: QuotaUnsupportedReason;
   guidance?: string;
+  /** Untrimmed provider/account snapshot carried through projection for full-bucket hover tooltips. */
+  fullSnapshot?: UnifiedQuotaSnapshot | null;
 }
 
 export interface QuotaInlinePoolItem {
@@ -58,12 +61,18 @@ export interface QuotaInlinePoolItem {
   state: QuotaDisplayState;
   paidCreditsFallback?: boolean;
   snapshot?: QuotaDisplaySnapshot | null;
+  /** Untrimmed account snapshot; hover card expands every provider bucket with active ones pinned. */
+  fullSnapshot?: QuotaDisplaySnapshot | null;
   summaryText?: string;
 }
 
 export interface QuotaInlineBadgeProps {
   mode?: "auto" | "single" | "pool";
   snapshot?: QuotaDisplaySnapshot | null;
+  /** Untrimmed provider/account snapshot; hover card expands all windows when it carries extra buckets. */
+  fullSnapshot?: QuotaDisplaySnapshot | null;
+  /** Identity single-bucket projection: omit redundant bucket prefixes on inline capsule and hover card. */
+  omitBucketPrefix?: boolean;
   items?: readonly QuotaInlinePoolItem[];
   emptyLabel?: string;
   hideWhenEmpty?: boolean;
@@ -81,6 +90,10 @@ export interface QuotaInlineBadgeProps {
 
 export interface QuotaMetricGridProps {
   snapshot?: QuotaDisplaySnapshot | null;
+  /** Untrimmed provider/account snapshot; used to expand full-bucket hover tooltips. */
+  fullSnapshot?: QuotaDisplaySnapshot | null;
+  /** Identity single-bucket projection: omit redundant bucket prefixes on primary tiles. */
+  omitBucketPrefix?: boolean;
   title?: ReactNode;
   subtitle?: ReactNode;
   sourceLabel?: string;
@@ -204,6 +217,7 @@ export function projectDisplayQuota(
     paidCreditsFallback: explicitPaidFallback,
     unsupportedReason,
     guidance,
+    fullSnapshot: _dropFullSnapshot,
     ...rest
   } = snapshot;
 
@@ -282,6 +296,7 @@ export function projectDisplayQuota(
     ...(paidCreditsFallback ? { paidCreditsFallback: true } : {}),
     ...(unsupportedReason ? { unsupportedReason } : {}),
     ...(guidance ? { guidance } : {}),
+    ...(snapshot.fullSnapshot ? { fullSnapshot: snapshot.fullSnapshot } : {}),
   };
 }
 
@@ -498,6 +513,7 @@ export function summarizeDisplayQuota(
   snapshot?: QuotaDisplaySnapshot | null,
   locale?: string,
   nowMs = Date.now(),
+  options?: { omitBucketPrefix?: boolean },
 ): {
   text: string;
   resetCompact: string | null;
@@ -550,7 +566,8 @@ export function summarizeDisplayQuota(
     };
   }
 
-  const grouped = groupQuotaWindows(projected.windows, projected.bucketsGrouped);
+  const omitBucketPrefix = options?.omitBucketPrefix === true && shouldOmitQuotaBucketPrefix(projected.windows);
+  const grouped = groupQuotaWindows(projected.windows, projected.bucketsGrouped, { omitBucketPrefix });
   if (grouped.length > 0) {
     let first = grouped[0]!;
     let second = grouped[1];

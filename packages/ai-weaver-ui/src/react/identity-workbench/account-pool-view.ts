@@ -76,6 +76,7 @@ export function quotaToDisplaySnapshot(
     ...rest,
     state,
     ...(isRateLimited ? { rateLimited: true } : {}),
+    fullSnapshot: { ...timeProjected, state: timeProjected.state },
   };
 }
 
@@ -133,6 +134,7 @@ export function accountQuotaToDisplaySnapshot(
     state,
     ...(state === "rate_limited" ? { rateLimited: true } : {}),
     ...(paidCreditsFallback ? { paidCreditsFallback: true } : {}),
+    fullSnapshot: projectQuotaSnapshot(base, nowMs),
   };
 }
 
@@ -376,6 +378,7 @@ export function buildAccountPoolView(
       state: itemState,
       paidCreditsFallback: cand.tier === "paid-credits" || Boolean(snapshot?.paidCreditsFallback),
       snapshot,
+      fullSnapshot: snapshot?.fullSnapshot ?? null,
     });
   }
 

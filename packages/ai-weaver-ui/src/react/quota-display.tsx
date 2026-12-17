@@ -11,7 +11,10 @@ import {
 import { tr } from "../i18n.js";
 import { useUiBridge, useUiLocale } from "./bridge.js";
 import { Button, StatusBadge } from "./controls.js";
-import { formatQuotaWindowLabel } from "./quota-window-labels.js";
+import {
+  formatQuotaWindowLabel,
+  stripQuotaWindowBucketPrefix,
+} from "./quota-window-labels.js";
 
 const PAID_FULL_WINDOW_MESSAGE = "订阅窗口已满，当前消耗付费积分";
 const MAX_EXPIRY_TIMER_MS = 24 * 60 * 60 * 1000;
@@ -33,6 +36,8 @@ export interface GroupedQuotaWindow {
   id: string;
   key: string;
   label: string;
+  /** Canonical label with the full bucket prefix, used by hover tooltips and titles. */
+  fullLabel: string;
   group?: string;
   bucket?: string;
   remainingPct: number | null;
@@ -476,6 +481,7 @@ function remainingTone(
 export function groupQuotaWindows(
   windows?: readonly QuotaWindowDisplay[] | null,
   bucketsGrouped = false,
+  options?: { omitBucketPrefix?: boolean },
 ): GroupedQuotaWindow[] {
   if (!windows?.length) return [];
   const sorted = [...windows].sort(
@@ -488,7 +494,8 @@ export function groupQuotaWindows(
     const rem = windowRemainingPercent(win);
     const used = windowUsedPercent(win);
     const tone = remainingTone(rem?.clamped ?? null, win);
-    const label = formatQuotaWindowLabel(win);
+    const fullLabel = formatQuotaWindowLabel(win);
+    const label = options?.omitBucketPrefix ? stripQuotaWindowBucketPrefix(fullLabel) : fullLabel;
     const explicitModels = (win.models ?? []).map((m) => m.trim()).filter(Boolean);
     const bucketKey = win.bucket?.trim() ?? "";
     const resetKey = win.resetsAt?.trim() ?? "";
@@ -512,6 +519,7 @@ export function groupQuotaWindows(
       id: foldKey ?? win.key,
       key: win.key,
       label,
+      fullLabel,
       ...(win.group ? { group: win.group } : {}),
       ...(win.bucket ? { bucket: win.bucket } : {}),
       remainingPct: rem ? rem.clamped : null,
@@ -531,6 +539,115 @@ export function groupQuotaWindows(
     groups.push(row);
   }
   return groups;
+}
+
+export interface QuotaTooltipWindowRow {
+  id: string;
+  key: string;
+  /** Canonical label with full bucket prefix (e.g. `Gemini 5h`, `Claude 7d`, `Gemini Argon 7d`). */
+  label: string;
+  /** Label with the bucket prefix stripped (`5h`, `7d`) for single-bucket projections. */
+  shortLabel: string;
+  remainingPct: number | null;
+  resetsAt?: string;
+  resetCompact: string | null;
+  resetFull: string | null;
+  tone: "ok" | "warn" | "error";
+  /** True when this window is part of the identity's current projected consumption bucket. */
+  active: boolean;
+  bucket?: string;
+}
+
+/**
+ * Builds the hover tooltip window list. When the untrimmed `fullSnapshot` carries other
+ * provider/account windows beyond the projected identity buckets, the tooltip expands to
+ * show every window with full bucket prefixes, pinning the active projected windows first
+ * and marking them `active`. Otherwise it shows only the projected windows.
+ */
+export interface QuotaTooltipSnapshotLike {
+  state: string;
+  windows?: readonly QuotaWindow[];
+  bucketsGrouped?: boolean;
+  checkedAt?: string;
+  source?: string;
+  scope?: string;
+  scopeId?: string;
+  rateLimited?: boolean;
+}
+
+function projectTooltipSnapshot(
+  snapshot: QuotaTooltipSnapshotLike | null | undefined,
+  nowMs: number,
+): QuotaTooltipSnapshotLike | null {
+  if (!snapshot) return null;
+  if (snapshot.state === "unsupported" || snapshot.state === "rate_limited" || snapshot.rateLimited) {
+    const unified = {
+      ...snapshot,
+      scope: "harness",
+      scopeId: "",
+      state: "exhausted",
+      source: snapshot.source ?? "adapter-query",
+      checkedAt: snapshot.checkedAt ?? "",
+    } as UnifiedQuotaSnapshot;
+    return projectQuotaForDisplay(unified, nowMs) ?? unified;
+  }
+  const unified = {
+    ...snapshot,
+    scope: "harness",
+    scopeId: "",
+    source: snapshot.source ?? "adapter-query",
+    checkedAt: snapshot.checkedAt ?? "",
+  } as UnifiedQuotaSnapshot;
+  return projectQuotaForDisplay(unified, nowMs) ?? unified;
+}
+
+export function buildQuotaTooltipWindows(
+  projected: QuotaTooltipSnapshotLike | null | undefined,
+  fullSnapshot: QuotaTooltipSnapshotLike | null | undefined,
+  nowMs = Date.now(),
+): { rows: QuotaTooltipWindowRow[]; expanded: boolean } {
+  const proj = projectTooltipSnapshot(projected, nowMs);
+  const full = projectTooltipSnapshot(fullSnapshot, nowMs);
+  const projWindows = proj?.windows ?? [];
+  const projKeys = new Set(projWindows.map((win) => win.key));
+  const fullWindows = full?.windows ?? [];
+  const expanded = fullWindows.some((win) => !projKeys.has(win.key));
+  const source = expanded ? fullWindows : projWindows;
+  const grouped = groupQuotaWindows(source, expanded ? full?.bucketsGrouped : proj?.bucketsGrouped);
+  const rows: QuotaTooltipWindowRow[] = grouped.map((row) => ({
+    id: row.id,
+    key: row.key,
+    label: row.fullLabel,
+    shortLabel: stripQuotaWindowBucketPrefix(row.fullLabel),
+    remainingPct: row.remainingPct,
+    ...(row.resetsAt ? { resetsAt: row.resetsAt } : {}),
+    resetCompact: formatCompactResetSlot(row.resetsAt, nowMs),
+    resetFull: formatQuotaReset(row.resetsAt, undefined, nowMs),
+    tone: row.tone,
+    active: expanded && projKeys.has(row.key),
+    ...(row.bucket ? { bucket: row.bucket } : {}),
+  }));
+  if (expanded) {
+    rows.sort((a, b) => Number(b.active) - Number(a.active));
+  }
+  return { rows, expanded };
+}
+
+/** Formats `buildQuotaTooltipWindows` rows as a plain-text tooltip (full bucket prefixes + active tag). */
+export function formatQuotaTooltipWindowsText(
+  rows: readonly QuotaTooltipWindowRow[],
+  nowMs = Date.now(),
+): string {
+  const activeTag = tr("shared.quota.fullTooltip.active", "当前消耗");
+  return rows
+    .map((row) => {
+      const pct = row.remainingPct !== null ? `${formatQuotaPercent(row.remainingPct)}%` : null;
+      const reset = formatCompactResetSlot(row.resetsAt, nowMs);
+      const body = [row.label, pct, reset].filter(Boolean).join(" ");
+      return row.active ? `${body} (${activeTag})` : body;
+    })
+    .filter(Boolean)
+    .join(" · ");
 }
 
 /**
@@ -1328,8 +1445,10 @@ export function AccountQuotaSlot({
 }
 
 export interface QuotaStatusPillProps {
-  /** Read-only quota snapshot. Renders zero DOM nodes when absent/unsupported. */
+  /** Read-only quota snapshot (identity-projected). Renders zero DOM nodes when absent/unsupported. */
   quota?: UnifiedQuotaSnapshot | null;
+  /** Optional untrimmed provider/account snapshot; when it carries extra windows the hover tooltip expands all buckets. */
+  fullSnapshot?: UnifiedQuotaSnapshot | null;
   /** Optional jump handler (e.g. navigate to Harness management page quota slot). */
   onClick?: () => void;
   className?: string;
@@ -1339,7 +1458,7 @@ export interface QuotaStatusPillProps {
  * Restrained read-only status capsule for Path of AI identity supply rows.
  * Emphasizes only `low` (warm amber) and `exhausted` (cinnabar); stays calm when `ok`.
  */
-export function QuotaStatusPill({ quota, onClick, className = "" }: QuotaStatusPillProps) {
+export function QuotaStatusPill({ quota, fullSnapshot, onClick, className = "" }: QuotaStatusPillProps) {
   const locale = useUiLocale();
   const nowMs = Date.now();
   const projected = projectQuotaForDisplay(quota, nowMs);
@@ -1347,7 +1466,10 @@ export function QuotaStatusPill({ quota, onClick, className = "" }: QuotaStatusP
   useQuotaExpiryTick(visible ? nextQuotaExpiryMs(projected, nowMs) : null);
   if (!visible) return null;
 
-  const { label: labelText, tooltip } = summarizeQuotaSnapshot(projected, locale, nowMs);
+  const summary = summarizeQuotaSnapshot(projected, locale, nowMs);
+  const labelText = summary.label;
+  const fullTip = buildQuotaTooltipWindows(projected, fullSnapshot, nowMs);
+  const tooltip = fullTip.expanded ? formatQuotaTooltipWindowsText(fullTip.rows, nowMs) : summary.tooltip;
   const toneClass =
     projected.state === "exhausted"
       ? " is-error"
