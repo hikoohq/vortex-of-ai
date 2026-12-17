@@ -136,6 +136,11 @@ const ZH_DETAIL_MESSAGES: Readonly<Record<string, DetailMessageEntry>> = {
       : "程序实际解析位置与预期不一致，为安全起见未保存也未信任。请重新扫描核对后再试。";
   },
   GATEWAY_PROVIDER_UNAVAILABLE: "所选模型网关服务暂不可用，请前往「万径通」检查网关配置与网络状态。",
+  TOOLING_PROVIDER_UNAVAILABLE: "工具配置服务暂不可用（请确认官方「AI之手」插件已启用并更新至最新版本）。",
+  HARNESS_ASSET_READONLY: "该工具为本机 AI 引擎原生软链资产，在 Hikoo 中为只读，请前往来源引擎编辑。",
+  COMBINATION_CONFLICT: "工具组合在别处刚被修改过，请重新加载最新内容后再保存。",
+  UNRECOGNIZED_MCP_CREDENTIAL_KEY: "存在未声明的 MCP 密钥键名，请核对环境变量或请求头配置后再保存。",
+  INVALID_MCP_CWD: "工作目录必须是有效的绝对路径（例如 /path/to/dir 或 ~/path/to/dir）。",
   LOCATION_REMOVED: "目标目录或工作区位置已不存在，请核对目录路径或重新登记。",
   ACCOUNT_NOT_FOUND: "身份没能保存，选中的官方账号已失效或被删除。请刷新账号列表，重新选择一个可用账号后再保存。",
   ACCOUNT_TARGET_MISMATCH: "身份没能保存，当前选中的账号不属于所选 AI 引擎。请重新选择该引擎下的账号后再保存。",
@@ -280,6 +285,11 @@ const EN_DETAIL_MESSAGES: Readonly<Record<string, DetailMessageEntry>> = {
       : "Resolved executable path does not match the expected path, so it was neither saved nor trusted. Rescan and try again.";
   },
   GATEWAY_PROVIDER_UNAVAILABLE: "The selected model gateway is currently unavailable. Check gateway settings and connectivity.",
+  TOOLING_PROVIDER_UNAVAILABLE: "Inline tool configuration is currently unavailable. Make sure the official Hand of AI plugin is enabled and up to date.",
+  HARNESS_ASSET_READONLY: "This tool is a read-only native asset linked from a local AI engine. Edit it in its source engine instead.",
+  COMBINATION_CONFLICT: "This tool combination was modified elsewhere. Reload the latest version and save again.",
+  UNRECOGNIZED_MCP_CREDENTIAL_KEY: "One or more credential keys are not declared in this MCP configuration. Check the keys and try again.",
+  INVALID_MCP_CWD: "Working directory must be a valid absolute path (for example /path/to/dir or ~/path/to/dir).",
   LOCATION_REMOVED: "The target directory or workspace location no longer exists. Verify the path or re-register it.",
   ACCOUNT_NOT_FOUND: "Could not save identity because the selected official account is no longer available. Refresh accounts and select another one.",
   ACCOUNT_TARGET_MISMATCH: "Could not save identity because the selected account does not belong to the chosen AI engine. Pick an account for that engine and try again.",

@@ -94,6 +94,7 @@ export const ERROR_REGISTRY: readonly ErrorRegistryEntry[] = [
   entry("LOGIN_REQUIRED", "ID-1086", "FAILED_PRECONDITION"),
   entry("MERGE_STATE_CHANGED", "ID-1090", "CONFLICT"),
   entry("ACCOUNT_POOL_EXHAUSTED", "ID-1103", "FAILED_PRECONDITION", true),
+  entry("TOOLING_PROVIDER_UNAVAILABLE", "ID-1110", "FAILED_PRECONDITION"),
   // GW: Model gateways and text completion
   entry("EMPTY_TEXT_RESPONSE", "GW-1009", "UNAVAILABLE", true),
   entry("GATEWAY_AUTH_FAILED", "GW-1011", "FAILED_PRECONDITION"),

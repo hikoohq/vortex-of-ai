@@ -52,6 +52,75 @@ test("identity catalogs report explicit launch capabilities and the adapter quot
     { openTui: true, tuiResume: false, openDesktop: true, openDesktopDirectory: false, quotaMode: "manual-online", supportsOfflineQuota: true });
 });
 
+test("inline identity tools require an official provider and refresh catalog secret counts on save", { timeout: 8_000 }, async t => {
+  const { home, root, start, connect } = await sandbox(t);
+  const id = "fixture-mcp", hand = "hikoo.hand-of-ai", path = "hikoo.path-of-ai";
+  const community = "example.tooling", harness = "hikoo.library-of-ai";
+  const ui = { entry: "ui/index.html" };
+  const legacy = join(root, "legacy-tooling"), current = join(root, "current-tooling");
+  const tooling = { name: "tooling", version: 2, methods: ["core.tool.get", "core.tool.save"] };
+  await writePluginFixture(legacy, { id: hand, privileges: ["tooling"], capabilities: [{ ...tooling, methods: ["tooling.resolve"] }] }, "() => ({})");
+  await writePluginFixture(join(root, community), { id: community, privileges: ["tooling"], capabilities: [tooling], ui }, "() => ({})");
+  await writePluginFixture(join(root, path), { id: path, privileges: ["identity-auth"], ui },
+    'ctx => ({ methods: { forward: p => ctx.host.callCapability("hikoo.core", p.method, p.params) } })');
+  await writePluginFixture(join(root, harness), { id: harness, privileges: ["harness"], ui }, "() => ({})");
+  await writePluginFixture(current, { id: hand, privileges: ["tooling"], capabilities: [tooling], ui }, `ctx => ({ methods: {
+    "core.tool.get": (p, caller) => {
+      if (caller?.callerKind !== "plugin" || caller.callerId !== "vortex.core") throw new Error("Missing Core caller.");
+      return { ...p, name: "Fixture MCP" };
+    },
+    "core.tool.save": async ({ kind, id, secretValues }, caller) => {
+      if (caller?.callerKind !== "plugin" || caller.callerId !== "vortex.core") throw new Error("Missing Core caller.");
+      await ctx.host.callCapability("hikoo.core", "mcp.secrets.set", { mcpId: id, key: "TOKEN", value: secretValues.TOKEN });
+      return { kind, id };
+    },
+  } })`);
+  const tool = { kind: "mcp", id };
+  const save = { ...tool, name: "Fixture MCP", transport: "stdio", command: "fixture", secretValues: { TOKEN: "vault-only-fixture" } };
+  await writeResource(home, "mcp", id, { name: save.name, command: save.command,
+    env: { REGION: "local", TOKEN: { $secret: `mcp/${id}/TOKEN` } } });
+
+  const otherPackages = [community, path, harness].map(plugin => join(root, plugin));
+  await start({ adapterPackages: [legacy, ...otherPackages] });
+  let host = await connect("control");
+  const core = (method: string, params: Record<string, unknown> = {}) => host.call("vortex.core", method, params);
+  const catalog = () => core("identities.catalog") as Promise<IdentitiesCatalogResult>;
+  assert.equal((await catalog()).toolingConfigAvailable, false);
+  for (const [method, params] of [["identities.tool.get", tool], ["identities.tool.save", save]] as const) {
+    await assert.rejects(core(method, params), { code: "FAILED_PRECONDITION", details: { code: "TOOLING_PROVIDER_UNAVAILABLE" } });
+  }
+
+  host.close();
+  await start({ adapterPackages: [current, ...otherPackages] });
+  host = await connect("control");
+  const shell = await connect("shell"), cli = await connect("cli");
+  const fromUi = (callerId: string, method: string, params: Record<string, unknown>) => shell.call("vortex.core", method, params,
+    { callerKind: "ui", callerId, expectedPluginVersion: "1.0.0", windowKind: "embedded" });
+  const currentCatalog = await catalog();
+  assert.equal(currentCatalog.toolingConfigAvailable, true);
+  assert.equal(currentCatalog.tools.find(row => row.id === id)?.missingSecretCount, 1);
+  assert.deepEqual(await fromUi(path, "identities.tool.get", tool), { ...tool, name: save.name });
+  assert.deepEqual(await fromUi(hand, "identities.tool.get", tool), { ...tool, name: save.name });
+  const denied = { code: "FORBIDDEN" };
+  for (const [action, params] of [["get", tool], ["save", save]] as const) {
+    const method = "identities.tool." + action;
+    await assert.rejects(fromUi(harness, method, params), denied);
+    await assert.rejects(fromUi(community, method, params), denied);
+    await assert.rejects(host.call(path, "forward", { method, params }), denied);
+    await assert.rejects(cli.call("vortex.core", method, params), denied);
+    await assert.rejects(core("secretary.delegate", { target: "core", method, params }),
+      { ...denied, message: "Core method unavailable for secretary delegation." });
+    await assert.rejects(core("secretary.delegate", { target: "plugin", pluginId: hand, method: "core.tool." + action, params }),
+      { ...denied, message: "Plugin method unavailable for secretary delegation." });
+  }
+  const changes: unknown[] = [];
+  const off = shell.onEvent((topic, payload) => { if (topic === "opendata.changed") changes.push(payload); });
+  t.after(off);
+  assert.deepEqual(await fromUi(path, "identities.tool.save", save), tool);
+  assert.equal((await catalog()).tools.find(row => row.id === id)?.missingSecretCount, 0);
+  assert.ok(changes.some(change => (change as { id?: string }).id === id));
+});
+
 test("Core forwards an inherited model's declared buckets only to native derived identities", async t => {
   const fixture = await setupSessions(t);
   const { adapter, core, home, entryPath } = fixture;

@@ -14,6 +14,8 @@ export type IdentityCatalogTool = (Skill | Mcp | Combination) & {
   userTags?: string[];
   harnessSource?: HarnessAssetSource;
   itemCount?: number;
+  /** Number of declared MCP secret bindings without a stored Vault value. */
+  missingSecretCount?: number;
 };
 
 export type IdentityCatalogGateway = Gateway & {
@@ -27,6 +29,7 @@ export interface IdentitiesCatalogResult extends IdentitiesListResult {
   harnesses: Harness[];
   tools: IdentityCatalogTool[];
   gateways: IdentityCatalogGateway[];
+  toolingConfigAvailable?: boolean;
   adapterProtocols?: Record<string, GatewayProtocol[]>;
   adapterCapabilities?: Record<string, AdapterCapabilitySummary>;
   harnessCapabilities?: Record<string, AdapterCapabilitySummary>;

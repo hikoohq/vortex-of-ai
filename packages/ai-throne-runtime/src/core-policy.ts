@@ -16,6 +16,7 @@ export interface CoreMethodPolicy {
 const harnessManagement = { host: true, plugin: "harness", ui: "harness" } as const;
 const identityPrivileges = ["identity-auth", "harness"] as const;
 const identityManagement = { host: true, plugin: identityPrivileges, ui: identityPrivileges } as const;
+const inlineToolConfig = { host: true, ui: ["identity-auth", "tooling"] } as const;
 // Keep the Shell route available. The Written-specific routes are checked below.
 const identityDerive = { host: true, ui: [] } as const;
 const identityLocations = { host: true, plugin: "official", ui: identityPrivileges } as const;
@@ -81,6 +82,8 @@ export const CORE_BASE_POLICY = {
   "identities.deriveCatalog": identityDerive,
   "identities.catalog": identityManagement,
   "identities.get": identityManagement,
+  "identities.tool.get": inlineToolConfig,
+  "identities.tool.save": inlineToolConfig,
   "identities.save": identityManagement,
   "identities.copy": identityManagement,
   "identities.attachCombination": identityManagement,

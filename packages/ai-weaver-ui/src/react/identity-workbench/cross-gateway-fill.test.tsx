@@ -323,6 +323,7 @@ describe("Identity workbench cross-gateway one-click fill discovery & UI renderi
         onJumpBase={noop}
         onRefreshAccountStatus={noop}
         onReloadAccounts={noop}
+        onRefreshCatalog={noop}
         onCopy={noop}
         onRemove={noop}
         onLaunch={noop}

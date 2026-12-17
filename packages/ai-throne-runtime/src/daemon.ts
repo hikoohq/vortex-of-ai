@@ -400,6 +400,13 @@ export async function startThroneDaemon(
           }
           return gwProviders[0].pluginId;
         },
+        toolingProvider: () => {
+          const providers = runtime.capabilities.listProviders("tooling")
+            .filter(({ pluginId }) => authority.hasPrivilege(pluginId, "tooling"));
+          if (providers.length !== 1) return undefined;
+          const [{ pluginId, capability: { methods } }] = providers;
+          return methods?.includes("core.tool.get") && methods.includes("core.tool.save") ? pluginId : undefined;
+        },
         leasePlugin: (pluginId) => runtime.lease(pluginId),
         memberOwner: (c) => {
           if (c.callerKind === "plugin") return c.callerId;

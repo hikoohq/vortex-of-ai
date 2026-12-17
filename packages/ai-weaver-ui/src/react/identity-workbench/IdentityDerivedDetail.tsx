@@ -5,6 +5,7 @@ import {
   type AdapterCapabilitySummary,
   type HarnessAccountSummary,
   type HarnessesListModelsResult,
+  type InlineToolGetInput,
   type QuotaScopeKind,
   type UnifiedQuotaSnapshot,
 } from "@hikoo-core/ai-law-contracts";
@@ -72,10 +73,12 @@ import {
   unifiedLaunchUnsupportedHint,
 } from "../tui-support.js";
 import { IdentityCoreSpecsBar } from "./IdentityCoreSpecsBar.js";
+import { IdentityMountedToolsList } from "./IdentityMountedToolsList.js";
+import { IdentityToolConfigDrawer } from "./IdentityToolConfigDrawer.js";
 import { isInvalidAvatarUri, SharedAvatarField } from "./IdentityWorkbenchDrawers.js";
 import { IdentityToolPicker } from "./IdentityToolPicker.js";
 import { PermissionModeField } from "./PermissionModeField.js";
-import { identityToolKey, resolveToolSource } from "./tool-picker-model.js";
+import { replaceMountedToolVariant } from "./inline-tool-model.js";
 import {
   describeIdentityIssue,
   describeIdentityOverrides,
@@ -85,7 +88,6 @@ import {
   getIdentitySupplyMode,
   identityIssueTone,
   identityRefKey,
-  identityToolKindLabel,
   isIdentityEntranceDirty,
   isIdentityPendingSetup,
   isIdentityUserTagsDirty,
@@ -150,6 +152,8 @@ export interface IdentityDerivedDetailProps {
   adapterCapabilities?: Readonly<Record<string, AdapterCapabilitySummary>>;
   harnessCapabilities?: Readonly<Record<string, AdapterCapabilitySummary>>;
   tools: readonly IdentityToolSummary[];
+  toolingConfigAvailable?: boolean;
+  surface?: "embedded" | "standalone";
   gateways: readonly IdentityGatewaySummary[];
   gatewaysById: ReadonlyMap<string, IdentityGatewaySummary>;
   accounts: readonly HarnessAccountSummary[];
@@ -173,6 +177,7 @@ export interface IdentityDerivedDetailProps {
   onRefreshAccountPool?: (targetId: string) => void | Promise<unknown>;
   onOpenGateKeygen?: (gatewayId?: string) => void;
   onReloadAccounts: () => void;
+  onRefreshCatalog: () => Promise<void> | void;
   onCopy: () => void;
   onRemove: () => void;
   onLaunch: (request: IdentityLaunchRequest) => void;
@@ -200,6 +205,8 @@ export const IdentityDerivedDetail = memo(function IdentityDerivedDetail({
   adapterCapabilities,
   harnessCapabilities,
   tools,
+  toolingConfigAvailable = false,
+  surface = "embedded",
   gateways,
   gatewaysById,
   accounts,
@@ -223,6 +230,7 @@ export const IdentityDerivedDetail = memo(function IdentityDerivedDetail({
   onRefreshAccountPool,
   onOpenGateKeygen,
   onReloadAccounts,
+  onRefreshCatalog,
   onCopy,
   onRemove,
   onLaunch,
@@ -239,10 +247,12 @@ export const IdentityDerivedDetail = memo(function IdentityDerivedDetail({
   const [addAccountOpen, setAddAccountOpen] = useState(false);
   const [gatewayFocusPulse, setGatewayFocusPulse] = useState(false);
   const [createSubmitted, setCreateSubmitted] = useState(false);
+  const [configToolTarget, setConfigToolTarget] = useState<InlineToolGetInput | null>(null);
   const supplyBoxRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
     setCreateSubmitted(false);
+    setConfigToolTarget(null);
   }, [creating, createSessionKey, selected?.ref.identity]);
 
   const matchedHarness = harnesses.find((h) => h.id === draft.harness);
@@ -1009,10 +1019,15 @@ export const IdentityDerivedDetail = memo(function IdentityDerivedDetail({
     ];
   }, [draft.supplyMode, locale, matchedHarness, supportsAccounts, supportsGateway]);
 
-  const toolsByKey = useMemo(() => {
-    const map = new Map<string, IdentityToolSummary>();
-    for (const tool of tools) map.set(identityToolKey(tool), tool);
-    return map;
+  const allToolTags = useMemo(() => {
+    const set = new Set<string>();
+    for (const tool of tools) {
+      for (const tag of tool.userTags ?? []) {
+        const clean = tag.trim();
+        if (clean) set.add(clean);
+      }
+    }
+    return [...set].sort();
   }, [tools]);
 
   const lockedPreviewItems = useMemo<readonly LockedPreviewItem[]>(() => {
@@ -1035,6 +1050,20 @@ export const IdentityDerivedDetail = memo(function IdentityDerivedDetail({
       };
     });
   };
+
+  const handleClearAllTools = useCallback(() => {
+    onDraftChange((prev) => (prev.tools.length === 0 ? prev : { ...prev, tools: [] }));
+  }, [onDraftChange]);
+
+  const handleReplaceToolVariant = useCallback(
+    (index: number, nextId: string) => {
+      onDraftChange((prev) => ({
+        ...prev,
+        tools: replaceMountedToolVariant(prev.tools, index, nextId),
+      }));
+    },
+    [onDraftChange],
+  );
 
   const handleHarnessChange = (nextHarnessId: string) => {
     const nextHarness = harnesses.find((h) => h.id === nextHarnessId);
@@ -1945,43 +1974,16 @@ export const IdentityDerivedDetail = memo(function IdentityDerivedDetail({
           onToggleTool={toggleTool}
         />
 
-        {draft.tools.length > 0 && (
-          <div className="sp-idw-mounted-list">
-            {draft.tools.map((tool) => {
-              const key = identityToolKey(tool);
-              const meta = toolsByKey.get(key);
-              const source = meta && meta.kind !== "combination"
-                ? resolveToolSource(meta, tr("shared.identity.toolSourceHikooShort", "Hikoo"))
-                : null;
-              return (
-                <div key={key} className="sp-idw-mounted-row">
-                  <span className={`sp-idw-kind-badge is-${tool.kind}`}>{identityToolKindLabel(tool.kind)}</span>
-                  <div className="sp-idw-mounted-copy">
-                    {meta?.name && meta.name !== tool.id && (
-                      <strong className="sp-idw-mounted-name sp-idw-truncate" title={meta.name}>
-                        {meta.name}
-                      </strong>
-                    )}
-                    <span className="sp-mono sp-meta sp-idw-truncate" title={tool.id}>
-                      {tool.id}
-                    </span>
-                  </div>
-                  {source && (
-                    <span
-                      className={`sp-idw-tool-source-badge${source.isNative ? " is-native" : " is-hikoo"}`}
-                      title={source.label}
-                    >
-                      {source.label}
-                    </span>
-                  )}
-                  <Button size="small" variant="quiet" onClick={() => toggleTool(tool.kind, tool.id)}>
-                    {tr("shared.action.remove", "移除")}
-                  </Button>
-                </div>
-              );
-            })}
-          </div>
-        )}
+        <IdentityMountedToolsList
+          idPrefix={`${idPrefix}-mounted`}
+          mountedTools={draft.tools}
+          tools={tools}
+          toolingConfigAvailable={toolingConfigAvailable}
+          onConfigureTool={setConfigToolTarget}
+          onRemoveTool={toggleTool}
+          onClearAllTools={handleClearAllTools}
+          onReplaceVariant={handleReplaceToolVariant}
+        />
 
         <Field
           label={
@@ -2461,6 +2463,14 @@ export const IdentityDerivedDetail = memo(function IdentityDerivedDetail({
           }}
         />
       )}
+      <IdentityToolConfigDrawer
+        target={configToolTarget}
+        surface={surface}
+        tools={tools}
+        allToolTags={allToolTags}
+        onClose={() => setConfigToolTarget(null)}
+        onRefreshCatalog={onRefreshCatalog}
+      />
     </div>
   );
 });

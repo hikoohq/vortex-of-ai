@@ -1,0 +1,619 @@
+import * as assert from "node:assert/strict";
+import { describe, it } from "node:test";
+import { renderToStaticMarkup } from "react-dom/server";
+import type {
+  InlineToolCombinationDetail,
+  InlineToolMcpDetail,
+  InlineToolSkillDetail,
+} from "@hikoo-core/ai-law-contracts";
+import { i18n, tr } from "../i18n.js";
+import { formatVortexError } from "./errors.js";
+import { IdentityMountedToolsList } from "./identity-workbench/IdentityMountedToolsList.js";
+import { IdentityToolPicker } from "./identity-workbench/IdentityToolPicker.js";
+import {
+  buildCombinationSavePayload,
+  buildMcpSavePayload,
+  buildMountedToolRows,
+  buildSiblingVariantOptions,
+  buildSkillSavePayload,
+  countMcpSecretMutations,
+  createCombinationDrawerDraft,
+  createMcpDrawerDraft,
+  createSkillDrawerDraft,
+  declaredMcpSecretKeys,
+  emptyOwnMap,
+  isCombinationDrawerDirty,
+  isMcpDrawerDirty,
+  isSensitivePublicBindingKey,
+  isSkillDrawerDirty,
+  isValidHttpUrl,
+  ownString,
+  parseArgsLines,
+  replaceMountedToolVariant,
+  resolveToolDisplayName,
+  setOwnEntry,
+  summarizeCombinationMissingSecrets,
+} from "./identity-workbench/inline-tool-model.js";
+import {
+  describeIdentityIssue,
+  type IdentityToolSelection,
+  type IdentityToolSummary,
+} from "./identity-workbench/model.js";
+import { identityToolKey } from "./identity-workbench/tool-picker-model.js";
+
+const noop = () => {};
+
+describe("Inline tool configuration model, mounted list, and drawer payloads", () => {
+  const skillV1: IdentityToolSummary = {
+    kind: "skill",
+    id: "code-review-v1",
+    targetId: "code-review",
+    name: "代码审查 v1",
+    description: "旧版代码审查规范",
+    userTags: ["质量"],
+  };
+  const skillV2: IdentityToolSummary = {
+    kind: "skill",
+    id: "code-review-v2",
+    targetId: "code-review",
+    name: "代码审查 v2",
+    description: "新版严格代码审查规范",
+    userTags: ["质量", "主力"],
+  };
+  const nativeSkill: IdentityToolSummary = {
+    kind: "skill",
+    id: "codex-native-skill",
+    targetId: "codex-lint",
+    name: "Codex 原生检查",
+    harnessSource: {
+      harnessId: "codex-local",
+      targetId: "codex-cli",
+      displayName: "Codex",
+      sourcePath: "/Users/demo/.codex/skills/codex-lint",
+      origin: "native",
+    },
+  };
+  const mcpMissing: IdentityToolSummary = {
+    kind: "mcp",
+    id: "github-mcp",
+    targetId: "github",
+    name: "GitHub MCP",
+    description: "读取仓库与 PR",
+    missingSecretCount: 2,
+  };
+  const mcpUnnamed: IdentityToolSummary = {
+    kind: "mcp",
+    id: "unnamed-raw-mcp-id",
+    targetId: "unnamed-raw",
+    name: "   ",
+    missingSecretCount: 0,
+  };
+  const mcpReady: IdentityToolSummary = {
+    kind: "mcp",
+    id: "docs-mcp",
+    targetId: "docs",
+    name: "文档检索 MCP",
+    missingSecretCount: 0,
+  };
+  const comboWithMissingSecret: IdentityToolSummary = {
+    kind: "combination",
+    id: "dev-suite",
+    name: "研发常用套件",
+    itemCount: 3,
+    items: [
+      { kind: "skill", id: "code-review-v2" },
+      { kind: "mcp", id: "github-mcp" },
+      { kind: "skill", id: "deleted-child-skill" },
+    ],
+  };
+
+  const catalogTools: IdentityToolSummary[] = [
+    skillV1,
+    skillV2,
+    nativeSkill,
+    mcpMissing,
+    mcpUnnamed,
+    mcpReady,
+    comboWithMissingSecret,
+  ];
+  const toolsByKey = new Map(catalogTools.map((t) => [identityToolKey(t), t]));
+
+  it("computes mounted row status priority without frontend conflict guessing and names missing-secret MCPs", () => {
+    const mounted: IdentityToolSelection[] = [
+      { kind: "skill", id: "code-review-v1" },
+      { kind: "mcp", id: "github-mcp" },
+      { kind: "skill", id: "codex-native-skill" },
+      { kind: "combination", id: "dev-suite" },
+      { kind: "skill", id: "deleted-skill" },
+      { kind: "mcp", id: "docs-mcp", version: "1.0.0" },
+      { kind: "mcp", id: "unnamed-raw-mcp-id" },
+    ];
+
+    const rows = buildMountedToolRows({
+      mountedTools: mounted,
+      tools: catalogTools,
+      toolingConfigAvailable: true,
+      hikooShortLabel: "Hikoo",
+    });
+
+    // No frontend conflict pill between code-review-v1 and dev-suite's code-review-v2 (P1 #7)
+    assert.equal(rows[0]!.displayName, "代码审查 v1");
+    assert.equal(rows[0]!.siblings.length, 2);
+    assert.equal(rows[0]!.primaryIssue, null);
+    assert.equal(rows[0]!.canConfigure, true);
+    assert.equal(rows[0]!.readOnly, false);
+
+    // Direct MCP missing secrets
+    assert.equal(rows[1]!.primaryIssue?.kind, "secrets");
+    assert.equal(rows[1]!.missingSecrets, 2);
+    assert.deepEqual(rows[1]!.missingSecretMcpNames, ["GitHub MCP"]);
+    assert.equal(rows[1]!.canConfigure, true);
+
+    // Native read-only tool
+    assert.equal(rows[2]!.readOnly, true);
+    assert.equal(rows[2]!.canConfigure, true);
+    assert.equal(rows[2]!.source?.isNative, true);
+    assert.equal(rows[2]!.source?.label, "Codex");
+
+    // Combination aggregates child missing secrets and names the MCP (P1 #8, #11), no yellow comboMissing pill (P1 #7)
+    assert.equal(rows[3]!.primaryIssue?.kind, "secrets");
+    assert.equal(rows[3]!.missingSecrets, 2);
+    assert.deepEqual(rows[3]!.missingSecretMcpNames, ["GitHub MCP"]);
+    assert.match(rows[3]!.primaryIssue!.tooltip, /GitHub MCP/);
+
+    // Missing tool
+    assert.equal(rows[4]!.primaryIssue?.kind, "missing");
+    assert.equal(rows[4]!.canConfigure, false);
+    assert.ok(!rows[4]!.displayName.includes("deleted-skill"));
+
+    // Legacy version pin (D3: read-only red pill, no clear button)
+    assert.equal(rows[5]!.hasLegacyVersion, true);
+    assert.equal(rows[5]!.primaryIssue?.kind, "version");
+
+    // Unnamed tool uses readable placeholder rather than raw ID (P1 #9)
+    assert.equal(rows[6]!.displayName, "未命名 MCP");
+    assert.ok(!rows[6]!.displayName.includes("unnamed-raw-mcp-id"));
+    assert.equal(resolveToolDisplayName({ kind: "skill", name: "" }, "skill"), "未命名 Skill");
+    assert.equal(resolveToolDisplayName({ kind: "combination", name: "" }, "combination"), "未命名组合");
+
+    const comboSummary = summarizeCombinationMissingSecrets(comboWithMissingSecret, toolsByKey);
+    assert.deepEqual(comboSummary, { count: 2, mcpNames: ["GitHub MCP"] });
+
+    // Smooth degradation
+    const degraded = buildMountedToolRows({
+      mountedTools: [{ kind: "mcp", id: "github-mcp" }],
+      tools: catalogTools,
+      toolingConfigAvailable: false,
+      hikooShortLabel: "Hikoo",
+    });
+    assert.equal(degraded[0]!.canConfigure, false);
+    assert.equal(degraded[0]!.primaryIssue?.kind, "secrets");
+  });
+
+  it("formats sibling variant options as name (source) with #n only on same name + same source (P2 #17)", () => {
+    const switched = replaceMountedToolVariant(
+      [
+        { kind: "skill", id: "code-review-v1", version: "1.0" },
+        { kind: "mcp", id: "docs-mcp" },
+      ],
+      0,
+      "code-review-v2",
+    );
+    assert.deepEqual(switched, [
+      { kind: "skill", id: "code-review-v2" },
+      { kind: "mcp", id: "docs-mcp" },
+    ]);
+
+    // Distinct names -> no #n suffix
+    const distinctOptions = buildSiblingVariantOptions({
+      current: { kind: "skill", id: "code-review-v1" },
+      siblings: [skillV1, skillV2],
+      mountedKeys: new Set(["skill:code-review-v1", "skill:code-review-v2"]),
+      hikooShortLabel: "Hikoo",
+    });
+    assert.equal(distinctOptions.length, 2);
+    assert.equal(distinctOptions[0]!.label, "代码审查 v1 (Hikoo)");
+    assert.equal(distinctOptions[1]!.label, "代码审查 v2 (Hikoo)");
+    assert.equal(distinctOptions[0]!.disabled, false);
+    assert.equal(distinctOptions[1]!.disabled, true);
+
+    // Same name + same source -> #1 / #2 disambiguation; different source -> no #n
+    const dupA: IdentityToolSummary = { kind: "skill", id: "dup-a", targetId: "dup", name: "代码审查" };
+    const dupB: IdentityToolSummary = { kind: "skill", id: "dup-b", targetId: "dup", name: "代码审查" };
+    const dupNative: IdentityToolSummary = {
+      kind: "skill",
+      id: "dup-native",
+      targetId: "dup",
+      name: "代码审查",
+      harnessSource: {
+        harnessId: "codex-local",
+        targetId: "codex-cli",
+        displayName: "Codex",
+        sourcePath: "/tmp/codex/dup",
+        origin: "native",
+      },
+    };
+    const dupOptions = buildSiblingVariantOptions({
+      current: { kind: "skill", id: "dup-a" },
+      siblings: [dupA, dupB, dupNative],
+      mountedKeys: new Set(["skill:dup-a"]),
+      hikooShortLabel: "Hikoo",
+    });
+    assert.equal(dupOptions[0]!.label, "代码审查 (Hikoo #1)");
+    assert.equal(dupOptions[1]!.label, "代码审查 (Hikoo #2)");
+    assert.equal(dupOptions[2]!.label, "代码审查 (Codex)");
+  });
+
+  it("renders mounted tools list cleanly without duplicate names, header attention pill, red configure button, or clear-version button", (t) => {
+    const prev = i18n.get();
+    t.after(() => i18n.set(prev));
+
+    const mounted: IdentityToolSelection[] = [
+      { kind: "skill", id: "code-review-v1" },
+      { kind: "mcp", id: "github-mcp" },
+      { kind: "skill", id: "codex-native-skill" },
+      { kind: "skill", id: "deleted-tool-xyz" },
+      { kind: "mcp", id: "docs-mcp", version: "2.0" },
+      { kind: "mcp", id: "unnamed-raw-mcp-id" },
+    ];
+
+    i18n.set("zh-CN");
+    const zhHtml = renderToStaticMarkup(
+      <IdentityMountedToolsList
+        idPrefix="test-mounted-zh"
+        mountedTools={mounted}
+        tools={catalogTools}
+        toolingConfigAvailable={true}
+        onConfigureTool={noop}
+        onRemoveTool={noop}
+        onClearAllTools={noop}
+        onReplaceVariant={noop}
+      />,
+    );
+    assert.match(zhHtml, /代码审查 v1 \(Hikoo\)/);
+    // Sibling Select replaces duplicate <strong> name (P2 #17)
+    assert.equal(zhHtml.includes('<strong class="sp-idw-mounted-name sp-idw-truncate">代码审查 v1</strong>'), false);
+    assert.match(zhHtml, /GitHub MCP/);
+    assert.match(zhHtml, /Codex 原生检查/);
+    assert.match(zhHtml, /已失效工具/);
+    assert.match(zhHtml, /未命名 MCP/);
+    assert.match(zhHtml, /缺 2 项密钥/);
+    assert.match(zhHtml, /版本固定暂不支持/);
+    assert.match(zhHtml, /清空/);
+    assert.match(zhHtml, /配置/);
+    assert.match(zhHtml, /查看/);
+    // Removed bloat checks (P1 #7, #8, #9)
+    assert.equal(zhHtml.includes("待处理"), false);
+    assert.equal(zhHtml.includes("is-attention"), false);
+    assert.equal(zhHtml.includes("clear-tool-version"), false);
+    assert.equal(zhHtml.includes("清除版本"), false);
+    assert.equal(zhHtml.includes("Vault"), false);
+    assert.equal(zhHtml.includes("$secret"), false);
+    const visibleZh = zhHtml.replace(/<[^>]+>/g, " ");
+    for (const rawId of [
+      "code-review-v1",
+      "github-mcp",
+      "codex-native-skill",
+      "deleted-tool-xyz",
+      "docs-mcp",
+      "unnamed-raw-mcp-id",
+    ]) {
+      assert.ok(!visibleZh.includes(rawId), `raw ID leaked in visible text: ${rawId}`);
+    }
+
+    i18n.set("en");
+    const enHtml = renderToStaticMarkup(
+      <IdentityMountedToolsList
+        idPrefix="test-mounted-en"
+        mountedTools={mounted}
+        tools={catalogTools}
+        toolingConfigAvailable={true}
+        onConfigureTool={noop}
+        onRemoveTool={noop}
+        onClearAllTools={noop}
+        onReplaceVariant={noop}
+      />,
+    );
+    assert.match(enHtml, /Mounted Tools \(6\)/);
+    assert.match(enHtml, /Clear all/);
+    assert.match(enHtml, /Configure/);
+    assert.match(enHtml, /View/);
+    assert.match(enHtml, /2 missing secrets/);
+    assert.match(enHtml, /Unsupported version pin/);
+    assert.match(enHtml, /Unnamed MCP/);
+    assert.equal(enHtml.includes("Clear version"), false);
+  });
+
+  it("hides Configure/View buttons smoothly when toolingConfigAvailable is false and renders nothing when empty", () => {
+    const emptyHtml = renderToStaticMarkup(
+      <IdentityMountedToolsList
+        idPrefix="test-empty"
+        mountedTools={[]}
+        tools={catalogTools}
+        toolingConfigAvailable={true}
+        onConfigureTool={noop}
+        onRemoveTool={noop}
+        onClearAllTools={noop}
+        onReplaceVariant={noop}
+      />,
+    );
+    assert.equal(emptyHtml, "");
+
+    const html = renderToStaticMarkup(
+      <IdentityMountedToolsList
+        idPrefix="test-degraded"
+        mountedTools={[{ kind: "mcp", id: "github-mcp" }]}
+        tools={catalogTools}
+        toolingConfigAvailable={false}
+        onConfigureTool={noop}
+        onRemoveTool={noop}
+        onClearAllTools={noop}
+        onReplaceVariant={noop}
+      />,
+    );
+    assert.ok(!html.includes('data-action="configure-mounted-tool"'));
+    assert.ok(!html.includes('data-action="view-mounted-tool"'));
+    assert.match(html, /移除/);
+  });
+
+  it("preserves MCP args verbatim when unmodified, parses D5 verbatim lines when modified, and omits env/headers & userTags", () => {
+    const mcpDetail: InlineToolMcpDetail = {
+      kind: "mcp",
+      id: "github-mcp",
+      name: "GitHub MCP",
+      description: "仓库接口",
+      targetId: "github",
+      digest: "abc123",
+      transport: "stdio",
+      command: "npx",
+      args: ["  leading-space  ", "", "line1\nline2", "-y"],
+      cwd: "/tmp/work",
+      env: [
+        { key: "GITHUB_TOKEN", secret: true, configured: true },
+        { key: "BACKUP_TOKEN", secret: true, configured: false },
+        { key: "API_HOST", secret: false, configured: true, publicValue: "https://api.github.com" },
+      ],
+      headers: [],
+      userTags: ["研发"],
+      readOnly: false,
+    };
+    const mcpDraft = createMcpDrawerDraft(mcpDetail);
+    assert.equal(isMcpDrawerDirty(mcpDraft, mcpDetail), false);
+
+    // Editing description + secrets without touching argsText preserves detail.args strictly and omits env/headers/userTags
+    const editedSecrets = {
+      ...mcpDraft,
+      description: "更新后的说明",
+      secretValues: setOwnEntry(mcpDraft.secretValues, "BACKUP_TOKEN", "s3cr3t-val"),
+      clearSecretKeys: ["GITHUB_TOKEN"],
+    };
+    assert.equal(isMcpDrawerDirty(editedSecrets, mcpDetail), true);
+    assert.equal(countMcpSecretMutations(editedSecrets, mcpDetail), 2);
+    const payload = buildMcpSavePayload(editedSecrets, mcpDetail);
+    assert.deepEqual(payload.args, ["  leading-space  ", "", "line1\nline2", "-y"]);
+    assert.equal("env" in payload, false);
+    assert.equal("headers" in payload, false);
+    assert.equal("userTags" in payload, false);
+    assert.deepEqual({ ...payload.secretValues }, { BACKUP_TOKEN: "s3cr3t-val" });
+    assert.deepEqual(payload.clearSecretKeys, ["GITHUB_TOKEN"]);
+
+    // D5: modified argsText strips trailing \r and empty lines without trimming spaces inside args
+    assert.deepEqual(parseArgsLines("  keep-spaces  \r\n\r\n--flag=1 \n"), ["  keep-spaces  ", "--flag=1 "]);
+    const editedArgs = { ...mcpDraft, argsText: "  keep  \r\n\n-y" };
+    const argsPayload = buildMcpSavePayload(editedArgs, mcpDetail);
+    assert.deepEqual(argsPayload.args, ["  keep  ", "-y"]);
+
+    // Transport scope rules: stdio -> http drops declared secrets; http -> sse preserves headers secrets
+    assert.deepEqual(declaredMcpSecretKeys(mcpDetail, "stdio"), ["GITHUB_TOKEN", "BACKUP_TOKEN"]);
+    assert.deepEqual(declaredMcpSecretKeys(mcpDetail, "http"), []);
+    const httpDetail: InlineToolMcpDetail = {
+      ...mcpDetail,
+      transport: "http",
+      command: undefined,
+      args: undefined,
+      cwd: undefined,
+      url: "https://example.com/mcp",
+      env: [],
+      headers: [{ key: "Authorization", secret: true, configured: true }],
+    };
+    assert.deepEqual(declaredMcpSecretKeys(httpDetail, "sse"), ["Authorization"]);
+    assert.deepEqual(declaredMcpSecretKeys(httpDetail, "stdio"), []);
+    const ssePayload = buildMcpSavePayload({ ...createMcpDrawerDraft(httpDetail), transport: "sse" }, httpDetail);
+    assert.equal(ssePayload.transport, "sse");
+    assert.equal("headers" in ssePayload, false);
+
+    assert.equal(isValidHttpUrl("https://example.com/mcp"), true);
+    assert.equal(isValidHttpUrl("ftp://example.com"), false);
+  });
+
+  it("handles prototype-named MCP secret keys safely without crashing or polluting Object.prototype (P1 #5)", () => {
+    const protoDetail: InlineToolMcpDetail = {
+      kind: "mcp",
+      id: "proto-mcp",
+      name: "Proto MCP",
+      targetId: "proto",
+      digest: "d1",
+      transport: "stdio",
+      command: "node",
+      args: [],
+      env: [
+        { key: "constructor", secret: true, configured: false },
+        { key: "__proto__", secret: true, configured: true },
+        { key: "toString", secret: true, configured: false },
+      ],
+      headers: [],
+      userTags: [],
+      readOnly: false,
+    };
+    const draft = createMcpDrawerDraft(protoDetail);
+    assert.equal(ownString(draft.secretValues, "constructor"), "");
+    assert.equal(ownString(draft.secretValues, "toString"), "");
+    assert.equal(isMcpDrawerDirty(draft, protoDetail), false);
+
+    let secretValues = setOwnEntry(emptyOwnMap<string>(), "constructor", "ctor-secret");
+    secretValues = setOwnEntry(secretValues, "__proto__", "proto-secret");
+    const edited = { ...draft, secretValues };
+    assert.equal(isMcpDrawerDirty(edited, protoDetail), true);
+    assert.equal(countMcpSecretMutations(edited, protoDetail), 2);
+    const payload = buildMcpSavePayload(edited, protoDetail);
+    assert.equal(Object.hasOwn(payload.secretValues!, "constructor"), true);
+    assert.equal(payload.secretValues!["constructor"], "ctor-secret");
+    assert.equal(Object.hasOwn(payload.secretValues!, "__proto__"), true);
+    assert.equal(payload.secretValues!["__proto__"], "proto-secret");
+    assert.equal(({} as Record<string, unknown>)["constructor"], Object);
+  });
+
+  it("sends Skill userTags only when changed (including [] when cleared) and omits Combination userTags (P1 #10)", () => {
+    const skillDetail: InlineToolSkillDetail = {
+      kind: "skill",
+      id: "code-review-v2",
+      name: "代码审查 v2",
+      description: "审查规范",
+      targetId: "code-review",
+      digest: "def456",
+      entryFile: "SKILL.md",
+      content: "---\nname: Review\n---\nBody",
+      userTags: ["质量"],
+      warnings: [],
+      readOnly: false,
+    };
+    const skillDraft = createSkillDrawerDraft(skillDetail);
+    assert.equal(isSkillDrawerDirty(skillDraft, skillDetail), false);
+
+    // Unchanged tags -> omitted from payload
+    const renamedPayload = buildSkillSavePayload({ ...skillDraft, name: "代码审查 Pro" }, skillDetail);
+    assert.equal("userTags" in renamedPayload, false);
+
+    // Cleared tags -> explicitly sends []
+    const clearedPayload = buildSkillSavePayload({ ...skillDraft, userTags: [] }, skillDetail);
+    assert.deepEqual(clearedPayload.userTags, []);
+
+    // Modified tags -> included
+    const taggedPayload = buildSkillSavePayload({ ...skillDraft, userTags: ["质量", "精选"] }, skillDetail);
+    assert.deepEqual(taggedPayload.userTags, ["质量", "精选"]);
+
+    // Combination payload keeps expectedRevision & items, omits userTags
+    const comboDetail: InlineToolCombinationDetail = {
+      kind: "combination",
+      id: "dev-suite",
+      name: "研发套件",
+      description: "常用组合",
+      revision: "rev-001",
+      items: [{ kind: "skill", id: "code-review-v2" }],
+      userTags: ["老标签"],
+      readOnly: false,
+    };
+    const comboDraft = createCombinationDrawerDraft(comboDetail);
+    assert.equal(isCombinationDrawerDirty(comboDraft, comboDetail), false);
+    const comboPayload = buildCombinationSavePayload(
+      {
+        ...comboDraft,
+        items: [
+          { kind: "skill", id: "code-review-v2" },
+          { kind: "mcp", id: "github-mcp" },
+        ],
+      },
+      comboDetail,
+    );
+    assert.equal("userTags" in comboPayload, false);
+    assert.deepEqual(comboPayload, {
+      kind: "combination",
+      id: "dev-suite",
+      expectedRevision: "rev-001",
+      name: "研发套件",
+      description: "常用组合",
+      items: [
+        { kind: "skill", id: "code-review-v2" },
+        { kind: "mcp", id: "github-mcp" },
+      ],
+    });
+  });
+
+  it("masks sensitive legacy public binding keys while keeping normal public settings readable (P2 #19)", () => {
+    for (const sensitive of [
+      "Authorization",
+      "GITHUB_TOKEN",
+      "API_KEY",
+      "OPENAI_APIKEY",
+      "DB_PASSWORD",
+      "CLIENT_SECRET",
+      "COOKIE",
+      "X_AUTH_HEADER",
+      "CLOUD_CREDENTIAL",
+    ]) {
+      assert.equal(isSensitivePublicBindingKey(sensitive), true, `expected ${sensitive} to be masked`);
+    }
+    for (const safe of ["REGION", "API_HOST", "LOG_LEVEL", "NODE_ENV", "WORKSPACE_NAME"]) {
+      assert.equal(isSensitivePublicBindingKey(safe), false, `expected ${safe} to remain readable`);
+    }
+  });
+
+  it("reuses IdentityToolPicker in skill+mcp mode for combination editing (P1 #6, D2)", () => {
+    const html = renderToStaticMarkup(
+      <IdentityToolPicker
+        idPrefix="combo-reuse"
+        tools={catalogTools}
+        selectedTools={[{ kind: "skill", id: "code-review-v2" }]}
+        allowedKinds={["skill", "mcp"]}
+        label="组合包含项 (1)"
+        onToggleTool={noop}
+      />,
+    );
+    assert.match(html, /组合包含项 \(1\)/);
+    assert.match(html, /已选 1 项/);
+    assert.match(html, /GitHub MCP/);
+    assert.match(html, /缺 2 项密钥/);
+    assert.match(html, /未命名 MCP/);
+    // Combination kind excluded in skill+mcp mode
+    assert.equal(html.includes('data-tool-kind="combination"'), false);
+    assert.equal(html.includes("研发常用套件"), false);
+  });
+
+  it("localizes inline tool error codes, version issue guidance, and folder picker label in zh-CN and en", (t) => {
+    const prev = i18n.get();
+    t.after(() => i18n.set(prev));
+
+    i18n.set("zh-CN");
+    assert.equal(tr("shared.form.chooseFolder", "选择目录"), "选择目录");
+    const zhVersionIssue = describeIdentityIssue({
+      code: "TOOL_VERSION_UNSUPPORTED",
+      severity: "error",
+      details: {},
+    });
+    assert.match(zhVersionIssue.text, /移除再重新挂载/);
+    assert.equal(zhVersionIssue.text.includes("清除版本固定"), false);
+    assert.match(
+      formatVortexError({ code: "FAILED_PRECONDITION", details: { code: "TOOLING_PROVIDER_UNAVAILABLE" } }),
+      /AI之手/,
+    );
+    assert.match(
+      formatVortexError({ code: "FAILED_PRECONDITION", details: { code: "HARNESS_ASSET_READONLY" } }),
+      /只读/,
+    );
+    assert.match(
+      formatVortexError({ code: "CONFLICT", details: { code: "COMBINATION_CONFLICT" } }),
+      /重新加载/,
+    );
+
+    i18n.set("en");
+    assert.equal(tr("shared.form.chooseFolder", "选择目录"), "Choose folder");
+    const enVersionIssue = describeIdentityIssue({
+      code: "TOOL_VERSION_UNSUPPORTED",
+      severity: "error",
+      details: {},
+    });
+    assert.match(enVersionIssue.text, /Remove and re-mount/);
+    assert.match(
+      formatVortexError({ code: "FAILED_PRECONDITION", details: { code: "TOOLING_PROVIDER_UNAVAILABLE" } }),
+      /Hand of AI/,
+    );
+    assert.match(
+      formatVortexError({ code: "FAILED_PRECONDITION", details: { code: "HARNESS_ASSET_READONLY" } }),
+      /read-only/,
+    );
+    assert.match(
+      formatVortexError({ code: "CONFLICT", details: { code: "COMBINATION_CONFLICT" } }),
+      /Reload the latest version/,
+    );
+  });
+});

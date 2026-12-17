@@ -16,11 +16,13 @@ export const DELEGATE_PLUGIN_IDS: readonly string[] = Object.freeze([
 export const DELEGATE_PLUGIN_DENYLIST: readonly string[] = Object.freeze([
   "gateways.secret.reveal", "gateway.network.nodes.revealSecret", "gateway.issueEndpoint",
   "gateway.revokeEndpoint", "ui.mcp.secrets.read", "channels.secret.reveal",
+  "core.tool.get", "core.tool.save",
   "workspaces.files.write", "workspaces.files.trash", "workspaces.cleanup.execute", "workspaces.cleanup",
   "workspaces.artifacts.clean", "workspaces.files.reveal",
 ]);
 export const DELEGATE_CORE_DENYLIST: readonly string[] = Object.freeze([
   "secretary.delegate", "secrets.readOwn", "mcp.secrets.read", "network.nodes.revealSecret",
+  "identities.tool.get", "identities.tool.save",
   "gateway.readAuthorized", "gateway.commit", "gateway.authorizeSubscription", "harness.confirm",
   "gateway.external.secrets.status", "gateway.external.secrets.set", "gateway.external.secrets.delete",
   "harnessAccounts.create", "harnessAccounts.update", "harnessAccounts.remove", "harnessAccounts.auth.status",

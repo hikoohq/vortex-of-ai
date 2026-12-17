@@ -7,7 +7,7 @@ import {
   type AdapterCapabilitySummary, type CoreIdentityDocumentItem, type CoreIdentityIssue, type CoreIdentityItem, type CoreIdentityRef,
   type HarnessAccountRecord, type HarnessModelQuotaResolution, type IDENTITY_CORE_METHODS, type IdentitiesCatalogInput, type IdentitiesListInput, type IdentitiesListResult,
   type IdentityAttachCombinationInput, type IdentityCopyInput, type IdentityRemoveInput, type IdentitySaveInput, type IdentityUserTagsInput,
-  type IdentityUserTagsResult, type RpcHandler,
+  type IdentityUserTagsResult, type InlineToolDetail, type InlineToolSaveResult, type RpcHandler,
 } from "@hikoo-core/ai-law-contracts";
 import type { ChaseRuntime } from "@hikoo-core/ai-chase-runtime";
 import {
@@ -23,6 +23,7 @@ import { nonEmptyStringSchema, parseWithSchema, SerialQueue, hikooIdSchema, z } 
 import type { CatalogCache } from "./catalog-cache.js";
 import { summarizeHarnessCapabilities } from "./harness-capabilities.js";
 import type { HarnessAccountManager } from "./harness-accounts.js";
+import type { PluginLease } from "./session-helpers.js";
 import { readMarketIdentityIds, type UserTagsService } from "./user-tags-service.js";
 
 const listInput: z.ZodType<IdentitiesListInput> = z.object({
@@ -35,6 +36,8 @@ const catalogInput: z.ZodType<IdentitiesCatalogInput> = z.strictObject({ include
 const identityRef = z.strictObject({ identity: hikooIdSchema });
 const harnessRef = z.strictObject({ harness: hikooIdSchema });
 const getInput: z.ZodType<CoreIdentityRef> = z.union([identityRef, harnessRef]);
+const inlineToolRef = z.object({ kind: z.enum(["skill", "mcp", "combination"]), id: hikooIdSchema });
+const inlineToolGetInput = inlineToolRef.strict();
 const tagsInput = { userTags: z.array(z.string()) };
 const userTagsInput: z.ZodType<IdentityUserTagsInput> = z.union([identityRef.extend(tagsInput), harnessRef.extend(tagsInput)]);
 const saveInput: z.ZodType<IdentitySaveInput> = z.strictObject({
@@ -104,6 +107,9 @@ interface IdentityServices {
   cache: CatalogCache;
   tags: Pick<UserTagsService, "update">;
   changed(event: { kind: string; id: string }): void;
+  toolingProvider?(): string | undefined;
+  leasePlugin?(pluginId: string): Promise<PluginLease>;
+  missingSecretCount(mcp: Mcp): number;
   resolveModelQuota?(targetId: string, model: string): Promise<HarnessModelQuotaResolution>;
 }
 
@@ -145,8 +151,25 @@ function validateIdentityRoute(route: SessionRoute, harness: Harness, caps?: Ada
     throw failedPrecondition("Engine does not support managed accounts.", { code: DETAIL_CODES.IDENTITY_LOGIN_UNSUPPORTED });
 }
 
-export function identityMethods({ home, chase, accounts, inspectHarness, adaptersReady, cache, tags, changed, resolveModelQuota }: IdentityServices) {
+export function identityMethods({ home, chase, accounts, inspectHarness, adaptersReady, cache, tags, changed,
+  toolingProvider, leasePlugin, missingSecretCount, resolveModelQuota }: IdentityServices) {
   const writes = new SerialQueue();
+
+  async function callTooling<T>(method: "core.tool.get" | "core.tool.save", params: Record<string, unknown>): Promise<T> {
+    const provider = toolingProvider?.();
+    if (!provider || !leasePlugin) {
+      throw failedPrecondition("An official tooling plugin with inline configuration support is required.", {
+        code: DETAIL_CODES.TOOLING_PROVIDER_UNAVAILABLE,
+      });
+    }
+    const lease = await leasePlugin(provider);
+    try {
+      return await lease.call<T>(method, params, { callerKind: "plugin", callerId: "vortex.core" });
+    } finally {
+      lease.release();
+    }
+  }
+
   async function read(input: IdentitiesListInput, includeInventory = false) {
     await adaptersReady?.();
     const kinds: Kind[] = includeInventory ? ["identity", "harness", "skill", "mcp", "combination", "gateway"]
@@ -484,6 +507,7 @@ export function identityMethods({ home, chase, accounts, inspectHarness, adapter
             userTags,
             ...(harnessSource ? { harnessSource } : {}),
             ...(resource.kind === "combination" ? { itemCount: resource.items.length } : {}),
+            ...(resource.kind === "mcp" ? { missingSecretCount: missingSecretCount(resource) } : {}),
           };
         });
       const allGateways = resources.filter((resource): resource is Gateway => resource.kind === "gateway");
@@ -498,6 +522,7 @@ export function identityMethods({ home, chase, accounts, inspectHarness, adapter
         identities: identities.map(withDocument),
         harnesses: resources.filter((resource): resource is Harness => resource.kind === "harness"),
         tools,
+        toolingConfigAvailable: Boolean(toolingProvider?.()),
         gateways: catalogGateways,
         adapterProtocols: Object.fromEntries(Object.entries(adapterCapabilities).map(([id, caps]) => [id, caps.supportedModelProtocols])),
         adapterCapabilities, harnessCapabilities,
@@ -505,10 +530,18 @@ export function identityMethods({ home, chase, accounts, inspectHarness, adapter
       };
     },
     "identities.get": params => get(parseWithSchema(getInput, params, "identities.get")),
+    "identities.tool.get": params => callTooling<InlineToolDetail>("core.tool.get",
+      parseWithSchema(inlineToolGetInput, params, "identities.tool.get")),
+    "identities.tool.save": async params => {
+      const { kind, id } = parseWithSchema(inlineToolRef, params, "identities.tool.save");
+      const result = await callTooling<InlineToolSaveResult>("core.tool.save", params);
+      changed({ kind, id });
+      return result;
+    },
     "identities.save": params => writes.run(() => save(parseWithSchema(saveInput, params, "identities.save"))),
     "identities.copy": params => writes.run(() => copy(parseWithSchema(copyInput, params, "identities.copy"))),
     "identities.attachCombination": params => writes.run(() => attachCombination(parseWithSchema(attachInput, params, "identities.attachCombination"))),
     "identities.remove": params => writes.run(() => remove(parseWithSchema(removeInput, params, "identities.remove"))),
     "identities.userTags.set": params => writes.run(() => setUserTags(parseWithSchema(userTagsInput, params, "identities.userTags.set"))),
-  } satisfies Record<"identities.list" | (typeof IDENTITY_CORE_METHODS)[number], RpcHandler>;
+  } satisfies Record<"identities.list" | "identities.tool.get" | "identities.tool.save" | (typeof IDENTITY_CORE_METHODS)[number], RpcHandler>;
 }

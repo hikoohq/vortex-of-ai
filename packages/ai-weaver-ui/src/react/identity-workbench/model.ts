@@ -64,11 +64,14 @@ export interface IdentityToolSummary {
   kind: "skill" | "mcp" | "combination";
   id: string;
   name: string;
+  targetId?: string;
   description?: string;
   tags?: string[];
   userTags?: string[];
   harnessSource?: CoreIdentityToolSource;
   itemCount?: number;
+  items?: Array<{ kind: "skill" | "mcp"; id: string; version?: string }>;
+  missingSecretCount?: number;
 }
 
 export interface IdentityGatewaySummary {
@@ -101,6 +104,7 @@ export interface IdentityCatalogResponse {
   gateways?: IdentityGatewaySummary[];
   adapterCapabilities?: Record<string, AdapterCapabilitySummary>;
   harnessCapabilities?: Record<string, AdapterCapabilitySummary>;
+  toolingConfigAvailable?: boolean;
 }
 
 export type EffectiveHarnessCapabilities = Partial<HarnessCapabilities>;
@@ -511,8 +515,13 @@ export function describeIdentityIssue(issue: CoreIdentityIssue): { title: string
       return {
         title: tr("shared.identity.issue.toolConflictTitle", "挂载工具名称冲突"),
         text: tr("shared.identity.issue.toolConflictText", "工具「{key}」存在同名冲突，请检查所选组合。", {
-          key: String(d.targetKey ?? d.id ?? ""),
+          key: String(d.targetKey ?? d.target ?? d.id ?? ""),
         }),
+      };
+    case "TOOL_VERSION_UNSUPPORTED":
+      return {
+        title: tr("shared.identity.issue.toolVersionTitle", "工具版本固定暂不支持"),
+        text: tr("shared.identity.issue.toolVersionText", "当前规格暂不支持为挂载工具固定版本号，请先移除再重新挂载该工具并保存。"),
       };
     case "GATEWAY_NOT_FOUND":
       return {

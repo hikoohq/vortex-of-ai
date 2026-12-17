@@ -347,6 +347,8 @@ export function IdentityWorkbench({
           adapterCapabilities={ctrl.adapterCapabilities}
           harnessCapabilities={ctrl.harnessCapabilities}
           tools={ctrl.tools}
+          toolingConfigAvailable={ctrl.toolingConfigAvailable}
+          surface={surface}
           gateways={ctrl.gateways}
           gatewaysById={ctrl.gatewaysById}
           accounts={ctrl.accounts}
@@ -378,6 +380,7 @@ export function IdentityWorkbench({
           onRefreshAccountPool={(targetId) => ctrl.refreshAccountPool(targetId)}
           onOpenGateKeygen={surface === "embedded" ? handleOpenGateKeygen : undefined}
           onReloadAccounts={() => void ctrl.loadAll()}
+          onRefreshCatalog={() => ctrl.loadAll({ throwOnCatalogError: true })}
           onCopy={() => {
             if (ctrl.selectedIdentity) {
               ctrl.setCopyError(null);

@@ -9,6 +9,7 @@ import {
   type IdentityToolSelection,
   type IdentityToolSummary,
 } from "./model.js";
+import { resolveToolDisplayName } from "./inline-tool-model.js";
 import {
   TOOL_TAG_COLLAPSE_LIMIT,
   collectToolSourceFacets,
@@ -26,6 +27,12 @@ export interface IdentityToolPickerProps {
   tools: readonly IdentityToolSummary[];
   selectedTools: readonly IdentityToolSelection[];
   onToggleTool: (kind: IdentityToolSelection["kind"], id: string) => void;
+  /** Restrict visible tool kinds (defaults to combinations + skills + MCPs). */
+  allowedKinds?: readonly ("combination" | "skill" | "mcp")[];
+  /** Optional custom picker heading label. */
+  label?: string;
+  /** Disable toggling while a parent save request is in flight. */
+  disabled?: boolean;
 }
 
 export const IdentityToolPicker = memo(function IdentityToolPicker({
@@ -33,9 +40,24 @@ export const IdentityToolPicker = memo(function IdentityToolPicker({
   tools,
   selectedTools,
   onToggleTool,
+  allowedKinds,
+  label,
+  disabled = false,
 }: IdentityToolPickerProps) {
   const locale = useUiLocale();
-  const [category, setCategory] = useState<ToolPickerCategory>(() => resolveDefaultToolCategory(tools));
+  const allowCombo = !allowedKinds || allowedKinds.includes("combination");
+  const allowSkill = !allowedKinds || allowedKinds.includes("skill");
+  const allowMcp = !allowedKinds || allowedKinds.includes("mcp");
+  const scopedTools = useMemo(
+    () => (allowedKinds ? tools.filter((t) => allowedKinds.includes(t.kind)) : tools),
+    [allowedKinds, tools],
+  );
+  const pickDefaultCategory = (list: readonly IdentityToolSummary[]): ToolPickerCategory => {
+    if (allowCombo) return resolveDefaultToolCategory(list);
+    return "all";
+  };
+
+  const [category, setCategory] = useState<ToolPickerCategory>(() => pickDefaultCategory(scopedTools));
   const [query, setQuery] = useState("");
   const [selectedTags, setSelectedTags] = useState<string[]>([]);
   const [selectedSources, setSelectedSources] = useState<string[]>([]);
@@ -45,23 +67,23 @@ export const IdentityToolPicker = memo(function IdentityToolPicker({
 
   // Snap default category once when tools arrive asynchronously (e.g. empty on mount -> loaded catalog).
   useEffect(() => {
-    if (userPickedCategoryRef.current || tools.length === 0) return;
-    setCategory(resolveDefaultToolCategory(tools));
-  }, [tools]);
+    if (userPickedCategoryRef.current || scopedTools.length === 0) return;
+    setCategory(pickDefaultCategory(scopedTools));
+  }, [scopedTools, allowCombo]);
 
   const hikooLabel = tr("shared.identity.toolSourceHikoo", "Hikoo 托管");
   const hikooShortLabel = tr("shared.identity.toolSourceHikooShort", "Hikoo");
 
-  const counts = useMemo(() => summarizeToolCounts(tools), [tools]);
+  const counts = useMemo(() => summarizeToolCounts(scopedTools), [scopedTools]);
   const selectedToolKeys = useMemo(
     () => new Set(selectedTools.map((tool) => identityToolKey(tool))),
     [selectedTools],
   );
 
-  const tagFacets = useMemo(() => collectToolTagFacets(tools), [tools]);
+  const tagFacets = useMemo(() => collectToolTagFacets(scopedTools), [scopedTools]);
   const sourceFacets = useMemo(
-    () => collectToolSourceFacets(tools, category, hikooLabel),
-    [category, hikooLabel, tools],
+    () => collectToolSourceFacets(scopedTools, category, hikooLabel),
+    [category, hikooLabel, scopedTools],
   );
 
   // Keep selectedSources pruned to valid options for the active category.
@@ -74,7 +96,7 @@ export const IdentityToolPicker = memo(function IdentityToolPicker({
   const filtered = useMemo(
     () =>
       filterAndGroupTools({
-        tools,
+        tools: scopedTools,
         category,
         query,
         selectedTags,
@@ -82,30 +104,36 @@ export const IdentityToolPicker = memo(function IdentityToolPicker({
         selectedToolKeys,
         hikooLabel,
       }),
-    [activeSources, category, query, selectedTags, selectedToolKeys, hikooLabel, tools],
+    [activeSources, category, query, selectedTags, selectedToolKeys, hikooLabel, scopedTools],
   );
 
   const categoryOptions = useMemo<readonly PaperSegmentedOption<ToolPickerCategory>[]>(() => {
     void locale;
-    return [
-      {
+    const out: PaperSegmentedOption<ToolPickerCategory>[] = [];
+    if (allowCombo) {
+      out.push({
         value: "combination",
         label: tr("shared.identity.toolsTabCombos", "工具组合 ({count})", { count: counts.combination }),
-      },
-      {
+      });
+    }
+    if (allowSkill) {
+      out.push({
         value: "skill",
         label: tr("shared.identity.toolsTabSkills", "Skill ({count})", { count: counts.skill }),
-      },
-      {
+      });
+    }
+    if (allowMcp) {
+      out.push({
         value: "mcp",
         label: tr("shared.identity.toolsTabMcps", "MCP ({count})", { count: counts.mcp }),
-      },
-      {
-        value: "all",
-        label: tr("shared.identity.toolsTabAll", "全部 ({count})", { count: counts.all }),
-      },
-    ];
-  }, [counts.all, counts.combination, counts.mcp, counts.skill, locale]);
+      });
+    }
+    out.push({
+      value: "all",
+      label: tr("shared.identity.toolsTabAll", "全部 ({count})", { count: counts.all }),
+    });
+    return out;
+  }, [allowCombo, allowMcp, allowSkill, counts.all, counts.combination, counts.mcp, counts.skill, locale]);
 
   const visibleTagFacets = useMemo(() => {
     if (tagsExpanded || tagFacets.length <= TOOL_TAG_COLLAPSE_LIMIT) return tagFacets;
@@ -168,12 +196,15 @@ export const IdentityToolPicker = memo(function IdentityToolPicker({
     const key = identityToolKey(tool);
     const picked = selectedToolKeys.has(key);
     const source = resolveToolSource(tool, hikooShortLabel);
-    const tooltip = tool.description ? `${tool.name} — ${tool.description}` : tool.name;
+    const displayName = resolveToolDisplayName(tool, tool.kind);
+    const missingSec = tool.kind === "mcp" ? Math.max(0, tool.missingSecretCount ?? 0) : 0;
+    const tooltip = tool.description ? `${displayName} — ${tool.description}` : displayName;
 
     return (
       <button
         key={key}
         type="button"
+        disabled={disabled}
         className={`sp-idw-tool-chip${picked ? " is-picked" : ""}${tool.kind === "combination" ? " is-combo" : ""}`}
         aria-pressed={picked}
         data-tool-kind={tool.kind}
@@ -187,8 +218,13 @@ export const IdentityToolPicker = memo(function IdentityToolPicker({
           </svg>
         )}
         <span className="sp-idw-truncate" title={tooltip}>
-          {tool.name}
+          {displayName}
         </span>
+        {missingSec > 0 && (
+          <span className="sp-idw-mounted-status-pill is-error">
+            {tr("shared.identity.mounted.issueSecrets", "缺 {count} 项密钥", { count: missingSec })}
+          </span>
+        )}
         {tool.kind === "combination" && typeof tool.itemCount === "number" && (
           <span className="sp-idw-tool-count-badge">
             {tr("shared.identity.toolComboItems", "{count} 项", { count: tool.itemCount })}
@@ -207,13 +243,17 @@ export const IdentityToolPicker = memo(function IdentityToolPicker({
     );
   };
 
+  const resolvedLabel = label ?? tr("shared.identity.toolsPickerLabel", "挂载工具与组合");
+
   return (
     <div className="sp-field sp-idw-tool-picker" data-tool-picker="">
       <div className="sp-idw-tool-picker-head">
-        <span className="sp-field-label">{tr("shared.identity.toolsPickerLabel", "挂载工具与组合")}</span>
+        <span className="sp-field-label">{resolvedLabel}</span>
         <div className="sp-idw-tool-picker-meta">
           <span className="sp-idw-tool-selected-pill">
-            {tr("shared.identity.toolsSelectedCount", "已挂载 {count}", { count: selectedTools.length })}
+            {allowCombo
+              ? tr("shared.identity.toolsSelectedCount", "已挂载 {count}", { count: selectedTools.length })
+              : tr("shared.identity.toolDrawer.comboSelectedCount", "已选 {count} 项", { count: selectedTools.length })}
           </span>
           {hasActiveFilter && (
             <button type="button" className="sp-idw-inline-link" onClick={clearFilters}>
@@ -223,9 +263,11 @@ export const IdentityToolPicker = memo(function IdentityToolPicker({
         </div>
       </div>
 
-      {tools.length === 0 ? (
+      {scopedTools.length === 0 ? (
         <span className="sp-field-hint">
-          {tr("shared.identity.toolsEmpty", "尚未安装 Skill / MCP / 工具组合。")}
+          {allowCombo
+            ? tr("shared.identity.toolsEmpty", "尚未安装 Skill / MCP / 工具组合。")
+            : tr("shared.identity.toolDrawer.comboEmptyCatalog", "暂无可勾选的 Skill 或 MCP。")}
         </span>
       ) : (
         <>
@@ -329,7 +371,7 @@ export const IdentityToolPicker = memo(function IdentityToolPicker({
             <div
               className="sp-idw-tool-viewport"
               role="region"
-              aria-label={tr("shared.identity.toolsPickerLabel", "挂载工具与组合")}
+              aria-label={resolvedLabel}
             >
               {filtered.sections.map((section) => (
                 <div key={section.kind} className="sp-idw-tool-section" data-tool-section={section.kind}>

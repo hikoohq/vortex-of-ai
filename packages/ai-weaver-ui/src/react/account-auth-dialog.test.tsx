@@ -2824,6 +2824,7 @@ describe("AccountAuthDialog P0-11 status-read resilience & MarketInstallPanel er
               onJumpBase={() => {}}
               onRefreshAccountStatus={() => {}}
               onReloadAccounts={() => {}}
+              onRefreshCatalog={() => {}}
               onCopy={() => {}}
               onRemove={() => {}}
               onLaunch={() => {}}
@@ -3634,6 +3635,7 @@ describe("AccountAuthDialog P0-11 status-read resilience & MarketInstallPanel er
                 onRefreshAccountStatus={() => {}}
                 onRefreshQuotaScope={() => {}}
                 onReloadAccounts={() => {}}
+                onRefreshCatalog={() => {}}
                 onCopy={() => {}}
                 onRemove={() => {}}
                 onLaunch={() => {}}
@@ -3702,6 +3704,7 @@ describe("AccountAuthDialog P0-11 status-read resilience & MarketInstallPanel er
                 onRefreshAccountStatus={() => {}}
                 onRefreshQuotaScope={() => {}}
                 onReloadAccounts={() => {}}
+                onRefreshCatalog={() => {}}
                 onCopy={() => {}}
                 onRemove={() => {}}
                 onLaunch={() => {}}
@@ -4021,6 +4024,7 @@ describe("AccountAuthDialog P0-11 status-read resilience & MarketInstallPanel er
                   onJumpBase={() => {}}
                 onRefreshAccountStatus={() => {}}
                 onReloadAccounts={() => {}}
+                onRefreshCatalog={() => {}}
                 onCopy={() => {}}
                 onRemove={() => {}}
                 onLaunch={() => {}}
@@ -4932,6 +4936,7 @@ describe("AccountAuthDialog P0-11 status-read resilience & MarketInstallPanel er
                       onJumpBase={() => {}}
                   onRefreshAccountStatus={() => {}}
                   onReloadAccounts={() => {}}
+                  onRefreshCatalog={() => {}}
                   onCopy={() => {}}
                   onRemove={() => {}}
                   onLaunch={() => {}}
@@ -4980,6 +4985,7 @@ describe("AccountAuthDialog P0-11 status-read resilience & MarketInstallPanel er
                       onJumpBase={() => {}}
                   onRefreshAccountStatus={() => {}}
                   onReloadAccounts={() => {}}
+                  onRefreshCatalog={() => {}}
                   onCopy={() => {}}
                   onRemove={() => {}}
                   onLaunch={() => {}}

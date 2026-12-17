@@ -169,6 +169,114 @@ export interface IdentityUserTagsResult {
   userTags: string[];
 }
 
+export type InlineToolKind = "skill" | "mcp" | "combination";
+
+export interface InlineToolGetInput {
+  kind: InlineToolKind;
+  id: string;
+}
+
+export interface InlineToolMcpBinding {
+  key: string;
+  secret: boolean;
+  configured: boolean;
+  publicValue?: string;
+}
+
+export interface InlineToolSkillDetail {
+  kind: "skill";
+  id: string;
+  name: string;
+  description?: string;
+  targetId: string;
+  digest: string;
+  entryFile: string;
+  content: string;
+  userTags: string[];
+  warnings: string[];
+  harnessSource?: CoreIdentityToolSource;
+  readOnly: boolean;
+}
+
+export interface InlineToolMcpDetail {
+  kind: "mcp";
+  id: string;
+  name: string;
+  description?: string;
+  targetId: string;
+  digest: string;
+  transport: "stdio" | "http" | "sse";
+  command?: string;
+  args?: string[];
+  cwd?: string;
+  url?: string;
+  env: InlineToolMcpBinding[];
+  headers: InlineToolMcpBinding[];
+  userTags: string[];
+  harnessSource?: CoreIdentityToolSource;
+  readOnly: boolean;
+}
+
+export interface InlineToolCombinationItem {
+  kind: "skill" | "mcp";
+  id: string;
+  version?: string;
+}
+
+export interface InlineToolCombinationDetail {
+  kind: "combination";
+  id: string;
+  name: string;
+  description?: string;
+  revision: string;
+  items: InlineToolCombinationItem[];
+  userTags: string[];
+  readOnly: false;
+}
+
+export type InlineToolDetail = InlineToolSkillDetail | InlineToolMcpDetail | InlineToolCombinationDetail;
+
+export type InlineToolSaveInput =
+  | {
+    kind: "skill";
+    id: string;
+    name?: string;
+    description?: string;
+    content: string;
+    userTags?: string[];
+  }
+  | {
+    kind: "mcp";
+    id: string;
+    name: string;
+    description?: string;
+    transport: "stdio" | "http" | "sse";
+    command?: string;
+    args?: string[];
+    cwd?: string;
+    url?: string;
+    env?: string[];
+    headers?: string[];
+    secretValues?: Record<string, string>;
+    clearSecretKeys?: string[];
+    userTags?: string[];
+  }
+  | {
+    kind: "combination";
+    id: string;
+    expectedRevision: string;
+    name: string;
+    description?: string;
+    items: InlineToolCombinationItem[];
+    userTags?: string[];
+  };
+
+export interface InlineToolSaveResult {
+  kind: InlineToolKind;
+  id: string;
+  revision?: string;
+}
+
 export const IDENTITY_CORE_METHODS = [
   "identities.catalog", "identities.get", "identities.save", "identities.copy", "identities.attachCombination",
   "identities.derive", "identities.deriveCatalog", "identities.remove", "identities.userTags.set",

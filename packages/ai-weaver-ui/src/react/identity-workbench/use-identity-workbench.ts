@@ -174,6 +174,7 @@ export function useIdentityWorkbenchController(options: {
   const [adapters, setAdapters] = useState<HarnessAdapterSummary[]>([]);
   const [identities, setIdentities] = useState<IdentityWorkbenchItem[]>([]);
   const [tools, setTools] = useState<IdentityToolSummary[]>([]);
+  const [toolingConfigAvailable, setToolingConfigAvailable] = useState(false);
   const [gateways, setGateways] = useState<IdentityGatewaySummary[]>([]);
   const [adapterCapabilities, setAdapterCapabilities] = useState<Record<string, AdapterCapabilitySummary>>({});
   const [harnessCapabilities, setHarnessCapabilities] = useState<Record<string, AdapterCapabilitySummary>>({});
@@ -323,8 +324,13 @@ export function useIdentityWorkbenchController(options: {
     [identities],
   );
 
-  const loadAll = useCallback(async () => {
-    if (!bridge) return;
+  const loadAll = useCallback(async (opts?: { throwOnCatalogError?: boolean }) => {
+    if (!bridge) {
+      if (opts?.throwOnCatalogError) {
+        throw new Error(tr("shared.identity.toolDrawer.noBridge", "当前环境未连接后台服务，无法读取或保存工具配置。"));
+      }
+      return;
+    }
     const seq = ++loadSeqRef.current;
     const quotaSinceSeq = quotaOverlayRef.current.seq;
     setLoading(true);
@@ -359,9 +365,12 @@ export function useIdentityWorkbenchController(options: {
         mergedIssues.push(...(catalogRes.value.issues ?? []));
         setIdentities(nextIdentities);
         if (Array.isArray(catalogRes.value.tools)) setTools(catalogRes.value.tools);
+        setToolingConfigAvailable(catalogRes.value.toolingConfigAvailable === true);
         if (Array.isArray(catalogRes.value.gateways)) setGateways(catalogRes.value.gateways);
         if (catalogRes.value.adapterCapabilities) setAdapterCapabilities(catalogRes.value.adapterCapabilities);
         setHarnessCapabilities(catalogRes.value.harnessCapabilities ?? {});
+      } else if (opts?.throwOnCatalogError) {
+        throw catalogRes.reason;
       } else if (harnessRes.status === "rejected") {
         setNotice({ tone: "error", text: formatIdentityError(catalogRes.reason) });
       }
@@ -451,6 +460,7 @@ export function useIdentityWorkbenchController(options: {
       }
     } catch (error) {
       if (seq !== loadSeqRef.current) return;
+      if (opts?.throwOnCatalogError) throw error;
       setNotice({ tone: "error", text: formatIdentityError(error) });
     } finally {
       if (seq === loadSeqRef.current) {
@@ -1435,6 +1445,7 @@ export function useIdentityWorkbenchController(options: {
     harnessCapabilities,
     identities,
     tools,
+    toolingConfigAvailable,
     gateways,
     gatewaysById,
     catalogIssues,

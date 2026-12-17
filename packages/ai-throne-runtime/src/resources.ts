@@ -154,6 +154,11 @@ type StoredQuotaScope = z.infer<typeof storedQuotaScope>;
 type StoredQuotaInput = QuotaRefreshInput & { scope: StoredQuotaScope };
 type GatewayQuotaReport = Omit<GatewayQuotaSnapshot, "state"> & { state: GatewayQuotaSnapshot["state"] | "rate_limited" };
 
+function declaredMcpSecretKeys({ config }: Mcp) {
+  return Object.entries(config.type === "stdio" ? config.env : config.headers)
+    .flatMap(([key, value]) => typeof value === "string" ? [] : [key]);
+}
+
 type Destination = { harness: Harness; entry: string; provider: string };
 type HarnessDestination = Destination & { root: string; adapter: HarnessAdapter };
 type VerifyOfficialAdapter = (targetId: string, provider: string, adapter: HarnessAdapter) => Promise<boolean> | boolean;
@@ -237,6 +242,7 @@ export class OpenResources {
       runtimeDir?: string;
       workspaceServicesChanged?(event: WorkspaceServicesChangedEvent): void;
       gatewayProvider?(): string;
+      toolingProvider?(): string | undefined;
       leasePlugin?(pluginId: string): Promise<PluginLease>;
       harnessAccounts?: Pick<ConstructorParameters<typeof HarnessAccountManager>[0], "adapterFor" | "emit">;
       quota?: { emit(payload: QuotaChangedEvent): void };
@@ -310,6 +316,8 @@ export class OpenResources {
     this.identities = identityMethods({
       home, chase: services.chase, accounts: this.harnessAccounts, adaptersReady: services.adaptersReady,
       cache: this.catalog, tags: this.tags, changed, inspectHarness: harness => this.harnesses.inspect(harness),
+      toolingProvider: services.toolingProvider, leasePlugin: services.leasePlugin,
+      missingSecretCount: mcp => vault.mcpSecretsStatus(mcp.id, declaredMcpSecretKeys(mcp)).filter(({ configured }) => !configured).length,
       resolveModelQuota: (targetId, model) => this.resolveModelQuota(targetId, model),
     });
     this.sessions = new SessionPlanner({ home, privateRoot, vault, ...services, network: this.network, accounts: this.harnessAccounts,
@@ -498,9 +506,7 @@ export class OpenResources {
     return this.binding(m, d);
   }
   private async mcpSecretKeys(mcpId: string) {
-    const { config } = await readResource(this.home, "mcp", mcpId) as Mcp;
-    return Object.entries(config.type === "stdio" ? config.env : config.headers)
-      .flatMap(([key, value]) => typeof value === "string" ? [] : [key]);
+    return declaredMcpSecretKeys(await readResource(this.home, "mcp", mcpId) as Mcp);
   }
   private async declaredMcpKey(mcpId: string, key: unknown) {
     if (typeof key !== "string" || !(await this.mcpSecretKeys(mcpId)).includes(key))
