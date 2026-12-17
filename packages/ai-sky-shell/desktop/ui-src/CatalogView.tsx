@@ -49,7 +49,7 @@ export interface CatalogViewProps {
   cliRunningCount?: number;
   onRefresh: () => void;
   onGotoPage: (pageId: string, focus?: Omit<ShellFocusPayload, "pageId">) => void;
-  onOpenSettingsPlugins: () => void;
+  onOpenMarketInstalled: () => void;
   onOpenSettingsHarness: () => void;
   onOpenTool: (targetId: string) => void;
 }
@@ -101,7 +101,7 @@ export function CatalogView({
   cliRunningCount = 0,
   onRefresh,
   onGotoPage,
-  onOpenSettingsPlugins,
+  onOpenMarketInstalled,
   onOpenSettingsHarness,
   onOpenTool,
 }: CatalogViewProps) {
@@ -159,7 +159,7 @@ export function CatalogView({
           (!tool?.modes || tool.modes.includes("standalone")),
       );
       let badge: string | undefined;
-      if (slot.kind === "builtin-settings" && pluginErrorCount > 0) badge = "!";
+      if (slot.pageId === "market" && pluginErrorCount > 0) badge = "!";
       else if (slot.kind === "builtin-cli-workbench" && cliRunningCount > 0) badge = String(cliRunningCount);
       const baseDesc = slotDescription(slot);
       return {
@@ -169,10 +169,10 @@ export function CatalogView({
         tileTitle: slotTileTitle(slot),
         subtitle: installed
           ? slotSubtitle(slot)
-          : tr("sky.catalog.notInstalledSub", "未安装 · 前往插件管理"),
+          : tr("sky.catalog.notInstalledSub", "未安装 · 前往插件与市场"),
         description: installed
           ? baseDesc
-          : tr("sky.catalog.notInstalledDesc", "{desc}（尚未安装该插件，点击前往「设置 → 插件管理」安装）", {
+          : tr("sky.catalog.notInstalledDesc", "{desc}（尚未安装该插件，点击前往「插件与市场」安装）", {
               desc: baseDesc,
             }),
         installed,
@@ -265,12 +265,12 @@ export function CatalogView({
       setStoredOnboarding(next);
       setManualOpen(false);
       if (target.requiresPluginInstall) {
-        onOpenSettingsPlugins();
+        onOpenMarketInstalled();
         return;
       }
       onGotoPage(target.pageId, target.focus);
     },
-    [onGotoPage, onOpenSettingsPlugins, storedOnboarding],
+    [onGotoPage, onOpenMarketInstalled, storedOnboarding],
   );
 
   const handleHarnessesChanged = useCallback(() => {
@@ -291,9 +291,9 @@ export function CatalogView({
     if (installedPageIds.has("plugin-hikoo-gate-of-ai")) {
       onGotoPage("plugin-hikoo-gate-of-ai");
     } else {
-      onOpenSettingsPlugins();
+      onOpenMarketInstalled();
     }
-  }, [installedPageIds, onGotoPage, onOpenSettingsPlugins]);
+  }, [installedPageIds, onGotoPage, onOpenMarketInstalled]);
 
   const totalVolumes = SHELL_SLOTS.length;
   const installedSlotCount = items.filter((item) => item.installed).length;
@@ -370,7 +370,7 @@ export function CatalogView({
                 onCompleteAndNavigate={handleCompleteAndNavigate}
                 onHarnessesChanged={handleHarnessesChanged}
                 onOpenPathManager={handleOpenPathManager}
-                onOpenPlugins={onOpenSettingsPlugins}
+                onOpenPlugins={onOpenMarketInstalled}
                 onOpenGate={handleOpenGate}
               />
             </div>
@@ -405,8 +405,8 @@ export function CatalogView({
                     setFocusedId((prev) => (prev === slot.pageId ? null : prev));
                   }}
                   onClick={() => {
-                    if (item.installed) onGotoPage(slot.pageId);
-                    else onOpenSettingsPlugins();
+                    if (item.installed || slot.pageId === "market") onGotoPage(slot.pageId);
+                    else onOpenMarketInstalled();
                   }}
                 >
                   <span className="hikoo-codex-frame">

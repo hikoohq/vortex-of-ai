@@ -8,12 +8,14 @@ import { fileURLToPath } from "node:url";
 import type * as Electron from "electron";
 import {
   callerKey,
+  CHANNEL_PROVIDER_CAPABILITY,
   CORE_QUOTA_CHANGED_EVENT,
   EVALUATION_CAPABILITY,
   failedPrecondition,
   FEEDBACK_PREFILL_EVENT,
   forbidden,
   MARKET_CAPABILITY,
+  MARKET_PLUGIN_ID,
   normalizeLegacyBookmarkPageId,
   normalizeScenarioRef,
   NOTIFICATIONS_CHANGED_EVENT,
@@ -25,6 +27,7 @@ import {
   isEvaluationFeatureEnabled,
   isOfficialPluginId,
   isMarketBrowseMethod,
+  isMarketScopedMethod,
   isValidPluginId,
   isValidHikooId,
   isVortexError,
@@ -52,6 +55,8 @@ import { resolveHikooHome } from "@hikoo-core/ai-scroll-spec";
 import {
   flushProcessLog,
   isCoreMethod,
+  type MarketExecutableType,
+  type PluginInventoryItem,
 } from "@hikoo-core/ai-throne-runtime";
 import { bindWindowIpc, guardNavigation, sameDocument, type WindowHandlers } from "./ipc.js";
 import type { DesktopAutostart } from "./autostart.js";
@@ -98,6 +103,17 @@ const GROUPS_PLUGIN_ID = "hikoo.as-ai-has-written";
 const MAIN_SECTIONS = new Set(["chat", "secretary", "groups", "templates", "historian", "usage"]);
 const UNSAFE_NAVIGATION_LINE = /[\x00-\x1f\x7f-\x9f\u2028\u2029]/;
 const RECONNECT_STAGGER_MS = 400;
+const MARKET_BOOKMARKS = [
+  { page: "skill", type: "skill", prefix: "skills/" },
+  { page: "mcp", type: "mcp", prefix: "mcps/" },
+  { page: "secretary", type: "secretary_template", prefix: "secretary-templates/" },
+  { page: "channel", type: "channel", prefix: "channels/" },
+  { page: "templates", type: "group_template", prefix: "group-templates/" },
+  { page: "gate", type: "provider_preset", prefix: "provider-presets/" },
+  { page: "harness", type: "harness_adapter", prefix: "harness-adapters/" },
+  { page: "identity", type: "identity_template", prefix: "identity-templates/" },
+] as const;
+const PLUGIN_CHANGE_ACTIONS = new Set(["install", "installBundled", "rollback", "setEnabled", "uninstall"]);
 const CLOSED_OVERLAY_STATE: Readonly<ShellOverlayState> = Object.freeze({
   notificationOpen: false,
   terminalOpen: false,
@@ -121,18 +137,37 @@ function isLegacyEvaluationOverlayRoute(pageId: unknown, tab: unknown): boolean 
   return tab === "evaluate" && (pageId === "path-evaluation" || pageId === "plugin-hikoo-path-of-ai");
 }
 
+function requestedMarketPage(method: string, { types, id, type }: Record<string, unknown>): MarketPage | undefined {
+  if (method === "market.list") {
+    if (!Array.isArray(types) || types.length !== 1) return;
+    return MARKET_BOOKMARKS.find(entry => entry.type === types[0])?.page;
+  }
+  if (method === "market.uninstall") {
+    if (type === "channel" || type === "harness_adapter") return;
+    return MARKET_BOOKMARKS.find(entry => entry.type === type)?.page;
+  }
+  if (typeof id === "string") return MARKET_BOOKMARKS.find(entry => id.startsWith(entry.prefix))?.page;
+}
+
+function matchesMarketPluginType(plugin: PluginInventoryItem, type: MarketExecutableType): boolean {
+  if (type === "harness_adapter") return plugin.kind === "harness-adapter";
+  return plugin.kind !== "harness-adapter" &&
+    (plugin.capabilities?.includes(CHANNEL_PROVIDER_CAPABILITY) ?? plugin.id.startsWith("hikoo.channel-"));
+}
+
 function normalizeNavigatePayload(params: Record<string, unknown>): ShellFocusPayload {
   const { pageId, section, tab, returnPageId, selectedHarnessId, cwd } = params;
   if (section !== undefined && (typeof section !== "string" || !MAIN_SECTIONS.has(section)))
     throw invalidArgument("Invalid main section.");
   const legacyMarketEvaluation = pageId === "market" &&
     (tab === "evaluate" || tab === "evaluation" || tab === "scenarios");
+  const legacyPluginSettings = pageId === "settings" && tab === "plugins";
   let target = typeof pageId === "string" ? normalizeLegacyBookmarkPageId(pageId) : undefined;
   if (pageId === undefined && section !== undefined) {
     target = "written-" + section;
   } else if (legacyMarketEvaluation || isLegacyEvaluationOverlayRoute(pageId, tab)) {
     target = "evaluation";
-  } else if (pageId === "plugin-hikoo-path-of-ai" && tab === "publish") {
+  } else if (legacyPluginSettings || (pageId === "plugin-hikoo-path-of-ai" && tab === "publish")) {
     target = "market";
   }
   const page = SHELL_BOOKMARK_PAGE_IDS.find((id) => id === target);
@@ -154,7 +189,7 @@ function normalizeNavigatePayload(params: Record<string, unknown>): ShellFocusPa
     if (value === undefined) continue;
     if (typeof value !== "string" || !value.trim() || value.length > 128 || UNSAFE_NAVIGATION_LINE.test(value))
       throw invalidArgument(key + " must be a single line of at most 128 characters.");
-    payload[key] = value;
+    payload[key] = key === "tab" && legacyPluginSettings ? "installed" : value;
   }
   if (returnPageId !== undefined) {
     const migrated = typeof returnPageId === "string" ? normalizeLegacyBookmarkPageId(returnPageId) : undefined;
@@ -228,6 +263,7 @@ export interface LaunchSkyShellOptions {
   preferences?: PreferencesStore;
   openTool?: (pluginId: string) => Promise<void>;
   closeTool?: (pluginId: string) => void | Promise<void>;
+  emitMainEvent?: (topic: string, payload: unknown) => void;
   autostart?: {
     get(): Promise<{ supported: boolean; enabled: boolean }>;
     set(enabled: boolean): Promise<{ supported: boolean; enabled: boolean }>;
@@ -866,17 +902,20 @@ export async function launchSkyShell(
         overlayViews?.sendToLayer("market-publish-drawer", topic, payload);
       }
     }
-    if (topic === "throne.community.revoked" && !standalone && !mainWindow.isDestroyed() && options.throne) {
-      const row = payload as { pluginId: string; reason: string };
+    if (topic === "throne.community.revoked" && ownerCallerId === undefined && !standalone && !mainWindow.isDestroyed() && options.throne) {
+      const row = payload as { pluginId?: unknown; reason?: unknown } | undefined;
+      const id = row?.pluginId;
+      if (!isValidPluginId(id) || !id.startsWith("community.")) return;
       const throne = options.throne;
       const zh = preferences.get().locale.startsWith("zh");
       void withNativeDialog(() => dialog.showMessageBox(mainWindow, {
         type: "warning", title: zh ? "社区插件已停用" : "Community plugin disabled",
-        message: row.pluginId, detail: row.reason,
+        message: id, detail: typeof row?.reason === "string" ? row.reason : undefined,
         buttons: zh ? ["关闭", "卸载插件", "撤销信任"] : ["Close", "Uninstall plugin", "Remove trust"], cancelId: 0, defaultId: 0,
-      })).then(({ response }) => response === 1 ? throne.uninstallCommunityPlugin?.(row.pluginId)
-        : response === 2 ? throne.untrustPublisher?.({ id: row.pluginId }) : undefined)
-        .catch(error => dialog.showErrorBox(zh ? "AI 市集" : "Market of AI", error instanceof Error ? error.message : String(error)));
+      })).then(async ({ response }) => {
+        if (response === 1) await uninstallAndForgetPlugin(id);
+        else if (response === 2) await throne.untrustPublisher?.({ id });
+      }).catch(error => dialog.showErrorBox(zh ? "AI 市集" : "Market of AI", error instanceof Error ? error.message : String(error)));
     }
   };
 
@@ -957,17 +996,24 @@ export async function launchSkyShell(
     throw forbidden("Unrecognized WebContents sender.");
   };
 
-  function marketPageForPlugin(ctx: SkyInvokeContext): MarketPage | undefined {
-    if (!standalone && !views.isVisibleWebContents(ctx.webContentsId)) return;
+  function canUseMarketPage(ctx: SkyInvokeContext, page: MarketPage): boolean {
+    if (standalone ? ctx.webContentsId !== mainWindow.webContents.id : !views.isVisibleWebContents(ctx.webContentsId)) return false;
     switch (ctx.pluginId) {
-      case "hikoo.hand-of-ai": return standalone || activeBookmark === "plugin-hikoo-hand-of-ai" ? "hand" : undefined;
-      case "hikoo.gate-of-ai": return standalone || activeBookmark === "plugin-hikoo-gate-of-ai" ? "gate" : undefined;
-      case "hikoo.path-of-ai": return standalone || activeBookmark === "plugin-hikoo-path-of-ai" ? "identity" : undefined;
-      case "hikoo.as-ai-has-written":
-        if (activeBookmark === "written-secretary") return "secretary";
-        if (activeBookmark === "written-templates") return "templates";
-        return;
+      case "hikoo.hand-of-ai":
+        return (page === "skill" || page === "mcp") && (standalone || activeBookmark === "plugin-hikoo-hand-of-ai");
+      case "hikoo.gate-of-ai": return page === "gate" && (standalone || activeBookmark === "plugin-hikoo-gate-of-ai");
+      case "hikoo.path-of-ai":
+        return (page === "identity" || page === "harness") && (standalone || activeBookmark === "plugin-hikoo-path-of-ai");
+      case GROUPS_PLUGIN_ID:
+        return (activeBookmark === "written-secretary" && (page === "secretary" || page === "channel")) ||
+          (activeBookmark === "written-templates" && page === "templates");
+      default: return false;
     }
+  }
+
+  function marketPageForPlugin(ctx: SkyInvokeContext, method: string, params: Record<string, unknown>): MarketPage | undefined {
+    const page = requestedMarketPage(method, params);
+    if (page && canUseMarketPage(ctx, page)) return page;
   }
 
   async function resolveMarketProviderId(): Promise<string | undefined> {
@@ -975,8 +1021,108 @@ export async function launchSkyShell(
     return capabilityPluginId(options.throne, MARKET_CAPABILITY, "market");
   }
 
+  async function openTool(params: Record<string, unknown>) {
+    if (typeof params.pluginId !== "string") throw invalidArgument("A plugin ID is required.");
+    if (!options.openTool) throw notSupported("Opening a standalone tool is unavailable.");
+    await options.openTool(params.pluginId);
+    return true;
+  }
+
+  async function managePlugin(method: string, params: Record<string, unknown>) {
+    const throne = options.throne;
+    const route = pluginManagementRoutes.get(method);
+    if (!throne || !route) throw notSupported(`Plugin management route "${method}" is unavailable.`);
+    const action = method.slice("throne.plugins.".length);
+    const changesPages = PLUGIN_CHANGE_ACTIONS.has(action);
+    const id = action === "install" ? (params.signature as { pluginId?: unknown } | undefined)?.pluginId : params.id;
+    if (changesPages) invalidatePluginPages(throne);
+    let response: unknown;
+    try {
+      const result = route(throne, params);
+      if (result === undefined) throw notSupported(`Plugin management route "${method}" is unavailable.`);
+      response = await result;
+      if (isValidPluginId(id) && (action === "uninstall" || (action === "setEnabled" && params.enabled === false))) {
+        try {
+          views.disposePlugin(id);
+          await options.closeTool?.(id);
+        } catch (error) {
+          logShell("warn", `Could not close the window for ${id}: ${String(error)}`);
+        }
+      }
+    } finally {
+      if (changesPages) invalidatePluginPages(throne);
+    }
+    if (changesPages) {
+      const emit = standalone ? options.emitMainEvent : sendMainEvent;
+      emit?.("shell.plugins.changed", { action, pluginId: id });
+    }
+    return response;
+  }
+
+  async function readMarketPluginInventory(type: MarketExecutableType, canUsePage: (page: MarketPage) => boolean) {
+    const page = type === "channel" ? "channel" : "harness";
+    if (!canUsePage(page)) throw forbidden("This document cannot access this type of plugin.");
+    const throne = options.throne;
+    if (!throne?.getPluginInventory) throw notSupported("Plugin inventory is unavailable.");
+    const { plugins } = await throne.getPluginInventory();
+    if (!canUsePage(page)) throw forbidden("This document can no longer access this type of plugin.");
+    return plugins;
+  }
+
+  async function listMarketPlugins({ expectedType }: Record<string, unknown>, canUsePage: (page: MarketPage) => boolean) {
+    if (expectedType !== "channel" && expectedType !== "harness_adapter") {
+      throw invalidArgument("Expected a channel or harness adapter type.");
+    }
+    const inventory = await readMarketPluginInventory(expectedType, canUsePage);
+    const plugins = inventory.filter(plugin => matchesMarketPluginType(plugin, expectedType)).map(({
+      id, name, description, kind, source, enabled, activeVersion, versions, signatureStatus, publisher, error, capabilities,
+    }) => ({
+      id, name, description, kind, source, enabled, activeVersion, signatureStatus, publisher, loadError: error, capabilities,
+      installedVersions: versions.map(({ version }) => ({ version })),
+    }));
+    return { plugins };
+  }
+
+  async function uninstallAndForgetPlugin(pluginId: string) {
+    await managePlugin("throne.plugins.uninstall", { id: pluginId });
+    try {
+      const market = await resolveMarketProviderId();
+      if (market) await options.throne?.call(market, "market.adopted.forgetPlugin", { pluginId }, { callerId: "host", callerKind: "host" });
+    } catch (error) {
+      logShell("warn", `Could not clear the market receipt for ${pluginId}: ${String(error)}`);
+    }
+  }
+
+  async function uninstallMarketPlugin(params: Record<string, unknown>, canUsePage: (page: MarketPage) => boolean) {
+    const { pluginId, expectedType } = params;
+    if (!isValidPluginId(pluginId) || (expectedType !== "channel" && expectedType !== "harness_adapter")) {
+      throw invalidArgument("Expected a plugin ID and a channel or harness adapter type.");
+    }
+    const inventory = await readMarketPluginInventory(expectedType, canUsePage);
+    const target = inventory.find(plugin => plugin.id === pluginId);
+    if (!target || target.source === "available") throw notFound("Plugin is not installed.");
+    if (!matchesMarketPluginType(target, expectedType)) throw forbidden("Plugin type does not match this market bookmark.");
+    await uninstallAndForgetPlugin(pluginId);
+    return { id: pluginId, removed: true, dataPreserved: true };
+  }
+
   async function delegate(id: string, method: string, params: Record<string, unknown>, context: SkyInvokeContext) {
     const result = await options.throne!.call(id, method, params, context);
+    if (id === "vortex.core" && method === "identities.remove" && typeof params.identity === "string" && params.identity) {
+      try {
+        const market = await resolveMarketProviderId();
+        if (market) {
+          await options.throne?.call(
+            market,
+            "market.adopted.forget",
+            { type: "identity_template", localId: params.identity },
+            { callerId: "host", callerKind: "host" },
+          );
+        }
+      } catch (error) {
+        logShell("warn", `Could not clear the market receipt for identity ${params.identity}: ${String(error)}`);
+      }
+    }
     if (id === "vortex.core" && (
       method === "terminal.list" && params.scope === "workbench" ||
       method === "sessions.openTui" && params.surface === "workbench" ||
@@ -1026,6 +1172,9 @@ export async function launchSkyShell(
     invokeContext: SkyInvokeContext,
   ): Promise<unknown> => {
     const isMainHost = invokeContext.callerKind === "host" && invokeContext.webContentsId === mainWindow.webContents.id;
+    const isHarnessHost = isMainHost && builtinHarness;
+    const marketPluginRoute = method === "market.plugin.inventory" ? listMarketPlugins
+      : method === "market.plugin.uninstall" ? uninstallMarketPlugin : undefined;
     const controller = overlayViews;
     const isQuickFeedbackOverlay = !standalone && controller?.isOverlayWebContents(invokeContext.webContentsId) === "quick-feedback";
     if (isQuickFeedbackOverlay) {
@@ -1237,12 +1386,15 @@ export async function launchSkyShell(
       const isEvaluationPlugin = Boolean(evaluationProviderId && invokeContext.pluginId === evaluationProviderId);
       const overlayLayer = overlayViews?.isOverlayWebContents(invokeContext.webContentsId);
       const isEvalOverlay = overlayLayer === "evaluation-drawer";
-      const isMarketPublishOverlay = overlayLayer === "market-publish-drawer";
+      const managementMethod = pluginManagementRoutes.has(method) || method === "shell.listTools" || method === "shell.openTool";
+      const canManageMarket = () => !standalone && invokeContext.windowKind === "embedded" && isMarketPlugin &&
+        invokeContext.pluginId === MARKET_PLUGIN_ID && !overlayLayer && views.isVisibleWebContents(invokeContext.webContentsId);
       const openHarness = method === "shell.openTool" &&
-        (isMarketPlugin || isEvaluationPlugin || isEvalOverlay || isMarketPublishOverlay || invokeContext.pluginId === "hikoo.path-of-ai") &&
+        (isEvaluationPlugin || isEvalOverlay || invokeContext.pluginId === "hikoo.path-of-ai") &&
         params.pluginId === "harness" && (standalone ? invokeContext.webContentsId === mainWindow.webContents.id
-          : (isEvalOverlay ? evaluationOpen : isMarketPublishOverlay ? marketPublishOpen : views.isVisibleWebContents(invokeContext.webContentsId)));
-      if (!navigate && !focus && !openHarness && (method.startsWith("throne.") || method.startsWith("shell.")))
+          : (isEvalOverlay ? evaluationOpen : views.isVisibleWebContents(invokeContext.webContentsId)));
+      if (!navigate && !focus && !openHarness && !(managementMethod && canManageMarket()) &&
+          (method.startsWith("throne.") || method.startsWith("shell.")))
         throw forbidden("Host routing requires a host window.");
       const expectedPage = pages.get(invokeContext.webContentsId);
       if (expectedPage && options.throne) {
@@ -1292,19 +1444,28 @@ export async function launchSkyShell(
         return true;
       }
       if (focus) return focusTerminal();
-      if (openHarness && options.openTool) {
-        await options.openTool("harness");
-        return true;
+      if (openHarness) return openTool(params);
+      if (managementMethod) {
+        if (!canManageMarket() || !options.throne) throw forbidden("Plugin management requires the visible Market center.");
+        if (method === "shell.listTools") return listPluginTools(options.throne);
+        if (method === "shell.openTool") return openTool(params);
+        return managePlugin(method, params);
+      }
+      if (marketPluginRoute) {
+        const revision = bookmarkRevision;
+        return marketPluginRoute(params, page => Boolean(expectedPage) && bookmarkRevision === revision &&
+          pages.get(invokeContext.webContentsId) === expectedPage && canUseMarketPage(invokeContext, page));
       }
       if (method === "market.community.trust") {
         const pin = communityPinSchema.parse(params), revision = bookmarkRevision;
+        const page = requestedMarketPage(method, pin);
         const visible = () => bookmarkRevision === revision && (isMarketPlugin
           ? standalone && invokeContext.webContentsId === mainWindow.webContents.id || views.isVisibleWebContents(invokeContext.webContentsId)
-          : pin.id.startsWith("channels/") && marketPageForPlugin(invokeContext) === "secretary");
+          : (page === "channel" || page === "harness") && canUseMarketPage(invokeContext, page));
         return reviewCommunityPublisher(pin, visible);
       }
-      if (isMarketBrowseMethod(method) && !isMarketPlugin) {
-        const market = marketPageForPlugin(invokeContext);
+      if (isMarketScopedMethod(method) && !isMarketPlugin) {
+        const market = marketPageForPlugin(invokeContext, method, params);
         if (!market || !expectedPage || !options.throne || !marketProviderId) throw forbidden("This document cannot invoke the market.");
         return options.throne.call(marketProviderId, method, params, {
           ...invokeContext, marketCaller: { page: market, document: expectedPage.documentId + ":" + bookmarkRevision },
@@ -1408,56 +1569,43 @@ export async function launchSkyShell(
       throw notFound(`Unknown macOS permissions method "${method}".`);
     }
     if (invokeContext.callerKind === "host" && options.throne) {
+      if (marketPluginRoute) {
+        const document = hostDocument;
+        return marketPluginRoute(params, page => page === "harness" && isHarnessHost && hostDocument === document && !mainWindow.isDestroyed());
+      }
       if (method === "market.community.trust") {
-        if (!isMainHost) throw forbidden("Community trust review requires the main host window.");
-        const pin = communityPinSchema.parse(params), revision = bookmarkRevision;
-        return reviewCommunityPublisher(pin, () => pin.id.startsWith("harness-adapters/") && bookmarkRevision === revision &&
-          (builtinHarness || !standalone && activeBookmark === "harness"));
+        if (!isHarnessHost) throw forbidden("Community trust review requires the Harness host window.");
+        const pin = communityPinSchema.parse(params);
+        return reviewCommunityPublisher(pin, () => pin.id.startsWith("harness-adapters/"));
       }
       if ((method === "throne.call" || method === "throne.callCapability") && String(params.method).startsWith("market.community.")) {
         throw forbidden("Private market staging is available only to the host service.");
       }
-      if ((method === "throne.callCapability" && params.capability === MARKET_CAPABILITY ||
-           method === "throne.call") && isMarketBrowseMethod(params.method)) {
+      const wrappedMarketBrowse = ((method === "throne.callCapability" && params.capability === MARKET_CAPABILITY) ||
+        method === "throne.call") && isMarketBrowseMethod(params.method);
+      if (isMarketBrowseMethod(method) || wrappedMarketBrowse) {
         const marketProviderId = await resolveMarketProviderId();
-        if (!isMainHost || !marketProviderId ||
-            (params.pluginId !== undefined && params.pluginId !== marketProviderId) ||
-            (!builtinHarness && (standalone || activeBookmark !== "harness"))) {
+        if (!marketProviderId || !isHarnessHost ||
+            (wrappedMarketBrowse && params.pluginId !== undefined && params.pluginId !== marketProviderId)) {
           throw forbidden("The host market requires the active Harness bookmark.");
         }
-        const payload = params.params && typeof params.params === "object" && !Array.isArray(params.params)
-          ? params.params as Record<string, unknown> : {};
-        return options.throne.call(marketProviderId, String(params.method), payload, {
+        const marketMethod = wrappedMarketBrowse ? String(params.method) : method;
+        const inner = params.params;
+        const payload = wrappedMarketBrowse ? (inner && typeof inner === "object" && !Array.isArray(inner) ? inner as Record<string, unknown> : {}) : params;
+        if (requestedMarketPage(marketMethod, payload) !== "harness") throw forbidden("The Harness bookmark only allows AI engine adapters.");
+        return options.throne.call(marketProviderId, marketMethod, payload, {
           ...invokeContext, marketCaller: { page: "harness", document: hostDocument + ":" + bookmarkRevision },
         });
       }
       const coreMethod = isCoreMethod(method) ? method : uiCoreMethod(method);
       if (coreMethod) return delegate("vortex.core", coreMethod, params, invokeContext);
       if (isMainHost && method === "shell.listTools") return listPluginTools(options.throne);
-      const route = pluginManagementRoutes.get(method);
-      if (route) {
+      if (pluginManagementRoutes.has(method)) {
         if (!isMainHost) throw forbidden("Plugin management requires the main host window.");
-        const throne = options.throne;
-        const changesPages = ["throne.plugins.install", "throne.plugins.installBundled", "throne.plugins.rollback", "throne.plugins.setEnabled", "throne.plugins.uninstall"].includes(method);
-        if (changesPages) invalidatePluginPages(throne);
-        try {
-          const result = route(throne, params);
-          if (result === undefined) throw notSupported(`Plugin management route "${method}" is unavailable.`);
-          const response = await result;
-          if (isValidPluginId(params.id) && (method === "throne.plugins.uninstall" ||
-              (method === "throne.plugins.setEnabled" && params.enabled === false))) {
-            views.disposePlugin(params.id);
-            await options.closeTool?.(params.id);
-          }
-          return response;
-        } finally { if (changesPages) invalidatePluginPages(throne); }
+        return managePlugin(method, params);
       }
     }
-    if (isMainHost && method === "shell.openTool" && options.openTool) {
-      if (typeof params.pluginId !== "string") throw invalidArgument("A plugin ID is required.");
-      await options.openTool(params.pluginId);
-      return true;
-    }
+    if (isMainHost && method === "shell.openTool") return openTool(params);
     if (options.invokeHandler) return options.invokeHandler(method, params, invokeContext);
     if (options.throne) {
       if (method === "throne.listPlugins") {

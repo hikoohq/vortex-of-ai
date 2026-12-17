@@ -10,6 +10,38 @@
   padding: 10px 0 6px;
 }
 .sp-market-market > .sp-instrument { flex: 1 1 auto; min-height: 0; min-width: 0; }
+.sp-market-market .sld-root--workbench .sld-actions,
+.sp-market-market .sld-root--workbench .sld-list-inner > [data-sld-actions] {
+  flex-wrap: wrap;
+  padding-block: 6px;
+}
+@container sld-list (max-width: 620px) {
+  .sp-market-market .sld-root--workbench[data-sld-mode][data-sld-narrow] .sld-list-inner {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .sp-market-market .sld-root--workbench[data-sld-mode][data-sld-narrow] .sld-list-inner > .sld-heading {
+    grid-column: 1 / -1;
+    grid-row: 1;
+    min-height: 36px;
+    padding-right: 10px;
+    border-bottom: 0;
+  }
+  .sp-market-market .sld-root--workbench[data-sld-mode][data-sld-narrow] .sld-list-inner > .sld-actions,
+  .sp-market-market .sld-root--workbench[data-sld-mode][data-sld-narrow] .sld-list-inner > [data-sld-actions] {
+    grid-column: 1 / -1;
+    grid-row: 2;
+    flex-wrap: wrap;
+    justify-content: flex-start;
+    width: 100%;
+    min-height: 0;
+    padding: 0 10px 8px var(--sp-pane-padding, 14px);
+    border-bottom: 1px solid var(--sp-line);
+  }
+  .sp-market-market .sld-root--workbench[data-sld-mode][data-sld-narrow] .sld-search {
+    grid-column: 1 / -1;
+    max-width: none;
+  }
+}
 .sp-market-type-bar {
   display: flex;
   flex-wrap: wrap;
@@ -141,6 +173,16 @@
   font-size: var(--sp-text-data);
 }
 .market-inspector h2 { margin: 0 0 6px; font: 600 1.25rem var(--sp-font-display, var(--sp-font-body)); }
+.market-inspector-head-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px 10px;
+  margin-bottom: 6px;
+}
+.market-inspector-head-row > h2 { margin: 0; }
+.sld-root[data-sld-narrow="false"][data-sld-mode="split"] .market-inspector-back { display: none; }
 .market-inspector h3 { margin: 0 0 6px; font-size: 1rem; }
 .market-inspector-title-row {
   display: flex;
@@ -170,6 +212,15 @@
   background: var(--sp-paper-raised);
 }
 .market-installed-box > h3 { margin: 0 0 8px; font-size: 0.9rem; }
+.market-installed-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px 10px;
+  margin-bottom: 8px;
+}
+.market-installed-head > h3 { margin: 0; font-size: 0.9rem; }
 .market-installed-list { list-style: none; margin: 0; padding: 0; display: grid; gap: 8px; }
 .market-installed-row {
   display: flex;
@@ -180,7 +231,7 @@
 }
 .market-installed-meta { display: inline-flex; align-items: center; gap: 6px; min-width: 0; }
 .market-installed-meta small { color: var(--sp-ink-3); font-size: var(--sp-text-data-tiny); }
-.market-installed-actions { display: inline-flex; align-items: center; gap: 6px; flex-shrink: 0; }
+.market-installed-actions { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 6px; max-width: 100%; min-width: 0; }
 .market-uninstall-confirm {
   flex: 1 0 100%;
   display: flex;
@@ -1035,5 +1086,95 @@
   }
   .sp-market-market .paper-card-status {
     max-width: 100%;
+  }
+}
+
+/* TODO #G: Secretary SOUL.md persona & guidelines summary (catalog card + install preview) */
+.market-card-soul {
+  display: grid;
+  gap: 4px;
+  margin-top: 6px;
+  padding: 7px 9px;
+  border-radius: var(--sp-radius-s, 4px);
+  border: 1px solid color-mix(in srgb, var(--sp-gold-line, var(--sp-line)) 65%, transparent);
+  background: color-mix(in srgb, var(--sp-paper-sunken, var(--sp-paper)) 72%, transparent);
+  min-width: 0;
+}
+.market-card-soul-title {
+  color: var(--sp-ink);
+  font-size: var(--sp-text-data-tiny);
+  font-weight: 600;
+  line-height: 1.35;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.market-card-soul-persona {
+  margin: 0;
+  color: var(--sp-ink-2);
+  font-size: var(--sp-text-data-tiny);
+  line-height: 1.45;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+}
+.market-card-soul-tags {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  min-width: 0;
+}
+.market-card-soul-tag {
+  max-width: 100%;
+  padding: 1px 6px;
+  border-radius: var(--sp-radius-s, 4px);
+  border: 1px solid var(--sp-line);
+  background: var(--sp-paper-raised);
+  color: var(--sp-ink-2);
+  font-size: var(--sp-text-data-tiny);
+  line-height: 1.35;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.market-soul-overview {
+  display: grid;
+  gap: 6px;
+  padding: 10px 12px;
+  border: 1px solid color-mix(in srgb, var(--sp-gold-line, var(--sp-line-strong)) 70%, var(--sp-line));
+  border-radius: var(--sp-radius-s, 4px);
+  background: var(--sp-paper);
+  min-width: 0;
+}
+.market-soul-title {
+  color: var(--sp-ink);
+  font-size: var(--sp-text-data);
+  font-weight: 600;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+.market-soul-persona {
+  margin: 0;
+  color: var(--sp-ink-2);
+  font-size: var(--sp-text-data-small);
+  line-height: 1.55;
+  overflow-wrap: anywhere;
+}
+.market-soul-guidelines {
+  margin: 2px 0 0;
+  padding-inline-start: 1.15rem;
+  display: grid;
+  gap: 4px;
+  color: var(--sp-ink-2);
+  font-size: var(--sp-text-data-small);
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+@media (max-width: 480px) {
+  .market-installed-head {
+    flex-direction: column;
+    align-items: flex-start;
   }
 }

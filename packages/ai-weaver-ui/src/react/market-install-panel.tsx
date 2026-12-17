@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { hasIdentityNamePlaceholder, resolveIdentityNameTemplate } from "@hikoo-core/ai-law-contracts";
+import { hasIdentityNamePlaceholder, resolveIdentityNameTemplate, summarizeSecretarySoul } from "@hikoo-core/ai-law-contracts";
 import {
   AvatarBadge,
   AvatarValuePreview,
@@ -406,6 +406,7 @@ function TemplateBlueprintOverview({ preview, en }: { preview: MarketPreview; en
     const isDynamicName = hasIdentityNamePlaceholder(sec.name);
     const displayName = sec.resolvedName?.trim() || sec.name?.trim();
     const showInstalledName = Boolean(displayName && (isDynamicName || displayName !== target.name));
+    const soulSummary = summarizeSecretarySoul(sec.soul, sec.memory);
     return (
       <section className="market-blueprint" aria-label={en ? "Secretary template contents" : "秘书模板内容预览"}>
         <h3>{en ? "Secretary template contents" : "秘书模板内容"}</h3>
@@ -417,8 +418,20 @@ function TemplateBlueprintOverview({ preview, en }: { preview: MarketPreview; en
           </p>
         )}
         {sec.description && <p className="market-blueprint-text">{sec.description}</p>}
-        {sec.soul && <details className="market-meta-disclosure"><summary>{en ? "Style & boundaries" : "风格与边界"}</summary><pre className="market-blueprint-pre">{sec.soul}</pre></details>}
-        {sec.memory && <details className="market-meta-disclosure"><summary>{en ? "Initial memory" : "初始记忆"}</summary><pre className="market-blueprint-pre">{sec.memory}</pre></details>}
+        {soulSummary && (
+          <div className="market-soul-overview" data-soul-overview="">
+            <span className="market-blueprint-label">{en ? "Secretary persona & guidelines (SOUL.md)" : "秘书人格与工作准则（SOUL.md）"}</span>
+            {soulSummary.title && <strong className="market-soul-title">{soulSummary.title}</strong>}
+            {soulSummary.persona && <p className="market-soul-persona">{soulSummary.persona}</p>}
+            {soulSummary.guidelines.length > 0 && (
+              <ul className="market-soul-guidelines">
+                {soulSummary.guidelines.map((line, idx) => <li key={idx}>{line}</li>)}
+              </ul>
+            )}
+          </div>
+        )}
+        {sec.soul && <details className="market-meta-disclosure"><summary>{en ? "Full SOUL.md (style & boundaries)" : "展开完整 SOUL.md（风格与边界）"}</summary><pre className="market-blueprint-pre">{sec.soul}</pre></details>}
+        {sec.memory && <details className="market-meta-disclosure"><summary>{en ? "Full MEMORY.md (initial memory)" : "展开完整 MEMORY.md（初始记忆）"}</summary><pre className="market-blueprint-pre">{sec.memory}</pre></details>}
         <p className="market-field-note">{en ? "New secretaries start disabled; bind or configure the identity afterward in Secretary before enabling." : "新建秘书初始停用，下载落盘后可在「秘书」页完成身份绑定与配置后再启用。"}</p>
       </section>
     );
@@ -531,6 +544,7 @@ const templateTargetKind: Record<string, string> = { group_template: "group-temp
 function collectInstalledCopies(
   pkg?: MarketPackage,
   changes?: readonly MarketChange[],
+  keptIds?: readonly string[],
 ): Array<{ target: MarketTarget; version: string; uninstallable: boolean }> {
   if (!pkg) return [];
   const out: Array<{ target: MarketTarget; version: string; uninstallable: boolean }> = [];
@@ -548,15 +562,11 @@ function collectInstalledCopies(
     const kind = templateTargetKind[row.resourceType];
     if (kind) push(kind, row.localId, row.base.version, true);
   }
-  if (pkg.type === "provider_preset" && changes?.length) {
-    for (const change of changes) {
-      if (change.packageId === pkg.id && change.target.kind === "gateway" && change.action === "reuse") {
-        push("gateway", change.target.id, pkg.version, true);
-      }
-    }
+  if (pkg.type === "provider_preset" && changes?.length && !keptIds?.includes(pkg.id)) {
+    for (const c of changes) if (c.packageId === pkg.id && c.target.kind === "gateway" && c.action === "reuse") push("gateway", c.target.id, pkg.version, false);
   }
   if (pkg.pluginRelease?.activeVersion && pkg.pluginRelease.pluginId) {
-    push("plugin", pkg.pluginRelease.pluginId, pkg.pluginRelease.activeVersion, false);
+    push("plugin", pkg.pluginRelease.pluginId, pkg.pluginRelease.activeVersion, pkg.pluginRelease.pluginId !== "hikoo.market");
   }
   return out;
 }
@@ -596,6 +606,10 @@ function formatMarketIssueMessage(issue: { code: string; message: string }, en: 
       return en
         ? "That local ID already has an isolated browser profile from another identity. Choose a new local ID."
         : "该本机 ID 已有其他身份遗留的独立浏览器资料，请改用新的本机 ID。";
+    case "BUNDLED_AVAILABLE":
+      return en
+        ? "This bundled plugin is not installed yet. Open Plugins & Market → Discover to install it."
+        : "该随壳内置插件尚未安装，请前往「插件与市场 → 发现」一键安装。";
     default:
       return issue.message;
   }
@@ -631,17 +645,14 @@ interface Props<P extends MarketPackage> {
   renderResultActions?: (pkg: P) => ReactNode;
   onViewLocal?: (target: MarketTarget, pkg?: P) => void;
   onUninstallLocal?: (target: MarketTarget, options?: { removeBrowsers?: boolean }) => Promise<void>;
-  /** @deprecated No longer used in download-first architecture; preserved for host compatibility. */
-  allowHarnessRegistration?: boolean;
-  /** @deprecated No longer used in download-first architecture; preserved for host compatibility. */
-  openHarnessRegistration?: () => Promise<unknown>;
+  onManageInstalled?: (itemId?: string) => void;
   formatError?: (error: unknown) => string; refreshKey?: number;
 }
 
 export function MarketInstallPanel<P extends MarketPackage>({
   pin, versions, expectedDigest, installer, onSelect, active, onCancel, onInstalled, onBusy, onDirtyChange,
   renderTargetOverview, renderInstalledActions, renderInstalledFooter, renderPackageControls, renderResultActions,
-  onViewLocal, onUninstallLocal, formatError = formatVortexError, refreshKey = 0,
+  onViewLocal, onUninstallLocal, onManageInstalled, formatError = formatVortexError, refreshKey = 0,
 }: Props<P>) {
   const en = useUiLocale().startsWith("en");
   const bridge = useUiBridge();
@@ -808,7 +819,7 @@ export function MarketInstallPanel<P extends MarketPackage>({
     return undefined;
   }, [preview]);
 
-  const installedCopies = useMemo(() => collectInstalledCopies(preview?.target, preview?.changes), [preview?.target, preview?.changes]);
+  const installedCopies = useMemo(() => collectInstalledCopies(preview?.target, preview?.changes, options.keepExisting), [preview?.target, preview?.changes, options.keepExisting]);
   const conflictEntries = useMemo(() => (preview?.upgrades ?? [])
     .map((item) => ({ item, conflicts: item.fields.filter((f) => f.kind === "conflict") }))
     .filter((entry) => entry.conflicts.length > 0), [preview?.upgrades]);
@@ -850,11 +861,17 @@ export function MarketInstallPanel<P extends MarketPackage>({
   async function runUninstall(target: MarketTarget) {
     if (!onUninstallLocal || savingRef.current) return;
     const key = `${target.kind}:${target.id}`;
+    const removedBrowser = target.kind === "identity" && removeBrowsers;
     savingRef.current = true; setUninstallingKey(key); setActionFailed(false); onBusy(true);
     try {
       await onUninstallLocal(target, target.kind === "identity" ? { removeBrowsers } : undefined);
       setConfirmUninstall(null); setRemoveBrowsers(false); setReinstallExpanded(false);
-      toast.push({ id: "market-uninstall-ok", tone: "ok", text: en ? `Uninstalled “${target.id}”.` : `已卸载「${target.id}」。` });
+      const text = target.kind === "plugin"
+        ? (en ? `Uninstalled “${target.id}”. User data and settings in ~/.hikoo were preserved.` : `已卸载「${target.id}」，你在 ~/.hikoo 中的用户数据与配置已保留。`)
+        : removedBrowser
+          ? (en ? `Uninstalled “${target.id}” and deleted its isolated browser profile. Other user data in ~/.hikoo was preserved.` : `已卸载「${target.id}」并删除其独立浏览器资料，~/.hikoo 中其余用户数据已保留。`)
+          : (en ? `Uninstalled “${target.id}” and its own configuration. Other user data in ~/.hikoo was preserved.` : `已卸载「${target.id}」及其专属配置，~/.hikoo 中其余用户数据与本地文件已保留。`);
+      toast.push({ id: "market-uninstall-ok", tone: "ok", text });
       setOptions({}); setAttempt((value) => value + 1);
     } catch (failure) { pushActionError(formatError(failure)); }
     finally { savingRef.current = false; setUninstallingKey(null); onBusy(false); }
@@ -948,7 +965,15 @@ export function MarketInstallPanel<P extends MarketPackage>({
             <Button size="small" onClick={() => void readBack(installed)}>{en ? "Retry readback" : "重试读回"}</Button>
           </div>
         )}
-        <div className="market-actions"><Button disabled={saving} onClick={onCancel}>{en ? "Back to market" : "返回市场"}</Button></div>
+        <div className="market-actions">
+          {onManageInstalled && (
+            <Button size="small" variant="quiet" data-action="market-goto-installed" disabled={saving}
+              onClick={() => onManageInstalled(installed.target.targets[0]?.id ?? installed.target.pluginRelease?.pluginId)}>
+              {en ? "Plugins & Market → Installed ↗" : "前往插件与市场 → 已安装"}
+            </Button>
+          )}
+          <Button disabled={saving} onClick={onCancel}>{en ? "Back to market" : "返回市场"}</Button>
+        </div>
       </section>
     );
   }
@@ -964,10 +989,16 @@ export function MarketInstallPanel<P extends MarketPackage>({
         ? (en ? "Apply changes" : "应用配置并安装")
         : (en ? "Download & install" : "下载并安装");
 
+  const isLocalPlugin = pin.commit === "local";
   return (
     <section className="market-inspector" aria-label={alreadyInstalledUpToDate ? (en ? "Installed resource details" : "已安装资源详情") : (en ? "Resource preview" : "资源详情预览")}>
       <header>
-        <h2>{alreadyInstalledUpToDate ? (en ? "Installed" : "已安装") : (en ? "Resource details" : "资源详情")}</h2>
+        <div className="market-inspector-head-row">
+          <h2>{alreadyInstalledUpToDate ? (en ? "Installed" : "已安装") : (en ? "Resource details" : "资源详情")}</h2>
+          <Button size="small" variant="quiet" className="market-inspector-back" data-action="market-detail-back" disabled={saving} onClick={onCancel}>
+            {en ? "← Back to list" : "← 返回列表"}
+          </Button>
+        </div>
         {targetAvatar ? (
           <div className="market-inspector-title-row">
             <AvatarBadge src={targetAvatar} name={preview?.target.name || pin.id} size="xl" label={preview?.target.name || pin.id} />
@@ -982,6 +1013,7 @@ export function MarketInstallPanel<P extends MarketPackage>({
             <p className="market-pin">v{pin.version}{alreadyInstalledUpToDate ? (en ? " · Up to date on this machine" : " · 本机已是当前版本") : ""}</p>
           </>
         )}
+        {isLocalPlugin && preview?.target.publishedPurpose && <p className="market-field-note">{preview.target.publishedPurpose}</p>}
         <details className="market-meta-disclosure">
           <summary>{en ? "Version & verification details" : "版本与校验详情"}</summary>
           <p className="market-pin">ID <code>{pin.id}</code><br />Commit <code>{pin.commit}</code>{preview ? <><br />{en ? "Catalog revision " : "目录修订 "}{preview.catalog_revision}</> : null}</p>
@@ -1014,7 +1046,15 @@ export function MarketInstallPanel<P extends MarketPackage>({
 
       {preview && installedCopies.length > 0 && (
         <section className="market-installed-box" aria-label={en ? "Installed on this machine" : "已安装在本机"}>
-          <h3>{en ? "Installed locally" : "已安装在本机"}</h3>
+          <div className="market-installed-head">
+            <h3>{en ? "Installed locally" : "已安装在本机"}</h3>
+            {onManageInstalled && (
+              <Button size="small" variant="quiet" data-action="market-goto-installed" disabled={saving}
+                onClick={() => onManageInstalled(installedCopies[0]?.target.id)}>
+                {en ? "Plugins & Market → Installed ↗" : "前往插件与市场 → 已安装"}
+              </Button>
+            )}
+          </div>
           <ul className="market-installed-list">
             {installedCopies.map((copy) => {
               const { target, version } = copy;
@@ -1036,7 +1076,9 @@ export function MarketInstallPanel<P extends MarketPackage>({
                   </span>
                   {confirming && (
                     <div className="market-uninstall-confirm" role="alert">
-                      <span>{en ? `Remove local copy “${target.id}”? Existing project groups will not be affected.` : `确定卸载本机副本「${target.id}」？会删除本机对应配置，不影响已创建的项目组。`}</span>
+                      <span>{target.kind === "plugin"
+                        ? (en ? `Uninstall “${target.id}”? This removes the plugin while keeping your user data and settings in ~/.hikoo.` : `确定卸载「${target.id}」？将移除该插件，你在 ~/.hikoo 中的用户数据与配置会完整保留。`)
+                        : (en ? `Uninstall “${target.id}”? This removes the local item definition and its own configuration; other user data and files in ~/.hikoo remain intact.` : `确定卸载「${target.id}」？将移除该本机条目定义及其专属配置，~/.hikoo 中其余用户数据与本地文件保留。`)}</span>
                       {target.kind === "identity" && (
                         <label className="market-check">
                           <input type="checkbox" checked={removeBrowsers} disabled={busyHere || saving} onChange={(e) => setRemoveBrowsers(e.target.checked)} />
@@ -1206,7 +1248,7 @@ export function MarketInstallPanel<P extends MarketPackage>({
       )}
 
       <div className="market-actions">
-        {showSetupForm ? (
+        {!isLocalPlugin && (showSetupForm ? (
           <>
             <Button variant="primary" data-action="market-install-primary" disabled={!canSubmit || (alreadyInstalledUpToDate && !hasWriteChanges)} busy={saving} onClick={handlePrimaryInstallClick}>
               {primaryButtonLabel}
@@ -1217,8 +1259,13 @@ export function MarketInstallPanel<P extends MarketPackage>({
           </>
         ) : (
           <Button size="small" variant="quiet" disabled={saving} onClick={() => setReinstallExpanded(true)}>{en ? "Install another copy or adjust local ID" : "另装新副本或调整本机 ID"}</Button>
+        ))}
+        {isLocalPlugin && installedCopies.length === 0 && onManageInstalled && (
+          <Button size="small" variant="primary" data-action="market-goto-installed" disabled={saving} onClick={() => onManageInstalled(preview?.target.pluginRelease?.pluginId)}>
+            {en ? "Plugins & Market → Installed ↗" : "前往插件与市场 → 已安装"}
+          </Button>
         )}
-        {(error || actionFailed || blockingIssues.length > 0 || invalidRelease) ? <Button disabled={saving} onClick={retry}>{en ? "Refresh preview" : "重新预览"}</Button> : null}
+        {!isLocalPlugin && (error || actionFailed || blockingIssues.length > 0 || invalidRelease) ? <Button disabled={saving} onClick={retry}>{en ? "Refresh preview" : "重新预览"}</Button> : null}
         <Button variant="quiet" disabled={saving} onClick={onCancel}>{alreadyInstalledUpToDate ? (en ? "Back to market" : "返回市场") : (en ? "Cancel" : "取消")}</Button>
       </div>
 

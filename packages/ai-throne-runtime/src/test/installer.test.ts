@@ -9,7 +9,7 @@ import { test, type TestContext } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { gzipSync } from "node:zlib";
 import { Header } from "tar";
-import { releaseStatement } from "@hikoo-core/ai-law-contracts";
+import { MARKET_PLUGIN_ID, releaseStatement } from "@hikoo-core/ai-law-contracts";
 import { writeResource } from "@hikoo-core/ai-scroll-spec";
 import { ThroneClient, type ClientRole } from "../client.js";
 import { PluginInstaller, type InstalledRelease, type ReleaseSignature } from "../installer.js";
@@ -458,6 +458,49 @@ async function setupRekey(t: TestContext, id = "hikoo.test-rekey") {
     },
   };
 }
+
+test("the Market center stays enabled and can recover from its signed bundle", async t => {
+  const f = await setupRekey(t, MARKET_PLUGIN_ID);
+  const bundled = await packRelease(f.bundle, f.id, "1.0.0", f.oldKey.privateKey);
+  await f.installer.preinstall(f.bundle);
+  await assert.rejects(f.installer.setEnabled(f.id, false), { code: "FORBIDDEN", message: /核心组件/ });
+  await assert.rejects(f.installer.uninstall(f.id), { code: "FORBIDDEN", message: /核心组件/ });
+  assert.equal(await f.runtime.call(f.id, "probe"), "1.0.0");
+
+  await f.runtime.unregister(f.id);
+  await rm(join(f.directory(bundled.signature), "plugin.json"));
+  await f.installer.installBundled(f.id);
+  assert.equal(await f.runtime.call(f.id, "probe"), "1.0.0");
+  const update = await f.packOld("1.1.0");
+  await f.installer.install(update.source, update.signature);
+  assert.equal(await f.runtime.call(f.id, "probe"), "old");
+  await f.installer.rollback(f.id, "1.0.0", "any");
+  assert.equal(await f.runtime.call(f.id, "probe"), "1.0.0");
+});
+
+test("a generic community uninstall stops detached release sessions and preserves channel data", async t => {
+  const f = await setupRekey(t, "community.fixture.channel");
+  const release = (await f.packOld()).signature;
+  const directory = f.directory(release);
+  await mkdir(directory, { recursive: true });
+  const data = join(f.home, "channel-fixture.json");
+  await writeFile(data, "preserved");
+  await writeFile(join(f.home, "registry.json"), JSON.stringify({ [f.id]: {
+    enabled: false, activeVersion: release.version, activeTarget: release.target, versions: [release],
+  } }));
+  await f.installer.load();
+  const session = new AbortController();
+  t.mock.method(f.runtime, "disableCommunityReleases", async (id: string, paths: Set<string>) => {
+    if (id === f.id && paths.has(directory)) session.abort();
+  });
+
+  assert.deepEqual(await f.installer.uninstall(f.id), { id: f.id, removed: true });
+  assert.ok(session.signal.aborted);
+  await assert.rejects(lstat(directory), { code: "ENOENT" });
+  assert.equal(await readFile(data, "utf8"), "preserved");
+  assert.ok(!(await f.installer.inventory()).plugins.some(plugin => plugin.id === f.id));
+  await assert.rejects(f.installer.uninstall(f.id), { code: "NOT_FOUND" });
+});
 
 test("bundled rekey refreshes only metadata for an unchanged archive", async t => {
   for (const enabled of [true, false]) await t.test(enabled ? "running" : "disabled", async t => {

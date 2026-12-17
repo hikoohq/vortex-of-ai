@@ -230,6 +230,8 @@ export function EmbeddedPlaceholder({
   loadError,
   onOpenTool,
   onOpenPlugins,
+  onRecoverMarket,
+  recoveringMarket = false,
   onRetry,
 }: {
   slot: ShellBookmarkSlot;
@@ -238,26 +240,57 @@ export function EmbeddedPlaceholder({
   loadError?: string;
   onOpenTool: (targetId: string) => void;
   onOpenPlugins: () => void;
+  onRecoverMarket?: () => void;
+  recoveringMarket?: boolean;
   onRetry?: () => void;
 }) {
   useUiLocale();
   const title = slotTitle(slot);
   const desc = slotDescription(slot);
+  const isMarketSlot = slot.pageId === "market";
 
   return (
     <div className="hikoo-embed-placeholder">
       <div className="hikoo-embed-placeholder-inner">
         {!installed ? (
-          <EmptyState
-            center
-            title={tr("sky.chrome.notInstalledTitle", "尚未安装「{title}」", { title })}
-            text={desc}
-            actions={
-              <Button size="small" variant="primary" onClick={onOpenPlugins}>
-                {tr("sky.chrome.installInPlugins", "前往插件管理安装")}
-              </Button>
-            }
-          />
+          isMarketSlot ? (
+            <EmptyState
+              center
+              title={tr("sky.chrome.marketUnavailableTitle", "「插件与市场」中心暂不可用")}
+              text={tr("sky.chrome.marketRecoverDesc", "核心市场插件未加载或安装异常，可直接恢复随壳内置版本后重试。")}
+              actions={
+                <>
+                  {onRecoverMarket && (
+                    <Button
+                      size="small"
+                      variant="primary"
+                      data-action="recover-bundled-market"
+                      busy={recoveringMarket}
+                      onClick={onRecoverMarket}
+                    >
+                      {tr("sky.chrome.restoreBundledMarket", "恢复随壳内置市场")}
+                    </Button>
+                  )}
+                  {onRetry && (
+                    <Button size="small" disabled={recoveringMarket} onClick={onRetry}>
+                      {tr("sky.chrome.reload", "重新载入")}
+                    </Button>
+                  )}
+                </>
+              }
+            />
+          ) : (
+            <EmptyState
+              center
+              title={tr("sky.chrome.notInstalledTitle", "尚未安装「{title}」", { title })}
+              text={desc}
+              actions={
+                <Button size="small" variant="primary" onClick={onOpenPlugins}>
+                  {tr("sky.chrome.installInPlugins", "前往插件与市场安装")}
+                </Button>
+              }
+            />
+          )
         ) : !hasViews ? (
           <EmptyState
             center
@@ -272,8 +305,18 @@ export function EmbeddedPlaceholder({
             actions={
               <>
                 {onRetry && (
-                  <Button size="small" variant="primary" onClick={onRetry}>
+                  <Button size="small" variant="primary" disabled={recoveringMarket} onClick={onRetry}>
                     {tr("sky.chrome.reload", "重新载入")}
+                  </Button>
+                )}
+                {isMarketSlot && onRecoverMarket && (
+                  <Button
+                    size="small"
+                    data-action="recover-bundled-market"
+                    busy={recoveringMarket}
+                    onClick={onRecoverMarket}
+                  >
+                    {tr("sky.chrome.restoreBundledMarket", "恢复随壳内置市场")}
                   </Button>
                 )}
                 {slot.canStandalone && slot.standaloneTarget && (

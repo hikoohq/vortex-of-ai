@@ -34,7 +34,7 @@ async function application(app) {
     const desktop = join(packages, "ai-sky-shell/desktop");
     const product = await readJson(join(desktop, "package.json"));
     return { executable: shellRequire("electron"), args: [desktop],
-      daemon: join(packages, "ai-throne-runtime/dist/daemon-entry.mjs"), appTitle: titleOf(product) };
+      daemon: join(packages, "ai-throne-runtime/dist/daemon-entry.mjs"), appTitle: titleOf(product), appVersion: product.version };
   }
   if (liveApp(resolve(app))) throw Error("Use a staging copy of the application.");
   const bundle = await realpath(app);
@@ -165,7 +165,11 @@ async function supervise(root, marker) {
     HIKOO_NO_LAUNCH_AGENT: "1", HIKOO_DISABLE_AUTOSTART: "1", HIKOO_SMOKE_READY_FILE: readyFile(root), ELECTRON_ENABLE_LOGGING: "1" };
   env.TMP = env.TEMP = env.MAC_CHROMIUM_TMPDIR = env.TMPDIR;
   if (run.bundled) env.HIKOO_BUNDLED_PLUGINS_DIR = run.bundled;
-  if (run.args.length && process.env.HIKOO_ADAPTER_PACKAGES) env.HIKOO_ADAPTER_PACKAGES = process.env.HIKOO_ADAPTER_PACKAGES;
+  if (run.args.length) {
+    for (const key of ["HIKOO_ADAPTER_PACKAGES", "HIKOO_MARKET_REPO"]) {
+      if (process.env[key]) env[key] = process.env[key];
+    }
+  }
   const lifetime = new AbortController();
   const halt = () => lifetime.abort();
   const deadline = AbortSignal.any([lifetime.signal, AbortSignal.timeout(run.timeout)]);
@@ -188,9 +192,11 @@ async function supervise(root, marker) {
     await save();
     await mkdir(join(env.HIKOO_HOME, "runtime"), { mode: 0o700 });
     lifetime.signal.throwIfAborted();
-    run.daemonPid = (await launch([run.daemon], { ...env, ELECTRON_RUN_AS_NODE: "1" })).pid;
+    run.daemonPid = (await launch([run.daemon], { ...env, ...(run.appVersion && { HIKOO_APP_VERSION: run.appVersion }), ELECTRON_RUN_AS_NODE: "1" })).pid;
     await waitForJson(join(env.HIKOO_HOME, "runtime/daemon.json"), row => row.pid === run.daemonPid, deadline);
-    electron = await launch([...run.args, "--enable-logging=stderr", "--disable-breakpad", `--user-data-dir=${join(root, "u")}`], env);
+    const desktopArgs = [...run.args, "--enable-logging=stderr", "--disable-breakpad", "--use-mock-keychain", `--user-data-dir=${join(root, "u")}`];
+    if (run.remoteDebuggingPort !== undefined) desktopArgs.push("--remote-debugging-address=127.0.0.1", `--remote-debugging-port=${run.remoteDebuggingPort}`);
+    electron = await launch(desktopArgs, env);
     run.electronPid = electron.pid;
     await waitForJson(readyFile(root), row => row.pid === run.electronPid, deadline);
     lifetime.signal.throwIfAborted();
@@ -235,16 +241,18 @@ async function stop(root, pendingOwnerPid) {
   return snapshot(root, "stop");
 }
 
-export async function startIsolated(app, { dir, bundled, timeout = 20_000 } = {}) {
+export async function startIsolated(app, { dir, bundled, remoteDebuggingPort, timeout = 20_000 } = {}) {
   if (process.platform === "win32") throw Error("Isolated launch requires Unix process groups.");
   if (!Number.isSafeInteger(timeout) || timeout <= 0) throw Error("--timeout-ms must be a positive integer.");
+  if (remoteDebuggingPort !== undefined && (!Number.isInteger(remoteDebuggingPort) || remoteDebuggingPort < 1 || remoteDebuggingPort > 65_535))
+    throw Error("--remote-debugging-port must be between 1 and 65535.");
   if (bundled) bundled = await realpath(bundled);
   if (bundled && !(await stat(bundled)).isDirectory()) throw Error("--bundled-plugins must be a directory.");
   await stat(app.daemon);
   const { root, createdRoot } = await rootDirectory(dir, true);
   if ((await readdir(root)).length) throw Error("Use an empty isolation directory.");
   const marker = "smoke-" + randomBytes(12).toString("hex");
-  const run = { ...app, kind: "hikoo.ui-smoke", root, createdRoot, marker, bundled, timeout };
+  const run = { ...app, kind: "hikoo.ui-smoke", root, createdRoot, marker, bundled, remoteDebuggingPort, timeout };
   try {
     await writeFile(stateFile(root), JSON.stringify(run), { flag: "wx", mode: 0o600 });
     for (const subdir of directories) await mkdir(join(root, subdir), { mode: 0o700 });
@@ -277,10 +285,12 @@ export async function startIsolated(app, { dir, bundled, timeout = 20_000 } = {}
 async function main(action, args) {
   if (action === "_serve") return supervise(...args);
   const options = { dir: { type: "string" }, ...(action === "start" && { app: { type: "string" },
-    "bundled-plugins": { type: "string" }, "timeout-ms": { type: "string" } }), ...(action === "stop" && { cleanup: { type: "boolean" } }) };
+    "bundled-plugins": { type: "string" }, "remote-debugging-port": { type: "string" }, "timeout-ms": { type: "string" } }),
+    ...(action === "stop" && { cleanup: { type: "boolean" } }) };
   const { values } = parseArgs({ args, options });
   if (action === "start") return startIsolated(await application(values.app),
-    { dir: values.dir, bundled: values["bundled-plugins"], timeout: Number(values["timeout-ms"] ?? 20_000) });
+    { dir: values.dir, bundled: values["bundled-plugins"], timeout: Number(values["timeout-ms"] ?? 20_000),
+      remoteDebuggingPort: values["remote-debugging-port"] === undefined ? undefined : Number(values["remote-debugging-port"]) });
   if (!values.dir || (action !== "status" && action !== "stop")) throw Error("Use start, status --dir, or stop --dir [--cleanup].");
   const { root } = await rootDirectory(values.dir, false);
   const run = await ownedRun(root);

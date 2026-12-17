@@ -73,6 +73,7 @@ export interface IdentityTreeSidebarProps {
   onScanHarness: () => void;
   onRegisterHarness: () => void;
   onOpenMatrix?: () => void;
+  onOpenMarket?: () => void;
   onRefresh: () => void;
   onRefreshAllQuotas?: () => void | Promise<unknown>;
   onQuickLaunch: (request: IdentityLaunchRequest) => void;
@@ -123,6 +124,7 @@ export const IdentityTreeSidebar = memo(function IdentityTreeSidebar({
   onScanHarness,
   onRegisterHarness,
   onOpenMatrix,
+  onOpenMarket,
   onRefresh,
   onRefreshAllQuotas,
   onQuickLaunch,
@@ -243,6 +245,11 @@ export const IdentityTreeSidebar = memo(function IdentityTreeSidebar({
           <Button size="small" variant="quiet" data-action="register-harness" onClick={onRegisterHarness}>
             {tr("shared.identity.registerBtn", "登记")}
           </Button>
+          {onOpenMarket && (
+            <Button size="small" data-action="open-identity-market" onClick={onOpenMarket}>
+              {tr("shared.market.installFromMarket", "从市场安装")}
+            </Button>
+          )}
           {onOpenMatrix && (
             <Button size="small" variant="quiet" data-action="open-capability-matrix" onClick={onOpenMatrix}>
               {tr("shared.matrix.openBtn", "能力一览")}
@@ -302,6 +309,11 @@ export const IdentityTreeSidebar = memo(function IdentityTreeSidebar({
                   <Button size="small" onClick={onRegisterHarness}>
                     {tr("shared.identity.registerManual", "手动登记")}
                   </Button>
+                  {onOpenMarket && (
+                    <Button size="small" data-action="open-identity-market" onClick={onOpenMarket}>
+                      {tr("shared.market.installFromMarket", "从市场安装")}
+                    </Button>
+                  )}
                 </>
               }
             />

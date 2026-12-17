@@ -135,6 +135,8 @@ export interface HarnessManagerPanelProps {
   focusRequest?: HarnessManagerFocusRequest | null;
   /** Optional host-side callback when returning to the originating draft after scan/trust approval. */
   onReturnDraft?: (targetPageId: ShellBookmarkPageId, selectedHarnessId?: string) => void;
+  /** Optional callback to open the single-category harness adapter market (0/N-item persistent button). */
+  onOpenMarket?: () => void;
   /** Re-read registered harnesses and available adapters after a market installation. */
   refreshKey?: number;
   className?: string;
@@ -175,7 +177,7 @@ const APPROVAL_RANK: Record<"unavailable" | HarnessApprovalState, number> = {
  * inline local discovery & registration). Mounts cleanly inside Harness bookmark, `--open harness`,
  * and standalone plugins' right-zone `Harness` tab.
  */
-export function HarnessManagerPanel({ active = true, onChanged, focusRequest, onReturnDraft, refreshKey = 0, className = "" }: HarnessManagerPanelProps) {
+export function HarnessManagerPanel({ active = true, onChanged, focusRequest, onReturnDraft, onOpenMarket, refreshKey = 0, className = "" }: HarnessManagerPanelProps) {
   const bridge = useUiBridge();
   const toast = usePaperToast();
   const locale = useUiLocale();
@@ -826,6 +828,11 @@ export function HarnessManagerPanel({ active = true, onChanged, focusRequest, on
       <Button size="small" disabled={Boolean(busyId)} onClick={handleOpenCreate}>
         {tr("shared.harness.register", "手动登记")}
       </Button>
+      {onOpenMarket && (
+        <Button size="small" data-action="open-harness-market" disabled={Boolean(busyId)} onClick={() => guardNavigation(onOpenMarket)}>
+          {tr("shared.market.installFromMarket", "从市场安装")}
+        </Button>
+      )}
       <Button
         size="small"
         variant="quiet"
@@ -948,9 +955,16 @@ export function HarnessManagerPanel({ active = true, onChanged, focusRequest, on
                 }
                 actions={
                   !harnesses.length ? (
-                    <Button size="small" variant="primary" onClick={() => handleOpenScan()}>
-                      {tr("shared.harness.scanLocal", "扫描本机安装")}
-                    </Button>
+                    <>
+                      <Button size="small" variant="primary" onClick={() => handleOpenScan()}>
+                        {tr("shared.harness.scanLocal", "扫描本机安装")}
+                      </Button>
+                      {onOpenMarket && (
+                        <Button size="small" data-action="open-harness-market" onClick={() => guardNavigation(onOpenMarket)}>
+                          {tr("shared.market.installFromMarket", "从市场安装")}
+                        </Button>
+                      )}
+                    </>
                   ) : undefined
                 }
               />

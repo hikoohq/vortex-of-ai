@@ -12,7 +12,7 @@ import {
   type ShellNavigatePayload,
 } from "@hikoo-core/ai-law-contracts";
 import { flushProcessLog } from "@hikoo-core/ai-throne-runtime";
-import { canMainWindowReceiveEvent, findDeepLinkArg, inspectSelectedDirectoryTarget, launchSkyDesktop, parseMarketInstallUri,
+import { canMainWindowReceiveEvent, findDeepLinkArg, inspectSelectedDirectoryTarget, launchSkyDesktop, parseMarketDeepLink, parseMarketInstallUri,
   type SkyShellInstance, type SkyThrone } from "./index.js";
 
 const commit = "4f45b18c1234567890abcdef1234567890abcdef";
@@ -116,6 +116,21 @@ test("desktop merges duplicate cold requests and reopens a fresh pinned preview 
   })));
   assert.equal(new Set(shell.navigation.map(pin => pin.intentId)).size, 3);
   assert.deepEqual(shell.errors, []);
+});
+
+test("installed market links focus the optional item on cold and warm desktop launches", async t => {
+  const cold = "hikoo://plugins/installed?id=hikoo.channel-telegram";
+  const shell = await launchFixture(t, ["Hikoo", cold]);
+  assert.equal(shell.openUrl(cold), true);
+  await shell.ready();
+  await shell.secondInstance("hikoo://market/installed");
+  assert.deepEqual(shell.navigation, [
+    { pageId: "market", tab: "installed", itemId: "hikoo.channel-telegram" },
+    { pageId: "market", tab: "installed" },
+  ]);
+  for (const invalid of [cold + "&id=other", cold + "&version=1", "hikoo://market/installed?id=%0A", "hikoo://market/discover"]) {
+    assert.throws(() => parseMarketDeepLink(invalid), { code: "INVALID_ARGUMENT" });
+  }
 });
 
 test("invalid cold and hot links show an error without opening a preview, and Harness still opens", async t => {

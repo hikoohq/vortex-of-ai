@@ -1,6 +1,6 @@
 import * as assert from "node:assert/strict";
 import { test } from "node:test";
-import type { ShellFocusPayload } from "@hikoo-core/ai-law-contracts";
+import type { ShellFocusPayload, UiBridge } from "@hikoo-core/ai-law-contracts";
 import { createEmbeddedViewsController, type EmbeddedViewsStatePatch } from "./embedded-views-controller.js";
 
 function fixture(pageId = "A") {
@@ -37,6 +37,48 @@ test("rapid return and page turns show only the settled target", async () => {
   g.controller.setPageTurnInFlight(false); const settled = g.go("B"); g.complete("B"); await settled;
   assert.deepEqual(g.shown, ["B"]);
 });
+
+test("the installed market keeps the latest focus until the returning view finishes showing", async () => {
+  const activePageRef = { current: "market" };
+  const pendingFocusRef = { current: null as ShellFocusPayload | null };
+  const tools = [{ id: "hikoo.market", embeddedUrl: "https://example.test/market" }];
+  const received: unknown[] = [];
+  let showEntered!: () => void, finishShow!: () => void;
+  const waitingToShow = new Promise<void>(resolve => { showEntered = resolve; });
+  const showFinished = new Promise<void>(resolve => { finishShow = resolve; });
+  let returning = false;
+  const noop = async () => {};
+  const controller = createEmbeddedViewsController({
+    views: { mount: async ({ id, url }) => ({ id, url }), show: async () => {
+      if (returning) { showEntered(); await showFinished; }
+    }, hide: noop, dispose: noop, setBounds: noop, capture: async () => null },
+    bridge: { invoke: async (method: string, payload: unknown) => {
+      if (method === "shell.dispatchFocus") received.push([controller.getVisibleViewId(), payload]);
+    } } as UiBridge,
+    activePageRef, pendingFocusRef, resolveSlot: pageId => ({ pageId, kind: "plugin" }),
+    resolveTool: () => tools[0], viewIdForPage: id => id, computeBounds: () => null,
+    onStateChange: () => {}, formatViewError: kind => kind,
+  });
+  await controller.syncActive("market", tools);
+  controller.setPageTurnInFlight(true);
+  await controller.hideAll();
+  const focus = { pageId: "market", tab: "installed", itemId: "hikoo.channel-telegram" } as const;
+  assert.equal(await controller.dispatchFocusForPage("market", focus), false);
+  assert.equal(pendingFocusRef.current, focus);
+
+  returning = true;
+  controller.setPageTurnInFlight(false);
+  const returned = controller.syncActive("market", tools);
+  await waitingToShow;
+  const latest = { ...focus, itemId: "hikoo.channel-discord" };
+  assert.equal(await controller.dispatchFocusForPage("market", latest), false);
+  assert.deepEqual(received, []);
+  finishShow();
+  await returned;
+  assert.deepEqual(received, [["market", { ...latest, targetViewId: "market" }]]);
+  assert.equal(pendingFocusRef.current, null);
+});
+
 test("failed mounts can retry and reclaimed pages restore their hash without an error", async () => {
   const f = fixture(), a = f.go("A"); f.complete("A", new Error("load failed")); await a;
   assert.deepEqual([f.state.embedErrors, f.controller.getMountedViewIds()], [{ A: "load failed" }, []]);

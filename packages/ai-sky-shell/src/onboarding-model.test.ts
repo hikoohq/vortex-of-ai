@@ -337,7 +337,7 @@ test("scenarios use existing shell focus, validated options and plugin settings 
     pageId: "written-secretary", focus: { section: "secretary", action: "new-secretary", selectedHarnessId: "codex" },
   });
   assert.deepEqual(buildOnboardingScenarioNavigation({ ...options, scenario: "new-secretary", installedPageIds: new Set() }), {
-    pageId: "settings", focus: { tab: "plugins" }, requiresPluginInstall: true, missingPluginPageId: "written-secretary",
+    pageId: "market", focus: { tab: "installed" }, requiresPluginInstall: true, missingPluginPageId: "written-secretary",
   });
 
   const choices = [

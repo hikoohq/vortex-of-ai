@@ -63,11 +63,12 @@ test("desktop preferences persist typed values and broadcast only changes", asyn
 
 test("identity UI dispatch distinguishes the Path proxy and an explicit core call", () => {
   const path = "hikoo.path-of-ai", hand = "hikoo.hand-of-ai";
-  for (const method of ["identities.list", "identities.get", "core.identities.list", "core.resources.list"])
+  for (const method of ["identities.list", "identities.get", "identities.remove", "core.identities.list", "core.resources.list"])
     assert.equal(uiCoreMethod(method, path), undefined, method);
   assert.equal(uiCoreMethod("identities.catalog", path), "identities.catalog");
   assert.equal(uiCoreMethod("core.identities.get", path), "identities.get");
   assert.equal(uiCoreMethod("identities.get", hand), "identities.get");
+  assert.equal(uiCoreMethod("identities.remove", hand), "identities.remove");
 });
 
 test("workspace directory writes reject invalid values and host snapshots clear the saved path", async t => {

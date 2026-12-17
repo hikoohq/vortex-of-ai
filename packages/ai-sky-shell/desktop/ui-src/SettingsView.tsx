@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   clampChatImageLimit,
   DEFAULT_CHAT_IMAGE_LIMIT,
@@ -148,7 +148,7 @@ function formatBytes(bytes: number): string {
   return `${bytes} B`;
 }
 
-export type SettingsTabId = "general" | "appearance" | "credentials" | "network" | "plugins" | "system" | "harness";
+export type SettingsTabId = "general" | "appearance" | "credentials" | "network" | "system" | "harness";
 
 /**
  * Normalizes canonical and legacy/alias focus tab identifiers for the Settings page.
@@ -175,8 +175,6 @@ export function resolveSettingsTabId(tab?: string): SettingsTabId | undefined {
     case "network-market":
     case "mirror":
       return "network";
-    case "plugins":
-      return "plugins";
     case "system":
     case "update":
     case "updates":
@@ -202,7 +200,6 @@ export interface SettingsViewProps {
   harnessFocusRequest?: HarnessManagerFocusRequest | null;
   credentialsFocusRequest?: CredentialsFocusRequest | null;
   onReturnFromHarnessScan?: (targetPageId: ShellBookmarkPageId, selectedHarnessId?: string) => void;
-  pluginsContent: ReactNode;
   evaluationMode?: EvaluationFeatureMode;
 }
 
@@ -1189,7 +1186,6 @@ export function SettingsView({
   harnessFocusRequest,
   credentialsFocusRequest,
   onReturnFromHarnessScan,
-  pluginsContent,
   evaluationMode = EVALUATION_FEATURE_MODE,
 }: SettingsViewProps) {
   useUiLocale();
@@ -1238,11 +1234,6 @@ export function SettingsView({
       id: "network",
       label: tr("sky.settings.tabNetwork", "网络与市场"),
       content: <NetworkMarketSettingsTab />,
-    },
-    {
-      id: "plugins",
-      label: tr("sky.settings.tabPlugins", "插件管理"),
-      content: pluginsContent,
     },
     {
       id: "system",

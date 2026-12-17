@@ -5,7 +5,7 @@ import { dirname, join } from "node:path";
 import { describe, it } from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { build } from "esbuild";
-import { act, createElement, type ComponentType, type ReactNode } from "react";
+import { act, createElement, type ComponentType } from "react";
 import { createRoot } from "react-dom/client";
 import {
   DEFAULT_UI_PREFERENCES,
@@ -19,7 +19,7 @@ import {
 import { i18n, type MessageBundle } from "@hikoo-core/ai-weaver-ui";
 import { UiBridgeProvider } from "@hikoo-core/ai-weaver-ui/react";
 
-type SettingsTabId = "general" | "appearance" | "credentials" | "network" | "plugins" | "system" | "harness";
+type SettingsTabId = "general" | "appearance" | "credentials" | "network" | "system" | "harness";
 
 interface LoadedSettingsModule {
   SettingsView: ComponentType<{
@@ -28,7 +28,6 @@ interface LoadedSettingsModule {
     onTabChange: (tab: SettingsTabId) => void;
     pathInstalled: boolean;
     onOpenPath: () => void;
-    pluginsContent: ReactNode;
     evaluationMode?: EvaluationFeatureMode;
     credentialsFocusRequest?: { seq: number; itemId?: string; section?: "pending-mcp" | "mcp-secrets" | "external-gateways" } | null;
   }>;
@@ -47,6 +46,15 @@ interface LoadedSettingsModule {
   isSlotInstalled: (slot: { pageId: string; kind: string; capability?: string }, tools: readonly { id: string; title: string; capabilities?: string[]; embeddedUrl?: string }[]) => boolean;
   toolForSlot: (tools: readonly { id: string; title: string; capabilities?: string[]; embeddedUrl?: string }[], slot: { pageId: string; kind: string; capability?: string }) => { id: string } | undefined;
   normalizeFocusPayload: (raw: unknown) => ShellFocusPayload | null;
+  hasPluginIssue: (item: {
+    id: string;
+    name: string;
+    source: "installed" | "bundled" | "available";
+    publisher: "official" | "trusted" | "untrusted";
+    signatureStatus: "verified" | "bundled" | "unrecorded" | "untrusted-key" | "invalid";
+    state: "registered" | "starting" | "running" | "stopped" | "disabled" | "disabled-revoked" | "error" | "load-error" | "available";
+    versions: unknown[];
+  }) => boolean;
   SKY_MESSAGES: MessageBundle;
   registerSkyI18n: () => void;
 }
@@ -67,7 +75,7 @@ function loadModule(): Promise<LoadedSettingsModule> {
           contents:
             'export { SettingsView, resolveSettingsTabId } from "./SettingsView.tsx";\n' +
             'export { EvaluationComingSoon, getEvaluationComingSoonContent } from "./EvaluationComingSoon.tsx";\n' +
-            'export { SHELL_SLOTS, slotForPageId, isSlotInstalled, toolForSlot, normalizeFocusPayload } from "./types.ts";\n' +
+            'export { SHELL_SLOTS, slotForPageId, isSlotInstalled, toolForSlot, normalizeFocusPayload, hasPluginIssue } from "./types.ts";\n' +
             'export * from "./i18n.ts";\n',
           resolveDir: uiSrcDir,
           loader: "ts",
@@ -601,7 +609,7 @@ describe("SettingsView 5-tab categorization & deep-link compatibility", () => {
     assert.equal(resolveSettingsTabId("networkMarket"), "network");
     assert.equal(resolveSettingsTabId("network-market"), "network");
     assert.equal(resolveSettingsTabId("mirror"), "network");
-    assert.equal(resolveSettingsTabId("plugins"), "plugins");
+    assert.equal(resolveSettingsTabId("plugins"), undefined);
     assert.equal(resolveSettingsTabId("system"), "system");
     assert.equal(resolveSettingsTabId("update"), "system");
     assert.equal(resolveSettingsTabId("updates"), "system");
@@ -634,7 +642,6 @@ describe("SettingsView 5-tab categorization & deep-link compatibility", () => {
                   onTabChange: () => {},
                   pathInstalled: true,
                   onOpenPath: () => {},
-                  pluginsContent: createElement("div", { "data-test-plugins": "ok" }, "Plugins Slot"),
                 }),
               }),
             );
@@ -644,15 +651,15 @@ describe("SettingsView 5-tab categorization & deep-link compatibility", () => {
           const tabButtons = container.findAll((el) => el.getAttribute("role") === "tab");
           assert.deepEqual(
             tabButtons.map((el) => el.getAttribute("data-indicator-key")),
-            ["general", "appearance", "credentials", "network", "plugins", "system"],
+            ["general", "appearance", "credentials", "network", "system"],
           );
           assert.deepEqual(
             tabButtons.map((el) => el.textContent.trim()),
-            ["常规与对话", "外观与手感", "凭据与授权", "网络与市场", "插件管理", "系统与更新"],
+            ["常规与对话", "外观与手感", "凭据与授权", "网络与市场", "系统与更新"],
           );
 
           const panels = container.findAll((el) => el.getAttribute("role") === "tabpanel");
-          assert.equal(panels.length, 6);
+          assert.equal(panels.length, 5);
           const rowsIn = (panelIdx: number) =>
             panels[panelIdx]!.findAll((el) => el.hasAttribute("data-setting-row")).map((el) =>
               el.getAttribute("data-setting-row"),
@@ -680,7 +687,6 @@ describe("SettingsView 5-tab categorization & deep-link compatibility", () => {
                   onTabChange: () => {},
                   pathInstalled: true,
                   onOpenPath: () => {},
-                  pluginsContent: createElement("div", { "data-test-plugins": "ok" }, "Plugins Slot"),
                   evaluationMode: "enabled",
                 }),
               }),
@@ -713,8 +719,7 @@ describe("SettingsView 5-tab categorization & deep-link compatibility", () => {
           assert.equal(rowsIn(1).includes("defaultTerminalApp"), false);
           assert.deepEqual(rowsIn(2), ["pendingMcp", "mcpSecrets", "externalGatewayKeys"]);
           assert.deepEqual(rowsIn(3), ["marketCommunity", "marketMirror"]);
-          assert.equal(panels[4]!.findAll((el) => el.getAttribute("data-test-plugins") === "ok").length, 1);
-          assert.deepEqual(rowsIn(5), [
+          assert.deepEqual(rowsIn(4), [
             "macosPermissions",
             "autostart",
             "backgroundServices",
@@ -738,7 +743,6 @@ describe("SettingsView 5-tab categorization & deep-link compatibility", () => {
                   onTabChange: () => {},
                   pathInstalled: false,
                   onOpenPath: () => {},
-                  pluginsContent: createElement("div", { "data-test-plugins": "ok" }, "Plugins Slot"),
                 }),
               }),
             );
@@ -751,7 +755,7 @@ describe("SettingsView 5-tab categorization & deep-link compatibility", () => {
           const tabsWithHarness = container.findAll((el) => el.getAttribute("role") === "tab");
           assert.deepEqual(
             tabsWithHarness.map((el) => el.getAttribute("data-indicator-key")),
-            ["general", "appearance", "credentials", "network", "plugins", "system", "harness"],
+            ["general", "appearance", "credentials", "network", "system", "harness"],
           );
         } finally {
           await act(async () => { root.unmount(); });
@@ -782,7 +786,6 @@ describe("SettingsView 5-tab categorization & deep-link compatibility", () => {
                   onTabChange: () => {},
                   pathInstalled: true,
                   onOpenPath: () => {},
-                  pluginsContent: createElement("div", {}, "Plugins"),
                 }),
               }),
             );
@@ -911,7 +914,6 @@ describe("SettingsView 5-tab categorization & deep-link compatibility", () => {
                   onTabChange: () => {},
                   pathInstalled: true,
                   onOpenPath: () => {},
-                  pluginsContent: createElement("div", {}, "Plugins"),
                   credentialsFocusRequest: { seq: 1, itemId: "shared-id", section: "external-gateways" },
                 }),
               }),
@@ -1036,7 +1038,6 @@ describe("SettingsView 5-tab categorization & deep-link compatibility", () => {
                   onTabChange: () => {},
                   pathInstalled: true,
                   onOpenPath: () => {},
-                  pluginsContent: createElement("div", {}, "Plugins"),
                 }),
               }),
             );
@@ -1051,7 +1052,6 @@ describe("SettingsView 5-tab categorization & deep-link compatibility", () => {
             "Appearance & Feel",
             "Credentials & Approvals",
             "Network & Market",
-            "Plugins",
             "System & Updates",
           ]);
           // Strip the intentional "简体中文" self-named language option before asserting zero CJK leak in English mode.
@@ -1148,13 +1148,21 @@ describe("SettingsView 5-tab categorization & deep-link compatibility", () => {
       pageId: "market",
       tab: "publish",
     });
+    assert.deepEqual(normalizeFocusPayload({ pageId: "settings", tab: "plugins", itemId: "hikoo.channel-telegram" }), {
+      pageId: "market",
+      tab: "installed",
+      itemId: "hikoo.channel-telegram",
+    });
 
-    // Market slot i18n no longer mixes in evaluation labels and retired dual-tab keys are removed.
+    // Market slot i18n is unified as "Plugins & Market" and retired dual-tab keys are removed.
     assert.equal("sky.slot.market.tab.market" in SKY_MESSAGES, false);
     assert.equal("sky.slot.market.tab.evaluation" in SKY_MESSAGES, false);
     assert.equal("sky.slot.market.tabsAria" in SKY_MESSAGES, false);
-    assert.equal(SKY_MESSAGES["sky.slot.market.title"]?.["zh-CN"], "市场");
-    assert.equal(SKY_MESSAGES["sky.slot.market.title"]?.en, "Market");
+    assert.equal("sky.settings.tabPlugins" in SKY_MESSAGES, false);
+    assert.equal(SKY_MESSAGES["sky.slot.market.title"]?.["zh-CN"], "插件与市场");
+    assert.equal(SKY_MESSAGES["sky.slot.market.title"]?.en, "Plugins & Market");
+    assert.equal(SKY_MESSAGES["sky.slot.market.rail"]?.["zh-CN"], "插件与市场");
+    assert.equal(SKY_MESSAGES["sky.slot.market.rail"]?.en, "Plugins & Market");
     assert.equal(SKY_MESSAGES["sky.slot.evaluation.title"]?.["zh-CN"], "评测");
     assert.equal(SKY_MESSAGES["sky.slot.evaluation.title"]?.en, "Evaluation");
 
@@ -1230,41 +1238,37 @@ describe("SettingsView 5-tab categorization & deep-link compatibility", () => {
       assert.ok(String(SKY_MESSAGES[`sky.slot.${pageId}.full`]?.en ?? "").startsWith(names.enTitle));
     }
 
-    // Standalone plugin package display names stay brand-preserving.
-    assert.equal(SKY_MESSAGES["sky.plugin.hikoo.library-of-ai"]?.["zh-CN"], "友AI之馆");
-    assert.equal(SKY_MESSAGES["sky.plugin.hikoo.echoes-of-ai"]?.["zh-CN"], "AI的回响");
-    assert.equal(SKY_MESSAGES["sky.plugin.hikoo.gate-of-ai"]?.["zh-CN"], "万径通");
-    assert.equal(SKY_MESSAGES["sky.plugin.hikoo.path-of-ai"]?.["zh-CN"], "命途");
-    assert.equal(SKY_MESSAGES["sky.plugin.hikoo.hand-of-ai"]?.["zh-CN"], "AI之手");
-
     // Knowledge slot sigil uses plain character rather than retired term.
     assert.equal(SHELL_SLOTS.find((s) => s.pageId === "written-historian")?.sigil, "知");
     assert.equal(SKY_MESSAGES["sky.slot.written-historian.sub"]?.["zh-CN"], "忆庭沉淀与经验提炼");
   });
 
-  it("provides bilingual display labels for all 9 official channel plugins and pre-install risk notice for WhatsApp", async () => {
-    const { SKY_MESSAGES } = await loadModule();
-    const channelIds = [
-      "hikoo.channel-telegram",
-      "hikoo.channel-whatsapp",
-      "hikoo.channel-line",
-      "hikoo.channel-lark",
-      "hikoo.channel-wechat",
-      "hikoo.channel-discord",
-      "hikoo.channel-slack",
-      "hikoo.channel-dingtalk",
-      "hikoo.channel-wecom",
-    ];
-    for (const id of channelIds) {
-      const entry = SKY_MESSAGES[`sky.plugin.${id}`];
-      const zh = String(entry?.["zh-CN"] ?? "");
-      const en = String(entry?.en ?? "");
-      assert.ok(zh && !zh.includes("hikoo.channel-"), `missing zh-CN label for ${id}`);
-      assert.ok(en && !en.includes("hikoo.channel-"), `missing en label for ${id}`);
-    }
-    const waDesc = SKY_MESSAGES["sky.plugins.availableDesc.hikoo.channel-whatsapp"];
-    assert.match(String(waDesc?.["zh-CN"] ?? ""), /Baileys.*封禁/);
-    assert.match(String(waDesc?.en ?? ""), /Unofficial.*Baileys.*banned/i);
+  it("flags disabled-revoked plugins as issues while keeping manual disabled clean", async () => {
+    const { hasPluginIssue } = await loadModule();
+    assert.equal(
+      hasPluginIssue({
+        id: "thirdparty.revoked",
+        name: "Revoked",
+        source: "installed",
+        publisher: "trusted",
+        signatureStatus: "verified",
+        state: "disabled-revoked",
+        versions: [],
+      }),
+      true,
+    );
+    assert.equal(
+      hasPluginIssue({
+        id: "thirdparty.disabled",
+        name: "Manual disabled",
+        source: "installed",
+        publisher: "trusted",
+        signatureStatus: "verified",
+        state: "disabled",
+        versions: [],
+      }),
+      false,
+    );
   });
 
   it("mounts QuotaAutoRefreshSettingRow in General tab without duplicating it in Appearance tab", async () => {
@@ -1284,7 +1288,6 @@ describe("SettingsView 5-tab categorization & deep-link compatibility", () => {
                 onTabChange: () => {},
                 pathInstalled: true,
                 onOpenPath: () => {},
-                pluginsContent: null,
               }),
             }),
           );

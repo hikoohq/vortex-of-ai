@@ -109,6 +109,9 @@ export function resolveNotificationActionLabel(
     if (item.code === "APP_UPDATE_AVAILABLE" || item.code === "APP_UPDATE_REQUIRED") {
       return tr("shared.notifications.actionGoUpdate", "前往更新");
     }
+    if (item.code === "PLUGIN_REVOKED" || item.code === "ADAPTER_LOAD_FAILED") {
+      return tr("shared.notifications.actionOpenMarket", "前往插件与市场");
+    }
     return action.label?.trim() || tr("shared.notifications.actionOpen", "前往查看");
   }
   if (action.kind === "open-external") {
@@ -239,7 +242,7 @@ export function resolveNotificationCopy(
     return {
       title: tr("shared.notifications.pluginRevokedTitle", "社区插件已被安全停用"),
       body: subject
-        ? tr("shared.notifications.pluginRevokedBody", "社区插件「{id}」已被安全停用，请在插件管理中核查。", {
+        ? tr("shared.notifications.pluginRevokedBody", "社区插件「{id}」已被安全停用，请前往「插件与市场 → 已安装」核查。", {
             id: subject,
           })
         : tr("shared.notifications.pluginRevokedTitle", "社区插件已被安全停用"),
@@ -254,7 +257,7 @@ export function resolveNotificationCopy(
       body: subject
         ? tr(
             "shared.notifications.adapterLoadFailedBody",
-            "适配器「{id}」加载失败，请检查安装状态或在插件管理中修复。",
+            "适配器「{id}」加载失败，请检查安装状态或前往「插件与市场 → 已安装」修复。",
             { id: subject },
           )
         : tr("shared.notifications.adapterLoadFailedTitle", "适配器加载异常"),

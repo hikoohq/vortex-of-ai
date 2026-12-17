@@ -11,8 +11,10 @@ import { DEFAULT_UI_PREFERENCES, type UiBridge } from "@hikoo-core/ai-law-contra
 import { i18n } from "@hikoo-core/ai-weaver-ui";
 import { UiBridgeProvider } from "@hikoo-core/ai-weaver-ui/react";
 
-interface LoadedPluginsView {
-  PluginsView: ComponentType<Record<string, unknown>>;
+interface LoadedSkyFallbackModule {
+  EmbeddedPlaceholder: ComponentType<Record<string, unknown>>;
+  CatalogView: ComponentType<Record<string, unknown>>;
+  slotForPageId: (pageId: string) => Record<string, unknown> | undefined;
   registerSkyI18n: () => void;
 }
 
@@ -20,16 +22,21 @@ const here = dirname(fileURLToPath(import.meta.url));
 const pkgRoot = dirname(here);
 const uiSrcDir = join(pkgRoot, "desktop", "ui-src");
 
-let loadedPromise: Promise<LoadedPluginsView> | undefined;
+let loadedPromise: Promise<LoadedSkyFallbackModule> | undefined;
 
-function loadPluginsView(): Promise<LoadedPluginsView> {
+function loadSkyFallbackModule(): Promise<LoadedSkyFallbackModule> {
   if (loadedPromise) return loadedPromise;
   loadedPromise = (async () => {
-    const tmpFile = join(here, `.tmp-plugins-view-${process.pid}-${randomUUID()}.mjs`);
+    const tmpFile = join(here, `.tmp-sky-fallback-${process.pid}-${randomUUID()}.mjs`);
     try {
       await build({
         stdin: {
-          contents: 'export { PluginsView } from "./PluginsView.tsx";\nexport { registerSkyI18n } from "./i18n.ts";\n',
+          contents: [
+            'export { EmbeddedPlaceholder } from "./skyChrome.tsx";',
+            'export { CatalogView } from "./CatalogView.tsx";',
+            'export { slotForPageId } from "./types.ts";',
+            'export { registerSkyI18n } from "./i18n.ts";',
+          ].join("\n"),
           resolveDir: uiSrcDir,
           loader: "ts",
         },
@@ -41,7 +48,7 @@ function loadPluginsView(): Promise<LoadedPluginsView> {
         packages: "external",
         outfile: tmpFile,
       });
-      const mod = (await import(pathToFileURL(tmpFile).href)) as LoadedPluginsView;
+      const mod = (await import(pathToFileURL(tmpFile).href)) as LoadedSkyFallbackModule;
       mod.registerSkyI18n();
       return mod;
     } finally {
@@ -61,100 +68,116 @@ const stubBridge: UiBridge = {
   onPreferencesChange: () => () => {},
 };
 
-function renderWithPlugin(
-  PluginsView: ComponentType<Record<string, unknown>>,
-  plugin: Record<string, unknown>,
-  withBridge = true,
-): string {
-  const view = createElement(PluginsView, {
-    inventory: {
-      officialKeyConfigured: true,
-      platformTarget: "darwin-arm64",
-      plugins: [plugin],
-      trustedPublishers: [],
-    },
-    inventoryError: "",
-    hubError: "",
-    onRefresh: () => {},
-    onOpenInstall: () => {},
-    onOpenTrust: () => {},
-    notice: null,
-    onNotice: () => {},
-  });
-  return renderToStaticMarkup(
-    withBridge
-      ? createElement(UiBridgeProvider, { bridge: stubBridge, scrollbars: "native", children: view })
-      : view,
-  );
-}
+describe("Market recovery fallback and Catalog error badge migration", () => {
+  it("renders bundled market recovery CTA on market slot and Plugins & Market link on other uninstalled slots", async () => {
+    const { EmbeddedPlaceholder, slotForPageId } = await loadSkyFallbackModule();
+    const prevLocale = i18n.get();
+    try {
+      i18n.set("zh-CN");
+      const marketSlot = slotForPageId("market")!;
+      const gateSlot = slotForPageId("plugin-hikoo-gate-of-ai")!;
+      const marketMissingHtml = renderToStaticMarkup(
+        createElement(UiBridgeProvider, {
+          bridge: stubBridge,
+          scrollbars: "native",
+          children: createElement(EmbeddedPlaceholder, {
+            slot: marketSlot,
+            installed: false,
+            hasViews: true,
+            onOpenTool: () => {},
+            onOpenPlugins: () => {},
+            onRecoverMarket: () => {},
+            onRetry: () => {},
+          }),
+        }),
+      );
+      assert.match(marketMissingHtml, /恢复随壳内置市场/);
+      assert.doesNotMatch(marketMissingHtml, /插件管理/);
 
-describe("PluginsView detail standalone action & Hikoo card back", () => {
-  it("shows 独立窗口 in DetailBar for enabled standalone plugins, hides it when disabled or non-standalone, and omits card back actions", async () => {
-    const { PluginsView } = await loadPluginsView();
+      const marketErrorHtml = renderToStaticMarkup(
+        createElement(UiBridgeProvider, {
+          bridge: stubBridge,
+          scrollbars: "native",
+          children: createElement(EmbeddedPlaceholder, {
+            slot: marketSlot,
+            installed: true,
+            hasViews: true,
+            loadError: "crashed",
+            onOpenTool: () => {},
+            onOpenPlugins: () => {},
+            onRecoverMarket: () => {},
+            onRetry: () => {},
+          }),
+        }),
+      );
+      assert.match(marketErrorHtml, /恢复随壳内置市场/);
+      assert.match(marketErrorHtml, /重新载入/);
+
+      const gateMissingHtml = renderToStaticMarkup(
+        createElement(UiBridgeProvider, {
+          bridge: stubBridge,
+          scrollbars: "native",
+          children: createElement(EmbeddedPlaceholder, {
+            slot: gateSlot,
+            installed: false,
+            hasViews: true,
+            onOpenTool: () => {},
+            onOpenPlugins: () => {},
+          }),
+        }),
+      );
+      assert.match(gateMissingHtml, /前往插件与市场安装/);
+      assert.doesNotMatch(gateMissingHtml, /插件管理/);
+
+      i18n.set("en");
+      const enMarketMissingHtml = renderToStaticMarkup(
+        createElement(UiBridgeProvider, {
+          bridge: stubBridge,
+          scrollbars: "native",
+          children: createElement(EmbeddedPlaceholder, {
+            slot: marketSlot,
+            installed: false,
+            hasViews: true,
+            onOpenTool: () => {},
+            onOpenPlugins: () => {},
+            onRecoverMarket: () => {},
+          }),
+        }),
+      );
+      assert.match(enMarketMissingHtml, /Restore bundled market/);
+      assert.doesNotMatch(enMarketMissingHtml, /[\u4e00-\u9fff]/);
+    } finally {
+      i18n.set(prevLocale);
+    }
+  });
+
+  it("moves plugin error badge from settings card to market card in CatalogView", async () => {
+    const { CatalogView } = await loadSkyFallbackModule();
     const prevLocale = i18n.get();
     i18n.set("zh-CN");
     try {
-      const enabledHtml = renderWithPlugin(PluginsView, {
-        id: "hikoo.echoes-of-ai",
-        name: "AI的回响",
-        kind: "ui",
-        source: "installed",
-        publisher: "official",
-        enabled: true,
-        activeVersion: "1.0.0",
-        signatureStatus: "verified",
-        state: "running",
-        versions: [],
-      });
-      assert.match(enabledHtml, /独立窗口/);
-      assert.match(enabledHtml, /paper-card-brand-mark">Hikoo<\/span>/);
-      assert.doesNotMatch(enabledHtml, /paper-card-actions|paper-card-return|paper-card-confirm/);
-
-      const disabledHtml = renderWithPlugin(PluginsView, {
-        id: "hikoo.echoes-of-ai",
-        name: "AI的回响",
-        kind: "ui",
-        source: "installed",
-        publisher: "official",
-        enabled: false,
-        activeVersion: "1.0.0",
-        signatureStatus: "verified",
-        state: "disabled",
-        versions: [],
-      });
-      assert.doesNotMatch(disabledHtml, /独立窗口/);
-
-      const noBridgeHtml = renderWithPlugin(
-        PluginsView,
-        {
-          id: "hikoo.echoes-of-ai",
-          name: "AI的回响",
-          kind: "ui",
-          source: "installed",
-          publisher: "official",
-          enabled: true,
-          activeVersion: "1.0.0",
-          signatureStatus: "verified",
-          state: "running",
-          versions: [],
-        },
-        false,
+      const html = renderToStaticMarkup(
+        createElement(UiBridgeProvider, {
+          bridge: stubBridge,
+          scrollbars: "native",
+          children: createElement(CatalogView, {
+            tools: [],
+            resources: [],
+            hubError: "",
+            pluginErrorCount: 2,
+            onRefresh: () => {},
+            onGotoPage: () => {},
+            onOpenMarketInstalled: () => {},
+            onOpenSettingsHarness: () => {},
+            onOpenTool: () => {},
+          }),
+        }),
       );
-      assert.doesNotMatch(noBridgeHtml, /独立窗口/);
-
-      const nonStandaloneHtml = renderWithPlugin(PluginsView, {
-        id: "vortex.core",
-        name: "Vortex Core",
-        kind: "capability",
-        source: "bundled",
-        publisher: "official",
-        enabled: true,
-        activeVersion: "1.0.0",
-        signatureStatus: "bundled",
-        state: "running",
-        versions: [],
-      });
-      assert.doesNotMatch(nonStandaloneHtml, /独立窗口/);
+      const cards = html.split('role="listitem"');
+      const marketCard = cards.find((chunk) => chunk.includes(">插件与市场<"));
+      const settingsCard = cards.find((chunk) => chunk.includes(">设置<"));
+      assert.ok(marketCard && marketCard.includes("hikoo-codex-badge"), "market card should carry plugin error badge");
+      assert.ok(settingsCard && !settingsCard.includes("hikoo-codex-badge"), "settings card must not carry plugin error badge");
     } finally {
       i18n.set(prevLocale);
     }

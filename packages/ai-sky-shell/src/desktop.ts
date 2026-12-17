@@ -8,9 +8,9 @@ import {
   createDeepLinkIntentId,
   findDeepLinkArg,
   isHikooDeepLinkUri,
-  parseMarketInstallUri,
+  parseMarketDeepLink,
   HIKOO_PROTOCOL_SCHEME,
-  type MarketInstallDeepLink,
+  type MarketDeepLink,
 } from "./deep-link.js";
 import { PreferencesStore, validateWorkspaceDirectoryPatch } from "./preferences.js";
 import { prepareSkyProtocol } from "./protocol.js";
@@ -18,7 +18,7 @@ import { invalidatePluginPages, type SkyThrone } from "./plugin-page.js";
 import { launchSkyShell, type LaunchSkyShellOptions, type SkyShellInstance } from "./shell.js";
 import { logShell, watchAppProcesses } from "./watchdog.js";
 
-export interface SkyDesktopOptions extends Omit<LaunchSkyShellOptions, "preferences" | "userDataDir" | "hikooHome" | "avatarsDir" | "openTool" | "closeTool" | "throne"> {
+export interface SkyDesktopOptions extends Omit<LaunchSkyShellOptions, "preferences" | "userDataDir" | "hikooHome" | "avatarsDir" | "openTool" | "closeTool" | "emitMainEvent" | "throne"> {
   home?: string;
   /** Default standalone plugin ID opened instead of the main host window. */
   defaultTool?: string;
@@ -120,6 +120,9 @@ export async function launchSkyDesktop(options: SkyDesktopOptions): Promise<SkyD
   const isObject = (value: unknown): value is Partial<UiPreferences> =>
     Boolean(value && typeof value === "object" && !Array.isArray(value));
   const windows = new Map<string, Promise<SkyShellInstance>>();
+  const emitWindowEvent = (id: string, topic: string, payload: unknown) => {
+    void windows.get(id)?.then(view => view.emitEvent(topic, payload), () => {});
+  };
   const throneReady = app.whenReady().then(async () => {
     const throne = typeof options.throne === "function" ? await options.throne() : options.throne;
     const syncHostPreferences = async () => {
@@ -191,19 +194,19 @@ export async function launchSkyDesktop(options: SkyDesktopOptions): Promise<SkyD
   let desktopReady = false;
   let deepLinkSeq = 0;
   let dispatchChain = Promise.resolve();
-  const pendingLinks: Array<{ url: string; link: MarketInstallDeepLink }> = [];
+  const pendingLinks: Array<{ url: string; link: MarketDeepLink }> = [];
   const pendingErrors: unknown[] = [];
 
-  async function dispatchInstallLink(link: MarketInstallDeepLink): Promise<void> {
+  async function dispatchLink(link: MarketDeepLink): Promise<void> {
     const view = await open("app");
-    const intentId = createDeepLinkIntentId(++deepLinkSeq);
-    view.dispatchNavigate(buildMarketInstallNavigatePayload(link, intentId));
+    view.dispatchNavigate(link.tab === "installed" ? { pageId: "market", ...link }
+      : buildMarketInstallNavigatePayload(link.pin, createDeepLinkIntentId(++deepLinkSeq)));
   }
 
   function handleDeepLink(rawUrl: string): Promise<void> {
-    let link: MarketInstallDeepLink;
+    let link: MarketDeepLink;
     try {
-      link = parseMarketInstallUri(rawUrl);
+      link = parseMarketDeepLink(rawUrl);
     } catch (error) {
       if (desktopReady || app.isReady()) report(error);
       else pendingErrors.push(error);
@@ -216,7 +219,7 @@ export async function launchSkyDesktop(options: SkyDesktopOptions): Promise<SkyD
       }
       return Promise.resolve();
     }
-    const task = dispatchChain.then(() => dispatchInstallLink(link));
+    const task = dispatchChain.then(() => dispatchLink(link));
     dispatchChain = task.catch(report);
     return task;
   }
@@ -249,6 +252,7 @@ export async function launchSkyDesktop(options: SkyDesktopOptions): Promise<SkyD
       staticRootDir: id === "app" || id === "harness" ? options.staticRootDir : undefined,
       openTool: async (key) => { await open(toolId(key)); },
       closeTool: (key) => close(toolId(key)),
+      emitMainEvent: (topic, payload) => emitWindowEvent("app", topic, payload),
     });
   }
 
@@ -264,7 +268,7 @@ export async function launchSkyDesktop(options: SkyDesktopOptions): Promise<SkyD
       const throne = await throneReady;
       if (!(await throne.listPlugins()).some(plugin => plugin.id === id)) {
         await close(id);
-        throw unavailable("插件已停用或未安装，请先在插件管理中重新启用。");
+        throw unavailable("插件已停用或未安装，请前往「插件与市场 → 已安装」处理。");
       }
     }
     let pending = windows.get(id);
@@ -312,7 +316,7 @@ export async function launchSkyDesktop(options: SkyDesktopOptions): Promise<SkyD
     await throneReady;
     const desktop: SkyDesktop = {
       openTool: (id) => open(toolId(id)), openMain: () => open(defaultTarget),
-      emitMainEvent: (topic, payload) => { void windows.get(defaultTarget)?.then(shell => shell.emitEvent(topic, payload), () => {}); },
+      emitMainEvent: (topic, payload) => emitWindowEvent(defaultTarget, topic, payload),
       openDeepLink: (rawUrl) => handleDeepLink(rawUrl),
     };
     await options.onReady?.(desktop);
@@ -327,7 +331,7 @@ export async function launchSkyDesktop(options: SkyDesktopOptions): Promise<SkyD
       const queued = pendingLinks.splice(0);
       dispatchChain = dispatchChain.then(async () => {
         for (const entry of queued) {
-          await dispatchInstallLink(entry.link);
+          await dispatchLink(entry.link);
         }
       });
       dispatchChain = dispatchChain.catch(report);

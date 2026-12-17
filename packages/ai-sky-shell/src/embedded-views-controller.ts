@@ -279,7 +279,7 @@ export function createEmbeddedViewsController(deps: EmbeddedViewsControllerDeps)
     }
     const targetViewId = viewIdForPage(pageId);
     const mounted = mountedViews.get(targetViewId);
-    if (!mounted) {
+    if (!mounted || visibleViewId !== targetViewId || visiblePageId !== pageId || pageTurnInFlight || activePageRef.current !== pageId) {
       if (focus) pendingFocusRef.current = focus;
       return false;
     }
@@ -335,11 +335,6 @@ export function createEmbeddedViewsController(deps: EmbeddedViewsControllerDeps)
     }
     const mounted = mountedViews.get(viewId);
     if (!mounted) return;
-    const focus = focusFor(pageId);
-    if (activePageRef.current === pageId &&
-        (focus || (slot?.kind === "main-section" && mounted.section !== slot.section))) {
-      await dispatchFocusForPage(pageId, focus);
-    }
 
     const isCurrentTarget = () => showNow && !pageTurnInFlight && activePageRef.current === pageId &&
       viewIdForPage(pageId) === viewId &&
@@ -363,6 +358,10 @@ export function createEmbeddedViewsController(deps: EmbeddedViewsControllerDeps)
     visibleViewId = viewId;
     visiblePageId = pageId;
     markLoaded(viewId, true);
+    const focus = focusFor(pageId);
+    if (focus || (slot?.kind === "main-section" && mounted.section !== slot.section)) {
+      await dispatchFocusForPage(pageId, focus);
+    }
   }
 
   async function syncActive(pageId: string, tools: readonly EmbeddedToolEntry[]): Promise<void> {

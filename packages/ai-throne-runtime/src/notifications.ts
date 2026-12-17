@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import {
   classifyQuotaState, quotaAlertLevel, quotaScopeKey, SHELL_BOOKMARK_PAGE_IDS,
-  type DesktopRestartTarget, type HostMcpStaleStatus, type NotificationCenterItem,
+  type DesktopRestartTarget, type HostMcpStaleStatus, type NotificationAction, type NotificationCenterItem,
   type NotificationCenterSnapshot, type NotificationUpsertInput, type UnifiedQuotaSnapshot,
 } from "@hikoo-core/ai-law-contracts";
 import { SerialQueue, parseWithSchema, readJsonFile, writeJsonAtomic, z } from "@hikoo-core/ai-tide-core";
@@ -150,9 +150,9 @@ export class Notifications {
     await this.publish();
   }
 
-  async system(code: string, subject: string, title: string, body: string) {
+  async system(code: string, subject: string, title: string, body: string, actions?: readonly NotificationAction[]) {
     if (this.add({ dedupKey: "system:" + code + ":" + subject, category: "system",
-      severity: "error", code, title, body }).changed) await this.changed();
+      severity: "error", code, title, body, ...(actions && { actions }) }).changed) await this.changed();
   }
 
   async resolve(dedupKey: string) {

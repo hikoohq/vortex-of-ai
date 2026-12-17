@@ -9,7 +9,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import type { HarnessAdapterSummary } from "@hikoo-core/ai-chase-runtime";
-import { WORKSPACE_SERVICES_CHANGED_EVENT, type HarnessMcpServer, type HarnessSubscriptionProfile,
+import { MARKET_PLUGIN_ID, WORKSPACE_SERVICES_CHANGED_EVENT, type HarnessMcpServer, type HarnessSubscriptionProfile, type NotificationCenterSnapshot,
   type OfficialPrivilege, type RpcWindowKind, type WorkspaceServicesChangedEvent, type WorkspaceServicesRpc } from "@hikoo-core/ai-law-contracts";
 import { createWorkspace, removeResource, writeResource, type Catalog } from "@hikoo-core/ai-scroll-spec";
 import { isProcessAlive, JsonRpcPeer, LineTransport } from "@hikoo-core/ai-tide-core";
@@ -118,6 +118,42 @@ async function installFixtures(home: string, fixtures: Fixture[]) {
   }
   await writeFile(join(home, "registry.json"), JSON.stringify(registry));
 }
+
+test("an identity market uninstall keeps its scope and can remove an identity as the Market plugin", async t => {
+  const f = await sandbox(t), path = "hikoo.path-of-ai";
+  await installFixtures(f.home, [
+    { id: path, capability: "harness", method: "noop", ui: true, activate: "() => ({ methods: { noop() {} } })" },
+    { id: MARKET_PLUGIN_ID, capability: "market", privileges: ["market"], ui: true, method: "market.uninstall", activate: `ctx => ({ methods: {
+      "market.uninstall": async ({ localId }, caller) => ({ scope: caller?.marketCaller?.page,
+        result: await ctx.host.callCapability("hikoo.core", "identities.remove", { identity: localId }) }),
+    } })` },
+  ]);
+  await writeResource(f.home, "harness", "local", { id: "local", targetId: "fixture", entryPath: process.execPath });
+  await writeResource(f.home, "identity", "fixture", { harness: "local" });
+  await f.start();
+  const shell = await f.connect("shell");
+  const scope = { callerKind: "ui", callerId: path, windowKind: "embedded", expectedPluginVersion: "1.0.0" } as const;
+  const uninstall = (page: "identity" | "channel") => shell.call(MARKET_PLUGIN_ID, "market.uninstall",
+    { localId: "fixture", type: "identity_template" }, { ...scope, marketCaller: { page, document: "fixture" } });
+  await assert.rejects(uninstall("channel"), { code: "FORBIDDEN" });
+  await assert.rejects(shell.call("vortex.core", "identities.remove", { identity: "fixture" }, {
+    ...scope, callerId: MARKET_PLUGIN_ID,
+  }), { code: "FORBIDDEN" });
+  assert.deepEqual(await uninstall("identity"), { scope: "identity", result: { removed: true } });
+});
+
+test("failed adapter notices focus the adapter in the installed market", async t => {
+  const f = await sandbox(t), id = "vortex.adapter.broken-fixture", dir = join(f.root, "broken");
+  await mkdir(dir);
+  await writeFile(join(dir, "plugin.json"), JSON.stringify({ id, kind: "harness-adapter" }));
+  await (await f.start({ adapterPackages: [dir] })).ready;
+  const control = await f.connect("control");
+  const snapshot = await control.call("vortex.core", "notifications.list", {}) as NotificationCenterSnapshot;
+  const item = snapshot.items.find(item => item.code === "ADAPTER_LOAD_FAILED");
+  assert.ok(item);
+  const action = item.actions?.find(action => action.kind === "navigate");
+  assert.deepEqual(action?.payload, { pageId: "market", tab: "installed", itemId: id });
+});
 
 test("workspace service RPC and change events reach the host and both official lanes", { timeout: 15_000 }, async t => {
   const f = await sandbox(t), workspaceId = "project", rootPath = join(f.root, "ws");

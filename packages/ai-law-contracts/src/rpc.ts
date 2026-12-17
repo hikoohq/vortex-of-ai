@@ -67,7 +67,7 @@ export const HOST_MCP_BY_SCOPE = {
   relay: "hikoo-relay",
 } as const;
 export type HostMcpName = (typeof HOST_MCP_BY_SCOPE)[keyof typeof HOST_MCP_BY_SCOPE];
-export type MarketPage = "hand" | "secretary" | "templates" | "gate" | "harness" | "identity";
+export type MarketPage = "skill" | "mcp" | "hand" | "secretary" | "channel" | "templates" | "gate" | "harness" | "identity";
 export interface MarketCaller {
   readonly page: MarketPage;
   readonly document: string;
@@ -84,6 +84,7 @@ export const PRIVILEGED_CAPABILITIES: Readonly<Record<string, OfficialPrivilege>
 };
 export const isMarketBrowseMethod = (method: unknown) =>
   method === "market.list" || method === "market.preview" || method === "market.install";
+export const isMarketScopedMethod = (method: unknown) => isMarketBrowseMethod(method) || method === "market.uninstall";
 
 export function isMarketCaller(caller: RpcCallContext): boolean {
   const market = caller.marketCaller;
@@ -91,10 +92,10 @@ export function isMarketCaller(caller: RpcCallContext): boolean {
   if (caller.callerKind === "host") return caller.callerId === "host" && market.page === "harness";
   if (caller.callerKind !== "ui") return false;
   switch (caller.callerId) {
-    case "hikoo.hand-of-ai": return market.page === "hand";
-    case "hikoo.as-ai-has-written": return market.page === "secretary" || market.page === "templates";
+    case "hikoo.hand-of-ai": return market.page === "skill" || market.page === "mcp" || market.page === "hand";
+    case "hikoo.as-ai-has-written": return market.page === "secretary" || market.page === "channel" || market.page === "templates";
     case "hikoo.gate-of-ai": return market.page === "gate";
-    case "hikoo.path-of-ai": return market.page === "identity";
+    case "hikoo.path-of-ai": return market.page === "identity" || market.page === "harness";
     default: return false;
   }
 }

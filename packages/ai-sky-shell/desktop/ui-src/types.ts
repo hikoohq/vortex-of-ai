@@ -56,6 +56,7 @@ export type PluginLifecycleViewState =
   | "running"
   | "stopped"
   | "disabled"
+  | "disabled-revoked"
   | "error"
   | "load-error"
   | "available";
@@ -97,33 +98,6 @@ export interface PluginInventory {
   platformTarget: string;
   plugins: PluginInventoryItem[];
   trustedPublishers: TrustedPublisherRecord[];
-}
-
-export type PluginVerifyAction = "install" | "upgrade" | "reinstall" | "downgrade-blocked";
-export type PluginVerifyTrustStatus = "official" | "trusted" | "untrusted" | "official-key-missing";
-export type PluginVerifyDigestStatus = "matched" | "mismatch" | "pending-download" | "unreadable" | "skipped";
-
-export interface PluginVerifyResult {
-  ok: boolean;
-  sourceKind: "local" | "https" | "invalid";
-  sourceValid: boolean;
-  sourceError?: string;
-  signatureSource?: "inline" | "file" | "sibling";
-  signaturePath?: string;
-  signatureMissing?: boolean;
-  signatureError?: string;
-  signature?: ReleaseSignature;
-  targetCompatible?: boolean;
-  action?: PluginVerifyAction;
-  activeVersion?: string;
-  trustStatus?: PluginVerifyTrustStatus;
-  publisherFingerprint?: string;
-  signatureValid?: boolean;
-  digestStatus: PluginVerifyDigestStatus;
-  actualSha256?: string;
-  digestError?: string;
-  isOfficial?: boolean;
-  reasons: string[];
 }
 
 export interface MainSectionNavPayload {
@@ -389,16 +363,20 @@ export function normalizeFocusPayload(raw: unknown): ShellFocusPayload | null {
       : undefined;
   const opt = (value: unknown) => (typeof value === "string" && value.trim() ? value.trim() : undefined);
   const rawPageId = opt(input.pageId);
-  const tab = opt(input.tab);
+  const rawTab = opt(input.tab);
+  const legacySettingsPlugins = rawPageId === "settings" && rawTab === "plugins";
+  const tab = legacySettingsPlugins ? "installed" : rawTab;
   const legacyMarketEval =
-    rawPageId === "market" && (tab === "evaluate" || tab === "evaluation" || tab === "scenarios");
-  const legacyPathEval = rawPageId === "plugin-hikoo-path-of-ai" && tab === "evaluate";
-  const legacyPathPublish = rawPageId === "plugin-hikoo-path-of-ai" && tab === "publish";
-  const mappedPageId = legacyMarketEval || legacyPathEval
-    ? "evaluation"
-    : legacyPathPublish
-      ? "market"
-      : normalizeLegacyBookmarkPageId(rawPageId);
+    rawPageId === "market" && (rawTab === "evaluate" || rawTab === "evaluation" || rawTab === "scenarios");
+  const legacyPathEval = rawPageId === "plugin-hikoo-path-of-ai" && rawTab === "evaluate";
+  const legacyPathPublish = rawPageId === "plugin-hikoo-path-of-ai" && rawTab === "publish";
+  const mappedPageId = legacySettingsPlugins
+    ? "market"
+    : legacyMarketEval || legacyPathEval
+      ? "evaluation"
+      : legacyPathPublish
+        ? "market"
+        : normalizeLegacyBookmarkPageId(rawPageId);
   const targetPageId = mappedPageId || (rawSection ? pageIdForMainSection(rawSection) : undefined);
   if (!targetPageId) return null;
   const slot = slotForPageId(targetPageId);
@@ -490,30 +468,12 @@ export function fullPageTitle(pageId: string): string {
   return tr("sky.chrome.defaultTitle", "如AI所书");
 }
 
-export function formatFingerprint(hex?: string): string {
-  if (!hex) return "—";
-  const clean = hex.trim().toUpperCase();
-  return clean.match(/.{1,4}/g)?.join(":") ?? clean;
-}
-
-export function shortSha(sha?: string): string {
-  return sha ? `${sha.slice(0, 12)}…` : "—";
-}
-
 export function hasPluginIssue(item: PluginInventoryItem): boolean {
   return (
     item.state === "load-error" ||
     item.state === "error" ||
+    item.state === "disabled-revoked" ||
     item.signatureStatus === "invalid" ||
     item.signatureStatus === "untrusted-key"
   );
-}
-
-/** A channel plugin is whatever provides `channel.provider`; the ID prefix only covers older daemons. */
-export function isChannelPlugin(item: Pick<PluginInventoryItem, "id" | "capabilities">): boolean {
-  return item.capabilities?.includes("channel.provider") ?? item.id.startsWith("hikoo.channel-");
-}
-
-export function pluginDisplayName(item: PluginInventoryItem): string {
-  return tr(`sky.plugin.${item.id}`, item.name || item.id);
 }

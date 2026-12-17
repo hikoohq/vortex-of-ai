@@ -11,6 +11,7 @@ import semver from "semver";
 import {
   CHANNEL_PROVIDER_CAPABILITY,
   HARNESS_ADAPTER_CAPABILITY,
+  MARKET_PLUGIN_ID,
   conflict,
   failedPrecondition,
   forbidden,
@@ -46,6 +47,7 @@ export type {
 
 /** Channel plugins connect to third-party messaging services, so the app ships them but installs them only on request. */
 const onRequestOnly = (id: string) => id.startsWith("hikoo.channel-");
+const marketCenterProtected = () => forbidden("「插件与市场」中心为核心组件，不可停用或卸载");
 
 export interface PluginInventoryItem {
   id: string;
@@ -323,23 +325,25 @@ export class PluginInstaller {
       }
     }));
   }
-  /** Shipped releases of on-request plugins that are not installed, one per plugin. */
-  private async availableBundled() {
+  /** Shipped releases available for first install or explicit Market recovery. */
+  private async availableBundled(recoverMarket = false) {
     const available = new Map<string, { source: string; signature: ReleaseSignature }>();
     for (const directory of this.bundledDirs) {
       for (const { source, signature } of await this.bundledReleases(directory).catch(() => [])) {
-        if (signature && this.isOfficial(signature.pluginId) && onRequestOnly(signature.pluginId) &&
-          this.matchesTarget(signature.target) && !this.installedRecord(signature.pluginId) && !available.has(signature.pluginId))
-          available.set(signature.pluginId, { source, signature });
+        if (!signature || !this.isOfficial(signature.pluginId) || !this.matchesTarget(signature.target)) continue;
+        const id = signature.pluginId;
+        const eligible = recoverMarket ? id === MARKET_PLUGIN_ID : onRequestOnly(id) && !this.installedRecord(id);
+        if (eligible && !available.has(id)) available.set(id, { source, signature });
       }
     }
     return [...available.values()];
   }
-  /** Installs the shipped release of an on-request plugin at the user's request. */
+  /** Installs an on-request plugin or restores the Market center from its signed shipped release. */
   async installBundled(id: string) {
-    const release = (await this.availableBundled()).find(({ signature }) => signature.pluginId === id);
+    const recoverMarket = id === MARKET_PLUGIN_ID;
+    const release = (await this.availableBundled(recoverMarket)).find(({ signature }) => signature.pluginId === id);
     if (!release) throw notFound("No shipped release of this plugin is waiting to be installed.", { pluginId: id });
-    return this.install(release.source, release.signature);
+    return this.install(release.source, release.signature, false, recoverMarket ? "recover-bundled" : undefined);
   }
   private matchesTarget(target: string) {
     return target === "any" || target === platformTarget;
@@ -426,7 +430,7 @@ export class PluginInstaller {
         }));
       const active = versions.find((v) => v.active);
       const enabled = record?.enabled !== false;
-      if (!enabled && active && isValidPluginId(id) && this.matchesTarget(active.target))
+      if ((!enabled || !manifest) && active && isValidPluginId(id) && this.matchesTarget(active.target))
         manifest = await this.manifest(this.directory(id, active), id, active).catch(() => undefined);
       const registered = this.installedActive(id);
       const disabled = installedCommunity(registered) ? this.revocations.disabled(registered) : undefined;
@@ -641,6 +645,7 @@ export class PluginInstaller {
       this.onDeactivate?.(id);
       await this.throne.disableCommunityReleases(id, new Set(record.versions.map(row => this.directory(id, row))));
       await rm(join(this.throne.layout.pluginsDir, id), { recursive: true, force: true });
+      this.loadErrors.delete(id);
       return true;
     });
   }
@@ -675,8 +680,10 @@ export class PluginInstaller {
     if (await readJsonFile(join(dir, releaseMetadata))) throw invalidArgument("Reserved release metadata.");
     return m;
   }
-  async install(source: string, signature: ReleaseSignature, allowAdapter = false, bundledOrMarket?: boolean | MarketInstallPolicy) {
-    const bundled = bundledOrMarket === true;
+  async install(source: string, signature: ReleaseSignature, allowAdapter = false,
+    bundledOrMarket?: boolean | "recover-bundled" | MarketInstallPolicy) {
+    const recoverBundled = bundledOrMarket === "recover-bundled";
+    const bundled = bundledOrMarket === true || recoverBundled;
     const market = typeof bundledOrMarket === "object" ? bundledOrMarket : undefined;
     const signed = parseReleaseSignature(signature);
     if (!signed || !this.matchesTarget(signed.target))
@@ -706,8 +713,8 @@ export class PluginInstaller {
       const prior = Array.isArray(prev?.versions)
         ? prev.versions.find((r) => r.version === version && r.target === target)
         : undefined;
-      let refreshBundledOfficial = false;
-      if (bundled) {
+      let refreshBundledOfficial = recoverBundled && !!prior && prev?.activeVersion === version && prev.activeTarget === target;
+      if (bundled && !recoverBundled) {
         if (activeVersion && semver.gte(activeVersion, version)) {
           if (!this.isOfficial(id) || !prior || prev?.activeVersion !== version || prev.activeTarget !== target) return;
           if ((await readJsonFile<string[]>(this.dismissedFile, [])).includes(id)) return;
@@ -730,8 +737,8 @@ export class PluginInstaller {
         if (digest !== sha256) throw forbidden("Plugin archive digest mismatch.", { code: "PLUGIN_DIGEST_MISMATCH" });
         const release = community ?? { version, target, sha256 };
         const dest = this.directory(id, release);
-        const enabled = prev?.enabled !== false;
-        if (refreshBundledOfficial && prior?.sha256 === sha256) {
+        const enabled = recoverBundled || prev?.enabled !== false;
+        if (refreshBundledOfficial && !recoverBundled && prior?.sha256 === sha256) {
           const existingManifest = await this.manifest(dest, id, release).catch(() => undefined);
           if (existingManifest) {
             await writeJsonAtomic(join(dest, releaseMetadata), signed);
@@ -966,6 +973,7 @@ export class PluginInstaller {
     await stopping;
   }
   async setEnabled(id: string, enabled: boolean) {
+    if (id === MARKET_PLUGIN_ID && !enabled) throw marketCenterProtected();
     return this.queue(id).run(async () => {
       const record = this.mutableRecord(id);
       if (enabled === (record.enabled !== false)) return { id, enabled };
@@ -983,6 +991,11 @@ export class PluginInstaller {
     });
   }
   async uninstall(id: string) {
+    if (id === MARKET_PLUGIN_ID) throw marketCenterProtected();
+    if (communityId(id)) {
+      if (!await this.uninstallCommunity(id)) throw notFound("Plugin is not installed.", { pluginId: id });
+      return { id, removed: true };
+    }
     return this.queue(id).run(async () => {
       this.mutableRecord(id);
       await this.writer.run(async () => {

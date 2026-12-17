@@ -604,10 +604,10 @@ export function CatalogOnboardingWizard({
             <div className="hikoo-onboard-empty-grid" data-onboarding-empty="">
               <div className="hikoo-onboard-empty-box">
                 <h4>{tr("sky.onboarding.noAdaptersTitle", "还没有可用的「适配器」插件")}</h4>
-                <p>{tr("sky.onboarding.noAdaptersDesc", "Hikoo 靠「适配器」插件认出你电脑上的 AI 工具（每种工具对应一个）。请到「设置 → 插件管理」安装或启用适配器，再回来扫描。")}</p>
+                <p>{tr("sky.onboarding.noAdaptersDesc", "Hikoo 靠「适配器」插件认出你电脑上的 AI 工具（每种工具对应一个）。请到「插件与市场 → 已安装」安装或启用适配器，再回来扫描。")}</p>
                 <div className="hikoo-onboard-empty-actions">
-                  <Button size="small" variant="primary" onClick={onOpenPlugins}>
-                    {tr("sky.onboarding.openPlugins", "前往插件管理")}
+                  <Button size="small" variant="primary" onClick={() => onOpenPlugins()}>
+                    {tr("sky.onboarding.openPlugins", "前往插件与市场")}
                   </Button>
                 </div>
               </div>
@@ -691,7 +691,7 @@ export function CatalogOnboardingWizard({
                     <Button
                       size="small"
                       data-action="onboarding-open-gate"
-                      onClick={gateInstalled ? onOpenGate : onOpenPlugins}
+                      onClick={() => (gateInstalled ? onOpenGate() : onOpenPlugins())}
                     >
                       {gateInstalled
                         ? tr("sky.onboarding.openGate", "前往万径通 →")

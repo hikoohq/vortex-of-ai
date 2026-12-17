@@ -34,6 +34,22 @@ function RefreshCatalogIcon({ spinning }: { spinning: boolean }) {
   );
 }
 
+function renderSecretarySoulCard(item: MarketCatalogRow, en: boolean): ReactNode {
+  const p = item.type === "secretary_template" ? item.card_profile : undefined;
+  if (!p || (!p.soul_title && !p.soul_summary && !p.guidelines?.length)) return null;
+  return (
+    <div className="market-card-soul" aria-label={en ? "Secretary persona summary" : "秘书人格摘要"}>
+      {p.soul_title && <strong className="market-card-soul-title">{p.soul_title}</strong>}
+      {p.soul_summary && <p className="market-card-soul-persona">{p.soul_summary}</p>}
+      {p.guidelines && p.guidelines.length > 0 && (
+        <div className="market-card-soul-tags">
+          {p.guidelines.slice(0, 3).map((g, idx) => <span key={idx} className="market-card-soul-tag" title={g}>{g}</span>)}
+        </div>
+      )}
+    </div>
+  );
+}
+
 interface Props<T extends MarketCatalogRow> {
   title: string;
   catalog?: MarketRows<T>;
@@ -223,7 +239,7 @@ export function MarketCatalogList<T extends MarketCatalogRow>({
                 </span>}</>,
               summary: item.summary,
               showCompactSummary,
-              composition: cardComposition?.(item, en),
+              composition: cardComposition?.(item, en) ?? renderSecretarySoulCard(item, en),
               tags: [...new Set([...(bookmarks[item.id] ?? []), ...(item.categories ?? []), ...(item.tags ?? [])])],
               badge: item.source === "official" ? (en ? "Official" : "官方") : (en ? "Community" : "社区"),
               metrics: [{ label: en ? "Maintainer" : "维护者", value: item.owner_github || item.source },

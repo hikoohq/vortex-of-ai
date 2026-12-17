@@ -52,7 +52,6 @@ import {
 import { CatalogStatusBar, CatalogView } from "./CatalogView.js";
 import { EvaluationComingSoon } from "./EvaluationComingSoon.js";
 import { FeedbackView, type FeedbackDraftState } from "./FeedbackView.js";
-import { PluginsTabContainer } from "./PluginsPanelPortals.js";
 import { QuickFeedbackPanel, type QuickFeedbackLocalDraft } from "./QuickFeedbackPanel.js";
 import { RailFeedbackButton } from "./RailFeedbackButton.js";
 import {
@@ -140,7 +139,7 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
   const [tools, setTools] = useState<ToolEntry[]>([]);
   const [resources, setResources] = useState<ResourceItem[]>([]);
   const [pluginInventory, setPluginInventory] = useState<PluginInventory | null>(null);
-  const [pluginInventoryError, setPluginInventoryError] = useState("");
+  const [recoveringMarket, setRecoveringMarket] = useState(false);
   const [lastUpdated, setLastUpdated] = useState<Date | null>(null);
   const [hubError, setHubError] = useState("");
   const [activePageId, setActivePageId] = useState("catalog");
@@ -842,12 +841,10 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
               lastSignaturesRef.current.inventory = sig;
               setPluginInventory(nextInv);
             }
-            setPluginInventoryError("");
           } else if (invRes.status === "rejected") {
             dirtyFlagsRef.current.inventory = true;
             const msg = formatVortexError(invRes.reason);
             if (hadInventory) manualErrors.push(msg);
-            else setPluginInventoryError(msg);
           }
         }
         if (scope.manual && manualErrors.length > 0) {
@@ -945,7 +942,7 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
 
   flushDirtyForPageRef.current = (pageId: string) => {
     const needResources = pageId === "catalog" && dirtyFlagsRef.current.resources;
-    const needInventory = (pageId === "catalog" || pageId === "settings") && dirtyFlagsRef.current.inventory;
+    const needInventory = (pageId === "catalog" || pageId === "market") && dirtyFlagsRef.current.inventory;
     if (needResources || needInventory) {
       scheduleRefresh({ resources: needResources, inventory: needInventory }, true);
     }
@@ -1017,11 +1014,29 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
     void bookRef.current?.selectPage(pageId, true);
   }, [dispatchFocusForPage]);
 
-  const handleOpenSettingsPlugins = useCallback(() => {
-    if (!initializedLandingRef.current) userNavigatedRef.current = true;
-    setSettingsTab("plugins");
-    void bookRef.current?.selectPage("settings", true);
-  }, []);
+  const handleOpenMarketInstalled = useCallback((itemId?: string) => {
+    const id = typeof itemId === "string" && itemId.trim() ? itemId.trim() : undefined;
+    handleGotoPage("market", { tab: "installed", ...(id ? { itemId: id } : {}) });
+  }, [handleGotoPage]);
+
+  const handleRecoverMarket = useCallback(async () => {
+    if (!bridge || recoveringMarket) return;
+    setRecoveringMarket(true);
+    try {
+      await bridge.invoke("throne.plugins.installBundled", { id: "hikoo.market" });
+      toast.push({
+        id: "sky-recover-market-ok",
+        tone: "ok",
+        text: tr("sky.chrome.restoreMarketOk", "已恢复随壳内置「插件与市场」中心，正在重新载入…"),
+      });
+      await runRefresh({ tools: true, inventory: true, resources: false });
+      await retryView("market", toolsRef.current);
+    } catch (error) {
+      toast.push({ id: "sky-recover-market-err", tone: "error", text: formatVortexError(error) });
+    } finally {
+      setRecoveringMarket(false);
+    }
+  }, [bridge, recoveringMarket, retryView, runRefresh, toast]);
 
   const handleOpenSettingsHarness = useCallback(() => {
     if (!initializedLandingRef.current) userNavigatedRef.current = true;
@@ -1345,9 +1360,15 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
     }
   });
   useUiEvent("throne.plugin.updated", () => {
-    const onInventoryPage = activePageRef.current === "catalog" || activePageRef.current === "settings";
+    const onInventoryPage = activePageRef.current === "catalog" || activePageRef.current === "market";
     if (!onInventoryPage) dirtyFlagsRef.current.inventory = true;
     scheduleRefresh({ tools: true, inventory: onInventoryPage });
+  });
+  useUiEvent<{ action?: string; pluginId?: string }>("shell.plugins.changed", () => {
+    scheduleRefresh({ tools: true, inventory: true }, true);
+  });
+  useUiEvent("throne.community.revoked", () => {
+    scheduleRefresh({ tools: true, inventory: true }, true);
   });
   useUiEvent("throne.disconnected", () => setServiceOffline(true));
   const syncUpdateNotification = useCallback(
@@ -1453,11 +1474,11 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
     void syncHostTerminalCount();
     void syncNotificationUnread();
     const onCatalog = activePageRef.current === "catalog";
-    const onSettings = activePageRef.current === "settings";
+    const onMarket = activePageRef.current === "market";
     scheduleRefresh({
       tools: true,
       resources: onCatalog,
-      inventory: onCatalog || onSettings,
+      inventory: onCatalog || onMarket,
     });
   });
 
@@ -1465,6 +1486,23 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
     () => (pluginInventory?.plugins ?? []).filter(hasPluginIssue).length,
     [pluginInventory],
   );
+
+  useEffect(() => {
+    const btn = document.getElementById("tab-market");
+    if (!btn) return;
+    let badge = btn.querySelector<HTMLElement>(".sky-bookmark-badge");
+    if (pluginErrorCount > 0) {
+      if (!badge) {
+        badge = document.createElement("span");
+        badge.className = "sky-bookmark-badge sky-bookmark-badge--alert";
+        btn.append(badge);
+      }
+      badge.textContent = "!";
+      badge.setAttribute("aria-label", tr("sky.catalog.needsAttention", "有异常需要处理"));
+    } else if (badge) {
+      badge.remove();
+    }
+  }, [pluginErrorCount, bookSignature, locale]);
 
   const pathInstalled = useMemo(() => {
     const pathSlot = slotForPageId("plugin-hikoo-path-of-ai");
@@ -1486,7 +1524,7 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
               cliRunningCount={cliRunningCount}
               onRefresh={() => void refresh(true)}
               onGotoPage={handleGotoPage}
-              onOpenSettingsPlugins={handleOpenSettingsPlugins}
+              onOpenMarketInstalled={handleOpenMarketInstalled}
               onOpenSettingsHarness={handleOpenSettingsHarness}
               onOpenTool={handleOpenTool}
             />
@@ -1560,16 +1598,6 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
                   selectedHarnessId ? { action: "scan-complete", selectedHarnessId } : undefined,
                 )
               }
-              pluginsContent={
-                <PluginsTabContainer
-                  drawerHost={slots.settingsPanel}
-                  active={activePageId === "settings" && settingsTab === "plugins"}
-                  inventory={pluginInventory}
-                  inventoryError={pluginInventoryError}
-                  hubError={hubError}
-                  onRefresh={() => void refresh(true)}
-                />
-              }
             />
           </SurfaceScopeProvider>,
           slots.settingsContent,
@@ -1592,7 +1620,9 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
               hasViews={Boolean(views)}
               loadError={loadError}
               onOpenTool={handleOpenTool}
-              onOpenPlugins={handleOpenSettingsPlugins}
+              onOpenPlugins={() => handleOpenMarketInstalled()}
+              onRecoverMarket={slot.pageId === "market" ? () => void handleRecoverMarket() : undefined}
+              recoveringMarket={recoveringMarket}
               onRetry={() => void retryView(slot.pageId, toolsRef.current)}
             />,
             host,

@@ -754,6 +754,7 @@ function createMockIdentityBridge(): { bridge: UiBridge } {
           syncUsedBy();
           return copied as TResult;
         }
+        case "identities.remove":
         case "core.identities.remove": {
           const id = String(params?.identity ?? "");
           identities = identities.filter((i) => i.default || i.ref.identity !== id);

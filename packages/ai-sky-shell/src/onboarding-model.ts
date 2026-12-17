@@ -449,7 +449,7 @@ export function buildOnboardingScenarioNavigation({ scenario, selectedHarnessId,
   const section = scenario === "browse-templates" ? "templates" : "secretary";
   const pageId = "written-" + section as "written-templates" | "written-secretary";
   if (!installedPageIds.has(pageId)) {
-    return { pageId: "settings", focus: { tab: "plugins" }, requiresPluginInstall: true, missingPluginPageId: pageId };
+    return { pageId: "market", focus: { tab: "installed" }, requiresPluginInstall: true, missingPluginPageId: pageId };
   }
   return { pageId, focus: { ...focus, section } };
 }

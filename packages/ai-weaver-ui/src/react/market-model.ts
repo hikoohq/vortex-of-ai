@@ -28,7 +28,7 @@ export interface MarketCatalogRow {
   revocation?: MarketRevocation;
   local_status?: "installed" | "updatable";
   local_copies?: number;
-  card_profile?: { kind?: string; avatar?: string; identity_name?: string };
+  card_profile?: { kind?: string; avatar?: string; identity_name?: string; soul_title?: string; soul_summary?: string; guidelines?: readonly string[] };
 }
 
 export interface MarketRows<T extends MarketCatalogRow = MarketCatalogRow> {
@@ -38,12 +38,12 @@ export interface MarketRows<T extends MarketCatalogRow = MarketCatalogRow> {
 }
 
 export const marketTypeLabels: Record<string, string> = {
-  skill: "Skill", mcp: "MCP", identity_template: "身份模板", group_template: "项目组模板",
-  secretary_template: "秘书模板", provider_preset: "供应商预设", harness_adapter: "Harness 适配器", channel: "渠道",
+  system_plugin: "系统功能插件", skill: "Skill", mcp: "MCP", identity_template: "身份模板", group_template: "项目组模板",
+  secretary_template: "秘书模板", provider_preset: "模型供应商预设", harness_adapter: "AI 引擎适配器", channel: "外部渠道",
 };
 const englishTypes: Record<string, string> = {
-  skill: "Skill", mcp: "MCP", identity_template: "Identity template", group_template: "Group template",
-  secretary_template: "Secretary template", provider_preset: "Provider preset", harness_adapter: "Harness adapter", channel: "Channel",
+  system_plugin: "System plugin", skill: "Skill", mcp: "MCP", identity_template: "Identity template", group_template: "Group template",
+  secretary_template: "Secretary template", provider_preset: "Provider preset", harness_adapter: "AI engine adapter", channel: "External channel",
 };
 
 export function marketTypeName(type: string, english = false): string {
@@ -62,7 +62,8 @@ function values(item: MarketCatalogRow): Record<string, readonly string[]> {
 function matchesMarketQuery(item: MarketCatalogRow, options: Record<string, readonly string[]>, query: string): boolean {
   if (!query) return true;
   return [item.name, item.id, item.summary, item.owner_github, item.type, marketTypeName(item.type),
-    marketTypeName(item.type, true), ...options.category, ...options.tag].join(" ").toLocaleLowerCase().includes(query);
+    marketTypeName(item.type, true), item.card_profile?.soul_title, item.card_profile?.soul_summary,
+    ...(item.card_profile?.guidelines ?? []), ...options.category, ...options.tag].join(" ").toLocaleLowerCase().includes(query);
 }
 
 function filterMarketItemsExcluding<T extends MarketCatalogRow>(

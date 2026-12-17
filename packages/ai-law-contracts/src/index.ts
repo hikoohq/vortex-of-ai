@@ -21,6 +21,7 @@ export * from "./network.js";
 export * from "./proxy-node-options.js";
 export * from "./tags.js";
 export * from "./market.js";
+export * from "./soul-summary.js";
 export * from "./platform.js";
 export * from "./identities.js";
 export * from "./terminal.js";

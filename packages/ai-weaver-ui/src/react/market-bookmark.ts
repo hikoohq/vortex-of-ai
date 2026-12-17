@@ -3,11 +3,13 @@ import type { MarketCatalogRow, MarketRows } from "./market-model.js";
 import type { MarketInstaller, MarketInstallResult, MarketPreview, MarketRelease } from "./market-preview-model.js";
 
 export const bookmarkMarkets = {
-  hand: { types: ["skill", "mcp"], title: "Skill 与 MCP 市场", en: "Skill and MCP market" },
-  secretary: { types: ["secretary_template", "channel"], title: "秘书模板市场", en: "Secretary template market" },
+  skill: { types: ["skill"], title: "Skill 市场", en: "Skill market" },
+  mcp: { types: ["mcp"], title: "MCP 市场", en: "MCP market" },
+  secretary: { types: ["secretary_template"], title: "秘书模板市场", en: "Secretary template market" },
+  channel: { types: ["channel"], title: "外部渠道市场", en: "External channel market" },
   templates: { types: ["group_template"], title: "项目组模板市场", en: "Group template market" },
   gate: { types: ["provider_preset"], title: "模型供应商市场", en: "Model provider market" },
-  harness: { types: ["harness_adapter"], title: "Harness 适配器市场", en: "Harness adapter market" },
+  harness: { types: ["harness_adapter"], title: "AI 引擎适配器市场", en: "AI engine adapter market" },
   identity: { types: ["identity_template"], title: "身份模板市场", en: "Identity template market" },
 } as const;
 export type MarketBookmark = keyof typeof bookmarkMarkets;
@@ -19,23 +21,78 @@ interface BookmarkClient extends MarketInstaller {
   list(refresh: boolean): Promise<BookmarkCatalog>;
 }
 
-/** Type filters narrow the display. The shell and Path authenticate and authorize each request. */
+export interface LocalPluginInventoryRow {
+  id: string; name?: string; description?: string; kind?: string;
+  source: "installed" | "bundled" | "available"; enabled?: boolean;
+  activeVersion?: string; installedVersions?: readonly { version: string }[];
+  signatureStatus?: string; publisher?: string; loadError?: string;
+}
+
+const nativePluginIdForRow = (item: MarketCatalogRow, expectedType: "channel" | "harness_adapter") =>
+  `${expectedType === "channel" ? "hikoo.channel-" : "vortex.adapter."}${item.id.replace(/^(?:channels|harness-adapters)\//, "")}`;
+
+const localPluginSummary = (plugin: LocalPluginInventoryRow) =>
+  [plugin.description?.trim(), plugin.loadError || (plugin.enabled === false ? "已停用 / Disabled" : "")].filter(Boolean).join(" · ") || plugin.id;
+
+/** Type filters narrow the display. The shell and Market authenticate and authorize each request. */
 export function bookmarkMarketClient(bridge: UiBridge, bookmark: MarketBookmark): BookmarkClient {
   const types: readonly string[] = bookmarkMarkets[bookmark].types;
-  function call<T>(method: "market.list" | "market.preview" | "market.install", params: Record<string, unknown>): Promise<T> {
-    if (bookmark === "harness") {
-      return bridge.invoke<T>("throne.callCapability", { capability: "market", method, params });
-    }
-    return bridge.invoke<T>(method, params);
-  }
+  const localType = bookmark === "channel" ? "channel" : bookmark === "harness" ? "harness_adapter" : undefined;
+  const localPlugins = new Map<string, LocalPluginInventoryRow>();
+  const call = <T,>(method: "market.list" | "market.preview" | "market.install", params: Record<string, unknown>): Promise<T> =>
+    bridge.invoke<T>(method, params);
   return {
     async list(refresh) {
-      const catalog = await call<BookmarkCatalog>("market.list", { types: [...types], refresh });
-      const items = catalog.items.filter(item => types.includes(item.type));
+      const [catalogRes, inv] = await Promise.all([
+        call<BookmarkCatalog>("market.list", { types: [...types], refresh }).catch((error) => ({ error })),
+        localType ? bridge.invoke<{ plugins?: readonly LocalPluginInventoryRow[] }>("market.plugin.inventory", { expectedType: localType }).catch(() => ({ plugins: [] })) : undefined,
+      ]);
+      const plugins = inv?.plugins ?? [];
+      if ("error" in catalogRes && plugins.length === 0) throw catalogRes.error;
+      const catalog: BookmarkCatalog = "error" in catalogRes ? { catalog_revision: 0, items: [], releases: [] } : catalogRes;
+      const items = catalog.items.filter(item => types.includes(item.type)).map(item => ({ ...item }));
       const ids = new Set(items.map(item => item.id));
-      return { ...catalog, items, releases: catalog.releases.filter(release => ids.has(release.id)) };
+      const releases = catalog.releases.filter(release => ids.has(release.id));
+      localPlugins.clear();
+      if (localType && plugins.length > 0) {
+        const byNative = new Map(items.map(item => [nativePluginIdForRow(item, localType), item]));
+        for (const plugin of plugins) {
+          const matched = byNative.get(plugin.id);
+          if (matched) { if (plugin.source !== "available" && !matched.local_status) { matched.local_status = "installed"; matched.local_copies = 1; } continue; }
+          const id = `plugin:${plugin.id}`, installed = plugin.source !== "available", version = plugin.activeVersion || plugin.installedVersions?.[0]?.version || "0.0.0";
+          const tags = [installed ? "bundled" : "available", ...(plugin.enabled === false ? ["disabled"] : []), ...(plugin.loadError ? ["error"] : [])];
+          localPlugins.set(id, plugin);
+          items.push({
+            id, version, commit_sha: "local", content_sha256: "", type: localType, name: plugin.name || plugin.id,
+            summary: localPluginSummary(plugin), source: plugin.publisher === "official" ? "official" : "community",
+            owner_github: plugin.publisher === "official" ? "hikoo" : undefined, tags, ...(installed ? { local_status: "installed" as const, local_copies: 1 } : {}),
+          });
+          releases.push({ id, version, commit_sha: "local", content_sha256: "" });
+        }
+      }
+      return { ...catalog, items, releases };
     },
-    preview: request => call<MarketPreview>("market.preview", { ...request }),
+    preview: async (request) => {
+      const plugin = localType ? localPlugins.get(request.id) : undefined;
+      if (!plugin || !localType) return call<MarketPreview>("market.preview", { ...request });
+      const version = plugin.activeVersion || plugin.installedVersions?.[0]?.version || request.version;
+      const installed = plugin.source !== "available";
+      const target = {
+        id: request.id, version, commit: "local", name: plugin.name || plugin.id, type: localType,
+        content_sha256: "", dependency_lock: [], publishedPurpose: localPluginSummary(plugin),
+        source: (plugin.publisher === "official" ? "official" : "community") as "official" | "community",
+        targets: [{ kind: "plugin", id: plugin.id }],
+        pluginRelease: {
+          pluginId: plugin.id, version, target: "any", archiveSha256: "",
+          ...(installed ? { activeVersion: version } : {}), signatureValid: true, targetCompatible: true,
+        },
+      };
+      return {
+        pin: { id: request.id, version, commit: "local" }, catalog_revision: 0, previewId: `local:${plugin.id}`,
+        ready: false, packages: [target], target, gateways: [], changes: [], harnesses: [], reviews: [],
+        issues: installed ? [] : [{ code: "BUNDLED_AVAILABLE", message: "该随壳内置插件尚未安装，请前往「插件与市场 → 发现」一键安装。" }],
+      };
+    },
     install: request => call<MarketInstallResult>("market.install", { ...request }),
   };
 }

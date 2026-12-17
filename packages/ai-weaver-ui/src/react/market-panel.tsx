@@ -16,11 +16,16 @@ interface Props {
   onInstalled: (result: Extract<MarketInstallResult, { ok: true }>) => void | Promise<void>;
   onViewLocal?: (target: MarketTarget, pkg?: MarketPackage) => void;
   onUninstallLocal?: (target: MarketTarget, options?: { removeBrowsers?: boolean }) => Promise<void>;
+  onBack?: () => void;
+  backLabel?: string;
+  surface?: "embedded" | "standalone";
+  onManageInstalledFallback?: (itemId?: string) => void;
   renderPostInstallActions?: (pkg: MarketPackage) => ReactNode;
 }
 
 const publishMetaByBookmark: Partial<Record<MarketBookmark, { mode: string; returnPageId: string }>> = {
-  hand: { mode: "skill", returnPageId: "plugin-hikoo-hand-of-ai" },
+  skill: { mode: "skill", returnPageId: "plugin-hikoo-hand-of-ai" },
+  mcp: { mode: "mcp", returnPageId: "plugin-hikoo-hand-of-ai" },
   gate: { mode: "provider_preset", returnPageId: "plugin-hikoo-gate-of-ai" },
   identity: { mode: "identity", returnPageId: "plugin-hikoo-path-of-ai" },
   templates: { mode: "group_template", returnPageId: "written-templates" },
@@ -57,9 +62,9 @@ export function MarketPanel(props: Props) {
   return <BookmarkPanel key={props.bookmark} {...props} active={props.active && visible}/>;
 }
 
-function BookmarkPanel({ bookmark, active, onInstalled, onViewLocal, onUninstallLocal, renderPostInstallActions }: Props) {
+function BookmarkPanel({ bookmark, active, onInstalled, onViewLocal, onUninstallLocal, onBack, backLabel, surface: surfaceProp, onManageInstalledFallback, renderPostInstallActions }: Props) {
   const bridge = useUiBridge();
-  const surface = useHostSurface();
+  const surface = useHostSurface(surfaceProp);
   const en = useUiLocale().startsWith("en");
   const toast = usePaperToast();
   const client = useMemo(() => bridge && bookmarkMarketClient(bridge, bookmark), [bookmark, bridge]);
@@ -182,13 +187,29 @@ function BookmarkPanel({ bookmark, active, onInstalled, onViewLocal, onUninstall
       if (typeof document !== "undefined") document.removeEventListener("visibilitychange", onFocus);
     };
   }, [active, client]);
+  useUiEvent("shell.plugins.changed", () => {
+    if (bookmark === "channel" || bookmark === "harness") setRefresh(n => n + 1);
+  });
   const selectKey = selection && JSON.stringify([selection.id, selection.version, selection.commit]);
   const versions = catalog?.releases.filter(r => r.id === selection?.id) ?? [];
   const selectedRelease = selection && (versions.find(r => sameMarketPin(marketPin(r), selection))
     ?? catalog?.items.find(i => sameMarketPin(marketPin(i), selection)));
-  const distinctTypes = useMemo(() => new Set((catalog?.items ?? []).map((item) => item.type)), [catalog?.items]);
-  const quickField = distinctTypes.size > 1 ? "type" : "category";
   const publishMeta = surface === "standalone" ? undefined : publishMetaByBookmark[bookmark];
+  const notifyStandaloneManage = useCallback((itemId?: string) => {
+    if (onManageInstalledFallback) { onManageInstalledFallback(itemId); return; }
+    toast.push({
+      id: "market-standalone-manage",
+      tone: "info",
+      text: en
+        ? "Standalone window: open Plugins & Market → Installed in the main Hikoo app to manage all plugins."
+        : "当前为独立应用窗口，请在 Hikoo 主应用的「插件与市场 → 已安装」中统一管理。",
+    });
+  }, [en, onManageInstalledFallback, toast]);
+  const openManageInstalled = useCallback((itemId?: string) => {
+    if (surface === "standalone" || !bridge) { notifyStandaloneManage(itemId); return; }
+    void bridge.invoke("shell.navigate", { pageId: "market", tab: "installed", ...(itemId ? { itemId } : {}) })
+      .catch(() => notifyStandaloneManage(itemId));
+  }, [bridge, notifyStandaloneManage, surface]);
   const openMarketPublish = (actionMode: string, itemId?: string) => {
     if (!bridge || !publishMeta) return;
     void bridge.invoke("shell.navigate", {
@@ -218,19 +239,26 @@ function BookmarkPanel({ bookmark, active, onInstalled, onViewLocal, onUninstall
     setSelection(undefined);
   }, []);
   const unavailable = !bridge ? (en ? "Desktop connection unavailable." : "无法连接桌面后台服务。") : (catalog ? "" : error);
-  return <MarketCatalogList title={en ? scope.en : scope.title} catalog={catalog} quickField={quickField}
+  return <MarketCatalogList title={en ? scope.en : scope.title} catalog={catalog} quickField="category"
     loading={loading} busy={busy} error={unavailable} selectionKey={selectKey} selectedId={selection?.id}
-    actions={publishMeta && bridge ? (
-      <Button size="small" disabled={busy} onClick={() => openMarketPublish(publishMeta.mode)}>
-        {en ? "Publish / Update" : "发布 / 更新"}
+    actions={<>
+      {onBack && <Button size="small" variant="quiet" data-action="market-back" disabled={busy} onClick={onBack}>{backLabel ?? (en ? "← Back" : "← 返回")}</Button>}
+      <Button size="small" variant="quiet" data-action="market-manage-installed" disabled={busy} onClick={() => openManageInstalled()}>
+        {en ? "Manage installed ↗" : "管理已安装 ↗"}
       </Button>
-    ) : undefined}
+      {publishMeta && bridge && (
+        <Button size="small" disabled={busy} onClick={() => openMarketPublish(publishMeta.mode)}>
+          {en ? "Publish / Update" : "发布 / 更新"}
+        </Button>
+      )}
+    </>}
     onRefresh={() => { manualRefreshRef.current = true; setRefresh(n => n + 1); }} onOpen={handleOpenRow} onClearSelection={handleClearSelection}
     detail={selection && selectedRelease && <MarketInstallPanel key={selectKey} pin={selection} versions={versions}
       expectedDigest={selectedRelease.content_sha256} installer={client} active={active} onSelect={handleSelectVersion}
       onBusy={setBusy} onDirtyChange={handleDirtyChange} onCancel={handleClearSelection}
       onInstalled={async (result) => { await onInstalled(result); setRefresh(n => n + 1); }}
       onViewLocal={onViewLocal}
+      onManageInstalled={openManageInstalled}
       onUninstallLocal={onUninstallLocal ? async (target, opts) => { await onUninstallLocal(target, opts); setRefresh(n => n + 1); } : undefined}
       renderInstalledActions={publishMeta && bridge ? ({ target }) => {
         const revMode = revisionModeForTargetKind(target.kind);

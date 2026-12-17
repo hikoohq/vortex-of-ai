@@ -29,7 +29,14 @@ export function HarnessPage({ surface, active = true, onChanged }: HarnessPagePr
     {
       id: "installed",
       label: tr("sky.harness.tabInstalled", "已登记安装"),
-      content: <HarnessManagerPanel active={active && activeTab === "installed"} onChanged={onChanged} refreshKey={refreshKey} />,
+      content: (
+        <HarnessManagerPanel
+          active={active && activeTab === "installed"}
+          onChanged={onChanged}
+          onOpenMarket={() => setActiveTab("market")}
+          refreshKey={refreshKey}
+        />
+      ),
     },
     {
       id: "market",
@@ -38,9 +45,19 @@ export function HarnessPage({ surface, active = true, onChanged }: HarnessPagePr
         <MarketPanel
           bookmark="harness"
           active={active && activeTab === "market"}
+          onBack={() => setActiveTab("installed")}
           onViewLocal={() => {
             setActiveTab("installed");
             setRefreshKey(n => n + 1);
+          }}
+          onUninstallLocal={async target => {
+            if (!bridge || target.kind !== "plugin") return;
+            await bridge.invoke("market.plugin.uninstall", {
+              pluginId: target.id,
+              expectedType: "harness_adapter",
+            });
+            setRefreshKey(n => n + 1);
+            onChanged?.();
           }}
           onInstalled={async result => {
           const release = result.target.pluginRelease;

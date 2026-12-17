@@ -444,53 +444,8 @@ body {
   padding: clamp(0.75rem, 2.2cqw, 1.4rem) clamp(0.9rem, 2.8cqw, 2.25rem) 0;
 }
 
-/* Plugin Install / Trust Drawers & Version Rows */
-.hikoo-drawer-body { display: grid; gap: 16px; max-width: 44rem; }
-.hikoo-target-card { display: grid; gap: 8px; padding: 12px 14px; border: 1px solid var(--sp-line-strong); border-radius: var(--sp-radius-m); background: var(--sp-paper-raised); }
-.hikoo-secret-row-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
-.hikoo-plugin-desc { margin: 0; font-size: var(--sp-text-data-small); line-height: 1.45; color: var(--sp-ink-2); }
-.hikoo-mode-switch { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
-.hikoo-pill-kind {
-  display: inline-flex;
-  align-items: center;
-  padding: 1px 7px;
-  border-radius: 99px;
-  background: var(--sp-tag-bg);
-  color: var(--sp-tag-ink);
-  font-family: var(--sp-font-mono);
-  font-size: var(--sp-text-data-tiny);
-  font-weight: 500;
-  text-transform: uppercase;
-  letter-spacing: 0.03em;
-}
-.hikoo-drawer-status:empty { display: none; }
-.hikoo-plugin-badges,
-.hikoo-sig-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
-
-.hikoo-version-list { display: grid; gap: 6px; }
-.hikoo-version-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 8px 10px; border: 1px solid var(--sp-line); border-radius: var(--sp-radius-s); background: var(--sp-paper-raised); }
-.hikoo-version-row.is-active { border-color: var(--sp-line-gold, var(--sp-line-strong)); background: var(--sp-pane-tint); }
-.hikoo-version-info { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; min-width: 0; user-select: text; -webkit-user-select: text; }
-.hikoo-version-sha { font-size: var(--sp-text-data-tiny); color: var(--sp-ink-3); }
-.hikoo-version-end { flex: none; }
-
-.hikoo-file-row { display: flex; align-items: center; gap: 8px; }
-.hikoo-file-row .sp-input { flex: 1 1 auto; min-width: 0; }
-.hikoo-textarea { width: 100%; resize: vertical; font-size: var(--sp-text-data-small); line-height: 1.4; }
-.hikoo-verify-bar { display: flex; justify-content: flex-start; }
 .hikoo-checkbox-row { display: flex; align-items: flex-start; gap: 8px; font-size: var(--sp-text-data-small); color: var(--sp-ink-2); cursor: pointer; }
 .hikoo-checkbox-row input { margin-top: 2px; }
-.hikoo-trust-section { display: grid; gap: 8px; }
-
-@container sld-detail (max-width: 480px) {
-  .hikoo-version-row { flex-direction: column; align-items: flex-start; }
-  .hikoo-file-row { flex-direction: column; align-items: stretch; }
-}
-
-@media (max-width: 639px) {
-  .hikoo-version-row { flex-direction: column; align-items: flex-start; }
-  .hikoo-file-row { flex-direction: column; align-items: stretch; }
-}
 
 /* Borderless high-efficiency chrome tokens (shared across desktop & narrow) */
 :root[data-sp-frame="borderless"] #panel-catalog::before {
@@ -2274,6 +2229,20 @@ body {
 /* Keep comfortable bookmark height from shell.css with smooth vertical scrolling on shorter viewports. */
 .capability-tabs {
   scroll-padding-block: 6px;
+}
+
+.capability-tabs button#tab-market span:not(.sky-bookmark-badge) {
+  white-space: normal;
+  text-wrap: balance;
+  line-height: 1.14;
+}
+
+.capability-tabs button#tab-market .sky-bookmark-badge--alert {
+  position: absolute;
+  top: 4px;
+  right: 5px;
+  margin-left: 0;
+  background: var(--sp-tone-error, var(--sp-seal));
 }
 
 .hikoo-evaluation-cs-page {

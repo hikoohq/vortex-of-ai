@@ -15,7 +15,7 @@ import {
   failedPrecondition,
   invalidArgument,
   isMarketCaller,
-  isMarketBrowseMethod,
+  isMarketScopedMethod,
   isValidPluginId,
   CORE_QUOTA_CHANGED_EVENT,
   GATEWAY_AUTH_CHANGED_EVENT,
@@ -409,7 +409,10 @@ export async function startThroneDaemon(
     const notify = (operation: Promise<unknown>) => {
       void operation.catch(error => console.error("[throne:daemon] Could not update notifications:", error));
     };
-    const adapterLoadFailed = (id: string) => notify(notifications.system("ADAPTER_LOAD_FAILED", id, "Adapter could not load", id));
+    const pluginNotice = (code: string, title: string, id: string) => notify(notifications.system(code, id, title, id, [
+      { kind: "navigate", label: "插件与市场 → 已安装", payload: { pageId: "market", tab: "installed", itemId: id } },
+    ]));
+    const adapterLoadFailed = (id: string) => pluginNotice("ADAPTER_LOAD_FAILED", "Adapter could not load", id);
     const adapterLoadResolved = (id: string) => notify(notifications.resolve("system:ADAPTER_LOAD_FAILED:" + id));
     runtime.onEvent(HOST_MCP_STALE_EVENT, raw => {
       const { items } = raw as { items: HostMcpStaleStatus[] };
@@ -428,7 +431,7 @@ export async function startThroneDaemon(
     });
     runtime.onEvent("throne.community.revoked", raw => {
       const { pluginId } = raw as { pluginId: string };
-      notify(notifications.system("PLUGIN_REVOKED", pluginId, "Plugin revoked", pluginId));
+      pluginNotice("PLUGIN_REVOKED", "Plugin revoked", pluginId);
     });
     const sessionHistory = new SessionHistory(paths.home, paths.privateRoot, vault, chase,
       (caller, privilege) => caller.callerKind === "plugin" && authority.hasPrivilege(caller.callerId, privilege),
@@ -632,7 +635,7 @@ export async function startThroneDaemon(
         const c = p.window as (RpcCallContext & { webContentsId?: number }) | undefined;
         const terminalPeer = { connectionId, webContentsId: Number.isSafeInteger(c?.webContentsId) ? c!.webContentsId : undefined };
         const targetId = typeof p.id === "string" ? p.id : undefined;
-        const scoped = Boolean(c && targetId && isMarket(targetId) && isMarketBrowseMethod(p.method) && isMarketCaller(c));
+        const scoped = Boolean(c && targetId && isMarket(targetId) && isMarketScopedMethod(p.method) && isMarketCaller(c));
         if (c?.marketCaller && !scoped) throw forbidden("Invalid Marketplace delegation.");
         if (!c || (c.callerKind === "host" && c.callerId === "host"))
           return { callerId: "host", callerKind: "host", windowKind: c?.windowKind === "standalone" ? "standalone" : "host",

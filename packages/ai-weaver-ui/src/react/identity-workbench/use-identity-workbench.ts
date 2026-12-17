@@ -876,7 +876,7 @@ export function useIdentityWorkbenchController(options: {
       setRemoveError(null);
       try {
         const parentId = getIdentityParentHarnessId(removeTarget);
-        await bridge.invoke("core.identities.remove", {
+        await bridge.invoke("identities.remove", {
           identity: removeTarget.ref.identity,
           removeBrowsers,
         });

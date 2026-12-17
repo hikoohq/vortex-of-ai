@@ -1,7 +1,10 @@
 import * as assert from "node:assert/strict";
 import { test } from "node:test";
 import type { UiBridge } from "@hikoo-core/ai-law-contracts";
+import { i18n } from "../i18n.js";
+import { formatVortexError } from "./errors.js";
 import { bookmarkMarketClient, bookmarkMarkets, type MarketBookmark } from "./market-bookmark.js";
+import { resolveNotificationActionLabel } from "./notification-center.js";
 import {
   filterMarketItems,
   marketFilters,
@@ -20,17 +23,26 @@ const items = types.map(type => ({
 }));
 const catalog = { items, releases: items, catalog_revision: 4, taxonomy: {} };
 
-test("each bookmark lists and filters its own published categories and history", async () => {
+test("each bookmark lists and filters its own single published category and history directly via bridge.invoke", async () => {
+  assert.deepEqual(
+    Object.keys(bookmarkMarkets).sort(),
+    ["channel", "gate", "harness", "identity", "mcp", "secretary", "skill", "templates"],
+  );
   for (const [id, scope] of Object.entries(bookmarkMarkets)) {
+    assert.equal(scope.types.length, 1, `bookmark ${id} must map to exactly 1 type`);
     const calls: Array<{ method: string; params?: Record<string, unknown> }> = [];
     const bridge = { invoke: async (method: string, params?: Record<string, unknown>) => {
       calls.push({ method, params });
-      return catalog;
+      return method === "market.plugin.inventory" ? { plugins: [] } : catalog;
     } } as UiBridge;
     const view = await bookmarkMarketClient(bridge, id as MarketBookmark).list(true);
-    assert.deepEqual(calls, id === "harness" ? [{ method: "throne.callCapability", params: {
-      capability: "market", method: "market.list", params: { types: scope.types, refresh: true },
-    } }] : [{ method: "market.list", params: { types: scope.types, refresh: true } }]);
+    const expectedCalls: Array<{ method: string; params?: Record<string, unknown> }> = [
+      { method: "market.list", params: { types: scope.types, refresh: true } },
+    ];
+    if (id === "channel" || id === "harness") {
+      expectedCalls.push({ method: "market.plugin.inventory", params: { expectedType: scope.types[0] } });
+    }
+    assert.deepEqual(calls, expectedCalls);
     assert.deepEqual(view.items.map(i => i.type).sort(), [...scope.types].sort());
     assert.deepEqual(view.releases.map(r => r.id), view.items.map(i => i.id));
     assert.deepEqual(marketFilters(view, "type").find(f => f.id === "type")?.options.map(o => o.value), [...scope.types]);
@@ -45,13 +57,13 @@ test("each bookmark lists and filters its own published categories and history",
   }
 });
 
-test("Hand selects an exact pin and sends the reviewed options only on explicit installation", async () => {
+test("Skill bookmark selects an exact pin and sends the reviewed options only on explicit installation", async () => {
   const calls: { method: string; params?: Record<string, unknown> }[] = [];
   const bridge = { invoke: async (method: string, params?: Record<string, unknown>) => {
     calls.push({ method, params });
     return method === "market.list" ? catalog : {};
   } } as UiBridge;
-  const client = bookmarkMarketClient(bridge, "hand");
+  const client = bookmarkMarketClient(bridge, "skill");
   const row = (await client.list(false)).items[0];
   const request = { ...marketPin(row), options: { localIds: { [row.id]: "my-copy" } } };
   await client.preview(request);
@@ -60,6 +72,23 @@ test("Hand selects an exact pin and sends the reviewed options only on explicit 
   const submission = { ...request, previewId: "current-preview" };
   await client.install(submission);
   assert.deepEqual(calls[2], { method: "market.install", params: submission });
+});
+
+test("filterMarketItems matches secretary card_profile SOUL summary and guidelines", () => {
+  const rows = [
+    {
+      id: "secretary-templates/chief", name: "Chief Secretary", type: "secretary_template", summary: "Ops",
+      version: "1.0.0", commit_sha: commit, source: "official",
+      card_profile: {
+        soul_title: "沉稳大管家",
+        soul_summary: "先给结论再附动作清单，绝不替人类做破坏性写操作",
+        guidelines: ["先核对证据再汇报", "遇权限边界主动确认"],
+      },
+    },
+  ];
+  assert.equal(filterMarketItems(rows, { query: "沉稳大管家", values: {} }).length, 1);
+  assert.equal(filterMarketItems(rows, { query: "主动确认", values: {} }).length, 1);
+  assert.equal(filterMarketItems(rows, { query: "nonexistent", values: {} }).length, 0);
 });
 
 test("marketFilters cross-filters options and counts across facets and search query", () => {
@@ -217,4 +246,60 @@ test("nextSelectionAfterCatalogRefresh advances latest selections while preservi
     nextSelectionAfterCatalogRefresh({ id: "skills/removed", version: "1.0.0", commit: c10 }, oldCatalog, nextCatalog),
     undefined,
   );
+});
+
+test("channel and harness bookmarks merge local plugin inventory and preview bundled items", async () => {
+  const bridge = {
+    invoke: async (method: string, params?: Record<string, unknown>) => {
+      if (method === "market.list") return { catalog_revision: 1, items: [], releases: [], taxonomy: {} };
+      if (method === "market.plugin.inventory" && params?.expectedType === "channel") {
+        return {
+          plugins: [
+            { id: "hikoo.channel-telegram", name: "Telegram", description: "Telegram Bot", source: "bundled", enabled: true, activeVersion: "1.0.0", publisher: "official" },
+            { id: "hikoo.channel-whatsapp", name: "WhatsApp", description: "Unofficial", source: "available", activeVersion: "1.0.0", publisher: "official" },
+          ],
+        };
+      }
+      return {};
+    },
+  } as UiBridge;
+  const client = bookmarkMarketClient(bridge, "channel");
+  const list = await client.list(false);
+  assert.equal(list.items.length, 2);
+  const tg = list.items.find(i => i.id === "plugin:hikoo.channel-telegram");
+  const wa = list.items.find(i => i.id === "plugin:hikoo.channel-whatsapp");
+  assert.equal(tg?.local_status, "installed");
+  assert.equal(wa?.local_status, undefined);
+  const tgPreview = await client.preview({ id: "plugin:hikoo.channel-telegram", version: "1.0.0", commit: "local" });
+  assert.equal(tgPreview.target.pluginRelease?.pluginId, "hikoo.channel-telegram");
+  assert.equal(tgPreview.target.pluginRelease?.activeVersion, "1.0.0");
+  assert.equal(tgPreview.issues.length, 0);
+  const waPreview = await client.preview({ id: "plugin:hikoo.channel-whatsapp", version: "1.0.0", commit: "local" });
+  assert.equal(waPreview.target.pluginRelease?.activeVersion, undefined);
+  assert.equal(waPreview.issues[0]?.code, "BUNDLED_AVAILABLE");
+});
+
+test("GATEWAY_IN_USE lists referencing model groups in zh and en, and notification action localizes in en", () => {
+  const prevLocale = i18n.get();
+  try {
+    i18n.set("zh-CN");
+    const zhMsg = formatVortexError({ code: "FAILED_PRECONDITION", details: { code: "GATEWAY_IN_USE", referencedBy: ["prod-coding-tier"] } });
+    assert.match(zhMsg, /prod-coding-tier/);
+    assert.match(zhMsg, /模型组/);
+    assert.match(formatVortexError({ code: "CONFLICT", details: { code: "CHIEF_SECRETARY_HANDOFF_REQUIRED" } }), /秘书长/);
+
+    i18n.set("en");
+    const enMsg = formatVortexError({ code: "FAILED_PRECONDITION", details: { code: "GATEWAY_IN_USE", referencedBy: ["prod-coding-tier"] } });
+    assert.match(enMsg, /prod-coding-tier/);
+    assert.match(enMsg, /model group/i);
+    assert.match(formatVortexError({ code: "CONFLICT", details: { code: "CHIEF_SECRETARY_HANDOFF_REQUIRED" } }), /Chief Secretary/);
+
+    const actionLabel = resolveNotificationActionLabel(
+      { id: "n1", dedupKey: "k1", code: "PLUGIN_REVOKED", category: "system", severity: "warn", title: "", body: "demo", read: false, dismissed: false, createdAt: "", updatedAt: "" },
+      { kind: "navigate", label: "插件与市场 → 已安装", payload: { pageId: "market", tab: "installed" } },
+    );
+    assert.equal(actionLabel, "Open Plugins & Market");
+  } finally {
+    i18n.set(prevLocale);
+  }
 });

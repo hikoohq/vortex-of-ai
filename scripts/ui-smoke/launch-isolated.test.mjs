@@ -33,7 +33,9 @@ test("isolates the desktop and bundled plugins, reports console failures, and st
   await packRelease(bundled, pluginId, "1.0.0", privateKey);
   await writeFile(daemon, `
     import { startThroneDaemon } from ${JSON.stringify(new URL("index.js", runtime).href)};
-    import { realpath } from "node:fs/promises";
+    import { realpath, writeFile } from "node:fs/promises";
+    import { join } from "node:path";
+    await writeFile(join(process.env.HIKOO_HOME, "daemon-market-repo"), process.env.HIKOO_MARKET_REPO ?? "");
     const daemon = await startThroneDaemon({ home: await realpath(process.env.HIKOO_HOME), officialKey: ${JSON.stringify(publicKey.export({ type: "spki", format: "pem" }))} });
     process.on("SIGTERM", () => void daemon.stop());
     await daemon.closed;
@@ -51,11 +53,11 @@ test("isolates the desktop and bundled plugins, reports console failures, and st
       worker.kill("SIGTERM");
     });
     const { HOME, HIKOO_HOME, HIKOO_PRIVATE_HOME, TMPDIR, TMP, TEMP, MAC_CHROMIUM_TMPDIR, ELECTRON_DISABLE_SANDBOX,
-      HIKOO_NO_LAUNCH_AGENT, HIKOO_DISABLE_AUTOSTART,
+      HIKOO_NO_LAUNCH_AGENT, HIKOO_DISABLE_AUTOSTART, HIKOO_MARKET_REPO,
       ELECTRON_RUN_AS_NODE, HIKOO_MEMBER_KEY_FILE } = process.env;
     writeFileSync(join(process.env.HIKOO_HOME, "observed.tmp"),
       JSON.stringify({ env: { HOME, HIKOO_HOME, HIKOO_PRIVATE_HOME, TMPDIR, TMP, TEMP, MAC_CHROMIUM_TMPDIR, ELECTRON_DISABLE_SANDBOX,
-        HIKOO_NO_LAUNCH_AGENT, HIKOO_DISABLE_AUTOSTART,
+        HIKOO_NO_LAUNCH_AGENT, HIKOO_DISABLE_AUTOSTART, HIKOO_MARKET_REPO,
         ELECTRON_RUN_AS_NODE, HIKOO_MEMBER_KEY_FILE },
         argv: process.argv, workerPid: worker.pid }));
     console.error("[ERROR] [shell] fixture renderer gone: clean-exit (exit 0)");
@@ -74,7 +76,10 @@ test("isolates the desktop and bundled plugins, reports console failures, and st
   setTestEnv(t, "HIKOO_MEMBER_KEY_FILE", join(base, "outside-member-key"));
   setTestEnv(t, "TMPDIR", short);
   setTestEnv(t, "ELECTRON_DISABLE_SANDBOX", "1");
-  const started = await startIsolated({ executable: process.execPath, args: [desktop], daemon, appTitle: "Smoke fixture" }, { bundled });
+  setTestEnv(t, "HIKOO_MARKET_REPO", bundled);
+  const remoteDebuggingPort = 12345;
+  const started = await startIsolated({ executable: process.execPath, args: [desktop], daemon, appTitle: "Smoke fixture" },
+    { bundled, remoteDebuggingPort });
   dir = join(alternate, basename(started.rootDir));
   assert.equal(dirname(started.rootDir), short);
   assert.ok(Buffer.byteLength(join(await realpath(started.rootDir), "s/runtime/throne.sock")) > 104);
@@ -102,6 +107,10 @@ test("isolates the desktop and bundled plugins, reports console failures, and st
   assert.equal(env.ELECTRON_DISABLE_SANDBOX, "1");
   assert.deepEqual([env.HIKOO_NO_LAUNCH_AGENT, env.HIKOO_DISABLE_AUTOSTART, env.ELECTRON_RUN_AS_NODE], ["1", "1", undefined]);
   assert.equal(env.HIKOO_MEMBER_KEY_FILE, undefined);
+  assert.equal(env.HIKOO_MARKET_REPO, bundled);
+  assert.equal(await readFile(join(home, "daemon-market-repo"), "utf8"), bundled);
+  assert.ok(argv.includes(`--remote-debugging-port=${remoteDebuggingPort}`));
+  assert.ok(argv.includes("--use-mock-keychain"));
   assert.ok(argv.includes(`--user-data-dir=${join(root, "u")}`));
   const status = command("status", dir);
   assert.deepEqual([status.electronPid, status.daemonPid, status.errorCount], [started.electronPid, started.daemonPid, 0]);

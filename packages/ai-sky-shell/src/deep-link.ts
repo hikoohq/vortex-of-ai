@@ -8,7 +8,7 @@ const PACKAGE_ID_RE = /^[a-z0-9]+(?:-[a-z0-9]+)*(?:\/[a-z0-9]+(?:-[a-z0-9]+)*)*$
 const SEMVER_RE =
   /^(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/;
 const COMMIT_SHA_RE = /^[0-9a-f]{40}$/i;
-const CONTROL_OR_SPACE_RE = /[\x00-\x20\x7f\u2028\u2029]/;
+const CONTROL_OR_SPACE_RE = /[\x00-\x20\x7f-\x9f\u2028\u2029]/;
 const ALLOWED_QUERY_KEYS = new Set(["id", "version", "commit"]);
 const FLAG_WITH_VALUE = new Set(["--open", "--hikoo-home", "--hikoo-private-home"]);
 
@@ -17,6 +17,8 @@ export interface MarketInstallDeepLink {
   readonly version: string;
   readonly commit: string;
 }
+
+export type MarketDeepLink = { tab: "market"; pin: MarketInstallDeepLink } | { tab: "installed"; itemId?: string };
 
 export interface MarketInstallIntentPayload extends ShellFocusPayload, MarketInstallIntent {
   pageId: "market";
@@ -45,17 +47,16 @@ export function findDeepLinkArg(argv: readonly string[]): string | undefined {
   return undefined;
 }
 
-/** Strictly parse and validate `hikoo://install?id=...&version=...&commit=...` without falling back to latest. */
-export function parseMarketInstallUri(rawUrl: string): MarketInstallDeepLink {
+function parseHikooUrl(rawUrl: string): URL {
   const trimmed = typeof rawUrl === "string" ? rawUrl.trim() : "";
   if (!trimmed || CONTROL_OR_SPACE_RE.test(trimmed)) {
-    throw invalidArgument("Invalid hikoo:// install URL.", { field: "url" });
+    throw invalidArgument("Invalid hikoo:// URL.", { field: "url" });
   }
   let url: URL;
   try {
     url = new URL(trimmed);
   } catch {
-    throw invalidArgument("Malformed hikoo:// install URL.", { field: "url" });
+    throw invalidArgument("Malformed hikoo:// URL.", { field: "url" });
   }
   if (url.protocol !== `${HIKOO_PROTOCOL_SCHEME}:`) {
     throw invalidArgument(`Unsupported deep-link protocol "${url.protocol}".`, { field: "protocol" });
@@ -63,6 +64,18 @@ export function parseMarketInstallUri(rawUrl: string): MarketInstallDeepLink {
   if (url.username || url.password) {
     throw invalidArgument("Deep-link URL must not include credentials.", { field: "url" });
   }
+  if (url.hash) {
+    throw invalidArgument("Deep-link URL must not contain a fragment.", { field: "hash" });
+  }
+  return url;
+}
+
+/** Strictly parse and validate a pinned install link. */
+export function parseMarketInstallUri(rawUrl: string): MarketInstallDeepLink {
+  return parseMarketInstallUrl(parseHikooUrl(rawUrl));
+}
+
+function parseMarketInstallUrl(url: URL): MarketInstallDeepLink {
   if (url.hostname.toLowerCase() !== MARKET_INSTALL_HOST || url.port) {
     throw invalidArgument(`Unsupported deep-link host "${url.hostname || "(empty)"}". Expected "install".`, {
       field: "host",
@@ -71,10 +84,6 @@ export function parseMarketInstallUri(rawUrl: string): MarketInstallDeepLink {
   if (url.pathname && url.pathname !== "/") {
     throw invalidArgument(`Unexpected deep-link path "${url.pathname}".`, { field: "path" });
   }
-  if (url.hash) {
-    throw invalidArgument("Deep-link URL must not contain a fragment.", { field: "hash" });
-  }
-
   for (const key of new Set(url.searchParams.keys())) {
     if (!ALLOWED_QUERY_KEYS.has(key)) {
       throw invalidArgument(`Unexpected query parameter "${key}" in hikoo://install URL.`, { field: key });
@@ -117,6 +126,24 @@ export function parseMarketInstallUri(rawUrl: string): MarketInstallDeepLink {
     version,
     commit: commit.toLowerCase(),
   };
+}
+
+export function parseMarketDeepLink(rawUrl: string): MarketDeepLink {
+  const url = parseHikooUrl(rawUrl);
+  const host = url.hostname.toLowerCase();
+  if (host === MARKET_INSTALL_HOST) return { tab: "market", pin: parseMarketInstallUrl(url) };
+  if ((host !== "plugins" && host !== "market") || url.port || url.pathname !== "/installed") {
+    throw invalidArgument("Unsupported Hikoo deep-link route.");
+  }
+  const ids = url.searchParams.getAll("id");
+  if (url.searchParams.size !== ids.length || ids.length > 1) {
+    throw invalidArgument("Expected at most one id parameter in the installed link.", { field: "id" });
+  }
+  const itemId = ids[0];
+  if (itemId !== undefined && (!itemId || itemId.length > 128 || CONTROL_OR_SPACE_RE.test(itemId))) {
+    throw invalidArgument("Invalid installed item ID.", { field: "id" });
+  }
+  return { tab: "installed", ...(itemId && { itemId }) };
 }
 
 export function createDeepLinkIntentId(seq: number): string {

@@ -6,8 +6,10 @@ import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { runInNewContext } from "node:vm";
 import type * as Electron from "electron";
+import type { PluginInventory } from "@hikoo-core/ai-throne-runtime";
 import {
-  FEEDBACK_PREFILL_EVENT, VORTEX_BRIDGE_GLOBAL, type EmbeddedViewBounds, type FeedbackPrefillPayload, type FeedbackSubmitSuccess,
+  CHANNEL_PROVIDER_CAPABILITY, FEEDBACK_PREFILL_EVENT, MARKET_PLUGIN_ID, VORTEX_BRIDGE_GLOBAL,
+  type EmbeddedViewBounds, type FeedbackPrefillPayload, type FeedbackSubmitSuccess, type RpcCallContext,
   type ShellHostBridge,
 } from "@hikoo-core/ai-law-contracts";
 import { SKY_IPC } from "./channels.js";
@@ -364,6 +366,11 @@ test("official plugin navigation forwards valid fields and rejects invalid ones 
     assert.deepEqual(host.webContents.sent.at(-1), [SKY_IPC.EVENT, "shell.navigate", install]);
   }
 
+  assert.equal(await plugin.invoke("shell.navigate", { pageId: "settings", tab: "plugins", itemId: "hikoo.channel-fixture" }), true);
+  assert.deepEqual(host.webContents.sent.at(-1), [SKY_IPC.EVENT, "shell.navigate", {
+    pageId: "market", tab: "installed", itemId: "hikoo.channel-fixture",
+  }]);
+
   // Normal Path-of-AI navigation (e.g. identities) stays on Path of AI.
   assert.equal(
     await plugin.invoke("shell.navigate", {
@@ -381,6 +388,224 @@ test("official plugin navigation forwards valid fields and rejects invalid ones 
       tab: "identities",
       itemId: "dragon-sol",
     },
+  ]);
+});
+
+test("market delegation binds one item type to a visible business bookmark or the built-in Harness host", async t => {
+  const f = await fixture(t, { withEvaluationOverlays: true });
+  t.mock.method(f.throne, "call", async (id: string, method: string, params: Record<string, unknown>, caller: RpcCallContext) => ({
+    id, method, params, page: caller.marketCaller?.page,
+  }));
+  const shell = await launchSkyShell({ entry, electron: f.electron, throne: f.throne, userDataDir: f.root, staticRootDir: join(f.root, "ui") });
+  t.after(() => shell.close());
+  const host = f.bridge(f.asWindow(shell.window));
+  const select = (pageId: string) => host.invoke("shell.setBookmarkPage", { pageId });
+  const path = await f.mount(shell, official);
+  const hand = await f.mount(shell, "hikoo.hand-of-ai");
+  const written = await f.mount(shell, "hikoo.as-ai-has-written");
+
+  await select("plugin-hikoo-hand-of-ai");
+  const skills = { types: ["skill"] };
+  assert.deepEqual(await hand.invoke("market.list", skills), { id: MARKET_PLUGIN_ID, method: "market.list", params: skills, page: "skill" });
+  for (const params of [{}, { types: ["skill", "mcp"] }, { types: ["channel"] }]) {
+    await assert.rejects(hand.invoke("market.list", params), { code: "FORBIDDEN" });
+  }
+  await select("written-secretary");
+  const channel = { id: "channels/fixture" };
+  assert.deepEqual(await written.invoke("market.preview", channel), { id: MARKET_PLUGIN_ID, method: "market.preview", params: channel, page: "channel" });
+  await select("written-templates");
+  await assert.rejects(written.invoke("market.preview", channel), { code: "FORBIDDEN" });
+
+  await select("plugin-hikoo-path-of-ai");
+  const adapter = { id: "harness-adapters/fixture" };
+  const harness = { id: MARKET_PLUGIN_ID, method: "market.preview", params: adapter, page: "harness" };
+  assert.deepEqual(await path.invoke("market.preview", adapter), harness);
+  await assert.rejects(host.invoke("market.preview", adapter), { code: "FORBIDDEN" });
+  shell.views.hide(official);
+  await assert.rejects(path.invoke("market.preview", adapter), { code: "FORBIDDEN" });
+  const harnessShell = await launchSkyShell({ entry: { ...entry, mode: "standalone", builtinTarget: "harness" },
+    electron: f.electron, throne: f.throne, userDataDir: f.root, staticRootDir: join(f.root, "ui") });
+  t.after(() => harnessShell.close());
+  const harnessHost = f.bridge(f.asWindow(harnessShell.window));
+  assert.deepEqual(await harnessHost.invoke("market.preview", adapter), harness);
+  assert.deepEqual(await harnessHost.invoke("throne.callCapability", { capability: "market", method: "market.preview", params: adapter }), harness);
+  await assert.rejects(harnessHost.invoke("market.preview", channel), { code: "FORBIDDEN" });
+});
+
+test("the Market center manages plugins in its visible view and scoped uninstall validates inventory", async t => {
+  const f = await fixture(t, { withEvaluationOverlays: true });
+  const adapter = "vortex.adapter.fixture", channel = "community.fixture.channel";
+  const inventory = { plugins: [
+    { id: adapter, source: "installed", kind: "harness-adapter" },
+    { id: channel, source: "installed", kind: "capability", capabilities: [CHANNEL_PROVIDER_CAPABILITY] },
+  ] };
+  const closed: string[] = [], opened: string[] = [], forgotten: string[] = [];
+  const throne = Object.assign(f.throne, {
+    getPluginInventory: async () => inventory,
+    uninstallPlugin: async ({ id }: { id: string }) => ({ id, removed: true }),
+    call: async (_id: string, method: string, params: Record<string, unknown>) => {
+      if (method === "market.adopted.forgetPlugin") forgotten.push(String(params.pluginId));
+    },
+  }) as SkyThrone;
+  const shell = await launchSkyShell({ entry, electron: f.electron, throne, userDataDir: f.root, staticRootDir: join(f.root, "ui"),
+    openTool: async id => { opened.push(id); }, closeTool: id => { closed.push(id); } });
+  t.after(() => shell.close());
+  const window = f.asWindow(shell.window);
+  const host = f.bridge(window);
+  const market = await f.mount(shell, MARKET_PLUGIN_ID);
+  const written = await f.mount(shell, "hikoo.as-ai-has-written");
+
+  assert.deepEqual(await market.invoke("throne.plugins.inventory"), inventory);
+  assert.equal(await market.invoke("shell.openTool", { pluginId: official }), true);
+  assert.deepEqual(opened, [official]);
+  shell.views.hide(MARKET_PLUGIN_ID);
+  await assert.rejects(market.invoke("throne.plugins.inventory"), { code: "FORBIDDEN" });
+  await assert.rejects(market.invoke("shell.openTool", { pluginId: official }), { code: "FORBIDDEN" });
+  await assert.rejects(written.invoke("throne.plugins.uninstall", { id: channel }), { code: "FORBIDDEN" });
+
+  await host.invoke("shell.setBookmarkPage", { pageId: "written-secretary" });
+  await assert.rejects(written.invoke("market.plugin.uninstall", { pluginId: adapter, expectedType: "channel" }), { code: "FORBIDDEN" });
+  await assert.rejects(written.invoke("market.plugin.uninstall", { pluginId: adapter, expectedType: "harness_adapter" }), { code: "FORBIDDEN" });
+  await f.mount(shell, channel);
+  const channelView = window.contentView.children.find(view => new URL(view.webContents.getURL()).hostname === channel);
+  assert.ok(channelView);
+  assert.deepEqual(await written.invoke("market.plugin.uninstall", { pluginId: channel, expectedType: "channel" }), {
+    id: channel, removed: true, dataPreserved: true,
+  });
+  assert.ok(!window.contentView.children.includes(channelView));
+  assert.deepEqual(closed, [channel]);
+  assert.deepEqual(forgotten, [channel]);
+  assert.deepEqual(window.webContents.sent.at(-1), [SKY_IPC.EVENT, "shell.plugins.changed", { action: "uninstall", pluginId: channel }]);
+
+  const harnessShell = await launchSkyShell({ entry: { ...entry, mode: "standalone", builtinTarget: "harness" },
+    electron: f.electron, throne, userDataDir: f.root, staticRootDir: join(f.root, "ui"), closeTool: id => { closed.push(id); },
+    emitMainEvent: (topic, payload) => window.webContents.send(SKY_IPC.EVENT, topic, payload) });
+  t.after(() => harnessShell.close());
+  const harness = f.bridge(f.asWindow(harnessShell.window));
+  assert.deepEqual(await harness.invoke("market.plugin.uninstall", { pluginId: adapter, expectedType: "harness_adapter" }), {
+    id: adapter, removed: true, dataPreserved: true,
+  });
+  assert.deepEqual(closed, [channel, adapter]);
+  assert.deepEqual(forgotten, [channel, adapter]);
+  assert.deepEqual(window.webContents.sent.at(-1), [SKY_IPC.EVENT, "shell.plugins.changed", { action: "uninstall", pluginId: adapter }]);
+});
+
+test("business inventory projects one plugin type and rechecks the bookmark after reading", async t => {
+  const f = await fixture(t);
+  const base = { source: "installed", publisher: "official", enabled: true, signatureStatus: "verified", activeVersion: "1.2.3",
+    activeTarget: "any", versions: [{ version: "1.2.3", target: "any", sha256: "a".repeat(64), compatible: true, active: true }] } as const;
+  const channel = "community.fixture.channel", shipped = "hikoo.channel-shipped", adapter = "hikoo.channel-adapter";
+  const capabilities = [CHANNEL_PROVIDER_CAPABILITY];
+  const inventory: PluginInventory = {
+    officialKeyConfigured: true, officialKeyFingerprint: "fixture-fingerprint", platformTarget: "any", trustedPublishers: [],
+    plugins: [
+      { ...base, versions: [...base.versions], id: channel, name: "Channel", kind: "capability", capabilities,
+        state: "load-error", error: "Channel could not load", description: "Fixture channel" },
+      { ...base, id: shipped, name: "Shipped channel", source: "available", enabled: false, state: "available", versions: [] },
+      { ...base, versions: [...base.versions], id: adapter, name: "Adapter", kind: "harness-adapter", capabilities, state: "registered" },
+      { ...base, versions: [...base.versions], id: "hikoo.channel-unrelated", name: "Other", capabilities: [], state: "registered" },
+    ],
+  };
+  f.throne.getPluginInventory = async () => inventory;
+  const shell = await launchSkyShell({ entry, electron: f.electron, throne: f.throne, userDataDir: f.root, staticRootDir: join(f.root, "ui") });
+  t.after(() => shell.close());
+  const host = f.bridge(f.asWindow(shell.window));
+  const select = (pageId: string) => host.invoke("shell.setBookmarkPage", { pageId });
+  const written = await f.mount(shell, "hikoo.as-ai-has-written");
+  const path = await f.mount(shell, official);
+  const list = (bridge: ShellHostBridge, expectedType: string) => bridge.invoke<{ plugins: Record<string, unknown>[] }>(
+    "market.plugin.inventory", { expectedType });
+
+  await select("written-secretary");
+  const reply = await list(written, "channel");
+  assert.deepEqual(Object.keys(reply), ["plugins"]);
+  assert.deepEqual(reply.plugins.map(plugin => [plugin.id, plugin.source]), [[channel, "installed"], [shipped, "available"]]);
+  assert.deepEqual(reply.plugins[0], { id: channel, name: "Channel", kind: "capability", description: "Fixture channel", capabilities,
+    source: "installed", enabled: true, activeVersion: "1.2.3", installedVersions: [{ version: "1.2.3" }],
+    signatureStatus: "verified", publisher: "official", loadError: "Channel could not load" });
+  await assert.rejects(list(written, "unknown"), { code: "INVALID_ARGUMENT" });
+  await assert.rejects(list(written, "harness_adapter"), { code: "FORBIDDEN" });
+  await assert.rejects(written.invoke("throne.plugins.inventory"), { code: "FORBIDDEN" });
+  await assert.rejects(written.invoke("market.plugin.uninstall", { pluginId: shipped, expectedType: "channel" }), { code: "NOT_FOUND" });
+
+  await select("plugin-hikoo-path-of-ai");
+  assert.deepEqual((await list(path, "harness_adapter")).plugins.map(plugin => plugin.id), [adapter]);
+  shell.views.hide(official);
+  await assert.rejects(list(path, "harness_adapter"), { code: "FORBIDDEN" });
+
+  const harnessShell = await launchSkyShell({ entry: { ...entry, mode: "standalone", builtinTarget: "harness" },
+    electron: f.electron, throne: f.throne, userDataDir: f.root, staticRootDir: join(f.root, "ui") });
+  t.after(() => harnessShell.close());
+  const harness = f.bridge(f.asWindow(harnessShell.window));
+  assert.deepEqual((await list(harness, "harness_adapter")).plugins.map(plugin => plugin.id), [adapter]);
+  await assert.rejects(list(harness, "channel"), { code: "FORBIDDEN" });
+
+  await select("written-secretary");
+  let entered!: () => void, release!: () => void;
+  const started = new Promise<void>(resolve => { entered = resolve; });
+  const reading = new Promise<void>(resolve => { release = resolve; });
+  f.throne.getPluginInventory = async () => { entered(); await reading; return inventory; };
+  const rejected = assert.rejects(list(written, "channel"), { code: "FORBIDDEN" });
+  await started;
+  await select("written-templates");
+  release();
+  await rejected;
+});
+
+test("a native community revocation uninstall closes the view, broadcasts the change and clears its market receipt", async t => {
+  const f = await fixture(t, { withEvaluationOverlays: true });
+  const id = "community.fixture.revoked", dialogs: string[] = [], actions: string[] = [];
+  Object.assign(f.electron, { dialog: {
+    showMessageBox: async (_window: Electron.BrowserWindow, opts: Electron.MessageBoxOptions) => {
+      dialogs.push(opts.message);
+      return { response: 1 };
+    },
+    showErrorBox: (_title: string, reason: string) => actions.push(reason),
+  } });
+  f.throne.uninstallPlugin = async ({ id }) => { actions.push(`uninstall ${id}`); return { id, removed: true }; };
+  f.throne.call = async (plugin, method, params) => {
+    if (plugin === MARKET_PLUGIN_ID && method === "market.adopted.forgetPlugin") actions.push(`forget ${params.pluginId}`);
+  };
+  const shell = await launchSkyShell({ entry, electron: f.electron, throne: f.throne, userDataDir: f.root, staticRootDir: join(f.root, "ui"),
+    closeTool: plugin => { actions.push(`close ${plugin}`); } });
+  t.after(() => shell.close());
+  const window = f.asWindow(shell.window);
+  await f.mount(shell, id);
+  const view = window.contentView.children.find(view => new URL(view.webContents.getURL()).hostname === id);
+  assert.ok(view);
+
+  shell.emitEvent("throne.community.revoked", { pluginId: id, reason: "Revoked" }, "plugin:throne");
+  shell.emitEvent("throne.community.revoked", { pluginId: official, reason: "Revoked" });
+  shell.emitEvent("throne.community.revoked", { pluginId: id, reason: "Revoked" });
+  await new Promise(setImmediate);
+  assert.deepEqual(dialogs, [id]);
+  assert.deepEqual(actions, [`uninstall ${id}`, `close ${id}`, `forget ${id}`]);
+  assert.ok(!window.contentView.children.includes(view));
+  assert.deepEqual(window.webContents.sent.find(([, topic]) => topic === "shell.plugins.changed"),
+    [SKY_IPC.EVENT, "shell.plugins.changed", { action: "uninstall", pluginId: id }]);
+});
+
+test("native identity removal routes via Path proxy and clears market receipts on direct core delegation", async t => {
+  const f = await fixture(t, { withEvaluationOverlays: true });
+  const calls: Array<{ plugin: string; method: string; params: Record<string, unknown> }> = [];
+  f.throne.call = async (plugin, method, params) => {
+    calls.push({ plugin, method, params });
+    return { removed: true };
+  };
+  const shell = await launchSkyShell({ entry, electron: f.electron, throne: f.throne, userDataDir: f.root, staticRootDir: join(f.root, "ui") });
+  t.after(() => shell.close());
+  const path = await f.mount(shell, official);
+  const gate = await f.mount(shell, "hikoo.gate-of-ai");
+
+  await path.invoke("identities.remove", { identity: "dragon-sol", removeBrowsers: false });
+  assert.deepEqual(calls.splice(0), [
+    { plugin: official, method: "identities.remove", params: { identity: "dragon-sol", removeBrowsers: false } },
+  ]);
+
+  await gate.invoke("identities.remove", { identity: "dragon-astra", removeBrowsers: false });
+  assert.deepEqual(calls.splice(0), [
+    { plugin: "vortex.core", method: "identities.remove", params: { identity: "dragon-astra", removeBrowsers: false } },
+    { plugin: MARKET_PLUGIN_ID, method: "market.adopted.forget", params: { type: "identity_template", localId: "dragon-astra" } },
   ]);
 });
 

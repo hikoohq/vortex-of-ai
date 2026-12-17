@@ -83,7 +83,7 @@ export const CORE_BASE_POLICY = {
   "identities.save": identityManagement,
   "identities.copy": identityManagement,
   "identities.attachCombination": identityManagement,
-  "identities.remove": identityManagement,
+  "identities.remove": { ...identityManagement, plugin: [...identityPrivileges, "market"] },
   "identities.userTags.set": identityManagement,
   "harnessAccounts.list": { ...hostOrOfficial, ui: identityPrivileges },
   "harnessAccounts.create": identityManagement,

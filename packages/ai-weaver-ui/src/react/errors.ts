@@ -98,6 +98,12 @@ function readCowSpecialFileKind(fsCode: string, zh: boolean): string {
   }
 }
 
+function readReferencedBy(err: VortexErrorLike): string[] {
+  const raw = err.details?.referencedBy;
+  if (!Array.isArray(raw)) return [];
+  return raw.filter((item): item is string => typeof item === "string" && item.trim().length > 0).map((item) => item.trim());
+}
+
 const ZH_DETAIL_MESSAGES: Readonly<Record<string, DetailMessageEntry>> = {
   ENTRY_NOT_EXECUTABLE:
     "所选路径无法作为 AI 引擎启动。请选择有效的引擎程序文件（或 macOS 下的 .app 应用），不要选择普通文件夹或无执行权限的文件。",
@@ -182,6 +188,14 @@ const ZH_DETAIL_MESSAGES: Readonly<Record<string, DetailMessageEntry>> = {
   SECRET_REQUIRED: "无法完成连接，因为还没有填写所需密钥。请到对应服务设置中补全密钥后再试。",
   API_KEY_MISSING: "无法完成连接，因为还没有填写所需密钥。请到对应服务设置中补全密钥后再试。",
   GATEWAY_KEY_MISSING: "该模型网关尚未配置 API 密钥，请前往桌面壳「设置 → 凭据与授权」或网关设置录入密钥后再试。",
+  GATEWAY_IN_USE: (err) => {
+    const refs = readReferencedBy(err);
+    return refs.length > 0
+      ? `该供应商正被模型组「${refs.join("、")}」引用，无法卸载或删除。请先前往「模型组」移除该路线后再重试。`
+      : "该供应商正被模型组引用，无法卸载或删除。请先前往「模型组」移除对应路线后再重试。";
+  },
+  CHIEF_SECRETARY_HANDOFF_REQUIRED:
+    "当前秘书是「秘书长」，无法直接卸载或删除。请先在「我的秘书」将秘书长移交给其他秘书后再试。",
   GATEWAY_KEY_DESTINATION_CHANGED:
     "该网关的端点地址、协议或密钥引用已变更，旧密钥已停用。请前往桌面壳「设置 → 凭据与授权」核对地址并重新录入密钥。",
   BINARY_CONFLICT: (err) => {
@@ -318,6 +332,14 @@ const EN_DETAIL_MESSAGES: Readonly<Record<string, DetailMessageEntry>> = {
   SECRET_REQUIRED: "Cannot connect because a required secret or API key is missing. Add it in settings and try again.",
   API_KEY_MISSING: "Cannot connect because a required secret or API key is missing. Add it in settings and try again.",
   GATEWAY_KEY_MISSING: "API key is not configured for this gateway. Add it in Desktop Settings → Credentials & Approvals and try again.",
+  GATEWAY_IN_USE: (err) => {
+    const refs = readReferencedBy(err);
+    return refs.length > 0
+      ? `This provider is still referenced by model group(s) (${refs.join(", ")}). Remove its route from those model groups first, then try again.`
+      : "This provider is still referenced by a model group. Remove its route from the referencing model group first, then try again.";
+  },
+  CHIEF_SECRETARY_HANDOFF_REQUIRED:
+    "This secretary is currently the Chief Secretary and cannot be removed directly. Hand off the Chief Secretary role to another secretary in My Secretaries first, then try again.",
   GATEWAY_KEY_DESTINATION_CHANGED:
     "This gateway's endpoint, protocol, or secret reference changed, so the previous key is blocked. Re-enter the API key in Desktop Settings → Credentials & Approvals.",
   BINARY_CONFLICT: (err) => {

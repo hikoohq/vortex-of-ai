@@ -48,6 +48,7 @@ export interface IdentityWorkbenchProps {
   onLaunched?: (result: IdentityQuickLaunchResult) => void;
   onChanged?: () => void;
   onUserSelect?: () => void;
+  onOpenMarket?: () => void;
   onOpenPublish?: (item: IdentityWorkbenchItem) => void;
   renderIdentityActions?: (item: IdentityWorkbenchItem) => ReactNode;
   getIdentityMoreActions?: (item: IdentityWorkbenchItem) => readonly ActionMenuItem[];
@@ -64,6 +65,7 @@ export function IdentityWorkbench({
   onLaunched,
   onChanged,
   onUserSelect,
+  onOpenMarket,
   onOpenPublish,
   renderIdentityActions,
   getIdentityMoreActions,
@@ -420,6 +422,11 @@ export function IdentityWorkbench({
                     {tr("shared.identity.newDerivedBtn", "+ 派生身份")}
                   </Button>
                 )}
+                {onOpenMarket && (
+                  <Button size="small" data-action="open-identity-market" onClick={() => ctrl.guardNavigation(onOpenMarket)}>
+                    {tr("shared.market.installFromMarket", "从市场安装")}
+                  </Button>
+                )}
                 <Button size="small" variant="quiet" onClick={() => ctrl.guardNavigation(() => setMatrixOpen(true))}>
                   {tr("shared.matrix.openBtn", "能力一览")}
                 </Button>
@@ -526,6 +533,7 @@ export function IdentityWorkbench({
               revealDetail();
             }}
             onOpenMatrix={() => ctrl.guardNavigation(() => setMatrixOpen(true))}
+            onOpenMarket={onOpenMarket ? () => ctrl.guardNavigation(onOpenMarket) : undefined}
             onRefresh={() => void ctrl.loadAll()}
             onRefreshAllQuotas={() => ctrl.refreshAllSupportedQuotas()}
             onQuickLaunch={handleTriggerLaunch}
