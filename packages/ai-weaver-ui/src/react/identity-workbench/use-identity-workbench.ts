@@ -302,7 +302,9 @@ export function useIdentityWorkbenchController(options: {
   const harnessQuotasById = useMemo(() => {
     const map = new Map<string, UnifiedQuotaSnapshot>();
     for (const q of harnessQuotas) {
-      if (q.scope === "harness") map.set(q.scopeId, q);
+      if (q.scope !== "harness") continue;
+      const bucket = q.bucket?.trim();
+      map.set(bucket ? `${q.scopeId}:${bucket}` : q.scopeId, q);
     }
     return map;
   }, [harnessQuotas]);
@@ -591,16 +593,21 @@ export function useIdentityWorkbenchController(options: {
       return;
     }
     if (event.scope === "harness") {
-      recordQuotaOverlay(quotaOverlayRef.current, "harness", event.scopeId, nextQuota);
-      setHarnesses((prev) =>
-        prev.some((h) => h.id === event.scopeId)
-          ? prev.map((h) => (h.id === event.scopeId ? { ...h, quota: nextQuota } : h))
-          : prev,
-      );
+      const evBucket = event.bucket?.trim() || nextQuota?.bucket?.trim() || undefined;
+      recordQuotaOverlay(quotaOverlayRef.current, "harness", event.scopeId, nextQuota, evBucket);
+      if (!evBucket) {
+        setHarnesses((prev) =>
+          prev.some((h) => h.id === event.scopeId)
+            ? prev.map((h) => (h.id === event.scopeId ? { ...h, quota: nextQuota } : h))
+            : prev,
+        );
+      }
+      const sameSlot = (item: UnifiedQuotaSnapshot) =>
+        item.scopeId === event.scopeId && (item.bucket?.trim() || undefined) === evBucket;
       setHarnessQuotas((prev) => {
-        if (!nextQuota) return prev.filter((item) => item.scopeId !== event.scopeId);
-        return prev.some((item) => item.scopeId === event.scopeId)
-          ? prev.map((item) => (item.scopeId === event.scopeId ? nextQuota : item))
+        if (!nextQuota) return prev.filter((item) => !sameSlot(item));
+        return prev.some(sameSlot)
+          ? prev.map((item) => (sameSlot(item) ? nextQuota : item))
           : [...prev, nextQuota];
       });
     }
@@ -1017,16 +1024,21 @@ export function useIdentityWorkbenchController(options: {
           return prev.map((item) => (item.id === scopeId ? { ...item, quota: snap } : item));
         });
       } else {
-        setHarnesses((prev) => {
-          const cur = prev.find((item) => item.id === scopeId);
-          if (!cur || (cur.quota?.checkedAt === snap.checkedAt && cur.quota?.state === snap.state)) return prev;
-          return prev.map((item) => (item.id === scopeId ? { ...item, quota: snap } : item));
-        });
+        const snapBucket = snap.bucket?.trim() || undefined;
+        if (!snapBucket) {
+          setHarnesses((prev) => {
+            const cur = prev.find((item) => item.id === scopeId);
+            if (!cur || (cur.quota?.checkedAt === snap.checkedAt && cur.quota?.state === snap.state)) return prev;
+            return prev.map((item) => (item.id === scopeId ? { ...item, quota: snap } : item));
+          });
+        }
+        const sameSlot = (item: UnifiedQuotaSnapshot) =>
+          item.scopeId === scopeId && (item.bucket?.trim() || undefined) === snapBucket;
         setHarnessQuotas((prev) => {
-          const cur = prev.find((item) => item.scopeId === scopeId);
+          const cur = prev.find(sameSlot);
           if (cur && cur.checkedAt === snap.checkedAt && cur.state === snap.state) return prev;
           return cur
-            ? prev.map((item) => (item.scopeId === scopeId ? snap : item))
+            ? prev.map((item) => (sameSlot(item) ? snap : item))
             : [...prev, snap];
         });
       }
@@ -1150,10 +1162,15 @@ export function useIdentityWorkbenchController(options: {
           } else if (scope === "account") {
             setAccounts((prev) => prev.map((item) => (item.id === scopeId ? { ...item, quota: snap } : item)));
           } else {
-            setHarnesses((prev) => prev.map((item) => (item.id === scopeId ? { ...item, quota: snap } : item)));
+            const snapBucket = snap.bucket?.trim() || undefined;
+            if (!snapBucket) {
+              setHarnesses((prev) => prev.map((item) => (item.id === scopeId ? { ...item, quota: snap } : item)));
+            }
+            const sameSlot = (item: UnifiedQuotaSnapshot) =>
+              item.scopeId === scopeId && (item.bucket?.trim() || undefined) === snapBucket;
             setHarnessQuotas((prev) =>
-              prev.some((item) => item.scopeId === scopeId)
-                ? prev.map((item) => (item.scopeId === scopeId ? snap : item))
+              prev.some(sameSlot)
+                ? prev.map((item) => (sameSlot(item) ? snap : item))
                 : [...prev, snap],
             );
           }
@@ -1229,11 +1246,16 @@ export function useIdentityWorkbenchController(options: {
         tasks.push(
           bridge.invoke<QuotaGetResult>("quota.refresh", { scope: "harness", scopeId: harnessId }).then((res) => {
             const snap = res?.snapshot ?? null;
-            if (snap && recordQuotaOverlay(quotaOverlayRef.current, "harness", harnessId, snap)) {
-              setHarnesses((prev) => prev.map((item) => (item.id === harnessId ? { ...item, quota: snap } : item)));
+            const snapBucket = snap?.bucket?.trim() || undefined;
+            if (snap && recordQuotaOverlay(quotaOverlayRef.current, "harness", harnessId, snap, snapBucket)) {
+              if (!snapBucket) {
+                setHarnesses((prev) => prev.map((item) => (item.id === harnessId ? { ...item, quota: snap } : item)));
+              }
+              const sameSlot = (item: UnifiedQuotaSnapshot) =>
+                item.scopeId === harnessId && (item.bucket?.trim() || undefined) === snapBucket;
               setHarnessQuotas((prev) =>
-                prev.some((item) => item.scopeId === harnessId)
-                  ? prev.map((item) => (item.scopeId === harnessId ? snap : item))
+                prev.some(sameSlot)
+                  ? prev.map((item) => (sameSlot(item) ? snap : item))
                   : [...prev, snap],
               );
             }

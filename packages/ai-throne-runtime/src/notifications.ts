@@ -12,7 +12,9 @@ const severity = z.enum(["info", "warn", "error"]);
 const severityRank = { info: 0, warn: 1, error: 2 } as const;
 const RESET_ROUNDING_MS = 1_000;
 const quotaBucketLabels = new Map([
-  ["gemini", "Gemini"], ["claude", "Claude"], ["openai", "OpenAI"], ["deepseek", "DeepSeek"], ["other", "其他"],
+  ["gemini", "Gemini"], ["gemini-argon", "Gemini Argon"], ["3p", "Claude"],
+  ["opus", "Opus"], ["sonnet", "Sonnet"], ["haiku", "Haiku"], ["spark", "Spark"], ["codex", "Codex"],
+  ["claude", "Claude"], ["openai", "OpenAI"], ["deepseek", "DeepSeek"], ["other", "其他"],
 ]);
 const stateSchema = z.array(z.tuple([z.string(), z.object({
   fingerprint: z.string(), read: z.boolean(), dismissed: z.boolean(), updatedAt: z.string(),

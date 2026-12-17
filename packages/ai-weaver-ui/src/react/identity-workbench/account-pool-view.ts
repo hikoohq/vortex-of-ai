@@ -2,14 +2,19 @@ import {
   classifyQuotaState,
   isPeriodicQuotaWindow,
   isRuntimeQuotaCooldown,
+  normalizeModelFamilyBucket,
+  normalizeQuotaBuckets,
+  projectQuotaForBuckets,
   projectQuotaSnapshot,
   quotaWindowResetAt,
   resolveHarnessAccountPool,
+  resolveModelQuotaBucketsFromCatalog,
   runtimeQuotaCooldownEndsAt,
   type HarnessAccountPoolDecision,
   type HarnessAccountPoolRefreshResult,
   type HarnessAccountPoolTier,
   type HarnessAccountSummary,
+  type HarnessModelCatalogEntry,
   type UnifiedQuotaSnapshot,
 } from "@hikoo-core/ai-law-contracts";
 import { tr } from "../../i18n.js";
@@ -51,14 +56,17 @@ export function classifyAccountPoolStatus(
 /**
  * Converts a `UnifiedQuotaSnapshot` (gateway, harness, or account) into the
  * unified `QuotaDisplaySnapshot` contract, projecting expired windows/cooldowns
- * at `nowMs` and preserving `rate_limited` metadata.
+ * at `nowMs`, optionally filtering by declared model `buckets`, and preserving
+ * `rate_limited` metadata.
  */
 export function quotaToDisplaySnapshot(
   quota: UnifiedQuotaSnapshot | null | undefined,
   nowMs = Date.now(),
+  buckets?: readonly string[] | null,
 ): QuotaDisplaySnapshot | null {
   if (!quota) return null;
-  const projected = quota.state === "unsupported" ? quota : projectQuotaSnapshot(quota, nowMs);
+  const timeProjected = quota.state === "unsupported" ? quota : projectQuotaSnapshot(quota, nowMs);
+  const projected = projectQuotaForBuckets(timeProjected, buckets);
   const isRateLimited =
     projected.state !== "unsupported" &&
     (projected.rateLimited === true || isRuntimeQuotaCooldown(projected));
@@ -73,19 +81,30 @@ export function quotaToDisplaySnapshot(
 
 /**
  * Converts a `HarnessAccountSummary`'s cached quota snapshot + pool tier into the
- * unified `QuotaDisplaySnapshot` contract, projecting at `nowMs`, preserving
- * `rate_limited` vs `exhausted`, and clearing stale `paidCreditsFallback` once
- * no full periodic subscription window remains.
+ * unified `QuotaDisplaySnapshot` contract, projecting at `nowMs`, optionally filtering
+ * by declared model `buckets`, preserving `rate_limited` vs `exhausted`, and clearing
+ * stale `paidCreditsFallback` once no full periodic subscription window remains.
+ * When `buckets` is specified without a matching bucket-scoped `tierOverride`, the
+ * unfiltered `account.poolTier` is intentionally ignored so excluded buckets cannot
+ * override the projected health state.
  */
 export function accountQuotaToDisplaySnapshot(
   account: Pick<HarnessAccountSummary, "id" | "quota" | "poolTier" | "lastAuthState">,
   tierOverride?: HarnessAccountPoolTier,
   nowMs = Date.now(),
+  buckets?: readonly string[] | null,
 ): QuotaDisplaySnapshot | null {
-  const tier = tierOverride ?? account.poolTier;
+  const normalizedBuckets = normalizeQuotaBuckets(buckets);
+  const tier =
+    tierOverride !== undefined
+      ? tierOverride
+      : normalizedBuckets?.length
+        ? undefined
+        : account.poolTier;
   if (!account.quota) return null;
   const base = account.quota;
-  const projected = base.state === "unsupported" ? base : projectQuotaSnapshot(base, nowMs);
+  const timeProjected = base.state === "unsupported" ? base : projectQuotaSnapshot(base, nowMs);
+  const projected = projectQuotaForBuckets(timeProjected, normalizedBuckets);
 
   let state: QuotaDisplayState = projected.state;
   if (
@@ -96,8 +115,10 @@ export function accountQuotaToDisplaySnapshot(
   }
 
   const windows = projected.windows ?? [];
-  const hasPeriodicWindows = windows.some((w) => isPeriodicQuotaWindow(w, projected.source));
-  const hasFullPeriodicWindow = windows.some(
+  const textWindows = windows.filter((w) => w.group === "text");
+  const stateWindows = textWindows.length > 0 ? textWindows : windows;
+  const hasPeriodicWindows = stateWindows.some((w) => isPeriodicQuotaWindow(w, projected.source));
+  const hasFullPeriodicWindow = stateWindows.some(
     (w) => isPeriodicQuotaWindow(w, projected.source) && classifyQuotaState({ windows: [w] }) === "exhausted",
   );
   const paidCreditsFallback =
@@ -113,6 +134,49 @@ export function accountQuotaToDisplaySnapshot(
     ...(state === "rate_limited" ? { rateLimited: true } : {}),
     ...(paidCreditsFallback ? { paidCreditsFallback: true } : {}),
   };
+}
+
+export interface DraftQuotaBucketsSyncResolution {
+  /** Resolved buckets when determined synchronously, or `undefined` for unrestricted / pending RPC. */
+  buckets: readonly string[] | undefined;
+  /** True when the draft model is unlisted and needs an adapter RPC lookup (`harnesses.resolveModelQuotaBuckets`). */
+  needsRpc: boolean;
+}
+
+/**
+ * Synchronously resolves a derived identity draft's quota buckets in canonical priority order:
+ * 1. Gateway supply → unrestricted (`undefined`, no RPC)
+ * 2. Exact hit in `discoveredModels` → `resolveModelQuotaBucketsFromCatalog`
+ * 3. Unchanged non-gateway saved model with server-provided `savedQuotaBuckets` → reuse directly
+ * 4. Otherwise → caller invokes `harnesses.resolveModelQuotaBuckets` with caching & stale-request guards
+ */
+export function resolveDraftQuotaBucketsSync(input: {
+  supplyMode: "native" | "account" | "gateway";
+  targetId?: string | null;
+  effectiveModel?: string | null;
+  discoveredModels?: readonly Pick<HarnessModelCatalogEntry, "id" | "quotaBuckets">[] | null;
+  savedMatch?: boolean;
+  savedQuotaBuckets?: readonly string[] | null;
+}): DraftQuotaBucketsSyncResolution {
+  if (input.supplyMode === "gateway") {
+    return { buckets: undefined, needsRpc: false };
+  }
+  const targetId = input.targetId?.trim() ?? "";
+  const model = input.effectiveModel?.trim() ?? "";
+  if (!targetId || !model) {
+    return { buckets: undefined, needsRpc: false };
+  }
+  const fromCatalog = resolveModelQuotaBucketsFromCatalog(model, input.discoveredModels ?? undefined);
+  if (fromCatalog !== undefined) {
+    return { buckets: fromCatalog, needsRpc: false };
+  }
+  if (input.savedMatch) {
+    const saved = normalizeQuotaBuckets(input.savedQuotaBuckets);
+    if (saved !== undefined) {
+      return { buckets: saved, needsRpc: false };
+    }
+  }
+  return { buckets: undefined, needsRpc: true };
 }
 
 /**
@@ -248,12 +312,14 @@ export function formatPoolRefreshNotice(
 
 /**
  * Builds ordered `QuotaInlinePoolItem[]` and resolves the current pool winner
- * for a given `targetId` using the canonical `resolveHarnessAccountPool` rule.
+ * for a given `targetId` using the canonical `resolveHarnessAccountPool` rule,
+ * optionally scoped to declared model `buckets`.
  */
 export function buildAccountPoolView(
   targetId: string,
   allAccounts: readonly HarnessAccountSummary[],
   nowMs = Date.now(),
+  buckets?: readonly string[] | null,
 ): {
   orderedAccounts: HarnessAccountSummary[];
   decision: HarnessAccountPoolDecision;
@@ -261,8 +327,9 @@ export function buildAccountPoolView(
   activeAccount: HarnessAccountSummary | null;
   inlineItems: QuotaInlinePoolItem[];
 } {
+  const normalizedBuckets = normalizeQuotaBuckets(buckets);
   const targetAccounts = allAccounts.filter((acc) => acc.targetId === targetId);
-  const decision = resolveHarnessAccountPool(targetId, targetAccounts, nowMs);
+  const decision = resolveHarnessAccountPool(targetId, targetAccounts, nowMs, normalizedBuckets);
   const statusKind = classifyAccountPoolStatus(decision);
   const byId = new Map<string, HarnessAccountSummary>();
   for (const acc of targetAccounts) byId.set(acc.id, acc);
@@ -275,7 +342,7 @@ export function buildAccountPoolView(
     const acc = byId.get(cand.accountId);
     if (!acc) continue;
     const isActive = decision.selectedAccountId === acc.id;
-    const snapshot = accountQuotaToDisplaySnapshot(acc, cand.tier, nowMs);
+    const snapshot = accountQuotaToDisplaySnapshot(acc, cand.tier, nowMs, normalizedBuckets);
 
     let itemState: QuotaDisplayState = snapshot?.state ?? "unknown";
     if (!cand.enabled || acc.lastAuthState === "logged-out") {
@@ -322,4 +389,43 @@ export function buildAccountPoolView(
     activeAccount,
     inlineItems,
   };
+}
+
+/**
+ * Resolves the effective native-harness quota snapshot for a derived identity's model,
+ * preserving bucket/family isolation for runtime 429 cooldown snapshots (e.g. Antigravity Desktop
+ * `bucket: "claude"`) so one family's 429 never overwrites the base harness or taints sibling families.
+ */
+export function resolveHarnessQuotaForIdentity(
+  harnessQuotasById: ReadonlyMap<string, UnifiedQuotaSnapshot> | undefined,
+  harnessId: string | null | undefined,
+  model?: string | null,
+  fallbackQuota?: UnifiedQuotaSnapshot | null,
+  nowMs = Date.now(),
+  explicitScopeBucket?: string | null,
+): UnifiedQuotaSnapshot | null {
+  const hId = harnessId?.trim();
+  if (!hId) return null;
+  const family = explicitScopeBucket?.trim() || normalizeModelFamilyBucket(model);
+  if (family) {
+    const bucketed = harnessQuotasById?.get(`${hId}:${family}`);
+    if (bucketed) {
+      if (bucketed.source === "runtime-error") {
+        const projected = projectQuotaSnapshot(bucketed, nowMs);
+        const cooldownActive =
+          isRuntimeQuotaCooldown(projected) && runtimeQuotaCooldownEndsAt(projected) > nowMs;
+        if (cooldownActive || projected.state === "exhausted" || projected.state === "low") {
+          return bucketed;
+        }
+      } else {
+        return bucketed;
+      }
+    }
+  }
+  const base = harnessQuotasById?.get(hId);
+  if (base && !base.bucket) return base;
+  if (fallbackQuota && (!fallbackQuota.bucket || (family && fallbackQuota.bucket === family))) {
+    return fallbackQuota;
+  }
+  return null;
 }

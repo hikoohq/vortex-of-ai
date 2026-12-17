@@ -492,7 +492,14 @@ export function QuotaInlineBadge({
               </span>
             )}
           </span>
-          <span className="sp-qbadge-text sp-mono">{poolSummary!.text}</span>
+          <span className="sp-qbadge-text sp-mono">
+            {poolSummary!.text.split(" · ").map((seg, idx) => (
+              <span key={idx} className="sp-qbadge-seg">
+                {idx > 0 && <span className="sp-qbadge-sep" aria-hidden="true">·</span>}
+                {seg}
+              </span>
+            ))}
+          </span>
         </>
       ) : (
         <span className="sp-qbadge-text">
@@ -517,7 +524,14 @@ export function QuotaInlineBadge({
       {resolvedSource && (
         <span className={`sp-qbadge-src is-${resolvedSource.kind}`}>{resolvedSource.label}</span>
       )}
-      <span className="sp-qbadge-text sp-mono">{singleEffectiveText}</span>
+      <span className="sp-qbadge-text sp-mono">
+        {singleEffectiveText.split(" · ").map((seg, idx) => (
+          <span key={idx} className="sp-qbadge-seg">
+            {idx > 0 && <span className="sp-qbadge-sep" aria-hidden="true">·</span>}
+            {seg}
+          </span>
+        ))}
+      </span>
       {singleSummary?.primaryRemainingPct !== null && singleSummary?.primaryRemainingPct !== undefined && (
         <span className="sp-qbadge-mini-track" aria-hidden="true">
           <span
@@ -656,6 +670,15 @@ function PoolHoverCardContent({
           const summary = projected
             ? summarizeDisplayQuota(projected, locale, nowMs)
             : null;
+          const grouped =
+            item.enabled &&
+            projected &&
+            !item.summaryText?.trim() &&
+            !projected.statusLabel?.trim() &&
+            !projected.errorKind &&
+            projected.state !== "rate_limited"
+              ? groupQuotaWindows(projected.windows, projected.bucketsGrouped)
+              : [];
           const metricText = !item.enabled
             ? tr("shared.quota.state.disabled", "已停用")
             : item.summaryText?.trim() ||
@@ -698,10 +721,36 @@ function PoolHoverCardContent({
                   </span>
                 )}
               </div>
-              <div className={`sp-qhover-item-metric sp-mono is-${dot.tone}`}>
-                {metricText}
-                {summary?.resetCompact ? ` · ${summary.resetCompact}` : ""}
-              </div>
+              {grouped.length > 0 ? (
+                <div className="sp-qhover-pool-wins">
+                  {projected?.paidCreditsFallback && summary?.text && (
+                    <div className="sp-qhover-pool-win is-warn">
+                      <span className="sp-qhover-pool-win-label">{summary.text}</span>
+                    </div>
+                  )}
+                  {grouped.map((row) => {
+                    const pctText = row.remainingPct !== null ? `${formatQuotaPercent(row.remainingPct)}%` : "—";
+                    const compactReset = formatCompactResetSlot(row.resetsAt, nowMs, row.remainingPct);
+                    const fullReset = formatQuotaReset(row.resetsAt, locale, nowMs, "reset");
+                    return (
+                      <div key={row.id} className={`sp-qhover-pool-win is-${row.tone}`}>
+                        <span className="sp-qhover-pool-win-label" title={row.label}>{row.label}</span>
+                        <span className="sp-qhover-pool-win-val sp-mono">{pctText}</span>
+                        {compactReset && (
+                          <span className="sp-qhover-pool-win-reset sp-mono" title={fullReset ?? undefined}>
+                            {compactReset}
+                          </span>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              ) : (
+                <div className={`sp-qhover-item-metric sp-mono is-${dot.tone}`}>
+                  {metricText}
+                  {summary?.resetCompact ? ` · ${summary.resetCompact}` : ""}
+                </div>
+              )}
             </div>
           );
         })}
@@ -732,12 +781,20 @@ function SingleHoverCardContent({
   const formattedAmount = hasAmount
     ? formatCurrencyAmountIntl(snapshot.remaining!, snapshot.unit, locale)
     : null;
-  const resetText = formatQuotaReset(
-    snapshot.resetsAt ?? effectiveRateLimitCooldownUntil(snapshot),
-    locale,
-    nowMs,
-    snapshot.state === "rate_limited" || snapshot.source === "runtime-error" ? "retry" : "reset",
-  );
+  const isRetryCooldown =
+    snapshot.state === "rate_limited" || snapshot.source === "runtime-error";
+  const hasAnyWindowReset = grouped.some((row) => Boolean(row.resetsAt));
+  const resetText =
+    isRetryCooldown || !hasAnyWindowReset
+      ? formatQuotaReset(
+          isRetryCooldown
+            ? (snapshot.resetsAt ?? effectiveRateLimitCooldownUntil(snapshot))
+            : snapshot.resetsAt,
+          locale,
+          nowMs,
+          isRetryCooldown ? "retry" : "reset",
+        )
+      : null;
   const message =
     snapshot.guidance?.trim() ||
     (snapshot.state === "unsupported" && snapshot.unsupportedReason
@@ -763,6 +820,7 @@ function SingleHoverCardContent({
           {grouped.map((row) => {
             const pctText = row.remainingPct !== null ? `${formatQuotaPercent(row.remainingPct)}%` : "—";
             const compactReset = formatCompactResetSlot(row.resetsAt, nowMs, row.remainingPct);
+            const fullReset = formatQuotaReset(row.resetsAt, locale, nowMs, "reset");
             return (
               <div key={row.id} className={`sp-qhover-win-row is-${row.tone}`}>
                 <span className="sp-qhover-win-label" title={row.label}>{row.label}</span>
@@ -775,7 +833,11 @@ function SingleHoverCardContent({
                   />
                 </span>
                 <span className="sp-qhover-win-val sp-mono">{pctText}</span>
-                {compactReset && <span className="sp-qhover-win-reset sp-mono">{compactReset}</span>}
+                {compactReset && (
+                  <span className="sp-qhover-win-reset sp-mono" title={fullReset ?? undefined}>
+                    {compactReset}
+                  </span>
+                )}
               </div>
             );
           })}

@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import {
   DETAIL_CODES, forbidden, unavailable,
   invalidArgument,
+  normalizeQuotaBuckets,
   notFound,
   notSupported,
   type HarnessAdapter,
@@ -18,6 +19,7 @@ import {
   type HarnessLocationOptions,
   type HarnessLoginShareOptions,
   type HarnessListModelsOptions,
+  type HarnessModelCatalogEntry,
   type HarnessLoginStatusOptions,
   type HarnessOpenDesktopOptions,
   type HarnessQuotaEvent,
@@ -175,6 +177,15 @@ export function serveHarnessAdapter(adapter: HarnessAdapter, context: PluginCont
       "adapter.probe": (p) => adapter.probe(String(p.entryPath)),
       ...(adapter.listModels && {
         "adapter.models.list": (p: Record<string, unknown>) => adapter.listModels!(p as unknown as HarnessListModelsOptions),
+      }),
+      ...(adapter.resolveModelQuotaBuckets && {
+        "adapter.quota.resolveModelBuckets": async (p: Record<string, unknown>) => {
+          const result = await adapter.resolveModelQuotaBuckets!(
+            typeof p.model === "string" ? p.model : "",
+            Array.isArray(p.catalog) ? p.catalog as HarnessModelCatalogEntry[] : undefined,
+          );
+          return normalizeQuotaBuckets(result);
+        },
       }),
       "adapter.location.resolve": (p) => adapter.resolveLocation(p as unknown as HarnessLocationOptions),
       "adapter.login.share": (p) => adapter.shareLogin(p as unknown as HarnessLoginShareOptions),

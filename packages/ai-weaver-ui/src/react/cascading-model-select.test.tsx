@@ -210,30 +210,69 @@ describe("CascadingModelSelect pure grouping, Plan A view modes & search helpers
 });
 
 describe("Track 2 TODO #4, #5, #6 UI regressions", () => {
-  it("#4 maps antigravity-cli targetId and quota window keys/adapter labels in both zh-CN and en while preserving bare 5h/7d", () => {
+  it("#4 maps antigravity-cli targetId and compact quota window keys/adapter labels in both zh-CN and en while preserving custom labels", () => {
     assert.equal(targetLabel("antigravity-cli"), "Antigravity CLI");
     const prevLocale = i18n.get();
     try {
       i18n.set("zh-CN");
       assert.equal(formatQuotaWindowLabel({ key: "gemini-5h" }), "Gemini 5h");
-      assert.equal(formatQuotaWindowLabel({ key: "gemini-weekly" }), "Gemini 周额度");
-      assert.equal(formatQuotaWindowLabel({ key: "gemini-weekly", label: "Gemini Weekly" }), "Gemini 周额度");
-      assert.equal(formatQuotaWindowLabel({ key: "gemini-argon-wtu-weekly", label: "Gemini Argon Weekly" }), "Gemini Argon 周额度");
-      assert.equal(formatQuotaWindowLabel({ key: "3p-5h", label: "3P Models 5h" }), "第三方模型 5h");
-      assert.equal(formatQuotaWindowLabel({ key: "3p-weekly", label: "3P Models Weekly" }), "第三方模型周额度");
+      assert.equal(formatQuotaWindowLabel({ key: "gemini-weekly" }), "Gemini 7d");
+      assert.equal(formatQuotaWindowLabel({ key: "gemini-weekly", label: "Gemini Weekly" }), "Gemini 7d");
+      assert.equal(formatQuotaWindowLabel({ key: "gemini-weekly", label: "Gemini 7d" }), "Gemini 7d");
+      assert.equal(formatQuotaWindowLabel({ key: "gemini-argon-wtu-weekly" }), "Gemini Argon 7d");
+      assert.equal(formatQuotaWindowLabel({ key: "gemini-argon-wtu-weekly", label: "Gemini Argon Weekly" }), "Gemini Argon 7d");
+      assert.equal(formatQuotaWindowLabel({ key: "gemini-argon-wtu-weekly", label: "Gemini Argon 7d" }), "Gemini Argon 7d");
+      assert.equal(formatQuotaWindowLabel({ key: "3p-5h" }), "第三方 5h");
+      assert.equal(formatQuotaWindowLabel({ key: "3p-5h", label: "3P Models 5h" }), "第三方 5h");
+      assert.equal(formatQuotaWindowLabel({ key: "3p-5h", label: "Claude 5h" }), "Claude 5h");
+      assert.equal(formatQuotaWindowLabel({ key: "3p-weekly" }), "第三方 7d");
+      assert.equal(formatQuotaWindowLabel({ key: "3p-weekly", label: "3P Models Weekly" }), "第三方 7d");
+      assert.equal(formatQuotaWindowLabel({ key: "3p-weekly", label: "Claude 7d" }), "Claude 7d");
+      assert.equal(formatQuotaWindowLabel({ key: "3p-5h", label: "3P 5h" }), "第三方 5h");
+      assert.equal(formatQuotaWindowLabel({ key: "3p-weekly", label: "3P 7d" }), "第三方 7d");
+      assert.equal(formatQuotaWindowLabel({ key: "3p-weekly", label: "3P Weekly" }), "第三方 7d");
+      assert.equal(formatQuotaWindowLabel({ key: "3p-5h", label: "GPT 5h" }), "GPT 5h");
+      assert.equal(formatQuotaWindowLabel({ key: "3p-weekly", label: "GPT 7d" }), "GPT 7d");
       assert.equal(formatQuotaWindowLabel({ key: "5h" }), "5h");
+      assert.equal(formatQuotaWindowLabel({ key: "five_hour" }), "5h");
       assert.equal(formatQuotaWindowLabel({ key: "7d" }), "7d");
-      assert.equal(formatQuotaWindowLabel({ key: "5h", label: "5h Window" }), "5h 窗口");
-      assert.equal(formatQuotaWindowLabel({ key: "7d", label: "7d Window" }), "7d 窗口");
+      assert.equal(formatQuotaWindowLabel({ key: "seven_day" }), "7d");
+      assert.equal(formatQuotaWindowLabel({ key: "5h", label: "5h Window" }), "5h");
+      assert.equal(formatQuotaWindowLabel({ key: "7d", label: "7d Window" }), "7d");
+      assert.equal(formatQuotaWindowLabel({ key: "7d-opus" }), "Opus 7d");
+      assert.equal(formatQuotaWindowLabel({ key: "seven_day_opus", label: "Opus Weekly" }), "Opus 7d");
+      assert.equal(formatQuotaWindowLabel({ key: "7d-sonnet", label: "Sonnet 7d" }), "Sonnet 7d");
+      assert.equal(formatQuotaWindowLabel({ key: "seven_day_sonnet", label: "Sonnet Weekly" }), "Sonnet 7d");
+      assert.equal(formatQuotaWindowLabel({ key: "spark-5h" }), "Spark 5h");
+      assert.equal(formatQuotaWindowLabel({ key: "spark-5h", label: "Spark 5h Window" }), "Spark 5h");
+      assert.equal(formatQuotaWindowLabel({ key: "spark-7d", label: "Spark Weekly" }), "Spark 7d");
+      assert.equal(formatQuotaWindowLabel({ key: "spark-7d", label: "Spark 7d Window" }), "Spark 7d");
       assert.equal(formatQuotaWindowLabel({ key: "30d", label: "Monthly" }), "月额度");
+      assert.equal(formatQuotaWindowLabel({ key: "daily" }), "日额度");
+      assert.equal(formatQuotaWindowLabel({ key: "weekly" }), "周额度");
+      assert.equal(formatQuotaWindowLabel({ key: "session" }), "会话额度");
       assert.equal(formatQuotaWindowLabel({ key: "gemini-5h", label: "Custom Gemini Window" }), "Custom Gemini Window");
 
       i18n.set("en");
-      assert.equal(formatQuotaWindowLabel({ key: "gemini-weekly", label: "Gemini Weekly" }), "Gemini Weekly");
-      assert.equal(formatQuotaWindowLabel({ key: "3p-5h", label: "3P Models 5h" }), "3P Models 5h");
-      assert.equal(formatQuotaWindowLabel({ key: "3p-weekly", label: "3P Models Weekly" }), "3P Models Weekly");
-      assert.equal(formatQuotaWindowLabel({ key: "5h", label: "5h Window" }), "5h Window");
+      assert.equal(formatQuotaWindowLabel({ key: "gemini-weekly", label: "Gemini Weekly" }), "Gemini 7d");
+      assert.equal(formatQuotaWindowLabel({ key: "gemini-argon-wtu-weekly", label: "Gemini Argon Weekly" }), "Gemini Argon 7d");
+      assert.equal(formatQuotaWindowLabel({ key: "3p-5h" }), "3P 5h");
+      assert.equal(formatQuotaWindowLabel({ key: "3p-5h", label: "3P Models 5h" }), "3P 5h");
+      assert.equal(formatQuotaWindowLabel({ key: "3p-5h", label: "Claude 5h" }), "Claude 5h");
+      assert.equal(formatQuotaWindowLabel({ key: "3p-weekly" }), "3P 7d");
+      assert.equal(formatQuotaWindowLabel({ key: "3p-weekly", label: "3P Models Weekly" }), "3P 7d");
+      assert.equal(formatQuotaWindowLabel({ key: "3p-weekly", label: "Claude 7d" }), "Claude 7d");
+      assert.equal(formatQuotaWindowLabel({ key: "3p-5h", label: "3P 5h" }), "3P 5h");
+      assert.equal(formatQuotaWindowLabel({ key: "3p-weekly", label: "3P 7d" }), "3P 7d");
+      assert.equal(formatQuotaWindowLabel({ key: "3p-5h", label: "GPT 5h" }), "GPT 5h");
+      assert.equal(formatQuotaWindowLabel({ key: "5h", label: "5h Window" }), "5h");
+      assert.equal(formatQuotaWindowLabel({ key: "7d", label: "7d Window" }), "7d");
+      assert.equal(formatQuotaWindowLabel({ key: "7d-opus", label: "Opus Weekly" }), "Opus 7d");
+      assert.equal(formatQuotaWindowLabel({ key: "spark-7d", label: "Spark 7d Window" }), "Spark 7d");
       assert.equal(formatQuotaWindowLabel({ key: "30d", label: "Monthly" }), "Monthly");
+      assert.equal(formatQuotaWindowLabel({ key: "daily" }), "Daily");
+      assert.equal(formatQuotaWindowLabel({ key: "weekly" }), "Weekly");
+      assert.equal(formatQuotaWindowLabel({ key: "session" }), "Session");
     } finally {
       i18n.set(prevLocale);
     }

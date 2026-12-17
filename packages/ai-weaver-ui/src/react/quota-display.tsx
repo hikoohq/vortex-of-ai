@@ -34,6 +34,7 @@ export interface GroupedQuotaWindow {
   key: string;
   label: string;
   group?: string;
+  bucket?: string;
   remainingPct: number | null;
   rawRemainingPct: number | null;
   outOfRange: boolean;
@@ -63,8 +64,9 @@ export function createQuotaOverlayTracker(): QuotaOverlayTracker {
   return { seq: 0, entries: new Map() };
 }
 
-function quotaOverlayKey(scope: QuotaScopeKind, scopeId: string): string {
-  return `${scope}:${scopeId}`;
+function quotaOverlayKey(scope: QuotaScopeKind, scopeId: string, bucket?: string): string {
+  const b = bucket?.trim();
+  return b ? `${scope}:${scopeId}:${b}` : `${scope}:${scopeId}`;
 }
 
 function normalizedFingerprint(snapshot: UnifiedQuotaSnapshot | null | undefined): string | undefined {
@@ -98,8 +100,9 @@ export function recordQuotaOverlay(
   scope: QuotaScopeKind,
   scopeId: string,
   snapshot: UnifiedQuotaSnapshot | null,
+  bucket?: string,
 ): boolean {
-  const key = quotaOverlayKey(scope, scopeId);
+  const key = quotaOverlayKey(scope, scopeId, bucket ?? snapshot?.bucket);
   const existing = tracker.entries.get(key);
   if (
     snapshot !== null &&
@@ -127,8 +130,9 @@ export function resolveFreshQuota(
   scope: QuotaScopeKind,
   scopeId: string,
   listSnapshot: UnifiedQuotaSnapshot | null | undefined,
+  bucket?: string,
 ): UnifiedQuotaSnapshot | null {
-  const key = quotaOverlayKey(scope, scopeId);
+  const key = quotaOverlayKey(scope, scopeId, bucket ?? listSnapshot?.bucket);
   const entry = tracker.entries.get(key);
   if (!entry) return listSnapshot ?? null;
   if (entry.snapshot && listSnapshot && hasMismatchedFingerprint(entry, listSnapshot)) {
@@ -161,15 +165,16 @@ export function mergeQuotaOverlayList(
   const seen = new Set<string>();
   for (const item of items) {
     if (item.scope !== scope) continue;
-    seen.add(item.scopeId);
-    const merged = resolveFreshQuota(tracker, sinceSeq, scope, item.scopeId, item);
+    const itemKey = item.bucket?.trim() ? `${item.scopeId}:${item.bucket.trim()}` : item.scopeId;
+    seen.add(itemKey);
+    const merged = resolveFreshQuota(tracker, sinceSeq, scope, item.scopeId, item, item.bucket);
     if (merged) out.push(merged);
   }
   const prefix = `${scope}:`;
   for (const [key, entry] of tracker.entries) {
     if (!key.startsWith(prefix) || entry.seq <= sinceSeq || !entry.snapshot) continue;
-    const scopeId = key.slice(prefix.length);
-    if (!seen.has(scopeId)) out.push(entry.snapshot);
+    const suffix = key.slice(prefix.length);
+    if (!seen.has(suffix)) out.push(entry.snapshot);
   }
   return out;
 }
@@ -485,10 +490,12 @@ export function groupQuotaWindows(
     const tone = remainingTone(rem?.clamped ?? null, win);
     const label = formatQuotaWindowLabel(win);
     const explicitModels = (win.models ?? []).map((m) => m.trim()).filter(Boolean);
+    const bucketKey = win.bucket?.trim() ?? "";
+    const resetKey = win.resetsAt?.trim() ?? "";
     const foldKey = win.poolId
-      ? `pool:${win.poolId}`
+      ? `pool:${win.poolId}:${bucketKey}:${resetKey}`
       : bucketsGrouped && win.group && rem !== null && win.resetsAt
-        ? `grp:${win.group}:${Math.round(rem.clamped)}:${win.resetsAt}`
+        ? `grp:${win.group}:${bucketKey}:${Math.round(rem.clamped)}:${win.resetsAt}`
         : null;
 
     const existing = foldKey ? byPool.get(foldKey) : undefined;
@@ -506,6 +513,7 @@ export function groupQuotaWindows(
       key: win.key,
       label,
       ...(win.group ? { group: win.group } : {}),
+      ...(win.bucket ? { bucket: win.bucket } : {}),
       remainingPct: rem ? rem.clamped : null,
       rawRemainingPct: rem ? rem.raw : null,
       outOfRange: Boolean(rem?.outOfRange),

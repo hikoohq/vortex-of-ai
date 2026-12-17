@@ -45,6 +45,7 @@ export * from "./notification-center.js";
 export * from "./identity-workbench/index.js";
 export * from "./identity-quick-launch-dialog.js";
 export * from "./quick-derive-identity-dialog.js";
+export * from "./quota-window-labels.js";
 export * from "./quota-display.js";
 export * from "./quota-components/index.js";
 export * from "./account-auth-dialog.js";

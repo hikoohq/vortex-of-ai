@@ -1,4 +1,5 @@
 export * from "./adapter-rpc.js";
+export * from "./adapter-base.js";
 export * from "./tui-launch.js";
 export * from "./acp.js";
 export * from "./metrics.js";

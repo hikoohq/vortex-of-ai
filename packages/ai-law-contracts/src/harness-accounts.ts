@@ -1,6 +1,6 @@
 import type { HarnessAuthFlowKind, HarnessAuthStartResult, HarnessAuthState } from "./harness.js";
 import {
-  isPeriodicQuotaWindow, isRuntimeQuotaCooldown, projectQuotaSnapshot, quotaWindowResetAt,
+  isPeriodicQuotaWindow, isRuntimeQuotaCooldown, projectQuotaForBuckets, projectQuotaSnapshot, quotaWindowResetAt,
   type UnifiedQuotaSnapshot,
 } from "./quota.js";
 
@@ -74,6 +74,7 @@ export interface HarnessAccountPoolRefreshResult {
 
 function poolCandidate(
   account: HarnessAccountRecord & { quota?: UnifiedQuotaSnapshot | null }, rank: number, nowMs: number,
+  buckets?: readonly string[] | null,
 ): HarnessAccountPoolCandidate {
   const candidate = { accountId: account.id, rank, enabled: account.enabled !== false };
   if (!candidate.enabled) return { ...candidate, tier: "unavailable", reason: "disabled" };
@@ -81,12 +82,14 @@ function poolCandidate(
   if (account.quota?.errorKind === "auth") return { ...candidate, tier: "unavailable", reason: "auth" };
   if (!account.quota) return { ...candidate, tier: "free-window" };
 
-  const quota = projectQuotaSnapshot(account.quota, nowMs);
-  const full = quota.windows?.filter(window => (window.remaining ?? Infinity) <= 0 || (window.usedPercent ?? 0) >= 100) ?? [];
+  const quota = projectQuotaForBuckets(projectQuotaSnapshot(account.quota, nowMs), buckets);
+  const full = quota.windows?.filter(window => window.status === "exhausted" ||
+    (window.remaining ?? Infinity) <= 0 || (window.usedPercent ?? 0) >= 100) ?? [];
   const subscriptionFull = full.some(window => isPeriodicQuotaWindow(window, quota.source));
   const balanceEmpty = quota.remaining !== undefined && quota.remaining <= 0;
-  const paidFallback = quota.paidCreditsFallback === true || (quota.state === "low" &&
-    ((quota.remaining ?? 0) > 0 || /(?:当前消耗付费积分|using paid credits)/i.test(quota.message ?? "")));
+  const paidFallback = !full.some(window => window.status === "exhausted") &&
+    (quota.paidCreditsFallback === true || (quota.state === "low" &&
+      ((quota.remaining ?? 0) > 0 || /(?:当前消耗付费积分|using paid credits)/i.test(quota.message ?? ""))));
   const runtimeCooldown = isRuntimeQuotaCooldown(quota);
   if (!runtimeCooldown && !balanceEmpty && subscriptionFull && paidFallback) return { ...candidate, tier: "paid-credits" };
   let tier: HarnessAccountPoolTier = "free-window";
@@ -103,10 +106,11 @@ export function resolveHarnessAccountPool(
   targetId: string,
   accounts: readonly (HarnessAccountRecord & { quota?: UnifiedQuotaSnapshot | null })[],
   nowMs = Date.now(),
+  buckets?: readonly string[] | null,
 ): HarnessAccountPoolDecision {
   const candidates = accounts.filter(account => account.targetId === targetId)
     .sort((a, b) => (a.priority ?? Infinity) - (b.priority ?? Infinity))
-    .map((account, index) => poolCandidate(account, index + 1, nowMs));
+    .map((account, index) => poolCandidate(account, index + 1, nowMs, buckets));
   const selected = candidates.find(candidate => candidate.tier === "free-window") ??
     candidates.find(candidate => candidate.tier === "paid-credits");
   const earliestResetAt = selected ? undefined : candidates.flatMap(candidate => candidate.resetsAt ?? []).sort()[0];

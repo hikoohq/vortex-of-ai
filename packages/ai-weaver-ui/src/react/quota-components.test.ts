@@ -13,6 +13,8 @@ import {
   earliestAccountPoolExpiryMs,
   formatPoolRefreshNotice,
   quotaToDisplaySnapshot,
+  resolveDraftQuotaBucketsSync,
+  resolveHarnessQuotaForIdentity,
   summarizePoolRefreshResults,
 } from "./identity-workbench/account-pool-view.js";
 import {
@@ -29,6 +31,7 @@ import { IdentityTreeSidebar } from "./identity-workbench/IdentityTreeSidebar.js
 import { HarnessAccountsPanel } from "./harness-accounts-panel.js";
 import {
   createQuotaOverlayTracker,
+  groupQuotaWindows,
   mergeQuotaOverlayList,
   projectQuotaForDisplay,
   recordQuotaOverlay,
@@ -851,5 +854,366 @@ describe("Stage 1B account sequential pool workbench model & panel integration",
     const accRl = accountQuotaToDisplaySnapshot(cooldownAccount, undefined, T0 + 10_000)!;
     assert.equal(accRl.state, "rate_limited");
     assert.equal(resolveQuotaVisualTone(accRl.state), "warn");
+  });
+
+  it("TODO #C: projects Antigravity multi-bucket pools, preserves independent per-window resetsAt, guards unfiltered poolTier, and renders IdentityTreeSidebar per-bucket", () => {
+    const H = 3_600_000;
+    const D = 24 * H;
+    // Every bucket window has a strictly distinct resetsAt
+    const rGem5h = new Date(T0 + 4 * H + 30 * 60_000).toISOString();
+    const rGem7d = new Date(T0 + 6 * D + 2 * H).toISOString();
+    const rArgon7d = new Date(T0 + 5 * D + 18 * H).toISOString();
+    const r3p5h = new Date(T0 + 2 * H + 15 * 60_000).toISOString();
+    const r3p7d = new Date(T0 + 4 * D + 10 * H).toISOString();
+
+    const r2Gem5h = new Date(T0 + 1 * H + 10 * 60_000).toISOString();
+    const r2Gem7d = new Date(T0 + 2 * D + 12 * H).toISOString();
+    const r2Argon7d = new Date(T0 + 3 * D + 6 * H).toISOString();
+    const r23p5h = new Date(T0 + 3 * H + 40 * 60_000).toISOString();
+    const r23p7d = new Date(T0 + 6 * D + 5 * H).toISOString();
+
+    const agyAcc1 = makeAccount({
+      id: "agy-1",
+      targetId: "antigravity-cli",
+      label: "AGY #1",
+      priority: 0,
+      rank: 1,
+      poolTier: "exhausted",
+      quota: {
+        scope: "account",
+        scopeId: "agy-1",
+        state: "exhausted",
+        source: "adapter-query",
+        checkedAt: new Date(T0).toISOString(),
+        resetsAt: r3p5h,
+        windows: [
+          { key: "gemini-5h", label: "Gemini 5h", bucket: "gemini", usedPercent: 18, resetsAt: rGem5h },
+          { key: "gemini-weekly", label: "Gemini 7d", bucket: "gemini", usedPercent: 30, resetsAt: rGem7d },
+          { key: "gemini-argon-wtu-weekly", label: "Gemini Argon 7d", bucket: "gemini-argon", usedPercent: 40, resetsAt: rArgon7d },
+          { key: "3p-5h", label: "Claude 5h", bucket: "3p", usedPercent: 100, resetsAt: r3p5h },
+          { key: "3p-weekly", label: "Claude 7d", bucket: "3p", usedPercent: 88, resetsAt: r3p7d },
+        ],
+      },
+    });
+    const agyAcc2 = makeAccount({
+      id: "agy-2",
+      targetId: "antigravity-cli",
+      label: "AGY #2",
+      priority: 1,
+      rank: 2,
+      poolTier: "exhausted",
+      quota: {
+        scope: "account",
+        scopeId: "agy-2",
+        state: "exhausted",
+        source: "adapter-query",
+        checkedAt: new Date(T0).toISOString(),
+        resetsAt: r2Gem5h,
+        windows: [
+          { key: "gemini-5h", label: "Gemini 5h", bucket: "gemini", usedPercent: 100, resetsAt: r2Gem5h },
+          { key: "gemini-weekly", label: "Gemini 7d", bucket: "gemini", usedPercent: 95, resetsAt: r2Gem7d },
+          { key: "gemini-argon-wtu-weekly", label: "Gemini Argon 7d", bucket: "gemini-argon", usedPercent: 20, resetsAt: r2Argon7d },
+          { key: "3p-5h", label: "Claude 5h", bucket: "3p", usedPercent: 25, resetsAt: r23p5h },
+          { key: "3p-weekly", label: "Claude 7d", bucket: "3p", usedPercent: 15, resetsAt: r23p7d },
+        ],
+      },
+    });
+
+    // 1. Engine-level (no buckets) keeps all 5 windows with distinct resetsAt
+    const fullPool = buildAccountPoolView("antigravity-cli", [agyAcc1, agyAcc2], T0);
+    assert.equal(fullPool.inlineItems[0]?.snapshot?.windows?.length, 5);
+
+    // 2. Claude derived pool switches to AGY #2, shows ONLY Claude 5h/7d with Claude's own resetsAt
+    const claudePool = buildAccountPoolView("antigravity-cli", [agyAcc1, agyAcc2], T0, ["3p"]);
+    assert.equal(claudePool.activeAccount?.id, "agy-2");
+    assert.deepEqual(
+      claudePool.inlineItems[1]?.snapshot?.windows?.map((w) => [w.key, w.resetsAt]),
+      [["3p-5h", r23p5h], ["3p-weekly", r23p7d]],
+    );
+    assert.equal(claudePool.inlineItems[0]?.state, "exhausted");
+    assert.equal(claudePool.inlineItems[0]?.snapshot?.resetsAt, r3p5h);
+    assert.notEqual(claudePool.inlineItems[0]?.snapshot?.resetsAt, rGem5h);
+
+    // 3. Gemini derived pool stays on AGY #1, shows ONLY Gemini 5h/7d with Gemini's own resetsAt
+    const geminiPool = buildAccountPoolView("antigravity-cli", [agyAcc1, agyAcc2], T0, ["gemini"]);
+    assert.equal(geminiPool.activeAccount?.id, "agy-1");
+    assert.deepEqual(
+      geminiPool.inlineItems[0]?.snapshot?.windows?.map((w) => [w.key, w.resetsAt]),
+      [["gemini-5h", rGem5h], ["gemini-weekly", rGem7d]],
+    );
+    assert.equal(geminiPool.inlineItems[0]?.state, "ok");
+    assert.notEqual(geminiPool.inlineItems[0]?.snapshot?.resetsAt, r3p5h);
+
+    // 4. Argon derived pool stays on AGY #1, shows ONLY Gemini Argon 7d with Argon's own resetsAt
+    const argonPool = buildAccountPoolView("antigravity-cli", [agyAcc1, agyAcc2], T0, ["gemini-argon"]);
+    assert.equal(argonPool.activeAccount?.id, "agy-1");
+    assert.deepEqual(
+      argonPool.inlineItems[0]?.snapshot?.windows?.map((w) => [w.key, w.resetsAt]),
+      [["gemini-argon-wtu-weekly", rArgon7d]],
+    );
+
+    // 5. Fixed account with unfiltered poolTier="paid-credits"/"exhausted" must NOT poison Gemini bucket
+    const fixedPaidAcc = { ...agyAcc1, poolTier: "paid-credits" as const };
+    const fixedGeminiSnap = accountQuotaToDisplaySnapshot(fixedPaidAcc, undefined, T0, ["gemini"])!;
+    assert.equal(fixedGeminiSnap.state, "ok");
+    assert.equal(fixedGeminiSnap.paidCreditsFallback, undefined);
+    assert.deepEqual(fixedGeminiSnap.windows?.map((w) => w.key), ["gemini-5h", "gemini-weekly"]);
+
+    // 6. groupQuotaWindows never folds across different bucket or different resetsAt
+    const groupedNoFold = groupQuotaWindows([
+      { key: "gemini-5h", label: "Gemini 5h", bucket: "gemini", poolId: "shared-id", group: "text", usedPercent: 20, resetsAt: rGem5h },
+      { key: "3p-5h", label: "Claude 5h", bucket: "3p", poolId: "shared-id", group: "text", usedPercent: 20, resetsAt: rGem5h },
+      { key: "gemini-5h-b", label: "Gemini 5h B", bucket: "gemini", poolId: "shared-id", group: "text", usedPercent: 20, resetsAt: r3p5h },
+    ], true);
+    assert.equal(groupedNoFold.length, 3);
+
+    // 7. summarizeDisplayQuota never borrows snapshot.resetsAt OR second window resetsAt when first lacks resetsAt (P1-6)
+    const noBorrow = summarizeDisplayQuota({
+      state: "ok",
+      checkedAt: new Date(T0).toISOString(),
+      resetsAt: r3p5h,
+      windows: [{ key: "gemini-5h", label: "Gemini 5h", bucket: "gemini", usedPercent: 20 }],
+    }, "zh-CN", T0);
+    assert.equal(noBorrow.resetCompact, null);
+
+    const noBorrowSecond = summarizeDisplayQuota({
+      state: "exhausted",
+      checkedAt: new Date(T0).toISOString(),
+      resetsAt: new Date(T0 + 45 * 60_000).toISOString(),
+      windows: [
+        { key: "spark-5h", label: "Spark 5h", bucket: "spark", usedPercent: 100 },
+        { key: "7d", label: "7d", usedPercent: undefined, resetsAt: new Date(T0 + 6 * H).toISOString() },
+      ],
+    }, "zh-CN", T0);
+    assert.equal(noBorrowSecond.text, "Spark 5h 0%");
+    assert.equal(noBorrowSecond.resetCompact, null);
+
+    // 7b. summarizeDisplayQuota surfaces contract-aligned low (<=20% remaining) / exhausted bottleneck window & its independent resetsAt
+    const opusSum = summarizeDisplayQuota({
+      state: "low",
+      checkedAt: new Date(T0).toISOString(),
+      windows: [
+        { key: "5h", label: "5h", usedPercent: 22, resetsAt: new Date(T0 + 3 * H + 5 * 60_000).toISOString() },
+        { key: "7d", label: "7d", usedPercent: 28, resetsAt: new Date(T0 + 5 * D + 4 * H).toISOString() },
+        { key: "7d-opus", label: "Opus 7d", bucket: "opus", usedPercent: 82, resetsAt: new Date(T0 + 2 * D + 7 * H).toISOString() },
+      ],
+    }, "zh-CN", T0);
+    assert.match(opusSum.text, /^Opus 7d 18% · 5h 78%/);
+    assert.equal(opusSum.resetCompact, "2d07h");
+
+    const sparkSum = summarizeDisplayQuota({
+      state: "exhausted",
+      checkedAt: new Date(T0).toISOString(),
+      windows: [
+        { key: "5h", label: "5h", usedPercent: 14, resetsAt: new Date(T0 + 4 * H + 12 * 60_000).toISOString() },
+        { key: "spark-5h", label: "Spark 5h", bucket: "spark", usedPercent: 100, resetsAt: new Date(T0 + 1 * H + 25 * 60_000).toISOString() },
+        { key: "7d", label: "7d", usedPercent: 19, resetsAt: new Date(T0 + 6 * D + 9 * H).toISOString() },
+        { key: "spark-7d", label: "Spark 7d", bucket: "spark", usedPercent: 86, resetsAt: new Date(T0 + 3 * D + 14 * H).toISOString() },
+      ],
+    }, "zh-CN", T0);
+    assert.match(sparkSum.text, /^Spark 5h 0% · 5h 86%/);
+    assert.equal(sparkSum.resetCompact, "1h25m");
+
+    // 7c. P1-9: resolveHarnessQuotaForIdentity & mergeQuotaOverlayList isolate Desktop 429 family buckets
+    const overlay = createQuotaOverlayTracker();
+    const deskBase: UnifiedQuotaSnapshot = {
+      scope: "harness",
+      scopeId: "agy-desk",
+      state: "ok",
+      source: "adapter-query",
+      checkedAt: new Date(T0).toISOString(),
+      windows: [{ key: "gemini-5h", label: "Gemini 5h", bucket: "gemini", usedPercent: 10, resetsAt: rGem5h }],
+    };
+    const deskClaude429: UnifiedQuotaSnapshot = {
+      scope: "harness",
+      scopeId: "agy-desk",
+      bucket: "claude",
+      state: "exhausted",
+      source: "runtime-error",
+      rateLimited: true,
+      checkedAt: new Date(T0 + 1000).toISOString(),
+      resetsAt: new Date(T0 + 30 * 60_000).toISOString(),
+    };
+    recordQuotaOverlay(overlay, "harness", "agy-desk", deskBase);
+    recordQuotaOverlay(overlay, "harness", "agy-desk", deskClaude429, "claude");
+    const mergedHarnessList = mergeQuotaOverlayList([deskBase], overlay, 0, "harness");
+    assert.equal(mergedHarnessList.length, 2);
+    const deskMap = new Map<string, UnifiedQuotaSnapshot>();
+    for (const q of mergedHarnessList) {
+      deskMap.set(q.bucket ? `${q.scopeId}:${q.bucket}` : q.scopeId, q);
+    }
+    assert.equal(resolveHarnessQuotaForIdentity(deskMap, "agy-desk", "claude-sonnet-4-6", null, T0)?.bucket, "claude");
+    assert.equal(resolveHarnessQuotaForIdentity(deskMap, "agy-desk", "gemini-4-neon", null, T0)?.state, "ok");
+    assert.equal(resolveHarnessQuotaForIdentity(deskMap, "agy-desk", "gemini-4-neon", deskClaude429, T0)?.bucket, undefined);
+
+    // 8. QuotaMetricGrid shows per-window distinct resetsAt and suppresses competing header topReset
+    const nowIso = new Date().toISOString();
+    const f1 = new Date(Date.now() + 2 * H + 15 * 60_000).toISOString();
+    const f2 = new Date(Date.now() + 4 * D + 10 * H).toISOString();
+    const gridHtml = renderToStaticMarkup(
+      createElement(QuotaMetricGrid, {
+        title: "剩余额度",
+        snapshot: {
+          state: "ok",
+          checkedAt: nowIso,
+          resetsAt: new Date(Date.now() + 45 * 60_000).toISOString(),
+          windows: [
+            { key: "3p-5h", label: "Claude 5h", bucket: "3p", usedPercent: 25, resetsAt: f1 },
+            { key: "3p-weekly", label: "Claude 7d", bucket: "3p", usedPercent: 15, resetsAt: f2 },
+          ],
+        },
+      }),
+    );
+    assert.match(gridHtml, /Claude 5h/);
+    assert.match(gridHtml, /Claude 7d/);
+    assert.doesNotMatch(gridHtml, /sp-qgrid-meta-chip/, "header must not display competing top-level resetsAt when windows have own resetsAt");
+
+    // 9. resolveDraftQuotaBucketsSync priority order: gateway -> catalog -> saved -> rpc
+    assert.deepEqual(
+      resolveDraftQuotaBucketsSync({ supplyMode: "gateway", targetId: "antigravity-cli", effectiveModel: "claude-sonnet-4-6" }),
+      { buckets: undefined, needsRpc: false },
+    );
+    assert.deepEqual(
+      resolveDraftQuotaBucketsSync({
+        supplyMode: "account",
+        targetId: "antigravity-cli",
+        effectiveModel: "claude-sonnet-4-6",
+        discoveredModels: [{ id: "claude-sonnet-4-6", quotaBuckets: ["3p"] }],
+        savedMatch: true,
+        savedQuotaBuckets: ["gemini"],
+      }),
+      { buckets: ["3p"], needsRpc: false },
+    );
+    assert.deepEqual(
+      resolveDraftQuotaBucketsSync({
+        supplyMode: "account",
+        targetId: "antigravity-cli",
+        effectiveModel: "gemini-4-argon",
+        discoveredModels: [],
+        savedMatch: true,
+        savedQuotaBuckets: ["gemini-argon"],
+      }),
+      { buckets: ["gemini-argon"], needsRpc: false },
+    );
+    assert.deepEqual(
+      resolveDraftQuotaBucketsSync({
+        supplyMode: "account",
+        targetId: "antigravity-cli",
+        effectiveModel: "custom-lab-x1",
+        discoveredModels: [{ id: "gemini-4-neon", quotaBuckets: ["gemini"] }],
+        savedMatch: false,
+      }),
+      { buckets: undefined, needsRpc: true },
+    );
+
+    // 10. IdentityTreeSidebar renders distinct bucket-scoped pool summaries per derived identity
+    const nowAcc1 = {
+      ...agyAcc1,
+      quota: {
+        ...agyAcc1.quota!,
+        checkedAt: nowIso,
+        resetsAt: f1,
+        windows: agyAcc1.quota!.windows!.map((w, i) => ({
+          ...w,
+          resetsAt: new Date(Date.now() + (i + 2) * H).toISOString(),
+        })),
+      },
+    };
+    const nowAcc2 = {
+      ...agyAcc2,
+      quota: {
+        ...agyAcc2.quota!,
+        checkedAt: nowIso,
+        resetsAt: f2,
+        windows: agyAcc2.quota!.windows!.map((w, i) => ({
+          ...w,
+          resetsAt: new Date(Date.now() + (i + 7) * H).toISOString(),
+        })),
+      },
+    };
+    const sidebarHtml = renderToStaticMarkup(
+      createElement(IdentityTreeSidebar, {
+        harnesses: [
+          {
+            id: "agy-main",
+            name: "Antigravity CLI",
+            targetId: "antigravity-cli",
+            entryPath: "/usr/local/bin/agy",
+            resolvedEntry: "/usr/local/bin/agy",
+            available: true,
+            granted: true,
+            usedBy: [],
+          },
+        ],
+        identities: [
+          normalizeWorkbenchItem({
+            ref: { identity: "agy-claude" },
+            id: "agy-claude",
+            default: false,
+            name: "Claude 身份",
+            harnessId: "agy-main",
+            targetId: "antigravity-cli",
+            accountPool: true,
+            model: "claude-sonnet-4-6",
+            quotaBuckets: ["3p"],
+            userTags: [],
+            fromMarket: false,
+            marketCategories: [],
+            issues: [],
+            document: { specVersion: "1", harness: "agy-main", accountPool: true, model: "claude-sonnet-4-6" },
+          }),
+          normalizeWorkbenchItem({
+            ref: { identity: "agy-gemini" },
+            id: "agy-gemini",
+            default: false,
+            name: "Gemini 身份",
+            harnessId: "agy-main",
+            targetId: "antigravity-cli",
+            accountPool: true,
+            model: "gemini-4-neon",
+            quotaBuckets: ["gemini"],
+            userTags: [],
+            fromMarket: false,
+            marketCategories: [],
+            issues: [],
+            document: { specVersion: "1", harness: "agy-main", accountPool: true, model: "gemini-4-neon" },
+          }),
+          normalizeWorkbenchItem({
+            ref: { identity: "agy-argon" },
+            id: "agy-argon",
+            default: false,
+            name: "Argon 身份",
+            harnessId: "agy-main",
+            targetId: "antigravity-cli",
+            accountPool: true,
+            model: "gemini-4-argon",
+            quotaBuckets: ["gemini-argon"],
+            userTags: [],
+            fromMarket: false,
+            marketCategories: [],
+            issues: [],
+            document: { specVersion: "1", harness: "agy-main", accountPool: true, model: "gemini-4-argon" },
+          }),
+        ],
+        accounts: [nowAcc1, nowAcc2],
+        accountsById: new Map([[nowAcc1.id, nowAcc1], [nowAcc2.id, nowAcc2]]),
+        gatewaysById: new Map(),
+        allTags: [],
+        selection: null,
+        loading: false,
+        filter: { query: "", values: {} },
+        onFilterChange: () => {},
+        onSelectBase: () => {},
+        onSelectDerived: () => {},
+        onCreateDerived: () => {},
+        onScanHarness: () => {},
+        onRegisterHarness: () => {},
+        onRefresh: () => {},
+        onQuickLaunch: () => {},
+      }),
+    );
+    assert.match(sidebarHtml, /#2 · Claude 5h 75% · Claude 7d 85%/);
+    assert.match(sidebarHtml, /#1 · Gemini 5h 82% · Gemini 7d 70%/);
+    assert.match(sidebarHtml, /#1 · Gemini Argon 7d 60%/);
   });
 });

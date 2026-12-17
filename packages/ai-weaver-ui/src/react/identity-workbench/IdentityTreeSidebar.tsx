@@ -1,8 +1,9 @@
 import { memo, useMemo, useState } from "react";
-import type {
-  AdapterCapabilitySummary,
-  HarnessAccountSummary,
-  UnifiedQuotaSnapshot,
+import {
+  normalizeQuotaBuckets,
+  type AdapterCapabilitySummary,
+  type HarnessAccountSummary,
+  type UnifiedQuotaSnapshot,
 } from "@hikoo-core/ai-law-contracts";
 import { tr } from "../../i18n.js";
 import { AvatarBadge } from "../avatar-badge.js";
@@ -18,6 +19,7 @@ import {
   accountQuotaToDisplaySnapshot,
   buildAccountPoolView,
   quotaToDisplaySnapshot,
+  resolveHarnessQuotaForIdentity,
   useAccountPoolExpiryClock,
 } from "./account-pool-view.js";
 import {
@@ -85,6 +87,7 @@ function resolveDerivedEffectiveQuota(
   gatewayQuotasById?: ReadonlyMap<string, UnifiedQuotaSnapshot>,
   harnessQuotasById?: ReadonlyMap<string, UnifiedQuotaSnapshot>,
   baseHarness?: HarnessEntry | null,
+  nowMs = Date.now(),
 ): UnifiedQuotaSnapshot | null {
   // Single effective layer uniqueness: Gateway > Official Account > Native Harness (never fallback across layers).
   const mode = getIdentitySupplyMode(item);
@@ -97,7 +100,19 @@ function resolveDerivedEffectiveQuota(
     return accId ? (accountsById.get(accId)?.quota ?? null) : null;
   }
   const hId = baseHarness?.id ?? item.harnessId;
-  return hId ? (harnessQuotasById?.get(hId) ?? baseHarness?.quota ?? null) : null;
+  const effectiveModel =
+    (typeof item.model === "string" && item.model.trim()) ||
+    (typeof item.document.model === "string" && item.document.model.trim()) ||
+    baseHarness?.defaultModel ||
+    undefined;
+  return resolveHarnessQuotaForIdentity(
+    harnessQuotasById,
+    hId,
+    effectiveModel,
+    baseHarness?.quota ?? null,
+    nowMs,
+    item.quotaScopeBucket,
+  );
 }
 
 export const IdentityTreeSidebar = memo(function IdentityTreeSidebar({
@@ -149,6 +164,31 @@ export const IdentityTreeSidebar = memo(function IdentityTreeSidebar({
     }
     return map;
   }, [allAccounts, poolNowMs]);
+  const harnessById = useMemo(() => {
+    const map = new Map<string, HarnessEntry>();
+    for (const h of harnesses) map.set(h.id, h);
+    return map;
+  }, [harnesses]);
+  const poolViewByTargetAndBuckets = useMemo(() => {
+    const map = new Map<string, ReturnType<typeof buildAccountPoolView>>();
+    for (const item of derivedItems) {
+      const supplyMode = getIdentitySupplyMode(item);
+      if (supplyMode !== "account" || !readIdentityAccountPool(item.document, item.accountPool)) continue;
+      const buckets = normalizeQuotaBuckets(item.quotaBuckets);
+      if (!buckets?.length) continue;
+      const parentHarnessId =
+        typeof item.document.harness === "string" && item.document.harness.trim()
+          ? item.document.harness.trim()
+          : (item.harnessId ?? "");
+      const targetId = harnessById.get(parentHarnessId)?.targetId ?? item.targetId ?? "";
+      if (!targetId) continue;
+      const cacheKey = `${targetId}|${buckets.join(",")}`;
+      if (!map.has(cacheKey)) {
+        map.set(cacheKey, buildAccountPoolView(targetId, allAccounts, poolNowMs, buckets));
+      }
+    }
+    return map;
+  }, [allAccounts, derivedItems, harnessById, poolNowMs]);
 
   const filterFields = useMemo<FilterField[]>(() => {
     void locale;
@@ -588,11 +628,18 @@ export const IdentityTreeSidebar = memo(function IdentityTreeSidebar({
                                   </span>
                                   {(() => {
                                     const supplyMode = getIdentitySupplyMode(item);
+                                    const itemBuckets =
+                                      supplyMode === "gateway" ? undefined : normalizeQuotaBuckets(item.quotaBuckets);
                                     const isPoolDerived =
                                       supplyMode === "account" && readIdentityAccountPool(item.document, item.accountPool);
                                     if (isPoolDerived) {
                                       const targetId = group.harness?.targetId ?? item.targetId ?? "";
-                                      const targetPool = targetId ? poolViewByTarget.get(targetId) : undefined;
+                                      const targetPool = targetId
+                                        ? itemBuckets?.length
+                                          ? (poolViewByTargetAndBuckets.get(`${targetId}|${itemBuckets.join(",")}`) ??
+                                              buildAccountPoolView(targetId, allAccounts, poolNowMs, itemBuckets))
+                                          : poolViewByTarget.get(targetId)
+                                        : undefined;
                                       if (targetPool && targetPool.inlineItems.length > 0) {
                                         return (
                                           <QuotaInlineBadge
@@ -625,7 +672,7 @@ export const IdentityTreeSidebar = memo(function IdentityTreeSidebar({
                                     const fixedAcc = fixedAccId ? accountsById.get(fixedAccId) : undefined;
                                     const snap =
                                       supplyMode === "account" && fixedAcc
-                                        ? accountQuotaToDisplaySnapshot(fixedAcc, undefined, poolNowMs)
+                                        ? accountQuotaToDisplaySnapshot(fixedAcc, undefined, poolNowMs, itemBuckets)
                                         : quotaToDisplaySnapshot(
                                             resolveDerivedEffectiveQuota(
                                               item,
@@ -633,8 +680,10 @@ export const IdentityTreeSidebar = memo(function IdentityTreeSidebar({
                                               gatewayQuotasById,
                                               harnessQuotasById,
                                               group.harness,
+                                              poolNowMs,
                                             ),
                                             poolNowMs,
+                                            itemBuckets,
                                           );
                                     return (
                                       <QuotaInlineBadge

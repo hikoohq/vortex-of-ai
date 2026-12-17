@@ -7,7 +7,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import {
   HARNESS_ACCOUNTS_CHANGED_EVENT, callerKey, isVortexError, unavailable, type HarnessAccountAuthStatusResult, type HarnessAccountsChangedEvent, type HarnessAccountsListResult,
   type HarnessAccountPoolDecision, type HarnessAccountPoolRefreshResult, type HarnessAccountsOrderResult, type HarnessTurnEvent,
-  type HarnessAuthEvent, type HarnessLoginStatus, type HarnessQuotaUpdate, type HarnessSession, type HarnessSessionOptions,
+  type HarnessAuthEvent, type HarnessLoginStatus, type HarnessQuotaUpdate, type HarnessRecoverOptions, type HarnessSession, type HarnessSessionOptions,
   type HarnessTurnResult, type IdentitiesListResult, type QuotaGetResult,
 } from "@hikoo-core/ai-law-contracts";
 import { putSkill, readGroup, readSessionIndex, removeResource, writeGroup, writeResource } from "@hikoo-core/ai-scroll-spec";
@@ -512,6 +512,37 @@ test("interrupt cancels a pending pool switch and a lazy successor can still bin
   await f.call("harness.closeSession", { sessionId: first.id });
   const resumed = await f.call<OpenedPoolSession>("sessions.resume", { ...poolMember, recordId: saved.id });
   assert.equal(resumed.nativeSessionId, sent.nativeSessionId);
+});
+
+test("standalone sessions and location recovery select the same pool account using the inherited model", async t => {
+  const { home, entryPath, adapter, core, call, confirm, open } = await setupPool(t);
+  const model = "gemini-4-neon", targetId = adapter.targetId;
+  await writeResource(home, "harness", "local", { id: "local", targetId, entryPath, defaultModel: model });
+  await confirm();
+  const checkedAt = new Date().toISOString();
+  const resetAt = (hours: number) => new Date(Date.now() + hours * 3_600_000).toISOString();
+  const reports = {
+    first: { state: "exhausted", source: "adapter-query", checkedAt, windows: [
+      { key: "gemini-5h", bucket: "gemini", usedPercent: 15, resetsAt: resetAt(1) },
+      { key: "3p-5h", bucket: "3p", usedPercent: 100, resetsAt: resetAt(2) },
+    ] },
+    next: { state: "ok", source: "adapter-query", checkedAt, windows: [
+      { key: "gemini-5h", bucket: "gemini", usedPercent: 50, resetsAt: resetAt(3) },
+      { key: "3p-5h", bucket: "3p", usedPercent: 60, resetsAt: resetAt(4) },
+    ] },
+  } satisfies Record<string, HarnessQuotaUpdate>;
+  const recover = t.mock.fn(async ({ action }: HarnessRecoverOptions) => ({ action, recovered: true }));
+  Object.assign(adapter.capabilities, { recoveryActions: ["reload-mcp"] });
+  Object.assign(adapter, { recover, resolveModelQuotaBuckets: (value: string) => value === model ? ["gemini"] : undefined,
+    readQuotaOffline: async ({ environment }: { environment?: { configDir?: string } }) =>
+      basename(environment?.configDir ?? "") === "first" ? reports.first : reports.next });
+  for (const id of ["first", "next"]) await core("quota.refresh", { scope: "account", scopeId: id });
+  const session = await open();
+  await call("harness.closeSession", { sessionId: session.id });
+  await core("locations.recover", { identity: "pool", action: "reload-mcp" }, owner);
+  assert.equal(basename(adapter.opened.at(-1)?.environment?.configDir ?? ""), "first");
+  assert.equal(basename(recover.mock.calls[0].arguments[0].environment?.configDir ?? ""), "first");
+  assert.equal(adapter.loginChecks.at(-1)?.model, model);
 });
 
 test("standalone pool skips accounts found logged out and reports their next eligible reset", async t => {

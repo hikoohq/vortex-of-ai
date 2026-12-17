@@ -12,13 +12,17 @@ import {
   isRuntimeQuotaCooldown,
   isVortexError,
   normalizeModelFamilyBucket,
+  normalizeQuotaBuckets,
   notFound,
   notSupported,
   quotaScopeKey,
+  resolveModelQuotaBucketsFromCatalog,
   runtimeQuotaCooldownEndsAt,
   type BuiltinMcpListResult,
   type GatewayQuotaSnapshot,
   type HarnessRecoverResult,
+  type HarnessModelCatalogEntry,
+  type HarnessModelQuotaResolution,
   type NotificationCenterSnapshot,
   type HarnessMcpServer,
   type HarnessAdapter,
@@ -60,7 +64,7 @@ import {
   type ResolvedTool,
 } from "@hikoo-core/ai-scroll-spec";
 import type { ChaseRuntime, SessionPlan } from "@hikoo-core/ai-chase-runtime";
-import { findPathExecutables, isExecutableFile, KeyedSerialQueue, parseWithSchema, readJsonFile, redactSecrets, SerialQueue, hikooIdSchema, writeJsonAtomic, z } from "@hikoo-core/ai-tide-core";
+import { findPathExecutables, isExecutableFile, KeyedSerialQueue, nonEmptyStringSchema, parseWithSchema, readJsonFile, redactSecrets, SerialQueue, hikooIdSchema, writeJsonAtomic, z } from "@hikoo-core/ai-tide-core";
 import { checkMcp } from "./mcp-check.js";
 import { gatewayCommitSchema, SecretVault } from "./vault.js";
 import { MemberKeys } from "./member-keys.js";
@@ -68,7 +72,7 @@ import { SessionPlanner, type PluginLease } from "./sessions.js";
 import { registeredWorkspace } from "./session-records.js";
 import type { SessionHistory } from "./session-history.js";
 import { accountQuotaProfiles, cleanProfilesPath, existingQuotaProfile, type Services } from "./session-helpers.js";
-import { existingAccountDir, HarnessAccountManager, poolInput } from "./harness-accounts.js";
+import { existingAccountDir, HarnessAccountManager, poolInput, resolvePoolInput } from "./harness-accounts.js";
 import { GatewayAuthManager } from "./gateway-auth.js";
 import { PlatformAccountGateway } from "./platform-auth.js";
 import { HostTextService } from "./host-text.js";
@@ -141,6 +145,8 @@ const wizardResult = z.object({
   message: z.string().max(1024).optional(),
 });
 const listModelsInput = z.strictObject({ harnessId: hikooIdSchema, accountId: hikooIdSchema.optional() });
+const resolveModelBucketsInput = z.strictObject({ targetId: hikooIdSchema, model: nonEmptyStringSchema });
+const MAX_MODEL_BUCKET_CACHE = 256;
 const modelDiscoveryTimeoutMs = 60_000;
 type QuotaChase = Pick<ChaseRuntime, "onSessionQuota" | "sessionQuotaScope" | "clearSessionQuotaScope" |
   "readActiveSessionQuota" | "sessionModel" | "sessionQuotaBucketMode" | "adapters">;
@@ -206,6 +212,8 @@ export class OpenResources {
   private readonly isVerifiedOfficialAdapter: VerifyOfficialAdapter;
   private readonly untrustedHarnessRoots: readonly string[];
   private readonly harnessDiscoveries = new WeakMap<HarnessAdapter, Promise<HarnessInstallation[]>>();
+  private readonly discoveredModelsByTarget = new Map<string, readonly HarnessModelCatalogEntry[]>();
+  private readonly modelQuotaBucketCache = new WeakMap<HarnessAdapter, Map<string, readonly string[] | undefined>>();
   private readonly delegateSecretary?: (params: Record<string, unknown>, caller: RpcCallContext) => Promise<unknown> | unknown;
   private readonly requestRestart?: (caller: RpcCallContext) => Promise<{ restarting: true }> | { restarting: true };
   constructor(
@@ -287,6 +295,7 @@ export class OpenResources {
     this.harnessAccounts = new HarnessAccountManager({ home, privateRoot,
       adapterFor: async (target) => services.chase.adapters.get(target), emit: () => {},
       getQuota: account => this.cachedQuota("account", account.id, undefined, account), clearQuota: id => this.clearQuota("account", id),
+      resolveModelQuotaBuckets: (targetId, model) => this.resolveModelQuotaBuckets(targetId, model),
       ...services.harnessAccounts, confirm: (harness) => this.confirmSession(harness, [], false), terminals: services.terminals });
     this.unifiedUsage = new UnifiedUsageService(privateRoot, {
       native: services.nativeUsage,
@@ -301,6 +310,7 @@ export class OpenResources {
     this.identities = identityMethods({
       home, chase: services.chase, accounts: this.harnessAccounts, adaptersReady: services.adaptersReady,
       cache: this.catalog, tags: this.tags, changed, inspectHarness: harness => this.harnesses.inspect(harness),
+      resolveModelQuota: (targetId, model) => this.resolveModelQuota(targetId, model),
     });
     this.sessions = new SessionPlanner({ home, privateRoot, vault, ...services, network: this.network, accounts: this.harnessAccounts,
       canOpenMember: (c) => c.callerKind === "host" ||
@@ -696,7 +706,12 @@ export class OpenResources {
         installation, identityProfileDir, harnessDir, ...(isolatedConfig && { isolatedConfig, nativeExtensions: false }),
       });
       if (expired) return degraded;
-      return adapter.listModels({ entryPath: entry, environment, timeoutMs: Math.max(1, deadline - Date.now()) });
+      const listed = await adapter.listModels({ entryPath: entry, environment, timeoutMs: Math.max(1, deadline - Date.now()) });
+      if (!expired && Array.isArray(listed?.models) && listed.models.length) {
+        this.discoveredModelsByTarget.set(adapter.targetId, listed.models);
+        this.modelQuotaBucketCache.delete(adapter);
+      }
+      return listed;
     };
     try {
       return await Promise.race([
@@ -715,6 +730,34 @@ export class OpenResources {
   private clearQuota(scope: z.infer<typeof storedQuotaScope>, scopeId: string) {
     this.chase.clearSessionQuotaScope(scope, scopeId);
     return this.quota.invalidate(scope, scopeId);
+  }
+
+  private async resolveModelQuota(targetId: string, model: string): Promise<HarnessModelQuotaResolution> {
+    const quotaScopeBucket = this.chase.adapters.get(targetId)?.capabilities.quotaBuckets === "model-family"
+      ? normalizeModelFamilyBucket(model) : undefined;
+    const quotaBuckets = await this.resolveModelQuotaBuckets(targetId, model);
+    return { ...(quotaBuckets?.length && { quotaBuckets }), ...(quotaScopeBucket && { quotaScopeBucket }) };
+  }
+
+  private async resolveModelQuotaBuckets(targetId: string, model: string): Promise<readonly string[] | undefined> {
+    const adapter = this.chase.adapters.get(targetId);
+    if (!adapter || typeof model !== "string" || !model.trim()) return undefined;
+    const key = model.trim().toLowerCase();
+    let cache = this.modelQuotaBucketCache.get(adapter);
+    if (!cache) {
+      cache = new Map();
+      this.modelQuotaBucketCache.set(adapter, cache);
+    }
+    if (cache.has(key)) return cache.get(key);
+    const catalog = this.discoveredModelsByTarget.get(targetId);
+    let buckets: readonly string[] | undefined;
+    try {
+      buckets = normalizeQuotaBuckets(await adapter.resolveModelQuotaBuckets?.(model.trim(), catalog)
+        ?? resolveModelQuotaBucketsFromCatalog(model.trim(), catalog));
+    } catch { return undefined; }
+    if (cache.size >= MAX_MODEL_BUCKET_CACHE) cache.delete(cache.keys().next().value as string);
+    cache.set(key, buckets);
+    return buckets;
   }
 
   private syncQuotaFingerprint(scope: StoredQuotaScope, scopeId: string, knownAccount?: HarnessAccountRecord) {
@@ -1007,6 +1050,10 @@ export class OpenResources {
       ...this.identities,
       "harnesses.list": () => this.harnesses.list(),
       "harnesses.listModels": (p) => this.listHarnessModels(parseWithSchema(listModelsInput, p, "harnesses.listModels")),
+      "harnesses.resolveModelQuotaBuckets": async (p) => {
+        const { targetId, model } = parseWithSchema(resolveModelBucketsInput, p, "harnesses.resolveModelQuotaBuckets");
+        return this.resolveModelQuota(targetId, model);
+      },
       "harnesses.configureGateway": (p) => this.configureGateway(parseWithSchema(configureGatewayInput, p, "harnesses.configureGateway")),
       "harnesses.discover": (p) => this.harnesses.discover(p.targetId),
       "harnesses.save": (p, caller) => {
@@ -1066,7 +1113,10 @@ export class OpenResources {
       "harnessAccounts.update": (p) => this.harnessAccounts.update(p),
       "harnessAccounts.reorder": (p) => this.harnessAccounts.reorder(p),
       "harnessAccounts.setPrimary": (p) => this.harnessAccounts.setPrimary(p),
-      "harnessAccounts.pool.resolve": (p) => this.harnessAccounts.resolvePool(parseWithSchema(poolInput, p, "harnessAccounts.pool.resolve").targetId),
+      "harnessAccounts.pool.resolve": (p) => {
+        const { targetId, model, buckets } = parseWithSchema(resolvePoolInput, p, "harnessAccounts.pool.resolve");
+        return this.harnessAccounts.resolvePool(targetId, { ...(model !== undefined && { model }), ...(buckets !== undefined && { buckets }) });
+      },
       "harnessAccounts.pool.refresh": (p) => {
         const { targetId, auto } = parseWithSchema(poolRefreshInput, p, "harnessAccounts.pool.refresh");
         return this.refreshPool(targetId, auto);

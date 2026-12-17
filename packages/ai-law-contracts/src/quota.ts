@@ -1,6 +1,12 @@
 export type QuotaScopeKind = "gateway" | "account" | "harness";
 export interface QuotaScopeRef { scope: QuotaScopeKind; id: string; bucket?: string }
 export type QuotaModelFamily = "gemini" | "claude" | "openai" | "deepseek" | "other";
+export interface HarnessModelQuotaResolution {
+  /** Declared window buckets. Omitted for unrestricted models. */
+  quotaBuckets?: readonly string[];
+  /** Scope bucket for adapters that report runtime quota by model family. */
+  quotaScopeBucket?: QuotaModelFamily;
+}
 export type QuotaState = "ok" | "low" | "exhausted" | "unknown" | "unsupported";
 export type QuotaSource = "adapter-query" | "response-header" | "harness-event" | "runtime-error";
 export type QuotaUnit = "usd" | "cny" | "credits" | "requests" | "tokens" | "percent";
@@ -22,6 +28,10 @@ export interface QuotaWindow {
   label?: string;
   poolId?: string;
   group?: string;
+  /** Declared model bucket this window is limited to. Omitted = shared across every model. */
+  bucket?: string;
+  /** Status explicitly reported by the provider, independent of the usage reading. */
+  status?: "low" | "exhausted";
   models?: string[];
   windowMinutes?: number;
   usedPercent?: number;
@@ -44,7 +54,7 @@ export function isPeriodicQuotaWindow(
 
 /** Projects a periodic window whose observed resetsAt has elapsed. */
 export function projectExpiredPeriodicWindow(window: QuotaWindow): QuotaWindow {
-  const { resetsAt, remaining, ...values } = window;
+  const { resetsAt, remaining, status, ...values } = window;
   return {
     ...values,
     usedPercent: 0,
@@ -60,6 +70,7 @@ export interface QuotaMetadata {
   consoleUrl?: string;
   bucketsGrouped?: boolean;
   cooldownUntil?: string;
+  paidCreditsAvailable?: true;
   paidCreditsFallback?: boolean;
   rateLimited?: boolean;
   accountFingerprint?: string;
@@ -92,7 +103,11 @@ export interface UnifiedQuotaSnapshot extends QuotaMetadata {
   message?: string;
 }
 
-export type HarnessQuotaUpdate = Omit<UnifiedQuotaSnapshot, "scope" | "scopeId"> & { servedModel?: string };
+export type HarnessQuotaUpdate = Omit<UnifiedQuotaSnapshot, "scope" | "scopeId"> & {
+  servedModel?: string;
+  /** Partial report for a window bucket. Null identifies the shared windows. */
+  updatedWindowBucket?: string | null;
+};
 export interface QuotaListResult { items: UnifiedQuotaSnapshot[]; }
 export interface QuotaGetResult { snapshot: UnifiedQuotaSnapshot | null; }
 
@@ -138,6 +153,36 @@ export function isValidQuotaBucket(value: unknown): value is string {
   return typeof value === "string" && /^[a-z0-9][a-z0-9_-]{0,63}$/.test(value);
 }
 
+const quotaWindowShortLabels = new Set([
+  "Claude 5h", "Claude 7d", "GPT 5h", "GPT 7d", "3P 5h", "3P 7d", "Gemini 5h", "Gemini 7d", "Gemini Argon 7d",
+  "Opus 7d", "Sonnet 7d", "Spark 5h", "Spark 7d", "5h", "7d",
+]);
+
+export function isQuotaWindowShortLabel(label?: string): label is string {
+  return label !== undefined && quotaWindowShortLabels.has(label);
+}
+
+export function normalizeQuotaBuckets(buckets?: readonly string[] | null): readonly string[] | undefined {
+  if (!buckets?.length) return undefined;
+  const kept: string[] = [];
+  for (const raw of buckets) {
+    const value = typeof raw === "string" ? raw.trim() : "";
+    if (!isValidQuotaBucket(value) || kept.includes(value)) continue;
+    kept.push(value);
+  }
+  return kept.length ? kept : undefined;
+}
+
+export function resolveModelQuotaBucketsFromCatalog(
+  model: string | null | undefined,
+  catalog?: readonly { id: string; quotaBuckets?: readonly string[] }[],
+): readonly string[] | undefined {
+  const id = typeof model === "string" ? model.trim().toLowerCase() : "";
+  if (!id) return undefined;
+  const entry = catalog?.find(row => typeof row?.id === "string" && row.id.trim().toLowerCase() === id);
+  return normalizeQuotaBuckets(entry?.quotaBuckets);
+}
+
 export function isValidAccountFingerprint(value: unknown): value is string {
   return typeof value === "string" && /^[a-f0-9]{16}$/.test(value);
 }
@@ -151,17 +196,25 @@ export function classifyQuotaState({
   remaining, limit, windows = [], lowBalanceThreshold,
 }: { remaining?: number; limit?: number; windows?: readonly QuotaWindow[]; lowBalanceThreshold?: number }): QuotaState {
   if (depleted(remaining) || windows.some(window =>
-    depleted(window.remaining) || (!finite(window.remaining) && finite(window.usedPercent) && window.usedPercent >= 100))) return "exhausted";
+    window.status === "exhausted" || depleted(window.remaining) ||
+    (!finite(window.remaining) && finite(window.usedPercent) && window.usedPercent >= 100))) return "exhausted";
   if (lowRatio(remaining, limit) || (finite(remaining) && finite(lowBalanceThreshold) && remaining <= lowBalanceThreshold) ||
-      windows.some(window => (finite(window.usedPercent) && window.usedPercent >= 80) || lowRatio(window.remaining, window.limit))) {
+      windows.some(window => window.status === "low" || (finite(window.usedPercent) && window.usedPercent >= 80) || lowRatio(window.remaining, window.limit))) {
     return "low";
   }
   return finite(remaining) || windows.some(window => finite(window.remaining) || finite(window.limit) || finite(window.usedPercent))
     ? "ok" : "unknown";
 }
 
-export function canKeepQuotaLowState({ state, source, remaining }: Pick<HarnessQuotaUpdate, "state" | "source" | "remaining">): boolean {
-  return state === "low" && source !== "runtime-error" && !depleted(remaining);
+export function canKeepQuotaLowState({ state, source, remaining, windows }: Pick<HarnessQuotaUpdate, "state" | "source" | "remaining" | "windows">): boolean {
+  return state === "low" && source !== "runtime-error" && !depleted(remaining) && !windows?.some(window => window.status === "exhausted");
+}
+
+export function canUsePaidQuotaFallback({ source, remaining, windows, paidCreditsAvailable }:
+  Pick<HarnessQuotaUpdate, "source" | "remaining" | "windows" | "paidCreditsAvailable">): boolean {
+  return paidCreditsAvailable === true && source !== "runtime-error" && !depleted(remaining) &&
+    !windows?.some(window => window.status === "exhausted") &&
+    windows?.some(window => isPeriodicQuotaWindow(window, source) && classifyQuotaState({ windows: [window] }) === "exhausted") === true;
 }
 
 export function isRuntimeQuotaCooldown({ source, state }: Pick<UnifiedQuotaSnapshot, "source" | "state">): boolean {
@@ -210,21 +263,78 @@ export function projectQuotaSnapshot(snapshot: UnifiedQuotaSnapshot, nowMs: numb
   const classified = stateWindows?.length || balance !== undefined
     ? classifyQuotaState({ remaining: balance, limit: rest.limit, windows: stateWindows })
     : windows?.length || rest.state === "exhausted" || rest.state === "low" ? "ok" : rest.state;
-  const hadFullWindowLow = canKeepQuotaLowState(snapshot) &&
+  const hadFullWindowLow = canKeepQuotaLowState({ ...snapshot, windows: stateWindows }) &&
     observedStateWindows?.some(window => classifyQuotaState({ windows: [window] }) === "exhausted");
-  const state = runtimeError && !expiredReset ? "exhausted" : hadFullWindowLow && classified === "exhausted" ? "low" : classified;
+  const creditsFallback = canUsePaidQuotaFallback({ ...rest, remaining: balance, windows: stateWindows });
+  const state = runtimeError && !expiredReset ? "exhausted" : (hadFullWindowLow || creditsFallback) && classified === "exhausted" ? "low" : classified;
   const keepMessage = message && (rest.source !== "runtime-error" || (!expiredReset && state !== "ok"))
     && (!hadFullWindowLow || classified === "exhausted");
   const hasFullSubscriptionWindow = stateWindows?.some(window =>
     isPeriodicQuotaWindow(window, rest.source) && classifyQuotaState({ windows: [window] }) === "exhausted");
   return { ...rest, state, ...(balance !== undefined && { remaining: balance }),
     ...(projected?.length && { windows: projected }), ...(reset && { resetsAt: reset }),
-    ...(keepMessage && { message }), ...(hasFullSubscriptionWindow && paidCreditsFallback !== undefined && { paidCreditsFallback }),
+    ...(keepMessage && { message }), ...(state === "low" && hasFullSubscriptionWindow && (creditsFallback || paidCreditsFallback) && { paidCreditsFallback: true }),
     ...(!expiredReset && state !== "ok" && rateLimited !== undefined && { rateLimited }) };
 }
 
 export function quotaAlertLevel(state: QuotaState): QuotaAlertLevel | undefined {
   return state === "low" || state === "exhausted" ? state : undefined;
+}
+
+/**
+ * Projects a quota snapshot down to the windows visible for a model's declared buckets.
+ * Always keeps shared windows (no `bucket`) plus windows whose bucket is in `buckets`.
+ * Falls back to the original snapshot when nothing is declared, nothing matches, or state is unsupported.
+ */
+export function projectQuotaForBuckets(
+  snapshot: UnifiedQuotaSnapshot,
+  buckets?: readonly string[] | null,
+): UnifiedQuotaSnapshot {
+  if (snapshot.state === "unsupported") return snapshot;
+  const normalized = normalizeQuotaBuckets(buckets);
+  if (!normalized?.length || !snapshot.windows?.length) return snapshot;
+  const bucketSet = new Set(normalized);
+  const kept = snapshot.windows.filter(window => !window.bucket || bucketSet.has(window.bucket));
+  if (!kept.length || kept.length === snapshot.windows.length) return snapshot;
+
+  const textWindows = kept.filter(window => window.group === "text");
+  const stateWindows = textWindows.length ? textWindows : kept;
+  const runtimeCooldown = isRuntimeQuotaCooldown(snapshot);
+  const hasFullSubscriptionWindow = stateWindows.some(window =>
+    isPeriodicQuotaWindow(window, snapshot.source) && classifyQuotaState({ windows: [window] }) === "exhausted");
+  const creditsFallback = canUsePaidQuotaFallback({ ...snapshot, windows: stateWindows });
+  const hadFullWindowLow = canKeepQuotaLowState({ ...snapshot, windows: stateWindows }) && hasFullSubscriptionWindow;
+  const classified = classifyQuotaState({ remaining: snapshot.remaining, limit: snapshot.limit, windows: stateWindows });
+
+  let state: QuotaState;
+  if (snapshot.errorKind) state = snapshot.state;
+  else if (runtimeCooldown) state = "exhausted";
+  else state = (hadFullWindowLow || creditsFallback) && classified === "exhausted" ? "low" : classified;
+
+  const keepPaidFallback = state === "low" && hasFullSubscriptionWindow && (creditsFallback || hadFullWindowLow);
+  const paidCreditsFallbackCleared = snapshot.paidCreditsFallback === true && !keepPaidFallback;
+
+  let resetsAt = snapshot.resetsAt;
+  if (!runtimeCooldown) {
+    const exhausted = stateWindows.filter(window => classifyQuotaState({ windows: [window] }) === "exhausted");
+    const low = stateWindows.filter(window => classifyQuotaState({ windows: [window] }) === "low");
+    const pool = state === "exhausted" && exhausted.length ? exhausted : state === "low" && low.length ? low : stateWindows;
+    const primaryKey = primaryQuotaWindowKey({ windows: pool });
+    resetsAt = pool.find(window => window.key === primaryKey)?.resetsAt ?? pool.flatMap(window => window.resetsAt ?? []).sort()[0];
+  }
+  const burnRate = snapshot.burnRate && snapshot.burnRate.windowKey && !kept.some(window => window.key === snapshot.burnRate!.windowKey)
+    ? undefined : snapshot.burnRate;
+
+  const { paidCreditsFallback, resetsAt: _resetsAt, burnRate: _burnRate, windows: _windows, state: _state, ...rest } = snapshot;
+  return {
+    ...rest,
+    state,
+    windows: kept,
+    ...(resetsAt !== undefined && { resetsAt }),
+    ...(burnRate !== undefined && { burnRate }),
+    ...(keepPaidFallback && (creditsFallback || paidCreditsFallback) && { paidCreditsFallback: true }),
+    ...(paidCreditsFallbackCleared && /当前消耗付费积分|using paid credits/i.test(snapshot.message ?? "") && { message: undefined }),
+  };
 }
 
 const windowOrder: readonly string[] = ["5h", "7d", "30d", "rpm", "tpm"];
@@ -233,10 +343,10 @@ function windowRank(key: string): number {
   return index === -1 ? windowOrder.length : index;
 }
 
-function windowPressure({ remaining, limit, usedPercent }: QuotaWindow): number {
-  if (depleted(remaining)) return 100;
-  if (finite(remaining) && finite(limit) && limit > 0) return (1 - remaining / limit) * 100;
-  return finite(usedPercent) ? usedPercent : -Infinity;
+function windowPressure({ remaining, limit, usedPercent, status }: QuotaWindow): number {
+  if (status === "exhausted" || depleted(remaining)) return 100;
+  const measured = finite(remaining) && finite(limit) && limit > 0 ? (1 - remaining / limit) * 100 : finite(usedPercent) ? usedPercent : -Infinity;
+  return status === "low" ? Math.max(80, measured) : measured;
 }
 
 export function primaryQuotaWindowKey({ windows }: Pick<UnifiedQuotaSnapshot, "windows">): string {

@@ -5,7 +5,7 @@ import {
   alreadyExists, conflict, isVortexError, DETAIL_CODES, failedPrecondition, invalidArgument, MARKET_MARKER, notFound,
   registeredHarnessDisplayNames,
   type AdapterCapabilitySummary, type CoreIdentityDocumentItem, type CoreIdentityIssue, type CoreIdentityItem, type CoreIdentityRef,
-  type HarnessAccountRecord, type IDENTITY_CORE_METHODS, type IdentitiesCatalogInput, type IdentitiesListInput, type IdentitiesListResult,
+  type HarnessAccountRecord, type HarnessModelQuotaResolution, type IDENTITY_CORE_METHODS, type IdentitiesCatalogInput, type IdentitiesListInput, type IdentitiesListResult,
   type IdentityAttachCombinationInput, type IdentityCopyInput, type IdentityRemoveInput, type IdentitySaveInput, type IdentityUserTagsInput,
   type IdentityUserTagsResult, type RpcHandler,
 } from "@hikoo-core/ai-law-contracts";
@@ -55,9 +55,10 @@ const deriveInput = z.strictObject({
     z.strictObject({ mode: z.literal("gateway"), gatewayId: hikooIdSchema }),
     z.strictObject({ mode: z.literal("account"), accountId: hikooIdSchema })]).optional(),
 });
-function displayIdentity({ id, ref, name, harnessId, targetId, avatar, description, model, reasoningEffort,
+function displayIdentity({ id, ref, name, harnessId, targetId, avatar, description, model, quotaBuckets, quotaScopeBucket, reasoningEffort,
   contextWindowTokens, gateway, gatewayName, accountId, accountPool, permissionMode }: CoreIdentityItem) {
-  return { id, ref, name, harnessId, targetId, avatar, description, model, reasoningEffort, contextWindowTokens,
+  return { id, ref, name, harnessId, targetId, avatar, description, model, ...(quotaBuckets?.length && { quotaBuckets }),
+    ...(quotaScopeBucket && { quotaScopeBucket }), reasoningEffort, contextWindowTokens,
     gateway, gatewayName, accountId, accountPool, permissionMode };
 }
 const copyFields = { newId: hikooIdSchema, name: nonEmptyStringSchema.optional(), combinationId: hikooIdSchema.optional() };
@@ -103,6 +104,7 @@ interface IdentityServices {
   cache: CatalogCache;
   tags: Pick<UserTagsService, "update">;
   changed(event: { kind: string; id: string }): void;
+  resolveModelQuota?(targetId: string, model: string): Promise<HarnessModelQuotaResolution>;
 }
 
 function resolveGatewayNativeProtocols(row: Gateway, gatewayById: ReadonlyMap<string, Gateway>): GatewayProtocol[] {
@@ -143,7 +145,7 @@ function validateIdentityRoute(route: SessionRoute, harness: Harness, caps?: Ada
     throw failedPrecondition("Engine does not support managed accounts.", { code: DETAIL_CODES.IDENTITY_LOGIN_UNSUPPORTED });
 }
 
-export function identityMethods({ home, chase, accounts, inspectHarness, adaptersReady, cache, tags, changed }: IdentityServices) {
+export function identityMethods({ home, chase, accounts, inspectHarness, adaptersReady, cache, tags, changed, resolveModelQuota }: IdentityServices) {
   const writes = new SerialQueue();
   async function read(input: IdentitiesListInput, includeInventory = false) {
     await adaptersReady?.();
@@ -211,6 +213,10 @@ export function identityMethods({ home, chase, accounts, inspectHarness, adapter
       const tags = identity?.tags;
       const userTags = resolveResourceUserTags(tagStore, resource.kind, resource.id);
       const harnessId = defaultIdentity ? resource.id : resource.harness;
+      const effectiveModel = options.model?.trim();
+      const modelQuota = !defaultIdentity && !identity?.gateway?.trim() && harness?.targetId && effectiveModel
+        ? await resolveModelQuota?.(harness.targetId, effectiveModel).catch(() => undefined) : undefined;
+      const { quotaBuckets, quotaScopeBucket } = modelQuota ?? {};
       identities.push({
         ref, id: resource.id, default: defaultIdentity,
         name: defaultIdentity ? `${resource.label ?? resource.name} · 本机原生` : resource.name,
@@ -220,7 +226,9 @@ export function identityMethods({ home, chase, accounts, inspectHarness, adapter
         harnessId, pendingSetup: !defaultIdentity && !harnessId,
         targetId: harness?.targetId, description: resource.description, avatar: identity?.avatar,
         gateway: identity?.gateway, gatewayName: gateway?.name,
-        model: options.model, reasoningEffort: options.reasoningEffort, accountId: identity?.accountId,
+        model: options.model, reasoningEffort: options.reasoningEffort, ...(quotaBuckets?.length && { quotaBuckets }),
+        ...(quotaScopeBucket && resolveSessionRoute(identity).mode === "native" && { quotaScopeBucket }),
+        accountId: identity?.accountId,
         ...(identity?.accountPool && { accountPool: true }),
         ...(options.contextWindowTokens !== undefined && { contextWindowTokens: options.contextWindowTokens }),
         ...(identity?.permissionMode && { permissionMode: identity.permissionMode }),

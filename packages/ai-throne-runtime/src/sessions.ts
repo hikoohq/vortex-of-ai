@@ -442,7 +442,7 @@ export class SessionPlanner {
           const binding = pool;
           if (continuation) plan.continuation = continuation;
           plan.prepareNextTurn = async current => {
-            const decision = await accounts.resolvePool(harness.targetId);
+            const decision = await accounts.resolvePool(harness.targetId, { model: resolved.options.model });
             if (decision.selectedAccountId === binding.accountId && current.quotaScopeIsCurrent() &&
                 await this.poolLoginMatches(binding, targetAdapter, harness.id, current.command) && current.quotaScopeIsCurrent()) return;
             if (current.command) throw failedPrecondition("The current account is unavailable for native commands.");

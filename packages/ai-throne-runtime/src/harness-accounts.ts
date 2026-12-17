@@ -25,6 +25,11 @@ const authInput = accountInput.extend({ harnessId: hikooIdSchema.optional() });
 const statusInput = authInput.extend({ refresh: z.boolean().optional() });
 const listInput = z.strictObject({ targetId: hikooIdSchema.optional() });
 export const poolInput = z.strictObject({ targetId: hikooIdSchema });
+export const resolvePoolInput = poolInput.extend({
+  model: z.string().trim().min(1).optional(),
+  buckets: z.array(z.string()).optional(),
+});
+export type ResolvePoolOptions = { model?: string; buckets?: readonly string[] };
 const labelInput = z.string().trim().min(1).max(80);
 const createInput = poolInput.extend({ id: hikooIdSchema.optional(), label: labelInput, enabled: z.boolean().default(true) });
 const updateInput = accountInput.extend({ label: labelInput.optional(), enabled: z.boolean().optional() })
@@ -40,6 +45,7 @@ type Options = {
   emit(event: HarnessAccountsChangedEvent): void;
   getQuota?(account: HarnessAccountRecord): UnifiedQuotaSnapshot | null | Promise<UnifiedQuotaSnapshot | null>;
   clearQuota?(accountId: string): Promise<void> | void;
+  resolveModelQuotaBuckets?(targetId: string, model: string): Promise<readonly string[] | undefined>;
   terminals?: EmbeddedTerminals;
 };
 type Available = { adapter: HarnessAdapter; installation: HarnessInstallation };
@@ -176,15 +182,17 @@ export class HarnessAccountManager {
     });
   }
 
-  async resolvePool(targetId: string): Promise<HarnessAccountPoolDecision> {
+  async resolvePool(targetId: string, options: ResolvePoolOptions = {}): Promise<HarnessAccountPoolDecision> {
     const records = (await this.records()).filter(record => record.targetId === targetId);
-    return resolveHarnessAccountPool(targetId, await this.withQuota(records));
+    const model = options.model?.trim();
+    const buckets = options.buckets ?? (model ? await this.options.resolveModelQuotaBuckets?.(targetId, model) : undefined);
+    return resolveHarnessAccountPool(targetId, await this.withQuota(records), Date.now(), buckets);
   }
 
   async selectPoolAccount(adapter: HarnessAdapter, installation: HarnessInstallation, model?: string): Promise<HarnessAccountRecord> {
     requireAccountLogin(adapter);
     const { targetId } = adapter;
-    const decision = await this.resolvePool(targetId);
+    const decision = await this.resolvePool(targetId, { model });
     const rejected = new Map<string, HarnessAccountPoolCandidate["reason"]>();
     for (const tier of ["free-window", "paid-credits"] as const) {
       for (const { accountId } of decision.candidates.filter(candidate => candidate.tier === tier)) {

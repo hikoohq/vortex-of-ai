@@ -1,5 +1,6 @@
 import type { MarketProvenance } from "./market.js";
 import type { GatewayProtocol, HarnessCapabilities, HarnessDefaults } from "./harness.js";
+import type { HarnessModelQuotaResolution } from "./quota.js";
 
 export const IDENTITY_PERMISSION_MODES = ["inherit", "read-only", "edits", "full-access"] as const;
 export type IdentityPermissionMode = (typeof IDENTITY_PERMISSION_MODES)[number];
@@ -78,7 +79,7 @@ export interface IdentityMarketRecommendations {
   permissionMode?: Exclude<IdentityPermissionMode, "inherit">;
 }
 
-export interface CoreIdentityItem extends HarnessDefaults {
+export interface CoreIdentityItem extends HarnessDefaults, HarnessModelQuotaResolution {
   ref: CoreIdentityRef;
   id: string;
   name: string;

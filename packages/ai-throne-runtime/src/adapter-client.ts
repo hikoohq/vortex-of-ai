@@ -106,6 +106,10 @@ export async function remoteAdapter(
         finally { lease.release(); }
       },
     }),
+    ...(resolvedManifest?.capabilities?.some((cap) => cap.methods?.includes("adapter.quota.resolveModelBuckets")) && {
+      resolveModelQuotaBuckets: (model, catalog?) =>
+        call<readonly string[] | undefined>("adapter.quota.resolveModelBuckets", { model, ...(catalog && { catalog }) }),
+    }),
     async probe(entryPath) {
       if (!community) return call("adapter.probe", { entryPath });
       const lease = await throne.leaseHarnessProbe(provider, info.targetId, entryPath);

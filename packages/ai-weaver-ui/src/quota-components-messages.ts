@@ -187,6 +187,8 @@ export const QUOTA_COMPONENTS_MESSAGES: MessageBundle = {
   },
   "shared.identity.accountPoolWinner": { "zh-CN": "当前池生效：#{rank} {name}", en: "Active in pool: #{rank} {name}" },
   "shared.identity.accountPoolQuotaTitle": { "zh-CN": "顺序池当前 · #{rank} {name}", en: "Pool Active · #{rank} {name}" },
+  "shared.identity.accountPoolExhaustedItemTitle": { "zh-CN": "顺序池已耗尽 · #{rank} {name}", en: "Pool Exhausted · #{rank} {name}" },
+  "shared.identity.accountPoolRateLimitedItemTitle": { "zh-CN": "顺序池冷却中 · #{rank} {name}", en: "Pool Cooling Down · #{rank} {name}" },
   "shared.identity.accountPoolQuotaEmptyTitle": { "zh-CN": "账号顺序池额度", en: "Account Pool Quota" },
   "shared.identity.refreshPoolBtn": { "zh-CN": "刷新池额度", en: "Refresh Pool" },
   "shared.identity.err.poolExhausted": {

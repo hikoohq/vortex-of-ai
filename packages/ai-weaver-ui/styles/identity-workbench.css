@@ -1823,10 +1823,38 @@
   transform: none !important;
 }
 
+@media (max-width: 480px) {
+  .sp-idw-children {
+    margin-left: 8px;
+    padding-left: 8px;
+  }
+}
+
 .sp-idw-quota-badge {
   margin-top: 3px;
   align-self: flex-start;
   max-width: 100%;
+  flex-wrap: wrap;
+  row-gap: 2px;
+  column-gap: 5px;
+  border-radius: var(--sp-radius-m, 10px);
+  padding: 3px 8px;
+}
+
+.sp-idw-quota-badge .sp-qbadge-text {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  column-gap: 2px;
+  row-gap: 1px;
+  white-space: normal;
+  overflow: visible;
+  text-overflow: clip;
+  line-height: 1.35;
+}
+
+.sp-idw-children .sp-idw-quota-badge .sp-qbadge-src {
+  display: none;
 }
 
 .sp-idw-pool-card {

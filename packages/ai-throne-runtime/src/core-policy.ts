@@ -46,6 +46,7 @@ export const CORE_BASE_POLICY = {
   "avatars.import": { host: true, plugin: "avatar", ui: "avatar" },
   "harnesses.list": harnessManagement,
   "harnesses.listModels": identityManagement,
+  "harnesses.resolveModelQuotaBuckets": observabilityPolicy,
   "harnesses.configureGateway": { plugin: "gateway" },
   "harnesses.discover": harnessManagement,
   "harnesses.save": harnessManagement,

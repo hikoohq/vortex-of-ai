@@ -60,8 +60,8 @@ test("quota cache persists sanitized monotonic observations and projects expiry"
   const row = { state: "low", source: "harness-event", checkedAt: at(0), message: "Paid credits in use acct@example.invalid", apiKey: "fixture-secret",
     windows: [
       { key: "5h", usedPercent: 100, resetsAt: at(60_000) },
-      { key: "7d", usedPercent: 100, resetsAt: at(120_000) },
-      { key: "30d", remaining: 9, limit: 10, resetsAt: at(180_000) },
+      { key: "7d", bucket: "opus", usedPercent: 100, resetsAt: at(120_000) },
+      { key: "30d", bucket: "sonnet", remaining: 9, limit: 10, resetsAt: at(180_000) },
       { key: "rpm", usedPercent: 25, resetsAt: at(60_000) },
       { key: "daily", usedPercent: 5, windowMinutes: 1440 },
     ] } satisfies HarnessQuotaUpdate & { apiKey: string };
@@ -87,7 +87,7 @@ test("quota cache persists sanitized monotonic observations and projects expiry"
   assert.deepEqual([lookup("limited")?.resetsAt, lookup("limited")?.message], [at(120_000), undefined]);
   t.mock.timers.tick(60_000);
   const reset5h = { key: "5h", usedPercent: 0, resetElapsed: true };
-  const reset7d = { key: "7d", usedPercent: 0, resetElapsed: true };
+  const reset7d = { key: "7d", bucket: "opus", usedPercent: 0, resetElapsed: true };
   assert.deepEqual(states(), ["low", "low", "exhausted", "exhausted"]);
   assert.deepEqual([lookup("unlimited")?.windows, lookup("unlimited")?.resetsAt, lookup("unlimited")?.message, lookup("paid")?.message],
     [[reset5h, row.windows[1], row.windows[2], row.windows[4]], at(120_000), undefined, undefined]);
@@ -98,7 +98,7 @@ test("quota cache persists sanitized monotonic observations and projects expiry"
     [[reset5h, reset7d, row.windows[2], row.windows[4]], at(180_000)]);
   t.mock.timers.tick(2 * 24 * 60 * 60_000);
   assert.deepEqual([lookup("unlimited")?.windows, lookup("unlimited")?.resetsAt, lookup("unlimited")?.message],
-    [[reset5h, reset7d, { key: "30d", remaining: 10, limit: 10, usedPercent: 0, resetElapsed: true }, row.windows[4]], undefined, undefined]);
+    [[reset5h, reset7d, { key: "30d", bucket: "sonnet", remaining: 10, limit: 10, usedPercent: 0, resetElapsed: true }, row.windows[4]], undefined, undefined]);
   assert.equal(lookup("empty")?.state, "exhausted");
   const expiredReboot = new QuotaStore(home, privateRoot);
   await expiredReboot.load();
@@ -106,6 +106,60 @@ test("quota cache persists sanitized monotonic observations and projects expiry"
   assert.equal(await readFile(file, "utf8"), persisted);
   await reboot.invalidate("account", "limited");
   assert.equal(lookup("limited"), null);
+});
+
+test("quota cache accepts bounded third-party windows and reloads only approved short labels", async t => {
+  const { home, privateRoot } = await setupSessions(t);
+  const checkedAt = new Date().toISOString();
+  const models = Array.from({ length: 32 }, (_, index) => `gpt-${index}`.padEnd(160, "x"));
+  const thirdParty = { key: "3p-5h", bucket: "3p", label: "GPT 5h", models, usedPercent: 30 };
+  const report = { source: "adapter-query", state: "ok", checkedAt, windows: [
+    { key: "gemini-5h", bucket: "gemini", label: "Raw provider label", usedPercent: 15 }, thirdParty,
+  ] } satisfies HarnessQuotaUpdate;
+  const store = new QuotaStore(home, privateRoot);
+  assert.equal(store.record("harness", "local", { ...report, windows: [{ ...thirdParty, group: "Third party" }] }), null);
+  assert.equal(store.record("harness", "local", { ...report, windows: [{ ...thirdParty, models: [...models, "gpt-over-limit"] }] }), null);
+  assert.deepEqual(store.record("harness", "local", report)?.windows, report.windows);
+  await store.dispose();
+  const reloaded = new QuotaStore(home, privateRoot);
+  await reloaded.load();
+  assert.deepEqual(reloaded.get("harness", "local")?.windows?.map(window => [window.key, window.label]),
+    [["gemini-5h", undefined], ["3p-5h", "GPT 5h"]]);
+});
+
+test("alternating Codex single-bucket observations keep the other account window until it expires", async t => {
+  const { home, privateRoot } = await setupSessions(t);
+  const now = Date.UTC(2026, 11, 17);
+  t.mock.timers.enable({ apis: ["Date"], now });
+  const clock = (ms: number) => new Date(now + ms).toISOString();
+  const row = { checkedAt: clock(0), source: "harness-event", state: "exhausted" } as const;
+  const standard = { key: "5h", usedPercent: 15, resetsAt: clock(3_600_000) };
+  const spark = { key: "spark-5h", bucket: "spark", status: "exhausted", usedPercent: 100, resetsAt: clock(7_200_000) } as const;
+  const store = new QuotaStore(home, privateRoot);
+  store.record("account", "primary", { ...row, windows: [standard, spark] });
+  const picked = (buckets: string[]) => resolveHarnessAccountPool("codex", ["primary", "backup"].map((id, priority) =>
+    ({ id, targetId: "codex", label: id, priority, createdAt: row.checkedAt, updatedAt: row.checkedAt, quota: store.get("account", id) })),
+  Date.now(), buckets).selectedAccountId;
+  for (const report of [
+    { ...row, checkedAt: clock(10), updatedWindowBucket: "spark", windows: [spark] },
+    { ...row, checkedAt: clock(20), updatedWindowBucket: null, state: "ok", windows: [standard] },
+  ] satisfies HarnessQuotaUpdate[]) {
+    store.observe("account", "primary", report);
+    await Promise.resolve();
+    assert.deepEqual(store.get("account", "primary")?.windows, [standard, spark]);
+    assert.deepEqual([picked(["codex"]), picked(["spark"])], ["primary", "backup"]);
+  }
+  store.observe("account", "primary", { ...row, checkedAt: clock(30), updatedWindowBucket: "spark", windows: [spark] });
+  store.observe("account", "primary", { ...row, checkedAt: clock(31), updatedWindowBucket: null, state: "ok", windows: [standard] });
+  await store.dispose();
+  const reloaded = new QuotaStore(home, privateRoot);
+  await reloaded.load();
+  assert.deepEqual(reloaded.get("account", "primary")?.windows, [standard, spark]);
+  t.mock.timers.tick(7_200_000);
+  const refreshed = { ...standard, resetsAt: clock(10_800_000) };
+  reloaded.record("account", "primary", { ...row, state: "ok", checkedAt: clock(7_200_000), updatedWindowBucket: null, windows: [refreshed] });
+  assert.deepEqual(reloaded.get("account", "primary")?.windows, [refreshed]);
+  await reloaded.dispose();
 });
 
 test("quota limits offline profiles and plugin events to their authorized scope", async t => {

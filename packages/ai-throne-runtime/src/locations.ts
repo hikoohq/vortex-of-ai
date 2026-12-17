@@ -96,7 +96,7 @@ export class Locations {
     const resolved = resolveIdentity((await readCatalog(this.home)).resources, ref);
     if (resolved.issues.some((issue) => issue.severity === "error")) throw failedPrecondition(`Resolve identity issues before ${actionLabel}.`, { issues: resolved.issues });
     const harness = resolved.harness!;
-    return { harness, identity: resolved.identity, route: resolveSessionRoute(resolved.identity), cwd, member, root };
+    return { harness, identity: resolved.identity, model: resolved.options.model, route: resolveSessionRoute(resolved.identity), cwd, member, root };
   }
   private async location(params: Record<string, unknown>) {
     const target = await this.resolveTarget(params, "opening a terminal");
@@ -115,7 +115,7 @@ export class Locations {
   private async prepareLocation(target: Awaited<ReturnType<Locations["resolveTarget"]>>, adapter: HarnessAdapter, installation: HarnessInstallation,
     entry = target.harness.entryPath) {
     const poolAccount = target.route.mode === "account-pool"
-      ? await this.accounts.selectPoolAccount(adapter, installation, target.identity?.model) : undefined;
+      ? await this.accounts.selectPoolAccount(adapter, installation, target.model) : undefined;
     const accountId = target.route.mode === "account" ? target.route.accountId : poolAccount?.id;
     const prepare = async () => {
       const profile = await sessionProfile({ home: this.home, privateRoot: this.privateRoot, accounts: this.accounts },

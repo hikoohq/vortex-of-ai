@@ -552,17 +552,35 @@ export function summarizeDisplayQuota(
 
   const grouped = groupQuotaWindows(projected.windows, projected.bucketsGrouped);
   if (grouped.length > 0) {
-    const first = grouped[0]!;
+    let first = grouped[0]!;
+    let second = grouped[1];
+    const isLowOrExhausted = (row: (typeof grouped)[number]): boolean => {
+      if (row.remainingPct === null) return false;
+      return classifyQuotaState({ windows: [{ key: row.id, usedPercent: 100 - row.remainingPct }] }) !== "ok";
+    };
+    const bottleneck = grouped.reduce<typeof first | null>((best, row) => {
+      if (row.remainingPct === null) return best;
+      if (!best || best.remainingPct === null) return row;
+      if (row.remainingPct < best.remainingPct) return row;
+      if (row.remainingPct === best.remainingPct) {
+        const bestMs = best.resetsAt ? Date.parse(best.resetsAt) : Infinity;
+        const rowMs = row.resetsAt ? Date.parse(row.resetsAt) : Infinity;
+        if (Number.isFinite(rowMs) && rowMs < (Number.isFinite(bestMs) ? bestMs : Infinity)) return row;
+      }
+      return best;
+    }, null);
+    if (bottleneck && isLowOrExhausted(bottleneck) && bottleneck !== first) {
+      second = first;
+      first = bottleneck;
+    }
     const remPct = first.remainingPct;
     const pctText = remPct !== null ? `${formatQuotaPercent(remPct)}%` : "—";
-    const second = grouped[1];
     const secondText =
       second && second.remainingPct !== null
         ? ` · ${second.label} ${formatQuotaPercent(second.remainingPct)}%`
         : "";
-    const resetCompact =
-      formatCompactResetSlot(first.resetsAt ?? projected.resetsAt, nowMs, remPct) ??
-      (second ? formatCompactResetSlot(second.resetsAt, nowMs, second.remainingPct) : null);
+    // Never borrow another window's or top-level snapshot.resetsAt when the primary window lacks its own resetsAt.
+    const resetCompact = formatCompactResetSlot(first.resetsAt, nowMs, remPct);
 
     if (projected.state === "rate_limited") {
       return {

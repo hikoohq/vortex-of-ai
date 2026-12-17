@@ -153,13 +153,13 @@ export function QuotaMetricGrid({
         (projected.source === "runtime-error" && projected.state === "exhausted")) &&
       (projected.resetsAt || projected.cooldownUntil),
   );
-  const hasMatchingWindowReset = Boolean(
-    projected?.resetsAt && (projected.windows ?? []).some((w) => w.resetsAt === projected.resetsAt),
+  const hasAnyWindowReset = Boolean(
+    (projected?.windows ?? []).some((w) => Boolean(w.resetsAt)),
   );
   const topReset = projected
     ? isRetryCooldown
       ? formatQuotaReset(projected.resetsAt ?? projected.cooldownUntil, locale, nowMs, "retry")
-      : !hasMatchingWindowReset
+      : !hasAnyWindowReset
         ? formatQuotaReset(projected.resetsAt, locale, nowMs, "reset")
         : null
     : null;

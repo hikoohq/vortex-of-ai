@@ -1,12 +1,19 @@
 import { memo, useCallback, useEffect, useId, useMemo, useRef, useState, type ReactNode } from "react";
-import type { AdapterCapabilitySummary, HarnessAccountSummary, QuotaScopeKind, UnifiedQuotaSnapshot } from "@hikoo-core/ai-law-contracts";
+import {
+  normalizeQuotaBuckets,
+  projectQuotaForBuckets,
+  type AdapterCapabilitySummary,
+  type HarnessAccountSummary,
+  type QuotaScopeKind,
+  type UnifiedQuotaSnapshot,
+} from "@hikoo-core/ai-law-contracts";
 import { validateHikooIdInput } from "../../hikoo-id.js";
 import { tr } from "../../i18n.js";
 import { AccountAuthDialog, harnessAccountStateMeta } from "../account-auth-dialog.js";
 import { ActionMenu, type ActionMenuItem } from "../action-menu.js";
 import { AiContextIndicator } from "../ai-context-indicator.js";
 import { AvatarBadge } from "../avatar-badge.js";
-import { useUiLocale } from "../bridge.js";
+import { useUiBridge, useUiLocale } from "../bridge.js";
 import {
   ConfigSectionCard,
   ConfigSubTabPanel,
@@ -41,11 +48,13 @@ import {
 import { DetailBar } from "../layout.js";
 import { PaperSegmented, type PaperSegmentedOption } from "../sliding-indicator.js";
 import { hasVisibleQuota } from "../quota-display.js";
-import { QuotaInlineBadge, QuotaMetricGrid } from "../quota-components/index.js";
+import { QuotaInlineBadge, QuotaMetricGrid, hasRenderableQuotaMetrics } from "../quota-components/index.js";
 import {
   accountQuotaToDisplaySnapshot,
   buildAccountPoolView,
   quotaToDisplaySnapshot,
+  resolveDraftQuotaBucketsSync,
+  resolveHarnessQuotaForIdentity,
   useAccountPoolExpiryClock,
 } from "./account-pool-view.js";
 import {
@@ -90,6 +99,29 @@ import {
 } from "./model.js";
 
 type DerivedSubTab = "basic" | "toolsPrompt" | "launch" | "issues";
+
+const MODEL_QUOTA_BUCKET_CACHE_MAX = 256;
+
+interface ResolvedModelQuotaBuckets {
+  buckets: readonly string[] | undefined;
+  scopeBucket?: string;
+}
+
+interface ModelQuotaBucketCache {
+  results: Map<string, ResolvedModelQuotaBuckets>;
+  inFlight: Map<string, Promise<ResolvedModelQuotaBuckets | null>>;
+}
+
+const modelQuotaBucketCaches = new WeakMap<object, ModelQuotaBucketCache>();
+
+function getModelQuotaBucketCache(owner: object): ModelQuotaBucketCache {
+  let cache = modelQuotaBucketCaches.get(owner);
+  if (!cache) {
+    cache = { results: new Map(), inFlight: new Map() };
+    modelQuotaBucketCaches.set(owner, cache);
+  }
+  return cache;
+}
 
 export interface IdentityDerivedDetailProps {
   creating: boolean;
@@ -191,6 +223,7 @@ export const IdentityDerivedDetail = memo(function IdentityDerivedDetail({
   onOpenShellDebug,
 }: IdentityDerivedDetailProps) {
   const locale = useUiLocale();
+  const bridge = useUiBridge();
   const toast = usePaperToast();
   const idPrefix = useId();
   const [subTab, setSubTab] = useState<DerivedSubTab>("basic");
@@ -224,14 +257,22 @@ export const IdentityDerivedDetail = memo(function IdentityDerivedDetail({
       : undefined;
   const selectedGateway = draft.gateway.trim() ? gatewaysById.get(draft.gateway.trim()) : undefined;
   const poolNowMs = useAccountPoolExpiryClock(accounts);
-  const accountPoolView = useMemo(
-    () => (matchedHarness ? buildAccountPoolView(matchedHarness.targetId, accounts, poolNowMs) : null),
-    [accounts, matchedHarness, poolNowMs],
-  );
+  const probeAccountId = useMemo(() => {
+    if (draft.supplyMode !== "account") return "";
+    if (!draft.accountPool) return draft.accountId;
+    if (!matchedHarness) return "";
+    const unfilteredWinner = buildAccountPoolView(matchedHarness.targetId, accounts, poolNowMs).activeAccount?.id;
+    if (unfilteredWinner) return unfilteredWinner;
+    return (
+      accounts.find(
+        (acc) => acc.targetId === matchedHarness.targetId && acc.enabled !== false && acc.lastAuthState !== "logged-out",
+      )?.id ?? ""
+    );
+  }, [accounts, draft.accountId, draft.accountPool, draft.supplyMode, matchedHarness, poolNowMs]);
   const modelEffort = useModelAndEffortData({
     supplyMode: draft.supplyMode,
     harnessId: draft.harness,
-    accountId: draft.supplyMode === "account" && draft.accountPool ? (accountPoolView?.activeAccount?.id ?? "") : draft.accountId,
+    accountId: probeAccountId,
     gateway: selectedGateway,
     capabilities: effectiveCapability,
   });
@@ -274,6 +315,134 @@ export const IdentityDerivedDetail = memo(function IdentityDerivedDetail({
       ? modelEffort.candidates[0]?.id.trim()
       : undefined) ||
     undefined;
+  const effectiveTargetId = matchedHarness?.targetId ?? selected?.targetId;
+  const savedHarness = useMemo(() => {
+    if (!selected || creating) return undefined;
+    const savedHarnessId =
+      typeof selected.document.harness === "string" && selected.document.harness.trim()
+        ? selected.document.harness.trim()
+        : (selected.harnessId ?? "");
+    return harnesses.find((h) => h.id === savedHarnessId);
+  }, [creating, harnesses, selected]);
+  const savedEffectiveModel = useMemo(() => {
+    if (!selected || creating || savedMode === "gateway") return "";
+    const docModel = typeof selected.document.model === "string" ? selected.document.model.trim() : "";
+    return docModel || selected.model?.trim() || savedHarness?.defaultModel?.trim() || "";
+  }, [creating, savedHarness?.defaultModel, savedMode, selected]);
+  const savedTargetId = savedHarness?.targetId ?? selected?.targetId ?? "";
+  const savedModelMatches = Boolean(
+    !creating &&
+      selected &&
+      savedMode !== "gateway" &&
+      effectiveTargetId &&
+      savedTargetId === effectiveTargetId &&
+      effectiveModel &&
+      savedEffectiveModel.toLowerCase() === effectiveModel.trim().toLowerCase(),
+  );
+  const syncQuotaBuckets = useMemo(
+    () =>
+      resolveDraftQuotaBucketsSync({
+        supplyMode: draft.supplyMode,
+        targetId: effectiveTargetId,
+        effectiveModel,
+        discoveredModels: modelEffort.discovered?.models,
+        savedMatch: savedModelMatches,
+        savedQuotaBuckets: selected?.quotaBuckets,
+      }),
+    [
+      draft.supplyMode,
+      effectiveModel,
+      effectiveTargetId,
+      modelEffort.discovered?.models,
+      savedModelMatches,
+      selected?.quotaBuckets,
+    ],
+  );
+  const bucketRpcKey =
+    syncQuotaBuckets.needsRpc && effectiveTargetId && effectiveModel?.trim()
+      ? `${effectiveTargetId}\0${effectiveModel.trim().toLowerCase()}`
+      : "";
+  const bucketCache = bucketRpcKey && bridge ? getModelQuotaBucketCache(bridge) : null;
+  const hasCachedRpcBuckets = Boolean(bucketCache && bucketCache.results.has(bucketRpcKey));
+  const cachedRpcBuckets = hasCachedRpcBuckets ? bucketCache!.results.get(bucketRpcKey) : undefined;
+  const [rpcBucketState, setRpcBucketState] = useState<{
+    key: string;
+    resolved: ResolvedModelQuotaBuckets | undefined;
+  }>({ key: "", resolved: undefined });
+  const bucketRpcSeqRef = useRef(0);
+
+  useEffect(() => {
+    const seq = ++bucketRpcSeqRef.current;
+    const trimmedModel = effectiveModel?.trim() ?? "";
+    if (!bucketRpcKey || !bridge || !effectiveTargetId || !trimmedModel) {
+      setRpcBucketState((prev) =>
+        prev.key === "" && prev.resolved === undefined ? prev : { key: "", resolved: undefined },
+      );
+      return;
+    }
+    const cache = getModelQuotaBucketCache(bridge);
+    if (cache.results.has(bucketRpcKey)) {
+      const hit = cache.results.get(bucketRpcKey);
+      setRpcBucketState((prev) =>
+        prev.key === bucketRpcKey && prev.resolved === hit ? prev : { key: bucketRpcKey, resolved: hit },
+      );
+      return;
+    }
+    let alive = true;
+    let pending = cache.inFlight.get(bucketRpcKey);
+    if (!pending) {
+      pending = bridge
+        .invoke<{ quotaBuckets?: readonly string[]; quotaScopeBucket?: string }>("harnesses.resolveModelQuotaBuckets", {
+          targetId: effectiveTargetId,
+          model: trimmedModel,
+        })
+        .then((res): ResolvedModelQuotaBuckets => ({
+          buckets: normalizeQuotaBuckets(res?.quotaBuckets),
+          scopeBucket: typeof res?.quotaScopeBucket === "string" && res.quotaScopeBucket.trim() ? res.quotaScopeBucket.trim() : undefined,
+        }))
+        .then((resolved) => {
+          if (cache.results.size >= MODEL_QUOTA_BUCKET_CACHE_MAX) {
+            const oldest = cache.results.keys().next().value;
+            if (oldest !== undefined) cache.results.delete(oldest);
+          }
+          cache.results.set(bucketRpcKey, resolved);
+          return resolved;
+        })
+        .catch(() => null)
+        .finally(() => {
+          if (cache.inFlight.get(bucketRpcKey) === pending) cache.inFlight.delete(bucketRpcKey);
+        });
+      cache.inFlight.set(bucketRpcKey, pending);
+    }
+    void pending.then((resolved) => {
+      if (!alive || seq !== bucketRpcSeqRef.current) return;
+      setRpcBucketState({ key: bucketRpcKey, resolved: resolved ?? undefined });
+    });
+    return () => {
+      alive = false;
+    };
+  }, [bridge, bucketRpcKey, effectiveModel, effectiveTargetId]);
+
+  const resolvedRpcBuckets = hasCachedRpcBuckets
+    ? cachedRpcBuckets
+    : rpcBucketState.key === bucketRpcKey
+      ? rpcBucketState.resolved
+      : undefined;
+  const effectiveQuotaBuckets = syncQuotaBuckets.needsRpc
+    ? resolvedRpcBuckets?.buckets
+    : syncQuotaBuckets.buckets;
+  const effectiveQuotaScopeBucket =
+    draft.supplyMode === "gateway"
+      ? undefined
+      : (syncQuotaBuckets.needsRpc ? resolvedRpcBuckets?.scopeBucket : undefined) ??
+        (savedModelMatches ? selected?.quotaScopeBucket : undefined);
+  const accountPoolView = useMemo(
+    () =>
+      matchedHarness
+        ? buildAccountPoolView(matchedHarness.targetId, accounts, poolNowMs, effectiveQuotaBuckets)
+        : null,
+    [accounts, effectiveQuotaBuckets, matchedHarness, poolNowMs],
+  );
   const inheritedContext = useMemo(
     () =>
       resolveInheritedContextWindow({
@@ -454,7 +623,14 @@ export const IdentityDerivedDetail = memo(function IdentityDerivedDetail({
   );
   const selectedAccount = !draft.accountPool && draft.accountId.trim() ? accountsById.get(draft.accountId.trim()) : undefined;
   const isAccountPoolMode = draft.supplyMode === "account" && draft.accountPool;
-  const baseQuota = draft.harness ? (harnessQuotasById.get(draft.harness) ?? matchedHarness?.quota ?? null) : null;
+  const baseQuota = resolveHarnessQuotaForIdentity(
+    harnessQuotasById,
+    draft.harness,
+    effectiveModel,
+    matchedHarness?.quota ?? null,
+    poolNowMs,
+    effectiveQuotaScopeBucket,
+  );
   const effectiveQuotaScope: { scope: QuotaScopeKind; id: string } | null =
     draft.supplyMode === "gateway"
       ? draft.gateway.trim()
@@ -684,7 +860,11 @@ export const IdentityDerivedDetail = memo(function IdentityDerivedDetail({
     selectedAccount,
     selectedGateway,
   ]);
-  const effectiveQuotaVisible = hasVisibleQuota(effectiveQuota);
+  const projectedEffectiveQuota = useMemo(
+    () => (effectiveQuota ? projectQuotaForBuckets(effectiveQuota, effectiveQuotaBuckets) : null),
+    [effectiveQuota, effectiveQuotaBuckets],
+  );
+  const effectiveQuotaVisible = hasVisibleQuota(projectedEffectiveQuota, poolNowMs);
   const quotaOverviewNode = useMemo(() => {
     void locale;
     if (isAccountPoolMode && matchedHarness) {
@@ -692,8 +872,16 @@ export const IdentityDerivedDetail = memo(function IdentityDerivedDetail({
       const poolRefreshing = busyKey === `quota:pool:${matchedHarness.targetId}`;
       const canRefreshPool = Boolean(onRefreshAccountPool && accountPoolView && accountPoolView.orderedAccounts.length > 0);
       if (poolActive) {
-        const displaySnap = accountQuotaToDisplaySnapshot(poolActive, poolActive.poolTier, poolNowMs);
-        const snapVisible = hasVisibleQuota(poolActive.quota, poolNowMs);
+        const displaySnap = accountQuotaToDisplaySnapshot(
+          poolActive,
+          poolActive.poolTier,
+          poolNowMs,
+          effectiveQuotaBuckets,
+        );
+        const snapVisible = hasVisibleQuota(
+          poolActive.quota ? projectQuotaForBuckets(poolActive.quota, effectiveQuotaBuckets) : null,
+          poolNowMs,
+        );
         return (
           <QuotaMetricGrid
             variant="overview"
@@ -755,41 +943,52 @@ export const IdentityDerivedDetail = memo(function IdentityDerivedDetail({
           />
         );
       }
-      if (accountPoolView && accountPoolView.statusKind === "rate-limited") {
-        return (
-          <QuotaMetricGrid
-            variant="overview"
-            title={tr("shared.identity.accountPoolQuotaEmptyTitle", "账号顺序池额度")}
-            snapshot={{
-              state: "rate_limited",
-              resetsAt: accountPoolView.decision.earliestResetAt,
-              message: tr(
-                "shared.identity.accountPoolRateLimitedHint",
-                "当前顺序池所有已启用账号均处于限流冷却中，冷却结束后将自动恢复调度。",
-              ),
-            }}
-            showSourceBadge
-            sourceKind="pool"
-            canRefresh={canRefreshPool}
-            refreshing={poolRefreshing}
-            onRefresh={canRefreshPool ? () => onRefreshAccountPool!(matchedHarness.targetId) : undefined}
-            onSwitchGateway={gateways.length > 0 ? focusGatewaySelector : undefined}
-          />
+      if (accountPoolView && (accountPoolView.statusKind === "rate-limited" || accountPoolView.statusKind === "exhausted")) {
+        const isRateLimited = accountPoolView.statusKind === "rate-limited";
+        const poolHint = isRateLimited
+          ? tr(
+              "shared.identity.accountPoolRateLimitedHint",
+              "当前顺序池所有已启用账号均处于限流冷却中，冷却结束后将自动恢复调度。",
+            )
+          : tr(
+              "shared.identity.accountPoolExhaustedHint",
+              "当前顺序池所有已启用账号均已耗尽或冷却中，待相关窗口重置后将自动恢复调度。",
+            );
+        const primaryFallbackItem = accountPoolView.inlineItems.find(
+          (item) => item.enabled && item.snapshot && hasRenderableQuotaMetrics(item.snapshot, poolNowMs),
         );
-      }
-      if (accountPoolView && accountPoolView.statusKind === "exhausted") {
+        const fallbackSnap = primaryFallbackItem?.snapshot ?? null;
+        const hasWindowMetrics = Boolean(fallbackSnap?.windows?.length);
+        const title = primaryFallbackItem
+          ? isRateLimited
+            ? tr("shared.identity.accountPoolRateLimitedItemTitle", "顺序池冷却中 · #{rank} {name}", {
+                rank: primaryFallbackItem.rank || 1,
+                name: primaryFallbackItem.label,
+              })
+            : tr("shared.identity.accountPoolExhaustedItemTitle", "顺序池已耗尽 · #{rank} {name}", {
+                rank: primaryFallbackItem.rank || 1,
+                name: primaryFallbackItem.label,
+              })
+          : tr("shared.identity.accountPoolQuotaEmptyTitle", "账号顺序池额度");
+        const snapshot = fallbackSnap
+          ? {
+              ...fallbackSnap,
+              state: (isRateLimited ? "rate_limited" : "exhausted") as "rate_limited" | "exhausted",
+              ...(!hasWindowMetrics && accountPoolView.decision.earliestResetAt
+                ? { resetsAt: accountPoolView.decision.earliestResetAt }
+                : {}),
+              message: poolHint,
+            }
+          : {
+              state: (isRateLimited ? "rate_limited" : "exhausted") as "rate_limited" | "exhausted",
+              resetsAt: accountPoolView.decision.earliestResetAt,
+              message: poolHint,
+            };
         return (
           <QuotaMetricGrid
             variant="overview"
-            title={tr("shared.identity.accountPoolQuotaEmptyTitle", "账号顺序池额度")}
-            snapshot={{
-              state: "exhausted",
-              resetsAt: accountPoolView.decision.earliestResetAt,
-              message: tr(
-                "shared.identity.accountPoolExhaustedHint",
-                "当前顺序池所有已启用账号均已耗尽或冷却中，待相关窗口重置后将自动恢复调度。",
-              ),
-            }}
+            title={title}
+            snapshot={snapshot}
             showSourceBadge
             sourceKind="pool"
             canRefresh={canRefreshPool}
@@ -817,8 +1016,8 @@ export const IdentityDerivedDetail = memo(function IdentityDerivedDetail({
     const refreshing = busyKey === `quota:${effectiveQuotaScope.scope}:${effectiveQuotaScope.id}`;
     const displaySnap =
       effectiveQuotaScope.scope === "account" && selectedAccount
-        ? accountQuotaToDisplaySnapshot(selectedAccount, undefined, poolNowMs)
-        : quotaToDisplaySnapshot(effectiveQuota, poolNowMs);
+        ? accountQuotaToDisplaySnapshot(selectedAccount, undefined, poolNowMs, effectiveQuotaBuckets)
+        : quotaToDisplaySnapshot(effectiveQuota, poolNowMs, effectiveQuotaBuckets);
     return (
       <QuotaMetricGrid
         variant="overview"
@@ -842,6 +1041,7 @@ export const IdentityDerivedDetail = memo(function IdentityDerivedDetail({
     busyKey,
     canQueryEffectiveQuota,
     effectiveQuota,
+    effectiveQuotaBuckets,
     effectiveQuotaScope,
     effectiveQuotaVisible,
     focusGatewaySelector,
@@ -857,7 +1057,6 @@ export const IdentityDerivedDetail = memo(function IdentityDerivedDetail({
   ]);
   const identityId = selected?.ref.identity ?? draft.id;
   const effectiveSubTab: DerivedSubTab = subTab === "issues" && diagnosticIssues.length === 0 ? "basic" : subTab;
-  const effectiveTargetId = matchedHarness?.targetId ?? selected?.targetId;
   const desktopAllowedForRoute = supportsDesktop && savedMode === "native";
   const directDesktopOnly = !supportsTui && supportsDesktop && !supportsDesktopDir;
   const canLaunchAny = !effectiveTargetId ? false : supportsTui || desktopAllowedForRoute;

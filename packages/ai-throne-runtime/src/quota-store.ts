@@ -3,8 +3,8 @@ import { constants } from "node:fs";
 import { open } from "node:fs/promises";
 import { isDeepStrictEqual } from "node:util";
 import {
-  busy, canKeepQuotaLowState, classifyQuotaState, isPeriodicQuotaWindow, isRuntimeQuotaCooldown,
-  isValidAccountFingerprint, isValidQuotaBucket, projectQuotaSnapshot, quotaScopeKey, runtimeQuotaCooldownEndsAt,
+  busy, canKeepQuotaLowState, canUsePaidQuotaFallback, classifyQuotaState, isPeriodicQuotaWindow, isQuotaWindowShortLabel, isRuntimeQuotaCooldown,
+  isValidAccountFingerprint, isValidQuotaBucket, primaryQuotaWindowKey, projectQuotaSnapshot, quotaScopeKey, quotaWindowResetAt, runtimeQuotaCooldownEndsAt,
   type HarnessQuotaUpdate, type QuotaChangedEvent, type QuotaGetResult, type UnifiedQuotaSnapshot,
 } from "@hikoo-core/ai-law-contracts";
 import { readJsonFile, redactLogText, SerialQueue, hikooIdSchema, writeJsonAtomic, z } from "@hikoo-core/ai-tide-core";
@@ -20,6 +20,8 @@ const windowKey = z.string().regex(/^[a-z0-9_-]{1,64}$/i);
 const label = z.string().max(160);
 const window = z.object({ ...quantity, key: windowKey, usedPercent: amount.max(100).optional(),
   label: label.optional(), poolId: windowKey.optional(), group: windowKey.optional(),
+  bucket: z.string().refine(isValidQuotaBucket).optional(),
+  status: z.enum(["low", "exhausted"]).optional(),
   models: z.array(label).max(32).optional(), windowMinutes: z.number().positive().optional() });
 const snapshotSchema = z.object({
   ...quantity,
@@ -39,6 +41,7 @@ const snapshotSchema = z.object({
   stale: z.boolean().optional(),
   errorKind: z.enum(["transient", "auth", "retired", "parse"]).optional(),
   bucketsGrouped: z.boolean().optional(),
+  paidCreditsAvailable: z.literal(true).optional(),
   paidCreditsFallback: z.boolean().optional(),
   accountFingerprint: z.string().refine(isValidAccountFingerprint).optional(),
   burnRate: z.object({ windowKey: windowKey.optional(), percentPerHour: z.number().positive(),
@@ -64,6 +67,21 @@ function sanitize(input: unknown) {
 }
 
 type StoredQuotaSnapshot = NonNullable<ReturnType<typeof sanitize>>;
+
+function mergeWindowUpdate(snapshot: StoredQuotaSnapshot, previous: StoredQuotaSnapshot, updatedBucket: string | null, now: number): StoredQuotaSnapshot {
+  const retained = previous.windows?.filter(window => (window.bucket ?? null) !== updatedBucket &&
+    !(quotaWindowResetAt(window, previous) <= now)) ?? [];
+  const { windows: updated = [], resetsAt: _reset, paidCreditsFallback: _fallback, message, ...next } = snapshot;
+  const windows = updatedBucket === null ? [...updated, ...retained] : [...retained, ...updated];
+  const credits = updatedBucket === null ? snapshot : previous;
+  const merged = { ...next, windows, remaining: credits.remaining, limit: credits.limit, unit: credits.unit,
+    paidCreditsAvailable: credits.paidCreditsAvailable };
+  const paidCreditsFallback = canUsePaidQuotaFallback(merged);
+  const primaryKey = primaryQuotaWindowKey({ windows });
+  const resetsAt = windows.find(window => window.key === primaryKey)?.resetsAt ?? windows.flatMap(window => window.resetsAt ?? []).sort()[0];
+  return { ...merged, state: paidCreditsFallback ? "low" : classifyQuotaState(merged), ...(resetsAt && { resetsAt }),
+    ...(paidCreditsFallback && { paidCreditsFallback: true, message: message ?? previous.message }) };
+}
 
 export function isSuccessfulQuotaRead(snapshot?: UnifiedQuotaSnapshot): boolean {
   return Boolean(snapshot && !snapshot.errorKind && !snapshot.stale &&
@@ -129,7 +147,13 @@ export class QuotaStore {
     if (bucket !== undefined && !isValidQuotaBucket(bucket)) return;
     if (!this.acceptsFingerprint(scope, scopeId, update.accountFingerprint)) return;
     const id = key(scope, scopeId, bucket), pending = this.flights.get(id);
-    if (pending?.started) {
+    if (pending?.started || (pending?.observation &&
+      (update.updatedWindowBucket !== undefined || pending.observation.updatedWindowBucket !== undefined))) {
+      if (!pending.started && pending.observation) {
+        const queued = pending.observation;
+        pending.observation = undefined;
+        this.record(scope, scopeId, queued);
+      }
       this.record(scope, scopeId, update);
       return;
     }
@@ -195,12 +219,20 @@ export class QuotaStore {
   }
 
   record(scope: Scope, scopeId: string, update: HarnessQuotaUpdate): UnifiedQuotaSnapshot | null {
-    const snapshot = sanitize({ ...update, scope, scopeId });
+    const { updatedWindowBucket } = update;
+    if (updatedWindowBucket != null && !isValidQuotaBucket(updatedWindowBucket)) return null;
+    let snapshot = sanitize({ ...update, scope, scopeId });
     if (!snapshot || !this.acceptsFingerprint(scope, scopeId, snapshot.accountFingerprint)) return null;
     const { bucket } = snapshot;
     const id = key(scope, scopeId, bucket);
     const previous = this.latestObservation(id);
-    if (previous && (Date.parse(previous.checkedAt) > Date.parse(snapshot.checkedAt) || isDeepStrictEqual(previous, snapshot)))
+    if (previous && Date.parse(previous.checkedAt) > Date.parse(snapshot.checkedAt)) return this.get(scope, scopeId, bucket);
+    const base = this.items.get(id);
+    if (updatedWindowBucket !== undefined && base && base.accountFingerprint === snapshot.accountFingerprint &&
+      !base.errorKind && !base.stale && !isRuntimeQuotaCooldown(base)) {
+      snapshot = mergeWindowUpdate(snapshot, base, updatedWindowBucket, this.now());
+    }
+    if (isDeepStrictEqual(previous, snapshot))
       return this.get(scope, scopeId, bucket);
     if (!this.setObservation(id, snapshot)) return this.get(scope, scopeId, bucket);
     const { checkedAt: _checkedAt, ...payload } = snapshot;
@@ -307,8 +339,9 @@ export class QuotaStore {
     return this.writer.run(() => writeJsonAtomic(this.file, { version: 1,
       items: [...this.items.values(), ...this.runtimeCooldowns.values()].map(({ message, planLabel, consoleUrl, balanceBreakdown, burnRate, windows, ...row }) => ({
         ...row,
-        ...(windows && { windows: windows.map(({ key, usedPercent, remaining, limit, unit, resetsAt, windowMinutes }) =>
-          ({ key, usedPercent, remaining, limit, unit, resetsAt, windowMinutes })) }),
+        ...(windows && { windows: windows.map(({ key, label, status, usedPercent, remaining, limit, unit, resetsAt, windowMinutes, bucket }) =>
+          ({ key, ...(isQuotaWindowShortLabel(label) && { label }), ...(status && { status }),
+            usedPercent, remaining, limit, unit, resetsAt, windowMinutes, ...(bucket && { bucket }) })) }),
       })),
     }, { mode: 0o600 }));
   }

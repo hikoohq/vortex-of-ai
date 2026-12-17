@@ -11,3 +11,4 @@ export { limitToolFields, readJsonlWindow } from "./history.js";
 export * from "./market-community.js";
 export * from "./config-edit.js";
 export * from "./git-worktree.js";
+export { BaseHarnessAdapter } from "./adapter-base.js";

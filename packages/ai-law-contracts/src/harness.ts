@@ -832,6 +832,8 @@ export interface HarnessModelCatalogEntry {
    */
   reasoningEfforts?: readonly string[];
   contextWindowTokens?: number;
+  /** Declared quota bucket IDs this model consumes. Omitted = unrestricted (show all windows). */
+  quotaBuckets?: readonly string[];
 }
 
 export interface HarnessListModelsResult {
@@ -872,6 +874,14 @@ export interface HarnessAdapter {
   readAccountFingerprint?(options?: { environment?: HarnessEnvironmentSpec }): Promise<string | null>;
   configureGateway?(options: HarnessConfigureGatewayOptions): Promise<HarnessConfigureGatewayResult>;
   listModels?(options: HarnessListModelsOptions): Promise<HarnessListModelsResult>;
+  /**
+   * Declares which quota bucket IDs a model consumes. Omitted = fall back to the model catalog entry,
+   * then show all windows. Shared windows (no `bucket`) always remain visible.
+   */
+  resolveModelQuotaBuckets?(
+    model: string,
+    catalog?: readonly HarnessModelCatalogEntry[],
+  ): readonly string[] | undefined | Promise<readonly string[] | undefined>;
   loginStatus(options: HarnessLoginStatusOptions): Promise<HarnessLoginStatus>;
   authStart?(options: HarnessAuthStartOptions): Promise<HarnessAuthStartResult>;
   authCancel?(options: HarnessAuthCancelOptions): Promise<{ cancelled: boolean }>;

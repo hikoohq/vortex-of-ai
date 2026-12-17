@@ -6,8 +6,9 @@ import type { AdapterCapabilitySummary, CoreIdentityDocumentItem, HarnessDefault
   QuotaGetResult } from "@hikoo-core/ai-law-contracts";
 import { harnessNativeLinksPath, readResource, readUserTagsFile, removeResource, writeResource, type IdentitiesCatalogResult } from "@hikoo-core/ai-scroll-spec";
 import { writeJsonAtomic } from "@hikoo-core/ai-tide-core";
+import { adapterMethods } from "@hikoo-core/ai-tide-core/adapter";
 import { sandbox, writePluginFixture } from "./daemon-fixture.js";
-import { setupSessions } from "./session-fixture.js";
+import { bridgeAdapter, setupSessions } from "./session-fixture.js";
 
 test("pending market identities can be edited, but require a Harness for routing and derivation", async t => {
   const { core } = await setupSessions(t);
@@ -49,6 +50,37 @@ test("identity catalogs report explicit launch capabilities and the adapter quot
   const { openTui, tuiResume, openDesktop, openDesktopDirectory, quotaMode, supportsOfflineQuota } = catalog.adapterCapabilities![adapter.targetId];
   assert.deepEqual({ openTui, tuiResume, openDesktop, openDesktopDirectory, quotaMode, supportsOfflineQuota },
     { openTui: true, tuiResume: false, openDesktop: true, openDesktopDirectory: false, quotaMode: "manual-online", supportsOfflineQuota: true });
+});
+
+test("Core forwards an inherited model's declared buckets only to native derived identities", async t => {
+  const fixture = await setupSessions(t);
+  const { adapter, core, home, entryPath } = fixture;
+  adapter.capabilities.quotaBuckets = "model-family";
+  Object.assign(adapter, { resolveModelQuotaBuckets: (model: string) => model === "gemini-4-neon" ? ["gemini"] : undefined });
+  const remote = await bridgeAdapter(fixture, "example.quota-buckets", [...adapterMethods, "adapter.quota.resolveModelBuckets"]);
+  assert.deepEqual(await remote.resolveModelQuotaBuckets?.("gemini-4-neon"), ["gemini"]);
+
+  await writeResource(home, "harness", "local", { id: "local", targetId: adapter.targetId, entryPath, defaultModel: "gemini-4-neon" });
+  await writeResource(home, "gateway", "external", { entryKind: "external", protocol: "openai-chat", endpoint: "https://example.invalid/v1" });
+  await writeResource(home, "identity", "native", { harness: "local" });
+  await writeResource(home, "identity", "custom", { harness: "local", model: "custom-lab-x1" });
+  await writeResource(home, "identity", "routed", { harness: "local", model: "gemini-4-neon", gateway: "external" });
+
+  assert.deepEqual(await core("harnesses.resolveModelQuotaBuckets", { targetId: adapter.targetId, model: "gemini-4-neon" }),
+    { quotaBuckets: ["gemini"], quotaScopeBucket: "gemini" });
+  for (const method of ["identities.list", "identities.catalog"]) {
+    const { identities } = await core<IdentitiesListResult>(method, {});
+    assert.deepEqual(identities.find(row => row.ref.identity === "native")?.quotaBuckets, ["gemini"]);
+    assert.ok(identities.filter(row => row.ref.identity !== "native").every(row => row.quotaBuckets === undefined));
+    assert.deepEqual(identities.map(row => [row.id, row.quotaScopeBucket]).sort(),
+      [["custom", "other"], ["local", undefined], ["native", "gemini"], ["routed", undefined]]);
+  }
+  const [item, { sources }] = await Promise.all([
+    core<CoreIdentityDocumentItem>("identities.get", { identity: "native" }),
+    core<{ sources: Pick<CoreIdentityDocumentItem, "id" | "quotaBuckets" | "quotaScopeBucket">[] }>("identities.deriveCatalog", {}),
+  ]);
+  assert.deepEqual([item.quotaBuckets, sources.find(row => row.id === "native")?.quotaBuckets], [["gemini"], ["gemini"]]);
+  assert.deepEqual([item.quotaScopeBucket, sources.find(row => row.id === "native")?.quotaScopeBucket], ["gemini", "gemini"]);
 });
 
 test("registered auto names distinguish installation paths without rewriting labels or approvals", async t => {
