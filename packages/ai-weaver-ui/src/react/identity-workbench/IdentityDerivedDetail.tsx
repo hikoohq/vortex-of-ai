@@ -4,6 +4,7 @@ import {
   projectQuotaForBuckets,
   type AdapterCapabilitySummary,
   type HarnessAccountSummary,
+  type HarnessesListModelsResult,
   type QuotaScopeKind,
   type UnifiedQuotaSnapshot,
 } from "@hikoo-core/ai-law-contracts";
@@ -41,7 +42,11 @@ import {
 } from "../model-effort-fields.js";
 import {
   buildGroupedGatewayOptions,
+  clampReasoningEffort,
+  intersectReasoningEfforts,
   isGatewayCompatibleWithProtocols,
+  matchNormalizedModelKey,
+  normalizeModelKey,
   resolveContextWindowFieldState,
   resolvePreferredGatewayDefaultModel,
 } from "../model-effort-model.js";
@@ -74,6 +79,7 @@ import {
   describeIdentityIssue,
   describeIdentityOverrides,
   evaluateIdentitySupplyDiagnostics,
+  findCrossGatewayFillSuggestion,
   formatMarketSourceLabel,
   getIdentitySupplyMode,
   identityIssueTone,
@@ -87,6 +93,7 @@ import {
   resolveDerivedCoreSpecs,
   resolveEffectiveHarnessCapabilities,
   resolveInheritedContextWindow,
+  type CrossGatewayFillSuggestion,
   type IdentityDraft,
   type IdentityGatewaySummary,
   type IdentityLaunchRequest,
@@ -291,6 +298,161 @@ export const IdentityDerivedDetail = memo(function IdentityDerivedDetail({
     () => (marketRec?.gateway ? gatewaysById.get(marketRec.gateway) : undefined),
     [gatewaysById, marketRec?.gateway],
   );
+  const needsCrossGatewayAssist = Boolean(
+    !creating &&
+      marketRec?.model?.trim() &&
+      !recommendedGatewayEntry &&
+      (pendingSetup || issues.some((issue) => issue.code === "GATEWAY_NOT_FOUND")),
+  );
+  const [probedHarnessModels, setProbedHarnessModels] = useState<
+    Readonly<Record<string, HarnessesListModelsResult>>
+  >({});
+  const probedHarnessModelsRef = useRef(probedHarnessModels);
+  probedHarnessModelsRef.current = probedHarnessModels;
+  const harnessIdsToProbeKey = useMemo(() => {
+    const ids = new Set<string>();
+    if (needsCrossGatewayAssist) {
+      for (const h of harnesses) {
+        if (h.available !== true || h.granted === false) continue;
+        const caps = resolveEffectiveHarnessCapabilities({
+          harnessId: h.id,
+          targetId: h.targetId,
+          harness: h,
+          harnessCapabilities,
+          adapterCapabilities,
+          adaptersByTarget,
+        });
+        if (caps?.modelOverride === false || !caps?.supportedModelProtocols?.length) continue;
+        ids.add(h.id);
+      }
+    }
+    if (draft.supplyMode === "gateway" && draft.harness.trim() && effectiveCapability?.modelOverride !== false) {
+      ids.add(draft.harness.trim());
+    }
+    return [...ids].sort().join("\0");
+  }, [
+    adapterCapabilities,
+    adaptersByTarget,
+    draft.harness,
+    draft.supplyMode,
+    effectiveCapability?.modelOverride,
+    harnessCapabilities,
+    harnesses,
+    needsCrossGatewayAssist,
+  ]);
+
+  useEffect(() => {
+    if (!bridge || !harnessIdsToProbeKey) return;
+    const missing = harnessIdsToProbeKey
+      .split("\0")
+      .filter((id) => id && !(id in probedHarnessModelsRef.current));
+    if (missing.length === 0) return;
+    let alive = true;
+    void Promise.all(
+      missing.map(async (harnessId) => {
+        try {
+          const res = await bridge.invoke<HarnessesListModelsResult>("harnesses.listModels", { harnessId });
+          const normalized: HarnessesListModelsResult =
+            res && Array.isArray(res.models) ? res : { models: [], degraded: true };
+          return [harnessId, normalized] as const;
+        } catch {
+          return [harnessId, { models: [], degraded: true } as HarnessesListModelsResult] as const;
+        }
+      }),
+    ).then((entries) => {
+      if (!alive || entries.length === 0) return;
+      setProbedHarnessModels((prev) => {
+        const next = { ...prev };
+        let changed = false;
+        for (const [id, result] of entries) {
+          if (!(id in next)) {
+            next[id] = result;
+            changed = true;
+          }
+        }
+        return changed ? next : prev;
+      });
+    });
+    return () => {
+      alive = false;
+    };
+  }, [bridge, harnessIdsToProbeKey]);
+
+  const discoveredModelsByHarness = useMemo(() => {
+    const map = new Map<string, HarnessesListModelsResult>();
+    for (const [id, result] of Object.entries(probedHarnessModels)) {
+      map.set(id, result);
+    }
+    if (draft.harness.trim() && modelEffort.discovered) {
+      map.set(draft.harness.trim(), modelEffort.discovered);
+    }
+    return map;
+  }, [draft.harness, modelEffort.discovered, probedHarnessModels]);
+
+  const crossGatewaySuggestion = useMemo<CrossGatewayFillSuggestion | null>(() => {
+    if (!needsCrossGatewayAssist || !marketRec?.model?.trim()) return null;
+    return findCrossGatewayFillSuggestion({
+      recommendedModel: marketRec.model,
+      recommendedHarness: marketRec.harness,
+      recommendedEffort: marketRec.reasoningEffort,
+      gateways,
+      harnesses,
+      adaptersByTarget,
+      adapterCapabilities,
+      harnessCapabilities,
+      gatewayQuotasById,
+      discoveredModelsByHarness,
+    });
+  }, [
+    adapterCapabilities,
+    adaptersByTarget,
+    discoveredModelsByHarness,
+    gatewayQuotasById,
+    gateways,
+    harnessCapabilities,
+    harnesses,
+    marketRec?.harness,
+    marketRec?.model,
+    marketRec?.reasoningEffort,
+    needsCrossGatewayAssist,
+  ]);
+  const crossGatewayApplied = Boolean(
+    crossGatewaySuggestion &&
+      draft.supplyMode === "gateway" &&
+      draft.gateway === crossGatewaySuggestion.gatewayId &&
+      draft.harness === crossGatewaySuggestion.harnessId &&
+      draft.model.trim() === crossGatewaySuggestion.model &&
+      draft.reasoningEffort.trim() === (crossGatewaySuggestion.reasoningEffort ?? ""),
+  );
+  const applyCrossGatewaySuggestion = useCallback(
+    (suggestion: CrossGatewayFillSuggestion) => {
+      setSubTab("basic");
+      onDraftChange((prev) => ({
+        ...prev,
+        harness: suggestion.harnessId,
+        supplyMode: "gateway",
+        gateway: suggestion.gatewayId,
+        accountPool: false,
+        accountId: "",
+        model: suggestion.model,
+        reasoningEffort: suggestion.reasoningEffort ?? "",
+      }));
+      const clampNotice =
+        suggestion.effortClamped && suggestion.recommendedEffort && suggestion.reasoningEffort
+          ? tr("shared.identity.crossGw.toastFilledClamped", "已将「{gateway} · {model}」填入草稿（思考档位由 {from} 就近对齐为 {to}），核对后请点击底部「保存」生效。", {
+              gateway: suggestion.gatewayName,
+              model: suggestion.model,
+              from: suggestion.recommendedEffort,
+              to: suggestion.reasoningEffort,
+            })
+          : tr("shared.identity.crossGw.toastFilled", "已将「{gateway} · {model}」填入草稿，核对后请点击底部「保存」生效。", {
+              gateway: suggestion.gatewayName,
+              model: suggestion.model,
+            });
+      toast.push({ tone: "info", text: clampNotice });
+    },
+    [onDraftChange, toast],
+  );
   const diagnosticIssues = useMemo(
     () => issues.filter((issue) => issue.code !== "HARNESS_UNCONFIGURED"),
     [issues],
@@ -315,6 +477,101 @@ export const IdentityDerivedDetail = memo(function IdentityDerivedDetail({
       ? modelEffort.candidates[0]?.id.trim()
       : undefined) ||
     undefined;
+  const supportedEffortsFor = useCallback(
+    (
+      modelId?: string | null,
+      harnessIdOverride?: string,
+      engineEffortsOverride?: readonly string[],
+    ): string[] | undefined => {
+      const targetHarnessId = (harnessIdOverride ?? draft.harness).trim();
+      const engineEfforts =
+        harnessIdOverride !== undefined ? engineEffortsOverride : effectiveCapability?.reasoningEfforts;
+      const trimmed = modelId?.trim() ?? "";
+      const expected = normalizeModelKey(trimmed);
+
+      let matchedCandidateEfforts: readonly string[] | undefined;
+      if (trimmed && harnessIdOverride === undefined) {
+        const exactCand = modelEffort.candidates.find((c) => c.id === trimmed);
+        if (exactCand?.reasoningEfforts !== undefined) {
+          matchedCandidateEfforts = exactCand.reasoningEfforts;
+        } else if (expected) {
+          const normCand = modelEffort.candidates.find(
+            (c) => c.reasoningEfforts !== undefined && matchNormalizedModelKey(expected, c.id) > 0,
+          );
+          if (normCand?.reasoningEfforts !== undefined) matchedCandidateEfforts = normCand.reasoningEfforts;
+        }
+      }
+
+      const discoveredSource =
+        (targetHarnessId ? discoveredModelsByHarness.get(targetHarnessId) : undefined) ??
+        (harnessIdOverride === undefined ? modelEffort.discovered : undefined);
+      let discoveredModelEfforts: readonly string[] | undefined;
+      let discoveredFallbackEfforts: readonly string[] | undefined;
+      if (discoveredSource && !("degraded" in discoveredSource)) {
+        discoveredFallbackEfforts = discoveredSource.reasoningEfforts;
+        if (expected) {
+          let bareMatch: { reasoningEfforts?: readonly string[] } | undefined;
+          for (const m of discoveredSource.models) {
+            const score = matchNormalizedModelKey(expected, m.id);
+            if (score === 2) {
+              discoveredModelEfforts = m.reasoningEfforts;
+              bareMatch = undefined;
+              break;
+            }
+            if (score === 1 && !bareMatch) bareMatch = m;
+          }
+          if (discoveredModelEfforts === undefined && bareMatch?.reasoningEfforts !== undefined) {
+            discoveredModelEfforts = bareMatch.reasoningEfforts;
+          }
+        }
+      }
+
+      const modelLevelEfforts =
+        matchedCandidateEfforts !== undefined
+          ? matchedCandidateEfforts
+          : discoveredModelEfforts !== undefined
+            ? discoveredModelEfforts
+            : discoveredFallbackEfforts;
+      return intersectReasoningEfforts(modelLevelEfforts, engineEfforts);
+    },
+    [
+      discoveredModelsByHarness,
+      draft.harness,
+      effectiveCapability?.reasoningEfforts,
+      modelEffort.candidates,
+      modelEffort.discovered,
+    ],
+  );
+
+  const clampDraftEffortForModel = useCallback(
+    (
+      effortValue: string,
+      modelId?: string | null,
+      harnessIdOverride?: string,
+      engineEffortsOverride?: readonly string[],
+    ): string => {
+      const trimmedEffort = effortValue.trim();
+      if (!trimmedEffort) return "";
+      const supported = supportedEffortsFor(modelId, harnessIdOverride, engineEffortsOverride);
+      const clamped = clampReasoningEffort(trimmedEffort, supported);
+      if (clamped.reason === "unsupported-empty") return "";
+      if (clamped.clamped && clamped.value) return clamped.value;
+      return effortValue;
+    },
+    [supportedEffortsFor],
+  );
+
+  const currentModelSupportedEfforts = useMemo(
+    () => supportedEffortsFor(effectiveModel),
+    [effectiveModel, supportedEffortsFor],
+  );
+  const recEffortClamp = useMemo(
+    () =>
+      marketRec?.reasoningEffort
+        ? clampReasoningEffort(marketRec.reasoningEffort, currentModelSupportedEfforts)
+        : null,
+    [currentModelSupportedEfforts, marketRec?.reasoningEffort],
+  );
   const effectiveTargetId = matchedHarness?.targetId ?? selected?.targetId;
   const savedHarness = useMemo(() => {
     if (!selected || creating) return undefined;
@@ -807,9 +1064,16 @@ export const IdentityDerivedDetail = memo(function IdentityDerivedDetail({
       let nextSupplyMode = prev.supplyMode;
       if (incompatibleAccount && nextSupplyMode === "account") nextSupplyMode = "native";
       if (incompatibleGateway && nextSupplyMode === "gateway") nextSupplyMode = "native";
+      const nextEffort = clampDraftEffortForModel(
+        prev.reasoningEffort,
+        prev.model,
+        nextHarnessId,
+        nextCap?.reasoningEfforts,
+      );
       return {
         ...prev,
         harness: nextHarnessId,
+        ...(nextEffort !== prev.reasoningEffort ? { reasoningEffort: nextEffort } : {}),
         ...(!nextSupportsContextOverride && prev.contextWindowTokens ? { contextWindowTokens: "" } : {}),
         ...(incompatibleAccount
           ? {
@@ -1473,7 +1737,14 @@ export const IdentityDerivedDetail = memo(function IdentityDerivedDetail({
         <ModelEffortCascader
           idPrefix={`${idPrefix}-derived-me`}
           modelValue={draft.model}
-          onModelChange={(model) => onDraftChange((prev) => ({ ...prev, model }))}
+          onModelChange={(model) =>
+            onDraftChange((prev) => {
+              const nextEffort = clampDraftEffortForModel(prev.reasoningEffort, model);
+              return nextEffort !== prev.reasoningEffort
+                ? { ...prev, model, reasoningEffort: nextEffort }
+                : { ...prev, model };
+            })
+          }
           modelPlaceholder={
             draft.supplyMode === "gateway"
               ? gatewayDefaultModel
@@ -1490,7 +1761,30 @@ export const IdentityDerivedDetail = memo(function IdentityDerivedDetail({
           effortValue={draft.reasoningEffort}
           onEffortChange={(reasoningEffort) => onDraftChange((prev) => ({ ...prev, reasoningEffort }))}
           onPairChange={(model, reasoningEffort) =>
-            onDraftChange((prev) => ({ ...prev, model, reasoningEffort }))
+            onDraftChange((prev) => {
+              const trimmedNext = reasoningEffort.trim();
+              if (trimmedNext) {
+                return { ...prev, model, reasoningEffort: clampDraftEffortForModel(trimmedNext, model) };
+              }
+              if (model === prev.model || !prev.reasoningEffort.trim()) {
+                return { ...prev, model, reasoningEffort: "" };
+              }
+              const supported = supportedEffortsFor(model);
+              const prevClamp = clampReasoningEffort(prev.reasoningEffort, supported);
+              if (prevClamp.reason === "exact") {
+                return { ...prev, model, reasoningEffort: "" };
+              }
+              return {
+                ...prev,
+                model,
+                reasoningEffort:
+                  prevClamp.reason === "unsupported-empty"
+                    ? ""
+                    : prevClamp.clamped && prevClamp.value
+                      ? prevClamp.value
+                      : "",
+              };
+            })
           }
           effortInheritLabel={
             inheritedBaseEffort
@@ -1520,7 +1814,15 @@ export const IdentityDerivedDetail = memo(function IdentityDerivedDetail({
                     type="button"
                     className="sp-idw-rec-apply"
                     data-action="apply-rec-model"
-                    onClick={() => onDraftChange((prev) => ({ ...prev, model: marketRec.model ?? "" }))}
+                    onClick={() =>
+                      onDraftChange((prev) => {
+                        const targetModel = marketRec.model ?? "";
+                        const nextEffort = clampDraftEffortForModel(prev.reasoningEffort, targetModel);
+                        return nextEffort !== prev.reasoningEffort
+                          ? { ...prev, model: targetModel, reasoningEffort: nextEffort }
+                          : { ...prev, model: targetModel };
+                      })
+                    }
                   >
                     {tr("shared.identity.rec.applyValue", "一键填入")}
                   </button>
@@ -1531,15 +1833,32 @@ export const IdentityDerivedDetail = memo(function IdentityDerivedDetail({
               <div className="sp-idw-rec-hint" data-rec-field="reasoningEffort">
                 <span className="sp-idw-rec-label">
                   {tr("shared.identity.rec.effort", "模板推荐思考强度：{value}", { value: marketRec.reasoningEffort })}
+                  {recEffortClamp?.clamped && recEffortClamp.value && (
+                    <span className="sp-idw-rec-clamp-note" data-rec-effort-clamped="true">
+                      {tr("shared.identity.rec.effortClampedNote", " · 由 {from} 就近对齐为 {to}", {
+                        from: marketRec.reasoningEffort,
+                        to: recEffortClamp.value,
+                      })}
+                    </span>
+                  )}
+                  {recEffortClamp?.reason === "unsupported-empty" && (
+                    <span className="sp-idw-rec-clamp-note" data-rec-effort-unsupported="true">
+                      {tr("shared.identity.rec.effortUnsupportedNote", " · 当前模型不支持思考档位")}
+                    </span>
+                  )}
                 </span>
-                {draft.reasoningEffort.trim() !== marketRec.reasoningEffort && (
+                {recEffortClamp?.value && draft.reasoningEffort.trim() !== recEffortClamp.value && (
                   <button
                     type="button"
                     className="sp-idw-rec-apply"
                     data-action="apply-rec-effort"
-                    onClick={() => onDraftChange((prev) => ({ ...prev, reasoningEffort: marketRec.reasoningEffort ?? "" }))}
+                    onClick={() =>
+                      onDraftChange((prev) => ({ ...prev, reasoningEffort: recEffortClamp.value ?? "" }))
+                    }
                   >
-                    {tr("shared.identity.rec.applyValue", "一键填入")}
+                    {recEffortClamp.clamped
+                      ? tr("shared.identity.rec.applyClampedEffort", "对齐填入 {value}", { value: recEffortClamp.value })
+                      : tr("shared.identity.rec.applyValue", "一键填入")}
                   </button>
                 )}
               </div>
@@ -1746,16 +2065,89 @@ export const IdentityDerivedDetail = memo(function IdentityDerivedDetail({
       />
 
       <div className="sp-harness-detail-body">
-        {pendingSetup && (
+        {(pendingSetup || Boolean(crossGatewaySuggestion)) && (
           <Notice
+            className="sp-idw-setup-banner"
             tone="info"
-            title={tr("shared.identity.pendingSetupBannerTitle", "待配置本机 AI 引擎")}
-            text={tr(
-              "shared.identity.pendingSetupBannerText",
-              "该身份已从市场下载落盘，请选择本机 AI 引擎并保存后即可使用。",
-            )}
+            title={
+              crossGatewaySuggestion
+                ? tr("shared.identity.crossGw.bannerTitle", "发现本机可用同模型跨网关路线")
+                : tr("shared.identity.pendingSetupBannerTitle", "待配置本机 AI 引擎")
+            }
+            text={
+              crossGatewaySuggestion
+                ? [
+                    marketRec?.gateway
+                      ? tr(
+                          "shared.identity.crossGw.bannerTextWithRec",
+                          "本机未配置推荐网关「{recGateway}」，可改用可用网关「{gateway}」（{harness} · {model}）填入草稿，确认后保存即可，也可在下方改选任意平替。",
+                          {
+                            recGateway: marketRec.gateway,
+                            gateway: crossGatewaySuggestion.gatewayName,
+                            harness: crossGatewaySuggestion.harnessName,
+                            model: crossGatewaySuggestion.model,
+                          },
+                        )
+                      : tr(
+                          "shared.identity.crossGw.bannerText",
+                          "本机可用网关「{gateway}」（{harness} · {model}）支持同模型，可一键填入草稿保存，也可在下方改选任意平替。",
+                          {
+                            gateway: crossGatewaySuggestion.gatewayName,
+                            harness: crossGatewaySuggestion.harnessName,
+                            model: crossGatewaySuggestion.model,
+                          },
+                        ),
+                    crossGatewaySuggestion.effortClamped &&
+                    crossGatewaySuggestion.recommendedEffort &&
+                    crossGatewaySuggestion.reasoningEffort
+                      ? tr("shared.identity.crossGw.effortClampSuffix", "思考档位由 {from} 对齐为 {to}。", {
+                          from: crossGatewaySuggestion.recommendedEffort,
+                          to: crossGatewaySuggestion.reasoningEffort,
+                        })
+                      : crossGatewaySuggestion.effortUnsupported && crossGatewaySuggestion.recommendedEffort
+                        ? tr(
+                            "shared.identity.crossGw.effortUnsupportedSuffix",
+                            "该模型不支持思考档位覆写（原推荐 {from}），将留空继承默认。",
+                            { from: crossGatewaySuggestion.recommendedEffort },
+                          )
+                        : "",
+                  ]
+                    .filter(Boolean)
+                    .join(" ")
+                : tr(
+                    "shared.identity.pendingSetupBannerText",
+                    "该身份已从市场下载落盘，请选择本机 AI 引擎并保存后即可使用。",
+                  )
+            }
             actions={
-              recommendedHarnessEntry && draft.harness !== recommendedHarnessEntry.id ? (
+              crossGatewaySuggestion ? (
+                <div className="sp-idw-cross-gw-actions" data-cross-gateway-banner="">
+                  <Button
+                    size="small"
+                    variant="primary"
+                    data-action="banner-apply-cross-gateway"
+                    disabled={crossGatewayApplied}
+                    onClick={() => applyCrossGatewaySuggestion(crossGatewaySuggestion)}
+                  >
+                    {crossGatewayApplied
+                      ? tr("shared.identity.crossGw.appliedDraft", "已填入草稿")
+                      : tr("shared.identity.crossGw.applyBtn", "一键填入")}
+                  </Button>
+                  {pendingSetup && recommendedHarnessEntry && draft.harness !== recommendedHarnessEntry.id && (
+                    <Button
+                      size="small"
+                      variant="default"
+                      data-action="banner-apply-rec-harness"
+                      onClick={() => {
+                        setSubTab("basic");
+                        handleHarnessChange(recommendedHarnessEntry.id);
+                      }}
+                    >
+                      {tr("shared.identity.crossGw.applyRecHarness", "选用推荐引擎")}
+                    </Button>
+                  )}
+                </div>
+              ) : recommendedHarnessEntry && draft.harness !== recommendedHarnessEntry.id ? (
                 <Button
                   size="small"
                   variant="primary"
@@ -1765,9 +2157,7 @@ export const IdentityDerivedDetail = memo(function IdentityDerivedDetail({
                     handleHarnessChange(recommendedHarnessEntry.id);
                   }}
                 >
-                  {tr("shared.identity.rec.applyHarnessNamed", "选用推荐引擎（{name}）", {
-                    name: recommendedHarnessEntry.name,
-                  })}
+                  {tr("shared.identity.crossGw.applyRecHarness", "选用推荐引擎")}
                 </Button>
               ) : undefined
             }

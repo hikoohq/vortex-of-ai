@@ -885,8 +885,48 @@ export const DEFAULT_MESSAGES: MessageBundle = {
   "shared.identity.rec.applyGateway": { "zh-CN": "选用推荐网关", en: "Use recommended gateway" },
   "shared.identity.rec.model": { "zh-CN": "模板推荐：{value}", en: "Template recommends: {value}" },
   "shared.identity.rec.effort": { "zh-CN": "模板推荐思考强度：{value}", en: "Template recommends effort: {value}" },
+  "shared.identity.rec.effortClampedNote": { "zh-CN": " · 由 {from} 就近对齐为 {to}", en: " · aligned from {from} to {to}" },
+  "shared.identity.rec.effortUnsupportedNote": { "zh-CN": " · 当前模型不支持思考档位", en: " · effort not supported by this model" },
+  "shared.identity.rec.applyClampedEffort": { "zh-CN": "对齐填入 {value}", en: "Apply {value}" },
   "shared.identity.rec.permission": { "zh-CN": "模板推荐执行权限：{value}", en: "Template recommends permission: {value}" },
   "shared.identity.rec.applyValue": { "zh-CN": "一键填入", en: "Apply" },
+  "shared.identity.crossGw.bannerTitle": { "zh-CN": "发现本机可用同模型跨网关路线", en: "Local same-model gateway route available" },
+  "shared.identity.crossGw.bannerTextWithRec": {
+    "zh-CN": "本机未配置推荐网关「{recGateway}」，可改用可用网关「{gateway}」（{harness} · {model}）填入草稿，确认后保存即可，也可在下方改选任意平替。",
+    en: "Recommended gateway \"{recGateway}\" is not configured locally. Fill draft with ready gateway \"{gateway}\" ({harness} · {model}) and save, or pick any substitute below.",
+  },
+  "shared.identity.crossGw.bannerText": {
+    "zh-CN": "本机可用网关「{gateway}」（{harness} · {model}）支持同模型，可一键填入草稿保存，也可在下方改选任意平替。",
+    en: "Ready local gateway \"{gateway}\" ({harness} · {model}) supports this model. Fill draft and save, or pick any substitute below.",
+  },
+  "shared.identity.crossGw.effortClampSuffix": {
+    "zh-CN": "思考档位由 {from} 对齐为 {to}。",
+    en: "Effort aligned from {from} to {to}.",
+  },
+  "shared.identity.crossGw.effortUnsupportedSuffix": {
+    "zh-CN": "该模型不支持思考档位覆写（原推荐 {from}），将留空继承默认。",
+    en: "Effort override unsupported (recommended {from}); leaving default.",
+  },
+  "shared.identity.crossGw.applyBtn": {
+    "zh-CN": "一键填入",
+    en: "One-click fill",
+  },
+  "shared.identity.crossGw.appliedDraft": {
+    "zh-CN": "已填入草稿",
+    en: "Filled in draft",
+  },
+  "shared.identity.crossGw.applyRecHarness": {
+    "zh-CN": "选用推荐引擎",
+    en: "Use recommended engine",
+  },
+  "shared.identity.crossGw.toastFilled": {
+    "zh-CN": "已将「{gateway} · {model}」填入草稿，核对后请点击底部「保存」生效。",
+    en: "Filled \"{gateway} · {model}\" into draft. Review and click Save below to apply.",
+  },
+  "shared.identity.crossGw.toastFilledClamped": {
+    "zh-CN": "已将「{gateway} · {model}」填入草稿（思考档位由 {from} 就近对齐为 {to}），核对后请点击底部「保存」生效。",
+    en: "Filled \"{gateway} · {model}\" into draft (effort aligned from {from} to {to}). Review and click Save below to apply.",
+  },
   "shared.identity.issue.harnessUnconfiguredTitle": { "zh-CN": "待配置本机 AI 引擎", en: "Local AI engine not configured" },
   "shared.identity.issue.harnessUnconfiguredText": { "zh-CN": "该身份已从市场下载落盘，请选择本机 AI 引擎并保存后即可使用。", en: "Downloaded from Market. Select a local AI engine and save before launching." },
   "shared.identity.issue.harnessUnconfiguredRecText": { "zh-CN": "该身份已从市场下载落盘，请选择本机 AI 引擎（模板推荐：{target}）并保存后即可使用。", en: "Downloaded from Market. Select a local AI engine (recommended: {target}) and save before launching." },

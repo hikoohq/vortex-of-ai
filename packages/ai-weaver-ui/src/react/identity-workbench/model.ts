@@ -21,6 +21,7 @@ import {
   type HarnessNativeAssetsResult,
   type IdentityPermissionMode,
   type MarketProvenance,
+  type UnifiedQuotaSnapshot,
   type WorkbenchOpenTuiInput,
 } from "@hikoo-core/ai-law-contracts";
 import { normalizeHikooIdInput, slugifyHikooId } from "../../hikoo-id.js";
@@ -31,9 +32,14 @@ import { formatVortexError, type VortexErrorOverrides } from "../errors.js";
 import type { HarnessAdapterSummary, HarnessEntry } from "../harness-manager.js";
 import type { NoticeTone } from "../controls.js";
 import {
+  clampReasoningEffort,
+  extractGatewayModelCandidates,
   getGatewayIngressProtocolsUi,
   getGatewayNativeProtocolsUi,
+  intersectReasoningEfforts,
   isGatewayCompatibleWithProtocols,
+  matchNormalizedModelKey,
+  normalizeModelKey,
   parseContextWindowTokensInput,
   resolvePreferredGatewayDefaultModel,
   resolveReasoningEffortOptions,
@@ -81,6 +87,7 @@ export interface IdentityGatewaySummary {
   routes?: Array<{ model?: string; enabled?: boolean }>;
   routeCount?: number;
   virtualModelCount?: number;
+  authMode?: "api-key" | "none" | "subscription";
 }
 
 export interface IdentityWorkbenchItem extends Omit<CoreIdentityItem, "document"> {
@@ -104,7 +111,7 @@ export interface ResolveEffectiveHarnessCapabilitiesInput {
   harness?: Pick<HarnessEntry, "id" | "targetId" | "capabilities"> | null;
   harnessCapabilities?: Readonly<Record<string, Partial<HarnessCapabilities>>> | null;
   adapterCapabilities?: Readonly<Record<string, Partial<HarnessCapabilities>>> | null;
-  adaptersByTarget?: ReadonlyMap<string, Pick<HarnessAdapterSummary, "capabilities">> | null;
+  adaptersByTarget?: ReadonlyMap<string, Pick<HarnessAdapterSummary, "capabilities"> & { displayName?: string }> | null;
 }
 
 function mergeDefinedCapabilities(
@@ -2001,4 +2008,201 @@ export function resolveBaseCoreSpecs(input: {
   });
 
   return [providerSpec, modelSpec, effortSpec, contextSpec];
+}
+
+export interface CrossGatewayFillSuggestion {
+  gatewayId: string;
+  gatewayName: string;
+  harnessId: string;
+  harnessName: string;
+  model: string;
+  recommendedEffort?: string;
+  reasoningEffort?: string;
+  effortClamped: boolean;
+  effortUnsupported?: boolean;
+}
+
+export interface FindCrossGatewayFillInput {
+  recommendedModel?: string | null;
+  recommendedHarness?: string | null;
+  recommendedEffort?: string | null;
+  gateways: readonly IdentityGatewaySummary[];
+  harnesses: readonly HarnessEntry[];
+  adaptersByTarget?: ReadonlyMap<string, Pick<HarnessAdapterSummary, "capabilities"> & { displayName?: string }> | null;
+  adapterCapabilities?: Readonly<Record<string, Partial<HarnessCapabilities>>> | null;
+  harnessCapabilities?: Readonly<Record<string, Partial<HarnessCapabilities>>> | null;
+  gatewayQuotasById?: ReadonlyMap<string, UnifiedQuotaSnapshot> | null;
+  discoveredModelsByHarness?: ReadonlyMap<string, HarnessesListModelsResult> | null;
+}
+
+function gatewayKindRank(kind: "provider" | "group" | "external"): number {
+  if (kind === "group") return 2;
+  if (kind === "provider") return 1;
+  return 0;
+}
+
+function resolveGatewayDeclaredProtocols(gw: IdentityGatewaySummary): GatewayProtocol[] {
+  const seen = new Set<GatewayProtocol>();
+  const out: GatewayProtocol[] = [];
+  const add = (p?: GatewayProtocol) => {
+    if (p && !seen.has(p)) {
+      seen.add(p);
+      out.push(p);
+    }
+  };
+  for (const p of gw.protocols ?? []) add(p);
+  for (const p of gw.nativeProtocols ?? []) add(p);
+  add(gw.protocol);
+  for (const [proto, ep] of Object.entries(gw.endpoints ?? {})) {
+    if (ep && ep.enabled !== false) add(proto as GatewayProtocol);
+  }
+  return out;
+}
+
+function findBestDiscoveredModel(
+  discovered: HarnessesListModelsResult | undefined,
+  expected: ReturnType<typeof normalizeModelKey>,
+): { reasoningEfforts?: readonly string[] } | undefined {
+  if (!discovered || "degraded" in discovered || !expected) return undefined;
+  let bareMatch: { reasoningEfforts?: readonly string[] } | undefined;
+  for (const m of discovered.models) {
+    const score = matchNormalizedModelKey(expected, m.id);
+    if (score === 2) return m;
+    if (score === 1 && !bareMatch) bareMatch = m;
+  }
+  return bareMatch;
+}
+
+/**
+ * Scans locally available gateways and authorized compatible harnesses to return the top-ranked
+ * same-model cross-gateway fill suggestion (Contract A + Contract B) for a pending-setup identity.
+ * Relies strictly on observable catalog signals without restricting manual selection of any
+ * gateway, engine, or substitute model in the form.
+ */
+export function findCrossGatewayFillSuggestion(
+  input: FindCrossGatewayFillInput,
+): CrossGatewayFillSuggestion | null {
+  const expected = normalizeModelKey(input.recommendedModel);
+  if (!expected) return null;
+
+  const availableHarnesses = input.harnesses.filter(
+    (h) => h.available === true && h.granted !== false,
+  );
+  if (availableHarnesses.length === 0) return null;
+
+  const recHarnessTarget = input.recommendedHarness?.trim() || "";
+  const recEffort = input.recommendedEffort?.trim() || undefined;
+  const rows: Array<{
+    suggestion: CrossGatewayFillSuggestion;
+    authError: boolean;
+    modelScore: 1 | 2;
+    sameEngine: boolean;
+    nativeProtocolMatch: boolean;
+    kindRank: number;
+  }> = [];
+
+  for (const gw of input.gateways) {
+    const gwEntryKind: "provider" | "group" | "external" = gw.entryKind ?? "provider";
+    if (gwEntryKind === "group" && gw.routeCount !== undefined && gw.routeCount <= 0) continue;
+
+    const gwProtocols = resolveGatewayDeclaredProtocols(gw);
+    if (gwProtocols.length === 0) continue;
+
+    const candidates = extractGatewayModelCandidates(gw);
+    let bestModel: { item: ModelCandidateItem; score: 1 | 2 } | undefined;
+    for (const item of candidates) {
+      const score = matchNormalizedModelKey(expected, item.id);
+      if (score === 0) continue;
+      if (
+        !bestModel ||
+        score > bestModel.score ||
+        (score === bestModel.score && item.id.localeCompare(bestModel.item.id) < 0)
+      ) {
+        bestModel = { item, score };
+      }
+    }
+    if (!bestModel) continue;
+
+    const modelProtocols = bestModel.item.protocols?.length
+      ? bestModel.item.protocols
+      : bestModel.item.protocol
+        ? [bestModel.item.protocol]
+        : getGatewayNativeProtocolsUi(gw);
+    const authError = input.gatewayQuotasById?.get(gw.id)?.errorKind === "auth";
+    const modelKey = normalizeModelKey(bestModel.item.id) ?? expected;
+
+    for (const harness of availableHarnesses) {
+      const caps = resolveEffectiveHarnessCapabilities({
+        harnessId: harness.id,
+        targetId: harness.targetId,
+        harness,
+        harnessCapabilities: input.harnessCapabilities,
+        adapterCapabilities: input.adapterCapabilities,
+        adaptersByTarget: input.adaptersByTarget,
+      });
+      if (caps?.modelOverride === false) continue;
+      const supportedProtocols = caps?.supportedModelProtocols;
+      if (!supportedProtocols?.length) continue;
+      if (!gwProtocols.some((proto) => supportedProtocols.includes(proto))) continue;
+
+      const nativeProtocolMatch = modelProtocols.some((proto) => supportedProtocols.includes(proto));
+      const discovered = input.discoveredModelsByHarness?.get(harness.id);
+      const discoveredModel =
+        findBestDiscoveredModel(discovered, modelKey) ??
+        findBestDiscoveredModel(discovered, expected);
+      const modelEfforts =
+        bestModel.item.reasoningEfforts !== undefined
+          ? bestModel.item.reasoningEfforts
+          : discoveredModel?.reasoningEfforts !== undefined
+            ? discoveredModel.reasoningEfforts
+            : discovered && !("degraded" in discovered)
+              ? discovered.reasoningEfforts
+              : undefined;
+      const effectiveEfforts = intersectReasoningEfforts(modelEfforts, caps?.reasoningEfforts);
+      const clamped = clampReasoningEffort(recEffort, effectiveEfforts);
+
+      const adapterDisplayName = input.adaptersByTarget?.get(harness.targetId)?.displayName?.trim();
+      const rawHarnessName = harness.name?.trim();
+      const harnessName =
+        rawHarnessName && rawHarnessName !== harness.id && rawHarnessName !== harness.targetId
+          ? rawHarnessName
+          : adapterDisplayName || rawHarnessName || harness.id;
+
+      rows.push({
+        authError,
+        modelScore: bestModel.score,
+        sameEngine: Boolean(recHarnessTarget && harness.targetId === recHarnessTarget),
+        nativeProtocolMatch,
+        kindRank: gatewayKindRank(gwEntryKind),
+        suggestion: {
+          gatewayId: gw.id,
+          gatewayName: gw.name || gw.id,
+          harnessId: harness.id,
+          harnessName,
+          model: bestModel.item.id,
+          ...(recEffort ? { recommendedEffort: recEffort } : {}),
+          ...(clamped.value ? { reasoningEffort: clamped.value } : {}),
+          effortClamped: clamped.clamped,
+          ...(clamped.reason === "unsupported-empty" ? { effortUnsupported: true } : {}),
+        },
+      });
+    }
+  }
+
+  rows.sort((a, b) => {
+    if (a.authError !== b.authError) return a.authError ? 1 : -1;
+    if (a.modelScore !== b.modelScore) return b.modelScore - a.modelScore;
+    if (a.sameEngine !== b.sameEngine) return a.sameEngine ? -1 : 1;
+    if (a.nativeProtocolMatch !== b.nativeProtocolMatch) return a.nativeProtocolMatch ? -1 : 1;
+    const aExactEffort = Boolean(a.suggestion.reasoningEffort && !a.suggestion.effortClamped);
+    const bExactEffort = Boolean(b.suggestion.reasoningEffort && !b.suggestion.effortClamped);
+    if (aExactEffort !== bExactEffort) return aExactEffort ? -1 : 1;
+    if (a.kindRank !== b.kindRank) return b.kindRank - a.kindRank;
+    return (
+      a.suggestion.gatewayId.localeCompare(b.suggestion.gatewayId) ||
+      a.suggestion.harnessId.localeCompare(b.suggestion.harnessId)
+    );
+  });
+
+  return rows[0]?.suggestion ?? null;
 }

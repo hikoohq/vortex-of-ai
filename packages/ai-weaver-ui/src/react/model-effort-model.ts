@@ -784,3 +784,129 @@ export function resolveReasoningEffortOptions(input: {
     disabled: false,
   };
 }
+
+/**
+ * Contract A: canonical reasoning effort rank table shared across Track 1 & Track 2.
+ */
+export const REASONING_EFFORT_RANKS: Readonly<Record<string, number>> = Object.freeze({
+  off: 0,
+  none: 0,
+  minimal: 1,
+  low: 2,
+  medium: 3,
+  high: 4,
+  xhigh: 5,
+  max: 6,
+});
+
+function normalizeEffortList(raw?: readonly string[] | null): string[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const item of raw) {
+    const trimmed = typeof item === "string" ? item.trim() : "";
+    if (!trimmed) continue;
+    const key = trimmed.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(trimmed);
+  }
+  return out;
+}
+
+/**
+ * Contract A §1: computes `modelEfforts ∩ engineEfforts` preserving `modelEfforts` order
+ * (case-insensitive). Explicit empty `modelEfforts = []` yields `[]` and never falls back
+ * to `engineEfforts`. Returns `undefined` when neither side declares constraints.
+ */
+export function intersectReasoningEfforts(
+  modelEfforts?: readonly string[] | null,
+  engineEfforts?: readonly string[] | null,
+): string[] | undefined {
+  const modelList = normalizeEffortList(modelEfforts);
+  const engineList = normalizeEffortList(engineEfforts);
+  if (modelList !== undefined && engineList !== undefined) {
+    if (modelList.length === 0 || engineList.length === 0) return [];
+    const engineSet = new Set(engineList.map((e) => e.toLowerCase()));
+    return modelList.filter((e) => engineSet.has(e.toLowerCase()));
+  }
+  return modelList ?? engineList;
+}
+
+export type ClampReasoningEffortReason =
+  | "unsupported-empty"
+  | "exact"
+  | "clamped-down"
+  | "clamped-up-lowest";
+
+export interface ClampReasoningEffortResult {
+  value: string | undefined;
+  clamped: boolean;
+  reason?: ClampReasoningEffortReason;
+}
+
+/**
+ * Contract A §2: aligns a requested reasoning effort to the nearest supported level
+ * (downward preference in canonical order; falls back to lowest supported level only when
+ * every supported level ranks higher than `requested`).
+ */
+export function clampReasoningEffort(
+  requested?: string | null,
+  supported?: readonly string[] | null,
+): ClampReasoningEffortResult {
+  const req = requested?.trim() ?? "";
+  if (!req) return { value: undefined, clamped: false };
+  if (supported === undefined || supported === null) return { value: req, clamped: false };
+  const normalizedSupported = normalizeEffortList(supported) ?? [];
+  if (normalizedSupported.length === 0) {
+    return { value: undefined, clamped: false, reason: "unsupported-empty" };
+  }
+  const reqLower = req.toLowerCase();
+  const exact = normalizedSupported.find((level) => level.toLowerCase() === reqLower);
+  if (exact !== undefined) {
+    return { value: exact, clamped: false, reason: "exact" };
+  }
+  const reqRank = REASONING_EFFORT_RANKS[reqLower];
+  if (reqRank === undefined) {
+    return { value: undefined, clamped: false };
+  }
+  let bestDown: { level: string; rank: number } | undefined;
+  let lowestUp: { level: string; rank: number } | undefined;
+  for (const level of normalizedSupported) {
+    const rank = REASONING_EFFORT_RANKS[level.toLowerCase()];
+    if (rank === undefined) continue;
+    if (rank <= reqRank) {
+      if (!bestDown || rank > bestDown.rank) bestDown = { level, rank };
+    } else if (!lowestUp || rank < lowestUp.rank) {
+      lowestUp = { level, rank };
+    }
+  }
+  if (bestDown) {
+    return { value: bestDown.level, clamped: true, reason: "clamped-down" };
+  }
+  if (lowestUp) {
+    return { value: lowestUp.level, clamped: true, reason: "clamped-up-lowest" };
+  }
+  return { value: undefined, clamped: false };
+}
+
+/**
+ * Contract B: normalized model key for cross-provider / cross-engine matching.
+ */
+export interface NormalizedModelKey {
+  full: string;
+  bare: string;
+}
+
+export function normalizeModelKey(raw?: string | null): NormalizedModelKey | null {
+  const full = raw?.trim().toLowerCase() ?? "";
+  if (!full) return null;
+  return { full, bare: full.slice(full.lastIndexOf("/") + 1) };
+}
+
+export function matchNormalizedModelKey(expected: NormalizedModelKey, raw?: string | null): 0 | 1 | 2 {
+  const actual = normalizeModelKey(raw);
+  if (!actual) return 0;
+  if (actual.full === expected.full) return 2;
+  return actual.bare && actual.bare === expected.bare ? 1 : 0;
+}
