@@ -92,3 +92,16 @@ table.resource-table {
   color: var(--sp-ink, #2f2923);
   font-weight: 500;
 }
+
+.sp-table-skeleton-row td {
+  pointer-events: none;
+}
+
+.resource-table tbody tr.sp-table-skeleton-row:hover td {
+  background: transparent;
+}
+
+.sp-table-skeleton-line {
+  display: block;
+  min-width: 3.5rem;
+}

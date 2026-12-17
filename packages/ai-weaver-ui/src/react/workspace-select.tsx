@@ -362,6 +362,10 @@ export interface WorkspaceSelectProps {
   size?: "default" | "small";
   align?: "start" | "end";
   disabled?: boolean;
+  /** True while the workspace list is loading; suppresses empty hints and auto quick-create. */
+  loading?: boolean;
+  /** Optional custom status text rendered inside the dropdown while `loading` is true. */
+  loadingText?: string;
   className?: string;
   emptyHint?: string;
   /** Optional MRU workspace ID list; defaults to localStorage recent list. */
@@ -464,6 +468,8 @@ export function WorkspaceSelect({
   size = "default",
   align = "start",
   disabled = false,
+  loading = false,
+  loadingText,
   className = "",
   emptyHint,
   recentIds: recentIdsProp,
@@ -604,7 +610,7 @@ export function WorkspaceSelect({
 
   const openMenu = () => {
     if (disabled) return;
-    if (options.length === 0 && !allowEmpty && onCreateWorkspace) {
+    if (!loading && options.length === 0 && !allowEmpty && onCreateWorkspace) {
       openQuickCreate();
       return;
     }
@@ -656,11 +662,11 @@ export function WorkspaceSelect({
       autoOpenedEmptyRef.current = false;
       return;
     }
-    if (autoOpenedEmptyRef.current || allowEmpty || disabled || !onCreateWorkspace || createOpen) return;
+    if (loading || autoOpenedEmptyRef.current || allowEmpty || disabled || !onCreateWorkspace || createOpen) return;
     autoOpenedEmptyRef.current = true;
     openQuickCreate(initialCreateRootPath);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [options.length, value, allowEmpty, disabled, Boolean(onCreateWorkspace), createOpen]);
+  }, [loading, options.length, value, allowEmpty, disabled, Boolean(onCreateWorkspace), createOpen]);
 
   const handleTargetPathsChange = (nextPaths: string[]) => {
     setDraftTargetPaths(nextPaths);
@@ -967,7 +973,7 @@ export function WorkspaceSelect({
           <button
             type="button"
             className={`sp-wsselect-quick-btn${createOpen ? " is-active" : ""}`}
-            disabled={disabled || createBusy}
+            disabled={disabled || createBusy || (loading && options.length === 0)}
             aria-expanded={createOpen}
             onClick={() => (createOpen ? closeQuickCreate(false) : openQuickCreate())}
           >
@@ -1091,7 +1097,23 @@ export function WorkspaceSelect({
               aria-label={fieldLabel}
               aria-activedescendant={activeIndex >= 0 ? `${baseId}-opt-${activeIndex}` : undefined}
             >
-              {entries.length === 0 ? (
+              {loading && options.length === 0 ? (
+                <div
+                  className="sp-wsselect-loading"
+                  role="status"
+                  aria-busy="true"
+                  aria-label={loadingText ?? tr("shared.workspace.loading", "正在读取工作区…")}
+                  data-loading="true"
+                >
+                  <div className="sp-skeleton" aria-hidden="true">
+                    <span className="sp-skeleton-line is-mid" />
+                    <span className="sp-skeleton-line is-short" />
+                  </div>
+                  <p className="sp-wsselect-empty-text">
+                    {loadingText ?? tr("shared.workspace.loading", "正在读取工作区…")}
+                  </p>
+                </div>
+              ) : entries.length === 0 ? (
                 <div className="sp-wsselect-empty">
                   <p className="sp-wsselect-empty-text">
                     {options.length === 0
@@ -1159,7 +1181,12 @@ export function WorkspaceSelect({
                     const shownTags = tags.slice(0, MAX_VISIBLE_ROW_TAGS);
                     const overflowTags = tags.length - shownTags.length;
                     const compactPath = compactWorkspacePath(entry.rootPath, homeDir);
-                    const metaLine = `${entry.id} · ${compactPath || entry.rootPath}`;
+                    const metaLine = [
+                      entry.groupName && entry.groupName !== entry.name ? entry.groupName : "",
+                      compactPath || entry.rootPath,
+                    ]
+                      .filter(Boolean)
+                      .join(" · ");
                     const kindLabel = entry.hasGroup
                       ? tr("shared.workspace.kindGroup", "项目组")
                       : tr("shared.workspace.kindPlain", "独立");
@@ -1182,7 +1209,11 @@ export function WorkspaceSelect({
                         tabIndex={-1}
                         title={fullTitle}
                         className={`sp-wsselect-option${isActive ? " is-active" : ""}${isArchived ? " is-archived" : ""}`}
-                        aria-label={`${entry.name} · ${entry.id}`}
+                        aria-label={
+                          entry.groupName && entry.groupName !== entry.name
+                            ? `${entry.name} · ${entry.groupName}`
+                            : entry.name
+                        }
                         aria-selected={isSelected}
                         aria-disabled={entry.disabled || undefined}
                         onFocus={() => setActive(index)}

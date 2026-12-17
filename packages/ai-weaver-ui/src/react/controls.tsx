@@ -156,7 +156,19 @@ export interface EmptyStateProps {
   actions?: ReactNode;
   inline?: boolean;
   center?: boolean;
+  /** Render a loading skeleton (`role="status" aria-busy="true"`) and hide empty title/text/actions. */
+  loading?: boolean;
+  /** Optional status caption shown alongside the skeleton while loading. */
+  loadingText?: string;
+  /** Number of `.sp-skeleton-line` bars to display while loading (default 3, clamped 1..6). */
+  skeletonLines?: number;
   className?: string;
+}
+
+function skeletonLineVariant(index: number, total: number): string {
+  if (index === 0) return " is-title";
+  if (total > 1 && index === total - 1) return " is-short";
+  return index % 2 === 1 ? " is-mid" : "";
 }
 
 export function EmptyState({
@@ -165,12 +177,40 @@ export function EmptyState({
   actions,
   inline = false,
   center = false,
+  loading = false,
+  loadingText,
+  skeletonLines = 3,
   className = "",
 }: EmptyStateProps) {
+  useUiLocale();
   const classes = ["sp-empty"];
   if (inline) classes.push("sp-empty--inline");
   if (center) classes.push("sp-empty--center");
+  if (loading) classes.push("sp-empty--loading");
   if (className) classes.push(className);
+  if (loading) {
+    const count = Math.max(1, Math.min(6, Math.round(skeletonLines)));
+    const resolvedLabel = loadingText ?? tr("shared.feedback.loading", "正在载入");
+    return (
+      <div
+        className={classes.join(" ")}
+        role="status"
+        aria-busy="true"
+        aria-label={resolvedLabel}
+        data-loading="true"
+      >
+        <div className="sp-skeleton" aria-hidden="true">
+          {Array.from({ length: count }, (_, idx) => (
+            <span
+              key={idx}
+              className={`sp-skeleton-line${skeletonLineVariant(idx, count)}`}
+            />
+          ))}
+        </div>
+        {loadingText && <p className="sp-empty-loading-text">{loadingText}</p>}
+      </div>
+    );
+  }
   return (
     <div className={classes.join(" ")}>
       {title && <h2 className="sp-empty-title">{title}</h2>}
@@ -340,22 +380,80 @@ export interface DataTableColumn<T> {
   render: (row: T) => ReactNode;
 }
 
+export interface DataTableProps<T> {
+  columns: readonly DataTableColumn<T>[];
+  rows: readonly T[];
+  rowKey: (row: T, index: number) => string;
+  empty?: ReactNode;
+  /** When true and `rows` is empty, renders skeleton rows instead of `empty`. */
+  loading?: boolean;
+  /** Number of skeleton rows rendered while loading with empty `rows` (default 4, clamped 1..12). */
+  loadingRows?: number;
+  /** Accessible status label announced while loading. */
+  loadingLabel?: string;
+  className?: string;
+}
+
+const TABLE_SKELETON_WIDTHS = [" is-mid", " is-short", "", " is-mid", " is-short"] as const;
+
 export function DataTable<T>({
   columns,
   rows,
   rowKey,
   empty,
+  loading = false,
+  loadingRows = 4,
+  loadingLabel,
   className = "resource-table",
-}: {
-  columns: readonly DataTableColumn<T>[];
-  rows: readonly T[];
-  rowKey: (row: T, index: number) => string;
-  empty?: ReactNode;
-  className?: string;
-}) {
+}: DataTableProps<T>) {
+  useUiLocale();
+  if (loading && !rows.length) {
+    const count = Math.max(1, Math.min(12, Math.round(loadingRows)));
+    const resolvedLabel = loadingLabel ?? tr("shared.feedback.loading", "正在载入");
+    return (
+      <div
+        className="table-wrap"
+        role="status"
+        aria-busy="true"
+        aria-label={resolvedLabel}
+        data-loading="true"
+      >
+        <table className={className} data-loading="true">
+          <thead>
+            <tr>
+              {columns.map((column) => (
+                <th key={column.key} scope="col" className={column.className}>
+                  {column.header}
+                </th>
+              ))}
+            </tr>
+          </thead>
+          <tbody>
+            {Array.from({ length: count }, (_, rowIdx) => (
+              <tr key={`skeleton-${rowIdx}`} className="sp-table-skeleton-row" aria-hidden="true">
+                {columns.length > 0 ? (
+                  columns.map((column, colIdx) => (
+                    <td key={column.key} className={column.cellClassName}>
+                      <span
+                        className={`sp-skeleton-line sp-table-skeleton-line${TABLE_SKELETON_WIDTHS[(rowIdx + colIdx) % TABLE_SKELETON_WIDTHS.length]}`}
+                      />
+                    </td>
+                  ))
+                ) : (
+                  <td>
+                    <span className="sp-skeleton-line sp-table-skeleton-line is-mid" />
+                  </td>
+                )}
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+    );
+  }
   if (!rows.length && empty) return <>{empty}</>;
   return (
-    <div className="table-wrap">
+    <div className="table-wrap" aria-busy={loading || undefined}>
       <table className={className}>
         <thead>
           <tr>

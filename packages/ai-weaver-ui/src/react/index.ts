@@ -4,6 +4,7 @@ export * from "./surfaces.js";
 export * from "./controls.js";
 export * from "./inputs.js";
 export * from "../hikoo-id.js";
+export * from "./readable-label.js";
 export * from "./resource-id-field.js";
 export * from "./errors.js";
 export * from "../markdown.js";

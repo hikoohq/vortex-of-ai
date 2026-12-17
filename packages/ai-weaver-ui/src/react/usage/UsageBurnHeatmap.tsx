@@ -15,10 +15,17 @@ export function UsageBurnHeatmap({ cells }: { cells: readonly UnifiedUsageHeatma
     let maxT = 0;
     let best: UnifiedUsageHeatmapCell | null = null;
     for (const c of cells) {
-      m.set(`${c.weekday}:${c.hour}`, c);
-      if (c.tokens > maxT || (c.tokens === maxT && c.requests > (best?.requests ?? 0))) {
-        maxT = c.tokens;
-        best = c;
+      const tokens = typeof c.tokens === "number" && Number.isFinite(c.tokens) && c.tokens > 0 ? c.tokens : 0;
+      const requests = typeof c.requests === "number" && Number.isFinite(c.requests) && c.requests > 0 ? c.requests : 0;
+      const normalized = tokens === c.tokens && requests === c.requests ? c : { ...c, tokens, requests };
+      m.set(`${c.weekday}:${c.hour}`, normalized);
+      if (
+        tokens > maxT ||
+        (tokens === maxT && requests > (best?.requests ?? 0)) ||
+        (!best && requests > 0)
+      ) {
+        maxT = tokens;
+        best = normalized;
       }
     }
     return { map: m, maxTokens: maxT, peak: best };

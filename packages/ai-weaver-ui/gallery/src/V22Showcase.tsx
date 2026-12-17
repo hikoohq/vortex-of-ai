@@ -3,10 +3,13 @@ import type { HostMcpStaleStatus } from "@hikoo-core/ai-law-contracts";
 import {
   AvatarBadge,
   Button,
+  DataTable,
   DetailBar,
+  DirectoryPickerField,
   DownloadCategoryDialog,
   DualTagStrip,
   EMPTY_FILTER_STATE,
+  EmptyState,
   Field,
   FilterBar,
   HistorianDistillDrawer,
@@ -22,13 +25,56 @@ import {
   Select,
   UserTagEditor,
   WorkbenchList,
+  WorkspaceSelect,
   type FilterState,
   type HistorianTierOption,
   type IdentityOption,
   type KnowledgeEntryDetail,
   type KnowledgeEntrySummary,
   type ListDetailMode,
+  type WorkspaceOption,
 } from "../../src/react/index.js";
+
+const V22_WORKSPACES: readonly WorkspaceOption[] = [
+  {
+    id: "ws-hikoo-core-2026",
+    name: "Hikoo 桌面核心研发",
+    rootPath: "/Users/demo/Projects/hikoo-desktop-core",
+    userTags: ["主力", "前端"],
+    hasGroup: true,
+    groupName: "桌面主壳迭代组",
+  },
+  {
+    id: "ws-mobile-design-kit",
+    name: "移动端纸墨组件库",
+    rootPath: "/Users/demo/Projects/design-system/mobile-paper-kit",
+    userTags: ["设计系统"],
+    hasGroup: true,
+    groupName: "视觉打磨小组",
+  },
+  {
+    id: "ws-research-notes-91",
+    name: "架构调研与技术备忘",
+    rootPath: "/Users/demo/Documents/architecture-notes",
+    userTags: ["个人", "知识库"],
+    hasGroup: false,
+  },
+  {
+    id: "ws-eval-bench-sandbox",
+    name: "隔离评测沙箱",
+    rootPath: "/Users/demo/Sandboxes/long-nested-folder/eval-bench-v2",
+    userTags: ["评测"],
+    hasGroup: false,
+  },
+  {
+    id: "ws-legacy-archive-04",
+    name: "旧版原型归档",
+    rootPath: "/Users/demo/Archive/legacy-proto-2025",
+    userTags: ["归档"],
+    archived: true,
+    hasGroup: false,
+  },
+];
 
 const V22_IDENTITIES: readonly IdentityOption[] = [
   {
@@ -177,6 +223,10 @@ export function V22Showcase({ notify }: { notify: (text: string) => void }) {
   const [compactStatus, setCompactStatus] = useState("running");
   const [modelInput, setModelInput] = useState("claude-sonnet-4-20250514");
   const [identityId, setIdentityId] = useState("historian-sima");
+  const [workspaceId, setWorkspaceId] = useState("ws-hikoo-core-2026");
+  const [directoryPath, setDirectoryPath] = useState("/Users/demo/Projects/hikoo-desktop-core");
+  const [selectsLoading, setSelectsLoading] = useState(false);
+  const [loadingPrimitivesDemo, setLoadingPrimitivesDemo] = useState(false);
   const [readonlyUserTags, setReadonlyUserTags] = useState<string[]>(["主力", "公司项目", "前端团队"]);
   const [downloadOpen, setDownloadOpen] = useState(false);
   const [publishOpen, setPublishOpen] = useState(false);
@@ -236,12 +286,36 @@ export function V22Showcase({ notify }: { notify: (text: string) => void }) {
               </Field>
               <Field label="身份选择（已打通「我的标签」检索）" hint="键入「主力」或「公司项目」可立即筛出对应身份。">
                 <IdentitySelect
-                  options={V22_IDENTITIES}
+                  options={selectsLoading ? [] : V22_IDENTITIES}
+                  loading={selectsLoading}
                   value={identityId}
                   onChange={setIdentityId}
                   preferredTags={["忆庭", "秘书"]}
                 />
               </Field>
+            </div>
+            <div className="sp-form-row">
+              <Field label="工作区选择（去裸 ID，仅展示项目组与路径）" hint="工作区 ID 仅保留在 hover 提示与检索中，不露出在可见副标题。">
+                <WorkspaceSelect
+                  options={selectsLoading ? [] : V22_WORKSPACES}
+                  loading={selectsLoading}
+                  value={workspaceId}
+                  onChange={setWorkspaceId}
+                />
+              </Field>
+              <Field label="工作目录（34px 对称居中 · 外置提示）" hint="输入相对路径并失焦可验证外置校验报错。">
+                <DirectoryPickerField
+                  value={directoryPath}
+                  onChange={setDirectoryPath}
+                  title="选择工作目录"
+                  chooseLabel="浏览…"
+                />
+              </Field>
+            </div>
+            <div className="sp-form-actions" style={{ justifyContent: "flex-start" }}>
+              <Button size="small" variant={selectsLoading ? "primary" : "default"} onClick={() => setSelectsLoading((v) => !v)}>
+                {selectsLoading ? "恢复选择器数据" : "模拟下拉加载中"}
+              </Button>
             </div>
           </div>
         </PageSection>
@@ -336,6 +410,14 @@ export function V22Showcase({ notify }: { notify: (text: string) => void }) {
               <Button size="small" variant={emptyListDemo ? "primary" : "default"} onClick={() => setEmptyListDemo((v) => !v)}>
                 {emptyListDemo ? "恢复正式列表" : "切换空列表+草稿卡"}
               </Button>
+              <Button
+                size="small"
+                variant={loadingPrimitivesDemo ? "primary" : "default"}
+                data-action="toggle-loading-primitives"
+                onClick={() => setLoadingPrimitivesDemo((v) => !v)}
+              >
+                {loadingPrimitivesDemo ? "退出加载骨架态" : "模拟首屏加载骨架态"}
+              </Button>
               <Button size="small" onClick={() => setCardMode((m) => (m === "split" ? "list" : "split"))}>
                 切换模式：{cardMode === "split" ? "分栏（split）" : "网格（list）"}
               </Button>
@@ -349,6 +431,8 @@ export function V22Showcase({ notify }: { notify: (text: string) => void }) {
               workbench
               listTitle="公共底座验证列表"
               listCount={emptyListDemo ? 0 : DEMO_CARDS.length}
+              listLoading={loadingPrimitivesDemo}
+              detailLoading={loadingPrimitivesDemo}
               splitShare={44}
               mode={cardMode}
               onModeChange={setCardMode}
@@ -412,6 +496,26 @@ export function V22Showcase({ notify }: { notify: (text: string) => void }) {
                   </div>
                 </div>
               }
+            />
+          </div>
+          <div style={{ marginTop: 14, display: "grid", gap: 12 }}>
+            <DataTable<{ id: string; label: string; status: string }>
+              columns={[
+                { key: "label", header: "共享 DataTable 骨架对照", render: (r) => r.label },
+                { key: "status", header: "状态", render: (r) => r.status },
+              ]}
+              rows={loadingPrimitivesDemo ? [] : [{ id: "1", label: "Claude Code · 主力模型组", status: "正常" }, { id: "2", label: "Codex CLI · 官方账号池", status: "正常" }]}
+              rowKey={(r) => r.id}
+              loading={loadingPrimitivesDemo}
+              loadingRows={3}
+              empty={<EmptyState inline title="暂无明细" text="当前区间没有数据记录。" />}
+            />
+            <EmptyState
+              inline
+              loading={loadingPrimitivesDemo}
+              loadingText="正在载入共享 EmptyState 骨架…"
+              title="共享 EmptyState 空态对照"
+              text="仅在 loading=false 且数据确认为空时才展示空态提示与操作按钮。"
             />
           </div>
         </PageSection>

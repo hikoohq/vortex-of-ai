@@ -119,8 +119,7 @@ export function buildUsageFilterOptions(
       if (seen.has(item.identityId)) continue;
       seen.add(item.identityId);
       const label = item.identityName || item.identityId;
-      const description = item.identityId !== label ? item.identityId : undefined;
-      opts.push({ value: item.identityId, label, ...(description ? { description } : {}) });
+      opts.push({ value: item.identityId, label });
     }
     if (values.identity && values.identity !== UNATTRIBUTED_SENTINEL && !seen.has(values.identity)) {
       opts.push({ value: values.identity, label: values.identity });
@@ -162,7 +161,7 @@ export function buildUsageFilterOptions(
       if (!targetId || seen.has(targetId)) continue;
       seen.add(targetId);
       const label = targetLabel(targetId);
-      opts.push({ value: targetId, label, ...(label !== targetId ? { description: targetId } : {}) });
+      opts.push({ value: targetId, label });
     }
     if (values.target && !seen.has(values.target)) {
       opts.push({ value: values.target, label: targetLabel(values.target) });

@@ -42,6 +42,8 @@ import {
 export interface CatalogViewProps {
   active?: boolean;
   tools: readonly ToolEntry[];
+  /** False until the first `shell.listTools` call settles; avoids flashing uninstalled states on cold start. */
+  toolsLoaded?: boolean;
   resources: readonly ResourceItem[];
   resourcesLoaded?: boolean;
   pluginInventory?: PluginInventory | null;
@@ -96,6 +98,7 @@ function writeStoredOnboarding(next: StoredOnboardingState): void {
 export function CatalogView({
   active = true,
   tools,
+  toolsLoaded = true,
   resources,
   resourcesLoaded = true,
   pluginInventory = null,
@@ -325,9 +328,10 @@ export function CatalogView({
     }
   }, [installedPageIds, onGotoPage, onOpenMarketInstalled]);
 
+  const catalogLoading = !toolsLoaded;
   const totalVolumes = SHELL_SLOTS.length;
   const installedSlotCount = items.filter((item) => item.installed).length;
-  const activePreview = previewId ? items.find((item) => item.slot.pageId === previewId) ?? null : null;
+  const activePreview = !catalogLoading && previewId ? items.find((item) => item.slot.pageId === previewId) ?? null : null;
   const popoutLabel = tr("sky.catalog.popout", "在独立窗口打开");
 
   return (
@@ -359,12 +363,14 @@ export function CatalogView({
                   : tr("sky.catalog.codexName", "{count} 卷书阁总目", { count: totalVolumes })}
               </strong>
               <p className="hikoo-catalog-showcase-desc">
-                {activePreview
-                  ? activePreview.description
-                  : tr("sky.catalog.codexReady", "{total} 卷书阁 · 已就绪 {ready} / {total}", {
-                      ready: installedSlotCount,
-                      total: totalVolumes,
-                    })}
+                {catalogLoading
+                  ? tr("sky.catalog.loadingCodex", "正在盘点书阁…")
+                  : activePreview
+                    ? activePreview.description
+                    : tr("sky.catalog.codexReady", "{total} 卷书阁 · 已就绪 {ready} / {total}", {
+                        ready: installedSlotCount,
+                        total: totalVolumes,
+                      })}
               </p>
             </div>
             <div className="hikoo-catalog-crest" key={activePreview ? activePreview.slot.pageId : "master"}>
@@ -410,6 +416,27 @@ export function CatalogView({
           </PopoverPortal>
         )}
 
+        {catalogLoading ? (
+          <div
+            className="hikoo-codex-grid hikoo-codex-grid--loading"
+            role="status"
+            aria-busy="true"
+            aria-label={tr("sky.catalog.loadingCodex", "正在盘点书阁…")}
+            data-loading="true"
+          >
+            {SHELL_SLOTS.map((slot) => (
+              <div key={slot.pageId} className="hikoo-codex-card hikoo-codex-card--skeleton" aria-hidden="true">
+                <div className="hikoo-codex-frame hikoo-codex-frame--skeleton">
+                  <span className="sp-skeleton-line hikoo-codex-skeleton-fill" />
+                </div>
+                <span className="hikoo-codex-meta">
+                  <span className="sp-skeleton-line is-mid" />
+                  <span className="sp-skeleton-line is-short" />
+                </span>
+              </div>
+            ))}
+          </div>
+        ) : (
         <div
           className="hikoo-codex-grid"
           role="list"
@@ -481,6 +508,7 @@ export function CatalogView({
             );
           })}
         </div>
+        )}
 
         <footer className="hikoo-catalog-footer">
           <span />

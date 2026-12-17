@@ -137,6 +137,7 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
     preferences.windowFrame === "borderless" ? "borderless" : "book";
 
   const [tools, setTools] = useState<ToolEntry[]>([]);
+  const [toolsLoaded, setToolsLoaded] = useState(false);
   const [resources, setResources] = useState<ResourceItem[]>([]);
   const [resourcesLoaded, setResourcesLoaded] = useState(false);
   const [landingResolved, setLandingResolved] = useState(false);
@@ -768,6 +769,7 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
   const runRefresh = useCallback(
     async (scope: { tools: boolean; resources: boolean; inventory: boolean; manual?: boolean }) => {
       if (!bridge) {
+        setToolsLoaded(true);
         setHubError(tr("sky.bridgeUnavailable", "页面暂时无法连接 Hikoo 后台服务。请重新打开页面或重启 Hikoo。"));
         return;
       }
@@ -814,6 +816,7 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
             if (hadTools) manualErrors.push(msg);
             else hubErrorsRef.current.tools = msg;
           }
+          setToolsLoaded(true);
         }
         if (fetchResources) {
           if (catalogRes.status === "fulfilled" && catalogRes.value !== null) {
@@ -1521,6 +1524,7 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
             <CatalogView
               active={activePageId === "catalog" && landingResolved}
               tools={tools}
+              toolsLoaded={toolsLoaded}
               resources={resources}
               resourcesLoaded={resourcesLoaded}
               pluginInventory={pluginInventory}
@@ -1624,6 +1628,7 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
               slot={slot}
               installed={installed}
               hasViews={Boolean(views)}
+              catalogLoading={!toolsLoaded}
               loadError={loadError}
               onOpenTool={handleOpenTool}
               onOpenPlugins={() => handleOpenMarketInstalled()}

@@ -61,9 +61,22 @@ export function UsageKpiGrid({
     [rows],
   );
 
+  const segTokenSum =
+    (totals.freshInputTokens ?? 0) +
+    (totals.cacheReadTokens ?? 0) +
+    (totals.cacheWriteTokens ?? 0) +
+    (totals.visibleOutputTokens ?? 0) +
+    (totals.reasoningTokens ?? 0);
+  const effectiveTotalTokens =
+    typeof totals.totalTokens === "number" && Number.isFinite(totals.totalTokens) && totals.totalTokens > 0
+      ? totals.totalTokens
+      : segTokenSum > 0
+        ? segTokenSum
+        : totals.totalTokens;
+
   const tokenDelta = useMemo(
-    () => fmtDelta(totals.totalTokens, previousTotals?.totalTokens),
-    [locale, totals.totalTokens, previousTotals?.totalTokens],
+    () => fmtDelta(effectiveTotalTokens, previousTotals?.totalTokens),
+    [locale, effectiveTotalTokens, previousTotals?.totalTokens],
   );
   const costDelta = useMemo(
     () => fmtDelta(totals.estimatedCostUsd, previousTotals?.estimatedCostUsd),
@@ -160,9 +173,9 @@ export function UsageKpiGrid({
         </div>
         <strong className="sp-usage-kpi-val sp-mono">
           <CountUpMetric
-            value={totals.totalTokens}
+            value={effectiveTotalTokens}
             format={(n) => `${fmtCompactTokens(Math.round(n))}${totals.usageUnknownRequests > 0 ? "*" : ""}`}
-            fallback={fmtToken(totals.totalTokens, totals.usageUnknownRequests)}
+            fallback={fmtToken(effectiveTotalTokens, totals.usageUnknownRequests)}
           />
         </strong>
         <TokenMiniStrip totals={totals} />

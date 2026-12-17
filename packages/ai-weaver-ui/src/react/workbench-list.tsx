@@ -42,6 +42,12 @@ export interface WorkbenchListProps<T> {
   /** Key of a newly saved item whose cell receives `data-just-created` settle highlight. */
   justCreatedKey?: string | null;
   empty?: ReactNode;
+  /** When true and there are no items or draft, renders skeleton cards instead of `empty`. */
+  loading?: boolean;
+  /** Number of skeleton cards rendered while loading (default 4 in split, 6 in grid; clamped 1..12). */
+  skeletonCards?: number;
+  /** Accessible status label announced while loading. */
+  loadingLabel?: string;
   ariaLabel?: string;
   /** Set `list` when used outside `ListDetailLayout` (which already is a list). */
   role?: string;
@@ -70,6 +76,9 @@ export function WorkbenchList<T>({
   draft,
   justCreatedKey,
   empty,
+  loading = false,
+  skeletonCards,
+  loadingLabel,
   ariaLabel,
   role,
   className = "",
@@ -141,6 +150,40 @@ export function WorkbenchList<T>({
     event.preventDefault();
     hits[Math.min(hits.length - 1, Math.max(0, next))]?.focus();
   };
+
+  if (loading && !draft && !items.length) {
+    const count = Math.max(1, Math.min(12, Math.round(skeletonCards ?? (grid ? 6 : 4))));
+    const resolvedLabel = loadingLabel ?? tr("shared.feedback.loading", "正在载入");
+    return (
+      <CardDensityContext.Provider value={density}>
+        <div
+          className="paper-cardlist-frame"
+          role="status"
+          aria-busy="true"
+          aria-label={resolvedLabel}
+          data-loading="true"
+        >
+          <div
+            className={`paper-cardlist paper-cardlist--loading${className ? ` ${className}` : ""}`}
+            data-layout={grid ? "grid" : "column"}
+            data-density={density}
+            data-loading="true"
+            aria-hidden="true"
+          >
+            {Array.from({ length: count }, (_, idx) => (
+              <div className="paper-cardlist-cell" key={`skeleton-${idx}`}>
+                <div className="paper-card-skeleton">
+                  <span className="sp-skeleton-line is-title" />
+                  <span className="sp-skeleton-line is-mid" />
+                  {density === "expanded" && <span className="sp-skeleton-line is-short" />}
+                </div>
+              </div>
+            ))}
+          </div>
+        </div>
+      </CardDensityContext.Provider>
+    );
+  }
 
   if (!draft && !items.length) {
     return (

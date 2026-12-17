@@ -225,6 +225,7 @@ export function UsageLedgerDrawer({
   const [result, setResult] = useState<UnifiedUsageLedgerResult | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const isLedgerLoading = loading || (open && Boolean(row) && !result && !error);
   const reqSeqRef = useRef(0);
 
   const presetOptions = useMemo<ReadonlyArray<{ value: UsageLedgerPreset; label: string }>>(() => {
@@ -400,7 +401,7 @@ export function UsageLedgerDrawer({
 
         <div className="sp-usage-drill-table">
           <div className="sp-usage-drill-count sp-meta">
-            {loading
+            {isLedgerLoading
               ? tr("shared.usage.drill.loading", "正在加载明细…")
               : result
                 ? tr("shared.usage.drill.matched", "共匹配 {total} 条，当前显示前 {shown} 条", {
@@ -413,6 +414,9 @@ export function UsageLedgerDrawer({
             columns={columns}
             rows={result?.entries ?? []}
             rowKey={(entry, idx) => `${entry.id}-${idx}`}
+            loading={isLedgerLoading}
+            loadingRows={5}
+            loadingLabel={tr("shared.usage.drill.loading", "正在加载明细…")}
             empty={<EmptyState inline text={tr("shared.usage.drill.empty", "该切片暂无可下钻的明细记录。")} />}
           />
         </div>

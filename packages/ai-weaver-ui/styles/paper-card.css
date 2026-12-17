@@ -47,6 +47,15 @@
   font-size: var(--sp-text-meta);
 }
 
+.paper-card-skeleton {
+  display: grid;
+  gap: var(--sp-space-2);
+  padding: var(--sp-space-3) var(--sp-space-4);
+  border: 1px solid var(--sp-line);
+  border-radius: var(--sp-radius-l);
+  background: var(--sp-paper-raised);
+}
+
 /* ---- Card shell and the flip ------------------------------------------- */
 
 .paper-card {

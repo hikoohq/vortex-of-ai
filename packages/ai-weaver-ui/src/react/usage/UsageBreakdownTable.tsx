@@ -36,6 +36,7 @@ export interface UsageBreakdownTableProps {
   onGroupByChange: (next: UsageDimensionGroupBy) => void;
   rows: readonly UnifiedUsageRow[];
   totals?: UnifiedUsageTotals | null;
+  loading?: boolean;
   effectiveSource: UnifiedUsageSourceFilter;
   activeFilters?: UnifiedUsageFilters;
   hasActiveFilters?: boolean;
@@ -53,6 +54,7 @@ export function UsageBreakdownTable({
   onGroupByChange,
   rows,
   totals = null,
+  loading = false,
   effectiveSource,
   activeFilters,
   hasActiveFilters = false,
@@ -132,7 +134,11 @@ export function UsageBreakdownTable({
           value={groupBy}
           onChange={onGroupByChange}
         />
-        <span className="sp-meta">{tr("shared.usage.table.hint", "点击任意行下钻查看脱敏请求/回合明细")}</span>
+        <span className="sp-meta">
+          {loading
+            ? tr("shared.usage.table.loading", "正在读取用量统计…")
+            : tr("shared.usage.table.hint", "点击任意行下钻查看脱敏请求/回合明细")}
+        </span>
       </div>
 
       {totals && (totals.usageUnknownRequests > 0 || (cfg.showCost && totals.unpricedRequests > 0)) && (
@@ -156,7 +162,52 @@ export function UsageBreakdownTable({
         </div>
       )}
 
-      {sortedRows.length > 0 ? (
+      {loading && sortedRows.length === 0 ? (
+        <div
+          className="table-wrap sp-usage-table-wrap"
+          role="status"
+          aria-busy="true"
+          aria-label={tr("shared.usage.table.loading", "正在读取用量统计…")}
+          data-loading="true"
+        >
+          <table className="sp-table sp-usage-table" data-testid="usage-dimension-table" data-loading="true">
+            <thead>
+              <tr>
+                <th>{dimensionMeta.columnHeader}</th>
+                <th>{tr("shared.usage.table.th.totalTokens", "总 Token")}</th>
+                {cfg.showCost && <th>{tr("shared.usage.table.th.estCost", "估算费用")}</th>}
+                <th>{tr("shared.usage.table.th.cacheHit", "缓存命中")}</th>
+                {cfg.showPerf && (
+                  <>
+                    <th>{tr("shared.usage.table.th.ttftP50", "P50 TTFT")}</th>
+                    <th>{tr("shared.usage.table.th.avgTps", "平均 TPS")}</th>
+                  </>
+                )}
+                {cfg.showReliability && <th>{tr("shared.usage.table.th.errorRate", "错误率")}</th>}
+                <th>{tr("shared.usage.table.th.requests", "请求/回合")}</th>
+              </tr>
+            </thead>
+            <tbody>
+              {Array.from({ length: 4 }, (_, idx) => (
+                <tr key={`skeleton-${idx}`} className="sp-table-skeleton-row" aria-hidden="true">
+                  <td><span className="sp-skeleton-line sp-table-skeleton-line is-mid" /></td>
+                  <td><span className="sp-skeleton-line sp-table-skeleton-line is-short" /></td>
+                  {cfg.showCost && <td><span className="sp-skeleton-line sp-table-skeleton-line is-short" /></td>}
+                  <td><span className="sp-skeleton-line sp-table-skeleton-line is-short" /></td>
+                  {cfg.showPerf && (
+                    <>
+                      <td><span className="sp-skeleton-line sp-table-skeleton-line is-short" /></td>
+                      <td><span className="sp-skeleton-line sp-table-skeleton-line is-short" /></td>
+                    </>
+                  )}
+                  {cfg.showReliability && <td><span className="sp-skeleton-line sp-table-skeleton-line is-short" /></td>}
+                  <td><span className="sp-skeleton-line sp-table-skeleton-line is-short" /></td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      ) : sortedRows.length > 0 ? (
         <div className="table-wrap sp-usage-table-wrap">
           <table className="sp-table sp-usage-table" data-testid="usage-dimension-table">
             <thead>

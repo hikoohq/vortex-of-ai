@@ -628,7 +628,8 @@ describe("harness trust UI contracts and anti-tamper UX", () => {
           });
           const readonlyAdapter = document.body.findAll((el) => el.getAttribute("data-readonly-adapter") === "codex-cli");
           assert.equal(readonlyAdapter.length, 1);
-          assert.equal(readonlyAdapter[0].textContent, "Codex (codex-cli)");
+          assert.equal(readonlyAdapter[0].textContent, "Codex");
+          assert.equal(readonlyAdapter[0].getAttribute("title"), "Codex (codex-cli)");
           assert.equal(readonlyAdapter[0].getAttribute("aria-readonly"), "true");
           assert.ok(document.body.textContent.includes("如需更换引擎请新建基类"));
           // No editable select trigger or text input for -target in edit mode.

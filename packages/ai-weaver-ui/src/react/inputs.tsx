@@ -529,32 +529,49 @@ export function DirectoryPickerField({
   };
 
   return (
-    <div className={`sp-directory${!value ? " is-empty" : ""}${isInvalid ? " is-invalid" : ""}${disabled ? " is-disabled" : ""}`}>
-      <svg className="sp-directory-icon" viewBox="0 0 24 24" aria-hidden="true">
-        <path d="M4.8 5.5h5l2 2h7.4a1.8 1.8 0 0 1 1.8 1.8v7.9a1.8 1.8 0 0 1-1.8 1.8H4.8A1.8 1.8 0 0 1 3 17.2V7.3a1.8 1.8 0 0 1 1.8-1.8Z" />
-      </svg>
-      <div className="sp-directory-main">
+    <div className={`sp-directory-field${isInvalid ? " is-invalid" : ""}${disabled ? " is-disabled" : ""}`}>
+      <div className={`sp-directory${!value ? " is-empty" : ""}${isInvalid ? " is-invalid" : ""}${disabled ? " is-disabled" : ""}`}>
+        <svg className="sp-directory-icon" viewBox="0 0 24 24" aria-hidden="true">
+          <path d="M4.8 5.5h5l2 2h7.4a1.8 1.8 0 0 1 1.8 1.8v7.9a1.8 1.8 0 0 1-1.8 1.8H4.8A1.8 1.8 0 0 1 3 17.2V7.3a1.8 1.8 0 0 1 1.8-1.8Z" />
+        </svg>
         <input
-          id={id} name={name} type="text" className="sp-directory-input" value={value} disabled={disabled}
-          aria-label={ariaLabel ?? title} aria-invalid={isInvalid || undefined} aria-describedby={displayNote ? noteId : undefined} title={value || undefined}
+          id={id}
+          name={name}
+          type="text"
+          className="sp-directory-input"
+          value={value}
+          disabled={disabled}
+          aria-label={ariaLabel ?? title}
+          aria-invalid={isInvalid || undefined}
+          aria-describedby={displayNote ? noteId : undefined}
+          title={value || undefined}
           placeholder={placeholder ?? tr("shared.form.noDirectory", "还没有选择文件夹")}
-          autoComplete="off" spellCheck={false}
+          autoComplete="off"
+          spellCheck={false}
           onChange={(e) => commitTyped(e.target.value, false)}
           onPaste={handlePaste}
           onBlur={handleBlur}
-          onKeyDown={(e: KeyboardEvent<HTMLInputElement>) => { if (e.key === "Enter" && value.trim() === "~" && homeDir) commitTyped("~", true); }}
+          onKeyDown={(e: KeyboardEvent<HTMLInputElement>) => {
+            if (e.key === "Enter" && value.trim() === "~" && homeDir) commitTyped("~", true);
+          }}
         />
+        {canPick && (
+          <Button size="small" disabled={disabled} onClick={() => void handlePick()}>
+            {chooseLabel}
+          </Button>
+        )}
+      </div>
+      {displayNote && (
         <span
           id={noteId}
-          className={`sp-directory-note${displayNote ? "" : " sp-directory-note--empty"}`}
-          data-state={formatError ? "error" : displayNote ? "note" : "empty"}
-          title={displayNote || undefined}
-          aria-hidden={displayNote ? undefined : true}
+          className="sp-directory-note"
+          data-state={formatError ? "error" : "note"}
+          role={formatError ? "alert" : undefined}
+          title={displayNote}
         >
-          {displayNote || "\u00a0"}
+          {displayNote}
         </span>
-      </div>
-      {canPick && <Button size="small" disabled={disabled} onClick={() => void handlePick()}>{chooseLabel}</Button>}
+      )}
     </div>
   );
 }

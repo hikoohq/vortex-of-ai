@@ -481,7 +481,9 @@ export function IdentityWorkbench({
       ) : (
         <ListDetailLayout
         listTitle={tr("shared.identity.listTitle", "身份与基类引擎")}
-        listCount={ctrl.counts.bases + ctrl.counts.derived}
+        listCount={ctrl.loadedOnce ? ctrl.counts.bases + ctrl.counts.derived : undefined}
+        detailLoading={Boolean(!ctrl.selection && (ctrl.loading || !ctrl.loadedOnce))}
+        detailLoadingLabel={tr("shared.identity.loadingDetail", "正在载入身份详情…")}
         mode={effectiveMode}
         mobileView={mobileView}
         onModeChange={(next) => {
@@ -508,6 +510,7 @@ export function IdentityWorkbench({
             selection={ctrl.selection}
             blockedQuickLaunchId={blockedQuickLaunchId}
             loading={ctrl.loading}
+            loadedOnce={ctrl.loadedOnce}
             filter={filter}
             onFilterChange={setFilter}
             onSelectBase={(id) => {

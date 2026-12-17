@@ -9,6 +9,21 @@
   font-variant-numeric: tabular-nums;
 }
 
+.sp-usage-kpi-skeleton {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(180px, 100%), 1fr));
+  gap: 10px;
+}
+
+.sp-usage-kpi-skeleton-card {
+  display: grid;
+  gap: 8px;
+  padding: 12px 14px;
+  border: 1px solid var(--sp-line);
+  border-radius: var(--sp-radius-m);
+  background: var(--sp-paper-raised);
+}
+
 /* ── Top Controls & Action Bar ── */
 .sp-usage-controls {
   display: flex;

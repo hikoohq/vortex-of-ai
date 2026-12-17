@@ -124,6 +124,15 @@ export interface UsageTrendChartProps {
   title?: string;
 }
 
+function finiteNonNeg(value: number | null | undefined): number {
+  return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : 0;
+}
+
+function effectivePointTotal(p: UnifiedUsageSeriesPoint): number {
+  const segSum = SEGMENTS.reduce((acc, seg) => acc + finiteNonNeg(p[seg.key]), 0);
+  return Math.max(finiteNonNeg(p.totalTokens), segSum);
+}
+
 export function UsageTrendChart({
   series,
   view,
@@ -160,15 +169,15 @@ export function UsageTrendChart({
 
   const scale = useMemo(() => {
     if (series.length === 0) return { maxY: 1, maxY2: 1 };
-    if (effectiveView === "tokens") return { maxY: Math.max(1, ...series.map((p) => p.totalTokens)), maxY2: 1 };
+    if (effectiveView === "tokens") return { maxY: Math.max(1, ...series.map(effectivePointTotal)), maxY2: 1 };
     if (effectiveView === "cost") {
-      return { maxY: Math.max(0.0001, ...series.map((p) => p.estimatedCostUsd ?? 0)), maxY2: 1 };
+      return { maxY: Math.max(0.0001, ...series.map((p) => finiteNonNeg(p.estimatedCostUsd))), maxY2: 1 };
     }
     if (effectiveView === "cache") return { maxY: 1, maxY2: 1 };
-    if (effectiveView === "requests") return { maxY: Math.max(1, ...series.map((p) => p.requests)), maxY2: 1 };
+    if (effectiveView === "requests") return { maxY: Math.max(1, ...series.map((p) => finiteNonNeg(p.requests))), maxY2: 1 };
     return {
-      maxY: Math.max(100, ...series.map((p) => p.ttftP50Ms ?? 0)),
-      maxY2: Math.max(10, ...series.map((p) => p.avgTps ?? 0)),
+      maxY: Math.max(100, ...series.map((p) => finiteNonNeg(p.ttftP50Ms))),
+      maxY2: Math.max(10, ...series.map((p) => finiteNonNeg(p.avgTps))),
     };
   }, [effectiveView, series]);
 
@@ -201,7 +210,7 @@ export function UsageTrendChart({
     ? effectiveView === "tokens"
       ? tr("shared.usage.charts.tipTokens", "{label} · 总计 {total}（新入 {fresh} / 缓读 {cr} / 缓写 {cw} / 输出 {out} / 推理 {rsn}）", {
           label: activePoint.label,
-          total: fmtCompactTokens(activePoint.totalTokens),
+          total: fmtCompactTokens(effectivePointTotal(activePoint)),
           fresh: fmtCompactTokens(activePoint.freshInputTokens),
           cr: fmtCompactTokens(activePoint.cacheReadTokens),
           cw: fmtCompactTokens(activePoint.cacheWriteTokens),
@@ -286,22 +295,26 @@ export function UsageTrendChart({
             const x = cx - barW / 2;
             const isHover = activeIdx === i;
             if (effectiveView === "tokens") {
-              let cursor = padT + innerH;
+              const baselineY = padT + innerH;
+              let cursor = baselineY;
               return (
                 <g key={p.key} className={isHover ? "is-hover" : undefined}>
                   {SEGMENTS.map((seg) => {
-                    const val = p[seg.key];
+                    const val = finiteNonNeg(p[seg.key]);
                     if (val <= 0) return null;
-                    const segH = Math.max(1, (val / scale.maxY) * innerH);
-                    cursor -= segH;
+                    const rawH = Math.max(1, (val / scale.maxY) * innerH);
+                    const nextTop = Math.max(padT, cursor - rawH);
+                    const rectH = Math.max(0, Math.min(baselineY, cursor) - nextTop);
+                    cursor = nextTop;
+                    if (rectH <= 0) return null;
                     return (
                       <rect
                         key={seg.key}
                         className={`sp-usage-bar ${seg.cls}`}
                         x={x}
-                        y={Math.max(padT, cursor)}
+                        y={nextTop}
                         width={barW}
-                        height={segH}
+                        height={rectH}
                         rx={1}
                       />
                     );

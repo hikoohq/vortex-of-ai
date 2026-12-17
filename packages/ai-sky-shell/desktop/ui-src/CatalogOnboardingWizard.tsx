@@ -7,6 +7,7 @@ import {
   Notice,
   Select,
   StatusBadge,
+  formatTargetDisplayLabel,
   formatVortexError,
   readRememberedLaunchCwd,
   usePaperToast,
@@ -348,11 +349,16 @@ export function CatalogOnboardingWizard({
   const hasAnyTrusted = trustedHarnesses.length > 0 || (batchResult?.trustedHarnessIds.length ?? 0) > 0;
   const hasAnySetup = hasAnyTrusted || gatewayCount > 0;
   const canSuppressAutoOpen = !hasAnySetup && !autoOpenSuppressed && Boolean(onSuppressAutoOpen);
-  const engineOptions = trustedHarnesses.map((entry) => ({
-    value: entry.id,
-    label: entry.label?.trim() || entry.name || entry.id,
-    description: entry.targetId,
-  }));
+  const adapterNameByTarget = new Map(mergedAdapters.map((a) => [a.targetId, a.displayName]));
+  const engineOptions = trustedHarnesses.map((entry) => {
+    const label = entry.label?.trim() || entry.name || formatTargetDisplayLabel(entry.targetId, adapterNameByTarget.get(entry.targetId));
+    const adapterLabel = formatTargetDisplayLabel(entry.targetId, adapterNameByTarget.get(entry.targetId));
+    return {
+      value: entry.id,
+      label,
+      ...(adapterLabel && adapterLabel.toLowerCase() !== label.toLowerCase() ? { description: adapterLabel } : {}),
+    };
+  });
 
   return (
     <section
@@ -537,8 +543,9 @@ export function CatalogOnboardingWizard({
                         </span>
                         <span className="hikoo-onboard-item-main">
                           <span className="hikoo-onboard-item-head">
-                            <strong className="hikoo-onboard-item-name">{item.displayName}</strong>
-                            <span className="hikoo-onboard-tag">{item.targetId}</span>
+                            <strong className="hikoo-onboard-item-name" title={item.targetId}>
+                              {item.displayName}
+                            </strong>
                             {item.kind && (
                               <span className="hikoo-onboard-tag">
                                 {item.kind === "desktop"
@@ -558,9 +565,18 @@ export function CatalogOnboardingWizard({
                                 <span className="hikoo-onboard-path-label">
                                   {tr("sky.onboarding.adapterChangedLabel", "适配器变更")}
                                 </span>
-                                <code className="hikoo-onboard-path hikoo-onboard-path--changed">
-                                  {`${item.previousTargetId} → ${item.targetId}`}
-                                </code>
+                                <span
+                                  className="hikoo-onboard-path hikoo-onboard-path--changed"
+                                  title={`${item.previousTargetId} → ${item.targetId}`}
+                                >
+                                  {`${formatTargetDisplayLabel(
+                                    item.previousTargetId,
+                                    adapterNameByTarget.get(item.previousTargetId),
+                                  )} → ${formatTargetDisplayLabel(
+                                    item.targetId,
+                                    adapterNameByTarget.get(item.targetId) ?? item.displayName,
+                                  )}`}
+                                </span>
                               </span>
                             )}
                           {item.status === "changed" && item.previousResolvedEntry && (

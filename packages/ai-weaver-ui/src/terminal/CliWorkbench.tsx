@@ -35,6 +35,7 @@ import {
 import { DirectoryPickerField } from "../react/inputs.js";
 import { usePaperToast } from "../react/paper-toast.js";
 import { PopoverPortal, useAnchoredPopover } from "../react/popover.js";
+import { formatTargetDisplayLabel } from "../react/readable-label.js";
 import { supportsDesktopLaunch, supportsTuiLaunch } from "../react/tui-support.js";
 import { EmbeddedTerminalView, type TerminalReadinessState } from "./EmbeddedTerminalView.js";
 import { TerminalToolbarControls } from "./TerminalToolbarControls.js";
@@ -997,8 +998,17 @@ export function CliWorkbench({
             })()}
             <span className="sp-cli-sub-chip" title={activeSession.meta?.harnessId ?? activeSession.meta?.targetId}>
               <span className="sp-cli-sub-label">{tr("shared.cli.subEngine", "引擎")}</span>
-              <span className="sp-mono sp-idw-truncate">
-                {activeSession.meta?.harnessId ?? activeSession.meta?.targetId ?? "CLI"}
+              <span className="sp-idw-truncate">
+                {(() => {
+                  const matchedBase = identities.find(
+                    (it) => it.default && it.harnessId === activeSession.meta?.harnessId,
+                  );
+                  return formatTargetDisplayLabel(
+                    activeSession.meta?.targetId ?? activeSession.meta?.harnessId,
+                    matchedBase?.name,
+                    "CLI",
+                  );
+                })()}
               </span>
             </span>
 

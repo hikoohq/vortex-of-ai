@@ -19,6 +19,9 @@
     var(--sld-rail-size)
     minmax(0, var(--sld-detail-share, 70fr));
   grid-template-rows: minmax(0, 1fr);
+  flex: 1 1 auto;
+  width: 100%;
+  min-width: 0;
   height: 100%;
   min-height: 0;
   transition: grid-template-columns var(--sld-motion);
@@ -272,6 +275,40 @@
 }
 .sld-advanced-clip { min-height: 0; overflow: clip; }
 .sld-list-body { display: grid; grid-template-columns: minmax(0, 1fr); min-width: 0; }
+.sld-loading-pane {
+  display: grid;
+  gap: var(--sp-space-2);
+  padding: var(--sp-space-2) var(--sp-space-3) var(--sp-space-4) var(--sp-pane-padding);
+}
+.sld-loading-card {
+  display: grid;
+  gap: var(--sp-space-2);
+  padding: var(--sp-space-3) var(--sp-space-4);
+  border: 1px solid var(--sp-line);
+  border-radius: var(--sp-radius-l);
+  background: var(--sp-paper-raised);
+}
+.sld-detail-skeleton {
+  display: grid;
+  align-content: start;
+  gap: var(--sp-space-4);
+  padding: var(--sp-space-5) var(--sp-pane-padding);
+  min-width: 0;
+}
+.sld-detail-skeleton-head {
+  display: grid;
+  gap: var(--sp-space-2);
+  padding-bottom: var(--sp-space-3);
+  border-bottom: 1px solid var(--sp-line);
+}
+.sld-detail-skeleton-card {
+  display: grid;
+  gap: var(--sp-space-2);
+  padding: var(--sp-space-4);
+  border: 1px solid var(--sp-line);
+  border-radius: var(--sp-radius-l);
+  background: var(--sp-paper-raised);
+}
 .sld-list-empty {
   margin: .6rem .2rem .1rem;
   color: var(--sld-quiet);

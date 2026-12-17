@@ -198,6 +198,9 @@ body {
 /* 6-column collector's square grid (adapts cleanly for 15 volumes across wide & narrow viewports) */
 .hikoo-codex-grid { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: clamp(12px, 1.8vw, 20px) clamp(12px, 1.8vw, 18px); align-content: start; }
 .hikoo-codex-card { position: relative; min-width: 0; }
+.hikoo-codex-card--skeleton { display: flex; flex-direction: column; gap: 8px; pointer-events: none; }
+.hikoo-codex-frame--skeleton { display: grid; place-items: stretch; border-color: var(--sp-line); }
+.hikoo-codex-skeleton-fill { height: 100%; border-radius: 2px; }
 .hikoo-codex-tile { display: flex; flex-direction: column; width: 100%; gap: 8px; text-align: left; color: var(--sp-ink); transition: transform 160ms var(--motion); }
 .hikoo-codex-tile:hover, .hikoo-codex-tile:focus-visible { transform: translateY(-2px); outline: none; }
 

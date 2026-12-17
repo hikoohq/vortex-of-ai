@@ -9,6 +9,7 @@ import {
 } from "@hikoo-core/ai-law-contracts";
 import { stripHarnessDisplaySuffix } from "../avatar.js";
 import { validateHikooIdInput } from "../hikoo-id.js";
+import { formatTargetDisplayLabel } from "./readable-label.js";
 import { tr } from "../i18n.js";
 import { AvatarBadge } from "./avatar-badge.js";
 import { formatHikooHomeDisplay, useUiBridge, useUiEvent, useUiLocale } from "./bridge.js";
@@ -227,6 +228,7 @@ export function HarnessReadonlyAdapterField({
   id?: string;
 }) {
   useUiLocale();
+  const displayLabel = adapter?.displayName?.trim() || formatTargetDisplayLabel(targetId);
   const fullText = formatHarnessAdapterDisplay(targetId, adapter);
   return (
     <Field
@@ -244,16 +246,7 @@ export function HarnessReadonlyAdapterField({
           <rect x="3.25" y="7.25" width="9.5" height="6.5" rx="1.5" />
           <path d="M5.5 7.25V5a2.5 2.5 0 0 1 5 0v2.25" />
         </svg>
-        <span className="sp-harness-adapter-text">
-          {adapter?.displayName ? (
-            <>
-              <span>{adapter.displayName}</span>{" "}
-              <span className="sp-mono sp-harness-adapter-id">{`(${targetId})`}</span>
-            </>
-          ) : (
-            fullText
-          )}
-        </span>
+        <span className="sp-harness-adapter-text">{displayLabel}</span>
       </div>
     </Field>
   );
@@ -529,7 +522,7 @@ export function HarnessDetailPane({
           />
         }
         title={selected.name}
-        subtitle={`${adapterName} · ${selected.id}`}
+        subtitle={adapterName !== selected.name ? `${adapterName} · ${selectedStatus.label}` : selectedStatus.label}
         onBack={isMobile ? onBack : undefined}
         actions={
           <>
@@ -672,9 +665,8 @@ export function HarnessDetailPane({
                   label: tr("shared.harness.filterTrust", "信任状态"),
                   value: <StatusBadge tone={selectedStatus.tone}>{selectedStatus.label}</StatusBadge>,
                 },
-                { label: tr("shared.harness.fieldId", "登记 ID"), value: selected.id, mono: true },
                 selectedStatus.key === "changed" && selected.previousTargetId && selected.previousTargetId !== selected.targetId
-                  ? { label: tr("shared.harness.fieldPreviousAdapter", "上次适配引擎"), value: selected.previousTargetId, mono: true }
+                  ? { label: tr("shared.harness.fieldPreviousAdapter", "上次适配引擎"), value: formatTargetDisplayLabel(selected.previousTargetId) }
                   : null,
                 selectedStatus.key === "changed" && selected.previousResolvedEntry
                   ? { label: tr("shared.harness.fieldPreviousPath", "上次信任路径"), value: selected.previousResolvedEntry, mono: true }
@@ -934,8 +926,7 @@ export function HarnessDetailPane({
             <ul className="sp-harness-usage-list">
               {selected.usedBy.map((item) => (
                 <li key={item.id}>
-                  <strong>{item.name}</strong>
-                  <span className="sp-mono sp-meta sp-selectable">{item.id}</span>
+                  <strong title={item.id}>{item.name}</strong>
                 </li>
               ))}
             </ul>
@@ -1553,8 +1544,7 @@ export function HarnessScanPane({
       <div className={`sp-harness-discover-row${isExtra ? " sp-harness-discover-row--extra" : ""}`} key={key}>
         <div className="sp-harness-discover-main">
           <div className="sp-harness-discover-head">
-            <strong>{cleanName}</strong>
-            <span className="sp-harness-badge">{item.targetId}</span>
+            <strong title={item.targetId}>{cleanName}</strong>
             {item.version && <span className="sp-meta">{item.version}</span>}
           </div>
           <span className="sp-mono sp-harness-path">{item.entryPath}</span>

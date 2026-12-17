@@ -132,6 +132,20 @@
   padding: var(--sp-space-4, 16px);
 }
 
+.sp-idw-tree-skeleton {
+  display: grid;
+  gap: var(--sp-space-2, 8px);
+}
+
+.sp-idw-tree-skeleton-item {
+  display: grid;
+  gap: var(--sp-space-2, 8px);
+  padding: var(--sp-space-3, 12px);
+  border: 1px solid var(--sp-line);
+  border-radius: var(--sp-radius-m);
+  background: var(--sp-paper-raised);
+}
+
 .sp-idw-tree-list {
   display: grid;
   gap: var(--sp-space-3, 12px);

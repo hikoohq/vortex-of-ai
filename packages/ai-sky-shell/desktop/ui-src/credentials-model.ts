@@ -258,13 +258,20 @@ export function summarizeCredentialsCatalog(rawResources: readonly unknown[]): C
         continue;
       }
       const harness = harnesses.get(harnessId);
+      const rawHarnessName = harness?.name?.trim();
+      const rawHarnessLabel = harness?.label?.trim();
+      const resolvedHarnessName =
+        (rawHarnessName && rawHarnessName !== harnessId ? rawHarnessName : undefined)
+        || rawHarnessLabel
+        || rawHarnessName
+        || harnessId;
       bindingsByKey.set(bindingKey, {
         bindingKey,
         mcpId,
         mcpName: mcp.name?.trim() || mcp.id,
         mcp,
         harnessId,
-        harnessName: harness?.name?.trim() || harness?.label?.trim() || harnessId,
+        harnessName: resolvedHarnessName,
         harnessMissing: !harness,
         referencedBy: [{ id: identity.id, name: identityName }],
         secretRefs: extractMcpSecretRefs(mcp),

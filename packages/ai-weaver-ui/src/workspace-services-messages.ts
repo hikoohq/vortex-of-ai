@@ -130,6 +130,7 @@ export const WORKSPACE_SERVICES_MESSAGES: MessageBundle = {
   },
   "shared.services.logs.empty": { "zh-CN": "暂无日志输出。", en: "No log output yet." },
   "shared.services.logs.loading": { "zh-CN": "正在加载日志…", en: "Loading logs…" },
+  "shared.services.unnamedWorkspace": { "zh-CN": "未命名工作区", en: "Unnamed workspace" },
   "shared.services.logs.copied": { "zh-CN": "已复制日志内容。", en: "Copied logs to clipboard." },
   "shared.services.logs.sysStarting": { "zh-CN": "服务正在启动。", en: "Service starting." },
   "shared.services.logs.sysReady": { "zh-CN": "服务已就绪。", en: "Service ready." },

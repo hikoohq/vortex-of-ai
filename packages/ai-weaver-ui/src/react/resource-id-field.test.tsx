@@ -644,22 +644,26 @@ describe("form accessibility and zero-jitter primitives", () => {
     });
   });
 
-  it("keeps a persistent fixed note slot in DirectoryPickerField across blur error and fix", async () => {
+  it("renders DirectoryPickerField note outside the bordered box only when note or error is present", async () => {
     await withFakeDom(async ({ container }) => {
       const root = createRoot(container as unknown as Element);
-      function Harness() {
+      function Harness({ note }: { note?: string }) {
         const [val, setVal] = useState("");
-        return <DirectoryPickerField id="dir-test" value={val} onChange={setVal} />;
+        return <DirectoryPickerField id="dir-test" value={val} onChange={setVal} note={note} />;
       }
       try {
         await act(async () => {
           root.render(<Harness />);
         });
+        const getField = () => container.findAll((el) => el.className.includes("sp-directory-field"))[0]!;
+        const getBox = () => container.findAll((el) => el.className.split(/\s+/).includes("sp-directory"))[0]!;
         const getNote = () => container.findAll((el) => el.className.includes("sp-directory-note"));
         const getInput = () => container.findAll((el) => el.tagName === "INPUT")[0]!;
 
-        assert.equal(getNote().length, 1);
-        assert.ok(getNote()[0]!.className.includes("sp-directory-note--empty"));
+        assert.ok(getField());
+        assert.ok(getBox());
+        assert.equal(getNote().length, 0);
+        assert.equal(getInput().getAttribute("aria-describedby"), null);
 
         await act(async () => {
           const props = getReactProps(getInput())!;
@@ -672,6 +676,8 @@ describe("form accessibility and zero-jitter primitives", () => {
 
         assert.equal(getNote().length, 1);
         assert.equal(getNote()[0]!.getAttribute("data-state"), "error");
+        assert.equal(getNote()[0]!.parentNode, getField());
+        assert.notEqual(getNote()[0]!.parentNode, getBox());
         assert.equal(getInput().getAttribute("aria-invalid"), "true");
         assert.equal(getInput().getAttribute("aria-describedby"), getNote()[0]!.getAttribute("id"));
 
@@ -679,10 +685,16 @@ describe("form accessibility and zero-jitter primitives", () => {
           const props = getReactProps(getInput())!;
           (props.onChange as (e: { target: { value: string } }) => void)({ target: { value: "/valid/path" } });
         });
-        assert.equal(getNote().length, 1);
-        assert.equal(getNote()[0]!.getAttribute("data-state"), "empty");
-        assert.ok(getNote()[0]!.className.includes("sp-directory-note--empty"));
+        assert.equal(getNote().length, 0);
         assert.equal(getInput().getAttribute("aria-invalid"), null);
+        assert.equal(getInput().getAttribute("aria-describedby"), null);
+
+        await act(async () => {
+          root.render(<Harness note="目录说明" />);
+        });
+        assert.equal(getNote().length, 1);
+        assert.equal(getNote()[0]!.getAttribute("data-state"), "note");
+        assert.equal(getNote()[0]!.parentNode, getField());
       } finally {
         await act(async () => {
           root.unmount();

@@ -203,6 +203,7 @@ export function useIdentityWorkbenchController(options: {
   const [harnessPaneDirty, setHarnessPaneDirty] = useState(false);
 
   const [loading, setLoading] = useState(false);
+  const [loadedOnce, setLoadedOnce] = useState(false);
   const [busyKey, setBusyKey] = useState<string | null>(null);
   const [checkingAccountId, setCheckingAccountId] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
@@ -238,7 +239,7 @@ export function useIdentityWorkbenchController(options: {
       mountedRef.current = false;
     };
   }, []);
-  const loadedOnceRef = useRef(false);
+  const hasTriggeredLoadRef = useRef(false);
   const staleWhileHiddenRef = useRef(false);
   const loadSeqRef = useRef(0);
   const discoverSeqRef = useRef(0);
@@ -452,7 +453,10 @@ export function useIdentityWorkbenchController(options: {
       if (seq !== loadSeqRef.current) return;
       setNotice({ tone: "error", text: formatIdentityError(error) });
     } finally {
-      if (seq === loadSeqRef.current) setLoading(false);
+      if (seq === loadSeqRef.current) {
+        setLoading(false);
+        setLoadedOnce(true);
+      }
     }
   }, [bridge]);
 
@@ -502,8 +506,8 @@ export function useIdentityWorkbenchController(options: {
 
   useEffect(() => {
     if (!active) return;
-    if (!loadedOnceRef.current || staleWhileHiddenRef.current) {
-      loadedOnceRef.current = true;
+    if (!hasTriggeredLoadRef.current || staleWhileHiddenRef.current) {
+      hasTriggeredLoadRef.current = true;
       staleWhileHiddenRef.current = false;
       void loadAll();
     }
@@ -1463,6 +1467,7 @@ export function useIdentityWorkbenchController(options: {
     setCreateHarnessLabelDraft,
     setHarnessPaneDirty,
     loading,
+    loadedOnce,
     busyKey,
     checkingAccountId,
     saving,

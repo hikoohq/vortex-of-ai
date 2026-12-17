@@ -459,23 +459,25 @@ export function IdentityQuickLaunchDialog({
   const allIdentityOptions = useMemo<SelectOptionItem[]>(() => {
     void locale;
     const associatedLabel = tr("shared.launch.associatedTag", "工作区关联");
+    const baseTag = tr("shared.identity.baseTag", "基类");
+    const harnessNameById = new Map(harnesses.map((h) => [h.id, h.name]));
     return orderedIdentities.map((item) => {
       const key = identityRefKey(item.ref);
-      const baseLabel = item.default
-        ? `${item.name} (${tr("shared.identity.baseTag", "基类")})`
-        : `${item.name} (${item.ref.identity ?? item.id})`;
+      const baseLabel = item.default ? `${item.name} · ${baseTag}` : item.name;
+      const parentName = !item.default && item.harnessId ? harnessNameById.get(item.harnessId) : undefined;
       return {
         value: key,
         label: preferredKeys.has(key) ? `${baseLabel} · ${associatedLabel}` : baseLabel,
+        ...(parentName && parentName !== item.name ? { description: parentName } : {}),
       };
     });
-  }, [locale, orderedIdentities, preferredKeys]);
+  }, [harnesses, locale, orderedIdentities, preferredKeys]);
 
   const mountedComboOptions = useMemo<SelectOptionItem[]>(
     () =>
       mountedComboIdentities.map((item) => ({
         value: identityRefKey(item.ref),
-        label: `${item.name} (${item.ref.identity ?? item.id})`,
+        label: item.name,
       })),
     [mountedComboIdentities],
   );
@@ -484,13 +486,13 @@ export function IdentityQuickLaunchDialog({
     () =>
       attachableDerived.map((item) => ({
         value: item.ref.identity ?? item.id,
-        label: `${item.name} (${item.ref.identity ?? item.id})`,
+        label: item.name,
       })),
     [attachableDerived],
   );
 
   const baseHarnessOptions = useMemo<SelectOptionItem[]>(
-    () => harnesses.map((h) => ({ value: h.id, label: `${h.name} (${h.targetId})` })),
+    () => harnesses.map((h) => ({ value: h.id, label: h.name })),
     [harnesses],
   );
 
@@ -1541,10 +1543,11 @@ export function IdentityQuickLaunchDialog({
                   <strong className="sp-idw-truncate" title={lockedIdentityItem.name}>
                     {lockedIdentityItem.name}
                   </strong>
-                  <span className="sp-mono sp-meta sp-idw-truncate">
+                  <span className="sp-meta sp-idw-truncate">
                     {lockedIdentityItem.default
-                      ? `${tr("shared.identity.baseTag", "基类")} · ${lockedIdentityItem.ref.harness}`
-                      : `${lockedIdentityItem.ref.identity} · ${lockedIdentityItem.harnessId ?? ""}`}
+                      ? tr("shared.identity.baseTag", "基类")
+                      : harnesses.find((h) => h.id === lockedIdentityItem.harnessId)?.name ??
+                        tr("shared.identity.derivedTag", "自定义身份")}
                   </span>
                 </div>
                 {workspaceName && <StatusBadge tone="idle">{workspaceName}</StatusBadge>}

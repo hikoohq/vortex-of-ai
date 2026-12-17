@@ -106,6 +106,7 @@ export function UsageDashboard<TSummary extends UnifiedUsageSummary = UnifiedUsa
   summaryStateRef.current = summaryState;
   const [cachedFacets, setCachedFacets] = useState<UnifiedUsageFacets | null>(null);
   const [loading, setLoading] = useState(false);
+  const [settledQueryKey, setSettledQueryKey] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [drillRow, setDrillRow] = useState<UnifiedUsageRow | null>(null);
 
@@ -188,6 +189,7 @@ export function UsageDashboard<TSummary extends UnifiedUsageSummary = UnifiedUsa
     }),
     [activeFilters, customFrom, customTo, effectiveSource, groupBy, range, scopedGatewayId],
   );
+  const currentQueryKey = useMemo(() => JSON.stringify(currentQuery), [currentQuery]);
 
   useEffect(() => {
     onQueryChangeRef.current?.(currentQuery);
@@ -198,6 +200,7 @@ export function UsageDashboard<TSummary extends UnifiedUsageSummary = UnifiedUsa
       if (!validCustom) {
         requestSeq.current += 1;
         setLoading(false);
+        setSettledQueryKey(currentQueryKey);
         setError(null);
         setSummaryState(null);
         onSummaryLoadedRef.current?.(null);
@@ -239,10 +242,13 @@ export function UsageDashboard<TSummary extends UnifiedUsageSummary = UnifiedUsa
           onStatusRef.current?.(msg, true);
         }
       } finally {
-        if (req === requestSeq.current) setLoading(false);
+        if (req === requestSeq.current) {
+          setLoading(false);
+          setSettledQueryKey(currentQueryKey);
+        }
       }
     },
-    [activeFilterKey, currentQuery, customFrom, customTo, dataSource, effectiveSource, groupBy, perspective, range, scopedGatewayId, toast, validCustom],
+    [activeFilterKey, currentQuery, currentQueryKey, customFrom, customTo, dataSource, effectiveSource, groupBy, perspective, range, scopedGatewayId, toast, validCustom],
   );
 
   useEffect(() => {
@@ -317,6 +323,7 @@ export function UsageDashboard<TSummary extends UnifiedUsageSummary = UnifiedUsa
   const effectiveBudget = budgetStatus !== undefined ? budgetStatus : readSummaryBudget(scopedSummary ?? summary);
   const totals = scopedSummary?.totals ?? null;
   const nativeMeta = scopedSummary?.nativeMeta;
+  const awaitingScopedSummary = validCustom && !error && !scopedSummary && (loading || settledQueryKey !== currentQueryKey);
   const showDegradedNotice =
     perspective !== "gateway" && scopedSummary !== null && scopedSummary.gatewayAvailable === false;
 
@@ -418,6 +425,24 @@ export function UsageDashboard<TSummary extends UnifiedUsageSummary = UnifiedUsa
         <UsageNativeMetaStrip nativeMeta={nativeMeta} effectiveSource={effectiveSource} />
       )}
 
+      {awaitingScopedSummary && (
+        <div
+          className="sp-usage-kpi-skeleton"
+          role="status"
+          aria-busy="true"
+          aria-label={tr("shared.usage.table.loading", "正在读取用量统计…")}
+          data-loading="true"
+        >
+          {Array.from({ length: 4 }, (_, idx) => (
+            <div key={idx} className="sp-usage-kpi-skeleton-card" aria-hidden="true">
+              <span className="sp-skeleton-line is-short" />
+              <span className="sp-skeleton-line is-title" />
+              <span className="sp-skeleton-line is-mid" />
+            </div>
+          ))}
+        </div>
+      )}
+
       {totals && (
         <UsageKpiGrid
           perspective={perspective}
@@ -469,6 +494,7 @@ export function UsageDashboard<TSummary extends UnifiedUsageSummary = UnifiedUsa
         onGroupByChange={setGroupBy}
         rows={scopedSummary?.rows ?? []}
         totals={totals}
+        loading={awaitingScopedSummary}
         effectiveSource={effectiveSource}
         activeFilters={activeFilters}
         hasActiveFilters={hasActiveFilters}

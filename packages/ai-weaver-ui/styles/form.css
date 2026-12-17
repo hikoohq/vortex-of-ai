@@ -523,57 +523,89 @@
 
 /* Directory field: shows the chosen folder; picking it stays with the app. */
 
-.sp-directory {
-  display: flex; align-items: center; gap: 10px; min-width: 0;
-  min-height: var(--sp-control-height, 34px); padding: 3px 3px 3px 10px;
-  border: 1px solid var(--sp-line-strong, #57463038); border-radius: var(--sp-radius-m, 6px);
-  background: var(--sp-paper-raised, #fcf8f1);
-  transition: border-color var(--sp-duration, 160ms) ease, box-shadow var(--sp-duration, 160ms) ease;
+.sp-directory-field {
+  display: grid;
+  gap: 4px;
+  min-width: 0;
 }
-.sp-directory:not(.is-disabled):hover { border-color: var(--sp-line-hover, #57463052); }
-.sp-directory:focus-within { border-color: var(--sp-line-gold, #c8a568); box-shadow: 0 0 0 3px var(--sp-focus-ring, #c8a56838); }
+
+.sp-directory {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  height: var(--sp-control-height, 34px);
+  padding: 0 2px 0 10px;
+  border: 1px solid var(--sp-line-strong);
+  border-radius: var(--sp-radius-m, 6px);
+  background: var(--sp-paper-raised);
+  transition:
+    border-color var(--sp-duration, 160ms) ease,
+    box-shadow var(--sp-duration, 160ms) ease;
+}
+.sp-directory:not(:has(> .sp-button)) { padding-right: 10px; }
+.sp-directory:not(.is-disabled):hover { border-color: var(--sp-line-hover); }
+.sp-directory:focus-within { border-color: var(--sp-line-gold); box-shadow: 0 0 0 3px var(--sp-focus-ring); }
 .sp-directory.is-disabled { opacity: .58; }
-.sp-directory > .sp-button { flex: none; }
+.sp-directory > .sp-button {
+  flex: none;
+  border-radius: max(2px, calc(var(--sp-radius-m, 6px) - 2px));
+}
 
 .sp-directory-icon {
-  width: 16px; height: 16px; flex: none; color: var(--sp-ink-3, #786d5e);
-  fill: none; stroke: currentColor; stroke-width: 1.6; stroke-linejoin: round;
+  width: 16px;
+  height: 16px;
+  flex: none;
+  color: var(--sp-ink-3);
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.6;
+  stroke-linejoin: round;
 }
-.sp-directory-main { display: grid; min-width: 0; flex: 1; }
 .sp-directory-input {
-  width: 100%; min-width: 0; margin: 0; padding: 3px 0; border: 0; background: transparent;
-  color: var(--sp-ink, #2f2923); font-family: var(--sp-font-mono, ui-monospace, monospace);
-  font-size: var(--sp-text-meta, .8125rem); line-height: 1.4; outline: none;
+  flex: 1 1 0;
+  width: 100%;
+  min-width: 0;
+  height: 100%;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--sp-ink);
+  font-family: var(--sp-font-mono, ui-monospace, monospace);
+  font-size: var(--sp-text-meta, .8125rem);
+  line-height: 1.4;
+  outline: none;
 }
 .sp-directory-input:focus-visible { outline: none; }
-.sp-directory-input::placeholder { color: var(--sp-ink-3, #786d5e); font-family: var(--sp-font-body, inherit); opacity: 1; }
+.sp-directory-input::placeholder { color: var(--sp-ink-3); font-family: var(--sp-font-body, inherit); opacity: 1; }
 .sp-directory-path {
-  overflow: hidden; color: var(--sp-ink, #2f2923); font-family: var(--sp-font-mono, ui-monospace, monospace);
-  font-size: var(--sp-text-meta, .8125rem); text-overflow: ellipsis; white-space: nowrap;
-  user-select: text; -webkit-user-select: text;
+  overflow: hidden;
+  color: var(--sp-ink);
+  font-family: var(--sp-font-mono, ui-monospace, monospace);
+  font-size: var(--sp-text-meta, .8125rem);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  user-select: text;
+  -webkit-user-select: text;
 }
 .sp-directory-note {
   display: block;
   min-width: 0;
-  height: 1.35em;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  margin: 0;
+  padding: 0 2px;
   color: var(--sp-ink-3);
   font-size: var(--sp-text-meta, .8125rem);
-  line-height: 1.35;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
   user-select: text;
   -webkit-user-select: text;
 }
-.sp-directory-note--empty {
-  visibility: hidden;
-  user-select: none;
-  -webkit-user-select: none;
-}
-.sp-directory.is-empty .sp-directory-path { color: var(--sp-ink-3, #786d5e); font-family: var(--sp-font-body, inherit); }
-.sp-directory.is-invalid { border-color: var(--sp-tone-error, #a6473a); }
-.sp-directory.is-invalid:focus-within { box-shadow: 0 0 0 3px var(--sp-error-ring, #a6473a24); }
-.sp-directory.is-invalid .sp-directory-note { color: var(--sp-tone-error, #a6473a); }
+.sp-directory.is-empty .sp-directory-path { color: var(--sp-ink-3); font-family: var(--sp-font-body, inherit); }
+.sp-directory.is-invalid { border-color: var(--sp-tone-error); }
+.sp-directory.is-invalid:focus-within { box-shadow: 0 0 0 3px var(--sp-error-ring); }
+.sp-directory-field.is-invalid .sp-directory-note,
+.sp-directory.is-invalid + .sp-directory-note { color: var(--sp-tone-error); }
 
 /* 1.1.1 night mode: the thumb takes the raised paper colour in the day; at
    night that is as dark as the off track, so it is light while off and
@@ -588,6 +620,7 @@
 
 @media (pointer: coarse) {
   .sp-input { min-height: 40px; font-size: 16px; }
+  .sp-directory { height: 40px; }
   .sp-id-input-wrap > .sp-id-input { height: 40px; }
   .sp-id-fix-btn { height: 28px; padding: 0 10px; }
   .sp-id-input-wrap > .sp-id-input[data-has-fix="true"] { padding-right: 74px; }

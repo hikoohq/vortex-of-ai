@@ -279,8 +279,7 @@ export function HarnessUninstalledGuideList({
             <div className="sp-install-row-top">
               <div className="sp-install-row-main">
                 <div className="sp-install-card-title-row">
-                  <strong className="sp-install-row-name">{adapter.displayName}</strong>
-                  <span className="sp-harness-badge">{adapter.targetId}</span>
+                  <strong className="sp-install-row-name" title={adapter.targetId}>{adapter.displayName}</strong>
                   {adapter.kind && (
                     <span className="sp-install-kind-pill">
                       {adapter.kind === "desktop"

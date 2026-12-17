@@ -210,6 +210,7 @@ export const USAGE_MESSAGES: MessageBundle = {
   },
 
   "shared.usage.table.hint": { "zh-CN": "点击任意行下钻查看脱敏请求/回合明细", en: "Click any row to inspect masked request/turn ledger" },
+  "shared.usage.table.loading": { "zh-CN": "正在读取用量统计…", en: "Loading usage statistics…" },
   "shared.usage.table.th.totalTokens": { "zh-CN": "总 Token", en: "Total Tokens" },
   "shared.usage.table.th.estCost": { "zh-CN": "估算费用", en: "Est. Cost" },
   "shared.usage.table.th.cacheHit": { "zh-CN": "缓存命中", en: "Cache Hit" },

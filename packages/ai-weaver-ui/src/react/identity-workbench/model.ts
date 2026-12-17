@@ -496,10 +496,8 @@ export function describeIdentityIssue(issue: CoreIdentityIssue): { title: string
     }
     case "HARNESS_NOT_FOUND":
       return {
-        title: tr("shared.identity.issue.harnessMissingTitle", "基类 Harness 未登记"),
-        text: tr("shared.identity.issue.harnessMissingText", "未找到 ID 为「{id}」的基类 Harness，请重新登记或更换基类。", {
-          id: String(d.id ?? ""),
-        }),
+        title: tr("shared.identity.issue.harnessMissingTitle", "基类引擎未登记"),
+        text: tr("shared.identity.issue.harnessMissingText", "未找到对应的本机基类引擎，请重新登记或更换基类。"),
       };
     case "TOOL_NOT_FOUND":
       return {

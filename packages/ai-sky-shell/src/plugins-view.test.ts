@@ -182,4 +182,77 @@ describe("Market recovery fallback and Catalog error badge migration", () => {
       i18n.set(prevLocale);
     }
   });
+
+  it("renders skeletons instead of uninstalled empty states while catalog tools are still loading (W10/W11)", async () => {
+    const { EmbeddedPlaceholder, CatalogView, slotForPageId } = await loadSkyFallbackModule();
+    const prevLocale = i18n.get();
+    try {
+      i18n.set("zh-CN");
+      const gateSlot = slotForPageId("plugin-hikoo-gate-of-ai")!;
+      const embedLoadingHtml = renderToStaticMarkup(
+        createElement(UiBridgeProvider, {
+          bridge: stubBridge,
+          scrollbars: "native",
+          children: createElement(EmbeddedPlaceholder, {
+            slot: gateSlot,
+            installed: false,
+            hasViews: false,
+            catalogLoading: true,
+            onOpenTool: () => {},
+            onOpenPlugins: () => {},
+          }),
+        }),
+      );
+      assert.match(embedLoadingHtml, /sp-skeleton-line/);
+      assert.match(embedLoadingHtml, /aria-busy="true"/);
+      assert.doesNotMatch(embedLoadingHtml, /尚未安装/);
+      assert.doesNotMatch(embedLoadingHtml, /需要在 Hikoo 桌面壳内运行/);
+
+      const catalogLoadingHtml = renderToStaticMarkup(
+        createElement(UiBridgeProvider, {
+          bridge: stubBridge,
+          scrollbars: "native",
+          children: createElement(CatalogView, {
+            tools: [],
+            toolsLoaded: false,
+            resources: [],
+            hubError: "",
+            onRefresh: () => {},
+            onGotoPage: () => {},
+            onOpenMarketInstalled: () => {},
+            onOpenSettingsHarness: () => {},
+            onOpenTool: () => {},
+          }),
+        }),
+      );
+      assert.match(catalogLoadingHtml, /正在盘点书阁…/);
+      assert.match(catalogLoadingHtml, /hikoo-codex-card--skeleton/);
+      assert.doesNotMatch(catalogLoadingHtml, /未安装/);
+      assert.doesNotMatch(catalogLoadingHtml, /已就绪 0/);
+
+      i18n.set("en");
+      const catalogLoadingEn = renderToStaticMarkup(
+        createElement(UiBridgeProvider, {
+          bridge: stubBridge,
+          scrollbars: "native",
+          children: createElement(CatalogView, {
+            tools: [],
+            toolsLoaded: false,
+            resources: [],
+            hubError: "",
+            onRefresh: () => {},
+            onGotoPage: () => {},
+            onOpenMarketInstalled: () => {},
+            onOpenSettingsHarness: () => {},
+            onOpenTool: () => {},
+          }),
+        }),
+      );
+      assert.match(catalogLoadingEn, /Loading catalog…/);
+      assert.doesNotMatch(catalogLoadingEn, /Not installed/);
+      assert.doesNotMatch(catalogLoadingEn, /[\u4e00-\u9fff]/);
+    } finally {
+      i18n.set(prevLocale);
+    }
+  });
 });

@@ -182,6 +182,23 @@
   font-size: var(--sp-text-meta);
 }
 
+.sp-idselect-loading {
+  display: grid;
+  gap: 8px;
+  padding: 14px 12px;
+}
+
+.sp-idselect-loading .sp-skeleton {
+  padding: 0;
+  gap: 8px;
+}
+
+.sp-idselect-loading-text {
+  margin: 0;
+  color: var(--sp-ink-3);
+  font-size: var(--sp-text-meta);
+}
+
 .sp-idselect-option {
   display: flex;
   align-items: center;

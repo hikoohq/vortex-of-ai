@@ -339,6 +339,17 @@
   text-align: center;
 }
 
+.sp-wsselect-loading {
+  display: grid;
+  gap: 8px;
+  padding: 14px 12px;
+}
+
+.sp-wsselect-loading .sp-skeleton {
+  padding: 0;
+  gap: 8px;
+}
+
 .sp-wsselect-empty-text {
   margin: 0;
   color: var(--sp-ink-3);

@@ -15,6 +15,7 @@ import { Field, focusFormField } from "../inputs.js";
 import { AnimatedCollapse } from "../motion-primitives.js";
 import { PageSaveBar } from "../page-save-bar.js";
 import { usePaperToast } from "../paper-toast.js";
+import { resolveReadableName } from "../readable-label.js";
 import { ServiceCard, type ServiceLogsState } from "./ServiceCard.js";
 import { ServiceFormModal } from "./ServiceFormModal.js";
 import {
@@ -1317,7 +1318,12 @@ export function WorkspaceServicesPanel({
                           <tr key={rowKey}>
                             <td>
                               <div className="sp-ws-global-cell-ws">
-                                <span>{lease.workspaceName || lease.workspaceId}</span>
+                                <span title={lease.workspaceId}>
+                                  {resolveReadableName(
+                                    lease.workspaceName,
+                                    tr("shared.services.unnamedWorkspace", "未命名工作区"),
+                                  )}
+                                </span>
                                 {isCurrent && (
                                   <span className="sp-ws-pill" data-tone="ok">
                                     {tr("shared.services.badge.currentWs", "当前工作区")}

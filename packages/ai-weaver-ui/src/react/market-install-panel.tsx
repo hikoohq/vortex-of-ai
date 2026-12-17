@@ -7,6 +7,7 @@ import { formatVortexError } from "./errors.js";
 import { DirectoryPickerField } from "./inputs.js";
 import { PaperSelect, type PaperSelectOption } from "./paper-select.js";
 import { usePaperToast } from "./paper-toast.js";
+import { pickReadableLabel, resolveReadableName } from "./readable-label.js";
 import { LightDialog } from "./surfaces.js";
 import { blocksMarketAdoption, marketPin, marketTypeName } from "./market-model.js";
 import { MarketPackageFields } from "./market-package-fields.js";
@@ -731,7 +732,7 @@ export interface MarketPackageControls<P extends MarketPackage> { pkg: P; option
 export interface MarketInstalledCopy { target: MarketTarget; version: string }
 
 interface Props<P extends MarketPackage> {
-  pin: MarketPin; versions: readonly MarketRelease[]; expectedDigest?: string;
+  pin: MarketPin; versions: readonly MarketRelease[]; expectedDigest?: string; fallbackName?: string;
   installer: MarketInstaller<P> | null; onSelect: (pin: MarketPin) => void; active: boolean;
   onCancel: () => void; onInstalled: (result: Extract<MarketInstallResult<P>, { ok: true }>) => void | Promise<void>;
   onBusy: (busy: boolean) => void; onDirtyChange?: (dirty: boolean) => void;
@@ -747,7 +748,7 @@ interface Props<P extends MarketPackage> {
 }
 
 export function MarketInstallPanel<P extends MarketPackage>({
-  pin, versions, expectedDigest, installer, onSelect, active, onCancel, onInstalled, onBusy, onDirtyChange,
+  pin, versions, expectedDigest, fallbackName, installer, onSelect, active, onCancel, onInstalled, onBusy, onDirtyChange,
   renderTargetOverview, renderInstalledActions, renderInstalledFooter, renderPackageControls, renderResultActions,
   onViewLocal, onUninstallLocal, onManageInstalled, formatError = formatVortexError, refreshKey = 0,
 }: Props<P>) {
@@ -1012,7 +1013,7 @@ export function MarketInstallPanel<P extends MarketPackage>({
     const first = active[0];
     if (!first) return { primaryName: undefined, backupCount: 0 };
     const ch = options.identityBindings?.[first.depMarketId] ?? first.effectiveChoice;
-    const primaryName = ch.mode === "use-existing" ? (localMap.get(ch.localId)?.name || ch.localId) : first.name;
+    const primaryName = ch.mode === "use-existing" ? resolveReadableName(localMap.get(ch.localId)?.name, en ? "Local identity" : "本机身份") : first.name;
     return { primaryName, backupCount: Math.max(0, active.length - 1) };
   })();
 
@@ -1218,6 +1219,7 @@ export function MarketInstallPanel<P extends MarketPackage>({
     return null;
   };
 
+  const heroTitle = pickReadableLabel([target?.name, fallbackName], en ? "Unnamed resource" : "未命名资源");
   return (
     <section className="market-inspector" aria-label={alreadyInstalledUpToDate ? (en ? "Installed resource details" : "已安装资源详情") : (en ? "Resource preview" : "资源详情预览")}>
       <header className="market-hero">
@@ -1241,9 +1243,9 @@ export function MarketInstallPanel<P extends MarketPackage>({
         </div>
 
         <div className="market-hero-main">
-          {targetAvatar && <AvatarBadge src={targetAvatar} name={target?.name || pin.id} size="xl" label={target?.name || pin.id} />}
+          {targetAvatar && <AvatarBadge src={targetAvatar} name={heroTitle} size="xl" label={heroTitle} />}
           <div className="market-hero-copy">
-            <h2 className="market-hero-title">{target?.name || pin.id}</h2>
+            <h2 className="market-hero-title" title={pin.id}>{heroTitle}</h2>
             {heroSummary && <p className="market-hero-summary">{heroSummary}</p>}
             {heroMetrics.length > 0 && <div className="market-hero-metrics">{heroMetrics.map((m, i) => <span key={i} className="market-blueprint-pill">{m}</span>)}</div>}
           </div>

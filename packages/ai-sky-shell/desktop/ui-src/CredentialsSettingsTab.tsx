@@ -61,10 +61,11 @@ export function CredentialsSettingsTab({ active, focusRequest }: CredentialsSett
 
   const [summary, setSummary] = useState<CredentialsCatalogSummary>(EMPTY_SUMMARY);
   const hasLoadedRef = useRef(false);
+  const [loadedOnce, setLoadedOnce] = useState(false);
   const [previews, setPreviews] = useState<Record<string, McpBindingPreviewState>>({});
   const [mcpSecretConfigured, setMcpSecretConfigured] = useState<Record<string, boolean>>({});
   const [extGwStatusById, setExtGwStatusById] = useState<Record<string, ExternalGatewayKeyStatusState>>({});
-  const [loading, setLoading] = useState(false);
+  const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState("");
   const setFeedback = useCallback(
     (msg: string) => {
@@ -81,7 +82,9 @@ export function CredentialsSettingsTab({ active, focusRequest }: CredentialsSett
 
   useEffect(() => {
     mountedRef.current = true;
-    return () => {
+    const effectiveLoading = loading || (active && Boolean(bridge) && !loadedOnce);
+
+  return () => {
       mountedRef.current = false;
     };
   }, []);
@@ -96,6 +99,7 @@ export function CredentialsSettingsTab({ active, focusRequest }: CredentialsSett
       if (!mountedRef.current || seq !== reqSeqRef.current) return;
       const nextSummary = summarizeCredentialsCatalog(Array.isArray(catalogRes?.resources) ? catalogRes.resources : []);
       hasLoadedRef.current = true;
+      setLoadedOnce(true);
       setSummary(nextSummary);
 
       const previewTasks = nextSummary.referencedBindings
@@ -190,12 +194,18 @@ export function CredentialsSettingsTab({ active, focusRequest }: CredentialsSett
     } finally {
       if (mountedRef.current && seq === reqSeqRef.current) {
         setLoading(false);
+        setLoadedOnce(true);
       }
     }
   }, [bridge, toast]);
 
   useEffect(() => {
-    if (!active || !bridge) return;
+    if (!active) return;
+    if (!bridge) {
+      setLoading(false);
+      setLoadedOnce(true);
+      return;
+    }
     void refresh();
   }, [active, bridge, refresh]);
 
@@ -238,7 +248,9 @@ export function CredentialsSettingsTab({ active, focusRequest }: CredentialsSett
     const timer = window.setTimeout(() => {
       setHighlightedTarget((cur) => (cur?.itemId === targetId && cur.section === matchedSection ? null : cur));
     }, 3000);
-    return () => window.clearTimeout(timer);
+    const effectiveLoading = loading || (active && Boolean(bridge) && !loadedOnce);
+
+  return () => window.clearTimeout(timer);
   }, [active, focusRequest, loading, summary]);
 
   const handleConfirmMcp = useCallback(
@@ -309,6 +321,8 @@ export function CredentialsSettingsTab({ active, focusRequest }: CredentialsSett
     [bridge, refresh],
   );
 
+  const effectiveLoading = loading || (active && Boolean(bridge) && !loadedOnce);
+
   return (
     <div className="paper-scroll-body" ref={rootRef}>
       <div className="paper-settings sp-standalone-settings sky-cred-root" data-settings-panel="credentials">
@@ -338,7 +352,7 @@ export function CredentialsSettingsTab({ active, focusRequest }: CredentialsSett
           previews={previews}
           mcpSecretConfigured={mcpSecretConfigured}
           unreferencedMcpCount={summary.unreferencedMcpCount}
-          loading={loading}
+          loading={effectiveLoading}
           focusItemId={highlightedTarget?.section === "pending-mcp" ? highlightedTarget.itemId : null}
           onConfirm={handleConfirmMcp}
         />
@@ -346,7 +360,7 @@ export function CredentialsSettingsTab({ active, focusRequest }: CredentialsSett
         <McpSecretsSection
           groups={summary.mcpSecretGroups}
           configuredByRef={mcpSecretConfigured}
-          loading={loading}
+          loading={effectiveLoading}
           focusItemId={highlightedTarget?.section === "mcp-secrets" ? highlightedTarget.itemId : null}
           onSaveSecret={handleSaveMcpSecret}
           onDeleteSecret={handleDeleteMcpSecret}
@@ -355,7 +369,7 @@ export function CredentialsSettingsTab({ active, focusRequest }: CredentialsSett
         <ExternalGatewayKeysSection
           gateways={summary.externalGateways}
           statusByGatewayId={extGwStatusById}
-          loading={loading}
+          loading={effectiveLoading}
           focusItemId={
             highlightedTarget?.section === "external-gateways"
               ? highlightedTarget.itemId

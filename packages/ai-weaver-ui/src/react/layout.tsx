@@ -102,6 +102,14 @@ export interface ListDetailLayoutProps {
   mode?: ListDetailMode;
   onModeChange?: (mode: ListDetailMode) => void;
   mobileView?: "list" | "detail";
+  /** When true, renders a loading skeleton in the list body and suppresses initial empty flashes. */
+  listLoading?: boolean;
+  /** When true, renders a loading skeleton in the detail pane and hides selection empty states. */
+  detailLoading?: boolean;
+  /** Accessible status label announced while `listLoading` is active. */
+  listLoadingLabel?: string;
+  /** Accessible status label announced while `detailLoading` is active. */
+  detailLoadingLabel?: string;
   className?: string;
 }
 
@@ -132,6 +140,10 @@ export function ListDetailLayout({
   mode: controlledMode,
   onModeChange,
   mobileView = "list",
+  listLoading = false,
+  detailLoading = false,
+  listLoadingLabel,
+  detailLoadingLabel,
   className = "",
 }: ListDetailLayoutProps) {
   useUiLocale();
@@ -238,7 +250,7 @@ export function ListDetailLayout({
               {listHeadingContent ?? (
                 <>
                   <h2>{listTitle}</h2>
-                  {listCount !== undefined && listCount !== "" && (
+                  {!listLoading && listCount !== undefined && listCount !== "" && (
                     <span className="sld-count" aria-live="polite">{listCount}</span>
                   )}
                 </>
@@ -263,7 +275,30 @@ export function ListDetailLayout({
             {!workbench && listActions}
             {listToolbar && <div className="sld-toolbar">{listToolbar}</div>}
             {listColumns}
-            <div className="sld-list-body" role="list">{list}</div>
+            <div
+              className="sld-list-body"
+              role={listLoading ? undefined : "list"}
+              data-loading={listLoading ? "true" : undefined}
+            >
+              {listLoading ? (
+                <div
+                  className="sld-loading-pane"
+                  role="status"
+                  aria-busy="true"
+                  aria-label={listLoadingLabel ?? tr("shared.feedback.loading", "正在载入")}
+                  data-loading="true"
+                >
+                  {Array.from({ length: 4 }, (_, idx) => (
+                    <div key={idx} className="sld-loading-card" aria-hidden="true">
+                      <span className="sp-skeleton-line is-title" />
+                      <span className="sp-skeleton-line is-mid" />
+                    </div>
+                  ))}
+                </div>
+              ) : (
+                list
+              )}
+            </div>
             {listFooter}
           </div>
         </section>
@@ -321,8 +356,30 @@ export function ListDetailLayout({
           inert={detailHidden}
           aria-hidden={detailHidden || undefined}
         >
-          <div className="sld-detail-inner">
-            {detailSwapKey !== undefined ? (
+          <div className="sld-detail-inner" data-loading={detailLoading ? "true" : undefined}>
+            {detailLoading ? (
+              <div
+                className="sld-detail-skeleton"
+                role="status"
+                aria-busy="true"
+                aria-label={detailLoadingLabel ?? tr("shared.feedback.loading", "正在载入")}
+                data-loading="true"
+              >
+                <div className="sld-detail-skeleton-head" aria-hidden="true">
+                  <span className="sp-skeleton-line is-title" />
+                  <span className="sp-skeleton-line is-short" />
+                </div>
+                <div className="sld-detail-skeleton-card" aria-hidden="true">
+                  <span className="sp-skeleton-line is-mid" />
+                  <span className="sp-skeleton-line" />
+                  <span className="sp-skeleton-line is-short" />
+                </div>
+                <div className="sld-detail-skeleton-card" aria-hidden="true">
+                  <span className="sp-skeleton-line is-mid" />
+                  <span className="sp-skeleton-line" />
+                </div>
+              </div>
+            ) : detailSwapKey !== undefined ? (
               <DetailSwap swapKey={detailSwapKey}>{detail}</DetailSwap>
             ) : (
               detail

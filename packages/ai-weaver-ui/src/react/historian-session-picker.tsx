@@ -3,6 +3,7 @@ import { tr } from "../i18n.js";
 import { useUiLocale } from "./bridge.js";
 import { Button, Notice, StatusBadge } from "./controls.js";
 import { Select, type SelectOptionItem } from "./inputs.js";
+import { formatTargetDisplayLabel, resolveReadableName } from "./readable-label.js";
 
 export interface HistorianSessionPickerItem {
   id: string;
@@ -12,6 +13,8 @@ export interface HistorianSessionPickerItem {
   workspaceId?: string;
   workspaceName?: string;
   targetId?: string;
+  /** Optional human-readable AI engine label (falls back to formatted target display label). */
+  targetLabel?: string;
   updatedAt?: string;
   subtitle?: string;
 }
@@ -62,6 +65,8 @@ export interface HistorianSessionPickerProps {
   emptyText?: string;
   disabled?: boolean;
   formatTime?: (iso?: string) => string;
+  /** Optional resolver mapping a targetId to a human-readable AI engine label. */
+  resolveTargetLabel?: (targetId: string) => string | undefined;
   onRefresh?: () => void;
   className?: string;
 }
@@ -81,6 +86,7 @@ export const HistorianSessionPicker = memo(function HistorianSessionPicker({
   emptyText,
   disabled = false,
   formatTime,
+  resolveTargetLabel,
   onRefresh,
   className = "",
 }: HistorianSessionPickerProps) {
@@ -112,8 +118,11 @@ export const HistorianSessionPicker = memo(function HistorianSessionPicker({
 
   const workspaceOptions = useMemo<SelectOptionItem[]>(() => {
     const map = new Map<string, string>();
+    const fallbackWorkspace = tr("shared.sessionPicker.unnamedWorkspace", "未命名工作区");
     for (const item of items) {
-      if (item.workspaceId) map.set(item.workspaceId, item.workspaceName || item.workspaceId);
+      if (item.workspaceId) {
+        map.set(item.workspaceId, resolveReadableName(item.workspaceName, fallbackWorkspace));
+      }
     }
     if (map.size === 0) return [];
     return [
@@ -125,16 +134,29 @@ export const HistorianSessionPicker = memo(function HistorianSessionPicker({
   }, [items, locale]);
 
   const targetOptions = useMemo<SelectOptionItem[]>(() => {
-    const set = new Set<string>();
+    const map = new Map<string, string>();
+    const fallbackTarget = tr("shared.sessionPicker.unknownTarget", "未知引擎");
     for (const item of items) {
-      if (item.targetId) set.add(item.targetId);
+      if (!item.targetId) continue;
+      if (!map.has(item.targetId) || item.targetLabel) {
+        map.set(
+          item.targetId,
+          formatTargetDisplayLabel(
+            item.targetId,
+            item.targetLabel ?? resolveTargetLabel?.(item.targetId),
+            fallbackTarget,
+          ),
+        );
+      }
     }
-    if (set.size <= 1) return [];
+    if (map.size <= 1) return [];
     return [
       { value: "", label: tr("shared.sessionPicker.allTargets", "全部引擎") },
-      ...[...set].sort().map((value) => ({ value, label: value })),
+      ...[...map.entries()]
+        .sort((a, b) => a[1].localeCompare(b[1], "zh-CN"))
+        .map(([value, label]) => ({ value, label })),
     ];
-  }, [items, locale]);
+  }, [items, locale, resolveTargetLabel]);
 
   const filtered = useMemo(
     () => filterHistorianSessionPickerItems(items, { query, sourceKind, workspaceId, targetId }),
@@ -286,7 +308,13 @@ export const HistorianSessionPicker = memo(function HistorianSessionPicker({
                       <span className="sp-session-picker-tag">{item.sourceLabel || item.sourceKind}</span>
                     )}
                     {item.targetId && (
-                      <span className="sp-session-picker-tag sp-mono">{item.targetId}</span>
+                      <span className="sp-session-picker-tag" title={item.targetId}>
+                        {formatTargetDisplayLabel(
+                          item.targetId,
+                          item.targetLabel ?? resolveTargetLabel?.(item.targetId),
+                          tr("shared.sessionPicker.unknownTarget", "未知引擎"),
+                        )}
+                      </span>
                     )}
                     {item.workspaceName && (
                       <span className="sp-session-picker-tag" title={item.workspaceName}>

@@ -729,6 +729,26 @@
   text-align: center;
 }
 
+.spt-root .spt-loading {
+  display: grid;
+  justify-items: center;
+  gap: 10px;
+  margin: .4rem 0;
+  padding: 1.5rem 0;
+}
+
+.spt-root .spt-loading .sp-skeleton {
+  width: min(22rem, 100%);
+  padding: 0;
+}
+
+.spt-root .spt-loading-text {
+  margin: 0;
+  color: var(--sp-ink-3);
+  font-size: var(--sp-text-meta);
+  line-height: 1.5;
+}
+
 .spt-root[data-spt-mode="history"] {
   gap: .95rem;
   color: var(--spt-history-ink);

@@ -227,6 +227,7 @@ export function EmbeddedPlaceholder({
   slot,
   installed,
   hasViews,
+  catalogLoading = false,
   loadError,
   onOpenTool,
   onOpenPlugins,
@@ -237,6 +238,7 @@ export function EmbeddedPlaceholder({
   slot: ShellBookmarkSlot;
   installed: boolean;
   hasViews: boolean;
+  catalogLoading?: boolean;
   loadError?: string;
   onOpenTool: (targetId: string) => void;
   onOpenPlugins: () => void;
@@ -252,7 +254,19 @@ export function EmbeddedPlaceholder({
   return (
     <div className="hikoo-embed-placeholder">
       <div className="hikoo-embed-placeholder-inner">
-        {!installed ? (
+        {catalogLoading ? (
+          <div
+            className="sp-skeleton"
+            role="status"
+            aria-busy="true"
+            aria-label={tr("sky.chrome.loadingPage", "正在载入书页…")}
+            data-loading="true"
+          >
+            {SKELETON_LINES.map((kind, idx) => (
+              <span key={idx} className={`sp-skeleton-line${kind ? ` is-${kind}` : ""}`} />
+            ))}
+          </div>
+        ) : !installed ? (
           isMarketSlot ? (
             <EmptyState
               center

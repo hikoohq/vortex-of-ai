@@ -36,6 +36,7 @@ import {
   type HarnessStatusMeta,
 } from "./harness-detail.js";
 import { HarnessCapabilityMatrix } from "./identity-workbench/HarnessCapabilityMatrix.js";
+import { formatTargetDisplayLabel } from "./readable-label.js";
 import { ListDetailLayout, type ListDetailMode } from "./layout.js";
 import { PaperDraftCard } from "./paper-card.js";
 import {
@@ -188,6 +189,7 @@ export function HarnessManagerPanel({ active = true, onChanged, focusRequest, on
   const [issues, setIssues] = useState<Array<{ file: string; message: string }>>([]);
   const [discovered, setDiscovered] = useState<DiscoveredHarnessItem[]>([]);
   const [loading, setLoading] = useState(false);
+  const [loadedOnce, setLoadedOnce] = useState(false);
   const [discovering, setDiscovering] = useState(false);
   const [busyId, setBusyId] = useState<string | null>(null);
   const [nativeAssets, setNativeAssets] = useState<HarnessNativeAssetsResult | null>(null);
@@ -237,7 +239,7 @@ export function HarnessManagerPanel({ active = true, onChanged, focusRequest, on
       mountedRef.current = false;
     };
   }, []);
-  const loadedOnceRef = useRef(false);
+  const hasTriggeredLoadRef = useRef(false);
   const dirtyRef = useRef(false);
   const refreshTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
@@ -282,7 +284,10 @@ export function HarnessManagerPanel({ active = true, onChanged, focusRequest, on
       dirtyRef.current = true;
       setNotice({ tone: "error", text: formatVortexError(error) });
     } finally {
-      if (seq === loadSeqRef.current) setLoading(false);
+      if (seq === loadSeqRef.current) {
+        setLoading(false);
+        setLoadedOnce(true);
+      }
     }
   }, [bridge]);
 
@@ -332,8 +337,8 @@ export function HarnessManagerPanel({ active = true, onChanged, focusRequest, on
 
   useEffect(() => {
     if (!active) return;
-    if (!loadedOnceRef.current || dirtyRef.current) {
-      loadedOnceRef.current = true;
+    if (!hasTriggeredLoadRef.current || dirtyRef.current) {
+      hasTriggeredLoadRef.current = true;
       dirtyRef.current = false;
       void loadList();
     }
@@ -793,19 +798,21 @@ export function HarnessManagerPanel({ active = true, onChanged, focusRequest, on
 
   const toCard = (entry: HarnessEntry): WorkbenchCardProps => {
     const st = statusMeta(entry);
-    const adapterName = adapters.find((a) => a.targetId === entry.targetId)?.displayName ?? entry.targetId;
+    const adapterName = formatTargetDisplayLabel(
+      entry.targetId,
+      adapters.find((a) => a.targetId === entry.targetId)?.displayName,
+    );
     const linkedCount = entry.nativeSummary ? entry.nativeSummary.skills + entry.nativeSummary.mcps : 0;
     return {
       leading: <AvatarBadge name={entry.name} size="s" tone={st.tone === "ok" ? "gold" : "seal"} />,
       title: entry.name,
-      meta: `${adapterName} · ${entry.id}`,
+      meta: `${adapterName} · ${tr("shared.harness.usedByCount", "{count} 个身份引用", { count: entry.usedBy.length })}`,
       status: { tone: st.tone, label: st.label },
       summary:
         entry.error || entry.errorCode
           ? formatHarnessUnavailableError(entry.error, entry.errorCode)
           : entry.entryPath,
       tags: [
-        entry.targetId,
         entry.usedBy.length ? tr("shared.harness.inUse", "已引用") : tr("shared.harness.unused", "未引用"),
         ...(entry.shareNativeAssets === false
           ? [tr("shared.harness.nativeSharingOff", "未共享原生资产")]
@@ -857,6 +864,7 @@ export function HarnessManagerPanel({ active = true, onChanged, focusRequest, on
   );
 
   const selectedStatus = selected ? statusMeta(selected) : null;
+  const initialLoading = Boolean(bridge) && (loading || !loadedOnce) && harnesses.length === 0;
   const detailSwapKey =
     rightMode === "scan"
       ? "harness:scan"
@@ -899,10 +907,12 @@ export function HarnessManagerPanel({ active = true, onChanged, focusRequest, on
       ) : (
         <ListDetailLayout
         listTitle={tr("shared.harness.listTitle", "已登记")}
-        listCount={visibleHarnesses.length}
+        listCount={loadedOnce ? visibleHarnesses.length : undefined}
         listActions={actionButtons}
         persistKey="weaver.harness"
         detailSwapKey={detailSwapKey}
+        detailLoading={initialLoading && rightMode === "detail" && !selected}
+        detailLoadingLabel={tr("shared.harness.loadingDetail", "正在载入 AI 引擎详情…")}
         mode={mode}
         onModeChange={setMode}
         mobileView={mobileView}
@@ -929,6 +939,8 @@ export function HarnessManagerPanel({ active = true, onChanged, focusRequest, on
             justCreatedKey={justCreatedId}
             onOpen={openCard}
             density={density}
+            loading={initialLoading}
+            loadingLabel={tr("shared.harness.loadingList", "正在载入本机 AI 引擎…")}
             ariaLabel={tr("shared.harness.listAria", "已登记 AI 引擎列表")}
             draft={
               rightMode === "create" ? (

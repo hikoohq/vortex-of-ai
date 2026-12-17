@@ -144,8 +144,7 @@ export function formatUsageRowDisplay(
       (!row.identityId && !row.identityName);
     if (isUnattr) return { primary: unattributed };
     const primary = row.identityName || row.label || row.identityId || row.key;
-    const secondary = row.identityId && row.identityId !== primary ? row.identityId : undefined;
-    return { primary, secondary };
+    return { primary };
   }
   if (groupBy === "member") {
     const memberPart =

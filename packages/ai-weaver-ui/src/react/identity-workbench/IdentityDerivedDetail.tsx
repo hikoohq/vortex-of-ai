@@ -51,6 +51,7 @@ import {
   resolvePreferredGatewayDefaultModel,
 } from "../model-effort-model.js";
 import { DetailBar } from "../layout.js";
+import { formatTargetDisplayLabel, resolveReadableName } from "../readable-label.js";
 import { PaperSegmented, type PaperSegmentedOption } from "../sliding-indicator.js";
 import { hasVisibleQuota } from "../quota-display.js";
 import { QuotaInlineBadge, QuotaMetricGrid, hasRenderableQuotaMetrics } from "../quota-components/index.js";
@@ -867,7 +868,7 @@ export const IdentityDerivedDetail = memo(function IdentityDerivedDetail({
 
   const overrides = useMemo(
     () => (selected && !creating ? describeIdentityOverrides(selected, accountsById, gatewaysById) : []),
-    [accountsById, creating, gatewaysById, selected],
+    [accountsById, creating, gatewaysById, locale, selected],
   );
   const secondaryOverrides = useMemo(
     () => overrides.filter((chip) => chip.key === "permission" || chip.key === "tools" || chip.key === "prompt"),
@@ -939,11 +940,11 @@ export const IdentityDerivedDetail = memo(function IdentityDerivedDetail({
 
   const harnessOptions = useMemo<SelectOptionItem[]>(() => {
     void locale;
-    const opts = harnesses.map((h) => ({ value: h.id, label: `${h.name} (${h.id})` }));
+    const opts = harnesses.map((h) => ({ value: h.id, label: h.name }));
     if (draft.harness && !opts.some((opt) => opt.value === draft.harness)) {
       opts.push({
         value: draft.harness,
-        label: tr("shared.identity.missingHarnessOpt", "{id}（未登记）", { id: draft.harness }),
+        label: tr("shared.identity.missingHarnessOpt", "未登记引擎"),
       });
     }
     return opts;
@@ -962,7 +963,7 @@ export const IdentityDerivedDetail = memo(function IdentityDerivedDetail({
     if (currentId && !opts.some((o) => o.value === currentId)) {
       opts.push({
         value: currentId,
-        label: tr("shared.identity.missingAccountOpt", "{id}（已删除）", { id: currentId }),
+        label: tr("shared.identity.missingAccountOpt", "已删除账号"),
       });
     }
     return opts;
@@ -1089,8 +1090,22 @@ export const IdentityDerivedDetail = memo(function IdentityDerivedDetail({
 
   const displayName = creating
     ? draft.name.trim() || tr("shared.identity.newDerivedTitle", "新建派生身份")
-    : selected?.name ?? draft.id;
-  const harnessTitle = matchedHarness ? matchedHarness.name : draft.harness || tr("shared.identity.pendingBase", "待选基类");
+    : resolveReadableName(selected?.name, tr("shared.identity.unnamed", "未命名身份"));
+  const harnessTitle = matchedHarness
+    ? matchedHarness.name
+    : tr("shared.identity.pendingBase", "待选基类");
+  const detailRouteSummary =
+    draft.supplyMode === "gateway"
+      ? selectedGateway?.name?.trim() || tr("shared.identity.supplyGatewayShort", "网关")
+      : draft.supplyMode === "account"
+        ? isAccountPoolMode
+          ? tr("shared.identity.supplyAccountPoolShort", "官方账号池")
+          : selectedAccount?.label?.trim() || tr("shared.identity.supplyAccountShort", "官方账号")
+        : "";
+  const detailModelSummary = draft.model.trim() || inheritedBaseModel || "";
+  const detailSubtitle = [harnessTitle, detailRouteSummary, detailModelSummary]
+    .filter(Boolean)
+    .join(" · ");
   const coreSpecs = useMemo(() => {
     void locale;
     return resolveDerivedCoreSpecs({
@@ -1438,8 +1453,8 @@ export const IdentityDerivedDetail = memo(function IdentityDerivedDetail({
               <span className="sp-idw-rec-label">
                 {tr("shared.identity.rec.harness", "模板推荐：{value}", {
                   value: recommendedHarnessEntry
-                    ? `${recommendedHarnessEntry.name} (${marketRec.harness})`
-                    : marketRec.harness,
+                    ? recommendedHarnessEntry.name
+                    : formatTargetDisplayLabel(marketRec.harness),
                 })}
               </span>
               {recommendedHarnessEntry && draft.harness !== recommendedHarnessEntry.id && (
@@ -2006,11 +2021,7 @@ export const IdentityDerivedDetail = memo(function IdentityDerivedDetail({
           />
         }
         title={displayName}
-        subtitle={
-          creating
-            ? `${draft.id.trim() || tr("shared.identity.pendingId", "待填 ID")} · ${harnessTitle}`
-            : `${identityId} · ${harnessTitle}`
-        }
+        subtitle={detailSubtitle}
         onBack={isMobile ? onBack : undefined}
         actions={
           !creating && selected ? (

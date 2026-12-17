@@ -155,6 +155,10 @@ export interface IdentitySelectProps {
   size?: "default" | "small";
   align?: "start" | "end";
   disabled?: boolean;
+  /** True while the identity list is loading; hides empty/scan prompts inside the dropdown. */
+  loading?: boolean;
+  /** Optional status caption displayed while `loading` is true. */
+  loadingText?: string;
   className?: string;
   emptyHint?: string;
   /** Shown at the top of the listbox whenever `options.length === 0` (even if `allowEmpty` is true). */
@@ -232,6 +236,8 @@ export function IdentitySelect({
   size = "default",
   align = "start",
   disabled = false,
+  loading = false,
+  loadingText,
   className = "",
   emptyHint,
   emptyAction,
@@ -469,29 +475,47 @@ export function IdentitySelect({
             aria-label={fieldLabel}
             aria-activedescendant={activeIndex >= 0 ? `${baseId}-opt-${activeIndex}` : undefined}
           >
-            {showEmptyAction && emptyAction && (
-              <div className="sp-idselect-empty-action" role="presentation">
-                <button
-                  type="button"
-                  className="sp-idselect-scan-btn"
-                  onClick={() => {
-                    close(false);
-                    emptyAction.onClick();
-                  }}
-                >
-                  {emptyAction.label}
-                </button>
-                {emptyAction.hint && <p className="sp-idselect-scan-hint">{emptyAction.hint}</p>}
-              </div>
-            )}
-            {entries.length === 0 ? (
-              !showEmptyAction && (
-                <div className="sp-idselect-empty">
-                  {emptyHint ?? tr("shared.identity.noMatch", "没有匹配的身份")}
+            {loading && options.length === 0 ? (
+              <div
+                className="sp-idselect-loading"
+                role="status"
+                aria-busy="true"
+                aria-label={loadingText ?? tr("shared.identity.loadingList", "正在读取身份列表…")}
+                data-loading="true"
+              >
+                <div className="sp-skeleton" aria-hidden="true">
+                  <span className="sp-skeleton-line is-mid" />
+                  <span className="sp-skeleton-line is-short" />
                 </div>
-              )
+                <p className="sp-idselect-loading-text">
+                  {loadingText ?? tr("shared.identity.loadingList", "正在读取身份列表…")}
+                </p>
+              </div>
             ) : (
-              entries.map((entry, index) => {
+              <>
+                {showEmptyAction && emptyAction && (
+                  <div className="sp-idselect-empty-action" role="presentation">
+                    <button
+                      type="button"
+                      className="sp-idselect-scan-btn"
+                      onClick={() => {
+                        close(false);
+                        emptyAction.onClick();
+                      }}
+                    >
+                      {emptyAction.label}
+                    </button>
+                    {emptyAction.hint && <p className="sp-idselect-scan-hint">{emptyAction.hint}</p>}
+                  </div>
+                )}
+                {entries.length === 0 ? (
+                  !showEmptyAction && (
+                    <div className="sp-idselect-empty">
+                      {emptyHint ?? tr("shared.identity.noMatch", "没有匹配的身份")}
+                    </div>
+                  )
+                ) : (
+                  entries.map((entry, index) => {
                 if (entry === null) {
                   const isSelected = value === "";
                   return (
@@ -594,7 +618,7 @@ export function IdentitySelect({
                           </PaperTooltip>
                         )}
                       </div>
-                      <div className="sp-idselect-option-meta">{summary || entry.id}</div>
+                      {summary && <div className="sp-idselect-option-meta">{summary}</div>}
                       {isActive && (desc || shown.length > 0) && (
                         <div className="sp-idselect-option-extra">
                           {desc && <span className="sp-idselect-option-desc">{desc}</span>}
@@ -611,6 +635,8 @@ export function IdentitySelect({
                   </div>
                 );
               })
+            )}
+              </>
             )}
           </div>
           {footerAction && (

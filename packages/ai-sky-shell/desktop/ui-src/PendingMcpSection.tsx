@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { tr } from "@hikoo-core/ai-weaver-ui";
 import {
   Button,
+  EmptyState,
   Notice,
   StatusBadge,
   formatVortexError,
@@ -139,11 +140,13 @@ export function PendingMcpSection({
     <div className="paper-settings-row" data-setting-row="pendingMcp" data-cred-section="pending-mcp">
       <div className="sky-cred-section-head">
         <h2>{tr("sky.settings.credPendingMcpTitle", "待确认的 MCP")}</h2>
-        <StatusBadge tone={pendingList.length > 0 ? "waiting" : "ok"} className="sky-cred-count-badge">
-          {pendingList.length > 0
-            ? tr("sky.settings.credPendingCount", "{count} 项待确认", { count: pendingList.length })
-            : tr("sky.settings.credAllConfirmed", "全部已确认")}
-        </StatusBadge>
+        {!(loading && bindings.length === 0) && (
+          <StatusBadge tone={pendingList.length > 0 ? "waiting" : "ok"} className="sky-cred-count-badge">
+            {pendingList.length > 0
+              ? tr("sky.settings.credPendingCount", "{count} 项待确认", { count: pendingList.length })
+              : tr("sky.settings.credAllConfirmed", "全部已确认")}
+          </StatusBadge>
+        )}
       </div>
       <fieldset>
         <p className="sky-cred-desc">
@@ -154,7 +157,12 @@ export function PendingMcpSection({
         </p>
 
         {loading && bindings.length === 0 ? (
-          <p className="paper-settings-status">{tr("sky.settings.credLoading", "正在读取目录与凭据状态…")}</p>
+          <EmptyState
+            inline
+            loading
+            skeletonLines={2}
+            loadingText={tr("sky.settings.credLoading", "正在读取目录与凭据状态…")}
+          />
         ) : pendingList.length === 0 ? (
           <div className="sky-cred-empty" data-cred-empty="pending-mcp">
             <p className="sky-cred-empty-title">
@@ -204,8 +212,7 @@ export function PendingMcpSection({
                 >
                   <div className="sky-cred-card-head">
                     <div className="sky-cred-card-title-group">
-                      <h3 className="sky-cred-card-title">{binding.mcpName}</h3>
-                      <span className="sky-cred-mono-chip">{binding.mcpId}</span>
+                      <h3 className="sky-cred-card-title" title={binding.mcpId}>{binding.mcpName}</h3>
                       {previewConfig && <span className="sky-cred-mono-chip">{previewConfig.type}</span>}
                     </div>
                     <StatusBadge tone={binding.harnessMissing || state?.error ? "error" : "waiting"}>
@@ -222,9 +229,12 @@ export function PendingMcpSection({
                   <dl className="sky-cred-facts">
                     <div className="sky-cred-fact-row">
                       <dt>{tr("sky.settings.credTargetHarness", "目标引擎")}</dt>
-                      <dd>
-                        <span>{binding.harnessName}</span>
-                        <span className="sky-cred-meta-muted"> ({binding.harnessId})</span>
+                      <dd title={binding.harnessId}>
+                        <span>
+                          {binding.harnessMissing && binding.harnessName === binding.harnessId
+                            ? tr("sky.settings.credUnregisteredHarness", "未登记引擎")
+                            : binding.harnessName}
+                        </span>
                       </dd>
                     </div>
                     <div className="sky-cred-fact-row">
@@ -260,11 +270,18 @@ export function PendingMcpSection({
                   {binding.harnessMissing && (
                     <Notice
                       tone="error"
-                      text={tr(
-                        "sky.settings.credHarnessMissingDesc",
-                        "未找到引擎「{harnessId}」，请先登记该本机引擎后再确认 MCP。",
-                        { harnessId: binding.harnessId },
-                      )}
+                      text={
+                        binding.harnessName && binding.harnessName !== binding.harnessId
+                          ? tr(
+                              "sky.settings.credHarnessMissingDescNamed",
+                              "未找到引擎「{harnessName}」，请先登记该本机引擎后再确认 MCP。",
+                              { harnessName: binding.harnessName },
+                            )
+                          : tr(
+                              "sky.settings.credHarnessMissingDesc",
+                              "未找到对应的本机 AI 引擎，请先登记该引擎后再确认 MCP。",
+                            )
+                      }
                     />
                   )}
                   {state?.error && <Notice tone="error" text={state.error} />}
@@ -366,9 +383,12 @@ export function PendingMcpSection({
                   return (
                     <li key={binding.bindingKey} className="sky-cred-granted-row">
                       <div className="sky-cred-granted-main">
-                        <strong>{binding.mcpName}</strong>
-                        <span className="sky-cred-meta-muted">
-                          {binding.mcpId} → {binding.harnessName}
+                        <strong title={binding.mcpId}>{binding.mcpName}</strong>
+                        <span
+                          className="sky-cred-meta-muted"
+                          title={`${binding.mcpId} → ${binding.harnessName}`}
+                        >
+                          → {binding.harnessName}
                         </span>
                       </div>
                       <div className="sky-cred-granted-tail">

@@ -177,6 +177,7 @@ export const SKY_MESSAGES: MessageBundle = {
   "sky.catalog.quickGuide": { "zh-CN": "新手指引", en: "Getting Started" },
   "sky.catalog.codexName": { "zh-CN": "{count} 卷书阁总目", en: "{count}-Volume Codex" },
   "sky.catalog.codexReady": { "zh-CN": "{total} 卷书阁 · 已就绪 {ready} / {total}", en: "{total}-Volume Codex · {ready} / {total} ready" },
+  "sky.catalog.loadingCodex": { "zh-CN": "正在盘点书阁…", en: "Loading catalog…" },
   "sky.catalog.gridAria": { "zh-CN": "书阁目录（共 {count} 卷）", en: "{count} codex volumes" },
   "sky.catalog.notInstalledSub": { "zh-CN": "未安装 · 前往插件与市场", en: "Not installed · Plugins & Market" },
   "sky.catalog.notInstalledDesc": { "zh-CN": "{desc}（尚未安装该插件，点击前往「插件与市场」安装）", en: "{desc} (Not installed yet — click to install in Plugins & Market)" },
@@ -295,6 +296,7 @@ export const SKY_MESSAGES: MessageBundle = {
     },
   },
   "sky.settings.credHarnessMissing": { "zh-CN": "引擎未登记", en: "Engine missing" },
+  "sky.settings.credUnregisteredHarness": { "zh-CN": "未登记引擎", en: "Unregistered engine" },
   "sky.settings.credPreviewError": { "zh-CN": "目标解析失败", en: "Preview failed" },
   "sky.settings.credDigestChanged": { "zh-CN": "摘要已变更 · 需重新确认", en: "Digest changed · Re-approval needed" },
   "sky.settings.credPendingApproval": { "zh-CN": "待首次确认", en: "Pending approval" },
@@ -305,8 +307,12 @@ export const SKY_MESSAGES: MessageBundle = {
   "sky.settings.credCwd": { "zh-CN": "工作目录", en: "Working Dir" },
   "sky.settings.credDigest": { "zh-CN": "绑定摘要", en: "Binding Digest" },
   "sky.settings.credHarnessMissingDesc": {
-    "zh-CN": "未找到引擎「{harnessId}」，请先登记该本机引擎后再确认 MCP。",
-    en: "Engine “{harnessId}” was not found. Register this local engine before approving the MCP.",
+    "zh-CN": "未找到对应的本机 AI 引擎，请先登记该引擎后再确认 MCP。",
+    en: "The target local AI engine was not found. Register the engine before approving this MCP.",
+  },
+  "sky.settings.credHarnessMissingDescNamed": {
+    "zh-CN": "未找到引擎「{harnessName}」，请先登记该本机引擎后再确认 MCP。",
+    en: "Engine “{harnessName}” was not found. Register this local engine before approving the MCP.",
   },
   "sky.settings.credInlineSecretsHint": {
     "zh-CN": "该 MCP 声明了以下尚未录入的必填密钥，请全部填写后再点击确认（或先在下方「MCP 密钥」录入后刷新）：",

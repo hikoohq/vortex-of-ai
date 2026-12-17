@@ -2,13 +2,12 @@ import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } fro
 import { bookmarkMarketClient, bookmarkMarkets, type BookmarkCatalog, type MarketBookmark } from "./market-bookmark.js";
 import { MarketCatalogList } from "./market-catalog-list.js";
 import { MarketInstallPanel } from "./market-install-panel.js";
-import { marketPin, nextSelectionAfterCatalogRefresh } from "./market-model.js";
+import { marketPin, marketTypeName, nextSelectionAfterCatalogRefresh } from "./market-model.js";
 import { sameMarketPin, type MarketInstallResult, type MarketPackage, type MarketPin, type MarketTarget } from "./market-preview-model.js";
 import { useUiBridge, useUiEvent, useUiLocale } from "./bridge.js";
 import { Button } from "./controls.js";
 import { formatVortexError } from "./errors.js";
-import { useHostSurface } from "./paper-tabs.js";
-import { usePaperToast } from "./paper-toast.js";
+import { useHostSurface } from "./paper-tabs.js"; import { usePaperToast } from "./paper-toast.js"; import { pickReadableLabel } from "./readable-label.js";
 
 interface Props {
   bookmark: MarketBookmark;
@@ -254,7 +253,7 @@ function BookmarkPanel({ bookmark, active, onInstalled, onViewLocal, onUninstall
     </>}
     onRefresh={() => { manualRefreshRef.current = true; setRefresh(n => n + 1); }} onOpen={handleOpenRow} onClearSelection={handleClearSelection}
     detail={selection && selectedRelease && <MarketInstallPanel key={selectKey} pin={selection} versions={versions}
-      expectedDigest={selectedRelease.content_sha256} installer={client} active={active} onSelect={handleSelectVersion}
+      expectedDigest={selectedRelease.content_sha256} fallbackName={catalog?.items.find(i => i.id === selection.id)?.name} installer={client} active={active} onSelect={handleSelectVersion}
       onBusy={setBusy} onDirtyChange={handleDirtyChange} onCancel={handleClearSelection}
       onInstalled={async (result) => { await onInstalled(result); setRefresh(n => n + 1); }}
       onViewLocal={onViewLocal}
@@ -274,9 +273,9 @@ function BookmarkPanel({ bookmark, active, onInstalled, onViewLocal, onUninstall
         const custom = renderPostInstallActions?.(pkg);
         const hasCustom = Array.isArray(custom) ? custom.some(Boolean) : Boolean(custom);
         if (hasCustom) return custom;
-        return onViewLocal ? pkg.targets.map(target =>
-          <Button key={target.kind + "/" + target.id} size="small" onClick={() => onViewLocal(target, pkg)}>
-            {en ? "View local resource" : "在本机查看"} {target.id}
-          </Button>) : null;
+        return onViewLocal ? pkg.targets.map(target => (
+          <Button key={target.kind + "/" + target.id} size="small" title={target.id} onClick={() => onViewLocal(target, pkg)}>
+            {en ? "View" : "在本机查看"} {pickReadableLabel([pkg.targets.length === 1 ? pkg.name : undefined, marketTypeName(pkg.type, en)], en ? "local resource" : "本机资源")}
+          </Button>)) : null;
       }} />} />;
 }

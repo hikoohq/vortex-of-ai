@@ -9,6 +9,7 @@ import { tr } from "../../i18n.js";
 import { AvatarBadge } from "../avatar-badge.js";
 import { buildOriginFilterField, originBadgeLabel } from "../asset-origin.js";
 import { useUiLocale } from "../bridge.js";
+import { formatTargetDisplayLabel } from "../readable-label.js";
 import { Button, EmptyState, StatusBadge } from "../controls.js";
 import { FilterBar, type FilterField } from "../filter-bar.js";
 import type { HarnessAdapterSummary, HarnessEntry } from "../harness-manager.js";
@@ -57,7 +58,7 @@ export interface IdentityTreeSidebarProps {
   accounts?: readonly HarnessAccountSummary[];
   accountsById: ReadonlyMap<string, HarnessAccountSummary>;
   gatewaysById: ReadonlyMap<string, IdentityGatewaySummary>;
-  adaptersByTarget?: ReadonlyMap<string, Pick<HarnessAdapterSummary, "capabilities">>;
+  adaptersByTarget?: ReadonlyMap<string, Pick<HarnessAdapterSummary, "capabilities" | "displayName">>;
   adapterCapabilities?: Readonly<Record<string, AdapterCapabilitySummary>>;
   harnessCapabilities?: Readonly<Record<string, AdapterCapabilitySummary>>;
   harnessQuotasById?: ReadonlyMap<string, UnifiedQuotaSnapshot>;
@@ -67,6 +68,8 @@ export interface IdentityTreeSidebarProps {
   selection: WorkbenchSelection;
   blockedQuickLaunchId?: string | null;
   loading: boolean;
+  /** False until the first catalog load settles; gates initial empty states. Defaults to true for standalone callers. */
+  loadedOnce?: boolean;
   filter: FilterState;
   onFilterChange: (next: FilterState) => void;
   onSelectBase: (harnessId: string) => void;
@@ -131,6 +134,7 @@ export const IdentityTreeSidebar = memo(function IdentityTreeSidebar({
   selection,
   blockedQuickLaunchId,
   loading,
+  loadedOnce = true,
   filter,
   onFilterChange,
   onSelectBase,
@@ -335,7 +339,22 @@ export const IdentityTreeSidebar = memo(function IdentityTreeSidebar({
       </div>
 
       <div className="sp-idw-tree-scroll" role="tree" aria-label={tr("shared.identity.treeAria", "身份继承树")}>
-        {harnesses.length === 0 && derivedItems.length === 0 ? (
+        {(loading || !loadedOnce) && harnesses.length === 0 && derivedItems.length === 0 ? (
+          <div
+            className="sp-idw-tree-skeleton"
+            role="status"
+            aria-busy="true"
+            aria-label={tr("shared.identity.loading", "正在载入身份与引擎…")}
+            data-loading="true"
+          >
+            {Array.from({ length: 4 }, (_, idx) => (
+              <div key={idx} className="sp-idw-tree-skeleton-item" aria-hidden="true">
+                <span className="sp-skeleton-line is-title" />
+                <span className="sp-skeleton-line is-mid" />
+              </div>
+            ))}
+          </div>
+        ) : harnesses.length === 0 && derivedItems.length === 0 ? (
           <div className="sp-idw-tree-empty">
             <EmptyState
               center
@@ -434,10 +453,21 @@ export const IdentityTreeSidebar = memo(function IdentityTreeSidebar({
                             </span>
                             <span className="sp-idw-base-tag">{tr("shared.identity.baseTag", "基类")}</span>
                           </span>
-                          <span className="sp-idw-node-meta">
-                            <span className="sp-mono sp-idw-truncate" title={group.harness.targetId}>
-                              {group.harness.targetId}
-                            </span>
+                          <span className="sp-idw-node-meta" title={group.harness.targetId}>
+                            {(() => {
+                              const adapterLabel = formatTargetDisplayLabel(
+                                group.harness!.targetId,
+                                adaptersByTarget?.get(group.harness!.targetId)?.displayName,
+                              );
+                              if (!adapterLabel || adapterLabel.toLowerCase() === group.harness!.name.trim().toLowerCase()) {
+                                return null;
+                              }
+                              return (
+                                <span className="sp-idw-truncate" title={`${adapterLabel} (${group.harness!.targetId})`}>
+                                  {adapterLabel}
+                                </span>
+                              );
+                            })()}
                             {status && (
                               <span className={`sp-idw-status-text is-${status.tone}`} title={status.label}>
                                 {status.label}

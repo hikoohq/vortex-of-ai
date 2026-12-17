@@ -10,6 +10,7 @@ import {
   type QuotaChangedEvent,
   type UnifiedQuotaSnapshot,
 } from "@hikoo-core/ai-law-contracts";
+import { formatTargetDisplayLabel } from "../readable-label.js";
 import { tr } from "../../i18n.js";
 import { ActionMenu } from "../action-menu.js";
 import { resolveAccountEngineName } from "../account-auth-dialog.js";
@@ -483,7 +484,11 @@ export function HarnessBaseDetail({
           />
         }
         title={harness.name}
-        subtitle={`${tr("shared.identity.baseSubtitlePrefix", "基类引擎")} · ${adapterName} · ${harness.id}`}
+        subtitle={
+          adapterName !== harness.name
+            ? `${tr("shared.identity.baseSubtitlePrefix", "基类引擎")} · ${adapterName}`
+            : `${tr("shared.identity.baseSubtitlePrefix", "基类引擎")} · ${status.label}`
+        }
         onBack={isMobile ? onBack : undefined}
         actions={
           <>
@@ -695,12 +700,10 @@ export function HarnessBaseDetail({
                     label: tr("shared.harness.filterTrust", "信任状态"),
                     value: <StatusBadge tone={status.tone}>{status.label}</StatusBadge>,
                   },
-                  { label: tr("shared.harness.fieldId", "登记 ID"), value: harness.id, mono: true },
                   status.key === "changed" && harness.previousTargetId && harness.previousTargetId !== harness.targetId
                     ? {
                         label: tr("shared.harness.fieldPreviousAdapter", "上次适配引擎"),
-                        value: harness.previousTargetId,
-                        mono: true,
+                        value: formatTargetDisplayLabel(harness.previousTargetId),
                       }
                     : null,
                   status.key === "changed" && harness.previousResolvedEntry
@@ -819,13 +822,16 @@ export function HarnessBaseDetail({
                       <button
                         type="button"
                         className="sp-idw-usage-jump"
+                        title={id}
                         onClick={() => onSelectDerived(id)}
                       >
                         <AvatarBadge src={child.avatar || undefined} name={child.name} size="xs" tone="seal" />
                         <span className="sp-idw-truncate" title={child.name}>
                           <strong>{child.name}</strong>
                         </span>
-                        <span className="sp-mono sp-meta sp-idw-truncate" title={id}>{id}</span>
+                        {child.model && (
+                          <span className="sp-meta sp-idw-truncate" title={child.model}>{child.model}</span>
+                        )}
                       </button>
                     </li>
                   );

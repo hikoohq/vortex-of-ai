@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { tr } from "@hikoo-core/ai-weaver-ui";
 import {
   Button,
+  EmptyState,
   Notice,
   StatusBadge,
   formatVortexError,
@@ -148,7 +149,12 @@ export function ExternalGatewayKeysSection({
         </p>
 
         {loading && gateways.length === 0 ? (
-          <p className="paper-settings-status">{tr("sky.settings.credLoading", "正在读取目录与凭据状态…")}</p>
+          <EmptyState
+            inline
+            loading
+            skeletonLines={2}
+            loadingText={tr("sky.settings.credLoading", "正在读取目录与凭据状态…")}
+          />
         ) : gateways.length === 0 ? (
           <div className="sky-cred-empty" data-cred-empty="external-gateways">
             <p className="sky-cred-empty-title">
@@ -183,8 +189,7 @@ export function ExternalGatewayKeysSection({
                 >
                   <div className="sky-cred-card-head">
                     <div className="sky-cred-card-title-group">
-                      <h3 className="sky-cred-card-title">{gw.name}</h3>
-                      <span className="sky-cred-mono-chip">{gw.id}</span>
+                      <h3 className="sky-cred-card-title" title={gw.id}>{gw.name}</h3>
                       <span className="sky-cred-mono-chip">{PROTOCOL_LABELS[gw.protocol] ?? gw.protocol}</span>
                     </div>
                     <StatusBadge

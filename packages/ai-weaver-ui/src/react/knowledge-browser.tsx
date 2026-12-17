@@ -402,11 +402,9 @@ export function KnowledgeBrowser({
         <div className="sp-knowledge-list">
           {filtered.length === 0 ? (
             <EmptyState
-              title={
-                loading
-                  ? tr("shared.knowledge.loading", "正在加载知识库…")
-                  : tr("shared.knowledge.emptyTitle", "还没有知识笔记")
-              }
+              loading={loading}
+              loadingText={tr("shared.knowledge.loading", "正在加载知识库…")}
+              title={tr("shared.knowledge.emptyTitle", "还没有知识笔记")}
               text={tr(
                 "shared.knowledge.emptyText",
                 "点击「{action}」从群聊或历史对话沉淀经验，或点击「新建笔记」直接编写开放 Markdown。",

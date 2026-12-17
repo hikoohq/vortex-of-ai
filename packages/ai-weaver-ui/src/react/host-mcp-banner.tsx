@@ -39,7 +39,7 @@ function summarizeCounts(status: HostMcpStaleStatus): string {
 function describeStatus(status: HostMcpStaleStatus): string {
   const versionPart = status.providerVersion ? ` v${status.providerVersion}` : "";
   const counts = summarizeCounts(status);
-  const countText = counts ? `（${counts}工具）` : "";
+  const countText = counts ? tr("shared.hostMcp.countParen", "（{counts}工具）", { counts }) : "";
   if (status.reason === "BRIDGE_VERSION_MISMATCH") {
     const oldVer = status.connectedAdapterVersion ? `v${status.connectedAdapterVersion}` : tr("shared.hostMcp.oldBridge", "旧版");
     const newVer = status.adapterVersion ? `v${status.adapterVersion}` : tr("shared.hostMcp.newBridge", "新版");

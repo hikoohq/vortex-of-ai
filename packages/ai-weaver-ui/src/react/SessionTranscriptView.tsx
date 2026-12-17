@@ -43,6 +43,10 @@ export interface SessionTranscriptViewProps {
   liveAvatar?: ReactNode;
   mode?: TranscriptMode;
   layout?: TranscriptLayout;
+  /** True while transcript messages are loading; hides `emptyText` and shows a loading skeleton. */
+  loading?: boolean;
+  /** Optional status caption displayed while `loading` is true. */
+  loadingText?: string;
   emptyText?: string;
   hasOlder?: boolean;
   loadingOlder?: boolean;
@@ -840,6 +844,8 @@ export function SessionTranscriptView({
   liveAvatar,
   mode = "history",
   layout,
+  loading = false,
+  loadingText,
   emptyText = "暂无会话上下文记录。",
   hasOlder = false,
   loadingOlder = false,
@@ -894,7 +900,8 @@ export function SessionTranscriptView({
     }),
     [locale, roleLabels?.user, roleLabels?.assistant, roleLabels?.system],
   );
-  const isEmpty = messages.length === 0 && !liveTurn;
+  const isLoadingEmpty = loading && messages.length === 0 && !liveTurn;
+  const isEmpty = !loading && messages.length === 0 && !liveTurn;
   const liveInsertIndex = useMemo(
     () => (liveTurn ? resolveTranscriptLiveTurnIndex(groupedItems, liveTurn) : -1),
     [groupedItems, liveTurn],
@@ -971,7 +978,28 @@ export function SessionTranscriptView({
         </div>
       )}
 
-      {isEmpty ? <div className="spt-empty">{emptyText}</div> : renderedRows}
+      {isLoadingEmpty ? (
+        <div
+          className="spt-loading"
+          role="status"
+          aria-busy="true"
+          aria-label={loadingText ?? tr("shared.transcript.loading", "正在读取会话上下文…")}
+          data-loading="true"
+        >
+          <div className="sp-skeleton" aria-hidden="true">
+            <span className="sp-skeleton-line is-title" />
+            <span className="sp-skeleton-line is-mid" />
+            <span className="sp-skeleton-line is-short" />
+          </div>
+          <p className="spt-loading-text">
+            {loadingText ?? tr("shared.transcript.loading", "正在读取会话上下文…")}
+          </p>
+        </div>
+      ) : isEmpty ? (
+        <div className="spt-empty">{emptyText}</div>
+      ) : (
+        renderedRows
+      )}
     </TranscriptStream>
   );
 }
