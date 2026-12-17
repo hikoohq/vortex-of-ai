@@ -409,8 +409,10 @@ test("quick feedback validates the description and submits a BMP capture as a su
     assert.equal(submissions().length, 0);
 
     const checked = element(dialog, "data-field", "quick-feedback-public-issue");
-    assert.equal(checked.checked, false);
-    await actOn(checked, "onChange", { target: { checked: true } });
+    assert.equal(checked.checked, true);
+    await actOn(checked, "onChange", { target: { checked: false } });
+    assert.equal(element(dialog, "data-field", "quick-feedback-public-issue").checked, false);
+    await actOn(element(dialog, "data-field", "quick-feedback-public-issue"), "onChange", { target: { checked: true } });
     const text = "🙂".repeat(4000);
     const nativeLimit = description.getAttribute("maxlength") ?? description.getAttribute("maxLength");
     assert.ok(nativeLimit === null || Number(nativeLimit) >= text.length, "Native input must allow 4000 supplementary Unicode code points");
@@ -432,7 +434,7 @@ test("quick feedback validates the description and submits a BMP capture as a su
     assert.equal(closed, 1);
     await click(dialog, "another");
     assert.equal(element(dialog, "data-field", "quick-feedback-description").value, "");
-    assert.equal(element(dialog, "data-field", "quick-feedback-public-issue").checked, false);
+    assert.equal(element(dialog, "data-field", "quick-feedback-public-issue").checked, true);
   });
 });
 
@@ -453,7 +455,7 @@ test("recapturing uses feedback.capture and removing the screenshot hands off a 
     assert.deepEqual(requests.find(({ method }) => method === "shell.feedback.expandToFull")?.params, {
       draft: {
         category: "ux", originPageId, lastOriginPageId: originPageId, description: "短草稿",
-        publishPublicIssue: false, attachments: [], screenshotRemoved: true,
+        publishPublicIssue: true, attachments: [], screenshotRemoved: true,
       },
     });
     assert.equal(requests.some(({ method }) => method === "shell.feedback.submit"), false);

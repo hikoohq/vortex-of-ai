@@ -168,7 +168,7 @@ export function QuickFeedbackPanel({
     cached?.originPageId ?? session?.originPageId ?? "unknown",
   );
   const [description, setDescription] = useState(cached?.description ?? "");
-  const [publishPublicIssue, setPublishPublicIssue] = useState(cached?.publishPublicIssue ?? false);
+  const [publishPublicIssue, setPublishPublicIssue] = useState(cached?.publishPublicIssue ?? true);
   const [screenshot, setScreenshot] = useState<FeedbackAttachmentItem | null>(cached?.screenshot ?? null);
   const [screenshotRemoved, setScreenshotRemoved] = useState(cached?.screenshotRemoved ?? false);
   const [captureWarnCode, setCaptureWarnCode] = useState<QuickFeedbackCaptureWarnCode>(
@@ -280,14 +280,14 @@ export function QuickFeedbackPanel({
     captureTaskSeqRef.current += 1;
     pendingCompositeRef.current = null;
     descriptionRef.current = "";
-    publishPublicIssueRef.current = false;
+    publishPublicIssueRef.current = true;
     screenshotRef.current = null;
     screenshotRemovedRef.current = false;
     captureWarnCodeRef.current = "";
     setDescription("");
     setScreenshot(null);
     setScreenshotRemoved(false);
-    setPublishPublicIssue(false);
+    setPublishPublicIssue(true);
     setCaptureWarnCode("");
     setFormError("");
     setSubmitFailure(null);

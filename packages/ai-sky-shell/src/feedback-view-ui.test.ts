@@ -245,7 +245,7 @@ describe("FeedbackView dual-track privacy notice, public Issue opt-in, and recei
             });
             const text = container.textContent;
             const checkbox = findPublicCheckbox(container);
-            assert.equal(checkbox.checked, false, "public Issue opt-in must default to unchecked");
+            assert.equal(checkbox.checked, true, "public Issue opt-in must default to checked");
             assert.equal(checkbox.disabled, false, "checkbox should be enabled in online mode");
             if (locale === "zh-CN") {
               assert.match(text, /隐私与公开追踪/);
@@ -340,7 +340,7 @@ describe("FeedbackView dual-track privacy notice, public Issue opt-in, and recei
 
           assert.equal(submittedPayloads.length, 1);
           assert.equal(submittedPayloads[0]?.publishPublicIssue, true);
-          assert.equal(findPublicCheckbox(container).checked, false, "checkbox must reset to false after submit");
+          assert.equal(findPublicCheckbox(container).checked, true, "checkbox must reset to true after submit");
           assert.match(container.textContent, /FB-20261214-8F3A2C/);
           assert.match(container.textContent, /hikoohq\/hikoo#42/);
 
@@ -552,7 +552,7 @@ describe("FeedbackView dual-track privacy notice, public Issue opt-in, and recei
     }
   });
 
-  it("submits publishPublicIssue=false by default and omits degraded warnings when unchecked", async () => {
+  it("submits publishPublicIssue=false when unchecked and omits degraded warnings", async () => {
     const { FeedbackView } = await loadModule();
     const prevLocale = i18n.get();
     i18n.set("zh-CN");
@@ -595,8 +595,11 @@ describe("FeedbackView dual-track privacy notice, public Issue opt-in, and recei
           });
 
           const onTextChange = getReactProps(findTextarea(container))?.onChange as (e: { target: { value: string } }) => void;
+          const onToggle = getReactProps(findPublicCheckbox(container))?.onChange as (e: { target: { checked: boolean } }) => void;
+          assert.equal(findPublicCheckbox(container).checked, true);
           await act(async () => {
-            onTextChange({ target: { value: "默认不勾选公开 Issue 同步，仅提交内部私有反馈单。" } });
+            onTextChange({ target: { value: "取消勾选公开 Issue 同步，仅提交内部私有反馈单。" } });
+            onToggle({ target: { checked: false } });
             await flushMicrotasks();
           });
           const submitBtn = findButtonByText(container, /提交反馈/);

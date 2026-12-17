@@ -219,7 +219,7 @@ export function FeedbackView({
   const [contact, setContact] = useState(initialDraft?.contact ?? "");
   const [attachments, setAttachments] = useState<FeedbackAttachmentItem[]>(initialDraft?.attachments ?? []);
   const [includeDiagnostics, setIncludeDiagnostics] = useState(initialDraft?.includeDiagnostics ?? true);
-  const [publishPublicIssue, setPublishPublicIssue] = useState(initialDraft?.publishPublicIssue ?? false);
+  const [publishPublicIssue, setPublishPublicIssue] = useState(initialDraft?.publishPublicIssue ?? true);
   const [showDiagJson, setShowDiagJson] = useState(initialDraft?.showDiagJson ?? false);
 
   const [endpointStatus, setEndpointStatus] = useState<FeedbackEndpointStatus | null>(null);
@@ -774,7 +774,7 @@ export function FeedbackView({
           setDescription("");
           attachmentsRef.current = [];
           setAttachments([]);
-          setPublishPublicIssue(false);
+          setPublishPublicIssue(true);
           setCaptureWarnState(null);
           setShotNotice("");
           setDescError("");
