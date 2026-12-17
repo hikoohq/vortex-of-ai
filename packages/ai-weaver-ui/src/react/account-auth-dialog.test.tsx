@@ -1264,7 +1264,7 @@ describe("AccountAuthDialog P0-11 status-read resilience & MarketInstallPanel er
       await act(async () => { await new Promise((resolve) => setTimeout(resolve, 20)); });
 
       const text = document.body.textContent;
-      assert.match(text, /模板内容预览/);
+      assert.match(text, /岗位与替补链/);
       assert.match(text, /适合小规模、目标明确、以结果为导向的项目/);
       assert.match(text, /统筹分工与进度，同时负责业务方案与拍板/);
       assert.match(text, /负责人统一承接明确目标并拍板交付/);

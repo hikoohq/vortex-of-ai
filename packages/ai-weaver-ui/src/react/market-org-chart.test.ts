@@ -1,6 +1,9 @@
 import * as assert from "node:assert/strict";
 import { describe, it } from "node:test";
+import { createElement } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
 import { buildMarketOrgChart, computeMarketOrgLayout, computeMarketSpotlightPaths } from "./market-org-chart.js";
+import { MarketOrgChartView } from "./market-org-chart-view.js";
 
 describe("market-org-chart 3-tier builder", () => {
   it("Tier 1: uses explicit orgChart when provided and reconciles missing/stale members", () => {
@@ -106,5 +109,26 @@ describe("market-org-chart 3-tier builder", () => {
     assert.equal(built.chart.nodes.reviewer.duty, "定义边界与可验证的验收标准");
     // Normal comma prose sentence must NOT split into pseudo-tag
     assert.equal(built.chart.nodes.dispatcher.roleId, undefined);
+  });
+
+  it("renders fallback backup chip and focus-bar chain summary when resolveIdentity supplies chain metadata", () => {
+    const html = renderToStaticMarkup(
+      createElement(MarketOrgChartView, {
+        group: {
+          name: "研发组",
+          leadMemberId: "lead",
+          members: [
+            { id: "lead", name: "总控", role: "统筹与验收" },
+            { id: "dev", name: "开发", role: "核心实现" },
+          ],
+        },
+        resolveIdentity: (member) =>
+          member.id === "lead"
+            ? { label: "猫猫", chainLabel: "猫猫 → 圣女 → 大肥鱼", fallbackCount: 2 }
+            : { label: "龙女" },
+      }),
+    );
+    assert.ok(html.includes("+2 替补"));
+    assert.ok(html.includes("替补链：猫猫 → 圣女 → 大肥鱼"));
   });
 });

@@ -52,8 +52,8 @@ test("repair and historical previews offer only clear and advisory releases", ()
   const repair = release("1.0.2", "d");
   const versions = [critical, warned, withdrawn, repair];
   const expectedChoices = [
-    { release: warned, label: "1.0.0 · bbbbbbbbbb" },
-    { release: repair, label: "1.0.2 · dddddddddd" },
+    { release: warned, label: "v1.0.0" },
+    { release: repair, label: "v1.0.2" },
   ];
 
   for (const selected of versions) {

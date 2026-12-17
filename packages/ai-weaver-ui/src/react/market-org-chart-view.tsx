@@ -13,6 +13,8 @@ import { Button } from "./controls.js";
 export interface MarketOrgMemberIdentityMeta {
   label: string;
   href?: string;
+  chainLabel?: string;
+  fallbackCount?: number;
   missingLabel?: string;
   missingTone?: "working" | "warn";
 }
@@ -302,6 +304,11 @@ export function MarketOrgChartView({
                   {isPatrol && (
                     <span className="moc-tier-chip is-patrol">{en ? "Patrol" : "巡检"}</span>
                   )}
+                  {identMeta?.fallbackCount ? (
+                    <span className="moc-tier-chip is-backup" title={identMeta.chainLabel ?? identMeta.label}>
+                      {en ? `+${identMeta.fallbackCount}` : `+${identMeta.fallbackCount} 替补`}
+                    </span>
+                  ) : null}
                 </div>
                 <div className="moc-card-body">
                   {role && (
@@ -372,6 +379,11 @@ export function MarketOrgChartView({
             ) : (
               <span className="moc-focus-identity">{focusIdentity.label}</span>
             )
+          )}
+          {focusIdentity?.chainLabel && (
+            <span className="moc-focus-chain" title={focusIdentity.chainLabel}>
+              {en ? "Chain: " : "替补链："}{focusIdentity.chainLabel}
+            </span>
           )}
           {focusIdentity?.missingLabel && (
             <span className="moc-missing-inline" data-tone={focusIdentity.missingTone ?? "warn"}>

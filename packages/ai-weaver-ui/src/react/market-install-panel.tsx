@@ -1,65 +1,118 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { hasIdentityNamePlaceholder, resolveIdentityNameTemplate, summarizeSecretarySoul } from "@hikoo-core/ai-law-contracts";
-import {
-  AvatarBadge,
-  AvatarValuePreview,
-  isAvatarFieldPath,
-  resolveAvatarSrc,
-  shouldRenderAvatarPreview,
-} from "./avatar-badge.js";
+import { AvatarBadge, AvatarValuePreview, isAvatarFieldPath, resolveAvatarSrc, shouldRenderAvatarPreview } from "./avatar-badge.js";
 import { useUiBridge, useUiLocale } from "./bridge.js";
 import { Button } from "./controls.js";
 import { formatVortexError } from "./errors.js";
 import { DirectoryPickerField } from "./inputs.js";
-import { PaperSelect } from "./paper-select.js";
+import { PaperSelect, type PaperSelectOption } from "./paper-select.js";
 import { usePaperToast } from "./paper-toast.js";
 import { LightDialog } from "./surfaces.js";
 import { blocksMarketAdoption, marketPin, marketTypeName } from "./market-model.js";
 import { MarketPackageFields } from "./market-package-fields.js";
 import { MarketReleaseNotice } from "./market-release-notice.js";
-import { MarketOrgChartView } from "./market-org-chart-view.js";
+import { MarketOrgChartView, type MarketOrgMemberIdentityMeta } from "./market-org-chart-view.js";
 import {
-  sameMarketPin,
-  type MarketChange,
-  type MarketGroupTemplateSource,
-  type MarketInstaller,
-  type MarketInstallResult,
-  type MarketMergeChoice,
-  type MarketMergeFieldItem,
-  type MarketOptions,
-  type MarketPackage,
-  type MarketPin,
-  type MarketPluginRelease,
-  type MarketPreview,
-  type MarketPreviewRequest,
-  type MarketRelease,
-  type MarketTarget,
-  type MarketUpgradeItem,
+  buildNewBindChoiceForRoute, buildQuickModeBindings, clampMarketReasoningEffort, matchMarketModelScore, sameMarketPin,
+  type MarketChange, type MarketFallbackPolicy, type MarketGroupTemplateSource, type MarketIdentityHintView,
+  type MarketIdentitySelectionPlan, type MarketInstaller, type MarketInstallResult, type MarketLocalReadyIdentityOption,
+  type MarketLocalReadyRouteOption, type MarketMergeChoice, type MarketMergeFieldItem, type MarketOptions,
+  type MarketPackage, type MarketPin, type MarketPluginRelease, type MarketPreview, type MarketPreviewRequest,
+  type MarketRelease, type MarketTarget, type MarketTemplateIdentityBindingChoice, type MarketUpgradeItem,
 } from "./market-preview-model.js";
 
 const actionLabels = { create: "新建", reuse: "沿用", replace: "更新" };
 const actionLabelsEn = { create: "Create", reuse: "Reuse", replace: "Update" };
 
-const targetKindLabels: Record<string, string> = {
-  identity: "身份配置", "group-template": "项目组模板", secretary: "秘书配置",
-  skill: "Skill 技能", mcp: "MCP 工具", gateway: "网关配置", plugin: "插件",
+const targetKindLabels: Record<string, [string, string]> = {
+  identity: ["身份配置", "Identity"], "group-template": ["项目组模板", "Group template"],
+  secretary: ["秘书配置", "Secretary"], skill: ["Skill 技能", "Skill"],
+  mcp: ["MCP 工具", "MCP tool"], gateway: ["网关配置", "Gateway"], plugin: ["插件", "Plugin"],
 };
 
-const fieldLabelsByKind: Record<string, Record<string, string>> = {
-  identity: { id: "身份 ID", name: "显示名称", avatar: "头像", description: "说明", harness: "绑定本机 AI 引擎", model: "模型", reasoningEffort: "思考强度", accountId: "绑定官方账号", gateway: "模型网关", tools: "挂载工具与组合", systemPrompt: "系统提示词" },
-  gateway: { id: "网关 ID", name: "显示名称", description: "简介说明", protocol: "接入协议", upstreamUrl: "上游地址", authMode: "认证方式", authHeader: "鉴权请求头", authPrefix: "鉴权前缀", headers: "自定义请求头", defaultModel: "默认模型", models: "模型映射", timeoutMs: "超时时间", strategy: "调度策略", routes: "成员供应商路线", virtualModels: "虚拟模型目录", failover: "故障转移策略" },
-  mcp: { id: "MCP ID", name: "名称", description: "说明", transport: "传输方式", type: "传输方式", command: "可执行命令", args: "启动参数", cwd: "工作目录", env: "环境变量", url: "服务地址 URL", headers: "请求头" },
-  skill: { id: "Skill ID", name: "显示名称", description: "说明" },
-  "group-template": { id: "模板 ID", name: "模板名称", description: "模板说明", leadMemberId: "默认负责人", members: "成员岗位", rules: "默认组规矩", sharedTools: "全组共享工具" },
-  secretary: { id: "秘书 ID", name: "秘书名称", avatar: "秘书头像", bio: "一句话人设简介", description: "一句话人设简介", identity: "绑定标准 Hikoo 身份", identityId: "绑定标准 Hikoo 身份", soul: "风格与边界", memory: "初始记忆" },
+const FIELD_LABELS: Record<string, [string, string]> = {
+  id: ["本地 ID", "Local ID"], name: ["显示名称", "Display name"], avatar: ["头像", "Avatar"],
+  description: ["说明", "Description"], bio: ["一句话人设简介", "Short bio"], specVersion: ["规范版本", "Spec version"],
+  harness: ["绑定本机引擎", "Bound engine"], model: ["模型", "Model"], reasoningEffort: ["思考档位", "Reasoning effort"],
+  accountId: ["绑定官方账号", "Official account"], gateway: ["模型网关", "Model gateway"], tools: ["挂载工具", "Mounted tools"],
+  systemPrompt: ["系统提示词", "System prompt"], protocol: ["接入协议", "Protocol"], upstreamUrl: ["接口地址", "Endpoint URL"],
+  authMode: ["认证方式", "Auth mode"], authHeader: ["鉴权请求头", "Auth header"], authPrefix: ["鉴权前缀", "Auth prefix"],
+  headers: ["自定义请求头", "Custom headers"], defaultModel: ["默认模型", "Default model"], models: ["模型清单", "Models"],
+  timeoutMs: ["超时时间", "Timeout"], strategy: ["调度策略", "Strategy"], routes: ["供应商路线", "Provider routes"],
+  virtualModels: ["虚拟模型目录", "Virtual models"], failover: ["故障转移策略", "Failover policy"], transport: ["连接方式", "Transport"],
+  type: ["类型", "Type"], command: ["启动命令", "Command"], args: ["启动参数", "Arguments"],
+  cwd: ["工作目录", "Working directory"], env: ["环境变量", "Environment"], url: ["服务地址", "Service URL"],
+  leadMemberId: ["默认负责人", "Default lead"], members: ["成员岗位", "Team roles"], rules: ["默认组规矩", "Default group rules"],
+  sharedTools: ["全组共享工具", "Shared tools"], leadDispatchOnly: ["负责人仅调度不写代码", "Lead dispatch-only"],
+  allowNonLeadSecretaryContact: ["允许非负责人联系秘书", "Allow non-lead secretary contact"],
+  identity: ["绑定身份", "Bound identity"], identityId: ["绑定身份", "Bound identity"],
+  identityHint: ["推荐身份配置", "Recommended identity"], fallback: ["降级策略", "Fallback policy"],
+  "fallback.mode": ["降级模式", "Fallback mode"], "fallback.maxWaitHours": ["自动降级阈值", "Auto-fallback wait"],
+  fallbackIdentities: ["替补身份链", "Fallback identities"], fallbackIdentityHints: ["替补身份推荐配置", "Fallback hints"],
+  soul: ["风格与边界", "Style & boundaries"], memory: ["初始记忆", "Initial memory"],
+  dispatchOnly: ["仅调度不写代码", "Dispatch-only"], patrolIntervalMinutes: ["巡检间隔（分钟）", "Patrol interval (min)"],
+  patrol: ["定时巡检", "Scheduled patrol"], "patrol.enabled": ["开启定时巡检", "Patrol enabled"],
+  "patrol.memberId": ["巡检岗位", "Patrol role"], "patrol.intervalMinutes": ["巡检间隔（分钟）", "Patrol interval (min)"],
+  idleWatch: ["空转监控", "Idle watch"], "idleWatch.mode": ["空转监控模式", "Idle watch mode"],
+  "idleWatch.lanes": ["并行监控泳道", "Idle watch lanes"], recommendedGovernance: ["推荐治理设置", "Recommended governance"],
+  "recommendedGovernance.approvalMode": ["建议审批模式", "Approval mode"],
+  "recommendedGovernance.permissions": ["建议管控权限", "Governance permissions"],
+  "recommendedGovernance.permissions.groupOperations": ["管理项目组", "Manage groups"],
+  "recommendedGovernance.permissions.workspaceAndRepos": ["操作工作区与仓库", "Workspace & repos"],
+  "recommendedGovernance.permissions.channelsAndPlugins": ["管理渠道与插件", "Channels & plugins"],
+  role: ["岗位职责", "Role duty"], instructions: ["岗位指令", "Role instructions"],
+  mode: ["模式", "Mode"], maxWaitHours: ["等待阈值（小时）", "Max wait (hours)"],
+  categories: ["分类", "Categories"], tags: ["标签", "Tags"],
 };
-const fallbackFieldLabels: Record<string, string> = { id: "本地 ID", name: "显示名称", description: "说明", specVersion: "规范版本" };
 
-const targetKindName = (kind: string, en = false) => (en ? kind : (targetKindLabels[kind] ?? kind));
-const formatFieldLabel = (targetKind: string, path: string, en = false) => {
-  const clean = path.replace(/^\//, "");
-  return en ? clean : (fieldLabelsByKind[targetKind]?.[clean] ?? fallbackFieldLabels[clean] ?? clean);
+const ENUM_VALUE_LABELS: Record<string, [string, string]> = {
+  auto: ["自动降级", "Auto fallback"], prompt: ["人工确认", "Ask before fallback"],
+  "read-only": ["只读", "Read-only"], edits: ["允许编辑", "Edits"], "full-access": ["完全权限", "Full access"],
+  manual: ["手动逐条确认", "Manual approval"], "auto-routine": ["常规操作自动放行", "Auto-approve routine"], "auto-all": ["全部自动放行", "Auto-approve all"],
+  "api-key": ["API 密钥", "API Key"], subscription: ["账号订阅", "Subscription"], none: ["无需认证", "No auth"],
+  stdio: ["本机命令（stdio）", "Local command (stdio)"], http: ["远程服务（HTTP）", "Remote service (HTTP)"], sse: ["远程流（SSE）", "Remote stream (SSE)"],
 };
+
+const targetKindName = (kind: string, en = false) => targetKindLabels[kind]?.[en ? 1 : 0] ?? kind;
+
+export function formatMarketFieldLabel(_targetKind: string, rawPath: string, en = false): string {
+  const clean = rawPath.replace(/^\/+/, "").replace(/\//g, ".").replace(/\[([^\]]+)\]/g, ".$1");
+  const direct = FIELD_LABELS[clean];
+  if (direct) return direct[en ? 1 : 0];
+  const memberMatch = /^members\.([^.]+)(?:\.(.+))?$/.exec(clean);
+  if (memberMatch) {
+    const [, memberId, sub] = memberMatch;
+    if (!sub) return en ? `Role "${memberId}"` : `岗位「${memberId}」`;
+    const subLabel = formatMarketFieldLabel(_targetKind, sub, en);
+    return en ? `Role "${memberId}" · ${subLabel}` : `岗位「${memberId}」${subLabel}`;
+  }
+  const hintMatch = /^(fallbackIdentityHints|identityHint)\.([^.]+)(?:\.(.+))?$/.exec(clean);
+  if (hintMatch) {
+    const [, root, key, sub] = hintMatch;
+    if (root === "identityHint") {
+      const subLabel = FIELD_LABELS[key]?.[en ? 1 : 0] ?? key;
+      return en ? `Recommended identity · ${subLabel}` : `推荐身份·${subLabel}`;
+    }
+    const base = en ? `Fallback "${key}" hint` : `替补「${key}」推荐`;
+    return sub ? `${base} · ${FIELD_LABELS[sub]?.[en ? 1 : 0] ?? sub}` : base;
+  }
+  const parts = clean.split(".");
+  return parts.length > 1 ? parts.map((p) => FIELD_LABELS[p]?.[en ? 1 : 0] ?? p).join(" · ") : clean;
+}
+
+function formatFallbackPolicy(policy: MarketFallbackPolicy | undefined, en: boolean): string | undefined {
+  if (!policy?.mode && policy?.maxWaitHours === undefined) return undefined;
+  const hrs = policy.maxWaitHours !== undefined && policy.maxWaitHours > 0 ? policy.maxWaitHours : undefined;
+  if (policy.mode === "prompt") {
+    return hrs ? (en ? `Ask before fallback · after ${hrs}h` : `超 ${hrs}h 提示人工确认降级`) : (en ? "Ask before fallback" : "人工确认降级");
+  }
+  if (hrs) return en ? `Auto fallback · after ${hrs}h` : `超 ${hrs}h 自动降级`;
+  return en ? "Auto fallback" : "自动降级";
+}
+
+function formatHintBrief(hint: MarketIdentityHintView | undefined): string | undefined {
+  return hint ? ([hint.model, hint.reasoningEffort].filter(Boolean).join(" · ") || hint.harness) : undefined;
+}
 
 function targetKindForPackageType(type: string): string {
   switch (type) {
@@ -80,7 +133,7 @@ function summarizeLocalChanges(changes: readonly MarketChange[], en: boolean): s
   const parts = en
     ? [created > 0 && `create ${created}`, replaced > 0 && `update ${replaced}`, reused > 0 && `reuse ${reused}`].filter(Boolean)
     : [created > 0 && `新建 ${created} 项`, replaced > 0 && `更新 ${replaced} 项`, reused > 0 && `复用 ${reused} 项`].filter(Boolean);
-  return en ? `This action will ${parts.join(", ")} local item(s) (view details)` : `本次将在本机${parts.join("、")}配置（查看写入明细）`;
+  return en ? `Local writes: ${parts.join(", ")}` : `本机写入变更：${parts.join("、")}`;
 }
 
 function DlRows({ rows }: { rows: ReadonlyArray<[string, ReactNode] | null | false | "" | undefined> }) {
@@ -91,65 +144,95 @@ function DlRows({ rows }: { rows: ReadonlyArray<[string, ReactNode] | null | fal
   );
 }
 
-function PluginReleaseDetails({ release, en }: { release: MarketPluginRelease; en: boolean }) {
-  const action = { install: "安装", upgrade: "升级", reinstall: "重新安装", "downgrade-blocked": "已阻止降级" };
+function ReadableTextBlock({ text }: { text: string }) {
+  const blocks = text.trim().split(/\n{2,}/).map((b) => b.trim()).filter(Boolean);
   return (
-    <DlRows
-      rows={[
-        [en ? "Plugin" : "原生插件", <><code>{release.pluginId}</code> · {release.version}</>],
-        [en ? "Platform" : "目标平台", `${release.target} · ${release.targetCompatible ? (en ? "Compatible" : "兼容") : (en ? "Incompatible" : "不兼容")}`],
-        release.action && [en ? "Action" : "本次操作", en ? release.action : action[release.action]],
-        release.activeVersion && [en ? "Active version" : "本机活动版本", `${release.activeVersion} ${release.activeTarget ?? ""}`.trim()],
-        release.activeSha256 && [en ? "Active archive SHA-256" : "本机活动归档 SHA-256", <code>{release.activeSha256}</code>],
-        [en ? "Archive SHA-256" : "归档 SHA-256", <code>{release.archiveSha256}</code>],
-        release.publisherFingerprint && [en ? "Publisher fingerprint" : "发布者指纹", <code>{release.publisherFingerprint}</code>],
-        [en ? "Signature" : "宿主验签", release.signatureValid ? (en ? "Verified" : "通过") : (en ? "Failed" : "失败")],
-      ]}
-    />
+    <div className="market-readable-prose">
+      {blocks.map((block, idx) => {
+        const lines = block.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+        if (lines.length > 0 && lines.every((l) => /^[-*•]\s+|^\d+[.)]\s+/.test(l))) {
+          return <ul key={idx} className="market-readable-list">{lines.map((line, li) => <li key={li}>{line.replace(/^[-*•]\s+|^\d+[.)]\s+/, "")}</li>)}</ul>;
+        }
+        if (lines.length === 1 && /^#{1,4}\s+/.test(lines[0])) return <h4 key={idx} className="market-readable-heading">{lines[0].replace(/^#{1,4}\s+/, "")}</h4>;
+        return <p key={idx}>{lines.join("\n")}</p>;
+      })}
+    </div>
   );
 }
 
-function showValue(value: unknown, en = false): string {
-  if (value === undefined) return en ? "Not set" : "未设置";
-  return typeof value === "string" ? value : JSON.stringify(value, null, 2);
+function renderFieldDiffValue(value: unknown, fieldPath: string, displayName: string | undefined, en: boolean, depth = 0): ReactNode {
+  if (shouldRenderAvatarPreview(value, fieldPath)) return <AvatarValuePreview value={value} name={displayName} en={en} />;
+  if (value === undefined || value === null || value === "") return <span className="market-diff-muted">{en ? "Not set" : "未设置"}</span>;
+  if (typeof value === "boolean") return <span className="market-diff-text">{value ? (en ? "Enabled" : "已开启") : (en ? "Disabled" : "已关闭")}</span>;
+  if (typeof value === "number") return <span className="market-diff-text market-num">{/maxWaitHours/i.test(fieldPath) ? (en ? `${value}h` : `${value} 小时`) : String(value)}</span>;
+  if (typeof value === "string") {
+    const enumHit = ENUM_VALUE_LABELS[value];
+    if (enumHit && /(mode|authMode|transport|permission|approval)/i.test(fieldPath)) return <span className="market-diff-text">{enumHit[en ? 1 : 0]}</span>;
+    return <span className="market-diff-text">{value}</span>;
+  }
+  if (Array.isArray(value)) {
+    if (value.length === 0) return <span className="market-diff-muted">{en ? "None" : "无"}</span>;
+    const simpleItems = value.map((item) => {
+      if (typeof item === "string" || typeof item === "number") return String(item);
+      if (item && typeof item === "object" && !Array.isArray(item)) {
+        const rec = item as Record<string, unknown>;
+        if (typeof rec.kind === "string" && typeof rec.id === "string") return `${rec.kind.toUpperCase()} · ${rec.id}`;
+        if (typeof rec.name === "string") return rec.name;
+        if (typeof rec.id === "string") return rec.id;
+      }
+      return null;
+    });
+    if (simpleItems.every((s): s is string => s !== null)) {
+      return <div className="market-diff-chips">{simpleItems.map((label, i) => <span key={i} className="market-diff-chip">{label}</span>)}</div>;
+    }
+  }
+  if (depth < 2 && typeof value === "object" && !Array.isArray(value)) {
+    const entries = Object.entries(value as Record<string, unknown>).filter(([, v]) => v !== undefined);
+    if (entries.length > 0 && entries.length <= 8) {
+      return (
+        <dl className="market-diff-kv">
+          {entries.map(([k, v]) => (
+            <div key={k} className="market-diff-kv-row"><dt>{formatMarketFieldLabel("", k, en)}</dt><dd>{renderFieldDiffValue(v, `${fieldPath}.${k}`, displayName, en, depth + 1)}</dd></div>
+          ))}
+        </dl>
+      );
+    }
+  }
+  return <pre className="market-diff-code">{JSON.stringify(value, null, 2)}</pre>;
 }
 
-function renderFieldDiffValue(value: unknown, fieldPath: string, displayName: string | undefined, en: boolean) {
-  return shouldRenderAvatarPreview(value, fieldPath)
-    ? <AvatarValuePreview value={value} name={displayName} en={en} />
-    : <pre>{showValue(value, en)}</pre>;
+function PluginReleaseDetails({ release, en }: { release: MarketPluginRelease; en: boolean }) {
+  const action = { install: "安装", upgrade: "升级", reinstall: "重新安装", "downgrade-blocked": "已阻止降级" };
+  return <DlRows rows={[
+    [en ? "Plugin" : "原生插件", <><code>{release.pluginId}</code> · v{release.version}</>],
+    [en ? "Platform" : "目标平台", `${release.target} · ${release.targetCompatible ? (en ? "Compatible" : "兼容") : (en ? "Incompatible" : "不兼容")}`],
+    release.action && [en ? "Action" : "本次操作", en ? release.action : action[release.action]],
+    release.activeVersion && [en ? "Active version" : "本机活动版本", `v${release.activeVersion} ${release.activeTarget ?? ""}`.trim()],
+    release.activeSha256 && [en ? "Active archive SHA-256" : "本机归档校验", <code>{release.activeSha256}</code>],
+    [en ? "Archive SHA-256" : "归档校验", <code>{release.archiveSha256}</code>],
+    release.publisherFingerprint && [en ? "Publisher fingerprint" : "发布者指纹", <code>{release.publisherFingerprint}</code>],
+    [en ? "Signature" : "宿主验签", release.signatureValid ? (en ? "Verified" : "通过") : (en ? "Failed" : "失败")],
+  ]} />;
 }
 
 function ChangeRow({ change, pkgName, en }: { change: MarketChange; pkgName?: string; en: boolean }) {
-  const kindLabel = targetKindName(change.target.kind, en);
   const title = pkgName && pkgName !== change.target.id ? `${pkgName}（${change.target.id}）` : change.target.id;
   const avatarLabel = pkgName || change.target.id;
   return (
-    <li>
-      <span className="market-change-action">{(en ? actionLabelsEn : actionLabels)[change.action]}</span> {kindLabel} <code>{title}</code>
+    <li className="market-change-item">
+      <div className="market-change-head"><span className="market-change-action">{(en ? actionLabelsEn : actionLabels)[change.action]}</span><span>{targetKindName(change.target.kind, en)}</span> <code>{title}</code></div>
       {change.fields.length > 0 && (
-        <details>
-          <summary>{en ? `Fields written (${change.fields.length})` : `写入字段（${change.fields.length} 项）`}</summary>
-          <table className="market-diff">
-            <thead><tr><th>{en ? "Field" : "配置项"}</th><th>{en ? "Value" : "将写入的值"}</th></tr></thead>
-            <tbody>
-              {change.fields.map((field) => (
-                <tr key={field.path}>
-                  <th>{formatFieldLabel(change.target.kind, field.path, en)}</th>
-                  <td>{renderFieldDiffValue(field.after, field.path, avatarLabel, en)}</td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </details>
+        <table className="market-diff">
+          <thead><tr><th>{en ? "Field" : "配置项"}</th><th>{en ? "Value" : "将写入的值"}</th></tr></thead>
+          <tbody>{change.fields.map((field) => <tr key={field.path}><th>{formatMarketFieldLabel(change.target.kind, field.path, en)}</th><td>{renderFieldDiffValue(field.after, field.path, avatarLabel, en)}</td></tr>)}</tbody>
+        </table>
       )}
     </li>
   );
 }
 
 function OverwriteCard({ change, pkgName, confirmed, onConfirm, onKeepExisting, onSaveAsNewCopy, en }: {
-  change: MarketChange; pkgName?: string; confirmed: boolean; onConfirm: () => void;
-  onKeepExisting?: () => void; onSaveAsNewCopy?: () => void; en: boolean;
+  change: MarketChange; pkgName?: string; confirmed: boolean; onConfirm: () => void; onKeepExisting?: () => void; onSaveAsNewCopy?: () => void; en: boolean;
 }) {
   const kindLabel = targetKindName(change.target.kind, en);
   const displayName = pkgName && pkgName !== change.target.id ? `${pkgName}（${change.target.id}）` : change.target.id;
@@ -158,40 +241,21 @@ function OverwriteCard({ change, pkgName, confirmed, onConfirm, onKeepExisting, 
     <div className="market-overwrite-card">
       <div className="market-overwrite-head">
         <strong>{en ? `Existing ${kindLabel}: ${displayName}` : `本机已有同名${kindLabel}「${displayName}」`}</strong>
-        {change.fields.length > 0 && (
-          <span className="market-overwrite-count">
-            {en ? `${change.fields.length} field(s) differ` : `有 ${change.fields.length} 项配置不同`}
-          </span>
-        )}
+        {change.fields.length > 0 && <span className="market-overwrite-count">{en ? `${change.fields.length} field(s) differ` : `有 ${change.fields.length} 项配置不同`}</span>}
       </div>
       {change.fields.length > 0 && (
         <table className="market-diff">
           <thead><tr><th>{en ? "Field" : "配置项"}</th><th>{en ? "Current local value" : "本机当前"}</th><th>{en ? "After update" : "更新后"}</th></tr></thead>
-          <tbody>
-            {change.fields.map((field) => (
-              <tr key={field.path}>
-                <th>{formatFieldLabel(change.target.kind, field.path, en)}</th>
-                <td>{renderFieldDiffValue(field.before, field.path, avatarLabel, en)}</td>
-                <td>{renderFieldDiffValue(field.after, field.path, avatarLabel, en)}</td>
-              </tr>
-            ))}
-          </tbody>
+          <tbody>{change.fields.map((field) => (
+            <tr key={field.path}><th>{formatMarketFieldLabel(change.target.kind, field.path, en)}</th><td>{renderFieldDiffValue(field.before, field.path, avatarLabel, en)}</td><td>{renderFieldDiffValue(field.after, field.path, avatarLabel, en)}</td></tr>
+          ))}</tbody>
         </table>
       )}
       <div className="market-overwrite-actions">
-        {change.confirmationId && (
-          <label className="market-check market-overwrite-confirm">
-            <input type="checkbox" checked={confirmed} onChange={onConfirm} />
-            <span>{en ? `Update local "${displayName}" with the new settings above` : `更新本机「${displayName}」为上述新配置`}</span>
-          </label>
-        )}
+        {change.confirmationId && <label className="market-check market-overwrite-confirm"><input type="checkbox" checked={confirmed} onChange={onConfirm} /><span>{en ? `Update local "${displayName}" with the new settings above` : `更新本机「${displayName}」为上述新配置`}</span></label>}
         <div className="market-overwrite-buttons">
           {onKeepExisting && <Button size="small" variant="quiet" onClick={onKeepExisting}>{en ? "Keep existing local config" : "保留本机现有配置（不修改）"}</Button>}
-          {onSaveAsNewCopy && change.suggestedLocalId && (
-            <Button size="small" variant="primary" onClick={onSaveAsNewCopy}>
-              {en ? `Save as new copy (${change.suggestedLocalId})` : `另存为新副本（${change.suggestedLocalId}）`}
-            </Button>
-          )}
+          {onSaveAsNewCopy && change.suggestedLocalId && <Button size="small" variant="primary" onClick={onSaveAsNewCopy}>{en ? `Save as new copy (${change.suggestedLocalId})` : `另存为新副本（${change.suggestedLocalId}）`}</Button>}
         </div>
       </div>
     </div>
@@ -199,22 +263,17 @@ function OverwriteCard({ change, pkgName, confirmed, onConfirm, onKeepExisting, 
 }
 
 function ConflictChoiceCard({ item, conflicts, selectedChoices, onSelectChoice, en }: {
-  item: MarketUpgradeItem; conflicts: readonly MarketMergeFieldItem[];
-  selectedChoices: Readonly<Record<string, MarketMergeChoice>> | undefined;
-  onSelectChoice: (fieldId: string, choice: MarketMergeChoice) => void; en: boolean;
+  item: MarketUpgradeItem; conflicts: readonly MarketMergeFieldItem[]; selectedChoices: Readonly<Record<string, MarketMergeChoice>> | undefined; onSelectChoice: (fieldId: string, choice: MarketMergeChoice) => void; en: boolean;
 }) {
   const targetKind = targetKindForPackageType(item.type);
   const displayName = item.name && item.name !== item.localId ? `${item.name}（${item.localId}）` : item.localId;
   return (
     <div className="market-conflict-card">
-      <div className="market-overwrite-head">
-        <strong>{displayName}</strong>
-        <span className="market-overwrite-count">{en ? `${conflicts.length} conflict(s) to resolve` : `${conflicts.length} 项字段冲突待选择`}</span>
-      </div>
+      <div className="market-overwrite-head"><strong>{displayName}</strong><span className="market-overwrite-count">{en ? `${conflicts.length} conflict(s) to resolve` : `${conflicts.length} 项字段冲突待选择`}</span></div>
       <div className="market-conflict-fields">
         {conflicts.map((field) => {
           const currentChoice = selectedChoices?.[field.id] ?? field.defaultChoice ?? undefined;
-          const label = formatFieldLabel(targetKind, field.path, en);
+          const label = formatMarketFieldLabel(targetKind, field.path, en);
           const groupName = `market-conflict-${item.packageId}-${field.id}`;
           return (
             <div key={field.id} className="market-conflict-field">
@@ -230,14 +289,8 @@ function ConflictChoiceCard({ item, conflicts, selectedChoices, onSelectChoice, 
                 </div>
               </div>
               <div className="market-conflict-compare">
-                <div className="market-conflict-col">
-                  <span className="market-conflict-col-title">{en ? "Current local" : "本机当前"}</span>
-                  <div className="market-conflict-col-val">{renderFieldDiffValue(field.local, field.path, displayName, en)}</div>
-                </div>
-                <div className="market-conflict-col">
-                  <span className="market-conflict-col-title">{en ? "Market new" : "市场新版"}</span>
-                  <div className="market-conflict-col-val">{renderFieldDiffValue(field.upstream, field.path, displayName, en)}</div>
-                </div>
+                <div className="market-conflict-col"><span className="market-conflict-col-title">{en ? "Current local" : "本机当前"}</span><div className="market-conflict-col-val">{renderFieldDiffValue(field.local, field.path, displayName, en)}</div></div>
+                <div className="market-conflict-col"><span className="market-conflict-col-title">{en ? "Market new" : "市场新版"}</span><div className="market-conflict-col-val">{renderFieldDiffValue(field.upstream, field.path, displayName, en)}</div></div>
               </div>
             </div>
           );
@@ -247,305 +300,386 @@ function ConflictChoiceCard({ item, conflicts, selectedChoices, onSelectChoice, 
   );
 }
 
-function BlueprintToolsRow({ label, tools, resolveName }: {
-  label: string;
-  tools: ReadonlyArray<{ kind: string; id: string }>;
-  resolveName: (tool: { kind: string; id: string }) => string;
-}) {
+function BlueprintToolsRow({ label, tools, resolveName }: { label: string; tools: ReadonlyArray<{ kind: string; id: string }>; resolveName: (tool: { kind: string; id: string }) => string }) {
   if (!tools.length) return null;
   return (
     <div className="market-blueprint-tools">
-      <span className="market-blueprint-tools-label">{label}</span>
+      {label && <span className="market-blueprint-tools-label">{label}</span>}
       {tools.map((tool) => <span key={`${tool.kind}:${tool.id}`} className="market-blueprint-tool-tag">{resolveName(tool)}</span>)}
     </div>
   );
 }
 
-function TemplateBlueprintOverview({ preview, en }: { preview: MarketPreview; en: boolean }) {
-  const [groupViewMode, setGroupViewMode] = useState<"chart" | "list">("chart");
-  const target = preview.target;
-  const packageByTargetKey = new Map<string, MarketPackage>();
-  const packageBySlug = new Map<string, MarketPackage>();
-  for (const pkg of preview.packages) {
-    for (const t of pkg.targets) packageByTargetKey.set(`${t.kind}:${t.id}`, pkg);
-    const slug = pkg.id.includes("/") ? pkg.id.slice(pkg.id.indexOf("/") + 1) : pkg.id;
-    packageBySlug.set(`${pkg.type}:${slug}`, pkg);
-  }
-  const resolveToolName = (tool: { kind: string; id: string }) =>
-    (packageByTargetKey.get(`${tool.kind}:${tool.id}`) ?? packageBySlug.get(`${tool.kind}:${tool.id}`))?.name ?? tool.id;
+interface SeatVisualExtra { isLead?: boolean; isPatrol?: boolean; isDynamicName?: boolean; tools?: { kind: string; id: string }[]; instructions?: string }
+interface UnifiedSeatRow {
+  seatKey: string; seatName: string; seatRole?: string; fallbackPolicy?: MarketFallbackPolicy; allOmitted?: boolean;
+  entries: Array<{ key: string; depMarketId?: string; name: string; role: "primary" | "fallback"; hint?: MarketIdentityHintView; upgradeDiff?: string; effectiveChoice?: MarketTemplateIdentityBindingChoice }>;
+}
 
-  if (target.groupSource) {
-    const group = target.groupSource;
-    const leadMember = group.members.find((m) => m.id === group.leadMemberId);
-    const patrolMember = group.patrol?.memberId ? group.members.find((m) => m.id === group.patrol?.memberId) : undefined;
-    const resolveMemberIdentity = (member: { identity?: string; harness?: string }) => {
-      const identPkg = member.identity ? (packageByTargetKey.get(`identity:${member.identity}`) ?? packageBySlug.get(`identity_template:${member.identity}`)) : undefined;
-      const effectiveIdentId = identPkg?.targets[0]?.id ?? member.identity;
-      const identDisplay = identPkg
-        ? `${identPkg.name}（${effectiveIdentId}）`
-        : effectiveIdentId || member.harness;
-      return identDisplay ? { label: identDisplay, name: identPkg?.name } : undefined;
+function routeDisplayName(route: MarketLocalReadyRouteOption, en: boolean): string {
+  if (route.supply.mode === "gateway") return `${route.harnessName} · ${route.gatewayName ?? route.supply.gatewayId}`;
+  if (route.supply.mode === "account") return `${route.harnessName} · ${route.supply.accountId}`;
+  return en ? `${route.harnessName} (Native)` : `${route.harnessName}（原生）`;
+}
+
+function findRouteForChoice(routes: readonly MarketLocalReadyRouteOption[], choice: Extract<MarketTemplateIdentityBindingChoice, { mode: "new-bind" }>): MarketLocalReadyRouteOption | undefined {
+  return routes.find((r) => {
+    if (r.harnessId !== choice.harnessId) return false;
+    const s = choice.supply;
+    if (!s) return r.supply.mode === "native";
+    if (s.mode !== r.supply.mode) return false;
+    if (s.mode === "gateway" && r.supply.mode === "gateway") return s.gatewayId === r.supply.gatewayId;
+    if (s.mode === "account" && r.supply.mode === "account") return s.accountId === r.supply.accountId;
+    return true;
+  });
+}
+
+function formatIdentityChoiceSummary(
+  choice: MarketTemplateIdentityBindingChoice,
+  ident: MarketIdentitySelectionPlan["identities"][number],
+  localById: ReadonlyMap<string, MarketLocalReadyIdentityOption>,
+  routes: readonly MarketLocalReadyRouteOption[],
+  hasFallback: boolean,
+  en: boolean,
+): { tone: "ok" | "working" | "waiting" | "idle"; label: string; note?: string } {
+  if (choice.mode === "omit") return { tone: "idle", label: en ? "Omitted" : "不拉取" };
+  if (choice.mode === "use-existing") {
+    const local = localById.get(choice.localId);
+    const rank = ident.rankedLocalIdentities.find((r) => r.localId === choice.localId);
+    const localLabel = local?.name || choice.localId;
+    let note: string | undefined;
+    if (rank?.tier === "same-model-diff") {
+      const rec = rank.recommendedEffort ?? ident.hint?.reasoningEffort ?? "-";
+      note = [
+        en ? "Same model" : "同模型",
+        !rank.sameEngine && (en ? "diff engine" : "异引擎"),
+        !rank.exactEffortMatch && local?.reasoningEffort && (en ? `effort ${local.reasoningEffort} (rec ${rec})` : `思考 ${local.reasoningEffort}（推荐 ${rec}）`),
+      ].filter(Boolean).join(" · ");
+    } else if (rank?.tier === "other-ready" && local?.model) {
+      note = en ? `Substitute · ${local.model}` : `平替 · ${local.model}`;
+    } else if (local?.model) {
+      note = [local.model, local.reasoningEffort].filter(Boolean).join(" · ");
+    }
+    return { tone: "ok", label: en ? `Reuse "${localLabel}"` : `复用「${localLabel}」`, note };
+  }
+  if (choice.mode === "new-bind") {
+    const route = findRouteForChoice(routes, choice);
+    const routeText = route ? routeDisplayName(route, en) : choice.harnessId;
+    const modelText = choice.modelChoice?.mode === "explicit" ? choice.modelChoice.model : undefined;
+    const recEffort = ident.hint?.reasoningEffort;
+    const effortNote = choice.reasoningEffortChoice && recEffort && choice.reasoningEffortChoice.toLowerCase() !== recEffort.toLowerCase()
+      ? (en ? `effort ${choice.reasoningEffortChoice} (rec ${recEffort})` : `思考 ${choice.reasoningEffortChoice} · 推荐 ${recEffort}`)
+      : choice.reasoningEffortChoice ?? undefined;
+    return { tone: "working", label: en ? `New & bind · ${routeText}` : `直绑 ${routeText}`, note: [modelText, effortNote].filter(Boolean).join(" · ") || undefined };
+  }
+  return {
+    tone: "waiting",
+    label: hasFallback ? (en ? "Pending (auto-fallback until set up)" : "暂留待配（未配置时自动降级）") : (en ? "Pending setup" : "暂留待配"),
+    note: formatHintBrief(ident.hint),
+  };
+}
+
+function SeatIdentitySection({ title, plan, staticSeats, seatExtras, options, onChange, interactive, previewReady = true, en, resolveToolName, orgChartNode }: {
+  title: string; plan?: MarketIdentitySelectionPlan; staticSeats?: UnifiedSeatRow[]; seatExtras?: ReadonlyMap<string, SeatVisualExtra>;
+  options: MarketOptions; onChange: (next: MarketOptions) => void; interactive: boolean; previewReady?: boolean; en: boolean;
+  resolveToolName: (tool: { kind: string; id: string }) => string; orgChartNode?: ReactNode;
+}) {
+  const [viewMode, setViewMode] = useState<"cards" | "chart">("cards");
+  const [expandedKey, setExpandedKey] = useState<string | null>(null);
+  const localById = useMemo(() => new Map((plan?.localReadyIdentities ?? []).map((item) => [item.localId, item])), [plan?.localReadyIdentities]);
+  const identByDep = useMemo(() => new Map((plan?.identities ?? []).map((item) => [item.depMarketId, item])), [plan?.identities]);
+  const resolveChoice = (depId: string, fallback: MarketTemplateIdentityBindingChoice) => options.identityBindings?.[depId] ?? fallback;
+  const setBinding = (depId: string, choice: MarketTemplateIdentityBindingChoice) => onChange({ ...options, identityBindings: { ...options.identityBindings, [depId]: choice } });
+
+  const counts = useMemo(() => {
+    if (!plan) return null;
+    let ready = 0; let pending = 0; let omitted = 0;
+    for (const item of plan.identities) {
+      const c = resolveChoice(item.depMarketId, item.effectiveChoice);
+      if (c.mode === "use-existing" || c.mode === "new-bind") ready += 1;
+      else if (c.mode === "omit") omitted += 1;
+      else pending += 1;
+    }
+    return { ready, pending, omitted };
+  }, [plan, options.identityBindings]);
+
+  const activeQuickMode = useMemo<"all" | "local-only" | null>(() => {
+    if (!plan || plan.identities.length === 0) return null;
+    if (plan.identities.every((i) => resolveChoice(i.depMarketId, i.effectiveChoice).mode !== "omit")) return "all";
+    const localOnlyMap = buildQuickModeBindings(plan, "local-only");
+    return plan.identities.every((i) => resolveChoice(i.depMarketId, i.effectiveChoice).mode === localOnlyMap[i.depMarketId]?.mode) ? "local-only" : null;
+  }, [plan, options.identityBindings]);
+
+  const unifiedSeats: UnifiedSeatRow[] = useMemo(() => {
+    if (plan?.seats.length) {
+      return plan.seats.map((s) => ({
+        seatKey: s.seatKey, seatName: s.seatName, seatRole: s.seatRole, fallbackPolicy: s.fallbackPolicy, allOmitted: s.allOmitted,
+        entries: s.entries.map((e) => ({ key: `${s.seatKey}:${e.depMarketId}`, depMarketId: e.depMarketId, name: e.name, role: e.role, hint: e.hint, upgradeDiff: e.upgradeDiff, effectiveChoice: e.effectiveChoice })),
+      }));
+    }
+    return staticSeats ?? [];
+  }, [plan?.seats, staticSeats]);
+
+  const renderPicker = (ident: MarketIdentitySelectionPlan["identities"][number], activeChoice: MarketTemplateIdentityBindingChoice) => {
+    if (!plan) return null;
+    const mode = activeChoice.mode === "install-new" ? "pending" : activeChoice.mode;
+    const routes = plan.localReadyRoutes;
+    const rankedIds = new Set(ident.rankedLocalIdentities.map((r) => r.localId));
+    const orderedLocal = [
+      ...ident.rankedLocalIdentities.map((rank) => ({ local: localById.get(rank.localId), rank })).filter((x): x is { local: MarketLocalReadyIdentityOption; rank: NonNullable<typeof x.rank> } => Boolean(x.local)),
+      ...plan.localReadyIdentities.filter((l) => !rankedIds.has(l.localId)).map((local) => ({ local, rank: undefined })),
+    ];
+    const localSelectOptions: PaperSelectOption[] = orderedLocal.map(({ local, rank }) => {
+      const rec = rank?.recommendedEffort ?? ident.hint?.reasoningEffort ?? "-";
+      const tierLabel = rank?.tier === "same-origin" ? (en ? "Same source" : "同来源")
+        : rank?.tier === "same-model-exact" ? (en ? "Same model" : "同模型")
+          : rank?.tier === "same-model-diff"
+            ? (en ? `Same model${rank.sameEngine ? "" : " · diff engine"}${!rank.exactEffortMatch && local.reasoningEffort ? ` · ${local.reasoningEffort} (rec ${rec})` : ""}`
+              : `同模型${rank.sameEngine ? "" : " · 异引擎"}${!rank.exactEffortMatch && local.reasoningEffort ? ` · 思考 ${local.reasoningEffort}（推荐 ${rec}）` : ""}`)
+            : (en ? "Other ready" : "其他本机可用");
+      return { value: local.localId, label: local.name || local.localId, description: [tierLabel, local.harnessId, local.model, local.reasoningEffort].filter(Boolean).join(" · ") };
+    });
+
+    const selectedRoute = mode === "new-bind"
+      ? findRouteForChoice(routes, activeChoice as Extract<MarketTemplateIdentityBindingChoice, { mode: "new-bind" }>)
+      : (ident.defaultNewBind ? routes.find((r) => r.routeKey === ident.defaultNewBind?.routeKey) : undefined) ?? routes[0];
+    const switchMode = (nextMode: "use-existing" | "new-bind" | "pending" | "omit") => {
+      if (nextMode === "pending" || nextMode === "omit") { setBinding(ident.depMarketId, { mode: nextMode }); return; }
+      if (nextMode === "use-existing") {
+        const firstId = activeChoice.mode === "use-existing" ? activeChoice.localId : orderedLocal[0]?.local.localId;
+        if (firstId) setBinding(ident.depMarketId, { mode: "use-existing", localId: firstId });
+        return;
+      }
+      if (selectedRoute) {
+        const prefModel = ident.defaultNewBind?.routeKey === selectedRoute.routeKey ? ident.defaultNewBind.model : undefined;
+        setBinding(ident.depMarketId, buildNewBindChoiceForRoute(selectedRoute, ident.hint, prefModel));
+      }
     };
-    const resolveMemberDisplayName = (member: MarketGroupTemplateSource["members"][number]) => {
-      if (member.resolvedName?.trim()) return member.resolvedName.trim();
-      const raw = member.overrideName?.trim() || member.name;
-      const identName = resolveMemberIdentity(member)?.name;
-      return resolveIdentityNameTemplate(raw, identName, [member.identity, member.harness, member.id]) || member.id;
-    };
-    const resolvedMembers = group.members.map((member) => ({
-      ...member,
-      name: resolveMemberDisplayName(member),
-      isDynamicName: hasIdentityNamePlaceholder(member.overrideName?.trim() || member.name),
+
+    const newBindChoice = mode === "new-bind" ? activeChoice as Extract<MarketTemplateIdentityBindingChoice, { mode: "new-bind" }> : undefined;
+    const currentModelId = newBindChoice?.modelChoice?.mode === "explicit" ? newBindChoice.modelChoice.model : "";
+    const sortedModels = selectedRoute ? [...selectedRoute.models].sort((a, b) => matchMarketModelScore(b.id, ident.hint?.model) - matchMarketModelScore(a.id, ident.hint?.model)) : [];
+    const modelSelectOptions: PaperSelectOption[] = sortedModels.map((m) => ({
+      value: m.id,
+      label: m.label && m.label !== m.id ? `${m.label} (${m.id})` : m.id,
+      description: matchMarketModelScore(m.id, ident.hint?.model) > 0 ? (en ? "Recommended same model" : "模板推荐同款") : undefined,
     }));
-    const leadDisplayName = leadMember ? resolveMemberDisplayName(leadMember) : undefined;
-    const patrolDisplayName = patrolMember ? resolveMemberDisplayName(patrolMember) : undefined;
+    const activeModelObj = selectedRoute?.models.find((m) => m.id === currentModelId);
+    const effectiveEfforts = activeModelObj ? activeModelObj.supportedEfforts : selectedRoute?.engineEfforts;
+    const effortClamp = clampMarketReasoningEffort(ident.hint?.reasoningEffort, effectiveEfforts);
+    const currentEffort = newBindChoice?.reasoningEffortChoice ?? "";
+
     return (
-      <section className="market-blueprint" aria-label={en ? "Group template contents" : "项目组模板内容预览"}>
-        <div className="market-blueprint-head-row">
-          <h3>{en ? "Template contents" : "模板内容预览"}</h3>
-          {group.members.length > 0 && (
-            <div className="moc-view-switch" role="tablist" aria-label={en ? "Group preview mode" : "架构预览视图"}>
-              {(["chart", "list"] as const).map((mode) => (
-                <button key={mode} type="button" role="tab" aria-selected={groupViewMode === mode}
-                  className={`moc-view-tab${groupViewMode === mode ? " is-active" : ""}`} onClick={() => setGroupViewMode(mode)}>
-                  {mode === "chart" ? (en ? "Org Chart" : "架构图") : (en ? "Role List" : "岗位清单")}
-                </button>
-              ))}
-            </div>
-          )}
+      <div className="market-binding-picker" data-binding-picker={ident.depMarketId}>
+        {ident.usedBySeats.length > 1 && (
+          <p className="market-binding-shared-note">{en ? `Shared by ${ident.usedBySeats.length} roles — updates apply across all.` : `共 ${ident.usedBySeats.length} 个岗位共用此身份，更改后同步生效。`}</p>
+        )}
+        <div className="market-binding-modes" role="radiogroup" aria-label={en ? "Placement mode" : "选择落点方式"}>
+          {([
+            ["use-existing", en ? "Reuse local" : "复用本机身份", orderedLocal.length === 0],
+            ["new-bind", en ? "New & bind engine" : "新建并直绑", routes.length === 0],
+            ["pending", en ? "Pending setup" : "暂留待配", false],
+            ["omit", en ? "Do not fetch" : "不拉取", false],
+          ] as const).map(([m, lbl, empty]) => (
+            <button key={m} type="button" role="radio" aria-checked={mode === m} disabled={!interactive || (empty && mode !== m)}
+              className={`market-binding-mode-btn${mode === m ? " is-active" : ""}`} onClick={() => switchMode(m)}>{lbl}</button>
+          ))}
         </div>
-        {group.description && <div className="market-blueprint-block"><span className="market-blueprint-label">{en ? "Description" : "模板简介"}</span><p className="market-blueprint-text">{group.description}</p></div>}
-        <div className="market-blueprint-meta">
-          {leadMember && (
-            <span className="market-blueprint-pill">
-              {en ? "Lead: " : "默认负责人："}{leadDisplayName}
+        {mode === "use-existing" && (
+          <div className="market-binding-body">
+            {orderedLocal.length > 0 ? (
+              <PaperSelect size="small" block allowEmpty={false} searchable={orderedLocal.length >= 6} disabled={!interactive}
+                label={en ? "Local identity" : "选择本机身份"} options={localSelectOptions}
+                values={activeChoice.mode === "use-existing" ? [activeChoice.localId] : []}
+                onChange={(vals) => { if (vals[0]) setBinding(ident.depMarketId, { mode: "use-existing", localId: vals[0] }); }} />
+            ) : <p className="market-binding-hint">{en ? "No ready local identities yet." : "本机暂无已就绪身份，可改选「新建并直绑」或「暂留待配」。"}</p>}
+          </div>
+        )}
+        {mode === "new-bind" && (
+          <div className="market-binding-body">
+            {selectedRoute && newBindChoice ? (
+              <>
+                <div className="market-binding-grid">
+                  <PaperSelect size="small" block allowEmpty={false} disabled={!interactive} label={en ? "Engine / Gateway" : "引擎 / 网关路线"}
+                    options={routes.map((r) => ({ value: r.routeKey, label: routeDisplayName(r, en), description: r.models.length > 0 ? (en ? `${r.models.length} model(s)` : `${r.models.length} 个可选模型`) : undefined }))}
+                    values={[selectedRoute.routeKey]}
+                    onChange={(vals) => { const nextRoute = routes.find((r) => r.routeKey === vals[0]); if (nextRoute) setBinding(ident.depMarketId, buildNewBindChoiceForRoute(nextRoute, ident.hint)); }} />
+                  {selectedRoute.canOverrideModel && modelSelectOptions.length > 0 && (
+                    <PaperSelect size="small" block allowEmpty={false} searchable={modelSelectOptions.length >= 8} disabled={!interactive}
+                      label={en ? "Model" : "模型（可自由选平替）"} options={modelSelectOptions} values={currentModelId ? [currentModelId] : []}
+                      onChange={(vals) => { if (vals[0]) setBinding(ident.depMarketId, buildNewBindChoiceForRoute(selectedRoute, ident.hint, vals[0])); }} />
+                  )}
+                  {effectiveEfforts && effectiveEfforts.length > 0 && (
+                    <PaperSelect size="small" block allowEmpty={false} disabled={!interactive} label={en ? "Reasoning effort" : "思考档位"}
+                      options={effectiveEfforts.map((eff) => ({ value: eff, label: eff }))} values={currentEffort ? [currentEffort] : []}
+                      onChange={(vals) => { if (vals[0]) setBinding(ident.depMarketId, { ...newBindChoice, reasoningEffortChoice: vals[0] }); }} />
+                  )}
+                </div>
+                <p className="market-binding-hint">
+                  {effectiveEfforts && effectiveEfforts.length === 0
+                    ? (en ? "This model does not support reasoning effort; cleared automatically." : "所选模型不支持思考档位，已自动留空。")
+                    : effortClamp.clamped && effortClamp.value && currentEffort.toLowerCase() === effortClamp.value.toLowerCase()
+                      ? (en ? `Reasoning effort aligned to ${effortClamp.value} (template recommends ${ident.hint?.reasoningEffort}).` : `思考档位已向下对齐为 ${effortClamp.value}（模板推荐 ${ident.hint?.reasoningEffort}）。`)
+                      : (en ? "Ready immediately under the selected engine after install." : "装完直接归位在所选引擎名下，即刻就绪（不再待配置）。")}
+                </p>
+              </>
+            ) : newBindChoice && routes.length > 0 ? (
+              <>
+                <PaperSelect size="small" block allowEmpty={false} disabled={!interactive} label={en ? "Engine / Gateway" : "引擎 / 网关路线"}
+                  placeholder={en ? `Previous route "${newBindChoice.harnessId}" unavailable — pick another` : `原路线「${newBindChoice.harnessId}」当前不可用，请重选`}
+                  options={routes.map((r) => ({ value: r.routeKey, label: routeDisplayName(r, en), description: r.models.length > 0 ? (en ? `${r.models.length} model(s)` : `${r.models.length} 个可选模型`) : undefined }))}
+                  values={[]}
+                  onChange={(vals) => { const nextRoute = routes.find((r) => r.routeKey === vals[0]); if (nextRoute) setBinding(ident.depMarketId, buildNewBindChoiceForRoute(nextRoute, ident.hint)); }} />
+                <p className="market-binding-hint">{en ? `Previously bound route "${newBindChoice.harnessId}" is no longer ready; select an available route above.` : `原直绑路线「${newBindChoice.harnessId}」当前不可用，请在上方重选已就绪路线。`}</p>
+              </>
+            ) : <p className="market-binding-hint">{en ? "No ready engine or authorized gateway available." : "本机暂无已就绪引擎或已授权网关，请改选「暂留待配」。"}</p>}
+          </div>
+        )}
+        {mode === "pending" && <p className="market-binding-hint">{en ? "Downloads as pending setup; auto-falls back at runtime if another identity in the chain is ready." : "按模板原推荐落盘为待配置；若同岗位替补链上有已就绪身份，运行期自动降级生效。"}</p>}
+        {mode === "omit" && <p className="market-binding-hint">{en ? "Skips downloading this identity and trims it from the chain (next backup promotes to primary)." : "不拉取此身份并从岗位替补链中裁剪（主身份被裁时后位自动递补为主）。"}</p>}
+        {plan.isUpgrade && ident.lockedHistorical && <p className="market-binding-shared-note">{en ? "Previous local binding is preserved during upgrade unless you change it here." : "升级默认永久保留你原有的本机引擎、网关与模型设置，不回冲原作者配置。"}</p>}
+      </div>
+    );
+  };
+
+  return (
+    <section className="market-section-card market-seats-section" aria-label={title}>
+      <div className="market-section-head">
+        <div className="market-section-title-group">
+          <h3>{title}</h3>
+          {counts && (
+            <span className="market-counts-inline market-num">
+              {en ? `${counts.ready} ready · ${counts.pending} pending${counts.omitted > 0 ? ` · ${counts.omitted} omitted` : ""}`
+                : `就绪 ${counts.ready} · 待配 ${counts.pending}${counts.omitted > 0 ? ` · 不拉 ${counts.omitted}` : ""}`}
             </span>
           )}
-          <span className="market-blueprint-pill">
-            {en ? `${group.members.length} role(s)` : `${group.members.length} 个成员岗位`}
-          </span>
-          {group.patrol?.enabled && (
-            <span className="market-blueprint-pill">
-              {en
-                ? `Patrol every ${group.patrol.intervalMinutes ?? 10}m`
-                : `定时巡检：每 ${group.patrol.intervalMinutes ?? 10} 分钟${patrolMember ? `（${patrolDisplayName}）` : ""}`}
-            </span>
-          )}
         </div>
-        {group.members.length > 0 && groupViewMode === "chart" && (
-          <div className="market-blueprint-block">
-            <MarketOrgChartView
-              group={{
-                name: target.name,
-                leadMemberId: group.leadMemberId,
-                patrol: group.patrol,
-                idleWatch: group.idleWatch,
-                orgChart: group.orgChart,
-                members: resolvedMembers,
-              }}
-              en={en}
-              resolveIdentity={resolveMemberIdentity}
-            />
+        {orgChartNode && (
+          <div className="moc-view-switch" role="tablist" aria-label={en ? "Group preview mode" : "视图切换"}>
+            {(["cards", "chart"] as const).map((m) => (
+              <button key={m} type="button" role="tab" aria-selected={viewMode === m}
+                className={`moc-view-tab${viewMode === m ? " is-active" : ""}`} onClick={() => setViewMode(m)}>
+                {m === "cards" ? (en ? "Roles & Chains" : "岗位配置") : (en ? "Org Chart" : "架构图")}
+              </button>
+            ))}
           </div>
         )}
-        {group.members.length > 0 && groupViewMode === "list" && (
-          <div className="market-blueprint-block">
-            <span className="market-blueprint-label">{en ? "Roles & responsibilities" : "成员岗位"}</span>
-            <ul className="market-blueprint-members">
-              {resolvedMembers.map((member) => {
-                const isLead = member.id === group.leadMemberId;
-                const identDisplay = resolveMemberIdentity(member)?.label;
-                return (
-                  <li key={member.id} className="market-blueprint-member">
-                    <div className="market-blueprint-member-head">
-                      <strong>{member.name}</strong>
-                      {isLead && <span className="market-blueprint-lead">{en ? "Lead" : "负责人"}</span>}
-                      {member.isDynamicName && (
-                        <span className="market-blueprint-member-ident">
-                          {en ? "Dynamic name" : "称谓随身份联动"}
-                        </span>
-                      )}
-                      {identDisplay && (
-                        <span className="market-blueprint-member-ident">
-                          {en ? "Identity: " : "绑定身份："}{identDisplay}
-                        </span>
-                      )}
-                    </div>
-                    {member.role && <p className="market-blueprint-member-role">{member.role}</p>}
-                    {member.tools && <BlueprintToolsRow label={en ? "Tools: " : "配备工具："} tools={member.tools} resolveName={resolveToolName} />}
-                    {member.instructions && (
-                      <details className="market-meta-disclosure">
-                        <summary>{en ? "View role instructions" : "查看岗位手册 / 指令"}</summary>
-                        <pre className="market-blueprint-pre">{member.instructions}</pre>
-                      </details>
-                    )}
-                  </li>
-                );
-              })}
-            </ul>
-          </div>
-        )}
-        {group.sharedTools && group.sharedTools.length > 0 && (
-          <div className="market-blueprint-block">
-            <span className="market-blueprint-label">{en ? "Shared group tools" : "全组共享工具"}</span>
-            <BlueprintToolsRow label="" tools={group.sharedTools} resolveName={resolveToolName} />
-          </div>
-        )}
-        {group.rules && (
-          <div className="market-blueprint-block">
-            <span className="market-blueprint-label">{en ? "Default group rules" : "默认组规矩"}</span>
-            <pre className="market-blueprint-pre">{group.rules}</pre>
-          </div>
-        )}
-      </section>
-    );
-  }
+      </div>
 
-  if (target.secretarySource) {
-    const sec = target.secretarySource;
-    const isDynamicName = hasIdentityNamePlaceholder(sec.name);
-    const displayName = sec.resolvedName?.trim() || sec.name?.trim();
-    const showInstalledName = Boolean(displayName && (isDynamicName || displayName !== target.name));
-    const soulSummary = summarizeSecretarySoul(sec.soul, sec.memory);
-    return (
-      <section className="market-blueprint" aria-label={en ? "Secretary template contents" : "秘书模板内容预览"}>
-        <h3>{en ? "Secretary template contents" : "秘书模板内容"}</h3>
-        {showInstalledName && (
-          <p className="market-field-note">
-            {isDynamicName
-              ? (en ? `Installed display name: ${displayName} (updates dynamically with the bound identity).` : `安装后显示名称：「${displayName}」（随当前绑定身份自动更新）。`)
-              : (en ? `Installed display name: ${displayName}.` : `安装后显示名称：「${displayName}」。`)}
-          </p>
-        )}
-        {sec.description && <p className="market-blueprint-text">{sec.description}</p>}
-        {soulSummary && (
-          <div className="market-soul-overview" data-soul-overview="">
-            <span className="market-blueprint-label">{en ? "Secretary persona & guidelines (SOUL.md)" : "秘书人格与工作准则（SOUL.md）"}</span>
-            {soulSummary.title && <strong className="market-soul-title">{soulSummary.title}</strong>}
-            {soulSummary.persona && <p className="market-soul-persona">{soulSummary.persona}</p>}
-            {soulSummary.guidelines.length > 0 && (
-              <ul className="market-soul-guidelines">
-                {soulSummary.guidelines.map((line, idx) => <li key={idx}>{line}</li>)}
-              </ul>
-            )}
-          </div>
-        )}
-        {sec.soul && <details className="market-meta-disclosure"><summary>{en ? "Full SOUL.md (style & boundaries)" : "展开完整 SOUL.md（风格与边界）"}</summary><pre className="market-blueprint-pre">{sec.soul}</pre></details>}
-        {sec.memory && <details className="market-meta-disclosure"><summary>{en ? "Full MEMORY.md (initial memory)" : "展开完整 MEMORY.md（初始记忆）"}</summary><pre className="market-blueprint-pre">{sec.memory}</pre></details>}
-        <p className="market-field-note">{en ? "New secretaries start disabled; bind or configure the identity afterward in Secretary before enabling." : "新建秘书初始停用，下载落盘后可在「秘书」页完成身份绑定与配置后再启用。"}</p>
-      </section>
-    );
-  }
-
-  if (target.type === "identity_template" && (target.identitySource || target.identity)) {
-    const ident = target.identitySource;
-    const rec = target.identity;
-    const hasMeta = Boolean(rec?.model || rec?.reasoningEffort || rec?.recommendedPermissionMode);
-    if (!ident?.description && !ident?.systemPrompt && !ident?.tools?.length && !hasMeta) return null;
-    const permLabels: Record<string, string> = { "read-only": en ? "Read-only" : "只读", edits: en ? "Edits" : "允许编辑", "full-access": en ? "Full access" : "完全权限" };
-    const permLabel = rec?.recommendedPermissionMode ? permLabels[rec.recommendedPermissionMode] : undefined;
-    return (
-      <section className="market-blueprint" aria-label={en ? "Identity template contents" : "身份模板内容预览"}>
-        <h3>{en ? "Identity contents" : "身份内容预览"}</h3>
-        {ident?.description && <p className="market-blueprint-text">{ident.description}</p>}
-        {hasMeta && (
-          <div className="market-blueprint-meta">
-            {rec?.model && <span className="market-blueprint-pill">{en ? "Recommended model: " : "模板推荐模型："}{rec.model}</span>}
-            {rec?.reasoningEffort && <span className="market-blueprint-pill">{en ? "Recommended effort: " : "模板推荐思考强度："}{rec.reasoningEffort}</span>}
-            {permLabel && <span className="market-blueprint-pill">{en ? "Recommended permission: " : "模板推荐权限："}{permLabel}</span>}
-          </div>
-        )}
-        {ident?.tools && <BlueprintToolsRow label={en ? "Mounted tools: " : "配备工具："} tools={ident.tools} resolveName={resolveToolName} />}
-        {ident?.systemPrompt && <details className="market-meta-disclosure"><summary>{en ? "View system prompt" : "查看系统提示词"}</summary><pre className="market-blueprint-pre">{ident.systemPrompt}</pre></details>}
-      </section>
-    );
-  }
-
-  if (target.type === "skill" && target.skillSource) {
-    const skill = target.skillSource;
-    if (!skill.description && !skill.body && !skill.files?.length) return null;
-    return (
-      <section className="market-blueprint" aria-label={en ? "Skill contents" : "Skill 内容预览"}>
-        <h3>{en ? "Skill contents" : "Skill 内容预览"}</h3>
-        {skill.description && <div className="market-blueprint-block"><span className="market-blueprint-label">{en ? "Summary" : "技能说明"}</span><p className="market-blueprint-text">{skill.description}</p></div>}
-        {skill.files && skill.files.length > 0 && (
-          <div className="market-blueprint-tools">
-            <span className="market-blueprint-tools-label">{en ? "Included files: " : "包含文件："}</span>
-            {skill.files.map((file) => <span key={file} className="market-blueprint-tool-tag">{file}</span>)}
-          </div>
-        )}
-        {skill.body && <details className="market-meta-disclosure" open><summary>{en ? "SKILL.md instructions" : "SKILL.md 正文说明"}</summary><pre className="market-blueprint-pre">{skill.body}</pre></details>}
-      </section>
-    );
-  }
-
-  if (target.type === "mcp" && target.mcpSource) {
-    const mcp = target.mcpSource;
-    const transportLabels: Record<string, string> = { stdio: en ? "Local command (stdio)" : "本机命令运行（stdio）", http: en ? "Remote service (HTTP)" : "远程服务（HTTP）", sse: en ? "Remote stream (SSE)" : "远程推送流（SSE）" };
-    const secretKeys = [...(mcp.envKeys ?? []), ...(mcp.headerKeys ?? [])];
-    return (
-      <section className="market-blueprint" aria-label={en ? "MCP configuration preview" : "MCP 工具配置预览"}>
-        <h3>{en ? "MCP configuration" : "MCP 工具配置预览"}</h3>
-        {mcp.description && <div className="market-blueprint-block"><span className="market-blueprint-label">{en ? "Description" : "工具说明"}</span><p className="market-blueprint-text">{mcp.description}</p></div>}
-        <div className="market-blueprint-meta">
-          {target.source === "community" && <span className="market-blueprint-pill">{en ? "Community publisher: " : "社区来源："}@{target.ownerGithub || "community"}</span>}
-          {mcp.transport && <span className="market-blueprint-pill">{en ? "Transport: " : "连接方式："}{transportLabels[mcp.transport] ?? mcp.transport}</span>}
-          {mcp.command && <span className="market-blueprint-pill">{en ? "Command: " : "启动命令："}{[mcp.command, ...(mcp.args ?? [])].join(" ")}</span>}
-          {mcp.url && <span className="market-blueprint-pill">{en ? "Endpoint: " : "服务地址："}{mcp.url}</span>}
+      {plan && plan.identities.length > 0 && interactive && viewMode === "cards" && (
+        <div className="market-quick-mode-bar" role="group" aria-label={en ? "Quick identity selection" : "快捷拉取方式"}>
+          <button type="button" className="market-quick-pill" data-quick-mode="all" aria-pressed={activeQuickMode === "all"} disabled={!previewReady}
+            onClick={() => onChange({ ...options, identityBindings: buildQuickModeBindings(plan, "all") })}>
+            {en ? "Fetch all (keep fallback chain)" : "全部拉取（保留降级链）"}
+          </button>
+          <button type="button" className="market-quick-pill" data-quick-mode="local-only" aria-pressed={activeQuickMode === "local-only"} disabled={!previewReady}
+            onClick={() => onChange({ ...options, identityBindings: buildQuickModeBindings(plan, "local-only") })}>
+            {en ? "Only local ready" : "仅拉取本机已有"}
+          </button>
         </div>
-        {secretKeys.length > 0 && (
-          <div className="market-blueprint-tools">
-            <span className="market-blueprint-tools-label">{en ? "Required credentials / env: " : "安装后需配置项："}</span>
-            {secretKeys.map((key) => <span key={key} className="market-blueprint-tool-tag">{key}</span>)}
-          </div>
-        )}
-      </section>
-    );
-  }
+      )}
 
-  if (target.type === "provider_preset" && target.providerSource) {
-    const prov = target.providerSource;
-    const protoLabels: Record<string, string> = { "openai-chat": "OpenAI 通用接口 (openai-chat)", "openai-responses": "OpenAI Responses (openai-responses)", "anthropic-messages": "Anthropic 接口 (anthropic-messages)" };
-    const authLabelsMap: Record<string, string> = { "api-key": en ? "API Key" : "API 密钥", subscription: en ? "Subscription login" : "账号订阅登录", none: en ? "No auth" : "无需认证" };
-    const capPills = [
-      prov.capabilities?.listModels && (en ? "Model discovery" : "支持自动拉取模型列表"),
-      prov.capabilities?.queryQuota && (en ? "Quota check" : "支持查询额度"),
-      prov.capabilities?.classifyError && (en ? "Error classification" : "支持错误归类"),
-    ].filter(Boolean) as string[];
-    return (
-      <section className="market-blueprint" aria-label={en ? "Provider preset overview" : "供应商预设概览"}>
-        <h3>{en ? "Provider overview" : "供应商预设概览"}</h3>
-        {prov.description && <p className="market-blueprint-text">{prov.description}</p>}
-        <div className="market-blueprint-meta">
-          {prov.defaultAuthMode && <span className="market-blueprint-pill">{en ? "Auth: " : "默认认证："}{authLabelsMap[prov.defaultAuthMode] ?? prov.defaultAuthMode}</span>}
-          {prov.defaultUpstreamUrl && <span className="market-blueprint-pill">{en ? "Default endpoint: " : "默认接口地址："}{prov.defaultUpstreamUrl}</span>}
-          {prov.defaultModel && <span className="market-blueprint-pill">{en ? "Default model: " : "默认模型："}{prov.defaultModel}</span>}
+      {orgChartNode && viewMode === "chart" ? <div className="market-org-wrap">{orgChartNode}</div> : unifiedSeats.length > 0 ? (
+        <div className="market-seat-grid">
+          {unifiedSeats.map((seat) => {
+            const extra = seatExtras?.get(seat.seatKey);
+            const policyText = formatFallbackPolicy(seat.fallbackPolicy, en);
+            const hasFallback = seat.entries.length > 1;
+            const visibleEntries = seat.entries.map((entry) => {
+              const ident = entry.depMarketId ? identByDep.get(entry.depMarketId) : undefined;
+              const activeChoice = entry.depMarketId && (ident?.effectiveChoice || entry.effectiveChoice)
+                ? resolveChoice(entry.depMarketId, (ident?.effectiveChoice ?? entry.effectiveChoice)!) : undefined;
+              return { entry, ident, activeChoice };
+            });
+            const nonOmitted = visibleEntries.filter((x) => x.activeChoice?.mode !== "omit");
+            const seatAllOmitted = Boolean(plan && (seat.allOmitted || (visibleEntries.length > 0 && nonOmitted.length === 0)));
+            const promotedEntry = visibleEntries[0]?.activeChoice?.mode === "omit" ? nonOmitted[0]?.entry : undefined;
+
+            return (
+              <article key={seat.seatKey} className={`market-seat-card${seatAllOmitted ? " is-error" : ""}`} data-seat-key={seat.seatKey}>
+                <div className="market-seat-head">
+                  <div className="market-seat-title-row">
+                    <strong>{seat.seatName}</strong>
+                    {extra?.isLead && <span className="market-chip is-accent">{en ? "Lead" : "负责人"}</span>}
+                    {extra?.isPatrol && <span className="market-chip is-ok">{en ? "Patrol" : "巡检"}</span>}
+                    {extra?.isDynamicName && <span className="market-chip">{en ? "Dynamic name" : "称谓联动"}</span>}
+                    {policyText && <span className="market-chip">{policyText}</span>}
+                  </div>
+                  {seat.seatRole && <p className="market-seat-role">{seat.seatRole}</p>}
+                </div>
+
+                {visibleEntries.length > 0 && (
+                  <ol className="market-chain-list" aria-label={en ? "Fallback identity chain" : "身份替补链"}>
+                    {visibleEntries.map(({ entry, ident, activeChoice }, idx) => {
+                      const isExpanded = expandedKey === entry.key;
+                      const isIncluded = activeChoice?.mode !== "omit";
+                      const isPromoted = promotedEntry?.key === entry.key;
+                      const summary = ident && activeChoice && plan
+                        ? formatIdentityChoiceSummary(activeChoice, ident, localById, plan.localReadyRoutes, hasFallback, en)
+                        : null;
+                      const roleTag = entry.role === "primary" ? (en ? "Primary" : "主") : (en ? `Backup ${idx}` : `替补 ${idx}`);
+                      const diffTag = plan?.isUpgrade && entry.upgradeDiff && entry.upgradeDiff !== "unchanged"
+                        ? entry.upgradeDiff === "new" ? { tone: "working", text: en ? "New" : "新版新增" }
+                          : entry.upgradeDiff === "updated" ? { tone: "info", text: en ? "Updated" : "新版更新" }
+                            : { tone: "idle", text: en ? "Previously omitted" : "上次已剔除" }
+                        : null;
+                      return (
+                        <li key={entry.key} className={`market-chain-item${!isIncluded ? " is-omitted" : ""}`} data-dep-id={entry.depMarketId}>
+                          <div className="market-chain-row">
+                            <div className="market-chain-main">
+                              {interactive && ident && entry.depMarketId && (
+                                <input type="checkbox" className="market-chain-check" checked={isIncluded} aria-label={en ? `Include ${entry.name}` : `拉取 ${entry.name}`}
+                                  onChange={(e) => {
+                                    if (!e.target.checked) setBinding(entry.depMarketId!, { mode: "omit" });
+                                    else {
+                                      const best = ident.rankedLocalIdentities.find((r) => r.tier === "same-origin" || r.tier === "same-model-exact");
+                                      setBinding(entry.depMarketId!, best ? { mode: "use-existing", localId: best.localId } : { mode: "pending" });
+                                    }
+                                  }} />
+                              )}
+                              <span className={`market-role-badge${entry.role === "primary" || isPromoted ? " is-primary" : ""}`}>{isPromoted ? (en ? "Promoted" : "递补为主") : roleTag}</span>
+                              <span className="market-chain-name">{entry.name}</span>
+                              {diffTag && <span className={`market-diff-tag is-${diffTag.tone}`}>{diffTag.text}</span>}
+                            </div>
+                            <div className="market-chain-status">
+                              {summary ? (
+                                <>
+                                  <span className={`market-status-pill is-${summary.tone}`}>{summary.label}</span>
+                                  {summary.note && <span className="market-chain-note">{summary.note}</span>}
+                                </>
+                              ) : formatHintBrief(entry.hint) ? <span className="market-chain-note">{formatHintBrief(entry.hint)}</span> : null}
+                              {interactive && ident && (
+                                <button type="button" className="market-chain-edit-btn" aria-expanded={isExpanded} onClick={() => setExpandedKey(isExpanded ? null : entry.key)}>
+                                  {isExpanded ? (en ? "Done" : "收起") : (en ? "Change" : "更改落点")}
+                                </button>
+                              )}
+                            </div>
+                          </div>
+                          {isExpanded && ident && activeChoice && renderPicker(ident, activeChoice)}
+                        </li>
+                      );
+                    })}
+                  </ol>
+                )}
+
+                {promotedEntry && <p className="market-seat-notice">{en ? `Primary omitted — "${promotedEntry.name}" will be promoted to primary.` : `已取消原主身份，落盘时由「${promotedEntry.name}」递补为主身份。`}</p>}
+                {seatAllOmitted && <p className="market-seat-notice is-error" role="alert">{en ? "Keep at least 1 identity for this role." : "该岗位至少需保留 1 个身份。"}</p>}
+                {extra?.tools && extra.tools.length > 0 && <BlueprintToolsRow label={en ? "Tools: " : "配备工具："} tools={extra.tools} resolveName={resolveToolName} />}
+                {extra?.instructions && (
+                  <details className="market-inline-disclosure"><summary>{en ? "Role instructions" : "查看岗位指令"}</summary><ReadableTextBlock text={extra.instructions} /></details>
+                )}
+              </article>
+            );
+          })}
         </div>
-        {prov.supportedProtocols && prov.supportedProtocols.length > 0 && (
-          <div className="market-blueprint-tools">
-            <span className="market-blueprint-tools-label">{en ? "Supported protocols: " : "支持协议："}</span>
-            {prov.supportedProtocols.map((p) => <span key={p} className="market-blueprint-tool-tag">{en ? p : (protoLabels[p] ?? p)}</span>)}
-          </div>
-        )}
-        {capPills.length > 0 && (
-          <div className="market-blueprint-tools">
-            <span className="market-blueprint-tools-label">{en ? "Capabilities: " : "支持能力："}</span>
-            {capPills.map((cap) => <span key={cap} className="market-blueprint-tool-tag">{cap}</span>)}
-          </div>
-        )}
-      </section>
-    );
-  }
-  return null;
+      ) : null}
+    </section>
+  );
 }
 
 const templateTargetKind: Record<string, string> = { group_template: "group-template", secretary_template: "secretary", provider_preset: "gateway" };
 
-function collectInstalledCopies(
-  pkg?: MarketPackage,
-  changes?: readonly MarketChange[],
-  keptIds?: readonly string[],
-): Array<{ target: MarketTarget; version: string; uninstallable: boolean }> {
+function collectInstalledCopies(pkg?: MarketPackage, changes?: readonly MarketChange[], keptIds?: readonly string[]) {
   if (!pkg) return [];
   const out: Array<{ target: MarketTarget; version: string; uninstallable: boolean }> = [];
   const seen = new Set<string>();
@@ -558,10 +692,7 @@ function collectInstalledCopies(
   for (const row of pkg.identityInstances ?? []) push("identity", row.localId, row.base.version, true);
   for (const row of pkg.skillInstances ?? []) push("skill", row.localId, row.base.version, true);
   for (const row of pkg.mcpInstances ?? []) push("mcp", row.localId, row.base.version, true);
-  for (const row of pkg.templateInstances ?? []) {
-    const kind = templateTargetKind[row.resourceType];
-    if (kind) push(kind, row.localId, row.base.version, true);
-  }
+  for (const row of pkg.templateInstances ?? []) { const kind = templateTargetKind[row.resourceType]; if (kind) push(kind, row.localId, row.base.version, true); }
   if (pkg.type === "provider_preset" && changes?.length && !keptIds?.includes(pkg.id)) {
     for (const c of changes) if (c.packageId === pkg.id && c.target.kind === "gateway" && c.action === "reuse") push("gateway", c.target.id, pkg.version, false);
   }
@@ -571,67 +702,33 @@ function collectInstalledCopies(
   return out;
 }
 
-function prunePackageChoices(
-  choices: MarketOptions["choices"],
-  packageIds: readonly string[],
-): MarketOptions["choices"] {
+function prunePackageChoices(choices: MarketOptions["choices"], packageIds: readonly string[]): MarketOptions["choices"] {
   if (!choices || packageIds.length === 0) return choices;
   let mutated = false;
   const next = { ...choices };
-  for (const pkgId of packageIds) {
-    if (pkgId in next) {
-      delete next[pkgId];
-      mutated = true;
-    }
-  }
-  if (!mutated) return choices;
-  return Object.keys(next).length > 0 ? next : undefined;
+  for (const pkgId of packageIds) if (pkgId in next) { delete next[pkgId]; mutated = true; }
+  return !mutated ? choices : Object.keys(next).length > 0 ? next : undefined;
 }
 
 function formatMarketIssueMessage(issue: { code: string; message: string }, en: boolean): string {
   switch (issue.code) {
-    case "COMMUNITY_TRUST_REQUIRED":
-      return en
-        ? "Confirm publisher trust above before installing this community plugin."
-        : "请先在上方点击「复核发布者信任」确认该社区发布者身份，再继续下载安装。";
-    case "COMMUNITY_SANDBOX_UNSUPPORTED":
-      return en
-        ? "This host does not support sandbox isolation required by this community plugin."
-        : "当前运行环境不支持该社区插件所需的隔离沙箱，无法安装。";
-    case "MARKET_COPY_REQUIRED":
-      return en
-        ? "Multiple local copies exist. Enter a new local ID or choose an existing copy above."
-        : "本机已有多个同源副本，请在上方输入新的本机 ID 或选择要操作的副本。";
-    case "LOCAL_ID_BROWSER_PROFILE_EXISTS":
-      return en
-        ? "That local ID already has an isolated browser profile from another identity. Choose a new local ID."
-        : "该本机 ID 已有其他身份遗留的独立浏览器资料，请改用新的本机 ID。";
-    case "BUNDLED_AVAILABLE":
-      return en
-        ? "This bundled plugin is not installed yet. Open Plugins & Market → Discover to install it."
-        : "该随壳内置插件尚未安装，请前往「插件与市场 → 发现」一键安装。";
-    default:
-      return issue.message;
+    case "COMMUNITY_TRUST_REQUIRED": return en ? "Confirm publisher trust above before installing this community plugin." : "请先在上方点击「复核发布者信任」确认该社区发布者身份，再继续下载安装。";
+    case "COMMUNITY_SANDBOX_UNSUPPORTED": return en ? "This host does not support sandbox isolation required by this community plugin." : "当前运行环境不支持该社区插件所需的隔离沙箱，无法安装。";
+    case "MARKET_COPY_REQUIRED": return en ? "Multiple local copies exist. Enter a new local ID or choose an existing copy above." : "本机已有多个同源副本，请在上方选择要操作的副本或输入新的本机 ID。";
+    case "LOCAL_ID_BROWSER_PROFILE_EXISTS": return en ? "That local ID already has an isolated browser profile from another identity. Choose a new local ID." : "该本机 ID 已有其他身份遗留的独立浏览器资料，请改用新的本机 ID。";
+    case "BUNDLED_AVAILABLE": return en ? "This bundled plugin is not installed yet. Open Plugins & Market → Discover to install it." : "该随壳内置插件尚未安装，请前往「插件与市场 → 发现」一键安装。";
+    case "SEAT_IDENTITY_REQUIRED": return issue.message || (en ? "Each role must keep at least 1 identity." : "每个岗位至少需保留 1 个身份。");
+    default: return issue.message;
   }
 }
 
-function formatReviewLabel(kind: string | undefined, en: boolean): string {
-  if (kind === "tools") return en ? "Executable tool / plugin" : "可执行工具 / 插件";
-  if (kind === "auth") return en ? "Credentials & auth" : "凭据与认证";
-  return en ? "Security confirmation" : "安全确认";
-}
+const formatReviewLabel = (kind: string | undefined, en: boolean) =>
+  kind === "tools" ? (en ? "Executable tool / plugin" : "可执行工具 / 插件") : kind === "auth" ? (en ? "Credentials & auth" : "凭据与认证") : (en ? "Security confirmation" : "安全确认");
+const formatPublisherTrustStatus = (status: string | undefined, en: boolean) =>
+  status === "trusted" ? (en ? "Trusted" : "已信任") : status === "key-rotated" ? (en ? "Key rotated" : "已换钥") : status === "untrusted" || status === "pending" ? (en ? "Pending trust" : "待确认信任") : undefined;
 
-function formatPublisherTrustStatus(status: string | undefined, en: boolean): string | undefined {
-  if (status === "trusted") return en ? "Trusted" : "已信任";
-  if (status === "key-rotated") return en ? "Key rotated" : "已换钥";
-  if (status === "untrusted" || status === "pending") return en ? "Pending trust" : "待确认信任";
-  return undefined;
-}
-
-export interface MarketPackageControls<P extends MarketPackage> {
-  pkg: P; options: MarketOptions; current: boolean; edit: (options: MarketOptions) => void;
-}
-export interface MarketInstalledCopy { target: MarketTarget; version: string; }
+export interface MarketPackageControls<P extends MarketPackage> { pkg: P; options: MarketOptions; current: boolean; edit: (options: MarketOptions) => void }
+export interface MarketInstalledCopy { target: MarketTarget; version: string }
 
 interface Props<P extends MarketPackage> {
   pin: MarketPin; versions: readonly MarketRelease[]; expectedDigest?: string;
@@ -660,19 +757,13 @@ export function MarketInstallPanel<P extends MarketPackage>({
   const [options, setOptions] = useState<MarketOptions>({});
   const [attempt, setAttempt] = useState(0);
   const [reply, setReply] = useState<{ request: MarketPreviewRequest; attempt: number; refreshKey: number; preview: MarketPreview<P> }>();
-  const [error, setError] = useState("");
-  const [actionFailed, setActionFailed] = useState(false);
-  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState(""); const [actionFailed, setActionFailed] = useState(false); const [saving, setSaving] = useState(false);
   const [installed, setInstalled] = useState<Extract<MarketInstallResult<P>, { ok: true }>>();
-  const [readbackError, setReadbackError] = useState("");
-  const [readingBack, setReadingBack] = useState(false);
+  const [readbackError, setReadbackError] = useState(""); const [readingBack, setReadingBack] = useState(false);
   const [confirmUninstall, setConfirmUninstall] = useState<MarketTarget | null>(null);
-  const [removeBrowsers, setRemoveBrowsers] = useState(false);
-  const [uninstallingKey, setUninstallingKey] = useState<string | null>(null);
-  const [reinstallExpanded, setReinstallExpanded] = useState(false);
-  const [securityConfirmOpen, setSecurityConfirmOpen] = useState(false);
-  const savingRef = useRef(false);
-  const wasActiveRef = useRef(active);
+  const [removeBrowsers, setRemoveBrowsers] = useState(false); const [uninstallingKey, setUninstallingKey] = useState<string | null>(null);
+  const [reinstallExpanded, setReinstallExpanded] = useState(false); const [securityConfirmOpen, setSecurityConfirmOpen] = useState(false);
+  const savingRef = useRef(false); const wasActiveRef = useRef(active);
   const request = useMemo<MarketPreviewRequest>(() => Object.keys(options).length ? { ...pin, options } : { ...pin }, [pin, options, active, installer, expectedDigest]);
   const preview = reply && sameMarketPin(reply.request, pin) ? reply.preview : undefined;
   const current = reply?.request === request && reply.attempt === attempt && reply.refreshKey === refreshKey;
@@ -682,14 +773,17 @@ export function MarketInstallPanel<P extends MarketPackage>({
   const choices = versions.filter((release) => release.id === pin.id && !blocksMarketAdoption(release.revocation?.severity) && !(release === pinnedRelease && readOnly));
   const selectedIndex = choices.findIndex((release) => release === pinnedRelease);
 
+  const versionOptionLabels = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const r of choices) counts.set(r.version, (counts.get(r.version) ?? 0) + 1);
+    return choices.map((r) => (counts.get(r.version) ?? 0) > 1 ? `v${r.version} · ${r.commit_sha.slice(0, 7)}` : `v${r.version}`);
+  }, [choices]);
+
   useEffect(() => {
     const wasActive = wasActiveRef.current;
     wasActiveRef.current = active;
     if (!wasActive && active && installed && !readingBack) {
-      setInstalled(undefined);
-      setReadbackError("");
-      setReinstallExpanded(false);
-      setSecurityConfirmOpen(false);
+      setInstalled(undefined); setReadbackError(""); setReinstallExpanded(false); setSecurityConfirmOpen(false);
       setAttempt((value) => value + 1);
     }
   }, [active, installed, readingBack]);
@@ -697,9 +791,7 @@ export function MarketInstallPanel<P extends MarketPackage>({
   useEffect(() => {
     if (!active || !installer || installed) return;
     let live = true;
-    setError("");
-    setActionFailed(false);
-    // Cancelling the timer also coalesces hash/focus delivery and StrictMode's mount probe.
+    setError(""); setActionFailed(false);
     const timeout = window.setTimeout(() => {
       void installer.preview(request).then((next) => {
         if (!live) return;
@@ -728,75 +820,26 @@ export function MarketInstallPanel<P extends MarketPackage>({
         const filtered = keepExisting.filter((id) => !changedLocalIdPkgs.has(id));
         keepExisting = filtered.length > 0 ? filtered : undefined;
       }
-      const choices = prunePackageChoices(next.choices, [...changedLocalIdPkgs]);
-      return { ...next, keepExisting, choices, confirmations: [] };
-    });
-  }
-
-  function confirmOverwrite(id: string) {
-    setOptions((previous) => {
-      const checks = new Set(previous.confirmations);
-      if (checks.has(id)) checks.delete(id);
-      else checks.add(id);
-      return { ...previous, confirmations: [...checks] };
-    });
-  }
-
-  function setConflictChoice(packageId: string, fieldId: string, choice: MarketMergeChoice) {
-    clearErrors();
-    setOptions((previous) => ({
-      ...previous,
-      choices: { ...previous.choices, [packageId]: { ...previous.choices?.[packageId], [fieldId]: choice } },
-      confirmations: [],
-    }));
-  }
-
-  function keepExistingPkg(packageId: string) {
-    clearErrors();
-    setOptions((previous) => {
-      const kept = new Set(previous.keepExisting ?? []);
-      kept.add(packageId);
+      const targetCopyChanged = changedLocalIdPkgs.has(pin.id);
       return {
-        ...previous,
-        keepExisting: [...kept],
-        choices: prunePackageChoices(previous.choices, [packageId]),
+        ...next,
+        keepExisting,
+        ...(targetCopyChanged ? { identityBindings: undefined } : {}),
+        choices: prunePackageChoices(next.choices, [...changedLocalIdPkgs]),
         confirmations: [],
       };
     });
   }
 
-  function unkeepExistingPkg(packageId: string) {
-    clearErrors();
-    setOptions((previous) => {
-      const kept = (previous.keepExisting ?? []).filter((id) => id !== packageId);
-      return {
-        ...previous,
-        keepExisting: kept.length > 0 ? kept : undefined,
-        choices: prunePackageChoices(previous.choices, [packageId]),
-        confirmations: [],
-      };
-    });
-  }
-
-  function saveAsNewCopy(packageId: string, nextLocalId: string) {
-    clearErrors();
-    setOptions((previous) => {
-      const kept = (previous.keepExisting ?? []).filter((id) => id !== packageId);
-      return {
-        ...previous,
-        keepExisting: kept.length > 0 ? kept : undefined,
-        localIds: { ...previous.localIds, [packageId]: nextLocalId },
-        choices: prunePackageChoices(previous.choices, [packageId]),
-        confirmations: [],
-      };
-    });
-  }
+  const confirmOverwrite = (id: string) => setOptions((prev) => { const s = new Set(prev.confirmations); if (s.has(id)) s.delete(id); else s.add(id); return { ...prev, confirmations: [...s] }; });
+  const setConflictChoice = (pkgId: string, fieldId: string, choice: MarketMergeChoice) => { clearErrors(); setOptions((prev) => ({ ...prev, choices: { ...prev.choices, [pkgId]: { ...prev.choices?.[pkgId], [fieldId]: choice } }, confirmations: [] })); };
+  const keepExistingPkg = (pkgId: string) => { clearErrors(); setOptions((prev) => ({ ...prev, keepExisting: [...new Set([...(prev.keepExisting ?? []), pkgId])], choices: prunePackageChoices(prev.choices, [pkgId]), confirmations: [] })); };
+  const unkeepExistingPkg = (pkgId: string) => { clearErrors(); setOptions((prev) => { const kept = (prev.keepExisting ?? []).filter((id) => id !== pkgId); return { ...prev, keepExisting: kept.length ? kept : undefined, choices: prunePackageChoices(prev.choices, [pkgId]), confirmations: [] }; }); };
+  const saveAsNewCopy = (pkgId: string, nextLocalId: string) => { clearErrors(); setOptions((prev) => { const kept = (prev.keepExisting ?? []).filter((id) => id !== pkgId); return { ...prev, keepExisting: kept.length ? kept : undefined, localIds: { ...prev.localIds, [pkgId]: nextLocalId }, choices: prunePackageChoices(prev.choices, [pkgId]), confirmations: [] }; }); };
 
   async function readBack(result: Extract<MarketInstallResult<P>, { ok: true }>) {
-    setReadbackError("");
-    setReadingBack(true);
-    try { await onInstalled(result); }
-    catch (failure) { setReadbackError(formatError(failure)); }
+    setReadbackError(""); setReadingBack(true);
+    try { await onInstalled(result); } catch (failure) { setReadbackError(formatError(failure)); }
     finally { setReadingBack(false); }
   }
 
@@ -811,52 +854,33 @@ export function MarketInstallPanel<P extends MarketPackage>({
     }
     if (preview.target.type === "secretary_template") {
       for (const dep of preview.packages) {
-        if (dep.id !== preview.target.id && dep.type === "identity_template" && dep.identitySource?.avatar && resolveAvatarSrc(dep.identitySource.avatar)) {
-          return dep.identitySource.avatar;
-        }
+        if (dep.id !== preview.target.id && dep.type === "identity_template" && dep.identitySource?.avatar && resolveAvatarSrc(dep.identitySource.avatar)) return dep.identitySource.avatar;
       }
     }
     return undefined;
   }, [preview]);
 
   const installedCopies = useMemo(() => collectInstalledCopies(preview?.target, preview?.changes, options.keepExisting), [preview?.target, preview?.changes, options.keepExisting]);
-  const conflictEntries = useMemo(() => (preview?.upgrades ?? [])
-    .map((item) => ({ item, conflicts: item.fields.filter((f) => f.kind === "conflict") }))
-    .filter((entry) => entry.conflicts.length > 0), [preview?.upgrades]);
-  const hasPendingUpgrade = Boolean(
-    preview?.upgrades?.some((u) => u.status === "fast-forward" || u.status === "three-way" || u.status === "conflicts"),
-  );
+  const conflictEntries = useMemo(() => (preview?.upgrades ?? []).map((item) => ({ item, conflicts: item.fields.filter((f) => f.kind === "conflict") })).filter((e) => e.conflicts.length > 0), [preview?.upgrades]);
+  const hasPendingUpgrade = Boolean(preview?.upgrades?.some((u) => u.status === "fast-forward" || u.status === "three-way" || u.status === "conflicts"));
   const hasWriteChanges = Boolean(preview?.changes.some((c) => c.action !== "reuse"));
   const unconfirmedReviews = useMemo(() => (preview?.reviews ?? []).filter((r) => !r.confirmed), [preview?.reviews]);
   const unconfirmedOverwrites = useMemo(() => (preview?.changes ?? []).filter((c) => c.collision === true || (c.action === "replace" && !c.confirmed)), [preview?.changes]);
-  const unresolvedConflict = useMemo(
-    () => conflictEntries.some(({ item, conflicts }) => conflicts.some((f) => !(options.choices?.[item.packageId]?.[f.id] ?? f.defaultChoice))),
-    [conflictEntries, options.choices],
-  );
-  const userModifiedOptions = useMemo(() => Object.values(options).some((v) =>
-    Array.isArray(v) ? v.length > 0 : v && typeof v === "object" ? Object.keys(v).length > 0 : v !== undefined && v !== "",
-  ), [options]);
+  const unresolvedConflict = useMemo(() => conflictEntries.some(({ item, conflicts }) => conflicts.some((f) => !(options.choices?.[item.packageId]?.[f.id] ?? f.defaultChoice))), [conflictEntries, options.choices]);
+  const userModifiedOptions = useMemo(() => Object.values(options).some((v) => Array.isArray(v) ? v.length > 0 : v && typeof v === "object" ? Object.keys(v).length > 0 : v !== undefined && v !== ""), [options]);
   const panelDirty = userModifiedOptions || Boolean(installed);
   useEffect(() => { onDirtyChange?.(panelDirty); }, [onDirtyChange, panelDirty]);
   useEffect(() => () => { onDirtyChange?.(false); }, [onDirtyChange]);
 
   const hasCopyRequiredIssue = Boolean(preview?.issues.some((issue) => issue.code === "MARKET_COPY_REQUIRED"));
   const suppressMultiCopyBlock = Boolean(hasCopyRequiredIssue && installedCopies.length > 0 && !userModifiedOptions && !reinstallExpanded);
-  const blockingIssues = useMemo(
-    () => (preview?.issues ?? []).filter((issue) => !(suppressMultiCopyBlock && issue.code === "MARKET_COPY_REQUIRED")),
-    [preview?.issues, suppressMultiCopyBlock],
-  );
+  const blockingIssues = useMemo(() => (preview?.issues ?? []).filter((issue) => !(suppressMultiCopyBlock && issue.code === "MARKET_COPY_REQUIRED")), [preview?.issues, suppressMultiCopyBlock]);
   const alreadyInstalledUpToDate = Boolean(
     preview && installedCopies.length > 0 && !hasPendingUpgrade && !hasWriteChanges &&
-    (unconfirmedReviews.length === 0 || suppressMultiCopyBlock) &&
-    blockingIssues.length === 0 && !userModifiedOptions,
+    (unconfirmedReviews.length === 0 || suppressMultiCopyBlock) && blockingIssues.length === 0 && !userModifiedOptions,
   );
   const showSetupForm = !alreadyInstalledUpToDate || reinstallExpanded;
-
-  const pushActionError = (message: string) => {
-    setActionFailed(true);
-    toast.push({ id: "market-install-action-error", tone: "error", text: message });
-  };
+  const pushActionError = (message: string) => { setActionFailed(true); toast.push({ id: "market-install-action-error", tone: "error", text: message }); };
 
   async function runUninstall(target: MarketTarget) {
     if (!onUninstallLocal || savingRef.current) return;
@@ -938,18 +962,12 @@ export function MarketInstallPanel<P extends MarketPackage>({
   }
 
   if (installed) {
-    const needsLocalConfigHint = installed.packages.some((p) =>
-      p.type === "identity_template" || p.type === "group_template" || p.type === "secretary_template" || p.type === "provider_preset",
-    );
+    const needsLocalConfigHint = installed.packages.some((p) => p.type === "identity_template" || p.type === "group_template" || p.type === "secretary_template" || p.type === "provider_preset");
     return (
       <section className="market-inspector" aria-label={en ? "Install result" : "安装结果"}>
         <h2>{en ? "Installed " : "已下载并安装 "}{installed.target.name}</h2>
         <p>{en ? `Installed ${installed.packages.length} item(s).` : `已落盘 ${installed.packages.length} 项资源。`}</p>
-        {needsLocalConfigHint && (
-          <p className="market-field-note">
-            {en ? "Downloaded with template recommendations preserved. Finish binding engines, models, or API keys in the corresponding local page." : "已原样下载落盘并保留模板推荐信息，可前往对应本机原生页完成引擎、模型或密钥配置。"}
-          </p>
-        )}
+        {needsLocalConfigHint && <p className="market-field-note">{en ? "Directly bound identities are ready now; any pending items can be configured in their local page." : "已直绑的身份即刻就绪；如有待配置项，可前往对应本机页面随时补齐。"}</p>}
         <ul className="market-installed-result-list">
           {installed.packages.map((p) => (
             <li key={p.id}>
@@ -959,134 +977,320 @@ export function MarketInstallPanel<P extends MarketPackage>({
           ))}
         </ul>
         {readingBack && <p role="status">{en ? "Reading local resources…" : "正在读取本机资源…"}</p>}
-        {readbackError && (
-          <div className="market-issue" role="alert">
-            {en ? "Could not read back the local resource. " : "本机资源读回失败。"}{readbackError}
-            <Button size="small" onClick={() => void readBack(installed)}>{en ? "Retry readback" : "重试读回"}</Button>
-          </div>
-        )}
+        {readbackError && <div className="market-issue" role="alert">{en ? "Could not read back the local resource. " : "本机资源读回失败。"}{readbackError}<Button size="small" onClick={() => void readBack(installed)}>{en ? "Retry readback" : "重试读回"}</Button></div>}
         <div className="market-actions">
-          {onManageInstalled && (
-            <Button size="small" variant="quiet" data-action="market-goto-installed" disabled={saving}
-              onClick={() => onManageInstalled(installed.target.targets[0]?.id ?? installed.target.pluginRelease?.pluginId)}>
-              {en ? "Plugins & Market → Installed ↗" : "前往插件与市场 → 已安装"}
-            </Button>
-          )}
+          {onManageInstalled && <Button size="small" variant="quiet" data-action="market-goto-installed" disabled={saving} onClick={() => onManageInstalled(installed.target.targets[0]?.id ?? installed.target.pluginRelease?.pluginId)}>{en ? "Plugins & Market → Installed ↗" : "前往插件与市场 → 已安装"}</Button>}
           <Button disabled={saving} onClick={onCancel}>{en ? "Back to market" : "返回市场"}</Button>
         </div>
       </section>
     );
   }
 
-  const securityPackages = preview
-    ? [...new Set(unconfirmedReviews.map((r) => r.packageId))].map((id) => preview.packages.find((p) => p.id === id)).filter((p): p is P => Boolean(p))
-    : [];
-  const primaryButtonLabel = alreadyInstalledUpToDate && !hasWriteChanges
-    ? (en ? "No changes to apply" : "当前配置无改动")
-    : hasPendingUpgrade
-      ? (en ? `Update to v${pin.version}` : `更新到 v${pin.version}`)
-      : installedCopies.length > 0 && hasWriteChanges
-        ? (en ? "Apply changes" : "应用配置并安装")
-        : (en ? "Download & install" : "下载并安装");
+  const target = preview?.target;
+  const packageByTargetKey = new Map<string, MarketPackage>();
+  const packageBySlug = new Map<string, MarketPackage>();
+  for (const pkg of preview?.packages ?? []) {
+    for (const t of pkg.targets) packageByTargetKey.set(`${t.kind}:${t.id}`, pkg);
+    packageBySlug.set(`${pkg.type}:${pkg.id.includes("/") ? pkg.id.slice(pkg.id.indexOf("/") + 1) : pkg.id}`, pkg);
+  }
+  const resolveToolName = (tool: { kind: string; id: string }) => (packageByTargetKey.get(`${tool.kind}:${tool.id}`) ?? packageBySlug.get(`${tool.kind}:${tool.id}`))?.name ?? tool.id;
+  const resolveIdentName = (rawId: string | undefined) => {
+    if (!rawId) return undefined;
+    const slug = rawId.includes("/") ? rawId.slice(rawId.indexOf("/") + 1) : rawId;
+    return (packageByTargetKey.get(`identity:${slug}`) ?? packageBySlug.get(`identity_template:${slug}`))?.name ?? slug;
+  };
 
+  const heroSummary = target?.groupSource?.description ?? target?.secretarySource?.description ?? target?.identitySource?.description
+    ?? target?.skillSource?.description ?? target?.mcpSource?.description ?? target?.providerSource?.description
+    ?? target?.summary ?? (pin.commit === "local" ? target?.publishedPurpose : undefined);
+
+  const effectiveSecPlan = (() => {
+    const seat = preview?.seatIdentityPlan?.seats[0];
+    if (!target?.secretarySource || !seat) return null;
+    const localMap = new Map((preview.seatIdentityPlan?.localReadyIdentities ?? []).map((x) => [x.localId, x]));
+    const active = seat.entries.filter((e) => (options.identityBindings?.[e.depMarketId] ?? e.effectiveChoice).mode !== "omit");
+    const first = active[0];
+    if (!first) return { primaryName: undefined, backupCount: 0 };
+    const ch = options.identityBindings?.[first.depMarketId] ?? first.effectiveChoice;
+    const primaryName = ch.mode === "use-existing" ? (localMap.get(ch.localId)?.name || ch.localId) : first.name;
+    return { primaryName, backupCount: Math.max(0, active.length - 1) };
+  })();
+
+  const heroMetrics: string[] = [];
+  if (target?.groupSource) {
+    const g = target.groupSource;
+    const lead = g.members.find((m) => m.id === g.leadMemberId);
+    heroMetrics.push(en ? `${g.members.length} roles` : `${g.members.length} 个岗位`);
+    if (lead) heroMetrics.push((en ? "Lead: " : "负责人：") + (lead.resolvedName?.trim() || resolveIdentityNameTemplate(lead.overrideName?.trim() || lead.name, resolveIdentName(lead.identity), [lead.identity, lead.harness, lead.id])));
+    const fb = formatFallbackPolicy(g.fallback, en);
+    if (fb) heroMetrics.push(fb);
+    if (g.patrol?.enabled) heroMetrics.push(en ? `Patrol every ${g.patrol.intervalMinutes ?? 10}m` : `每 ${g.patrol.intervalMinutes ?? 10} 分钟巡检`);
+  } else if (target?.secretarySource) {
+    const s = target.secretarySource;
+    const primaryName = effectiveSecPlan ? effectiveSecPlan.primaryName : (resolveIdentName(s.identity) ?? s.identityHint?.name);
+    const backupCount = effectiveSecPlan ? effectiveSecPlan.backupCount : (s.fallbackIdentities?.length ?? 0);
+    if (primaryName) heroMetrics.push((en ? "Primary: " : "主身份：") + primaryName);
+    if (backupCount > 0) heroMetrics.push(en ? `${backupCount} backup(s)` : `${backupCount} 个替补`);
+    const fb = formatFallbackPolicy(s.fallback, en);
+    if (fb) heroMetrics.push(fb);
+    if (s.patrolIntervalMinutes && s.patrolIntervalMinutes > 0) heroMetrics.push(en ? `Patrol ${s.patrolIntervalMinutes}m` : `每 ${s.patrolIntervalMinutes} 分钟巡检`);
+  } else if (target?.type === "identity_template" && target.identity) {
+    if (target.identity.model) heroMetrics.push(target.identity.model);
+    if (target.identity.reasoningEffort) heroMetrics.push(en ? `Effort ${target.identity.reasoningEffort}` : `思考 ${target.identity.reasoningEffort}`);
+    if (target.identity.recommendedPermissionMode) heroMetrics.push((en ? "Permission: " : "权限：") + (ENUM_VALUE_LABELS[target.identity.recommendedPermissionMode]?.[en ? 1 : 0] ?? target.identity.recommendedPermissionMode));
+  } else if (target?.type === "skill" && target.skillSource?.files?.length) {
+    heroMetrics.push(en ? `${target.skillSource.files.length} file(s)` : `含 ${target.skillSource.files.length} 个文件`);
+  } else if (target?.type === "mcp" && target.mcpSource) {
+    if (target.mcpSource.transport) heroMetrics.push(ENUM_VALUE_LABELS[target.mcpSource.transport]?.[en ? 1 : 0] ?? target.mcpSource.transport);
+    const credCount = (target.mcpSource.envKeys?.length ?? 0) + (target.mcpSource.headerKeys?.length ?? 0);
+    if (credCount > 0) heroMetrics.push(en ? `${credCount} credential(s)` : `需配 ${credCount} 项凭据`);
+  } else if (target?.type === "provider_preset" && target.providerSource) {
+    if (target.providerSource.defaultAuthMode) heroMetrics.push(ENUM_VALUE_LABELS[target.providerSource.defaultAuthMode]?.[en ? 1 : 0] ?? target.providerSource.defaultAuthMode);
+    if (target.providerSource.supportedProtocols?.length) heroMetrics.push(en ? `${target.providerSource.supportedProtocols.length} protocol(s)` : `${target.providerSource.supportedProtocols.length} 种协议`);
+    if (target.providerSource.defaultModel) heroMetrics.push(target.providerSource.defaultModel);
+  } else if (target?.pluginRelease) {
+    heroMetrics.push(target.pluginRelease.targetCompatible ? (en ? "Platform compatible" : "平台兼容") : (en ? "Platform incompatible" : "平台不兼容"));
+    heroMetrics.push(target.pluginRelease.signatureValid ? (en ? "Signature verified" : "验签通过") : (en ? "Signature invalid" : "验签失败"));
+  }
+
+  const securityPackages = preview ? [...new Set(unconfirmedReviews.map((r) => r.packageId))].map((id) => preview.packages.find((p) => p.id === id)).filter((p): p is P => Boolean(p)) : [];
+  const primaryButtonLabel = alreadyInstalledUpToDate && !hasWriteChanges ? (en ? "No changes to apply" : "当前配置无改动")
+    : hasPendingUpgrade ? (en ? `Update to v${pin.version}` : `更新到 v${pin.version}`)
+      : installedCopies.length > 0 && hasWriteChanges ? (en ? "Apply changes" : "应用配置并安装")
+        : (en ? "Download & install" : "下载并安装");
+  const primaryButton = (
+    <Button variant="primary" data-action="market-install-primary" disabled={!canSubmit || (alreadyInstalledUpToDate && !hasWriteChanges)} busy={saving} onClick={handlePrimaryInstallClick}>{primaryButtonLabel}</Button>
+  );
   const isLocalPlugin = pin.commit === "local";
+  const pkgNameById = new Map((preview?.packages ?? []).map((p) => [p.id, p.name]));
+  const keptIds = options.keepExisting ?? [];
+  const normalChanges = (preview?.changes ?? []).filter((c) => !c.collision && !(c.action === "replace" && !c.confirmed));
+  const visibleIssues = blockingIssues.filter((issue) => !(issue.code === "MARKET_CHOICE_REQUIRED" && conflictEntries.length > 0));
+  const blockingTrustPkgs = (preview?.packages ?? []).filter((p) => p.communityPluginRelease && (p.communityPluginRelease.trustIntent || p.communityPluginRelease.revocationStatus !== "clear"));
+  const blockingBrowserPkgs = (preview?.packages ?? []).filter((p) => p.browserProfile?.status === "collision-confirm-required");
+  const authNoticePkgs = (preview?.packages ?? []).filter((p) => p.requiresAuthorization);
+  const hasBlockingAdvancedAlert = blockingBrowserPkgs.length > 0
+    || visibleIssues.some((issue) => Boolean(issue.packageId) && issue.code !== "SEAT_IDENTITY_REQUIRED" && issue.code !== "COMMUNITY_TRUST_REQUIRED");
+
+  const renderCoreBody = () => {
+    if (!preview || !target) return null;
+    if (target.groupSource) {
+      const group = target.groupSource;
+      const resolveMemberDisplayName = (m: MarketGroupTemplateSource["members"][number]) =>
+        m.resolvedName?.trim() || resolveIdentityNameTemplate(m.overrideName?.trim() || m.name, resolveIdentName(m.identity), [m.identity, m.harness, m.id]) || m.id;
+      const resolvedMembers = group.members.map((m) => ({ ...m, name: resolveMemberDisplayName(m), isDynamicName: hasIdentityNamePlaceholder(m.overrideName?.trim() || m.name) }));
+      const seatExtras = new Map<string, SeatVisualExtra>(resolvedMembers.map((m) => [m.id, {
+        isLead: m.id === group.leadMemberId, isPatrol: Boolean(group.patrol?.enabled && group.patrol.memberId === m.id),
+        isDynamicName: m.isDynamicName, tools: m.tools, instructions: m.instructions,
+      }]));
+      const staticSeats: UnifiedSeatRow[] = resolvedMembers.map((m) => ({
+        seatKey: m.id, seatName: m.name, seatRole: m.role, fallbackPolicy: group.fallback,
+        entries: [
+          ...(m.identity || m.harness ? [{ key: `${m.id}:0`, name: resolveIdentName(m.identity) ?? m.harness!, role: "primary" as const, hint: m.identityHint }] : []),
+          ...(m.fallbackIdentities ?? []).map((fb, i) => ({ key: `${m.id}:${i + 1}`, name: resolveIdentName(fb) ?? fb, role: "fallback" as const, hint: m.fallbackIdentityHints?.[fb] })),
+        ],
+      }));
+      const seatByKey = new Map((preview.seatIdentityPlan?.seats ?? []).map((s) => [s.seatKey, s]));
+      const resolveOrgIdentity = (member: { id: string; identity?: string; harness?: string }): MarketOrgMemberIdentityMeta | undefined => {
+        const seat = seatByKey.get(member.id);
+        const raw = group.members.find((m) => m.id === member.id);
+        const primary = resolveIdentName(member.identity) ?? member.harness;
+        const backups = seat ? seat.entries.slice(1).map((e) => e.name) : (raw?.fallbackIdentities ?? []).map((fb) => resolveIdentName(fb) ?? fb);
+        if (!primary && backups.length === 0) return undefined;
+        return { label: primary || backups[0], chainLabel: backups.length > 0 ? [primary, ...backups].filter(Boolean).join(" → ") : undefined, fallbackCount: backups.length };
+      };
+      return (
+        <>
+          <SeatIdentitySection title={en ? "Roles & fallback chains" : "岗位与替补链配置"} plan={preview.seatIdentityPlan} staticSeats={staticSeats}
+            seatExtras={seatExtras} options={options} onChange={edit} interactive={showSetupForm && !saving && !readOnly} previewReady={current} en={en} resolveToolName={resolveToolName}
+            orgChartNode={<MarketOrgChartView group={{ name: target.name, leadMemberId: group.leadMemberId, patrol: group.patrol, idleWatch: group.idleWatch, orgChart: group.orgChart, members: resolvedMembers }} en={en} resolveIdentity={resolveOrgIdentity} />} />
+          {((group.sharedTools && group.sharedTools.length > 0) || group.rules) && (
+            <section className="market-section-card" aria-label={en ? "Group rules & shared tools" : "默认组规矩与共享工具"}>
+              <h3>{en ? "Group rules & shared tools" : "默认组规矩与共享工具"}</h3>
+              {group.sharedTools && group.sharedTools.length > 0 && <BlueprintToolsRow label={en ? "Shared tools: " : "共享工具："} tools={group.sharedTools} resolveName={resolveToolName} />}
+              {group.rules && <details className="market-inline-disclosure"><summary>{en ? "Read default group rules" : "展开查看默认组规矩"}</summary><ReadableTextBlock text={group.rules} /></details>}
+            </section>
+          )}
+        </>
+      );
+    }
+
+    if (target.secretarySource) {
+      const sec = target.secretarySource;
+      const isDynamicName = hasIdentityNamePlaceholder(sec.name);
+      const displayName = (sec.name && isDynamicName && effectiveSecPlan?.primaryName ? resolveIdentityNameTemplate(sec.name, effectiveSecPlan.primaryName) : undefined)
+        || sec.resolvedName?.trim() || sec.name?.trim();
+      const showInstalledName = Boolean(displayName && (isDynamicName || displayName !== target.name));
+      const soulSummary = summarizeSecretarySoul(sec.soul, sec.memory);
+      const staticSecEntries = [
+        ...(sec.identity ? [{ key: "sec:0", name: resolveIdentName(sec.identity) ?? sec.identity, role: "primary" as const, hint: sec.identityHint }] : []),
+        ...(sec.fallbackIdentities ?? []).map((fb, i) => ({ key: `sec:${i + 1}`, name: resolveIdentName(fb) ?? fb, role: "fallback" as const, hint: sec.fallbackIdentityHints?.[fb] })),
+      ];
+      return (
+        <>
+          <section className="market-section-card" aria-label={en ? "Secretary persona" : "秘书人格与准则"}>
+            {showInstalledName && (
+              <p className="market-field-note">
+                {isDynamicName ? (en ? `Installed display name: ${displayName} (updates with bound identity).` : `安装后名称：「${displayName}」（随绑定身份自动更新）。`)
+                  : (en ? `Installed display name: ${displayName}.` : `安装后名称：「${displayName}」。`)}
+              </p>
+            )}
+            {soulSummary && (
+              <div className="market-soul-overview" data-soul-overview="">
+                <span className="market-blueprint-label">{en ? "Secretary persona & guidelines (SOUL.md)" : "秘书人格与工作准则（SOUL.md）"}</span>
+                {soulSummary.title && <strong className="market-soul-title">{soulSummary.title}</strong>}
+                {soulSummary.persona && <p className="market-soul-persona">{soulSummary.persona}</p>}
+                {soulSummary.guidelines.length > 0 && <ul className="market-soul-guidelines">{soulSummary.guidelines.map((line, idx) => <li key={idx}>{line}</li>)}</ul>}
+              </div>
+            )}
+            {sec.soul && <details className="market-inline-disclosure"><summary>{en ? "Full SOUL.md (style & boundaries)" : "展开完整 SOUL.md（风格与边界）"}</summary><ReadableTextBlock text={sec.soul} /></details>}
+            {sec.memory && <details className="market-inline-disclosure"><summary>{en ? "Full MEMORY.md (initial memory)" : "展开完整 MEMORY.md（初始记忆）"}</summary><ReadableTextBlock text={sec.memory} /></details>}
+          </section>
+          {(preview.seatIdentityPlan?.seats.length || staticSecEntries.length > 0) && (
+            <SeatIdentitySection title={en ? "Primary & fallback identity chain" : "主身份与替补链配置"} plan={preview.seatIdentityPlan}
+              staticSeats={staticSecEntries.length > 0 ? [{ seatKey: "secretary", seatName: displayName || target.name, fallbackPolicy: sec.fallback, entries: staticSecEntries }] : undefined}
+              options={options} onChange={edit} interactive={showSetupForm && !saving && !readOnly} previewReady={current} en={en} resolveToolName={resolveToolName} />
+          )}
+        </>
+      );
+    }
+
+    if (target.type === "identity_template" && (target.identitySource || target.identity)) {
+      const ident = target.identitySource;
+      if (!ident?.tools?.length && !ident?.systemPrompt) return null;
+      return (
+        <section className="market-section-card" aria-label={en ? "Identity details" : "身份配置详情"}>
+          <h3>{en ? "Identity details" : "身份配置详情"}</h3>
+          {ident.tools && ident.tools.length > 0 && <BlueprintToolsRow label={en ? "Mounted tools: " : "配备工具："} tools={ident.tools} resolveName={resolveToolName} />}
+          {ident.systemPrompt && <details className="market-inline-disclosure"><summary>{en ? "View system prompt" : "展开查看系统提示词"}</summary><ReadableTextBlock text={ident.systemPrompt} /></details>}
+        </section>
+      );
+    }
+
+    if (target.type === "skill" && target.skillSource) {
+      const skill = target.skillSource;
+      if (!skill.body && !skill.files?.length) return null;
+      return (
+        <section className="market-section-card" aria-label={en ? "Skill guide" : "技能说明"}>
+          <h3>{en ? "Skill guide" : "技能说明"}</h3>
+          {skill.files && skill.files.length > 0 && (
+            <div className="market-blueprint-tools"><span className="market-blueprint-tools-label">{en ? "Included files: " : "包含文件："}</span>{skill.files.map((file) => <span key={file} className="market-blueprint-tool-tag">{file}</span>)}</div>
+          )}
+          {skill.body && <details className="market-inline-disclosure"><summary>{en ? "Read SKILL.md guide" : "展开查看 SKILL.md 正文"}</summary><ReadableTextBlock text={skill.body} /></details>}
+        </section>
+      );
+    }
+
+    if (target.type === "mcp" && target.mcpSource) {
+      const mcp = target.mcpSource;
+      const secretKeys = [...(mcp.envKeys ?? []), ...(mcp.headerKeys ?? [])];
+      return (
+        <section className="market-section-card" aria-label={en ? "MCP connection details" : "MCP 接入方式"}>
+          <h3>{en ? "Connection details" : "接入方式"}</h3>
+          <DlRows rows={[
+            target.source === "community" && [en ? "Publisher" : "社区来源", `@${target.ownerGithub || "community"}`],
+            mcp.transport && [en ? "Transport" : "连接方式", ENUM_VALUE_LABELS[mcp.transport]?.[en ? 1 : 0] ?? mcp.transport],
+            mcp.command && [en ? "Command" : "启动命令", <code>{[mcp.command, ...(mcp.args ?? [])].join(" ")}</code>],
+            mcp.url && [en ? "Endpoint" : "服务地址", <code>{mcp.url}</code>],
+          ]} />
+          {secretKeys.length > 0 && <div className="market-blueprint-tools"><span className="market-blueprint-tools-label">{en ? "Credentials after install: " : "安装后需配置凭据："}</span>{secretKeys.map((key) => <span key={key} className="market-blueprint-tool-tag">{key}</span>)}</div>}
+        </section>
+      );
+    }
+
+    if (target.type === "provider_preset" && target.providerSource) {
+      const prov = target.providerSource;
+      const protoLabels: Record<string, string> = { "openai-chat": "OpenAI Chat", "openai-responses": "OpenAI Responses", "anthropic-messages": "Anthropic Messages" };
+      const capPills = [prov.capabilities?.listModels && (en ? "Model discovery" : "自动拉取模型列表"), prov.capabilities?.queryQuota && (en ? "Quota check" : "查询额度"), prov.capabilities?.classifyError && (en ? "Error classification" : "错误归类")].filter(Boolean) as string[];
+      return (
+        <section className="market-section-card" aria-label={en ? "Provider configuration" : "供应商配置"}>
+          <h3>{en ? "Provider configuration" : "接入概览"}</h3>
+          <DlRows rows={[
+            prov.defaultAuthMode && [en ? "Auth" : "默认认证", ENUM_VALUE_LABELS[prov.defaultAuthMode]?.[en ? 1 : 0] ?? prov.defaultAuthMode],
+            prov.defaultUpstreamUrl && [en ? "Endpoint" : "默认地址", <code>{prov.defaultUpstreamUrl}</code>],
+            prov.defaultModel && [en ? "Default model" : "默认模型", prov.defaultModel],
+          ]} />
+          {prov.supportedProtocols && prov.supportedProtocols.length > 0 && <div className="market-blueprint-tools"><span className="market-blueprint-tools-label">{en ? "Protocols: " : "支持协议："}</span>{prov.supportedProtocols.map((p) => <span key={p} className="market-blueprint-tool-tag">{protoLabels[p] ?? p}</span>)}</div>}
+          {capPills.length > 0 && <div className="market-blueprint-tools"><span className="market-blueprint-tools-label">{en ? "Capabilities: " : "支持能力："}</span>{capPills.map((cap) => <span key={cap} className="market-blueprint-tool-tag">{cap}</span>)}</div>}
+        </section>
+      );
+    }
+    return null;
+  };
+
   return (
     <section className="market-inspector" aria-label={alreadyInstalledUpToDate ? (en ? "Installed resource details" : "已安装资源详情") : (en ? "Resource preview" : "资源详情预览")}>
-      <header>
-        <div className="market-inspector-head-row">
-          <h2>{alreadyInstalledUpToDate ? (en ? "Installed" : "已安装") : (en ? "Resource details" : "资源详情")}</h2>
-          <Button size="small" variant="quiet" className="market-inspector-back" data-action="market-detail-back" disabled={saving} onClick={onCancel}>
-            {en ? "← Back to list" : "← 返回列表"}
-          </Button>
+      <header className="market-hero">
+        <div className="market-hero-top">
+          <div className="market-hero-badges">
+            {target && <span className="market-chip">{marketTypeName(target.type, en)}</span>}
+            {!(choices.length > 0 && (versions.length > 1 || selectedIndex < 0)) && <span className="market-chip market-num">v{pin.version}</span>}
+            {target?.source && <span className="market-chip">{target.source === "official" ? (en ? "Official" : "官方") : (en ? "Community" : "社区")}</span>}
+            {alreadyInstalledUpToDate && <span className="market-chip is-ok">{en ? "Up to date" : "本机已是最新"}</span>}
+            {hasPendingUpgrade && <span className="market-chip is-waiting">{en ? "Update ready" : "可更新"}</span>}
+            {readOnly && <span className="market-chip is-waiting">{en ? "Read-only" : "只读预览"}</span>}
+            {choices.length > 0 && (versions.length > 1 || selectedIndex < 0) && (
+              <PaperSelect size="small" hideLabel allowEmpty={false} disabled={saving} className="market-hero-version-select"
+                label={en ? "Select version" : "选择版本"} values={selectedIndex >= 0 ? [String(selectedIndex)] : []}
+                placeholder={selectedIndex < 0 ? `${en ? "Linked version" : "链接指定的快照"} · ${pin.version}` : undefined}
+                options={choices.map((_, index) => ({ value: String(index), label: versionOptionLabels[index] }))}
+                onChange={(next) => { const r = next[0] ? choices[Number(next[0])] : undefined; if (r) onSelect(marketPin(r)); }} />
+            )}
+          </div>
+          <Button size="small" variant="quiet" className="market-inspector-back" data-action="market-detail-back" disabled={saving} onClick={onCancel}>{en ? "← Back to list" : "← 返回列表"}</Button>
         </div>
-        {targetAvatar ? (
-          <div className="market-inspector-title-row">
-            <AvatarBadge src={targetAvatar} name={preview?.target.name || pin.id} size="xl" label={preview?.target.name || pin.id} />
-            <div className="market-inspector-title-meta">
-              <h3>{preview?.target.name || pin.id}</h3>
-              <p className="market-pin">v{pin.version}{alreadyInstalledUpToDate ? (en ? " · Up to date on this machine" : " · 本机已是当前版本") : ""}</p>
-            </div>
+
+        <div className="market-hero-main">
+          {targetAvatar && <AvatarBadge src={targetAvatar} name={target?.name || pin.id} size="xl" label={target?.name || pin.id} />}
+          <div className="market-hero-copy">
+            <h2 className="market-hero-title">{target?.name || pin.id}</h2>
+            {heroSummary && <p className="market-hero-summary">{heroSummary}</p>}
+            {heroMetrics.length > 0 && <div className="market-hero-metrics">{heroMetrics.map((m, i) => <span key={i} className="market-blueprint-pill">{m}</span>)}</div>}
           </div>
-        ) : (
-          <>
-            <h3>{preview?.target.name || pin.id}</h3>
-            <p className="market-pin">v{pin.version}{alreadyInstalledUpToDate ? (en ? " · Up to date on this machine" : " · 本机已是当前版本") : ""}</p>
-          </>
-        )}
-        {isLocalPlugin && preview?.target.publishedPurpose && <p className="market-field-note">{preview.target.publishedPurpose}</p>}
-        <details className="market-meta-disclosure">
-          <summary>{en ? "Version & verification details" : "版本与校验详情"}</summary>
-          <p className="market-pin">ID <code>{pin.id}</code><br />Commit <code>{pin.commit}</code>{preview ? <><br />{en ? "Catalog revision " : "目录修订 "}{preview.catalog_revision}</> : null}</p>
-        </details>
-        {readOnly && <p className="market-field-note">{en ? "Read-only preview" : "只读预览"}</p>}
-        {pinnedRelease?.revocation && !preview?.target.communityPluginRelease && (
-          <p className="market-issue" role="status"><MarketReleaseNotice {...pinnedRelease.revocation} en={en} /></p>
-        )}
-        {choices.length > 0 && (versions.length > 1 || selectedIndex < 0) && (
-          <div className="sp-field">
-            <span className="sp-field-label">{en ? "Select version" : "选择版本"}</span>
-            <PaperSelect label={en ? "Select version" : "选择版本"} hideLabel block allowEmpty={false} disabled={saving}
-              values={selectedIndex >= 0 ? [String(selectedIndex)] : []}
-              placeholder={selectedIndex < 0 ? `${en ? "Linked version" : "链接指定的快照"} · ${pin.version}` : undefined}
-              options={choices.map((r, index) => ({ value: String(index), label: `${r.version} · ${r.commit_sha.slice(0, 10)}` }))}
-              onChange={(next) => { const r = next[0] ? choices[Number(next[0])] : undefined; if (r) onSelect(marketPin(r)); }} />
-          </div>
-        )}
+          {!isLocalPlugin && preview && showSetupForm && <div className="market-hero-cta">{primaryButton}</div>}
+        </div>
+        {pinnedRelease?.revocation && !target?.communityPluginRelease && <p className="market-issue" role="status"><MarketReleaseNotice {...pinnedRelease.revocation} en={en} /></p>}
       </header>
 
       {error && (
         <div role="alert" className="market-issue">
           {error}
-          {stalePreviewOnError && (
-            <p className="market-field-note">{en ? "Preview below reflects your previous valid settings; adjust options or click Refresh preview." : "下方预览仍为修改参数前的旧结果；修正选项或点击「重新预览」后将刷新。"}</p>
-          )}
+          {stalePreviewOnError && <p className="market-field-note">{en ? "Preview below reflects your previous valid settings; adjust options or click Refresh preview." : "下方预览仍为修改参数前的旧结果；修正选项或点击「重新预览」后将刷新。"}</p>}
         </div>
       )}
-      {!current && !error && <p role="status">{en ? "Loading resource details…" : "正在读取资源详情…"}</p>}
+      {!current && !error && <p role="status" className="market-loading-note">{en ? "Loading resource details…" : "正在读取资源详情…"}</p>}
 
       {preview && installedCopies.length > 0 && (
         <section className="market-installed-box" aria-label={en ? "Installed on this machine" : "已安装在本机"}>
           <div className="market-installed-head">
             <h3>{en ? "Installed locally" : "已安装在本机"}</h3>
-            {onManageInstalled && (
-              <Button size="small" variant="quiet" data-action="market-goto-installed" disabled={saving}
-                onClick={() => onManageInstalled(installedCopies[0]?.target.id)}>
-                {en ? "Plugins & Market → Installed ↗" : "前往插件与市场 → 已安装"}
-              </Button>
-            )}
+            {onManageInstalled && <Button size="small" variant="quiet" data-action="market-goto-installed" disabled={saving} onClick={() => onManageInstalled(installedCopies[0]?.target.id)}>{en ? "Plugins & Market → Installed ↗" : "前往插件与市场 → 已安装"}</Button>}
           </div>
           <ul className="market-installed-list">
             {installedCopies.map((copy) => {
-              const { target, version } = copy;
-              const key = `${target.kind}:${target.id}`;
-              const confirming = confirmUninstall?.kind === target.kind && confirmUninstall.id === target.id;
+              const { target: copyTarget, version } = copy;
+              const key = `${copyTarget.kind}:${copyTarget.id}`;
+              const confirming = confirmUninstall?.kind === copyTarget.kind && confirmUninstall.id === copyTarget.id;
               const busyHere = uninstallingKey === key;
               return (
                 <li key={key} className="market-installed-row">
-                  <span className="market-installed-meta"><code>{target.id}</code> <small>v{version}</small></span>
+                  <span className="market-installed-meta"><code>{copyTarget.id}</code> <small className="market-num">v{version}</small></span>
                   <span className="market-installed-actions">
-                    {onViewLocal && <Button size="small" variant="quiet" disabled={saving || Boolean(uninstallingKey)} onClick={() => onViewLocal(target, preview.target)}>{en ? "View local" : "去本地查看"}</Button>}
+                    {onViewLocal && <Button size="small" variant="quiet" disabled={saving || Boolean(uninstallingKey)} onClick={() => onViewLocal(copyTarget, preview.target)}>{en ? "View local" : "去本地查看"}</Button>}
                     {renderInstalledActions?.(copy, { pkg: preview.target, options, current, edit, totalCopies: installedCopies.length })}
-                    {onUninstallLocal && copy.uninstallable && !confirming && (
-                      <Button size="small" variant="quiet" disabled={saving || Boolean(uninstallingKey)}
-                        onClick={() => { clearErrors(); setRemoveBrowsers(false); setConfirmUninstall(target); }}>
-                        {en ? "Uninstall" : "卸载"}
-                      </Button>
-                    )}
+                    {onUninstallLocal && copy.uninstallable && !confirming && <Button size="small" variant="quiet" disabled={saving || Boolean(uninstallingKey)} onClick={() => { clearErrors(); setRemoveBrowsers(false); setConfirmUninstall(copyTarget); }}>{en ? "Uninstall" : "卸载"}</Button>}
                   </span>
                   {confirming && (
                     <div className="market-uninstall-confirm" role="alert">
-                      <span>{target.kind === "plugin"
-                        ? (en ? `Uninstall “${target.id}”? This removes the plugin while keeping your user data and settings in ~/.hikoo.` : `确定卸载「${target.id}」？将移除该插件，你在 ~/.hikoo 中的用户数据与配置会完整保留。`)
-                        : (en ? `Uninstall “${target.id}”? This removes the local item definition and its own configuration; other user data and files in ~/.hikoo remain intact.` : `确定卸载「${target.id}」？将移除该本机条目定义及其专属配置，~/.hikoo 中其余用户数据与本地文件保留。`)}</span>
-                      {target.kind === "identity" && (
-                        <label className="market-check">
-                          <input type="checkbox" checked={removeBrowsers} disabled={busyHere || saving} onChange={(e) => setRemoveBrowsers(e.target.checked)} />
-                          <span>{en ? "Also delete isolated browser profile (keeps web logins by default for reinstall)" : "同时删除独立浏览器资料（含网站登录态，默认保留以便重装复用）"}</span>
-                        </label>
+                      <span>{copyTarget.kind === "plugin"
+                        ? (en ? `Uninstall “${copyTarget.id}”? This removes the plugin while keeping your user data and settings in ~/.hikoo.` : `确定卸载「${copyTarget.id}」？将移除该插件，你在 ~/.hikoo 中的用户数据与配置会完整保留。`)
+                        : (en ? `Uninstall “${copyTarget.id}”? This removes the local item definition and its own configuration; other user data and files in ~/.hikoo remain intact.` : `确定卸载「${copyTarget.id}」？将移除该本机条目定义及其专属配置，~/.hikoo 中其余用户数据与本地文件保留。`)}</span>
+                      {copyTarget.kind === "identity" && (
+                        <label className="market-check"><input type="checkbox" checked={removeBrowsers} disabled={busyHere || saving} onChange={(e) => setRemoveBrowsers(e.target.checked)} />
+                          <span>{en ? "Also delete isolated browser profile (keeps web logins by default)" : "同时删除独立浏览器资料（默认保留以便重装复用）"}</span></label>
                       )}
                       <span className="market-installed-actions">
-                        <Button size="small" variant="danger" busy={busyHere} disabled={saving} onClick={() => void runUninstall(target)}>{en ? "Confirm uninstall" : "确认卸载"}</Button>
+                        <Button size="small" variant="danger" busy={busyHere} disabled={saving} onClick={() => void runUninstall(copyTarget)}>{en ? "Confirm uninstall" : "确认卸载"}</Button>
                         <Button size="small" variant="quiet" disabled={busyHere} onClick={() => { setRemoveBrowsers(false); setConfirmUninstall(null); }}>{en ? "Cancel" : "取消"}</Button>
                       </span>
                     </div>
@@ -1099,206 +1303,140 @@ export function MarketInstallPanel<P extends MarketPackage>({
         </section>
       )}
 
-      {preview && <TemplateBlueprintOverview preview={preview} en={en} />}
+      {renderCoreBody()}
       {preview && renderTargetOverview?.(preview.target)}
 
-      {preview && showSetupForm && (() => {
-        const pkgNameById = new Map(preview.packages.map((p) => [p.id, p.name]));
-        const hasPluginRelease = preview.packages.some((p) => Boolean(p.pluginRelease || p.communityPluginRelease));
-        const hasPackageAlert = preview.packages.some((p) => Boolean(p.browserProfile || p.requiresAuthorization))
-          || preview.issues.some((issue) => Boolean(issue.packageId) && issue.code !== "MARKET_CHOICE_REQUIRED");
-        const keptIds = options.keepExisting ?? [];
-        const normalChanges = preview.changes.filter((c) => !c.collision && !(c.action === "replace" && !c.confirmed));
-        const visibleIssues = blockingIssues.filter((issue) => !(issue.code === "MARKET_CHOICE_REQUIRED" && conflictEntries.length > 0));
-        const packageList = (
-          <ol className="market-packages">
-            {preview.packages.map((p) => (
-              <li key={p.id}>
-                <details open={Boolean(p.browserProfile || p.pluginRelease || p.communityPluginRelease || preview.packages.length === 1) || undefined}>
-                  <summary>
-                    {p.name}{" "}
-                    <span>
-                      {marketTypeName(p.type, en)} · v{p.version}
-                      {p.browserProfile
-                        ? (p.browserProfile.status === "auto-isolated" ? (en ? " · isolated ID" : " · 已自动隔离 ID")
-                          : p.browserProfile.status === "collision-confirm-required" ? (en ? " · browser profile check" : " · 需确认浏览器资料")
-                            : (en ? " · reusing browser profile" : " · 复用已有浏览器资料"))
-                        : ""}
-                    </span>
-                  </summary>
-                  <MarketPackageFields pkg={p} options={options} onChange={edit} />
-                  {p.pluginRelease && <PluginReleaseDetails release={p.pluginRelease} en={en} />}
-                  {p.communityPluginRelease && (
-                    <CommunityReleaseDetails release={p.communityPluginRelease} en={en}
-                      review={current && !readOnly && p.communityPluginRelease.trustIntent && bridge ? () => void trustPublisher(p) : undefined} />
-                  )}
-                  {renderPackageControls?.({ pkg: p, options, current, edit })}
-                  {p.requiresAuthorization && (
-                    <p className="market-field-note">{en ? "After installation, enter the full Authorization header value in the local credentials panel." : "安装后在本机凭据面板填写 Authorization 的完整值，例如 Bearer <your-token>。运行时原样发送。"}</p>
-                  )}
-                  <details className="market-meta-disclosure">
-                    <summary>
-                      {en ? "Source & checksum details" : "版本校验与依赖明细"}
-                      {p.dependency_lock.length > 0 ? (en ? ` (${p.dependency_lock.length} pinned dependencies)` : `（含 ${p.dependency_lock.length} 项锁定依赖）`) : ""}
-                    </summary>
-                    <p className="market-pin"><code>{p.id}</code><br />Git <code>{p.commit}</code><br />SHA-256 <code>{p.content_sha256}</code></p>
-                    {p.dependency_lock.length > 0 && (
-                      <ul>
-                        {p.dependency_lock.map((dep) => (
-                          <li className="market-pin" key={dep.id}><code>{dep.id}</code> · v{dep.version}<br />Git <code>{dep.commit_sha}</code><br />SHA-256 <code>{dep.content_sha256}</code></li>
-                        ))}
-                      </ul>
-                    )}
-                  </details>
-                </details>
-              </li>
-            ))}
-          </ol>
-        );
-        return (
-          <fieldset disabled={saving || readOnly} className="market-setup">
-            <legend className="market-sr">{en ? "Install options" : "安装选项"}</legend>
-            {preview.packages.some((p) => p.requiresWorkspace) && (
-              <section>
-                <h3>{en ? "Local working folder" : "本地工作目录"}</h3>
-                <DirectoryPickerField title={en ? "Choose working directory accessible by this MCP" : "选择资源可访问的工作目录"}
-                  value={options.workspace ?? preview.effectiveOptions?.workspace ?? ""} onChange={(workspace) => edit({ ...options, workspace })} />
-              </section>
-            )}
-            {conflictEntries.length > 0 && (
-              <section className="market-conflict-section" aria-label={en ? "Resolve update conflicts" : "处理更新字段冲突"}>
-                <h3>{en ? "Choose how to resolve local changes" : "检测到本机与新版存在字段冲突"}</h3>
-                <p className="market-field-note">{en ? "Pick whether to keep your local value or adopt the new version for each conflicted field:" : "以下字段在本机已修改且市场新版有更新，请选择保留本机或采纳新版："}</p>
-                <div className="market-overwrite-list">
-                  {conflictEntries.map(({ item, conflicts }) => (
-                    <ConflictChoiceCard key={`${item.packageId}:${item.localId}`} item={item} conflicts={conflicts}
-                      selectedChoices={options.choices?.[item.packageId]} onSelectChoice={(fieldId, choice) => setConflictChoice(item.packageId, fieldId, choice)} en={en} />
-                  ))}
-                </div>
-              </section>
-            )}
-            {unconfirmedOverwrites.length > 0 && (
-              <section className="market-overwrite-section">
-                <h3>{en ? "Existing local configuration found" : "本机已有同名配置，请选择处理方式"}</h3>
-                <p className="market-field-note">{en ? "Choose whether to keep your existing local configuration or save this item as a new copy:" : "你可以保留本机现有配置，或另存为新副本避免覆盖："}</p>
-                <div className="market-overwrite-list">
-                  {unconfirmedOverwrites.map((c) => (
-                    <OverwriteCard key={`${c.packageId}/${c.target.kind}/${c.target.id}`} change={c} pkgName={pkgNameById.get(c.packageId)}
-                      confirmed={Boolean(c.confirmationId && options.confirmations?.includes(c.confirmationId))}
-                      onConfirm={() => c.confirmationId && confirmOverwrite(c.confirmationId)}
-                      onKeepExisting={c.canKeepExisting ? () => keepExistingPkg(c.packageId) : undefined}
-                      onSaveAsNewCopy={c.suggestedLocalId ? () => saveAsNewCopy(c.packageId, c.suggestedLocalId!) : undefined} en={en} />
-                  ))}
-                </div>
-              </section>
-            )}
-            {keptIds.length > 0 && (
-              <section className="market-kept-section">
-                <p className="market-field-note">{en ? "Keeping existing local config (unchanged):" : "已选择保留本机现有配置（本次不会修改）："}</p>
-                <ul className="market-kept-list">
-                  {keptIds.map((pkgId) => (
-                    <li key={pkgId} className="market-kept-row">
-                      <span>{pkgNameById.get(pkgId) ?? pkgId}</span>
-                      <Button size="small" variant="quiet" onClick={() => unkeepExistingPkg(pkgId)}>{en ? "Change choice" : "改回查看选项"}</Button>
-                    </li>
-                  ))}
-                </ul>
-              </section>
-            )}
-            {hasPluginRelease ? (
-              <section><h3>{en ? "Release & publisher details" : "发行与发布者详情"}</h3>{packageList}</section>
-            ) : (
-              <section>
-                <details className="market-advanced-disclosure" open={hasPackageAlert || undefined}>
-                  <summary>{en ? `Local ID & bundled items (${preview.packages.length})` : `自定义本机 ID 与包含资源（${preview.packages.length} 项）`}</summary>
-                  <p className="market-field-note">{en ? "Default local IDs work out of the box. Expand only if you want to rename a local ID or inspect checksums." : "默认直接一键落盘；仅在需要修改本机 ID 或核对校验信息时展开调整。"}</p>
-                  {packageList}
-                </details>
-              </section>
-            )}
-            {normalChanges.length > 0 && (
-              <section>
-                <details className="market-meta-disclosure">
-                  <summary>{summarizeLocalChanges(normalChanges, en)}</summary>
-                  <ul className="market-changes">
-                    {normalChanges.map((c) => <ChangeRow key={`${c.packageId}/${c.target.kind}/${c.target.id}`} change={c} pkgName={pkgNameById.get(c.packageId)} en={en} />)}
-                  </ul>
-                </details>
-              </section>
-            )}
-            {visibleIssues.length > 0 && (
-              <section className="market-issue" aria-label={en ? "Required before installation" : "安装前需处理"}>
-                <h3>{en ? "Required before installation" : "安装前需处理"}</h3>
-                <ul>
-                  {visibleIssues.map((issue, i) => (
-                    <li key={i} data-issue-code={issue.code}>
-                      {formatMarketIssueMessage(issue, en)}
-                      {issue.packageId && <small> {pkgNameById.get(issue.packageId) ?? issue.packageId}</small>}
-                    </li>
-                  ))}
-                </ul>
-              </section>
-            )}
-          </fieldset>
-        );
-      })()}
-
-      {invalidRelease && !preview?.issues.length && (
-        <p className="market-issue" role="alert">{en ? "This plugin release cannot be installed. Refresh its verification details." : "当前插件发行未通过采用检查，请重新预览。"}</p>
+      {preview && showSetupForm && (
+        <fieldset disabled={saving || readOnly} className="market-setup">
+          <legend className="market-sr">{en ? "Install options" : "安装选项"}</legend>
+          {preview.packages.some((p) => p.requiresWorkspace) && (
+            <section className="market-section-card">
+              <h3>{en ? "Local working folder" : "本地工作目录"}</h3>
+              <DirectoryPickerField title={en ? "Choose working directory accessible by this MCP" : "选择资源可访问的工作目录"}
+                value={options.workspace ?? preview.effectiveOptions?.workspace ?? ""} onChange={(workspace) => edit({ ...options, workspace })} />
+            </section>
+          )}
+          {blockingTrustPkgs.map((p) => (
+            <section key={`trust-${p.id}`} className="market-section-card">
+              <CommunityReleaseDetails release={p.communityPluginRelease!} en={en} review={current && !readOnly && p.communityPluginRelease!.trustIntent && bridge ? () => void trustPublisher(p) : undefined} />
+            </section>
+          ))}
+          {authNoticePkgs.map((p) => <p key={`auth-${p.id}`} className="market-field-note">{en ? `${p.name}: enter the full Authorization header value in the local credentials panel after install.` : `${p.name}：安装后请在本机凭据面板填写完整的 Authorization 值。`}</p>)}
+          {conflictEntries.length > 0 && (
+            <section className="market-conflict-section" aria-label={en ? "Resolve update conflicts" : "处理更新字段冲突"}>
+              <h3>{en ? "Choose how to resolve local changes" : "检测到本机与新版存在字段冲突"}</h3>
+              <p className="market-field-note">{en ? "Pick whether to keep your local value or adopt the new version for each conflicted field:" : "以下配置在本机已修改且市场新版有更新，请选择保留本机或采纳新版："}</p>
+              <div className="market-overwrite-list">
+                {conflictEntries.map(({ item, conflicts }) => (
+                  <ConflictChoiceCard key={`${item.packageId}:${item.localId}`} item={item} conflicts={conflicts} selectedChoices={options.choices?.[item.packageId]} onSelectChoice={(fieldId, choice) => setConflictChoice(item.packageId, fieldId, choice)} en={en} />
+                ))}
+              </div>
+            </section>
+          )}
+          {unconfirmedOverwrites.length > 0 && (
+            <section className="market-overwrite-section">
+              <h3>{en ? "Existing local configuration found" : "本机已有同名配置，请选择处理方式"}</h3>
+              <p className="market-field-note">{en ? "Choose whether to keep your existing local configuration or save this item as a new copy:" : "你可以保留本机现有配置，或另存为新副本避免覆盖："}</p>
+              <div className="market-overwrite-list">
+                {unconfirmedOverwrites.map((c) => (
+                  <OverwriteCard key={`${c.packageId}/${c.target.kind}/${c.target.id}`} change={c} pkgName={pkgNameById.get(c.packageId)}
+                    confirmed={Boolean(c.confirmationId && options.confirmations?.includes(c.confirmationId))}
+                    onConfirm={() => c.confirmationId && confirmOverwrite(c.confirmationId)}
+                    onKeepExisting={c.canKeepExisting ? () => keepExistingPkg(c.packageId) : undefined}
+                    onSaveAsNewCopy={c.suggestedLocalId ? () => saveAsNewCopy(c.packageId, c.suggestedLocalId!) : undefined} en={en} />
+                ))}
+              </div>
+            </section>
+          )}
+          {keptIds.length > 0 && (
+            <section className="market-kept-section">
+              <p className="market-field-note">{en ? "Keeping existing local config (unchanged):" : "已选择保留本机现有配置（本次不会修改）："}</p>
+              <ul className="market-kept-list">
+                {keptIds.map((pkgId) => <li key={pkgId} className="market-kept-row"><span>{pkgNameById.get(pkgId) ?? pkgId}</span><Button size="small" variant="quiet" onClick={() => unkeepExistingPkg(pkgId)}>{en ? "Change choice" : "改回查看选项"}</Button></li>)}
+              </ul>
+            </section>
+          )}
+          {visibleIssues.length > 0 && (
+            <section className="market-issue" aria-label={en ? "Required before installation" : "安装前需处理"}>
+              <h3>{en ? "Required before installation" : "安装前需处理"}</h3>
+              <ul>
+                {visibleIssues.map((issue, i) => <li key={i} data-issue-code={issue.code}>{formatMarketIssueMessage(issue, en)}{issue.packageId && <small> {pkgNameById.get(issue.packageId) ?? issue.packageId}</small>}</li>)}
+              </ul>
+            </section>
+          )}
+        </fieldset>
       )}
+
+      {invalidRelease && !preview?.issues.length && <p className="market-issue" role="alert">{en ? "This plugin release cannot be installed. Refresh its verification details." : "当前插件发行未通过采用检查，请重新预览。"}</p>}
 
       <div className="market-actions">
         {!isLocalPlugin && (showSetupForm ? (
-          <>
-            <Button variant="primary" data-action="market-install-primary" disabled={!canSubmit || (alreadyInstalledUpToDate && !hasWriteChanges)} busy={saving} onClick={handlePrimaryInstallClick}>
-              {primaryButtonLabel}
-            </Button>
-            {(alreadyInstalledUpToDate || (reinstallExpanded && installedCopies.length > 0 && !hasPendingUpgrade)) && (
-              <Button variant="quiet" disabled={saving} onClick={() => { setReinstallExpanded(false); setOptions({}); }}>{en ? "Collapse options" : "收起选项"}</Button>
-            )}
-          </>
-        ) : (
-          <Button size="small" variant="quiet" disabled={saving} onClick={() => setReinstallExpanded(true)}>{en ? "Install another copy or adjust local ID" : "另装新副本或调整本机 ID"}</Button>
-        ))}
-        {isLocalPlugin && installedCopies.length === 0 && onManageInstalled && (
-          <Button size="small" variant="primary" data-action="market-goto-installed" disabled={saving} onClick={() => onManageInstalled(preview?.target.pluginRelease?.pluginId)}>
-            {en ? "Plugins & Market → Installed ↗" : "前往插件与市场 → 已安装"}
-          </Button>
-        )}
+          <>{primaryButton}{(alreadyInstalledUpToDate || (reinstallExpanded && installedCopies.length > 0 && !hasPendingUpgrade)) && <Button variant="quiet" disabled={saving} onClick={() => { setReinstallExpanded(false); setOptions({}); }}>{en ? "Collapse options" : "收起选项"}</Button>}</>
+        ) : <Button size="small" variant="quiet" disabled={saving} onClick={() => setReinstallExpanded(true)}>{en ? "Install another copy or adjust local ID" : "另装新副本或调整本机 ID"}</Button>)}
+        {isLocalPlugin && installedCopies.length === 0 && onManageInstalled && <Button size="small" variant="primary" data-action="market-goto-installed" disabled={saving} onClick={() => onManageInstalled(preview?.target.pluginRelease?.pluginId)}>{en ? "Plugins & Market → Installed ↗" : "前往插件与市场 → 已安装"}</Button>}
         {!isLocalPlugin && (error || actionFailed || blockingIssues.length > 0 || invalidRelease) ? <Button disabled={saving} onClick={retry}>{en ? "Refresh preview" : "重新预览"}</Button> : null}
         <Button variant="quiet" disabled={saving} onClick={onCancel}>{alreadyInstalledUpToDate ? (en ? "Back to market" : "返回市场") : (en ? "Cancel" : "取消")}</Button>
       </div>
 
-      <LightDialog open={securityConfirmOpen} size="sm" busy={saving}
-        eyebrow={en ? "Community security confirmation" : "社区资源安全确认"}
-        title={en ? "Confirm before downloading" : "下载前安全确认"}
-        onClose={() => { if (!saving) setSecurityConfirmOpen(false); }}
+      <details className="market-advanced-drawer" open={hasBlockingAdvancedAlert || undefined}>
+        <summary>
+          {en ? "Advanced options & verification" : "高级选项与版本校验"}
+          {preview ? <span className="market-advanced-meta market-num">{en ? `${preview.packages.length} item(s) · ${normalChanges.length} write(s)` : `${preview.packages.length} 项资源 · ${normalChanges.length} 项写入`}</span> : null}
+        </summary>
+        <div className="market-advanced-body">
+          <div className="market-advanced-block">
+            <h4>{en ? "Release verification" : "版本与来源校验"}</h4>
+            <DlRows rows={[
+              [en ? "Resource ID" : "资源 ID", <code>{pin.id}</code>],
+              [en ? "Git Commit" : "提交哈希", <code>{pin.commit}</code>],
+              preview && [en ? "Catalog revision" : "目录修订", <span className="market-num">{preview.catalog_revision}</span>],
+              target?.content_sha256 && [en ? "SHA-256" : "内容摘要", <code>{target.content_sha256}</code>],
+            ]} />
+          </div>
+          {preview && showSetupForm && (
+            <div className="market-advanced-block">
+              <h4>{en ? "Local IDs & included packages" : "自定义本机 ID 与包含资源"}</h4>
+              <ol className="market-packages">
+                {preview.packages.map((p) => (
+                  <li key={p.id} className="market-package-item">
+                    <div className="market-package-item-head"><strong>{p.name}</strong><span>{marketTypeName(p.type, en)} · v{p.version}</span></div>
+                    <MarketPackageFields pkg={p} options={options} onChange={edit} />
+                    {p.pluginRelease && <PluginReleaseDetails release={p.pluginRelease} en={en} />}
+                    {p.communityPluginRelease && !blockingTrustPkgs.includes(p) && <CommunityReleaseDetails release={p.communityPluginRelease} en={en} />}
+                    {renderPackageControls?.({ pkg: p, options, current, edit })}
+                    {p.dependency_lock.length > 0 && <p className="market-pin">{en ? "Pinned dependencies: " : "锁定依赖："}{p.dependency_lock.map((dep) => `${dep.id}@v${dep.version}`).join(", ")}</p>}
+                  </li>
+                ))}
+              </ol>
+            </div>
+          )}
+          {normalChanges.length > 0 && (
+            <div className="market-advanced-block">
+              <h4>{summarizeLocalChanges(normalChanges, en)}</h4>
+              <ul className="market-changes">{normalChanges.map((c) => <ChangeRow key={`${c.packageId}/${c.target.kind}/${c.target.id}`} change={c} pkgName={pkgNameById.get(c.packageId)} en={en} />)}</ul>
+            </div>
+          )}
+        </div>
+      </details>
+
+      <LightDialog open={securityConfirmOpen} size="sm" busy={saving} eyebrow={en ? "Community security confirmation" : "社区资源安全确认"}
+        title={en ? "Confirm before downloading" : "下载前安全确认"} onClose={() => { if (!saving) setSecurityConfirmOpen(false); }}
         footer={
           <div className="market-security-dialog-foot">
             <Button size="small" variant="quiet" disabled={saving} onClick={() => setSecurityConfirmOpen(false)}>{en ? "Cancel" : "取消"}</Button>
-            <Button size="small" variant="primary" data-action="market-security-confirm" busy={saving}
-              onClick={() => void executeInstall(unconfirmedReviews.map((r) => r.confirmationId))}>
-              {en ? "Confirm & download" : "确认安全并下载"}
-            </Button>
+            <Button size="small" variant="primary" data-action="market-security-confirm" busy={saving} onClick={() => void executeInstall(unconfirmedReviews.map((r) => r.confirmationId))}>{en ? "Confirm & download" : "确认安全并下载"}</Button>
           </div>
         }
       >
         <div className="market-security-dialog-body">
-          <p className="market-security-lead">
-            {en ? "This download includes community-maintained executable plugin or MCP tool(s). Review the source and execution details before installing:" : "本次下载包含社区维护的可执行插件或 MCP 工具，将在本机运行命令或连接外部服务，请核对来源后确认下载："}
-          </p>
+          <p className="market-security-lead">{en ? "This download includes community-maintained executable plugin or MCP tool(s). Review the source and execution details before installing:" : "本次下载包含社区维护的可执行插件或 MCP 工具，将在本机运行命令或连接外部服务，请核对来源后确认下载："}</p>
           {securityPackages.map((pkg) => {
-            const mcp = pkg.mcpSource;
-            const rel = pkg.communityPluginRelease;
-            const pr = pkg.pluginRelease;
+            const mcp = pkg.mcpSource; const rel = pkg.communityPluginRelease; const pr = pkg.pluginRelease;
             const trustLabel = formatPublisherTrustStatus(rel?.localTrustStatus, en);
             const credKeys = [...(mcp?.envKeys ?? []), ...(mcp?.headerKeys ?? [])];
             return (
               <div key={pkg.id} className="market-security-card">
-                <div className="market-security-card-head">
-                  <strong>{pkg.name}</strong>
-                  <span className="market-blueprint-pill">{marketTypeName(pkg.type, en)}</span>
-                </div>
+                <div className="market-security-card-head"><strong>{pkg.name}</strong><span className="market-blueprint-pill">{marketTypeName(pkg.type, en)}</span></div>
                 <DlRows rows={[
                   (rel?.ownerGithub || pkg.ownerGithub) && [en ? "Source" : "来源", `@${rel?.ownerGithub || pkg.ownerGithub}`],
                   pr && [en ? "Signature" : "宿主验签", pr.signatureValid ? (en ? "Verified" : "通过") : (en ? "Failed" : "未通过")],
@@ -1320,14 +1458,7 @@ export function MarketInstallPanel<P extends MarketPackage>({
             const coveredPkgIds = new Set(securityPackages.map((p) => p.id));
             const extraReviews = unconfirmedReviews.filter((r) => !coveredPkgIds.has(r.packageId));
             return extraReviews.length > 0 ? (
-              <ul className="market-security-review-list">
-                {extraReviews.map((r) => (
-                  <li key={r.confirmationId}>
-                    <strong>{formatReviewLabel(r.kind, en)}</strong>
-                    {r.value ? <span> · {r.value}</span> : null}
-                  </li>
-                ))}
-              </ul>
+              <ul className="market-security-review-list">{extraReviews.map((r) => <li key={r.confirmationId}><strong>{formatReviewLabel(r.kind, en)}</strong>{r.value ? <span> · {r.value}</span> : null}</li>)}</ul>
             ) : null;
           })()}
         </div>
@@ -1336,18 +1467,12 @@ export function MarketInstallPanel<P extends MarketPackage>({
   );
 }
 
-function CommunityReleaseDetails({ release, en, review }: {
-  release: NonNullable<MarketPackage["communityPluginRelease"]>; en: boolean; review?: () => void;
-}) {
+function CommunityReleaseDetails({ release, en, review }: { release: NonNullable<MarketPackage["communityPluginRelease"]>; en: boolean; review?: () => void }) {
   const status = release.isolationSupport === "enforced" ? (en ? "Enforced" : "已启用") : (en ? "Unsupported on this host" : "当前宿主不支持");
   return (
     <section>
       <h4>{en ? "Community publisher" : "社区发布者"}</h4>
-      {release.revocationStatus !== "clear" && (
-        <p className="market-issue" role="status">
-          <MarketReleaseNotice severity={release.revocationStatus} reason={release.revocationReason} fixedVersion={release.fixedVersion} en={en} />
-        </p>
-      )}
+      {release.revocationStatus !== "clear" && <p className="market-issue" role="status"><MarketReleaseNotice severity={release.revocationStatus} reason={release.revocationReason} fixedVersion={release.fixedVersion} en={en} /></p>}
       <DlRows rows={[
         [en ? "Publisher" : "发布者", `@${release.ownerGithub} · ${release.ownerGithubId}`],
         [en ? "Source commit" : "固定源码", <>{release.sourceRepo} · <code>{release.sourceCommit}</code></>],
@@ -1358,11 +1483,7 @@ function CommunityReleaseDetails({ release, en, review }: {
         [en ? "Capabilities" : "能力", `${release.declaredCapabilities.join(", ")} ${release.declaredRuntimeTarget ?? ""}`.trim()],
         [en ? "Egress hosts" : "出站主机", release.egressHosts.join(", ") || (en ? "None" : "无")],
       ]} />
-      {review && (
-        <Button size="small" variant="primary" onClick={review}>
-          {release.localTrustStatus === "key-rotated" ? (en ? "Review key rotation" : "复核发布者换钥") : (en ? "Review publisher trust" : "复核发布者信任")}
-        </Button>
-      )}
+      {review && <Button size="small" variant="primary" onClick={review}>{release.localTrustStatus === "key-rotated" ? (en ? "Review key rotation" : "复核发布者换钥") : (en ? "Review publisher trust" : "复核发布者信任")}</Button>}
     </section>
   );
 }

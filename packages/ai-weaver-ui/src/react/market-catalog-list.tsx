@@ -242,8 +242,7 @@ export function MarketCatalogList<T extends MarketCatalogRow>({
               composition: cardComposition?.(item, en) ?? renderSecretarySoulCard(item, en),
               tags: [...new Set([...(bookmarks[item.id] ?? []), ...(item.categories ?? []), ...(item.tags ?? [])])],
               badge: item.source === "official" ? (en ? "Official" : "官方") : (en ? "Community" : "社区"),
-              metrics: [{ label: en ? "Maintainer" : "维护者", value: item.owner_github || item.source },
-                ...(item.dependency_lock ? [{ label: en ? "Pinned dependencies" : "锁定依赖", value: item.dependency_lock.length }] : [])],
+              metrics: [{ label: en ? "Maintainer" : "维护者", value: item.owner_github || item.source }],
             };
           }}
           empty={<EmptyState center title={emptyTitle} actions={filtering ? <Button onClick={() => {
