@@ -440,7 +440,6 @@ export function useIdentityWorkbenchController(options: {
                       model: prev.model,
                       reasoningEffort: prev.reasoningEffort,
                       contextWindowTokens: prev.contextWindowTokens,
-                      permissionMode: prev.permissionMode,
                       supplyMode: prev.supplyMode,
                       accountPool: prev.accountPool,
                       accountId: prev.accountId,

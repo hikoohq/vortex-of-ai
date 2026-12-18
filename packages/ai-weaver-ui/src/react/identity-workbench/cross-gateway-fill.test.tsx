@@ -278,7 +278,6 @@ describe("Identity workbench cross-gateway one-click fill discovery & UI renderi
       model: "",
       reasoningEffort: "",
       contextWindowTokens: "",
-      permissionMode: "inherit",
       supplyMode: "native",
       accountPool: true,
       accountId: "",

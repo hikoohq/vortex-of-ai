@@ -18,7 +18,7 @@ export type MarketTemplateIdentityBindingChoice =
   | { mode: "omit" }
   | { mode: "install-new" };
 export interface MarketIdentityOptions {
-  model?: string; reasoningEffort?: string; login?: "harness" | "identity"; gatewayId?: string | null; applyRecommendedPermission?: boolean;
+  model?: string; reasoningEffort?: string; login?: "harness" | "identity"; gatewayId?: string | null;
   supply?: MarketIdentitySupplyChoice | null; modelChoice?: MarketIdentityModelChoice | null; reasoningEffortChoice?: string | null;
 }
 export interface MarketLocalReadyIdentityOption {
@@ -57,7 +57,7 @@ export interface MarketIdentitySelectionPlan {
   }>;
   seats: MarketSeatIdentityChain[];
 }
-export interface MarketSecretaryGovernance { approvalMode?: "manual" | "auto-routine" | "auto-all"; permissions?: { workspaceAndRepos?: boolean; groupOperations?: boolean; channelsAndPlugins?: boolean } }
+export interface MarketSecretaryGovernance { approvalMode?: "manual" | "auto-routine" | "auto-all"; permissionMode?: "read-only" | "edits" | "full-access"; permissions?: { workspaceAndRepos?: boolean; groupOperations?: boolean; channelsAndPlugins?: boolean } }
 export interface MarketProviderOptions { protocol?: MarketProtocol; upstreamUrl?: string; authMode?: MarketAuthMode; subscriptionTarget?: string; defaultModel?: string; apiKey?: string }
 export type MarketMergeChoice = "keep-local" | "use-upstream";
 export type MarketMergeFieldKind = "upstream" | "local" | "conflict" | "historical-drift";
@@ -66,7 +66,8 @@ export interface MarketMergeFieldItem { id: string; path: string; kind: MarketMe
 export interface MarketUpgradeItem { packageId: string; type: string; name: string; localId: string; baseVersion?: string; targetVersion: string; status: MarketMergeStatus | "skipped"; fields: MarketMergeFieldItem[] }
 export interface MarketOptions {
   harnesses?: Record<string, string>; localIds?: Record<string, string>; identities?: Record<string, MarketIdentityOptions>;
-  secretaries?: Record<string, { applyRecommendedGovernance?: boolean }>; workspace?: string; providers?: Record<string, MarketProviderOptions>;
+  secretaries?: Record<string, { applyRecommendedGovernance?: boolean }>; groups?: Record<string, { applyRecommendedPermissions?: boolean }>;
+  workspace?: string; providers?: Record<string, MarketProviderOptions>;
   routes?: Record<string, Record<string, Record<string, string>>>; confirmations?: string[]; keepExisting?: string[];
   choices?: Record<string, Record<string, MarketMergeChoice>>;
   identityBindings?: Record<string, MarketTemplateIdentityBindingChoice | null>;
@@ -85,11 +86,11 @@ export interface MarketBrowserProfileNotice {
 export interface MarketGroupTemplateSource {
   description?: string; leadMemberId?: string; rules?: string; sharedTools?: { kind: string; id: string }[];
   fallback?: MarketFallbackPolicy; patrol?: { enabled?: boolean; memberId?: string; intervalMinutes?: number };
-  idleWatch?: { mode?: string; lanes?: { id: string; name?: string; memberIds: string[] }[] }; orgChart?: unknown;
+  idleWatch?: { mode?: string; lanes?: { id: string; name?: string; memberIds: string[] }[] }; orgChart?: unknown; applyRecommendedPermissions?: boolean;
   members: {
     id: string; name: string; overrideName?: string; resolvedName?: string; role?: string; identity?: string;
     identityHint?: MarketIdentityHintView; fallbackIdentities?: string[]; fallbackIdentityHints?: Record<string, MarketIdentityHintView>;
-    harness?: string; instructions?: string; tools?: { kind: string; id: string }[];
+    harness?: string; instructions?: string; tools?: { kind: string; id: string }[]; permissionMode?: "read-only" | "edits" | "full-access";
   }[];
 }
 export interface MarketIdentityTemplateSource { description?: string; avatar?: string; systemPrompt?: string; tools?: { kind: string; id: string }[] }
@@ -119,7 +120,7 @@ export interface MarketPackage extends MarketPin {
     revocationStatus: "clear" | MarketRevocation["severity"]; revocationReason?: string; fixedVersion?: string;
     adoptable: boolean; egressHosts: string[]; declaredCapabilities: string[]; declaredRuntimeTarget?: string; trustIntent: boolean;
   };
-  identity?: MarketIdentityOptions & { login: "harness" | "identity"; protocol?: MarketProtocol; loginModes: ("harness" | "identity")[]; canOverrideModel: boolean; reasoningEfforts?: string[]; recommendedPermissionMode?: "read-only" | "edits" | "full-access" };
+  identity?: MarketIdentityOptions & { login: "harness" | "identity"; protocol?: MarketProtocol; loginModes: ("harness" | "identity")[]; canOverrideModel: boolean; reasoningEfforts?: string[] };
   provider?: { supportedProtocols: MarketProtocol[]; defaultProtocol: MarketProtocol; defaultUpstreamUrl?: string; defaultAuthMode: MarketAuthMode; authModes: MarketAuthMode[]; subscriptionTargets: { id: string; name: string }[] };
   tiers?: { id: string; name: string; protocol: MarketProtocol; routes: { provider: string; model: string }[] }[];
   skillInstances?: readonly { localId: string; base: { version: string } }[];

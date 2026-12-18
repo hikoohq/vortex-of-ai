@@ -2,32 +2,51 @@ import * as assert from "node:assert/strict";
 import { mkdir, readFile, rename, symlink, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
-import type { AdapterCapabilitySummary, CoreIdentityDocumentItem, HarnessDefaults, HarnessInstallation, IdentitiesListResult,
-  QuotaGetResult } from "@hikoo-core/ai-law-contracts";
+import { failedPrecondition, type AdapterCapabilitySummary, type CoreIdentityDocumentItem, type HarnessDefaults, type HarnessInstallation,
+  type IdentitiesListResult, type QuotaGetResult } from "@hikoo-core/ai-law-contracts";
 import { harnessNativeLinksPath, readResource, readUserTagsFile, removeResource, writeResource, type IdentitiesCatalogResult } from "@hikoo-core/ai-scroll-spec";
 import { writeJsonAtomic } from "@hikoo-core/ai-tide-core";
 import { adapterMethods } from "@hikoo-core/ai-tide-core/adapter";
 import { sandbox, writePluginFixture } from "./daemon-fixture.js";
-import { bridgeAdapter, setupSessions } from "./session-fixture.js";
+import { bridgeAdapter, setupSessions, written } from "./session-fixture.js";
 
 test("pending market identities can be edited, but require a Harness for routing and derivation", async t => {
-  const { core } = await setupSessions(t);
+  const { core, home, runtime } = await setupSessions(t);
   const id = "downloaded";
-  const marketRecommendations = { harness: "fixture", model: "recommended-model", permissionMode: "full-access" };
+  const marketRecommendations = { harness: "fixture", model: "recommended-model" };
   const save = (document: Record<string, unknown>, create = false) =>
     core<CoreIdentityDocumentItem>("identities.save", { id, document: { specVersion: "1", ...document }, create });
-  const saved = await save({ model: "recommended-model", marketRecommendations }, true);
+  const saved = await save({ model: "recommended-model", marketRecommendations: { ...marketRecommendations, permissionMode: "full-access" } }, true);
   assert.equal(saved.pendingSetup, true);
   assert.deepEqual(saved.marketRecommendations, marketRecommendations);
   assert.equal(saved.permissionMode, undefined);
 
   const sources = async () => (await core<{ sources: { id: string }[] }>("identities.deriveCatalog", {})).sources;
   assert.ok(!(await sources()).some(source => source.id === id));
+  await writeResource(home, "identity", id, { permissionMode: "read-only", marketRecommendations: { ...marketRecommendations, permissionMode: "full-access" } });
+  assert.equal((await core<CoreIdentityDocumentItem>("identities.get", { identity: id })).permissionMode, "read-only");
+  let failMigration = true, calls = 0;
+  runtime.registerModule({
+    manifest: { id: written.callerId, name: "Groups", manifestVersion: 1, protocolMajor: 1, version: "1.0.0", kind: "capability" },
+    activate: () => ({ methods: { "groups.pinLegacyIdentityPermission": async (params, caller) => {
+      calls++;
+      assert.deepEqual(params, { identityId: id });
+      assert.deepEqual(caller, { callerKind: "host", callerId: "vortex.core" });
+      assert.equal((await readResource(home, "identity", id)).document.permissionMode, "read-only");
+      if (failMigration) throw failedPrecondition("Permission migration was interrupted.");
+    } } }),
+  });
+  await assert.rejects(save({ name: "Uncommitted", harness: "" }), /Permission migration was interrupted/);
+  assert.equal((await readResource(home, "identity", id)).document.permissionMode, "read-only");
+  failMigration = false;
   const edited = await save({ name: "Renamed", model: "recommended-model", harness: "" });
+  assert.equal(calls, 2);
   assert.equal(edited.name, "Renamed");
   assert.equal(edited.pendingSetup, true);
   assert.equal(Object.hasOwn(edited.document, "harness"), false);
   assert.deepEqual(edited.marketRecommendations, marketRecommendations);
+  assert.deepEqual(edited.document.marketRecommendations, marketRecommendations);
+  assert.ok(!Object.hasOwn(edited.document, "permissionMode"));
   for (const route of [{ gateway: "preset" }, { accountId: "work" }, { accountPool: true }]) {
     await assert.rejects(save(route), { code: "FAILED_PRECONDITION", details: { code: "HARNESS_UNCONFIGURED" } });
   }
@@ -495,9 +514,9 @@ test("core identity RPCs share the catalog and preserve data through concurrent 
   const copied = concurrent.find(row => row.status === "fulfilled")?.value as CoreIdentityDocumentItem;
   assert.equal(concurrent.find(row => row.status === "rejected")?.reason?.code, "ALREADY_EXISTS");
   assert.deepEqual([copied.ref, copied.userTags, copied.document], [{ identity: "new" }, ["私签"],
-    { ...base, id: "new", permissionMode: "full-access", accountId: "work", avatar: "avatar://sample.png",
+    { ...base, id: "new", accountId: "work", avatar: "avatar://sample.png",
       tools: [{ kind: "combination", id: "review" }] }]);
-  assert.equal(copied.permissionMode, "full-access");
+  assert.equal(copied.permissionMode, undefined);
   const derived = await call("identities.derive", {
     id: "derived", name: "Derived", source: { kind: "identity", identityId: "source" }, route: { mode: "native" },
   }) as CoreIdentityDocumentItem;
@@ -520,7 +539,7 @@ test("core identity RPCs share the catalog and preserve data through concurrent 
   assert.deepEqual([h0.fromMarket, h0.marketCategories, h1.document.categories, h1.document.tags, h2.document.categories, h2.document.tags, h2.document.model], [true, ["忆庭", "知识沉淀"], ["忆庭", "知识沉淀"], ["决策记录", "交接"], ["忆庭", "知识沉淀"], ["决策记录", "交接"], "gpt-6.2-astra"]);
   await assert.rejects(save("invalid", { accountId: "work", gateway: "route" }, true), { code: "INVALID_ARGUMENT" });
   const created = await save("created", { avatar: " avatar://test.png ", permissionMode: "read-only", "x-hikoo-market": true }, true);
-  assert.deepEqual([created.avatar, created.permissionMode, created.fromMarket], ["avatar://test.png", "read-only", false]);
+  assert.deepEqual([created.avatar, created.permissionMode, created.fromMarket], ["avatar://test.png", undefined, false]);
   await second.call("vortex.core", "identities.save", { id: "created", document: { ...created.document, model: "saved-by-second-window" } });
   const attach = () => call("identities.attachCombination", { identity: "created", combinationId: "review" }) as Promise<CoreIdentityDocumentItem>;
   for (let i = 0; i < 2; i++) {

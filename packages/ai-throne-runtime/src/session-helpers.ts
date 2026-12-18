@@ -2,7 +2,7 @@ import { lstat, mkdir, readdir, realpath, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join, relative, resolve } from "node:path";
 import { DETAIL_CODES, failedPrecondition, forbidden, invalidArgument,
-  type HarnessAdapter, type HarnessInstallation, type HarnessMcpServer, type HarnessModelEndpoint, type HostMcpName,
+  type ExecutionPermissionMode, type HarnessAdapter, type HarnessInstallation, type HarnessMcpServer, type HarnessModelEndpoint, type HostMcpName,
   type RpcCallContext } from "@hikoo-core/ai-law-contracts";
 import { checkId, freezeTools, gatewayDestinationDigest, harnessPath, isGatewayGroup, memberPaths, object, parseSessionRoute, sameSessionRoute, workspacePaths,
   type ExternalGateway, type Gateway, type GatewayProtocol, type Harness, type IdentityExtra, type IdentityRef, type ResolvedTool,
@@ -44,6 +44,7 @@ export interface Input {
   handoff?: { previousRecordId?: string; prompt: string };
   predecessorRecordId?: string;
   caller: RpcCallContext; ref: IdentityRef; cwd: string; extra: IdentityExtra; title?: string;
+  permissionMode?: ExecutionPermissionMode;
   omitTools?: boolean;
   assessmentWorkspace?: true;
   nativeSessionId?: string; member?: MemberLocation; record?: SessionRecord; hostMcp: HostMcpName | false;

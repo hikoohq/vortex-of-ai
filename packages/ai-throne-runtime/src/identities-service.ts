@@ -59,10 +59,10 @@ const deriveInput = z.strictObject({
     z.strictObject({ mode: z.literal("account"), accountId: hikooIdSchema })]).optional(),
 });
 function displayIdentity({ id, ref, name, harnessId, targetId, avatar, description, model, quotaBuckets, quotaScopeBucket, reasoningEffort,
-  contextWindowTokens, gateway, gatewayName, accountId, accountPool, permissionMode }: CoreIdentityItem) {
+  contextWindowTokens, gateway, gatewayName, accountId, accountPool }: CoreIdentityItem) {
   return { id, ref, name, harnessId, targetId, avatar, description, model, ...(quotaBuckets?.length && { quotaBuckets }),
     ...(quotaScopeBucket && { quotaScopeBucket }), reasoningEffort, contextWindowTokens,
-    gateway, gatewayName, accountId, accountPool, permissionMode };
+    gateway, gatewayName, accountId, accountPool };
 }
 const copyFields = { newId: hikooIdSchema, name: nonEmptyStringSchema.optional(), combinationId: hikooIdSchema.optional() };
 const copyInput: z.ZodType<IdentityCopyInput> = z.union([identityRef.extend(copyFields), harnessRef.extend(copyFields)]);
@@ -109,6 +109,7 @@ interface IdentityServices {
   changed(event: { kind: string; id: string }): void;
   toolingProvider?(): string | undefined;
   leasePlugin?(pluginId: string): Promise<PluginLease>;
+  pinLegacyIdentityPermission?(identityId: string): Promise<void>;
   missingSecretCount(mcp: Mcp): number;
   resolveModelQuota?(targetId: string, model: string): Promise<HarnessModelQuotaResolution>;
 }
@@ -152,7 +153,7 @@ function validateIdentityRoute(route: SessionRoute, harness: Harness, caps?: Ada
 }
 
 export function identityMethods({ home, chase, accounts, inspectHarness, adaptersReady, cache, tags, changed,
-  toolingProvider, leasePlugin, missingSecretCount, resolveModelQuota }: IdentityServices) {
+  toolingProvider, leasePlugin, pinLegacyIdentityPermission, missingSecretCount, resolveModelQuota }: IdentityServices) {
   const writes = new SerialQueue();
 
   async function callTooling<T>(method: "core.tool.get" | "core.tool.save", params: Record<string, unknown>): Promise<T> {
@@ -318,9 +319,10 @@ export function identityMethods({ home, chase, accounts, inspectHarness, adapter
       throw conflict("身份配置已更改，请重新预览。", { code: "MERGE_STATE_CHANGED" });
     }
     await validateSavedRoute(identity, current as Identity);
+    if ((current as Identity).permissionMode !== undefined) await pinLegacyIdentityPermission?.(id);
     document[MARKET_MARKER] = current.document[MARKET_MARKER];
     if (!replaceDocument || document.marketRecommendations === undefined) {
-      document.marketRecommendations = current.document.marketRecommendations;
+      document.marketRecommendations = (current as Identity).marketRecommendations;
     }
     if (replaceDocument) return write(id, document, false, userTags, true);
     if ((document[MARKET_MARKER] || marketAdopted) && (!Array.isArray(document.categories) || !document.categories.length) && current.categories?.length) {

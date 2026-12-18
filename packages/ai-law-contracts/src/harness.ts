@@ -1,5 +1,5 @@
 import { invalidArgument } from "./errors.js";
-import { isIdentityPermissionMode, type CoreIdentityRef, type IdentityPermissionMode } from "./identities.js";
+import type { CoreIdentityRef } from "./identities.js";
 import type { HarnessQuotaUpdate } from "./quota.js";
 import { HOST_MCP_BY_SCOPE } from "./rpc.js";
 import type { SecretValue } from "./secrets.js";
@@ -8,6 +8,12 @@ import type { HarnessTuiConnection, TuiTakeoverMode } from "./terminal.js";
 export const HARNESS_ADAPTER_CAPABILITY = "harness.adapter" as const;
 
 export type HarnessTargetKind = "cli" | "desktop";
+
+export const EXECUTION_PERMISSION_MODES = ["inherit", "read-only", "edits", "full-access"] as const;
+export type ExecutionPermissionMode = (typeof EXECUTION_PERMISSION_MODES)[number];
+export function isExecutionPermissionMode(value: unknown): value is ExecutionPermissionMode {
+  return EXECUTION_PERMISSION_MODES.some(mode => mode === value);
+}
 
 export type GatewayProtocol = "openai-chat" | "openai-responses" | "anthropic-messages";
 
@@ -51,7 +57,7 @@ export interface HarnessCapabilities {
   /** Can dispatch prompts without observing the native turn result. */
   dispatchOnly?: boolean;
   reasoningEfforts?: readonly string[];
-  permissionModes?: readonly Exclude<IdentityPermissionMode, "inherit">[];
+  permissionModes?: readonly Exclude<ExecutionPermissionMode, "inherit">[];
   /** Can omit built-in tools and discoverable user extensions from a native session. */
   toolFreeSessions?: boolean;
   detect: boolean;
@@ -273,7 +279,7 @@ export interface HarnessSessionOptions {
   model?: string;
   reasoningEffort?: string;
   contextWindowTokens?: number;
-  permissionMode?: IdentityPermissionMode;
+  permissionMode?: ExecutionPermissionMode;
   systemPrompt?: string;
   skills?: HarnessSkillMaterial[];
   mcpServers?: HarnessMcpServer[];
@@ -976,7 +982,7 @@ export function validateAdapterInfo(input: unknown): HarnessAdapterInfo {
   const { permissionModes } = capabilities;
   if (permissionModes !== undefined && (!Array.isArray(permissionModes) || !permissionModes.length ||
       new Set(permissionModes).size !== permissionModes.length ||
-      !Array.from(permissionModes).every(mode => mode !== "inherit" && isIdentityPermissionMode(mode))))
+      !Array.from(permissionModes).every(mode => mode !== "inherit" && isExecutionPermissionMode(mode))))
     throw invalidArgument("Invalid Harness permission modes.");
   if (platforms !== undefined && (!Array.isArray(platforms) || !platforms.length || !platforms.every(nonEmptyText)))
     throw invalidArgument("Invalid Harness desktop platforms.");

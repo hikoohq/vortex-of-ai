@@ -4,7 +4,7 @@ import { mkdir, mkdtemp, readFile, realpath, rename, rm, stat, writeFile } from 
 import { tmpdir } from "node:os";
 import { dirname, join, parse } from "node:path";
 import { test } from "node:test";
-import type { CoreIdentityItem } from "@hikoo-core/ai-law-contracts";
+import type { CoreIdentityItem, ExecutionPermissionMode } from "@hikoo-core/ai-law-contracts";
 import { freezeTools, putSkill, readCatalog } from "./files.js";
 import { parseMarkdownFrontmatter } from "./frontmatter.js";
 import { isExternalGateway, isProviderGateway, validateGatewayGroupCatalog } from "./gateway.js";
@@ -24,9 +24,9 @@ const localIdentity = (patch: Record<string, unknown> = {}) =>
 
 test("identities without a Harness retain recommendations without resolving them as bindings", () => {
   const marketRecommendations = { harness: "local", model: "recommended-model", reasoningEffort: "high",
-    gateway: "preset", gatewayProtocol: "openai-chat", permissionMode: "full-access" };
+    gateway: "preset", gatewayProtocol: "openai-chat" };
   for (const value of [undefined, ""]) {
-    const identity = localIdentity({ harness: value, marketRecommendations });
+    const identity = localIdentity({ harness: value, marketRecommendations: { ...marketRecommendations, permissionMode: "full-access" } });
     const resolved = resolveIdentity([harness, identity], { identity: "daily" });
     assert.equal(resolved.harness, undefined);
     assert.deepEqual(resolved.options, {});
@@ -35,7 +35,7 @@ test("identities without a Harness retain recommendations without resolving them
       details: { recommendedTargetId: "local" } }]);
   }
   assert.equal(resolveIdentity([localIdentity()], { identity: "daily" }).issues[0]?.code, "HARNESS_NOT_FOUND");
-  for (const invalid of [{ apiKey: "fixture" }, { unknown: true }, { gatewayProtocol: "invalid" }, { permissionMode: "inherit" }]) {
+  for (const invalid of [{ apiKey: "fixture" }, { unknown: true }, { gatewayProtocol: "invalid" }]) {
     assert.throws(() => localIdentity({ marketRecommendations: invalid }), { code: "INVALID_ARGUMENT" });
   }
 });
@@ -175,16 +175,22 @@ test("identity avatars and categories accept the open format and enforce its bou
   for (const categories of [[42], [" "], ["a\nb"], ["a".repeat(41)], Array(17).fill("忆庭")])
     assert.throws(() => localIdentity({ categories }), { code: "INVALID_ARGUMENT" });
 });
-test("only a valid local identity can set an execution permission", () => {
-  const ref = { identity: "daily" }, extra = { permissionMode: "full-access", systemPrompt: "Extra" };
-  for (const mode of ["read-only", "edits", "full-access", "inherit", undefined]) {
+test("legacy identity permissions are readable, cleared on save, and never applied by identity resolution", () => {
+  const ref = { identity: "daily" };
+  for (const mode of ["read-only", "edits", "full-access"] as const) {
     const identity = localIdentity({ permissionMode: mode });
-    assert.equal(resolveIdentity([harness, identity], ref, extra).options.permissionMode, mode === "inherit" ? undefined : mode);
+    assert.equal(identity.permissionMode, mode);
+    assert.deepEqual(resolveIdentity([harness, identity], ref).options, {});
+    const doc = identityDocument("daily", { ...identity.document, marketRecommendations: { model: "recommended", permissionMode: mode } });
+    assert.deepEqual(doc, { specVersion: "1", harness: "local", marketRecommendations: { model: "recommended" } });
   }
-  for (const permissionMode of ["", "always", null, true])
-    assert.throws(() => localIdentity({ permissionMode }), { code: "INVALID_ARGUMENT" });
-  for (const permissionMode of [undefined, "", "inherit"])
-    assert.ok(!Object.hasOwn(identityDocument("daily", { specVersion: "1", harness: "local", permissionMode }), "permissionMode"));
+  for (const permissionMode of ["inherit", "", "always", null, true])
+    assert.equal(localIdentity({ permissionMode, marketRecommendations: { permissionMode } }).permissionMode, undefined);
+  const catalog = [harness, localIdentity({ permissionMode: "full-access" })];
+  assert.deepEqual(resolveIdentity(catalog, ref, { permissionMode: "read-only" }).options, { permissionMode: "read-only" });
+  assert.deepEqual(resolveIdentity(catalog, ref, { permissionMode: "inherit" }).options, {});
+  const invalid = resolveIdentity(catalog, ref, { permissionMode: "unknown" as ExecutionPermissionMode });
+  assert.deepEqual(invalid.issues, [{ code: "FIELD_INVALID", severity: "error", details: { field: "permissionMode" } }]);
 });
 test("open JSON rejects nested credential fields while MCP bindings stay valid", () => {
   const mcp = { specVersion: "1", command: "notes", env: { TOKEN: { $secret: "mcp/notes/TOKEN" }, MODE: "local" } };

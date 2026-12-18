@@ -11,7 +11,7 @@ export interface IdentityCoreSpecsBarProps {
     disabled?: boolean;
     onJump: () => void;
   };
-  /** Optional non-core override summary chips (e.g. permission / tools / prompt). */
+  /** Optional non-core override summary chips (e.g. tools / prompt). */
   secondaryOverrides?: readonly IdentityOverrideChip[];
   /** Optional single-layer quota strip rendered directly underneath the 4 specs. */
   quotaSlot?: ReactNode;

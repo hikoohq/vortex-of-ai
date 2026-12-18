@@ -4,13 +4,14 @@ import { isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { isDeepStrictEqual } from "node:util";
 import { DETAIL_CODES, callerKey, busy, conflict, failedPrecondition, forbidden, invalidArgument, notSupported, unavailable,
-  isValidAccountFingerprint, isValidHikooId, isValidQuotaBucket, normalizeModelFamilyBucket,
-  type HarnessAdapter, type HarnessCapabilities, type HarnessHistoryResult, type HarnessInstallation, type HarnessModelEndpoint,
+  isExecutionPermissionMode, isValidAccountFingerprint, isValidHikooId, isValidQuotaBucket, normalizeModelFamilyBucket,
+  type ExecutionPermissionMode, type HarnessAdapter, type HarnessCapabilities, type HarnessHistoryResult, type HarnessInstallation, type HarnessModelEndpoint,
   type HarnessSession, type HarnessSessionOptions, type RpcCallContext } from "@hikoo-core/ai-law-contracts";
 import { acquireWorkspaceArtifactLock, collectProviderModels, configDigest, freezeTools,
-  getGatewayIngressProtocols, getProviderNativeProtocols, isExternalGateway, isGatewayGroup, isProviderGateway, object, readCatalog, readResource,
-  resolveIdentity, resolveProviderModelEndpoint, resolveSessionRoute, workspacePaths,
-  type GatewayProtocol, type IdentityExtra, type ProviderGateway, type SessionRecord, type SessionRoute } from "@hikoo-core/ai-scroll-spec";
+  getGatewayIngressProtocols, getProviderNativeProtocols, isExternalGateway, isGatewayGroup, isProviderGateway, legacyPermissionIdentity, object, readCatalog, readResource,
+  resolveEffectivePermissionMode, resolveIdentity, resolveProviderModelEndpoint, resolveSessionRoute, workspacePaths,
+  type GatewayProtocol, type GroupMember, type IdentityExtra, type ProviderGateway, type Resource,
+  type SessionRecord, type SessionRoute } from "@hikoo-core/ai-scroll-spec";
 import type { SessionPlan } from "@hikoo-core/ai-chase-runtime";
 import { isPathWithin, redactLogText, unpackedPath } from "@hikoo-core/ai-tide-core";
 import { checkNativeSessionId } from "@hikoo-core/ai-tide-core/adapter";
@@ -26,7 +27,8 @@ import { buildExternalGatewayEndpoint, collectMemberExtraDirs, directCaller, exi
 
 export type { PluginLease, SessionDestination } from "./session-helpers.js";
 type PlanMode = "open" | "openMember" | "resume" | "workbenchOpen" | "workbenchResume";
-type ActiveRecord = { workspaceId?: string; memberId?: string; pending?: boolean; release: () => Promise<void>; released?: true };
+type ActiveRecord = { workspaceId?: string; memberId?: string; permissionMode?: ExecutionPermissionMode;
+  pending?: boolean; release: () => Promise<void>; released?: true };
 type PoolBinding = { accountId: string; accountFingerprint?: string; installation: HarnessInstallation };
 type PreviousPoolTurn = { harnessId: string; targetId: string; memberRoot?: string; recordId?: string; session: HarnessSession };
 const poolHistoryLimit = 20;
@@ -58,6 +60,10 @@ function validateHostMcpOptions(hostMcp: Input["hostMcp"], { omitTools, assessme
     throw invalidArgument("A relay thread can only mount its relay host MCP.");
 }
 
+function resolveSeatPermissionMode(member: GroupMember, catalog: readonly Resource[]) {
+  return resolveEffectivePermissionMode(member.permissionMode, legacyPermissionIdentity(member, catalog)?.permissionMode);
+}
+
 export class SessionPlanner {
   private readonly records: SessionRecords;
   private readonly active = new Map<string, ActiveRecord>();
@@ -74,8 +80,26 @@ export class SessionPlanner {
     let input = mode === "workbenchResume"
       ? await this.workbenchResume(await this.records.findForWorkbench(string(params.recordId, "recordId")), caller)
       : await this.input(params, caller, mode === "workbenchOpen" ? "open" : mode);
-    if (mode === "workbenchOpen") input = { ...input, workbench: true, extra: {}, omitTools: false, hostMcp: false };
+    if (mode === "workbenchOpen") input = { ...input, workbench: true, extra: {}, permissionMode: undefined, omitTools: false, hostMcp: false };
     return this.planInput(input, replacing);
+  }
+
+  async requireCurrentTuiPermission(plan: SessionPlan, caller: RpcCallContext,
+    seat?: { workspaceId: string; memberId: string }, secretaryMode?: ExecutionPermissionMode) {
+    if (secretaryMode !== undefined && !this.services.canOpenMember(caller)) throw forbidden("Execution permission overrides require the official groups capability.");
+    const active = plan.recordId ? this.active.get(plan.recordId) : undefined;
+    if (active?.workspaceId && active.memberId) {
+      if (seat && (seat.workspaceId !== active.workspaceId || seat.memberId !== active.memberId))
+        throw invalidArgument("The live session belongs to another seat.");
+      seat = { workspaceId: active.workspaceId, memberId: active.memberId };
+    }
+    const planned = active ? active.permissionMode : plan.options.permissionMode;
+    let current = secretaryMode === undefined ? planned : resolveEffectivePermissionMode(secretaryMode);
+    if (seat) {
+      const { member } = await workspaceMember(this.services.home, seat.workspaceId, seat.memberId);
+      current = resolveSeatPermissionMode(member, (await readCatalog(this.services.home, ["identity"])).resources);
+    }
+    if (planned !== current) throw failedPrecondition("Execution permission changed. Rebuild the session before taking it over.");
   }
 
   private async planInput(input: Input, replacing?: SessionPlan["release"], previousPool?: PreviousPoolTurn): Promise<SessionPlan> {
@@ -84,7 +108,9 @@ export class SessionPlanner {
     const catalog = await readCatalog(this.services.home);
     if (input.record && !catalog.resources.some((r) => r.kind === "harness" && r.id === input.record!.harnessId))
       throw failedPrecondition("The original Harness installation was removed.", { code: DETAIL_CODES.LOCATION_REMOVED });
-    const extra = { ...input.extra, tools: [
+    const permissionMode = input.workbench || input.omitTools || input.assessmentWorkspace || input.relayThreadId ? undefined
+      : input.member ? resolveSeatPermissionMode(input.member.member, catalog.resources) : input.permissionMode;
+    const extra = { ...input.extra, permissionMode, tools: [
       ...(input.extra.tools ?? []), ...(input.member?.group.sharedTools ?? []), ...(input.member?.member.tools ?? []),
     ] };
     const resolved = resolveIdentity(catalog.resources, input.ref, extra, input.omitTools);
@@ -377,7 +403,8 @@ export class SessionPlanner {
       };
       const memberId = input.member?.member.id ?? input.profileMember?.memberId;
       const workspaceId = input.member?.registration.id ?? input.profileMember?.workspaceId;
-      const active: ActiveRecord = { release, workspaceId, memberId, pending: Boolean(input.handoff || input.poolSwitch) };
+      const active: ActiveRecord = { release, workspaceId, memberId, permissionMode: resolved.options.permissionMode,
+        pending: Boolean(input.handoff || input.poolSwitch) };
       this.active.set(recordId, active);
       claimed = true;
       const onInvalidated: SessionPlan["onInvalidated"] = gateway
@@ -429,6 +456,8 @@ export class SessionPlanner {
                 if (!isDeepStrictEqual(member?.group.sharedTools, input.member.group.sharedTools) ||
                     !isDeepStrictEqual(member?.member.tools, input.member.member.tools))
                   throw failedPrecondition("The member tool authorization changed during session startup.");
+                if (member?.member.permissionMode !== input.member.member.permissionMode)
+                  throw failedPrecondition("The member execution permission changed during session startup.");
               }
               if (record.accountFingerprint !== pool.accountFingerprint ||
                   (pool.accountFingerprint && targetAdapter.readAccountFingerprint &&
@@ -537,14 +566,20 @@ export class SessionPlanner {
     if (!isAbsolute(cwd)) throw invalidArgument("Record cwd must be absolute.");
     return { caller, ref: reference(record), record, cwd: await existingLocation(workspace?.root ?? cwd, cwd), profileMember: workspace &&
       { root: workspace.root, workspaceId: workspace.id, memberId: workspace.memberId },
-      workbench: true, extra: {}, omitTools: false, hostMcp: false,
+      workbench: true, extra: {}, permissionMode: undefined, omitTools: false, hostMcp: false,
       ...(saved.assessmentWorkspace === true && { assessmentWorkspace: true }) };
   }
 
   private async input(params: Record<string, unknown>, caller: RpcCallContext, mode: "open" | "openMember" | "resume"): Promise<Input> {
     directCaller(caller);
-    fields(params, mode === "open" ? ["identity", "harness", "cwd", "extra", "hostMcp", "nativeSessionId", "omitTools", "handoff", "relayThreadId", "assessmentWorkspace", "predecessorRecordId"] : mode === "openMember"
-      ? ["workspaceId", "memberId", "extra", "hostMcp", "handoff", "predecessorRecordId"] : ["workspaceId", "memberId", "recordId"]);
+    fields(params, mode === "open" ? ["identity", "harness", "cwd", "extra", "hostMcp", "nativeSessionId", "omitTools", "handoff", "relayThreadId", "assessmentWorkspace", "predecessorRecordId", "permissionMode"] : mode === "openMember"
+      ? ["workspaceId", "memberId", "extra", "hostMcp", "handoff", "predecessorRecordId"] : ["workspaceId", "memberId", "recordId", "permissionMode"]);
+    const { permissionMode } = params;
+    if (permissionMode !== undefined) {
+      if (!this.services.canOpenMember(caller)) throw forbidden("Execution permission overrides require the official groups capability.");
+      if (!isExecutionPermissionMode(permissionMode)) throw invalidArgument("Invalid permissionMode.");
+      if (params.workspaceId !== undefined) throw invalidArgument("Configure execution permissions on the project-group seat.");
+    }
     const predecessorRecordId = params.predecessorRecordId;
     if (predecessorRecordId !== undefined) {
       if (!this.services.canOpenMember(caller)) throw forbidden("Session predecessors require the official groups capability.");
@@ -616,7 +651,7 @@ export class SessionPlanner {
       }
       validateHostMcpOptions(hostMcp, params);
       return { caller, ref: reference(params), cwd, extra, title, ...(nativeSessionId ? { nativeSessionId } : {}),
-        hostMcp, relayThreadId, omitTools: params.omitTools === true, handoff, predecessorRecordId,
+        hostMcp, relayThreadId, permissionMode, omitTools: params.omitTools === true, handoff, predecessorRecordId,
         ...(params.assessmentWorkspace === true && { assessmentWorkspace: true }) };
     }
     if ((params.workspaceId === undefined) !== (params.memberId === undefined)) throw invalidArgument("workspaceId and memberId must be supplied together.");
@@ -631,6 +666,8 @@ export class SessionPlanner {
       if (caller.callerKind !== "host" && owner !== callerKey(caller)) throw forbidden("Session record belongs to another caller.");
     }
     const saved = record ? object(record["x-vortex"] ?? {}, "record configuration") : undefined;
+    const savedPermissionMode = saved?.permissionMode;
+    const relayThreadId = isValidHikooId(saved?.relayThreadId) ? saved.relayThreadId : undefined;
     if (saved?.extra !== undefined) extra = object(saved.extra, "record extra") as IdentityExtra;
     const cwd = member ? resolve(member.root, saved?.cwd === undefined ? member.member.cwd ?? "." : string(saved.cwd, "record cwd")) : string(record?.cwd, "record cwd");
     if (member && !isPathWithin(member.root, cwd)) throw invalidArgument("Member cwd must stay inside its workspace.");
@@ -642,16 +679,17 @@ export class SessionPlanner {
     if (hostMcp === "hikoo-secretary" && member)
       throw invalidArgument("Secretary host MCP cannot be used on a member session.");
     if (hostMcp === "hikoo-group-chat" && !member) throw invalidArgument("Group chat host MCP requires a member session.");
-    if (hostMcp === "hikoo-relay" && (member || !isValidHikooId(saved?.relayThreadId)))
+    if (hostMcp === "hikoo-relay" && (member || !relayThreadId))
       throw invalidArgument("Relay host MCP requires a relay thread session.");
     return { caller, ref: reference(record ?? member!.member), cwd, extra, title: mode === "resume" ? undefined : title,
-      member, record, hostMcp, omitTools: saved?.omitTools === true, handoff, predecessorRecordId,
+      member, record, hostMcp, relayThreadId, omitTools: saved?.omitTools === true, handoff, predecessorRecordId,
+      permissionMode: permissionMode ?? (!member && isExecutionPermissionMode(savedPermissionMode) ? savedPermissionMode : undefined),
       ...(saved?.assessmentWorkspace === true && { assessmentWorkspace: true }) };
   }
   private async finish(input: Input, destination: SessionDestination, egress: HarnessEgress, harnessDir: string,
     { options, tools, identity, gateway }: Pick<ReturnType<typeof resolveIdentity>, "options" | "tools" | "identity" | "gateway">,
     frozen: Awaited<ReturnType<typeof freezeTools>>, recordId: string, release: () => Promise<void>,
-    route: SessionRoute, { quotaBuckets, contextWindowOverride, reasoningEfforts }: HarnessCapabilities, modelEndpoint?: HarnessModelEndpoint,
+    route: SessionRoute, { quotaBuckets, contextWindowOverride, reasoningEfforts, permissionModes }: HarnessCapabilities, modelEndpoint?: HarnessModelEndpoint,
     onInvalidated?: SessionPlan["onInvalidated"], accountId?: string, accountFingerprint?: string): Promise<SessionPlan> {
     const mcpServers = await this.services.servers(frozen, destination);
     const env = egress.environment.env;
@@ -667,7 +705,7 @@ export class SessionPlanner {
       }
     }
     const warnings: NonNullable<SessionPlan["warnings"]> = egress.warning ? [egress.warning] : [];
-    const { quotaBucket: savedBucket, ...saved } = (input.record?.["x-vortex"] ?? {}) as Record<string, unknown>;
+    const { quotaBucket: savedBucket, permissionMode: _savedPermissionMode, ...saved } = (input.record?.["x-vortex"] ?? {}) as Record<string, unknown>;
     const { permissionMode, contextWindowTokens, model, reasoningEffort, ...otherOptions } = options;
     const effectiveModel = model ?? modelEndpoint?.defaultModelId;
     const endpointModel = modelEndpoint?.models?.find(({ id }) => id === effectiveModel);
@@ -712,6 +750,7 @@ export class SessionPlanner {
       createdAt: input.record?.createdAt ?? new Date().toISOString(),
       ...(input.title ? { title: input.title } : {}),
       "x-vortex": { ...saved, cwd: input.cwd, extra: input.extra, hostMcp: input.hostMcp, ownerPluginId, route, resolvedTools,
+        ...(permissionMode !== undefined && { permissionMode }),
         ...(route.mode === "account-pool" && { resolvedAccountId: accountId, resolvedAccountFingerprint: accountFingerprint }),
         ...(bucket && { quotaBucket: bucket }),
         ...(!input.record && { attachedNative: Boolean(input.nativeSessionId) }),
@@ -768,7 +807,8 @@ export class SessionPlanner {
         ...otherOptions,
         ...(reasoningEffort && (route.mode !== "gateway" || reasoningEfforts?.includes(reasoningEffort)) && { reasoningEffort }),
         ...(contextWindowOverride === true && configuredContextWindowTokens !== undefined && { contextWindowTokens: configuredContextWindowTokens }),
-        ...(!input.omitTools && !input.assessmentWorkspace && permissionMode && { permissionMode }),
+        ...(permissionMode !== undefined && permissionMode !== "inherit" &&
+          (permissionModes === undefined || permissionModes.includes(permissionMode)) && { permissionMode }),
         ...(input.omitTools ? { omitTools: true } : {}),
         ...(input.title ? { title: input.title } : {}),
         ...(requestModel ? { model: requestModel } : {}),

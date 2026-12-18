@@ -366,7 +366,8 @@
           "maximum": 9007199254740991
         },
         "permissionMode": {
-          "enum": ["inherit", "read-only", "edits", "full-access"]
+          "deprecated": true,
+          "description": "Legacy read-only field. Invalid values and inherit are ignored. Saving an identity removes the field."
         },
         "marketRecommendations": {
           "type": "object",
@@ -377,7 +378,7 @@
             "reasoningEffort": { "type": "string", "pattern": "\\S" },
             "gateway": { "$ref": "#/$defs/id" },
             "gatewayProtocol": { "enum": ["openai-chat", "openai-responses", "anthropic-messages"] },
-            "permissionMode": { "enum": ["read-only", "edits", "full-access"] }
+            "permissionMode": { "deprecated": true, "description": "Ignored on read and removed on save." }
           }
         },
         "systemPrompt": {
@@ -918,6 +919,10 @@
               },
               "role": {
                 "type": "string"
+              },
+              "permissionMode": {
+                "enum": ["inherit", "read-only", "edits", "full-access"],
+                "description": "Seat execution permission. Omission permits legacy identity fallback. Inherit explicitly follows the engine default."
               },
               "instructions": {
                 "type": "string"

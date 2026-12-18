@@ -1,7 +1,6 @@
 import { useMemo, useState } from "react";
 import {
   DEFAULT_CHAT_IMAGE_LIMIT,
-  isIdentityPermissionMode,
   isValidHikooId,
   normalizeAiContextBadgeIcon,
   type AdapterCapabilitySummary,
@@ -422,14 +421,13 @@ function makeDerivedItem(
   docPatch: Record<string, unknown>,
   userTags: string[] = [],
 ): CoreIdentityItem {
-  const permissionMode = isIdentityPermissionMode(docPatch.permissionMode) ? docPatch.permissionMode : undefined;
   const document: Record<string, unknown> = {
     specVersion: "1",
     harness: harnessId,
     name,
     ...docPatch,
   };
-  if (permissionMode === "inherit") delete document.permissionMode;
+  delete document.permissionMode;
   return {
     ref: { identity: id },
     id,
@@ -451,7 +449,6 @@ function makeDerivedItem(
         ? MOCK_GATEWAYS.find((g) => g.id === document.gateway)?.name
         : undefined,
     accountId: typeof document.accountId === "string" ? document.accountId : undefined,
-    permissionMode: permissionMode && permissionMode !== "inherit" ? permissionMode : undefined,
     systemPrompt: typeof document.systemPrompt === "string" ? document.systemPrompt : undefined,
     userTags,
     fromMarket: false,
@@ -484,7 +481,7 @@ function buildInitialIdentities(): CoreIdentityItem[] {
       "代码审查员",
       "claude",
       "claude-code-cli",
-      { model: "claude-sonnet-4", permissionMode: "read-only", systemPrompt: "Only review code; never modify files." },
+      { model: "claude-sonnet-4", systemPrompt: "Only review code; never modify files." },
       ["审查", "安全"],
     ),
     makeDerivedItem(
@@ -492,7 +489,7 @@ function buildInitialIdentities(): CoreIdentityItem[] {
       "全自动施工员",
       "claude",
       "claude-code-cli",
-      { model: "claude-opus-4", reasoningEffort: "high", permissionMode: "full-access" },
+      { model: "claude-opus-4", reasoningEffort: "high" },
       ["施工"],
     ),
     makeDerivedItem(
@@ -521,7 +518,6 @@ function buildInitialIdentities(): CoreIdentityItem[] {
         model: "gpt-5-codex",
         reasoningEffort: "xhigh",
         contextWindowTokens: 1_000_000,
-        permissionMode: "edits",
         tools: [
           { kind: "combination", id: "ui-polish-kit" },
           { kind: "skill", id: "code-review" },
@@ -535,7 +531,7 @@ function buildInitialIdentities(): CoreIdentityItem[] {
       "Codex 独立账号",
       "codex",
       "codex-cli",
-      { accountId: "acc-codex-work", permissionMode: "edits", model: "internal-preview-v0" },
+      { accountId: "acc-codex-work", model: "internal-preview-v0" },
       ["多账号"],
     ),
     makeDerivedItem(
@@ -594,13 +590,7 @@ function createMockIdentityBridge(): { bridge: UiBridge } {
 
   const toItem = (id: string, rawDoc: Record<string, unknown>, existing?: CoreIdentityItem): CoreIdentityItem => {
     const doc = { ...rawDoc };
-    if (doc.permissionMode === undefined || doc.permissionMode === "" || doc.permissionMode === "inherit") {
-      delete doc.permissionMode;
-    } else if (!isIdentityPermissionMode(doc.permissionMode)) {
-      throw Object.assign(new Error("permissionMode must be one of inherit, read-only, edits, full-access"), {
-        code: "INVALID_ARGUMENT",
-      });
-    }
+    delete doc.permissionMode;
     const harnessId = typeof doc.harness === "string" ? doc.harness : "";
     const matchedHarness = harnesses.find((h) => h.id === harnessId);
     const name = typeof doc.name === "string" && doc.name.trim() ? doc.name.trim() : id;
@@ -625,7 +615,6 @@ function createMockIdentityBridge(): { bridge: UiBridge } {
           ? MOCK_GATEWAYS.find((g) => g.id === doc.gateway)?.name
           : undefined,
       accountId: typeof doc.accountId === "string" ? doc.accountId : undefined,
-      permissionMode: isIdentityPermissionMode(doc.permissionMode) ? doc.permissionMode : undefined,
       systemPrompt: typeof doc.systemPrompt === "string" ? doc.systemPrompt : undefined,
       userTags: existing?.userTags ?? [],
       fromMarket: false,
@@ -1155,10 +1144,6 @@ export function IdentityWorkbenchShowcase({
         strippedItems={[
           t(["我的标签（userTags）", "Private local tags (userTags)"]),
           t(["本机模型网关与官方账号绑定（gateway / accountId）", "Local gateway & account binding"]),
-          t([
-            "本机执行权限（permissionMode，防止模板向下载者暗带高权限）",
-            "Local execution permission (permissionMode — prevents privilege escalation on download)",
-          ]),
         ]}
         onConfirm={handleConfirmPublish}
       />

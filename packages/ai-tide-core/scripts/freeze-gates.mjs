@@ -147,7 +147,8 @@ export async function checkFreezeGates(root) {
     "packages/ai-weaver-ui/src/react/market-preview-model.ts",
     "packages/ai-weaver-ui/src/react/market-release-notice.tsx",
   ]);
-  const FROZEN_L1_MARKET_UI_MAX_LINES = 4939;
+  // TODO #S: seat/secretary permission badges & elevated install opt-in checkboxes (honest LOC after reverting line compression).
+  const FROZEN_L1_MARKET_UI_MAX_LINES = 5005;
   // Ratchet 2: legacy "path-evaluation" pageId is only permitted in the two read/route compatibility shims.
   const ALLOWED_LEGACY_EVAL_PAGE_FILES = new Set([
     "packages/ai-law-contracts/src/shell.ts",

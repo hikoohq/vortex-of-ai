@@ -8,6 +8,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 import type { HarnessEntry } from "./harness-manager.js";
 import { IdentityCoreSpecsBar } from "./identity-workbench/IdentityCoreSpecsBar.js";
 import { IdentityTreeSidebar } from "./identity-workbench/IdentityTreeSidebar.js";
+import { PermissionModeField } from "./identity-workbench/PermissionModeField.js";
 import {
   buildDerivedIdentitySaveRequest,
   buildIdentityCreateDocument,
@@ -16,7 +17,7 @@ import {
   buildQuickLaunchRequest,
   createDraftFromIdentity,
   describeIdentityOverrides,
-  evaluateIdentityPermissionSupport,
+  evaluatePermissionModeSupport,
   evaluateIdentitySupplyDiagnostics,
   evaluateQuickLaunchState,
   formatDesktopLaunchNotice,
@@ -28,7 +29,8 @@ import {
   normalizeWorkbenchItem,
   partitionIdentitiesForCombination,
   partitionSidebarOverrideChips,
-  readIdentityPermissionMode,
+  permissionModeBadgeLabel,
+  permissionModeLabel,
   resolveBaseCoreSpecs,
   resolveDerivedCoreSpecs,
   resolveEffectiveContextSpec,
@@ -151,41 +153,36 @@ describe("IdentityWorkbench pure model", () => {
     }
   });
 
-  it("handles permissionMode draft dirty check, inherit stripping, override chip priority, and capability-driven support", () => {
+  it("strips legacy permissionMode from identity saves, omits permission chips, and evaluates capability-driven permission support", () => {
     const gwMap = new Map<string, IdentityGatewaySummary>([
       ["gw-1", { id: "gw-1", name: "Primary", protocol: "openai-chat" }],
     ]);
-    assert.equal(readIdentityPermissionMode(undefined), "inherit");
-    assert.equal(readIdentityPermissionMode({ permissionMode: "bogus" }), "inherit");
-    assert.equal(readIdentityPermissionMode({ permissionMode: "edits" }), "edits");
 
-    const baseItem = makeDerived("builder", "claude", { gateway: "gw-1", permissionMode: "full-access" });
-    const fullChips = describeIdentityOverrides(baseItem, new Map(), gwMap);
-    assert.equal(fullChips[0]?.key, "permission");
-    assert.equal(fullChips[0]?.tone, "warn");
-    assert.equal(fullChips[1]?.key, "supply");
+    // Legacy identity JSON with permissionMode must NOT emit a permission chip or dirty state
+    const legacyItem = makeDerived("builder", "claude", {
+      gateway: "gw-1",
+      permissionMode: "full-access",
+      document: {
+        specVersion: "1",
+        harness: "claude",
+        name: "Builder",
+        gateway: "gw-1",
+        permissionMode: "full-access",
+      },
+    });
+    const legacyChips = describeIdentityOverrides(legacyItem, new Map(), gwMap);
+    assert.equal(legacyChips.some((c) => c.label.includes("权限") || c.label.includes("完全自主")), false);
+    assert.deepEqual(legacyChips.map((c) => c.key), ["supply"]);
 
-    const editsItem = makeDerived("editor", "claude", { permissionMode: "edits" });
-    assert.deepEqual(
-      describeIdentityOverrides(editsItem, new Map(), gwMap).map((c) => [c.key, c.tone]),
-      [["permission", "accent"]],
-    );
-    const roItem = makeDerived("auditor", "claude", { permissionMode: "read-only" });
-    assert.deepEqual(
-      describeIdentityOverrides(roItem, new Map(), gwMap).map((c) => [c.key, c.tone]),
-      [["permission", "default"]],
-    );
+    const draft = createDraftFromIdentity("claude", legacyItem);
+    assert.equal("permissionMode" in draft, false);
+    assert.equal(isIdentityBasicDirty(draft, legacyItem), false);
+    assert.equal(isIdentityEntranceDirty(draft, legacyItem), false);
 
-    const draft = createDraftFromIdentity("claude", baseItem);
-    assert.equal(draft.permissionMode, "full-access");
-    assert.equal(isIdentityBasicDirty(draft, baseItem), false);
-
-    const resetToInherit = { ...draft, permissionMode: "inherit" as const };
-    assert.equal(isIdentityBasicDirty(resetToInherit, baseItem), true);
-    assert.equal(isIdentityEntranceDirty(resetToInherit, baseItem), true);
-    assert.equal(isIdentityEntranceDirty(draft, baseItem), false);
-    const savedDoc = buildIdentityFullDocument(resetToInherit, baseItem);
+    // Saving an edited legacy identity cleans out legacy permissionMode from its document
+    const savedDoc = buildIdentityFullDocument({ ...draft, systemPrompt: "Updated prompt" }, legacyItem);
     assert.equal("permissionMode" in savedDoc, false);
+    assert.equal(savedDoc.systemPrompt, "Updated prompt");
 
     // D1-10: editing/renaming a non-market identity preserves public open-format tags, categories, and x-* extensions.
     const taggedItem = makeDerived("tagged", "claude", {
@@ -211,46 +208,84 @@ describe("IdentityWorkbench pure model", () => {
     assert.equal(renamedDoc["x-keep"], "preserved");
     assert.equal("userTags" in renamedDoc, false);
     assert.equal("localCategories" in renamedDoc, false);
+    assert.equal("permissionMode" in renamedDoc, false);
 
-    const createInherit = buildIdentityCreateDocument(createDraftFromIdentity("claude"));
-    assert.equal("permissionMode" in createInherit, false);
-    const createEdits = buildIdentityCreateDocument({
-      ...createDraftFromIdentity("claude"),
-      id: "dev",
-      permissionMode: "edits",
-    });
-    assert.equal(createEdits.permissionMode, "edits");
+    const createDoc = buildIdentityCreateDocument(createDraftFromIdentity("claude"));
+    assert.equal("permissionMode" in createDoc, false);
 
-    assert.deepEqual(evaluateIdentityPermissionSupport("full-access", undefined), {
+    // Shared seat/secretary permission support evaluation and human-readable badge labels
+    assert.deepEqual(evaluatePermissionModeSupport("full-access", undefined), {
       known: false,
       supported: true,
       supportedModes: [],
     });
     assert.equal(
-      evaluateIdentityPermissionSupport("read-only", { permissionModes: ["read-only", "edits", "full-access"] }).supported,
+      evaluatePermissionModeSupport("read-only", { permissionModes: ["read-only", "edits", "full-access"] }).supported,
       true,
     );
     assert.equal(
-      evaluateIdentityPermissionSupport("full-access", { permissionModes: ["full-access"] }).supported,
+      evaluatePermissionModeSupport("full-access", { permissionModes: ["full-access"] }).supported,
       true,
     );
     assert.deepEqual(
-      evaluateIdentityPermissionSupport("read-only", { permissionModes: ["full-access"] }),
+      evaluatePermissionModeSupport("read-only", { permissionModes: ["full-access"] }),
       { known: true, supported: false, supportedModes: ["full-access"] },
     );
     assert.deepEqual(
-      evaluateIdentityPermissionSupport("edits", { permissionModes: undefined }),
+      evaluatePermissionModeSupport("edits", { permissionModes: undefined }),
       { known: true, supported: false, supportedModes: [] },
     );
     assert.equal(
-      evaluateIdentityPermissionSupport("inherit", { permissionModes: undefined }).supported,
+      evaluatePermissionModeSupport("inherit", { permissionModes: undefined }).supported,
       true,
     );
+    const prevLocale = i18n.get();
+    try {
+      i18n.set("zh-CN");
+      assert.equal(permissionModeBadgeLabel("read-only"), "只读");
+      assert.equal(permissionModeBadgeLabel("edits"), "改文件");
+      assert.equal(permissionModeBadgeLabel("full-access"), "完全自主");
+      assert.equal(permissionModeLabel("inherit"), "跟随引擎默认");
+      i18n.set("en");
+      assert.equal(permissionModeBadgeLabel("read-only"), "Read-only");
+      assert.equal(permissionModeBadgeLabel("edits"), "Edits");
+      assert.equal(permissionModeBadgeLabel("full-access"), "Full auto");
 
-    const combinedDraft = { ...draft, permissionMode: "read-only" as const, systemPrompt: "Updated prompt" };
-    const fullDoc = buildIdentityFullDocument(combinedDraft, baseItem);
-    assert.equal(fullDoc.permissionMode, "read-only");
-    assert.equal(fullDoc.systemPrompt, "Updated prompt");
+      // PermissionModeField renders generalized seat & secretary scopes, single legacy migration hint, and capability warning
+      i18n.set("zh-CN");
+      const seatHtml = renderToStaticMarkup(
+        createElement(PermissionModeField, {
+          idPrefix: "seat-test",
+          scope: "seat",
+          value: "full-access",
+          legacyInheritedMode: "full-access",
+          capability: { permissionModes: ["read-only", "edits", "full-access"] },
+          engineName: "Claude Code",
+          onChange: () => {},
+        }),
+      );
+      assert.match(seatHtml, /data-permission-scope="seat"/);
+      assert.match(seatHtml, /data-legacy-permission-hint=""/);
+      assert.match(seatHtml, /当前沿用旧版身份遗留权限（完全自主执行），保存后固定/);
+      assert.equal(seatHtml.includes("固定至本席位"), false);
+      assert.match(seatHtml, /sp-perm-card is-selected/);
+
+      const secHtml = renderToStaticMarkup(
+        createElement(PermissionModeField, {
+          idPrefix: "sec-test",
+          scope: "secretary",
+          value: "read-only",
+          capability: { permissionModes: ["full-access"] },
+          engineName: "Codex CLI",
+          onChange: () => {},
+        }),
+      );
+      assert.match(secHtml, /data-permission-scope="secretary"/);
+      assert.match(secHtml, /Codex CLI 不支持只读模式/);
+      assert.equal(secHtml.includes("data-legacy-permission-hint"), false);
+    } finally {
+      i18n.set(prevLocale);
+    }
   });
 
   it("partitions identities for combination quick launch (zero temp override) & suggests unique IDs", () => {
@@ -650,7 +685,13 @@ describe("CliWorkbench pure session state", () => {
       "shared.identity.perm.fallbackReadOnly",
       "shared.identity.perm.fallbackNone",
       "shared.identity.perm.fallbackPartial",
-      "shared.identity.override.permFullAccess",
+      "shared.perm.fieldSeatHint",
+      "shared.perm.fieldSecretaryHint",
+      "shared.perm.fullAccessWarnSecretaryText",
+      "shared.perm.legacyHint",
+      "shared.perm.badgeReadOnly",
+      "shared.perm.badgeEdits",
+      "shared.perm.badgeFullAccess",
       "shared.identity.override.effortTitle",
       "shared.identity.override.contextTitle",
       "shared.identity.override.contextOverrideTitle",
@@ -761,11 +802,6 @@ describe("UI craft CSS static red-line audit (identity-workbench.css + terminal.
       assert.equal(/prefers-reduced-motion/.test(css), true, `${filename} must honor prefers-reduced-motion`);
       if (filename === "identity-workbench.css") {
         assert.equal(
-          css.includes(':root[data-sp-reduced-motion="true"] .sp-idw-perm-card'),
-          true,
-          `${filename} must honor data-sp-reduced-motion="true" on .sp-idw-perm-card`,
-        );
-        assert.equal(
           css.includes(".sp-iql-hint-slot"),
           true,
           `${filename} must style reserved .sp-iql-hint-slot for zero-jitter primary mode hints`,
@@ -773,6 +809,56 @@ describe("UI craft CSS static red-line audit (identity-workbench.css + terminal.
       }
     });
   }
+
+  it("form.css .sp-perm-* rules obey zero-hex, zero transition:all, zero scale(0), and disable motion under both reduced-motion guards", () => {
+    const css = readFileSync(join(stylesDir, "form.css"), "utf8").replace(/\/\*[\s\S]*?\*\//g, "");
+    const permRules: { selector: string; body: string; media?: string }[] = [];
+    const collect = (source: string, media?: string) => {
+      let idx = 0;
+      while (idx < source.length) {
+        const open = source.indexOf("{", idx);
+        if (open < 0) break;
+        const header = source.slice(idx, open).trim();
+        let depth = 1;
+        let end = open + 1;
+        while (end < source.length && depth > 0) {
+          if (source[end] === "{") depth += 1;
+          else if (source[end] === "}") depth -= 1;
+          end += 1;
+        }
+        const inner = source.slice(open + 1, end - 1);
+        if (header.startsWith("@media")) collect(inner, header);
+        else if (header.startsWith("@container")) collect(inner, media);
+        else if (header.includes(".sp-perm-")) permRules.push({ selector: header, body: inner, media });
+        idx = end;
+      }
+    };
+    collect(css);
+    assert.ok(permRules.length >= 10, "Expected parsed .sp-perm-* CSS rules in form.css");
+    for (const rule of permRules) {
+      assert.equal(/#[0-9a-fA-F]{3,8}\b/.test(rule.body), false, `No hardcoded hex in ${rule.selector}`);
+      assert.equal(/transition\s*:\s*all\b/i.test(rule.body), false, `No transition:all in ${rule.selector}`);
+      assert.equal(/scale\(\s*0\s*\)/.test(rule.body), false, `No scale(0) in ${rule.selector}`);
+    }
+    const disablesTransition = (body: string) => /transition-duration\s*:\s*0\.01ms/.test(body);
+    const disablesTransform = (body: string) => /transform\s*:\s*none/.test(body);
+    assert.ok(
+      permRules.some((r) => r.media?.includes("prefers-reduced-motion") && r.selector.includes(".sp-perm-card") && disablesTransition(r.body)),
+      "prefers-reduced-motion must disable .sp-perm-card transition duration",
+    );
+    assert.ok(
+      permRules.some((r) => r.media?.includes("prefers-reduced-motion") && r.selector.includes(".sp-perm-card:active") && disablesTransform(r.body)),
+      "prefers-reduced-motion must disable .sp-perm-card active scale",
+    );
+    assert.ok(
+      permRules.some((r) => r.selector.includes('[data-sp-reduced-motion="true"]') && r.selector.includes(".sp-perm-card") && disablesTransition(r.body)),
+      'data-sp-reduced-motion="true" must disable .sp-perm-card transition duration',
+    );
+    assert.ok(
+      permRules.some((r) => r.selector.includes('[data-sp-reduced-motion="true"]') && r.selector.includes(".sp-perm-card:active") && disablesTransform(r.body)),
+      'data-sp-reduced-motion="true" must disable .sp-perm-card active scale',
+    );
+  });
 });
 
 describe("R2 CLI launch card partitioning & R3A 4-core-specs resolution", () => {
@@ -1444,7 +1530,7 @@ describe("IdentityTreeSidebar derived override chips (#287)", () => {
         }).find((c) => c.key === "context")?.label,
         "1M",
       );
-      const inheritedBaseItem = makeDerived("base-inherit-model", "claude", { permissionMode: "read-only" });
+      const inheritedBaseItem = makeDerived("base-inherit-model", "claude", {});
       const baseHarness = { ...makeHarness("claude", "claude-code-cli", "Claude Code"), defaultModel: "claude-sonnet-4" };
       assert.equal(
         describeIdentityOverrides(inheritedBaseItem, new Map(), new Map(), { harness: baseHarness }).find(
@@ -1481,10 +1567,9 @@ describe("IdentityTreeSidebar derived override chips (#287)", () => {
         ["gw-1", { id: "gw-1", name: "Primary", protocol: "openai-responses" }],
       ]);
 
-      // All 5 core chips + 2 secondary -> all 5 core stay visible, only tools & prompt fold into +2
-      const fullItem = makeDerived("full-5-core", "codex", {
+      // All 4 core chips + 2 secondary -> all 4 core stay visible, only tools & prompt fold into +2
+      const fullItem = makeDerived("full-4-core", "codex", {
         gateway: "gw-1",
-        permissionMode: "full-access",
         model: "gpt-5-codex",
         reasoningEffort: "high",
         contextWindowTokens: 1_000_000,
@@ -1493,9 +1578,8 @@ describe("IdentityTreeSidebar derived override chips (#287)", () => {
         document: {
           specVersion: "1",
           harness: "codex",
-          name: "Full 5 Core",
+          name: "Full 4 Core",
           gateway: "gw-1",
-          permissionMode: "full-access",
           model: "gpt-5-codex",
           reasoningEffort: "high",
           contextWindowTokens: 1_000_000,
@@ -1504,16 +1588,16 @@ describe("IdentityTreeSidebar derived override chips (#287)", () => {
         },
       });
       const fullPart = partitionSidebarOverrideChips(describeIdentityOverrides(fullItem, new Map(), gwMap));
-      assert.deepEqual(fullPart.visible.map((c) => c.key), ["permission", "supply", "model", "effort", "context"]);
+      assert.deepEqual(fullPart.visible.map((c) => c.key), ["supply", "model", "effort", "context"]);
       assert.deepEqual(fullPart.folded.map((c) => c.key), ["tools", "prompt"]);
       assert.equal(fullPart.foldedTitle, "2 项工具 · 系统提示词");
 
-      // 5 core chips with no secondary -> zero +N
+      // 4 core chips with no secondary -> zero +N
       const coreOnly = describeIdentityOverrides(fullItem, new Map(), gwMap).filter(
         (c) => c.key !== "tools" && c.key !== "prompt",
       );
       const coreOnlyPart = partitionSidebarOverrideChips(coreOnly);
-      assert.equal(coreOnlyPart.visible.length, 5);
+      assert.equal(coreOnlyPart.visible.length, 4);
       assert.equal(coreOnlyPart.folded.length, 0);
 
       // Secondary-only (tools + prompt, 0 core) -> never folded into a lonely +2
@@ -1525,14 +1609,14 @@ describe("IdentityTreeSidebar derived override chips (#287)", () => {
       assert.deepEqual(toolsOnlyPart.visible.map((c) => c.key), ["tools", "prompt"]);
       assert.equal(toolsOnlyPart.folded.length, 0);
 
-      // Compact row with 3 total (permission + tools + prompt) stays inline without pointless +N
+      // Compact row with 3 total (supply + tools + prompt) stays inline without pointless +N
       const compact3 = makeDerived("compact-3", "cursor", {
-        permissionMode: "read-only",
+        gateway: "gw-1",
         tools: [{ kind: "skill", id: "lint" }],
         systemPrompt: "Check lint.",
       });
       const compact3Part = partitionSidebarOverrideChips(describeIdentityOverrides(compact3, new Map(), gwMap));
-      assert.deepEqual(compact3Part.visible.map((c) => c.key), ["permission", "tools", "prompt"]);
+      assert.deepEqual(compact3Part.visible.map((c) => c.key), ["supply", "tools", "prompt"]);
       assert.equal(compact3Part.folded.length, 0);
     } finally {
       i18n.set(prev);
@@ -1550,7 +1634,6 @@ describe("IdentityTreeSidebar derived override chips (#287)", () => {
       const item = makeDerived("refactor-bot", "codex", {
         name: "重构助手",
         gateway: "gw-main",
-        permissionMode: "edits",
         model: "gpt-5-codex",
         reasoningEffort: "xhigh",
         contextWindowTokens: 1_000_000,
@@ -1561,7 +1644,6 @@ describe("IdentityTreeSidebar derived override chips (#287)", () => {
           harness: "codex",
           name: "重构助手",
           gateway: "gw-main",
-          permissionMode: "edits",
           model: "gpt-5-codex",
           reasoningEffort: "xhigh",
           contextWindowTokens: 1_000_000,
@@ -1594,21 +1676,22 @@ describe("IdentityTreeSidebar derived override chips (#287)", () => {
         }),
       );
 
-      for (const key of ["supply", "permission", "model", "effort", "context"]) {
+      for (const key of ["supply", "model", "effort", "context"]) {
         assert.match(sidebarHtml, new RegExp(`data-override-chip="${key}"`), `expected core chip ${key}`);
       }
+      assert.equal(sidebarHtml.includes('data-override-chip="permission"'), false);
       assert.match(sidebarHtml, /data-override-chip="effort" title="思考档位 · xhigh">xhigh</);
       assert.match(sidebarHtml, /data-override-chip="context" title="上下文窗口 · 1M（覆写，1,000,000 tokens）">1M</);
       assert.match(sidebarHtml, /data-override-overflow="2" title="1 项工具 · 系统提示词"[^>]*>\+2</);
       assert.equal(sidebarHtml.includes(">思考 ·"), false);
       assert.equal(sidebarHtml.includes(">上下文 ·"), false);
 
-      // Right-hand IdentityCoreSpecsBar secondaryOverrides keeps only permission/tools/prompt (never duplicates effort/context)
+      // Right-hand IdentityCoreSpecsBar secondaryOverrides keeps only tools/prompt (never duplicates effort/context)
       const allOverrides = describeIdentityOverrides(item, new Map(), gwMap);
       const secondaryOverrides = allOverrides.filter(
-        (chip) => chip.key === "permission" || chip.key === "tools" || chip.key === "prompt",
+        (chip) => chip.key === "tools" || chip.key === "prompt",
       );
-      assert.deepEqual(secondaryOverrides.map((c) => c.key), ["permission", "tools", "prompt"]);
+      assert.deepEqual(secondaryOverrides.map((c) => c.key), ["tools", "prompt"]);
       const barHtml = renderToStaticMarkup(
         createElement(IdentityCoreSpecsBar, {
           specs: resolveDerivedCoreSpecs({

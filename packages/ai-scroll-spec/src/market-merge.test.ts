@@ -62,6 +62,10 @@ test("separates the raw market fingerprint from private metadata and mapped prov
   assert.deepEqual(stripPrivateMarketFields(permission, stripped), { harness: "local" });
   assert.deepEqual([...stripped], ["permissionMode"]);
   assert.throws(() => assertPublicMarketAsset("identity-template", permission), { code: "INVALID_ARGUMENT" });
+  assert.doesNotThrow(() => assertPublicMarketAsset("group-template", { members: [{ permissionMode: "read-only" }] }));
+  assert.doesNotThrow(() => assertPublicMarketAsset("secretary-template", { recommendedGovernance: { permissionMode: "edits" } }));
+  assert.throws(() => assertPublicMarketAsset("group-template", { members: [{ permissionMode: "unknown" }] }), { code: "INVALID_ARGUMENT" });
+  assert.throws(() => assertPublicMarketAsset("secretary-template", { permissionMode: "full-access" }), { code: "INVALID_ARGUMENT" });
   const raw = { id: "openai", name: "OpenAI", supportedProtocols: ["openai-responses", "openai-chat"],
     defaultUpstreamUrl: "https://example.com/v1", updatedAt: "old" };
   const baseline = normalizeProviderPresetBaseline(raw, "openai-chat");

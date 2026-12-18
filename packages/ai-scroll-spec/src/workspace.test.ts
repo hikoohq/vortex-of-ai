@@ -99,11 +99,13 @@ test("shared workspace layout persists project settings, group, session and curs
     "avatar://../escape.png", "avatar://a..b.png", "https://user@example.invalid/a.png", "", null]) {
     assert.throws(() => validateGroup({ ...group, avatar }), { code: "INVALID_ARGUMENT" });
   }
-  const member = { ...group.members[0], overrideName: "Coordinator", overrideAvatar: "avatar://portrait.png" };
+  const member = { ...group.members[0], overrideName: "Coordinator", overrideAvatar: "avatar://portrait.png", permissionMode: "inherit" as const };
   await writeGroup(root, { ...group, members: [member] });
   assert.deepEqual((await readGroup(root))?.members, [member]);
   for (const invalid of [{ overrideName: "a\nb" }, { overrideAvatar: "file:///portrait.png" }])
     await assert.rejects(writeGroup(root, { ...group, members: [{ ...member, ...invalid }] }), { code: "INVALID_ARGUMENT" });
+  for (const permissionMode of ["unknown", null])
+    assert.throws(() => validateGroup({ ...group, members: [{ ...member, permissionMode }] }), { code: "INVALID_ARGUMENT" });
   const index = { specVersion: "1", current: "r1", records: [{ id: "r1", harness: "local", harnessId: "local", targetId: "codex",
     harnessDir: harnessPath(root, "lead", "codex"), nativeSessionId: "native-1", createdAt: "2026-11-26T12:00:00Z" }] };
   await writeSessionIndex(root, "lead", index);

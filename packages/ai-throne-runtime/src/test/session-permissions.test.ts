@@ -1,10 +1,16 @@
 import * as assert from "node:assert/strict";
+import { execFile } from "node:child_process";
+import { join } from "node:path";
 import { test } from "node:test";
-import { validateAdapterInfo, type HarnessTuiPrepareOptions } from "@hikoo-core/ai-law-contracts";
-import { writeResource } from "@hikoo-core/ai-scroll-spec";
+import { promisify } from "node:util";
+import { validateAdapterInfo, type ExecutionPermissionMode, type HarnessSessionOptions, type HarnessTuiPrepareOptions } from "@hikoo-core/ai-law-contracts";
+import { readGroup, writeGroup, writeResource } from "@hikoo-core/ai-scroll-spec";
 import { prepareTuiLaunch } from "../tui-launch.js";
 import { FakeAdapter } from "./fake-adapter.js";
-import { bridgeAdapter, setupSessions } from "./session-fixture.js";
+import { archive, bridgeAdapter, library, owner, setupSessions, written } from "./session-fixture.js";
+
+type Opened = { id: string; recordId: string };
+const execute = promisify(execFile);
 
 test("adapter permission capabilities accept a distinct subset of explicit modes", async t => {
   const fixture = await setupSessions(t), adapter = await bridgeAdapter(fixture, "example.permission-adapter");
@@ -15,34 +21,186 @@ test("adapter permission capabilities accept a distinct subset of explicit modes
   }
 });
 
-test("session RPCs resolve local permissions at open and resume and strip them from restricted sessions", async t => {
-  const pathCaller = { callerKind: "plugin", callerId: "hikoo.market", callerPrivileges: ["evaluation"] as const } as const;
-  const f = await setupSessions(t, { pluginId: pathCaller.callerId });
+test("only privileged callers can set external permissions, with persistence, clearing and restricted sessions", async t => {
+  const f = await setupSessions(t, { pluginId: written.callerId });
   Object.assign(f.adapter.capabilities, { assessmentWorkspace: true });
   await f.confirm();
   await writeResource(f.home, "identity", "reviewer", { harness: "local", permissionMode: "full-access" });
   const input = { identity: "reviewer", cwd: f.root };
   const options = () => f.adapter.opened.at(-1)!;
-  const close = ({ id }: { id: string }) => f.call("harness.closeSession", { sessionId: id }, pathCaller);
-  await assert.rejects(f.call("sessions.open", { ...input, extra: { permissionMode: "full-access" } }, pathCaller),
-    { code: "INVALID_ARGUMENT" });
-  const opened = await f.call<{ id: string; recordId: string }>("sessions.open", input, pathCaller);
-  assert.equal(options().permissionMode, "full-access");
+  const open = (p: Record<string, unknown>) => f.call<Opened>("sessions.open", { ...input, ...p }, written);
+  const resume = (recordId: string, permissionMode?: ExecutionPermissionMode) => f.call<Opened>("sessions.resume", { recordId, permissionMode }, written);
+  const close = ({ id }: Opened) => f.call("harness.closeSession", { sessionId: id }, written);
+  await assert.rejects(f.call("sessions.open", { ...input, permissionMode: "full-access" }, archive), { code: "FORBIDDEN" });
+  await assert.rejects(f.call("sessions.resume", { recordId: "unknown", permissionMode: "inherit" }, archive), { code: "FORBIDDEN" });
+  await assert.rejects(open({ extra: { permissionMode: "full-access" } }), { code: "INVALID_ARGUMENT" });
+  await assert.rejects(open({ permissionMode: "unknown" }), { code: "INVALID_ARGUMENT" });
+  await close(await open({}));
+  assert.ok(!Object.hasOwn(options(), "permissionMode"));
+  const opened = await open({ permissionMode: "read-only" });
+  assert.equal(options().permissionMode, "read-only");
   await close(opened);
-  await writeResource(f.home, "identity", "reviewer", { permissionMode: "read-only" });
-  await close(await f.call("sessions.resume", { recordId: opened.recordId }, pathCaller));
-  assert.deepEqual([options().action, options().permissionMode], ["resume", "read-only"]);
-  await writeResource(f.home, "identity", "reviewer", { permissionMode: "full-access" });
+  for (const [override, expected] of [[undefined, "read-only"], ["edits", "edits"], [undefined, "edits"],
+    ["inherit", undefined], [undefined, undefined]] as const) {
+    await close(await resume(opened.recordId, override));
+    assert.deepEqual([options().action, options().permissionMode], ["resume", expected]);
+  }
   for (const flag of ["omitTools", "assessmentWorkspace"] as const) {
-    const restricted = await f.call<{ id: string; recordId: string }>("sessions.open", { ...input, [flag]: true }, pathCaller);
+    const restricted = await open({ [flag]: true, permissionMode: "full-access" });
     assert.deepEqual([options()[flag], Object.hasOwn(options(), "permissionMode")], [true, false]);
     await close(restricted);
-    await close(await f.call("sessions.resume", { recordId: restricted.recordId }, pathCaller));
+    await close(await resume(restricted.recordId, "full-access"));
     assert.deepEqual([options()[flag], Object.hasOwn(options(), "permissionMode")], [true, false]);
+  }
+  const relay = await open({ relayThreadId: "handoff" });
+  await close(relay);
+  await close(await resume(relay.recordId));
+  assert.ok(!Object.hasOwn(options(), "permissionMode"));
+});
+
+test("seat sessions use their own mode on resume and fall back to the original binding only while unconfigured", async t => {
+  const f = await setupSessions(t, undefined, undefined, "fixture-cli");
+  Object.assign(f.adapter.capabilities, { workspaceSandboxLaunch: true });
+  await f.confirm();
+  await writeResource(f.home, "identity", "reviewer", { harness: "local" });
+  await writeResource(f.home, "identity", "origin", { harness: "local", permissionMode: "edits" });
+  const group = (await readGroup(f.workspace))!;
+  const member = { ...group.members[0]!, harness: undefined, identity: "reviewer", fallbackOrigin: { identity: "origin" } };
+  const save = (permissionMode?: ExecutionPermissionMode) => writeGroup(f.workspace, { ...group, members: [{ ...member, permissionMode }] });
+  const location = { workspaceId: "project", memberId: "lead" };
+  const options = () => f.adapter.opened.at(-1)!;
+  const close = ({ id }: Opened) => f.call("harness.closeSession", { sessionId: id });
+  await save();
+  const first = await f.call<Opened>("sessions.openMember", location);
+  assert.equal(options().permissionMode, "edits");
+  await close(first);
+  await writeResource(f.home, "identity", "reviewer", { permissionMode: "full-access" });
+  for (const [seat, expected] of [[undefined, "full-access"], ["read-only", "read-only"], ["inherit", undefined]] as const) {
+    await save(seat);
+    const resumed = await f.call<Opened>("sessions.resume", { ...location, recordId: first.recordId });
+    assert.deepEqual([options().action, options().permissionMode], ["resume", expected]);
+    if (process.platform === "darwin") {
+      const launcher = options().environment?.env?.HIKOO_SANDBOX_EXEC;
+      assert.ok(launcher);
+      const probe = `const assert = require('node:assert/strict');
+        const write = () => require('node:fs').writeFileSync(process.argv[1], 'fixture');
+        if (process.argv[2] === 'read-only') assert.throws(write, { code: 'EPERM' });
+        else write();`;
+      await execute(launcher, [process.execPath, "-e", probe, join(f.workspace, "permission-check"), expected ?? "default"], { timeout: 5_000 });
+    }
+    await close(resumed);
+  }
+  await save("read-only");
+  const prepared = new Error("Reached interactive adapter");
+  const prepare = f.adapter.prepareTuiLaunch = t.mock.fn(async (_input: HarnessTuiPrepareOptions) => { throw prepared; });
+  await assert.rejects(f.core("sessions.openTui", { ...location, recordId: first.recordId }, owner), prepared);
+  assert.equal(prepare.mock.calls[0]?.arguments[0].options.permissionMode, "read-only");
+});
+
+test("inline secretary TUI keeps its permission while workbench launches omit it", async t => {
+  const f = await setupSessions(t, undefined, undefined, "fixture-cli");
+  await f.confirm();
+  await writeResource(f.home, "identity", "reviewer", { harness: "local", permissionMode: "full-access" });
+  const target = { identity: "reviewer", cwd: f.root };
+  const secretary = await f.call<Opened>("sessions.open", { ...target, permissionMode: "edits" });
+  await f.call("harness.closeSession", { sessionId: secretary.id });
+
+  const prepared = new Error("Reached interactive adapter");
+  const prepare = f.adapter.prepareTuiLaunch = t.mock.fn(async (_input: HarnessTuiPrepareOptions) => { throw prepared; });
+  for (const [input, caller, mode] of [
+    [{ recordId: secretary.recordId }, owner, "edits"],
+    [{ ...target, surface: "workbench" }, library, undefined],
+    [{ recordId: secretary.recordId, surface: "workbench" }, library, undefined],
+  ] as const) {
+    await assert.rejects(f.core("sessions.openTui", input, caller), prepared);
+    const { options } = prepare.mock.calls.at(-1)!.arguments[0];
+    assert.equal(options.permissionMode, mode);
+    assert.equal(Object.hasOwn(options, "permissionMode"), mode !== undefined);
   }
 });
 
-test("TUI plans carry the identity's permission through new and resumed CLI invocations", async t => {
+test("secretary TUI rejects a stale live plan and preserves the read-only permission after resume", async t => {
+  const f = await setupSessions(t, undefined, undefined, "fixture-cli");
+  await f.confirm();
+  const open = f.adapter.openSession.bind(f.adapter);
+  t.mock.method(f.adapter, "openSession", async (options: HarnessSessionOptions) => ({
+    ...await open(options),
+    tuiConnection: () => ({ mode: "attach" as const, url: "https://example.invalid/session", env: {} }),
+  }));
+  const prepared = new Error("Reached interactive adapter");
+  const prepare = f.adapter.prepareTuiLaunch = t.mock.fn(async (_input: HarnessTuiPrepareOptions) => { throw prepared; });
+  const original = await f.call<Opened>("sessions.open", { harness: "local", cwd: f.root, permissionMode: "full-access" }, written);
+  const secretary = { recordId: original.recordId, secretaryId: "secretary" };
+  const attach = (sessionId: string, permissionMode: string) => f.core("sessions.openTui", { ...secretary, sessionId, permissionMode }, written);
+  await assert.rejects(attach(original.id, "full-access"), prepared);
+  assert.equal(prepare.mock.calls[0]?.arguments[0].options.permissionMode, "full-access");
+  await assert.rejects(attach(original.id, "read-only"),
+    { code: "FAILED_PRECONDITION" });
+  assert.equal(prepare.mock.callCount(), 1);
+  await f.call("harness.closeSession", { sessionId: original.id }, written);
+  const resumed = await f.call<Opened>("sessions.resume", { recordId: original.recordId, permissionMode: "read-only" }, written);
+  await assert.rejects(attach(resumed.id, "read-only"), prepared);
+  assert.equal(prepare.mock.calls[1]?.arguments[0].options.permissionMode, "read-only");
+});
+
+test("reducing an active seat to read-only rejects stale TUI attachment and resumes with read-only access", async t => {
+  const f = await setupSessions(t, undefined, undefined, "fixture-cli");
+  const probe = f.adapter.probe.bind(f.adapter);
+  t.mock.method(f.adapter, "probe", async (entry: string) => ({ ...await probe(entry), kind: "desktop" as const }));
+  const launch = f.adapter.openSession.bind(f.adapter);
+  t.mock.method(f.adapter, "openSession", async (options: HarnessSessionOptions) => ({
+    ...await launch(options),
+    tuiConnection: () => ({ mode: "attach" as const, url: "https://example.invalid/session", env: {} }),
+  }));
+  const reachedAdapter = new Error("Reached interactive adapter");
+  const prepare = f.adapter.prepareTuiLaunch = t.mock.fn(async (_input: HarnessTuiPrepareOptions) => { throw reachedAdapter; });
+  await f.confirm();
+  await writeResource(f.home, "identity", "old", { harness: "local", permissionMode: "full-access" });
+  const group = (await readGroup(f.workspace))!, member = group.members[0]!;
+  const location = { workspaceId: "project", memberId: member.id };
+  const save = (permissionMode: ExecutionPermissionMode, fallback = false) => writeGroup(f.workspace, { ...group, members: [{
+    ...member, permissionMode, ...(fallback && { harness: undefined, identity: "old", fallbackOrigin: { harness: "local" } }),
+  }] });
+  const close = (id: string) => f.call("harness.closeSession", { sessionId: id });
+  await save("full-access");
+  const original = await f.call<Opened>("sessions.openMember", location);
+  assert.equal(f.adapter.opened.at(-1)?.permissionMode, "full-access");
+  await save("read-only");
+  await assert.rejects(f.core("sessions.openTui", { ...location, sessionId: original.id, recordId: original.recordId }, owner),
+    { code: "FAILED_PRECONDITION" });
+  assert.equal(prepare.mock.callCount(), 0);
+  await close(original.id);
+  const resumed = await f.call<Opened>("sessions.resume", { ...location, recordId: original.recordId });
+  assert.equal(f.adapter.opened.at(-1)?.permissionMode, "read-only");
+  await assert.rejects(f.core("sessions.openTui", { ...location, sessionId: resumed.id, recordId: resumed.recordId }, owner), reachedAdapter);
+  assert.equal(prepare.mock.calls[0]?.arguments[0].options.permissionMode, "read-only");
+  await close(resumed.id);
+
+  for (const fallback of [false, true, false]) {
+    await save("inherit", fallback);
+    const started = await f.call<Opened>("sessions.openMember", location);
+    assert.ok(!Object.hasOwn(f.adapter.opened.at(-1)!, "permissionMode"));
+    await close(started.id);
+  }
+});
+
+test("only declared adapter capabilities can suppress a requested execution permission", async t => {
+  const f = await setupSessions(t, undefined, undefined, "fixture-cli");
+  await f.confirm();
+  const reachedAdapter = new Error("Reached interactive adapter");
+  const prepare = f.adapter.prepareTuiLaunch = t.mock.fn(async (_input: HarnessTuiPrepareOptions) => { throw reachedAdapter; });
+  const options = { harness: "local", cwd: f.root, permissionMode: "read-only" };
+  for (const [modes, expected] of [[["full-access"], undefined], [["read-only"], "read-only"], [undefined, "read-only"]] as const) {
+    f.adapter.capabilities.permissionModes = modes;
+    const opened = await f.call<Opened>("sessions.open", options);
+    assert.equal(f.adapter.opened.at(-1)?.permissionMode, expected);
+    await f.call("harness.closeSession", { sessionId: opened.id });
+    await assert.rejects(f.core("sessions.openTui", { recordId: opened.recordId }, owner), reachedAdapter);
+    assert.equal(prepare.mock.calls.at(-1)?.arguments[0].options.permissionMode, expected);
+  }
+});
+
+test("TUI launch carries execution permission through new and resumed CLI invocations", async t => {
   const cwd = process.cwd(), adapter = new FakeAdapter(cwd);
   Object.assign(adapter.capabilities, { openTui: true, tuiResume: true });
   const prepare = adapter.prepareTuiLaunch = t.mock.fn(async (_input: HarnessTuiPrepareOptions) =>

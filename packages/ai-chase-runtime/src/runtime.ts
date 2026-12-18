@@ -100,7 +100,7 @@ interface SendingTurn {
 interface SessionEntry {
   session: HarnessSession;
   owner: string;
-  launch: Pick<HarnessSessionOptions, "entryPath" | "cwd" | "environment" | "title" | "assessmentWorkspace" | "omitTools" | "contextWindowTokens">;
+  launch: Pick<HarnessSessionOptions, "entryPath" | "cwd" | "environment" | "title" | "assessmentWorkspace" | "omitTools" | "contextWindowTokens" | "permissionMode">;
   configuredContextWindowTokens?: number;
   recordId?: string;
   usageAttribution?: SessionUsageAttribution;
@@ -573,10 +573,11 @@ export class ChaseRuntime {
           : failedPrecondition("Cannot register this session.");
       }
       registeredSessionId = id;
-      const { entryPath, cwd, environment, title, assessmentWorkspace, omitTools, contextWindowTokens } = launchOptions;
+      const { entryPath, cwd, environment, title, assessmentWorkspace, omitTools, contextWindowTokens, permissionMode } = launchOptions;
       this.closedRollbacks.delete(id);
       this.sessions.set(id, { session: s, owner, recordId, quotaScope, usageAttribution, configuredContextWindowTokens,
         launch: { entryPath, cwd, environment, title, assessmentWorkspace, omitTools,
+          ...(!omitTools && !assessmentWorkspace && permissionMode !== undefined && { permissionMode }),
           ...(contextWindowTokens !== undefined && { contextWindowTokens }) },
         release: releaseOnce, bindNative, rollbackOpen, boundNativeId, off, offInvalidated,
         prepareNextTurn, continuation, sending: replacement?.previous.sending,

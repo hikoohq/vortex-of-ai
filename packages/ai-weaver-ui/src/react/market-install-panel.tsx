@@ -13,6 +13,7 @@ import { blocksMarketAdoption, marketPin, marketTypeName } from "./market-model.
 import { MarketPackageFields } from "./market-package-fields.js";
 import { MarketReleaseNotice } from "./market-release-notice.js";
 import { MarketOrgChartView, type MarketOrgMemberIdentityMeta } from "./market-org-chart-view.js";
+import { permissionModeBadgeLabel } from "./identity-workbench/model.js";
 import {
   buildNewBindChoiceForRoute, buildQuickModeBindings, clampMarketReasoningEffort, matchMarketModelScore, sameMarketPin,
   type MarketChange, type MarketFallbackPolicy, type MarketGroupTemplateSource, type MarketIdentityHintView,
@@ -57,7 +58,9 @@ const FIELD_LABELS: Record<string, [string, string]> = {
   idleWatch: ["空转监控", "Idle watch"], "idleWatch.mode": ["空转监控模式", "Idle watch mode"],
   "idleWatch.lanes": ["并行监控泳道", "Idle watch lanes"], recommendedGovernance: ["推荐治理设置", "Recommended governance"],
   "recommendedGovernance.approvalMode": ["建议审批模式", "Approval mode"],
+  "recommendedGovernance.permissionMode": ["建议执行权限", "Execution permission"],
   "recommendedGovernance.permissions": ["建议管控权限", "Governance permissions"],
+  permissionMode: ["执行权限", "Execution permission"],
   "recommendedGovernance.permissions.groupOperations": ["管理项目组", "Manage groups"],
   "recommendedGovernance.permissions.workspaceAndRepos": ["操作工作区与仓库", "Workspace & repos"],
   "recommendedGovernance.permissions.channelsAndPlugins": ["管理渠道与插件", "Channels & plugins"],
@@ -311,7 +314,11 @@ function BlueprintToolsRow({ label, tools, resolveName }: { label: string; tools
   );
 }
 
-interface SeatVisualExtra { isLead?: boolean; isPatrol?: boolean; isDynamicName?: boolean; tools?: { kind: string; id: string }[]; instructions?: string }
+interface SeatVisualExtra {
+  isLead?: boolean; isPatrol?: boolean; isDynamicName?: boolean;
+  permissionMode?: "read-only" | "edits" | "full-access";
+  tools?: { kind: string; id: string }[]; instructions?: string;
+}
 interface UnifiedSeatRow {
   seatKey: string; seatName: string; seatRole?: string; fallbackPolicy?: MarketFallbackPolicy; allOmitted?: boolean;
   entries: Array<{ key: string; depMarketId?: string; name: string; role: "primary" | "fallback"; hint?: MarketIdentityHintView; upgradeDiff?: string; effectiveChoice?: MarketTemplateIdentityBindingChoice }>;
@@ -603,6 +610,16 @@ function SeatIdentitySection({ title, plan, staticSeats, seatExtras, options, on
                     <strong>{seat.seatName}</strong>
                     {extra?.isLead && <span className="market-chip is-accent">{en ? "Lead" : "负责人"}</span>}
                     {extra?.isPatrol && <span className="market-chip is-ok">{en ? "Patrol" : "巡检"}</span>}
+                    {extra?.permissionMode && (
+                      <span
+                        className={`market-chip${
+                          extra.permissionMode === "full-access" ? " is-waiting" : extra.permissionMode === "edits" ? " is-accent" : ""
+                        }`}
+                        data-seat-permission={extra.permissionMode}
+                      >
+                        {permissionModeBadgeLabel(extra.permissionMode)}
+                      </span>
+                    )}
                     {extra?.isDynamicName && <span className="market-chip">{en ? "Dynamic name" : "称谓联动"}</span>}
                     {policyText && <span className="market-chip">{policyText}</span>}
                   </div>
@@ -1035,10 +1052,12 @@ export function MarketInstallPanel<P extends MarketPackage>({
     const fb = formatFallbackPolicy(s.fallback, en);
     if (fb) heroMetrics.push(fb);
     if (s.patrolIntervalMinutes && s.patrolIntervalMinutes > 0) heroMetrics.push(en ? `Patrol ${s.patrolIntervalMinutes}m` : `每 ${s.patrolIntervalMinutes} 分钟巡检`);
+    if (s.recommendedGovernance?.permissionMode) {
+      heroMetrics.push((en ? "Permission: " : "执行权限：") + permissionModeBadgeLabel(s.recommendedGovernance.permissionMode));
+    }
   } else if (target?.type === "identity_template" && target.identity) {
     if (target.identity.model) heroMetrics.push(target.identity.model);
     if (target.identity.reasoningEffort) heroMetrics.push(en ? `Effort ${target.identity.reasoningEffort}` : `思考 ${target.identity.reasoningEffort}`);
-    if (target.identity.recommendedPermissionMode) heroMetrics.push((en ? "Permission: " : "权限：") + (ENUM_VALUE_LABELS[target.identity.recommendedPermissionMode]?.[en ? 1 : 0] ?? target.identity.recommendedPermissionMode));
   } else if (target?.type === "skill" && target.skillSource?.files?.length) {
     heroMetrics.push(en ? `${target.skillSource.files.length} file(s)` : `含 ${target.skillSource.files.length} 个文件`);
   } else if (target?.type === "mcp" && target.mcpSource) {
@@ -1082,8 +1101,9 @@ export function MarketInstallPanel<P extends MarketPackage>({
       const resolvedMembers = group.members.map((m) => ({ ...m, name: resolveMemberDisplayName(m), isDynamicName: hasIdentityNamePlaceholder(m.overrideName?.trim() || m.name) }));
       const seatExtras = new Map<string, SeatVisualExtra>(resolvedMembers.map((m) => [m.id, {
         isLead: m.id === group.leadMemberId, isPatrol: Boolean(group.patrol?.enabled && group.patrol.memberId === m.id),
-        isDynamicName: m.isDynamicName, tools: m.tools, instructions: m.instructions,
+        isDynamicName: m.isDynamicName, permissionMode: m.permissionMode, tools: m.tools, instructions: m.instructions,
       }]));
+      const hasElevatedSeatPerms = group.members.some((m) => m.permissionMode === "edits" || m.permissionMode === "full-access");
       const staticSeats: UnifiedSeatRow[] = resolvedMembers.map((m) => ({
         seatKey: m.id, seatName: m.name, seatRole: m.role, fallbackPolicy: group.fallback,
         entries: [
@@ -1105,6 +1125,21 @@ export function MarketInstallPanel<P extends MarketPackage>({
           <SeatIdentitySection title={en ? "Roles & fallback chains" : "岗位与替补链配置"} plan={preview.seatIdentityPlan} staticSeats={staticSeats}
             seatExtras={seatExtras} options={options} onChange={edit} interactive={showSetupForm && !saving && !readOnly} previewReady={current} en={en} resolveToolName={resolveToolName}
             orgChartNode={<MarketOrgChartView group={{ name: target.name, leadMemberId: group.leadMemberId, patrol: group.patrol, idleWatch: group.idleWatch, orgChart: group.orgChart, members: resolvedMembers }} en={en} resolveIdentity={resolveOrgIdentity} />} />
+          {hasElevatedSeatPerms && showSetupForm && !readOnly && (
+            <label className="market-check">
+              <input
+                type="checkbox"
+                disabled={saving}
+                checked={Boolean(options.groups?.[target.id]?.applyRecommendedPermissions ?? group.applyRecommendedPermissions)}
+                onChange={(e) => edit({ ...options, groups: { ...options.groups, [target.id]: { applyRecommendedPermissions: e.target.checked } } })}
+              />
+              <span>
+                {en
+                  ? "Apply template's elevated seat execution permissions on install"
+                  : "安装时启用模板声明的高权限席位配置（未勾选按引擎默认，更新保留本机值）"}
+              </span>
+            </label>
+          )}
           {((group.sharedTools && group.sharedTools.length > 0) || group.rules) && (
             <section className="market-section-card" aria-label={en ? "Group rules & shared tools" : "默认组规矩与共享工具"}>
               <h3>{en ? "Group rules & shared tools" : "默认组规矩与共享工具"}</h3>
@@ -1152,6 +1187,36 @@ export function MarketInstallPanel<P extends MarketPackage>({
               staticSeats={staticSecEntries.length > 0 ? [{ seatKey: "secretary", seatName: displayName || target.name, fallbackPolicy: sec.fallback, entries: staticSecEntries }] : undefined}
               options={options} onChange={edit} interactive={showSetupForm && !saving && !readOnly} previewReady={current} en={en} resolveToolName={resolveToolName} />
           )}
+          {showSetupForm && !readOnly && (() => {
+            const gov = sec.recommendedGovernance;
+            const elevated = Boolean(
+              (gov?.approvalMode && gov.approvalMode !== "manual") ||
+              gov?.permissionMode === "edits" ||
+              gov?.permissionMode === "full-access" ||
+              (gov?.permissions && Object.values(gov.permissions).some(Boolean)),
+            );
+            if (!elevated) return null;
+            return (
+              <label className="market-check">
+                <input
+                  type="checkbox"
+                  disabled={saving}
+                  checked={Boolean(options.secretaries?.[target.id]?.applyRecommendedGovernance ?? sec.applyRecommendedGovernance)}
+                  onChange={(e) =>
+                    edit({
+                      ...options,
+                      secretaries: { ...options.secretaries, [target.id]: { applyRecommendedGovernance: e.target.checked } },
+                    })
+                  }
+                />
+                <span>
+                  {en
+                    ? "Apply template's recommended governance & execution permissions on install"
+                    : "安装时启用模板建议的治理与高权限执行配置（未勾选按引擎默认，更新保留本机值）"}
+                </span>
+              </label>
+            );
+          })()}
         </>
       );
     }

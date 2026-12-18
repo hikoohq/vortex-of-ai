@@ -44,7 +44,8 @@ test("Windows PTY and embedded TUI fail before looking at the cwd, helper or lau
   const methods = new TerminalService({
     pty: manager, shellOnline: () => true, publish() {},
     chase: { tuiConnection: async () => null, tuiPlan: () => undefined, reserveTui: () => () => undefined },
-  }, { plan: async () => assert.fail("Windows must check PTY capabilities before planning") }, path,
+  }, { plan: async () => assert.fail("Windows must check PTY capabilities before planning"),
+    requireCurrentTuiPermission: async () => assert.fail("Windows must check PTY capabilities before attaching") }, path,
   () => assert.fail("Windows must check PTY capabilities before resolving the adapter"), () => true).methods();
   const host = { callerKind: "host", callerId: "host" } as const;
   await assert.rejects(async () => methods["sessions.openTui"]({ surface: "workbench", harness: "fixture", cwd: missing }, host), error);
@@ -88,7 +89,8 @@ test("PTY handles inline ownership and retains a byte-bounded UTF-8 replay after
   const { "terminal.attach": attach, "terminal.ack": ack } = new TerminalService({
     pty: manager, shellOnline: () => true, publish() {},
     chase: { tuiConnection: async () => null, tuiPlan: () => undefined, reserveTui: () => () => undefined },
-  }, { plan: async () => { throw new Error("unused"); } }, tmpdir(), () => { throw new Error("unused"); }, () => false).methods();
+  }, { plan: async () => assert.fail("Unexpected session plan"),
+    requireCurrentTuiPermission: async () => assert.fail("Unexpected session permission check") }, tmpdir(), () => assert.fail("Unexpected adapter lookup"), () => false).methods();
   t.after(() => manager.disposeAll());
   manager.onData(e => chunks.push(e));
   manager.onExit((e, callerId) => { assert.equal(callerId, owner); exits.push(e); });

@@ -3,8 +3,9 @@ import { constants } from "node:fs";
 import { lstat, mkdir, open, readdir, rename, rm, writeFile } from "node:fs/promises";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import {
-  failedPrecondition, invalidArgument, isValidHikooId, MAX_WORKSPACE_CLONED_PATHS,
-  type WorkspaceHistorianConfig, type WorkspaceOwnership, type WorkspacePortRange, type WorkspaceServiceProtocol, type WorkspaceServiceSpec,
+  failedPrecondition, invalidArgument, isExecutionPermissionMode, isValidHikooId, MAX_WORKSPACE_CLONED_PATHS,
+  type ExecutionPermissionMode, type WorkspaceHistorianConfig, type WorkspaceOwnership, type WorkspacePortRange,
+  type WorkspaceServiceProtocol, type WorkspaceServiceSpec,
 } from "@hikoo-core/ai-law-contracts";
 import { checkId, object, parseSelections, string, versioned, type Document, type Selection } from "./model.js";
 import { shortLine, validateAvatarUri } from "./primitives.js";
@@ -72,6 +73,7 @@ export function resolveWorkspaceArchived(
 export interface GroupMember extends Document {
   id: string; name: string; identity?: string; harness?: string; role: string; cwd?: string;
   instructions?: string; tools?: Selection[];
+  permissionMode?: ExecutionPermissionMode;
   overrideName?: string; overrideAvatar?: string;
 }
 export interface Group extends Document {
@@ -358,6 +360,8 @@ export function validateGroup(value: unknown): Group {
     if (typeof row.role !== "string") throw invalidArgument("role must be a string");
     if (row.instructions !== undefined && typeof row.instructions !== "string")
       throw invalidArgument("member.instructions must be a string");
+    if (row.permissionMode !== undefined && !isExecutionPermissionMode(row.permissionMode))
+      throw invalidArgument("Invalid member.permissionMode.");
     if (row.overrideName !== undefined) shortLine(row.overrideName, "member.overrideName", 80);
     if (row.overrideAvatar !== undefined) validateAvatarUri(row.overrideAvatar, "member.overrideAvatar");
     parseSelections(row.tools, "member.tools");

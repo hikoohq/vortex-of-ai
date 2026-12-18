@@ -1,6 +1,7 @@
 import { readFile, realpath } from "node:fs/promises";
 import { isAbsolute, join, relative, sep } from "node:path";
-import { invalidArgument, isValidMarketPath, isValidHikooId, MARKET_MARKER, type GatewayProtocol, type MarketResourceKind } from "@hikoo-core/ai-law-contracts";
+import { invalidArgument, isExecutionPermissionMode, isValidMarketPath, isValidHikooId, MARKET_MARKER,
+  type GatewayProtocol, type MarketResourceKind } from "@hikoo-core/ai-law-contracts";
 import { stringify } from "yaml";
 import { readSkill, skillTextFiles } from "./files.js";
 import { SKILL_FRONTMATTER_MAX_ALIASES, splitFrontmatter } from "./frontmatter.js";
@@ -96,17 +97,21 @@ function marketCredentialView(value: unknown): unknown {
   }));
 }
 
-export function stripPrivateMarketFields(raw: Document, strippedFields?: Set<string>): Document {
-  function strip(value: unknown): unknown {
-    if (Array.isArray(value)) return value.map(strip);
+export function stripPrivateMarketFields(raw: Document, strippedFields?: Set<string>, kind?: MarketResourceKind): Document {
+  function strip(value: unknown, path: (string | number)[]): unknown {
+    if (Array.isArray(value)) return value.map((item, index) => strip(item, [...path, index]));
     if (!value || typeof value !== "object") return value;
     return Object.fromEntries(Object.entries(value).flatMap(([key, item]) => {
-      if (!privateFields.has(key)) return [[key, strip(item)]];
+      const publicPermission = key === "permissionMode" && isExecutionPermissionMode(item) && (
+        (kind === "group-template" && path.length === 2 && path[0] === "members" && typeof path[1] === "number") ||
+        (kind === "secretary-template" && path.length === 1 && path[0] === "recommendedGovernance" && item !== "inherit")
+      );
+      if (!privateFields.has(key) || publicPermission) return [[key, strip(item, [...path, key])]];
       strippedFields?.add(key);
       return [];
     }));
   }
-  const payload = object(strip(raw), "market asset");
+  const payload = object(strip(raw, []), "market asset");
   rejectSecretFields(marketCredentialView(payload), "market asset");
   return payload;
 }
@@ -134,15 +139,15 @@ export function cleanMarketSkillMarkdown(markdown: string, publishing?: Set<stri
   return front.open + stringify(clean).trimEnd() + front.close + front.body;
 }
 
-function assertPublicMarketDocument(raw: Document): void {
+function assertPublicMarketDocument(raw: Document, kind?: MarketResourceKind): void {
   const stripped = new Set<string>();
-  stripPrivateMarketFields(raw, stripped);
+  stripPrivateMarketFields(raw, stripped, kind);
   if (stripped.size) throw invalidArgument("Market asset contains private fields: " + [...stripped].join(", "));
 }
 
 export function assertPublicMarketAsset(kind: MarketResourceKind, raw: Document): void {
   if (kind === "skill") cleanMarketSkillMarkdown(marketSkillFiles(raw)["SKILL.md"]);
-  else assertPublicMarketDocument(raw);
+  else assertPublicMarketDocument(raw, kind);
 }
 
 export async function readLocalMarketAsset(root: string, kind: MarketResourceKind, path: string, id: string): Promise<Document> {

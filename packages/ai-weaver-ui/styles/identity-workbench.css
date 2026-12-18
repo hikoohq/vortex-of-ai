@@ -198,7 +198,6 @@
 .sp-idw-tool-chip:focus-visible,
 .sp-idw-tool-filter-pill:focus-visible,
 .sp-idw-tool-group-head:focus-visible,
-.sp-idw-perm-card:focus-visible,
 .sp-iql-identity-option:focus-visible {
   outline: 2px solid var(--sp-focus);
   outline-offset: -2px;
@@ -431,13 +430,6 @@
   background: var(--sp-tone-waiting-soft);
   color: var(--sp-tone-waiting-ink);
   box-shadow: inset 0 0 0 1px var(--sp-tone-waiting-border);
-}
-
-.sp-idw-chip.is-permission {
-  flex: 0 1 auto;
-  max-width: 100%;
-  overflow: hidden;
-  text-overflow: ellipsis;
 }
 
 .sp-idw-chip.is-model,
@@ -998,166 +990,6 @@
   align-items: center;
   gap: 6px;
   flex: 0 0 auto;
-}
-
-/* ── Identity Execution Permission Mode selector ── */
-.sp-idw-perm-box {
-  container-type: inline-size;
-  display: grid;
-  gap: var(--sp-space-3, 12px);
-  padding: var(--sp-space-3, 12px);
-  border: 1px solid var(--sp-line);
-  border-radius: var(--sp-radius-m);
-  background: var(--sp-paper-sunken);
-  min-width: 0;
-}
-
-.sp-idw-perm-grid {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 8px;
-  min-width: 0;
-}
-
-@container (max-width: 460px) {
-  .sp-idw-perm-grid {
-    grid-template-columns: minmax(0, 1fr);
-  }
-}
-
-.sp-idw-perm-card {
-  appearance: none;
-  display: flex;
-  align-items: flex-start;
-  gap: 10px;
-  width: 100%;
-  min-width: 0;
-  padding: 10px 11px;
-  border: 1px solid var(--sp-line-strong);
-  border-radius: var(--sp-radius-m);
-  background: var(--sp-paper-raised);
-  color: var(--sp-ink);
-  font-family: var(--sp-font-body);
-  text-align: left;
-  cursor: pointer;
-  transition:
-    background-color 140ms var(--sp-ease-out-fast, cubic-bezier(0.23, 1, 0.32, 1)),
-    border-color 140ms var(--sp-ease-out-fast, cubic-bezier(0.23, 1, 0.32, 1)),
-    box-shadow 140ms var(--sp-ease-out-fast, cubic-bezier(0.23, 1, 0.32, 1)),
-    transform 120ms var(--sp-ease-out-fast, cubic-bezier(0.23, 1, 0.32, 1));
-}
-
-.sp-idw-perm-card:active:not(:disabled) {
-  transform: scale(0.985);
-}
-
-.sp-idw-perm-card:disabled {
-  opacity: 0.62;
-  cursor: default;
-}
-
-.sp-idw-perm-card.is-selected {
-  border-color: var(--sp-seal);
-  background: color-mix(in srgb, var(--sp-seal-soft) 65%, var(--sp-paper-raised));
-  box-shadow: inset 3px 0 0 var(--sp-seal);
-}
-
-.sp-idw-perm-card[data-tone="warn"].is-selected {
-  border-color: var(--sp-tone-waiting-border);
-  background: color-mix(in srgb, var(--sp-tone-waiting-soft) 72%, var(--sp-paper-raised));
-  box-shadow: inset 3px 0 0 var(--sp-tone-waiting);
-}
-
-.sp-idw-perm-radio {
-  flex: 0 0 auto;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 16px;
-  height: 16px;
-  margin-top: 2px;
-  border: 1.5px solid var(--sp-control-line);
-  border-radius: 50%;
-  background: var(--sp-paper);
-  transition: border-color 140ms var(--sp-ease-out-fast, cubic-bezier(0.23, 1, 0.32, 1));
-}
-
-.sp-idw-perm-card.is-selected .sp-idw-perm-radio {
-  border-color: var(--sp-seal);
-}
-
-.sp-idw-perm-card[data-tone="warn"].is-selected .sp-idw-perm-radio {
-  border-color: var(--sp-tone-waiting);
-}
-
-.sp-idw-perm-dot {
-  width: 8px;
-  height: 8px;
-  border-radius: 50%;
-  background: var(--sp-seal);
-  opacity: 0;
-  transform: scale(0.5);
-  transition:
-    transform 150ms var(--sp-ease-out-fast, cubic-bezier(0.23, 1, 0.32, 1)),
-    opacity 130ms var(--sp-ease-out-fast, cubic-bezier(0.23, 1, 0.32, 1));
-}
-
-.sp-idw-perm-card.is-selected .sp-idw-perm-dot {
-  opacity: 1;
-  transform: scale(1);
-}
-
-.sp-idw-perm-card[data-tone="warn"] .sp-idw-perm-dot {
-  background: var(--sp-tone-waiting);
-}
-
-.sp-idw-perm-copy {
-  display: grid;
-  gap: 3px;
-  flex: 1 1 auto;
-  min-width: 0;
-}
-
-.sp-idw-perm-head {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 6px;
-  min-width: 0;
-}
-
-.sp-idw-perm-title {
-  font-size: var(--sp-text-control);
-  font-weight: 600;
-  line-height: 1.35;
-  color: var(--sp-ink);
-  overflow-wrap: anywhere;
-}
-
-.sp-idw-perm-badge {
-  flex: 0 0 auto;
-  padding: 1px 6px;
-  border: 1px solid var(--sp-tone-waiting-border);
-  border-radius: 99px;
-  background: var(--sp-tone-waiting-soft);
-  color: var(--sp-tone-waiting-ink);
-  font-size: 0.66rem;
-  font-weight: 600;
-  line-height: 1.35;
-  white-space: nowrap;
-}
-
-.sp-idw-perm-desc {
-  font-size: var(--sp-text-data-small);
-  line-height: 1.45;
-  color: var(--sp-ink-2);
-  overflow-wrap: anywhere;
-}
-
-.sp-idw-perm-notices {
-  display: grid;
-  gap: var(--sp-space-2, 8px);
-  min-width: 0;
 }
 
 /* ── Desktop local sign-in card & API Key mode card (§1.3) ── */
@@ -2261,7 +2093,6 @@
     background: var(--sp-hover);
   }
 
-  .sp-idw-perm-card:not(.is-selected):not(:disabled):hover,
   .sp-idw-mounted-row:not(.is-error):hover {
     background: var(--sp-raised-hover);
     border-color: var(--sp-line-hover);
@@ -2285,9 +2116,6 @@
   .sp-idw-tool-chip,
   .sp-idw-tool-filter-pill,
   .sp-idw-tool-group-head,
-  .sp-idw-perm-card,
-  .sp-idw-perm-radio,
-  .sp-idw-perm-dot,
   .sp-iql-identity-option,
   .sp-idw-mounted-row,
   .sp-idw-td-eye-btn,
@@ -2295,7 +2123,6 @@
     transition-duration: 0.01ms !important;
   }
 
-  .sp-idw-perm-card:active:not(:disabled),
   .sp-iql-identity-option:active,
   .sp-idw-td-eye-btn:active {
     transform: none !important;
@@ -2308,9 +2135,6 @@
 :root[data-sp-reduced-motion="true"] .sp-idw-tool-chip,
 :root[data-sp-reduced-motion="true"] .sp-idw-tool-filter-pill,
 :root[data-sp-reduced-motion="true"] .sp-idw-tool-group-head,
-:root[data-sp-reduced-motion="true"] .sp-idw-perm-card,
-:root[data-sp-reduced-motion="true"] .sp-idw-perm-radio,
-:root[data-sp-reduced-motion="true"] .sp-idw-perm-dot,
 :root[data-sp-reduced-motion="true"] .sp-iql-identity-option,
 :root[data-sp-reduced-motion="true"] .sp-idw-mounted-row,
 :root[data-sp-reduced-motion="true"] .sp-idw-td-eye-btn,
@@ -2318,7 +2142,6 @@
   transition-duration: 0.01ms !important;
 }
 
-:root[data-sp-reduced-motion="true"] .sp-idw-perm-card:active:not(:disabled),
 :root[data-sp-reduced-motion="true"] .sp-iql-identity-option:active,
 :root[data-sp-reduced-motion="true"] .sp-idw-td-eye-btn:active {
   transform: none !important;

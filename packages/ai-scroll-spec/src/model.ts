@@ -1,6 +1,6 @@
 import { isAbsolute } from "node:path";
-import { IDENTITY_PERMISSION_MODES, invalidArgument, isIdentityPermissionMode, isValidHikooId,
-  type HarnessDefaults, type IdentityMarketRecommendations, type IdentityPermissionMode } from "@hikoo-core/ai-law-contracts";
+import { invalidArgument, isExecutionPermissionMode, isValidHikooId,
+  type ExecutionPermissionMode, type HarnessDefaults, type IdentityMarketRecommendations } from "@hikoo-core/ai-law-contracts";
 import type { Issue } from "./issues.js";
 import {
   GATEWAY_PROTOCOL_ORDER,
@@ -46,7 +46,8 @@ export interface Harness extends Entry<"harness">, HarnessDefaults {
 export interface Identity extends Entry<"identity"> {
   harness?: string; model?: string; reasoningEffort?: string; systemPrompt?: string;
   contextWindowTokens?: number;
-  permissionMode?: IdentityPermissionMode;
+  /** @deprecated Legacy permission from an older on-disk identity. */
+  readonly permissionMode?: ExecutionPermissionMode;
   tools: Selection[]; gateway?: string; accountId?: string; accountPool?: true;
   avatar?: string;
   marketRecommendations?: IdentityMarketRecommendations;
@@ -133,16 +134,12 @@ export function parseHarnessDefault(value: unknown, field: keyof HarnessDefaults
 }
 
 function parseMarketRecommendations(value: unknown): IdentityMarketRecommendations {
-  const { harness, model, reasoningEffort, gateway, gatewayProtocol, permissionMode, ...unknownFields } =
+  const { harness, model, reasoningEffort, gateway, gatewayProtocol, permissionMode: _legacyPermission, ...unknownFields } =
     object(value, "marketRecommendations");
   if (Object.keys(unknownFields).length) throw invalidArgument("Unsupported marketRecommendations field.");
   const protocol = GATEWAY_PROTOCOL_ORDER.find(protocol => protocol === gatewayProtocol);
   if (gatewayProtocol !== undefined && protocol === undefined) {
     throw invalidArgument("Unsupported marketRecommendations.gatewayProtocol.");
-  }
-  const permission = isIdentityPermissionMode(permissionMode) && permissionMode !== "inherit" ? permissionMode : undefined;
-  if (permissionMode !== undefined && permission === undefined) {
-    throw invalidArgument("Unsupported marketRecommendations.permissionMode.");
   }
   return {
     ...(harness !== undefined && { harness: checkId(harness) }),
@@ -150,7 +147,6 @@ function parseMarketRecommendations(value: unknown): IdentityMarketRecommendatio
     ...(reasoningEffort !== undefined && { reasoningEffort: string(reasoningEffort, "marketRecommendations.reasoningEffort") }),
     ...(gateway !== undefined && { gateway: checkId(gateway) }),
     ...(protocol !== undefined && { gatewayProtocol: protocol }),
-    ...(permission !== undefined && { permissionMode: permission }),
   };
 }
 
@@ -172,9 +168,6 @@ export function parseJson(kind: Exclude<Kind, "skill">, id: string, value: unkno
       }
     }
     const { permissionMode } = doc;
-    if (permissionMode !== undefined && !isIdentityPermissionMode(permissionMode)) {
-      throw invalidArgument("permissionMode must be one of " + IDENTITY_PERMISSION_MODES.join(", "));
-    }
     const accountId = doc.accountId === undefined ? undefined : checkId(doc.accountId);
     const { accountPool } = doc;
     if (accountPool !== undefined && typeof accountPool !== "boolean") throw invalidArgument("accountPool must be a boolean.");
@@ -192,7 +185,9 @@ export function parseJson(kind: Exclude<Kind, "skill">, id: string, value: unkno
       ...(contextWindowTokens !== undefined && { contextWindowTokens }),
       ...(marketRecommendations !== undefined && { marketRecommendations }),
       ...(accountPool === true && { accountPool }),
-      ...(accountId && { accountId }), ...(permissionMode && { permissionMode }), ...(avatar !== undefined ? { avatar } : {}) };
+      ...(accountId && { accountId }),
+      ...(isExecutionPermissionMode(permissionMode) && permissionMode !== "inherit" && { permissionMode }),
+      ...(avatar !== undefined ? { avatar } : {}) };
   }
   if (kind === "workspace") {
     const rootPath = string(doc.rootPath, "rootPath");
@@ -281,10 +276,23 @@ export function resolveTools(catalog: readonly Resource[], selections: readonly 
 
 export interface IdentityOptions {
   model?: string; reasoningEffort?: string; systemPrompt?: string;
-  contextWindowTokens?: number; permissionMode?: IdentityPermissionMode;
+  contextWindowTokens?: number; permissionMode?: ExecutionPermissionMode;
 }
-export interface IdentityExtra extends Pick<IdentityOptions, "model" | "reasoningEffort" | "systemPrompt" | "contextWindowTokens"> {
+export interface IdentityExtra extends IdentityOptions {
   tools?: Selection[];
+}
+/** Legacy modes are checked in binding order only when the seat or secretary is unconfigured. */
+export function resolveEffectivePermissionMode(configured: ExecutionPermissionMode | undefined, ...legacy: unknown[]) {
+  return configured === undefined
+    ? legacy.find((mode): mode is Exclude<ExecutionPermissionMode, "inherit"> => isExecutionPermissionMode(mode) && mode !== "inherit")
+    : configured === "inherit" ? undefined : configured;
+}
+
+export function legacyPermissionIdentity({ identity, fallbackOrigin }: { identity?: string; fallbackOrigin?: unknown }, catalog: readonly Resource[]) {
+  const find = (id: unknown) => catalog.find((row): row is Identity & { permissionMode: Exclude<ExecutionPermissionMode, "inherit"> } =>
+    row.kind === "identity" && row.id === id && row.permissionMode !== undefined && row.permissionMode !== "inherit");
+  const origin = fallbackOrigin && typeof fallbackOrigin === "object" && "identity" in fallbackOrigin ? fallbackOrigin.identity : undefined;
+  return find(identity) ?? find(origin);
 }
 export type IdentityRef = { identity: string; harness?: never } | { harness: string; identity?: never };
 export function resolveIdentity(catalog: readonly Resource[], ref: IdentityRef, extra: IdentityExtra = {}, omitTools = false) {
@@ -322,7 +330,10 @@ export function resolveIdentity(catalog: readonly Resource[], ref: IdentityRef, 
   }
   const contextWindowTokens = parseContextWindowTokens(extra.contextWindowTokens) ?? identity?.contextWindowTokens;
   if (contextWindowTokens !== undefined) options.contextWindowTokens = contextWindowTokens;
-  if (identity?.permissionMode && identity.permissionMode !== "inherit") options.permissionMode = identity.permissionMode;
+  if (extra.permissionMode !== undefined) {
+    if (!isExecutionPermissionMode(extra.permissionMode)) invalid("permissionMode");
+    else if (extra.permissionMode !== "inherit") options.permissionMode = extra.permissionMode;
+  }
   let gateway: Gateway | undefined;
   if (identity?.gateway !== undefined) {
     let validGatewayId = false;

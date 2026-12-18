@@ -317,6 +317,14 @@ export class OpenResources {
       home, chase: services.chase, accounts: this.harnessAccounts, adaptersReady: services.adaptersReady,
       cache: this.catalog, tags: this.tags, changed, inspectHarness: harness => this.harnesses.inspect(harness),
       toolingProvider: services.toolingProvider, leasePlugin: services.leasePlugin,
+      pinLegacyIdentityPermission: async identityId => {
+        const groups = "hikoo.as-ai-has-written";
+        if (!services.leasePlugin || !this.authority.hasPrivilege(groups, "groups")) return;
+        const lease = await services.leasePlugin(groups);
+        try {
+          await lease.call("groups.pinLegacyIdentityPermission", { identityId }, { callerKind: "host", callerId: "vortex.core" });
+        } finally { lease.release(); }
+      },
       missingSecretCount: mcp => vault.mcpSecretsStatus(mcp.id, declaredMcpSecretKeys(mcp)).filter(({ configured }) => !configured).length,
       resolveModelQuota: (targetId, model) => this.resolveModelQuota(targetId, model),
     });

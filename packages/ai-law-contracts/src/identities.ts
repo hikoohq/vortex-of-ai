@@ -1,9 +1,11 @@
 import type { MarketProvenance } from "./market.js";
-import type { GatewayProtocol, HarnessCapabilities, HarnessDefaults } from "./harness.js";
+import { EXECUTION_PERMISSION_MODES, isExecutionPermissionMode,
+  type ExecutionPermissionMode, type GatewayProtocol, type HarnessCapabilities, type HarnessDefaults } from "./harness.js";
 import type { HarnessModelQuotaResolution } from "./quota.js";
 
-export const IDENTITY_PERMISSION_MODES = ["inherit", "read-only", "edits", "full-access"] as const;
-export type IdentityPermissionMode = (typeof IDENTITY_PERMISSION_MODES)[number];
+export const IDENTITY_PERMISSION_MODES = EXECUTION_PERMISSION_MODES;
+export type IdentityPermissionMode = ExecutionPermissionMode;
+export const isIdentityPermissionMode = isExecutionPermissionMode;
 
 export const IDENTITY_NAME_PLACEHOLDER = "{identity}" as const;
 
@@ -39,10 +41,6 @@ export function resolveIdentityNameTemplate(
   return "";
 }
 
-export function isIdentityPermissionMode(value: unknown): value is IdentityPermissionMode {
-  return IDENTITY_PERMISSION_MODES.some(mode => mode === value);
-}
-
 export type CoreIdentityRef =
   | { identity: string; harness?: never }
   | { harness: string; identity?: never };
@@ -76,7 +74,6 @@ export interface IdentityMarketRecommendations {
   reasoningEffort?: string;
   gateway?: string;
   gatewayProtocol?: GatewayProtocol;
-  permissionMode?: Exclude<IdentityPermissionMode, "inherit">;
 }
 
 export interface CoreIdentityItem extends HarnessDefaults, HarnessModelQuotaResolution {
@@ -95,7 +92,8 @@ export interface CoreIdentityItem extends HarnessDefaults, HarnessModelQuotaReso
   model?: string;
   reasoningEffort?: string;
   contextWindowTokens?: number;
-  permissionMode?: IdentityPermissionMode;
+  /** @deprecated Legacy permission from an older on-disk identity. */
+  readonly permissionMode?: ExecutionPermissionMode;
   accountId?: string;
   accountPool?: boolean;
   tools?: Array<{ kind: "skill" | "mcp" | "combination"; id: string }>;

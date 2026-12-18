@@ -1,6 +1,5 @@
 import {
   formatContextWindowTokens,
-  isIdentityPermissionMode,
   resolveModelContextWindow,
   supportsDesktopDirectory,
   supportsDesktopLaunch,
@@ -12,6 +11,7 @@ import {
   type CoreIdentityRef,
   type CoreIdentityToolSource,
   type DefaultTerminalApp,
+  type ExecutionPermissionMode,
   type ExternalOpenTuiInput,
   type ExternalTerminalAppId,
   type GatewayProtocol,
@@ -19,7 +19,6 @@ import {
   type HarnessCapabilities,
   type HarnessesListModelsResult,
   type HarnessNativeAssetsResult,
-  type IdentityPermissionMode,
   type MarketProvenance,
   type UnifiedQuotaSnapshot,
   type WorkbenchOpenTuiInput,
@@ -183,7 +182,6 @@ export interface IdentityDraft {
   model: string;
   reasoningEffort: string;
   contextWindowTokens: string;
-  permissionMode: IdentityPermissionMode;
   supplyMode: IdentitySupplyMode;
   accountPool: boolean;
   accountId: string;
@@ -200,7 +198,7 @@ export interface IdentityNoticeMessage {
 }
 
 export interface IdentityOverrideChip {
-  key: "permission" | "supply" | "model" | "effort" | "context" | "tools" | "prompt";
+  key: "supply" | "model" | "effort" | "context" | "tools" | "prompt";
   label: string;
   title?: string;
   tone: "default" | "accent" | "warn";
@@ -215,7 +213,6 @@ export interface DescribeIdentityOverridesOptions {
 
 export const CORE_OVERRIDE_CHIP_KEYS: ReadonlySet<IdentityOverrideChip["key"]> = new Set([
   "supply",
-  "permission",
   "model",
   "effort",
   "context",
@@ -231,7 +228,7 @@ export interface PartitionedOverrideChips {
 
 /**
  * Partitions override chips for the tree sidebar:
- * core chips (`supply`, `permission`, `model`, `effort`, `context`) are never folded;
+ * core chips (`supply`, `model`, `effort`, `context`) are never folded;
  * only secondary overrides (`tools`, `prompt`) fold into `+N` when total chips exceed the compact inline budget.
  */
 export function partitionSidebarOverrideChips(
@@ -256,10 +253,10 @@ export function partitionSidebarOverrideChips(
   };
 }
 
-export interface IdentityPermissionSupport {
+export interface ExecutionPermissionSupport {
   known: boolean;
   supported: boolean;
-  supportedModes: readonly Exclude<IdentityPermissionMode, "inherit">[];
+  supportedModes: readonly Exclude<ExecutionPermissionMode, "inherit">[];
 }
 
 export interface IdentityWorkbenchTreeGroup {
@@ -303,7 +300,6 @@ export function normalizeWorkbenchItem(item: CoreIdentityItem): IdentityWorkbenc
           ...(validPositiveInt(item.contextWindowTokens) !== undefined
             ? { contextWindowTokens: item.contextWindowTokens }
             : {}),
-          ...(item.permissionMode && item.permissionMode !== "inherit" ? { permissionMode: item.permissionMode } : {}),
           ...(item.gateway ? { gateway: item.gateway } : {}),
           ...(item.accountPool ? { accountPool: true } : {}),
           ...(item.accountId ? { accountId: item.accountId } : {}),
@@ -335,22 +331,7 @@ export function readIdentityContextWindowTokens(
   return validPositiveInt(doc?.contextWindowTokens) ?? validPositiveInt(fallback);
 }
 
-export function readIdentityPermissionMode(
-  doc?: Record<string, unknown>,
-  fallback?: unknown,
-): IdentityPermissionMode {
-  if (isIdentityPermissionMode(doc?.permissionMode)) return doc.permissionMode;
-  if (isIdentityPermissionMode(fallback)) return fallback;
-  return "inherit";
-}
-
-export function normalizePermissionModeForDocument(
-  mode: IdentityPermissionMode,
-): Exclude<IdentityPermissionMode, "inherit"> | undefined {
-  return mode === "inherit" ? undefined : mode;
-}
-
-export function permissionModeLabel(mode: IdentityPermissionMode): string {
+export function permissionModeLabel(mode: ExecutionPermissionMode): string {
   switch (mode) {
     case "read-only":
       return tr("shared.identity.perm.readOnly", "只读分析");
@@ -363,21 +344,21 @@ export function permissionModeLabel(mode: IdentityPermissionMode): string {
   }
 }
 
-export function permissionModeShortLabel(mode: Exclude<IdentityPermissionMode, "inherit">): string {
+export function permissionModeBadgeLabel(mode: Exclude<ExecutionPermissionMode, "inherit">): string {
   switch (mode) {
     case "read-only":
-      return tr("shared.identity.override.permReadOnly", "权限 · 只读");
+      return tr("shared.perm.badgeReadOnly", "只读");
     case "edits":
-      return tr("shared.identity.override.permEdits", "权限 · 改文件");
+      return tr("shared.perm.badgeEdits", "改文件");
     case "full-access":
-      return tr("shared.identity.override.permFullAccess", "权限 · 完全自主");
+      return tr("shared.perm.badgeFullAccess", "完全自主");
   }
 }
 
-export function evaluateIdentityPermissionSupport(
-  mode: IdentityPermissionMode,
+export function evaluatePermissionModeSupport(
+  mode: ExecutionPermissionMode,
   capability?: Pick<AdapterCapabilitySummary, "permissionModes">,
-): IdentityPermissionSupport {
+): ExecutionPermissionSupport {
   if (!capability) {
     return { known: false, supported: true, supportedModes: [] };
   }
@@ -639,7 +620,6 @@ export function createDraftFromIdentity(
     model: typeof doc.model === "string" ? doc.model : "",
     reasoningEffort: typeof doc.reasoningEffort === "string" ? doc.reasoningEffort : "",
     contextWindowTokens: savedContextTokens !== undefined ? String(savedContextTokens) : "",
-    permissionMode: item?.default ? "inherit" : readIdentityPermissionMode(doc, item?.permissionMode),
     supplyMode,
     accountPool: supplyMode === "account" ? accountPool : false,
     accountId: supplyMode === "account" && !accountPool ? accountId : "",
@@ -669,7 +649,6 @@ export function isIdentityBasicDirty(draft: IdentityDraft, selected?: IdentityWo
     draft.model !== String(doc.model ?? "") ||
     draft.reasoningEffort !== String(doc.reasoningEffort ?? "") ||
     draft.contextWindowTokens.trim() !== savedContextStr ||
-    draft.permissionMode !== readIdentityPermissionMode(doc, selected.permissionMode) ||
     draft.supplyMode !== savedMode ||
     draftGateway !== savedGateway ||
     draftAccountPool !== savedAccountPool ||
@@ -704,7 +683,6 @@ export function isIdentityEntranceDirty(draft: IdentityDraft, selected?: Identit
   const draftAccountId = draft.supplyMode === "account" && !draftAccountPool ? draft.accountId.trim() : "";
   return (
     draft.harness !== savedHarness ||
-    draft.permissionMode !== readIdentityPermissionMode(selected.document, selected.permissionMode) ||
     draft.supplyMode !== savedMode ||
     draftGateway !== savedGateway ||
     draftAccountPool !== savedAccountPool ||
@@ -774,9 +752,8 @@ export function buildIdentityFullDocument(
   const avatarVal = draft.avatar.trim();
   if (avatarVal) doc.avatar = avatarVal;
   else delete doc.avatar;
-  const permVal = normalizePermissionModeForDocument(draft.permissionMode);
-  if (permVal) doc.permissionMode = permVal;
-  else delete doc.permissionMode;
+  // Execution permission moved to project group seats & secretary security settings; strip legacy field on save.
+  delete doc.permissionMode;
   applySupplyToDocument(doc, draft);
   doc.tools = normalizeToolsList(draft.tools);
   if (draft.systemPrompt) doc.systemPrompt = draft.systemPrompt;
@@ -842,8 +819,6 @@ export function buildIdentityCreateDocument(
   if (parsedContext.kind === "valid") doc.contextWindowTokens = parsedContext.tokens;
   const avatarVal = draft.avatar.trim();
   if (avatarVal) doc.avatar = avatarVal;
-  const permVal = normalizePermissionModeForDocument(draft.permissionMode);
-  if (permVal) doc.permissionMode = permVal;
   const tools = normalizeToolsList(draft.tools);
   if (tools.length > 0) doc.tools = tools;
   applySupplyToDocument(doc, draft);
@@ -862,14 +837,6 @@ export function describeIdentityOverrides(
     chips.push({
       key: "supply",
       label: tr("shared.identity.override.pendingSetup", "待配置引擎"),
-      tone: "warn",
-    });
-  }
-  const permissionMode = readIdentityPermissionMode(item.document, item.permissionMode);
-  if (permissionMode === "full-access") {
-    chips.push({
-      key: "permission",
-      label: permissionModeShortLabel("full-access"),
       tone: "warn",
     });
   }
@@ -899,13 +866,6 @@ export function describeIdentityOverrides(
         tone: acc ? "accent" : "warn",
       });
     }
-  }
-  if (permissionMode === "edits" || permissionMode === "read-only") {
-    chips.push({
-      key: "permission",
-      label: permissionModeShortLabel(permissionMode),
-      tone: permissionMode === "edits" ? "accent" : "default",
-    });
   }
   const model = typeof item.document.model === "string" ? item.document.model.trim() : item.model?.trim() ?? "";
   if (model) {

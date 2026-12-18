@@ -1,6 +1,6 @@
 import { homedir } from "node:os";
 import {
-  busy, callerKey, EXTERNAL_TERMINAL_APP_IDS, failedPrecondition, forbidden, invalidArgument, isVortexError, notFound, unavailable,
+  busy, callerKey, EXECUTION_PERMISSION_MODES, EXTERNAL_TERMINAL_APP_IDS, failedPrecondition, forbidden, invalidArgument, isVortexError, notFound, unavailable,
   TERMINAL_TUI_EXITED_EVENT, VortexError,
   type ExternalOpenTuiResult, type HarnessAdapter, type HarnessTuiConnection, type RpcCallContext, type RpcHandler,
   type TerminalExitEvent, type TerminalTuiExitedEvent, type WorkbenchLaunchTarget,
@@ -33,6 +33,7 @@ const tuiInput = z.strictObject({
   workspaceId: hikooIdSchema.optional(), memberId: hikooIdSchema.optional(), relayThreadId: hikooIdSchema.optional(), secretaryId: hikooIdSchema.optional(),
   recordId: id.optional(), sessionId: id.optional(), title: id.optional(),
   identity: hikooIdSchema.optional(), harness: hikooIdSchema.optional(), cwd: id.optional(), hostMcp: z.unknown().optional(),
+  permissionMode: z.enum(EXECUTION_PERMISSION_MODES).optional(),
 });
 const launchFields = { cwd: id, nativeSessionId: id.optional() };
 const workbenchTarget = z.strictObject({ identity: hikooIdSchema, ...launchFields });
@@ -60,7 +61,7 @@ export class TerminalService {
   private closing = false;
   private readonly external = new Set<() => Promise<void>>();
 
-  constructor(private readonly services: TerminalServices, private readonly planner: Pick<SessionPlanner, "plan">,
+  constructor(private readonly services: TerminalServices, private readonly planner: Pick<SessionPlanner, "plan" | "requireCurrentTuiPermission">,
     private readonly privateRoot: string, private readonly adapterFor: (targetId: string) => HarnessAdapter,
     private readonly canUseWorkbench: (caller: RpcCallContext | undefined) => boolean) {}
 
@@ -213,17 +214,22 @@ export class TerminalService {
 
   private async openTui(input: z.infer<typeof tuiInput> & { nativeSessionId?: string }, caller: RpcCallContext, workbench = false) {
     if (!this.services.pty.supported) throw terminalPlatformUnsupported();
-    const { workspaceId, memberId, relayThreadId, secretaryId, recordId, sessionId, title, ...target } = input;
+    const { workspaceId, memberId, relayThreadId, secretaryId, recordId, sessionId, title, permissionMode, ...target } = input;
     if (Boolean(workspaceId) !== Boolean(memberId || relayThreadId) || (memberId && relayThreadId) || (workspaceId && secretaryId))
       throw invalidArgument("Expected a member, a relay thread, a secretary or an unbound target.");
+    if (permissionMode !== undefined && !secretaryId) throw invalidArgument("An execution permission override requires a secretary.");
     const owner = callerKey(caller);
     const { chase, pty } = this.services;
     const connection = sessionId ? await chase.tuiConnection(sessionId, owner) : null;
     const live = connection && sessionId ? chase.tuiPlan(sessionId, owner) : undefined;
     if (live && recordId && live.recordId !== recordId) throw invalidArgument("The live session belongs to another record.");
     const member = workspaceId && memberId ? { workspaceId, memberId } : undefined;
-    const targetParams = recordId ? { ...member, recordId }
-      : { ...(member ? { ...member, hostMcp: [{ name: "hikoo-group-chat" }] } : target), ...(title && { extra: { title } }) };
+    if (live) await this.planner.requireCurrentTuiPermission(live, caller, member, permissionMode);
+    const targetParams = {
+      ...(recordId ? { ...member, recordId }
+        : { ...(member ? { ...member, hostMcp: [{ name: "hikoo-group-chat" }] } : target), ...(title && { extra: { title } }) }),
+      ...(permissionMode !== undefined && { permissionMode }),
+    };
     const plan = live ?? await this.planner.plan(targetParams, workbench && !recordId ? workbenchCaller : caller,
       workbench ? recordId ? "workbenchResume" : "workbenchOpen" : recordId ? "resume" : member ? "openMember" : "open");
     const prepared = await this.prepare(plan, live ? connection : null);

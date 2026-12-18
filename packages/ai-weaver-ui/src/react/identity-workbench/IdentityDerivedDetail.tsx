@@ -77,7 +77,6 @@ import { IdentityMountedToolsList } from "./IdentityMountedToolsList.js";
 import { IdentityToolConfigDrawer } from "./IdentityToolConfigDrawer.js";
 import { isInvalidAvatarUri, SharedAvatarField } from "./IdentityWorkbenchDrawers.js";
 import { IdentityToolPicker } from "./IdentityToolPicker.js";
-import { PermissionModeField } from "./PermissionModeField.js";
 import { replaceMountedToolVariant } from "./inline-tool-model.js";
 import {
   describeIdentityIssue,
@@ -91,7 +90,6 @@ import {
   isIdentityEntranceDirty,
   isIdentityPendingSetup,
   isIdentityUserTagsDirty,
-  permissionModeShortLabel,
   readIdentityMarketCategories,
   resolveDerivedCoreSpecs,
   resolveEffectiveHarnessCapabilities,
@@ -269,10 +267,6 @@ export const IdentityDerivedDetail = memo(function IdentityDerivedDetail({
       }),
     [adapterCapabilities, adaptersByTarget, draft.harness, harnessCapabilities, matchedHarness, selected?.targetId],
   );
-  const permissionCapability =
-    effectiveCapability !== undefined
-      ? { permissionModes: effectiveCapability.permissionModes }
-      : undefined;
   const selectedGateway = draft.gateway.trim() ? gatewaysById.get(draft.gateway.trim()) : undefined;
   const poolNowMs = useAccountPoolExpiryClock(accounts);
   const probeAccountId = useMemo(() => {
@@ -881,7 +875,7 @@ export const IdentityDerivedDetail = memo(function IdentityDerivedDetail({
     [accountsById, creating, gatewaysById, locale, selected],
   );
   const secondaryOverrides = useMemo(
-    () => overrides.filter((chip) => chip.key === "permission" || chip.key === "tools" || chip.key === "prompt"),
+    () => overrides.filter((chip) => chip.key === "tools" || chip.key === "prompt"),
     [overrides],
   );
 
@@ -1919,33 +1913,6 @@ export const IdentityDerivedDetail = memo(function IdentityDerivedDetail({
           inheritedTokens={inheritedContext?.tokens}
           inheritedSource={inheritedContext?.source}
         />
-
-        <PermissionModeField
-          idPrefix={idPrefix}
-          value={draft.permissionMode}
-          capability={permissionCapability}
-          engineName={matchedAdapter?.displayName ?? matchedHarness?.name ?? matchedHarness?.targetId}
-          onChange={(permissionMode) => onDraftChange((prev) => ({ ...prev, permissionMode }))}
-        />
-        {marketRec?.permissionMode && (
-          <div className="sp-idw-rec-hint" data-rec-field="permissionMode">
-            <span className="sp-idw-rec-label">
-              {tr("shared.identity.rec.permission", "模板推荐执行权限：{value}", {
-                value: permissionModeShortLabel(marketRec.permissionMode),
-              })}
-            </span>
-            {draft.permissionMode !== marketRec.permissionMode && (
-              <button
-                type="button"
-                className="sp-idw-rec-apply"
-                data-action="apply-rec-permission"
-                onClick={() => onDraftChange((prev) => ({ ...prev, permissionMode: marketRec.permissionMode! }))}
-              >
-                {tr("shared.identity.rec.applyValue", "一键填入")}
-              </button>
-            )}
-          </div>
-        )}
 
         {creating && (
           <UserTagEditor
