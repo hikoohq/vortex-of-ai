@@ -1,4 +1,4 @@
-import { memo, useMemo, useState } from "react";
+import { memo, useEffect, useMemo, useRef, useState } from "react";
 import {
   normalizeQuotaBuckets,
   type AdapterCapabilitySummary,
@@ -66,6 +66,7 @@ export interface IdentityTreeSidebarProps {
   refreshingAllQuotas?: boolean;
   allTags: readonly string[];
   selection: WorkbenchSelection;
+  focusSeq?: number;
   blockedQuickLaunchId?: string | null;
   loading: boolean;
   /** False until the first catalog load settles; gates initial empty states. Defaults to true for standalone callers. */
@@ -132,6 +133,7 @@ export const IdentityTreeSidebar = memo(function IdentityTreeSidebar({
   refreshingAllQuotas = false,
   allTags,
   selection,
+  focusSeq,
   blockedQuickLaunchId,
   loading,
   loadedOnce = true,
@@ -150,6 +152,7 @@ export const IdentityTreeSidebar = memo(function IdentityTreeSidebar({
 }: IdentityTreeSidebarProps) {
   const locale = useUiLocale();
   const [collapsedIds, setCollapsedIds] = useState<Set<string>>(() => new Set());
+  const treeScrollRef = useRef<HTMLDivElement | null>(null);
 
   const derivedItems = useMemo(() => identities.filter((item) => !item.default), [identities]);
   const allAccounts = useMemo(
@@ -269,6 +272,36 @@ export const IdentityTreeSidebar = memo(function IdentityTreeSidebar({
     [treeGroups],
   );
 
+  // Auto-expand collapsed parent harness group when a derived child is selected (including cross-page focus jumps).
+  useEffect(() => {
+    if (selection?.kind !== "derived") return;
+    const owner = treeGroups.find((g) => g.children.some((c) => (c.ref.identity ?? c.id) === selection.identityId));
+    if (!owner) return;
+    setCollapsedIds((prev) => {
+      if (!prev.has(owner.harnessId)) return prev;
+      const next = new Set(prev);
+      next.delete(owner.harnessId);
+      return next;
+    });
+  }, [selection, treeGroups, focusSeq]);
+
+  // Ensure focused/selected identity or harness node is scrolled into view in the tree sidebar.
+  useEffect(() => {
+    if (!selection || (selection.kind !== "derived" && selection.kind !== "base")) return;
+    const container = treeScrollRef.current;
+    if (!container) return;
+    const nodeAttr = selection.kind === "derived" ? `identity:${selection.identityId}` : `harness:${selection.harnessId}`;
+    const nodes = container.querySelectorAll<HTMLElement>("[data-tree-node]");
+    for (const node of nodes) {
+      if (node.getAttribute("data-tree-node") === nodeAttr) {
+        if (typeof node.scrollIntoView === "function") {
+          node.scrollIntoView({ block: "nearest", behavior: "auto" });
+        }
+        break;
+      }
+    }
+  }, [selection, focusSeq, treeGroups, collapsedIds]);
+
   return (
     <div className="sp-idw-sidebar" data-identity-tree-sidebar="">
       <div className="sp-idw-toolbar">
@@ -338,7 +371,7 @@ export const IdentityTreeSidebar = memo(function IdentityTreeSidebar({
         />
       </div>
 
-      <div className="sp-idw-tree-scroll" role="tree" aria-label={tr("shared.identity.treeAria", "身份继承树")}>
+      <div ref={treeScrollRef} className="sp-idw-tree-scroll" role="tree" aria-label={tr("shared.identity.treeAria", "身份继承树")}>
         {(loading || !loadedOnce) && harnesses.length === 0 && derivedItems.length === 0 ? (
           <div
             className="sp-idw-tree-skeleton"

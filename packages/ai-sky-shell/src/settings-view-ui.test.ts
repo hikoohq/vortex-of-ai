@@ -1104,13 +1104,21 @@ describe("SettingsView 5-tab categorization & deep-link compatibility", () => {
       SKY_MESSAGES,
     } = await loadModule();
 
-    // 16 bookmark slots with deferred historian/evaluation slots grouped right before feedback/settings.
+    // 16 bookmark slots with written-templates right under identities and deferred historian/evaluation slots grouped right before feedback/settings.
     assert.equal(SHELL_SLOTS.length, 16);
+    const pathIdx = SHELL_SLOTS.findIndex((s) => s.pageId === "plugin-hikoo-path-of-ai");
+    const templatesIdx = SHELL_SLOTS.findIndex((s) => s.pageId === "written-templates");
+    const gateIdx = SHELL_SLOTS.findIndex((s) => s.pageId === "plugin-hikoo-gate-of-ai");
+    const handIdx = SHELL_SLOTS.findIndex((s) => s.pageId === "plugin-hikoo-hand-of-ai");
     const marketIdx = SHELL_SLOTS.findIndex((s) => s.pageId === "market");
     const usageIdx = SHELL_SLOTS.findIndex((s) => s.pageId === "written-usage");
     const historianIdx = SHELL_SLOTS.findIndex((s) => s.pageId === "written-historian");
     const evalIdx = SHELL_SLOTS.findIndex((s) => s.pageId === "evaluation");
     const feedbackIdx = SHELL_SLOTS.findIndex((s) => s.pageId === "feedback");
+    assert.equal(templatesIdx, pathIdx + 1);
+    assert.equal(gateIdx, templatesIdx + 1);
+    assert.equal(handIdx, gateIdx + 1);
+    assert.equal(marketIdx, handIdx + 1);
     assert.equal(usageIdx, marketIdx + 1);
     assert.equal(historianIdx, usageIdx + 1);
     assert.equal(evalIdx, historianIdx + 1);

@@ -55,6 +55,7 @@ import {
   unifiedLaunchUnsupportedHint,
 } from "../tui-support.js";
 import { IdentityCoreSpecsBar } from "./IdentityCoreSpecsBar.js";
+import { IdentityReferencesSection } from "./IdentityReferencesSection.js";
 import { quotaToDisplaySnapshot } from "./account-pool-view.js";
 import {
   matchHarnessNativeAssets,
@@ -80,6 +81,9 @@ export interface HarnessBaseDetailProps {
   nativeAssets: HarnessNativeAssetsResult | null;
   nativeLoading: boolean;
   nativeBusy: boolean;
+  surface?: "embedded" | "standalone";
+  active?: boolean;
+  refreshKey?: number;
   isMobile: boolean;
   requestedSubTab?: { seq: number; tab: BaseHarnessSubTab } | null;
   onBack: () => void;
@@ -162,6 +166,9 @@ export function HarnessBaseDetail({
   nativeAssets,
   nativeLoading,
   nativeBusy,
+  surface = "embedded",
+  active = true,
+  refreshKey = 0,
   isMobile,
   requestedSubTab,
   onBack,
@@ -547,6 +554,12 @@ export function HarnessBaseDetail({
 
       <div className="sp-harness-detail-body">
         <IdentityCoreSpecsBar specs={coreSpecs} quotaSlot={nativeQuotaNode} />
+        <IdentityReferencesSection
+          harnessId={harness.id}
+          surface={surface}
+          active={active}
+          refreshKey={refreshKey}
+        />
 
         {harnessIssues.length > 0 && (
           <Notice

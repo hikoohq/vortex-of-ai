@@ -183,9 +183,15 @@ export function IdentityWorkbench({
       setPendingReturnPageId(focusRequest.returnPageId);
     }
     if (focusRequest.ref?.identity) {
+      setFilter((prev) =>
+        prev.query.trim() || Object.keys(prev.values).length > 0 ? { ...EMPTY_FILTER_STATE } : prev,
+      );
       ctrl.selectDerived(focusRequest.ref.identity);
       revealDetail();
     } else if (focusRequest.ref?.harness) {
+      setFilter((prev) =>
+        prev.query.trim() || Object.keys(prev.values).length > 0 ? { ...EMPTY_FILTER_STATE } : prev,
+      );
       ctrl.selectBase(focusRequest.ref.harness);
       revealDetail();
     }
@@ -285,6 +291,9 @@ export function IdentityWorkbench({
           nativeAssets={matchHarnessNativeAssets(ctrl.nativeAssets, ctrl.selectedHarness.id)}
           nativeLoading={ctrl.nativeLoading}
           nativeBusy={ctrl.nativeBusy}
+          surface={surface}
+          active={active}
+          refreshKey={refreshKey}
           isMobile={tier === "mobile"}
           requestedSubTab={requestedBaseSubTab}
           onBack={() => setMobileView("list")}
@@ -349,6 +358,8 @@ export function IdentityWorkbench({
           tools={ctrl.tools}
           toolingConfigAvailable={ctrl.toolingConfigAvailable}
           surface={surface}
+          active={active}
+          refreshKey={refreshKey}
           gateways={ctrl.gateways}
           gatewaysById={ctrl.gatewaysById}
           accounts={ctrl.accounts}
@@ -511,6 +522,7 @@ export function IdentityWorkbench({
             refreshingAllQuotas={ctrl.refreshingAllQuotas}
             allTags={ctrl.allTags}
             selection={ctrl.selection}
+            focusSeq={focusRequest?.seq}
             blockedQuickLaunchId={blockedQuickLaunchId}
             loading={ctrl.loading}
             loadedOnce={ctrl.loadedOnce}

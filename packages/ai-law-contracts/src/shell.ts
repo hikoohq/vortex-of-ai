@@ -18,8 +18,8 @@ export type ShellMainSection = "chat" | "secretary" | "groups" | "templates" | "
 export const SHELL_BOOKMARK_PAGE_IDS = [
   "written-chat", "written-secretary", "written-groups",
   "plugin-hikoo-library-of-ai", "cli-workbench", "plugin-hikoo-echoes-of-ai",
-  "plugin-hikoo-path-of-ai", "plugin-hikoo-gate-of-ai", "plugin-hikoo-hand-of-ai",
-  "written-templates", "market", "written-usage",
+  "plugin-hikoo-path-of-ai", "written-templates", "plugin-hikoo-gate-of-ai", "plugin-hikoo-hand-of-ai",
+  "market", "written-usage",
   "written-historian", "evaluation",
   "feedback", "settings",
 ] as const;

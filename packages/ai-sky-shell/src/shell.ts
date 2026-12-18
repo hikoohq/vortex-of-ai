@@ -76,6 +76,7 @@ import {
 import { communityPinSchema } from "@hikoo-core/ai-tide-core";
 import { SKY_IPC } from "./channels.js";
 import { feedbackOriginPageId, FeedbackService, sanitizeQuickFeedbackDraft } from "./feedback-service.js";
+import { loadIdentityReferences } from "./identity-references.js";
 import { getMacosPermissionsStatus, openMacosPermissionPane } from "./macos-permissions.js";
 import {
   ShellOverlayViewsController,
@@ -1378,6 +1379,7 @@ export async function launchSkyShell(
       const embeddedOfficial = !standalone && invokeContext.windowKind === "embedded" && isOfficialPluginId(invokeContext.pluginId);
       const navigate = method === "shell.navigate" && embeddedOfficial;
       const focus = method === "shell.focusTerminal" && embeddedOfficial;
+      const identityReferences = method === "shell.identityReferences" && embeddedOfficial && invokeContext.pluginId === "hikoo.path-of-ai";
       const marketProviderId = await resolveMarketProviderId();
       const evaluationProviderId = options.throne
         ? await capabilityPluginId(options.throne, EVALUATION_CAPABILITY, "evaluation")
@@ -1393,7 +1395,7 @@ export async function launchSkyShell(
         (isEvaluationPlugin || isEvalOverlay || invokeContext.pluginId === "hikoo.path-of-ai") &&
         params.pluginId === "harness" && (standalone ? invokeContext.webContentsId === mainWindow.webContents.id
           : (isEvalOverlay ? evaluationOpen : views.isVisibleWebContents(invokeContext.webContentsId)));
-      if (!navigate && !focus && !openHarness && !(managementMethod && canManageMarket()) &&
+      if (!navigate && !focus && !openHarness && !identityReferences && !(managementMethod && canManageMarket()) &&
           (method.startsWith("throne.") || method.startsWith("shell.")))
         throw forbidden("Host routing requires a host window.");
       const expectedPage = pages.get(invokeContext.webContentsId);
@@ -1444,6 +1446,13 @@ export async function launchSkyShell(
         return true;
       }
       if (focus) return focusTerminal();
+      if (identityReferences) {
+        const identityId = params.identityId === undefined ? undefined : String(params.identityId).trim();
+        const harnessId = params.harnessId === undefined ? undefined : String(params.harnessId).trim();
+        if (identityId !== undefined && !isValidHikooId(identityId)) throw invalidArgument("Invalid identityId.");
+        if (harnessId !== undefined && !isValidHikooId(harnessId)) throw invalidArgument("Invalid harnessId.");
+        return loadIdentityReferences(options.throne, { identityId, harnessId });
+      }
       if (openHarness) return openTool(params);
       if (managementMethod) {
         if (!canManageMarket() || !options.throne) throw forbidden("Plugin management requires the visible Market center.");
@@ -1484,6 +1493,13 @@ export async function launchSkyShell(
       return true;
     }
     if (invokeContext.callerKind === "host" && !standalone && method === "shell.focusTerminal") return focusTerminal();
+    if (isMainHost && !standalone && method === "shell.identityReferences") {
+      const identityId = params.identityId === undefined ? undefined : String(params.identityId).trim();
+      const harnessId = params.harnessId === undefined ? undefined : String(params.harnessId).trim();
+      if (identityId !== undefined && !isValidHikooId(identityId)) throw invalidArgument("Invalid identityId.");
+      if (harnessId !== undefined && !isValidHikooId(harnessId)) throw invalidArgument("Invalid harnessId.");
+      return loadIdentityReferences(options.throne, { identityId, harnessId });
+    }
     if (isMainHost && method === "shell.syncHostContext") {
       if (typeof params.dialogOpen === "boolean") hostDialogOpen = params.dialogOpen;
       if (typeof params.blockingModalOpen === "boolean") hostBlockingModalOpen = params.blockingModalOpen;

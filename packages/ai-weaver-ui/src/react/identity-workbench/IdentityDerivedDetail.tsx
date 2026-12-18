@@ -74,6 +74,7 @@ import {
 } from "../tui-support.js";
 import { IdentityCoreSpecsBar } from "./IdentityCoreSpecsBar.js";
 import { IdentityMountedToolsList } from "./IdentityMountedToolsList.js";
+import { IdentityReferencesSection } from "./IdentityReferencesSection.js";
 import { IdentityToolConfigDrawer } from "./IdentityToolConfigDrawer.js";
 import { isInvalidAvatarUri, SharedAvatarField } from "./IdentityWorkbenchDrawers.js";
 import { IdentityToolPicker } from "./IdentityToolPicker.js";
@@ -152,6 +153,8 @@ export interface IdentityDerivedDetailProps {
   tools: readonly IdentityToolSummary[];
   toolingConfigAvailable?: boolean;
   surface?: "embedded" | "standalone";
+  active?: boolean;
+  refreshKey?: number;
   gateways: readonly IdentityGatewaySummary[];
   gatewaysById: ReadonlyMap<string, IdentityGatewaySummary>;
   accounts: readonly HarnessAccountSummary[];
@@ -205,6 +208,8 @@ export const IdentityDerivedDetail = memo(function IdentityDerivedDetail({
   tools,
   toolingConfigAvailable = false,
   surface = "embedded",
+  active = true,
+  refreshKey = 0,
   gateways,
   gatewaysById,
   accounts,
@@ -2144,18 +2149,26 @@ export const IdentityDerivedDetail = memo(function IdentityDerivedDetail({
           />
         )}
         {!creating && selected && (
-          <IdentityCoreSpecsBar
-            specs={coreSpecs}
-            parentBase={{
-              label: harnessTitle,
-              disabled: !matchedHarness,
-              onJump: () => {
-                if (matchedHarness) onJumpBase(matchedHarness.id, "install");
-              },
-            }}
-            secondaryOverrides={secondaryOverrides}
-            quotaSlot={quotaOverviewNode}
-          />
+          <>
+            <IdentityCoreSpecsBar
+              specs={coreSpecs}
+              parentBase={{
+                label: harnessTitle,
+                disabled: !matchedHarness,
+                onJump: () => {
+                  if (matchedHarness) onJumpBase(matchedHarness.id, "install");
+                },
+              }}
+              secondaryOverrides={secondaryOverrides}
+              quotaSlot={quotaOverviewNode}
+            />
+            <IdentityReferencesSection
+              identityId={selected.ref.identity}
+              surface={surface}
+              active={active}
+              refreshKey={refreshKey}
+            />
+          </>
         )}
 
         {creating ? (
