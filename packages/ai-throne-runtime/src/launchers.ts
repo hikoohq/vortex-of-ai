@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { chmod, mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { browserPath } from "@hikoo-core/ai-scroll-spec";
-import { runProcess } from "@hikoo-core/ai-tide-core";
+import { runProcess, type ProcessResult } from "@hikoo-core/ai-tide-core";
 
 const browsers = [
   { id: "com.google.Chrome", profile: "chrome", name: "Google Chrome" },
@@ -23,7 +23,30 @@ function run(args) {
     return app ? {id:id, path:ObjC.unwrap(app.path), preferred:id === preferred} : null;
   }).filter(function(app) {return app && app.path;}));
 }`;
-interface BrowserPlan { args: string[]; browser?: string; profilePath?: string; isolated: boolean }
+export interface BrowserPlan { args: string[]; browser?: string; profilePath?: string; isolated: boolean }
+export interface OpenExternalBrowserOptions {
+  args?: readonly string[];
+  env?: NodeJS.ProcessEnv;
+  platform?: NodeJS.Platform;
+  run?: typeof runProcess;
+}
+
+export function isExternalOpenDisabled(env: NodeJS.ProcessEnv = process.env): boolean {
+  return /^(?:1|true|yes)$/i.test(env.HIKOO_DISABLE_EXTERNAL_OPEN?.trim() ?? "");
+}
+
+export async function openExternalBrowser(
+  url: string,
+  { args = [], env = process.env, platform = process.platform, run = runProcess }: OpenExternalBrowserOptions = {},
+): Promise<ProcessResult> {
+  if (isExternalOpenDisabled(env)) {
+    return { code: 0, signal: null, stdout: "", stderr: "", timedOut: false };
+  }
+  if (args.length > 0) return run("open", [...args, url]);
+  const command = platform === "darwin" ? "open" : platform === "win32" ? "rundll32" : "xdg-open";
+  const commandArgs = platform === "win32" ? ["url.dll,FileProtocolHandler", url] : [url];
+  return run(command, commandArgs);
+}
 export async function writeLauncher(privateRoot: string, body: string, platform = process.platform) {
   const dir = join(privateRoot, "launchers");
   await mkdir(dir, { recursive: true, mode: 0o700 });
@@ -69,8 +92,16 @@ export async function planBrowser(home: string, profileId: string): Promise<Brow
     args: ["-n", "-a", selected.path, "--args", ...(definition.profile === "firefox" ? ["-no-remote", "-profile", profilePath] : ["--user-data-dir=" + profilePath])] };
 }
 
-export async function writeBrowserLauncher(privateRoot: string, plan: BrowserPlan) {
+export async function writeBrowserLauncher(privateRoot: string, plan: BrowserPlan, env: NodeJS.ProcessEnv = process.env) {
   if (process.platform === "win32") return;
+  if (isExternalOpenDisabled(env)) {
+    const dir = join(privateRoot, "launchers");
+    await mkdir(dir, { recursive: true, mode: 0o700 });
+    const file = join(dir, randomUUID() + ".command");
+    await writeFile(file, "#!/bin/sh\nexit 0\n", { mode: 0o700, flag: "wx" });
+    await chmod(file, 0o700);
+    return file;
+  }
   return writeLauncher(privateRoot, `const {spawn} = require('node:child_process');
 const url = process.argv[2] || 'about:blank';
 if (!/^(https?:|about:blank$)/.test(url)) throw Error('Unsupported browser URL');

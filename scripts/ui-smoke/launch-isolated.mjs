@@ -18,6 +18,7 @@ const layout = { HOME: "h", HIKOO_HOME: "s", HIKOO_PRIVATE_HOME: "p", TMPDIR: "t
 const directories = [...Object.values(layout), "u"];
 const desktopGraceMs = 2500;
 const groupGraceMs = 4000;
+const browserGraceMs = 2000;
 const stateFile = root => join(root, ".hikoo-ui-smoke.json");
 const readyFile = root => join(root, "desktop-ready.json");
 const logFile = root => join(root, "launch.log");
@@ -128,6 +129,87 @@ function groupPids(pid, marker) {
 
 const ownsGroup = ({ ownerPid, marker }) => groupPids(ownerPid, marker).includes(ownerPid);
 
+function normalizeRootPrefixes(roots) {
+  const prefixes = new Set();
+  for (const candidate of roots) {
+    if (typeof candidate !== "string" || !candidate) continue;
+    const trimmed = candidate.replace(/\/+$/, "");
+    if (!trimmed || trimmed === "/") continue;
+    prefixes.add(trimmed + "/");
+  }
+  return [...prefixes];
+}
+
+function hasIsolatedUserDataDir(command, prefixes) {
+  const flag = "--user-data-dir=";
+  for (let index = command.indexOf(flag); index !== -1; index = command.indexOf(flag, index + flag.length)) {
+    if (index > 0 && !/\s/.test(command[index - 1])) continue;
+    const valueStart = index + flag.length;
+    if (prefixes.some(prefix => command.startsWith(prefix, valueStart))) return true;
+  }
+  return false;
+}
+
+export function matchesIsolatedBrowserCommand(command, roots) {
+  if (typeof command !== "string" || !command) return false;
+  const prefixes = normalizeRootPrefixes(roots);
+  return prefixes.length > 0 && hasIsolatedUserDataDir(command, prefixes);
+}
+
+export function findIsolatedBrowserPids(psOutput, roots, excludePids = new Set()) {
+  const prefixes = normalizeRootPrefixes(roots);
+  if (!prefixes.length) return [];
+  const pids = [];
+  for (const line of psOutput.split("\n")) {
+    const match = /^\s*(\d+)\s+(\S+)\s+(.+)$/.exec(line);
+    if (!match || match[2].includes("Z")) continue;
+    const pid = Number(match[1]);
+    if (!Number.isSafeInteger(pid) || pid <= 1 || excludePids.has(pid)) continue;
+    if (hasIsolatedUserDataDir(match[3], prefixes)) pids.push(pid);
+  }
+  return pids;
+}
+
+async function isolatedBrowserPrefixes(root, runRoot) {
+  const candidates = [root, runRoot];
+  for (const candidate of new Set(candidates.filter(Boolean))) {
+    const physical = await realpath(candidate).catch(missing);
+    if (physical) candidates.push(physical);
+  }
+  return normalizeRootPrefixes(candidates);
+}
+
+function listUserProcesses() {
+  return execFileSync("ps", ["-ww", "-o", "pid=,stat=,args=", "-u", String(process.getuid())], {
+    encoding: "utf8",
+    maxBuffer: 8 * 1024 * 1024,
+    stdio: ["ignore", "pipe", "ignore"],
+  });
+}
+
+async function cleanupIsolatedBrowsers(root, runRoot, graceMs = browserGraceMs) {
+  if (process.platform === "win32") return;
+  const prefixes = await isolatedBrowserPrefixes(root, runRoot);
+  if (!prefixes.length) return;
+  const exclude = new Set([process.pid]);
+  const scan = () => findIsolatedBrowserPids(listUserProcesses(), prefixes, exclude);
+  const initial = scan();
+  if (!initial.length) return;
+  const send = (pids, signal) => {
+    for (const pid of pids) {
+      try { process.kill(pid, signal); } catch (error) { if (error.code !== "ESRCH") throw error; }
+    }
+  };
+  send(initial, "SIGTERM");
+  if (!await withinTime(() => scan().length === 0, graceMs)) {
+    const remaining = scan();
+    if (remaining.length) {
+      send(remaining, "SIGKILL");
+      await withinTime(() => scan().length === 0, 1000);
+    }
+  }
+}
+
 async function waitForJson(file, matches, signal) {
   let watcher, onAbort;
   try {
@@ -162,7 +244,8 @@ async function supervise(root, marker) {
   if (run.marker !== marker || run.ownerPid) throw Error("Isolation supervisor did not acquire its run.");
   const inherited = Object.entries(process.env).filter(([key]) => !/^(HIKOO_|VORTEX_|ELECTRON_RUN_AS_NODE$)/.test(key));
   const env = { ...Object.fromEntries(inherited), ...Object.fromEntries(Object.entries(layout).map(([key, value]) => [key, join(root, value)])),
-    HIKOO_NO_LAUNCH_AGENT: "1", HIKOO_DISABLE_AUTOSTART: "1", HIKOO_SMOKE_READY_FILE: readyFile(root), ELECTRON_ENABLE_LOGGING: "1" };
+    HIKOO_NO_LAUNCH_AGENT: "1", HIKOO_DISABLE_AUTOSTART: "1", HIKOO_DISABLE_EXTERNAL_OPEN: "1",
+    HIKOO_SMOKE_READY_FILE: readyFile(root), ELECTRON_ENABLE_LOGGING: "1" };
   env.TMP = env.TEMP = env.MAC_CHROMIUM_TMPDIR = env.TMPDIR;
   if (run.bundled) env.HIKOO_BUNDLED_PLUGINS_DIR = run.bundled;
   if (run.args.length) {
@@ -230,13 +313,25 @@ async function snapshot(root, action) {
 
 async function stop(root, pendingOwnerPid) {
   const run = await ownedRun(root);
-  if (!run.ownerPid && pendingOwnerPid === undefined) throw Error("隔离实例仍在启动，暂时无法取消。");
-  await checkLayout(root);
-  if (ownsGroup(run)) {
-    try { process.kill(run.ownerPid, "SIGTERM"); } catch (error) { if (error.code !== "ESRCH") throw error; }
-  }
-  if (!await withinTime(() => !groupPids(run.ownerPid ?? pendingOwnerPid).length, desktopGraceMs + groupGraceMs + 1000)) {
-    throw Error("An isolated process group is still present; keeping the run directory.");
+  let primaryError;
+  try {
+    if (!run.ownerPid && pendingOwnerPid === undefined) throw Error("隔离实例仍在启动，暂时无法取消。");
+    await checkLayout(root);
+    if (ownsGroup(run)) {
+      try { process.kill(run.ownerPid, "SIGTERM"); } catch (error) { if (error.code !== "ESRCH") throw error; }
+    }
+    if (!await withinTime(() => !groupPids(run.ownerPid ?? pendingOwnerPid).length, desktopGraceMs + groupGraceMs + 1000)) {
+      throw Error("An isolated process group is still present; keeping the run directory.");
+    }
+  } catch (error) {
+    primaryError = error;
+    throw error;
+  } finally {
+    try {
+      await cleanupIsolatedBrowsers(root, run.root);
+    } catch (error) {
+      if (!primaryError) throw error;
+    }
   }
   return snapshot(root, "stop");
 }

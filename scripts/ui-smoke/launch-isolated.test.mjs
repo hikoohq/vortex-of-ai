@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { generateKeyPairSync } from "node:crypto";
 import { writeFileSync } from "node:fs";
 import { appendFile, mkdir, mkdtemp, readFile, readdir, realpath, rm, symlink, writeFile } from "node:fs/promises";
@@ -8,7 +8,7 @@ import { basename, dirname, join } from "node:path";
 import { test } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
-import { startIsolated } from "./launch-isolated.mjs";
+import { findIsolatedBrowserPids, matchesIsolatedBrowserCommand, startIsolated } from "./launch-isolated.mjs";
 
 const cli = fileURLToPath(new URL("./launch-isolated.mjs", import.meta.url));
 const command = (action, dir, ...args) => JSON.parse(execFileSync(process.execPath, [cli, action, "--dir", dir, ...args], { encoding: "utf8" }));
@@ -53,11 +53,11 @@ test("isolates the desktop and bundled plugins, reports console failures, and st
       worker.kill("SIGTERM");
     });
     const { HOME, HIKOO_HOME, HIKOO_PRIVATE_HOME, TMPDIR, TMP, TEMP, MAC_CHROMIUM_TMPDIR, ELECTRON_DISABLE_SANDBOX,
-      HIKOO_NO_LAUNCH_AGENT, HIKOO_DISABLE_AUTOSTART, HIKOO_MARKET_REPO,
+      HIKOO_NO_LAUNCH_AGENT, HIKOO_DISABLE_AUTOSTART, HIKOO_DISABLE_EXTERNAL_OPEN, HIKOO_MARKET_REPO,
       ELECTRON_RUN_AS_NODE, HIKOO_MEMBER_KEY_FILE } = process.env;
     writeFileSync(join(process.env.HIKOO_HOME, "observed.tmp"),
       JSON.stringify({ env: { HOME, HIKOO_HOME, HIKOO_PRIVATE_HOME, TMPDIR, TMP, TEMP, MAC_CHROMIUM_TMPDIR, ELECTRON_DISABLE_SANDBOX,
-        HIKOO_NO_LAUNCH_AGENT, HIKOO_DISABLE_AUTOSTART, HIKOO_MARKET_REPO,
+        HIKOO_NO_LAUNCH_AGENT, HIKOO_DISABLE_AUTOSTART, HIKOO_DISABLE_EXTERNAL_OPEN, HIKOO_MARKET_REPO,
         ELECTRON_RUN_AS_NODE, HIKOO_MEMBER_KEY_FILE },
         argv: process.argv, workerPid: worker.pid }));
     console.error("[ERROR] [shell] fixture renderer gone: clean-exit (exit 0)");
@@ -105,7 +105,10 @@ test("isolates the desktop and bundled plugins, reports console failures, and st
   assert.deepEqual([env.HOME, env.HIKOO_HOME, env.HIKOO_PRIVATE_HOME, env.TMPDIR], ["h", "s", "p", "t"].map(name => join(root, name)));
   assert.deepEqual([env.TMP, env.TEMP, env.MAC_CHROMIUM_TMPDIR], [env.TMPDIR, env.TMPDIR, env.TMPDIR]);
   assert.equal(env.ELECTRON_DISABLE_SANDBOX, "1");
-  assert.deepEqual([env.HIKOO_NO_LAUNCH_AGENT, env.HIKOO_DISABLE_AUTOSTART, env.ELECTRON_RUN_AS_NODE], ["1", "1", undefined]);
+  assert.deepEqual(
+    [env.HIKOO_NO_LAUNCH_AGENT, env.HIKOO_DISABLE_AUTOSTART, env.HIKOO_DISABLE_EXTERNAL_OPEN, env.ELECTRON_RUN_AS_NODE],
+    ["1", "1", "1", undefined],
+  );
   assert.equal(env.HIKOO_MEMBER_KEY_FILE, undefined);
   assert.equal(env.HIKOO_MARKET_REPO, bundled);
   assert.equal(await readFile(join(home, "daemon-market-repo"), "utf8"), bundled);
@@ -202,4 +205,106 @@ test("a start that loses the exclusive run reservation keeps the other run's fil
   };
   await assert.rejects(startIsolated(app, { dir }), /隔离目录已被使用/);
   assert.deepEqual([await readJson(record), await readFile(log, "utf8")], [winner, "The winning process started."]);
+});
+
+test("isolated browser matching targets only the owned root (with realpath) and never sibling prefixes or plain Chrome", () => {
+  const roots = ["/tmp/a", "/private/tmp/a"];
+  assert.equal(matchesIsolatedBrowserCommand("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome --user-data-dir=/tmp/a/s/browsers/chrome https://example.com", roots), true);
+  assert.equal(matchesIsolatedBrowserCommand("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome --user-data-dir=/private/tmp/a/u", roots), true);
+  assert.equal(matchesIsolatedBrowserCommand("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome", roots), false);
+  assert.equal(matchesIsolatedBrowserCommand("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome --restore-last-session", roots), false);
+  assert.equal(matchesIsolatedBrowserCommand("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome --user-data-dir=/tmp/ab/s/browsers/chrome", roots), false);
+  assert.equal(matchesIsolatedBrowserCommand("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome --user-data-dir=/private/tmp/ab/s/browsers/chrome", roots), false);
+  assert.equal(matchesIsolatedBrowserCommand("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome --user-data-dir=/tmp/a", roots), false);
+  assert.equal(matchesIsolatedBrowserCommand("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome --foo--user-data-dir=/tmp/a/s/chrome", roots), false);
+  assert.equal(matchesIsolatedBrowserCommand("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome --user-data-dir=/Users/user/Library/Application Support/Google/Chrome", roots), false);
+  assert.equal(matchesIsolatedBrowserCommand("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome --user-data-dir=/anything/u", ["/", ""]), false);
+
+  const psOutput = [
+    "    1 Ss   /sbin/launchd",
+    " 1001 S    /Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+    " 1002 S    /Applications/Google Chrome.app/Contents/MacOS/Google Chrome --user-data-dir=/tmp/ab/s/browsers/chrome",
+    " 1003 S    /Applications/Google Chrome.app/Contents/MacOS/Google Chrome --user-data-dir=/tmp/a/s/browsers/chrome",
+    " 1004 S    /Applications/Google Chrome.app/Contents/MacOS/Google Chrome --user-data-dir=/private/tmp/a/s/browsers/edge",
+    " 1005 Z    /Applications/Google Chrome.app/Contents/MacOS/Google Chrome --user-data-dir=/tmp/a/s/browsers/zombie",
+    " 1006 S    /Applications/Google Chrome.app/Contents/MacOS/Google Chrome --user-data-dir=/tmp/a/s/browsers/excluded",
+  ].join("\n");
+  assert.deepEqual(findIsolatedBrowserPids(psOutput, roots, new Set([1006])), [1003, 1004]);
+});
+
+test("stop cleans detached isolated browsers (SIGTERM and SIGKILL fallback) on normal and error paths without touching sibling or plain processes", {
+  skip: process.platform === "win32",
+}, async t => {
+  const base = await mkdtemp(join(tmpdir(), "sk-"));
+  const dir = join(base, "a");
+  const daemon = join(base, "daemon.mjs"), desktop = join(base, "desktop.mjs"), browserScript = join(base, "browser.mjs");
+  const children = [];
+  const spawnDetached = (args = []) => {
+    const child = spawn(process.execPath, [browserScript, ...args], { detached: true, stdio: "ignore" });
+    children.push(child);
+    return child;
+  };
+  const waitExit = async pid => {
+    for (let i = 0; i < 60; i++) {
+      try { process.kill(pid, 0); } catch (error) { if (error.code === "ESRCH") return; }
+      await delay(25);
+    }
+    assertExited(pid);
+  };
+  t.after(async () => {
+    for (const child of children) {
+      if (child.pid) {
+        try { process.kill(child.pid, "SIGKILL"); } catch (error) { if (error.code !== "ESRCH") throw error; }
+      }
+    }
+    try { command("stop", dir); } catch (error) { if (error.status !== 1) throw error; }
+    await rm(base, { recursive: true, force: true });
+  });
+  await writeFile(daemon, `
+    import { renameSync, writeFileSync } from "node:fs";
+    import { join } from "node:path";
+    const path = join(process.env.HIKOO_HOME, "runtime", "daemon.json");
+    writeFileSync(path + ".tmp", JSON.stringify({ pid: process.pid }));
+    renameSync(path + ".tmp", path);
+    setInterval(() => {}, 1000);
+  `);
+  await writeFile(desktop, `
+    import { renameSync, writeFileSync } from "node:fs";
+    const ready = process.env.HIKOO_SMOKE_READY_FILE;
+    writeFileSync(ready + ".tmp", JSON.stringify({ pid: process.pid }));
+    renameSync(ready + ".tmp", ready);
+    setInterval(() => {}, 1000);
+  `);
+  await writeFile(browserScript, `
+    if (process.argv.includes("--ignore-term")) process.on("SIGTERM", () => {});
+    setInterval(() => {}, 1000);
+  `);
+
+  const started = await startIsolated({ executable: process.execPath, args: [desktop], daemon, appTitle: "Cleanup fixture" }, { dir });
+  const rootDir = started.rootDir;
+  const physical = await realpath(rootDir);
+  const rootVariants = [...new Set([rootDir, physical])];
+  const orphanTerm = spawnDetached([`--user-data-dir=${join(rootVariants[0], "s/browsers/chrome")}`]);
+  const orphanKill = spawnDetached(["--ignore-term", `--user-data-dir=${join(rootVariants.at(-1), "s/browsers/edge")}`]);
+  const sibling = spawnDetached([`--user-data-dir=${join(rootDir + "b", "s/browsers/chrome")}`]);
+  const plain = spawnDetached(["--restore-last-session"]);
+  await delay(150);
+  for (const child of [orphanTerm, orphanKill, sibling, plain]) assert.doesNotThrow(() => process.kill(child.pid, 0));
+
+  const stopped = command("stop", dir);
+  assert.equal(stopped.ok, true);
+  await waitExit(orphanTerm.pid);
+  await waitExit(orphanKill.pid);
+  assert.doesNotThrow(() => process.kill(sibling.pid, 0));
+  assert.doesNotThrow(() => process.kill(plain.pid, 0));
+
+  // Error path inside stop(): broken layout throws, yet detached orphan for this root is still cleaned up.
+  await rm(join(rootDir, "h"), { recursive: true, force: true });
+  const errorPathOrphan = spawnDetached([`--user-data-dir=${join(rootVariants.at(-1), "s/browsers/chrome")}`]);
+  await delay(150);
+  assert.doesNotThrow(() => process.kill(errorPathOrphan.pid, 0));
+  assert.throws(() => command("stop", dir), error => error.status === 1 && JSON.parse(error.stdout).ok === false);
+  await waitExit(errorPathOrphan.pid);
+  assert.doesNotThrow(() => process.kill(sibling.pid, 0));
+  assert.doesNotThrow(() => process.kill(plain.pid, 0));
 });

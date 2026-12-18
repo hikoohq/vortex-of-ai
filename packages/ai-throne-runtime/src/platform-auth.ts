@@ -10,7 +10,7 @@ import {
   resolvePlatformEndpoint, unavailable,
   type RpcCallContext,
 } from "@hikoo-core/ai-law-contracts";
-import { runProcess } from "@hikoo-core/ai-tide-core";
+import { openExternalBrowser } from "./launchers.js";
 import { isLoopbackHost, oauthUrl } from "./oauth-http.js";
 import type { SecretVault } from "./vault.js";
 
@@ -265,19 +265,7 @@ import {
 
 async function openSystemBrowser(url: string): Promise<void> {
   const checked = oauthUrl(url, true);
-  let cmd: string;
-  let args: string[];
-  if (process.platform === "darwin") {
-    cmd = "open";
-    args = [checked.href];
-  } else if (process.platform === "win32") {
-    cmd = "cmd";
-    args = ["/c", "start", "", checked.href];
-  } else {
-    cmd = "xdg-open";
-    args = [checked.href];
-  }
-  const result = await runProcess(cmd, args);
+  const result = await openExternalBrowser(checked.href);
   if (result.code !== 0) {
     throw unavailable("Failed to open the system browser for Hikoo platform login.");
   }

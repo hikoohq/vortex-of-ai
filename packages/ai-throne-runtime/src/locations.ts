@@ -10,7 +10,7 @@ import { buildIsolatedEnv, findPathExecutables, runProcess } from "@hikoo-core/a
 import { ensureSessionProfile, sessionProfile, type Services } from "./session-helpers.js";
 import { ensureMemberDirectory, existingLocation, memberWorkspace, workspaceMember } from "./session-records.js";
 
-import { planBrowser, writeBrowserLauncher, writeLauncher } from "./launchers.js";
+import { openExternalBrowser, planBrowser, writeBrowserLauncher, writeLauncher } from "./launchers.js";
 import type { HarnessAccountManager } from "./harness-accounts.js";
 import type { EmbeddedTerminals } from "./pty-manager.js";
 import { terminalPlatformUnsupported } from "./pty-session.js";
@@ -53,7 +53,7 @@ export class Locations {
     let identity: string;
     try { identity = checkId(params.identity); } catch { throw invalidArgument("Invalid identity."); }
     await readResource(this.home, "identity", identity);
-    const plan = await planBrowser(this.home, identity), result = await runProcess("open", [...plan.args, "about:blank"]);
+    const plan = await planBrowser(this.home, identity), result = await openExternalBrowser("about:blank", { args: plan.args });
     if (result.code !== 0) throw failedPrecondition("Could not open the identity browser.");
     return { ...plan, warnings: plan.isolated ? [] : [{ code: "BROWSER_NOT_ISOLATED" }] };
   }

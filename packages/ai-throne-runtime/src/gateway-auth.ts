@@ -8,8 +8,7 @@ import {
   type HarnessAdapter, type HarnessSubscriptionProfile,
 } from "@hikoo-core/ai-law-contracts";
 import { checkId, isProviderGateway, readResource, type Gateway } from "@hikoo-core/ai-scroll-spec";
-import { runProcess } from "@hikoo-core/ai-tide-core";
-import { planBrowser } from "./launchers.js";
+import { openExternalBrowser, planBrowser } from "./launchers.js";
 import { isLoopbackHost, oauthRequest, oauthUrl } from "./oauth-http.js";
 import type { SecretVault } from "./vault.js";
 
@@ -96,11 +95,9 @@ async function openSubscriptionBrowser(home: string, url: string, gatewayId: str
     const profileId = "gateway-" + gatewayId;
     const plan = await planBrowser(home, profileId.length <= 64 ? profileId :
       "gateway-" + createHash("sha256").update(gatewayId).digest("hex").slice(0, 56)).catch(() => undefined);
-    if (plan?.isolated && (await runProcess("open", [...plan.args, url])).code === 0) return true;
+    if (plan?.isolated && (await openExternalBrowser(url, { args: plan.args })).code === 0) return true;
   }
-  const command = process.platform === "darwin" ? "open" : process.platform === "win32" ? "rundll32" : "xdg-open";
-  const args = process.platform === "win32" ? ["url.dll,FileProtocolHandler", url] : [url];
-  if ((await runProcess(command, args)).code !== 0) throw unavailable("Could not open the subscription browser.");
+  if ((await openExternalBrowser(url)).code !== 0) throw unavailable("Could not open the subscription browser.");
   return false;
 }
 

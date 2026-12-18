@@ -12,10 +12,10 @@ import {
 } from "@hikoo-core/ai-law-contracts";
 import { checkId, readCatalog, type Harness } from "@hikoo-core/ai-scroll-spec";
 import {
-  buildIsolatedEnv, isPathWithin, KeyedSerialQueue, parseWithSchema, readJsonFile, runProcess,
+  buildIsolatedEnv, isPathWithin, KeyedSerialQueue, parseWithSchema, readJsonFile,
   SerialQueue, hikooIdSchema, writeJsonAtomic, z,
 } from "@hikoo-core/ai-tide-core";
-import { planBrowser, writeBrowserLauncher } from "./launchers.js";
+import { openExternalBrowser, planBrowser, writeBrowserLauncher } from "./launchers.js";
 import { ensureMemberDirectory } from "./session-records.js";
 import { openAuthTerminal } from "./terminal-auth.js";
 import type { EmbeddedTerminals } from "./pty-manager.js";
@@ -541,9 +541,9 @@ export class HarnessAccountManager {
     early.clear();
     if (completed) onEvent(completed);
     if (!flow.finish && kind === "device-code" && url) {
-      const opened = await runProcess("open", [...browser.args, url]);
+      const opened = await openExternalBrowser(url, { args: browser.args });
       if (opened.code !== 0 && browser.isolated) {
-        await runProcess("open", [url]);
+        await openExternalBrowser(url);
         result.warnings = [{ code: "BROWSER_NOT_ISOLATED" }];
       }
     } else if (!flow.finish && kind === "terminal") {
