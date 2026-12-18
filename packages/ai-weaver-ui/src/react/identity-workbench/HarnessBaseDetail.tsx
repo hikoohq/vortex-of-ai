@@ -894,6 +894,7 @@ export function HarnessBaseDetail({
                 harnessId={harness.id}
                 targetId={harness.targetId}
                 targetName={adapterName}
+                authMethods={effectiveCapabilities?.authMethods}
                 accounts={accounts}
                 loading={accountsLoading}
                 onReload={loadAccounts}

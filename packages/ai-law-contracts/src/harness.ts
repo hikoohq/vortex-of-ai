@@ -91,6 +91,8 @@ export interface HarnessCapabilities {
   /** Supports workspace sandbox launch isolation. */
   workspaceSandboxLaunch?: boolean;
   identityLogin?: boolean;
+  /** Selectable managed login methods, with the recommended method first. */
+  authMethods?: readonly HarnessAuthFlowKind[];
   subscriptionOAuth?: boolean;
 }
 
@@ -223,13 +225,20 @@ export interface HarnessLoginStatus {
   method?: HarnessAuthFlowKind;
 }
 
-export type HarnessAuthFlowKind = "device-code" | "browser" | "terminal";
+export const HARNESS_AUTH_FLOW_KINDS = ["browser", "device-code", "terminal"] as const;
+export type HarnessAuthFlowKind = (typeof HARNESS_AUTH_FLOW_KINDS)[number];
+export function isHarnessAuthFlowKind(value: unknown): value is HarnessAuthFlowKind {
+  return HARNESS_AUTH_FLOW_KINDS.some(kind => kind === value);
+}
+
 export type HarnessAuthState = "logged-in" | "logged-out" | "unknown" | "unsupported";
 
 export interface HarnessAuthStartOptions {
   installation: HarnessInstallation;
   environment: HarnessEnvironmentSpec;
   browserLauncherPath?: string;
+  method?: HarnessAuthFlowKind;
+  /** @deprecated Compatibility preference for adapters that do not read method. */
   preferDeviceCode?: boolean;
 }
 
@@ -957,8 +966,11 @@ export function validateAdapterInfo(input: unknown): HarnessAdapterInfo {
     throw invalidArgument("Invalid Harness adapter info.");
   const platforms = capabilities.openDesktopPlatforms;
   const { archiveSession, dispatchOnly, reasoningEfforts, externalKeyConfig, skillInjection, releaseTier,
-    quotaMode, quotaBuckets, workspaceSandboxLaunch, nativeCommands } = capabilities;
+    quotaMode, quotaBuckets, workspaceSandboxLaunch, nativeCommands, authMethods } = capabilities;
   if (nativeCommands !== undefined) validateNativeCommands(nativeCommands);
+  if (authMethods !== undefined && (!Array.isArray(authMethods) || !authMethods.length ||
+      new Set(authMethods).size !== authMethods.length || !Array.from(authMethods).every(isHarnessAuthFlowKind)))
+    throw invalidArgument("Invalid Harness auth methods.");
   if (releaseTier !== undefined && releaseTier !== "ga" && releaseTier !== "beta" && releaseTier !== "launcher-only")
     throw invalidArgument("Invalid Harness release tier.");
   if (quotaMode !== undefined && quotaMode !== "offline" && quotaMode !== "manual-online")

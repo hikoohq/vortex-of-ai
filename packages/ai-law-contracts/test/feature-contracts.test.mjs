@@ -206,6 +206,17 @@ test("adapter info accepts only booleans for an optional context window capabili
     { code: "INVALID_ARGUMENT" });
 });
 
+test("adapter info accepts ordered managed login methods and legacy metadata", () => {
+  const parse = authMethods => validateAdapterInfo({ targetId: "native-test", displayName: "Native test",
+    cliVersionRange: "*", kind: "cli", loginSharing: "relogin", capabilities: { detect: true, authMethods } });
+  for (const authMethods of [undefined, ["browser", "device-code"], ["terminal"]]) {
+    assert.deepEqual(parse(authMethods).capabilities.authMethods, authMethods);
+  }
+  for (const invalid of [[], ["browser", "browser"], ["invalid"], "browser", ["browser", ,]]) {
+    assert.throws(() => parse(invalid), { code: "INVALID_ARGUMENT" });
+  }
+});
+
 test("adapter info checks the optional native command contract", () => {
   const parse = nativeCommands => validateAdapterInfo({ targetId: "native-test", displayName: "Native test",
     cliVersionRange: "*", kind: "cli", loginSharing: "relogin", capabilities: { detect: true, nativeCommands } });

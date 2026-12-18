@@ -1,7 +1,9 @@
 import { randomUUID } from "node:crypto";
 import { lstat, realpath } from "node:fs/promises";
+import { homedir } from "node:os";
 import { isAbsolute } from "node:path";
 import {
+  DETAIL_CODES,
   failedPrecondition,
   type HarnessAuthEvent,
   type HarnessAuthStartResult,
@@ -9,16 +11,24 @@ import {
 import { runProcess } from "./process.js";
 import { isPathWithin } from "./storage.js";
 
+const isSamePath = (a: string, b: string) => isPathWithin(a, b) && isPathWithin(b, a);
+
 export async function isolatedAuthDirectory(dir: string | undefined, nativeDir: string) {
-  if (!dir || !isAbsolute(dir) || isPathWithin(nativeDir, dir))
-    throw failedPrecondition("Isolated login requires a private profile.");
-  const actual = await realpath(dir);
-  const native = await realpath(nativeDir).catch((error: NodeJS.ErrnoException) => {
-    if (error.code === "ENOENT") return nativeDir;
+  const invalidProfile = () => failedPrecondition("Isolated login requires a private profile.",
+    { code: DETAIL_CODES.ISOLATED_PROFILE_INVALID });
+  if (!dir || !isAbsolute(dir)) throw invalidProfile();
+
+  const actual = await realpath(dir).catch((error: NodeJS.ErrnoException) => {
+    if (error.code === "ENOENT" || error.code === "ENOTDIR") throw invalidProfile();
     throw error;
   });
-  if (isPathWithin(native, actual) || !(await lstat(dir)).isDirectory())
-    throw failedPrecondition("Isolated login requires a private profile.");
+  const canonicalPath = (path: string) => realpath(path).catch((error: NodeJS.ErrnoException) => {
+    if (error.code === "ENOENT") return path;
+    throw error;
+  });
+  const [canonicalHome, native] = await Promise.all([canonicalPath(homedir()), canonicalPath(nativeDir)]);
+  if (isSamePath(actual, canonicalHome) || (!isSamePath(native, canonicalHome) && isPathWithin(native, actual)) ||
+      !(await lstat(dir)).isDirectory()) throw invalidProfile();
   return dir;
 }
 
@@ -32,6 +42,10 @@ export class AuthProcesses {
   onEvent(listener: (event: HarnessAuthEvent) => void) {
     this.listeners.add(listener);
     return () => { this.listeners.delete(listener); };
+  }
+
+  protected emit(event: HarnessAuthEvent) {
+    for (const listener of this.listeners) listener(event);
   }
 
   async start(command: string, args: string[], env: Record<string, string>,
@@ -51,9 +65,7 @@ export class AuthProcesses {
       this.flows.delete(flowId);
       ready();
       const state = controller.signal.aborted ? "cancelled" : result.code === 0 ? "completed" : "failed";
-      for (const listener of this.listeners) {
-        listener({ flowId, state, ...(state === "failed" ? { reason: result.timedOut ? "LOGIN_EXPIRED" : "LOGIN_FAILED" } : {}) });
-      }
+      this.emit({ flowId, state, ...(state === "failed" ? { reason: result.timedOut ? "LOGIN_EXPIRED" : DETAIL_CODES.LOGIN_FAILED } : {}) });
     });
     this.flows.set(flowId, { controller, stopped });
     if (!deviceCode) return { flowId, kind: "browser" };
@@ -62,7 +74,7 @@ export class AuthProcesses {
     clearTimeout(timer);
     if (info) return { ...info, flowId };
     await this.cancel(flowId);
-    throw failedPrecondition("The CLI did not provide a device code.", { code: "LOGIN_FAILED" });
+    throw failedPrecondition("The CLI did not provide a device code.", { code: DETAIL_CODES.LOGIN_FAILED });
   }
 
   async cancel(flowId: string) {
@@ -71,5 +83,9 @@ export class AuthProcesses {
     flow.controller.abort();
     await flow.stopped;
     return { cancelled: true };
+  }
+
+  async dispose(): Promise<void> {
+    await Promise.allSettled([...this.flows.keys()].map(flowId => this.cancel(flowId)));
   }
 }

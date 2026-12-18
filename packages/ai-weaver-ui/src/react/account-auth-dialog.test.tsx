@@ -568,7 +568,7 @@ describe("AccountAuthDialog P0-11 status-read resilience & MarketInstallPanel er
     });
   });
 
-  it("still transitions to error phase on explicit LOGIN_EXPIRED event", async () => {
+  it("returns to ready state with PaperToast on explicit LOGIN_EXPIRED event (no inline error screen)", async () => {
     await withFakeDom(async ({ document, container }) => {
       const { bridge, emit } = createMockBridge(async (method) => {
         if (method === "harnessAccounts.auth.start") {
@@ -581,12 +581,14 @@ describe("AccountAuthDialog P0-11 status-read resilience & MarketInstallPanel er
       await act(async () => {
         root.render(
           <UiBridgeProvider bridge={bridge} scrollbars="native">
-            <AccountAuthDialog
-              open
-              targetId="claude-code-cli"
-              account={{ id: "acc-2", label: "团队 Pro", lastAuthState: "logged-out" }}
-              onClose={() => {}}
-            />
+            <PaperToastProvider>
+              <AccountAuthDialog
+                open
+                targetId="claude-code-cli"
+                account={{ id: "acc-2", label: "团队 Pro", lastAuthState: "logged-out" }}
+                onClose={() => {}}
+              />
+            </PaperToastProvider>
           </UiBridgeProvider>,
         );
       });
@@ -604,7 +606,15 @@ describe("AccountAuthDialog P0-11 status-read resilience & MarketInstallPanel er
         await Promise.resolve();
       });
 
-      assert.match(document.body.textContent, /登录授权已超时/);
+      const toastEl = document.body.findAll((el) => el.getAttribute("role") === "alert" && el.className.includes("sp-toast"))[0];
+      assert.ok(toastEl, "LOGIN_EXPIRED must notify via PaperToast");
+      assert.match(toastEl.textContent, /登录授权已超时/);
+      assert.equal(
+        document.body.findAll((el) => el.className.includes("sp-notice") && el.getAttribute("data-tone") === "error").length,
+        0,
+        "must not render an inline error screen/banner",
+      );
+      assert.match(document.body.textContent, /团队 Pro/);
       assert.match(document.body.textContent, /重试登录/);
       assert.doesNotMatch(document.body.textContent, /https:\/\/example\.test\/auth/);
 
@@ -5056,4 +5066,688 @@ describe("AccountAuthDialog P0-11 status-read resilience & MarketInstallPanel er
         }
       });
     });
+});
+
+describe("AccountAuthDialog multi-method selector, Toast errors & retry/switch flows (TODO #X)", () => {
+  it("renders restrained PaperSegmented selector only for multi-method engines and hides it for single-method engines", async () => {
+    await withFakeDom(async ({ document, container }) => {
+      const startCalls: Array<Record<string, unknown> | undefined> = [];
+      const { bridge } = createMockBridge(async (method, params) => {
+        if (method === "harnessAccounts.create") {
+          return {
+            id: "acc-codex-1",
+            targetId: "codex-cli",
+            label: String(params?.label ?? "主力 Plus"),
+            createdAt: "2026-01-01T00:00:00Z",
+            updatedAt: "2026-01-01T00:00:00Z",
+          };
+        }
+        if (method === "harnessAccounts.auth.start") {
+          startCalls.push(params);
+          if (params?.method === "device-code") {
+            return {
+              flowId: "flow-dc",
+              kind: "device-code",
+              userCode: "WXYZ-9876",
+              verificationUri: "https://auth.openai.com/codex/device",
+            } satisfies HarnessAuthStartResult;
+          }
+          return {
+            flowId: "flow-br",
+            kind: "browser",
+            authUrl: "https://auth.openai.com/oauth/authorize?state=abc",
+          } satisfies HarnessAuthStartResult;
+        }
+        return {};
+      });
+
+      const root = createRoot(container as unknown as Element);
+      try {
+        // 1. Single-method engine: zero segmented selector controls, no native <select>.
+        await act(async () => {
+          root.render(
+            <UiBridgeProvider bridge={bridge} scrollbars="native">
+              <PaperToastProvider>
+                <AccountAuthDialog open targetId="cursor-cli" targetName="Cursor Agent CLI" onClose={() => {}} />
+              </PaperToastProvider>
+            </UiBridgeProvider>,
+          );
+        });
+        assert.equal(document.body.findAll((el) => el.classList.contains("sp-paper-segmented")).length, 0);
+        assert.equal(document.body.findAll((el) => el.tagName === "SELECT").length, 0);
+
+        // 2. Multi-method engine (Codex): shows Browser OAuth (Recommended) + Device Code, switches & submits chosen method.
+        await act(async () => {
+          root.render(
+            <UiBridgeProvider bridge={bridge} scrollbars="native">
+              <PaperToastProvider>
+                <AccountAuthDialog
+                  open
+                  targetId="codex-cli"
+                  targetName="Codex"
+                  authMethods={["browser", "device-code"]}
+                  onClose={() => {}}
+                />
+              </PaperToastProvider>
+            </UiBridgeProvider>,
+          );
+        });
+
+        assert.equal(document.body.findAll((el) => el.classList.contains("sp-paper-segmented")).length, 1);
+        assert.equal(document.body.findAll((el) => el.tagName === "SELECT").length, 0);
+        assert.match(document.body.textContent, /浏览器登录（推荐）/);
+        assert.match(document.body.textContent, /设备码登录/);
+        assert.doesNotMatch(document.body.textContent, /\bcodex-cli\b|\bdevice-code\b/);
+
+        const deviceBtn = document.body.findAll((el) => el.tagName === "BUTTON" && el.getAttribute("data-value") === "device-code")[0];
+        assert.ok(deviceBtn);
+        await clickButton(deviceBtn);
+
+        const input = document.body.findAll((el) => el.tagName === "INPUT")[0];
+        assert.ok(input);
+        const inputProps = getReactProps(input);
+        const onChange = inputProps?.onChange as ((event: { target: { value: string } }) => void) | undefined;
+        assert.ok(onChange);
+        await act(async () => {
+          onChange({ target: { value: "主力 Plus" } });
+        });
+
+        const form = document.body.findAll((el) => el.tagName === "FORM")[0];
+        assert.ok(form);
+        const formProps = getReactProps(form);
+        const onSubmit = formProps?.onSubmit as ((event: { preventDefault: () => void }) => void) | undefined;
+        assert.ok(onSubmit);
+        await act(async () => {
+          onSubmit({ preventDefault: () => {} });
+          await Promise.resolve();
+          await Promise.resolve();
+        });
+
+        assert.equal(startCalls.length, 1);
+        assert.equal(startCalls[0]?.method, "device-code");
+        assert.match(document.body.textContent, /WXYZ-9876/);
+      } finally {
+        await act(async () => { root.unmount(); });
+      }
+    });
+  });
+
+  it("keeps multi-method re-login in ready state before starting and returns cleanly to selector on cancel", async () => {
+    await withFakeDom(async ({ document, container }) => {
+      const startCalls: Array<Record<string, unknown> | undefined> = [];
+      let cancelCalls = 0;
+      const { bridge, emit } = createMockBridge(async (method, params) => {
+        if (method === "harnessAccounts.auth.start") {
+          startCalls.push(params);
+          if (params?.method === "device-code") {
+            return {
+              flowId: "flow-dc-2",
+              kind: "device-code",
+              userCode: "CODE-5555",
+              verificationUri: "https://auth.openai.com/codex/device",
+            } satisfies HarnessAuthStartResult;
+          }
+          return {
+            flowId: "flow-br-2",
+            kind: "browser",
+            authUrl: "https://auth.openai.com/oauth/authorize?state=relogin",
+          } satisfies HarnessAuthStartResult;
+        }
+        if (method === "harnessAccounts.auth.cancel") {
+          cancelCalls += 1;
+          emit(HARNESS_ACCOUNTS_CHANGED_EVENT, {
+            action: "auth-changed",
+            accountId: "acc-re-1",
+            targetId: "codex-cli",
+            state: "logged-out",
+          });
+          return { cancelled: true };
+        }
+        if (method === "harnessAccounts.auth.status") {
+          return {
+            accountId: "acc-re-1",
+            targetId: "codex-cli",
+            supported: true,
+            state: "logged-out",
+          } satisfies HarnessAccountAuthStatusResult;
+        }
+        return {};
+      });
+
+      const root = createRoot(container as unknown as Element);
+      try {
+        await act(async () => {
+          root.render(
+            <UiBridgeProvider bridge={bridge} scrollbars="native">
+              <PaperToastProvider>
+                <AccountAuthDialog
+                  open
+                  targetId="codex-cli"
+                  targetName="Codex"
+                  authMethods={["browser", "device-code"]}
+                  account={{ id: "acc-re-1", label: "团队 Pro", lastAuthState: "logged-out" }}
+                  onClose={() => {}}
+                />
+              </PaperToastProvider>
+            </UiBridgeProvider>,
+          );
+        });
+        await act(async () => { await Promise.resolve(); });
+
+        // Must NOT auto-launch browser on open when engine supports multiple auth methods.
+        assert.equal(startCalls.length, 0);
+        assert.match(document.body.textContent, /团队 Pro/);
+        assert.match(document.body.textContent, /浏览器登录（推荐）/);
+
+        const startBtn = document.body.findAll((el) => el.tagName === "BUTTON" && el.textContent.includes("开始登录"))[0];
+        assert.ok(startBtn);
+        await clickButton(startBtn);
+        assert.equal(startCalls.length, 1);
+        assert.equal(startCalls[0]?.method, "browser");
+        assert.match(document.body.textContent, /https:\/\/auth\.openai\.com\/oauth\/authorize\?state=relogin/);
+        assert.equal(
+          document.body.findAll((el) => el.tagName === "BUTTON" && el.textContent.includes("切换方式")).length,
+          0,
+          "pending state must not duplicate cancel with a redundant Switch Method button",
+        );
+
+        // Cancel sign-in returns to ready state (NOT error screen) with gentle info toast and method selector intact.
+        const cancelBtn = document.body.findAll((el) => el.tagName === "BUTTON" && el.textContent.includes("取消登录"))[0];
+        assert.ok(cancelBtn);
+        await clickButton(cancelBtn);
+        assert.equal(cancelCalls, 1);
+        assert.doesNotMatch(document.body.textContent, /https:\/\/auth\.openai\.com\/oauth\/authorize/);
+        assert.equal(
+          document.body.findAll((el) => el.className.includes("sp-notice") && el.getAttribute("data-tone") === "error").length,
+          0,
+        );
+        const infoToast = document.body.findAll((el) => el.className.includes("sp-toast") && el.getAttribute("data-tone") === "info")[0];
+        assert.ok(infoToast);
+        assert.match(infoToast.textContent, /已取消本次登录授权/);
+
+        // Switch to device-code in ready state and start cleanly.
+        const deviceBtn = document.body.findAll((el) => el.tagName === "BUTTON" && el.getAttribute("data-value") === "device-code")[0];
+        assert.ok(deviceBtn);
+        await clickButton(deviceBtn);
+        const startBtn2 = document.body.findAll((el) => el.tagName === "BUTTON" && el.textContent.includes("开始登录"))[0];
+        assert.ok(startBtn2);
+        await clickButton(startBtn2);
+        assert.equal(startCalls.length, 2);
+        assert.equal(startCalls[1]?.method, "device-code");
+        assert.match(document.body.textContent, /CODE-5555/);
+      } finally {
+        await act(async () => { root.unmount(); });
+      }
+    });
+  });
+
+  it("preserves created account & selector on auth.start failure, shows clear Toast error without duplicate create", async () => {
+    await withFakeDom(async ({ document, container }) => {
+      let createCalls = 0;
+      const startCalls: Array<Record<string, unknown> | undefined> = [];
+      const { bridge } = createMockBridge(async (method, params) => {
+        if (method === "harnessAccounts.create") {
+          createCalls += 1;
+          return {
+            id: "acc-new-1",
+            targetId: "codex-cli",
+            label: String(params?.label ?? "新账号"),
+            createdAt: "2026-01-01T00:00:00Z",
+            updatedAt: "2026-01-01T00:00:00Z",
+          };
+        }
+        if (method === "harnessAccounts.auth.start") {
+          startCalls.push(params);
+          if (startCalls.length === 1) {
+            throw new VortexError("FAILED_PRECONDITION", "Isolated login requires a private profile.", {
+              code: "ISOLATED_PROFILE_INVALID",
+            });
+          }
+          return {
+            flowId: "flow-retry-ok",
+            kind: "device-code",
+            userCode: "OKAY-1111",
+            verificationUri: "https://auth.openai.com/codex/device",
+          } satisfies HarnessAuthStartResult;
+        }
+        return {};
+      });
+
+      const root = createRoot(container as unknown as Element);
+      try {
+        await act(async () => {
+          root.render(
+            <UiBridgeProvider bridge={bridge} scrollbars="native">
+              <PaperToastProvider>
+                <AccountAuthDialog
+                  open
+                  targetId="codex-cli"
+                  targetName="Codex"
+                  authMethods={["browser", "device-code"]}
+                  onClose={() => {}}
+                />
+              </PaperToastProvider>
+            </UiBridgeProvider>,
+          );
+        });
+
+        const input = document.body.findAll((el) => el.tagName === "INPUT")[0];
+        assert.ok(input);
+        const onChange = getReactProps(input)?.onChange as ((event: { target: { value: string } }) => void) | undefined;
+        await act(async () => {
+          onChange?.({ target: { value: "主力账号" } });
+        });
+
+        const form = document.body.findAll((el) => el.tagName === "FORM")[0];
+        const onSubmit = getReactProps(form)?.onSubmit as ((event: { preventDefault: () => void }) => void) | undefined;
+        await act(async () => {
+          onSubmit?.({ preventDefault: () => {} });
+          await Promise.resolve();
+          await Promise.resolve();
+        });
+
+        assert.equal(createCalls, 1);
+        assert.equal(startCalls.length, 1);
+        assert.equal(startCalls[0]?.method, "browser");
+
+        // Error goes to PaperToast with clear message (zero generic precondition copy, zero inline error screen).
+        const toastEl = document.body.findAll((el) => el.getAttribute("role") === "alert" && el.className.includes("sp-toast"))[0];
+        assert.ok(toastEl);
+        assert.match(toastEl.textContent, /无法启动隔离登录/);
+        assert.doesNotMatch(toastEl.textContent, /缺少必要前置条件/);
+        assert.equal(
+          document.body.findAll((el) => el.className.includes("sp-notice") && el.getAttribute("data-tone") === "error").length,
+          0,
+        );
+
+        // Account is remembered, selector remains available, switching to device-code and clicking Retry does NOT re-create.
+        assert.match(document.body.textContent, /主力账号/);
+        const deviceBtn = document.body.findAll((el) => el.tagName === "BUTTON" && el.getAttribute("data-value") === "device-code")[0];
+        assert.ok(deviceBtn);
+        await clickButton(deviceBtn);
+
+        const retryBtn = document.body.findAll((el) => el.tagName === "BUTTON" && el.textContent.includes("重试登录"))[0];
+        assert.ok(retryBtn);
+        await clickButton(retryBtn);
+
+        assert.equal(createCalls, 1, "must NOT duplicate account creation on retry");
+        assert.equal(startCalls.length, 2);
+        assert.equal(startCalls[1]?.method, "device-code");
+        assert.match(document.body.textContent, /OKAY-1111/);
+      } finally {
+        await act(async () => { root.unmount(); });
+      }
+    });
+  });
+
+  it("silently cancels stale auth.start responses when dialog closes or user cancels while starting", async () => {
+    await withFakeDom(async ({ document, container }) => {
+      let resolveStart: ((value: HarnessAuthStartResult) => void) | null = null;
+      let cancelCalls = 0;
+      const { bridge } = createMockBridge(async (method) => {
+        if (method === "harnessAccounts.auth.start") {
+          return await new Promise<HarnessAuthStartResult>((resolve) => {
+            resolveStart = resolve;
+          });
+        }
+        if (method === "harnessAccounts.auth.cancel") {
+          cancelCalls += 1;
+          return { cancelled: true };
+        }
+        return {};
+      });
+
+      const root = createRoot(container as unknown as Element);
+      try {
+        await act(async () => {
+          root.render(
+            <UiBridgeProvider bridge={bridge} scrollbars="native">
+              <PaperToastProvider>
+                <AccountAuthDialog
+                  open
+                  targetId="cursor-cli"
+                  targetName="Cursor Agent CLI"
+                  account={{ id: "acc-race-1", label: "竞态账号", lastAuthState: "logged-out" }}
+                  onClose={() => {}}
+                />
+              </PaperToastProvider>
+            </UiBridgeProvider>,
+          );
+        });
+        await act(async () => { await Promise.resolve(); });
+        assert.ok(resolveStart, "auth.start must be in flight");
+
+        const cancelBtn = document.body.findAll((el) => el.tagName === "BUTTON" && el.textContent.trim() === "取消")[0];
+        assert.ok(cancelBtn);
+        await clickButton(cancelBtn);
+
+        await act(async () => {
+          resolveStart!({ flowId: "stale-flow", kind: "browser", authUrl: "https://stale.example/auth" });
+          await Promise.resolve();
+          await Promise.resolve();
+        });
+
+        assert.equal(cancelCalls, 1);
+        assert.doesNotMatch(document.body.textContent, /https:\/\/stale\.example\/auth/);
+        assert.match(document.body.textContent, /开始登录/);
+      } finally {
+        await act(async () => { root.unmount(); });
+      }
+    });
+  });
+
+  it("preserves typed label, selected method, and restores focus on delayed harnessAccounts.create failure (B12/B13a)", async () => {
+    await withFakeDom(async ({ document, container }) => {
+      let rejectCreate: ((reason?: unknown) => void) | null = null;
+      const { bridge } = createMockBridge(async (method) => {
+        if (method === "harnessAccounts.create") {
+          return await new Promise((_res, rej) => {
+            rejectCreate = rej;
+          });
+        }
+        return {};
+      });
+
+      const root = createRoot(container as unknown as Element);
+      try {
+        await act(async () => {
+          root.render(
+            <UiBridgeProvider bridge={bridge} scrollbars="native">
+              <PaperToastProvider>
+                <AccountAuthDialog
+                  open
+                  targetId="codex-cli"
+                  targetName="Codex"
+                  authMethods={["browser", "device-code"]}
+                  onClose={() => {}}
+                />
+              </PaperToastProvider>
+            </UiBridgeProvider>,
+          );
+        });
+
+        const deviceBtn = document.body.findAll((el) => el.tagName === "BUTTON" && el.getAttribute("data-value") === "device-code")[0];
+        assert.ok(deviceBtn);
+        await clickButton(deviceBtn);
+
+        const input = document.body.findAll((el) => el.tagName === "INPUT")[0];
+        assert.ok(input);
+        const onChange = getReactProps(input)?.onChange as ((event: { target: { value: string } }) => void) | undefined;
+        await act(async () => {
+          onChange?.({ target: { value: "新工作号" } });
+        });
+
+        const form = document.body.findAll((el) => el.tagName === "FORM")[0];
+        const onSubmit = getReactProps(form)?.onSubmit as ((event: { preventDefault: () => void }) => void) | undefined;
+        await act(async () => {
+          onSubmit?.({ preventDefault: () => {} });
+          await Promise.resolve();
+        });
+        assert.ok(rejectCreate, "create must be pending in starting phase");
+
+        await act(async () => {
+          rejectCreate!(new VortexError("INVALID_ARGUMENT", "Invalid account label."));
+          await Promise.resolve();
+          await Promise.resolve();
+        });
+
+        const toastEl = document.body.findAll((el) => el.getAttribute("role") === "alert" && el.className.includes("sp-toast"))[0];
+        assert.ok(toastEl, "create failure must surface via PaperToast");
+        assert.match(toastEl.textContent, /参数无效/);
+        const currentInput = document.body.findAll((el) => el.tagName === "INPUT")[0];
+        assert.ok(currentInput);
+        assert.equal(getReactProps(currentInput)?.value, "新工作号");
+        assert.equal(document.activeElement, currentInput, "focus must return to label input after remount (B13a)");
+        const activeDeviceBtn = document.body.findAll((el) => el.tagName === "BUTTON" && el.getAttribute("data-value") === "device-code")[0];
+        assert.equal(activeDeviceBtn?.getAttribute("aria-checked"), "true");
+      } finally {
+        await act(async () => { root.unmount(); });
+      }
+    });
+  });
+
+  it("isolates late create(A) responses from hijacking reopened dialog B (B1)", async () => {
+    await withFakeDom(async ({ document, container }) => {
+      let resolveCreateA: ((value: unknown) => void) | null = null;
+      const startAccountIds: string[] = [];
+      const { bridge } = createMockBridge(async (method, params) => {
+        if (method === "harnessAccounts.create") {
+          return await new Promise((resolve) => {
+            resolveCreateA = resolve;
+          });
+        }
+        if (method === "harnessAccounts.auth.start") {
+          startAccountIds.push(String(params?.accountId ?? ""));
+          return { flowId: "flow-b", kind: "browser", authUrl: "https://auth.example/b" } satisfies HarnessAuthStartResult;
+        }
+        if (method === "harnessAccounts.auth.status") {
+          return { accountId: String(params?.accountId ?? ""), targetId: "codex-cli", supported: true, state: "logged-out" };
+        }
+        return {};
+      });
+
+      const root = createRoot(container as unknown as Element);
+      const renderDialog = (props: { open: boolean; account?: { id: string; label: string; lastAuthState: "logged-out" } | null }) => (
+        <UiBridgeProvider bridge={bridge} scrollbars="native">
+          <PaperToastProvider>
+            <AccountAuthDialog
+              open={props.open}
+              targetId="codex-cli"
+              targetName="Codex"
+              authMethods={["browser", "device-code"]}
+              account={props.account}
+              onClose={() => {}}
+            />
+          </PaperToastProvider>
+        </UiBridgeProvider>
+      );
+
+      try {
+        await act(async () => { root.render(renderDialog({ open: true, account: null })); });
+        const input = document.body.findAll((el) => el.tagName === "INPUT")[0];
+        const onChange = getReactProps(input)?.onChange as ((event: { target: { value: string } }) => void) | undefined;
+        await act(async () => { onChange?.({ target: { value: "账户A" } }); });
+        const form = document.body.findAll((el) => el.tagName === "FORM")[0];
+        const onSubmit = getReactProps(form)?.onSubmit as ((event: { preventDefault: () => void }) => void) | undefined;
+        await act(async () => { onSubmit?.({ preventDefault: () => {} }); await Promise.resolve(); });
+        assert.ok(resolveCreateA);
+
+        // Cancel, close, and reopen dialog for existing account B before create(A) resolves.
+        await act(async () => { root.render(renderDialog({ open: false, account: null })); });
+        await act(async () => {
+          root.render(renderDialog({ open: true, account: { id: "acc-B", label: "账户B", lastAuthState: "logged-out" } }));
+          await Promise.resolve();
+        });
+
+        // Late create(A) resolves now -> must NOT overwrite account B in dialog.
+        await act(async () => {
+          resolveCreateA!({ id: "acc-A", targetId: "codex-cli", label: "账户A", createdAt: "2026-01-01T00:00:00Z", updatedAt: "2026-01-01T00:00:00Z" });
+          await Promise.resolve();
+          await Promise.resolve();
+        });
+
+        assert.match(document.body.textContent, /账户B/);
+        assert.doesNotMatch(document.body.textContent, /账户A/);
+        const startBtn = document.body.findAll((el) => el.tagName === "BUTTON" && el.textContent.includes("开始登录"))[0];
+        assert.ok(startBtn);
+        await clickButton(startBtn);
+        assert.deepEqual(startAccountIds, ["acc-B"]);
+      } finally {
+        await act(async () => { root.unmount(); });
+      }
+    });
+  });
+
+  it("ignores external logged-in events in ready state, guards stale status reads, and preserves known state on failed re-login (B2/B3)", async () => {
+    await withFakeDom(async ({ document, container }) => {
+      let authenticatedCount = 0;
+      let closedCount = 0;
+      const { bridge, emit } = createMockBridge(async (method, params) => {
+        if (method === "harnessAccounts.auth.start") {
+          return { flowId: "flow-b2", kind: "browser", authUrl: "https://auth.example/b2" } satisfies HarnessAuthStartResult;
+        }
+        if (method === "harnessAccounts.auth.status") {
+          return {
+            accountId: String(params?.accountId ?? "acc-b2"),
+            targetId: "codex-cli",
+            supported: true,
+            state: "logged-in",
+            accountLabel: "stale@example.com",
+          } satisfies HarnessAccountAuthStatusResult;
+        }
+        return {};
+      });
+
+      const root = createRoot(container as unknown as Element);
+      try {
+        await act(async () => {
+          root.render(
+            <UiBridgeProvider bridge={bridge} scrollbars="native">
+              <PaperToastProvider>
+                <AccountAuthDialog
+                  open
+                  targetId="codex-cli"
+                  targetName="Codex"
+                  authMethods={["browser", "device-code"]}
+                  account={{ id: "acc-b2", label: "已登主号", lastAuthState: "logged-in" }}
+                  onClose={() => { closedCount += 1; }}
+                  onAuthenticated={() => { authenticatedCount += 1; }}
+                />
+              </PaperToastProvider>
+            </UiBridgeProvider>,
+          );
+        });
+        await act(async () => { await Promise.resolve(); });
+
+        // B2: External logged-in event while in ready state must NOT close dialog or trigger onAuthenticated.
+        await act(async () => {
+          emit(HARNESS_ACCOUNTS_CHANGED_EVENT, {
+            action: "auth-changed",
+            accountId: "acc-b2",
+            targetId: "codex-cli",
+            state: "logged-in",
+          });
+          await Promise.resolve();
+        });
+        assert.equal(authenticatedCount, 0);
+        assert.equal(closedCount, 0);
+
+        // Start browser flow, then receive STATUS_READ_FAILED -> must keep Refresh Status and NOT close from stale cached logged-in (B3).
+        const startBtn = document.body.findAll((el) => el.tagName === "BUTTON" && el.textContent.includes("开始登录"))[0];
+        await clickButton(startBtn);
+        assert.match(document.body.textContent, /https:\/\/auth\.example\/b2/);
+
+        await act(async () => {
+          emit(HARNESS_ACCOUNTS_CHANGED_EVENT, {
+            action: "auth-changed",
+            accountId: "acc-b2",
+            targetId: "codex-cli",
+            state: "unknown",
+            reason: "STATUS_READ_FAILED",
+          });
+          await Promise.resolve();
+        });
+        assert.equal(authenticatedCount, 0);
+        assert.equal(closedCount, 0);
+        assert.ok(document.body.findAll((el) => el.tagName === "BUTTON" && el.textContent.includes("刷新状态")).length > 0);
+
+        // B3: LOGIN_EXPIRED during re-login of already logged-in account must preserve 已登录 badge instead of forcing 未登录.
+        await act(async () => {
+          emit(HARNESS_ACCOUNTS_CHANGED_EVENT, {
+            action: "auth-changed",
+            accountId: "acc-b2",
+            targetId: "codex-cli",
+            state: "unknown",
+            reason: "LOGIN_EXPIRED",
+          });
+          await Promise.resolve();
+        });
+        assert.match(document.body.textContent, /已登录/);
+        assert.match(document.body.textContent, /重试登录/);
+      } finally {
+        await act(async () => { root.unmount(); });
+      }
+    });
+  });
+
+  it("resumes existing pendingFlow with cancel entry and preserves flow if cancel RPC fails (B4 / UX P1-3)", async () => {
+    await withFakeDom(async ({ document, container }) => {
+      let cancelAttempt = 0;
+      const { bridge } = createMockBridge(async (method) => {
+        if (method === "harnessAccounts.auth.status") {
+          return {
+            accountId: "acc-pending-1",
+            targetId: "codex-cli",
+            supported: true,
+            state: "logged-out",
+            pendingFlow: {
+              flowId: "existing-flow",
+              kind: "browser",
+              authUrl: "https://auth.openai.com/oauth/existing",
+              startedAt: "2026-01-01T00:00:00Z",
+            },
+          };
+        }
+        if (method === "harnessAccounts.auth.cancel") {
+          cancelAttempt += 1;
+          if (cancelAttempt === 1) {
+            throw new VortexError("UNAVAILABLE", "Daemon temporarily busy");
+          }
+          return { cancelled: true };
+        }
+        return {};
+      });
+
+      const root = createRoot(container as unknown as Element);
+      try {
+        await act(async () => {
+          root.render(
+            <UiBridgeProvider bridge={bridge} scrollbars="native">
+              <PaperToastProvider>
+                <AccountAuthDialog
+                  open
+                  targetId="codex-cli"
+                  targetName="Codex"
+                  authMethods={["browser", "device-code"]}
+                  account={{
+                    id: "acc-pending-1",
+                    label: "团队 Pro",
+                    lastAuthState: "logged-out",
+                    pendingFlow: {
+                      flowId: "existing-flow",
+                      state: "pending",
+                      startedAt: "2026-01-01T00:00:00Z",
+                    },
+                  }}
+                  onClose={() => {}}
+                />
+              </PaperToastProvider>
+            </UiBridgeProvider>,
+          );
+        });
+        await act(async () => { await Promise.resolve(); });
+
+        // Immediately resumes pending state with auth URL and Cancel Sign-In button.
+        assert.match(document.body.textContent, /登录中/);
+        assert.match(document.body.textContent, /https:\/\/auth\.openai\.com\/oauth\/existing/);
+
+        // 1st cancel fails -> must NOT claim cancelled or clear auth URL; surfaces error toast.
+        const cancelBtn1 = document.body.findAll((el) => el.tagName === "BUTTON" && el.textContent.includes("取消登录"))[0];
+        assert.ok(cancelBtn1);
+        await clickButton(cancelBtn1);
+        assert.match(document.body.textContent, /https:\/\/auth\.openai\.com\/oauth\/existing/);
+        assert.doesNotMatch(document.body.textContent, /已取消本次登录授权/);
+        assert.ok(document.body.findAll((el) => el.getAttribute("role") === "alert" && el.className.includes("sp-toast")).length > 0);
+
+        // 2nd cancel succeeds -> returns cleanly to ready state with method selector.
+        const cancelBtn2 = document.body.findAll((el) => el.tagName === "BUTTON" && el.textContent.includes("取消登录"))[0];
+        assert.ok(cancelBtn2);
+        await clickButton(cancelBtn2);
+        assert.match(document.body.textContent, /已取消本次登录授权/);
+        assert.match(document.body.textContent, /开始登录/);
+      } finally {
+        await act(async () => { root.unmount(); });
+      }
+    });
+  });
 });

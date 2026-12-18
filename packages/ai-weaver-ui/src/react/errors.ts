@@ -151,6 +151,9 @@ const ZH_DETAIL_MESSAGES: Readonly<Record<string, DetailMessageEntry>> = {
       : "身份没能保存，该 ID 已被使用。请换一个 ID 再保存。";
   },
   ACCOUNT_IN_USE: "该账号正被其他身份或会话使用，请先解除关联或停止相关会话后再操作。",
+  ISOLATED_PROFILE_INVALID:
+    "无法启动隔离登录：账号凭据目录无效或与本机原生配置目录冲突，请重新创建托管账号或检查数据目录权限。",
+  LOGIN_FAILED: "登录失败，请检查网络连接、客户端状态或切换其他登录方式后重试。",
   SESSION_RECORD_MISSING: "原会话记录已缺失或未建立，请重新启动会话或换代开启新会话。",
   MACOS_PERMISSION_DENIED:
     "消息没发出，Hikoo 缺少 macOS 桌面控制权限。请打开「系统设置 → 隐私与安全性」，在「辅助功能」和「自动化」中勾选允许 Hikoo，完成后再重发。",
@@ -300,6 +303,9 @@ const EN_DETAIL_MESSAGES: Readonly<Record<string, DetailMessageEntry>> = {
       : "Could not save identity because this ID is already in use. Choose another ID and try again.";
   },
   ACCOUNT_IN_USE: "This account is still referenced by another identity or active session. Unbind or stop it first.",
+  ISOLATED_PROFILE_INVALID:
+    "Could not start isolated sign-in: the account profile directory is invalid or conflicts with your native config directory. Recreate the managed account or check directory permissions.",
+  LOGIN_FAILED: "Sign-in failed. Check your network, client status, or try another sign-in method.",
   SESSION_RECORD_MISSING: "The previous session record is missing. Restart or rotate to a new session.",
   MACOS_PERMISSION_DENIED:
     "Message was not sent because Hikoo lacks macOS desktop control permissions. Open System Settings → Privacy & Security, enable Hikoo under Accessibility and Automation, then try again.",

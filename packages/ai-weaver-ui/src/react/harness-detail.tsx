@@ -948,6 +948,7 @@ export function HarnessDetailPane({
               harnessId={selected.id}
               targetId={selected.targetId}
               targetName={adapterName}
+              authMethods={selected.capabilities?.authMethods ?? selectedAdapter?.capabilities?.authMethods}
               accounts={accounts}
               loading={accountsLoading}
               quotaTier={resolveHarnessAutoRefreshTier(selectedAdapter)}

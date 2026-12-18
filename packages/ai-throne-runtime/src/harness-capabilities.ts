@@ -42,7 +42,7 @@ function readOverride(adapter: HarnessAdapter, resolvedEntry: string, mayProbe: 
 }
 
 export function summarizeHarnessCapabilities({ supportedModelProtocols, identityLogin, openDesktop, openDesktopDirectory,
-  openTui, tuiResume, modelOverride, contextWindowOverride, dispatchOnly, reasoningEfforts, permissionModes, quotaMode }:
+  openTui, tuiResume, modelOverride, contextWindowOverride, dispatchOnly, reasoningEfforts, permissionModes, quotaMode, authMethods }:
   HarnessCapabilities, supportsOfflineQuota = false): AdapterCapabilitySummary {
   return {
     supportedModelProtocols: supportedModelProtocols ?? [], modelOverride,
@@ -51,6 +51,7 @@ export function summarizeHarnessCapabilities({ supportedModelProtocols, identity
     ...(reasoningEfforts !== undefined && { reasoningEfforts }),
     ...(permissionModes !== undefined && { permissionModes }),
     ...(identityLogin !== undefined && { identityLogin }),
+    ...(authMethods !== undefined && { authMethods }),
     ...(openDesktop !== undefined && { openDesktop }),
     ...(openDesktopDirectory !== undefined && { openDesktopDirectory }),
     ...(openTui !== undefined && { openTui }),

@@ -362,6 +362,35 @@ for (const dir of [workspace, repo, extra])
     "-e", verify, engine, root, repo, extra], { env: { ...process.env, ...scope.environment.env }, timeout: 5000 });
 });
 
+test("Seatbelt allows managed credential refresh through the member link and protects other accounts", macOnly, async t => {
+  const { base, root } = await fixture(t);
+  const fakeHome = join(base, "home");
+  setTestEnv(t, "HOME", fakeHome);
+  const hikooHome = join(fakeHome, "Library", "Application Support", "Hikoo");
+  const privateRoot = join(hikooHome, "private", "fixture"), engine = join(base, "engine");
+  const accounts = join(privateRoot, "harness-accounts", "codex-cli");
+  const accountDir = join(accounts, "work"), sibling = join(accounts, "other", "auth.json");
+  // The private root and Hikoo's public state use disjoint runtime paths.
+  const publicHome = join(hikooHome, "data");
+  const auth = join(accountDir, "auth.json"), link = join(engine, "auth.json"), vault = join(privateRoot, "vault.json");
+  await Promise.all([mkdir(accountDir, { recursive: true }), mkdir(dirname(sibling), { recursive: true }), mkdir(engine)]);
+  await Promise.all([writeFile(auth, "old"), writeFile(sibling, "other"), writeFile(vault, "private"), symlink(auth, link)]);
+  const workspace = { specVersion: "1", id: "test", name: "Test", repos: [] };
+  const verify = `const assert = require("node:assert/strict");
+const { readFileSync, writeFileSync } = require("node:fs");
+const [link, sibling, vault] = process.argv.slice(1);
+writeFileSync(link, "refreshed");
+for (const file of [sibling, vault]) assert.throws(() => writeFileSync(file, "changed"), { code: "EPERM" });
+assert.throws(() => readFileSync(vault), { code: "EPERM" });`;
+  for (const readOnly of [false, true]) {
+    const scope = await prepareWorkspaceSandbox(root, workspace, "member", engine, { accountDir, configDir: engine },
+      publicHome, privateRoot, "cli", false, readOnly);
+    await execute(seatbeltExecutable, ["-p", "(version 1)(allow default)" + scope.rules, process.execPath,
+      "-e", verify, link, sibling, vault], { timeout: 5000 });
+    assert.equal(await readFile(auth, "utf8"), "refreshed");
+  }
+});
+
 test("a third-party adapter declaration cannot mark the workspace write launcher effective", async t => {
   const f = await setupSessions(t);
   Object.assign(f.adapter.capabilities, { workspaceSandboxLaunch: true });

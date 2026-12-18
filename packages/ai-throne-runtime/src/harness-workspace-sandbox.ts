@@ -117,8 +117,8 @@ export async function prepareWorkspaceSandbox(
     ...previewEnvironment,
     ...Object.fromEntries(Object.entries(cacheDirectories).map(([key, name]) => [key, join(cacheBase, name)])),
   };
-  const { configDir, dataDir, stateDir, cacheDir } = environment ?? {};
-  const enginePaths = [harnessDir, configDir, dataDir, stateDir, cacheDir];
+  const { accountDir, configDir, dataDir, stateDir, cacheDir } = environment ?? {};
+  const enginePaths = [harnessDir, accountDir, configDir, dataDir, stateDir, cacheDir];
   if (nativeCodex) {
     enginePaths.push(environment?.env?.CODEX_HOME ?? join(homedir(), ".codex"), environment?.env?.CODEX_SQLITE_HOME);
   }

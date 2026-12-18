@@ -7,7 +7,8 @@ import { setTimeout as delay } from "node:timers/promises";
 import {
   HARNESS_ACCOUNTS_CHANGED_EVENT, callerKey, isVortexError, unavailable, type HarnessAccountAuthStatusResult, type HarnessAccountsChangedEvent, type HarnessAccountsListResult,
   type HarnessAccountPoolDecision, type HarnessAccountPoolRefreshResult, type HarnessAccountsOrderResult, type HarnessTurnEvent,
-  type HarnessAuthEvent, type HarnessLoginStatus, type HarnessQuotaUpdate, type HarnessRecoverOptions, type HarnessSession, type HarnessSessionOptions,
+  type AdapterCapabilitySummary, type HarnessAuthEvent, type HarnessAuthStartOptions, type HarnessAuthStartResult,
+  type HarnessLoginStatus, type HarnessQuotaUpdate, type HarnessRecoverOptions, type HarnessSession, type HarnessSessionOptions,
   type HarnessTurnResult, type IdentitiesListResult, type QuotaGetResult,
 } from "@hikoo-core/ai-law-contracts";
 import { putSkill, readGroup, readSessionIndex, removeResource, writeGroup, writeResource } from "@hikoo-core/ai-scroll-spec";
@@ -200,6 +201,117 @@ test("account CRUD and login lifecycle keep the ledger, profile and auth events 
   const cached = await status();
   assert.deepEqual([cached.state, cached.accountLabel, login.mock.callCount()], ["logged-out", undefined, 4]);
   assert.deepEqual(events.filter(event => event.action === "auth-changed").map(event => event.state), ["logged-in", "logged-in", "unknown", "logged-out"]);
+});
+
+test("managed login exposes declared methods, selects the first by default and preserves legacy adapters", async t => {
+  const { adapter, core, confirm } = await setupSessions(t);
+  const authMethods = ["browser", "device-code"] as const;
+  adapter.capabilities.authMethods = authMethods;
+  const dispatched: Array<Pick<HarnessAuthStartOptions, "method" | "preferDeviceCode">> = [];
+  Object.assign(adapter, {
+    authStart: async ({ method, preferDeviceCode }: HarnessAuthStartOptions): Promise<HarnessAuthStartResult> => {
+      dispatched.push({ method, preferDeviceCode });
+      return { flowId: "fixture", kind: method ?? "browser" };
+    },
+  });
+  await confirm();
+  await core(method("create"), { id: accountId, targetId: adapter.targetId, label: "Work" });
+  const capabilities = async () => (await core<{ harnesses: { capabilities?: AdapterCapabilitySummary }[] }>("harnesses.list", {}))
+    .harnesses[0].capabilities;
+  assert.deepEqual((await capabilities())?.authMethods, authMethods);
+
+  const start = (params: Record<string, unknown> = {}) => core<HarnessAuthStartResult>(method("auth.start"), { ...account, ...params });
+  const cancel = () => core(method("auth.cancel"), account);
+  await assert.rejects(start({ method: "invalid" }), { code: "INVALID_ARGUMENT" });
+  await assert.rejects(start({ method: "terminal" }), { code: "INVALID_ARGUMENT" });
+  assert.equal(dispatched.length, 0);
+  assert.equal((await start()).kind, "browser");
+  await cancel();
+  assert.equal((await start({ method: "device-code" })).kind, "device-code");
+  await cancel();
+
+  delete adapter.capabilities.authMethods;
+  assert.equal((await capabilities())?.authMethods, undefined);
+  assert.equal((await start()).kind, "browser");
+  await cancel();
+  assert.deepEqual(dispatched, [
+    { method: "browser", preferDeviceCode: false },
+    { method: "device-code", preferDeviceCode: true },
+    { method: undefined, preferDeviceCode: true },
+  ]);
+});
+
+test("completion with an unreadable login status reports uncertainty and retains the cached account", async t => {
+  const { adapter, confirm, core, runtime } = await setupSessions(t);
+  let listener: ((event: HarnessAuthEvent) => void) | undefined;
+  let unreadable = false;
+  Object.assign(adapter, {
+    onAuthEvent: (fn: typeof listener) => { listener = fn; return () => { listener = undefined; }; },
+    authStart: async () => ({ flowId: "fixture", kind: "browser" }),
+    loginStatus: async () => {
+      if (unreadable) throw unavailable("Fixture status is unreadable.");
+      return { state: "logged-in", accountLabel: "Previous user" };
+    },
+  });
+  await confirm();
+  await core(method("create"), { id: accountId, targetId: adapter.targetId, label: "Work" });
+  const status = () => core<HarnessAccountAuthStatusResult>(method("auth.status"), account);
+  await core(method("auth.status"), { ...account, refresh: true });
+  const previous = await status();
+  assert.equal(previous.state, "logged-in");
+  const events: HarnessAccountsChangedEvent[] = [];
+  t.after(runtime.onEvent(HARNESS_ACCOUNTS_CHANGED_EVENT, event => events.push(event as HarnessAccountsChangedEvent)));
+
+  const { flowId } = await core<HarnessAuthStartResult>(method("auth.start"), account);
+  unreadable = true;
+  listener?.({ flowId, state: "completed" });
+  assert.deepEqual(await core(method("auth.cancel"), account), { cancelled: false });
+  assert.deepEqual(events, [{ accountId, targetId: adapter.targetId, action: "auth-changed", state: "unknown", reason: "STATUS_READ_FAILED" }]);
+  assert.deepEqual(await status(), previous);
+});
+
+test("a manual refresh retires a pending flow after confirming login", async t => {
+  const { adapter, confirm, core, runtime } = await setupSessions(t);
+  const started = t.mock.fn(async (_options: HarnessAuthStartOptions) => ({ flowId: "fixture", kind: "browser" }));
+  const cancelled = t.mock.fn(async (_options: { flowId: string }) => ({ cancelled: true }));
+  Object.assign(adapter, { authStart: started, authCancel: cancelled });
+  await confirm();
+  await core(method("create"), { id: accountId, targetId: adapter.targetId, label: "Work" });
+  const start = () => core<HarnessAuthStartResult>(method("auth.start"), account);
+  const refresh = () => core<HarnessAccountAuthStatusResult>(method("auth.status"), { ...account, refresh: true });
+  const events: HarnessAccountsChangedEvent[] = [];
+  t.after(runtime.onEvent(HARNESS_ACCOUNTS_CHANGED_EVENT, event => events.push(event as HarnessAccountsChangedEvent)));
+
+  const { flowId } = await start();
+  const { browserLauncherPath } = started.mock.calls[0].arguments[0];
+  if (browserLauncherPath) assert.ok((await lstat(browserLauncherPath)).isFile());
+  adapter.login = "logged-out";
+  assert.equal((await refresh()).pendingFlow?.flowId, flowId);
+  assert.equal(cancelled.mock.callCount(), 0);
+  events.length = 0;
+
+  adapter.login = "logged-in";
+  const state = await refresh();
+  assert.deepEqual([state.state, state.pendingFlow], ["logged-in", undefined]);
+  assert.deepEqual(cancelled.mock.calls.map(call => call.arguments), [[{ flowId }]]);
+  assert.deepEqual(events, [{ accountId, targetId: adapter.targetId, action: "auth-changed", state: "logged-in" }]);
+  if (browserLauncherPath) await assert.rejects(lstat(browserLauncherPath), { code: "ENOENT" });
+  await start();
+});
+
+test("managed login respects an installation that disables identity login", async t => {
+  const { adapter, confirm, core } = await setupSessions(t);
+  await confirm();
+  const probe = adapter.probe.bind(adapter);
+  t.mock.method(adapter, "probe", async (entryPath: string) => ({ ...await probe(entryPath), capabilities: { identityLogin: false } }));
+  const authStart = t.mock.fn(async () => ({ flowId: "fixture", kind: "browser" }));
+  Object.assign(adapter, { authStart });
+  await core(method("create"), { id: accountId, targetId: adapter.targetId, label: "Work" });
+
+  await assert.rejects(core(method("auth.start"), account), { code: "NOT_SUPPORTED", details: { code: "IDENTITY_LOGIN_UNSUPPORTED" } });
+  assert.equal(authStart.mock.callCount(), 0);
+  const status = await core<HarnessAccountAuthStatusResult>(method("auth.status"), { ...account, refresh: true });
+  assert.deepEqual([status.state, status.supported, status.reason], ["unsupported", false, "IDENTITY_LOGIN_UNSUPPORTED"]);
 });
 
 test("account sessions serialize launches, reject a previous route, and keep offline history", async t => {

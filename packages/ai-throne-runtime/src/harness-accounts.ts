@@ -2,11 +2,11 @@ import { randomUUID } from "node:crypto";
 import { lstat, rm } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import {
-  DETAIL_CODES, alreadyExists, busy, failedPrecondition, invalidArgument, isValidAccountFingerprint, isVortexError,
+  DETAIL_CODES, HARNESS_AUTH_FLOW_KINDS, alreadyExists, busy, failedPrecondition, invalidArgument, isValidAccountFingerprint, isVortexError,
   notFound, notSupported, resolveHarnessAccountPool, unavailable,
   type HarnessAccountAuthStatusResult, type HarnessAccountRecord, type HarnessAccountsChangedEvent,
   type HarnessAccountPoolCandidate, type HarnessAccountPoolDecision, type HarnessAccountsListResult, type HarnessAccountsOrderResult, type HarnessAccountUsageRef,
-  type HarnessAdapter, type HarnessAuthEvent, type HarnessAuthStartResult, type HarnessEnvironmentSpec,
+  type HarnessAdapter, type HarnessAuthEvent, type HarnessAuthFlowKind, type HarnessAuthStartResult, type HarnessEnvironmentSpec,
   type HarnessInstallation, type HarnessLoginStatus,
   type UnifiedQuotaSnapshot,
 } from "@hikoo-core/ai-law-contracts";
@@ -22,6 +22,7 @@ import type { EmbeddedTerminals } from "./pty-manager.js";
 
 const accountInput = z.strictObject({ accountId: hikooIdSchema });
 const authInput = accountInput.extend({ harnessId: hikooIdSchema.optional() });
+const authStartInput = authInput.extend({ method: z.enum(HARNESS_AUTH_FLOW_KINDS).optional() });
 const statusInput = authInput.extend({ refresh: z.boolean().optional() });
 const listInput = z.strictObject({ targetId: hikooIdSchema.optional() });
 export const poolInput = z.strictObject({ targetId: hikooIdSchema });
@@ -67,14 +68,16 @@ const codeOf = (error: unknown) => (error as { code?: string } | null)?.code;
 const accountRoot = (privateRoot: string) => join(privateRoot, "harness-accounts");
 function accountDirectory(privateRoot: string, targetId: string, accountId: string) {
   const dir = join(accountRoot(privateRoot), checkId(targetId), checkId(accountId));
-  if (!isPathWithin(privateRoot, dir)) throw failedPrecondition("Invalid Harness account location.");
+  if (!isPathWithin(privateRoot, dir))
+    throw failedPrecondition("Invalid Harness account location.", { code: DETAIL_CODES.ISOLATED_PROFILE_INVALID });
   return dir;
 }
 async function directoryExists(dir: string) {
   const info = await lstat(dir).catch(error => {
     if (codeOf(error) !== "ENOENT") throw error;
   });
-  if (info && !info.isDirectory()) throw failedPrecondition("Expected a private Harness account directory.");
+  if (info && !info.isDirectory())
+    throw failedPrecondition("Expected a private Harness account directory.", { code: DETAIL_CODES.ISOLATED_PROFILE_INVALID });
   return Boolean(info);
 }
 export async function existingAccountDir(privateRoot: string, targetId: string, accountId: string) {
@@ -339,7 +342,9 @@ export class HarnessAccountManager {
         const environment = await this.authEnvironment(account, target);
         status = await target.adapter.loginStatus({ installation: target.installation, environment });
       }
-      const updated = await this.recordLoginStatus(accountId, status);
+      const flow = status.state === "logged-in" ? this.flows.get(accountId) : undefined;
+      const updated = await this.recordLoginStatus(accountId, status, !flow);
+      if (flow) await this.finishLocked(flow, "cancelled", undefined, status.state);
       return { ...this.authStatus(updated), method: status.method };
     });
   }
@@ -361,13 +366,17 @@ export class HarnessAccountManager {
   }
 
   async start(raw: Record<string, unknown>): Promise<StartResult> {
-    const { accountId, harnessId } = parseWithSchema(authInput, raw, "harnessAccounts.auth.start");
+    const { accountId, harnessId, method } = parseWithSchema(authStartInput, raw, "harnessAccounts.auth.start");
     return this.withAccountLock(accountId, async () => {
       if (this.closed) throw unavailable("Harness account login is shutting down.");
       if (this.flows.has(accountId)) throw busy("A Harness account login is already in progress.");
       const account = await this.requireRecord(accountId);
       const target = await this.target(account.targetId, harnessId);
       if ("reason" in target) throw targetError(target.reason);
+      const { authMethods } = target.adapter.capabilities;
+      if (method && authMethods && !authMethods.includes(method))
+        throw invalidArgument("This Harness does not support the selected login method.");
+      const effectiveMethod = method ?? authMethods?.[0];
       const environment = await this.authEnvironment(account, target, true);
       if (this.closed) throw unavailable("Harness account login is shutting down.");
       const flow: Flow = { ...target, account, environment, startedAt: new Date().toISOString() };
@@ -375,7 +384,7 @@ export class HarnessAccountManager {
       flow.timer = setTimeout(() => {
         void this.finish(flow, "cancelled", "LOGIN_EXPIRED").catch(() => {});
       }, ttl).unref();
-      try { return await this.begin(flow); }
+      try { return await this.begin(flow, effectiveMethod); }
       catch (error) {
         await this.finishLocked(flow, "failed", "LOGIN_FAILED");
         throw error;
@@ -469,7 +478,11 @@ export class HarnessAccountManager {
       try {
         const { entry } = await this.options.confirm(harness);
         const installation = await adapter.probe(entry);
-        if (installation.available) return { adapter, installation };
+        if (installation.available) {
+          return installation.capabilities?.identityLogin === false
+            ? { reason: DETAIL_CODES.IDENTITY_LOGIN_UNSUPPORTED }
+            : { adapter, installation };
+        }
         reason = DETAIL_CODES.HARNESS_UNAVAILABLE;
       } catch (error) {
         const code = codeOf(error);
@@ -500,7 +513,7 @@ export class HarnessAccountManager {
     return Boolean(flow);
   }
 
-  private async begin(flow: Flow): Promise<StartResult> {
+  private async begin(flow: Flow, method?: HarnessAuthFlowKind): Promise<StartResult> {
     const { adapter, account, installation, environment } = flow;
     const { home, privateRoot } = this.options;
     if (!adapter.authStart) throw targetError(DETAIL_CODES.IDENTITY_LOGIN_UNSUPPORTED);
@@ -518,7 +531,8 @@ export class HarnessAccountManager {
     };
     flow.off = adapter.onAuthEvent?.(onEvent);
     const { flowId, kind, verificationUri, userCode, expiresInSec, authUrl, terminalArgs } = await adapter.authStart({
-      installation, environment, browserLauncherPath: flow.browser, preferDeviceCode: true,
+      installation, environment, browserLauncherPath: flow.browser,
+      ...(method && { method }), preferDeviceCode: method ? method === "device-code" : true,
     });
     const url = browserUrl(verificationUri);
     const result = flow.result = { flowId, kind, verificationUri: url, userCode, authUrl: browserUrl(authUrl),
@@ -545,17 +559,22 @@ export class HarnessAccountManager {
     return flow.finish ??= this.withAccountLock(flow.account.id, () => this.finishLocked(flow, state, reason));
   }
 
-  private async finishLocked(flow: Flow, state: HarnessAuthEvent["state"], reason?: string) {
+  private async finishLocked(flow: Flow, state: HarnessAuthEvent["state"], reason?: string,
+    authState: HarnessLoginStatus["state"] = "unknown") {
     const { account, result, adapter, installation, environment } = flow;
     if (this.flows.get(account.id) !== flow) return;
     clearTimeout(flow.timer);
     flow.off?.();
-    let authState: HarnessLoginStatus["state"] = "unknown";
     try {
       if (result && (state !== "completed" || result.kind === "terminal"))
         await adapter.authCancel?.({ flowId: result.flowId });
       if (state === "completed") {
-        const status = await adapter.loginStatus({ installation, environment });
+        let status: HarnessLoginStatus;
+        try { status = await adapter.loginStatus({ installation, environment }); }
+        catch {
+          reason = "STATUS_READ_FAILED";
+          return;
+        }
         await this.recordLoginStatus(account.id, status, false);
         authState = status.state;
       }

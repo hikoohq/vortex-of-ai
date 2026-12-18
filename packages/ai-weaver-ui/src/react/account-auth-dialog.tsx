@@ -1,10 +1,11 @@
-import { useCallback, useEffect, useId, useRef, useState, type FormEvent } from "react";
+import { useCallback, useEffect, useId, useMemo, useRef, useState, type FormEvent } from "react";
 import {
   HARNESS_ACCOUNTS_CHANGED_EVENT,
   type HarnessAccountAuthStatusResult,
   type HarnessAccountRecord,
   type HarnessAccountsChangedEvent,
   type HarnessAccountSummary,
+  type HarnessAuthFlowKind,
   type HarnessAuthStartResult,
   type HarnessAuthState,
 } from "@hikoo-core/ai-law-contracts";
@@ -14,9 +15,48 @@ import { Button, Notice, StatusBadge, type StatusTone } from "./controls.js";
 import { formatVortexError, type VortexErrorLike } from "./errors.js";
 import { Field, focusFormField } from "./inputs.js";
 import { usePaperToast } from "./paper-toast.js";
+import { PaperSegmented, type PaperSegmentedOption } from "./sliding-indicator.js";
 import { LightDialog } from "./surfaces.js";
 
 type StartResponse = HarnessAuthStartResult & { warnings?: Array<{ code: string }> };
+type PendingFlowState = Partial<Omit<StartResponse, "flowId">> & { flowId: string };
+
+const ERROR_TOAST_ID = "harness-account-auth-error";
+const INFO_TOAST_ID = "harness-account-auth-info";
+const STATUS_WARN_TOAST_ID = "harness-account-status-warn";
+const WARN_TOAST_ID = "harness-account-auth-warn";
+const ERROR_TOAST_DURATION_MS = 6000;
+
+function authMethodLabel(method: HarnessAuthFlowKind): string {
+  switch (method) {
+    case "browser":
+      return tr("shared.harnessAccounts.authMethod.browserRecommended", "浏览器登录（推荐）");
+    case "device-code":
+      return tr("shared.harnessAccounts.authMethod.deviceCode", "设备码登录");
+    case "terminal":
+      return tr("shared.harnessAccounts.authMethod.terminal", "终端登录");
+  }
+}
+
+function authMethodHint(method: HarnessAuthFlowKind): string {
+  switch (method) {
+    case "browser":
+      return tr(
+        "shared.harnessAccounts.authMethodHint.browser",
+        "将在该账号专属的独立浏览器配置中打开官方授权页，完成后自动同步状态。",
+      );
+    case "device-code":
+      return tr(
+        "shared.harnessAccounts.authMethodHint.deviceCode",
+        "生成一次性设备码并在浏览器中验证，适合受限网络或跨设备授权。",
+      );
+    case "terminal":
+      return tr(
+        "shared.harnessAccounts.authMethodHint.terminal",
+        "打开该账号专属隔离终端完成官方 CLI 登录，完成后点击检查状态。",
+      );
+  }
+}
 
 export function harnessAccountStateMeta(
   state: HarnessAuthState | undefined,
@@ -39,8 +79,11 @@ export function describeAccountAuthReason(reason?: string): string {
   switch (reason) {
     case "LOGIN_EXPIRED":
       return tr("shared.harnessAccounts.reason.LOGIN_EXPIRED", "登录授权已超时，请重试。");
-    case "LOGIN_FAILED":
-      return tr("shared.harnessAccounts.reason.LOGIN_FAILED", "登录失败，请检查网络连接或账号状态后重试。");
+    case "BUSY":
+      return tr(
+        "shared.harnessAccounts.reason.BUSY",
+        "该账号正在进行登录，请完成当前授权或取消后再试。",
+      );
     case "HARNESS_UNCONFIRMED":
       return tr(
         "shared.harnessAccounts.reason.HARNESS_UNCONFIRMED",
@@ -59,13 +102,13 @@ export function describeAccountAuthReason(reason?: string): string {
     default: {
       const trimmed = reason?.trim();
       if (!trimmed) {
-        return tr("shared.harnessAccounts.reason.LOGIN_FAILED", "登录失败，请检查网络连接或账号状态后重试。");
+        return formatVortexError({ details: { code: "LOGIN_FAILED" } });
       }
       const mapped = formatVortexError({ details: { code: trimmed }, message: trimmed });
       if (mapped !== trimmed) return mapped;
       return /[\u4e00-\u9fff]/.test(trimmed)
         ? trimmed
-        : tr("shared.harnessAccounts.reason.LOGIN_FAILED", "登录失败，请检查网络连接或账号状态后重试。");
+        : formatVortexError({ details: { code: "LOGIN_FAILED" } });
     }
   }
 }
@@ -204,7 +247,7 @@ export function formatAccountError(error: unknown): string {
     HARNESS_UNAVAILABLE: () => describeAccountAuthReason("HARNESS_UNAVAILABLE"),
     IDENTITY_LOGIN_UNSUPPORTED: () => describeAccountAuthReason("IDENTITY_LOGIN_UNSUPPORTED"),
     LOGIN_EXPIRED: () => describeAccountAuthReason("LOGIN_EXPIRED"),
-    LOGIN_FAILED: () => describeAccountAuthReason("LOGIN_FAILED"),
+    BUSY: () => describeAccountAuthReason("BUSY"),
   });
 }
 
@@ -215,8 +258,14 @@ export interface AccountAuthDialogProps {
   targetId: string;
   targetName?: string;
   harnessId?: string;
+  /** Ordered selectable managed login methods (first is recommended); omit for single-method engines. */
+  authMethods?: readonly HarnessAuthFlowKind[];
   /** Existing account for re-login; omit to create a new managed account and sign in. */
-  account?: Pick<HarnessAccountSummary, "id" | "label" | "accountLabel" | "lastAuthState"> | null;
+  account?:
+    | (Pick<HarnessAccountSummary, "id" | "label" | "accountLabel" | "lastAuthState"> & {
+        pendingFlow?: HarnessAccountSummary["pendingFlow"];
+      })
+    | null;
   onClose: () => void;
   /** Invoked immediately after a new account record is created in the pool. */
   onCreated?: (account: HarnessAccountRecord) => void;
@@ -229,31 +278,40 @@ export function AccountAuthDialog({
   targetId,
   targetName,
   harnessId,
+  authMethods,
   account,
   onClose,
   onCreated,
   onAuthenticated,
 }: AccountAuthDialogProps) {
-  useUiLocale();
+  const locale = useUiLocale();
   const bridge = useUiBridge();
   const toast = usePaperToast();
   const labelInputId = useId();
+  const methodIdPrefix = useId();
+
+  const selectableMethods = authMethods ?? [];
+  const hasMethodChoice = selectableMethods.length > 1;
+  const defaultMethod: HarnessAuthFlowKind = selectableMethods[0] ?? "browser";
 
   const [label, setLabel] = useState("");
+  const [selectedMethod, setSelectedMethod] = useState<HarnessAuthFlowKind>(defaultMethod);
   const [activeAccount, setActiveAccount] = useState<Pick<
     HarnessAccountRecord,
     "id" | "targetId" | "label" | "accountLabel"
   > | null>(null);
-  const [flow, setFlow] = useState<StartResponse | null>(null);
-  const [phase, setPhase] = useState<"name" | "starting" | "pending" | "error">("name");
-  const [errorText, setErrorText] = useState<string | null>(null);
+  const [activeAccountState, setActiveAccountState] = useState<HarnessAuthState | undefined>(undefined);
+  const [flow, setFlow] = useState<PendingFlowState | null>(null);
+  const [phase, setPhase] = useState<"ready" | "starting" | "pending">("ready");
+  const [hasFailedAttempt, setHasFailedAttempt] = useState(false);
   const [needsManualRefresh, setNeedsManualRefresh] = useState(false);
   const [checking, setChecking] = useState(false);
   const [cancelling, setCancelling] = useState(false);
   const [copied, setCopied] = useState(false);
   const [copiedUrl, setCopiedUrl] = useState(false);
 
-  const startedForSessionRef = useRef(false);
+  const openSeqRef = useRef(0);
+  const attemptSeqRef = useRef(0);
   const mountedRef = useRef(true);
   const openRef = useRef(open);
   openRef.current = open;
@@ -261,131 +319,328 @@ export function AccountAuthDialog({
   activeAccountRef.current = activeAccount;
   const phaseRef = useRef(phase);
   phaseRef.current = phase;
+  const cancellingRef = useRef(false);
+  const labelInputRef = useRef<HTMLInputElement | null>(null);
+  const pendingFocusLabelRef = useRef(false);
+  const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const copyUrlTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const effectiveMethod: HarnessAuthFlowKind = selectableMethods.includes(selectedMethod)
+    ? selectedMethod
+    : defaultMethod;
 
   useEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
+      if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+      if (copyUrlTimerRef.current) clearTimeout(copyUrlTimerRef.current);
     };
   }, []);
 
+  useEffect(() => {
+    if (open && phase === "ready" && !activeAccount && pendingFocusLabelRef.current) {
+      pendingFocusLabelRef.current = false;
+      focusFormField(labelInputRef.current);
+    }
+  }, [open, phase, activeAccount]);
+
+  const dismissAuthToasts = useCallback(() => {
+    toast.dismiss(ERROR_TOAST_ID);
+    toast.dismiss(INFO_TOAST_ID);
+    toast.dismiss(STATUS_WARN_TOAST_ID);
+    toast.dismiss(WARN_TOAST_ID);
+  }, [toast]);
+
+  const pushAuthError = useCallback(
+    (text: string) => {
+      toast.push({
+        id: ERROR_TOAST_ID,
+        tone: "error",
+        text,
+        durationMs: ERROR_TOAST_DURATION_MS,
+      });
+    },
+    [toast],
+  );
+
+  const notifyStatusReadFailed = useCallback(() => {
+    setNeedsManualRefresh(true);
+    toast.push({
+      id: STATUS_WARN_TOAST_ID,
+      tone: "warn",
+      text: tr(
+        "shared.harnessAccounts.statusReadFailed",
+        "暂时没能查到最新登录状态。如果你正在浏览器或终端里完成登录，请放心继续，完成后回来点「刷新状态」即可。",
+      ),
+    });
+  }, [toast]);
+
+  const resumePendingFlow = useCallback((pending: PendingFlowState) => {
+    setNeedsManualRefresh(false);
+    setHasFailedAttempt(false);
+    setFlow(pending);
+    phaseRef.current = "pending";
+    setPhase("pending");
+  }, []);
+
+  const settleLoggedIn = useCallback(
+    (
+      target: Pick<HarnessAccountRecord, "id" | "targetId" | "label" | "accountLabel">,
+      accountLabel?: string,
+    ) => {
+      attemptSeqRef.current += 1;
+      setNeedsManualRefresh(false);
+      setHasFailedAttempt(false);
+      setFlow(null);
+      setActiveAccountState("logged-in");
+      phaseRef.current = "ready";
+      setPhase("ready");
+      dismissAuthToasts();
+      onAuthenticated?.(accountLabel !== undefined ? { ...target, accountLabel } : target);
+      onClose();
+    },
+    [dismissAuthToasts, onAuthenticated, onClose],
+  );
+
+  const settleFailed = useCallback(
+    (reasonOrMessage?: string, rawMessage = false) => {
+      attemptSeqRef.current += 1;
+      setNeedsManualRefresh(false);
+      setFlow(null);
+      setHasFailedAttempt(true);
+      phaseRef.current = "ready";
+      setPhase("ready");
+      pushAuthError(
+        rawMessage ? reasonOrMessage || describeAccountAuthReason("LOGIN_FAILED") : describeAccountAuthReason(reasonOrMessage),
+      );
+    },
+    [pushAuthError],
+  );
+
   const startAuthFor = useCallback(
-    async (target: Pick<HarnessAccountRecord, "id" | "targetId" | "label" | "accountLabel">) => {
+    async (
+      target: Pick<HarnessAccountRecord, "id" | "targetId" | "label" | "accountLabel">,
+      method?: HarnessAuthFlowKind,
+      inheritedOpenSeq?: number,
+      inheritedSeq?: number,
+    ) => {
       if (!bridge) return;
+      const openSeq = inheritedOpenSeq ?? openSeqRef.current;
+      if (!mountedRef.current || !openRef.current || openSeq !== openSeqRef.current) return;
+      const seq = inheritedSeq ?? ++attemptSeqRef.current;
+      if (seq !== attemptSeqRef.current) return;
       activeAccountRef.current = target;
       setActiveAccount(target);
+      phaseRef.current = "starting";
       setPhase("starting");
-      setErrorText(null);
       setNeedsManualRefresh(false);
       setFlow(null);
       setCopied(false);
       setCopiedUrl(false);
+      dismissAuthToasts();
       try {
         const result = await bridge.invoke<StartResponse>("harnessAccounts.auth.start", {
           accountId: target.id,
           ...(harnessId ? { harnessId } : {}),
+          ...(method ? { method } : {}),
         });
-        if (!mountedRef.current || !openRef.current) return;
-        setNeedsManualRefresh(false);
-        setFlow(result);
-        setPhase("pending");
+        if (!mountedRef.current || !openRef.current || openSeq !== openSeqRef.current || seq !== attemptSeqRef.current) {
+          const supersededByNewAttempt =
+            openRef.current &&
+            activeAccountRef.current?.id === target.id &&
+            (phaseRef.current === "starting" || phaseRef.current === "pending");
+          if (!supersededByNewAttempt) {
+            void bridge.invoke("harnessAccounts.auth.cancel", { accountId: target.id }).catch(() => undefined);
+          }
+          return;
+        }
+        resumePendingFlow(result);
       } catch (error) {
-        if (!mountedRef.current || !openRef.current) return;
-        setPhase("error");
-        setErrorText(formatAccountError(error));
+        if (!mountedRef.current || !openRef.current || openSeq !== openSeqRef.current || seq !== attemptSeqRef.current) {
+          return;
+        }
+        const errCode = (error as VortexErrorLike | null)?.code;
+        const msg = formatAccountError(error);
+        if (errCode === "BUSY") {
+          try {
+            const cached = await bridge.invoke<HarnessAccountAuthStatusResult>("harnessAccounts.auth.status", {
+              accountId: target.id,
+            });
+            if (!mountedRef.current || !openRef.current || openSeq !== openSeqRef.current || seq !== attemptSeqRef.current) {
+              return;
+            }
+            if (cached?.pendingFlow) {
+              resumePendingFlow(cached.pendingFlow);
+              pushAuthError(msg);
+              return;
+            }
+          } catch {
+            // Fall through to ready state with clear error toast.
+          }
+        }
+        settleFailed(msg, true);
       }
     },
-    [bridge, harnessId],
+    [bridge, dismissAuthToasts, harnessId, pushAuthError, resumePendingFlow, settleFailed],
   );
+  const startAuthForRef = useRef(startAuthFor);
+  startAuthForRef.current = startAuthFor;
 
-  // Initialize / reset when dialog opens or closes.
+  // Initialize / reset when dialog opens, closes, or switches target/account.
   useEffect(() => {
-    if (!open) {
-      startedForSessionRef.current = false;
-      return;
-    }
+    const openSeq = ++openSeqRef.current;
+    attemptSeqRef.current += 1;
+    pendingFocusLabelRef.current = false;
+    if (!open) return;
+
+    dismissAuthToasts();
     setCopied(false);
     setCopiedUrl(false);
-    setErrorText(null);
     setNeedsManualRefresh(false);
+    setHasFailedAttempt(false);
     setFlow(null);
-    if (account) {
-      const target = {
-        id: account.id,
-        targetId,
-        label: account.label,
-        accountLabel: account.accountLabel,
-      };
-      setLabel(account.label);
-      setActiveAccount(target);
-      if (!startedForSessionRef.current) {
-        startedForSessionRef.current = true;
-        void startAuthFor(target);
-      }
-    } else {
+    setSelectedMethod(defaultMethod);
+
+    if (!account) {
       setLabel("");
+      activeAccountRef.current = null;
       setActiveAccount(null);
-      setPhase("name");
+      setActiveAccountState(undefined);
+      phaseRef.current = "ready";
+      setPhase("ready");
+      return;
     }
-  }, [open, account?.id, targetId, startAuthFor]);
+
+    const target = {
+      id: account.id,
+      targetId,
+      label: account.label,
+      accountLabel: account.accountLabel,
+    };
+    setLabel(account.label);
+    activeAccountRef.current = target;
+    setActiveAccount(target);
+    setActiveAccountState(account.lastAuthState);
+
+    if (account.pendingFlow) {
+      const initAttemptSeq = attemptSeqRef.current;
+      resumePendingFlow({ flowId: account.pendingFlow.flowId });
+      if (bridge) {
+        void bridge
+          .invoke<HarnessAccountAuthStatusResult>("harnessAccounts.auth.status", { accountId: account.id })
+          .then((status) => {
+            if (
+              !mountedRef.current ||
+              !openRef.current ||
+              openSeq !== openSeqRef.current ||
+              initAttemptSeq !== attemptSeqRef.current
+            ) {
+              return;
+            }
+            if (status?.pendingFlow) {
+              resumePendingFlow(status.pendingFlow);
+            } else if (typeof status?.state === "string") {
+              if (status.state === "logged-in") {
+                settleLoggedIn(target, status.accountLabel);
+              } else {
+                setFlow(null);
+                setActiveAccountState(status.state);
+                phaseRef.current = "ready";
+                setPhase("ready");
+              }
+            }
+          })
+          .catch(() => undefined);
+      }
+      return;
+    }
+
+    if (hasMethodChoice) {
+      phaseRef.current = "ready";
+      setPhase("ready");
+      if (bridge) {
+        void bridge
+          .invoke<HarnessAccountAuthStatusResult>("harnessAccounts.auth.status", { accountId: account.id })
+          .then((status) => {
+            if (!mountedRef.current || !openRef.current || openSeq !== openSeqRef.current) return;
+            if (phaseRef.current === "ready" && status?.pendingFlow) {
+              resumePendingFlow(status.pendingFlow);
+            }
+          })
+          .catch(() => undefined);
+      }
+      return;
+    }
+
+    void startAuthForRef.current(target, undefined, openSeq);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open, account?.id, targetId]);
 
   useUiEvent<HarnessAccountsChangedEvent>(HARNESS_ACCOUNTS_CHANGED_EVENT, (event) => {
-    if (!open || !event) return;
+    if (!open || !event || cancellingRef.current) return;
+    if (phaseRef.current !== "starting" && phaseRef.current !== "pending") return;
     const current = activeAccountRef.current;
-    if (!current || event.accountId !== current.id) return;
-    if (event.action !== "auth-changed") return;
+    if (!current || event.accountId !== current.id || event.action !== "auth-changed") return;
+
+    const openSeq = openSeqRef.current;
+    const eventSeq = attemptSeqRef.current;
+
     if (event.state === "logged-in") {
-      setNeedsManualRefresh(false);
-      setFlow(null);
-      setPhase("name");
-      onAuthenticated?.(current);
-      onClose();
+      settleLoggedIn(current);
       return;
     }
     if (event.reason === "LOGIN_EXPIRED" || event.reason === "LOGIN_FAILED") {
-      setNeedsManualRefresh(false);
-      setFlow(null);
-      setPhase("error");
-      setErrorText(describeAccountAuthReason(event.reason));
+      settleFailed(event.reason);
       return;
     }
-    const notifyStatusReadFailed = () => {
-      setNeedsManualRefresh(true);
-      toast.push({
-        id: "harness-account-status-warn",
-        tone: "warn",
-        text: tr(
-          "shared.harnessAccounts.statusReadFailed",
-          "暂时没能查到最新登录状态。如果你正在浏览器或终端里完成登录，请放心继续，完成后回来点「刷新状态」即可。",
-        ),
-      });
-    };
+    if (event.reason === "STATUS_READ_FAILED") {
+      notifyStatusReadFailed();
+      return;
+    }
 
-    if ((phaseRef.current === "pending" || phaseRef.current === "starting") && bridge) {
+    if (bridge) {
       // One-shot cached status read (no refresh / no CLI spawn) to confirm whether backend flow ended.
       void bridge
         .invoke<HarnessAccountAuthStatusResult>("harnessAccounts.auth.status", { accountId: current.id })
         .then((status) => {
-          if (!mountedRef.current || !openRef.current || activeAccountRef.current?.id !== current.id) return;
+          if (
+            !mountedRef.current ||
+            !openRef.current ||
+            openSeq !== openSeqRef.current ||
+            eventSeq !== attemptSeqRef.current ||
+            activeAccountRef.current?.id !== current.id
+          ) {
+            return;
+          }
           if (status.state === "logged-in") {
-            setNeedsManualRefresh(false);
-            setFlow(null);
-            setPhase("name");
-            onAuthenticated?.({ ...current, accountLabel: status.accountLabel ?? current.accountLabel });
-            onClose();
-          } else if (!status.pendingFlow) {
-            if (status.state === "unknown" && !status.reason) {
+            if (event.state === "unknown") {
+              // B3: Do not treat stale cached logged-in as verification when event reported unknown.
               notifyStatusReadFailed();
             } else {
-              setNeedsManualRefresh(false);
-              setFlow(null);
-              setPhase("error");
-              setErrorText(describeAccountAuthReason(status.reason));
+              settleLoggedIn(current, status.accountLabel ?? current.accountLabel);
+            }
+          } else if (!status.pendingFlow) {
+            if (status.reason) {
+              settleFailed(status.reason);
+            } else if (status.state === "unknown" || event.state === "unknown") {
+              // B3: Keep refresh entry instead of misreporting stale cached logged-out as failure.
+              notifyStatusReadFailed();
+            } else {
+              settleFailed(status.reason);
             }
           }
         })
         .catch(() => {
-          if (!mountedRef.current || !openRef.current || activeAccountRef.current?.id !== current.id) return;
+          if (
+            !mountedRef.current ||
+            !openRef.current ||
+            openSeq !== openSeqRef.current ||
+            eventSeq !== attemptSeqRef.current ||
+            activeAccountRef.current?.id !== current.id
+          ) {
+            return;
+          }
           // P0-11: Do not clear `flow` or report login failure when status polling itself fails.
           notifyStatusReadFailed();
         });
@@ -394,11 +649,14 @@ export function AccountAuthDialog({
 
   const handleCreateSubmit = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
-    if (!bridge || phase === "starting") return;
+    if (!bridge || phaseRef.current !== "ready") return;
     const trimmed = label.trim();
     if (!trimmed) return;
+    const openSeq = openSeqRef.current;
+    const seq = ++attemptSeqRef.current;
+    phaseRef.current = "starting";
     setPhase("starting");
-    setErrorText(null);
+    dismissAuthToasts();
     try {
       const created = await bridge.invoke<HarnessAccountRecord>("harnessAccounts.create", {
         targetId,
@@ -406,102 +664,140 @@ export function AccountAuthDialog({
       });
       if (!mountedRef.current) return;
       onCreated?.(created);
-      await startAuthFor(created);
+      if (!openRef.current || openSeq !== openSeqRef.current) return;
+      activeAccountRef.current = created;
+      setActiveAccount(created);
+      setActiveAccountState("logged-out");
+      if (seq !== attemptSeqRef.current) return;
+      await startAuthFor(created, hasMethodChoice ? effectiveMethod : undefined, openSeq, seq);
     } catch (error) {
-      if (!mountedRef.current) return;
-      const msg = formatAccountError(error);
-      if (activeAccountRef.current) {
-        setPhase("error");
-        setErrorText(msg);
-      } else {
-        setPhase("name");
-        toast.push({ id: "harness-account-auth-error", tone: "error", text: msg });
-        focusFormField(labelInputId);
+      if (!mountedRef.current || !openRef.current || openSeq !== openSeqRef.current || seq !== attemptSeqRef.current) {
+        return;
       }
+      pendingFocusLabelRef.current = true;
+      phaseRef.current = "ready";
+      setPhase("ready");
+      pushAuthError(formatAccountError(error));
     }
   };
 
   const handleRefreshStatus = async () => {
     const current = activeAccountRef.current;
     if (!bridge || !current || checking) return;
+    const openSeq = openSeqRef.current;
+    const refreshSeq = attemptSeqRef.current;
     setChecking(true);
-    setErrorText(null);
     try {
       const status = await bridge.invoke<HarnessAccountAuthStatusResult>("harnessAccounts.auth.status", {
         accountId: current.id,
         refresh: true,
         ...(harnessId ? { harnessId } : {}),
       });
-      if (!mountedRef.current || !openRef.current || activeAccountRef.current?.id !== current.id) return;
+      if (
+        !mountedRef.current ||
+        !openRef.current ||
+        openSeq !== openSeqRef.current ||
+        refreshSeq !== attemptSeqRef.current ||
+        activeAccountRef.current?.id !== current.id
+      ) {
+        return;
+      }
       if (status.state === "logged-in") {
-        setNeedsManualRefresh(false);
-        setFlow(null);
-        setPhase("name");
-        onAuthenticated?.({ ...current, accountLabel: status.accountLabel ?? current.accountLabel });
-        onClose();
+        settleLoggedIn(current, status.accountLabel ?? current.accountLabel);
       } else if (status.reason === "LOGIN_EXPIRED" || status.reason === "LOGIN_FAILED") {
-        setNeedsManualRefresh(false);
-        setFlow(null);
-        setPhase("error");
-        setErrorText(describeAccountAuthReason(status.reason));
+        settleFailed(status.reason);
       } else if (!status.pendingFlow && status.state === "unknown" && !status.reason) {
-        setNeedsManualRefresh(true);
-        toast.push({
-          id: "harness-account-status-warn",
-          tone: "warn",
-          text: tr(
-            "shared.harnessAccounts.statusReadFailed",
-            "暂时没能查到最新登录状态。如果你正在浏览器或终端里完成登录，请放心继续，完成后回来点「刷新状态」即可。",
-          ),
-        });
+        notifyStatusReadFailed();
       } else if (!status.pendingFlow && flow?.kind !== "terminal") {
-        setNeedsManualRefresh(false);
-        setFlow(null);
-        setPhase("error");
-        setErrorText(describeAccountAuthReason(status.reason));
+        settleFailed(status.reason);
       } else if (status.reason) {
         toast.push({
-          id: "harness-account-auth-warn",
+          id: WARN_TOAST_ID,
           tone: "warn",
           text: describeAccountAuthReason(status.reason),
         });
       }
     } catch {
-      if (!mountedRef.current || !openRef.current || activeAccountRef.current?.id !== current.id) return;
+      if (
+        !mountedRef.current ||
+        !openRef.current ||
+        openSeq !== openSeqRef.current ||
+        refreshSeq !== attemptSeqRef.current ||
+        activeAccountRef.current?.id !== current.id
+      ) {
+        return;
+      }
       // Keep the active login flow open; let the user retry refreshing status once complete.
-      setNeedsManualRefresh(true);
-      toast.push({
-        id: "harness-account-status-warn",
-        tone: "warn",
-        text: tr(
-          "shared.harnessAccounts.statusReadFailed",
-          "暂时没能查到最新登录状态。如果你正在浏览器或终端里完成登录，请放心继续，完成后回来点「刷新状态」即可。",
-        ),
-      });
+      notifyStatusReadFailed();
     } finally {
       if (mountedRef.current) setChecking(false);
     }
   };
 
+  const handleCancelStarting = () => {
+    attemptSeqRef.current += 1;
+    setNeedsManualRefresh(false);
+    phaseRef.current = "ready";
+    setPhase("ready");
+  };
+
   const handleCancelFlow = async (closeAfter: boolean) => {
+    if (cancellingRef.current) return;
+    const openSeq = openSeqRef.current;
     const current = activeAccountRef.current;
     if (!bridge || !current) {
+      attemptSeqRef.current += 1;
       if (closeAfter) onClose();
+      else {
+        phaseRef.current = "ready";
+        setPhase("ready");
+      }
       return;
     }
+    cancellingRef.current = true;
     setCancelling(true);
     try {
-      await bridge.invoke("harnessAccounts.auth.cancel", { accountId: current.id }).catch(() => undefined);
-      if (!mountedRef.current) return;
+      const res = await bridge.invoke<{ cancelled?: boolean }>("harnessAccounts.auth.cancel", {
+        accountId: current.id,
+      });
+      if (!mountedRef.current || !openRef.current || openSeq !== openSeqRef.current) return;
+      if (res?.cancelled === false) {
+        const cached = await bridge
+          .invoke<HarnessAccountAuthStatusResult>("harnessAccounts.auth.status", { accountId: current.id })
+          .catch(() => null);
+        if (!mountedRef.current || !openRef.current || openSeq !== openSeqRef.current) return;
+        if (cached?.state === "logged-in") {
+          settleLoggedIn(current, cached.accountLabel ?? current.accountLabel);
+          return;
+        }
+        if (cached?.pendingFlow) {
+          resumePendingFlow(cached.pendingFlow);
+          pushAuthError(
+            tr("shared.harnessAccounts.cancelFailed", "暂时未能取消本次登录，请稍后重试或刷新状态。"),
+          );
+          return;
+        }
+      }
+      attemptSeqRef.current += 1;
       setFlow(null);
       setNeedsManualRefresh(false);
       if (closeAfter) {
         onClose();
-      } else {
-        setPhase("error");
-        setErrorText(tr("shared.harnessAccounts.authCancelled", "已取消本次登录授权。"));
+        return;
       }
+      setHasFailedAttempt(false);
+      phaseRef.current = "ready";
+      setPhase("ready");
+      toast.push({
+        id: INFO_TOAST_ID,
+        tone: "info",
+        text: tr("shared.harnessAccounts.authCancelled", "已取消本次登录授权。"),
+      });
+    } catch (error) {
+      if (!mountedRef.current || !openRef.current || openSeq !== openSeqRef.current) return;
+      pushAuthError(formatAccountError(error));
     } finally {
+      cancellingRef.current = false;
       if (mountedRef.current) setCancelling(false);
     }
   };
@@ -511,6 +807,9 @@ export function AccountAuthDialog({
       void handleCancelFlow(true);
       return;
     }
+    if (phaseRef.current === "starting") {
+      attemptSeqRef.current += 1;
+    }
     onClose();
   };
 
@@ -519,7 +818,8 @@ export function AccountAuthDialog({
     try {
       await navigator.clipboard.writeText(flow.userCode);
       setCopied(true);
-      setTimeout(() => {
+      if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+      copyTimerRef.current = setTimeout(() => {
         if (mountedRef.current) setCopied(false);
       }, 1800);
     } catch {
@@ -532,13 +832,39 @@ export function AccountAuthDialog({
     try {
       await navigator.clipboard.writeText(url);
       setCopiedUrl(true);
-      setTimeout(() => {
+      if (copyUrlTimerRef.current) clearTimeout(copyUrlTimerRef.current);
+      copyUrlTimerRef.current = setTimeout(() => {
         if (mountedRef.current) setCopiedUrl(false);
       }, 1800);
     } catch {
       setCopiedUrl(false);
     }
   };
+
+  const methodOptions = useMemo<PaperSegmentedOption<HarnessAuthFlowKind>[]>(() => {
+    void locale;
+    return selectableMethods.map((method) => ({
+      value: method,
+      label: authMethodLabel(method),
+    }));
+  }, [locale, selectableMethods]);
+
+  const methodSelectorField = hasMethodChoice ? (
+    <Field
+      label={tr("shared.harnessAccounts.authMethodLabel", "登录方式")}
+      hint={authMethodHint(effectiveMethod)}
+    >
+      <PaperSegmented<HarnessAuthFlowKind>
+        idPrefix={methodIdPrefix}
+        fullWidth
+        overflow="wrap"
+        ariaLabel={tr("shared.harnessAccounts.authMethodLabel", "登录方式")}
+        options={methodOptions}
+        value={effectiveMethod}
+        onChange={setSelectedMethod}
+      />
+    </Field>
+  ) : null;
 
   const hasBrowserFallback = Boolean(
     flow?.warnings?.some((w) => w.code === "BROWSER_NOT_ISOLATED" || w.code === "BROWSER_FALLBACK"),
@@ -547,19 +873,23 @@ export function AccountAuthDialog({
   const dialogTitle = account
     ? tr("shared.harnessAccounts.dialogReloginTitle", "登录账号「{label}」", { label: account.label })
     : tr("shared.harnessAccounts.dialogCreateTitle", "新增官方账号并登录");
+  const accountStateMeta = harnessAccountStateMeta(activeAccountState ?? "logged-out");
+  const showRefreshBtn = Boolean(
+    flow && (!flow.kind || flow.kind === "terminal" || needsManualRefresh || (flow.kind === "browser" && !flow.authUrl)),
+  );
 
   return (
     <LightDialog
       open={open}
       onClose={handleDialogClose}
       size="md"
-      closeOnBackdrop={phase !== "pending" && phase !== "starting"}
-      busy={phase === "starting" || cancelling}
+      closeOnBackdrop={phase === "ready"}
+      busy={cancelling}
       eyebrow={tr("shared.harnessAccounts.dialogEyebrow", "Hikoo 托管官方账号 · {target}", { target: displayTarget })}
       title={dialogTitle}
     >
       <div className="sp-ha-dialog">
-        {phase === "name" && !activeAccount && (
+        {phase === "ready" && !activeAccount && (
           <form className="sp-form" onSubmit={(e) => void handleCreateSubmit(e)}>
             <Field
               label={tr("shared.harnessAccounts.labelField", "账号备注名")}
@@ -571,6 +901,7 @@ export function AccountAuthDialog({
               )}
             >
               <input
+                ref={labelInputRef}
                 id={labelInputId}
                 className="sp-input"
                 maxLength={80}
@@ -581,6 +912,7 @@ export function AccountAuthDialog({
                 onChange={(e) => setLabel(e.target.value)}
               />
             </Field>
+            {methodSelectorField}
             <div className="sp-ha-dialog-actions">
               <Button onClick={onClose}>{tr("shared.action.cancel", "取消")}</Button>
               <Button type="submit" variant="primary" disabled={!label.trim()}>
@@ -590,17 +922,50 @@ export function AccountAuthDialog({
           </form>
         )}
 
+        {phase === "ready" && activeAccount && (
+          <div className="sp-ha-dialog-flow">
+            <div className="sp-ha-dialog-flow-head">
+              <strong className="sp-ha-dialog-account-name">{activeAccount.label}</strong>
+              <StatusBadge tone={accountStateMeta.tone}>{accountStateMeta.label}</StatusBadge>
+            </div>
+            {activeAccount.accountLabel && (
+              <p className="sp-meta sp-ha-dialog-account-sub">{activeAccount.accountLabel}</p>
+            )}
+            {methodSelectorField}
+            <div className="sp-ha-dialog-actions">
+              <Button onClick={onClose}>
+                {hasFailedAttempt
+                  ? tr("shared.action.close", "关闭")
+                  : tr("shared.action.cancel", "取消")}
+              </Button>
+              <Button
+                variant="primary"
+                onClick={() =>
+                  void startAuthFor(activeAccount, hasMethodChoice ? effectiveMethod : undefined)
+                }
+              >
+                {hasFailedAttempt
+                  ? tr("shared.harnessAccounts.retryAuth", "重试登录")
+                  : tr("shared.harnessAccounts.startSignIn", "开始登录")}
+              </Button>
+            </div>
+          </div>
+        )}
+
         {phase === "starting" && (
-          <div className="sp-ha-dialog-state">
-            <StatusBadge tone="working">{tr("shared.harnessAccounts.state.pending", "登录中")}</StatusBadge>
-            <p className="sp-meta">{tr("shared.harnessAccounts.starting", "正在拉起官方登录流程…")}</p>
-            {needsManualRefresh && activeAccount && (
-              <div className="sp-ha-dialog-actions">
+          <div className="sp-ha-dialog-flow">
+            <div className="sp-ha-dialog-state">
+              <StatusBadge tone="working">{tr("shared.harnessAccounts.state.pending", "登录中")}</StatusBadge>
+              <p className="sp-meta">{tr("shared.harnessAccounts.starting", "正在拉起官方登录流程…")}</p>
+            </div>
+            <div className="sp-ha-dialog-actions">
+              {needsManualRefresh && activeAccount && (
                 <Button variant="primary" busy={checking} onClick={() => void handleRefreshStatus()}>
                   {tr("shared.harnessAccounts.refreshStatus", "刷新状态")}
                 </Button>
-              </div>
-            )}
+              )}
+              <Button onClick={handleCancelStarting}>{tr("shared.action.cancel", "取消")}</Button>
+            </div>
           </div>
         )}
 
@@ -624,7 +989,10 @@ export function AccountAuthDialog({
             {flow.kind === "device-code" && (
               <div className="sp-ha-device-box">
                 <p className="sp-meta">
-                  {tr("shared.harnessAccounts.deviceHint", "请在已打开的浏览器中输入下方一次性设备码完成授权：")}
+                  {tr(
+                    "shared.harnessAccounts.deviceHint",
+                    "请在浏览器中打开下方授权地址并输入一次性设备码完成授权：",
+                  )}
                 </p>
                 {flow.userCode && (
                   <div className="sp-ha-device-code-row">
@@ -647,10 +1015,15 @@ export function AccountAuthDialog({
             {flow.kind === "browser" && (
               <div className="sp-ha-flow-note">
                 <p className="sp-meta">
-                  {tr(
-                    "shared.harnessAccounts.browserHint",
-                    "已在浏览器发起官方授权，完成登录后此弹窗会自动同步状态。",
-                  )}
+                  {flow.authUrl
+                    ? tr(
+                        "shared.harnessAccounts.browserHint",
+                        "请在浏览器中打开下方官方授权地址完成登录（若未自动打开，请复制链接手动打开），完成后此弹窗会自动同步状态。",
+                      )
+                    : tr(
+                        "shared.harnessAccounts.pendingResumeHint",
+                        "该账号已有正在进行的官方登录授权，可继续完成或在下方取消本次登录。",
+                      )}
                 </p>
                 {flow.authUrl && (
                   <div className="sp-ha-url-row">
@@ -667,6 +1040,17 @@ export function AccountAuthDialog({
               </div>
             )}
 
+            {!flow.kind && (
+              <div className="sp-ha-flow-note">
+                <p className="sp-meta">
+                  {tr(
+                    "shared.harnessAccounts.pendingResumeHint",
+                    "该账号已有正在进行的官方登录授权，可继续完成或在下方取消本次登录。",
+                  )}
+                </p>
+              </div>
+            )}
+
             {flow.kind === "terminal" && (
               <div className="sp-ha-flow-note">
                 <p className="sp-meta">
@@ -679,9 +1063,9 @@ export function AccountAuthDialog({
             )}
 
             <div className="sp-ha-dialog-actions">
-              {(flow.kind === "terminal" || needsManualRefresh) && (
+              {showRefreshBtn && (
                 <Button variant="primary" busy={checking} onClick={() => void handleRefreshStatus()}>
-                  {needsManualRefresh
+                  {needsManualRefresh || flow.kind !== "terminal"
                     ? tr("shared.harnessAccounts.refreshStatus", "刷新状态")
                     : tr("shared.harnessAccounts.checkAll", "检查状态")}
                 </Button>
@@ -689,26 +1073,6 @@ export function AccountAuthDialog({
               <Button busy={cancelling} onClick={() => void handleCancelFlow(false)}>
                 {tr("shared.harnessAccounts.cancelAuth", "取消登录")}
               </Button>
-            </div>
-          </div>
-        )}
-
-        {phase === "error" && (
-          <div className="sp-ha-dialog-flow">
-            {activeAccount && (
-              <div className="sp-ha-dialog-flow-head">
-                <strong className="sp-ha-dialog-account-name">{activeAccount.label}</strong>
-                <StatusBadge tone="error">{tr("shared.harnessAccounts.state.loggedOut", "未登录")}</StatusBadge>
-              </div>
-            )}
-            <Notice tone="error" text={errorText || describeAccountAuthReason("LOGIN_FAILED")} />
-            <div className="sp-ha-dialog-actions">
-              <Button onClick={onClose}>{tr("shared.action.close", "关闭")}</Button>
-              {activeAccount && (
-                <Button variant="primary" onClick={() => void startAuthFor(activeAccount)}>
-                  {tr("shared.harnessAccounts.retryAuth", "重试登录")}
-                </Button>
-              )}
             </div>
           </div>
         )}

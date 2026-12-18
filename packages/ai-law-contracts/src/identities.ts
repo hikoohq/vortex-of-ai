@@ -125,7 +125,7 @@ export interface IdentitiesListResult {
 export type CoreIdentityDocumentItem = CoreIdentityItem & { document: Record<string, unknown> };
 export type AdapterCapabilitySummary = Pick<HarnessCapabilities,
   "identityLogin" | "openDesktop" | "openDesktopDirectory" | "openTui" | "tuiResume" |
-  "modelOverride" | "contextWindowOverride" | "dispatchOnly" | "reasoningEfforts" | "permissionModes" | "quotaMode"> & {
+  "modelOverride" | "contextWindowOverride" | "dispatchOnly" | "reasoningEfforts" | "permissionModes" | "quotaMode" | "authMethods"> & {
   supportedModelProtocols: GatewayProtocol[];
   supportsOfflineQuota?: boolean;
 };

@@ -2,7 +2,7 @@ import { watch } from "node:fs";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { failedPrecondition } from "@hikoo-core/ai-law-contracts";
+import { DETAIL_CODES, unavailable } from "@hikoo-core/ai-law-contracts";
 import { runProcess } from "@hikoo-core/ai-tide-core";
 import { writeLauncher } from "./launchers.js";
 import type { EmbeddedTerminals } from "./pty-manager.js";
@@ -71,7 +71,8 @@ process.on('SIGINT', () => child.kill('SIGINT'));
 child.on('error', () => finish(1));
 child.on('exit', code => finish(code ?? 1));\n`);
     const opened = await runProcess("open", ["-a", "Terminal", launcher]);
-    if (opened.code !== 0) throw failedPrecondition("Could not open the isolated login terminal.");
+    if (opened.code !== 0)
+      throw unavailable("Could not open the isolated login terminal.", { code: DETAIL_CODES.TERMINAL_START_FAILED });
   } catch (error) {
     await clean();
     throw error;

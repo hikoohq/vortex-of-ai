@@ -1,7 +1,8 @@
 import * as assert from "node:assert/strict";
 import { test } from "node:test";
-import { invalidArgument } from "@hikoo-core/ai-law-contracts";
+import { DETAIL_CODES, failedPrecondition, invalidArgument, unavailable, VortexError } from "@hikoo-core/ai-law-contracts";
 import { i18n } from "../i18n.js";
+import { describeAccountAuthReason, formatAccountError } from "./account-auth-dialog.js";
 import { formatVortexError } from "./errors.js";
 
 test("localizes resource ID failures in issues, coded errors, and raw fallbacks", (t) => {
@@ -139,4 +140,42 @@ test("formats COW_COPY_* errors in zh-CN and en with path, reason, and LB error 
     assert.ok(!enText.includes("unknown error"), `Unexpected INTERNAL fallback: ${enText}`);
     for (const pattern of item.en) assert.match(enText, pattern);
   }
+});
+
+test("formats managed account auth errors cleanly in zh-CN and en without generic precondition copy", (t) => {
+  const previousLocale = i18n.get();
+  t.after(() => i18n.set(previousLocale));
+
+  const isolatedErr = failedPrecondition("Isolated login requires a private profile.", {
+    code: DETAIL_CODES.ISOLATED_PROFILE_INVALID,
+  });
+  const loginFailedErr = failedPrecondition("Auth process exited.", {
+    code: DETAIL_CODES.LOGIN_FAILED,
+  });
+  const terminalErr = unavailable("Could not open the isolated login terminal.", {
+    code: DETAIL_CODES.TERMINAL_START_FAILED,
+  });
+  const busyErr = new VortexError("BUSY", "Sign-in already running.");
+
+  i18n.set("zh-CN");
+  const zhIsolated = formatVortexError(isolatedErr);
+  assert.match(zhIsolated, /无法启动隔离登录/);
+  assert.match(zhIsolated, /ID-1120/);
+  assert.ok(!zhIsolated.includes("缺少必要前置条件"));
+  assert.match(formatAccountError(isolatedErr), /无法启动隔离登录/);
+  assert.match(formatVortexError(loginFailedErr), /登录失败.*切换其他登录方式/);
+  assert.match(formatVortexError(loginFailedErr), /ID-1071/);
+  assert.match(formatAccountError(loginFailedErr), /登录失败.*切换其他登录方式/);
+  assert.match(formatAccountError(terminalErr), /终端启动失败/);
+  assert.match(formatAccountError(busyErr), /该账号正在进行登录/);
+  assert.match(describeAccountAuthReason("ISOLATED_PROFILE_INVALID"), /无法启动隔离登录/);
+  assert.match(describeAccountAuthReason("TERMINAL_START_FAILED"), /终端启动失败/);
+
+  i18n.set("en");
+  const enIsolated = formatVortexError(isolatedErr);
+  assert.match(enIsolated, /Could not start isolated sign-in/);
+  assert.match(enIsolated, /ID-1120/);
+  assert.ok(!enIsolated.includes("required precondition"));
+  assert.match(formatVortexError(loginFailedErr), /Sign-in failed.*another sign-in method/);
+  assert.match(formatAccountError(busyErr), /already in progress/);
 });

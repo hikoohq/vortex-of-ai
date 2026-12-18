@@ -944,18 +944,22 @@
 .sp-ha-dialog {
   display: grid;
   gap: var(--sp-space-3, 12px);
+  min-width: 0;
 }
 
 .sp-ha-dialog-state {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: var(--sp-space-2, 8px);
   padding: var(--sp-space-2, 8px) 0;
+  min-width: 0;
 }
 
 .sp-ha-dialog-flow {
   display: grid;
   gap: var(--sp-space-3, 12px);
+  min-width: 0;
 }
 
 .sp-ha-dialog-flow-head {
@@ -968,6 +972,12 @@
 }
 
 .sp-ha-dialog-account-name {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.sp-ha-dialog-account-sub {
+  margin: calc(-1 * var(--sp-space-2, 8px)) 0 0;
   min-width: 0;
   overflow-wrap: anywhere;
 }

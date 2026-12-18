@@ -2430,6 +2430,7 @@ export const IdentityDerivedDetail = memo(function IdentityDerivedDetail({
           targetId={matchedHarness.targetId}
           targetName={matchedHarness.name}
           harnessId={matchedHarness.id}
+          authMethods={effectiveCapability?.authMethods}
           onClose={() => setAddAccountOpen(false)}
           onCreated={() => onReloadAccounts()}
           onAuthenticated={(authed) => {

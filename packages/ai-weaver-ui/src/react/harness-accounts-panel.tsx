@@ -5,6 +5,7 @@ import type {
   HarnessAccountRecord,
   HarnessAccountsOrderResult,
   HarnessAccountSummary,
+  HarnessAuthFlowKind,
   QuotaGetResult,
   UnifiedQuotaSnapshot,
 } from "@hikoo-core/ai-law-contracts";
@@ -94,6 +95,8 @@ export interface HarnessAccountsPanelProps {
   harnessId: string;
   targetId: string;
   targetName: string;
+  /** Ordered selectable managed login methods for this engine; omit for single-method engines. */
+  authMethods?: readonly HarnessAuthFlowKind[];
   accounts: readonly HarnessAccountSummary[];
   loading: boolean;
   /** Whether the panel is currently visible (defaults to true). */
@@ -125,6 +128,7 @@ export function HarnessAccountsPanel({
   harnessId,
   targetId,
   targetName,
+  authMethods,
   accounts,
   loading,
   active = true,
@@ -808,6 +812,7 @@ export function HarnessAccountsPanel({
         targetId={targetId}
         targetName={targetName}
         harnessId={harnessId}
+        authMethods={authMethods}
         account={authDialog.account}
         onClose={() => setAuthDialog({ open: false, account: null })}
         onCreated={() => {
