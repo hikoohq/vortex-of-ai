@@ -1009,6 +1009,10 @@ export const IdentityDerivedDetail = memo(function IdentityDerivedDetail({
         value: "account",
         label: tr("shared.identity.supplyAccount", "独立官方账号"),
         disabled: Boolean(matchedHarness && !supportsAccounts && draft.supplyMode !== "account"),
+        title:
+          matchedHarness && !supportsAccounts
+            ? tr("shared.identity.accountUnsupportedHint", "当前引擎不支持托管官方账号。")
+            : undefined,
       },
       {
         value: "gateway",
@@ -1017,6 +1021,17 @@ export const IdentityDerivedDetail = memo(function IdentityDerivedDetail({
       },
     ];
   }, [draft.supplyMode, locale, matchedHarness, supportsAccounts, supportsGateway]);
+
+  const accountDisabledReason = !matchedHarness
+    ? tr("shared.identity.accountNeedHarnessHint", "请先在上方选择父级基类引擎，再绑定或新增官方账号。")
+    : !supportsAccounts
+      ? tr("shared.identity.accountUnsupportedHint", "当前引擎不支持托管官方账号。")
+      : undefined;
+  const accountSharedHint = tr(
+    "shared.identity.accountSharedHint",
+    "官方账号归属父级引擎，同引擎下所有身份及本机入口共用。",
+  );
+  const accountScopeHint = accountDisabledReason ?? accountSharedHint;
 
   const allToolTags = useMemo(() => {
     const set = new Set<string>();
@@ -1616,6 +1631,7 @@ export const IdentityDerivedDetail = memo(function IdentityDerivedDetail({
                         size="small"
                         variant="primary"
                         disabled={!matchedHarness || !supportsAccounts}
+                        title={accountDisabledReason}
                         onClick={() => setAddAccountOpen(true)}
                       >
                         {tr("shared.identity.addAccountBtn", "+ 新增账号")}
@@ -1623,20 +1639,24 @@ export const IdentityDerivedDetail = memo(function IdentityDerivedDetail({
                     </div>
                   </div>
                   <p className="sp-field-hint sp-idw-pool-card-desc">
-                    {accountPoolView?.decision.fallbackUsed && accountPoolView.activeAccount
-                      ? tr(
-                          "shared.identity.accountPoolPaidHint",
-                          "免费订阅窗口均已满，当前正使用 #{rank} {name} 的付费积分兜底。",
-                          {
-                            rank: accountPoolView.activeAccount.rank || 1,
-                            name: accountPoolView.activeAccount.label,
-                          },
-                        )
-                      : tr(
-                          "shared.identity.accountPoolDesc",
-                          "新会话与空闲后的下一轮将自动按顺序池选取首个有免费订阅额度的账号；活跃运行中的对话绝不中断。",
-                        )}
+                    {accountDisabledReason ??
+                      (accountPoolView?.decision.fallbackUsed && accountPoolView.activeAccount
+                        ? tr(
+                            "shared.identity.accountPoolPaidHint",
+                            "免费订阅窗口均已满，当前正使用 #{rank} {name} 的付费积分兜底。",
+                            {
+                              rank: accountPoolView.activeAccount.rank || 1,
+                              name: accountPoolView.activeAccount.label,
+                            },
+                          )
+                        : tr(
+                            "shared.identity.accountPoolDesc",
+                            "新会话与空闲后的下一轮将自动按顺序池选取首个有免费订阅额度的账号；活跃运行中的对话绝不中断。",
+                          ))}
                   </p>
+                  {!accountDisabledReason && (
+                    <p className="sp-field-hint sp-idw-pool-card-desc">{accountSharedHint}</p>
+                  )}
                 </div>
               ) : (
                 <>
@@ -1644,7 +1664,8 @@ export const IdentityDerivedDetail = memo(function IdentityDerivedDetail({
                     label={tr("shared.identity.fieldAccount", "绑定官方账号")}
                     htmlFor={`${idPrefix}-account`}
                     messageId={`${idPrefix}-account-msg`}
-                    reserveMessageSlot={1}
+                    reserveMessageSlot={2}
+                    hint={accountScopeHint}
                     error={accountFieldError}
                   >
                     <div className="sp-idw-inline-row">
@@ -1652,7 +1673,7 @@ export const IdentityDerivedDetail = memo(function IdentityDerivedDetail({
                         id={`${idPrefix}-account`}
                         ariaLabel={tr("shared.identity.fieldAccount", "绑定官方账号")}
                         invalid={Boolean(accountFieldError)}
-                        ariaDescribedBy={accountFieldError ? `${idPrefix}-account-msg` : undefined}
+                        ariaDescribedBy={`${idPrefix}-account-msg`}
                         options={accountOptions}
                         value={draft.accountId}
                         placeholder={tr("shared.identity.selectAccountPh", "选择一个已登录的官方账号…")}
@@ -1671,6 +1692,7 @@ export const IdentityDerivedDetail = memo(function IdentityDerivedDetail({
                         size="small"
                         variant="primary"
                         disabled={!matchedHarness || !supportsAccounts}
+                        title={accountDisabledReason}
                         onClick={() => setAddAccountOpen(true)}
                       >
                         {tr("shared.identity.addAccountBtn", "+ 新增账号")}

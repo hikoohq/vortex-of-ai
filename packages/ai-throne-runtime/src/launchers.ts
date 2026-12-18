@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { chmod, mkdir, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { browserPath } from "@hikoo-core/ai-scroll-spec";
 import { runProcess, type ProcessResult } from "@hikoo-core/ai-tide-core";
@@ -42,8 +42,8 @@ export async function openExternalBrowser(
   if (isExternalOpenDisabled(env)) {
     return { code: 0, signal: null, stdout: "", stderr: "", timedOut: false };
   }
-  if (args.length > 0) return run("open", [...args, url]);
-  const command = platform === "darwin" ? "open" : platform === "win32" ? "rundll32" : "xdg-open";
+  if (args.length > 0) return run(platform === "darwin" ? "/usr/bin/open" : "open", [...args, url]);
+  const command = platform === "darwin" ? "/usr/bin/open" : platform === "win32" ? "rundll32" : "xdg-open";
   const commandArgs = platform === "win32" ? ["url.dll,FileProtocolHandler", url] : [url];
   return run(command, commandArgs);
 }
@@ -102,10 +102,46 @@ export async function writeBrowserLauncher(privateRoot: string, plan: BrowserPla
     await chmod(file, 0o700);
     return file;
   }
+  const openCommand = process.platform === "darwin" ? "/usr/bin/open" : "open";
   return writeLauncher(privateRoot, `const {spawn} = require('node:child_process');
 const url = process.argv[2] || 'about:blank';
 if (!/^(https?:|about:blank$)/.test(url)) throw Error('Unsupported browser URL');
-const child = spawn('open', [...${JSON.stringify(plan.args)}, url], {stdio:'inherit'});
+const child = spawn('${openCommand}', [...${JSON.stringify(plan.args)}, url], {stdio:'inherit'});
 child.on('error', e => {console.error(e.message); process.exitCode=1;});
 child.on('exit', code => {process.exitCode=code || 0;});\n`);
+}
+
+function shellQuote(value: string): string {
+  return `'${value.replace(/'/g, "'\\''")}'`;
+}
+
+export interface WriteBrowserOpenShimDirOptions {
+  platform?: NodeJS.Platform;
+  realOpenPath?: string;
+}
+
+export async function writeBrowserOpenShimDir(
+  privateRoot: string,
+  browserLauncherPath: string | undefined,
+  { platform = process.platform, realOpenPath = "/usr/bin/open" }: WriteBrowserOpenShimDirOptions = {},
+): Promise<string | undefined> {
+  if (platform !== "darwin" || !browserLauncherPath) return;
+  const root = join(privateRoot, "launchers");
+  await mkdir(root, { recursive: true, mode: 0o700 });
+  const dir = await mkdtemp(join(root, "open-shim-"));
+  await chmod(dir, 0o700);
+  const file = join(dir, "open");
+  const script = `#!/bin/sh
+if [ "$#" -eq 1 ]; then
+  case "$1" in
+    http://*|https://*)
+      exec ${shellQuote(browserLauncherPath)} "$1"
+      ;;
+  esac
+fi
+exec ${shellQuote(realOpenPath)} "$@"
+`;
+  await writeFile(file, script, { mode: 0o700, flag: "wx" });
+  await chmod(file, 0o700);
+  return dir;
 }

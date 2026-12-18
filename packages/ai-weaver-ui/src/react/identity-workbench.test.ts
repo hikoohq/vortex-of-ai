@@ -7,6 +7,7 @@ import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import type { HarnessEntry } from "./harness-manager.js";
 import { IdentityCoreSpecsBar } from "./identity-workbench/IdentityCoreSpecsBar.js";
+import { IdentityDerivedDetail } from "./identity-workbench/IdentityDerivedDetail.js";
 import { IdentityTreeSidebar } from "./identity-workbench/IdentityTreeSidebar.js";
 import { PermissionModeField } from "./identity-workbench/PermissionModeField.js";
 import {
@@ -55,7 +56,7 @@ import {
   upsertWorkbenchSession,
   type WorkbenchTerminalSession,
 } from "../terminal/cli-workbench-model.js";
-import { createI18n, i18n } from "../i18n.js";
+import { createI18n, i18n, tr } from "../i18n.js";
 import { createDialogStack } from "./dialog-stack.js";
 import { formatVortexError } from "./errors.js";
 
@@ -1712,6 +1713,101 @@ describe("IdentityTreeSidebar derived override chips (#287)", () => {
       const overrideRowRule = css.match(/\.sp-idw-override-row\s*\{[^}]*\}/)?.[0] ?? "";
       assert.match(overrideRowRule, /flex-wrap\s*:\s*wrap/);
       assert.equal(/overflow\s*:\s*hidden/.test(overrideRowRule), false);
+    } finally {
+      i18n.set(prev);
+    }
+  });
+
+  it("renders official account hints and disabled button titles across harness states in zh-CN and en", () => {
+    const prev = i18n.get();
+    const noop = () => {};
+    const supportedHarness = makeHarness("codex", "codex-cli", "Codex");
+    const unsupportedHarness = makeHarness("legacy", "legacy-cli", "Legacy");
+    const renderDetail = (harness: string, accountPool: boolean) =>
+      renderToStaticMarkup(
+        createElement(IdentityDerivedDetail, {
+          creating: true,
+          selected: null,
+          draft: {
+            id: "dev",
+            name: "Dev",
+            avatar: "",
+            harness,
+            model: "",
+            reasoningEffort: "",
+            contextWindowTokens: "",
+            supplyMode: "account",
+            accountPool,
+            accountId: "",
+            gateway: "",
+            systemPrompt: "",
+            draftUserTags: [],
+            tools: [],
+          },
+          basicDirty: false,
+          toolsPromptDirty: false,
+          draftChangeToken: 0,
+          saving: false,
+          busyKey: null,
+          checkingAccountId: null,
+          harnesses: [supportedHarness, unsupportedHarness],
+          adaptersByTarget: new Map([
+            ["codex-cli", { targetId: "codex-cli", displayName: "Codex", kind: "cli" }],
+            ["legacy-cli", { targetId: "legacy-cli", displayName: "Legacy", kind: "cli" }],
+          ]),
+          harnessCapabilities: {
+            codex: { modelOverride: true, identityLogin: true, supportedModelProtocols: [] },
+            legacy: { modelOverride: true, identityLogin: false, supportedModelProtocols: [] },
+          },
+          tools: [],
+          gateways: [],
+          gatewaysById: new Map(),
+          accounts: [],
+          accountsById: new Map(),
+          harnessQuotasById: new Map(),
+          allTags: [],
+          isMobile: false,
+          onBack: noop,
+          onCancelCreate: noop,
+          onDraftChange: noop,
+          onCreateSave: noop,
+          onJumpBase: noop,
+          onRefreshAccountStatus: noop,
+          onReloadAccounts: noop,
+          onRefreshCatalog: noop,
+          onCopy: noop,
+          onRemove: noop,
+          onLaunch: noop,
+          onOpenDesktop: noop,
+          onOpenBrowser: noop,
+          onOpenShellDebug: noop,
+        }),
+      );
+    try {
+      for (const locale of ["zh-CN", "en"] as const) {
+        i18n.set(locale);
+        const needHarnessText = tr("shared.identity.accountNeedHarnessHint", "");
+        const unsupportedText = tr("shared.identity.accountUnsupportedHint", "");
+        const sharedText = tr("shared.identity.accountSharedHint", "");
+        assert.ok(needHarnessText.length > 0);
+        assert.ok(unsupportedText.length > 0);
+        assert.ok(sharedText.length > 0);
+
+        for (const pool of [true, false]) {
+          const noHarnessHtml = renderDetail("", pool);
+          assert.ok(noHarnessHtml.includes(needHarnessText));
+          assert.ok(noHarnessHtml.includes(`title="${needHarnessText}"`));
+
+          const unsupportedHtml = renderDetail("legacy", pool);
+          assert.ok(unsupportedHtml.includes(unsupportedText));
+          assert.ok(unsupportedHtml.includes(`title="${unsupportedText}"`));
+
+          const supportedHtml = renderDetail("codex", pool);
+          assert.ok(supportedHtml.includes(sharedText));
+          assert.equal(supportedHtml.includes(needHarnessText), false);
+          assert.equal(supportedHtml.includes(`title="${unsupportedText}"`), false);
+        }
+      }
     } finally {
       i18n.set(prev);
     }

@@ -1097,6 +1097,18 @@ export const DEFAULT_MESSAGES: MessageBundle = {
   "shared.identity.fieldAccount": { "zh-CN": "绑定官方账号", en: "Bound Official Account" },
   "shared.identity.selectAccountPh": { "zh-CN": "选择一个已登录的官方账号…", en: "Choose a managed account…" },
   "shared.identity.addAccountBtn": { "zh-CN": "+ 新增账号", en: "+ Add Account" },
+  "shared.identity.accountNeedHarnessHint": {
+    "zh-CN": "请先在上方选择父级基类引擎，再绑定或新增官方账号。",
+    en: "Select a parent base engine above before binding or adding an official account.",
+  },
+  "shared.identity.accountUnsupportedHint": {
+    "zh-CN": "当前引擎不支持托管官方账号。",
+    en: "This engine does not support managed official accounts.",
+  },
+  "shared.identity.accountSharedHint": {
+    "zh-CN": "官方账号归属父级引擎，同引擎下所有身份及本机入口共用。",
+    en: "Official accounts belong to the parent engine and are shared across its identities and local entries.",
+  },
   "shared.identity.refreshAccountBtn": { "zh-CN": "刷新", en: "Refresh" },
   "shared.identity.manageAccountsBtn": { "zh-CN": "管理账号池", en: "Manage Pool" },
   "shared.identity.fieldGateway": { "zh-CN": "选择模型组", en: "Model Group" },

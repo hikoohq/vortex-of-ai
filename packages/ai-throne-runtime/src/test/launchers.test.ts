@@ -1,13 +1,14 @@
 import * as assert from "node:assert/strict";
 import { createServer } from "node:http";
-import { lstat, writeFile } from "node:fs/promises";
+import { lstat, mkdir, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { delimiter, join } from "node:path";
 import { test } from "node:test";
-import type { HarnessAuthStartOptions, HarnessAuthStartResult, HarnessSubscriptionProfile, RpcCallContext } from "@hikoo-core/ai-law-contracts";
+import type { HarnessAuthStartOptions, HarnessAuthStartResult, HarnessSubscriptionProfile, RpcCallContext, TerminalOpenOptions } from "@hikoo-core/ai-law-contracts";
 import { writeResource } from "@hikoo-core/ai-scroll-spec";
 import { runProcess, type ProcessResult } from "@hikoo-core/ai-tide-core";
-import { isExternalOpenDisabled, openExternalBrowser, writeBrowserLauncher } from "../launchers.js";
+import { isExternalOpenDisabled, openExternalBrowser, writeBrowserLauncher, writeBrowserOpenShimDir } from "../launchers.js";
 import { PlatformAccountGateway } from "../platform-auth.js";
+import { PtyManager } from "../pty-manager.js";
 import { listenLoopback, setTestEnv, temporaryDirectory } from "./daemon-fixture.js";
 import { host, setupSessions } from "./session-fixture.js";
 
@@ -35,8 +36,8 @@ test("isExternalOpenDisabled and openExternalBrowser suppress external launches 
   await openExternalBrowser(url, { env: {}, platform: "win32", run });
   await openExternalBrowser(url, { env: {}, platform: "linux", run });
   assert.deepEqual(run.mock.calls.map(call => call.arguments), [
-    ["open", [...isolatedArgs, url]],
-    ["open", [url]],
+    ["/usr/bin/open", [...isolatedArgs, url]],
+    ["/usr/bin/open", [url]],
     ["rundll32", ["url.dll,FileProtocolHandler", url]],
     ["xdg-open", [url]],
   ]);
@@ -125,4 +126,134 @@ test("HIKOO_DISABLE_EXTERNAL_OPEN makes writeBrowserLauncher an executable no-op
   }
 
   await assert.rejects(lstat(invoked), { code: "ENOENT" });
+});
+
+test("writeBrowserLauncher invokes /usr/bin/open on darwin to prevent PATH shim recursion", {
+  skip: process.platform !== "darwin",
+}, async t => {
+  const privateRoot = await temporaryDirectory(t, "hikoo-launcher-darwin-");
+  const launcher = await writeBrowserLauncher(privateRoot, {
+    isolated: true,
+    browser: "Google Chrome",
+    profilePath: join(privateRoot, "profile"),
+    args: ["-n", "-a", "/Applications/Google Chrome.app", "--args", "--user-data-dir=" + join(privateRoot, "profile")],
+  }, {});
+  assert.ok(launcher);
+  const script = await readFile(launcher, "utf8");
+  assert.ok(script.includes("spawn('/usr/bin/open',"), script);
+  assert.equal(script.includes("spawn('open',"), false);
+});
+
+test("writeBrowserOpenShimDir returns undefined on non-darwin or without a browser launcher", async t => {
+  const privateRoot = await temporaryDirectory(t, "hikoo-shim-noop-");
+  assert.equal(await writeBrowserOpenShimDir(privateRoot, undefined, { platform: "darwin" }), undefined);
+  assert.equal(await writeBrowserOpenShimDir(privateRoot, "", { platform: "darwin" }), undefined);
+  assert.equal(await writeBrowserOpenShimDir(privateRoot, "/tmp/launcher.command", { platform: "linux" }), undefined);
+  assert.equal(await writeBrowserOpenShimDir(privateRoot, "/tmp/launcher.command", { platform: "win32" }), undefined);
+});
+
+test("writeBrowserOpenShimDir intercepts single http(s) URLs and passes everything else through without recursion", {
+  skip: process.platform !== "darwin",
+}, async t => {
+  const root = await temporaryDirectory(t, "hikoo-open-shim-");
+  const privateRoot = join(root, "private");
+  const launcherDir = join(root, "it's a dir");
+  await mkdir(launcherDir, { recursive: true, mode: 0o700 });
+  const fakeLauncher = join(launcherDir, "browser launcher.command");
+  const fakeRealOpen = join(root, "fake-real-open");
+  const launcherLog = join(root, "launcher.log");
+  const realOpenLog = join(root, "real-open.log");
+
+  await writeFile(fakeLauncher, `#!/bin/sh\nprintf '%s\\n' "$*" >> ${JSON.stringify(launcherLog)}\n`, { mode: 0o700 });
+  await writeFile(fakeRealOpen, `#!/bin/sh\nprintf '%s\\n' "$#|$*" >> ${JSON.stringify(realOpenLog)}\n`, { mode: 0o700 });
+
+  const defaultShimDir = await writeBrowserOpenShimDir(privateRoot, fakeLauncher);
+  assert.ok(defaultShimDir);
+  const defaultScript = await readFile(join(defaultShimDir, "open"), "utf8");
+  assert.ok(defaultScript.includes("exec '/usr/bin/open' \"$@\""), defaultScript);
+  await rm(defaultShimDir, { recursive: true, force: true });
+
+  const shimDir = await writeBrowserOpenShimDir(privateRoot, fakeLauncher, { realOpenPath: fakeRealOpen });
+  assert.ok(shimDir);
+  assert.equal((await lstat(join(shimDir, "open"))).mode & 0o777, 0o700);
+  const env = { ...process.env, PATH: shimDir + delimiter + (process.env.PATH ?? "") };
+  const invokeOpen = (...args: string[]) => runProcess("/bin/sh", ["-c", 'open "$@"', "sh", ...args], { env, timeoutMs: 4_000 });
+
+  // 1) Single http/https URL -> isolated launcher, zero calls to real open
+  assert.equal((await invokeOpen("https://example.invalid/oauth?a=1&b=2")).code, 0);
+  assert.equal((await invokeOpen("http://127.0.0.1:4321/callback")).code, 0);
+  assert.equal(await readFile(launcherLog, "utf8"), "https://example.invalid/oauth?a=1&b=2\nhttp://127.0.0.1:4321/callback\n");
+  await assert.rejects(lstat(realOpenLog), { code: "ENOENT" });
+
+  // 2) Non-URL / multi-arg / 0-arg -> passthrough to realOpenPath
+  assert.equal((await invokeOpen("-a", "Finder", "/tmp")).code, 0);
+  assert.equal((await invokeOpen("/tmp")).code, 0);
+  assert.equal((await invokeOpen("https://a.invalid", "https://b.invalid")).code, 0);
+  assert.equal((await invokeOpen("file:///tmp/report.html")).code, 0);
+  assert.equal((await invokeOpen()).code, 0);
+  assert.equal(
+    await readFile(realOpenLog, "utf8"),
+    "3|-a Finder /tmp\n1|/tmp\n2|https://a.invalid https://b.invalid\n1|file:///tmp/report.html\n0|\n",
+  );
+  assert.equal(await readFile(launcherLog, "utf8"), "https://example.invalid/oauth?a=1&b=2\nhttp://127.0.0.1:4321/callback\n");
+});
+
+test("terminal login and identity openTerminal prepend open shim dir to PATH and remove it on cleanup", {
+  skip: process.platform !== "darwin",
+}, async t => {
+  setTestEnv(t, "HIKOO_DISABLE_EXTERNAL_OPEN", "1");
+  const { home, privateRoot, adapter, core, confirm } = await setupSessions(t, undefined, undefined, "fake-cli");
+  await confirm();
+  await writeResource(home, "identity", "saved", { harness: "local" });
+
+  const calls: Array<{ env?: Record<string, string>; onExit?: (event: { exitCode: number }) => void }> = [];
+  let shouldThrow = false;
+  let nextTerminalId = 0;
+  t.mock.method(PtyManager.prototype, "open", async (options: TerminalOpenOptions, onExit?: (event: { exitCode: number }) => void) => {
+    if (shouldThrow) throw new Error("pty failed");
+    calls.push({ env: options.env, onExit });
+    return { terminalId: `term-${++nextTerminalId}` };
+  });
+  t.mock.method(PtyManager.prototype, "kill", async () => {});
+
+  // 1) HarnessAccountManager kind === "terminal" flow under HIKOO_DISABLE_EXTERNAL_OPEN=1
+  let flowSeq = 0;
+  Object.assign(adapter, {
+    authStart: async (): Promise<HarnessAuthStartResult> => ({ flowId: `term-flow-${++flowSeq}`, kind: "terminal" }),
+    authCancel: async () => ({ cancelled: true }),
+  });
+  await core("harnessAccounts.create", { id: "work", targetId: adapter.targetId, label: "Work" });
+  await core("harnessAccounts.auth.start", { accountId: "work", method: "terminal" });
+  const authCall = calls.at(-1);
+  assert.ok(authCall?.env?.BROWSER);
+  const authShimDir = authCall.env.PATH?.split(delimiter)[0];
+  assert.ok(authShimDir && authShimDir.startsWith(join(privateRoot, "launchers", "open-shim-")), authShimDir);
+  assert.ok((await lstat(join(authShimDir, "open"))).isFile());
+  assert.equal((await runProcess("/bin/sh", ["-c", 'open "https://example.invalid/auth"'], { env: authCall.env, timeoutMs: 4_000 })).code, 0);
+
+  await core("harnessAccounts.auth.cancel", { accountId: "work" });
+  await assert.rejects(lstat(authCall.env.BROWSER), { code: "ENOENT" });
+  await assert.rejects(lstat(authShimDir), { code: "ENOENT" });
+
+  // 2) Locations.openTerminal embedded success + exit cleanup
+  const opened = await core<{ opened: boolean; mode: string }>("locations.openTerminal", { identity: "saved" });
+  assert.deepEqual([opened.opened, opened.mode], [true, "embedded"]);
+  const locCall = calls.at(-1);
+  assert.ok(locCall?.env?.BROWSER);
+  const locShimDir = locCall.env.PATH?.split(delimiter)[0];
+  assert.ok(locShimDir && locShimDir.startsWith(join(privateRoot, "launchers", "open-shim-")), locShimDir);
+  assert.equal((await runProcess("/bin/sh", ["-c", 'open "https://example.invalid/ide"'], { env: locCall.env, timeoutMs: 4_000 })).code, 0);
+  locCall.onExit?.({ exitCode: 0 });
+  for (let i = 0; i < 40; i++) {
+    const exists = await lstat(locShimDir).then(() => true, () => false);
+    if (!exists) break;
+    await new Promise(resolve => setTimeout(resolve, 25));
+  }
+  await assert.rejects(lstat(locCall.env.BROWSER), { code: "ENOENT" });
+  await assert.rejects(lstat(locShimDir), { code: "ENOENT" });
+
+  // 3) Locations.openTerminal error path leaves no leftover launcher or shim dir
+  shouldThrow = true;
+  await assert.rejects(core("locations.openTerminal", { identity: "saved" }), /pty failed/);
+  assert.deepEqual(await readdir(join(privateRoot, "launchers")), []);
 });

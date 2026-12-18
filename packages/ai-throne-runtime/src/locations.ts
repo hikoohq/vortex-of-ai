@@ -10,7 +10,7 @@ import { buildIsolatedEnv, findPathExecutables, runProcess } from "@hikoo-core/a
 import { ensureSessionProfile, sessionProfile, type Services } from "./session-helpers.js";
 import { ensureMemberDirectory, existingLocation, memberWorkspace, workspaceMember } from "./session-records.js";
 
-import { openExternalBrowser, planBrowser, writeBrowserLauncher, writeLauncher } from "./launchers.js";
+import { openExternalBrowser, planBrowser, writeBrowserLauncher, writeBrowserOpenShimDir, writeLauncher } from "./launchers.js";
 import type { HarnessAccountManager } from "./harness-accounts.js";
 import type { EmbeddedTerminals } from "./pty-manager.js";
 import { terminalPlatformUnsupported } from "./pty-session.js";
@@ -239,16 +239,28 @@ export class Locations {
     }
     const shell = process.env.SHELL ?? (await findPathExecutables(["zsh", "bash", "sh"]))[0];
     if (!shell) throw failedPrecondition("No interactive shell is available.");
-    let browserFile: string | undefined, isolated: boolean | undefined;
+    let browserFile: string | undefined, browserOpenShimDir: string | undefined, isolated: boolean | undefined;
+    const cleanBrowser = async () => {
+      try { if (browserFile) await rm(browserFile, { force: true }); }
+      finally { if (browserOpenShimDir) await rm(browserOpenShimDir, { recursive: true, force: true }); }
+    };
     if (location.identity) {
-      const browser = await planBrowser(this.home, location.identity.id); isolated = browser.isolated;
-      browserFile = await writeBrowserLauncher(this.privateRoot, browser);
-      if (browserFile) env.BROWSER = browserFile;
+      try {
+        const browser = await planBrowser(this.home, location.identity.id); isolated = browser.isolated;
+        browserFile = await writeBrowserLauncher(this.privateRoot, browser);
+        if (browserFile) {
+          env.BROWSER = browserFile;
+          browserOpenShimDir = await writeBrowserOpenShimDir(this.privateRoot, browserFile);
+          if (browserOpenShimDir) env.PATH = browserOpenShimDir + delimiter + env.PATH;
+        }
+      } catch (error) {
+        await cleanBrowser();
+        throw error;
+      }
     }
     const shellEnv = location.isolatedLogin ? buildIsolatedEnv(process.env, env) : env;
     delete shellEnv.ELECTRON_RUN_AS_NODE;
     const warnings = isolated === false ? [{ code: "BROWSER_NOT_ISOLATED" }] : [];
-    const cleanBrowser = async () => { if (browserFile) await rm(browserFile, { force: true }); };
     if (mode !== "external" && this.terminals?.pty.supported && this.terminals.shellOnline()) {
       try {
         const { terminalId } = await this.terminals.pty.open({
@@ -261,18 +273,24 @@ export class Locations {
         throw error;
       }
     }
-    const file = await writeLauncher(this.privateRoot, `const {spawn} = require('node:child_process');
+    let file: string | undefined;
+    try {
+      file = await writeLauncher(this.privateRoot, `const {spawn} = require('node:child_process');
 const {rm} = require('node:fs/promises');
 const env = {...${location.isolatedLogin ? "{TERM: process.env.TERM || 'xterm-256color'}" : "process.env"},...${JSON.stringify(shellEnv)}}; delete env.ELECTRON_RUN_AS_NODE;
 const child = spawn(${JSON.stringify(shell)}, ['-i'], {stdio:'inherit', cwd:${JSON.stringify(location.cwd)}, env});
-const cleanup = async () => {for (const file of [process.argv[1],${JSON.stringify(browserFile ?? null)}].filter(Boolean)) await rm(file,{force:true});};
+const cleanup = async () => {for (const target of [process.argv[1],${JSON.stringify(browserFile ?? null)},${JSON.stringify(browserOpenShimDir ?? null)}].filter(Boolean)) await rm(target,{recursive:true,force:true});};
 child.on('error', e => {console.error(e.message); process.exitCode=1; void cleanup();});
 child.on('exit', code => {process.exitCode=code || 0; void cleanup();});\n`);
-    const result = await runProcess("open", ["-a", "Terminal", file]);
-    if (result.code !== 0) {
-      await rm(file, { force: true }); await cleanBrowser();
-      throw failedPrecondition("Could not open the system terminal.");
+      const result = await runProcess("open", ["-a", "Terminal", file]);
+      if (result.code !== 0) {
+        throw failedPrecondition("Could not open the system terminal.");
+      }
+      return { opened: true as const, mode: "external" as const, warnings };
+    } catch (error) {
+      if (file) await rm(file, { force: true });
+      await cleanBrowser();
+      throw error;
     }
-    return { opened: true as const, mode: "external" as const, warnings };
   }
 }

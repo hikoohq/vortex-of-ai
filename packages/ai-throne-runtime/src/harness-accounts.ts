@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { lstat, rm } from "node:fs/promises";
-import { dirname, join } from "node:path";
+import { delimiter, dirname, join } from "node:path";
 import {
   DETAIL_CODES, HARNESS_AUTH_FLOW_KINDS, alreadyExists, busy, failedPrecondition, invalidArgument, isValidAccountFingerprint, isVortexError,
   notFound, notSupported, resolveHarnessAccountPool, unavailable,
@@ -15,7 +15,7 @@ import {
   buildIsolatedEnv, isPathWithin, KeyedSerialQueue, parseWithSchema, readJsonFile,
   SerialQueue, hikooIdSchema, writeJsonAtomic, z,
 } from "@hikoo-core/ai-tide-core";
-import { openExternalBrowser, planBrowser, writeBrowserLauncher } from "./launchers.js";
+import { openExternalBrowser, planBrowser, writeBrowserLauncher, writeBrowserOpenShimDir } from "./launchers.js";
 import { ensureMemberDirectory } from "./session-records.js";
 import { openAuthTerminal } from "./terminal-auth.js";
 import type { EmbeddedTerminals } from "./pty-manager.js";
@@ -60,6 +60,7 @@ type Flow = Available & {
   timer?: ReturnType<typeof setTimeout>;
   off?: () => void;
   browser?: string;
+  browserOpenShimDir?: string;
   terminal?: (stop: boolean) => Promise<void>;
   finish?: Promise<void>;
 };
@@ -547,8 +548,17 @@ export class HarnessAccountManager {
         result.warnings = [{ code: "BROWSER_NOT_ISOLATED" }];
       }
     } else if (!flow.finish && kind === "terminal") {
+      flow.browserOpenShimDir = await writeBrowserOpenShimDir(privateRoot, flow.browser);
+      const basePath = environment.env?.PATH ?? process.env.PATH ?? "";
+      const terminalEnv = buildIsolatedEnv(process.env, {
+        ...environment.env,
+        BROWSER: flow.browser,
+        ...(flow.browserOpenShimDir
+          ? { PATH: basePath ? `${flow.browserOpenShimDir}${delimiter}${basePath}` : flow.browserOpenShimDir }
+          : {}),
+      });
       flow.terminal = await openAuthTerminal(privateRoot, installation.entryPath,
-        buildIsolatedEnv(process.env, { ...environment.env, BROWSER: flow.browser }),
+        terminalEnv,
         success => { void this.finish(flow, success ? "completed" : "failed", success ? undefined : "LOGIN_FAILED").catch(() => {}); },
         this.options.terminals, terminalArgs);
     }
@@ -581,7 +591,10 @@ export class HarnessAccountManager {
     } finally {
       try {
         try { await flow.terminal?.(state === "cancelled"); }
-        finally { if (flow.browser) await rm(flow.browser, { force: true }); }
+        finally {
+          try { if (flow.browser) await rm(flow.browser, { force: true }); }
+          finally { if (flow.browserOpenShimDir) await rm(flow.browserOpenShimDir, { recursive: true, force: true }); }
+        }
       } finally {
         this.flows.delete(account.id);
         this.emit(account, "auth-changed", authState, reason);
