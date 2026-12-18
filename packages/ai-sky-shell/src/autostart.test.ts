@@ -8,7 +8,10 @@ import { dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { promisify } from "node:util";
+import { findErrorEntry } from "@hikoo-core/ai-law-contracts";
 import { DesktopAutostart, isAutostartAllowed, waitForDaemonRestartExit } from "./autostart.js";
+
+const stoppingError = { code: "FAILED_PRECONDITION", details: { code: "DAEMON_STOPPING" } };
 
 async function fixture(t: TestContext) {
   const root = await realpath(await mkdtemp(join(process.cwd(), ".autostart-")));
@@ -36,16 +39,24 @@ async function fixture(t: TestContext) {
 }
 
 async function installedLaunchAgent(t: TestContext, options: ConstructorParameters<typeof DesktopAutostart>[4]) {
-  const { defaultHome } = await fixture(t);
+  const { defaultHome, agents } = await fixture(t);
   const runtime = join(defaultHome, "runtime");
   const lock = join(runtime, "daemon.lock"), discovery = join(runtime, "daemon.json");
+  const label = "com.hikoohq.throne." + createHash("sha256").update(defaultHome).digest("hex").slice(0, 12);
   await mkdir(runtime, { recursive: true });
   const command = t.mock.fn(async (_file: string, _args: string[]) => ({ stdout: "" }));
   const startup = new DesktopAutostart(defaultHome, process.execPath, command, "darwin", { pollMs: 1, ...options });
   t.mock.method(startup, "allowed", async () => true);
   await startup.ensure();
   command.mock.resetCalls();
-  return { lock, discovery, startup, command };
+  return { lock, discovery, plist: join(agents, label + ".plist"), startup, command };
+}
+
+async function writeLegacyLaunchAgent(plist: string) {
+  const exitTimeOut = /<key>\s*ExitTimeOut\s*<\/key>\s*<integer>\s*8\s*<\/integer>/;
+  const current = await readFile(plist, "utf8");
+  assert.match(current, exitTimeOut);
+  await writeFile(plist, current.replace(exitTimeOut, ""));
 }
 
 test("isolated and opted-out homes never register or persist an autostart preference", async t => {
@@ -135,7 +146,7 @@ test("refresh reloads the current executable without enabling opted-out preferen
     const executable = platform === "linux" ? "/opt/new application/Hikoo" : join(osHome, "new application", "Hikoo");
     const command = t.mock.fn(async (_file: string, args: string[]) =>
       ({ stdout: args[0] === "list" ? '  "PID" = 1234;' : "" }));
-    const startup = new DesktopAutostart(defaultHome, executable, command, platform);
+    const startup = new DesktopAutostart(defaultHome, executable, command, platform, { isProcessAlive: () => false });
     // The fixture can live on a mounted build volume. Admission has its own test.
     if (platform === "darwin") t.mock.method(startup, "allowed", async () => true);
     await startup.refreshService();
@@ -169,11 +180,12 @@ test("refresh waits for the old LaunchAgent daemon lock before bootstrapping", {
   skip: !process.getuid, timeout: 3_000,
 }, async t => {
   const { defaultHome } = await fixture(t);
+  const pid = 1234;
   const lock = join(defaultHome, "runtime", "daemon.lock");
   const discovery = join(dirname(lock), "daemon.json");
   await mkdir(dirname(lock), { recursive: true });
-  await writeFile(lock, JSON.stringify({ pid: process.pid, token: "old" }));
-  await writeFile(discovery, JSON.stringify({ pid: process.pid }));
+  await writeFile(lock, JSON.stringify({ pid, token: "old" }));
+  await writeFile(discovery, JSON.stringify({ pid }));
 
   let release: Promise<void> | undefined;
   const command = t.mock.fn(async (_file: string, args: string[]) => {
@@ -182,9 +194,11 @@ test("refresh waits for the old LaunchAgent daemon lock before bootstrapping", {
       release = delay(75).then(() => rm(lock));
     }
     if (args[0] === "bootstrap") assert.equal(existsSync(lock), false);
-    return { stdout: args[0] === "list" ? `  "PID" = ${process.pid};` : "" };
+    return { stdout: args[0] === "list" ? `  "PID" = ${pid};` : "" };
   });
-  const startup = new DesktopAutostart(defaultHome, process.execPath, command, "darwin");
+  const startup = new DesktopAutostart(defaultHome, process.execPath, command, "darwin", {
+    isProcessAlive: candidate => candidate === pid && existsSync(lock),
+  });
   t.mock.method(startup, "allowed", async () => true);
   try {
     await startup.refreshService();
@@ -209,6 +223,64 @@ test("refresh bootstraps a LaunchAgent without a PID while an unrelated daemon h
   t.mock.method(startup, "allowed", async () => true);
   await startup.refreshService();
   assert.deepEqual(command.mock.calls.slice(-2).map(({ arguments: [, args] }) => args[0]), ["bootout", "bootstrap"]);
+});
+
+test("upgrading a legacy LaunchAgent waits for the old PID even after its lock disappears", {
+  skip: !process.getuid, timeout: 3_000,
+}, async t => {
+  for (const exits of [true, false]) await t.test(exits ? "old PID exits" : "old PID outlives the budget", async t => {
+    const pid = 1234;
+    let running = true, exited: Promise<void> | undefined;
+    const { command, startup, lock, plist } = await installedLaunchAgent(t, {
+      exitTimeoutMs: 80, isProcessAlive: candidate => candidate === pid && running,
+    });
+    await writeLegacyLaunchAgent(plist);
+    await writeFile(lock, JSON.stringify({ pid, token: "old" }));
+    command.mock.mockImplementation(async (_file, [action]) => {
+      if (action === "bootout") {
+        await rm(lock);
+        if (exits) exited = delay(20).then(() => { running = false; });
+      }
+      if (action === "bootstrap") assert.equal(running, false);
+      return { stdout: action === "list" ? `  "PID" = ${pid};` : "" };
+    });
+
+    try {
+      if (exits) await startup.ensure();
+      else await assert.rejects(startup.ensure(), stoppingError);
+      assert.equal(command.mock.calls.at(-1)?.arguments[1][0], exits ? "bootstrap" : "bootout");
+    } finally { await exited; }
+  });
+});
+
+test("upgrading a legacy LaunchAgent preserves a healthy replacement PID", {
+  skip: !process.getuid, timeout: 3_000,
+}, async t => {
+  const oldPid = 1234, newPid = 2345;
+  const { command, startup, lock, discovery, plist } = await installedLaunchAgent(t, {
+    isProcessAlive: pid => pid === oldPid || pid === newPid,
+  });
+  const record = (pid: number) => JSON.stringify({ pid });
+  await writeLegacyLaunchAgent(plist);
+  await Promise.all([writeFile(lock, record(oldPid)), writeFile(discovery, record(oldPid))]);
+  let lists = 0;
+  command.mock.mockImplementation(async (_file, [action]) => {
+    if (action === "list") {
+      if (++lists === 1) return { stdout: `  "PID" = ${oldPid};` };
+      if (lists === 2) await Promise.all([writeFile(lock, record(newPid)), writeFile(discovery, record(newPid))]);
+      return { stdout: `  "PID" = ${newPid};` };
+    }
+    assert.notEqual(action, "bootout");
+    assert.notEqual(action, "bootstrap");
+    return { stdout: "" };
+  });
+  await startup.ensure();
+  assert.equal(JSON.parse(await readFile(lock, "utf8")).pid, newPid);
+});
+
+test("DAEMON_STOPPING is registered and admitted by desktop startup", async () => {
+  assert.deepEqual(findErrorEntry("DAEMON_STOPPING"), { code: "DAEMON_STOPPING", ref: "AP-1137", categories: ["FAILED_PRECONDITION"], retryable: true });
+  assert.match(await readFile(new URL("../desktop/main.mjs", import.meta.url), "utf8"), /startupCodes\s*=\s*new Set\s*\(\s*\[[^\]]*["']DAEMON_STOPPING["']/);
 });
 
 test("Windows retries registration with the new executable after a failed lock wait", async t => {
@@ -257,11 +329,12 @@ test("ensure reloads a changed definition and uses the daemon entry from the tar
     let listedPid = 1234;
     const command = t.mock.fn(async (_file: string, args: string[]) =>
       ({ stdout: args[0] === "list" ? `  "PID" = ${listedPid};` : "" }));
-    const previous = new DesktopAutostart(defaultHome, join(osHome, "previous", "Hikoo"), command, platform);
+    const previous = new DesktopAutostart(defaultHome, join(osHome, "previous", "Hikoo"), command, platform, { isProcessAlive: () => false });
     if (platform === "darwin") t.mock.method(previous, "allowed", async () => true);
     await previous.ensure();
     command.mock.resetCalls();
-    const current = new DesktopAutostart(defaultHome, executable, command, platform);
+    const activePid = 2345;
+    const current = new DesktopAutostart(defaultHome, executable, command, platform, { isProcessAlive: pid => pid === activePid });
     if (platform === "darwin") t.mock.method(current, "allowed", async () => true);
     await current.ensure();
     const actions = command.mock.calls.map(({ arguments: [, args] }) => args[0] === "--user" ? args[1] : args[0]);
@@ -285,9 +358,9 @@ test("ensure reloads a changed definition and uses the daemon entry from the tar
     const discovery = join(dirname(lock), "daemon.json");
     if (platform === "darwin") {
       await mkdir(dirname(lock), { recursive: true });
-      await writeFile(lock, JSON.stringify({ pid: process.pid, token: "active" }));
-      await writeFile(discovery, JSON.stringify({ pid: process.pid }));
-      listedPid = process.pid;
+      await writeFile(lock, JSON.stringify({ pid: activePid, token: "active" }));
+      await writeFile(discovery, JSON.stringify({ pid: activePid }));
+      listedPid = activePid;
     }
     await current.ensure();
     if (platform === "darwin") await Promise.all([rm(lock), rm(discovery)]);
@@ -343,6 +416,15 @@ test("ensure starts an idle LaunchAgent or recovers a stale listing after the lo
     });
     await startup.ensure();
     assert.deepEqual(command.mock.calls.slice(-2).map(({ arguments: [, args] }) => args[0]), ["bootout", "bootstrap"]);
+  });
+
+  await t.test("bootout times out while the old PID remains alive", async t => {
+    const { command, startup } = await installedLaunchAgent(t, {
+      lockGraceMs: 0, exitTimeoutMs: 0, isProcessAlive: candidate => candidate === pid,
+    });
+    command.mock.mockImplementation(async (_file, args) => ({ stdout: args[0] === "list" ? `  "PID" = ${pid};` : "" }));
+    await assert.rejects(startup.ensure(), stoppingError);
+    assert.equal(command.mock.calls.at(-1)?.arguments[1][0], "bootout");
   });
 
   await t.test("lock grace elapsed with an exited PID still listed", async t => {

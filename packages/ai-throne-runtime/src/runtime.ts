@@ -45,6 +45,7 @@ export interface ThroneRuntimeOptions {
   beforeStart?: (manifest: PluginManifest) => Promise<void> | void;
   idleTimeoutMs?: number;
   adapterIdleTimeoutMs?: number;
+  stopTimeoutMs?: number;
   canReclaim?: (manifest: PluginManifest, instance: PluginInstance) => Promise<boolean> | boolean;
 }
 
@@ -93,6 +94,7 @@ export class ThroneRuntime {
   private readonly eventListeners = new Map<string, Set<(payload: unknown, owner?: string) => void>>();
   private readonly loggerFactory: (pluginId: string) => PluginLogger;
   private initialized = false;
+  private stoppingAll = false;
   private readonly publishEvent: ThroneRuntimeOptions["publishEvent"];
   private readonly beforeStart: ThroneRuntimeOptions["beforeStart"];
 
@@ -189,6 +191,7 @@ export class ThroneRuntime {
   }
 
   async start(pluginId: string): Promise<PluginStatus> {
+    if (this.stoppingAll) throw unavailable("Runtime is stopping.");
     this.rejectChannelSwitch(pluginId);
     const entry = this.plugins.get(pluginId);
     if (!entry) {
@@ -206,6 +209,7 @@ export class ThroneRuntime {
   }
 
   private async startEntry(entry: RegisteredPlugin): Promise<PluginStatus> {
+    if (this.stoppingAll) throw unavailable("Runtime is stopping.");
     const pluginId = entry.manifest.id;
     if (entry.disabled) throw forbidden("Community plugin is disabled.", { code: "PLUGIN_REVOKED" });
     if (entry.state === "running") {
@@ -267,7 +271,7 @@ export class ThroneRuntime {
     await entry.lifecycle.run(() => this.stopEntry(entry));
   }
 
-  private async stopEntry(entry: RegisteredPlugin): Promise<void> {
+  private async stopEntry(entry: RegisteredPlugin, allowTimeout = false): Promise<void> {
     this.clearIdle(entry);
     if (entry.state === "stopped" && !entry.active && !entry.instance) return;
     const pluginId = entry.manifest.id;
@@ -279,8 +283,22 @@ export class ThroneRuntime {
     // disposal never blocks or skips invalidation, and late onExit subscribers observe it immediately.
     this.notifyInstanceExit(active);
     try {
-      if (instance?.dispose) {
+      if (!instance?.dispose) return;
+      if (!allowTimeout) {
         await instance.dispose();
+        return;
+      }
+      const disposing = Promise.resolve(instance.dispose());
+      const timeoutMs = this.options.stopTimeoutMs ?? 6_000;
+      const timeout = new AbortController();
+      const timedOut = Symbol();
+      try {
+        if (await Promise.race([disposing, delay(timeoutMs, timedOut, { signal: timeout.signal, ref: false })]) === timedOut) {
+          void disposing.catch(() => undefined);
+          this.loggerFactory(pluginId).warn("Plugin disposal timed out.", { timeoutMs });
+        }
+      } finally {
+        timeout.abort();
       }
     } finally {
       entry.state = "stopped";
@@ -290,14 +308,21 @@ export class ThroneRuntime {
   }
 
   async stopAll(): Promise<void> {
-    const ids = Array.from(this.plugins.keys()).reverse();
-    for (const pluginId of ids) {
-      await this.stop(pluginId).catch(() => undefined);
+    this.stoppingAll = true;
+    try {
+      const entries = [...this.plugins.values(), ...this.retired, ...this.communitySessions];
+      const results = await Promise.allSettled(entries.map(entry => {
+        entry.starting = undefined;
+        return entry.lifecycle.run(() => this.stopEntry(entry, true));
+      }));
+      for (const [index, result] of results.entries()) {
+        if (result.status === "rejected") this.loggerFactory(entries[index].manifest.id).warn("Plugin stop failed.", { error: result.reason });
+      }
+      this.retired.clear();
+      this.communitySessions.clear();
+    } finally {
+      this.stoppingAll = false;
     }
-    await Promise.allSettled([...this.retired].map(entry => entry.lifecycle.run(() => this.stopEntry(entry))));
-    await Promise.allSettled([...this.communitySessions].map(entry => entry.lifecycle.run(() => this.stopEntry(entry))));
-    this.retired.clear();
-    this.communitySessions.clear();
   }
 
   touchIdle(pluginId: string): void {
@@ -355,6 +380,7 @@ export class ThroneRuntime {
   }
 
   private async leaseEntry(entry: RegisteredPlugin, start: () => Promise<PluginStatus>) {
+    if (this.stoppingAll) throw unavailable("Runtime is stopping.");
     entry.users++;
     this.clearIdle(entry);
     const releaseUse = () => {

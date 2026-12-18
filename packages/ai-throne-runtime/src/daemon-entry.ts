@@ -2,7 +2,7 @@ import { spawn } from "node:child_process";
 import { readFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 import { ensureMacLoginShellPath, redactLogText, hikooEnv } from "@hikoo-core/ai-tide-core";
-import { startThroneDaemon } from "./daemon.js";
+import { attachDaemonShutdown, startThroneDaemon } from "./daemon.js";
 import { servicePaths } from "./local-security.js";
 import { configureProcessLogFile, defaultLogger, setProcessLogBatching } from "./plugin-logger.js";
 
@@ -36,18 +36,15 @@ const { home, privateRoot } = await servicePaths(argument("--hikoo-home"));
 configureProcessLogFile(privateRoot);
 await ensureMacLoginShellPath();
 const adapterPackages = hikooEnv.adapterPackages || undefined;
+let shutdown: ReturnType<typeof attachDaemonShutdown> | undefined;
 const daemon = await startThroneDaemon({
   home,
   version: process.env.HIKOO_APP_VERSION?.trim() || await readPackagedDesktopVersion(),
   adapterPackages: adapterPackages?.split(",").map((s) => s.trim()).filter(Boolean),
+  onStopping: () => shutdown?.onStopping(),
 });
 if (daemon) {
-  const stop = () => {
-    setProcessLogBatching(false);
-    void daemon.stop();
-  };
-  process.once("SIGTERM", stop);
-  process.once("SIGINT", stop);
+  shutdown = attachDaemonShutdown(daemon);
   setProcessLogBatching(true);
   if (process.argv.includes("--throne-service")) {
     const env = { ...process.env };
@@ -59,6 +56,5 @@ if (daemon) {
     child.unref();
   }
   await daemon.closed;
-  setProcessLogBatching(false);
-  process.exit(0);
+  shutdown.finish();
 }

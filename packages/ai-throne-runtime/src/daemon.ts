@@ -57,8 +57,9 @@ import { PtyManager } from "./pty-manager.js";
 import type { TerminalPeer } from "./pty-session.js";
 import { createSecretaryDelegate } from "./secretary-delegate.js";
 import { usageDirectories } from "./usage-dirs.js";
-import { defaultLogger, withRpcInternalLogging } from "./plugin-logger.js";
+import { defaultLogger, setProcessLogBatching, withRpcInternalLogging } from "./plugin-logger.js";
 
+const DEFAULT_DAEMON_SHUTDOWN_TIMEOUT_MS = 8_000;
 const MAX_SOCKET_BACKLOG_BYTES = 4 * 1024 * 1024;
 const DROPPABLE_HARNESS_EVENT_TYPES = new Set(["text-delta", "reasoning-delta"]);
 const isPlatformAccountEvent = (topic: string) =>
@@ -90,11 +91,53 @@ async function removeIfOwnedJson(file: string, matches: (data: Record<string, un
   }
 }
 
+export function attachDaemonShutdown(daemon: { stop(): Promise<void> }, {
+  signals = process,
+  timeoutMs = DEFAULT_DAEMON_SHUTDOWN_TIMEOUT_MS,
+  logger = defaultLogger("daemon"),
+  exit = code => process.exit(code),
+}: {
+  signals?: Pick<NodeJS.EventEmitter, "on">;
+  timeoutMs?: number;
+  logger?: Pick<ReturnType<typeof defaultLogger>, "warn" | "error">;
+  exit?: (code: number) => void;
+} = {}) {
+  let finished = false;
+  let timer: NodeJS.Timeout | undefined;
+
+  function onStopping() {
+    if (timer || finished) return;
+    setProcessLogBatching(false);
+    // Keep the process alive if shutdown is waiting on a promise with no active handles.
+    timer = setTimeout(() => {
+      logger.warn("Daemon shutdown timed out.", { timeoutMs });
+      finish();
+    }, timeoutMs);
+  }
+
+  function onSignal() {
+    onStopping();
+    void daemon.stop().catch(error => logger.error("Could not stop the daemon.", { error }));
+  }
+
+  function finish() {
+    if (finished) return;
+    finished = true;
+    clearTimeout(timer);
+    setProcessLogBatching(false);
+    exit(0);
+  }
+
+  signals.on("SIGTERM", onSignal);
+  signals.on("SIGINT", onSignal);
+  return { onStopping, finish };
+}
+
 export async function startThroneDaemon(
   options: { home?: string; officialKey?: string; adapterPackages?: string[];
     version?: string;
     revocationAuthority?: string; marketOrigin?: string; openMarketBrowser?: (url: string) => Promise<void>;
-    idleTimeoutMs?: number; adapterIdleTimeoutMs?: number } = {},
+    idleTimeoutMs?: number; adapterIdleTimeoutMs?: number; onStopping?: () => void } = {},
 ) {
   const rpcLogger = defaultLogger("daemon");
   const version = semver.valid(options.version?.trim() || process.env.HIKOO_APP_VERSION?.trim()) ?? undefined;
@@ -216,6 +259,7 @@ export async function startThroneDaemon(
   let stopping: Promise<void> | undefined;
   const stop = () =>
     (stopping ??= (async () => {
+      options.onStopping?.();
       unwatch?.();
       hostMcp?.dispose();
       for (const s of connections) s.end();
@@ -229,6 +273,9 @@ export async function startThroneDaemon(
             finally { await chase.shutdown(); }
           } finally { await resources?.dispose(); }
         } finally { await memberKeys?.close(); }
+      } catch (error) {
+        rpcLogger.error("Could not stop the daemon.", { error });
+        throw error;
       } finally {
         try { await runtime.stopAll(); }
         finally { await lock.close(); acknowledgeStop(); }
@@ -703,7 +750,7 @@ export async function startThroneDaemon(
         "daemon.shutdown",
         () => {
           emit("daemon.quitting", {});
-          setImmediate(() => void stop());
+          setImmediate(() => { void stop().catch(error => rpcLogger.error("Could not stop the daemon.", { error })); });
           return true;
         },
         true,

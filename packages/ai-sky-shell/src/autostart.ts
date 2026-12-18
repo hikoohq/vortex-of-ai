@@ -14,8 +14,9 @@ const exec = promisify(execFile);
 type CommandError = { code?: number | string; stderr?: string };
 const isMissingLaunchAgent = ({ code, stderr }: CommandError) =>
   code === 3 || code === 113 || /Could not find (?:specified )?service|No such process/i.test(stderr ?? "");
-const defaultExitTimeoutMs = 5_000;
+const defaultExitTimeoutMs = 15_000;
 const defaultPollMs = 50;
+const daemonStillStopping = () => failedPrecondition("Hikoo 后台服务仍在退出，请稍后重试。", { code: "DAEMON_STOPPING" });
 const validPid = (value: unknown): value is number => typeof value === "number" && Number.isInteger(value) && value > 0;
 const xml = (s: string) =>
   s.replace(
@@ -319,9 +320,14 @@ export class DesktopAutostart {
   }
 
   private async waitForStoppedDaemon(expectedPid?: number) {
+    const { exitTimeoutMs = defaultExitTimeoutMs, pollMs = defaultPollMs, isProcessAlive: alive = isProcessAlive } = this.options;
     const lock = join(this.home, "runtime", "daemon.lock");
-    if (!await waitForDaemonLockRelease(lock, { timeoutMs: 10_000, expectedPid }))
-      throw failedPrecondition("Hikoo 后台服务仍在退出，请稍后重试。");
+    const deadline = performance.now() + exitTimeoutMs;
+    if (!await waitForDaemonLockRelease(lock, { timeoutMs: exitTimeoutMs, pollMs, expectedPid, isProcessAlive: alive }))
+      throw daemonStillStopping();
+    if (validPid(expectedPid) && !await waitForProcessExit(expectedPid, {
+      timeoutMs: Math.max(0, deadline - performance.now()), pollMs, isProcessAlive: alive,
+    })) throw daemonStillStopping();
   }
 
   private async listLaunchAgent(): Promise<{ pid?: number } | undefined> {
@@ -334,25 +340,24 @@ export class DesktopAutostart {
     }
   }
 
+  private async readRuntimePid(name: string) {
+    const record = await readJsonFile<{ pid?: unknown }>(join(this.home, "runtime", name)).catch(error => {
+      if (!(error instanceof SyntaxError)) throw error;
+      return undefined;
+    });
+    return validPid(record?.pid) ? record.pid : undefined;
+  }
+
   private async ensureLaunchAgent(file: string) {
     const { isProcessAlive: alive = isProcessAlive, lockGraceMs = 5_000, exitTimeoutMs = defaultExitTimeoutMs,
       pollMs = defaultPollMs } = this.options;
-    const runtime = join(this.home, "runtime");
-    const readPid = async (name: string) => {
-      const record = await readJsonFile<{ pid?: unknown }>(join(runtime, name)).catch(error => {
-        if (!(error instanceof SyntaxError)) throw error;
-        return undefined;
-      });
-      return validPid(record?.pid) ? record.pid : undefined;
-    };
-
     let loaded = await this.listLaunchAgent();
     const deadline = performance.now() + lockGraceMs;
     while (loaded?.pid !== undefined) {
       const { pid } = loaded;
-      const lockPid = await readPid("daemon.lock");
+      const lockPid = await this.readRuntimePid("daemon.lock");
       const running = alive(pid);
-      if (running && lockPid === pid && await readPid("daemon.json") === pid) return;
+      if (running && lockPid === pid && await this.readRuntimePid("daemon.json") === pid) return;
 
       const expired = performance.now() >= deadline;
       if (!running || expired || (lockPid !== undefined && alive(lockPid))) {
@@ -362,11 +367,11 @@ export class DesktopAutostart {
           continue;
         }
         if (expired) {
-          const owner = await readPid("daemon.lock");
+          const owner = await this.readRuntimePid("daemon.lock");
           if (owner !== undefined && alive(owner)) return;
           await this.bootout(this.label);
           if (!await waitForProcessExit(pid, { timeoutMs: exitTimeoutMs, pollMs, isProcessAlive: alive }))
-            throw failedPrecondition("Hikoo 后台服务仍在退出，请稍后重试。");
+            throw daemonStillStopping();
           loaded = undefined;
           break;
         }
@@ -407,12 +412,21 @@ export class DesktopAutostart {
           (version ? "<key>HIKOO_APP_VERSION</key><string>" + xml(version) + "</string>" : "") +
           "</dict><key>ProgramArguments</key><array>" +
           args.map((s) => "<string>" + xml(s) + "</string>").join("") +
-          "</array><key>RunAtLoad</key><true/><key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict></dict></plist>",
+          "</array><key>RunAtLoad</key><true/><key>ExitTimeOut</key><integer>8</integer>" +
+          "<key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict></dict></plist>",
       );
       await this.command("launchctl", ["enable", job]);
       if (!changed && !refresh) return this.ensureLaunchAgent(file);
       const loaded = await this.listLaunchAgent().catch(() => undefined);
-      if (loaded && await this.bootout(this.label) && loaded.pid) await this.waitForStoppedDaemon(loaded.pid);
+      if (loaded) {
+        const alive = this.options.isProcessAlive ?? isProcessAlive;
+        const owner = loaded.pid === undefined ? undefined : await this.readRuntimePid("daemon.lock");
+        const current = await this.listLaunchAgent().catch(() => undefined);
+        if (current?.pid !== loaded.pid || (owner !== undefined && owner !== loaded.pid && alive(owner))) {
+          return this.ensureLaunchAgent(file);
+        }
+        if (await this.bootout(this.label) && loaded.pid !== undefined) await this.waitForStoppedDaemon(loaded.pid);
+      }
       await this.command("launchctl", ["bootstrap", domain, file]);
     } else if (this.platform === "linux") {
       const name = this.label + ".service",

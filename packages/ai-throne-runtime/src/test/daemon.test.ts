@@ -1,7 +1,7 @@
 import * as assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { generateKeyPairSync } from "node:crypto";
-import { once } from "node:events";
+import { EventEmitter, once } from "node:events";
 import { existsSync, writeFileSync } from "node:fs";
 import { lstat, mkdir, readFile, realpath, rename, rm, utimes, writeFile } from "node:fs/promises";
 import { createRequire, syncBuiltinESMExports } from "node:module";
@@ -9,16 +9,19 @@ import { createConnection, createServer } from "node:net";
 import { join } from "node:path";
 import { test } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
+import { fileURLToPath } from "node:url";
 import type { HarnessAdapterSummary } from "@hikoo-core/ai-chase-runtime";
-import { MARKET_PLUGIN_ID, WORKSPACE_SERVICES_CHANGED_EVENT, type HarnessMcpServer, type HarnessSubscriptionProfile, type NotificationCenterSnapshot,
-  type OfficialPrivilege, type RpcWindowKind, type WorkspaceServicesChangedEvent, type WorkspaceServicesRpc } from "@hikoo-core/ai-law-contracts";
+import { MARKET_PLUGIN_ID, PLUGIN_MANIFEST_VERSION, PLUGIN_PROTOCOL_MAJOR, WORKSPACE_SERVICES_CHANGED_EVENT,
+  type HarnessMcpServer, type HarnessSubscriptionProfile, type NotificationCenterSnapshot, type OfficialPrivilege,
+  type PluginManifest, type PluginModule, type RpcWindowKind, type WorkspaceServicesChangedEvent, type WorkspaceServicesRpc } from "@hikoo-core/ai-law-contracts";
 import { createWorkspace, removeResource, writeResource, type Catalog } from "@hikoo-core/ai-scroll-spec";
 import { isProcessAlive, JsonRpcPeer, LineTransport } from "@hikoo-core/ai-tide-core";
 import { DEFAULT_CONNECT_TIMEOUT_MS, protocolMajor, takeDaemonLock, ThroneClient, waitForDaemonLockRelease } from "../client.js";
 import { assertCorePolicy } from "../core-policy.js";
-import { startThroneDaemon } from "../daemon.js";
+import { attachDaemonShutdown, startThroneDaemon } from "../daemon.js";
 import { servicePaths } from "../local-security.js";
 import { checkMcp } from "../mcp-check.js";
+import { ThroneRuntime } from "../runtime.js";
 import { bundledFakeAdapter, packRelease, sandbox, setTestEnv, temporaryDirectory, writePluginFixture } from "./daemon-fixture.js";
 import { registerMember } from "./session-fixture.js";
 
@@ -393,6 +396,147 @@ test("a disconnected shell does not reconnect to deliver shutdown to the replace
   }
 });
 
+async function startRuntimePlugin(runtime: ThroneRuntime, id: string, activate: PluginModule["activate"],
+  capabilities?: PluginManifest["capabilities"]) {
+  runtime.registerModule({
+    manifest: { id, name: id, version: "1.0.0", kind: "capability", capabilities,
+      manifestVersion: PLUGIN_MANIFEST_VERSION, protocolMajor: PLUGIN_PROTOCOL_MAJOR },
+    activate,
+  });
+  await runtime.start(id);
+}
+
+test("stopAll starts every plugin's disposal before waiting for it", { timeout: 3_000 }, async t => {
+  const runtime = new ThroneRuntime({ rootDir: await temporaryDirectory(t, "vc-stop-") });
+  const ids = ["fixture.first", "fixture.second", "fixture.third"];
+  let release!: () => void, disposing = 0;
+  const barrier = new Promise<void>(resolve => { release = resolve; });
+  for (const id of ids) await startRuntimePlugin(runtime, id, () => ({
+    async dispose() {
+      if (++disposing === ids.length) release();
+      await barrier;
+    },
+  }));
+  await runtime.stopAll();
+  for (const id of ids) assert.equal(runtime.getPluginStatus(id)?.state, "stopped");
+});
+
+test("a disposing plugin cannot reactivate a stopped provider during stopAll", { timeout: 3_000 }, async t => {
+  const runtime = new ThroneRuntime({ rootDir: await temporaryDirectory(t, "vc-stop-") });
+  const provider = "fixture.provider", consumer = "fixture.consumer", capability = "fixture.stop-provider";
+  const activate = t.mock.fn(() => ({ methods: { probe: () => true } }));
+  const stopped = new Promise<void>(resolve => {
+    runtime.onEvent("throne.plugin.stopped", payload => {
+      if ((payload as { pluginId: string }).pluginId === provider) resolve();
+    });
+  });
+  let call: Promise<unknown> | undefined;
+  await startRuntimePlugin(runtime, provider, activate, [{ name: capability, version: 1, methods: ["probe"] }]);
+  await startRuntimePlugin(runtime, consumer, ({ host }) => ({
+    async dispose() {
+      await stopped;
+      call = host.callCapability(capability, "probe", {});
+      await call.catch(() => undefined);
+    },
+  }));
+
+  await runtime.stopAll();
+  assert.ok(call);
+  await assert.rejects(call, { code: "UNAVAILABLE", message: "Runtime is stopping." });
+  assert.equal(activate.mock.callCount(), 1);
+  for (const id of [provider, consumer]) assert.equal(runtime.getPluginStatus(id)?.state, "stopped");
+  assert.equal((await runtime.start(provider)).state, "running");
+});
+
+test("stopAll bounds plugin disposal and logs failures", { timeout: 3_000 }, async t => {
+  const hung = "fixture.hung", failing = "fixture.failing", warning = t.mock.fn();
+  const runtime = new ThroneRuntime({
+    rootDir: await temporaryDirectory(t, "vc-stop-"), stopTimeoutMs: 40,
+    loggerFactory: id => ({ debug() {}, info() {}, error() {}, warn: (message, meta) => warning(id, message, meta) }),
+  });
+  let rejectDisposal!: (error: Error) => void;
+  const disposing = new Promise<void>((_, reject) => { rejectDisposal = reject; });
+  const failure = Error("early disposal failure");
+  await startRuntimePlugin(runtime, hung, () => ({ dispose: () => disposing }));
+  await startRuntimePlugin(runtime, failing, () => ({ async dispose() { throw failure; } }));
+  const keepAlive = setTimeout(() => {}, 1_000); // The plugin timer is unref'ed.
+  try { await runtime.stopAll(); } finally { clearTimeout(keepAlive); }
+  for (const id of [hung, failing]) assert.equal(runtime.getPluginStatus(id)?.state, "stopped");
+  assert.equal(warning.mock.callCount(), 2);
+  assert.ok(warning.mock.calls.some(({ arguments: [id, , meta] }) => id === failing && meta?.error === failure));
+  rejectDisposal(Error("late disposal failure"));
+  await new Promise<void>(resolve => setImmediate(resolve));
+});
+
+test("stop and unregister await disposal past the stopAll timeout", { timeout: 3_000 }, async t => {
+  const runtime = new ThroneRuntime({ rootDir: await temporaryDirectory(t, "vc-stop-"), stopTimeoutMs: 5 });
+  for (const operation of ["stop", "unregister"] as const) {
+    const id = "fixture." + operation, failure = Error("slow disposal failure");
+    await startRuntimePlugin(runtime, id, () => ({ async dispose() { await delay(30); throw failure; } }));
+    await assert.rejects(runtime[operation](id), error => error === failure);
+  }
+  assert.equal((await runtime.start("fixture.stop")).state, "running");
+});
+
+test("signals and RPC shutdown share a watchdog", async t => {
+  for (const signal of [true, false]) await t.test(signal ? "SIGINT" : "RPC", t => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const signals = new EventEmitter(), exit = t.mock.fn(), warn = t.mock.fn();
+    const stop = t.mock.fn(() => new Promise<void>(() => {}));
+    const shutdown = attachDaemonShutdown({ stop }, {
+      signals, timeoutMs: 20, exit, logger: { warn, error: assert.fail },
+    });
+    if (signal) signals.emit("SIGINT");
+    else shutdown.onStopping();
+    assert.equal(stop.mock.callCount(), signal ? 1 : 0);
+    t.mock.timers.tick(10);
+    shutdown.onStopping();
+    assert.equal(exit.mock.callCount(), 0);
+    t.mock.timers.tick(10);
+    assert.deepEqual(exit.mock.calls.map(call => call.arguments), [[0]]);
+    shutdown.finish();
+    assert.equal(exit.mock.callCount(), 1);
+    assert.equal(warn.mock.callCount(), 1);
+  });
+});
+
+test("the watchdog exits successfully even when shutdown has no other active handles", { timeout: 5_000 }, async t => {
+  const daemonUrl = new URL("../daemon.js", import.meta.url).href;
+  const child = spawn(process.execPath, ["--input-type=module", "-e", `
+    import { attachDaemonShutdown } from ${JSON.stringify(daemonUrl)};
+    const closed = new Promise(() => {});
+    const shutdown = attachDaemonShutdown({ stop: () => closed }, { timeoutMs: 25 });
+    shutdown.onStopping();
+    await closed;
+  `], { stdio: "ignore" });
+  t.after(() => { if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL"); });
+  assert.deepEqual(await once(child, "exit"), [0, null]);
+});
+
+test("daemon entry cleans up its socket and lock before exiting on SIGTERM", {
+  skip: process.platform === "win32", timeout: 10_000,
+}, async t => {
+  const { home } = await sandbox(t), paths = await servicePaths(home);
+  const entry = fileURLToPath(new URL("../daemon-entry.mjs", import.meta.url));
+  const child = spawn(process.execPath, [entry, "--hikoo-home", home], {
+    stdio: "ignore", env: { ...process.env, HIKOO_HOME: home }, signal: t.signal, killSignal: "SIGKILL",
+  });
+  const exited = once(child, "exit");
+  try {
+    const client = await ThroneClient.connect({ home, role: "control", autoSpawn: false, waitForService: true, connectTimeoutMs: 5_000 });
+    try { assert.equal((await client.request<{ pid: number }>("daemon.status")).pid, child.pid); }
+    finally { client.close(); }
+    assert.ok(child.kill("SIGTERM"));
+    assert.deepEqual(await exited, [0, null]);
+    for (const path of [paths.endpoint, paths.discovery, paths.hostToken, paths.lock]) {
+      await assert.rejects(lstat(path), { code: "ENOENT" });
+    }
+  } finally {
+    if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+    await exited;
+  }
+});
+
 test("the daemon lock wait detects release, exit, replacement and timeout", async t => {
   const f = await sandbox(t), { lock } = await servicePaths(f.home);
   const wait = (options?: { expectedPid?: number; expectedToken?: string }) =>
@@ -669,6 +813,8 @@ test("daemon auto-start replaces stale discovery records", async (t) => {
 });
 
 test("catalog CRUD invalidates the core cache and reaches both shells and a plugin worker", { timeout: 8_000 }, async (t) => {
+  let pending: string | undefined;
+  t.after(() => { if (pending) t.diagnostic(`Catalog CRUD last stage: ${pending}`); });
   const f = await sandbox(t), observer = "hikoo.catalog-observer", id = "a2-catalog";
   await installFixtures(f.home, [{ id: observer, capability: "fixture.catalog", method: "read", activate: `ctx => {
     let event, ready;
@@ -707,8 +853,11 @@ test("catalog CRUD invalidates the core cache and reaches both shells and a plug
       const seen = [changed(shell, kind), changed(secondShell, kind)];
       if (expected) await writeResource(f.home, kind, id, { ...data, description: expected });
       else assert.equal(await removeResource(f.home, kind, id), true);
+      pending = `${kind}/${expected ?? "removed"}: shell notifications`;
       await Promise.all(seen);
+      pending = `${kind}/${expected ?? "removed"}: worker read`;
       const { resources } = await read(kind);
+      pending = undefined;
       assert.deepEqual(resources.filter(resource => resource.id === id).map(resource => [resource.kind, resource.description]),
         expected ? [[kind, expected]] : []);
     }
@@ -724,6 +873,14 @@ function officialEvent(client: ThroneClient, event: string) {
     });
   });
 }
+
+test("closing a disconnected shell aborts its service wait", { timeout: 3_000 }, async t => {
+  const f = await sandbox(t), daemon = await f.start(), shell = await f.connect("shell");
+  await Promise.all([officialEvent(shell, "throne.disconnected"), daemon.stop()]);
+  const rejected = assert.rejects(shell.request("daemon.status"), { code: "UNAVAILABLE", message: "Client closed." });
+  shell.close();
+  await rejected;
+});
 
 test("daemon replacement preserves reconnect scope and standalone shells survive official restarts", { timeout: 12_000 }, async (t) => {
   const f = await sandbox(t), groups = "hikoo.test-groups";
@@ -788,8 +945,8 @@ test("daemon replacement preserves reconnect scope and standalone shells survive
 });
 
 test("app.restart broadcasts only with a main shell, and an unused grace expires", { timeout: 5_000 }, async t => {
-  const f = await sandbox(t);
-  await f.start();
+  const f = await sandbox(t), onStopping = t.mock.fn();
+  const daemon = await f.start({ onStopping });
   const control = await f.connect("control");
   const standalone = await ThroneClient.connect({ home: f.home, role: "shell", standalone: true, restartGraceMs: 60 });
   t.after(() => standalone.close());
@@ -809,6 +966,9 @@ test("app.restart broadcasts only with a main shell, and an unused grace expires
   const quit = officialEvent(standalone, "daemon.quitting");
   await control.request("daemon.shutdown");
   assert.equal(await quit, true);
+  await daemon.closed;
+  await daemon.stop();
+  assert.equal(onStopping.mock.callCount(), 1);
 });
 
 test("standalone quits after failed restart and leaves daemon startup to the main shell", { timeout: 5_000 }, async t => {

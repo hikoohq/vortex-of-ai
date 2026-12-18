@@ -108,8 +108,8 @@ function parseDaemonLock(raw: string) {
 
 export async function waitForDaemonLockRelease(
   lockPath: string,
-  { timeoutMs = 15_000, pollMs = 50, expectedToken, expectedPid }:
-    { timeoutMs?: number; pollMs?: number; expectedToken?: string; expectedPid?: number } = {},
+  { timeoutMs = 15_000, pollMs = 50, expectedToken, expectedPid, isProcessAlive: alive = isProcessAlive }:
+    { timeoutMs?: number; pollMs?: number; expectedToken?: string; expectedPid?: number; isProcessAlive?: typeof isProcessAlive } = {},
 ): Promise<boolean> {
   const previousPid = validPid(expectedPid) ? expectedPid : undefined;
   const previousToken = validToken(expectedToken) ? expectedToken : undefined;
@@ -120,8 +120,8 @@ export async function waitForDaemonLockRelease(
       const current = parseDaemonLock(await readFile(lockPath, "utf8"));
       const pid = current?.pid, token = current?.token;
       if (previousToken !== undefined && token !== undefined && token !== previousToken) return true;
-      if (pid !== undefined && ((previousPid !== undefined && pid !== previousPid) || !isProcessAlive(pid))) return true;
-      if (previousPid !== undefined && !isProcessAlive(previousPid)) return true;
+      if (pid !== undefined && ((previousPid !== undefined && pid !== previousPid) || !alive(pid))) return true;
+      if (previousPid !== undefined && !alive(previousPid)) return true;
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === "ENOENT") return true;
       throw error;
@@ -282,6 +282,7 @@ export class ThroneClient {
   private readonly requestHandlers = new Map<string, { handler: RpcHandler; off: () => void }>();
   private reconnecting?: Promise<JsonRpcPeer>;
   private reconnectLoop?: Promise<void>;
+  private readonly closing = new AbortController();
   private closed = false;
   private awaitingRestart = false;
   private sawQuittingDuringRestart = false;
@@ -327,7 +328,8 @@ export class ThroneClient {
     const { existingOnly, ...reconnectOptions } = options;
     return new ThroneClient(peer, role, reconnectOptions, identity);
   }
-  private static async openPeer(options: ConnectOptions, identity?: ClientIdentity) {
+  private static async openPeer(options: ConnectOptions, identity?: ClientIdentity, signal?: AbortSignal) {
+    signal?.throwIfAborted();
     if (options.role === "member") {
       const endpoint = hikooEnv.daemonEndpoint;
       if (!endpoint) throw forbidden("A daemon endpoint is required.");
@@ -359,9 +361,11 @@ export class ThroneClient {
       ? timeout
       : options.waitForService ? 75_000 : DEFAULT_CONNECT_TIMEOUT_MS);
     while (Date.now() < deadline) {
+      signal?.throwIfAborted();
       try {
         return await this.attach(paths, role, identity, options.standalone, expectedVersion);
       } catch (error) {
+        signal?.throwIfAborted();
         const code = (error as NodeJS.ErrnoException).code;
         const detailCode = isVortexError(error) ? error.details?.code : undefined;
         const unusableDiscovery = detailCode === "PROTOCOL_INCOMPATIBLE" || detailCode === "DAEMON_DISCOVERY_INVALID" ||
@@ -370,12 +374,12 @@ export class ThroneClient {
         else if (!unusableDiscovery) throw error;
         // Let our child acquire the lock and replace any stale discovery before probing again.
         if (launched && !spawnedExit && (!unusableDiscovery || replacingDiscovery)) {
-          await delay(80);
+          await delay(80, undefined, { signal });
           continue;
         }
         if (options.autoSpawn === false && options.waitForService) {
           if (unusableDiscovery && await endpointAlive(paths.endpoint)) throw error;
-          await delay(80);
+          await delay(80, undefined, { signal });
           continue;
         }
         const free = await takeDaemonLock(paths);
@@ -385,6 +389,7 @@ export class ThroneClient {
           await free?.close();
         }
         if (free) {
+          signal?.throwIfAborted();
           if (launched && spawnedExit) {
             throw unavailable(daemonStartMessage, {
               code: "DAEMON_START_FAILED",
@@ -421,7 +426,7 @@ export class ThroneClient {
             }
           }
         }
-        await delay(80);
+        await delay(80, undefined, { signal });
       }
     }
     throw unavailable(daemonStartMessage, { code: "DAEMON_START_FAILED", stage: "wait", sysCode: lastSystemCode });
@@ -553,6 +558,7 @@ export class ThroneClient {
   }
   /** Retries with backoff until the daemon is back, so a shell never stays silently offline. */
   private keepReconnecting() {
+    const { signal } = this.closing;
     this.reconnectLoop ??= (async () => {
       for (let attempt = 0; !this.closed && this.peer.isClosed; attempt++) {
         try {
@@ -560,16 +566,19 @@ export class ThroneClient {
           return;
         } catch {
           const wait = RECONNECT_BACKOFF_MS[Math.min(attempt, RECONNECT_BACKOFF_MS.length - 1)];
-          if (!this.closed) await delay(wait, undefined, { ref: false });
+          if (!this.closed) await delay(wait, undefined, { ref: false, signal });
         }
       }
-    })().finally(() => {
+    })().catch(error => {
+      if (!signal.aborted) throw error;
+    }).finally(() => {
       this.reconnectLoop = undefined;
     });
   }
   private reconnect() {
     const options = this.awaitingRestart ? { ...this.options, autoSpawn: false, waitForService: false } : this.options;
-    return (this.reconnecting ??= ThroneClient.openPeer(options, this.identity)
+    const { signal } = this.closing;
+    return (this.reconnecting ??= ThroneClient.openPeer(options, this.identity, signal)
       .then((peer) => {
         if (this.closed) {
           peer.close();
@@ -581,6 +590,7 @@ export class ThroneClient {
         this.emit("throne.reconnected", {});
         return peer;
       })
+      .catch(error => { throw signal.aborted ? unavailable("Client closed.") : error; })
       .finally(() => {
         this.reconnecting = undefined;
       }));
@@ -675,6 +685,7 @@ export class ThroneClient {
   }
   close() {
     this.closed = true;
+    this.closing.abort();
     this.clearRestartGrace();
     this.listeners.clear();
     for (const { off } of this.requestHandlers.values()) off();

@@ -259,6 +259,7 @@ export async function spawnProcessPlugin(
   const dispose = async (): Promise<void> => {
     closing = true;
     const cliStopped = stopCli();
+    void cliStopped.catch(() => undefined);
     if (!peer.isClosed) {
       if (!options.community || options.community.alive()) await peer.call("plugin.dispose", {}, 3_000).catch(() => undefined);
       peer.close();

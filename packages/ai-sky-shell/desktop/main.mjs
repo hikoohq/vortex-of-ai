@@ -78,6 +78,7 @@ if (process.argv.includes("--throne-service")) {
     "DAEMON_DISCOVERY_INVALID",
     "DAEMON_START_FAILED",
     "DAEMON_STOPPED",
+    "DAEMON_STOPPING",
   ]);
   const isErrorCode = (error, code) => isVortexError(error) && error.details?.code === code;
   const isProtocolIncompatible = (error) => isErrorCode(error, "PROTOCOL_INCOMPATIBLE");
