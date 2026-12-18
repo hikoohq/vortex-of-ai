@@ -59,4 +59,6 @@ if (daemon) {
     child.unref();
   }
   await daemon.closed;
+  setProcessLogBatching(false);
+  process.exit(0);
 }

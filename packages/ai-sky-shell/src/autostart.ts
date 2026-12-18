@@ -3,14 +3,20 @@ import { createHash, randomUUID } from "node:crypto";
 import { lstat, mkdir, readFile, readdir, realpath, rename, rm, stat, writeFile } from "node:fs/promises";
 import { homedir, tmpdir, userInfo } from "node:os";
 import { dirname, isAbsolute, join } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { failedPrecondition } from "@hikoo-core/ai-law-contracts";
 import { waitForDaemonLockRelease } from "@hikoo-core/ai-throne-runtime";
-import { SerialQueue, isPathWithin, readJsonFile, unpackedPath, writeJsonAtomic } from "@hikoo-core/ai-tide-core";
+import { SerialQueue, isPathWithin, isProcessAlive, readJsonFile, unpackedPath, writeJsonAtomic } from "@hikoo-core/ai-tide-core";
 
 const exec = promisify(execFile);
 type CommandError = { code?: number | string; stderr?: string };
+const isMissingLaunchAgent = ({ code, stderr }: CommandError) =>
+  code === 3 || code === 113 || /Could not find (?:specified )?service|No such process/i.test(stderr ?? "");
+const defaultExitTimeoutMs = 5_000;
+const defaultPollMs = 50;
+const validPid = (value: unknown): value is number => typeof value === "number" && Number.isInteger(value) && value > 0;
 const xml = (s: string) =>
   s.replace(
     /[<>&"']/g,
@@ -51,6 +57,45 @@ export async function isAutostartAllowed(home: string, env = process.env, platfo
     !(await temporaryRoots()).some(root => isPathWithin(root, actual));
 }
 
+type ProcessExitOptions = { timeoutMs?: number; pollMs?: number; isProcessAlive?: typeof isProcessAlive };
+type AutostartOptions = Pick<ProcessExitOptions, "pollMs" | "isProcessAlive"> & { lockGraceMs?: number; exitTimeoutMs?: number };
+
+async function waitUntil(check: () => boolean | Promise<boolean>, deadline: number, pollMs: number): Promise<boolean> {
+  for (;;) {
+    if (await check()) return true;
+    const remaining = deadline - performance.now();
+    if (remaining <= 0) return false;
+    await delay(Math.min(pollMs, remaining));
+  }
+}
+
+export function waitForProcessExit(pid: number, {
+  timeoutMs = defaultExitTimeoutMs, pollMs = defaultPollMs, isProcessAlive: alive = isProcessAlive,
+}: ProcessExitOptions = {}): Promise<boolean> {
+  return waitUntil(() => !alive(pid), performance.now() + timeoutMs, pollMs);
+}
+
+export async function waitForDaemonRestartExit(lockFile: string, {
+  expectedPid, expectedToken, managedAutostart, lockTimeoutMs = 15_000, exitTimeoutMs = defaultExitTimeoutMs,
+  pollMs = defaultPollMs, isProcessAlive: alive = isProcessAlive, waitForLockRelease = waitForDaemonLockRelease,
+}: Pick<ProcessExitOptions, "pollMs" | "isProcessAlive"> & {
+  expectedPid?: number;
+  expectedToken?: string;
+  managedAutostart?: Pick<DesktopAutostart, "waitForManagedExit">;
+  lockTimeoutMs?: number;
+  exitTimeoutMs?: number;
+  waitForLockRelease?: typeof waitForDaemonLockRelease;
+} = {}): Promise<{ released: boolean; exited: boolean }> {
+  const released = await waitForLockRelease(lockFile, { expectedPid, expectedToken, timeoutMs: lockTimeoutMs, pollMs });
+  if (!released) return { released, exited: false };
+  if (!validPid(expectedPid)) return { released, exited: true };
+  const options = { timeoutMs: exitTimeoutMs, pollMs };
+  const exited = managedAutostart
+    ? await managedAutostart.waitForManagedExit(expectedPid, options)
+    : await waitForProcessExit(expectedPid, { ...options, isProcessAlive: alive });
+  return { released, exited };
+}
+
 export interface BackgroundServiceEntry {
   label: string;
   plistPath: string;
@@ -71,6 +116,7 @@ export class DesktopAutostart {
     private readonly executable: string,
     private readonly command: (file: string, args: string[]) => Promise<{ stdout: string }> = exec,
     private readonly platform = process.platform,
+    private readonly options: AutostartOptions = {},
   ) {
     this.label = serviceLabel(home);
     this.state = join(home, "desktop", "autostart.json");
@@ -87,6 +133,17 @@ export class DesktopAutostart {
   async enabled() {
     return await this.allowed() && await this.preferenceEnabled();
   }
+  async waitForManagedExit(expectedPid?: number, {
+    timeoutMs = this.options.exitTimeoutMs ?? defaultExitTimeoutMs, pollMs = this.options.pollMs ?? defaultPollMs,
+  }: Pick<ProcessExitOptions, "timeoutMs" | "pollMs"> = {}): Promise<boolean> {
+    if (!validPid(expectedPid)) return true;
+    const deadline = performance.now() + timeoutMs;
+    if (!await waitForProcessExit(expectedPid, { timeoutMs, pollMs, isProcessAlive: this.options.isProcessAlive })) return false;
+    if (this.platform !== "darwin" || !await this.enabled()) return true;
+    if (deadline <= performance.now()) return false;
+    return waitUntil(() => this.listLaunchAgent().then(job => job?.pid !== expectedPid, () => false), deadline, pollMs);
+  }
+
   ensure() {
     return this.queue.run(async () => { if (await this.enabled()) await this.apply(true); });
   }
@@ -146,8 +203,7 @@ export class DesktopAutostart {
       await this.command("launchctl", ["bootout", jobDomain() + "/" + label]);
       return true;
     } catch (error) {
-      const { code, stderr } = error as CommandError;
-      if (code === 3 || code === 113 || /Could not find (?:specified )?service|No such process/i.test(stderr ?? "")) return false;
+      if (isMissingLaunchAgent(error as CommandError)) return false;
       throw error;
     }
   }
@@ -268,6 +324,69 @@ export class DesktopAutostart {
       throw failedPrecondition("Hikoo 后台服务仍在退出，请稍后重试。");
   }
 
+  private async listLaunchAgent(): Promise<{ pid?: number } | undefined> {
+    try {
+      const { stdout } = await this.command("launchctl", ["list", this.label]);
+      const pid = /^\s*"PID"\s*=\s*([1-9]\d*);/m.exec(stdout)?.[1];
+      return { pid: pid === undefined ? undefined : Number(pid) };
+    } catch (error) {
+      if (!isMissingLaunchAgent(error as CommandError)) throw error;
+    }
+  }
+
+  private async ensureLaunchAgent(file: string) {
+    const { isProcessAlive: alive = isProcessAlive, lockGraceMs = 5_000, exitTimeoutMs = defaultExitTimeoutMs,
+      pollMs = defaultPollMs } = this.options;
+    const runtime = join(this.home, "runtime");
+    const readPid = async (name: string) => {
+      const record = await readJsonFile<{ pid?: unknown }>(join(runtime, name)).catch(error => {
+        if (!(error instanceof SyntaxError)) throw error;
+        return undefined;
+      });
+      return validPid(record?.pid) ? record.pid : undefined;
+    };
+
+    let loaded = await this.listLaunchAgent();
+    const deadline = performance.now() + lockGraceMs;
+    while (loaded?.pid !== undefined) {
+      const { pid } = loaded;
+      const lockPid = await readPid("daemon.lock");
+      const running = alive(pid);
+      if (running && lockPid === pid && await readPid("daemon.json") === pid) return;
+
+      const expired = performance.now() >= deadline;
+      if (!running || expired || (lockPid !== undefined && alive(lockPid))) {
+        const current = await this.listLaunchAgent();
+        if (current?.pid !== pid) {
+          loaded = current;
+          continue;
+        }
+        if (expired) {
+          const owner = await readPid("daemon.lock");
+          if (owner !== undefined && alive(owner)) return;
+          await this.bootout(this.label);
+          if (!await waitForProcessExit(pid, { timeoutMs: exitTimeoutMs, pollMs, isProcessAlive: alive }))
+            throw failedPrecondition("Hikoo 后台服务仍在退出，请稍后重试。");
+          loaded = undefined;
+          break;
+        }
+      }
+      const remaining = deadline - performance.now();
+      if (remaining > 0) await delay(Math.min(pollMs, remaining));
+    }
+
+    const domain = jobDomain();
+    if (loaded) {
+      try {
+        await this.command("launchctl", ["kickstart", domain + "/" + this.label]);
+        return;
+      } catch (error) {
+        if (!isMissingLaunchAgent(error as CommandError)) throw error;
+      }
+    }
+    await this.command("launchctl", ["bootstrap", domain, file]);
+  }
+
   private async apply(enabled: boolean, refresh = false) {
     const args = enabled ? [this.executable, await this.serviceEntry(), "--throne-service", "--hikoo-home", this.home] : [];
     if (process.env.HIKOO_PRIVATE_HOME) args.push("--hikoo-private-home", process.env.HIKOO_PRIVATE_HOME);
@@ -291,12 +410,9 @@ export class DesktopAutostart {
           "</array><key>RunAtLoad</key><true/><key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict></dict></plist>",
       );
       await this.command("launchctl", ["enable", job]);
-      const loaded = await this.command("launchctl", ["list", this.label]).then(({ stdout }) => stdout, () => undefined);
-      if (loaded !== undefined) {
-        const pid = /^\s*"PID"\s*=\s*([1-9]\d*);/m.exec(loaded)?.[1];
-        if (!changed && !refresh && pid) return;
-        if (await this.bootout(this.label) && pid) await this.waitForStoppedDaemon(Number(pid));
-      }
+      if (!changed && !refresh) return this.ensureLaunchAgent(file);
+      const loaded = await this.listLaunchAgent().catch(() => undefined);
+      if (loaded && await this.bootout(this.label) && loaded.pid) await this.waitForStoppedDaemon(loaded.pid);
       await this.command("launchctl", ["bootstrap", domain, file]);
     } else if (this.platform === "linux") {
       const name = this.label + ".service",

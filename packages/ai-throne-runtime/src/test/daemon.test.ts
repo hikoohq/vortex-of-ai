@@ -420,6 +420,29 @@ test("the daemon lock wait detects release, exit, replacement and timeout", asyn
   assert.equal(released, true);
 });
 
+test("waiting for a managed daemon never creates the daemon lock", async t => {
+  const { home } = await sandbox(t), { lock } = await servicePaths(home);
+  const fs = createRequire(import.meta.url)("node:fs/promises") as typeof import("node:fs/promises");
+  const open = fs.open;
+  let created = false;
+  const spy = t.mock.method(fs, "open", async (...args: Parameters<typeof open>) => {
+    const file = await open(...args);
+    if (args[0] === lock) created = true;
+    return file;
+  });
+  syncBuiltinESMExports();
+  try {
+    await assert.rejects(ThroneClient.connect({
+      home, role: "shell", autoSpawn: false, waitForService: true, connectTimeoutMs: 150,
+    }), { code: "UNAVAILABLE", details: { code: "DAEMON_START_FAILED", stage: "wait", sysCode: "ENOENT" } });
+    assert.equal(created, false);
+    await assert.rejects(lstat(lock), { code: "ENOENT" });
+  } finally {
+    spy.mock.restore();
+    syncBuiltinESMExports();
+  }
+});
+
 test("daemon auto-start distinguishes early exit from a readiness timeout", async t => {
   assert.equal(DEFAULT_CONNECT_TIMEOUT_MS, 40_000);
   const childProcess = createRequire(import.meta.url)("node:child_process") as typeof import("node:child_process");

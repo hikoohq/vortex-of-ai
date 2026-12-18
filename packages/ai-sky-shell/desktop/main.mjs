@@ -11,7 +11,7 @@ if (process.argv.includes("--throne-service")) {
 } else {
   const { resolveHikooHome } = await import("@hikoo-core/ai-scroll-spec");
   const { isVortexError } = await import("@hikoo-core/ai-law-contracts");
-  const { servicePaths, ThroneClient, waitForDaemonLockRelease } = await import("@hikoo-core/ai-throne-runtime");
+  const { servicePaths, ThroneClient } = await import("@hikoo-core/ai-throne-runtime");
   const { bundledPluginsDirectory, ensureMacLoginShellPath, writeJsonAtomic } = await import("@hikoo-core/ai-tide-core");
   await ensureMacLoginShellPath();
   const {
@@ -23,6 +23,7 @@ if (process.argv.includes("--throne-service")) {
     launchSkyDesktop,
     recoverIncompatibleDaemon,
     relocateMacosAppToFamilyDir,
+    waitForDaemonRestartExit,
   } = await import("../dist/index.js");
   const index = process.argv.indexOf("--hikoo-home"), privateArg = process.argv.indexOf("--hikoo-private-home");
   if (privateArg >= 0 && process.argv[privateArg + 1]) process.env.HIKOO_PRIVATE_HOME = process.argv[privateArg + 1];
@@ -103,11 +104,13 @@ if (process.argv.includes("--throne-service")) {
       try { lock = JSON.parse(readFileSync(lockFile, "utf8")); } catch {}
       await client?.request("daemon.shutdown", {}, 5_000, { reconnect: false }).catch(() => {});
       client?.close();
-      const released = await waitForDaemonLockRelease(lockFile, {
+      const { released, exited } = await waitForDaemonRestartExit(lockFile, {
         expectedPid: lock?.pid,
         expectedToken: lock?.token,
+        managedAutostart: startup && app.isPackaged && await startup.enabled() ? startup : undefined,
       });
       if (!released) throw Error("The Hikoo daemon lock was not released in time.");
+      if (!exited) console.warn("[sky:desktop] The Hikoo daemon exit timed out. Relaunching to recover the service.");
     } catch (error) {
       console.error("[sky:desktop] Could not restart:", error);
       app.quit();

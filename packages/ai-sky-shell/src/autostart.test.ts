@@ -1,14 +1,14 @@
 import * as assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync } from "node:fs";
+import { existsSync, writeFileSync } from "node:fs";
 import { access, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, symlink, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { promisify } from "node:util";
-import { DesktopAutostart, isAutostartAllowed } from "./autostart.js";
+import { DesktopAutostart, isAutostartAllowed, waitForDaemonRestartExit } from "./autostart.js";
 
 async function fixture(t: TestContext) {
   const root = await realpath(await mkdtemp(join(process.cwd(), ".autostart-")));
@@ -33,6 +33,19 @@ async function fixture(t: TestContext) {
   });
   await Promise.all([mkdir(agents, { recursive: true }), mkdir(temp)]);
   return { root, osHome, temp, agents, defaultHome: join(osHome, ".hikoo") };
+}
+
+async function installedLaunchAgent(t: TestContext, options: ConstructorParameters<typeof DesktopAutostart>[4]) {
+  const { defaultHome } = await fixture(t);
+  const runtime = join(defaultHome, "runtime");
+  const lock = join(runtime, "daemon.lock"), discovery = join(runtime, "daemon.json");
+  await mkdir(runtime, { recursive: true });
+  const command = t.mock.fn(async (_file: string, _args: string[]) => ({ stdout: "" }));
+  const startup = new DesktopAutostart(defaultHome, process.execPath, command, "darwin", { pollMs: 1, ...options });
+  t.mock.method(startup, "allowed", async () => true);
+  await startup.ensure();
+  command.mock.resetCalls();
+  return { lock, discovery, startup, command };
 }
 
 test("isolated and opted-out homes never register or persist an autostart preference", async t => {
@@ -157,12 +170,17 @@ test("refresh waits for the old LaunchAgent daemon lock before bootstrapping", {
 }, async t => {
   const { defaultHome } = await fixture(t);
   const lock = join(defaultHome, "runtime", "daemon.lock");
+  const discovery = join(dirname(lock), "daemon.json");
   await mkdir(dirname(lock), { recursive: true });
   await writeFile(lock, JSON.stringify({ pid: process.pid, token: "old" }));
+  await writeFile(discovery, JSON.stringify({ pid: process.pid }));
 
   let release: Promise<void> | undefined;
   const command = t.mock.fn(async (_file: string, args: string[]) => {
-    if (args[0] === "bootout") release = delay(75).then(() => rm(lock));
+    if (args[0] === "bootout") {
+      await rm(discovery);
+      release = delay(75).then(() => rm(lock));
+    }
     if (args[0] === "bootstrap") assert.equal(existsSync(lock), false);
     return { stdout: args[0] === "list" ? `  "PID" = ${process.pid};` : "" };
   });
@@ -236,8 +254,9 @@ test("ensure reloads a changed definition and uses the daemon entry from the tar
     const entry = join(resources, "app.asar.unpacked", "node_modules", "@hikoo-core", "ai-throne-runtime", "dist", "service-entry.mjs");
     await mkdir(dirname(entry), { recursive: true });
     await writeFile(entry, "");
+    let listedPid = 1234;
     const command = t.mock.fn(async (_file: string, args: string[]) =>
-      ({ stdout: args[0] === "list" ? '  "PID" = 1234;' : "" }));
+      ({ stdout: args[0] === "list" ? `  "PID" = ${listedPid};` : "" }));
     const previous = new DesktopAutostart(defaultHome, join(osHome, "previous", "Hikoo"), command, platform);
     if (platform === "darwin") t.mock.method(previous, "allowed", async () => true);
     await previous.ensure();
@@ -262,10 +281,148 @@ test("ensure reloads a changed definition and uses the daemon entry from the tar
       assert.ok(task.includes(entry));
     }
     command.mock.resetCalls();
+    const lock = join(defaultHome, "runtime", "daemon.lock");
+    const discovery = join(dirname(lock), "daemon.json");
+    if (platform === "darwin") {
+      await mkdir(dirname(lock), { recursive: true });
+      await writeFile(lock, JSON.stringify({ pid: process.pid, token: "active" }));
+      await writeFile(discovery, JSON.stringify({ pid: process.pid }));
+      listedPid = process.pid;
+    }
     await current.ensure();
+    if (platform === "darwin") await Promise.all([rm(lock), rm(discovery)]);
     assert.equal(command.mock.calls.some(({ arguments: [, args] }) =>
       args.includes("bootout") || args.includes("restart") || args.includes("/End") || args.includes("/Create")), false);
   }
+});
+
+test("ensure starts an idle LaunchAgent or recovers a stale listing after the lock grace", {
+  skip: !process.getuid, timeout: 3_000,
+}, async t => {
+  const pid = 1234;
+  for (const missing of [false, true]) await t.test(missing ? "job disappeared before kickstart" : "stopping lock owner exited", async t => {
+    let running = true, listed = true;
+    const alive = t.mock.fn(() => running);
+    const { command, startup, lock } = await installedLaunchAgent(t, { isProcessAlive: alive });
+    await writeFile(lock, JSON.stringify({ pid, token: "stopping" }));
+    let shutdown: Promise<void> | undefined;
+    alive.mock.mockImplementation(() => {
+      shutdown ??= rm(lock).then(() => { running = false; });
+      return running;
+    });
+    command.mock.mockImplementation(async (_file, args) => {
+      if (args[0] === "list") {
+        const stdout = listed ? `  "PID" = ${pid};` : "";
+        if (!running) listed = false;
+        return { stdout };
+      }
+      if (args[0] === "kickstart") {
+        assert.equal(args.length, 2);
+        if (missing) throw Object.assign(Error("job unloaded"), { code: 113 });
+      }
+      return { stdout: "" };
+    });
+    try {
+      await startup.ensure();
+      assert.deepEqual(command.mock.calls.map(({ arguments: [, args] }) => args[0]).filter(action =>
+        action !== "list" && action !== "enable"), missing ? ["kickstart", "bootstrap"] : ["kickstart"]);
+    } finally {
+      await shutdown;
+    }
+  });
+
+  await t.test("lock grace elapsed while PID remained alive", async t => {
+    let bootedOut = false, exitProbes = 0;
+    const { command, startup } = await installedLaunchAgent(t, {
+      lockGraceMs: 5, isProcessAlive: () => !bootedOut || ++exitProbes === 1,
+    });
+    command.mock.mockImplementation(async (_file, args) => {
+      if (args[0] === "bootout") bootedOut = true;
+      if (args[0] === "bootstrap") assert.equal(exitProbes, 2);
+      return { stdout: args[0] === "list" ? `  "PID" = ${pid};` : "" };
+    });
+    await startup.ensure();
+    assert.deepEqual(command.mock.calls.slice(-2).map(({ arguments: [, args] }) => args[0]), ["bootout", "bootstrap"]);
+  });
+
+  await t.test("lock grace elapsed with an exited PID still listed", async t => {
+    const { command, startup } = await installedLaunchAgent(t, { lockGraceMs: 0, isProcessAlive: () => false });
+    command.mock.mockImplementation(async (_file, args) => ({ stdout: args[0] === "list" ? `  "PID" = ${pid};` : "" }));
+    await startup.ensure();
+    assert.deepEqual(command.mock.calls.slice(-2).map(({ arguments: [, args] }) => args[0]), ["bootout", "bootstrap"]);
+  });
+});
+
+test("ensure accepts a healthy LaunchAgent immediately or waits for a concurrent daemon to take the lock", {
+  skip: !process.getuid, timeout: 3_000,
+}, async t => {
+  const pid = 2345;
+  let listedPid = pid;
+  const alive = t.mock.fn((candidate: number): boolean => candidate === pid);
+  const { command, startup, lock, discovery } = await installedLaunchAgent(t, { isProcessAlive: alive, lockGraceMs: 5 });
+  command.mock.mockImplementation(async (_file, args) => {
+    if (args[0] !== "list") return { stdout: "" };
+    const stdout = `  "PID" = ${listedPid};`;
+    listedPid = pid;
+    return { stdout };
+  });
+  const owner = JSON.stringify({ pid, token: "active" });
+  await writeFile(lock, owner);
+  await writeFile(discovery, JSON.stringify({ pid }));
+  await startup.ensure();
+  assert.deepEqual(command.mock.calls.map(({ arguments: [, args] }) => args[0]), ["enable", "list"]);
+  assert.equal(alive.mock.callCount(), 1);
+
+  await Promise.all([rm(lock), rm(discovery)]);
+  command.mock.resetCalls();
+  alive.mock.resetCalls();
+  alive.mock.mockImplementation(candidate => {
+    if (candidate !== pid) return false;
+    if (!existsSync(lock)) writeFileSync(lock, owner);
+    return true;
+  });
+  listedPid = pid - 1;
+  await startup.ensure();
+  assert.ok(alive.mock.calls.some(call => call.arguments[0] === pid));
+  assert.equal(existsSync(lock), true);
+  assert.equal(existsSync(discovery), false);
+  assert.ok(command.mock.calls.every(({ arguments: [, args] }) => args[0] === "list" || args[0] === "enable"));
+});
+
+test("restart waits for lock release, daemon exit and launchd reclamation without signaling the daemon", {
+  skip: !process.getuid, timeout: 3_000,
+}, async t => {
+  const alive = t.mock.fn(() => true);
+  const { command, startup, lock } = await installedLaunchAgent(t, { isProcessAlive: alive });
+  const realKill = process.kill.bind(process);
+  t.mock.method(process, "kill", (pid: number, signal?: NodeJS.Signals | number) => {
+    assert.equal(signal, 0);
+    return realKill(pid, signal);
+  });
+  const options = { expectedPid: process.pid, expectedToken: "old", managedAutostart: startup, pollMs: 1, exitTimeoutMs: 500 };
+  await writeFile(lock, JSON.stringify({ pid: options.expectedPid, token: options.expectedToken }));
+  assert.deepEqual(await waitForDaemonRestartExit(lock, { ...options, lockTimeoutMs: 0 }), { released: false, exited: false });
+  assert.equal(alive.mock.callCount(), 0);
+
+  let processProbes = 0, listProbes = 0;
+  alive.mock.mockImplementation(() => {
+    assert.equal(existsSync(lock), false);
+    return ++processProbes === 1;
+  });
+  command.mock.mockImplementation(async (_file, args) => {
+    assert.equal(args[0], "list");
+    assert.ok(processProbes >= 2);
+    return { stdout: ++listProbes === 1 ? `  "PID" = ${process.pid};` : "" };
+  });
+  const restarted = waitForDaemonRestartExit(lock, options);
+  await rm(lock);
+  assert.deepEqual(await restarted, { released: true, exited: true });
+  assert.equal(listProbes, 2);
+
+  alive.mock.mockImplementation(() => true);
+  command.mock.resetCalls();
+  assert.deepEqual(await waitForDaemonRestartExit(lock, { ...options, exitTimeoutMs: 10 }), { released: true, exited: false });
+  assert.equal(command.mock.callCount(), 0);
 });
 
 test("temporary macOS executables cannot register autostart", async t => {

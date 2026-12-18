@@ -373,6 +373,11 @@ export class ThroneClient {
           await delay(80);
           continue;
         }
+        if (options.autoSpawn === false && options.waitForService) {
+          if (unusableDiscovery && await endpointAlive(paths.endpoint)) throw error;
+          await delay(80);
+          continue;
+        }
         const free = await takeDaemonLock(paths);
         try {
           if (unusableDiscovery && await endpointAlive(paths.endpoint)) throw error;
