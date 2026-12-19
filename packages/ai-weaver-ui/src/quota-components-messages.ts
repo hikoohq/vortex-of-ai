@@ -256,4 +256,42 @@ export const QUOTA_COMPONENTS_MESSAGES: MessageBundle = {
   "shared.harnessAccounts.poolRefreshPartOk": { "zh-CN": "{count} 个成功", en: "{count} succeeded" },
   "shared.harnessAccounts.poolRefreshPartFailed": { "zh-CN": "{count} 个失败", en: "{count} failed" },
   "shared.harnessAccounts.poolRefreshPartEmpty": { "zh-CN": "{count} 个无数据", en: "{count} no data" },
+  "shared.harnessAccounts.poolRefreshedNoQuota": {
+    "zh-CN": "暂未获取到额度记录，请发起一次对话或稍后再试。",
+    en: "No quota data available yet. Start a conversation or try again later.",
+  },
+  "shared.harnessAccounts.poolRefreshedKeptCache": {
+    "zh-CN": "未取得最新额度，已保留 {count} 个账号的上次缓存。",
+    en: "Latest quota could not be fetched; kept the last cached data for {count} accounts.",
+  },
+  "shared.harnessAccounts.poolRefreshedNoDataMixed": {
+    "zh-CN": "{cached} 个账号未取得最新额度，已保留上次缓存；{fresh} 个账号暂未获取到额度记录。",
+    en: "{cached} accounts kept their last cached data; {fresh} accounts have no quota data yet.",
+  },
+  "shared.harnessAccounts.poolRefreshPartKept": { "zh-CN": "{count} 个保留缓存", en: "{count} kept cache" },
+
+  "shared.harnessAccounts.quotaRefreshFallback": {
+    "zh-CN": "未取得最新额度，已保留上次缓存。",
+    en: "Latest quota could not be fetched; showing the last cached data.",
+  },
+  "shared.harnessAccounts.quotaRefreshNoCache": {
+    "zh-CN": "暂未获取到额度记录，请发起一次对话或稍后再试。",
+    en: "No quota data available yet. Start a conversation or try again later.",
+  },
+  "shared.harness.quotaRefreshFallback": {
+    "zh-CN": "未取得最新额度，已保留上次缓存。",
+    en: "Latest quota could not be fetched; showing the last cached data.",
+  },
+  "shared.harness.quotaRefreshNoCache": {
+    "zh-CN": "暂未获取到额度记录，请发起一次对话或稍后再试。",
+    en: "No quota data available yet. Start a conversation or try again later.",
+  },
+  "shared.identity.quotaRefreshFallback": {
+    "zh-CN": "未取得最新额度，已保留上次缓存。",
+    en: "Latest quota could not be fetched; showing the last cached data.",
+  },
+  "shared.identity.quotaRefreshNoCache": {
+    "zh-CN": "暂未获取到额度记录，请发起一次对话或稍后再试。",
+    en: "No quota data available yet. Start a conversation or try again later.",
+  },
 };

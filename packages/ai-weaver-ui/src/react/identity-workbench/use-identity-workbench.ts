@@ -32,6 +32,7 @@ import type {
 } from "../harness-manager.js";
 import {
   createQuotaOverlayTracker,
+  formatQuotaRefreshFallback,
   mergeQuotaOverlayList,
   recordQuotaOverlay,
   resolveFreshQuota,
@@ -1161,6 +1162,12 @@ export function useIdentityWorkbenchController(options: {
           : scope === "account"
             ? accounts.find((item) => item.id === scopeId)?.quota?.checkedAt ?? null
             : (harnessQuotasById.get(scopeId) ?? harnesses.find((item) => item.id === scopeId)?.quota)?.checkedAt ?? null;
+      const hadCachedSnapshot =
+        scope === "gateway"
+          ? Boolean(gatewayQuotasById.get(scopeId))
+          : scope === "account"
+            ? Boolean(accounts.find((item) => item.id === scopeId)?.quota)
+            : Boolean(harnessQuotasById.get(scopeId) ?? harnesses.find((item) => item.id === scopeId)?.quota);
       setBusyKey(key);
       try {
         const res = await bridge.invoke<QuotaGetResult>("quota.refresh", { scope, scopeId });
@@ -1191,10 +1198,7 @@ export function useIdentityWorkbenchController(options: {
         if (isFreshValidQuotaSnapshot(snap, prevCheckedAt)) {
           autoQuota.markRefreshed(`${scope}:${scopeId}`);
         } else if (!snap || snap.stale || snap.errorKind) {
-          setNotice({
-            tone: "warn",
-            text: tr("shared.identity.quotaRefreshFallback", "未取得最新额度，已保留上次缓存。"),
-          });
+          setNotice(formatQuotaRefreshFallback(hadCachedSnapshot || Boolean(snap), "identity"));
         }
       } catch (error) {
         setNotice({ tone: "error", text: formatVortexError(error) });
@@ -1295,6 +1299,7 @@ export function useIdentityWorkbenchController(options: {
     async (targetId: string): Promise<void> => {
       if (!bridge || !targetId) return;
       const prevCheckedById = new Map(accounts.map((acc) => [acc.id, acc.quota?.checkedAt ?? null]));
+      const hadCachedAccountIds = new Set(accounts.filter((acc) => Boolean(acc.quota)).map((acc) => acc.id));
       const key = `quota:pool:${targetId}`;
       setBusyKey(key);
       try {
@@ -1318,7 +1323,7 @@ export function useIdentityWorkbenchController(options: {
             );
           }
           await loadAll();
-          const summary = summarizePoolRefreshResults(res.results);
+          const summary = summarizePoolRefreshResults(res.results, (accountId) => hadCachedAccountIds.has(accountId));
           setNotice(formatPoolRefreshNotice(summary, i18n.get()));
         }
       } catch (error) {
@@ -1328,7 +1333,7 @@ export function useIdentityWorkbenchController(options: {
         setBusyKey((cur) => (cur === key ? null : cur));
       }
     },
-    [autoQuota, bridge, loadAll],
+    [accounts, autoQuota, bridge, loadAll],
   );
 
   const refreshAccountStatus = useCallback(

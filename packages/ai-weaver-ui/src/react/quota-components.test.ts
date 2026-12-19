@@ -31,6 +31,7 @@ import { IdentityTreeSidebar } from "./identity-workbench/IdentityTreeSidebar.js
 import { HarnessAccountsPanel } from "./harness-accounts-panel.js";
 import {
   createQuotaOverlayTracker,
+  formatQuotaRefreshFallback,
   groupQuotaWindows,
   mergeQuotaOverlayList,
   projectQuotaForDisplay,
@@ -1253,5 +1254,69 @@ describe("Stage 1B account sequential pool workbench model & panel integration",
     assert.doesNotMatch(sidebarHtml, /Claude 5h|Claude 7d|Gemini 5h|Gemini 7d|Gemini Argon 7d/);
     assert.match(sidebarHtml, /#1 · 5h 82% · 7d 70%/);
     assert.match(sidebarHtml, /#1 · 7d 60%/);
+  });
+
+  it("AE: quota refresh fallback only mentions the retained cache when one exists, in zh-CN and en", () => {
+    const prevLocale = i18n.get();
+    try {
+      for (const [scope, fallbackZh, noCacheZh, fallbackEn, noCacheEn] of [
+        ["harnessAccounts", /已保留上次缓存/, /暂未获取到额度记录/, /last cached data/, /No quota data available yet/],
+        ["harness", /已保留上次缓存/, /暂未获取到额度记录/, /last cached data/, /No quota data available yet/],
+        ["identity", /已保留上次缓存/, /暂未获取到额度记录/, /last cached data/, /No quota data available yet/],
+      ] as const) {
+        i18n.set("zh-CN");
+        const cached = formatQuotaRefreshFallback(true, scope);
+        assert.equal(cached.tone, "warn");
+        assert.match(cached.text, fallbackZh);
+        assert.doesNotMatch(cached.text, /暂未获取到额度记录/);
+        const uncached = formatQuotaRefreshFallback(false, scope);
+        assert.equal(uncached.tone, "warn");
+        assert.match(uncached.text, noCacheZh);
+        assert.doesNotMatch(uncached.text, /已保留上次缓存/);
+
+        i18n.set("en");
+        assert.match(formatQuotaRefreshFallback(true, scope).text, fallbackEn);
+        assert.match(formatQuotaRefreshFallback(false, scope).text, noCacheEn);
+      }
+    } finally {
+      i18n.set(prevLocale);
+    }
+  });
+
+  it("AE: pool refresh notice distinguishes accounts with no cache from accounts that kept last cache", () => {
+    const prevLocale = i18n.get();
+    try {
+      const noCacheSummary = summarizePoolRefreshResults(
+        [{ accountId: "fresh", snapshot: null }, { accountId: "fresh-2", snapshot: null }],
+        (accountId) => accountId === "cached",
+      );
+      assert.equal(noCacheSummary.retainedCache, 0);
+      i18n.set("zh-CN");
+      assert.match(formatPoolRefreshNotice(noCacheSummary, "zh-CN").text, /暂未获取到额度记录/);
+      assert.doesNotMatch(formatPoolRefreshNotice(noCacheSummary, "zh-CN").text, /已保留/);
+      i18n.set("en");
+      assert.match(formatPoolRefreshNotice(noCacheSummary, "en").text, /No quota data available yet/);
+
+      const cachedSummary = summarizePoolRefreshResults(
+        [{ accountId: "cached", snapshot: null }],
+        () => true,
+      );
+      assert.equal(cachedSummary.retainedCache, 1);
+      i18n.set("zh-CN");
+      assert.match(formatPoolRefreshNotice(cachedSummary, "zh-CN").text, /已保留 1 个账号的上次缓存/);
+      i18n.set("en");
+      assert.match(formatPoolRefreshNotice(cachedSummary, "en").text, /kept the last cached data for 1 accounts/);
+
+      const mixed = summarizePoolRefreshResults(
+        [{ accountId: "cached", snapshot: null }, { accountId: "fresh", snapshot: null }],
+        (accountId) => accountId === "cached",
+      );
+      i18n.set("zh-CN");
+      const mixedZh = formatPoolRefreshNotice(mixed, "zh-CN").text;
+      assert.match(mixedZh, /已保留上次缓存/);
+      assert.match(mixedZh, /暂未获取到额度记录/);
+    } finally {
+      i18n.set(prevLocale);
+    }
   });
 });

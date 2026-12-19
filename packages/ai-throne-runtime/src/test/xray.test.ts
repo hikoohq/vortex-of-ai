@@ -56,7 +56,7 @@ test("preview/commit stores selected secrets in the Vault and missing encrypted 
   assert.equal(vault.proxyNodeSecret(items[0].candidateId), undefined);
 
   const { config, importedIds: [nodeId, standardId] } = await methods["network.nodes.importCommit"]({ importToken: preview.importToken, items });
-  assert.equal(config.nodes[1].protocol, "socks5");
+  assert.equal(config.nodes[1].protocol, "socks5h");
   assert.deepEqual(vault.proxyNodeSecret(nodeId), { uuid });
   assert.deepEqual(vault.proxyNodeAuth(standardId), { username: "demo", password });
   assert.doesNotMatch(await readFile(join(home, "network-routing.json"), "utf8"), new RegExp(uuid + "|" + password));

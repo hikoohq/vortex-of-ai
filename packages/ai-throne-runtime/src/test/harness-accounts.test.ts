@@ -13,7 +13,7 @@ import {
 } from "@hikoo-core/ai-law-contracts";
 import { putSkill, readGroup, readSessionIndex, removeResource, writeGroup, writeResource } from "@hikoo-core/ai-scroll-spec";
 import { packRelease, sandbox } from "./daemon-fixture.js";
-import { accountQuotaProfiles, memberAccountProfile, poolAccountProfile } from "../session-helpers.js";
+import { accountProfilesPath, accountQuotaProfiles, memberAccountProfile, poolAccountProfile } from "../session-helpers.js";
 import { host, owner, setupSessions } from "./session-fixture.js";
 import { FakeAdapter } from "./fake-adapter.js";
 
@@ -684,4 +684,41 @@ test("standalone pool skips accounts found logged out and reports their next eli
   await assert.rejects(open(), { code: "FAILED_PRECONDITION", details: {
     code: "ACCOUNT_POOL_EXHAUSTED", targetId, earliestResetAt: resetsAt, candidates: decision.candidates,
   } });
+});
+
+test("fixed-account 2-level profiles are scanned only for identities bound to that account", async t => {
+  const { home, privateRoot, workspace, adapter, core, call, confirm } = await setupSessions(t);
+  const { targetId } = adapter;
+  await confirm();
+  for (const id of ["work", "other"]) {
+    await core(method("create"), { id, targetId, label: id });
+    await core(method("auth.status"), { accountId: id, refresh: true });
+  }
+  // Fixed-account identities without a project member: CLI workbench / plain chats write 2-level profiles.
+  await writeResource(home, "identity", "fixed-work", { specVersion: "1", harness: "local", accountId: "work" });
+  await writeResource(home, "identity", "fixed-other", { specVersion: "1", harness: "local", accountId: "other" });
+  for (const identity of ["fixed-work", "fixed-other"]) {
+    const opened = await call<{ id: string }>("sessions.open", { identity, cwd: workspace }, host);
+    await call("harness.closeSession", { sessionId: opened.id }, host);
+  }
+  const fixedDir = join(accountProfilesPath(home), targetId, "fixed-work");
+  const otherDir = join(accountProfilesPath(home), targetId, "fixed-other");
+  assert.ok((await lstat(fixedDir)).isDirectory(), "2-level fixed profile must exist");
+
+  // Direct helper: the bound identity's 2-level profile is returned; unbound ones are never swept.
+  assert.ok((await accountQuotaProfiles(privateRoot, targetId, "work", home, ["fixed-work"])).includes(fixedDir));
+  const unbound = await accountQuotaProfiles(privateRoot, targetId, "work", home, []);
+  assert.equal(unbound.includes(fixedDir), false);
+  assert.equal(unbound.includes(otherDir), false);
+
+  // quota.refresh reads the 2-level fixed profile for `work` and never the one belonging to `other`.
+  const seen: Array<string[] | undefined> = [];
+  Object.assign(adapter, { readQuotaOffline: async ({ extraDirs }: { extraDirs?: string[] }) => {
+    seen.push(extraDirs);
+    return { state: "ok", source: "adapter-query", checkedAt: new Date().toISOString(), remaining: 42 };
+  } });
+  const refreshed = await core<QuotaGetResult>("quota.refresh", { scope: "account", scopeId: "work" });
+  assert.equal(refreshed.snapshot?.remaining, 42);
+  assert.ok(seen.at(-1)?.includes(fixedDir), "bound fixed identity 2-level profile must be scanned");
+  assert.equal(seen.at(-1)?.includes(otherDir), false, "other account's 2-level profile must not be swept");
 });

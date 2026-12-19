@@ -335,6 +335,34 @@ export function isSafeHttpsUrl(raw?: string | null): boolean {
   }
 }
 
+/**
+ * Honest copy for a quota refresh that did not yield a fresh snapshot:
+ * only claim the previous cache was kept when the caller actually has one.
+ */
+export function formatQuotaRefreshFallback(
+  hasCachedSnapshot: boolean,
+  scope: "harnessAccounts" | "harness" | "identity",
+): { tone: "warn"; text: string } {
+  const fallbackKey =
+    scope === "harnessAccounts"
+      ? "shared.harnessAccounts.quotaRefreshFallback"
+      : scope === "harness"
+        ? "shared.harness.quotaRefreshFallback"
+        : "shared.identity.quotaRefreshFallback";
+  const noCacheKey =
+    scope === "harnessAccounts"
+      ? "shared.harnessAccounts.quotaRefreshNoCache"
+      : scope === "harness"
+        ? "shared.harness.quotaRefreshNoCache"
+        : "shared.identity.quotaRefreshNoCache";
+  return {
+    tone: "warn",
+    text: hasCachedSnapshot
+      ? tr(fallbackKey, "未取得最新额度，已保留上次缓存。")
+      : tr(noCacheKey, "暂未获取到额度记录，请发起一次对话或稍后再试。"),
+  };
+}
+
 export function middleTruncateText(value: string, maxLen = 38): string {
   const trimmed = value.trim();
   if (trimmed.length <= maxLen || maxLen < 7) return trimmed;

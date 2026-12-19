@@ -1042,10 +1042,14 @@ export class OpenResources {
         const account = await this.harnessAccounts.requireRecord(scopeId);
         if (account.lastAuthState === "logged-out" || (auto && account.enabled === false)) return null;
         return refresh(account.targetId, async () => {
-          const extraDirs = await accountQuotaProfiles(this.privateRoot, account.targetId, scopeId, this.home);
+          const catalog = await readCatalog(this.home, ["harness", "identity"]);
+          // Only identities explicitly bound to this fixed account may expose their 2-level profile;
+          // other accounts' 2-level profile directories are never scanned.
+          const fixedIdentityIds = catalog.resources.flatMap((row) =>
+            row.kind === "identity" && row.accountId === scopeId && row.accountPool !== true ? [row.id] : []);
+          const extraDirs = await accountQuotaProfiles(this.privateRoot, account.targetId, scopeId, this.home, fixedIdentityIds);
           if (!extraDirs.length) return;
           const configDir = await existingAccountDir(this.privateRoot, account.targetId, scopeId);
-          const catalog = await readCatalog(this.home, ["harness"]);
           let entryPath: string | undefined;
           if (configDir && account.lastAuthState === "logged-in") {
             for (const harness of catalog.resources) {

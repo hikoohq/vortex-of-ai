@@ -233,26 +233,41 @@ export interface PoolRefreshSummary {
   succeeded: number;
   failed: number;
   empty: number;
+  /** Present when the caller knows which accounts had a previous cache; omitted for legacy summaries. */
+  retainedCache?: number;
 }
 
 export function summarizePoolRefreshResults(
   results: readonly HarnessAccountPoolRefreshResult["results"][number][],
+  hadCache?: (accountId: string) => boolean,
 ): PoolRefreshSummary {
   let succeeded = 0;
   let failed = 0;
   let empty = 0;
+  let retainedCache = 0;
   for (const item of results) {
     if (item.error) failed += 1;
     else if (item.snapshot) succeeded += 1;
-    else empty += 1;
+    else {
+      empty += 1;
+      if (hadCache?.(item.accountId)) retainedCache += 1;
+    }
   }
-  return { total: results.length, succeeded, failed, empty };
+  return {
+    total: results.length,
+    succeeded,
+    failed,
+    empty,
+    ...(hadCache ? { retainedCache } : {}),
+  };
 }
 
 export function formatPoolRefreshNotice(
-  summary: PoolRefreshSummary,
+  input: PoolRefreshSummary,
   locale: string,
 ): { tone: NoticeTone; text: string } {
+  const summary = { ...input, retainedCache: input.retainedCache ?? input.empty };
+  const noCache = summary.empty - summary.retainedCache;
   if (summary.failed === 0 && summary.empty === 0 && summary.succeeded > 0) {
     return {
       tone: "ok",
@@ -272,12 +287,26 @@ export function formatPoolRefreshNotice(
     };
   }
   if (summary.succeeded === 0 && summary.failed === 0) {
+    if (summary.retainedCache === 0) {
+      return {
+        tone: "warn",
+        text: tr("shared.harnessAccounts.poolRefreshedNoQuota", "暂未获取到额度记录，请发起一次对话或稍后再试。"),
+      };
+    }
+    if (noCache === 0) {
+      return {
+        tone: "warn",
+        text: tr("shared.harnessAccounts.poolRefreshedKeptCache", "未取得最新额度，已保留 {count} 个账号的上次缓存。", {
+          count: summary.retainedCache,
+        }),
+      };
+    }
     return {
       tone: "warn",
       text: tr(
-        "shared.harnessAccounts.poolRefreshedNoData",
-        "已完成刷新，但 {empty} 个账号暂无可展示额度数据。",
-        { empty: summary.empty },
+        "shared.harnessAccounts.poolRefreshedNoDataMixed",
+        "{cached} 个账号未取得最新额度，已保留上次缓存；{fresh} 个账号暂未获取到额度记录。",
+        { cached: summary.retainedCache, fresh: noCache },
       ),
     };
   }
@@ -297,10 +326,17 @@ export function formatPoolRefreshNotice(
       }),
     );
   }
-  if (summary.empty > 0) {
+  if (noCache > 0) {
     parts.push(
       tr("shared.harnessAccounts.poolRefreshPartEmpty", "{count} 个无数据", {
-        count: summary.empty,
+        count: noCache,
+      }),
+    );
+  }
+  if (summary.retainedCache > 0) {
+    parts.push(
+      tr("shared.harnessAccounts.poolRefreshPartKept", "{count} 个保留缓存", {
+        count: summary.retainedCache,
       }),
     );
   }

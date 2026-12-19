@@ -40,7 +40,7 @@ import {
   type QuotaAutoRefreshTier,
   type QuotaPoolMatrixRow,
 } from "./quota-components/index.js";
-import { middleTruncateText } from "./quota-display.js";
+import { formatQuotaRefreshFallback, middleTruncateText } from "./quota-display.js";
 
 type AccountPanelNotice =
   | { tone: NoticeTone; kind: "checkedAll"; count: number }
@@ -232,7 +232,8 @@ export function HarnessAccountsPanel({
 
   const handleRefreshAccountQuota = async (accountId: string) => {
     if (!bridge || busyKey) return;
-    const prevCheckedAt = accountsById.get(accountId)?.quota?.checkedAt ?? null;
+    const prevQuota = accountsById.get(accountId)?.quota ?? null;
+    const prevCheckedAt = prevQuota?.checkedAt ?? null;
     setBusyKey(`quota:${accountId}`);
     setNotice(null);
     try {
@@ -248,9 +249,8 @@ export function HarnessAccountsPanel({
         autoQuota.markRefreshed(`account:${accountId}`);
       } else if (!snap || snap.stale || snap.errorKind) {
         setNotice({
-          tone: "warn",
           kind: "checkedOne",
-          text: tr("shared.harnessAccounts.quotaRefreshFallback", "未取得最新额度，已保留上次缓存。"),
+          ...formatQuotaRefreshFallback(Boolean(prevQuota), "harnessAccounts"),
         });
       }
     } catch (error) {
@@ -267,6 +267,7 @@ export function HarnessAccountsPanel({
     setBusyKey("quota:all");
     setNotice(null);
     try {
+      const hadCachedAccountIds = new Set(orderedAccounts.filter((acc) => Boolean(acc.quota)).map((acc) => acc.id));
       const res = await bridge.invoke<HarnessAccountPoolRefreshResult>("harnessAccounts.pool.refresh", {
         targetId,
       });
@@ -280,7 +281,7 @@ export function HarnessAccountsPanel({
         }
       }
       await onReload();
-      const summary = summarizePoolRefreshResults(results);
+      const summary = summarizePoolRefreshResults(results, (accountId) => hadCachedAccountIds.has(accountId));
       const formatted = formatPoolRefreshNotice(summary, locale);
       setNotice({ tone: formatted.tone, kind: "poolRefreshed", summary });
     } catch (error) {

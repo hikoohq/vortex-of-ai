@@ -177,7 +177,8 @@ export async function existingQuotaProfile(root: string, dir: string): Promise<s
   if (actual && actual === join(await realpath(root), relative(root, dir))) return actual;
 }
 
-export async function accountQuotaProfiles(privateRoot: string, targetId: string, accountId: string, home?: string): Promise<string[]> {
+export async function accountQuotaProfiles(privateRoot: string, targetId: string, accountId: string, home?: string,
+  fixedIdentityIds?: readonly string[]): Promise<string[]> {
   const accountDir = await existingAccountDir(privateRoot, targetId, accountId);
   const profiles = accountDir ? [accountDir] : [];
   const members = await existingQuotaProfile(privateRoot, join(privateRoot, "account-profiles", targetId, "members"));
@@ -195,8 +196,16 @@ export async function accountQuotaProfiles(privateRoot: string, targetId: string
     const root = accountProfilesPath(home);
     const target = await existingQuotaProfile(home, join(root, checkId(targetId)));
     if (target) {
+      // Fixed-account sessions for non-project identities live at `<target>/<identityId>` (2 levels).
+      const fixed = new Set((fixedIdentityIds ?? []).map((identityId) => {
+        try { return checkId(identityId); } catch { return ""; }
+      }).filter(Boolean));
       for (const identity of await readdir(target, { withFileTypes: true })) {
         if (!identity.isDirectory()) continue;
+        if (fixed.has(identity.name)) {
+          const fixedDir = await existingQuotaProfile(target, join(target, identity.name));
+          if (fixedDir) profiles.push(fixedDir);
+        }
         const dir = await existingQuotaProfile(target, join(target, identity.name, accountId));
         if (dir) profiles.push(dir);
       }

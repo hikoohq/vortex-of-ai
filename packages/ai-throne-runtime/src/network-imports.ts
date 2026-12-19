@@ -71,9 +71,11 @@ export class NetworkImports {
       const item = preview.items.get(row.candidateId);
       if (!item) throw invalidArgument("Proxy candidate is absent from the import preview.");
       selected.add(row.candidateId);
-      const protocol = row.protocol ?? item.node.protocol;
+      const requested = row.protocol ?? item.node.protocol;
       if (row.protocol !== undefined && (!item.fourPart || (row.protocol !== "http" && row.protocol !== "socks5")))
         throw invalidArgument("Only four-part proxies allow a protocol override.");
+      // Four-part SOCKS5 always uses remote DNS (`socks5h`), matching `parseProxyImport`.
+      const protocol = item.fourPart && requested === "socks5" ? "socks5h" : requested;
       const name = row.name === undefined ? item.node.name : row.name;
       if (typeof name !== "string" || !name.trim() || name.length > 120 || /[\x00-\x1f\x7f]/.test(name))
         throw invalidArgument("Invalid proxy node name.");

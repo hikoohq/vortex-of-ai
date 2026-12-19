@@ -41,6 +41,7 @@ import { ListDetailLayout, type ListDetailMode } from "./layout.js";
 import { PaperDraftCard } from "./paper-card.js";
 import {
   createQuotaOverlayTracker,
+  formatQuotaRefreshFallback,
   recordQuotaOverlay,
   resolveFreshQuota,
 } from "./quota-display.js";
@@ -745,10 +746,7 @@ export function HarnessManagerPanel({ active = true, onChanged, focusRequest, on
       if (isFreshValidQuotaSnapshot(rawSnap, prevCheckedAt)) {
         autoQuota.markRefreshed(`harness:${entry.id}`);
       } else if (!rawSnap || rawSnap.stale || rawSnap.errorKind) {
-        setNotice({
-          tone: "warn",
-          text: tr("shared.harness.quotaRefreshFallback", "未取得最新额度，已保留上次缓存。"),
-        });
+        setNotice(formatQuotaRefreshFallback(Boolean(entry.quota ?? nextQuota), "harness"));
       }
     } catch (error) {
       setNotice({ tone: "error", text: formatVortexError(error) });
