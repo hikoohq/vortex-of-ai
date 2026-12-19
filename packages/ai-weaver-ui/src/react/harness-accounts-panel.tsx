@@ -1,13 +1,13 @@
 import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
-import type {
-  HarnessAccountAuthStatusResult,
-  HarnessAccountPoolRefreshResult,
-  HarnessAccountRecord,
-  HarnessAccountsOrderResult,
-  HarnessAccountSummary,
-  HarnessAuthFlowKind,
-  QuotaGetResult,
-  UnifiedQuotaSnapshot,
+import {
+  type HarnessAccountAuthStatusResult,
+  type HarnessAccountPoolRefreshResult,
+  type HarnessAccountRecord,
+  type HarnessAccountsOrderResult,
+  type HarnessAccountSummary,
+  type HarnessAuthFlowKind,
+  type QuotaGetResult,
+  type UnifiedQuotaSnapshot,
 } from "@hikoo-core/ai-law-contracts";
 import { tr } from "../i18n.js";
 import {
@@ -16,6 +16,11 @@ import {
   formatAccountStatusRefresh,
   harnessAccountStateMeta,
 } from "./account-auth-dialog.js";
+import {
+  formatHarnessAccountDisplayLabel,
+  nativeHarnessAccountBadgeLabel,
+  nativeHarnessAccountSubtitle,
+} from "./account-display.js";
 import { ActionMenu } from "./action-menu.js";
 import { useUiBridge, useUiLocale } from "./bridge.js";
 import { ConfigSectionCard } from "./config-card.js";
@@ -322,7 +327,7 @@ export function HarnessAccountsPanel({
       });
       await onReload();
       onChanged?.();
-      setNotice({ tone: "ok", kind: "setPrimary", label: acc.label });
+      setNotice({ tone: "ok", kind: "setPrimary", label: formatHarnessAccountDisplayLabel(acc) });
     } catch (error) {
       setNotice({ tone: "error", kind: "error", error });
     } finally {
@@ -345,7 +350,7 @@ export function HarnessAccountsPanel({
       setNotice({
         tone: "ok",
         kind: enabled ? "toggledOn" : "toggledOff",
-        label: acc.label,
+        label: formatHarnessAccountDisplayLabel(acc),
       });
     } catch (error) {
       setNotice({ tone: "error", kind: "error", error });
@@ -387,7 +392,7 @@ export function HarnessAccountsPanel({
         harnessId,
       });
       await onReload();
-      const feedback = formatAccountStatusRefresh(res, acc.label);
+      const feedback = formatAccountStatusRefresh(res, formatHarnessAccountDisplayLabel(acc));
       setNotice({
         tone: res.state === "logged-in" ? "ok" : feedback.isError ? "warn" : "info",
         kind: "checkedOne",
@@ -475,7 +480,7 @@ export function HarnessAccountsPanel({
         tone: "warn" as NoticeTone,
         text: tr(
           "shared.harnessAccounts.poolNoneEnabledText",
-          "所有托管账号均已停用，跟随顺序池的身份将无法自动调度。",
+          "所有官方账号均已停用，跟随顺序池的身份将无法自动调度。",
         ),
       };
     }
@@ -530,6 +535,7 @@ export function HarnessAccountsPanel({
       const isPending = Boolean(acc.pendingFlow);
       const authMeta = harnessAccountStateMeta(acc.lastAuthState, isPending);
       const isActive = decision.selectedAccountId === acc.id;
+      const isNative = acc.isNative === true;
       const snapshot = accountQuotaToDisplaySnapshot(acc, acc.poolTier, poolNowMs);
       const badges: Array<{ label: string; tone?: StatusTone }> = [
         { label: authMeta.label, tone: authMeta.tone },
@@ -545,8 +551,13 @@ export function HarnessAccountsPanel({
       return {
         id: acc.id,
         rank: acc.rank || idx + 1,
-        title: acc.label,
-        subtitle: acc.accountLabel ? middleTruncateText(acc.accountLabel, 38) : acc.id,
+        title: formatHarnessAccountDisplayLabel(acc),
+        ...(isNative
+          ? {
+              leadingBadge: { label: nativeHarnessAccountBadgeLabel(), tone: "info" as StatusTone },
+              subtitle: middleTruncateText(nativeHarnessAccountSubtitle(acc), 38),
+            }
+          : { subtitle: acc.accountLabel ? middleTruncateText(acc.accountLabel, 38) : acc.id }),
         badges,
         enabled: acc.enabled !== false,
         isPrimary: idx === 0,
@@ -674,6 +685,20 @@ export function HarnessAccountsPanel({
           renderRowActions={(row) => {
             const acc = accountsById.get(row.id);
             if (!acc) return null;
+            if (acc.isNative === true) {
+              return (
+                <Button
+                  size="small"
+                  variant="quiet"
+                  data-action="harness-account-check-status"
+                  title={tr("shared.harnessAccounts.nativeCheckOnly", "仅只读检查本机原生登录状态")}
+                  disabled={Boolean(busyKey)}
+                  onClick={() => void handleCheckOne(acc)}
+                >
+                  {tr("shared.harnessAccounts.checkOne", "检查状态")}
+                </Button>
+              );
+            }
             const inUse = acc.usedBy.length > 0;
             const usedNames = acc.usedBy.map((u) => u.identityName || u.identityId).join(listSep);
             return (
@@ -745,17 +770,22 @@ export function HarnessAccountsPanel({
             if (!acc) return null;
             const inUse = acc.usedBy.length > 0;
             const usedNames = acc.usedBy.map((u) => u.identityName || u.identityId).join(listSep);
+            const isNative = acc.isNative === true;
             const checkedText = formatCheckedTime(acc.lastCheckedAt, locale);
             const displaySnapshot = accountQuotaToDisplaySnapshot(acc, acc.poolTier, poolNowMs);
             return (
               <div className="sp-ha-row-detail" data-account-detail={acc.id}>
                 <QuotaMetricGrid
                   variant="compact"
-                  title={acc.label}
+                  title={formatHarnessAccountDisplayLabel(acc)}
                   subtitle={
                     [
-                      acc.accountLabel ? middleTruncateText(acc.accountLabel, 42) : null,
-                      acc.id,
+                      isNative
+                        ? nativeHarnessAccountSubtitle(acc)
+                        : acc.accountLabel
+                          ? middleTruncateText(acc.accountLabel, 42)
+                          : null,
+                      ...(isNative ? [] : [acc.id]),
                       checkedText
                         ? tr("shared.harnessAccounts.lastChecked", "上次检测：{time}", { time: checkedText })
                         : null,
@@ -765,12 +795,12 @@ export function HarnessAccountsPanel({
                   }
                   snapshot={displaySnapshot}
                   showSourceBadge
-                  sourceKind="account"
+                  sourceKind={isNative ? "harness" : "account"}
                   unsupportedReason={acc.lastAuthState === "logged-out" ? "not-queried" : undefined}
                   canRefresh={acc.lastAuthState !== "logged-out"}
                   refreshing={busyKey === `quota:${acc.id}`}
                   onRefresh={() => handleRefreshAccountQuota(acc.id)}
-                  onRepairAuth={() => setAuthDialog({ open: true, account: acc })}
+                  {...(isNative ? {} : { onRepairAuth: () => setAuthDialog({ open: true, account: acc }) })}
                 />
                 <div className="sp-ha-usage">
                   {inUse ? (
@@ -789,16 +819,27 @@ export function HarnessAccountsPanel({
                         ))}
                       </div>
                       <p className="sp-meta sp-ha-inuse-note">
-                        {tr(
-                          "shared.harnessAccounts.inUseGuard",
-                          "已被 {count} 个身份引用（{names}），请先在「命途」解绑后再删除。",
-                          { count: acc.usedBy.length, names: usedNames },
-                        )}
+                        {isNative
+                          ? tr(
+                              "shared.harnessAccounts.nativeInUseNote",
+                              "被 {count} 个身份引用（{names}）；本机原生登录态为内置只读槽位，删除或退出请在对应本机 CLI 中操作。",
+                              { count: acc.usedBy.length, names: usedNames },
+                            )
+                          : tr(
+                              "shared.harnessAccounts.inUseGuard",
+                              "已被 {count} 个身份引用（{names}），请先在「命途」解绑后再删除。",
+                              { count: acc.usedBy.length, names: usedNames },
+                            )}
                       </p>
                     </>
                   ) : (
                     <span className="sp-meta">
-                      {tr("shared.harnessAccounts.unusedHint", "尚未被自定义身份引用")}
+                      {isNative
+                        ? tr(
+                            "shared.harnessAccounts.nativeReadonlyNote",
+                            "内置只读槽位：本机原生登录态由本机 CLI 直接管理，Hikoo 仅只读复用，不会删除、改名或退出该登录态；如需变更请直接在本机 CLI 中操作。",
+                          )
+                        : tr("shared.harnessAccounts.unusedHint", "尚未被自定义身份引用")}
                     </span>
                   )}
                 </div>

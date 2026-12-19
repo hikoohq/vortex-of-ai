@@ -31,7 +31,7 @@ import {
   evaluateQuickLaunchState,
   formatIdentityError,
   getIdentityParentHarnessId,
-  getIdentitySupplyMode,
+  getIdentityLaunchRouteMode,
   identityRefKey,
   normalizeWorkbenchItem,
   partitionIdentitiesForCombination,
@@ -653,24 +653,24 @@ export function IdentityQuickLaunchDialog({
 
   const effectiveRouteMode = useMemo<IdentitySupplyMode>(() => {
     if (isRecordResume) {
-      return lockedIdentityItem ? getIdentitySupplyMode(lockedIdentityItem) : "native";
+      return lockedIdentityItem ? getIdentityLaunchRouteMode(lockedIdentityItem) : "native";
     }
     if (mode === "combination") {
       if (comboStrategy === "mounted") {
         const item = identityByKey.get(selectedRefKey);
-        return item ? getIdentitySupplyMode(item) : "native";
+        return item ? getIdentityLaunchRouteMode(item) : "native";
       }
       if (comboStrategy === "fork") {
         const item = identityByKey.get(forkSourceKey);
-        return item ? getIdentitySupplyMode(item) : "native";
+        return item ? getIdentityLaunchRouteMode(item) : "native";
       }
       if (comboStrategy === "attach") {
         const target = attachableDerived.find((item) => (item.ref.identity ?? item.id) === attachTargetId);
-        return target ? getIdentitySupplyMode(target) : "native";
+        return target ? getIdentityLaunchRouteMode(target) : "native";
       }
       return "native";
     }
-    return activeIdentityItem ? getIdentitySupplyMode(activeIdentityItem) : "native";
+    return activeIdentityItem ? getIdentityLaunchRouteMode(activeIdentityItem) : "native";
   }, [
     activeIdentityItem,
     attachTargetId,

@@ -1,4 +1,6 @@
 import { tr } from "../../i18n.js";
+import { isNativeHarnessAccountId } from "@hikoo-core/ai-law-contracts";
+import { nativeHarnessAccountSlotLabel } from "../account-display.js";
 import type {
   UnifiedUsageFilters,
   UnifiedUsageLedgerSortBy,
@@ -103,6 +105,7 @@ export function formatUsageRowDisplay(
       row.accountId === UNATTRIBUTED_SENTINEL ||
       (!row.accountId && !row.accountLabel);
     if (isUnattr) return { primary: unattributed };
+    if (isNativeHarnessAccountId(row.accountId)) return { primary: nativeHarnessAccountSlotLabel() };
     const primary = row.accountLabel || row.label || row.accountId || row.key;
     const secondary = row.accountId && row.accountId !== primary ? row.accountId : undefined;
     return { primary, secondary };

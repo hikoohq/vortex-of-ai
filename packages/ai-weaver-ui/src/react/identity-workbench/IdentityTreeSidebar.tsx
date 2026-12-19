@@ -772,7 +772,9 @@ export const IdentityTreeSidebar = memo(function IdentityTreeSidebar({
                                           supplyMode === "gateway"
                                             ? "gateway"
                                             : supplyMode === "account"
-                                              ? "account"
+                                              ? fixedAcc?.isNative === true
+                                                ? "harness"
+                                                : "account"
                                               : "harness"
                                         }
                                         hideWhenEmpty

@@ -1,5 +1,7 @@
 import { useMemo } from "react";
 import { tr } from "../../i18n.js";
+import { isNativeHarnessAccountId } from "@hikoo-core/ai-law-contracts";
+import { formatUsageAccountLabel } from "../account-display.js";
 import { useUiLocale } from "../bridge.js";
 import { Button } from "../controls.js";
 import { Select, type SelectOptionItem } from "../inputs.js";
@@ -141,12 +143,12 @@ export function buildUsageFilterOptions(
       }
       if (seen.has(item.accountId)) continue;
       seen.add(item.accountId);
-      const label = item.accountLabel || item.accountId;
-      const description = item.accountId !== label ? item.accountId : undefined;
+      const label = formatUsageAccountLabel(item.accountId, item.accountLabel);
+      const description = item.accountId !== label && !isNativeHarnessAccountId(item.accountId) ? item.accountId : undefined;
       opts.push({ value: item.accountId, label, ...(description ? { description } : {}) });
     }
     if (values.account && values.account !== UNATTRIBUTED_SENTINEL && !seen.has(values.account)) {
-      opts.push({ value: values.account, label: values.account });
+      opts.push({ value: values.account, label: formatUsageAccountLabel(values.account) });
     }
     if (hasUnattributed || values.account === UNATTRIBUTED_SENTINEL) {
       opts.push({ value: UNATTRIBUTED_SENTINEL, label: unattrLabel });

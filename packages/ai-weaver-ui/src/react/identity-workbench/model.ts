@@ -1,5 +1,6 @@
 import {
   formatContextWindowTokens,
+  isNativeHarnessAccountId,
   resolveModelContextWindow,
   supportsDesktopDirectory,
   supportsDesktopLaunch,
@@ -25,6 +26,11 @@ import {
 } from "@hikoo-core/ai-law-contracts";
 import { normalizeHikooIdInput, slugifyHikooId } from "../../hikoo-id.js";
 import { tr } from "../../i18n.js";
+import {
+  formatHarnessAccountDisplayLabel,
+  formatHarnessAccountIdDisplay,
+  nativeHarnessAccountSlotLabel,
+} from "../account-display.js";
 import { resolveDerivedInheritedBaseDefaults } from "../cascading-model-model.js";
 import { extractMarketCategories } from "../asset-origin.js";
 import { formatVortexError, type VortexErrorOverrides } from "../errors.js";
@@ -405,6 +411,24 @@ export function getIdentitySupplyMode(item: IdentityWorkbenchItem): IdentitySupp
   return resolveIdentitySupplyMode(gw, acc, pool);
 }
 
+/**
+ * True when the identity pins the built-in native slot as a fixed account
+ * (`supplyMode: "account"`, no pool, `accountId: native-<targetId>`). Such
+ * identities run directly against the local native directory, so desktop
+ * launch follows native-route rules.
+ */
+export function isNativeFixedAccountIdentity(item: IdentityWorkbenchItem): boolean {
+  if (item.default || getIdentitySupplyMode(item) !== "account") return false;
+  if (readIdentityAccountPool(item.document, item.accountPool)) return false;
+  const accId = readIdentityAccountId(item.document) || item.accountId || "";
+  return isNativeHarnessAccountId(accId);
+}
+
+/** Route mode used for launch/desktop gating; native-pinned fixed accounts behave like native routes. */
+export function getIdentityLaunchRouteMode(item: IdentityWorkbenchItem): IdentitySupplyMode {
+  return isNativeFixedAccountIdentity(item) ? "native" : getIdentitySupplyMode(item);
+}
+
 export function getIdentityParentHarnessId(item: IdentityWorkbenchItem): string {
   if (item.ref.harness) return item.ref.harness;
   if (typeof item.document.harness === "string" && item.document.harness.trim()) {
@@ -526,26 +550,30 @@ export function describeIdentityIssue(issue: CoreIdentityIssue): { title: string
         ),
       };
     }
-    case "ACCOUNT_NOT_FOUND":
+    case "ACCOUNT_NOT_FOUND": {
+      const missingId = String(d.id ?? d.accountId ?? "");
       return {
         title: tr("shared.identity.issue.accountMissingTitle", "官方账号不存在"),
         text: tr("shared.identity.issue.accountMissingText", "未找到账号「{id}」，请重新绑定官方账号。", {
-          id: String(d.id ?? d.accountId ?? ""),
+          id: isNativeHarnessAccountId(missingId) ? nativeHarnessAccountSlotLabel() : missingId,
         }),
       };
-    case "ACCOUNT_TARGET_MISMATCH":
+    }
+    case "ACCOUNT_TARGET_MISMATCH": {
+      const mismatchId = String(d.accountId ?? "");
       return {
         title: tr("shared.identity.issue.accountMismatchTitle", "账号与基类引擎不匹配"),
         text: tr(
           "shared.identity.issue.accountMismatchText",
           "账号「{accountId}」属于 {accountTargetId}，与当前引擎 {harnessTargetId} 不匹配。",
           {
-            accountId: String(d.accountId ?? ""),
+            accountId: isNativeHarnessAccountId(mismatchId) ? nativeHarnessAccountSlotLabel() : mismatchId,
             accountTargetId: String(d.accountTargetId ?? ""),
             harnessTargetId: String(d.harnessTargetId ?? ""),
           },
         ),
       };
+    }
     case "IDENTITY_LOGIN_UNSUPPORTED":
       return {
         title: tr("shared.identity.issue.loginUnsupportedTitle", "基类不支持独立账号登录"),
@@ -860,9 +888,12 @@ export function describeIdentityOverrides(
     } else {
       const accId = readIdentityAccountId(item.document) || item.accountId || "";
       const acc = accountsById.get(accId);
+      const accDisplay = acc
+        ? formatHarnessAccountDisplayLabel(acc)
+        : formatHarnessAccountIdDisplay(accId, accountsById);
       chips.push({
         key: "supply",
-        label: tr("shared.identity.override.account", "账号 · {name}", { name: acc?.label ?? accId }),
+        label: tr("shared.identity.override.account", "账号 · {name}", { name: accDisplay }),
         tone: acc ? "accent" : "warn",
       });
     }
@@ -1033,7 +1064,7 @@ export function evaluateIdentitySupplyDiagnostics(
         tone: "error",
         title: tr("shared.identity.issue.accountMissingTitle", "官方账号不存在"),
         text: tr("shared.identity.issue.accountMissingText", "未找到账号「{id}」，请重新绑定官方账号。", {
-          id: draft.accountId.trim(),
+          id: formatHarnessAccountIdDisplay(draft.accountId.trim(), accountsById),
         }),
       };
     }
@@ -1045,7 +1076,7 @@ export function evaluateIdentitySupplyDiagnostics(
           "shared.identity.issue.accountMismatchText",
           "账号「{accountId}」属于 {accountTargetId}，与当前引擎 {harnessTargetId} 不匹配。",
           {
-            accountId: acc.label,
+            accountId: formatHarnessAccountDisplayLabel(acc),
             accountTargetId: acc.targetId,
             harnessTargetId: harness.targetId,
           },
@@ -1763,7 +1794,7 @@ export function resolveDerivedCoreSpecs(input: {
             label: tr("shared.identity.specs.provider", "供应商"),
             value: tr("shared.identity.specs.providerAccountPoolActive", "顺序池 · #{rank} {name}", {
               rank: poolActiveAccount.rank ?? 1,
-              name: poolActiveAccount.label,
+              name: formatHarnessAccountDisplayLabel(poolActiveAccount),
             }),
           }
         : poolExhausted
@@ -1786,7 +1817,9 @@ export function resolveDerivedCoreSpecs(input: {
                 value: tr("shared.identity.specs.providerAccountPool", "官方账号顺序池"),
               };
     } else {
-      const accName = account?.label?.trim() || draft.accountId.trim();
+      const accName = account
+        ? formatHarnessAccountDisplayLabel(account)
+        : formatHarnessAccountIdDisplay(draft.accountId.trim(), new Map());
       providerSpec = accName
         ? {
             key: "provider",

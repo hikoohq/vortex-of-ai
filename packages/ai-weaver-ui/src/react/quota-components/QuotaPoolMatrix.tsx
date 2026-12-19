@@ -394,6 +394,9 @@ export function QuotaPoolMatrix({
                     ) : (
                       <div className="sp-qmatrix-target-block">
                         <div className="sp-qmatrix-target-head">
+                          {row.leadingBadge && (
+                            <StatusBadge tone={row.leadingBadge.tone ?? "info"}>{row.leadingBadge.label}</StatusBadge>
+                          )}
                           <span className="sp-qmatrix-target-title" title={row.title}>
                             {row.title}
                           </span>

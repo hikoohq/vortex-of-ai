@@ -2,13 +2,13 @@ import { lstat, mkdir, readdir, realpath, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join, relative, resolve } from "node:path";
 import { DETAIL_CODES, failedPrecondition, forbidden, invalidArgument,
-  type ExecutionPermissionMode, type HarnessAdapter, type HarnessInstallation, type HarnessMcpServer, type HarnessModelEndpoint, type HostMcpName,
+  type ExecutionPermissionMode, type HarnessAccountRecord, type HarnessAdapter, type HarnessInstallation, type HarnessMcpServer, type HarnessModelEndpoint, type HostMcpName,
   type RpcCallContext } from "@hikoo-core/ai-law-contracts";
 import { checkId, freezeTools, gatewayDestinationDigest, harnessPath, isGatewayGroup, memberPaths, object, parseSessionRoute, sameSessionRoute, workspacePaths,
   type ExternalGateway, type Gateway, type GatewayProtocol, type Harness, type IdentityExtra, type IdentityRef, type ResolvedTool,
   type SessionRecord, type SessionRoute } from "@hikoo-core/ai-scroll-spec";
 import { isPathWithin, z } from "@hikoo-core/ai-tide-core";
-import type { ChaseRuntime } from "@hikoo-core/ai-chase-runtime";
+import type { ChaseRuntime, SessionPlan } from "@hikoo-core/ai-chase-runtime";
 import { accountLoginRequired, existingAccountDir, requireAccountLogin, type HarnessAccountManager } from "./harness-accounts.js";
 import type { MemberKeys } from "./member-keys.js";
 import { ensureMemberDirectory, existingLocation, type workspaceMember } from "./session-records.js";
@@ -28,6 +28,7 @@ export interface Services {
   accounts: HarnessAccountManager;
   chase: Pick<ChaseRuntime, "hasConflictingAccountSession" | "reserveAccountSession">;
   adapterFor(target: string): HarnessAdapter;
+  nativeQuotaTarget(targetId: string, harnessId: string): Promise<NonNullable<SessionPlan["quotaScope"]>>;
   canOpenMember(caller: RpcCallContext): boolean;
   canOpenAssessment?(caller: RpcCallContext): boolean;
   memberOwner(caller: RpcCallContext): string;
@@ -177,9 +178,10 @@ export async function existingQuotaProfile(root: string, dir: string): Promise<s
   if (actual && actual === join(await realpath(root), relative(root, dir))) return actual;
 }
 
-export async function accountQuotaProfiles(privateRoot: string, targetId: string, accountId: string, home?: string,
-  fixedIdentityIds?: readonly string[]): Promise<string[]> {
-  const accountDir = await existingAccountDir(privateRoot, targetId, accountId);
+export async function accountQuotaProfiles(privateRoot: string, account: Pick<HarnessAccountRecord, "id" | "targetId" | "isNative">,
+  home?: string, fixedIdentityIds?: readonly string[]): Promise<string[]> {
+  const { id: accountId, targetId } = account;
+  const accountDir = await existingAccountDir(privateRoot, account);
   const profiles = accountDir ? [accountDir] : [];
   const members = await existingQuotaProfile(privateRoot, join(privateRoot, "account-profiles", targetId, "members"));
   if (members) {
@@ -218,13 +220,17 @@ export async function sessionProfile(services: Pick<Services, "home" | "privateR
   route: SessionRoute, member?: MemberProfile, identityId?: string, harness?: Pick<Harness, "id" | "nativeExtensions">, poolAccountId?: string) {
   let identityProfileDir: string | undefined;
   const accountId = route.mode === "account" ? route.accountId : route.mode === "account-pool" ? checkId(poolAccountId) : undefined;
+  let account: HarnessAccountRecord | undefined;
   if (accountId) {
     requireAccountLogin(adapter);
-    await services.accounts.resolveAccount(adapter.targetId, accountId);
-    identityProfileDir = await existingAccountDir(services.privateRoot, adapter.targetId, accountId);
-    if (!identityProfileDir) throw accountLoginRequired(accountId);
+    account = await services.accounts.resolveAccount(adapter.targetId, accountId);
   }
-  const accountProfilesRoot = accountId ? (member ? services.privateRoot : accountProfilesPath(services.home)) : undefined;
+  const managedAccount = account?.isNative === true ? undefined : account;
+  if (managedAccount) {
+    identityProfileDir = await existingAccountDir(services.privateRoot, managedAccount);
+    if (!identityProfileDir) throw accountLoginRequired(managedAccount);
+  }
+  const accountProfilesRoot = managedAccount ? (member ? services.privateRoot : accountProfilesPath(services.home)) : undefined;
   const gatewayProfilesRoot = route.mode === "gateway" ? join(services.home, "runtime", "gateway-profiles") : undefined;
   const nativeExtensions = !identityId && route.mode === "native" && harness ? harness.nativeExtensions !== false : undefined;
   const isolatedConfig = Boolean(gatewayProfilesRoot || (nativeExtensions === false && adapter.capabilities.isolatedProfile));
@@ -234,8 +240,8 @@ export async function sessionProfile(services: Pick<Services, "home" | "privateR
   let targetDir: string | undefined;
   if (member) {
     const base = harnessPath(member.root, member.memberId, adapter.targetId);
-    targetDir = accountId
-      ? memberAccountProfile(services.privateRoot, adapter.targetId, member.workspaceId, member.memberId, accountId)
+    targetDir = managedAccount
+      ? memberAccountProfile(services.privateRoot, adapter.targetId, member.workspaceId, member.memberId, managedAccount.id)
       : gatewayProfilesRoot ? join(base, "gateway") : base;
   } else if (accountProfilesRoot) {
     targetDir = poolAccountId ? poolAccountProfile(services.home, adapter.targetId, checkId(identityId), poolAccountId)
@@ -245,7 +251,7 @@ export async function sessionProfile(services: Pick<Services, "home" | "privateR
   } else if (cleanProfilesRoot && harness) {
     targetDir = join(cleanProfilesRoot, adapter.targetId, harness.id);
   }
-  return { accountProfilesRoot, gatewayProfilesRoot, cleanProfilesRoot, home: services.home, identityProfileDir, targetDir, nativeOptions };
+  return { account, accountProfilesRoot, gatewayProfilesRoot, cleanProfilesRoot, home: services.home, identityProfileDir, targetDir, nativeOptions };
 }
 
 export async function ensureSessionProfile(
@@ -318,7 +324,8 @@ export async function sessionLocation(services: Services, input: Input, destinat
     if (targetDir && !gatewayProfilesRoot && (accountProfilesRoot || cleanProfilesRoot || member)) {
       await adapter.shareLogin({ nativeDir: location.nativeDir, harnessDir: targetDir, identityProfileDir, installation, ...nativeOptions });
     }
-    return { adapter, installation, environment: location.environment, harnessDir: targetDir ?? location.nativeDir, releaseAccountSession };
+    return { adapter, installation, environment: location.environment, harnessDir: targetDir ?? location.nativeDir, releaseAccountSession,
+      account: profile.account, isolatedNative: route.mode === "native" && Boolean(targetDir && nativeOptions.isolatedConfig) };
   } catch (error) {
     releaseAccountSession?.();
     throw error;

@@ -32,15 +32,6 @@ export async function openExternalAt(cwd: string) {
 const identifier = (value: unknown, field: string) => {
   try { return checkId(value); } catch { throw invalidArgument("Invalid " + field + "."); }
 };
-function requireNativeDesktop(route: SessionRoute) {
-  if (route.mode === "gateway")
-    throw failedPrecondition(
-      "Gateway-routed identities use an isolated local gateway endpoint and cannot be opened directly in the native desktop app.",
-      { code: "GATEWAY_DESKTOP_UNSUPPORTED", gatewayId: route.gatewayId },
-    );
-  if (route.mode === "account" || route.mode === "account-pool")
-    throw failedPrecondition("Open the managed Harness account in a terminal.", { code: DETAIL_CODES.IDENTITY_DESKTOP_UNSUPPORTED });
-}
 export class Locations {
   constructor(private readonly home: string, private readonly privateRoot: string,
     private readonly adapterFor: (target: string) => HarnessAdapter,
@@ -141,7 +132,7 @@ export class Locations {
       if (envRoot && location.environment.tempDir) await ensureMemberDirectory(envRoot, location.environment.tempDir);
       return { ...location, cwd: target.cwd, identity: target.identity,
         entryPath: adapter.kind === "cli" && extname(target.harness.entryPath).toLowerCase() === ".app" ? entry : target.harness.entryPath,
-        isolatedLogin: accountId !== undefined };
+        isolatedLogin: identityProfileDir !== undefined };
     };
     return accountId ? this.accounts.withAccountLock(accountId, prepare) : prepare();
   }
@@ -150,7 +141,7 @@ export class Locations {
       throw invalidArgument("Expected an identity or harness.");
     const allowCwd = caller.callerKind === "plugin" || caller.callerKind === "ui" || caller.callerKind === "host";
     const target = await this.resolveTarget(params, "opening the desktop app", allowCwd);
-    requireNativeDesktop(target.route);
+    await this.requireNativeDesktop(target.route, target.harness.targetId);
     const adapter = this.adapterFor(target.harness.targetId);
     if (!adapter.capabilities.openDesktop || !adapter.openDesktop) {
       throw notSupported("This harness does not support opening a desktop app.");
@@ -173,6 +164,16 @@ export class Locations {
     return params.cwd === undefined ? result
       : { ...result, directoryApplied: result.opened && shouldOpenDirectory ? (result.directoryApplied ?? true) : false };
   }
+  private async requireNativeDesktop(route: SessionRoute, targetId: string) {
+    if (route.mode === "gateway")
+      throw failedPrecondition(
+        "Gateway-routed identities use an isolated local gateway endpoint and cannot be opened directly in the native desktop app.",
+        { code: "GATEWAY_DESKTOP_UNSUPPORTED", gatewayId: route.gatewayId },
+      );
+    const account = route.mode === "account" ? await this.accounts.findRecord(route.accountId) : undefined;
+    if (route.mode === "account-pool" || (route.mode === "account" && (account?.targetId !== targetId || account.isNative !== true)))
+      throw failedPrecondition("Open the managed Harness account in a terminal.", { code: DETAIL_CODES.IDENTITY_DESKTOP_UNSUPPORTED });
+  }
   private async desktopOptions(target: Awaited<ReturnType<Locations["resolveTarget"]>>, adapter: HarnessAdapter, installation: HarnessInstallation) {
     const nativeExtensions = target.identity ? undefined : target.harness.nativeExtensions !== false;
     const location = nativeExtensions === false && adapter.capabilities.isolatedProfile
@@ -188,7 +189,7 @@ export class Locations {
     const adapter = this.adapterFor(target.harness.targetId);
     if (!adapter.capabilities.recoveryActions?.includes(action) || !adapter.recover) throw notSupported("Host recovery unavailable.");
     if (action === "reopen-desktop") {
-      requireNativeDesktop(target.route);
+      await this.requireNativeDesktop(target.route, target.harness.targetId);
       if (confirmed !== true) throw failedPrecondition("Confirm before reopening the desktop app.", { code: DETAIL_CODES.RECOVERY_CONFIRM_REQUIRED, action });
       if (!adapter.capabilities.openDesktop) throw notSupported("This harness does not support opening a desktop app.");
     }

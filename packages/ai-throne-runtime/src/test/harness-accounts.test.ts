@@ -1,19 +1,23 @@
 import * as assert from "node:assert/strict";
 import { generateKeyPairSync } from "node:crypto";
-import { lstat, readFile, rm, writeFile } from "node:fs/promises";
+import { lstat, mkdir, readFile, rm, utimes, writeFile } from "node:fs/promises";
 import { basename, join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import {
-  HARNESS_ACCOUNTS_CHANGED_EVENT, callerKey, isVortexError, unavailable, type HarnessAccountAuthStatusResult, type HarnessAccountsChangedEvent, type HarnessAccountsListResult,
+  CORE_QUOTA_CHANGED_EVENT, HARNESS_ACCOUNTS_CHANGED_EVENT, NATIVE_HARNESS_ACCOUNT_DEFAULT_LABEL,
+  callerKey, isVortexError, nativeHarnessAccountId, unavailable,
+  type HarnessAccountAuthStatusResult, type HarnessAccountRecord, type HarnessAccountsChangedEvent, type HarnessAccountsListResult,
   type HarnessAccountPoolDecision, type HarnessAccountPoolRefreshResult, type HarnessAccountsOrderResult, type HarnessTurnEvent,
   type AdapterCapabilitySummary, type HarnessAuthEvent, type HarnessAuthStartOptions, type HarnessAuthStartResult,
-  type HarnessLoginStatus, type HarnessQuotaUpdate, type HarnessRecoverOptions, type HarnessSession, type HarnessSessionOptions,
-  type HarnessTurnResult, type IdentitiesListResult, type QuotaGetResult,
+  type HarnessListModelsOptions, type HarnessLoginShareOptions, type HarnessLoginStatus, type HarnessOpenDesktopOptions,
+  type HarnessQuotaUpdate, type HarnessReadQuotaOptions,
+  type HarnessRecoverOptions, type HarnessSession, type HarnessSessionOptions, type HarnessTurnResult, type IdentitiesListResult,
+  type NotificationCenterSnapshot, type QuotaChangedEvent, type QuotaGetResult, type QuotaListResult,
 } from "@hikoo-core/ai-law-contracts";
-import { putSkill, readGroup, readSessionIndex, removeResource, writeGroup, writeResource } from "@hikoo-core/ai-scroll-spec";
-import { packRelease, sandbox } from "./daemon-fixture.js";
-import { accountProfilesPath, accountQuotaProfiles, memberAccountProfile, poolAccountProfile } from "../session-helpers.js";
+import { harnessPath, putSkill, readGroup, readSessionIndex, removeResource, writeGroup, writeResource } from "@hikoo-core/ai-scroll-spec";
+import { packRelease, sandbox, setTestEnv } from "./daemon-fixture.js";
+import { accountProfilesPath, accountQuotaProfiles, cleanProfilesPath, memberAccountProfile, poolAccountProfile } from "../session-helpers.js";
 import { host, owner, setupSessions } from "./session-fixture.js";
 import { FakeAdapter } from "./fake-adapter.js";
 
@@ -28,6 +32,7 @@ type OpenedPoolSession = { id: string; recordId: string; nativeSessionId: string
 async function setupPool(t: TestContext, member = false) {
   const f = await setupSessions(t);
   await f.confirm();
+  await f.core(method("update"), { accountId: nativeHarnessAccountId(f.adapter.targetId), enabled: false });
   await writeResource(f.home, "identity", "pool", poolDocument);
   if (member) {
     Object.assign(f.adapter, { kind: "desktop" });
@@ -43,32 +48,406 @@ async function setupPool(t: TestContext, member = false) {
   return { ...f, open };
 }
 
-test("account pool normalizes legacy ranks and atomically reorders an enabled primary", async t => {
-  const { privateRoot, adapter, core, runtime } = await setupSessions(t);
+function capturePoolTurns(t: TestContext, adapter: FakeAdapter) {
+  const sent: Array<{ configDir?: string; text: string }> = [];
+  const open = adapter.openSession.bind(adapter);
+  t.mock.method(adapter, "openSession", async (options: HarnessSessionOptions) => {
+    const session = await open(options);
+    const send = session.send.bind(session);
+    session.history = undefined; // Use the recorded session's on-disk history location.
+    session.send = (text, optionsForSend) => {
+      sent.push({ configDir: options.environment?.configDir, text });
+      return send(text, optionsForSend);
+    };
+    return session;
+  });
+  return sent;
+}
+
+test("fixed and pooled sessions use the native Codex login without changing its credentials", async t => {
+  const f = await setupSessions(t, undefined, undefined, "codex-cli");
+  const { root: fakeUserHome, home, privateRoot, adapter, workspace, core, call } = f;
+  setTestEnv(t, "HOME", fakeUserHome);
+  assert.equal(home, join(fakeUserHome, ".hikoo"));
+  const { targetId } = adapter, nativeId = nativeHarnessAccountId(targetId), nativeAccount = { accountId: nativeId };
+  const nativeDir = join(fakeUserHome, ".codex");
+  const authFile = join(nativeDir, "auth.json");
+  const managedDir = join(fakeUserHome, ".hikoo-private", "harness-accounts", targetId, "work");
+  const nativeFingerprint = "a".repeat(16), managedFingerprint = "b".repeat(16);
+  const credentials = (fingerprint: string) => JSON.stringify({ tokens: { account_id: fingerprint, access_token: "fixture" } }) + "\n";
+  await writeFile(authFile, credentials(nativeFingerprint));
+  await utimes(authFile, 1_700_000_000, 1_700_000_000);
+  const original = { bytes: await readFile(authFile), mtimeMs: (await lstat(authFile)).mtimeMs };
+  const fingerprint = async (dir = nativeDir) =>
+    (JSON.parse(await readFile(join(dir, "auth.json"), "utf8")) as { tokens: { account_id: string } }).tokens.account_id;
+  const login = t.mock.method(adapter, "loginStatus", async ({ environment }: Parameters<typeof adapter.loginStatus>[0]) =>
+    ({ state: "logged-in" as const, accountFingerprint: await fingerprint(environment.configDir) }));
+  const readAccountFingerprint = t.mock.fn(({ environment }: { environment?: { configDir?: string } } = {}) => fingerprint(environment?.configDir));
+  const authStart = t.mock.fn(async () => { throw new Error("Native login must not start"); });
+  const authLogout = t.mock.fn(async () => ({ loggedOut: true }));
+  const listModels = t.mock.fn(async ({ environment }: HarnessListModelsOptions) =>
+    ({ models: [{ id: await fingerprint(environment?.configDir) }], source: "static" as const }));
+  const openDesktop = t.mock.fn(async (_options: HarnessOpenDesktopOptions) => ({ opened: true }));
+  let managedFull = false;
+  const reset = new Date(Date.now() + 60_000).toISOString();
+  const offline = t.mock.fn(async ({ environment }: HarnessReadQuotaOptions): Promise<HarnessQuotaUpdate> => {
+    const accountFingerprint = await fingerprint(environment?.configDir);
+    const native = accountFingerprint === nativeFingerprint;
+    return { source: "adapter-query", state: native ? "low" : managedFull ? "exhausted" : "ok",
+      checkedAt: new Date().toISOString(), accountFingerprint,
+      windows: [{ key: "5h", usedPercent: native || managedFull ? 100 : 20, resetsAt: reset }],
+      ...(native && { paidCreditsFallback: true, remaining: 10 }) };
+  });
+  Object.assign(adapter.capabilities, { openDesktop: true });
+  Object.assign(adapter, { authStart, authLogout, readAccountFingerprint, listModels, openDesktop, readQuotaOffline: offline });
+  await f.confirm();
+  await core(method("create"), { id: accountId, targetId, label: "Work" });
+  await writeFile(join(managedDir, "auth.json"), credentials(managedFingerprint));
+  const refresh = (scopeId: string) => core<QuotaGetResult>("quota.refresh", { scope: "account", scopeId });
+  assert.equal((await refresh(nativeId)).snapshot?.accountFingerprint, nativeFingerprint);
+  assert.equal(offline.mock.calls[0].arguments[0].environment, undefined);
+  const status = (accountId: string) => core<HarnessAccountAuthStatusResult>(method("auth.status"), { accountId, harnessId: "local", refresh: true });
+  assert.equal((await status(nativeId)).accountFingerprint, nativeFingerprint);
+  assert.equal(login.mock.calls[0].arguments[0].environment.configDir, nativeDir);
+  assert.equal((await status(accountId)).accountFingerprint, managedFingerprint);
+
+  await core("identities.save", { id: "fixed", document: { ...document, ...nativeAccount }, create: true });
+  await core("identities.derive", { id: "derived", name: "Derived", source: { kind: "harness", harnessId: "local" },
+    route: { mode: "account", ...nativeAccount } });
+  const catalog = await core<{ accounts: Array<{ id: string; isNative?: true }> }>("identities.deriveCatalog", {});
+  assert.equal(catalog.accounts.find(row => row.id === nativeId)?.isNative, true);
+  assert.deepEqual(await core("harnesses.listModels", { harnessId: "local", ...nativeAccount }),
+    { source: "static", models: [{ id: nativeFingerprint }] });
+  assert.deepEqual(await core("locations.openDesktop", { identity: "derived", cwd: workspace }), { opened: true, directoryApplied: true });
+  assert.equal(openDesktop.mock.calls[0].arguments[0].environment, undefined);
+
+  await writeResource(home, "identity", "legacy", { specVersion: "1", harness: "local" });
+  const open = (identity: string) => call<OpenedPoolSession>("sessions.open", { identity, cwd: workspace }, host);
+  const close = (sessionId: string) => call("harness.closeSession", { sessionId }, host);
+  const readHistory = t.mock.method(adapter, "readHistory");
+  for (const [identity, route] of [["legacy", { mode: "native" }], ["fixed", { mode: "account", ...nativeAccount }]] as const) {
+    const session = await open(identity);
+    assert.equal(adapter.opened.at(-1)?.environment?.configDir, nativeDir);
+    const record = await f.records.findByNative(targetId, session.nativeSessionId!);
+    assert.deepEqual((record?.["x-vortex"] as { route: unknown }).route, route);
+    await close(session.id);
+    await call("sessions.history", { recordId: session.recordId }, host);
+    assert.equal(readHistory.mock.calls.at(-1)?.arguments[0].environment?.configDir, nativeDir);
+  }
+  const plan = await f.resources.plan({ identity: "fixed", cwd: workspace }, host, "open");
+  assert.equal(plan.workbenchMeta?.supplySummary, "native");
+  await plan.release?.();
+
+  await refresh(accountId);
+  await writeResource(home, "identity", "pool", poolDocument);
+  const sent = capturePoolTurns(t, adapter);
+  adapter.historyRows = [{ id: "previous", role: "user", parts: [{ type: "text", text: "Continue from this turn" }] }];
+  readHistory.mock.resetCalls();
+  const pool = await open("pool");
+  assert.equal(adapter.opened.at(-1)?.environment?.configDir, managedDir);
+  const send = (text: string) => call("harness.send", { sessionId: pool.id, text }, host);
+  await send("Free window");
+  managedFull = true;
+  await refresh(accountId);
+  await send("Use native credits");
+  assert.equal(sent.at(-1)?.configDir, nativeDir);
+  assert.match(sent.at(-1)!.text, /Continue from this turn[\s\S]*Use native credits/);
+  assert.equal(f.chase.sessionQuotaScope(pool.id)?.scopeId, "local");
+  managedFull = false;
+  await refresh(accountId);
+  await send("Back to free window");
+  assert.equal(sent.at(-1)?.configDir, managedDir);
+  assert.match(sent.at(-1)!.text, /Continue from this turn[\s\S]*Back to free window/);
+  assert.deepEqual(readHistory.mock.calls.map(row => row.arguments[0].environment?.configDir), [managedDir, nativeDir]);
+  assert.ok(readAccountFingerprint.mock.calls.some(row => row.arguments[0] === undefined));
+  await close(pool.id);
+
+  for (const suffix of ["remove", "auth.logout", "auth.start"] as const)
+    await assert.rejects(core(method(suffix), nativeAccount), { code: "NOT_SUPPORTED" });
+  await assert.rejects(core(method("update"), { ...nativeAccount, label: "Rename" }), { code: "NOT_SUPPORTED" });
+  await assert.rejects(core(method("create"), { targetId, id: nativeId, label: "Reserved" }), { code: "INVALID_ARGUMENT" });
+  assert.deepEqual(await core(method("auth.cancel"), nativeAccount), { cancelled: false });
+  assert.deepEqual([authLogout.mock.callCount(), authStart.mock.callCount()], [0, 0]);
+  await assert.rejects(lstat(join(privateRoot, "harness-accounts", targetId, nativeId)), { code: "ENOENT" });
+  assert.deepEqual({ bytes: await readFile(authFile), mtimeMs: (await lstat(authFile)).mtimeMs }, original);
+});
+
+test("native member pools share login and continue history in the existing member directory", async t => {
+  const f = await setupPool(t, true);
+  const nativeId = nativeHarnessAccountId(f.adapter.targetId);
+  await f.core(method("setPrimary"), { accountId: nativeId });
+  const shareLogin = t.mock.fn(async (_options: HarnessLoginShareOptions) => {});
+  Object.assign(f.adapter, { shareLogin });
+  const sent = capturePoolTurns(t, f.adapter);
+  f.adapter.historyRows = [{ id: "previous", role: "user", parts: [{ type: "text", text: "Member continuation" }] }];
+  const readHistory = t.mock.method(f.adapter, "readHistory");
+  const session = await f.open();
+  const memberDir = harnessPath(f.workspace, "lead", f.adapter.targetId);
+  assert.equal(f.adapter.opened.at(-1)?.environment?.configDir, memberDir);
+  assert.deepEqual(shareLogin.mock.calls.map(({ arguments: [options] }) =>
+    [options.nativeDir, options.harnessDir, options.identityProfileDir]), [[f.adapter.nativeDir, memberDir, undefined]]);
+  await f.core(method("setPrimary"), { accountId: "first" });
+  await f.call("harness.send", { sessionId: session.id, text: "Managed follow-up" });
+  assert.match(sent.at(-1)!.text, /Member continuation[\s\S]*Managed follow-up/);
+  assert.equal(readHistory.mock.calls[0].arguments[0].environment?.configDir, memberDir);
+  await f.core(method("setPrimary"), { accountId: nativeId });
+  await f.call("harness.send", { sessionId: session.id, text: "Native follow-up" });
+  assert.equal(sent.at(-1)?.configDir, memberDir);
+  assert.match(sent.at(-1)!.text, /Member continuation[\s\S]*Native follow-up/);
+});
+
+test("native quota shares one observation, emits both scopes and alerts once per change", async t => {
+  const f = await setupSessions(t);
+  const nativeId = nativeHarnessAccountId(f.adapter.targetId);
+  const canonical = { scope: "harness", scopeId: "local" }, native = { scope: "account", scopeId: nativeId };
+  await f.confirm();
+  const reset = new Date(Date.now() + 60_000).toISOString();
+  const observation = (usedPercent: number): HarnessQuotaUpdate => ({
+    state: usedPercent === 100 ? "exhausted" : "ok", source: "adapter-query", checkedAt: new Date().toISOString(),
+    windows: [{ key: "5h", usedPercent, resetsAt: reset }],
+  });
+  const offline = t.mock.fn(async () => observation(100));
+  Object.assign(f.adapter, { readQuotaOffline: offline });
+  const events: QuotaChangedEvent[] = [];
+  t.after(f.runtime.onEvent(CORE_QUOTA_CHANGED_EVENT, event => events.push(event as QuotaChangedEvent)));
+  const refresh = (ref: typeof native, auto?: boolean) => f.core<QuotaGetResult>("quota.refresh", { ...ref, auto });
+  const get = (ref: typeof native) => f.core<QuotaGetResult>("quota.get", ref);
+  const notices = async () => (await f.core<NotificationCenterSnapshot>("notifications.list", {})).items
+    .flatMap(item => item.quota ? [[item.quota.scope, item.quota.scopeId, item.quota.state]] : []);
+
+  await Promise.all([refresh(canonical, true), refresh(native, true)]);
+  assert.equal(offline.mock.callCount(), 1);
+  const exhausted = (await get(canonical)).snapshot;
+  assert.equal(exhausted?.state, "exhausted");
+  assert.deepEqual((await get(native)).snapshot, { ...exhausted, ...native });
+  assert.deepEqual(events, [
+    { ...canonical, snapshot: exhausted },
+    { ...native, snapshot: { ...exhausted, ...native } },
+  ]);
+  assert.deepEqual(await notices(), [["harness", "local", "exhausted"]]);
+  await f.core(method("update"), { accountId: nativeId, enabled: false });
+  assert.deepEqual(await refresh(native, true), { snapshot: null });
+  assert.equal(offline.mock.callCount(), 1);
+  await f.core(method("update"), { accountId: nativeId, enabled: true });
+
+  await writeResource(f.home, "identity", "fixed", { ...document, accountId: nativeId });
+  const session = await f.call<OpenedPoolSession>("sessions.open", { identity: "fixed", cwd: f.workspace }, host);
+  f.chase.getSession(session.id, callerKey(host))!.readQuota = async () => observation(20);
+  const recovered = (await refresh(native)).snapshot;
+  assert.equal(recovered?.state, "ok");
+  assert.equal(offline.mock.callCount(), 1);
+  assert.deepEqual((await get(canonical)).snapshot, { ...recovered, ...canonical });
+  assert.deepEqual(await f.core<QuotaListResult>("quota.list", {}), { items: [{ ...recovered, ...canonical }] });
+  assert.deepEqual(events.slice(2), [
+    { ...canonical, snapshot: { ...recovered, ...canonical } },
+    { ...native, snapshot: recovered },
+  ]);
+  assert.deepEqual(await notices(), [["harness", "local", "reset"]]);
+  await f.call("harness.closeSession", { sessionId: session.id }, host);
+  f.adapter.login = "logged-out";
+  await f.core(method("auth.status"), { accountId: nativeId, refresh: true });
+  assert.deepEqual(await refresh(native, true), { snapshot: null });
+  assert.deepEqual(await get(canonical), { snapshot: null });
+  assert.equal(offline.mock.callCount(), 1);
+  await assert.rejects(f.call("sessions.open", { identity: "fixed", cwd: f.workspace }, host),
+    { code: "FAILED_PRECONDITION", details: { code: "LOGIN_REQUIRED" } });
+});
+
+test("isolated Harness and native fallback refresh independently and clear both caches on a mode change", async t => {
+  const f = await setupSessions(t);
+  const { targetId } = f.adapter, nativeId = nativeHarnessAccountId(targetId);
+  f.resources.enableCatalogWatch();
+  await f.confirm();
+  const setMode = (nativeExtensions: boolean) => f.core("harnesses.setNativeOptions", { id: "local", nativeExtensions });
+  await setMode(false);
+  const { id } = await f.call<OpenedPoolSession>("sessions.open", { harness: "local", cwd: f.workspace }, host);
+  assert.deepEqual(f.chase.sessionQuotaScope(id), { scope: "harness", scopeId: "local" });
+  await f.call("harness.closeSession", { sessionId: id }, host);
+  const isolatedDir = join(cleanProfilesPath(f.home), targetId, "local");
+  const offline = t.mock.fn(async ({ environment }: HarnessReadQuotaOptions): Promise<HarnessQuotaUpdate> =>
+    ({ state: "ok", remaining: environment?.configDir === isolatedDir ? 66 : 42,
+      source: "adapter-query", checkedAt: new Date().toISOString() }));
+  Object.assign(f.adapter, { readQuotaOffline: offline });
+  const harness = { scope: "harness", scopeId: "local" }, native = { scope: "account", scopeId: nativeId };
+  const events: QuotaChangedEvent[] = [];
+  t.after(f.runtime.onEvent(CORE_QUOTA_CHANGED_EVENT, event => events.push(event as QuotaChangedEvent)));
+  const refreshBoth = () => Promise.all([harness, native].map(ref => f.core("quota.refresh", { ...ref, auto: true })));
+  const remaining = async (ref: typeof native) => (await f.core<QuotaGetResult>("quota.get", ref)).snapshot?.remaining;
+  await refreshBoth();
+  assert.deepEqual([await remaining(harness), await remaining(native)], [66, 42]);
+  const nativeRead = offline.mock.calls.find(({ arguments: [options] }) => !options.environment);
+  assert.equal(nativeRead?.arguments[0].entryPath, f.entryPath);
+  assert.deepEqual(events.map(row => row.scope).sort(), ["account", "harness"]);
+  await setMode(false);
+  await refreshBoth();
+  assert.equal(offline.mock.callCount(), 2);
+
+  await setMode(true);
+  assert.equal(await remaining(native), undefined);
+  assert.deepEqual(await f.core<QuotaListResult>("quota.list", {}), { items: [] });
+  events.length = 0;
+  await refreshBoth();
+  assert.deepEqual([await remaining(harness), await remaining(native)], [42, 42]);
+  assert.equal(offline.mock.callCount(), 3);
+  assert.deepEqual(events.map(row => [row.scope, row.scopeId]), [["harness", "local"], ["account", nativeId]]);
+  assert.deepEqual((await f.core<QuotaListResult>("quota.list", {})).items.map(row => row.scope), ["harness"]);
+  await setMode(false);
+  assert.deepEqual([await remaining(harness), await remaining(native)], [undefined, undefined]);
+});
+
+test("an old derived identity reports native quota even when its Harness isolates config", { timeout: 5000 }, async t => {
+  const f = await setupSessions(t);
+  const { targetId } = f.adapter, native = { scope: "account", scopeId: nativeHarnessAccountId(targetId) };
+  await f.confirm();
+  await f.core("harnesses.setNativeOptions", { id: "local", nativeExtensions: false });
+  await writeResource(f.home, "identity", "legacy", { harness: "local" });
+  await f.core(method("create"), { id: accountId, targetId, label: "Work" });
+  await f.core(method("auth.status"), { ...account, refresh: true });
+  const open = f.adapter.openSession.bind(f.adapter);
+  let pushQuota!: (update: HarnessQuotaUpdate) => void;
+  t.mock.method(f.adapter, "openSession", async (options: HarnessSessionOptions) => {
+    const session = await open(options);
+    session.onQuota = listener => { pushQuota = listener; return () => {}; };
+    return session;
+  });
+  const session = await f.call<OpenedPoolSession>("sessions.open", { identity: "legacy", cwd: f.workspace }, host);
+  assert.equal(f.adapter.opened.at(-1)?.environment?.configDir, f.adapter.nativeDir);
+  assert.deepEqual(f.chase.sessionQuotaScope(session.id), native);
+  const resolvePool = () => f.core<HarnessAccountPoolDecision>(method("pool.resolve"), { targetId });
+  assert.equal((await resolvePool()).selectedAccountId, native.scopeId);
+  const observed = new Promise<void>(resolve => {
+    t.after(f.runtime.onEvent(CORE_QUOTA_CHANGED_EVENT, () => resolve()));
+  });
+  pushQuota({ state: "exhausted", source: "harness-event", remaining: 0, checkedAt: new Date().toISOString() });
+  await observed;
+  assert.equal((await resolvePool()).selectedAccountId, accountId);
+  assert.equal((await f.core<QuotaGetResult>("quota.get", native)).snapshot?.state, "exhausted");
+  assert.deepEqual(await f.core("quota.get", { scope: "harness", scopeId: "local" }), { snapshot: null });
+});
+
+test("legacy native-prefixed accounts retain managed login, history and quota through a name collision", async t => {
+  const f = await setupSessions(t, undefined, undefined, "codex-cli");
+  const { home, privateRoot, adapter, core, workspace } = f;
+  const { targetId } = adapter, collision = { accountId: nativeHarnessAccountId(targetId) };
+  const registryDir = join(privateRoot, "harness-accounts");
+  const managedDir = join(registryDir, targetId, collision.accountId);
+  await mkdir(managedDir, { recursive: true });
+  const registry = join(registryDir, "registry.json"), now = new Date().toISOString();
+  const records = [[collision.accountId, "Old Codex"], ["native-backup", "Backup"]].map(([id, label]) =>
+    ({ id, label, targetId, createdAt: now, updatedAt: now }));
+  await writeFile(registry, JSON.stringify(records));
+  const list = async () => (await core<HarnessAccountsListResult>(method("list"), { targetId })).accounts
+    .map(({ id, label, isNative }) => [id, label, isNative]);
+  assert.deepEqual(await list(), records.map(({ id, label }) => [id, label, undefined]));
+  await core(method("update"), { ...collision, enabled: true, label: "Managed Codex" });
+  const saved = JSON.parse(await readFile(registry, "utf8")) as HarnessAccountRecord[];
+  assert.deepEqual(saved.map(({ id, label }) => [id, label]), [[collision.accountId, "Managed Codex"], ["native-backup", "Backup"]]);
+  await assert.rejects(core(method("create"), { id: "native-new", targetId, label: "Reserved" }), { code: "INVALID_ARGUMENT" });
+
+  const authStart = t.mock.fn(async (_options: HarnessAuthStartOptions) => ({ flowId: "old-login", kind: "browser" as const }));
+  const authLogout = t.mock.fn(async ({ environment }: { environment: { configDir?: string } }) => {
+    assert.equal(environment.configDir, managedDir);
+    return { loggedOut: true };
+  });
+  const offline = async ({ environment }: HarnessReadQuotaOptions): Promise<HarnessQuotaUpdate> => ({
+    state: "ok", remaining: environment?.configDir === managedDir ? 81 : 42,
+    source: "adapter-query", checkedAt: new Date().toISOString(),
+  });
+  Object.assign(adapter, { authStart, authLogout, readQuotaOffline: offline });
+  await f.confirm();
+  await core(method("auth.start"), collision);
+  assert.equal(authStart.mock.calls[0].arguments[0].environment.configDir, managedDir);
+  assert.deepEqual(await core(method("auth.cancel"), collision), { cancelled: true });
+  await writeResource(home, "identity", "fixed", { ...document, ...collision });
+  await assert.rejects(core("locations.openDesktop", { identity: "fixed", cwd: workspace }),
+    { code: "FAILED_PRECONDITION", details: { code: "IDENTITY_DESKTOP_UNSUPPORTED" } });
+  const open = () => f.call<OpenedPoolSession>("sessions.open", { identity: "fixed", cwd: workspace }, host);
+  adapter.login = "logged-out";
+  await assert.rejects(open(), { code: "FAILED_PRECONDITION", details: { code: "LOGIN_REQUIRED", loginMode: "account", ...collision } });
+  adapter.login = "logged-in";
+  const session = await open();
+  assert.equal(adapter.opened.at(-1)?.environment?.configDir, managedDir);
+  const managedQuota = { scope: "account", scopeId: collision.accountId };
+  assert.deepEqual(f.chase.sessionQuotaScope(session.id), managedQuota);
+  await f.call("harness.closeSession", { sessionId: session.id }, host);
+  const readHistory = t.mock.method(adapter, "readHistory");
+  const history = () => f.call("sessions.history", { recordId: session.recordId }, host);
+  await history();
+  assert.equal(readHistory.mock.calls.at(-1)?.arguments[0].environment?.configDir, managedDir);
+
+  const events: QuotaChangedEvent[] = [];
+  t.after(f.runtime.onEvent(CORE_QUOTA_CHANGED_EVENT, event => events.push(event as QuotaChangedEvent)));
+  await core("quota.refresh", { scope: "harness", scopeId: "local" });
+  assert.deepEqual(events.map(row => row.scope), ["harness"]);
+  assert.equal((await core<QuotaGetResult>("quota.refresh", managedQuota)).snapshot?.remaining, 81);
+  await core("harnesses.setNativeOptions", { id: "local", nativeExtensions: false });
+  assert.equal((await core<QuotaGetResult>("quota.get", managedQuota)).snapshot?.remaining, 81);
+  await writeResource(home, "identity", "legacy", { harness: "local" });
+  const legacy = await f.resources.plan({ identity: "legacy", cwd: workspace }, host, "open");
+  assert.deepEqual(legacy.quotaScope, { scope: "harness", scopeId: "local" });
+  await legacy.release?.();
+
+  assert.deepEqual(await core(method("auth.logout"), collision), { loggedOut: true });
+  await removeResource(home, "identity", "fixed");
+  await core(method("remove"), collision);
+  assert.equal(authLogout.mock.callCount(), 2);
+  await assert.rejects(lstat(managedDir), { code: "ENOENT" });
+  assert.deepEqual(await list(), [["native-backup", "Backup", undefined], [collision.accountId, NATIVE_HARNESS_ACCOUNT_DEFAULT_LABEL, true]]);
+  assert.deepEqual(await core("quota.get", managedQuota), { snapshot: null });
+  await history();
+  assert.equal(readHistory.mock.calls.at(-1)?.arguments[0].environment?.configDir, join(accountProfilesPath(home), targetId, "fixed"));
+});
+
+test("native slots start first, preserve legacy priorities and persist only the edited target", async t => {
+  const { home, privateRoot, adapter, chase, core, runtime, entryPath } = await setupSessions(t);
   const { targetId } = adapter;
+  const nativeId = nativeHarnessAccountId(targetId);
   const registry = join(privateRoot, "harness-accounts", "registry.json");
+  const otherTarget = "other-cli";
+  chase.adapters.register(new FakeAdapter(adapter.nativeDir, otherTarget));
+  await writeResource(home, "harness", "other", { id: "other", targetId: otherTarget, entryPath });
+  const list = () => core<HarnessAccountsListResult>(method("list"), { targetId });
+  assert.deepEqual((await list()).accounts.map(({ id, label, rank, isNative }) => [id, label, rank, isNative]),
+    [[nativeId, NATIVE_HARNESS_ACCOUNT_DEFAULT_LABEL, 1, true]]);
+  await assert.rejects(lstat(registry), { code: "ENOENT" });
   await core(method("create"), { id: "first", targetId, label: "First" });
   await core(method("create"), { id: "second", targetId, label: "Second" });
-  const legacy = JSON.parse(await readFile(registry, "utf8")).map(({ priority, enabled, ...row }: Record<string, unknown>) => row);
+  assert.deepEqual((await list()).accounts.map(({ id, rank }) => [id, rank]), [[nativeId, 1], ["first", 2], ["second", 3]]);
+  const persisted = JSON.parse(await readFile(registry, "utf8")) as HarnessAccountRecord[];
+  assert.ok(persisted.every(row => row.targetId === targetId));
+  await writeFile(registry, JSON.stringify(persisted.map(row => row.isNative ? { ...row, label: "Old label" } : row)));
+  assert.deepEqual((await list()).accounts.slice(0, 1).map(row => [row.label, row.isNative]), [[NATIVE_HARNESS_ACCOUNT_DEFAULT_LABEL, true]]);
+  const legacy = persisted.filter(row => !row.isNative).map(({ priority, enabled, ...row }) => row);
   await writeFile(registry, JSON.stringify(legacy));
-  const list = () => core<HarnessAccountsListResult>(method("list"), { targetId });
   assert.deepEqual((await list()).accounts.map(({ id, rank, enabled }) => [id, rank, enabled]),
-    [["first", 1, true], ["second", 2, true]]);
+    [["first", 1, true], ["second", 2, true], [nativeId, 3, true]]);
   await assert.rejects(core(method("update"), { accountId: "second" }), { code: "INVALID_ARGUMENT" });
-  await core(method("update"), { accountId: "second", enabled: false });
+  await core(method("update"), { accountId: nativeId, enabled: false });
   const reorder = (accountIds: string[]) => core<HarnessAccountsOrderResult>(method("reorder"), { targetId, accountIds });
-  for (const ids of [["first"], ["first", "first"], ["first", "foreign"]])
+  for (const ids of [["first"], ["first", "first", nativeId], ["first", "foreign", nativeId]])
     await assert.rejects(reorder(ids), { code: "INVALID_ARGUMENT" });
   assert.equal((await list()).accounts[0].id, "first");
   const events: HarnessAccountsChangedEvent[] = [];
   t.after(runtime.onEvent(HARNESS_ACCOUNTS_CHANGED_EVENT, event => events.push(event as HarnessAccountsChangedEvent)));
-  assert.deepEqual((await reorder(["second", "first"])).accounts.map(({ id, enabled }) => [id, enabled]),
-    [["second", false], ["first", true]]);
-  const result = await core<HarnessAccountsOrderResult>(method("setPrimary"), { accountId: "second" });
+  assert.deepEqual((await reorder(["second", "first", nativeId])).accounts.map(({ id, enabled }) => [id, enabled]),
+    [["second", true], ["first", true], [nativeId, false]]);
+  const result = await core<HarnessAccountsOrderResult>(method("setPrimary"), { accountId: nativeId });
   assert.deepEqual(result.accounts.map(({ id, rank, enabled }) => [id, rank, enabled]),
-    [["second", 1, true], ["first", 2, true]]);
+    [[nativeId, 1, true], ["second", 2, true], ["first", 3, true]]);
   assert.equal(JSON.parse(await readFile(registry, "utf8"))[0].enabled, true);
-  assert.deepEqual(events.map(({ action }) => action), ["reordered", "reordered"]);
+  assert.deepEqual((await reorder(["second", "first", nativeId])).accounts.map(({ id, rank }) => [id, rank]),
+    [["second", 1], ["first", 2], [nativeId, 3]]);
+  assert.deepEqual(events.map(({ action }) => action), ["reordered", "reordered", "reordered"]);
+  await core(method("remove"), { accountId: "first" });
+  await core(method("remove"), { accountId: "second" });
+  await removeResource(home, "harness", "local");
+  assert.deepEqual(await list(), { accounts: [] });
+  const longTarget = "x".repeat(64);
+  chase.adapters.register(new FakeAdapter(adapter.nativeDir, longTarget));
+  await writeResource(home, "harness", "long", { id: "long", targetId: longTarget, entryPath });
+  await core(method("create"), { id: "long-managed", targetId: longTarget, label: "Long target" });
+  assert.deepEqual((await core<HarnessAccountsListResult>(method("list"), { targetId: longTarget })).accounts.map(row => row.id),
+    ["long-managed"]);
 });
 
 test("pool refresh bounds concurrency and preserves results when a slot fails", async t => {
@@ -94,9 +473,10 @@ test("pool refresh bounds concurrency and preserves results when a slot fails", 
   await writeFile(broken, "fixture");
   const result = await core<HarnessAccountPoolRefreshResult>(method("pool.refresh"), { targetId });
   assert.equal(peak, 3);
+  const nativeId = nativeHarnessAccountId(targetId);
   assert.deepEqual(result.results.map(row => [row.accountId, row.snapshot?.state, row.error]),
-    [["one", "ok", undefined], ["two", "ok", undefined], ["three", "ok", undefined], ["four", undefined, "FAILED_PRECONDITION"]]);
-  assert.equal(result.pool.selectedAccountId, "one");
+    [[nativeId, "ok", undefined], ["one", "ok", undefined], ["two", "ok", undefined], ["three", "ok", undefined], ["four", undefined, "FAILED_PRECONDITION"]]);
+  assert.equal(result.pool.selectedAccountId, nativeId);
   assert.ok(JSON.parse(await readFile(registry, "utf8")).some((row: { id: string }) => row.id === "four"));
 });
 
@@ -131,7 +511,8 @@ test("account CRUD and login lifecycle keep the ledger, profile and auth events 
   await assert.rejects(core(method("create"), input), { code: "ALREADY_EXISTS" });
   await assert.rejects(core(method("update"), { ...account, label: "x".repeat(81) }), { code: "INVALID_ARGUMENT" });
   await core(method("update"), { ...account, label: "Office" });
-  assert.deepEqual((await core<HarnessAccountsListResult>(method("list"), {})).accounts.map(row => [row.id, row.label, row.quota]),
+  const managed = async () => (await core<HarnessAccountsListResult>(method("list"), {})).accounts.filter(row => !row.isNative);
+  assert.deepEqual((await managed()).map(row => [row.id, row.label, row.quota]),
     [[accountId, "Office", null]]);
   const status = (refresh = false) => core<HarnessAccountAuthStatusResult>(method("auth.status"), refresh ? { ...account, refresh } : account);
   assert.equal((await status()).state, "logged-out");
@@ -144,14 +525,14 @@ test("account CRUD and login lifecycle keep the ledger, profile and auth events 
   assert.equal(adapter.loginChecks.length, 1);
   await writeResource(home, "identity", "daily", { ...document, name: "Daily" });
   const usedBy = [{ identityId: "daily", identityName: "Daily", harnessId: "local" }];
-  assert.deepEqual((await core<HarnessAccountsListResult>(method("list"), {})).accounts[0].usedBy, usedBy);
+  assert.deepEqual((await managed())[0].usedBy, usedBy);
   await assert.rejects(core(method("remove"), account), {
     code: "FAILED_PRECONDITION", details: { code: "ACCOUNT_IN_USE", accountId, usedBy },
   });
   await writeResource(home, "identity", "daily", { ...document, accountId: undefined });
   assert.deepEqual(await core(method("remove"), account), { removed: true });
   await assert.rejects(lstat(dir), { code: "ENOENT" });
-  assert.deepEqual(JSON.parse(await readFile(join(root, "registry.json"), "utf8")), []);
+  assert.deepEqual(await managed(), []);
 
   const events: HarnessAccountsChangedEvent[] = [];
   t.after(runtime.onEvent(HARNESS_ACCOUNTS_CHANGED_EVENT, event => events.push(event as HarnessAccountsChangedEvent)));
@@ -181,8 +562,7 @@ test("account CRUD and login lifecycle keep the ledger, profile and auth events 
   complete = false;
   await core(method("auth.start"), account);
   const flow = (await status()).pendingFlow!;
-  const { accounts } = await core<HarnessAccountsListResult>(method("list"), {});
-  assert.deepEqual(accounts[0].pendingFlow, { flowId: flow.flowId, state: "pending", startedAt: flow.startedAt });
+  assert.deepEqual((await managed())[0].pendingFlow, { flowId: flow.flowId, state: "pending", startedAt: flow.startedAt });
   assert.deepEqual([flow.userCode, flow.authUrl, flow.expiresInSec], ["fixture-code", "https://example.test/authorize", 1800]);
   await core(method("auth.cancel"), account);
   events.length = 0;
@@ -316,6 +696,7 @@ test("managed login respects an installation that disables identity login", asyn
 
 test("account sessions serialize launches, reject a previous route, and keep offline history", async t => {
   const { home, workspace, privateRoot, adapter, core, call, confirm, vault } = await setupSessions(t);
+  Object.assign(adapter, { kind: "desktop" });
   const group = (await readGroup(workspace))!, member = { workspaceId: "project", memberId: "lead" };
   const create = (id: string) => core(method("create"), { id, targetId: adapter.targetId, label: id });
   await writeResource(home, "identity", "daily", document);
@@ -371,6 +752,7 @@ test("pool members switch at the next turn, preserve the live session on failure
   Object.assign(adapter, { kind: "desktop" });
   const { targetId } = adapter, member = { workspaceId: "project", memberId: "lead" };
   await confirm();
+  await core(method("update"), { accountId: nativeHarnessAccountId(targetId), enabled: false });
   for (const id of ["first", "next"]) {
     await core(method("create"), { id, targetId, label: id });
     await core(method("auth.status"), { accountId: id, refresh: true });
@@ -667,13 +1049,15 @@ test("standalone pool skips accounts found logged out and reports their next eli
     await core(method("auth.status"), { accountId: id, refresh: true });
   }
   t.mock.method(adapter, "loginStatus", async ({ environment }: Parameters<typeof adapter.loginStatus>[0]) =>
-    ({ state: basename(environment.configDir ?? "") === "first" ? "logged-out" : "logged-in" } as const));
+    ({ state: environment.configDir === adapter.nativeDir || basename(environment.configDir ?? "") === "first"
+      ? "logged-out" : "logged-in" } as const));
   const open = () => call<{ id: string }>("sessions.open", { identity: "pool", cwd: workspace }, host);
   const session = await open();
   const profile = poolAccountProfile(home, targetId, "pool", "next");
   assert.ok((await lstat(profile)).isDirectory());
-  assert.ok((await accountQuotaProfiles(privateRoot, targetId, "next", home)).includes(profile));
-  assert.equal((await core<HarnessAccountAuthStatusResult>(method("auth.status"), { accountId: "first" })).state, "logged-out");
+  assert.ok((await accountQuotaProfiles(privateRoot, { targetId, id: "next" }, home)).includes(profile));
+  for (const accountId of [nativeHarnessAccountId(targetId), "first"])
+    assert.equal((await core<HarnessAccountAuthStatusResult>(method("auth.status"), { accountId })).state, "logged-out");
   await call("harness.closeSession", { sessionId: session.id }, host);
   const resetsAt = new Date(Date.now() + 60_000).toISOString();
   Object.assign(adapter, { readQuotaOffline: async () => ({ state: "exhausted", source: "adapter-query", checkedAt: new Date().toISOString(),
@@ -706,8 +1090,8 @@ test("fixed-account 2-level profiles are scanned only for identities bound to th
   assert.ok((await lstat(fixedDir)).isDirectory(), "2-level fixed profile must exist");
 
   // Direct helper: the bound identity's 2-level profile is returned; unbound ones are never swept.
-  assert.ok((await accountQuotaProfiles(privateRoot, targetId, "work", home, ["fixed-work"])).includes(fixedDir));
-  const unbound = await accountQuotaProfiles(privateRoot, targetId, "work", home, []);
+  assert.ok((await accountQuotaProfiles(privateRoot, { targetId, id: "work" }, home, ["fixed-work"])).includes(fixedDir));
+  const unbound = await accountQuotaProfiles(privateRoot, { targetId, id: "work" }, home, []);
   assert.equal(unbound.includes(fixedDir), false);
   assert.equal(unbound.includes(otherDir), false);
 

@@ -135,7 +135,7 @@ export class Harnesses {
     private readonly adaptersReady?: () => Promise<unknown>,
     private readonly changed: (event: { kind: string; id?: string }) => void = () => {},
     private readonly getQuota?: (harnessId: string) => Promise<UnifiedQuotaSnapshot | null>,
-    private readonly clearQuota?: (harnessId: string) => Promise<void> | void,
+    private readonly clearQuota?: (harnessId: string, switchedTargetId?: string) => Promise<void> | void,
   ) { this.native = new HarnessNative(home, vault, target => chase.adapters.get(target), changed); }
 
   withRegistrationLock<T>(work: () => Promise<T>) { return this.writes.run(work); }
@@ -292,7 +292,7 @@ export class Harnesses {
       if (userTags === undefined) await commit();
       else await this.tags.update("harness", id, userTags, commit);
       this.changed({ kind: "harness", id });
-      if (entryChanged || nativeChanged) await this.clearQuota?.(id);
+      if (entryChanged || nativeChanged) await this.clearQuota?.(id, previous?.nativeExtensions !== nativeExtensions ? harness.targetId : undefined);
       if (bound) await this.vault.confirmHarness(id, bound.digest, bound.target);
       await this.invalidateCapabilities(registration);
       if (entryChanged) await this.invalidateCapabilities(previous);
@@ -342,6 +342,10 @@ export class Harnesses {
       const harness = await this.read(id);
       const options = { nativeExtensions: nativeExtensions ?? harness.nativeExtensions, shareNativeAssets: shareNativeAssets ?? harness.shareNativeAssets };
       await writeResource(this.home, "harness", id, options);
+      if (options.nativeExtensions !== harness.nativeExtensions) {
+        this.changed({ kind: "harness", id });
+        await this.clearQuota?.(id, harness.targetId);
+      }
       await this.adaptersReady?.();
       return this.native.sync({ ...harness, ...options }, harness.shareNativeAssets === false && shareNativeAssets === true);
     });

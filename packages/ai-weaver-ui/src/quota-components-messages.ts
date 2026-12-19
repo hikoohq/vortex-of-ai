@@ -231,8 +231,8 @@ export const QUOTA_COMPONENTS_MESSAGES: MessageBundle = {
     en: "Free subscription windows are full. Temporarily using paid credits until any free window resets.",
   },
   "shared.harnessAccounts.poolNoneEnabledText": {
-    "zh-CN": "所有托管账号均已停用，跟随顺序池的身份将无法自动调度。",
-    en: "All managed accounts are disabled; pool-mode identities cannot schedule turns.",
+    "zh-CN": "所有官方账号均已停用，跟随顺序池的身份将无法自动调度。",
+    en: "All official accounts are disabled; pool-mode identities cannot schedule turns.",
   },
   "shared.harnessAccounts.activeFreeBadge": { "zh-CN": "当前生效", en: "Active" },
   "shared.harnessAccounts.activePaidBadge": { "zh-CN": "当前·付费兜底", en: "Active · Paid" },

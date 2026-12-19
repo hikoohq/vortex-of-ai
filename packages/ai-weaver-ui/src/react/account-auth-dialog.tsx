@@ -252,6 +252,14 @@ export function formatAccountError(error: unknown): string {
 }
 
 export { AccountQuotaSlot, type AccountQuotaSlotProps } from "./quota-display.js";
+export {
+  formatHarnessAccountDisplayLabel,
+  formatHarnessAccountIdDisplay,
+  nativeHarnessAccountBadgeLabel,
+  nativeHarnessAccountSlotLabel,
+  nativeHarnessAccountSubtitle,
+  type DisplayableHarnessAccount,
+} from "./account-display.js";
 
 export interface AccountAuthDialogProps {
   open: boolean;

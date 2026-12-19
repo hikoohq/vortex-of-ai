@@ -1,6 +1,9 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
+  HARNESS_ACCOUNTS_CHANGED_EVENT,
   NOTIFICATIONS_CHANGED_EVENT,
+  isNativeHarnessAccountId,
+  type HarnessAccountSummary,
   type HarnessRecoveryAction,
   type NotificationAction,
   type NotificationCategory,
@@ -9,6 +12,7 @@ import {
   type ShellNavigatePayload,
 } from "@hikoo-core/ai-law-contracts";
 import { tr } from "../i18n.js";
+import { nativeHarnessAccountSlotLabel } from "./account-display.js";
 import { useUiBridge, useUiEvent, useUiLocale } from "./bridge.js";
 import { Button, EmptyState, StatusBadge } from "./controls.js";
 import { formatVortexError } from "./errors.js";
@@ -127,6 +131,7 @@ export function resolveNotificationCopy(
   item: NotificationCenterItem,
   locale?: string,
   nowMs = Date.now(),
+  accountsById?: ReadonlyMap<string, Pick<HarnessAccountSummary, "id" | "isNative">>,
 ): { title: string; body: string; badgeLabel: string } {
   if (item.category === "client-restart" && item.clientRestart) {
     const { displayName, targetId, currentVersion, targetVersion } = item.clientRestart;
@@ -153,7 +158,17 @@ export function resolveNotificationCopy(
 
   if (item.category === "quota" && item.quota) {
     const q = item.quota;
-    const name = q.displayName || q.scopeId;
+    // With a loaded account record, trust `isNative === true` (legacy managed rows that reuse a native-* ID stay managed);
+    // without a record (or before the list loads), fall back to the ID prefix so the raw native-* ID never leaks.
+    const accountRecord = q.scope === "account" ? accountsById?.get(q.scopeId) : undefined;
+    const isNativeAccount =
+      q.scope === "account" && (accountRecord ? accountRecord.isNative === true : isNativeHarnessAccountId(q.scopeId));
+    const rawName = q.displayName?.trim();
+    const name = isNativeAccount
+      ? rawName && !isNativeHarnessAccountId(rawName)
+        ? rawName
+        : nativeHarnessAccountSlotLabel()
+      : q.displayName || q.scopeId;
     const scopeLabel = quotaScopeSourceBadge(q.scope).label;
     const windowPart = q.windowKey ? ` ${q.windowKey}` : "";
     if (q.state === "reset") {
@@ -291,6 +306,9 @@ export function NotificationCenterPanel({
   const toast = usePaperToast();
 
   const [snapshot, setSnapshot] = useState<NotificationCenterSnapshot>(EMPTY_NOTIFICATION_SNAPSHOT);
+  const [accountsById, setAccountsById] = useState<ReadonlyMap<string, Pick<HarnessAccountSummary, "id" | "isNative">>>(
+    () => new Map(),
+  );
   const [loading, setLoading] = useState(false);
   const [category, setCategory] = useState<NotificationFilterCategory>("all");
   const [confirmKey, setConfirmKey] = useState<string | null>(null);
@@ -317,9 +335,16 @@ export function NotificationCenterPanel({
     const seq = ++seqRef.current;
     setLoading(true);
     try {
-      const res = await bridge.invoke<NotificationCenterSnapshot>("notifications.list", {});
-      if (seq !== seqRef.current || !res) return;
-      applySnapshot(normalizeSnapshot(res));
+      const [res, accountsRes] = await Promise.allSettled([
+        bridge.invoke<NotificationCenterSnapshot>("notifications.list", {}),
+        bridge.invoke<{ accounts?: HarnessAccountSummary[] }>("harnessAccounts.list", {}),
+      ]);
+      if (seq !== seqRef.current) return;
+      if (accountsRes.status === "fulfilled" && Array.isArray(accountsRes.value?.accounts)) {
+        setAccountsById(new Map(accountsRes.value.accounts.map((acc) => [acc.id, { id: acc.id, isNative: acc.isNative }])));
+      }
+      if (res.status !== "fulfilled" || !res.value) return;
+      applySnapshot(normalizeSnapshot(res.value));
       setGlobalError("");
     } catch {
       // Quietly keep empty snapshot if older daemon lacks notifications.list.
@@ -338,6 +363,10 @@ export function NotificationCenterPanel({
   });
 
   useUiEvent("throne.reconnected", () => {
+    if (visible) void loadSnapshot();
+  });
+
+  useUiEvent(HARNESS_ACCOUNTS_CHANGED_EVENT, () => {
     if (visible) void loadSnapshot();
   });
 
@@ -577,7 +606,7 @@ export function NotificationCenterPanel({
           </div>
         ) : (
           filteredItems.map((item) => {
-            const copy = resolveNotificationCopy(item, locale, nowMs);
+            const copy = resolveNotificationCopy(item, locale, nowMs, accountsById);
             const itemKey = `item:${item.id}`;
             const timeLabel = formatFreshnessAgo(item.updatedAt, nowMs);
             const remainingPct =

@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { tr } from "../../i18n.js";
+import { formatUsageAccountLabel } from "../account-display.js";
 import { useUiLocale } from "../bridge.js";
 import { Button, DataTable, EmptyState, Notice, StatusBadge, type DataTableColumn } from "../controls.js";
 import { formatVortexError } from "../errors.js";
@@ -86,7 +87,7 @@ export function buildUsageLedgerColumns(cfg: {
       cellClassName: "sp-usage-attr-cell",
       render: (e) => {
         const ws = e.workspaceName || e.workspaceId || e.workspacePath || "";
-        const account = e.accountLabel || e.accountId || "";
+        const account = formatUsageAccountLabel(e.accountId, e.accountLabel);
         const member = e.memberName || e.memberId || "";
         const identity = e.identityName || e.identityId || "";
         const actor = member && identity && member !== identity ? `${member} · ${identity}` : member || identity;

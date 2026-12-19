@@ -5,10 +5,10 @@ import { fileURLToPath } from "node:url";
 import { isDeepStrictEqual } from "node:util";
 import { DETAIL_CODES, callerKey, busy, conflict, failedPrecondition, forbidden, invalidArgument, notSupported, unavailable,
   isExecutionPermissionMode, isValidAccountFingerprint, isValidHikooId, isValidQuotaBucket, normalizeModelFamilyBucket,
-  type ExecutionPermissionMode, type HarnessAdapter, type HarnessCapabilities, type HarnessHistoryResult, type HarnessInstallation, type HarnessModelEndpoint,
+  type ExecutionPermissionMode, type HarnessAccountRecord, type HarnessAdapter, type HarnessCapabilities, type HarnessHistoryResult, type HarnessInstallation, type HarnessModelEndpoint,
   type HarnessSession, type HarnessSessionOptions, type RpcCallContext } from "@hikoo-core/ai-law-contracts";
 import { acquireWorkspaceArtifactLock, collectProviderModels, configDigest, freezeTools,
-  getGatewayIngressProtocols, getProviderNativeProtocols, isExternalGateway, isGatewayGroup, isProviderGateway, legacyPermissionIdentity, object, readCatalog, readResource,
+  getGatewayIngressProtocols, getProviderNativeProtocols, harnessPath, isExternalGateway, isGatewayGroup, isProviderGateway, legacyPermissionIdentity, object, readCatalog, readResource,
   resolveEffectivePermissionMode, resolveIdentity, resolveProviderModelEndpoint, resolveSessionRoute, workspacePaths,
   type GatewayProtocol, type GroupMember, type IdentityExtra, type ProviderGateway, type Resource,
   type SessionRecord, type SessionRoute } from "@hikoo-core/ai-scroll-spec";
@@ -29,7 +29,7 @@ export type { PluginLease, SessionDestination } from "./session-helpers.js";
 type PlanMode = "open" | "openMember" | "resume" | "workbenchOpen" | "workbenchResume";
 type ActiveRecord = { workspaceId?: string; memberId?: string; permissionMode?: ExecutionPermissionMode;
   pending?: boolean; release: () => Promise<void>; released?: true };
-type PoolBinding = { accountId: string; accountFingerprint?: string; installation: HarnessInstallation };
+type PoolBinding = { accountId: string; accountFingerprint?: string; isNative?: true; installation: HarnessInstallation };
 type PreviousPoolTurn = { harnessId: string; targetId: string; memberRoot?: string; recordId?: string; session: HarnessSession };
 const poolHistoryLimit = 20;
 const poolHistoryPrefix = "以下是上一账号的近期对话，仅用于续接。\n";
@@ -169,8 +169,8 @@ export class SessionPlanner {
         throw invalidArgument("Resume a recorded session to use an account pool.");
       const installation = await targetAdapter.probe(destination.entry);
       if (!installation.available) throw failedPrecondition(installation.reason ?? "Harness installation is unavailable.");
-      const { id: accountId, accountFingerprint } = await accounts.selectPoolAccount(targetAdapter, installation, resolved.options.model);
-      pool = { accountId, accountFingerprint, installation };
+      const { id: accountId, accountFingerprint, isNative } = await accounts.selectPoolAccount(targetAdapter, installation, resolved.options.model);
+      pool = { accountId, accountFingerprint, isNative, installation };
       const savedFingerprint = (input.record?.["x-vortex"] as { resolvedAccountFingerprint?: unknown } | undefined)?.resolvedAccountFingerprint;
       if (input.record && (savedPoolAccountId(input.record) !== accountId ||
           (isValidAccountFingerprint(savedFingerprint) && savedFingerprint !== accountFingerprint))) {
@@ -252,24 +252,21 @@ export class SessionPlanner {
       await unlockWorkspace?.();
       throw error;
     };
+    const accountId = currentRoute.mode === "account" ? currentRoute.accountId : pool?.accountId;
     const locate = async () => {
       const location = await sessionLocation(this.services, input, destination, currentRoute, resolved.identity?.id, pool);
       releaseAccountSession = location.releaseAccountSession;
       if (!gateway && !pool) {
         const { adapter, installation, environment } = location;
         const status = await adapter.loginStatus({ installation, environment, model: resolved.options.model });
-        if (currentRoute.mode === "account") {
-          await accounts.recordLoginStatus(currentRoute.accountId, status);
-          if (status.state === "logged-out") throw accountLoginRequired(currentRoute.accountId);
-        } else if (status.state === "logged-out") {
-          throw failedPrecondition("Log in with the CLI before starting this session.", { code: DETAIL_CODES.LOGIN_REQUIRED });
-        }
+        if (location.account) await accounts.recordLoginStatus(location.account.id, status);
+        if (status.state === "logged-out") throw accountLoginRequired(location.account);
       }
       return location;
     };
-    const accountId = currentRoute.mode === "account" ? currentRoute.accountId : pool?.accountId;
-    const { installation, environment, harnessDir } = await (accountId
+    const location = await (accountId
       ? accounts.withAccountLock(accountId, locate) : locate()).catch(releaseOnError);
+    const { installation, environment, harnessDir } = location;
     const skippedSkills = targetAdapter.capabilities.skills === true ? [] :
       resolved.tools.flatMap(({ tool }) => tool.kind === "skill" ? [tool.targetId] : []);
     const toolsToFreeze = skippedSkills.length ? resolved.tools.filter(({ tool }) => tool.kind !== "skill") : resolved.tools;
@@ -431,8 +428,8 @@ export class SessionPlanner {
         egress = await prepareHarnessEgress(this.services.network, destination.entry, installation.kind, workspace?.environment ?? environment,
           this.services.privateRoot, { workspace, spawnPrefix });
         const plan = await this.finish(
-          input, destination, egress, harnessDir,
-          resolved, frozen, recordId, release, currentRoute, targetAdapter.capabilities, modelEndpoint, onInvalidated, accountId, pool?.accountFingerprint,
+          input, destination, egress, location,
+          resolved, frozen, recordId, release, currentRoute, targetAdapter.capabilities, modelEndpoint, onInvalidated, pool?.accountFingerprint,
         );
         if (skippedSkills.length) (plan.warnings ??= []).push({
           code: "ADAPTER_SKILLS_UNSUPPORTED",
@@ -445,7 +442,7 @@ export class SessionPlanner {
             });
             requireSameSessionRoute(currentRoute, resolveSessionRoute(identity?.kind === "identity" ? identity : undefined));
             const record = await accounts.resolveAccount(targetAdapter.targetId, accountId);
-            if (record.lastAuthState === "logged-out" || (pool && record.enabled === false)) throw accountLoginRequired(accountId);
+            if (record.lastAuthState === "logged-out" || (pool && record.enabled === false)) throw accountLoginRequired(record);
             if (pool) {
               const latest = await readResource(this.services.home, "harness", harness.id);
               if (identity?.kind !== "identity" || identity.harness !== harness.id || latest.kind !== "harness" ||
@@ -459,9 +456,9 @@ export class SessionPlanner {
                 if (member?.member.permissionMode !== input.member.member.permissionMode)
                   throw failedPrecondition("The member execution permission changed during session startup.");
               }
-              if (record.accountFingerprint !== pool.accountFingerprint ||
+              if ((record.isNative === true) !== (pool.isNative === true) || record.accountFingerprint !== pool.accountFingerprint ||
                   (pool.accountFingerprint && targetAdapter.readAccountFingerprint &&
-                    await this.readPoolFingerprint(targetAdapter, accountId) !== pool.accountFingerprint))
+                    await this.readPoolFingerprint(targetAdapter, record) !== pool.accountFingerprint))
                 throw failedPrecondition("The Harness account login changed during session startup.");
             }
             return work();
@@ -508,18 +505,20 @@ export class SessionPlanner {
     return fresh;
   }
 
-  private async readPoolFingerprint(adapter: HarnessAdapter, accountId: string): Promise<string | null> {
-    const configDir = await existingAccountDir(this.services.privateRoot, adapter.targetId, accountId).catch(() => undefined);
-    return configDir && adapter.readAccountFingerprint
-      ? adapter.readAccountFingerprint({ environment: { configDir } }).catch(() => null) : null;
+  private async readPoolFingerprint(adapter: HarnessAdapter, account: HarnessAccountRecord): Promise<string | null> {
+    if (!adapter.readAccountFingerprint) return null;
+    if (account.isNative === true) return adapter.readAccountFingerprint().catch(() => null);
+    const configDir = await existingAccountDir(this.services.privateRoot, account).catch(() => undefined);
+    return configDir ? adapter.readAccountFingerprint({ environment: { configDir } }).catch(() => null) : null;
   }
 
   private async poolLoginMatches(binding: PoolBinding, adapter: HarnessAdapter, harnessId: string, command: boolean): Promise<boolean> {
     const { accountId, accountFingerprint } = binding;
     const account = await this.services.accounts.resolveAccount(adapter.targetId, accountId);
-    if (account.enabled === false || account.lastAuthState === "logged-out" || account.accountFingerprint !== accountFingerprint) return false;
+    if (account.enabled === false || account.lastAuthState === "logged-out" || account.accountFingerprint !== accountFingerprint ||
+        (account.isNative === true) !== (binding.isNative === true)) return false;
     if (!command && accountFingerprint && adapter.readAccountFingerprint)
-      return await this.readPoolFingerprint(adapter, accountId) === accountFingerprint;
+      return await this.readPoolFingerprint(adapter, account) === accountFingerprint;
     const status = await this.services.accounts.status({ accountId, harnessId, refresh: true });
     return status.accountFingerprint === accountFingerprint && status.supported &&
       (command ? status.state === "logged-in" : status.state !== "logged-out");
@@ -530,19 +529,23 @@ export class SessionPlanner {
     const liveHistory = continuationFromHistory(await live?.history?.({ limit: poolHistoryLimit }).catch(() => undefined));
     if (liveHistory) return liveHistory;
     if (!record?.nativeSessionId || !adapter.readHistory) return;
-    const { home, privateRoot } = this.services;
+    const { home, privateRoot, accounts } = this.services;
     const accountId = savedPoolAccountId(record);
     const member = input.profileMember ?? (input.member && {
-      workspaceId: input.member.registration.id, memberId: input.member.member.id,
+      root: input.member.root, workspaceId: input.member.registration.id, memberId: input.member.member.id,
     });
-    const expected = member
-      ? memberAccountProfile(privateRoot, record.targetId, member.workspaceId, member.memberId, accountId)
-      : poolAccountProfile(home, record.targetId, id(record.identity, "identity"), accountId);
-    if (record.harnessDir !== expected || !await existingQuotaProfile(member ? privateRoot : home, expected)) return;
     const history = await (async () => {
-      const identityProfileDir = await existingAccountDir(privateRoot, record.targetId, accountId);
-      if (!identityProfileDir) return;
-      const { environment } = await adapter.resolveLocation({ installation, harnessDir: expected, identityProfileDir });
+      const account = await accounts.findRecord(accountId);
+      const native = account?.targetId === record.targetId && account.isNative === true;
+      const identityProfileDir = native ? undefined : await existingAccountDir(privateRoot, { targetId: record.targetId, id: accountId });
+      if (!native && !identityProfileDir) return;
+      const harnessDir = native ? member && harnessPath(member.root, member.memberId, record.targetId)
+        : member ? memberAccountProfile(privateRoot, record.targetId, member.workspaceId, member.memberId, accountId)
+          : poolAccountProfile(home, record.targetId, id(record.identity, "identity"), accountId);
+      const { environment, nativeDir } = await adapter.resolveLocation({ installation, harnessDir, identityProfileDir });
+      const expected = harnessDir ?? nativeDir;
+      const root = native ? member?.root ?? nativeDir : member ? privateRoot : home;
+      if (record.harnessDir !== expected || !await existingQuotaProfile(root, expected)) return;
       return adapter.readHistory!({ entryPath: installation.entryPath, environment, cwd: input.cwd,
         nativeSessionId: checkNativeSessionId(record.nativeSessionId), limit: poolHistoryLimit });
     })().catch(() => undefined);
@@ -686,11 +689,12 @@ export class SessionPlanner {
       permissionMode: permissionMode ?? (!member && isExecutionPermissionMode(savedPermissionMode) ? savedPermissionMode : undefined),
       ...(saved?.assessmentWorkspace === true && { assessmentWorkspace: true }) };
   }
-  private async finish(input: Input, destination: SessionDestination, egress: HarnessEgress, harnessDir: string,
+  private async finish(input: Input, destination: SessionDestination, egress: HarnessEgress,
+    { harnessDir, account, isolatedNative }: Pick<Awaited<ReturnType<typeof sessionLocation>>, "harnessDir" | "account" | "isolatedNative">,
     { options, tools, identity, gateway }: Pick<ReturnType<typeof resolveIdentity>, "options" | "tools" | "identity" | "gateway">,
     frozen: Awaited<ReturnType<typeof freezeTools>>, recordId: string, release: () => Promise<void>,
     route: SessionRoute, { quotaBuckets, contextWindowOverride, reasoningEfforts, permissionModes }: HarnessCapabilities, modelEndpoint?: HarnessModelEndpoint,
-    onInvalidated?: SessionPlan["onInvalidated"], accountId?: string, accountFingerprint?: string): Promise<SessionPlan> {
+    onInvalidated?: SessionPlan["onInvalidated"], accountFingerprint?: string): Promise<SessionPlan> {
     const mcpServers = await this.services.servers(frozen, destination);
     const env = egress.environment.env;
     if (egress.wrapMcpCommand && env?.HIKOO_SANDBOX_TMP_ROOT && env.TMPDIR) {
@@ -706,6 +710,7 @@ export class SessionPlanner {
     }
     const warnings: NonNullable<SessionPlan["warnings"]> = egress.warning ? [egress.warning] : [];
     const { quotaBucket: savedBucket, permissionMode: _savedPermissionMode, ...saved } = (input.record?.["x-vortex"] ?? {}) as Record<string, unknown>;
+    const accountId = account?.id;
     const { permissionMode, contextWindowTokens, model, reasoningEffort, ...otherOptions } = options;
     const effectiveModel = model ?? modelEndpoint?.defaultModelId;
     const endpointModel = modelEndpoint?.models?.find(({ id }) => id === effectiveModel);
@@ -777,9 +782,11 @@ export class SessionPlanner {
       ? () => this.records.restoreCurrent(member.root, member.member.id, recordId, previousRecordId)
       : undefined;
     const extraDirs = input.member ? await collectMemberExtraDirs(input.member, input.cwd) : [];
-    const quotaScope: SessionPlan["quotaScope"] = accountId ? { scope: "account", scopeId: accountId,
-      ...(accountFingerprint && { accountFingerprint }) }
-      : route.mode === "native" ? { scope: "harness", scopeId: destination.harness.id, ...(bucket && { bucket }) } : undefined;
+    const nativeAccount = account?.isNative === true;
+    const quotaScope: SessionPlan["quotaScope"] = nativeAccount || (route.mode === "native" && !isolatedNative)
+      ? await this.services.nativeQuotaTarget(record.targetId, destination.harness.id)
+      : account ? { scope: "account", scopeId: account.id }
+        : route.mode === "native" ? { scope: "harness", scopeId: destination.harness.id } : undefined;
     const workspacePath = member?.root ?? input.profileMember?.root ?? input.cwd;
     return {
       targetId: record.targetId,
@@ -798,10 +805,11 @@ export class SessionPlanner {
         harnessId: destination.harness.id,
         identityName: identity?.name ?? destination.harness.label ?? destination.harness.name,
         supplySummary: route.mode === "gateway" ? gateway?.name ?? route.gatewayId
-          : accountId ?? "native",
+          : nativeAccount ? "native" : accountId ?? "native",
         toolCount: frozen.skills.length + frozen.mcp.length,
       },
-      ...(quotaScope && { quotaScope }),
+      ...(quotaScope && { quotaScope: { ...quotaScope, ...(accountFingerprint && { accountFingerprint }),
+        ...(bucket && quotaScope.scope === "harness" && { bucket }) } }),
       ...(configuredContextWindowTokens !== undefined && { configuredContextWindowTokens }),
       options: {
         ...otherOptions,

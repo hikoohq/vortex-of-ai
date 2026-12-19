@@ -1,15 +1,40 @@
 import type { HarnessAuthFlowKind, HarnessAuthStartResult, HarnessAuthState } from "./harness.js";
+import { isValidHikooId } from "./ids.js";
 import {
   isPeriodicQuotaWindow, isRuntimeQuotaCooldown, projectQuotaForBuckets, projectQuotaSnapshot, quotaWindowResetAt,
   type UnifiedQuotaSnapshot,
 } from "./quota.js";
 
 export const HARNESS_ACCOUNTS_CHANGED_EVENT = "harness.accounts.changed" as const;
+export const NATIVE_HARNESS_ACCOUNT_PREFIX = "native-" as const;
+export const NATIVE_HARNESS_ACCOUNT_DEFAULT_LABEL = "本机原生" as const;
+
+export function nativeHarnessAccountId(targetId: string): string {
+  return `${NATIVE_HARNESS_ACCOUNT_PREFIX}${targetId}`;
+}
+
+export function isNativeHarnessAccountId(accountId: string | null | undefined): boolean {
+  return typeof accountId === "string" && accountId.startsWith(NATIVE_HARNESS_ACCOUNT_PREFIX);
+}
+
+export function nativeHarnessAccountTargetId(accountId: string): string | undefined {
+  if (!isNativeHarnessAccountId(accountId)) return undefined;
+  const targetId = accountId.slice(NATIVE_HARNESS_ACCOUNT_PREFIX.length);
+  return isValidHikooId(targetId) ? targetId : undefined;
+}
+
+export function isNativeHarnessAccount(
+  account: Pick<HarnessAccountRecord, "id" | "isNative"> | null | undefined,
+): boolean {
+  return account?.isNative === true || isNativeHarnessAccountId(account?.id);
+}
 
 export interface HarnessAccountRecord {
   id: string;
   targetId: string;
   label: string;
+  /** Built-in read-only local native login slot. */
+  isNative?: true;
   accountLabel?: string;
   lastAuthState?: HarnessAuthState;
   lastCheckedAt?: string;

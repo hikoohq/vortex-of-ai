@@ -5751,3 +5751,154 @@ describe("AccountAuthDialog multi-method selector, Toast errors & retry/switch f
     });
   });
 });
+
+describe("HarnessAccountsPanel native slot interactions (TODO #AF)", () => {
+  it("supports enable toggle, keyboard reorder, set-primary, and read-only check while never exposing remove/auth-start for the native slot", async () => {
+    await withFakeDom(async ({ document, container }) => {
+      const NATIVE_ID = "native-codex-cli";
+      const calls: Array<{ method: string; params: Record<string, unknown> }> = [];
+      const makeAcc = (overrides: Record<string, unknown>) => ({
+        id: "acc-managed",
+        targetId: "codex-cli",
+        label: "Managed",
+        accountLabel: "managed@example.com",
+        lastAuthState: "logged-in",
+        rank: 1,
+        enabled: true,
+        usedBy: [],
+        createdAt: "2026-12-01T00:00:00.000Z",
+        updatedAt: "2026-12-01T00:00:00.000Z",
+        quota: {
+          scope: "account",
+          scopeId: "acc-managed",
+          state: "ok",
+          source: "adapter-query",
+          checkedAt: new Date(Date.now() - 60_000).toISOString(),
+          windows: [{ key: "5h", usedPercent: 20 }],
+        },
+        ...overrides,
+      });
+      const accounts = [
+        makeAcc({ id: "acc-managed", label: "Managed", priority: 1, rank: 1 }),
+        makeAcc({
+          id: NATIVE_ID,
+          isNative: true,
+          label: "本机原生",
+          accountLabel: undefined,
+          priority: 2,
+          rank: 2,
+        }),
+      ];
+
+      const { bridge } = createMockBridge(async (method, params) => {
+        const record = (params ?? {}) as Record<string, unknown>;
+        calls.push({ method, params: record });
+        if (method === "harnessAccounts.auth.status") {
+          return {
+            accountId: NATIVE_ID,
+            targetId: "codex-cli",
+            supported: true,
+            state: "logged-in",
+            accountLabel: "native@example.com",
+          } satisfies HarnessAccountAuthStatusResult;
+        }
+        if (method === "harnessAccounts.update") return accounts[0] as never;
+        if (method === "harnessAccounts.reorder") {
+          return { accounts, pool: { targetId: "codex-cli", selectedAccountId: "acc-managed", fallbackUsed: false, exhausted: false, candidates: [] } };
+        }
+        if (method === "harnessAccounts.setPrimary") {
+          return { accounts, pool: { targetId: "codex-cli", selectedAccountId: NATIVE_ID, fallbackUsed: false, exhausted: false, candidates: [] } };
+        }
+        return {};
+      });
+
+      let reloads = 0;
+      let changed = 0;
+      const root = createRoot(container as unknown as Element);
+      try {
+        await act(async () => {
+          root.render(
+            <UiBridgeProvider bridge={bridge} scrollbars="native">
+              <PaperToastProvider>
+                <HarnessAccountsPanel
+                  harnessId="codex-main"
+                  targetId="codex-cli"
+                  targetName="Codex"
+                  accounts={accounts as never}
+                  loading={false}
+                  onReload={async () => { reloads += 1; }}
+                  onChanged={() => { changed += 1; }}
+                />
+              </PaperToastProvider>
+            </UiBridgeProvider>,
+          );
+        });
+        await act(async () => { await Promise.resolve(); await Promise.resolve(); });
+
+        assert.match(document.body.textContent, /本机原生/);
+        assert.equal(document.body.textContent.includes(NATIVE_ID), false, "native raw ID must never appear in DOM text");
+        const nativeRow = document.body.findAll(
+          (el) => el.getAttribute("data-qmatrix-row-index") === "1" && (el.className ?? "").includes("sp-qmatrix-row"),
+        )[0];
+        assert.ok(nativeRow, "expected native row at index 1");
+        assert.equal(nativeRow.textContent.includes(NATIVE_ID), false);
+
+        const nativeRowButtons = nativeRow.findAll((el) => el.tagName === "BUTTON");
+        assert.equal(nativeRowButtons.some((el) => (el.getAttribute("aria-label") ?? "").includes("更多操作")), false);
+        const checkBtn = nativeRowButtons.find((el) => el.getAttribute("data-action") === "harness-account-check-status");
+        assert.ok(checkBtn, "expected read-only native check-status button");
+
+        // 1) Toggle enable switch on the native slot (only enabled is sent, never label).
+        const switchInput = nativeRow.findAll((el) => el.tagName === "INPUT" && el.getAttribute("role") === "switch")[0];
+        assert.ok(switchInput, "expected enabled switch for native slot");
+        const onSwitch = getReactProps(switchInput)?.onChange as ((event: { target: { checked: boolean } }) => void) | undefined;
+        assert.ok(onSwitch);
+        await act(async () => {
+          onSwitch({ target: { checked: false } });
+          await Promise.resolve();
+          await Promise.resolve();
+        });
+        const updateCall = calls.find((c) => c.method === "harnessAccounts.update");
+        assert.ok(updateCall, "expected harnessAccounts.update call");
+        assert.deepEqual(updateCall.params, { accountId: NATIVE_ID, enabled: false });
+        assert.equal("label" in updateCall.params, false);
+
+        // 2) Keyboard reorder via ArrowUp on the native drag handle -> native moves to #1.
+        const dragHandle = nativeRow.findAll((el) => (el.className ?? "").includes("sp-qmatrix-drag-handle"))[0];
+        assert.ok(dragHandle, "expected drag handle on native row");
+        const onKeyDown = getReactProps(dragHandle)?.onKeyDown as ((event: { key: string; preventDefault: () => void; stopPropagation: () => void }) => void) | undefined;
+        assert.ok(onKeyDown);
+        await act(async () => {
+          onKeyDown({ key: "ArrowUp", preventDefault() {}, stopPropagation() {} });
+          await Promise.resolve();
+          await Promise.resolve();
+        });
+        const reorderCall = calls.find((c) => c.method === "harnessAccounts.reorder");
+        assert.ok(reorderCall, "expected harnessAccounts.reorder call");
+        assert.deepEqual(reorderCall.params, { targetId: "codex-cli", accountIds: [NATIVE_ID, "acc-managed"] });
+
+        // 3) Set primary on native row is available.
+        const setPrimaryBtn = nativeRow.findAll((el) => el.getAttribute("data-action") === "quota-matrix-set-primary")[0];
+        assert.ok(setPrimaryBtn, "expected set-primary action for native slot");
+        await clickButton(setPrimaryBtn);
+        assert.ok(calls.some((c) => c.method === "harnessAccounts.setPrimary" && c.params.accountId === NATIVE_ID));
+
+        // 4) Read-only check-status calls auth.status with refresh; machine id goes over RPC only, never DOM text.
+        await clickButton(checkBtn);
+        const statusCall = calls.find((c) => c.method === "harnessAccounts.auth.status");
+        assert.ok(statusCall);
+        assert.deepEqual(statusCall.params, { accountId: NATIVE_ID, refresh: true, harnessId: "codex-main" });
+        assert.equal(document.body.textContent.includes(NATIVE_ID), false);
+        assert.ok(reloads >= 1);
+        assert.ok(changed >= 1);
+
+        // 5) Never invokes managed-only auth/logout/remove endpoints for the native slot.
+        for (const forbidden of ["harnessAccounts.auth.start", "harnessAccounts.auth.logout", "harnessAccounts.remove"]) {
+          assert.equal(calls.some((c) => c.method === forbidden), false, `${forbidden} must not be invoked`);
+        }
+      } finally {
+        await act(async () => { root.unmount(); });
+      }
+    });
+  });
+});

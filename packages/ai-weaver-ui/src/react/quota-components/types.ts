@@ -120,6 +120,8 @@ export interface QuotaPoolMatrixRow {
   id: string;
   rank: number;
   title: string;
+  /** Optional lightweight badge rendered before the row title (e.g. native slot). */
+  leadingBadge?: { label: string; tone?: StatusTone };
   subtitle?: string;
   badges?: ReadonlyArray<{ label: string; tone?: StatusTone }>;
   metaText?: string;

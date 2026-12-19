@@ -11,7 +11,7 @@ import { isPathWithin, parseWithSchema, hikooIdSchema, z } from "@hikoo-core/ai-
 import { checkNativeSessionId, limitHistory } from "@hikoo-core/ai-tide-core/adapter";
 import { existingLocation, memberWorkspace, SessionRecords, type IndexedSessionRecord } from "./session-records.js";
 import type { SessionDestination } from "./sessions.js";
-import { existingAccountDir, requireAccountLogin } from "./harness-accounts.js";
+import { existingAccountDir, requireAccountLogin, type HarnessAccountManager } from "./harness-accounts.js";
 import { accountProfilesPath, isLegacyMiniMaxNativeLocation, isSessionRecordId, memberAccountProfile,
   poolAccountProfile, savedPoolAccountId } from "./session-helpers.js";
 import type { SecretVault } from "./vault.js";
@@ -127,6 +127,7 @@ export class SessionHistory {
     private readonly home: string, private readonly privateRoot: string, private readonly vault: SecretVault,
     private readonly chase: ChaseRuntime, private readonly official: HistoryPrivilege,
     private readonly confirm: (harness: Harness) => Promise<SessionDestination>,
+    private readonly accounts: Pick<HarnessAccountManager, "findRecord">,
   ) { this.records = new SessionRecords(home, privateRoot); }
 
   private caller(caller: RpcCallContext) {
@@ -175,22 +176,27 @@ export class SessionHistory {
     const saved = row?.record["x-vortex"] as { route?: unknown } | undefined;
     const route = parseSessionRoute(saved?.route);
     if (!route) throw failedPrecondition("Invalid saved session route.", { code: DETAIL_CODES.SESSION_ROUTE_CHANGED });
-    if (route.mode === "account" || route.mode === "account-pool") {
-      requireAccountLogin(adapter);
-      const accountId = route.mode === "account" ? route.accountId : savedPoolAccountId(row!.record);
-      const profile = await existingAccountDir(this.privateRoot, harness.targetId, accountId);
+    const accountId = route.mode === "account" ? route.accountId : route.mode === "account-pool" ? savedPoolAccountId(row!.record) : undefined;
+    if (accountId) {
+      const account = await this.accounts.findRecord(accountId);
+      const native = account?.targetId === harness.targetId && account.isNative === true;
       const root = row?.workspace ? this.privateRoot : accountProfilesPath(this.home);
       const expected = row?.workspace
         ? memberAccountProfile(root, harness.targetId, row.workspace.id, row.workspace.memberId, accountId)
         : row?.record.identity && (route.mode === "account-pool"
           ? poolAccountProfile(this.home, harness.targetId, row.record.identity, accountId)
           : join(root, harness.targetId, checkId(row.record.identity)));
-      if (!harnessDir || harnessDir !== expected)
-        throw failedPrecondition("The isolated session location was removed.", { code: DETAIL_CODES.LOCATION_REMOVED });
-      await existingLocation(root, harnessDir);
-      const { environment } = await adapter.resolveLocation({ installation, harnessDir,
-        ...(profile ? { identityProfileDir: profile } : { isolatedConfig: true }) });
-      return { adapter, entryPath: entry, environment };
+      // A removed managed account may share its ID with the new native slot.
+      if (!native || (harnessDir && harnessDir === expected)) {
+        requireAccountLogin(adapter);
+        if (!harnessDir || harnessDir !== expected)
+          throw failedPrecondition("The isolated session location was removed.", { code: DETAIL_CODES.LOCATION_REMOVED });
+        await existingLocation(root, harnessDir);
+        const profile = native ? undefined : await existingAccountDir(this.privateRoot, { id: accountId, targetId: harness.targetId });
+        const { environment } = await adapter.resolveLocation({ installation, harnessDir,
+          ...(profile ? { identityProfileDir: profile } : { isolatedConfig: true }) });
+        return { adapter, entryPath: entry, environment };
+      }
     }
     const gatewayRoot = join(this.home, "runtime", "gateway-profiles");
     if (harnessDir && (row?.workspace || isPathWithin(gatewayRoot, harnessDir))) {

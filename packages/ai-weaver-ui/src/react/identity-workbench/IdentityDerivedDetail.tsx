@@ -1,5 +1,6 @@
 import { memo, useCallback, useEffect, useId, useMemo, useRef, useState, type ReactNode } from "react";
 import {
+  isNativeHarnessAccountId,
   normalizeQuotaBuckets,
   projectQuotaForBuckets,
   type AdapterCapabilitySummary,
@@ -12,6 +13,12 @@ import {
 import { validateHikooIdInput } from "../../hikoo-id.js";
 import { tr } from "../../i18n.js";
 import { AccountAuthDialog, harnessAccountStateMeta } from "../account-auth-dialog.js";
+import {
+  formatHarnessAccountDisplayLabel,
+  nativeHarnessAccountBadgeLabel,
+  nativeHarnessAccountSlotLabel,
+  nativeHarnessAccountSubtitle,
+} from "../account-display.js";
 import { ActionMenu, type ActionMenuItem } from "../action-menu.js";
 import { AiContextIndicator } from "../ai-context-indicator.js";
 import { AvatarBadge } from "../avatar-badge.js";
@@ -85,6 +92,7 @@ import {
   evaluateIdentitySupplyDiagnostics,
   findCrossGatewayFillSuggestion,
   formatMarketSourceLabel,
+  getIdentityLaunchRouteMode,
   getIdentitySupplyMode,
   identityIssueTone,
   identityRefKey,
@@ -469,6 +477,8 @@ export const IdentityDerivedDetail = memo(function IdentityDerivedDetail({
   );
   const hasErrorIssue = diagnosticIssues.some((issue) => issue.severity === "error");
   const savedMode = selected ? getIdentitySupplyMode(selected) : "native";
+  // Launch/desktop gating: a fixed native-slot account runs on the local native directory, like the native route.
+  const savedLaunchMode = selected ? getIdentityLaunchRouteMode(selected) : "native";
   const entranceDirty = !creating && selected ? isIdentityEntranceDirty(draft, selected) : false;
   const gatewayDefaultModel =
     draft.supplyMode === "gateway"
@@ -963,6 +973,12 @@ export const IdentityDerivedDetail = memo(function IdentityDerivedDetail({
     void locale;
     const opts = targetAccounts.map((acc) => {
       const stateMeta = harnessAccountStateMeta(acc.lastAuthState, Boolean(acc.pendingFlow));
+      if (acc.isNative === true) {
+        return {
+          value: acc.id,
+          label: `${formatHarnessAccountDisplayLabel(acc)} · ${nativeHarnessAccountSubtitle(acc)} · ${stateMeta.label}`,
+        };
+      }
       return {
         value: acc.id,
         label: `${acc.label} · ${acc.accountLabel || stateMeta.label}`,
@@ -972,7 +988,9 @@ export const IdentityDerivedDetail = memo(function IdentityDerivedDetail({
     if (currentId && !opts.some((o) => o.value === currentId)) {
       opts.push({
         value: currentId,
-        label: tr("shared.identity.missingAccountOpt", "已删除账号"),
+        label: isNativeHarnessAccountId(currentId)
+          ? nativeHarnessAccountSlotLabel()
+          : tr("shared.identity.missingAccountOpt", "已删除账号"),
       });
     }
     return opts;
@@ -1143,7 +1161,11 @@ export const IdentityDerivedDetail = memo(function IdentityDerivedDetail({
       : draft.supplyMode === "account"
         ? isAccountPoolMode
           ? tr("shared.identity.supplyAccountPoolShort", "官方账号池")
-          : selectedAccount?.label?.trim() || tr("shared.identity.supplyAccountShort", "官方账号")
+          : selectedAccount
+            ? formatHarnessAccountDisplayLabel(selectedAccount)
+            : draft.accountId.trim() && isNativeHarnessAccountId(draft.accountId.trim())
+              ? nativeHarnessAccountSlotLabel()
+              : tr("shared.identity.supplyAccountShort", "官方账号")
         : "";
   const detailModelSummary = draft.model.trim() || inheritedBaseModel || "";
   const detailSubtitle = [harnessTitle, detailRouteSummary, detailModelSummary]
@@ -1209,7 +1231,7 @@ export const IdentityDerivedDetail = memo(function IdentityDerivedDetail({
             variant="overview"
             title={tr("shared.identity.accountPoolQuotaTitle", "顺序池当前 · #{rank} {name}", {
               rank: poolActive.rank || 1,
-              name: poolActive.label,
+              name: formatHarnessAccountDisplayLabel(poolActive),
             })}
             snapshot={snapVisible ? displaySnap : null}
             fullSnapshot={poolActive.quota ? quotaToDisplaySnapshot(poolActive.quota, poolNowMs) : null}
@@ -1225,7 +1247,13 @@ export const IdentityDerivedDetail = memo(function IdentityDerivedDetail({
         );
       }
       if (accountPoolView && accountPoolView.statusKind === "auth-required") {
-        const hasAuthError = accountPoolView.decision.candidates.some((c) => c.enabled && c.reason === "auth");
+        // Only managed candidates can be repaired from here; native slot auth errors are handled in the local CLI.
+        const hasAuthError = accountPoolView.decision.candidates.some(
+          (c) => c.enabled && c.reason === "auth" && accountsById.get(c.accountId)?.isNative !== true,
+        );
+        const hasNativeAuthError = accountPoolView.decision.candidates.some(
+          (c) => c.enabled && c.reason === "auth" && accountsById.get(c.accountId)?.isNative === true,
+        );
         return (
           <QuotaMetricGrid
             variant="overview"
@@ -1234,15 +1262,25 @@ export const IdentityDerivedDetail = memo(function IdentityDerivedDetail({
               state: "unknown",
               ...(hasAuthError ? { errorKind: "auth" as const } : {}),
               statusLabel: tr("shared.identity.accountPoolUnavailableBadge", "顺序池暂无可用账号"),
-              message: tr(
-                "shared.identity.accountPoolAuthRequiredHint",
-                "当前已启用的账号均未登录或凭据异常，请先前往基类「账号池与额度」完成登录。",
-              ),
+              message: hasAuthError
+                ? tr(
+                    "shared.identity.accountPoolAuthRequiredHint",
+                    "当前已启用的账号均未登录或凭据异常，请先前往基类「账号池与额度」完成登录。",
+                  )
+                : hasNativeAuthError
+                  ? tr(
+                      "shared.identity.accountPoolNativeAuthRequiredHint",
+                      "本机原生登录态未登录或凭据异常，请直接在本机 CLI 中重新登录后刷新状态。",
+                    )
+                  : tr(
+                      "shared.identity.accountPoolAuthRequiredHint",
+                      "当前已启用的账号均未登录或凭据异常，请先前往基类「账号池与额度」完成登录。",
+                    ),
             }}
             showSourceBadge
             sourceKind="pool"
             canRefresh={false}
-            onRepairAuth={() => onJumpBase(matchedHarness.id, "accounts")}
+            {...(hasAuthError ? { onRepairAuth: () => onJumpBase(matchedHarness.id, "accounts") } : {})}
             onSwitchGateway={gateways.length > 0 ? focusGatewaySelector : undefined}
           />
         );
@@ -1359,7 +1397,11 @@ export const IdentityDerivedDetail = memo(function IdentityDerivedDetail({
         omitBucketPrefix
         unsupportedReason={effectiveQuotaVisible ? undefined : "not-queried"}
         showSourceBadge
-        sourceKind={effectiveQuotaScope.scope}
+        sourceKind={
+          effectiveQuotaScope.scope === "account" && selectedAccount?.isNative === true
+            ? "harness"
+            : effectiveQuotaScope.scope
+        }
         canRefresh={Boolean(onRefreshQuotaScope && canQueryEffectiveQuota)}
         refreshing={refreshing}
         onRefresh={
@@ -1391,16 +1433,16 @@ export const IdentityDerivedDetail = memo(function IdentityDerivedDetail({
   ]);
   const identityId = selected?.ref.identity ?? draft.id;
   const effectiveSubTab: DerivedSubTab = subTab === "issues" && diagnosticIssues.length === 0 ? "basic" : subTab;
-  const desktopAllowedForRoute = supportsDesktop && savedMode === "native";
+  const desktopAllowedForRoute = supportsDesktop && savedLaunchMode === "native";
   const directDesktopOnly = !supportsTui && supportsDesktop && !supportsDesktopDir;
   const canLaunchAny = !effectiveTargetId ? false : supportsTui || desktopAllowedForRoute;
   const desktopBoundaryReason =
-    supportsDesktop && savedMode !== "native" ? desktopRouteBoundaryHint(savedMode) : undefined;
+    supportsDesktop && savedLaunchMode !== "native" ? desktopRouteBoundaryHint(savedLaunchMode) : undefined;
   const launchBlockHint =
     !effectiveTargetId
       ? undefined
-      : !supportsTui && supportsDesktop && savedMode !== "native"
-        ? desktopPureRouteBoundaryHint(savedMode)
+      : !supportsTui && supportsDesktop && savedLaunchMode !== "native"
+        ? desktopPureRouteBoundaryHint(savedLaunchMode)
         : !supportsTui && !supportsDesktop
           ? unifiedLaunchUnsupportedHint()
           : undefined;
@@ -1579,7 +1621,7 @@ export const IdentityDerivedDetail = memo(function IdentityDerivedDetail({
                         <StatusBadge tone={accountPoolView.decision.fallbackUsed ? "waiting" : "ok"}>
                           {tr("shared.identity.accountPoolWinner", "当前池生效：#{rank} {name}", {
                             rank: accountPoolView.activeAccount.rank || 1,
-                            name: accountPoolView.activeAccount.label,
+                            name: formatHarnessAccountDisplayLabel(accountPoolView.activeAccount),
                           })}
                         </StatusBadge>
                       ) : accountPoolView && accountPoolView.statusKind === "exhausted" ? (
@@ -1646,7 +1688,7 @@ export const IdentityDerivedDetail = memo(function IdentityDerivedDetail({
                             "免费订阅窗口均已满，当前正使用 #{rank} {name} 的付费积分兜底。",
                             {
                               rank: accountPoolView.activeAccount.rank || 1,
-                              name: accountPoolView.activeAccount.label,
+                              name: formatHarnessAccountDisplayLabel(accountPoolView.activeAccount),
                             },
                           )
                         : tr(
@@ -1661,6 +1703,7 @@ export const IdentityDerivedDetail = memo(function IdentityDerivedDetail({
               ) : (
                 <>
                   <Field
+                    className="sp-idw-account-field"
                     label={tr("shared.identity.fieldAccount", "绑定官方账号")}
                     htmlFor={`${idPrefix}-account`}
                     messageId={`${idPrefix}-account-msg`}
@@ -1702,6 +1745,9 @@ export const IdentityDerivedDetail = memo(function IdentityDerivedDetail({
                   {selectedAccount && (
                     <div className="sp-idw-account-card">
                       <div className="sp-idw-account-card-main">
+                        {selectedAccount.isNative === true && (
+                          <StatusBadge tone="info">{nativeHarnessAccountBadgeLabel()}</StatusBadge>
+                        )}
                         {(() => {
                           const meta = harnessAccountStateMeta(
                             selectedAccount.lastAuthState,
@@ -1709,9 +1755,17 @@ export const IdentityDerivedDetail = memo(function IdentityDerivedDetail({
                           );
                           return <StatusBadge tone={meta.tone}>{meta.label}</StatusBadge>;
                         })()}
-                        <strong className="sp-idw-truncate">{selectedAccount.label}</strong>
-                        {selectedAccount.accountLabel && (
-                          <span className="sp-mono sp-meta sp-idw-truncate">{selectedAccount.accountLabel}</span>
+                        <strong className="sp-idw-truncate">
+                          {formatHarnessAccountDisplayLabel(selectedAccount)}
+                        </strong>
+                        {selectedAccount.isNative === true ? (
+                          <span className="sp-meta sp-idw-truncate">
+                            {nativeHarnessAccountSubtitle(selectedAccount)}
+                          </span>
+                        ) : (
+                          selectedAccount.accountLabel && (
+                            <span className="sp-mono sp-meta sp-idw-truncate">{selectedAccount.accountLabel}</span>
+                          )
                         )}
                       </div>
                       <div className="sp-idw-account-card-actions">
@@ -1728,6 +1782,14 @@ export const IdentityDerivedDetail = memo(function IdentityDerivedDetail({
                           </Button>
                         )}
                       </div>
+                      {selectedAccount.isNative === true && (
+                        <p className="sp-field-hint sp-idw-account-card-note">
+                          {tr(
+                            "shared.harnessAccounts.nativeReadonlyNote",
+                            "内置只读槽位：本机原生登录态由本机 CLI 直接管理，Hikoo 仅只读复用，不会删除、改名或退出该登录态；如需变更请直接在本机 CLI 中操作。",
+                          )}
+                        </p>
+                      )}
                     </div>
                   )}
                 </>
@@ -2302,7 +2364,7 @@ export const IdentityDerivedDetail = memo(function IdentityDerivedDetail({
                             "自动应用此派生身份的账号/网关、模型、提示词与工具组合，并在退出后清理临时挂载。",
                           )
                         : supportsDesktop
-                          ? savedMode !== "native"
+                          ? savedLaunchMode !== "native"
                             ? tr(
                                 "shared.identity.secLaunchSubDesktopBlocked",
                                 "当前引擎仅支持原生桌面端；如需使用独立账号或隔离网关，请改用支持 CLI 的引擎或切回原生路由。",
@@ -2379,7 +2441,7 @@ export const IdentityDerivedDetail = memo(function IdentityDerivedDetail({
                   </div>
                   {launchBlockHint && (
                     <Notice
-                      tone={!supportsTui && supportsDesktop && savedMode !== "native" ? "warn" : "info"}
+                      tone={!supportsTui && supportsDesktop && savedLaunchMode !== "native" ? "warn" : "info"}
                       text={launchBlockHint}
                     />
                   )}

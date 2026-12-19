@@ -2,8 +2,9 @@ import { randomUUID } from "node:crypto";
 import { lstat, rm } from "node:fs/promises";
 import { delimiter, dirname, join } from "node:path";
 import {
-  DETAIL_CODES, HARNESS_AUTH_FLOW_KINDS, alreadyExists, busy, failedPrecondition, invalidArgument, isValidAccountFingerprint, isVortexError,
-  notFound, notSupported, resolveHarnessAccountPool, unavailable,
+  DETAIL_CODES, HARNESS_AUTH_FLOW_KINDS, NATIVE_HARNESS_ACCOUNT_DEFAULT_LABEL, alreadyExists, busy,
+  failedPrecondition, invalidArgument, isNativeHarnessAccountId, isValidAccountFingerprint, isValidHikooId, isVortexError,
+  nativeHarnessAccountId, notFound, notSupported, resolveHarnessAccountPool, unavailable,
   type HarnessAccountAuthStatusResult, type HarnessAccountRecord, type HarnessAccountsChangedEvent,
   type HarnessAccountPoolCandidate, type HarnessAccountPoolDecision, type HarnessAccountsListResult, type HarnessAccountsOrderResult, type HarnessAccountUsageRef,
   type HarnessAdapter, type HarnessAuthEvent, type HarnessAuthFlowKind, type HarnessAuthStartResult, type HarnessEnvironmentSpec,
@@ -45,7 +46,7 @@ type Options = {
   confirm(harness: Harness): Promise<{ entry: string }>;
   emit(event: HarnessAccountsChangedEvent): void;
   getQuota?(account: HarnessAccountRecord): UnifiedQuotaSnapshot | null | Promise<UnifiedQuotaSnapshot | null>;
-  clearQuota?(accountId: string): Promise<void> | void;
+  clearQuota?(account: HarnessAccountRecord): Promise<void> | void;
   resolveModelQuotaBuckets?(targetId: string, model: string): Promise<readonly string[] | undefined>;
   terminals?: EmbeddedTerminals;
 };
@@ -67,8 +68,14 @@ type Flow = Available & {
 
 const codeOf = (error: unknown) => (error as { code?: string } | null)?.code;
 const accountRoot = (privateRoot: string) => join(privateRoot, "harness-accounts");
-function accountDirectory(privateRoot: string, targetId: string, accountId: string) {
-  const dir = join(accountRoot(privateRoot), checkId(targetId), checkId(accountId));
+const nativeSlotCreatedAt = new Date(0).toISOString();
+type AccountLocation = Pick<HarnessAccountRecord, "id" | "targetId" | "isNative">;
+function requireManagedAccount(account: AccountLocation) {
+  if (account.isNative === true) throw notSupported("The local native Harness login is read-only.");
+}
+function accountDirectory(privateRoot: string, account: AccountLocation) {
+  requireManagedAccount(account);
+  const dir = join(accountRoot(privateRoot), checkId(account.targetId), checkId(account.id));
   if (!isPathWithin(privateRoot, dir))
     throw failedPrecondition("Invalid Harness account location.", { code: DETAIL_CODES.ISOLATED_PROFILE_INVALID });
   return dir;
@@ -81,14 +88,16 @@ async function directoryExists(dir: string) {
     throw failedPrecondition("Expected a private Harness account directory.", { code: DETAIL_CODES.ISOLATED_PROFILE_INVALID });
   return Boolean(info);
 }
-export async function existingAccountDir(privateRoot: string, targetId: string, accountId: string) {
-  const dir = accountDirectory(privateRoot, targetId, accountId);
+export async function existingAccountDir(privateRoot: string, account: AccountLocation) {
+  const dir = accountDirectory(privateRoot, account);
   if (await directoryExists(accountRoot(privateRoot)) && await directoryExists(dirname(dir)) && await directoryExists(dir))
     return dir;
 }
-export function accountLoginRequired(accountId: string) {
+export function accountLoginRequired(account?: AccountLocation) {
+  if (!account || account.isNative === true)
+    return failedPrecondition("Log in with the CLI before starting this session.", { code: DETAIL_CODES.LOGIN_REQUIRED });
   return failedPrecondition("Log in with this Harness account first.",
-    { code: DETAIL_CODES.LOGIN_REQUIRED, loginMode: "account", accountId });
+    { code: DETAIL_CODES.LOGIN_REQUIRED, loginMode: "account", accountId: account.id });
 }
 function targetError(reason: TargetReason) {
   return reason === DETAIL_CODES.IDENTITY_LOGIN_UNSUPPORTED
@@ -100,6 +109,11 @@ export function requireAccountLogin(adapter: HarnessAdapter) {
 }
 function accountNotFound(accountId: string) {
   return notFound("Harness account not found.", { code: DETAIL_CODES.ACCOUNT_NOT_FOUND, accountId });
+}
+
+async function readLoginStatus({ adapter, installation }: Available, identityProfileDir?: string, model?: string) {
+  const { environment } = await adapter.resolveLocation({ installation, identityProfileDir });
+  return adapter.loginStatus({ installation, environment, model });
 }
 
 function orderedRecords(records: readonly HarnessAccountRecord[]): HarnessAccountRecord[] {
@@ -136,14 +150,48 @@ export class HarnessAccountManager {
     return this.locks.run(accountId, work);
   }
 
-  async records(): Promise<HarnessAccountRecord[]> {
+  private async persistedRecords(): Promise<HarnessAccountRecord[]> {
     if (!await directoryExists(accountRoot(this.options.privateRoot))) return [];
     const info = await lstat(this.registry).catch(error => {
       if (codeOf(error) !== "ENOENT") throw error;
     });
     if (!info) return [];
     if (!info.isFile()) throw failedPrecondition("Expected a private Harness account registry.");
-    return orderedRecords(await readJsonFile<HarnessAccountRecord[]>(this.registry, []));
+    return readJsonFile<HarnessAccountRecord[]>(this.registry, []);
+  }
+
+  async records(): Promise<HarnessAccountRecord[]> {
+    return this.mergeRecords(await this.persistedRecords());
+  }
+
+  private async mergeRecords(persisted: HarnessAccountRecord[]): Promise<HarnessAccountRecord[]> {
+    const { resources } = await readCatalog(this.options.home, ["harness"]);
+    const managed: HarnessAccountRecord[] = [];
+    const native = new Map<string, HarnessAccountRecord>();
+    for (const row of persisted) {
+      if (row.isNative === true && row.id === nativeHarnessAccountId(row.targetId)) native.set(row.id, row);
+      else managed.push(row.isNative === true ? { ...row, isNative: undefined } : row);
+    }
+    const managedIds = new Set(managed.map(row => row.id));
+    const managedTargets = new Set(managed.map(row => row.targetId));
+    const targets = new Set([...resources.flatMap(row => row.kind === "harness" ? [row.targetId] : []), ...managedTargets]);
+    const slots = await Promise.all([...targets].map(async targetId => {
+      const id = nativeHarnessAccountId(targetId);
+      if (!isValidHikooId(id) || managedIds.has(id)) return;
+      const identityLogin = (await this.options.adapterFor(targetId))?.capabilities.identityLogin;
+      if (identityLogin !== true && !(managedTargets.has(targetId) && identityLogin !== false)) return;
+      const record = native.get(id);
+      return { createdAt: nativeSlotCreatedAt, updatedAt: nativeSlotCreatedAt,
+        ...record, id, targetId, isNative: true as const, label: NATIVE_HARNESS_ACCOUNT_DEFAULT_LABEL };
+    }));
+    return orderedRecords([...managed, ...slots.filter(slot => slot !== undefined)]);
+  }
+
+  private writeTargetRecords(persisted: HarnessAccountRecord[], targetId: string, records: HarnessAccountRecord[]) {
+    const index = persisted.findIndex(row => row.targetId === targetId);
+    const next = persisted.filter(row => row.targetId !== targetId);
+    next.splice(index < 0 ? next.length : index, 0, ...records);
+    return writeJsonAtomic(this.registry, next);
   }
 
   async resolveAccount(targetId: string, accountId: string): Promise<HarnessAccountRecord> {
@@ -207,12 +255,10 @@ export class HarnessAccountManager {
           if (!account || account.targetId !== targetId) { rejected.set(accountId, "profile-unavailable"); return; }
           if (account.enabled === false) { rejected.set(accountId, "disabled"); return; }
           if (account.lastAuthState === "logged-out") { rejected.set(accountId, "logged-out"); return; }
-          const dir = await existingAccountDir(this.options.privateRoot, targetId, accountId).catch(() => undefined);
-          if (!dir) { rejected.set(accountId, "profile-unavailable"); return; }
-          const status = await (async () => {
-            const { environment } = await adapter.resolveLocation({ installation, identityProfileDir: dir });
-            return adapter.loginStatus({ installation, environment, model });
-          })().catch(() => undefined);
+          const native = account.isNative === true;
+          const dir = native ? undefined : await existingAccountDir(this.options.privateRoot, account).catch(() => undefined);
+          if (!native && !dir) { rejected.set(accountId, "profile-unavailable"); return; }
+          const status = await readLoginStatus({ adapter, installation }, dir, model).catch(() => undefined);
           if (!status) { rejected.set(accountId, "login-check-failed"); return; }
           const updated = await this.recordLoginStatus(accountId, status);
           if (status.state === "logged-out") { rejected.set(accountId, "logged-out"); return; }
@@ -254,13 +300,13 @@ export class HarnessAccountManager {
 
   private async writeOrder(order: (records: HarnessAccountRecord[]) => { targetId: string; ordered: HarnessAccountRecord[] }) {
     const { targetId, records } = await this.writer.run(async () => {
-      const current = await this.records();
+      const persisted = await this.persistedRecords();
+      const current = await this.mergeRecords(persisted);
       const { targetId, ordered } = order(current);
       const updatedAt = new Date().toISOString();
       const records = ordered.map((record, index) => ({ ...record, priority: index + 1, updatedAt }));
       if (records.length) {
-        let index = 0;
-        await writeJsonAtomic(this.registry, current.map(record => record.targetId === targetId ? records[index++] : record));
+        await this.writeTargetRecords(persisted, targetId, records);
         this.emit(records[0], "reordered");
       }
       return { targetId, records };
@@ -272,17 +318,19 @@ export class HarnessAccountManager {
 
   async create(raw: Record<string, unknown>): Promise<HarnessAccountRecord> {
     const { id = randomUUID(), targetId, label, enabled } = parseWithSchema(createInput, raw, "harnessAccounts.create");
+    if (isNativeHarnessAccountId(id)) throw invalidArgument("Harness account IDs with the native prefix are reserved.");
     const adapter = await this.options.adapterFor(targetId);
     if (!adapter) throw targetError(DETAIL_CODES.HARNESS_UNAVAILABLE);
     requireAccountLogin(adapter);
     return this.withAccountLock(id, () => this.writer.run(async () => {
-      const records = await this.records();
-      if (records.some(row => row.id === id)) throw alreadyExists("This Harness account ID is already in use.", { accountId: id });
-      await ensureMemberDirectory(this.options.privateRoot, accountDirectory(this.options.privateRoot, targetId, id));
+      const persisted = await this.persistedRecords();
+      if (persisted.some(row => row.id === id)) throw alreadyExists("This Harness account ID is already in use.", { accountId: id });
+      const records = (await this.mergeRecords(persisted)).filter(row => row.targetId === targetId);
+      await ensureMemberDirectory(this.options.privateRoot, accountDirectory(this.options.privateRoot, { targetId, id }));
       const now = new Date().toISOString();
-      const priority = records.filter(row => row.targetId === targetId).length + 1;
+      const priority = records.length + 1;
       const record: HarnessAccountRecord = { id, targetId, label, priority, enabled, lastAuthState: "logged-out", createdAt: now, updatedAt: now };
-      await writeJsonAtomic(this.registry, [...records, record]);
+      await this.writeTargetRecords(persisted, targetId, [...records, record]);
       this.emit(record, "created");
       return record;
     }));
@@ -301,6 +349,7 @@ export class HarnessAccountManager {
     const { accountId } = parseWithSchema(accountInput, raw, "harnessAccounts.remove");
     return this.withAccountLock(accountId, async () => {
       const record = await this.requireRecord(accountId);
+      requireManagedAccount(record);
       const requireUnused = async () => {
         const usedBy = (await this.usage()).get(accountId) ?? [];
         if (usedBy.length) throw failedPrecondition("Unbind the identities that use this Harness account first.",
@@ -308,12 +357,16 @@ export class HarnessAccountManager {
       };
       await requireUnused();
       await this.cancelLocked(accountId);
-      const dir = await existingAccountDir(this.options.privateRoot, record.targetId, accountId);
+      const dir = await existingAccountDir(this.options.privateRoot, record);
       await this.writer.run(async () => {
         await requireUnused();
-        await writeJsonAtomic(this.registry, orderedRecords((await this.records()).filter(row => row.id !== accountId)));
+        const persisted = (await this.persistedRecords()).filter(row => row.id !== accountId);
+        const ids = new Set(persisted.map(row => row.id));
+        const remaining = (await this.mergeRecords(persisted)).filter(row => row.targetId === record.targetId && ids.has(row.id));
+        // The same ID can become a native slot as soon as the managed row disappears.
+        await this.options.clearQuota?.(record);
+        await this.writeTargetRecords(persisted, record.targetId, remaining);
       });
-      await this.options.clearQuota?.(accountId);
       if (dir) {
         try {
           const target = await this.target(record.targetId);
@@ -334,14 +387,15 @@ export class HarnessAccountManager {
     return this.withAccountLock(accountId, async () => {
       const account = await this.requireRecord(accountId);
       let status: HarnessLoginStatus = { state: "logged-out" };
-      if (await existingAccountDir(this.options.privateRoot, account.targetId, accountId)) {
+      const native = account.isNative === true;
+      const dir = native ? undefined : await existingAccountDir(this.options.privateRoot, account);
+      if (native || dir) {
         const target = await this.target(account.targetId, harnessId);
         if ("reason" in target) {
           const unsupported = target.reason === DETAIL_CODES.IDENTITY_LOGIN_UNSUPPORTED;
           return { ...this.authStatus(account), supported: !unsupported, state: unsupported ? "unsupported" : "unknown", reason: target.reason };
         }
-        const environment = await this.authEnvironment(account, target);
-        status = await target.adapter.loginStatus({ installation: target.installation, environment });
+        status = await readLoginStatus(target, dir);
       }
       const flow = status.state === "logged-in" ? this.flows.get(accountId) : undefined;
       const updated = await this.recordLoginStatus(accountId, status, !flow);
@@ -359,8 +413,10 @@ export class HarnessAccountManager {
       ...((loggedOut || fingerprint) && { accountFingerprint: loggedOut ? undefined : fingerprint }) });
     const changedFingerprint = previous.accountFingerprint !== updated.accountFingerprint;
     const changedLabel = previous.accountLabel !== updated.accountLabel;
-    if (!notify || loggedOut || changedFingerprint || (previous.accountLabel && changedLabel))
-      await this.options.clearQuota?.(accountId);
+    // The native quota may already be cached under its verified fingerprint before the first status check.
+    const fingerprintWasKnown = previous.accountFingerprint !== undefined || previous.isNative !== true;
+    if (!notify || loggedOut || (changedFingerprint && fingerprintWasKnown) || (previous.accountLabel && changedLabel))
+      await this.options.clearQuota?.(updated);
     if (notify && (changedFingerprint || changedLabel || previous.lastAuthState !== updated.lastAuthState))
       this.emit(updated, "auth-changed", updated.lastAuthState);
     return updated;
@@ -372,13 +428,14 @@ export class HarnessAccountManager {
       if (this.closed) throw unavailable("Harness account login is shutting down.");
       if (this.flows.has(accountId)) throw busy("A Harness account login is already in progress.");
       const account = await this.requireRecord(accountId);
+      requireManagedAccount(account);
       const target = await this.target(account.targetId, harnessId);
       if ("reason" in target) throw targetError(target.reason);
       const { authMethods } = target.adapter.capabilities;
       if (method && authMethods && !authMethods.includes(method))
         throw invalidArgument("This Harness does not support the selected login method.");
       const effectiveMethod = method ?? authMethods?.[0];
-      const environment = await this.authEnvironment(account, target, true);
+      const environment = await this.authEnvironment(account, target);
       if (this.closed) throw unavailable("Harness account login is shutting down.");
       const flow: Flow = { ...target, account, environment, startedAt: new Date().toISOString() };
       this.flows.set(accountId, flow);
@@ -402,10 +459,11 @@ export class HarnessAccountManager {
     const { accountId, harnessId } = parseWithSchema(authInput, raw, "harnessAccounts.auth.logout");
     return this.withAccountLock(accountId, async () => {
       const account = await this.requireRecord(accountId);
+      requireManagedAccount(account);
       await this.cancelLocked(accountId);
       const target = await this.target(account.targetId, harnessId);
       if ("reason" in target) throw targetError(target.reason);
-      const dir = await existingAccountDir(this.options.privateRoot, account.targetId, accountId);
+      const dir = await existingAccountDir(this.options.privateRoot, account);
       if (dir) await this.logoutProfile(target, dir);
       const record = await this.recordLoginStatus(accountId, { state: "logged-out" }, false);
       this.emit(record, "auth-changed", "logged-out");
@@ -418,20 +476,26 @@ export class HarnessAccountManager {
     await Promise.allSettled(Array.from(this.flows.values(), flow => this.finish(flow, "cancelled")));
   }
 
+  async findRecord(accountId: string): Promise<HarnessAccountRecord | undefined> {
+    return (await this.records()).find(row => row.id === accountId);
+  }
+
   async requireRecord(accountId: string) {
-    const record = (await this.records()).find(row => row.id === accountId);
+    const record = await this.findRecord(accountId);
     if (!record) throw accountNotFound(accountId);
     return record;
   }
 
   private updateRecord(accountId: string, patch: Partial<HarnessAccountRecord>) {
     return this.writer.run(async () => {
-      const records = await this.records();
+      const persisted = await this.persistedRecords();
+      const records = await this.mergeRecords(persisted);
       const index = records.findIndex(row => row.id === accountId);
       if (index === -1) throw accountNotFound(accountId);
+      if (patch.label !== undefined) requireManagedAccount(records[index]);
       const record = { ...records[index], ...patch, updatedAt: new Date().toISOString() };
       records[index] = record;
-      await writeJsonAtomic(this.registry, records);
+      await this.writeTargetRecords(persisted, record.targetId, records.filter(row => row.targetId === record.targetId));
       return record;
     });
   }
@@ -495,9 +559,9 @@ export class HarnessAccountManager {
     return { reason };
   }
 
-  private async authEnvironment(account: HarnessAccountRecord, { adapter, installation }: Available, create = false) {
-    const dir = accountDirectory(this.options.privateRoot, account.targetId, account.id);
-    if (create) await ensureMemberDirectory(this.options.privateRoot, dir);
+  private async authEnvironment(account: HarnessAccountRecord, { adapter, installation }: Available) {
+    const dir = accountDirectory(this.options.privateRoot, account);
+    await ensureMemberDirectory(this.options.privateRoot, dir);
     return (await adapter.resolveLocation({ installation, identityProfileDir: dir })).environment;
   }
 
@@ -518,7 +582,7 @@ export class HarnessAccountManager {
     const { adapter, account, installation, environment } = flow;
     const { home, privateRoot } = this.options;
     if (!adapter.authStart) throw targetError(DETAIL_CODES.IDENTITY_LOGIN_UNSUPPORTED);
-    const dir = accountDirectory(privateRoot, account.targetId, account.id);
+    const dir = accountDirectory(privateRoot, account);
     for (const path of new Set([environment.dataDir, environment.tempDir])) {
       if (path && path !== dir) await ensureMemberDirectory(dir, path);
     }

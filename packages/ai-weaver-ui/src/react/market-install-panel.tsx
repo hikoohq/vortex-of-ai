@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { hasIdentityNamePlaceholder, resolveIdentityNameTemplate, summarizeSecretarySoul } from "@hikoo-core/ai-law-contracts";
+import { hasIdentityNamePlaceholder, isNativeHarnessAccountId, resolveIdentityNameTemplate, summarizeSecretarySoul } from "@hikoo-core/ai-law-contracts";
 import { AvatarBadge, AvatarValuePreview, isAvatarFieldPath, resolveAvatarSrc, shouldRenderAvatarPreview } from "./avatar-badge.js";
 import { useUiBridge, useUiLocale } from "./bridge.js";
 import { Button } from "./controls.js";
@@ -14,6 +14,7 @@ import { MarketPackageFields } from "./market-package-fields.js";
 import { MarketReleaseNotice } from "./market-release-notice.js";
 import { MarketOrgChartView, type MarketOrgMemberIdentityMeta } from "./market-org-chart-view.js";
 import { permissionModeBadgeLabel } from "./identity-workbench/model.js";
+import { nativeHarnessAccountSlotLabel } from "./account-display.js";
 import {
   buildNewBindChoiceForRoute, buildQuickModeBindings, clampMarketReasoningEffort, matchMarketModelScore, sameMarketPin,
   type MarketChange, type MarketFallbackPolicy, type MarketGroupTemplateSource, type MarketIdentityHintView,
@@ -170,6 +171,7 @@ function renderFieldDiffValue(value: unknown, fieldPath: string, displayName: st
   if (typeof value === "boolean") return <span className="market-diff-text">{value ? (en ? "Enabled" : "已开启") : (en ? "Disabled" : "已关闭")}</span>;
   if (typeof value === "number") return <span className="market-diff-text market-num">{/maxWaitHours/i.test(fieldPath) ? (en ? `${value}h` : `${value} 小时`) : String(value)}</span>;
   if (typeof value === "string") {
+    if (/(^|\.)accountId$/.test(fieldPath) && isNativeHarnessAccountId(value)) return <span className="market-diff-text">{nativeHarnessAccountSlotLabel()}</span>;
     const enumHit = ENUM_VALUE_LABELS[value];
     if (enumHit && /(mode|authMode|transport|permission|approval)/i.test(fieldPath)) return <span className="market-diff-text">{enumHit[en ? 1 : 0]}</span>;
     return <span className="market-diff-text">{value}</span>;
@@ -326,7 +328,7 @@ interface UnifiedSeatRow {
 
 function routeDisplayName(route: MarketLocalReadyRouteOption, en: boolean): string {
   if (route.supply.mode === "gateway") return `${route.harnessName} · ${route.gatewayName ?? route.supply.gatewayId}`;
-  if (route.supply.mode === "account") return `${route.harnessName} · ${route.supply.accountId}`;
+  if (route.supply.mode === "account") return `${route.harnessName} · ${isNativeHarnessAccountId(route.supply.accountId) ? nativeHarnessAccountSlotLabel() : route.supply.accountId}`;
   return en ? `${route.harnessName} (Native)` : `${route.harnessName}（原生）`;
 }
 
@@ -699,8 +701,7 @@ const templateTargetKind: Record<string, string> = { group_template: "group-temp
 
 function collectInstalledCopies(pkg?: MarketPackage, changes?: readonly MarketChange[], keptIds?: readonly string[]) {
   if (!pkg) return [];
-  const out: Array<{ target: MarketTarget; version: string; uninstallable: boolean }> = [];
-  const seen = new Set<string>();
+  const out: Array<{ target: MarketTarget; version: string; uninstallable: boolean }> = []; const seen = new Set<string>();
   const push = (kind: string, id: string, version: string, uninstallable = true) => {
     const key = `${kind}:${id}`;
     if (!id || seen.has(key)) return;
@@ -778,8 +779,7 @@ export function MarketInstallPanel<P extends MarketPackage>({
   const [error, setError] = useState(""); const [actionFailed, setActionFailed] = useState(false); const [saving, setSaving] = useState(false);
   const [installed, setInstalled] = useState<Extract<MarketInstallResult<P>, { ok: true }>>();
   const [readbackError, setReadbackError] = useState(""); const [readingBack, setReadingBack] = useState(false);
-  const [confirmUninstall, setConfirmUninstall] = useState<MarketTarget | null>(null);
-  const [removeBrowsers, setRemoveBrowsers] = useState(false); const [uninstallingKey, setUninstallingKey] = useState<string | null>(null);
+  const [confirmUninstall, setConfirmUninstall] = useState<MarketTarget | null>(null); const [removeBrowsers, setRemoveBrowsers] = useState(false); const [uninstallingKey, setUninstallingKey] = useState<string | null>(null);
   const [reinstallExpanded, setReinstallExpanded] = useState(false); const [securityConfirmOpen, setSecurityConfirmOpen] = useState(false);
   const savingRef = useRef(false); const wasActiveRef = useRef(active);
   const request = useMemo<MarketPreviewRequest>(() => Object.keys(options).length ? { ...pin, options } : { ...pin }, [pin, options, active, installer, expectedDigest]);

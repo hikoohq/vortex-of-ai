@@ -431,6 +431,19 @@ export const DEFAULT_MESSAGES: MessageBundle = {
   "shared.harnessAccounts.emptyTitle": { "zh-CN": "尚未托管官方账号", en: "No official accounts yet" },
   "shared.harnessAccounts.emptyText": { "zh-CN": "新增一个独立托管的官方账号，登录后即可在多个身份中直接复用，互不抢占登录态。", en: "Add a managed official account here, then reuse it across multiple identities without session conflicts." },
   "shared.harnessAccounts.loading": { "zh-CN": "正在读取账号列表…", en: "Loading accounts…" },
+  "shared.harnessAccounts.nativeSlotLabel": { "zh-CN": "本机原生", en: "Local Native" },
+  "shared.harnessAccounts.nativeBadge": { "zh-CN": "内置", en: "Built-in" },
+  "shared.harnessAccounts.nativeSubtitle": { "zh-CN": "本机 CLI 原生登录态", en: "Local CLI native sign-in" },
+  "shared.harnessAccounts.accountFallbackLabel": { "zh-CN": "官方账号", en: "Official account" },
+  "shared.harnessAccounts.nativeReadonlyNote": {
+    "zh-CN": "内置只读槽位：本机原生登录态由本机 CLI 直接管理，Hikoo 仅只读复用，不会删除、改名或退出该登录态；如需变更请直接在本机 CLI 中操作。",
+    en: "Built-in read-only slot: your local CLI manages this native sign-in and Hikoo only reuses it read-only. Hikoo never deletes, renames, or signs it out — manage it directly in your CLI.",
+  },
+  "shared.harnessAccounts.nativeInUseNote": {
+    "zh-CN": "被 {count} 个身份引用（{names}）；本机原生登录态为内置只读槽位，删除或退出请在对应本机 CLI 中操作。",
+    en: "Referenced by {count} identities ({names}). The native sign-in is a built-in read-only slot; manage it in your local CLI.",
+  },
+  "shared.harnessAccounts.nativeCheckOnly": { "zh-CN": "仅只读检查本机原生登录状态", en: "Read-only check of the local native sign-in" },
   "shared.harnessAccounts.state.loggedIn": { "zh-CN": "已登录", en: "Signed in" },
   "shared.harnessAccounts.state.loggedOut": { "zh-CN": "未登录", en: "Signed out" },
   "shared.harnessAccounts.state.pending": { "zh-CN": "登录中", en: "Signing in" },
@@ -1095,7 +1108,11 @@ export const DEFAULT_MESSAGES: MessageBundle = {
   "shared.identity.issue.gatewayProtoNone": { "zh-CN": "无自定义模型协议", en: "no custom model protocols" },
   "shared.identity.supplyNativeHint": { "zh-CN": "直接沿用父级基类的本机原生登录态与订阅额度。", en: "Reuses the parent base harness native login and quota." },
   "shared.identity.fieldAccount": { "zh-CN": "绑定官方账号", en: "Bound Official Account" },
-  "shared.identity.selectAccountPh": { "zh-CN": "选择一个已登录的官方账号…", en: "Choose a managed account…" },
+  "shared.identity.accountPoolNativeAuthRequiredHint": {
+    "zh-CN": "本机原生登录态未登录或凭据异常，请直接在本机 CLI 中重新登录后刷新状态。",
+    en: "The local native sign-in is signed out or has an auth error. Sign in again in your local CLI, then refresh.",
+  },
+  "shared.identity.selectAccountPh": { "zh-CN": "选择一个已登录的官方账号…", en: "Choose a signed-in official account…" },
   "shared.identity.addAccountBtn": { "zh-CN": "+ 新增账号", en: "+ Add Account" },
   "shared.identity.accountNeedHarnessHint": {
     "zh-CN": "请先在上方选择父级基类引擎，再绑定或新增官方账号。",

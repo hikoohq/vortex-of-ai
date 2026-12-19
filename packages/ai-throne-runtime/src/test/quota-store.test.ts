@@ -3,7 +3,7 @@ import { lstat, mkdir, readFile, realpath, writeFile } from "node:fs/promises";
 import { basename, join } from "node:path";
 import { PassThrough } from "node:stream";
 import { test } from "node:test";
-import { CORE_QUOTA_CHANGED_EVENT, callerKey, resolveHarnessAccountPool, type HarnessAccountPoolRefreshResult,
+import { CORE_QUOTA_CHANGED_EVENT, callerKey, nativeHarnessAccountId, resolveHarnessAccountPool, type HarnessAccountPoolRefreshResult,
   type HarnessConfigureGatewayOptions, type HarnessConfigureGatewayResult, type HarnessQuotaUpdate, type HarnessReadQuotaOptions,
   type QuotaChangedEvent, type QuotaGetResult, type QuotaListResult } from "@hikoo-core/ai-law-contracts";
 import { readSessionIndex, writeResource } from "@hikoo-core/ai-scroll-spec";
@@ -167,7 +167,7 @@ test("quota limits offline profiles and plugin events to their authorized scope"
   const own = join(privateRoot, "harness-accounts", targetId, "work"), member = memberAccountProfile(privateRoot, targetId, "project", "lead", "work");
   await writeResource(home, "identity", "daily", { harness: "local", accountId: "work" });
   await Promise.all([own, member, join(accountProfilesPath(home), targetId, "daily")].map(dir => mkdir(dir, { recursive: true })));
-  assert.deepEqual(await accountQuotaProfiles(privateRoot, targetId, "work"), [own, await realpath(member)]);
+  assert.deepEqual(await accountQuotaProfiles(privateRoot, { targetId, id: "work" }), [own, await realpath(member)]);
   const runtime = new ThroneRuntime({ rootDir: home, canObserveEvent: (_, id) => id === "hikoo.probe" });
   t.after(() => runtime.stopAll());
   for (const id of ["hikoo.probe", "example.probe"]) {
@@ -479,6 +479,7 @@ test("automatic quota skips ineligible accounts, permanent outcomes, and adapter
 test("automatic quota coalesces duplicate scopes and queues at most three reads while manual refresh bypasses the queue", { timeout: 5000 }, async t => {
   const f = await setupSessions(t), targetId = f.adapter.targetId;
   await f.confirm();
+  await f.core("harnessAccounts.update", { accountId: nativeHarnessAccountId(targetId), enabled: false });
   const first = ["one", "two", "three"], ids = [...first, "manual", "queued"];
   for (const id of ids) {
     await f.core("harnessAccounts.create", { id, label: id, targetId });

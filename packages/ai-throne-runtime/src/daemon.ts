@@ -26,7 +26,6 @@ import {
   WORKSPACE_SERVICES_CHANGED_EVENT,
   type HostMcpStaleStatus,
   type PluginManifest,
-  type QuotaChangedEvent,
   type UnifiedQuotaSnapshot,
   TERMINAL_HOST_EVENTS,
   notSupported,
@@ -501,10 +500,6 @@ export async function startThroneDaemon(
       const { items } = raw as { items: HostMcpStaleStatus[] };
       notify(notifications.hostMcp(items));
     });
-    runtime.onEvent(CORE_QUOTA_CHANGED_EVENT, raw => {
-      const { snapshot } = raw as QuotaChangedEvent;
-      notify(notifications.quota(snapshot));
-    });
     const gateway = "hikoo.gate-of-ai";
     runtime.onEvent(gateway + ".quota.changed", (raw, owner) => {
       if (!authority.isOfficial(gateway) || owner !== callerKey({ callerKind: "plugin", callerId: gateway })) return;
@@ -518,7 +513,7 @@ export async function startThroneDaemon(
     });
     const sessionHistory = new SessionHistory(paths.home, paths.privateRoot, vault, chase,
       (caller, privilege) => caller.callerKind === "plugin" && authority.hasPrivilege(caller.callerId, privilege),
-      (harness) => openResources.confirmHistoryHarness(harness));
+      (harness) => openResources.confirmHistoryHarness(harness), openResources.harnessAccounts);
     runtime.registerModule(openResources.plugin(sessionHistory));
     runtime.registerModule(
       createChasePlugin(

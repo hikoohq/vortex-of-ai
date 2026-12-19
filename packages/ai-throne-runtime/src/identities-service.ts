@@ -480,7 +480,7 @@ export function identityMethods({ home, chase, accounts, inspectHarness, adapter
       });
       return { harnesses, gateways,
         accounts: records.flatMap(account => harnesses.filter(harness => harness.targetId === account.targetId)
-          .map(harness => ({ id: account.id, label: account.label, harnessId: harness.id }))),
+          .map(harness => ({ id: account.id, label: account.label, harnessId: harness.id, ...(account.isNative && { isNative: true as const }) }))),
         sources: identities.filter(item => !item.default && !item.pendingSetup).map(displayIdentity),
         adapterCapabilities, harnessCapabilities,
         adapterProtocols: Object.fromEntries(Object.entries(adapterCapabilities).map(([id, caps]) => [id, caps.supportedModelProtocols])) };

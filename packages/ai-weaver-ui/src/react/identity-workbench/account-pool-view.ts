@@ -18,6 +18,10 @@ import {
   type UnifiedQuotaSnapshot,
 } from "@hikoo-core/ai-law-contracts";
 import { tr } from "../../i18n.js";
+import {
+  formatHarnessAccountDisplayLabel,
+  nativeHarnessAccountSubtitle,
+} from "../account-display.js";
 import type { NoticeTone } from "../controls.js";
 import { useQuotaExpiryWakeup } from "../quota-components/hooks.js";
 import type {
@@ -406,8 +410,12 @@ export function buildAccountPoolView(
     inlineItems.push({
       id: acc.id,
       rank: cand.rank,
-      label: acc.label,
-      subtitle: acc.accountLabel,
+      label: formatHarnessAccountDisplayLabel(acc),
+      ...(acc.isNative === true
+        ? { subtitle: nativeHarnessAccountSubtitle(acc) }
+        : acc.accountLabel
+          ? { subtitle: acc.accountLabel }
+          : {}),
       enabled: cand.enabled,
       active: isActive,
       isPrimary: idx === 0,

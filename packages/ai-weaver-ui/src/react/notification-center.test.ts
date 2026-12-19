@@ -112,3 +112,52 @@ test("selectUninstalledGuideAdapters filters registered/discovered adapters", ()
   const out = selectUninstalledGuideAdapters(adapters, new Set(["codex"]), new Set(["claude"]));
   assert.deepEqual(out.map((a) => a.targetId), ["aider", "zed"]);
 });
+
+test("resolveNotificationCopy localizes native account quota alerts without leaking the raw native-* ID", () => {
+  const nativeId = "native-codex-cli";
+  const mk = (state: "low" | "exhausted" | "reset") => baseItem({
+    category: "quota",
+    severity: state === "reset" ? "info" : "warn",
+    quota: { scope: "account", scopeId: nativeId, state, windowKey: "5h", remainingPercent: 12 },
+  });
+  for (const [locale, label] of [["zh-CN", "本机原生"], ["en", "Local Native"]] as const) {
+    i18n.set(locale);
+    for (const state of ["low", "exhausted", "reset"] as const) {
+      const copy = resolveNotificationCopy(mk(state), locale);
+      const text = `${copy.title} ${copy.body} ${copy.badgeLabel}`;
+      assert.doesNotMatch(text, /native-/, `${locale}/${state} must not leak raw native-* ID`);
+      assert.ok(text.includes(label), `${locale}/${state} must include localized native label`);
+    }
+  }
+});
+
+test("resolveNotificationCopy prefers the loaded account record: native slot localizes, legacy native-* managed row keeps its own name", () => {
+  const nativeId = "native-codex-cli";
+  const legacyId = "native-backup";
+  const legacyItem = baseItem({
+    category: "quota",
+    severity: "warn",
+    quota: { scope: "account", scopeId: legacyId, displayName: "旧托管", state: "low", windowKey: "5h", remainingPercent: 15 },
+  });
+  i18n.set("zh-CN");
+  // With records: only isNative === true localizes; a legacy managed row keeps its displayName (not mislabeled as native slot).
+  const records = new Map<string, { id: string; isNative?: true }>([
+    [nativeId, { id: nativeId, isNative: true }],
+    [legacyId, { id: legacyId }],
+  ]);
+  const legacyCopy = resolveNotificationCopy(legacyItem, "zh-CN", Date.now(), records);
+  assert.match(legacyCopy.title, /旧托管/);
+  assert.doesNotMatch(legacyCopy.title, /本机原生/);
+  const nativeItem = baseItem({
+    category: "quota",
+    severity: "warn",
+    quota: { scope: "account", scopeId: nativeId, state: "exhausted", windowKey: "7d", remainingPercent: 0 },
+  });
+  const nativeCopy = resolveNotificationCopy(nativeItem, "zh-CN", Date.now(), records);
+  assert.match(nativeCopy.title, /本机原生/);
+  assert.doesNotMatch(`${nativeCopy.title} ${nativeCopy.body}`, /native-/);
+  // Without records, prefix fallback still protects the raw ID from leaking.
+  const fallback = resolveNotificationCopy(nativeItem, "zh-CN");
+  assert.match(fallback.title, /本机原生/);
+  assert.doesNotMatch(`${fallback.title} ${fallback.body}`, /native-/);
+});

@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import type { TestContext } from "node:test";
 import { ChaseRuntime, createChasePlugin } from "@hikoo-core/ai-chase-runtime";
-import { HARNESS_ACCOUNTS_CHANGED_EVENT, type RpcCallContext } from "@hikoo-core/ai-law-contracts";
+import { CORE_QUOTA_CHANGED_EVENT, HARNESS_ACCOUNTS_CHANGED_EVENT, type RpcCallContext } from "@hikoo-core/ai-law-contracts";
 import { createWorkspace, readCatalog, writeGroup, writeResource } from "@hikoo-core/ai-scroll-spec";
 import { adapterMethods, serveHarnessAdapter } from "@hikoo-core/ai-tide-core/adapter";
 import { remoteAdapter } from "../adapter-client.js";
@@ -37,7 +37,8 @@ export async function setupSessions(t: TestContext, gateway?: { pluginId: string
   trust?: TrustFixture) {
   const [bundle = "", cli = "cli"] = process.platform === "darwin" ? appEntry ?? [] : [];
   const root = await realpath(await mkdtemp(join(tmpdir(), "hikoo-sessions-"))), entryPath = join(root, bundle, cli);
-  const [home, privateRoot, workspace, nativeDir] = ["home", "private", "workspace", "native"].map((name) => join(root, name));
+  const paths = terminalTarget === "codex-cli" ? [".hikoo", ".hikoo-private", "workspace", ".codex"] : ["home", "private", "workspace", "native"];
+  const [home, privateRoot, workspace, nativeDir] = paths.map(name => join(root, name));
   await Promise.all([privateRoot, workspace, nativeDir, dirname(entryPath)].map(path => mkdir(path, { recursive: true, mode: 0o700 })));
   const adapter = new FakeAdapter(nativeDir, terminalTarget), keys = new MemberKeys(home, privateRoot);
   if (bundle) Object.assign(adapter.capabilities, { appBundleEntries: [cli] });
@@ -69,6 +70,7 @@ export async function setupSessions(t: TestContext, gateway?: { pluginId: string
     ...trust?.options(root, home),
     terminals: terminalTarget ? { pty: new PtyManager(), shellOnline: () => true, publish() {}, chase } : undefined,
     harnessAccounts: { adapterFor: async target => chase.adapters.get(target), emit: event => runtime.emitEvent(HARNESS_ACCOUNTS_CHANGED_EVENT, event) },
+    quota: { emit: event => runtime.emitEvent(CORE_QUOTA_CHANGED_EVENT, event) },
     gatewayAuth: gateway?.auth, gatewayProvider: gateway ? () => gateway.pluginId : undefined,
     leasePlugin: (id) => runtime.lease(id), adapterFor: target => chase.adapters.require(target), memberOwner: () => owner.callerId,
     listBuiltinMcp: () => hostMcp.listBuiltin(),
@@ -76,7 +78,7 @@ export async function setupSessions(t: TestContext, gateway?: { pluginId: string
   });
   const history = new SessionHistory(home, privateRoot, vault, chase,
     (caller, privilege) => authority.hasPrivilege(caller.callerId, privilege),
-    (harness) => resources.confirmHistoryHarness(harness));
+    (harness) => resources.confirmHistoryHarness(harness), resources.harnessAccounts);
   runtime.registerModule(resources.plugin(history));
   runtime.registerModule(createChasePlugin(chase, (p, c, mode) => resources.plan(p, c, mode), undefined, history, hostOrOwner,
     (results, caller) => caller.callerKind === "host" ? records.enrichUsage(results) : Promise.resolve(results)));

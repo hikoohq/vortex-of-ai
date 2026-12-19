@@ -1,6 +1,10 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { resolveHarnessAccountPool } from "../dist/index.js";
+import {
+  isNativeHarnessAccount, isNativeHarnessAccountId, isValidHikooId, nativeHarnessAccountId,
+  nativeHarnessAccountTargetId, NATIVE_HARNESS_ACCOUNT_DEFAULT_LABEL, NATIVE_HARNESS_ACCOUNT_PREFIX,
+  resolveHarnessAccountPool,
+} from "../dist/index.js";
 
 const now = Date.UTC(2026, 11, 14, 15);
 const at = seconds => new Date(now + seconds * 1_000).toISOString();
@@ -9,19 +13,41 @@ const account = (id, fields = {}) => ({
 });
 const quota = fields => ({ scope: "account", scopeId: "a", source: "harness-event", checkedAt: at(0), ...fields });
 const full = { key: "5h", usedPercent: 100, resetsAt: at(60) };
+const nativeId = nativeHarnessAccountId("engine");
+
+test("native accounts reserve the prefix and encode a valid target ID", () => {
+  assert.equal(NATIVE_HARNESS_ACCOUNT_PREFIX, "native-");
+  assert.equal(NATIVE_HARNESS_ACCOUNT_DEFAULT_LABEL, "本机原生");
+  assert.equal(nativeId, "native-engine");
+  assert.equal(isValidHikooId(nativeId), true);
+  assert.equal(nativeHarnessAccountTargetId(nativeId), "engine");
+  assert.equal(nativeHarnessAccountTargetId("native-"), undefined);
+  assert.equal(nativeHarnessAccountTargetId("native-../engine"), undefined);
+  assert.equal(nativeHarnessAccountTargetId("managed"), undefined);
+  assert.equal(isNativeHarnessAccountId("native-"), true);
+  assert.equal(isNativeHarnessAccountId(null), false);
+  assert.equal(isNativeHarnessAccount({ id: nativeId }), true);
+  assert.equal(isNativeHarnessAccount({ id: "managed", isNative: true }), true);
+  assert.equal(isNativeHarnessAccount({ id: "managed" }), false);
+  assert.equal(isNativeHarnessAccount(undefined), false);
+});
 
 test("a free window outranks paid fallback and the first account returns after reset", () => {
-  const a = account("a", { priority: 0, quota: quota({ state: "low", paidCreditsFallback: true, windows: [full] }) });
+  const a = account(nativeId, {
+    isNative: true, priority: 0,
+    quota: quota({ scopeId: nativeId, state: "low", paidCreditsFallback: true, windows: [full] }),
+  });
   const b = account("b", { priority: 1 });
   const rows = [b, a, account("disabled", { enabled: false }), account("foreign", { targetId: "other" })];
   const first = resolveHarnessAccountPool("engine", rows, now);
   assert.equal(first.selectedAccountId, "b");
   assert.deepEqual(first.candidates.map(r => [r.accountId, r.rank, r.tier]),
-    [["a", 1, "paid-credits"], ["b", 2, "free-window"], ["disabled", 3, "unavailable"]]);
+    [[nativeId, 1, "paid-credits"], ["b", 2, "free-window"], ["disabled", 3, "unavailable"]]);
   assert.equal(resolveHarnessAccountPool("engine", [a], now).fallbackUsed, true);
   const reset = resolveHarnessAccountPool("engine", rows, now + 60_000);
-  assert.equal(reset.selectedAccountId, "a");
+  assert.equal(reset.selectedAccountId, nativeId);
   assert.equal(reset.fallbackUsed, false);
+  assert.equal(resolveHarnessAccountPool("engine", [{ ...a, enabled: false }, b], now + 60_000).selectedAccountId, "b");
   assert.equal(a.quota.windows[0].usedPercent, 100);
 });
 

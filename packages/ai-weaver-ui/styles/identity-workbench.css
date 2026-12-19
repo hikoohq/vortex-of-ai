@@ -826,6 +826,15 @@
 }
 
 @media (max-width: 640px) {
+  /* Fixed-account field: let the shared hint wrap fully on narrow screens instead of clamping to 2 lines. */
+  .sp-idw-account-field .sp-field-slot {
+    display: block;
+    -webkit-line-clamp: unset;
+    line-clamp: unset;
+    overflow: visible;
+    height: auto;
+  }
+
   .sp-idw-specs-grid {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }

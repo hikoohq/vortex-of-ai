@@ -1,6 +1,7 @@
 import { useEffect, useId, useMemo, useRef, useState } from "react";
 import type { AdapterCapabilitySummary, GatewayProtocol } from "@hikoo-core/ai-law-contracts";
 import { validateHikooIdInput } from "../hikoo-id.js";
+import { formatHarnessAccountDisplayLabel } from "./account-display.js";
 import { tr } from "../i18n.js";
 import { useUiBridge, useUiLocale } from "./bridge.js";
 import { Button } from "./controls.js";
@@ -53,7 +54,7 @@ export interface DeriveCatalogResponse {
       protocols?: GatewayProtocol[];
     }>;
   }>;
-  accounts: Array<{ id: string; label: string; harnessId: string }>;
+  accounts: Array<{ id: string; label: string; harnessId: string; isNative?: true }>;
   sources: DerivedIdentityResult[];
   adapterProtocols: Record<string, GatewayProtocol[]>;
   adapterCapabilities?: Record<string, AdapterCapabilitySummary>;
@@ -520,7 +521,10 @@ export function QuickDeriveIdentityDialog({
               ariaDescribedBy={submitted && !accountId ? `${idPrefix}-account-msg` : undefined}
               value={accountId}
               onChange={(val) => { setAccountId(val); }}
-              options={matchingAccounts.map((a) => ({ value: a.id, label: a.label }))}
+              options={matchingAccounts.map((a) => ({
+                value: a.id,
+                label: formatHarnessAccountDisplayLabel(a),
+              }))}
               placeholder={tr("shared.identity.selectAccountPh", "选择官方账号…")}
             />
           </Field>
