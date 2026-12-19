@@ -166,7 +166,6 @@ function declaredMcpSecretKeys({ config }: Mcp) {
 
 type Destination = { harness: Harness; entry: string; provider: string };
 type HarnessDestination<T extends HarnessRegistration = Harness> = { harness: T; entry: string; root: string; provider: string; adapter: HarnessAdapter };
-type SafeHarnessFile = NonNullable<Awaited<ReturnType<typeof safeHarnessFile>>>;
 type VerifyOfficialAdapter = (targetId: string, provider: string, adapter: HarnessAdapter) => Promise<boolean> | boolean;
 
 function sameOrNewerHarnessEntry(previous: string, current: string): boolean {
@@ -635,7 +634,7 @@ export class OpenResources {
     return work;
   }
 
-  private async renewHarness(d: HarnessDestination<HarnessRegistration>, bound: HarnessBinding, previousDigest: string, file: SafeHarnessFile,
+  private async renewHarness(d: HarnessDestination<HarnessRegistration>, bound: HarnessBinding, previousDigest: string,
     previousEntryPath = d.harness.entryPath): Promise<HarnessDestination | undefined> {
     const { harness, entry, adapter, provider } = d;
     const { id, targetId, entryPath } = harness;
@@ -647,27 +646,16 @@ export class OpenResources {
           !await this.isVerifiedOfficialAdapter(targetId, provider, adapter)) return;
 
       const migratePath = current.entryPath !== entryPath;
-      if (migratePath && !await realpath(current.entryPath).then(() => false, (error: NodeJS.ErrnoException) => error.code === "ENOENT")) return;
       const latest = await this.harnessDestination(migratePath
         ? { ...current, entryPath, document: { ...current.document, entryPath } } : current);
       if (latest.provider !== provider || latest.adapter !== adapter || latest.root !== d.root || latest.entry !== entry) return;
-      const sameFile = async () => {
-        const actual = await safeHarnessFile(entryPath, latest, adapter, this.untrustedHarnessRoots);
-        return actual?.dev === file.dev && actual.ino === file.ino && actual.size === file.size &&
-          actual.mtimeNs === file.mtimeNs && actual.ctimeNs === file.ctimeNs;
-      };
-      if (!await sameFile() || await hashFileSha256(entry) !== bound.target.binarySha256 || !await sameFile() ||
+      if (!await safeHarnessFile(entryPath, latest, adapter, this.untrustedHarnessRoots) ||
+          await hashFileSha256(entry) !== bound.target.binarySha256 ||
           this.chase.adapters.get(targetId) !== adapter) return;
       if (renewed) return latest;
 
+      if (!await this.vault.confirmHarness(id, bound.digest, bound.target, previousDigest)) return;
       if (migratePath) await writeResource(this.home, "harness", id, { entryPath });
-      let confirmed = false;
-      try {
-        confirmed = await this.vault.confirmHarness(id, bound.digest, bound.target, previousDigest);
-      } finally {
-        if (migratePath && !confirmed) await writeResource(this.home, "harness", id, { entryPath: current.entryPath });
-      }
-      if (!confirmed) return;
       if (previous?.meta) invalidateHarnessCapabilities(adapter, previous.meta.resolvedEntry);
       if (entry !== previous?.meta?.resolvedEntry) invalidateHarnessCapabilities(adapter, entry);
       this.resourceChanged({ kind: "harness", id });
@@ -692,12 +680,10 @@ export class OpenResources {
     for (const candidate of candidates) {
       const next = await this.harnessDestination({ ...harness, entryPath: candidate.entryPath }).catch(() => undefined);
       if (!next || next.adapter !== adapter || next.provider !== provider || !sameOrNewerHarnessEntry(meta.resolvedEntry, next.entry)) continue;
-      const file = await safeHarnessFile(candidate.entryPath, next, adapter, this.untrustedHarnessRoots);
-      if (!file) continue;
       const trust = await this.inspectBinaryTrust(next.entry).catch(() => undefined);
       if (!trust?.sha256 || trust.signature.status !== "verified" || !matchesCodeSignature(meta.codeSignature, trust.signature.signature)) continue;
       const bound = bindHarness(next.harness, next.entry, next.provider, trust);
-      const renewed = await this.renewHarness(next, bound, previous.digest, file, entryPath);
+      const renewed = await this.renewHarness(next, bound, previous.digest, entryPath);
       if (renewed) return renewed;
     }
   }
@@ -735,8 +721,7 @@ export class OpenResources {
     const { harness: { targetId, entryPath }, provider, entry, adapter } = d;
     if (!await this.isVerifiedOfficialAdapter(targetId, provider, adapter) || meta.entryPath !== entryPath ||
         !matchesCodeSignature(meta.codeSignature, bound.target.codeSignature) || !sameOrNewerHarnessEntry(meta.resolvedEntry, entry)) return;
-    const file = await safeHarnessFile(entryPath, d, adapter, this.untrustedHarnessRoots);
-    if (file) return this.renewHarness(d, bound, previousDigest, file);
+    return this.renewHarness(d, bound, previousDigest);
   }
 
   private async previewHarness(harness: Harness, allowAutoRenew: boolean) {

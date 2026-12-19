@@ -165,12 +165,11 @@ export class Harnesses {
       nativeExtensions: harness.nativeExtensions !== false, shareNativeAssets: harness.shareNativeAssets !== false,
       isolatedProfile: this.chase.adapters.get(targetId)?.capabilities.isolatedProfile === true, ...(nativeSummary && { nativeSummary }) };
     try {
-      const preview = allowAutoRenew ? await this.preview(harness, true).catch(async error => {
-        await validateEntryPath(entryPath);
+      if (!allowAutoRenew) await validateEntryPath(entryPath);
+      const { approvalState, digest, target, previousResolvedEntry, previousTargetId } = await this.preview(harness, allowAutoRenew).catch(async error => {
+        if (allowAutoRenew) await validateEntryPath(entryPath);
         throw error;
-      }) : undefined;
-      await validateEntryPath(preview?.target.entryPath ?? entryPath);
-      const { approvalState, digest, target, previousResolvedEntry, previousTargetId } = preview ?? await this.preview(harness, false);
+      });
       const adapter = this.chase.adapters.get(targetId);
       const capabilities = adapter && await readHarnessCapabilities(adapter, target.resolvedEntry, approvalState === "granted");
       return {

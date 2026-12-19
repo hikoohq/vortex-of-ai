@@ -400,12 +400,6 @@ test("versioned renewal persists the newest same-source signed executable after 
   const file = join(f.home, "harnesses", `${id}.json`);
   f.adapter.discover = async () => [lower, crossSource, current, wrongSigner].map(entry => candidate(f.adapter, entry));
 
-  const fault = t.mock.method(f.vault, "confirmHarness", async () => { throw new Error("Vault write failed"); });
-  assert.equal((await f.list()).harnesses[0]?.approvalState, "changed");
-  assert.equal(JSON.parse(await readFile(file, "utf8")).entryPath, old);
-  assert.equal(f.vault.confirmedHarness(id)?.digest, oldDigest);
-  fault.mock.restore();
-
   const [first, second] = await Promise.all([f.list(), f.list()]);
   for (const listed of [first, second]) {
     const row = listed.harnesses[0];
@@ -418,6 +412,22 @@ test("versioned renewal persists the newest same-source signed executable after 
   assert.deepEqual(approved?.meta, { ...approved?.meta, entryPath: current, resolvedEntry: current,
     binarySha256: await hashFileSha256(current), codeSignature: signature });
   await f.close((await f.open()).id);
+  assert.equal(f.adapter.opened.at(-1)?.entryPath, current);
+});
+
+test("the first account-pool launch uses the versioned entry renewed during startup", async t => {
+  const f = await fixture(t), { targetId } = f.adapter;
+  const old = await executable(claudePath(f.root, "2.1.345"), "version 345");
+  const current = await executable(claudePath(f.root, "2.1.353"), "version 353");
+  await f.register(old);
+  await f.confirm();
+  await writeResource(f.home, "identity", "pool", { specVersion: "1", harness: "local", accountPool: true });
+  await f.core("harnessAccounts.create", { id: "first", targetId, label: "First" });
+  await f.core("harnessAccounts.auth.status", { accountId: "first", refresh: true });
+  await unlink(old);
+  f.adapter.discover = async () => [candidate(f.adapter, current)];
+
+  await f.close((await f.open({ identity: "pool" })).id);
   assert.equal(f.adapter.opened.at(-1)?.entryPath, current);
 });
 

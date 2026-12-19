@@ -449,7 +449,7 @@ export class SessionPlanner {
             if (pool) {
               const latest = await readResource(this.services.home, "harness", harness.id);
               if (identity?.kind !== "identity" || identity.harness !== harness.id || latest.kind !== "harness" ||
-                  latest.targetId !== harness.targetId || latest.entryPath !== harness.entryPath)
+                  latest.targetId !== harness.targetId || latest.entryPath !== destination.harness.entryPath)
                 throw failedPrecondition("The original Harness installation changed.", { code: DETAIL_CODES.LOCATION_REMOVED });
               if (previousPool && input.member) {
                 const member = await this.currentPoolMember(input, previousPool.memberRoot);

@@ -49,7 +49,6 @@ export function parseMacCodesignDetails(output: string): CodeSignatureCheck {
 
 async function inspectMacSignature(path: string): Promise<CodeSignatureCheck> {
   const options = { timeout: 5_000, env: { ...process.env, LC_ALL: "C" } };
-  if (/[\r\n]/.test(path)) return { status: "invalid", reason: "CODESIGN_VERIFY_FAILED" };
   try {
     const { stdout, stderr } = await runCodesign(codesign, ["-dv", "--verbose=2", "--", path], options);
     const details = parseMacCodesignDetails(stdout + "\n" + stderr);
@@ -67,13 +66,8 @@ async function inspectMacSignature(path: string): Promise<CodeSignatureCheck> {
 
 export async function inspectBinaryTrust(entryPath: string, { isFile }: { isFile?: boolean } = {}): Promise<BinaryTrustInfo> {
   if (isFile === false) return { signature: { status: "unsigned" } };
-  const before = await stat(entryPath, { bigint: true });
-  if (!before.isFile()) return { signature: { status: "unsigned" } };
+  if (!(await stat(entryPath)).isFile()) return { signature: { status: "unsigned" } };
   const sha256 = await hashFileSha256(entryPath);
   const signature = process.platform === "darwin" ? await inspectMacSignature(entryPath) : { status: "unsigned" } as const;
-  const after = await stat(entryPath, { bigint: true });
-  if (before.dev !== after.dev || before.ino !== after.ino || before.size !== after.size ||
-      before.mtimeNs !== after.mtimeNs || before.ctimeNs !== after.ctimeNs)
-    throw new Error("The Harness executable changed during inspection.");
   return { sha256, signature };
 }

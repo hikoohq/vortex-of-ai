@@ -85,7 +85,7 @@ const absolutePath = (path: string) => isAbsolute(path) && !path.includes("\0");
 const containmentPath = (path: string) => process.platform === "darwin" ? path.normalize("NFC").toLowerCase() : path;
 
 export async function safeHarnessFile(entryPath: string, { root, entry }: ResolvedEntry,
-  adapter: HarnessAdapter, blocked: readonly string[]): Promise<Pick<BigIntStats, "dev" | "ino" | "size" | "mtimeNs" | "ctimeNs"> | undefined> {
+  adapter: HarnessAdapter, blocked: readonly string[]): Promise<true | undefined> {
   if (![entryPath, root, entry].every(absolutePath)) return;
   try {
     const parent = dirname(entryPath), resolvedParent = await realpath(parent);
@@ -120,7 +120,6 @@ export async function safeHarnessFile(entryPath: string, { root, entry }: Resolv
         }
       }
     }
-    const { dev, ino, size, mtimeNs, ctimeNs } = file;
-    return { dev, ino, size, mtimeNs, ctimeNs };
+    return true;
   } catch { return undefined; }
 }
