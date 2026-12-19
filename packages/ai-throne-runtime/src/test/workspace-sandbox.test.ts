@@ -362,7 +362,7 @@ for (const dir of [workspace, repo, extra])
     "-e", verify, engine, root, repo, extra], { env: { ...process.env, ...scope.environment.env }, timeout: 5000 });
 });
 
-test("Seatbelt allows managed credential refresh through the member link and protects other accounts", macOnly, async t => {
+test("Seatbelt permits only declared managed credential writes in both workspace modes", macOnly, async t => {
   const { base, root } = await fixture(t);
   const fakeHome = join(base, "home");
   setTestEnv(t, "HOME", fakeHome);
@@ -370,24 +370,47 @@ test("Seatbelt allows managed credential refresh through the member link and pro
   const privateRoot = join(hikooHome, "private", "fixture"), engine = join(base, "engine");
   const accounts = join(privateRoot, "harness-accounts", "codex-cli");
   const accountDir = join(accounts, "work"), sibling = join(accounts, "other", "auth.json");
+  const accountAlias = join(accounts, "work-alias");
   // The private root and Hikoo's public state use disjoint runtime paths.
   const publicHome = join(hikooHome, "data");
-  const auth = join(accountDir, "auth.json"), link = join(engine, "auth.json"), vault = join(privateRoot, "vault.json");
-  await Promise.all([mkdir(accountDir, { recursive: true }), mkdir(dirname(sibling), { recursive: true }), mkdir(engine)]);
-  await Promise.all([writeFile(auth, "old"), writeFile(sibling, "other"), writeFile(vault, "private"), symlink(auth, link)]);
+  const credentialsFile = ".zcode/v2/credentials.json";
+  const auth = join(accountDir, "auth.json"), credentials = join(accountDir, credentialsFile);
+  const authLink = join(engine, "auth.json"), credentialsLink = join(engine, "credentials.json");
+  const config = join(accountDir, "config.toml"), vault = join(privateRoot, "vault.json");
+  await Promise.all([mkdir(dirname(credentials), { recursive: true }), mkdir(dirname(sibling), { recursive: true }), mkdir(engine)]);
+  await Promise.all([
+    writeFile(config, "config"), writeFile(sibling, "other"), writeFile(vault, "private"),
+    symlink(accountDir, accountAlias), symlink(sibling, join(accountDir, "escape.json")),
+    symlink(join(accountAlias, "auth.json"), authLink), symlink(join(accountAlias, credentialsFile), credentialsLink),
+  ]);
   const workspace = { specVersion: "1", id: "test", name: "Test", repos: [] };
   const verify = `const assert = require("node:assert/strict");
-const { readFileSync, writeFileSync } = require("node:fs");
-const [link, sibling, vault] = process.argv.slice(1);
-writeFileSync(link, "refreshed");
-for (const file of [sibling, vault]) assert.throws(() => writeFileSync(file, "changed"), { code: "EPERM" });
+const { readFileSync, utimesSync, writeFileSync } = require("node:fs");
+const [refresh, account, auth, credentials, vault, ...blocked] = process.argv.slice(1);
+if (refresh === "true") {
+  writeFileSync(auth, "refreshed");
+  writeFileSync(credentials, "refreshed");
+} else {
+  blocked.push(auth, credentials);
+}
+for (const file of [vault, ...blocked]) assert.throws(() => writeFileSync(file, "changed"), { code: "EPERM" }, file);
+assert.throws(() => utimesSync(account, 0, 0), { code: "EPERM" });
 assert.throws(() => readFileSync(vault), { code: "EPERM" });`;
   for (const readOnly of [false, true]) {
-    const scope = await prepareWorkspaceSandbox(root, workspace, "member", engine, { accountDir, configDir: engine },
-      publicHome, privateRoot, "cli", false, readOnly);
-    await execute(seatbeltExecutable, ["-p", "(version 1)(allow default)" + scope.rules, process.execPath,
-      "-e", verify, link, sibling, vault], { timeout: 5000 });
-    assert.equal(await readFile(auth, "utf8"), "refreshed");
+    for (const declared of [false, true]) {
+      await Promise.all([writeFile(auth, "old"), writeFile(credentials, "old")]);
+      const scope = await prepareWorkspaceSandbox(root, workspace, "member", engine, {
+        accountDir: accountAlias,
+        configDir: engine,
+        ...(declared ? { accountWritableFiles: ["auth.json", credentialsFile, config, "../other/auth.json", "", ".", "escape.json"] } : {}),
+      }, publicHome, privateRoot, "cli", false, readOnly);
+      assert.ok(scope.rules);
+      for (const path of [accountDir, accountAlias]) assert.ok(!scope.rules.includes(`(subpath ${JSON.stringify(path)})`));
+      await execute(seatbeltExecutable, ["-p", "(version 1)(allow default)" + scope.rules, process.execPath,
+        "-e", verify, String(declared), accountAlias, authLink, credentialsLink, vault,
+        join(accountAlias, "new.json"), config, sibling, join(accountAlias, "escape.json")], { timeout: 5000 });
+      for (const file of [auth, credentials]) assert.equal(await readFile(file, "utf8"), declared ? "refreshed" : "old");
+    }
   }
 });
 

@@ -1,6 +1,6 @@
 import { lstat, readdir, readFile, realpath } from "node:fs/promises";
 import { homedir } from "node:os";
-import { basename, dirname, isAbsolute, join, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, posix, resolve } from "node:path";
 import type { HarnessEnvironmentSpec, HarnessMcpServer } from "@hikoo-core/ai-law-contracts";
 import { isPathWithin } from "@hikoo-core/ai-tide-core";
 import { canonicalSandboxPath, ensureWorkspaceTmpLink, existingSandboxDirectory, isWorkspaceVolumeRoot, resolveWorkspaceExtraWritePaths,
@@ -14,6 +14,27 @@ const literal = (path: string) => "(literal " + JSON.stringify(path) + ")";
 function pathRegex(directory: string, suffix: string) {
   const prefix = directory.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
   return "(regex " + JSON.stringify("^" + prefix + suffix + "$") + ")";
+}
+
+async function accountWriteLiterals(accountDir?: string, files: readonly string[] = []) {
+  if (!accountDir || !isAbsolute(accountDir) || !files.length) return [];
+  const base = resolve(accountDir);
+  const root = await existingSandboxDirectory(base);
+  if (!root) return [];
+
+  // Preserve case when comparing paths so a case-sensitive volume cannot widen the grant.
+  const inside = (parent: string, child: string) => {
+    const relative = posix.relative(parent, child);
+    return relative !== "" && relative !== ".." && !relative.startsWith("../");
+  };
+  const allowed = await Promise.all(files.map(async file => {
+    if (isAbsolute(file)) return [];
+    const path = join(base, file);
+    if (!inside(base, path)) return [];
+    const canonical = await canonicalSandboxPath(path);
+    return inside(root, canonical) ? [path, canonical] : [];
+  }));
+  return [...new Set(allowed.flat())].map(literal);
 }
 
 const previewEnvironment = {
@@ -118,7 +139,7 @@ export async function prepareWorkspaceSandbox(
     ...Object.fromEntries(Object.entries(cacheDirectories).map(([key, name]) => [key, join(cacheBase, name)])),
   };
   const { accountDir, configDir, dataDir, stateDir, cacheDir } = environment ?? {};
-  const enginePaths = [harnessDir, accountDir, configDir, dataDir, stateDir, cacheDir];
+  const enginePaths = [harnessDir, configDir, dataDir, stateDir, cacheDir];
   if (nativeCodex) {
     enginePaths.push(environment?.env?.CODEX_HOME ?? join(homedir(), ".codex"), environment?.env?.CODEX_SQLITE_HOME);
   }
@@ -137,7 +158,7 @@ export async function prepareWorkspaceSandbox(
   if (!ownGemini) protectedPaths.push(gemini);
   const engineRoots = engine.filter((path): path is string => path !== undefined && !isWorkspaceVolumeRoot(path) && !isPathWithin(path, userHome));
   const writable = [...new Set([...defaultRoots, ...extra, ...engineRoots, ...(readOnly ? [tempRoot] : [])])].map(subpath);
-  const literals = devices.map(literal);
+  const literals = [...devices.map(literal), ...await accountWriteLiterals(accountDir, environment?.accountWritableFiles)];
   const blocked = [...new Set(protectedPaths)].map(subpath);
   blocked.push(...[paths.hikoo, paths.workspace, paths.group, join(paths.tmp, "events.lock"), join(paths.hikoo, workspaceArtifactLockName)].map(literal));
   if (!readOnly) blocked.push(...await gitWriteDenials(root, workspace, defaultRoots, extra));

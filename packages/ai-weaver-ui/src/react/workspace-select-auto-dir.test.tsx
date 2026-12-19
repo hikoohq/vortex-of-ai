@@ -837,11 +837,11 @@ describe("WorkspaceSelect auto-prefill quick-create flow", () => {
                       });
                     }
                     const effectiveStorage = input.storageParentDir || "/var/folders/demo/hikoo-workspaces";
-                    const isExternalStorage = effectiveStorage.startsWith("/Volumes/LocalDisk");
-                    const hasExt = input.paths.some((p) => p.startsWith("/Volumes/LocalDisk"));
-                    const hasSys = input.paths.some((p) => !p.startsWith("/Volumes/LocalDisk"));
+                    const isExternalStorage = effectiveStorage.startsWith("/Volumes/Projects");
+                    const hasExt = input.paths.some((p) => p.startsWith("/Volumes/Projects"));
+                    const hasSys = input.paths.some((p) => !p.startsWith("/Volumes/Projects"));
                     const normalizedTargets = input.paths.map((p) => {
-                      const ext = p.startsWith("/Volumes/LocalDisk");
+                      const ext = p.startsWith("/Volumes/Projects");
                       const isCross =
                         input.mode === "isolated-copy" && ((ext && !isExternalStorage) || (!ext && isExternalStorage));
                       return {
@@ -859,9 +859,9 @@ describe("WorkspaceSelect auto-prefill quick-create flow", () => {
                     const volumes = [];
                     if (hasExt) {
                       volumes.push({
-                        volumeRoot: "/Volumes/LocalDisk",
-                        suggestedStorageParentDir: "/Volumes/LocalDisk/hikoo-workspaces",
-                        sourcePaths: input.paths.filter((p) => p.startsWith("/Volumes/LocalDisk")),
+                        volumeRoot: "/Volumes/Projects",
+                        suggestedStorageParentDir: "/Volumes/Projects/hikoo-workspaces",
+                        sourcePaths: input.paths.filter((p) => p.startsWith("/Volumes/Projects")),
                         matchesStorage: isExternalStorage,
                       });
                     }
@@ -869,7 +869,7 @@ describe("WorkspaceSelect auto-prefill quick-create flow", () => {
                       volumes.push({
                         volumeRoot: "/",
                         suggestedStorageParentDir: "/var/folders/demo/hikoo-workspaces",
-                        sourcePaths: input.paths.filter((p) => !p.startsWith("/Volumes/LocalDisk")),
+                        sourcePaths: input.paths.filter((p) => !p.startsWith("/Volumes/Projects")),
                         matchesStorage: !isExternalStorage,
                       });
                     }
@@ -906,7 +906,7 @@ describe("WorkspaceSelect auto-prefill quick-create flow", () => {
           const targetInput = container.findAll((el) => el.id.endsWith("-create-targets"))[0]!;
           const addBtn = container.findAll((el) => el.getAttribute("data-action") === "add-workspace-target")[0]!;
 
-          await act(async () => { setReactInputValue(targetInput, "/Volumes/LocalDisk/ext-alpha"); });
+          await act(async () => { setReactInputValue(targetInput, "/Volumes/Projects/ext-alpha"); });
           await act(async () => {
             clickElement(addBtn);
             await flushMicrotasks();
@@ -920,12 +920,12 @@ describe("WorkspaceSelect auto-prefill quick-create flow", () => {
 
           // 1-click switch to suggested external storage dir triggers re-inspect and clears alert immediately
           const switchBtn = container.findAll((el) => el.getAttribute("data-action") === "switch-same-volume-storage")[0]!;
-          assert.equal(switchBtn.getAttribute("data-target-storage"), "/Volumes/LocalDisk/hikoo-workspaces");
+          assert.equal(switchBtn.getAttribute("data-target-storage"), "/Volumes/Projects/hikoo-workspaces");
           await act(async () => {
             clickElement(switchBtn);
             await flushMicrotasks();
           });
-          assert.equal(inspectCalls.at(-1)?.storageParentDir, "/Volumes/LocalDisk/hikoo-workspaces");
+          assert.equal(inspectCalls.at(-1)?.storageParentDir, "/Volumes/Projects/hikoo-workspaces");
           assert.equal(container.findAll((el) => el.hasAttribute("data-ws-cross-volume")).length, 0);
           assert.equal(container.findAll((el) => el.hasAttribute("data-ws-target-cross-volume")).length, 0);
           assert.equal(container.findAll((el) => el.getAttribute("data-root-mode") === "custom").length, 1);
@@ -972,7 +972,7 @@ describe("WorkspaceSelect auto-prefill quick-create flow", () => {
           assert.equal(container.findAll((el) => el.hasAttribute("data-ws-cross-volume")).length, 0);
 
           // Re-add external source, then verify 0ms immediate unmount when switching to in-place (006-B12)
-          await act(async () => { setReactInputValue(targetInput, "/Volumes/LocalDisk/ext-alpha"); });
+          await act(async () => { setReactInputValue(targetInput, "/Volumes/Projects/ext-alpha"); });
           await act(async () => {
             clickElement(addBtn);
             await flushMicrotasks();
@@ -1017,7 +1017,7 @@ describe("WorkspaceSelect auto-prefill quick-create flow", () => {
                   value=""
                   onChange={() => {}}
                   onInspectTargets={async ({ paths }) => {
-                    if (paths.includes("/Volumes/LocalDisk/card-a-stale")) {
+                    if (paths.includes("/Volumes/Projects/card-a-stale")) {
                       return await new Promise<WorkspaceInspectTargetsResult>((resolve) => {
                         resolveCardA = resolve;
                       });
@@ -1048,7 +1048,7 @@ describe("WorkspaceSelect auto-prefill quick-create flow", () => {
           await act(async () => { clickElement(quickBtn); });
           const inputA = container.findAll((el) => el.id.endsWith("-create-targets"))[0]!;
           const addA = container.findAll((el) => el.getAttribute("data-action") === "add-workspace-target")[0]!;
-          await act(async () => { setReactInputValue(inputA, "/Volumes/LocalDisk/card-a-stale"); });
+          await act(async () => { setReactInputValue(inputA, "/Volumes/Projects/card-a-stale"); });
           await act(async () => { clickElement(addA); });
           assert.ok(resolveCardA);
           const cancelA = container.findAll((el) => el.tagName === "BUTTON" && el.textContent.trim() === "取消")[0]!;
@@ -1072,7 +1072,7 @@ describe("WorkspaceSelect auto-prefill quick-create flow", () => {
             settleA?.({
               normalizedTargets: [
                 {
-                  sourcePath: "/Volumes/LocalDisk/card-a-stale",
+                  sourcePath: "/Volumes/Projects/card-a-stale",
                   suggestedName: "card-a-stale",
                   isGitRepo: true,
                   relation: "standalone",

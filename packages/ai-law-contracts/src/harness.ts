@@ -156,6 +156,8 @@ export type HarnessMcpServer =
 
 export interface HarnessEnvironmentSpec {
   accountDir?: string;
+  /** Paths relative to accountDir that the sandboxed harness may rewrite in place (shared credentials). */
+  accountWritableFiles?: readonly string[];
   homeDir?: string;
   configDir?: string;
   dataDir?: string;
