@@ -21,7 +21,7 @@ test("mixed proxy lines retain the selected default and separate all encrypted c
     "ss://" + b64("aes-128-gcm:" + password) + "@proxy.example.com:8388/?plugin=demo",
     "http://demo:bad%09value@proxy.example.com:8080",
   ].join("\n"), { defaultFourPartProtocol: "socks5" });
-  assert.deepEqual(result.nodes.map(n => n.node.protocol), ["socks5", "socks5", "vless", "vmess", "trojan", "ss", "ss"]);
+  assert.deepEqual(result.nodes.map(n => n.node.protocol), ["socks5h", "socks5h", "vless", "vmess", "trojan", "ss", "ss"]);
   assert.deepEqual(result.nodes.slice(0, 2).map(n => [n.fourPart, n.node.host, n.auth?.password]),
     [[true, "198.51.100.10", "with:colon"], [true, "2001:db8::1", password]]);
   assert.equal(result.nodes[2].secret?.uuid, uuid);
@@ -31,6 +31,19 @@ test("mixed proxy lines retain the selected default and separate all encrypted c
   assert.deepEqual(result.skippedUnsupported.map(row => row.type), ["vless", "hysteria2", "ss", "http"]);
   assert.match(result.skippedUnsupported[0].reason, /REALITY/);
   assert.doesNotMatch(JSON.stringify(result.nodes.map(n => n.node)) + JSON.stringify(result.skippedUnsupported), new RegExp(uuid + "|" + password));
+});
+
+test("four-part SOCKS5 imports use remote DNS and leave explicit proxy protocols intact", () => {
+  const line = "proxy.example.com:1080:user:pass";
+  for (const [options, expected] of [[undefined, "http"],
+    [{ defaultFourPartProtocol: "http" }, "http"], [{ defaultFourPartProtocol: "socks5" }, "socks5h"]] as const) {
+    const result = parseProxyImport(line, options);
+    assert.equal(result.nodes[0]?.node.protocol, expected);
+  }
+  const options = { defaultFourPartProtocol: "socks5" } as const;
+  for (const explicit of ["socks5://proxy.example.com:1080", "proxies: [{type: socks5, server: proxy.example.com, port: 1080}]"]) {
+    assert.equal(parseProxyImport(explicit, options).nodes[0]?.node.protocol, "socks5");
+  }
 });
 
 test("YAML accepts each encrypted protocol with whitelisted transport options", () => {

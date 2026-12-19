@@ -259,7 +259,7 @@ export function parseProxyImport(raw: string, options?: { defaultFourPartProtoco
         const line = value.trim();
         const parts = fourPart.exec(line);
         if (parts && !uriScheme.test(line)) {
-          const protocol = options?.defaultFourPartProtocol === "socks5" ? "socks5" : "http";
+          const protocol = options?.defaultFourPartProtocol === "socks5" ? "socks5h" : "http";
           type = protocol;
           const auth = credentials(parts[3], parts[4]);
           if (!auth) throw new Error();

@@ -1,4 +1,3 @@
-import { lookup } from "node:dns/promises";
 import { connect as netConnect, isIP, type Socket } from "node:net";
 import { connect as tlsConnect } from "node:tls";
 
@@ -261,22 +260,15 @@ async function connectSocks5Proxy(
     const greeting = await reader.readExact(2);
     if (greeting[0] !== 0x05) throw new Error("Invalid SOCKS5 greeting response.");
     const chosen = greeting[1];
-    if (chosen === 0xff) throw new Error("SOCKS5 proxy rejected offered authentication methods.");
+    if (chosen === 0xff) throw new ProxyAuthenticationError();
     if (chosen === 0x02) {
-      if (!auth) throw new Error("SOCKS5 proxy requires username/password authentication.");
+      if (!auth) throw new ProxyAuthenticationError();
       const uBuf = Buffer.from(auth.username, "utf8");
       const pBuf = Buffer.from(auth.password, "utf8");
-      if (!uBuf.length || !pBuf.length) {
-        throw new Error("SOCKS5 authentication requires a nonempty username and password.");
-      }
-      if (uBuf.length > 255 || pBuf.length > 255) {
-        throw new Error("SOCKS5 username and password must not exceed 255 UTF-8 bytes.");
-      }
+      if (!uBuf.length || !pBuf.length || uBuf.length > 255 || pBuf.length > 255) throw new ProxyAuthenticationError();
       await writeAll(socket, Buffer.concat([Buffer.from([0x01, uBuf.length]), uBuf, Buffer.from([pBuf.length]), pBuf]));
       const authReply = await reader.readExact(2);
-      if (authReply[0] !== 0x01 || authReply[1] !== 0x00) {
-        throw new Error("SOCKS5 proxy authentication failed.");
-      }
+      if (authReply[0] !== 0x01 || authReply[1] !== 0x00) throw new ProxyAuthenticationError();
     } else if (chosen !== 0x00) {
       throw new Error(`Unsupported SOCKS5 authentication method: ${chosen}.`);
     }
@@ -292,18 +284,9 @@ async function connectSocks5Proxy(
     } else if (ipVersion === 6) {
       atyp = 0x04;
       addrBytes = ipv6ToBytes(targetHostRaw);
-    } else if (proxyUrl.protocol === "socks5:") {
-      const resolved = await lookup(targetHostRaw);
-      if (resolved.family === 4) {
-        atyp = 0x01;
-        addrBytes = ipv4ToBytes(resolved.address);
-      } else {
-        atyp = 0x04;
-        addrBytes = ipv6ToBytes(resolved.address);
-      }
     } else {
       const domainBuf = Buffer.from(targetHostRaw, "utf8");
-      if (domainBuf.length === 0 || domainBuf.length > 255) throw new Error("Invalid target domain length for SOCKS5h.");
+      if (domainBuf.length === 0 || domainBuf.length > 255) throw new Error("Invalid target domain length for SOCKS5.");
       atyp = 0x03;
       addrBytes = Buffer.concat([Buffer.from([domainBuf.length]), domainBuf]);
     }
@@ -312,8 +295,11 @@ async function connectSocks5Proxy(
     await writeAll(socket, Buffer.concat([Buffer.from([0x05, 0x01, 0x00, atyp]), addrBytes, portBuf]));
 
     const replyHead = await reader.readExact(4);
-    if (replyHead[0] !== 0x05 || replyHead[1] !== 0x00) {
-      throw new Error(`SOCKS5 CONNECT failed with reply code 0x${replyHead[1].toString(16)}.`);
+    if (replyHead[0] !== 0x05) throw new Error("Invalid SOCKS5 CONNECT response.");
+    const code = replyHead[1];
+    if (code !== 0x00) {
+      const kind = code >= 0x03 && code <= 0x06 ? "unreachable" : "handshake";
+      throw new ProxyConnectError(`SOCKS5 CONNECT failed with reply code 0x${code.toString(16)}.`, false, false, undefined, kind);
     }
     if (replyHead[3] === 0x01) await reader.readExact(6);
     else if (replyHead[3] === 0x04) await reader.readExact(18);
@@ -338,11 +324,44 @@ export class ProxyAuthenticationError extends Error {
   constructor() { super("Proxy authentication failed."); }
 }
 
+export type ProxyConnectFailureKind = "timeout" | "auth" | "handshake" | "unreachable";
+
+export function classifyProxyFailure(error: unknown, timedOut = false): ProxyConnectFailureKind {
+  if (error instanceof ProxyConnectError) {
+    if (error.kind === "auth" || error.cause instanceof ProxyAuthenticationError) return "auth";
+    if (error.kind === "timeout" || error.timedOut || timedOut) return "timeout";
+    return error.kind === "handshake" ? "handshake" : "unreachable";
+  }
+  const cause = error as { name?: unknown; code?: unknown } | undefined;
+  if (timedOut || cause?.name === "TimeoutError" || cause?.code === "ETIMEDOUT") return "timeout";
+  const code = cause?.code;
+  if (typeof code === "string"
+    && /^(?:ERR_(?:TLS|SSL)_|CERT_|UNABLE_TO_VERIFY_|(?:DEPTH_ZERO_SELF_SIGNED_CERT|SELF_SIGNED_CERT_IN_CHAIN|EPROTO)$)/.test(code)) {
+    return "handshake";
+  }
+  return "unreachable";
+}
+
+function proxyConnectFailureKind(cause: unknown, timedOut: boolean, connected = false): ProxyConnectFailureKind {
+  if (cause instanceof ProxyAuthenticationError) return "auth";
+  const kind = classifyProxyFailure(cause, timedOut);
+  return connected && kind === "unreachable" ? "handshake" : kind;
+}
+
 export class ProxyConnectError extends Error {
-  constructor(message: string, readonly timedOut: boolean, readonly abortedByClient: boolean, override readonly cause?: unknown) {
+  constructor(
+    message: string, readonly timedOut: boolean, readonly abortedByClient: boolean, override readonly cause?: unknown,
+    readonly kind: ProxyConnectFailureKind = proxyConnectFailureKind(cause, timedOut),
+  ) {
     super(message);
     this.name = "ProxyConnectError";
   }
+}
+
+function proxyAbortError(reason: unknown): ProxyConnectError {
+  return (reason as { name?: string } | undefined)?.name === "TimeoutError"
+    ? new ProxyConnectError("Proxy connection handshake timed out.", true, false)
+    : new ProxyConnectError("Client disconnected.", false, true);
 }
 
 export async function openProxyConnection(
@@ -353,28 +372,24 @@ export async function openProxyConnection(
   { alwaysConnect = false }: { alwaysConnect?: boolean } = {},
 ): Promise<ProxyTunnelResult> {
   if (!proxy.url) throw new ProxyConnectError("Proxy URL is missing.", false, false);
-  if (clientSignal?.aborted) throw new ProxyConnectError("Client disconnected.", false, true);
+  if (clientSignal?.aborted) throw proxyAbortError(clientSignal.reason);
 
   const proxyUrl = new URL(proxy.url);
   const sockets = new Set<Socket>();
-  const trackSocket = (s: Socket) => sockets.add(s);
+  let connected = false;
+  const trackSocket = (s: Socket) => {
+    if (!sockets.size) s.once("connect", () => { connected = true; });
+    sockets.add(s);
+  };
   const destroyAll = () => { for (const s of sockets) if (!s.destroyed) s.destroy(); };
 
   let timer: ReturnType<typeof setTimeout> | undefined;
   let onAbort: (() => void) | undefined;
-  let timedOut = false;
-  let abortedByClient = false;
 
   const raceGuards = new Promise<never>((_resolve, reject) => {
-    onAbort = () => {
-      abortedByClient = true;
-      destroyAll();
-      reject(new ProxyConnectError("Client disconnected.", false, true));
-    };
+    onAbort = () => reject(proxyAbortError(clientSignal?.reason));
     clientSignal?.addEventListener("abort", onAbort, { once: true });
     timer = setTimeout(() => {
-      timedOut = true;
-      destroyAll();
       reject(new ProxyConnectError("Proxy connection handshake timed out.", true, false));
     }, Math.max(1, timeoutMs));
   });
@@ -391,11 +406,13 @@ export async function openProxyConnection(
   } catch (error) {
     destroyAll();
     if (error instanceof ProxyConnectError) throw error;
+    const kind = proxyConnectFailureKind(error, false, connected);
     throw new ProxyConnectError(
       error instanceof Error ? error.message : String(error),
-      timedOut,
-      abortedByClient,
+      kind === "timeout",
+      false,
       error,
+      kind,
     );
   } finally {
     if (timer) clearTimeout(timer);

@@ -7,13 +7,19 @@ import {
   type NetworkRoutingConfig, type ProxyNode, type ProxyNodeProbeResult,
 } from "@hikoo-core/ai-law-contracts";
 import {
-  openProxyConnection, ProxyAuthenticationError, ProxyConnectError, stripIpv6Brackets,
+  classifyProxyFailure, openProxyConnection, stripIpv6Brackets,
   type ProxyAuthCredentials, type ResolvedProxyConfig,
 } from "./proxy-tunnel.js";
 import { systemProxyFor } from "./proxy-system.js";
 
 const HANDSHAKE_MS = 10_100;
 const loopback = "127.0.0.1";
+const probeFailureMessages = {
+  auth: "Proxy authentication failed.",
+  timeout: "Proxy connection timed out.",
+  handshake: "Proxy handshake rejected.",
+  unreachable: "Could not reach the test endpoint through this proxy.",
+};
 const hopHeaders = new Set([
   "connection", "keep-alive", "proxy-connection", "proxy-authenticate", "proxy-authorization",
   "te", "trailer", "transfer-encoding", "upgrade",
@@ -211,10 +217,11 @@ export async function probeProxyEndpoint(
 ): Promise<ProxyNodeProbeResult> {
   const started = performance.now(), timeoutMs = options.timeoutMs ?? HANDSHAKE_MS;
   let socket: Socket | undefined;
+  let signal: AbortSignal | undefined;
   try {
     const target = new URL(options.targetUrl ?? "https://www.gstatic.com/generate_204");
     if ((target.protocol !== "http:" && target.protocol !== "https:") || target.username || target.password) throw new Error();
-    const signal = AbortSignal.timeout(timeoutMs);
+    signal = AbortSignal.timeout(timeoutMs);
     const tunnel = await openProxyConnection(target, proxy, timeoutMs, signal);
     socket = tunnel.socket;
     const statusCode = await new Promise<number>((resolve, reject) => {
@@ -231,7 +238,7 @@ export async function probeProxyEndpoint(
       ? { ok: true, latencyMs, statusCode }
       : { ok: false, latencyMs, statusCode, error: statusCode === 407 ? "Proxy authentication failed." : "Proxy test returned an HTTP error." };
   } catch (error) {
-    return { ok: false, error: error instanceof ProxyConnectError && error.cause instanceof ProxyAuthenticationError
-      ? "Proxy authentication failed." : "Could not reach the test endpoint through this proxy." };
+    const kind = classifyProxyFailure(error, signal?.aborted === true);
+    return { ok: false, error: probeFailureMessages[kind] };
   } finally { socket?.destroy(); }
 }
