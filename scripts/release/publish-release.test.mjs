@@ -67,6 +67,37 @@ test("release payloads bound both requested and manifest minimum versions", () =
   }), /min_supported_version must be less than or equal/);
 });
 
+test("release payloads accept artifact URLs only from explicitly verified entries", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "hikoo-release-urls-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const filename = "Gate-of-AI-linux-x64.deb";
+  const bytes = "fixture installer";
+  const urls = { downloadUrl: "https://mirror.example/x", releaseUrl: "https://mirror.example/tag" };
+  await mkdir(join(dir, "desktop"));
+  await writeFile(join(dir, "desktop", filename), bytes);
+  await writeFile(join(dir, "release-manifest.json"), JSON.stringify({
+    desktop: {
+      platform: "linux", arch: "x64", appVersion: "0.1.2", standalonePlugin: "hikoo.gate-of-ai",
+      artifacts: [{ format: "deb", path: `desktop/${filename}`, sha256: sha256(bytes), ...urls }],
+      primary: urls,
+    },
+  }));
+  const verified = await verifyReleaseDir(dir);
+  for (const artifact of [verified.primary, ...verified.artifacts]) {
+    assert.equal(Object.hasOwn(artifact, "downloadUrl"), false);
+    assert.equal(Object.hasOwn(artifact, "releaseUrl"), false);
+  }
+  const options = { githubRepo: "hikoohq/hikoo" };
+  const entry = { ...verified, releaseUrl: urls.releaseUrl, primary: { ...verified.primary, ...urls } };
+  const derived = buildReleasePayloads([verified], options);
+  assert.deepEqual(buildReleasePayloads([entry], options), derived);
+  assert.equal(derived[0].download_url, `https://github.com/hikoohq/gate-of-ai/releases/download/v0.1.2/${filename}`);
+  assert.equal(derived[0].github_release_url, "https://github.com/hikoohq/gate-of-ai/releases/tag/v0.1.2");
+  const [synced] = buildReleasePayloads([entry], { ...options, useVerifiedUrls: true });
+  assert.equal(synced.download_url, urls.downloadUrl);
+  assert.equal(synced.github_release_url, urls.releaseUrl);
+});
+
 test("verifyReleaseDir validates checksums, enforces signing/notarization, and registers releases", async (t) => {
   const root = await mkdtemp(join(tmpdir(), "hikoo-publish-test-"));
   t.after(() => rm(root, { recursive: true, force: true }));
@@ -341,6 +372,27 @@ test("mixed release directories produce six GitHub releases and 24 signed platfo
     assert.deepEqual(Object.keys(JSON.parse(await readFile(output, "utf8")).apps), Object.keys(latest.apps));
   }
 
+  const stored = new Map();
+  const key = (values) => [values.app_code, values.channel, values.os, values.arch].join("/");
+  const server = createServer(async (req, res) => {
+    const url = new URL(req.url, "http://127.0.0.1");
+    if (req.method === "POST" && url.pathname === "/api/internal/releases") {
+      if (req.headers["x-internal-secret"] !== "mock-secret") return res.writeHead(403).end();
+      const chunks = [];
+      for await (const chunk of req) chunks.push(chunk);
+      const payload = JSON.parse(Buffer.concat(chunks));
+      stored.set(key(payload), payload);
+      res.writeHead(201).end(JSON.stringify({ id: key(payload) }));
+    } else if (req.method === "GET" && url.pathname === "/api/releases/latest") {
+      const payload = stored.get(key(Object.fromEntries(url.searchParams)));
+      res.writeHead(payload ? 200 : 404).end(JSON.stringify(payload ?? null));
+    } else {
+      res.writeHead(404).end();
+    }
+  });
+  const origin = await listen(t, server);
+  const validPlatform = { HIKOO_PLATFORM_ORIGIN: origin, HIKOO_INTERNAL_SECRET: "mock-secret" };
+
   await t.test("GitHub publication checks platform credentials, the target tag, and release assets", async () => {
     const preload = join(root, "github-fixture.mjs");
     const fixturePath = join(root, "github-fixture.json");
@@ -384,6 +436,12 @@ childProcess.execFileSync = (command, args) => {
     verifyTag: args.includes("--verify-tag"), notes: readFileSync(value("--notes-file"), "utf8"),
     files, sums: readFileSync(sums, "utf8"),
   }) + "\n");
+  const refPath = "repos/" + value("--repo") + "/git/ref/tags/" + encodeURIComponent(args[2]);
+  if (Object.hasOwn(fixture.postCreateRef, refPath)) {
+    fixture.api[refPath] = fixture.postCreateRef[refPath];
+  } else if (fixture.api[refPath] === 404) {
+    fixture.api[refPath] = { object: { type: "commit", sha: value("--target") } };
+  }
   return "";
 };
 syncBuiltinESMExports();
@@ -404,7 +462,7 @@ syncBuiltinESMExports();
       [app.refPath, ref("commit", app.target)],
     ]));
     const newStandalone = Object.fromEntries(standalone.flatMap((app) => [[app.releasePath, 404], [app.refPath, 404]]));
-    const [gate] = standalone;
+    const [gate, hand] = standalone;
     const cases = [
       {
         name: "missing platform origin",
@@ -424,12 +482,27 @@ syncBuiltinESMExports();
         platform: { HIKOO_PLATFORM_ORIGIN: "http://platform.example", HIKOO_INTERNAL_SECRET: "mock-secret" },
         error: /HTTPS origin or a loopback HTTP origin/,
       },
-      { name: "new tag", api: { [refPath]: 404 }, uploads: [repo] },
       {
         name: "all six releases with relative pins",
-        api: { ...newStandalone, [refPath]: ref("commit", target) },
-        verifyTag: true,
+        api: { ...newStandalone, [refPath]: 404 },
         uploads: [repo, ...standalone.map((app) => app.repo)],
+      },
+      { name: "matching lightweight tag", api: { [refPath]: ref("commit", target) }, verifyTag: true, uploads: [repo] },
+      {
+        name: "main tag changes during release creation",
+        api: { ...newStandalone, [refPath]: 404 },
+        postCreateRef: { [refPath]: ref("commit", other) },
+        platform: validPlatform,
+        error: /hikoo.*does not point to --github-target/,
+        uploads: [repo],
+      },
+      {
+        name: "standalone tag changes during release creation",
+        api: { ...newStandalone, [refPath]: 404 },
+        postCreateRef: { [hand.refPath]: ref("commit", other) },
+        platform: validPlatform,
+        error: /hand-of-ai.*does not point to --pins/,
+        uploads: [repo, gate.repo, hand.repo],
       },
       { name: "mismatched lightweight tag", api: { [refPath]: ref("commit", other) }, error: /does not point to --github-target/ },
       { name: "matching annotated tag", api: { [refPath]: ref("tag", annotation), [annotationPath]: ref("commit", target) }, uploads: [repo] },
@@ -477,13 +550,13 @@ syncBuiltinESMExports();
       },
       { name: "missing pins", api: {}, omitPins: true, error: /requires --pins <path>/ },
     ];
-    for (const { name, api, error, uploads = [], verifyTag = false, platform, omitPins } of cases) {
+    for (const { name, api, error, uploads = [], verifyTag = false, platform, omitPins, postCreateRef = {} } of cases) {
       const output = join(root, `${name}.json`);
       const uploadLog = join(root, `${name}.log`);
       await writeFile(uploadLog, "");
       await writeFile(fixturePath, JSON.stringify({
         api: omitPins ? {} : { ...reuseStandalone, [releasePath]: 404, ...api },
-        mainRepo: repo, published: latest, uploadLog,
+        mainRepo: repo, published: latest, uploadLog, postCreateRef,
       }));
       const run = exec(process.execPath, ["--import", pathToFileURL(preload).href, cli, ...args,
         "--upload-github", "--github-target", target, "--releases-latest-out", output,
@@ -513,33 +586,16 @@ syncBuiltinESMExports();
         } else {
           assert.equal(upload.notes, notesMd);
         }
-        assert.deepEqual(upload.files.map((file) => basename(file)), releaseAssets.get(upload.repo).map(({ name }) => name));
+        assert.equal(upload.files.length, app.appRepo ? 8 : 9);
+        assert.deepEqual(new Set(upload.files.map((file) => basename(file))), new Set(releaseAssets.get(upload.repo).map(({ name }) => name)));
         const installers = verified.filter(({ appCode }) => appCode === app.appCode).flatMap(({ artifacts }) => artifacts);
-        assert.deepEqual(upload.files.slice(0, 7), installers.map(({ absPath }) => absPath));
+        assert.ok(installers.every(({ absPath }) => upload.files.includes(absPath)));
         assert.deepEqual(upload.sums.trimEnd().split("\n").sort(), installers.map(({ sha256, filename }) => `${sha256}  ${filename}`).sort());
       }
     }
   });
 
-  const stored = new Map();
-  const key = (values) => [values.app_code, values.channel, values.os, values.arch].join("/");
-  const server = createServer(async (req, res) => {
-    const url = new URL(req.url, "http://127.0.0.1");
-    if (req.method === "POST" && url.pathname === "/api/internal/releases") {
-      if (req.headers["x-internal-secret"] !== "mock-secret") return res.writeHead(403).end();
-      const chunks = [];
-      for await (const chunk of req) chunks.push(chunk);
-      const payload = JSON.parse(Buffer.concat(chunks));
-      stored.set(key(payload), payload);
-      res.writeHead(201).end(JSON.stringify({ id: key(payload) }));
-    } else if (req.method === "GET" && url.pathname === "/api/releases/latest") {
-      const payload = stored.get(key(Object.fromEntries(url.searchParams)));
-      res.writeHead(payload ? 200 : 404).end(JSON.stringify(payload ?? null));
-    } else {
-      res.writeHead(404).end();
-    }
-  });
-  const origin = await listen(t, server);
+  assert.equal(stored.size, 0, "tag conflicts must stop platform registration");
   const registered = await registerAndVerifyReleases(payloads, { platformOrigin: origin, internalSecret: "mock-secret" });
   assert.deepEqual(registered.map(({ id }) => id), payloads.map(key));
 

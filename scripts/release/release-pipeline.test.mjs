@@ -59,15 +59,13 @@ test("release workflow resolves the GitHub App installation scope from the pinne
   t.after(() => rm(root, { recursive: true, force: true }));
   await symlink(fileURLToPath(new URL("../../", import.meta.url)), join(root, "_vortex"), "junction");
   const repo = "test-org/hikoo";
-  const all = [
-    repo, "test-org/gate-of-ai", "test-org/hand-of-ai", "test-org/path-of-ai", "test-org/library-of-ai", "test-org/echoes-of-ai",
-  ];
-  for (const [mode, expected] of [["all", all], ["main-only", [repo]]]) {
-    assert.deepEqual(releaseRepositories(repo, mode), expected);
+  const names = ["hikoo", "gate-of-ai", "hand-of-ai", "path-of-ai", "library-of-ai", "echoes-of-ai"];
+  for (const [mode, expected] of [["all", names], ["main-only", ["hikoo"]]]) {
+    assert.deepEqual(releaseRepositories(repo, mode), expected.map((name) => `test-org/${name}`));
     const result = spawnSync(process.execPath, ["--input-type=module", "-e", `
       import { releaseRepositories } from "./_vortex/scripts/release/release-catalog.mjs";
       const { RELEASE_REPO, APPS_MODE } = process.env;
-      console.log("repositories=" + releaseRepositories(RELEASE_REPO, APPS_MODE).join(","));
+      console.log("repositories=" + releaseRepositories(RELEASE_REPO, APPS_MODE).map((repo) => repo.split("/")[1]).join(","));
     `], { cwd: root, encoding: "utf8", env: { ...process.env, RELEASE_REPO: repo, APPS_MODE: mode } });
     assert.ifError(result.error);
     assert.equal(result.status, 0, result.stderr);
@@ -288,13 +286,14 @@ test("release sync validates split and v0.1.1 single-repository assets and prese
       name: filename, size: sizeBytes, browser_download_url: url, digest: `sha256:${sha256}`,
     }))),
   });
-  const release = githubRelease(repo, latest.tag, [latest.apps["desktop-main"]]);
+  const release = { ...githubRelease(repo, latest.tag, [latest.apps["desktop-main"]]), prerelease: false };
   const subReleases = Object.fromEntries(APPS.filter(({ appRepo }) => appRepo).map(({ appCode, appRepo }) => {
     const source = `hikoohq/${appRepo}`;
     return [source, githubRelease(source, latest.tag, [latest.apps[appCode]])];
   }));
   const entries = collectGitHubReleaseEntries({ release, latest, subReleases });
-  const payloads = buildReleasePayloads(entries, { githubRepo: repo });
+  const urlOptions = { githubRepo: repo, useVerifiedUrls: true };
+  const payloads = buildReleasePayloads(entries, urlOptions);
   assert.equal(payloads.length, verified.length);
   const [main, ...standalone] = APPS;
   for (const [app, source] of [[main, release], ...standalone.map((app) => [app, subReleases[`hikoohq/${app.appRepo}`]])]) {
@@ -315,9 +314,9 @@ test("release sync validates split and v0.1.1 single-repository assets and prese
   assert.equal(validateReleasesLatestDoc(legacy, { requireAllApps: true }), legacy);
   assert.equal(validateReleasesLatestDoc(latest, { requireAllApps: true }), latest);
   const oldRelease = githubRelease(repo, legacy.tag, Object.values(legacy.apps));
-  const legacyPayloads = buildReleasePayloads(collectGitHubReleaseEntries({ release: oldRelease, latest: legacy }), { githubRepo: repo });
+  const legacyPayloads = buildReleasePayloads(collectGitHubReleaseEntries({ release: oldRelease, latest: legacy }), urlOptions);
   const sums = oldRelease.assets.map(({ name, digest }) => `${digest.slice("sha256:".length)}  ${name}`).join("\n");
-  assert.deepEqual(buildReleasePayloads(collectGitHubReleaseEntries({ release: oldRelease, sums }), { githubRepo: repo }), legacyPayloads);
+  assert.deepEqual(buildReleasePayloads(collectGitHubReleaseEntries({ release: oldRelease, sums }), urlOptions), legacyPayloads);
   assert.deepEqual(legacyPayloads.map(({ download_url, github_release_url }) => [download_url, github_release_url]),
     payloads.map(({ download_url }) => [
       `https://github.com/${repo}/releases/download/v0.1.1/${download_url.split("/").at(-1)}`,
@@ -334,6 +333,26 @@ test("release sync validates split and v0.1.1 single-repository assets and prese
   assert.throws(() => collectGitHubReleaseEntries({
     release, latest, subReleases: { ...subReleases, [gateRepo]: badDigest },
   }), /does not match release metadata: sub-gateway/);
+  assert.throws(() => collectGitHubReleaseEntries({
+    release, latest, subReleases: { ...subReleases, [gateRepo]: { ...gate, prerelease: true } },
+  }), /GitHub release for hikoohq\/gate-of-ai@v0\.1\.2 uses a different channel/);
+
+  const gatewayFrom = (source) => {
+    const doc = structuredClone(latest);
+    for (const artifact of doc.apps["sub-gateway"].artifacts) {
+      artifact.url = `https://github.com/${source}/releases/download/${doc.tag}/${artifact.filename}`;
+    }
+    return doc;
+  };
+  const outsideOrg = gatewayFrom("other/gate-of-ai");
+  const unexpectedRepo = /sub-gateway\/.*unexpected repository other\/gate-of-ai/;
+  assert.throws(() => collectGitHubReleaseEntries({ release, latest: outsideOrg, subReleases }), unexpectedRepo);
+  const handRepo = "hikoohq/hand-of-ai";
+  const wrongApp = gatewayFrom(handRepo);
+  const wrongRelease = githubRelease(handRepo, latest.tag, [wrongApp.apps["sub-gateway"], latest.apps["sub-skill-mcp"]]);
+  assert.throws(() => collectGitHubReleaseEntries({
+    release, latest: wrongApp, subReleases: { ...subReleases, [handRepo]: wrongRelease },
+  }), /sub-gateway\/.*unexpected repository hikoohq\/hand-of-ai/);
 
   const swapped = structuredClone(latest);
   const mainApp = swapped.apps["desktop-main"], gateApp = swapped.apps["sub-gateway"];
@@ -372,9 +391,12 @@ process.on("exit", (code) => {
 });
 `);
   const sync = fileURLToPath(new URL("./sync-github-release.mjs", import.meta.url));
+  const withoutGate = { ...subReleases };
+  delete withoutGate[gateRepo];
   for (const [selected, doc, expected, tagPath, refs] of [
     [release, latest, payloads, "latest", subReleases],
     [oldRelease, legacy, legacyPayloads, "tags/v0.1.1", {}],
+    [release, outsideOrg, unexpectedRepo, "latest", withoutGate],
   ]) {
     const latestUrl = `https://github.com/${repo}/releases/download/${doc.tag}/releases-latest.json`;
     const responses = {
@@ -395,8 +417,13 @@ process.on("exit", (code) => {
         HIKOO_RELEASE_KEY_FILE: "", HIKOO_RELEASE_PRIVATE_KEY_PEM: "", HIKOO_RELEASE_PUBLIC_KEY_PEM: "" },
     });
     assert.ifError(result.error);
-    assert.equal(result.status, 0, result.stderr);
-    assert.deepEqual(JSON.parse(result.stdout).payloads, expected);
+    if (expected instanceof RegExp) {
+      assert.equal(result.status, 1, result.stdout);
+      assert.match(result.stderr, expected);
+    } else {
+      assert.equal(result.status, 0, result.stderr);
+      assert.deepEqual(JSON.parse(result.stdout).payloads, expected);
+    }
   }
 });
 

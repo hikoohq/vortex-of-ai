@@ -142,11 +142,14 @@ export async function verifyReleaseDir(
       throw new Error(`Windows artifact ${artifact.path} must be Authenticode-signed when --require-signed or --require-windows-signed is enabled.`);
     }
     verifiedArtifacts.push({
-      ...artifact,
+      format: artifact.format,
+      path: artifact.path,
       absPath,
       filename,
       sha256: actualSha,
       bytes: st.size,
+      signed: artifact.signed,
+      notarized: artifact.notarized,
     });
   }
 
@@ -173,6 +176,7 @@ export function buildReleasePayloads(verifiedList, options) {
     tag,
     githubRepo,
     downloadBaseUrl,
+    useVerifiedUrls = false,
     notesMd = "",
     minSupportedVersion = "",
     setLatest = true,
@@ -194,9 +198,11 @@ export function buildReleasePayloads(verifiedList, options) {
   return verifiedList.map((entry) => {
     const filename = encodeURIComponent(entry.primary.filename);
     const releaseBase = repo && releaseTag ? `https://github.com/${releaseRepoForApp(repo, entry.appCode)}/releases` : "";
+    const verifiedDownloadUrl = useVerifiedUrls === true ? entry.primary.downloadUrl : undefined;
+    const verifiedReleaseUrl = useVerifiedUrls === true ? entry.releaseUrl : undefined;
     const downloadUrl = normalizedBase
       ? `${normalizedBase}/${filename}`
-      : (entry.primary.downloadUrl ?? (releaseBase ? `${releaseBase}/download/${encodedTag}/${filename}` : ""));
+      : (verifiedDownloadUrl ?? (releaseBase ? `${releaseBase}/download/${encodedTag}/${filename}` : ""));
     if (!downloadUrl) {
       throw new Error("Supply either --download-base-url or --github-repo + --tag to construct artifact download URLs.");
     }
@@ -212,7 +218,7 @@ export function buildReleasePayloads(verifiedList, options) {
       os: entry.os,
       arch: entry.arch,
       download_url: downloadUrl,
-      github_release_url: entry.releaseUrl ?? (releaseBase ? `${releaseBase}/tag/${encodedTag}` : ""),
+      github_release_url: verifiedReleaseUrl ?? (releaseBase ? `${releaseBase}/tag/${encodedTag}` : ""),
       sha256: entry.primary.sha256,
       file_size: entry.primary.bytes,
       ...(effectiveMin ? { min_supported_version: effectiveMin } : {}),
@@ -453,12 +459,13 @@ function publishGitHubReleases(verified, latestDoc, { githubRepo, apps, pins, ta
   for (const { appCode, appRepo, name } of apps) {
     const repo = releaseRepoForApp(githubRepo, appCode);
     const releaseTarget = appRepo ? pins[appRepo] : target;
+    const targetOption = appRepo ? "--pins" : undefined;
     const releaseVerifyTag = !appRepo && verifyTag;
     const existing = findPublishedRelease(repo, tag);
     if (releaseTarget) {
       assertRemoteTagMatchesTarget(repo, tag, releaseTarget, {
         requireExisting: releaseVerifyTag || Boolean(existing),
-        targetOption: appRepo ? "--pins" : undefined,
+        targetOption,
       });
     }
     if (existing) {
@@ -492,6 +499,9 @@ function publishGitHubReleases(verified, latestDoc, { githubRepo, apps, pins, ta
         githubRepo: repo, title: `${name} ${tag}`, tag, channel, target: releaseTarget,
         verifyTag: releaseVerifyTag, notesFile: releaseNotesFile,
       });
+      if (releaseTarget) {
+        assertRemoteTagMatchesTarget(repo, tag, releaseTarget, { requireExisting: true, targetOption });
+      }
     } finally {
       rmSync(metadataDir, { recursive: true, force: true });
     }

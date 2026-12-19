@@ -4,7 +4,7 @@ import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { validateReleasesLatestDoc } from "./generate-releases-latest.mjs";
 import { buildReleasePayloads, registerAndVerifyReleases, selectPrimaryArtifact } from "./publish-release.mjs";
-import { APPS, artifactFormat, DEFAULT_RELEASE_REPO, GITHUB_REPO_RE, isStrictSemver, RELEASE_TARGETS } from "./release-catalog.mjs";
+import { APPS, artifactFormat, DEFAULT_RELEASE_REPO, GITHUB_REPO_RE, isStrictSemver, releaseRepoForApp, RELEASE_TARGETS } from "./release-catalog.mjs";
 
 export { DEFAULT_RELEASE_REPO };
 
@@ -48,11 +48,12 @@ export function collectGitHubReleaseEntries({ release, latest, sums, allowPartia
       throw new Error("releases-latest.json does not identify the selected GitHub release.");
     }
   }
-  const mainRepo = latest ? repositoryFromReleaseUrl(release.html_url) : undefined;
+  const mainRepo = repositoryFromReleaseUrl(release.html_url);
   const sources = new Map([[mainRepo, { assets, releaseUrl: release.html_url }]]);
   const sumsMap = latest ? undefined : parseSha256Sums(sums);
   const entries = [];
   for (const { appCode, filenamePrefix } of APPS) {
+    const expectedRepo = releaseRepoForApp(mainRepo, appCode);
     for (const { os, arch, platform, suffixes } of RELEASE_TARGETS) {
       const filenames = suffixes.map((suffix) => `${filenamePrefix}-${platform}-${arch}${suffix}`);
       const candidates = latest
@@ -70,10 +71,16 @@ export function collectGitHubReleaseEntries({ release, latest, sums, allowPartia
           throw new Error(`GitHub asset does not match its app, target or format: ${appCode}/${os}/${arch}/${artifact.filename}.`);
         }
         const repo = artifact.url ? repositoryFromReleaseUrl(artifact.url) : mainRepo;
+        if (repo !== mainRepo && repo !== expectedRepo) {
+          throw new Error(`Release metadata URL for ${appCode}/${artifact.filename} points to unexpected repository ${repo}.`);
+        }
         if (!sources.has(repo)) {
-          const subRelease = subReleases[repo];
+          const subRelease = subReleases[expectedRepo];
           if (!subRelease || subRelease.tag_name !== release.tag_name) {
             throw new Error(`Missing GitHub release for ${repo}@${release.tag_name}.`);
+          }
+          if (Boolean(subRelease.prerelease) !== Boolean(release.prerelease)) {
+            throw new Error(`GitHub release for ${repo}@${release.tag_name} uses a different channel.`);
           }
           sources.set(repo, {
             assets: new Map((subRelease.assets ?? []).map((asset) => [asset.name, asset])),
@@ -147,17 +154,20 @@ async function main() {
   const subReleases = {};
   if (latest) {
     const mainRepo = repositoryFromReleaseUrl(release.html_url);
-    const repos = new Set(Object.values(latest.apps).flatMap(({ artifacts }) => artifacts.map(({ url }) => repositoryFromReleaseUrl(url))));
-    repos.delete(mainRepo);
     const subTag = encodeURIComponent(tag || release.tag_name);
-    for (const appRepo of repos) {
-      subReleases[appRepo] = await fetchJson(`https://api.github.com/repos/${appRepo}/releases/tags/${subTag}`);
+    for (const { appCode, appRepo } of APPS) {
+      if (!appRepo) continue;
+      const expectedRepo = releaseRepoForApp(mainRepo, appCode);
+      const artifacts = latest.apps[appCode]?.artifacts ?? [];
+      if (artifacts.some(({ url }) => repositoryFromReleaseUrl(url) === expectedRepo)) {
+        subReleases[expectedRepo] = await fetchJson(`https://api.github.com/repos/${expectedRepo}/releases/tags/${subTag}`);
+      }
     }
   }
   const entries = collectGitHubReleaseEntries({ release, latest, sums, allowPartial: values["allow-partial"], subReleases });
   const payloads = buildReleasePayloads(entries, {
     tag: release.tag_name, channel, githubRepo: repo, notesMd: latest?.notes ?? String(release.body ?? ""),
-    signingPrivateKeyPem, signingPublicKeyPem,
+    useVerifiedUrls: true, signingPrivateKeyPem, signingPublicKeyPem,
   });
 
   if (values["dry-run"]) {
