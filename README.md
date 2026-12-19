@@ -1,13 +1,17 @@
 简体中文 | [English](./README_EN.md)
 
 [![Hikoo](https://img.shields.io/badge/Project-Hikoo-blue)](https://github.com/hikoohq/hikoo)
-[![Releases](https://img.shields.io/badge/Desktop-Releases-blue)](https://github.com/hikoohq/hikoo/releases)
+[![Releases](https://img.shields.io/badge/Desktop-Releases-blue)](https://github.com/hikoohq/hikoo/releases/latest)
 [![Website](https://img.shields.io/badge/Hikoo-Website-555)](https://hikoohq.com)
 [![License](https://img.shields.io/badge/License-AGPL--3.0%20%2F%20Apache--2.0-green)](./LICENSING.md)
 
 # 核心基座 · Vortex of AI
 
 Vortex 是 Hikoo 在 macOS、Windows 和 Linux 上共用的 TypeScript 桌面基座。产品功能由应用插件提供，底座按照无环的 L0–L4 依赖关系组织。
+
+## 下载安装
+
+从 [Hikoo Releases](https://github.com/hikoohq/hikoo/releases/latest) 下载适合系统与架构的 `Hikoo-` 主应用安装包。
 
 ## L0–L4 分层架构
 

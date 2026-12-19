@@ -2,7 +2,7 @@ import { readFile, writeFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
-import { APPS, assertUniqueAssetNames, DEFAULT_RELEASE_REPO, GITHUB_REPO_RE, isStrictSemver, SHA256_RE } from "./release-catalog.mjs";
+import { APPS, assertUniqueAssetNames, DEFAULT_RELEASE_REPO, GITHUB_REPO_RE, isStrictSemver, releaseRepoForApp, SHA256_RE } from "./release-catalog.mjs";
 
 const osOrder = ["macos", "windows", "linux"];
 const archOrder = ["arm64", "x64"];
@@ -95,20 +95,20 @@ export function buildReleasesLatestDoc(verified, {
     throw new Error("A GitHub owner/repo is required to generate releases-latest.json.");
   }
   const version = verified[0]?.version;
-  const base = `https://github.com/${githubRepo}/releases`;
   const encodedTag = encodeURIComponent(tag);
   const apps = {};
   for (const entry of verified) {
     if (!APPS.some(({ appCode }) => entry.appCode === appCode)) throw new Error(`Unknown app code: ${entry.appCode}`);
     if (entry.version !== version) throw new Error(`Release version mismatch for ${entry.appCode}/${entry.os}/${entry.arch}.`);
     const artifacts = apps[entry.appCode] ??= [];
+    const repo = releaseRepoForApp(githubRepo, entry.appCode);
     for (const artifact of entry.artifacts) {
       artifacts.push({
         os: entry.os,
         arch: entry.arch,
         format: artifact.format,
         filename: artifact.filename,
-        url: `${base}/download/${encodedTag}/${encodeURIComponent(artifact.filename)}`,
+        url: `https://github.com/${repo}/releases/download/${encodedTag}/${encodeURIComponent(artifact.filename)}`,
         sha256: artifact.sha256,
         sizeBytes: artifact.bytes,
       });
@@ -120,7 +120,7 @@ export function buildReleasesLatestDoc(verified, {
     tag,
     channel,
     publishedAt,
-    releaseUrl: `${base}/tag/${encodedTag}`,
+    releaseUrl: `https://github.com/${githubRepo}/releases/tag/${encodedTag}`,
     notes,
     apps: Object.fromEntries(APPS.filter(({ appCode }) => apps[appCode]).map(({ appCode, name }) => [appCode, {
       name,

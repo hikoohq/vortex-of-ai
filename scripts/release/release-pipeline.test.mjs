@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { createHash, generateKeyPairSync, sign } from "node:crypto";
-import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { test } from "node:test";
@@ -9,7 +9,8 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
 import { buildReleasesLatestDoc, validateReleasesLatestDoc } from "./generate-releases-latest.mjs";
 import { checkPinnedReposAlignment, checkPreflight, extractContractVersion } from "./preflight-check.mjs";
-import { ALL_PINNED_REPOS, APPS, artifactFormat, assertUniqueAssetNames, CORE_PLUGIN_REPOS, normalizeArtifactFilename, RELEASE_TARGETS } from "./release-catalog.mjs";
+import { buildReleasePayloads } from "./publish-release.mjs";
+import { ALL_PINNED_REPOS, APPS, artifactFormat, assertUniqueAssetNames, CORE_PLUGIN_REPOS, normalizeArtifactFilename, releaseRepositories, RELEASE_TARGETS } from "./release-catalog.mjs";
 import { collectGitHubReleaseEntries } from "./sync-github-release.mjs";
 
 const pins = { schemaVersion: 1, repos: Object.fromEntries(ALL_PINNED_REPOS.map((repo) => [repo, "a".repeat(40)])) };
@@ -51,6 +52,27 @@ test("filenames normalize consistently for all six applications and reject colli
   }
   assert.doesNotThrow(() => assertUniqueAssetNames(names));
   assert.throws(() => assertUniqueAssetNames([...names, names[1].toLowerCase()]), /Duplicate release asset/);
+});
+
+test("release workflow resolves the GitHub App installation scope from the pinned catalog", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "hikoo-release-repos-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  await symlink(fileURLToPath(new URL("../../", import.meta.url)), join(root, "_vortex"), "junction");
+  const repo = "test-org/hikoo";
+  const all = [
+    repo, "test-org/gate-of-ai", "test-org/hand-of-ai", "test-org/path-of-ai", "test-org/library-of-ai", "test-org/echoes-of-ai",
+  ];
+  for (const [mode, expected] of [["all", all], ["main-only", [repo]]]) {
+    assert.deepEqual(releaseRepositories(repo, mode), expected);
+    const result = spawnSync(process.execPath, ["--input-type=module", "-e", `
+      import { releaseRepositories } from "./_vortex/scripts/release/release-catalog.mjs";
+      const { RELEASE_REPO, APPS_MODE } = process.env;
+      console.log("repositories=" + releaseRepositories(RELEASE_REPO, APPS_MODE).join(","));
+    `], { cwd: root, encoding: "utf8", env: { ...process.env, RELEASE_REPO: repo, APPS_MODE: mode } });
+    assert.ifError(result.error);
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(result.stdout.trimEnd(), `repositories=${expected.join(",")}`);
+  }
 });
 
 test("assembly rejects public key files with private material or multiple blocks", async (t) => {
@@ -228,7 +250,7 @@ test("releases-latest serializes Schema v1 in site order and rejects invalid doc
     ["windows", "x64", "exe"], ["linux", "x64", "deb"], ["linux", "x64", "tar.gz"],
   ]);
   assert.equal(artifacts[0].sizeBytes, 128);
-  assert.equal(artifacts[0].url, "https://github.com/hikoohq/hikoo/releases/download/v0.4.1/Gate-of-AI-darwin-arm64.dmg");
+  assert.equal(artifacts[0].url, "https://github.com/hikoohq/gate-of-ai/releases/download/v0.4.1/Gate-of-AI-darwin-arm64.dmg");
   const invalidDocs = [
     [(bad) => { bad.schemaVersion = 2; }, /schemaVersion/],
     [(bad) => { bad.publishedAt = "2026-02-30T12:00:00Z"; }, /publishedAt/],
@@ -250,38 +272,132 @@ test("releases-latest serializes Schema v1 in site order and rejects invalid doc
   assert.throws(() => validateReleasesLatestDoc(partial, { requireAllApps: true }), /canonical app codes/);
 });
 
-test("release sync binds assets to the catalog and requires the complete matrix by default", () => {
+test("release sync validates split and v0.1.1 single-repository assets and preserves their URLs", async (t) => {
+  const repo = "hikoohq/hikoo";
   const verified = APPS.flatMap(({ appCode, filenamePrefix }) => RELEASE_TARGETS.map(({ os, platform, arch, suffixes }) => {
-    const filename = `${filenamePrefix}-${platform}-${arch}${suffixes[0]}`;
-    return { appCode, os, arch, version: desktopVersion, artifacts: [
-      { filename, format: artifactFormat(filename), sha256: "a".repeat(64), bytes: 128 },
-    ] };
+    return { appCode, os, arch, version: "0.1.2", artifacts: suffixes.map((suffix) => {
+      const filename = `${filenamePrefix}-${platform}-${arch}${suffix}`;
+      return { filename, format: artifactFormat(filename), sha256: "a".repeat(64), bytes: 128 };
+    }) };
   }));
   const latest = buildReleasesLatestDoc(verified, { requireAllApps: true });
-  const assets = Object.values(latest.apps).flatMap(({ artifacts }) => artifacts.map(({ filename, sizeBytes, url, sha256 }) => ({
-    name: filename, size: sizeBytes, browser_download_url: url, digest: `sha256:${sha256}`,
-  })));
-  const release = { tag_name: latest.tag, html_url: latest.releaseUrl, assets };
-  assert.equal(collectGitHubReleaseEntries({ release, latest }).length, verified.length);
+  const githubRelease = (source, tag, apps) => ({
+    tag_name: tag,
+    html_url: `https://github.com/${source}/releases/tag/${tag}`,
+    assets: apps.flatMap(({ artifacts }) => artifacts.map(({ filename, sizeBytes, url, sha256 }) => ({
+      name: filename, size: sizeBytes, browser_download_url: url, digest: `sha256:${sha256}`,
+    }))),
+  });
+  const release = githubRelease(repo, latest.tag, [latest.apps["desktop-main"]]);
+  const subReleases = Object.fromEntries(APPS.filter(({ appRepo }) => appRepo).map(({ appCode, appRepo }) => {
+    const source = `hikoohq/${appRepo}`;
+    return [source, githubRelease(source, latest.tag, [latest.apps[appCode]])];
+  }));
+  const entries = collectGitHubReleaseEntries({ release, latest, subReleases });
+  const payloads = buildReleasePayloads(entries, { githubRepo: repo });
+  assert.equal(payloads.length, verified.length);
+  const [main, ...standalone] = APPS;
+  for (const [app, source] of [[main, release], ...standalone.map((app) => [app, subReleases[`hikoohq/${app.appRepo}`]])]) {
+    const appPayloads = payloads.filter(({ app_code }) => app_code === app.appCode);
+    assert.equal(appPayloads.length, RELEASE_TARGETS.length);
+    for (const payload of appPayloads) {
+      assert.equal(payload.github_release_url, source.html_url);
+      assert.ok(source.assets.some(({ browser_download_url }) => payload.download_url === browser_download_url));
+    }
+  }
+
+  const legacy = buildReleasesLatestDoc(verified.map((item) => ({ ...item, version: "0.1.1" })), { requireAllApps: true });
+  for (const { artifacts } of Object.values(legacy.apps)) {
+    for (const artifact of artifacts) {
+      artifact.url = `https://github.com/${repo}/releases/download/${legacy.tag}/${artifact.filename}`;
+    }
+  }
+  assert.equal(validateReleasesLatestDoc(legacy, { requireAllApps: true }), legacy);
+  assert.equal(validateReleasesLatestDoc(latest, { requireAllApps: true }), latest);
+  const oldRelease = githubRelease(repo, legacy.tag, Object.values(legacy.apps));
+  const legacyPayloads = buildReleasePayloads(collectGitHubReleaseEntries({ release: oldRelease, latest: legacy }), { githubRepo: repo });
+  const sums = oldRelease.assets.map(({ name, digest }) => `${digest.slice("sha256:".length)}  ${name}`).join("\n");
+  assert.deepEqual(buildReleasePayloads(collectGitHubReleaseEntries({ release: oldRelease, sums }), { githubRepo: repo }), legacyPayloads);
+  assert.deepEqual(legacyPayloads.map(({ download_url, github_release_url }) => [download_url, github_release_url]),
+    payloads.map(({ download_url }) => [
+      `https://github.com/${repo}/releases/download/v0.1.1/${download_url.split("/").at(-1)}`,
+      oldRelease.html_url,
+    ]));
+
+  const gateRepo = "hikoohq/gate-of-ai";
+  const gate = subReleases[gateRepo];
+  assert.throws(() => collectGitHubReleaseEntries({ release, latest }), /Missing GitHub release for hikoohq\/gate-of-ai@v0\.1\.2/);
+  assert.throws(() => collectGitHubReleaseEntries({
+    release, latest, subReleases: { ...subReleases, [gateRepo]: { ...gate, tag_name: legacy.tag } },
+  }), /Missing GitHub release for hikoohq\/gate-of-ai@v0\.1\.2/);
+  const badDigest = { ...gate, assets: [{ ...gate.assets[0], digest: `sha256:${"b".repeat(64)}` }, ...gate.assets.slice(1)] };
+  assert.throws(() => collectGitHubReleaseEntries({
+    release, latest, subReleases: { ...subReleases, [gateRepo]: badDigest },
+  }), /does not match release metadata: sub-gateway/);
 
   const swapped = structuredClone(latest);
-  const main = swapped.apps["desktop-main"], gate = swapped.apps["sub-gateway"];
-  [main.artifacts, gate.artifacts] = [gate.artifacts, main.artifacts];
-  assert.throws(() => collectGitHubReleaseEntries({ release, latest: swapped }), /does not match its app, target or format/);
+  const mainApp = swapped.apps["desktop-main"], gateApp = swapped.apps["sub-gateway"];
+  [mainApp.artifacts, gateApp.artifacts] = [gateApp.artifacts, mainApp.artifacts];
+  assert.throws(() => collectGitHubReleaseEntries({ release, latest: swapped, subReleases }), /does not match its app, target or format/);
 
   const wrongFormat = structuredClone(latest);
   wrongFormat.apps["desktop-main"].artifacts[0].format = "zip";
-  assert.throws(() => collectGitHubReleaseEntries({ release, latest: wrongFormat }), /does not match its app, target or format/);
+  assert.throws(() => collectGitHubReleaseEntries({ release, latest: wrongFormat, subReleases }), /does not match its app, target or format/);
 
   const missingTarget = structuredClone(latest);
-  missingTarget.apps["desktop-main"].artifacts.pop();
-  assert.throws(() => collectGitHubReleaseEntries({ release, latest: missingTarget }), /Missing release target: desktop-main\/linux\/x64/);
+  missingTarget.apps["desktop-main"].artifacts = missingTarget.apps["desktop-main"].artifacts.filter(({ os }) => os !== "linux");
+  assert.throws(() => collectGitHubReleaseEntries({ release, latest: missingTarget, subReleases }), /Missing release target: desktop-main\/linux\/x64/);
 
   const mainOnly = { ...latest, apps: { "desktop-main": latest.apps["desktop-main"] } };
   assert.throws(() => collectGitHubReleaseEntries({ release, latest: mainOnly }), /expected canonical app codes/);
   const partial = collectGitHubReleaseEntries({ release, latest: mainOnly, allowPartial: true });
   assert.deepEqual(partial.map(({ appCode, os, arch }) => ({ appCode, os, arch })),
     RELEASE_TARGETS.map(({ os, arch }) => ({ appCode: "desktop-main", os, arch })));
+
+  const root = await mkdtemp(join(tmpdir(), "hikoo-release-sync-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const preload = join(root, "fetch-fixture.mjs");
+  await writeFile(preload, `
+import assert from "node:assert/strict";
+
+const responses = new Map(Object.entries(JSON.parse(process.env.HIKOO_SYNC_TEST_FIXTURE)));
+globalThis.fetch = async (url) => {
+  assert.ok(responses.has(url), url);
+  const response = responses.get(url);
+  responses.delete(url);
+  return Response.json(response);
+};
+process.on("exit", (code) => {
+  if (code === 0) assert.deepEqual([...responses.keys()], []);
+});
+`);
+  const sync = fileURLToPath(new URL("./sync-github-release.mjs", import.meta.url));
+  for (const [selected, doc, expected, tagPath, refs] of [
+    [release, latest, payloads, "latest", subReleases],
+    [oldRelease, legacy, legacyPayloads, "tags/v0.1.1", {}],
+  ]) {
+    const latestUrl = `https://github.com/${repo}/releases/download/${doc.tag}/releases-latest.json`;
+    const responses = {
+      [`https://api.github.com/repos/${repo}/releases/${tagPath}`]: {
+        ...selected, assets: [...selected.assets, { name: "releases-latest.json", browser_download_url: latestUrl }],
+      },
+      [latestUrl]: doc,
+      ...Object.fromEntries(Object.entries(refs).map(([source, data]) => [
+        `https://api.github.com/repos/${source}/releases/tags/${doc.tag}`, data,
+      ])),
+    };
+    const result = spawnSync(process.execPath, [
+      "--import", pathToFileURL(preload).href, sync, "--dry-run",
+      ...(tagPath === "latest" ? [] : ["--tag", doc.tag]),
+    ], {
+      encoding: "utf8",
+      env: { ...process.env, HIKOO_SYNC_TEST_FIXTURE: JSON.stringify(responses),
+        HIKOO_RELEASE_KEY_FILE: "", HIKOO_RELEASE_PRIVATE_KEY_PEM: "", HIKOO_RELEASE_PUBLIC_KEY_PEM: "" },
+    });
+    assert.ifError(result.error);
+    assert.equal(result.status, 0, result.stderr);
+    assert.deepEqual(JSON.parse(result.stdout).payloads, expected);
+  }
 });
 
 test("tag pushes force all apps, signing, platform registration, and desktop version parity", () => {

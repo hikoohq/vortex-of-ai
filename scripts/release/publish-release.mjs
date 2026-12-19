@@ -9,7 +9,7 @@ import { basename, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { buildReleasesLatestDoc, validateReleasesLatestDoc } from "./generate-releases-latest.mjs";
-import { APPS, ARTIFACT_FILENAME_RE, artifactFormat, assertSingleSpkiPublicKeyPem, assertUniqueAssetNames, compareSemver, isStrictSemver, RELEASE_TARGETS, SHA40_RE, SHA256_RE } from "./release-catalog.mjs";
+import { APPS, ARTIFACT_FILENAME_RE, artifactFormat, assertSingleSpkiPublicKeyPem, assertUniqueAssetNames, compareSemver, isStrictSemver, releaseRepoForApp, RELEASE_TARGETS, SHA40_RE, SHA256_RE, validatePinsDoc } from "./release-catalog.mjs";
 
 const FORMAT_PRIORITY = {
   macos: ["dmg", "zip"],
@@ -184,7 +184,7 @@ export function buildReleasePayloads(verifiedList, options) {
   const normalizedBase = downloadBaseUrl?.trim().replace(/\/+$/, "");
   const repo = githubRepo?.trim();
   const releaseTag = tag?.trim() || (verifiedList[0] ? `v${verifiedList[0].version}` : "");
-  const ghReleaseUrl = repo && releaseTag ? `https://github.com/${repo}/releases/tag/${encodeURIComponent(releaseTag)}` : "";
+  const encodedTag = encodeURIComponent(releaseTag);
   const privPem = signingPrivateKeyPem?.trim() || "";
   const pubPem = signingPublicKeyPem?.trim() || "";
   if (requireMetadataSigned && !privPem) {
@@ -192,12 +192,11 @@ export function buildReleasePayloads(verifiedList, options) {
   }
 
   return verifiedList.map((entry) => {
-    const filename = entry.primary.filename;
+    const filename = encodeURIComponent(entry.primary.filename);
+    const releaseBase = repo && releaseTag ? `https://github.com/${releaseRepoForApp(repo, entry.appCode)}/releases` : "";
     const downloadUrl = normalizedBase
-      ? `${normalizedBase}/${encodeURIComponent(filename)}`
-      : repo && releaseTag
-        ? `https://github.com/${repo}/releases/download/${encodeURIComponent(releaseTag)}/${encodeURIComponent(filename)}`
-        : "";
+      ? `${normalizedBase}/${filename}`
+      : (entry.primary.downloadUrl ?? (releaseBase ? `${releaseBase}/download/${encodedTag}/${filename}` : ""));
     if (!downloadUrl) {
       throw new Error("Supply either --download-base-url or --github-repo + --tag to construct artifact download URLs.");
     }
@@ -213,7 +212,7 @@ export function buildReleasePayloads(verifiedList, options) {
       os: entry.os,
       arch: entry.arch,
       download_url: downloadUrl,
-      github_release_url: ghReleaseUrl,
+      github_release_url: entry.releaseUrl ?? (releaseBase ? `${releaseBase}/tag/${encodedTag}` : ""),
       sha256: entry.primary.sha256,
       file_size: entry.primary.bytes,
       ...(effectiveMin ? { min_supported_version: effectiveMin } : {}),
@@ -364,29 +363,13 @@ function formatSums(artifacts) {
     .map(([filename, sha256]) => `${sha256}  ${filename}`).join("\n")}\n`;
 }
 
-export function writeReleaseAssets(verified, latestDoc, metadataDir) {
-  assertUniqueReleaseTargets(verified);
-  const artifacts = verified.flatMap((entry) => entry.artifacts);
-  if (!artifacts.length) throw new Error("No artifacts to upload to GitHub Release.");
-  const metadata = new Map([["SHA256SUMS.txt", formatSums(artifacts)], ["releases-latest.json", JSON.stringify(latestDoc, null, 2) + "\n"]]);
-  for (const { appCode, name, bundleId } of APPS) {
-    const entries = verified.filter((entry) => entry.appCode === appCode);
-    if (!entries.length) continue;
-    const targets = Object.fromEntries(entries.map(({ manifest, os, arch, artifacts }) => [`${os}-${arch}`, {
-      build: manifest.build,
-      officialKeyFingerprint: manifest.officialKeyFingerprint,
-      bundledPluginCount: manifest.bundledPluginCount,
-      appName: manifest.desktop.appName ?? name,
-      bundleId: manifest.desktop.bundleId ?? bundleId,
-      standalonePlugin: manifest.desktop.standalonePlugin ?? null,
-      artifacts: artifacts.map(({ filename, format, sha256, bytes, signed, notarized }) => ({ filename, format, sha256, bytes, signed, notarized })),
-    }]));
-    metadata.set(`SHA256SUMS-${appCode}.txt`, formatSums(entries.flatMap((entry) => entry.artifacts)));
-    metadata.set(`manifest-${appCode}.json`, JSON.stringify({
-      schemaVersion: 1, appCode, name, version: latestDoc.version, tag: latestDoc.tag, channel: latestDoc.channel, targets,
-    }, null, 2) + "\n");
-  }
-  assertUniqueAssetNames([...artifacts.map(({ filename }) => filename), ...metadata.keys()]);
+function writeAppReleaseAssets(verified, appCode, metadataDir, extraMetadata = []) {
+  const entries = verified.filter((entry) => entry.appCode === appCode);
+  assertUniqueReleaseTargets(entries);
+  const artifacts = entries.flatMap((entry) => entry.artifacts);
+  if (!artifacts.length) throw new Error(`No artifacts to upload to GitHub Release for ${appCode}.`);
+  const metadata = [["SHA256SUMS.txt", formatSums(artifacts)], ...extraMetadata];
+  assertUniqueAssetNames([...artifacts.map(({ filename }) => filename), ...metadata.map(([name]) => name)]);
   const files = artifacts.map(({ absPath }) => absPath);
   for (const [name, contents] of metadata) {
     const file = join(metadataDir, name);
@@ -394,6 +377,16 @@ export function writeReleaseAssets(verified, latestDoc, metadataDir) {
     files.push(file);
   }
   return files;
+}
+
+export function writeReleaseAssets(verified, latestDoc, metadataDir) {
+  return writeAppReleaseAssets(verified, "desktop-main", metadataDir, [
+    ["releases-latest.json", `${JSON.stringify(latestDoc, null, 2)}\n`],
+  ]);
+}
+
+export function writeStandaloneReleaseAssets(verified, appCode, metadataDir) {
+  return writeAppReleaseAssets(verified, appCode, metadataDir);
 }
 
 function readGitHubResource(repoPath) {
@@ -408,7 +401,7 @@ function findPublishedRelease(githubRepo, tag) {
   return readGitHubResource(`repos/${githubRepo}/releases/tags/${encodeURIComponent(tag)}`);
 }
 
-export function assertRemoteTagMatchesTarget(githubRepo, tag, target, { requireExisting = false } = {}) {
+export function assertRemoteTagMatchesTarget(githubRepo, tag, target, { requireExisting = false, targetOption = "--github-target" } = {}) {
   const gitPath = `repos/${githubRepo}/git`;
   const ref = readGitHubResource(`${gitPath}/ref/tags/${encodeURIComponent(tag)}`);
   if (ref === undefined) {
@@ -426,7 +419,7 @@ export function assertRemoteTagMatchesTarget(githubRepo, tag, target, { requireE
     object = readGitHubResource(`${gitPath}/tags/${object.sha}`)?.object;
   }
   if (object?.type !== "commit" || object.sha !== target) {
-    throw new Error(`GitHub tag ${githubRepo}@${tag} does not point to --github-target ${target}.`);
+    throw new Error(`GitHub tag ${githubRepo}@${tag} does not point to ${targetOption} ${target}.`);
   }
 }
 
@@ -441,17 +434,69 @@ export function assertPublishedAssetsMatch(assets, files, artifactHashes) {
   }
 }
 
-function uploadToGitHubRelease(files, { githubRepo, tag, channel, notesFile, target, verifyTag }) {
+function uploadToGitHubRelease(files, { githubRepo, title, tag, channel, notesFile, target, verifyTag }) {
   assertUniqueAssetNames(files.map((file) => basename(file)));
   // gh stages the assets on a draft before making the release visible.
   execFileSync("gh", [
-    "release", "create", tag, "--repo", githubRepo, "--title", `Hikoo ${tag}`,
+    "release", "create", tag, "--repo", githubRepo, "--title", title,
     ...(target ? ["--target", target] : []),
     ...(verifyTag ? ["--verify-tag"] : []),
     ...(channel === "beta" ? ["--prerelease"] : []),
     ...(notesFile ? ["--notes-file", notesFile] : ["--generate-notes"]),
     ...files,
   ], { stdio: ["ignore", 2, 2] });
+}
+
+function publishGitHubReleases(verified, latestDoc, { githubRepo, apps, pins, target, verifyTag, notesFile, requireAllApps }) {
+  const { tag, channel } = latestDoc;
+  const artifactHashes = new Map(verified.flatMap(({ artifacts }) => artifacts.map(({ filename, sha256 }) => [filename, sha256])));
+  for (const { appCode, appRepo, name } of apps) {
+    const repo = releaseRepoForApp(githubRepo, appCode);
+    const releaseTarget = appRepo ? pins[appRepo] : target;
+    const releaseVerifyTag = !appRepo && verifyTag;
+    const existing = findPublishedRelease(repo, tag);
+    if (releaseTarget) {
+      assertRemoteTagMatchesTarget(repo, tag, releaseTarget, {
+        requireExisting: releaseVerifyTag || Boolean(existing),
+        targetOption: appRepo ? "--pins" : undefined,
+      });
+    }
+    if (existing) {
+      if (existing.draft || existing.prerelease !== (channel === "beta")) {
+        throw new Error(`GitHub release ${repo}@${tag} is a draft or uses a different channel.`);
+      }
+      if (!appRepo) {
+        const published = validateReleasesLatestDoc(JSON.parse(execFileSync("gh", [
+          "release", "download", tag, "--repo", repo, "--pattern", "releases-latest.json", "--output", "-",
+        ], { encoding: "utf8" })), { requireAllApps });
+        latestDoc = { ...latestDoc, publishedAt: published.publishedAt };
+      }
+    }
+
+    const metadataDir = mkdtempSync(join(tmpdir(), "hikoo-release-assets-"));
+    try {
+      const files = appRepo
+        ? writeStandaloneReleaseAssets(verified, appCode, metadataDir)
+        : writeReleaseAssets(verified, latestDoc, metadataDir);
+      if (existing) {
+        assertPublishedAssetsMatch(existing.assets, files, artifactHashes);
+        console.error(`Reusing GitHub release ${repo}@${tag} after verifying its asset digests.`);
+        continue;
+      }
+      let releaseNotesFile = notesFile;
+      if (appRepo) {
+        releaseNotesFile = join(metadataDir, "release-notes.md");
+        writeFileSync(releaseNotesFile, `此版本提供 ${name} 的独立窗口安装包。\n\n主应用请前往 [Hikoo ${tag}](${latestDoc.releaseUrl})。\n`);
+      }
+      uploadToGitHubRelease(files, {
+        githubRepo: repo, title: `${name} ${tag}`, tag, channel, target: releaseTarget,
+        verifyTag: releaseVerifyTag, notesFile: releaseNotesFile,
+      });
+    } finally {
+      rmSync(metadataDir, { recursive: true, force: true });
+    }
+  }
+  return latestDoc;
 }
 
 async function main() {
@@ -468,6 +513,7 @@ async function main() {
       "releases-latest-out": { type: "string" },
       "require-all-apps": { type: "boolean" },
       "github-target": { type: "string" },
+      pins: { type: "string" },
       "verify-tag": { type: "boolean", default: false },
       "min-supported-version": { type: "string" },
       "signing-key": { type: "string" },
@@ -498,7 +544,8 @@ async function main() {
     internalSecret: values["internal-secret"]?.trim() || process.env.HIKOO_INTERNAL_SECRET?.trim(),
   });
   const requireAllApps = Boolean(values["require-all-apps"]);
-  const notesMd = values["notes-file"] ? await readFile(resolve(values["notes-file"]), "utf8") : "";
+  const notesFile = values["notes-file"] ? resolve(values["notes-file"]) : undefined;
+  const notesMd = notesFile ? await readFile(notesFile, "utf8") : "";
   const signingKeyFile = values["signing-key"]?.trim() || process.env.HIKOO_RELEASE_KEY_FILE?.trim();
   const signingPrivateKeyPem = signingKeyFile
     ? await readFile(resolve(signingKeyFile), "utf8")
@@ -540,32 +587,14 @@ async function main() {
   const latestOut = values["releases-latest-out"] ?? (githubRepo ? "releases-latest.json" : undefined);
   let latestDoc = latestOut && buildReleasesLatestDoc(verified, { tag, channel, githubRepo, notes: notesMd, requireAllApps });
   const uploadGitHub = !values["dry-run"] && values["upload-github"];
-  const existing = uploadGitHub ? findPublishedRelease(githubRepo, tag) : undefined;
-  if (uploadGitHub && target) assertRemoteTagMatchesTarget(githubRepo, tag, target, { requireExisting: verifyTag || Boolean(existing) });
-  if (existing) {
-    if (existing.draft || existing.prerelease !== (channel === "beta")) throw new Error(`GitHub release ${tag} is a draft or uses a different channel.`);
-    const published = validateReleasesLatestDoc(JSON.parse(execFileSync("gh", [
-      "release", "download", tag, "--repo", githubRepo, "--pattern", "releases-latest.json", "--output", "-",
-    ], { encoding: "utf8" })), { requireAllApps });
-    latestDoc = { ...latestDoc, publishedAt: published.publishedAt };
-  }
   if (uploadGitHub) {
-    const metadataDir = mkdtempSync(join(tmpdir(), "hikoo-release-assets-"));
-    try {
-      const files = writeReleaseAssets(verified, latestDoc, metadataDir);
-      if (existing) {
-        const artifactHashes = new Map(verified.flatMap(({ artifacts }) => artifacts.map(({ filename, sha256 }) => [filename, sha256])));
-        assertPublishedAssetsMatch(existing.assets, files, artifactHashes);
-        console.error(`Reusing GitHub release ${tag} after verifying its asset digests.`);
-      } else {
-        uploadToGitHubRelease(files, {
-          githubRepo, tag, channel, target, verifyTag,
-          notesFile: values["notes-file"] ? resolve(values["notes-file"]) : undefined,
-        });
-      }
-    } finally {
-      rmSync(metadataDir, { recursive: true, force: true });
+    const apps = APPS.filter(({ appCode, appRepo }) => !appRepo || verified.some((entry) => entry.appCode === appCode));
+    let pins;
+    if (apps.some(({ appRepo }) => appRepo)) {
+      if (!values.pins) throw new Error("--upload-github with standalone apps requires --pins <path>.");
+      pins = validatePinsDoc(JSON.parse(await readFile(values.pins, "utf8")));
     }
+    latestDoc = publishGitHubReleases(verified, latestDoc, { githubRepo, apps, pins, target, verifyTag, notesFile, requireAllApps });
   }
 
   if (latestDoc) writeFileSync(latestOut, `${JSON.stringify(latestDoc, null, 2)}\n`);

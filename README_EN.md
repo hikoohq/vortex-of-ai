@@ -1,13 +1,17 @@
 [简体中文](./README.md) | English
 
 [![Hikoo](https://img.shields.io/badge/Project-Hikoo-blue)](https://github.com/hikoohq/hikoo)
-[![Releases](https://img.shields.io/badge/Desktop-Releases-blue)](https://github.com/hikoohq/hikoo/releases)
+[![Releases](https://img.shields.io/badge/Desktop-Releases-blue)](https://github.com/hikoohq/hikoo/releases/latest)
 [![Website](https://img.shields.io/badge/Hikoo-Website-555)](https://hikoohq.com)
 [![License](https://img.shields.io/badge/License-AGPL--3.0%20%2F%20Apache--2.0-green)](./LICENSING.md)
 
 # Vortex of AI
 
 Vortex is Hikoo's shared TypeScript desktop foundation for macOS, Windows, and Linux. Application plugins supply product features, and the foundation follows an acyclic L0–L4 dependency graph.
+
+## Download & Install
+
+Download the `Hikoo-` main app installer for your operating system and architecture from [Hikoo Releases](https://github.com/hikoohq/hikoo/releases/latest).
 
 ## L0–L4 Architecture
 

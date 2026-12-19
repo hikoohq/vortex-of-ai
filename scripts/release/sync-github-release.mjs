@@ -34,7 +34,11 @@ function parseSha256Sums(text) {
   return map;
 }
 
-export function collectGitHubReleaseEntries({ release, latest, sums, allowPartial = false }) {
+function repositoryFromReleaseUrl(url) {
+  return new URL(url).pathname.split("/").slice(1, 3).join("/");
+}
+
+export function collectGitHubReleaseEntries({ release, latest, sums, allowPartial = false, subReleases = {} }) {
   const version = String(release.tag_name ?? "").slice(1);
   if (release.tag_name !== `v${version}` || !isStrictSemver(version)) throw new Error("GitHub release tag must be v followed by strict SemVer.");
   const assets = new Map((release.assets ?? []).map((asset) => [asset.name, asset]));
@@ -44,6 +48,8 @@ export function collectGitHubReleaseEntries({ release, latest, sums, allowPartia
       throw new Error("releases-latest.json does not identify the selected GitHub release.");
     }
   }
+  const mainRepo = latest ? repositoryFromReleaseUrl(release.html_url) : undefined;
+  const sources = new Map([[mainRepo, { assets, releaseUrl: release.html_url }]]);
   const sumsMap = latest ? undefined : parseSha256Sums(sums);
   const entries = [];
   for (const { appCode, filenamePrefix } of APPS) {
@@ -63,15 +69,28 @@ export function collectGitHubReleaseEntries({ release, latest, sums, allowPartia
         if (!filenames.includes(artifact.filename) || artifact.format !== artifactFormat(artifact.filename)) {
           throw new Error(`GitHub asset does not match its app, target or format: ${appCode}/${os}/${arch}/${artifact.filename}.`);
         }
-        const asset = assets.get(artifact.filename);
+        const repo = artifact.url ? repositoryFromReleaseUrl(artifact.url) : mainRepo;
+        if (!sources.has(repo)) {
+          const subRelease = subReleases[repo];
+          if (!subRelease || subRelease.tag_name !== release.tag_name) {
+            throw new Error(`Missing GitHub release for ${repo}@${release.tag_name}.`);
+          }
+          sources.set(repo, {
+            assets: new Map((subRelease.assets ?? []).map((asset) => [asset.name, asset])),
+            releaseUrl: subRelease.html_url,
+          });
+        }
+        const source = sources.get(repo);
+        const asset = source.assets.get(artifact.filename);
         if (!asset || !artifact.sha256 || artifact.sizeBytes !== asset.size
-          || (asset.digest && asset.digest !== `sha256:${artifact.sha256}`)
+          || ((repo !== mainRepo || asset.digest) && asset.digest !== `sha256:${artifact.sha256}`)
           || (artifact.url && decodeURI(artifact.url) !== decodeURI(asset.browser_download_url))) {
           throw new Error(`GitHub asset does not match release metadata: ${appCode}/${artifact.filename}.`);
         }
-        return { ...artifact, bytes: artifact.sizeBytes };
+        return { ...artifact, bytes: artifact.sizeBytes, downloadUrl: asset.browser_download_url, releaseUrl: source.releaseUrl };
       });
-      entries.push({ appCode, os, arch, version, primary: selectPrimaryArtifact(os, artifacts) });
+      const { releaseUrl, ...primary } = selectPrimaryArtifact(os, artifacts);
+      entries.push({ appCode, os, arch, version, primary, releaseUrl });
     }
   }
   if (latest && Object.values(latest.apps).flatMap(({ artifacts }) => artifacts)
@@ -125,7 +144,17 @@ async function main() {
     ? await readFile(resolve(signingPubFile), "utf8")
     : (process.env.HIKOO_RELEASE_PUBLIC_KEY_PEM?.trim() || "");
 
-  const entries = collectGitHubReleaseEntries({ release, latest, sums, allowPartial: values["allow-partial"] });
+  const subReleases = {};
+  if (latest) {
+    const mainRepo = repositoryFromReleaseUrl(release.html_url);
+    const repos = new Set(Object.values(latest.apps).flatMap(({ artifacts }) => artifacts.map(({ url }) => repositoryFromReleaseUrl(url))));
+    repos.delete(mainRepo);
+    const subTag = encodeURIComponent(tag || release.tag_name);
+    for (const appRepo of repos) {
+      subReleases[appRepo] = await fetchJson(`https://api.github.com/repos/${appRepo}/releases/tags/${subTag}`);
+    }
+  }
+  const entries = collectGitHubReleaseEntries({ release, latest, sums, allowPartial: values["allow-partial"], subReleases });
   const payloads = buildReleasePayloads(entries, {
     tag: release.tag_name, channel, githubRepo: repo, notesMd: latest?.notes ?? String(release.body ?? ""),
     signingPrivateKeyPem, signingPublicKeyPem,

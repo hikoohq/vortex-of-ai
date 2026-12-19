@@ -1,6 +1,6 @@
 # Hikoo desktop releases
 
-[hikoohq/hikoo](https://github.com/hikoohq/hikoo/releases) hosts the Hikoo desktop app and five standalone apps. Its release workflow checks out the eight source commits from `release-pins.json` at the triggering Hikoo commit. Each platform builds and signs the plugins once and reuses them in the standalone apps. All desktop apps use the release version.
+[hikoohq/hikoo](https://github.com/hikoohq/hikoo/releases/latest) hosts the Hikoo desktop app and runs the release workflow for all six desktop apps. Each standalone app publishes to its own source repository. The workflow checks out the eight source commits from `release-pins.json` at the triggering Hikoo commit. Each platform builds and signs the plugins once and reuses them in the standalone apps. All desktop apps use the release version.
 
 ## Prepare a release
 
@@ -23,10 +23,11 @@ Use `apps=all` to verify the full matrix. Manual runs use the pins at the select
 
 Configure the protected `release` environment on `hikoohq/hikoo` with required reviewers and deployment rules for release tags and approved dispatch refs. Store release secrets in that environment. Preflight validates credential availability using `HAS_*` boolean markers. The signing and registration steps receive the credentials they consume.
 
-Publishing targets the current repository and uses its `GITHUB_TOKEN`. To publish to another repository, set `HIKOO_RELEASE_REPO` and provide a fine-grained `HIKOO_RELEASES_TOKEN` with `Contents: Read and write` on the target. For pinned repositories that still require authentication, provide a separate `HIKOO_ORG_READ_TOKEN` with `Contents: Read-only` for source checkout.
+For same-repository publication, the release GitHub App needs write access to the main repository and the five standalone repositories. The workflow scopes the installation token to the catalog's release targets. To publish under another `HIKOO_RELEASE_REPO`, provide a fine-grained `HIKOO_RELEASES_TOKEN` with `Contents: Read and write` on all target repositories. For pinned repositories that still require authentication, provide a separate `HIKOO_ORG_READ_TOKEN` with `Contents: Read-only` for source checkout.
 
 | Purpose | Secrets |
 | --- | --- |
+| GitHub App publication | `HIKOO_RELEASE_APP_ID`, `HIKOO_RELEASE_APP_PRIVATE_KEY` |
 | Ed25519 plugin and release signing | `HIKOO_RELEASE_PRIVATE_KEY_PEM`, `HIKOO_RELEASE_PUBLIC_KEY_PEM` |
 | macOS Developer ID signing | `MACOS_CERTIFICATE_P12` (base64), `MACOS_CERTIFICATE_PASSWORD`, `MACOS_SIGN_IDENTITY` |
 | Apple notarization | `APPLE_API_KEY_P8`, `APPLE_API_KEY_ID`, `APPLE_API_ISSUER` |
@@ -37,11 +38,13 @@ Configure the platform backend with the same Ed25519 public key used in the desk
 
 ## Artifacts and recovery
 
-The GitHub release includes the installers, a global `SHA256SUMS.txt`, each app's `SHA256SUMS-<appCode>.txt` and `manifest-<appCode>.json`, and the Schema v1 `releases-latest.json`. The publish job registers and reads back the primary installer for each app and platform.
+The main GitHub release has nine assets: seven Hikoo installers, their `SHA256SUMS.txt`, and the Schema v1 `releases-latest.json` indexing all six apps. Each standalone release has eight assets: its seven installers and their `SHA256SUMS.txt`.
 
-Rerun the publish job with the same build artifacts to recover a failed registration. The job verifies all existing GitHub asset digests before reusing a release tag.
+`publish-release.mjs --upload-github` requires `--pins <path>` when standalone release directories are present. The main release uses the selected Hikoo tag. In each standalone repository, the tag points to that repository's pinned commit. A dry run can omit `--pins`.
 
-To rebuild platform records from an existing release, supply the release key and platform credentials above. Check the payloads with `--dry-run` first.
+Rerun the publish job with the same build artifacts to resume a partial release or recover a failed registration. The job verifies existing asset digests before reusing each release, then registers and reads back the primary installer for each app and platform.
+
+To rebuild platform records, `sync-github-release.mjs` supports both v0.1.1 releases with all installers in the main repository and newer split releases. It verifies the assets in their source repository and preserves their download and release URLs. Supply the release key and platform credentials above. Check the payloads with `--dry-run` first.
 
 ```bash
 node scripts/release/sync-github-release.mjs --tag vX.Y.Z --dry-run

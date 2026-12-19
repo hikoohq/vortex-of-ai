@@ -1,26 +1,25 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { createHash, generateKeyPairSync, verify as cryptoVerify } from "node:crypto";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
-import { basename, join } from "node:path";
+import { basename, join, relative } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 import { buildReleasesLatestDoc } from "./generate-releases-latest.mjs";
 import {
   assertCompleteReleaseMatrix,
-  assertPublishedAssetsMatch,
   buildReleasePayloads,
   buildReleaseSignaturePayload,
   registerAndVerifyReleases,
   selectPrimaryArtifact,
   verifyReleaseDir,
   writeReleaseAssets,
+  writeStandaloneReleaseAssets,
 } from "./publish-release.mjs";
-import { APPS, RELEASE_TARGETS } from "./release-catalog.mjs";
-import { collectGitHubReleaseEntries } from "./sync-github-release.mjs";
+import { ALL_PINNED_REPOS, APPS, RELEASE_TARGETS } from "./release-catalog.mjs";
 
 const sha256 = (data) => createHash("sha256").update(data).digest("hex");
 const exec = promisify(execFile);
@@ -230,8 +229,8 @@ test("verifyReleaseDir validates checksums, enforces signing/notarization, and r
   assert.equal(registered[0].sha256, dmgSha);
 });
 
-test("mixed release directories produce six isolated app manifests and 24 signed platform records", async (t) => {
-  const root = await mkdtemp(join(tmpdir(), "hikoo-unified-publish-"));
+test("mixed release directories produce six GitHub releases and 24 signed platform records", async (t) => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), "hikoo-unified-publish-")));
   t.after(() => rm(root, { recursive: true, force: true }));
   const { publicKey, privateKey } = generateKeyPairSync("ed25519");
   const officialKeyFingerprint = sha256(publicKey.export({ type: "spki", format: "der" })).slice(0, 16);
@@ -240,7 +239,7 @@ test("mixed release directories produce six isolated app manifests and 24 signed
   const verified = [];
   for (const app of APPS) {
     for (const { os, arch, platform, suffixes } of RELEASE_TARGETS) {
-      const dir = join(root, app.appCode, `${os}-${arch}`);
+      const dir = join(root, "assembled", `release-${os}-${arch}`, app.appCode);
       await mkdir(join(dir, "desktop"), { recursive: true });
       const artifacts = [];
       for (const suffix of suffixes) {
@@ -270,7 +269,8 @@ test("mixed release directories produce six isolated app manifests and 24 signed
   assert.throws(() => buildReleasePayloads([...verified, verified[0]], {}), /Duplicate release target/);
   const privatePem = privateKey.export({ type: "pkcs8", format: "pem" });
   const publicPem = publicKey.export({ type: "spki", format: "pem" });
-  const repo = "hikoohq/hikoo";
+  const owner = "release-org";
+  const repo = `${owner}/hikoo`;
   assert.doesNotThrow(() => assertCompleteReleaseMatrix(verified, publicPem));
   for (const pem of [publicPem + privatePem, publicPem + publicPem]) {
     assert.throws(() => assertCompleteReleaseMatrix(verified, pem), /single SPKI public key PEM block/);
@@ -288,41 +288,47 @@ test("mixed release directories produce six isolated app manifests and 24 signed
     "desktop-main", "sub-gateway", "sub-skill-mcp", "sub-identity", "sub-workspace", "sub-session",
   ]);
   assert.ok(payloads.every((payload) => cryptoVerify(null, buildReleaseSignaturePayload(payload), publicKey, Buffer.from(payload.signature, "base64"))));
+  const gateway = payloads.find(({ app_code }) => app_code === "sub-gateway");
+  assert.equal(gateway.download_url, "https://github.com/release-org/gate-of-ai/releases/download/v0.4.1/Gate-of-AI-darwin-arm64.dmg");
+  assert.equal(gateway.github_release_url, "https://github.com/release-org/gate-of-ai/releases/tag/v0.4.1");
+  const [mirrored] = buildReleasePayloads([verified.find(({ appCode }) => appCode === "sub-gateway")], {
+    githubRepo: repo, tag, downloadBaseUrl: "https://cdn.example/installers/",
+  });
+  assert.equal(mirrored.download_url, "https://cdn.example/installers/Gate-of-AI-darwin-arm64.dmg");
+  assert.equal(mirrored.github_release_url, gateway.github_release_url);
 
-  const metadata = join(root, "metadata");
-  await mkdir(metadata);
-  const latest = buildReleasesLatestDoc(verified, { tag, githubRepo: repo, requireAllApps: true });
-  const files = writeReleaseAssets(verified, latest, metadata);
-  assert.equal(new Set(files.map((file) => basename(file))).size, files.length);
-  const sums = await readFile(join(metadata, "SHA256SUMS.txt"), "utf8");
-  const release = { tag_name: tag, html_url: latest.releaseUrl, assets: [] };
-  for (const [appCode, app] of Object.entries(latest.apps)) {
-    const manifest = JSON.parse(await readFile(join(metadata, `manifest-${appCode}.json`), "utf8"));
-    assert.equal(manifest.appCode, appCode);
-    assert.deepEqual(Object.keys(manifest.targets), ["macos-arm64", "macos-x64", "windows-x64", "linux-x64"]);
-    const appSums = await readFile(join(metadata, `SHA256SUMS-${appCode}.txt`), "utf8");
-    assert.deepEqual(appSums.trimEnd().split("\n").sort(), app.artifacts.map(({ sha256, filename }) => `${sha256}  ${filename}`).sort());
-    for (const artifact of app.artifacts) {
-      assert.ok(sums.includes(`${artifact.sha256}  ${artifact.filename}\n`));
-      release.assets.push({ name: artifact.filename, size: artifact.sizeBytes, browser_download_url: artifact.url, digest: `sha256:${artifact.sha256}` });
-    }
+  const notesMd = "Hikoo main release notes\n";
+  const notesFile = join(root, "release-notes.md");
+  await writeFile(notesFile, notesMd);
+  const latest = buildReleasesLatestDoc(verified, { tag, githubRepo: repo, notes: notesMd, requireAllApps: true });
+  const releaseAssets = new Map();
+  for (const { appCode, appRepo } of APPS) {
+    const metadata = join(root, "metadata", appCode);
+    await mkdir(metadata, { recursive: true });
+    const files = appRepo ? writeStandaloneReleaseAssets(verified, appCode, metadata) : writeReleaseAssets(verified, latest, metadata);
+    const manifestArtifacts = latest.apps[appCode].artifacts;
+    const metadataNames = appRepo ? ["SHA256SUMS.txt"] : ["SHA256SUMS.txt", "releases-latest.json"];
+    assert.equal(files.length, appRepo ? 8 : 9);
+    assert.deepEqual(files.map((file) => basename(file)).sort(), [
+      ...manifestArtifacts.map(({ filename }) => filename), ...metadataNames,
+    ].sort());
+    assert.deepEqual((await readdir(metadata)).sort(), metadataNames);
+    const sums = await readFile(join(metadata, "SHA256SUMS.txt"), "utf8");
+    assert.deepEqual(sums.trimEnd().split("\n").sort(),
+      manifestArtifacts.map(({ sha256, filename }) => `${sha256}  ${filename}`).sort());
+    const assets = await Promise.all(files.map(async (file) => ({
+      name: basename(file), digest: `sha256:${sha256(await readFile(file))}`,
+    })));
+    releaseAssets.set(appRepo ? `${owner}/${appRepo}` : repo, assets);
   }
-  assert.deepEqual(JSON.parse(await readFile(join(metadata, "releases-latest.json"), "utf8")), latest);
-  const artifactHashes = new Map(release.assets.map(({ name, digest }) => [name, digest.slice("sha256:".length)]));
-  const existingAssets = [];
-  for (const file of files) existingAssets.push({ name: basename(file), digest: `sha256:${sha256(await readFile(file))}` });
-  assert.doesNotThrow(() => assertPublishedAssetsMatch(existingAssets, files, artifactHashes));
-  assert.throws(() => assertPublishedAssetsMatch(existingAssets.slice(1), files, artifactHashes), /existing GitHub release has different assets/);
-  for (const source of [{ latest }, { sums }]) {
-    const synced = buildReleasePayloads(collectGitHubReleaseEntries({ release, ...source }), { githubRepo: repo, tag });
-    assert.deepEqual(synced.map(({ app_code, download_url }) => [app_code, download_url]), payloads.map(({ app_code, download_url }) => [app_code, download_url]));
-  }
+  assert.deepEqual(JSON.parse(await readFile(join(root, "metadata", "desktop-main", "releases-latest.json"), "utf8")), latest);
   const conflicting = structuredClone(verified);
   conflicting[1].artifacts[0].filename = conflicting[0].artifacts[0].filename;
-  assert.throws(() => writeReleaseAssets(conflicting, latest, metadata), /Duplicate release asset filename/);
+  assert.throws(() => writeReleaseAssets(conflicting, latest, root), /Duplicate release asset filename/);
 
   const cli = fileURLToPath(new URL("./publish-release.mjs", import.meta.url));
-  const args = [...dirs.flatMap((dir) => ["--release-dir", dir]), "--github-repo", repo, "--require-all-apps"];
+  const args = [...dirs.flatMap((dir) => ["--release-dir", relative(root, dir)]),
+    "--github-repo", repo, "--require-all-apps", "--notes-file", relative(root, notesFile)];
   const env = {
     ...process.env,
     HIKOO_RELEASE_PRIVATE_KEY_PEM: "", HIKOO_RELEASE_PUBLIC_KEY_PEM: "", HIKOO_RELEASE_KEY_FILE: "",
@@ -330,7 +336,7 @@ test("mixed release directories produce six isolated app manifests and 24 signed
   };
   for (const [name, flags] of [["dry-run", ["--dry-run", "--upload-github"]], ["no-upload", ["--skip-platform"]]]) {
     const output = join(root, `${name}.json`);
-    const { stdout } = await exec(process.execPath, [cli, ...args, ...flags, "--releases-latest-out", output], { env });
+    const { stdout } = await exec(process.execPath, [cli, ...args, ...flags, "--releases-latest-out", output], { cwd: root, env });
     assert.equal(JSON.parse(stdout).payloads.length, 24);
     assert.deepEqual(Object.keys(JSON.parse(await readFile(output, "utf8")).apps), Object.keys(latest.apps));
   }
@@ -338,11 +344,16 @@ test("mixed release directories produce six isolated app manifests and 24 signed
   await t.test("GitHub publication checks platform credentials, the target tag, and release assets", async () => {
     const preload = join(root, "github-fixture.mjs");
     const fixturePath = join(root, "github-fixture.json");
+    const pinsDir = join(root, "_hikoo");
+    await mkdir(pinsDir);
+    const pins = Object.fromEntries(ALL_PINNED_REPOS.map((name, index) => [name, String(index + 1).repeat(40)]));
+    await writeFile(join(pinsDir, "release-pins.json"), JSON.stringify({ schemaVersion: 1, repos: pins }));
     await writeFile(preload, String.raw`
 import assert from "node:assert/strict";
 import childProcess from "node:child_process";
 import { appendFileSync, readFileSync } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
+import { basename } from "node:path";
 
 const fixture = JSON.parse(readFileSync(process.env.HIKOO_GITHUB_TEST_FIXTURE, "utf8"));
 childProcess.spawnSync = (command, args) => {
@@ -356,11 +367,23 @@ childProcess.spawnSync = (command, args) => {
 childProcess.execFileSync = (command, args) => {
   assert.equal(command, "gh");
   assert.equal(args[0], "release");
-  if (args[1] === "download") return JSON.stringify(fixture.published);
+  const value = (flag) => args[args.indexOf(flag) + 1];
+  if (args[1] === "download") {
+    assert.equal(value("--repo"), fixture.mainRepo);
+    assert.equal(value("--pattern"), "releases-latest.json");
+    return JSON.stringify(fixture.published);
+  }
   assert.equal(args[1], "create");
-  assert.equal(args[args.indexOf("--target") + 1], fixture.target);
-  assert.equal(args.includes("--verify-tag"), fixture.verifyTag);
-  appendFileSync(fixture.uploadLog, "release create\n");
+  assert.equal(args[2], fixture.published.tag);
+  const notes = args.indexOf("--notes-file");
+  assert.ok(notes > 0);
+  const files = args.slice(notes + 2);
+  const sums = files.find((file) => basename(file) === "SHA256SUMS.txt");
+  appendFileSync(fixture.uploadLog, JSON.stringify({
+    repo: value("--repo"), target: value("--target"), title: value("--title"),
+    verifyTag: args.includes("--verify-tag"), notes: readFileSync(value("--notes-file"), "utf8"),
+    files, sums: readFileSync(sums, "utf8"),
+  }) + "\n");
   return "";
 };
 syncBuiltinESMExports();
@@ -370,7 +393,18 @@ syncBuiltinESMExports();
     const target = "a".repeat(40), other = "b".repeat(40), annotation = "c".repeat(40);
     const annotationPath = `repos/${repo}/git/tags/${annotation}`;
     const ref = (type, sha) => ({ object: { type, sha } });
-    const publishedRelease = { prerelease: false, assets: existingAssets };
+    const publishedRelease = { prerelease: false, assets: releaseAssets.get(repo) };
+    const standalone = APPS.filter(({ appRepo }) => appRepo).map((app) => ({
+      ...app, repo: `${owner}/${app.appRepo}`, target: pins[app.appRepo],
+      releasePath: `repos/${owner}/${app.appRepo}/releases/tags/${tag}`,
+      refPath: `repos/${owner}/${app.appRepo}/git/ref/tags/${tag}`,
+    }));
+    const reuseStandalone = Object.fromEntries(standalone.flatMap((app) => [
+      [app.releasePath, { prerelease: false, assets: releaseAssets.get(app.repo) }],
+      [app.refPath, ref("commit", app.target)],
+    ]));
+    const newStandalone = Object.fromEntries(standalone.flatMap((app) => [[app.releasePath, 404], [app.refPath, 404]]));
+    const [gate] = standalone;
     const cases = [
       {
         name: "missing platform origin",
@@ -390,10 +424,15 @@ syncBuiltinESMExports();
         platform: { HIKOO_PLATFORM_ORIGIN: "http://platform.example", HIKOO_INTERNAL_SECRET: "mock-secret" },
         error: /HTTPS origin or a loopback HTTP origin/,
       },
-      { name: "new tag", api: { [refPath]: 404 }, upload: true },
-      { name: "matching lightweight tag", api: { [refPath]: ref("commit", target) }, verifyTag: true, upload: true },
+      { name: "new tag", api: { [refPath]: 404 }, uploads: [repo] },
+      {
+        name: "all six releases with relative pins",
+        api: { ...newStandalone, [refPath]: ref("commit", target) },
+        verifyTag: true,
+        uploads: [repo, ...standalone.map((app) => app.repo)],
+      },
       { name: "mismatched lightweight tag", api: { [refPath]: ref("commit", other) }, error: /does not point to --github-target/ },
-      { name: "matching annotated tag", api: { [refPath]: ref("tag", annotation), [annotationPath]: ref("commit", target) }, upload: true },
+      { name: "matching annotated tag", api: { [refPath]: ref("tag", annotation), [annotationPath]: ref("commit", target) }, uploads: [repo] },
       { name: "mismatched annotated tag", api: { [refPath]: ref("tag", annotation), [annotationPath]: ref("commit", other) }, error: /does not point to --github-target/ },
       { name: "tag lookup denied", api: { [refPath]: 403 }, error: /HTTP 403/ },
       { name: "required tag removed", api: { [refPath]: 404 }, verifyTag: true, error: /Required GitHub tag .* is missing/ },
@@ -410,19 +449,48 @@ syncBuiltinESMExports();
       },
       {
         name: "existing release with different assets",
-        api: { [releasePath]: { prerelease: false, assets: existingAssets.slice(1) }, [refPath]: ref("commit", target) },
+        api: { [releasePath]: { prerelease: false, assets: publishedRelease.assets.slice(1) }, [refPath]: ref("commit", target) },
         error: /existing GitHub release has different assets/,
       },
+      {
+        name: "partially published matrix",
+        api: {
+          [releasePath]: publishedRelease, [refPath]: ref("commit", target),
+          ...Object.fromEntries(standalone.slice(1).flatMap((app) => [[app.releasePath, 404], [app.refPath, 404]])),
+        },
+        uploads: standalone.slice(1).map((app) => app.repo),
+      },
+      {
+        name: "standalone digest mismatch",
+        api: {
+          [releasePath]: publishedRelease, [refPath]: ref("commit", target),
+          [gate.releasePath]: { prerelease: false, assets: releaseAssets.get(gate.repo).map((asset, index) => (
+            index === 0 ? { ...asset, digest: `sha256:${"0".repeat(64)}` } : asset
+          )) },
+        },
+        error: /existing GitHub release has different assets/,
+      },
+      {
+        name: "standalone tag conflicts with its pin",
+        api: { [releasePath]: publishedRelease, [refPath]: ref("commit", target), [gate.releasePath]: 404, [gate.refPath]: ref("commit", other) },
+        error: /gate-of-ai.*does not point to --pins/,
+      },
+      { name: "missing pins", api: {}, omitPins: true, error: /requires --pins <path>/ },
     ];
-    for (const { name, api, error, upload, verifyTag = false, platform } of cases) {
+    for (const { name, api, error, uploads = [], verifyTag = false, platform, omitPins } of cases) {
       const output = join(root, `${name}.json`);
       const uploadLog = join(root, `${name}.log`);
-      await writeFile(fixturePath, JSON.stringify({ api: { [releasePath]: 404, ...api }, published: latest, uploadLog, target, verifyTag }));
+      await writeFile(uploadLog, "");
+      await writeFile(fixturePath, JSON.stringify({
+        api: omitPins ? {} : { ...reuseStandalone, [releasePath]: 404, ...api },
+        mainRepo: repo, published: latest, uploadLog,
+      }));
       const run = exec(process.execPath, ["--import", pathToFileURL(preload).href, cli, ...args,
         "--upload-github", "--github-target", target, "--releases-latest-out", output,
         ...(platform ? [] : ["--skip-platform"]),
         ...(verifyTag ? ["--verify-tag"] : []),
-      ], { env: { ...env, ...platform, HIKOO_GITHUB_TEST_FIXTURE: fixturePath } });
+        ...(omitPins ? [] : ["--pins", "_hikoo/release-pins.json"]),
+      ], { cwd: root, env: { ...env, ...platform, HIKOO_GITHUB_TEST_FIXTURE: fixturePath } });
       if (error) {
         await assert.rejects(run, error, name);
         await assert.rejects(readFile(output), { code: "ENOENT" });
@@ -430,10 +498,26 @@ syncBuiltinESMExports();
         await run;
         const written = JSON.parse(await readFile(output, "utf8"));
         assert.equal(written.tag, tag);
-        if (!upload) assert.equal(written.publishedAt, latest.publishedAt);
+        if (!uploads.includes(repo)) assert.equal(written.publishedAt, latest.publishedAt);
       }
-      if (upload) assert.equal(await readFile(uploadLog, "utf8"), "release create\n");
-      else await assert.rejects(readFile(uploadLog), { code: "ENOENT" });
+      const created = (await readFile(uploadLog, "utf8")).split("\n").filter(Boolean).map((line) => JSON.parse(line));
+      assert.deepEqual(created.map((upload) => upload.repo), uploads, name);
+      for (const upload of created) {
+        const app = upload.repo === repo ? APPS[0] : standalone.find((app) => app.repo === upload.repo);
+        assert.equal(upload.title, `${app.name} ${tag}`);
+        assert.equal(upload.target, app.appRepo ? app.target : target);
+        assert.equal(upload.verifyTag, !app.appRepo && verifyTag);
+        if (app.appRepo) {
+          assert.match(upload.notes, /独立窗口安装包/);
+          assert.ok(upload.notes.includes(latest.releaseUrl));
+        } else {
+          assert.equal(upload.notes, notesMd);
+        }
+        assert.deepEqual(upload.files.map((file) => basename(file)), releaseAssets.get(upload.repo).map(({ name }) => name));
+        const installers = verified.filter(({ appCode }) => appCode === app.appCode).flatMap(({ artifacts }) => artifacts);
+        assert.deepEqual(upload.files.slice(0, 7), installers.map(({ absPath }) => absPath));
+        assert.deepEqual(upload.sums.trimEnd().split("\n").sort(), installers.map(({ sha256, filename }) => `${sha256}  ${filename}`).sort());
+      }
     }
   });
 

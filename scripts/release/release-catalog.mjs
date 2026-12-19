@@ -10,11 +10,11 @@ export const ALL_PINNED_REPOS = Object.freeze([MAIN_REPO, ...CORE_PLUGIN_REPOS, 
 
 export const APPS = Object.freeze([
   { appCode: "desktop-main", name: "Hikoo", bundleId: "com.hikoohq.desktop", filenamePrefix: "Hikoo", iconName: "Hikoo" },
-  { appCode: "sub-gateway", pluginId: "hikoo.gate-of-ai", name: "Gate of AI", bundleId: "com.hikoohq.gate-of-ai", filenamePrefix: "Gate-of-AI", iconName: "Gate-of-AI" },
-  { appCode: "sub-skill-mcp", pluginId: "hikoo.hand-of-ai", name: "Hand of AI", bundleId: "com.hikoohq.hand-of-ai", filenamePrefix: "Hand-of-AI", iconName: "Hand-of-AI" },
-  { appCode: "sub-identity", pluginId: "hikoo.path-of-ai", name: "Path of AI", bundleId: "com.hikoohq.path-of-ai", filenamePrefix: "Path-of-AI", iconName: "Path-of-AI" },
-  { appCode: "sub-workspace", pluginId: "hikoo.library-of-ai", name: "Library of AI", bundleId: "com.hikoohq.library-of-ai", filenamePrefix: "Library-of-AI", iconName: "Library-of-AI" },
-  { appCode: "sub-session", pluginId: "hikoo.echoes-of-ai", name: "Echoes of AI", bundleId: "com.hikoohq.echoes-of-ai", filenamePrefix: "Echoes-of-AI", iconName: "Echoes-of-AI" },
+  { appCode: "sub-gateway", appRepo: "gate-of-ai", pluginId: "hikoo.gate-of-ai", name: "Gate of AI", bundleId: "com.hikoohq.gate-of-ai", filenamePrefix: "Gate-of-AI", iconName: "Gate-of-AI" },
+  { appCode: "sub-skill-mcp", appRepo: "hand-of-ai", pluginId: "hikoo.hand-of-ai", name: "Hand of AI", bundleId: "com.hikoohq.hand-of-ai", filenamePrefix: "Hand-of-AI", iconName: "Hand-of-AI" },
+  { appCode: "sub-identity", appRepo: "path-of-ai", pluginId: "hikoo.path-of-ai", name: "Path of AI", bundleId: "com.hikoohq.path-of-ai", filenamePrefix: "Path-of-AI", iconName: "Path-of-AI" },
+  { appCode: "sub-workspace", appRepo: "library-of-ai", pluginId: "hikoo.library-of-ai", name: "Library of AI", bundleId: "com.hikoohq.library-of-ai", filenamePrefix: "Library-of-AI", iconName: "Library-of-AI" },
+  { appCode: "sub-session", appRepo: "echoes-of-ai", pluginId: "hikoo.echoes-of-ai", name: "Echoes of AI", bundleId: "com.hikoohq.echoes-of-ai", filenamePrefix: "Echoes-of-AI", iconName: "Echoes-of-AI" },
 ]);
 
 export function findReleaseApp({ appCode, pluginId, bundleId, name } = {}) {
@@ -23,6 +23,15 @@ export function findReleaseApp({ appCode, pluginId, bundleId, name } = {}) {
   if (bundleId) return APPS.find((app) => app.bundleId === bundleId);
   if (name) return APPS.find((app) => app.name === name);
   return undefined;
+}
+
+export function releaseRepoForApp(githubRepo, appCode) {
+  const appRepo = findReleaseApp({ appCode })?.appRepo;
+  return appRepo ? `${githubRepo.split("/")[0]}/${appRepo}` : githubRepo;
+}
+
+export function releaseRepositories(githubRepo, appsMode) {
+  return appsMode === "all" ? APPS.map(({ appCode }) => releaseRepoForApp(githubRepo, appCode)) : [githubRepo];
 }
 
 export function resolveDesktopIconPath(desktopDir, app, platform) {
