@@ -2,16 +2,19 @@ import * as assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { lstat, mkdir, readFile, readlink, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { test } from "node:test";
+import { PassThrough } from "node:stream";
+import { test, type TestContext } from "node:test";
 import { fromJsonRpcError, VortexError, type HarnessMessagePart, type HarnessTurnEvent } from "@hikoo-core/ai-law-contracts";
 import {
-  AcpReplayCollector, AcpTurnStream, buildAcpMcpServers, classifyAcpError, extractServedModel,
+  AcpReplayCollector, AcpStdioSession, AcpTurnStream, buildAcpMcpServers, classifyAcpError, extractServedModel,
   findAcpModelOptionValue, isConfiguredAcpMcpPermission, listAcpNativeSessions, mergeNativeSessionLists,
   openAcpSession, readAcpCommands, readAcpHistory,
 } from "./acp.js";
 import { cachedFileSize, checkNativeSessionId, linkLoginFile } from "./adapter.js";
+import { JsonRpcPeer } from "./json-rpc.js";
 import { buildSessionMetrics, computeTokensPerSec, extractAcpPromptUsage, extractAcpUsageUpdate, mergeSessionMetrics, resolveModelContextWindow } from "./metrics.js";
 import { walkFiles } from "./storage.js";
+import { LineTransport } from "./transport.js";
 import { agent, fakeAgent, temporary } from "./test/acp-fixture.js";
 
 const chunk = (role: string, text: string) => ({ sessionUpdate: role + "_chunk", content: { type: "text", text } });
@@ -76,6 +79,84 @@ test("AcpTurnStream merges text, reasoning, and tool updates", () => {
   assert.deepEqual([stream.text.join(""), stream.reasoning.join("")], ["done", "think "]);
   assert.deepEqual(events.map(({ type }) => type), ["reasoning-delta", "tool-update", "tool-update", "text-delta"]);
   assert.deepEqual(stream.toAssistantParts().map(({ type }) => type), ["reasoning", "tool", "text"]);
+});
+
+function blockingToolSession(t: TestContext) {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const input = new PassThrough(), output = new PassThrough();
+  const peer = new JsonRpcPeer(new LineTransport({ input, output }));
+  const remote = new JsonRpcPeer(new LineTransport({ input: output, output: input }));
+  let finish!: () => void;
+  remote.onRequest("session/prompt", () => new Promise(resolve => { finish = () => resolve({ stopReason: "end_turn" }); }));
+  const cancel = t.mock.fn();
+  remote.onNotification("session/cancel", cancel);
+  const session = new AcpStdioSession({ ...agent, nativeSessionId: "fixture", blockingToolWarnDelayMs: 20,
+    connection: { peer, agentCapabilities: {}, steering: false, closeSession: false, failureContext: () => undefined,
+      stop: async () => peer.close() } });
+  const events: HarnessTurnEvent[] = [];
+  session.onEvent(event => events.push(event));
+  t.after(async () => { finish?.(); await session.close(); remote.close(); });
+  const update = (toolCallId: string, fields: Record<string, unknown>, sessionUpdate = "tool_call") =>
+    remote.notify("session/update", { sessionId: session.nativeSessionId, update: { sessionUpdate, toolCallId, ...fields } });
+  return { session, peer, cancel, update, finish: () => finish(), notices: () => events.filter(event => event.type === "notice") };
+}
+
+test("ACP warns once per blocking tool and leaves the prompt running", async t => {
+  const f = blockingToolSession(t);
+  const turn = f.session.send("wait", { messageId: "watch-turn" });
+  f.update("schedule", { status: "pending", rawInput: { IsDaemon: false }, _meta: { toolName: "schedule" } });
+  f.update("question", { name: "ask_question", status: "in_progress" });
+  f.update("camel", { title: "AskUserQuestion", status: "pending" });
+  t.mock.timers.tick(19);
+  assert.deepEqual(f.notices(), []);
+  t.mock.timers.tick(1);
+  for (const id of ["schedule", "question", "camel"]) f.update(id, { status: "in_progress" }, "tool_call_update");
+  t.mock.timers.tick(20);
+  const notices = f.notices();
+  assert.deepEqual(notices.map(event => [event.messageId, event.level]), Array(3).fill(["watch-turn", "warn"]));
+  assert.match(notices[0].text, /schedule.*schedule_task/);
+  assert.match(notices[1].text, /ask_question.*ask_user/);
+  assert.match(notices[2].text, /AskUserQuestion.*ask_user/);
+  assert.equal(f.cancel.mock.callCount(), 0);
+  f.finish();
+  assert.equal((await turn).complete, true);
+});
+
+test("ACP excludes daemon schedules and other tools and clears terminal tool updates", async t => {
+  const f = blockingToolSession(t);
+  const turn = f.session.send("wait");
+  f.update("daemon", { name: "schedule", status: "pending", rawInput: { IsDaemon: true } });
+  f.update("late-daemon", { name: "engine/schedule", status: "pending" });
+  for (const name of ["run_command", "invoke_subagent", "mcp__hikoo-secretary__ask_user", "mcp__third_party__schedule"]) {
+    f.update(name, { name, status: "in_progress" });
+  }
+  f.update("done", { name: "CronCreate", status: "pending" });
+  f.update("failed", { name: "ScheduleWakeup", status: "pending" });
+  t.mock.timers.tick(10);
+  f.update("late-daemon", { rawInput: '{"isDaemon":true}' }, "tool_call_update");
+  f.update("late-daemon", { status: "in_progress" }, "tool_call_update");
+  f.update("done", { status: "completed" }, "tool_call_update");
+  f.update("failed", { status: "failed" }, "tool_call_update");
+  t.mock.timers.tick(30);
+  assert.deepEqual(f.notices(), []);
+  assert.equal(f.cancel.mock.callCount(), 0);
+  f.finish();
+  await turn;
+});
+
+test("ACP clears watchdog timers when the turn ends or the peer closes", async t => {
+  const f = blockingToolSession(t);
+  const turn = f.session.send("finish");
+  f.update("reuse", { name: "schedule", status: "in_progress" });
+  f.finish();
+  await turn;
+  t.mock.timers.tick(20);
+  const disconnected = f.session.send("disconnect");
+  f.update("reuse", { name: "schedule", status: "in_progress" });
+  f.peer.close();
+  t.mock.timers.tick(20);
+  await assert.rejects(disconnected, { code: "UNAVAILABLE" });
+  assert.deepEqual(f.notices(), []);
 });
 
 test("AcpReplayCollector joins chunks and preserves Trae and Qwen message boundaries", () => {

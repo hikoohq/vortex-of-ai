@@ -4,10 +4,12 @@ import { dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
 import type { HarnessAdapter, HarnessInstallation, HarnessListModelsOptions, RpcCallContext } from "@hikoo-core/ai-law-contracts";
 import { writeResource } from "@hikoo-core/ai-scroll-spec";
+import { hashFileSha256, type BinaryCodeSignature, type CodeSignatureCheck } from "../harness-signature.js";
 import { bindHarness, type HarnessPreview } from "../harness-trust.js";
 import { servicePaths } from "../local-security.js";
 import { QuotaStore } from "../quota-store.js";
-import { legacyHarnessConfirmationKey, SecretVault } from "../vault.js";
+import type { OpenResources } from "../resources.js";
+import { legacyHarnessConfirmationKey, legacyHarnessDigest, SecretVault } from "../vault.js";
 import { bundledFakeAdapter, sandbox } from "./daemon-fixture.js";
 import { FakeAdapter } from "./fake-adapter.js";
 import { host, library, setupSessions } from "./session-fixture.js";
@@ -16,6 +18,8 @@ const local = { harnessId: "local" };
 const failed = { code: "FAILED_PRECONDITION" };
 const signatureProvider = "vortex.adapter.fixture";
 const bundle = ["Fixture.app", "Contents/MacOS/fixture"] as const;
+const signature: BinaryCodeSignature = { platform: "darwin", scheme: "apple-codesign", teamIdentifier: "FIXTURE123", identifier: "com.example.cli" };
+const verifiedSignature: CodeSignatureCheck = { status: "verified", signature };
 
 function deferred<T>() {
   let resolve!: (value: T) => void;
@@ -23,9 +27,9 @@ function deferred<T>() {
   return { promise, resolve };
 }
 
-async function executable(path: string) {
+async function executable(path: string, contents = "fixture\n") {
   await mkdir(dirname(path), { recursive: true, mode: 0o700 });
-  await writeFile(path, "fixture\n", { mode: 0o755 });
+  await writeFile(path, contents, { mode: 0o755 });
   return path;
 }
 
@@ -33,9 +37,15 @@ function candidate(adapter: HarnessAdapter, entryPath: string): HarnessInstallat
   return { targetId: adapter.targetId, kind: adapter.kind, displayName: adapter.displayName, entryPath, available: true, version: null };
 }
 
+function claudePath(root: string, version: string) {
+  return join(root, "Users", "alice", "Library", "Application Support", "Claude", "claude-code", version, "claude");
+}
+
 async function fixture(t: TestContext, app?: typeof bundle) {
   let provider = signatureProvider, verified = true;
   let nextResolution: (() => Promise<void>) | undefined;
+  let nextInspection: (() => Promise<void>) | undefined;
+  const signatures = new Map<string, CodeSignatureCheck>();
   const f = await setupSessions(t, undefined, app, undefined, {
     providerFor: async () => {
       const before = nextResolution;
@@ -45,8 +55,15 @@ async function fixture(t: TestContext, app?: typeof bundle) {
     },
     options: (root, home) => ({
       isVerifiedOfficialAdapter: (_, currentProvider) => verified && currentProvider === signatureProvider,
+      inspectBinaryTrust: async entry => {
+        const trust = { sha256: await hashFileSha256(entry), signature: signatures.get(entry) ?? verifiedSignature };
+        const after = nextInspection;
+        nextInspection = undefined;
+        await after?.();
+        return trust;
+      },
       untrustedHarnessDirectories: [home, join(root, "untrusted")],
-    }),
+    } satisfies Pick<ConstructorParameters<typeof OpenResources>[4], "isVerifiedOfficialAdapter" | "inspectBinaryTrust" | "untrustedHarnessDirectories">),
   });
   const register = (entryPath: string, targetId = f.adapter.targetId, id = local.harnessId) =>
     writeResource(f.home, "harness", id, { id, entryPath, targetId });
@@ -54,8 +71,11 @@ async function fixture(t: TestContext, app?: typeof bundle) {
   const open = (ref: { harness?: string; identity?: string } = { harness: local.harnessId }) =>
     f.call<{ id: string }>("sessions.open", { ...ref, cwd: f.workspace });
   const close = (id: string) => f.call("harness.closeSession", { sessionId: id });
-  return { ...f, register, preview, open, close, setProvider: (id: string) => { provider = id; },
-    unverify: () => { verified = false; }, beforeNextResolution: (work: () => Promise<void>) => { nextResolution = work; } };
+  const list = () => f.core<{ harnesses: { available: boolean; approvalState: string; entryPath: string; resolvedEntry?: string }[] }>("harnesses.list", {});
+  return { ...f, register, preview, open, close, list, setSignature: (path: string, check: CodeSignatureCheck) => signatures.set(path, check),
+    setProvider: (id: string) => { provider = id; }, unverify: () => { verified = false; },
+    beforeNextResolution: (work: () => Promise<void>) => { nextResolution = work; },
+    afterNextInspection: (work: () => Promise<void>) => { nextInspection = work; } };
 }
 
 test("trusted save binds the actual registration before side effects and denies other callers", async t => {
@@ -107,12 +127,11 @@ test("trusted save binds the actual registration before side effects and denies 
   await f.close((await f.open()).id);
 });
 
-test("same-source discoveries renew preview, list and execution while the MCP stays bound to its own digest", async t => {
+test("signed symlink updates renew list and execution while the MCP stays bound to its own digest", async t => {
   const f = await fixture(t, bundle);
-  const initial = await f.preview();
-  await f.confirm();
-  const first = await executable(join(f.root, "vendor", "v1", "cli"));
-  const link = join(f.root, "vendor", "entry");
+  assert.equal((await f.preview()).target.resolvedEntry, f.entryPath);
+  const first = await executable(claudePath(f.root, "2.1.345"));
+  const link = join(f.root, "entry");
   await symlink(first, link, "file");
   const find = t.mock.method(f.adapter, "discover", async () => [
     { ...candidate(f.adapter, first), targetId: "wrong-cli" }, { ...candidate(f.adapter, first), kind: "desktop" as const },
@@ -121,9 +140,7 @@ test("same-source discoveries renew preview, list and execution while the MCP st
   const { discovered } = await f.core<{ discovered: HarnessInstallation[] }>("harnesses.discover", {});
   assert.deepEqual(discovered.map(item => item.entryPath), [link]);
   await f.register(link);
-  const updated = await f.preview();
-  assert.equal(updated.approvalState, "granted");
-  assert.notEqual(updated.digest, initial.digest);
+  await f.confirm();
 
   const mcp = { ...local, mcpId: "harness" };
   await writeResource(f.home, "mcp", mcp.mcpId, { command: process.execPath });
@@ -144,7 +161,7 @@ test("same-source discoveries renew preview, list and execution while the MCP st
       await f.close((await f.open({ identity: "with-tool" })).id);
     },
   ].entries()) {
-    const path = await executable(join(f.root, "vendor", "next-" + index, "cli"));
+    const path = await executable(claudePath(f.root, `2.1.${350 + index}`));
     await unlink(link);
     await symlink(path, link, "file");
     await read();
@@ -159,10 +176,11 @@ test("same-source discoveries renew preview, list and execution while the MCP st
 
 test("legacy approval migrates on preview only after an exact binding match", async t => {
   const f = await fixture(t), initial = await f.preview();
-  await f.vault.confirm("harness/local", initial.digest);
+  const legacyDigest = legacyHarnessDigest(initial.target);
+  await f.vault.confirm("harness/local", legacyDigest);
   await f.close((await f.open()).id);
   assert.equal(f.vault.confirmedHarness(local.harnessId), undefined);
-  assert.equal(f.vault.permits("harness/local", initial.digest), true);
+  assert.equal(f.vault.permits("harness/local", legacyDigest), true);
 
   const next = await executable(join(f.root, "next"));
   await f.register(next);
@@ -173,7 +191,7 @@ test("legacy approval migrates on preview only after an exact binding match", as
   await f.register(f.entryPath);
   assert.equal((await f.preview()).approvalState, "granted");
   assert.deepEqual(f.vault.confirmedHarness(local.harnessId), { digest: initial.digest, meta: initial.target });
-  assert.equal(f.vault.permits("harness/local", initial.digest), false);
+  assert.equal(f.vault.permits("harness/local", legacyDigest), false);
 
   await f.vault.confirmHarness(local.harnessId, initial.digest, { ...initial.target, targetId: "other-cli" });
   const invalid = await f.preview();
@@ -214,10 +232,10 @@ test("removed legacy approval stays pending after a cold restart and registratio
   assert.equal(rebuilt.approvalState, "pending");
   await writeResource(f.home, "harness", id, { entryPath });
   const restored = await preview();
-  assert.deepEqual([restored.approvalState, restored.granted, restored.digest], ["pending", false, old.digest]);
+  assert.deepEqual([restored.approvalState, restored.granted, legacyHarnessDigest(restored.target)], ["pending", false, old.digest]);
   await assert.rejects(control.call("vortex.chase", "sessions.open", { harness: id, cwd: f.root }), { ...failed, details: local });
 
-  await core("harness.confirm", { ...local, digest: old.digest });
+  await core("harness.confirm", { ...local, digest: restored.digest });
   assert.equal((await preview()).approvalState, "granted");
   const mcp = { ...local, mcpId: "harness" };
   await writeResource(f.home, "mcp", mcp.mcpId, { command: entryPath });
@@ -229,37 +247,26 @@ test("removed legacy approval stays pending after a cold restart and registratio
   assert.equal((await SecretVault.open(privateRoot)).permits(legacyKey, digest), true);
 });
 
-test("renewal refuses pending, undiscovered, unsafe, different-source and unverified entries", async t => {
+test("renewal refuses pending, unsafe, different-source and unverified entries", async t => {
   const f = await fixture(t), other = new FakeAdapter(f.adapter.nativeDir, "other-cli");
   f.chase.registerAdapter(other);
-  const standard = await executable(join(f.root, "standard", "cli"));
-  const unsafe = await executable(join(f.root, "untrusted", "cli"));
-  const openData = await executable(join(f.home, "cli"));
+  const first = await executable(claudePath(f.root, "2.1.345"));
+  const standard = await executable(claudePath(f.root, "2.1.353"));
+  const crossSource = await executable(claudePath(join(f.root, "different-source"), "2.1.353"));
   const link = join(f.root, "entry");
-  await symlink(f.entryPath, link, "file");
+  await symlink(first, link, "file");
   await f.register(link);
-  let found: HarnessInstallation[] = [];
-  const discover = t.mock.method(f.adapter, "discover", async () => found);
   assert.equal((await f.preview()).approvalState, "pending");
   await assert.rejects(f.open(), failed);
-  assert.equal(discover.mock.callCount(), 0);
   await f.confirm();
-  const cases: [string, HarnessInstallation[]][] = [[standard, []], [unsafe, [candidate(f.adapter, unsafe)]],
-    [openData, [candidate(f.adapter, openData)]]];
-  const caseAlias = join(f.root, "Untrusted", "cli");
-  if (await realpath(caseAlias).catch(() => undefined)) cases.push([caseAlias, [candidate(f.adapter, caseAlias)]]);
-  for (const [path, hits] of cases) {
-    await unlink(link);
-    await symlink(path, link, "file");
-    found = hits;
-    const preview = await f.preview();
-    assert.deepEqual([preview.approvalState, preview.previousResolvedEntry, preview.target.resolvedEntry],
-      ["changed", f.entryPath, await realpath(link)]);
-    await assert.rejects(f.open(), failed);
-  }
-
-  await f.register(standard);
-  found = [candidate(f.adapter, standard)];
+  await unlink(link);
+  await symlink(crossSource, link, "file");
+  const preview = await f.preview();
+  assert.deepEqual([preview.approvalState, preview.previousResolvedEntry, preview.target.resolvedEntry],
+    ["changed", first, crossSource]);
+  await assert.rejects(f.open(), failed);
+  await unlink(link);
+  await symlink(standard, link, "file");
   if (process.platform !== "win32") {
     for (const path of [standard, dirname(standard)]) {
       await chmod(path, 0o777);
@@ -267,16 +274,27 @@ test("renewal refuses pending, undiscovered, unsafe, different-source and unveri
       await chmod(path, 0o755);
     }
   }
-  other.discover = async () => [candidate(other, standard)];
-  await f.register(standard, other.targetId);
+  await f.register(link, other.targetId);
   assert.equal((await f.preview()).previousTargetId, f.adapter.targetId);
   await assert.rejects(f.open(), failed);
-  await f.register(standard);
+  await f.register(link);
   f.setProvider("vortex.adapter.different");
   assert.equal((await f.preview()).approvalState, "changed");
   f.setProvider(signatureProvider);
   f.unverify();
   assert.equal((await f.preview()).approvalState, "changed");
+});
+
+test("renewal refuses a signed executable registered through an untrusted directory", async t => {
+  const f = await fixture(t), untrusted = join(f.root, "untrusted");
+  const link = join(untrusted, "entry");
+  await mkdir(untrusted);
+  await symlink(f.entryPath, link, "file");
+  await f.register(link);
+  await f.confirm();
+  await executable(f.entryPath, "updated binary");
+  assert.equal((await f.preview()).approvalState, "changed");
+  await assert.rejects(f.open(), failed);
 });
 
 test("renewal rechecks concurrent removal, symlink swaps and executable replacement before committing", { timeout: 15_000 }, async t => {
@@ -287,21 +305,120 @@ test("renewal rechecks concurrent removal, symlink swaps and executable replacem
     await f.confirm();
     await unlink(link);
     await symlink(next, link, "file");
-    const started = deferred<void>(), finish = deferred<HarnessInstallation[]>();
-    f.adapter.discover = () => { started.resolve(); return finish.promise; };
+    const started = deferred<void>(), finish = deferred<void>();
+    f.afterNextInspection(() => { started.resolve(); return finish.promise; });
     const pending = f.preview();
     await started.promise;
     if (change === "remove") await f.core("harnesses.remove", { id: local.harnessId });
-    else if (change === "replace") await rename(await executable(join(f.root, "fresh")), next);
+    else if (change === "replace") await rename(await executable(join(f.root, "fresh"), "different binary"), next);
     else {
       await unlink(link);
       await symlink(f.entryPath, link, "file");
     }
-    finish.resolve([candidate(f.adapter, next)]);
-    assert.equal((await pending).approvalState, "changed");
+    finish.resolve();
+    assert.equal((await pending).approvalState, change === "remove" ? "pending" : "changed");
     assert.equal(f.vault.confirmedHarness(local.harnessId)?.meta?.resolvedEntry, change === "remove" ? undefined : f.entryPath);
     await unlink(link);
   }
+});
+
+test("same-path changes require the confirmed signing identity and renew the actual byte digest", async t => {
+  const f = await fixture(t);
+  const original = await f.preview();
+  await f.confirm();
+  const weakened: CodeSignatureCheck[] = [
+    { status: "verified", signature: { ...signature, teamIdentifier: "OTHERTEAM" } },
+    { status: "verified", signature: { ...signature, identifier: "com.example.other" } },
+    { status: "invalid", reason: "CODESIGN_VERIFY_FAILED" },
+    { status: "invalid", reason: "CODESIGN_ADHOC" },
+    { status: "unsigned" },
+  ];
+  for (const [index, check] of weakened.entries()) {
+    await executable(f.entryPath, `changed binary ${index}`);
+    f.setSignature(f.entryPath, check);
+    assert.equal((await f.preview()).approvalState, "changed");
+    assert.equal(f.vault.confirmedHarness(local.harnessId)?.digest, original.digest);
+  }
+  await assert.rejects(f.open(), failed);
+  f.setSignature(f.entryPath, verifiedSignature);
+  await f.close((await f.open()).id);
+  const approved = f.vault.confirmedHarness(local.harnessId)?.meta;
+  assert.equal(approved?.binarySha256, await hashFileSha256(f.entryPath));
+  assert.notEqual(approved?.binarySha256, original.target.binarySha256);
+  assert.equal((await f.preview()).approvalState, "granted");
+});
+
+test("unsigned binaries require confirmation after an in-place rewrite", async t => {
+  const f = await fixture(t);
+  f.setSignature(f.entryPath, { status: "unsigned" });
+  await f.confirm();
+  await f.close((await f.open()).id);
+  assert.equal(f.vault.confirmedHarness(local.harnessId)?.meta?.codeSignature, undefined);
+  await executable(f.entryPath, "changed unsigned binary");
+  assert.equal((await f.preview()).approvalState, "changed");
+  await assert.rejects(f.open(), failed);
+});
+
+test("path-only Vault records backfill the same entry and block a changed registration", async t => {
+  const f = await fixture(t);
+  const old = bindHarness({ id: local.harnessId, targetId: f.adapter.targetId, entryPath: f.entryPath }, f.entryPath, signatureProvider);
+  await f.vault.confirmHarness(local.harnessId, old.digest, old.target);
+  f.setSignature(f.entryPath, { status: "invalid", reason: "CODESIGN_ADHOC" });
+  assert.equal((await f.preview()).approvalState, "changed");
+  assert.equal(f.vault.confirmedHarness(local.harnessId)?.digest, old.digest);
+  f.setSignature(f.entryPath, verifiedSignature);
+  const updated = await f.preview();
+  assert.equal(updated.approvalState, "granted");
+  assert.equal(updated.target.binarySha256, await hashFileSha256(f.entryPath));
+  assert.deepEqual((await SecretVault.open(f.privateRoot)).confirmedHarness(local.harnessId), { digest: updated.digest, meta: updated.target });
+
+  await f.vault.confirmHarness(local.harnessId, old.digest, old.target);
+  const next = await executable(join(f.root, "manual-entry"));
+  await f.register(next);
+  assert.equal((await f.preview()).approvalState, "changed");
+  await assert.rejects(f.open(), failed);
+  assert.equal(f.vault.confirmedHarness(local.harnessId)?.digest, old.digest);
+});
+
+test("versioned renewal persists the newest same-source signed executable after the old file is removed", async t => {
+  const f = await fixture(t), id = local.harnessId;
+  const path = (version: string) => claudePath(f.root, version);
+  const old = await executable(path("2.1.345"), "version 345");
+  const downgrade = await executable(path("2.1.344"));
+  const lower = await executable(path("2.1.350"));
+  const current = await executable(path("2.1.353"), "version 353");
+  const wrongSigner = await executable(path("2.1.360"));
+  const crossSource = await executable(claudePath(join(f.root, "different-source"), "2.1.400"));
+  f.setSignature(wrongSigner, { status: "verified", signature: { ...signature, identifier: "com.example.other" } });
+  await f.register(old);
+  await writeResource(f.home, "harness", id, { label: "Pinned harness" });
+  await f.confirm();
+  const oldDigest = f.vault.confirmedHarness(id)?.digest;
+  await unlink(old);
+  f.adapter.discover = async () => [downgrade, crossSource].map(entry => candidate(f.adapter, entry));
+  assert.equal((await f.list()).harnesses[0]?.approvalState, "changed");
+  const file = join(f.home, "harnesses", `${id}.json`);
+  f.adapter.discover = async () => [lower, crossSource, current, wrongSigner].map(entry => candidate(f.adapter, entry));
+
+  const fault = t.mock.method(f.vault, "confirmHarness", async () => { throw new Error("Vault write failed"); });
+  assert.equal((await f.list()).harnesses[0]?.approvalState, "changed");
+  assert.equal(JSON.parse(await readFile(file, "utf8")).entryPath, old);
+  assert.equal(f.vault.confirmedHarness(id)?.digest, oldDigest);
+  fault.mock.restore();
+
+  const [first, second] = await Promise.all([f.list(), f.list()]);
+  for (const listed of [first, second]) {
+    const row = listed.harnesses[0];
+    assert.deepEqual([row?.available, row?.approvalState, row?.entryPath, row?.resolvedEntry], [true, "granted", current, current]);
+  }
+  const { entryPath, label } = JSON.parse(await readFile(file, "utf8"));
+  assert.deepEqual([entryPath, label], [current, "Pinned harness"]);
+  const approved = (await SecretVault.open(f.privateRoot)).confirmedHarness(id);
+  assert.notEqual(approved?.digest, oldDigest);
+  assert.deepEqual(approved?.meta, { ...approved?.meta, entryPath: current, resolvedEntry: current,
+    binarySha256: await hashFileSha256(current), codeSignature: signature });
+  await f.close((await f.open()).id);
+  assert.equal(f.adapter.opened.at(-1)?.entryPath, current);
 });
 
 test("probing models and launching sessions use the confirmed executable", async t => {
@@ -310,7 +427,6 @@ test("probing models and launching sessions use the confirmed executable", async
   await f.register(link);
   await f.confirm();
   const renewed = await executable(join(f.root, "renewed")), alternate = await executable(join(f.root, "alternate"));
-  f.adapter.discover = async () => [candidate(f.adapter, renewed)];
   f.beforeNextResolution(async () => {
     await unlink(link);
     await symlink(renewed, link, "file");

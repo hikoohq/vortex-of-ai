@@ -113,6 +113,7 @@ export interface AcpStdioSessionOptions {
   initialCommands?: readonly HarnessNativeCommand[];
   pendingSystemPrompt?: string;
   usingGateway?: boolean;
+  blockingToolWarnDelayMs?: number;
   permissionPolicy?: "reject" | "allow-once";
   approvePermissionOnce?: (params: Record<string, unknown>) => boolean;
   readHistory?: (options: HarnessHistoryOptions & { nativeSessionId: string }) => Promise<HarnessHistoryResult>;
@@ -585,6 +586,62 @@ export class AcpTurnStream {
   }
 }
 
+export const ACP_BLOCKING_TOOL_WARN_DELAY_MS = 1_500;
+export type AcpBlockingToolKind = "question" | "schedule";
+
+export function classifyAcpBlockingTool(name: string, rawInput?: unknown): AcpBlockingToolKind | undefined {
+  const toolName = name.trim();
+  if (/^mcp__/i.test(toolName)) return;
+  if (/(?:^|[:./])(?:ask_question|AskUserQuestion)$/i.test(toolName)) return "question";
+  if (!/(?:^|[:./])(?:schedule|CronCreate|ScheduleWakeup)$/i.test(toolName)) return;
+  if (/(?:^|[:./])schedule$/i.test(toolName)) {
+    if (typeof rawInput === "string") {
+      try { rawInput = JSON.parse(rawInput); } catch { rawInput = undefined; }
+    }
+    const input = asRecord(rawInput);
+    if (input?.IsDaemon === true || input?.isDaemon === true) return;
+  }
+  return "schedule";
+}
+
+export class AcpBlockingToolWatchdog {
+  private readonly calls = new Map<string, NodeJS.Timeout | undefined>();
+
+  constructor(
+    private readonly emit: (event: HarnessTurnEvent) => void,
+    private readonly clientName: string,
+    private readonly delayMs = ACP_BLOCKING_TOOL_WARN_DELAY_MS,
+  ) {}
+
+  observeToolUpdate({ messageId, callId, name, status, rawInput }: {
+    messageId: string; callId?: string; name: string; status: string; rawInput?: unknown;
+  }): void {
+    const key = callId ?? name;
+    const kind = classifyAcpBlockingTool(name, rawInput);
+    if (!kind || (status !== "pending" && status !== "running")) {
+      const timer = this.calls.get(key);
+      if (timer) {
+        clearTimeout(timer);
+        this.calls.delete(key);
+      }
+      return;
+    }
+    if (this.calls.has(key)) return;
+    this.calls.set(key, setTimeout(() => {
+      this.calls.set(key, undefined);
+      const text = kind === "question"
+        ? `${this.clientName} 正在等待交互式提问（${name}）的答复。请在 Hikoo 中断本轮后改用纯文本回复或已挂载的 ask_user。`
+        : `${this.clientName} 正在等待引擎私有定时工具（${name}），可能阻塞当前回合。请中断本轮并改用 Hikoo 原生定时工具（schedule_task）或直接结束本轮等待唤醒。`;
+      this.emit({ type: "notice", messageId, level: "warn", text });
+    }, this.delayMs).unref());
+  }
+
+  clear(): void {
+    for (const timer of this.calls.values()) clearTimeout(timer);
+    this.calls.clear();
+  }
+}
+
 function transcriptPartBytes(parts: readonly HarnessMessagePart[]): number {
   let bytes = 0;
   for (const part of parts) {
@@ -747,6 +804,7 @@ export class AcpStdioSession implements HarnessSession {
   private readonly transcript: HarnessMessage[] = [];
   private transcriptBytes = 0;
   private readonly toolCallNames = new Map<string, string>();
+  private readonly blockingTools: AcpBlockingToolWatchdog;
   private nextHistorySeq = 0;
   private activeTurn?: ActiveTurn;
   private pendingSystemPrompt?: string;
@@ -765,6 +823,7 @@ export class AcpStdioSession implements HarnessSession {
     this.targetId = options.targetId;
     this.connection = options.connection;
     this.nativeSessionId = options.nativeSessionId;
+    this.blockingTools = new AcpBlockingToolWatchdog(event => this.emit(event), options.label, options.blockingToolWarnDelayMs);
     this.usingGateway = Boolean(options.usingGateway);
     this.readHistoryFn = options.readHistory;
     this.lastCommands = options.initialCommands;
@@ -839,6 +898,7 @@ export class AcpStdioSession implements HarnessSession {
           this.activeTurn.lastDeltaAt = now;
         }
       }
+      const turn = this.activeTurn;
       if (update.sessionUpdate === "tool_call" || update.sessionUpdate === "tool_call_update") {
         const callId = asString(update.toolCallId);
         const meta = asRecord(update._meta);
@@ -846,10 +906,18 @@ export class AcpStdioSession implements HarnessSession {
           asString(meta?.toolName) ??
           asString(meta?.["codebuddy.ai/toolName"]) ??
           asString(update.name) ??
+          (update.sessionUpdate === "tool_call_update" && callId ? this.toolCallNames.get(callId) : undefined) ??
           asString(update.title);
-        if (callId && name) this.toolCallNames.set(callId, name);
+        if (turn && callId && name) this.toolCallNames.set(callId, name);
+        turn?.stream.update(update);
+        const tool = callId && turn?.stream.tools.get(callId);
+        if (turn && tool && !this.closing && !this.connection.peer.isClosed) {
+          this.blockingTools.observeToolUpdate({ messageId: turn.messageId, callId, name: name ?? tool.name,
+            status: tool.status ?? "pending", rawInput: tool.input });
+        }
+        return;
       }
-      this.activeTurn?.stream.update(update);
+      turn?.stream.update(update);
     });
 
     const policy = options.permissionPolicy ?? "reject";
@@ -889,6 +957,7 @@ export class AcpStdioSession implements HarnessSession {
     });
 
     this.connection.peer.onClose((error) => {
+      this.blockingTools.clear();
       this.flushMetrics();
       const reason = this.closing
         ? undefined
@@ -1067,6 +1136,8 @@ export class AcpStdioSession implements HarnessSession {
       throw classified;
     } finally {
       options.signal?.removeEventListener("abort", onAbort);
+      this.blockingTools.clear();
+      this.toolCallNames.clear();
       this.activeTurn = undefined;
     }
   }
@@ -1147,6 +1218,7 @@ export class AcpStdioSession implements HarnessSession {
 
   private async closeConnection(): Promise<void> {
     const { peer, closeSession, stop } = this.connection;
+    this.blockingTools.clear();
     try {
       if (!peer.isClosed && closeSession) {
         await peer.call("session/close", { sessionId: this.nativeSessionId }, 3_000);

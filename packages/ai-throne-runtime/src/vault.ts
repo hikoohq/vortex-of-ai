@@ -10,6 +10,7 @@ import {
 import { parseWithSchema, readJsonFile, SerialQueue, hikooIdSchema, writeJsonAtomic, z } from "@hikoo-core/ai-tide-core";
 import type { ProxyAuthCredentials } from "@hikoo-core/ai-tide-core/net";
 import { checkId, configDigest } from "@hikoo-core/ai-scroll-spec";
+import type { BinaryCodeSignature } from "./harness-signature.js";
 import { privateKey } from "./local-security.js";
 
 type OAuthScope = "identity" | "gateway" | "host" | "market";
@@ -49,11 +50,21 @@ export interface ConfirmedHarnessMeta {
   provider: string;
   entryPath: string;
   resolvedEntry: string;
+  binarySha256?: string;
+  codeSignature?: BinaryCodeSignature;
+}
+
+export function legacyHarnessDigest({ targetId, provider, entryPath, resolvedEntry }: ConfirmedHarnessMeta): string {
+  return configDigest({ targetId, provider, entryPath, resolvedEntry });
 }
 
 function validHarnessMeta(meta: ConfirmedHarnessMeta | undefined, digest: string): meta is ConfirmedHarnessMeta {
   return !!meta && typeof meta.targetId === "string" && !!meta.targetId && typeof meta.provider === "string" && !!meta.provider &&
     [meta.entryPath, meta.resolvedEntry].every(path => typeof path === "string" && isAbsolute(path) && !path.includes("\0")) &&
+    (meta.binarySha256 === undefined || (typeof meta.binarySha256 === "string" && /^[a-f0-9]{64}$/.test(meta.binarySha256))) &&
+    (meta.codeSignature === undefined || (!!meta.binarySha256 && meta.codeSignature?.platform === "darwin" &&
+      meta.codeSignature.scheme === "apple-codesign" && typeof meta.codeSignature.identifier === "string" && !!meta.codeSignature.identifier &&
+      typeof meta.codeSignature.teamIdentifier === "string" && !!meta.codeSignature.teamIdentifier)) &&
     configDigest(meta) === digest;
 }
 
@@ -329,7 +340,7 @@ export class SecretVault {
     const digest = this.state.confirmed[key];
     if (typeof digest !== "string") return undefined;
     const meta = this.state.confirmedHarnessMeta?.[key];
-    return { digest, meta: validHarnessMeta(meta, digest) ? { ...meta } : undefined };
+    return { digest, meta: validHarnessMeta(meta, digest) ? structuredClone(meta) : undefined };
   }
   legacyHarnessConfirmationState(id: string, digest?: string) {
     if (this.state.revokedLegacyHarnesses?.[id] === true) return "pending";
@@ -340,18 +351,18 @@ export class SecretVault {
     return this.mutate(s => {
       if (expectedPreviousDigest !== undefined && s.confirmed[key] !== expectedPreviousDigest) return false;
       s.confirmed[key] = digest;
-      (s.confirmedHarnessMeta ??= {})[key] = { ...meta };
+      (s.confirmedHarnessMeta ??= {})[key] = structuredClone(meta);
       if (s.revokedLegacyHarnesses) delete s.revokedLegacyHarnesses[id];
-      if (s.confirmed[legacy] === digest) delete s.confirmed[legacy];
+      if (s.confirmed[legacy] === legacyHarnessDigest(meta)) delete s.confirmed[legacy];
       return true;
     });
   }
   migrateLegacyHarness(id: string, digest: string, meta: ConfirmedHarnessMeta) {
     const key = harnessConfirmationKey(id), legacy = legacyHarnessConfirmationKey(id);
     return this.mutate(s => {
-      if (s.revokedLegacyHarnesses?.[id] === true || Object.hasOwn(s.confirmed, key) || s.confirmed[legacy] !== digest) return false;
+      if (s.revokedLegacyHarnesses?.[id] === true || Object.hasOwn(s.confirmed, key) || s.confirmed[legacy] !== legacyHarnessDigest(meta)) return false;
       s.confirmed[key] = digest;
-      (s.confirmedHarnessMeta ??= {})[key] = { ...meta };
+      (s.confirmedHarnessMeta ??= {})[key] = structuredClone(meta);
       delete s.confirmed[legacy];
       return true;
     });

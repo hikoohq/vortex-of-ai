@@ -7,7 +7,7 @@ import type { ChaseRuntime } from "@hikoo-core/ai-chase-runtime";
 import { checkId, directories, normalizeUserTags, parseHarnessDefault, parseJson, readCatalog, readHarnessNativeLinks, readResource,
   readUserTagsFile, removeResource, resolveResourceUserTags, writeResource, type Catalog, type Harness } from "@hikoo-core/ai-scroll-spec";
 import { nonEmptyStringSchema, parseWithSchema, readJsonFile, SerialQueue, hikooIdSchema, z } from "@hikoo-core/ai-tide-core";
-import { legacyHarnessConfirmationKey, type SecretVault } from "./vault.js";
+import { legacyHarnessConfirmationKey, legacyHarnessDigest, type SecretVault } from "./vault.js";
 import { invalidateHarnessCapabilities, readHarnessCapabilities, rememberHarnessCapabilities,
   reportedHarnessCapabilities } from "./harness-capabilities.js";
 import { HarnessNative } from "./harness-native.js";
@@ -165,12 +165,16 @@ export class Harnesses {
       nativeExtensions: harness.nativeExtensions !== false, shareNativeAssets: harness.shareNativeAssets !== false,
       isolatedProfile: this.chase.adapters.get(targetId)?.capabilities.isolatedProfile === true, ...(nativeSummary && { nativeSummary }) };
     try {
-      await validateEntryPath(entryPath);
-      const { approvalState, digest, target, previousResolvedEntry, previousTargetId } = await this.preview(harness, allowAutoRenew);
+      const preview = allowAutoRenew ? await this.preview(harness, true).catch(async error => {
+        await validateEntryPath(entryPath);
+        throw error;
+      }) : undefined;
+      await validateEntryPath(preview?.target.entryPath ?? entryPath);
+      const { approvalState, digest, target, previousResolvedEntry, previousTargetId } = preview ?? await this.preview(harness, false);
       const adapter = this.chase.adapters.get(targetId);
       const capabilities = adapter && await readHarnessCapabilities(adapter, target.resolvedEntry, approvalState === "granted");
       return {
-        ...entry, available: true as const, granted: approvalState === "granted", approvalState, digest,
+        ...entry, entryPath: target.entryPath, available: true as const, granted: approvalState === "granted", approvalState, digest,
         ...(capabilities && { capabilities }),
         resolvedEntry: target.resolvedEntry, ...(previousResolvedEntry !== undefined && { previousResolvedEntry, previousTargetId }),
       };
@@ -237,6 +241,12 @@ export class Harnesses {
     return bound;
   }
 
+  private async legacyDigest(harness: HarnessRegistration, bound?: HarnessBinding) {
+    if (this.vault.confirmationState(legacyHarnessConfirmationKey(harness.id)) === "pending") return;
+    const target = (bound ?? await this.bind(harness).catch(() => undefined))?.target;
+    return target && legacyHarnessDigest(target);
+  }
+
   save(raw: Record<string, unknown>) {
     return this.writes.run(async () => {
       const input = parseWithSchema(saveSchema, raw, "harnesses.save");
@@ -276,8 +286,7 @@ export class Harnesses {
       const bound = await this.bindForSave(registration, input);
       // An interrupted removal can leave an approval without a registration.
       if (!exists) {
-        const hasLegacy = this.vault.confirmationState(legacyHarnessConfirmationKey(id)) !== "pending";
-        const legacyDigest = hasLegacy ? bound?.digest ?? (await this.bind(registration).catch(() => undefined))?.digest : undefined;
+        const legacyDigest = await this.legacyDigest(registration, bound);
         if (legacyDigest || this.vault.confirmedHarness(id)) await this.vault.forgetHarness(id, legacyDigest);
       }
       const commit = () => writeResource(this.home, "harness", id, patch, { createOnly: !exists });
@@ -303,8 +312,7 @@ export class Harnesses {
     return this.writes.run(async () => {
       const identities = await readIdentityReferences(this.home, await readCatalog(this.home, ["identity"]));
       const harness = await this.read(id).catch(() => undefined);
-      const legacyDigest = this.vault.confirmationState(legacyHarnessConfirmationKey(id)) === "pending" ? undefined
-        : (harness && await this.bind(harness).catch(() => undefined))?.digest;
+      const legacyDigest = harness && await this.legacyDigest(harness);
       const removed = await removeResource(this.home, "harness", id);
       if (harness) await this.invalidateCapabilities(harness);
       await this.vault.forgetHarness(id, legacyDigest);

@@ -2,9 +2,11 @@ import { constants, type BigIntStats } from "node:fs";
 import { access, lstat, realpath, stat } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { dirname, isAbsolute, join } from "node:path";
-import type { HarnessAdapter, HarnessInstallation } from "@hikoo-core/ai-law-contracts";
+import semver from "semver";
+import { classifyHarnessInstallSource, type HarnessAdapter, type HarnessInstallation } from "@hikoo-core/ai-law-contracts";
 import { configDigest, type Harness } from "@hikoo-core/ai-scroll-spec";
 import { isExecutableFile, isPathWithin } from "@hikoo-core/ai-tide-core";
+import type { BinaryCodeSignature, BinaryTrustInfo } from "./harness-signature.js";
 import { harnessConfirmationKey, type ConfirmedHarnessMeta, type SecretVault } from "./vault.js";
 
 export type HarnessRegistration = Pick<Harness, "id" | "entryPath" | "targetId">;
@@ -28,9 +30,30 @@ export function matchesHarnessAdapter(adapter: HarnessAdapter, item: HarnessInst
   return item?.targetId === adapter.targetId && item.kind === adapter.kind && typeof item.entryPath === "string";
 }
 
-export function bindHarness(harness: HarnessRegistration, resolvedEntry: string, provider: string) {
-  const target: ConfirmedHarnessMeta = { entryPath: harness.entryPath, resolvedEntry, targetId: harness.targetId, provider };
+export function bindHarness(harness: HarnessRegistration, resolvedEntry: string, provider: string, trust?: BinaryTrustInfo) {
+  const target: ConfirmedHarnessMeta = { entryPath: harness.entryPath, resolvedEntry, targetId: harness.targetId, provider,
+    ...(trust?.sha256 && { binarySha256: trust.sha256 }),
+    ...(trust?.sha256 && trust.signature.status === "verified" && { codeSignature: trust.signature.signature }) };
   return { target, digest: configDigest(target), key: harnessConfirmationKey(harness.id) };
+}
+
+export function matchesCodeSignature(prev?: BinaryCodeSignature, next?: BinaryCodeSignature): boolean {
+  return !!prev && !!next && prev.platform === next.platform && prev.scheme === next.scheme &&
+    prev.teamIdentifier === next.teamIdentifier && prev.identifier === next.identifier;
+}
+
+export function versionedHarnessPath(path: string): { root: string; version: string } | undefined {
+  const match = /^(.*)[\\/](v?\d+\.\d+\.\d+(?:[-+][^\\/]+)?)[\\/].+$/.exec(path);
+  if (!match) return;
+  const version = semver.valid(match[2]);
+  if (version) return { root: match[1], version };
+}
+
+export function isSameInstallSource(oldEntryPath: string, newEntryPath: string): boolean {
+  const oldVersion = versionedHarnessPath(oldEntryPath);
+  if (oldVersion) return versionedHarnessPath(newEntryPath)?.root === oldVersion.root;
+  const oldSource = classifyHarnessInstallSource(oldEntryPath), newSource = classifyHarnessInstallSource(newEntryPath);
+  return oldSource.originKind === newSource.originKind && !!oldSource.sourceLabel && oldSource.sourceLabel === newSource.sourceLabel;
 }
 
 export type HarnessBinding = ReturnType<typeof bindHarness>;
@@ -62,7 +85,7 @@ const absolutePath = (path: string) => isAbsolute(path) && !path.includes("\0");
 const containmentPath = (path: string) => process.platform === "darwin" ? path.normalize("NFC").toLowerCase() : path;
 
 export async function safeHarnessFile(entryPath: string, { root, entry }: ResolvedEntry,
-  adapter: HarnessAdapter, blocked: readonly string[]): Promise<Pick<BigIntStats, "dev" | "ino"> | undefined> {
+  adapter: HarnessAdapter, blocked: readonly string[]): Promise<Pick<BigIntStats, "dev" | "ino" | "size" | "mtimeNs" | "ctimeNs"> | undefined> {
   if (![entryPath, root, entry].every(absolutePath)) return;
   try {
     const parent = dirname(entryPath), resolvedParent = await realpath(parent);
@@ -97,6 +120,7 @@ export async function safeHarnessFile(entryPath: string, { root, entry }: Resolv
         }
       }
     }
-    return { dev: file.dev, ino: file.ino };
+    const { dev, ino, size, mtimeNs, ctimeNs } = file;
+    return { dev, ino, size, mtimeNs, ctimeNs };
   } catch { return undefined; }
 }

@@ -1,5 +1,6 @@
 import { realpath, rm } from "node:fs/promises";
 import { isAbsolute, join, resolve } from "node:path";
+import semver from "semver";
 import {
   DETAIL_CODES, QUOTA_AUTO_REFRESH_OFFLINE_MS, QUOTA_AUTO_REFRESH_ONLINE_MS, callerKey, classifyQuotaState,
   failedPrecondition,
@@ -57,6 +58,7 @@ import {
   removeResource,
   resolveTools,
   string as nonEmptyString,
+  writeResource,
   type Binding,
   type Harness,
   type Mcp,
@@ -66,7 +68,7 @@ import {
 import type { ChaseRuntime, SessionPlan } from "@hikoo-core/ai-chase-runtime";
 import { findPathExecutables, isExecutableFile, KeyedSerialQueue, nonEmptyStringSchema, parseWithSchema, readJsonFile, redactSecrets, SerialQueue, hikooIdSchema, writeJsonAtomic, z } from "@hikoo-core/ai-tide-core";
 import { checkMcp } from "./mcp-check.js";
-import { gatewayCommitSchema, SecretVault } from "./vault.js";
+import { gatewayCommitSchema, legacyHarnessDigest, SecretVault, type ConfirmedHarnessMeta } from "./vault.js";
 import { MemberKeys } from "./member-keys.js";
 import { SessionPlanner, type PluginLease } from "./sessions.js";
 import { registeredWorkspace } from "./session-records.js";
@@ -80,8 +82,11 @@ import { Locations } from "./locations.js";
 import { WorkspaceLocations, type WorkspaceDesktopServices } from "./workspace-locations.js";
 import { checkRunRoot } from "./material-root.js";
 import { Harnesses } from "./harnesses.js";
-import { bindHarness, harnessApproval, matchesHarnessAdapter, resolveHarnessEntry, safeHarnessFile, untrustedHarnessDirectories,
-  type HarnessApproval, type HarnessBinding, type HarnessPreview, type HarnessRegistration } from "./harness-trust.js";
+import { invalidateHarnessCapabilities } from "./harness-capabilities.js";
+import { hashFileSha256, inspectBinaryTrust } from "./harness-signature.js";
+import { bindHarness, harnessApproval, isSameInstallSource, matchesCodeSignature, matchesHarnessAdapter, resolveHarnessEntry,
+  safeHarnessFile, untrustedHarnessDirectories, versionedHarnessPath,
+  type HarnessBinding, type HarnessPreview, type HarnessRegistration } from "./harness-trust.js";
 import { importAvatar } from "./avatars.js";
 import { NetworkService } from "./network-service.js";
 import { UserTagsService } from "./user-tags-service.js";
@@ -160,8 +165,17 @@ function declaredMcpSecretKeys({ config }: Mcp) {
 }
 
 type Destination = { harness: Harness; entry: string; provider: string };
-type HarnessDestination = Destination & { root: string; adapter: HarnessAdapter };
+type HarnessDestination<T extends HarnessRegistration = Harness> = { harness: T; entry: string; root: string; provider: string; adapter: HarnessAdapter };
+type SafeHarnessFile = NonNullable<Awaited<ReturnType<typeof safeHarnessFile>>>;
 type VerifyOfficialAdapter = (targetId: string, provider: string, adapter: HarnessAdapter) => Promise<boolean> | boolean;
+
+function sameOrNewerHarnessEntry(previous: string, current: string): boolean {
+  if (previous === current) return true;
+  if (!isSameInstallSource(previous, current)) return false;
+  const version = versionedHarnessPath(previous)?.version;
+  const next = versionedHarnessPath(current)?.version;
+  return !version || (!!next && semver.gte(next, version));
+}
 interface RunRecord {
   callerId: string;
   owner: { ref: string; label: string };
@@ -215,7 +229,9 @@ export class OpenResources {
   private readonly adapterFor: (target: string) => HarnessAdapter;
   private readonly authority: CoreAuthority;
   private readonly isVerifiedOfficialAdapter: VerifyOfficialAdapter;
+  private readonly inspectBinaryTrust: typeof inspectBinaryTrust;
   private readonly untrustedHarnessRoots: readonly string[];
+  private readonly resourceChanged: (event: { kind: string; id?: string }) => void;
   private readonly harnessDiscoveries = new WeakMap<HarnessAdapter, Promise<HarnessInstallation[]>>();
   private readonly discoveredModelsByTarget = new Map<string, readonly HarnessModelCatalogEntry[]>();
   private readonly modelQuotaBucketCache = new WeakMap<HarnessAdapter, Map<string, readonly string[] | undefined>>();
@@ -232,6 +248,7 @@ export class OpenResources {
       nativeUsage?: NativeUsageReader;
       authority?: CoreAuthority;
       isVerifiedOfficialAdapter?: VerifyOfficialAdapter;
+      inspectBinaryTrust?: typeof inspectBinaryTrust;
       untrustedHarnessDirectories?: readonly string[];
       memberOwner(caller: RpcCallContext): string;
       hostMcpStatus?(): { items: HostMcpStaleStatus[] };
@@ -259,9 +276,10 @@ export class OpenResources {
     this.adapterFor = services.adapterFor;
     this.authority = services.authority ?? { isOfficial: () => false, hasPrivilege: () => false };
     this.isVerifiedOfficialAdapter = services.isVerifiedOfficialAdapter ?? (() => false);
+    this.inspectBinaryTrust = services.inspectBinaryTrust ?? inspectBinaryTrust;
     this.untrustedHarnessRoots = services.untrustedHarnessDirectories ?? untrustedHarnessDirectories(home);
     this.catalog = new CatalogCache(home);
-    const changed = (event: { kind: string; id?: string }) => {
+    const changed = this.resourceChanged = (event: { kind: string; id?: string }) => {
       this.catalog.invalidate(event.kind, event.id);
       services.openDataChanged?.(event);
     };
@@ -292,7 +310,7 @@ export class OpenResources {
     this.harnesses = new Harnesses(home, vault, this.tags, (harness, allowAutoRenew) => this.previewHarness(harness, allowAutoRenew),
       async harness => {
         const { entry, provider } = await this.harnessDestination(harness);
-        return bindHarness(harness, entry, provider);
+        return bindHarness(harness, entry, provider, await this.inspectBinaryTrust(entry));
       }, services.chase, services.adaptersReady, changed,
       id => this.cachedQuota("harness", id), id => this.clearQuota("harness", id));
     this.delegateSecretary = services.delegateSecretary;
@@ -459,15 +477,24 @@ export class OpenResources {
     await this.persistRuns();
     await this.network.recover();
   }
-  private async harnessDestination<T extends HarnessRegistration>(harness: T, { resume = false, requireExecutable = true } = {}) {
+  private async harnessDestination<T extends HarnessRegistration>(harness: T, { resume = false, requireExecutable = true,
+    allowAutoRenew = false } = {}): Promise<HarnessDestination<T> | HarnessDestination> {
     if (!isAbsolute(harness.entryPath)) throw invalidArgument("Harness entryPath must be absolute.");
     const provider = await this.providerFor(harness.targetId);
     const adapter = this.adapterFor(harness.targetId);
-    const { root, entry } = await resolveHarnessEntry(harness.entryPath, adapter).catch((error: unknown) => {
+    let resolved: Awaited<ReturnType<typeof resolveHarnessEntry>>;
+    try {
+      resolved = await resolveHarnessEntry(harness.entryPath, adapter);
+    } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+      if (allowAutoRenew) {
+        const renewed = await this.renewMissingHarness(harness, provider, adapter).catch(() => undefined);
+        if (renewed) return renewed;
+      }
       throw failedPrecondition(resume ? "The original Harness installation was removed." : "The Harness entry file does not exist. Reinstall the CLI or update the Harness entry.",
         resume ? { code: DETAIL_CODES.LOCATION_REMOVED } : { harnessId: harness.id, entryPath: harness.entryPath });
-    });
+    }
+    const { root, entry } = resolved;
     if (requireExecutable && adapter.kind === "cli" && !(await isExecutableFile(entry))) {
       throw failedPrecondition("The Harness entry is not an executable file.", {
         code: DETAIL_CODES.ENTRY_NOT_EXECUTABLE, harnessId: harness.id, entryPath: harness.entryPath,
@@ -608,77 +635,119 @@ export class OpenResources {
     return work;
   }
 
-  private async renewHarness(d: HarnessDestination, bound: HarnessBinding, previousDigest: string): Promise<HarnessApproval | undefined> {
+  private async renewHarness(d: HarnessDestination<HarnessRegistration>, bound: HarnessBinding, previousDigest: string, file: SafeHarnessFile,
+    previousEntryPath = d.harness.entryPath): Promise<HarnessDestination | undefined> {
     const { harness, entry, adapter, provider } = d;
     const { id, targetId, entryPath } = harness;
-    const verified = () => this.isVerifiedOfficialAdapter(targetId, provider, adapter);
-    if (!await verified()) return;
-    const file = await safeHarnessFile(entryPath, d, adapter, this.untrustedHarnessRoots);
-    if (!file) return;
-
-    const sameFile = async (path: string, resolved: { root: string; entry: string }) => {
-      if (resolved.entry !== entry) return false;
-      const current = await safeHarnessFile(path, resolved, adapter, this.untrustedHarnessRoots);
-      return current?.dev === file.dev && current.ino === file.ino;
-    };
-    let candidate: string | undefined;
-    for (const item of await this.discoverForRenewal(adapter)) {
-      if (!matchesHarnessAdapter(adapter, item) || item.available !== true || !isAbsolute(item.entryPath)) continue;
-      const resolved = await resolveHarnessEntry(item.entryPath, adapter).catch(() => undefined);
-      if (resolved && await sameFile(item.entryPath, resolved)) {
-        candidate = item.entryPath;
-        break;
-      }
-    }
-    if (candidate === undefined) return;
-
     return this.harnesses.withRegistrationLock(async () => {
       const current = await this.readHarness(id);
-      if (current.targetId !== targetId || current.entryPath !== entryPath || !await verified()) return;
-      if (candidate !== entryPath && !await sameFile(candidate, await resolveHarnessEntry(candidate, adapter))) return;
-      const latest = await this.harnessDestination(current);
-      if (latest.provider !== provider || latest.adapter !== adapter || latest.root !== d.root || !await sameFile(entryPath, latest) ||
+      const previous = this.vault.confirmedHarness(id);
+      const renewed = current.entryPath === entryPath && previous?.digest === bound.digest;
+      if (current.targetId !== targetId || (!renewed && (current.entryPath !== previousEntryPath || previous?.digest !== previousDigest)) ||
+          !await this.isVerifiedOfficialAdapter(targetId, provider, adapter)) return;
+
+      const migratePath = current.entryPath !== entryPath;
+      if (migratePath && !await realpath(current.entryPath).then(() => false, (error: NodeJS.ErrnoException) => error.code === "ENOENT")) return;
+      const latest = await this.harnessDestination(migratePath
+        ? { ...current, entryPath, document: { ...current.document, entryPath } } : current);
+      if (latest.provider !== provider || latest.adapter !== adapter || latest.root !== d.root || latest.entry !== entry) return;
+      const sameFile = async () => {
+        const actual = await safeHarnessFile(entryPath, latest, adapter, this.untrustedHarnessRoots);
+        return actual?.dev === file.dev && actual.ino === file.ino && actual.size === file.size &&
+          actual.mtimeNs === file.mtimeNs && actual.ctimeNs === file.ctimeNs;
+      };
+      if (!await sameFile() || await hashFileSha256(entry) !== bound.target.binarySha256 || !await sameFile() ||
           this.chase.adapters.get(targetId) !== adapter) return;
-      await this.vault.confirmHarness(id, bound.digest, bound.target, previousDigest);
-      return harnessApproval(this.vault, id, bound.digest);
+      if (renewed) return latest;
+
+      if (migratePath) await writeResource(this.home, "harness", id, { entryPath });
+      let confirmed = false;
+      try {
+        confirmed = await this.vault.confirmHarness(id, bound.digest, bound.target, previousDigest);
+      } finally {
+        if (migratePath && !confirmed) await writeResource(this.home, "harness", id, { entryPath: current.entryPath });
+      }
+      if (!confirmed) return;
+      if (previous?.meta) invalidateHarnessCapabilities(adapter, previous.meta.resolvedEntry);
+      if (entry !== previous?.meta?.resolvedEntry) invalidateHarnessCapabilities(adapter, entry);
+      this.resourceChanged({ kind: "harness", id });
+      return latest;
     });
+  }
+
+  private async renewMissingHarness(harness: HarnessRegistration, provider: string, adapter: HarnessAdapter) {
+    const { id, targetId, entryPath } = harness;
+    const previous = this.vault.confirmedHarness(id), meta = previous?.meta;
+    const version = versionedHarnessPath(entryPath)?.version;
+    if (!version || !previous || !meta?.codeSignature || meta.entryPath !== entryPath ||
+        meta.targetId !== targetId || meta.provider !== provider || !await this.isVerifiedOfficialAdapter(targetId, provider, adapter)) return;
+
+    const candidates = (await this.discoverForRenewal(adapter)).flatMap(item => {
+      if (!matchesHarnessAdapter(adapter, item) || item.available !== true || !isAbsolute(item.entryPath) ||
+          !isSameInstallSource(entryPath, item.entryPath)) return [];
+      const next = versionedHarnessPath(item.entryPath)?.version;
+      return next && semver.gt(next, version) ? [{ entryPath: item.entryPath, version: next }] : [];
+    }).sort((a, b) => semver.rcompare(a.version, b.version));
+
+    for (const candidate of candidates) {
+      const next = await this.harnessDestination({ ...harness, entryPath: candidate.entryPath }).catch(() => undefined);
+      if (!next || next.adapter !== adapter || next.provider !== provider || !sameOrNewerHarnessEntry(meta.resolvedEntry, next.entry)) continue;
+      const file = await safeHarnessFile(candidate.entryPath, next, adapter, this.untrustedHarnessRoots);
+      if (!file) continue;
+      const trust = await this.inspectBinaryTrust(next.entry).catch(() => undefined);
+      if (!trust?.sha256 || trust.signature.status !== "verified" || !matchesCodeSignature(meta.codeSignature, trust.signature.signature)) continue;
+      const bound = bindHarness(next.harness, next.entry, next.provider, trust);
+      const renewed = await this.renewHarness(next, bound, previous.digest, file, entryPath);
+      if (renewed) return renewed;
+    }
   }
 
   private async evaluateHarnessTrust(d: HarnessDestination, allowAutoRenew: boolean, migrateLegacy = false): Promise<HarnessPreview> {
     const { harness, entry, provider } = d;
-    const bound = bindHarness(harness, entry, provider);
-    const previous = this.vault.confirmedHarness(harness.id);
-    const approval = harnessApproval(this.vault, harness.id, bound.digest, previous);
-    if (migrateLegacy && approval.approvalState === "granted" && !previous) {
-      const migrated = await this.harnesses.withRegistrationLock(async () => {
-        if (this.vault.legacyHarnessConfirmationState(harness.id, bound.digest) !== "granted")
-          return harnessApproval(this.vault, harness.id, bound.digest);
-        const latest = await this.harnessDestination(await this.readHarness(harness.id));
-        if (bindHarness(latest.harness, latest.entry, latest.provider).digest !== bound.digest) {
-          return harnessApproval(this.vault, harness.id);
-        }
-        await this.vault.migrateLegacyHarness(harness.id, bound.digest, bound.target);
-        return harnessApproval(this.vault, harness.id, bound.digest);
+    const { id, entryPath, targetId } = harness;
+    const trust = await this.inspectBinaryTrust(entry);
+    const bound = bindHarness(harness, entry, provider, trust);
+    const previous = this.vault.confirmedHarness(id), meta = previous?.meta;
+    const previousBinding = legacyHarnessDigest(bound.target);
+    const legacy = !previous && this.vault.legacyHarnessConfirmationState(id, previousBinding) === "granted";
+    const backfill = !!meta && meta.binarySha256 === undefined && previous?.digest === previousBinding && bound.digest !== previousBinding;
+    if ((legacy || backfill) && trust.signature.status !== "invalid") {
+      if (legacy ? !migrateLegacy : !allowAutoRenew) return { ...bound, approvalState: "granted" };
+      const approved = await this.harnesses.withRegistrationLock(async () => {
+        const latest = await this.harnessDestination(await this.readHarness(id));
+        if (bindHarness(latest.harness, latest.entry, latest.provider).digest !== previousBinding ||
+            (trust.sha256 && await hashFileSha256(latest.entry) !== trust.sha256)) return false;
+        return legacy ? this.vault.migrateLegacyHarness(id, bound.digest, bound.target)
+          : this.vault.confirmHarness(id, bound.digest, bound.target, previousBinding);
       });
-      return { ...bound, ...migrated };
+      if (approved) return { ...bound, approvalState: "granted" };
     }
-    if (allowAutoRenew && approval.approvalState === "changed" && previous?.meta?.targetId === harness.targetId &&
-        previous.meta.provider === provider) {
-      const renewed = await this.renewHarness(d, bound, previous.digest).catch(() => undefined);
-      if (renewed) return { ...bound, ...renewed };
+
+    const approval = harnessApproval(this.vault, id, bound.digest);
+    if (allowAutoRenew && approval.approvalState === "changed" && previous && meta?.targetId === targetId && meta.provider === provider) {
+      const renewed = await this.renewChangedHarness(d, bound, previous.digest, meta).catch(() => undefined);
+      if (renewed) return { ...bound, approvalState: "granted" };
     }
     return { ...bound, ...approval };
   }
 
+  private async renewChangedHarness(d: HarnessDestination, bound: HarnessBinding, previousDigest: string, meta: ConfirmedHarnessMeta) {
+    const { harness: { targetId, entryPath }, provider, entry, adapter } = d;
+    if (!await this.isVerifiedOfficialAdapter(targetId, provider, adapter) || meta.entryPath !== entryPath ||
+        !matchesCodeSignature(meta.codeSignature, bound.target.codeSignature) || !sameOrNewerHarnessEntry(meta.resolvedEntry, entry)) return;
+    const file = await safeHarnessFile(entryPath, d, adapter, this.untrustedHarnessRoots);
+    if (file) return this.renewHarness(d, bound, previousDigest, file);
+  }
+
   private async previewHarness(harness: Harness, allowAutoRenew: boolean) {
-    return this.evaluateHarnessTrust(await this.harnessDestination(harness), allowAutoRenew, allowAutoRenew);
+    return this.evaluateHarnessTrust(await this.harnessDestination(harness, { allowAutoRenew }), allowAutoRenew, allowAutoRenew);
   }
   async harnessPreview(harnessId: unknown) {
     const preview = await this.previewHarness(await this.readHarness(harnessId), true);
     return { ...preview, granted: preview.approvalState === "granted" };
   }
   private async confirmSession(harness: Harness, tools: ResolvedTool[], resume: boolean) {
-    const d = await this.harnessDestination(harness, { resume });
+    const d = await this.harnessDestination(harness, { resume, allowAutoRenew: true });
     if ((await this.evaluateHarnessTrust(d, true)).approvalState !== "granted")
       throw failedPrecondition("Confirm this Harness target before continuing.", { harnessId: harness.id });
     for (const { tool } of tools) if (tool.kind === "mcp") {
