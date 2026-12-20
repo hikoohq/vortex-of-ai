@@ -5,7 +5,8 @@ import {
   SHELL_BOOKMARK_PAGE_IDS, classifyHarnessInstallSource, disambiguateHarnessInstallations, formatContextWindowTokens,
   formatHarnessInstallName, isEvaluationFeatureEnabled, isHistorianFeatureEnabled, mergeHarnessCapabilities, nameDiscoveredHarnessInstallations,
   isPeriodicQuotaWindow, isValidQuotaBucket, normalizeModelFamilyBucket, projectExpiredPeriodicWindow, projectQuotaSnapshot,
-  quotaAlertDedupKey, quotaScopeKey, registeredHarnessDisplayNames, resolveModelContextWindow, sanitizeUiPreferences, validateAdapterInfo,
+  quotaAlertDedupKey, quotaScopeKey, registeredHarnessDisplayNames, resolveModelContextWindow, resolveSystemLocale,
+  sanitizeUiPreferences, uiPreferencesEqual, validateAdapterInfo,
 } from "@hikoo-core/ai-law-contracts";
 
 test("installation names retain the outer app and the original package or volume source", () => {
@@ -94,6 +95,26 @@ test("deferred slots sit before feedback/settings in canonical bookmarks and sav
     const preferences = sanitizeUiPreferences({ lastPageId, showEvalDistillActions: true });
     assert.equal(preferences.lastPageId, expected);
     assert.equal(preferences.showEvalDistillActions, true);
+  }
+});
+
+test("busy sends default to queue and preserve a valid saved mode", () => {
+  const { busySendMode, ...legacy } = DEFAULT_UI_PREFERENCES;
+  assert.equal(busySendMode, "queue");
+  assert.equal(sanitizeUiPreferences(undefined, legacy).busySendMode, "queue");
+  const saved = sanitizeUiPreferences({ busySendMode: "steer" });
+  assert.equal(sanitizeUiPreferences({ busySendMode: "invalid" }, saved).busySendMode, "steer");
+  const changed = sanitizeUiPreferences({ busySendMode: "interrupt" }, saved);
+  assert.equal(changed.busySendMode, "interrupt");
+  assert.equal(uiPreferencesEqual(saved, changed), false);
+});
+
+test("system languages normalize to Simplified Chinese or English", () => {
+  for (const locale of ["zh", "zh-Hans", " ZH_cn ", "zh_TW.UTF-8"]) {
+    assert.equal(resolveSystemLocale(locale), "zh-CN");
+  }
+  for (const locale of [undefined, "", "C.UTF-8", "ja-JP", "en-US"]) {
+    assert.equal(resolveSystemLocale(locale), "en");
   }
 });
 

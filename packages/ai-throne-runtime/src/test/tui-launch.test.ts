@@ -2,7 +2,7 @@ import { strict as assert } from "node:assert";
 import { lstat, realpath, symlink } from "node:fs/promises";
 import { join } from "node:path";
 import { test } from "node:test";
-import { callerKey, supportsEmbeddedTerminal } from "@hikoo-core/ai-law-contracts";
+import { callerKey, DETAIL_CODES, supportsEmbeddedTerminal } from "@hikoo-core/ai-law-contracts";
 import type {
   HarnessAdapter, HarnessSessionOptions, HarnessTuiConnection, HarnessTuiPrepareOptions, OpenTuiResult,
   PluginManifest, TerminalOpenOptions,
@@ -196,6 +196,21 @@ test("live TUI attachment preserves session restrictions without disclosing the 
   assert.deepEqual([result.mode, result.nativeSessionId], ["attach", active.nativeSessionId]);
   assert.ok(!JSON.stringify(result).includes(connection.env.CONNECTION_KEY));
 });
+
+test("workbench checks the requested directory before examining CLI login",
+  { skip: !supportsEmbeddedTerminal(process.platform) }, async t => {
+    const f = await setupSessions(t, undefined, undefined, "fixture-cli");
+    await f.confirm();
+    f.adapter.login = "logged-out";
+    const login = t.mock.method(f.adapter, "loginStatus");
+    const open = (cwd: string) => f.core("sessions.openTui", { surface: "workbench", harness: "local", cwd });
+    await assert.rejects(open(join(f.root, "missing")), {
+      code: "FAILED_PRECONDITION", details: { code: DETAIL_CODES.LOCATION_REMOVED },
+    });
+    assert.equal(login.mock.callCount(), 0);
+    await assert.rejects(open(f.root), { code: "FAILED_PRECONDITION", details: { code: DETAIL_CODES.LOGIN_REQUIRED } });
+    assert.equal(login.mock.callCount(), 1);
+  });
 
 test("TUI uses the new account profile and records a successor when the pool winner changes",
   { skip: !supportsEmbeddedTerminal(process.platform) }, async t => {

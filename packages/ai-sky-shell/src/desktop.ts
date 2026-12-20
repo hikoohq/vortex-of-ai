@@ -1,6 +1,9 @@
-import { mkdirSync, realpathSync } from "node:fs";
+import { execFile } from "node:child_process";
+import { constants as fsConstants, mkdirSync, realpathSync } from "node:fs";
+import { access, readFile, realpath, stat } from "node:fs/promises";
 import { isAbsolute, join } from "node:path";
-import { DETAIL_CODES, HOST_PREFERENCES_CHANGED_EVENT, invalidArgument, isValidPluginId, notFound, notSupported, unavailable, type UiPreferences } from "@hikoo-core/ai-law-contracts";
+import { promisify } from "node:util";
+import { busy, DETAIL_CODES, HOST_PREFERENCES_CHANGED_EVENT, invalidArgument, isValidPluginId, notFound, notSupported, resolveSystemLocale, unavailable } from "@hikoo-core/ai-law-contracts";
 import { resolveHikooHome, verifyWorkspacePath } from "@hikoo-core/ai-scroll-spec";
 import { configureProcessLogFile, servicePaths, setProcessLogBatching } from "@hikoo-core/ai-throne-runtime";
 import {
@@ -12,13 +15,18 @@ import {
   HIKOO_PROTOCOL_SCHEME,
   type MarketDeepLink,
 } from "./deep-link.js";
+import { extractMacosAppBundlePath } from "./macos-app-location.js";
 import { PreferencesStore, validateWorkspaceDirectoryPatch } from "./preferences.js";
 import { prepareSkyProtocol } from "./protocol.js";
 import { invalidatePluginPages, type SkyThrone } from "./plugin-page.js";
 import { launchSkyShell, type LaunchSkyShellOptions, type SkyShellInstance } from "./shell.js";
+import { compareSemver, installMacosDmgUpdate, isValidFullSemver, verifyMacosUpdateBundle } from "./update-service.js";
 import { logShell, watchAppProcesses } from "./watchdog.js";
 
-export interface SkyDesktopOptions extends Omit<LaunchSkyShellOptions, "preferences" | "userDataDir" | "hikooHome" | "avatarsDir" | "openTool" | "closeTool" | "emitMainEvent" | "throne"> {
+const execFileAsync = promisify(execFile);
+export const VERSION_HANDOFF_FLAG = "--hikoo-version-handoff";
+
+export interface SkyDesktopOptions extends Omit<LaunchSkyShellOptions, "preferences" | "userDataDir" | "hikooHome" | "avatarsDir" | "openTool" | "closeTool" | "emitMainEvent" | "throne" | "installAndRestart" | "quitForInstaller"> {
   home?: string;
   /** Default standalone plugin ID opened instead of the main host window. */
   defaultTool?: string;
@@ -32,6 +40,10 @@ export interface SkyDesktopOptions extends Omit<LaunchSkyShellOptions, "preferen
   registerProtocol?: boolean;
   /** Internal/test override for launching a window shell instance. */
   launchShell?: typeof launchSkyShell;
+  /** Internal/test override for relaunching a validated second instance. */
+  handoffToNewerInstance?: (execPath: string, args: string[]) => void | Promise<void>;
+  /** Lets the old background service drain before the new desktop connects. */
+  finishVersionHandoff?: () => Promise<void>;
 }
 export interface SkyDesktop {
   openTool(pluginId: string): Promise<SkyShellInstance>;
@@ -92,11 +104,15 @@ export async function launchSkyDesktop(options: SkyDesktopOptions): Promise<SkyD
   mkdirSync(dataDir, { recursive: true, mode: 0o700 });
   mkdirSync(avatarsDir, { recursive: true, mode: 0o700 });
   app.setPath("userData", dataDir);
-  if (!app.requestSingleInstanceLock({
+  const appVersion = options.appVersion ?? app.getVersion();
+  const lockData = {
     tool: initialTool ?? null,
     background,
+    appVersion,
+    execPath: process.execPath,
     ...(initialDeepLink ? { deepLinkUrl: initialDeepLink } : {}),
-  })) {
+  };
+  if (!app.requestSingleInstanceLock(lockData)) {
     app.quit();
     return;
   }
@@ -117,18 +133,88 @@ export async function launchSkyDesktop(options: SkyDesktopOptions): Promise<SkyD
   }).catch((error) => console.error("[sky:desktop] Could not open the shell log:", error));
   watchAppProcesses(app);
   const hostCaller = { callerKind: "host", callerId: "host", windowKind: "host" } as const;
-  const isObject = (value: unknown): value is Partial<UiPreferences> =>
+  const isObject = (value: unknown): value is Record<string, unknown> =>
     Boolean(value && typeof value === "object" && !Array.isArray(value));
+  const currentBundle = process.platform === "darwin" && app.isPackaged
+    ? extractMacosAppBundlePath(process.execPath) : undefined;
+  const relaunchArgs = [...argv.slice(1).filter(arg => !["--background", VERSION_HANDOFF_FLAG].includes(arg) && !arg.startsWith("-psn_")),
+    VERSION_HANDOFF_FLAG];
+  function quitAfterHandoff() {
+    setImmediate(() => app.quit());
+  }
+  let handingOff = false;
+  let applyingUpdate = false;
+  async function finishVersionHandoff() {
+    try { await options.finishVersionHandoff?.(); }
+    catch (error) { logShell("warn", `could not stop the previous background service: ${String(error)}`); }
+  }
+  async function launchAfterUnlock(launchNext: () => void | Promise<void>) {
+    if (handingOff) throw busy("Hikoo 正在交接到新版应用。");
+    handingOff = true;
+    app.releaseSingleInstanceLock();
+    try {
+      await launchNext();
+    } catch {
+      handingOff = false;
+      if (!app.requestSingleInstanceLock(lockData)) quitAfterHandoff();
+      throw unavailable("无法启动新版 Hikoo。");
+    }
+    await finishVersionHandoff();
+  }
+  const openMacosBundle = async (bundle: string, args: string[]) => {
+    await execFileAsync("/usr/bin/open", ["-n", bundle, ...(args.length ? ["--args", ...args] : [])], { timeout: 15_000 });
+  };
+  async function tryNewerInstance(data: unknown): Promise<boolean> {
+    if (applyingUpdate || !isObject(data) || typeof data.appVersion !== "string" || !isValidFullSemver(data.appVersion) ||
+        !isValidFullSemver(appVersion) || compareSemver(appVersion, data.appVersion) >= 0 ||
+        typeof data.execPath !== "string" || !isAbsolute(data.execPath)) return false;
+    const execPath = await realpath(data.execPath).catch(() => undefined);
+    if (!execPath) return false;
+    const bundle = extractMacosAppBundlePath(execPath);
+    try {
+      if (!(await stat(execPath)).isFile()) return false;
+      await access(execPath, fsConstants.X_OK);
+      if (process.platform === "darwin" && app.isPackaged) {
+        if (!currentBundle || !bundle ||
+          await verifyMacosUpdateBundle(bundle, options.entry.appId, data.appVersion) !== execPath) return false;
+      } else {
+        // Without a verified bundle, only relaunch the executable from this installation.
+        if (execPath !== await realpath(process.execPath)) return false;
+        if (app.isPackaged) {
+          const { version } = JSON.parse(await readFile(join(app.getAppPath(), "package.json"), "utf8"));
+          if (typeof version !== "string" || !isValidFullSemver(version) || compareSemver(version, data.appVersion) !== 0) return false;
+        } else if (!options.handoffToNewerInstance) return false;
+      }
+    } catch {
+      return false;
+    }
+    const args = initialDeepLink || typeof data.deepLinkUrl !== "string" || !isHikooDeepLinkUri(data.deepLinkUrl)
+      ? relaunchArgs : [...relaunchArgs, data.deepLinkUrl];
+    await launchAfterUnlock(() => {
+      if (options.handoffToNewerInstance) return options.handoffToNewerInstance(execPath, args);
+      if (bundle && currentBundle) return openMacosBundle(bundle, args);
+      app.relaunch({ execPath, args });
+    });
+    quitAfterHandoff();
+    return true;
+  }
   const windows = new Map<string, Promise<SkyShellInstance>>();
+  let mainWindow: SkyShellInstance | undefined;
   const emitWindowEvent = (id: string, topic: string, payload: unknown) => {
     void windows.get(id)?.then(view => view.emitEvent(topic, payload), () => {});
   };
   const throneReady = app.whenReady().then(async () => {
+    const defaultLocale = resolveSystemLocale(app.getPreferredSystemLanguages?.()[0] || app.getLocale?.());
+    await preferences.setDefaultLocale(defaultLocale);
     const throne = typeof options.throne === "function" ? await options.throne() : options.throne;
     const syncHostPreferences = async () => {
       try {
-        const next = await throne.call("vortex.core", "secretary.delegate", { target: "host", method: "preferences.get" }, hostCaller);
-        if (isObject(next)) await preferences.applyExternal(next, { replace: true });
+        const snapshot = await throne.call("vortex.core", "secretary.delegate", {
+          target: "host", method: "preferences.get", params: { defaultLocale, withSavedFile: true },
+        }, hostCaller);
+        if (isObject(snapshot) && snapshot.hasSavedFile === true && isObject(snapshot.preferences)) {
+          await preferences.applyExternal(snapshot.preferences, { replace: true, saved: true });
+        }
       } catch (error) {
         console.error("[sky:desktop] Could not refresh host preferences:", error);
       }
@@ -144,7 +230,7 @@ export async function launchSkyDesktop(options: SkyDesktopOptions): Promise<SkyD
       } else if (topic === "throne.registry.changed") {
         invalidatePluginPages(throne);
       } else if (topic === HOST_PREFERENCES_CHANGED_EVENT && owner === undefined && isObject(payload)) {
-        void preferences.applyExternal(payload, { replace: true })
+        void preferences.applyExternal(payload, { replace: true, saved: true })
           .catch(error => console.error("[sky:desktop] Could not apply host preferences:", error));
       }
     });
@@ -166,7 +252,12 @@ export async function launchSkyDesktop(options: SkyDesktopOptions): Promise<SkyD
         throw notSupported("Could not open the workspace directory.", { code: DETAIL_CODES.REVEAL_UNAVAILABLE });
       return { revealed: true };
     });
-    app.once("before-quit", () => { unsubscribe?.(); offGet?.(); offSet?.(); offTrash?.(); offReveal?.(); });
+    const offFeedback = options.defaultTool ? undefined : throne.onRequest?.("shell.feedback.submit", params => {
+      if (!mainWindow?.submitSecretaryFeedback || mainWindow.window.isDestroyed())
+        throw unavailable("主壳窗口当前未打开，无法提交反馈。");
+      return mainWindow.submitSecretaryFeedback(params);
+    });
+    app.once("before-quit", () => { unsubscribe?.(); offGet?.(); offSet?.(); offTrash?.(); offReveal?.(); offFeedback?.(); });
     await syncHostPreferences();
     return throne;
   });
@@ -179,7 +270,7 @@ export async function launchSkyDesktop(options: SkyDesktopOptions): Promise<SkyD
     writeThrough: async (patch) => {
       const throne = await throneReady;
       const committed = await throne.call("vortex.core", "secretary.delegate",
-        { target: "host", method: "preferences.update", params: patch }, hostCaller);
+        { target: "host", method: "preferences.update", params: { ...patch, defaultLocale: preferences.get().locale } }, hostCaller);
       if (!isObject(committed)) throw unavailable("Invalid host preferences response.");
       return committed;
     },
@@ -253,12 +344,31 @@ export async function launchSkyDesktop(options: SkyDesktopOptions): Promise<SkyD
       openTool: async (key) => { await open(toolId(key)); },
       closeTool: (key) => close(toolId(key)),
       emitMainEvent: (topic, payload) => emitWindowEvent("app", topic, payload),
+      ...(currentBundle && { installAndRestart: async (installer, release) => {
+        if (applyingUpdate || handingOff) throw busy("Hikoo 正在处理更新。");
+        applyingUpdate = true;
+        try {
+          const installed = await installMacosDmgUpdate(installer, currentBundle, options.entry.appId, release.version,
+            (bundle) => launchAfterUnlock(() => openMacosBundle(bundle, relaunchArgs)));
+          if (installed) quitAfterHandoff();
+          return installed;
+        } finally {
+          applyingUpdate = false;
+        }
+      } }),
+      quitForInstaller: async () => {
+        handingOff = true;
+        app.releaseSingleInstanceLock();
+        await finishVersionHandoff();
+        quitAfterHandoff();
+      },
     });
   }
 
   async function close(id: string): Promise<void> {
     const pending = windows.get(id);
     windows.delete(id);
+    if (id === "app") mainWindow = undefined;
     const view = await pending?.catch(() => undefined);
     await view?.close();
   }
@@ -275,9 +385,17 @@ export async function launchSkyDesktop(options: SkyDesktopOptions): Promise<SkyD
     if (!pending) {
       pending = create(id);
       windows.set(id, pending);
-      const forget = () => { if (windows.get(id) === pending) windows.delete(id); };
-      void pending.then(({ window }) => {
-        if (window.isDestroyed()) forget(); else window.once("closed", forget);
+      const forget = () => {
+        if (windows.get(id) !== pending) return;
+        windows.delete(id);
+        if (id === "app") mainWindow = undefined;
+      };
+      void pending.then(view => {
+        if (view.window.isDestroyed()) forget();
+        else {
+          if (id === "app" && windows.get(id) === pending) mainWindow = view;
+          view.window.once("closed", forget);
+        }
       }, forget);
     }
     const view = await pending;
@@ -294,7 +412,8 @@ export async function launchSkyDesktop(options: SkyDesktopOptions): Promise<SkyD
   }
 
   app.on("second-instance", (_event, secondArgv, _cwd, data) => {
-    try {
+    const handle = async () => {
+      if (handingOff || await tryNewerInstance(data)) return;
       const deepLink =
         data && typeof data === "object" && "deepLinkUrl" in data && typeof data.deepLinkUrl === "string"
           ? data.deepLinkUrl
@@ -307,7 +426,8 @@ export async function launchSkyDesktop(options: SkyDesktopOptions): Promise<SkyD
       const value = data && typeof data === "object" && "tool" in data ? data.tool : requestedTool(secondArgv);
       const id = resolveDesktopTarget(value, options.defaultTool);
       void open(id).catch(report);
-    } catch (error) { report(error); }
+    };
+    void handle().catch(report);
   });
   app.on("activate", () => {
     if (!windows.size) void open(defaultTarget).catch(report);

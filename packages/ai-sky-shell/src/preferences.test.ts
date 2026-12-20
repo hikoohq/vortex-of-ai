@@ -63,6 +63,19 @@ test("desktop preferences persist typed values and broadcast only changes", asyn
   assert.deepEqual(wtLog, [["night", true]]);
 });
 
+test("desktop locale defaults can change until the user saves a locale", async t => {
+  const dir = await mkdtemp(join(tmpdir(), "hikoo-language-preferences-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const filePath = join(dir, "ui-preferences.json");
+  const store = new PreferencesStore({ filePath });
+  assert.equal((await store.setDefaultLocale("en")).locale, "en");
+  assert.equal(store.hasSavedFile, false);
+  await store.update({ locale: "en" });
+  assert.equal(store.hasSavedFile, true);
+  assert.equal((await store.setDefaultLocale("zh-CN")).locale, "en");
+  assert.equal((await new PreferencesStore({ filePath }).setDefaultLocale("zh-CN")).locale, "en");
+});
+
 test("identity UI dispatch distinguishes the Path proxy and an explicit core call", () => {
   const path = "hikoo.path-of-ai", hand = "hikoo.hand-of-ai";
   for (const method of ["identities.list", "identities.get", "identities.remove", "core.identities.list", "core.resources.list"])

@@ -1,12 +1,13 @@
 import * as assert from "node:assert/strict";
 import { createHash, generateKeyPairSync, sign as cryptoSign } from "node:crypto";
 import { existsSync } from "node:fs";
-import { mkdtemp, readFile, readdir, rm } from "node:fs/promises";
+import { mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
+import { unavailable } from "@hikoo-core/ai-law-contracts";
 import { buildReleaseSignaturePayload, compareSemver, DesktopUpdateService, isValidFullSemver } from "./update-service.js";
 
 test("SemVer parser and comparator handle stable and prerelease versions", () => {
@@ -74,6 +75,7 @@ test("DesktopUpdateService checks /api/releases/latest, detects mandatory update
 
   const opened: string[] = [];
   const revealed: string[] = [];
+  let handedOff = false;
   const svc = new DesktopUpdateService({
     currentVersion: "0.3.10",
     origin,
@@ -83,6 +85,7 @@ test("DesktopUpdateService checks /api/releases/latest, detects mandatory update
     allowLoopbackHttp: true,
     openPath: async (p) => { opened.push(p); return ""; },
     showItemInFolder: (p) => { revealed.push(p); },
+    quitForInstaller: () => { handedOff = true; },
   });
 
   // 1. Optional update available
@@ -123,6 +126,10 @@ test("DesktopUpdateService checks /api/releases/latest, detects mandatory update
   mode = "notfound";
   const s4 = await svc.checkForUpdates();
   assert.equal(s4.status, "unavailable");
+  assert.equal(svc.getState().canAutoInstall, false);
+  assert.deepEqual(await svc.installAndRestart(), { started: true, mode: "installer", path: s2.downloadedPath });
+  assert.equal(handedOff, true);
+  assert.deepEqual(opened, [s2.downloadedPath, s2.downloadedPath]);
 });
 
 test("DesktopUpdateService verifies Ed25519 release signatures and OS code signatures before accepting updates", async (t) => {
@@ -202,6 +209,8 @@ test("DesktopUpdateService verifies Ed25519 release signatures and OS code signa
 
   // 3. Valid Ed25519 signature + passing OS signature succeeds
   let osVerifiedPath = "";
+  const install = t.mock.fn(async () => {});
+  install.mock.mockImplementationOnce(async () => { throw unavailable("无法启动新版 Hikoo。"); });
   const svcGood = new DesktopUpdateService({
     currentVersion: "0.3.10",
     origin,
@@ -211,10 +220,23 @@ test("DesktopUpdateService verifies Ed25519 release signatures and OS code signa
     allowLoopbackHttp: true,
     releasePublicKeyPem: pubPem,
     verifyOsSignature: async (p) => { osVerifiedPath = p; },
+    installAndRestart: install,
   });
+  assert.equal(svcGood.getState().canAutoInstall, true);
+  await assert.rejects(svcGood.installAndRestart(), { code: "FAILED_PRECONDITION" });
   await svcGood.checkForUpdates();
   const dl = await svcGood.downloadVerifiedUpdate();
   assert.equal(dl.downloadState, "verified");
-  assert.ok(osVerifiedPath.includes(".part-"));
+  assert.match(osVerifiedPath, /\.download-[^/\\]+[/\\]Hikoo-0\.4\.0\.dmg$/);
   assert.ok(dl.downloadedPath && existsSync(dl.downloadedPath));
+  await writeFile(dl.downloadedPath, "tampered after download");
+  await assert.rejects(svcGood.installAndRestart(), { code: "FAILED_PRECONDITION" });
+  assert.equal(svcGood.getState().downloadState, "error");
+  assert.equal(install.mock.callCount(), 0);
+  await svcGood.downloadVerifiedUpdate();
+  await assert.rejects(svcGood.installAndRestart(), { code: "UNAVAILABLE" });
+  assert.deepEqual([svcGood.getState().installState, svcGood.getState().installError], ["error", "无法启动新版 Hikoo。"]);
+  const result = { started: true, mode: "auto-install", path: dl.downloadedPath };
+  assert.deepEqual(await Promise.all([svcGood.installAndRestart(), svcGood.installAndRestart()]), [result, result]);
+  assert.equal(install.mock.callCount(), 2);
 });

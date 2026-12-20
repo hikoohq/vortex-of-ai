@@ -62,6 +62,7 @@ export const HOST_PREFERENCES_CHANGED_EVENT = "host.preferences.changed" as cons
 export const FEEDBACK_PREFILL_EVENT = "feedback.prefill" as const;
 
 export type TranscriptLayout = "bubble" | "editorial";
+export type BusySendMode = "queue" | "steer" | "interrupt";
 export type AiContextBadgeIcon = "spark" | "bot" | "eye" | "brain" | "off";
 export const DEFAULT_CHAT_IMAGE_LIMIT = 10;
 export const MAX_CHAT_IMAGE_LIMIT = 20;
@@ -83,6 +84,7 @@ export interface UiPreferences {
   startupLanding?: StartupLanding;
   lastPageId?: string;
   sendShortcut?: SendShortcut;
+  busySendMode?: BusySendMode;
   tabTransition?: TabTransitionMode;
   windowFrame?: WindowFrameMode;
   transcriptLayout?: TranscriptLayout;
@@ -111,6 +113,7 @@ export const DEFAULT_UI_PREFERENCES: UiPreferences = Object.freeze({
   sound: false,
   startupLanding: "catalog",
   sendShortcut: "enter",
+  busySendMode: "queue",
   tabTransition: "partition",
   windowFrame: "book",
   transcriptLayout: "bubble",
@@ -129,6 +132,10 @@ const terminalAppIds = new Set<unknown>(["cli-workbench", "auto", ...EXTERNAL_TE
 
 function isDefaultTerminalApp(value: unknown): value is DefaultTerminalApp {
   return terminalAppIds.has(value);
+}
+
+export function resolveSystemLocale(raw?: string): "zh-CN" | "en" {
+  return raw?.trim().toLowerCase().startsWith("zh") ? "zh-CN" : "en";
 }
 
 export function sanitizeUiPreferences(
@@ -159,6 +166,9 @@ export function sanitizeUiPreferences(
   const sendShortcut = input?.sendShortcut === "enter" || input?.sendShortcut === "mod-enter"
     ? input.sendShortcut
     : base.sendShortcut;
+  const busySendMode = input?.busySendMode === "queue" || input?.busySendMode === "steer" || input?.busySendMode === "interrupt"
+    ? input.busySendMode
+    : base.busySendMode ?? "queue";
   const tabTransition: TabTransitionMode | undefined =
     input?.tabTransition === "partition" || input?.tabTransition === "focusEdge" || input?.tabTransition === "none"
       ? input.tabTransition
@@ -203,7 +213,7 @@ export function sanitizeUiPreferences(
     }
   }
   return {
-    locale, theme, density, motion, sound, startupLanding, sendShortcut, tabTransition, windowFrame, transcriptLayout,
+    locale, theme, density, motion, sound, startupLanding, sendShortcut, busySendMode, tabTransition, windowFrame, transcriptLayout,
     aiContextBadgeIcon, chatImageLimit, showEvalDistillActions, showCommunityExecutablePlugins, marketInstallPing, confirmBeforeSave,
     quotaAutoRefresh, feedbackOrb, defaultTerminalApp,
     ...(lastPageId ? { lastPageId } : {}),
@@ -215,7 +225,8 @@ export function sanitizeUiPreferences(
 export function uiPreferencesEqual(a: UiPreferences, b: UiPreferences): boolean {
   return a.locale === b.locale && a.theme === b.theme && a.density === b.density &&
     a.motion === b.motion && a.sound === b.sound && a.startupLanding === b.startupLanding &&
-    a.lastPageId === b.lastPageId && a.sendShortcut === b.sendShortcut && a.tabTransition === b.tabTransition &&
+    a.lastPageId === b.lastPageId && a.sendShortcut === b.sendShortcut && a.busySendMode === b.busySendMode &&
+    a.tabTransition === b.tabTransition &&
     a.windowFrame === b.windowFrame && a.transcriptLayout === b.transcriptLayout &&
     a.aiContextBadgeIcon === b.aiContextBadgeIcon && a.chatImageLimit === b.chatImageLimit &&
     a.showEvalDistillActions === b.showEvalDistillActions &&

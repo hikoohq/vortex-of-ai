@@ -8,12 +8,12 @@ import { runInNewContext } from "node:vm";
 import type * as Electron from "electron";
 import type { PluginInventory } from "@hikoo-core/ai-throne-runtime";
 import {
-  CHANNEL_PROVIDER_CAPABILITY, FEEDBACK_PREFILL_EVENT, MARKET_PLUGIN_ID, VORTEX_BRIDGE_GLOBAL,
-  type EmbeddedViewBounds, type FeedbackPrefillPayload, type RpcCallContext,
+  CHANNEL_PROVIDER_CAPABILITY, FEEDBACK_PREFILL_EVENT, MARKET_PLUGIN_ID, VORTEX_BRIDGE_GLOBAL, sanitizeUiPreferences,
+  type EmbeddedViewBounds, type FeedbackPrefillPayload, type FeedbackSubmitResult, type RpcCallContext, type RpcHandler,
   type ShellHostBridge,
 } from "@hikoo-core/ai-law-contracts";
 import { SKY_IPC } from "./channels.js";
-import { launchSkyDesktop } from "./desktop.js";
+import { launchSkyDesktop, VERSION_HANDOFF_FLAG } from "./desktop.js";
 import { MACOS_PRIVACY_PANE_URLS, type MacosPermissionsOpenResult, type MacosPermissionsStatus } from "./macos-permissions.js";
 import { pluginPage, type SkyThrone } from "./plugin-page.js";
 import { PreferencesStore } from "./preferences.js";
@@ -270,6 +270,83 @@ test("desktop publishes the resolved Hikoo data root to the host and official pl
       assert.equal(Object.hasOwn(f.bridge(f.asWindow(standalone.window)), "hikooHome"), false);
     });
   }
+});
+
+test("first-launch system locale and secretary feedback use the main desktop connection", async t => {
+  for (const saved of [false, true]) {
+    await t.test(saved ? "saved host locale" : "system locale on a fresh install", async t => {
+      const f = await fixture(t);
+      setEnv(t, "HIKOO_PRIVATE_HOME", join(f.root, "private"));
+      setEnv(t, "HIKOO_DISABLE_UPDATE_CHECK", "1");
+      Object.assign(f.electron.app, { getPreferredSystemLanguages: () => ["ja-JP"], getLocale: () => "zh-CN" });
+      f.throne.call = async () => ({ preferences: sanitizeUiPreferences({ locale: "zh-CN" }), hasSavedFile: saved });
+      const handlers = new Map<string, RpcHandler>();
+      f.throne.onRequest = (method, handler) => {
+        handlers.set(method, handler);
+        return () => { handlers.delete(method); };
+      };
+      const result: FeedbackSubmitResult = { ok: true, id: "fixture", ticket_no: "FB-fixture", status: "open",
+        attachments_count: 0, created_at: new Date(0).toISOString() };
+      const send = t.mock.fn(async (_params: Record<string, unknown>) => result);
+      const desktop = await launchSkyDesktop({ entry, home: join(f.root, "home"), electron: f.electron, throne: f.throne, argv: ["Hikoo", "--background"],
+        launchShell: async options => ({ ...await launchSkyShell(options), submitSecretaryFeedback: send }) });
+      assert.ok(desktop);
+      const submit = handlers.get("shell.feedback.submit")!;
+      const params = { category: "ux", description: "Example feedback description" };
+      await assert.rejects(async () => submit(params), { code: "UNAVAILABLE" });
+      const main = await desktop.openMain();
+      assert.equal(main.preferences.get().locale, saved ? "zh-CN" : "en");
+      assert.deepEqual(await submit(params), result);
+      assert.deepEqual(send.mock.calls[0].arguments, [params]);
+      await main.close();
+      await assert.rejects(async () => submit(params), { code: "UNAVAILABLE" });
+      f.electron.app.emit("before-quit");
+      assert.equal(handlers.has("shell.feedback.submit"), false);
+    });
+  }
+});
+
+test("desktop yields its lock only to a verified higher version", async t => {
+  const f = await fixture(t);
+  setEnv(t, "HIKOO_PRIVATE_HOME", join(f.root, "private"));
+  const phases: string[] = [];
+  let done!: () => void;
+  const completed = new Promise<void>(resolve => { done = resolve; });
+  const lock = t.mock.fn((_data: Record<string, unknown>) => true);
+  Object.assign(f.electron.app, {
+    requestSingleInstanceLock: lock,
+    releaseSingleInstanceLock: () => phases.push("released"),
+    quit: () => { phases.push("quit"); f.electron.app.emit("before-quit"); done(); },
+  });
+  const handoff = t.mock.fn(async (_execPath: string, _args: string[]) => { phases.push("launched"); });
+  await launchSkyDesktop({
+    entry, home: join(f.root, "home"), electron: f.electron, throne: f.throne, appVersion: "0.1.3", argv: ["Hikoo", "--background"],
+    handoffToNewerInstance: handoff, finishVersionHandoff: async () => { phases.push("drained"); },
+  });
+  assert.deepEqual(lock.mock.calls[0].arguments, [{ tool: null, background: true, appVersion: "0.1.3", execPath: process.execPath }]);
+  const secondInstance = (appVersion: string, execPath: string) =>
+    f.electron.app.emit("second-instance", {}, ["Hikoo", "--background"], f.root, { appVersion, execPath, background: true });
+  secondInstance("0.1.3", process.execPath);
+  secondInstance("0.1", process.execPath);
+  secondInstance("0.1.4", "relative");
+  assert.deepEqual(phases, []);
+  secondInstance("0.1.4", process.execPath);
+  await completed;
+  assert.deepEqual(handoff.mock.calls[0].arguments, [await realpath(process.execPath), [VERSION_HANDOFF_FLAG]]);
+  assert.deepEqual(phases, ["released", "launched", "drained", "quit"]);
+});
+
+test("feedback orb preferences propagate immediately to mounted plugins", async t => {
+  const f = await fixture(t);
+  setEnv(t, "HIKOO_DISABLE_UPDATE_CHECK", "1");
+  const main = await launchSkyShell({ entry, electron: f.electron, throne: f.throne, userDataDir: f.root });
+  t.after(() => main.close());
+  const window = f.asWindow(main.window);
+  await f.mount(main, official);
+  const view = window.contentView.children.at(-1)!;
+  await f.bridge(window).setPreferences({ feedbackOrb: false });
+  assert.ok(view.webContents.sent.some(([topic, prefs]) =>
+    topic === SKY_IPC.PREFS_CHANGED && (prefs as { feedbackOrb?: boolean }).feedbackOrb === false));
 });
 
 test("official plugin navigation forwards valid fields and rejects invalid ones before dispatch", async t => {

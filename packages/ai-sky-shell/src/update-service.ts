@@ -1,13 +1,15 @@
 import { execFile } from "node:child_process";
 import { createHash, verify as cryptoVerify } from "node:crypto";
-import { createWriteStream } from "node:fs";
-import { mkdir, rename, rm } from "node:fs/promises";
+import { constants as fsConstants, createWriteStream } from "node:fs";
+import { access, mkdir, mkdtemp, open, readdir, realpath, rename, rm, rmdir } from "node:fs/promises";
 import { request as httpRequest, type IncomingMessage } from "node:http";
 import { request as httpsRequest } from "node:https";
-import { basename, join } from "node:path";
+import { tmpdir } from "node:os";
+import { basename, dirname, join } from "node:path";
 import { promisify } from "node:util";
-import { failedPrecondition, invalidArgument, unavailable } from "@hikoo-core/ai-law-contracts";
+import { failedPrecondition, invalidArgument, isVortexError, unavailable } from "@hikoo-core/ai-law-contracts";
 import { DEFAULT_PLATFORM_ORIGIN } from "@hikoo-core/ai-throne-runtime";
+import { isPermissionError, readMacosBundleIdentifier } from "./macos-app-location.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -61,7 +63,12 @@ export interface DesktopUpdateState {
   downloadedPath?: string;
   verifiedSha256?: string;
   downloadError?: string;
+  installState?: "idle" | "installing" | "error";
+  installError?: string;
+  canAutoInstall?: boolean;
 }
+
+type DesktopInstallResult = { started: true; mode: "auto-install" | "installer"; path: string };
 
 export interface DesktopUpdateServiceOptions {
   currentVersion: string;
@@ -83,6 +90,9 @@ export interface DesktopUpdateServiceOptions {
   onChange?: (state: DesktopUpdateState) => void;
   openPath?: (filePath: string) => Promise<string>;
   showItemInFolder?: (filePath: string) => void;
+  /** Return false when the verified package requires the system installer. */
+  installAndRestart?: (filePath: string, release: LatestReleaseInfo) => Promise<boolean | void>;
+  quitForInstaller?: () => void | Promise<void>;
 }
 
 const PLUGIN_TO_APP_CODE: Record<string, string> = {
@@ -131,9 +141,11 @@ export function compareSemver(aRaw: string, bRaw: string): number {
   const aMatch = SEMVER_RE.exec(aRaw.trim().replace(/^v/, ""));
   const bMatch = SEMVER_RE.exec(bRaw.trim().replace(/^v/, ""));
   if (!aMatch || !bMatch) throw invalidArgument("Expected valid SemVer strings for comparison.");
+  const compareDigits = (a: string, b: string) =>
+    a === b ? 0 : (a.length === b.length ? a < b : a.length < b.length) ? -1 : 1;
   for (let i = 1; i <= 3; i++) {
-    const diff = Number(aMatch[i]) - Number(bMatch[i]);
-    if (diff !== 0) return diff < 0 ? -1 : 1;
+    const diff = compareDigits(aMatch[i], bMatch[i]);
+    if (diff !== 0) return diff;
   }
   const aPre = aMatch[4];
   const bPre = bMatch[4];
@@ -151,7 +163,7 @@ export function compareSemver(aRaw: string, bRaw: string): number {
     if (ap === bp) continue;
     const aNum = /^\d+$/.test(ap);
     const bNum = /^\d+$/.test(bp);
-    if (aNum && bNum) return Number(ap) < Number(bp) ? -1 : 1;
+    if (aNum && bNum) return compareDigits(ap, bp);
     if (aNum) return -1;
     if (bNum) return 1;
     return ap < bp ? -1 : 1;
@@ -311,11 +323,11 @@ export async function verifyNativeInstallerSignature(
   platform: NodeJS.Platform = process.platform,
 ): Promise<void> {
   if (platform === "darwin") {
-    if (filePath.endsWith(".dmg")) {
-      await execFileAsync("spctl", ["--assess", "--type", "open", "--context", "context:primary-signature", "-v", filePath], { timeout: 30_000 });
+    if (filePath.toLowerCase().endsWith(".dmg")) {
+      await execFileAsync("/usr/sbin/spctl", ["--assess", "--type", "open", "--context", "context:primary-signature", "-v", filePath], { timeout: 30_000 });
       return;
     }
-    await execFileAsync("codesign", ["--verify", "--deep", "--strict", filePath], { timeout: 30_000 });
+    await execFileAsync("/usr/bin/codesign", ["--verify", "--deep", "--strict", filePath], { timeout: 30_000 });
     return;
   }
   if (platform === "win32") {
@@ -331,6 +343,92 @@ export async function verifyNativeInstallerSignature(
   }
 }
 
+export async function verifyMacosUpdateBundle(
+  bundlePath: string, bundleId: string, expectedVersion: string,
+): Promise<string> {
+  const { stdout } = await execFileAsync(
+    "/usr/bin/plutil", ["-convert", "json", "-o", "-", join(bundlePath, "Contents", "Info.plist")], { timeout: 5_000 },
+  );
+  const { CFBundleIdentifier: id, CFBundleExecutable: executable, CFBundleShortVersionString: version } = JSON.parse(stdout);
+  if (id !== bundleId || typeof executable !== "string" || !executable || executable !== basename(executable) ||
+      executable === "." || executable === ".." || typeof version !== "string" || !isValidFullSemver(version) ||
+      compareSemver(version, expectedVersion) !== 0) {
+    throw failedPrecondition("更新应用的标识、版本或可执行文件与发行信息不符。");
+  }
+
+  const { stdout: ruleOutput, stderr } = await execFileAsync(
+    "/usr/bin/codesign", ["--display", "-r-", String(process.pid)], { timeout: 10_000 },
+  );
+  const requirement = /^designated\s*=>\s*(.+)$/m.exec(ruleOutput + "\n" + stderr)?.[1];
+  if (!requirement) throw failedPrecondition("无法确认当前应用的代码签名身份。");
+  await execFileAsync("/usr/bin/codesign", [
+    "--verify", "--deep", "--strict", "--test-requirement", "=" + requirement, bundlePath,
+  ], { timeout: 30_000 });
+  const execPath = join(bundlePath, "Contents", "MacOS", executable);
+  if (await realpath(execPath) !== execPath) throw failedPrecondition("更新应用的可执行文件路径无效。");
+  await access(execPath, fsConstants.X_OK);
+  return execPath;
+}
+
+async function exchangeAppBundles(current: string, staged: string): Promise<void> {
+  // renamex_np with RENAME_SWAP exchanges populated directories in one filesystem operation.
+  await execFileAsync("/usr/bin/osascript", ["-l", "JavaScript", "-e", `
+    function run(paths) {
+      ObjC.bindFunction("renamex_np", ["int", ["char *", "char *", "unsigned int"]]);
+      if ($.renamex_np(paths[0], paths[1], 2) !== 0) throw Error("Application bundle exchange failed");
+    }`, current, staged], { timeout: 10_000 });
+}
+
+export async function installMacosDmgUpdate(
+  installer: string, currentBundle: string, bundleId: string, version: string, relaunch: (bundle: string) => Promise<void>,
+): Promise<boolean> {
+  if (!installer.toLowerCase().endsWith(".dmg")) return false;
+  const target = await realpath(currentBundle);
+  const staging = await mkdtemp(join(dirname(target), ".hikoo-update-")).catch((error: unknown) => {
+    if (!isPermissionError(error)) throw error;
+  });
+  if (!staging) return false;
+  const stagedBundle = join(await realpath(staging), basename(target));
+  let preserveBackup = false;
+  try {
+    const mount = await mkdtemp(join(tmpdir(), "hikoo-update-"));
+    let attached = false;
+    try {
+      await execFileAsync("/usr/bin/hdiutil", ["attach", "-readonly", "-nobrowse", "-mountpoint", mount, installer], { timeout: 60_000 });
+      attached = true;
+      const candidates = (await readdir(mount, { withFileTypes: true }))
+        .filter(entry => entry.isDirectory() && entry.name.endsWith(".app"))
+        .map(entry => join(mount, entry.name));
+      const matching = (await Promise.all(candidates.map(async path => ({ path, id: await readMacosBundleIdentifier(path) }))))
+        .filter(candidate => candidate.id === bundleId);
+      if (matching.length !== 1) throw failedPrecondition("安装包内找不到唯一匹配的 Hikoo 应用。");
+      await execFileAsync("/usr/bin/ditto", [matching[0].path, stagedBundle], { timeout: 120_000 });
+      await verifyMacosUpdateBundle(stagedBundle, bundleId, version);
+    } finally {
+      try {
+        if (attached) await execFileAsync("/usr/bin/hdiutil", ["detach", mount], { timeout: 30_000 });
+      } finally {
+        await rmdir(mount).catch(() => {});
+      }
+    }
+    await exchangeAppBundles(target, stagedBundle);
+    try {
+      await relaunch(target);
+    } catch (error) {
+      try {
+        await exchangeAppBundles(target, stagedBundle);
+      } catch {
+        preserveBackup = true;
+        throw unavailable("新版未能启动，原应用已保留在安装目录的备份中。");
+      }
+      throw error;
+    }
+    return true;
+  } finally {
+    if (!preserveBackup) await rm(staging, { recursive: true, force: true }).catch(() => {});
+  }
+}
+
 export class DesktopUpdateService {
   private readonly allowLoopbackHttp: boolean;
   private readonly downloadsDir: string;
@@ -341,9 +439,13 @@ export class DesktopUpdateService {
   private readonly onChange?: (state: DesktopUpdateState) => void;
   private readonly openPathFn?: (filePath: string) => Promise<string>;
   private readonly showItemInFolderFn?: (filePath: string) => void;
+  private readonly installAndRestartFn?: DesktopUpdateServiceOptions["installAndRestart"];
+  private readonly quitForInstaller?: DesktopUpdateServiceOptions["quitForInstaller"];
   private state: DesktopUpdateState;
+  private verifiedRelease?: LatestReleaseInfo;
   private checkInFlight?: Promise<DesktopUpdateState>;
   private downloadInFlight?: Promise<DesktopUpdateState>;
+  private installInFlight?: Promise<DesktopInstallResult>;
 
   constructor(options: DesktopUpdateServiceOptions) {
     const currentVersion = options.currentVersion.trim().replace(/^v/, "");
@@ -362,6 +464,8 @@ export class DesktopUpdateService {
     this.onChange = options.onChange;
     this.openPathFn = options.openPath;
     this.showItemInFolderFn = options.showItemInFolder;
+    this.installAndRestartFn = options.installAndRestart;
+    this.quitForInstaller = options.quitForInstaller;
     const channel: UpdateChannel = options.channel === "beta" || process.env.HIKOO_UPDATE_CHANNEL === "beta" ? "beta" : "stable";
     const osName = mapReleasePlatform(options.platform);
     const arch = mapReleaseArch(options.arch);
@@ -377,6 +481,8 @@ export class DesktopUpdateService {
       downloadState: "idle",
       downloadedBytes: 0,
       totalBytes: 0,
+      installState: "idle",
+      canAutoInstall: Boolean(this.installAndRestartFn),
     };
   }
 
@@ -395,6 +501,7 @@ export class DesktopUpdateService {
   }
 
   async checkForUpdates(options?: { channel?: UpdateChannel }): Promise<DesktopUpdateState> {
+    if (this.installInFlight) return this.getState();
     if (options?.channel && options.channel !== this.state.channel) {
       if (options.channel !== "stable" && options.channel !== "beta") {
         throw invalidArgument("Update channel must be stable or beta.");
@@ -526,6 +633,7 @@ export class DesktopUpdateService {
   }
 
   async downloadVerifiedUpdate(): Promise<DesktopUpdateState> {
+    if (this.installInFlight) return this.getState();
     if (this.downloadInFlight) return this.downloadInFlight;
     const latest = this.state.latest;
     if (!latest) throw failedPrecondition("Check for updates before downloading an installer.");
@@ -544,7 +652,9 @@ export class DesktopUpdateService {
     const targetDir = join(this.downloadsDir, "hikoo-updates");
     await mkdir(targetDir, { recursive: true, mode: 0o700 });
     const finalPath = join(targetDir, filename);
-    const partPath = `${finalPath}.part-${Date.now()}`;
+    // Keep the real installer extension so native verification selects the proper OS format.
+    const stagingDir = await mkdtemp(join(targetDir, ".download-"));
+    const partPath = join(stagingDir, filename);
 
     this.updateState({
       downloadState: "downloading",
@@ -644,6 +754,7 @@ export class DesktopUpdateService {
       }
 
       await rename(partPath, finalPath);
+      this.verifiedRelease = latest;
       return this.updateState({
         downloadState: "verified",
         downloadedBytes,
@@ -659,6 +770,54 @@ export class DesktopUpdateService {
         this.updateState({ downloadState: "error", downloadError: message });
       }
       throw error;
+    } finally {
+      await rm(stagingDir, { recursive: true, force: true }).catch(() => {});
+    }
+  }
+
+  async installAndRestart(): Promise<DesktopInstallResult> {
+    if (this.installInFlight) return this.installInFlight;
+    const { downloadedPath: path, downloadState, verifiedSha256 } = this.state;
+    const release = this.verifiedRelease;
+    if (downloadState !== "verified" || !path || !verifiedSha256 || !release)
+      throw failedPrecondition("请先下载并验证更新安装包。");
+    const installing = Promise.resolve().then(async (): Promise<DesktopInstallResult> => {
+      this.updateState({ installState: "installing", installError: undefined });
+      if (compareSemver(this.state.currentVersion, release.version) >= 0)
+        throw failedPrecondition("更新安装包的版本必须高于当前应用版本。");
+      try {
+        await this.verifyCachedInstaller(path, verifiedSha256);
+      } catch {
+        const error = failedPrecondition("更新安装包校验失败，请重新下载。");
+        this.updateState({ downloadState: "error", downloadedPath: undefined, verifiedSha256: undefined, downloadError: error.message });
+        this.verifiedRelease = undefined;
+        throw error;
+      }
+      if (this.installAndRestartFn && await this.installAndRestartFn(path, release) !== false)
+        return { started: true, mode: "auto-install", path };
+      await this.openInstaller(path);
+      await this.quitForInstaller?.();
+      return { started: true, mode: "installer", path };
+    }).catch((error: unknown) => {
+      const failure = isVortexError(error) ? error : unavailable("安装更新失败，请重新下载安装包后重试。");
+      this.updateState({ installState: "error", installError: failure.message });
+      this.installInFlight = undefined;
+      throw failure;
+    });
+    this.installInFlight = installing;
+    return installing;
+  }
+
+  private async verifyCachedInstaller(path: string, expectedSha256: string): Promise<void> {
+    const file = await open(path, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0) | (fsConstants.O_NONBLOCK ?? 0));
+    try {
+      const stat = await file.stat();
+      if (!stat.isFile() || stat.size > MAX_DOWNLOAD_BYTES) throw Error("Invalid installer file.");
+      const hash = createHash("sha256");
+      for await (const bytes of file.createReadStream({ autoClose: false, end: MAX_DOWNLOAD_BYTES })) hash.update(bytes);
+      if (hash.digest("hex") !== expectedSha256) throw Error("Installer digest mismatch.");
+    } finally {
+      await file.close();
     }
   }
 
@@ -667,10 +826,14 @@ export class DesktopUpdateService {
     if (this.state.downloadState !== "verified" || !filePath) {
       throw failedPrecondition("No SHA-256 verified update installer is ready to open.");
     }
+    await this.openInstaller(filePath);
+    return { opened: true, path: filePath };
+  }
+
+  private async openInstaller(filePath: string): Promise<void> {
     if (!this.openPathFn) throw unavailable("Opening local installers is unavailable in this environment.");
     const openErr = await this.openPathFn(filePath);
     if (openErr) throw unavailable(`Could not open installer: ${openErr}`);
-    return { opened: true, path: filePath };
   }
 
   revealDownloadedUpdate(): { revealed: true; path: string } {

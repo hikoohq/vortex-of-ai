@@ -51,7 +51,7 @@ async function launchFixture(t: TestContext, argv: string[], defaultTool?: strin
   const readyPromise = new Promise<void>(resolve => { finishReady = resolve; });
   const noop = () => {};
   const app = Object.assign(new EventEmitter(), {
-    isPackaged: true, isReady: () => ready, whenReady: () => readyPromise,
+    isPackaged: true, isReady: () => ready, whenReady: () => readyPromise, getVersion: () => "1.0.0",
     requestSingleInstanceLock: () => true, setAsDefaultProtocolClient: (scheme: string) => registrations.push(scheme),
     setPath: noop, setDesktopName: noop, setAppUserModelId: noop, focus: noop,
   });

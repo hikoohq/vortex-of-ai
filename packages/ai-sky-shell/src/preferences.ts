@@ -25,6 +25,8 @@ export class PreferencesStore {
   private confirmed: UiPreferences;
   private readonly listeners = new Set<(prefs: UiPreferences) => void>();
   private loaded = false;
+  private savedFile = false;
+  private explicitLocale = false;
   private readonly queue = new SerialQueue();
   private readonly writeTimeoutMs: number;
   private readonly retryDelaysMs: readonly number[];
@@ -67,13 +69,29 @@ export class PreferencesStore {
     if (this.loaded) return;
     if (this.filePath) {
       const saved = await readJsonFile<Partial<UiPreferences>>(this.filePath);
-      if (saved) this.confirmed = this.current = sanitizeUiPreferences(saved, this.current);
+      if (saved !== undefined) {
+        this.savedFile = true;
+        this.confirmed = this.current = sanitizeUiPreferences(saved, this.current);
+      }
     }
     this.loaded = true;
   }
 
   get(): UiPreferences {
     return { ...this.current };
+  }
+
+  get hasSavedFile(): boolean {
+    return this.savedFile;
+  }
+
+  async setDefaultLocale(locale: "zh-CN" | "en"): Promise<UiPreferences> {
+    return this.queue.run(async () => {
+      await this.readOnce();
+      if (this.hasSavedFile || this.explicitLocale || this.pending?.locale) return this.get();
+      this.confirmed = { ...this.confirmed, locale };
+      return this.setCurrent(sanitizeUiPreferences(this.pending, this.confirmed));
+    });
   }
 
   async update(patch: Partial<UiPreferences>): Promise<UiPreferences> {
@@ -105,21 +123,33 @@ export class PreferencesStore {
         return this.setCurrent(sanitizeUiPreferences(request, this.confirmed));
       }
       this.clearPending();
-      const base = this.writeThroughReturnsFullSnapshot ? DEFAULT_UI_PREFERENCES : this.confirmed;
-      this.confirmed = sanitizeUiPreferences(committed, base);
+      const base = this.writeThroughReturnsFullSnapshot ? { ...DEFAULT_UI_PREFERENCES, locale: this.confirmed.locale } : this.confirmed;
+      const next = sanitizeUiPreferences(committed, base);
+      if (!uiPreferencesEqual(next, this.confirmed) || (typeof request.locale === "string" && request.locale.trim()))
+        this.savedFile = true;
+      this.confirmed = next;
       return this.setCurrent(this.confirmed);
     }
     const next = sanitizeUiPreferences(patch, this.current);
-    if (!uiPreferencesEqual(next, this.current)) {
-      if (this.filePath) await writeJsonAtomic(this.filePath, next);
+    const explicitLocale = typeof patch.locale === "string" && Boolean(patch.locale.trim());
+    if (!uiPreferencesEqual(next, this.current) || (explicitLocale && !this.hasSavedFile)) {
+      if (this.filePath) {
+        await writeJsonAtomic(this.filePath, next);
+        this.savedFile = true;
+      }
+      this.explicitLocale ||= explicitLocale;
       this.confirmed = next;
     }
     return this.setCurrent(next);
   }
 
-  async applyExternal(next: Partial<UiPreferences>, { replace = false }: { replace?: boolean } = {}): Promise<UiPreferences> {
+  async applyExternal(next: Partial<UiPreferences>, { replace = false, saved = false }: {
+    replace?: boolean; saved?: boolean;
+  } = {}): Promise<UiPreferences> {
     const apply = () => {
-      this.confirmed = sanitizeUiPreferences(next, replace ? DEFAULT_UI_PREFERENCES : this.confirmed);
+      this.savedFile ||= saved;
+      const base = replace ? { ...DEFAULT_UI_PREFERENCES, locale: this.confirmed.locale } : this.confirmed;
+      this.confirmed = sanitizeUiPreferences(next, base);
       if (!this.pending) return this.setCurrent(this.confirmed);
       void this.update({}).catch(() => undefined);
       return this.setCurrent(sanitizeUiPreferences(this.pending, this.confirmed));

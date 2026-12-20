@@ -132,6 +132,29 @@ test("feedback shares the confirmed preview between loopback POST and ZIP export
   }
   assert.equal(call.mock.callCount(), 0);
 
+  const newEvent = "[shell] window unresponsive /Users/fixture/project";
+  await writeFile(shellLog, newEvent + "\n");
+  const body = "Detailed reproduction steps\n" + "x".repeat(500) + "\nUses sk-fixture-key at /Users/fixture/project.";
+  const secretary = { category: "bug", description: body, contact: "private@local.example" };
+  assert.deepEqual(await service.submitSecretaryFeedback(secretary), { ok: true, ...receipt });
+  assert.match(received!.body, /Detailed reproduction steps\nx{500}\n/);
+  assert.match(received!.body, /Uses \[REDACTED\] at ~\/project/);
+  assert.match(received!.body, /name="contact"\r\n\r\n\[REDACTED_EMAIL\]/);
+  assert.match(received!.body, /name="origin_page_id"\r\n\r\nwritten-chat/);
+  assert.doesNotMatch(received!.body, /sk-fixture-key|private@local\.example|publish_public_issue|filename=/);
+  const secretaryDiagnostics = JSON.parse(received!.body.match(/name="diagnostics"\r\n\r\n([^\r\n]+)/)![1]);
+  assert.deepEqual(secretaryDiagnostics.recent_shell_events, ["[shell] window unresponsive ~/project"]);
+  await service.submitSecretaryFeedback({ ...secretary, includeDiagnostics: false, publishPublicIssue: true, originPageId: "settings" });
+  assert.match(received!.body, /name="publish_public_issue"\r\n\r\ntrue/);
+  assert.doesNotMatch(received!.body, /name="diagnostics"/);
+  const lastRequest = received;
+  for (const patch of [{ contact: "two\u2028lines" }, { description: "x".repeat(4001) }, { publishPublicIssue: "true" }, { originPageId: "other-page" }]) {
+    assert.equal((await service.submitSecretaryFeedback({ ...secretary, ...patch })).ok, false);
+  }
+  assert.equal(received, lastRequest);
+  assert.deepEqual(await service.exportFeedbackBundle(selected), { canceled: false, filePath });
+  assert.deepEqual(JSON.parse(readStoreZip(await readFile(filePath)).get("diagnostics.json")!.toString()), preview);
+
   const issueUrl = "https://github.com/hikoohq/hikoo/issues/42";
   const created = { ok: true, ...receipt, publicIssueStatus: "created", publicIssueUrl: issueUrl, publicIssueNumber: 42 };
   reply = { ...receipt, public_issue_status: "created", public_issue_url: issueUrl, public_issue_number: 42 };

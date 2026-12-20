@@ -3,11 +3,11 @@ import { generateKeyPairSync } from "node:crypto";
 import { mkdir, readFile, realpath, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
-import { DETAIL_CODES, HOST_PREFERENCES_CHANGED_EVENT } from "@hikoo-core/ai-law-contracts";
+import { DETAIL_CODES, HOST_PREFERENCES_CHANGED_EVENT, notFound, notSupported, type RpcHandler } from "@hikoo-core/ai-law-contracts";
 import { gatewayDestinationDigest, validateGateway } from "@hikoo-core/ai-scroll-spec";
 import { assertCorePolicy, isUiCoreMethod } from "../core-policy.js";
 import { createSecretaryDelegate } from "../secretary-delegate.js";
-import { packRelease, sandbox, writePluginFixture } from "./daemon-fixture.js";
+import { packRelease, sandbox, setTestEnv, writePluginFixture } from "./daemon-fixture.js";
 
 test("secretary delegation cannot forward workspace file mutations or desktop actions", async t => {
   const home = (await sandbox(t)).home;
@@ -100,19 +100,47 @@ test("secretary delegation keeps caller, plugin, core and host authority bounded
     await assert.rejects(request(target, method, extra), { code: "INVALID_ARGUMENT" });
   const unavailable = { supported: false, enabled: false };
   assert.deepEqual(await request("host", "autostart.get"), unavailable);
+  const feedback = { category: "bug", description: "A detailed product feedback example" };
+  const submit = () => request("host", "feedback.submit", { params: feedback });
+  await assert.rejects(submit(), { code: "UNAVAILABLE" });
   const shell = await connect("shell"), events: unknown[] = [];
   shell.onEvent((topic, payload, owner) => { if (topic === HOST_PREFERENCES_CHANGED_EVENT) events.push({ payload, owner }); });
   assert.deepEqual(await request("host", "autostart.get"), unavailable);
+  const submitFeedback: RpcHandler = p => {
+    assert.deepEqual(p, feedback);
+    return { ok: true, ticket_no: "FB-fixture" };
+  };
+  const offFeedback = shell.onRequest("shell.feedback.submit", submitFeedback);
+  const standalone = await connect("shell", undefined, true);
+  for (const skip of [notFound, notSupported]) {
+    const offSkip = standalone.onRequest("shell.feedback.submit", () => { throw skip("No feedback window."); });
+    assert.deepEqual(await submit(), { ok: true, ticket_no: "FB-fixture" });
+    offSkip();
+  }
+  await forbid(control.call("hikoo.gate-of-ai", "forward", { target: "host", method: "feedback.submit", params: feedback }));
+  assert.deepEqual(await control.call(secretary, "forward", { target: "host", method: "feedback.submit", params: feedback }),
+    { ok: true, ticket_no: "FB-fixture" });
+  offFeedback();
+  await assert.rejects(submit(), { code: "UNAVAILABLE" });
   let enabled = false;
   shell.onRequest("shell.autostart.get", () => ({ supported: true, enabled }));
   shell.onRequest("shell.autostart.set", p => { enabled = p.enabled === true; return { supported: true, enabled }; });
   assert.deepEqual(await request("host", "autostart.set", { params: { enabled: true } }), { supported: true, enabled: true });
   assert.deepEqual(await request("host", "autostart.get"), { supported: true, enabled: true });
   const file = join(home, "desktop", "ui-preferences.json"), update = { target: "host", method: "preferences.update", params: { theme: "night" } };
+  setTestEnv(t, "LC_ALL", "zh_TW.UTF-8");
+  const snapshot = (defaultLocale?: string) => request("host", "preferences.get", { params: { withSavedFile: true, defaultLocale } }) as
+    Promise<{ hasSavedFile: boolean; preferences: { locale: string } }>;
+  const unsaved = await snapshot("en");
+  assert.deepEqual([unsaved.hasSavedFile, unsaved.preferences.locale], [false, "en"]);
+  assert.equal((await snapshot()).preferences.locale, "zh-CN");
   const updated = await shell.call("vortex.core", "secretary.delegate", update);
   assert.deepEqual(JSON.parse(await readFile(file, "utf8")), updated);
   await shell.call("vortex.core", "secretary.delegate", update);
   assert.deepEqual(events, [{ payload: updated, owner: undefined }]);
+  const savedLocale = (await snapshot()).preferences.locale;
+  const savedSnapshot = await snapshot(savedLocale === "en" ? "zh-CN" : "en");
+  assert.deepEqual([savedSnapshot.hasSavedFile, savedSnapshot.preferences.locale], [true, savedLocale]);
   await writeFile(file, JSON.stringify({ theme: "system" }));
   assert.equal((await request("host", "preferences.get") as { theme: string }).theme, "system");
   const path = join(await realpath(dirname(home)), "workspaces");

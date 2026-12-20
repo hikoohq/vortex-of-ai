@@ -57,6 +57,15 @@ export interface FeedbackEndpointStatus {
   displayOrigin?: string;
 }
 
+export interface SecretaryFeedbackSubmitParams {
+  category: FeedbackCategory;
+  description: string;
+  originPageId?: FeedbackOriginPageId;
+  includeDiagnostics?: boolean;
+  publishPublicIssue?: boolean;
+  contact?: string;
+}
+
 export interface FeedbackSubmitRequest {
   category: FeedbackCategory;
   description: string;

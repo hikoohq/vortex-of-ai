@@ -26,6 +26,7 @@ if (process.argv.includes("--throne-service")) {
     recoverIncompatibleDaemon,
     relocateMacosAppToFamilyDir,
     shutdownDaemonAndManagedService,
+    VERSION_HANDOFF_FLAG,
     waitForDaemonRestartExit,
   } = await import("../dist/index.js");
   const index = process.argv.indexOf("--hikoo-home"), privateArg = process.argv.indexOf("--hikoo-private-home");
@@ -130,21 +131,23 @@ if (process.argv.includes("--throne-service")) {
     tray?.destroy();
     app.quit();
   }
+  async function stopDaemonForRestart() {
+    const lock = await readDaemonLockIdentity(home);
+    await client?.request("daemon.shutdown", {}, 5_000, { reconnect: false }).catch(() => {});
+    client?.close();
+    const { released, exited } = await waitForDaemonRestartExit(lockFile, {
+      expectedPid: lock?.pid,
+      expectedToken: lock?.token,
+      managedAutostart: startup && app.isPackaged && await startup.enabled() ? startup : undefined,
+    });
+    if (!released) throw Error("The Hikoo daemon lock was not released in time.");
+    if (!exited) console.warn("[sky:desktop] The Hikoo daemon exit timed out. Relaunching to recover the service.");
+  }
   async function performRestart() {
     if (restarting) return;
     restarting = true;
     try {
-      let lock;
-      try { lock = JSON.parse(readFileSync(lockFile, "utf8")); } catch {}
-      await client?.request("daemon.shutdown", {}, 5_000, { reconnect: false }).catch(() => {});
-      client?.close();
-      const { released, exited } = await waitForDaemonRestartExit(lockFile, {
-        expectedPid: lock?.pid,
-        expectedToken: lock?.token,
-        managedAutostart: startup && app.isPackaged && await startup.enabled() ? startup : undefined,
-      });
-      if (!released) throw Error("The Hikoo daemon lock was not released in time.");
-      if (!exited) console.warn("[sky:desktop] The Hikoo daemon exit timed out. Relaunching to recover the service.");
+      await stopDaemonForRestart();
     } catch (error) {
       console.error("[sky:desktop] Could not restart:", error);
       app.quit();
@@ -152,7 +155,7 @@ if (process.argv.includes("--throne-service")) {
     }
     tray?.destroy();
     app.releaseSingleInstanceLock();
-    app.relaunch({ args: process.argv.slice(1).filter((arg) => arg !== "--background") });
+    app.relaunch({ args: process.argv.slice(1).filter((arg) => arg !== "--background" && arg !== VERSION_HANDOFF_FLAG) });
     app.exit(0);
   }
   const startup = standalonePlugin ? undefined : new DesktopAutostart(home, process.execPath);
@@ -355,6 +358,7 @@ if (process.argv.includes("--throne-service")) {
     const logDir = await resolveLogDirectory();
     let activeError = initialError;
     let stoppedManaged = false;
+    let awaitPreviousVersion = process.argv.includes(VERSION_HANDOFF_FLAG);
     const managedHelper = startup ?? new DesktopAutostart(home, process.execPath);
     const stopManagedService = async () => {
       const stopped = await managedHelper.stopManagedService();
@@ -393,6 +397,20 @@ if (process.argv.includes("--throne-service")) {
 
       const newerDaemon = isDaemonVersionNewer(activeError);
       const expectedLock = await readDaemonLockIdentity(home);
+      if (awaitPreviousVersion && !newerDaemon) {
+        awaitPreviousVersion = false;
+        const { released } = await waitForDaemonRestartExit(lockFile, {
+          expectedPid: expectedLock?.pid, expectedToken: expectedLock?.token,
+        });
+        if (released) {
+          try { return await connectThroneOnce(connectionOptions); }
+          catch (error) {
+            if (!isRecoverableDaemonMismatch(error)) throw error;
+            activeError = error;
+            continue;
+          }
+        }
+      }
       const runningVersion = newerDaemon ? activeError.details?.daemonVersion : undefined;
       const currentVersion = newerDaemon ? (activeError.details?.expectedVersion ?? appVersion) : undefined;
       const primaryLabel = newerDaemon ? "停止当前后台服务并切换为此版本" : "一键重启后台服务并重试";
@@ -519,9 +537,14 @@ if (process.argv.includes("--throne-service")) {
   void launchSkyDesktop({
     electron,
     home,
-    appVersion: product.version,
+    appVersion,
     ...(releasePublicKeyPem ? { releasePublicKeyPem } : {}),
     verifyNativeUpdateSignature: app.isPackaged,
+    finishVersionHandoff: async () => {
+      if (restarting || shuttingDownAll || !client || client.isClosed) return;
+      restarting = true;
+      await stopDaemonForRestart();
+    },
     ...(standalonePlugin ? { standalonePlugin } : {}),
     ...(isolated && { registerProtocol: false, userDataDir: app.commandLine.getSwitchValue("user-data-dir") }),
     ...(autostart ? { autostart } : {}),

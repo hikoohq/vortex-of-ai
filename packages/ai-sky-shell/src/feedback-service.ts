@@ -10,7 +10,7 @@ import {
   DEFAULT_UI_PREFERENCES, FEEDBACK_CATEGORIES, SHELL_BOOKMARK_PAGE_IDS, invalidArgument, isVortexError,
   type FeedbackAttachmentInput, type FeedbackDiagnostics, type FeedbackEndpointStatus, type FeedbackExportResult,
   type FeedbackOriginPageId, type FeedbackPickImagesResult, type FeedbackSubmitFailure, type FeedbackSubmitRequest,
-  type FeedbackSubmitResult, type FeedbackSubmitSuccess, type NetworkEgressEndpoint, type UiPreferences,
+  type FeedbackSubmitResult, type FeedbackSubmitSuccess, type NetworkEgressEndpoint, type SecretaryFeedbackSubmitParams, type UiPreferences,
 } from "@hikoo-core/ai-law-contracts";
 import { redactLogText, hikooEnv } from "@hikoo-core/ai-tide-core";
 import { openProxyConnection } from "@hikoo-core/ai-tide-core/net";
@@ -42,8 +42,8 @@ export function resolveFeedbackEndpoint(env: NodeJS.ProcessEnv = process.env): U
   } catch { return; }
 }
 
-export function sanitizeFeedbackLogLine(line: string): string {
-  let safe = redactLogText(line);
+export function redactFeedbackText(text: string): string {
+  let safe = redactLogText(text);
   const paths = [
     { path: hikooEnv.privateHome, replacement: "<hikoo-private>" },
     { path: hikooEnv.home, replacement: "<hikoo-home>" },
@@ -63,7 +63,11 @@ export function sanitizeFeedbackLogLine(line: string): string {
     .replace(/\b(?:sk-|ghp_|gho_|github_pat_|xox[baprs]-|AIza|AKIA)[\w-]+/g, "[REDACTED]")
     .replace(/\beyJ[\w-]*\.[\w-]+\.[\w-]+/g, "[REDACTED]")
     .replace(/\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b/gi, "[REDACTED_EMAIL]")
-    .replace(/(?<![\w+])(?:\+[1-9](?:[ \t().-]*\d){6,14}|(?:\([2-9]\d{2}\)|[2-9]\d{2})[ .-]\d{3}[ .-]\d{4}|1[3-9]\d{9})(?!\d)/g, "[REDACTED_PHONE]")
+    .replace(/(?<![\w+])(?:\+[1-9](?:[ \t().-]*\d){6,14}|(?:\([2-9]\d{2}\)|[2-9]\d{2})[ .-]\d{3}[ .-]\d{4}|1[3-9]\d{9})(?!\d)/g, "[REDACTED_PHONE]");
+}
+
+export function sanitizeFeedbackLogLine(line: string): string {
+  return redactFeedbackText(line)
     .replace(/[\x00-\x1f\x7f\u2028\u2029]+/g, " ")
     .slice(0, 300).replace(/[\uD800-\uDBFF]$/, "");
 }
@@ -142,7 +146,7 @@ function validateFeedback(input: unknown) {
   const text = typeof description === "string" ? description.trim() : "";
   const length = [...text].length;
   if (length < 10 || length > 4000) throw invalidArgument("Feedback description must be 10 to 4000 characters.");
-  if (contact !== undefined && (typeof contact !== "string" || [...contact].length > 128 || /[\x00-\x1f\x7f-\x9f]/.test(contact)))
+  if (contact !== undefined && (typeof contact !== "string" || [...contact].length > 128 || /[\p{Cc}\u2028\u2029]/u.test(contact)))
     throw invalidArgument("Contact must be a single line of at most 128 characters.");
   if (!Array.isArray(attachments) || attachments.length > maxAttachments)
     throw invalidArgument("Expected up to four image attachments.");
@@ -152,6 +156,22 @@ function validateFeedback(input: unknown) {
     category, description: text, contact: contact?.trim(), originPageId: feedbackOriginPageId(originPageId),
     attachments: attachments.map(decodeAttachment), idempotencyKey, includeDiagnostics: includeDiagnostics === true, diagnostics,
     publishPublicIssue: publishPublicIssue === true,
+  };
+}
+
+function validateSecretaryFeedback(input: unknown): FeedbackRequest {
+  if (!input || typeof input !== "object" || Array.isArray(input)) throw invalidArgument("反馈参数必须为对象。");
+  const { category, description, contact, originPageId = "written-chat",
+    includeDiagnostics = true, publishPublicIssue = false } = input as Partial<SecretaryFeedbackSubmitParams>;
+  if (originPageId !== feedbackOriginPageId(originPageId)) throw invalidArgument("反馈来源页面无效。");
+  if (typeof includeDiagnostics !== "boolean" || typeof publishPublicIssue !== "boolean")
+    throw invalidArgument("诊断和公开 Issue 选项必须为布尔值。");
+  const feedback = validateFeedback({ category, description, contact, originPageId, includeDiagnostics, publishPublicIssue, attachments: [] });
+  const redact = (text: string, maxLength: number) => [...redactFeedbackText(text)].slice(0, maxLength).join("");
+  return {
+    ...feedback,
+    description: redact(feedback.description, 4000),
+    contact: feedback.contact === undefined ? undefined : redact(feedback.contact, 128),
   };
 }
 
@@ -371,7 +391,7 @@ export class FeedbackService {
     };
   }
 
-  async collectFeedbackDiagnostics(origin: unknown): Promise<FeedbackDiagnostics> {
+  async collectFeedbackDiagnostics(origin: unknown, { cachePreview = true } = {}): Promise<FeedbackDiagnostics> {
     const { throne, getShellLogPath, flushShellLog } = this.options;
     const privateHome = hikooEnv.privateHome;
     flushShellLog?.();
@@ -380,13 +400,15 @@ export class FeedbackService {
       throne?.getPluginInventory?.().catch(() => undefined),
       readRecentShellEvents(getShellLogPath?.() ?? (privateHome ? join(privateHome, "logs", "shell.log") : undefined)),
     ]);
-    return this.preview = {
+    const diagnostics: FeedbackDiagnostics = {
       app, environment: this.environment(), origin_page_id: feedbackOriginPageId(origin),
       plugins: inventory?.plugins.flatMap(({ id, activeVersion, source, state, signatureStatus }) => source === "available" ? []
         : [{ id, version: activeVersion, source, state, signature_status: signatureStatus }]).slice(0, 100) ?? [],
       collected_at: new Date().toISOString(),
       ...(recentShellEvents.length ? { recent_shell_events: recentShellEvents } : {}),
     };
+    if (cachePreview) this.preview = diagnostics;
+    return diagnostics;
   }
 
   private diagnosticsFor(feedback: FeedbackRequest): FeedbackDiagnostics | undefined {
@@ -398,20 +420,30 @@ export class FeedbackService {
     throw invalidArgument("Refresh the feedback diagnostics preview and try again.");
   }
 
-  async submitFeedback(input: unknown): Promise<FeedbackSubmitResult> {
+  submitFeedback(input: unknown): Promise<FeedbackSubmitResult> {
+    return this.submit(input, false);
+  }
+
+  submitSecretaryFeedback(input: unknown): Promise<FeedbackSubmitResult> {
+    return this.submit(input, true);
+  }
+
+  private async submit(input: unknown, secretary: boolean): Promise<FeedbackSubmitResult> {
     const url = resolveFeedbackEndpoint();
     if (!url) return failure("ENDPOINT_UNCONFIGURED", "Online feedback is unavailable. You can export this feedback locally.");
+    const signal = AbortSignal.timeout(timeoutMs);
     let multipart: ReturnType<typeof makeMultipart>;
     try {
-      const feedback = validateFeedback(input);
-      const diagnostics = this.diagnosticsFor(feedback);
+      const feedback = secretary ? validateSecretaryFeedback(input) : validateFeedback(input);
+      const diagnostics = secretary
+        ? (feedback.includeDiagnostics ? await this.collectFeedbackDiagnostics(feedback.originPageId, { cachePreview: false }) : undefined)
+        : this.diagnosticsFor(feedback);
       multipart = makeMultipart(feedback, diagnostics?.app ?? await this.application(),
         diagnostics?.environment ?? this.environment(), diagnostics);
     } catch (error) {
       if (!isVortexError(error)) throw error;
       return failure(error.details?.code === "PAYLOAD_TOO_LARGE" ? "PAYLOAD_TOO_LARGE" : "VALIDATION_ERROR", error.message);
     }
-    const signal = AbortSignal.timeout(timeoutMs);
     try {
       const send = async () => {
         let socket: Socket | undefined;

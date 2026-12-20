@@ -39,6 +39,7 @@ import {
   type EmbeddedViewBounds,
   type EvaluationFeatureMode,
   type FeedbackPrefillPayload,
+  type FeedbackSubmitResult,
   type FileDialogOptions,
   type RpcCallContext,
   type SelectedDirectoryTarget,
@@ -88,7 +89,7 @@ import { PreferencesStore, validateWorkspaceDirectoryPatch } from "./preferences
 import { PreviewViewManager } from "./preview-view-manager.js";
 import { prepareSkyProtocol, registerStaticProtocol, type StaticProtocolRegistry } from "./protocol.js";
 import { terminalEventAudience } from "./terminal-events.js";
-import { DesktopUpdateService, UPDATE_CHANGED_EVENT, type UpdateChannel } from "./update-service.js";
+import { DesktopUpdateService, UPDATE_CHANGED_EVENT, type DesktopUpdateServiceOptions, type UpdateChannel } from "./update-service.js";
 import { EmbeddedViewManager, type MountEmbeddedViewOptions } from "./views.js";
 import { forwardConsole, logShell, watchHostWindow } from "./watchdog.js";
 
@@ -276,6 +277,8 @@ export interface LaunchSkyShellOptions {
   releasePublicKeyPem?: string;
   /** When true, verify downloaded installers with native OS signature checks (defaults to app.isPackaged). */
   verifyNativeUpdateSignature?: boolean;
+  installAndRestart?: DesktopUpdateServiceOptions["installAndRestart"];
+  quitForInstaller?: DesktopUpdateServiceOptions["quitForInstaller"];
   /** Optional explicit Electron module injection (useful for testing). */
   electron?: typeof Electron;
   /** Optional runtime window icon (used on Windows/Linux so running windows show the open-book icon). */
@@ -289,6 +292,7 @@ export interface SkyShellInstance {
   readonly staticProtocol?: StaticProtocolRegistry;
   emitEvent(topic: string, payload?: unknown, ownerCallerId?: string): void;
   dispatchNavigate(payload: ShellNavigatePayload): void;
+  submitSecretaryFeedback?(params: Record<string, unknown>): Promise<FeedbackSubmitResult>;
   close(): Promise<void>;
 }
 
@@ -317,7 +321,6 @@ function samePagePreferences(a: UiPreferences, b: UiPreferences): boolean {
     ...a,
     lastPageId: b.lastPageId,
     startupLanding: b.startupLanding,
-    feedbackOrb: b.feedbackOrb,
     feedbackOrbBottomRatio: b.feedbackOrbBottomRatio,
   }, b);
 }
@@ -630,6 +633,8 @@ export async function launchSkyShell(
           onChange: (state) => sendMainEvent(UPDATE_CHANGED_EVENT, state),
           openPath: (filePath) => shell.openPath(filePath),
           showItemInFolder: (filePath) => shell.showItemInFolder(filePath),
+          installAndRestart: options.installAndRestart,
+          quitForInstaller: options.quitForInstaller,
         });
       } catch (error) {
         logShell("warn", `update checker disabled: ${error instanceof Error ? error.message : String(error)}`);
@@ -1239,6 +1244,7 @@ export async function launchSkyShell(
         }
         case "shell.update.download": return updateService.downloadVerifiedUpdate();
         case "shell.update.open": return updateService.openDownloadedUpdate();
+        case "shell.update.installAndRestart": return updateService.installAndRestart();
         case "shell.update.reveal": return updateService.revealDownloadedUpdate();
         default: throw notFound("Unknown update method.");
       }
@@ -1777,6 +1783,7 @@ export async function launchSkyShell(
     views,
     staticProtocol,
     emitEvent,
+    ...(feedback && { submitSecretaryFeedback: (params: Record<string, unknown>) => feedback.submitSecretaryFeedback(params) }),
     dispatchNavigate(payload: ShellNavigatePayload) {
       navigateMain(normalizeNavigatePayload({ ...payload }));
     },

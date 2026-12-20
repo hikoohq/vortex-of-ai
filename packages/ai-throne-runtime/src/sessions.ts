@@ -80,7 +80,10 @@ export class SessionPlanner {
     let input = mode === "workbenchResume"
       ? await this.workbenchResume(await this.records.findForWorkbench(string(params.recordId, "recordId")), caller)
       : await this.input(params, caller, mode === "workbenchOpen" ? "open" : mode);
-    if (mode === "workbenchOpen") input = { ...input, workbench: true, extra: {}, permissionMode: undefined, omitTools: false, hostMcp: false };
+    if (mode === "workbenchOpen") {
+      await existingLocation(input.cwd, input.cwd);
+      input = { ...input, workbench: true, extra: {}, permissionMode: undefined, omitTools: false, hostMcp: false };
+    }
     return this.planInput(input, replacing);
   }
 

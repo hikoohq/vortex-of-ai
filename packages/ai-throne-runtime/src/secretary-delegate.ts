@@ -1,7 +1,7 @@
 import { join } from "node:path";
 import {
-  failedPrecondition, forbidden, HOST_PREFERENCES_CHANGED_EVENT, invalidArgument, isVortexError, notFound,
-  sanitizeUiPreferences, uiPreferencesEqual, type RpcCallContext, type RpcHandler, type UiPreferences,
+  DEFAULT_UI_PREFERENCES, failedPrecondition, forbidden, HOST_PREFERENCES_CHANGED_EVENT, invalidArgument, isVortexError, notFound,
+  resolveSystemLocale, sanitizeUiPreferences, uiPreferencesEqual, unavailable, type RpcCallContext, type RpcHandler, type UiPreferences,
 } from "@hikoo-core/ai-law-contracts";
 import { checkId, gatewayDestinationDigest, isExternalGateway, object, readCatalog, string as nonEmptyString,
   validateDefaultWorkspacesDirSetting, validateGateway, type ExternalGateway } from "@hikoo-core/ai-scroll-spec";
@@ -56,17 +56,22 @@ export function createSecretaryDelegate(services: DelegateServices) {
   const { runtime, authority, plugins } = services;
   const preferencesPath = join(services.home, "desktop", "ui-preferences.json");
   const queue = new SerialQueue();
-  const readPreferences = async () => sanitizeUiPreferences(await readJsonFile<Partial<UiPreferences>>(preferencesPath));
+  const readPreferences = async (defaultLocale: unknown) => {
+    const saved = await readJsonFile<Partial<UiPreferences>>(preferencesPath);
+    const systemLocale = process.env.LC_ALL || process.env.LC_MESSAGES || process.env.LANG ||
+      Intl.DateTimeFormat().resolvedOptions().locale;
+    const locale = resolveSystemLocale(typeof defaultLocale === "string" ? defaultLocale : systemLocale);
+    return { preferences: sanitizeUiPreferences(saved, { ...DEFAULT_UI_PREFERENCES, locale }), hasSavedFile: saved !== undefined };
+  };
 
-  async function callAutostart(method: "shell.autostart.get" | "shell.autostart.set", params?: Record<string, unknown>) {
+  async function callShell(method: string, params: Record<string, unknown> | undefined, timeout: number) {
     for (const shell of services.shellPeers()) {
       try {
-        return await shell.call(method, params, 10_000);
+        return await shell.call(method, params, timeout);
       } catch (error) {
         if (!isVortexError(error) || (error.code !== "NOT_SUPPORTED" && error.code !== "NOT_FOUND")) throw error;
       }
     }
-    return autostartUnavailable;
   }
 
   const hostMethods: Readonly<Record<string, RpcHandler>> = Object.freeze({
@@ -77,23 +82,32 @@ export function createSecretaryDelegate(services: DelegateServices) {
       return plugins.setEnabled(p);
     },
     "plugins.rollback": p => plugins.rollback(p),
-    "preferences.get": () => queue.run(readPreferences),
+    "preferences.get": ({ defaultLocale, withSavedFile }) => queue.run(async () => {
+      const snapshot = await readPreferences(defaultLocale);
+      return withSavedFile === true ? snapshot : snapshot.preferences;
+    }),
     "preferences.update": p => queue.run(async () => {
-      const current = await readPreferences();
+      const { preferences: current, hasSavedFile } = await readPreferences(p.defaultLocale);
       const patch = Object.hasOwn(p, "defaultWorkspacesDir")
         ? { ...p, defaultWorkspacesDir: await validateDefaultWorkspacesDirSetting(p.defaultWorkspacesDir, services.home) }
         : p;
       const next = sanitizeUiPreferences(patch, current);
-      if (!uiPreferencesEqual(next, current)) {
+      if (!uiPreferencesEqual(next, current) || (!hasSavedFile && typeof p.locale === "string" && p.locale.trim())) {
         await writeJsonAtomic(preferencesPath, next);
         services.emit(HOST_PREFERENCES_CHANGED_EVENT, next);
       }
       return next;
     }),
-    "autostart.get": () => callAutostart("shell.autostart.get"),
-    "autostart.set": ({ enabled }) => {
+    "autostart.get": async () => await callShell("shell.autostart.get", undefined, 10_000) ?? autostartUnavailable,
+    "autostart.set": async ({ enabled }) => {
       if (typeof enabled !== "boolean") throw invalidArgument("Expected an enabled boolean.");
-      return callAutostart("shell.autostart.set", { enabled });
+      return await callShell("shell.autostart.set", { enabled }, 10_000) ?? autostartUnavailable;
+    },
+    // The official secretary action reaches this delegate after user approval.
+    "feedback.submit": async params => {
+      const result = await callShell("shell.feedback.submit", params, 20_000);
+      if (result === undefined) throw unavailable("主壳窗口未连接，无法提交反馈。");
+      return result;
     },
   } satisfies Record<string, RpcHandler>);
 
