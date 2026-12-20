@@ -217,7 +217,7 @@ export class TerminalService {
     const { workspaceId, memberId, relayThreadId, secretaryId, recordId, sessionId, title, permissionMode, ...target } = input;
     if (Boolean(workspaceId) !== Boolean(memberId || relayThreadId) || (memberId && relayThreadId) || (workspaceId && secretaryId))
       throw invalidArgument("Expected a member, a relay thread, a secretary or an unbound target.");
-    if (permissionMode !== undefined && !secretaryId) throw invalidArgument("An execution permission override requires a secretary.");
+    if (permissionMode !== undefined && !secretaryId && !relayThreadId) throw invalidArgument("An execution permission override requires a secretary or relay thread.");
     const owner = callerKey(caller);
     const { chase, pty } = this.services;
     const connection = sessionId ? await chase.tuiConnection(sessionId, owner) : null;
