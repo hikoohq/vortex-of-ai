@@ -9,7 +9,7 @@ import { createConnection, createServer } from "node:net";
 import { join } from "node:path";
 import { test } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import type { HarnessAdapterSummary } from "@hikoo-core/ai-chase-runtime";
 import { MARKET_PLUGIN_ID, PLUGIN_MANIFEST_VERSION, PLUGIN_PROTOCOL_MAJOR, WORKSPACE_SERVICES_CHANGED_EVENT,
   type HarnessMcpServer, type HarnessSubscriptionProfile, type NotificationCenterSnapshot, type OfficialPrivilege,
@@ -18,7 +18,7 @@ import { createWorkspace, removeResource, writeResource, type Catalog } from "@h
 import { isProcessAlive, JsonRpcPeer, LineTransport } from "@hikoo-core/ai-tide-core";
 import { DEFAULT_CONNECT_TIMEOUT_MS, protocolMajor, takeDaemonLock, ThroneClient, waitForDaemonLockRelease } from "../client.js";
 import { assertCorePolicy } from "../core-policy.js";
-import { attachDaemonShutdown, startThroneDaemon } from "../daemon.js";
+import { attachDaemonShutdown, resolveDaemonVersion, startThroneDaemon } from "../daemon.js";
 import { servicePaths } from "../local-security.js";
 import { checkMcp } from "../mcp-check.js";
 import { ThroneRuntime } from "../runtime.js";
@@ -707,6 +707,45 @@ test("daemon discovery preserves a listening service with an incompatible or cor
     });
     assert.equal(await readFile(discovery, "utf8"), contents);
   }
+});
+
+test("daemon reads the packaged desktop version before a stale environment version", async t => {
+  const root = await temporaryDirectory(t, "daemon-version-");
+  const desktop = join(root, "app.asar", "desktop"), manifest = join(desktop, "package.json");
+  const runtime = ["node_modules", "@hikoo-core", "ai-throne-runtime", "dist", "daemon-entry.js"];
+  const env = { HIKOO_APP_VERSION: "0.1.2" };
+  await mkdir(desktop, { recursive: true });
+  await writeFile(manifest, JSON.stringify({ version: " 0.1.1 " }));
+  for (const archive of ["app.asar", "app.asar.unpacked"]) {
+    const entry = pathToFileURL(join(root, archive, ...runtime));
+    assert.equal(await resolveDaemonVersion(entry, env), "0.1.1");
+  }
+
+  await writeFile(manifest, JSON.stringify({ version: "invalid" }));
+  assert.equal(await resolveDaemonVersion(pathToFileURL(join(root, "app.asar.unpacked", ...runtime)), env), undefined);
+});
+
+test("daemon uses environment version for dev and missing packages, and honors explicit undefined", async t => {
+  const f = await sandbox(t);
+  setTestEnv(t, "HIKOO_APP_VERSION", " 0.1.2 ");
+  const desktop = join(f.root, "desktop");
+  await mkdir(desktop);
+  await writeFile(join(desktop, "package.json"), JSON.stringify({ version: "0.1.1" }));
+  const devEntry = pathToFileURL(join(f.root, "checkout", "packages", "ai-throne-runtime", "dist", "daemon-entry.js"));
+  const runtime = ["node_modules", "@hikoo-core", "ai-throne-runtime", "dist", "daemon-entry.js"];
+  const deployedEntry = pathToFileURL(join(f.root, ...runtime));
+  const missingPackage = pathToFileURL(join(f.root, "app.asar.unpacked", ...runtime));
+  assert.equal(await resolveDaemonVersion(devEntry), "0.1.2");
+  assert.equal(await resolveDaemonVersion(deployedEntry), "0.1.1");
+  assert.equal(await resolveDaemonVersion(missingPackage), "0.1.2");
+  assert.equal(await resolveDaemonVersion(devEntry, { HIKOO_APP_VERSION: "invalid" }), undefined);
+
+  const { discovery } = await servicePaths(f.home);
+  const discoveryVersion = async () => JSON.parse(await readFile(discovery, "utf8")).version;
+  await f.start();
+  assert.equal(await discoveryVersion(), "0.1.2");
+  await f.start({ version: undefined });
+  assert.equal(await discoveryVersion(), undefined);
 });
 
 test("desktop rejects an older or unversioned daemon and preserves a newer daemon", async t => {

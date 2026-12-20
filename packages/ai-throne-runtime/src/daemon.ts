@@ -132,6 +132,20 @@ export function attachDaemonShutdown(daemon: { stop(): Promise<void> }, {
   return { onStopping, finish };
 }
 
+export async function resolveDaemonVersion(entryUrl: string | URL, env = process.env): Promise<string | undefined> {
+  if (/[\\/](?:app\.asar(?:\.unpacked)?|node_modules[\\/]@hikoo-core[\\/]ai-throne-runtime[\\/]dist)[\\/]/.test(fileURLToPath(entryUrl))) {
+    // The daemon entry may be unpacked, while the desktop manifest stays in the ASAR archive.
+    const manifest = fileURLToPath(new URL("../../../../desktop/package.json", entryUrl))
+      .replace(/([\\/])app\.asar\.unpacked(?=[\\/]desktop[\\/]package\.json$)/, "$1app.asar");
+    const desktop = await readJsonFile<{ version?: unknown } | null>(manifest);
+    if (desktop !== undefined) {
+      const version = desktop?.version;
+      return typeof version === "string" ? semver.valid(version.trim()) ?? undefined : undefined;
+    }
+  }
+  return semver.valid(env.HIKOO_APP_VERSION?.trim()) ?? undefined;
+}
+
 export async function startThroneDaemon(
   options: { home?: string; officialKey?: string; adapterPackages?: string[];
     version?: string;
@@ -139,7 +153,8 @@ export async function startThroneDaemon(
     idleTimeoutMs?: number; adapterIdleTimeoutMs?: number; onStopping?: () => void } = {},
 ) {
   const rpcLogger = defaultLogger("daemon");
-  const version = semver.valid(options.version?.trim() || process.env.HIKOO_APP_VERSION?.trim()) ?? undefined;
+  const rawVersion = Object.hasOwn(options, "version") ? options.version : process.env.HIKOO_APP_VERSION;
+  const version = semver.valid(rawVersion?.trim()) ?? undefined;
   const paths = await servicePaths(options.home);
   const lock = await takeDaemonLock(paths);
   if (!lock) return;

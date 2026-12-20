@@ -1,8 +1,8 @@
 import * as assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import fs from "node:fs";
+import { createReadStream, writeFileSync } from "node:fs";
 import { mkdtemp, readdir, rename, rm, symlink, unlink, utimes, writeFile } from "node:fs/promises";
-import { syncBuiltinESMExports } from "node:module";
+import { createRequire, syncBuiltinESMExports } from "node:module";
 import { homedir, tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { test, type TestContext } from "node:test";
@@ -35,7 +35,9 @@ test("binary trust hashes unsigned files and leaves directories unhashed", async
   assert.deepEqual(await inspectBinaryTrust(dir), { signature: { status: "unsigned" } });
 });
 
-function observeReads(t: TestContext, read = fs.createReadStream) {
+function observeReads(t: TestContext, read: typeof createReadStream = createReadStream) {
+  // Mock the writable CommonJS export and synchronize the ESM binding used by production.
+  const fs: typeof import("node:fs") = createRequire(import.meta.url)("node:fs");
   const stream = t.mock.method(fs, "createReadStream", read);
   syncBuiltinESMExports();
   t.after(() => { stream.mock.restore(); syncBuiltinESMExports(); });
@@ -88,13 +90,13 @@ test("binary trust shares concurrent reads and rechecks file fingerprints", asyn
 test("binary trust discards an inspection when the file changes during the read", async t => {
   const dir = await mkdtemp(join(tmpdir(), "hikoo-trust-change-"));
   t.after(() => rm(dir, { recursive: true, force: true }));
-  const file = join(dir, "engine"), original = fs.createReadStream;
+  const file = join(dir, "engine"), original = createReadStream;
   await writeFile(file, "original");
   let updated = false;
-  const reads = observeReads(t, (...args) => {
+  const reads = observeReads(t, (...args: Parameters<typeof createReadStream>) => {
     const stream = original(...args);
     if (!updated) stream.once("end", () => {
-      fs.writeFileSync(file, "updated executable");
+      writeFileSync(file, "updated executable");
       updated = true;
     });
     return stream;

@@ -76,7 +76,7 @@ test("identity save inspects only its bound Harness and projects the same identi
   const { adapter, core, home, root } = await setupSessions(t);
   const otherEntry = join(root, "other-engine");
   await writeFile(otherEntry, "Other Harness", { mode: 0o755 });
-  await writeResource(home, "harness", "other", { targetId: adapter.targetId, entryPath: otherEntry });
+  await writeResource(home, "harness", "other", { id: "other", targetId: adapter.targetId, entryPath: otherEntry });
   await writeResource(home, "identity", "daily", { harness: "local" });
   await writeResource(home, "identity", "unrelated", { harness: "other" });
   const inspect = t.mock.method(Harnesses.prototype, "inspect");
