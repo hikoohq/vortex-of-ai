@@ -102,8 +102,14 @@ test("binary trust discards an inspection when the file changes during the read"
     });
     return stream;
   });
-  await assert.rejects(inspectBinaryTrust(file), { code: "FAILED_PRECONDITION" });
-  assert.equal((await inspectBinaryTrust(file)).sha256, createHash("sha256").update("updated executable").digest("hex"));
+  assert.deepEqual(await inspectBinaryTrust(file), {
+    sha256: createHash("sha256").update("original").digest("hex"),
+    signature: { status: "invalid", reason: "CODESIGN_VERIFY_FAILED" },
+  });
+  assert.deepEqual(await inspectBinaryTrust(file), {
+    sha256: createHash("sha256").update("updated executable").digest("hex"),
+    signature: { status: "unsigned" },
+  });
   assert.equal(reads.callCount(), 2);
 });
 

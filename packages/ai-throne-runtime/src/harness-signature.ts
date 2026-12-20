@@ -3,7 +3,6 @@ import { createHash } from "node:crypto";
 import { createReadStream, type BigIntStats } from "node:fs";
 import { realpath, stat } from "node:fs/promises";
 import { promisify } from "node:util";
-import { failedPrecondition } from "@hikoo-core/ai-law-contracts";
 
 export interface BinaryCodeSignature {
   platform: "darwin";
@@ -93,11 +92,10 @@ function trustKey(path: string, { dev, ino, size, mtimeNs, ctimeNs }: BigIntStat
 async function readBinaryTrust(path: string, key: string): Promise<BinaryTrustInfo> {
   const sha256 = await hashFileSha256(path);
   const signature = process.platform === "darwin" ? await inspectMacSignature(path) : { status: "unsigned" } as const;
-  if (trustKey(path, await stat(path, { bigint: true })) !== key)
-    throw failedPrecondition("Harness executable changed while checking its trust.");
+  const after = signature ? await stat(path, { bigint: true }).catch(() => undefined) : undefined;
+  if (!signature || !after || trustKey(path, after) !== key) return { sha256, signature: verificationFailed };
 
-  const trust = { sha256, signature: signature ?? verificationFailed };
-  if (!signature) return trust;
+  const trust = { sha256, signature };
   if (trustCache.size >= MAX_TRUST_ENTRIES) trustCache.delete(trustCache.keys().next().value!);
   trustCache.set(key, trust);
   return trust;
