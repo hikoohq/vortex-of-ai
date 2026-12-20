@@ -7,6 +7,7 @@ import { failedPrecondition, type AdapterCapabilitySummary, type CoreIdentityDoc
 import { harnessNativeLinksPath, readResource, readUserTagsFile, removeResource, writeResource, type IdentitiesCatalogResult } from "@hikoo-core/ai-scroll-spec";
 import { writeJsonAtomic } from "@hikoo-core/ai-tide-core";
 import { adapterMethods } from "@hikoo-core/ai-tide-core/adapter";
+import { Harnesses } from "../harnesses.js";
 import { sandbox, writePluginFixture } from "./daemon-fixture.js";
 import { bridgeAdapter, setupSessions, written } from "./session-fixture.js";
 
@@ -69,6 +70,28 @@ test("identity catalogs report explicit launch capabilities and the adapter quot
   const { openTui, tuiResume, openDesktop, openDesktopDirectory, quotaMode, supportsOfflineQuota } = catalog.adapterCapabilities![adapter.targetId];
   assert.deepEqual({ openTui, tuiResume, openDesktop, openDesktopDirectory, quotaMode, supportsOfflineQuota },
     { openTui: true, tuiResume: false, openDesktop: true, openDesktopDirectory: false, quotaMode: "manual-online", supportsOfflineQuota: true });
+});
+
+test("identity save inspects only its bound Harness and projects the same identity as get", async t => {
+  const { adapter, core, home, root } = await setupSessions(t);
+  const otherEntry = join(root, "other-engine");
+  await writeFile(otherEntry, "Other Harness", { mode: 0o755 });
+  await writeResource(home, "harness", "other", { targetId: adapter.targetId, entryPath: otherEntry });
+  await writeResource(home, "identity", "daily", { harness: "local" });
+  await writeResource(home, "identity", "unrelated", { harness: "other" });
+  const inspect = t.mock.method(Harnesses.prototype, "inspect");
+
+  type Result = CoreIdentityDocumentItem & { adapterCapabilities: Record<string, AdapterCapabilitySummary>;
+    harnessCapabilities: Record<string, AdapterCapabilitySummary> };
+  const saved = await core<Result>("identities.save", { id: "daily", userTags: ["work"],
+    document: { specVersion: "1", harness: "local", name: "Edited", model: "fixture", tools: [{ kind: "skill", id: "missing" }] } });
+  assert.deepEqual(inspect.mock.calls.map(({ arguments: [harness] }) => harness.id), ["local"]);
+  const read = await core<Result>("identities.get", { identity: "daily" });
+  const { harnessCapabilities: savedCapabilities, ...savedIdentity } = saved;
+  const { harnessCapabilities: allCapabilities, ...readIdentity } = read;
+  assert.deepEqual(savedIdentity, readIdentity);
+  assert.deepEqual(Object.keys(allCapabilities).sort(), ["local", "other"]);
+  assert.deepEqual(savedCapabilities, { local: allCapabilities.local });
 });
 
 test("inline identity tools require an official provider and refresh catalog secret counts on save", { timeout: 8_000 }, async t => {

@@ -1,9 +1,12 @@
 import * as assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { test } from "node:test";
+import fs from "node:fs";
+import { mkdtemp, readdir, rename, rm, symlink, unlink, utimes, writeFile } from "node:fs/promises";
+import { syncBuiltinESMExports } from "node:module";
+import { homedir, tmpdir } from "node:os";
+import { basename, join } from "node:path";
+import { test, type TestContext } from "node:test";
+import { runProcess } from "@hikoo-core/ai-tide-core";
 import { hashFileSha256, inspectBinaryTrust, parseMacCodesignDetails } from "../harness-signature.js";
 
 test("codesign details identify Apple distribution signatures and reject incomplete or untrusted identities", () => {
@@ -30,4 +33,114 @@ test("binary trust hashes unsigned files and leaves directories unhashed", async
   assert.equal(await hashFileSha256(file), sha256);
   assert.deepEqual(await inspectBinaryTrust(file), { sha256, signature: { status: "unsigned" } });
   assert.deepEqual(await inspectBinaryTrust(dir), { signature: { status: "unsigned" } });
+});
+
+function observeReads(t: TestContext, read = fs.createReadStream) {
+  const stream = t.mock.method(fs, "createReadStream", read);
+  syncBuiltinESMExports();
+  t.after(() => { stream.mock.restore(); syncBuiltinESMExports(); });
+  return stream.mock;
+}
+
+async function fastestWarmRead(path: string, expected: Awaited<ReturnType<typeof inspectBinaryTrust>>) {
+  let fastest = Infinity;
+  for (let attempt = 0; attempt < 5; attempt++) {
+    const started = performance.now();
+    const trust = await inspectBinaryTrust(path);
+    fastest = Math.min(fastest, performance.now() - started);
+    assert.deepEqual(trust, expected);
+  }
+  return fastest;
+}
+
+test("binary trust shares concurrent reads and rechecks file fingerprints", async t => {
+  const dir = await mkdtemp(join(tmpdir(), "hikoo-trust-cache-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const file = join(dir, "engine"), other = join(dir, "other"), link = join(dir, "current");
+  const digest = (text: string) => createHash("sha256").update(text).digest("hex");
+  await writeFile(file, "first");
+  await symlink(file, link);
+  const reads = observeReads(t);
+
+  const first = await Promise.all(Array.from({ length: 8 }, () => inspectBinaryTrust(link)));
+  assert.deepEqual(first.map(item => item.sha256), Array(8).fill(digest("first")));
+  const warm = await fastestWarmRead(link, first[0]);
+  assert.ok(warm < 5, `Warm trust lookup took ${warm.toFixed(2)} ms`);
+  assert.equal(reads.callCount(), 1);
+
+  await writeFile(file, "second");
+  assert.equal((await inspectBinaryTrust(link)).sha256, digest("second"));
+  const earlier = new Date(Date.now() - 3_600_000);
+  await utimes(file, earlier, earlier);
+  assert.equal((await inspectBinaryTrust(link)).sha256, digest("second"));
+  assert.equal(reads.callCount(), 3);
+
+  await writeFile(other, "third");
+  await rename(other, file);
+  assert.equal((await inspectBinaryTrust(link)).sha256, digest("third"));
+  await writeFile(other, "fourth");
+  await unlink(link);
+  await symlink(other, link);
+  assert.equal((await inspectBinaryTrust(link)).sha256, digest("fourth"));
+  assert.equal(reads.callCount(), 5);
+});
+
+test("binary trust discards an inspection when the file changes during the read", async t => {
+  const dir = await mkdtemp(join(tmpdir(), "hikoo-trust-change-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const file = join(dir, "engine"), original = fs.createReadStream;
+  await writeFile(file, "original");
+  let updated = false;
+  const reads = observeReads(t, (...args) => {
+    const stream = original(...args);
+    if (!updated) stream.once("end", () => {
+      fs.writeFileSync(file, "updated executable");
+      updated = true;
+    });
+    return stream;
+  });
+  await assert.rejects(inspectBinaryTrust(file), { code: "FAILED_PRECONDITION" });
+  assert.equal((await inspectBinaryTrust(file)).sha256, createHash("sha256").update("updated executable").digest("hex"));
+  assert.equal(reads.callCount(), 2);
+});
+
+async function findSignedMacExecutable() {
+  for (const directory of ["/Applications", join(homedir(), "Applications")]) {
+    for (const name of await readdir(directory).catch(() => [])) {
+      if (!name.endsWith(".app")) continue;
+      const contents = join(directory, name, "Contents");
+      const plist = await runProcess("/usr/bin/plutil", ["-extract", "CFBundleExecutable", "raw", "-o", "-", join(contents, "Info.plist")]);
+      const executable = plist.stdout.trim();
+      if (plist.code !== 0 || !executable || basename(executable) !== executable) continue;
+      const file = join(contents, "MacOS", executable);
+      const details = await runProcess("/usr/bin/codesign", ["-dv", "--verbose=2", "--", file]);
+      if (details.code !== 0 || !/^TeamIdentifier=\S+$/m.test(details.stderr) || !/^Authority=Developer ID Application:/m.test(details.stderr)) continue;
+      const verify = await runProcess("/usr/bin/codesign", ["--verify", "--strict", "-R=anchor apple generic", "--", file], { timeoutMs: 5_000 });
+      if (verify.code === 0) return file;
+    }
+  }
+}
+
+test("macOS verifies a real signed executable through a symlink and observes its retargeting", { skip: process.platform !== "darwin" }, async t => {
+  const dir = await mkdtemp(join(tmpdir(), "hikoo-trust-macos-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const signed = await findSignedMacExecutable();
+  const link = join(dir, "current"), unsigned = join(dir, "unsigned");
+  await writeFile(unsigned, "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+  await symlink(signed ?? "/usr/bin/true", link);
+
+  const cold = await inspectBinaryTrust(link);
+  if (signed) assert.equal(cold.signature.status, "verified");
+  else {
+    t.diagnostic("No signed app with a TeamIdentifier was installed. Exercising a macOS-signed system binary.");
+    assert.notEqual(cold.signature.status, "unsigned");
+  }
+  const warm = await fastestWarmRead(link, cold);
+  t.diagnostic(`Warm real symlink lookup: ${warm.toFixed(3)} ms`);
+  assert.ok(warm < 2, `Warm signed symlink lookup took ${warm.toFixed(2)} ms`);
+  await unlink(link);
+  await symlink(unsigned, link);
+  const retargeted = await inspectBinaryTrust(link);
+  assert.deepEqual(retargeted.signature, { status: "unsigned" });
+  assert.notEqual(retargeted.sha256, cold.sha256);
 });

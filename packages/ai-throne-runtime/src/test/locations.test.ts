@@ -8,6 +8,8 @@ import { timeoutError, type HarnessInstallationCapabilityOverride, type HarnessL
 import { createWorkspace, harnessPath, readGroup, workspacePaths, worktreePath, writeGroup, writeResource } from "@hikoo-core/ai-scroll-spec";
 import { quitMacApp, runProcess } from "@hikoo-core/ai-tide-core";
 import { writeLauncher } from "../locations.js";
+import { PtyManager } from "../pty-manager.js";
+import { TerminalService } from "../terminal-service.js";
 import { WorkspaceLocations } from "../workspace-locations.js";
 import { isLegacyMiniMaxNativeLocation } from "../session-helpers.js";
 import { buildWindowsExternalLaunch, discoverTerminalApps, openExternalTui, terminalAppsResult } from "../terminal-apps.js";
@@ -107,6 +109,37 @@ test("Windows discovers launchable terminal apps in order and reports the embedd
   }
   assert.equal(terminalAppsResult([], "darwin").embeddedSupported, true);
   assert.equal(terminalAppsResult([], "linux").embeddedSupported, true);
+});
+
+test("terminal app RPC shares discovery, expires it after 30 seconds and retries failures", async t => {
+  const root = await temporaryDirectory(t, "terminal-apps-");
+  let fail = false;
+  const discover = t.mock.fn(async () => {
+    if (fail) throw new Error("Probe failed");
+    return [];
+  });
+  const service = new TerminalService({ pty: new PtyManager(), shellOnline: () => true, publish() {},
+    chase: { tuiConnection: async () => null, tuiPlan: () => undefined, reserveTui: () => () => undefined },
+  }, { plan: async () => assert.fail("Unexpected plan"), requireCurrentTuiPermission: async () => assert.fail("Unexpected check") },
+  root, () => assert.fail("Unexpected adapter lookup"), () => true, discover);
+  t.after(() => service.dispose());
+  t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
+  const rpc = service.methods()["locations.terminalApps"], list = () => rpc({}, host);
+
+  const [first, concurrent] = await Promise.all([list(), list()]);
+  assert.deepEqual(first, terminalAppsResult([]));
+  assert.deepEqual(concurrent, first);
+  assert.equal(discover.mock.callCount(), 1);
+  t.mock.timers.tick(29_999);
+  assert.deepEqual(await list(), first);
+  assert.equal(discover.mock.callCount(), 1);
+
+  t.mock.timers.tick(1);
+  fail = true;
+  await assert.rejects(list(), /Probe failed/);
+  fail = false;
+  assert.deepEqual(await list(), first);
+  assert.equal(discover.mock.callCount(), 3);
 });
 
 test("Windows external launch escapes terminal delimiters and preserves literal PowerShell paths", () => {

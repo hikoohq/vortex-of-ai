@@ -7,7 +7,7 @@ import {
   type AdapterCapabilitySummary, type CoreIdentityDocumentItem, type CoreIdentityIssue, type CoreIdentityItem, type CoreIdentityRef,
   type HarnessAccountRecord, type HarnessModelQuotaResolution, type IDENTITY_CORE_METHODS, type IdentitiesCatalogInput, type IdentitiesListInput, type IdentitiesListResult,
   type IdentityAttachCombinationInput, type IdentityCopyInput, type IdentityRemoveInput, type IdentitySaveInput, type IdentityUserTagsInput,
-  type IdentityUserTagsResult, type InlineToolDetail, type InlineToolSaveResult, type RpcHandler,
+  type IdentityUserTagsResult, type InlineToolDetail, type InlineToolSaveResult, type RpcHandler, type UserTagsStoreFile,
 } from "@hikoo-core/ai-law-contracts";
 import type { ChaseRuntime } from "@hikoo-core/ai-chase-runtime";
 import {
@@ -84,8 +84,8 @@ function withDocument(item: IdentitiesListResult["identities"][number]): CoreIde
   return { ...item, document: item.document };
 }
 
-function referencedSkillIds(catalog: Catalog): Set<string> {
-  const combinations = new Map(catalog.resources.flatMap(item => item.kind === "combination" ? [[item.id, item.items] as const] : []));
+function referencedSkillIds(resources: Catalog["resources"]): Set<string> {
+  const combinations = new Map(resources.flatMap(item => item.kind === "combination" ? [[item.id, item.items] as const] : []));
   const skillIds = new Set<string>(), visited = new Set<string>();
   function collect({ kind, id }: Selection) {
     if (kind === "skill") skillIds.add(id);
@@ -94,7 +94,7 @@ function referencedSkillIds(catalog: Catalog): Set<string> {
       combinations.get(id)?.forEach(collect);
     }
   }
-  for (const item of catalog.resources) if (item.kind === "identity") item.tools.forEach(collect);
+  for (const item of resources) if (item.kind === "identity") item.tools.forEach(collect);
   return skillIds;
 }
 
@@ -152,6 +152,77 @@ function validateIdentityRoute(route: SessionRoute, harness: Harness, caps?: Ada
     throw failedPrecondition("Engine does not support managed accounts.", { code: DETAIL_CODES.IDENTITY_LOGIN_UNSUPPORTED });
 }
 
+type IdentityProjectionContext = {
+  resources: Catalog["resources"];
+  tagStore: UserTagsStoreFile;
+  accountById: ReadonlyMap<string, HarnessAccountRecord>;
+  marketIdentities: ReadonlySet<string>;
+  adaptersByTarget: ReadonlyMap<string, AdapterCapabilitySummary>;
+  capabilitiesByHarness: ReadonlyMap<string, AdapterCapabilitySummary>;
+};
+
+function projectIdentityItem(resource: Identity | Harness, ref: CoreIdentityRef, input: IdentitiesListInput,
+  { harness, identity, gateway, options, issues, tools }: ReturnType<typeof resolveIdentity>,
+  { adapter, accountById, marketIdentities, tagStore, modelQuota }: Pick<IdentityProjectionContext, "accountById" | "marketIdentities" | "tagStore"> & {
+    adapter?: AdapterCapabilitySummary;
+    modelQuota?: HarnessModelQuotaResolution;
+  }): CoreIdentityItem {
+  const defaultIdentity = resource.kind === "harness";
+  const identityIssues: CoreIdentityIssue[] = [...issues];
+  if (harness && adapter) {
+    const { targetId } = harness;
+    const supportedProtocols = adapter.supportedModelProtocols;
+    if (gateway && !getGatewayIngressProtocols(gateway).some(protocol => supportedProtocols.includes(protocol))) {
+      identityIssues.push({ code: "GATEWAY_PROTOCOL_INCOMPATIBLE", severity: "error",
+        details: { targetId, ...(gateway.protocol ? { protocol: gateway.protocol } : {}), supportedProtocols } });
+    }
+  }
+  if (identity?.accountId && harness) {
+    const { accountId } = identity;
+    const account = accountById.get(accountId);
+    const code = adapter && adapter.identityLogin !== true ? DETAIL_CODES.IDENTITY_LOGIN_UNSUPPORTED
+      : !account ? DETAIL_CODES.ACCOUNT_NOT_FOUND
+      : account.targetId !== harness.targetId ? DETAIL_CODES.ACCOUNT_TARGET_MISMATCH : undefined;
+    if (code) identityIssues.push({ code, severity: "error",
+      details: { accountId, targetId: harness.targetId, harnessId: harness.id, accountTargetId: account?.targetId } });
+  }
+  if (identity?.accountPool && harness && adapter && adapter.identityLogin !== true) {
+    identityIssues.push({ code: DETAIL_CODES.IDENTITY_LOGIN_UNSUPPORTED, severity: "error",
+      details: { targetId: harness.targetId, harnessId: harness.id } });
+  }
+  const marker = defaultIdentity ? undefined : resource.document[MARKET_MARKER];
+  const fromMarket = Boolean(marker) || (!defaultIdentity && marketIdentities.has(resource.id));
+  const categories = resource.categories;
+  const tags = identity?.tags;
+  const userTags = resolveResourceUserTags(tagStore, resource.kind, resource.id);
+  const harnessId = defaultIdentity ? resource.id : resource.harness;
+  const { quotaBuckets, quotaScopeBucket } = modelQuota ?? {};
+  return {
+    ref, id: resource.id, default: defaultIdentity,
+    name: defaultIdentity ? `${resource.label ?? resource.name} · 本机原生` : resource.name,
+    ...(defaultIdentity && { isNativeDefault: true as const, nativeExtensions: resource.nativeExtensions !== false,
+      ...(resource.defaultModel !== undefined && { defaultModel: resource.defaultModel }),
+      ...(resource.defaultReasoningEffort !== undefined && { defaultReasoningEffort: resource.defaultReasoningEffort }) }),
+    harnessId, pendingSetup: !defaultIdentity && !harnessId,
+    targetId: harness?.targetId, description: resource.description, avatar: identity?.avatar,
+    gateway: identity?.gateway, gatewayName: gateway?.name,
+    model: options.model, reasoningEffort: options.reasoningEffort, ...(quotaBuckets?.length && { quotaBuckets }),
+    ...(quotaScopeBucket && resolveSessionRoute(identity).mode === "native" && { quotaScopeBucket }),
+    accountId: identity?.accountId,
+    ...(identity?.accountPool && { accountPool: true }),
+    ...(options.contextWindowTokens !== undefined && { contextWindowTokens: options.contextWindowTokens }),
+    ...(identity?.permissionMode && { permissionMode: identity.permissionMode }),
+    tools: identity?.tools.map(({ kind, id }) => ({ kind, id })), tags,
+    userTags, fromMarket, marketCategories: fromMarket ? categories ?? [] : [],
+    ...(identity?.marketRecommendations !== undefined && { marketRecommendations: identity.marketRecommendations }),
+    issues: identityIssues,
+    ...(input.includeDocument && { document: defaultIdentity ? { specVersion: "1", harness: resource.id } : resource.document }),
+    ...(input.includeSystemPrompt && { systemPrompt: options.systemPrompt }),
+    ...(input.includeResolvedTools && { resolvedTools: tools.map(({ tool: { kind, id, name, targetId, digest }, sources }) =>
+      ({ kind, id, name, targetId, digest, sources })) }),
+  };
+}
+
 export function identityMethods({ home, chase, accounts, inspectHarness, adaptersReady, cache, tags, changed,
   toolingProvider, leasePlugin, pinLegacyIdentityPermission, missingSecretCount, resolveModelQuota }: IdentityServices) {
   const writes = new SerialQueue();
@@ -171,6 +242,22 @@ export function identityMethods({ home, chase, accounts, inspectHarness, adapter
     }
   }
 
+  function adapterCapabilitiesByTarget() {
+    return new Map(chase.listAdapters().map(adapter =>
+      [adapter.targetId, summarizeHarnessCapabilities(adapter.capabilities, adapter.supportsOfflineQuota === true)]));
+  }
+
+  async function project(resource: Identity | Harness, input: IdentitiesListInput, context: IdentityProjectionContext) {
+    const ref: CoreIdentityRef = resource.kind === "harness" ? { harness: resource.id } : { identity: resource.id };
+    const resolved = resolveIdentity(context.resources, ref);
+    const { harness, identity, options } = resolved;
+    const adapter = harness && (context.capabilitiesByHarness.get(harness.id) ?? context.adaptersByTarget.get(harness.targetId));
+    const effectiveModel = options.model?.trim();
+    const modelQuota = resource.kind === "identity" && !identity?.gateway?.trim() && harness?.targetId && effectiveModel
+      ? await resolveModelQuota?.(harness.targetId, effectiveModel).catch(() => undefined) : undefined;
+    return projectIdentityItem(resource, ref, input, resolved, { ...context, adapter, modelQuota });
+  }
+
   async function read(input: IdentitiesListInput, includeInventory = false) {
     await adaptersReady?.();
     const kinds: Kind[] = includeInventory ? ["identity", "harness", "skill", "mcp", "combination", "gateway"]
@@ -183,14 +270,13 @@ export function identityMethods({ home, chase, accounts, inspectHarness, adapter
       readMarketIdentityIds(home),
       includeInventory ? readHarnessNativeLinks(home).catch(() => emptyLinks) : Promise.resolve(emptyLinks),
     ]);
-    const skillIds = referencedSkillIds(catalog);
+    const skillIds = referencedSkillIds(catalog.resources);
     if (!includeInventory) {
       const skills = await cache.readSkills(skillIds);
       catalog.resources.push(...skills.resources);
       catalog.errors.push(...skills.errors);
     }
-    const adaptersByTarget = new Map(chase.listAdapters().map(adapter =>
-      [adapter.targetId, summarizeHarnessCapabilities(adapter.capabilities, adapter.supportsOfflineQuota === true)]));
+    const adaptersByTarget = adapterCapabilitiesByTarget();
     const harnessRows = catalog.resources.filter((row): row is Harness => row.kind === "harness");
     const installations = await Promise.all(harnessRows.map(async row => ({ ...row, ...await inspectHarness(row) })));
     const capabilitiesByHarness = new Map(installations.flatMap(row => row.capabilities ? [[row.id, row.capabilities] as const] : []));
@@ -199,72 +285,12 @@ export function identityMethods({ home, chase, accounts, inspectHarness, adapter
       const name = row.kind === "harness" && names.get(row.id);
       return name ? { ...row, name, label: name } : row;
     });
-    const accountById = new Map(records.map(account => [account.id, account]));
+    const projection = { resources, tagStore, marketIdentities, adaptersByTarget, capabilitiesByHarness,
+      accountById: new Map(records.map(account => [account.id, account])) };
     const identities: IdentitiesListResult["identities"] = [];
-
     for (const resource of resources) {
-      if (resource.kind !== "identity" && resource.kind !== "harness") continue;
-      const defaultIdentity = resource.kind === "harness";
-      if (defaultIdentity && input.includeDefault === false) continue;
-      const ref: CoreIdentityRef = defaultIdentity ? { harness: resource.id } : { identity: resource.id };
-      const { harness, identity, gateway, options, issues, tools } = resolveIdentity(resources, ref);
-      const identityIssues: CoreIdentityIssue[] = [...issues];
-      const adapter = harness && (capabilitiesByHarness.get(harness.id) ?? adaptersByTarget.get(harness.targetId));
-      if (harness && adapter) {
-        const { targetId } = harness;
-        const supportedProtocols = adapter.supportedModelProtocols;
-        if (gateway && !getGatewayIngressProtocols(gateway).some(protocol => supportedProtocols.includes(protocol))) {
-          identityIssues.push({ code: "GATEWAY_PROTOCOL_INCOMPATIBLE", severity: "error",
-            details: { targetId, ...(gateway.protocol ? { protocol: gateway.protocol } : {}), supportedProtocols } });
-        }
-      }
-      if (identity?.accountId && harness) {
-        const { accountId } = identity;
-        const account = accountById.get(accountId);
-        const code = adapter && adapter.identityLogin !== true ? DETAIL_CODES.IDENTITY_LOGIN_UNSUPPORTED
-          : !account ? DETAIL_CODES.ACCOUNT_NOT_FOUND
-          : account.targetId !== harness.targetId ? DETAIL_CODES.ACCOUNT_TARGET_MISMATCH : undefined;
-        if (code) identityIssues.push({ code, severity: "error",
-          details: { accountId, targetId: harness.targetId, harnessId: harness.id, accountTargetId: account?.targetId } });
-      }
-      if (identity?.accountPool && harness && adapter && adapter.identityLogin !== true) {
-        identityIssues.push({ code: DETAIL_CODES.IDENTITY_LOGIN_UNSUPPORTED, severity: "error",
-          details: { targetId: harness.targetId, harnessId: harness.id } });
-      }
-      const marker = defaultIdentity ? undefined : resource.document[MARKET_MARKER];
-      const fromMarket = Boolean(marker) || (!defaultIdentity && marketIdentities.has(resource.id));
-      const categories = resource.categories;
-      const tags = identity?.tags;
-      const userTags = resolveResourceUserTags(tagStore, resource.kind, resource.id);
-      const harnessId = defaultIdentity ? resource.id : resource.harness;
-      const effectiveModel = options.model?.trim();
-      const modelQuota = !defaultIdentity && !identity?.gateway?.trim() && harness?.targetId && effectiveModel
-        ? await resolveModelQuota?.(harness.targetId, effectiveModel).catch(() => undefined) : undefined;
-      const { quotaBuckets, quotaScopeBucket } = modelQuota ?? {};
-      identities.push({
-        ref, id: resource.id, default: defaultIdentity,
-        name: defaultIdentity ? `${resource.label ?? resource.name} · 本机原生` : resource.name,
-        ...(defaultIdentity && { isNativeDefault: true as const, nativeExtensions: resource.nativeExtensions !== false,
-          ...(resource.defaultModel !== undefined && { defaultModel: resource.defaultModel }),
-          ...(resource.defaultReasoningEffort !== undefined && { defaultReasoningEffort: resource.defaultReasoningEffort }) }),
-        harnessId, pendingSetup: !defaultIdentity && !harnessId,
-        targetId: harness?.targetId, description: resource.description, avatar: identity?.avatar,
-        gateway: identity?.gateway, gatewayName: gateway?.name,
-        model: options.model, reasoningEffort: options.reasoningEffort, ...(quotaBuckets?.length && { quotaBuckets }),
-        ...(quotaScopeBucket && resolveSessionRoute(identity).mode === "native" && { quotaScopeBucket }),
-        accountId: identity?.accountId,
-        ...(identity?.accountPool && { accountPool: true }),
-        ...(options.contextWindowTokens !== undefined && { contextWindowTokens: options.contextWindowTokens }),
-        ...(identity?.permissionMode && { permissionMode: identity.permissionMode }),
-        tools: identity?.tools.map(({ kind, id }) => ({ kind, id })), tags,
-        userTags, fromMarket, marketCategories: fromMarket ? categories ?? [] : [],
-        ...(identity?.marketRecommendations !== undefined && { marketRecommendations: identity.marketRecommendations }),
-        issues: identityIssues,
-        ...(input.includeDocument && { document: defaultIdentity ? { specVersion: "1", harness: resource.id } : resource.document }),
-        ...(input.includeSystemPrompt && { systemPrompt: options.systemPrompt }),
-        ...(input.includeResolvedTools && { resolvedTools: tools.map(({ tool: { kind, id, name, targetId, digest }, sources }) =>
-          ({ kind, id, name, targetId, digest, sources })) }),
-      });
+      if (resource.kind === "identity" || (resource.kind === "harness" && input.includeDefault !== false))
+        identities.push(await project(resource, input, projection));
     }
     const issues = includeInventory ? catalog.errors.filter(issue => issue.kind !== "skill" || skillIds.has(issue.file)) : catalog.errors;
     return { identities, issues, resources, records, tagStore, nativeLinks,
@@ -278,13 +304,40 @@ export function identityMethods({ home, chase, accounts, inspectHarness, adapter
     return { ...withDocument(item), adapterCapabilities, harnessCapabilities };
   }
 
+  async function readSingleIdentity(id: string) {
+    await adaptersReady?.();
+    const [identity, catalog, tagStore, records, marketIdentities] = await Promise.all([
+      readResource(home, "identity", id).catch(error => missingResource(error, "Identity")) as Promise<Identity>,
+      cache.read(["harness", "mcp", "combination", "gateway"]),
+      readUserTagsFile(home),
+      accounts.records(),
+      readMarketIdentityIds(home),
+    ]);
+    const resources = [identity, ...catalog.resources];
+    const adaptersByTarget = adapterCapabilitiesByTarget();
+    const harness = catalog.resources.find((row): row is Harness => row.kind === "harness" && row.id === identity.harness);
+    const [skills, installation] = await Promise.all([
+      cache.readSkills(referencedSkillIds(resources)),
+      harness && inspectHarness(harness),
+    ]);
+    resources.push(...skills.resources);
+    const capabilitiesByHarness = new Map<string, AdapterCapabilitySummary>();
+    if (harness && installation?.capabilities) capabilitiesByHarness.set(harness.id, installation.capabilities);
+    const item = await project(identity, { includeDocument: true }, {
+      resources, tagStore, marketIdentities, adaptersByTarget, capabilitiesByHarness,
+      accountById: new Map(records.map(account => [account.id, account])),
+    });
+    return { ...withDocument(item), adapterCapabilities: Object.fromEntries(adaptersByTarget),
+      harnessCapabilities: Object.fromEntries(capabilitiesByHarness) };
+  }
+
   async function write(id: string, document: Document, createOnly: boolean, userTags?: string[], replace = false) {
     if (createOnly) await assertIdentityIdAvailable(home, id);
     const commit = () => writeResource(home, "identity", id, document, { createOnly, replace });
     if (userTags === undefined) await commit();
     else await tags.update("identity", id, userTags, commit);
     changed({ kind: "identity", id });
-    return get({ identity: id });
+    return readSingleIdentity(id);
   }
 
   async function validateSavedRoute(identity: Identity, previous?: Identity) {

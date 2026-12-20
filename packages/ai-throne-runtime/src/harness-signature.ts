@@ -1,8 +1,9 @@
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
-import { createReadStream } from "node:fs";
-import { stat } from "node:fs/promises";
+import { createReadStream, type BigIntStats } from "node:fs";
+import { realpath, stat } from "node:fs/promises";
 import { promisify } from "node:util";
+import { failedPrecondition } from "@hikoo-core/ai-law-contracts";
 
 export interface BinaryCodeSignature {
   platform: "darwin";
@@ -24,6 +25,9 @@ export interface BinaryTrustInfo {
 const codesign = "/usr/bin/codesign";
 const runCodesign = promisify(execFile);
 const unsigned = (output: string) => /^(?:.*: )?code object is not signed at all\s*$/im.test(output);
+const MAX_TRUST_ENTRIES = 128;
+const trustCache = new Map<string, BinaryTrustInfo>();
+const trustInFlight = new Map<string, Promise<BinaryTrustInfo>>();
 
 export async function hashFileSha256(filePath: string): Promise<string> {
   const digest = createHash("sha256");
@@ -66,8 +70,32 @@ async function inspectMacSignature(path: string): Promise<CodeSignatureCheck> {
 
 export async function inspectBinaryTrust(entryPath: string, { isFile }: { isFile?: boolean } = {}): Promise<BinaryTrustInfo> {
   if (isFile === false) return { signature: { status: "unsigned" } };
-  if (!(await stat(entryPath)).isFile()) return { signature: { status: "unsigned" } };
-  const sha256 = await hashFileSha256(entryPath);
-  const signature = process.platform === "darwin" ? await inspectMacSignature(entryPath) : { status: "unsigned" } as const;
-  return { sha256, signature };
+  const resolved = await realpath(entryPath);
+  const info = await stat(resolved, { bigint: true });
+  if (!info.isFile()) return { signature: { status: "unsigned" } };
+  const key = trustKey(resolved, info);
+  const cached = trustCache.get(key);
+  if (cached) return cached;
+  const pending = trustInFlight.get(key);
+  if (pending) return pending;
+
+  const inspection = readBinaryTrust(resolved, key).finally(() => trustInFlight.delete(key));
+  trustInFlight.set(key, inspection);
+  return inspection;
+}
+
+function trustKey(path: string, { dev, ino, size, mtimeNs, ctimeNs }: BigIntStats) {
+  return `${path}\0${dev}:${ino}:${size}:${mtimeNs}:${ctimeNs}`;
+}
+
+async function readBinaryTrust(path: string, key: string): Promise<BinaryTrustInfo> {
+  const sha256 = await hashFileSha256(path);
+  const signature = process.platform === "darwin" ? await inspectMacSignature(path) : { status: "unsigned" } as const;
+  if (trustKey(path, await stat(path, { bigint: true })) !== key)
+    throw failedPrecondition("Harness executable changed while checking its trust.");
+
+  const trust = { sha256, signature };
+  if (trustCache.size >= MAX_TRUST_ENTRIES) trustCache.delete(trustCache.keys().next().value!);
+  trustCache.set(key, trust);
+  return trust;
 }

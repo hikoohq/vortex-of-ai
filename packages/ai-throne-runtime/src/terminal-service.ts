@@ -3,7 +3,7 @@ import {
   busy, callerKey, EXECUTION_PERMISSION_MODES, EXTERNAL_TERMINAL_APP_IDS, failedPrecondition, forbidden, invalidArgument, isVortexError, notFound, unavailable,
   TERMINAL_TUI_EXITED_EVENT, VortexError,
   type ExternalOpenTuiResult, type HarnessAdapter, type HarnessTuiConnection, type RpcCallContext, type RpcHandler,
-  type TerminalExitEvent, type TerminalTuiExitedEvent, type WorkbenchLaunchTarget,
+  type TerminalAppsResult, type TerminalExitEvent, type TerminalTuiExitedEvent, type WorkbenchLaunchTarget,
 } from "@hikoo-core/ai-law-contracts";
 import type { ChaseRuntime, SessionPlan } from "@hikoo-core/ai-chase-runtime";
 import { parseWithSchema, hikooIdSchema, z } from "@hikoo-core/ai-tide-core";
@@ -47,6 +47,7 @@ const externalInput = z.union([
   recordTarget.extend(externalApp), terminalIdInput.extend(externalApp),
 ]);
 const workbenchCaller = { callerId: "vortex.core", callerKind: "plugin" } as const satisfies RpcCallContext;
+const TERMINAL_APPS_TTL_MS = 30_000;
 
 export interface TerminalServices extends EmbeddedTerminals {
   chase: Pick<ChaseRuntime, "tuiConnection" | "tuiPlan" | "reserveTui">;
@@ -60,10 +61,13 @@ export class TerminalService {
   private readonly transfers = new Set<string>();
   private closing = false;
   private readonly external = new Set<() => Promise<void>>();
+  private terminalAppsInFlight?: Promise<TerminalAppsResult>;
+  private terminalAppsCache?: { result: TerminalAppsResult; expiresAt: number };
 
   constructor(private readonly services: TerminalServices, private readonly planner: Pick<SessionPlanner, "plan" | "requireCurrentTuiPermission">,
     private readonly privateRoot: string, private readonly adapterFor: (targetId: string) => HarnessAdapter,
-    private readonly canUseWorkbench: (caller: RpcCallContext | undefined) => boolean) {}
+    private readonly canUseWorkbench: (caller: RpcCallContext | undefined) => boolean,
+    private readonly discoverApps = discoverTerminalApps) {}
 
   private assertWorkbench(caller: RpcCallContext | undefined): asserts caller is RpcCallContext {
     if (!caller || !this.canUseWorkbench(caller)) throw forbidden("The CLI workbench requires an official identity UI or host.");
@@ -176,7 +180,7 @@ export class TerminalService {
       "locations.terminalApps": (p, c) => {
         this.assertWorkbench(c);
         parseWithSchema(z.strictObject({}), p, "locations.terminalApps");
-        return discoverTerminalApps().then(terminalAppsResult);
+        return this.listTerminalApps();
       },
       "sessions.openTuiExternal": (p, c) => {
         this.assertWorkbench(c);
@@ -184,6 +188,17 @@ export class TerminalService {
         return this.track(() => this.openExternal(input, c), "terminalId" in input ? input.terminalId : undefined);
       },
     } satisfies Record<keyof typeof CORE_TERMINAL_POLICY, RpcHandler>;
+  }
+
+  private listTerminalApps() {
+    if (this.closing) throw failedPrecondition("Terminal service is shutting down.");
+    const cached = this.terminalAppsCache;
+    if (cached && cached.expiresAt > Date.now()) return Promise.resolve(cached.result);
+    return this.terminalAppsInFlight ??= this.discoverApps().then(apps => {
+      const result = terminalAppsResult(apps);
+      if (!this.closing) this.terminalAppsCache = { result, expiresAt: Date.now() + TERMINAL_APPS_TTL_MS };
+      return result;
+    }).finally(() => { this.terminalAppsInFlight = undefined; });
   }
 
   private track<T>(start: () => Promise<T>, transferId?: string): Promise<T> {
@@ -349,6 +364,8 @@ export class TerminalService {
 
   async dispose() {
     this.closing = true;
+    this.terminalAppsInFlight = undefined;
+    this.terminalAppsCache = undefined;
     await Promise.allSettled([...this.opening]);
     await Promise.allSettled([...this.external].map(stop => stop()));
     await this.services.pty.disposeAll();

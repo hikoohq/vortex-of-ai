@@ -1,12 +1,40 @@
 import * as assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { lstat, mkdir, readFile, readlink, realpath, rm, symlink, writeFile } from "node:fs/promises";
+import { lstat, mkdir, readFile, readlink, realpath, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { test } from "node:test";
 import type { HarnessAdapter, HarnessLoginShareOptions, HarnessNativeAssetsResult } from "@hikoo-core/ai-law-contracts";
-import { readCatalog, readGroup, readHarnessNativeLinks, readSessionIndex, validateGateway, writeGroup, writeResource } from "@hikoo-core/ai-scroll-spec";
+import { harnessNativeLinksPath, readCatalog, readGroup, readHarnessNativeLinks, readResource, readSessionIndex, validateGateway, writeGroup,
+  writeResource, type Harness } from "@hikoo-core/ai-scroll-spec";
+import { HarnessNative } from "../harness-native.js";
 import { validateIssuedGatewayEndpoint } from "../session-helpers.js";
 import { host, setupSessions } from "./session-fixture.js";
+
+test("unchanged native sync leaves MCP and ledger files intact and emits no change events", async t => {
+  const { root, home, adapter, vault } = await setupSessions(t);
+  const harness = await readResource(home, "harness", "local") as Harness;
+  let command = "initial";
+  Object.assign(adapter, { discoverNativeAssets: async () => ({ skills: [], plugins: [],
+    mcps: [{ name: "fixture", sourcePath: join(root, "native-mcp.json"), config: { command } }] }) });
+  const changed = t.mock.fn();
+  const native = new HarnessNative(home, vault, () => adapter, changed);
+  const first = await native.sync(harness);
+  const mcp = join(home, "mcp", first.mcps[0].id + ".json"), ledger = harnessNativeLinksPath(home);
+  const fingerprints = () => Promise.all([mcp, ledger].map(async path => {
+    const { ino, mtimeNs } = await stat(path, { bigint: true });
+    return [ino, mtimeNs];
+  }));
+  const before = await fingerprints();
+  changed.mock.resetCalls();
+  assert.deepEqual(await native.sync(harness), first);
+  assert.deepEqual(await fingerprints(), before);
+  assert.equal(changed.mock.callCount(), 0);
+
+  command = "updated";
+  await native.sync(harness);
+  assert.equal(JSON.parse(await readFile(mcp, "utf8")).command, command);
+  assert.deepEqual(changed.mock.calls.map(call => call.arguments), [[{ kind: "skill" }], [{ kind: "mcp" }], [{ kind: "harness", id: "local" }]]);
+});
 
 test("native sync links real Skills, puts MCP credentials in Vault and excludes unlinked assets", async t => {
   const { root, home, adapter, core, entryPath, vault } = await setupSessions(t);

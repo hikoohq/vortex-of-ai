@@ -342,10 +342,10 @@ export class Harnesses {
       const harness = await this.read(id);
       const options = { nativeExtensions: nativeExtensions ?? harness.nativeExtensions, shareNativeAssets: shareNativeAssets ?? harness.shareNativeAssets };
       await writeResource(this.home, "harness", id, options);
-      if (options.nativeExtensions !== harness.nativeExtensions) {
+      if (options.nativeExtensions !== harness.nativeExtensions || options.shareNativeAssets !== harness.shareNativeAssets) {
         this.changed({ kind: "harness", id });
-        await this.clearQuota?.(id, harness.targetId);
       }
+      if (options.nativeExtensions !== harness.nativeExtensions) await this.clearQuota?.(id, harness.targetId);
       await this.adaptersReady?.();
       return this.native.sync({ ...harness, ...options }, harness.shareNativeAssets === false && shareNativeAssets === true);
     });

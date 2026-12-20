@@ -1,7 +1,7 @@
 import * as assert from "node:assert/strict";
 import { createHash, generateKeyPairSync, sign, type KeyObject } from "node:crypto";
 import { promises as fs } from "node:fs";
-import { appendFile, copyFile, lstat, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import { appendFile, copyFile, lstat, mkdir, mkdtemp, readFile, readdir, realpath, rm, writeFile } from "node:fs/promises";
 import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
@@ -458,6 +458,42 @@ async function setupRekey(t: TestContext, id = "hikoo.test-rekey") {
     },
   };
 }
+
+test("bundled preinstall runs four signed installs at once and returns releases in input order", async t => {
+  const f = await setupRekey(t);
+  const ids = Array.from({ length: 6 }, (_, index) => `hikoo.test-bundled-${index}`);
+  const archives = await Promise.all(ids.map(id => packRelease(f.bundle, id, "1.0.0", f.oldKey.privateKey)));
+  const idsByArchive = new Map(archives.map(({ source, signature }) => [basename(source), signature.pluginId]));
+  const ordered = (await readdir(f.bundle)).flatMap(name => idsByArchive.get(name) ?? []);
+  assert.equal(ordered.length, ids.length);
+
+  const install = f.installer.install.bind(f.installer), completed: string[] = [];
+  let active = 0, peak = 0, releaseFirst!: () => void;
+  const anotherFinished = new Promise<void>(resolve => { releaseFirst = resolve; });
+  t.mock.method(f.installer, "install", async (...args: Parameters<typeof install>) => {
+    const id = args[1].pluginId;
+    peak = Math.max(peak, ++active);
+    try {
+      const result = await install(...args);
+      if (id === ordered[0] && peak > 1) await anotherFinished;
+      completed.push(id);
+      return result;
+    } finally {
+      active--;
+      if (id !== ordered[0]) releaseFirst();
+    }
+  });
+
+  assert.deepEqual(await f.installer.preinstall(f.bundle), ordered);
+  assert.equal(peak, 4);
+  assert.notEqual(completed[0], ordered[0]);
+  const registry = JSON.parse(await f.registry());
+  assert.deepEqual(Object.keys(registry).sort(), ids);
+  for (const { signature } of archives) {
+    assert.equal(registry[signature.pluginId].versions[0].sha256, signature.sha256);
+    assert.equal(f.runtime.getPluginManifest(signature.pluginId)?.version, signature.version);
+  }
+});
 
 test("the Market center stays enabled and can recover from its signed bundle", async t => {
   const f = await setupRekey(t, MARKET_PLUGIN_ID);

@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { lstat, mkdir, readlink, realpath, stat, symlink, unlink } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import { failedPrecondition, invalidArgument, notFound, type HarnessAdapter, type HarnessNativeAssets,
   type HarnessNativeAssetsResult, type HarnessNativeLinkView, type NativeMcpAsset, type NativeSkillAsset } from "@hikoo-core/ai-law-contracts";
 import { checkId, directories, harnessNativeLinksPath, object, parseJson, readMcpHarnessSource, readSkill,
@@ -23,12 +24,11 @@ const absent = (error: NodeJS.ErrnoException) => { if (error.code !== "ENOENT") 
 const nativeMcp = (name: string) => !/^hikoo-/i.test(name);
 const mcpWarning = (name: string) => `MCP「${name}」含不支持的配置或无法安全关联，已跳过。`;
 
-async function mcpSource(path: string) {
-  const doc = await readJsonFile<Document>(path).catch(error => {
+async function readMcpDocument(path: string) {
+  return readJsonFile<Document>(path).catch(error => {
     if (!(error instanceof SyntaxError)) throw error;
     return null;
   });
-  return readMcpHarnessSource(doc);
 }
 
 function managedId(harnessId: string, kind: Kind, name: string, sourcePath: string) {
@@ -81,7 +81,8 @@ function mappedMcp(id: string, asset: NativeMcpAsset, source: HarnessAssetSource
     }));
   }
   const doc: Document = { specVersion: "1", id, name: asset.name, ...connection, [mcpSourceKey]: source };
-  if (connection.type === "stdio") Object.assign(doc, { command: config.command, args: config.args, cwd: config.cwd, env: bindings(config.env) });
+  if (connection.type === "stdio") Object.assign(doc, { command: config.command,
+    ...(config.args !== undefined && { args: config.args }), ...(config.cwd !== undefined && { cwd: config.cwd }), env: bindings(config.env) });
   else Object.assign(doc, { headers: bindings(config.headers) });
   parseJson("mcp", id, doc);
   return { doc, secrets };
@@ -199,7 +200,7 @@ export class HarnessNative {
         if (link && resolve(dirname(path), link) === source.sourcePath) await unlink(path).catch(absent);
       }
     } else {
-      const marker = path && info?.isFile() ? await mcpSource(path) : null;
+      const marker = path && info?.isFile() ? readMcpHarnessSource(await readMcpDocument(path)) : null;
       if (path && marker?.harnessId === source.harnessId) await unlink(path).catch(absent);
       if (!info || marker?.harnessId === source.harnessId) await this.vault.forgetMcp(id);
     }
@@ -207,9 +208,14 @@ export class HarnessNative {
   }
 
   private async prune(ledger: Ledger, harnessId: string, keep: Set<string>) {
+    let pruned = false;
     for (const kind of ["skill", "mcp"] as const)
-      for (const [id, source] of Object.entries(ledger.links[slots[kind]]))
-        if (source.harnessId === harnessId && !keep.has(id)) await this.detach(ledger, kind, checkId(id));
+      for (const [id, source] of Object.entries(ledger.links[slots[kind]])) {
+        if (source.harnessId !== harnessId || keep.has(id)) continue;
+        await this.detach(ledger, kind, checkId(id));
+        pruned = true;
+      }
+    return pruned;
   }
 
   async remove(harnessId: string) {
@@ -235,18 +241,17 @@ export class HarnessNative {
 
   async sync(harness: Harness, resetExcluded = false): Promise<HarnessNativeAssetsResult> {
     const id = harness.id, ledger = await this.ledger();
-    if (resetExcluded) delete ledger.excluded[id];
+    let updated = resetExcluded && Object.hasOwn(ledger.excluded, id);
+    if (updated) delete ledger.excluded[id];
     if (harness.shareNativeAssets === false) {
-      if (this.summary(ledger, id)) {
-        await this.prune(ledger, id, new Set());
-        await this.save(ledger, id);
-      }
+      const pruned = await this.prune(ledger, id, new Set());
+      if (pruned || updated) await this.save(ledger, id);
       const { adapter, assets, warnings } = await this.discover(harness);
       return this.view(harness, ledger, adapter, assets, warnings);
     }
     const { adapter, assets, warnings } = await this.discover(harness);
     if (!assets) {
-      if (resetExcluded) await this.save(ledger, id);
+      if (updated) await this.save(ledger, id);
       return this.view(harness, ledger, adapter, assets, warnings);
     }
     const keep = new Set<string>(), excluded = new Set(Object.hasOwn(ledger.excluded, id) ? ledger.excluded[id] : []);
@@ -261,8 +266,15 @@ export class HarnessNative {
         if (info) {
           if (!info.isSymbolicLink() || (previous && previous.harnessId !== id) ||
               resolve(dirname(path), await readlink(path)) !== real) throw invalidArgument("Skill path is already in use.");
-        } else await symlink(real, path, "dir");
-        ledger.links.skills[key] = this.source(harness, asset);
+        } else {
+          await symlink(real, path, "dir");
+          updated = true;
+        }
+        const source = this.source(harness, asset);
+        if (!isDeepStrictEqual(previous, source)) {
+          ledger.links.skills[key] = source;
+          updated = true;
+        }
         keep.add(key);
       } catch { warnings.push(`Skill「${asset.name}」无法建立关联，已跳过。`); }
     }
@@ -274,19 +286,32 @@ export class HarnessNative {
         const { doc, secrets } = mappedMcp(key, asset, source);
         const directory = (await this.directory(directories.mcp, true))!;
         const path = join(directory, key + ".json"), info = await lstat(path).catch(absent);
-        if (info && (!info.isFile() || (await mcpSource(path))?.harnessId !== id))
+        const current = info?.isFile() ? await readMcpDocument(path) : undefined;
+        if (info && readMcpHarnessSource(current)?.harnessId !== id)
           throw invalidArgument("MCP path is already in use.");
-        for (const [name, value] of secrets)
-          if (!this.vault.mcpSecretsStatus(key, [name])[0].configured || this.vault.mcpSecretRead(key, name).value !== value)
+        for (const [name, value] of secrets) {
+          if (!this.vault.mcpSecretsStatus(key, [name])[0].configured || this.vault.mcpSecretRead(key, name).value !== value) {
             await this.vault.mcpSecretSet(key, name, value);
-        await writeJsonAtomic(path, doc);
-        ledger.links.mcps[key] = source;
+            updated = true;
+          }
+        }
+        if (!isDeepStrictEqual(current, doc)) {
+          await writeJsonAtomic(path, doc);
+          updated = true;
+        }
+        if (!isDeepStrictEqual(ledger.links.mcps[key], source)) {
+          ledger.links.mcps[key] = source;
+          updated = true;
+        }
         keep.add(key);
       } catch { warnings.push(mcpWarning(asset.name)); }
     }
-    await this.prune(ledger, id, keep);
-    ledger.scans[id] = { plugins: assets.plugins.length, syncedAt: new Date().toISOString() };
-    await this.save(ledger, id);
+    const pruned = await this.prune(ledger, id, keep);
+    const plugins = assets.plugins.length;
+    if (pruned || updated || ledger.scans[id]?.plugins !== plugins) {
+      ledger.scans[id] = { plugins, syncedAt: new Date().toISOString() };
+      await this.save(ledger, id);
+    }
     return this.view(harness, ledger, adapter, assets, warnings);
   }
 }
