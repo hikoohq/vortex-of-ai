@@ -120,6 +120,34 @@ const RELEVANT_OPENDATA_KINDS = new Set([
   "user-tags",
 ]);
 
+const SELF_EVENT_TTL_MS = 1500;
+
+type OpenDataChangedPayload = {
+  kind?: string;
+  resourceKind?: string;
+  id?: string;
+};
+
+function markSelfToken(map: Map<string, number[]>, key: string): void {
+  const now = Date.now();
+  const list = (map.get(key) ?? []).filter((exp) => exp > now);
+  list.push(now + SELF_EVENT_TTL_MS);
+  map.set(key, list);
+}
+
+function consumeSelfToken(map: Map<string, number[]>, key: string): boolean {
+  const now = Date.now();
+  const list = (map.get(key) ?? []).filter((exp) => exp > now);
+  if (list.length === 0) {
+    map.delete(key);
+    return false;
+  }
+  list.shift();
+  if (list.length === 0) map.delete(key);
+  else map.set(key, list);
+  return true;
+}
+
 export function selectBatchRefreshQuotaScopes(input: {
   gateways: readonly Pick<IdentityGatewaySummary, "id" | "entryKind">[];
   accounts: readonly Pick<HarnessAccountSummary, "id" | "targetId" | "enabled" | "lastAuthState" | "quota">[];
@@ -247,6 +275,7 @@ export function useIdentityWorkbenchController(options: {
   const discoverSeqRef = useRef(0);
   const nativeSeqRef = useRef(0);
   const refreshTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const selfEventsRef = useRef<Map<string, number[]>>(new Map());
   const quotaOverlayRef = useRef(createQuotaOverlayTracker());
   const selectionRef = useRef(selection);
   selectionRef.current = selection;
@@ -562,7 +591,25 @@ export function useIdentityWorkbenchController(options: {
     }, 100);
   }, [loadAll]);
 
-  useUiEvent<{ kind?: string }>("opendata.changed", (payload) => {
+  useUiEvent<OpenDataChangedPayload>("opendata.changed", (payload) => {
+    if (payload?.kind === "user-tags") {
+      if (
+        payload.resourceKind === "identity" &&
+        payload.id &&
+        consumeSelfToken(selfEventsRef.current, `user-tags:identity:${payload.id}`)
+      ) {
+        return;
+      }
+      scheduleRefresh();
+      return;
+    }
+    if (
+      payload?.kind === "identity" &&
+      payload.id &&
+      consumeSelfToken(selfEventsRef.current, `identity:${payload.id}`)
+    ) {
+      return;
+    }
     if (payload?.kind && !RELEVANT_OPENDATA_KINDS.has(payload.kind)) return;
     scheduleRefresh();
   });
@@ -772,7 +819,18 @@ export function useIdentityWorkbenchController(options: {
       const payload = buildDerivedIdentitySaveRequest(submittedDraft, submittedIdentity, {
         supportsContextWindowOverride,
       });
-      const savedRaw = await bridge.invoke<CoreIdentityItem>("core.identities.save", { ...payload });
+      const identityTokenKey = `identity:${identityId}`;
+      const tagTokenKey = payload.userTags !== undefined ? `user-tags:identity:${identityId}` : "";
+      markSelfToken(selfEventsRef.current, identityTokenKey);
+      if (tagTokenKey) markSelfToken(selfEventsRef.current, tagTokenKey);
+      let savedRaw: CoreIdentityItem;
+      try {
+        savedRaw = await bridge.invoke<CoreIdentityItem>("core.identities.save", { ...payload });
+      } catch (saveError) {
+        consumeSelfToken(selfEventsRef.current, identityTokenKey);
+        if (tagTokenKey) consumeSelfToken(selfEventsRef.current, tagTokenKey);
+        throw saveError;
+      }
       const saved = normalizeWorkbenchItem(savedRaw);
       setIdentities((prev) =>
         prev.map((item) => (identityRefKey(item.ref) === identityRefKey(saved.ref) ? saved : item)),
@@ -801,7 +859,6 @@ export function useIdentityWorkbenchController(options: {
         });
       }
       onChanged?.();
-      void loadAll();
     } catch (error) {
       const stillViewingSame =
         selectionRef.current?.kind === "derived" && selectionRef.current.identityId === identityId;
@@ -814,7 +871,7 @@ export function useIdentityWorkbenchController(options: {
       savingRef.current = false;
       setSaving(false);
     }
-  }, [bridge, loadAll, onChanged, selectedIdentity, setNotice, supportsContextWindowOverrideForHarness]);
+  }, [bridge, onChanged, selectedIdentity, setNotice, supportsContextWindowOverrideForHarness]);
 
   const createDerivedIdentity = useCallback(async () => {
     if (!bridge || savingRef.current) return;

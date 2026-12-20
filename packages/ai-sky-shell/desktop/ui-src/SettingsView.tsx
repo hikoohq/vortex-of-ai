@@ -1087,8 +1087,8 @@ function SystemUpdatesSettingsTab({ active }: { active: boolean }) {
                       <Button
                         size="small"
                         variant="primary"
-                        busy={updateInfo.downloadState === "downloading"}
                         disabled={updateInfo.downloadState === "downloading"}
+                        style={{ fontVariantNumeric: "tabular-nums" }}
                         onClick={() => void handleDownloadUpdate()}
                       >
                         {updateInfo.downloadState === "downloading"

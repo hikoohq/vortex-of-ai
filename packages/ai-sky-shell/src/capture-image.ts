@@ -1,36 +1,7 @@
 import type { NativeImage, nativeImage } from "electron";
 
-const BMP_HEADER_BYTES = 54;
-const MAX_BITMAP_BYTES = 32 * 1024 * 1024;
-// One opaque red pixel to detect Electron's platform-dependent bitmap layout.
-const RED_PIXEL_PNG = Buffer.from(
-  "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==", "base64",
-);
-const RED_PIXEL_BGRA = Buffer.from([0, 0, 255, 255]);
-
-function bitmapDataUrl(image: NativeImage, scaleFactor: number): string | undefined {
-  const { width, height } = image.getSize(scaleFactor);
-  const byteLength = width * height * 4;
-  if (width <= 0 || height <= 0 || byteLength > MAX_BITMAP_BYTES) return;
-  const pixels = image.toBitmap({ scaleFactor });
-  if (pixels.length !== byteLength) return;
-  // BI_RGB32 does not promise to preserve alpha in image decoders.
-  for (let i = 3; i < pixels.length; i += 4) if (pixels[i] !== 255) return;
-
-  const bmp = Buffer.allocUnsafe(BMP_HEADER_BYTES + byteLength);
-  bmp.fill(0, 0, BMP_HEADER_BYTES);
-  bmp.write("BM");
-  bmp.writeUInt32LE(bmp.length, 2);
-  bmp.writeUInt32LE(BMP_HEADER_BYTES, 10);
-  bmp.writeUInt32LE(40, 14);
-  bmp.writeInt32LE(width, 18);
-  bmp.writeInt32LE(-height, 22);
-  bmp.writeUInt16LE(1, 26);
-  bmp.writeUInt16LE(32, 28);
-  bmp.writeUInt32LE(byteLength, 34);
-  pixels.copy(bmp, BMP_HEADER_BYTES);
-  return "data:image/bmp;base64," + bmp.toString("base64");
-}
+export const MAX_CAPTURE_EDGE = 1600;
+const CAPTURE_JPEG_QUALITY = 82;
 
 export const CAPTURE_PAGE_TIMEOUT_MS = 280;
 export const CAPTURE_COOLDOWN_MS = 3_000;
@@ -88,11 +59,31 @@ export const sharedCaptureGate = createCaptureGate({
   onTimeout: (ms) => console.warn(`${new Date().toISOString()} [WARN] [shell] capturePage missed ${ms} ms; captures paused for ${CAPTURE_COOLDOWN_MS} ms`),
 });
 
-export function createCaptureEncoder(factory: Pick<typeof nativeImage, "createFromBuffer">) {
-  let bgra: boolean | undefined;
+export function createCaptureEncoder(_factory?: Pick<typeof nativeImage, "createFromBuffer">) {
   return (image: NativeImage): string => {
-    const scaleFactor = Math.max(1, ...(image.getScaleFactors?.() ?? [1]));
-    bgra ??= factory.createFromBuffer(RED_PIXEL_PNG).toBitmap().equals(RED_PIXEL_BGRA);
-    return (bgra ? bitmapDataUrl(image, scaleFactor) : undefined) ?? image.toDataURL({ scaleFactor });
+    let target = image;
+    if (typeof image.getSize === "function" && typeof image.resize === "function") {
+      const rawFactors = image.getScaleFactors?.() ?? [];
+      const scaleFactor = rawFactors.reduce((max, f) => (Number.isFinite(f) && f > max ? f : max), 1);
+      const physical = image.getSize(scaleFactor);
+      if (physical.width > 0 && physical.height > 0) {
+        let width = Math.max(1, Math.round(physical.width / scaleFactor));
+        let height = Math.max(1, Math.round(physical.height / scaleFactor));
+        const longest = Math.max(width, height);
+        if (longest > MAX_CAPTURE_EDGE) {
+          const ratio = MAX_CAPTURE_EDGE / longest;
+          width = Math.max(1, Math.round(width * ratio));
+          height = Math.max(1, Math.round(height * ratio));
+        }
+        if (physical.width > width || physical.height > height) {
+          target = image.resize({ width, height, quality: "good" });
+        }
+      }
+    }
+    if (typeof target.toJPEG === "function") {
+      const jpeg = target.toJPEG(CAPTURE_JPEG_QUALITY);
+      if (jpeg.length > 0) return "data:image/jpeg;base64," + jpeg.toString("base64");
+    }
+    return target.toDataURL();
   };
 }

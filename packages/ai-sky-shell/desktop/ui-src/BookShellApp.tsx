@@ -90,6 +90,7 @@ import { useEmbeddedViews } from "./useEmbeddedViews.js";
 const subscribeTheme = (onChange: () => void) => theme.subscribe(() => onChange());
 /** Rapid browsing writes the landing page once it settles, not once per page turned. */
 const LAST_PAGE_WRITE_DELAY_MS = 800;
+const NON_MANUAL_REFRESH_DEBOUNCE_MS = 450;
 const getResolvedTheme = () => theme.mode();
 
 function resolveStartupPageId(
@@ -269,17 +270,25 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
   const refreshTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const lastPageTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [serviceOffline, setServiceOffline] = useState(false);
+  const mountedRef = useRef(true);
   const refreshInFlightRef = useRef(false);
-  const queuedScopeRef = useRef<{ tools: boolean; resources: boolean; inventory: boolean }>({
+  const queuedScopeRef = useRef<{ tools: boolean; resources: boolean; inventory: boolean; manual: boolean }>({
     tools: false,
     resources: false,
     inventory: false,
+    manual: false,
   });
   const pendingDebounceRef = useRef<{ tools: boolean; resources: boolean; inventory: boolean }>({
     tools: false,
     resources: false,
     inventory: false,
   });
+  const scheduleRefreshRef = useRef<
+    (
+      scope: Partial<{ tools: boolean; resources: boolean; inventory: boolean; manual?: boolean }>,
+      immediate?: boolean,
+    ) => void
+  >(() => undefined);
   const dirtyFlagsRef = useRef<{ resources: boolean; inventory: boolean }>({
     resources: false,
     inventory: false,
@@ -777,6 +786,7 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
         queuedScopeRef.current.tools ||= scope.tools;
         queuedScopeRef.current.resources ||= scope.resources;
         queuedScopeRef.current.inventory ||= scope.inventory;
+        queuedScopeRef.current.manual ||= Boolean(scope.manual);
         return;
       }
       refreshInFlightRef.current = true;
@@ -901,7 +911,12 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
           queued.tools = false;
           queued.resources = false;
           queued.inventory = false;
-          void runRefresh(next);
+          queued.manual = false;
+          if (next.manual) {
+            void runRefresh(next);
+          } else {
+            scheduleRefreshRef.current(next, false);
+          }
         }
       }
     },
@@ -910,6 +925,7 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
 
   const scheduleRefresh = useCallback(
     (scope: Partial<{ tools: boolean; resources: boolean; inventory: boolean; manual?: boolean }>, immediate = false) => {
+      if (!mountedRef.current) return;
       if (immediate) {
         if (refreshTimerRef.current) {
           clearTimeout(refreshTimerRef.current);
@@ -927,10 +943,16 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
         void runRefresh(merged);
         return;
       }
+      if (refreshInFlightRef.current) {
+        queuedScopeRef.current.tools ||= Boolean(scope.tools);
+        queuedScopeRef.current.resources ||= Boolean(scope.resources);
+        queuedScopeRef.current.inventory ||= Boolean(scope.inventory);
+        return;
+      }
       pendingDebounceRef.current.tools ||= Boolean(scope.tools);
       pendingDebounceRef.current.resources ||= Boolean(scope.resources);
       pendingDebounceRef.current.inventory ||= Boolean(scope.inventory);
-      if (refreshTimerRef.current) return;
+      if (refreshTimerRef.current) clearTimeout(refreshTimerRef.current);
       refreshTimerRef.current = setTimeout(() => {
         refreshTimerRef.current = null;
         const next = { ...pendingDebounceRef.current };
@@ -938,10 +960,11 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
         pendingDebounceRef.current.resources = false;
         pendingDebounceRef.current.inventory = false;
         if (next.tools || next.resources || next.inventory) void runRefresh(next);
-      }, 120);
+      }, NON_MANUAL_REFRESH_DEBOUNCE_MS);
     },
     [runRefresh],
   );
+  scheduleRefreshRef.current = scheduleRefresh;
 
   const refresh = useCallback((manual = false) => {
     scheduleRefresh({ tools: true, resources: true, inventory: true, manual }, true);
@@ -956,8 +979,10 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
   };
 
   useEffect(() => {
+    mountedRef.current = true;
     refresh();
     return () => {
+      mountedRef.current = false;
       if (refreshTimerRef.current) {
         clearTimeout(refreshTimerRef.current);
         refreshTimerRef.current = null;

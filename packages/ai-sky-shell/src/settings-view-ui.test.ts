@@ -381,6 +381,7 @@ function makeMockBridge(
     mcpPreview?: (mcpId: string, harnessId: string) => unknown;
     mcpSecretsStatus?: (mcpId: string, keys: string[]) => unknown;
     extGatewayStatus?: () => unknown;
+    updateStatus?: Record<string, unknown>;
   } = {},
 ) {
   let prefs: UiPreferences = { ...DEFAULT_UI_PREFERENCES, ...initial };
@@ -560,6 +561,7 @@ function makeMockBridge(
           downloadState: "idle",
           downloadedBytes: 0,
           totalBytes: 0,
+          ...overrides.updateStatus,
         } as T;
       }
       return {} as T;
@@ -1330,5 +1332,71 @@ describe("SettingsView 5-tab categorization & deep-link compatibility", () => {
         await act(async () => { root.unmount(); });
       }
     });
+  });
+
+  it("renders update downloading button as disabled without aria-busy, showing visible tabular-nums byte progress", async () => {
+    const { SettingsView } = await loadModule();
+    const prevLocale = i18n.get();
+    i18n.set("zh-CN");
+    try {
+      await withFakeDom(async ({ container }) => {
+        const { bridge } = makeMockBridge(
+          { locale: "zh-CN" },
+          {
+            updateStatus: {
+              status: "update-available",
+              downloadState: "downloading",
+              downloadedBytes: 5 * 1024 * 1024,
+              totalBytes: 20 * 1024 * 1024,
+              latest: {
+                version: "0.1.3",
+                sha256: "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789",
+                fileSize: 20 * 1024 * 1024,
+              },
+            },
+          },
+        );
+        const root = createRoot(container as unknown as Element);
+        try {
+          await act(async () => {
+            root.render(
+              createElement(UiBridgeProvider, {
+                bridge,
+                scrollbars: "native",
+                children: createElement(SettingsView, {
+                  active: true,
+                  activeTab: "system",
+                  onTabChange: () => {},
+                  pathInstalled: true,
+                  onOpenPath: () => {},
+                }),
+              }),
+            );
+            await flushMicrotasks(12);
+          });
+
+          const appUpdatesRow = container.findAll((el) => el.getAttribute("data-setting-row") === "appUpdates")[0];
+          assert.ok(appUpdatesRow, "expected appUpdates setting row");
+          const toolbars = appUpdatesRow.findAll((el) => el.className.includes("sky-update-toolbar"));
+          assert.ok(toolbars.length >= 2, "expected download sky-update-toolbar");
+          const downloadBtn = toolbars[1]!.findAll((el) => el.tagName === "BUTTON")[0];
+          assert.ok(downloadBtn, "expected update download button");
+          assert.equal(downloadBtn.getAttribute("aria-busy"), null, "downloading button must not set aria-busy=true");
+          assert.equal(downloadBtn.disabled, true, "downloading button must stay disabled");
+          assert.match(downloadBtn.textContent, /正在下载并校验…\s*5\.0\s*MB\s*\/\s*20\.0\s*MB/);
+          const styleRecord = downloadBtn.style as unknown as Record<string, unknown>;
+          const reactStyle = getReactProps(downloadBtn).style as Record<string, unknown> | undefined;
+          assert.equal(
+            styleRecord.fontVariantNumeric ?? reactStyle?.fontVariantNumeric,
+            "tabular-nums",
+            "downloading button must set fontVariantNumeric: tabular-nums",
+          );
+        } finally {
+          await act(async () => { root.unmount(); });
+        }
+      });
+    } finally {
+      i18n.set(prevLocale);
+    }
   });
 });

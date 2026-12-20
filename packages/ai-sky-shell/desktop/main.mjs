@@ -449,7 +449,8 @@ if (process.argv.includes("--throne-service")) {
         if (!recovered) return new Promise(() => {});
         client = recovered;
       }
-      await syncBundledPlugins(client);
+      if (standalonePlugin) await syncBundledPlugins(client);
+      else void syncBundledPlugins(client);
       if (standalonePlugin) {
         client.onEvent((topic, _payload, owner) => {
           if (owner !== undefined) return;

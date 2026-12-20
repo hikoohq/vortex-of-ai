@@ -2,7 +2,7 @@ import * as assert from "node:assert/strict";
 import { test } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import type { BrowserWindow, NativeImage, WebContentsView } from "electron";
-import { capturePageWithTimeout, createCaptureGate } from "./capture-image.js";
+import { capturePageWithTimeout, createCaptureEncoder, createCaptureGate, MAX_CAPTURE_EDGE } from "./capture-image.js";
 import { PreviewViewManager } from "./preview-view-manager.js";
 import { terminalEventAudience } from "./terminal-events.js";
 import { EmbeddedViewManager, type EmbeddedViewEvent } from "./views.js";
@@ -112,4 +112,75 @@ test("standalone shell accepts only workbench lifecycle and peer-routed terminal
     assert.equal(terminalEventAudience(topic, legacy, false), "main");
     assert.equal(terminalEventAudience(topic, workbench, true), expected);
   }
+});
+
+test("createCaptureEncoder downscales HiDPI/oversized captures to 1x DIP <= 1600px, prefers JPEG(82), and falls back to toDataURL", () => {
+  const encode = createCaptureEncoder();
+
+  // 1. Retina 2x capture (2880x1800 physical -> 1440x900 1x DIP <= 1600): resizes to 1x DIP and encodes JPEG(82).
+  const resizeCalls1: Array<{ width?: number; height?: number; quality?: string }> = [];
+  const jpegQualities1: number[] = [];
+  const retinaBytes = Buffer.from("jpeg-retina");
+  const retinaImg = {
+    getScaleFactors: () => [2],
+    getSize: (sf = 1) => (sf === 2 ? { width: 2880, height: 1800 } : { width: 1440, height: 900 }),
+    resize: (opts: { width?: number; height?: number; quality?: string }) => {
+      resizeCalls1.push(opts);
+      return {
+        toJPEG: (q: number) => {
+          jpegQualities1.push(q);
+          return retinaBytes;
+        },
+        toDataURL: () => {
+          throw new Error("should not fall back to toDataURL when toJPEG succeeds");
+        },
+      };
+    },
+    toJPEG: () => {
+      throw new Error("should resize before toJPEG on Retina 2x");
+    },
+    toDataURL: () => "data:image/png;base64,unused",
+  } as unknown as NativeImage;
+  assert.equal(encode(retinaImg), "data:image/jpeg;base64," + retinaBytes.toString("base64"));
+  assert.deepEqual(resizeCalls1, [{ width: 1440, height: 900, quality: "good" }]);
+  assert.deepEqual(jpegQualities1, [82]);
+
+  // 2. Oversized Retina 2x capture (4000x2400 physical -> 2000x1200 DIP > 1600): caps longest edge to MAX_CAPTURE_EDGE.
+  const resizeCalls2: Array<{ width?: number; height?: number; quality?: string }> = [];
+  const wideBytes = Buffer.from("jpeg-wide");
+  const wideImg = {
+    getScaleFactors: () => [2],
+    getSize: () => ({ width: 4000, height: 2400 }),
+    resize: (opts: { width?: number; height?: number; quality?: string }) => {
+      resizeCalls2.push(opts);
+      return { toJPEG: () => wideBytes, toDataURL: () => "data:image/png;base64,unused" };
+    },
+    toJPEG: () => Buffer.from("unresized"),
+    toDataURL: () => "data:image/png;base64,unused",
+  } as unknown as NativeImage;
+  assert.equal(MAX_CAPTURE_EDGE, 1600);
+  assert.equal(encode(wideImg), "data:image/jpeg;base64," + wideBytes.toString("base64"));
+  assert.deepEqual(resizeCalls2, [{ width: 1600, height: 960, quality: "good" }]);
+
+  // 3. 1x capture already within 1600px: skips resize and encodes directly with toJPEG(82).
+  let resizedSmall = false;
+  const smallBytes = Buffer.from("jpeg-small");
+  const smallImg = {
+    getScaleFactors: () => [1],
+    getSize: () => ({ width: 1200, height: 800 }),
+    resize: () => {
+      resizedSmall = true;
+      return smallImg;
+    },
+    toJPEG: (q: number) => {
+      assert.equal(q, 82);
+      return smallBytes;
+    },
+    toDataURL: () => "data:image/png;base64,unused",
+  } as unknown as NativeImage;
+  assert.equal(encode(smallImg), "data:image/jpeg;base64," + smallBytes.toString("base64"));
+  assert.equal(resizedSmall, false);
+
+  // 4. Lightweight mock without toJPEG/resize/getSize falls back seamlessly to toDataURL().
+  assert.equal(encode(img), "data:image/png;base64,AA==");
 });
