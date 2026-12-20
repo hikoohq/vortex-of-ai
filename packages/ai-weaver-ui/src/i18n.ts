@@ -1723,9 +1723,13 @@ export const DEFAULT_MESSAGES: MessageBundle = {
   },
   "shared.cli.gotoPathOfAi": { "zh-CN": "前往「身份」↗", en: "Open Identities ↗" },
   "shared.cli.gotoLoginBtn": { "zh-CN": "去登录", en: "Sign In" },
+  "shared.cli.gotoLoginStandaloneHint": {
+    "zh-CN": "当前独立窗口无法自动跳转，请在 Hikoo 主应用的「身份 → 账号池」完成登录后再重试。",
+    en: "Automatic navigation is unavailable in a standalone window. Complete sign-in under Identities → Accounts in the main Hikoo app and retry.",
+  },
   "shared.cli.invalidCwdFormat": {
-    "zh-CN": "工作目录无效：请输入已存在的绝对路径（例如 /Users/you/project）后再启动。",
-    en: "Invalid working directory: enter an existing absolute path (e.g. /Users/you/project) before launching.",
+    "zh-CN": "工作目录无效：请输入合法的绝对路径（例如 /Users/you/project）后再启动。",
+    en: "Invalid working directory: enter a valid absolute path (e.g. /Users/you/project) before launching.",
   },
   "shared.identity.specs.aria": { "zh-CN": "核心生效规格", en: "Effective core specifications" },
   "shared.identity.specs.provider": { "zh-CN": "供应商", en: "Provider" },

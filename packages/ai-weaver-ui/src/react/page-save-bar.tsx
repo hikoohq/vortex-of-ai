@@ -74,6 +74,39 @@ export function computeToastSaveBarOffset(
   return Math.min(maxAllowed, Math.max(0, maxOffset));
 }
 
+/** Measures bottom clearance (px) so bottom-right floating controls stay clear above any visible PageSaveBar. */
+export function useSaveBarBottomLift(baseBottomPx = 16, gapPx = 12): number {
+  const [lift, setLift] = useState(0);
+  useEffect(() => {
+    if (typeof document === "undefined" || typeof window === "undefined") return;
+    let raf = 0;
+    const measure = () => {
+      raf = 0;
+      const bars = typeof document.querySelectorAll === "function"
+        ? document.querySelectorAll('[data-page-save-bar="true"]')
+        : [];
+      const next = computeToastSaveBarOffset(bars, window.innerHeight, undefined, baseBottomPx, gapPx);
+      setLift((prev) => (prev === next ? prev : next));
+    };
+    const schedule = () => {
+      measure();
+      if (raf) return;
+      if (typeof requestAnimationFrame === "function") {
+        raf = requestAnimationFrame(measure);
+      }
+    };
+    measure();
+    const unsub = subscribePageSaveBarLayout(schedule);
+    window.addEventListener?.("resize", schedule);
+    return () => {
+      unsub();
+      window.removeEventListener?.("resize", schedule);
+      if (raf && typeof cancelAnimationFrame === "function") cancelAnimationFrame(raf);
+    };
+  }, [baseBottomPx, gapPx]);
+  return lift;
+}
+
 export type PageSaveArmedAction = "save" | "reset";
 
 export interface TwoClickStepResult {
@@ -434,6 +467,8 @@ export interface PageSaveBarProps {
   dirtySections?: readonly PageSaveBarDirtySection[];
   /** Validation issues for save-time guidance: names invalid fields and jumps/focuses the first issue on Save. */
   validationIssues?: readonly PageSaveValidationIssue[];
+  /** Called when clicking Save is blocked by `validationIssues` so forms can reveal empty/deferred field errors (`aria-invalid`). */
+  onValidationBlocked?: () => void;
   /** Called before focusing an issue whose `tabId` is set, so hidden sub-tabs activate first. */
   onSwitchTab?: (tabId: string) => void;
   /** Clean-state or custom status copy. */
@@ -482,6 +517,7 @@ export function PageSaveBar({
   canSave = true,
   dirtySections,
   validationIssues,
+  onValidationBlocked,
   onSwitchTab,
   statusText,
   errorText,
@@ -558,7 +594,14 @@ export function PageSaveBar({
   useEffect(() => {
     if (!visible || !surfaceActive) return;
     notifyPageSaveBarLayout();
+    const el = barRef.current;
+    let observer: ResizeObserver | undefined;
+    if (el && typeof ResizeObserver !== "undefined") {
+      observer = new ResizeObserver(() => notifyPageSaveBarLayout());
+      observer.observe(el);
+    }
     return () => {
+      observer?.disconnect();
       notifyPageSaveBarLayout();
     };
   }, [visible, surfaceActive, dirty, hasError, hasIssues, dirtySectionCount]);
@@ -615,6 +658,7 @@ export function PageSaveBar({
       if (saving) return;
       if (action === "save" && hasIssues) {
         setArmed(null);
+        onValidationBlocked?.();
         focusValidationIssue(issues[0]!);
         return;
       }
@@ -635,7 +679,7 @@ export function PageSaveBar({
         void onSave();
       }
     },
-    [armed, canSave, dirty, focusValidationIssue, hasIssues, issues, mode, onReset, onSave, requireResetConfirm, requireSaveConfirm, saving],
+    [armed, canSave, dirty, focusValidationIssue, hasIssues, issues, mode, onReset, onSave, onValidationBlocked, requireResetConfirm, requireSaveConfirm, saving],
   );
 
   const handleActionRef = useRef(handleAction);

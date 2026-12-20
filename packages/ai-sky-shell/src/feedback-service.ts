@@ -161,17 +161,19 @@ function validateFeedback(input: unknown) {
 
 function validateSecretaryFeedback(input: unknown): FeedbackRequest {
   if (!input || typeof input !== "object" || Array.isArray(input)) throw invalidArgument("反馈参数必须为对象。");
-  const { category, description, contact, originPageId = "written-chat",
-    includeDiagnostics = true, publishPublicIssue = false } = input as Partial<SecretaryFeedbackSubmitParams>;
+  const params = input as Partial<SecretaryFeedbackSubmitParams> & { contact?: unknown };
+  if (params.contact !== undefined) throw invalidArgument("请通过主壳反馈页填写联系方式。");
+  const { category, description, idempotencyKey, originPageId = "written-chat",
+    includeDiagnostics = true, publishPublicIssue = false } = params;
   if (originPageId !== feedbackOriginPageId(originPageId)) throw invalidArgument("反馈来源页面无效。");
   if (typeof includeDiagnostics !== "boolean" || typeof publishPublicIssue !== "boolean")
     throw invalidArgument("诊断和公开 Issue 选项必须为布尔值。");
-  const feedback = validateFeedback({ category, description, contact, originPageId, includeDiagnostics, publishPublicIssue, attachments: [] });
-  const redact = (text: string, maxLength: number) => [...redactFeedbackText(text)].slice(0, maxLength).join("");
+  const feedback = validateFeedback({
+    category, description, idempotencyKey, originPageId, includeDiagnostics, publishPublicIssue, attachments: [],
+  });
   return {
     ...feedback,
-    description: redact(feedback.description, 4000),
-    contact: feedback.contact === undefined ? undefined : redact(feedback.contact, 128),
+    description: [...redactFeedbackText(feedback.description)].slice(0, 4000).join(""),
   };
 }
 

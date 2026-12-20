@@ -63,7 +63,8 @@ export interface SecretaryFeedbackSubmitParams {
   originPageId?: FeedbackOriginPageId;
   includeDiagnostics?: boolean;
   publishPublicIssue?: boolean;
-  contact?: string;
+  /** Host-supplied key reused when retrying the same approved request. */
+  idempotencyKey?: string;
 }
 
 export interface FeedbackSubmitRequest {

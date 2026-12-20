@@ -135,23 +135,39 @@ test("feedback shares the confirmed preview between loopback POST and ZIP export
   const newEvent = "[shell] window unresponsive /Users/fixture/project";
   await writeFile(shellLog, newEvent + "\n");
   const body = "Detailed reproduction steps\n" + "x".repeat(500) + "\nUses sk-fixture-key at /Users/fixture/project.";
-  const secretary = { category: "bug", description: body, contact: "private@local.example" };
+  const secretary = { category: "bug", description: body };
   assert.deepEqual(await service.submitSecretaryFeedback(secretary), { ok: true, ...receipt });
   assert.match(received!.body, /Detailed reproduction steps\nx{500}\n/);
   assert.match(received!.body, /Uses \[REDACTED\] at ~\/project/);
-  assert.match(received!.body, /name="contact"\r\n\r\n\[REDACTED_EMAIL\]/);
   assert.match(received!.body, /name="origin_page_id"\r\n\r\nwritten-chat/);
-  assert.doesNotMatch(received!.body, /sk-fixture-key|private@local\.example|publish_public_issue|filename=/);
+  assert.doesNotMatch(received!.body, /sk-fixture-key|name="contact"|publish_public_issue|filename=/);
   const secretaryDiagnostics = JSON.parse(received!.body.match(/name="diagnostics"\r\n\r\n([^\r\n]+)/)![1]);
   assert.deepEqual(secretaryDiagnostics.recent_shell_events, ["[shell] window unresponsive ~/project"]);
   await service.submitSecretaryFeedback({ ...secretary, includeDiagnostics: false, publishPublicIssue: true, originPageId: "settings" });
   assert.match(received!.body, /name="publish_public_issue"\r\n\r\ntrue/);
   assert.doesNotMatch(received!.body, /name="diagnostics"/);
   const lastRequest = received;
-  for (const patch of [{ contact: "two\u2028lines" }, { description: "x".repeat(4001) }, { publishPublicIssue: "true" }, { originPageId: "other-page" }]) {
-    assert.equal((await service.submitSecretaryFeedback({ ...secretary, ...patch })).ok, false);
+  for (const patch of [
+    { contact: "private@local.example" }, { contact: "" }, { contact: null }, { idempotencyKey: "too-short" },
+    { description: "x".repeat(4001) }, { publishPublicIssue: "true" }, { originPageId: "other-page" },
+  ]) {
+    const rejected = await service.submitSecretaryFeedback({ ...secretary, ...patch });
+    assert.equal(rejected.ok, false);
+    if (!rejected.ok) assert.equal(rejected.code, "VALIDATION_ERROR");
   }
   assert.equal(received, lastRequest);
+
+  const submitWithKey = async (idempotencyKey?: string) => {
+    assert.deepEqual(await service.submitSecretaryFeedback({ ...secretary, idempotencyKey, includeDiagnostics: false }), { ok: true, ...receipt });
+    assert.doesNotMatch(received!.body, /name="contact"/);
+    return received!.request.headers["idempotency-key"];
+  };
+  const stableKey = "secretary-approved-request-001";
+  assert.equal(await submitWithKey(stableKey), stableKey);
+  assert.equal(await submitWithKey(stableKey), stableKey);
+  const independent = [await submitWithKey(), await submitWithKey()];
+  for (const key of independent) assert.match(String(key), /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/);
+  assert.notEqual(independent[0], independent[1]);
   assert.deepEqual(await service.exportFeedbackBundle(selected), { canceled: false, filePath });
   assert.deepEqual(JSON.parse(readStoreZip(await readFile(filePath)).get("diagnostics.json")!.toString()), preview);
 

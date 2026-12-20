@@ -1608,6 +1608,119 @@ describe("SettingsView 5-tab categorization & deep-link compatibility", () => {
           await act(async () => { root.unmount(); });
         }
       });
+
+      // R-16: fallback handoff when canAutoInstall=false, plus re-verify failure hides stale installError & guides re-download
+      await withFakeDom(async ({ container }) => {
+        const { bridge, calls } = makeMockBridge(
+          { locale: "zh-CN" },
+          {
+            updateStatus: {
+              currentVersion: "0.1.3",
+              status: "update-available",
+              canAutoInstall: false,
+              latest: {
+                version: "0.1.4",
+                publishedAt: "2026-12-20T00:00:00Z",
+                mandatory: false,
+                notes: "Wave C1",
+                downloadUrl: "https://example.com/hikoo-0.1.4.dmg",
+                sha256: "deadbeef",
+                fileName: "hikoo-0.1.4.dmg",
+              },
+              downloadState: "verified",
+              downloadedPath: "/tmp/hikoo-0.1.4.dmg",
+              installState: "idle",
+            },
+          },
+        );
+        const root = createRoot(container as unknown as Element);
+        try {
+          await act(async () => {
+            root.render(
+              createElement(UiBridgeProvider, {
+                bridge,
+                scrollbars: "native",
+                children: createElement(SettingsView, {
+                  active: true,
+                  activeTab: "system",
+                  onTabChange: () => {},
+                  pathInstalled: true,
+                  onOpenPath: () => {},
+                }),
+              }),
+            );
+            await flushMicrotasks(12);
+          });
+          const handoffBtn = container.findAll((el) => el.getAttribute("data-action") === "update-install-restart")[0];
+          const manualOpenBtn = container.findAll((el) => el.getAttribute("data-action") === "update-open-installer")[0];
+          assert.ok(handoffBtn && handoffBtn.textContent.includes("打开安装包并退出"));
+          assert.ok(manualOpenBtn && manualOpenBtn.textContent.includes("仅打开安装包"));
+          await act(async () => {
+            (getReactProps(handoffBtn).onClick as () => void)();
+            await flushMicrotasks(8);
+          });
+          assert.equal(calls.some((c) => c.method === "shell.update.installAndRestart"), true);
+        } finally {
+          await act(async () => { root.unmount(); });
+        }
+      });
+
+      await withFakeDom(async ({ container }) => {
+        const { bridge } = makeMockBridge(
+          { locale: "zh-CN" },
+          {
+            updateStatus: {
+              currentVersion: "0.1.3",
+              status: "update-available",
+              canAutoInstall: true,
+              latest: {
+                version: "0.1.4",
+                publishedAt: "2026-12-20T00:00:00Z",
+                mandatory: false,
+                notes: "Wave C1",
+                downloadUrl: "https://example.com/hikoo-0.1.4.dmg",
+                sha256: "deadbeef",
+                fileName: "hikoo-0.1.4.dmg",
+              },
+              downloadState: "error",
+              downloadedPath: undefined,
+              downloadError: "更新安装包校验失败，请重新下载。",
+              installState: "error",
+              installError: "更新安装包校验失败，请重新下载。",
+            },
+          },
+        );
+        const root = createRoot(container as unknown as Element);
+        try {
+          await act(async () => {
+            root.render(
+              createElement(UiBridgeProvider, {
+                bridge,
+                scrollbars: "native",
+                children: createElement(SettingsView, {
+                  active: true,
+                  activeTab: "system",
+                  onTabChange: () => {},
+                  pathInstalled: true,
+                  onOpenPath: () => {},
+                }),
+              }),
+            );
+            await flushMicrotasks(12);
+          });
+          assert.equal(
+            container.findAll((el) => el.getAttribute("data-action") === "update-install-restart").length,
+            0,
+            "re-verification failure must not render retry-install button",
+          );
+          assert.ok(
+            !container.textContent.includes("改点「打开安装包」"),
+            "re-verification failure must not suggest opening a cleared installer",
+          );
+        } finally {
+          await act(async () => { root.unmount(); });
+        }
+      });
     } finally {
       i18n.set(prevLocale);
     }

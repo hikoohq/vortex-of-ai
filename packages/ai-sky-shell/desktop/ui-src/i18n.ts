@@ -540,7 +540,12 @@ export const SKY_MESSAGES: MessageBundle = {
   "sky.settings.updateDownloadBtn": { "zh-CN": "下载并校验安装包", en: "Download & Verify Installer" },
   "sky.settings.updateInstallRestart": { "zh-CN": "一键安装并重启", en: "Install & Restart" },
   "sky.settings.updateInstalling": { "zh-CN": "正在安装更新并重启…", en: "Installing update & restarting…" },
-  "sky.settings.updateInstallErrorFallback": { "zh-CN": "自动安装更新失败，可改点「打开安装包」手动安装。", en: "Automatic update install failed. You can open the installer manually instead." },
+  "sky.settings.updateOpenAndQuit": { "zh-CN": "打开安装包并退出", en: "Open Installer & Quit" },
+  "sky.settings.updateOpeningAndQuitting": { "zh-CN": "正在打开安装包并退出…", en: "Opening installer & quitting…" },
+  "sky.settings.updateOpenInstallerOnly": { "zh-CN": "仅打开安装包", en: "Open Installer Only" },
+  "sky.settings.updateInstallErrorFallback": { "zh-CN": "自动安装更新失败，可重试或改点「打开安装包」手动安装。", en: "Automatic update install failed. Retry or open the installer manually." },
+  "sky.settings.updateHandoffErrorFallback": { "zh-CN": "打开安装包并交接退出失败，可重试或改点「仅打开安装包」手动安装。", en: "Failed to hand off to the installer. Retry or open the installer manually." },
+  "sky.settings.updateRetryInstall": { "zh-CN": "重试", en: "Retry" },
   "sky.settings.updateOpenInstaller": { "zh-CN": "打开安装包", en: "Open Installer" },
   "sky.settings.updateRevealInstaller": { "zh-CN": "在文件夹中显示", en: "Reveal in Folder" },
   "sky.settings.updateVerifiedHint": {

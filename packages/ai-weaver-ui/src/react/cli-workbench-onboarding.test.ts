@@ -5,6 +5,7 @@ import {
   isValidAbsoluteCwdFormat,
   planCliWorkbenchLaunchIntent,
   reorderCardsForPreferredHarness,
+  resolveLoginNavItemId,
 } from "../terminal/cli-workbench-model.js";
 import { findReusableUnloggedAccount } from "./harness-accounts-panel.js";
 
@@ -106,16 +107,18 @@ test("Wave C1 A10: validates absolute CWD format, extracts LOGIN_REQUIRED target
 
   const loginErr = {
     code: "FAILED_PRECONDITION",
-    details: { code: "LOGIN_REQUIRED", accountId: "acc-1" },
+    details: { code: "LOGIN_REQUIRED" },
   };
   assert.deepEqual(
-    extractLoginRequiredTarget(loginErr, { harnessId: "codex-cli" }),
-    { harnessId: "codex-cli", accountId: "acc-1" },
+    extractLoginRequiredTarget(loginErr, { harnessId: "codex-cli", identityId: "coder" }),
+    { harnessId: "codex-cli", identityId: "coder" },
   );
-  assert.deepEqual(
-    extractLoginRequiredTarget({ details: { code: "LOGIN_REQUIRED" } }, { harnessId: "claude-cli", identityId: "coder" }),
-    { harnessId: "claude-cli", identityId: "coder" },
+  assert.equal(
+    resolveLoginNavItemId({ harnessId: "codex-cli", identityId: "coder" }),
+    "codex-cli",
+    "must prioritize real parent harnessId over derived identityId",
   );
+  assert.equal(resolveLoginNavItemId({ identityId: "coder" }), "coder");
   assert.equal(extractLoginRequiredTarget({ details: { code: "INVALID_ARGUMENT" } }), null);
 
   const baseAcc = {
@@ -128,14 +131,18 @@ test("Wave C1 A10: validates absolute CWD format, extracts LOGIN_REQUIRED target
   };
   const reusable = findReusableUnloggedAccount([
     { ...baseAcc, id: "native-codex-cli", label: "Native", isNative: true, lastAuthState: "logged-in" },
-    { ...baseAcc, id: "acc-empty", label: "Account 1", rank: 1, lastAuthState: "logged-out" },
-    { ...baseAcc, id: "acc-logged", label: "Pro", rank: 2, lastAuthState: "logged-in", accountLabel: "a@b.com" },
+    { ...baseAcc, id: "acc-bound", label: "Bound", rank: 1, lastAuthState: "logged-out", usedBy: [{ identityId: "coder", identityName: "Coder", harnessId: "codex-cli" }] },
+    { ...baseAcc, id: "acc-disabled", label: "Disabled", rank: 2, enabled: false, lastAuthState: "logged-out" },
+    { ...baseAcc, id: "acc-empty", label: "Account 1", rank: 3, lastAuthState: "logged-out" },
+    { ...baseAcc, id: "acc-logged", label: "Pro", rank: 4, lastAuthState: "logged-in", accountLabel: "a@b.com" },
   ]);
-  assert.equal(reusable?.id, "acc-empty", "must reuse unlogged empty non-native account instead of creating duplicates");
+  assert.equal(reusable?.id, "acc-empty", "must reuse only enabled, unbound, unlogged, non-native empty account");
   assert.equal(
     findReusableUnloggedAccount([
       { ...baseAcc, id: "native-codex-cli", label: "Native", isNative: true, lastAuthState: "logged-out" },
-      { ...baseAcc, id: "acc-email", label: "Pro", rank: 1, lastAuthState: "logged-out", accountLabel: "a@b.com" },
+      { ...baseAcc, id: "acc-bound", label: "Bound", rank: 1, lastAuthState: "logged-out", usedBy: [{ identityId: "coder", identityName: "Coder", harnessId: "codex-cli" }] },
+      { ...baseAcc, id: "acc-disabled", label: "Disabled", rank: 2, enabled: false, lastAuthState: "logged-out" },
+      { ...baseAcc, id: "acc-email", label: "Pro", rank: 3, lastAuthState: "logged-out", accountLabel: "a@b.com" },
     ]),
     null,
   );

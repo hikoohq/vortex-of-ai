@@ -113,6 +113,40 @@ describe("Wave A sky-shell catalog and top chrome behavior", () => {
           const showcaseDesc = container.findAll((el) => el.classList.contains("hikoo-catalog-showcase-desc"))[0];
           assert.ok(showcaseDesc, "expected showcase description");
           assert.match(showcaseDesc.textContent, /已就绪\s+\d+\s*\/\s*14.*另有 2 卷即将上线/);
+
+          // R-18: EN catalog SVG emblems must never leak Chinese sigils (量/知/馈)
+          i18n.set("en");
+          await act(async () => {
+            root.render(
+              createElement(UiBridgeProvider, {
+                bridge: makeSimpleBridge("en"),
+                scrollbars: "native",
+                children: createElement(PaperToastProvider, {
+                  children: createElement(CatalogView, {
+                    active: true,
+                    tools: [],
+                    toolsLoaded: true,
+                    resources: [],
+                    resourcesLoaded: true,
+                    hubError: "",
+                    onRefresh: () => {},
+                    onGotoPage: () => {},
+                    onOpenMarketInstalled: () => {},
+                    onOpenSettingsHarness: () => {},
+                    onOpenTool: () => {},
+                  }),
+                }),
+              }),
+            );
+            await flushMicrotasks();
+          });
+          const svgTexts = container
+            .findAll((el) => el.tagName === "TEXT" || el.tagName === "text")
+            .map((el) => el.textContent);
+          assert.ok(svgTexts.length > 0, "expected SVG emblem sigils");
+          for (const txt of svgTexts) {
+            assert.doesNotMatch(txt, /[\u4e00-\u9fff]/, `EN catalog SVG sigil leaked Chinese: ${txt}`);
+          }
         } finally {
           await act(async () => { root.unmount(); });
         }

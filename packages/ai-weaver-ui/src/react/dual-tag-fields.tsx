@@ -29,95 +29,10 @@ const MARKET_CATEGORY_I18N_KEYS: Readonly<Record<string, string>> = {
   "通用": "shared.market.cat.general",
 };
 
-const MARKET_CATEGORY_EN_LABELS: Readonly<Record<string, string>> = {
-  "秘书": "Secretary",
-  "忆庭": "Historian",
-  "协作管理": "Coordination",
-  "知识沉淀": "Knowledge",
-  "研发": "R&D",
-  "架构": "Architecture",
-  "工程": "Engineering",
-  "设计": "Design",
-  "产品": "Product",
-  "审校": "Review",
-  "运维": "Operations",
-  "测试": "Testing",
-  "模型网关": "Model Gateway",
-  "外部渠道": "Channel",
-  "Harness 适配器": "Harness Adapter",
-  "通用": "General",
-};
-
-const MARKET_GROUP_LABELS: Readonly<Record<string, readonly [string, string]>> = {
-  extensions: ["扩展能力", "Extensions"],
-  gear: ["工具与网关", "Tools & Gateways"],
-  team: ["团队协作", "Team & Collaboration"],
-  roles: ["身份与角色", "Identities & Roles"],
-  identity: ["身份模板", "Identity templates"],
-  skills: ["Skill 技能", "Skills"],
-  skill: ["Skill 技能", "Skills"],
-  mcp: ["MCP 工具", "MCP tools"],
-  channels: ["外部渠道", "External channels"],
-  channel: ["外部渠道", "External channels"],
-  harnesses: ["AI 引擎", "AI engines"],
-  harness: ["AI 引擎", "AI engines"],
-  providers: ["模型网关", "Model gateways"],
-  gateway: ["模型网关", "Model gateways"],
-  templates: ["项目组模板", "Group templates"],
-  secretary: ["秘书模板", "Secretary templates"],
-  system: ["系统功能", "System features"],
-};
-
-const MARKET_INTERNAL_TAG_LABELS: Readonly<Record<string, readonly [string, string]>> = {
-  bundled: ["随壳内置", "Bundled"],
-  available: ["可安装", "Available"],
-  installed: ["已安装", "Installed"],
-  updatable: ["可更新", "Update available"],
-  not_installed: ["未安装", "Not installed"],
-  disabled: ["已停用", "Disabled"],
-  error: ["加载异常", "Load error"],
-  official: ["官方", "Official"],
-  community: ["社区", "Community"],
-  system_plugin: ["系统功能插件", "System plugin"],
-  identity_template: ["身份模板", "Identity template"],
-  group_template: ["项目组模板", "Group template"],
-  secretary_template: ["秘书模板", "Secretary template"],
-  provider_preset: ["模型供应商预设", "Provider preset"],
-  harness_adapter: ["AI 引擎适配器", "AI engine adapter"],
-};
-
 /** Display-only localized label for official market category tokens; stored values stay canonical. */
-export function formatMarketCategoryLabel(category: string, english?: boolean): string {
-  if (english === true) return MARKET_CATEGORY_EN_LABELS[category] ?? category;
-  if (english === false) return category;
+export function formatMarketCategoryLabel(category: string): string {
   const key = MARKET_CATEGORY_I18N_KEYS[category];
   return key ? tr(key, category) : category;
-}
-
-/** Display-only localized label for market group slugs (e.g. `extensions` / `gear`). */
-export function formatMarketGroupLabel(group: string, english = false): string {
-  const clean = group.trim().replace(/^group:/i, "");
-  const pair = MARKET_GROUP_LABELS[clean.toLowerCase()];
-  if (pair) return pair[english ? 1 : 0];
-  return clean.replace(/[-_]+/g, " ");
-}
-
-/** Display-only localized label for market catalog tags, stripping raw internal keys such as `group:extensions` or `bundled`. */
-export function formatMarketTagLabel(raw: string, english?: boolean): string {
-  const trimmed = raw.trim();
-  if (!trimmed) return "";
-  if (trimmed in MARKET_CATEGORY_I18N_KEYS) return formatMarketCategoryLabel(trimmed, english);
-  const useEn = english ?? false;
-  if (/^group:/i.test(trimmed)) return formatMarketGroupLabel(trimmed, useEn);
-  const typeMatch = /^type:(.+)$/i.exec(trimmed);
-  if (typeMatch) {
-    const slug = typeMatch[1].trim().toLowerCase();
-    const pair = MARKET_INTERNAL_TAG_LABELS[slug] ?? MARKET_GROUP_LABELS[slug];
-    return pair ? pair[useEn ? 1 : 0] : slug.replace(/[-_]+/g, " ");
-  }
-  const internal = MARKET_INTERNAL_TAG_LABELS[trimmed.toLowerCase()];
-  if (internal) return internal[useEn ? 1 : 0];
-  return trimmed;
 }
 
 export function normalizeTokenList(

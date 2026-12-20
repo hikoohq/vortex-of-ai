@@ -1064,7 +1064,7 @@ body {
   display: grid;
   gap: var(--sp-space-2, 8px);
   min-width: 0;
-  flex: 1 1 18rem;
+  flex: 0 0 auto;
 }
 
 .hikoo-onboard-title-row {

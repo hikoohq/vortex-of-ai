@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useMemo, useRef, useState, type RefObject } from "react";
 import { tr } from "@hikoo-core/ai-weaver-ui";
 import {
   Button,
@@ -33,6 +33,7 @@ import {
 
 export interface CatalogOnboardingWizardProps {
   open: boolean;
+  dialogRef?: RefObject<HTMLElement | null>;
   initialStep: OnboardingStepId;
   harnesses: readonly HarnessEntry[];
   adapters: readonly HarnessAdapterSummary[];
@@ -102,6 +103,7 @@ function candidateSelectionToken(item: Pick<OnboardingCandidateItem, "key" | "ex
 
 export function CatalogOnboardingWizard({
   open,
+  dialogRef,
   initialStep,
   harnesses,
   adapters,
@@ -365,6 +367,8 @@ export function CatalogOnboardingWizard({
 
   return (
     <section
+      ref={dialogRef}
+      tabIndex={-1}
       className="hikoo-onboard hikoo-onboard--modal"
       role="dialog"
       aria-modal="true"

@@ -5905,4 +5905,107 @@ describe("HarnessAccountsPanel native slot interactions (TODO #AF)", () => {
       }
     });
   });
+
+  it("Wave C1 R-1 & R-7: EmbeddedFeedbackOrb surfaces failure visibly and QuickLaunch validates CWD before copy/attach writes", async () => {
+    await withFakeDom(async ({ document, container }) => {
+      // 1) R-1 UI: EmbeddedFeedbackOrb in embedded surface shows visible role="alert" when capture fails
+      document.documentElement.classList.add("is-embedded");
+      const calls: Array<{ method: string; params: Record<string, unknown> }> = [];
+      const { bridge: baseBridge } = createMockBridge(async (method, params) => {
+        calls.push({ method, params: params ?? {} });
+        if (method === "core.identities.catalog") {
+          return {
+            harnesses: [
+              { id: "codex-main", name: "Codex", targetId: "codex-cli", available: true, granted: true },
+            ],
+            adapters: [{ targetId: "codex-cli", displayName: "Codex", kind: "cli" }],
+            identities: [
+              {
+                ref: { harness: "codex-main" },
+                name: "Codex",
+                default: true,
+                harnessId: "codex-main",
+                targetId: "codex-cli",
+                tuiSupported: true,
+              },
+              {
+                ref: { identity: "coder-1" },
+                name: "Coder 1",
+                default: false,
+                harnessId: "codex-main",
+                targetId: "codex-cli",
+                tuiSupported: true,
+              },
+            ],
+            issues: [],
+          };
+        }
+        if (method === "locations.terminalApps") {
+          return { embeddedSupported: true, apps: [] };
+        }
+        return {};
+      });
+      const bridge: UiBridge = {
+        ...baseBridge,
+        feedbackCaptureAndOpen: async () => {
+          throw new Error("FORBIDDEN");
+        },
+      };
+      const root = createRoot(container as unknown as Element);
+      try {
+        await act(async () => {
+          root.render(
+            <UiBridgeProvider bridge={bridge} scrollbars="native">
+              <PaperToastProvider>
+                <IdentityQuickLaunchDialog
+                  mode="combination"
+                  combinationId="combo-1"
+                  combinationName="Dev Combo"
+                  defaultCwd="relative/bad-dir"
+                  open
+                  onClose={() => {}}
+                />
+              </PaperToastProvider>
+            </UiBridgeProvider>,
+          );
+        });
+        await act(async () => { await Promise.resolve(); await Promise.resolve(); await new Promise((r) => setTimeout(r, 0)); });
+
+        const orbBtn = document.body.findAll((el) => el.getAttribute("data-action") === "feedback-orb-capture")[0];
+        assert.ok(orbBtn, "embedded surface must render feedback orb");
+        await clickButton(orbBtn);
+        await act(async () => { await Promise.resolve(); await Promise.resolve(); });
+        const orbAlert = document.body.findAll((el) => el.classList.contains("sp-feedback-orb-error") && el.getAttribute("role") === "alert")[0];
+        assert.ok(orbAlert, "failed embedded orb capture must surface visible role=alert error instead of swallowing");
+
+        // 2) R-7: Submitting combination quick launch with invalid relative CWD blocks BEFORE any write or launch RPC
+        const submitBtn = document.body.findAll((el) => el.getAttribute("data-action") === "quick-launch-submit")[0];
+        assert.ok(submitBtn, "expected quick-launch-submit button");
+        const countWrites = () =>
+          calls.filter((c) =>
+            c.method === "core.identities.copy" ||
+            c.method === "core.identities.attachCombination" ||
+            c.method === "sessions.workbenchOpen" ||
+            c.method === "sessions.openTuiExternal",
+          ).length;
+
+        // Test strategy tabs (fork / attach / create) — invalid CWD must produce 0 write/launch calls
+        for (const stratLabel of ["复制", "挂载", "新建"]) {
+          const stratBtn = document.body.findAll(
+            (el) => el.tagName === "BUTTON" && el.textContent.includes(stratLabel) && el.getAttribute("role") === "radio",
+          )[0];
+          if (stratBtn) {
+            await clickButton(stratBtn);
+            await act(async () => { await Promise.resolve(); });
+          }
+          await clickButton(submitBtn);
+          await act(async () => { await Promise.resolve(); });
+          assert.equal(countWrites(), 0, `invalid relative CWD under strategy ${stratLabel} must perform 0 writes/launches`);
+        }
+      } finally {
+        document.documentElement.classList.remove("is-embedded");
+        await act(async () => { root.unmount(); });
+      }
+    });
+  });
 });

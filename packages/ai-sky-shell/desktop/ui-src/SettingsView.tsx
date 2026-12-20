@@ -1273,27 +1273,32 @@ function SystemUpdatesSettingsTab({ active }: { active: boolean }) {
                       </Button>
                     ) : (
                       <>
-                        {updateInfo.canAutoInstall && (
-                          <Button
-                            size="small"
-                            variant="primary"
-                            busy={updateInfo.installState === "installing"}
-                            disabled={updateInfo.installState === "installing"}
-                            data-action="update-install-restart"
-                            onClick={() => void handleInstallAndRestart()}
-                          >
-                            {updateInfo.installState === "installing"
-                              ? tr("sky.settings.updateInstalling", "正在安装更新并重启…")
-                              : tr("sky.settings.updateInstallRestart", "一键安装并重启")}
-                          </Button>
-                        )}
                         <Button
                           size="small"
-                          variant={updateInfo.canAutoInstall ? "default" : "primary"}
+                          variant="primary"
+                          busy={updateInfo.installState === "installing"}
+                          disabled={updateInfo.installState === "installing"}
+                          data-action="update-install-restart"
+                          onClick={() => void handleInstallAndRestart()}
+                        >
+                          {updateInfo.canAutoInstall
+                            ? updateInfo.installState === "installing"
+                              ? tr("sky.settings.updateInstalling", "正在安装更新并重启…")
+                              : tr("sky.settings.updateInstallRestart", "一键安装并重启")
+                            : updateInfo.installState === "installing"
+                              ? tr("sky.settings.updateOpeningAndQuitting", "正在打开安装包并退出…")
+                              : tr("sky.settings.updateOpenAndQuit", "打开安装包并退出")}
+                        </Button>
+                        <Button
+                          size="small"
+                          variant="default"
+                          data-action="update-open-installer"
                           disabled={updateInfo.installState === "installing"}
                           onClick={() => void handleOpenDownloaded()}
                         >
-                          {tr("sky.settings.updateOpenInstaller", "打开安装包")}
+                          {updateInfo.canAutoInstall
+                            ? tr("sky.settings.updateOpenInstaller", "打开安装包")
+                            : tr("sky.settings.updateOpenInstallerOnly", "仅打开安装包")}
                         </Button>
                         <Button
                           size="small"
@@ -1306,13 +1311,25 @@ function SystemUpdatesSettingsTab({ active }: { active: boolean }) {
                       </>
                     )}
                   </div>
-                  {updateInfo.installError && (
-                    <ActionableErrorNotice
-                      error={Object.assign(new Error(updateInfo.installError), { code: "UNAVAILABLE" })}
-                      overrides={{
-                        UNAVAILABLE: tr("sky.settings.updateInstallErrorFallback", "自动安装更新失败，可改点「打开安装包」手动安装。"),
-                      }}
-                      onRetry={() => void handleInstallAndRestart()}
+                  {updateInfo.downloadState === "verified" && updateInfo.installError && (
+                    <Notice
+                      tone="error"
+                      text={
+                        updateInfo.canAutoInstall
+                          ? tr(
+                              "sky.settings.updateInstallErrorFallback",
+                              "自动安装更新失败，可重试或改点「打开安装包」手动安装。",
+                            )
+                          : tr(
+                              "sky.settings.updateHandoffErrorFallback",
+                              "打开安装包并交接退出失败，可重试或改点「仅打开安装包」手动安装。",
+                            )
+                      }
+                      actions={
+                        <Button size="small" variant="default" onClick={() => void handleInstallAndRestart()}>
+                          {tr("sky.settings.updateRetryInstall", "重试")}
+                        </Button>
+                      }
                     />
                   )}
                   {updateInfo.downloadState === "verified" && updateInfo.downloadedPath && (

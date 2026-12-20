@@ -103,7 +103,7 @@ export function createSecretaryDelegate(services: DelegateServices) {
       if (typeof enabled !== "boolean") throw invalidArgument("Expected an enabled boolean.");
       return await callShell("shell.autostart.set", { enabled }, 10_000) ?? autostartUnavailable;
     },
-    // The official secretary action reaches this delegate after user approval.
+    // Forward the approved request with the host's idempotency key intact for retries.
     "feedback.submit": async params => {
       const result = await callShell("shell.feedback.submit", params, 20_000);
       if (result === undefined) throw unavailable("主壳窗口未连接，无法提交反馈。");

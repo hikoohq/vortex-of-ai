@@ -100,7 +100,7 @@ test("secretary delegation keeps caller, plugin, core and host authority bounded
     await assert.rejects(request(target, method, extra), { code: "INVALID_ARGUMENT" });
   const unavailable = { supported: false, enabled: false };
   assert.deepEqual(await request("host", "autostart.get"), unavailable);
-  const feedback = { category: "bug", description: "A detailed product feedback example" };
+  const feedback = { category: "bug", description: "A detailed product feedback example", idempotencyKey: "approved-fixture-request" };
   const submit = () => request("host", "feedback.submit", { params: feedback });
   await assert.rejects(submit(), { code: "UNAVAILABLE" });
   const shell = await connect("shell"), events: unknown[] = [];

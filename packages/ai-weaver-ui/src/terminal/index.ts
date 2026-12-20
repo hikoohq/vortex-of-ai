@@ -14,6 +14,7 @@ export {
   planCliWorkbenchLaunchIntent,
   reorderCardsForPreferredHarness,
   removeWorkbenchSession,
+  resolveLoginNavItemId,
   upsertWorkbenchSession,
   type CliLaunchCardCandidate,
   type CliLaunchCardPartition,

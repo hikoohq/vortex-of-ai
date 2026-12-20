@@ -107,6 +107,8 @@ export function findReusableUnloggedAccount(
     accounts.find(
       (acc) =>
         acc.isNative !== true &&
+        acc.enabled !== false &&
+        acc.usedBy.length === 0 &&
         acc.lastAuthState !== "logged-in" &&
         !acc.accountLabel?.trim() &&
         !acc.pendingFlow,
@@ -606,6 +608,7 @@ export function HarnessAccountsPanel({
   const listSep = locale.toLowerCase().startsWith("zh") ? "、" : ", ";
 
   const handleOpenAddAccount = () => {
+    if (loading || authDialog.open) return;
     const reusable = findReusableUnloggedAccount(orderedAccounts);
     if (reusable) {
       toast.push({
@@ -646,7 +649,7 @@ export function HarnessAccountsPanel({
               size="small"
               variant="primary"
               data-action="harness-account-add"
-              disabled={Boolean(busyKey)}
+              disabled={loading || Boolean(busyKey)}
               onClick={handleOpenAddAccount}
             >
               {tr("shared.harnessAccounts.add", "+ 新增账号")}
@@ -674,6 +677,7 @@ export function HarnessAccountsPanel({
                   size="small"
                   variant="primary"
                   data-action="harness-account-add"
+                  disabled={loading || Boolean(busyKey)}
                   onClick={handleOpenAddAccount}
                 >
                   {tr("shared.harnessAccounts.add", "+ 新增账号")}

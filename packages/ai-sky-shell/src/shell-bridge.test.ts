@@ -94,6 +94,7 @@ async function fixture(t: TestContext, {
     async loadURL(url: string) { await this.webContents.loadURL(url); }
     getContentBounds() { return { x: 0, y: 0, width: 1380, height: 880 }; }
     isDestroyed() { return false; }
+    isVisible() { return true; }
     isMinimized() { return false; }
     show() {}
     focus() {}
@@ -825,6 +826,57 @@ test("feedbackCaptureAndOpen captures without spawning any floating orb WebConte
   assert.equal(await host.feedbackCaptureAndOpen!("settings"), true);
   const overridePrefill = mainWindow.webContents.sent.find(([, topic]) => topic === FEEDBACK_PREFILL_EVENT)?.[2] as FeedbackPrefillPayload;
   assert.equal(overridePrefill?.originPageId, "settings");
+});
+
+test("only visible official embedded pages can open one host feedback prefill", async t => {
+  const f = await fixture(t);
+  setEnv(t, "HIKOO_DISABLE_UPDATE_CHECK", "1");
+  const main = await launchSkyShell({ entry, electron: f.electron, throne: f.throne, userDataDir: f.root });
+  t.after(() => main.close());
+  const window = f.asWindow(main.window), host = f.bridge(window);
+  const hostCapture = t.mock.method(window.webContents, "capturePage");
+  const prefillEvents = () => window.webContents.sent.filter(([, topic]) => topic === FEEDBACK_PREFILL_EVENT);
+  const feedbackNavigations = () => window.webContents.sent.filter(([, topic]) => topic === "shell.navigate");
+  const bounds = { x: 50, y: 60, width: 900, height: 650 };
+
+  const unofficial = await f.mount(main, community, bounds);
+  await assert.rejects(unofficial.feedbackCaptureAndOpen!(), { code: "FORBIDDEN" });
+  main.views.hide(community);
+
+  const plugins = ["gate", "hand", "library"];
+  for (const [index, name] of plugins.entries()) {
+    const pluginId = `hikoo.${name}-of-ai`, pageId = `plugin-hikoo-${name}-of-ai`;
+    const embedded = await f.mount(main, pluginId, bounds);
+    const view = f.createdViews.at(-1)!;
+    const capture = t.mock.method(view.webContents, "capturePage");
+    main.views.hide(pluginId);
+    await assert.rejects(embedded.feedbackCaptureAndOpen!("settings"), { code: "FORBIDDEN" });
+    assert.equal(hostCapture.mock.callCount(), index);
+
+    main.views.show(pluginId);
+    main.views.setBounds(pluginId, { ...bounds, width: 0 });
+    await assert.rejects(embedded.feedbackCaptureAndOpen!(), { code: "FORBIDDEN" });
+    main.views.setBounds(pluginId, bounds);
+    await host.invoke("shell.setBookmarkPage", { pageId });
+    const sameClick = await Promise.all([embedded.feedbackCaptureAndOpen!("settings"), host.feedbackCaptureAndOpen!()]);
+    assert.deepEqual(sameClick, [true, false]);
+    assert.equal(hostCapture.mock.callCount(), index + 1);
+    assert.equal(capture.mock.callCount(), 1);
+    assert.equal(prefillEvents().length, index + 1);
+    assert.equal(feedbackNavigations().length, index + 1);
+    assert.deepEqual(feedbackNavigations().at(-1), [SKY_IPC.EVENT, "shell.navigate", { pageId: "feedback" }]);
+    const prefill = prefillEvents().at(-1)?.[2] as FeedbackPrefillPayload;
+    assert.equal(prefill.originPageId, pageId);
+    assert.equal(prefill.capture.embedded?.viewId, pluginId);
+    assert.equal(view.webContents.sent.some(([, topic]) => topic === FEEDBACK_PREFILL_EVENT), false);
+    main.views.hide(pluginId);
+  }
+
+  const standalone = await launchSkyShell({ entry: { ...entry, mode: "standalone", pluginId: official },
+    electron: f.electron, throne: f.throne, userDataDir: f.root });
+  t.after(() => standalone.close());
+  await assert.rejects(f.bridge(f.asWindow(standalone.window)).feedbackCaptureAndOpen!(), { code: "FORBIDDEN" });
+  assert.equal(prefillEvents().length, plugins.length);
 });
 
 test("preload caches latest shell.visibility event for late subscribers and mirrors spViewHidden dataset", async () => {

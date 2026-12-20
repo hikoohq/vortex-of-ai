@@ -4,7 +4,7 @@ import { AvatarBadge, resolveAvatarSrc } from "./avatar-badge.js";
 import { useUiLocale, useViewportTier } from "./bridge.js";
 import { useCardDensity } from "./card-density.js";
 import { Button, EmptyState } from "./controls.js";
-import { formatMarketTagLabel } from "./dual-tag-fields.js";
+import { formatMarketCategoryLabel } from "./dual-tag-fields.js";
 import { FilterBar } from "./filter-bar.js";
 import { ListDetailLayout, type ListDetailMode } from "./layout.js";
 import { TagBookmarkBar, buildTagBookmarkOptions } from "./tag-bookmark-bar.js";
@@ -19,6 +19,7 @@ import {
 } from "./market-bookmarks.js";
 import {
   filterMarketItems,
+  formatMarketTagLabel,
   marketFilters,
   marketTypeName,
   pruneStaleMarketFilter,
@@ -137,6 +138,16 @@ export function MarketCatalogList<T extends MarketCatalogRow>({
   const baseTypeOptions = useMemo(() => (catalog ? marketFilters({ ...catalog, items: bookmarkScopedItems }, "", en).find(f => f.id === "type")?.options ?? [] : []), [bookmarkScopedItems, catalog, en]);
   const toolbarFields = useMemo(() => filterFields.map(f => (f.id === "type" ? { ...f, hidden: true } : f)), [filterFields]);
   const activeTypes = filter.values.type ?? [];
+  const handleOpen = useCallback((item: T) => {
+    if (!busy) {
+      setView("split");
+      onOpen(item);
+    }
+  }, [busy, onOpen]);
+  const clearFilters = useCallback(() => {
+    setFilter(EMPTY_FILTER_STATE);
+    setActiveBookmarkTags([]);
+  }, []);
   const handleFilterChange = useCallback(
     (next: FilterState) => { setFilter((prev) => reconcileMarketFilter(bookmarkScopedItems, prev, next)); },
     [bookmarkScopedItems],
@@ -216,12 +227,17 @@ export function MarketCatalogList<T extends MarketCatalogRow>({
       list={<>
         {hasError && items.length > 0 && <ActionableErrorNotice error={error} onRetry={onRefresh} className="sp-market-error" />}
         <WorkbenchList items={items} getKey={item => item.id} selectedKey={selectedId} density={density}
-          ariaLabel={en ? "Market resources" : "市场资源"} onOpen={item => { if (!busy) { setView("split"); onOpen(item); } }}
+          ariaLabel={en ? "Market resources" : "市场资源"} onOpen={handleOpen}
           card={item => {
             const avatarSrc = item.card_profile?.avatar && resolveAvatarSrc(item.card_profile.avatar) ? item.card_profile.avatar : undefined;
             const leading = item.type === "secretary_template" || item.type === "identity_template"
               ? <AvatarBadge src={avatarSrc} name={item.name} tone={item.type === "secretary_template" ? "gold" : "seal"} />
               : undefined;
+            const cardTags = [
+              ...(bookmarks[item.id] ?? []),
+              ...(item.categories ?? []).map(formatMarketCategoryLabel),
+              ...(item.tags ?? []).map(t => formatMarketTagLabel(t, en)),
+            ];
             return {
               title: item.name,
               leading,
@@ -234,45 +250,40 @@ export function MarketCatalogList<T extends MarketCatalogRow>({
               summary: item.summary,
               showCompactSummary,
               composition: cardComposition?.(item, en) ?? renderSecretarySoulCard(item, en),
-              tags: [...new Set([...(bookmarks[item.id] ?? []), ...(item.categories ?? []).map(c => formatMarketTagLabel(c, en)), ...(item.tags ?? []).map(t => formatMarketTagLabel(t, en))])].filter(Boolean),
+              tags: [...new Set(cardTags)].filter(Boolean),
               badge: item.source === "official" ? (en ? "Official" : "官方") : (en ? "Community" : "社区"),
               metrics: [{ label: en ? "Maintainer" : "维护者", value: item.owner_github || item.source }],
-              footer: <Button size="small" variant="quiet" data-action="market-preview" disabled={busy} onClick={() => { if (!busy) { setView("split"); onOpen(item); } }}>{en ? "Preview" : "预览详情"}</Button>,
+              footer: (
+                <Button size="small" variant="quiet" data-action="market-preview" disabled={busy} onClick={() => handleOpen(item)}>
+                  {en ? "Preview" : "预览详情"}
+                </Button>
+              ),
             };
           }}
           empty={hasError ? <ActionableErrorNotice error={error} onRetry={onRefresh} className="sp-market-error" /> : (
-            <EmptyState center title={emptyTitle} actions={filtering ? <Button onClick={() => {
-              setFilter(EMPTY_FILTER_STATE);
-              setActiveBookmarkTags([]);
-            }}>{en ? "Clear filters" : "清除筛选"}</Button> : undefined}/>
+            <EmptyState center title={emptyTitle} actions={filtering ? (
+              <Button onClick={clearFilters}>{en ? "Clear filters" : "清除筛选"}</Button>
+            ) : undefined} />
           )} />
       </>} detail={detail ? <div className="sp-market-detail-wrap">
-        {selectedMissingFromCatalog ? (
+        {(selectedMissingFromCatalog || selectedHiddenByFilter) && (
           <div className="sp-market-filter-notice" role="status">
-            <span>{en ? "This item is no longer in the catalog." : "该条目已不在当前目录中"}</span>
-            <span className="sp-market-filter-notice-actions">
-              {onClearSelection && (
-                <Button size="small" variant="quiet" disabled={busy} onClick={onClearSelection}>
-                  {en ? "Close preview" : "关闭预览"}
-                </Button>
-              )}
+            <span>
+              {selectedMissingFromCatalog
+                ? (en ? "This item is no longer in the catalog." : "该条目已不在当前目录中")
+                : (en ? "Hidden by current filters." : "当前筛选无此条目")}
             </span>
-          </div>
-        ) : selectedHiddenByFilter && (
-          <div className="sp-market-filter-notice" role="status">
-            <span>{en ? "Hidden by current filters." : "当前筛选无此条目"}</span>
             <span className="sp-market-filter-notice-actions">
-              {items.length > 0 && (
+              {!selectedMissingFromCatalog && items.length > 0 && (
                 <Button size="small" variant="quiet" disabled={busy} onClick={() => onOpen(items[0])}>
                   {en ? "Open first match" : "查看首条结果"}
                 </Button>
               )}
-              <Button size="small" variant="quiet" disabled={busy} onClick={() => {
-                setFilter(EMPTY_FILTER_STATE);
-                setActiveBookmarkTags([]);
-              }}>
-                {en ? "Clear filters" : "清除筛选"}
-              </Button>
+              {!selectedMissingFromCatalog && (
+                <Button size="small" variant="quiet" disabled={busy} onClick={clearFilters}>
+                  {en ? "Clear filters" : "清除筛选"}
+                </Button>
+              )}
               {onClearSelection && (
                 <Button size="small" variant="quiet" disabled={busy} onClick={onClearSelection}>
                   {en ? "Close preview" : "关闭预览"}

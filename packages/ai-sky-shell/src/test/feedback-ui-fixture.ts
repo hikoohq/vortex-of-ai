@@ -167,14 +167,50 @@ export class FakeElement extends FakeNode {
     if (name === "checked") this.checked = false;
   }
   getAttribute(name: string): string | null { return this.attributes.get(name) ?? null; }
+  hasAttribute(name: string): boolean { return this.attributes.has(name); }
+  get children(): FakeElement[] {
+    return this.childNodes.filter((n): n is FakeElement => n instanceof FakeElement);
+  }
+  get isConnected(): boolean {
+    let cur: FakeNode | null = this;
+    while (cur) {
+      if (cur === this.ownerDocument) return true;
+      cur = cur.parentNode;
+    }
+    return false;
+  }
   addEventListener(): void {}
   removeEventListener(): void {}
+  dispatchEvent(): boolean { return true; }
   scrollTo(): void {}
   scrollIntoView(): void {}
-  focus(): void {}
-  blur(): void {}
+  focus(): void {
+    if (this.ownerDocument) this.ownerDocument.activeElement = this;
+  }
+  blur(): void {
+    if (this.ownerDocument && this.ownerDocument.activeElement === this) {
+      this.ownerDocument.activeElement = this.ownerDocument.body;
+    }
+  }
   getBoundingClientRect() {
     return { top: 0, left: 0, right: 200, bottom: 40, width: 200, height: 40, x: 0, y: 0, toJSON() {} };
+  }
+  querySelectorAll(selector: string): FakeElement[] {
+    if (selector.includes("data-dialog-stack-layer")) {
+      return this.findAll((el) => el.hasAttribute("data-dialog-stack-layer"));
+    }
+    if (selector.includes("data-autofocus")) {
+      return this.findAll((el) => el.hasAttribute("data-autofocus"));
+    }
+    return this.findAll((el) => {
+      if (el.disabled || el.hasAttribute("disabled")) return false;
+      if (el.tagName === "BUTTON" || el.tagName === "INPUT" || el.tagName === "SELECT" || el.tagName === "TEXTAREA") return true;
+      const ti = el.getAttribute("tabindex");
+      return ti !== null && ti !== "-1";
+    });
+  }
+  querySelector(selector: string): FakeElement | null {
+    return this.querySelectorAll(selector)[0] ?? null;
   }
   findAll(predicate: (el: FakeElement) => boolean): FakeElement[] {
     const out: FakeElement[] = [];
@@ -194,6 +230,7 @@ export class FakeElement extends FakeNode {
 class FakeDocument extends FakeNode {
   documentElement: FakeElement;
   body: FakeElement;
+  activeElement: FakeElement | null = null;
   defaultView: Record<string, unknown> | null = null;
   lang = "zh-CN";
 
@@ -201,6 +238,7 @@ class FakeDocument extends FakeNode {
     super(9, "#document", null);
     this.documentElement = new FakeElement("html", this);
     this.body = new FakeElement("body", this);
+    this.activeElement = this.body;
     this.documentElement.appendChild(this.body);
     this.appendChild(this.documentElement);
   }
@@ -208,8 +246,11 @@ class FakeDocument extends FakeNode {
   createElementNS(ns: string, tag: string): FakeElement { return new FakeElement(tag, this, ns); }
   createTextNode(text: string): FakeNode { return new FakeNode(3, "#text", this, String(text)); }
   createComment(text: string): FakeNode { return new FakeNode(8, "#comment", this, String(text)); }
+  querySelectorAll(selector: string): FakeElement[] { return this.documentElement.querySelectorAll(selector); }
+  querySelector(selector: string): FakeElement | null { return this.documentElement.querySelector(selector); }
   addEventListener(): void {}
   removeEventListener(): void {}
+  dispatchEvent(): boolean { return true; }
 }
 
 export interface FakeDom {

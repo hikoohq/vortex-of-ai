@@ -357,8 +357,8 @@ export function QuotaAutoRefreshSettingRow() {
           </span>
           <small>
             {t(
-              "打开含额度视图先秒出本地缓存，并按档位在后台静默更新：本地离线引擎（如 Codex、Claude Code）每 60 秒，在线查额引擎与万径通 API 供应商每 5 分钟；页面隐藏自动暂停，切回前台按需补刷。关闭后仅保留实时事件更新与手动刷新。",
-              "Shows cached quota immediately on open, then refreshes silently while visible: every 60s for local offline engines (e.g. Codex, Claude Code) and every 5m for online engines and Gate of AI API providers. Pauses while hidden and refreshes stale items when returning. When off, only live events and manual refresh update quota.",
+              "打开含额度视图先秒出本地缓存，并按档位在后台静默更新：本地离线引擎（如 Codex、Claude Code）每 60 秒，在线查额引擎与网关 API 供应商每 5 分钟；页面隐藏自动暂停，切回前台按需补刷。关闭后仅保留实时事件更新与手动刷新。",
+              "Shows cached quota immediately on open, then refreshes silently while visible: every 60s for local offline engines (e.g. Codex, Claude Code) and every 5m for online engines and Gateway API providers. Pauses while hidden and refreshes stale items when returning. When off, only live events and manual refresh update quota.",
             )}
           </small>
         </label>

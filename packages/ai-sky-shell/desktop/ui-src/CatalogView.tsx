@@ -1,10 +1,11 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { tr } from "@hikoo-core/ai-weaver-ui";
 import {
+  DialogNestingContext,
   GuideTriggerButton,
   Notice,
   PopoverPortal,
-  dialogStack,
+  useDialogStackEntry,
   useUiBridge,
   useUiLocale,
   type HarnessAdapterSummary,
@@ -127,6 +128,8 @@ export function CatalogView({
   const [manualOpen, setManualOpen] = useState<boolean | null>(null);
   const [reopenStep, setReopenStep] = useState<OnboardingStepId>(1);
   const guideTriggerWrapRef = useRef<HTMLSpanElement | null>(null);
+  const wizardLayerRef = useRef<HTMLDivElement | null>(null);
+  const wizardDialogRef = useRef<HTMLElement | null>(null);
   const prevActiveRef = useRef(active);
 
   const harnessResourceCount = useMemo(
@@ -272,22 +275,16 @@ export function CatalogView({
     guideTriggerWrapRef.current?.querySelector<HTMLButtonElement>("button")?.focus();
   }, [storedOnboarding]);
 
-  // Viewport-centered modal overlay: immune to classic/borderless frame switches; Escape closes it.
-  useEffect(() => {
-    if (!wizardOpen) return;
-    const release = dialogStack.registerOverlay();
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape") {
-        event.preventDefault();
-        handleDismissWizard();
-      }
-    };
-    document.addEventListener("keydown", onKeyDown);
-    return () => {
-      document.removeEventListener("keydown", onKeyDown);
-      release();
-    };
-  }, [wizardOpen, handleDismissWizard]);
+  // Viewport-centered modal overlay wired into shared dialogStack:
+  // locks background inert, focuses inside modal on open, traps Tab/Shift+Tab, and handles top-layer Escape + focus restore.
+  const wizardStack = useDialogStackEntry({
+    open: wizardOpen,
+    mounted: wizardOpen,
+    active,
+    layerRef: wizardLayerRef,
+    dialogRef: wizardDialogRef,
+    onRequestClose: handleDismissWizard,
+  });
 
   const setGuideTriggerWrap = useCallback((node: HTMLSpanElement | null) => {
     guideTriggerWrapRef.current = node;
@@ -412,25 +409,34 @@ export function CatalogView({
 
         {wizardOpen && (
           <PopoverPortal>
-            <div className="hikoo-onboard-backdrop" data-onboarding-backdrop="">
-              <CatalogOnboardingWizard
-                open={wizardOpen}
-                initialStep={initialWizardStep}
-                harnesses={harnessOverview.harnesses}
-                adapters={harnessOverview.adapters}
-                gatewayCount={gatewayCount}
-                autoOpenSuppressed={storedOnboarding.suppressAutoOpen === true}
-                installedAdapterCount={installedAdapterCount}
-                installedPageIds={installedPageIds}
-                onDismiss={handleDismissWizard}
-                onSuppressAutoOpen={handleSuppressAutoOpen}
-                onCompleteAndNavigate={handleCompleteAndNavigate}
-                onHarnessesChanged={handleHarnessesChanged}
-                onOpenPathManager={handleOpenPathManager}
-                onOpenPlugins={handleOpenPlugins}
-                onOpenGate={handleOpenGate}
-              />
-            </div>
+            <DialogNestingContext.Provider value={wizardStack.token}>
+              <div
+                ref={wizardLayerRef}
+                className="hikoo-onboard-backdrop"
+                data-onboarding-backdrop=""
+                data-dialog-stack-layer=""
+                style={{ zIndex: wizardStack.zIndex }}
+              >
+                <CatalogOnboardingWizard
+                  open={wizardOpen}
+                  dialogRef={wizardDialogRef}
+                  initialStep={initialWizardStep}
+                  harnesses={harnessOverview.harnesses}
+                  adapters={harnessOverview.adapters}
+                  gatewayCount={gatewayCount}
+                  autoOpenSuppressed={storedOnboarding.suppressAutoOpen === true}
+                  installedAdapterCount={installedAdapterCount}
+                  installedPageIds={installedPageIds}
+                  onDismiss={handleDismissWizard}
+                  onSuppressAutoOpen={handleSuppressAutoOpen}
+                  onCompleteAndNavigate={handleCompleteAndNavigate}
+                  onHarnessesChanged={handleHarnessesChanged}
+                  onOpenPathManager={handleOpenPathManager}
+                  onOpenPlugins={handleOpenPlugins}
+                  onOpenGate={handleOpenGate}
+                />
+              </div>
+            </DialogNestingContext.Provider>
           </PopoverPortal>
         )}
 

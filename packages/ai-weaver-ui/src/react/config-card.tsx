@@ -16,6 +16,7 @@ export {
   stepTwoClickConfirm,
   subscribePageSaveBarLayout,
   usePageDraftState,
+  useSaveBarBottomLift,
   type PageDraftCommitState,
   type PageDraftState,
   type PageDraftSyncInput,

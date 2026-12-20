@@ -519,7 +519,18 @@ export async function launchSkyShell(
       const contentsId = view.webContents.id;
       pages.set(contentsId, { ...page, documentId: randomUUID() });
       view.webContents.once("destroyed", () => pages.delete(contentsId));
-      bindWindowIpc(ipcMain, view.webContents, url, ipcHandlers);
+      const handlers: WindowHandlers = !standalone && isOfficialPluginId(page.id) ? [
+        ...ipcHandlers,
+        [SKY_IPC.FEEDBACK_CAPTURE_AND_OPEN, () => {
+          const { width, height } = view.getBounds();
+          if (mainWindow.isDestroyed() || !mainWindow.isVisible() || mainWindow.isMinimized() ||
+              width <= 0 || height <= 0 || !views.isVisibleWebContents(contentsId)) {
+            throw forbidden("仅当前可见的内嵌插件页可请求截屏反馈。");
+          }
+          return captureAndOpenFeedback();
+        }],
+      ] : ipcHandlers;
+      bindWindowIpc(ipcMain, view.webContents, url, handlers);
       watchPage(view.webContents, { callerId: id, callerKind: "ui", windowKind: "embedded", expectedPluginVersion: page.version, webContentsId: contentsId });
     },
     createView: ({ preloadPath: viewPreload, partition, official }) =>

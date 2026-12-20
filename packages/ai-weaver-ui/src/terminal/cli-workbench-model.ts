@@ -22,11 +22,8 @@ export interface CliWorkbenchLaunchIntent {
 }
 
 export interface CliLoginRedirectTarget {
-  accountId?: string;
   identityId?: string;
   harnessId?: string;
-  targetId?: string;
-  name?: string;
 }
 
 /** Validates that a user-entered working directory string is a safe, well-formed absolute path before launch. */
@@ -41,22 +38,21 @@ export function isValidAbsoluteCwdFormat(raw: string | undefined | null): boolea
 /** Extracts login-redirect metadata when a launch fails with `LOGIN_REQUIRED`. */
 export function extractLoginRequiredTarget(
   error: unknown,
-  fallback?: Omit<CliLoginRedirectTarget, "accountId">,
+  fallback?: CliLoginRedirectTarget,
 ): CliLoginRedirectTarget | null {
   const err = error as { details?: Record<string, unknown> } | null | undefined;
   const code = typeof err?.details?.code === "string" ? err.details.code : undefined;
   if (code !== "LOGIN_REQUIRED") return null;
-  const accountId =
-    typeof err?.details?.accountId === "string" && err.details.accountId.trim()
-      ? err.details.accountId.trim()
-      : undefined;
   return {
-    ...(accountId ? { accountId } : {}),
-    ...(fallback?.identityId ? { identityId: fallback.identityId } : {}),
     ...(fallback?.harnessId ? { harnessId: fallback.harnessId } : {}),
-    ...(fallback?.targetId ? { targetId: fallback.targetId } : {}),
-    ...(fallback?.name ? { name: fallback.name } : {}),
+    ...(fallback?.identityId ? { identityId: fallback.identityId } : {}),
   };
+}
+
+/** Prioritizes the real parent harness ID over a derived identity ID for account-pool login navigation. */
+export function resolveLoginNavItemId(target: CliLoginRedirectTarget | null | undefined): string | undefined {
+  if (!target) return undefined;
+  return target.harnessId?.trim() || target.identityId?.trim() || undefined;
 }
 
 export interface CliLaunchCardCandidate {

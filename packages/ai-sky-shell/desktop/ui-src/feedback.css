@@ -493,12 +493,12 @@
   border: 1px solid var(--sp-line-strong);
 }
 
-/* Bottom-right floating feedback shortcut orb inside #work-area (always clears the right bookmark rail). */
+/* Bottom-right floating feedback shortcut orb inside #work-area (always clears the right bookmark rail & PageSaveBar). */
 .sky-feedback-orb {
   position: absolute;
-  right: 16px;
-  bottom: 16px;
-  z-index: var(--sp-z-controls);
+  right: 24px;
+  bottom: calc(16px + var(--sp-feedback-orb-lift, 0px));
+  z-index: var(--sp-z-sticky);
   display: inline-flex;
   align-items: center;
   gap: 6px;

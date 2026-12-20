@@ -685,10 +685,29 @@ test("CatalogOnboardingWizard renders previous and current paths for changed can
         return false;
       }
       closest() { return null; }
-      focus() {}
+      tabIndex = 0;
+      get children() { return this.childNodes.filter((n) => "tagName" in n); }
+      hasAttribute(k: string) { return this.getAttribute(k) !== null; }
+      get classList() {
+        const self = this;
+        return { contains: (c: string) => self.className.split(/\s+/).includes(c) };
+      }
+      focus() {
+        (this.ownerDocument as unknown as { activeElement?: unknown }).activeElement = this;
+      }
       querySelector(sel: string) {
         if (sel === "button") return this.findAll((el) => el.tagName === "BUTTON")[0] ?? null;
         return null;
+      }
+      querySelectorAll(sel: string) {
+        if (sel.includes("button")) {
+          return this.findAll((el) =>
+            (el.tagName === "BUTTON" || el.tagName === "INPUT" || el.tagName === "A") &&
+            el.getAttribute("disabled") === null &&
+            !el.disabled,
+          );
+        }
+        return [];
       }
     }
     class CatalogDocStub extends DocStub {
@@ -854,9 +873,33 @@ test("CatalogOnboardingWizard renders previous and current paths for changed can
       assert.equal(storageMap.get("hikoo.guide.sky-shell"), undefined, "稍后再说 must not persist permanent opt-out");
       await s1.unmount();
 
-      // 3) Re-entry (second launch) auto-opens again; Escape closes for session only.
+      // 3) Re-entry (second launch) auto-opens again; focus moves inside dialog, Tab wraps inside modal, Escape closes for session only.
       const s2 = await mountCatalog({ resources: [], resourcesLoaded: true });
-      assert.equal(Boolean(wizardEl()), true, "second entry must auto-open after previous session 稍后再说");
+      const wiz2 = wizardEl();
+      assert.equal(Boolean(wiz2), true, "second entry must auto-open after previous session 稍后再说");
+      assert.equal(
+        Boolean(wiz2 && (wiz2 as unknown as { contains(n: unknown): boolean }).contains((catDoc as unknown as { activeElement?: unknown }).activeElement)),
+        true,
+        "R-15: opening onboarding modal must move focus inside the dialog",
+      );
+      const wizButtons = wiz2!.findAll((el) => el.tagName === "BUTTON" && !el.disabled);
+      assert.ok(wizButtons.length >= 2, "expected multiple focusable controls in modal");
+      (wizButtons[wizButtons.length - 1] as unknown as { focus(): void }).focus();
+      await act(async () => {
+        dispatchDocEvent("keydown", {
+          key: "Tab",
+          shiftKey: false,
+          defaultPrevented: false,
+          preventDefault() { this.defaultPrevented = true; },
+          stopPropagation() {},
+          stopImmediatePropagation() {},
+        });
+      });
+      assert.equal(
+        (catDoc as unknown as { activeElement?: unknown }).activeElement,
+        wizButtons[0],
+        "R-15: Tab from last modal control must wrap to first control inside modal",
+      );
       await act(async () => {
         dispatchDocEvent("keydown", {
           key: "Escape",

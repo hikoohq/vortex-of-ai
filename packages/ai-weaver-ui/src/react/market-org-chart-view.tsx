@@ -125,23 +125,16 @@ export function MarketOrgChartView({
     if (!focusDetailId) return [];
     const rows: Array<{ key: string; peerId: string; dir: "in" | "out"; kind: MarketOrgRelationKind; label: string }> = [];
     chart.relations.forEach((rel, idx) => {
-      if (rel.from === focusDetailId && memberById.has(rel.to)) {
-        rows.push({
-          key: `${idx}-out`,
-          peerId: rel.to,
-          dir: "out",
-          kind: rel.kind,
-          label: rel.label || (en ? REL_LABELS[rel.kind].en : REL_LABELS[rel.kind].zh),
-        });
-      } else if (rel.to === focusDetailId && memberById.has(rel.from)) {
-        rows.push({
-          key: `${idx}-in`,
-          peerId: rel.from,
-          dir: "in",
-          kind: rel.kind,
-          label: rel.label || (en ? REL_LABELS[rel.kind].en : REL_LABELS[rel.kind].zh),
-        });
-      }
+      const dir = rel.from === focusDetailId ? "out" : rel.to === focusDetailId ? "in" : null;
+      const peerId = dir === "out" ? rel.to : rel.from;
+      if (!dir || !memberById.has(peerId)) return;
+      rows.push({
+        key: `${idx}-${dir}`,
+        peerId,
+        dir,
+        kind: rel.kind,
+        label: rel.label || (en ? REL_LABELS[rel.kind].en : REL_LABELS[rel.kind].zh),
+      });
     });
     return rows;
   }, [focusDetailId, chart.relations, memberById, en]);
@@ -418,14 +411,20 @@ export function MarketOrgChartView({
     );
   };
 
+  const headerBadges = (
+    <>
+      {chart.summary && <span className="moc-summary-pill">{chart.summary}</span>}
+      <span className="moc-origin-pill">
+        {en ? ORIGIN_LABELS[origin].en : ORIGIN_LABELS[origin].zh}
+      </span>
+    </>
+  );
+
   return (
     <div className={`moc-root ${className}`.trim()} ref={containerRef}>
       <div className="moc-toolbar">
         <div className="moc-toolbar-left">
-          {chart.summary && <span className="moc-summary-pill">{chart.summary}</span>}
-          <span className="moc-origin-pill">
-            {en ? ORIGIN_LABELS[origin].en : ORIGIN_LABELS[origin].zh}
-          </span>
+          {headerBadges}
           {chart.relations.length > 0 && (
             <span className="moc-rel-count">
               {en ? `${chart.relations.length} link(s)` : `${chart.relations.length} 条协作脉络`}
@@ -454,10 +453,7 @@ export function MarketOrgChartView({
             <div className="moc-modal-head">
               <div className="moc-toolbar-left">
                 <strong>{group.name || (en ? "Team Architecture" : "项目组架构")}</strong>
-                {chart.summary && <span className="moc-summary-pill">{chart.summary}</span>}
-                <span className="moc-origin-pill">
-                  {en ? ORIGIN_LABELS[origin].en : ORIGIN_LABELS[origin].zh}
-                </span>
+                {headerBadges}
               </div>
               <Button size="small" variant="quiet" onClick={() => setExpanded(false)}>
                 {en ? "Close" : "关闭"}

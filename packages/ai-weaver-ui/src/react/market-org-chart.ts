@@ -721,106 +721,72 @@ export function computeMarketOrgLayout(
     const dropTargetsX: number[] = [];
     const extraFlatRows: Array<{ rowTop: number; centersX: number[] }> = [];
 
+    const pushSquadBox = (sq: MarketOrgSquad, index: number, boxed: boolean, rect: MarketOrgRect) => {
+      squads.push({
+        squadId: sq.id,
+        index,
+        name: sq.name,
+        focus: sq.focus,
+        boxed,
+        rect,
+        activeCount: sq.memberIds.length,
+        standbyCount: (sq.standbyIds ?? []).length,
+      });
+    };
+
     if (isSingleSquad) {
       const sq = chart.squads[0];
       const boxRect: MarketOrgRect = { x: rowStartX, y: squadTopY, w: squadWidths[0], h: squadHeights[0] };
       const cardsStartY = boxSingle ? squadTopY + SQUAD_HEAD_H : squadTopY;
       const activeRows = Math.ceil(sq.memberIds.length / flatCols);
-      if (boxSingle) {
-        dropTargetsX.push(Math.round(boxRect.x + boxRect.w / 2));
-      }
-      sq.memberIds.forEach((mid, idx) => {
-        const col = idx % flatCols;
-        const row = Math.floor(idx / flatCols);
-        const rowItems = Math.min(flatCols, sq.memberIds.length - row * flatCols);
-        const rowW = rowItems * CARD_W + (rowItems - 1) * FLAT_GAP_X;
-        const x = Math.round(centerX - rowW / 2) + col * (CARD_W + FLAT_GAP_X);
-        const y = cardsStartY + row * (CARD_H + flatRowGapY);
-        nodes.push({ memberId: mid, tier: "squad", squadIndex: 0, rect: { x, y, w: CARD_W, h: CARD_H } });
-        if (!boxSingle) {
-          const cx = Math.round(x + CARD_W / 2);
-          if (row === 0) dropTargetsX.push(cx);
-          else {
-            let entry = extraFlatRows[row - 1];
-            if (!entry) {
-              entry = { rowTop: y, centersX: [] };
-              extraFlatRows[row - 1] = entry;
-            }
-            entry.centersX.push(cx);
+      if (boxSingle) dropTargetsX.push(Math.round(boxRect.x + boxRect.w / 2));
+      const placeFlat = (ids: readonly string[], startY: number, cardH: number, gapY: number, tier: "squad" | "standby") => {
+        ids.forEach((mid, idx) => {
+          const col = idx % flatCols;
+          const row = Math.floor(idx / flatCols);
+          const rowItems = Math.min(flatCols, ids.length - row * flatCols);
+          const rowW = rowItems * CARD_W + (rowItems - 1) * FLAT_GAP_X;
+          const x = Math.round(centerX - rowW / 2) + col * (CARD_W + FLAT_GAP_X);
+          const y = startY + row * (cardH + gapY);
+          nodes.push({ memberId: mid, tier, squadIndex: 0, rect: { x, y, w: CARD_W, h: cardH } });
+          if (tier === "squad" && !boxSingle) {
+            const cx = Math.round(x + CARD_W / 2);
+            if (row === 0) dropTargetsX.push(cx);
+            else (extraFlatRows[row - 1] ??= { rowTop: y, centersX: [] }).centersX.push(cx);
           }
-        }
-        maxBottomY = Math.max(maxBottomY, y + CARD_H);
-      });
-
+          maxBottomY = Math.max(maxBottomY, y + cardH);
+        });
+      };
+      placeFlat(sq.memberIds, cardsStartY, CARD_H, flatRowGapY, "squad");
       const standbyIds = sq.standbyIds ?? [];
       if (standbyIds.length > 0) {
         const activeBottom = activeRows > 0 ? cardsStartY + activeRows * CARD_H + (activeRows - 1) * flatRowGapY : cardsStartY;
-        const standbyTop = activeRows > 0 ? activeBottom + STANDBY_GAP_TOP + 10 : cardsStartY;
-        standbyIds.forEach((mid, idx) => {
-          const col = idx % flatCols;
-          const row = Math.floor(idx / flatCols);
-          const rowItems = Math.min(flatCols, standbyIds.length - row * flatCols);
-          const rowW = rowItems * CARD_W + (rowItems - 1) * FLAT_GAP_X;
-          const x = Math.round(centerX - rowW / 2) + col * (CARD_W + FLAT_GAP_X);
-          const y = standbyTop + row * (STANDBY_H + 8);
-          nodes.push({ memberId: mid, tier: "standby", squadIndex: 0, rect: { x, y, w: CARD_W, h: STANDBY_H } });
-          maxBottomY = Math.max(maxBottomY, y + STANDBY_H);
-        });
+        placeFlat(standbyIds, activeRows > 0 ? activeBottom + STANDBY_GAP_TOP + 10 : cardsStartY, STANDBY_H, 8, "standby");
       }
       if (boxSingle) maxBottomY = Math.max(maxBottomY, boxRect.y + boxRect.h);
-      squads.push({
-        squadId: sq.id,
-        index: 0,
-        name: sq.name,
-        focus: sq.focus,
-        boxed: boxSingle,
-        rect: boxRect,
-        activeCount: sq.memberIds.length,
-        standbyCount: standbyIds.length,
-      });
+      pushSquadBox(sq, 0, boxSingle, boxRect);
     } else {
       let cursorX = rowStartX;
+      const placeCol = (ids: readonly string[], x: number, startY: number, cardH: number, gapY: number, tier: "squad" | "standby", sqIdx: number) => {
+        ids.forEach((mid, idx) => {
+          nodes.push({ memberId: mid, tier, squadIndex: sqIdx, rect: { x, y: startY + idx * (cardH + gapY), w: CARD_W, h: cardH } });
+        });
+      };
       chart.squads.forEach((sq, sqIdx) => {
         const w = squadWidths[sqIdx];
         const h = squadHeights[sqIdx];
         const boxRect: MarketOrgRect = { x: cursorX, y: squadTopY, w, h };
         dropTargetsX.push(Math.round(cursorX + w / 2));
         const cardY = squadTopY + SQUAD_HEAD_H;
-        sq.memberIds.forEach((mid, idx) => {
-          const y = cardY + idx * (CARD_H + CARD_GAP_Y);
-          nodes.push({
-            memberId: mid,
-            tier: "squad",
-            squadIndex: sqIdx,
-            rect: { x: cursorX + SQUAD_PAD_X, y, w: CARD_W, h: CARD_H },
-          });
-        });
+        placeCol(sq.memberIds, cursorX + SQUAD_PAD_X, cardY, CARD_H, CARD_GAP_Y, "squad", sqIdx);
         const activeBottom = sq.memberIds.length
           ? cardY + sq.memberIds.length * CARD_H + (sq.memberIds.length - 1) * CARD_GAP_Y
           : cardY;
         const standbyIds = sq.standbyIds ?? [];
         if (standbyIds.length > 0) {
-          const sTop = sq.memberIds.length ? activeBottom + STANDBY_GAP_TOP + 10 : activeBottom + 4;
-          standbyIds.forEach((mid, idx) => {
-            const y = sTop + idx * (STANDBY_H + 8);
-            nodes.push({
-              memberId: mid,
-              tier: "standby",
-              squadIndex: sqIdx,
-              rect: { x: cursorX + SQUAD_PAD_X, y, w: CARD_W, h: STANDBY_H },
-            });
-          });
+          placeCol(standbyIds, cursorX + SQUAD_PAD_X, sq.memberIds.length ? activeBottom + STANDBY_GAP_TOP + 10 : activeBottom + 4, STANDBY_H, 8, "standby", sqIdx);
         }
-        squads.push({
-          squadId: sq.id,
-          index: sqIdx,
-          name: sq.name,
-          focus: sq.focus,
-          boxed: true,
-          rect: boxRect,
-          activeCount: sq.memberIds.length,
-          standbyCount: standbyIds.length,
-        });
+        pushSquadBox(sq, sqIdx, true, boxRect);
         maxBottomY = Math.max(maxBottomY, squadTopY + h);
         cursorX += w + SQUAD_GAP_X;
       });

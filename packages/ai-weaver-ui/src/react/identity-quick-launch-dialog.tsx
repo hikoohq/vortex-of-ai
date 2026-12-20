@@ -29,6 +29,7 @@ import {
 import {
   extractLoginRequiredTarget,
   isValidAbsoluteCwdFormat,
+  resolveLoginNavItemId,
   type CliLoginRedirectTarget,
 } from "../terminal/cli-workbench-model.js";
 import {
@@ -1048,17 +1049,45 @@ export function IdentityQuickLaunchDialog({
         return;
       }
     }
+    // Validate deterministic CWD requirements BEFORE any write RPC (copy / attachCombination / launch).
+    if (!isRecordResume) {
+      const trimmedCwd = cwd.trim();
+      if (launchState.requiresCwd && !trimmedCwd) {
+        toast.push({
+          id: "iql-launch-error",
+          tone: "error",
+          text: tr("shared.launch.errNeedCwd", "请先选择一个工作目录。"),
+        });
+        focusFormField(`${idPrefix}-cwd`);
+        return;
+      }
+      if (trimmedCwd && !isValidAbsoluteCwdFormat(trimmedCwd)) {
+        toast.push({
+          id: "iql-launch-error",
+          tone: "error",
+          text: tr(
+            "shared.cli.invalidCwdFormat",
+            "工作目录无效：请输入合法的绝对路径（例如 /Users/you/project）后再启动。",
+          ),
+        });
+        focusFormField(`${idPrefix}-cwd`);
+        return;
+      }
+    }
     setSubmitBusy(true);
     setLoginRedirect(null);
+    let attemptedLoginTarget: CliLoginRedirectTarget | null = null;
     try {
       if (mode === "combination" && combinationId) {
         if (comboStrategy === "mounted") {
           const picked = identityByKey.get(selectedRefKey);
           if (!picked) throw new Error(tr("shared.launch.errPickIdentity", "请选择一个身份。"));
+          const pickedHarnessId = getIdentityParentHarnessId(picked);
+          attemptedLoginTarget = { harnessId: pickedHarnessId, identityId: picked.ref.identity };
           await launchResolvedIdentity(
             picked.ref,
             picked.name,
-            getIdentityParentHarnessId(picked),
+            pickedHarnessId,
             picked.avatar,
           );
           return;
@@ -1068,7 +1097,6 @@ export function IdentityQuickLaunchDialog({
           if (!source) throw new Error(tr("shared.launch.errPickSource", "请选择要复制的源身份。"));
           const trimmedNewId = newIdentityId.trim();
           if (!trimmedNewId) throw new Error(tr("shared.launch.errNeedNewId", "请填写新身份 ID。"));
-          if (launchState.requiresCwd && !cwd.trim()) throw new Error(tr("shared.launch.errNeedCwd", "请先选择一个工作目录。"));
           const copiedRaw = await bridge.invoke<CoreIdentityItem>("core.identities.copy", {
             ...source.ref,
             newId: trimmedNewId,
@@ -1076,10 +1104,12 @@ export function IdentityQuickLaunchDialog({
             combinationId,
           });
           const copied = normalizeWorkbenchItem(copiedRaw);
+          const copiedHarnessId = getIdentityParentHarnessId(copied);
+          attemptedLoginTarget = { harnessId: copiedHarnessId, identityId: copied.ref.identity };
           await launchResolvedIdentity(
             copied.ref,
             copied.name,
-            getIdentityParentHarnessId(copied),
+            copiedHarnessId,
             copied.avatar,
           );
           return;
@@ -1089,16 +1119,17 @@ export function IdentityQuickLaunchDialog({
           if (!target || !target.ref.identity) {
             throw new Error(tr("shared.launch.errPickIdentity", "请选择一个已有派生身份。"));
           }
-          if (launchState.requiresCwd && !cwd.trim()) throw new Error(tr("shared.launch.errNeedCwd", "请先选择一个工作目录。"));
           const savedRaw = await bridge.invoke<CoreIdentityItem>("core.identities.attachCombination", {
             identity: target.ref.identity,
             combinationId,
           });
           const saved = normalizeWorkbenchItem(savedRaw);
+          const savedHarnessId = getIdentityParentHarnessId(saved);
+          attemptedLoginTarget = { harnessId: savedHarnessId, identityId: saved.ref.identity };
           await launchResolvedIdentity(
             saved.ref,
             saved.name,
-            getIdentityParentHarnessId(saved),
+            savedHarnessId,
             saved.avatar,
           );
           return;
@@ -1107,7 +1138,6 @@ export function IdentityQuickLaunchDialog({
         const trimmedNewId = newIdentityId.trim();
         if (!createBaseHarnessId) throw new Error(tr("shared.launch.errPickBase", "请选择父级基类 Harness。"));
         if (!trimmedNewId) throw new Error(tr("shared.launch.errNeedNewId", "请填写新身份 ID。"));
-        if (launchState.requiresCwd && !cwd.trim()) throw new Error(tr("shared.launch.errNeedCwd", "请先选择一个工作目录。"));
         const createdRaw = await bridge.invoke<CoreIdentityItem>("core.identities.copy", {
           harness: createBaseHarnessId,
           newId: trimmedNewId,
@@ -1115,10 +1145,12 @@ export function IdentityQuickLaunchDialog({
           combinationId,
         });
         const created = normalizeWorkbenchItem(createdRaw);
+        const createdHarnessId = getIdentityParentHarnessId(created) ?? createBaseHarnessId;
+        attemptedLoginTarget = { harnessId: createdHarnessId, identityId: created.ref.identity };
         await launchResolvedIdentity(
           created.ref,
           created.name,
-          getIdentityParentHarnessId(created),
+          createdHarnessId,
           created.avatar,
         );
         return;
@@ -1126,10 +1158,12 @@ export function IdentityQuickLaunchDialog({
 
       if (isRecordResume) {
         const fallbackRef: CoreIdentityRef = identity ?? activeIdentityItem?.ref ?? { harness: "" };
+        const resumeHarnessId = activeIdentityItem ? getIdentityParentHarnessId(activeIdentityItem) : fallbackRef.harness;
+        attemptedLoginTarget = { harnessId: resumeHarnessId, identityId: fallbackRef.identity };
         await launchResolvedIdentity(
           fallbackRef,
           activeIdentityItem?.name ?? "",
-          activeIdentityItem ? getIdentityParentHarnessId(activeIdentityItem) : fallbackRef.harness,
+          resumeHarnessId,
           activeIdentityItem?.avatar,
           trimmedRecordId,
         );
@@ -1140,6 +1174,7 @@ export function IdentityQuickLaunchDialog({
       if (!targetRef) throw new Error(tr("shared.launch.errPickIdentity", "请选择一个身份。"));
       const targetName = activeIdentityItem?.name ?? (targetRef.identity ?? targetRef.harness ?? "");
       const targetHarnessId = activeIdentityItem ? getIdentityParentHarnessId(activeIdentityItem) : targetRef.harness;
+      attemptedLoginTarget = { harnessId: targetHarnessId, identityId: targetRef.identity };
       const resumeIds = resolveHandoffResumeIds({
         mode,
         lockedIdentity: identity,
@@ -1157,12 +1192,13 @@ export function IdentityQuickLaunchDialog({
       );
     } catch (error) {
       const targetRef = identity ?? activeIdentityItem?.ref;
-      const loginTarget = extractLoginRequiredTarget(error, {
-        identityId: targetRef?.identity,
-        harnessId: activeIdentityItem ? getIdentityParentHarnessId(activeIdentityItem) : targetRef?.harness,
-        targetId: activeIdentityItem?.targetId,
-        name: activeIdentityItem?.name,
-      });
+      const loginTarget = extractLoginRequiredTarget(
+        error,
+        attemptedLoginTarget ?? {
+          harnessId: activeIdentityItem ? getIdentityParentHarnessId(activeIdentityItem) : targetRef?.harness,
+          identityId: targetRef?.identity,
+        },
+      );
       setLoginRedirect(loginTarget);
       toast.push({
         id: "iql-launch-error",
@@ -1647,22 +1683,44 @@ export function IdentityQuickLaunchDialog({
                 data-action="iql-goto-login"
                 onClick={() => {
                   const target = loginRedirect;
-                  setLoginRedirect(null);
-                  onClose();
                   if (onOpenLogin) {
                     onOpenLogin(target);
+                    setLoginRedirect(null);
+                    onClose();
                     return;
                   }
                   if (bridge) {
-                    const navItemId = target.identityId ?? target.harnessId;
+                    const navItemId = resolveLoginNavItemId(target);
                     void bridge
                       .invoke("shell.navigate", {
                         pageId: "plugin-hikoo-path-of-ai",
                         ...(navItemId ? { itemId: navItemId } : {}),
                         action: "login",
                       })
-                      .catch(() => undefined);
+                      .then(() => {
+                        setLoginRedirect(null);
+                        onClose();
+                      })
+                      .catch(() => {
+                        toast.push({
+                          id: "iql-goto-login-standalone",
+                          tone: "info",
+                          text: tr(
+                            "shared.cli.gotoLoginStandaloneHint",
+                            "当前独立窗口无法自动跳转，请在 Hikoo 主应用的「身份 → 账号池」完成登录后再重试。",
+                          ),
+                        });
+                      });
+                    return;
                   }
+                  toast.push({
+                    id: "iql-goto-login-standalone",
+                    tone: "info",
+                    text: tr(
+                      "shared.cli.gotoLoginStandaloneHint",
+                      "当前独立窗口无法自动跳转，请在 Hikoo 主应用的「身份 → 账号池」完成登录后再重试。",
+                    ),
+                  });
                 }}
               >
                 {tr("shared.cli.gotoLoginBtn", "去登录")}

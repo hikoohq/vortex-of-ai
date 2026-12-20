@@ -58,6 +58,7 @@ import {
   planCliWorkbenchLaunchIntent,
   removeWorkbenchSession,
   reorderCardsForPreferredHarness,
+  resolveLoginNavItemId,
   upsertWorkbenchSession,
   type CliLoginRedirectTarget,
   type CliWorkbenchLaunchIntent,
@@ -407,29 +408,58 @@ export function CliWorkbench({
   }, [bridge, onOpenIdentities, surface]);
 
   const handleGoToLogin = useCallback(
-    (target: CliLoginRedirectTarget) => {
-      setWorkbenchError(null);
-      setLoginRedirect(null);
+    async (target: CliLoginRedirectTarget) => {
       if (onOpenLogin) {
         onOpenLogin(target);
+        setWorkbenchError(null);
+        setLoginRedirect(null);
         return;
       }
       if (bridge) {
-        const navItemId = target.identityId ?? target.harnessId;
-        void bridge
-          .invoke("shell.navigate", {
+        const navItemId = resolveLoginNavItemId(target);
+        try {
+          await bridge.invoke("shell.navigate", {
             pageId: "plugin-hikoo-path-of-ai",
             ...(navItemId ? { itemId: navItemId } : {}),
             action: "login",
-          })
-          .catch(() => {
-            onOpenIdentities?.();
           });
+          setWorkbenchError(null);
+          setLoginRedirect(null);
+          return;
+        } catch {
+          if (onOpenIdentities) {
+            onOpenIdentities();
+            setWorkbenchError(null);
+            setLoginRedirect(null);
+            return;
+          }
+          toast.push({
+            id: "cli-goto-login-standalone",
+            tone: "info",
+            text: tr(
+              "shared.cli.gotoLoginStandaloneHint",
+              "当前独立窗口无法自动跳转，请在 Hikoo 主应用的「身份 → 账号池」完成登录后再重试。",
+            ),
+          });
+          return;
+        }
+      }
+      if (onOpenIdentities) {
+        onOpenIdentities();
+        setWorkbenchError(null);
+        setLoginRedirect(null);
         return;
       }
-      onOpenIdentities?.();
+      toast.push({
+        id: "cli-goto-login-standalone",
+        tone: "info",
+        text: tr(
+          "shared.cli.gotoLoginStandaloneHint",
+          "当前独立窗口无法自动跳转，请在 Hikoo 主应用的「身份 → 账号池」完成登录后再重试。",
+        ),
+      });
     },
-    [bridge, onOpenIdentities, onOpenLogin],
+    [bridge, onOpenIdentities, onOpenLogin, toast],
   );
 
   const handleFontSizeChange = useCallback((next: number) => {
@@ -602,10 +632,8 @@ export function CliWorkbench({
         setWorkbenchError(formatIdentityError(error));
         setLoginRedirect(
           extractLoginRequiredTarget(error, {
-            identityId: card.ref.identity,
             harnessId: card.harnessId,
-            targetId: card.targetId,
-            name: card.name,
+            identityId: card.ref.identity,
           }),
         );
       } finally {

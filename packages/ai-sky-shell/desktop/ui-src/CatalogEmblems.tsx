@@ -1,8 +1,24 @@
+import { useUiLocale } from "@hikoo-core/ai-weaver-ui/react";
+
 interface EmblemProps {
   emblemId: string;
   sigil: string;
   tone: "seal" | "gold" | "ink";
   className?: string;
+}
+
+const EN_SIGIL_BY_EMBLEM: Readonly<Record<string, string>> = {
+  "written-usage": "U",
+  "written-historian": "K",
+  feedback: "F",
+  master: "H",
+};
+
+function resolveLocalizedSigil(emblemId: string, sigil: string, locale: string): string {
+  if (!locale.toLowerCase().startsWith("en")) return sigil;
+  const mapped = EN_SIGIL_BY_EMBLEM[emblemId];
+  if (mapped) return mapped;
+  return /[\u4e00-\u9fff]/.test(sigil) ? "·" : sigil;
 }
 
 const ACCENT_MAP: Record<"seal" | "gold" | "ink", { soft: string; fill: string }> = {
@@ -61,7 +77,9 @@ export function CatalogMarginPillar({ className = "" }: { className?: string }) 
 
 /** Original paper-ink-gold collector's emblem plates for Hikoo volumes. */
 export function CatalogEmblem({ emblemId, sigil, tone, className = "" }: EmblemProps) {
+  const locale = useUiLocale();
   const palette = ACCENT_MAP[tone];
+  const displaySigil = resolveLocalizedSigil(emblemId, sigil, locale);
 
   return (
     <svg
@@ -82,7 +100,7 @@ export function CatalogEmblem({ emblemId, sigil, tone, className = "" }: EmblemP
         strokeWidth="1.1"
         strokeLinecap="round"
       />
-      {renderMotif(emblemId, sigil, palette)}
+      {renderMotif(emblemId, displaySigil, palette)}
     </svg>
   );
 }
