@@ -88,7 +88,7 @@ test("workspace directory writes reject invalid values and host snapshots clear 
     writeThrough: remoteWrite,
   });
   await assert.rejects(store.update({ defaultWorkspacesDir: "relative" }), {
-    code: "INVALID_ARGUMENT", details: { userFacing: true, reason: "relative_path" },
+    code: "INVALID_ARGUMENT", details: { code: "DEFAULT_WORKSPACES_DIR_INVALID", reason: "relative_path" },
   });
   assert.equal(remoteWrite.mock.callCount(), 0);
   await assert.rejects(store.update({ defaultWorkspacesDir: refusedDir }), { code: "FORBIDDEN" });

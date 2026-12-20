@@ -122,6 +122,36 @@
   --sp-surface-glass: #f3ede3e8;
   --sp-duration: 160ms;
 
+  /* Wave A unified layer scale (shared across weaver-ui, sky-shell, and all plugins). */
+  --sp-z-under: -1;
+  --sp-z-base: 0;
+  --sp-z-raised: 1;
+  --sp-z-local: 2;
+  --sp-z-controls: 4;
+  --sp-z-sticky: 10;
+  --sp-z-save-bar: 20;
+  --sp-z-header: 40;
+  --sp-z-dock: 1120;
+  --sp-z-drawer: 1150;
+  --sp-z-modal: 1200;
+  --sp-z-popover: 2100;
+  --sp-z-toast: 2300;
+  --sp-z-tooltip: 2600;
+
+  /* Sky chrome & codex catalog semantic palette (consumed by ai-sky-shell without raw hex). */
+  --sp-sky-bg: #04050d;
+  --sp-sky-ink: #dce3fb;
+  --sp-sky-ink-strong: #fff8e9;
+  --sp-sky-gold: #d8bd86;
+  --sp-codex-pillar: #b8a484;
+  --sp-codex-seal-ink: #fff8e9;
+  --sp-codex-accent-gold: #d5ab6a;
+  --sp-codex-accent-seal: #b95a49;
+  --sp-codex-accent-ink: #516896;
+  --sp-codex-pager-bg: linear-gradient(180deg, #b86c3b, #974e26);
+  --sp-codex-pager-border: #dfbe85;
+  --sp-codex-pager-ink: #fff6e5;
+
   /* 1.2 density. Book pages are compact unless the document root carries
      data-sp-density="comfortable", which keeps the 1.1 spacing. Only the
      spacing inside the book page changes; the frame, bookmarks and paper
@@ -276,6 +306,15 @@
   --sp-tag-ink: #e6cf9f;
   --sp-shimmer: rgba(176, 192, 255, .06);
   --sp-shimmer-strong: rgba(176, 192, 255, .12);
+
+  --sp-codex-pillar: #99a7d6;
+  --sp-codex-seal-ink: #0b1232;
+  --sp-codex-accent-gold: #d8bd86;
+  --sp-codex-accent-seal: #e2957e;
+  --sp-codex-accent-ink: #8fa9f5;
+  --sp-codex-pager-bg: linear-gradient(180deg, #273775, #1b2859);
+  --sp-codex-pager-border: rgba(216, 189, 134, 0.72);
+  --sp-codex-pager-ink: #f3e4c3;
 }
 
 :root:lang(en),
@@ -353,8 +392,7 @@ h1, h2, h3, p, pre { margin: 0; }
   scroll-behavior: auto !important;
 }
 
-:root[data-sp-reduced-motion="true"] .sp-spinner,
-:root[data-sp-reduced-motion="true"] .sp-button[aria-busy="true"]::after {
+:root[data-sp-reduced-motion="true"] .sp-spinner {
   animation-duration: 2s !important;
   animation-iteration-count: infinite !important;
 }

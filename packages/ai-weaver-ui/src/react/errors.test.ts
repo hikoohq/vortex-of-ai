@@ -9,9 +9,9 @@ test("localizes resource ID failures in issues, coded errors, and raw fallbacks"
   const previousLocale = i18n.get();
   t.after(() => i18n.set(previousLocale));
   const rawMessages = ["Invalid Hikoo resource ID.", "Invalid resource ID: My_Item", "Invalid local adapter ID."];
-  for (const [locale, rule] of [
-    ["zh-CN", /须以小写字母或数字开头.*系统保留名/],
-    ["en", /starting with a letter or digit \(no underscores or reserved names\)/],
+  for (const [locale, rule, requiredRule] of [
+    ["zh-CN", /须以小写字母或数字开头.*系统保留名/, /draft\.name: 必填项不能为空/],
+    ["en", /starting with a letter or digit \(no underscores or reserved names\)/, /draft\.name: Required/],
   ] as const) {
     i18n.set(locale);
     for (const raw of rawMessages) {
@@ -19,7 +19,7 @@ test("localizes resource ID failures in issues, coded errors, and raw fallbacks"
       const issueText = formatVortexError(invalidArgument("Invalid input", { issues }));
       assert.match(issueText, /draft\.id: /);
       assert.match(issueText, rule);
-      assert.match(issueText, /draft\.name: Required/);
+      assert.match(issueText, requiredRule);
       for (const error of [invalidArgument(raw), new Error(raw), raw]) {
         const text = formatVortexError(error);
         assert.match(text, rule);
@@ -178,4 +178,32 @@ test("formats managed account auth errors cleanly in zh-CN and en without generi
   assert.ok(!enIsolated.includes("required precondition"));
   assert.match(formatVortexError(loginFailedErr), /Sign-in failed.*another sign-in method/);
   assert.match(formatAccountError(busyErr), /already in progress/);
+});
+
+test("blocks raw English userFacing messages in zh-CN and localizes DEFAULT_WORKSPACES_DIR_INVALID reasons", (t) => {
+  const previousLocale = i18n.get();
+  t.after(() => i18n.set(previousLocale));
+
+  i18n.set("zh-CN");
+  const leakedEn = invalidArgument("Default workspaces directory cannot use a protected folder.", {
+    userFacing: true,
+  });
+  const zhOut = formatVortexError(leakedEn);
+  assert.doesNotMatch(zhOut, /Default workspaces directory/i);
+  assert.match(zhOut, /参数无效/);
+
+  const zhWhitelisted = invalidArgument("请换一个目录再保存。", { userFacing: true });
+  assert.equal(formatVortexError(zhWhitelisted), "请换一个目录再保存。");
+
+  const dirErr = invalidArgument("Default workspaces directory cannot use a protected folder.", {
+    code: "DEFAULT_WORKSPACES_DIR_INVALID",
+    reason: "protected_path",
+  });
+  const zhDir = formatVortexError(dirErr);
+  assert.match(zhDir, /受保护路径/);
+  assert.doesNotMatch(zhDir, /cannot use a protected/i);
+
+  i18n.set("en");
+  const enDir = formatVortexError(dirErr);
+  assert.match(enDir, /overlaps a protected folder/i);
 });

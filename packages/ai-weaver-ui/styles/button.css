@@ -25,6 +25,7 @@
   font-family: var(--sp-font-body, inherit);
   font-size: var(--sp-text-control, .875rem);
   font-weight: 600;
+  font-variant-numeric: tabular-nums;
   line-height: 1.2;
   letter-spacing: 0;
   text-align: center;
@@ -145,24 +146,17 @@
 }
 
 .sp-button[aria-busy="true"] {
-  color: transparent;
-  opacity: 1;
+  opacity: .84;
   pointer-events: none;
+  cursor: progress;
 }
 
-.sp-button[aria-busy="true"] > * {
-  visibility: hidden;
-}
-
-.sp-button[aria-busy="true"]::after {
-  content: "";
-  position: absolute;
-  top: 50%;
-  left: 50%;
-  width: 14px;
-  height: 14px;
-  margin: -7px 0 0 -7px;
-  border: 1.6px solid var(--sp-button-ink);
+.sp-button-spinner {
+  display: inline-block;
+  flex: none;
+  width: 13px;
+  height: 13px;
+  border: 1.6px solid currentColor;
   border-right-color: transparent;
   border-radius: 50%;
   animation: sp-button-spin 720ms linear infinite;
@@ -373,9 +367,9 @@
 @media (prefers-reduced-motion: reduce) {
   .sp-button { transition: none; }
   .sp-button:active:not(:disabled) { transform: none; }
-  .sp-button[aria-busy="true"]::after { animation-duration: 2s; }
+  .sp-button-spinner { animation: none; }
 }
 
 :root[data-sp-reduced-motion="true"] .sp-button { transition: none; }
 :root[data-sp-reduced-motion="true"] .sp-button:active:not(:disabled) { transform: none; }
-:root[data-sp-reduced-motion="true"] .sp-button[aria-busy="true"]::after { animation-duration: 2s; }
+:root[data-sp-reduced-motion="true"] .sp-button-spinner { animation: none; }

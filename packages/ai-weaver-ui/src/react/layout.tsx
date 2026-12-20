@@ -592,32 +592,10 @@ export interface StatusBarProps {
   className?: string;
 }
 
-export function StatusBar({
-  start,
-  end,
-  clock,
-  clockLabel,
-  className = "",
-}: StatusBarProps) {
-  let clockNode: ReactNode = null;
-  if (clock != null && clock !== "") {
-    const time = new Date(clock);
-    if (!Number.isNaN(time.getTime())) {
-      const label = `${String(time.getHours()).padStart(2, "0")}:${String(time.getMinutes()).padStart(2, "0")}`;
-      clockNode = (
-        <time className="sp-statusbar-clock" dateTime={time.toISOString()} title={clockLabel}>
-          {label}
-        </time>
-      );
-    }
-  }
-  return (
-    <footer className={`sp-statusbar${className ? ` ${className}` : ""}`}>
-      <span className="sp-statusbar-group">{start}</span>
-      <span className="sp-statusbar-group">
-        {end}
-        {clockNode}
-      </span>
-    </footer>
-  );
+/**
+ * @deprecated Wave A constitution removes persistent bottom status bars site-wide.
+ * Kept as a zero-DOM shim until downstream plugins clean up imports in Wave B.
+ */
+export function StatusBar(_props: StatusBarProps): null {
+  return null;
 }

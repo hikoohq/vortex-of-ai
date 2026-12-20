@@ -127,7 +127,7 @@
     </header>
 
     <div class="sky-utility-bar" id="sky-utility-bar">
-      <button type="button" class="sky-utility-btn" id="btn-popout-tool" hidden>
+      <button type="button" class="sky-utility-btn sky-utility-btn--overflowable" id="btn-popout-tool" hidden>
         <svg class="icon" aria-hidden="true"><use href="#i-popout"/></svg>
         <span id="popout-tool-label">独立窗口</span>
       </button>
@@ -136,19 +136,20 @@
         <span id="sky-notifications-label">消息</span>
         <span class="sky-utility-btn-badge is-alert" id="sky-notifications-badge" hidden>0</span>
       </button>
-      <button type="button" class="sky-utility-btn" id="btn-sky-terminal" aria-label="展开或收起内嵌终端" aria-pressed="false">
+      <button type="button" class="sky-utility-btn sky-utility-btn--overflowable" id="btn-sky-terminal" aria-label="展开或收起内嵌终端" aria-pressed="false">
         <svg class="icon" aria-hidden="true"><use href="#i-terminal"/></svg>
         <span id="sky-terminal-label">终端</span>
         <span class="sky-utility-btn-badge" id="sky-terminal-badge" hidden>0</span>
       </button>
-      <button type="button" class="sky-utility-btn" id="btn-frame-toggle" aria-label="切换经典书阁与无边框模式" aria-pressed="false">
+      <button type="button" class="sky-utility-btn sky-utility-btn--overflowable" id="btn-frame-toggle" aria-label="切换经典书阁与无边框模式" aria-pressed="false">
         <svg class="icon" id="sky-frame-icon" aria-hidden="true"><use href="#i-frame-borderless"/></svg>
         <span id="sky-frame-label">无边框</span>
       </button>
-      <button type="button" class="sky-utility-btn" id="btn-sky-theme" aria-label="切换日间与夜间主题">
+      <button type="button" class="sky-utility-btn sky-utility-btn--overflowable" id="btn-sky-theme" aria-label="切换日间与夜间主题">
         <svg class="icon" id="sky-theme-icon" aria-hidden="true"><use href="#i-moon"/></svg>
         <span id="sky-theme-label">夜间</span>
       </button>
+      <span class="sky-utility-more-slot" id="sky-utility-more-slot"></span>
     </div>
 
     <button type="button" class="catalog-return" id="catalog-return" hidden>回到目录</button>
@@ -159,7 +160,6 @@
           <div class="paper-scroll-body book-tab-page-body">
             <div class="sp-page hikoo-page-wrap" id="catalog-content"></div>
           </div>
-          <div class="hikoo-statusbar-wrap" id="catalog-statusbar"></div>
         </section>
 
         <div class="capability-pages" id="capability-panels" data-dialog-inert-root="" hidden></div>
@@ -170,7 +170,6 @@
 
     <nav class="capability-rail" id="capability-rail" aria-label="书签目录">
       <div class="capability-tabs" id="capability-tabs" role="tablist" aria-orientation="vertical"></div>
-      <div class="capability-rail-footer" id="capability-rail-footer" hidden></div>
     </nav>
   </div>
 

@@ -55,7 +55,18 @@ export function Button({
       disabled={disabled || busy}
       aria-busy={busy || undefined}
     >
-      {children}
+      {busy ? (
+        iconOnly ? (
+          <span className="sp-button-spinner" aria-hidden="true" />
+        ) : (
+          <>
+            <span className="sp-button-spinner" aria-hidden="true" />
+            {children}
+          </>
+        )
+      ) : (
+        children
+      )}
     </button>
   );
 }
@@ -154,6 +165,10 @@ export interface EmptyStateProps {
   title?: string;
   text?: ReactNode;
   actions?: ReactNode;
+  /** Convenience primary next-step button label rendered when `onAction` is provided. */
+  actionLabel?: string;
+  /** Convenience primary next-step click handler paired with `actionLabel`. */
+  onAction?: () => void;
   inline?: boolean;
   center?: boolean;
   /** Render a loading skeleton (`role="status" aria-busy="true"`) and hide empty title/text/actions. */
@@ -175,6 +190,8 @@ export function EmptyState({
   title,
   text,
   actions,
+  actionLabel,
+  onAction,
   inline = false,
   center = false,
   loading = false,
@@ -211,11 +228,21 @@ export function EmptyState({
       </div>
     );
   }
+  const hasQuickAction = Boolean(actionLabel && onAction);
   return (
     <div className={classes.join(" ")}>
       {title && <h2 className="sp-empty-title">{title}</h2>}
       {text && <p className="sp-empty-text">{text}</p>}
-      {actions && <div className="sp-empty-actions">{actions}</div>}
+      {(actions || hasQuickAction) && (
+        <div className="sp-empty-actions">
+          {hasQuickAction && (
+            <Button size="small" variant="primary" onClick={onAction}>
+              {actionLabel}
+            </Button>
+          )}
+          {actions}
+        </div>
+      )}
     </div>
   );
 }

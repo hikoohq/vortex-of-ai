@@ -452,3 +452,57 @@
 :root[data-sp-reduced-motion="true"] .sp-spinner {
   animation-duration: 2s;
 }
+
+/* ActionableErrorNotice collapsible redacted diagnostic details. */
+.sp-error-detail {
+  margin-top: 6px;
+  min-width: 0;
+}
+
+.sp-error-detail-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 0;
+  border: 0;
+  background: transparent;
+  color: var(--sp-ink-3);
+  font: inherit;
+  font-size: var(--sp-text-data-tiny);
+  cursor: pointer;
+}
+
+.sp-error-detail-toggle:hover {
+  color: var(--sp-ink);
+}
+
+.sp-error-detail-toggle:focus-visible {
+  outline: 2px solid var(--sp-focus);
+  outline-offset: 2px;
+  border-radius: var(--sp-radius-s);
+}
+
+.sp-error-detail-panel {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-top: 6px;
+  padding: 6px 8px;
+  border: 1px solid var(--sp-line);
+  border-radius: var(--sp-radius-s);
+  background: var(--sp-paper);
+  min-width: 0;
+}
+
+.sp-error-detail-code {
+  flex: 1 1 180px;
+  min-width: 0;
+  color: var(--sp-ink-2);
+  font-family: var(--sp-font-mono);
+  font-size: var(--sp-text-data-tiny);
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+  user-select: text;
+  -webkit-user-select: text;
+}

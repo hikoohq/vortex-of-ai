@@ -15,7 +15,6 @@ import {
 } from "@hikoo-core/ai-law-contracts";
 import { i18n, type MessageBundle } from "@hikoo-core/ai-weaver-ui";
 import { PaperToastProvider, UiBridgeProvider } from "@hikoo-core/ai-weaver-ui/react";
-import type { QuickFeedbackHandoffEnvelope } from "./quick-feedback-contract.js";
 import { flushMicrotasks, getReactProps, loadFeedbackUi, withFakeDom, type FakeDom, type FakeElement } from "./test/feedback-ui-fixture.js";
 
 interface FeedbackViewTestProps {
@@ -23,8 +22,6 @@ interface FeedbackViewTestProps {
   lastOriginPageId: FeedbackDiagnostics["origin_page_id"];
   draftRef: { current: unknown };
   prefill: { seq: number; payload: FeedbackPrefillPayload } | null;
-  handoff?: QuickFeedbackHandoffEnvelope | null;
-  onConsumeHandoff?: (seq: number) => void;
   onConsumePrefill: (seq: number) => void;
   onRecapturePreviousPage: () => Promise<void>;
   onReturnPreviousPage: () => void;
@@ -678,171 +675,6 @@ describe("FeedbackView dual-track privacy notice, public Issue opt-in, and recei
     assert.match(narrow, /\.hikoo-fb-footer-actions[^{]*\{[^}]*\bwidth\s*:\s*100%/);
   });
 
-  it("consumes handoff once, merges an existing draft, and deduplicates screenshots with a visible limit notice", async () => {
-    const { FeedbackView } = await loadModule();
-    const prevLocale = i18n.get();
-    i18n.set("zh-CN");
-    try {
-      await withFakeDom(async ({ container, document }) => {
-        const { bridge, submittedPayloads } = makeFeedbackBridge({});
-        const oldShots = ["old1.png", "old2.png", "old3.png"].map((name) => ({
-          ...pngAttachment(name), id: name, width: 1, height: 1, byteSize: pixel.length,
-        }));
-        const newShots = ["quick1.png", "quick2.png"].map(pngAttachment);
-        const oldDescription = "完整反馈页有还没提交的记录。";
-        const newDescription = "快速浮窗记录了设置页打开时的卡顿。";
-        const captureWarn = "原截图采集失败";
-        const draftRef = { current: {
-          category: "bug", originPageId: "written-chat", description: oldDescription,
-          attachments: oldShots, includeDiagnostics: false, captureWarn,
-        } };
-        const handoff: QuickFeedbackHandoffEnvelope = {
-          seq: 7,
-          draft: {
-            category: "performance", originPageId: "settings", lastOriginPageId: "settings",
-            description: newDescription, publishPublicIssue: true,
-            attachments: [newShots[0], newShots[0], pngAttachment("old2.png"), newShots[1]],
-            screenshotRemoved: false,
-          },
-        };
-        const expectedDescription = newDescription + "\n\n---\n" + oldDescription;
-        const expectedImages = [...newShots, ...oldShots.slice(0, 2)].map(shot => shot.dataUrl);
-        const consumed: number[] = [];
-        const root = createRoot(container as unknown as Element);
-        const render = (next?: QuickFeedbackHandoffEnvelope) => act(async () => {
-          root.render(createElement(UiBridgeProvider, {
-            bridge,
-            scrollbars: "native",
-            children: createElement(PaperToastProvider, {
-              children: createElement(FeedbackView, {
-                active: true, lastOriginPageId: "settings", draftRef, prefill: null, handoff: next,
-                onConsumePrefill: () => {}, onConsumeHandoff: seq => consumed.push(seq),
-                onRecapturePreviousPage: async () => {}, onReturnPreviousPage: () => {},
-              }),
-            }),
-          }));
-        });
-        try {
-          await render();
-          assert.match(container.textContent, /原截图采集失败/);
-          await render(handoff);
-          assert.doesNotMatch(container.textContent, /原截图采集失败/);
-          assert.equal(findTextarea(container).value, expectedDescription);
-          assert.equal(findPublicCheckbox(container).checked, true);
-          assert.ok(document.body.findAll(el => el.getAttribute("role") === "status" && el.getAttribute("data-tone") === "info")
-            .some(el => /已保留原有草稿并合并浮窗内容/.test(el.textContent)));
-          const imageUrls = container.findAll(el => el.tagName === "IMG" && el.classList.contains("hikoo-fb-shot-thumb"))
-            .map(el => el.getAttribute("src"));
-          assert.deepEqual(imageUrls, expectedImages);
-          assert.ok(
-            document.body.findAll(el => el.getAttribute("role") === "status" && el.getAttribute("data-tone") === "warn")
-              .some(el => /最多只能附带 4 张截图/.test(el.textContent)),
-            "expected screenshot limit warning via toast",
-          );
-          assert.equal(container.findAll(el => el.classList.contains("hikoo-fb-inline-notice")).length, 0);
-
-          await render({ ...handoff, draft: { ...handoff.draft, description: "重复投递不应覆盖正文" } });
-          assert.deepEqual(consumed, [7]);
-          assert.equal(findTextarea(container).value, expectedDescription);
-          await render({
-            seq: 8,
-            draft: { ...handoff.draft, description: " ", attachments: [], screenshotRemoved: true, captureWarn },
-          });
-          assert.deepEqual(consumed, [7, 8]);
-          assert.equal(findTextarea(container).value, expectedDescription);
-          assert.doesNotMatch(container.textContent, /原截图采集失败/);
-
-          const submit = findButtonByText(container, /提交反馈/);
-          assert.ok(submit);
-          await act(async () => { (getReactProps(submit)?.onClick as () => void)(); });
-          assert.equal(submittedPayloads.length, 1);
-          const [submitted] = submittedPayloads;
-          assert.equal(submitted.description, expectedDescription);
-          assert.equal(submitted.category, "performance");
-          assert.equal(submitted.originPageId, "settings");
-          assert.equal(submitted.publishPublicIssue, true);
-          assert.deepEqual(submitted.attachments.map(shot => shot.dataUrl), expectedImages);
-        } finally {
-          await act(async () => { root.unmount(); });
-        }
-      });
-    } finally {
-      i18n.set(prevLocale);
-    }
-  });
-
-  it("submits a handoff before image decoding and keeps the next handoff intact through the old receipt and decode", async () => {
-    let acknowledge!: (result: FeedbackSubmitResult) => void;
-    const submitResponse = new Promise<FeedbackSubmitResult>(resolve => { acknowledge = resolve; });
-    const { bridge, submittedPayloads, exportedPayloads } = makeFeedbackBridge({ submitResponse });
-    const shotA = pngAttachment("first.png");
-    const shotB = pngAttachment("second.png");
-    const handoffA: QuickFeedbackHandoffEnvelope = {
-      seq: 1,
-      draft: {
-        category: "bug", originPageId: "written-chat", lastOriginPageId: "written-chat",
-        description: "聊天页提交后没有更新消息列表。", publishPublicIssue: false,
-        attachments: [shotA], screenshotRemoved: false,
-      },
-    };
-    const handoffB: QuickFeedbackHandoffEnvelope = {
-      seq: 2,
-      draft: {
-        ...handoffA.draft, category: "ux", originPageId: "settings", lastOriginPageId: "settings",
-        description: "设置页面里的按钮位置很难发现。", attachments: [shotB],
-      },
-    };
-
-    await withFeedbackView(bridge, async ({ container, render }) => {
-      const pendingLoads: Array<() => void> = [];
-      const imagePrototype = (globalThis as { Image?: { prototype: object } }).Image?.prototype;
-      assert.ok(imagePrototype);
-      const srcDescriptor = Object.getOwnPropertyDescriptor(imagePrototype, "src");
-      const setSrc = srcDescriptor?.set;
-      assert.ok(setSrc);
-      Object.defineProperty(imagePrototype, "src", {
-        ...srcDescriptor,
-        set(value: string) { pendingLoads.push(() => { setSrc.call(this, value); }); },
-      });
-      const thumbnails = () => container.findAll(el => el.classList.contains("hikoo-fb-shot-thumb"))
-        .map(el => el.getAttribute("src"));
-
-      await render({ handoff: handoffA });
-      assert.equal(pendingLoads.length, 1);
-      await clickFeedbackButton(container, /^提交反馈$/);
-      assert.deepEqual(submittedPayloads.map(({ attachments }) => attachments), [[shotA]]);
-
-      await render({ handoff: handoffB });
-      assert.equal(pendingLoads.length, 2);
-      assert.equal(findTextarea(container).value, handoffB.draft.description);
-      await act(async () => {
-        acknowledge({
-          ok: true, id: "first", ticket_no: "FB-TEST-A", status: "received",
-          attachments_count: 1, created_at: "2026-12-14T12:00:00Z",
-        });
-      });
-      assert.match(container.textContent, /FB-TEST-A/);
-      assert.equal(findTextarea(container).value, handoffB.draft.description);
-      assert.deepEqual(thumbnails(), [shotB.dataUrl]);
-
-      await clickFeedbackButton(container, /^导出本地反馈包/);
-      assert.deepEqual(exportedPayloads.map(({ attachments }) => attachments), [[shotB]]);
-      await act(async () => { pendingLoads[0]!(); });
-      assert.deepEqual(thumbnails(), [shotB.dataUrl]);
-      assert.doesNotMatch(container.textContent, /1×1/);
-      await act(async () => { pendingLoads[1]!(); });
-      assert.match(container.textContent, /1×1/);
-      assert.equal(findTextarea(container).value, handoffB.draft.description);
-
-      await clickFeedbackButton(container, /^提交反馈$/);
-      const [first, second] = submittedPayloads;
-      assert.equal(second.description, handoffB.draft.description);
-      assert.deepEqual(second.attachments, [shotB]);
-      assert.ok(second.idempotencyKey && second.idempotencyKey !== first.idempotencyKey);
-      assert.equal(second.idempotencyKey, exportedPayloads[0].idempotencyKey);
-    });
-  });
-
   for (const [label, redacted, expected, excluded] of [
     ["an original screenshot", false, /未打码原图.*外部分享前请确认不含敏感信息/, /已打码截图/],
     ["a redacted screenshot", true, /已打码截图/, /未打码原图|外部分享前/],
@@ -896,12 +728,7 @@ describe("FeedbackView dual-track privacy notice, public Issue opt-in, and recei
     const partialWarning = SKY_MESSAGES["sky.feedback.captureDegradedPartial"]["zh-CN"];
     assert.ok(typeof partialWarning === "string");
     await withFeedbackView(bridge, async ({ container, render }) => {
-      await render({ handoff: { seq: 1, draft: {
-        category: "bug", originPageId: "settings", lastOriginPageId: "settings",
-        description: "截图只抓到了设置页面的一部分。", publishPublicIssue: false,
-        attachments: [pngAttachment("partial.png")], screenshotRemoved: false,
-        captureWarn: partialWarning,
-      } } });
+      await render();
       const warnings = () => container.findAll(el =>
         el.getAttribute("role") === "status" && el.getAttribute("data-tone") === "warn",
       ).map(el => el.textContent).join("\n");
@@ -909,6 +736,11 @@ describe("FeedbackView dual-track privacy notice, public Issue opt-in, and recei
       await clickFeedbackButton(container, /^移除$/);
       assert.match(container.textContent, /尚未附带截图/);
       assert.doesNotMatch(warnings(), /截图已降级保留|已自动保留其余已捕获画面/);
+    }, {
+      category: "bug", originPageId: "settings",
+      description: "截图只抓到了设置页面的一部分。", includeDiagnostics: false,
+      attachments: [{ ...pngAttachment("partial.png"), id: "partial", width: 1, height: 1, byteSize: pixel.length }],
+      captureWarn: partialWarning,
     });
   });
 

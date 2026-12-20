@@ -2,6 +2,7 @@ import { useEffect, useId, useMemo, useRef, useState } from "react";
 import { tr } from "../i18n.js";
 import { useUiLocale } from "./bridge.js";
 import { Button, EmptyState, StatusBadge } from "./controls.js";
+import { formatVortexError } from "./errors.js";
 import { usePaperToast } from "./paper-toast.js";
 import {
   formatKnowledgeTargetPath,
@@ -172,7 +173,7 @@ export function KnowledgeBrowser({
       setDraft("");
       setStatus({
         tone: "error",
-        text: err instanceof Error ? err.message : tr("shared.knowledge.readFailed", "读取笔记失败。"),
+        text: err ? formatVortexError(err) : tr("shared.knowledge.readFailed", "读取笔记失败。"),
       });
     } finally {
       if (readGenRef.current === gen) setLoadingDetail(false);
@@ -267,7 +268,7 @@ export function KnowledgeBrowser({
       if (readGenRef.current === saveGen) {
         setStatus({
           tone: "error",
-          text: err instanceof Error ? err.message : tr("shared.knowledge.saveFailed", "保存失败，请重试。"),
+          text: err ? formatVortexError(err) : tr("shared.knowledge.saveFailed", "保存失败，请重试。"),
         });
       }
     } finally {

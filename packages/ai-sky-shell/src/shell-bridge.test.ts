@@ -9,18 +9,14 @@ import type * as Electron from "electron";
 import type { PluginInventory } from "@hikoo-core/ai-throne-runtime";
 import {
   CHANNEL_PROVIDER_CAPABILITY, FEEDBACK_PREFILL_EVENT, MARKET_PLUGIN_ID, VORTEX_BRIDGE_GLOBAL,
-  type EmbeddedViewBounds, type FeedbackPrefillPayload, type FeedbackSubmitSuccess, type RpcCallContext,
+  type EmbeddedViewBounds, type FeedbackPrefillPayload, type RpcCallContext,
   type ShellHostBridge,
 } from "@hikoo-core/ai-law-contracts";
 import { SKY_IPC } from "./channels.js";
 import { launchSkyDesktop } from "./desktop.js";
-import { FeedbackService } from "./feedback-service.js";
 import { MACOS_PRIVACY_PANE_URLS, type MacosPermissionsOpenResult, type MacosPermissionsStatus } from "./macos-permissions.js";
 import { pluginPage, type SkyThrone } from "./plugin-page.js";
 import { PreferencesStore } from "./preferences.js";
-import {
-  FEEDBACK_HANDOFF_EVENT, QUICK_FEEDBACK_OPEN_EVENT, type QuickFeedbackHandoffEnvelope, type QuickFeedbackOverlaySession,
-} from "./quick-feedback-contract.js";
 import { launchSkyShell } from "./shell.js";
 
 const entry = { mode: "main", appId: "hikoo.test", title: "Hikoo test", entryUrl: "vortex://app/" } as const;
@@ -35,22 +31,18 @@ function setEnv(t: TestContext, key: string, value?: string) {
 }
 
 async function fixture(t: TestContext, {
-  withEvaluationOverlays = false, withQuickFeedback = false, failQuickFeedbackLoad = false,
+  withEvaluationOverlays = false,
 } = {}) {
   const temp = await mkdtemp(join(tmpdir(), "hikoo-shell-"));
   t.after(() => rm(temp, { recursive: true, force: true }));
   const root = await realpath(temp);
   await mkdir(join(root, "ui"));
   await writeFile(join(root, "ui", "index.html"), "");
-  if (withEvaluationOverlays || withQuickFeedback) {
+  if (withEvaluationOverlays) {
     await Promise.all([
       writeFile(join(root, "ui", "notification-center.html"), ""),
       writeFile(join(root, "ui", "terminal-drawer.html"), ""),
     ]);
-  }
-  if (withQuickFeedback) {
-    await Promise.all(["quick-feedback.html", "quick-feedback.js", "quick-feedback.css"]
-      .map(file => writeFile(join(root, "ui", file), "")));
   }
   const preload = await readFile(new URL("./preload.cjs", import.meta.url), "utf8");
   const protocol = { handle() {}, registerSchemesAsPrivileged() {} };
@@ -64,7 +56,6 @@ async function fixture(t: TestContext, {
     readonly edits: string[] = [];
     async loadURL(url: string) {
       this.mainFrame.url = url;
-      if (failQuickFeedbackLoad && url.endsWith("/quick-feedback.html")) throw new Error("Quick feedback failed to load");
     }
     getURL() { return this.mainFrame.url; }
     send(...args: unknown[]) { this.sent.push(args); }
@@ -733,11 +724,11 @@ test("feedbackCaptureAndOpen captures without spawning any floating orb WebConte
   mainWindow.emit("ready-to-show");
   const host = f.bridge(mainWindow);
 
-  // Floating orb overlay view and drag IPC must no longer exist.
+  // Floating orb overlay view and retired quick-feedback IPC must no longer exist.
   assert.equal(mainWindow.contentView.children.length, 0);
   assert.equal(Object.hasOwn(host, "feedbackOrbDrag"), false);
   assert.equal(typeof host.feedbackCaptureAndOpen, "function");
-  assert.deepEqual(await host.invoke("shell.overlay.quickFeedbackState"), { available: false, open: false, session: null });
+  await assert.rejects(host.invoke("shell.overlay.quickFeedbackState"), { code: "NOT_FOUND" });
 
   // Track active bookmark via shell.setBookmarkPage and trigger 0-arg capture.
   assert.equal(await host.invoke("shell.setBookmarkPage", { pageId: "cli-workbench" }), true);
@@ -757,303 +748,6 @@ test("feedbackCaptureAndOpen captures without spawning any floating orb WebConte
   assert.equal(await host.feedbackCaptureAndOpen!("settings"), true);
   const overridePrefill = mainWindow.webContents.sent.find(([, topic]) => topic === FEEDBACK_PREFILL_EVENT)?.[2] as FeedbackPrefillPayload;
   assert.equal(overridePrefill?.originPageId, "settings");
-});
-
-test("quick feedback yields to the DOM fallback if any packaged asset is missing", async t => {
-  setEnv(t, "HIKOO_DISABLE_UPDATE_CHECK", "1");
-  for (const file of ["quick-feedback.html", "quick-feedback.js", "quick-feedback.css"]) {
-    await t.test(file, async t => {
-      const f = await fixture(t, { withQuickFeedback: true });
-      const staticRootDir = join(f.root, "ui");
-      await rm(join(staticRootDir, file));
-      const main = await launchSkyShell({ entry, electron: f.electron, userDataDir: f.root, staticRootDir });
-      t.after(() => main.close());
-      const host = f.bridge(f.asWindow(main.window));
-      const state = await host.invoke<{ available: boolean; quickFeedbackAvailable: boolean }>("shell.overlay.state");
-      assert.equal(state.available, true);
-      assert.equal(state.quickFeedbackAvailable, false);
-      const open = await host.invoke<{ quickFeedbackOpen: boolean }>("shell.overlay.setQuickFeedback", { open: true });
-      assert.equal(open.quickFeedbackOpen, false);
-      assert.equal(f.createdViews.some(view => view.webContents.getURL().endsWith("/quick-feedback.html")), false);
-      assert.deepEqual(await host.invoke("shell.overlay.quickFeedbackState"), { available: false, open: false, session: null });
-    });
-  }
-});
-
-test("quick feedback captures the host and visible plugin before opening and restores the hidden view after recapture", async t => {
-  const f = await fixture(t, { withQuickFeedback: true });
-  setEnv(t, "HIKOO_DISABLE_UPDATE_CHECK", "1");
-  const main = await launchSkyShell({
-    entry, electron: f.electron, throne: f.throne, userDataDir: f.root, staticRootDir: join(f.root, "ui"),
-  });
-  t.after(() => main.close());
-  const window = f.asWindow(main.window);
-  const host = f.bridge(window);
-  const embeddedBounds = { x: 30, y: 55, width: 500, height: 410 };
-  await f.mount(main, official, embeddedBounds);
-  await host.invoke("shell.overlay.setNotification", { open: true });
-  const overlay = (name: string) => f.createdViews.find(view => view.webContents.getURL().endsWith(`/${name}.html`));
-  let signalCaptureStarted!: () => void;
-  let finishCapture!: () => void;
-  const captureStarted = new Promise<void>(resolve => { signalCaptureStarted = resolve; });
-  const finishFirst = new Promise<void>(resolve => { finishCapture = resolve; });
-  t.after(finishCapture);
-  const observations: Array<{ quick: boolean; notification: boolean }> = [];
-  const captureImage = window.webContents.capturePage.bind(window.webContents);
-  t.mock.method(window.webContents, "capturePage", async () => {
-    observations.push({
-      quick: overlay("quick-feedback")?.visible ?? false,
-      notification: overlay("notification-center")?.visible ?? false,
-    });
-    if (observations.length === 1) {
-      signalCaptureStarted();
-      await finishFirst;
-      return captureImage();
-    }
-    throw new Error("host capture failed");
-  });
-
-  const opening = host.invoke<{ quickFeedbackOpen: boolean }>("shell.overlay.setQuickFeedback", {
-    toggle: true, originPageId: "written-chat",
-  });
-  await captureStarted;
-  assert.equal(overlay("quick-feedback"), undefined);
-  assert.equal(await host.invoke("shell.feedback.capture"), null);
-  finishCapture();
-  assert.equal((await opening).quickFeedbackOpen, true);
-  const quickView = overlay("quick-feedback");
-  assert.ok(quickView?.visible);
-  const quick = f.bridge(quickView);
-  const state = await quick.invoke<{ open: boolean; session: QuickFeedbackOverlaySession }>("shell.overlay.quickFeedbackState");
-  assert.equal(state.open, true);
-  assert.equal(state.session.seq, 1);
-  assert.equal(state.session.originPageId, "written-chat");
-  assert.equal(state.session.capture?.embedded?.viewId, official);
-  assert.deepEqual(state.session.capture?.embedded?.bounds, embeddedBounds);
-  assert.ok(quickView.webContents.sent.some(([, topic]) => topic === QUICK_FEEDBACK_OPEN_EVENT));
-  assert.equal(window.webContents.sent.some(([, topic]) => topic === QUICK_FEEDBACK_OPEN_EVENT), false);
-
-  const recapture = quick.invoke<FeedbackPrefillPayload>("shell.feedback.capture", { originPageId: "written-chat" });
-  assert.equal(quickView.visible, false);
-  assert.equal((await quick.invoke<{ open: boolean }>("shell.overlay.quickFeedbackState")).open, true);
-  const snapshot = await recapture;
-  assert.equal(snapshot.capture.degraded, true);
-  assert.equal(snapshot.capture.shell, null);
-  assert.equal(snapshot.capture.embedded?.viewId, official);
-  assert.deepEqual(observations, [{ quick: false, notification: false }, { quick: false, notification: false }]);
-  assert.equal(quickView.visible, true);
-  assert.equal(window.webContents.sent.some(([, topic]) => topic === "shell.navigate"), false);
-});
-
-test("the host can recover the capture after a first load failure but not after a loaded quick feedback renderer exits", async t => {
-  setEnv(t, "HIKOO_DISABLE_UPDATE_CHECK", "1");
-  for (const failQuickFeedbackLoad of [true, false]) {
-    await t.test(failQuickFeedbackLoad ? "first load failure" : "loaded renderer exits", async t => {
-      const f = await fixture(t, { withQuickFeedback: true, failQuickFeedbackLoad });
-      const main = await launchSkyShell({
-        entry, electron: f.electron, userDataDir: f.root, staticRootDir: join(f.root, "ui"),
-      });
-      t.after(() => main.close());
-      const window = f.asWindow(main.window);
-      const host = f.bridge(window);
-      const state = () => host.invoke<{ available: boolean; open: boolean; session: QuickFeedbackOverlaySession | null }>(
-        "shell.overlay.quickFeedbackState",
-      );
-      await host.invoke("shell.overlay.setQuickFeedback", { open: true, originPageId: "settings" });
-      if (!failQuickFeedbackLoad) {
-        const before = await state();
-        assert.equal(before.open, true);
-        assert.ok(before.session?.capture?.shell);
-        const quickView = f.createdViews.find(view => view.webContents.getURL().endsWith("/quick-feedback.html"));
-        assert.ok(quickView?.visible);
-        quickView.webContents.emit("render-process-gone");
-      }
-      const after = await state();
-      assert.equal(after.available, false);
-      assert.equal(after.open, false);
-      if (failQuickFeedbackLoad) {
-        assert.equal(after.session?.originPageId, "settings");
-        assert.ok(after.session?.capture?.shell);
-      } else {
-        assert.equal(after.session, null);
-      }
-      const lastState = window.webContents.sent.filter(([, topic]) => topic === "shell.overlay.state").at(-1);
-      assert.equal((lastState?.[2] as { quickFeedbackAvailable: boolean } | undefined)?.quickFeedbackAvailable, false);
-    });
-  }
-});
-
-test("quick feedback can read preferences, submit without diagnostics and control only its own height and close", async t => {
-  const f = await fixture(t, { withQuickFeedback: true });
-  setEnv(t, "HIKOO_DISABLE_UPDATE_CHECK", "1");
-  const core = t.mock.method(f.throne, "call", async () => ({ items: [] }));
-  const receipt: FeedbackSubmitSuccess = {
-    ok: true, id: "feedback-1", ticket_no: "FB-1", status: "open", attachments_count: 0,
-    created_at: "2026-12-14T15:00:00.000Z",
-  };
-  const submit = t.mock.method(FeedbackService.prototype, "submitFeedback", async (_input: unknown) => receipt);
-  const main = await launchSkyShell({
-    entry, electron: f.electron, throne: f.throne, hikooHome: f.root,
-    userDataDir: f.root, staticRootDir: join(f.root, "ui"),
-  });
-  t.after(() => main.close());
-  const window = f.asWindow(main.window);
-  const host = f.bridge(window);
-  await host.invoke("shell.overlay.setTerminal", { open: true });
-  await host.invoke("shell.overlay.setNotification", { open: true });
-  const terminal = f.createdViews.find(view => view.webContents.getURL().endsWith("/terminal-drawer.html"));
-  const notification = f.createdViews.find(view => view.webContents.getURL().endsWith("/notification-center.html"));
-  assert.ok(terminal?.visible && notification?.visible);
-  const terminalBounds = terminal.bounds;
-  const notificationBounds = notification.bounds;
-  await host.invoke("shell.overlay.setQuickFeedback", { open: true, capture: false });
-  const quickView = f.createdViews.find(view => view.webContents.getURL().endsWith("/quick-feedback.html"));
-  assert.ok(quickView?.visible);
-  const quick = f.bridge(quickView);
-  assert.equal(host.homeDir, homedir());
-  assert.equal(host.hikooHome, f.root);
-  assert.equal(Object.hasOwn(quick, "homeDir"), false);
-  assert.equal(Object.hasOwn(quick, "hikooHome"), false);
-
-  for (const [method, params] of [
-    ["throne.call", { pluginId: "vortex.core", method: "notifications.list", params: {} }],
-    ["workspace.services.logs", { serviceId: "demo" }],
-    ["notifications.list", {}],
-    ["shell.navigate", { pageId: "settings" }],
-    ["preview.capture", {}],
-    ["shell.overlay.state", {}],
-    ["shell.overlay.setNotification", { open: true }],
-    ["shell.overlay.setTerminal", { open: false }],
-    ["shell.overlay.dragTerminal", { action: "start", screenY: 0 }],
-    ["shell.overlay.setQuickFeedback", { open: true }],
-    ["shell.overlay.setQuickFeedback", { toggle: true }],
-    ["shell.overlay.setQuickFeedback", { open: false, toggle: true }],
-  ] as const) {
-    await assert.rejects(quick.invoke(method, params), { code: "FORBIDDEN" }, method);
-  }
-  assert.equal(core.mock.callCount(), 0);
-  assert.equal(window.webContents.sent.some(([, topic]) => topic === "shell.navigate"), false);
-  assert.equal(quickView.visible, true);
-
-  const prefs = await host.getPreferences();
-  assert.deepEqual(await quick.getPreferences(), prefs);
-  await assert.rejects(quick.setPreferences({ feedbackOrb: false }), { code: "FORBIDDEN" });
-  await assert.rejects(quick.chooseDirectory(), { code: "FORBIDDEN" });
-  await assert.rejects(quick.chooseDirectoryTarget!(), { code: "FORBIDDEN" });
-  await assert.rejects(quick.chooseFile(), { code: "FORBIDDEN" });
-  await assert.rejects(quick.capturePage!(), { code: "FORBIDDEN" });
-  await assert.rejects(quick.views!.capture(official), { code: "FORBIDDEN" });
-  await assert.rejects(quick.setViewKeepAlive!(true), { code: "FORBIDDEN" });
-  assert.deepEqual(await host.getPreferences(), prefs);
-
-  const input = { category: "bug", description: "设置保存后原页面没有返回确认状态", attachments: [], includeDiagnostics: true };
-  assert.deepEqual(await quick.invoke("shell.feedback.submit", input), receipt);
-  assert.deepEqual(submit.mock.calls[0]?.arguments[0], { ...input, includeDiagnostics: false });
-  assert.deepEqual(await host.invoke("shell.feedback.submit", input), receipt);
-  assert.deepEqual(submit.mock.calls[1]?.arguments[0], input);
-
-  const quickBounds = quickView.bounds;
-  assert.equal(await quick.invoke("shell.overlay.syncLayout", {
-    quickFeedbackHeight: 278,
-    quickFeedbackAnchor: { left: 700, top: 450, right: 750, bottom: 500 },
-    stageBounds: { x: 100, y: 300, width: 600, height: 350 },
-    notificationAnchor: { right: 300, bottom: 500 },
-    terminalRatio: 0.6,
-  }), true);
-  assert.equal(quickView.bounds.height, 300);
-  assert.equal(quickView.bounds.x, quickBounds.x);
-  assert.deepEqual(terminal.bounds, terminalBounds);
-  assert.equal((await quick.invoke<{ quickFeedbackOpen: boolean }>("shell.overlay.setQuickFeedback", { open: false })).quickFeedbackOpen, false);
-  assert.equal(quickView.visible, false);
-  await host.invoke("shell.overlay.setNotification", { open: true });
-  assert.equal(notification.visible, true);
-  assert.deepEqual(notification.bounds, notificationBounds);
-});
-
-test("quick feedback limits renderer permissions and exposes a one-shot draft handoff to the main host", async t => {
-  const f = await fixture(t, { withQuickFeedback: true });
-  setEnv(t, "HIKOO_DISABLE_UPDATE_CHECK", "1");
-  setEnv(t, "HIKOO_FEEDBACK_ENDPOINT", "offline");
-  const options = { electron: f.electron, throne: f.throne, userDataDir: f.root, staticRootDir: join(f.root, "ui") };
-  const main = await launchSkyShell({ ...options, entry });
-  t.after(() => main.close());
-  const window = f.asWindow(main.window);
-  const host = f.bridge(window);
-  const plugin = await f.mount(main, official);
-  const standalone = await launchSkyShell({ ...options, entry: { ...entry, mode: "standalone", pluginId: community } });
-  t.after(() => standalone.close());
-  const standaloneBridge = f.bridge(f.asWindow(standalone.window));
-  await host.invoke("shell.overlay.setNotification", { open: true });
-  const notificationView = f.createdViews.find(view => view.webContents.getURL().endsWith("/notification-center.html"));
-  assert.ok(notificationView);
-  const notification = f.bridge(notificationView);
-  await host.invoke("shell.overlay.setQuickFeedback", { open: true, capture: false, originPageId: "settings" });
-  const quickView = f.createdViews.find(view => view.webContents.getURL().endsWith("/quick-feedback.html"));
-  assert.ok(quickView);
-  const quick = f.bridge(quickView);
-
-  const feedbackMethods = ["status", "submit", "capture", "expandToFull"];
-  const hostOnlyMethods = ["diagnostics", "export", "revealExport", "pickImages", "captureAndOpen", "consumeHandoff"];
-  for (const sender of [plugin, notification, standaloneBridge]) {
-    for (const method of [...feedbackMethods, ...hostOnlyMethods]) {
-      await assert.rejects(sender.invoke(`shell.feedback.${method}`), { code: "FORBIDDEN" });
-    }
-    await assert.rejects(sender.invoke("shell.overlay.quickFeedbackState"), { code: "FORBIDDEN" });
-  }
-  for (const method of hostOnlyMethods) {
-    await assert.rejects(quick.invoke(`shell.feedback.${method}`), { code: "FORBIDDEN" });
-  }
-  assert.deepEqual(await quick.invoke("shell.feedback.status"), { configured: false, mode: "offline-only" });
-  assert.equal((await quick.invoke<{ code: string }>("shell.feedback.submit")).code, "ENDPOINT_UNCONFIGURED");
-  assert.deepEqual(await quick.invoke("shell.overlay.quickFeedbackState"), {
-    available: true, open: true, session: { seq: 1, originPageId: "settings", capture: null },
-  });
-  await quick.openExternal("https://github.com/hikoohq/hikoo/issues/42");
-  assert.deepEqual(f.openedUrls, ["https://github.com/hikoohq/hikoo/issues/42"]);
-
-  const draft = {
-    category: "ux", description: "表单卡住", originPageId: "settings", lastOriginPageId: "written-chat",
-    attachments: [], publishPublicIssue: true, screenshotRemoved: true,
-  };
-  assert.equal(await quick.invoke("shell.feedback.expandToFull", { draft }), true);
-  const events = window.webContents.sent.filter(([, topic]) => topic === "shell.navigate" || topic === FEEDBACK_HANDOFF_EVENT);
-  assert.deepEqual(events, [
-    [SKY_IPC.EVENT, "shell.navigate", { pageId: "feedback" }],
-    [SKY_IPC.EVENT, FEEDBACK_HANDOFF_EVENT, { seq: 1, draft }],
-  ]);
-  assert.equal(quickView.visible, false);
-  assert.deepEqual(await host.invoke("shell.overlay.quickFeedbackState"), { available: true, open: false, session: null });
-  assert.equal(await host.invoke("shell.feedback.consumeHandoff", { seq: 2 }), null);
-  assert.deepEqual(await host.invoke("shell.feedback.consumeHandoff", { seq: 1 }), { seq: 1, draft });
-  assert.equal(await host.invoke("shell.feedback.consumeHandoff"), null);
-  await host.invoke("shell.feedback.expandToFull", { draft });
-  assert.deepEqual(await host.invoke<QuickFeedbackHandoffEnvelope>("shell.feedback.consumeHandoff"), { seq: 2, draft });
-  assert.equal(await host.invoke("shell.feedback.consumeHandoff", { seq: 2 }), null);
-});
-
-test("quick feedback closes on navigation and disabling the rail and cannot open on the feedback page", async t => {
-  const f = await fixture(t, { withQuickFeedback: true });
-  setEnv(t, "HIKOO_DISABLE_UPDATE_CHECK", "1");
-  const main = await launchSkyShell({
-    entry, electron: f.electron, userDataDir: f.root, staticRootDir: join(f.root, "ui"),
-  });
-  t.after(() => main.close());
-  const host = f.bridge(f.asWindow(main.window));
-  const open = () => host.invoke<{ quickFeedbackOpen: boolean }>("shell.overlay.setQuickFeedback", { open: true, capture: false });
-  const isOpen = async () => (await host.invoke<{ open: boolean }>("shell.overlay.quickFeedbackState")).open;
-  assert.equal((await open()).quickFeedbackOpen, true);
-  await host.invoke("shell.setBookmarkPage", { pageId: "settings" });
-  assert.equal(await isOpen(), false);
-  assert.equal((await open()).quickFeedbackOpen, true);
-  await host.invoke("shell.navigate", { pageId: "feedback" });
-  assert.equal(await isOpen(), false);
-  await host.invoke("shell.setBookmarkPage", { pageId: "feedback" });
-  assert.equal((await open()).quickFeedbackOpen, false);
-  await host.invoke("shell.setBookmarkPage", { pageId: "catalog" });
-  assert.equal((await open()).quickFeedbackOpen, true);
-  await host.setPreferences({ feedbackOrb: false });
-  assert.equal(await isOpen(), false);
-  assert.equal((await open()).quickFeedbackOpen, false);
 });
 
 test("preload caches latest shell.visibility event for late subscribers and mirrors spViewHidden dataset", async () => {

@@ -38,15 +38,13 @@ export type ShellOverlayLayer =
   | "terminal-drawer"
   | "evaluation-drawer"
   | "market-publish-drawer"
-  | "notification-center"
-  | "quick-feedback";
+  | "notification-center";
 
 export const SHELL_OVERLAY_ORDER: readonly ShellOverlayLayer[] = Object.freeze([
   "terminal-drawer",
   "evaluation-drawer",
   "market-publish-drawer",
   "notification-center",
-  "quick-feedback",
 ]);
 
 export type EmbeddedViewEvent =

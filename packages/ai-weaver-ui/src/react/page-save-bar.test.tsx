@@ -294,6 +294,16 @@ class FakeDocument extends FakeNode {
     for (const listener of [...(this.listeners.get(type) ?? [])]) listener(event);
     return !event.defaultPrevented;
   }
+  getElementById(id: string): FakeElement | null {
+    return this.documentElement.findAll((el) => el.getAttribute("id") === id)[0] ?? null;
+  }
+  querySelector(selector: string): FakeElement | null {
+    const fieldMatch = /^\[data-field-id="([^"]+)"\]$/.exec(selector);
+    if (fieldMatch) {
+      return this.documentElement.findAll((el) => el.getAttribute("data-field-id") === fieldMatch[1])[0] ?? null;
+    }
+    return this.documentElement.querySelector(selector);
+  }
   querySelectorAll(selector: string): FakeElement[] {
     return this.documentElement.querySelectorAll(selector);
   }
@@ -622,7 +632,7 @@ describe("usePageDraftState & PageSaveBar React behavior", () => {
         };
 
         try {
-          await renderBar({ changeToken: 1 });
+          await renderBar({ changeToken: 1, confirmBeforeSave: true });
           assert.match(container.textContent, /有 2 处未保存改动/);
 
           // Jumpable section chip invokes onJump
@@ -669,7 +679,7 @@ describe("usePageDraftState & PageSaveBar React behavior", () => {
             clickElement(saveBtn);
           });
           assert.equal(saveBtn.getAttribute("data-confirm-armed"), "true");
-          await renderBar({ changeToken: 2 });
+          await renderBar({ changeToken: 2, confirmBeforeSave: true });
           assert.equal(saveBtn.getAttribute("data-confirm-armed"), "false");
 
           // Cmd+S respects two-click confirm: first arms, repeat ignored, second executes
@@ -751,6 +761,55 @@ describe("usePageDraftState & PageSaveBar React behavior", () => {
             clickElement(createBtn);
           });
           assert.equal(saveCount, 2);
+
+          // Default visibility is "dirty-only" (clean edit renders 0 DOM) and default confirmBeforeSave is false (single click saves)
+          await renderBar({ mode: "edit", dirty: false, visibility: undefined, confirmBeforeSave: undefined });
+          assert.equal(container.findAll((el) => el.getAttribute("data-page-save-bar") === "true").length, 0);
+          await renderBar({ mode: "edit", dirty: true, visibility: undefined, confirmBeforeSave: undefined });
+          const singleClickSaveBtn = container.findAll((el) => el.getAttribute("data-action") === "page-save")[0]!;
+          await act(async () => {
+            clickElement(singleClickSaveBtn);
+          });
+          assert.equal(saveCount, 3);
+
+          // validationIssues lists invalid Chinese field names, keeps Save clickable, switches tab, marks aria-invalid, scrolls and focuses first issue
+          const switchedTabs: string[] = [];
+          let scrolled = false;
+          let focused = false;
+          const targetInput = document.createElement("input");
+          targetInput.setAttribute("id", "mirror-url-input");
+          (targetInput as unknown as { scrollIntoView: () => void; focus: () => void }).scrollIntoView = () => {
+            scrolled = true;
+          };
+          (targetInput as unknown as { focus: () => void }).focus = () => {
+            focused = true;
+          };
+          document.body.appendChild(targetInput);
+          await renderBar({
+            mode: "edit",
+            dirty: true,
+            canSave: false,
+            validationIssues: [
+              {
+                fieldId: "mirror-url-input",
+                label: "市场镜像地址",
+                message: "请输入以 https:// 开头的完整地址",
+                tabId: "network",
+              },
+            ],
+            onSwitchTab: (tabId) => switchedTabs.push(tabId),
+          });
+          assert.match(container.textContent, /还需完善：市场镜像地址/);
+          const guideSaveBtn = container.findAll((el) => el.getAttribute("data-action") === "page-save")[0]!;
+          assert.equal(guideSaveBtn.disabled, false);
+          await act(async () => {
+            clickElement(guideSaveBtn);
+          });
+          assert.equal(saveCount, 3, "clicking Save with validationIssues guides user instead of submitting");
+          assert.deepEqual(switchedTabs, ["network"]);
+          assert.equal(targetInput.getAttribute("aria-invalid"), "true");
+          assert.equal(scrolled, true);
+          assert.equal(focused, true);
 
           // visibility="dirty-only" hides clean edit bar and renders when errorText is set
           await renderBar({ mode: "edit", dirty: false, visibility: "dirty-only" });

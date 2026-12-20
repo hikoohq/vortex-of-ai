@@ -13,7 +13,7 @@ import { ConfigSectionCard } from "../config-card.js";
 import { Button, ConfirmDialog, EmptyState, Notice } from "../controls.js";
 import { Field, focusFormField } from "../inputs.js";
 import { AnimatedCollapse } from "../motion-primitives.js";
-import { PageSaveBar } from "../page-save-bar.js";
+import { PageSaveBar, usePageDraftState } from "../page-save-bar.js";
 import { usePaperToast } from "../paper-toast.js";
 import { resolveReadableName } from "../readable-label.js";
 import { ServiceCard, type ServiceLogsState } from "./ServiceCard.js";
@@ -71,8 +71,6 @@ export function WorkspaceServicesPanel({
   const [services, setServices] = useState<WorkspaceServiceSnapshot[]>([]);
   const [ports, setPorts] = useState<WorkspacePortLease[]>([]);
   const [savedPortRange, setSavedPortRange] = useState<WorkspacePortRange | undefined>(undefined);
-  const [rangeStartText, setRangeStartText] = useState("");
-  const [rangeEndText, setRangeEndText] = useState("");
   const [rangeError, setRangeError] = useState<string | null>(null);
   const [rangeErrorField, setRangeErrorField] = useState<"start" | "end" | "both" | null>(null);
   const [rangeOpen, setRangeOpen] = useState(() => mode === "detail");
@@ -158,16 +156,28 @@ export function WorkspaceServicesPanel({
   isPortRangeControlledRef.current = isPortRangeControlled;
   const showStandaloneSaveBar = !readOnly && !hidePortRangeSaveBar && !isPortRangeControlled;
 
-  const effectiveStartText = isPortRangeControlled ? portRangeDraft.start : rangeStartText;
-  const effectiveEndText = isPortRangeControlled ? portRangeDraft.end : rangeEndText;
+  const savedRangeSnapshot = useMemo(
+    () => ({
+      start: savedPortRange ? String(savedPortRange.start) : "",
+      end: savedPortRange ? String(savedPortRange.end) : "",
+    }),
+    [savedPortRange],
+  );
+  const portRangeState = usePageDraftState(savedRangeSnapshot, {
+    entityKey: workspaceId,
+    isEqual: (a, b) => a.start.trim() === b.start.trim() && a.end.trim() === b.end.trim(),
+    keepAlive: !readOnly && !isPortRangeControlled,
+  });
+  const replacePortRangeDraft = portRangeState.replace;
+
+  const effectiveStartText = isPortRangeControlled ? portRangeDraft.start : portRangeState.draft.start;
+  const effectiveEndText = isPortRangeControlled ? portRangeDraft.end : portRangeState.draft.end;
   const effectiveRangeError = isPortRangeControlled ? (portRangeError ?? null) : rangeError;
   const effectiveRangeErrorField = isPortRangeControlled ? (portRangeError ? "both" : null) : rangeErrorField;
 
-  const portRangeDirty = useMemo(() => {
-    const savedStart = savedPortRange ? String(savedPortRange.start) : "";
-    const savedEnd = savedPortRange ? String(savedPortRange.end) : "";
-    return effectiveStartText.trim() !== savedStart || effectiveEndText.trim() !== savedEnd;
-  }, [savedPortRange, effectiveStartText, effectiveEndText]);
+  const portRangeDirty = isPortRangeControlled
+    ? effectiveStartText.trim() !== savedRangeSnapshot.start || effectiveEndText.trim() !== savedRangeSnapshot.end
+    : portRangeState.dirty;
 
   const portRangeDirtyRef = useRef(portRangeDirty);
   portRangeDirtyRef.current = portRangeDirty;
@@ -215,9 +225,8 @@ export function WorkspaceServicesPanel({
     setServices([]);
     setPorts([]);
     setSavedPortRange(undefined);
-    setRangeStartText("");
-    setRangeEndText("");
     setRangeError(null);
+    setRangeErrorField(null);
     setRangeOpen(modeRef.current === "detail");
     setLoading(false);
     setLoadedOnce(false);
@@ -271,8 +280,10 @@ export function WorkspaceServicesPanel({
         onPortRangeLoadedRef.current?.(res?.portRange);
         // Never clobber unsaved port-range edits on live refresh events.
         if (!isPortRangeControlledRef.current && (options.forceSyncRange || !portRangeDirtyRef.current)) {
-          setRangeStartText(res?.portRange ? String(res.portRange.start) : "");
-          setRangeEndText(res?.portRange ? String(res.portRange.end) : "");
+          replacePortRangeDraft({
+            start: res?.portRange ? String(res.portRange.start) : "",
+            end: res?.portRange ? String(res.portRange.end) : "",
+          });
           setRangeError(null);
           setRangeErrorField(null);
         }
@@ -295,7 +306,7 @@ export function WorkspaceServicesPanel({
         if (isCurrentContext(gen, wsId) && seq === listSeqRef.current) setLoading(false);
       }
     },
-    [bridge, workspaceId, isCurrentContext, reportSummary, toast],
+    [bridge, workspaceId, isCurrentContext, replacePortRangeDraft, reportSummary, toast],
   );
 
   const loadGlobalPorts = useCallback(
@@ -710,7 +721,7 @@ export function WorkspaceServicesPanel({
     if (!bridge || readOnly || !hasValidSnapshotRef.current) return;
     const gen = generationRef.current;
     const wsId = workspaceId;
-    const validated = validatePortRangeInputs(rangeStartText, rangeEndText);
+    const validated = validatePortRangeInputs(portRangeState.draft.start, portRangeState.draft.end);
     if (!validated.ok) {
       setRangeError(validated.error);
       setRangeErrorField(validated.field);
@@ -722,8 +733,10 @@ export function WorkspaceServicesPanel({
     setRangeError(null);
     setRangeErrorField(null);
     if (samePortRange(savedPortRange ?? null, nextRange)) {
-      setRangeStartText(nextRange ? String(nextRange.start) : "");
-      setRangeEndText(nextRange ? String(nextRange.end) : "");
+      portRangeState.replace({
+        start: nextRange ? String(nextRange.start) : "",
+        end: nextRange ? String(nextRange.end) : "",
+      });
       return;
     }
     setSavingRange(true);
@@ -736,8 +749,10 @@ export function WorkspaceServicesPanel({
       });
       if (!isCurrentContext(gen, wsId)) return;
       setSavedPortRange(res?.portRange);
-      setRangeStartText(res?.portRange ? String(res.portRange.start) : "");
-      setRangeEndText(res?.portRange ? String(res.portRange.end) : "");
+      portRangeState.replace({
+        start: res?.portRange ? String(res.portRange.start) : "",
+        end: res?.portRange ? String(res.portRange.end) : "",
+      });
       onStatusRef.current?.(
         res?.portRange
           ? tr("shared.services.range.saved", "已保存工作区端口段。")
@@ -756,8 +771,7 @@ export function WorkspaceServicesPanel({
   };
 
   const handleResetPortRange = () => {
-    setRangeStartText(savedPortRange ? String(savedPortRange.start) : "");
-    setRangeEndText(savedPortRange ? String(savedPortRange.end) : "");
+    portRangeState.reset();
     setRangeError(null);
     setRangeErrorField(null);
   };
@@ -1190,7 +1204,7 @@ export function WorkspaceServicesPanel({
                     if (isPortRangeControlled) {
                       onPortRangeDraftChange({ start: nextStart, end: effectiveEndText });
                     } else {
-                      setRangeStartText(nextStart);
+                      portRangeState.patchDraft({ start: nextStart });
                       if (rangeError) { setRangeError(null); setRangeErrorField(null); }
                     }
                   }}
@@ -1217,7 +1231,7 @@ export function WorkspaceServicesPanel({
                     if (isPortRangeControlled) {
                       onPortRangeDraftChange({ start: effectiveStartText, end: nextEnd });
                     } else {
-                      setRangeEndText(nextEnd);
+                      portRangeState.patchDraft({ end: nextEnd });
                       if (rangeError) { setRangeError(null); setRangeErrorField(null); }
                     }
                   }}
@@ -1408,7 +1422,7 @@ export function WorkspaceServicesPanel({
               : undefined
           }
           errorText={rangeError}
-          changeToken={`${rangeStartText}:${rangeEndText}`}
+          changeToken={portRangeState.changeToken}
           onSave={() => void handleSavePortRange()}
           onReset={handleResetPortRange}
         />

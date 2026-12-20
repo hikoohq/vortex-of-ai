@@ -709,24 +709,27 @@ describe("SettingsView 5-tab categorization & deep-link compatibility", () => {
             "defaultTerminalApp",
             "harnessFallback",
           ]);
-          // UX Issue 1: General tab mounts bottom PageSaveBar with 0 inline defaultWorkspacesDir save/reset buttons
-          assert.equal(panels[0]!.findAll((el) => el.getAttribute("data-page-save-bar") === "true").length, 1);
+          // Wave A Base 4: General tab hides idle PageSaveBar on clean load (dirty-only default) with 0 inline save/reset buttons
+          assert.equal(panels[0]!.findAll((el) => el.getAttribute("data-page-save-bar") === "true").length, 0);
           assert.equal(panels[0]!.findAll((el) => el.getAttribute("data-action") === "save-default-workspaces-dir").length, 0);
           assert.equal(panels[0]!.findAll((el) => el.getAttribute("data-action") === "reset-default-workspaces-dir").length, 0);
-          // Appearance tab hosts StandaloneSettingsPanel + QuickFeedbackSettingRow, no duplicate defaultWorkspacesDir, defaultTerminalApp, or quotaAutoRefresh
+          // Appearance tab hosts StandaloneSettingsPanel with AutoSaveBadge and no QuickFeedbackSettingRow or duplicates
           assert.equal(panels[1]!.findAll((el) => el.getAttribute("data-page-save-bar") === "true").length, 0);
-          assert.equal(rowsIn(1).includes("feedbackOrb"), true);
+          assert.equal(panels[1]!.findAll((el) => el.hasAttribute("data-autosave-badge")).length, 1);
+          assert.equal(rowsIn(1).includes("feedbackOrb"), false);
           assert.equal(rowsIn(1).includes("quotaAutoRefresh"), false);
           assert.equal(rowsIn(1).includes("defaultWorkspacesDir"), false);
           assert.equal(rowsIn(1).includes("defaultTerminalApp"), false);
           assert.deepEqual(rowsIn(2), ["pendingMcp", "mcpSecrets", "externalGatewayKeys"]);
           assert.deepEqual(rowsIn(3), ["marketCommunity", "marketMirror"]);
+          assert.equal(panels[3]!.findAll((el) => el.getAttribute("data-page-save-bar") === "true").length, 0);
           assert.deepEqual(rowsIn(4), [
             "macosPermissions",
             "autostart",
             "backgroundServices",
             "appUpdates",
           ]);
+          assert.equal(panels[4]!.findAll((el) => el.hasAttribute("data-autosave-badge")).length, 1);
 
           // While on "general", credentials & system-tab active-gated probes must not run yet.
           assert.equal(calls.some((c) => c.method === "throne.call" && c.params.method === "resources.list"), false);
@@ -1087,7 +1090,8 @@ describe("SettingsView 5-tab categorization & deep-link compatibility", () => {
     assert.equal(/#[0-9a-fA-F]{3,8}\b/.test(extractCssRulesByPrefix(withInjectedCredHex, [".sky-cred-"])), true);
 
     const evalCsCss = extractCssRulesByPrefix(stylesCss, [".hikoo-evaluation-cs-"]);
-    assert.ok(evalCsCss.includes(".hikoo-evaluation-cs-sheet"), "expected .hikoo-evaluation-cs-* rules");
+    assert.ok(evalCsCss.includes(".hikoo-evaluation-cs-wrap"), "expected .hikoo-evaluation-cs-wrap container rule");
+    assert.equal(stylesCss.includes(".hikoo-evaluation-cs-sheet"), false, "retired private .hikoo-evaluation-cs-sheet must be moved to ComingSoonSurface");
     assert.equal(/#[0-9a-fA-F]{3,8}\b/.test(evalCsCss), false, "EvaluationComingSoon CSS must contain zero hardcoded hex");
     assert.equal(/transition\s*:\s*all\b/i.test(evalCsCss), false, "EvaluationComingSoon CSS must contain zero transition: all");
     assert.equal(stylesCss.includes(".hikoo-plugin-tabs-bar-slot"), false, "retired dual-tab CSS must be removed");
@@ -1334,7 +1338,7 @@ describe("SettingsView 5-tab categorization & deep-link compatibility", () => {
     });
   });
 
-  it("renders update downloading button as disabled without aria-busy, showing visible tabular-nums byte progress", async () => {
+  it("renders update downloading button with inline busy spinner and visible progress without inline tabular-nums style", async () => {
     const { SettingsView } = await loadModule();
     const prevLocale = i18n.get();
     i18n.set("zh-CN");
@@ -1381,16 +1385,67 @@ describe("SettingsView 5-tab categorization & deep-link compatibility", () => {
           assert.ok(toolbars.length >= 2, "expected download sky-update-toolbar");
           const downloadBtn = toolbars[1]!.findAll((el) => el.tagName === "BUTTON")[0];
           assert.ok(downloadBtn, "expected update download button");
-          assert.equal(downloadBtn.getAttribute("aria-busy"), null, "downloading button must not set aria-busy=true");
+          assert.equal(downloadBtn.getAttribute("aria-busy"), "true", "downloading button reuses shared inline busy spinner");
+          assert.equal(downloadBtn.findAll((el) => el.className.includes("sp-button-spinner")).length, 1);
           assert.equal(downloadBtn.disabled, true, "downloading button must stay disabled");
           assert.match(downloadBtn.textContent, /正在下载并校验…\s*5\.0\s*MB\s*\/\s*20\.0\s*MB/);
-          const styleRecord = downloadBtn.style as unknown as Record<string, unknown>;
-          const reactStyle = getReactProps(downloadBtn).style as Record<string, unknown> | undefined;
-          assert.equal(
-            styleRecord.fontVariantNumeric ?? reactStyle?.fontVariantNumeric,
-            "tabular-nums",
-            "downloading button must set fontVariantNumeric: tabular-nums",
-          );
+          assert.equal(getReactProps(downloadBtn).style, undefined, "tabular-nums is inherited from .sp-button");
+        } finally {
+          await act(async () => { root.unmount(); });
+        }
+      });
+    } finally {
+      i18n.set(prevLocale);
+    }
+  });
+
+  it("shows PageSaveBar validation guidance on invalid market mirror URL and blocks network.routing.save", async () => {
+    const { SettingsView } = await loadModule();
+    const prevLocale = i18n.get();
+    i18n.set("zh-CN");
+    try {
+      await withFakeDom(async ({ container }) => {
+        const { bridge, calls } = makeMockBridge({ locale: "zh-CN" });
+        const root = createRoot(container as unknown as Element);
+        try {
+          await act(async () => {
+            root.render(
+              createElement(UiBridgeProvider, {
+                bridge,
+                scrollbars: "native",
+                children: createElement(SettingsView, {
+                  active: true,
+                  activeTab: "network",
+                  onTabChange: () => {},
+                  pathInstalled: true,
+                  onOpenPath: () => {},
+                }),
+              }),
+            );
+            await flushMicrotasks(8);
+          });
+
+          const networkPanel = container.findAll((el) => el.getAttribute("role") === "tabpanel")[3]!;
+          assert.equal(networkPanel.findAll((el) => el.getAttribute("data-page-save-bar") === "true").length, 0);
+          const input = networkPanel.findAll((el) => el.getAttribute("id") === "sky-setting-market-mirror")[0];
+          assert.ok(input, "expected market mirror input");
+          await act(async () => {
+            input.value = "http://insecure.example.com";
+            const onChange = getReactProps(input).onChange as (ev: unknown) => void;
+            onChange({ target: input, currentTarget: input });
+            await flushMicrotasks();
+          });
+
+          const saveBar = networkPanel.findAll((el) => el.getAttribute("data-page-save-bar") === "true")[0];
+          assert.ok(saveBar, "dirty invalid mirror should surface bottom PageSaveBar");
+          assert.match(saveBar.textContent, /还需完善.*市场镜像源/);
+          const saveBtn = saveBar.findAll((el) => el.tagName === "BUTTON" && el.textContent.includes("保存"))[0];
+          assert.ok(saveBtn && !saveBtn.disabled, "save button stays clickable to guide user to invalid field");
+          await act(async () => {
+            (getReactProps(saveBtn).onClick as () => void)();
+            await flushMicrotasks();
+          });
+          assert.equal(calls.some((c) => c.method === "network.routing.save"), false);
         } finally {
           await act(async () => { root.unmount(); });
         }

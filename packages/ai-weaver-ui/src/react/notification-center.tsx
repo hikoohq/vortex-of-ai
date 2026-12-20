@@ -309,7 +309,8 @@ export function NotificationCenterPanel({
   const [accountsById, setAccountsById] = useState<ReadonlyMap<string, Pick<HarnessAccountSummary, "id" | "isNative">>>(
     () => new Map(),
   );
-  const [loading, setLoading] = useState(false);
+  const [loading, setLoading] = useState(Boolean(bridge));
+  const [loaded, setLoaded] = useState(!bridge);
   const [category, setCategory] = useState<NotificationFilterCategory>("all");
   const [confirmKey, setConfirmKey] = useState<string | null>(null);
   const [busyKey, setBusyKey] = useState<string | null>(null);
@@ -349,7 +350,10 @@ export function NotificationCenterPanel({
     } catch {
       // Quietly keep empty snapshot if older daemon lacks notifications.list.
     } finally {
-      if (seq === seqRef.current) setLoading(false);
+      if (seq === seqRef.current) {
+        setLoading(false);
+        setLoaded(true);
+      }
     }
   }, [bridge, applySnapshot]);
 
@@ -550,15 +554,17 @@ export function NotificationCenterPanel({
           )}
         </div>
         <div className="sp-nc-head-actions">
-          <Button
-            size="small"
-            variant="quiet"
-            disabled={snapshot.unreadCount <= 0 || Boolean(busyKey)}
-            busy={busyKey === "mark-all"}
-            onClick={() => void handleMarkAllRead()}
-          >
-            {tr("shared.notifications.markAllRead", "全部已读")}
-          </Button>
+          {snapshot.unreadCount > 0 && (
+            <Button
+              size="small"
+              variant="quiet"
+              disabled={Boolean(busyKey)}
+              busy={busyKey === "mark-all"}
+              onClick={() => void handleMarkAllRead()}
+            >
+              {tr("shared.notifications.markAllRead", "全部已读")}
+            </Button>
+          )}
           {onClose && (
             <button
               type="button"
@@ -588,9 +594,13 @@ export function NotificationCenterPanel({
       </div>
 
       <div className="sp-nc-list" role="list">
-        {loading && activeItems.length === 0 ? (
+        {((!loaded && Boolean(bridge)) || loading) && activeItems.length === 0 ? (
           <div className="sp-nc-empty">
-            <p className="sp-meta">{tr("shared.notifications.loading", "正在读取通知…")}</p>
+            <EmptyState
+              center
+              loading
+              loadingText={tr("shared.notifications.loading", "正在读取通知…")}
+            />
           </div>
         ) : filteredItems.length === 0 ? (
           <div className="sp-nc-empty">
@@ -602,6 +612,8 @@ export function NotificationCenterPanel({
                   ? tr("shared.notifications.emptyAllText", "客户端升级重启、模型额度预警与系统告警将统一汇集于此。")
                   : tr("shared.notifications.emptyFilteredText", "当前分类下暂无未处理提醒。")
               }
+              actionLabel={category !== "all" ? tr("shared.notifications.showAll", "查看全部") : undefined}
+              onAction={category !== "all" ? () => setCategory("all") : undefined}
             />
           </div>
         ) : (

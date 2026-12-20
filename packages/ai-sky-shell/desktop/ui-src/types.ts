@@ -34,6 +34,9 @@ export interface ResourceItem {
   name?: string;
   label?: string;
   targetId?: string;
+  harness?: string;
+  accountId?: string;
+  accountPool?: boolean;
   description?: string;
   digest?: string;
   entryPath?: string;

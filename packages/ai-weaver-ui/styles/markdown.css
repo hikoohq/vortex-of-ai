@@ -445,3 +445,82 @@
 :root[data-sp-reduced-motion="true"] .sp-markdown .md-code-copy:active {
   transform: none;
 }
+
+/* CollapsibleDocBlock: single-line summary by default, expandable markdown/doc body. */
+.sp-doc-block {
+  min-width: 0;
+  border: 1px solid var(--sp-line);
+  border-radius: var(--sp-radius-m);
+  background: var(--sp-paper-raised);
+  overflow: hidden;
+}
+
+.sp-doc-block-toggle {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  min-width: 0;
+  min-height: 34px;
+  padding: 6px 10px;
+  border: 0;
+  background: transparent;
+  color: var(--sp-ink-2);
+  font: inherit;
+  font-size: var(--sp-text-data);
+  font-weight: 500;
+  text-align: left;
+  cursor: pointer;
+  transition: background-color var(--sp-dur-micro, 130ms) var(--sp-ease-out-fast, ease), color var(--sp-dur-micro, 130ms) var(--sp-ease-out-fast, ease);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .sp-doc-block-toggle:hover {
+    background: var(--sp-hover);
+    color: var(--sp-ink);
+  }
+}
+
+.sp-doc-block-toggle:focus-visible {
+  outline: 2px solid var(--sp-focus);
+  outline-offset: -2px;
+}
+
+.sp-doc-block-summary {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.sp-doc-block-badge {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: var(--sp-tag-bg);
+  color: var(--sp-tag-ink);
+  font-size: var(--sp-text-data-tiny);
+  font-weight: 500;
+}
+
+.sp-doc-block-body {
+  min-width: 0;
+  padding: 8px 12px 12px;
+  border-top: 1px solid var(--sp-line);
+  overflow-x: hidden;
+  overflow-y: auto;
+  background: var(--sp-paper);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .sp-doc-block-toggle {
+    transition: none;
+  }
+}
+
+:root[data-sp-reduced-motion="true"] .sp-doc-block-toggle {
+  transition: none;
+}

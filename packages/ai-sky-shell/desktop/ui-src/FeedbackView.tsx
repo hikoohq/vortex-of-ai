@@ -33,14 +33,11 @@ import {
 import {
   MAX_FEEDBACK_ATTACHMENTS,
   compositeCaptureToAttachment,
-  estimateDataUrlBytes,
   fileToFeedbackAttachment,
   formatByteSize,
-  loadHtmlImage,
   measureAttachment,
   type FeedbackAttachmentItem,
 } from "./feedback-canvas.js";
-import type { QuickFeedbackHandoffEnvelope } from "../../src/quick-feedback-contract.js";
 import { FeedbackMosaicModal } from "./FeedbackMosaicModal.js";
 import { SKY_MESSAGES } from "./i18n.js";
 import { SHELL_SLOTS, slotTitle } from "./types.js";
@@ -65,8 +62,6 @@ export interface FeedbackViewProps {
   draftRef: { current: FeedbackDraftState | null };
   prefill: { seq: number; payload: FeedbackPrefillPayload } | null;
   onConsumePrefill: (seq: number) => void;
-  handoff?: QuickFeedbackHandoffEnvelope | null;
-  onConsumeHandoff?: (seq: number) => void;
   onRecapturePreviousPage: () => Promise<void>;
   onReturnPreviousPage: () => void;
 }
@@ -131,11 +126,7 @@ function collectMessageVariants(key: string): string[] {
 }
 
 const PARTIAL_CAPTURE_WARN_TEXTS = new Set(collectMessageVariants("sky.feedback.captureDegradedPartial"));
-const EMPTY_CAPTURE_WARN_TEXTS = new Set([
-  ...collectMessageVariants("sky.feedback.captureDegradedEmpty"),
-  ...collectMessageVariants("sky.quickFeedback.captureFailed"),
-  ...collectMessageVariants("sky.quickFeedback.captureFailedOffline"),
-]);
+const EMPTY_CAPTURE_WARN_TEXTS = new Set(collectMessageVariants("sky.feedback.captureDegradedEmpty"));
 
 function parseCaptureWarn(raw?: string): CaptureWarnState {
   const trimmed = typeof raw === "string" ? raw.trim() : "";
@@ -177,24 +168,12 @@ function resolveCaptureWarn(
   };
 }
 
-function isValidAttachmentInput(
-  input: FeedbackAttachmentInput | null | undefined,
-): input is FeedbackAttachmentInput {
-  if (!input || typeof input.dataUrl !== "string" || typeof input.mimeType !== "string") return false;
-  if (input.mimeType !== "image/png" && input.mimeType !== "image/jpeg" && input.mimeType !== "image/webp") {
-    return false;
-  }
-  return input.dataUrl.startsWith(`data:${input.mimeType};base64,`);
-}
-
 export function FeedbackView({
   active,
   lastOriginPageId,
   draftRef,
   prefill,
   onConsumePrefill,
-  handoff = null,
-  onConsumeHandoff,
   onRecapturePreviousPage,
   onReturnPreviousPage,
 }: FeedbackViewProps) {
@@ -253,7 +232,6 @@ export function FeedbackView({
   const lastPreviewRef = useRef<FeedbackAttachmentItem | null>(null);
 
   const consumedSeqRef = useRef(0);
-  const consumedHandoffSeqRef = useRef(0);
   const draftVersionRef = useRef(0);
   const idempotencyKeyRef = useRef(initialDraft?.idempotencyKey ?? makeId());
   const diagRequestSeqRef = useRef(0);
@@ -445,122 +423,6 @@ export function FeedbackView({
 
     if (!isFull && includeDiagnostics) void refreshDiagnostics(nextOrigin);
   }, [prefill, onConsumePrefill, includeDiagnostics, refreshDiagnostics, markDraftChanged]);
-
-  // Consume one-shot lossless handoff draft from the quick feedback popover.
-  useEffect(() => {
-    if (!handoff || handoff.seq <= consumedHandoffSeqRef.current) return;
-    consumedHandoffSeqRef.current = handoff.seq;
-    onConsumeHandoff?.(handoff.seq);
-
-    const { draft } = handoff;
-    const isSubmittingOldDraft = submittingRef.current;
-    submittedSuccessRef.current = false;
-    setCategory(draft.category);
-    setPublishPublicIssue(Boolean(draft.publishPublicIssue));
-    setOriginPageId(draft.originPageId);
-    setOriginLocked(draft.originPageId !== "unknown");
-
-    const incomingDesc = draft.description;
-    if (isSubmittingOldDraft) {
-      // Old draft A is currently submitting in flight: keep new handoff B cleanly isolated
-      // without merging A's text into B so A's late receipt never clears or contaminates B.
-      descriptionRef.current = incomingDesc;
-      setDescription(incomingDesc);
-    } else if (incomingDesc.trim().length > 0) {
-      const existingDesc = descriptionRef.current;
-      if (existingDesc.trim().length === 0 || existingDesc.trim() === incomingDesc.trim()) {
-        descriptionRef.current = incomingDesc;
-        setDescription(incomingDesc);
-      } else {
-        const mergedDesc = `${incomingDesc.trimEnd()}\n\n---\n${existingDesc.trimStart()}`;
-        descriptionRef.current = mergedDesc;
-        setDescription(mergedDesc);
-        toast.push({
-          id: "feedback-handoff-merged",
-          tone: "info",
-          title: tr("sky.feedback.handoffMergedTitle", "已保留原有草稿并合并浮窗内容"),
-          text: tr(
-            "sky.feedback.handoffMergedDesc",
-            "快速反馈浮窗中的文字已置于顶部，完整页原有未提交草稿保留在分隔线下方。",
-          ),
-        });
-      }
-    }
-
-    setSubmitSuccess(null);
-    setSubmittedPublicOptIn(false);
-    setExportSuccess(null);
-    setCopiedTicket(false);
-    setShotNotice("");
-    setDescError("");
-    setContactError("");
-    markDraftChanged();
-    scrollContainerRef.current?.scrollTo({ top: 0 });
-
-    // Always refresh or clear prior captureWarn according to this handoff's latest state.
-    setCaptureWarnState(
-      draft.screenshotRemoved && draft.attachments.length === 0
-        ? null
-        : parseCaptureWarn(draft.captureWarn),
-    );
-
-    // Synchronously enqueue valid handoff attachments so immediate submit/export always carries them;
-    // then backfill pixel dimensions asynchronously only for matching still-present items.
-    const baseAttachments = isSubmittingOldDraft ? [] : attachmentsRef.current;
-    const existingUrls = new Set(baseAttachments.map((item) => item.dataUrl));
-    const seenIncoming = new Set<string>();
-    const uniqueIncoming: FeedbackAttachmentItem[] = [];
-    for (const input of draft.attachments) {
-      if (!isValidAttachmentInput(input)) continue;
-      if (existingUrls.has(input.dataUrl) || seenIncoming.has(input.dataUrl)) continue;
-      seenIncoming.add(input.dataUrl);
-      uniqueIncoming.push({
-        name: input.name || "screenshot.png",
-        mimeType: input.mimeType,
-        dataUrl: input.dataUrl,
-        id: makeId(),
-        width: 0,
-        height: 0,
-        byteSize: estimateDataUrlBytes(input.dataUrl),
-        captured: true,
-        redacted: false,
-      });
-    }
-
-    if (isSubmittingOldDraft || uniqueIncoming.length > 0) {
-      const combined = [...uniqueIncoming, ...baseAttachments];
-      const capped = combined.slice(0, MAX_FEEDBACK_ATTACHMENTS);
-      attachmentsRef.current = capped;
-      setAttachments(capped);
-      if (combined.length > MAX_FEEDBACK_ATTACHMENTS) {
-        setShotNotice(
-          tr("sky.feedback.shotLimitWarn", "最多只能附带 4 张截图，请先移除部分附件后再添加。"),
-        );
-      }
-
-      const keptIds = new Set(capped.map((item) => item.id));
-      for (const item of uniqueIncoming) {
-        if (!keptIds.has(item.id)) continue;
-        void loadHtmlImage(item.dataUrl)
-          .then((img) => {
-            if (!mountedRef.current || !img.naturalWidth || !img.naturalHeight) return;
-            setAttachments((prev) => {
-              const idx = prev.findIndex((entry) => entry.id === item.id && entry.dataUrl === item.dataUrl);
-              if (idx < 0) return prev;
-              const target = prev[idx]!;
-              if (target.width === img.naturalWidth && target.height === img.naturalHeight) return prev;
-              const next = prev.slice();
-              next[idx] = { ...target, width: img.naturalWidth, height: img.naturalHeight };
-              attachmentsRef.current = next;
-              return next;
-            });
-          })
-          .catch(() => undefined);
-      }
-    }
-
-    if (includeDiagnostics) void refreshDiagnostics(draft.originPageId);
-  }, [handoff, onConsumeHandoff, includeDiagnostics, refreshDiagnostics, markDraftChanged, toast]);
 
   // Page-level clipboard paste (⌘V / Ctrl+V) for screenshots.
   useEffect(() => {

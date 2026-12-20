@@ -188,7 +188,7 @@ test("formatVortexError maps standard VortexError codes, Zod issues, and domain 
   });
   const formattedZod = formatVortexError(zodErr);
   assert.match(formattedZod, /参数无效/);
-  assert.match(formattedZod, /name: Required；rootPath: Must be absolute/);
+  assert.match(formattedZod, /name: 必填项不能为空；rootPath: Must be absolute/);
 
   const precond = failedPrecondition("Unconfirmed", { code: "GATEWAY_UNCONFIRMED" });
   assert.equal(
@@ -372,7 +372,7 @@ test("createShellUiBridge uses setPreferencesEnvelope to restore error code/deta
           error: {
             code: "INVALID_ARGUMENT",
             message: "Default workspaces directory cannot use a protected folder.",
-            details: { userFacing: true, reason: "protected_path" },
+            details: { code: "DEFAULT_WORKSPACES_DIR_INVALID", reason: "protected_path" },
           },
         };
       }
@@ -391,8 +391,9 @@ test("createShellUiBridge uses setPreferencesEnvelope to restore error code/deta
     (err: unknown) => {
       const e = err as Error & { code?: string; details?: Record<string, unknown> };
       assert.equal(e.code, "INVALID_ARGUMENT");
+      assert.equal(e.details?.code, "DEFAULT_WORKSPACES_DIR_INVALID");
       assert.equal(e.details?.reason, "protected_path");
-      assert.equal(e.details?.userFacing, true);
+      assert.equal(e.details?.userFacing, undefined);
       return true;
     },
   );

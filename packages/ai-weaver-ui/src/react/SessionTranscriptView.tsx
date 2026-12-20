@@ -170,9 +170,106 @@ export function summarizeToolGroup(messages: readonly HarnessMessage[]): ToolGro
   };
 }
 
+export interface PartActivityGroupSegment {
+  readonly kind: "activity-group";
+  readonly startIndex: number;
+  readonly items: ReadonlyArray<{ readonly index: number; readonly part: HarnessMessagePart }>;
+  readonly toolCount: number;
+  readonly completedToolCount: number;
+  readonly runningToolCount: number;
+  readonly reasoningCount: number;
+  readonly patchCount: number;
+  readonly fileCount: number;
+  readonly errorCount: number;
+  readonly toolCounts: ReadonlyArray<{ readonly name: string; readonly count: number }>;
+}
+
+export type MessagePartSegment =
+  | { readonly kind: "part"; readonly index: number; readonly part: HarnessMessagePart }
+  | PartActivityGroupSegment;
+
 /**
- * Pure O(N) grouping of adjacent tool/reasoning-only assistant messages (`>= 2`).
- * Single items stay unwrapped; text/notice/user/system messages split immediately.
+ * Pure O(N) part-level segmentation for a single message or live turn:
+ * any contiguous activity run (`tool`/`reasoning`/`patch`/`file`) with `>= 2` tool calls
+ * collapses into a single expandable summary bar, whether followed by text or still streaming.
+ */
+export function segmentMessageParts(parts: readonly HarnessMessagePart[]): MessagePartSegment[] {
+  const out: MessagePartSegment[] = [];
+  let run: Array<{ readonly index: number; readonly part: HarnessMessagePart }> = [];
+
+  const flush = () => {
+    if (run.length === 0) return;
+    let toolCount = 0;
+    let completedToolCount = 0;
+    let runningToolCount = 0;
+    let reasoningCount = 0;
+    let patchCount = 0;
+    let fileCount = 0;
+    let errorCount = 0;
+    const freq = new Map<string, number>();
+
+    for (const { part } of run) {
+      if (part.type === "tool") {
+        toolCount += 1;
+        const status = part.status ?? "completed";
+        if (status === "completed") completedToolCount += 1;
+        else if (status === "running" || status === "pending") runningToolCount += 1;
+        else if (status === "error") errorCount += 1;
+        const name = (part.name || "tool").trim() || "tool";
+        freq.set(name, (freq.get(name) ?? 0) + 1);
+      } else if (part.type === "reasoning") {
+        reasoningCount += 1;
+      } else if (part.type === "patch") {
+        patchCount += 1;
+      } else if (part.type === "file") {
+        fileCount += 1;
+      }
+    }
+
+    if (toolCount >= 2) {
+      const toolCounts = [...freq.entries()]
+        .map(([name, count]) => ({ name, count }))
+        .sort((a, b) => b.count - a.count);
+      out.push({
+        kind: "activity-group",
+        startIndex: run[0]!.index,
+        items: run,
+        toolCount,
+        completedToolCount,
+        runningToolCount,
+        reasoningCount,
+        patchCount,
+        fileCount,
+        errorCount,
+        toolCounts,
+      });
+    } else {
+      for (const item of run) {
+        out.push({ kind: "part", index: item.index, part: item.part });
+      }
+    }
+    run = [];
+  };
+
+  for (let index = 0; index < parts.length; index += 1) {
+    const part = parts[index]!;
+    if (part.type === "notice" || (part.type === "text" && part.text.trim().length > 0)) {
+      flush();
+      out.push({ kind: "part", index, part });
+    } else if (part.type === "text") {
+      // Whitespace-only text parts do not break a contiguous tool run.
+      if (run.length === 0) out.push({ kind: "part", index, part });
+    } else {
+      run.push({ index, part });
+    }
+  }
+  flush();
+  return out;
+}
+
+/**
+ * Pure O(N) grouping of adjacent tool/reasoning-only assistant messages (`>= 2`),
+ * or a single pure-activity assistant message containing `>= 2` tool calls.
  * Group keys anchor to the first message's id so `onLoadOlder` never shifts state.
  */
 export function groupTranscriptMessages(messages: readonly HarnessMessage[]): TranscriptRenderItem[] {
@@ -181,14 +278,15 @@ export function groupTranscriptMessages(messages: readonly HarnessMessage[]): Tr
 
   const flush = () => {
     if (run.length === 0) return;
-    if (run.length === 1) {
+    const summary = summarizeToolGroup(run);
+    if (run.length === 1 && summary.toolCount < 2) {
       out.push({ kind: "message", key: run[0].id, message: run[0] });
     } else {
       out.push({
         kind: "tool-group",
         key: run[0].id,
         messages: run,
-        summary: summarizeToolGroup(run),
+        summary,
       });
     }
     run = [];
@@ -351,137 +449,270 @@ interface PartRendererProps {
   parts: readonly HarnessMessagePart[];
   openFolds: ReadonlySet<string>;
   onToggleFold: (messageId: string, key: string, open: boolean) => void;
+  isLive?: boolean;
+  disablePartGrouping?: boolean;
 }
 
-function MessageParts({ messageId, parts, openFolds, onToggleFold }: PartRendererProps) {
-  useUiLocale();
-  return (
-    <>
-      {parts.map((part, idx) => {
-        const foldKey = transcriptFoldKey(messageId, part, idx);
-        if (part.type === "text") {
-          return (
-            <MarkdownContent
-              key={foldKey}
-              text={part.text}
-              variant="chat"
-              className="spt-text"
-            />
-          );
-        }
-        if (part.type === "reasoning") {
-          const open = openFolds.has(foldKey);
-          return (
-            <div
-              key={foldKey}
-              className="spt-reasoning"
-              data-open={open ? "true" : "false"}
-            >
-              <button
-                type="button"
-                className="spt-fold-btn"
-                aria-expanded={open}
-                onClick={() => onToggleFold(messageId, foldKey, !open)}
-              >
-                <svg
-                  className="sp-fold-chevron"
-                  data-open={open ? "true" : "false"}
-                  viewBox="0 0 16 16"
-                  fill="none"
-                  stroke="currentColor"
-                  strokeWidth="1.7"
-                  strokeLinecap="round"
-                  strokeLinejoin="round"
-                  aria-hidden="true"
-                >
-                  <path d="M6 3.5 10.5 8 6 12.5" />
-                </svg>
-                <span>{tr("shared.transcript.reasoning", "思考过程")}</span>
-              </button>
-              <AnimatedCollapse open={open} unmountOnExit>
-                <p>{part.text}</p>
-              </AnimatedCollapse>
-            </div>
-          );
-        }
-        if (part.type === "tool") {
-          const status = part.status ?? "completed";
-          const open = openFolds.has(foldKey);
-          const hasBody = Boolean(part.input || part.output);
-          return (
-            <div
-              key={foldKey}
-              className="spt-tool"
-              data-open={open ? "true" : "false"}
-            >
-              <button
-                type="button"
-                className="spt-fold-btn"
-                aria-expanded={open}
-                onClick={() => onToggleFold(messageId, foldKey, !open)}
-              >
-                <svg
-                  className="sp-fold-chevron"
-                  data-open={open ? "true" : "false"}
-                  viewBox="0 0 16 16"
-                  fill="none"
-                  stroke="currentColor"
-                  strokeWidth="1.7"
-                  strokeLinecap="round"
-                  strokeLinejoin="round"
-                  aria-hidden="true"
-                >
-                  <path d="M6 3.5 10.5 8 6 12.5" />
-                </svg>
-                <span className="spt-tool-icon" aria-hidden="true">⚙</span>
-                <span className="spt-tool-name" title={part.name}>{part.name}</span>
-                {part.title && <span className="spt-tool-title">{part.title}</span>}
-                <span className={`spt-tool-status ${status}`}>
-                  {tr(`shared.transcript.status.${status}`, TOOL_STATUS_LABELS[status])}
-                </span>
-              </button>
-              {hasBody && (
-                <AnimatedCollapse open={open} unmountOnExit>
-                  <div className="spt-tool-body">
-                    {part.input && (
-                      <div>
-                        <div className="spt-tool-label">{tr("shared.transcript.toolInput", "输入")}</div>
-                        <pre className="spt-code">{part.input}</pre>
-                      </div>
-                    )}
-                    {part.output && (
-                      <div>
-                        <div className="spt-tool-label">{tr("shared.transcript.toolOutput", "输出")}</div>
-                        <pre className="spt-code">{part.output}</pre>
-                      </div>
-                    )}
-                  </div>
-                </AnimatedCollapse>
+function renderSinglePart(
+  messageId: string,
+  part: HarnessMessagePart,
+  idx: number,
+  openFolds: ReadonlySet<string>,
+  onToggleFold: (messageId: string, key: string, open: boolean) => void,
+): ReactNode {
+  const foldKey = transcriptFoldKey(messageId, part, idx);
+  if (part.type === "text") {
+    return (
+      <MarkdownContent
+        key={foldKey}
+        text={part.text}
+        variant="chat"
+        className="spt-text"
+      />
+    );
+  }
+  if (part.type === "reasoning") {
+    const open = openFolds.has(foldKey);
+    return (
+      <div
+        key={foldKey}
+        className="spt-reasoning"
+        data-open={open ? "true" : "false"}
+      >
+        <button
+          type="button"
+          className="spt-fold-btn"
+          aria-expanded={open}
+          onClick={() => onToggleFold(messageId, foldKey, !open)}
+        >
+          <svg
+            className="sp-fold-chevron"
+            data-open={open ? "true" : "false"}
+            viewBox="0 0 16 16"
+            fill="none"
+            stroke="currentColor"
+            strokeWidth="1.7"
+            strokeLinecap="round"
+            strokeLinejoin="round"
+            aria-hidden="true"
+          >
+            <path d="M6 3.5 10.5 8 6 12.5" />
+          </svg>
+          <span>{tr("shared.transcript.reasoning", "思考过程")}</span>
+        </button>
+        <AnimatedCollapse open={open} unmountOnExit>
+          <p>{part.text}</p>
+        </AnimatedCollapse>
+      </div>
+    );
+  }
+  if (part.type === "tool") {
+    const status = part.status ?? "completed";
+    const open = openFolds.has(foldKey);
+    const hasBody = Boolean(part.input || part.output);
+    return (
+      <div
+        key={foldKey}
+        className="spt-tool"
+        data-open={open ? "true" : "false"}
+      >
+        <button
+          type="button"
+          className="spt-fold-btn"
+          aria-expanded={open}
+          onClick={() => onToggleFold(messageId, foldKey, !open)}
+        >
+          <svg
+            className="sp-fold-chevron"
+            data-open={open ? "true" : "false"}
+            viewBox="0 0 16 16"
+            fill="none"
+            stroke="currentColor"
+            strokeWidth="1.7"
+            strokeLinecap="round"
+            strokeLinejoin="round"
+            aria-hidden="true"
+          >
+            <path d="M6 3.5 10.5 8 6 12.5" />
+          </svg>
+          <span className="spt-tool-icon" aria-hidden="true">⚙</span>
+          <span className="spt-tool-name" title={part.name}>{part.name}</span>
+          {part.title && <span className="spt-tool-title">{part.title}</span>}
+          <span className={`spt-tool-status ${status}`}>
+            {tr(`shared.transcript.status.${status}`, TOOL_STATUS_LABELS[status])}
+          </span>
+        </button>
+        {hasBody && (
+          <AnimatedCollapse open={open} unmountOnExit>
+            <div className="spt-tool-body">
+              {part.input && (
+                <div>
+                  <div className="spt-tool-label">{tr("shared.transcript.toolInput", "输入")}</div>
+                  <pre className="spt-code">{part.input}</pre>
+                </div>
+              )}
+              {part.output && (
+                <div>
+                  <div className="spt-tool-label">{tr("shared.transcript.toolOutput", "输出")}</div>
+                  <pre className="spt-code">{part.output}</pre>
+                </div>
               )}
             </div>
-          );
-        }
-        if (part.type === "patch") {
-          return (
-            <div key={foldKey} className="spt-file">
-              {tr("shared.transcript.patch", "改动")}{tr("shared.transcript.separator", "：")}{part.files.join("、")}
-            </div>
-          );
-        }
-        if (part.type === "file") {
-          return (
-            <div key={foldKey} className="spt-file">
-              {tr("shared.transcript.file", "附件")}{tr("shared.transcript.separator", "：")}{part.filename ?? part.mimeType ?? tr("shared.transcript.file", "文件")}
-            </div>
-          );
-        }
-        return (
-          <div key={foldKey} className="spt-notice" data-level={part.level ?? "warn"}>
-            <span>{part.text}</span>
-            {part.code && <span className="spt-notice-code">{part.code}</span>}
-          </div>
-        );
-      })}
+          </AnimatedCollapse>
+        )}
+      </div>
+    );
+  }
+  if (part.type === "patch") {
+    return (
+      <div key={foldKey} className="spt-file">
+        {tr("shared.transcript.patch", "改动")}{tr("shared.transcript.separator", "：")}{part.files.join("、")}
+      </div>
+    );
+  }
+  if (part.type === "file") {
+    return (
+      <div key={foldKey} className="spt-file">
+        {tr("shared.transcript.file", "附件")}{tr("shared.transcript.separator", "：")}{part.filename ?? part.mimeType ?? tr("shared.transcript.file", "文件")}
+      </div>
+    );
+  }
+  return (
+    <div key={foldKey} className="spt-notice" data-level={part.level ?? "warn"}>
+      <span>{part.text}</span>
+      {part.code && <span className="spt-notice-code">{part.code}</span>}
+    </div>
+  );
+}
+
+function PartActivityGroup({
+  messageId,
+  segment,
+  isLive,
+  openFolds,
+  onToggleFold,
+}: {
+  messageId: string;
+  segment: PartActivityGroupSegment;
+  isLive: boolean;
+  openFolds: ReadonlySet<string>;
+  onToggleFold: (messageId: string, key: string, open: boolean) => void;
+}) {
+  useUiLocale();
+  const panelId = useId();
+  const foldKey = `${messageId}:part-group:${segment.startIndex}`;
+  const open = openFolds.has(foldKey);
+  const running = isLive && segment.runningToolCount > 0;
+  const hasError = segment.errorCount > 0;
+  const headline = running
+    ? tr("shared.transcript.toolGroupRunning", "正在调用工具（已完成 {done} / 共 {total} 个）", {
+        done: segment.completedToolCount,
+        total: segment.toolCount,
+      })
+    : tr("shared.transcript.toolGroupTools", "已调用 {count} 个工具", {
+        count: segment.toolCount,
+      });
+  const detail = formatGroupDetail({
+    messageCount: 1,
+    toolCount: segment.toolCount,
+    reasoningCount: segment.reasoningCount,
+    patchCount: segment.patchCount,
+    fileCount: segment.fileCount,
+    errorCount: segment.errorCount,
+    toolCounts: segment.toolCounts,
+  });
+
+  return (
+    <div
+      className="spt-tool-group spt-tool-group--inline"
+      data-open={open ? "true" : "false"}
+      data-has-error={hasError ? "true" : undefined}
+      data-part-group-key={foldKey}
+    >
+      <button
+        type="button"
+        className="spt-tool-group-btn"
+        aria-expanded={open}
+        aria-controls={panelId}
+        onClick={() => onToggleFold(messageId, foldKey, !open)}
+      >
+        <svg
+          className="sp-fold-chevron"
+          data-open={open ? "true" : "false"}
+          viewBox="0 0 16 16"
+          fill="none"
+          stroke="currentColor"
+          strokeWidth="1.7"
+          strokeLinecap="round"
+          strokeLinejoin="round"
+          aria-hidden="true"
+        >
+          <path d="M6 3.5 10.5 8 6 12.5" />
+        </svg>
+        <span className="spt-tool-icon" aria-hidden="true">⚙</span>
+        <span className="spt-tool-group-main">
+          <span className="spt-tool-group-title">{headline}</span>
+          <span className="spt-tool-group-detail" title={detail.full}>
+            {detail.short}
+          </span>
+        </span>
+        <span className="spt-tool-group-end">
+          {hasError && (
+            <span className="spt-tool-group-err" data-tool-group-error="">
+              {tr("shared.transcript.toolGroupError", "{count} 项失败", { count: segment.errorCount })}
+            </span>
+          )}
+          <span className="spt-tool-group-action">
+            {open
+              ? tr("shared.transcript.toolGroupCollapse", "收起")
+              : tr("shared.transcript.toolGroupExpandView", "展开查看")}
+          </span>
+        </span>
+      </button>
+      <AnimatedCollapse open={open} unmountOnExit>
+        <div id={panelId} className="spt-tool-group-list">
+          {segment.items.map(({ index, part }) =>
+            renderSinglePart(messageId, part, index, openFolds, onToggleFold),
+          )}
+        </div>
+      </AnimatedCollapse>
+    </div>
+  );
+}
+
+function MessageParts({
+  messageId,
+  parts,
+  openFolds,
+  onToggleFold,
+  isLive = false,
+  disablePartGrouping = false,
+}: PartRendererProps) {
+  useUiLocale();
+  if (disablePartGrouping) {
+    return (
+      <>
+        {parts.map((part, idx) => renderSinglePart(messageId, part, idx, openFolds, onToggleFold))}
+      </>
+    );
+  }
+  const segments = segmentMessageParts(parts);
+  return (
+    <>
+      {segments.map((segment) =>
+        segment.kind === "activity-group" ? (
+          <PartActivityGroup
+            key={`${messageId}:part-group:${segment.startIndex}`}
+            messageId={messageId}
+            segment={segment}
+            isLive={isLive}
+            openFolds={openFolds}
+            onToggleFold={onToggleFold}
+          />
+        ) : (
+          renderSinglePart(messageId, segment.part, segment.index, openFolds, onToggleFold)
+        ),
+      )}
     </>
   );
 }
@@ -683,7 +914,7 @@ function formatGroupTimeRange(
 
 function formatGroupHeadline(summary: ToolGroupSummary): string {
   if (summary.toolCount > 0 && summary.reasoningCount > 0) {
-    const tools = tr("shared.transcript.toolGroupTools", "执行 {count} 次工具调用", {
+    const tools = tr("shared.transcript.toolGroupTools", "已调用 {count} 个工具", {
       count: summary.toolCount,
     });
     const reasoning = tr("shared.transcript.toolGroupReasoningStep", "{count} 段思考", {
@@ -692,7 +923,7 @@ function formatGroupHeadline(summary: ToolGroupSummary): string {
     return `${tools} · ${reasoning}`;
   }
   if (summary.toolCount > 0) {
-    return tr("shared.transcript.toolGroupTools", "执行 {count} 次工具调用", {
+    return tr("shared.transcript.toolGroupTools", "已调用 {count} 个工具", {
       count: summary.toolCount,
     });
   }
@@ -827,6 +1058,7 @@ const TranscriptToolGroupRow = memo(function TranscriptToolGroupRow({
                     parts={message.parts}
                     openFolds={openFoldsByMessage[message.id] ?? EMPTY_FOLDS}
                     onToggleFold={onToggleFold}
+                    disablePartGrouping
                   />
                 </div>
               );
@@ -932,6 +1164,7 @@ export function SessionTranscriptView({
           parts={liveTurn.parts}
           openFolds={openFoldsByMessage[liveTurn.messageId] ?? EMPTY_FOLDS}
           onToggleFold={toggleFold}
+          isLive={liveTurn.status !== "error"}
         />
       )}
     </TranscriptMessage>

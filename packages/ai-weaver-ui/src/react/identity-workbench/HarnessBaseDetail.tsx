@@ -137,7 +137,7 @@ export function resolveDesktopLoginCardMeta(
     return {
       key: "changed",
       tone: "waiting",
-      label: tr("shared.identity.desktopStateChanged", "入口已变更 · 待重签"),
+      label: tr("shared.identity.desktopStateChanged", "程序已更新，请重新确认"),
     };
   }
   if (status.key === "pending") {

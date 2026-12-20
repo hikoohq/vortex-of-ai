@@ -4,11 +4,6 @@ import { SKY_IPC } from "./channels.js";
 import { guardNavigation, sameDocument } from "./ipc.js";
 import type { PreferencesStore } from "./preferences.js";
 import type { StaticProtocolRegistry } from "./protocol.js";
-import {
-  QUICK_FEEDBACK_OPEN_EVENT,
-  type QuickFeedbackOverlaySession,
-  type ShellQuickFeedbackAnchor,
-} from "./quick-feedback-contract.js";
 import type { EmbeddedViewManager, ShellOverlayLayer } from "./views.js";
 
 export type ManagedOverlayLayer = ShellOverlayLayer;
@@ -20,11 +15,10 @@ export interface ShellOverlayAnchor {
 
 export interface ShellOverlayState {
   notificationOpen: boolean;
+  notificationAvailable: boolean;
   terminalOpen: boolean;
   evaluationOpen: boolean;
   marketPublishOpen: boolean;
-  quickFeedbackOpen: boolean;
-  quickFeedbackAvailable: boolean;
 }
 
 export interface EvaluationOverlayDocument {
@@ -39,19 +33,11 @@ export const DEFAULT_TERMINAL_RATIO = 0.38;
 export const MIN_TERMINAL_RATIO = 0.2;
 export const MAX_TERMINAL_RATIO = 0.68;
 export const MIN_TERMINAL_HEIGHT_PX = 180;
-export const BELL_TOGGLE_DEBOUNCE_MS = 200;
-export const QUICK_FEEDBACK_CARD_WIDTH = 388;
-export const QUICK_FEEDBACK_DEFAULT_CONTENT_HEIGHT = 468;
-export const QUICK_FEEDBACK_MIN_VIEW_HEIGHT = 240;
-export const QUICK_FEEDBACK_MAX_VIEW_HEIGHT = 580;
-export const QUICK_FEEDBACK_GUTTER = Object.freeze({ x: 10, top: 8, bottom: 14 });
-export const QUICK_FEEDBACK_EDGE_PAD = 4;
-export const QUICK_FEEDBACK_ANCHOR_GAP = 8;
+export const BELL_TOGGLE_DEBOUNCE_MS = 320;
 
 const OVERLAY_HTML: Partial<Record<ManagedOverlayLayer, string>> = {
   "terminal-drawer": "terminal-drawer.html",
   "notification-center": "notification-center.html",
-  "quick-feedback": "quick-feedback.html",
 };
 
 export function computeEvaluationDrawerBounds(stage: EmbeddedViewBounds): EmbeddedViewBounds {
@@ -105,52 +91,6 @@ export function computeNotificationBounds(
   return { x, y, width: Math.round(width), height: Math.round(height) };
 }
 
-export function computeQuickFeedbackBounds(
-  windowBounds: { width: number; height: number },
-  stage: EmbeddedViewBounds,
-  anchor?: ShellQuickFeedbackAnchor,
-  preferredContentHeight = QUICK_FEEDBACK_DEFAULT_CONTENT_HEIGHT,
-): EmbeddedViewBounds {
-  const pad = QUICK_FEEDBACK_EDGE_PAD;
-  const gap = QUICK_FEEDBACK_ANCHOR_GAP;
-  const { x: gx, top: gt, bottom: gb } = QUICK_FEEDBACK_GUTTER;
-  const minHeight = QUICK_FEEDBACK_MIN_VIEW_HEIGHT;
-  const maxHeight = QUICK_FEEDBACK_MAX_VIEW_HEIGHT;
-  const width = Math.min(QUICK_FEEDBACK_CARD_WIDTH + 2 * gx, Math.max(260, windowBounds.width - 2 * pad));
-  const topFloor = Math.max(pad, Math.min(Math.round(stage.y), windowBounds.height - minHeight - pad));
-  const rawHeight = Math.round(preferredContentHeight + gt + gb);
-  const height = clamp(rawHeight, minHeight, Math.max(minHeight, Math.min(maxHeight, windowBounds.height - topFloor - pad)));
-  const maxX = Math.max(pad, windowBounds.width - width - pad);
-  const maxY = Math.max(topFloor, windowBounds.height - height - pad);
-
-  if (anchor && [anchor.left, anchor.top, anchor.right, anchor.bottom].every(Number.isFinite)) {
-    const leftX = Math.round(anchor.left - gap - (width - gx));
-    if (leftX >= pad) {
-      return {
-        x: clamp(leftX, pad, maxX),
-        y: clamp(Math.round(anchor.bottom + gb - height), topFloor, maxY),
-        width,
-        height,
-      };
-    }
-    const availAbove = Math.max(minHeight, Math.round(anchor.top - gap - topFloor + gb));
-    const heightAbove = clamp(rawHeight, minHeight, Math.max(minHeight, Math.min(maxHeight, availAbove, windowBounds.height - 2 * pad)));
-    return {
-      x: clamp(Math.round(anchor.right + gx - width), pad, maxX),
-      y: clamp(Math.round(anchor.top - gap - heightAbove + gb), topFloor, Math.max(pad, windowBounds.height - heightAbove - pad)),
-      width,
-      height: heightAbove,
-    };
-  }
-
-  return {
-    x: clamp(Math.round(stage.x + stage.width - width - pad), pad, maxX),
-    y: clamp(Math.round(stage.y + stage.height - height - pad), topFloor, maxY),
-    width,
-    height,
-  };
-}
-
 interface OverlaySlot {
   layer: ManagedOverlayLayer;
   view: WebContentsView;
@@ -168,7 +108,6 @@ export interface ShellOverlayViewsOptions {
   homeArguments: readonly string[];
   initialPrefsArg?: () => string;
   WebContentsView: typeof WebContentsView;
-  hasQuickFeedbackOverlay?: boolean;
   resolveEvaluationDocument?: () => Promise<EvaluationOverlayDocument | undefined>;
   resolveMarketPublishDocument?: () => Promise<EvaluationOverlayDocument | undefined>;
   bindOverlayView: (view: WebContentsView, url: URL, layer: ManagedOverlayLayer, meta?: unknown) => void;
@@ -181,11 +120,10 @@ export class ShellOverlayViewsController {
   private readonly now: () => number;
   private stageBounds?: EmbeddedViewBounds;
   private notificationAnchor?: ShellOverlayAnchor;
-  private quickFeedbackAnchor?: ShellQuickFeedbackAnchor;
-  private quickFeedbackHeight?: number;
   private terminalRatio = DEFAULT_TERMINAL_RATIO;
   private terminalDrag?: { startScreenY: number; startHeight: number };
   private notificationOpen = false;
+  private notificationFailed = false;
   private terminalOpen = false;
   private evaluationOpen = false;
   private evaluationRequest: EvaluationOverlayRequest | null = null;
@@ -193,15 +131,10 @@ export class ShellOverlayViewsController {
   private marketPublishOpen = false;
   private marketPublishRequest: MarketPublishOverlayRequest | null = null;
   private marketPublishOpenSeq = 0;
-  private quickFeedbackOpen = false;
-  private quickFeedbackSession: QuickFeedbackOverlaySession | null = null;
-  private quickFeedbackFailed = false;
-  private quickFeedbackTemporarilyHidden = false;
   private modalSuspended = false;
   private restoreTerminalAfterModal = false;
   private restoreEvaluationAfterModal = false;
   private restoreMarketPublishAfterModal = false;
-  private restoreQuickFeedbackAfterModal = false;
   private notificationClosedAt = 0;
   private disposed = false;
 
@@ -209,14 +142,17 @@ export class ShellOverlayViewsController {
     this.now = options.now ?? Date.now;
   }
 
+  isNotificationAvailable(): boolean {
+    return !this.notificationFailed && !this.disposed;
+  }
+
   getState(): ShellOverlayState {
     return {
       notificationOpen: this.notificationOpen,
+      notificationAvailable: this.isNotificationAvailable(),
       terminalOpen: this.terminalOpen,
       evaluationOpen: this.evaluationOpen,
       marketPublishOpen: this.marketPublishOpen,
-      quickFeedbackOpen: this.quickFeedbackOpen,
-      quickFeedbackAvailable: this.isQuickFeedbackAvailable(),
     };
   }
 
@@ -231,18 +167,6 @@ export class ShellOverlayViewsController {
     return {
       open: this.marketPublishOpen,
       request: this.marketPublishRequest,
-    };
-  }
-
-  isQuickFeedbackAvailable(): boolean {
-    return Boolean(this.options.hasQuickFeedbackOverlay && !this.quickFeedbackFailed && !this.disposed);
-  }
-
-  getQuickFeedbackState(): { available: boolean; open: boolean; session: QuickFeedbackOverlaySession | null } {
-    return {
-      available: this.isQuickFeedbackAvailable(),
-      open: this.quickFeedbackOpen,
-      session: this.quickFeedbackSession,
     };
   }
 
@@ -287,8 +211,6 @@ export class ShellOverlayViewsController {
   syncLayout(params: {
     stageBounds?: EmbeddedViewBounds;
     notificationAnchor?: ShellOverlayAnchor;
-    quickFeedbackAnchor?: ShellQuickFeedbackAnchor;
-    quickFeedbackHeight?: number;
     terminalRatio?: number;
   }): void {
     if (params.stageBounds) {
@@ -303,15 +225,6 @@ export class ShellOverlayViewsController {
         this.notificationAnchor = { right, bottom };
       }
     }
-    if (params.quickFeedbackAnchor) {
-      const { left, top, right, bottom } = params.quickFeedbackAnchor;
-      if ([left, top, right, bottom].every(Number.isFinite)) {
-        this.quickFeedbackAnchor = { left, top, right, bottom };
-      }
-    }
-    if (typeof params.quickFeedbackHeight === "number" && Number.isFinite(params.quickFeedbackHeight) && params.quickFeedbackHeight > 0) {
-      this.quickFeedbackHeight = params.quickFeedbackHeight;
-    }
     if (typeof params.terminalRatio === "number" && Number.isFinite(params.terminalRatio)) {
       this.terminalRatio = clampTerminalRatio(params.terminalRatio);
     }
@@ -325,9 +238,7 @@ export class ShellOverlayViewsController {
       this.restoreTerminalAfterModal = this.terminalOpen;
       this.restoreEvaluationAfterModal = this.evaluationOpen;
       this.restoreMarketPublishAfterModal = this.marketPublishOpen;
-      this.restoreQuickFeedbackAfterModal = this.quickFeedbackOpen;
       if (this.notificationOpen) this.applyNotificationOpen(false, false);
-      if (this.quickFeedbackOpen) this.applyQuickFeedbackOpen(false);
       let stateChanged = false;
       if (this.terminalOpen) {
         this.terminalDrag = undefined;
@@ -375,14 +286,10 @@ export class ShellOverlayViewsController {
       this.restoreMarketPublishAfterModal = false;
       void this.setMarketPublish({ open: true });
     }
-    if (this.restoreQuickFeedbackAfterModal) {
-      this.restoreQuickFeedbackAfterModal = false;
-      this.setQuickFeedback({ open: true });
-    }
   }
 
   setNotification(params: { open?: boolean; toggle?: boolean }): ShellOverlayState {
-    if (this.disposed) return this.getState();
+    if (this.disposed || !this.isNotificationAvailable()) return this.getState();
     let next: boolean;
     if (params.toggle) {
       if (!this.notificationOpen && this.notificationClosedAt > 0 &&
@@ -397,40 +304,9 @@ export class ShellOverlayViewsController {
       return this.getState();
     }
     if (next && this.modalSuspended) return this.getState();
-    if (next) {
-      this.notificationClosedAt = 0;
-      if (this.quickFeedbackOpen) this.applyQuickFeedbackOpen(false);
-    }
+    if (next) this.notificationClosedAt = 0;
     this.applyNotificationOpen(next, false);
     return this.getState();
-  }
-
-  setQuickFeedback(params: { open: boolean; session?: QuickFeedbackOverlaySession }): ShellOverlayState {
-    if (this.disposed) return this.getState();
-    if (params.open) {
-      if (!this.isQuickFeedbackAvailable() || this.modalSuspended) return this.getState();
-      if (this.notificationOpen) this.applyNotificationOpen(false, false);
-      if (params.session) this.quickFeedbackSession = params.session;
-      this.applyQuickFeedbackOpen(true);
-      if (params.session) this.sendToLayer("quick-feedback", QUICK_FEEDBACK_OPEN_EVENT, params.session);
-    } else {
-      const wasOpen = this.quickFeedbackOpen;
-      this.restoreQuickFeedbackAfterModal = false;
-      this.quickFeedbackSession = null;
-      this.applyQuickFeedbackOpen(false);
-      if (wasOpen && !this.options.views.restoreFocus() && !this.options.window.isDestroyed()) {
-        this.options.window.webContents.focus();
-      }
-    }
-    return this.getState();
-  }
-
-  setQuickFeedbackTemporarilyHidden(hidden: boolean): void {
-    this.quickFeedbackTemporarilyHidden = hidden;
-    const slot = this.slots.get("quick-feedback");
-    if (!slot || !this.quickFeedbackOpen || this.modalSuspended || this.disposed || slot.view.webContents.isDestroyed()) return;
-    if (hidden) slot.view.setVisible(false);
-    else this.showQuickFeedbackSlot(slot);
   }
 
   setTerminal(params: {
@@ -598,9 +474,6 @@ export class ShellOverlayViewsController {
     } else if (layer === "market-publish-drawer" && this.marketPublishOpen) {
       this.marketPublishOpen = false;
       this.options.onStateChange(this.getState());
-    } else if (layer === "quick-feedback" && this.quickFeedbackOpen) {
-      this.quickFeedbackOpen = false;
-      this.options.onStateChange(this.getState());
     }
   }
 
@@ -641,8 +514,7 @@ export class ShellOverlayViewsController {
       if ((slot.layer === "terminal-drawer" && this.terminalOpen) ||
           (slot.layer === "evaluation-drawer" && this.evaluationOpen) ||
           (slot.layer === "market-publish-drawer" && this.marketPublishOpen) ||
-          (slot.layer === "notification-center" && this.notificationOpen) ||
-          (slot.layer === "quick-feedback" && this.quickFeedbackOpen)) {
+          (slot.layer === "notification-center" && this.notificationOpen)) {
         this.positionSlot(slot);
       }
     }
@@ -657,8 +529,6 @@ export class ShellOverlayViewsController {
     this.evaluationRequest = null;
     this.marketPublishOpen = false;
     this.marketPublishRequest = null;
-    this.quickFeedbackOpen = false;
-    this.quickFeedbackSession = null;
     for (const [layer, slot] of this.slots) {
       this.options.views.setOverlayView(layer, null);
       if (!this.options.window.isDestroyed()) {
@@ -702,40 +572,11 @@ export class ShellOverlayViewsController {
     if (changed) this.options.onStateChange(this.getState());
   }
 
-  private applyQuickFeedbackOpen(next: boolean): void {
-    const changed = next !== this.quickFeedbackOpen;
-    this.quickFeedbackOpen = next;
-    if (next) {
-      const slot = this.ensureSlot("quick-feedback");
-      this.positionSlot(slot);
-      slot.view.webContents.setBackgroundThrottling?.(false);
-      this.showQuickFeedbackSlot(slot);
-      this.sendToSlot(slot, "shell.overlay.state", this.getState());
-    } else {
-      const slot = this.slots.get("quick-feedback");
-      if (slot && !slot.view.webContents.isDestroyed()) {
-        slot.view.setVisible(false);
-        slot.view.webContents.setBackgroundThrottling?.(true);
-        this.sendToSlot(slot, "shell.overlay.state", this.getState());
-      }
-    }
-    if (changed) this.options.onStateChange(this.getState());
-  }
-
-  private showQuickFeedbackSlot(slot: OverlaySlot): void {
-    if (!slot.loaded || this.quickFeedbackTemporarilyHidden || slot.view.webContents.isDestroyed()) return;
-    slot.view.setVisible(true);
-    this.options.views.ensureOverlayOnTop();
-    slot.view.webContents.focus();
-  }
-
-  private failQuickFeedback(slot: OverlaySlot): void {
-    if (this.disposed || this.slots.get("quick-feedback") !== slot) return;
-    this.quickFeedbackFailed = true;
-    this.quickFeedbackOpen = false;
-    if (slot.loaded) this.quickFeedbackSession = null;
-    this.restoreQuickFeedbackAfterModal = false;
-    this.disposeLayer("quick-feedback");
+  private failNotification(slot: OverlaySlot): void {
+    if (this.disposed || this.slots.get("notification-center") !== slot) return;
+    this.notificationFailed = true;
+    this.notificationOpen = false;
+    this.disposeLayer("notification-center");
     this.options.onStateChange(this.getState());
   }
 
@@ -758,9 +599,7 @@ export class ShellOverlayViewsController {
       return;
     }
     const winBounds = this.options.window.getContentBounds();
-    slot.view.setBounds(slot.layer === "quick-feedback"
-      ? computeQuickFeedbackBounds(winBounds, stage, this.quickFeedbackAnchor, this.quickFeedbackHeight)
-      : computeNotificationBounds(winBounds, stage, this.notificationAnchor));
+    slot.view.setBounds(computeNotificationBounds(winBounds, stage, this.notificationAnchor));
   }
 
   private sendToSlot(slot: OverlaySlot, topic: string, payload: unknown): boolean {
@@ -811,7 +650,7 @@ export class ShellOverlayViewsController {
         preload: preloadPath,
         partition: `persist:vortex-overlay-${layer}`,
         additionalArguments: [
-          ...(layer === "quick-feedback" ? [] : homeArguments),
+          ...homeArguments,
           ...(initialPrefsArg ? [initialPrefsArg()] : []),
         ],
         contextIsolation: true,
@@ -835,16 +674,11 @@ export class ShellOverlayViewsController {
       contents.on("blur", () => {
         if (this.notificationOpen) this.applyNotificationOpen(false, true);
       });
-    } else if (layer === "quick-feedback") {
-      contents.once("render-process-gone", () => this.failQuickFeedback(slot));
+      contents.once("render-process-gone", () => this.failNotification(slot));
     }
 
     contents.once("destroyed", () => {
       if (this.slots.get(layer) === slot) {
-        if (layer === "quick-feedback") {
-          this.failQuickFeedback(slot);
-          return;
-        }
         this.slots.delete(layer);
         views.setOverlayView(layer, null);
         if (layer === "notification-center" && this.notificationOpen) {
@@ -882,9 +716,7 @@ export class ShellOverlayViewsController {
               ? this.evaluationOpen
               : layer === "market-publish-drawer"
                 ? this.marketPublishOpen
-                  : layer === "quick-feedback"
-                    ? this.quickFeedbackOpen && !this.quickFeedbackTemporarilyHidden
-                    : this.notificationOpen;
+                : this.notificationOpen;
         this.positionSlot(slot);
         view.setVisible(shouldShow);
         contents.setBackgroundThrottling?.(!shouldShow);
@@ -894,18 +726,15 @@ export class ShellOverlayViewsController {
         }
       },
       () => {
-        if (layer === "quick-feedback") {
-          this.failQuickFeedback(slot);
+        if (layer === "notification-center") {
+          this.failNotification(slot);
           return;
         }
         if (this.slots.get(layer) === slot) {
           this.slots.delete(layer);
           views.setOverlayView(layer, null);
           let stateChanged = false;
-          if (layer === "notification-center" && this.notificationOpen) {
-            this.notificationOpen = false;
-            stateChanged = true;
-          } else if (layer === "terminal-drawer" && this.terminalOpen) {
+          if (layer === "terminal-drawer" && this.terminalOpen) {
             this.terminalOpen = false;
             stateChanged = true;
           } else if (layer === "evaluation-drawer" && this.evaluationOpen) {

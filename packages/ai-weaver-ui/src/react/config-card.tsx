@@ -5,6 +5,7 @@ import { useSlidingIndicator } from "./sliding-indicator.js";
 import { SurfaceScopeProvider } from "./surface-scope.js";
 
 export {
+  AutoSaveBadge,
   computeToastSaveBarOffset,
   deepEqualSlice,
   notifyPageSaveBarLayout,
@@ -22,6 +23,7 @@ export {
   type PageSaveArmedAction,
   type PageSaveBarDirtySection,
   type PageSaveBarProps,
+  type PageSaveValidationIssue,
   type SaveBarShortcutCheckInput,
   type ToastSaveBarLike,
   type TwoClickStepResult,

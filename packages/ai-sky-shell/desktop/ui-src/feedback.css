@@ -1,210 +1,4 @@
-/* #27 Feedback page, local mosaic modal, 13-bookmark rail fit, and rail-bottom quick feedback slot (100% --sp-* tokens, HEX_COUNT=0) */
-
-/* Fixed quick feedback prompt capsule anchored at the bottom of .capability-rail (0 content overlap, 0 hex, 0 transition:all) */
-.capability-rail-footer {
-  flex: 0 0 auto;
-  position: relative;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  padding: 8px 0.45rem 6px 0.2rem;
-}
-
-.sky-rail-feedback-btn {
-  width: 100%;
-  max-width: 68px;
-  min-height: 46px;
-  padding: 6px 5px 5px;
-  margin: 0;
-  display: inline-flex;
-  flex-direction: column;
-  align-items: center;
-  justify-content: center;
-  gap: 3px;
-  border-radius: var(--sp-radius-l);
-  border: 1px solid var(--sp-line-gold);
-  background: var(--sp-seal);
-  color: var(--sp-primary-ink);
-  box-shadow: var(--bookmark-open-shadow);
-  cursor: pointer;
-  transition:
-    transform 150ms var(--sp-ease-out-fast, cubic-bezier(0.23, 1, 0.32, 1)),
-    border-color 140ms ease,
-    background-color 140ms ease,
-    color 140ms ease,
-    box-shadow 140ms ease,
-    opacity 140ms ease;
-}
-
-@media (hover: hover) and (pointer: fine) {
-  .sky-rail-feedback-btn:hover:not(:disabled) {
-    border-color: var(--sp-gold);
-    background: color-mix(in srgb, var(--sp-seal) 88%, var(--sp-ink));
-    color: var(--sp-primary-ink);
-    box-shadow: var(--sp-shadow-floating);
-    transform: translateY(-1px);
-  }
-}
-
-.sky-rail-feedback-btn:active:not(:disabled) {
-  border-color: var(--sp-focus);
-  background: color-mix(in srgb, var(--sp-seal) 82%, var(--sp-ink));
-  box-shadow: none;
-  transform: scale(0.96);
-}
-
-.sky-rail-feedback-btn.is-open,
-.sky-rail-feedback-btn[aria-expanded="true"] {
-  border-color: var(--sp-focus);
-  box-shadow: 0 0 0 3px var(--sp-focus-ring), var(--bookmark-open-shadow);
-}
-
-.sky-rail-feedback-btn:focus-visible {
-  outline: 2px solid var(--sp-focus);
-  outline-offset: 2px;
-}
-
-.sky-rail-feedback-btn:disabled {
-  opacity: 0.72;
-  cursor: progress;
-}
-
-.sky-rail-feedback-icon {
-  width: 17px;
-  height: 17px;
-  flex: none;
-  display: block;
-  pointer-events: none;
-}
-
-.sky-rail-feedback-label {
-  display: block;
-  max-width: 100%;
-  font-size: 0.6875rem;
-  font-weight: 600;
-  line-height: 1.15;
-  letter-spacing: 0.01em;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  pointer-events: none;
-}
-
-.sky-rail-feedback-btn:lang(en) .sky-rail-feedback-label {
-  font-size: 0.65rem;
-  letter-spacing: 0;
-}
-
-:root[data-sp-frame="borderless"] .capability-rail-footer {
-  padding: 7px 4px 8px;
-  border-top: 1px solid var(--sp-line);
-  background: var(--sp-paper-deep);
-}
-
-:root[data-sp-frame="borderless"] .sky-rail-feedback-btn {
-  max-width: 100%;
-  min-height: 44px;
-  padding: 5px 4px;
-  border-width: 1px;
-  border-color: var(--sp-line-gold);
-  background: var(--sp-seal);
-  color: var(--sp-primary-ink);
-  box-shadow: none;
-}
-
-:root[data-sp-frame="borderless"] .sky-rail-feedback-btn.is-open,
-:root[data-sp-frame="borderless"] .sky-rail-feedback-btn[aria-expanded="true"] {
-  border-color: var(--sp-focus);
-  box-shadow: 0 0 0 2px var(--sp-focus-ring);
-}
-
-@media (hover: hover) and (pointer: fine) {
-  :root[data-sp-frame="borderless"] .sky-rail-feedback-btn:hover:not(:disabled) {
-    border-color: var(--sp-gold);
-    background: color-mix(in srgb, var(--sp-seal) 88%, var(--sp-ink));
-    color: var(--sp-primary-ink);
-    box-shadow: none;
-    transform: translateY(-1px);
-  }
-}
-
-@media (max-width: 55rem) {
-  .capability-rail-footer {
-    padding: 7px 0.28rem 5px 0.16rem;
-  }
-  .sky-rail-feedback-btn {
-    max-width: 64px;
-    min-height: 42px;
-    padding: 5px 3px 4px;
-    gap: 2px;
-  }
-  .sky-rail-feedback-icon {
-    width: 16px;
-    height: 16px;
-  }
-  .sky-rail-feedback-label {
-    font-size: 0.625rem;
-  }
-  .sky-rail-feedback-btn:lang(en) .sky-rail-feedback-label {
-    font-size: 0.6rem;
-  }
-  :root[data-sp-frame="borderless"] .capability-rail-footer {
-    padding: 6px 4px 7px;
-  }
-  :root[data-sp-frame="borderless"] .sky-rail-feedback-btn {
-    min-height: 40px;
-    padding: 4px 3px;
-  }
-}
-
-@media (max-height: 600px) {
-  .capability-rail-footer {
-    padding-top: 6px;
-    padding-bottom: 4px;
-  }
-  .sky-rail-feedback-btn,
-  :root[data-sp-frame="borderless"] .sky-rail-feedback-btn {
-    min-height: 36px;
-    padding: 4px 3px 3px;
-    gap: 2px;
-  }
-  .sky-rail-feedback-icon {
-    width: 15px;
-    height: 15px;
-  }
-  .sky-rail-feedback-label {
-    font-size: 0.625rem;
-  }
-  :root[data-sp-frame="borderless"] .capability-rail-footer {
-    padding: 5px 4px 6px;
-  }
-}
-
-/* Preserve comfortable bookmark height on shorter windows (720px–820px) with overflow-y: auto scrolling */
-@media (max-height: 820px) {
-  .capability-tabs {
-    gap: 4px;
-    padding: 8px 0 8px;
-    scroll-padding-block: 6px;
-  }
-  .capability-tabs button {
-    min-height: clamp(2.7rem, 5.6vh, 3.35rem);
-    padding: 0.22rem 0.38rem 0.24rem 0.22rem;
-    font-size: 0.72rem;
-  }
-  .capability-tabs button .icon {
-    width: 1rem;
-    height: 1rem;
-  }
-  :root[data-sp-frame="borderless"] .capability-tabs {
-    gap: 3px;
-    padding: 5px 4px;
-  }
-  :root[data-sp-frame="borderless"] .capability-tabs button {
-    min-height: clamp(2.65rem, 5.4vh, 3.25rem);
-    padding: 0.24rem 0.16rem;
-  }
-}
+/* #27 Feedback page and local mosaic modal (100% --sp-* tokens, HEX_COUNT=0) */
 
 .hikoo-fb-scroll {
   container: hikoo-fb / inline-size;
@@ -595,7 +389,7 @@
   position: fixed;
   right: 20px;
   bottom: 20px;
-  z-index: 40;
+  z-index: var(--sp-z-header);
   display: grid;
   gap: 10px;
   width: min(560px, calc(100vw - 24px));
@@ -721,27 +515,19 @@
 
 @media (prefers-reduced-motion: reduce) {
   .hikoo-fb-pill-btn,
-  .hikoo-fb-public-toggle,
-  .sky-rail-feedback-btn {
+  .hikoo-fb-public-toggle {
     transition: none;
   }
-  .hikoo-fb-pill-btn:active,
-  .sky-rail-feedback-btn:hover:not(:disabled),
-  .sky-rail-feedback-btn:active:not(:disabled),
-  :root[data-sp-frame="borderless"] .sky-rail-feedback-btn:hover:not(:disabled) {
+  .hikoo-fb-pill-btn:active {
     transform: none;
   }
 }
 
 :root[data-sp-reduced-motion="true"] .hikoo-fb-pill-btn,
-:root[data-sp-reduced-motion="true"] .hikoo-fb-public-toggle,
-:root[data-sp-reduced-motion="true"] .sky-rail-feedback-btn {
+:root[data-sp-reduced-motion="true"] .hikoo-fb-public-toggle {
   transition: none;
 }
 
-:root[data-sp-reduced-motion="true"] .hikoo-fb-pill-btn:active,
-:root[data-sp-reduced-motion="true"] .sky-rail-feedback-btn:hover:not(:disabled),
-:root[data-sp-reduced-motion="true"] .sky-rail-feedback-btn:active:not(:disabled),
-:root[data-sp-reduced-motion="true"][data-sp-frame="borderless"] .sky-rail-feedback-btn:hover:not(:disabled) {
+:root[data-sp-reduced-motion="true"] .hikoo-fb-pill-btn:active {
   transform: none;
 }

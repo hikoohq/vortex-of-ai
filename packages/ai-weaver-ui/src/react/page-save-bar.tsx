@@ -1,8 +1,9 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { tr } from "../i18n.js";
-import { useUiBridge, useUiLocale, useUiPreferences } from "./bridge.js";
+import { useUiBridge, useUiLocale } from "./bridge.js";
 import { Button } from "./controls.js";
 import { dialogStack, ESCAPE_PRIORITY_SAVE_BAR } from "./dialog-stack.js";
+import { focusFormField } from "./inputs.js";
 import { useKeepViewAlive } from "./keep-alive.js";
 import { useSurfaceScopeActive } from "./surface-scope.js";
 
@@ -394,6 +395,36 @@ export interface PageSaveBarDirtySection {
   readonly onJump?: () => void;
 }
 
+export interface PageSaveValidationIssue {
+  /** 对应输入框 DOM id 或 [data-field-id="<fieldId>"] */
+  readonly fieldId: string;
+  /** 字段白话中文名，如 "默认工作区目录" / "镜像地址" */
+  readonly label: string;
+  /** 白话错误原因，如 "请输入以 https:// 开头的完整地址" */
+  readonly message: string;
+  /** 若字段位于子 Tab，填写对应 tabId 以自动亮红点并切过去 */
+  readonly tabId?: string;
+}
+
+export function AutoSaveBadge({
+  text,
+  className = "",
+}: {
+  text?: ReactNode;
+  className?: string;
+}) {
+  useUiLocale();
+  return (
+    <span
+      className={`sp-autosave-badge${className ? ` ${className}` : ""}`}
+      data-autosave-badge="true"
+    >
+      <span className="sp-autosave-badge-dot" aria-hidden="true" />
+      <span>{text ?? tr("shared.pageSaveBar.autoSave", "本页改动即时生效")}</span>
+    </span>
+  );
+}
+
 export interface PageSaveBarProps {
   mode?: "edit" | "create";
   dirty: boolean;
@@ -401,6 +432,10 @@ export interface PageSaveBarProps {
   canSave?: boolean;
   /** Cross-card / cross-sub-tab dirty summary (e.g. ["基础信息", "成员", "组织架构"]). */
   dirtySections?: readonly PageSaveBarDirtySection[];
+  /** Validation issues for save-time guidance: names invalid fields and jumps/focuses the first issue on Save. */
+  validationIssues?: readonly PageSaveValidationIssue[];
+  /** Called before focusing an issue whose `tabId` is set, so hidden sub-tabs activate first. */
+  onSwitchTab?: (tabId: string) => void;
   /** Clean-state or custom status copy. */
   statusText?: ReactNode;
   /** Inline validation error message when save/validation fails. */
@@ -415,15 +450,55 @@ export interface PageSaveBarProps {
   onCancel?: () => void;
   /** Any change sequence token; changing it auto-disarms two-click confirmation. */
   changeToken?: unknown;
-  /** Defaults to global `UiPreferences.confirmBeforeSave !== false` (`create` mode never requires two-click confirm). */
+  /** Default `false` (single-click save); pass `true` only if a caller explicitly wants two-click confirmation. */
   confirmBeforeSave?: boolean;
   /** Auto-disarm timeout in milliseconds (default 4000). */
   confirmTimeoutMs?: number;
   /** Enable `Cmd/Ctrl+S` shortcut (default true; gated by `SurfaceScopeActive` and `dialogStack`). */
   enableShortcut?: boolean;
-  /** Default `"always"` (persistent at bottom in edit mode to avoid layout jumps; clean state disables buttons and shows saved copy). */
+  /** Default `"dirty-only"` (hidden in clean edit state so no idle save bar lingers at bottom). */
   visibility?: "always" | "dirty-only";
   className?: string;
+}
+
+function findFieldElement(fieldId: string): HTMLElement | null {
+  if (!fieldId || typeof document === "undefined") return null;
+  const byId = typeof document.getElementById === "function" ? document.getElementById(fieldId) : null;
+  if (byId) return byId;
+  if (typeof document.querySelector === "function") {
+    const escaped =
+      typeof CSS !== "undefined" && typeof CSS.escape === "function"
+        ? CSS.escape(fieldId)
+        : fieldId.replace(/["\\]/g, "\\$&");
+    try {
+      return document.querySelector<HTMLElement>(`[data-field-id="${escaped}"]`);
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
+function markFieldInvalidAndFocus(fieldId: string): boolean {
+  const target = findFieldElement(fieldId);
+  if (!target) return false;
+  const tag = target.tagName?.toUpperCase();
+  const isControl =
+    tag === "INPUT" ||
+    tag === "TEXTAREA" ||
+    tag === "SELECT" ||
+    tag === "BUTTON";
+  const control = isControl
+    ? target
+    : target.querySelector<HTMLElement>(
+        'input:not(:disabled):not([type="hidden"]), textarea:not(:disabled), select:not(:disabled), button:not(:disabled), [tabindex]:not([tabindex="-1"])',
+      );
+  if (control) {
+    control.setAttribute("aria-invalid", "true");
+  } else {
+    target.setAttribute("aria-invalid", "true");
+  }
+  return focusFormField(control ?? target);
 }
 
 function isMacPlatform(bridgePlatform?: string): boolean {
@@ -444,6 +519,8 @@ export function PageSaveBar({
   saving = false,
   canSave = true,
   dirtySections,
+  validationIssues,
+  onSwitchTab,
   statusText,
   errorText,
   saveLabel,
@@ -455,27 +532,50 @@ export function PageSaveBar({
   onReset,
   onCancel,
   changeToken,
-  confirmBeforeSave,
+  confirmBeforeSave = false,
   confirmTimeoutMs = 4000,
   enableShortcut = true,
-  visibility = "always",
+  visibility = "dirty-only",
   className = "",
 }: PageSaveBarProps) {
   useUiLocale();
   useKeepViewAlive(dirty, "dirty");
   const bridge = useUiBridge();
   const surfaceActive = useSurfaceScopeActive();
-  const { preferences } = useUiPreferences();
   const barRef = useRef<HTMLDivElement | null>(null);
   const [armed, setArmed] = useState<PageSaveArmedAction | null>(null);
   const prevTokenRef = useRef(changeToken);
 
+  const issues = validationIssues ?? [];
+  const hasIssues = issues.length > 0;
   const hasError = hasRenderableContent(errorText);
-  const visible = mode === "create" || visibility === "always" || dirty || saving || hasError;
+  const visible = mode === "create" || visibility === "always" || dirty || saving || hasError || hasIssues;
   const dirtySectionCount = dirty && dirtySections ? dirtySections.length : 0;
-  const requireConfirm =
-    mode !== "create" &&
-    (confirmBeforeSave !== undefined ? confirmBeforeSave : preferences.confirmBeforeSave !== false);
+  const requireConfirm = mode !== "create" && confirmBeforeSave === true;
+
+  const focusValidationIssue = useCallback(
+    (issue: PageSaveValidationIssue) => {
+      if (issue.tabId && onSwitchTab) {
+        onSwitchTab(issue.tabId);
+        // Focus after React renders the newly active tab panel, and also attempt synchronously
+        // when the field is already present in the DOM (e.g. non-unmounting tab panels / fake DOM tests).
+        if (!markFieldInvalidAndFocus(issue.fieldId)) {
+          if (typeof requestAnimationFrame === "function") {
+            requestAnimationFrame(() => {
+              markFieldInvalidAndFocus(issue.fieldId);
+            });
+          } else {
+            queueMicrotask(() => {
+              markFieldInvalidAndFocus(issue.fieldId);
+            });
+          }
+        }
+        return;
+      }
+      markFieldInvalidAndFocus(issue.fieldId);
+    },
+    [onSwitchTab],
+  );
 
   useEffect(() => {
     if (!visible || !surfaceActive) return;
@@ -483,7 +583,7 @@ export function PageSaveBar({
     return () => {
       notifyPageSaveBarLayout();
     };
-  }, [visible, surfaceActive, dirty, hasError, dirtySectionCount]);
+  }, [visible, surfaceActive, dirty, hasError, hasIssues, dirtySectionCount]);
 
   // Auto-disarm when edits continue, dirty clears, saving starts, surface becomes inactive, or confirm disables.
   useEffect(() => {
@@ -532,6 +632,11 @@ export function PageSaveBar({
   const handleAction = useCallback(
     (action: PageSaveArmedAction) => {
       if (saving) return;
+      if (action === "save" && hasIssues) {
+        setArmed(null);
+        focusValidationIssue(issues[0]!);
+        return;
+      }
       if (action === "save" && (!canSave || (mode === "edit" && !dirty))) return;
       if (action === "reset" && (!dirty || !onReset)) return;
       const step = stepTwoClickConfirm(armed, action, requireConfirm);
@@ -542,7 +647,7 @@ export function PageSaveBar({
         onReset?.();
       }
     },
-    [armed, canSave, dirty, mode, onReset, onSave, requireConfirm, saving],
+    [armed, canSave, dirty, focusValidationIssue, hasIssues, issues, mode, onReset, onSave, requireConfirm, saving],
   );
 
   const handleActionRef = useRef(handleAction);
@@ -582,7 +687,8 @@ export function PageSaveBar({
   const activeSections = dirty && dirtySections && dirtySections.length > 0 ? dirtySections : [];
   const shortcutAttr = enableShortcut ? "Meta+S Control+S" : undefined;
   const shortcutHint = isMacPlatform(bridge?.platform) ? "⌘S" : "Ctrl+S";
-  const showShortcutHint = enableShortcut && !saving && canSave && (mode === "create" || dirty);
+  const canTriggerSave = hasIssues || (canSave && (mode === "create" || dirty));
+  const showShortcutHint = enableShortcut && !saving && canTriggerSave;
 
   const renderSections = () => {
     if (activeSections.length === 0) return null;
@@ -663,9 +769,19 @@ export function PageSaveBar({
       );
     })();
 
+    const issueNames = issues.map((item) => item.label).join(tr("shared.list.separator", "、"));
+
     return (
       <div className="sp-page-save-bar-status">
-        {hasError ? (
+        {hasIssues ? (
+          <div className="sp-page-save-bar-error" role="alert" data-validation-issues="true">
+            <span className="sp-page-save-bar-error-dot" aria-hidden="true" />
+            <span className="sp-page-save-bar-error-text">
+              {tr("shared.pageSaveBar.needsAttention", "还需完善：{fields}", { fields: issueNames })}
+              {issues[0]?.message ? `（${issues[0].message}）` : ""}
+            </span>
+          </div>
+        ) : hasError ? (
           <div className="sp-page-save-bar-error" role="alert">
             <span className="sp-page-save-bar-error-dot" aria-hidden="true" />
             <span className="sp-page-save-bar-error-text">{errorText}</span>
@@ -673,7 +789,24 @@ export function PageSaveBar({
         ) : (
           <div className="sp-page-save-bar-summary">{summaryRow}</div>
         )}
-        {renderSections()}
+        {hasIssues ? (
+          <div className="sp-page-save-bar-sections">
+            {issues.map((issue) => (
+              <button
+                key={`${issue.tabId ?? ""}:${issue.fieldId}`}
+                type="button"
+                className="sp-page-save-bar-chip sp-page-save-bar-chip--issue is-jumpable"
+                data-validation-issue-chip={issue.fieldId}
+                title={issue.message}
+                onClick={() => focusValidationIssue(issue)}
+              >
+                {issue.label}
+              </button>
+            ))}
+          </div>
+        ) : (
+          renderSections()
+        )}
       </div>
     );
   };
@@ -691,7 +824,7 @@ export function PageSaveBar({
         data-dirty={dirty ? "true" : "false"}
         data-saving={saving ? "true" : "false"}
         data-armed="none"
-        data-has-error={hasError ? "true" : "false"}
+        data-has-error={hasError || hasIssues ? "true" : "false"}
       >
         {renderStatus()}
         <div className="sp-page-save-bar-actions">
@@ -709,7 +842,7 @@ export function PageSaveBar({
             size="small"
             variant="primary"
             busy={saving}
-            disabled={!canSave}
+            disabled={!canTriggerSave}
             data-action="page-save"
             aria-keyshortcuts={shortcutAttr}
             onClick={() => handleAction("save")}
@@ -739,7 +872,7 @@ export function PageSaveBar({
       data-dirty={dirty ? "true" : "false"}
       data-saving={saving ? "true" : "false"}
       data-armed={armed ?? "none"}
-      data-has-error={hasError ? "true" : "false"}
+      data-has-error={hasError || hasIssues ? "true" : "false"}
     >
       {renderStatus()}
       <div className="sp-page-save-bar-actions">
@@ -789,7 +922,7 @@ export function PageSaveBar({
           variant="primary"
           className={`sp-page-save-bar-save-btn${saveArmed ? " is-armed" : ""}`}
           busy={saving}
-          disabled={!dirty || !canSave}
+          disabled={!canTriggerSave}
           data-action="page-save"
           data-confirm-armed={saveArmed ? "true" : "false"}
           aria-keyshortcuts={shortcutAttr}

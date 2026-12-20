@@ -9,7 +9,7 @@ import type { BrowserWindow } from "electron";
 import { DEFAULT_UI_PREFERENCES, type FeedbackSubmitRequest } from "@hikoo-core/ai-law-contracts";
 import {
   extractRecentShellEvents, FeedbackService, resolveFeedbackEndpoint, sanitizeFeedbackLogLine,
-  sanitizeQuickFeedbackDraft, validatePublicIssueUrl,
+  validatePublicIssueUrl,
 } from "./feedback-service.js";
 
 const png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==";
@@ -22,41 +22,6 @@ function env(t: TestContext, name: string, value: string) {
   process.env[name] = value;
   t.after(() => { if (before === undefined) delete process.env[name]; else process.env[name] = before; });
 }
-
-test("quick feedback can hand off an incomplete draft without accepting BMP or oversized attachments", () => {
-  const [picture] = draft.attachments;
-  const tooLarge = Buffer.alloc(5 * 1024 * 1024 + 1);
-  Buffer.from(png, "base64").copy(tooLarge);
-  const forwarded = sanitizeQuickFeedbackDraft({
-    category: "invalid",
-    originPageId: "settings",
-    lastOriginPageId: "cli-workbench",
-    description: "  卡住了  ",
-    publishPublicIssue: true,
-    screenshotRemoved: true,
-    captureWarn: "partially\ncaptured " + "w".repeat(400),
-    attachments: [
-      { ...picture, mimeType: { toString: null } },
-      { ...picture, mimeType: "image/bmp", dataUrl: "data:image/bmp;base64,Qk0=" },
-      { ...picture, dataUrl: "data:image/png;base64,Qk0=" },
-      { ...picture, dataUrl: "data:image/png;base64," + tooLarge.toString("base64") },
-      ...Array.from({ length: 5 }, (_, i) => ({ ...picture, name: `image-${i}.png` })),
-    ],
-  });
-  assert.equal(forwarded.category, "bug");
-  assert.equal(forwarded.originPageId, "settings");
-  assert.equal(forwarded.lastOriginPageId, "cli-workbench");
-  assert.equal(forwarded.description, "  卡住了  ");
-  assert.equal(forwarded.publishPublicIssue, true);
-  assert.equal(forwarded.screenshotRemoved, true);
-  assert.equal(forwarded.captureWarn, ("partially captured " + "w".repeat(400)).slice(0, 300));
-  assert.deepEqual(forwarded.attachments, Array.from({ length: 4 }, (_, i) => ({ ...picture, name: `image-${i}.png` })));
-
-  const longDraft = sanitizeQuickFeedbackDraft({ description: "🙂".repeat(20_000) + "多", lastOriginPageId: "invalid" });
-  assert.equal(longDraft.description, "🙂".repeat(20_000));
-  assert.equal(longDraft.lastOriginPageId, "unknown");
-  assert.deepEqual(sanitizeQuickFeedbackDraft(null).attachments, []);
-});
 
 test("feedback service errors redact paths, credentials and contact details", t => {
   env(t, "HIKOO_HOME", "/work/profile");

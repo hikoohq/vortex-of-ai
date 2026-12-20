@@ -485,8 +485,18 @@ export function createBook(options: CreateBookOptions): BookController {
     if (!button?.dataset.gotoPage) return;
     void selectPage(button.dataset.gotoPage, true);
   };
+  function syncRailScrollEdges(): void {
+    if (!capabilityRail || !capabilityTabs) return;
+    const maxScroll = Math.max(0, capabilityTabs.scrollHeight - capabilityTabs.clientHeight);
+    const hasTop = maxScroll > 1 && capabilityTabs.scrollTop > 1;
+    const hasBottom = maxScroll > 1 && capabilityTabs.scrollTop < maxScroll - 1;
+    capabilityRail.dataset.scrollTop = hasTop ? "true" : "false";
+    capabilityRail.dataset.scrollBottom = hasBottom ? "true" : "false";
+  }
+
   const onResize = (): void => {
     if (pageTurn || pageTurnPlan) finishPageTurn({ invalidate: true });
+    syncRailScrollEdges();
   };
   const onFinish = (): void => {
     if (pageTurn || pageTurnPlan) finishPageTurn();
@@ -497,10 +507,18 @@ export function createBook(options: CreateBookOptions): BookController {
 
   buildNavigation();
   applyPageState(activePage);
+  syncRailScrollEdges();
+
+  const railObserver =
+    typeof ResizeObserver === "function"
+      ? new ResizeObserver(() => syncRailScrollEdges())
+      : null;
+  railObserver?.observe(capabilityTabs);
 
   catalogReturn?.addEventListener("click", onCatalogClick);
   capabilityTabs.addEventListener("click", onTabClick);
   capabilityTabs.addEventListener("keydown", onTabKeydown);
+  capabilityTabs.addEventListener("scroll", syncRailScrollEdges, { passive: true });
   capabilityPanels.addEventListener("click", onPanelClick);
   const unsubscribeMotion = motion.subscribe(() => {
     if (pageTurn || pageTurnPlan) finishPageTurn();
@@ -519,9 +537,11 @@ export function createBook(options: CreateBookOptions): BookController {
     destroy() {
       selectionToken += 1;
       endPageTurn(true);
+      railObserver?.disconnect();
       catalogReturn?.removeEventListener("click", onCatalogClick);
       capabilityTabs.removeEventListener("click", onTabClick);
       capabilityTabs.removeEventListener("keydown", onTabKeydown);
+      capabilityTabs.removeEventListener("scroll", syncRailScrollEdges);
       capabilityPanels.removeEventListener("click", onPanelClick);
       unsubscribeMotion();
       window.removeEventListener("resize", onResize);

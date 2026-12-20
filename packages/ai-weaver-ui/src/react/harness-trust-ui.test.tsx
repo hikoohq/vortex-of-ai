@@ -839,7 +839,7 @@ describe("harness trust UI contracts and anti-tamper UX", () => {
 
         assert.equal(dirtyFlag, false, "stale nativeAssets from harness A must not mark harness B dirty");
 
-        // Edit only label on harness B and save via bottom PageSaveBar (2-click confirm default)
+        // Edit only label on harness B and save via bottom PageSaveBar (single-click default)
         const labelInput = document.body.findAll(
           (el) => el.tagName === "INPUT" && (el as unknown as { value?: string }).value === "Harness B",
         )[0];
@@ -851,9 +851,6 @@ describe("harness trust UI contracts and anti-tamper UX", () => {
 
         const saveBtn = document.body.findAll((el) => el.getAttribute("data-action") === "page-save")[0];
         assert.ok(saveBtn, "PageSaveBar save button should render");
-        await act(async () => {
-          (reactProps(saveBtn)?.onClick as () => void)();
-        });
         await act(async () => {
           (reactProps(saveBtn)?.onClick as () => void)();
           await Promise.resolve();

@@ -4,7 +4,6 @@ import {
   GuideTriggerButton,
   Notice,
   PopoverPortal,
-  StatusBar,
   useAnchoredPopover,
   useUiBridge,
   useUiLocale,
@@ -509,52 +508,7 @@ export function CatalogView({
           })}
         </div>
         )}
-
-        <footer className="hikoo-catalog-footer">
-          <span />
-          <div className="hikoo-catalog-utility">
-            <span className="hikoo-catalog-daemon">
-              <span className="hikoo-catalog-dot" aria-hidden="true" />
-              <span>{tr("sky.catalog.daemonRunning", "核心服务运行中")}</span>
-            </span>
-            <button type="button" className="hikoo-catalog-refresh" onClick={onRefresh}>
-              {tr("sky.catalog.refresh", "刷新")}
-            </button>
-          </div>
-          <span />
-        </footer>
       </div>
     </div>
-  );
-}
-
-export function CatalogStatusBar({
-  resources,
-  lastUpdated,
-}: {
-  resources: readonly ResourceItem[];
-  lastUpdated: Date | null;
-}) {
-  useUiLocale();
-  const count = (kind: ResourceItem["kind"]) => resources.filter((r) => r.kind === kind).length;
-  const toolAssets = count("skill") + count("mcp") + count("combination");
-
-  return (
-    <StatusBar
-      className="hikoo-catalog-statusbar"
-      start={
-        <>
-          <span>{tr("sky.catalog.statusBookmarks", "{count} 枚书签", { count: SHELL_SLOTS.length })}</span>
-          <span>{tr("sky.catalog.statusWorkspaces", "{count} 工作区", { count: count("workspace") })}</span>
-          <span>{tr("sky.catalog.statusIdentities", "{count} 身份", { count: count("identity") })}</span>
-          <span>{tr("sky.catalog.statusGateways", "{count} 网关", { count: count("gateway") })}</span>
-          <span>{tr("sky.catalog.statusEngines", "{count} 引擎", { count: count("harness") })}</span>
-          <span>{tr("sky.catalog.statusTools", "{count} 工具", { count: toolAssets })}</span>
-        </>
-      }
-      end={<span>{tr("sky.catalog.statusSynced", "开放目录自动同步")}</span>}
-      clock={lastUpdated}
-      clockLabel={tr("sky.catalog.lastUpdated", "上次更新")}
-    />
   );
 }

@@ -1,12 +1,16 @@
 import * as assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import type { HarnessMessage } from "@hikoo-core/ai-law-contracts";
+import { createElement } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
+import type { HarnessMessage, HarnessMessagePart } from "@hikoo-core/ai-law-contracts";
 import {
   applyTurnEventToLiveTurn,
   extractHarnessMessageMarkdown,
   groupTranscriptMessages,
   isCollapsibleToolActivityMessage,
   resolveTranscriptLiveTurnIndex,
+  segmentMessageParts,
+  SessionTranscriptView,
   summarizeToolGroup,
 } from "./SessionTranscriptView.js";
 
@@ -232,5 +236,92 @@ describe("#7/#12 SessionTranscriptView Markdown extraction and anchored liveTurn
 
     const fresh = applyTurnEventToLiveTurn(null, { type: "turn-started", messageId: "m2" });
     assert.ok(fresh?.createdAt && Number.isFinite(Date.parse(fresh.createdAt)));
+  });
+});
+
+describe("Wave A part-level & liveTurn tool folding", () => {
+  it("folds 5 consecutive liveTurn tool calls and 14 history tool calls (incl. 1 error) followed by final text", () => {
+    const liveParts: HarnessMessagePart[] = [
+      { type: "tool", callId: "t1", name: "Read", status: "completed" },
+      { type: "tool", callId: "t2", name: "Read", status: "completed" },
+      { type: "tool", callId: "t3", name: "Grep", status: "completed" },
+      { type: "tool", callId: "t4", name: "Edit", status: "running" },
+      { type: "tool", callId: "t5", name: "Bash", status: "pending" },
+    ];
+    const liveSegments = segmentMessageParts(liveParts);
+    assert.equal(liveSegments.length, 1);
+    assert.equal(liveSegments[0]?.kind, "activity-group");
+    if (liveSegments[0]?.kind === "activity-group") {
+      assert.equal(liveSegments[0].startIndex, 0);
+      assert.equal(liveSegments[0].toolCount, 5);
+      assert.equal(liveSegments[0].completedToolCount, 3);
+      assert.equal(liveSegments[0].runningToolCount, 2);
+    }
+
+    const liveHtml = renderToStaticMarkup(
+      createElement(SessionTranscriptView, {
+        messages: [],
+        liveTurn: { messageId: "live-1", parts: liveParts, status: "running" },
+      }),
+    );
+    assert.match(liveHtml, /正在调用工具（已完成 3 \/ 共 5 个）/);
+    assert.match(liveHtml, /data-part-group-key="live-1:part-group:0"/);
+    assert.match(liveHtml, /data-open="false"/);
+
+    // Streaming delta appended to the same activity run keeps identical startIndex & fold key
+    const livePartsNext: HarnessMessagePart[] = [
+      ...liveParts,
+      { type: "tool", callId: "t6", name: "Bash", status: "running" },
+    ];
+    const nextSegments = segmentMessageParts(livePartsNext);
+    assert.equal(nextSegments.length, 1);
+    assert.equal(nextSegments[0]?.kind, "activity-group");
+    if (nextSegments[0]?.kind === "activity-group") {
+      assert.equal(nextSegments[0].startIndex, 0);
+      assert.equal(nextSegments[0].toolCount, 6);
+    }
+
+    // History message with 14 consecutive tool calls (1 error) + final text
+    const historyParts: HarnessMessagePart[] = [
+      ...Array.from({ length: 14 }, (_, idx) => ({
+        type: "tool" as const,
+        callId: `h-${idx}`,
+        name: idx % 2 === 0 ? "Read" : "Bash",
+        status: (idx === 7 ? "error" : "completed") as "error" | "completed",
+      })),
+      { type: "text", text: "最终答复已完成。" },
+    ];
+    const historySegments = segmentMessageParts(historyParts);
+    assert.equal(historySegments.length, 2);
+    assert.equal(historySegments[0]?.kind, "activity-group");
+    assert.equal(historySegments[1]?.kind, "part");
+    if (historySegments[0]?.kind === "activity-group") {
+      assert.equal(historySegments[0].toolCount, 14);
+      assert.equal(historySegments[0].errorCount, 1);
+    }
+
+    const historyHtml = renderToStaticMarkup(
+      createElement(SessionTranscriptView, {
+        messages: [{ id: "hist-1", role: "assistant", parts: historyParts }],
+      }),
+    );
+    assert.match(historyHtml, /已调用 14 个工具/);
+    assert.match(historyHtml, /1 项失败/);
+    assert.match(historyHtml, /sp-markdown--chat spt-text/);
+    assert.match(historyHtml, /data-has-error="true"/);
+    assert.equal(extractHarnessMessageMarkdown(historyParts), "最终答复已完成。");
+
+    // Single pure-activity message with >= 2 tools also groups at message level
+    const singleMultiTool: HarnessMessage = {
+      id: "multi-1",
+      role: "assistant",
+      parts: [
+        { type: "tool", callId: "m1", name: "Read", status: "completed" },
+        { type: "tool", callId: "m2", name: "Edit", status: "completed" },
+      ],
+    };
+    const groupedSingle = groupTranscriptMessages([singleMultiTool]);
+    assert.equal(groupedSingle.length, 1);
+    assert.equal(groupedSingle[0]?.kind, "tool-group");
   });
 });

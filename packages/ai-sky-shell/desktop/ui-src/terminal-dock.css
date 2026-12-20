@@ -26,7 +26,7 @@
   position: fixed;
   inset: 0;
   pointer-events: none;
-  z-index: 1120;
+  z-index: var(--sp-z-dock);
 }
 
 .sky-term-dock-shell {
@@ -66,7 +66,7 @@
   flex: 0 0 auto;
   height: 7px;
   width: 100%;
-  z-index: 3;
+  z-index: var(--sp-z-controls);
   cursor: ns-resize;
   background:
     linear-gradient(

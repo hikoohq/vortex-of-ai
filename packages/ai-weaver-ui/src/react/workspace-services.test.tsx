@@ -1144,11 +1144,11 @@ describe("WorkspaceServicesPanel React behavior", () => {
           );
           assert.equal(
             container.findAll((el) => el.getAttribute("data-page-save-bar") === "true").length,
-            1,
-            "Standalone WorkspaceServicesPanel must render exactly one bottom PageSaveBar",
+            0,
+            "Clean standalone WorkspaceServicesPanel must hide idle PageSaveBar (dirty-only default)",
           );
 
-          // Save custom portRange via bottom PageSaveBar (two-click confirm default) and then clear back to default
+          // Save custom portRange via bottom PageSaveBar (single-click default) and then clear back to default
           const startInput = container.findAll((el) => el.getAttribute("name") === "portRangeStart")[0];
           const endInput = container.findAll((el) => el.getAttribute("name") === "portRangeEnd")[0];
           assert.ok(startInput && endInput);
@@ -1156,14 +1156,15 @@ describe("WorkspaceServicesPanel React behavior", () => {
             setReactInputValue(startInput, "4300");
             setReactInputValue(endInput, "4399");
           });
-          const saveBarBtn = container.findAll((el) => el.getAttribute("data-action") === "page-save")[0];
-          assert.ok(saveBarBtn);
+          assert.equal(
+            container.findAll((el) => el.getAttribute("data-page-save-bar") === "true").length,
+            1,
+            "Dirty standalone WorkspaceServicesPanel must render exactly one bottom PageSaveBar",
+          );
+          const getSaveBarBtn = () => container.findAll((el) => el.getAttribute("data-action") === "page-save")[0];
+          assert.ok(getSaveBarBtn());
           await act(async () => {
-            clickElement(saveBarBtn);
-          });
-          assert.equal(saveBarBtn.getAttribute("data-confirm-armed"), "true");
-          await act(async () => {
-            clickElement(saveBarBtn);
+            clickElement(getSaveBarBtn()!);
             await flushMicrotasks();
           });
           assert.deepEqual(savedPayloads.at(-1), {
@@ -1177,10 +1178,7 @@ describe("WorkspaceServicesPanel React behavior", () => {
             setReactInputValue(endInput, "");
           });
           await act(async () => {
-            clickElement(saveBarBtn);
-          });
-          await act(async () => {
-            clickElement(saveBarBtn);
+            clickElement(getSaveBarBtn()!);
             await flushMicrotasks();
           });
           assert.deepEqual(savedPayloads.at(-1), {

@@ -3,6 +3,7 @@ import { tr } from "../i18n.js";
 import { motion } from "../theme.js";
 import { useUiBridge, useUiLocale } from "./bridge.js";
 import { Button } from "./controls.js";
+import { formatVortexError } from "./errors.js";
 import { PaperSelect } from "./paper-select.js";
 import { usePaperToast } from "./paper-toast.js";
 
@@ -58,6 +59,8 @@ export function SearchInput({
 export interface FieldProps {
   label?: ReactNode;
   htmlFor?: string;
+  /** Optional stable field identifier (`data-field-id`) for PageSaveBar validation scroll/focus guidance. */
+  fieldId?: string;
   required?: boolean;
   hint?: ReactNode;
   error?: ReactNode;
@@ -77,6 +80,7 @@ export interface FieldProps {
 export function Field({
   label,
   htmlFor,
+  fieldId,
   required = false,
   hint,
   error,
@@ -94,6 +98,7 @@ export function Field({
   return (
     <div
       className={`sp-field${required ? " is-required" : ""}${className ? ` ${className}` : ""}`}
+      data-field-id={fieldId}
       data-invalid={error ? "true" : undefined}
     >
       {label && (
@@ -139,10 +144,21 @@ export function focusFormField(target: string | HTMLElement | null | undefined):
   if (typeof target === "string") {
     el = typeof document.getElementById === "function" ? document.getElementById(target) : null;
     if (!el && typeof document.querySelector === "function") {
+      const escaped =
+        typeof CSS !== "undefined" && typeof CSS.escape === "function"
+          ? CSS.escape(target)
+          : target.replace(/["\\]/g, "\\$&");
       try {
-        el = document.querySelector<HTMLElement>(target);
+        el = document.querySelector<HTMLElement>(`[data-field-id="${escaped}"]`);
       } catch {
         el = null;
+      }
+      if (!el) {
+        try {
+          el = document.querySelector<HTMLElement>(target);
+        } catch {
+          el = null;
+        }
       }
     }
   } else {
@@ -338,7 +354,7 @@ function TagEditorInner({
     } catch (err) {
       toast.push({
         tone: "error",
-        text: err instanceof Error ? err.message : tr("shared.tag.failed", "标签没有保存，请重试。"),
+        text: formatVortexError(err) || tr("shared.tag.failed", "标签没有保存，请重试。"),
       });
     } finally {
       setSaving(false);

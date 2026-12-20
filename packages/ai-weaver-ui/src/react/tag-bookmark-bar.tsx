@@ -2,6 +2,7 @@ import { useCallback, useId, useMemo, useRef, useState } from "react";
 import { tr } from "../i18n.js";
 import { useUiLocale } from "./bridge.js";
 import { appendToken, normalizeTokenList } from "./dual-tag-fields.js";
+import { formatVortexError } from "./errors.js";
 import { usePaperToast } from "./paper-toast.js";
 import { PopoverPortal, useAnchoredPopover } from "./popover.js";
 
@@ -222,8 +223,8 @@ export function TagBookmarkBar({
         await currentItem.onSave(normalizeTokenList(nextTags, 32));
       } catch (err) {
         setFeedback(
-          err instanceof Error
-            ? err.message
+          err
+            ? formatVortexError(err)
             : tr("shared.tagBookmark.saveFailed", "标签保存失败，请重试。"),
         );
       } finally {

@@ -7,7 +7,6 @@ import {
   clampTerminalRatio,
   computeEvaluationDrawerBounds,
   computeNotificationBounds,
-  computeQuickFeedbackBounds,
   computeTerminalDrawerBounds,
   ShellOverlayViewsController,
   type ShellOverlayState,
@@ -133,155 +132,56 @@ test("EmbeddedViewManager maintains terminal-drawer < notification-center z-orde
   assert.deepEqual(children, [embedded, notif]);
 });
 
-test("quick feedback stays above notification, drawers and subsequently mounted content", () => {
+test("notification-center stays above drawers and degrades notificationAvailable=false on load/renderer failure", async t => {
+  assert.equal(BELL_TOGGLE_DEBOUNCE_MS, 320);
   const { win, children } = createFakeHostWindow();
   const { FakeView } = createFakeViewClass();
   const manager = new EmbeddedViewManager({ window: win, preloadPath: "", createView: () => new FakeView() });
-  const quickFeedback = new FakeView();
   const notification = new FakeView();
   const market = new FakeView();
   const evaluation = new FakeView();
   const terminal = new FakeView();
   const embedded = new FakeView();
-  manager.setOverlayView("quick-feedback", quickFeedback);
   manager.setOverlayView("evaluation-drawer", evaluation);
   manager.setOverlayView("terminal-drawer", terminal);
   manager.setOverlayView("notification-center", notification);
   manager.setOverlayView("market-publish-drawer", market);
   win.contentView.addChildView(embedded);
   manager.ensureOverlayOnTop();
-  assert.deepEqual(children, [embedded, terminal, evaluation, market, notification, quickFeedback]);
+  assert.deepEqual(children, [embedded, terminal, evaluation, market, notification]);
   manager.disposeAll();
-});
 
-test("quick feedback bounds place the card beside or above the rail button within the available content area", () => {
-  const stage = { x: 0, y: 48, width: 1307, height: 832 };
-  const wideAnchor = { left: 1307, top: 800, right: 1366, bottom: 834 };
-  assert.deepEqual(computeQuickFeedbackBounds({ width: 1380, height: 880 }, stage, wideAnchor),
-    { x: 901, y: 358, width: 408, height: 490 });
-
-  const minDesktopAnchor = { left: 687, top: 468, right: 744, bottom: 506 };
-  assert.deepEqual(computeQuickFeedbackBounds({ width: 760, height: 540 }, stage, minDesktopAnchor),
-    { x: 281, y: 48, width: 408, height: 488 });
-
-  const narrowAnchor = { left: 317.2, top: 768, right: 379, bottom: 824 };
-  assert.deepEqual(computeQuickFeedbackBounds({ width: 390, height: 844 }, stage, narrowAnchor),
-    { x: 4, y: 284, width: 382, height: 490 });
-  assert.deepEqual(computeQuickFeedbackBounds({ width: 390, height: 500 }, stage, { ...narrowAnchor, top: 438, bottom: 482 }),
-    { x: 4, y: 48, width: 382, height: 396 });
-
-  const insetStage = { x: 20, y: 48, width: 647, height: 462 };
-  assert.deepEqual(computeQuickFeedbackBounds({ width: 760, height: 540 }, insetStage, undefined, 300),
-    { x: 255, y: 184, width: 408, height: 322 });
-});
-
-function createQuickFeedbackController(load?: (url: string) => Promise<void>, hasQuickFeedbackOverlay = true) {
-  const { win, children } = createFakeHostWindow();
-  const { FakeView, created } = createFakeViewClass(load);
-  const views = new EmbeddedViewManager({ window: win, preloadPath: "", createView: () => new FakeView() });
-  const states: ShellOverlayState[] = [];
-  const controller = new ShellOverlayViewsController({
-    window: win, views, preloadPath: "", homeArguments: [], WebContentsView: FakeView, hasQuickFeedbackOverlay,
-    preferences: { get: () => ({}) } as PreferencesStore,
-    staticProtocol: {
-      urlFor: (_scope: string, file: string) => `vortex://app/${file}`,
-      useSession: () => {},
-    } as unknown as StaticProtocolRegistry,
-    bindOverlayView: () => {},
-    onStateChange: state => states.push(state),
-  });
-  return { controller, created, children, states };
-}
-
-test("quick feedback switches with notification and keeps its session during temporary hiding and modal suspension", async t => {
-  const { controller, created, states } = createQuickFeedbackController();
-  t.after(() => controller.dispose());
-  const session = { seq: 1, originPageId: "catalog", capture: null } as const;
-  controller.setNotification({ open: true });
-  const notification = created[0];
-  controller.setQuickFeedback({ open: true, session });
-  const quickFeedback = created[1];
-  await Promise.resolve();
-  assert.equal(notification.visible, false);
-  assert.equal(quickFeedback.visible, true);
-  quickFeedback.webContents.emit("blur");
-  assert.equal(quickFeedback.visible, true);
-
-  controller.setNotification({ open: true });
-  assert.equal(quickFeedback.visible, false);
-  assert.equal(notification.visible, true);
-  controller.setQuickFeedback({ open: true, session });
-  assert.ok(states.every(state => !(state.quickFeedbackOpen && state.notificationOpen)));
-  controller.syncLayout({ quickFeedbackAnchor: { left: 1100, top: 725, right: 1170, bottom: 775 }, quickFeedbackHeight: 280 });
-  assert.deepEqual(quickFeedback.bounds, { x: 694, y: 487, width: 408, height: 302 });
-
-  const stateUpdates = states.length;
-  const focuses = quickFeedback.webContents.focused;
-  controller.setQuickFeedbackTemporarilyHidden(true);
-  assert.equal(quickFeedback.visible, false);
-  assert.equal(controller.getState().quickFeedbackOpen, true);
-  controller.setQuickFeedbackTemporarilyHidden(false);
-  assert.equal(quickFeedback.visible, true);
-  assert.equal(quickFeedback.webContents.focused, focuses + 1);
-  assert.equal(states.length, stateUpdates);
-
-  controller.setModalSuspended(true);
-  assert.equal(quickFeedback.visible, false);
-  assert.equal(quickFeedback.webContents.throttled, true);
-  assert.deepEqual(controller.getQuickFeedbackState(), { available: true, open: false, session });
-  controller.setQuickFeedbackTemporarilyHidden(false);
-  assert.equal(quickFeedback.visible, false);
-  controller.setModalSuspended(false);
-  assert.equal(quickFeedback.visible, true);
-  assert.deepEqual(controller.getQuickFeedbackState(), { available: true, open: true, session });
-  controller.setModalSuspended(true);
-  controller.setQuickFeedback({ open: false });
-  controller.setModalSuspended(false);
-  assert.equal(quickFeedback.visible, false);
-});
-
-test("quick feedback preserves the capture only when the renderer has not finished loading", async t => {
-  const missing = createQuickFeedbackController(undefined, false);
-  t.after(() => missing.controller.dispose());
-  assert.equal(missing.controller.setQuickFeedback({ open: true }).quickFeedbackAvailable, false);
-  missing.controller.setNotification({ open: true });
-  assert.equal(missing.controller.getState().notificationOpen, true);
-
-  for (const failure of ["load", "renderer", "destroyed"] as const) {
+  for (const failure of ["load", "renderer"] as const) {
     await t.test(failure, async t => {
-      const { controller, created, children, states } = createQuickFeedbackController(
-        failure === "load" ? async () => { throw new Error("load failed"); } : undefined,
+      const host = createFakeHostWindow();
+      const { FakeView: ViewCls, created } = createFakeViewClass(
+        failure === "load" ? async () => { throw new Error("notification load failed"); } : undefined,
       );
+      const views = new EmbeddedViewManager({ window: host.win, preloadPath: "", createView: () => new ViewCls() });
+      const states: ShellOverlayState[] = [];
+      const controller = new ShellOverlayViewsController({
+        window: host.win,
+        views,
+        preloadPath: "",
+        homeArguments: [],
+        WebContentsView: ViewCls,
+        preferences: { get: () => ({}) } as PreferencesStore,
+        staticProtocol: {
+          urlFor: (_scope: string, file: string) => `vortex://app/${file}`,
+          useSession: () => {},
+        } as unknown as StaticProtocolRegistry,
+        bindOverlayView: () => {},
+        onStateChange: state => states.push(state),
+      });
       t.after(() => controller.dispose());
-      const session = {
-        seq: 1,
-        originPageId: "catalog",
-        capture: {
-          capturedAt: "2026-12-14T15:00:00.000Z",
-          originPageId: "catalog",
-          viewport: { width: 1, height: 1 },
-          shell: { dataUrl: "data:image/png;base64,AA==", width: 1, height: 1 },
-          embedded: null,
-          degraded: false,
-        },
-      } as const;
-      controller.setQuickFeedback({ open: true, session });
+      assert.equal(controller.getState().notificationAvailable, true);
+      controller.setNotification({ open: true });
       await new Promise<void>(resolve => setImmediate(resolve));
       if (failure === "renderer") created[0].webContents.emit("render-process-gone");
-      if (failure === "destroyed") {
-        created[0].webContents.close();
-        created[0].webContents.emit("destroyed");
-      }
-      assert.deepEqual(controller.getQuickFeedbackState(), {
-        available: false,
-        open: false,
-        session: failure === "load" ? session : null,
-      });
-      assert.equal(states.at(-1)?.quickFeedbackAvailable, false);
-      assert.equal(states.at(-1)?.quickFeedbackOpen, false);
-      assert.equal(created[0].webContents.isDestroyed(), true);
-      assert.equal(children.includes(created[0]), false);
-      assert.equal(controller.setQuickFeedback({ open: true }).quickFeedbackOpen, false);
+      assert.equal(controller.getState().notificationAvailable, false);
+      assert.equal(controller.getState().notificationOpen, false);
+      assert.equal(states.at(-1)?.notificationAvailable, false);
+      assert.equal(controller.setNotification({ open: true }).notificationOpen, false);
     });
   }
 });

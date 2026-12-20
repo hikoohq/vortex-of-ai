@@ -15,9 +15,6 @@ import {
 import { redactLogText, hikooEnv } from "@hikoo-core/ai-tide-core";
 import { openProxyConnection } from "@hikoo-core/ai-tide-core/net";
 import type { SkyThrone } from "./plugin-page.js";
-import type { QuickFeedbackHandoffDraft } from "./quick-feedback-contract.js";
-
-export type { QuickFeedbackHandoffDraft } from "./quick-feedback-contract.js";
 
 const OFFICIAL_FEEDBACK_API_URL = "https://hikoohq.com";
 const hostCaller = { callerKind: "host", callerId: "host", windowKind: "host" } as const;
@@ -135,39 +132,6 @@ function decodeAttachment(input: FeedbackAttachmentInput, index: number) {
   if (data.length > maxAttachmentBytes) throw imageTooLarge();
   if (imageMime(data) !== mime) throw invalidImage();
   return { name: "attachment-" + (index + 1) + "." + attachmentExtensions[mime], mime, data };
-}
-
-export function sanitizeQuickFeedbackDraft(input: unknown): QuickFeedbackHandoffDraft {
-  const draft = (input ?? {}) as Partial<QuickFeedbackHandoffDraft>;
-  const attachments: FeedbackAttachmentInput[] = [];
-  if (Array.isArray(draft.attachments)) {
-    for (const attachment of draft.attachments) {
-      if (attachments.length === maxAttachments) break;
-      try {
-        const { name } = decodeAttachment(attachment, attachments.length);
-        attachments.push({
-          name: typeof attachment.name === "string" && attachment.name.trim() ? attachment.name : name,
-          mimeType: attachment.mimeType,
-          dataUrl: attachment.dataUrl,
-        });
-      } catch (error) {
-        if (!isVortexError(error)) throw error;
-      }
-    }
-  }
-  const captureWarn = typeof draft.captureWarn === "string"
-    ? [...draft.captureWarn.replace(/[\x00-\x1f\x7f-\x9f\u2028\u2029]+/g, " ").trim()].slice(0, 300).join("")
-    : "";
-  return {
-    category: draft.category && FEEDBACK_CATEGORIES.includes(draft.category) ? draft.category : "bug",
-    originPageId: feedbackOriginPageId(draft.originPageId),
-    lastOriginPageId: feedbackOriginPageId(draft.lastOriginPageId),
-    description: typeof draft.description === "string" ? [...draft.description].slice(0, 20_000).join("") : "",
-    publishPublicIssue: draft.publishPublicIssue === true,
-    attachments,
-    screenshotRemoved: draft.screenshotRemoved === true,
-    ...(captureWarn && { captureWarn }),
-  };
 }
 
 function validateFeedback(input: unknown) {

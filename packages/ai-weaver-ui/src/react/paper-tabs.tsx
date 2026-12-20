@@ -28,6 +28,8 @@ export interface PaperTabItem {
   label: string;
   icon?: ReactNode;
   badge?: number | string;
+  /** Render a red error indicator dot when this sub-tab contains invalid/missing fields. */
+  hasError?: boolean;
   /** `start` (default) holds the business tabs and 市场; `end` sits flush right. */
   align?: "start" | "end";
   /** Only shown in the plugin's own window (e.g. Harness 管理 / 设置). */
@@ -304,6 +306,13 @@ export function PaperTabs({
               >
                 {tab.icon && <span className="paper-tab-icon" aria-hidden="true">{tab.icon}</span>}
                 <span>{tab.label}</span>
+                {tab.hasError && (
+                  <span
+                    className="paper-tab-error-dot"
+                    data-tab-error="true"
+                    aria-hidden="true"
+                  />
+                )}
                 {tab.badge !== undefined && tab.badge !== "" && tab.badge !== 0 && (
                   <span className="paper-tab-badge" data-tab-badge="">{tab.badge}</span>
                 )}

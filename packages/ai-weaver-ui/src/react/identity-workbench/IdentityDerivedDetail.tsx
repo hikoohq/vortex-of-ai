@@ -30,6 +30,7 @@ import {
   CreateGuideBanner,
   LockedPreviewGrid,
   PageSaveBar,
+  usePageDraftState,
   type LockedPreviewItem,
   type PageSaveBarDirtySection,
 } from "../config-card.js";
@@ -843,7 +844,19 @@ export const IdentityDerivedDetail = memo(function IdentityDerivedDetail({
       : !creating && selected
         ? isIdentityUserTagsDirty(draft, selected)
         : false;
+  const createDirty = Boolean(
+    draft.id.trim() ||
+    draft.name.trim() ||
+    draft.systemPrompt.trim() ||
+    draft.tools.length > 0 ||
+    draft.draftUserTags.length > 0,
+  );
   const pageDirty = basicDirty || toolsPromptDirty || userTagsDirty;
+  const effectiveDirty = creating ? createDirty : pageDirty;
+  usePageDraftState(draft, {
+    entityKey: creating ? `create:${createSessionKey}` : (selected?.ref.identity ?? null),
+    isEqual: () => !effectiveDirty,
+  });
 
   const handlePageSave = () => {
     if (avatarUploading || saving) return;
@@ -2485,7 +2498,7 @@ export const IdentityDerivedDetail = memo(function IdentityDerivedDetail({
       {creating ? (
         <PageSaveBar
           mode="create"
-          dirty={Boolean(draft.id.trim() || draft.name.trim() || draft.systemPrompt.trim() || draft.tools.length > 0 || draft.draftUserTags.length > 0)}
+          dirty={createDirty}
           saving={saving}
           canSave={canCreateClick}
           saveLabel={tr("shared.identity.createSubmit", "创建派生身份")}

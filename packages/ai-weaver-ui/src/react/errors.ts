@@ -66,6 +66,7 @@ const TECH_NOISE_RE =
 const GENERIC_EN_NOISE_RE =
   /^(?:internal error\.?|fetch failed|unknown error\.?|failed|error|forbidden|unauthorized|not found|unavailable|timeout|busy)$/i;
 const COMPLETE_ZH_SENTENCE_RE = /[。！？]$/;
+const HAS_HAN_RE = /\p{Script=Han}/u;
 const NAMED_CREDENTIAL_RE =
   /(\\"|["']?)\b(access_token|refresh_token|id_token|api_key|apikey|client_secret|app_secret|bot_token|auth_token|token|secret|password|passwd|pwd)\1(\s*[=:]\s*)(?:\\"(?:\\\\.|[^"\\])*\\"|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s,&;)}\]]+)/gi;
 
@@ -104,7 +105,48 @@ function readReferencedBy(err: VortexErrorLike): string[] {
   return raw.filter((item): item is string => typeof item === "string" && item.trim().length > 0).map((item) => item.trim());
 }
 
+export function formatDefaultWorkspacesDirReason(reason: unknown, zh: boolean): string | undefined {
+  if (typeof reason !== "string" || !reason) return undefined;
+  if (zh) {
+    switch (reason) {
+      case "invalid_path":
+        return "请输入有效的目录路径（不能包含换行或控制字符）。";
+      case "relative_path":
+        return "请输入绝对目录路径（例如 ~/hikoo-workspaces 或 /path/to/dir），不能使用相对路径。";
+      case "volume_root":
+        return "不能将磁盘或卷根目录设为默认工作区目录，请选择具体子目录。";
+      case "protected_path":
+        return "该目录与受保护路径（如用户主目录、~/.hikoo、~/.ssh）重叠，请改选其他目录。";
+      case "not_directory":
+        return "该路径指向已有文件而非文件夹，请重新选择目录。";
+      case "broken_symlink":
+        return "该路径包含失效的符号链接，请改选有效目录。";
+      default:
+        return undefined;
+    }
+  }
+  switch (reason) {
+    case "invalid_path":
+      return "Enter a valid folder path (no line breaks or control characters).";
+    case "relative_path":
+      return "Enter an absolute folder path (such as ~/hikoo-workspaces or /path/to/dir), not a relative path.";
+    case "volume_root":
+      return "Cannot use a disk or volume root as the default workspaces folder. Choose a subdirectory instead.";
+    case "protected_path":
+      return "This path overlaps a protected folder (such as your home root, ~/.hikoo, or ~/.ssh). Choose a different directory.";
+    case "not_directory":
+      return "Target path points to an existing file rather than a folder. Choose a directory instead.";
+    case "broken_symlink":
+      return "Target path contains a broken symbolic link. Choose a valid directory.";
+    default:
+      return undefined;
+  }
+}
+
 const ZH_DETAIL_MESSAGES: Readonly<Record<string, DetailMessageEntry>> = {
+  DEFAULT_WORKSPACES_DIR_INVALID: (err) =>
+    formatDefaultWorkspacesDirReason(readDetailLabel(err, "reason"), true) ??
+    "所选默认工作区目录无效，请选择一个可写的具体子目录。",
   ENTRY_NOT_EXECUTABLE:
     "所选路径无法作为 AI 引擎启动。请选择有效的引擎程序文件（或 macOS 下的 .app 应用），不要选择普通文件夹或无执行权限的文件。",
   WORKSPACE_NOT_FOUND: (err) =>
@@ -257,6 +299,9 @@ const ZH_DETAIL_MESSAGES: Readonly<Record<string, DetailMessageEntry>> = {
 };
 
 const EN_DETAIL_MESSAGES: Readonly<Record<string, DetailMessageEntry>> = {
+  DEFAULT_WORKSPACES_DIR_INVALID: (err) =>
+    formatDefaultWorkspacesDirReason(readDetailLabel(err, "reason"), false) ??
+    "Selected default workspaces folder is invalid. Choose a writable subdirectory.",
   ENTRY_NOT_EXECUTABLE:
     "Selected path cannot be launched as an AI engine. Choose a valid executable program (or a supported macOS .app bundle), not a regular folder or non-executable file.",
   WORKSPACE_NOT_FOUND: (err) =>
@@ -443,8 +488,10 @@ function readSystemCode(error: unknown, err: VortexErrorLike): string | undefine
   return undefined;
 }
 
-function isWhitelistedUserMessage(err: VortexErrorLike): boolean {
-  return err.details?.userFacing === true || err.details?.localized === true;
+function isWhitelistedUserMessage(err: VortexErrorLike, zh: boolean, rawMsg: string): boolean {
+  if (err.details?.userFacing !== true && err.details?.localized !== true) return false;
+  if (zh && !HAS_HAN_RE.test(rawMsg)) return false;
+  return true;
 }
 
 function hasTechnicalNoise(msg: string): boolean {
@@ -584,13 +631,30 @@ function asErrorLike(error: unknown): VortexErrorLike | null {
   return record;
 }
 
+function localizeValidationIssue(raw: string, zh: boolean): string {
+  const resourceIdText = resourceIdErrorText(raw);
+  if (resourceIdText) return resourceIdText;
+  if (!zh || !raw || HAS_HAN_RE.test(raw)) return raw;
+  if (/^required$/i.test(raw)) return "必填项不能为空";
+  if (/^invalid url$/i.test(raw)) return "网址格式不正确";
+  if (/^invalid email$/i.test(raw)) return "邮箱格式不正确";
+  if (/^invalid string$/i.test(raw) || /^expected string\b/i.test(raw)) return "请输入有效的文字内容";
+  if (/^expected number\b/i.test(raw) || /^invalid number$/i.test(raw)) return "请输入有效数字";
+  if (/^expected boolean\b/i.test(raw)) return "请选择开启或关闭";
+  if (/^invalid enum value\b/i.test(raw) || /^invalid option\b/i.test(raw)) return "所选项不在允许范围内";
+  if (/^string must contain at least \d+/i.test(raw) || /^too small\b/i.test(raw)) return "内容长度不足";
+  if (/^string must contain at most \d+/i.test(raw) || /^too big\b/i.test(raw)) return "内容超出长度限制";
+  if (/^unrecognized key/i.test(raw)) return "包含不支持的配置项";
+  return raw;
+}
+
 function formatIssues(issues: readonly VortexErrorIssue[] | undefined, zh: boolean): string {
   if (!Array.isArray(issues) || issues.length === 0) return "";
   const parts = issues
     .map((issue) => {
       const path = typeof issue?.path === "string" && issue.path.trim() ? issue.path.trim() : "";
       const raw = typeof issue?.message === "string" ? issue.message.trim() : "";
-      const msg = resourceIdErrorText(raw) ?? raw;
+      const msg = localizeValidationIssue(raw, zh);
       if (path && msg) return `${path}: ${msg}`;
       return msg || path;
     })
@@ -672,8 +736,12 @@ function formatVortexErrorText(error: unknown, overrides?: VortexErrorOverrides)
     }
     if (rawMsg && rawMsg !== base && !customCode) {
       if (zh) {
-        if (isWhitelistedUserMessage(err) && !hasTechnicalNoise(rawMsg)) {
+        if (isWhitelistedUserMessage(err, true, rawMsg) && !hasTechnicalNoise(rawMsg)) {
           return COMPLETE_ZH_SENTENCE_RE.test(rawMsg) ? rawMsg : `${base}（${rawMsg}）`;
+        }
+        if (err.details?.userFacing === true || err.details?.localized === true) {
+          const mappedRaw = mapRawTechnicalFallback(rawMsg, true);
+          if (mappedRaw && mappedRaw !== ZH_MESSAGES.INTERNAL) return mappedRaw;
         }
       } else if (isReadableEnBusinessMessage(rawMsg)) {
         return `${base} (${rawMsg})`;
@@ -690,5 +758,8 @@ function formatVortexErrorText(error: unknown, overrides?: VortexErrorOverrides)
   const mappedFallback = mapRawTechnicalFallback(fallbackRaw, zh);
   if (mappedFallback) return mappedFallback;
   if (isNativeJsRuntimeError(error, err)) return (zh ? ZH_MESSAGES : EN_MESSAGES).INTERNAL;
+  if (zh && !HAS_HAN_RE.test(fallbackRaw) && err.details?.userFacing === true) {
+    return ZH_MESSAGES.INTERNAL;
+  }
   return fallbackRaw;
 }

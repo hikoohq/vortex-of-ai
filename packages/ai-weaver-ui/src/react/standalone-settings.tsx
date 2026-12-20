@@ -5,7 +5,6 @@ import {
   resolveDefaultWorkspacesDir,
   type AiContextBadgeIcon,
   type DefaultTerminalApp,
-  type DefaultWorkspacesDirErrorReason,
   type TerminalAppsResult,
   type TranscriptLayout,
   type UiPreferences,
@@ -14,38 +13,16 @@ import { sound } from "../sound.js";
 import { AiContextBadgeIconGlyph, normalizeAiContextBadgeIcon } from "./ai-context-indicator.js";
 import { useUiBridge, useUiPreferences } from "./bridge.js";
 import { Button } from "./controls.js";
-import { formatVortexError } from "./errors.js";
+import { formatDefaultWorkspacesDirReason, formatVortexError } from "./errors.js";
 import { DirectoryPickerField } from "./inputs.js";
-import { PageSaveBar } from "./page-save-bar.js";
+import { AutoSaveBadge, PageSaveBar, usePageDraftState } from "./page-save-bar.js";
 import { usePaperToast } from "./paper-toast.js";
 import type { TabDissolveMode } from "./tab-dissolve.js";
 
-const WORKSPACES_DIR_REASON_ZH: Record<DefaultWorkspacesDirErrorReason, string> = {
-  invalid_path: "请输入有效的目录路径（不能包含换行或控制字符）。",
-  relative_path: "请输入绝对目录路径（例如 ~/hikoo-workspaces 或 /path/to/dir），不能使用相对路径。",
-  volume_root: "不能将磁盘或卷根目录设为默认工作区目录，请选择具体子目录。",
-  protected_path: "该目录与受保护路径（如用户主目录、~/.hikoo、~/.ssh）重叠，请改选其他目录。",
-  not_directory: "该路径指向已有文件而非文件夹，请重新选择目录。",
-  broken_symlink: "该路径包含失效的符号链接，请改选有效目录。",
-};
-
-const WORKSPACES_DIR_REASON_EN: Record<DefaultWorkspacesDirErrorReason, string> = {
-  invalid_path: "Enter a valid folder path (no line breaks or control characters).",
-  relative_path: "Enter an absolute folder path (such as ~/hikoo-workspaces or /path/to/dir), not a relative path.",
-  volume_root: "Cannot use a disk or volume root as the default workspaces folder. Choose a subdirectory instead.",
-  protected_path: "This path overlaps a protected folder (such as your home root, ~/.hikoo, or ~/.ssh). Choose a different directory.",
-  not_directory: "Target path points to an existing file rather than a folder. Choose a directory instead.",
-  broken_symlink: "Target path contains a broken symbolic link. Choose a valid directory.",
-};
-
 export function formatDefaultWorkspacesDirError(err: unknown, zh: boolean): string {
   const reason = (err as { details?: { reason?: unknown } } | null)?.details?.reason;
-  if (typeof reason === "string") {
-    const table = zh ? WORKSPACES_DIR_REASON_ZH : WORKSPACES_DIR_REASON_EN;
-    if (Object.hasOwn(table, reason)) {
-      return table[reason as DefaultWorkspacesDirErrorReason];
-    }
-  }
+  const fromReason = formatDefaultWorkspacesDirReason(reason, zh);
+  if (fromReason) return fromReason;
   return formatVortexError(err);
 }
 
@@ -83,32 +60,34 @@ export function useDefaultWorkspacesDirDraft(): DefaultWorkspacesDirDraftState {
   const defaultDisplay = homeDir ? defaultWorkspacesDirPath(homeDir, platform) : defaultHintLabel;
   const effectiveDir = resolveDefaultWorkspacesDir(configured || undefined, homeDir, platform);
 
-  const [draft, setDraftRaw] = useState(effectiveDir);
+  const pageDraft = usePageDraftState(effectiveDir, {
+    isEqual: (a, b) => a.trim() === b.trim(),
+  });
   const [saving, setSaving] = useState(false);
   const [errorText, setErrorText] = useState<string | null>(null);
 
   useEffect(() => {
-    setDraftRaw(effectiveDir);
     setErrorText(null);
   }, [effectiveDir]);
 
-  const setDraft = useCallback((next: string) => {
-    setDraftRaw(next);
-    setErrorText(null);
-  }, []);
-
-  const dirty = draft.trim() !== effectiveDir;
+  const setDraft = useCallback(
+    (next: string) => {
+      pageDraft.setDraft(next);
+      setErrorText(null);
+    },
+    [pageDraft],
+  );
 
   const reset = useCallback(() => {
-    setDraftRaw(effectiveDir);
+    pageDraft.reset();
     setErrorText(null);
-  }, [effectiveDir]);
+  }, [pageDraft]);
 
   const save = useCallback(async () => {
     if (saving) return;
-    const nextRaw = draft.trim();
+    const nextRaw = pageDraft.draft.trim();
     if (!nextRaw && !isCustom) {
-      setDraftRaw(effectiveDir);
+      pageDraft.replace(effectiveDir);
       setErrorText(null);
       return;
     }
@@ -117,7 +96,7 @@ export function useDefaultWorkspacesDirDraft(): DefaultWorkspacesDirDraftState {
     try {
       const updated = await setPreferences({ defaultWorkspacesDir: nextRaw } satisfies Partial<UiPreferences>);
       const nextEffective = resolveDefaultWorkspacesDir(updated.defaultWorkspacesDir, homeDir, platform);
-      setDraftRaw(nextEffective);
+      pageDraft.replace(nextEffective);
       toast.push({
         tone: "ok",
         text: nextRaw
@@ -131,19 +110,19 @@ export function useDefaultWorkspacesDirDraft(): DefaultWorkspacesDirDraftState {
     } finally {
       setSaving(false);
     }
-  }, [draft, effectiveDir, homeDir, isCustom, platform, saving, setPreferences, toast, zh]);
+  }, [effectiveDir, homeDir, isCustom, pageDraft, platform, saving, setPreferences, toast, zh]);
 
   return {
-    draft,
+    draft: pageDraft.draft,
     setDraft,
     effectiveDir,
     defaultDisplay,
     defaultHintLabel,
     isCustom,
-    dirty,
+    dirty: pageDraft.dirty,
     saving,
     errorText,
-    changeToken: draft,
+    changeToken: `${pageDraft.changeToken}:${pageDraft.draft}`,
     heading: t("默认工作区目录", "Default Workspaces Folder"),
     save,
     reset,
@@ -398,6 +377,8 @@ export interface StandaloneSettingsPanelProps {
   showDefaultWorkspacesDir?: boolean;
   /** Render the global default launch terminal selector (default true for standalone windows). */
   showDefaultTerminal?: boolean;
+  /** Render an AutoSaveBadge header when this panel contains only instant-apply preferences. */
+  showAutoSaveBadge?: boolean;
   /** Optional plugin-specific preference sections rendered below shared appearance settings. */
   children?: ReactNode;
 }
@@ -410,7 +391,7 @@ interface SettingOption {
 }
 
 interface SettingRow {
-  name: "theme" | "windowFrame" | "density" | "transcriptLayout" | "aiContextBadgeIcon" | "locale" | "motion" | "sound" | "tabTransition" | "confirmBeforeSave";
+  name: "theme" | "windowFrame" | "density" | "transcriptLayout" | "aiContextBadgeIcon" | "locale" | "motion" | "sound" | "tabTransition";
   heading: string;
   note?: string;
   extra?: ReactNode;
@@ -434,6 +415,7 @@ export function StandaloneSettingsPanel({
   showQuotaAutoRefresh = true,
   showDefaultWorkspacesDir = true,
   showDefaultTerminal = true,
+  showAutoSaveBadge = false,
   children,
 }: StandaloneSettingsPanelProps) {
   const { preferences, setPreferences } = useUiPreferences();
@@ -444,7 +426,6 @@ export function StandaloneSettingsPanel({
   const transcriptLayout: TranscriptLayout = preferences.transcriptLayout === "editorial" ? "editorial" : "bubble";
   const aiContextBadgeIcon: AiContextBadgeIcon = normalizeAiContextBadgeIcon(preferences.aiContextBadgeIcon);
   const soundEnabled = preferences.sound === true;
-  const confirmBeforeSave = preferences.confirmBeforeSave !== false;
   const wsDirDraft = useDefaultWorkspacesDirDraft();
 
   const rows: readonly SettingRow[] = [
@@ -686,30 +667,6 @@ export function StandaloneSettingsPanel({
         },
       ],
     },
-    {
-      name: "confirmBeforeSave",
-      heading: t("保存与恢复二次确认", "Two-Click Save & Reset Confirmation"),
-      options: [
-        {
-          value: "on",
-          checked: confirmBeforeSave,
-          title: t("开启（默认）", "On (default)"),
-          desc: t(
-            "点击「保存」或「恢复已保存」需在 4 秒内再点一次确认，防误触；新建时单击直接创建。",
-            "Click Save or Reset twice within 4s to confirm; creating new items still submits in one click.",
-          ),
-        },
-        {
-          value: "off",
-          checked: !confirmBeforeSave,
-          title: t("关闭（单击直接生效）", "Off (single click)"),
-          desc: t(
-            "单击「保存」或「恢复已保存」立即生效，不再提示二次确认。",
-            "Single-click Save or Reset applies immediately without a second confirmation click.",
-          ),
-        },
-      ],
-    },
   ];
 
   const handleRowChange = (name: SettingRow["name"], value: string) => {
@@ -719,18 +676,19 @@ export function StandaloneSettingsPanel({
       if (enabled) sound.preview("knock");
       return;
     }
-    if (name === "confirmBeforeSave") {
-      void setPreferences({ confirmBeforeSave: value === "on" });
-      return;
-    }
     void setPreferences({ [name]: value } as Partial<UiPreferences>);
   };
 
   return (
     <div
-      className={`paper-scroll-body${showDefaultWorkspacesDir ? " sp-standalone-settings-scroll--savebar" : ""}${className ? ` ${className}` : ""}`}
+      className={`paper-scroll-body${showDefaultWorkspacesDir ? " sp-standalone-settings-scroll--footer" : ""}${className ? ` ${className}` : ""}`}
     >
       <div className="paper-settings sp-standalone-settings">
+        {showAutoSaveBadge && (
+          <div className="sp-settings-autosave-head">
+            <AutoSaveBadge />
+          </div>
+        )}
         {rows.map((row) => (
           <div className="paper-settings-row" key={row.name}>
             <h2>{row.heading}</h2>

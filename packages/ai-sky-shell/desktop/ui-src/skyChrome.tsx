@@ -65,6 +65,8 @@ export function useSkyChrome({
     const appEl = document.getElementById("window-app-label");
     const pageEl = document.getElementById("window-page-label");
     const catalogBtn = document.getElementById("catalog-return");
+    const railEl = document.getElementById("capability-rail");
+    const termDockEl = document.getElementById("terminal-dock-root");
     const popoutBtn = document.getElementById("btn-popout-tool");
     const popoutLabel = document.getElementById("popout-tool-label");
     const notifBtn = document.getElementById("btn-sky-notifications");
@@ -80,7 +82,10 @@ export function useSkyChrome({
     const themeLabel = document.getElementById("sky-theme-label");
     const themeUse = document.querySelector("#sky-theme-icon use");
 
+    document.title = tr("sky.chrome.documentTitle", "如AI所书 · As AI Has Written");
     if (appEl) appEl.textContent = tr("sky.chrome.appLabel", "HIKOO · 如AI所书");
+    if (railEl) railEl.setAttribute("aria-label", tr("sky.chrome.railAria", "书签目录"));
+    if (termDockEl) termDockEl.setAttribute("aria-label", tr("sky.chrome.terminalDockAria", "内嵌终端面板"));
     if (pageEl) {
       pageEl.textContent = serviceOffline
         ? `${fullPageTitle(activePageId)} · ${tr("sky.chrome.serviceReconnecting", "正在重新连接后台服务…")}`
@@ -157,8 +162,8 @@ export function useSkyChrome({
       termBadge.textContent = String(count);
       termBadge.classList.toggle("is-tui", tuiCount > 0);
     }
-    if (frameLabel) frameLabel.textContent = isBorderless ? tr("sky.chrome.frameBook", "书阁") : tr("sky.chrome.frameBorderless", "无边框");
-    frameUse?.setAttribute("href", `#i-frame-${isBorderless ? "book" : "borderless"}`);
+    if (frameLabel) frameLabel.textContent = tr("sky.chrome.frameBorderless", "无边框");
+    frameUse?.setAttribute("href", "#i-frame-borderless");
     if (frameBtn) {
       frameBtn.setAttribute("aria-pressed", String(isBorderless));
       frameBtn.setAttribute(

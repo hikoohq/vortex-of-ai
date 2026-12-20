@@ -552,6 +552,12 @@
   border-color: color-mix(in srgb, var(--sp-tone-error) 46%, var(--sp-line-strong));
 }
 
+.spt-root .spt-text + .spt-tool-group--inline,
+.spt-root .spt-tool-group--inline + .spt-text,
+.spt-root .spt-tool-group--inline + .spt-tool-group--inline {
+  margin-top: .55rem;
+}
+
 .spt-root .spt-tool-group-btn {
   display: flex;
   align-items: center;

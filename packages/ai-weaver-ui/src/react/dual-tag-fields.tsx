@@ -3,6 +3,7 @@ import { OFFICIAL_MARKET_CATEGORIES } from "@hikoo-core/ai-law-contracts";
 import { tr } from "../i18n.js";
 import { useUiLocale } from "./bridge.js";
 import { Button } from "./controls.js";
+import { formatVortexError } from "./errors.js";
 import { Field } from "./inputs.js";
 import { PaperCombobox, type PaperComboboxEntry } from "./paper-combobox.js";
 import { usePaperToast } from "./paper-toast.js";
@@ -460,7 +461,7 @@ function UserTagEditorInner({
       toast.push({
         id: `user-tags-${fieldId}`,
         tone: "error",
-        text: err instanceof Error ? err.message : failedText,
+        text: err ? formatVortexError(err) : failedText,
       });
     } finally {
       setSaving(false);

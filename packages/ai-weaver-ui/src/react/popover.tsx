@@ -15,6 +15,8 @@ import { useSurfaceScopeActive } from "./surface-scope.js";
 
 export interface AnchoredPopoverOptions {
   align?: "start" | "end";
+  /** Preferred side relative to the anchor ("bottom" default, or "top" for upward menus above composers). */
+  placement?: "bottom" | "top";
   /** Gap between anchor and popover in px. */
   offset?: number;
   /** Match the anchor width as a minimum. Default true. */
@@ -50,7 +52,7 @@ export function PopoverPortal({ children }: { children: ReactNode }) {
 export function useAnchoredPopover<A extends HTMLElement, P extends HTMLElement>(
   open: boolean,
   onClose: (restoreFocus: boolean) => void,
-  { align = "start", offset = 6, matchWidth = true, minWidth, maxWidth, boundaryRef }: AnchoredPopoverOptions = {},
+  { align = "start", placement = "bottom", offset = 6, matchWidth = true, minWidth, maxWidth, boundaryRef }: AnchoredPopoverOptions = {},
 ) {
   const scopeActive = useSurfaceScopeActive();
   const effectiveOpen = open && scopeActive;
@@ -120,7 +122,10 @@ export function useAnchoredPopover<A extends HTMLElement, P extends HTMLElement>
 
     const spaceBelow = viewH - rect.bottom - offset - pad;
     const spaceAbove = rect.top - offset - pad;
-    const openAbove = naturalH > spaceBelow && spaceAbove > spaceBelow;
+    const openAbove =
+      placement === "top"
+        ? spaceAbove >= Math.min(naturalH || 120, 140) || spaceAbove >= spaceBelow
+        : naturalH > spaceBelow && spaceAbove > spaceBelow;
     const availableHeight = openAbove ? spaceAbove : spaceBelow;
     const cappedMaxH = Math.max(120, Math.floor(Math.min(availableHeight, viewH * 0.68)));
     pop.style.maxHeight = `${cappedMaxH}px`;
@@ -129,15 +134,22 @@ export function useAnchoredPopover<A extends HTMLElement, P extends HTMLElement>
     const height = inBody ? pop.offsetHeight : pop.getBoundingClientRect().height;
     let left = align === "end" ? rect.right - width : rect.left;
     left = Math.min(Math.max(pad, left), Math.max(pad, viewW - width - pad));
-    let top = openAbove ? rect.top - height - offset : rect.bottom + offset;
-    top = Math.min(Math.max(pad, top), Math.max(pad, viewH - height - pad));
-
     pop.style.left = `${Math.round(left - originLeft)}px`;
-    pop.style.top = `${Math.round(top - originTop)}px`;
+
+    if (placement === "top" && openAbove && inBody) {
+      const bottom = Math.min(Math.max(pad, viewH - rect.top + offset), Math.max(pad, viewH - pad - 120));
+      pop.style.top = "";
+      pop.style.bottom = `${Math.round(bottom)}px`;
+    } else {
+      pop.style.bottom = "";
+      let top = openAbove ? rect.top - height - offset : rect.bottom + offset;
+      top = Math.min(Math.max(pad, top), Math.max(pad, viewH - height - pad));
+      pop.style.top = `${Math.round(top - originTop)}px`;
+    }
     pop.style.transformOrigin = `${align === "end" ? "right" : "left"} ${openAbove ? "bottom" : "top"}`;
     pop.dataset.placement = openAbove ? "top" : "bottom";
     pop.dataset.placed = "true";
-  }, [align, offset, matchWidth, minWidth, maxWidth]);
+  }, [align, placement, offset, matchWidth, minWidth, maxWidth]);
 
   useLayoutEffect(() => {
     if (effectiveOpen) place();

@@ -10,9 +10,11 @@ import {
 import { createPortal } from "react-dom";
 import {
   FEEDBACK_PREFILL_EVENT,
+  HARNESS_ACCOUNTS_CHANGED_EVENT,
   NOTIFICATIONS_CHANGED_EVENT,
   type FeedbackOriginPageId,
   type FeedbackPrefillPayload,
+  type HarnessAccountSummary,
   type NotificationCenterSnapshot,
   type ShellViewsBridge,
   type TerminalExitEvent,
@@ -30,6 +32,7 @@ import {
   type BookController,
 } from "@hikoo-core/ai-weaver-ui";
 import {
+  ActionMenu,
   Button,
   NotificationCenterPanel,
   SurfaceScopeProvider,
@@ -41,6 +44,8 @@ import {
   useUiEvent,
   useUiLocale,
   useUiPreferences,
+  type ActionMenuItem,
+  type HarnessEntry,
 } from "@hikoo-core/ai-weaver-ui/react";
 import { CliWorkbench, type CliWorkbenchLaunchIntent } from "@hikoo-core/ai-weaver-ui/terminal";
 import {
@@ -49,19 +54,14 @@ import {
   renderBookPageShell,
   type BookPortalSlots,
 } from "./bookSlots.js";
-import { CatalogStatusBar, CatalogView } from "./CatalogView.js";
+import { CatalogView } from "./CatalogView.js";
+import {
+  summarizeCredentialsCatalog,
+  type ExternalGatewaySecretStatusItem,
+  type McpPreviewResponse,
+} from "./credentials-model.js";
 import { EvaluationComingSoon } from "./EvaluationComingSoon.js";
 import { FeedbackView, type FeedbackDraftState } from "./FeedbackView.js";
-import { QuickFeedbackPanel, type QuickFeedbackLocalDraft } from "./QuickFeedbackPanel.js";
-import { RailFeedbackButton } from "./RailFeedbackButton.js";
-import {
-  FEEDBACK_HANDOFF_EVENT,
-  QUICK_FEEDBACK_TOGGLE_COOLDOWN_MS,
-  type QuickFeedbackHandoffDraft,
-  type QuickFeedbackHandoffEnvelope,
-  type QuickFeedbackOverlaySession,
-  type ShellQuickFeedbackAnchor,
-} from "../../src/quick-feedback-contract.js";
 import {
   resolveSettingsTabId,
   SettingsView,
@@ -79,6 +79,7 @@ import {
   slotForPageId,
   slotFullTitle,
   slotRailLabel,
+  toolForSlot,
   viewIdForPageId,
   type PluginInventory,
   type ResourceItem,
@@ -109,17 +110,12 @@ function resolveStartupPageId(
   return chatSlot && isSlotInstalled(chatSlot, tools) ? "written-chat" : "catalog";
 }
 
-function readQuickFeedbackAnchor(): ShellQuickFeedbackAnchor | undefined {
+function readNotificationAnchor(): { right: number; bottom: number } | undefined {
   if (typeof document === "undefined") return undefined;
-  const btn = document.getElementById("btn-rail-feedback-capture");
-  const rect = btn?.getBoundingClientRect();
-  if (!rect || rect.width <= 0 || rect.height <= 0) return undefined;
-  return {
-    left: Math.round(rect.left),
-    top: Math.round(rect.top),
-    right: Math.round(rect.right),
-    bottom: Math.round(rect.bottom),
-  };
+  const bell = document.getElementById("btn-sky-notifications");
+  const bellRect = bell?.getBoundingClientRect();
+  if (!bellRect || bellRect.width <= 0 || bellRect.height <= 0) return undefined;
+  return { right: Math.round(bellRect.right), bottom: Math.round(bellRect.bottom) };
 }
 
 function normalizeOriginPageId(pageId: string): FeedbackOriginPageId {
@@ -152,13 +148,6 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
     seq: number;
     payload: FeedbackPrefillPayload;
   } | null>(null);
-  const [feedbackHandoff, setFeedbackHandoff] = useState<QuickFeedbackHandoffEnvelope | null>(null);
-  const [quickFeedbackCapturing, setQuickFeedbackCapturing] = useState(false);
-  const [quickFeedbackOpen, setQuickFeedbackOpen] = useState(false);
-  const [quickFeedbackAvailable, setQuickFeedbackAvailable] = useState(Boolean(views));
-  const [quickFeedbackRecapturing, setQuickFeedbackRecapturing] = useState(false);
-  const [fallbackQuickFeedbackSession, setFallbackQuickFeedbackSession] =
-    useState<QuickFeedbackOverlaySession | null>(null);
   const [settingsTab, setSettingsTab] = useState<SettingsTabId>("general");
   const [cliRunningCount, setCliRunningCount] = useState(0);
   const [cliFocusTerminalId, setCliFocusTerminalId] = useState<string | null>(null);
@@ -179,8 +168,13 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
     downloadPageUrl?: string;
   } | null>(null);
   const [nativeOverlaysAvailable, setNativeOverlaysAvailable] = useState(Boolean(views));
+  const [notificationAvailable, setNotificationAvailable] = useState(Boolean(views));
   const [notificationOpen, setNotificationOpen] = useState(false);
   const [notificationUnreadCount, setNotificationUnreadCount] = useState(0);
+  const [blockingDots, setBlockingDots] = useState<{ path: boolean; settings: boolean }>({
+    path: false,
+    settings: false,
+  });
   const [dockSessions, setDockSessions] = useState<TerminalSessionInfo[]>([]);
   const [nativeTerminalOpen, setNativeTerminalOpen] = useState(false);
   const [fallbackTerminalSummary, setFallbackTerminalSummary] = useState<TerminalDockSummary>({
@@ -204,20 +198,11 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
     () => ({ open: notificationOpen, unreadCount: notificationUnreadCount }),
     [notificationOpen, notificationUnreadCount],
   );
-  const useNativeQuickFeedback = nativeOverlaysAvailable && quickFeedbackAvailable;
+  const useNativeNotification = nativeOverlaysAvailable && notificationAvailable;
   const bookRef = useRef<BookController | null>(null);
   const activePageRef = useRef(activePageId);
   const lastOriginPageRef = useRef<FeedbackOriginPageId>(lastOriginPageId);
   const feedbackDraftRef = useRef<FeedbackDraftState | null>(null);
-  const quickFeedbackDraftCacheRef = useRef<QuickFeedbackLocalDraft | null>(null);
-  const quickFeedbackInFlightRef = useRef(false);
-  const quickFeedbackRequestTokenRef = useRef(0);
-  const quickFeedbackToggleAtRef = useRef(0);
-  const quickFeedbackOpenRef = useRef(quickFeedbackOpen);
-  const useNativeQuickFeedbackRef = useRef(useNativeQuickFeedback);
-  const fallbackSessionSeqRef = useRef(0);
-  const localHandoffSeqRef = useRef(0);
-  const receivedHostHandoffSeqRef = useRef(0);
   const prefillSeqRef = useRef(0);
   const cliPrefillSeqRef = useRef(0);
   const harnessFallbackSeqRef = useRef(0);
@@ -231,12 +216,8 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
   const landingInFlightRef = useRef(false);
   const pendingFocusRef = useRef<ShellFocusPayload | null>(null);
   const pendingTurnTargetRef = useRef<string | null>(null);
-
-  const cancelPendingQuickFeedbackOpen = useCallback(() => {
-    quickFeedbackRequestTokenRef.current += 1;
-    quickFeedbackInFlightRef.current = false;
-    setQuickFeedbackCapturing(false);
-  }, []);
+  const useNativeNotificationRef = useRef(useNativeNotification);
+  useNativeNotificationRef.current = useNativeNotification;
 
   const handleToggleTerminal = useCallback(() => {
     if (nativeOverlaysAvailable && bridge) {
@@ -246,27 +227,30 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
     setTerminalToggleSignal((n) => n + 1);
   }, [nativeOverlaysAvailable, bridge]);
   const handleToggleNotifications = useCallback(() => {
-    if (nativeOverlaysAvailable && bridge) {
-      if (!useNativeQuickFeedbackRef.current) {
-        cancelPendingQuickFeedbackOpen();
-        if (quickFeedbackOpenRef.current) {
-          quickFeedbackOpenRef.current = false;
-          setQuickFeedbackOpen(false);
-        }
+    if (useNativeNotificationRef.current && bridge) {
+      const notificationAnchor = readNotificationAnchor();
+      if (notificationAnchor) {
+        void bridge.invoke("shell.overlay.syncLayout", { notificationAnchor }).catch(() => undefined);
       }
-      void bridge.invoke("shell.overlay.setNotification", { toggle: true }).catch(() => undefined);
+      void bridge
+        .invoke<{ notificationOpen?: boolean; notificationAvailable?: boolean }>(
+          "shell.overlay.setNotification",
+          { toggle: true },
+        )
+        .then((nextState) => {
+          if (nextState?.notificationAvailable === false) {
+            setNotificationAvailable(false);
+            setNotificationOpen(true);
+          }
+        })
+        .catch(() => {
+          setNotificationAvailable(false);
+          setNotificationOpen((prev) => !prev);
+        });
       return;
     }
-    setNotificationOpen((prev) => {
-      const next = !prev;
-      if (next) {
-        cancelPendingQuickFeedbackOpen();
-        quickFeedbackOpenRef.current = false;
-        setQuickFeedbackOpen(false);
-      }
-      return next;
-    });
-  }, [nativeOverlaysAvailable, bridge, cancelPendingQuickFeedbackOpen]);
+    setNotificationOpen((prev) => !prev);
+  }, [bridge]);
   const refreshTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const lastPageTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [serviceOffline, setServiceOffline] = useState(false);
@@ -304,15 +288,13 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
   const flushDirtyForPageRef = useRef<(pageId: string) => void>(() => undefined);
 
   activePageRef.current = activePageId;
-  if (activePageId !== "feedback" && !feedbackHandoff) {
+  if (activePageId !== "feedback") {
     lastOriginPageRef.current = normalizeOriginPageId(activePageId);
   }
   toolsRef.current = tools;
   prefsRef.current = preferences;
   windowFrameRef.current = windowFrame;
   snapshotContextRef.current = { theme: resolvedTheme, windowFrame, locale };
-  quickFeedbackOpenRef.current = quickFeedbackOpen;
-  useNativeQuickFeedbackRef.current = useNativeQuickFeedback;
 
   const syncHostContext = useCallback(
     (patch: {
@@ -355,121 +337,28 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
   }, [notificationOpen]);
 
   useEffect(() => {
-    if (!quickFeedbackOpen) return;
-    return dialogStack.registerOverlay();
-  }, [quickFeedbackOpen]);
-
-  const openFallbackQuickFeedback = useCallback(
-    async (originRaw: string, options?: { reuseOverlaySession?: boolean }) => {
-      if (
-        activePageRef.current === "feedback" ||
-        prefsRef.current.feedbackOrb === false ||
-        quickFeedbackInFlightRef.current
-      ) {
-        return;
-      }
-      const expectedPageId = activePageRef.current;
-      const requestToken = ++quickFeedbackRequestTokenRef.current;
-      const isRequestValid = () =>
-        quickFeedbackRequestTokenRef.current === requestToken &&
-        activePageRef.current === expectedPageId &&
-        activePageRef.current !== "feedback" &&
-        prefsRef.current.feedbackOrb !== false;
-
-      quickFeedbackInFlightRef.current = true;
-      setQuickFeedbackCapturing(true);
-      try {
-        if (nativeOverlaysAvailable && bridge) {
-          void bridge.invoke("shell.overlay.setNotification", { open: false }).catch(() => undefined);
-        }
-        setNotificationOpen(false);
-        const normalizedOrigin = normalizeOriginPageId(originRaw);
-
-        // When falling back from a failed native overlay open, preserve its already-captured screenshot
-        // from shell.overlay.quickFeedbackState instead of recapturing.
-        if (options?.reuseOverlaySession && bridge) {
-          const existingState = await bridge
-            .invoke<{
-              available?: boolean;
-              open?: boolean;
-              session?: QuickFeedbackOverlaySession | null;
-            }>("shell.overlay.quickFeedbackState", {})
-            .catch(() => null);
-          if (!isRequestValid()) return;
-          if (
-            existingState?.session?.capture &&
-            (!existingState.session.originPageId || existingState.session.originPageId === normalizedOrigin)
-          ) {
-            const reused = existingState.session;
-            const seq = Math.max(fallbackSessionSeqRef.current + 1, reused.seq);
-            fallbackSessionSeqRef.current = seq;
-            setFallbackQuickFeedbackSession({
-              seq,
-              originPageId: reused.originPageId || normalizedOrigin,
-              capture: reused.capture,
-            });
-            quickFeedbackOpenRef.current = true;
-            setQuickFeedbackOpen(true);
-            return;
-          }
-        }
-
-        let captured: FeedbackPrefillPayload | null = null;
-        if (bridge) {
-          captured = await bridge
-            .invoke<FeedbackPrefillPayload | null>("shell.feedback.capture", {
-              originPageId: normalizedOrigin,
-            })
-            .catch(() => null);
-        }
-        if (!isRequestValid()) return;
-        const seq = ++fallbackSessionSeqRef.current;
-        setFallbackQuickFeedbackSession({
-          seq,
-          originPageId: captured?.originPageId ?? normalizedOrigin,
-          capture: captured?.capture ?? null,
-        });
-        quickFeedbackOpenRef.current = true;
-        setQuickFeedbackOpen(true);
-      } finally {
-        if (quickFeedbackRequestTokenRef.current === requestToken) {
-          quickFeedbackInFlightRef.current = false;
-          setQuickFeedbackCapturing(false);
-        }
-      }
-    },
-    [bridge, nativeOverlaysAvailable],
-  );
-
-  useEffect(() => {
     if (!bridge) return;
     let alive = true;
     void bridge
       .invoke<{
         available?: boolean;
         notificationOpen?: boolean;
+        notificationAvailable?: boolean;
         terminalOpen?: boolean;
-        quickFeedbackOpen?: boolean;
-        quickFeedbackAvailable?: boolean;
       }>("shell.overlay.state", {})
       .then((res) => {
         if (!alive || !res) return;
         const overlaysOk = Boolean(res.available);
-        const qfOk = typeof res.quickFeedbackAvailable === "boolean" ? res.quickFeedbackAvailable : false;
+        const notifOk = typeof res.notificationAvailable === "boolean" ? res.notificationAvailable : overlaysOk;
         setNativeOverlaysAvailable(overlaysOk);
-        setQuickFeedbackAvailable(qfOk);
-        useNativeQuickFeedbackRef.current = overlaysOk && qfOk;
+        setNotificationAvailable(notifOk);
         if (typeof res.notificationOpen === "boolean") setNotificationOpen(res.notificationOpen);
         if (typeof res.terminalOpen === "boolean") setNativeTerminalOpen(res.terminalOpen);
-        if (overlaysOk && qfOk && typeof res.quickFeedbackOpen === "boolean") {
-          setQuickFeedbackOpen(res.quickFeedbackOpen);
-        }
       })
       .catch(() => {
         if (alive) {
           setNativeOverlaysAvailable(false);
-          setQuickFeedbackAvailable(false);
-          useNativeQuickFeedbackRef.current = false;
+          setNotificationAvailable(false);
         }
       });
     return () => {
@@ -479,39 +368,15 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
 
   useUiEvent<{
     notificationOpen?: boolean;
+    notificationAvailable?: boolean;
     terminalOpen?: boolean;
-    quickFeedbackOpen?: boolean;
-    quickFeedbackAvailable?: boolean;
   }>("shell.overlay.state", (payload) => {
     if (typeof payload?.terminalOpen === "boolean") setNativeTerminalOpen(payload.terminalOpen);
+    if (typeof payload?.notificationAvailable === "boolean") {
+      setNotificationAvailable(payload.notificationAvailable);
+    }
     if (typeof payload?.notificationOpen === "boolean") {
       setNotificationOpen(payload.notificationOpen);
-      if (payload.notificationOpen) {
-        cancelPendingQuickFeedbackOpen();
-        if (typeof payload.quickFeedbackAvailable === "boolean") {
-          setQuickFeedbackAvailable(payload.quickFeedbackAvailable);
-          if (!payload.quickFeedbackAvailable) useNativeQuickFeedbackRef.current = false;
-        }
-        quickFeedbackOpenRef.current = false;
-        setQuickFeedbackOpen(false);
-        return;
-      }
-    }
-    const wasUsingNative = useNativeQuickFeedbackRef.current;
-    if (typeof payload?.quickFeedbackAvailable === "boolean") {
-      setQuickFeedbackAvailable(payload.quickFeedbackAvailable);
-      if (!payload.quickFeedbackAvailable) {
-        useNativeQuickFeedbackRef.current = false;
-        if (wasUsingNative && (quickFeedbackInFlightRef.current || quickFeedbackOpenRef.current)) {
-          quickFeedbackOpenRef.current = false;
-          void openFallbackQuickFeedback(activePageRef.current, { reuseOverlaySession: true });
-          return;
-        }
-      }
-    }
-    if (typeof payload?.quickFeedbackOpen === "boolean" && useNativeQuickFeedbackRef.current) {
-      quickFeedbackOpenRef.current = payload.quickFeedbackOpen;
-      setQuickFeedbackOpen(payload.quickFeedbackOpen);
     }
   });
 
@@ -572,8 +437,6 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
     );
   });
 
-  const showRailFeedback = preferences.feedbackOrb !== false && activePageId !== "feedback";
-
   useEffect(() => {
     if (!bridge) return;
     let rafId = 0;
@@ -590,18 +453,11 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
         height: Math.max(0, Math.floor(rect.bottom) - Math.ceil(rect.top)),
       };
       if (nativeOverlaysAvailable) {
-        const bell = document.getElementById("btn-sky-notifications");
-        const bellRect = bell?.getBoundingClientRect();
-        const notificationAnchor =
-          bellRect && bellRect.width > 0 && bellRect.height > 0
-            ? { right: Math.round(bellRect.right), bottom: Math.round(bellRect.bottom) }
-            : undefined;
-        const quickFeedbackAnchor = readQuickFeedbackAnchor();
+        const notificationAnchor = readNotificationAnchor();
         void bridge
           .invoke("shell.overlay.syncLayout", {
             stageBounds,
             ...(notificationAnchor ? { notificationAnchor } : {}),
-            ...(quickFeedbackAnchor ? { quickFeedbackAnchor } : {}),
           })
           .catch(() => undefined);
       }
@@ -619,7 +475,7 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
       observer?.disconnect();
       window.removeEventListener("resize", scheduleBounds);
     };
-  }, [bridge, windowFrame, locale, nativeOverlaysAvailable, showRailFeedback, slots]);
+  }, [bridge, windowFrame, locale, nativeOverlaysAvailable, slots, activePageId]);
 
   const {
     embedErrors,
@@ -715,7 +571,6 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
       onPageTransitionStart(id) {
         cancelAllDissolves();
         if (id !== activePageRef.current) {
-          cancelPendingQuickFeedbackOpen();
           if (!initializedLandingRef.current && !landingInFlightRef.current) {
             userNavigatedRef.current = true;
           }
@@ -1071,35 +926,6 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
     setFeedbackPrefill((prev) => (prev && prev.seq === seq ? null : prev));
   }, []);
 
-  const handleConsumeHandoff = useCallback((seq: number) => {
-    setFeedbackHandoff((prev) => (prev && prev.seq === seq ? null : prev));
-  }, []);
-
-  const applyQuickFeedbackHandoff = useCallback(
-    (draft: QuickFeedbackHandoffDraft, hostSeq?: number) => {
-      const originCandidate = draft.lastOriginPageId;
-      if (
-        originCandidate === "catalog" ||
-        (originCandidate !== "feedback" && Boolean(slotForPageId(originCandidate)))
-      ) {
-        lastOriginPageRef.current = originCandidate;
-        setLastOriginPageId(originCandidate);
-      }
-      const nextSeq = Math.max(localHandoffSeqRef.current + 1, hostSeq ?? 0);
-      localHandoffSeqRef.current = nextSeq;
-      quickFeedbackDraftCacheRef.current = null;
-      cancelPendingQuickFeedbackOpen();
-      quickFeedbackOpenRef.current = false;
-      setQuickFeedbackOpen(false);
-      setNotificationOpen(false);
-      setFeedbackHandoff({ seq: nextSeq, draft });
-      if (activePageRef.current !== "feedback") {
-        void bookRef.current?.selectPage("feedback", true);
-      }
-    },
-    [cancelPendingQuickFeedbackOpen],
-  );
-
   const handleConsumeCliLaunchIntent = useCallback((seq: number) => {
     setCliLaunchIntent((prev) => (prev && prev.seq === seq ? null : prev));
   }, []);
@@ -1112,130 +938,6 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
         : "catalog";
     handleGotoPage(target);
   }, [handleGotoPage]);
-
-  const handleCloseFallbackQuickFeedback = useCallback(() => {
-    cancelPendingQuickFeedbackOpen();
-    quickFeedbackOpenRef.current = false;
-    setQuickFeedbackOpen(false);
-  }, [cancelPendingQuickFeedbackOpen]);
-
-  const handleQuickFeedbackToggle = useCallback(async () => {
-    if (activePageRef.current === "feedback" || prefsRef.current.feedbackOrb === false) return;
-    const now = Date.now();
-    if (now - quickFeedbackToggleAtRef.current < QUICK_FEEDBACK_TOGGLE_COOLDOWN_MS) return;
-    quickFeedbackToggleAtRef.current = now;
-
-    if (useNativeQuickFeedbackRef.current && bridge) {
-      if (quickFeedbackOpenRef.current) {
-        cancelPendingQuickFeedbackOpen();
-        void bridge.invoke("shell.overlay.setQuickFeedback", { open: false }).catch(() => undefined);
-        return;
-      }
-      if (quickFeedbackInFlightRef.current) return;
-      const expectedPageId = activePageRef.current;
-      const requestToken = ++quickFeedbackRequestTokenRef.current;
-      const isRequestValid = () =>
-        quickFeedbackRequestTokenRef.current === requestToken &&
-        activePageRef.current === expectedPageId &&
-        activePageRef.current !== "feedback" &&
-        prefsRef.current.feedbackOrb !== false;
-
-      quickFeedbackInFlightRef.current = true;
-      setQuickFeedbackCapturing(true);
-      let fellBack = false;
-      try {
-        const quickFeedbackAnchor = readQuickFeedbackAnchor();
-        if (quickFeedbackAnchor) {
-          void bridge.invoke("shell.overlay.syncLayout", { quickFeedbackAnchor }).catch(() => undefined);
-        }
-        const nextState = await bridge.invoke<{
-          quickFeedbackOpen?: boolean;
-          quickFeedbackAvailable?: boolean;
-        }>("shell.overlay.setQuickFeedback", {
-          toggle: true,
-          capture: true,
-          originPageId: expectedPageId,
-        });
-        if (!isRequestValid()) return;
-        if (nextState?.quickFeedbackAvailable === false || !useNativeQuickFeedbackRef.current) {
-          fellBack = true;
-          useNativeQuickFeedbackRef.current = false;
-          setQuickFeedbackAvailable(false);
-        } else if (typeof nextState?.quickFeedbackOpen === "boolean") {
-          quickFeedbackOpenRef.current = nextState.quickFeedbackOpen;
-          setQuickFeedbackOpen(nextState.quickFeedbackOpen);
-        }
-      } catch {
-        if (!isRequestValid()) return;
-        fellBack = true;
-        useNativeQuickFeedbackRef.current = false;
-        setQuickFeedbackAvailable(false);
-      } finally {
-        if (quickFeedbackRequestTokenRef.current === requestToken) {
-          quickFeedbackInFlightRef.current = false;
-          setQuickFeedbackCapturing(false);
-        }
-      }
-      if (fellBack && isRequestValid()) {
-        await openFallbackQuickFeedback(expectedPageId, { reuseOverlaySession: true });
-      }
-      return;
-    }
-
-    if (quickFeedbackOpenRef.current) {
-      handleCloseFallbackQuickFeedback();
-      return;
-    }
-    if (quickFeedbackInFlightRef.current) return;
-    await openFallbackQuickFeedback(activePageRef.current);
-  }, [bridge, cancelPendingQuickFeedbackOpen, handleCloseFallbackQuickFeedback, openFallbackQuickFeedback]);
-
-  const handleFallbackQuickFeedbackRecapture = useCallback(
-    async (origin: FeedbackOriginPageId): Promise<FeedbackPrefillPayload | null> => {
-      setQuickFeedbackRecapturing(true);
-      try {
-        await new Promise<void>((resolve) => {
-          requestAnimationFrame(() => requestAnimationFrame(() => resolve()));
-        });
-        if (!bridge) return null;
-        return await bridge
-          .invoke<FeedbackPrefillPayload | null>("shell.feedback.capture", { originPageId: origin })
-          .catch(() => null);
-      } finally {
-        setQuickFeedbackRecapturing(false);
-      }
-    },
-    [bridge],
-  );
-
-  // Cancel pending open & auto-close DOM fallback popover on page switch, entering feedback, or feedbackOrb=false.
-  const prevActivePageForQfRef = useRef(activePageId);
-  useEffect(() => {
-    const changed = prevActivePageForQfRef.current !== activePageId;
-    prevActivePageForQfRef.current = activePageId;
-    if (changed || activePageId === "feedback") {
-      cancelPendingQuickFeedbackOpen();
-      if (!useNativeQuickFeedbackRef.current && quickFeedbackOpenRef.current) {
-        quickFeedbackOpenRef.current = false;
-        setQuickFeedbackOpen(false);
-      }
-    }
-  }, [activePageId, cancelPendingQuickFeedbackOpen]);
-
-  useEffect(() => {
-    if (preferences.feedbackOrb === false) {
-      cancelPendingQuickFeedbackOpen();
-      if (!useNativeQuickFeedbackRef.current && quickFeedbackOpenRef.current) {
-        quickFeedbackOpenRef.current = false;
-        setQuickFeedbackOpen(false);
-      }
-    }
-  }, [preferences.feedbackOrb, cancelPendingQuickFeedbackOpen]);
-
-  useLayoutEffect(() => {
-    const footer = slots?.capabilityRailFooter;
-    if (footer) footer.hidden = !showRailFeedback;
-  }, [slots, showRailFeedback]);
 
   const handleRecapturePreviousPage = useCallback(async () => {
     if (!bridge) return;
@@ -1256,48 +958,107 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
     setFeedbackPrefill({ seq, payload });
   });
 
-  // Pull pending handoff on mount + subscribe to Push handoff events (monotonically deduplicated by seq).
-  useEffect(() => {
+  const syncBlockingDots = useCallback(async () => {
     if (!bridge) return;
-    let alive = true;
-    void bridge
-      .invoke<QuickFeedbackHandoffEnvelope | null>("shell.feedback.consumeHandoff", {})
-      .then((envelope) => {
-        if (!alive || !envelope || typeof envelope.seq !== "number" || !envelope.draft) return;
-        if (envelope.seq <= receivedHostHandoffSeqRef.current) return;
-        receivedHostHandoffSeqRef.current = envelope.seq;
-        applyQuickFeedbackHandoff(envelope.draft, envelope.seq);
-      })
-      .catch(() => undefined);
-    return () => {
-      alive = false;
-    };
-  }, [bridge, applyQuickFeedbackHandoff]);
+    try {
+      const credSummary = summarizeCredentialsCatalog(resources);
+      const boundHarnessIds = new Set<string>();
+      const boundAccountIds = new Set<string>();
+      let hasPoolIdentity = false;
+      for (const item of resources) {
+        if (item.kind !== "identity") continue;
+        const hId = typeof item.harness === "string" ? item.harness.trim() : "";
+        if (hId) boundHarnessIds.add(hId);
+        const acc = typeof item.accountId === "string" ? item.accountId.trim() : "";
+        if (acc) boundAccountIds.add(acc);
+        if (item.accountPool === true) hasPoolIdentity = true;
+      }
+      const keyedExtIds = credSummary.externalGateways
+        .filter((gw) => Boolean(gw.apiKeySecretRef))
+        .map((gw) => gw.id);
+      const previewBindings = credSummary.referencedBindings.filter((b) => !b.harnessMissing);
 
-  useUiEvent<QuickFeedbackHandoffEnvelope>(FEEDBACK_HANDOFF_EVENT, (envelope) => {
-    if (!envelope || typeof envelope.seq !== "number" || !envelope.draft) return;
-    if (envelope.seq <= receivedHostHandoffSeqRef.current) return;
-    receivedHostHandoffSeqRef.current = envelope.seq;
-    applyQuickFeedbackHandoff(envelope.draft, envelope.seq);
-    void bridge?.invoke("shell.feedback.consumeHandoff", { seq: envelope.seq }).catch(() => undefined);
-  });
+      const [harnessesRes, accountsRes, extRes, ...previewResults] = await Promise.allSettled([
+        boundHarnessIds.size > 0
+          ? bridge.invoke<{ harnesses?: HarnessEntry[] }>("harnesses.list", {})
+          : Promise.resolve({ harnesses: [] as HarnessEntry[] }),
+        boundAccountIds.size > 0 || hasPoolIdentity
+          ? bridge.invoke<{ accounts?: HarnessAccountSummary[] }>("harnessAccounts.list", {})
+          : Promise.resolve({ accounts: [] as HarnessAccountSummary[] }),
+        keyedExtIds.length > 0
+          ? coreCall<ExternalGatewaySecretStatusItem[]>(bridge, "gateway.external.secrets.status", {
+              gatewayIds: keyedExtIds,
+            })
+          : Promise.resolve([] as ExternalGatewaySecretStatusItem[]),
+        ...previewBindings.map((b) =>
+          coreCall<McpPreviewResponse>(bridge, "mcp.preview", {
+            mcpId: b.mcpId,
+            harnessId: b.harnessId,
+          }),
+        ),
+      ]);
+
+      let pathBlocking = false;
+      if (harnessesRes.status === "fulfilled") {
+        for (const entry of harnessesRes.value?.harnesses ?? []) {
+          if (!boundHarnessIds.has(entry.id)) continue;
+          const badTrust =
+            !entry.available ||
+            !entry.granted ||
+            entry.approvalState === "pending" ||
+            entry.approvalState === "changed";
+          if (badTrust) {
+            pathBlocking = true;
+            break;
+          }
+        }
+      }
+      if (!pathBlocking && accountsRes.status === "fulfilled") {
+        for (const acc of accountsRes.value?.accounts ?? []) {
+          const bound = boundAccountIds.has(acc.id) || (acc.usedBy?.length ?? 0) > 0;
+          if (!bound) continue;
+          if (acc.lastAuthState === "logged-out") {
+            pathBlocking = true;
+            break;
+          }
+        }
+      }
+
+      let settingsBlocking = false;
+      if (extRes.status === "fulfilled") {
+        for (const row of Array.isArray(extRes.value) ? extRes.value : []) {
+          if (row.destinationChanged) {
+            settingsBlocking = true;
+            break;
+          }
+        }
+      }
+      if (!settingsBlocking) {
+        for (const res of previewResults) {
+          if (res.status === "fulfilled" && res.value && res.value.granted === false) {
+            settingsBlocking = true;
+            break;
+          }
+        }
+      }
+
+      setBlockingDots((prev) =>
+        prev.path === pathBlocking && prev.settings === settingsBlocking
+          ? prev
+          : { path: pathBlocking, settings: settingsBlocking },
+      );
+    } catch {
+      // Non-blocking background dot check.
+    }
+  }, [bridge, resources]);
 
   useEffect(() => {
-    const btn = document.getElementById("tab-cli-workbench");
-    if (!btn) return;
-    let badge = btn.querySelector<HTMLElement>(".sky-bookmark-badge");
-    if (cliRunningCount > 0) {
-      if (!badge) {
-        badge = document.createElement("span");
-        badge.className = "sky-bookmark-badge";
-        badge.setAttribute("aria-hidden", "true");
-        btn.append(badge);
-      }
-      badge.textContent = String(cliRunningCount);
-    } else if (badge) {
-      badge.remove();
-    }
-  }, [cliRunningCount, bookSignature]);
+    void syncBlockingDots();
+  }, [syncBlockingDots]);
+
+  useUiEvent(HARNESS_ACCOUNTS_CHANGED_EVENT, () => {
+    void syncBlockingDots();
+  });
 
   useUiEvent<unknown>("shell.navigate", (raw) => {
     const focus = normalizeFocusPayload(raw);
@@ -1514,30 +1275,115 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
     [pluginInventory],
   );
 
-  useEffect(() => {
-    const btn = document.getElementById("tab-market");
-    if (!btn) return;
-    let badge = btn.querySelector<HTMLElement>(".sky-bookmark-badge");
-    if (pluginErrorCount > 0) {
-      if (!badge) {
-        badge = document.createElement("span");
-        badge.className = "sky-bookmark-badge sky-bookmark-badge--alert";
-        btn.append(badge);
-      }
-      badge.textContent = "!";
-      badge.setAttribute("aria-label", tr("sky.catalog.needsAttention", "有异常需要处理"));
-    } else if (badge) {
-      badge.remove();
-    }
-  }, [pluginErrorCount, bookSignature, locale]);
-
   const pathInstalled = useMemo(() => {
     const pathSlot = slotForPageId("plugin-hikoo-path-of-ai");
     return Boolean(pathSlot && isSlotInstalled(pathSlot, tools));
   }, [tools]);
 
+  useEffect(() => {
+    const activeDots = new Set<string>();
+    if (blockingDots.path) {
+      activeDots.add(pathInstalled ? "plugin-hikoo-path-of-ai" : "settings");
+    }
+    if (blockingDots.settings) {
+      activeDots.add("settings");
+    }
+    if (pluginErrorCount > 0) {
+      activeDots.add("market");
+    }
+    const dotAria = tr("sky.chrome.blockingDotAria", "有阻塞项待处理");
+    for (const slot of SHELL_SLOTS) {
+      const btn = document.getElementById(`tab-${slot.pageId}`);
+      if (!btn) continue;
+      const existing = btn.querySelector<HTMLElement>(".sky-bookmark-dot");
+      if (activeDots.has(slot.pageId)) {
+        const dot = existing ?? document.createElement("span");
+        dot.className = "sky-bookmark-dot";
+        dot.setAttribute("aria-label", dotAria);
+        dot.setAttribute("title", dotAria);
+        if (!existing) btn.append(dot);
+      } else if (existing) {
+        existing.remove();
+      }
+    }
+  }, [blockingDots.path, blockingDots.settings, pathInstalled, pluginErrorCount, bookSignature, locale]);
+
+  const activeSlot = slotForPageId(activePageId);
+  const activeTool = activeSlot ? toolForSlot(tools, activeSlot) : undefined;
+  const activeCanStandalone = Boolean(
+    activeSlot?.canStandalone &&
+      activeSlot.standaloneTarget &&
+      isSlotInstalled(activeSlot, tools) &&
+      (!activeTool?.modes || activeTool.modes.includes("standalone")),
+  );
+
+  const narrowMoreItems = useMemo<readonly ActionMenuItem[]>(() => {
+    const termCount = terminalSummary.runningCount;
+    const termLabel =
+      termCount > 0
+        ? `${tr("sky.chrome.terminalLabel", "终端")} (${termCount})`
+        : tr("sky.chrome.terminalLabel", "终端");
+    return [
+      {
+        id: "terminal",
+        label: termLabel,
+        checked: Boolean(terminalSummary.open),
+        onSelect: () => handleToggleTerminal(),
+      },
+      {
+        id: "borderless",
+        label: tr("sky.chrome.frameBorderless", "无边框"),
+        checked: windowFrame === "borderless",
+        onSelect: () => {
+          const next = windowFrameRef.current === "borderless" ? "book" : "borderless";
+          void setPreferences({ windowFrame: next });
+        },
+      },
+      {
+        id: "night-theme",
+        label: tr("sky.chrome.nightThemeLabel", "夜间主题"),
+        checked: resolvedTheme === "night",
+        onSelect: () => {
+          const next = theme.mode() === "night" ? "day" : "night";
+          void setPreferences({ theme: next });
+        },
+      },
+      {
+        id: "popout",
+        label: tr("sky.chrome.popoutLabel", "独立窗口"),
+        hidden: !activeCanStandalone,
+        separatorBefore: true,
+        onSelect: () => {
+          if (activeSlot?.standaloneTarget) handleOpenTool(activeSlot.standaloneTarget);
+        },
+      },
+    ];
+  }, [
+    activeCanStandalone,
+    activeSlot?.standaloneTarget,
+    handleOpenTool,
+    handleToggleTerminal,
+    locale,
+    resolvedTheme,
+    setPreferences,
+    terminalSummary.open,
+    terminalSummary.runningCount,
+    windowFrame,
+  ]);
+
   return (
     <>
+      {slots?.utilityMoreSlot &&
+        createPortal(
+          <ActionMenu
+            className="sky-utility-more-menu"
+            ariaLabel={tr("sky.chrome.moreMenuAria", "更多窗口操作")}
+            align="end"
+            items={narrowMoreItems}
+          />,
+          slots.utilityMoreSlot,
+        )}
+
       {slots?.catalogContent &&
         createPortal(
           <SurfaceScopeProvider active={activePageId === "catalog"} portalContainer={slots.workArea}>
@@ -1560,12 +1406,6 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
             />
           </SurfaceScopeProvider>,
           slots.catalogContent,
-        )}
-
-      {slots?.catalogStatusbar &&
-        createPortal(
-          <CatalogStatusBar resources={resources} lastUpdated={lastUpdated} />,
-          slots.catalogStatusbar,
         )}
 
       {slots?.cliWorkbenchContent &&
@@ -1601,8 +1441,6 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
               draftRef={feedbackDraftRef}
               prefill={feedbackPrefill}
               onConsumePrefill={handleConsumePrefill}
-              handoff={feedbackHandoff}
-              onConsumeHandoff={handleConsumeHandoff}
               onRecapturePreviousPage={handleRecapturePreviousPage}
               onReturnPreviousPage={handleReturnPreviousPage}
             />
@@ -1682,17 +1520,6 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
           );
         })}
 
-      {slots?.capabilityRailFooter &&
-        createPortal(
-          <RailFeedbackButton
-            visible={showRailFeedback}
-            open={quickFeedbackOpen}
-            capturing={quickFeedbackCapturing}
-            onCapture={() => void handleQuickFeedbackToggle()}
-          />,
-          slots.capabilityRailFooter,
-        )}
-
       {slots?.workArea &&
         updateBanner &&
         updateBanner.status === "update-required" &&
@@ -1718,7 +1545,7 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
           slots.workArea,
         )}
 
-      {!nativeOverlaysAvailable &&
+      {!useNativeNotification &&
         notificationOpen &&
         typeof document !== "undefined" &&
         createPortal(
@@ -1733,32 +1560,6 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
                   const { pageId, ...rest } = focus;
                   handleGotoPage(pageId, rest);
                 }
-              }}
-            />
-          </div>,
-          document.body,
-        )}
-
-      {!useNativeQuickFeedback &&
-        quickFeedbackOpen &&
-        typeof document !== "undefined" &&
-        createPortal(
-          <div
-            className="sky-qf-fallback-popover"
-            data-dialog-stack-layer="true"
-            hidden={quickFeedbackRecapturing}
-          >
-            <QuickFeedbackPanel
-              mode="fallback"
-              visible={quickFeedbackOpen && !quickFeedbackRecapturing}
-              session={fallbackQuickFeedbackSession}
-              capturing={quickFeedbackCapturing}
-              draftCacheRef={quickFeedbackDraftCacheRef}
-              onClose={handleCloseFallbackQuickFeedback}
-              onRecapture={handleFallbackQuickFeedbackRecapture}
-              onExpandToFull={(draft) => {
-                quickFeedbackDraftCacheRef.current = null;
-                applyQuickFeedbackHandoff(draft);
               }}
             />
           </div>,

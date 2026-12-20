@@ -11,9 +11,11 @@ import {
 } from "@hikoo-core/ai-law-contracts";
 import { tr } from "@hikoo-core/ai-weaver-ui";
 import {
+  AutoSaveBadge,
   Button,
   DefaultTerminalSettingRow,
   DefaultWorkspacesDirSettingRow,
+  EmptyState,
   Field,
   HarnessManagerPanel,
   Notice,
@@ -23,13 +25,16 @@ import {
   StandaloneSettingsPanel,
   StatusBadge,
   formatVortexError,
+  isSafeHttpsUrl,
   useDefaultWorkspacesDirDraft,
+  usePageDraftState,
   usePaperToast,
   useUiBridge,
   useUiEvent,
   useUiLocale,
   useUiPreferences,
   type HarnessManagerFocusRequest,
+  type PageSaveValidationIssue,
   type PaperTabItem,
 } from "@hikoo-core/ai-weaver-ui/react";
 import {
@@ -237,7 +242,7 @@ function GeneralSettingsTab({
   };
 
   return (
-    <div className="paper-scroll-body sky-settings-scroll-savebar">
+    <div className="paper-scroll-body sky-settings-scroll-body">
       <div className="paper-settings sp-standalone-settings">
         <div className="paper-settings-row" data-setting-row="startupLanding">
           <h2>{tr("sky.settings.landingTitle", "启动默认落点")}</h2>
@@ -491,7 +496,6 @@ function NetworkMarketSettingsTab() {
   const { preferences, setPreferences } = useUiPreferences();
 
   const [routingDoc, setRoutingDoc] = useState<NetworkRoutingDoc | null>(null);
-  const [mirrorInput, setMirrorInput] = useState("");
   const [mirrorSaving, setMirrorSaving] = useState(false);
   const [mirrorError, setMirrorError] = useState<string | null>(null);
   const setMirrorFeedback = (next: { tone: "ok" | "error"; text: string } | null) => {
@@ -506,7 +510,6 @@ function NetworkMarketSettingsTab() {
       .then((res) => {
         if (!alive || !res) return;
         setRoutingDoc(res);
-        setMirrorInput(typeof res.marketMirrorUrl === "string" ? res.marketMirrorUrl : "");
         setMirrorError(null);
       })
       .catch(() => undefined);
@@ -516,11 +519,28 @@ function NetworkMarketSettingsTab() {
   }, [bridge]);
 
   const savedMirror = typeof routingDoc?.marketMirrorUrl === "string" ? routingDoc.marketMirrorUrl.trim() : "";
-  const mirrorDirty = mirrorInput.trim() !== savedMirror;
+  const mirrorDraft = usePageDraftState<string>(savedMirror, {
+    isEqual: (a, b) => a.trim() === b.trim(),
+  });
+  const trimmedMirror = mirrorDraft.draft.trim();
+  const mirrorInvalidMsg =
+    trimmedMirror && !isSafeHttpsUrl(trimmedMirror)
+      ? tr("sky.settings.mirrorInvalidUrl", "请输入以 https:// 开头的完整网址")
+      : null;
+  const mirrorValidationIssues: readonly PageSaveValidationIssue[] | undefined = mirrorInvalidMsg
+    ? [
+        {
+          fieldId: "sky-setting-market-mirror",
+          label: tr("sky.settings.mirrorTitle", "市场镜像源（可选）"),
+          message: mirrorInvalidMsg,
+        },
+      ]
+    : undefined;
 
   const handleSaveMirror = async (rawValue: string) => {
     if (!bridge || mirrorSaving) return;
     const trimmed = rawValue.trim();
+    if (trimmed && !isSafeHttpsUrl(trimmed)) return;
     setMirrorSaving(true);
     setMirrorError(null);
     try {
@@ -530,8 +550,9 @@ function NetworkMarketSettingsTab() {
       else delete next.marketMirrorUrl;
       const saved = await bridge.invoke<NetworkRoutingDoc>("network.routing.save", next);
       const effective = saved ?? next;
+      const effectiveUrl = typeof effective.marketMirrorUrl === "string" ? effective.marketMirrorUrl.trim() : "";
       setRoutingDoc(effective);
-      setMirrorInput(typeof effective.marketMirrorUrl === "string" ? effective.marketMirrorUrl : "");
+      mirrorDraft.commit(effectiveUrl);
       setMirrorFeedback({
         tone: "ok",
         text: trimmed
@@ -548,7 +569,7 @@ function NetworkMarketSettingsTab() {
   };
 
   return (
-    <div className="paper-scroll-body sky-settings-scroll-savebar">
+    <div className="paper-scroll-body sky-settings-scroll-body">
       <div className="paper-settings sp-standalone-settings">
         <div className="paper-settings-row" data-setting-row="marketCommunity">
           <h2>{tr("sky.settings.marketTitle", "市场")}</h2>
@@ -592,17 +613,21 @@ function NetworkMarketSettingsTab() {
           <h2>{tr("sky.settings.mirrorTitle", "市场镜像源（可选）")}</h2>
           <fieldset>
             <Field
+              fieldId="sky-setting-market-mirror"
               label={tr("sky.settings.mirrorLabel", "自定义 HTTPS 镜像地址")}
               hint={tr("sky.settings.mirrorHint", "")}
+              error={mirrorInvalidMsg ?? mirrorError ?? undefined}
             >
               <input
+                id="sky-setting-market-mirror"
                 type="url"
                 className="sp-input sp-input--mono"
-                value={mirrorInput}
+                value={mirrorDraft.draft}
                 placeholder="https://mirror.example.com/market-of-ai"
                 disabled={mirrorSaving}
+                aria-invalid={mirrorInvalidMsg || mirrorError ? "true" : undefined}
                 onChange={(e) => {
-                  setMirrorInput(e.target.value);
+                  mirrorDraft.setDraft(e.target.value);
                   if (mirrorError) setMirrorError(null);
                 }}
               />
@@ -612,18 +637,19 @@ function NetworkMarketSettingsTab() {
       </div>
       <PageSaveBar
         mode="edit"
-        dirty={mirrorDirty}
+        dirty={mirrorDraft.dirty}
         saving={mirrorSaving}
         dirtySections={
-          mirrorDirty
+          mirrorDraft.dirty
             ? [{ id: "market-mirror", label: tr("sky.settings.mirrorTitle", "市场镜像源（可选）") }]
             : undefined
         }
+        validationIssues={mirrorValidationIssues}
         errorText={mirrorError}
-        changeToken={mirrorInput}
-        onSave={() => void handleSaveMirror(mirrorInput)}
+        changeToken={mirrorDraft.changeToken}
+        onSave={() => void handleSaveMirror(mirrorDraft.draft)}
         onReset={() => {
-          setMirrorInput(savedMirror);
+          mirrorDraft.reset();
           setMirrorError(null);
         }}
       />
@@ -834,6 +860,9 @@ function SystemUpdatesSettingsTab({ active }: { active: boolean }) {
   return (
     <div className="paper-scroll-body">
       <div className="paper-settings sp-standalone-settings">
+        <div className="sp-settings-autosave-head">
+          <AutoSaveBadge />
+        </div>
         <MacosPermissionsRow active={active} />
 
         <div className="paper-settings-row" data-setting-row="autostart">
@@ -875,9 +904,12 @@ function SystemUpdatesSettingsTab({ active }: { active: boolean }) {
                   </Button>
                 </div>
               ) : (
-                <p className="paper-settings-status">
-                  {tr("sky.settings.bgServicesLoading", "正在扫描本机后台服务…")}
-                </p>
+                <EmptyState
+                  inline
+                  loading
+                  skeletonLines={2}
+                  loadingText={tr("sky.settings.bgServicesLoading", "正在扫描本机后台服务…")}
+                />
               )
             ) : !bgServices.supported ? (
               <p className="paper-settings-status">
@@ -934,6 +966,13 @@ function SystemUpdatesSettingsTab({ active }: { active: boolean }) {
                     {bgServices.services.map((item) => {
                       const canClean = item.removable && item.state === "stale";
                       const pathText = item.home ?? item.plistPath;
+                      const stateTitle =
+                        item.state === "current"
+                          ? tr("sky.settings.bgServicesStateCurrent", "当前活跃后台服务")
+                          : item.state === "stale"
+                            ? tr("sky.settings.bgServicesStateStale", "历史残留后台服务")
+                            : tr("sky.settings.bgServicesStateProtected", "受保护后台服务");
+                      const secondaryText = pathText && pathText !== item.label ? `${item.label} · ${pathText}` : item.label;
                       return (
                         <li
                           key={item.label}
@@ -942,18 +981,16 @@ function SystemUpdatesSettingsTab({ active }: { active: boolean }) {
                         >
                           <div className="sky-bg-main">
                             <div className="sky-bg-head">
-                              <code className="sky-bg-label" title={item.label}>
-                                {item.label}
-                              </code>
+                              <span className="sky-bg-title">{stateTitle}</span>
                               <StatusBadge
                                 tone={item.state === "current" ? "ok" : item.state === "stale" ? "waiting" : "idle"}
                               >
-                                {item.reason || item.state}
+                                {item.reason || stateTitle}
                               </StatusBadge>
                             </div>
-                            <span className="sky-bg-path" title={pathText}>
-                              {pathText}
-                            </span>
+                            <code className="sky-bg-path" title={secondaryText}>
+                              {secondaryText}
+                            </code>
                           </div>
                           {canClean && (
                             <Button
@@ -1087,8 +1124,8 @@ function SystemUpdatesSettingsTab({ active }: { active: boolean }) {
                       <Button
                         size="small"
                         variant="primary"
+                        busy={updateInfo.downloadState === "downloading"}
                         disabled={updateInfo.downloadState === "downloading"}
-                        style={{ fontVariantNumeric: "tabular-nums" }}
                         onClick={() => void handleDownloadUpdate()}
                       >
                         {updateInfo.downloadState === "downloading"
@@ -1122,56 +1159,6 @@ function SystemUpdatesSettingsTab({ active }: { active: boolean }) {
           </fieldset>
         </div>
       </div>
-    </div>
-  );
-}
-
-export function QuickFeedbackSettingRow() {
-  useUiLocale();
-  const { preferences, setPreferences } = useUiPreferences();
-  const enabled = preferences.feedbackOrb !== false;
-
-  return (
-    <div className="paper-settings-row" data-setting-row="feedbackOrb">
-      <h2>{tr("sky.settings.feedbackOrbHeading", "右下角快速反馈入口")}</h2>
-      <fieldset>
-        <label>
-          <input
-            type="radio"
-            name="hikoo-feedback-orb"
-            value="on"
-            checked={enabled}
-            onChange={() => void setPreferences({ feedbackOrb: true })}
-          />
-          <span>
-            <strong>{tr("sky.settings.feedbackOrbOnTitle", "开启（默认）")}</strong>
-          </span>
-          <small>
-            {tr(
-              "sky.settings.feedbackOrbOnDesc",
-              "在右侧书签栏底部固定显示「提反馈」引导入口，不遮挡页面内容；点击就地弹出快速反馈浮窗，支持极速提交或无损展开至完整反馈页（反馈页自身自动隐藏）。",
-            )}
-          </small>
-        </label>
-        <label>
-          <input
-            type="radio"
-            name="hikoo-feedback-orb"
-            value="off"
-            checked={!enabled}
-            onChange={() => void setPreferences({ feedbackOrb: false })}
-          />
-          <span>
-            <strong>{tr("sky.settings.feedbackOrbOffTitle", "关闭")}</strong>
-          </span>
-          <small>
-            {tr(
-              "sky.settings.feedbackOrbOffDesc",
-              "隐藏右侧书签栏底部的快速反馈入口；随时仍可从右侧「反馈」书签进入完整问题反馈页。",
-            )}
-          </small>
-        </label>
-      </fieldset>
     </div>
   );
 }
@@ -1212,12 +1199,11 @@ export function SettingsView({
       content: (
         <StandaloneSettingsPanel
           showWindowFrame
+          showAutoSaveBadge
           showQuotaAutoRefresh={false}
           showDefaultWorkspacesDir={false}
           showDefaultTerminal={false}
-        >
-          <QuickFeedbackSettingRow />
-        </StandaloneSettingsPanel>
+        />
       ),
     },
     {

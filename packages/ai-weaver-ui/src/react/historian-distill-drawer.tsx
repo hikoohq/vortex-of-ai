@@ -15,6 +15,7 @@ import { tr } from "../i18n.js";
 import { AvatarBadge } from "./avatar-badge.js";
 import { useUiLocale } from "./bridge.js";
 import { Button, StatusBadge } from "./controls.js";
+import { formatVortexError } from "./errors.js";
 import { formatIdentitySummary, IdentitySelect, type IdentityOption } from "./identity-select.js";
 import { Field, Select } from "./inputs.js";
 import { usePaperToast } from "./paper-toast.js";
@@ -344,7 +345,7 @@ export function HistorianDistillDrawer({
       } catch (err) {
         setDistilling(false);
         setProgress(null);
-        setError(err instanceof Error ? err.message : tr("shared.historian.failed", "忆庭提炼失败，请重试。"));
+        setError(err ? formatVortexError(err) : tr("shared.historian.failed", "忆庭提炼失败，请重试。"));
       }
       return;
     }
@@ -371,7 +372,7 @@ export function HistorianDistillDrawer({
       if (controller.signal.aborted) {
         setError(tr("shared.historian.cancelled", "已取消本次提炼。"));
       } else {
-        setError(err instanceof Error ? err.message : tr("shared.historian.failed", "忆庭提炼失败，请重试。"));
+        setError(err ? formatVortexError(err) : tr("shared.historian.failed", "忆庭提炼失败，请重试。"));
       }
     } finally {
       if (abortRef.current === controller) abortRef.current = null;
@@ -420,7 +421,7 @@ export function HistorianDistillDrawer({
         }),
       });
     } catch (err) {
-      setError(err instanceof Error ? err.message : tr("shared.historian.saveFailed", "保存笔记失败，请检查文件名后重试。"));
+      setError(err ? formatVortexError(err) : tr("shared.historian.saveFailed", "保存笔记失败，请检查文件名后重试。"));
     } finally {
       setSaving(false);
     }

@@ -967,7 +967,7 @@ export function MarketInstallPanel<P extends MarketPackage>({
         await readBack(result);
       } else {
         setSecurityConfirmOpen(false);
-        pushActionError(formatError({ code: result.error.code, message: result.error.message, details: { code: result.error.code, ...(result.error.packageId ? { packageId: result.error.packageId } : {}) } }));
+        const { code, message, packageId } = result.error; pushActionError(formatError({ code, message, details: { code, ...(packageId ? { packageId } : {}) } }));
       }
     } catch (failure) { setSecurityConfirmOpen(false); pushActionError(formatError(failure)); }
     finally { savingRef.current = false; setSaving(false); onBusy(false); }

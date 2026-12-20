@@ -57,11 +57,6 @@ await Promise.all([
     outfile: join(outDir, "terminal-drawer.js"),
   }),
   build({
-    ...sharedJsOptions,
-    entryPoints: [join(root, "desktop", "ui-src", "quick-feedback-main.tsx")],
-    outfile: join(outDir, "quick-feedback.js"),
-  }),
-  build({
     ...sharedCssOptions,
     entryPoints: [join(root, "desktop", "ui-src", "styles.css")],
     outfile: join(outDir, "styles.css"),
@@ -75,10 +70,5 @@ await Promise.all([
     ...sharedCssOptions,
     entryPoints: [join(root, "desktop", "ui-src", "terminal-drawer.css")],
     outfile: join(outDir, "terminal-drawer.css"),
-  }),
-  build({
-    ...sharedCssOptions,
-    entryPoints: [join(root, "desktop", "ui-src", "quick-feedback.css")],
-    outfile: join(outDir, "quick-feedback.css"),
   }),
 ]);
