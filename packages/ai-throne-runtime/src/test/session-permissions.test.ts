@@ -58,6 +58,77 @@ test("only privileged callers can set external permissions, with persistence, cl
   assert.ok(!Object.hasOwn(options(), "permissionMode"));
 });
 
+test("relay sessions forward execution permissions across open, resume and TUI takeover", async t => {
+  const f = await setupSessions(t, undefined, undefined, "fixture-cli");
+  await f.confirm();
+  const baseOpen = f.adapter.openSession.bind(f.adapter);
+  t.mock.method(f.adapter, "openSession", async (options: HarnessSessionOptions) => ({
+    ...await baseOpen(options),
+    tuiConnection: () => ({ mode: "attach" as const, url: "https://example.invalid/session", env: {} }),
+  }));
+  const prepared = new Error("Reached interactive adapter");
+  const prepare = f.adapter.prepareTuiLaunch = t.mock.fn(async (_input: HarnessTuiPrepareOptions) => { throw prepared; });
+
+  const launch = { harness: "local", cwd: f.root, relayThreadId: "thread-1", hostMcp: [{ name: "hikoo-relay" }] };
+  const options = () => f.adapter.opened.at(-1)!;
+  const close = ({ id }: Opened) => f.call("harness.closeSession", { sessionId: id }, owner);
+
+  // Unprivileged callers remain forbidden from overriding relay permissions.
+  await assert.rejects(f.call("sessions.open", { ...launch, permissionMode: "full-access" }, archive), { code: "FORBIDDEN" });
+
+  // Open without permissionMode omits it and stays omitted on resume.
+  const legacy = await f.call<Opened>("sessions.open", launch, owner);
+  assert.equal(Object.hasOwn(options(), "permissionMode"), false);
+  await close(legacy);
+  const legacyResumed = await f.call<Opened>("sessions.resume", { recordId: legacy.recordId }, owner);
+  assert.equal(Object.hasOwn(options(), "permissionMode"), false);
+  await close(legacyResumed);
+
+  // Open with explicit permissionMode forwards it and persists across resume, with override & inherit clearing.
+  const opened = await f.call<Opened>("sessions.open", { ...launch, permissionMode: "full-access" }, owner);
+  assert.equal(options().permissionMode, "full-access");
+  const tuiTarget = { workspaceId: "project", relayThreadId: "thread-1", recordId: opened.recordId };
+
+  // Live TUI attach accepts matching permissionMode and rejects mismatched permissionMode.
+  await assert.rejects(f.core("sessions.openTui", { ...tuiTarget, sessionId: opened.id, permissionMode: "full-access" }, owner), prepared);
+  assert.equal(prepare.mock.calls.at(-1)?.arguments[0].options.permissionMode, "full-access");
+  await assert.rejects(f.core("sessions.openTui", { ...tuiTarget, sessionId: opened.id, permissionMode: "read-only" }, owner),
+    { code: "FAILED_PRECONDITION" });
+  await assert.rejects(f.core("sessions.openTui", { ...tuiTarget, sessionId: opened.id, permissionMode: "inherit" }, owner),
+    { code: "FAILED_PRECONDITION" });
+  await assert.rejects(f.core("sessions.openTui", { ...tuiTarget, sessionId: opened.id, permissionMode: "full-access" }, archive),
+    { code: "FORBIDDEN" });
+  // Non-secretary, non-relay TUI override remains rejected.
+  await assert.rejects(f.core("sessions.openTui", { workspaceId: "project", memberId: "lead", recordId: opened.recordId, permissionMode: "full-access" }, owner),
+    { code: "INVALID_ARGUMENT" });
+  await close(opened);
+
+  // Resume preserves saved permissionMode, overrides when provided, and clears on inherit.
+  for (const [override, expected] of [[undefined, "full-access"], ["read-only", "read-only"], [undefined, "read-only"],
+    ["inherit", undefined], [undefined, undefined]] as const) {
+    const resumed = await f.call<Opened>("sessions.resume", { recordId: opened.recordId, ...(override && { permissionMode: override }) }, owner);
+    assert.deepEqual([options().action, options().permissionMode], ["resume", expected]);
+    if (override === "inherit") {
+      // Live TUI attach aligns inherit with undefined planned mode.
+      await assert.rejects(f.core("sessions.openTui", { ...tuiTarget, sessionId: resumed.id, permissionMode: "inherit" }, owner), prepared);
+      assert.equal(Object.hasOwn(prepare.mock.calls.at(-1)!.arguments[0].options, "permissionMode"), false);
+      await assert.rejects(f.core("sessions.openTui", { ...tuiTarget, sessionId: resumed.id, permissionMode: "full-access" }, owner),
+        { code: "FAILED_PRECONDITION" });
+    }
+    await close(resumed);
+  }
+
+  // Resume TUI (non-live) passes explicit permissionMode through to prepareTuiLaunch.
+  await assert.rejects(f.core("sessions.openTui", { ...tuiTarget, permissionMode: "edits" }, owner), prepared);
+  assert.equal(prepare.mock.calls.at(-1)?.arguments[0].options.permissionMode, "edits");
+  await assert.rejects(f.core("sessions.openTui", { ...tuiTarget, permissionMode: "inherit" }, owner), prepared);
+  assert.equal(Object.hasOwn(prepare.mock.calls.at(-1)!.arguments[0].options, "permissionMode"), false);
+
+  // Workbench launch still omits permissionMode even for a relay record with saved permissionMode.
+  await assert.rejects(f.core("sessions.openTui", { recordId: opened.recordId, surface: "workbench" }, library), prepared);
+  assert.equal(Object.hasOwn(prepare.mock.calls.at(-1)!.arguments[0].options, "permissionMode"), false);
+});
+
 test("seat sessions use their own mode on resume and fall back to the original binding only while unconfigured", async t => {
   const f = await setupSessions(t, undefined, undefined, "fixture-cli");
   Object.assign(f.adapter.capabilities, { workspaceSandboxLaunch: true });

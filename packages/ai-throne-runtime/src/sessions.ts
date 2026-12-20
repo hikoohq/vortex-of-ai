@@ -108,7 +108,7 @@ export class SessionPlanner {
     const catalog = await readCatalog(this.services.home);
     if (input.record && !catalog.resources.some((r) => r.kind === "harness" && r.id === input.record!.harnessId))
       throw failedPrecondition("The original Harness installation was removed.", { code: DETAIL_CODES.LOCATION_REMOVED });
-    const permissionMode = input.workbench || input.omitTools || input.assessmentWorkspace || input.relayThreadId ? undefined
+    const permissionMode = input.workbench || input.omitTools || input.assessmentWorkspace ? undefined
       : input.member ? resolveSeatPermissionMode(input.member.member, catalog.resources) : input.permissionMode;
     const extra = { ...input.extra, permissionMode, tools: [
       ...(input.extra.tools ?? []), ...(input.member?.group.sharedTools ?? []), ...(input.member?.member.tools ?? []),
