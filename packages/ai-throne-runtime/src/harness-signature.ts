@@ -1,4 +1,4 @@
-import { execFile } from "node:child_process";
+import { execFile, type ExecFileException } from "node:child_process";
 import { createHash } from "node:crypto";
 import { createReadStream, type BigIntStats } from "node:fs";
 import { realpath, stat } from "node:fs/promises";
@@ -25,6 +25,8 @@ export interface BinaryTrustInfo {
 const codesign = "/usr/bin/codesign";
 const runCodesign = promisify(execFile);
 const unsigned = (output: string) => /^(?:.*: )?code object is not signed at all\s*$/im.test(output);
+const invalidSignature = /^(?:.*: )?(?:invalid signature(?: \([^\r\n]*\))?|a sealed resource is missing or invalid|code failed to satisfy specified code requirement\(s\))\s*$/im;
+const verificationFailed = { status: "invalid", reason: "CODESIGN_VERIFY_FAILED" } as const;
 const MAX_TRUST_ENTRIES = 128;
 const trustCache = new Map<string, BinaryTrustInfo>();
 const trustInFlight = new Map<string, Promise<BinaryTrustInfo>>();
@@ -51,7 +53,7 @@ export function parseMacCodesignDetails(output: string): CodeSignatureCheck {
   return { status: "verified", signature: { platform: "darwin", scheme: "apple-codesign", teamIdentifier, identifier } };
 }
 
-async function inspectMacSignature(path: string): Promise<CodeSignatureCheck> {
+async function inspectMacSignature(path: string): Promise<CodeSignatureCheck | undefined> {
   const options = { timeout: 5_000, env: { ...process.env, LC_ALL: "C" } };
   try {
     const { stdout, stderr } = await runCodesign(codesign, ["-dv", "--verbose=2", "--", path], options);
@@ -61,10 +63,10 @@ async function inspectMacSignature(path: string): Promise<CodeSignatureCheck> {
     await runCodesign(codesign, ["--verify", "--strict", "--verbose=2", "-R=anchor apple generic", "--", path], options);
     return details;
   } catch (error) {
-    const diagnostic = (error as { stderr?: string }).stderr;
-    return diagnostic && unsigned(diagnostic)
-      ? { status: "unsigned" }
-      : { status: "invalid", reason: "CODESIGN_VERIFY_FAILED" };
+    const { code, killed, signal, stderr = "" } = error as ExecFileException & { stderr?: string };
+    if (typeof code !== "number" || killed || signal) return;
+    if (unsigned(stderr)) return { status: "unsigned" };
+    if (invalidSignature.test(stderr)) return verificationFailed;
   }
 }
 
@@ -94,7 +96,8 @@ async function readBinaryTrust(path: string, key: string): Promise<BinaryTrustIn
   if (trustKey(path, await stat(path, { bigint: true })) !== key)
     throw failedPrecondition("Harness executable changed while checking its trust.");
 
-  const trust = { sha256, signature };
+  const trust = { sha256, signature: signature ?? verificationFailed };
+  if (!signature) return trust;
   if (trustCache.size >= MAX_TRUST_ENTRIES) trustCache.delete(trustCache.keys().next().value!);
   trustCache.set(key, trust);
   return trust;

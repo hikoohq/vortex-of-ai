@@ -1,4 +1,5 @@
 import * as assert from "node:assert/strict";
+import { ChildProcess } from "node:child_process";
 import { createHash } from "node:crypto";
 import { createReadStream, writeFileSync } from "node:fs";
 import { mkdtemp, readdir, rename, rm, symlink, unlink, utimes, writeFile } from "node:fs/promises";
@@ -104,6 +105,27 @@ test("binary trust discards an inspection when the file changes during the read"
   await assert.rejects(inspectBinaryTrust(file), { code: "FAILED_PRECONDITION" });
   assert.equal((await inspectBinaryTrust(file)).sha256, createHash("sha256").update("updated executable").digest("hex"));
   assert.equal(reads.callCount(), 2);
+});
+
+test("binary trust retries a transient codesign launch failure without caching it", { skip: process.platform !== "darwin" }, async t => {
+  const dir = await mkdtemp(join(tmpdir(), "hikoo-trust-retry-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const file = join(dir, "engine");
+  await writeFile(file, "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+  const prototype = ChildProcess.prototype as ChildProcess & { spawn(options: { file: string }): unknown };
+  const spawn = prototype.spawn;
+  let attempts = 0;
+  t.mock.method(prototype, "spawn", function (this: ChildProcess, options: { file: string }) {
+    if (options.file === "/usr/bin/codesign" && ++attempts === 1)
+      throw Object.assign(new Error("codesign temporarily unavailable"), { code: "EAGAIN" });
+    return spawn.call(this, options);
+  });
+
+  assert.deepEqual((await inspectBinaryTrust(file)).signature, { status: "invalid", reason: "CODESIGN_VERIFY_FAILED" });
+  const recovered = await inspectBinaryTrust(file);
+  assert.deepEqual(recovered.signature, { status: "unsigned" });
+  assert.deepEqual(await inspectBinaryTrust(file), recovered);
+  assert.equal(attempts, 2);
 });
 
 async function findSignedMacExecutable() {

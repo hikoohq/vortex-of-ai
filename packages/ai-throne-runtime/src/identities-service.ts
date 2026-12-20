@@ -1,4 +1,4 @@
-import { lstat, rm, unlink } from "node:fs/promises";
+import { lstat, realpath, rm, unlink } from "node:fs/promises";
 import { join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import {
@@ -96,6 +96,13 @@ function referencedSkillIds(resources: Catalog["resources"]): Set<string> {
   }
   for (const item of resources) if (item.kind === "identity") item.tools.forEach(collect);
   return skillIds;
+}
+
+function withHarnessDisplayNames(resources: Catalog["resources"], names: ReadonlyMap<string, string>) {
+  return resources.map(row => {
+    const name = row.kind === "harness" && names.get(row.id);
+    return name ? { ...row, name, label: name } : row;
+  });
 }
 
 interface IdentityServices {
@@ -281,10 +288,7 @@ export function identityMethods({ home, chase, accounts, inspectHarness, adapter
     const installations = await Promise.all(harnessRows.map(async row => ({ ...row, ...await inspectHarness(row) })));
     const capabilitiesByHarness = new Map(installations.flatMap(row => row.capabilities ? [[row.id, row.capabilities] as const] : []));
     const names = registeredHarnessDisplayNames(installations);
-    const resources = catalog.resources.map(row => {
-      const name = row.kind === "harness" && names.get(row.id);
-      return name ? { ...row, name, label: name } : row;
-    });
+    const resources = withHarnessDisplayNames(catalog.resources, names);
     const projection = { resources, tagStore, marketIdentities, adaptersByTarget, capabilitiesByHarness,
       accountById: new Map(records.map(account => [account.id, account])) };
     const identities: IdentitiesListResult["identities"] = [];
@@ -316,15 +320,19 @@ export function identityMethods({ home, chase, accounts, inspectHarness, adapter
     const resources = [identity, ...catalog.resources];
     const adaptersByTarget = adapterCapabilitiesByTarget();
     const harness = catalog.resources.find((row): row is Harness => row.kind === "harness" && row.id === identity.harness);
-    const [skills, installation] = await Promise.all([
+    const peers = harness ? catalog.resources.filter((row): row is Harness =>
+      row.kind === "harness" && row.targetId === harness.targetId && row.id !== harness.id) : [];
+    const [skills, installation, peerPaths] = await Promise.all([
       cache.readSkills(referencedSkillIds(resources)),
       harness && inspectHarness(harness),
+      Promise.all(peers.map(async row => ({ ...row, resolvedEntry: await realpath(row.entryPath).catch(() => undefined) }))),
     ]);
     resources.push(...skills.resources);
+    const names = registeredHarnessDisplayNames(harness ? [{ ...harness, ...installation }, ...peerPaths] : []);
     const capabilitiesByHarness = new Map<string, AdapterCapabilitySummary>();
     if (harness && installation?.capabilities) capabilitiesByHarness.set(harness.id, installation.capabilities);
     const item = await project(identity, { includeDocument: true }, {
-      resources, tagStore, marketIdentities, adaptersByTarget, capabilitiesByHarness,
+      resources: withHarnessDisplayNames(resources, names), tagStore, marketIdentities, adaptersByTarget, capabilitiesByHarness,
       accountById: new Map(records.map(account => [account.id, account])),
     });
     return { ...withDocument(item), adapterCapabilities: Object.fromEntries(adaptersByTarget),

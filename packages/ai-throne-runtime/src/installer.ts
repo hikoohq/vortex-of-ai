@@ -48,7 +48,6 @@ export type {
 /** Channel plugins connect to third-party messaging services, so the app ships them but installs them only on request. */
 const onRequestOnly = (id: string) => id.startsWith("hikoo.channel-");
 const marketCenterProtected = () => forbidden("「插件与市场」中心为核心组件，不可停用或卸载");
-const PREINSTALL_CONCURRENCY = 4;
 
 export interface PluginInventoryItem {
   id: string;
@@ -295,24 +294,20 @@ export class PluginInstaller {
    */
   async preinstall(directory: string): Promise<string[]> {
     this.bundledDirs.add(directory);
-    const releases = await this.bundledReleases(directory);
-    const pending = releases.entries();
     const installed: string[] = [];
-    await Promise.all(Array.from({ length: Math.min(PREINSTALL_CONCURRENCY, releases.length) }, async () => {
-      for (const [index, { name, source, signature, error }] of pending) {
-        try {
-          if (error !== undefined) throw error;
-          if (!signature || !this.isOfficial(signature.pluginId)) throw forbidden("Bundled releases must have an official signature.");
-          if (onRequestOnly(signature.pluginId) && !this.installedRecord(signature.pluginId)) continue;
-          if (this.matchesTarget(signature.target) && await this.install(source, signature, false, true)) {
-            installed[index] = signature.pluginId;
-          }
-        } catch (error) {
-          console.error(`[throne:installer] Could not preinstall "${name}":`, error instanceof Error ? error.message : String(error));
+    for (const { name, source, signature, error } of await this.bundledReleases(directory)) {
+      try {
+        if (error !== undefined) throw error;
+        if (!signature || !this.isOfficial(signature.pluginId)) throw forbidden("Bundled releases must have an official signature.");
+        if (onRequestOnly(signature.pluginId) && !this.installedRecord(signature.pluginId)) continue;
+        if (this.matchesTarget(signature.target) && await this.install(source, signature, false, true)) {
+          installed.push(signature.pluginId);
         }
+      } catch (error) {
+        console.error(`[throne:installer] Could not preinstall "${name}":`, error instanceof Error ? error.message : String(error));
       }
-    }));
-    return installed.filter(id => id !== undefined);
+    }
+    return installed;
   }
   /** Release archives in a shipped directory, each with its signature statement or the error reading it. */
   private async bundledReleases(directory: string) {

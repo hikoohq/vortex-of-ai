@@ -238,6 +238,15 @@ test("registered auto names distinguish installation paths without rewriting lab
       assert.equal(result.identities.find(row => row.ref.harness === id)?.name, `${label} · 本机原生`);
     assert.equal((await readResource(home, "harness", id)).document.label, oldLabel);
   }
+
+  const saved = await core<CoreIdentityDocumentItem>("identities.save", { id: "daily", create: true,
+    document: { specVersion: "1", name: "Daily", harness: desktop.id } });
+  const [read, bound] = await Promise.all([
+    core<CoreIdentityDocumentItem>("identities.get", { identity: saved.id }),
+    core<CoreIdentityDocumentItem>("identities.get", { harness: saved.harnessId }),
+  ]);
+  assert.deepEqual([saved.name, saved.harnessId], [read.name, desktop.id]);
+  assert.equal(bound.name, `${desktop.label} · 本机原生`);
 });
 
 test("discovery and identity catalogs project capabilities by installation without probing unconfirmed paths", async t => {
