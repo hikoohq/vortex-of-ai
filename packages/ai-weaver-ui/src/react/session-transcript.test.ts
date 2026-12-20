@@ -3,7 +3,12 @@ import { describe, it } from "node:test";
 import { act, createElement } from "react";
 import { createRoot } from "react-dom/client";
 import { renderToStaticMarkup } from "react-dom/server";
-import type { HarnessMessage, HarnessMessagePart } from "@hikoo-core/ai-law-contracts";
+import {
+  DESKTOP_APPROVAL_STALL_CODE,
+  type HarnessMessage,
+  type HarnessMessagePart,
+} from "@hikoo-core/ai-law-contracts";
+import { i18n } from "../i18n.js";
 import {
   applyTurnEventToLiveTurn,
   extractHarnessMessageMarkdown,
@@ -327,154 +332,11 @@ describe("Wave A part-level & liveTurn tool folding", () => {
   });
 
   it("preserves user-expanded fold state when a pure-tool liveTurn moves into history tool-group and collapses cleanly on click", async () => {
-    class MiniNode {
-      nodeType: number;
-      nodeName: string;
-      ownerDocument: MiniDoc | null;
-      parentNode: MiniNode | null = null;
-      childNodes: MiniNode[] = [];
-      constructor(nodeType: number, nodeName: string, ownerDocument: MiniDoc | null) {
-        this.nodeType = nodeType;
-        this.nodeName = nodeName;
-        this.ownerDocument = ownerDocument;
-      }
-      get firstChild() { return this.childNodes[0] ?? null; }
-      get lastChild() { return this.childNodes[this.childNodes.length - 1] ?? null; }
-      get nextSibling(): MiniNode | null {
-        if (!this.parentNode) return null;
-        const i = this.parentNode.childNodes.indexOf(this);
-        return i >= 0 ? (this.parentNode.childNodes[i + 1] ?? null) : null;
-      }
-      appendChild<T extends MiniNode>(child: T): T {
-        if (child.parentNode) child.parentNode.removeChild(child);
-        child.parentNode = this;
-        this.childNodes.push(child);
-        return child;
-      }
-      insertBefore<T extends MiniNode>(child: T, ref: MiniNode | null): T {
-        if (!ref) return this.appendChild(child);
-        if (child.parentNode) child.parentNode.removeChild(child);
-        const idx = this.childNodes.indexOf(ref);
-        child.parentNode = this;
-        if (idx >= 0) this.childNodes.splice(idx, 0, child);
-        else this.childNodes.push(child);
-        return child;
-      }
-      removeChild<T extends MiniNode>(child: T): T {
-        const idx = this.childNodes.indexOf(child);
-        if (idx >= 0) this.childNodes.splice(idx, 1);
-        child.parentNode = null;
-        return child;
-      }
-    }
-    class MiniText extends MiniNode {
-      nodeValue: string;
-      constructor(text: string, doc: MiniDoc) {
-        super(3, "#text", doc);
-        this.nodeValue = text;
-      }
-    }
-    class MiniEl extends MiniNode {
-      tagName: string;
-      namespaceURI = "http://www.w3.org/1999/xhtml";
-      attrs = new Map<string, string>();
-      style: Record<string, string> = {};
-      constructor(tag: string, doc: MiniDoc) {
-        super(1, tag.toUpperCase(), doc);
-        this.tagName = tag.toUpperCase();
-      }
-      get className() { return this.attrs.get("class") ?? ""; }
-      set className(v: string) { this.attrs.set("class", v); }
-      setAttribute(k: string, v: string) { this.attrs.set(k, String(v)); }
-      getAttribute(k: string) { return this.attrs.get(k) ?? null; }
-      removeAttribute(k: string) { this.attrs.delete(k); }
-      addEventListener() {}
-      removeEventListener() {}
-      findAll(pred: (el: MiniEl) => boolean): MiniEl[] {
-        const out: MiniEl[] = [];
-        const walk = (n: MiniNode) => {
-          if (n instanceof MiniEl && pred(n)) out.push(n);
-          for (const c of n.childNodes) walk(c);
-        };
-        walk(this);
-        return out;
-      }
-    }
-    class MiniDoc extends MiniNode {
-      defaultView: unknown = null;
-      body: MiniEl;
-      documentElement: MiniEl;
-      constructor() {
-        super(9, "#document", null);
-        this.documentElement = new MiniEl("html", this);
-        this.body = new MiniEl("body", this);
-        this.documentElement.appendChild(this.body);
-        this.appendChild(this.documentElement);
-      }
-      createElement(tag: string) { return new MiniEl(tag, this); }
-      createElementNS(_ns: string, tag: string) { return new MiniEl(tag, this); }
-      createTextNode(text: string) { return new MiniText(text, this); }
-      addEventListener() {}
-      removeEventListener() {}
-    }
-
-    const g = globalThis as Record<string, unknown>;
-    const keys = [
-      "window",
-      "document",
-      "Node",
-      "Element",
-      "HTMLElement",
-      "HTMLIFrameElement",
-      "SVGElement",
-      "requestAnimationFrame",
-      "cancelAnimationFrame",
-      "IS_REACT_ACT_ENVIRONMENT",
-    ] as const;
-    const saved = new Map<string, unknown>();
-    for (const k of keys) if (k in g) saved.set(k, g[k]);
-
-    class MiniIFrame extends MiniEl {}
-    const doc = new MiniDoc();
-    const container = doc.createElement("div");
-    doc.body.appendChild(container);
-    const raf = (cb: FrameRequestCallback) => setTimeout(() => cb(Date.now()), 0) as unknown as number;
-    const cancelRaf = (id: number) => clearTimeout(id as unknown as ReturnType<typeof setTimeout>);
-    const win = {
-      document: doc,
-      Node: MiniNode,
-      Element: MiniEl,
-      HTMLElement: MiniEl,
-      HTMLIFrameElement: MiniIFrame,
-      SVGElement: MiniEl,
-      requestAnimationFrame: raf,
-      cancelAnimationFrame: cancelRaf,
-      addEventListener: () => {},
-      removeEventListener: () => {},
-    };
-    doc.defaultView = win;
-    g.window = win;
-    g.document = doc;
-    g.Node = MiniNode;
-    g.Element = MiniEl;
-    g.HTMLElement = MiniEl;
-    g.HTMLIFrameElement = MiniIFrame;
-    g.SVGElement = MiniEl;
-    g.requestAnimationFrame = raf;
-    g.cancelAnimationFrame = cancelRaf;
-    g.IS_REACT_ACT_ENVIRONMENT = true;
-
-    const reactProps = (el: MiniEl) => {
-      const k = Object.keys(el).find((key) => key.startsWith("__reactProps$"));
-      return k ? ((el as unknown as Record<string, unknown>)[k] as Record<string, unknown>) : {};
-    };
-
     const parts: HarnessMessagePart[] = [
       { type: "tool", callId: "t1", name: "Read", status: "completed", input: "a.ts", output: "ok" },
       { type: "tool", callId: "t2", name: "Edit", status: "completed", input: "a.ts", output: "ok" },
     ];
-    const root = createRoot(container as unknown as Element);
-    try {
+    await withMiniDom(async ({ container, root, reactProps }) => {
       // 1) Mount as liveTurn -> collapsed by default
       await act(async () => {
         root.render(
@@ -514,12 +376,418 @@ describe("Wave A part-level & liveTurn tool folding", () => {
         (reactProps(histBtn).onClick as () => void)();
       });
       assert.equal(histGroup.getAttribute("data-open"), "false", "single click must collapse inherited open tool-group");
-    } finally {
-      await act(async () => { root.unmount(); });
-      for (const k of keys) {
-        if (saved.has(k)) g[k] = saved.get(k);
-        else delete g[k];
-      }
+    });
+  });
+});
+
+class MiniNode {
+  nodeType: number;
+  nodeName: string;
+  ownerDocument: MiniDoc | null;
+  parentNode: MiniNode | null = null;
+  childNodes: MiniNode[] = [];
+  constructor(nodeType: number, nodeName: string, ownerDocument: MiniDoc | null) {
+    this.nodeType = nodeType;
+    this.nodeName = nodeName;
+    this.ownerDocument = ownerDocument;
+  }
+  get firstChild() { return this.childNodes[0] ?? null; }
+  get lastChild() { return this.childNodes[this.childNodes.length - 1] ?? null; }
+  get nextSibling(): MiniNode | null {
+    if (!this.parentNode) return null;
+    const i = this.parentNode.childNodes.indexOf(this);
+    return i >= 0 ? (this.parentNode.childNodes[i + 1] ?? null) : null;
+  }
+  appendChild<T extends MiniNode>(child: T): T {
+    if (child.parentNode) child.parentNode.removeChild(child);
+    child.parentNode = this;
+    this.childNodes.push(child);
+    return child;
+  }
+  insertBefore<T extends MiniNode>(child: T, ref: MiniNode | null): T {
+    if (!ref) return this.appendChild(child);
+    if (child.parentNode) child.parentNode.removeChild(child);
+    const idx = this.childNodes.indexOf(ref);
+    child.parentNode = this;
+    if (idx >= 0) this.childNodes.splice(idx, 0, child);
+    else this.childNodes.push(child);
+    return child;
+  }
+  removeChild<T extends MiniNode>(child: T): T {
+    const idx = this.childNodes.indexOf(child);
+    if (idx >= 0) this.childNodes.splice(idx, 1);
+    child.parentNode = null;
+    return child;
+  }
+}
+
+class MiniText extends MiniNode {
+  nodeValue: string;
+  constructor(text: string, doc: MiniDoc) {
+    super(3, "#text", doc);
+    this.nodeValue = text;
+  }
+}
+
+class MiniEl extends MiniNode {
+  tagName: string;
+  namespaceURI = "http://www.w3.org/1999/xhtml";
+  attrs = new Map<string, string>();
+  style: Record<string, string> = {};
+  constructor(tag: string, doc: MiniDoc) {
+    super(1, tag.toUpperCase(), doc);
+    this.tagName = tag.toUpperCase();
+  }
+  get className() { return this.attrs.get("class") ?? ""; }
+  set className(v: string) { this.attrs.set("class", v); }
+  setAttribute(k: string, v: string) { this.attrs.set(k, String(v)); }
+  getAttribute(k: string) { return this.attrs.get(k) ?? null; }
+  removeAttribute(k: string) { this.attrs.delete(k); }
+  addEventListener() {}
+  removeEventListener() {}
+  findAll(pred: (el: MiniEl) => boolean): MiniEl[] {
+    const out: MiniEl[] = [];
+    const walk = (n: MiniNode) => {
+      if (n instanceof MiniEl && pred(n)) out.push(n);
+      for (const c of n.childNodes) walk(c);
+    };
+    walk(this);
+    return out;
+  }
+}
+
+class MiniDoc extends MiniNode {
+  defaultView: unknown = null;
+  body: MiniEl;
+  documentElement: MiniEl;
+  constructor() {
+    super(9, "#document", null);
+    this.documentElement = new MiniEl("html", this);
+    this.body = new MiniEl("body", this);
+    this.documentElement.appendChild(this.body);
+    this.appendChild(this.documentElement);
+  }
+  createElement(tag: string) { return new MiniEl(tag, this); }
+  createElementNS(_ns: string, tag: string) { return new MiniEl(tag, this); }
+  createTextNode(text: string) { return new MiniText(text, this); }
+  addEventListener() {}
+  removeEventListener() {}
+}
+
+async function withMiniDom(
+  fn: (ctx: {
+    container: MiniEl;
+    root: ReturnType<typeof createRoot>;
+    reactProps: (el: MiniEl) => Record<string, unknown>;
+  }) => Promise<void>,
+): Promise<void> {
+  const g = globalThis as Record<string, unknown>;
+  const keys = [
+    "window",
+    "document",
+    "Node",
+    "Element",
+    "HTMLElement",
+    "HTMLIFrameElement",
+    "SVGElement",
+    "requestAnimationFrame",
+    "cancelAnimationFrame",
+    "IS_REACT_ACT_ENVIRONMENT",
+  ] as const;
+  const saved = new Map<string, unknown>();
+  for (const k of keys) if (k in g) saved.set(k, g[k]);
+
+  class MiniIFrame extends MiniEl {}
+  const doc = new MiniDoc();
+  const container = doc.createElement("div");
+  doc.body.appendChild(container);
+  const raf = (cb: FrameRequestCallback) => setTimeout(() => cb(Date.now()), 0) as unknown as number;
+  const cancelRaf = (id: number) => clearTimeout(id as unknown as ReturnType<typeof setTimeout>);
+  const win = {
+    document: doc,
+    Node: MiniNode,
+    Element: MiniEl,
+    HTMLElement: MiniEl,
+    HTMLIFrameElement: MiniIFrame,
+    SVGElement: MiniEl,
+    requestAnimationFrame: raf,
+    cancelAnimationFrame: cancelRaf,
+    addEventListener: () => {},
+    removeEventListener: () => {},
+  };
+  doc.defaultView = win;
+  g.window = win;
+  g.document = doc;
+  g.Node = MiniNode;
+  g.Element = MiniEl;
+  g.HTMLElement = MiniEl;
+  g.HTMLIFrameElement = MiniIFrame;
+  g.SVGElement = MiniEl;
+  g.requestAnimationFrame = raf;
+  g.cancelAnimationFrame = cancelRaf;
+  g.IS_REACT_ACT_ENVIRONMENT = true;
+
+  const reactProps = (el: MiniEl) => {
+    const k = Object.keys(el).find((key) => key.startsWith("__reactProps$"));
+    return k ? ((el as unknown as Record<string, unknown>)[k] as Record<string, unknown>) : {};
+  };
+  const root = createRoot(container as unknown as Element);
+  try {
+    await fn({ container, root, reactProps });
+  } finally {
+    await act(async () => { root.unmount(); });
+    for (const k of keys) {
+      if (saved.has(k)) g[k] = saved.get(k);
+      else delete g[k];
     }
+  }
+}
+
+describe("Wave C2 Module 7 desktop approval-stall notice lifecycle and recovery card", () => {
+  it("deduplicates repeated stall notices, strips on progress/close/settlement, and ignores foreign or post-settlement events", () => {
+    let live = applyTurnEventToLiveTurn(null, { type: "turn-started", messageId: "desk-1" });
+    live = applyTurnEventToLiveTurn(live, { type: "text-delta", messageId: "desk-1", delta: "正在检查" });
+    live = applyTurnEventToLiveTurn(live, {
+      type: "notice",
+      messageId: "desk-1",
+      level: "warn",
+      code: DESKTOP_APPROVAL_STALL_CODE,
+      text: "stalled-1",
+    });
+    // Repeated stall notice in same cycle replaces in place without duplicating
+    live = applyTurnEventToLiveTurn(live, {
+      type: "notice",
+      messageId: "desk-1",
+      level: "warn",
+      code: DESKTOP_APPROVAL_STALL_CODE,
+      text: "stalled-2",
+    });
+    // Stale stall notice AND stale deltas from another turn are ignored once bound
+    live = applyTurnEventToLiveTurn(live, {
+      type: "notice",
+      messageId: "desk-old",
+      level: "warn",
+      code: DESKTOP_APPROVAL_STALL_CODE,
+      text: "stale",
+    });
+    live = applyTurnEventToLiveTurn(live, { type: "text-delta", messageId: "desk-old", delta: "should-ignore" });
+    live = applyTurnEventToLiveTurn(live, { type: "reasoning-delta", messageId: "desk-old", delta: "should-ignore" });
+    live = applyTurnEventToLiveTurn(live, { type: "tool-update", messageId: "desk-old", callId: "x", name: "Bash", status: "running" });
+    assert.equal(live?.messageId, "desk-1");
+    assert.equal(live?.parts.filter((p) => p.type === "notice" && p.code === DESKTOP_APPROVAL_STALL_CODE).length, 1);
+
+    // session-closed strips any active stall notice while preserving other content
+    const afterClose = applyTurnEventToLiveTurn(live, { type: "session-closed", reason: "closed" });
+    assert.deepEqual(afterClose?.parts, [{ type: "text", text: "正在检查" }]);
+
+    // Subsequent text-delta auto-dismisses stall notice AND seamlessly merges into previous text part
+    live = applyTurnEventToLiveTurn(live, { type: "text-delta", messageId: "desk-1", delta: "完成！" });
+    assert.deepEqual(live?.parts, [{ type: "text", text: "正在检查完成！" }]);
+
+    // Stall notice also auto-dismisses on reasoning-delta, tool-update, turn-completed, and turn-failed
+    const stallEvent = {
+      type: "notice" as const,
+      messageId: "desk-1",
+      level: "warn" as const,
+      code: DESKTOP_APPROVAL_STALL_CODE,
+      text: "stalled",
+    };
+    const afterReasoning = applyTurnEventToLiveTurn(
+      applyTurnEventToLiveTurn(live, stallEvent),
+      { type: "reasoning-delta", messageId: "desk-1", delta: "thinking" },
+    );
+    assert.equal(afterReasoning?.parts.some((p) => p.type === "notice" && p.code === DESKTOP_APPROVAL_STALL_CODE), false);
+
+    const afterTool = applyTurnEventToLiveTurn(
+      applyTurnEventToLiveTurn(live, stallEvent),
+      { type: "tool-update", messageId: "desk-1", callId: "t1", name: "Bash", status: "completed" },
+    );
+    assert.equal(afterTool?.parts.some((p) => p.type === "notice" && p.code === DESKTOP_APPROVAL_STALL_CODE), false);
+
+    const afterComplete = applyTurnEventToLiveTurn(
+      applyTurnEventToLiveTurn(live, stallEvent),
+      { type: "turn-completed", result: { messageId: "desk-1", nativeSessionId: "s1", accepted: true, complete: true } },
+    );
+    assert.equal(afterComplete?.parts.some((p) => p.type === "notice" && p.code === DESKTOP_APPROVAL_STALL_CODE), false);
+    // Late stall notice arriving after settlement must NOT resurrect a stall card
+    const lateStallAfterComplete = applyTurnEventToLiveTurn(afterComplete, stallEvent);
+    assert.equal(lateStallAfterComplete?.parts.some((p) => p.type === "notice" && p.code === DESKTOP_APPROVAL_STALL_CODE), false);
+
+    const afterFail = applyTurnEventToLiveTurn(
+      applyTurnEventToLiveTurn(live, stallEvent),
+      { type: "turn-failed", messageId: "desk-1", error: "Turn interrupted." },
+    );
+    assert.equal(afterFail?.parts.some((p) => p.type === "notice" && p.code === DESKTOP_APPROVAL_STALL_CODE), false);
+    const lateStallAfterFail = applyTurnEventToLiveTurn(afterFail, stallEvent);
+    assert.equal(lateStallAfterFail?.parts.some((p) => p.type === "notice" && p.code === DESKTOP_APPROVAL_STALL_CODE), false);
+
+    // Pending placeholder still binds to first incoming delta cleanly
+    const fromPending = applyTurnEventToLiveTurn(
+      { messageId: "pending", parts: [], status: "running" },
+      { type: "text-delta", messageId: "desk-2", delta: "bound" },
+    );
+    assert.equal(fromPending?.messageId, "desk-2");
+    assert.deepEqual(fromPending?.parts, [{ type: "text", text: "bound" }]);
+  });
+
+  it("renders static bilingual stall card adapting copy to available actions and hides raw code on history/error fallback", () => {
+    const stallPart: HarnessMessagePart = {
+      type: "notice",
+      level: "warn",
+      code: DESKTOP_APPROVAL_STALL_CODE,
+      text: "桌面端长时间无新输出，可能弹出了本机确认或审批窗口，请前往桌面端处理。",
+    };
+    const prevLocale = i18n.get();
+    try {
+      i18n.set("zh-CN");
+      const liveZh = renderToStaticMarkup(
+        createElement(SessionTranscriptView, {
+          messages: [],
+          liveTurn: { messageId: "desk-zh", parts: [stallPart], status: "running" },
+          onOpenDesktop: () => {},
+          onInterrupt: () => {},
+        }),
+      );
+      assert.match(liveZh, /data-stall-card="true"/);
+      assert.match(liveZh, /桌面端可能正在等待本机审批/);
+      assert.match(liveZh, /点击下方按钮打开桌面端处理，或中断当前回合/);
+      assert.match(liveZh, /data-stall-action="open-desktop"[^>]*>打开桌面端/);
+      assert.match(liveZh, /data-stall-action="interrupt"[^>]*>中断/);
+
+      // No callbacks: no buttons and no misleading prompt to click nonexistent buttons (UX-2)
+      const noActionsZh = renderToStaticMarkup(
+        createElement(SessionTranscriptView, {
+          messages: [],
+          liveTurn: { messageId: "desk-none", parts: [stallPart], status: "running" },
+        }),
+      );
+      assert.doesNotMatch(noActionsZh, /data-stall-action=/);
+      assert.doesNotMatch(noActionsZh, /点击下方按钮/);
+      assert.match(noActionsZh, /手动切到对应桌面端窗口处理/);
+
+      i18n.set("en");
+      const liveEn = renderToStaticMarkup(
+        createElement(SessionTranscriptView, {
+          messages: [],
+          liveTurn: { messageId: "desk-en", parts: [stallPart], status: "running" },
+          onOpenDesktop: () => {},
+          onInterrupt: () => {},
+        }),
+      );
+      assert.match(liveEn, /Desktop app may be waiting for approval/);
+      assert.match(liveEn, /No new output from the desktop app — open it to check for a confirmation prompt, or interrupt this turn\./);
+      assert.match(liveEn, /Open Desktop/);
+      assert.match(liveEn, /Interrupt/);
+
+      const noActionsEn = renderToStaticMarkup(
+        createElement(SessionTranscriptView, {
+          messages: [],
+          liveTurn: { messageId: "desk-en-none", parts: [stallPart], status: "running" },
+        }),
+      );
+      assert.doesNotMatch(noActionsEn, /data-stall-action=/);
+      assert.match(noActionsEn, /stop this turn in chat/);
+
+      // Omits action buttons whose callbacks are not provided
+      const openOnly = renderToStaticMarkup(
+        createElement(SessionTranscriptView, {
+          messages: [],
+          liveTurn: { messageId: "desk-open", parts: [stallPart], status: "running" },
+          onOpenDesktop: () => {},
+        }),
+      );
+      assert.match(openOnly, /data-stall-action="open-desktop"/);
+      assert.doesNotMatch(openOnly, /data-stall-action="interrupt"/);
+
+      // Historical & error fallback never leak raw DESKTOP_APPROVAL_STALL code or Chinese text in en locale (UX-1)
+      const historyEn = renderToStaticMarkup(
+        createElement(SessionTranscriptView, {
+          messages: [{ id: "hist-stall", role: "assistant", parts: [stallPart] }],
+          onOpenDesktop: () => {},
+          onInterrupt: () => {},
+        }),
+      );
+      assert.doesNotMatch(historyEn, /data-stall-card="true"/);
+      assert.doesNotMatch(historyEn, /data-stall-action=/);
+      assert.doesNotMatch(historyEn, /DESKTOP_APPROVAL_STALL/);
+      assert.doesNotMatch(historyEn, /[\u4e00-\u9fff]/);
+      assert.match(historyEn, /This turn paused without output/);
+
+      const errorFallbackEn = renderToStaticMarkup(
+        createElement(SessionTranscriptView, {
+          messages: [],
+          liveTurn: { messageId: "desk-err", parts: [stallPart], status: "error" },
+          onOpenDesktop: () => {},
+          onInterrupt: () => {},
+        }),
+      );
+      assert.doesNotMatch(errorFallbackEn, /DESKTOP_APPROVAL_STALL/);
+      assert.doesNotMatch(errorFallbackEn, /[\u4e00-\u9fff]/);
+
+      i18n.set("zh-CN");
+      const historyZh = renderToStaticMarkup(
+        createElement(SessionTranscriptView, {
+          messages: [{ id: "hist-stall-zh", role: "assistant", parts: [stallPart] }],
+        }),
+      );
+      assert.doesNotMatch(historyZh, /DESKTOP_APPROVAL_STALL/);
+      assert.match(historyZh, /该回合曾长时间无输出/);
+    } finally {
+      i18n.set(prevLocale);
+    }
+  });
+
+  it("invokes onOpenDesktop and onInterrupt callbacks cleanly with busy guard", async () => {
+    let openCalls = 0;
+    let interruptCalls = 0;
+    let resolveOpen!: () => void;
+    const onOpenDesktop = () => {
+      openCalls += 1;
+      return new Promise<void>((resolve) => { resolveOpen = resolve; });
+    };
+    const onInterrupt = async () => {
+      interruptCalls += 1;
+    };
+
+    await withMiniDom(async ({ container, root, reactProps }) => {
+      await act(async () => {
+        root.render(
+          createElement(SessionTranscriptView, {
+            messages: [],
+            liveTurn: {
+              messageId: "desk-click",
+              parts: [{ type: "notice", level: "warn", code: DESKTOP_APPROVAL_STALL_CODE, text: "stalled" }],
+              status: "running",
+            },
+            onOpenDesktop,
+            onInterrupt,
+          }),
+        );
+      });
+      const openBtn = container.findAll((el) => el.getAttribute("data-stall-action") === "open-desktop")[0]!;
+      const interruptBtn = container.findAll((el) => el.getAttribute("data-stall-action") === "interrupt")[0]!;
+      assert.ok(openBtn && interruptBtn);
+
+      // Click Open Desktop -> busy guard prevents duplicate click while pending
+      await act(async () => {
+        (reactProps(openBtn).onClick as () => void)();
+        (reactProps(openBtn).onClick as () => void)();
+      });
+      assert.equal(openCalls, 1);
+      assert.equal(openBtn.getAttribute("aria-busy"), "true");
+
+      // Resolve Open Desktop -> busy clears, Interrupt works
+      await act(async () => {
+        resolveOpen();
+        await Promise.resolve();
+      });
+      assert.equal(openBtn.getAttribute("aria-busy"), null);
+
+      await act(async () => {
+        (reactProps(interruptBtn).onClick as () => void)();
+        await Promise.resolve();
+      });
+      assert.equal(interruptCalls, 1);
+    });
   });
 });

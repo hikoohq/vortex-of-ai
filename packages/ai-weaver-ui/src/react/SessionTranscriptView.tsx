@@ -1,14 +1,20 @@
 import { memo, useCallback, useEffect, useId, useMemo, useRef, useState, type ReactNode } from "react";
-import type {
-  HarnessMessage,
-  HarnessMessagePart,
-  HarnessTurnEvent,
+import {
+  DESKTOP_APPROVAL_STALL_CODE,
+  type HarnessMessage,
+  type HarnessMessagePart,
+  type HarnessTurnEvent,
 } from "@hikoo-core/ai-law-contracts";
 import { tr } from "../i18n.js";
 import { copyTextToClipboard } from "../markdown.js";
 import {
   transcriptCopiedLabel,
   transcriptCopyMarkdownLabel,
+  transcriptDesktopStallBody,
+  transcriptDesktopStallHistoryText,
+  transcriptDesktopStallInterruptLabel,
+  transcriptDesktopStallOpenLabel,
+  transcriptDesktopStallTitle,
   transcriptLiveErrorLabel,
   transcriptLivePendingLabel,
   transcriptLiveRunningLabel,
@@ -35,9 +41,18 @@ export interface SessionLiveTurn {
   parts: readonly HarnessMessagePart[];
   status?: "running" | "error";
   error?: string;
+  /** True once a terminal turn-completed or turn-failed event has settled this live turn. */
+  settled?: boolean;
 }
 
-export interface SessionTranscriptViewProps {
+export interface DesktopStallActions {
+  /** Optional desktop stall recovery action: bring the bound desktop client window to front. */
+  onOpenDesktop?: () => void | Promise<void>;
+  /** Optional desktop stall recovery action: interrupt or stop the stalled live turn. */
+  onInterrupt?: () => void | Promise<void>;
+}
+
+export interface SessionTranscriptViewProps extends DesktopStallActions {
   messages: readonly HarnessMessage[];
   liveTurn?: SessionLiveTurn | null;
   liveAvatar?: ReactNode;
@@ -304,6 +319,24 @@ export function groupTranscriptMessages(messages: readonly HarnessMessage[]): Tr
   return out;
 }
 
+function isDesktopStallNoticePart(part: HarnessMessagePart): boolean {
+  return part.type === "notice" && part.code === DESKTOP_APPROVAL_STALL_CODE;
+}
+
+function stripDesktopStallParts(parts: readonly HarnessMessagePart[]): HarnessMessagePart[] {
+  return parts.filter((part) => !isDesktopStallNoticePart(part));
+}
+
+function isForeignTurnMessage(current: SessionLiveTurn | null, messageId?: string): boolean {
+  return Boolean(
+    current &&
+      messageId &&
+      current.messageId &&
+      current.messageId !== "pending" &&
+      current.messageId !== messageId,
+  );
+}
+
 export function applyTurnEventToLiveTurn(
   current: SessionLiveTurn | null,
   event: HarnessTurnEvent,
@@ -311,7 +344,7 @@ export function applyTurnEventToLiveTurn(
   if (event.type === "turn-started") {
     const sameTurn = current && current.messageId === event.messageId;
     if (sameTurn) {
-      const { error: _clearedError, ...rest } = current;
+      const { error: _clearedError, settled: _clearedSettled, ...rest } = current;
       return {
         ...rest,
         role: current.role ?? "assistant",
@@ -327,30 +360,36 @@ export function applyTurnEventToLiveTurn(
       status: "running",
     };
   }
-  if (event.type === "session-closed" || event.type === "metrics" || event.type === "async-reply") return current;
+  if (event.type === "session-closed") {
+    if (!current || !current.parts.some(isDesktopStallNoticePart)) return current;
+    return { ...current, parts: stripDesktopStallParts(current.parts) };
+  }
+  if (event.type === "metrics" || event.type === "async-reply") return current;
   if (event.type === "turn-completed") {
-    if (current && current.messageId !== "pending" && current.messageId !== event.result.messageId) {
+    if (isForeignTurnMessage(current, event.result.messageId)) {
       return current;
     }
     const base: SessionLiveTurn =
       current && current.messageId === event.result.messageId
         ? current
         : { messageId: event.result.messageId, role: "assistant", parts: [] };
-    const hasText = base.parts.some((p) => p.type === "text" && p.text.trim());
+    const cleanParts = stripDesktopStallParts(base.parts);
+    const hasText = cleanParts.some((p) => p.type === "text" && p.text.trim());
     const parts =
       !hasText && event.result.text
-        ? [...base.parts, { type: "text" as const, text: event.result.text }]
-        : base.parts;
+        ? [...cleanParts, { type: "text" as const, text: event.result.text }]
+        : cleanParts;
     return {
       ...base,
       ...(event.result.servedModel ? { modelId: event.result.servedModel } : {}),
       parts,
       status: event.result.complete ? "running" : "error",
+      settled: true,
       ...(event.result.error ? { error: event.result.error } : {}),
     };
   }
   if (event.type === "turn-failed") {
-    if (current && current.messageId !== "pending" && current.messageId !== event.messageId) {
+    if (isForeignTurnMessage(current, event.messageId)) {
       return current;
     }
     const base: SessionLiveTurn =
@@ -359,39 +398,52 @@ export function applyTurnEventToLiveTurn(
         : { messageId: event.messageId, role: "assistant", parts: [] };
     return {
       ...base,
-      parts: [...base.parts, { type: "notice", level: "error", text: event.error }],
+      parts: [...stripDesktopStallParts(base.parts), { type: "notice", level: "error", text: event.error }],
       status: "error",
+      settled: true,
       error: event.error,
     };
   }
   if (event.type === "notice") {
+    if (event.code === DESKTOP_APPROVAL_STALL_CODE) {
+      if (current?.settled || isForeignTurnMessage(current, event.messageId)) {
+        return current;
+      }
+    }
     const base: SessionLiveTurn = current ?? {
       messageId: event.messageId ?? "live-notice",
       role: "assistant",
       parts: [],
       status: "running",
     };
+    const nextNotice: HarnessMessagePart = {
+      type: "notice",
+      text: event.text,
+      ...(event.level ? { level: event.level } : {}),
+      ...(event.code ? { code: event.code } : {}),
+    };
+    if (event.code === DESKTOP_APPROVAL_STALL_CODE) {
+      const existingIdx = base.parts.findIndex(isDesktopStallNoticePart);
+      if (existingIdx >= 0) {
+        const updated = [...base.parts];
+        updated[existingIdx] = nextNotice;
+        return { ...base, parts: updated };
+      }
+    }
     return {
       ...base,
-      parts: [
-        ...base.parts,
-        {
-          type: "notice",
-          text: event.text,
-          ...(event.level ? { level: event.level } : {}),
-          ...(event.code ? { code: event.code } : {}),
-        },
-      ],
+      parts: [...base.parts, nextNotice],
     };
   }
 
   if (!("messageId" in event)) return current;
+  if (isForeignTurnMessage(current, event.messageId)) return current;
 
   const base: SessionLiveTurn =
     current && current.messageId === event.messageId
       ? current
       : { messageId: event.messageId, role: "assistant", parts: [], status: "running" };
-  const nextParts = [...base.parts];
+  const nextParts = stripDesktopStallParts(base.parts);
 
   if (event.type === "text-delta") {
     const last = nextParts[nextParts.length - 1];
@@ -444,7 +496,7 @@ function defaultFormatTime(iso?: string): string {
 
 const EMPTY_FOLDS: ReadonlySet<string> = new Set();
 
-interface PartRendererProps {
+interface PartRendererProps extends DesktopStallActions {
   messageId: string;
   parts: readonly HarnessMessagePart[];
   openFolds: ReadonlySet<string>;
@@ -453,12 +505,91 @@ interface PartRendererProps {
   disablePartGrouping?: boolean;
 }
 
+function DesktopStallCard({ onOpenDesktop, onInterrupt }: DesktopStallActions) {
+  useUiLocale();
+  const [busyAction, setBusyAction] = useState<"open" | "interrupt" | null>(null);
+  const busyRef = useRef<"open" | "interrupt" | null>(null);
+
+  const runAction = (kind: "open" | "interrupt", fn?: () => void | Promise<void>) => {
+    if (!fn || busyRef.current !== null) return;
+    busyRef.current = kind;
+    setBusyAction(kind);
+    void Promise.resolve()
+      .then(() => fn())
+      .catch(() => undefined)
+      .finally(() => {
+        busyRef.current = null;
+        setBusyAction(null);
+      });
+  };
+
+  const hasOpen = Boolean(onOpenDesktop);
+  const hasInterrupt = Boolean(onInterrupt);
+  return (
+    <div
+      className="spt-stall-card"
+      role="status"
+      data-stall-card="true"
+      data-notice-code={DESKTOP_APPROVAL_STALL_CODE}
+    >
+      <div className="spt-stall-card-head">
+        <svg
+          className="spt-stall-card-icon"
+          viewBox="0 0 24 24"
+          fill="none"
+          stroke="currentColor"
+          strokeWidth="1.8"
+          strokeLinecap="round"
+          strokeLinejoin="round"
+          aria-hidden="true"
+        >
+          <path d="M12 4.5 20.2 19H3.8L12 4.5Z" />
+          <path d="M12 10v4m0 2.6h.01" />
+        </svg>
+        <span className="spt-stall-card-title">{transcriptDesktopStallTitle()}</span>
+      </div>
+      <div className="spt-stall-card-body">
+        {transcriptDesktopStallBody({ hasOpen, hasInterrupt })}
+      </div>
+      {(hasOpen || hasInterrupt) && (
+        <div className="spt-stall-card-actions">
+          {onOpenDesktop && (
+            <Button
+              size="small"
+              variant="default"
+              busy={busyAction === "open"}
+              disabled={busyAction !== null && busyAction !== "open"}
+              data-stall-action="open-desktop"
+              onClick={() => runAction("open", onOpenDesktop)}
+            >
+              {transcriptDesktopStallOpenLabel()}
+            </Button>
+          )}
+          {onInterrupt && (
+            <Button
+              size="small"
+              variant="danger"
+              busy={busyAction === "interrupt"}
+              disabled={busyAction !== null && busyAction !== "interrupt"}
+              data-stall-action="interrupt"
+              onClick={() => runAction("interrupt", onInterrupt)}
+            >
+              {transcriptDesktopStallInterruptLabel()}
+            </Button>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
 function renderSinglePart(
   messageId: string,
   part: HarnessMessagePart,
   idx: number,
   openFolds: ReadonlySet<string>,
   onToggleFold: (messageId: string, key: string, open: boolean) => void,
+  stallActions?: DesktopStallActions,
 ): ReactNode {
   const foldKey = transcriptFoldKey(messageId, part, idx);
   if (part.type === "text") {
@@ -577,6 +708,22 @@ function renderSinglePart(
       </div>
     );
   }
+  if (part.code === DESKTOP_APPROVAL_STALL_CODE) {
+    if (stallActions) {
+      return (
+        <DesktopStallCard
+          key={foldKey}
+          onOpenDesktop={stallActions.onOpenDesktop}
+          onInterrupt={stallActions.onInterrupt}
+        />
+      );
+    }
+    return (
+      <div key={foldKey} className="spt-notice" data-level="warn">
+        <span>{transcriptDesktopStallHistoryText()}</span>
+      </div>
+    );
+  }
   return (
     <div key={foldKey} className="spt-notice" data-level={part.level ?? "warn"}>
       <span>{part.text}</span>
@@ -687,12 +834,17 @@ function MessageParts({
   onToggleFold,
   isLive = false,
   disablePartGrouping = false,
+  onOpenDesktop,
+  onInterrupt,
 }: PartRendererProps) {
   useUiLocale();
+  const stallActions = isLive ? { onOpenDesktop, onInterrupt } : undefined;
   if (disablePartGrouping) {
     return (
       <>
-        {parts.map((part, idx) => renderSinglePart(messageId, part, idx, openFolds, onToggleFold))}
+        {parts.map((part, idx) =>
+          renderSinglePart(messageId, part, idx, openFolds, onToggleFold, stallActions),
+        )}
       </>
     );
   }
@@ -710,7 +862,7 @@ function MessageParts({
             onToggleFold={onToggleFold}
           />
         ) : (
-          renderSinglePart(messageId, segment.part, segment.index, openFolds, onToggleFold)
+          renderSinglePart(messageId, segment.part, segment.index, openFolds, onToggleFold, stallActions)
         ),
       )}
     </>
@@ -1083,6 +1235,8 @@ export function SessionTranscriptView({
   loadingOlder = false,
   onLoadOlder,
   loadOlderLabel = "加载更早消息",
+  onOpenDesktop,
+  onInterrupt,
   roleLabels,
   formatTime = defaultFormatTime,
   className = "",
@@ -1172,6 +1326,8 @@ export function SessionTranscriptView({
           openFolds={openFoldsByMessage[liveTurn.messageId] ?? EMPTY_FOLDS}
           onToggleFold={toggleFold}
           isLive={liveTurn.status !== "error"}
+          onOpenDesktop={onOpenDesktop}
+          onInterrupt={onInterrupt}
         />
       )}
     </TranscriptMessage>

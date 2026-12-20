@@ -1,8 +1,102 @@
 import * as assert from "node:assert/strict";
-import { test } from "node:test";
-import type { HarnessAdapter, HarnessSession, HarnessSessionMetrics, HarnessTurnEvent, PluginContext } from "@hikoo-core/ai-law-contracts";
+import { test, type TestContext } from "node:test";
+import { DESKTOP_APPROVAL_SOFT_CONSTRAINT, DESKTOP_APPROVAL_STALL_CODE, formatDesktopStallNotice,
+  type HarnessAdapter, type HarnessSession, type HarnessSessionMetrics, type HarnessSessionOptions,
+  type HarnessTurnEvent, type HarnessTurnResult, type PluginContext } from "@hikoo-core/ai-law-contracts";
 import { createChasePlugin } from "./plugin.js";
 import { ChaseRuntime } from "./runtime.js";
+
+function desktopFixture(t: TestContext, options: { kind?: "cli" | "desktop"; dispatchOnly?: boolean } = {}) {
+  const events: HarnessTurnEvent[] = [];
+  const launches: HarnessSessionOptions[] = [];
+  let listener: ((event: HarnessTurnEvent) => void) | undefined;
+  let resolveTurn!: (result: HarnessTurnResult) => void;
+  const emit = (event: HarnessTurnEvent) => listener?.(event);
+  const result = { accepted: true, complete: true, messageId: "turn", nativeSessionId: "thread" };
+  const session: HarnessSession = {
+    id: "session", targetId: "sample", nativeSessionId: "thread",
+    onEvent(fn) { listener = fn; return () => { listener = undefined; }; },
+    async status() { return { state: "idle", nativeSessionId: this.nativeSessionId }; },
+    send() { return new Promise(resolve => { resolveTurn = resolve; }); },
+    async close() { emit({ type: "session-closed" }); },
+  };
+  const adapter = {
+    kind: options.kind ?? "desktop", targetId: session.targetId, displayName: "Sample",
+    capabilities: { dispatchOnly: options.dispatchOnly },
+    async openSession(launch: HarnessSessionOptions) { launches.push(launch); return session; },
+  } as unknown as HarnessAdapter;
+  const chase = new ChaseRuntime({ adapters: [adapter], desktopStallTimeoutMs: 10 });
+  t.after(() => chase.shutdown());
+  t.after(chase.onSessionEvent((_id, event) => events.push(event)));
+  return {
+    open: (sessionOptions?: Partial<HarnessSessionOptions>) => chase.openSession(adapter.targetId,
+      { action: "new", cwd: process.cwd(), entryPath: process.execPath, ...sessionOptions }),
+    close: () => chase.closeSession(session.id),
+    send: () => chase.send(session.id, "hello", { messageId: result.messageId }),
+    resolve: () => resolveTurn(result),
+    result, emit, launches,
+    notices: () => events.filter(event => event.type === "notice" && event.code === DESKTOP_APPROVAL_STALL_CODE),
+  };
+}
+
+test("desktop sessions receive the soft constraint once, except in restricted launches", async t => {
+  const desktop = desktopFixture(t);
+  for (const options of [
+    { systemPrompt: "Custom" },
+    { systemPrompt: `Custom\n\n${DESKTOP_APPROVAL_SOFT_CONSTRAINT}` },
+    { systemPrompt: "Custom", omitTools: true },
+    { systemPrompt: "Custom", assessmentWorkspace: true },
+  ] as const) {
+    await desktop.open(options);
+    await desktop.close();
+  }
+  assert.deepEqual(desktop.launches.map(launch => launch.systemPrompt), [
+    `Custom\n\n${DESKTOP_APPROVAL_SOFT_CONSTRAINT}`, `Custom\n\n${DESKTOP_APPROVAL_SOFT_CONSTRAINT}`, "Custom", "Custom",
+  ]);
+  const cli = desktopFixture(t, { kind: "cli" });
+  await cli.open({ systemPrompt: "Custom" });
+  assert.equal(cli.launches[0]?.systemPrompt, "Custom");
+});
+
+test("streaming desktop turns warn per idle period and stop on terminal events or send completion", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const fixture = desktopFixture(t);
+  await fixture.open();
+  const pending = fixture.send();
+  t.mock.timers.tick(9);
+  fixture.emit({ type: "text-delta", messageId: "turn", delta: "progress" });
+  t.mock.timers.tick(9);
+  assert.equal(fixture.notices().length, 0);
+  t.mock.timers.tick(20);
+  assert.deepEqual(fixture.notices(), [{ type: "notice", messageId: "turn", level: "warn",
+    code: DESKTOP_APPROVAL_STALL_CODE, text: formatDesktopStallNotice() }]);
+  fixture.emit({ type: "tool-update", messageId: "turn", name: "read_file", status: "running" });
+  t.mock.timers.tick(10);
+  assert.equal(fixture.notices().length, 2);
+  fixture.emit({ type: "reasoning-delta", messageId: "turn", delta: "done" });
+  fixture.emit({ type: "turn-completed", result: fixture.result });
+  t.mock.timers.tick(10);
+  fixture.resolve();
+  await pending;
+
+  const next = fixture.send();
+  fixture.resolve();
+  await next;
+  t.mock.timers.tick(10);
+  assert.equal(fixture.notices().length, 2);
+});
+
+test("dispatch-only desktop turns do not emit stall warnings", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const fixture = desktopFixture(t, { dispatchOnly: true });
+  await fixture.open();
+  const pending = fixture.send();
+  t.mock.timers.tick(30);
+  fixture.resolve();
+  await pending;
+  assert.deepEqual(fixture.notices(), []);
+  assert.equal(fixture.launches[0]?.systemPrompt, DESKTOP_APPROVAL_SOFT_CONSTRAINT);
+});
 
 test("configured context survives status, turn metrics and a native context reset", async t => {
   const nativeMetrics = { model: "model", contextUsedTokens: 100_000, contextWindowTokens: 200_000, contextPercent: 50 };

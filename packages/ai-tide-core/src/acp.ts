@@ -14,6 +14,7 @@ import {
   notSupported,
   timeoutError,
   unavailable,
+  type ExecutionPermissionMode,
   type HarnessHistoryOptions,
   type HarnessHistoryResult,
   type HarnessLaunchPlan,
@@ -33,6 +34,7 @@ import {
   type HarnessTurnEvent,
   type HarnessTurnResult,
 } from "@hikoo-core/ai-law-contracts";
+import { createActivityWatchdog, DEFAULT_ACTIVITY_IDLE_TIMEOUT_MS } from "./activity-watchdog.js";
 import { cachedFileSize, pageHistory } from "./history.js";
 import { JsonRpcPeer } from "./json-rpc.js";
 import {
@@ -102,6 +104,31 @@ export interface AcpSessionOpenOptions {
   locateFile?: (nativeSessionId: string) => Promise<string | null | undefined>;
 }
 
+type SessionPermissionOptions = Pick<HarnessSessionOptions, "permissionMode" | "omitTools" | "assessmentWorkspace">;
+
+export function effectiveSessionPermissionMode(options: SessionPermissionOptions): ExecutionPermissionMode {
+  return options.omitTools || options.assessmentWorkspace ? "inherit" : options.permissionMode ?? "inherit";
+}
+
+export function acpSessionPermissions(
+  options: SessionPermissionOptions,
+  approveConfiguredMcp?: AcpSessionOpenOptions["approvePermissionOnce"],
+): Pick<AcpSessionOpenOptions, "permissionPolicy" | "approvePermissionOnce"> {
+  const mode = effectiveSessionPermissionMode(options);
+  if (mode === "full-access") return { permissionPolicy: "allow-once" };
+  if (mode === "read-only") return { permissionPolicy: "reject", approvePermissionOnce: approveConfiguredMcp };
+  if (mode === "edits") {
+    return {
+      permissionPolicy: "reject",
+      approvePermissionOnce: params => {
+        const kind = asRecord(params.toolCall)?.kind;
+        return kind === "edit" || kind === "read" || kind === "search" || approveConfiguredMcp?.(params) === true;
+      },
+    };
+  }
+  return { permissionPolicy: "reject", approvePermissionOnce: approveConfiguredMcp };
+}
+
 export interface AcpStdioSessionOptions {
   label: string;
   targetId: string;
@@ -123,7 +150,6 @@ export interface AcpStdioSessionOptions {
 
 const STDERR_LIMIT = 4 * 1024;
 const MAX_ACP_COMMANDS = 256;
-const ACP_PROMPT_IDLE_TIMEOUT_MS = 900_000;
 const COMPLETE_STOPS = new Set(["end_turn", "max_tokens", "max_turn_requests", "refusal"]);
 const AUTH_ERROR_PATTERN = /\b(?:authentication required|not logged in|unauthorized|auth_required|authentication_error|invalid_api_key|incorrect api key|invalid (?:x-)?api[- ]?key|missing api key)\b|(?:^|[\s:(])(?:http\s*|status(?:\s+code)?[:=\s]+)401\b|\b401\s+(?:unauthorized|authentication|invalid)\b/i;
 
@@ -180,6 +206,17 @@ function asRecord(value: unknown): Record<string, unknown> | null {
 
 function asString(value: unknown): string | null {
   return typeof value === "string" && value.trim().length > 0 ? value.trim() : null;
+}
+
+export function readAcpPermissionOptions(raw: unknown) {
+  if (!Array.isArray(raw)) return [];
+  return raw.flatMap(value => {
+    const option = asRecord(value);
+    const kind = option?.kind;
+    const optionId = asString(option?.optionId);
+    if (!optionId || (kind !== "allow_once" && kind !== "reject_once" && kind !== "allow_always" && kind !== "reject_always")) return [];
+    return [{ kind, optionId }];
+  });
 }
 
 function acpCommandText(value: unknown, limit: number): string | undefined {
@@ -784,30 +821,19 @@ function stripSpeed(metrics: HarnessSessionMetrics | undefined): HarnessSessionM
 }
 
 function watchPromptIdle(response: Promise<unknown>, label: string, timeoutMs: number) {
-  let timer: NodeJS.Timeout | undefined;
   let idleError: Error | undefined;
   let rejectIdle!: (error: Error) => void;
   const idle = new Promise<never>((_, reject) => { rejectIdle = reject; });
-  const arm = () => setTimeout(() => {
-    timer = undefined;
+  const watchdog = createActivityWatchdog(timeoutMs, () => {
     idleError = timeoutError(`${label} ACP prompt timed out after ${timeoutMs} ms without session activity.`, {
       method: "session/prompt",
     });
     rejectIdle(idleError);
-  }, timeoutMs).unref();
-  const clear = () => {
-    clearTimeout(timer);
-    timer = undefined;
-  };
-  timer = arm();
+  });
   return {
-    response: Promise.race([response, idle]).finally(clear),
-    refresh() {
-      if (!timer) return;
-      clearTimeout(timer);
-      timer = arm();
-    },
-    clear,
+    response: Promise.race([response, idle]).finally(watchdog.clear),
+    refresh: watchdog.touch,
+    clear: watchdog.clear,
     isTimeout: (error: unknown) => idleError !== undefined && error === idleError,
   };
 }
@@ -857,7 +883,7 @@ export class AcpStdioSession implements HarnessSession {
     this.nativeSessionId = options.nativeSessionId;
     this.blockingTools = new AcpBlockingToolWatchdog(event => this.emit(event), options.label, options.blockingToolWarnDelayMs);
     this.usingGateway = Boolean(options.usingGateway);
-    this.promptIdleTimeoutMs = options.promptIdleTimeoutMs ?? ACP_PROMPT_IDLE_TIMEOUT_MS;
+    this.promptIdleTimeoutMs = options.promptIdleTimeoutMs ?? DEFAULT_ACTIVITY_IDLE_TIMEOUT_MS;
     this.readHistoryFn = options.readHistory;
     this.lastCommands = options.initialCommands;
     this.pendingSystemPrompt = options.pendingSystemPrompt;
@@ -883,7 +909,7 @@ export class AcpStdioSession implements HarnessSession {
     this.connection.peer.onNotification("session/update", (params) => {
       if (params.sessionId !== this.nativeSessionId) return;
       const update = asRecord(params.update);
-      if (!update) return;
+      if (!update || !asString(update.sessionUpdate)) return;
       this.activeTurn?.prompt.refresh();
       const commands = acpCommandsUpdate(update);
       if (commands) {
@@ -965,8 +991,9 @@ export class AcpStdioSession implements HarnessSession {
       ) {
         return { outcome: { outcome: "cancelled" } };
       }
+      const opts = readAcpPermissionOptions(params.options);
+      if (opts.length === 0) return { outcome: { outcome: "cancelled" } };
       this.activeTurn.prompt.refresh();
-      const opts = Array.isArray(params.options) ? params.options.map(asRecord) : [];
       const toolCall = asRecord(params.toolCall);
       const callId = asString(toolCall?.toolCallId);
       const trackedName = callId ? this.toolCallNames.get(callId) : undefined;
@@ -975,13 +1002,11 @@ export class AcpStdioSession implements HarnessSession {
         : params;
       if (policy === "allow-once" || approveOnce?.(enrichedParams) === true) {
         // Single-turn policy must never select permanent allow_always.
-        const allowOnce = opts.find((opt) => opt?.kind === "allow_once");
-        const optionId = asString(allowOnce?.optionId);
+        const optionId = opts.find(opt => opt.kind === "allow_once")?.optionId;
         return { outcome: optionId ? { outcome: "selected", optionId } : { outcome: "cancelled" } };
       }
       // Default reject policy must never select permanent reject_always.
-      const rejectOnce = opts.find((opt) => opt?.kind === "reject_once");
-      const optionId = asString(rejectOnce?.optionId);
+      const optionId = opts.find(opt => opt.kind === "reject_once")?.optionId;
       this.emit({
         type: "notice",
         messageId: this.activeTurn?.messageId,

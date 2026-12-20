@@ -6,7 +6,7 @@ import { PassThrough } from "node:stream";
 import { test, type TestContext } from "node:test";
 import { fromJsonRpcError, VortexError, type HarnessMessagePart, type HarnessTurnEvent } from "@hikoo-core/ai-law-contracts";
 import {
-  AcpReplayCollector, AcpStdioSession, AcpTurnStream, buildAcpMcpServers, classifyAcpError, extractServedModel,
+  AcpReplayCollector, AcpStdioSession, AcpTurnStream, acpSessionPermissions, buildAcpMcpServers, classifyAcpError, extractServedModel,
   findAcpModelOptionValue, isConfiguredAcpMcpPermission, listAcpNativeSessions, mergeNativeSessionLists,
   openAcpSession, readAcpCommands, readAcpHistory,
 } from "./acp.js";
@@ -169,7 +169,7 @@ test("ACP prompt stays connected beyond 15 minutes with session updates and perm
   f.remote.notify("session/update", { sessionId, update: chunk("agent_thought", "checking") });
 
   t.mock.timers.tick(600_000);
-  await f.remote.call("session/request_permission", { sessionId });
+  await f.remote.call("session/request_permission", { sessionId, options: [{ kind: "reject_once", optionId: "deny" }] });
   t.mock.timers.tick(600_000);
   f.remote.notify("session/update", { sessionId, update: chunk("agent_message", "working") });
   f.finish();
@@ -193,16 +193,22 @@ test("ACP prompt times out and disconnects after sustained silence in its own se
   assert.deepEqual(f.events.map(event => event.type), ["turn-started", "turn-failed", "session-closed"]);
 });
 
-test("ACP prompt times out despite repeated null updates in its own session", async t => {
+test("ACP prompt times out despite empty updates and unusable permission options", async t => {
   const f = promptSession(t, 20);
-  const turn = f.session.send("silent");
-  for (let i = 0; i < 3; i++) {
+  const failed = assert.rejects(f.session.send("silent"), { code: "TIMEOUT" });
+  const sessionId = f.session.nativeSessionId;
+  for (const update of [null, {}, { sessionUpdate: " " }]) {
     t.mock.timers.tick(5);
-    f.remote.notify("session/update", { sessionId: f.session.nativeSessionId, update: null });
+    f.remote.notify("session/update", { sessionId, update });
   }
+  for (const params of [
+    { sessionId },
+    { sessionId, options: [{ kind: "allow_once", optionId: " " }, { kind: "unknown", optionId: "id" }] },
+    { options: [{ kind: "allow_once", optionId: "yes" }] },
+  ]) assert.deepEqual(await f.remote.call("session/request_permission", params), { outcome: { outcome: "cancelled" } });
   assert.equal(f.peer.isClosed, false);
   t.mock.timers.tick(5);
-  await assert.rejects(Promise.race([turn, new Promise<void>(resolve => setImmediate(resolve))]), { code: "TIMEOUT" });
+  await failed;
   assert.equal(f.peer.isClosed, true);
 });
 
@@ -505,6 +511,17 @@ test("ACP attributes permission requests to configured MCP names and titles", ()
   for (const toolCall of toolCalls) assert.ok(isConfiguredAcpMcpPermission({ toolCall }, configured));
   assert.ok(isConfiguredAcpMcpPermission({ toolCall: { toolCallId: "c1" } }, configured, name));
   for (const input of ["mcp__other__read", "shell"]) assert.equal(isConfiguredAcpMcpPermission({ toolCall: { name: input } }, configured), false);
+
+  const approveMcp = (params: Record<string, unknown>) => isConfiguredAcpMcpPermission(params, configured);
+  const ro = acpSessionPermissions({ permissionMode: "read-only" }, approveMcp);
+  assert.equal(ro.permissionPolicy, "reject");
+  assert.equal(ro.approvePermissionOnce?.({ toolCall: { name } }), true);
+  assert.equal(ro.approvePermissionOnce?.({ toolCall: { name: "shell", kind: "execute" } }), false);
+  const edits = acpSessionPermissions({ permissionMode: "edits" }, approveMcp);
+  assert.equal(edits.approvePermissionOnce?.({ toolCall: { kind: "edit" } }), true);
+  assert.equal(edits.approvePermissionOnce?.({ toolCall: { kind: "execute" } }), false);
+  assert.equal(edits.approvePermissionOnce?.({ toolCall: { name } }), true);
+  assert.equal(acpSessionPermissions({ permissionMode: "full-access" }, approveMcp).permissionPolicy, "allow-once");
 });
 
 test("ACP syncs both resume mode protocols and closes on rejected, stale or missing modes", async (t) => {

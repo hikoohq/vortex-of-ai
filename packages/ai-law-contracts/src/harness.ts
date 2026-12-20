@@ -7,6 +7,24 @@ import type { HarnessTuiConnection, TuiTakeoverMode } from "./terminal.js";
 
 export const HARNESS_ADAPTER_CAPABILITY = "harness.adapter" as const;
 
+export const DESKTOP_APPROVAL_STALL_CODE = "DESKTOP_APPROVAL_STALL" as const;
+export const DESKTOP_STALL_DEFAULT_MS = 45_000 as const;
+
+export const DESKTOP_APPROVAL_SOFT_CONSTRAINT =
+  "【桌面审批与沙箱约束】当前会话由 Hikoo 远程托管，用户可能无法及时看到宿主桌面窗口弹出的本机命令或权限审批弹窗。" +
+  "如遇沙箱限制、高风险命令或需要人工确认的操作，请优先在对话中简明说明阻塞原因与所需权限，或通过已挂载的 Hikoo MCP 工具汇报，避免盲目触发会阻塞等待的原生审批弹窗。";
+
+export function appendDesktopSoftConstraint(systemPrompt?: string): string {
+  const existing = systemPrompt?.trim();
+  if (!existing) return DESKTOP_APPROVAL_SOFT_CONSTRAINT;
+  if (existing.includes(DESKTOP_APPROVAL_SOFT_CONSTRAINT)) return existing;
+  return `${existing}\n\n${DESKTOP_APPROVAL_SOFT_CONSTRAINT}`;
+}
+
+export function formatDesktopStallNotice(): string {
+  return "桌面端长时间无新输出，可能弹出了本机确认或审批窗口，请前往桌面端处理。";
+}
+
 export type HarnessTargetKind = "cli" | "desktop";
 
 export const EXECUTION_PERMISSION_MODES = ["inherit", "read-only", "edits", "full-access"] as const;
@@ -97,7 +115,7 @@ export interface HarnessCapabilities {
 }
 
 export type HarnessInstallationCapabilityOverride = Partial<Pick<HarnessCapabilities,
-  "openTui" | "tuiResume" | "openDesktop" | "openDesktopDirectory" | "supportedModelProtocols" | "identityLogin">>;
+  "openTui" | "tuiResume" | "openDesktop" | "openDesktopDirectory" | "supportedModelProtocols" | "identityLogin" | "permissionModes">>;
 
 export function mergeHarnessCapabilities<T extends Partial<HarnessCapabilities>>(
   base: T, override?: HarnessInstallationCapabilityOverride | null,
@@ -112,6 +130,9 @@ export function mergeHarnessCapabilities<T extends Partial<HarnessCapabilities>>
     const protocols = override.supportedModelProtocols;
     if (Array.isArray(protocols))
       capabilities.supportedModelProtocols = (base.supportedModelProtocols ?? []).filter(protocol => protocols.includes(protocol));
+    const permissionModes = override.permissionModes;
+    if (Array.isArray(permissionModes) && Array.isArray(base.permissionModes))
+      capabilities.permissionModes = base.permissionModes.filter(mode => permissionModes.includes(mode));
   }
   if (capabilities.openTui === false) capabilities.tuiResume = false;
   if (capabilities.openDesktop === false) capabilities.openDesktopDirectory = false;

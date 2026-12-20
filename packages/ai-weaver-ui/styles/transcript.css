@@ -535,6 +535,58 @@
   font-size: var(--sp-text-data-tiny, .75rem);
 }
 
+/* Desktop silent approval-stall recovery card (Wave C2 Module 7). */
+.spt-root .spt-stall-card {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-space-2, 8px);
+  margin-top: var(--sp-space-2, 8px);
+  padding: 10px 12px;
+  border: 1px solid var(--sp-tone-waiting-border);
+  border-radius: var(--sp-radius-m);
+  background: var(--sp-tone-waiting-soft);
+  color: var(--sp-ink);
+  min-width: 0;
+}
+
+.spt-root .spt-stall-card-head {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  min-width: 0;
+}
+
+.spt-root .spt-stall-card-icon {
+  flex: none;
+  width: 16px;
+  height: 16px;
+  margin-top: 2px;
+  color: var(--sp-tone-waiting);
+}
+
+.spt-root .spt-stall-card-title {
+  color: var(--sp-tone-waiting-ink);
+  font-size: var(--sp-text-control);
+  font-weight: 600;
+  line-height: 1.35;
+}
+
+.spt-root .spt-stall-card-body {
+  color: var(--sp-ink);
+  font-size: var(--sp-text-meta);
+  line-height: 1.55;
+  overflow-wrap: anywhere;
+}
+
+.spt-root .spt-stall-card-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--sp-space-2, 8px);
+  padding-top: 2px;
+}
+
 /* Collapsed consecutive tool/reasoning activity group (#9). */
 .spt-root .spt-tool-group {
   position: relative;

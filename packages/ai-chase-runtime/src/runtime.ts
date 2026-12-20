@@ -1,10 +1,14 @@
 import { randomUUID } from "node:crypto";
 import { resolve } from "node:path";
 import {
+  appendDesktopSoftConstraint,
   busy,
   conflict,
+  DESKTOP_APPROVAL_STALL_CODE,
+  DESKTOP_STALL_DEFAULT_MS,
   DETAIL_CODES,
   failedPrecondition,
+  formatDesktopStallNotice,
   isVortexError,
   normalizeModelFamilyBucket,
   notFound,
@@ -43,6 +47,7 @@ export interface SessionSummary {
 }
 export interface ChaseRuntimeOptions {
   adapters?: HarnessAdapter[];
+  desktopStallTimeoutMs?: number;
   onTurnUsage?(capture: TurnUsageCapture): boolean | Promise<boolean> | undefined;
   usageExtraDirs?(adapter: HarnessAdapter): Promise<HarnessReadUsageOptions["extraDirs"]>;
 }
@@ -95,11 +100,13 @@ interface SendingTurn {
   finished: boolean;
   settled?: boolean;
   prevMetrics?: HarnessSessionMetrics;
+  desktopStall?: { reset(): void; clear(): void };
 }
 
 interface SessionEntry {
   session: HarnessSession;
   owner: string;
+  watchDesktopStall: boolean;
   launch: Pick<HarnessSessionOptions, "entryPath" | "cwd" | "environment" | "title" | "assessmentWorkspace" | "omitTools" | "contextWindowTokens" | "permissionMode">;
   configuredContextWindowTokens?: number;
   recordId?: string;
@@ -408,12 +415,17 @@ export class ChaseRuntime {
         offInvalidated?.();
         throw unavailable(invalidatedReason);
       }
-      const stripUnsupportedSkills = (candidate: HarnessSessionOptions) => {
-        if (adapter.capabilities.skills || !candidate.skills?.length) return candidate;
-        const { skills: _skills, ...rest } = candidate;
-        return rest;
+      const prepareLaunch = (candidate: HarnessSessionOptions) => {
+        if (!adapter.capabilities.skills && candidate.skills?.length) {
+          const { skills: _skills, ...rest } = candidate;
+          candidate = rest;
+        }
+        if (adapter.kind === "desktop" && !candidate.omitTools && !candidate.assessmentWorkspace) {
+          return { ...candidate, systemPrompt: appendDesktopSoftConstraint(candidate.systemPrompt) };
+        }
+        return candidate;
       };
-      let launchOptions = stripUnsupportedSkills(options);
+      let launchOptions = prepareLaunch(options);
       const openAdapter = () => {
         releaseAccountSession?.();
         releaseAccountSession = this.reserveAccountSession(target, launchOptions.environment);
@@ -423,7 +435,7 @@ export class ChaseRuntime {
         if (invalidatedReason !== null) throw error;
         const retry = retryOnLaunchError?.(error, launchOptions);
         if (!retry) throw error;
-        launchOptions = stripUnsupportedSkills(retry);
+        launchOptions = prepareLaunch(retry);
         return openAdapter();
       });
       const s = await (serializeOpen ? serializeOpen(launch) : launch());
@@ -463,6 +475,7 @@ export class ChaseRuntime {
         const entry = this.sessions.get(id);
         if (entry?.session !== s) return;
         if (event.type === "session-closed") {
+          entry.sending?.desktopStall?.clear();
           if (entry.closing) {
             entry.closedEvent = event;
             return;
@@ -515,12 +528,17 @@ export class ChaseRuntime {
           sending.settled = true;
         }
         if (sending && eventMessageId === sending.messageId) {
+          if (event.type === "turn-completed" || event.type === "turn-failed") {
+            sending.finished = true;
+            sending.desktopStall?.clear();
+          } else if (event.type === "text-delta" || event.type === "reasoning-delta" || event.type === "tool-update") {
+            sending.desktopStall?.reset();
+          }
           if (event.type === "turn-started") {
             this.startTurn(id, sending, owner);
             return;
           }
           this.startTurn(id, sending, owner);
-          if (event.type === "turn-completed" || event.type === "turn-failed") sending.finished = true;
         }
         this.emit(id, event, owner);
       });
@@ -576,6 +594,7 @@ export class ChaseRuntime {
       const { entryPath, cwd, environment, title, assessmentWorkspace, omitTools, contextWindowTokens, permissionMode } = launchOptions;
       this.closedRollbacks.delete(id);
       this.sessions.set(id, { session: s, owner, recordId, quotaScope, usageAttribution, configuredContextWindowTokens,
+        watchDesktopStall: adapter.kind === "desktop" && !adapter.capabilities.dispatchOnly,
         launch: { entryPath, cwd, environment, title, assessmentWorkspace, omitTools,
           ...(!omitTools && !assessmentWorkspace && permissionMode !== undefined && { permissionMode }),
           ...(contextWindowTokens !== undefined && { contextWindowTokens }) },
@@ -760,8 +779,32 @@ export class ChaseRuntime {
       if (turn.cancelled) return interrupted();
       turn.dispatched = true;
       turn.startedAtMs = Date.now();
-      const result = withTurnContextWindow(await invoke(s, { ...options, messageId }, command ? undefined : entry.continuation),
-        entry.configuredContextWindowTokens);
+      const timeoutMs = this.options.desktopStallTimeoutMs ?? DESKTOP_STALL_DEFAULT_MS;
+      if (entry.watchDesktopStall && timeoutMs > 0) {
+        let timer: NodeJS.Timeout;
+        turn.desktopStall = {
+          reset: () => {
+            clearTimeout(timer);
+            timer = setTimeout(() => {
+              this.startTurn(id, turn, owner);
+              this.emit(id, { type: "notice", messageId, level: "warn", code: DESKTOP_APPROVAL_STALL_CODE,
+                text: formatDesktopStallNotice() }, owner);
+            }, timeoutMs).unref();
+          },
+          clear: () => {
+            clearTimeout(timer);
+            turn.desktopStall = undefined;
+          },
+        };
+        turn.desktopStall.reset();
+      }
+      let outcome: HarnessTurnResult;
+      try {
+        outcome = await invoke(s, { ...options, messageId }, command ? undefined : entry.continuation);
+      } finally {
+        turn.desktopStall?.clear();
+      }
+      const result = withTurnContextWindow(outcome, entry.configuredContextWindowTokens);
       if (!command && result.accepted) entry.continuation = undefined;
       this.recordCompletedUsage(s, entry.usageAttribution, turn, result, entry.lastMetrics);
       if (result.nativeSessionId || s.nativeSessionId) {
@@ -850,6 +893,7 @@ export class ChaseRuntime {
     }
     if (!current || current.owner !== owner) throw notFound("Harness session not found.");
     const s = current.session;
+    current.sending?.desktopStall?.clear();
     return current.closing ??= Promise.resolve().then(async () => {
       let failure: { error: unknown } | undefined;
       try {
