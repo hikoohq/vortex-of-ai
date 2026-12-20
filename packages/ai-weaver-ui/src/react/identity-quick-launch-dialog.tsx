@@ -27,6 +27,11 @@ import {
   unifiedLaunchUnsupportedHint,
 } from "./tui-support.js";
 import {
+  extractLoginRequiredTarget,
+  isValidAbsoluteCwdFormat,
+  type CliLoginRedirectTarget,
+} from "../terminal/cli-workbench-model.js";
+import {
   buildQuickLaunchRequest,
   evaluateQuickLaunchState,
   formatIdentityError,
@@ -77,6 +82,7 @@ export interface IdentityQuickLaunchDialogProps {
   onClose: () => void;
   onExited?: () => void;
   onLaunched?: (result: IdentityQuickLaunchResult) => void;
+  onOpenLogin?: (target: CliLoginRedirectTarget) => void;
 }
 
 export interface RecentLaunchedIdentity {
@@ -206,6 +212,7 @@ export function IdentityQuickLaunchDialog({
   onClose,
   onExited,
   onLaunched,
+  onOpenLogin,
 }: IdentityQuickLaunchDialogProps) {
   const locale = useUiLocale();
   const bridge = useUiBridge();
@@ -228,6 +235,7 @@ export function IdentityQuickLaunchDialog({
   const [submitBusy, setSubmitBusy] = useState(false);
   const [shellBusy, setShellBusy] = useState(false);
   const [comboSubmitted, setComboSubmitted] = useState(false);
+  const [loginRedirect, setLoginRedirect] = useState<CliLoginRedirectTarget | null>(null);
 
   const [selectedRefKey, setSelectedRefKey] = useState("");
   const [cwd, setCwd] = useState("");
@@ -927,6 +935,11 @@ export function IdentityQuickLaunchDialog({
     if (!useRecordId && launchState.requiresCwd && !trimmedCwd) {
       throw new Error(tr("shared.launch.errNeedCwd", "请先选择一个工作目录。"));
     }
+    if (!useRecordId && trimmedCwd && !isValidAbsoluteCwdFormat(trimmedCwd)) {
+      throw new Error(
+        tr("shared.cli.invalidCwdFormat", "工作目录无效：请输入已存在的绝对路径（例如 /Users/you/project）后再启动。"),
+      );
+    }
     const key = identityRefKey(targetRef);
     const request = buildQuickLaunchRequest({
       terminalApp: launchState.resolvedTarget,
@@ -1036,6 +1049,7 @@ export function IdentityQuickLaunchDialog({
       }
     }
     setSubmitBusy(true);
+    setLoginRedirect(null);
     try {
       if (mode === "combination" && combinationId) {
         if (comboStrategy === "mounted") {
@@ -1142,6 +1156,14 @@ export function IdentityQuickLaunchDialog({
         resumeIds.nativeSessionId,
       );
     } catch (error) {
+      const targetRef = identity ?? activeIdentityItem?.ref;
+      const loginTarget = extractLoginRequiredTarget(error, {
+        identityId: targetRef?.identity,
+        harnessId: activeIdentityItem ? getIdentityParentHarnessId(activeIdentityItem) : targetRef?.harness,
+        targetId: activeIdentityItem?.targetId,
+        name: activeIdentityItem?.name,
+      });
+      setLoginRedirect(loginTarget);
       toast.push({
         id: "iql-launch-error",
         tone: "error",
@@ -1612,6 +1634,41 @@ export function IdentityQuickLaunchDialog({
               {primaryModeHint.text}
             </div>
           </div>
+        )}
+
+        {loginRedirect && (
+          <Notice
+            tone="warn"
+            text={tr("shared.identity.err.loginRequired", "请先完成该账号的登录授权后再启动。")}
+            actions={
+              <Button
+                size="small"
+                variant="primary"
+                data-action="iql-goto-login"
+                onClick={() => {
+                  const target = loginRedirect;
+                  setLoginRedirect(null);
+                  onClose();
+                  if (onOpenLogin) {
+                    onOpenLogin(target);
+                    return;
+                  }
+                  if (bridge) {
+                    const navItemId = target.identityId ?? target.harnessId;
+                    void bridge
+                      .invoke("shell.navigate", {
+                        pageId: "plugin-hikoo-path-of-ai",
+                        ...(navItemId ? { itemId: navItemId } : {}),
+                        action: "login",
+                      })
+                      .catch(() => undefined);
+                  }
+                }}
+              >
+                {tr("shared.cli.gotoLoginBtn", "去登录")}
+              </Button>
+            }
+          />
         )}
 
         {(launchState.showCwdField || showCliTerminalPicker) && (

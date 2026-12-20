@@ -163,11 +163,45 @@
   align-items: center;
   justify-content: space-between;
   gap: 6px 12px;
-  padding: 6px 10px;
-  border: 1px solid var(--sp-line);
-  border-radius: var(--sp-radius-m);
-  background: var(--sp-paper-raised);
   font-size: var(--sp-text-data-tiny);
+  color: var(--sp-ink-3);
+}
+
+.sp-usage-native-details {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.sp-usage-native-summary {
+  cursor: pointer;
+  color: var(--sp-ink-3);
+  list-style: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.sp-usage-native-summary::-webkit-details-marker {
+  display: none;
+}
+
+.sp-usage-native-summary::before {
+  content: "▸";
+  font-size: 0.7em;
+}
+
+.sp-usage-native-details[open] > .sp-usage-native-summary::before {
+  content: "▾";
+}
+
+.sp-usage-native-summary:hover {
+  color: var(--sp-ink-2);
+}
+
+.sp-usage-native-detail-body {
+  color: var(--sp-ink-2);
 }
 
 .sp-usage-dedup-tag {
@@ -343,6 +377,30 @@
   color: var(--sp-ink-2);
   min-height: 18px;
   overflow-wrap: anywhere;
+}
+
+.sp-usage-chart-empty {
+  display: grid;
+  place-items: center;
+  gap: 4px;
+  min-height: 132px;
+  padding: 18px 14px;
+  border: 1px dashed var(--sp-line-strong);
+  border-radius: var(--sp-radius-m);
+  background: var(--sp-pane-tint);
+  text-align: center;
+}
+
+.sp-usage-chart-empty-title {
+  font-size: var(--sp-text-data);
+  font-weight: 600;
+  color: var(--sp-ink-2);
+}
+
+.sp-usage-chart-empty-hint {
+  margin: 0;
+  font-size: var(--sp-text-data-small);
+  color: var(--sp-ink-3);
 }
 
 .sp-usage-svg-wrap {

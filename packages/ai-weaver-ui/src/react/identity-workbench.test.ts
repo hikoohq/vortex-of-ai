@@ -926,7 +926,7 @@ describe("R2 CLI launch card partitioning & R3A 4-core-specs resolution", () => 
         capabilities: { modelOverride: true, supportedModelProtocols: ["anthropic-messages"], reasoningEfforts: ["low", "high"] },
       });
       assert.deepEqual(tier1.map((s) => s.key), ["provider", "model", "effort", "context"]);
-      assert.equal(tier1[0].value, "万径通 · OpenRouter 主力");
+      assert.equal(tier1[0].value, "网关 · OpenRouter 主力");
       assert.equal(tier1[1].value, "claude-opus-4-6");
       assert.equal(tier1[1].badge, "继承");
       assert.equal(tier1[2].value, "high");

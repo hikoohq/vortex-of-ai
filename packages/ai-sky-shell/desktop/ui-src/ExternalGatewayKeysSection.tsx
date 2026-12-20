@@ -163,7 +163,7 @@ export function ExternalGatewayKeysSection({
             <p className="sky-cred-empty-sub">
               {tr(
                 "sky.settings.credNoExternalGwHint",
-                "添加外部兼容网关配置后，即使未安装「万径通」，也可直接在此录入 API 密钥并供身份调用。",
+                "添加外部兼容网关配置后，即使未安装「网关」，也可直接在此录入 API 密钥并供身份调用。",
               )}
             </p>
           </div>

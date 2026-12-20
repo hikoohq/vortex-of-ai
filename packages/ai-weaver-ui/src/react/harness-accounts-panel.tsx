@@ -96,6 +96,24 @@ function renderAccountPanelNotice(notice: AccountPanelNotice, locale: string): s
   }
 }
 
+/**
+ * Returns an existing managed unlogged empty account that should be completed
+ * before creating yet another empty unlogged slot.
+ */
+export function findReusableUnloggedAccount(
+  accounts: readonly HarnessAccountSummary[],
+): HarnessAccountSummary | null {
+  return (
+    accounts.find(
+      (acc) =>
+        acc.isNative !== true &&
+        acc.lastAuthState !== "logged-in" &&
+        !acc.accountLabel?.trim() &&
+        !acc.pendingFlow,
+    ) ?? null
+  );
+}
+
 export interface HarnessAccountsPanelProps {
   harnessId: string;
   targetId: string;
@@ -587,6 +605,24 @@ export function HarnessAccountsPanel({
 
   const listSep = locale.toLowerCase().startsWith("zh") ? "、" : ", ";
 
+  const handleOpenAddAccount = () => {
+    const reusable = findReusableUnloggedAccount(orderedAccounts);
+    if (reusable) {
+      toast.push({
+        id: "harness-accounts-reuse-empty",
+        tone: "info",
+        text: tr(
+          "shared.harnessAccounts.reuseUnloggedEmpty",
+          "已有未登录空账号「{label}」，已为你直接打开登录窗口（避免重复创建空账号）。",
+          { label: formatHarnessAccountDisplayLabel(reusable) },
+        ),
+      });
+      setAuthDialog({ open: true, account: reusable });
+      return;
+    }
+    setAuthDialog({ open: true, account: null });
+  };
+
   return (
     <div className="sp-ha-panel">
       <ConfigSectionCard
@@ -609,8 +645,9 @@ export function HarnessAccountsPanel({
             <Button
               size="small"
               variant="primary"
+              data-action="harness-account-add"
               disabled={Boolean(busyKey)}
-              onClick={() => setAuthDialog({ open: true, account: null })}
+              onClick={handleOpenAddAccount}
             >
               {tr("shared.harnessAccounts.add", "+ 新增账号")}
             </Button>
@@ -636,7 +673,8 @@ export function HarnessAccountsPanel({
                 <Button
                   size="small"
                   variant="primary"
-                  onClick={() => setAuthDialog({ open: true, account: null })}
+                  data-action="harness-account-add"
+                  onClick={handleOpenAddAccount}
                 >
                   {tr("shared.harnessAccounts.add", "+ 新增账号")}
                 </Button>
@@ -707,6 +745,7 @@ export function HarnessAccountsPanel({
                   <Button
                     size="small"
                     variant="primary"
+                    data-action="harness-account-sign-in"
                     disabled={Boolean(busyKey)}
                     onClick={() => setAuthDialog({ open: true, account: acc })}
                   >
@@ -827,7 +866,7 @@ export function HarnessAccountsPanel({
                             )
                           : tr(
                               "shared.harnessAccounts.inUseGuard",
-                              "已被 {count} 个身份引用（{names}），请先在「命途」解绑后再删除。",
+                              "已被 {count} 个身份引用（{names}），请先在「身份」解绑后再删除。",
                               { count: acc.usedBy.length, names: usedNames },
                             )}
                       </p>

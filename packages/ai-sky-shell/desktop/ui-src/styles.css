@@ -265,6 +265,29 @@ body {
   line-height: 1;
 }
 
+.hikoo-codex-coming-soon-badge {
+  position: absolute;
+  top: 5px;
+  right: 5px;
+  z-index: var(--sp-z-controls);
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 6px;
+  border: 1px solid var(--sp-line-gold, var(--sp-line-strong));
+  border-radius: 999px;
+  background: var(--sp-paper);
+  color: var(--sp-ink-2);
+  font-size: 0.625rem;
+  font-weight: 600;
+  line-height: 1.2;
+  white-space: nowrap;
+  pointer-events: none;
+}
+
+.hikoo-codex-card.is-coming-soon .hikoo-codex-emblem {
+  opacity: 0.72;
+}
+
 .hikoo-codex-emblem { display: block; width: 100%; height: 100%; }
 .hikoo-codex-meta { display: grid; gap: 2px; min-width: 0; }
 .hikoo-codex-sub { font-size: 0.625rem; line-height: 1.2; letter-spacing: 0.03em; color: var(--sp-ink-3); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -922,50 +945,97 @@ body {
   display: flex;
 }
 
-/* First-launch 3-step onboarding wizard (Paper & Ink tokens only, 0 Hex, 0 transition: all, dual reduced-motion) */
-.hikoo-onboard {
+/* Viewport-centered onboarding modal (Issue #9 + Scheme A: fixed head + scroll body + fixed foot) */
+.hikoo-onboard-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: var(--sp-z-drawer);
   display: grid;
-  gap: var(--sp-space-3, 12px);
-  margin-bottom: clamp(14px, 2.2vh, 22px);
-  padding: var(--sp-space-4, 16px);
+  place-items: center;
+  padding: clamp(12px, 2.5vh, 24px);
+  background: var(--sp-backdrop, rgba(8, 12, 26, 0.38));
+  overscroll-behavior: contain;
+}
+
+.hikoo-onboard {
+  display: flex;
+  flex-direction: column;
+  width: min(820px, calc(100vw - 32px));
+  max-height: min(84dvh, 720px);
   border: 1px solid var(--sp-line-gold, var(--sp-line-strong));
   border-radius: var(--sp-radius-l, 10px);
   background: var(--sp-paper-raised);
   color: var(--sp-ink);
   box-shadow: var(--sp-shadow-pop);
+  overflow: hidden;
   min-width: 0;
   animation: hikoo-onboard-enter 190ms cubic-bezier(0.23, 1, 0.32, 1) both;
 }
 
-/* Floating guide: above the catalog, below confirm dialogs and drawers so they still cover it. */
-.hikoo-onboard-float {
-  position: fixed;
-  z-index: var(--sp-z-drawer);
-  /* Narrow enough to clear the bookmark rail on the right of the book. */
-  width: min(800px, calc(100vw - 24px));
+.hikoo-onboard-topbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  width: 100%;
+}
+
+.hikoo-onboard-locale-bar {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  border: 1px solid var(--sp-line-gold, var(--sp-line-strong));
+  border-radius: 999px;
+  background: var(--sp-paper-deep);
+}
+
+.hikoo-onboard-locale-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 26px;
+  padding: 0 11px;
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--sp-ink-2);
+  font: inherit;
+  font-size: var(--sp-text-data-small, 0.75rem);
+  font-weight: 600;
+  line-height: 1;
+  cursor: pointer;
+  transition: background-color 140ms ease, color 140ms ease;
+}
+
+.hikoo-onboard-locale-btn:hover:not(.is-active) {
+  color: var(--sp-ink);
+}
+
+.hikoo-onboard-locale-btn.is-active {
+  background: var(--sp-primary-bg);
+  color: var(--sp-primary-ink);
+}
+
+.hikoo-onboard-locale-btn:focus-visible {
+  outline: 2px solid var(--sp-focus);
+  outline-offset: 2px;
+}
+
+.hikoo-onboard-scroll {
+  flex: 1 1 auto;
+  min-height: 0;
   overflow-y: auto;
   overscroll-behavior: contain;
-  border-radius: var(--sp-radius-l, 10px);
-  box-shadow: var(--sp-shadow-pop);
+  padding: var(--sp-space-3, 12px) var(--sp-space-4, 16px);
 }
 
-.hikoo-onboard-float:not([data-placed]) {
-  visibility: hidden;
-}
-
-.hikoo-onboard-float > .hikoo-onboard {
-  margin-bottom: 0;
-  box-shadow: none;
-}
-
-/* Keep the trust button in view while the tool list scrolls inside the panel. */
-.hikoo-onboard-float .hikoo-onboard-actions {
-  position: sticky;
-  bottom: 0;
-  z-index: var(--sp-z-raised);
-  padding-block: var(--sp-space-2, 8px);
+.hikoo-onboard-foot {
+  flex: 0 0 auto;
+  padding: var(--sp-space-3, 12px) var(--sp-space-4, 16px);
+  border-top: 1px solid var(--sp-line);
   background: var(--sp-paper-raised);
-  box-shadow: 0 -1px 0 var(--sp-line);
 }
 
 @keyframes hikoo-onboard-enter {
@@ -980,13 +1050,13 @@ body {
 }
 
 .hikoo-onboard-head {
+  flex: 0 0 auto;
   display: flex;
-  flex-wrap: wrap;
-  align-items: flex-start;
-  justify-content: space-between;
-  gap: var(--sp-space-3, 12px);
-  padding-bottom: var(--sp-space-3, 12px);
+  flex-direction: column;
+  gap: var(--sp-space-2, 8px);
+  padding: var(--sp-space-3, 12px) var(--sp-space-4, 16px);
   border-bottom: 1px solid var(--sp-line);
+  background: var(--sp-paper-raised);
   min-width: 0;
 }
 

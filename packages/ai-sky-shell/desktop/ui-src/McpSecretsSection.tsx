@@ -101,7 +101,7 @@ export function McpSecretsSection({
         <p className="sky-cred-desc">
           {tr(
             "sky.settings.credMcpSecretsDesc",
-            "管理 MCP 工具所需的环境变量与请求头密钥。明文仅加密保存在核心保险库，不写回开放配置文件；与「AI之手」中的密钥入口保持互通。",
+            "管理 MCP 工具所需的环境变量与请求头密钥。明文仅加密保存在核心保险库，不写回开放配置文件；与「工具」中的密钥入口保持互通。",
           )}
         </p>
 

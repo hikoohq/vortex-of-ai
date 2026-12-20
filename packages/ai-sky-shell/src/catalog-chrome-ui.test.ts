@@ -107,6 +107,12 @@ describe("Wave A sky-shell catalog and top chrome behavior", () => {
           assert.equal(cards.length, 16, "all 16 volumes should render on page 1");
           assert.equal(container.findAll((el) => el.tagName === "FOOTER").length, 0);
           assert.equal(container.findAll((el) => el.classList.contains("sp-statusbar")).length, 0);
+          // Issue #11: Coming-soon slots excluded from ready denominator and labeled explicitly
+          const soonBadges = container.findAll((el) => el.classList.contains("hikoo-codex-coming-soon-badge"));
+          assert.equal(soonBadges.length, 2, "expected 2 coming-soon badges (evaluation + echoes-insight)");
+          const showcaseDesc = container.findAll((el) => el.classList.contains("hikoo-catalog-showcase-desc"))[0];
+          assert.ok(showcaseDesc, "expected showcase description");
+          assert.match(showcaseDesc.textContent, /已就绪\s+\d+\s*\/\s*14.*另有 2 卷即将上线/);
         } finally {
           await act(async () => { root.unmount(); });
         }

@@ -4394,7 +4394,7 @@ describe("AccountAuthDialog P0-11 status-read resilience & MarketInstallPanel er
         assert.equal(gwDesktopBtn?.disabled, true, "Native Desktop segment must be disabled on gateway route");
         const gwHintSlot = gwSwitch.findAll((el) => el.classList.contains("sp-iql-hint-slot"))[0];
         assert.equal(gwHintSlot?.getAttribute("data-launch-hint-tone"), "warn");
-        assert.match(gwHintSlot?.textContent ?? "", /万径通隔离网关/);
+        assert.match(gwHintSlot?.textContent ?? "", /网关隔离配置/);
 
         // Submitting without CWD triggers toast alert with zero inline error notice in .sp-iql-body
         const gwSubmit = document.body.findAll((el) => el.getAttribute("data-action") === "quick-launch-submit")[0];
@@ -5035,7 +5035,7 @@ describe("AccountAuthDialog P0-11 status-read resilience & MarketInstallPanel er
             assert.ok(appOpt);
             await clickButton(appOpt);
           }
-          const gwSeg = document.body.findAll((el) => el.tagName === "BUTTON" && el.textContent.includes("万径通模型组"))[0];
+          const gwSeg = document.body.findAll((el) => el.tagName === "BUTTON" && el.textContent.includes("网关模型组"))[0];
           const accSeg = document.body.findAll((el) => el.tagName === "BUTTON" && el.textContent.includes("官方账号"))[0];
           assert.equal(gwSeg?.attributes.has("disabled"), true, "QuickDerive must disable gateway for Kimi.app");
           assert.equal(accSeg?.attributes.has("disabled"), true, "QuickDerive must disable account for Kimi.app");

@@ -2,6 +2,7 @@ import {
   EVALUATION_CAPABILITY,
   MARKET_CAPABILITY,
   isEvaluationFeatureEnabled,
+  isHistorianFeatureEnabled,
   isValidHikooId,
   normalizeLegacyBookmarkPageId,
   normalizeScenarioRef,
@@ -462,6 +463,12 @@ export function isSlotInstalled(slot: ShellBookmarkSlot, tools: readonly ToolEnt
   if (isBuiltinSlot(slot)) return true;
   const tool = toolForSlot(tools, slot);
   return Boolean(tool?.embeddedUrl);
+}
+
+export function isSlotComingSoon(slot: Pick<ShellBookmarkSlot, "pageId" | "kind">): boolean {
+  if (slot.pageId === "written-historian") return !isHistorianFeatureEnabled();
+  if (slot.pageId === "evaluation") return slot.kind === "builtin-evaluation-coming-soon" || !isEvaluationFeatureEnabled();
+  return false;
 }
 
 export function fullPageTitle(pageId: string): string {

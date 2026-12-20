@@ -47,8 +47,10 @@ import {
 import {
   buildMigrationRecoveryRequest,
   countRunningWorkbenchSessions,
+  extractLoginRequiredTarget,
   extractMigrationRetryRecordId,
   formatWorkbenchCapsuleLabel,
+  isValidAbsoluteCwdFormat,
   isWorkbenchTerminalSession,
   markWorkbenchSessionExited,
   mergeWorkbenchSessionList,
@@ -57,6 +59,7 @@ import {
   removeWorkbenchSession,
   reorderCardsForPreferredHarness,
   upsertWorkbenchSession,
+  type CliLoginRedirectTarget,
   type CliWorkbenchLaunchIntent,
   type WorkbenchTerminalSession,
 } from "./cli-workbench-model.js";
@@ -74,6 +77,7 @@ export interface CliWorkbenchProps {
   onConsumeLaunchIntent?: (seq: number) => void;
   onRunningCountChange?: (count: number) => void;
   onOpenIdentities?: () => void;
+  onOpenLogin?: (target: CliLoginRedirectTarget) => void;
   className?: string;
 }
 
@@ -108,6 +112,7 @@ export function CliWorkbench({
   onConsumeLaunchIntent,
   onRunningCountChange,
   onOpenIdentities,
+  onOpenLogin,
   className = "",
 }: CliWorkbenchProps) {
   const locale = useUiLocale();
@@ -144,6 +149,7 @@ export function CliWorkbench({
   const [recoveringMigration, setRecoveringMigration] = useState(false);
   const [failedMigrationByTerminal, setFailedMigrationByTerminal] = useState<Record<string, string>>({});
   const [workbenchError, setWorkbenchError] = useState<string | null>(null);
+  const [loginRedirect, setLoginRedirect] = useState<CliLoginRedirectTarget | null>(null);
   const [confirmCloseId, setConfirmCloseId] = useState<string | null>(null);
   const [quickLaunchOpen, setQuickLaunchOpen] = useState(false);
   const [quickLaunchSeedRef, setQuickLaunchSeedRef] = useState<CoreIdentityRef | null>(null);
@@ -400,6 +406,32 @@ export function CliWorkbench({
     }
   }, [bridge, onOpenIdentities, surface]);
 
+  const handleGoToLogin = useCallback(
+    (target: CliLoginRedirectTarget) => {
+      setWorkbenchError(null);
+      setLoginRedirect(null);
+      if (onOpenLogin) {
+        onOpenLogin(target);
+        return;
+      }
+      if (bridge) {
+        const navItemId = target.identityId ?? target.harnessId;
+        void bridge
+          .invoke("shell.navigate", {
+            pageId: "plugin-hikoo-path-of-ai",
+            ...(navItemId ? { itemId: navItemId } : {}),
+            action: "login",
+          })
+          .catch(() => {
+            onOpenIdentities?.();
+          });
+        return;
+      }
+      onOpenIdentities?.();
+    },
+    [bridge, onOpenIdentities, onOpenLogin],
+  );
+
   const handleFontSizeChange = useCallback((next: number) => {
     const clamped = clampTerminalFontSize(next);
     setFontSize(clamped);
@@ -505,8 +537,16 @@ export function CliWorkbench({
         setQuickLaunchOpen(true);
         return;
       }
+      if (!isValidAbsoluteCwdFormat(targetCwd)) {
+        setLoginRedirect(null);
+        setWorkbenchError(
+          tr("shared.cli.invalidCwdFormat", "工作目录无效：请输入已存在的绝对路径（例如 /Users/you/project）后再启动。"),
+        );
+        return;
+      }
       setLaunchingCardKey(card.key);
       setWorkbenchError(null);
+      setLoginRedirect(null);
       try {
         if (!embeddedSupported) {
           const targetApp = preferredExternalApp!.id;
@@ -560,6 +600,14 @@ export function CliWorkbench({
         }
       } catch (error) {
         setWorkbenchError(formatIdentityError(error));
+        setLoginRedirect(
+          extractLoginRequiredTarget(error, {
+            identityId: card.ref.identity,
+            harnessId: card.harnessId,
+            targetId: card.targetId,
+            name: card.name,
+          }),
+        );
       } finally {
         setLaunchingCardKey(null);
       }
@@ -1084,13 +1132,32 @@ export function CliWorkbench({
       )}
 
       {workbenchError && (
-        <div className="sp-term-banner is-tui" role="alert">
+        <div className="sp-term-banner is-tui" role="alert" data-cli-error-banner="">
           <span className="sp-term-banner-text sp-selectable" title={workbenchError}>
             {workbenchError}
           </span>
-          <button type="button" className="sp-term-pill-btn" onClick={() => setWorkbenchError(null)}>
-            {tr("shared.action.close", "关闭")}
-          </button>
+          <div className="sp-cli-confirm-actions">
+            {loginRedirect && (
+              <Button
+                size="small"
+                variant="primary"
+                data-action="cli-goto-login"
+                onClick={() => handleGoToLogin(loginRedirect)}
+              >
+                {tr("shared.cli.gotoLoginBtn", "去登录")}
+              </Button>
+            )}
+            <button
+              type="button"
+              className="sp-term-pill-btn"
+              onClick={() => {
+                setWorkbenchError(null);
+                setLoginRedirect(null);
+              }}
+            >
+              {tr("shared.action.close", "关闭")}
+            </button>
+          </div>
         </div>
       )}
 
@@ -1298,7 +1365,7 @@ export function CliWorkbench({
                       <span className="sp-cli-desktop-guide-text">
                         {tr(
                           "shared.cli.desktopOnlyBarHint",
-                          "另有 {count} 个仅支持桌面端的身份未列于此，可通过顶部「+ 启动身份」或「命途」唤起。",
+                          "另有 {count} 个仅支持桌面端的身份未列于此，可通过顶部「+ 启动身份」或「身份」唤起。",
                           { count: desktopOnlyCount },
                         )}
                       </span>
@@ -1310,7 +1377,7 @@ export function CliWorkbench({
                             data-action="cli-desktop-guide-path"
                             onClick={handleOpenIdentities}
                           >
-                            {tr("shared.cli.gotoPathOfAi", "前往「命途」↗")}
+                            {tr("shared.cli.gotoPathOfAi", "前往「身份」↗")}
                           </Button>
                         </div>
                       )}
@@ -1326,7 +1393,7 @@ export function CliWorkbench({
                     <span className="sp-cli-desktop-guide-text">
                       {tr(
                         "shared.cli.desktopOnlyEmptyText",
-                        "本工作台快捷卡仅列出支持内置终端 CLI 的身份（已隐藏 {count} 个仅桌面端身份）。可通过「+ 启动身份」直接唤起原生桌面端，或前往「命途」管理与扫描 CLI 引擎。",
+                        "本工作台快捷卡仅列出支持内置终端 CLI 的身份（已隐藏 {count} 个仅桌面端身份）。可通过「+ 启动身份」直接唤起原生桌面端，或前往「身份」管理与扫描 CLI 引擎。",
                         { count: desktopOnlyCount },
                       )}
                     </span>
@@ -1347,7 +1414,7 @@ export function CliWorkbench({
                         data-action="cli-desktop-guide-path"
                         onClick={handleOpenIdentities}
                       >
-                        {tr("shared.cli.gotoPathOfAi", "前往「命途」↗")}
+                        {tr("shared.cli.gotoPathOfAi", "前往「身份」↗")}
                       </Button>
                     )}
                   </div>
@@ -1357,12 +1424,12 @@ export function CliWorkbench({
                   tone="info"
                   text={tr(
                     "shared.cli.noTuiIdentitiesYet",
-                    "当前已登记的引擎暂不支持交互式 CLI 启动，可前往「命途」扫描支持 CLI 的本机 AI 工具。",
+                    "当前已登记的引擎暂不支持交互式 CLI 启动，可前往「身份」扫描支持 CLI 的本机 AI 工具。",
                   )}
                   actions={
                     canOpenIdentities ? (
                       <Button size="small" variant="quiet" onClick={handleOpenIdentities}>
-                        {tr("shared.cli.gotoPathOfAi", "前往「命途」↗")}
+                        {tr("shared.cli.gotoPathOfAi", "前往「身份」↗")}
                       </Button>
                     ) : undefined
                   }
@@ -1374,7 +1441,7 @@ export function CliWorkbench({
                     surface === "host"
                       ? tr(
                           "shared.cli.noIdentitiesYetHost",
-                          "尚未检测到已登记的 AI 引擎或身份，请先前往「命途」扫描本机 AI 工具。",
+                          "尚未检测到已登记的 AI 引擎或身份，请先前往「身份」扫描本机 AI 工具。",
                         )
                       : tr(
                           "shared.cli.noIdentitiesYet",
@@ -1384,7 +1451,7 @@ export function CliWorkbench({
                   actions={
                     canOpenIdentities ? (
                       <Button size="small" variant="quiet" onClick={handleOpenIdentities}>
-                        {tr("shared.cli.gotoPathOfAi", "前往「命途」↗")}
+                        {tr("shared.cli.gotoPathOfAi", "前往「身份」↗")}
                       </Button>
                     ) : undefined
                   }
@@ -1415,6 +1482,7 @@ export function CliWorkbench({
           setQuickLaunchSeedRef(null);
         }}
         onLaunched={handleQuickLaunched}
+        onOpenLogin={handleGoToLogin}
       />
     </section>
   );

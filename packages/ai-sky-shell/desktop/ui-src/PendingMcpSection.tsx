@@ -152,7 +152,7 @@ export function PendingMcpSection({
         <p className="sky-cred-desc">
           {tr(
             "sky.settings.credPendingMcpDesc",
-            "被身份或工具组合引用、但尚未签认或配置摘要已变更的 MCP 将在此列出。即使未安装「AI之手」，也可直接核对命令与摘要并签认生效。",
+            "被身份或工具组合引用、但尚未签认或配置摘要已变更的 MCP 将在此列出。即使未安装「工具」，也可直接核对命令与摘要并签认生效。",
           )}
         </p>
 

@@ -4,7 +4,9 @@ export {
 } from "./CliWorkbench.js";
 export {
   countRunningWorkbenchSessions,
+  extractLoginRequiredTarget,
   formatWorkbenchCapsuleLabel,
+  isValidAbsoluteCwdFormat,
   isWorkbenchTerminalSession,
   markWorkbenchSessionExited,
   mergeWorkbenchSessionList,
@@ -15,6 +17,7 @@ export {
   upsertWorkbenchSession,
   type CliLaunchCardCandidate,
   type CliLaunchCardPartition,
+  type CliLoginRedirectTarget,
   type CliWorkbenchLaunchIntent,
   type CliWorkbenchLaunchPlan,
   type WorkbenchTerminalMeta,

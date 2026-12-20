@@ -871,13 +871,19 @@ test("CatalogOnboardingWizard renders previous and current paths for changed can
       assert.equal(storageMap.get("hikoo.guide.sky-shell"), undefined, "Escape must not persist permanent opt-out");
       await s2.unmount();
 
-      // 4) Third entry in English: verify zero Chinese leakage, click "Don't show automatically" -> persisted.
+      // 4) Third entry in English: verify modal semantics + Scheme A native locale switcher + zero Chinese leakage outside switcher.
       currentLocale = "en";
       i18n.set("en");
       const s3 = await mountCatalog({ resources: [], resourcesLoaded: true });
       const enWizard = wizardEl();
       assert.equal(Boolean(enWizard), true, "third entry must still auto-open after previous session Escape");
-      assert.doesNotMatch(enWizard!.textContent, /[\u4e00-\u9fff]/, "English onboarding wizard must have zero Chinese leakage");
+      assert.equal(enWizard!.getAttribute("role"), "dialog");
+      assert.equal(enWizard!.getAttribute("aria-modal"), "true");
+      const switcher = enWizard!.findAll((el) => el.getAttribute("data-onboarding-locale-switcher") !== null)[0];
+      assert.ok(switcher, "Scheme A always-native locale switcher must be visible at modal top");
+      assert.ok(switcher.textContent.includes("简体中文") && switcher.textContent.includes("English"));
+      const enWizardWithoutSwitcher = enWizard!.textContent.replace(switcher.textContent, "");
+      assert.doesNotMatch(enWizardWithoutSwitcher, /[\u4e00-\u9fff]/, "English onboarding wizard must have zero Chinese leakage outside native locale switcher");
       const suppressEn = actionBtn("onboarding-suppress-auto-open");
       assert.ok(suppressEn && suppressEn.textContent.includes("Don't show automatically"));
       await act(async () => { (rProps(suppressEn)?.onClick as () => void)(); });

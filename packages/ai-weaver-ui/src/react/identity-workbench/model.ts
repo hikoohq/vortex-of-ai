@@ -445,11 +445,11 @@ export function identityErrorOverrides(): VortexErrorOverrides {
       "当前引擎账号顺序池中所有已启用账号额度均已耗尽，请等待窗口重置或新增账号。",
     ),
     LOGIN_REQUIRED: tr("shared.identity.err.loginRequired", "请先完成该账号的登录授权后再启动。"),
-    GATEWAY_LOGIN_NOT_APPLICABLE: tr("shared.identity.err.gatewayLoginNa", "网关路由身份无需本地订阅登录，请直接启动 CLI 工作台或在万径通配置凭据。"),
+    GATEWAY_LOGIN_NOT_APPLICABLE: tr("shared.identity.err.gatewayLoginNa", "网关路由身份无需本地订阅登录，请直接启动 CLI 工作台或在网关配置凭据。"),
     IDENTITY_DESKTOP_UNSUPPORTED: tr("shared.identity.err.desktopUnsupported", "独立账号身份请在 CLI 工作台或终端中打开。"),
     GATEWAY_DESKTOP_UNSUPPORTED: tr(
       "shared.launch.desktopGatewayBoundary",
-      "原生桌面端无法注入万径通隔离网关配置，请改用终端 CLI 启动或切回原生路由。",
+      "原生桌面端无法注入网关隔离配置，请改用终端 CLI 启动或切回原生路由。",
     ),
     TUI_RESUME_UNSUPPORTED: tr("shared.tui.resumeUnsupportedHint", "当前引擎暂不支持在终端中续接历史会话。"),
     IDENTITY_TAGS_LIMIT: tr("shared.identity.err.tagsLimit", "源身份标签数量超出上限，请先整理后再复制。"),

@@ -92,7 +92,7 @@ export function describeAccountAuthReason(reason?: string): string {
     case "HARNESS_UNAVAILABLE":
       return tr(
         "shared.harnessAccounts.reason.HARNESS_UNAVAILABLE",
-        "找不到可用的 AI 引擎，请先在「命途」检查安装路径后再试。",
+        "找不到可用的 AI 引擎，请先在「身份」检查安装路径后再试。",
       );
     case "IDENTITY_LOGIN_UNSUPPORTED":
       return tr(
@@ -178,7 +178,7 @@ export function formatAccountStatusRefresh(
       isError: true,
       text: tr(
         "shared.harnessAccounts.refresh.unavailable",
-        "暂时无法确认这个账号的登录状态，因为找不到可用的 {engine}。请先在「命途」检查安装路径，再回来点刷新。",
+        "暂时无法确认这个账号的登录状态，因为找不到可用的 {engine}。请先在「身份」检查安装路径，再回来点刷新。",
         { engine },
       ),
     };
@@ -198,7 +198,7 @@ export function formatAccountStatusRefresh(
       isError: true,
       text: tr(
         "shared.harnessAccounts.refresh.unconfirmed",
-        "暂时查不到这个账号的登录状态，因为 {engine} 还没有确认信任。请先在「命途」里确认信任，再回来点刷新。",
+        "暂时查不到这个账号的登录状态，因为 {engine} 还没有确认信任。请先在「身份」里确认信任，再回来点刷新。",
         { engine },
       ),
     };
@@ -238,7 +238,7 @@ export function formatAccountError(error: unknown): string {
     const names = usedBy.map((u) => u.identityName || u.identityId || "").filter(Boolean).join(sep);
     return tr(
       "shared.harnessAccounts.inUseGuard",
-      "已被 {count} 个身份引用（{names}），请先在「命途」解绑后再删除。",
+      "已被 {count} 个身份引用（{names}），请先在「身份」解绑后再删除。",
       { count: usedBy.length, names: names || "—" },
     );
   }

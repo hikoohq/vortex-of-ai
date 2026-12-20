@@ -27,6 +27,8 @@ export interface FilterField {
   multiple?: boolean;
   /** Eligible for the split header's quick chips. */
   quick?: boolean;
+  /** Keep field metadata for active-filter chips without rendering a duplicate toolbar dropdown/chip control. */
+  hidden?: boolean;
 }
 
 export interface FilterSortOption {
@@ -89,7 +91,8 @@ export function FilterBar({
   const contextMode = useListDetailMode();
   const mode = modeProp ?? contextMode ?? "split";
   const wide = mode === "list" && tier !== "mobile";
-  const plan = planFilterBar(wide ? "list" : "split", fields, state, quickLimit);
+  const visibleFields = fields.filter((field) => !field.hidden);
+  const plan = planFilterBar(wide ? "list" : "split", visibleFields, state, quickLimit);
   const byId = new Map(fields.map((field) => [field.id, field]));
   const active = countActiveFilters(state);
   const [panelOpen, setPanelOpen] = useState(false);
@@ -230,7 +233,7 @@ export function FilterBar({
         <div className="paper-filterbar-row">
           {search}
           <div className="paper-filterbar-fields">
-            {fields.map((field) => (
+            {visibleFields.map((field) => (
               <PaperSelect
                 key={field.id}
                 size="small"

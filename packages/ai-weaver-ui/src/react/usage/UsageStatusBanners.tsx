@@ -36,10 +36,10 @@ export function UsageStatusBanners({
       {showDegradedNotice && (
         <Notice
           tone="info"
-          title={tr("shared.usage.degradedTitle", "万径通 当前未运行或未安装")}
+          title={tr("shared.usage.degradedTitle", "网关当前未运行或未安装")}
           text={tr(
             "shared.usage.degradedText",
-            "当前完整展示本机离线日志、官方账号池与核心运行时 Token 消耗；网关实流与 API 美元费用估算需万径通 在线。",
+            "当前完整展示本机离线日志、官方账号池与核心运行时 Token 消耗；网关实流与 API 美元费用估算需网关在线。",
           )}
         />
       )}
@@ -115,17 +115,23 @@ export function UsageNativeMetaStrip({
           ofTotal: indexedFiles > nativeMeta.filesScanned ? ` / ${fmtCount(indexedFiles)}` : "",
           hit: nativeMeta.cacheHit ? tr("shared.usage.nativeHitSuffix", "（部分命中缓存）") : "",
         });
+  const detailText = tr("shared.usage.nativeStrip", "{scan} · {ms}ms", {
+    scan: scanText,
+    ms: Math.round(nativeMeta.scanDurationMs),
+  });
+  const showDedup = effectiveSource === "all" && nativeMeta.dedupedNativeCount > 0;
+  const hasNotices = Boolean(nativeMeta.notices && nativeMeta.notices.length > 0);
 
   return (
     <>
-      <div className="sp-usage-native-strip sp-meta">
-        <span>
-          {tr("shared.usage.nativeStrip", "{scan} · {ms}ms", {
-            scan: scanText,
-            ms: Math.round(nativeMeta.scanDurationMs),
-          })}
-        </span>
-        {effectiveSource === "all" && nativeMeta.dedupedNativeCount > 0 && (
+      <div className="sp-usage-native-strip sp-meta" data-usage-native-meta="">
+        <details className="sp-usage-native-details">
+          <summary className="sp-usage-native-summary" title={detailText}>
+            <span>{tr("shared.usage.nativeDiagLabel", "本地日志索引详情")}</span>
+          </summary>
+          <span className="sp-usage-native-detail-body sp-mono">{detailText}</span>
+        </details>
+        {showDedup && (
           <span className="sp-usage-dedup-tag">
             {tr("shared.usage.nativeDedup", "已自动去重 {count} 条重复记录", {
               count: fmtCount(nativeMeta.dedupedNativeCount),
@@ -133,8 +139,8 @@ export function UsageNativeMetaStrip({
           </span>
         )}
       </div>
-      {nativeMeta.notices && nativeMeta.notices.length > 0 && (
-        <Notice tone="info" text={nativeMeta.notices.join(" ")} />
+      {hasNotices && (
+        <Notice tone="info" text={nativeMeta.notices!.join(" ")} />
       )}
     </>
   );

@@ -401,13 +401,13 @@ export function ContextWindowOverrideField({
       if (supplyMode === "gateway" && inheritedLabel && inheritedSource === "gateway") {
         hint = tr(
           "shared.identity.contextWindowUnsupportedGatewayValue",
-          "当前引擎不支持客户端覆写上下文；已自动沿用万径通模型配置（{value}）。",
+          "当前引擎不支持客户端覆写上下文；已自动沿用网关模型配置（{value}）。",
           { value: inheritedLabel },
         );
       } else if (supplyMode === "gateway" && inheritedLabel) {
         hint = tr(
           "shared.identity.contextWindowUnsupportedGatewayStatic",
-          "当前引擎不支持客户端覆写上下文；当前按模型参考值显示 {value}（静态估算，非万径通配置），可在万径通模型行显式配置。",
+          "当前引擎不支持客户端覆写上下文；当前按模型参考值显示 {value}（静态估算，非网关配置），可在网关模型行显式配置。",
           { value: inheritedLabel },
         );
       } else if (supplyMode === "gateway") {

@@ -136,13 +136,13 @@ export function fmtDelta(
   mode: "pct" | "pp" = "pct",
 ): DeltaBadge | null {
   if (current == null || previous == null || !Number.isFinite(current) || !Number.isFinite(previous)) return null;
+  if (current === 0 && previous === 0) return null;
   if (mode === "pp") {
     const diff = (current - previous) * 100;
     if (Math.abs(diff) < 0.05) return { text: tr("shared.usage.fmt.deltaFlat", "持平"), dir: "flat" };
     return { text: `${diff > 0 ? "+" : ""}${diff.toFixed(1)}pp`, dir: diff > 0 ? "up" : "down" };
   }
   if (previous === 0) {
-    if (current === 0) return { text: tr("shared.usage.fmt.deltaFlat", "持平"), dir: "flat" };
     return { text: tr("shared.usage.fmt.deltaNew", "新增"), dir: "up" };
   }
   const ratio = ((current - previous) / Math.abs(previous)) * 100;

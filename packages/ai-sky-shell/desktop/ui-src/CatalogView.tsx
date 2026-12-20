@@ -4,7 +4,7 @@ import {
   GuideTriggerButton,
   Notice,
   PopoverPortal,
-  useAnchoredPopover,
+  dialogStack,
   useUiBridge,
   useUiLocale,
   type HarnessAdapterSummary,
@@ -24,6 +24,7 @@ import { CatalogEmblem, CatalogMarginPillar } from "./CatalogEmblems.js";
 import { CatalogOnboardingWizard } from "./CatalogOnboardingWizard.js";
 import {
   SHELL_SLOTS,
+  isSlotComingSoon,
   isSlotInstalled,
   slotDescription,
   slotForPageId,
@@ -65,6 +66,7 @@ interface CatalogTileItem {
   subtitle: string;
   description: string;
   installed: boolean;
+  comingSoon: boolean;
   badge?: string;
   canStandalone: boolean;
   standaloneTarget?: string;
@@ -161,10 +163,12 @@ export function CatalogView({
 
   const items = useMemo<CatalogTileItem[]>(() => {
     return SHELL_SLOTS.map((slot, index) => {
+      const comingSoon = isSlotComingSoon(slot);
       const installed = isSlotInstalled(slot, tools);
       const tool = toolForSlot(tools, slot);
       const canStandalone = Boolean(
-        installed &&
+        !comingSoon &&
+          installed &&
           slot.canStandalone &&
           slot.standaloneTarget &&
           (!tool?.modes || tool.modes.includes("standalone")),
@@ -178,15 +182,20 @@ export function CatalogView({
         serial: index + 1,
         title: slotTitle(slot),
         tileTitle: slotTileTitle(slot),
-        subtitle: installed
-          ? slotSubtitle(slot)
-          : tr("sky.catalog.notInstalledSub", "未安装 · 前往插件与市场"),
-        description: installed
-          ? baseDesc
-          : tr("sky.catalog.notInstalledDesc", "{desc}（尚未安装该插件，点击前往「插件与市场」安装）", {
-              desc: baseDesc,
-            }),
+        subtitle: comingSoon
+          ? tr("sky.catalog.comingSoonSub", "即将上线")
+          : installed
+            ? slotSubtitle(slot)
+            : tr("sky.catalog.notInstalledSub", "未安装 · 前往插件与市场"),
+        description: comingSoon
+          ? tr("sky.catalog.comingSoonDesc", "{desc}（即将上线，敬请期待）", { desc: baseDesc })
+          : installed
+            ? baseDesc
+            : tr("sky.catalog.notInstalledDesc", "{desc}（尚未安装该插件，点击前往「插件与市场」安装）", {
+                desc: baseDesc,
+              }),
         installed,
+        comingSoon,
         badge,
         canStandalone,
         standaloneTarget: slot.standaloneTarget,
@@ -263,25 +272,26 @@ export function CatalogView({
     guideTriggerWrapRef.current?.querySelector<HTMLButtonElement>("button")?.focus();
   }, [storedOnboarding]);
 
-  // The guide floats under its trigger instead of pushing the catalog down. Escape closes it
-  // for the current session; outside clicks do not, so its own dropdown and folder picker keep working.
-  const { anchorRef: wizardAnchorRef, popoverRef: wizardPopoverRef } = useAnchoredPopover<
-    HTMLSpanElement,
-    HTMLDivElement
-  >(
-    wizardOpen,
-    (restoreFocus) => {
-      if (restoreFocus) handleDismissWizard();
-    },
-    { align: "start", offset: 8, matchWidth: false },
-  );
-  const setGuideTriggerWrap = useCallback(
-    (node: HTMLSpanElement | null) => {
-      guideTriggerWrapRef.current = node;
-      wizardAnchorRef.current = node;
-    },
-    [wizardAnchorRef],
-  );
+  // Viewport-centered modal overlay: immune to classic/borderless frame switches; Escape closes it.
+  useEffect(() => {
+    if (!wizardOpen) return;
+    const release = dialogStack.registerOverlay();
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        handleDismissWizard();
+      }
+    };
+    document.addEventListener("keydown", onKeyDown);
+    return () => {
+      document.removeEventListener("keydown", onKeyDown);
+      release();
+    };
+  }, [wizardOpen, handleDismissWizard]);
+
+  const setGuideTriggerWrap = useCallback((node: HTMLSpanElement | null) => {
+    guideTriggerWrapRef.current = node;
+  }, []);
 
   const handleCompleteAndNavigate = useCallback(
     (target: OnboardingScenarioTarget) => {
@@ -329,7 +339,10 @@ export function CatalogView({
 
   const catalogLoading = !toolsLoaded;
   const totalVolumes = SHELL_SLOTS.length;
-  const installedSlotCount = items.filter((item) => item.installed).length;
+  const availableItems = items.filter((item) => !item.comingSoon);
+  const availableVolumeCount = availableItems.length;
+  const comingSoonCount = totalVolumes - availableVolumeCount;
+  const installedSlotCount = availableItems.filter((item) => item.installed).length;
   const activePreview = !catalogLoading && previewId ? items.find((item) => item.slot.pageId === previewId) ?? null : null;
   const popoutLabel = tr("sky.catalog.popout", "在独立窗口打开");
 
@@ -366,10 +379,16 @@ export function CatalogView({
                   ? tr("sky.catalog.loadingCodex", "正在盘点书阁…")
                   : activePreview
                     ? activePreview.description
-                    : tr("sky.catalog.codexReady", "{total} 卷书阁 · 已就绪 {ready} / {total}", {
-                        ready: installedSlotCount,
-                        total: totalVolumes,
-                      })}
+                    : comingSoonCount > 0
+                      ? tr("sky.catalog.codexReadyExcl", "已就绪 {ready} / {available}（另有 {comingSoon} 卷即将上线）", {
+                          ready: installedSlotCount,
+                          available: availableVolumeCount,
+                          comingSoon: comingSoonCount,
+                        })
+                      : tr("sky.catalog.codexReady", "{total} 卷书阁 · 已就绪 {ready} / {total}", {
+                          ready: installedSlotCount,
+                          total: availableVolumeCount,
+                        })}
               </p>
             </div>
             <div className="hikoo-catalog-crest" key={activePreview ? activePreview.slot.pageId : "master"}>
@@ -393,7 +412,7 @@ export function CatalogView({
 
         {wizardOpen && (
           <PopoverPortal>
-            <div ref={wizardPopoverRef} className="hikoo-onboard-float">
+            <div className="hikoo-onboard-backdrop" data-onboarding-backdrop="">
               <CatalogOnboardingWizard
                 open={wizardOpen}
                 initialStep={initialWizardStep}
@@ -449,8 +468,9 @@ export function CatalogView({
               <div
                 key={slot.pageId}
                 role="listitem"
-                className={`hikoo-codex-card${item.installed ? "" : " is-uninstalled"}${isActive ? " is-active" : ""}`}
+                className={`hikoo-codex-card${item.comingSoon ? " is-coming-soon" : item.installed ? "" : " is-uninstalled"}${isActive ? " is-active" : ""}`}
                 data-tone={slot.tone}
+                data-coming-soon={item.comingSoon ? "true" : undefined}
                 onMouseEnter={() => setPreviewId(slot.pageId)}
               >
                 <button
@@ -464,7 +484,7 @@ export function CatalogView({
                     setFocusedId((prev) => (prev === slot.pageId ? null : prev));
                   }}
                   onClick={() => {
-                    if (item.installed || slot.pageId === "market") onGotoPage(slot.pageId);
+                    if (item.installed || item.comingSoon || slot.pageId === "market") onGotoPage(slot.pageId);
                     else onOpenMarketInstalled();
                   }}
                 >
@@ -472,7 +492,12 @@ export function CatalogView({
                     <span className="hikoo-codex-index" aria-hidden="true">
                       {String(item.serial).padStart(2, "0")}
                     </span>
-                    {item.badge && (
+                    {item.comingSoon && (
+                      <span className="hikoo-codex-coming-soon-badge">
+                        {tr("sky.catalog.comingSoonBadge", "即将上线")}
+                      </span>
+                    )}
+                    {!item.comingSoon && item.badge && (
                       <span className="hikoo-codex-badge" aria-label={tr("sky.catalog.needsAttention", "有异常需要处理")}>
                         {item.badge}
                       </span>

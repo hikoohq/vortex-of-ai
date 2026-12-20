@@ -371,6 +371,8 @@ export interface StandaloneSettingsPanelProps {
   className?: string;
   /** Host-only: renders the Classic Book / Borderless high-efficiency window frame toggle. */
   showWindowFrame?: boolean;
+  /** Host-only: renders the bottom-right floating feedback orb toggle. */
+  showFeedbackOrb?: boolean;
   /** Render the global quota auto-refresh toggle row (default true for standalone windows). */
   showQuotaAutoRefresh?: boolean;
   /** Render the global default workspaces directory row (default true for standalone windows). */
@@ -391,7 +393,7 @@ interface SettingOption {
 }
 
 interface SettingRow {
-  name: "theme" | "windowFrame" | "density" | "transcriptLayout" | "aiContextBadgeIcon" | "locale" | "motion" | "sound" | "tabTransition" | "confirmBeforeSave";
+  name: "theme" | "windowFrame" | "feedbackOrb" | "density" | "transcriptLayout" | "aiContextBadgeIcon" | "locale" | "motion" | "sound" | "tabTransition" | "confirmBeforeSave";
   heading: string;
   note?: string;
   extra?: ReactNode;
@@ -412,6 +414,7 @@ function isZh(locale?: string): boolean {
 export function StandaloneSettingsPanel({
   className = "",
   showWindowFrame = false,
+  showFeedbackOrb = false,
   showQuotaAutoRefresh = true,
   showDefaultWorkspacesDir = true,
   showDefaultTerminal = true,
@@ -475,6 +478,34 @@ export function StandaloneSettingsPanel({
                 desc: t(
                   "去除外框与星空留白，最大化代码、会话与工作台有效显示面积。",
                   "Removes outer frame margins to maximize canvas area for code and workbenches.",
+                ),
+              },
+            ],
+          },
+        ]
+      : []),
+    ...(showFeedbackOrb
+      ? [
+          {
+            name: "feedbackOrb" as const,
+            heading: t("右下角悬浮提反馈快捷球", "Floating Feedback Shortcut"),
+            options: [
+              {
+                value: "on",
+                checked: preferences.feedbackOrb !== false,
+                title: t("开启（默认）", "On (default)"),
+                desc: t(
+                  "在主窗口各页右下角显示悬浮「提反馈」快捷球（水平避让右侧书签栏不压栏），点击可一键截屏并打开反馈页。",
+                  "Show a floating Feedback button at the bottom-right of main window pages (clearing the right bookmark rail) for one-click screenshot reporting.",
+                ),
+              },
+              {
+                value: "off",
+                checked: preferences.feedbackOrb === false,
+                title: t("关闭", "Off"),
+                desc: t(
+                  "隐藏右下角悬浮快捷球；仍可随时从右侧「反馈」书签进入完整问题反馈页。",
+                  "Hide the floating shortcut; the full Feedback page remains available from the right bookmark rail.",
                 ),
               },
             ],
@@ -700,6 +731,10 @@ export function StandaloneSettingsPanel({
       if (enabled) sound.preview("knock");
       return;
     }
+    if (name === "feedbackOrb") {
+      void setPreferences({ feedbackOrb: value === "on" });
+      return;
+    }
     if (name === "confirmBeforeSave") {
       void setPreferences({ confirmBeforeSave: value === "on" });
       return;
@@ -718,7 +753,7 @@ export function StandaloneSettingsPanel({
           </div>
         )}
         {rows.map((row) => (
-          <div className="paper-settings-row" key={row.name}>
+          <div className="paper-settings-row" key={row.name} data-setting-row={row.name}>
             <h2>{row.heading}</h2>
             <fieldset>
               {row.options.map((opt) => (

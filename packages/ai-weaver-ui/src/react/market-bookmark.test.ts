@@ -2,6 +2,7 @@ import * as assert from "node:assert/strict";
 import { test } from "node:test";
 import type { UiBridge } from "@hikoo-core/ai-law-contracts";
 import { i18n } from "../i18n.js";
+import { formatMarketCategoryLabel, formatMarketGroupLabel, formatMarketTagLabel } from "./dual-tag-fields.js";
 import { formatVortexError } from "./errors.js";
 import { bookmarkMarketClient, bookmarkMarkets, type MarketBookmark } from "./market-bookmark.js";
 import { resolveNotificationActionLabel } from "./notification-center.js";
@@ -302,4 +303,34 @@ test("GATEWAY_IN_USE lists referencing model groups in zh and en, and notificati
   } finally {
     i18n.set(prevLocale);
   }
+});
+
+test("Wave C1 A9: localizes market group/tag/category labels and exposes hidden group field only when active", () => {
+  assert.equal(formatMarketGroupLabel("extensions", false), "扩展能力");
+  assert.equal(formatMarketGroupLabel("extensions", true), "Extensions");
+  assert.equal(formatMarketTagLabel("group:extensions", false), "扩展能力");
+  assert.equal(formatMarketTagLabel("group:extensions", true), "Extensions");
+  assert.equal(formatMarketTagLabel("bundled", false), "随壳内置");
+  assert.equal(formatMarketTagLabel("bundled", true), "Bundled");
+  assert.equal(formatMarketCategoryLabel("研发", true), "R&D");
+
+  const extCatalog = {
+    items: [
+      {
+        id: "skills/demo", name: "Demo", type: "skill", summary: "demo",
+        market_group: "extensions", version: "1.0.0", commit_sha: commit, source: "official",
+        tags: ["group:extensions", "bundled"], categories: ["研发"],
+      },
+    ],
+  };
+  assert.equal(marketFilters(extCatalog).find(f => f.id === "group"), undefined, "group stays hidden/omitted when unselected");
+  const activeZh = marketFilters(extCatalog, "type", false, { query: "", values: { group: ["extensions"] } });
+  const zhGroup = activeZh.find(f => f.id === "group");
+  assert.ok(zhGroup && zhGroup.hidden === true);
+  assert.equal(zhGroup.label, "分组");
+  assert.equal(zhGroup.options.find(o => o.value === "extensions")?.label, "扩展能力");
+  const activeEn = marketFilters(extCatalog, "type", true, { query: "", values: { group: ["extensions"] } });
+  const enGroup = activeEn.find(f => f.id === "group");
+  assert.equal(enGroup?.label, "Group");
+  assert.equal(enGroup?.options.find(o => o.value === "extensions")?.label, "Extensions");
 });

@@ -21,11 +21,12 @@ import {
   type ViewportTier,
 } from "@hikoo-core/ai-law-contracts";
 import { isBrowser } from "../html.js";
-import { i18n } from "../i18n.js";
+import { i18n, tr } from "../i18n.js";
 import { initOverlayScrollbars } from "../overlay-scrollbars.js";
 import { sound } from "../sound.js";
 import { applyUiPreferences, density, motion, theme } from "../theme.js";
 import { dialogStack } from "./dialog-stack.js";
+import { detectHostSurface } from "./workbench-model.js";
 import {
   acquireKeepViewAlive,
   getKeepViewAliveSnapshot,
@@ -196,6 +197,67 @@ export function useOverlayScrollbars(enabled = true): void {
   }, [enabled]);
 }
 
+function EmbeddedFeedbackOrb({
+  bridge,
+  visible,
+}: {
+  bridge: UiBridge | null;
+  visible: boolean;
+}) {
+  useUiLocale();
+  const [capturing, setCapturing] = useState(false);
+  const capturingRef = useRef(false);
+  const captureFn = bridge?.feedbackCaptureAndOpen;
+  if (!visible || !captureFn) return null;
+
+  const label = tr("shared.feedbackOrb.label", "提反馈");
+  const title = capturing
+    ? tr("shared.feedbackOrb.capturing", "正在截取当前页面…")
+    : tr("shared.feedbackOrb.title", "一键截屏并提交问题反馈");
+
+  const handleClick = () => {
+    if (capturingRef.current) return;
+    capturingRef.current = true;
+    setCapturing(true);
+    void captureFn()
+      .catch(() => undefined)
+      .finally(() => {
+        capturingRef.current = false;
+        setCapturing(false);
+      });
+  };
+
+  return (
+    <button
+      type="button"
+      className="sp-feedback-orb"
+      data-action="feedback-orb-capture"
+      title={title}
+      aria-label={title}
+      aria-busy={capturing || undefined}
+      disabled={capturing}
+      onClick={handleClick}
+    >
+      <svg
+        className="sp-feedback-orb-icon"
+        viewBox="0 0 24 24"
+        fill="none"
+        stroke="currentColor"
+        strokeWidth="1.8"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+        aria-hidden="true"
+        focusable="false"
+      >
+        <path d="M5 17.5 4.2 20.5l3.4-1.2H17a2.5 2.5 0 0 0 2.5-2.5V7A2.5 2.5 0 0 0 17 4.5H7A2.5 2.5 0 0 0 4.5 7v8c0 .95.2 1.8.5 2.5Z" />
+        <path d="M9 10.2h6" />
+        <path d="M9 13.8h3.8" />
+      </svg>
+      <span className="sp-feedback-orb-label">{label}</span>
+    </button>
+  );
+}
+
 export function UiBridgeProvider({
   bridge,
   fallback,
@@ -308,10 +370,17 @@ export function UiBridgeProvider({
     [preferences, preferencesReady, setPreferences],
   );
 
+  const showEmbeddedOrb =
+    isBrowser() &&
+    detectHostSurface() === "embedded" &&
+    typeof bridge?.feedbackCaptureAndOpen === "function" &&
+    preferences.feedbackOrb !== false;
+
   return (
     <UiBridgeContext.Provider value={bridge}>
       <UiPreferencesContext.Provider value={preferencesValue}>
         {!bridge && fallback !== undefined ? fallback : children}
+        {showEmbeddedOrb && <EmbeddedFeedbackOrb bridge={bridge} visible={showEmbeddedOrb} />}
       </UiPreferencesContext.Provider>
     </UiBridgeContext.Provider>
   );

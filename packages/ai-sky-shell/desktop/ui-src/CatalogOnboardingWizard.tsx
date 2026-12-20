@@ -13,6 +13,7 @@ import {
   usePaperToast,
   useUiBridge,
   useUiLocale,
+  useUiPreferences,
   type DiscoveredHarnessItem,
   type HarnessAdapterSummary,
   type HarnessEntry,
@@ -117,9 +118,11 @@ export function CatalogOnboardingWizard({
   onOpenGate,
 }: CatalogOnboardingWizardProps) {
   const bridge = useUiBridge();
-  useUiLocale();
+  const locale = useUiLocale();
+  const { preferences, setPreferences } = useUiPreferences();
   const toast = usePaperToast();
   const headingId = useId();
+  const isZhActive = !(preferences.locale || locale).toLowerCase().startsWith("en");
 
   const [step, setStep] = useState<OnboardingStepId>(initialStep);
   const [discovering, setDiscovering] = useState(false);
@@ -362,14 +365,70 @@ export function CatalogOnboardingWizard({
 
   return (
     <section
-      className="hikoo-onboard"
+      className="hikoo-onboard hikoo-onboard--modal"
       role="dialog"
-      aria-modal="false"
+      aria-modal="true"
       aria-labelledby={headingId}
       data-onboarding-wizard=""
       data-onboarding-step={String(step)}
     >
       <header className="hikoo-onboard-head">
+        <div className="hikoo-onboard-topbar">
+          <div
+            className="hikoo-onboard-locale-bar"
+            role="group"
+            aria-label="Language / 语言"
+            data-onboarding-locale-switcher=""
+          >
+            <button
+              type="button"
+              className={`hikoo-onboard-locale-btn${isZhActive ? " is-active" : ""}`}
+              aria-pressed={isZhActive}
+              data-locale-choice="zh-CN"
+              onClick={() => void setPreferences({ locale: "zh-CN" })}
+            >
+              简体中文
+            </button>
+            <button
+              type="button"
+              className={`hikoo-onboard-locale-btn${!isZhActive ? " is-active" : ""}`}
+              aria-pressed={!isZhActive}
+              data-locale-choice="en"
+              onClick={() => void setPreferences({ locale: "en" })}
+            >
+              English
+            </button>
+          </div>
+
+          <div className="hikoo-onboard-head-actions">
+            {canSuppressAutoOpen && (
+              <Button
+                size="small"
+                variant="quiet"
+                className="hikoo-onboard-suppress-btn"
+                data-action="onboarding-suppress-auto-open"
+                title={tr(
+                  "sky.onboarding.suppressAutoOpenTitle",
+                  "下次启动不再自动弹出，仍可随时点击「新手指引」重新打开",
+                )}
+                onClick={onSuppressAutoOpen}
+              >
+                {tr("sky.onboarding.suppressAutoOpen", "不再自动弹出")}
+              </Button>
+            )}
+            <Button
+              size="small"
+              variant={canSuppressAutoOpen ? "default" : "quiet"}
+              data-action="onboarding-dismiss"
+              onClick={onDismiss}
+            >
+              {hasAnySetup || autoOpenSuppressed
+                ? tr("sky.onboarding.collapse", "收起")
+                : tr("sky.onboarding.skip", "稍后再说")}
+            </Button>
+          </div>
+        </div>
+
         <div className="hikoo-onboard-head-main">
           <div className="hikoo-onboard-title-row">
             <h2 className="hikoo-onboard-title" id={headingId}>
@@ -404,36 +463,9 @@ export function CatalogOnboardingWizard({
             </button>
           </nav>
         </div>
-
-        <div className="hikoo-onboard-head-actions">
-          {canSuppressAutoOpen && (
-            <Button
-              size="small"
-              variant="quiet"
-              className="hikoo-onboard-suppress-btn"
-              data-action="onboarding-suppress-auto-open"
-              title={tr(
-                "sky.onboarding.suppressAutoOpenTitle",
-                "下次启动不再自动弹出，仍可随时点击「新手指引」重新打开",
-              )}
-              onClick={onSuppressAutoOpen}
-            >
-              {tr("sky.onboarding.suppressAutoOpen", "不再自动弹出")}
-            </Button>
-          )}
-          <Button
-            size="small"
-            variant={canSuppressAutoOpen ? "default" : "quiet"}
-            data-action="onboarding-dismiss"
-            onClick={onDismiss}
-          >
-            {hasAnySetup || autoOpenSuppressed
-              ? tr("sky.onboarding.collapse", "收起")
-              : tr("sky.onboarding.skip", "稍后再说")}
-          </Button>
-        </div>
       </header>
 
+      <div className="hikoo-onboard-scroll">
       {step === 1 ? (
         <div className="hikoo-onboard-body" data-onboarding-pane="step1">
           <div className="hikoo-onboard-pane-head">
@@ -456,7 +488,7 @@ export function CatalogOnboardingWizard({
                   {tr("sky.onboarding.rescan", "重新扫描")}
                 </Button>
                 <Button size="small" variant="quiet" onClick={onOpenPathManager}>
-                  {tr("sky.onboarding.openPath", "在「命途」里管理")}
+                  {tr("sky.onboarding.openPath", "在「身份」里管理")}
                 </Button>
               </div>
             )}
@@ -613,36 +645,6 @@ export function CatalogOnboardingWizard({
                   );
                 })}
               </ul>
-
-              <div className="hikoo-onboard-actions">
-                {pendingActionableCount > 0 ? (
-                  <>
-                    <Button
-                      size="small"
-                      variant="primary"
-                      busy={trusting}
-                      disabled={actionableSelected.length === 0}
-                      data-action="onboarding-trust-selected"
-                      onClick={() => void handleTrustSelected()}
-                    >
-                      {trusting
-                        ? tr("sky.onboarding.trusting", "正在确认…")
-                        : tr("sky.onboarding.trustSelected", "信任并启用所选（{count}）", {
-                            count: actionableSelected.length,
-                          })}
-                    </Button>
-                    {hasAnyTrusted && (
-                      <Button size="small" onClick={() => setStep(2)}>
-                        {tr("sky.onboarding.continueStep2", "下一步：挑一件事开始 →")}
-                      </Button>
-                    )}
-                  </>
-                ) : (
-                  <Button size="small" variant="primary" data-action="onboarding-next-step2" onClick={() => setStep(2)}>
-                    {tr("sky.onboarding.continueStep2", "下一步：挑一件事开始 →")}
-                  </Button>
-                )}
-              </div>
             </>
           ) : adapterDisplayCount === 0 ? (
             <div className="hikoo-onboard-empty-grid" data-onboarding-empty="">
@@ -706,7 +708,7 @@ export function CatalogOnboardingWizard({
                           className="hikoo-onboard-link"
                           onClick={onOpenPathManager}
                         >
-                          {tr("sky.onboarding.emptyMoreAdapters", "查看全部 {total} 种支持的工具（在「命途」里）→", {
+                          {tr("sky.onboarding.emptyMoreAdapters", "查看全部 {total} 种支持的工具（在「身份」里）→", {
                             total: featuredGuides.totalWithGuide,
                           })}
                         </button>
@@ -715,7 +717,7 @@ export function CatalogOnboardingWizard({
                   ) : (
                     <div className="hikoo-onboard-empty-actions">
                       <Button size="small" variant="primary" onClick={onOpenPathManager}>
-                        {tr("sky.onboarding.openPath", "在「命途」里管理")}
+                        {tr("sky.onboarding.openPath", "在「身份」里管理")}
                       </Button>
                     </div>
                   )}
@@ -727,7 +729,7 @@ export function CatalogOnboardingWizard({
                     <p>
                       {tr(
                         "sky.onboarding.emptyOptionBDesc",
-                        "先装好上面任意一个工具，再到「万径通」填入 Key，Claude Code、Codex 等工具就能改用你的 Key，不必登录官方账号。注意：只填 Key、不装工具还用不了。",
+                        "先装好上面任意一个工具，再到「网关」填入 Key，Claude Code、Codex 等工具就能改用你的 Key，不必登录官方账号。注意：只填 Key、不装工具还用不了。",
                       )}
                     </p>
                   </div>
@@ -738,11 +740,8 @@ export function CatalogOnboardingWizard({
                       onClick={() => (gateInstalled ? onOpenGate() : onOpenPlugins())}
                     >
                       {gateInstalled
-                        ? tr("sky.onboarding.openGate", "前往万径通 →")
-                        : tr("sky.onboarding.installGate", "安装万径通 插件")}
-                    </Button>
-                    <Button size="small" variant="quiet" onClick={() => setStep(2)}>
-                      {tr("sky.onboarding.skipToStep2", "先跳过，看看能做什么 →")}
+                        ? tr("sky.onboarding.openGate", "前往网关 →")
+                        : tr("sky.onboarding.installGate", "安装网关插件")}
                     </Button>
                   </div>
                 </div>
@@ -906,13 +905,57 @@ export function CatalogOnboardingWizard({
             </article>
           </div>
 
+        </div>
+      )}
+      </div>
+
+      <footer className="hikoo-onboard-foot" data-onboarding-footer="">
+        {step === 1 ? (
+          candidates.length > 0 ? (
+            <div className="hikoo-onboard-actions">
+              {pendingActionableCount > 0 ? (
+                <>
+                  <Button
+                    size="small"
+                    variant="primary"
+                    busy={trusting}
+                    disabled={actionableSelected.length === 0}
+                    data-action="onboarding-trust-selected"
+                    onClick={() => void handleTrustSelected()}
+                  >
+                    {trusting
+                      ? tr("sky.onboarding.trusting", "正在确认…")
+                      : tr("sky.onboarding.trustSelected", "信任并启用所选（{count}）", {
+                          count: actionableSelected.length,
+                        })}
+                  </Button>
+                  {hasAnyTrusted && (
+                    <Button size="small" onClick={() => setStep(2)}>
+                      {tr("sky.onboarding.continueStep2", "下一步：挑一件事开始 →")}
+                    </Button>
+                  )}
+                </>
+              ) : (
+                <Button size="small" variant="primary" data-action="onboarding-next-step2" onClick={() => setStep(2)}>
+                  {tr("sky.onboarding.continueStep2", "下一步：挑一件事开始 →")}
+                </Button>
+              )}
+            </div>
+          ) : (
+            <div className="hikoo-onboard-actions">
+              <Button size="small" variant="quiet" onClick={() => setStep(2)}>
+                {tr("sky.onboarding.skipToStep2", "先跳过，看看能做什么 →")}
+              </Button>
+            </div>
+          )
+        ) : (
           <div className="hikoo-onboard-step2-foot">
             <button type="button" className="hikoo-onboard-link" onClick={() => setStep(1)}>
               {tr("sky.onboarding.backStep1", "← 回第 1 步连接 AI 工具")}
             </button>
           </div>
-        </div>
-      )}
+        )}
+      </footer>
     </section>
   );
 }

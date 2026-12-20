@@ -28,6 +28,8 @@ interface LoadedSettingsModule {
     onTabChange: (tab: SettingsTabId) => void;
     pathInstalled: boolean;
     onOpenPath: () => void;
+    gateInstalled?: boolean;
+    onOpenGateProxy?: () => void;
     evaluationMode?: EvaluationFeatureMode;
     credentialsFocusRequest?: { seq: number; itemId?: string; section?: "pending-mcp" | "mcp-secrets" | "external-gateways" } | null;
   }>;
@@ -674,6 +676,7 @@ describe("SettingsView 5-tab categorization & deep-link compatibility", () => {
           assert.deepEqual(rowsIn(0), [
             "startupLanding",
             "sendShortcut",
+            "busySendMode",
             "chatImageLimit",
             "quotaAutoRefresh",
             "defaultWorkspacesDir",
@@ -706,6 +709,7 @@ describe("SettingsView 5-tab categorization & deep-link compatibility", () => {
           assert.deepEqual(enabledGeneralRows, [
             "startupLanding",
             "sendShortcut",
+            "busySendMode",
             "chatImageLimit",
             "showEvalDistillActions",
             "quotaAutoRefresh",
@@ -717,15 +721,15 @@ describe("SettingsView 5-tab categorization & deep-link compatibility", () => {
           assert.equal(panels[0]!.findAll((el) => el.getAttribute("data-page-save-bar") === "true").length, 0);
           assert.equal(panels[0]!.findAll((el) => el.getAttribute("data-action") === "save-default-workspaces-dir").length, 0);
           assert.equal(panels[0]!.findAll((el) => el.getAttribute("data-action") === "reset-default-workspaces-dir").length, 0);
-          // Appearance tab hosts StandaloneSettingsPanel with AutoSaveBadge and no QuickFeedbackSettingRow or duplicates
+          // Appearance tab hosts StandaloneSettingsPanel with AutoSaveBadge and restored feedbackOrb toggle (Wave C1)
           assert.equal(panels[1]!.findAll((el) => el.getAttribute("data-page-save-bar") === "true").length, 0);
           assert.equal(panels[1]!.findAll((el) => el.hasAttribute("data-autosave-badge")).length, 1);
-          assert.equal(rowsIn(1).includes("feedbackOrb"), false);
+          assert.equal(rowsIn(1).includes("feedbackOrb"), true);
           assert.equal(rowsIn(1).includes("quotaAutoRefresh"), false);
           assert.equal(rowsIn(1).includes("defaultWorkspacesDir"), false);
           assert.equal(rowsIn(1).includes("defaultTerminalApp"), false);
           assert.deepEqual(rowsIn(2), ["pendingMcp", "mcpSecrets", "externalGatewayKeys"]);
-          assert.deepEqual(rowsIn(3), ["marketCommunity", "marketMirror"]);
+          assert.deepEqual(rowsIn(3), ["marketCommunity", "networkProxy", "marketMirror"]);
           assert.equal(panels[3]!.findAll((el) => el.getAttribute("data-page-save-bar") === "true").length, 0);
           assert.deepEqual(rowsIn(4), [
             "macosPermissions",
@@ -1479,6 +1483,127 @@ describe("SettingsView 5-tab categorization & deep-link compatibility", () => {
             0,
             "normalized server echo must clear dirty state and hide PageSaveBar",
           );
+        } finally {
+          await act(async () => { root.unmount(); });
+        }
+      });
+    } finally {
+      i18n.set(prevLocale);
+    }
+  });
+
+  it("Wave C1: wires busySendMode preference, network->gate proxy jump, and one-click update installAndRestart", async () => {
+    const { SettingsView } = await loadModule();
+    const prevLocale = i18n.get();
+    i18n.set("zh-CN");
+    try {
+      await withFakeDom(async ({ container }) => {
+        const { bridge, calls, patches } = makeMockBridge(
+          { locale: "zh-CN" },
+          {
+            updateStatus: {
+              currentVersion: "0.1.3",
+              status: "update-available",
+              canAutoInstall: true,
+              latest: {
+                version: "0.1.4",
+                publishedAt: "2026-12-20T00:00:00Z",
+                mandatory: false,
+                notes: "Wave C1",
+                downloadUrl: "https://example.com/hikoo-0.1.4.dmg",
+                sha256: "deadbeef",
+                fileName: "hikoo-0.1.4.dmg",
+              },
+              downloadState: "verified",
+              downloadedPath: "/tmp/hikoo-0.1.4.dmg",
+              installState: "idle",
+            },
+          },
+        );
+        let gateProxyClicks = 0;
+        const root = createRoot(container as unknown as Element);
+        try {
+          await act(async () => {
+            root.render(
+              createElement(UiBridgeProvider, {
+                bridge,
+                scrollbars: "native",
+                children: createElement(SettingsView, {
+                  active: true,
+                  activeTab: "general",
+                  onTabChange: () => {},
+                  pathInstalled: true,
+                  onOpenPath: () => {},
+                  onOpenGateProxy: () => { gateProxyClicks += 1; },
+                }),
+              }),
+            );
+            await flushMicrotasks(8);
+          });
+
+          // 1. busySendMode setting patches preferences
+          const busyRow = container.findAll((el) => el.getAttribute("data-setting-row") === "busySendMode")[0];
+          assert.ok(busyRow, "expected busySendMode row in General tab");
+          const interruptRadio = busyRow.findAll(
+            (el) => el.tagName === "INPUT" && (el.value === "interrupt" || el.getAttribute("value") === "interrupt"),
+          )[0];
+          assert.ok(interruptRadio, "expected interrupt radio in busySendMode");
+          await act(async () => {
+            (getReactProps(interruptRadio).onChange as () => void)();
+            await flushMicrotasks();
+          });
+          assert.equal(patches.some((p) => p.busySendMode === "interrupt"), true);
+
+          // 2. Network tab exposes Gate proxy jump button
+          await act(async () => {
+            root.render(
+              createElement(UiBridgeProvider, {
+                bridge,
+                scrollbars: "native",
+                children: createElement(SettingsView, {
+                  active: true,
+                  activeTab: "network",
+                  onTabChange: () => {},
+                  pathInstalled: true,
+                  onOpenPath: () => {},
+                  onOpenGateProxy: () => { gateProxyClicks += 1; },
+                }),
+              }),
+            );
+            await flushMicrotasks(8);
+          });
+          const proxyBtn = container.findAll((el) => el.getAttribute("data-action") === "open-gate-proxy")[0];
+          assert.ok(proxyBtn, "expected open-gate-proxy jump button in Network tab");
+          await act(async () => {
+            (getReactProps(proxyBtn).onClick as () => void)();
+          });
+          assert.equal(gateProxyClicks, 1);
+
+          // 3. System tab exposes one-click installAndRestart button when downloadState === "ready" & canAutoInstall === true
+          await act(async () => {
+            root.render(
+              createElement(UiBridgeProvider, {
+                bridge,
+                scrollbars: "native",
+                children: createElement(SettingsView, {
+                  active: true,
+                  activeTab: "system",
+                  onTabChange: () => {},
+                  pathInstalled: true,
+                  onOpenPath: () => {},
+                  onOpenGateProxy: () => { gateProxyClicks += 1; },
+                }),
+              }),
+            );
+            await flushMicrotasks(12);
+          });
+          const installBtn = container.findAll((el) => el.getAttribute("data-action") === "update-install-restart")[0];
+          assert.ok(installBtn, "expected one-click installAndRestart button");
+          await act(async () => {
+            (getReactProps(installBtn).onClick as () => void)();
+            await flushMicrotasks(8);
+          });
+          assert.equal(calls.some((c) => c.method === "shell.update.installAndRestart"), true);
         } finally {
           await act(async () => { root.unmount(); });
         }

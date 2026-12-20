@@ -1,6 +1,12 @@
 import * as assert from "node:assert/strict";
 import { test } from "node:test";
-import { planCliWorkbenchLaunchIntent, reorderCardsForPreferredHarness } from "../terminal/cli-workbench-model.js";
+import {
+  extractLoginRequiredTarget,
+  isValidAbsoluteCwdFormat,
+  planCliWorkbenchLaunchIntent,
+  reorderCardsForPreferredHarness,
+} from "../terminal/cli-workbench-model.js";
+import { findReusableUnloggedAccount } from "./harness-accounts-panel.js";
 
 const cards = [
   { key: "harness:other", harnessId: "other", tuiSupported: true },
@@ -87,5 +93,50 @@ test("Windows embedded-terminal degradation never plans auto-launch and opens pr
       nextHandledSeq: 7,
       plan: { kind: "highlight-empty", cwd: "/example/project", highlightCardKey: "harness:codex" },
     },
+  );
+});
+
+test("Wave C1 A10: validates absolute CWD format, extracts LOGIN_REQUIRED target, and reuses unlogged empty account", () => {
+  assert.equal(isValidAbsoluteCwdFormat("/Users/nako/project"), true);
+  assert.equal(isValidAbsoluteCwdFormat("C:\\work\\repo"), true);
+  assert.equal(isValidAbsoluteCwdFormat("\\\\server\\share"), true);
+  assert.equal(isValidAbsoluteCwdFormat("relative/path"), false);
+  assert.equal(isValidAbsoluteCwdFormat("   "), false);
+  assert.equal(isValidAbsoluteCwdFormat("/bad\npath"), false);
+
+  const loginErr = {
+    code: "FAILED_PRECONDITION",
+    details: { code: "LOGIN_REQUIRED", accountId: "acc-1" },
+  };
+  assert.deepEqual(
+    extractLoginRequiredTarget(loginErr, { harnessId: "codex-cli" }),
+    { harnessId: "codex-cli", accountId: "acc-1" },
+  );
+  assert.deepEqual(
+    extractLoginRequiredTarget({ details: { code: "LOGIN_REQUIRED" } }, { harnessId: "claude-cli", identityId: "coder" }),
+    { harnessId: "claude-cli", identityId: "coder" },
+  );
+  assert.equal(extractLoginRequiredTarget({ details: { code: "INVALID_ARGUMENT" } }), null);
+
+  const baseAcc = {
+    targetId: "codex-cli",
+    enabled: true,
+    rank: 0,
+    usedBy: [],
+    createdAt: "2026-12-20T00:00:00Z",
+    updatedAt: "2026-12-20T00:00:00Z",
+  };
+  const reusable = findReusableUnloggedAccount([
+    { ...baseAcc, id: "native-codex-cli", label: "Native", isNative: true, lastAuthState: "logged-in" },
+    { ...baseAcc, id: "acc-empty", label: "Account 1", rank: 1, lastAuthState: "logged-out" },
+    { ...baseAcc, id: "acc-logged", label: "Pro", rank: 2, lastAuthState: "logged-in", accountLabel: "a@b.com" },
+  ]);
+  assert.equal(reusable?.id, "acc-empty", "must reuse unlogged empty non-native account instead of creating duplicates");
+  assert.equal(
+    findReusableUnloggedAccount([
+      { ...baseAcc, id: "native-codex-cli", label: "Native", isNative: true, lastAuthState: "logged-out" },
+      { ...baseAcc, id: "acc-email", label: "Pro", rank: 1, lastAuthState: "logged-out", accountLabel: "a@b.com" },
+    ]),
+    null,
   );
 });

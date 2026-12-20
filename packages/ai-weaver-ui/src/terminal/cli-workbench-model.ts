@@ -21,6 +21,44 @@ export interface CliWorkbenchLaunchIntent {
   allowAutoLaunch?: boolean;
 }
 
+export interface CliLoginRedirectTarget {
+  accountId?: string;
+  identityId?: string;
+  harnessId?: string;
+  targetId?: string;
+  name?: string;
+}
+
+/** Validates that a user-entered working directory string is a safe, well-formed absolute path before launch. */
+export function isValidAbsoluteCwdFormat(raw: string | undefined | null): boolean {
+  if (!raw) return false;
+  const trimmed = raw.trim();
+  if (!trimmed || raw.length > 1024) return false;
+  if (/[\x00-\x1f\x7f-\x9f\u2028\u2029]/.test(raw)) return false;
+  return /^(?:\/|[a-z]:[\\/]|\\\\[^\\]+\\[^\\]+)/i.test(trimmed);
+}
+
+/** Extracts login-redirect metadata when a launch fails with `LOGIN_REQUIRED`. */
+export function extractLoginRequiredTarget(
+  error: unknown,
+  fallback?: Omit<CliLoginRedirectTarget, "accountId">,
+): CliLoginRedirectTarget | null {
+  const err = error as { details?: Record<string, unknown> } | null | undefined;
+  const code = typeof err?.details?.code === "string" ? err.details.code : undefined;
+  if (code !== "LOGIN_REQUIRED") return null;
+  const accountId =
+    typeof err?.details?.accountId === "string" && err.details.accountId.trim()
+      ? err.details.accountId.trim()
+      : undefined;
+  return {
+    ...(accountId ? { accountId } : {}),
+    ...(fallback?.identityId ? { identityId: fallback.identityId } : {}),
+    ...(fallback?.harnessId ? { harnessId: fallback.harnessId } : {}),
+    ...(fallback?.targetId ? { targetId: fallback.targetId } : {}),
+    ...(fallback?.name ? { name: fallback.name } : {}),
+  };
+}
+
 export interface CliLaunchCardCandidate {
   key: string;
   harnessId?: string;

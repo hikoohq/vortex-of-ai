@@ -4,6 +4,7 @@ import { AvatarBadge, resolveAvatarSrc } from "./avatar-badge.js";
 import { useUiLocale, useViewportTier } from "./bridge.js";
 import { useCardDensity } from "./card-density.js";
 import { Button, EmptyState } from "./controls.js";
+import { formatMarketTagLabel } from "./dual-tag-fields.js";
 import { FilterBar } from "./filter-bar.js";
 import { ListDetailLayout, type ListDetailMode } from "./layout.js";
 import { TagBookmarkBar, buildTagBookmarkOptions } from "./tag-bookmark-bar.js";
@@ -134,7 +135,7 @@ export function MarketCatalogList<T extends MarketCatalogRow>({
     return marketFilters(scopedCatalog, activeBookmarkTags.length === 0 && quickField === "type" ? "type" : "", en, filter);
   }, [activeBookmarkTags.length, bookmarkScopedItems, catalog, en, filter, quickField]);
   const baseTypeOptions = useMemo(() => (catalog ? marketFilters({ ...catalog, items: bookmarkScopedItems }, "", en).find(f => f.id === "type")?.options ?? [] : []), [bookmarkScopedItems, catalog, en]);
-  const toolbarFields = useMemo(() => filterFields.filter(f => f.id !== "type"), [filterFields]);
+  const toolbarFields = useMemo(() => filterFields.map(f => (f.id === "type" ? { ...f, hidden: true } : f)), [filterFields]);
   const activeTypes = filter.values.type ?? [];
   const handleFilterChange = useCallback(
     (next: FilterState) => { setFilter((prev) => reconcileMarketFilter(bookmarkScopedItems, prev, next)); },
@@ -233,9 +234,10 @@ export function MarketCatalogList<T extends MarketCatalogRow>({
               summary: item.summary,
               showCompactSummary,
               composition: cardComposition?.(item, en) ?? renderSecretarySoulCard(item, en),
-              tags: [...new Set([...(bookmarks[item.id] ?? []), ...(item.categories ?? []), ...(item.tags ?? [])])],
+              tags: [...new Set([...(bookmarks[item.id] ?? []), ...(item.categories ?? []).map(c => formatMarketTagLabel(c, en)), ...(item.tags ?? []).map(t => formatMarketTagLabel(t, en))])].filter(Boolean),
               badge: item.source === "official" ? (en ? "Official" : "官方") : (en ? "Community" : "社区"),
               metrics: [{ label: en ? "Maintainer" : "维护者", value: item.owner_github || item.source }],
+              footer: <Button size="small" variant="quiet" data-action="market-preview" disabled={busy} onClick={() => { if (!busy) { setView("split"); onOpen(item); } }}>{en ? "Preview" : "预览详情"}</Button>,
             };
           }}
           empty={hasError ? <ActionableErrorNotice error={error} onRetry={onRefresh} className="sp-market-error" /> : (

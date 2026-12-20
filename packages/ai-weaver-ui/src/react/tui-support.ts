@@ -38,7 +38,7 @@ export function desktopRouteBoundaryHint(routeMode: "gateway" | "account"): stri
   return routeMode === "gateway"
     ? tr(
         "shared.launch.desktopGatewayBoundary",
-        "原生桌面端无法注入万径通隔离网关配置，请改用终端 CLI 启动或切回原生路由。",
+        "原生桌面端无法注入网关隔离配置，请改用终端 CLI 启动或切回原生路由。",
       )
     : tr(
         "shared.launch.desktopAccountBoundary",
@@ -51,7 +51,7 @@ export function desktopPureRouteBoundaryHint(routeMode: "gateway" | "account"): 
   return routeMode === "gateway"
     ? tr(
         "shared.launch.desktopPureGatewayBoundary",
-        "该派生身份已绑定万径通隔离网关，原生桌面端无法读取隔离网关环境；请切回原生路由或改用支持 CLI 的引擎。",
+        "该派生身份已绑定网关隔离配置，原生桌面端无法读取隔离网关环境；请切回原生路由或改用支持 CLI 的引擎。",
       )
     : tr(
         "shared.launch.desktopPureAccountBoundary",

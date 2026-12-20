@@ -6,6 +6,7 @@ import {
   useState,
   type CSSProperties,
   type KeyboardEvent,
+  type MouseEvent,
   type ReactNode,
 } from "react";
 import { tr } from "../i18n.js";
@@ -122,6 +123,15 @@ export function PaperCard({
 
   const shownTags = tags?.filter(Boolean) ?? [];
 
+  const onFrontClick = (event: MouseEvent<HTMLDivElement>) => {
+    if (!onOpen || flipped) return;
+    const target = event.target instanceof Element ? event.target : null;
+    if (target?.closest('button, a, input, select, textarea, label, [role="button"], .paper-card-corner, .paper-card-footer-slot, .paper-card-badge')) {
+      return;
+    }
+    onOpen();
+  };
+
   const classes = ["paper-card"];
   if (className) classes.push(className);
 
@@ -134,7 +144,12 @@ export function PaperCard({
       data-selected={selected || undefined}
     >
       <div className="paper-card-inner">
-        <div className="paper-card-face paper-card-front" inert={flipped} aria-hidden={flipped || undefined}>
+        <div
+          className="paper-card-face paper-card-front"
+          inert={flipped}
+          aria-hidden={flipped || undefined}
+          onClick={onOpen ? onFrontClick : undefined}
+        >
           <div className="paper-card-head">
             {leading && <span className="paper-card-leading">{leading}</span>}
             <div className="paper-card-heading">
@@ -145,7 +160,7 @@ export function PaperCard({
                 onClick={onOpen}
                 disabled={!onOpen}
               >
-                <span className="paper-card-title">{title}</span>
+                <span className="paper-card-title" title={title}>{title}</span>
               </button>
               {meta && <span className="paper-card-meta">{meta}</span>}
             </div>

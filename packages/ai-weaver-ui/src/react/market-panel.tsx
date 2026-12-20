@@ -190,7 +190,7 @@ function BookmarkPanel({ bookmark, active, onInstalled, onViewLocal, onUninstall
     if (bookmark === "channel" || bookmark === "harness") setRefresh(n => n + 1);
   });
   const selectKey = selection && JSON.stringify([selection.id, selection.version, selection.commit]);
-  const versions = catalog?.releases.filter(r => r.id === selection?.id) ?? [];
+  const versions = catalog?.releases?.filter(r => r.id === selection?.id) ?? [];
   const selectedRelease = selection && (versions.find(r => sameMarketPin(marketPin(r), selection))
     ?? catalog?.items.find(i => sameMarketPin(marketPin(i), selection)));
   const publishMeta = surface === "standalone" ? undefined : publishMetaByBookmark[bookmark];

@@ -1,3 +1,4 @@
+import { formatMarketCategoryLabel, formatMarketGroupLabel, formatMarketTagLabel } from "./dual-tag-fields.js";
 import type { FilterField } from "./filter-bar.js";
 import type { FilterState } from "./workbench-model.js";
 
@@ -63,40 +64,27 @@ function matchesMarketQuery(item: MarketCatalogRow, options: Record<string, read
   if (!query) return true;
   return [item.name, item.id, item.summary, item.owner_github, item.type, marketTypeName(item.type),
     marketTypeName(item.type, true), item.card_profile?.soul_title, item.card_profile?.soul_summary,
-    ...(item.card_profile?.guidelines ?? []), ...options.category, ...options.tag].join(" ").toLocaleLowerCase().includes(query);
+    ...(item.card_profile?.guidelines ?? []), ...options.category, ...options.tag,
+    ...options.tag.flatMap(t => [formatMarketTagLabel(t, false), formatMarketTagLabel(t, true)])].join(" ").toLocaleLowerCase().includes(query);
 }
 
-function filterMarketItemsExcluding<T extends MarketCatalogRow>(
-  items: readonly T[],
-  filter: FilterState | undefined,
-  excludeField?: string,
-  includeQuery = true,
-): T[] {
+function filterMarketItemsExcluding<T extends MarketCatalogRow>(items: readonly T[], filter: FilterState | undefined, excludeField?: string, includeQuery = true): T[] {
   if (!filter) return [...items];
   const query = includeQuery ? filter.query.trim().toLocaleLowerCase() : "";
-  const activeEntries = Object.entries(filter.values).filter(
-    ([field, selected]) => field !== excludeField && selected.length > 0,
-  );
+  const activeEntries = Object.entries(filter.values).filter(([field, selected]) => field !== excludeField && selected.length > 0);
   if (!query && activeEntries.length === 0) return [...items];
   return items.filter(item => {
     const options = values(item);
-    if (!activeEntries.every(([field, selected]) => selected.some(value => options[field]?.includes(value)))) {
-      return false;
-    }
-    return matchesMarketQuery(item, options, query);
+    return activeEntries.every(([field, selected]) => selected.some(value => options[field]?.includes(value))) && matchesMarketQuery(item, options, query);
   });
 }
 
 function sameStringList(a: readonly string[] | undefined, b: readonly string[] | undefined): boolean {
-  const left = a ?? [];
-  const right = b ?? [];
+  const left = a ?? [], right = b ?? [];
   return left.length === right.length && left.every((value, index) => value === right[index]);
 }
 
-function sameFilterValues(
-  a: Readonly<Record<string, readonly string[]>>,
-  b: Readonly<Record<string, readonly string[]>>,
-): boolean {
+function sameFilterValues(a: Readonly<Record<string, readonly string[]>>, b: Readonly<Record<string, readonly string[]>>): boolean {
   const aKeys = Object.keys(a).filter(key => (a[key]?.length ?? 0) > 0);
   const bKeys = Object.keys(b).filter(key => (b[key]?.length ?? 0) > 0);
   return aKeys.length === bKeys.length && aKeys.every(key => sameStringList(a[key], b[key]));
@@ -108,15 +96,17 @@ export function marketFilters(
   english = false,
   filter?: FilterState,
 ): FilterField[] {
-  const fields: { id: string; label: string; titles?: Record<string, string> }[] = [
-    { id: "type", label: english ? "Type" : "资源类型", titles: english ? englishTypes : marketTypeLabels },
-    { id: "install", label: english ? "Status" : "安装状态", titles: english ? { updatable: "Update available", installed: "Installed", not_installed: "Not installed" } : { updatable: "可更新", installed: "已安装", not_installed: "未安装" } },
-    { id: "category", label: english ? "Category" : "分类" }, { id: "tag", label: english ? "Tag" : "标签" },
-    { id: "source", label: english ? "Source" : "来源", titles: english ? { official: "Official", community: "Community" } : { official: "官方", community: "社区" } },
+  const fields: { id: string; label: string; hidden?: boolean; format?: (v: string) => string }[] = [
+    { id: "group", label: english ? "Group" : "分组", hidden: true, format: v => formatMarketGroupLabel(v, english) },
+    { id: "type", label: english ? "Type" : "资源类型", format: v => (english ? englishTypes : marketTypeLabels)[v] ?? v },
+    { id: "install", label: english ? "Status" : "安装状态", format: v => formatMarketTagLabel(v, english) },
+    { id: "category", label: english ? "Category" : "分类", format: v => formatMarketCategoryLabel(v, english) },
+    { id: "tag", label: english ? "Tag" : "标签", format: v => formatMarketTagLabel(v, english) },
+    { id: "source", label: english ? "Source" : "来源", format: v => formatMarketTagLabel(v, english) },
   ];
   const hasAnyInstalled = catalog.items.some(item => Boolean(item.local_status)) || Boolean(filter?.values.install?.length);
   const taxonomy = catalog.taxonomy?.officialCategories;
-  return fields.map(({ id, label, titles }) => {
+  return fields.map(({ id, label, hidden, format }) => {
     const scopedItems = filterMarketItemsExcluding(catalog.items, filter, id, true);
     const counts = new Map<string, number>();
     for (const item of scopedItems) {
@@ -127,9 +117,9 @@ export function marketFilters(
     const ordered = id === "type" ? [...new Set([...MARKET_TYPE_ORDER.filter(v => counts.has(v)), ...keys])]
       : id === "install" ? [...new Set([...MARKET_INSTALL_ORDER.filter(v => counts.has(v)), ...keys])]
       : id === "category" && Array.isArray(taxonomy) ? [...new Set([...taxonomy.filter((v): v is string => typeof v === "string" && counts.has(v)), ...keys])] : keys;
-    return { id, label, multiple: true, quick: id === quickField,
-      options: ordered.map(value => ({ value, label: titles?.[value] ?? value, count: counts.get(value) })) };
-  }).filter(field => field.options.length > 0 && (field.id !== "install" || hasAnyInstalled));
+    return { id, label, multiple: true, quick: id === quickField, ...(hidden ? { hidden: true } : {}),
+      options: ordered.map(value => ({ value, label: format ? format(value) : value, count: counts.get(value) })) };
+  }).filter(field => field.options.length > 0 && (field.id !== "install" || hasAnyInstalled) && (field.id !== "group" || Boolean(filter?.values.group?.length)));
 }
 
 export function filterMarketItems<T extends MarketCatalogRow>(items: readonly T[], filter: FilterState): T[] {

@@ -22,7 +22,7 @@ export function isEmbeddedHash(hash: string): boolean {
  */
 export function detectHostSurface(): HostSurface {
   if (!isBrowser()) return "standalone";
-  if (document.documentElement.classList.contains("is-embedded")) return "embedded";
+  if (document.documentElement?.classList?.contains?.("is-embedded")) return "embedded";
   return isEmbeddedHash(window.location?.hash ?? "") ? "embedded" : "standalone";
 }
 

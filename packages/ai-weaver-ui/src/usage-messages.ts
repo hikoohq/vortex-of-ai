@@ -4,7 +4,7 @@ export const USAGE_MESSAGES: MessageBundle = {
   "shared.usage.unattributed": { "zh-CN": "未归因", en: "Unattributed" },
   "shared.usage.src.aria": { "zh-CN": "用量来源筛选", en: "Usage source filter" },
   "shared.usage.src.all": { "zh-CN": "全部来源", en: "All sources" },
-  "shared.usage.src.gateway": { "zh-CN": "万径通网关", en: "Gateway" },
+  "shared.usage.src.gateway": { "zh-CN": "网关", en: "Gateway" },
   "shared.usage.src.accountPool": { "zh-CN": "官方账号池", en: "Account Pool" },
   "shared.usage.src.native": { "zh-CN": "本机原生", en: "Local Native" },
   "shared.usage.src.mixed": { "zh-CN": "混合来源", en: "Mixed" },
@@ -118,10 +118,10 @@ export const USAGE_MESSAGES: MessageBundle = {
   "shared.usage.filter.chipModel": { "zh-CN": "模型：{name}", en: "Model: {name}" },
   "shared.usage.filter.removeChip": { "zh-CN": "移除筛选：{label}", en: "Remove filter: {label}" },
 
-  "shared.usage.degradedTitle": { "zh-CN": "万径通 当前未运行或未安装", en: "Gate of AI is offline or not installed" },
+  "shared.usage.degradedTitle": { "zh-CN": "网关当前未运行或未安装", en: "Gateway is offline or not installed" },
   "shared.usage.degradedText": {
-    "zh-CN": "当前完整展示本机离线日志、官方账号池与核心运行时 Token 消耗；网关实流与 API 美元费用估算需万径通 在线。",
-    en: "Showing local offline logs, official account pool, and core runtime token usage. Live gateway traffic and USD estimates require Gate of AI.",
+    "zh-CN": "当前完整展示本机离线日志、官方账号池与核心运行时 Token 消耗；网关实流与 API 美元费用估算需网关在线。",
+    en: "Showing local offline logs, official account pool, and core runtime token usage. Live gateway traffic and USD estimates require Gateway.",
   },
   "shared.usage.legacyBuckets": {
     "zh-CN": "当前区间包含历史汇总桶，部分细粒度延迟与结构指标仅覆盖升级后的记录。",
@@ -136,6 +136,7 @@ export const USAGE_MESSAGES: MessageBundle = {
   "shared.usage.nativeCacheHit": { "zh-CN": "已复用 {files} 份本地日志缓存", en: "Reused cache ({files} local log files)" },
   "shared.usage.nativeScan": { "zh-CN": "增量扫描 {scanned}{ofTotal} 份本地日志{hit}", en: "Scanned {scanned}{ofTotal} local log files{hit}" },
   "shared.usage.nativeHitSuffix": { "zh-CN": "（部分命中缓存）", en: " (partial cache hit)" },
+  "shared.usage.nativeDiagLabel": { "zh-CN": "本地日志索引详情", en: "Local log index details" },
   "shared.usage.nativeStrip": { "zh-CN": "{scan} · {ms}ms", en: "{scan} · {ms}ms" },
   "shared.usage.nativeDedup": { "zh-CN": "已自动去重 {count} 条重复记录", en: "Deduplicated {count} overlapping records" },
 
@@ -188,6 +189,10 @@ export const USAGE_MESSAGES: MessageBundle = {
   "shared.usage.charts.trendAria": { "zh-CN": "{title} 图表", en: "{title} chart" },
   "shared.usage.charts.hoverHint": { "zh-CN": "悬停或点击图表柱点查看分项明细", en: "Hover or focus chart points for detailed breakdown" },
   "shared.usage.charts.emptyTrend": { "zh-CN": "当前筛选区间暂无趋势数据", en: "No trend points in selected range" },
+  "shared.usage.charts.emptyTrendGuide": {
+    "zh-CN": "发起对话或放大上方时间范围后，这里会自动绘制用量趋势。",
+    en: "Start a chat or widen the time range above to see usage trends here.",
+  },
   "shared.usage.charts.tipTokens": {
     "zh-CN": "{label} · 总计 {total}（新入 {fresh} / 缓读 {cr} / 缓写 {cw} / 输出 {out} / 推理 {rsn}）",
     en: "{label} · Total {total} (Fresh {fresh} / CR {cr} / CW {cw} / Out {out} / Rsn {rsn})",
@@ -232,7 +237,7 @@ export const USAGE_MESSAGES: MessageBundle = {
   },
   "shared.usage.table.emptyFiltered": { "zh-CN": "当前筛选条件下没有匹配的用量记录。", en: "No usage records match the current filters." },
   "shared.usage.table.emptyAccountPool": { "zh-CN": "当前区间暂无官方账号池用量记录。", en: "No official account pool usage in this range." },
-  "shared.usage.table.emptyGateway": { "zh-CN": "当前区间暂无万径通网关用量记录。", en: "No gateway usage records in this range." },
+  "shared.usage.table.emptyGateway": { "zh-CN": "当前区间暂无网关用量记录。", en: "No gateway usage records in this range." },
   "shared.usage.table.emptyAll": { "zh-CN": "当前区间暂无用量记录。", en: "No usage records in this range." },
 
   "shared.usage.drill.eyebrow": { "zh-CN": "明细下钻", en: "Usage Ledger" },

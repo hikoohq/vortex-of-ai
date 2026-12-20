@@ -5,6 +5,7 @@ import {
   EVALUATION_FEATURE_MODE,
   isEvaluationFeatureEnabled,
   MAX_CHAT_IMAGE_LIMIT,
+  type BusySendMode,
   type EvaluationFeatureMode,
   type ShellBookmarkPageId,
   type UiPreferences,
@@ -144,6 +145,9 @@ interface DesktopUpdateStatus {
   downloadedPath?: string;
   verifiedSha256?: string;
   downloadError?: string;
+  installState?: "idle" | "installing" | "error";
+  installError?: string;
+  canAutoInstall?: boolean;
 }
 
 function formatBytes(bytes: number): string {
@@ -221,6 +225,8 @@ export interface SettingsViewProps {
   onTabChange: (tab: SettingsTabId) => void;
   pathInstalled: boolean;
   onOpenPath: () => void;
+  gateInstalled?: boolean;
+  onOpenGateProxy?: () => void;
   onHarnessChanged?: () => void;
   onCredentialsChanged?: () => void;
   harnessFocusRequest?: HarnessManagerFocusRequest | null;
@@ -246,6 +252,7 @@ function GeneralSettingsTab({
 
   const startupLanding: StartupLanding = preferences.startupLanding ?? "catalog";
   const sendShortcut: SendShortcut = preferences.sendShortcut ?? "enter";
+  const busySendMode: BusySendMode = preferences.busySendMode ?? "queue";
   const chatImageLimit = clampChatImageLimit(preferences.chatImageLimit);
 
   const [editingLimit, setEditingLimit] = useState<string | null>(null);
@@ -342,6 +349,51 @@ function GeneralSettingsTab({
                 <strong>{tr("sky.settings.shortcutMod", "⌘ / Ctrl + Enter 发送 · Enter 换行")}</strong>
               </span>
               <small>{tr("sky.settings.shortcutModDesc", "")}</small>
+            </label>
+          </fieldset>
+        </div>
+
+        <div className="paper-settings-row" data-setting-row="busySendMode">
+          <h2>{tr("sky.settings.busySendTitle", "对方忙碌时默认发送方式")}</h2>
+          <fieldset>
+            <label>
+              <input
+                type="radio"
+                name="hikoo-busy-send-mode"
+                value="queue"
+                checked={busySendMode === "queue"}
+                onChange={() => updatePref({ busySendMode: "queue" })}
+              />
+              <span>
+                <strong>{tr("sky.settings.busySendQueue", "排队等本轮结束（默认）")}</strong>
+              </span>
+              <small>{tr("sky.settings.busySendQueueDesc", "")}</small>
+            </label>
+            <label>
+              <input
+                type="radio"
+                name="hikoo-busy-send-mode"
+                value="steer"
+                checked={busySendMode === "steer"}
+                onChange={() => updatePref({ busySendMode: "steer" })}
+              />
+              <span>
+                <strong>{tr("sky.settings.busySendSteer", "优先中途插话")}</strong>
+              </span>
+              <small>{tr("sky.settings.busySendSteerDesc", "")}</small>
+            </label>
+            <label>
+              <input
+                type="radio"
+                name="hikoo-busy-send-mode"
+                value="interrupt"
+                checked={busySendMode === "interrupt"}
+                onChange={() => updatePref({ busySendMode: "interrupt" })}
+              />
+              <span>
+                <strong>{tr("sky.settings.busySendInterrupt", "打断当前回合并立即发送")}</strong>
+              </span>
+              <small>{tr("sky.settings.busySendInterruptDesc", "")}</small>
             </label>
           </fieldset>
         </div>
@@ -462,7 +514,7 @@ function GeneralSettingsTab({
                   tone="info"
                   text={tr(
                     "sky.settings.harnessFallbackDescPathOff",
-                    "「命途」当前未启用或未安装，您仍可通过此处内置兜底入口扫描本机 AI 工具、确认执行信任并管理引擎账号池。",
+                    "「身份」当前未启用或未安装，您仍可通过此处内置兜底入口扫描本机 AI 工具、确认执行信任并管理引擎账号池。",
                   )}
                 />
                 <div className="sky-settings-actions">
@@ -481,12 +533,12 @@ function GeneralSettingsTab({
                 <p className="paper-settings-status">
                   {tr(
                     "sky.settings.harnessFallbackDescPathReady",
-                    "本机 AI 引擎与自定义身份已合并至「命途」统一管理，请前往「命途」扫描引擎、确认信任并管理账号池。",
+                    "本机 AI 引擎与自定义身份已合并至「身份」统一管理，请前往「身份」扫描引擎、确认信任并管理账号池。",
                   )}
                 </p>
                 <div className="sky-settings-actions">
                   <Button size="small" variant="primary" onClick={onOpenPath}>
-                    {tr("sky.settings.harnessFallbackOpenPath", "前往「命途」")}
+                    {tr("sky.settings.harnessFallbackOpenPath", "前往「身份」")}
                   </Button>
                 </div>
               </>
@@ -512,8 +564,12 @@ function GeneralSettingsTab({
 
 function NetworkMarketSettingsTab({
   onHasErrorChange,
+  gateInstalled = false,
+  onOpenGateProxy,
 }: {
   onHasErrorChange?: (hasError: boolean) => void;
+  gateInstalled?: boolean;
+  onOpenGateProxy?: () => void;
 }) {
   useUiLocale();
   const bridge = useUiBridge();
@@ -638,6 +694,30 @@ function NetworkMarketSettingsTab({
                 )}
               </small>
             </label>
+          </fieldset>
+        </div>
+
+        <div className="paper-settings-row" data-setting-row="networkProxy">
+          <h2>{tr("sky.settings.networkProxyTitle", "网络出口与代理")}</h2>
+          <fieldset>
+            <p className="paper-settings-status">
+              {tr(
+                "sky.settings.networkProxyDesc",
+                "全局代理节点、本地代理内核与分流规则统一在「网关 → 网络代理」中配置，市场拉取与上游模型请求会自动沿用该出口。",
+              )}
+            </p>
+            {onOpenGateProxy && (
+              <div className="sky-settings-actions">
+                <Button
+                  size="small"
+                  variant={gateInstalled ? "default" : "quiet"}
+                  data-action="open-gate-proxy"
+                  onClick={onOpenGateProxy}
+                >
+                  {tr("sky.settings.networkProxyOpenGate", "前往「网关 → 网络代理」→")}
+                </Button>
+              </div>
+            )}
           </fieldset>
         </div>
 
@@ -819,6 +899,16 @@ function SystemUpdatesSettingsTab({ active }: { active: boolean }) {
     setUpdateActionError("");
     try {
       await bridge.invoke("shell.update.open", {});
+    } catch (err) {
+      setUpdateActionError(formatVortexError(err));
+    }
+  }, [bridge]);
+
+  const handleInstallAndRestart = useCallback(async () => {
+    if (!bridge) return;
+    setUpdateActionError("");
+    try {
+      await bridge.invoke("shell.update.installAndRestart", {});
     } catch (err) {
       setUpdateActionError(formatVortexError(err));
     }
@@ -1183,15 +1273,48 @@ function SystemUpdatesSettingsTab({ active }: { active: boolean }) {
                       </Button>
                     ) : (
                       <>
-                        <Button size="small" variant="primary" onClick={() => void handleOpenDownloaded()}>
+                        {updateInfo.canAutoInstall && (
+                          <Button
+                            size="small"
+                            variant="primary"
+                            busy={updateInfo.installState === "installing"}
+                            disabled={updateInfo.installState === "installing"}
+                            data-action="update-install-restart"
+                            onClick={() => void handleInstallAndRestart()}
+                          >
+                            {updateInfo.installState === "installing"
+                              ? tr("sky.settings.updateInstalling", "正在安装更新并重启…")
+                              : tr("sky.settings.updateInstallRestart", "一键安装并重启")}
+                          </Button>
+                        )}
+                        <Button
+                          size="small"
+                          variant={updateInfo.canAutoInstall ? "default" : "primary"}
+                          disabled={updateInfo.installState === "installing"}
+                          onClick={() => void handleOpenDownloaded()}
+                        >
                           {tr("sky.settings.updateOpenInstaller", "打开安装包")}
                         </Button>
-                        <Button size="small" variant="quiet" onClick={() => void handleRevealDownloaded()}>
+                        <Button
+                          size="small"
+                          variant="quiet"
+                          disabled={updateInfo.installState === "installing"}
+                          onClick={() => void handleRevealDownloaded()}
+                        >
                           {tr("sky.settings.updateRevealInstaller", "在文件夹中显示")}
                         </Button>
                       </>
                     )}
                   </div>
+                  {updateInfo.installError && (
+                    <ActionableErrorNotice
+                      error={Object.assign(new Error(updateInfo.installError), { code: "UNAVAILABLE" })}
+                      overrides={{
+                        UNAVAILABLE: tr("sky.settings.updateInstallErrorFallback", "自动安装更新失败，可改点「打开安装包」手动安装。"),
+                      }}
+                      onRetry={() => void handleInstallAndRestart()}
+                    />
+                  )}
                   {updateInfo.downloadState === "verified" && updateInfo.downloadedPath && (
                     <p className="paper-settings-status">
                       {tr("sky.settings.updateVerifiedHint", "SHA-256 校验通过：{path}", {
@@ -1223,6 +1346,8 @@ export function SettingsView({
   onTabChange,
   pathInstalled,
   onOpenPath,
+  gateInstalled = false,
+  onOpenGateProxy,
   onHarnessChanged,
   onCredentialsChanged,
   harnessFocusRequest,
@@ -1255,6 +1380,7 @@ export function SettingsView({
       content: (
         <StandaloneSettingsPanel
           showWindowFrame
+          showFeedbackOrb
           showAutoSaveBadge
           showQuotaAutoRefresh={false}
           showDefaultWorkspacesDir={false}
@@ -1277,7 +1403,13 @@ export function SettingsView({
       id: "network",
       label: tr("sky.settings.tabNetwork", "网络与市场"),
       hasError: networkHasError,
-      content: <NetworkMarketSettingsTab onHasErrorChange={setNetworkHasError} />,
+      content: (
+        <NetworkMarketSettingsTab
+          onHasErrorChange={setNetworkHasError}
+          gateInstalled={gateInstalled}
+          onOpenGateProxy={onOpenGateProxy}
+        />
+      ),
     },
     {
       id: "system",

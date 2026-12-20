@@ -230,6 +230,55 @@ export function useSkyChrome({
   }, [bridge, setPreferences, toolsRef, activePageRef, windowFrameRef, onToggleNotifications, onToggleTerminal, onError]);
 }
 
+export function FloatingFeedbackOrb({
+  visible,
+  capturing = false,
+  onCapture,
+}: {
+  visible: boolean;
+  capturing?: boolean;
+  onCapture: () => void;
+}) {
+  useUiLocale();
+  if (!visible) return null;
+
+  const label = tr("sky.chrome.quickFeedbackLabel", "提反馈");
+  const title = capturing
+    ? tr("sky.chrome.quickFeedbackCapturing", "正在截取当前页面…")
+    : tr("sky.chrome.quickFeedbackTitle", "遇到问题、卡顿或好点子？点击一键截屏提反馈");
+
+  return (
+    <button
+      id="btn-sky-feedback-orb"
+      type="button"
+      className="sky-feedback-orb"
+      data-action="feedback-orb-capture"
+      title={title}
+      aria-label={title}
+      aria-busy={capturing || undefined}
+      disabled={capturing}
+      onClick={onCapture}
+    >
+      <svg
+        className="sky-feedback-orb-icon"
+        viewBox="0 0 24 24"
+        fill="none"
+        stroke="currentColor"
+        strokeWidth="1.8"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+        aria-hidden="true"
+        focusable="false"
+      >
+        <path d="M5 17.5 4.2 20.5l3.4-1.2H17a2.5 2.5 0 0 0 2.5-2.5V7A2.5 2.5 0 0 0 17 4.5H7A2.5 2.5 0 0 0 4.5 7v8c0 .95.2 1.8.5 2.5Z" />
+        <path d="M9 10.2h6" />
+        <path d="M9 13.8h3.8" />
+      </svg>
+      <span className="sky-feedback-orb-label">{label}</span>
+    </button>
+  );
+}
+
 export function EmbeddedPlaceholder({
   slot,
   installed,

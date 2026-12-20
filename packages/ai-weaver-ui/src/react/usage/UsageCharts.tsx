@@ -167,8 +167,19 @@ export function UsageTrendChart({
   const innerW = W - padL - padR;
   const innerH = H - padT - padB;
 
+  const hasSeriesData = useMemo(() => {
+    if (series.length === 0) return false;
+    if (effectiveView === "tokens") return series.some((p) => effectivePointTotal(p) > 0);
+    if (effectiveView === "cost") return series.some((p) => finiteNonNeg(p.estimatedCostUsd) > 0);
+    if (effectiveView === "requests") return series.some((p) => finiteNonNeg(p.requests) > 0);
+    if (effectiveView === "cache") return series.some((p) => p.cacheHitRate !== null && Number.isFinite(p.cacheHitRate));
+    return series.some(
+      (p) => (p.ttftP50Ms !== null && Number.isFinite(p.ttftP50Ms)) || (p.avgTps !== null && Number.isFinite(p.avgTps)),
+    );
+  }, [effectiveView, series]);
+
   const scale = useMemo(() => {
-    if (series.length === 0) return { maxY: 1, maxY2: 1 };
+    if (!hasSeriesData) return { maxY: 1, maxY2: 1 };
     if (effectiveView === "tokens") return { maxY: Math.max(1, ...series.map(effectivePointTotal)), maxY2: 1 };
     if (effectiveView === "cost") {
       return { maxY: Math.max(0.0001, ...series.map((p) => finiteNonNeg(p.estimatedCostUsd))), maxY2: 1 };
@@ -179,7 +190,13 @@ export function UsageTrendChart({
       maxY: Math.max(100, ...series.map((p) => finiteNonNeg(p.ttftP50Ms))),
       maxY2: Math.max(10, ...series.map((p) => finiteNonNeg(p.avgTps))),
     };
-  }, [effectiveView, series]);
+  }, [effectiveView, hasSeriesData, series]);
+
+  const yFracs = useMemo(() => {
+    const integerAxis = effectiveView === "tokens" || effectiveView === "requests";
+    if (integerAxis && scale.maxY <= 1) return [0, 1];
+    return [0, 0.5, 1];
+  }, [effectiveView, scale.maxY]);
 
   const stepW = series.length > 0 ? innerW / series.length : innerW;
   const barW = Math.max(4, Math.min(28, stepW * 0.64));
@@ -240,9 +257,9 @@ export function UsageTrendChart({
                 ttft: fmtMs(activePoint.ttftP50Ms),
                 tps: fmtTps(activePoint.avgTps),
               })
-    : series.length > 0
+    : hasSeriesData
       ? tr("shared.usage.charts.hoverHint", "悬停或点击图表柱点查看分项明细")
-      : tr("shared.usage.charts.emptyTrend", "当前筛选区间暂无趋势数据");
+      : null;
 
   return (
     <div className="sp-usage-card" data-testid="usage-trend-chart">
@@ -261,19 +278,35 @@ export function UsageTrendChart({
         )}
       </div>
 
-      <div className="sp-usage-tooltip-strip sp-mono" aria-live="polite">
-        {tooltipSummary}
-      </div>
+      {!hasSeriesData ? (
+        <div className="sp-usage-chart-empty" data-empty="true" role="status">
+          <strong className="sp-usage-chart-empty-title">
+            {tr("shared.usage.charts.emptyTrend", "当前筛选区间暂无趋势数据")}
+          </strong>
+          <p className="sp-usage-chart-empty-hint">
+            {tr(
+              "shared.usage.charts.emptyTrendGuide",
+              "发起对话或放大上方时间范围后，这里会自动绘制用量趋势。",
+            )}
+          </p>
+        </div>
+      ) : (
+        <>
+          {tooltipSummary && (
+            <div className="sp-usage-tooltip-strip sp-mono" aria-live="polite">
+              {tooltipSummary}
+            </div>
+          )}
 
-      <div className="sp-usage-svg-wrap">
-        <svg
-          className="sp-usage-svg"
-          viewBox={`0 0 ${W} ${H}`}
-          role="img"
-          aria-label={tr("shared.usage.charts.trendAria", "{title} 图表", { title: effectiveTitle })}
-          onMouseLeave={() => setHoverIdx(null)}
-        >
-          {[0, 0.5, 1].map((frac) => {
+          <div className="sp-usage-svg-wrap">
+            <svg
+              className="sp-usage-svg"
+              viewBox={`0 0 ${W} ${H}`}
+              role="img"
+              aria-label={tr("shared.usage.charts.trendAria", "{title} 图表", { title: effectiveTitle })}
+              onMouseLeave={() => setHoverIdx(null)}
+            >
+              {yFracs.map((frac) => {
             const y = padT + innerH * (1 - frac);
             return (
               <g key={frac}>
@@ -411,8 +444,10 @@ export function UsageTrendChart({
               />
             </g>
           ))}
-        </svg>
-      </div>
+            </svg>
+          </div>
+        </>
+      )}
     </div>
   );
 }

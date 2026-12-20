@@ -17,7 +17,8 @@ import { UsageDashboard } from "./usage/UsageDashboard.js";
 import { buildActiveFilterChips, buildUsageFilterOptions, UsageFilterBar } from "./usage/UsageFilterBar.js";
 import { UsageKpiGrid } from "./usage/UsageKpiGrid.js";
 import { buildUsageLedgerColumns, buildUsageLedgerQuery } from "./usage/UsageLedgerDrawer.js";
-import { shouldShowUsageNativeMetaStrip, UsageStatusBanners } from "./usage/UsageStatusBanners.js";
+import { UsageTrendChart } from "./usage/UsageCharts.js";
+import { shouldShowUsageNativeMetaStrip, UsageNativeMetaStrip, UsageStatusBanners } from "./usage/UsageStatusBanners.js";
 import type { UsageDashboardActionContext } from "./usage/types.js";
 import {
   fmtCompactTokens,
@@ -659,6 +660,61 @@ describe("shared usage UI perspective rendering", () => {
       assert.ok(!drawerTableHtml.includes('class="mono wrap"'));
       assert.ok(drawerTableHtml.includes('title="未归因"'));
       assert.ok(drawerTableHtml.includes('title="ExtremelyLongWorkspaceNameWithoutBreaksForEllipsisCheck"'));
+    } finally {
+      i18n.set(prevLocale);
+    }
+  });
+
+  it("Wave C1 Issue #10: suppresses 0->0 delta, hides 0/1/1 & hover hint on empty chart, and folds native scan diagnostics", () => {
+    const prevLocale = i18n.get();
+    try {
+      i18n.set("zh-CN");
+      assert.equal(fmtDelta(0, 0), null, "0->0 delta must return null instead of 0%");
+      assert.deepEqual(fmtDelta(10, 0), { text: "新增", dir: "up" }, "prev=0 with positive cur returns 新增");
+      assert.deepEqual(fmtDelta(120, 100), { text: "+20.0%", dir: "up" });
+
+      const emptyChartHtml = renderToStaticMarkup(
+        createElement(UsageTrendChart, {
+          series: [
+            {
+              key: "2026-12-20",
+              label: "12-20",
+              requests: 0,
+              errors: 0,
+              freshInputTokens: 0,
+              cacheReadTokens: 0,
+              cacheWriteTokens: 0,
+              visibleOutputTokens: 0,
+              reasoningTokens: 0,
+              totalTokens: 0,
+              estimatedCostUsd: 0,
+              cacheHitRate: null,
+              ttftP50Ms: null,
+              avgTps: null,
+            },
+          ],
+          view: "requests",
+        }),
+      );
+      assert.ok(emptyChartHtml.includes("sp-usage-chart-empty"), "empty chart must render quiet empty placeholder");
+      assert.ok(!emptyChartHtml.includes("悬停柱子查看"), "empty chart must hide hover hint");
+      assert.ok(!emptyChartHtml.includes("<svg"), "empty chart must not render misleading 0/1/1 axis SVG");
+
+      const nativeHtml = renderToStaticMarkup(
+        createElement(UsageNativeMetaStrip, {
+          effectiveSource: "all",
+          nativeMeta: {
+            filesScanned: 0,
+            cacheHit: true,
+            scanDurationMs: 12,
+            dedupedNativeCount: 0,
+            targets: { claude: { files: 4, records: 20 } },
+          },
+        }),
+      );
+      assert.ok(nativeHtml.includes('class="sp-usage-native-details"'), "native scan diagnostics must be collapsed inside <details>");
+      assert.ok(!nativeHtml.includes("<details open"), "native scan details must be closed by default");
+      assert.ok(nativeHtml.includes("本地日志索引详情"));
     } finally {
       i18n.set(prevLocale);
     }

@@ -1263,7 +1263,7 @@ describe("QuickDeriveIdentityDialog & useModelAndEffortData React behavior", () 
           );
         });
         assert.equal(
-          document.body.textContent.includes("已自动沿用万径通模型配置"),
+          document.body.textContent.includes("已自动沿用网关模型配置"),
           false,
           "static fallback estimate must never claim Gate of AI model configuration",
         );
@@ -1281,7 +1281,7 @@ describe("QuickDeriveIdentityDialog & useModelAndEffortData React behavior", () 
             />,
           );
         });
-        assert.match(document.body.textContent, /已自动沿用万径通模型配置（320K）/);
+        assert.match(document.body.textContent, /已自动沿用网关模型配置（320K）/);
       } finally {
         await act(async () => {
           root.unmount();

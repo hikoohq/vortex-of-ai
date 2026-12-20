@@ -493,6 +493,71 @@
   border: 1px solid var(--sp-line-strong);
 }
 
+/* Bottom-right floating feedback shortcut orb inside #work-area (always clears the right bookmark rail). */
+.sky-feedback-orb {
+  position: absolute;
+  right: 16px;
+  bottom: 16px;
+  z-index: var(--sp-z-controls);
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 36px;
+  padding: 0 13px 0 11px;
+  border: 1px solid var(--sp-line-gold, var(--sp-line-strong));
+  border-radius: 999px;
+  background: var(--sp-paper-raised);
+  color: var(--sp-ink);
+  box-shadow: var(--sp-shadow-floating, var(--sp-shadow-pop));
+  font: inherit;
+  font-size: var(--sp-text-data-small);
+  font-weight: 600;
+  line-height: 1;
+  cursor: pointer;
+  transition:
+    transform 150ms var(--sp-ease-out-fast, cubic-bezier(0.23, 1, 0.32, 1)),
+    border-color 140ms ease,
+    background-color 140ms ease,
+    color 140ms ease,
+    box-shadow 140ms ease,
+    opacity 140ms ease;
+}
+
+.sky-feedback-orb-icon {
+  width: 16px;
+  height: 16px;
+  flex: none;
+  color: var(--sp-seal, var(--sp-gold));
+  pointer-events: none;
+}
+
+.sky-feedback-orb-label {
+  white-space: nowrap;
+  pointer-events: none;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .sky-feedback-orb:hover:not(:disabled) {
+    border-color: var(--sp-gold);
+    background: var(--sp-raised-hover);
+    transform: translateY(-1px);
+  }
+}
+
+.sky-feedback-orb:active:not(:disabled) {
+  transform: scale(0.97);
+}
+
+.sky-feedback-orb:focus-visible {
+  outline: 2px solid var(--sp-focus);
+  outline-offset: 2px;
+}
+
+.sky-feedback-orb:disabled {
+  opacity: 0.7;
+  cursor: progress;
+}
+
 @container hikoo-fb (max-width: 640px) {
   .hikoo-fb-row-split {
     grid-template-columns: minmax(0, 1fr);
@@ -515,19 +580,25 @@
 
 @media (prefers-reduced-motion: reduce) {
   .hikoo-fb-pill-btn,
-  .hikoo-fb-public-toggle {
+  .hikoo-fb-public-toggle,
+  .sky-feedback-orb {
     transition: none;
   }
-  .hikoo-fb-pill-btn:active {
+  .hikoo-fb-pill-btn:active,
+  .sky-feedback-orb:hover:not(:disabled),
+  .sky-feedback-orb:active:not(:disabled) {
     transform: none;
   }
 }
 
 :root[data-sp-reduced-motion="true"] .hikoo-fb-pill-btn,
-:root[data-sp-reduced-motion="true"] .hikoo-fb-public-toggle {
+:root[data-sp-reduced-motion="true"] .hikoo-fb-public-toggle,
+:root[data-sp-reduced-motion="true"] .sky-feedback-orb {
   transition: none;
 }
 
-:root[data-sp-reduced-motion="true"] .hikoo-fb-pill-btn:active {
+:root[data-sp-reduced-motion="true"] .hikoo-fb-pill-btn:active,
+:root[data-sp-reduced-motion="true"] .sky-feedback-orb:hover:not(:disabled),
+:root[data-sp-reduced-motion="true"] .sky-feedback-orb:active:not(:disabled) {
   transform: none;
 }

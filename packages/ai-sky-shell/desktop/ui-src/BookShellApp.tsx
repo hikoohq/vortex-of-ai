@@ -68,7 +68,7 @@ import {
   type CredentialsFocusRequest,
   type SettingsTabId,
 } from "./SettingsView.js";
-import { EmbeddedPlaceholder, useSkyChrome } from "./skyChrome.js";
+import { EmbeddedPlaceholder, FloatingFeedbackOrb, useSkyChrome } from "./skyChrome.js";
 import { isDockManagedTerminal, TerminalDock, type TerminalDockSummary } from "./TerminalDock.js";
 import {
   SHELL_SLOTS,
@@ -148,6 +148,8 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
     seq: number;
     payload: FeedbackPrefillPayload;
   } | null>(null);
+  const [feedbackOrbCapturing, setFeedbackOrbCapturing] = useState(false);
+  const feedbackOrbBusyRef = useRef(false);
   const [settingsTab, setSettingsTab] = useState<SettingsTabId>("general");
   const [cliRunningCount, setCliRunningCount] = useState(0);
   const [cliFocusTerminalId, setCliFocusTerminalId] = useState<string | null>(null);
@@ -954,6 +956,26 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
     handleGotoPage(target);
   }, [handleGotoPage]);
 
+  const handleCaptureFeedbackOrb = useCallback(async () => {
+    if (!bridge || feedbackOrbBusyRef.current || activePageRef.current === "feedback") return;
+    feedbackOrbBusyRef.current = true;
+    setFeedbackOrbCapturing(true);
+    try {
+      const origin = normalizeOriginPageId(activePageRef.current);
+      if (typeof bridge.feedbackCaptureAndOpen === "function") {
+        await bridge.feedbackCaptureAndOpen(origin);
+      } else {
+        await bridge.invoke("shell.feedback.captureAndOpen", { originPageId: origin });
+      }
+    } catch {
+      // Fallback: open the feedback page even if screenshot capture is unavailable.
+      handleGotoPage("feedback");
+    } finally {
+      feedbackOrbBusyRef.current = false;
+      setFeedbackOrbCapturing(false);
+    }
+  }, [bridge, handleGotoPage]);
+
   const handleRecapturePreviousPage = useCallback(async () => {
     if (!bridge) return;
     const candidate = lastOriginPageRef.current;
@@ -1324,6 +1346,11 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
     return Boolean(pathSlot && isSlotInstalled(pathSlot, tools));
   }, [tools]);
 
+  const gateInstalled = useMemo(() => {
+    const gateSlot = slotForPageId("plugin-hikoo-gate-of-ai");
+    return Boolean(gateSlot && isSlotInstalled(gateSlot, tools));
+  }, [tools]);
+
   useEffect(() => {
     const activeDots = new Set<string>();
     if (blockingDots.path) {
@@ -1501,6 +1528,12 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
               onTabChange={setSettingsTab}
               pathInstalled={pathInstalled}
               onOpenPath={() => handleGotoPage("plugin-hikoo-path-of-ai")}
+              gateInstalled={gateInstalled}
+              onOpenGateProxy={() =>
+                gateInstalled
+                  ? handleGotoPage("plugin-hikoo-gate-of-ai", { tab: "proxy" })
+                  : handleOpenMarketInstalled()
+              }
               onHarnessChanged={() => {
                 scheduleRefresh({ resources: true }, true);
                 void syncBlockingDots();
@@ -1567,6 +1600,18 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
             staleSlot,
           );
         })}
+
+      {slots?.workArea &&
+        preferences.feedbackOrb !== false &&
+        activePageId !== "feedback" &&
+        createPortal(
+          <FloatingFeedbackOrb
+            visible
+            capturing={feedbackOrbCapturing}
+            onCapture={() => void handleCaptureFeedbackOrb()}
+          />,
+          slots.workArea,
+        )}
 
       {slots?.workArea &&
         updateBanner &&
