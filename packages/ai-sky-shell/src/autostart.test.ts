@@ -633,9 +633,11 @@ test("ensure cleans up residual same-home LaunchAgents (including symlink aliase
   const labelFor = (path: string) => "com.hikoohq.throne." + createHash("sha256").update(path).digest("hex").slice(0, 12);
   const currentLabel = labelFor(defaultHome);
   const aliasLabel = labelFor(aliasHome);
+  const liveAliasLabel = labelFor(aliasHome + "/./.");
   const failedLabel = labelFor(aliasHome + "/.");
   const otherLabel = labelFor(otherHome);
   assert.notEqual(aliasLabel, currentLabel);
+  assert.notEqual(liveAliasLabel, currentLabel);
   assert.notEqual(failedLabel, currentLabel);
 
   const writePlist = async (label: string, homePath: string) => {
@@ -648,8 +650,12 @@ test("ensure cleans up residual same-home LaunchAgents (including symlink aliase
   };
 
   const aliasPlist = await writePlist(aliasLabel, aliasHome);
+  const liveAliasPlist = await writePlist(liveAliasLabel, aliasHome);
   const failedPlist = await writePlist(failedLabel, aliasHome);
   const otherPlist = await writePlist(otherLabel, otherHome);
+  const livePid = 7788;
+  await mkdir(join(defaultHome, "runtime"), { recursive: true });
+  await writeFile(join(defaultHome, "runtime", "daemon.lock"), JSON.stringify({ pid: livePid, token: "live" }));
 
   const prevVersion = process.env.HIKOO_APP_VERSION;
   process.env.HIKOO_APP_VERSION = "0.1.2";
@@ -662,7 +668,9 @@ test("ensure cleans up residual same-home LaunchAgents (including symlink aliase
   const command = t.mock.fn(async (file: string, args: string[]) => {
     if (file === "plutil") return promisify(execFile)(file, args);
     const action = args[0];
-    if (action === "list") return { stdout: "" };
+    if (action === "list") {
+      return { stdout: args[1] === liveAliasLabel ? `  "PID" = ${livePid};` : "" };
+    }
     if (action === "bootout") {
       const targetLabel = args[1]!.split("/").at(-1)!;
       events.push(`bootout:${targetLabel}`);
@@ -677,13 +685,16 @@ test("ensure cleans up residual same-home LaunchAgents (including symlink aliase
   });
 
   const startup = new DesktopAutostart(defaultHome, "/Applications/Hikoo/Hikoo.app/Contents/MacOS/Hikoo", command, "darwin", {
-    isProcessAlive: () => false,
+    isProcessAlive: (pid) => pid === livePid,
   });
   await startup.ensure();
 
   // Residual alias pointing to defaultHome is booted out and deleted before bootstrap.
   assert.ok(events.includes(`bootout:${aliasLabel}`));
   assert.ok(events.includes(`bootout:${failedLabel}`));
+  // Residual label currently holding live daemon.lock must NOT be booted out or deleted.
+  assert.equal(events.includes(`bootout:${liveAliasLabel}`), false);
+  await access(liveAliasPlist);
   assert.equal(events.includes(`bootout:${otherLabel}`), false);
   const currentPlist = join(agents, currentLabel + ".plist");
   assert.ok(events.indexOf(`bootout:${aliasLabel}`) < events.indexOf(`bootstrap:${currentPlist}`));

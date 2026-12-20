@@ -1,6 +1,6 @@
-import type { NativeImage, nativeImage } from "electron";
+import type { NativeImage } from "electron";
 
-export const MAX_CAPTURE_EDGE = 1600;
+const MAX_CAPTURE_EDGE = 1600;
 const CAPTURE_JPEG_QUALITY = 82;
 
 export const CAPTURE_PAGE_TIMEOUT_MS = 280;
@@ -59,29 +59,38 @@ export const sharedCaptureGate = createCaptureGate({
   onTimeout: (ms) => console.warn(`${new Date().toISOString()} [WARN] [shell] capturePage missed ${ms} ms; captures paused for ${CAPTURE_COOLDOWN_MS} ms`),
 });
 
-export function createCaptureEncoder(_factory?: Pick<typeof nativeImage, "createFromBuffer">) {
+export function createCaptureEncoder() {
   return (image: NativeImage): string => {
     let target = image;
+    let width = 0;
+    let height = 0;
     if (typeof image.getSize === "function" && typeof image.resize === "function") {
-      const rawFactors = image.getScaleFactors?.() ?? [];
-      const scaleFactor = rawFactors.reduce((max, f) => (Number.isFinite(f) && f > max ? f : max), 1);
-      const physical = image.getSize(scaleFactor);
-      if (physical.width > 0 && physical.height > 0) {
-        let width = Math.max(1, Math.round(physical.width / scaleFactor));
-        let height = Math.max(1, Math.round(physical.height / scaleFactor));
+      // Electron's NativeImage.getSize() returns logical DIP dimensions.
+      const dip = image.getSize();
+      if (dip.width > 0 && dip.height > 0) {
+        width = dip.width;
+        height = dip.height;
         const longest = Math.max(width, height);
         if (longest > MAX_CAPTURE_EDGE) {
           const ratio = MAX_CAPTURE_EDGE / longest;
           width = Math.max(1, Math.round(width * ratio));
           height = Math.max(1, Math.round(height * ratio));
         }
-        if (physical.width > width || physical.height > height) {
+        const rawFactors = image.getScaleFactors?.() ?? [];
+        const scaleFactor = rawFactors.reduce((max, f) => (Number.isFinite(f) && f > max ? f : max), 1);
+        if (scaleFactor > 1 || dip.width > width || dip.height > height) {
           target = image.resize({ width, height, quality: "good" });
         }
       }
     }
     if (typeof target.toJPEG === "function") {
-      const jpeg = target.toJPEG(CAPTURE_JPEG_QUALITY);
+      let jpeg = target.toJPEG(CAPTURE_JPEG_QUALITY);
+      // On 2x-only NativeImage, resize() to the exact DIP size is a no-op in Electron so toJPEG()
+      // sees no 1x representation and returns an empty buffer; nudging by 1px forces 1x materialization.
+      if (jpeg.length === 0 && width > 1 && height > 1 && typeof image.resize === "function") {
+        target = image.resize({ width: width - 1, height: height - 1, quality: "good" });
+        jpeg = target.toJPEG(CAPTURE_JPEG_QUALITY);
+      }
       if (jpeg.length > 0) return "data:image/jpeg;base64," + jpeg.toString("base64");
     }
     return target.toDataURL();

@@ -270,7 +270,6 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
   const refreshTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const lastPageTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [serviceOffline, setServiceOffline] = useState(false);
-  const mountedRef = useRef(true);
   const refreshInFlightRef = useRef(false);
   const queuedScopeRef = useRef<{ tools: boolean; resources: boolean; inventory: boolean; manual: boolean }>({
     tools: false,
@@ -925,7 +924,6 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
 
   const scheduleRefresh = useCallback(
     (scope: Partial<{ tools: boolean; resources: boolean; inventory: boolean; manual?: boolean }>, immediate = false) => {
-      if (!mountedRef.current) return;
       if (immediate) {
         if (refreshTimerRef.current) {
           clearTimeout(refreshTimerRef.current);
@@ -943,16 +941,10 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
         void runRefresh(merged);
         return;
       }
-      if (refreshInFlightRef.current) {
-        queuedScopeRef.current.tools ||= Boolean(scope.tools);
-        queuedScopeRef.current.resources ||= Boolean(scope.resources);
-        queuedScopeRef.current.inventory ||= Boolean(scope.inventory);
-        return;
-      }
       pendingDebounceRef.current.tools ||= Boolean(scope.tools);
       pendingDebounceRef.current.resources ||= Boolean(scope.resources);
       pendingDebounceRef.current.inventory ||= Boolean(scope.inventory);
-      if (refreshTimerRef.current) clearTimeout(refreshTimerRef.current);
+      if (refreshTimerRef.current) return;
       refreshTimerRef.current = setTimeout(() => {
         refreshTimerRef.current = null;
         const next = { ...pendingDebounceRef.current };
@@ -979,10 +971,8 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
   };
 
   useEffect(() => {
-    mountedRef.current = true;
     refresh();
     return () => {
-      mountedRef.current = false;
       if (refreshTimerRef.current) {
         clearTimeout(refreshTimerRef.current);
         refreshTimerRef.current = null;
@@ -1392,6 +1382,11 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
     }
   });
   useUiEvent("throne.plugin.updated", () => {
+    const onInventoryPage = activePageRef.current === "catalog" || activePageRef.current === "market";
+    if (!onInventoryPage) dirtyFlagsRef.current.inventory = true;
+    scheduleRefresh({ tools: true, inventory: onInventoryPage });
+  });
+  useUiEvent("throne.registry.changed", () => {
     const onInventoryPage = activePageRef.current === "catalog" || activePageRef.current === "market";
     if (!onInventoryPage) dirtyFlagsRef.current.inventory = true;
     scheduleRefresh({ tools: true, inventory: onInventoryPage });

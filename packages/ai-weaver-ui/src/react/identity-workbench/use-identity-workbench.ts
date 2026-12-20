@@ -121,6 +121,8 @@ const RELEVANT_OPENDATA_KINDS = new Set([
 ]);
 
 const SELF_EVENT_TTL_MS = 1500;
+const SELF_WATCH_ECHO_TTL_MS = 400;
+const SELF_TAG_FILE_ECHO_TTL_MS = 500;
 
 type OpenDataChangedPayload = {
   kind?: string;
@@ -128,10 +130,10 @@ type OpenDataChangedPayload = {
   id?: string;
 };
 
-function markSelfToken(map: Map<string, number[]>, key: string): void {
+function markSelfToken(map: Map<string, number[]>, key: string, ttlMs = SELF_EVENT_TTL_MS): void {
   const now = Date.now();
   const list = (map.get(key) ?? []).filter((exp) => exp > now);
-  list.push(now + SELF_EVENT_TTL_MS);
+  list.push(now + ttlMs);
   map.set(key, list);
 }
 
@@ -193,7 +195,7 @@ export function useIdentityWorkbenchController(options: {
   active?: boolean;
   initialRef?: CoreIdentityRef | null;
   refreshKey?: number;
-  onChanged?: () => void;
+  onChanged?: (change?: { savedIdentity?: IdentityWorkbenchItem }) => void;
 }) {
   const { active = true, initialRef, refreshKey = 0, onChanged } = options;
   const bridge = useUiBridge();
@@ -592,24 +594,17 @@ export function useIdentityWorkbenchController(options: {
   }, [loadAll]);
 
   useUiEvent<OpenDataChangedPayload>("opendata.changed", (payload) => {
-    if (payload?.kind === "user-tags") {
-      if (
-        payload.resourceKind === "identity" &&
-        payload.id &&
-        consumeSelfToken(selfEventsRef.current, `user-tags:identity:${payload.id}`)
-      ) {
-        return;
-      }
-      scheduleRefresh();
-      return;
-    }
-    if (
-      payload?.kind === "identity" &&
-      payload.id &&
-      consumeSelfToken(selfEventsRef.current, `identity:${payload.id}`)
-    ) {
-      return;
-    }
+    const selfKey =
+      payload?.kind === "identity" && payload.id
+        ? `identity:${payload.id}`
+        : payload?.kind === "user-tags"
+          ? payload.resourceKind === "identity" && payload.id
+            ? `user-tags:identity:${payload.id}`
+            : !payload.resourceKind && !payload.id
+              ? "user-tags:file"
+              : ""
+          : "";
+    if (selfKey && consumeSelfToken(selfEventsRef.current, selfKey)) return;
     if (payload?.kind && !RELEVANT_OPENDATA_KINDS.has(payload.kind)) return;
     scheduleRefresh();
   });
@@ -823,14 +818,11 @@ export function useIdentityWorkbenchController(options: {
       const tagTokenKey = payload.userTags !== undefined ? `user-tags:identity:${identityId}` : "";
       markSelfToken(selfEventsRef.current, identityTokenKey);
       if (tagTokenKey) markSelfToken(selfEventsRef.current, tagTokenKey);
-      let savedRaw: CoreIdentityItem;
-      try {
-        savedRaw = await bridge.invoke<CoreIdentityItem>("core.identities.save", { ...payload });
-      } catch (saveError) {
-        consumeSelfToken(selfEventsRef.current, identityTokenKey);
-        if (tagTokenKey) consumeSelfToken(selfEventsRef.current, tagTokenKey);
-        throw saveError;
-      }
+      const savedRaw = await bridge.invoke<CoreIdentityItem>("core.identities.save", { ...payload });
+      // Invalidate any slower pre-save loadAll() and absorb fs.watch / user-tags.json poll echoes from this write.
+      loadSeqRef.current += 1;
+      markSelfToken(selfEventsRef.current, identityTokenKey, SELF_WATCH_ECHO_TTL_MS);
+      if (tagTokenKey) markSelfToken(selfEventsRef.current, "user-tags:file", SELF_TAG_FILE_ECHO_TTL_MS);
       const saved = normalizeWorkbenchItem(savedRaw);
       setIdentities((prev) =>
         prev.map((item) => (identityRefKey(item.ref) === identityRefKey(saved.ref) ? saved : item)),
@@ -858,7 +850,7 @@ export function useIdentityWorkbenchController(options: {
           }),
         });
       }
-      onChanged?.();
+      onChanged?.({ savedIdentity: saved });
     } catch (error) {
       const stillViewingSame =
         selectionRef.current?.kind === "derived" && selectionRef.current.identityId === identityId;

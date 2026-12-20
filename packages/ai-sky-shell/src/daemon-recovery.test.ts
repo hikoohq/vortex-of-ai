@@ -5,12 +5,12 @@ import { once } from "node:events";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
-import { ThroneClient, protocolMajor, servicePaths, startThroneDaemon } from "@hikoo-core/ai-throne-runtime";
+import { protocolMajor, servicePaths } from "@hikoo-core/ai-throne-runtime";
 import {
-  gracefulShutdownAndRecoverDaemon,
+  inspectDaemonProtocol,
   inspectDaemonProcess,
-  inspectNewerDaemonRecovery,
   parseDarwinProcess,
+  readDaemonLockIdentity,
   recoverIncompatibleDaemon,
   shutdownDaemonAndManagedService,
   type RecoverIncompatibleDaemonOptions,
@@ -281,101 +281,40 @@ test("macOS parses real ps output for the current process", { skip: process.plat
   }
 });
 
-test("DAEMON_VERSION_NEWER downgrade switch runs control shutdown, bootout, cleanup, and reconnects as older version", async t => {
-  const root = await mkdtemp(join(tmpdir(), "hr-switch-"));
-  const oldPrivate = process.env.HIKOO_PRIVATE_HOME;
-  process.env.HIKOO_PRIVATE_HOME = join(root, "p");
-  t.after(async () => {
-    if (oldPrivate === undefined) delete process.env.HIKOO_PRIVATE_HOME;
-    else process.env.HIKOO_PRIVATE_HOME = oldPrivate;
-    await rm(root, { recursive: true, force: true });
-  });
-  const home = join(root, "home");
-
-  const newer = await startThroneDaemon({ home, version: "0.1.2" });
-  assert.ok(newer, "expected 0.1.2 daemon to start");
-  t.after(async () => { await newer.stop().catch(() => {}); });
-
-  await assert.rejects(
-    ThroneClient.connect({ home, role: "shell", existingOnly: true, expectedVersion: "0.1.1" }),
-    (error: { details?: { code?: string; daemonVersion?: string; expectedVersion?: string } }) =>
-      error?.details?.code === "DAEMON_VERSION_NEWER" &&
-      error.details.daemonVersion === "0.1.2" &&
-      error.details.expectedVersion === "0.1.1",
-  );
-
-  const inspection = await inspectNewerDaemonRecovery(home);
-  assert.deepEqual(inspection, {
-    allowSwitch: true,
-    protocolMismatch: false,
-    protocol: protocolMajor,
-    daemonVersion: "0.1.2",
-  });
-
-  const order: string[] = [];
-  const recovery = await gracefulShutdownAndRecoverDaemon({
-    home,
-    connectControl: async (targetHome) => {
-      order.push("connect-control");
-      const control = await ThroneClient.connect({ home: targetHome, role: "control", existingOnly: true });
-      return {
-        request: async (method, params, timeoutMs, opts) => {
-          order.push(`ipc:${method}`);
-          return control.request(method, params, timeoutMs, opts);
-        },
-        close: () => {
-          order.push("close-control");
-          control.close();
-        },
-      };
-    },
-    stopManagedService: async () => {
-      order.push("bootout");
-      return true;
-    },
-  });
-  assert.equal(recovery.status, "cleaned-stale", recovery.reason);
-  assert.deepEqual(order, ["connect-control", "ipc:daemon.shutdown", "close-control", "bootout"]);
-
-  const older = await startThroneDaemon({ home, version: "0.1.1" });
-  assert.ok(older, "expected 0.1.1 daemon to start");
-  t.after(async () => { await older.stop().catch(() => {}); });
-  const client = await ThroneClient.connect({ home, role: "shell", existingOnly: true, expectedVersion: "0.1.1" });
-  t.after(() => client.close());
-  const status = await client.request<{ version?: string }>("daemon.status");
-  assert.equal(status.version, "0.1.1");
-});
-
-test("cross-protocolMajor newer daemon refuses downgrade switch without IPC or bootout", async t => {
+test("recoverIncompatibleDaemon aborts with instance-changed when a replacement daemon takes over daemon.lock", async t => {
   const { paths, options, events } = await fixture(t, {
-    lock: { pid },
-    discovery: { protocol: protocolMajor + 1, version: "0.2.0", pid },
+    lock: { pid: pid + 10, token: "replacement-b" },
+    discovery: { protocol: protocolMajor, version: "0.1.3", pid: pid + 10 },
   });
-  const inspection = await inspectNewerDaemonRecovery(options.home);
-  assert.deepEqual(inspection, {
-    allowSwitch: false,
-    protocolMismatch: true,
-    protocol: protocolMajor + 1,
-    daemonVersion: "0.2.0",
-  });
-
-  let controlCalled = false;
-  const result = await gracefulShutdownAndRecoverDaemon({
+  const result = await recoverIncompatibleDaemon({
     ...options,
-    connectControl: async () => {
-      controlCalled = true;
-      throw Error("must not connect to cross-protocol daemon");
-    },
+    expectedLock: { pid, token: "original-a" },
   });
-  assert.equal(result.status, "refused");
-  assert.match(result.reason ?? "", /协议主版本不兼容/);
-  assert.equal(controlCalled, false);
+  assert.equal(result.status, "instance-changed");
+  assert.deepEqual(result.stoppedPids, []);
   assert.deepEqual(events, []);
+  await access(paths.lock);
   await access(paths.discovery);
+  assert.deepEqual(await readDaemonLockIdentity(options.home), { pid: pid + 10, token: "replacement-b" });
 });
 
-test("full tray shutdown sends daemon.shutdown, waits for lock release, runs bootout, and preserves autostart preference", async t => {
-  const { root, paths } = await fixture(t, { lock: { pid, token: "tok-1" } });
+test("inspectDaemonProtocol flags higher protocol regardless of version field while permitting same/older protocol", async t => {
+  for (const [discovery, expectedHigher] of [
+    [{ protocol: protocolMajor + 1, version: "0.2.0", pid }, true],
+    [{ protocol: protocolMajor + 1, version: "0.1.3", pid }, true],
+    [{ protocol: protocolMajor + 1, pid }, true],
+    [{ protocol: protocolMajor, version: "0.1.2", pid }, false],
+    [{ protocol: protocolMajor - 1, version: "0.1.0", pid }, false],
+  ] as const) {
+    const { options } = await fixture(t, { lock: { pid }, discovery });
+    const inspected = await inspectDaemonProtocol(options.home);
+    assert.equal(inspected.higherProtocol, expectedHigher);
+    assert.equal(inspected.protocol, discovery.protocol);
+  }
+});
+
+test("full tray shutdown sends daemon.shutdown, runs bootout, surfaces stopManagedService failures, and preserves autostart preference", async t => {
+  const { paths } = await fixture(t, { lock: { pid, token: "tok-1" } });
   const autostartFile = join(paths.home, "desktop", "autostart.json");
   await writeFile(autostartFile, JSON.stringify({ enabled: true })).catch(async () => {
     const { mkdir } = await import("node:fs/promises");
@@ -384,12 +323,10 @@ test("full tray shutdown sends daemon.shutdown, waits for lock release, runs boo
   });
 
   const steps: string[] = [];
-  const res = await shutdownDaemonAndManagedService({
-    lockFile: paths.lock,
+  const ok = await shutdownDaemonAndManagedService({
     client: {
       request: async <T = unknown>(method: string): Promise<T> => {
         steps.push(`ipc:${method}`);
-        await rm(paths.lock, { force: true });
         return true as T;
       },
       close: () => {
@@ -400,11 +337,18 @@ test("full tray shutdown sends daemon.shutdown, waits for lock release, runs boo
       steps.push("bootout");
       return true;
     },
-    lockTimeoutMs: 1_000,
   });
-
-  assert.deepEqual(res, { lockReleased: true, stoppedManaged: true });
+  assert.deepEqual(ok, {});
   assert.deepEqual(steps, ["ipc:daemon.shutdown", "close", "bootout"]);
   assert.deepEqual(JSON.parse(await readFile(autostartFile, "utf8")), { enabled: true });
-  void root;
+
+  const failed = await shutdownDaemonAndManagedService({
+    client: {
+      request: async () => { throw Error("ipc closed"); },
+      close: () => {},
+    },
+    stopManagedService: async () => { throw Error("launchctl bootout failed"); },
+  });
+  assert.equal(failed.shutdownError, "ipc closed");
+  assert.equal(failed.stopManagedError, "launchctl bootout failed");
 });

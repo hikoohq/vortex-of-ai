@@ -374,7 +374,7 @@ export async function launchSkyShell(
 
   if (!app.isReady()) prepareSkyProtocol(protocol);
   await app.whenReady();
-  const encodeCapture = createCaptureEncoder(electron.nativeImage);
+  const encodeCapture = createCaptureEncoder();
 
   const dataDir = resolve(options.userDataDir ?? app.getPath("userData"));
   const preferences = options.preferences ?? new PreferencesStore({

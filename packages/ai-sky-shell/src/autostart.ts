@@ -369,6 +369,9 @@ export class DesktopAutostart {
         const resolvedHome = rawHome === this.home ? selfHome : await canonical(rawHome);
         if (resolvedHome !== selfHome) continue;
         const loaded = await this.listLaunchAgent(otherLabel).catch(() => undefined);
+        const lockPid = loaded?.pid !== undefined ? await this.readRuntimePid("daemon.lock") : undefined;
+        const alive = this.options.isProcessAlive ?? isProcessAlive;
+        if (loaded?.pid !== undefined && lockPid === loaded.pid && alive(loaded.pid)) continue;
         const booted = await this.bootout(otherLabel);
         if (booted && loaded?.pid !== undefined) await this.waitForStoppedDaemon(loaded.pid);
         if (await checkedAgentsDir() !== directory) return;

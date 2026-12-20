@@ -18,11 +18,11 @@ if (process.argv.includes("--throne-service")) {
     DesktopAutostart,
     dismissRelocatePrompt,
     formatMacosRelocateError,
-    gracefulShutdownAndRecoverDaemon,
+    inspectDaemonProtocol,
     inspectMacosAppLocation,
-    inspectNewerDaemonRecovery,
     isRelocatePromptDismissed,
     launchSkyDesktop,
+    readDaemonLockIdentity,
     recoverIncompatibleDaemon,
     relocateMacosAppToFamilyDir,
     shutdownDaemonAndManagedService,
@@ -107,14 +107,25 @@ if (process.argv.includes("--throne-service")) {
     if (shuttingDownAll) return;
     shuttingDownAll = true;
     quitting = true;
-    try {
-      await shutdownDaemonAndManagedService({
-        lockFile,
-        client,
-        ...(startup && app.isPackaged ? { stopManagedService: () => startup.stopManagedService() } : {}),
+    const result = await shutdownDaemonAndManagedService({
+      client,
+      ...(startup ? { stopManagedService: () => startup.stopManagedService() } : {}),
+    });
+    const failure = result.stopManagedError || (!startup ? result.shutdownError : undefined);
+    if (failure) {
+      shuttingDownAll = false;
+      quitting = false;
+      const { response } = await dialog.showMessageBox({
+        type: "warning",
+        title: appName,
+        message: "未能完全停止后台服务",
+        detail: `${failure}\n\n为避免后台服务继续驻留，请点击「重试停止」或手动处理后再退出。`,
+        buttons: ["重试停止", "取消"],
+        defaultId: 0,
+        cancelId: 1,
       });
-    } catch (error) {
-      console.error("[sky:desktop] Could not shut down daemon cleanly:", error);
+      if (response === 0) void performFullShutdown();
+      return;
     }
     tray?.destroy();
     app.quit();
@@ -342,76 +353,68 @@ if (process.argv.includes("--throne-service")) {
   async function recoverAndReconnectThrone(connectionOptions, initialError) {
     if (isolated || background) throw initialError;
     const logDir = await resolveLogDirectory();
-    const newerDaemon = isDaemonVersionNewer(initialError);
-    let newerInspection;
-    if (newerDaemon) {
-      newerInspection = await inspectNewerDaemonRecovery(home);
-      if (newerInspection.protocolMismatch) {
+    let activeError = initialError;
+    let stoppedManaged = false;
+    const managedHelper = startup ?? new DesktopAutostart(home, process.execPath);
+    const stopManagedService = async () => {
+      const stopped = await managedHelper.stopManagedService();
+      if (stopped) stoppedManaged = true;
+      return stopped;
+    };
+
+    while (true) {
+      const proto = await inspectDaemonProtocol(home);
+      if (proto.higherProtocol) {
         const blockedLines = [
-          "检测到跨主协议版本的 Hikoo 后台服务正在运行，无法自动降级切换。",
+          "检测到更高主协议版本的 Hikoo 后台服务正在运行，无法自动降级或重启切换。",
           "请使用新版 Hikoo 打开；如确认需要处理，请先彻底退出新版 Hikoo 与后台服务。",
           "",
           `当前数据目录：${home}`,
           ...(logDir ? ["", `启动日志目录：${logDir}`] : []),
         ];
-        while (true) {
-          const buttons = logDir ? ["退出", "打开日志目录"] : ["退出"];
-          const { response } = await dialog.showMessageBox({
-            type: "error",
-            title: appName,
-            message: "正在运行的 Hikoo 后台服务版本过高（协议不兼容）",
-            detail: blockedLines.join("\n"),
-            buttons,
-            defaultId: 0,
-            cancelId: 0,
-          });
-          if (logDir && response === 1) {
-            await shell.openPath(logDir).catch(() => {});
-            continue;
-          }
-          quitting = true;
-          app.exit(1);
-          return undefined;
+        const buttons = logDir ? ["退出", "打开日志目录"] : ["退出"];
+        const { response } = await dialog.showMessageBox({
+          type: "error",
+          title: appName,
+          message: "正在运行的 Hikoo 后台服务版本过高（协议不兼容）",
+          detail: blockedLines.join("\n"),
+          buttons,
+          defaultId: 0,
+          cancelId: 0,
+        });
+        if (logDir && response === 1) {
+          await shell.openPath(logDir).catch(() => {});
+          continue;
         }
+        quitting = true;
+        app.exit(1);
+        return undefined;
       }
-    }
 
-    const runningVersion =
-      (isVortexError(initialError) && typeof initialError.details?.daemonVersion === "string"
-        ? initialError.details.daemonVersion
-        : undefined) ||
-      newerInspection?.daemonVersion ||
-      "更高版本";
-    const currentVersion =
-      (isVortexError(initialError) && typeof initialError.details?.expectedVersion === "string"
-        ? initialError.details.expectedVersion
-        : undefined) ||
-      appVersion ||
-      "当前版本";
-    const primaryLabel = newerDaemon ? "停止当前后台服务并切换为此版本" : "一键重启后台服务并重试";
-    const dialogMessage = newerDaemon
-      ? "正在运行的 Hikoo 后台服务版本更高"
-      : "检测到不兼容的 Hikoo 后台服务正在运行";
-    const detailLines = newerDaemon
-      ? [
-          `当前后台服务版本（v${runningVersion}）高于此应用版本（v${currentVersion}）。`,
-          "您可以改用新版 Hikoo 打开；或点击「停止当前后台服务并切换为此版本」，先优雅退出并卸载旧后台服务，再切换为当前版本启动。",
-          "",
-          `当前数据目录：${home}`,
-          ...(logDir ? ["", `启动日志目录：${logDir}`] : []),
-        ]
-      : [
-          initialError instanceof Error ? initialError.message : String(initialError),
-          "",
-          `当前数据目录：${home}`,
-          "点击「一键重启后台服务并重试」后，Hikoo 会先严格校验进程归属当前用户及同一数据目录，再安全重启并重连。",
-          ...(logDir ? ["", `启动日志目录：${logDir}`] : []),
-        ];
-    while (true) {
-      const buttons = logDir
-        ? [primaryLabel, "打开日志目录", "退出"]
-        : [primaryLabel, "退出"];
-      const cancelId = buttons.length - 1;
+      const newerDaemon = isDaemonVersionNewer(activeError);
+      const expectedLock = await readDaemonLockIdentity(home);
+      const runningVersion = newerDaemon ? activeError.details?.daemonVersion : undefined;
+      const currentVersion = newerDaemon ? (activeError.details?.expectedVersion ?? appVersion) : undefined;
+      const primaryLabel = newerDaemon ? "停止当前后台服务并切换为此版本" : "一键重启后台服务并重试";
+      const dialogMessage = newerDaemon
+        ? "正在运行的 Hikoo 后台服务版本更高"
+        : "检测到不兼容的 Hikoo 后台服务正在运行";
+      const detailLines = newerDaemon
+        ? [
+            `当前后台服务版本（v${runningVersion}）高于此应用版本（v${currentVersion}）。`,
+            "您可以改用新版 Hikoo 打开；或点击「停止当前后台服务并切换为此版本」，先停止并卸载旧后台服务，再切换为当前版本启动。",
+            "",
+            `当前数据目录：${home}`,
+            ...(logDir ? ["", `启动日志目录：${logDir}`] : []),
+          ]
+        : [
+            activeError instanceof Error ? activeError.message : String(activeError),
+            "",
+            `当前数据目录：${home}`,
+            "点击「一键重启后台服务并重试」后，Hikoo 会先严格校验进程归属当前用户及同一数据目录，再安全重启并重连。",
+            ...(logDir ? ["", `启动日志目录：${logDir}`] : []),
+          ];
+      const buttons = logDir ? [primaryLabel, "打开日志目录", "退出"] : [primaryLabel, "退出"];
       const { response } = await dialog.showMessageBox({
         type: "warning",
         title: appName,
@@ -419,7 +422,7 @@ if (process.argv.includes("--throne-service")) {
         detail: detailLines.join("\n"),
         buttons,
         defaultId: 0,
-        cancelId,
+        cancelId: buttons.length - 1,
       });
       if (logDir && response === 1) {
         await shell.openPath(logDir).catch(() => {});
@@ -430,46 +433,56 @@ if (process.argv.includes("--throne-service")) {
         app.exit(0);
         return undefined;
       }
+
+      // Side-effect-free read-only reconnect check before stopping or signaling anything.
+      try {
+        return await probeExistingDaemon(connectionOptions);
+      } catch (recheckError) {
+        if (isErrorCode(recheckError, "DAEMON_STOPPED")) {
+          return connectThroneOnce(connectionOptions, !standalonePlugin);
+        }
+        if (!isRecoverableDaemonMismatch(recheckError)) {
+          throw recheckError;
+        }
+        const recheckProto = await inspectDaemonProtocol(home);
+        const recheckNewer = isDaemonVersionNewer(recheckError);
+        const recheckVersion = recheckNewer ? recheckError.details?.daemonVersion : undefined;
+        if (recheckProto.higherProtocol || recheckNewer !== newerDaemon || recheckVersion !== runningVersion) {
+          activeError = recheckError;
+          continue;
+        }
+      }
+
+      const recovery = await recoverIncompatibleDaemon({ home, expectedLock, stopManagedService });
+      if (recovery.status === "instance-changed") {
+        try {
+          return await probeExistingDaemon(connectionOptions);
+        } catch (probeError) {
+          if (isErrorCode(probeError, "DAEMON_STOPPED")) {
+            return connectThroneOnce(connectionOptions, !standalonePlugin);
+          }
+          if (isRecoverableDaemonMismatch(probeError)) {
+            activeError = probeError;
+            continue;
+          }
+          throw probeError;
+        }
+      }
+      if (recovery.status !== "recovered" && recovery.status !== "cleaned-stale") {
+        const errorLines = [
+          recovery.message,
+          ...(stoppedManaged ? ["", "注：原系统开机自启后台服务已暂停，可打开主应用 Hikoo 恢复自启。"] : []),
+          ...(recovery.refusedPids?.length
+            ? ["", ...recovery.refusedPids.map((item) => `PID ${item.pid}：${item.reason}`)]
+            : []),
+          ...(logDir ? ["", `启动日志目录：${logDir}`] : []),
+        ];
+        dialog.showErrorBox(appName, errorLines.join("\n"));
+        quitting = true;
+        app.exit(1);
+        return undefined;
+      }
       break;
-    }
-
-    // Side-effect-free read-only reconnect check before stopping or signaling anything.
-    let activeError = initialError;
-    try {
-      return await probeExistingDaemon(connectionOptions);
-    } catch (recheckError) {
-      if (isErrorCode(recheckError, "DAEMON_STOPPED")) {
-        return connectThroneOnce(connectionOptions, !standalonePlugin);
-      }
-      if (!isRecoverableDaemonMismatch(recheckError)) {
-        throw recheckError;
-      }
-      activeError = recheckError;
-    }
-
-    let stoppedManaged = false;
-    const managedHelper = startup ?? new DesktopAutostart(home, process.execPath);
-    const stopManagedService = async () => {
-      const stopped = await managedHelper.stopManagedService();
-      if (stopped) stoppedManaged = true;
-      return stopped;
-    };
-    const recovery = isDaemonVersionNewer(activeError)
-      ? await gracefulShutdownAndRecoverDaemon({ home, stopManagedService })
-      : await recoverIncompatibleDaemon({ home, stopManagedService });
-    if (recovery.status !== "recovered" && recovery.status !== "cleaned-stale") {
-      const errorLines = [
-        recovery.message,
-        ...(stoppedManaged ? ["", "注：原系统开机自启后台服务已暂停，可打开主应用 Hikoo 恢复自启。"] : []),
-        ...(recovery.refusedPids?.length
-          ? ["", ...recovery.refusedPids.map((item) => `PID ${item.pid}：${item.reason}`)]
-          : []),
-        ...(logDir ? ["", `启动日志目录：${logDir}`] : []),
-      ];
-      dialog.showErrorBox(appName, errorLines.join("\n"));
-      quitting = true;
-      app.exit(1);
-      return undefined;
     }
 
     try {

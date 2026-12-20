@@ -5,21 +5,24 @@ import { createConnection } from "node:net";
 import { basename, posix, win32 } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { promisify } from "node:util";
-import { ThroneClient, protocolMajor, servicePaths, waitForDaemonLockRelease } from "@hikoo-core/ai-throne-runtime";
+import { protocolMajor, servicePaths } from "@hikoo-core/ai-throne-runtime";
+
+export interface DaemonLockIdentity {
+  pid?: number;
+  token?: string;
+}
 
 export interface DaemonRecoveryResult {
-  status: "recovered" | "cleaned-stale" | "refused" | "failed";
+  status: "recovered" | "cleaned-stale" | "instance-changed" | "refused" | "failed";
   stoppedPids: number[];
   refusedPids?: Array<{ pid: number; reason: string }>;
   reason?: string;
   message: string;
 }
 
-export interface NewerDaemonInspection {
-  allowSwitch: boolean;
-  protocolMismatch: boolean;
+export interface DaemonProtocolInspection {
+  higherProtocol: boolean;
   protocol?: number;
-  daemonVersion?: string;
 }
 
 export interface DaemonControlClient {
@@ -32,19 +35,9 @@ export interface DaemonControlClient {
   close(): void;
 }
 
-export interface GracefulShutdownAndRecoverOptions extends RecoverIncompatibleDaemonOptions {
-  connectControl?: (home: string) => Promise<DaemonControlClient>;
-  waitForLockRelease?: typeof waitForDaemonLockRelease;
-  gracefulTimeoutMs?: number;
-  enforceProtocolMajor?: boolean;
-}
-
 export interface ShutdownDaemonAndManagedServiceOptions {
-  lockFile: string;
   client?: Pick<DaemonControlClient, "request" | "close"> | null;
   stopManagedService?: () => Promise<boolean>;
-  waitForLockRelease?: typeof waitForDaemonLockRelease;
-  lockTimeoutMs?: number;
 }
 
 interface ProcessSnapshot {
@@ -57,6 +50,7 @@ interface ProcessSnapshot {
 
 export interface RecoverIncompatibleDaemonOptions {
   home: string;
+  expectedLock?: DaemonLockIdentity;
   stopManagedService?: () => Promise<boolean>;
   platform?: NodeJS.Platform;
   currentUid?: number;
@@ -271,7 +265,7 @@ async function unchanged(artifact: Artifact) {
   return current;
 }
 
-async function readPid(artifact: Artifact): Promise<unknown> {
+async function readArtifactJson(artifact: Artifact): Promise<Record<string, unknown> | undefined> {
   if (!artifact.stat) return;
   const file = await open(artifact.path, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0))
     .catch(error => { if (!missing(error)) throw error; });
@@ -281,7 +275,10 @@ async function readPid(artifact: Artifact): Promise<unknown> {
     if (!stat.isFile() || !sameFile(artifact.stat, stat))
       throw new RecoveryRefused(basename(artifact.path) + " 在读取前发生变化。");
     const raw = await file.readFile("utf8");
-    try { return JSON.parse(raw)?.pid; } catch { return; }
+    try {
+      const parsed = JSON.parse(raw);
+      return parsed && typeof parsed === "object" ? (parsed as Record<string, unknown>) : undefined;
+    } catch { return; }
   } finally { await file.close(); }
 }
 
@@ -299,9 +296,25 @@ export async function recoverIncompatibleDaemon(options: RecoverIncompatibleDaem
     artifacts.push(lock); // Keep the lock until the other stale files are gone.
     for (const artifact of artifacts) artifact.stat = await artifactStat(artifact);
 
-    const lockPid = await readPid(lock);
+    const lockData = await readArtifactJson(lock);
+    const lockPid = lockData?.pid;
+    const lockToken = typeof lockData?.token === "string" ? lockData.token : undefined;
+    if (
+      options.expectedLock &&
+      ((options.expectedLock.pid !== undefined && lockPid !== options.expectedLock.pid) ||
+        (options.expectedLock.token !== undefined && lockToken !== options.expectedLock.token))
+    ) {
+      return {
+        status: "instance-changed",
+        stoppedPids,
+        reason: "后台服务实例在恢复前已更换。",
+        message: "后台服务实例在恢复前已更换，未停止接任的后台服务。",
+      };
+    }
+
+    const discoveryData = await readArtifactJson(discovery);
     const candidates = new Map<number, ProcessSnapshot>();
-    for (const pid of new Set([lockPid, await readPid(discovery)])) {
+    for (const pid of new Set([lockPid, discoveryData?.pid])) {
       if (pid === undefined) continue;
       if (typeof pid !== "number" || !Number.isSafeInteger(pid) || pid <= 1 || pid > 0x7fff_ffff || pid === currentPid)
         throw new RecoveryRefused("运行文件中的进程 ID 无效，无法安全恢复。", typeof pid === "number" ? pid : undefined);
@@ -398,158 +411,62 @@ async function readLocalJsonNoFollow(path: string): Promise<{ missing: boolean; 
   }
 }
 
-/** Checks discovery.json protocol major before offering a downgrade switch on DAEMON_VERSION_NEWER. */
-export async function inspectNewerDaemonRecovery(home: string): Promise<NewerDaemonInspection> {
+/** Reads current daemon.lock identity (pid/token) to prevent stopping a replacement daemon. */
+export async function readDaemonLockIdentity(home: string): Promise<DaemonLockIdentity | undefined> {
+  const paths = await servicePaths(home);
+  const record = await readLocalJsonNoFollow(paths.lock).catch(() => ({ missing: true, data: undefined }));
+  if (record.missing || !record.data) return undefined;
+  const pid = typeof record.data.pid === "number" ? record.data.pid : undefined;
+  const token = typeof record.data.token === "string" ? record.data.token : undefined;
+  return pid !== undefined || token !== undefined ? { ...(pid !== undefined ? { pid } : {}), ...(token !== undefined ? { token } : {}) } : undefined;
+}
+
+/** Detects cross-major-protocol daemons (> protocolMajor) that must not be auto-restarted or downgraded. */
+export async function inspectDaemonProtocol(home: string): Promise<DaemonProtocolInspection> {
   const paths = await servicePaths(home);
   let record: { missing: boolean; data?: Record<string, unknown> };
   try {
     record = await readLocalJsonNoFollow(paths.discovery);
   } catch {
-    return { allowSwitch: false, protocolMismatch: true };
+    return { higherProtocol: false };
   }
-  if (record.missing) return { allowSwitch: true, protocolMismatch: false };
-  const data = record.data;
-  const protocol = typeof data?.protocol === "number" ? data.protocol : undefined;
-  const daemonVersion = typeof data?.version === "string" && data.version.trim() ? data.version.trim() : undefined;
-  if (protocol === undefined || protocol !== protocolMajor) {
-    return {
-      allowSwitch: false,
-      protocolMismatch: true,
-      ...(protocol !== undefined ? { protocol } : {}),
-      ...(daemonVersion ? { daemonVersion } : {}),
-    };
-  }
+  if (record.missing) return { higherProtocol: false };
+  const protocol = typeof record.data?.protocol === "number" ? record.data.protocol : undefined;
   return {
-    allowSwitch: true,
-    protocolMismatch: false,
-    protocol,
-    ...(daemonVersion ? { daemonVersion } : {}),
+    higherProtocol: protocol !== undefined && protocol > protocolMajor,
+    ...(protocol !== undefined ? { protocol } : {}),
   };
 }
 
 /**
- * Gracefully shuts down a same-protocol newer daemon via control IPC, boots out any managed
- * LaunchAgent/service, and falls back to recoverIncompatibleDaemon if the process or files linger.
- */
-export async function gracefulShutdownAndRecoverDaemon(
-  options: GracefulShutdownAndRecoverOptions,
-): Promise<DaemonRecoveryResult> {
-  if (options.enforceProtocolMajor !== false) {
-    const inspection = await inspectNewerDaemonRecovery(options.home);
-    if (!inspection.allowSwitch || inspection.protocolMismatch) {
-      return {
-        status: "refused",
-        stoppedPids: [],
-        reason: "后台服务协议主版本不兼容，无法自动降级切换。",
-        message: "检测到跨主协议版本的 Hikoo 后台服务，无法自动降级切换。请使用新版 Hikoo 打开。",
-      };
-    }
-  }
-
-  const paths = await servicePaths(options.home);
-  const lockRecord = await readLocalJsonNoFollow(paths.lock).catch(() => ({ missing: true, data: undefined }));
-  const expectedPid = typeof lockRecord.data?.pid === "number" ? lockRecord.data.pid : undefined;
-  const expectedToken = typeof lockRecord.data?.token === "string" ? lockRecord.data.token : undefined;
-  const connectControl =
-    options.connectControl ??
-    ((targetHome: string) => ThroneClient.connect({ home: targetHome, role: "control", existingOnly: true }));
-  const waitForLock = options.waitForLockRelease ?? waitForDaemonLockRelease;
-
-  let gracefulStopped = false;
-  try {
-    const control = await connectControl(options.home);
-    try {
-      await control.request("daemon.shutdown", {}, 5_000, { reconnect: false });
-    } finally {
-      control.close();
-    }
-    gracefulStopped = await waitForLock(paths.lock, {
-      ...(expectedPid !== undefined ? { expectedPid } : {}),
-      ...(expectedToken !== undefined ? { expectedToken } : {}),
-      timeoutMs: options.gracefulTimeoutMs ?? 3_000,
-    });
-  } catch {
-    // Fall through to managed bootout + recoverIncompatibleDaemon.
-  }
-
-  let managedStopCalled = false;
-  const stopManagedOnce = options.stopManagedService
-    ? async () => {
-        if (managedStopCalled) return false;
-        managedStopCalled = true;
-        return options.stopManagedService!();
-      }
-    : undefined;
-
-  if (gracefulStopped && stopManagedOnce) {
-    try {
-      await stopManagedOnce();
-    } catch (error) {
-      const reason = error instanceof Error ? error.message : String(error);
-      return {
-        status: "failed",
-        stoppedPids: [],
-        reason,
-        message: reason + " 如有托盘图标，请选择「退出 Hikoo 与后台服务」后重试；也可以查看启动日志。",
-      };
-    }
-  }
-
-  const recovery = await recoverIncompatibleDaemon({
-    ...options,
-    stopManagedService: stopManagedOnce,
-  });
-
-  if (recovery.status === "cleaned-stale" && !managedStopCalled && stopManagedOnce) {
-    try {
-      await stopManagedOnce();
-    } catch (error) {
-      const reason = error instanceof Error ? error.message : String(error);
-      return {
-        status: "failed",
-        stoppedPids: recovery.stoppedPids,
-        reason,
-        message: reason + " 如有托盘图标，请选择「退出 Hikoo 与后台服务」后重试；也可以查看启动日志。",
-      };
-    }
-  }
-
-  return recovery;
-}
-
-/**
- * Full tray shutdown orchestration: requests daemon.shutdown, waits for daemon.lock release,
- * and stops/boots out the managed background service without changing autostart preferences.
+ * Full tray shutdown orchestration: requests daemon.shutdown and stops/boots out the managed
+ * background service, surfacing errors so the desktop host can prompt retry instead of quitting silently.
  */
 export async function shutdownDaemonAndManagedService(
   options: ShutdownDaemonAndManagedServiceOptions,
-): Promise<{ lockReleased: boolean; stoppedManaged: boolean }> {
-  const {
-    lockFile,
-    client,
-    stopManagedService,
-    waitForLockRelease = waitForDaemonLockRelease,
-    lockTimeoutMs = 5_000,
-  } = options;
-  const lockRecord = await readLocalJsonNoFollow(lockFile).catch(() => ({ missing: true, data: undefined }));
-  const expectedPid = typeof lockRecord.data?.pid === "number" ? lockRecord.data.pid : undefined;
-  const expectedToken = typeof lockRecord.data?.token === "string" ? lockRecord.data.token : undefined;
-  try {
-    await client?.request("daemon.shutdown", {}, 5_000, { reconnect: false });
-  } catch {}
-  try {
-    client?.close();
-  } catch {}
-  const lockReleased = await waitForLockRelease(lockFile, {
-    ...(expectedPid !== undefined ? { expectedPid } : {}),
-    ...(expectedToken !== undefined ? { expectedToken } : {}),
-    timeoutMs: lockTimeoutMs,
-  }).catch(() => false);
-  let stoppedManaged = false;
-  if (stopManagedService) {
+): Promise<{ shutdownError?: string; stopManagedError?: string }> {
+  const { client, stopManagedService } = options;
+  let shutdownError: string | undefined;
+  let stopManagedError: string | undefined;
+  if (client) {
     try {
-      stoppedManaged = await stopManagedService();
+      await client.request("daemon.shutdown", {}, 5_000, { reconnect: false });
+    } catch (error) {
+      shutdownError = error instanceof Error ? error.message : String(error);
+    }
+    try {
+      client.close();
     } catch {}
   }
-  return { lockReleased, stoppedManaged };
+  if (stopManagedService) {
+    try {
+      await stopManagedService();
+    } catch (error) {
+      stopManagedError = error instanceof Error ? error.message : String(error);
+    }
+  }
+  return {
+    ...(shutdownError ? { shutdownError } : {}),
+    ...(stopManagedError ? { stopManagedError } : {}),
+  };
 }

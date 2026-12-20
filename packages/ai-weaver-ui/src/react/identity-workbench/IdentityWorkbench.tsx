@@ -46,7 +46,7 @@ export interface IdentityWorkbenchProps {
   refreshKey?: number;
   onLaunch?: (request: IdentityLaunchRequest) => void;
   onLaunched?: (result: IdentityQuickLaunchResult) => void;
-  onChanged?: () => void;
+  onChanged?: (change?: { savedIdentity?: IdentityWorkbenchItem }) => void;
   onUserSelect?: () => void;
   onOpenMarket?: () => void;
   onOpenPublish?: (item: IdentityWorkbenchItem) => void;
