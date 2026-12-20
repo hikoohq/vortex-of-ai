@@ -81,7 +81,7 @@ test("AcpTurnStream merges text, reasoning, and tool updates", () => {
   assert.deepEqual(stream.toAssistantParts().map(({ type }) => type), ["reasoning", "tool", "text"]);
 });
 
-function blockingToolSession(t: TestContext) {
+function promptSession(t: TestContext, promptIdleTimeoutMs?: number) {
   t.mock.timers.enable({ apis: ["setTimeout"] });
   const input = new PassThrough(), output = new PassThrough();
   const peer = new JsonRpcPeer(new LineTransport({ input, output }));
@@ -90,7 +90,7 @@ function blockingToolSession(t: TestContext) {
   remote.onRequest("session/prompt", () => new Promise(resolve => { finish = () => resolve({ stopReason: "end_turn" }); }));
   const cancel = t.mock.fn();
   remote.onNotification("session/cancel", cancel);
-  const session = new AcpStdioSession({ ...agent, nativeSessionId: "fixture", blockingToolWarnDelayMs: 20,
+  const session = new AcpStdioSession({ ...agent, nativeSessionId: "fixture", blockingToolWarnDelayMs: 20, promptIdleTimeoutMs,
     connection: { peer, agentCapabilities: {}, steering: false, closeSession: false, failureContext: () => undefined,
       stop: async () => peer.close() } });
   const events: HarnessTurnEvent[] = [];
@@ -98,11 +98,11 @@ function blockingToolSession(t: TestContext) {
   t.after(async () => { finish?.(); await session.close(); remote.close(); });
   const update = (toolCallId: string, fields: Record<string, unknown>, sessionUpdate = "tool_call") =>
     remote.notify("session/update", { sessionId: session.nativeSessionId, update: { sessionUpdate, toolCallId, ...fields } });
-  return { session, peer, cancel, update, finish: () => finish(), notices: () => events.filter(event => event.type === "notice") };
+  return { session, peer, remote, events, cancel, update, finish: () => finish(), notices: () => events.filter(event => event.type === "notice") };
 }
 
 test("ACP warns once per blocking tool and leaves the prompt running", async t => {
-  const f = blockingToolSession(t);
+  const f = promptSession(t);
   const turn = f.session.send("wait", { messageId: "watch-turn" });
   f.update("schedule", { status: "pending", rawInput: { IsDaemon: false }, _meta: { toolName: "schedule" } });
   f.update("question", { name: "ask_question", status: "in_progress" });
@@ -123,7 +123,7 @@ test("ACP warns once per blocking tool and leaves the prompt running", async t =
 });
 
 test("ACP excludes daemon schedules and other tools and clears terminal tool updates", async t => {
-  const f = blockingToolSession(t);
+  const f = promptSession(t);
   const turn = f.session.send("wait");
   f.update("daemon", { name: "schedule", status: "pending", rawInput: { IsDaemon: true } });
   f.update("late-daemon", { name: "engine/schedule", status: "pending" });
@@ -145,7 +145,7 @@ test("ACP excludes daemon schedules and other tools and clears terminal tool upd
 });
 
 test("ACP clears watchdog timers when the turn ends or the peer closes", async t => {
-  const f = blockingToolSession(t);
+  const f = promptSession(t);
   const turn = f.session.send("finish");
   f.update("reuse", { name: "schedule", status: "in_progress" });
   f.finish();
@@ -157,6 +157,40 @@ test("ACP clears watchdog timers when the turn ends or the peer closes", async t
   t.mock.timers.tick(20);
   await assert.rejects(disconnected, { code: "UNAVAILABLE" });
   assert.deepEqual(f.notices(), []);
+});
+
+test("ACP prompt stays connected beyond 15 minutes with session updates and permission requests", async t => {
+  const f = promptSession(t);
+  const sessionId = f.session.nativeSessionId;
+  const pending = f.session.send("keep working");
+  t.mock.timers.tick(600_000);
+  f.remote.notify("session/update", { sessionId, update: chunk("agent_message", "still ") });
+  t.mock.timers.tick(600_000);
+  f.remote.notify("session/update", { sessionId, update: chunk("agent_thought", "checking") });
+
+  t.mock.timers.tick(600_000);
+  await f.remote.call("session/request_permission", { sessionId });
+  t.mock.timers.tick(600_000);
+  f.remote.notify("session/update", { sessionId, update: chunk("agent_message", "working") });
+  f.finish();
+  const result = await pending;
+  assert.equal(result.complete, true);
+  assert.equal(result.text, "still working");
+  assert.equal(f.peer.isClosed, false);
+});
+
+test("ACP prompt times out and disconnects after sustained silence in its own session", async t => {
+  const f = promptSession(t, 20);
+  const failed = assert.rejects(f.session.send("silent"), {
+    code: "TIMEOUT", details: { method: "session/prompt" }, message: /without session activity/,
+  });
+  t.mock.timers.tick(19);
+  assert.equal(f.peer.isClosed, false);
+  f.remote.notify("session/update", { sessionId: "other", update: chunk("agent_message", "unrelated") });
+  t.mock.timers.tick(1);
+  await failed;
+  assert.equal(f.peer.isClosed, true);
+  assert.deepEqual(f.events.map(event => event.type), ["turn-started", "turn-failed", "session-closed"]);
 });
 
 test("AcpReplayCollector joins chunks and preserves Trae and Qwen message boundaries", () => {

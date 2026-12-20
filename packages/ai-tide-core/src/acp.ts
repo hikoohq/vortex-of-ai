@@ -114,6 +114,7 @@ export interface AcpStdioSessionOptions {
   pendingSystemPrompt?: string;
   usingGateway?: boolean;
   blockingToolWarnDelayMs?: number;
+  promptIdleTimeoutMs?: number;
   permissionPolicy?: "reject" | "allow-once";
   approvePermissionOnce?: (params: Record<string, unknown>) => boolean;
   readHistory?: (options: HarnessHistoryOptions & { nativeSessionId: string }) => Promise<HarnessHistoryResult>;
@@ -122,6 +123,7 @@ export interface AcpStdioSessionOptions {
 
 const STDERR_LIMIT = 4 * 1024;
 const MAX_ACP_COMMANDS = 256;
+const ACP_PROMPT_IDLE_TIMEOUT_MS = 900_000;
 const COMPLETE_STOPS = new Set(["end_turn", "max_tokens", "max_turn_requests", "refusal"]);
 const AUTH_ERROR_PATTERN = /\b(?:authentication required|not logged in|unauthorized|auth_required|authentication_error|invalid_api_key|incorrect api key|invalid (?:x-)?api[- ]?key|missing api key)\b|(?:^|[\s:(])(?:http\s*|status(?:\s+code)?[:=\s]+)401\b|\b401\s+(?:unauthorized|authentication|invalid)\b/i;
 
@@ -781,10 +783,39 @@ function stripSpeed(metrics: HarnessSessionMetrics | undefined): HarnessSessionM
     : undefined;
 }
 
+function watchPromptIdle(response: Promise<unknown>, label: string, timeoutMs: number) {
+  let timer: NodeJS.Timeout | undefined;
+  let idleError: Error | undefined;
+  let rejectIdle!: (error: Error) => void;
+  const idle = new Promise<never>((_, reject) => { rejectIdle = reject; });
+  const arm = () => setTimeout(() => {
+    timer = undefined;
+    idleError = timeoutError(`${label} ACP prompt timed out after ${timeoutMs} ms without session activity.`, {
+      method: "session/prompt",
+    });
+    rejectIdle(idleError);
+  }, timeoutMs).unref();
+  const clear = () => {
+    clearTimeout(timer);
+    timer = undefined;
+  };
+  timer = arm();
+  return {
+    response: Promise.race([response, idle]).finally(clear),
+    refresh() {
+      if (!timer) return;
+      clearTimeout(timer);
+      timer = arm();
+    },
+    clear,
+    isTimeout: (error: unknown) => idleError !== undefined && error === idleError,
+  };
+}
+
 type ActiveTurn = {
   messageId: string;
   stream: AcpTurnStream;
-  response: Promise<unknown>;
+  prompt: ReturnType<typeof watchPromptIdle>;
   cancellation?: Promise<void>;
   firstDeltaAt?: number;
   lastDeltaAt?: number;
@@ -798,6 +829,7 @@ export class AcpStdioSession implements HarnessSession {
   private readonly label: string;
   private readonly connection: AcpConnection;
   private readonly usingGateway: boolean;
+  private readonly promptIdleTimeoutMs: number;
   private readonly readHistoryFn?: (options: HarnessHistoryOptions & { nativeSessionId: string }) => Promise<HarnessHistoryResult>;
   private readonly readFileSize?: () => Promise<number | null>;
   private readonly listeners = new Set<(event: HarnessTurnEvent) => void>();
@@ -825,6 +857,7 @@ export class AcpStdioSession implements HarnessSession {
     this.nativeSessionId = options.nativeSessionId;
     this.blockingTools = new AcpBlockingToolWatchdog(event => this.emit(event), options.label, options.blockingToolWarnDelayMs);
     this.usingGateway = Boolean(options.usingGateway);
+    this.promptIdleTimeoutMs = options.promptIdleTimeoutMs ?? ACP_PROMPT_IDLE_TIMEOUT_MS;
     this.readHistoryFn = options.readHistory;
     this.lastCommands = options.initialCommands;
     this.pendingSystemPrompt = options.pendingSystemPrompt;
@@ -849,6 +882,7 @@ export class AcpStdioSession implements HarnessSession {
 
     this.connection.peer.onNotification("session/update", (params) => {
       if (params.sessionId !== this.nativeSessionId) return;
+      this.activeTurn?.prompt.refresh();
       const update = asRecord(params.update);
       if (!update) return;
       const commands = acpCommandsUpdate(update);
@@ -931,6 +965,7 @@ export class AcpStdioSession implements HarnessSession {
       ) {
         return { outcome: { outcome: "cancelled" } };
       }
+      this.activeTurn.prompt.refresh();
       const opts = Array.isArray(params.options) ? params.options.map(asRecord) : [];
       const toolCall = asRecord(params.toolCall);
       const callId = asString(toolCall?.toolCallId);
@@ -957,6 +992,7 @@ export class AcpStdioSession implements HarnessSession {
     });
 
     this.connection.peer.onClose((error) => {
+      this.activeTurn?.prompt.clear();
       this.blockingTools.clear();
       this.flushMetrics();
       const reason = this.closing
@@ -1039,13 +1075,14 @@ export class AcpStdioSession implements HarnessSession {
 
     const stream = new AcpTurnStream(messageId, (event) => this.emit(event));
     const promptText = this.pendingSystemPrompt ? `[System Instructions]\n${this.pendingSystemPrompt}\n\n${userText}` : userText;
+    const request = this.connection.peer.call("session/prompt", {
+      sessionId: this.nativeSessionId,
+      prompt: [{ type: "text", text: promptText }],
+    }, 0);
     const turn: ActiveTurn = {
       messageId,
       stream,
-      response: this.connection.peer.call("session/prompt", {
-        sessionId: this.nativeSessionId,
-        prompt: [{ type: "text", text: promptText }],
-      }, 900_000),
+      prompt: watchPromptIdle(request, this.label, this.promptIdleTimeoutMs),
     };
     this.activeTurn = turn;
     const onAbort = () => { void this.interrupt().catch(() => {}); };
@@ -1053,7 +1090,7 @@ export class AcpStdioSession implements HarnessSession {
 
     try {
       this.emit({ type: "turn-started", messageId });
-      const response = asRecord(await turn.response);
+      const response = asRecord(await turn.prompt.response);
       this.pendingSystemPrompt = undefined;
       const reason = asString(response?.stopReason);
       const error = reason === "cancelled"
@@ -1132,7 +1169,7 @@ export class AcpStdioSession implements HarnessSession {
       this.flushMetrics();
       const classified = classifyAcpError(error, { label: this.label, usingGateway: this.usingGateway });
       this.emit({ type: "turn-failed", messageId, error: classified.message });
-      if ((error as { code?: string })?.code === "TIMEOUT") await this.connection.stop();
+      if (turn.prompt.isTimeout(error)) await this.connection.stop();
       throw classified;
     } finally {
       options.signal?.removeEventListener("abort", onAbort);
@@ -1175,11 +1212,12 @@ export class AcpStdioSession implements HarnessSession {
   }
 
   private async cancelTurn(turn: ActiveTurn): Promise<void> {
-    this.connection.peer.notify("session/cancel", { sessionId: this.nativeSessionId });
+    turn.prompt.clear();
     let timer: NodeJS.Timeout | undefined;
     try {
+      this.connection.peer.notify("session/cancel", { sessionId: this.nativeSessionId });
       await Promise.race([
-        turn.response.catch(() => undefined),
+        turn.prompt.response.catch(() => undefined),
         new Promise<never>((_, reject) => {
           timer = setTimeout(() => reject(timeoutError(`${this.label} did not acknowledge the interruption.`)), 5_000);
           timer.unref();
@@ -1218,6 +1256,7 @@ export class AcpStdioSession implements HarnessSession {
 
   private async closeConnection(): Promise<void> {
     const { peer, closeSession, stop } = this.connection;
+    this.activeTurn?.prompt.clear();
     this.blockingTools.clear();
     try {
       if (!peer.isClosed && closeSession) {
