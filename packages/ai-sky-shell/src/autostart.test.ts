@@ -342,12 +342,12 @@ test("ensure reloads a changed definition and uses the daemon entry from the tar
       assert.deepEqual(actions.slice(-2), ["bootout", "bootstrap"]);
       const plist = await readFile(join(agents, label + ".plist"), "utf8");
       assert.ok(plist.includes("<string>" + entry + "</string>"));
-      assert.ok(plist.includes("<key>HIKOO_APP_VERSION</key><string>0.1.0-beta.1</string>"));
+      assert.equal(plist.includes("HIKOO_APP_VERSION"), false);
     } else if (platform === "linux") {
       assert.deepEqual(actions, ["daemon-reload", "enable", "restart"]);
       const unit = await readFile(join(osHome, ".config", "systemd", "user", label + ".service"), "utf8");
       assert.ok(unit.includes(entry.replaceAll("\\", "\\\\")));
-      assert.ok(unit.includes('Environment="HIKOO_APP_VERSION=0.1.0-beta.1"'));
+      assert.equal(unit.includes("HIKOO_APP_VERSION"), false);
     } else {
       assert.deepEqual(actions, ["/End", "/Create", "/Change", "/Run"]);
       const task = await readFile(join(defaultHome, "desktop", "autostart-task.xml"), "utf8");
@@ -619,4 +619,80 @@ test("background services reject redirected LaunchAgents directories", { skip: p
     assert.equal(command.mock.callCount(), 0);
     assert.equal(await readFile(file, "utf8"), definition);
   });
+});
+
+test("ensure cleans up residual same-home LaunchAgents (including symlink aliases) without touching other homes", {
+  skip: process.platform !== "darwin",
+}, async t => {
+  const { root, agents, defaultHome } = await fixture(t);
+  const aliasHome = join(root, "hikoo-alias");
+  const otherHome = join(root, "other-home");
+  await Promise.all([mkdir(defaultHome), mkdir(otherHome)]);
+  await symlink(defaultHome, aliasHome);
+
+  const labelFor = (path: string) => "com.hikoohq.throne." + createHash("sha256").update(path).digest("hex").slice(0, 12);
+  const currentLabel = labelFor(defaultHome);
+  const aliasLabel = labelFor(aliasHome);
+  const failedLabel = labelFor(aliasHome + "/.");
+  const otherLabel = labelFor(otherHome);
+  assert.notEqual(aliasLabel, currentLabel);
+  assert.notEqual(failedLabel, currentLabel);
+
+  const writePlist = async (label: string, homePath: string) => {
+    const file = join(agents, label + ".plist");
+    await writeFile(
+      file,
+      `<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict><key>Label</key><string>${label}</string><key>EnvironmentVariables</key><dict><key>ELECTRON_RUN_AS_NODE</key><string>1</string><key>HIKOO_APP_VERSION</key><string>0.1.2</string></dict><key>ProgramArguments</key><array><string>/Applications/Hikoo/Hikoo.app/Contents/MacOS/Hikoo</string><string>--throne-service</string><string>--hikoo-home</string><string>${homePath}</string></array></dict></plist>`,
+    );
+    return file;
+  };
+
+  const aliasPlist = await writePlist(aliasLabel, aliasHome);
+  const failedPlist = await writePlist(failedLabel, aliasHome);
+  const otherPlist = await writePlist(otherLabel, otherHome);
+
+  const prevVersion = process.env.HIKOO_APP_VERSION;
+  process.env.HIKOO_APP_VERSION = "0.1.2";
+  t.after(() => {
+    if (prevVersion === undefined) delete process.env.HIKOO_APP_VERSION;
+    else process.env.HIKOO_APP_VERSION = prevVersion;
+  });
+
+  const events: string[] = [];
+  const command = t.mock.fn(async (file: string, args: string[]) => {
+    if (file === "plutil") return promisify(execFile)(file, args);
+    const action = args[0];
+    if (action === "list") return { stdout: "" };
+    if (action === "bootout") {
+      const targetLabel = args[1]!.split("/").at(-1)!;
+      events.push(`bootout:${targetLabel}`);
+      if (targetLabel === failedLabel) throw Object.assign(Error("bootout denied"), { code: 5 });
+      return { stdout: "" };
+    }
+    if (action === "bootstrap") {
+      events.push(`bootstrap:${args[2]}`);
+      return { stdout: "" };
+    }
+    return { stdout: "" };
+  });
+
+  const startup = new DesktopAutostart(defaultHome, "/Applications/Hikoo/Hikoo.app/Contents/MacOS/Hikoo", command, "darwin", {
+    isProcessAlive: () => false,
+  });
+  await startup.ensure();
+
+  // Residual alias pointing to defaultHome is booted out and deleted before bootstrap.
+  assert.ok(events.includes(`bootout:${aliasLabel}`));
+  assert.ok(events.includes(`bootout:${failedLabel}`));
+  assert.equal(events.includes(`bootout:${otherLabel}`), false);
+  const currentPlist = join(agents, currentLabel + ".plist");
+  assert.ok(events.indexOf(`bootout:${aliasLabel}`) < events.indexOf(`bootstrap:${currentPlist}`));
+  await assert.rejects(access(aliasPlist), { code: "ENOENT" });
+  // Failed bootout keeps its plist without blocking primary bootstrap.
+  await access(failedPlist);
+  // Unrelated home LaunchAgent remains completely untouched.
+  await access(otherPlist);
+  // Newly written primary plist omits static HIKOO_APP_VERSION.
+  const written = await readFile(currentPlist, "utf8");
+  assert.equal(written.includes("HIKOO_APP_VERSION"), false);
 });

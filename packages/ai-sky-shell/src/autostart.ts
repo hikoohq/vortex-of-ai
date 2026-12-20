@@ -330,13 +330,52 @@ export class DesktopAutostart {
     })) throw daemonStillStopping();
   }
 
-  private async listLaunchAgent(): Promise<{ pid?: number } | undefined> {
+  private async listLaunchAgent(label = this.label): Promise<{ pid?: number } | undefined> {
     try {
-      const { stdout } = await this.command("launchctl", ["list", this.label]);
+      const { stdout } = await this.command("launchctl", ["list", label]);
       const pid = /^\s*"PID"\s*=\s*([1-9]\d*);/m.exec(stdout)?.[1];
       return { pid: pid === undefined ? undefined : Number(pid) };
     } catch (error) {
       if (!isMissingLaunchAgent(error as CommandError)) throw error;
+    }
+  }
+
+  private async cleanupSameHomeLaunchAgents(): Promise<void> {
+    const directory = await checkedAgentsDir();
+    if (!directory) return;
+    const names = await readdir(directory).catch(absent) ?? [];
+    const candidates = names
+      .filter(name => name.endsWith(".plist"))
+      .map(name => name.slice(0, -6))
+      .filter(label => labelPattern.test(label) && label !== this.label)
+      .sort();
+    if (!candidates.length) return;
+    const selfHome = await canonical(this.home) ?? this.home;
+    for (const otherLabel of candidates) {
+      const otherPlist = join(directory, otherLabel + ".plist");
+      try {
+        if (!(await lstat(otherPlist).catch(absent))?.isFile()) continue;
+        const { stdout } = await this.command("plutil", ["-convert", "json", "-o", "-", otherPlist]);
+        const parsed = JSON.parse(stdout) as { Label?: unknown; ProgramArguments?: unknown };
+        const args = parsed?.ProgramArguments;
+        if (
+          parsed?.Label !== otherLabel ||
+          !Array.isArray(args) ||
+          !args.includes("--throne-service") ||
+          !args.includes("--hikoo-home")
+        ) continue;
+        const rawHome = args[args.indexOf("--hikoo-home") + 1];
+        if (typeof rawHome !== "string" || !isAbsolute(rawHome)) continue;
+        const resolvedHome = rawHome === this.home ? selfHome : await canonical(rawHome);
+        if (resolvedHome !== selfHome) continue;
+        const loaded = await this.listLaunchAgent(otherLabel).catch(() => undefined);
+        const booted = await this.bootout(otherLabel);
+        if (booted && loaded?.pid !== undefined) await this.waitForStoppedDaemon(loaded.pid);
+        if (await checkedAgentsDir() !== directory) return;
+        await rm(otherPlist, { force: true });
+      } catch {
+        // Keep the residual plist if bootout/plutil fails so primary startup is not blocked.
+      }
     }
   }
 
@@ -395,7 +434,6 @@ export class DesktopAutostart {
   private async apply(enabled: boolean, refresh = false) {
     const args = enabled ? [this.executable, await this.serviceEntry(), "--throne-service", "--hikoo-home", this.home] : [];
     if (process.env.HIKOO_PRIVATE_HOME) args.push("--hikoo-private-home", process.env.HIKOO_PRIVATE_HOME);
-    const version = process.env.HIKOO_APP_VERSION?.trim();
     if (this.platform === "darwin") {
       const file = join(agentsDir(), this.label + ".plist"),
         domain = jobDomain(),
@@ -404,12 +442,12 @@ export class DesktopAutostart {
         await this.command("launchctl", ["disable", job]);
         return;
       }
+      await this.cleanupSameHomeLaunchAgents();
       const changed = await this.put(
         file,
         '<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict><key>Label</key><string>' +
           this.label +
           "</string><key>EnvironmentVariables</key><dict><key>ELECTRON_RUN_AS_NODE</key><string>1</string>" +
-          (version ? "<key>HIKOO_APP_VERSION</key><string>" + xml(version) + "</string>" : "") +
           "</dict><key>ProgramArguments</key><array>" +
           args.map((s) => "<string>" + xml(s) + "</string>").join("") +
           "</array><key>RunAtLoad</key><true/><key>ExitTimeOut</key><integer>8</integer>" +
@@ -437,8 +475,7 @@ export class DesktopAutostart {
       }
       const changed = await this.put(
         file,
-        "[Unit]\nDescription=Hikoo Throne\n[Service]\nEnvironment=ELECTRON_RUN_AS_NODE=1\n" +
-          (version ? "Environment=" + unitArg("HIKOO_APP_VERSION=" + version) + "\n" : "") + "ExecStart=" +
+        "[Unit]\nDescription=Hikoo Throne\n[Service]\nEnvironment=ELECTRON_RUN_AS_NODE=1\nExecStart=" +
           args.map(unitArg).join(" ") +
           "\nRestart=on-failure\nRestartSec=3\n[Install]\nWantedBy=default.target\n",
       );
