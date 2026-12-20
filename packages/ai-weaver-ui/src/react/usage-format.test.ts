@@ -23,10 +23,14 @@ import type { UsageDashboardActionContext } from "./usage/types.js";
 import {
   fmtCompactTokens,
   fmtDelta,
+  fmtEquivUsd,
   fmtMs,
   fmtPercent,
+  fmtQuotaDeltaPercent,
   fmtTps,
   fmtUsd,
+  formatQuotaWindowConsumption,
+  formatRowQuotaConsumption,
   targetLabel,
 } from "./usage/usage-format.js";
 import {
@@ -78,21 +82,21 @@ function makeRow(patch: Partial<UnifiedUsageRow> = {}): UnifiedUsageRow {
 }
 
 describe("usage perspective configs", () => {
-  it("hides cost and perf in account-pool perspective and locks source", () => {
+  it("enables equivalent API cost while hiding perf in account-pool perspective and locks source", () => {
     const cfg = getUsagePerspectiveConfig("account-pool");
     assert.equal(cfg.defaultSource, "account-pool");
     assert.equal(cfg.fixedSource, "account-pool");
     assert.equal(cfg.defaultGroupBy, "account");
-    assert.equal(cfg.showCost, false);
+    assert.equal(cfg.showCost, true);
     assert.equal(cfg.showPerf, false);
     assert.equal(cfg.showSourceSwitcher, false);
     assert.deepEqual(
       getUsageChartViews("account-pool").map((v) => v.value),
-      ["tokens", "cache", "requests"],
+      ["tokens", "cost", "cache", "requests"],
     );
     assert.deepEqual(
       getLedgerSortOptions("account-pool").map((v) => v.value),
-      ["ts", "totalTokens"],
+      ["ts", "totalTokens", "estimatedCostUsd"],
     );
   });
 
@@ -275,6 +279,32 @@ describe("usage formatting helpers", () => {
     assert.equal(fmtUsd(null, 0), "—");
     assert.equal(fmtUsd(0.0042), "$0.0042");
     assert.equal(fmtUsd(12.345, 2), "$12.35*");
+    assert.equal(fmtEquivUsd(null, 0), "—");
+    assert.ok(fmtEquivUsd(1.25).includes("$1.250"));
+    assert.equal(fmtQuotaDeltaPercent(0.04), "<0.1%");
+    assert.equal(fmtQuotaDeltaPercent(4.5), "4.5%");
+    assert.equal(fmtQuotaDeltaPercent(12), "12%");
+    assert.ok(
+      formatRowQuotaConsumption({ fiveHourPercent: 6.5, sevenDayPercent: 2, attributionMode: "exact" })?.includes("6.5%"),
+    );
+    const prev = i18n.get();
+    try {
+      i18n.set("en");
+      assert.equal(
+        formatQuotaWindowConsumption({ windowKey: "5h", windowKind: "5h", consumedPercent: 20.5 }),
+        "5h 20.5% used",
+      );
+      assert.equal(
+        formatQuotaWindowConsumption({ windowKey: "7d-opus", windowKind: "7d", windowLabel: "7d-opus", consumedPercent: 5 }),
+        "7d-opus 5% used",
+      );
+      assert.equal(
+        formatRowQuotaConsumption({ fiveHourPercent: 14.5, sevenDayPercent: 3.2, attributionMode: "apportioned" }),
+        "5h 14.5% used · 7d 3.2% used",
+      );
+    } finally {
+      i18n.set(prev);
+    }
     assert.equal(fmtPercent(0.426), "42.6%");
     assert.equal(fmtMs(1450), "1.45s");
     assert.equal(fmtTps(84.2), "84.2 tok/s");
@@ -284,36 +314,88 @@ describe("usage formatting helpers", () => {
 });
 
 describe("shared usage UI perspective rendering", () => {
-  it("omits cost KPI and cost column in account-pool perspective while rendering row extra slot", () => {
-    const row = makeRow({ accountId: "acc-sub-1", accountLabel: "Claude Max" });
-    const kpiHtml = renderToStaticMarkup(
-      createElement(UsageKpiGrid, {
-        perspective: "account-pool",
-        totals: row,
-        rows: [row],
-      }),
-    );
-    assert.ok(!kpiHtml.includes('data-testid="usage-kpi-cost"'));
-    assert.ok(kpiHtml.includes("sp-usage-kpis--3"));
+  it("renders equivalent API cost, subscription disclaimer, quota consumption strip, and row extra slot in account-pool perspective", () => {
+    const prevLocale = i18n.get();
+    try {
+      i18n.set("zh-CN");
+      const row = makeRow({
+        accountId: "acc-sub-1",
+        accountLabel: "Claude Max",
+        billing: "subscription",
+        priceSource: "default",
+        estimatedCostUsd: 2.45,
+        quotaConsumption: { fiveHourPercent: 8.5, sevenDayPercent: 1.5, attributionMode: "apportioned" },
+      });
+      const kpiHtml = renderToStaticMarkup(
+        createElement(UsageKpiGrid, {
+          perspective: "account-pool",
+          totals: row,
+          rows: [row],
+          quotaConsumption: {
+            windows: [
+              {
+                windowKey: "5h",
+                windowKind: "5h",
+                windowLabel: "5h",
+                consumedPercent: 8.5,
+                attributionMode: "apportioned",
+              },
+              {
+                windowKey: "7d",
+                windowKind: "7d",
+                windowLabel: "7d",
+                consumedPercent: 3,
+                attributionMode: "exact",
+              },
+              {
+                windowKey: "7d-opus",
+                windowKind: "7d",
+                windowLabel: "7d-opus",
+                consumedPercent: 5,
+                attributionMode: "exact",
+              },
+            ],
+            hasApportioned: true,
+          },
+        }),
+      );
+      assert.ok(kpiHtml.includes('data-testid="usage-kpi-cost"'));
+      assert.ok(kpiHtml.includes("sp-usage-kpis--4"));
+      assert.ok(kpiHtml.includes("等效 API 费用"));
+      assert.ok(kpiHtml.includes("约 $2.450"));
+      assert.ok(kpiHtml.includes("不代表实际扣款"));
+      assert.ok(kpiHtml.includes('data-testid="usage-quota-consumption"'));
+      assert.ok(kpiHtml.includes("5h 消耗 8.5%"));
+      assert.ok(kpiHtml.includes("共享池估算"));
+      assert.ok(kpiHtml.includes("7d 消耗 3%"));
+      assert.ok(kpiHtml.includes("7d-opus 消耗 5%"));
+      assert.ok(!kpiHtml.includes("7d 消耗 8%"));
+      assert.ok(kpiHtml.includes("独用实测"));
 
-    const tableHtml = renderToStaticMarkup(
-      createElement(UsageBreakdownTable, {
-        perspective: "account-pool",
-        groupBy: "account",
-        onGroupByChange: () => {},
-        rows: [row],
-        totals: row,
-        effectiveSource: "account-pool",
-        sortKey: "totalTokens",
-        sortDir: "desc",
-        onSort: () => {},
-        onSelectRow: () => {},
-        renderRowExtra: (r) => createElement("span", { "data-quota-pill": r.accountId }, "5h 82%"),
-      }),
-    );
-    assert.ok(!tableHtml.includes('data-sort-key="estimatedCostUsd"'));
-    assert.ok(tableHtml.includes('data-quota-pill="acc-sub-1"'));
-    assert.ok(tableHtml.includes("Claude Max"));
+      const tableHtml = renderToStaticMarkup(
+        createElement(UsageBreakdownTable, {
+          perspective: "account-pool",
+          groupBy: "account",
+          onGroupByChange: () => {},
+          rows: [row],
+          totals: row,
+          effectiveSource: "account-pool",
+          sortKey: "totalTokens",
+          sortDir: "desc",
+          onSort: () => {},
+          onSelectRow: () => {},
+          renderRowExtra: (r) => createElement("span", { "data-quota-pill": r.accountId }, "5h 82%"),
+        }),
+      );
+      assert.ok(tableHtml.includes('data-sort-key="estimatedCostUsd"'));
+      assert.ok(tableHtml.includes('data-quota-pill="acc-sub-1"'));
+      assert.ok(tableHtml.includes("Claude Max"));
+      assert.ok(tableHtml.includes("约 $2.450"));
+      assert.ok(tableHtml.includes("订阅折算"));
+      assert.ok(tableHtml.includes("5h 消耗 8.5%"));
+    } finally {
+      i18n.set(prevLocale);
+    }
   });
 
   it("renders degraded notice when gatewayAvailable is false in global perspective and cost/perf in gateway", () => {
@@ -562,8 +644,9 @@ describe("shared usage UI perspective rendering", () => {
       const subRow = makeRow({
         key: "m-sub",
         source: "account-pool",
-        priceSource: "subscription",
-        estimatedCostUsd: null,
+        billing: "subscription",
+        priceSource: "default",
+        estimatedCostUsd: 0.75,
         unpricedRequests: 0,
       });
       const pricedRow = makeRow({
@@ -597,10 +680,10 @@ describe("shared usage UI perspective rendering", () => {
       const zhZero = renderTable([unpricedZero]);
       assert.equal(zhZero.match(/未定价/g)?.length, 1);
       const zhSub = renderTable([subRow]);
-      assert.ok(zhSub.includes("—") && zhSub.includes("订阅"));
+      assert.ok(zhSub.includes("约 $0.750") && zhSub.includes("订阅折算"));
       assert.equal(zhSub.match(/未定价/g)?.length ?? 0, 0);
       const zhPriced = renderTable([pricedRow]);
-      assert.ok(zhPriced.includes("$1.250") && zhPriced.includes("参考价"));
+      assert.ok(zhPriced.includes("约 $1.250") && zhPriced.includes("参考价"));
 
       i18n.set("en");
       const enUnpriced = renderTable([unpricedWithTokens]);
@@ -646,6 +729,26 @@ describe("shared usage UI perspective rendering", () => {
           unpricedRequests: 0,
           error: false,
         },
+        {
+          id: "e-sec",
+          ts: "2026-04-01T10:10:00.000Z",
+          source: "account-pool",
+          nativeOrigin: "runtime",
+          model: "claude-sonnet-4-6",
+          secretaryId: "neko-secretary",
+          workspacePath: "/tmp/secretary-cwd",
+          identityName: "Claude Sonnet",
+          freshInputTokens: 100,
+          cacheReadTokens: 0,
+          cacheWriteTokens: 0,
+          visibleOutputTokens: 50,
+          reasoningTokens: 0,
+          totalTokens: 150,
+          estimatedCostUsd: 0.01,
+          priceSource: "default",
+          unpricedRequests: 0,
+          error: false,
+        },
       ];
       const drawerTableHtml = renderToStaticMarkup(
         createElement(DataTable<UnifiedUsageLedgerEntry>, {
@@ -660,6 +763,7 @@ describe("shared usage UI perspective rendering", () => {
       assert.ok(!drawerTableHtml.includes('class="mono wrap"'));
       assert.ok(drawerTableHtml.includes('title="未归因"'));
       assert.ok(drawerTableHtml.includes('title="ExtremelyLongWorkspaceNameWithoutBreaksForEllipsisCheck"'));
+      assert.ok(drawerTableHtml.includes('title="秘书私聊 · neko-secretary"'));
     } finally {
       i18n.set(prevLocale);
     }

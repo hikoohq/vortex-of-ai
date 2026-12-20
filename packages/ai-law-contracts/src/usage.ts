@@ -1,10 +1,15 @@
 import type { GatewayProtocol } from "./harness.js";
+import type { QuotaScopeRef, RowQuotaConsumptionSummary, UnifiedQuotaConsumptionSummary } from "./quota.js";
+import type { CustomModelPriceRule } from "./usage-pricing-presets.js";
+
+export * from "./usage-pricing-presets.js";
 
 export const USAGE_RETENTION_DAYS = 90;
 
 export interface SessionUsageAttribution {
   workspaceId?: string;
   memberId?: string;
+  secretaryId?: string;
   identityId?: string;
   accountId?: string;
   harnessId?: string;
@@ -14,6 +19,8 @@ export interface SessionUsageAttribution {
   workspacePath?: string;
   recordId: string;
   configuredModel?: string;
+  /** The measured quota pool can be shared by several Harness installations. */
+  quotaScope?: QuotaScopeRef;
 }
 
 export interface RuntimeTurnUsageRecord extends Omit<SessionUsageAttribution, "configuredModel"> {
@@ -58,7 +65,7 @@ export interface RuntimeUsageRow extends RuntimeUsageTotals {
   memberId?: string;
   identityId?: string;
   source: "gateway" | "native" | "mixed";
-  priceSource?: "native" | "subscription" | "unpriced" | "mixed";
+  priceSource?: UnifiedUsagePriceSource;
   billing?: "subscription";
 }
 
@@ -84,6 +91,8 @@ export interface UnifiedUsageFilters {
   workspaceId?: string;
   workspacePath?: string;
   memberId?: string;
+  secretaryId?: string;
+  recordId?: string;
   identityId?: string;
   accountId?: string;
   targetId?: string;
@@ -141,6 +150,8 @@ export interface UnifiedUsageRow extends UnifiedUsageAttribution, UnifiedUsageTo
   date?: string;
   source: UnifiedUsageRowSource;
   priceSource: UnifiedUsagePriceSource;
+  billing?: "api" | "subscription" | "mixed";
+  quotaConsumption?: RowQuotaConsumptionSummary;
 }
 
 export interface UnifiedUsageSeriesPoint {
@@ -236,6 +247,7 @@ export interface UnifiedUsageSummary {
   facets?: UnifiedUsageFacets;
   nativeMeta?: UnifiedUsageNativeMeta;
   hasLegacyBuckets?: boolean;
+  quotaConsumption?: UnifiedQuotaConsumptionSummary;
 }
 
 export interface UnifiedUsageLedgerQuery extends UnifiedUsageQuery {
@@ -271,6 +283,7 @@ export interface UnifiedUsageLedgerEntry extends UnifiedUsageAttribution {
   reasoningTokens: number;
   totalTokens: number;
   estimatedCostUsd: number | null;
+  cacheSavedUsd?: number | null;
   ttftMs?: number;
   durationMs?: number;
   tps?: number;
@@ -324,4 +337,5 @@ export interface GatewayUsageFeed {
   gatewayNames: Record<string, string>;
   earliestGatewayBucketMs?: number;
   updatedAt?: string;
+  customRules?: CustomModelPriceRule[];
 }

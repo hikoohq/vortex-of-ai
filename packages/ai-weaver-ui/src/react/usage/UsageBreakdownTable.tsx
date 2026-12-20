@@ -15,12 +15,16 @@ import type {
 import {
   fmtCompactTokens,
   fmtCount,
+  fmtEquivUsd,
   fmtMs,
   fmtPercent,
   fmtTps,
-  fmtUsd,
+  formatRowQuotaConsumption,
   priceSourceLabel,
   priceSourceTone,
+  quotaAttributionLabel,
+  quotaAttributionTip,
+  quotaAttributionTone,
   sourceTagLabel,
   sourceTagTone,
 } from "./usage-format.js";
@@ -154,7 +158,7 @@ export function UsageBreakdownTable({
             <span className="sp-field-hint">
               {tr(
                 "shared.usage.table.unpricedNote",
-                "* 含 {count} 次未配置参考单价的 API 请求，费用列仅统计已定价部分（订阅账号本身不计 USD）。",
+                "* 含 {count} 次未匹配参考单价的请求，等效费用列仅统计已定价部分（订阅折算不代表实际扣款）。",
                 { count: fmtCount(totals.unpricedRequests) },
               )}
             </span>
@@ -175,7 +179,7 @@ export function UsageBreakdownTable({
               <tr>
                 <th>{dimensionMeta.columnHeader}</th>
                 <th>{tr("shared.usage.table.th.totalTokens", "总 Token")}</th>
-                {cfg.showCost && <th>{tr("shared.usage.table.th.estCost", "估算费用")}</th>}
+                {cfg.showCost && <th>{tr("shared.usage.table.th.estCost", "等效 API 费用")}</th>}
                 <th>{tr("shared.usage.table.th.cacheHit", "缓存命中")}</th>
                 {cfg.showPerf && (
                   <>
@@ -215,7 +219,7 @@ export function UsageBreakdownTable({
                 <th>{dimensionMeta.columnHeader}</th>
                 <th>{renderSortHead("totalTokens", tr("shared.usage.table.th.totalTokens", "总 Token"))}</th>
                 {cfg.showCost && (
-                  <th>{renderSortHead("estimatedCostUsd", tr("shared.usage.table.th.estCost", "估算费用"))}</th>
+                  <th>{renderSortHead("estimatedCostUsd", tr("shared.usage.table.th.estCost", "等效 API 费用"))}</th>
                 )}
                 <th>{renderSortHead("cacheHitRate", tr("shared.usage.table.th.cacheHit", "缓存命中"))}</th>
                 {cfg.showPerf && (
@@ -236,6 +240,18 @@ export function UsageBreakdownTable({
                 const rowDisplay = formatUsageRowDisplay(row, groupBy, activeFilters);
                 const canQuickFilterWorkspace = groupBy === "workspace" && Boolean(onQuickFilterWorkspace);
                 const extraNode = renderRowExtra ? renderRowExtra(row, { groupBy }) : null;
+                const rowQuotaText = formatRowQuotaConsumption(row.quotaConsumption);
+                const isSubRow =
+                  row.billing === "subscription" ||
+                  row.source === "account-pool" ||
+                  row.priceSource === "subscription";
+                const costBadgeLabel = isSubRow
+                  ? tr("shared.usage.priceSrc.sub", "订阅折算")
+                  : priceSourceLabel(row.priceSource);
+                const costBadgeTone = isSubRow ? "info" : priceSourceTone(row.priceSource);
+                const costTitle = isSubRow
+                  ? tr("shared.usage.priceSrc.subTooltip", "按 API 参考价折算，不代表实际扣款")
+                  : undefined;
                 return (
                   <tr
                     key={row.key}
@@ -262,11 +278,28 @@ export function UsageBreakdownTable({
                                 {rowDisplay.secondary}
                               </span>
                             )}
-                            {perspective === "global" && effectiveSource === "all" && groupBy !== "source" && (
+                            {((perspective === "global" && effectiveSource === "all" && groupBy !== "source") ||
+                              rowQuotaText) && (
                               <span className="sp-usage-row-tags">
-                                <StatusBadge tone={sourceTagTone(row.source)} plain>
-                                  {sourceTagLabel(row.source)}
-                                </StatusBadge>
+                                {perspective === "global" && effectiveSource === "all" && groupBy !== "source" && (
+                                  <StatusBadge tone={sourceTagTone(row.source)} plain>
+                                    {sourceTagLabel(row.source)}
+                                  </StatusBadge>
+                                )}
+                                {rowQuotaText && row.quotaConsumption && (
+                                  <span
+                                    className="sp-usage-row-quota-tag sp-mono"
+                                    title={quotaAttributionTip(row.quotaConsumption.attributionMode)}
+                                  >
+                                    <span>{rowQuotaText}</span>
+                                    <StatusBadge
+                                      tone={quotaAttributionTone(row.quotaConsumption.attributionMode)}
+                                      plain
+                                    >
+                                      {quotaAttributionLabel(row.quotaConsumption.attributionMode)}
+                                    </StatusBadge>
+                                  </span>
+                                )}
                               </span>
                             )}
                           </span>
@@ -306,16 +339,15 @@ export function UsageBreakdownTable({
                       </span>
                     </td>
                     {cfg.showCost && (
-                      <td className="sp-mono sp-usage-num-td">
+                      <td className="sp-mono sp-usage-num-td" title={costTitle}>
                         <span className="sp-usage-cost-cell">
                           <span>
-                            {row.priceSource === "subscription" ||
-                            (row.priceSource === "unpriced" && row.estimatedCostUsd == null)
+                            {row.estimatedCostUsd == null
                               ? "—"
-                              : fmtUsd(row.estimatedCostUsd, row.unpricedRequests)}
+                              : fmtEquivUsd(row.estimatedCostUsd, row.unpricedRequests)}
                           </span>
-                          <StatusBadge tone={priceSourceTone(row.priceSource)} plain>
-                            {priceSourceLabel(row.priceSource)}
+                          <StatusBadge tone={costBadgeTone} plain>
+                            {costBadgeLabel}
                           </StatusBadge>
                         </span>
                       </td>

@@ -52,6 +52,33 @@ test("quota updates checkedAt in memory and emits a heartbeat on the next newer 
   await store.dispose();
 });
 
+test("partial quota reports preserve the baseline time for each retained window across reload", async t => {
+  const { home, privateRoot } = await setupSessions(t), now = Date.now();
+  const at = (offset: number) => new Date(now + offset).toISOString();
+  const main = { key: "5h", usedPercent: 10, resetsAt: at(60_000) };
+  const spark = { key: "spark-5h", bucket: "spark", usedPercent: 20, resetsAt: at(60_000) };
+  const row = { source: "adapter-query", state: "ok", accountFingerprint: "a".repeat(16) } as const;
+  const store = new QuotaStore(home, privateRoot);
+  store.record("account", "pool", { ...row, checkedAt: at(0), windows: [main, spark] });
+  store.record("account", "pool", { ...row, checkedAt: at(1000), updatedWindowBucket: "spark", windows: [{ ...spark, usedPercent: 25 }] });
+  await store.dispose();
+
+  const transitions: Array<[string, string, string, number]> = [];
+  const reopened = new QuotaStore(home, privateRoot, undefined, undefined, undefined, (prev, next) => {
+    for (const before of prev.windows ?? []) {
+      const after = next.windows?.find(window => window.key === before.key);
+      if (after && after.usedPercent !== before.usedPercent)
+        transitions.push([before.key, prev.checkedAt, next.checkedAt, after.usedPercent! - before.usedPercent!]);
+    }
+  });
+  await reopened.load();
+  reopened.record("account", "pool", { ...row, checkedAt: at(2000), updatedWindowBucket: null, windows: [{ ...main, usedPercent: 15 }] });
+  reopened.record("account", "pool", { ...row, checkedAt: at(2000), windows: [main] });
+  reopened.record("account", "pool", { ...row, checkedAt: at(3000), accountFingerprint: "b".repeat(16), windows: [spark] });
+  assert.deepEqual(transitions, [["5h", at(0), at(2000), 5]]);
+  await reopened.dispose();
+});
+
 test("quota cache persists sanitized monotonic observations and projects expiry", async t => {
   const { home, privateRoot } = await setupSessions(t), now = Date.UTC(2026, 0, 1);
   t.mock.timers.enable({ apis: ["Date"], now });

@@ -265,7 +265,6 @@ export function UsageDashboard<TSummary extends UnifiedUsageSummary = UnifiedUsa
     summaryState.filterKey === activeFilterKey &&
     summaryState.data.range === range &&
     (range !== "custom" || (summaryState.data.fromDate === customFrom && summaryState.data.toDate === customTo)) &&
-    summaryState.data.groupBy === groupBy &&
     summaryState.data.gatewayId === scopedGatewayId &&
     (summaryState.data.source ?? effectiveSource) === effectiveSource
       ? summaryState.data
@@ -324,6 +323,8 @@ export function UsageDashboard<TSummary extends UnifiedUsageSummary = UnifiedUsa
   const totals = scopedSummary?.totals ?? null;
   const nativeMeta = scopedSummary?.nativeMeta;
   const awaitingScopedSummary = validCustom && !error && !scopedSummary && (loading || settledQueryKey !== currentQueryKey);
+  const tableRows = scopedSummary && scopedSummary.groupBy === groupBy ? scopedSummary.rows : [];
+  const tableLoading = awaitingScopedSummary || (scopedSummary !== null && scopedSummary.groupBy !== groupBy);
   const showDegradedNotice =
     perspective !== "gateway" && scopedSummary !== null && scopedSummary.gatewayAvailable === false;
 
@@ -452,6 +453,7 @@ export function UsageDashboard<TSummary extends UnifiedUsageSummary = UnifiedUsa
           facets={facets}
           gatewayAvailable={scopedSummary?.gatewayAvailable ?? true}
           budgetStatus={effectiveBudget}
+          quotaConsumption={scopedSummary?.quotaConsumption ?? null}
         />
       )}
 
@@ -492,9 +494,9 @@ export function UsageDashboard<TSummary extends UnifiedUsageSummary = UnifiedUsa
         perspective={perspective}
         groupBy={groupBy}
         onGroupByChange={setGroupBy}
-        rows={scopedSummary?.rows ?? []}
+        rows={tableRows}
         totals={totals}
-        loading={awaitingScopedSummary}
+        loading={tableLoading}
         effectiveSource={effectiveSource}
         activeFilters={activeFilters}
         hasActiveFilters={hasActiveFilters}

@@ -11,6 +11,8 @@ export type QuotaState = "ok" | "low" | "exhausted" | "unknown" | "unsupported";
 export type QuotaSource = "adapter-query" | "response-header" | "harness-event" | "runtime-error";
 export type QuotaUnit = "usd" | "cny" | "credits" | "requests" | "tokens" | "percent";
 export type QuotaAlertLevel = "low" | "exhausted";
+export type QuotaConsumptionWindowKind = "5h" | "7d";
+export type QuotaConsumptionAttributionMode = "exact" | "apportioned" | "unattributed";
 export const CORE_QUOTA_CHANGED_EVENT = "core.quota.changed" as const;
 export const QUOTA_AUTO_REFRESH_OFFLINE_MS = 60_000;
 export const QUOTA_AUTO_REFRESH_ONLINE_MS = 5 * 60_000;
@@ -41,6 +43,36 @@ export interface QuotaWindow {
   resetsAt?: string;
   /** Set on read when the observed reset has elapsed. Omitted from persisted observations. */
   resetElapsed?: boolean;
+}
+
+export interface QuotaConsumptionWindowSummary {
+  windowKey: string;
+  windowKind: QuotaConsumptionWindowKind;
+  windowLabel?: string;
+  consumedPercent: number;
+  attributionMode: QuotaConsumptionAttributionMode;
+}
+
+export interface RowQuotaConsumptionSummary {
+  fiveHourPercent?: number;
+  sevenDayPercent?: number;
+  attributionMode: QuotaConsumptionAttributionMode;
+}
+
+export interface UnifiedQuotaConsumptionSummary {
+  windows: QuotaConsumptionWindowSummary[];
+  hasApportioned: boolean;
+}
+
+export function classifyQuotaConsumptionWindow(
+  { key, label = "", windowMinutes }: Pick<QuotaWindow, "key" | "label" | "windowMinutes">,
+  source?: QuotaSource,
+): QuotaConsumptionWindowKind | undefined {
+  const names = [key, label].map(value => value.toLowerCase().replace(/[-_]+/g, " "));
+  if (source === "runtime-error" || names.some(value => /\b(?:[io]?tpm|rpm|(?:requests?|tokens?) per minute)\b/.test(value))) return;
+  if (windowMinutes !== undefined) return windowMinutes === 300 ? "5h" : windowMinutes === 10_080 ? "7d" : undefined;
+  if (names.some(value => /\b(?:5\s*(?:h(?:ours?)?|hr?s?)|300\s*(?:m|min(?:utes?)?)|five\s+hours?)\b/.test(value))) return "5h";
+  if (names.some(value => /\b(?:7\s*d(?:ays?)?|10080\s*(?:m|min(?:utes?)?)|seven\s+days?|weekly|1\s*w(?:eek)?)\b/.test(value))) return "7d";
 }
 
 export function isPeriodicQuotaWindow(

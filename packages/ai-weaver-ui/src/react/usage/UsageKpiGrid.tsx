@@ -1,8 +1,10 @@
 import { useMemo } from "react";
 import { tr } from "../../i18n.js";
 import { useUiLocale } from "../bridge.js";
+import { StatusBadge } from "../controls.js";
 import { CountUpMetric } from "../motion-primitives.js";
 import type {
+  UnifiedQuotaConsumptionSummary,
   UnifiedUsageBudgetStatus,
   UnifiedUsageFacets,
   UnifiedUsageRow,
@@ -14,11 +16,16 @@ import {
   fmtCompactTokens,
   fmtCount,
   fmtDelta,
+  fmtEquivUsd,
   fmtMs,
   fmtPercent,
+  formatQuotaWindowConsumption,
   fmtToken,
   fmtTps,
   fmtUsd,
+  quotaAttributionLabel,
+  quotaAttributionTip,
+  quotaAttributionTone,
   type DeltaBadge,
 } from "./usage-format.js";
 import { getUsagePerspectiveConfig } from "./usage-options.js";
@@ -42,6 +49,7 @@ export interface UsageKpiGridProps {
   facets?: UnifiedUsageFacets | null;
   gatewayAvailable?: boolean;
   budgetStatus?: UnifiedUsageBudgetStatus | null;
+  quotaConsumption?: UnifiedQuotaConsumptionSummary | null;
 }
 
 export function UsageKpiGrid({
@@ -52,13 +60,22 @@ export function UsageKpiGrid({
   facets = null,
   gatewayAvailable = true,
   budgetStatus = null,
+  quotaConsumption = null,
 }: UsageKpiGridProps) {
   const locale = useUiLocale();
   const cfg = getUsagePerspectiveConfig(perspective);
 
   const hasSubscriptionRows = useMemo(
-    () => rows.some((r) => r.priceSource === "subscription" || r.priceSource === "mixed"),
-    [rows],
+    () =>
+      perspective === "account-pool" ||
+      rows.some(
+        (r) =>
+          r.billing === "subscription" ||
+          r.billing === "mixed" ||
+          r.source === "account-pool" ||
+          r.priceSource === "subscription",
+      ),
+    [perspective, rows],
   );
 
   const segTokenSum =
@@ -134,37 +151,40 @@ export function UsageKpiGrid({
   }, [locale, totals.errorBreakdown]);
 
   const gridClass =
-    perspective === "account-pool"
-      ? "sp-usage-kpis sp-usage-kpis--3"
-      : perspective === "global"
-        ? "sp-usage-kpis sp-usage-kpis--4"
-        : "sp-usage-kpis sp-usage-kpis--6";
+    perspective === "account-pool" || perspective === "global"
+      ? "sp-usage-kpis sp-usage-kpis--4"
+      : "sp-usage-kpis sp-usage-kpis--6";
 
   const costSubText = () => {
-    if (totals.estimatedCostUsd === null && hasSubscriptionRows) {
-      return tr("shared.usage.kpi.subBill", "订阅账号不计 USD");
-    }
     if (totals.estimatedCostUsd === null && totals.unpricedRequests > 0) {
-      return tr("shared.usage.kpi.moreUnpriced", "另有 {n} 次请求未配置单价", { n: totals.unpricedRequests });
+      return tr("shared.usage.kpi.moreUnpriced", "另有 {n} 次请求未匹配参考单价", { n: totals.unpricedRequests });
+    }
+    if (perspective === "account-pool") {
+      return tr("shared.usage.kpi.subBill", "按 API 参考价折算，不代表实际扣款");
     }
     if (perspective === "gateway" && budgetStatus) {
-      return tr("shared.usage.kpi.projected", "预测月底 {usd}{saved}{suffix}", {
+      return tr("shared.usage.kpi.projected", "真实 API 预测月底 {usd}{saved}{suffix}", {
         usd: fmtUsd(budgetStatus.projectedMonthUsd),
         saved: totals.cacheSavedUsd
           ? tr("shared.usage.kpi.savedSuffix", " · 缓存省 {usd}", { usd: fmtUsd(totals.cacheSavedUsd) })
           : "",
-        suffix: hasSubscriptionRows ? tr("shared.usage.kpi.subSuffix", "（不含订阅）") : "",
+        suffix: hasSubscriptionRows ? tr("shared.usage.kpi.subSuffix", "（预算不含订阅）") : "",
       });
     }
     if (!gatewayAvailable && perspective === "global") {
-      return tr("shared.usage.kpi.gwOfflineCost", "网关离线，仅含已验证原生费用");
+      return hasSubscriptionRows
+        ? tr("shared.usage.kpi.subMixedNote", "含订阅折算（不代表实际扣款）")
+        : tr("shared.usage.kpi.gwOfflineCost", "网关离线，按内置主流模型参考价估算");
     }
     return hasSubscriptionRows || perspective === "global"
-      ? tr("shared.usage.kpi.apiRefNote", "仅计已定价 API 流量，订阅账号不估 USD")
-      : tr("shared.usage.kpi.localPriceNote", "按本地参考价与自定义规则估算");
+      ? tr("shared.usage.kpi.apiRefNote", "按 API 参考价折算，订阅不代表实际扣款")
+      : tr("shared.usage.kpi.localPriceNote", "按自定义单价与内置参考价估算");
   };
 
+  const quotaWindows = quotaConsumption?.windows.filter((w) => w.consumedPercent > 0) ?? [];
+
   return (
+    <>
     <div className={gridClass} data-testid="usage-kpis" data-perspective={perspective}>
       <div className="sp-usage-kpi">
         <div className="sp-usage-kpi-head">
@@ -190,14 +210,14 @@ export function UsageKpiGrid({
       {cfg.showCost && (
         <div className="sp-usage-kpi" data-testid="usage-kpi-cost">
           <div className="sp-usage-kpi-head">
-            <span className="sp-usage-kpi-label">{tr("shared.usage.kpi.estCost", "API 估算费用")}</span>
+            <span className="sp-usage-kpi-label">{tr("shared.usage.kpi.estCost", "等效 API 费用")}</span>
             <DeltaPill delta={costDelta} inverse />
           </div>
           <strong className="sp-usage-kpi-val sp-mono">
             <CountUpMetric
               value={totals.estimatedCostUsd}
-              format={(n) => fmtUsd(n, totals.unpricedRequests)}
-              fallback={fmtUsd(totals.estimatedCostUsd, totals.unpricedRequests)}
+              format={(n) => fmtEquivUsd(n, totals.unpricedRequests)}
+              fallback={fmtEquivUsd(totals.estimatedCostUsd, totals.unpricedRequests)}
             />
           </strong>
           {perspective === "gateway" && hasBudgetLimit && (
@@ -324,5 +344,32 @@ export function UsageKpiGrid({
         </>
       )}
     </div>
+    {quotaWindows.length > 0 && (
+      <div className="sp-usage-quota-strip" data-testid="usage-quota-consumption">
+        <span className="sp-usage-quota-title">
+          {tr("shared.usage.quota.stripTitle", "周期额度消耗")}
+        </span>
+        <div className="sp-usage-quota-pills">
+          {quotaWindows.map((win) => (
+            <span
+              key={win.windowKey || win.windowKind}
+              className="sp-usage-quota-pill"
+              title={quotaAttributionTip(win.attributionMode)}
+            >
+              <strong className="sp-mono">{formatQuotaWindowConsumption(win)}</strong>
+              <StatusBadge tone={quotaAttributionTone(win.attributionMode)} plain>
+                {quotaAttributionLabel(win.attributionMode)}
+              </StatusBadge>
+            </span>
+          ))}
+        </div>
+        {quotaConsumption?.hasApportioned && (
+          <span className="sp-usage-quota-note sp-meta">
+            {tr("shared.usage.quota.apportionedNote", "含多席位并发共用账号池，按同窗等效 API 费用/Token 占比加权估算。")}
+          </span>
+        )}
+      </div>
+    )}
+    </>
   );
 }

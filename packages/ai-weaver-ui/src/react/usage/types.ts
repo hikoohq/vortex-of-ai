@@ -1,5 +1,8 @@
 import type { ReactNode } from "react";
 import type {
+  QuotaConsumptionAttributionMode,
+  RowQuotaConsumptionSummary,
+  UnifiedQuotaConsumptionSummary,
   UnifiedUsageBudgetConfig,
   UnifiedUsageBudgetStatus,
   UnifiedUsageEntrySource,
@@ -26,6 +29,9 @@ import type {
 } from "@hikoo-core/ai-law-contracts";
 
 export type {
+  QuotaConsumptionAttributionMode,
+  RowQuotaConsumptionSummary,
+  UnifiedQuotaConsumptionSummary,
   UnifiedUsageBudgetConfig,
   UnifiedUsageBudgetStatus,
   UnifiedUsageEntrySource,

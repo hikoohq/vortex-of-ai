@@ -1,6 +1,8 @@
 import { tr } from "../../i18n.js";
 import type { StatusTone } from "../controls.js";
 import type {
+  QuotaConsumptionAttributionMode,
+  RowQuotaConsumptionSummary,
   UnifiedUsageErrorKind,
   UnifiedUsagePriceSource,
   UnifiedUsageRowSource,
@@ -82,6 +84,81 @@ export function fmtUsd(value: number | null | undefined, unpricedCount = 0): str
   else if (value < 10) formatted = `$${value.toFixed(3)}`;
   else formatted = `$${value.toFixed(2)}`;
   return unpricedCount > 0 ? `${formatted}*` : formatted;
+}
+
+export function fmtEquivUsd(value: number | null | undefined, unpricedCount = 0): string {
+  if (value === null || value === undefined || !Number.isFinite(value)) {
+    return fmtUsd(value, unpricedCount);
+  }
+  return tr("shared.usage.kpi.estCostValue", "约 {usd}", { usd: fmtUsd(value, unpricedCount) });
+}
+
+export function fmtQuotaDeltaPercent(percent: number | null | undefined): string {
+  if (percent === null || percent === undefined || !Number.isFinite(percent) || percent <= 0) return "0%";
+  if (percent < 0.1) return "<0.1%";
+  const rounded = Math.round(percent * 10) / 10;
+  return `${Number.isInteger(rounded) ? rounded.toFixed(0) : rounded.toFixed(1)}%`;
+}
+
+export function quotaAttributionLabel(mode: QuotaConsumptionAttributionMode): string {
+  switch (mode) {
+    case "exact":
+      return tr("shared.usage.quota.exact", "独用实测");
+    case "apportioned":
+      return tr("shared.usage.quota.apportioned", "共享池估算");
+    case "unattributed":
+    default:
+      return tr("shared.usage.quota.unattributed", "账号观测");
+  }
+}
+
+export function quotaAttributionTone(mode: QuotaConsumptionAttributionMode): StatusTone {
+  switch (mode) {
+    case "exact":
+      return "ok";
+    case "apportioned":
+      return "waiting";
+    case "unattributed":
+    default:
+      return "idle";
+  }
+}
+
+export function quotaAttributionTip(mode: QuotaConsumptionAttributionMode): string {
+  switch (mode) {
+    case "exact":
+      return tr("shared.usage.quota.exactTip", "观测窗内仅单一席位/会话活跃，直接记录周期额度差值。");
+    case "apportioned":
+      return tr("shared.usage.quota.apportionedTip", "多席位/多会话并发共用同一账号池，按同窗等效 API 费用（或 Token）占比加权分摊估算。");
+    case "unattributed":
+    default:
+      return tr("shared.usage.quota.unattributedTip", "观测到的账号周期额度增量（区间内无对应运行时归因回合）。");
+  }
+}
+
+export function formatQuotaWindowConsumption(win: {
+  windowKey?: string;
+  windowKind: "5h" | "7d";
+  windowLabel?: string;
+  consumedPercent: number;
+}): string {
+  const pct = fmtQuotaDeltaPercent(win.consumedPercent);
+  const label = (win.windowLabel || win.windowKey || win.windowKind).trim();
+  if (label === "5h") return tr("shared.usage.quota.5h", "5h 消耗 {pct}", { pct });
+  if (label === "7d") return tr("shared.usage.quota.7d", "7d 消耗 {pct}", { pct });
+  return tr("shared.usage.quota.window", "{window} 消耗 {pct}", { window: label, pct });
+}
+
+export function formatRowQuotaConsumption(quota?: RowQuotaConsumptionSummary | null): string | null {
+  if (!quota) return null;
+  const parts: string[] = [];
+  if (quota.fiveHourPercent !== undefined && quota.fiveHourPercent > 0) {
+    parts.push(tr("shared.usage.quota.5h", "5h 消耗 {pct}", { pct: fmtQuotaDeltaPercent(quota.fiveHourPercent) }));
+  }
+  if (quota.sevenDayPercent !== undefined && quota.sevenDayPercent > 0) {
+    parts.push(tr("shared.usage.quota.7d", "7d 消耗 {pct}", { pct: fmtQuotaDeltaPercent(quota.sevenDayPercent) }));
+  }
+  return parts.length > 0 ? parts.join(" · ") : null;
 }
 
 export function fmtBudgetUsd(value: number, unpricedRequests = 0, known = true): string {

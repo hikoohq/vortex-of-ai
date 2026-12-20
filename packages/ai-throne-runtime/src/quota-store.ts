@@ -5,7 +5,7 @@ import { isDeepStrictEqual } from "node:util";
 import {
   busy, canKeepQuotaLowState, canUsePaidQuotaFallback, classifyQuotaState, isPeriodicQuotaWindow, isQuotaWindowShortLabel, isRuntimeQuotaCooldown,
   isValidAccountFingerprint, isValidQuotaBucket, primaryQuotaWindowKey, projectQuotaSnapshot, quotaScopeKey, quotaWindowResetAt, runtimeQuotaCooldownEndsAt,
-  type HarnessQuotaUpdate, type QuotaChangedEvent, type QuotaGetResult, type UnifiedQuotaSnapshot,
+  type HarnessQuotaUpdate, type QuotaChangedEvent, type QuotaGetResult, type QuotaWindow, type UnifiedQuotaSnapshot,
 } from "@hikoo-core/ai-law-contracts";
 import { readJsonFile, redactLogText, SerialQueue, hikooIdSchema, writeJsonAtomic, z } from "@hikoo-core/ai-tide-core";
 
@@ -22,7 +22,7 @@ const window = z.object({ ...quantity, key: windowKey, usedPercent: amount.max(1
   label: label.optional(), poolId: windowKey.optional(), group: windowKey.optional(),
   bucket: z.string().refine(isValidQuotaBucket).optional(),
   status: z.enum(["low", "exhausted"]).optional(),
-  models: z.array(label).max(32).optional(), windowMinutes: z.number().positive().optional() });
+  models: z.array(label).max(32).optional(), windowMinutes: z.number().positive().optional(), observedAt: timestamp.optional() });
 const snapshotSchema = z.object({
   ...quantity,
   scope: storedQuotaScope,
@@ -52,10 +52,14 @@ const snapshotSchema = z.object({
 const cacheSchema = z.object({ version: z.literal(1), items: z.array(z.unknown()) });
 const key = (scope: Scope, scopeId: string, bucket?: string) => quotaScopeKey({ scope, id: scopeId, bucket });
 
-function sanitize(input: unknown) {
+function sanitize(input: unknown, windowTimes: WeakMap<QuotaWindow, string>, restoring = false) {
   const parsed = snapshotSchema.safeParse(input);
   if (!parsed.success) return null;
-  const { state, message, windows, ...snapshot } = parsed.data;
+  const { state, message, windows: reported, ...snapshot } = parsed.data;
+  const windows = reported?.map(({ observedAt, ...window }) => {
+    windowTimes.set(window, restoring && observedAt && observedAt <= snapshot.checkedAt ? observedAt : snapshot.checkedAt);
+    return window;
+  });
   const classified = classifyQuotaState({ ...snapshot, windows });
   const keepState = Boolean(snapshot.errorKind) || state === "unsupported" || state === "exhausted" || canKeepQuotaLowState(parsed.data)
     || (state === "ok" && classified === "unknown");
@@ -98,12 +102,14 @@ export class QuotaStore {
   private readonly generations = new Map<string, number>();
   private readonly lastEmittedAt = new Map<string, number>();
   private readonly activeFingerprints = new Map<string, string | null>();
+  private readonly windowTimes = new WeakMap<QuotaWindow, string>();
   private generation = 0;
 
   constructor(
     home: string, privateRoot: string, private readonly emit?: (event: QuotaChangedEvent) => void,
     private readonly now = () => Date.now(),
     private readonly onInvalidate?: (scope: Scope, scopeId: string, bucket?: string) => void,
+    private readonly onTransition?: (prev: UnifiedQuotaSnapshot, next: UnifiedQuotaSnapshot) => void,
   ) {
     this.file = join(home, "cache", "quota-snapshots.json");
     this.legacyFile = join(privateRoot, "quota-cache.json");
@@ -130,7 +136,7 @@ export class QuotaStore {
     const cache = cacheSchema.safeParse(data);
     if (!cache.success) return;
     for (const value of cache.data.items) {
-      const snapshot = sanitize(value);
+      const snapshot = sanitize(value, this.windowTimes, true);
       if (!snapshot) continue;
       delete snapshot.message;
       const id = key(snapshot.scope, snapshot.scopeId, snapshot.bucket);
@@ -221,7 +227,7 @@ export class QuotaStore {
   record(scope: Scope, scopeId: string, update: HarnessQuotaUpdate): UnifiedQuotaSnapshot | null {
     const { updatedWindowBucket } = update;
     if (updatedWindowBucket != null && !isValidQuotaBucket(updatedWindowBucket)) return null;
-    let snapshot = sanitize({ ...update, scope, scopeId });
+    let snapshot = sanitize({ ...update, scope, scopeId }, this.windowTimes);
     if (!snapshot || !this.acceptsFingerprint(scope, scopeId, snapshot.accountFingerprint)) return null;
     const { bucket } = snapshot;
     const id = key(scope, scopeId, bucket);
@@ -235,6 +241,8 @@ export class QuotaStore {
     if (isDeepStrictEqual(previous, snapshot))
       return this.get(scope, scopeId, bucket);
     if (!this.setObservation(id, snapshot)) return this.get(scope, scopeId, bucket);
+    if (previous && previous.checkedAt < snapshot.checkedAt && previous.accountFingerprint === snapshot.accountFingerprint &&
+      isSuccessfulQuotaRead(previous) && isSuccessfulQuotaRead(snapshot)) this.emitTransitions(previous, snapshot);
     const { checkedAt: _checkedAt, ...payload } = snapshot;
     const { checkedAt: _previousCheckedAt, ...previousPayload } = previous ?? {};
     const payloadSame = isDeepStrictEqual(previousPayload, payload);
@@ -246,6 +254,20 @@ export class QuotaStore {
     const projected = this.get(scope, scopeId, bucket)!;
     this.emit?.({ scope, scopeId, ...(bucket && { bucket }), snapshot: projected });
     return projected;
+  }
+
+  private emitTransitions(previous: StoredQuotaSnapshot, next: StoredQuotaSnapshot) {
+    if (!this.onTransition) return;
+    // A partial report retains other windows at their last measured times.
+    const intervals = new Map<string, QuotaWindow[]>();
+    for (const window of previous.windows ?? []) {
+      const checkedAt = this.windowTimes.get(window) ?? previous.checkedAt;
+      const windows = intervals.get(checkedAt) ?? [];
+      windows.push(window);
+      intervals.set(checkedAt, windows);
+    }
+    if (!intervals.size) this.onTransition(previous, next);
+    for (const [checkedAt, windows] of intervals) this.onTransition({ ...previous, checkedAt, windows }, next);
   }
 
   private latestObservation(id: string): StoredQuotaSnapshot | undefined {
@@ -339,9 +361,13 @@ export class QuotaStore {
     return this.writer.run(() => writeJsonAtomic(this.file, { version: 1,
       items: [...this.items.values(), ...this.runtimeCooldowns.values()].map(({ message, planLabel, consoleUrl, balanceBreakdown, burnRate, windows, ...row }) => ({
         ...row,
-        ...(windows && { windows: windows.map(({ key, label, status, usedPercent, remaining, limit, unit, resetsAt, windowMinutes, bucket }) =>
-          ({ key, ...(isQuotaWindowShortLabel(label) && { label }), ...(status && { status }),
-            usedPercent, remaining, limit, unit, resetsAt, windowMinutes, ...(bucket && { bucket }) })) }),
+        ...(windows && { windows: windows.map(window => {
+          const { key, label, status, usedPercent, remaining, limit, unit, resetsAt, windowMinutes, bucket } = window;
+          const observedAt = this.windowTimes.get(window);
+          return { key, ...(isQuotaWindowShortLabel(label) && { label }), ...(status && { status }),
+            usedPercent, remaining, limit, unit, resetsAt, windowMinutes, ...(bucket && { bucket }),
+            ...(observedAt && observedAt !== row.checkedAt && { observedAt }) };
+        }) }),
       })),
     }, { mode: 0o600 }));
   }

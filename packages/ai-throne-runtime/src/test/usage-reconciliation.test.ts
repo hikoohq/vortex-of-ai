@@ -8,6 +8,7 @@ import { readCatalog, writeResource } from "@hikoo-core/ai-scroll-spec";
 import { walkFiles } from "@hikoo-core/ai-tide-core";
 import { collectExtraUsageTargets, scanLocalUsage, usageId, usageJsonLines, usageObject, usageText } from "@hikoo-core/ai-tide-core/adapter";
 import { UnifiedUsageService } from "../unified-usage.js";
+import { TurnUsageStore } from "../turn-usage-store.js";
 import { dateKey } from "../usage-stats.js";
 import { host, setupSessions } from "./session-fixture.js";
 
@@ -68,8 +69,7 @@ function saveAccountSession(f: Fixture, profile: string, ts: Date, nativeSession
 
 function publishFeed(f: Fixture, ts: Date, options: { billing?: "api" | "subscription"; cost?: number; accountId?: string } = {}) {
   const { billing = "api", cost = 1.5, accountId } = options;
-  const pricing = { billing, accountId, priceSource: billing === "subscription" ? "subscription" : "default",
-    estimatedCostUsd: billing === "subscription" ? null : cost, unpricedRequests: 0 } as const;
+  const pricing = { billing, accountId, priceSource: "default", estimatedCostUsd: cost, unpricedRequests: 0 } as const;
   const bucket: GatewayUsageFeedBucket = { date: dateKey(ts), hour: ts.getHours(), source: "gateway", gatewayId, model, identityId,
     targetId: f.adapter.targetId, ...pricing, cacheSavedUsd: null,
     requests: 1, errors: 0, failoverSaves: 0, usageKnownRequests: 1, usageUnknownRequests: 0, inputTokens: 10, outputTokens: 1,
@@ -115,7 +115,7 @@ test("U04 preserves saved account ownership across a hot cache, cold scan, rewri
     assert.equal(report.totals.totalTokens, 11 + newTokens);
     assert.equal(report.nativeMeta?.dedupedNativeCount, 1);
     assert.deepEqual(report.rows.map(row => [row.accountId, row.totalTokens, row.estimatedCostUsd, row.priceSource, row.unpricedRequests]), [
-      ["one", 11, null, "subscription", 0], ...(newTokens ? [["two", newTokens, null, "subscription", 0]] : []),
+      ["one", 11, null, "unpriced", 1], ...(newTokens ? [["two", newTokens, null, "unpriced", 1]] : []),
     ]);
   };
   verify(await f.core<UnifiedUsageSummary>("usage.unified.summary", query));
@@ -171,10 +171,11 @@ test("U06 reconciles a historical gateway subscription once and keeps its record
   const verify = async (available: boolean) => {
     const summary = await f.core<UnifiedUsageSummary>("usage.unified.summary", { groupBy: "account" });
     assert.deepEqual([summary.gatewayAvailable, summary.totals.totalTokens, summary.totals.estimatedCostUsd, summary.totals.unpricedRequests],
-      [available, 11, null, 0]);
-    assert.deepEqual(summary.rows.map(row => [row.source, row.priceSource, row.accountId]), [["gateway", "subscription", "one"]]);
+      [available, 11, available ? 1.5 : null, available ? 0 : 1]);
+    assert.deepEqual(summary.rows.map(row => [row.source, row.priceSource, row.accountId]), [["gateway", available ? "default" : "unpriced", "one"]]);
     const ledger = await f.core<UnifiedUsageLedgerResult>("usage.unified.ledger", {});
-    assert.deepEqual(ledger.entries.map(row => [row.totalTokens, row.billing, row.estimatedCostUsd, row.accountId]), [[11, "subscription", null, "one"]]);
+    assert.deepEqual(ledger.entries.map(row => [row.totalTokens, row.billing, row.estimatedCostUsd, row.accountId]),
+      [[11, "subscription", available ? 1.5 : null, "one"]]);
   };
   await verify(true);
   await saveIdentity(f, { accountId: "two" });
@@ -208,10 +209,10 @@ for (const billing of ["subscription", "api"] as const) {
     await saveIdentity(f, { accountId: "two" });
     await verify(true, billing, bucket.estimatedCostUsd, bucket.priceSource, 0, subscribed ? "two" : undefined);
     await f.runtime.unregister(gateway);
-    await verify(false, billing, null, subscribed ? "subscription" : "unpriced", subscribed ? 0 : 1, subscribed ? "two" : undefined);
+    await verify(false, billing, null, "unpriced", 1, subscribed ? "two" : undefined);
     if (subscribed) {
       await saveIdentity(f, { gateway: gatewayId });
-      await verify(false, billing, null, "subscription", 0);
+      await verify(false, billing, null, "unpriced", 1);
     }
   });
 }
@@ -260,7 +261,7 @@ test("U08 scans a standalone gateway identity profile without session or runtime
 test("U12 legacy usage RPCs project subscription pricing without rewriting historical turn data", async t => {
   const f = await codex(t), ts = new Date(Date.now() - 60_000);
   await saveIdentity(f);
-  await recordTurn(f, ts, 10, { recordId: "legacy-native", routeMode: "native", identityId }, { cost: 1.5 });
+  await recordTurn(f, ts, 12, { recordId: "legacy-native", routeMode: "native", identityId }, { model: "gpt-5-mini", cost: 1.5 });
   const file = join(f.privateRoot, "turn-usage.jsonl"), persisted = await readFile(file);
   const query = { groupBy: "source" };
   assert.equal((await f.core<RuntimeUsageSummary>("usage.runtime.summary", {})).totals.estimatedCostUsd, 1.5);
@@ -268,12 +269,93 @@ test("U12 legacy usage RPCs project subscription pricing without rewriting histo
   await f.resources.turnUsage.recover();
   const legacy = await f.core<RuntimeUsageSummary>("usage.runtime.summary", {});
   const unified = await f.core<UnifiedUsageSummary>("usage.unified.summary", query);
-  assert.deepEqual([legacy.totals.totalTokens, legacy.totals.estimatedCostUsd, legacy.totals.unpricedRequests], [11, null, 0]);
-  assert.deepEqual(legacy.rows.map(row => [row.billing, row.priceSource]), [["subscription", "subscription"]]);
-  assert.deepEqual([unified.totals.totalTokens, unified.totals.estimatedCostUsd, unified.totals.unpricedRequests], [11, null, 0]);
+  assert.deepEqual([legacy.totals.totalTokens, legacy.totals.estimatedCostUsd, legacy.totals.unpricedRequests], [13, 0.000005, 0]);
+  assert.deepEqual(legacy.rows.map(row => [row.billing, row.priceSource]), [["subscription", "default"]]);
+  assert.deepEqual([unified.totals.totalTokens, unified.totals.estimatedCostUsd, unified.totals.unpricedRequests], [13, 0.000005, 0]);
   const entries = await f.core<Array<Omit<RuntimeTurnUsageRecord, "estimatedCostUsd"> & { estimatedCostUsd: number | null; billing: string;
     unpricedRequests: number; priceSource: string }>>("usage.runtime.entries", {});
   assert.deepEqual(entries.map(row => [row.billing, row.accountId, row.estimatedCostUsd, row.priceSource, row.unpricedRequests]),
-    [["subscription", "two", null, "subscription", 0]]);
+    [["subscription", "two", 0.000005, "default", 0]]);
   assert.deepEqual(await readFile(file), persisted);
+});
+
+test("legacy gateway traffic remains visible by known runtime session while tagged traffic reconciles once", async t => {
+  const f = await codex(t), time = new Date(Date.now() - 60_000);
+  const recordId = "secretary-record", secretaryId = "helper", query = { recordId, secretaryId };
+  await recordTurn(f, time, 10, { recordId, secretaryId, identityId, gatewayId, routeMode: "gateway" });
+  const feed = publishFeed(f, time);
+  const summary = (filters: Record<string, unknown>) => f.core<UnifiedUsageSummary>("usage.unified.summary", filters);
+  assert.equal((await summary({})).totals.requests, 1);
+  assert.deepEqual([(await summary(query)).totals.requests, (await summary(query)).totals.estimatedCostUsd], [1, null]);
+  for (const row of [...feed.buckets, ...feed.recentLedger]) Object.assign(row, query);
+  assert.deepEqual([(await summary(query)).totals.requests, (await summary(query)).totals.estimatedCostUsd], [1, 1.5]);
+});
+
+test("two gateway requests cover one turn and nearby incomplete evidence stays with its own turn", async t => {
+  const f = await codex(t), now = Date.now() - 60_000;
+  const attribution = { recordId: "secretary-record", secretaryId: "helper", targetId: f.adapter.targetId, identityId, gatewayId, routeMode: "gateway" as const };
+  const record = (start: number, messageId: string, responseIds?: string[]) => f.resources.turnUsage.record({
+    attribution, startedAtMs: start, endedAtMs: start + 800, messageId, model: "gpt-5",
+    usage: { source: "fixture", inputTokens: 1_000_000, outputTokens: 100_000, cachedInputTokens: 500_000, responseIds },
+  });
+  const feed = publishFeed(f, new Date(now));
+  const [example] = feed.recentLedger;
+  const request = (id: string, timestamp: number) => ({
+    ...example, id, ts: new Date(timestamp).toISOString(), model: "gpt-5", secretaryId: attribution.secretaryId, recordId: attribution.recordId,
+    freshInputTokens: 250_000, cacheReadTokens: 250_000, visibleOutputTokens: 50_000, totalTokens: 550_000,
+    estimatedCostUsd: 0.84375,
+  });
+  const setRequests = (...requests: GatewayUsageFeed["recentLedger"]) => {
+    feed.recentLedger = requests;
+    feed.buckets = requests.map(row => ({ ...feed.buckets[0], date: dateKey(new Date(row.ts)), hour: new Date(row.ts).getHours(),
+      model: row.model, secretaryId: row.secretaryId, recordId: row.recordId, inputTokens: 500_000, outputTokens: 50_000,
+      cacheReadTokens: 250_000, estimatedCostUsd: row.estimatedCostUsd }));
+  };
+  const first = [request("first-1", now + 200), request("first-2", now + 500)];
+  const second = [request("second-1", now + 1010), request("second-2", now + 1500)];
+  await record(now, "first");
+  setRequests(...first);
+  for (const query of [{}, { secretaryId: "helper" }, { recordId: attribution.recordId }]) {
+    const { totals } = await f.core<UnifiedUsageSummary>("usage.unified.summary", query);
+    assert.deepEqual([totals.totalTokens, totals.estimatedCostUsd], [1_100_000, 1.6875]);
+  }
+  setRequests(...first, { ...request("external", now + 350), secretaryId: undefined, recordId: undefined, externalKeyId: "external" });
+  const all = await f.core<UnifiedUsageSummary>("usage.unified.summary", {});
+  assert.equal(all.totals.totalTokens, 1_650_000);
+  await record(now + 1000, "second", second.map(row => row.id));
+  const ledger = () => f.core<UnifiedUsageLedgerResult>("usage.unified.ledger", { recordId: attribution.recordId });
+  setRequests(...first, second[0]);
+  assert.deepEqual((await ledger()).entries.filter(row => row.nativeOrigin === "runtime").map(row => row.totalTokens), [1_100_000]);
+  setRequests(...first, ...second, request("other", now + 1600));
+  const { entries } = await ledger();
+  assert.equal(entries.length, 5);
+  assert.ok(entries.every(row => row.nativeOrigin === undefined));
+
+  setRequests(first[0], second[0]);
+  assert.deepEqual((await ledger()).entries.filter(row => row.nativeOrigin === "runtime").map(row => row.totalTokens), [1_100_000, 1_100_000]);
+});
+
+test("gateway billing survives a cold offline read, including evidence from a single attributed bucket", async t => {
+  const f = await codex(t), time = new Date(Date.now() - 60_000);
+  const scope = { identityId, gatewayId, routeMode: "gateway" as const };
+  const tagged = { recordId: "subscription-record", secretaryId: "helper" };
+  await recordTurn(f, time, 10, { ...scope, ...tagged });
+  await recordTurn(f, time, 100, { ...scope, recordId: "unknown-record", secretaryId: "helper" }, { model: "other" });
+  const feed = publishFeed(f, time, { billing: "subscription" });
+  feed.recentLedger = [];
+  Object.assign(feed.buckets[0], tagged);
+  const summary = await f.core<UnifiedUsageSummary>("usage.unified.summary", { ...tagged, groupBy: "source" });
+  assert.deepEqual([summary.totals.totalTokens, summary.rows[0]?.billing], [11, "subscription"]);
+  await f.runtime.unregister(gateway);
+  await saveIdentity(f, { accountId: "rebinding" });
+  const store = new TurnUsageStore(f.privateRoot);
+  await store.recover();
+  const offline = new UnifiedUsageService(f.privateRoot, { runtime: now => store.entries(now), accounts: async () => new Map(),
+    resources: async () => (await readCatalog(f.home, ["identity"])).resources });
+  const { entries } = await offline.ledger({ secretaryId: "helper" });
+  assert.deepEqual(entries.map(entry => [entry.recordId, entry.billing]).sort(), [
+    ["subscription-record", "subscription"], ["unknown-record", undefined],
+  ]);
+  assert.equal((await offline.summary({ recordId: "unknown-record", groupBy: "source" })).rows[0]?.billing, undefined);
+  assert.equal((await offline.summary({ secretaryId: "helper", groupBy: "source" })).rows[0]?.billing, undefined);
 });

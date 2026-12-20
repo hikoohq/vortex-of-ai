@@ -1,6 +1,23 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { projectQuotaForBuckets, resolveHarnessAccountPool } from "../dist/index.js";
+import { classifyQuotaConsumptionWindow, projectQuotaForBuckets, resolveHarnessAccountPool } from "../dist/index.js";
+
+test("consumption identifies the two periodic spans and excludes minute limits and cooldowns", () => {
+  for (const [window, kind] of [
+    [{ key: "primary", windowMinutes: 300 }, "5h"],
+    [{ key: "claude-five_hour" }, "5h"],
+    [{ key: "300m" }, "5h"],
+    [{ key: "seven_day_opus" }, "7d"],
+    [{ key: "secondary", label: "Gemini Argon 7d" }, "7d"],
+    [{ key: "10080m" }, "7d"],
+    [{ key: "long", windowMinutes: 10_080 }, "7d"],
+    [{ key: "weekly" }, "7d"],
+    [{ key: "pool-tpm", windowMinutes: 300 }, undefined],
+    [{ key: "daily", windowMinutes: 1_440 }, undefined],
+    [{ key: "rpm", label: "5h" }, undefined],
+  ]) assert.equal(classifyQuotaConsumptionWindow(window), kind);
+  assert.equal(classifyQuotaConsumptionWindow({ key: "5h" }, "runtime-error"), undefined);
+});
 
 test("each model keeps shared windows and its own resets and account availability", () => {
   const checkedAt = "2026-12-16T00:00:00.000Z";

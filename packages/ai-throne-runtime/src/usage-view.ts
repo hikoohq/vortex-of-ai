@@ -15,7 +15,7 @@ import { readGroup, type Resource } from "@hikoo-core/ai-scroll-spec";
 import { isPathWithin, redactLogText } from "@hikoo-core/ai-tide-core";
 import { inWindow, type UsageBucket, type UsageWindow } from "./usage-stats.js";
 
-const filters = ["workspaceId", "workspacePath", "memberId", "identityId", "accountId", "targetId", "model", "groupId", "externalKeyId"] as const;
+const filters = ["workspaceId", "workspacePath", "memberId", "secretaryId", "recordId", "identityId", "accountId", "targetId", "model", "groupId", "externalKeyId"] as const;
 const unattributed = "__unattributed__";
 export const safeUsageText = (value?: string, max = 160) => typeof value === "string"
   ? redactLogText(value).replace(/[\x00-\x1f\x7f]/g, " ").trim().slice(0, max) || undefined : undefined;
@@ -81,7 +81,9 @@ export async function usageLabels(resources: readonly Resource[], accountLabels:
 }
 
 type RowIdentity = Omit<UnifiedUsageRow, keyof import("@hikoo-core/ai-law-contracts").UnifiedUsageTotals | "source" | "priceSource">;
-export function usageRow(bucket: UsageBucket, by: UnifiedUsageGroupBy, gatewayName: (id?: string) => string | undefined): RowIdentity {
+type UsageRowDimensions = UsageDimensions & Pick<UsageBucket, "date" | "workspaceName" | "memberName" | "identityName"
+  | "accountLabel" | "upstreamModel">;
+export function usageRow(bucket: UsageRowDimensions, by: UnifiedUsageGroupBy, gatewayName: (id?: string) => string | undefined): RowIdentity {
   const { workspaceId, workspacePath, workspaceName, memberId, memberName, identityId, identityName, accountId, accountLabel,
     targetId, gatewayId, groupId, date, model, source, upstreamModel, externalKeyId, externalKeyName } = bucket;
   const workspace = workspaceId ?? workspacePath;
@@ -176,13 +178,14 @@ export function publicUsageEntry(row: UnifiedUsageLedgerEntry): UnifiedUsageLedg
     groupId: safeUsageText(row.groupId), externalKeyId: safeUsageText(row.externalKeyId), externalKeyName: safeUsageText(row.externalKeyName),
     targetId: safeUsageText(row.targetId), workspaceId: safeUsageText(row.workspaceId), workspaceName: safeUsageText(row.workspaceName),
     workspacePath: safeUsageText(row.workspacePath, 1024), memberId: safeUsageText(row.memberId), memberName: safeUsageText(row.memberName),
+    secretaryId: safeUsageText(row.secretaryId), recordId: safeUsageText(row.recordId, 256),
     identityId: safeUsageText(row.identityId), identityName: safeUsageText(row.identityName), accountId: safeUsageText(row.accountId),
     accountLabel: safeUsageText(row.accountLabel), protocol: row.protocol, model: safeUsageText(row.model) ?? "(unknown)",
     upstreamModel: safeUsageText(row.upstreamModel), billing: row.billing, priceSource: row.priceSource, unpricedRequests: row.unpricedRequests,
     httpStatus: row.httpStatus, error: row.error, errorKind: row.errorKind, errorCode: safeUsageText(row.errorCode),
     failoverAttempts: row.failoverAttempts, failoverSaved: row.failoverSaved, freshInputTokens: row.freshInputTokens,
     cacheReadTokens: row.cacheReadTokens, cacheWriteTokens: row.cacheWriteTokens, visibleOutputTokens: row.visibleOutputTokens,
-    reasoningTokens: row.reasoningTokens, totalTokens: row.totalTokens, estimatedCostUsd: row.estimatedCostUsd,
+    reasoningTokens: row.reasoningTokens, totalTokens: row.totalTokens, estimatedCostUsd: row.estimatedCostUsd, cacheSavedUsd: row.cacheSavedUsd,
     ttftMs: row.ttftMs, durationMs: row.durationMs, tps: row.tps,
   };
 }

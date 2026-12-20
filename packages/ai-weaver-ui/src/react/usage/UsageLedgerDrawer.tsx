@@ -23,10 +23,10 @@ import {
   errorKindLabel,
   fmtCompactTokens,
   fmtCount,
+  fmtEquivUsd,
   fmtMs,
   fmtPercent,
   fmtTps,
-  fmtUsd,
   sourceTagLabel,
   targetLabel,
 } from "./usage-format.js";
@@ -86,13 +86,21 @@ export function buildUsageLedgerColumns(cfg: {
       className: "sp-usage-attr-col",
       cellClassName: "sp-usage-attr-cell",
       render: (e) => {
-        const ws = e.workspaceName || e.workspaceId || e.workspacePath || "";
+        const secretaryLabel = e.secretaryId
+          ? tr("shared.usage.drill.secretaryAttr", "秘书私聊 · {id}", { id: e.secretaryId })
+          : "";
+        const ws = e.workspaceName || e.workspaceId || secretaryLabel || e.workspacePath || "";
         const account = formatUsageAccountLabel(e.accountId, e.accountLabel);
         const member = e.memberName || e.memberId || "";
         const identity = e.identityName || e.identityId || "";
         const actor = member && identity && member !== identity ? `${member} · ${identity}` : member || identity;
         const primaryLine = ws || account;
-        const secondaryLine = ws && account ? `${account}${actor ? ` · ${actor}` : ""}` : actor;
+        const secondaryParts = [
+          ws && account ? account : "",
+          actor,
+          !e.workspaceName && !e.workspaceId && secretaryLabel && e.workspacePath ? e.workspacePath : "",
+        ].filter(Boolean);
+        const secondaryLine = secondaryParts.join(" · ");
         if (!primaryLine && !secondaryLine) {
           const unattributed = tr("shared.usage.unattributed", "未归因");
           return (
@@ -138,12 +146,22 @@ export function buildUsageLedgerColumns(cfg: {
   if (cfg.showCost) {
     cols.push({
       key: "cost",
-      header: tr("shared.usage.drill.col.cost", "费用"),
+      header: tr("shared.usage.drill.col.cost", "等效费用"),
       cellClassName: "mono",
-      render: (e) =>
-        e.billing === "subscription" || e.source === "account-pool"
-          ? tr("shared.usage.priceSrc.sub", "订阅")
-          : fmtUsd(e.estimatedCostUsd),
+      render: (e) => {
+        const isSub = e.billing === "subscription" || e.source === "account-pool";
+        const amount = e.estimatedCostUsd == null ? "—" : fmtEquivUsd(e.estimatedCostUsd);
+        if (!isSub) return amount;
+        return (
+          <span
+            className="sp-usage-cost-cell"
+            title={tr("shared.usage.priceSrc.subTooltip", "按 API 参考价折算，不代表实际扣款")}
+          >
+            <span>{amount}</span>
+            <span className="sp-meta">{tr("shared.usage.priceSrc.sub", "订阅折算")}</span>
+          </span>
+        );
+      },
     });
   }
 
@@ -330,13 +348,24 @@ export function UsageLedgerDrawer({
               <strong className="sp-mono">{fmtCompactTokens(row.totalTokens)}</strong>
             </div>
             {cfg.showCost && (
-              <div>
-                <span className="sp-meta">{tr("shared.usage.table.th.estCost", "估算费用")}</span>
+              <div
+                title={
+                  row.billing === "subscription" || row.source === "account-pool" || row.priceSource === "subscription"
+                    ? tr("shared.usage.priceSrc.subTooltip", "按 API 参考价折算，不代表实际扣款")
+                    : undefined
+                }
+              >
+                <span className="sp-meta">{tr("shared.usage.table.th.estCost", "等效 API 费用")}</span>
                 <strong className="sp-mono">
-                  {row.priceSource === "subscription"
-                    ? tr("shared.usage.priceSrc.sub", "订阅")
-                    : fmtUsd(row.estimatedCostUsd, row.unpricedRequests)}
+                  {row.estimatedCostUsd == null
+                    ? "—"
+                    : fmtEquivUsd(row.estimatedCostUsd, row.unpricedRequests)}
                 </strong>
+                {(row.billing === "subscription" ||
+                  row.source === "account-pool" ||
+                  row.priceSource === "subscription") && (
+                  <span className="sp-meta">{tr("shared.usage.priceSrc.sub", "订阅折算")}</span>
+                )}
               </div>
             )}
             <div>

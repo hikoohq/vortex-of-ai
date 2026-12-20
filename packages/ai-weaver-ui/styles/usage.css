@@ -330,6 +330,66 @@
   background: var(--sp-tone-error);
 }
 
+/* ── 5h / 7d Quota Consumption Strip ── */
+.sp-usage-quota-strip {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 10px;
+  padding: 9px 12px;
+  border: 1px solid var(--sp-line);
+  border-radius: var(--sp-radius-m);
+  background: var(--sp-paper-raised);
+  min-width: 0;
+}
+
+.sp-usage-quota-title {
+  font-size: var(--sp-text-data-small);
+  font-weight: 550;
+  color: var(--sp-ink-2);
+  white-space: nowrap;
+}
+
+.sp-usage-quota-pills {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 8px;
+  min-width: 0;
+}
+
+.sp-usage-quota-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 2px 8px;
+  border: 1px solid var(--sp-line);
+  border-radius: 999px;
+  background: var(--sp-paper-sunken);
+  font-size: var(--sp-text-data-tiny);
+  color: var(--sp-ink);
+  white-space: nowrap;
+}
+
+.sp-usage-quota-note {
+  font-size: var(--sp-text-data-tiny);
+  color: var(--sp-ink-3);
+  overflow-wrap: anywhere;
+}
+
+.sp-usage-row-quota-tag {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  max-width: 100%;
+  font-size: var(--sp-text-data-tiny);
+  color: var(--sp-ink-2);
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
 /* ── Charts & Heatmap Cards ── */
 .sp-usage-visuals {
   display: flex;
@@ -746,6 +806,7 @@
   flex-direction: column;
   gap: 2px;
   min-width: 0;
+  max-width: 100%;
 }
 
 .sp-usage-dim-primary {
@@ -763,10 +824,12 @@
 }
 
 .sp-usage-row-tags {
-  display: inline-flex;
+  display: flex;
   flex-wrap: wrap;
   align-items: center;
   gap: 4px;
+  min-width: 0;
+  max-width: 100%;
   margin-top: 2px;
 }
 
@@ -893,8 +956,44 @@
 }
 
 .sp-usage-drill-table .resource-table {
-  width: max-content;
-  min-width: 100%;
+  width: 100%;
+  min-width: 680px;
+}
+
+.sp-usage-drill-table .resource-table th,
+.sp-usage-drill-table .resource-table td {
+  padding: 7px 8px;
+}
+
+.sp-usage-drill-table .sp-usage-model-cell {
+  min-width: 112px;
+  max-width: 175px;
+}
+
+.sp-usage-drill-table .sp-usage-model-line {
+  min-width: 0;
+  max-width: 100%;
+}
+
+.sp-usage-drill-table .sp-usage-attr-cell {
+  min-width: 104px;
+  max-width: 165px;
+}
+
+.sp-usage-drill-table .sp-usage-attr-line {
+  min-width: 0;
+  max-width: 100%;
+}
+
+.sp-usage-drill-table .sp-usage-dim-cell .sp-meta {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.sp-usage-drill-table .sp-usage-cost-cell {
+  flex-wrap: wrap;
+  row-gap: 2px;
+  white-space: normal;
 }
 
 .sp-usage-drill-count {
@@ -1007,8 +1106,13 @@
   }
 
   .sp-usage-dim-td {
-    min-width: 150px;
-    max-width: 220px;
+    min-width: 185px;
+    max-width: 240px;
+  }
+
+  .sp-usage-dim-primary {
+    white-space: normal;
+    overflow-wrap: anywhere;
   }
 }
 

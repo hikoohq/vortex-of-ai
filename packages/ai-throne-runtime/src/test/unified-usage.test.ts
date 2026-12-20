@@ -99,7 +99,7 @@ test("core usage merges while online and preserves scoped gateway, account and l
   assert.equal(accountLedger.totalMatched, 1);
   const [row] = accountLedger.entries;
   assert.deepEqual([row.source, row.billing, row.accountId, row.estimatedCostUsd, row.priceSource, row.unpricedRequests],
-    ["account-pool", "subscription", "acct", null, "subscription", 0]);
+    ["account-pool", "subscription", "acct", null, "unpriced", 1]);
   assert.equal("nativeSessionId" in row, false);
   await assert.rejects(f.core("usage.unified.ledger", { limit: 501 }), { code: "INVALID_ARGUMENT" });
   await assert.rejects(f.core("usage.unified.summary", {}, { callerKind: "plugin", callerId: "unsigned" }), { code: "FORBIDDEN" });
@@ -195,4 +195,28 @@ test("unattributed drilldown matches unknown workspace and seat without matching
     const ledger = await f.core<UnifiedUsageLedgerResult>("usage.unified.ledger", { ...query, [key]: value });
     assert.deepEqual(ledger.entries.map(row => [row.workspaceId, row.workspacePath, row.totalTokens]), [[undefined, undefined, 6]]);
   }
+});
+
+test("local subscription estimates use online overrides and offline references including cache savings", async t => {
+  const pluginId = "hikoo.gate-of-ai", f = await setupSessions(t, { pluginId }), now = Date.now();
+  const feed: GatewayUsageFeed = { buckets: [], recentLedger: [], dayHours: {}, gatewayNames: {},
+    customRules: [{ id: "override", model: "GPT-5", inputPerM: 2, outputPerM: 4, cacheReadPerM: 0.5, cacheWritePerM: 2 }] };
+  f.runtime.registerModule({ manifest: { id: pluginId, name: "Gateway", kind: "capability", version: "1.0.0", manifestVersion: 1, protocolMajor: 1 },
+    activate: () => ({ methods: { "gateway.usage.feed": () => feed } }) });
+  await f.resources.turnUsage.record({
+    attribution: { recordId: "secretary-record", secretaryId: "helper", accountId: "acct", routeMode: "account", targetId: f.adapter.targetId },
+    model: "gpt-5", messageId: "turn", startedAtMs: now - 1000, endedAtMs: now,
+    usage: { source: "fixture", inputTokens: 1_000_000, outputTokens: 100_000, cachedInputTokens: 500_000 },
+  });
+  const query = { secretaryId: "helper", groupBy: "identity" };
+  const verify = async (available: boolean, cost: number, saved: number) => {
+    const report = await f.core<UnifiedUsageSummary>("usage.unified.summary", query);
+    assert.deepEqual([report.gatewayAvailable, report.totals.estimatedCostUsd, report.totals.cacheSavedUsd], [available, cost, saved]);
+    assert.deepEqual(report.rows.map(row => [row.billing, row.priceSource]), [["subscription", available ? "custom" : "default"]]);
+    const { entries } = await f.core<UnifiedUsageLedgerResult>("usage.unified.ledger", { secretaryId: "helper", recordId: "secretary-record" });
+    assert.deepEqual(entries.map(row => [row.estimatedCostUsd, row.cacheSavedUsd, row.billing]), [[cost, saved, "subscription"]]);
+  };
+  await verify(true, 1.65, 0.75);
+  await f.runtime.unregister(pluginId);
+  await verify(false, 1.6875, 0.5625);
 });

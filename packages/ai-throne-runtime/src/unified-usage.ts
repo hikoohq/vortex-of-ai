@@ -1,9 +1,10 @@
-import type { GatewayUsageFeed, RuntimeTurnUsageRecord, UnifiedUsageLedgerEntry, UnifiedUsageLedgerQuery, UnifiedUsageLedgerResult,
-  UnifiedUsageNativeMeta, UnifiedUsageQuery, UnifiedUsageSummary } from "@hikoo-core/ai-law-contracts";
-import type { Resource } from "@hikoo-core/ai-scroll-spec";
-import { parseWithSchema, z } from "@hikoo-core/ai-tide-core";
+import { isLocalUsageFree, type GatewayUsageFeed, type RuntimeTurnUsageRecord, type UnifiedUsageLedgerEntry, type UnifiedUsageLedgerQuery,
+  type UnifiedUsageLedgerResult, type UnifiedUsageNativeMeta, type UnifiedUsageQuery, type UnifiedUsageSummary } from "@hikoo-core/ai-law-contracts";
+import { isProviderGateway, type Resource } from "@hikoo-core/ai-scroll-spec";
+import { hikooIdSchema, parseWithSchema, z } from "@hikoo-core/ai-tide-core";
 import type { PluginLease } from "./session-helpers.js";
-import { enforceSubscription, mergeUsageSources, usageAccountBindings, type RecordedUsageBilling } from "./usage-merge.js";
+import { quotaUsage, type QuotaConsumptionStore } from "./quota-consumption-store.js";
+import { enforceSubscription, mergeUsageSources, priceLocalUsage, usageAccountBindings, type RecordedUsageBilling } from "./usage-merge.js";
 import { NativeUsageScanner, type NativeUsageReader } from "./usage-native-scanner.js";
 import { dateKey, inWindow, ledgerBucket, localBucket, UsageAggregate, usageSeries, usageWindows, validDate } from "./usage-stats.js";
 import { matchesLedger, matchesUsage, publicUsageEntry, safeUsageText, usageFacets, usageHeatmap, usageLabels, usageRow } from "./usage-view.js";
@@ -12,6 +13,7 @@ const text = z.string().max(160).optional();
 const date = z.string().refine(validDate, "Expected a calendar date in YYYY-MM-DD format.").optional();
 const queryInput = z.strictObject({
   workspaceId: text, workspacePath: z.string().max(1024).optional(), memberId: text, identityId: text, accountId: text,
+  secretaryId: hikooIdSchema.optional(), recordId: z.string().min(1).max(256).optional(),
   targetId: text, model: text, gatewayId: text, groupId: text, externalKeyId: text,
   range: z.enum(["today", "24h", "7d", "30d", "90d", "custom"]).optional(), fromDate: date, toDate: date,
   source: z.enum(["all", "gateway", "account-pool", "native"]).optional(),
@@ -50,6 +52,8 @@ async function readGateway(leasePlugin: (id: string) => Promise<PluginLease>): P
 interface UsageServices {
   native?: NativeUsageReader;
   runtime(now: Date): RuntimeTurnUsageRecord[];
+  rememberGatewayBilling?(evidence: ReadonlyMap<string, RecordedUsageBilling>): Promise<void>;
+  quotaConsumption?: Pick<QuotaConsumptionStore, "entries">;
   resources(): Promise<Resource[]>;
   accounts(): Promise<ReadonlyMap<string, string>>;
   leasePlugin?(id: string): Promise<PluginLease>;
@@ -69,7 +73,11 @@ export class UnifiedUsageService {
     return lease ? this.gatewayPending ??= readGateway(lease).finally(() => { this.gatewayPending = undefined; }) : undefined;
   }
 
-  private async data(now: Date) {
+  async customModelPrices() {
+    return (await this.gateway())?.customRules;
+  }
+
+  private async data(now: Date, query: UnifiedUsageQuery) {
     const [native, feed, resources, accounts] = await Promise.all([
       this.scanner.read(), this.gateway(), this.services.resources(), this.services.accounts(),
     ]);
@@ -80,19 +88,20 @@ export class UnifiedUsageService {
       const { workspaceId } = labels.scope({ ...row, source: "native" });
       return { ...row, workspaceId };
     });
-    const { local, gateway, gatewayBilling, ledgerWindowStart, dedupedNativeCount } = mergeUsageSources(
-      runtime, native.entries.map(labels.scope), feed, identities, native.recordDirs, this.gatewayBilling,
+    const { local: merged, gateway, gatewayBilling, ledgerWindowStart, dedupedNativeCount } = mergeUsageSources(
+      runtime, native.entries.map(labels.scope), feed, identities, native.recordDirs, this.gatewayBilling, query,
     );
     this.gatewayBilling = gatewayBilling;
+    if (feed && gatewayBilling.size) await this.services.rememberGatewayBilling?.(gatewayBilling)
+      .catch(() => console.warn("[throne:usage] Failed to save gateway billing evidence."));
+    const freeGateways = new Set(resources.flatMap(row => row.kind === "gateway" && isProviderGateway(row) && isLocalUsageFree(row) ? [row.id] : []));
+    const local = merged.map(row => priceLocalUsage(row, feed?.customRules, row.gatewayId !== undefined && freeGateways.has(row.gatewayId)));
     const nativeMeta = { ...native.meta, ledgerWindowStart, dedupedNativeCount,
       notices: native.meta.notices?.flatMap(value => safeUsageText(value, 1024) ?? []),
     };
     const buckets = [
       ...local.map(row => labels.scope(localBucket(row))),
-      ...(feed?.buckets ?? []).map(row => {
-        const priced = enforceSubscription(row, identities);
-        return labels.scope(priced.billing === "subscription" ? { ...priced, cacheSavedUsd: null } : priced);
-      }),
+      ...(feed?.buckets ?? []).map(row => labels.scope(enforceSubscription(row, identities))),
     ];
     return { local, gateway, nativeMeta, feed, buckets, labels };
   }
@@ -101,7 +110,10 @@ export class UnifiedUsageService {
     const query: UnifiedUsageQuery = parseWithSchema(queryInput, raw, "usage.unified.summary");
     const { range, current, previous } = usageWindows(query, now);
     const { groupBy = "workspace", source = "all", gatewayId } = query;
-    const { buckets, feed, labels, nativeMeta, local } = await this.data(now);
+    const [{ buckets, feed, labels, nativeMeta, local }, observations] = await Promise.all([
+      this.data(now, query), this.services.quotaConsumption?.entries(now) ?? [],
+    ]);
+    const quota = quotaUsage(observations, current, query, groupBy, labels);
     const currentBuckets = buckets.filter(bucket => inWindow(bucket.date, bucket.hour, current));
     const selected = currentBuckets.filter(bucket => matchesUsage(bucket, query));
     const totals = new UsageAggregate(), previousTotals = new UsageAggregate();
@@ -115,21 +127,24 @@ export class UnifiedUsageService {
     }
     for (const bucket of buckets) if (inWindow(bucket.date, bucket.hour, previous) && matchesUsage(bucket, query)) previousTotals.add(bucket);
     const rows = [...rowGroups.values()].map(({ row, aggregate }) => ({ ...row, ...aggregate.totals(),
-      source: aggregate.source ?? "native", priceSource: aggregate.priceSource ?? "unpriced",
+      source: aggregate.source ?? "native", priceSource: aggregate.priceSource ?? "unpriced", billing: aggregate.billing ?? undefined,
+      ...(quota.rows.has(row.key) && { quotaConsumption: quota.rows.get(row.key) }),
     })).sort((a, b) => (b.totalTokens ?? 0) - (a.totalTokens ?? 0) || a.key.localeCompare(b.key));
-    const updatedAt = [feed?.updatedAt, local.at(-1)?.ts, nativeMeta.scannedAt].filter(value => value !== undefined).sort().at(-1);
+    const updatedAt = [feed?.updatedAt, local.at(-1)?.ts, nativeMeta.scannedAt, observations.at(-1)?.ts]
+      .filter(value => value !== undefined).sort().at(-1);
     return {
       range, groupBy, source, gatewayId, fromDate: current.fromDate, toDate: current.toDate, updatedAt, gatewayAvailable: feed !== undefined,
       totals: totals.totals(), previousTotals: previousTotals.totals(), rows, series: usageSeries(selected, current, now),
       heatmap: usageHeatmap(selected, current, query, feed), facets: usageFacets(currentBuckets.filter(bucket => source === "all" || bucket.source === source), labels.gatewayName),
       nativeMeta, hasLegacyBuckets: selected.some(bucket => bucket.hour === undefined),
+      ...(quota.summary && { quotaConsumption: quota.summary }),
     };
   }
 
   async ledger(raw: Record<string, unknown>, now = new Date()): Promise<UnifiedUsageLedgerResult> {
     const query: UnifiedUsageLedgerQuery = parseWithSchema(ledgerInput, raw, "usage.unified.ledger");
     const { current } = usageWindows(query, now);
-    const { local, gateway, labels, feed } = await this.data(now);
+    const { local, gateway, labels, feed } = await this.data(now, query);
     const entries = [...local, ...gateway].map(labels.scope).filter(row => {
       const time = new Date(row.ts);
       return time.getTime() >= current.start && time.getTime() < current.end &&

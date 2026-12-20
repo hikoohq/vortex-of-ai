@@ -6,7 +6,7 @@ import { USAGE_RETENTION_DAYS, type HarnessTurnUsage, type RuntimeTurnUsageRecor
   type RuntimeUsageRange, type RuntimeUsageSummary, type RuntimeUsageTotals } from "@hikoo-core/ai-law-contracts";
 import { configDigest } from "@hikoo-core/ai-scroll-spec";
 import { SerialQueue } from "@hikoo-core/ai-tide-core";
-import { enforceSubscription } from "./usage-merge.js";
+import { enforceSubscription, priceUsageTokens, type RecordedUsageBilling, type StoredTurnUsage } from "./usage-merge.js";
 
 const MAX_TURNS = 50_000;
 const ranges = { today: 1, "7d": 7, "30d": 30, "90d": USAGE_RETENTION_DAYS } satisfies Record<RuntimeUsageRange, number>;
@@ -17,8 +17,8 @@ function startOfDay(now: Date, daysAgo: number) {
 }
 const cutoff = (now: Date) => startOfDay(now, USAGE_RETENTION_DAYS - 1).toISOString();
 const nonnegative = (amount?: number) => typeof amount === "number" && Number.isFinite(amount) && amount >= 0 ? amount : undefined;
-const subscription = (record: Pick<RuntimeTurnUsageRecord, "routeMode" | "accountId">) =>
-  record.routeMode === "account" || record.accountId !== undefined;
+const subscription = (record: Pick<RuntimeTurnUsageRecord, "routeMode" | "accountId"> & RecordedUsageBilling) =>
+  record.routeMode === "account" || record.accountId !== undefined || record.billing === "subscription";
 
 export function normalizeTurnUsage(usage: HarnessTurnUsage) {
   const rawIn = nonnegative(usage.inputTokens), rawOut = nonnegative(usage.outputTokens);
@@ -39,11 +39,13 @@ export function normalizeTurnUsage(usage: HarnessTurnUsage) {
   };
 }
 
-export function projectRuntimeUsage(record: RuntimeTurnUsageRecord, accounts: ReadonlyMap<string, string>) {
-  const priced = enforceSubscription(record, accounts);
-  return record.routeMode === "gateway" && !subscription(priced)
-    ? { ...priced, estimatedCostUsd: null, priceSource: "unpriced" as const, unpricedRequests: 1 }
-    : priced;
+export function projectRuntimeUsage({ gatewayBilling, ...record }: StoredTurnUsage, accounts: ReadonlyMap<string, string>) {
+  const row = enforceSubscription({ ...record, billing: gatewayBilling?.billing, accountId: gatewayBilling?.accountId ?? record.accountId }, accounts);
+  const subscribed = subscription(row);
+  if (record.routeMode === "gateway" && !subscribed) {
+    return { ...row, estimatedCostUsd: null, priceSource: "unpriced" as const, unpricedRequests: 1 };
+  }
+  return { ...row, ...priceUsageTokens({ ...row, nativeCost: subscribed ? undefined : row.estimatedCostUsd }) };
 }
 
 type RuntimeTurnUsageView = ReturnType<typeof projectRuntimeUsage>;
@@ -61,7 +63,7 @@ function totals(records: readonly RuntimeTurnUsageView[]): RuntimeUsageTotals {
       const value = record[key];
       if (value != null) sum[key] = (sum[key] ?? 0) + value;
     }
-    if (record.estimatedCostUsd == null && !subscription(record)) sum.unpricedRequests++;
+    sum.unpricedRequests += record.unpricedRequests;
   }
   if (sum.inputTokens !== null && sum.outputTokens !== null) sum.totalTokens = sum.inputTokens + sum.outputTokens;
   if (sum.inputTokens && sum.cacheReadTokens !== null) sum.cacheHitRate = sum.cacheReadTokens / sum.inputTokens;
@@ -71,10 +73,12 @@ function totals(records: readonly RuntimeTurnUsageView[]): RuntimeUsageTotals {
 export class TurnUsageStore {
   private readonly queue = new SerialQueue();
   private readonly file: string;
-  private records = new Map<string, RuntimeTurnUsageRecord>();
+  private records = new Map<string, StoredTurnUsage>();
   private needsRewrite = false;
 
-  constructor(privateRoot: string) { this.file = join(privateRoot, "turn-usage.jsonl"); }
+  constructor(privateRoot: string, private readonly onRecorded?: (row: RuntimeTurnUsageRecord) => void) {
+    this.file = join(privateRoot, "turn-usage.jsonl");
+  }
 
   recover() {
     return this.queue.run(async () => {
@@ -86,20 +90,15 @@ export class TurnUsageStore {
       await chmod(this.file, 0o600);
       const text = await readFile(this.file, "utf8");
       const lines = text.trimEnd().split("\n").filter(Boolean);
-      let removedSubscriptionCost = false;
       const records = lines.flatMap(line => {
         try {
-          const record: RuntimeTurnUsageRecord = JSON.parse(line);
-          if (record && subscription(record) && record.estimatedCostUsd !== undefined) {
-            delete record.estimatedCostUsd;
-            removedSubscriptionCost = true;
-          }
+          const record: StoredTurnUsage = JSON.parse(line);
           return record?.id && Number.isFinite(Date.parse(record.ts)) &&
             nonnegative(record.inputTokens) !== undefined && nonnegative(record.outputTokens) !== undefined ? [record] : [];
         } catch { return []; }
       });
       const retained = this.retain(new Map(records.map(r => [r.id, r])).values());
-      if (removedSubscriptionCost || retained.length !== lines.length || (text.length && !text.endsWith("\n"))) await this.rewrite(retained);
+      if (retained.length !== lines.length || (text.length && !text.endsWith("\n"))) await this.rewrite(retained);
       else this.records = new Map(retained.map(r => [r.id, r]));
     });
   }
@@ -108,7 +107,8 @@ export class TurnUsageStore {
     const normalized = normalizeTurnUsage(usage);
     if (!normalized) return false;
     const { estimatedCostUsd, ...tokens } = normalized;
-    const { recordId, targetId, routeMode, gatewayId, workspaceId, memberId, identityId, accountId, harnessId, workspacePath } = attribution;
+    const { recordId, targetId, routeMode, gatewayId, workspaceId, memberId, secretaryId, identityId,
+      accountId, harnessId, workspacePath, quotaScope } = attribution;
     const legacyId = configDigest(replyId ? ["reply", targetId, recordId, replyId]
       : ["turn", targetId, nativeSessionId || recordId, nativeTurnId || messageId]);
     const record: RuntimeTurnUsageRecord = {
@@ -116,6 +116,7 @@ export class TurnUsageStore {
       ...(routeMode === "native" && !subscription(attribution) && estimatedCostUsd !== undefined && { estimatedCostUsd }),
       ...(routeMode === "gateway" && gatewayId && { gatewayId }), ...(workspaceId && { workspaceId }),
       ...(memberId && { memberId }), ...(identityId && { identityId }), ...(accountId !== undefined && { accountId }), ...(harnessId && { harnessId }),
+      ...(secretaryId && { secretaryId }), ...(quotaScope && { quotaScope }),
       ...(workspacePath && { workspacePath }), ...(nativeSessionId && { nativeSessionId }), ...(nativeTurnId && { nativeTurnId }),
       id: !replyId && accountId ? configDigest([legacyId, accountId, recordId]) : legacyId,
       startedAt: iso(startedAtMs), ts: iso(endedAtMs), messageId, model, source: usage.source,
@@ -127,18 +128,38 @@ export class TurnUsageStore {
       const oldest = this.records.values().next().value;
       if (this.needsRewrite || this.records.size === MAX_TURNS || (oldest && oldest.ts < from)) {
         await this.rewrite(this.retain([...this.records.values(), record]));
-        return this.records.has(record.id);
+        if (!this.records.has(record.id)) return false;
+      } else {
+        try { await appendFile(this.file, JSON.stringify(record) + "\n", { mode: 0o600 }); }
+        catch (error) { this.needsRewrite = true; throw error; }
+        this.records.set(record.id, record);
       }
-      try { await appendFile(this.file, JSON.stringify(record) + "\n", { mode: 0o600 }); }
-      catch (error) { this.needsRewrite = true; throw error; }
-      this.records.set(record.id, record);
+      this.onRecorded?.(record);
       return true;
     });
   }
 
-  entries(now = new Date()): RuntimeTurnUsageRecord[] {
+  rememberGatewayBilling(evidence: ReadonlyMap<string, RecordedUsageBilling>) {
+    return this.queue.run(async () => {
+      const updated = [...evidence].flatMap(([id, gatewayBilling]) => {
+        const row = this.records.get(id);
+        return row && !row.gatewayBilling ? [{ ...row, gatewayBilling }] : [];
+      });
+      if (!updated.length) return;
+      if (this.needsRewrite) return this.rewrite(this.retain(new Map([...this.records, ...updated.map(row => [row.id, row] as const)]).values()));
+      try { await appendFile(this.file, updated.map(row => JSON.stringify(row) + "\n").join(""), { mode: 0o600 }); }
+      catch (error) { this.needsRewrite = true; throw error; }
+      for (const row of updated) this.records.set(row.id, row);
+    });
+  }
+
+  entries(now = new Date()): StoredTurnUsage[] {
     const from = cutoff(now);
     return [...this.records.values()].filter(record => record.ts >= from);
+  }
+
+  settledEntries(now: Date): Promise<RuntimeTurnUsageRecord[]> {
+    return this.queue.run(async () => this.entries(now));
   }
 
   summary(workspaceId: string | undefined, range: RuntimeUsageRange, includeGateway: boolean,
@@ -160,14 +181,13 @@ export class TurnUsageStore {
     return {
       fromDate: localDate(from), toDate: localDate(now), totals: totals(selected), updatedAt,
       rows: [...groups.values()].map(records => {
-        const pricing = new Set(records.map(row => row.estimatedCostUsd != null ? "native" :
-          subscription(row) ? "subscription" : "unpriced"));
+        const pricing = new Set(records.map(row => row.priceSource));
         const priceSource = pricing.size === 1 ? pricing.values().next().value : "mixed";
         return {
           memberId: records[0].memberId, identityId: records[0].identityId, ...totals(records),
           source: records.every(r => r.routeMode === "gateway") ? "gateway" :
             records.some(r => r.routeMode === "gateway") ? "mixed" : "native",
-          priceSource, ...(priceSource === "subscription" && { billing: "subscription" as const }),
+          priceSource, ...(records.every(subscription) && { billing: "subscription" as const }),
         };
       }),
     };
@@ -180,12 +200,12 @@ export class TurnUsageStore {
     });
   }
 
-  private retain(records: Iterable<RuntimeTurnUsageRecord>) {
+  private retain(records: Iterable<StoredTurnUsage>) {
     const from = cutoff(new Date());
     return [...records].filter(record => record.ts >= from).sort((a, b) => a.ts.localeCompare(b.ts)).slice(-MAX_TURNS);
   }
 
-  private async rewrite(records: RuntimeTurnUsageRecord[]) {
+  private async rewrite(records: StoredTurnUsage[]) {
     const temp = join(dirname(this.file), `.${randomUUID()}.tmp`);
     try {
       await writeFile(temp, records.map(record => JSON.stringify(record) + "\n").join(""), { mode: 0o600 });

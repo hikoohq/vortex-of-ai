@@ -1,6 +1,6 @@
 import { invalidArgument, USAGE_RETENTION_DAYS, type GatewayUsageFeedBucket, type UnifiedUsageEntrySource,
   type UnifiedUsageErrorBreakdown, type UnifiedUsageLedgerEntry, type UnifiedUsagePriceSource, type UnifiedUsageQuery,
-  type UnifiedUsageRowSource, type UnifiedUsageSeriesPoint, type UnifiedUsageTotals } from "@hikoo-core/ai-law-contracts";
+  type UnifiedUsageRow, type UnifiedUsageRowSource, type UnifiedUsageSeriesPoint, type UnifiedUsageTotals } from "@hikoo-core/ai-law-contracts";
 import { inputTokens, outputTokens, type LocalUsageEntry } from "./usage-merge.js";
 
 export type UsageBucket = Omit<GatewayUsageFeedBucket, "source" | "gatewayId"> & {
@@ -54,8 +54,9 @@ export function localBucket(row: LocalUsageEntry): UsageBucket {
   return {
     date: dateKey(date), hour: date.getHours(), source: row.source, gatewayId: row.gatewayId, groupId: row.groupId,
     targetId: row.targetId, workspaceId: row.workspaceId, workspacePath: row.workspacePath, memberId: row.memberId,
+    secretaryId: row.secretaryId, recordId: row.recordId,
     identityId: row.identityId, accountId: row.accountId, model: row.model, upstreamModel: row.upstreamModel,
-    billing: row.billing, priceSource: row.priceSource ?? "unpriced", estimatedCostUsd: row.estimatedCostUsd, cacheSavedUsd: null,
+    billing: row.billing, priceSource: row.priceSource ?? "unpriced", estimatedCostUsd: row.estimatedCostUsd, cacheSavedUsd: row.cacheSavedUsd ?? null,
     unpricedRequests: row.unpricedRequests ?? 0, requests: 1, errors: 0, failoverSaves: 0, usageKnownRequests: 1,
     usageUnknownRequests: 0, inputTokens: inputTokens(row), outputTokens: outputTokens(row),
     cacheReadTokens: row.cacheReadTokens, cacheWriteTokens: row.cacheWriteTokens, reasoningTokens: row.reasoningTokens,
@@ -88,10 +89,14 @@ export class UsageAggregate {
   private hasCacheWrite = false;
   source?: UnifiedUsageRowSource;
   priceSource?: UnifiedUsagePriceSource;
+  billing?: UnifiedUsageRow["billing"] | null;
 
   add(bucket: UsageBucket) {
     for (const key of countKeys) this.counts[key] += bucket[key];
     this.source = !this.source || this.source === bucket.source ? bucket.source : "mixed";
+    const billing = bucket.billing ?? null;
+    this.billing = this.billing === undefined || this.billing === billing ? billing
+      : this.billing === null || billing === null ? null : "mixed";
     if (bucket.usageKnownRequests || bucket.priceSource === "subscription") {
       this.priceSource = !this.priceSource || this.priceSource === bucket.priceSource ? bucket.priceSource : "mixed";
     }
@@ -168,7 +173,7 @@ export function ledgerBucket(row: UnifiedUsageLedgerEntry, local?: LocalUsageEnt
   const date = new Date(row.ts), known = !row.error || row.totalTokens > 0;
   return {
     ...row, date: dateKey(date), hour: date.getHours(), priceSource: row.priceSource ?? "unpriced",
-    cacheSavedUsd: null, unpricedRequests: row.unpricedRequests ?? Number(known && row.estimatedCostUsd === null),
+    cacheSavedUsd: row.cacheSavedUsd ?? null, unpricedRequests: row.unpricedRequests ?? Number(known && row.estimatedCostUsd === null),
     requests: 1, errors: Number(row.error), failoverSaves: Number(Boolean(row.failoverSaved)),
     usageKnownRequests: Number(known), usageUnknownRequests: Number(!known), inputTokens: inputTokens(row), outputTokens: outputTokens(row),
     errorBreakdown: row.error ? { [errorField[row.errorKind ?? "other"]]: 1 } : undefined,

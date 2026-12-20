@@ -98,6 +98,7 @@ import { CatalogCache } from "./catalog-cache.js";
 import { assertCorePolicy, canConfirmHarness, type CoreAuthority, type CoreMethod, type CORE_BASE_POLICY } from "./core-policy.js";
 import { TerminalService, type TerminalServices } from "./terminal-service.js";
 import { isSuccessfulQuotaRead, QuotaStore, storedQuotaScope } from "./quota-store.js";
+import { QuotaConsumptionStore } from "./quota-consumption-store.js";
 import { projectRuntimeUsage, TurnUsageStore } from "./turn-usage-store.js";
 import { UnifiedUsageService } from "./unified-usage.js";
 import { usageAccountBindings } from "./usage-merge.js";
@@ -157,7 +158,7 @@ const resolveModelBucketsInput = z.strictObject({ targetId: hikooIdSchema, model
 const MAX_MODEL_BUCKET_CACHE = 256;
 const modelDiscoveryTimeoutMs = 60_000;
 type QuotaChase = Pick<ChaseRuntime, "onSessionQuota" | "sessionQuotaScope" | "clearSessionQuotaScope" |
-  "readActiveSessionQuota" | "sessionModel" | "sessionQuotaBucketMode" | "adapters">;
+  "onSessionEvent" | "findLiveHistory" | "tuiPlan" | "readActiveSessionQuota" | "sessionModel" | "sessionQuotaBucketMode" | "adapters">;
 type StoredQuotaScope = z.infer<typeof storedQuotaScope>;
 type StoredQuotaInput = QuotaRefreshInput & { scope: StoredQuotaScope };
 type StoredQuotaTarget = Pick<StoredQuotaInput, "scope" | "scopeId">;
@@ -211,6 +212,7 @@ export class OpenResources {
   private readonly chase: QuotaChase;
   private readonly adaptersReady?: () => Promise<unknown>;
   private readonly quota: QuotaStore;
+  private readonly quotaConsumption: QuotaConsumptionStore;
   private readonly nativeQuotaMirrors = new Map<string, string>();
   private readonly quotaFingerprints = new KeyedSerialQueue();
   private readonly quotaAutoBackoff = new Map<string, { kind: "transient" | "parse"; delayMs: number; untilMs: number }>();
@@ -294,6 +296,25 @@ export class OpenResources {
     this.workspaceServices = new WorkspaceServiceSupervisor(home, services.runtimeDir ?? join(home, "runtime"), {
       emit: services.workspaceServicesChanged, openDataChanged: changed,
     });
+    const quotaTurns = new Map<string, {
+      pool: StoredQuotaTarget; recordId?: string; messageId: string; startedAt: number; endedAt?: number;
+      recorded?: boolean; awaitingUsage?: boolean;
+    }>();
+    const quotaSources = new Map<string, { checkedAt: number; recordId: string }>();
+    this.turnUsage = new TurnUsageStore(privateRoot, turn => {
+      for (const active of quotaTurns.values()) {
+        if (active.messageId !== turn.messageId || active.recordId !== turn.recordId) continue;
+        active.recorded = true;
+        active.awaitingUsage = false;
+      }
+      void this.quotaConsumption.turnRecorded(turn).catch(() => console.warn("[throne:quota] Failed to settle quota consumption."));
+    });
+    this.quotaConsumption = new QuotaConsumptionStore(privateRoot, {
+      turns: now => this.turnUsage.settledEntries(now),
+      activeTurns: pool => [...quotaTurns.values()].filter(turn => turn.pool.scope === pool.scope && turn.pool.scopeId === pool.scopeId),
+      pricingRules: () => this.unifiedUsage.customModelPrices(),
+      modelBuckets: (targetId, model) => this.resolveModelQuotaBuckets(targetId, model),
+    });
     this.quota = new QuotaStore(home, privateRoot, event => {
       services.quota?.emit(event);
       const nativeId = event.scope === "harness" && event.bucket === undefined && this.nativeQuotaMirrors.get(event.scopeId);
@@ -302,13 +323,16 @@ export class OpenResources {
       void this.notifications.quota(event.snapshot).catch(error => console.error("[throne:daemon] Could not update notifications:", error));
     }, undefined, (scope, scopeId, bucket) => {
       const id = quotaScopeKey({ scope, id: scopeId, bucket });
-      for (const map of [this.quotaAutoBackoff, this.quotaAutoPending]) {
+      for (const map of [this.quotaAutoBackoff, this.quotaAutoPending, quotaSources]) {
         map.delete(id);
         if (bucket === undefined) for (const key of map.keys()) if (key.startsWith(id + ":")) map.delete(key);
       }
+    }, (prev, next) => {
+      const source = quotaSources.get(quotaScopeKey({ scope: next.scope, id: next.scopeId, bucket: next.bucket }));
+      void this.quotaConsumption.observeTransition(prev, next, source?.checkedAt === Date.parse(next.checkedAt) ? source.recordId : undefined)
+        .catch(() => console.warn("[throne:quota] Failed to save quota consumption."));
     });
-    this.turnUsage = new TurnUsageStore(privateRoot);
-    this.offQuota = services.chase.onSessionQuota((id, { bucket: reportedBucket, servedModel, ...quota }) => {
+    const offQuota = services.chase.onSessionQuota((id, { bucket: reportedBucket, servedModel, ...quota }) => {
       const scope = services.chase.sessionQuotaScope(id);
       if (!scope) return;
       const bucket = scope.scope === "harness" && services.chase.sessionQuotaBucketMode(id) === "model-family"
@@ -316,9 +340,29 @@ export class OpenResources {
       void this.syncQuotaFingerprint(scope.scope, scope.scopeId).then(expected => {
         if (this.closing || quota.accountFingerprint !== expected ||
             services.chase.sessionQuotaScope(id) !== scope) return;
+        const owner = services.chase.findLiveHistory({ sessionId: id })?.owner;
+        const recordId = owner && services.chase.tuiPlan(id, owner)?.recordId;
+        if (recordId) quotaSources.set(quotaScopeKey({ scope: scope.scope, id: scope.scopeId, bucket }),
+          { recordId, checkedAt: Date.parse(quota.checkedAt) });
         this.quota.observe(scope.scope, scope.scopeId, { ...quota, ...(bucket !== undefined && { bucket }) });
       }).catch(() => {});
     });
+    const offTurns = services.chase.onSessionEvent((id, event, owner) => {
+      if (event.type === "turn-started") {
+        const pool = services.chase.sessionQuotaScope(id);
+        if (pool) quotaTurns.set(id, { pool, recordId: services.chase.tuiPlan(id, owner)?.recordId,
+          messageId: event.messageId, startedAt: Date.now() });
+      } else if (event.type === "session-closed") {
+        quotaTurns.delete(id);
+      } else if (event.type === "turn-completed" || event.type === "turn-failed") {
+        const turn = quotaTurns.get(id);
+        if (turn?.messageId === (event.type === "turn-completed" ? event.result.messageId : event.messageId)) {
+          turn.endedAt = Date.now();
+          turn.awaitingUsage = !turn.recorded && event.type === "turn-completed" && Boolean(event.result.turnUsage);
+        }
+      }
+    });
+    this.offQuota = () => { offQuota(); offTurns(); quotaSources.clear(); };
     this.tags = new UserTagsService(home, (c) =>
       c.callerKind === "host" || (c.callerKind === "plugin" && this.authority.isOfficial(c.callerId)), changed);
     this.harnesses = new Harnesses(home, vault, this.tags, (harness, allowAutoRenew) => this.previewHarness(harness, allowAutoRenew),
@@ -339,7 +383,9 @@ export class OpenResources {
     this.unifiedUsage = new UnifiedUsageService(privateRoot, {
       native: services.nativeUsage,
       runtime: now => this.turnUsage.entries(now),
-      resources: async () => (await this.catalog.read(["workspace", "identity"])).resources,
+      rememberGatewayBilling: evidence => this.turnUsage.rememberGatewayBilling(evidence),
+      quotaConsumption: this.quotaConsumption,
+      resources: async () => (await this.catalog.read(["workspace", "identity", "gateway"])).resources,
       accounts: async () => new Map((await this.harnessAccounts.records()).map(row => [row.id, row.label])),
       leasePlugin: services.leasePlugin && (id => {
         if (!this.authority.hasPrivilege(id, "gateway")) throw notSupported("The official gateway is unavailable.");
@@ -453,7 +499,8 @@ export class OpenResources {
     finally { await this.workspaceServices.dispose(); }
     this.gatewayAuth.dispose();
     this.platformAccount.dispose();
-    await Promise.all([this.harnessAccounts.dispose(), this.hostText.dispose(), this.network.dispose(), this.quota.dispose(), this.turnUsage.dispose()]);
+    await Promise.all([this.harnessAccounts.dispose(), this.hostText.dispose(), this.network.dispose(),
+      this.quota.dispose(), this.turnUsage.dispose(), this.quotaConsumption.dispose()]);
   }
   private resolveGatewayOwner(caller: RpcCallContext, providerId: unknown): string {
     if (caller.callerKind === "plugin") {
@@ -481,7 +528,7 @@ export class OpenResources {
   /** Restore recorded ownership. Sessions of an ended daemon are gone, so their runs become releasable by the owner. */
   async recover(): Promise<void> {
     await Promise.all([
-      this.quota.load(), this.notifications.load(), this.turnUsage.recover(),
+      this.quota.load(), this.notifications.load(), this.turnUsage.recover(), this.quotaConsumption.recover(),
       this.workspaceServices.recover().catch(error => console.warn("[throne:ports] Could not recover the port registry.", error)),
     ]);
     await this.notifications.restoreQuota(await this.storedQuotas());

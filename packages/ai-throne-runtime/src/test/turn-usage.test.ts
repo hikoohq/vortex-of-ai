@@ -1,9 +1,10 @@
 import * as assert from "node:assert/strict";
-import { stat } from "node:fs/promises";
+import { appendFile, readFile, stat } from "node:fs/promises";
 import { join } from "node:path";
 import { test } from "node:test";
 import type { HarnessAdapter, HarnessTurnEvent, HarnessUsageReadResult,
-  RuntimeTurnUsageRecord, RuntimeUsageSummary } from "@hikoo-core/ai-law-contracts";
+  RuntimeTurnUsageRecord, RuntimeUsageSummary, UnifiedUsageLedgerResult, UnifiedUsageSummary } from "@hikoo-core/ai-law-contracts";
+import { writeResource } from "@hikoo-core/ai-scroll-spec";
 import { normalizeTurnUsage, TurnUsageStore } from "../turn-usage-store.js";
 import { host, owner, setupSessions } from "./session-fixture.js";
 
@@ -56,7 +57,7 @@ test("handoff, send and async replies persist once; group scope and offline look
   await assert.rejects(f.core("usage.runtime.entries", {}, owner), { code: "FORBIDDEN" });
   await assert.rejects(f.core("usage.runtime.entries", {}, { ...gateway, callerKind: "ui" }), { code: "FORBIDDEN" });
   const summary = await f.core<RuntimeUsageSummary>("usage.runtime.summary", { workspaceId: scope.workspaceId }, owner);
-  assert.deepEqual([summary.totals.totalTokens, summary.totals.estimatedCostUsd, summary.rows[0]?.priceSource], [52, null, "mixed"]);
+  assert.deepEqual([summary.totals.totalTokens, summary.totals.estimatedCostUsd, summary.rows[0]?.priceSource], [52, null, "unpriced"]);
   assert.equal(summary.rows[0]?.memberId, "lead");
   const entries = await f.core<Array<Omit<RuntimeTurnUsageRecord, "estimatedCostUsd"> & {
     estimatedCostUsd?: number | null; billing?: "subscription";
@@ -78,4 +79,102 @@ test("handoff, send and async replies persist once; group scope and offline look
   const record = result.scannedFiles[0].records[0];
   assert.deepEqual([record.workspaceId, record.memberId, record.nativeSessionId, record.gatewayRouted],
     ["project", "lead", current.nativeSessionId, false]);
+});
+
+test("recovery keeps previously stored subscription estimates on disk", async t => {
+  const { privateRoot, adapter } = await setupSessions(t), now = Date.now();
+  const store = new TurnUsageStore(privateRoot);
+  await store.record({ attribution: { targetId: adapter.targetId, recordId: "record", routeMode: "account", accountId: "account" },
+    startedAtMs: now - 1000, endedAtMs: now, messageId: "turn", model: "gpt-5",
+    usage: { source: "fixture", inputTokens: 10, outputTokens: 5 } });
+  const [recorded] = store.entries();
+  const usageFile = join(privateRoot, "turn-usage.jsonl");
+  await appendFile(usageFile, JSON.stringify({ ...recorded, id: "previous-subscription", estimatedCostUsd: 0.45 }) + "\n");
+  const persisted = await readFile(usageFile);
+  await store.recover();
+  assert.equal(store.entries().find(row => row.id === "previous-subscription")?.estimatedCostUsd, 0.45);
+  assert.deepEqual(await readFile(usageFile), persisted);
+});
+
+test("resuming a C1 secretary record saves its binding and keeps new usage in the cumulative total after rotation", async t => {
+  const pluginId = "hikoo.gate-of-ai", f = await setupSessions(t, { pluginId });
+  f.adapter.capabilities.supportedModelProtocols = ["openai-chat"];
+  await writeResource(f.home, "gateway", "provider", { protocol: "openai-chat", upstreamUrl: "https://fixture.invalid/v1", authMode: "none" });
+  await writeResource(f.home, "identity", "helper", { harness: "local", gateway: "provider", model: "gpt-5" });
+  const issue = t.mock.fn((_: Record<string, unknown>) => ({ leaseId: "fixture",
+    endpoint: { protocol: "openai-chat", baseUrl: "http://127.0.0.1:17632/g/provider/v1", apiKey: "fixture" } }));
+  f.runtime.registerModule({ manifest: { id: pluginId, name: "Gateway", kind: "capability", version: "1.0.0", manifestVersion: 1, protocolMajor: 1 },
+    activate: () => ({ methods: { "gateway.issueEndpoint": issue, "gateway.revokeEndpoint": () => true } }) });
+  await f.confirm();
+  const open = f.adapter.openSession.bind(f.adapter);
+  f.adapter.openSession = async options => {
+    const session = await open(options);
+    return { ...session, async send(text, args) {
+      return { ...await session.send(text, args), turnUsage: { source: "fixture", inputTokens: 100, outputTokens: 10 } };
+    } };
+  };
+  const params = { identity: "helper", cwd: f.root, hostMcp: [{ name: "hikoo-secretary" }] };
+  await assert.rejects(f.call("sessions.open", { ...params, secretaryId: "assistant" }, { callerKind: "plugin", callerId: "untrusted" }), { code: "FORBIDDEN" });
+  await assert.rejects(f.call("sessions.open", { ...params, secretaryId: "../wrong" }), { code: "INVALID_ARGUMENT" });
+  const opened = await f.call<{ id: string; recordId: string }>("sessions.open", params);
+  const saved = async () => (await f.records.find(opened.recordId, owner))["x-vortex"] as { secretaryId?: string };
+  assert.equal((await saved()).secretaryId, undefined);
+  const send = (sessionId: string, messageId: string) => f.call("harness.send", { sessionId, text: messageId, messageId });
+  await send(opened.id, "legacy");
+  await f.call("harness.closeSession", { sessionId: opened.id });
+  const resumed = await f.call<typeof opened>("sessions.resume", { recordId: opened.recordId, secretaryId: "assistant" });
+  assert.equal((await saved()).secretaryId, "assistant");
+  await send(resumed.id, "after-upgrade");
+  await f.call("harness.closeSession", { sessionId: resumed.id });
+  await assert.rejects(f.call("sessions.resume", { recordId: opened.recordId, secretaryId: "other" }), { code: "FORBIDDEN" });
+  const retained = await f.call<typeof opened>("sessions.resume", { recordId: opened.recordId });
+  await send(retained.id, "restored");
+  await f.call("harness.closeSession", { sessionId: retained.id });
+  const rotated = await f.call<typeof opened>("sessions.open", { ...params, secretaryId: "assistant", predecessorRecordId: opened.recordId });
+  await send(rotated.id, "rotated");
+  assert.deepEqual(issue.mock.calls.map(({ arguments: [{ secretaryId, recordId }] }) => [secretaryId, recordId]),
+    [[undefined, undefined], ["assistant", opened.recordId], ["assistant", opened.recordId], ["assistant", rotated.recordId]]);
+  const ledger = await f.core<UnifiedUsageLedgerResult>("usage.unified.ledger", { secretaryId: "assistant" });
+  assert.deepEqual(ledger.entries.map(row => row.totalTokens), [110, 110, 110]);
+  const report = (filter: Record<string, unknown>) => f.core<UnifiedUsageSummary>("usage.unified.summary", filter);
+  assert.equal((await report({ secretaryId: "assistant" })).totals.totalTokens, 330);
+  assert.equal((await report({ recordId: rotated.recordId })).totals.totalTokens, 110);
+});
+
+test("simultaneous gateway resume plans claim a record once and release the losing lease", { timeout: 5000 }, async t => {
+  const pluginId = "hikoo.gate-of-ai", f = await setupSessions(t, { pluginId });
+  f.adapter.capabilities.supportedModelProtocols = ["openai-chat"];
+  await writeResource(f.home, "gateway", "provider", { protocol: "openai-chat", upstreamUrl: "https://fixture.invalid/v1", authMode: "none" });
+  await writeResource(f.home, "identity", "gateway-user", { harness: "local", gateway: "provider" });
+  let calls = 0, bothIssued!: () => void, releaseIssuers!: () => void;
+  const issued = new Promise<void>(resolve => { bothIssued = resolve; });
+  const issuing = new Promise<void>(resolve => { releaseIssuers = resolve; });
+  const revoked: string[] = [];
+  f.runtime.registerModule({ manifest: { id: pluginId, name: "Gateway", kind: "capability", version: "1.0.0", manifestVersion: 1, protocolMajor: 1 },
+    activate: () => ({ methods: {
+      "gateway.issueEndpoint": async () => {
+        const id = ++calls;
+        if (id === 3) bothIssued();
+        if (id > 1) await issuing;
+        return { leaseId: "lease-" + id, endpoint: {
+          protocol: "openai-chat", baseUrl: "http://127.0.0.1:17632/g/provider/v1", apiKey: "fixture",
+        } };
+      },
+      "gateway.revokeEndpoint": ({ leaseId }) => { revoked.push(String(leaseId)); },
+    } }) });
+  await f.confirm();
+  const { id, recordId } = await f.call<{ id: string; recordId: string }>("sessions.open", { identity: "gateway-user", cwd: f.root });
+  await f.call("harness.closeSession", { sessionId: id });
+  const reconciling = Promise.allSettled([1, 2].map(() => f.resources.plan({ recordId }, owner, "resume")));
+  try { await issued; } finally { releaseIssuers(); }
+  const results = await reconciling;
+  const fulfilled = results.filter(result => result.status === "fulfilled");
+  try {
+    assert.equal(fulfilled.length, 1);
+    assert.deepEqual(results.flatMap(result => result.status === "rejected" ? [result.reason.code] : []), ["BUSY"]);
+    assert.equal(revoked.length, 2);
+  } finally {
+    await Promise.all(fulfilled.map(({ value }) => value.release?.()));
+  }
+  assert.deepEqual(revoked.sort(), ["lease-1", "lease-2", "lease-3"]);
 });
