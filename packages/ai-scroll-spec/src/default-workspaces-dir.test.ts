@@ -3,10 +3,10 @@ import { chmod, mkdir, mkdtemp, readFile, realpath, rm, stat, symlink, writeFile
 import { tmpdir } from "node:os";
 import { join, parse } from "node:path";
 import { test, type TestContext } from "node:test";
-import { failedPrecondition } from "@hikoo-core/ai-law-contracts";
+import { DETAIL_CODES, failedPrecondition } from "@hikoo-core/ai-law-contracts";
 import {
   allocatePlannedWorkspaceRootPath, allocateWorkspaceRootPath, createWorkspaceInDefaultDir, planWorkspaceRootPath,
-  readDefaultWorkspacesDir, validateDefaultWorkspacesDir,
+  readDefaultWorkspacesDir, validateDefaultWorkspacesDir, validateDefaultWorkspacesDirSetting,
 } from "./default-workspaces-dir.js";
 import { createWorkspace } from "./files.js";
 
@@ -29,10 +29,33 @@ test("default workspace directory rejects unsafe paths, including symlink target
     [join(alias, "nested"), "protected_path"], [join(broken, "nested"), "broken_symlink"],
     [join(file, "nested"), "not_directory"], [file, "not_directory"],
   ]) {
-    await assert.rejects(validateDefaultWorkspacesDir(path, home, userHome), { code: "INVALID_ARGUMENT", details: { userFacing: true, reason } });
+    await assert.rejects(validateDefaultWorkspacesDir(path, home, userHome), {
+      code: "INVALID_ARGUMENT", details: { code: DETAIL_CODES.DEFAULT_WORKSPACES_DIR_INVALID, reason },
+    });
   }
   assert.equal(await validateDefaultWorkspacesDir("~/hikoo-workspaces", home, userHome), base);
   await assert.rejects(stat(base), { code: "ENOENT" });
+});
+
+test("workspace directory preferences normalize the implicit default through a home-directory alias", async t => {
+  const { userHome } = await fixture(t);
+  const account = join(userHome, "account"), alias = join(userHome, "alias");
+  const home = join(account, ".hikoo"), base = join(account, "hikoo-workspaces");
+  await mkdir(home, { recursive: true });
+  await symlink(account, alias, "junction");
+
+  assert.equal(await validateDefaultWorkspacesDirSetting("", home, alias), undefined);
+  assert.equal(await validateDefaultWorkspacesDirSetting(" ~/hikoo-workspaces/ ", home, alias), undefined);
+  assert.equal(await validateDefaultWorkspacesDirSetting(base, home, alias), undefined);
+  assert.equal(await validateDefaultWorkspacesDirSetting(join(alias, "custom"), home, alias), join(account, "custom"));
+  await assert.rejects(stat(base), { code: "ENOENT" });
+
+  const protectedError = {
+    code: "INVALID_ARGUMENT", details: { code: DETAIL_CODES.DEFAULT_WORKSPACES_DIR_INVALID, reason: "protected_path" },
+  };
+  await assert.rejects(validateDefaultWorkspacesDirSetting("~/.hikoo", home, alias), protectedError);
+  await symlink(home, base, "junction");
+  await assert.rejects(validateDefaultWorkspacesDirSetting("~/hikoo-workspaces", home, alias), protectedError);
 });
 
 test("automatic workspace planning is read-only and concurrent allocations skip existing and registered paths", async t => {

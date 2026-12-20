@@ -3,9 +3,9 @@ import { lstat, mkdir, readFile, realpath, rm, rmdir, stat } from "node:fs/promi
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, parse, relative, resolve, sep } from "node:path";
 import {
-  defaultWorkspacesDirPath as defaultPath, failedPrecondition, invalidArgument, isVortexError,
+  defaultWorkspacesDirPath as defaultPath, DETAIL_CODES, failedPrecondition, invalidArgument, isVortexError,
   resolveDefaultWorkspacesDir as resolvePath, sanitizeUiPreferences, slugifyWorkspaceDirName,
-  suggestWorkspaceRootPath as suggestPath, type DefaultWorkspacesDirErrorReason,
+  suggestWorkspaceRootPath as suggestPath, workspaceRootPathKey, type DefaultWorkspacesDirErrorReason,
 } from "@hikoo-core/ai-law-contracts";
 import { createWorkspace, otherWorkspaceLocations, workspaceLocationPaths, type WorkspaceDocumentInput } from "./files.js";
 import { checkId } from "./model.js";
@@ -42,7 +42,7 @@ const messages: Record<DefaultWorkspacesDirErrorReason, string> = {
 };
 
 function invalidDir(reason: DefaultWorkspacesDirErrorReason) {
-  return invalidArgument(messages[reason], { userFacing: true, reason });
+  return invalidArgument(messages[reason], { code: DETAIL_CODES.DEFAULT_WORKSPACES_DIR_INVALID, reason });
 }
 
 async function directoryPath(path: string): Promise<string> {
@@ -76,31 +76,53 @@ function overlaps(a: string, b: string): boolean {
   return within(a, b) || within(b, a);
 }
 
-export async function validateDefaultWorkspacesDir(dir: string, hikooHome: string, homeDir?: string): Promise<string> {
+function absoluteDirectoryPath(dir: string, homeDir?: string): string {
   const text = sanitizeUiPreferences({ defaultWorkspacesDir: dir }).defaultWorkspacesDir;
   if (!text) throw invalidDir("invalid_path");
   const expanded = resolveDefaultWorkspacesDir(text, homeDir);
   if (!isAbsolute(expanded) || (process.platform === "win32" && parse(expanded).root === sep)) {
     throw invalidDir("relative_path");
   }
-  const canonical = await directoryPath(resolve(expanded));
+  return resolve(expanded);
+}
+
+function canonicalOrResolved(path: string): Promise<string> {
+  return canonicalSandboxPath(path).catch(() => resolve(path));
+}
+
+async function validateDirectory(path: string, hikooHome: string, homeDir?: string): Promise<string> {
+  const canonical = await directoryPath(path);
   if (isWorkspaceVolumeRoot(canonical)) throw invalidDir("volume_root");
 
   const protectedPaths = homeDir === undefined
     ? workspaceSandboxProtectedPaths(hikooHome)
     : [hikooHome, ...[".hikoo", ".ssh", ".aws"].map(name => join(homeDir, name))];
   protectedPaths.push(join(homeDir ?? homedir(), ".gemini"), workspaceTmpLinkBase);
-  const canonicalProtectedPaths = await Promise.all(protectedPaths.map(path => canonicalSandboxPath(path).catch(() => resolve(path))));
+  const canonicalProtectedPaths = await Promise.all(protectedPaths.map(canonicalOrResolved));
   if ([...protectedPaths, ...canonicalProtectedPaths].some(path => overlaps(path, canonical))) {
     throw invalidDir("protected_path");
   }
   return canonical;
 }
 
-export async function validateDefaultWorkspacesDirSetting(value: unknown, hikooHome: string): Promise<string | undefined> {
+export async function validateDefaultWorkspacesDir(dir: string, hikooHome: string, homeDir?: string): Promise<string> {
+  return validateDirectory(absoluteDirectoryPath(dir, homeDir), hikooHome, homeDir);
+}
+
+export async function validateDefaultWorkspacesDirSetting(value: unknown, hikooHome: string, homeDir?: string): Promise<string | undefined> {
   if (value == null || (typeof value === "string" && !value.trim())) return undefined;
   if (typeof value !== "string") throw invalidDir("invalid_path");
-  return validateDefaultWorkspacesDir(value, hikooHome);
+  const path = absoluteDirectoryPath(value, homeDir);
+  const defaultDir = resolve(defaultWorkspacesDirPath(homeDir));
+  const canonicalDefault = await canonicalOrResolved(defaultDir);
+  const canonical = path === defaultDir ? canonicalDefault : await canonicalOrResolved(path);
+  if (workspaceRootPathKey(canonical, process.platform) === workspaceRootPathKey(canonicalDefault, process.platform)) {
+    if (overlaps(path, resolve(hikooHome)) || overlaps(canonical, await canonicalOrResolved(hikooHome))) {
+      throw invalidDir("protected_path");
+    }
+    return undefined;
+  }
+  return validateDirectory(path, hikooHome, homeDir);
 }
 
 async function registeredPaths(hikooHome: string): Promise<string[]> {

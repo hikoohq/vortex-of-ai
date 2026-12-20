@@ -1,0 +1,64 @@
+{
+  "@hikoo-plugins/as-ai-has-written": {
+    "G3": {
+      "ui/src/OrgChartModal.tsx": 1,
+      "ui/src/SecretaryPage.tsx": 1
+    },
+    "G6": {
+      "ui/src/styles.css": 7,
+      "ui/src/styles/chat-scroll.css": 1,
+      "ui/src/styles/floating-panels.css": 3,
+      "ui/src/styles/market-identity-replace.css": 1,
+      "ui/src/styles/message-quotes.css": 1,
+      "ui/src/styles/org-chart.css": 8,
+      "ui/src/styles/preview-panel.css": 2,
+      "ui/src/styles/sidebar-list.css": 4,
+      "ui/src/styles/slash-menu.css": 2
+    },
+    "G8": {
+      "ui/src/SecretaryCreatePane.tsx": 1
+    }
+  },
+  "@hikoo-plugins/echoes-of-ai": {},
+  "@hikoo-plugins/gate-of-ai": {
+    "G3": {
+      "ui/src/components/GatewayCatalogTab.tsx": 1
+    },
+    "G4": {
+      "ui/src/components/UsageBudgetDrawer.tsx": 2
+    },
+    "G6": {
+      "ui/src/styles.css": 2,
+      "ui/src/styles/gate-ux17.css": 1
+    },
+    "G8": {
+      "ui/src/components/GatewayDetail.tsx": 1,
+      "ui/src/components/ProxyTabView.tsx": 2,
+      "ui/src/styles/gate-ux17.css": 4
+    }
+  },
+  "@hikoo-plugins/hand-of-ai": {
+    "G3": {
+      "ui/src/components/ResourceTabView.tsx": 1
+    },
+    "G8": {
+      "ui/src/components/ResourceFormPane.tsx": 3
+    }
+  },
+  "@hikoo-plugins/library-of-ai": {
+    "G3": {
+      "ui/src/components/WorkspacesTab.tsx": 1
+    },
+    "G6": {
+      "ui/src/styles/library-files.css": 2
+    },
+    "G8": {
+      "ui/src/components/WorkspaceCreatePane.tsx": 1
+    }
+  },
+  "@hikoo-plugins/path-of-ai": {
+    "G8": {
+      "ui/src/components/IdentityEditor.tsx": 1
+    }
+  }
+}

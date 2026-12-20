@@ -3,7 +3,7 @@ import { generateKeyPairSync } from "node:crypto";
 import { mkdir, readFile, realpath, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
-import { HOST_PREFERENCES_CHANGED_EVENT } from "@hikoo-core/ai-law-contracts";
+import { DETAIL_CODES, HOST_PREFERENCES_CHANGED_EVENT } from "@hikoo-core/ai-law-contracts";
 import { gatewayDestinationDigest, validateGateway } from "@hikoo-core/ai-scroll-spec";
 import { assertCorePolicy, isUiCoreMethod } from "../core-policy.js";
 import { createSecretaryDelegate } from "../secretary-delegate.js";
@@ -121,7 +121,9 @@ test("secretary delegation keeps caller, plugin, core and host authority bounded
   });
   await setDir(path);
   const saved = await readFile(file, "utf8"), broadcasts = events.length;
-  await assert.rejects(setDir(home), { code: "INVALID_ARGUMENT", details: { userFacing: true, reason: "protected_path" } });
+  await assert.rejects(setDir(home), {
+    code: "INVALID_ARGUMENT", details: { code: DETAIL_CODES.DEFAULT_WORKSPACES_DIR_INVALID, reason: "protected_path" },
+  });
   assert.equal(await readFile(file, "utf8"), saved);
   assert.equal(events.length, broadcasts);
   assert.equal(JSON.parse(saved).defaultWorkspacesDir, path);
