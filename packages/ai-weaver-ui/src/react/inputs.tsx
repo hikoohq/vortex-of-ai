@@ -137,6 +137,18 @@ export function Field({
   );
 }
 
+function isHiddenInDom(el: HTMLElement): boolean {
+  let cur: HTMLElement | null = el;
+  while (cur) {
+    if (cur.hidden === true || (typeof cur.getAttribute === "function" && cur.getAttribute("hidden") !== null)) {
+      return true;
+    }
+    const parent: HTMLElement | null = cur.parentElement ?? (cur.parentNode as HTMLElement | null);
+    cur = parent && parent.nodeType === 1 ? parent : null;
+  }
+  return false;
+}
+
 /** 平滑滚动到目标表单控件（遵循 reduced-motion）并 focus({ preventScroll: true })。 */
 export function focusFormField(target: string | HTMLElement | null | undefined): boolean {
   if (!target || typeof document === "undefined") return false;
@@ -164,22 +176,7 @@ export function focusFormField(target: string | HTMLElement | null | undefined):
   } else {
     el = target;
   }
-  if (!el) return false;
-
-  const reducedMotion =
-    motion.reduced() ||
-    document.documentElement?.getAttribute?.("data-sp-reduced-motion") === "true" ||
-    (typeof window !== "undefined" &&
-      typeof window.matchMedia === "function" &&
-      window.matchMedia("(prefers-reduced-motion: reduce)").matches);
-  const behavior: ScrollBehavior = reducedMotion ? "auto" : "smooth";
-  if (typeof el.scrollIntoView === "function") {
-    try {
-      el.scrollIntoView({ behavior, block: "center", inline: "nearest" });
-    } catch {
-      el.scrollIntoView();
-    }
-  }
+  if (!el || isHiddenInDom(el)) return false;
 
   let focusable: HTMLElement = el;
   const tag = el.tagName?.toUpperCase();
@@ -194,6 +191,22 @@ export function focusFormField(target: string | HTMLElement | null | undefined):
       'input:not(:disabled):not([type="hidden"]), textarea:not(:disabled), select:not(:disabled), button:not(:disabled), [tabindex]:not([tabindex="-1"])',
     );
     if (inner) focusable = inner;
+  }
+  if (isHiddenInDom(focusable)) return false;
+
+  const reducedMotion =
+    motion.reduced() ||
+    document.documentElement?.getAttribute?.("data-sp-reduced-motion") === "true" ||
+    (typeof window !== "undefined" &&
+      typeof window.matchMedia === "function" &&
+      window.matchMedia("(prefers-reduced-motion: reduce)").matches);
+  const behavior: ScrollBehavior = reducedMotion ? "auto" : "smooth";
+  if (typeof el.scrollIntoView === "function") {
+    try {
+      el.scrollIntoView({ behavior, block: "center", inline: "nearest" });
+    } catch {
+      el.scrollIntoView();
+    }
   }
 
   if (typeof focusable.focus === "function") {

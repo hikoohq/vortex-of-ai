@@ -1109,9 +1109,16 @@ export function SessionTranscriptView({
   }, []);
   const toggleGroup = useCallback((groupMessages: readonly HarnessMessage[]) => {
     if (groupMessages.length === 0) return;
+    const single = groupMessages.length === 1 ? groupMessages[0] : null;
+    const singlePartKey = single ? `${single.id}:part-group:0` : null;
+    const openFromLive =
+      single !== null && singlePartKey !== null && (openFoldsByMessage[single.id]?.has(singlePartKey) ?? false);
+    if (openFromLive && single && singlePartKey) {
+      toggleFold(single.id, singlePartKey, false);
+    }
     setOpenGroups((prev) => {
       const next = new Set(prev);
-      const isCurrentlyOpen = groupMessages.some((m) => next.has(m.id));
+      const isCurrentlyOpen = openFromLive || groupMessages.some((m) => next.has(m.id));
       if (isCurrentlyOpen) {
         for (const m of groupMessages) next.delete(m.id);
       } else {
@@ -1119,7 +1126,7 @@ export function SessionTranscriptView({
       }
       return next;
     });
-  }, []);
+  }, [openFoldsByMessage, toggleFold]);
 
   const locale = useUiLocale();
   const groupedItems = useMemo(() => groupTranscriptMessages(messages), [messages]);
@@ -1170,21 +1177,27 @@ export function SessionTranscriptView({
     </TranscriptMessage>
   ) : null;
 
-  const renderedRows: ReactNode[] = groupedItems.map((item) =>
-    item.kind === "tool-group" ? (
-      <TranscriptToolGroupRow
-        key={item.key}
-        groupKey={item.key}
-        messages={item.messages}
-        summary={item.summary}
-        authorLabel={labels.assistant}
-        formatTime={formatTime}
-        open={item.messages.some((m) => openGroups.has(m.id))}
-        onToggleGroup={toggleGroup}
-        openFoldsByMessage={openFoldsByMessage}
-        onToggleFold={toggleFold}
-      />
-    ) : (
+  const renderedRows: ReactNode[] = groupedItems.map((item) => {
+    if (item.kind === "tool-group") {
+      const single = item.messages.length === 1 ? item.messages[0] : null;
+      const inheritedOpen =
+        single !== null && (openFoldsByMessage[single.id]?.has(`${single.id}:part-group:0`) ?? false);
+      return (
+        <TranscriptToolGroupRow
+          key={item.key}
+          groupKey={item.key}
+          messages={item.messages}
+          summary={item.summary}
+          authorLabel={labels.assistant}
+          formatTime={formatTime}
+          open={inheritedOpen || item.messages.some((m) => openGroups.has(m.id))}
+          onToggleGroup={toggleGroup}
+          openFoldsByMessage={openFoldsByMessage}
+          onToggleFold={toggleFold}
+        />
+      );
+    }
+    return (
       <TranscriptMessageRow
         key={item.key}
         message={item.message}
@@ -1194,8 +1207,8 @@ export function SessionTranscriptView({
         openFolds={openFoldsByMessage[item.message.id] ?? EMPTY_FOLDS}
         onToggleFold={toggleFold}
       />
-    ),
-  );
+    );
+  });
   if (liveNode) {
     const insertAt = Math.max(0, Math.min(liveInsertIndex, renderedRows.length));
     renderedRows.splice(insertAt, 0, liveNode);

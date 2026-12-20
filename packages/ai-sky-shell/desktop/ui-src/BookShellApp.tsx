@@ -198,7 +198,8 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
     () => ({ open: notificationOpen, unreadCount: notificationUnreadCount }),
     [notificationOpen, notificationUnreadCount],
   );
-  const useNativeNotification = nativeOverlaysAvailable && notificationAvailable;
+  const [notificationFallbackOpen, setNotificationFallbackOpen] = useState(false);
+  const useNativeNotification = nativeOverlaysAvailable && notificationAvailable && !notificationFallbackOpen;
   const bookRef = useRef<BookController | null>(null);
   const activePageRef = useRef(activePageId);
   const lastOriginPageRef = useRef<FeedbackOriginPageId>(lastOriginPageId);
@@ -218,6 +219,9 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
   const pendingTurnTargetRef = useRef<string | null>(null);
   const useNativeNotificationRef = useRef(useNativeNotification);
   useNativeNotificationRef.current = useNativeNotification;
+  const notificationOpenRef = useRef(notificationOpen);
+  notificationOpenRef.current = notificationOpen;
+  const desiredNotificationOpenRef = useRef(false);
 
   const handleToggleTerminal = useCallback(() => {
     if (nativeOverlaysAvailable && bridge) {
@@ -227,7 +231,9 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
     setTerminalToggleSignal((n) => n + 1);
   }, [nativeOverlaysAvailable, bridge]);
   const handleToggleNotifications = useCallback(() => {
-    if (useNativeNotificationRef.current && bridge) {
+    const nextDesired = !notificationOpenRef.current;
+    desiredNotificationOpenRef.current = nextDesired;
+    if (nativeOverlaysAvailable && notificationAvailable && !notificationFallbackOpen && bridge) {
       const notificationAnchor = readNotificationAnchor();
       if (notificationAnchor) {
         void bridge.invoke("shell.overlay.syncLayout", { notificationAnchor }).catch(() => undefined);
@@ -240,17 +246,19 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
         .then((nextState) => {
           if (nextState?.notificationAvailable === false) {
             setNotificationAvailable(false);
-            setNotificationOpen(true);
+            setNotificationOpen(desiredNotificationOpenRef.current);
           }
         })
         .catch(() => {
-          setNotificationAvailable(false);
-          setNotificationOpen((prev) => !prev);
+          // Transient IPC failure falls back to DOM for this open cycle without permanently disabling native overlay.
+          setNotificationFallbackOpen(nextDesired);
+          setNotificationOpen(nextDesired);
         });
       return;
     }
-    setNotificationOpen((prev) => !prev);
-  }, [bridge]);
+    if (!nextDesired) setNotificationFallbackOpen(false);
+    setNotificationOpen(nextDesired);
+  }, [bridge, nativeOverlaysAvailable, notificationAvailable, notificationFallbackOpen]);
   const refreshTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const lastPageTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [serviceOffline, setServiceOffline] = useState(false);
@@ -374,8 +382,15 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
     if (typeof payload?.terminalOpen === "boolean") setNativeTerminalOpen(payload.terminalOpen);
     if (typeof payload?.notificationAvailable === "boolean") {
       setNotificationAvailable(payload.notificationAvailable);
+      if (payload.notificationAvailable) setNotificationFallbackOpen(false);
+    }
+    if (payload?.notificationAvailable === false && payload?.notificationOpen === false) {
+      // Async native overlay crash/load failure: honor user's latest open intent via DOM fallback.
+      setNotificationOpen(desiredNotificationOpenRef.current);
+      return;
     }
     if (typeof payload?.notificationOpen === "boolean") {
+      desiredNotificationOpenRef.current = payload.notificationOpen;
       setNotificationOpen(payload.notificationOpen);
     }
   });
@@ -958,26 +973,46 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
     setFeedbackPrefill({ seq, payload });
   });
 
+  const blockingDotsProbe = useMemo(() => {
+    const credSummary = summarizeCredentialsCatalog(resources);
+    const boundHarnessIds = new Set<string>();
+    const boundAccountIds = new Set<string>();
+    let hasPoolIdentity = false;
+    for (const item of resources) {
+      if (item.kind !== "identity") continue;
+      const hId = typeof item.harness === "string" ? item.harness.trim() : "";
+      if (hId) boundHarnessIds.add(hId);
+      const acc = typeof item.accountId === "string" ? item.accountId.trim() : "";
+      if (acc) boundAccountIds.add(acc);
+      if (item.accountPool === true) hasPoolIdentity = true;
+    }
+    const keyedExtIds = credSummary.externalGateways
+      .filter((gw) => Boolean(gw.apiKeySecretRef))
+      .map((gw) => gw.id)
+      .sort();
+    const previewBindings = credSummary.referencedBindings
+      .filter((b) => !b.harnessMissing)
+      .sort((a, b) => `${a.mcpId}/${a.harnessId}`.localeCompare(`${b.mcpId}/${b.harnessId}`));
+    const signature = JSON.stringify({
+      h: [...boundHarnessIds].sort(),
+      a: [...boundAccountIds].sort(),
+      p: hasPoolIdentity,
+      g: keyedExtIds,
+      m: previewBindings.map((b) => `${b.mcpId}/${b.harnessId}`),
+    });
+    return { boundHarnessIds, boundAccountIds, hasPoolIdentity, keyedExtIds, previewBindings, signature };
+  }, [resources]);
+
+  const blockingDotsProbeRef = useRef(blockingDotsProbe);
+  blockingDotsProbeRef.current = blockingDotsProbe;
+  const blockingDotsSeqRef = useRef(0);
+
   const syncBlockingDots = useCallback(async () => {
     if (!bridge) return;
+    const seq = ++blockingDotsSeqRef.current;
+    const { boundHarnessIds, boundAccountIds, hasPoolIdentity, keyedExtIds, previewBindings } =
+      blockingDotsProbeRef.current;
     try {
-      const credSummary = summarizeCredentialsCatalog(resources);
-      const boundHarnessIds = new Set<string>();
-      const boundAccountIds = new Set<string>();
-      let hasPoolIdentity = false;
-      for (const item of resources) {
-        if (item.kind !== "identity") continue;
-        const hId = typeof item.harness === "string" ? item.harness.trim() : "";
-        if (hId) boundHarnessIds.add(hId);
-        const acc = typeof item.accountId === "string" ? item.accountId.trim() : "";
-        if (acc) boundAccountIds.add(acc);
-        if (item.accountPool === true) hasPoolIdentity = true;
-      }
-      const keyedExtIds = credSummary.externalGateways
-        .filter((gw) => Boolean(gw.apiKeySecretRef))
-        .map((gw) => gw.id);
-      const previewBindings = credSummary.referencedBindings.filter((b) => !b.harnessMissing);
-
       const [harnessesRes, accountsRes, extRes, ...previewResults] = await Promise.allSettled([
         boundHarnessIds.size > 0
           ? bridge.invoke<{ harnesses?: HarnessEntry[] }>("harnesses.list", {})
@@ -997,66 +1032,75 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
           }),
         ),
       ]);
+      if (seq !== blockingDotsSeqRef.current) return;
 
-      let pathBlocking = false;
+      let pathBlockedFound = false;
+      const pathProbesFailed = harnessesRes.status === "rejected" || accountsRes.status === "rejected";
       if (harnessesRes.status === "fulfilled") {
         for (const entry of harnessesRes.value?.harnesses ?? []) {
           if (!boundHarnessIds.has(entry.id)) continue;
-          const badTrust =
+          if (
             !entry.available ||
             !entry.granted ||
             entry.approvalState === "pending" ||
-            entry.approvalState === "changed";
-          if (badTrust) {
-            pathBlocking = true;
+            entry.approvalState === "changed"
+          ) {
+            pathBlockedFound = true;
             break;
           }
         }
       }
-      if (!pathBlocking && accountsRes.status === "fulfilled") {
+      if (!pathBlockedFound && accountsRes.status === "fulfilled") {
         for (const acc of accountsRes.value?.accounts ?? []) {
           const bound = boundAccountIds.has(acc.id) || (acc.usedBy?.length ?? 0) > 0;
-          if (!bound) continue;
-          if (acc.lastAuthState === "logged-out") {
-            pathBlocking = true;
+          if (bound && acc.lastAuthState === "logged-out") {
+            pathBlockedFound = true;
             break;
           }
         }
       }
 
-      let settingsBlocking = false;
+      let settingsBlockedFound = false;
+      const settingsProbesFailed =
+        extRes.status === "rejected" || previewResults.some((res) => res.status === "rejected");
       if (extRes.status === "fulfilled") {
         for (const row of Array.isArray(extRes.value) ? extRes.value : []) {
           if (row.destinationChanged) {
-            settingsBlocking = true;
+            settingsBlockedFound = true;
             break;
           }
         }
       }
-      if (!settingsBlocking) {
+      if (!settingsBlockedFound) {
         for (const res of previewResults) {
           if (res.status === "fulfilled" && res.value && res.value.granted === false) {
-            settingsBlocking = true;
+            settingsBlockedFound = true;
             break;
           }
         }
       }
 
-      setBlockingDots((prev) =>
-        prev.path === pathBlocking && prev.settings === settingsBlocking
+      setBlockingDots((prev) => {
+        const nextPath = pathBlockedFound ? true : pathProbesFailed ? prev.path : false;
+        const nextSettings = settingsBlockedFound ? true : settingsProbesFailed ? prev.settings : false;
+        return prev.path === nextPath && prev.settings === nextSettings
           ? prev
-          : { path: pathBlocking, settings: settingsBlocking },
-      );
+          : { path: nextPath, settings: nextSettings };
+      });
     } catch {
-      // Non-blocking background dot check.
+      // Preserve known dot states on unexpected error.
     }
-  }, [bridge, resources]);
+  }, [bridge]);
 
   useEffect(() => {
     void syncBlockingDots();
-  }, [syncBlockingDots]);
+  }, [blockingDotsProbe.signature, syncBlockingDots]);
 
   useUiEvent(HARNESS_ACCOUNTS_CHANGED_EVENT, () => {
+    void syncBlockingDots();
+  });
+
+  useUiEvent("harnesses.changed", () => {
     void syncBlockingDots();
   });
 
@@ -1457,7 +1501,11 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
               onTabChange={setSettingsTab}
               pathInstalled={pathInstalled}
               onOpenPath={() => handleGotoPage("plugin-hikoo-path-of-ai")}
-              onHarnessChanged={() => scheduleRefresh({ resources: true }, true)}
+              onHarnessChanged={() => {
+                scheduleRefresh({ resources: true }, true);
+                void syncBlockingDots();
+              }}
+              onCredentialsChanged={() => void syncBlockingDots()}
               harnessFocusRequest={harnessFallbackFocus}
               credentialsFocusRequest={credentialsFocus}
               onReturnFromHarnessScan={(targetPageId, selectedHarnessId) =>
@@ -1552,7 +1600,11 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
           <div className="sky-nc-fallback-popover" data-dialog-stack-layer="true">
             <NotificationCenterPanel
               visible={notificationOpen}
-              onClose={() => setNotificationOpen(false)}
+              onClose={() => {
+                desiredNotificationOpenRef.current = false;
+                setNotificationFallbackOpen(false);
+                setNotificationOpen(false);
+              }}
               onSnapshotChange={(snap) => setNotificationUnreadCount(snap.unreadCount)}
               onNavigate={(payload) => {
                 const focus = normalizeFocusPayload(payload);

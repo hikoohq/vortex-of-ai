@@ -494,7 +494,7 @@ function createTestBridge(
     aiContextBadgeIcon: "spark",
     chatImageLimit: 4,
     showEvalDistillActions: false,
-    confirmBeforeSave: true,
+    confirmBeforeSave: false,
     feedbackOrb: false,
   };
   const openedExternal: string[] = [];

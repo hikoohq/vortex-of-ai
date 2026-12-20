@@ -2,7 +2,7 @@ import { detailErrorRef, errorRef, type VortexErrorCode } from "@hikoo-core/ai-l
 import { i18n } from "../i18n.js";
 
 export interface VortexErrorIssue {
-  readonly path?: string;
+  readonly path?: string | readonly (string | number)[];
   readonly message?: string;
 }
 
@@ -488,10 +488,18 @@ function readSystemCode(error: unknown, err: VortexErrorLike): string | undefine
   return undefined;
 }
 
-function isWhitelistedUserMessage(err: VortexErrorLike, zh: boolean, rawMsg: string): boolean {
+/** Extracts the canonical detail/error/system code from any Vortex or wrapped error. */
+export function extractVortexErrorCode(error: unknown): string | undefined {
+  const err = asErrorLike(error);
+  if (!err) return undefined;
+  if (typeof err.details?.code === "string" && err.details.code) return err.details.code;
+  if (typeof err.code === "string" && err.code) return err.code;
+  return readSystemCode(error, err);
+}
+
+function isWhitelistedUserMessage(err: VortexErrorLike, rawMsg: string): boolean {
   if (err.details?.userFacing !== true && err.details?.localized !== true) return false;
-  if (zh && !HAS_HAN_RE.test(rawMsg)) return false;
-  return true;
+  return HAS_HAN_RE.test(rawMsg);
 }
 
 function hasTechnicalNoise(msg: string): boolean {
@@ -635,24 +643,32 @@ function localizeValidationIssue(raw: string, zh: boolean): string {
   const resourceIdText = resourceIdErrorText(raw);
   if (resourceIdText) return resourceIdText;
   if (!zh || !raw || HAS_HAN_RE.test(raw)) return raw;
-  if (/^required$/i.test(raw)) return "必填项不能为空";
-  if (/^invalid url$/i.test(raw)) return "网址格式不正确";
-  if (/^invalid email$/i.test(raw)) return "邮箱格式不正确";
-  if (/^invalid string$/i.test(raw) || /^expected string\b/i.test(raw)) return "请输入有效的文字内容";
-  if (/^expected number\b/i.test(raw) || /^invalid number$/i.test(raw)) return "请输入有效数字";
-  if (/^expected boolean\b/i.test(raw)) return "请选择开启或关闭";
-  if (/^invalid enum value\b/i.test(raw) || /^invalid option\b/i.test(raw)) return "所选项不在允许范围内";
-  if (/^string must contain at least \d+/i.test(raw) || /^too small\b/i.test(raw)) return "内容长度不足";
-  if (/^string must contain at most \d+/i.test(raw) || /^too big\b/i.test(raw)) return "内容超出长度限制";
-  if (/^unrecognized key/i.test(raw)) return "包含不支持的配置项";
-  return raw;
+  const normalized = raw.replace(/^invalid input:\s*/i, "");
+  if (/^required$/i.test(normalized)) return "必填项不能为空";
+  if (/^invalid url$/i.test(normalized)) return "网址格式不正确";
+  if (/^invalid email$/i.test(normalized)) return "邮箱格式不正确";
+  if (/^invalid string$/i.test(normalized) || /^expected string\b/i.test(normalized)) return "请输入有效的文字内容";
+  if (/^expected number\b/i.test(normalized) || /^invalid number$/i.test(normalized)) return "请输入有效数字";
+  if (/^expected boolean\b/i.test(normalized)) return "请选择开启或关闭";
+  if (/^invalid enum value\b/i.test(normalized) || /^invalid option\b/i.test(normalized)) return "所选项不在允许范围内";
+  if (/^string must contain at least \d+/i.test(normalized) || /^too small\b/i.test(normalized)) return "内容长度不足";
+  if (/^string must contain at most \d+/i.test(normalized) || /^too big\b/i.test(normalized)) return "内容超出长度限制";
+  if (/^unrecognized key/i.test(normalized)) return "包含不支持的配置项";
+  return "内容格式不符合要求";
+}
+
+function formatIssuePath(rawPath: VortexErrorIssue["path"]): string {
+  if (Array.isArray(rawPath)) {
+    return rawPath.map((seg) => String(seg).trim()).filter(Boolean).join(".");
+  }
+  return typeof rawPath === "string" && rawPath.trim() ? rawPath.trim() : "";
 }
 
 function formatIssues(issues: readonly VortexErrorIssue[] | undefined, zh: boolean): string {
   if (!Array.isArray(issues) || issues.length === 0) return "";
   const parts = issues
     .map((issue) => {
-      const path = typeof issue?.path === "string" && issue.path.trim() ? issue.path.trim() : "";
+      const path = formatIssuePath(issue?.path);
       const raw = typeof issue?.message === "string" ? issue.message.trim() : "";
       const msg = localizeValidationIssue(raw, zh);
       if (path && msg) return `${path}: ${msg}`;
@@ -736,12 +752,8 @@ function formatVortexErrorText(error: unknown, overrides?: VortexErrorOverrides)
     }
     if (rawMsg && rawMsg !== base && !customCode) {
       if (zh) {
-        if (isWhitelistedUserMessage(err, true, rawMsg) && !hasTechnicalNoise(rawMsg)) {
+        if (isWhitelistedUserMessage(err, rawMsg) && !hasTechnicalNoise(rawMsg)) {
           return COMPLETE_ZH_SENTENCE_RE.test(rawMsg) ? rawMsg : `${base}（${rawMsg}）`;
-        }
-        if (err.details?.userFacing === true || err.details?.localized === true) {
-          const mappedRaw = mapRawTechnicalFallback(rawMsg, true);
-          if (mappedRaw && mappedRaw !== ZH_MESSAGES.INTERNAL) return mappedRaw;
         }
       } else if (isReadableEnBusinessMessage(rawMsg)) {
         return `${base} (${rawMsg})`;
@@ -758,7 +770,7 @@ function formatVortexErrorText(error: unknown, overrides?: VortexErrorOverrides)
   const mappedFallback = mapRawTechnicalFallback(fallbackRaw, zh);
   if (mappedFallback) return mappedFallback;
   if (isNativeJsRuntimeError(error, err)) return (zh ? ZH_MESSAGES : EN_MESSAGES).INTERNAL;
-  if (zh && !HAS_HAN_RE.test(fallbackRaw) && err.details?.userFacing === true) {
+  if (zh && (err.details?.userFacing === true || err.details?.localized === true) && !HAS_HAN_RE.test(fallbackRaw)) {
     return ZH_MESSAGES.INTERNAL;
   }
   return fallbackRaw;

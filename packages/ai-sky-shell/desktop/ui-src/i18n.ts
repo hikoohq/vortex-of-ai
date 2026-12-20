@@ -128,6 +128,7 @@ export const SKY_MESSAGES: MessageBundle = {
   "sky.chrome.nightThemeLabel": { "zh-CN": "夜间主题", en: "Night theme" },
   "sky.chrome.blockingDotAria": { "zh-CN": "有阻塞项待处理", en: "Action required" },
   "sky.settings.mirrorInvalidUrl": { "zh-CN": "请输入以 https:// 开头的完整网址", en: "Enter a valid URL starting with https://" },
+  "sky.settings.mirrorNoQueryOrHash": { "zh-CN": "市场镜像地址不可包含查询参数（?）或锚点（#）", en: "Mirror URL cannot include query parameters (?) or hash fragments (#)" },
   "sky.settings.bgServicesStateCurrent": { "zh-CN": "当前活跃后台服务", en: "Active background service" },
   "sky.settings.bgServicesStateStale": { "zh-CN": "历史残留后台服务", en: "Stale background service" },
   "sky.settings.bgServicesStateProtected": { "zh-CN": "受保护后台服务", en: "Protected background service" },
@@ -494,6 +495,9 @@ export const SKY_MESSAGES: MessageBundle = {
   "sky.settings.updateChannelStable": { "zh-CN": "稳定版", en: "Stable" },
   "sky.settings.updateChannelBeta": { "zh-CN": "预览版", en: "Beta" },
   "sky.settings.updateCheckBtn": { "zh-CN": "检查更新", en: "Check for Updates" },
+  "sky.settings.updateCheckingBtn": { "zh-CN": "检查中…", en: "Checking…" },
+  "sky.settings.updateCheckErrorFallback": { "zh-CN": "检查更新失败，请检查网络连接后重试。", en: "Failed to check for updates. Check your connection and try again." },
+  "sky.settings.updateDownloadErrorFallback": { "zh-CN": "下载或校验安装包失败，请稍后重试。", en: "Failed to download or verify the installer. Please try again." },
   "sky.settings.updateOpenDownloadPage": { "zh-CN": "打开下载页", en: "Download Page" },
   "sky.settings.updateUpToDate": {
     "zh-CN": "当前已是最新版本（v{version}）。",

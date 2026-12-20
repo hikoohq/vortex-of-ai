@@ -37,6 +37,7 @@ export interface CredentialsFocusRequest {
 export interface CredentialsSettingsTabProps {
   active: boolean;
   focusRequest?: CredentialsFocusRequest | null;
+  onChanged?: () => void;
 }
 
 const EMPTY_SUMMARY: CredentialsCatalogSummary = {
@@ -54,7 +55,7 @@ function prefersReducedMotion(): boolean {
   );
 }
 
-export function CredentialsSettingsTab({ active, focusRequest }: CredentialsSettingsTabProps) {
+export function CredentialsSettingsTab({ active, focusRequest, onChanged }: CredentialsSettingsTabProps) {
   useUiLocale();
   const bridge = useUiBridge();
   const toast = usePaperToast();
@@ -82,9 +83,7 @@ export function CredentialsSettingsTab({ active, focusRequest }: CredentialsSett
 
   useEffect(() => {
     mountedRef.current = true;
-    const effectiveLoading = loading || (active && Boolean(bridge) && !loadedOnce);
-
-  return () => {
+    return () => {
       mountedRef.current = false;
     };
   }, []);
@@ -248,9 +247,7 @@ export function CredentialsSettingsTab({ active, focusRequest }: CredentialsSett
     const timer = window.setTimeout(() => {
       setHighlightedTarget((cur) => (cur?.itemId === targetId && cur.section === matchedSection ? null : cur));
     }, 3000);
-    const effectiveLoading = loading || (active && Boolean(bridge) && !loadedOnce);
-
-  return () => window.clearTimeout(timer);
+    return () => window.clearTimeout(timer);
   }, [active, focusRequest, loading, summary]);
 
   const handleConfirmMcp = useCallback(
@@ -269,8 +266,9 @@ export function CredentialsSettingsTab({ active, focusRequest }: CredentialsSett
         }),
       );
       await refresh();
+      onChanged?.();
     },
-    [bridge, refresh],
+    [bridge, onChanged, refresh],
   );
 
   const handleSaveMcpSecret = useCallback(
@@ -281,8 +279,9 @@ export function CredentialsSettingsTab({ active, focusRequest }: CredentialsSett
         tr("sky.settings.credSecretSavedToast", "已加密保存「{key}」至核心保险库。", { key }),
       );
       await refresh();
+      onChanged?.();
     },
-    [bridge, refresh],
+    [bridge, onChanged, refresh],
   );
 
   const handleDeleteMcpSecret = useCallback(
@@ -293,8 +292,9 @@ export function CredentialsSettingsTab({ active, focusRequest }: CredentialsSett
         tr("sky.settings.credSecretClearedToast", "已从核心保险库清除「{key}」。", { key }),
       );
       await refresh();
+      onChanged?.();
     },
-    [bridge, refresh],
+    [bridge, onChanged, refresh],
   );
 
   const handleSaveExternalGatewayKey = useCallback(
@@ -305,8 +305,9 @@ export function CredentialsSettingsTab({ active, focusRequest }: CredentialsSett
         tr("sky.settings.credExtGwSavedToast", "已加密保存外部网关「{id}」的 API 密钥。", { id: gatewayId }),
       );
       await refresh();
+      onChanged?.();
     },
-    [bridge, refresh],
+    [bridge, onChanged, refresh],
   );
 
   const handleDeleteExternalGatewayKey = useCallback(
@@ -317,8 +318,9 @@ export function CredentialsSettingsTab({ active, focusRequest }: CredentialsSett
         tr("sky.settings.credExtGwClearedToast", "已清除外部网关「{id}」的 API 密钥。", { id: gatewayId }),
       );
       await refresh();
+      onChanged?.();
     },
-    [bridge, refresh],
+    [bridge, onChanged, refresh],
   );
 
   const effectiveLoading = loading || (active && Boolean(bridge) && !loadedOnce);

@@ -15,7 +15,7 @@ import { tr } from "../i18n.js";
 import { nativeHarnessAccountSlotLabel } from "./account-display.js";
 import { useUiBridge, useUiEvent, useUiLocale } from "./bridge.js";
 import { Button, EmptyState, StatusBadge } from "./controls.js";
-import { formatVortexError } from "./errors.js";
+import { extractVortexErrorCode, formatVortexError } from "./errors.js";
 import { usePaperToast } from "./paper-toast.js";
 import {
   formatFreshnessAgo,
@@ -312,6 +312,7 @@ export function NotificationCenterPanel({
   const [loading, setLoading] = useState(Boolean(bridge));
   const [loaded, setLoaded] = useState(!bridge);
   const [category, setCategory] = useState<NotificationFilterCategory>("all");
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [confirmKey, setConfirmKey] = useState<string | null>(null);
   const [busyKey, setBusyKey] = useState<string | null>(null);
   const [quickRestartOpen, setQuickRestartOpen] = useState(false);
@@ -322,9 +323,14 @@ export function NotificationCenterPanel({
     [toast],
   );
   const seqRef = useRef(0);
+  const snapshotEpochRef = useRef(0);
+  const eventEpochRef = useRef(0);
+  const hasSnapshotRef = useRef(false);
 
   const applySnapshot = useCallback(
     (next: NotificationCenterSnapshot) => {
+      hasSnapshotRef.current = true;
+      setLoadError(null);
       setSnapshot(next);
       onSnapshotChange?.(next);
     },
@@ -334,7 +340,9 @@ export function NotificationCenterPanel({
   const loadSnapshot = useCallback(async () => {
     if (!bridge) return;
     const seq = ++seqRef.current;
+    const loadEpoch = ++snapshotEpochRef.current;
     setLoading(true);
+    setLoadError(null);
     try {
       const [res, accountsRes] = await Promise.allSettled([
         bridge.invoke<NotificationCenterSnapshot>("notifications.list", {}),
@@ -344,18 +352,34 @@ export function NotificationCenterPanel({
       if (accountsRes.status === "fulfilled" && Array.isArray(accountsRes.value?.accounts)) {
         setAccountsById(new Map(accountsRes.value.accounts.map((acc) => [acc.id, { id: acc.id, isNative: acc.isNative }])));
       }
-      if (res.status !== "fulfilled" || !res.value) return;
-      applySnapshot(normalizeSnapshot(res.value));
-      setGlobalError("");
-    } catch {
-      // Quietly keep empty snapshot if older daemon lacks notifications.list.
+      if (loadEpoch < eventEpochRef.current) {
+        return;
+      }
+      if (res.status === "fulfilled" && res.value) {
+        applySnapshot(normalizeSnapshot(res.value));
+        setGlobalError("");
+        return;
+      }
+      const err = res.status === "rejected" ? res.reason : null;
+      const errCode = extractVortexErrorCode(err);
+      if (errCode === "NOT_FOUND" || errCode === "NOT_SUPPORTED") {
+        // Older daemon without notifications.list: treat quietly as empty.
+        applySnapshot(EMPTY_NOTIFICATION_SNAPSHOT);
+        return;
+      }
+      const msg = formatVortexError(err);
+      if (hasSnapshotRef.current) {
+        setGlobalError(msg);
+      } else {
+        setLoadError(msg);
+      }
     } finally {
       if (seq === seqRef.current) {
         setLoading(false);
         setLoaded(true);
       }
     }
-  }, [bridge, applySnapshot]);
+  }, [bridge, applySnapshot, setGlobalError]);
 
   useEffect(() => {
     if (visible) void loadSnapshot();
@@ -363,6 +387,9 @@ export function NotificationCenterPanel({
 
   useUiEvent<NotificationCenterSnapshot>(NOTIFICATIONS_CHANGED_EVENT, (payload) => {
     if (!payload || !Array.isArray(payload.items)) return;
+    eventEpochRef.current = ++snapshotEpochRef.current;
+    setLoaded(true);
+    setLoading(false);
     applySnapshot(normalizeSnapshot(payload));
   });
 
@@ -423,9 +450,13 @@ export function NotificationCenterPanel({
     if (!bridge || busyKey || snapshot.unreadCount <= 0) return;
     setBusyKey("mark-all");
     setGlobalError("");
+    const mutEpoch = ++snapshotEpochRef.current;
     try {
       const res = await bridge.invoke<NotificationCenterSnapshot>("notifications.markRead", { all: true });
-      if (res && Array.isArray(res.items)) applySnapshot(res);
+      if (res && Array.isArray(res.items) && mutEpoch >= eventEpochRef.current) {
+        eventEpochRef.current = ++snapshotEpochRef.current;
+        applySnapshot(normalizeSnapshot(res));
+      }
     } catch (err) {
       setGlobalError(formatVortexError(err));
     } finally {
@@ -435,9 +466,13 @@ export function NotificationCenterPanel({
 
   const handleMarkOneRead = async (id: string) => {
     if (!bridge) return;
+    const mutEpoch = ++snapshotEpochRef.current;
     try {
       const res = await bridge.invoke<NotificationCenterSnapshot>("notifications.markRead", { ids: [id] });
-      if (res && Array.isArray(res.items)) applySnapshot(res);
+      if (res && Array.isArray(res.items) && mutEpoch >= eventEpochRef.current) {
+        eventEpochRef.current = ++snapshotEpochRef.current;
+        applySnapshot(normalizeSnapshot(res));
+      }
     } catch {
       // Non-blocking read receipt.
     }
@@ -447,9 +482,13 @@ export function NotificationCenterPanel({
     if (!bridge || busyKey) return;
     setBusyKey(`dismiss:${id}`);
     setGlobalError("");
+    const mutEpoch = ++snapshotEpochRef.current;
     try {
       const res = await bridge.invoke<NotificationCenterSnapshot>("notifications.dismiss", { id });
-      if (res && Array.isArray(res.items)) applySnapshot(res);
+      if (res && Array.isArray(res.items) && mutEpoch >= eventEpochRef.current) {
+        eventEpochRef.current = ++snapshotEpochRef.current;
+        applySnapshot(normalizeSnapshot(res));
+      }
     } catch (err) {
       setGlobalError(formatVortexError(err));
     } finally {
@@ -600,6 +639,16 @@ export function NotificationCenterPanel({
               center
               loading
               loadingText={tr("shared.notifications.loading", "正在读取通知…")}
+            />
+          </div>
+        ) : loadError && activeItems.length === 0 ? (
+          <div className="sp-nc-empty">
+            <EmptyState
+              center
+              title={tr("shared.notifications.loadFailedTitle", "读取消息失败")}
+              text={loadError}
+              actionLabel={tr("shared.error.action.retry", "重试")}
+              onAction={() => void loadSnapshot()}
             />
           </div>
         ) : filteredItems.length === 0 ? (

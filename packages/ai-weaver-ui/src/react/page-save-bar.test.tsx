@@ -323,6 +323,8 @@ async function withFakeDom<T>(
     "HTMLTextAreaElement",
     "HTMLIFrameElement",
     "SVGElement",
+    "requestAnimationFrame",
+    "cancelAnimationFrame",
     "IS_REACT_ACT_ENVIRONMENT",
   ] as const;
   const saved = new Map<string, unknown>();
@@ -335,6 +337,8 @@ async function withFakeDom<T>(
   const outside = doc.createElement("div");
   doc.body.appendChild(container);
   doc.body.appendChild(outside);
+  const raf = (cb: FrameRequestCallback) => setTimeout(() => cb(Date.now()), 0) as unknown as number;
+  const cancelRaf = (id: number) => clearTimeout(id as unknown as ReturnType<typeof setTimeout>);
   const win: Record<string, unknown> = {
     document: doc,
     Node: FakeNode,
@@ -344,6 +348,8 @@ async function withFakeDom<T>(
     HTMLTextAreaElement: FakeElement,
     HTMLIFrameElement: FakeIFrameElement,
     SVGElement: FakeElement,
+    requestAnimationFrame: raf,
+    cancelAnimationFrame: cancelRaf,
     addEventListener: () => {},
     removeEventListener: () => {},
   };
@@ -357,6 +363,8 @@ async function withFakeDom<T>(
   g.HTMLTextAreaElement = FakeElement;
   g.HTMLIFrameElement = FakeIFrameElement;
   g.SVGElement = FakeElement;
+  g.requestAnimationFrame = raf;
+  g.cancelAnimationFrame = cancelRaf;
   g.IS_REACT_ACT_ENVIRONMENT = true;
   try {
     return await run({ document: doc, container, outside });
@@ -747,10 +755,18 @@ describe("usePageDraftState & PageSaveBar React behavior", () => {
           assert.equal(saveCount, 1);
           dialogStack.pop(dialogId);
 
-          // Reset button with confirmBeforeSave: false executes immediately
+          // Reset confirmation is independent of confirmBeforeSave: clicking Reset opens ConfirmDialog even when confirmBeforeSave=false
           const resetBtn = container.findAll((el) => el.getAttribute("data-action") === "page-reset")[0]!;
           await act(async () => {
             clickElement(resetBtn);
+          });
+          assert.equal(resetCount, 0, "Reset with default confirmBeforeReset=true must ask ConfirmDialog first");
+          const confirmResetBtn = document.body.findAll(
+            (el) => el.tagName === "BUTTON" && el.className.includes("sp-button--danger") && el.textContent.includes("恢复已保存"),
+          )[0];
+          assert.ok(confirmResetBtn, "expected ConfirmDialog danger confirm button for Reset");
+          await act(async () => {
+            clickElement(confirmResetBtn);
           });
           assert.equal(resetCount, 1);
 
@@ -762,54 +778,81 @@ describe("usePageDraftState & PageSaveBar React behavior", () => {
           });
           assert.equal(saveCount, 2);
 
-          // Default visibility is "dirty-only" (clean edit renders 0 DOM) and default confirmBeforeSave is false (single click saves)
+          // Default visibility is "dirty-only" (clean edit renders 0 DOM) and explicit confirmBeforeSave=false saves in 1 click
           await renderBar({ mode: "edit", dirty: false, visibility: undefined, confirmBeforeSave: undefined });
           assert.equal(container.findAll((el) => el.getAttribute("data-page-save-bar") === "true").length, 0);
-          await renderBar({ mode: "edit", dirty: true, visibility: undefined, confirmBeforeSave: undefined });
+          await renderBar({ mode: "edit", dirty: true, visibility: undefined, confirmBeforeSave: false });
           const singleClickSaveBtn = container.findAll((el) => el.getAttribute("data-action") === "page-save")[0]!;
           await act(async () => {
             clickElement(singleClickSaveBtn);
           });
           assert.equal(saveCount, 3);
 
-          // validationIssues lists invalid Chinese field names, keeps Save clickable, switches tab, marks aria-invalid, scrolls and focuses first issue
+          // validationIssues waits until hidden tab panel becomes visible before scrolling/focusing, and never mutates aria-invalid imperatively
           const switchedTabs: string[] = [];
-          let scrolled = false;
-          let focused = false;
+          const eventsOrder: string[] = [];
+          const hiddenPanel = document.createElement("div");
+          hiddenPanel.setAttribute("hidden", "");
           const targetInput = document.createElement("input");
           targetInput.setAttribute("id", "mirror-url-input");
           (targetInput as unknown as { scrollIntoView: () => void; focus: () => void }).scrollIntoView = () => {
-            scrolled = true;
+            eventsOrder.push(`scroll:hidden=${hiddenPanel.getAttribute("hidden") !== null}`);
           };
           (targetInput as unknown as { focus: () => void }).focus = () => {
-            focused = true;
+            eventsOrder.push(`focus:hidden=${hiddenPanel.getAttribute("hidden") !== null}`);
           };
-          document.body.appendChild(targetInput);
-          await renderBar({
-            mode: "edit",
-            dirty: true,
-            canSave: false,
-            validationIssues: [
-              {
-                fieldId: "mirror-url-input",
-                label: "市场镜像地址",
-                message: "请输入以 https:// 开头的完整地址",
-                tabId: "network",
+          hiddenPanel.appendChild(targetInput);
+          document.body.appendChild(hiddenPanel);
+
+          const rafQueue: Array<() => void> = [];
+          const prevRaf = globalThis.requestAnimationFrame;
+          const prevCancelRaf = globalThis.cancelAnimationFrame;
+          globalThis.requestAnimationFrame = ((cb: FrameRequestCallback) => {
+            rafQueue.push(() => cb(0));
+            return rafQueue.length;
+          }) as typeof requestAnimationFrame;
+          globalThis.cancelAnimationFrame = (() => {}) as typeof cancelAnimationFrame;
+          try {
+            await renderBar({
+              mode: "edit",
+              dirty: true,
+              canSave: false,
+              validationIssues: [
+                {
+                  fieldId: "mirror-url-input",
+                  label: "市场镜像地址",
+                  message: "请输入以 https:// 开头的完整地址",
+                  tabId: "network",
+                },
+              ],
+              onSwitchTab: (tabId) => {
+                switchedTabs.push(tabId);
+                eventsOrder.push(`switch:${tabId}`);
               },
-            ],
-            onSwitchTab: (tabId) => switchedTabs.push(tabId),
-          });
-          assert.match(container.textContent, /还需完善：市场镜像地址/);
-          const guideSaveBtn = container.findAll((el) => el.getAttribute("data-action") === "page-save")[0]!;
-          assert.equal(guideSaveBtn.disabled, false);
-          await act(async () => {
-            clickElement(guideSaveBtn);
-          });
-          assert.equal(saveCount, 3, "clicking Save with validationIssues guides user instead of submitting");
-          assert.deepEqual(switchedTabs, ["network"]);
-          assert.equal(targetInput.getAttribute("aria-invalid"), "true");
-          assert.equal(scrolled, true);
-          assert.equal(focused, true);
+            });
+            assert.match(container.textContent, /还需完善：市场镜像地址/);
+            const guideSaveBtn = container.findAll((el) => el.getAttribute("data-action") === "page-save")[0]!;
+            assert.equal(guideSaveBtn.disabled, false);
+            await act(async () => {
+              clickElement(guideSaveBtn);
+            });
+            assert.equal(saveCount, 3, "clicking Save with validationIssues guides user instead of submitting");
+            assert.deepEqual(switchedTabs, ["network"]);
+            assert.deepEqual(eventsOrder, ["switch:network"], "must not scroll/focus while panel is still hidden");
+
+            // Frame 1: panel still hidden -> retries on next frame
+            rafQueue.shift()?.();
+            assert.deepEqual(eventsOrder, ["switch:network"]);
+
+            // Panel becomes visible -> Frame 2 scrolls and focuses without imperatively setting aria-invalid
+            hiddenPanel.removeAttribute("hidden");
+            rafQueue.shift()?.();
+            assert.deepEqual(eventsOrder, ["switch:network", "scroll:hidden=false", "focus:hidden=false"]);
+            assert.equal(targetInput.getAttribute("aria-invalid"), null, "PageSaveBar must not imperatively write aria-invalid");
+          } finally {
+            globalThis.requestAnimationFrame = prevRaf;
+            globalThis.cancelAnimationFrame = prevCancelRaf;
+          }
 
           // visibility="dirty-only" hides clean edit bar and renders when errorText is set
           await renderBar({ mode: "edit", dirty: false, visibility: "dirty-only" });

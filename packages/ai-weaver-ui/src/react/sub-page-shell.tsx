@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState, type ReactNode } from "react";
+import { useCallback, useState, type ReactNode } from "react";
 import { isBrowser } from "../html.js";
 import { Button } from "./controls.js";
 
@@ -24,14 +24,10 @@ function readPersistedValue<T extends string>(
   allowedValues: readonly T[],
   defaultValue: T,
 ): T {
-  if (!storageKey || !isBrowser()) return defaultValue;
-  try {
-    const raw = window.localStorage.getItem(storageKey);
-    if (raw && (allowedValues as readonly string[]).includes(raw)) {
-      return raw as T;
-    }
-  } catch {
-    // Ignore sandboxed or quota-restricted storage.
+  if (!isBrowser()) return defaultValue;
+  const raw = window.localStorage.getItem(storageKey);
+  if (raw && (allowedValues as readonly string[]).includes(raw)) {
+    return raw as T;
   }
   return defaultValue;
 }
@@ -42,28 +38,23 @@ export function usePersistedSubView<T extends string>(
   allowedValues: readonly T[],
   defaultValue: T,
 ): [T, (next: T) => void] {
-  const [value, setValueState] = useState<T>(() =>
-    readPersistedValue(storageKey, allowedValues, defaultValue),
-  );
+  const [state, setState] = useState<{ key: string; value: T }>(() => ({
+    key: storageKey,
+    value: readPersistedValue(storageKey, allowedValues, defaultValue),
+  }));
 
-  useEffect(() => {
-    setValueState(readPersistedValue(storageKey, allowedValues, defaultValue));
-    // Re-read when storageKey changes; allowedValues/defaultValue may be inline literals.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [storageKey]);
+  const rawValue =
+    state.key === storageKey
+      ? state.value
+      : readPersistedValue(storageKey, allowedValues, defaultValue);
+  const value = (allowedValues as readonly string[]).includes(rawValue) ? rawValue : defaultValue;
 
   const setValue = useCallback(
     (next: T) => {
-      if (!(allowedValues as readonly string[]).includes(next)) return;
-      setValueState(next);
-      if (!storageKey || !isBrowser()) return;
-      try {
-        window.localStorage.setItem(storageKey, next);
-      } catch {
-        // Ignore storage errors.
-      }
+      setState({ key: storageKey, value: next });
+      if (isBrowser()) window.localStorage.setItem(storageKey, next);
     },
-    [allowedValues, storageKey],
+    [storageKey],
   );
 
   return [value, setValue];

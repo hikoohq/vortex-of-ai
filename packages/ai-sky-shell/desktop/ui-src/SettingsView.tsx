@@ -11,6 +11,7 @@ import {
 } from "@hikoo-core/ai-law-contracts";
 import { tr } from "@hikoo-core/ai-weaver-ui";
 import {
+  ActionableErrorNotice,
   AutoSaveBadge,
   Button,
   DefaultTerminalSettingRow,
@@ -25,7 +26,6 @@ import {
   StandaloneSettingsPanel,
   StatusBadge,
   formatVortexError,
-  isSafeHttpsUrl,
   useDefaultWorkspacesDirDraft,
   usePageDraftState,
   usePaperToast,
@@ -195,6 +195,26 @@ export function resolveSettingsTabId(tab?: string): SettingsTabId | undefined {
   }
 }
 
+function validateMarketMirrorInput(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  if (/[\u0000-\u001f\s]/.test(trimmed)) {
+    return tr("sky.settings.mirrorInvalidUrl", "请输入以 https:// 开头的完整网址");
+  }
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== "https:" || !parsed.hostname || parsed.username || parsed.password) {
+      return tr("sky.settings.mirrorInvalidUrl", "请输入以 https:// 开头的完整网址");
+    }
+    if (parsed.search || parsed.hash) {
+      return tr("sky.settings.mirrorNoQueryOrHash", "市场镜像地址不可包含查询参数（?）或锚点（#）");
+    }
+    return null;
+  } catch {
+    return tr("sky.settings.mirrorInvalidUrl", "请输入以 https:// 开头的完整网址");
+  }
+}
+
 export interface SettingsViewProps {
   active?: boolean;
   activeTab: SettingsTabId;
@@ -202,6 +222,7 @@ export interface SettingsViewProps {
   pathInstalled: boolean;
   onOpenPath: () => void;
   onHarnessChanged?: () => void;
+  onCredentialsChanged?: () => void;
   harnessFocusRequest?: HarnessManagerFocusRequest | null;
   credentialsFocusRequest?: CredentialsFocusRequest | null;
   onReturnFromHarnessScan?: (targetPageId: ShellBookmarkPageId, selectedHarnessId?: string) => void;
@@ -489,7 +510,11 @@ function GeneralSettingsTab({
   );
 }
 
-function NetworkMarketSettingsTab() {
+function NetworkMarketSettingsTab({
+  onHasErrorChange,
+}: {
+  onHasErrorChange?: (hasError: boolean) => void;
+}) {
   useUiLocale();
   const bridge = useUiBridge();
   const toast = usePaperToast();
@@ -522,11 +547,15 @@ function NetworkMarketSettingsTab() {
   const mirrorDraft = usePageDraftState<string>(savedMirror, {
     isEqual: (a, b) => a.trim() === b.trim(),
   });
-  const trimmedMirror = mirrorDraft.draft.trim();
-  const mirrorInvalidMsg =
-    trimmedMirror && !isSafeHttpsUrl(trimmedMirror)
-      ? tr("sky.settings.mirrorInvalidUrl", "请输入以 https:// 开头的完整网址")
-      : null;
+  const mirrorDraftRef = useRef(mirrorDraft.draft);
+  mirrorDraftRef.current = mirrorDraft.draft;
+
+  const mirrorInvalidMsg = validateMarketMirrorInput(mirrorDraft.draft);
+  const hasMirrorError = Boolean(mirrorInvalidMsg || mirrorError);
+  useEffect(() => {
+    onHasErrorChange?.(hasMirrorError);
+  }, [hasMirrorError, onHasErrorChange]);
+
   const mirrorValidationIssues: readonly PageSaveValidationIssue[] | undefined = mirrorInvalidMsg
     ? [
         {
@@ -540,7 +569,6 @@ function NetworkMarketSettingsTab() {
   const handleSaveMirror = async (rawValue: string) => {
     if (!bridge || mirrorSaving) return;
     const trimmed = rawValue.trim();
-    if (trimmed && !isSafeHttpsUrl(trimmed)) return;
     setMirrorSaving(true);
     setMirrorError(null);
     try {
@@ -552,7 +580,11 @@ function NetworkMarketSettingsTab() {
       const effective = saved ?? next;
       const effectiveUrl = typeof effective.marketMirrorUrl === "string" ? effective.marketMirrorUrl.trim() : "";
       setRoutingDoc(effective);
-      mirrorDraft.commit(effectiveUrl);
+      if (mirrorDraftRef.current.trim() === trimmed) {
+        mirrorDraft.replace(effectiveUrl);
+      } else {
+        mirrorDraft.commit(effectiveUrl);
+      }
       setMirrorFeedback({
         tone: "ok",
         text: trimmed
@@ -614,6 +646,8 @@ function NetworkMarketSettingsTab() {
           <fieldset>
             <Field
               fieldId="sky-setting-market-mirror"
+              htmlFor="sky-setting-market-mirror"
+              messageId="sky-setting-market-mirror-msg"
               label={tr("sky.settings.mirrorLabel", "自定义 HTTPS 镜像地址")}
               hint={tr("sky.settings.mirrorHint", "")}
               error={mirrorInvalidMsg ?? mirrorError ?? undefined}
@@ -625,7 +659,8 @@ function NetworkMarketSettingsTab() {
                 value={mirrorDraft.draft}
                 placeholder="https://mirror.example.com/market-of-ai"
                 disabled={mirrorSaving}
-                aria-invalid={mirrorInvalidMsg || mirrorError ? "true" : undefined}
+                aria-invalid={hasMirrorError ? "true" : undefined}
+                aria-describedby={hasMirrorError ? "sky-setting-market-mirror-msg" : undefined}
                 onChange={(e) => {
                   mirrorDraft.setDraft(e.target.value);
                   if (mirrorError) setMirrorError(null);
@@ -1046,11 +1081,14 @@ function SystemUpdatesSettingsTab({ active }: { active: boolean }) {
               <Button
                 size="small"
                 variant="primary"
+                className="sky-update-check-btn"
                 busy={updateInfo?.status === "checking"}
                 disabled={!bridge || updateInfo?.status === "checking" || updateInfo?.downloadState === "downloading"}
                 onClick={() => void handleCheckUpdate()}
               >
-                {tr("sky.settings.updateCheckBtn", "检查更新")}
+                {updateInfo?.status === "checking"
+                  ? tr("sky.settings.updateCheckingBtn", "检查中…")
+                  : tr("sky.settings.updateCheckBtn", "检查更新")}
               </Button>
               {updateInfo?.downloadPageUrl && (
                 <Button
@@ -1088,7 +1126,15 @@ function SystemUpdatesSettingsTab({ active }: { active: boolean }) {
                 })}
               </p>
             )}
-            {updateInfo?.status === "error" && updateInfo.error && <Notice tone="error" text={updateInfo.error} />}
+            {updateInfo?.status === "error" && updateInfo.error && (
+              <ActionableErrorNotice
+                error={Object.assign(new Error(updateInfo.error), { code: "UNAVAILABLE" })}
+                overrides={{
+                  UNAVAILABLE: tr("sky.settings.updateCheckErrorFallback", "检查更新失败，请检查网络连接后重试。"),
+                }}
+                onRetry={() => void handleCheckUpdate()}
+              />
+            )}
 
             {(updateInfo?.status === "update-available" || updateInfo?.status === "update-required") &&
               updateInfo.latest && (
@@ -1153,7 +1199,15 @@ function SystemUpdatesSettingsTab({ active }: { active: boolean }) {
                       })}
                     </p>
                   )}
-                  {updateInfo.downloadError && <Notice tone="error" text={updateInfo.downloadError} />}
+                  {updateInfo.downloadError && (
+                    <ActionableErrorNotice
+                      error={Object.assign(new Error(updateInfo.downloadError), { code: "UNAVAILABLE" })}
+                      overrides={{
+                        UNAVAILABLE: tr("sky.settings.updateDownloadErrorFallback", "下载或校验安装包失败，请稍后重试。"),
+                      }}
+                      onRetry={() => void handleDownloadUpdate()}
+                    />
+                  )}
                 </>
               )}
           </fieldset>
@@ -1170,12 +1224,14 @@ export function SettingsView({
   pathInstalled,
   onOpenPath,
   onHarnessChanged,
+  onCredentialsChanged,
   harnessFocusRequest,
   credentialsFocusRequest,
   onReturnFromHarnessScan,
   evaluationMode = EVALUATION_FEATURE_MODE,
 }: SettingsViewProps) {
   useUiLocale();
+  const [networkHasError, setNetworkHasError] = useState(false);
 
   const evaluationEnabled = isEvaluationFeatureEnabled(evaluationMode);
   const showHarnessTab = !pathInstalled;
@@ -1213,13 +1269,15 @@ export function SettingsView({
         <CredentialsSettingsTab
           active={active && effectiveActiveTab === "credentials"}
           focusRequest={credentialsFocusRequest}
+          onChanged={onCredentialsChanged}
         />
       ),
     },
     {
       id: "network",
       label: tr("sky.settings.tabNetwork", "网络与市场"),
-      content: <NetworkMarketSettingsTab />,
+      hasError: networkHasError,
+      content: <NetworkMarketSettingsTab onHasErrorChange={setNetworkHasError} />,
     },
     {
       id: "system",

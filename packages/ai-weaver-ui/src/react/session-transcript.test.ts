@@ -1,6 +1,7 @@
 import * as assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { createElement } from "react";
+import { act, createElement } from "react";
+import { createRoot } from "react-dom/client";
 import { renderToStaticMarkup } from "react-dom/server";
 import type { HarnessMessage, HarnessMessagePart } from "@hikoo-core/ai-law-contracts";
 import {
@@ -323,5 +324,202 @@ describe("Wave A part-level & liveTurn tool folding", () => {
     const groupedSingle = groupTranscriptMessages([singleMultiTool]);
     assert.equal(groupedSingle.length, 1);
     assert.equal(groupedSingle[0]?.kind, "tool-group");
+  });
+
+  it("preserves user-expanded fold state when a pure-tool liveTurn moves into history tool-group and collapses cleanly on click", async () => {
+    class MiniNode {
+      nodeType: number;
+      nodeName: string;
+      ownerDocument: MiniDoc | null;
+      parentNode: MiniNode | null = null;
+      childNodes: MiniNode[] = [];
+      constructor(nodeType: number, nodeName: string, ownerDocument: MiniDoc | null) {
+        this.nodeType = nodeType;
+        this.nodeName = nodeName;
+        this.ownerDocument = ownerDocument;
+      }
+      get firstChild() { return this.childNodes[0] ?? null; }
+      get lastChild() { return this.childNodes[this.childNodes.length - 1] ?? null; }
+      get nextSibling(): MiniNode | null {
+        if (!this.parentNode) return null;
+        const i = this.parentNode.childNodes.indexOf(this);
+        return i >= 0 ? (this.parentNode.childNodes[i + 1] ?? null) : null;
+      }
+      appendChild<T extends MiniNode>(child: T): T {
+        if (child.parentNode) child.parentNode.removeChild(child);
+        child.parentNode = this;
+        this.childNodes.push(child);
+        return child;
+      }
+      insertBefore<T extends MiniNode>(child: T, ref: MiniNode | null): T {
+        if (!ref) return this.appendChild(child);
+        if (child.parentNode) child.parentNode.removeChild(child);
+        const idx = this.childNodes.indexOf(ref);
+        child.parentNode = this;
+        if (idx >= 0) this.childNodes.splice(idx, 0, child);
+        else this.childNodes.push(child);
+        return child;
+      }
+      removeChild<T extends MiniNode>(child: T): T {
+        const idx = this.childNodes.indexOf(child);
+        if (idx >= 0) this.childNodes.splice(idx, 1);
+        child.parentNode = null;
+        return child;
+      }
+    }
+    class MiniText extends MiniNode {
+      nodeValue: string;
+      constructor(text: string, doc: MiniDoc) {
+        super(3, "#text", doc);
+        this.nodeValue = text;
+      }
+    }
+    class MiniEl extends MiniNode {
+      tagName: string;
+      namespaceURI = "http://www.w3.org/1999/xhtml";
+      attrs = new Map<string, string>();
+      style: Record<string, string> = {};
+      constructor(tag: string, doc: MiniDoc) {
+        super(1, tag.toUpperCase(), doc);
+        this.tagName = tag.toUpperCase();
+      }
+      get className() { return this.attrs.get("class") ?? ""; }
+      set className(v: string) { this.attrs.set("class", v); }
+      setAttribute(k: string, v: string) { this.attrs.set(k, String(v)); }
+      getAttribute(k: string) { return this.attrs.get(k) ?? null; }
+      removeAttribute(k: string) { this.attrs.delete(k); }
+      addEventListener() {}
+      removeEventListener() {}
+      findAll(pred: (el: MiniEl) => boolean): MiniEl[] {
+        const out: MiniEl[] = [];
+        const walk = (n: MiniNode) => {
+          if (n instanceof MiniEl && pred(n)) out.push(n);
+          for (const c of n.childNodes) walk(c);
+        };
+        walk(this);
+        return out;
+      }
+    }
+    class MiniDoc extends MiniNode {
+      defaultView: unknown = null;
+      body: MiniEl;
+      documentElement: MiniEl;
+      constructor() {
+        super(9, "#document", null);
+        this.documentElement = new MiniEl("html", this);
+        this.body = new MiniEl("body", this);
+        this.documentElement.appendChild(this.body);
+        this.appendChild(this.documentElement);
+      }
+      createElement(tag: string) { return new MiniEl(tag, this); }
+      createElementNS(_ns: string, tag: string) { return new MiniEl(tag, this); }
+      createTextNode(text: string) { return new MiniText(text, this); }
+      addEventListener() {}
+      removeEventListener() {}
+    }
+
+    const g = globalThis as Record<string, unknown>;
+    const keys = [
+      "window",
+      "document",
+      "Node",
+      "Element",
+      "HTMLElement",
+      "HTMLIFrameElement",
+      "SVGElement",
+      "requestAnimationFrame",
+      "cancelAnimationFrame",
+      "IS_REACT_ACT_ENVIRONMENT",
+    ] as const;
+    const saved = new Map<string, unknown>();
+    for (const k of keys) if (k in g) saved.set(k, g[k]);
+
+    class MiniIFrame extends MiniEl {}
+    const doc = new MiniDoc();
+    const container = doc.createElement("div");
+    doc.body.appendChild(container);
+    const raf = (cb: FrameRequestCallback) => setTimeout(() => cb(Date.now()), 0) as unknown as number;
+    const cancelRaf = (id: number) => clearTimeout(id as unknown as ReturnType<typeof setTimeout>);
+    const win = {
+      document: doc,
+      Node: MiniNode,
+      Element: MiniEl,
+      HTMLElement: MiniEl,
+      HTMLIFrameElement: MiniIFrame,
+      SVGElement: MiniEl,
+      requestAnimationFrame: raf,
+      cancelAnimationFrame: cancelRaf,
+      addEventListener: () => {},
+      removeEventListener: () => {},
+    };
+    doc.defaultView = win;
+    g.window = win;
+    g.document = doc;
+    g.Node = MiniNode;
+    g.Element = MiniEl;
+    g.HTMLElement = MiniEl;
+    g.HTMLIFrameElement = MiniIFrame;
+    g.SVGElement = MiniEl;
+    g.requestAnimationFrame = raf;
+    g.cancelAnimationFrame = cancelRaf;
+    g.IS_REACT_ACT_ENVIRONMENT = true;
+
+    const reactProps = (el: MiniEl) => {
+      const k = Object.keys(el).find((key) => key.startsWith("__reactProps$"));
+      return k ? ((el as unknown as Record<string, unknown>)[k] as Record<string, unknown>) : {};
+    };
+
+    const parts: HarnessMessagePart[] = [
+      { type: "tool", callId: "t1", name: "Read", status: "completed", input: "a.ts", output: "ok" },
+      { type: "tool", callId: "t2", name: "Edit", status: "completed", input: "a.ts", output: "ok" },
+    ];
+    const root = createRoot(container as unknown as Element);
+    try {
+      // 1) Mount as liveTurn -> collapsed by default
+      await act(async () => {
+        root.render(
+          createElement(SessionTranscriptView, {
+            messages: [],
+            liveTurn: { messageId: "turn-99", parts, status: "running" },
+          }),
+        );
+      });
+      const liveFold = container.findAll((el) => el.getAttribute("data-part-group-key") === "turn-99:part-group:0")[0];
+      assert.ok(liveFold, "expected live part-group fold");
+      assert.equal(liveFold.getAttribute("data-open"), "false");
+
+      // 2) User expands the live fold
+      const liveBtn = liveFold.findAll((el) => el.tagName === "BUTTON")[0]!;
+      await act(async () => {
+        (reactProps(liveBtn).onClick as () => void)();
+      });
+      assert.equal(liveFold.getAttribute("data-open"), "true");
+
+      // 3) Same pure-tool message transitions into history messages (wrapped as tool-group) -> must stay expanded!
+      await act(async () => {
+        root.render(
+          createElement(SessionTranscriptView, {
+            messages: [{ id: "turn-99", role: "assistant", parts }],
+            liveTurn: null,
+          }),
+        );
+      });
+      const histGroup = container.findAll((el) => el.getAttribute("data-tool-group-key") === "turn-99")[0];
+      assert.ok(histGroup, "expected history tool-group");
+      assert.equal(histGroup.getAttribute("data-open"), "true", "expanded live pure-tool group must remain open in history");
+
+      // 4) Clicking the history group button collapses it cleanly on the first click
+      const histBtn = histGroup.findAll((el) => el.className.includes("spt-tool-group-btn"))[0]!;
+      await act(async () => {
+        (reactProps(histBtn).onClick as () => void)();
+      });
+      assert.equal(histGroup.getAttribute("data-open"), "false", "single click must collapse inherited open tool-group");
+    } finally {
+      await act(async () => { root.unmount(); });
+      for (const k of keys) {
+        if (saved.has(k)) g[k] = saved.get(k);
+        else delete g[k];
+      }
+    }
   });
 });

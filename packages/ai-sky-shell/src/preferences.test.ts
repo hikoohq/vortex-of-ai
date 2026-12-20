@@ -20,7 +20,7 @@ test("desktop preferences persist typed values and broadcast only changes", asyn
   store.subscribe(prefs => observations.push(prefs));
   for (const [field, before, after] of [
     ["sound", false, true], ["startupLanding", "catalog", "written-chat"], ["windowFrame", "book", "borderless"], ["transcriptLayout", "bubble", "editorial"],
-    ["confirmBeforeSave", true, false], ["feedbackOrb", true, false], ["aiContextBadgeIcon", "spark", "eye"], ["chatImageLimit", 10, 20],
+    ["confirmBeforeSave", false, true], ["feedbackOrb", true, false], ["aiContextBadgeIcon", "spark", "eye"], ["chatImageLimit", 10, 20],
     ["showEvalDistillActions", false, true], ["defaultTerminalApp", "cli-workbench", "ghostty"], ["quotaAutoRefresh", true, false],
   ] as const) {
     assert.equal(initial[field], before);
@@ -44,10 +44,12 @@ test("desktop preferences persist typed values and broadcast only changes", asyn
   for (const [input, expected] of [[-0.1, 0], [1.1, 1]]) assert.equal(sanitizeUiPreferences({ feedbackOrbBottomRatio: input }).feedbackOrbBottomRatio, expected);
   await writeFile(filePath, JSON.stringify({ sound: "true", windowFrame: "invalid", transcriptLayout: "invalid", confirmBeforeSave: "false", showEvalDistillActions: "true", quotaAutoRefresh: "false" }));
   const restored = await reload();
-  assert.deepEqual([restored.sound, restored.confirmBeforeSave, restored.showEvalDistillActions], [false, true, false]);
+  assert.deepEqual([restored.sound, restored.confirmBeforeSave, restored.showEvalDistillActions], [false, false, false]);
   assert.equal(restored.quotaAutoRefresh, true);
   const invalid = await new PreferencesStore({ filePath, defaults: { sound: true, windowFrame: "borderless" } }).load();
   assert.deepEqual([invalid.sound, invalid.windowFrame, invalid.transcriptLayout], [true, "book", "bubble"]);
+  await writeFile(filePath, JSON.stringify({ confirmBeforeSave: true }));
+  assert.equal((await reload()).confirmBeforeSave, true);
   await writeFile(filePath, JSON.stringify({ lastPageId: "harness", defaultTerminalApp: "invalid" }));
   const migrated = await reload();
   assert.deepEqual([migrated.lastPageId, migrated.defaultTerminalApp, migrated.quotaAutoRefresh], ["plugin-hikoo-path-of-ai", "cli-workbench", true]);

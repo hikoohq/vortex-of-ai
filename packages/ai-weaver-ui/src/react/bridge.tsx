@@ -49,7 +49,7 @@ function readInitialPreferences(): UiPreferences {
     chatImageLimit: DEFAULT_CHAT_IMAGE_LIMIT,
     showEvalDistillActions: false,
     quotaAutoRefresh: true,
-    confirmBeforeSave: true,
+    confirmBeforeSave: false,
     feedbackOrb: true,
   };
 }

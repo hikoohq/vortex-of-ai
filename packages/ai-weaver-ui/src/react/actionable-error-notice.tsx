@@ -4,12 +4,13 @@ import { copyTextToClipboard } from "../markdown.js";
 import { useUiBridge, useUiLocale } from "./bridge.js";
 import { Button, Notice } from "./controls.js";
 import {
+  extractVortexErrorCode,
   formatVortexError,
   formatVortexErrorDetail,
-  type VortexErrorLike,
   type VortexErrorOverrides,
 } from "./errors.js";
 import { AnimatedCollapse } from "./motion-primitives.js";
+import { usePaperToast } from "./paper-toast.js";
 
 export interface ErrorRecoveryAction {
   readonly label: string;
@@ -30,51 +31,67 @@ export interface ActionableErrorNoticeProps {
   className?: string;
 }
 
-const LOGIN_CODES = new Set([
-  "LOGIN_REQUIRED",
-  "LOGIN_FAILED",
-  "ACCOUNT_POOL_EXHAUSTED",
-]);
-
-const HARNESS_CODES = new Set([
-  "HARNESS_UNCONFIRMED",
-  "HARNESS_UNAVAILABLE",
-  "HARNESS_UNCONFIGURED",
-  "HARNESS_PATH_MISMATCH",
-]);
-
-const SECRET_CODES = new Set([
-  "API_KEY_MISSING",
-  "SECRET_REQUIRED",
-  "GATEWAY_KEY_MISSING",
-  "GATEWAY_KEY_DESTINATION_CHANGED",
-  "GATEWAY_AUTH_FAILED",
-]);
-
-const DIRECTORY_CODES = new Set([
-  "DEFAULT_WORKSPACES_DIR_INVALID",
-  "LOCATION_REMOVED",
-  "WORKSPACE_NOT_FOUND",
-  "TERMINAL_CWD_NOT_FOUND",
-]);
-
-const PLUGIN_TRUST_CODES = new Set([
-  "PLUGIN_PUBLISHER_UNTRUSTED",
-  "PLUGIN_DIGEST_MISMATCH",
-  "PLUGIN_SIGNATURE_INVALID",
-]);
-
-function extractErrorCode(error: unknown): string | undefined {
-  if (!error || typeof error !== "object") return undefined;
-  const err = error as VortexErrorLike & { cause?: unknown };
-  if (typeof err.details?.code === "string" && err.details.code) return err.details.code;
-  if (err.cause && typeof err.cause === "object") {
-    const cause = err.cause as VortexErrorLike;
-    if (typeof cause.details?.code === "string" && cause.details.code) return cause.details.code;
-    if (typeof cause.code === "string" && cause.code) return cause.code;
-  }
-  return typeof err.code === "string" && err.code ? err.code : undefined;
+interface RecoverySpec {
+  readonly labelKey: string;
+  readonly defaultLabel: string;
+  readonly nav: Readonly<Record<string, unknown>>;
+  readonly allowPickDir?: boolean;
 }
+
+const LOGIN_SPEC: RecoverySpec = {
+  labelKey: "shared.error.action.login",
+  defaultLabel: "去登录",
+  nav: { pageId: "plugin-hikoo-path-of-ai" },
+};
+const HARNESS_SPEC: RecoverySpec = {
+  labelKey: "shared.error.action.confirmHarness",
+  defaultLabel: "去确认引擎",
+  nav: { pageId: "plugin-hikoo-path-of-ai", action: "scan" },
+};
+const SECRET_SPEC: RecoverySpec = {
+  labelKey: "shared.error.action.fillSecret",
+  defaultLabel: "去填密钥",
+  nav: { pageId: "settings", tab: "credentials" },
+};
+const DIR_GENERAL_SPEC: RecoverySpec = {
+  labelKey: "shared.error.action.pickDirectory",
+  defaultLabel: "换目录",
+  nav: { pageId: "settings", tab: "general" },
+  allowPickDir: true,
+};
+const DIR_WORKSPACE_SPEC: RecoverySpec = {
+  labelKey: "shared.error.action.pickDirectory",
+  defaultLabel: "换目录",
+  nav: { pageId: "plugin-hikoo-library-of-ai" },
+  allowPickDir: true,
+};
+const MARKET_SPEC: RecoverySpec = {
+  labelKey: "shared.error.action.openMarket",
+  defaultLabel: "前往插件与市场",
+  nav: { pageId: "market", tab: "installed" },
+};
+
+const ERROR_RECOVERY_MAP: Readonly<Record<string, RecoverySpec>> = {
+  LOGIN_REQUIRED: LOGIN_SPEC,
+  LOGIN_FAILED: LOGIN_SPEC,
+  ACCOUNT_POOL_EXHAUSTED: LOGIN_SPEC,
+  HARNESS_UNCONFIRMED: HARNESS_SPEC,
+  HARNESS_UNAVAILABLE: HARNESS_SPEC,
+  HARNESS_UNCONFIGURED: HARNESS_SPEC,
+  HARNESS_PATH_MISMATCH: HARNESS_SPEC,
+  API_KEY_MISSING: SECRET_SPEC,
+  SECRET_REQUIRED: SECRET_SPEC,
+  GATEWAY_KEY_MISSING: SECRET_SPEC,
+  GATEWAY_KEY_DESTINATION_CHANGED: SECRET_SPEC,
+  GATEWAY_AUTH_FAILED: SECRET_SPEC,
+  DEFAULT_WORKSPACES_DIR_INVALID: DIR_GENERAL_SPEC,
+  LOCATION_REMOVED: DIR_WORKSPACE_SPEC,
+  WORKSPACE_NOT_FOUND: DIR_WORKSPACE_SPEC,
+  TERMINAL_CWD_NOT_FOUND: DIR_WORKSPACE_SPEC,
+  PLUGIN_PUBLISHER_UNTRUSTED: MARKET_SPEC,
+  PLUGIN_DIGEST_MISMATCH: MARKET_SPEC,
+  PLUGIN_SIGNATURE_INVALID: MARKET_SPEC,
+};
 
 export function ActionableErrorNotice({
   error,
@@ -86,8 +103,9 @@ export function ActionableErrorNotice({
   quiet = false,
   className = "",
 }: ActionableErrorNoticeProps) {
-  useUiLocale();
+  const locale = useUiLocale();
   const bridge = useUiBridge();
+  const toast = usePaperToast();
   const detailId = useId();
   const [detailOpen, setDetailOpen] = useState(false);
   const [copied, setCopied] = useState(false);
@@ -97,65 +115,38 @@ export function ActionableErrorNotice({
     if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
   }, []);
 
-  const message = useMemo(() => formatVortexError(error, overrides), [error, overrides]);
+  const message = useMemo(() => formatVortexError(error, overrides), [error, overrides, locale]);
   const detail = useMemo(() => formatVortexErrorDetail(error), [error]);
-  const code = useMemo(() => extractErrorCode(error), [error]);
-
-  const navigate = (payload: Record<string, unknown>) => {
-    void bridge?.invoke("shell.navigate", payload).catch(() => undefined);
-  };
+  const code = useMemo(() => extractVortexErrorCode(error), [error]);
 
   const resolvedAction = useMemo<ErrorRecoveryAction | null>(() => {
     if (primaryAction) return primaryAction;
-    if (!code) return null;
-    if (LOGIN_CODES.has(code)) {
+    const spec = code && Object.hasOwn(ERROR_RECOVERY_MAP, code) ? ERROR_RECOVERY_MAP[code] : undefined;
+    if (!spec) return null;
+    if (spec.allowPickDir && onPickDirectory) {
       return {
-        label: tr("shared.error.action.login", "去登录"),
+        label: tr(spec.labelKey, spec.defaultLabel),
         variant: "primary",
-        onClick: () => navigate({ pageId: "plugin-hikoo-path-of-ai" }),
+        onClick: onPickDirectory,
       };
     }
-    if (HARNESS_CODES.has(code)) {
-      return {
-        label: tr("shared.error.action.confirmHarness", "去确认引擎"),
-        variant: "primary",
-        onClick: () => navigate({ pageId: "plugin-hikoo-path-of-ai", action: "scan" }),
-      };
-    }
-    if (SECRET_CODES.has(code)) {
-      return {
-        label: tr("shared.error.action.fillSecret", "去填密钥"),
-        variant: "primary",
-        onClick: () => navigate({ pageId: "settings", tab: "credentials" }),
-      };
-    }
-    if (DIRECTORY_CODES.has(code)) {
-      return {
-        label: tr("shared.error.action.pickDirectory", "换目录"),
-        variant: "primary",
-        onClick: () => {
-          if (onPickDirectory) {
-            onPickDirectory();
-            return;
-          }
-          if (code === "DEFAULT_WORKSPACES_DIR_INVALID") {
-            navigate({ pageId: "settings", tab: "general" });
-          } else {
-            navigate({ pageId: "plugin-hikoo-library-of-ai" });
-          }
-        },
-      };
-    }
-    if (PLUGIN_TRUST_CODES.has(code)) {
-      return {
-        label: tr("shared.error.action.openMarket", "前往插件与市场"),
-        variant: "primary",
-        onClick: () => navigate({ pageId: "market", tab: "installed" }),
-      };
-    }
-    return null;
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [primaryAction, code, onPickDirectory, bridge]);
+    return {
+      label: tr(spec.labelKey, spec.defaultLabel),
+      variant: "primary",
+      onClick: () => {
+        if (!bridge) {
+          toast.push({
+            tone: "error",
+            text: tr("shared.error.action.navUnavailable", "当前窗口暂不支持自动跳转，请手动前往对应设置处理。"),
+          });
+          return;
+        }
+        void bridge.invoke("shell.navigate", { ...spec.nav }).catch((err) => {
+          toast.push({ tone: "error", text: formatVortexError(err) });
+        });
+      },
+    };
+  }, [primaryAction, code, onPickDirectory, bridge, toast, locale]);
 
   const handleCopyDetail = () => {
     if (!detail) return;

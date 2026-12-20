@@ -206,4 +206,19 @@ test("blocks raw English userFacing messages in zh-CN and localizes DEFAULT_WORK
   i18n.set("en");
   const enDir = formatVortexError(dirErr);
   assert.match(enDir, /overlaps a protected folder/i);
+
+  // Array issue paths and Zod v4 "Invalid input:" messages localize cleanly in zh-CN; localized=true English is blocked.
+  i18n.set("zh-CN");
+  const zodArrErr = invalidArgument("Invalid payload", {
+    issues: [{ path: ["routing", "marketMirrorUrl"], message: "Invalid input: expected string, received undefined" }],
+  });
+  const zhZod = formatVortexError(zodArrErr);
+  assert.match(zhZod, /routing\.marketMirrorUrl/);
+  assert.match(zhZod, /请输入有效的文字内容/);
+  assert.doesNotMatch(zhZod, /expected string|Invalid input/i);
+
+  const localizedEn = Object.assign(new Error("Select a directory"), {
+    details: { localized: true },
+  });
+  assert.doesNotMatch(formatVortexError(localizedEn), /Select a directory/i);
 });

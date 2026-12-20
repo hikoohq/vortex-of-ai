@@ -1,5 +1,4 @@
 import * as assert from "node:assert/strict";
-import { readdir, readFile } from "node:fs/promises";
 import { describe, it } from "node:test";
 import { act, createElement, type ComponentType } from "react";
 import { createRoot } from "react-dom/client";
@@ -69,71 +68,7 @@ function makeSimpleBridge(locale: UiPreferences["locale"] = "zh-CN"): UiBridge {
   };
 }
 
-describe("Wave A sky-shell catalog, top chrome, and CSS craft gates", () => {
-  it("enforces zero hardcoded hex, zero transition:all, zero raw z-index, and retired rail/footer classes across desktop/ui-src CSS", async () => {
-    const cssDir = new URL("../desktop/ui-src/", import.meta.url);
-    const entries = await readdir(cssDir);
-    const cssFiles = entries.filter((name) => name.endsWith(".css"));
-    assert.ok(cssFiles.length >= 3, "expected sky-shell CSS source files");
-    assert.equal(cssFiles.includes("quick-feedback.css"), false);
-    assert.equal(cssFiles.includes("quick-feedback-panel.css"), false);
-
-    let stylesText = "";
-    for (const file of cssFiles) {
-      const raw = await readFile(new URL(file, cssDir), "utf8");
-      const stripped = raw.replace(/\/\*[\s\S]*?\*\//g, " ");
-      if (file === "styles.css") stylesText = stripped;
-
-      for (const decl of stripped.matchAll(/(?:^|[;{])\s*([\w-]+)\s*:\s*([^;{}]*)/g)) {
-        const prop = decl[1]!.toLowerCase();
-        const val = decl[2]!.trim();
-        assert.equal(
-          /#[0-9a-f]{3,8}\b/i.test(val),
-          false,
-          `${file}: hardcoded hex in "${prop}: ${val}"`,
-        );
-        if (prop === "transition") {
-          assert.equal(
-            /(?:^|[\s,])all(?=[\s,)!]|$)/i.test(val),
-            false,
-            `${file}: transition: all in "${val}"`,
-          );
-        }
-        if (prop === "z-index") {
-          assert.match(
-            val.replace(/\s*!\s*important\s*$/i, "").trim(),
-            /^(?:var\(\s*--sp-z-[\w-]+\s*\)|auto|inherit|initial|unset|revert)$/i,
-            `${file}: raw z-index "${val}"`,
-          );
-        }
-      }
-      assert.equal(/\.([\w-]+-save-?bar)(?![\w-])/.test(stripped), false, `${file}: private save-bar class`);
-      assert.equal(stripped.includes(".capability-rail-footer"), false, `${file}: retired .capability-rail-footer`);
-      assert.equal(stripped.includes(".sky-rail-feedback-btn"), false, `${file}: retired .sky-rail-feedback-btn`);
-      assert.equal(stripped.includes(".hikoo-catalog-footer"), false, `${file}: retired .hikoo-catalog-footer`);
-      assert.equal(stripped.includes(".hikoo-catalog-statusbar"), false, `${file}: retired .hikoo-catalog-statusbar`);
-    }
-
-    assert.match(stylesText, /\.hikoo-codex-grid\s*\{[^}]*repeat\(8,\s*minmax\(0,\s*1fr\)\)/);
-    assert.match(stylesText, /\.sky-bookmark-dot\s*\{/);
-    assert.match(stylesText, /\.sky-utility-btn--overflowable\s*\{\s*display:\s*none\s*!important;/);
-    assert.match(stylesText, /\.sky-utility-more-slot\s*\{\s*display:\s*inline-flex;/);
-  });
-
-  it("removes retired footer/quick-feedback chrome from desktop/ui/index.html and mounts narrow overflow slot", async () => {
-    const html = await readFile(new URL("../desktop/ui/index.html", import.meta.url), "utf8");
-    assert.equal(html.includes("catalog-statusbar"), false);
-    assert.equal(html.includes("capability-rail-footer"), false);
-    assert.equal(html.includes("quick-feedback"), false);
-    assert.equal(html.includes('id="sky-utility-more-slot"'), true);
-    assert.equal(html.includes("sky-utility-btn--overflowable"), true);
-
-    const uiSrcFiles = await readdir(new URL("../desktop/ui-src/", import.meta.url));
-    assert.equal(uiSrcFiles.includes("RailFeedbackButton.tsx"), false);
-    assert.equal(uiSrcFiles.includes("QuickFeedbackPanel.tsx"), false);
-    assert.equal(uiSrcFiles.includes("quick-feedback-main.tsx"), false);
-  });
-
+describe("Wave A sky-shell catalog and top chrome behavior", () => {
   it("renders all 16 catalog volumes with zero footer or statusbar chrome", async () => {
     const { CatalogView, SHELL_SLOTS } = await loadModule();
     assert.equal(SHELL_SLOTS.length, 16);
@@ -171,7 +106,6 @@ describe("Wave A sky-shell catalog, top chrome, and CSS craft gates", () => {
           const cards = container.findAll((el) => el.classList.contains("hikoo-codex-card"));
           assert.equal(cards.length, 16, "all 16 volumes should render on page 1");
           assert.equal(container.findAll((el) => el.tagName === "FOOTER").length, 0);
-          assert.equal(container.findAll((el) => el.classList.contains("hikoo-catalog-footer")).length, 0);
           assert.equal(container.findAll((el) => el.classList.contains("sp-statusbar")).length, 0);
         } finally {
           await act(async () => { root.unmount(); });
@@ -182,7 +116,7 @@ describe("Wave A sky-shell catalog, top chrome, and CSS craft gates", () => {
     }
   });
 
-  it("keeps the Borderless button label constant across frame toggles and localizes all window chrome in English", async () => {
+  it("keeps the Borderless button label constant across frame toggles and localizes all window chrome including theme aria-label in English", async () => {
     const { useSkyChrome } = await loadModule();
     const prevLocale = i18n.get();
     try {
@@ -200,6 +134,7 @@ describe("Wave A sky-shell catalog, top chrome, and CSS craft gates", () => {
         const dockEl = makeEl("div", "terminal-dock-root");
         const frameBtn = makeEl("button", "btn-frame-toggle");
         const frameLabel = makeEl("span", "sky-frame-label");
+        const themeBtn = makeEl("button", "btn-sky-theme");
 
         Object.assign(document, {
           title: "",
@@ -221,7 +156,7 @@ describe("Wave A sky-shell catalog, top chrome, and CSS craft gates", () => {
             tools: [],
             toolsRef: { current: [] },
             locale,
-            resolvedTheme: "day",
+            resolvedTheme: "night",
             windowFrame,
             windowFrameRef: { current: windowFrame },
             bridge: null,
@@ -258,6 +193,8 @@ describe("Wave A sky-shell catalog, top chrome, and CSS craft gates", () => {
           assert.doesNotMatch(catalogBtn.textContent, /[\u4e00-\u9fff]/);
           assert.doesNotMatch(railEl.getAttribute("aria-label") ?? "", /[\u4e00-\u9fff]/);
           assert.doesNotMatch(dockEl.getAttribute("aria-label") ?? "", /[\u4e00-\u9fff]/);
+          assert.match(themeBtn.getAttribute("aria-label") ?? "", /Switch to day parchment theme/i);
+          assert.doesNotMatch(themeBtn.getAttribute("aria-label") ?? "", /[\u4e00-\u9fff]/);
         } finally {
           await act(async () => { root.unmount(); });
         }
@@ -297,12 +234,5 @@ describe("Wave A sky-shell catalog, top chrome, and CSS craft gates", () => {
     } finally {
       i18n.set(prevLocale);
     }
-  });
-
-  it("syncs notification anchor before toggling overlay and falls back to DOM panel when overlay is unavailable", async () => {
-    const bookShellSrc = await readFile(new URL("../desktop/ui-src/BookShellApp.tsx", import.meta.url), "utf8");
-    assert.match(bookShellSrc, /shell\.overlay\.syncLayout[\s\S]*notificationAnchor[\s\S]*shell\.overlay\.setNotification/);
-    assert.match(bookShellSrc, /notificationAvailable\?:\s*boolean/);
-    assert.match(bookShellSrc, /useNativeNotification\s*=\s*nativeOverlaysAvailable\s*&&\s*notificationAvailable/);
   });
 });

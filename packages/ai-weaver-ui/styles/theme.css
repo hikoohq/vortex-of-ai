@@ -123,20 +123,15 @@
   --sp-duration: 160ms;
 
   /* Wave A unified layer scale (shared across weaver-ui, sky-shell, and all plugins). */
-  --sp-z-under: -1;
   --sp-z-base: 0;
   --sp-z-raised: 1;
   --sp-z-local: 2;
   --sp-z-controls: 4;
   --sp-z-sticky: 10;
-  --sp-z-save-bar: 20;
   --sp-z-header: 40;
   --sp-z-dock: 1120;
   --sp-z-drawer: 1150;
-  --sp-z-modal: 1200;
   --sp-z-popover: 2100;
-  --sp-z-toast: 2300;
-  --sp-z-tooltip: 2600;
 
   /* Sky chrome & codex catalog semantic palette (consumed by ai-sky-shell without raw hex). */
   --sp-sky-bg: #04050d;

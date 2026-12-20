@@ -21,6 +21,7 @@ export interface CommandMenuPopoverProps {
   onActiveIndexChange: (index: number) => void;
   onSelect: (item: CommandMenuItem) => void;
   onClose: (restoreFocus?: boolean) => void;
+  id?: string;
   loading?: boolean;
   emptyText?: ReactNode;
   header?: ReactNode;
@@ -50,9 +51,17 @@ function findNextEnabledIndex(
 
 /** 供宿主输入框 onKeyDown 一行委托 ArrowUp/ArrowDown/Enter/Tab/Escape（自动避让 IME 组合输入） */
 export function handleCommandMenuKeyDown(
-  event: { key: string; isComposing?: boolean; keyCode?: number; preventDefault: () => void },
+  event: {
+    key: string;
+    shiftKey?: boolean;
+    isComposing?: boolean;
+    keyCode?: number;
+    nativeEvent?: { isComposing?: boolean; keyCode?: number };
+    preventDefault: () => void;
+  },
   options: {
     open: boolean;
+    loading?: boolean;
     items: readonly CommandMenuItem[];
     activeIndex: number;
     onActiveIndexChange: (index: number) => void;
@@ -61,13 +70,21 @@ export function handleCommandMenuKeyDown(
   },
 ): boolean {
   if (!options.open) return false;
-  if (event.isComposing || event.keyCode === 229) return false;
+  if (
+    event.isComposing ||
+    event.nativeEvent?.isComposing ||
+    event.keyCode === 229 ||
+    event.nativeEvent?.keyCode === 229
+  ) {
+    return false;
+  }
 
   if (event.key === "Escape") {
     event.preventDefault();
     options.onClose();
     return true;
   }
+  if (options.loading) return false;
   if (event.key === "ArrowDown") {
     event.preventDefault();
     const next = findNextEnabledIndex(options.items, options.activeIndex, 1);
@@ -80,6 +97,7 @@ export function handleCommandMenuKeyDown(
     if (next >= 0) options.onActiveIndexChange(next);
     return true;
   }
+  if (event.key === "Tab" && event.shiftKey) return false;
   if (event.key === "Enter" || event.key === "Tab") {
     const active = options.items[options.activeIndex];
     const target = active && !active.disabled
@@ -101,6 +119,7 @@ export function CommandMenuPopover({
   onActiveIndexChange,
   onSelect,
   onClose,
+  id,
   loading = false,
   emptyText,
   header,
@@ -110,6 +129,7 @@ export function CommandMenuPopover({
 }: CommandMenuPopoverProps) {
   useUiLocale();
   const baseId = useId();
+  const listId = id ?? baseId;
   const itemRefs = useRef(new Map<number, HTMLButtonElement>());
   const { anchorRef, popoverRef, place } = useAnchoredPopover<HTMLElement, HTMLDivElement>(
     open && Boolean(anchorEl),
@@ -140,6 +160,7 @@ export function CommandMenuPopover({
     <PopoverPortal>
       <div
         ref={popoverRef}
+        id={listId}
         className={`paper-popover sp-cmd-menu${className ? ` ${className}` : ""}`}
         data-command-menu-popover="true"
         role="listbox"
@@ -174,8 +195,9 @@ export function CommandMenuPopover({
                       if (el) itemRefs.current.set(idx, el);
                       else itemRefs.current.delete(idx);
                     }}
-                    id={`${baseId}-opt-${idx}`}
+                    id={`${listId}-opt-${idx}`}
                     type="button"
+                    tabIndex={-1}
                     role="option"
                     aria-selected={isActive}
                     aria-disabled={item.disabled || undefined}

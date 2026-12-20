@@ -179,9 +179,11 @@ export function useSkyChrome({
     if (themeLabel) themeLabel.textContent = isNight ? tr("sky.chrome.themeDay", "日间") : tr("sky.chrome.themeNight", "夜间");
     themeUse?.setAttribute("href", `#i-${isNight ? "sun" : "moon"}`);
     if (themeBtn) {
-      themeBtn.title = isNight
+      const themeTip = isNight
         ? tr("sky.chrome.themeDayTitle", "切换日间羊皮纸主题")
         : tr("sky.chrome.themeNightTitle", "切换夜间靛墨主题");
+      themeBtn.title = themeTip;
+      themeBtn.setAttribute("aria-label", themeTip);
     }
   }, [activePageId, tools, locale, resolvedTheme, windowFrame, terminalSummary, notificationSummary, serviceOffline]);
 

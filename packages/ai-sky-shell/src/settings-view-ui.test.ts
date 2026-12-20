@@ -401,7 +401,11 @@ function makeMockBridge(
         return { marketMirrorUrl: "https://mirror.example.com/market" } as T;
       }
       if (method === "network.routing.save") {
-        return params as T;
+        const next = { ...params };
+        if (typeof next.marketMirrorUrl === "string" && next.marketMirrorUrl.trim()) {
+          next.marketMirrorUrl = new URL(next.marketMirrorUrl.trim()).toString();
+        }
+        return next as T;
       }
       if (method === "shell.autostart.get") {
         return { supported: true, enabled: false } as T;
@@ -1399,13 +1403,13 @@ describe("SettingsView 5-tab categorization & deep-link compatibility", () => {
     }
   });
 
-  it("shows PageSaveBar validation guidance on invalid market mirror URL and blocks network.routing.save", async () => {
+  it("rejects HTTP/query/fragment mirror URLs locally, lights network tab error dot, and reconciles normalized trailing slash on save", async () => {
     const { SettingsView } = await loadModule();
     const prevLocale = i18n.get();
     i18n.set("zh-CN");
     try {
       await withFakeDom(async ({ container }) => {
-        const { bridge, calls } = makeMockBridge({ locale: "zh-CN" });
+        const { bridge, calls } = makeMockBridge({ locale: "zh-CN", confirmBeforeSave: false });
         const root = createRoot(container as unknown as Element);
         try {
           await act(async () => {
@@ -1426,26 +1430,55 @@ describe("SettingsView 5-tab categorization & deep-link compatibility", () => {
           });
 
           const networkPanel = container.findAll((el) => el.getAttribute("role") === "tabpanel")[3]!;
+          const networkTab = container.findAll((el) => el.getAttribute("role") === "tab")[3]!;
+          const hasTabErrorDot = () => networkTab.findAll((el) => el.getAttribute("data-tab-error") === "true").length > 0;
           assert.equal(networkPanel.findAll((el) => el.getAttribute("data-page-save-bar") === "true").length, 0);
+          assert.equal(hasTabErrorDot(), false);
+
           const input = networkPanel.findAll((el) => el.getAttribute("id") === "sky-setting-market-mirror")[0];
           assert.ok(input, "expected market mirror input");
-          await act(async () => {
-            input.value = "http://insecure.example.com";
-            const onChange = getReactProps(input).onChange as (ev: unknown) => void;
-            onChange({ target: input, currentTarget: input });
-            await flushMicrotasks();
-          });
+          const setInput = async (val: string) => {
+            await act(async () => {
+              input.value = val;
+              const onChange = getReactProps(input).onChange as (ev: unknown) => void;
+              onChange({ target: input, currentTarget: input });
+              await flushMicrotasks();
+            });
+          };
 
-          const saveBar = networkPanel.findAll((el) => el.getAttribute("data-page-save-bar") === "true")[0];
-          assert.ok(saveBar, "dirty invalid mirror should surface bottom PageSaveBar");
-          assert.match(saveBar.textContent, /还需完善.*市场镜像源/);
-          const saveBtn = saveBar.findAll((el) => el.tagName === "BUTTON" && el.textContent.includes("保存"))[0];
-          assert.ok(saveBtn && !saveBtn.disabled, "save button stays clickable to guide user to invalid field");
-          await act(async () => {
-            (getReactProps(saveBtn).onClick as () => void)();
-            await flushMicrotasks();
-          });
+          // Reject HTTP and query/fragment locally with zero network.routing.save calls
+          for (const bad of ["http://insecure.example.com", "https://example.com/path?lang=zh", "https://example.com/#top"]) {
+            await setInput(bad);
+            assert.equal(hasTabErrorDot(), true, `tab dot should light for ${bad}`);
+            const saveBar = networkPanel.findAll((el) => el.getAttribute("data-page-save-bar") === "true")[0];
+            assert.ok(saveBar, `save bar should surface for ${bad}`);
+            assert.match(saveBar.textContent, /还需完善.*市场镜像源/);
+            const saveBtn = saveBar.findAll((el) => el.getAttribute("data-action") === "page-save")[0];
+            assert.ok(saveBtn && !saveBtn.disabled);
+            await act(async () => {
+              (getReactProps(saveBtn).onClick as () => void)();
+              await flushMicrotasks();
+            });
+          }
           assert.equal(calls.some((c) => c.method === "network.routing.save"), false);
+
+          // Valid HTTPS without trailing slash saves, reconciles normalized "https://example.com/", clears error dot and hides PageSaveBar
+          await setInput("https://example.com");
+          assert.equal(hasTabErrorDot(), false);
+          const validBar = networkPanel.findAll((el) => el.getAttribute("data-page-save-bar") === "true")[0];
+          assert.ok(validBar);
+          const validSaveBtn = validBar.findAll((el) => el.getAttribute("data-action") === "page-save")[0]!;
+          await act(async () => {
+            (getReactProps(validSaveBtn).onClick as () => void)();
+            await flushMicrotasks(8);
+          });
+          assert.equal(calls.some((c) => c.method === "network.routing.save"), true);
+          assert.equal(input.value, "https://example.com/");
+          assert.equal(
+            networkPanel.findAll((el) => el.getAttribute("data-page-save-bar") === "true").length,
+            0,
+            "normalized server echo must clear dirty state and hide PageSaveBar",
+          );
         } finally {
           await act(async () => { root.unmount(); });
         }

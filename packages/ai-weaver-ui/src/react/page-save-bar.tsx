@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { tr } from "../i18n.js";
-import { useUiBridge, useUiLocale } from "./bridge.js";
-import { Button } from "./controls.js";
+import { useUiBridge, useUiLocale, useUiPreferences } from "./bridge.js";
+import { Button, ConfirmDialog } from "./controls.js";
 import { dialogStack, ESCAPE_PRIORITY_SAVE_BAR } from "./dialog-stack.js";
 import { focusFormField } from "./inputs.js";
 import { useKeepViewAlive } from "./keep-alive.js";
@@ -450,8 +450,10 @@ export interface PageSaveBarProps {
   onCancel?: () => void;
   /** Any change sequence token; changing it auto-disarms two-click confirmation. */
   changeToken?: unknown;
-  /** Default `false` (single-click save); pass `true` only if a caller explicitly wants two-click confirmation. */
+  /** Override global `confirmBeforeSave` preference (defaults to `preferences.confirmBeforeSave === true`, which defaults to `false`). */
   confirmBeforeSave?: boolean;
+  /** Independently confirm destructive Reset via ConfirmDialog (default `true` in edit mode). */
+  confirmBeforeReset?: boolean;
   /** Auto-disarm timeout in milliseconds (default 4000). */
   confirmTimeoutMs?: number;
   /** Enable `Cmd/Ctrl+S` shortcut (default true; gated by `SurfaceScopeActive` and `dialogStack`). */
@@ -459,46 +461,6 @@ export interface PageSaveBarProps {
   /** Default `"dirty-only"` (hidden in clean edit state so no idle save bar lingers at bottom). */
   visibility?: "always" | "dirty-only";
   className?: string;
-}
-
-function findFieldElement(fieldId: string): HTMLElement | null {
-  if (!fieldId || typeof document === "undefined") return null;
-  const byId = typeof document.getElementById === "function" ? document.getElementById(fieldId) : null;
-  if (byId) return byId;
-  if (typeof document.querySelector === "function") {
-    const escaped =
-      typeof CSS !== "undefined" && typeof CSS.escape === "function"
-        ? CSS.escape(fieldId)
-        : fieldId.replace(/["\\]/g, "\\$&");
-    try {
-      return document.querySelector<HTMLElement>(`[data-field-id="${escaped}"]`);
-    } catch {
-      return null;
-    }
-  }
-  return null;
-}
-
-function markFieldInvalidAndFocus(fieldId: string): boolean {
-  const target = findFieldElement(fieldId);
-  if (!target) return false;
-  const tag = target.tagName?.toUpperCase();
-  const isControl =
-    tag === "INPUT" ||
-    tag === "TEXTAREA" ||
-    tag === "SELECT" ||
-    tag === "BUTTON";
-  const control = isControl
-    ? target
-    : target.querySelector<HTMLElement>(
-        'input:not(:disabled):not([type="hidden"]), textarea:not(:disabled), select:not(:disabled), button:not(:disabled), [tabindex]:not([tabindex="-1"])',
-      );
-  if (control) {
-    control.setAttribute("aria-invalid", "true");
-  } else {
-    target.setAttribute("aria-invalid", "true");
-  }
-  return focusFormField(control ?? target);
 }
 
 function isMacPlatform(bridgePlatform?: string): boolean {
@@ -532,7 +494,8 @@ export function PageSaveBar({
   onReset,
   onCancel,
   changeToken,
-  confirmBeforeSave = false,
+  confirmBeforeSave,
+  confirmBeforeReset = true,
   confirmTimeoutMs = 4000,
   enableShortcut = true,
   visibility = "dirty-only",
@@ -541,38 +504,53 @@ export function PageSaveBar({
   useUiLocale();
   useKeepViewAlive(dirty, "dirty");
   const bridge = useUiBridge();
+  const { preferences } = useUiPreferences();
   const surfaceActive = useSurfaceScopeActive();
   const barRef = useRef<HTMLDivElement | null>(null);
   const [armed, setArmed] = useState<PageSaveArmedAction | null>(null);
+  const [resetConfirmOpen, setResetConfirmOpen] = useState(false);
   const prevTokenRef = useRef(changeToken);
+  const focusFrameRef = useRef<number | null>(null);
 
   const issues = validationIssues ?? [];
   const hasIssues = issues.length > 0;
   const hasError = hasRenderableContent(errorText);
   const visible = mode === "create" || visibility === "always" || dirty || saving || hasError || hasIssues;
   const dirtySectionCount = dirty && dirtySections ? dirtySections.length : 0;
-  const requireConfirm = mode !== "create" && confirmBeforeSave === true;
+  const requireSaveConfirm = mode !== "create" && (confirmBeforeSave ?? preferences.confirmBeforeSave === true);
+  const requireResetConfirm = mode !== "create" && confirmBeforeReset !== false;
+
+  useEffect(() => () => {
+    if (focusFrameRef.current !== null && typeof cancelAnimationFrame === "function") {
+      cancelAnimationFrame(focusFrameRef.current);
+    }
+  }, []);
 
   const focusValidationIssue = useCallback(
     (issue: PageSaveValidationIssue) => {
+      if (focusFrameRef.current !== null && typeof cancelAnimationFrame === "function") {
+        cancelAnimationFrame(focusFrameRef.current);
+        focusFrameRef.current = null;
+      }
       if (issue.tabId && onSwitchTab) {
         onSwitchTab(issue.tabId);
-        // Focus after React renders the newly active tab panel, and also attempt synchronously
-        // when the field is already present in the DOM (e.g. non-unmounting tab panels / fake DOM tests).
-        if (!markFieldInvalidAndFocus(issue.fieldId)) {
-          if (typeof requestAnimationFrame === "function") {
-            requestAnimationFrame(() => {
-              markFieldInvalidAndFocus(issue.fieldId);
-            });
-          } else {
-            queueMicrotask(() => {
-              markFieldInvalidAndFocus(issue.fieldId);
-            });
+        let remaining = 4;
+        const attempt = () => {
+          focusFrameRef.current = null;
+          if (focusFormField(issue.fieldId)) return;
+          remaining -= 1;
+          if (remaining > 0 && typeof requestAnimationFrame === "function") {
+            focusFrameRef.current = requestAnimationFrame(attempt);
           }
+        };
+        if (typeof requestAnimationFrame === "function") {
+          focusFrameRef.current = requestAnimationFrame(attempt);
+        } else {
+          attempt();
         }
         return;
       }
-      markFieldInvalidAndFocus(issue.fieldId);
+      focusFormField(issue.fieldId);
     },
     [onSwitchTab],
   );
@@ -594,14 +572,17 @@ export function PageSaveBar({
       (tokenChanged ||
         !dirty ||
         saving ||
-        !requireConfirm ||
+        !requireSaveConfirm ||
         !surfaceActive ||
         !visible ||
         (armed === "save" && !canSave))
     ) {
       setArmed(null);
     }
-  }, [armed, changeToken, dirty, saving, canSave, requireConfirm, surfaceActive, visible]);
+    if (resetConfirmOpen && (!dirty || saving || !surfaceActive || !visible)) {
+      setResetConfirmOpen(false);
+    }
+  }, [armed, changeToken, dirty, saving, canSave, requireSaveConfirm, resetConfirmOpen, surfaceActive, visible]);
 
   // Auto-disarm after timeout, on Escape (prioritized before closing enclosing dialogs), or outside pointerdown.
   useEffect(() => {
@@ -638,16 +619,23 @@ export function PageSaveBar({
         return;
       }
       if (action === "save" && (!canSave || (mode === "edit" && !dirty))) return;
-      if (action === "reset" && (!dirty || !onReset)) return;
-      const step = stepTwoClickConfirm(armed, action, requireConfirm);
+      if (action === "reset") {
+        if (!dirty || !onReset) return;
+        setArmed(null);
+        if (requireResetConfirm) {
+          setResetConfirmOpen(true);
+        } else {
+          onReset();
+        }
+        return;
+      }
+      const step = stepTwoClickConfirm(armed, action, requireSaveConfirm);
       setArmed(step.nextArmed);
       if (step.execute === "save") {
         void onSave();
-      } else if (step.execute === "reset") {
-        onReset?.();
       }
     },
-    [armed, canSave, dirty, focusValidationIssue, hasIssues, issues, mode, onReset, onSave, requireConfirm, saving],
+    [armed, canSave, dirty, focusValidationIssue, hasIssues, issues, mode, onReset, onSave, requireResetConfirm, requireSaveConfirm, saving],
   );
 
   const handleActionRef = useRef(handleAction);
@@ -889,32 +877,12 @@ export function PageSaveBar({
         {onReset && (
           <Button
             size="small"
-            className={`sp-page-save-bar-reset-btn${resetArmed ? " is-armed" : ""}`}
+            className="sp-page-save-bar-reset-btn"
             disabled={!dirty || saving}
             data-action="page-reset"
-            data-confirm-armed={resetArmed ? "true" : "false"}
             onClick={() => handleAction("reset")}
           >
-            {requireConfirm ? (
-              <span className="sp-page-save-bar-label-stack">
-                <span
-                  className="sp-page-save-bar-label"
-                  data-active={resetArmed ? "false" : "true"}
-                  aria-hidden={resetArmed || undefined}
-                >
-                  {idleReset}
-                </span>
-                <span
-                  className="sp-page-save-bar-label"
-                  data-active={resetArmed ? "true" : "false"}
-                  aria-hidden={!resetArmed || undefined}
-                >
-                  {confirmReset}
-                </span>
-              </span>
-            ) : (
-              idleReset
-            )}
+            {idleReset}
           </Button>
         )}
         <Button
@@ -928,7 +896,7 @@ export function PageSaveBar({
           aria-keyshortcuts={shortcutAttr}
           onClick={() => handleAction("save")}
         >
-          {requireConfirm ? (
+          {requireSaveConfirm ? (
             <span className="sp-page-save-bar-label-stack">
               <span
                 className="sp-page-save-bar-label"
@@ -953,6 +921,21 @@ export function PageSaveBar({
       <span className="sr-only" role="status" aria-live="polite">
         {saveArmed ? confirmSave : resetArmed ? confirmReset : ""}
       </span>
+      {onReset && (
+        <ConfirmDialog
+          open={resetConfirmOpen}
+          danger
+          title={tr("shared.pageSaveBar.resetConfirmTitle", "确认放弃未保存的改动？")}
+          text={tr("shared.pageSaveBar.resetConfirmText", "将丢弃当前未保存的修改并恢复为上次已保存的状态。")}
+          confirmLabel={resetConfirmLabel ?? tr("shared.config.reset", "恢复已保存")}
+          cancelLabel={tr("shared.action.cancel", "取消")}
+          onConfirm={() => {
+            setResetConfirmOpen(false);
+            onReset();
+          }}
+          onCancel={() => setResetConfirmOpen(false)}
+        />
+      )}
     </div>
   );
 }

@@ -391,7 +391,7 @@ interface SettingOption {
 }
 
 interface SettingRow {
-  name: "theme" | "windowFrame" | "density" | "transcriptLayout" | "aiContextBadgeIcon" | "locale" | "motion" | "sound" | "tabTransition";
+  name: "theme" | "windowFrame" | "density" | "transcriptLayout" | "aiContextBadgeIcon" | "locale" | "motion" | "sound" | "tabTransition" | "confirmBeforeSave";
   heading: string;
   note?: string;
   extra?: ReactNode;
@@ -667,6 +667,30 @@ export function StandaloneSettingsPanel({
         },
       ],
     },
+    {
+      name: "confirmBeforeSave",
+      heading: t("底部保存栏二次确认", "Two-Click Save Confirmation"),
+      options: [
+        {
+          value: "off",
+          checked: preferences.confirmBeforeSave !== true,
+          title: t("单击立即保存（默认）", "Single-click save (default)"),
+          desc: t(
+            "点击底部「保存」或按 ⌘S / Ctrl+S 直接落盘；「恢复已保存」仍独立弹出确认框防误触。",
+            "Click Save or press ⌘S / Ctrl+S to save immediately; Reset still asks for confirmation separately.",
+          ),
+        },
+        {
+          value: "on",
+          checked: preferences.confirmBeforeSave === true,
+          title: t("保存前再次确认", "Confirm before saving"),
+          desc: t(
+            "首次点击「保存」先进入待确认状态，再点一次才正式写入配置，防止误点提交。",
+            "First click arms the Save button; a second click commits changes.",
+          ),
+        },
+      ],
+    },
   ];
 
   const handleRowChange = (name: SettingRow["name"], value: string) => {
@@ -674,6 +698,10 @@ export function StandaloneSettingsPanel({
       const enabled = value === "on";
       void setPreferences({ sound: enabled });
       if (enabled) sound.preview("knock");
+      return;
+    }
+    if (name === "confirmBeforeSave") {
+      void setPreferences({ confirmBeforeSave: value === "on" });
       return;
     }
     void setPreferences({ [name]: value } as Partial<UiPreferences>);

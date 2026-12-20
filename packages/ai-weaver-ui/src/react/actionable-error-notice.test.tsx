@@ -61,4 +61,21 @@ describe("ActionableErrorNotice", () => {
     assert.match(html, /立即重新授权/);
     assert.doesNotMatch(html, /去登录/);
   });
+
+  it("refreshes message and recovery action label when locale switches between zh-CN and en", () => {
+    const prev = i18n.get();
+    try {
+      const err = failedPrecondition("Auth needed", { code: "LOGIN_REQUIRED" });
+      i18n.set("zh-CN");
+      const zhHtml = renderToStaticMarkup(<ActionableErrorNotice error={err} />);
+      assert.match(zhHtml, /去登录/);
+
+      i18n.set("en");
+      const enHtml = renderToStaticMarkup(<ActionableErrorNotice error={err} />);
+      assert.match(enHtml, /Sign in/);
+      assert.doesNotMatch(enHtml, /去登录/);
+    } finally {
+      i18n.set(prev);
+    }
+  });
 });

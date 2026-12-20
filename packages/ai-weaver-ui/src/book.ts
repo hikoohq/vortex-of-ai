@@ -509,11 +509,8 @@ export function createBook(options: CreateBookOptions): BookController {
   applyPageState(activePage);
   syncRailScrollEdges();
 
-  const railObserver =
-    typeof ResizeObserver === "function"
-      ? new ResizeObserver(() => syncRailScrollEdges())
-      : null;
-  railObserver?.observe(capabilityTabs);
+  const railObserver = new ResizeObserver(() => syncRailScrollEdges());
+  railObserver.observe(capabilityTabs);
 
   catalogReturn?.addEventListener("click", onCatalogClick);
   capabilityTabs.addEventListener("click", onTabClick);

@@ -18,7 +18,15 @@ describe("CommandMenuPopover & handleCommandMenuKeyDown", () => {
     let active = 0;
     const selected: string[] = [];
     let closed = 0;
-    const mkEvent = (key: string, extra: { isComposing?: boolean; keyCode?: number } = {}) => {
+    const mkEvent = (
+      key: string,
+      extra: {
+        shiftKey?: boolean;
+        isComposing?: boolean;
+        keyCode?: number;
+        nativeEvent?: { isComposing?: boolean; keyCode?: number };
+      } = {},
+    ) => {
       let prevented = false;
       return {
         key,
@@ -56,6 +64,24 @@ describe("CommandMenuPopover & handleCommandMenuKeyDown", () => {
     const ime229 = mkEvent("ArrowDown", { keyCode: 229 });
     assert.equal(handleCommandMenuKeyDown(ime229, opts()), false);
 
+    // React synthetic event carrying nativeEvent.isComposing=true must also be ignored
+    const nativeIme = mkEvent("Enter", { nativeEvent: { isComposing: true } });
+    assert.equal(handleCommandMenuKeyDown(nativeIme, opts()), false);
+    assert.equal(selected.length, 0);
+
+    // Shift+Tab must not trigger item selection
+    const shiftTab = mkEvent("Tab", { shiftKey: true });
+    assert.equal(handleCommandMenuKeyDown(shiftTab, opts()), false);
+    assert.equal(selected.length, 0);
+
+    // Loading state blocks selection of stale items while Escape still closes
+    const loadingEnter = mkEvent("Enter");
+    assert.equal(handleCommandMenuKeyDown(loadingEnter, { ...opts(), loading: true }), false);
+    assert.equal(selected.length, 0);
+    const loadingEsc = mkEvent("Escape");
+    assert.equal(handleCommandMenuKeyDown(loadingEsc, { ...opts(), loading: true }), true);
+    assert.equal(closed, 1);
+
     // ArrowDown skips disabled item (index 1 -> index 2)
     const down = mkEvent("ArrowDown");
     assert.equal(handleCommandMenuKeyDown(down, opts()), true);
@@ -80,7 +106,7 @@ describe("CommandMenuPopover & handleCommandMenuKeyDown", () => {
     // Escape closes
     const esc = mkEvent("Escape");
     assert.equal(handleCommandMenuKeyDown(esc, opts()), true);
-    assert.equal(closed, 1);
+    assert.equal(closed, 2);
 
     // Closed menu does not intercept keys
     const ignored = mkEvent("Enter");
@@ -92,6 +118,7 @@ describe("CommandMenuPopover & handleCommandMenuKeyDown", () => {
     const html = renderToStaticMarkup(
       <CommandMenuPopover
         open
+        id="composer-cmd-menu"
         anchorEl={fakeAnchor}
         items={SAMPLE_ITEMS}
         activeIndex={2}
@@ -101,6 +128,9 @@ describe("CommandMenuPopover & handleCommandMenuKeyDown", () => {
         header="选择要 @ 的成员"
       />,
     );
+    assert.match(html, /id="composer-cmd-menu"/);
+    assert.match(html, /id="composer-cmd-menu-opt-2"/);
+    assert.match(html, /tabindex="-1"/i);
     assert.match(html, /role="listbox"/);
     assert.match(html, /选择要 @ 的成员/);
     assert.match(html, /data-command-item-id="lead"/);

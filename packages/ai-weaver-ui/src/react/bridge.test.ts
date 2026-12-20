@@ -188,7 +188,14 @@ test("formatVortexError maps standard VortexError codes, Zod issues, and domain 
   });
   const formattedZod = formatVortexError(zodErr);
   assert.match(formattedZod, /参数无效/);
-  assert.match(formattedZod, /name: 必填项不能为空；rootPath: Must be absolute/);
+  assert.match(formattedZod, /name: 必填项不能为空；rootPath: 内容格式不符合要求/);
+  assert.doesNotMatch(formattedZod, /Must be absolute/);
+  i18n.set("en");
+  try {
+    assert.match(formatVortexError(zodErr), /rootPath: Must be absolute/);
+  } finally {
+    i18n.set("zh-CN");
+  }
 
   const precond = failedPrecondition("Unconfirmed", { code: "GATEWAY_UNCONFIRMED" });
   assert.equal(
