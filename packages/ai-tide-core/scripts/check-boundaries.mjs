@@ -26,6 +26,8 @@ const testPath = /(?:^|\/)(?:test|__tests__)\/|\.(?:test|spec)\.[^.]+$/;
 const nativeDialogs = new Set(["confirm", "alert", "prompt"]);
 const errorNames = new Set(["err", "error"]);
 const errorFormatters = new Set(["formatVortexError", "formatVortexErrorDetail"]);
+const asciiLetters = /[a-z]/i;
+const hanText = /\p{Script=Han}/u;
 const draftHooks = new Set(["usePageDraftState", "useDefaultWorkspacesDirDraft"]);
 const saveBarClass = /(?:^|\s)([\w-]+-save-?bar)(?=\s|$)/g;
 const tideCore = "@hikoo-core/ai-tide-core";
@@ -176,6 +178,14 @@ function isErrorSink(callee, originalName) {
     memberAccess(callee) && /(?:toast|notifications?)$/i.test(nameOf(callee.expression) ?? "");
 }
 
+function isErrorSinkCallback(node, originalName) {
+  if (!node || !(ts.isArrowFunction(node) || ts.isFunctionExpression(node))) return false;
+  let argument = node;
+  while (ts.isOuterExpression(argument.parent)) argument = argument.parent;
+  const call = argument.parent;
+  return ts.isCallExpression(call) && call.arguments.includes(argument) && isErrorSink(unwrap(call.expression), originalName);
+}
+
 function isDisplayedError(node, originalName) {
   for (let value = node, parent = node.parent; parent; value = parent, parent = parent.parent) {
     if (ts.isJsxExpression(parent)) return true;
@@ -191,9 +201,11 @@ function isDisplayedError(node, originalName) {
       if (![ts.SyntaxKind.PlusToken, ts.SyntaxKind.BarBarToken, ts.SyntaxKind.AmpersandAmpersandToken,
         ts.SyntaxKind.QuestionQuestionToken].includes(operator)) return false;
     }
+    if (ts.isReturnStatement(parent)) return isErrorSinkCallback(ts.getContainingFunction(parent), originalName);
+    if (ts.isFunctionLike(parent)) return parent.body === value && isErrorSinkCallback(parent, originalName);
     if (ts.isConditionalExpression(parent) && parent.condition === value ||
         ts.isPrefixUnaryExpression(parent) || ts.isTypeOfExpression(parent) ||
-        ts.isStatement(parent) || ts.isFunctionLike(parent)) return false;
+        ts.isStatement(parent)) return false;
   }
   return false;
 }
@@ -318,10 +330,17 @@ function messageTexts(node, constant, seen = new Set()) {
   node = resolveConstant(node, constant);
   if (!node || seen.has(node)) return [];
   if (ts.isStringLiteralLike(node)) return [node.text];
+  const next = new Set(seen).add(node);
+  if (ts.isConditionalExpression(node)) {
+    return [node.whenTrue, node.whenFalse].flatMap(branch => messageTexts(branch, constant, next));
+  }
   if (ts.isTemplateExpression(node)) {
     const parts = node.templateSpans.map(span => {
-      const value = resolveConstant(span.expression, constant);
-      return (value && ts.isStringLiteralLike(value) ? value.text : "") + span.literal.text;
+      const texts = messageTexts(span.expression, constant, next);
+      const withoutHan = texts.filter(text => !hanText.test(text));
+      // Each span can contribute an English-only rendering without expanding every combination.
+      const text = withoutHan.find(value => asciiLetters.test(value)) ?? withoutHan[0] ?? texts[0] ?? "";
+      return text + span.literal.text;
     });
     return [node.head.text + parts.join("")];
   }
@@ -329,7 +348,6 @@ function messageTexts(node, constant, seen = new Set()) {
   const map = resolveConstant(node.expression, constant);
   if (!map || !ts.isObjectLiteralExpression(map)) return [];
   const key = ts.isPropertyAccessExpression(node) ? node.name : resolveConstant(node.argumentExpression, constant);
-  const next = new Set(seen).add(node);
   if (key && (ts.isPropertyAccessExpression(node) || ts.isStringLiteralLike(key))) {
     return messageTexts(objectProperty(map, nameOf(key)), constant, next);
   }
@@ -347,7 +365,7 @@ function checkUserFacing(source, issue) {
       const userFacing = resolveConstant(objectProperty(details, "userFacing"), constant);
       if (userFacing?.kind !== ts.SyntaxKind.TrueKeyword) continue;
       const message = objectProperty(payload, "message") ?? args[index - 1];
-      if (messageTexts(message, constant).some(text => /[a-z]/i.test(text) && !/\p{Script=Han}/u.test(text))) {
+      if (messageTexts(message, constant).some(text => asciiLetters.test(text) && !hanText.test(text))) {
         issue("USER-FACING EN", arg, "English-only message is marked userFacing.");
       }
     }
@@ -418,7 +436,7 @@ async function checkCss(dir, { business, optional = false, generated } = {}) {
     const css = content.replace(/\/\*[\s\S]*?\*\/|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|\burl\([^)]*\)/gi,
       match => match.replace(/[^\r\n]/g, " "));
     const issue = (label, position, message) => report(label, rel, css.slice(0, position).split("\n").length, message);
-    for (const declaration of css.matchAll(/(?:^|[;{])\s*([\w-]+)\s*:\s*([^;{}]*)/g)) {
+    for (const declaration of css.matchAll(/(?:^|[;{}])\s*([\w-]+)\s*:\s*([^;{}]*)/g)) {
       const [, property, value] = declaration;
       const start = declaration.index + declaration[0].length - value.length;
       const prop = property.toLowerCase();

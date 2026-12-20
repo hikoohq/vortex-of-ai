@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
-  EVALUATION_COMING_SOON_CODE, EVALUATION_FEATURE_MODE, HISTORIAN_COMING_SOON_CODE, HISTORIAN_FEATURE_MODE,
+  DEFAULT_UI_PREFERENCES, EVALUATION_COMING_SOON_CODE, EVALUATION_FEATURE_MODE, HISTORIAN_COMING_SOON_CODE, HISTORIAN_FEATURE_MODE,
   SHELL_BOOKMARK_PAGE_IDS, classifyHarnessInstallSource, disambiguateHarnessInstallations, formatContextWindowTokens,
   formatHarnessInstallName, isEvaluationFeatureEnabled, isHistorianFeatureEnabled, mergeHarnessCapabilities, nameDiscoveredHarnessInstallations,
   isPeriodicQuotaWindow, isValidQuotaBucket, normalizeModelFamilyBucket, projectExpiredPeriodicWindow, projectQuotaSnapshot,
@@ -95,6 +95,17 @@ test("deferred slots sit before feedback/settings in canonical bookmarks and sav
     assert.equal(preferences.lastPageId, expected);
     assert.equal(preferences.showEvalDistillActions, true);
   }
+});
+
+test("save confirmation defaults to off and preserves an explicit opt-in", () => {
+  const { confirmBeforeSave, ...legacyPreferences } = DEFAULT_UI_PREFERENCES;
+  assert.equal(confirmBeforeSave, false);
+  assert.equal(sanitizeUiPreferences(undefined).confirmBeforeSave, false);
+  assert.equal(sanitizeUiPreferences({}, legacyPreferences).confirmBeforeSave, false);
+  const enabled = sanitizeUiPreferences({ confirmBeforeSave: true });
+  assert.equal(enabled.confirmBeforeSave, true);
+  assert.equal(sanitizeUiPreferences({ theme: "night" }, enabled).confirmBeforeSave, true);
+  assert.equal(sanitizeUiPreferences({ confirmBeforeSave: false }, enabled).confirmBeforeSave, false);
 });
 
 test("model context resolves normalized model names with specific families first", () => {

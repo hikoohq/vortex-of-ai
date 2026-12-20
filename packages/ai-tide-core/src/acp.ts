@@ -882,9 +882,9 @@ export class AcpStdioSession implements HarnessSession {
 
     this.connection.peer.onNotification("session/update", (params) => {
       if (params.sessionId !== this.nativeSessionId) return;
-      this.activeTurn?.prompt.refresh();
       const update = asRecord(params.update);
       if (!update) return;
+      this.activeTurn?.prompt.refresh();
       const commands = acpCommandsUpdate(update);
       if (commands) {
         this.lastCommands = commands;

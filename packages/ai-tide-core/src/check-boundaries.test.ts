@@ -71,12 +71,14 @@ test("plugin UI checks native controls, overlays, error output and save bars", a
     ReactDOM.createPortal(controls, document.body);
     const errors = <p>{err?.message}{String(error)}</p>;
     setState({ error: error["message"] });
+    setState(previous => ({ ...previous, message: err.message }));
+    setState(function (previous) { return { ...previous, message: error.message }; });
     toast.push({ text: "Failed: " + err.message });
     const bar = <div className="custom-save-bar"><PageSaveBar dirty onSave={save} /></div>;
   `);
   const output = fail();
   for (const [label, count] of [
-    ["NATIVE CONTROL", 2], ["BRIDGE", 1], ["NATIVE DIALOG", 4], ["RAW PORTAL", 3], ["RAW ERROR", 4], ["SAVE BAR", 2],
+    ["NATIVE CONTROL", 2], ["BRIDGE", 1], ["NATIVE DIALOG", 4], ["RAW PORTAL", 3], ["RAW ERROR", 6], ["SAVE BAR", 2],
   ] as const) {
     assert.equal(output.split(`[${label}]`).length - 1, count, output);
   }
@@ -91,6 +93,9 @@ test("plugin UI checks native controls, overlays, error output and save bars", a
     }
     localActions.confirm();
     setState({ error: error.message === "offline" ? "Offline" : "Unknown" });
+    setState(previous => ({ ...previous, message: formatVortexError(err.message) }));
+    setState(previous => { console.debug(err.message); return previous; });
+    readLater(() => err.message);
     toast.push({ text: diagnostic(error) });
     console.debug(error.message);
   `);
@@ -108,20 +113,26 @@ test("plugin styles and backend check CSS tokens and statically known error copy
     /* .comment { color: #bad; transition: all 100ms; z-index: 99; } */
     .private-savebar { color: #fc0; transition: opacity 1s, 200ms all; z-index: 1201; }
     .drawer { z-index: var(--unrelated, 1); }
+    .card { &:hover { opacity: .7; } color: #abc; }
+    .layer { & button { opacity: .8; } z-index: 999; }
   `);
   await put("src/reject.ts", `
     const messages = { english: "Pick a directory.", chinese: "请选一个目录。" } as const;
     const details = { userFacing: true } as const;
-    function report(key) {
+    function report(key, flag) {
       invalidArgument("Unexpected value.", { userFacing: true });
       invalidArgument(\`Unknown directory: \${key}\`, { userFacing: true });
       invalidArgument(messages[key], details);
       new VortexError("INVALID_ARGUMENT", messages.english, details);
       invalidArgument(messages["chinese"], details);
+      invalidArgument(flag ? "Missing directory" : messages.chinese, details);
+      invalidArgument(flag ? messages.chinese : "Invalid directory", details);
+      invalidArgument(\`\${messages[key]}\`, details);
+      invalidArgument(\`\${flag ? messages.chinese : messages.english}\`, details);
     }
   `);
   const output = fail();
-  for (const [label, count] of [["CSS TOKEN", 3], ["CSS Z-INDEX", 3], ["USER-FACING EN", 4], ["SAVE BAR", 1]] as const) {
+  for (const [label, count] of [["CSS TOKEN", 4], ["CSS Z-INDEX", 4], ["USER-FACING EN", 8], ["SAVE BAR", 1]] as const) {
     assert.equal(output.split(`[${label}]`).length - 1, count, output);
   }
 
@@ -129,6 +140,8 @@ test("plugin styles and backend check CSS tokens and statically known error copy
     /* .comment { color: #bad; transition: all 100ms; z-index: 99; } */
     #abc { color: var(--sp-text); transition: opacity 100ms, color 1s; z-index: var(--sp-z-modal) !important; }
     .layout > .sp-page-save-bar { filter: url(#fade); z-index: inherit; }
+    .card { &:hover { opacity: .7; } color: var(--sp-text); }
+    .layer { & button { opacity: .8; } z-index: var(--sp-z-modal); }
   `);
   await put("package.json", JSON.stringify({
     name: plugin, scripts: { build: "node ./node_modules/@hikoo-core/ai-tide-core/scripts/build-ui.mjs" },
@@ -138,6 +151,9 @@ test("plugin styles and backend check CSS tokens and statically known error copy
     invalidArgument(messages.chinese, { userFacing: true });
     invalidArgument(messages.english, { userFacing: false });
     invalidArgument(messages.english, { code: "DIR_INVALID" });
+    invalidArgument(flag ? "请选择文件。" : messages.chinese, { userFacing: true });
+    invalidArgument(\`Home: \${messages.chinese}\`, { userFacing: true });
+    invalidArgument(\`目录错误：\${flag ? messages.english : "Invalid directory"}\`, { userFacing: true });
   `);
   pass();
 });

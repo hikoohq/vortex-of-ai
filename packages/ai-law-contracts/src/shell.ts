@@ -120,7 +120,7 @@ export const DEFAULT_UI_PREFERENCES: UiPreferences = Object.freeze({
   showCommunityExecutablePlugins: false,
   quotaAutoRefresh: true,
   marketInstallPing: true,
-  confirmBeforeSave: true,
+  confirmBeforeSave: false,
   feedbackOrb: true,
   defaultTerminalApp: "cli-workbench",
 });
@@ -184,7 +184,7 @@ export function sanitizeUiPreferences(
     : base.marketInstallPing !== false;
   const confirmBeforeSave = typeof input?.confirmBeforeSave === "boolean"
     ? input.confirmBeforeSave
-    : base.confirmBeforeSave !== false;
+    : base.confirmBeforeSave === true;
   const savedPageId = isValidPluginId(input?.lastPageId) ? input.lastPageId : base.lastPageId;
   const lastPageId = normalizeLegacyBookmarkPageId(savedPageId);
   const defaultTerminalApp = isDefaultTerminalApp(input?.defaultTerminalApp)

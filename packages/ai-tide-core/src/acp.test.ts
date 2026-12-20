@@ -193,6 +193,19 @@ test("ACP prompt times out and disconnects after sustained silence in its own se
   assert.deepEqual(f.events.map(event => event.type), ["turn-started", "turn-failed", "session-closed"]);
 });
 
+test("ACP prompt times out despite repeated null updates in its own session", async t => {
+  const f = promptSession(t, 20);
+  const turn = f.session.send("silent");
+  for (let i = 0; i < 3; i++) {
+    t.mock.timers.tick(5);
+    f.remote.notify("session/update", { sessionId: f.session.nativeSessionId, update: null });
+  }
+  assert.equal(f.peer.isClosed, false);
+  t.mock.timers.tick(5);
+  await assert.rejects(Promise.race([turn, new Promise<void>(resolve => setImmediate(resolve))]), { code: "TIMEOUT" });
+  assert.equal(f.peer.isClosed, true);
+});
+
 test("AcpReplayCollector joins chunks and preserves Trae and Qwen message boundaries", () => {
   const user = (text: string) => chunk("user_message", text);
   const assistant = (text: string) => chunk("agent_message", text);
