@@ -240,22 +240,24 @@ export function ListDetailLayout({
       >
         <section
           className="sld-list-panel"
-          aria-label={listTitle}
+          aria-label={listTitle || undefined}
           inert={listHidden}
           aria-hidden={listHidden || undefined}
         >
           <div className="sld-list-inner">
             {listHeader}
-            <div className="sld-heading">
-              {listHeadingContent ?? (
-                <>
-                  <h2>{listTitle}</h2>
-                  {!listLoading && listCount !== undefined && listCount !== "" && (
-                    <span className="sld-count" aria-live="polite">{listCount}</span>
-                  )}
-                </>
-              )}
-            </div>
+            {(listHeadingContent || listTitle || (!listLoading && listCount !== undefined && listCount !== "")) && (
+              <div className="sld-heading">
+                {listHeadingContent ?? (
+                  <>
+                    {listTitle && <h2>{listTitle}</h2>}
+                    {!listLoading && listCount !== undefined && listCount !== "" && (
+                      <span className="sld-count" aria-live="polite">{listCount}</span>
+                    )}
+                  </>
+                )}
+              </div>
+            )}
             {workbench && listActions && (
               <div className="sld-actions" data-sld-actions="">{listActions}</div>
             )}
@@ -582,20 +584,4 @@ export function FactList({
       ))}
     </dl>
   );
-}
-
-export interface StatusBarProps {
-  start?: ReactNode;
-  end?: ReactNode;
-  clock?: Date | string | number | null;
-  clockLabel?: string;
-  className?: string;
-}
-
-/**
- * @deprecated Wave A constitution removes persistent bottom status bars site-wide.
- * Kept as a zero-DOM shim until downstream plugins clean up imports in Wave B.
- */
-export function StatusBar(_props: StatusBarProps): null {
-  return null;
 }

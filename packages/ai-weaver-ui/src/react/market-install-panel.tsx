@@ -2,7 +2,7 @@ import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { hasIdentityNamePlaceholder, isNativeHarnessAccountId, resolveIdentityNameTemplate, summarizeSecretarySoul } from "@hikoo-core/ai-law-contracts";
 import { AvatarBadge, AvatarValuePreview, isAvatarFieldPath, resolveAvatarSrc, shouldRenderAvatarPreview } from "./avatar-badge.js";
 import { useUiBridge, useUiLocale } from "./bridge.js";
-import { Button } from "./controls.js";
+import { Button, ConfirmDialog } from "./controls.js";
 import { formatVortexError } from "./errors.js";
 import { DirectoryPickerField } from "./inputs.js";
 import { PaperSelect, type PaperSelectOption } from "./paper-select.js";
@@ -1337,31 +1337,14 @@ export function MarketInstallPanel<P extends MarketPackage>({
             {installedCopies.map((copy) => {
               const { target: copyTarget, version } = copy;
               const key = `${copyTarget.kind}:${copyTarget.id}`;
-              const confirming = confirmUninstall?.kind === copyTarget.kind && confirmUninstall.id === copyTarget.id;
-              const busyHere = uninstallingKey === key;
               return (
                 <li key={key} className="market-installed-row">
                   <span className="market-installed-meta"><code>{copyTarget.id}</code> <small className="market-num">v{version}</small></span>
                   <span className="market-installed-actions">
                     {onViewLocal && <Button size="small" variant="quiet" disabled={saving || Boolean(uninstallingKey)} onClick={() => onViewLocal(copyTarget, preview.target)}>{en ? "View local" : "去本地查看"}</Button>}
                     {renderInstalledActions?.(copy, { pkg: preview.target, options, current, edit, totalCopies: installedCopies.length })}
-                    {onUninstallLocal && copy.uninstallable && !confirming && <Button size="small" variant="quiet" disabled={saving || Boolean(uninstallingKey)} onClick={() => { clearErrors(); setRemoveBrowsers(false); setConfirmUninstall(copyTarget); }}>{en ? "Uninstall" : "卸载"}</Button>}
+                    {onUninstallLocal && copy.uninstallable && <Button size="small" variant="quiet" disabled={saving || Boolean(uninstallingKey)} onClick={() => { clearErrors(); setRemoveBrowsers(false); setConfirmUninstall(copyTarget); }}>{en ? "Uninstall" : "卸载"}</Button>}
                   </span>
-                  {confirming && (
-                    <div className="market-uninstall-confirm" role="alert">
-                      <span>{copyTarget.kind === "plugin"
-                        ? (en ? `Uninstall “${copyTarget.id}”? This removes the plugin while keeping your user data and settings in ~/.hikoo.` : `确定卸载「${copyTarget.id}」？将移除该插件，你在 ~/.hikoo 中的用户数据与配置会完整保留。`)
-                        : (en ? `Uninstall “${copyTarget.id}”? This removes the local item definition and its own configuration; other user data and files in ~/.hikoo remain intact.` : `确定卸载「${copyTarget.id}」？将移除该本机条目定义及其专属配置，~/.hikoo 中其余用户数据与本地文件保留。`)}</span>
-                      {copyTarget.kind === "identity" && (
-                        <label className="market-check"><input type="checkbox" checked={removeBrowsers} disabled={busyHere || saving} onChange={(e) => setRemoveBrowsers(e.target.checked)} />
-                          <span>{en ? "Also delete isolated browser profile (keeps web logins by default)" : "同时删除独立浏览器资料（默认保留以便重装复用）"}</span></label>
-                      )}
-                      <span className="market-installed-actions">
-                        <Button size="small" variant="danger" busy={busyHere} disabled={saving} onClick={() => void runUninstall(copyTarget)}>{en ? "Confirm uninstall" : "确认卸载"}</Button>
-                        <Button size="small" variant="quiet" disabled={busyHere} onClick={() => { setRemoveBrowsers(false); setConfirmUninstall(null); }}>{en ? "Cancel" : "取消"}</Button>
-                      </span>
-                    </div>
-                  )}
                 </li>
               );
             })}
@@ -1485,6 +1468,20 @@ export function MarketInstallPanel<P extends MarketPackage>({
           )}
         </div>
       </details>
+
+      <ConfirmDialog open={Boolean(confirmUninstall)} danger busy={Boolean(uninstallingKey)}
+        title={en ? "Confirm uninstall" : "确认卸载"} confirmLabel={en ? "Confirm uninstall" : "确认卸载"} cancelLabel={en ? "Cancel" : "取消"}
+        text={confirmUninstall ? (<>
+          <span>{confirmUninstall.kind === "plugin"
+            ? (en ? `Uninstall “${confirmUninstall.id}”? This removes the plugin while keeping your user data and settings in ~/.hikoo.` : `确定卸载「${confirmUninstall.id}」？将移除该插件，你在 ~/.hikoo 中的用户数据与配置会完整保留。`)
+            : (en ? `Uninstall “${confirmUninstall.id}”? This removes the local item definition and its own configuration; other user data and files in ~/.hikoo remain intact.` : `确定卸载「${confirmUninstall.id}」？将移除该本机条目定义及其专属配置，~/.hikoo 中其余用户数据与本地文件保留。`)}</span>
+          {confirmUninstall.kind === "identity" && (
+            <label className="market-check"><input type="checkbox" checked={removeBrowsers} disabled={Boolean(uninstallingKey) || saving} onChange={(e) => setRemoveBrowsers(e.target.checked)} />
+              <span>{en ? "Also delete isolated browser profile (keeps web logins by default)" : "同时删除独立浏览器资料（默认保留以便重装复用）"}</span></label>
+          )}
+        </>) : undefined}
+        onConfirm={() => { if (confirmUninstall) void runUninstall(confirmUninstall); }}
+        onCancel={() => { if (!uninstallingKey) { setRemoveBrowsers(false); setConfirmUninstall(null); } }} />
 
       <LightDialog open={securityConfirmOpen} size="sm" busy={saving} eyebrow={en ? "Community security confirmation" : "社区资源安全确认"}
         title={en ? "Confirm before downloading" : "下载前安全确认"} onClose={() => { if (!saving) setSecurityConfirmOpen(false); }}

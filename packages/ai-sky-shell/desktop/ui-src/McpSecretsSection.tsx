@@ -101,7 +101,7 @@ export function McpSecretsSection({
         <p className="sky-cred-desc">
           {tr(
             "sky.settings.credMcpSecretsDesc",
-            "管理 MCP 配置文件中以 $secret 引用的环境变量与请求头密钥。明文仅加密保存在核心保险库，不写回开放文件；与「AI之手」中的密钥入口保持互通。",
+            "管理 MCP 工具所需的环境变量与请求头密钥。明文仅加密保存在核心保险库，不写回开放配置文件；与「AI之手」中的密钥入口保持互通。",
           )}
         </p>
 
@@ -115,7 +115,7 @@ export function McpSecretsSection({
         ) : groups.length === 0 ? (
           <div className="sky-cred-empty" data-cred-empty="mcp-secrets">
             <p className="sky-cred-empty-title">
-              {tr("sky.settings.credNoMcpSecrets", "当前没有声明 $secret 密钥引用的 MCP。")}
+              {tr("sky.settings.credNoMcpSecrets", "当前没有需要配置密钥的 MCP 工具。")}
             </p>
           </div>
         ) : (

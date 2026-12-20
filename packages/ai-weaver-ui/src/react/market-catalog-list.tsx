@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
+import { ActionableErrorNotice } from "./actionable-error-notice.js";
 import { AvatarBadge, resolveAvatarSrc } from "./avatar-badge.js";
 import { useUiLocale, useViewportTier } from "./bridge.js";
 import { useCardDensity } from "./card-density.js";
@@ -54,7 +55,7 @@ interface Props<T extends MarketCatalogRow> {
   title: string;
   catalog?: MarketRows<T>;
   loading: boolean;
-  error: string;
+  error?: unknown;
   quickField?: string;
   selectionKey?: string | number;
   selectedId?: string;
@@ -170,8 +171,9 @@ export function MarketCatalogList<T extends MarketCatalogRow>({
       !items.some((item) => item.id === selectedId),
   );
   useEffect(() => { if (selectionKey !== undefined) setView("split"); }, [selectionKey]);
+  const hasError = error != null && error !== "";
   const emptyTitle = loading ? (en ? "Loading the Market of AI catalog…" : "正在获取市场目录…")
-    : error ? (en ? "Catalog unavailable" : "目录暂不可用")
+    : hasError ? (en ? "Catalog unavailable" : "目录暂不可用")
     : filtering ? (en ? "No matching resources" : "没有匹配的资源") : (en ? "No published resources" : "暂无已发布的资源");
   return <div className="paper-scroll-body sp-market-market"><div className="sp-instrument">
     <TagBookmarkBar
@@ -185,7 +187,7 @@ export function MarketCatalogList<T extends MarketCatalogRow>({
       currentItem={currentBookmarkTarget}
     />
     <ListDetailLayout workbench splitShare={tier === "tablet" ? 40 : 34} mode={mode} onModeChange={setView}
-      mobileView={selected ? "detail" : "list"} listTitle={title}
+      mobileView={selected ? "detail" : "list"} listTitle={title} listLoading={loading && !catalog}
       listCount={catalog && (items.length === catalog.items.length ? items.length : items.length + "/" + catalog.items.length)}
       listHeadingContent={baseTypeOptions.length > 1 ? (
         <div className="sp-market-type-bar" role="group" aria-label={en ? "Resource types" : "资源类型"}>
@@ -211,22 +213,13 @@ export function MarketCatalogList<T extends MarketCatalogRow>({
         searchPlaceholder={en ? "Search resources, authors or tags…" : "搜索资源、作者或标签…"} resultCount={items.length}
         density={density} onDensityChange={setDensity}/>}
       list={<>
-        {error && <div className="sp-market-error" role="alert">{error} <Button size="small" disabled={busy || loading}
-          onClick={onRefresh}>{en ? "Retry" : "重试取目录"}</Button></div>}
+        {hasError && items.length > 0 && <ActionableErrorNotice error={error} onRetry={onRefresh} className="sp-market-error" />}
         <WorkbenchList items={items} getKey={item => item.id} selectedKey={selectedId} density={density}
           ariaLabel={en ? "Market resources" : "市场资源"} onOpen={item => { if (!busy) { setView("split"); onOpen(item); } }}
           card={item => {
-            const avatarSrc = item.card_profile?.avatar && resolveAvatarSrc(item.card_profile.avatar)
-              ? item.card_profile.avatar
-              : undefined;
+            const avatarSrc = item.card_profile?.avatar && resolveAvatarSrc(item.card_profile.avatar) ? item.card_profile.avatar : undefined;
             const leading = item.type === "secretary_template" || item.type === "identity_template"
-              ? (
-                  <AvatarBadge
-                    src={avatarSrc}
-                    name={item.name}
-                    tone={item.type === "secretary_template" ? "gold" : "seal"}
-                  />
-                )
+              ? <AvatarBadge src={avatarSrc} name={item.name} tone={item.type === "secretary_template" ? "gold" : "seal"} />
               : undefined;
             return {
               title: item.name,
@@ -245,11 +238,12 @@ export function MarketCatalogList<T extends MarketCatalogRow>({
               metrics: [{ label: en ? "Maintainer" : "维护者", value: item.owner_github || item.source }],
             };
           }}
-          empty={<EmptyState center title={emptyTitle} actions={filtering ? <Button onClick={() => {
-            setFilter(EMPTY_FILTER_STATE);
-            setActiveBookmarkTags([]);
-          }}>
-            {en ? "Clear filters" : "清除筛选"}</Button> : undefined}/>} />
+          empty={hasError ? <ActionableErrorNotice error={error} onRetry={onRefresh} className="sp-market-error" /> : (
+            <EmptyState center title={emptyTitle} actions={filtering ? <Button onClick={() => {
+              setFilter(EMPTY_FILTER_STATE);
+              setActiveBookmarkTags([]);
+            }}>{en ? "Clear filters" : "清除筛选"}</Button> : undefined}/>
+          )} />
       </>} detail={detail ? <div className="sp-market-detail-wrap">
         {selectedMissingFromCatalog ? (
           <div className="sp-market-filter-notice" role="status">

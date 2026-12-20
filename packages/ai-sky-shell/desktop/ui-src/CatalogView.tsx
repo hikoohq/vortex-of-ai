@@ -361,7 +361,7 @@ export function CatalogView({
                   ? activePreview.title
                   : tr("sky.catalog.codexName", "{count} 卷书阁总目", { count: totalVolumes })}
               </strong>
-              <p className="hikoo-catalog-showcase-desc">
+              <p className="hikoo-catalog-showcase-desc" title={activePreview?.description}>
                 {catalogLoading
                   ? tr("sky.catalog.loadingCodex", "正在盘点书阁…")
                   : activePreview

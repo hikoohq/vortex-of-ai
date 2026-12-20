@@ -144,11 +144,38 @@ function checkNativeSelect(source, issue) {
   for (const node of collect(source, jsxTag)) checkNativeControl(node, issue);
 }
 
-function referencesShellBridge(node, originalName) {
+function localDeclarations(source) {
+  let checker;
+  return node => {
+    if (!ts.isIdentifier(node)) return;
+    if (!checker) {
+      const options = { allowJs: true, noResolve: true, noLib: true, types: [] };
+      const host = ts.createCompilerHost(options);
+      host.getSourceFile = file => file === source.fileName ? source : undefined;
+      checker = ts.createProgram([source.fileName], options, host).getTypeChecker();
+    }
+    const symbol = checker.getSymbolAtLocation(node);
+    return symbol?.valueDeclaration ?? symbol?.declarations?.[0];
+  };
+}
+
+function staticString(node, constant) {
+  const value = resolveConstant(node, constant);
+  return value && ts.isStringLiteralLike(value) ? value.text : undefined;
+}
+
+function isBrowserGlobal(node, declarationOf) {
+  return ts.isIdentifier(node) && (node.text === "window" || node.text === "globalThis") && !declarationOf(node);
+}
+
+function referencesShellBridge(node, originalName, declarationOf, constant) {
   if (ts.isIdentifier(node) && node.text === "__vortexShell") return true;
   const key = ts.isElementAccessExpression(node) ? unwrap(node.argumentExpression)
     : ts.isBindingElement(node) ? node.propertyName : undefined;
-  return key && (nameOf(key) === "__vortexShell" || ts.isIdentifier(key) && originalName(key) === "VORTEX_BRIDGE_GLOBAL");
+  if (!key) return false;
+  if (nameOf(key) === "__vortexShell" || ts.isIdentifier(key) && originalName(key) === "VORTEX_BRIDGE_GLOBAL") return true;
+  return ts.isElementAccessExpression(node) && ts.isIdentifier(key) &&
+    isBrowserGlobal(unwrap(node.expression), declarationOf) && staticString(key, constant) === "__vortexShell";
 }
 
 function namedImports(source) {
@@ -159,11 +186,30 @@ function namedImports(source) {
   });
 }
 
-function isNativeDialogCall(callee) {
-  callee = unwrap(callee);
-  const receiver = memberAccess(callee) && unwrap(callee.expression);
-  return nativeDialogs.has(nameOf(callee)) && (ts.isIdentifier(callee) ||
-    receiver && ts.isIdentifier(receiver) && ["window", "globalThis"].includes(receiver.text));
+function calledMember(callee, declarationOf, constant) {
+  if (memberAccess(callee)) {
+    const name = ts.isPropertyAccessExpression(callee) ? callee.name.text : staticString(callee.argumentExpression, constant);
+    return { name, receiver: unwrap(callee.expression) };
+  }
+  const element = declarationOf(callee);
+  if (!element || !ts.isBindingElement(element) || element.dotDotDotToken || !ts.isObjectBindingPattern(element.parent)) return;
+  const variable = element.parent.parent;
+  if (!ts.isVariableDeclaration(variable) || !(variable.parent.flags & ts.NodeFlags.Const) || !variable.initializer) return;
+  const property = element.propertyName ?? element.name;
+  const name = ts.isComputedPropertyName(property) ? staticString(property.expression, constant) : nameOf(property);
+  return { name, receiver: unwrap(variable.initializer) };
+}
+
+function nativeDialogName(callee, member, declarationOf) {
+  if (member && nativeDialogs.has(member.name) && isBrowserGlobal(member.receiver, declarationOf)) return member.name;
+  if (ts.isIdentifier(callee) && nativeDialogs.has(callee.text)) return callee.text;
+}
+
+function isReactDomNamespace(receiver, declarationOf) {
+  const binding = declarationOf(receiver);
+  if (!binding) return ts.isIdentifier(receiver) && receiver.text === "ReactDOM";
+  const clause = ts.isNamespaceImport(binding) ? binding.parent : ts.isImportClause(binding) ? binding : undefined;
+  return clause && !clause.isTypeOnly && nameOf(clause.parent.moduleSpecifier) === "react-dom";
 }
 
 function isRawError(node) {
@@ -219,6 +265,8 @@ function forwardsSaveBar(node) {
   }
   const owner = body.parent;
   if (!ts.isFunctionLike(owner) || owner.body !== body) return false;
+  if (owner.parameters.some(parameter => parameter.initializer ||
+      collect(parameter.name, node => ts.isBindingElement(node) && node.initializer).length > 0)) return false;
   const parameters = owner.parameters.map(parameter => parameter.name);
   const objects = new Set(parameters.filter(ts.isIdentifier).map(name => name.text));
   const bindings = new Set(parameters.filter(ts.isObjectBindingPattern).flatMap(pattern =>
@@ -239,13 +287,20 @@ function checkUi(source, rel, issue) {
   const imports = namedImports(source);
   const aliases = new Map(imports.map(specifier => [specifier.name.text, nameOf(specifier.propertyName ?? specifier.name)]));
   const originalName = node => ts.isIdentifier(unwrap(node)) ? aliases.get(nameOf(node)) ?? nameOf(node) : nameOf(node);
+  const declarationOf = localDeclarations(source);
+  const constant = node => {
+    const declaration = declarationOf(node);
+    if (declaration && ts.isVariableDeclaration(declaration) && (declaration.parent.flags & ts.NodeFlags.Const)) {
+      return declaration.initializer;
+    }
+  };
   const portalImports = imports.filter(specifier => originalName(specifier.name) === "createPortal");
   const calledPortals = new Set();
   const saveBars = [];
   const bridgeEntry = bridgeEntries.has(rel);
   let hasDraft = false;
   function visit(node) {
-    if (!bridgeEntry && referencesShellBridge(node, originalName)) {
+    if (!bridgeEntry && referencesShellBridge(node, originalName, declarationOf, constant)) {
       issue("BRIDGE", node, "business UI must not access __vortexShell directly.");
     }
     if (jsxTag(node)) {
@@ -255,11 +310,15 @@ function checkUi(source, rel, issue) {
       if (originalName(node.tagName) === "PageSaveBar") saveBars.push(node);
     }
     if (ts.isCallExpression(node)) {
-      const callee = originalName(node.expression);
-      if (isNativeDialogCall(node.expression)) issue("NATIVE DIALOG", node, `calls ${callee}().`);
-      if (callee === "createPortal" && !portalRoots.has(rel)) {
+      const expression = unwrap(node.expression);
+      const callee = originalName(expression);
+      const member = calledMember(expression, declarationOf, constant);
+      const dialog = nativeDialogName(expression, member, declarationOf);
+      if (dialog) issue("NATIVE DIALOG", node, `calls ${dialog}().`);
+      if (!portalRoots.has(rel) &&
+          (callee === "createPortal" || member?.name === "createPortal" && isReactDomNamespace(member.receiver, declarationOf))) {
         issue("RAW PORTAL", node, "use a shared overlay instead of createPortal().");
-        if (ts.isIdentifier(unwrap(node.expression))) calledPortals.add(nameOf(node.expression));
+        if (ts.isIdentifier(expression)) calledPortals.add(expression.text);
       }
       if (draftHooks.has(callee)) hasDraft = true;
     }

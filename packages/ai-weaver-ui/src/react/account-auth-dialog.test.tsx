@@ -4912,8 +4912,9 @@ describe("AccountAuthDialog P0-11 status-read resilience & MarketInstallPanel er
 
         const root = createRoot(container as unknown as Element);
         try {
-          // 1. Existing broken draft (kimi-app + gateway) blocks save while showing diagnostic
+          // 1. Existing broken draft (kimi-app + gateway) blocks save via PageSaveBar validationIssues (no blind disable)
           let latestDraft: IdentityDraft = { ...createDraftFromIdentity("kimi-app"), id: "bad-kimi", name: "Bad Kimi", supplyMode: "gateway", gateway: "gw-1" };
+          let createSaveCount = 0;
           await act(async () => {
             root.render(
               <UiBridgeProvider bridge={bridge} scrollbars="native">
@@ -4941,7 +4942,7 @@ describe("AccountAuthDialog P0-11 status-read resilience & MarketInstallPanel er
                   isMobile={false}
                   onBack={() => {}}
                   onDraftChange={(updater) => { latestDraft = updater(latestDraft); }}
-                  onCreateSave={() => {}}
+                  onCreateSave={() => { createSaveCount += 1; }}
                   onCancelCreate={() => {}}
                       onJumpBase={() => {}}
                   onRefreshAccountStatus={() => {}}
@@ -4959,7 +4960,10 @@ describe("AccountAuthDialog P0-11 status-read resilience & MarketInstallPanel er
           });
           const createBtn = document.body.findAll((el) => el.tagName === "BUTTON" && el.textContent.includes("创建派生身份"))[0];
           assert.ok(createBtn);
-          assert.equal(createBtn.attributes.has("disabled"), true, "incompatible gateway on Kimi.app must disable create/save");
+          assert.equal(createBtn.attributes.has("disabled"), false, "incompatible gateway on Kimi.app must not blind-disable create/save");
+          await clickButton(createBtn);
+          assert.equal(createSaveCount, 0, "incompatible gateway on Kimi.app must block create/save via validationIssues");
+          assert.match(document.body.textContent, /模型供给/, "blocking validation issue must surface named supply issue");
 
           // 1b. Switching parent harness from kimi-cli (with gateway) to kimi-app clears gateway and resets to native
           latestDraft = { ...createDraftFromIdentity("kimi-cli"), id: "switch-kimi", name: "Switch Kimi", supplyMode: "gateway", gateway: "gw-1" };

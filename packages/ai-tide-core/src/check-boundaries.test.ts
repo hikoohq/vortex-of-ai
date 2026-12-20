@@ -106,6 +106,72 @@ test("plugin UI checks native controls, overlays, error output and save bars", a
   pass();
 });
 
+test("UI checks same-file browser and portal aliases in their binding scope", async t => {
+  const { put, pass, fail } = await fixture(t);
+  const file = "ui/src/Aliases.tsx";
+  const localCalls = `
+    function localMembers(window, DOM) {
+      const { confirm: ask } = window;
+      const { createPortal: mount } = DOM;
+      ask(); mount();
+    }
+    function shadowed(key, ask, mount) {
+      window[key]; globalThis[key];
+      ask(); mount();
+    }
+  `;
+  await put("ui/src/main.tsx", 'const key = "__vortexShell"; window[key].invoke("ready");');
+  await put(file, `
+    import * as DOM from "react-dom";
+    const key = "location";
+    window[key]; globalThis[key];
+    const local = { confirm: () => true, createPortal: () => null };
+    const { confirm: ask, createPortal: mount } = local;
+    ask(); mount();
+    ${localCalls}
+  `);
+  pass();
+
+  await put(file, `
+    import * as DOM from "react-dom";
+    const bridge = "__vortexShell" as const;
+    const key = bridge;
+    window[key].invoke("ready");
+    globalThis[key].invoke("ready");
+    const { confirm: ask } = window;
+    const { ["prompt"]: requestName } = globalThis;
+    ask("Continue?");
+    requestName?.("Your name");
+    DOM.createPortal(<div />, document.body);
+    const { createPortal: mount } = DOM;
+    mount(<div />, document.body);
+    ${localCalls}
+  `);
+  const output = fail();
+  for (const label of ["BRIDGE", "NATIVE DIALOG", "RAW PORTAL"]) {
+    assert.equal(output.split(`[${label}]`).length - 1, 2, output);
+  }
+});
+
+test("save bar forwarding requires parameters and bindings without defaults", async t => {
+  const { put, pass, fail } = await fixture(t);
+  const file = "ui/src/Save.tsx";
+  await put(file, `
+    const Forward = ({ dirty: changed, onSave, ...props }) => <PageSaveBar {...props} dirty={changed} onSave={onSave} />;
+    function Explicit(props) { return <PageSaveBar dirty={props.dirty} onSave={props["onSave"]} />; }
+  `);
+  pass();
+
+  await put(file, `
+    const Both = ({ dirty = true, onSave = () => {} } = {}) => <PageSaveBar dirty={dirty} onSave={onSave} />;
+    const Property = ({ dirty = true, onSave }) => <PageSaveBar dirty={dirty} onSave={onSave} />;
+    const Parameter = (props = {}) => <PageSaveBar {...props} />;
+    const Nested = ({ dirty, onSave, options: { mode = "create" } }) => <PageSaveBar dirty={dirty} onSave={onSave} />;
+  `);
+  const output = fail();
+  assert.equal(output.split("[SAVE BAR]").length - 1, 4, output);
+});
+
 test("plugin styles and backend check CSS tokens and statically known error copy", async t => {
   const { put, pass, fail } = await fixture(t);
   await put("ui/styles.css", ":root { --sp-text: #abc; z-index: 9; }");

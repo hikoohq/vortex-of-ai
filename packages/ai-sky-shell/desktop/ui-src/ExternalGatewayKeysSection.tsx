@@ -144,7 +144,7 @@ export function ExternalGatewayKeysSection({
         <p className="sky-cred-desc">
           {tr(
             "sky.settings.credExternalGwDesc",
-            "管理开放格式 gateways/*.json 中 entryKind 为 external 的外部兼容网关（如 LiteLLM、magpie）。配置文件只声明 $secret 引用，密钥值由核心保险库物理隔离保存。",
+            "管理外部兼容网关（如 LiteLLM、magpie）的接入密钥。配置文件仅保留凭据引用，密钥值由核心保险库物理隔离保存。",
           )}
         </p>
 
@@ -158,12 +158,12 @@ export function ExternalGatewayKeysSection({
         ) : gateways.length === 0 ? (
           <div className="sky-cred-empty" data-cred-empty="external-gateways">
             <p className="sky-cred-empty-title">
-              {tr("sky.settings.credNoExternalGw", "当前开放目录中没有外部网关条目（entryKind: \"external\"）。")}
+              {tr("sky.settings.credNoExternalGw", "当前没有已登记的外部兼容网关。")}
             </p>
             <p className="sky-cred-empty-sub">
               {tr(
                 "sky.settings.credNoExternalGwHint",
-                "按开放格式在 gateways/<id>.json 写入外部网关后，即使未安装「万径通」，也可直接在此配置 API 密钥并供身份调用。",
+                "添加外部兼容网关配置后，即使未安装「万径通」，也可直接在此录入 API 密钥并供身份调用。",
               )}
             </p>
           </div>

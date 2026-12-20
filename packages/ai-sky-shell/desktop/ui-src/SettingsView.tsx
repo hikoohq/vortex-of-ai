@@ -618,7 +618,7 @@ function NetworkMarketSettingsTab({
               <small>
                 {tr(
                   "sky.settings.communityExecutablesDesc",
-                  "开启后在市场中显示社区发布的外部渠道与 Harness 适配器；安装前仍需确认发布者公钥信任（默认关闭）。",
+                  "开启后在市场中显示社区发布的外部渠道与 AI 引擎适配器；安装前仍需确认发布者公钥信任（默认关闭）。",
                 )}
               </small>
             </label>
@@ -928,7 +928,7 @@ function SystemUpdatesSettingsTab({ active }: { active: boolean }) {
             <p className="paper-settings-status">
               {tr(
                 "sky.settings.bgServicesDesc",
-                "管理本机注册的 Hikoo 后台服务项（com.hikoohq.throne.*）；当前活跃主服务与受保护实例默认锁定，仅可清理已失效或历史残留项。",
+                "管理本机注册的 Hikoo 后台服务项；当前活跃主服务与受保护实例默认锁定，仅可清理已失效或历史残留项。",
               )}
             </p>
             {bgServices === null ? (

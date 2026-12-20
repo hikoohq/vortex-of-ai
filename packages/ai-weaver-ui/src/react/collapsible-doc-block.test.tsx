@@ -4,9 +4,8 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { CollapsibleDocBlock } from "./collapsible-doc-block.js";
 import { ComingSoonSurface } from "./coming-soon-surface.js";
 import { Button, EmptyState } from "./controls.js";
-import { StatusBar } from "./layout.js";
 
-describe("CollapsibleDocBlock, ComingSoonSurface, Button busy, EmptyState & StatusBar shim", () => {
+describe("CollapsibleDocBlock, ComingSoonSurface, Button busy & EmptyState", () => {
   it("renders CollapsibleDocBlock collapsed by default and shows markdown when defaultOpen=true", () => {
     const collapsed = renderToStaticMarkup(
       <CollapsibleDocBlock
@@ -53,7 +52,7 @@ describe("CollapsibleDocBlock, ComingSoonSurface, Button busy, EmptyState & Stat
     assert.match(html, /既有文档原样保留/);
   });
 
-  it("keeps Button text visible alongside inline spinner while busy, renders EmptyState quick action, and keeps StatusBar zero-DOM", () => {
+  it("keeps Button text visible alongside inline spinner while busy and renders EmptyState quick action", () => {
     const busyBtn = renderToStaticMarkup(<Button busy>正在下载 42%</Button>);
     assert.match(busyBtn, /sp-button-spinner/);
     assert.match(busyBtn, /正在下载 42%/);
@@ -72,8 +71,5 @@ describe("CollapsibleDocBlock, ComingSoonSurface, Button busy, EmptyState & Stat
     );
     assert.match(empty, /立即新建/);
     assert.match(empty, /sp-button--primary/);
-
-    const statusBar = renderToStaticMarkup(<StatusBar start="16 枚书签" end="已同步" />);
-    assert.equal(statusBar, "");
   });
 });

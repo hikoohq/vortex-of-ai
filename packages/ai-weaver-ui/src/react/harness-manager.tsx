@@ -825,9 +825,15 @@ export function HarnessManagerPanel({ active = true, onChanged, focusRequest, on
     };
   };
 
+  const hasHarnesses = harnesses.length > 0;
   const actionButtons = (
     <>
-      <Button size="small" variant="primary" disabled={Boolean(busyId)} onClick={() => handleOpenScan()}>
+      <Button
+        size="small"
+        variant={hasHarnesses ? "primary" : "default"}
+        disabled={Boolean(busyId)}
+        onClick={() => handleOpenScan()}
+      >
         {tr("shared.harness.scan", "扫描本机")}
       </Button>
       <Button size="small" disabled={Boolean(busyId)} onClick={handleOpenCreate}>
@@ -857,6 +863,17 @@ export function HarnessManagerPanel({ active = true, onChanged, focusRequest, on
         onClick={() => void loadList()}
       >
         {REFRESH_ICON}
+      </Button>
+    </>
+  );
+
+  const emptyDetailActions = (
+    <>
+      <Button size="small" variant="primary" disabled={Boolean(busyId)} onClick={() => handleOpenScan()}>
+        {tr("shared.harness.scanLocal", "扫描本机安装")}
+      </Button>
+      <Button size="small" variant="quiet" disabled={Boolean(busyId)} onClick={handleOpenCreate}>
+        {tr("shared.harness.register", "手动登记")}
       </Button>
     </>
   );
@@ -966,9 +983,11 @@ export function HarnessManagerPanel({ active = true, onChanged, focusRequest, on
                 actions={
                   !harnesses.length ? (
                     <>
-                      <Button size="small" variant="primary" onClick={() => handleOpenScan()}>
-                        {tr("shared.harness.scanLocal", "扫描本机安装")}
-                      </Button>
+                      {tier === "mobile" && (
+                        <Button size="small" variant="primary" onClick={() => handleOpenScan()}>
+                          {tr("shared.harness.scanLocal", "扫描本机安装")}
+                        </Button>
+                      )}
                       {onOpenMarket && (
                         <Button size="small" data-action="open-harness-market" onClick={() => guardNavigation(onOpenMarket)}>
                           {tr("shared.market.installFromMarket", "从市场安装")}
@@ -1029,7 +1048,7 @@ export function HarnessManagerPanel({ active = true, onChanged, focusRequest, on
               nativeLoading={nativeLoading}
               nativeBusy={nativeBusy}
               isMobile={tier === "mobile"}
-              actionButtons={actionButtons}
+              actionButtons={emptyDetailActions}
               requestedSubTab={requestedSubTab}
               onBack={() => setMobileView("list")}
               onApprove={(entry) => void handleApprove(entry)}

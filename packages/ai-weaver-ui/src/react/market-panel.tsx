@@ -70,7 +70,7 @@ function BookmarkPanel({ bookmark, active, onInstalled, onViewLocal, onUninstall
   const [catalog, setCatalog] = useState<BookmarkCatalog>();
   const [selection, setSelection] = useState<MarketPin>();
   const [loading, setLoading] = useState(false);
-  const [error, setError] = useState("");
+  const [error, setError] = useState<unknown>(null);
   const [refresh, setRefresh] = useState(0);
   const [busy, setBusy] = useState(false);
   const [dirty, setDirty] = useState(false);
@@ -105,7 +105,7 @@ function BookmarkPanel({ bookmark, active, onInstalled, onViewLocal, onUninstall
     let live = true;
     loadingRef.current = true;
     setLoading(true);
-    setError("");
+    setError(null);
     const timer = window.setTimeout(async () => {
       const isManual = manualRefreshRef.current;
       manualRefreshRef.current = false;
@@ -143,7 +143,7 @@ function BookmarkPanel({ bookmark, active, onInstalled, onViewLocal, onUninstall
             // Keep the primary refresh error visible when no local cache is available.
           }
         }
-        if (!catalogRef.current) setError(message);
+        if (!catalogRef.current) setError(err);
         if (isManual) {
           toast.push({
             tone: catalogRef.current ? "warn" : "error",
@@ -237,8 +237,8 @@ function BookmarkPanel({ bookmark, active, onInstalled, onViewLocal, onUninstall
     followLatestRef.current = false;
     setSelection(undefined);
   }, []);
-  const unavailable = !bridge ? (en ? "Desktop connection unavailable." : "无法连接桌面后台服务。") : (catalog ? "" : error);
-  return <MarketCatalogList title={en ? scope.en : scope.title} catalog={catalog} quickField="category"
+  const unavailable: unknown = !bridge ? (en ? "Desktop connection unavailable." : "无法连接桌面后台服务。") : (catalog ? null : error);
+  return <MarketCatalogList title={onBack ? (en ? scope.en : scope.title) : ""} catalog={catalog} quickField="category"
     loading={loading} busy={busy} error={unavailable} selectionKey={selectKey} selectedId={selection?.id}
     actions={<>
       {onBack && <Button size="small" variant="quiet" data-action="market-back" disabled={busy} onClick={onBack}>{backLabel ?? (en ? "← Back" : "← 返回")}</Button>}

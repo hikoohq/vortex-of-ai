@@ -22,6 +22,7 @@ import {
   PageSaveBar,
   usePageDraftState,
   type PageSaveBarDirtySection,
+  type PageSaveValidationIssue,
 } from "./config-card.js";
 import { Button, EmptyState, Notice, StatusBadge, type NoticeTone, type StatusTone } from "./controls.js";
 import { UserTagEditor } from "./dual-tag-fields.js";
@@ -422,7 +423,7 @@ export function HarnessDetailPane({
         <div className="sp-harness-empty-detail">
           <EmptyState
             center
-            title={tr("shared.harness.emptyDetailTitle", "选择或登记一个 Harness")}
+            title={tr("shared.harness.emptyDetailTitle", "选择或登记一个本机 AI 引擎")}
             text={tr(
               "shared.harness.emptyDetailText",
               "点击左侧卡片查看详情与信任状态，或扫描本机已安装的 AI 工具。",
@@ -494,6 +495,20 @@ export function HarnessDetailPane({
       setSaving(false);
     }
   };
+
+  const editValidationIssues = useMemo<PageSaveValidationIssue[]>(() => {
+    if (!isDirty) return [];
+    const issues: PageSaveValidationIssue[] = [];
+    if (!formEntryPath.trim()) {
+      issues.push({
+        fieldId: `${idPrefix}-entry`,
+        label: tr("shared.harness.fieldEntryPath", "可执行入口路径"),
+        message: tr("shared.harness.errEntryRequired", "请填写可执行入口路径。"),
+        tabId: "overview",
+      });
+    }
+    return issues;
+  }, [formEntryPath, idPrefix, isDirty]);
 
   const dirtySections: PageSaveBarDirtySection[] = [];
   if (targetDirty || tagsDirty) {
@@ -968,8 +983,10 @@ export function HarnessDetailPane({
         mode="edit"
         dirty={isDirty}
         saving={saving}
-        canSave={Boolean(formEntryPath.trim() && selected.targetId.trim() && !busyId)}
+        canSave={!busyId}
         dirtySections={dirtySections}
+        validationIssues={editValidationIssues}
+        onSwitchTab={(tabId) => setSubTab(tabId as HarnessDetailSubTab)}
         saveLabel={
           entryPathChanged
             ? tr("shared.harness.saveAndTrust", "保存并信任")
@@ -1159,6 +1176,34 @@ export function HarnessCreatePane({
       setFormEntryPath(files[0]);
     }
   };
+
+  const createValidationIssues = useMemo<PageSaveValidationIssue[]>(() => {
+    const issues: PageSaveValidationIssue[] = [];
+    const targetCheck = validateHikooIdInput(formTargetId, { required: true });
+    if (!targetCheck.valid) {
+      issues.push({
+        fieldId: `${idPrefix}-target`,
+        label: tr("shared.harness.fieldAdapter", "适配引擎"),
+        message: targetCheck.message,
+      });
+    }
+    const idCheck = validateHikooIdInput(formId, { required: false, existingIds });
+    if (!idCheck.valid) {
+      issues.push({
+        fieldId: `${idPrefix}-id`,
+        label: tr("shared.harness.fieldIdShort", "登记 ID"),
+        message: idCheck.message,
+      });
+    }
+    if (!formEntryPath.trim()) {
+      issues.push({
+        fieldId: `${idPrefix}-entry`,
+        label: tr("shared.harness.fieldEntryPath", "可执行入口路径"),
+        message: tr("shared.harness.errEntryRequired", "请填写可执行入口路径。"),
+      });
+    }
+    return issues;
+  }, [existingIds, formEntryPath, formId, formTargetId, idPrefix]);
 
   const handleSubmit = async (event?: FormEvent<HTMLFormElement>) => {
     event?.preventDefault();
@@ -1377,7 +1422,7 @@ export function HarnessCreatePane({
         mode="create"
         dirty={isDirty}
         saving={saving}
-        canSave={Boolean(formTargetId.trim() && formEntryPath.trim())}
+        validationIssues={createValidationIssues}
         saveLabel={tr("shared.harness.submitRegister", "登记并信任")}
         cancelLabel={tr("shared.action.cancel", "取消")}
         onCancel={onCancel}

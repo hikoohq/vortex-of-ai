@@ -211,20 +211,6 @@
 .market-installed-meta { display: inline-flex; align-items: center; gap: 6px; min-width: 0; }
 .market-installed-meta small { color: var(--sp-ink-3); font-size: var(--sp-text-data-tiny); }
 .market-installed-actions { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 6px; max-width: 100%; min-width: 0; }
-.market-uninstall-confirm {
-  flex: 1 0 100%;
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  padding: 8px 10px;
-  border: 1px solid color-mix(in srgb, var(--sp-tone-error) 38%, var(--sp-line));
-  border-radius: var(--sp-radius-s, 4px);
-  background: var(--sp-tone-error-soft);
-  color: var(--sp-ink);
-  font-size: var(--sp-text-data-small);
-}
 .market-setup { border: 0; margin: 0; padding: 0; min-width: 0; display: grid; gap: 12px; }
 .market-setup > section { margin: 0; padding: 0; border-top: 0; }
 .market-packages, .market-changes { list-style: none; margin: 6px 0 0; padding: 0; display: grid; gap: 10px; }

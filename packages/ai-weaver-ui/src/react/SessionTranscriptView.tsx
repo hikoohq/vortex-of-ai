@@ -119,16 +119,66 @@ export function isCollapsibleToolActivityMessage(message: HarnessMessage): boole
   return hasActivity;
 }
 
-export function summarizeToolGroup(messages: readonly HarnessMessage[]): ToolGroupSummary {
+interface PartCounts {
+  readonly toolCount: number;
+  readonly completedToolCount: number;
+  readonly runningToolCount: number;
+  readonly reasoningCount: number;
+  readonly patchCount: number;
+  readonly fileCount: number;
+  readonly errorCount: number;
+  readonly toolCounts: ReadonlyArray<{ readonly name: string; readonly count: number }>;
+}
+
+function countParts(parts: Iterable<HarnessMessagePart>): PartCounts {
   let toolCount = 0;
+  let completedToolCount = 0;
+  let runningToolCount = 0;
   let reasoningCount = 0;
   let patchCount = 0;
   let fileCount = 0;
   let errorCount = 0;
   const freq = new Map<string, number>();
+
+  for (const part of parts) {
+    if (part.type === "tool") {
+      toolCount += 1;
+      const status = part.status ?? "completed";
+      if (status === "completed") completedToolCount += 1;
+      else if (status === "running" || status === "pending") runningToolCount += 1;
+      else if (status === "error") errorCount += 1;
+      const name = (part.name || "tool").trim() || "tool";
+      freq.set(name, (freq.get(name) ?? 0) + 1);
+    } else if (part.type === "reasoning") {
+      reasoningCount += 1;
+    } else if (part.type === "patch") {
+      patchCount += 1;
+    } else if (part.type === "file") {
+      fileCount += 1;
+    }
+  }
+
+  const toolCounts = [...freq.entries()]
+    .map(([name, count]) => ({ name, count }))
+    .sort((a, b) => b.count - a.count);
+
+  return {
+    toolCount,
+    completedToolCount,
+    runningToolCount,
+    reasoningCount,
+    patchCount,
+    fileCount,
+    errorCount,
+    toolCounts,
+  };
+}
+
+export function summarizeToolGroup(messages: readonly HarnessMessage[]): ToolGroupSummary {
   let firstCreatedAt: string | undefined;
   let lastCreatedAt: string | undefined;
   let modelId: string | undefined;
+  const allParts: HarnessMessagePart[] = [];
 
   for (const msg of messages) {
     if (msg.createdAt) {
@@ -136,25 +186,10 @@ export function summarizeToolGroup(messages: readonly HarnessMessage[]): ToolGro
       lastCreatedAt = msg.createdAt;
     }
     if (msg.modelId) modelId = msg.modelId;
-    for (const part of msg.parts) {
-      if (part.type === "tool") {
-        toolCount += 1;
-        if (part.status === "error") errorCount += 1;
-        const name = (part.name || "tool").trim() || "tool";
-        freq.set(name, (freq.get(name) ?? 0) + 1);
-      } else if (part.type === "reasoning") {
-        reasoningCount += 1;
-      } else if (part.type === "patch") {
-        patchCount += 1;
-      } else if (part.type === "file") {
-        fileCount += 1;
-      }
-    }
+    for (const part of msg.parts) allParts.push(part);
   }
 
-  const toolCounts = [...freq.entries()]
-    .map(([name, count]) => ({ name, count }))
-    .sort((a, b) => b.count - a.count);
+  const { toolCount, reasoningCount, patchCount, fileCount, errorCount, toolCounts } = countParts(allParts);
 
   return {
     messageCount: messages.length,
@@ -199,49 +234,14 @@ export function segmentMessageParts(parts: readonly HarnessMessagePart[]): Messa
 
   const flush = () => {
     if (run.length === 0) return;
-    let toolCount = 0;
-    let completedToolCount = 0;
-    let runningToolCount = 0;
-    let reasoningCount = 0;
-    let patchCount = 0;
-    let fileCount = 0;
-    let errorCount = 0;
-    const freq = new Map<string, number>();
+    const counted = countParts(run.map((entry) => entry.part));
 
-    for (const { part } of run) {
-      if (part.type === "tool") {
-        toolCount += 1;
-        const status = part.status ?? "completed";
-        if (status === "completed") completedToolCount += 1;
-        else if (status === "running" || status === "pending") runningToolCount += 1;
-        else if (status === "error") errorCount += 1;
-        const name = (part.name || "tool").trim() || "tool";
-        freq.set(name, (freq.get(name) ?? 0) + 1);
-      } else if (part.type === "reasoning") {
-        reasoningCount += 1;
-      } else if (part.type === "patch") {
-        patchCount += 1;
-      } else if (part.type === "file") {
-        fileCount += 1;
-      }
-    }
-
-    if (toolCount >= 2) {
-      const toolCounts = [...freq.entries()]
-        .map(([name, count]) => ({ name, count }))
-        .sort((a, b) => b.count - a.count);
+    if (counted.toolCount >= 2) {
       out.push({
         kind: "activity-group",
         startIndex: run[0]!.index,
         items: run,
-        toolCount,
-        completedToolCount,
-        runningToolCount,
-        reasoningCount,
-        patchCount,
-        fileCount,
-        errorCount,
-        toolCounts,
+        ...counted,
       });
     } else {
       for (const item of run) {

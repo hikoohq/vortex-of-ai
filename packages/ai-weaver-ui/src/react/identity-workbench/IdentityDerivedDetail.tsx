@@ -33,6 +33,7 @@ import {
   usePageDraftState,
   type LockedPreviewItem,
   type PageSaveBarDirtySection,
+  type PageSaveValidationIssue,
 } from "../config-card.js";
 import { Button, Notice, StatusBadge } from "../controls.js";
 import { MarketCategoryList, UserTagEditor } from "../dual-tag-fields.js";
@@ -784,7 +785,7 @@ export const IdentityDerivedDetail = memo(function IdentityDerivedDetail({
       : undefined;
 
   const supplyBlocked = supplyDiag?.tone === "error";
-  const canCreateClick = !avatarUploading && !supplyBlocked && !saving;
+  const canCreateClick = !avatarUploading && !saving;
   const validateBasicFields = (): boolean => {
     if (isInvalidAvatarUri(draft.avatar)) {
       toast.push({ tone: "error", text: tr("shared.identity.avatarInvalid", "头像地址格式无效。") });
@@ -853,10 +854,107 @@ export const IdentityDerivedDetail = memo(function IdentityDerivedDetail({
   );
   const pageDirty = basicDirty || toolsPromptDirty || userTagsDirty;
   const effectiveDirty = creating ? createDirty : pageDirty;
-  usePageDraftState(draft, {
+  const pageDraftState = usePageDraftState(draft, {
     entityKey: creating ? `create:${createSessionKey}` : (selected?.ref.identity ?? null),
     isEqual: () => !effectiveDirty,
   });
+
+  const validationIssues = useMemo<PageSaveValidationIssue[]>(() => {
+    if (!creating && !pageDraftState.dirty) return [];
+    const issues: PageSaveValidationIssue[] = [];
+    const basicTabId = creating ? undefined : "basic";
+    if (creating) {
+      const idCheck = validateHikooIdInput(draft.id, {
+        required: true,
+        existingIds: existingIdentityIds,
+      });
+      if (!idCheck.valid) {
+        issues.push({
+          fieldId: `${idPrefix}-id`,
+          label: tr("shared.identity.fieldId", "身份标识"),
+          message: idCheck.message,
+        });
+      }
+    }
+    if (isInvalidAvatarUri(draft.avatar)) {
+      issues.push({
+        fieldId: `${idPrefix}-avatar`,
+        label: tr("shared.identity.fieldAvatar", "头像"),
+        message: tr("shared.identity.avatarInvalid", "头像地址格式无效。"),
+        tabId: basicTabId,
+      });
+    }
+    if (requiresHarnessOnSave && !draft.harness.trim()) {
+      issues.push({
+        fieldId: `${idPrefix}-harness`,
+        label: tr("shared.identity.fieldBaseHarness", "父级基类引擎"),
+        message: tr("shared.launch.errPickBase", "请选择父级基类引擎。"),
+        tabId: basicTabId,
+      });
+    }
+    if (draft.supplyMode === "account" && !draft.accountPool && !draft.accountId.trim()) {
+      issues.push({
+        fieldId: `${idPrefix}-account`,
+        label: tr("shared.identity.fieldAccount", "官方账号"),
+        message: tr("shared.qderive.errAccount", "请选择官方账号。"),
+        tabId: basicTabId,
+      });
+    }
+    if (draft.supplyMode === "gateway" && !draft.gateway.trim()) {
+      issues.push({
+        fieldId: `${idPrefix}-gateway`,
+        label: tr("shared.identity.fieldGateway", "模型网关"),
+        message: tr("shared.qderive.errGateway", "请选择模型网关。"),
+        tabId: basicTabId,
+      });
+    }
+    if (supplyBlocked) {
+      issues.push({
+        fieldId:
+          draft.supplyMode === "gateway"
+            ? `${idPrefix}-gateway`
+            : draft.supplyMode === "account"
+              ? draft.accountPool
+                ? `${idPrefix}-account-mode-pool`
+                : `${idPrefix}-account`
+              : `${idPrefix}-harness`,
+        label: tr("shared.identity.fieldSupply", "模型供给"),
+        message:
+          supplyDiag?.text ||
+          supplyDiag?.title ||
+          tr("shared.identity.supplyBlocked", "当前供给配置不兼容，请调整后再保存。"),
+        tabId: basicTabId,
+      });
+    }
+    if (contextWindowState.invalid) {
+      issues.push({
+        fieldId: `${idPrefix}-context-window`,
+        label: tr("shared.identity.fieldContextWindow", "上下文窗口"),
+        message: tr("shared.identity.contextWindowInvalid", "请输入正整数 token 数（如 200000 或 1M），或留空继承默认。"),
+        tabId: basicTabId,
+      });
+    }
+    return issues;
+  }, [
+    contextWindowState.invalid,
+    creating,
+    draft.accountId,
+    draft.accountPool,
+    draft.avatar,
+    draft.gateway,
+    draft.harness,
+    draft.id,
+    draft.supplyMode,
+    existingIdentityIds,
+    idPrefix,
+    locale,
+    pageDraftState.dirty,
+    requiresHarnessOnSave,
+    supplyBlocked,
+    supplyDiag?.text,
+    supplyDiag?.title,
+  ]);
+  const basicIssueCount = creating ? 0 : validationIssues.filter((issue) => issue.tabId === "basic").length;
 
   const handlePageSave = () => {
     if (avatarUploading || saving) return;
@@ -2287,7 +2385,12 @@ export const IdentityDerivedDetail = memo(function IdentityDerivedDetail({
                 value={effectiveSubTab}
                 onChange={setSubTab}
                 items={[
-                  { id: "basic", label: tr("shared.identity.tabBasicOverride", "基本与覆写"), dirty: basicDirty || userTagsDirty },
+                  {
+                    id: "basic",
+                    label: tr("shared.identity.tabBasicOverride", "基本与覆写"),
+                    dirty: basicDirty || userTagsDirty,
+                    ...(basicIssueCount > 0 ? { badge: basicIssueCount, badgeTone: "error" as const } : {}),
+                  },
                   {
                     id: "toolsPrompt",
                     label: tr("shared.identity.tabToolsPrompt", "工具组合与提示词"),
@@ -2498,9 +2601,11 @@ export const IdentityDerivedDetail = memo(function IdentityDerivedDetail({
       {creating ? (
         <PageSaveBar
           mode="create"
-          dirty={createDirty}
+          dirty={pageDraftState.dirty}
           saving={saving}
-          canSave={canCreateClick}
+          canSave={!avatarUploading && !saving}
+          validationIssues={validationIssues}
+          changeToken={pageDraftState.changeToken}
           saveLabel={tr("shared.identity.createSubmit", "创建派生身份")}
           cancelLabel={tr("shared.feedback.cancel", "取消")}
           onCancel={onCancelCreate}
@@ -2510,11 +2615,13 @@ export const IdentityDerivedDetail = memo(function IdentityDerivedDetail({
         selected && (
           <PageSaveBar
             mode="edit"
-            dirty={pageDirty}
+            dirty={pageDraftState.dirty}
             saving={saving}
-            canSave={!avatarUploading && !supplyBlocked && !saving}
+            canSave={!avatarUploading && !saving}
             dirtySections={dirtySections}
-            changeToken={draftChangeToken}
+            validationIssues={validationIssues}
+            onSwitchTab={(tabId) => setSubTab(tabId as DerivedSubTab)}
+            changeToken={draftChangeToken ?? pageDraftState.changeToken}
             onSave={handlePageSave}
             onReset={handlePageReset}
           />
