@@ -1,10 +1,11 @@
 import { randomUUID } from "node:crypto";
 import { appendFile, chmod, lstat, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { classifyQuotaConsumptionWindow, normalizeModelFamilyBucket, QUOTA_AUTO_REFRESH_OFFLINE_MS, USAGE_RETENTION_DAYS,
+import { classifyQuotaConsumptionWindow, DEFAULT_QUOTA_TOKEN_WEIGHTS, normalizeModelFamilyBucket, QUOTA_AUTO_REFRESH_OFFLINE_MS,
+  resolveQuotaTierWeightProfile, USAGE_RETENTION_DAYS,
   type CustomModelPriceRule, type QuotaConsumptionAttributionMode,
   type QuotaConsumptionWindowSummary, type QuotaWindow, type RowQuotaConsumptionSummary, type RuntimeTurnUsageRecord,
-  type UnifiedQuotaSnapshot, type UnifiedUsageGroupBy, type UnifiedUsageQuery } from "@hikoo-core/ai-law-contracts";
+  type UnifiedQuotaSnapshot, type UnifiedUsageGroupBy, type UnifiedUsageQuery, type UsageModelPrice } from "@hikoo-core/ai-law-contracts";
 import { configDigest } from "@hikoo-core/ai-scroll-spec";
 import { SerialQueue, z } from "@hikoo-core/ai-tide-core";
 import { priceUsageTokens } from "./usage-merge.js";
@@ -45,6 +46,7 @@ interface ActiveQuotaTurn {
 }
 interface PendingConsumption {
   observation: Observation;
+  windowBucket?: string;
   scopeBucket?: string;
   sourceRecordId?: string;
   from: number;
@@ -68,7 +70,7 @@ function usedPercent(window: QuotaWindow) {
 }
 
 const windowId = (window: QuotaWindow) => JSON.stringify([window.key, window.bucket]);
-function observedDeltas(prev: UnifiedQuotaSnapshot, next: UnifiedQuotaSnapshot): Observation[] {
+function observedDeltas(prev: UnifiedQuotaSnapshot, next: UnifiedQuotaSnapshot): Array<{ observation: Observation; windowBucket?: string }> {
   const { scope, scopeId, accountFingerprint, checkedAt: ts } = next;
   const fromTs = prev.checkedAt;
   if (scope === "gateway" || scope !== prev.scope || scopeId !== prev.scopeId || prev.bucket !== next.bucket ||
@@ -78,15 +80,19 @@ function observedDeltas(prev: UnifiedQuotaSnapshot, next: UnifiedQuotaSnapshot):
     const before = prior.get(windowId(window)), windowKind = classifyQuotaConsumptionWindow(window, next.source);
     if (!before || !windowKind || classifyQuotaConsumptionWindow(before, prev.source) !== windowKind) return [];
     const prevReset = Date.parse(before.resetsAt ?? ""), nextReset = Date.parse(window.resetsAt ?? "");
-    if (prevReset <= Date.parse(ts) || Math.abs(nextReset - prevReset) > MAX_RESET_DRIFT_MS) return [];
+    if (!Number.isFinite(prevReset) || !Number.isFinite(nextReset) ||
+        prevReset <= Date.parse(ts) || nextReset <= Date.parse(ts) || Math.abs(nextReset - prevReset) > MAX_RESET_DRIFT_MS) return [];
     const prevUsedPercent = usedPercent(before), nextUsedPercent = usedPercent(window);
     if (prevUsedPercent === undefined || nextUsedPercent === undefined || nextUsedPercent <= prevUsedPercent) return [];
     const bucket = window.bucket ?? next.bucket;
     return [{
-      id: configDigest([scope, scopeId, next.bucket, accountFingerprint, windowId(window), ts, fromTs]),
-      ts, fromTs, scope, scopeId, bucket, accountFingerprint, windowKey: window.key, windowKind,
-      windowLabel: safeUsageText(window.label), resetsAt: window.resetsAt,
-      deltaPercent: nextUsedPercent - prevUsedPercent, prevUsedPercent, nextUsedPercent,
+      windowBucket: window.bucket,
+      observation: {
+        id: configDigest([scope, scopeId, next.bucket, accountFingerprint, windowId(window), ts, fromTs]),
+        ts, fromTs, scope, scopeId, bucket, accountFingerprint, windowKey: window.key, windowKind,
+        windowLabel: safeUsageText(window.label), resetsAt: window.resetsAt,
+        deltaPercent: nextUsedPercent - prevUsedPercent, prevUsedPercent, nextUsedPercent,
+      },
     }];
   });
 }
@@ -101,6 +107,14 @@ const entityKey = ({ workspaceId, memberId, secretaryId, recordId }: RuntimeTurn
   workspaceId && memberId ? JSON.stringify([workspaceId, memberId]) : JSON.stringify([secretaryId, recordId]);
 const isTrackedTurn = (turn: RuntimeTurnUsageRecord, active: ActiveQuotaTurn) =>
   turn.messageId === active.messageId && (active.recordId === undefined || turn.recordId === active.recordId);
+
+function weightedTokens(turn: RuntimeTurnUsageRecord, weights: Readonly<UsageModelPrice>): number {
+  const reads = turn.cacheReadTokens ?? 0;
+  const writes = turn.cacheWriteTokens ?? 0;
+  const fresh = Math.max(0, turn.inputTokens - reads - writes);
+  return fresh * weights.inputPerM + turn.outputTokens * weights.outputPerM +
+    reads * weights.cacheReadPerM + writes * weights.cacheWritePerM;
+}
 
 async function attribute(
   observation: Observation, turns: readonly RuntimeTurnUsageRecord[],
@@ -131,19 +145,26 @@ async function attribute(
 
   const rules = await pricingRules();
   const weighted = [...groups.values()].map(({ dimensions, turns }) => {
-    let cost = 0, tokens = 0, priced = true;
+    let cost = 0, baseTokens = 0, tierTokens = 0, priced = true, tiered = true;
     for (const turn of turns) {
       const nativeCost = dimensions.source === "native" ? turn.estimatedCostUsd : undefined;
       const { estimatedCostUsd } = priceUsageTokens({ ...turn, nativeCost }, rules);
       priced &&= estimatedCostUsd !== null;
       cost += estimatedCostUsd ?? 0;
-      tokens += turn.inputTokens + turn.outputTokens;
+      baseTokens += weightedTokens(turn, DEFAULT_QUOTA_TOKEN_WEIGHTS);
+      const tierProfile = resolveQuotaTierWeightProfile(turn.model, undefined, {
+        gatewayId: turn.gatewayId, customRules: rules,
+      });
+      tiered &&= tierProfile !== undefined;
+      if (tierProfile) tierTokens += weightedTokens(turn, tierProfile);
     }
-    return { dimensions, cost, tokens, priced };
+    return { dimensions, cost, baseTokens, tierTokens, priced, tiered };
   });
   const totalCost = weighted.reduce((sum, row) => sum + row.cost, 0);
   const useCost = totalCost > 0 && weighted.every(row => row.priced);
-  const total = useCost ? totalCost : weighted.reduce((sum, row) => sum + row.tokens, 0);
+  const totalTierTokens = weighted.reduce((sum, row) => sum + row.tierTokens, 0);
+  const useTierTokens = !useCost && totalTierTokens > 0 && weighted.every(row => row.tiered);
+  const total = useCost ? totalCost : useTierTokens ? totalTierTokens : weighted.reduce((sum, row) => sum + row.baseTokens, 0);
   const exact = !unsettled && new Set(turns.map(entityKey)).size === 1;
   if (total === 0) {
     if (!exact) return { ...observation, attributionMode: "unattributed", shares: [] };
@@ -155,8 +176,8 @@ async function attribute(
   }
   return {
     ...observation, attributionMode: exact ? "exact" : "apportioned",
-    shares: weighted.flatMap(({ dimensions, cost, tokens }) => {
-      const weightRatio = (useCost ? cost : tokens) / total;
+    shares: weighted.flatMap(({ dimensions, cost, baseTokens, tierTokens }) => {
+      const weightRatio = (useCost ? cost : useTierTokens ? tierTokens : baseTokens) / total;
       return weightRatio > 0 ? [{ ...dimensions, deltaPercent: deltaPercent * weightRatio,
         weightRatio, weightBasis: useCost ? "cost" : "tokens" }] : [];
     }),
@@ -202,16 +223,16 @@ export class QuotaConsumptionStore {
     const observations = observedDeltas(prev, next);
     if (!observations.length) return Promise.resolve();
     const now = new Date(), from = Date.parse(prev.checkedAt), to = Date.parse(next.checkedAt);
-    const active = this.services.activeTurns?.(observations[0]!) ?? [];
+    const active = this.services.activeTurns?.(observations[0]!.observation) ?? [];
     const turnsInFlight = active.filter(turn => turn.startedAt <= to &&
-      (turn.endedAt === undefined || turn.endedAt > to || turn.awaitingUsage));
+      (turn.endedAt === undefined || turn.endedAt > to || (turn.awaitingUsage && turn.endedAt > from)));
     return this.queue.run(async () => {
       this.prunePending(now.getTime());
       if (to < now.getTime() - RETENTION_MS) return;
       const pending: PendingConsumption[] = [];
-      for (const observation of observations) {
+      for (const { observation, windowBucket } of observations) {
         if (this.records.has(observation.id) || this.pending.has(observation.id)) continue;
-        const entry = { observation, scopeBucket: next.bucket, sourceRecordId, from, to, turnsInFlight,
+        const entry = { observation, windowBucket, scopeBucket: next.bucket, sourceRecordId, from, to, turnsInFlight,
           expiresAt: now.getTime() + QUOTA_AUTO_REFRESH_OFFLINE_MS, lateTurns: new Set<string>() };
         this.pending.set(observation.id, entry);
         pending.push(entry);
@@ -234,7 +255,7 @@ export class QuotaConsumptionStore {
   private prunePending(now: number) {
     for (const [id, entry] of this.pending) {
       if (entry.expiresAt > now || this.services.activeTurns?.(entry.observation).some(turn =>
-        turn.endedAt === undefined && (turn.startedAt <= entry.to ||
+        (turn.endedAt === undefined || turn.awaitingUsage) && (turn.startedAt <= entry.to ||
           entry.sourceRecordId !== undefined && turn.recordId === entry.sourceRecordId))) continue;
       this.pending.delete(id);
     }
@@ -248,20 +269,43 @@ export class QuotaConsumptionStore {
     const turns = await this.services.turns(now);
     let rules: ReturnType<NonNullable<ConsumptionServices["pricingRules"]>> | undefined;
     const pricingRules = () => rules ??= this.services.pricingRules?.() ?? Promise.resolve(undefined);
-    const settled = await Promise.all(pending.map(async ({ observation, scopeBucket, sourceRecordId, from, to, turnsInFlight, lateTurns }) => {
+    const bucketCache = new Map<string, Promise<readonly string[] | undefined>>();
+    const lookupBuckets = (targetId: string, model: string) => {
+      if (!this.services.modelBuckets) return Promise.resolve(undefined);
+      const key = `${targetId}\0${model}`;
+      let pendingLookup = bucketCache.get(key);
+      if (!pendingLookup) {
+        pendingLookup = this.services.modelBuckets(targetId, model);
+        bucketCache.set(key, pendingLookup);
+      }
+      return pendingLookup;
+    };
+    const settled = await Promise.all(pending.map(async ({ observation, windowBucket, scopeBucket, sourceRecordId, from, to, turnsInFlight, lateTurns }) => {
       const relevant = turns.filter(turn => {
         if (!inPool(turn, observation)) return false;
         const ended = Date.parse(turn.ts);
         return ended > from && (ended <= to || lateTurns.has(turn.id) || Date.parse(turn.startedAt) <= to &&
           (sourceRecordId === turn.recordId || turnsInFlight.some(active => isTrackedTurn(turn, active))));
       });
-      const modelBuckets = new Set([observation.bucket, scopeBucket].filter(value => value !== undefined));
-      const matching = modelBuckets.size ? (await Promise.all(relevant.map(async turn => {
+      const hasBucketFilter = windowBucket !== undefined || scopeBucket !== undefined;
+      const matching = hasBucketFilter ? (await Promise.all(relevant.map(async turn => {
         const model = turn.model.toLowerCase();
-        const declared = await this.services.modelBuckets?.(turn.targetId, model);
-        const keys = new Set([...model.split(/[^a-z0-9]+/), normalizeModelFamilyBucket(model), ...(declared ?? [])]);
-        if (model === "(unknown)") keys.add(turn.quotaScope?.bucket);
-        return [...modelBuckets].every(key => keys.has(key)) ? turn : undefined;
+        const declared = await lookupBuckets(turn.targetId, model);
+        const heuristicKeys = () => {
+          const keys = new Set<string | undefined>([...model.split(/[^a-z0-9]+/), normalizeModelFamilyBucket(model)]);
+          if (model === "(unknown)") keys.add(turn.quotaScope?.bucket);
+          return keys;
+        };
+        if (scopeBucket !== undefined) {
+          const keys = heuristicKeys();
+          for (const bucket of declared ?? []) keys.add(bucket);
+          if (!keys.has(scopeBucket)) return undefined;
+        }
+        if (windowBucket !== undefined) {
+          const matchesWindow = declared?.length ? declared.includes(windowBucket) : heuristicKeys().has(windowBucket);
+          if (!matchesWindow) return undefined;
+        }
+        return turn;
       }))).filter(turn => turn !== undefined) : relevant;
       // The pool can contain work whose usage has not arrived by the sampling time.
       const unsettled = turnsInFlight.some(active => !relevant.some(turn => isTrackedTurn(turn, active))) ||

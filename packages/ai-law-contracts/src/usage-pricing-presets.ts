@@ -134,3 +134,61 @@ export function computeEquivalentApiCost(
     cacheSavedUsd: (hasCacheRead ?? cacheReadTokens !== undefined) ? reads * Math.max(0, inputPerM - cacheReadPerM) / 1e6 : null,
   };
 }
+
+// Dimensionless relative weights for apportioning quota deltas when USD pricing is unavailable.
+export const DEFAULT_QUOTA_TOKEN_WEIGHTS: Readonly<UsageModelPrice> = price(1, 5, 0.1, 1.25);
+
+const QUOTA_TIER_WEIGHT_PROFILES = {
+  claudeOpus: price(5, 25, 0.5, 6.25),
+  claudeSonnet: price(3, 15, 0.3, 3.75),
+  claudeHaiku: price(1, 5, 0.1, 1.25),
+  geminiLite: price(0.25, 1.5, 0.025, 0.25),
+  geminiFlash: price(0.5, 3, 0.05, 0.5),
+  geminiFlagship: price(2, 12, 0.2, 2),
+  openaiNano: price(0.05, 0.4, 0.005, 0.05),
+  openaiMini: price(0.25, 2, 0.025, 0.25),
+  openaiFlagship: price(1.25, 10, 0.125, 1.25),
+} as const;
+
+export function resolveQuotaTierWeightProfile(
+  model?: string,
+  upstreamModel?: string,
+  options?: { gatewayId?: string; isLocalFree?: boolean; customRules?: readonly CustomModelPriceRule[] },
+): UsageModelPrice | undefined {
+  const effective = resolveEffectiveModelPrice({
+    model,
+    upstreamModel,
+    gatewayId: options?.gatewayId,
+    isLocalFree: options?.isLocalFree,
+  }, options?.customRules);
+  if (effective.price && effective.priceSource !== "ollama-free") {
+    const { inputPerM, outputPerM, cacheReadPerM, cacheWritePerM } = effective.price;
+    return price(inputPerM, outputPerM, cacheReadPerM, cacheWritePerM);
+  }
+  if (effective.priceSource === "ollama-free") return undefined;
+  for (const candidate of [model, upstreamModel]) {
+    const name = modelKey(candidate)?.split("/").at(-1);
+    if (!name) continue;
+    const normalized = versionKey(name.replace(/\[1m\]$/i, ""));
+    if (normalized.startsWith("claude-")) {
+      if (/(?:^|[^a-z0-9])opus(?:$|[^a-z0-9])/.test(normalized)) return QUOTA_TIER_WEIGHT_PROFILES.claudeOpus;
+      if (/(?:^|[^a-z0-9])sonnet(?:$|[^a-z0-9])/.test(normalized)) return QUOTA_TIER_WEIGHT_PROFILES.claudeSonnet;
+      if (/(?:^|[^a-z0-9])haiku(?:$|[^a-z0-9])/.test(normalized)) return QUOTA_TIER_WEIGHT_PROFILES.claudeHaiku;
+      continue;
+    }
+    if (normalized.startsWith("gemini-")) {
+      if (/(?:^|[^a-z0-9])(?:helium|flash-lite|lite)(?:$|[^a-z0-9])/.test(normalized)) return QUOTA_TIER_WEIGHT_PROFILES.geminiLite;
+      if (/(?:^|[^a-z0-9])flash(?:$|[^a-z0-9])/.test(normalized)) return QUOTA_TIER_WEIGHT_PROFILES.geminiFlash;
+      if (/(?:^|[^a-z0-9])(?:neon|carbon|hydrogen|argon|pro|ultra)(?:$|[^a-z0-9])/.test(normalized)) return QUOTA_TIER_WEIGHT_PROFILES.geminiFlagship;
+      continue;
+    }
+    if (normalized.startsWith("gpt-")) {
+      if (/(?:^|[^a-z0-9])nano(?:$|[^a-z0-9])/.test(normalized)) return QUOTA_TIER_WEIGHT_PROFILES.openaiNano;
+      if (/(?:^|[^a-z0-9])mini(?:$|[^a-z0-9])/.test(normalized)) return QUOTA_TIER_WEIGHT_PROFILES.openaiMini;
+      if (/^gpt-(?:[5-9]|\d{2})/.test(normalized)) return QUOTA_TIER_WEIGHT_PROFILES.openaiFlagship;
+      continue;
+    }
+    if (normalized.startsWith("codex")) return QUOTA_TIER_WEIGHT_PROFILES.openaiFlagship;
+  }
+  return undefined;
+}

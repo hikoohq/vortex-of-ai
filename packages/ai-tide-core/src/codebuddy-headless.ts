@@ -32,6 +32,49 @@ type OwnedChild = Awaited<ReturnType<typeof spawnOwned>>;
 const KEY_ENV = "HIKOO_CODEBUDDY_GATEWAY_KEY";
 const ALLOWED_PROTOCOLS = new Set<GatewayProtocol>(["openai-chat", "openai-responses"]);
 
+type ParsedRawUsage = { input: number; output: number; cacheRead?: number; cacheWrite?: number };
+const validUsageCount = (value: unknown): number | undefined =>
+  typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : undefined;
+
+function parseRawUsage(raw: unknown): ParsedRawUsage | undefined {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+  const rec = raw as Record<string, unknown>;
+  const input = validUsageCount(rec.input_tokens), output = validUsageCount(rec.output_tokens);
+  if (input === undefined || output === undefined) return undefined;
+  return { input, output, cacheRead: validUsageCount(rec.cache_read_input_tokens), cacheWrite: validUsageCount(rec.cache_creation_input_tokens) };
+}
+
+function summarizeHeadlessUsage(
+  source: string,
+  resultUsage: ParsedRawUsage | undefined,
+  stepUsages: ReadonlyMap<string, ParsedRawUsage>,
+  seenIds: ReadonlySet<string>,
+) {
+  const ids = seenIds.size ? { responseIds: [...seenIds] } : undefined;
+  const build = (input: number, output: number, cachedInputTokens?: number, cacheWriteInputTokens?: number) => {
+    const inputTokens = input + (cachedInputTokens ?? 0) + (cacheWriteInputTokens ?? 0);
+    return { source, inputTokens, outputTokens: output, cachedInputTokens, cacheWriteInputTokens, totalTokens: inputTokens + output, ...ids };
+  };
+  let fromSteps: ReturnType<typeof build> | undefined;
+  if (stepUsages.size) {
+    let input = 0, output = 0, cacheRead = 0, cacheWrite = 0, hasRead = false, hasWrite = false;
+    for (const step of stepUsages.values()) {
+      input += step.input; output += step.output;
+      if (step.cacheRead !== undefined) { hasRead = true; cacheRead += step.cacheRead; }
+      if (step.cacheWrite !== undefined) { hasWrite = true; cacheWrite += step.cacheWrite; }
+    }
+    fromSteps = build(input, output, hasRead ? cacheRead : undefined, hasWrite ? cacheWrite : undefined);
+  }
+  const fromResult = resultUsage
+    ? build(resultUsage.input, resultUsage.output, resultUsage.cacheRead, resultUsage.cacheWrite)
+    : undefined;
+  if (!fromResult) return fromSteps;
+  if (!fromSteps) return fromResult;
+  if (fromSteps.totalTokens !== fromResult.totalTokens) return fromSteps.totalTokens > fromResult.totalTokens ? fromSteps : fromResult;
+  const cacheFields = (u: ReturnType<typeof build>) => Number(u.cachedInputTokens !== undefined) + Number(u.cacheWriteInputTokens !== undefined);
+  return cacheFields(fromSteps) > cacheFields(fromResult) ? fromSteps : fromResult;
+}
+
 function modelsJsonEndpointUrl(baseUrl: string, protocol: GatewayProtocol): string {
   const versioned = gatewayBaseUrl(baseUrl, true).replace(/\/+$/, "");
   return protocol === "openai-responses" ? `${versioned}/responses` : `${versioned}/chat/completions`;
@@ -358,7 +401,10 @@ export async function openCodebuddyHeadlessSession(input: CodebuddyHeadlessSessi
       let resultText: string | undefined;
       let isError = false;
       let servedModel: string | undefined;
-      let usageObj: Record<string, unknown> | undefined;
+      const stepUsages = new Map<string, ParsedRawUsage>();
+      const seenIds = new Set<string>();
+      let anonStep = 0;
+      let resultUsage: ParsedRawUsage | undefined;
 
       const handleLine = (line: string) => {
         const trimmed = line.trim();
@@ -369,7 +415,18 @@ export async function openCodebuddyHeadlessSession(input: CodebuddyHeadlessSessi
         if (evt.type === "assistant" && evt.message && typeof evt.message === "object") {
           const msg = evt.message as Record<string, unknown>;
           if (typeof msg.model === "string") servedModel = msg.model;
-          if (msg.usage && typeof msg.usage === "object") usageObj = msg.usage as Record<string, unknown>;
+          const msgId = typeof msg.id === "string" && msg.id.trim() ? msg.id.trim() : undefined;
+          if (msgId) seenIds.add(msgId);
+          const parsed = parseRawUsage(msg.usage);
+          if (parsed) {
+            const key = msgId ?? `__anon__${++anonStep}`;
+            const prev = stepUsages.get(key);
+            stepUsages.set(key, {
+              input: parsed.input, output: parsed.output,
+              cacheRead: parsed.cacheRead ?? prev?.cacheRead,
+              cacheWrite: parsed.cacheWrite ?? prev?.cacheWrite,
+            });
+          }
           if (Array.isArray(msg.content)) {
             for (const block of msg.content) {
               if (!block || typeof block !== "object") continue;
@@ -385,11 +442,12 @@ export async function openCodebuddyHeadlessSession(input: CodebuddyHeadlessSessi
         } else if (evt.type === "result") {
           if (evt.is_error === true || evt.subtype === "error_during_execution") isError = true;
           if (typeof evt.result === "string") resultText = evt.result;
-          if (evt.usage && typeof evt.usage === "object") usageObj = evt.usage as Record<string, unknown>;
+          const parsed = parseRawUsage(evt.usage);
+          if (parsed) resultUsage = parsed;
         }
       };
 
-      const exitCode = await new Promise<number | null>((resolveExit) => {
+      const exitPromise = new Promise<number | null>((resolveExit) => {
         child.stdout?.setEncoding("utf8");
         child.stdout?.on("data", (chunk: string) => {
           buffer += chunk;
@@ -407,21 +465,35 @@ export async function openCodebuddyHeadlessSession(input: CodebuddyHeadlessSessi
           resolveExit(code);
         });
       });
+      if (closed || sendOptions?.signal?.aborted) {
+        void stopOwned(child);
+      }
+      const exitCode = await exitPromise;
 
       sendOptions?.signal?.removeEventListener("abort", onAbort);
-      activeChild = undefined;
+      if (activeChild === child) activeChild = undefined;
       state = closed ? "exited" : "idle";
 
+      const turnUsage = summarizeHeadlessUsage(`${targetId}:stream-json`, resultUsage, stepUsages, seenIds);
       const finalText = (resultText ?? assistantText).trim();
-      if (isError || (exitCode !== 0 && !finalText)) {
-        const errorMessage = finalText || stderr.trim() || `${targetId} headless turn failed (exit ${exitCode ?? "signal"}).`;
-        emit({ type: "turn-failed", messageId, error: errorMessage });
+      if (isError || closed || Boolean(sendOptions?.signal?.aborted) || exitCode !== 0) {
+        const errorMessage = (isError ? finalText : "") || stderr.trim() || `${targetId} headless turn failed (exit ${exitCode ?? "signal"}).`;
+        emit({
+          type: "turn-failed",
+          messageId,
+          error: errorMessage,
+          ...(nativeSessionId ? { nativeSessionId } : {}),
+          ...(servedModel ? { servedModel } : {}),
+          ...(turnUsage ? { turnUsage } : {}),
+        });
         return {
           messageId,
           nativeSessionId: nativeSessionId ?? id,
           accepted: true,
           complete: false,
+          ...(servedModel ? { servedModel } : {}),
           error: errorMessage,
+          ...(turnUsage ? { turnUsage } : {}),
         };
       }
       if (!assistantText && finalText) emit({ type: "text-delta", messageId, delta: finalText });
@@ -433,16 +505,6 @@ export async function openCodebuddyHeadlessSession(input: CodebuddyHeadlessSessi
         parts: [{ type: "text", text: finalText }],
       };
       transcript.push(assistantMessage);
-      const cachedInputTokens = typeof usageObj?.cache_read_input_tokens === "number" ? usageObj.cache_read_input_tokens : undefined;
-      const cacheWriteInputTokens = typeof usageObj?.cache_creation_input_tokens === "number" ? usageObj.cache_creation_input_tokens : undefined;
-      const inputTokens = typeof usageObj?.input_tokens === "number"
-        ? usageObj.input_tokens + (cachedInputTokens ?? 0) + (cacheWriteInputTokens ?? 0) : undefined;
-      const outputTokens = typeof usageObj?.output_tokens === "number" ? usageObj.output_tokens : undefined;
-      const turnUsage = usageObj ? {
-        source: `${targetId}:stream-json`,
-        inputTokens, outputTokens, cachedInputTokens, cacheWriteInputTokens,
-        totalTokens: inputTokens === undefined || outputTokens === undefined ? undefined : inputTokens + outputTokens,
-      } : undefined;
       const result: HarnessTurnResult = {
         messageId,
         nativeSessionId: nativeSessionId ?? id,

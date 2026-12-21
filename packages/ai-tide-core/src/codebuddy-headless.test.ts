@@ -1,8 +1,9 @@
 import * as assert from "node:assert/strict";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
+import type { HarnessTurnEvent } from "@hikoo-core/ai-law-contracts";
 import { configureModelsJsonGateway, openCodebuddyHeadlessSession } from "./codebuddy-headless.js";
 
 test("CodeBuddy models.json uses configured token limits for gateway setup and headless launches", async t => {
@@ -65,4 +66,89 @@ test("CodeBuddy headless reports only the native session file under its gateway 
     await writeFile(file, "仍在磁盘\n");
   } finally { await session.close(); }
   assert.equal(await session.fileSize!(), null);
+});
+
+test("CodeBuddy headless preserves turnUsage and responseIds across ok, error, multi-step, and anonymous exits", async t => {
+  const dir = await mkdtemp(join(tmpdir(), "codebuddy-usage-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const profile = join(dir, "profile"), script = join(dir, "fake-cli.mjs"), launcher = join(dir, "fake-cli.sh");
+  await writeFile(script, [
+    "const mode = process.env.FAKE_CODEBUDDY_MODE;",
+    "if (mode === 'is-error') {",
+    "  console.log(JSON.stringify({ type: 'assistant', session_id: 'cb-err', message: { id: 'e1', model: 'glm-4.6', usage: { input_tokens: 100, output_tokens: 25 }, content: [] } }));",
+    "  console.log(JSON.stringify({ type: 'result', is_error: true, result: 'Tool failed', usage: { input_tokens: 100, cache_read_input_tokens: 40, cache_creation_input_tokens: 10, output_tokens: 25 } }));",
+    "} else if (mode === 'multi-exit1') {",
+    "  console.log(JSON.stringify({ type: 'assistant', session_id: 'cb-m', message: { id: 'm1', model: 'glm-4.6', usage: { input_tokens: 100, cache_read_input_tokens: 8, output_tokens: 2 }, content: [{ type: 'text', text: 'partial' }] } }));",
+    "  console.log(JSON.stringify({ type: 'assistant', session_id: 'cb-m', message: { id: 'm2', model: 'glm-4.6', usage: { input_tokens: 10, output_tokens: 1 }, content: [] } }));",
+    "  process.exit(1);",
+    "} else if (mode === 'anon-multi') {",
+    "  console.log(JSON.stringify({ type: 'assistant', session_id: 'cb-a', message: { model: 'glm-4.6', usage: { input_tokens: 50, output_tokens: 10 }, content: [] } }));",
+    "  console.log(JSON.stringify({ type: 'assistant', session_id: 'cb-a', message: { model: 'glm-4.6', usage: { input_tokens: 20, output_tokens: 5 }, content: [] } }));",
+    "  process.exit(1);",
+    "} else if (mode === 'empty-result') {",
+    "  console.log(JSON.stringify({ type: 'assistant', session_id: 'cb-e', message: { id: 'm1', model: 'glm-4.6', usage: { input_tokens: 100, cache_read_input_tokens: 8, output_tokens: 2 }, content: [] } }));",
+    "  console.log(JSON.stringify({ type: 'result', is_error: true, result: 'Failed', usage: {} }));",
+    "} else if (mode === 'result-missing-cache') {",
+    "  console.log(JSON.stringify({ type: 'assistant', session_id: 'cb-c', message: { id: 'a', model: 'glm-4.6', usage: { input_tokens: 100, cache_creation_input_tokens: 8, output_tokens: 2 }, content: [] } }));",
+    "  console.log(JSON.stringify({ type: 'result', is_error: true, result: 'Failed', usage: { input_tokens: 100, output_tokens: 2 } }));",
+    "} else if (mode === 'same-id-refresh') {",
+    "  console.log(JSON.stringify({ type: 'assistant', session_id: 'cb-r', message: { id: 'a', model: 'glm-4.6', usage: { input_tokens: 100, cache_creation_input_tokens: 8, output_tokens: 2 }, content: [] } }));",
+    "  console.log(JSON.stringify({ type: 'assistant', session_id: 'cb-r', message: { id: 'a', model: 'glm-4.6', usage: { input_tokens: 100, output_tokens: 2 }, content: [] } }));",
+    "  process.exit(1);",
+    "} else if (mode === 'empty-assistant-usage') {",
+    "  console.log(JSON.stringify({ type: 'assistant', session_id: 'cb-u', message: { id: 'a', model: 'glm-4.6', usage: {}, content: [{ type: 'text', text: 'ok' }] } }));",
+    "  console.log(JSON.stringify({ type: 'result', result: 'ok', usage: { input_tokens: 20, output_tokens: 5 } }));",
+    "} else {",
+    "  console.log(JSON.stringify({ type: 'assistant', session_id: 'cb-ok', message: { id: 'ok-1', model: 'glm-4.6', usage: { input_tokens: 20, output_tokens: 5 }, content: [{ type: 'text', text: 'done' }] } }));",
+    "  console.log(JSON.stringify({ type: 'result', result: 'done', usage: { input_tokens: 20, output_tokens: 5 } }));",
+    "}",
+  ].join("\n"));
+  await writeFile(launcher, `#!/bin/sh\nexec ${JSON.stringify(process.execPath)} ${JSON.stringify(script)} "$@"\n`);
+  await chmod(launcher, 0o755);
+
+  const runMode = async (mode: string) => {
+    const events: HarnessTurnEvent[] = [];
+    const session = await openCodebuddyHeadlessSession({
+      targetId: "codebuddy", entryPath: launcher, profileDir: profile, configEnvKey: "CODEBUDDY_CONFIG_DIR",
+      extraEnv: { FAKE_CODEBUDDY_MODE: mode },
+      sessionOptions: { action: "new", entryPath: launcher, cwd: dir, model: "glm-4.6" },
+      endpoint: { baseUrl: "http://127.0.0.1:1", apiKey: "fixture", defaultModelId: "glm-4.6" },
+    });
+    session.onEvent(e => events.push(e));
+    try { return { result: await session.send("hi", { messageId: `msg-${mode}` }), events }; }
+    finally { await session.close(); }
+  };
+
+  const errRes = await runMode("is-error");
+  assert.deepEqual([errRes.result.accepted, errRes.result.complete, errRes.result.observedModel, errRes.result.servedModel], [true, false, undefined, "glm-4.6"]);
+  assert.deepEqual(errRes.result.turnUsage, {
+    source: "codebuddy:stream-json", inputTokens: 150, outputTokens: 25, cachedInputTokens: 40, cacheWriteInputTokens: 10, totalTokens: 175, responseIds: ["e1"],
+  });
+  const errEvt = errRes.events.find(e => e.type === "turn-failed");
+  assert.equal(errEvt?.type === "turn-failed" && !("observedModel" in errEvt), true);
+  assert.deepEqual(errEvt?.type === "turn-failed" ? errEvt.turnUsage : undefined, errRes.result.turnUsage);
+
+  const okRes = await runMode("ok");
+  assert.deepEqual([okRes.result.complete, okRes.result.observedModel, okRes.result.turnUsage?.totalTokens, okRes.result.turnUsage?.responseIds], [true, "glm-4.6", 25, ["ok-1"]]);
+
+  const multiRes = await runMode("multi-exit1");
+  assert.equal(multiRes.result.complete, false);
+  assert.equal(multiRes.result.observedModel, undefined);
+  assert.ok(!multiRes.events.some(e => e.type === "turn-completed"));
+  assert.deepEqual([multiRes.result.turnUsage?.totalTokens, multiRes.result.turnUsage?.responseIds], [121, ["m1", "m2"]]);
+
+  const anonRes = await runMode("anon-multi");
+  assert.equal(anonRes.result.complete, false);
+  assert.deepEqual([anonRes.result.turnUsage?.inputTokens, anonRes.result.turnUsage?.outputTokens, anonRes.result.turnUsage?.totalTokens], [70, 15, 85]);
+
+  const emptyRes = await runMode("empty-result");
+  assert.deepEqual([emptyRes.result.complete, emptyRes.result.turnUsage?.totalTokens, emptyRes.result.turnUsage?.responseIds], [false, 110, ["m1"]]);
+
+  for (const mode of ["result-missing-cache", "same-id-refresh"] as const) {
+    const res = await runMode(mode);
+    assert.deepEqual([res.result.complete, res.result.turnUsage?.totalTokens, res.result.turnUsage?.cacheWriteInputTokens, res.result.turnUsage?.responseIds],
+      [false, 110, 8, ["a"]], mode);
+  }
+  const emptyAsst = await runMode("empty-assistant-usage");
+  assert.deepEqual([emptyAsst.result.complete, emptyAsst.result.turnUsage?.totalTokens, emptyAsst.result.turnUsage?.responseIds], [true, 25, ["a"]]);
 });

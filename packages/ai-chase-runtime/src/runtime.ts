@@ -90,10 +90,67 @@ export interface SessionPlan {
 }
 type SessionMeta = Omit<SessionPlan, "targetId" | "options" | "warnings">;
 
+type BufferedTurnUsage = {
+  nativeSessionId?: string; nativeTurnId?: string; servedModel?: string;
+  metricsModel?: string; error?: string; turnUsage: HarnessTurnUsage;
+};
+const validTokenCount = (v: unknown): v is number => typeof v === "number" && Number.isFinite(v) && v >= 0;
+const hasMeasurableUsage = (u?: HarnessTurnUsage): u is HarnessTurnUsage =>
+  u !== undefined && validTokenCount(u.inputTokens) && (validTokenCount(u.outputTokens) || validTokenCount(u.reasoningOutputTokens));
+function usageTotal(u: HarnessTurnUsage): number {
+  if (validTokenCount(u.totalTokens)) return u.totalTokens;
+  const cache = (u.cachedInputTokens ?? 0) + (u.cacheWriteInputTokens ?? 0);
+  const input = u.source.startsWith("opencode_") ? (u.inputTokens ?? 0) + cache : Math.max(u.inputTokens ?? 0, cache);
+  return input + Math.max(u.outputTokens ?? 0, u.reasoningOutputTokens ?? 0);
+}
+const usageDetails = (u: HarnessTurnUsage) =>
+  [u.cachedInputTokens, u.cacheWriteInputTokens, u.reasoningOutputTokens, u.totalTokens, u.estimatedCost].filter(v => v !== undefined).length;
+function pickTurnUsage(primary?: HarnessTurnUsage, secondary?: HarnessTurnUsage): HarnessTurnUsage | undefined {
+  if (hasMeasurableUsage(primary) !== hasMeasurableUsage(secondary)) return hasMeasurableUsage(primary) ? primary : secondary;
+  if (!primary || !secondary) return primary ?? secondary;
+  const idsDiff = (secondary.responseIds?.length ?? 0) - (primary.responseIds?.length ?? 0);
+  if (idsDiff !== 0) return idsDiff > 0 ? secondary : primary;
+  const totalDiff = usageTotal(secondary) - usageTotal(primary);
+  if (totalDiff !== 0) return totalDiff > 0 ? secondary : primary;
+  return usageDetails(secondary) > usageDetails(primary) ? secondary : primary;
+}
+function mergeBufferedUsage(prev: BufferedTurnUsage | undefined, next: {
+  nativeSessionId?: string; nativeTurnId?: string; servedModel?: string; observedModel?: string;
+  metrics?: HarnessSessionMetrics; error?: string; turnUsage?: HarnessTurnUsage;
+}, sessionId: string): BufferedTurnUsage | undefined {
+  if (!next.turnUsage) return prev;
+  const incoming: BufferedTurnUsage = {
+    nativeSessionId: next.nativeSessionId && next.nativeSessionId !== sessionId ? next.nativeSessionId : undefined,
+    nativeTurnId: next.nativeTurnId, servedModel: next.observedModel ?? next.servedModel,
+    metricsModel: next.metrics?.model, error: next.error, turnUsage: next.turnUsage,
+  };
+  if (!prev) return incoming;
+  const turnUsage = pickTurnUsage(incoming.turnUsage, prev.turnUsage) ?? prev.turnUsage;
+  const a = turnUsage === incoming.turnUsage ? incoming : prev, b = a === incoming ? prev : incoming;
+  return {
+    nativeSessionId: a.nativeSessionId ?? b.nativeSessionId, nativeTurnId: a.nativeTurnId ?? b.nativeTurnId,
+    servedModel: a.servedModel ?? b.servedModel, metricsModel: a.metricsModel ?? b.metricsModel,
+    error: a.error ?? b.error, turnUsage,
+  };
+}
+function turnFailedEvent(messageId: string, error: string, meta?: {
+  nativeSessionId?: string; nativeTurnId?: string; servedModel?: string; turnUsage?: HarnessTurnUsage;
+}, sessionId?: string): Extract<HarnessTurnEvent, { type: "turn-failed" }> {
+  const nativeSessionId = meta?.nativeSessionId && meta.nativeSessionId !== sessionId ? meta.nativeSessionId : undefined;
+  return {
+    type: "turn-failed", messageId, error: error || "Turn did not complete.",
+    ...(nativeSessionId && { nativeSessionId }), ...(meta?.nativeTurnId && { nativeTurnId: meta.nativeTurnId }),
+    ...(meta?.servedModel && { servedModel: meta.servedModel }),
+    ...(hasMeasurableUsage(meta?.turnUsage) && { turnUsage: meta.turnUsage }),
+  };
+}
+
 interface SendingTurn {
   messageId: string;
   startedAtMs: number;
   usageRecording?: Promise<boolean>;
+  usageSettled?: boolean;
+  bufferedUsage?: BufferedTurnUsage;
   dispatched?: true;
   cancelled?: true;
   started: boolean;
@@ -211,6 +268,7 @@ export class ChaseRuntime {
   private readonly pendingAccountSessions = new Set<{ targetId: string; configDir: string; accountDir?: string }>();
   private readonly listeners = new Set<(id: string, event: HarnessTurnEvent, owner: string) => void>();
   private readonly quotaListeners = new Set<(id: string, quota: HarnessQuotaUpdate) => void>();
+  private readonly quotaScopeEpochs = new Map<string, number>();
   private readonly opening = new Set<Promise<HarnessSession>>();
   private closing = false;
   constructor(private readonly options: ChaseRuntimeOptions = {}) {
@@ -260,6 +318,14 @@ export class ChaseRuntime {
     return settled.flatMap(res => res.status === "fulfilled" ? res.value : []);
   }
   sessionQuotaScope(id: string) { return this.sessions.get(id)?.quotaScope; }
+  sessionRecordId(id: string, owner?: string) {
+    const entry = this.sessions.get(id);
+    return entry && (owner === undefined || entry.owner === owner) ? entry.recordId : undefined;
+  }
+  turnStartedAt(id: string, messageId: string): number | undefined {
+    const turn = this.sessions.get(id)?.sending;
+    return turn?.dispatched && turn.messageId === messageId ? turn.startedAtMs : undefined;
+  }
   sessionModel(id: string) { return this.sessions.get(id)?.lastMetrics?.model; }
 
   sessionQuotaBucketMode(id: string): HarnessQuotaBucketMode {
@@ -267,7 +333,13 @@ export class ChaseRuntime {
     return (targetId ? this.adapters.get(targetId)?.capabilities.quotaBuckets : undefined) ?? "shared";
   }
 
+  quotaScopeEpoch(scope: "account" | "harness", scopeId: string): number {
+    return this.quotaScopeEpochs.get(`${scope}:${scopeId}`) ?? 0;
+  }
+
   clearSessionQuotaScope(scope: "account" | "harness", scopeId: string): void {
+    const key = `${scope}:${scopeId}`;
+    this.quotaScopeEpochs.set(key, (this.quotaScopeEpochs.get(key) ?? 0) + 1);
     for (const entry of this.sessions.values()) {
       if (entry.quotaScope?.scope === scope && entry.quotaScope.scopeId === scopeId) entry.quotaScope = undefined;
     }
@@ -354,7 +426,7 @@ export class ChaseRuntime {
   async syncNativeId(id: string, nativeSessionId?: string | null): Promise<string | undefined> {
     const entry = this.sessions.get(id);
     const nid = nativeSessionId || entry?.session.nativeSessionId;
-    if (!entry || !nid || entry.closing) return entry?.boundNativeId;
+    if (!entry || !nid || !entry.bindNative) return entry?.boundNativeId;
     if (entry.boundNativeId === nid) return nid;
     if (entry.binding?.nativeId === nid) return entry.binding.done;
     const key = this.nativeKey(entry.session.targetId, nid);
@@ -365,8 +437,8 @@ export class ChaseRuntime {
     // Waiting on the last binding during rollback also waits for earlier writes.
     const prev = entry.binding?.done;
     const done = (prev ? prev.catch(() => undefined) : Promise.resolve()).then(async () => {
-      if (this.sessions.get(id) !== entry || entry.closing) return entry.boundNativeId;
-      await entry.bindNative?.(nid);
+      if (!entry.bindNative || (this.sessions.has(id) && this.sessions.get(id) !== entry)) return entry.boundNativeId;
+      await entry.bindNative(nid);
       entry.boundNativeId = nid;
       return nid;
     });
@@ -443,23 +515,40 @@ export class ChaseRuntime {
       let nativeSessionId = s.nativeSessionId;
       let initialMetrics: HarnessSessionMetrics | undefined;
       if (initialPrompt) {
-        const deadline = AbortSignal.timeout(60_000);
-        const startedAtMs = Date.now();
+        const deadline = AbortSignal.timeout(60_000), startedAtMs = Date.now(), handoffMessageId = randomUUID();
+        let handoffBuffered: BufferedTurnUsage | undefined, handoffRejected = false;
+        const offHandoff = s.onEvent(event => {
+          if (event.type === "turn-failed" && event.messageId === handoffMessageId)
+            handoffBuffered = mergeBufferedUsage(handoffBuffered, event, s.id);
+        });
         try {
           const outcome = await Promise.race([
-            s.send(initialPrompt, { signal: deadline }),
+            s.send(initialPrompt, { messageId: handoffMessageId, signal: deadline }),
             new Promise<never>((_, reject) => deadline.addEventListener("abort", () => reject(deadline.reason), { once: true })),
           ]);
           nativeSessionId = s.nativeSessionId ?? outcome.nativeSessionId ?? null;
-          await this.recordUsage(usageAttribution, startedAtMs, outcome, nativeSessionId ?? undefined, outcome.metrics?.model);
-          if (!outcome.accepted || !outcome.complete || outcome.error)
-            throw failedPrecondition(outcome.error || "The new session did not accept the handoff.");
+          if (!outcome.accepted) { handoffRejected = true; throw failedPrecondition(outcome.error || "The new session did not accept the handoff."); }
+          handoffBuffered = mergeBufferedUsage(handoffBuffered, outcome, s.id);
+          if (!outcome.complete || outcome.error) throw failedPrecondition(outcome.error || "The new session did not accept the handoff.");
           if (!nativeSessionId) throw failedPrecondition("The new session has no native record.");
+          if (hasMeasurableUsage(handoffBuffered?.turnUsage)) {
+            await this.recordUsage(usageAttribution, startedAtMs, {
+              ...outcome, messageId: outcome.messageId || handoffMessageId,
+              servedModel: outcome.servedModel ?? handoffBuffered.servedModel,
+              nativeTurnId: outcome.nativeTurnId ?? handoffBuffered.nativeTurnId,
+              turnUsage: handoffBuffered.turnUsage,
+            }, nativeSessionId, outcome.metrics?.model ?? handoffBuffered.metricsModel);
+          }
           initialMetrics = outcome.metrics;
         } catch (error) {
           await s.close().catch(() => {});
+          if (!handoffRejected && hasMeasurableUsage(handoffBuffered?.turnUsage)) {
+            await this.recordUsage(usageAttribution, startedAtMs, { ...handoffBuffered, messageId: handoffMessageId },
+              handoffBuffered.nativeSessionId ?? (s.nativeSessionId !== s.id ? s.nativeSessionId ?? undefined : undefined),
+              handoffBuffered.metricsModel);
+          }
           throw error;
-        }
+        } finally { offHandoff(); }
       }
       if (invalidatedReason !== null) {
         offInvalidated?.();
@@ -475,10 +564,18 @@ export class ChaseRuntime {
         const entry = this.sessions.get(id);
         if (entry?.session !== s) return;
         if (event.type === "session-closed") {
-          entry.sending?.desktopStall?.clear();
-          if (entry.closing) {
-            entry.closedEvent = event;
-            return;
+          const activeTurn = entry.sending;
+          activeTurn?.desktopStall?.clear();
+          entry.closedEvent = event;
+          if (entry.closing) return;
+          if (s.nativeSessionId && s.nativeSessionId !== s.id && s.nativeSessionId !== entry.boundNativeId) {
+            void this.syncNativeId(id, s.nativeSessionId).catch(() => {});
+          }
+          if (activeTurn?.dispatched && !activeTurn.finished) {
+            this.startTurn(id, activeTurn, owner);
+            this.emit(id, turnFailedEvent(activeTurn.messageId, activeTurn.bufferedUsage?.error ?? event.reason ?? "Session closed.",
+              activeTurn.bufferedUsage, s.id), owner);
+            activeTurn.finished = true;
           }
           this.sessions.delete(id);
           if (entry.rollbackOpen) {
@@ -495,15 +592,26 @@ export class ChaseRuntime {
           this.emit(id, event, owner);
           off();
           offInvalidated?.();
-          void releaseOnce().catch(() => {});
+          void Promise.resolve().then(() => Promise.resolve()).then(async () => {
+            if (activeTurn?.dispatched) this.settleTurnUsage(entry, activeTurn);
+            await Promise.allSettled([entry.binding?.done, activeTurn?.usageRecording]);
+            await releaseOnce();
+          }).catch(() => {});
           return;
-        }
-        if (s.nativeSessionId && s.nativeSessionId !== entry.boundNativeId) {
-          void this.syncNativeId(id).catch(() => {});
         }
         const sending = entry.sending;
         const eventMessageId = event.type === "turn-completed" ? event.result.messageId :
           "messageId" in event ? event.messageId : undefined;
+        const matchesSending = !eventMessageId || !sending || eventMessageId === sending.messageId;
+        const eventNativeId = matchesSending
+          ? (event.type === "turn-completed" ? event.result.nativeSessionId
+            : event.type === "turn-failed" ? event.nativeSessionId : undefined)
+          : undefined;
+        const candidateNativeId = (eventNativeId && eventNativeId !== s.id ? eventNativeId : undefined) ??
+          (s.nativeSessionId && s.nativeSessionId !== s.id ? s.nativeSessionId : undefined);
+        if (candidateNativeId && candidateNativeId !== entry.boundNativeId) {
+          void this.syncNativeId(id, candidateNativeId).catch(() => {});
+        }
         if (configuredContextWindowTokens !== undefined && (event.type === "metrics" || event.type === "async-reply") && event.metrics) {
           event = { ...event, metrics: withConfiguredContextWindow(event.metrics, configuredContextWindowTokens) };
         }
@@ -516,19 +624,27 @@ export class ChaseRuntime {
         } else if (event.type === "turn-completed") {
           const result = withTurnContextWindow(event.result, configuredContextWindowTokens);
           if (result !== event.result) event = { ...event, result };
-          entry.lastMetrics = event.result.error
+          const incomplete = !result.complete || Boolean(result.error);
+          entry.lastMetrics = incomplete
             ? rollbackTurnSpeed(entry.lastMetrics, sending?.prevMetrics)
-            : commitTurnMetrics(entry.lastMetrics, event.result.metrics);
+            : commitTurnMetrics(entry.lastMetrics, result.metrics);
           if (sending && eventMessageId === sending.messageId) {
             sending.settled = true;
-            this.recordCompletedUsage(s, entry.usageAttribution, sending, event.result, entry.lastMetrics);
+            if (result.accepted) sending.bufferedUsage = mergeBufferedUsage(sending.bufferedUsage, result, s.id);
+          }
+          if (incomplete) {
+            event = turnFailedEvent(result.messageId, result.error || "Turn did not complete.", {
+              ...result, turnUsage: result.accepted ? result.turnUsage : undefined,
+            }, s.id);
           }
         } else if (event.type === "turn-failed" && sending && eventMessageId === sending.messageId) {
           entry.lastMetrics = rollbackTurnSpeed(entry.lastMetrics, sending.prevMetrics);
           sending.settled = true;
+          sending.bufferedUsage = mergeBufferedUsage(sending.bufferedUsage, event, s.id);
         }
         if (sending && eventMessageId === sending.messageId) {
           if (event.type === "turn-completed" || event.type === "turn-failed") {
+            if (sending.finished) return;
             sending.finished = true;
             sending.desktopStall?.clear();
           } else if (event.type === "text-delta" || event.type === "reasoning-delta" || event.type === "tool-update") {
@@ -806,48 +922,78 @@ export class ChaseRuntime {
       }
       const result = withTurnContextWindow(outcome, entry.configuredContextWindowTokens);
       if (!command && result.accepted) entry.continuation = undefined;
-      this.recordCompletedUsage(s, entry.usageAttribution, turn, result, entry.lastMetrics);
-      if (result.nativeSessionId || s.nativeSessionId) {
-        await this.syncNativeId(id, result.nativeSessionId);
+      if (entry.closing || entry.closedEvent) {
+        if (!result.accepted) turn.usageSettled = true;
+        else turn.bufferedUsage = mergeBufferedUsage(turn.bufferedUsage, result, s.id);
+        if (entry.closing) await entry.closing.catch(() => {});
+        if (result.accepted) this.settleTurnUsage(entry, turn, result);
+        return result;
       }
+      const incomplete = Boolean(result.error) || !result.complete;
       if (!turn.settled) {
-        entry.lastMetrics = result.error
+        entry.lastMetrics = incomplete
           ? rollbackTurnSpeed(entry.lastMetrics, turn.prevMetrics)
           : commitTurnMetrics(entry.lastMetrics, result.metrics);
         turn.settled = true;
       }
       if (!turn.finished) {
         this.startTurn(id, turn, owner);
-        this.emit(id, result.error ? { type: "turn-failed", messageId, error: result.error } :
-          { type: "turn-completed", result: { ...result, messageId } }, owner);
+        const emittedUsage = result.accepted ? pickTurnUsage(result.turnUsage, turn.bufferedUsage?.turnUsage) : undefined;
+        this.emit(id, incomplete
+          ? turnFailedEvent(messageId, result.error || "Turn did not complete.", { ...result, turnUsage: emittedUsage }, s.id)
+          : { type: "turn-completed", result: { ...result, messageId } }, owner);
+        turn.finished = true;
       }
+      this.settleTurnUsage(entry, turn, result);
+      const nid = (result.nativeSessionId && result.nativeSessionId !== s.id ? result.nativeSessionId : undefined)
+        ?? (s.nativeSessionId && s.nativeSessionId !== s.id ? s.nativeSessionId : undefined);
+      if (nid) await this.syncNativeId(id, nid);
       return result;
     } catch (error) {
       if (turn.cancelled && !turn.dispatched) return interrupted();
       const refused = !turn.dispatched || (!turn.started && isVortexError(error) && (error.code === "BUSY" || error.code === "CONFLICT" ||
         error.details?.code === DETAIL_CODES.ACCOUNT_POOL_EXHAUSTED ||
         (command && (error.code === "INVALID_ARGUMENT" || error.code === "NOT_SUPPORTED" || error.code === "NOT_FOUND"))));
+      if ((entry.closing || entry.closedEvent) && !refused) {
+        if (entry.closing) await entry.closing.catch(() => {});
+        if (!entry.closing) this.settleTurnUsage(entry, turn);
+        throw error;
+      }
       if (!turn.settled && !refused) {
         entry.lastMetrics = rollbackTurnSpeed(entry.lastMetrics, turn.prevMetrics);
         turn.settled = true;
       }
       if (!turn.finished && !refused) {
         this.startTurn(id, turn, owner);
-        this.emit(id, { type: "turn-failed", messageId, error: error instanceof Error ? error.message : String(error) }, owner);
+        this.emit(id, turnFailedEvent(messageId, error instanceof Error ? error.message : String(error), turn.bufferedUsage, s.id), owner);
+        turn.finished = true;
       }
+      if (!refused) this.settleTurnUsage(entry, turn);
       throw error;
     } finally {
       if (turn.usageRecording) await turn.usageRecording;
-      entry.sending = undefined;
+      if (entry.binding && entry.bindNative) await entry.binding.done.catch(() => undefined);
+      if (entry.sending === turn) entry.sending = undefined;
     }
   }
-  private recordCompletedUsage(session: HarnessSession, attribution: SessionUsageAttribution | undefined,
-    turn: SendingTurn, result: HarnessTurnResult, metrics?: HarnessSessionMetrics) {
-    if (!result.accepted || !result.complete || !result.turnUsage) return;
-    const nativeId = result.nativeSessionId && result.nativeSessionId !== session.id ? result.nativeSessionId : session.nativeSessionId;
+  private settleTurnUsage(entry: SessionEntry, turn: SendingTurn, outcome?: HarnessTurnResult) {
+    if (turn.usageSettled) return;
+    if (outcome && !outcome.accepted) { turn.usageSettled = true; return; }
+    const buffered = turn.bufferedUsage;
+    const bestUsage = outcome ? pickTurnUsage(outcome.turnUsage, buffered?.turnUsage) : buffered?.turnUsage;
+    if (!hasMeasurableUsage(bestUsage)) { if (outcome) turn.usageSettled = true; return; }
+    turn.usageSettled = true;
+    const s = entry.session;
+    const nativeId = (outcome?.nativeSessionId && outcome.nativeSessionId !== s.id ? outcome.nativeSessionId : undefined)
+      ?? buffered?.nativeSessionId ?? (s.nativeSessionId && s.nativeSessionId !== s.id ? s.nativeSessionId : undefined) ?? entry.boundNativeId;
     const endedAtMs = Date.now();
-    const persist = () => this.recordUsage(attribution, turn.startedAtMs, { ...result, messageId: turn.messageId },
-      nativeId ?? undefined, result.metrics?.model ?? metrics?.model, endedAtMs);
+    const model = outcome?.metrics?.model ?? buffered?.metricsModel ?? entry.lastMetrics?.model;
+    const persist = () => this.recordUsage(entry.usageAttribution, turn.startedAtMs, {
+      ...outcome, messageId: turn.messageId,
+      nativeTurnId: outcome?.nativeTurnId ?? buffered?.nativeTurnId,
+      servedModel: outcome?.servedModel ?? buffered?.servedModel,
+      turnUsage: bestUsage,
+    }, nativeId, model, endedAtMs);
     turn.usageRecording = turn.usageRecording?.then(saved => saved || persist() || false) ?? persist();
   }
   private startTurn(id: string, turn: SendingTurn, owner: string) {
@@ -894,6 +1040,7 @@ export class ChaseRuntime {
     if (!current || current.owner !== owner) throw notFound("Harness session not found.");
     const s = current.session;
     current.sending?.desktopStall?.clear();
+    if (rollbackHandoff) current.bindNative = undefined;
     return current.closing ??= Promise.resolve().then(async () => {
       let failure: { error: unknown } | undefined;
       try {
@@ -901,6 +1048,27 @@ export class ChaseRuntime {
       } catch (error) {
         failure = { error };
       } finally {
+        await Promise.resolve();
+        const turn = current.sending;
+        if (turn?.dispatched) {
+          if (!turn.finished) {
+            this.startTurn(id, turn, current.owner);
+            const buffered = turn.bufferedUsage;
+            this.emit(id, turnFailedEvent(turn.messageId, buffered?.error ?? "Session closed.",
+              { ...buffered, turnUsage: turn.usageSettled ? undefined : buffered?.turnUsage }, s.id), current.owner);
+            turn.finished = true;
+          }
+          this.settleTurnUsage(current, turn);
+        }
+        if (current.bindNative) {
+          const observedNativeId = turn?.bufferedUsage?.nativeSessionId ??
+            (s.nativeSessionId && s.nativeSessionId !== s.id ? s.nativeSessionId : undefined);
+          if (observedNativeId && observedNativeId !== current.boundNativeId) {
+            await this.syncNativeId(id, observedNativeId).catch(() => {});
+          }
+          await current.binding?.done.catch(() => {});
+        }
+        await turn?.usageRecording?.catch(() => false);
         const removed = this.sessions.get(id) === current;
         if (removed) this.sessions.delete(id);
         const rollback = rollbackHandoff ? current.rollbackOpen : undefined;

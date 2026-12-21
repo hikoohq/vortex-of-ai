@@ -16,6 +16,19 @@ test("turn counts normalize both input conventions and preserve missing measurem
   }
   assert.equal(normalizeTurnUsage({ source: "fixture", inputTokens: 20 }), undefined);
   assert.equal(normalizeTurnUsage({ source: "fixture", inputTokens: 20, outputTokens: 0 })?.cacheReadTokens, undefined);
+
+  // OpenCode explicit fresh input + separated vs inclusive reasoning; Zcode 2x2 joint total solver.
+  const cases = [
+    [{ source: "opencode_native_completed_assistant_messages", inputTokens: 12, cachedInputTokens: 6, cacheWriteInputTokens: 3, outputTokens: 6 }, [21, 12, 6, 6]],
+    [{ source: "opencode_native_completed_assistant_messages", inputTokens: 12, cachedInputTokens: 6, cacheWriteInputTokens: 3, outputTokens: 6, reasoningOutputTokens: 4, totalTokens: 31 }, [21, 12, 10, 6]],
+    [{ source: "opencode_native_completed_assistant_messages", inputTokens: 12, cachedInputTokens: 6, cacheWriteInputTokens: 3, outputTokens: 6, reasoningOutputTokens: 4, totalTokens: 27 }, [21, 12, 6, 2]],
+    [{ source: "zcode", inputTokens: 12, cachedInputTokens: 6, cacheWriteInputTokens: 3, outputTokens: 10, reasoningOutputTokens: 6, totalTokens: 28 }, [12, 3, 16, 10]],
+    [{ source: "zcode", inputTokens: 12, cachedInputTokens: 3, cacheWriteInputTokens: 1, outputTokens: 10, reasoningOutputTokens: 7, totalTokens: 29 }, [12, 8, 17, 10]],
+  ] as const;
+  for (const [input, expected] of cases) {
+    const out = normalizeTurnUsage(input)!;
+    assert.deepEqual([out.inputTokens, out.freshInputTokens, out.outputTokens, out.visibleOutputTokens], [...expected]);
+  }
 });
 
 test("handoff, send and async replies persist once; group scope and offline lookup use the saved record", async (t) => {
@@ -177,4 +190,67 @@ test("simultaneous gateway resume plans claim a record once and release the losi
     await Promise.all(fulfilled.map(({ value }) => value.release?.()));
   }
   assert.deepEqual(revoked.sort(), ["lease-1", "lease-2", "lease-3"]);
+});
+
+test("incomplete, thrown, unaccepted, dual-channel, and unsolicited first-turn close persist cleanly without double counting", async t => {
+  const f = await setupSessions(t);
+  await f.confirm();
+  const open = f.adapter.openSession.bind(f.adapter);
+  let mode: "cancel" | "throw" | "reject" | "dual" | "unsolicited" = "cancel";
+  const events: HarnessTurnEvent[] = [];
+  t.after(f.chase.onSessionEvent((_id, event) => events.push(event)));
+  f.adapter.openSession = async options => {
+    const session = await open(options);
+    let emit: ((event: HarnessTurnEvent) => void) | undefined;
+    return {
+      ...session,
+      get nativeSessionId() { return mode === "unsolicited" ? null : session.nativeSessionId; },
+      onEvent(listener) { emit = listener; return session.onEvent(listener); },
+      async send(_text, args) {
+        const messageId = args!.messageId!;
+        const nativeSessionId = session.nativeSessionId ?? "thread-incomplete";
+        if (mode === "cancel") {
+          return { messageId, nativeSessionId, accepted: true, complete: false, error: "Turn cancelled",
+            servedModel: "gemini-4-carbon-high", turnUsage: { source: "fixture", inputTokens: 100, outputTokens: 20 } };
+        }
+        if (mode === "throw") {
+          emit?.({ type: "turn-failed", messageId, error: "Aborted", nativeSessionId,
+            turnUsage: { source: "fixture", inputTokens: 200, outputTokens: 30 } });
+          throw new Error("Aborted");
+        }
+        if (mode === "reject") {
+          return { messageId, nativeSessionId, accepted: false, complete: false, error: "Busy",
+            turnUsage: { source: "fixture", inputTokens: 999, outputTokens: 1 } };
+        }
+        if (mode === "unsolicited") {
+          emit?.({ type: "turn-failed", messageId, error: "Exited", nativeSessionId: "native-first",
+            turnUsage: { source: "fixture", inputTokens: 10, outputTokens: 2 } });
+          emit?.({ type: "session-closed" });
+          throw new Error("Exited");
+        }
+        const turnUsage = { source: "fixture", inputTokens: 300, outputTokens: 40 };
+        emit?.({ type: "turn-failed", messageId, error: "Interrupted", nativeSessionId, turnUsage });
+        return { messageId, nativeSessionId, accepted: true, complete: false, error: "Interrupted", turnUsage };
+      },
+    };
+  };
+  const opened = await f.call<{ id: string; recordId: string }>("sessions.openMember", { workspaceId: "project", memberId: "lead" });
+  mode = "cancel"; await f.call("harness.send", { sessionId: opened.id, text: "cancel", messageId: "m-cancel" });
+  mode = "throw"; await assert.rejects(f.call("harness.send", { sessionId: opened.id, text: "throw", messageId: "m-throw" }), /Aborted/);
+  mode = "reject"; await f.call("harness.send", { sessionId: opened.id, text: "reject", messageId: "m-reject" });
+  mode = "dual"; await f.call("harness.send", { sessionId: opened.id, text: "dual", messageId: "m-dual" });
+  assert.ok(!events.some(event => event.type === "turn-completed"));
+
+  mode = "unsolicited";
+  const crashSess = await f.call<{ id: string; recordId: string }>("sessions.open", { harness: "local", cwd: f.root });
+  await assert.rejects(f.call("harness.send", { sessionId: crashSess.id, text: "crash", messageId: "m-unsol" }), /Exited/);
+  assert.ok((await f.records.listExternal()).some(row => row.record.nativeSessionId === "native-first"));
+
+  assert.deepEqual(
+    f.resources.turnUsage.entries().map(row => [row.messageId, row.inputTokens, row.outputTokens]),
+    [["m-cancel", 100, 20], ["m-throw", 200, 30], ["m-dual", 300, 40], ["m-unsol", 10, 2]],
+  );
+  const reopened = new TurnUsageStore(f.privateRoot);
+  await reopened.recover();
+  assert.equal(reopened.entries().length, 4);
 });

@@ -99,7 +99,7 @@ import { assertCorePolicy, canConfirmHarness, type CoreAuthority, type CoreMetho
 import { TerminalService, type TerminalServices } from "./terminal-service.js";
 import { isSuccessfulQuotaRead, QuotaStore, storedQuotaScope } from "./quota-store.js";
 import { QuotaConsumptionStore } from "./quota-consumption-store.js";
-import { projectRuntimeUsage, TurnUsageStore } from "./turn-usage-store.js";
+import { normalizeTurnUsage, projectRuntimeUsage, TurnUsageStore } from "./turn-usage-store.js";
 import { UnifiedUsageService } from "./unified-usage.js";
 import { usageAccountBindings } from "./usage-merge.js";
 import type { NativeUsageReader } from "./usage-native-scanner.js";
@@ -157,8 +157,9 @@ const listModelsInput = z.strictObject({ harnessId: hikooIdSchema, accountId: hi
 const resolveModelBucketsInput = z.strictObject({ targetId: hikooIdSchema, model: nonEmptyStringSchema });
 const MAX_MODEL_BUCKET_CACHE = 256;
 const modelDiscoveryTimeoutMs = 60_000;
-type QuotaChase = Pick<ChaseRuntime, "onSessionQuota" | "sessionQuotaScope" | "clearSessionQuotaScope" |
-  "onSessionEvent" | "findLiveHistory" | "tuiPlan" | "readActiveSessionQuota" | "sessionModel" | "sessionQuotaBucketMode" | "adapters">;
+type QuotaChase = Pick<ChaseRuntime, "onSessionQuota" | "sessionQuotaScope" | "clearSessionQuotaScope" | "quotaScopeEpoch" |
+  "sessionRecordId" | "turnStartedAt" | "onSessionEvent" | "findLiveHistory" | "tuiPlan" | "readActiveSessionQuota" | "sessionModel" |
+  "sessionQuotaBucketMode" | "adapters">;
 type StoredQuotaScope = z.infer<typeof storedQuotaScope>;
 type StoredQuotaInput = QuotaRefreshInput & { scope: StoredQuotaScope };
 type StoredQuotaTarget = Pick<StoredQuotaInput, "scope" | "scopeId">;
@@ -296,22 +297,49 @@ export class OpenResources {
     this.workspaceServices = new WorkspaceServiceSupervisor(home, services.runtimeDir ?? join(home, "runtime"), {
       emit: services.workspaceServicesChanged, openDataChanged: changed,
     });
+    const MAX_QUOTA_TURNS = 512;
     const quotaTurns = new Map<string, {
       pool: StoredQuotaTarget; recordId?: string; messageId: string; startedAt: number; endedAt?: number;
-      recorded?: boolean; awaitingUsage?: boolean;
+      awaitingUsage?: boolean;
     }>();
-    const quotaSources = new Map<string, { checkedAt: number; recordId: string }>();
-    this.turnUsage = new TurnUsageStore(privateRoot, turn => {
-      for (const active of quotaTurns.values()) {
-        if (active.messageId !== turn.messageId || active.recordId !== turn.recordId) continue;
-        active.recorded = true;
-        active.awaitingUsage = false;
+    const quotaTurnKey = (sessionId: string, messageId: string) => `${sessionId}\0${messageId}`;
+    const pruneQuotaTurns = (now = Date.now()) => {
+      const cutoff = now - QUOTA_AUTO_REFRESH_OFFLINE_MS;
+      for (const [key, turn] of quotaTurns) {
+        if (turn.endedAt !== undefined && turn.endedAt < cutoff) {
+          if (turn.awaitingUsage && this.turnUsage.hasPendingWrites) continue;
+          turn.awaitingUsage = false;
+          quotaTurns.delete(key);
+        }
       }
-      void this.quotaConsumption.turnRecorded(turn).catch(() => console.warn("[throne:quota] Failed to settle quota consumption."));
-    });
+      if (quotaTurns.size <= MAX_QUOTA_TURNS) return;
+      for (const [key, turn] of quotaTurns) {
+        if (quotaTurns.size <= MAX_QUOTA_TURNS) break;
+        if (turn.endedAt !== undefined && !turn.awaitingUsage) quotaTurns.delete(key);
+      }
+    };
+    const clearTurnAwaiting = (messageId: string | undefined, recordId: string | undefined) => {
+      if (!messageId) return;
+      for (const active of quotaTurns.values()) {
+        if (active.messageId === messageId && (active.recordId === undefined || recordId === undefined || active.recordId === recordId))
+          active.awaitingUsage = false;
+      }
+    };
+    const quotaSources = new Map<string, { checkedAt: number; recordId: string }>();
+    this.turnUsage = new TurnUsageStore(
+      privateRoot,
+      turn => {
+        clearTurnAwaiting(turn.messageId, turn.recordId);
+        void this.quotaConsumption.turnRecorded(turn).catch(() => console.warn("[throne:quota] Failed to settle quota consumption."));
+      },
+      capture => { clearTurnAwaiting(capture.messageId, capture.attribution.recordId); },
+    );
     this.quotaConsumption = new QuotaConsumptionStore(privateRoot, {
       turns: now => this.turnUsage.settledEntries(now),
-      activeTurns: pool => [...quotaTurns.values()].filter(turn => turn.pool.scope === pool.scope && turn.pool.scopeId === pool.scopeId),
+      activeTurns: pool => {
+        pruneQuotaTurns();
+        return [...quotaTurns.values()].filter(turn => turn.pool.scope === pool.scope && turn.pool.scopeId === pool.scopeId);
+      },
       pricingRules: () => this.unifiedUsage.customModelPrices(),
       modelBuckets: (targetId, model) => this.resolveModelQuotaBuckets(targetId, model),
     });
@@ -335,34 +363,57 @@ export class OpenResources {
     const offQuota = services.chase.onSessionQuota((id, { bucket: reportedBucket, servedModel, ...quota }) => {
       const scope = services.chase.sessionQuotaScope(id);
       if (!scope) return;
+      const recordId = services.chase.sessionRecordId(id);
+      const epoch = services.chase.quotaScopeEpoch(scope.scope, scope.scopeId);
       const bucket = scope.scope === "harness" && services.chase.sessionQuotaBucketMode(id) === "model-family"
         ? reportedBucket ?? normalizeModelFamilyBucket(servedModel ?? services.chase.sessionModel(id)) ?? scope.bucket : undefined;
       void this.syncQuotaFingerprint(scope.scope, scope.scopeId).then(expected => {
+        const liveScope = services.chase.sessionQuotaScope(id);
         if (this.closing || quota.accountFingerprint !== expected ||
-            services.chase.sessionQuotaScope(id) !== scope) return;
-        const owner = services.chase.findLiveHistory({ sessionId: id })?.owner;
-        const recordId = owner && services.chase.tuiPlan(id, owner)?.recordId;
+            services.chase.quotaScopeEpoch(scope.scope, scope.scopeId) !== epoch ||
+            (liveScope !== undefined && liveScope !== scope)) return;
         if (recordId) quotaSources.set(quotaScopeKey({ scope: scope.scope, id: scope.scopeId, bucket }),
           { recordId, checkedAt: Date.parse(quota.checkedAt) });
         this.quota.observe(scope.scope, scope.scopeId, { ...quota, ...(bucket !== undefined && { bucket }) });
       }).catch(() => {});
     });
-    const offTurns = services.chase.onSessionEvent((id, event, owner) => {
+    const offTurns = services.chase.onSessionEvent((id, event) => {
       if (event.type === "turn-started") {
+        pruneQuotaTurns();
         const pool = services.chase.sessionQuotaScope(id);
-        if (pool) quotaTurns.set(id, { pool, recordId: services.chase.tuiPlan(id, owner)?.recordId,
-          messageId: event.messageId, startedAt: Date.now() });
+        if (pool) quotaTurns.set(quotaTurnKey(id, event.messageId), {
+          pool, recordId: services.chase.sessionRecordId(id), messageId: event.messageId,
+          startedAt: services.chase.turnStartedAt(id, event.messageId) ?? Date.now(),
+        });
       } else if (event.type === "session-closed") {
-        quotaTurns.delete(id);
+        const prefix = `${id}\0`, now = Date.now();
+        for (const [key, turn] of quotaTurns) if (key.startsWith(prefix) && turn.endedAt === undefined) turn.endedAt = now;
+        pruneQuotaTurns(now);
       } else if (event.type === "turn-completed" || event.type === "turn-failed") {
-        const turn = quotaTurns.get(id);
-        if (turn?.messageId === (event.type === "turn-completed" ? event.result.messageId : event.messageId)) {
-          turn.endedAt = Date.now();
-          turn.awaitingUsage = !turn.recorded && event.type === "turn-completed" && Boolean(event.result.turnUsage);
+        const eventMessageId = event.type === "turn-completed" ? event.result.messageId : event.messageId;
+        const key = quotaTurnKey(id, eventMessageId);
+        let turn = quotaTurns.get(key);
+        if (!turn) {
+          const pool = services.chase.sessionQuotaScope(id);
+          if (pool) {
+            turn = {
+              pool, recordId: services.chase.sessionRecordId(id), messageId: eventMessageId,
+              startedAt: services.chase.turnStartedAt(id, eventMessageId) ?? Date.now(),
+            };
+            quotaTurns.set(key, turn);
+          }
         }
+        if (turn) {
+          turn.endedAt = Date.now();
+          const rawUsage = event.type === "turn-completed"
+            ? (event.result.accepted ? event.result.turnUsage : undefined)
+            : event.turnUsage;
+          turn.awaitingUsage = rawUsage !== undefined && normalizeTurnUsage(rawUsage) !== undefined;
+        }
+        pruneQuotaTurns();
       }
     });
-    this.offQuota = () => { offQuota(); offTurns(); quotaSources.clear(); };
+    this.offQuota = () => { offQuota(); offTurns(); quotaSources.clear(); quotaTurns.clear(); };
     this.tags = new UserTagsService(home, (c) =>
       c.callerKind === "host" || (c.callerKind === "plugin" && this.authority.isOfficial(c.callerId)), changed);
     this.harnesses = new Harnesses(home, vault, this.tags, (harness, allowAutoRenew) => this.previewHarness(harness, allowAutoRenew),

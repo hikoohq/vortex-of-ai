@@ -26,14 +26,34 @@ export function normalizeTurnUsage(usage: HarnessTurnUsage) {
   if (rawIn === undefined || (rawOut === undefined && reasoningTokens === undefined)) return;
   const cacheReadTokens = nonnegative(usage.cachedInputTokens), cacheWriteTokens = nonnegative(usage.cacheWriteInputTokens);
   const cache = (cacheReadTokens ?? 0) + (cacheWriteTokens ?? 0);
-  const outputTokens = Math.max(rawOut ?? 0, reasoningTokens ?? 0);
+  const baseOut = Math.max(rawOut ?? 0, reasoningTokens ?? 0);
   const total = nonnegative(usage.totalTokens);
-  const freshInput = total === undefined ? rawIn < cache : rawOut !== undefined &&
-    Math.abs(rawIn + cache + outputTokens - total) < Math.abs(rawIn + outputTokens - total);
+  const explicitFreshInput = usage.source.startsWith("opencode_");
+  const freshCandidates: readonly boolean[] = explicitFreshInput || rawIn < cache ? [true] : [false, true];
+  const separateCandidates: readonly boolean[] = rawOut !== undefined && (reasoningTokens ?? 0) > 0 ? [false, true] : [false];
+  let freshInput = freshCandidates[0]!;
+  let separateReasoning = false;
+  if (total !== undefined && rawOut !== undefined) {
+    let bestErr = Infinity;
+    for (const f of freshCandidates) {
+      const candIn = f ? rawIn + cache : Math.max(rawIn, cache);
+      for (const s of separateCandidates) {
+        const candOut = s ? rawOut + reasoningTokens! : baseOut;
+        const err = Math.abs(candIn + candOut - total);
+        if (err < bestErr) {
+          bestErr = err;
+          freshInput = f;
+          separateReasoning = s;
+        }
+      }
+    }
+  }
   const inputTokens = freshInput ? rawIn + cache : Math.max(rawIn, cache);
+  const outputTokens = separateReasoning ? rawOut! + reasoningTokens! : baseOut;
+  const visibleOutputTokens = separateReasoning ? rawOut! : outputTokens - (reasoningTokens ?? 0);
   const estimatedCostUsd = usage.estimatedCost?.currency === "USD" ? nonnegative(usage.estimatedCost.amount) : undefined;
   return {
-    inputTokens, freshInputTokens: inputTokens - cache, outputTokens, visibleOutputTokens: outputTokens - (reasoningTokens ?? 0),
+    inputTokens, freshInputTokens: inputTokens - cache, outputTokens, visibleOutputTokens,
     ...(cacheReadTokens !== undefined && { cacheReadTokens }), ...(cacheWriteTokens !== undefined && { cacheWriteTokens }),
     ...(reasoningTokens !== undefined && { reasoningTokens }), ...(estimatedCostUsd !== undefined && { estimatedCostUsd }),
   };
@@ -75,8 +95,15 @@ export class TurnUsageStore {
   private readonly file: string;
   private records = new Map<string, StoredTurnUsage>();
   private needsRewrite = false;
+  private pendingWrites = 0;
 
-  constructor(privateRoot: string, private readonly onRecorded?: (row: RuntimeTurnUsageRecord) => void) {
+  get hasPendingWrites() { return this.pendingWrites > 0; }
+
+  constructor(
+    privateRoot: string,
+    private readonly onRecorded?: (row: RuntimeTurnUsageRecord) => void,
+    private readonly onSettled?: (capture: TurnUsageCapture, recorded: boolean) => void,
+  ) {
     this.file = join(privateRoot, "turn-usage.jsonl");
   }
 
@@ -103,9 +130,13 @@ export class TurnUsageStore {
     });
   }
 
-  record({ attribution, usage, startedAtMs, endedAtMs, nativeSessionId, nativeTurnId, messageId, replyId, model }: TurnUsageCapture) {
+  record(capture: TurnUsageCapture) {
+    const { attribution, usage, startedAtMs, endedAtMs, nativeSessionId, nativeTurnId, messageId, replyId, model } = capture;
     const normalized = normalizeTurnUsage(usage);
-    if (!normalized) return false;
+    if (!normalized) {
+      this.onSettled?.(capture, false);
+      return false;
+    }
     const { estimatedCostUsd, ...tokens } = normalized;
     const { recordId, targetId, routeMode, gatewayId, workspaceId, memberId, secretaryId, identityId,
       accountId, harnessId, workspacePath, quotaScope } = attribution;
@@ -122,20 +153,28 @@ export class TurnUsageStore {
       startedAt: iso(startedAtMs), ts: iso(endedAtMs), messageId, model, source: usage.source,
       ...(usage.responseIds && { responseIds: usage.responseIds }),
     };
+    this.pendingWrites++;
     return this.queue.run(async () => {
-      const from = cutoff(new Date());
-      if (this.records.has(record.id) || this.records.get(legacyId)?.recordId === recordId || record.ts < from) return false;
-      const oldest = this.records.values().next().value;
-      if (this.needsRewrite || this.records.size === MAX_TURNS || (oldest && oldest.ts < from)) {
-        await this.rewrite(this.retain([...this.records.values(), record]));
-        if (!this.records.has(record.id)) return false;
-      } else {
-        try { await appendFile(this.file, JSON.stringify(record) + "\n", { mode: 0o600 }); }
-        catch (error) { this.needsRewrite = true; throw error; }
-        this.records.set(record.id, record);
+      let recorded = false;
+      try {
+        const from = cutoff(new Date());
+        if (this.records.has(record.id) || this.records.get(legacyId)?.recordId === recordId || record.ts < from) return false;
+        const oldest = this.records.values().next().value;
+        if (this.needsRewrite || this.records.size === MAX_TURNS || (oldest && oldest.ts < from)) {
+          await this.rewrite(this.retain([...this.records.values(), record]));
+          if (!this.records.has(record.id)) return false;
+        } else {
+          try { await appendFile(this.file, JSON.stringify(record) + "\n", { mode: 0o600 }); }
+          catch (error) { this.needsRewrite = true; throw error; }
+          this.records.set(record.id, record);
+        }
+        recorded = true;
+        this.onRecorded?.(record);
+        return true;
+      } finally {
+        this.pendingWrites--;
+        this.onSettled?.(capture, recorded);
       }
-      this.onRecorded?.(record);
-      return true;
     });
   }
 

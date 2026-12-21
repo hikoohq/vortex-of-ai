@@ -183,3 +183,269 @@ for (const source of ["poll", "session quota before progress"] as const) test(`$
   const persisted = await reopened.entries(new Date());
   assert.deepEqual(persisted.map(row => row.shares.map(share => share.deltaPercent)), [[1, 3]]);
 });
+
+test("unpriced tier weights, strict declared modelBuckets, and NaN resetsAt guard behave conservatively", async t => {
+  const dir = await privateRoot(t), now = Date.now(), prev = now - 5000;
+  // 1. Two-tier weights for unpriced family models (no fabricated USD); fallback to base weights when unknown present
+  const w5 = { key: "5h", resetsAt: iso(now + 60_000), usedPercent: 10 };
+  const store1 = new QuotaConsumptionStore(dir, {
+    turns: () => [
+      turn(now - 2000, "opus-t", "claude-opus-9-beta", { inputTokens: 100_000, freshInputTokens: 100_000, outputTokens: 0, visibleOutputTokens: 0 }),
+      turn(now - 1000, "haiku-t", "claude-haiku-9-beta", { inputTokens: 100_000, freshInputTokens: 100_000, outputTokens: 0, visibleOutputTokens: 0 }),
+    ],
+  });
+  await store1.observeTransition(snapshot(prev, [w5]), snapshot(now, [{ ...w5, usedPercent: 22 }]));
+  const [tiered] = await store1.entries(new Date(now));
+  assert.deepEqual(tiered.shares.map(s => [s.recordId, s.deltaPercent, s.weightBasis]), [
+    ["opus-t", 10, "tokens"], ["haiku-t", 2, "tokens"],
+  ]);
+
+  // 2. Strict declared modelBuckets isolate gemini-argon from gemini and spark from codex
+  const dir2 = await privateRoot(t);
+  const bWin = [
+    { key: "5h-argon", bucket: "gemini-argon", resetsAt: iso(now + 60_000), usedPercent: 10 },
+    { key: "5h-gemini", bucket: "gemini", resetsAt: iso(now + 60_000), usedPercent: 10 },
+  ];
+  const store2 = new QuotaConsumptionStore(dir2, {
+    turns: () => [
+      turn(now - 2000, "argon-rec", "gemini-argon", { targetId: "antigravity-cli" }),
+      turn(now - 1000, "carbon-rec", "gemini-4-carbon-high", { targetId: "antigravity-cli" }),
+    ],
+    modelBuckets: async (_t, model) => model.includes("argon") ? ["gemini-argon"] : ["gemini"],
+  });
+  await store2.observeTransition(snapshot(prev, bWin), snapshot(now, [
+    { ...bWin[0]!, usedPercent: 20 }, { ...bWin[1]!, usedPercent: 30 },
+  ]));
+  const bucketRows = await store2.entries(new Date(now));
+  assert.deepEqual(bucketRows.map(r => [r.bucket, r.attributionMode, r.shares.map(s => s.recordId)]), [
+    ["gemini-argon", "exact", ["argon-rec"]],
+    ["gemini", "exact", ["carbon-rec"]],
+  ]);
+
+  // 3. Missing/invalid resetsAt must never bypass the same-window guard via NaN comparisons
+  const dir3 = await privateRoot(t);
+  const store3 = new QuotaConsumptionStore(dir3, { turns: () => [turn(now - 1000, "nan-rec", "gpt-5")] });
+  await store3.observeTransition(snapshot(prev, [{ key: "5h", usedPercent: 10 }]), snapshot(now, [{ key: "5h", resetsAt: iso(now + 60_000), usedPercent: 30 }]));
+  await store3.observeTransition(snapshot(prev, [{ key: "5h", resetsAt: iso(now + 60_000), usedPercent: 10 }]), snapshot(now, [{ key: "5h", usedPercent: 30 }]));
+  await store3.observeTransition(snapshot(prev, [{ key: "5h", usedPercent: 10 }]), snapshot(now, [{ key: "5h", usedPercent: 30 }]));
+  assert.equal((await store3.entries(new Date(now))).length, 0);
+});
+
+test("reverse-order silent stop, >60s blocked disk write, fast normal turn, and onQuota close/clear-scope settle accurately", { timeout: 10_000 }, async t => {
+  // 1. Silent dispatched turn (no turn-started!) stopped before delayed snapshot (checkedAt=2000) still attributes 50:1 via turnStartedAt
+  {
+    const f = await setupSessions(t), now = Date.now(), quota = { scope: "harness", scopeId: "local" };
+    t.mock.timers.enable({ apis: ["Date"], now });
+    f.adapter.capabilities.quotaMode = "offline";
+    let usedPercent = 10, checkedAt = now;
+    Object.assign(f.adapter, {
+      readQuotaOffline: async (): Promise<HarnessQuotaUpdate> => ({
+        checkedAt: iso(checkedAt), source: "adapter-query", state: "ok",
+        windows: [{ key: "5h", resetsAt: iso(now + 300_000), usedPercent }],
+      }),
+    });
+    let dispatchedResolve!: () => void, rejectBig!: (e: Error) => void, emit: ((e: HarnessTurnEvent) => void) | undefined;
+    const dispatched = new Promise<void>(r => { dispatchedResolve = r; });
+    const open = f.adapter.openSession.bind(f.adapter);
+    f.adapter.openSession = async options => {
+      const session = await open(options);
+      return {
+        ...session, get nativeSessionId() { return null; },
+        onEvent(listener) { emit = listener; return session.onEvent(listener); },
+        send() {
+          dispatchedResolve(); // Deliberately emits NO turn-started before stop.
+          return new Promise((_r, rej) => { rejectBig = rej; });
+        },
+        async close() {
+          emit?.({ type: "turn-failed", messageId: "heavy-stop", error: "Stopped", servedModel: "gemini-4-carbon-high",
+            turnUsage: { source: "fixture", inputTokens: 1_000_000, outputTokens: 0 } });
+          rejectBig(new Error("Stopped"));
+          await session.close();
+        },
+      };
+    };
+    await f.confirm();
+    const big = await f.call<{ id: string; recordId: string }>("sessions.open", { harness: "local", cwd: f.root, secretaryId: "helper" });
+    await f.core("quota.refresh", quota);
+    t.mock.timers.tick(1000);
+    const pendingBig = assert.rejects(f.call("harness.send", { sessionId: big.id, messageId: "heavy-stop", text: "heavy" }), /Stopped/);
+    await dispatched;
+    await f.resources.turnUsage.record({
+      attribution: { recordId: "tiny-rev", secretaryId: "helper", harnessId: "local", routeMode: "native", targetId: f.adapter.targetId },
+      startedAtMs: now + 1200, endedAtMs: now + 1500, messageId: "tiny-r", model: "gemini-4-carbon-high",
+      usage: { source: "fixture", inputTokens: 20_000, outputTokens: 0 },
+    });
+    t.mock.timers.tick(1100); // t=2100: stop before delayed snapshot
+    await f.call("harness.closeSession", { sessionId: big.id });
+    await pendingBig;
+    t.mock.timers.tick(100); // t=2200: delayed checkedAt=2000 arrives
+    usedPercent = 61; checkedAt = now + 2000;
+    await f.core("quota.refresh", quota);
+    assert.equal((await f.core<UnifiedUsageSummary>("usage.unified.summary", { secretaryId: "helper", recordId: big.recordId })).quotaConsumption?.windows[0]?.consumedPercent, 50);
+    assert.equal((await f.core<UnifiedUsageSummary>("usage.unified.summary", { secretaryId: "helper", recordId: "tiny-rev" })).quotaConsumption?.windows[0]?.consumedPercent, 1);
+    t.mock.timers.reset();
+  }
+
+  // 2. Real blocked TurnUsageStore write >60s past terminal event stays protected by hasPendingWrites until persistence completes
+  {
+    const f = await setupSessions(t), now = Date.now(), quota = { scope: "harness", scopeId: "local" };
+    t.mock.timers.enable({ apis: ["Date"], now });
+    f.adapter.capabilities.quotaMode = "offline";
+    let usedPercent = 10;
+    Object.assign(f.adapter, {
+      readQuotaOffline: async (): Promise<HarnessQuotaUpdate> => ({
+        checkedAt: iso(Date.now()), source: "adapter-query", state: "ok",
+        windows: [{ key: "5h", resetsAt: iso(now + 300_000), usedPercent }],
+      }),
+    });
+    let startedResolve!: () => void, rejectBig!: (e: Error) => void, emit: ((e: HarnessTurnEvent) => void) | undefined;
+    const started = new Promise<void>(r => { startedResolve = r; });
+    const open = f.adapter.openSession.bind(f.adapter);
+    f.adapter.openSession = async options => {
+      const session = await open(options);
+      return {
+        ...session,
+        onEvent(listener) { emit = listener; return session.onEvent(listener); },
+        send(_t, opts) {
+          emit?.({ type: "turn-started", messageId: opts!.messageId! });
+          startedResolve();
+          return new Promise((_r, rej) => { rejectBig = rej; });
+        },
+      };
+    };
+    await f.confirm();
+    const big = await f.call<{ id: string; recordId: string }>("sessions.open", { harness: "local", cwd: f.root, secretaryId: "helper" });
+    await f.core("quota.refresh", quota);
+    t.mock.timers.tick(1000);
+    const pendingBig = assert.rejects(f.call("harness.send", { sessionId: big.id, messageId: "disk-61s", text: "heavy" }), /Stopped/);
+    await started;
+    await f.resources.turnUsage.record({
+      attribution: { recordId: "tiny-61s", secretaryId: "helper", harnessId: "local", routeMode: "native", targetId: f.adapter.targetId },
+      startedAtMs: now + 1200, endedAtMs: now + 1500, messageId: "tiny-61", model: "gemini-4-carbon-high",
+      usage: { source: "fixture", inputTokens: 20_000, outputTokens: 0 },
+    });
+    t.mock.timers.tick(1000); usedPercent = 61;
+    await f.core("quota.refresh", quota);
+    let releaseQueue!: () => void;
+    const queue = (f.resources.turnUsage as unknown as { queue: { run<T>(fn: () => Promise<T>): Promise<T> } }).queue;
+    const holdQueue = queue.run(() => new Promise<void>(r => { releaseQueue = r; }));
+    t.mock.timers.tick(500);
+    emit?.({ type: "turn-failed", messageId: "disk-61s", error: "Stopped", servedModel: "gemini-4-carbon-high",
+      turnUsage: { source: "fixture", inputTokens: 1_000_000, outputTokens: 0 } });
+    rejectBig(new Error("Stopped"));
+    await new Promise(r => setImmediate(r));
+    t.mock.timers.tick(61_000); // >60s past terminal endedAt; prunePending must keep entry while hasPendingWrites is true
+    await f.core<UnifiedUsageSummary>("usage.unified.summary", { secretaryId: "helper" });
+    releaseQueue(); await holdQueue; await pendingBig;
+    assert.equal((await f.core<UnifiedUsageSummary>("usage.unified.summary", { secretaryId: "helper", recordId: big.recordId })).quotaConsumption?.windows[0]?.consumedPercent, 50);
+    assert.equal((await f.core<UnifiedUsageSummary>("usage.unified.summary", { secretaryId: "helper", recordId: "tiny-61s" })).quotaConsumption?.windows[0]?.consumedPercent, 1);
+    await f.call("harness.closeSession", { sessionId: big.id });
+    t.mock.timers.reset();
+  }
+
+  // 3. Slow bindNative (+50ms) on first turn + invalid turn inside [from, to] never leaves awaitingUsage stuck
+  {
+    const f = await setupSessions(t), now = Date.now(), quota = { scope: "harness", scopeId: "local" };
+    t.mock.timers.enable({ apis: ["Date"], now });
+    f.adapter.capabilities.quotaMode = "offline";
+    let usedPercent = 10, checkedAt = now + 1025, mode: "normal" | "invalid" = "normal";
+    Object.assign(f.adapter, {
+      readQuotaOffline: async (): Promise<HarnessQuotaUpdate> => ({
+        checkedAt: iso(checkedAt), source: "adapter-query", state: "ok",
+        windows: [{ key: "5h", resetsAt: iso(now + 300_000), usedPercent }],
+      }),
+    });
+    const origSave = f.records.save.bind(f.records);
+    f.records.save = (...args) => new Promise<void>(r => setImmediate(r)).then(() => {
+      if (args[0].nativeSessionId === "delayed-native-bind") t.mock.timers.tick(50);
+      return origSave(...args);
+    });
+    const open = f.adapter.openSession.bind(f.adapter);
+    f.adapter.openSession = async options => {
+      const session = await open(options);
+      return {
+        ...session, get nativeSessionId() { return null; },
+        async send(text, args) {
+          const base = await session.send(text, args);
+          return mode === "normal"
+            ? { ...base, nativeSessionId: "delayed-native-bind", turnUsage: { source: "fixture", inputTokens: 100, outputTokens: 10 } }
+            : { ...base, nativeSessionId: "delayed-native-bind", turnUsage: { source: "fixture", inputTokens: 20 } };
+        },
+      };
+    };
+    await f.confirm();
+    const s = await f.call<{ id: string; recordId: string }>("sessions.open", { harness: "local", cwd: f.root, secretaryId: "helper" });
+    t.mock.timers.tick(1000); // t=1000: fast-first completes, bindNative ticks +50ms to t=1050
+    await f.call("harness.send", { sessionId: s.id, messageId: "fast-first", text: "ok" });
+    await f.core("quota.refresh", quota); // from = now+1025 (between record ts=1000 and post-bindNative t=1050)
+    t.mock.timers.tick(150); // t=1200: invalid-turn inside [1025, 2000]
+    mode = "invalid";
+    await f.call("harness.send", { sessionId: s.id, messageId: "invalid-turn", text: "bad" });
+    await f.resources.turnUsage.record({
+      attribution: { recordId: "solo-after", secretaryId: "other-sec", harnessId: "local", routeMode: "native", targetId: f.adapter.targetId },
+      startedAtMs: now + 1300, endedAtMs: now + 1500, messageId: "solo-m", model: "gemini-4-carbon-high",
+      usage: { source: "fixture", inputTokens: 500, outputTokens: 0 },
+    });
+    t.mock.timers.tick(800); usedPercent = 22; checkedAt = now + 2000;
+    await f.core("quota.refresh", quota);
+    assert.deepEqual((await f.core<UnifiedUsageSummary>("usage.unified.summary", { secretaryId: "other-sec" })).quotaConsumption?.windows, [
+      { windowKey: "5h", windowKind: "5h", consumedPercent: 12, attributionMode: "exact" },
+    ]);
+    await f.call("harness.closeSession", { sessionId: s.id });
+    t.mock.timers.reset();
+  }
+
+  // 4. Final onQuota during normal close is accepted; clearSessionQuotaScope rejects stale in-flight onQuota
+  {
+    const f = await setupSessions(t), now = Date.now(), quota = { scope: "harness", scopeId: "local" };
+    t.mock.timers.enable({ apis: ["Date"], now });
+    f.adapter.capabilities.quotaMode = "offline";
+    let reportQuota!: (u: HarnessQuotaUpdate) => void, fpEntered!: () => void, releaseFp!: () => void, blockFp = false;
+    let waitFp = new Promise<void>(r => { fpEntered = r; });
+    const fp = "a".repeat(16), qUpdate = (used: number): HarnessQuotaUpdate => ({
+      checkedAt: iso(Date.now()), source: "harness-event", state: "ok", accountFingerprint: fp,
+      windows: [{ key: "5h", resetsAt: iso(now + 120_000), usedPercent: used }],
+    });
+    Object.assign(f.adapter, {
+      readQuotaOffline: async () => ({ ...qUpdate(10), source: "adapter-query" as const }),
+      readAccountFingerprint: async () => {
+        if (blockFp) { fpEntered(); await new Promise<void>(r => { releaseFp = r; }); }
+        return fp;
+      },
+    });
+    const open = f.adapter.openSession.bind(f.adapter);
+    f.adapter.openSession = async options => {
+      const session = await open(options);
+      return {
+        ...session,
+        onQuota(listener) { reportQuota = listener; return () => {}; },
+        async close() { reportQuota(qUpdate(25)); await session.close(); },
+      };
+    };
+    await f.confirm();
+    const s1 = await f.call<{ id: string; recordId: string }>("sessions.open", { harness: "local", cwd: f.root, secretaryId: "helper" });
+    await f.core("quota.refresh", quota);
+    t.mock.timers.tick(1000);
+    await f.resources.turnUsage.record({
+      attribution: { recordId: s1.recordId, secretaryId: "helper", harnessId: "local", routeMode: "native", targetId: f.adapter.targetId },
+      startedAtMs: now + 100, endedAtMs: now + 900, messageId: "close-q", model: "gemini-4-carbon-high",
+      usage: { source: "fixture", inputTokens: 100, outputTokens: 0 },
+    });
+    blockFp = true;
+    await f.call("harness.closeSession", { sessionId: s1.id });
+    await waitFp; blockFp = false; releaseFp();
+    await new Promise(r => setImmediate(r));
+    assert.equal((await f.core<QuotaGetResult>("quota.get", quota)).snapshot?.windows?.[0]?.usedPercent, 25);
+
+    waitFp = new Promise<void>(r => { fpEntered = r; });
+    const s2 = await f.call<{ id: string; recordId: string }>("sessions.open", { harness: "local", cwd: f.root, secretaryId: "helper" });
+    t.mock.timers.tick(1000);
+    blockFp = true; reportQuota(qUpdate(99));
+    await waitFp; f.chase.clearSessionQuotaScope("harness", "local");
+    blockFp = false; releaseFp();
+    await new Promise(r => setImmediate(r));
+    assert.equal((await f.core<QuotaGetResult>("quota.get", quota)).snapshot?.windows?.[0]?.usedPercent, 25);
+    await f.call("harness.closeSession", { sessionId: s2.id });
+    t.mock.timers.reset();
+  }
+});

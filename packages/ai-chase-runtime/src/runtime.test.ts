@@ -1,7 +1,7 @@
 import * as assert from "node:assert/strict";
 import { test, type TestContext } from "node:test";
 import { DESKTOP_APPROVAL_SOFT_CONSTRAINT, DESKTOP_APPROVAL_STALL_CODE, formatDesktopStallNotice,
-  type HarnessAdapter, type HarnessSession, type HarnessSessionMetrics, type HarnessSessionOptions,
+  type HarnessAdapter, type HarnessSendOptions, type HarnessSession, type HarnessSessionMetrics, type HarnessSessionOptions,
   type HarnessTurnEvent, type HarnessTurnResult, type PluginContext } from "@hikoo-core/ai-law-contracts";
 import { createChasePlugin } from "./plugin.js";
 import { ChaseRuntime } from "./runtime.js";
@@ -199,4 +199,240 @@ test("native prompt RPC waits for continuation without dispatching a turn", asyn
   assert.ok(events.slice(from).every(event => event.type !== "turn-started" && event.type !== "turn-failed"));
   await send("Continue");
   assert.equal(sent.at(-1)?.text, "Reopened conversation\n\n本轮用户消息：\nContinue");
+});
+
+test("turn usage settles once across incomplete, failed, closed, and handoff paths with event-first ordering", async t => {
+  type CaptureRec = { messageId?: string; nativeSessionId?: string; model?: string; input?: number; output?: number; responseIds?: string[]; total?: number };
+  const captures: CaptureRec[] = [], events: HarnessTurnEvent[] = [], trace: string[] = [], boundNativeIds: string[] = [];
+  let listener: ((event: HarnessTurnEvent) => void) | undefined;
+  let currentSend!: (text: string, options?: HarnessSendOptions) => Promise<HarnessTurnResult>;
+  let currentClose: () => Promise<void> = async () => {};
+  let nativeId: string | null = null, seq = 0;
+  const makeSession = (): HarnessSession => {
+    const id = `sess-u-${++seq}`;
+    nativeId = null;
+    return {
+      id, targetId: "example", get nativeSessionId() { return nativeId; },
+      onEvent(fn) { listener = fn; return () => { if (listener === fn) listener = undefined; }; },
+      async status() { return { state: "idle", nativeSessionId: nativeId }; },
+      send(text, options) { return currentSend(text, options); },
+      close() { return currentClose(); },
+    };
+  };
+  const chase = new ChaseRuntime({
+    adapters: [{ targetId: "example", capabilities: {}, openSession: async () => makeSession() } as unknown as HarnessAdapter],
+    onTurnUsage: capture => {
+      trace.push(`usage:${capture.messageId}`);
+      captures.push({
+        messageId: capture.messageId, nativeSessionId: capture.nativeSessionId, model: capture.model,
+        input: capture.usage.inputTokens, output: capture.usage.outputTokens,
+        responseIds: capture.usage.responseIds, total: capture.usage.totalTokens,
+      });
+      return true;
+    },
+  });
+  t.after(() => chase.shutdown());
+  t.after(chase.onSessionEvent((_id, event) => {
+    events.push(event);
+    if (event.type === "turn-completed") trace.push(`event:completed:${event.result.messageId}`);
+    else if (event.type === "turn-failed") trace.push(`event:failed:${event.messageId}`);
+  }));
+  const launch = { action: "new", cwd: process.cwd(), entryPath: process.execPath } as const;
+  const openOne = (recordId: string, initialPrompt?: string, rollbackOpen?: () => Promise<void>) =>
+    chase.openSession("example", launch, {
+      recordId, initialPrompt, rollbackOpen,
+      quotaScope: { scope: "harness", scopeId: "example" },
+      usageAttribution: { recordId, targetId: "example", routeMode: "native" },
+      bindNative: async nid => { boundNativeIds.push(nid); },
+    });
+
+  // 1. sessionRecordId, quotaScopeEpoch, and event-before-usage ordering (prevents stuck awaitingUsage)
+  const s = await openOne("rec-main");
+  assert.equal(chase.sessionRecordId(s.id), "rec-main");
+  assert.equal(chase.sessionRecordId(s.id, "other"), undefined);
+  const epoch0 = chase.quotaScopeEpoch("harness", "example");
+  chase.clearSessionQuotaScope("harness", "example");
+  assert.equal(chase.quotaScopeEpoch("harness", "example"), epoch0 + 1);
+
+  currentSend = async (_text, options) => ({
+    messageId: options!.messageId!, nativeSessionId: "n-main", accepted: true, complete: true,
+    turnUsage: { source: "fixture", inputTokens: 10, outputTokens: 2 },
+  });
+  await chase.send(s.id, "ok", { messageId: "m-order" });
+  assert.deepEqual(trace.slice(-2), ["event:completed:m-order", "usage:m-order"]);
+
+  // 2. Dual-channel conflicts, incomplete normalization, and accepted:false gating
+  currentSend = async (_text, options) => {
+    listener?.({ type: "turn-failed", messageId: options!.messageId!, error: "Refused",
+      turnUsage: { source: "fixture", inputTokens: 88, outputTokens: 12 } });
+    return { messageId: options!.messageId!, nativeSessionId: "n-main", accepted: false, complete: false, error: "Refused" };
+  };
+  const beforeReject = captures.length;
+  await chase.send(s.id, "refuse", { messageId: "m-refuse" });
+  assert.equal(captures.length, beforeReject);
+
+  currentSend = async (_text, options) => {
+    const id = options!.messageId!;
+    listener?.({ type: "turn-failed", messageId: id, error: "Partial",
+      turnUsage: { source: "fixture", inputTokens: 10, outputTokens: 0, responseIds: ["r1"] } });
+    return { messageId: id, nativeSessionId: "n-main", accepted: true, complete: false,
+      turnUsage: { source: "fixture", inputTokens: 22, outputTokens: 3, responseIds: ["r1", "r2"] } };
+  };
+  const evStart = events.length;
+  await chase.send(s.id, "partial", { messageId: "m-partial" });
+  assert.ok(!events.slice(evStart).some(e => e.type === "turn-completed"));
+  assert.equal(events.slice(evStart).filter(e => e.type === "turn-failed" && e.messageId === "m-partial").length, 1);
+  assert.deepEqual(captures.at(-1), { messageId: "m-partial", nativeSessionId: "n-main", model: "(unknown)", input: 22, output: 3, responseIds: ["r1", "r2"], total: undefined });
+
+  // Non-opencode pickTurnUsage must NOT double-count cache (Codex 85 vs 140 picks 140), and placeholder s.id must NOT bindNative
+  const bindsBeforePlaceholder = boundNativeIds.length;
+  currentSend = async (_text, options) => {
+    const id = options!.messageId!;
+    listener?.({ type: "turn-failed", messageId: id, error: "p",
+      turnUsage: { source: "codex", inputTokens: 60, cachedInputTokens: 55, outputTokens: 25 } });
+    return { messageId: id, nativeSessionId: s.id, accepted: true, complete: false, error: "p",
+      turnUsage: { source: "codex", inputTokens: 115, outputTokens: 25 } };
+  };
+  await chase.send(s.id, "codex-pick", { messageId: "m-codex-pick" });
+  assert.deepEqual([captures.at(-1)?.input, captures.at(-1)?.output], [115, 25]);
+  assert.equal(boundNativeIds.length, bindsBeforePlaceholder);
+
+  // Adapter emitting turn-completed with complete:false is normalized to turn-failed
+  const evNorm = events.length;
+  currentSend = async (_text, options) => {
+    const res: HarnessTurnResult = { messageId: options!.messageId!, nativeSessionId: "n-main", accepted: true, complete: false,
+      turnUsage: { source: "fixture", inputTokens: 40, outputTokens: 5 } };
+    listener?.({ type: "turn-completed", result: res });
+    return res;
+  };
+  await chase.send(s.id, "norm", { messageId: "m-norm" });
+  assert.ok(!events.slice(evNorm).some(e => e.type === "turn-completed"));
+  assert.equal(captures.at(-1)?.input, 40);
+  await chase.closeSession(s.id);
+
+  // 3. closeSession before turn-failed (reject-first and resolve-first) settles once and persists first-turn nativeSessionId
+  for (const mode of ["reject", "resolve"] as const) {
+    const sc = await openOne(`rec-close-${mode}`);
+    let settle!: (val: HarnessTurnResult) => void, fail!: (err: Error) => void;
+    currentSend = () => new Promise((res, rej) => { settle = res; fail = rej; });
+    currentClose = async () => {
+      if (mode === "reject") fail(new Error("Connection closed"));
+      else settle({ messageId: `m-c-${mode}`, nativeSessionId: `n-c-${mode}`, accepted: true, complete: false, error: "stopped",
+        turnUsage: { source: "fixture", inputTokens: 5, outputTokens: 1 } });
+      await new Promise(resolve => setImmediate(resolve));
+      listener?.({ type: "turn-failed", messageId: `m-c-${mode}`, error: "stopped", nativeSessionId: `n-c-${mode}`,
+        turnUsage: { source: "fixture", inputTokens: 10, outputTokens: 2, responseIds: ["r1"] } });
+      listener?.({ type: "session-closed" });
+    };
+    const pending = mode === "reject"
+      ? assert.rejects(chase.send(sc.id, "hi", { messageId: `m-c-${mode}` }), /Connection closed/)
+      : chase.send(sc.id, "hi", { messageId: `m-c-${mode}` });
+    await chase.closeSession(sc.id);
+    await pending;
+    assert.equal(events.filter(e => e.type === "turn-failed" && e.messageId === `m-c-${mode}`).length, 1, mode);
+    assert.deepEqual(captures.filter(c => c.messageId === `m-c-${mode}`).map(c => [c.nativeSessionId, c.input, c.output]), [[`n-c-${mode}`, 10, 2]], mode);
+    assert.ok(boundNativeIds.includes(`n-c-${mode}`), mode);
+  }
+
+  // 3b. closeSession returns BEFORE send resolves late with 10+2 -> still records 12 and emits 0 post-close turn events
+  {
+    const sl = await openOne("rec-late-resolve");
+    let resolveLate!: (val: HarnessTurnResult) => void;
+    currentSend = () => new Promise(res => { resolveLate = res; });
+    currentClose = async () => {};
+    const pendingLate = chase.send(sl.id, "late", { messageId: "m-late" });
+    await chase.closeSession(sl.id);
+    const afterCloseEvents = events.length;
+    resolveLate({ messageId: "m-late", nativeSessionId: "n-late", accepted: true, complete: false, error: "stopped",
+      turnUsage: { source: "fixture", inputTokens: 10, outputTokens: 2 } });
+    await pendingLate;
+    assert.deepEqual(captures.filter(c => c.messageId === "m-late").map(c => [c.input, c.output]), [[10, 2]]);
+    assert.deepEqual(events.slice(afterCloseEvents).filter(e => e.type !== "session-closed"), []);
+  }
+
+  // 4. Unsolicited session-closed sequences: (a) failed->closed->reject; (b) failed(12)->closed->accepted:false => 0;
+  //    (c) failed(5+1)->closed->10+2 => 12; (d) closed->reject emits turn-failed BEFORE session-closed (0 events after closed)
+  currentClose = async () => {};
+  const su1 = await openOne("rec-unsol-1");
+  currentSend = (_text, options) => new Promise((_res, rej) => {
+    listener?.({ type: "turn-failed", messageId: options!.messageId!, error: "crash", nativeSessionId: "native-first",
+      turnUsage: { source: "fixture", inputTokens: 10, outputTokens: 2 } });
+    listener?.({ type: "session-closed" });
+    rej(new Error("crash"));
+  });
+  await assert.rejects(chase.send(su1.id, "first", { messageId: "m-unsol-1" }), /crash/);
+  assert.ok(boundNativeIds.includes("native-first"));
+  assert.equal(captures.filter(c => c.messageId === "m-unsol-1").length, 1);
+
+  const suRej = await openOne("rec-unsol-rej");
+  const beforeSuRej = captures.length;
+  currentSend = (_text, options) => new Promise(res => {
+    listener?.({ type: "turn-failed", messageId: options!.messageId!, error: "refused",
+      turnUsage: { source: "fixture", inputTokens: 10, outputTokens: 2 } });
+    listener?.({ type: "session-closed" });
+    res({ messageId: options!.messageId!, nativeSessionId: "", accepted: false, complete: false, error: "refused" });
+  });
+  await chase.send(suRej.id, "rej", { messageId: "m-unsol-rej" });
+  await new Promise(r => setImmediate(r));
+  assert.equal(captures.length, beforeSuRej);
+
+  const suUp = await openOne("rec-unsol-up");
+  currentSend = (_text, options) => new Promise(res => {
+    listener?.({ type: "turn-failed", messageId: options!.messageId!, error: "partial",
+      turnUsage: { source: "fixture", inputTokens: 5, outputTokens: 1 } });
+    listener?.({ type: "session-closed" });
+    res({ messageId: options!.messageId!, nativeSessionId: "n-up", accepted: true, complete: false, error: "partial",
+      turnUsage: { source: "fixture", inputTokens: 10, outputTokens: 2 } });
+  });
+  await chase.send(suUp.id, "up", { messageId: "m-unsol-up" });
+  await new Promise(r => setImmediate(r));
+  assert.deepEqual(captures.filter(c => c.messageId === "m-unsol-up").map(c => [c.input, c.output]), [[10, 2]]);
+
+  const su2 = await openOne("rec-unsol-2");
+  const evUnsol2 = events.length;
+  currentSend = () => new Promise((_res, rej) => {
+    listener?.({ type: "session-closed" });
+    rej(new Error("abrupt exit"));
+  });
+  await assert.rejects(chase.send(su2.id, "second", { messageId: "m-unsol-2" }), /abrupt exit/);
+  const tail2 = events.slice(evUnsol2);
+  const fIdx = tail2.findIndex(e => e.type === "turn-failed" && e.messageId === "m-unsol-2");
+  const cIdx = tail2.findIndex(e => e.type === "session-closed");
+  assert.ok(fIdx >= 0 && cIdx > fIdx);
+  assert.deepEqual(tail2.slice(cIdx + 1), []);
+
+  // 5. initialPrompt handoff: accepted:false -> 0; turn-failed + throw -> 1; incomplete 5+1 -> rollback close 10+2 -> 12 + servedModel
+  let rollbacks = 0, bindsBefore = boundNativeIds.length;
+  const beforeH1 = captures.length;
+  currentSend = async (_text, options) => ({
+    messageId: options?.messageId ?? "h", nativeSessionId: "h-rej", accepted: false, complete: false, error: "refused",
+    turnUsage: { source: "fixture", inputTokens: 99, outputTokens: 1 },
+  });
+  await assert.rejects(openOne("rec-h1", "seed", async () => { rollbacks++; }), /refused/);
+  assert.equal(captures.length, beforeH1);
+
+  currentSend = async (_text, options) => {
+    listener?.({ type: "turn-failed", messageId: options!.messageId!, error: "crashed", nativeSessionId: "h-crash",
+      turnUsage: { source: "fixture", inputTokens: 77, outputTokens: 3 } });
+    throw new Error("crashed");
+  };
+  await assert.rejects(openOne("rec-h2", "seed", async () => { rollbacks++; }), /crashed/);
+  assert.equal(captures.length, beforeH1 + 1);
+  assert.equal(captures.at(-1)?.input, 77);
+
+  let h3Id = "";
+  currentSend = async (_text, options) => {
+    h3Id = options!.messageId!;
+    return { messageId: h3Id, nativeSessionId: "", accepted: true, complete: false, error: "incomplete",
+      servedModel: "handoff-model", turnUsage: { source: "fixture", inputTokens: 5, outputTokens: 1 } };
+  };
+  currentClose = async () => {
+    listener?.({ type: "turn-failed", messageId: h3Id, error: "incomplete",
+      turnUsage: { source: "fixture", inputTokens: 10, outputTokens: 2 } });
+  };
+  await assert.rejects(openOne("rec-h3", "seed", async () => { rollbacks++; }), /incomplete/);
+  assert.equal(captures.length, beforeH1 + 2);
+  assert.deepEqual([captures.at(-1)?.input, captures.at(-1)?.output, captures.at(-1)?.model], [10, 2, "handoff-model"]);
+  assert.equal(rollbacks, 3);
+  assert.equal(boundNativeIds.length, bindsBefore);
 });

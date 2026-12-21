@@ -443,7 +443,15 @@ export type HarnessTurnEvent =
       turnUsage?: HarnessTurnUsage;
     }
   | { type: "turn-completed"; result: HarnessTurnResult }
-  | { type: "turn-failed"; messageId: string; error: string }
+  | {
+      type: "turn-failed";
+      messageId: string;
+      error: string;
+      nativeSessionId?: string;
+      nativeTurnId?: string;
+      servedModel?: string;
+      turnUsage?: HarnessTurnUsage;
+    }
   | { type: "session-closed"; reason?: string };
 
 export interface HarnessQuotaEvent { type: "quota"; quota: HarnessQuotaUpdate; }

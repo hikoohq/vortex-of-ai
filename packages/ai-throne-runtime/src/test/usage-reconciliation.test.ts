@@ -2,9 +2,10 @@ import * as assert from "node:assert/strict";
 import { appendFile, mkdir, readFile, rm, unlink, utimes, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
-import type { GatewayUsageFeed, GatewayUsageFeedBucket, HarnessUsageReadResult, RuntimeTurnUsageRecord, RuntimeUsageSummary,
-  SessionUsageAttribution, UnifiedUsageLedgerResult, UnifiedUsageNativeMeta, UnifiedUsageSummary } from "@hikoo-core/ai-law-contracts";
-import { readCatalog, writeResource } from "@hikoo-core/ai-scroll-spec";
+import { nativeHarnessAccountId, type GatewayUsageFeed, type GatewayUsageFeedBucket, type HarnessUsageReadResult,
+  type RuntimeTurnUsageRecord, type RuntimeUsageSummary, type SessionUsageAttribution, type UnifiedUsageLedgerResult,
+  type UnifiedUsageNativeMeta, type UnifiedUsageSummary } from "@hikoo-core/ai-law-contracts";
+import { harnessPath, readCatalog, writeResource } from "@hikoo-core/ai-scroll-spec";
 import { walkFiles } from "@hikoo-core/ai-tide-core";
 import { collectExtraUsageTargets, scanLocalUsage, usageId, usageJsonLines, usageObject, usageText } from "@hikoo-core/ai-tide-core/adapter";
 import { UnifiedUsageService } from "../unified-usage.js";
@@ -358,4 +359,181 @@ test("gateway billing survives a cold offline read, including evidence from a si
   ]);
   assert.equal((await offline.summary({ recordId: "unknown-record", groupBy: "source" })).rows[0]?.billing, undefined);
   assert.equal((await offline.summary({ secretaryId: "helper", groupBy: "source" })).rows[0]?.billing, undefined);
+});
+
+function installJsonlUsageReader(f: Fixture, nativeRoot: string, ext: ".json" | ".jsonl", subDir?: string) {
+  const targetId = f.adapter.targetId;
+  f.adapter.readUsage = async (options = {}) => {
+    const targets = await collectExtraUsageTargets(nativeRoot, options.extraDirs, root => walkFiles(subDir ? join(root, subDir) : root, ext));
+    return scanLocalUsage(targetId, targets, options, async function* (file, filePath, size, target) {
+      for await (const raw of usageJsonLines(file, size)) {
+        const r = raw as { id?: string; ts: string; nativeSessionId?: string; responseId?: string; model?: string;
+          input: number; output: number; cacheWrite?: number; workspaceId?: string; memberId?: string };
+        yield {
+          id: usageId(target.root, r.nativeSessionId ?? filePath, r.id ?? r.responseId ?? r.ts)!,
+          ...(r.nativeSessionId && { nativeSessionId: r.nativeSessionId }),
+          ...(r.responseId && { responseId: r.responseId }),
+          ...(r.workspaceId && { workspaceId: r.workspaceId }),
+          ...(r.memberId && { memberId: r.memberId }),
+          ...(r.cacheWrite !== undefined && { cacheWriteTokens: r.cacheWrite }),
+          ts: r.ts, model: r.model ?? "claude-sonnet-4-6", inputTokens: r.input, outputTokens: r.output,
+        };
+      }
+    });
+  };
+}
+
+test("Pass-1 exact dedup isolates relative step-N, supports multi-file/shared-dir/native-slot, and preserves disjoint rows", async t => {
+  // 1. Multi-file exact dedup (OpenCode/Claude) + Claude unkeyed 5+1 + keyed r1 10+2 in both scan orders
+  for (const order of ["unkeyed-first", "keyed-first"] as const) {
+    const f = await setupSessions(t, { pluginId: gateway }, undefined, "claude-code-cli");
+    const nativeRoot = join(f.root, "native"), now = Date.now() - 30_000, ts = new Date(now).toISOString();
+    const mainFile = join(nativeRoot, "projects", "ws", "main.jsonl");
+    const subFile = join(nativeRoot, "projects", "ws", "main", "subagents", "agent.jsonl");
+    await mkdir(dirname(subFile), { recursive: true });
+    const rows = [
+      { id: "u1", nativeSessionId: "c-sess", input: 5, output: 1 },
+      { id: "k1", nativeSessionId: "c-sess", responseId: "r1", input: 10, output: 2 },
+    ];
+    if (order === "keyed-first") rows.reverse();
+    await writeFile(mainFile, rows.map(r => JSON.stringify({ ...r, ts })).join("\n") + "\n");
+    await writeFile(subFile, JSON.stringify({ id: "k2", ts, nativeSessionId: "c-sess", responseId: "r2", input: 8, output: 2 }) + "\n");
+    installJsonlUsageReader(f, nativeRoot, ".jsonl");
+    await f.resources.turnUsage.record({
+      attribution: { recordId: `rec-${order}`, targetId: f.adapter.targetId, routeMode: "native", workspaceId: "project", memberId: "lead" },
+      startedAtMs: now - 500, endedAtMs: now, nativeSessionId: "c-sess", messageId: "m1", model: "claude-sonnet-4-6",
+      usage: { source: "fixture", inputTokens: 18, outputTokens: 4, responseIds: ["r1", "r2"] },
+    });
+    const summary = await f.core<UnifiedUsageSummary>("usage.unified.summary", {});
+    assert.equal(summary.nativeMeta?.dedupedNativeCount, 2, order);
+    assert.equal(summary.totals.totalTokens, 28, order);
+  }
+
+  // 2. Relative step-N isolation (subagent diff session, missing parent nativeSessionId, session-less bySeat guard) + explicit disjoint responseId
+  {
+    const f = await setupSessions(t, { pluginId: gateway }, undefined, "antigravity-cli");
+    const nativeRoot = join(f.root, "native"), now = Date.now() - 30_000, ts = new Date(now).toISOString();
+    const parentFile = join(nativeRoot, "brain", "parent", "t.jsonl");
+    const subFile = join(nativeRoot, "brain", "sub", "t.jsonl");
+    const orphanFile = join(nativeRoot, "brain", "orphan", "t.jsonl");
+    await mkdir(dirname(parentFile), { recursive: true });
+    await mkdir(dirname(subFile), { recursive: true });
+    await mkdir(dirname(orphanFile), { recursive: true });
+    await writeFile(parentFile, [
+      { id: "p1", ts, nativeSessionId: "parent", responseId: "step-1", model: "gemini-4-carbon-high", input: 10, output: 2 },
+      { id: "p8", ts: new Date(now + 2_000).toISOString(), nativeSessionId: "parent", responseId: "step-8", model: "gemini-4-carbon-high", input: 30, output: 5 },
+    ].map(r => JSON.stringify(r)).join("\n") + "\n");
+    await writeFile(subFile, JSON.stringify({ id: "s1", ts, nativeSessionId: "sub", responseId: "step-1", model: "gemini-4-carbon-high", input: 200, output: 10 }) + "\n");
+    await writeFile(orphanFile, JSON.stringify({ id: "o1", ts, responseId: "step-1", model: "gemini-4-carbon-high", workspaceId: "project", memberId: "lead", input: 5, output: 1 }) + "\n");
+    installJsonlUsageReader(f, nativeRoot, ".jsonl", "brain");
+    await f.resources.turnUsage.record({
+      attribution: { recordId: "parent-rec", targetId: f.adapter.targetId, routeMode: "native", workspaceId: "project", memberId: "lead" },
+      startedAtMs: now - 500, endedAtMs: now, nativeSessionId: "parent", messageId: "m-p", model: "gemini-4-carbon-high",
+      usage: { source: "fixture", inputTokens: 10, outputTokens: 2, responseIds: ["step-1"] },
+    });
+    const summary = await f.core<UnifiedUsageSummary>("usage.unified.summary", {});
+    assert.equal(summary.nativeMeta?.dedupedNativeCount, 1);
+    assert.equal(summary.totals.totalTokens, 12 + 35 + 210 + 6);
+  }
+
+  // 3. Workspace member using local native account slot (account & account-pool resolvedAccountId) deduplicates cleanly
+  for (const mode of ["account", "account-pool"] as const) {
+    const f = await codex(t);
+    const targetId = f.adapter.targetId, nativeAccount = nativeHarnessAccountId(targetId);
+    const memberDir = harnessPath(f.workspace, "lead", targetId);
+    await mkdir(memberDir, { recursive: true });
+    const now = Date.now() - 30_000;
+    const file = join(f.root, "sessions", "rollout-slot.jsonl");
+    await mkdir(dirname(file), { recursive: true });
+    await writeFile(file, [
+      { type: "session_meta", payload: { id: "slot-sess" } },
+      { timestamp: new Date(now).toISOString(), payload: { type: "token_count", model, info: { last_token_usage: { input_tokens: 10, output_tokens: 2 } } } },
+      { timestamp: new Date(now + 40_000).toISOString(), payload: { type: "token_count", model, info: { last_token_usage: { input_tokens: 7, output_tokens: 3 } } } },
+    ].map(r => JSON.stringify(r)).join("\n") + "\n");
+    const routeMeta = mode === "account"
+      ? { route: { mode: "account", accountId: nativeAccount } }
+      : { route: { mode: "account-pool", targetId }, resolvedAccountId: nativeAccount };
+    await f.records.save(
+      { id: "slot-rec", harness: "local", harnessId: "local", targetId, harnessDir: memberDir,
+        nativeSessionId: "slot-sess", createdAt: new Date(now - 5000).toISOString(), "x-vortex": routeMeta },
+      host, f.workspace, { root: f.workspace, memberId: "lead" },
+    );
+    await f.resources.turnUsage.record({
+      attribution: { recordId: "slot-rec", targetId, routeMode: "account", accountId: nativeAccount, workspaceId: "project", memberId: "lead" },
+      startedAtMs: now - 500, endedAtMs: now, nativeSessionId: "slot-sess", messageId: "m-slot", model,
+      usage: { source: "fixture", inputTokens: 10, outputTokens: 2 },
+    });
+    const summary = await f.core<UnifiedUsageSummary>("usage.unified.summary", { workspaceId: "project", memberId: "lead", accountId: nativeAccount });
+    assert.equal(summary.nativeMeta?.dedupedNativeCount, 1, mode);
+    assert.equal(summary.totals.totalTokens, 22, mode);
+  }
+});
+
+test("Pass-2 timed dedup is order-independent, blocks grace-zone orphans/slack black holes, and supports mixed keyed+anon turns", async t => {
+  type CodexCase = {
+    name: string;
+    offline: Array<{ offsetMs: number; inTok: number; outTok: number }>;
+    runtime: Array<{ offsetMs: number; inTok: number; outTok: number; responseIds?: string[] }>;
+    expectedDeduped: number;
+    expectedTotal: number;
+  };
+  const cases: CodexCase[] = [
+    { name: "1-token drift", offline: [{ offsetMs: 0, inTok: 1001, outTok: 200 }], runtime: [{ offsetMs: 0, inTok: 1000, outTok: 200 }], expectedDeduped: 1, expectedTotal: 1200 },
+    { name: "two turns forward", offline: [{ offsetMs: 2_000, inTok: 100, outTok: 20 }, { offsetMs: 3_000, inTok: 200, outTok: 40 }],
+      runtime: [{ offsetMs: 0, inTok: 100, outTok: 20 }, { offsetMs: 1_000, inTok: 200, outTok: 40 }], expectedDeduped: 2, expectedTotal: 360 },
+    { name: "two turns reversed", offline: [{ offsetMs: 3_000, inTok: 200, outTok: 40 }, { offsetMs: 2_000, inTok: 100, outTok: 20 }],
+      runtime: [{ offsetMs: 0, inTok: 100, outTok: 20 }, { offsetMs: 1_000, inTok: 200, outTok: 40 }], expectedDeduped: 2, expectedTotal: 360 },
+    { name: "prior t-3s crash preserved", offline: [{ offsetMs: -3_000, inTok: 5, outTok: 1 }, { offsetMs: 0, inTok: 10, outTok: 2 }],
+      runtime: [{ offsetMs: 0, inTok: 10, outTok: 2 }], expectedDeduped: 1, expectedTotal: 18 },
+    { name: "missing token_count preserves t+3s orphan", offline: [{ offsetMs: 3_000, inTok: 5, outTok: 1 }],
+      runtime: [{ offsetMs: 0, inTok: 10, outTok: 2 }], expectedDeduped: 0, expectedTotal: 18 },
+    { name: "1000+199 does not swallow 3x(9+0)", offline: [
+      { offsetMs: 0, inTok: 1000, outTok: 199 }, { offsetMs: 1_000, inTok: 9, outTok: 0 },
+      { offsetMs: 2_000, inTok: 9, outTok: 0 }, { offsetMs: 3_000, inTok: 9, outTok: 0 },
+    ], runtime: [{ offsetMs: 0, inTok: 1000, outTok: 200 }], expectedDeduped: 1, expectedTotal: 1227 },
+    { name: "adjacent unkeyed crash preserved", offline: [{ offsetMs: 0, inTok: 10, outTok: 2 }, { offsetMs: 3_000, inTok: 19, outTok: 2 }],
+      runtime: [{ offsetMs: 0, inTok: 10, outTok: 2 }], expectedDeduped: 1, expectedTotal: 33 },
+  ];
+  for (const c of cases) {
+    const f = await codex(t), now = Date.now() - 30_000;
+    const file = join(f.root, "sessions", "rollout-case.jsonl");
+    await mkdir(dirname(file), { recursive: true });
+    await writeFile(file, [
+      { type: "session_meta", payload: { id: "case-sess" } },
+      ...c.offline.map(o => ({ timestamp: new Date(now + o.offsetMs).toISOString(),
+        payload: { type: "token_count", model, info: { last_token_usage: { input_tokens: o.inTok, output_tokens: o.outTok } } } })),
+    ].map(r => JSON.stringify(r)).join("\n") + "\n");
+    for (let i = 0; i < c.runtime.length; i++) {
+      const rt = c.runtime[i]!;
+      await f.resources.turnUsage.record({
+        attribution: { recordId: "case-rec", targetId: f.adapter.targetId, routeMode: "native" },
+        startedAtMs: now + rt.offsetMs - 400, endedAtMs: now + rt.offsetMs, nativeSessionId: "case-sess", messageId: `m-${i}`, model,
+        usage: { source: "fixture", inputTokens: rt.inTok, outputTokens: rt.outTok, ...(rt.responseIds && { responseIds: rt.responseIds }) },
+      });
+    }
+    const summary = await f.core<UnifiedUsageSummary>("usage.unified.summary", {});
+    assert.equal(summary.nativeMeta?.dedupedNativeCount, c.expectedDeduped, c.name);
+    assert.equal(summary.totals.totalTokens, c.expectedTotal, c.name);
+  }
+
+  // Mixed keyed + anonymous step in one turn (15+3 with r1=10+2 and anon 5+1 -> both deduped = 18)
+  {
+    const f = await setupSessions(t, { pluginId: gateway }, undefined, "claude-code-cli");
+    const nativeRoot = join(f.root, "native"), now = Date.now() - 30_000, ts = new Date(now).toISOString();
+    const mainFile = join(nativeRoot, "projects", "ws", "mixed.jsonl");
+    await mkdir(dirname(mainFile), { recursive: true });
+    await writeFile(mainFile, [
+      { id: "k1", ts, nativeSessionId: "mix-sess", responseId: "r1", input: 10, output: 2 },
+      { id: "a1", ts, nativeSessionId: "mix-sess", input: 5, output: 1 },
+    ].map(r => JSON.stringify(r)).join("\n") + "\n");
+    installJsonlUsageReader(f, nativeRoot, ".jsonl");
+    await f.resources.turnUsage.record({
+      attribution: { recordId: "mix-rec", targetId: f.adapter.targetId, routeMode: "native", workspaceId: "project", memberId: "lead" },
+      startedAtMs: now - 500, endedAtMs: now, nativeSessionId: "mix-sess", messageId: "m-mix", model: "claude-sonnet-4-6",
+      usage: { source: "fixture", inputTokens: 15, outputTokens: 3, responseIds: ["r1"] },
+    });
+    const summary = await f.core<UnifiedUsageSummary>("usage.unified.summary", {});
+    assert.equal(summary.nativeMeta?.dedupedNativeCount, 2);
+    assert.equal(summary.totals.totalTokens, 18);
+  }
 });

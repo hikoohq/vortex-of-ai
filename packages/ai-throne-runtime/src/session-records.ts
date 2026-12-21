@@ -1,6 +1,6 @@
 import { lstat, mkdir, readdir, realpath, rm } from "node:fs/promises";
 import { basename, extname, isAbsolute, join, relative, resolve, sep } from "node:path";
-import { DETAIL_CODES, callerKey, conflict, failedPrecondition, isValidHikooId, notFound,
+import { DETAIL_CODES, callerKey, conflict, failedPrecondition, isNativeHarnessAccountId, isValidHikooId, notFound,
   type HarnessUsageRecord, type HarnessUsageReadResult, type RpcCallContext } from "@hikoo-core/ai-law-contracts";
 import { checkId, harnessPath, memberPaths, parseSessionRoute, readCatalog, readGroup, readResource, readSessionIndex, readWorkspaceFile, workspacePaths, writeSessionIndex,
   type Group, type SessionRecord, type WorkspaceEntry } from "@hikoo-core/ai-scroll-spec";
@@ -187,8 +187,11 @@ export class SessionRecords {
           const rooted = matches.filter(row => isPathWithin(row.path, path));
           const historical = rooted.find(row => row.createdAt <= record.ts) ?? (rooted.length === 1 ? rooted[0] : undefined);
           const legacy = !record.sourceKind && !identityId && matches.length === 1 &&
-            matches[0].scope.gatewayRouted === false && !matches[0].scope.accountId ? matches[0] : undefined;
-          const exact = (historical ?? legacy)?.scope;
+            matches[0].scope.gatewayRouted !== true &&
+            (!matches[0].scope.accountId || isNativeHarnessAccountId(matches[0].scope.accountId)) ? matches[0] : undefined;
+          const sharedAccount = record.sourceKind === "account-pool" && accountId && matches.length === 1 &&
+            matches[0].scope.accountId === accountId && matches[0].scope.gatewayRouted !== true ? matches[0] : undefined;
+          const exact = (historical ?? legacy ?? sharedAccount)?.scope;
           const scope = exact ?? fallback;
           const root = record.workspaceId && roots.get(record.workspaceId);
           const gatewayProfile = gatewayIdentity || record.sourceKind === "member-harness" && root && record.memberId &&

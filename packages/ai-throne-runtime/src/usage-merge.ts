@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { computeEquivalentApiCost, resolveEffectiveModelPrice, resolveReferenceModelPrice,
+import { computeEquivalentApiCost, isNativeHarnessAccountId, resolveEffectiveModelPrice, resolveReferenceModelPrice,
   type CustomModelPriceRule, type GatewayUsageFeed, type HarnessUsageRecord, type RuntimeTurnUsageRecord,
   type UnifiedUsageLedgerEntry } from "@hikoo-core/ai-law-contracts";
 import type { Resource } from "@hikoo-core/ai-scroll-spec";
@@ -132,6 +132,7 @@ function sharedSeat(a: Scope, b: Scope) {
 }
 const nativeKey = (row: { targetId: string }, id: string) => JSON.stringify([row.targetId, id]);
 const seatKey = (row: Scope) => JSON.stringify([row.targetId, row.memberId, row.memberId ? row.workspaceId : undefined]);
+const isSessionRelativeResponseId = (id: string) => /^(?:step-\d+|\d+)$/i.test(id);
 function index<T>(rows: Map<string, T[]>, key: string, row: T) {
   const list = rows.get(key);
   if (list) list.push(row);
@@ -152,8 +153,20 @@ export function mergeUsageSources(
   previousGatewayBilling: ReadonlyMap<string, RecordedUsageBilling>,
   hasQueriedAttribution: (row: GatewayUsageFeed["buckets"][number] | UnifiedUsageLedgerEntry) => boolean,
 ) {
-  const turns = runtime.map(turn => ({ turn, entry: runtimeEntry(turn), directory: recordDirs?.get(turn.recordId), matchedFile: undefined as string | undefined,
-    from: Date.parse(turn.startedAt) - 5_000, to: Date.parse(turn.ts) + 15_000 }));
+  const turns = runtime.map(turn => {
+    const entry = runtimeEntry(turn);
+    const totalInput = inputTokens(entry), totalOutput = outputTokens(entry);
+    const startedMs = Date.parse(turn.startedAt), endedMs = Date.parse(turn.ts);
+    return {
+      turn, entry, directory: recordDirs?.get(turn.recordId),
+      matchedTimedFile: undefined as string | undefined,
+      claimedResponses: new Set<string>(),
+      totalInput, totalOutput, matchedInput: 0, matchedOutput: 0,
+      inSlack: Math.max(2, Math.round(totalInput * 0.01)),
+      outSlack: Math.max(2, Math.round(totalOutput * 0.01)),
+      timedMatched: false, startedMs, endedMs, from: startedMs - 5_000, to: endedMs + 15_000,
+    };
+  });
   const runtimeTurns = new Map(turns.map(({ turn }) => [turn.id, turn]));
   const gatewayBilling = new Map<string, RecordedUsageBilling>();
   const byResponse = new Map<string, typeof turns>(), bySession = new Map<string, typeof turns>(), bySeat = new Map<string, typeof turns>();
@@ -165,30 +178,112 @@ export function mergeUsageSources(
     if (turn.nativeSessionId) index(bySession, nativeKey(turn, turn.nativeSessionId), item);
     index(bySeat, seatKey(entry), item);
   }
-  let dedupedNativeCount = 0;
-  const remaining = offline.filter(row => {
-    const compatible = (item: typeof turns[number]) => {
-      if (!scopesMatch(row, item.entry)) return false;
-      if (row.filePath && (item.directory ? !isPathWithin(item.directory, row.filePath) : item.matchedFile && item.matchedFile !== row.filePath)) return false;
-      return row.source === item.entry.source || row.source === "native" && row.sourceKind === undefined && row.gatewayRouted === undefined;
-    };
-    const time = Date.parse(row.ts);
-    const inTurn = (item: typeof turns[number]) => time >= item.from && time <= item.to && compatible(item);
-    const exact = [row.responseId, row.nativeRecordId].flatMap(id => id ? byResponse.get(nativeKey(row, id)) ?? [] : []).find(compatible);
-    const timed = row.nativeSessionId ? bySession.get(nativeKey(row, row.nativeSessionId))?.find(inTurn)
-      : bySeat.get(seatKey(row))?.find(item => inTurn(item) && sharedSeat(row, item.entry) && closeModels(row, item.entry));
-    const matched = exact ?? timed;
-    if (!matched) return true;
-    matched.matchedFile ??= row.filePath;
-    const { entry } = matched;
-    entry.workspaceId ??= row.workspaceId;
-    entry.memberId ??= row.memberId;
-    entry.identityId ??= row.identityId;
-    entry.accountId ??= row.accountId;
+  const usesDefaultNativeRoot = (item: typeof turns[number]) =>
+    item.entry.source === "native" ||
+    (item.entry.source === "account-pool" && Boolean(item.entry.accountId && isNativeHarnessAccountId(item.entry.accountId)));
+  const inRecordedDir = (item: typeof turns[number], row: LocalUsageEntry) =>
+    !row.filePath || !item.directory || isPathWithin(item.directory, row.filePath) ||
+    (usesDefaultNativeRoot(item) && Boolean(item.turn.workspaceId) && row.sourceKind === undefined && row.gatewayRouted !== true) ||
+    (item.entry.source === "account-pool" && Boolean(item.entry.accountId) && row.sourceKind === "account-pool" && row.accountId === item.entry.accountId);
+  const compatible = (item: typeof turns[number], row: LocalUsageEntry) =>
+    !(row.nativeSessionId && item.turn.nativeSessionId && row.nativeSessionId !== item.turn.nativeSessionId) &&
+    scopesMatch(row, item.entry) && inRecordedDir(item, row) &&
+    (row.source === item.entry.source ||
+      (row.source === "native" && row.sourceKind === undefined && row.gatewayRouted === undefined) ||
+      (usesDefaultNativeRoot(item) && row.source === "native" && row.sourceKind === undefined && row.gatewayRouted !== true));
+  const applyOffline = (item: typeof turns[number], row: LocalUsageEntry) => {
+    const { entry } = item;
+    entry.workspaceId ??= row.workspaceId; entry.memberId ??= row.memberId;
+    entry.identityId ??= row.identityId; entry.accountId ??= row.accountId;
     if (row.billing === "subscription") entry.billing = "subscription";
+    item.matchedInput += inputTokens(row);
+    item.matchedOutput += outputTokens(row);
     dedupedNativeCount++;
-    return false;
-  });
+  };
+
+  let dedupedNativeCount = 0;
+  const claimedOffline = new Set<number>();
+  // Pass 1: exact responseId / nativeRecordId reconciliation across all offline rows first.
+  for (let i = 0; i < offline.length; i++) {
+    const row = offline[i]!;
+    for (const id of [row.responseId, row.nativeRecordId]) {
+      if (!id) continue;
+      const relative = isSessionRelativeResponseId(id);
+      const found = byResponse.get(nativeKey(row, id))?.find(item =>
+        !item.claimedResponses.has(id) &&
+        (!relative || (Boolean(row.nativeSessionId) && row.nativeSessionId === item.turn.nativeSessionId)) &&
+        compatible(item, row));
+      if (!found) continue;
+      claimedOffline.add(i);
+      found.claimedResponses.add(id);
+      applyOffline(found, row);
+      break;
+    }
+  }
+  // Pass 2: order-independent timed [-5s, +15s] dedup prioritizing residual fit with cumulative slack and grace-zone orphan guard.
+  const canAddRow = (item: typeof turns[number], rowIn: number, rowOut: number) => {
+    if (rowIn === 0 && rowOut === 0) return !item.timedMatched && item.totalInput === 0 && item.totalOutput === 0;
+    if (item.matchedInput >= item.totalInput && item.matchedOutput >= item.totalOutput) return false;
+    const advances = (item.matchedInput < item.totalInput && rowIn > 0) || (item.matchedOutput < item.totalOutput && rowOut > 0);
+    return advances && item.matchedInput + rowIn <= item.totalInput + item.inSlack &&
+      item.matchedOutput + rowOut <= item.totalOutput + item.outSlack;
+  };
+  const timedEligible = (item: typeof turns[number], row: LocalUsageEntry, time: number) =>
+    time >= item.from && time <= item.to &&
+    !(row.responseId && item.turn.responseIds?.length) &&
+    !(row.responseId && isSessionRelativeResponseId(row.responseId) && (!row.nativeSessionId || row.nativeSessionId !== item.turn.nativeSessionId)) &&
+    !(!item.directory && row.filePath && item.matchedTimedFile && item.matchedTimedFile !== row.filePath) &&
+    compatible(item, row);
+  type TimedEdge = { idx: number; item: typeof turns[number]; row: LocalUsageEntry; time: number; dist: number; rowIn: number; rowOut: number };
+  const edges: TimedEdge[] = [];
+  for (let i = 0; i < offline.length; i++) {
+    if (claimedOffline.has(i)) continue;
+    const row = offline[i]!, time = Date.parse(row.ts), rowIn = inputTokens(row), rowOut = outputTokens(row);
+    const pool = row.nativeSessionId ? bySession.get(nativeKey(row, row.nativeSessionId))
+      : bySeat.get(seatKey(row))?.filter(item => sharedSeat(row, item.entry) && closeModels(row, item.entry));
+    for (const item of pool ?? []) {
+      if (!timedEligible(item, row, time) || !canAddRow(item, rowIn, rowOut)) continue;
+      const dist = time < item.startedMs ? item.startedMs - time : time > item.endedMs ? time - item.endedMs : 0;
+      edges.push({ idx: i, item, row, time, dist, rowIn, rowOut });
+    }
+  }
+  const claimTimed = (e: TimedEdge) => {
+    claimedOffline.add(e.idx);
+    e.item.timedMatched = true;
+    if (!e.item.directory && e.row.filePath) e.item.matchedTimedFile ??= e.row.filePath;
+    applyOffline(e.item, e.row);
+  };
+  const residualScore = (e: TimedEdge) => {
+    const needIn = Math.max(0, e.item.totalInput - e.item.matchedInput);
+    const needOut = Math.max(0, e.item.totalOutput - e.item.matchedOutput);
+    const errIn = Math.abs(e.rowIn - needIn), errOut = Math.abs(e.rowOut - needOut);
+    return { approxWhole: errIn <= e.item.inSlack && errOut <= e.item.outSlack, err: errIn + errOut, needIn, needOut };
+  };
+  // Step 2a: whole-turn residual matches first (order-independent across scan permutations).
+  const wholeEdges = edges.filter(e => residualScore(e).approxWhole).sort((a, b) =>
+    residualScore(a).err - residualScore(b).err || a.dist - b.dist || a.time - b.time || a.row.id.localeCompare(b.row.id));
+  for (const e of wholeEdges) {
+    if (claimedOffline.has(e.idx) || !timedEligible(e.item, e.row, e.time) || !canAddRow(e.item, e.rowIn, e.rowOut)) continue;
+    if (residualScore(e).approxWhole) claimTimed(e);
+  }
+  // Step 2b: multi-step residual fragments, rejecting grace-zone orphans whose candidate pool cannot cover the remaining turn.
+  const partialEdges = edges.filter(e => !claimedOffline.has(e.idx)).sort((a, b) =>
+    residualScore(a).err - residualScore(b).err || a.dist - b.dist || a.time - b.time || a.row.id.localeCompare(b.row.id));
+  for (const e of partialEdges) {
+    if (claimedOffline.has(e.idx) || !timedEligible(e.item, e.row, e.time) || !canAddRow(e.item, e.rowIn, e.rowOut)) continue;
+    const { approxWhole, needIn, needOut } = residualScore(e);
+    if (!approxWhole && e.dist > 0) {
+      let poolIn = 0, poolOut = 0;
+      for (const other of edges) {
+        if (other.item !== e.item || claimedOffline.has(other.idx)) continue;
+        if (!e.item.directory && e.row.filePath && other.row.filePath && other.row.filePath !== e.row.filePath) continue;
+        if (timedEligible(e.item, other.row, other.time)) { poolIn += other.rowIn; poolOut += other.rowOut; }
+      }
+      if (poolIn + e.item.inSlack < needIn || poolOut + e.item.outSlack < needOut) continue;
+    }
+    claimTimed(e);
+  }
+  const remaining = offline.filter((_, i) => !claimedOffline.has(i));
   const gateway = [...(feed?.recentLedger ?? [])].sort(ordered);
   const ledgerWindowStart = gateway[0]?.ts;
   const firstGatewayTime = Date.parse(ledgerWindowStart ?? "");

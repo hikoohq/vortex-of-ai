@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
-  computeEquivalentApiCost, REFERENCE_MODEL_PRICES, resolveEffectiveModelPrice, resolveReferenceModelPrice,
+  computeEquivalentApiCost, DEFAULT_QUOTA_TOKEN_WEIGHTS, REFERENCE_MODEL_PRICES,
+  resolveEffectiveModelPrice, resolveQuotaTierWeightProfile, resolveReferenceModelPrice,
 } from "../dist/index.js";
 
 test("text references match the most specific model and its provider, version and snapshot aliases", () => {
@@ -52,4 +53,31 @@ test("Claude long-context suffix uses the same reference and keeps custom model 
   const rule = { id: "long-context", model, inputPerM: 10, outputPerM: 50, cacheReadPerM: 1, cacheWritePerM: 12.5 };
   assert.equal(resolveEffectiveModelPrice({ model }, [rule]).priceSource, "custom");
   assert.equal(resolveEffectiveModelPrice({ model: "anthropic/claude-opus-4-6" }, [rule]).priceSource, "default");
+});
+
+test("dimensionless quota tier weights never fabricate USD prices for unpriced models", () => {
+  assert.deepEqual(DEFAULT_QUOTA_TOKEN_WEIGHTS, { inputPerM: 1, outputPerM: 5, cacheReadPerM: 0.1, cacheWritePerM: 1.25 });
+  for (const unpriced of [
+    "gemini-4-neon-xhigh", "gemini-4-carbon-high", "gemini-4-argon-high", "gemini-helium-low", "claude-opus-5-5-high",
+  ]) {
+    assert.deepEqual(resolveEffectiveModelPrice({ model: unpriced }), { price: null, priceSource: "unpriced" });
+  }
+  assert.deepEqual(resolveQuotaTierWeightProfile("claude-opus-5-5-high"), { inputPerM: 5, outputPerM: 25, cacheReadPerM: 0.5, cacheWritePerM: 6.25 });
+  assert.deepEqual(resolveQuotaTierWeightProfile("claude-sonnet-5"), { inputPerM: 3, outputPerM: 15, cacheReadPerM: 0.3, cacheWritePerM: 3.75 });
+  assert.deepEqual(resolveQuotaTierWeightProfile("claude-haiku-5"), { inputPerM: 1, outputPerM: 5, cacheReadPerM: 0.1, cacheWritePerM: 1.25 });
+  assert.deepEqual(resolveQuotaTierWeightProfile("gemini-helium-low"), { inputPerM: 0.25, outputPerM: 1.5, cacheReadPerM: 0.025, cacheWritePerM: 0.25 });
+  assert.deepEqual(resolveQuotaTierWeightProfile("gemini-4-flash-lite"), { inputPerM: 0.25, outputPerM: 1.5, cacheReadPerM: 0.025, cacheWritePerM: 0.25 });
+  assert.deepEqual(resolveQuotaTierWeightProfile("gemini-4-flash"), { inputPerM: 0.5, outputPerM: 3, cacheReadPerM: 0.05, cacheWritePerM: 0.5 });
+  assert.deepEqual(resolveQuotaTierWeightProfile("gemini-4-carbon-high"), { inputPerM: 2, outputPerM: 12, cacheReadPerM: 0.2, cacheWritePerM: 2 });
+  assert.deepEqual(resolveQuotaTierWeightProfile("gemini-4-neon-xhigh"), { inputPerM: 2, outputPerM: 12, cacheReadPerM: 0.2, cacheWritePerM: 2 });
+  assert.deepEqual(resolveQuotaTierWeightProfile("gemini-4-argon-high"), { inputPerM: 2, outputPerM: 12, cacheReadPerM: 0.2, cacheWritePerM: 2 });
+  assert.deepEqual(resolveQuotaTierWeightProfile("gpt-6-nano"), { inputPerM: 0.05, outputPerM: 0.4, cacheReadPerM: 0.005, cacheWritePerM: 0.05 });
+  assert.deepEqual(resolveQuotaTierWeightProfile("gpt-6-mini"), { inputPerM: 0.25, outputPerM: 2, cacheReadPerM: 0.025, cacheWritePerM: 0.25 });
+  assert.deepEqual(resolveQuotaTierWeightProfile("gpt-6"), { inputPerM: 1.25, outputPerM: 10, cacheReadPerM: 0.125, cacheWritePerM: 1.25 });
+  assert.deepEqual(resolveEffectiveModelPrice({ model: "gpt-6" }), { price: null, priceSource: "unpriced" });
+  assert.deepEqual(resolveQuotaTierWeightProfile("codex-spark"), { inputPerM: 1.25, outputPerM: 10, cacheReadPerM: 0.125, cacheWritePerM: 1.25 });
+  assert.deepEqual(resolveQuotaTierWeightProfile("claude-sonnet-4-6"), { inputPerM: 3, outputPerM: 15, cacheReadPerM: 0.3, cacheWritePerM: 3.75 });
+  assert.equal(resolveQuotaTierWeightProfile("gpt-5", undefined, { isLocalFree: true }), undefined);
+  assert.equal(resolveQuotaTierWeightProfile("unknown"), undefined);
+  assert.equal(resolveQuotaTierWeightProfile("(unknown)"), undefined);
 });
