@@ -71,6 +71,7 @@ export interface OnboardingHarnessLike {
   available: boolean;
   granted: boolean;
   approvalState?: "granted" | "pending" | "changed";
+  quota?: { errorKind?: string | null } | null;
   capabilities?: HarnessInstallationCapabilityOverride;
 }
 
@@ -433,8 +434,11 @@ export function pickPreferredTrustedHarnessId(
   preferredId?: string | null,
 ): string | undefined {
   const trusted = harnesses.filter((harness) => harness.available && harness.granted && isValidHikooId(harness.id) && !launchUnavailable(harness.capabilities));
-  return trusted.find((harness) => harness.id === preferredId)?.id ??
-    trusted.find((harness) => !desktopOnly(harness.capabilities) && isCli(harness.targetId))?.id ?? trusted[0]?.id;
+  const explicit = trusted.find((harness) => harness.id === preferredId);
+  if (explicit) return explicit.id;
+  const healthy = trusted.filter((harness) => harness.quota?.errorKind !== "auth");
+  const pool = healthy.length > 0 ? healthy : trusted;
+  return pool.find((harness) => !desktopOnly(harness.capabilities) && isCli(harness.targetId))?.id ?? pool[0]?.id;
 }
 
 export function buildOnboardingScenarioNavigation({ scenario, selectedHarnessId, cwd, installedPageIds }: {

@@ -224,6 +224,10 @@ export const USAGE_MESSAGES: MessageBundle = {
   "shared.usage.charts.trendAria": { "zh-CN": "{title} 图表", en: "{title} chart" },
   "shared.usage.charts.hoverHint": { "zh-CN": "悬停或点击图表柱点查看分项明细", en: "Hover or focus chart points for detailed breakdown" },
   "shared.usage.charts.emptyTrend": { "zh-CN": "当前筛选区间暂无趋势数据", en: "No trend points in selected range" },
+  "shared.usage.charts.emptyCostUnpriced": {
+    "zh-CN": "当前区间请求均未匹配参考单价，暂无费用趋势",
+    en: "No priced requests in this range yet",
+  },
   "shared.usage.charts.emptyTrendGuide": {
     "zh-CN": "发起对话或放大上方时间范围后，这里会自动绘制用量趋势。",
     en: "Start a chat or widen the time range above to see usage trends here.",

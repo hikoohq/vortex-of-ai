@@ -178,6 +178,11 @@ export function UsageTrendChart({
     );
   }, [effectiveView, series]);
 
+  const hasUnpricedRequestsOnly = useMemo(
+    () => effectiveView === "cost" && !hasSeriesData && series.some((p) => finiteNonNeg(p.requests) > 0),
+    [effectiveView, hasSeriesData, series],
+  );
+
   const scale = useMemo(() => {
     if (!hasSeriesData) return { maxY: 1, maxY2: 1 };
     if (effectiveView === "tokens") return { maxY: Math.max(1, ...series.map(effectivePointTotal)), maxY2: 1 };
@@ -281,14 +286,18 @@ export function UsageTrendChart({
       {!hasSeriesData ? (
         <div className="sp-usage-chart-empty" data-empty="true" role="status">
           <strong className="sp-usage-chart-empty-title">
-            {tr("shared.usage.charts.emptyTrend", "当前筛选区间暂无趋势数据")}
+            {hasUnpricedRequestsOnly
+              ? tr("shared.usage.charts.emptyCostUnpriced", "当前区间请求均未匹配参考单价，暂无费用趋势")
+              : tr("shared.usage.charts.emptyTrend", "当前筛选区间暂无趋势数据")}
           </strong>
-          <p className="sp-usage-chart-empty-hint">
-            {tr(
-              "shared.usage.charts.emptyTrendGuide",
-              "发起对话或放大上方时间范围后，这里会自动绘制用量趋势。",
-            )}
-          </p>
+          {!hasUnpricedRequestsOnly && (
+            <p className="sp-usage-chart-empty-hint">
+              {tr(
+                "shared.usage.charts.emptyTrendGuide",
+                "发起对话或放大上方时间范围后，这里会自动绘制用量趋势。",
+              )}
+            </p>
+          )}
         </div>
       ) : (
         <>

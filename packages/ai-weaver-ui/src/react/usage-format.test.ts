@@ -823,6 +823,39 @@ describe("shared usage UI perspective rendering", () => {
       assert.ok(emptyChartHtml.includes("sp-usage-chart-empty"), "empty chart must render quiet empty placeholder");
       assert.ok(!emptyChartHtml.includes("悬停柱子查看"), "empty chart must hide hover hint");
       assert.ok(!emptyChartHtml.includes("<svg"), "empty chart must not render misleading 0/1/1 axis SVG");
+      assert.ok(emptyChartHtml.includes("发起对话或放大上方时间范围"), "true empty chart keeps range guide");
+
+      const unpricedCostSeries = [
+        {
+          key: "2026-12-20",
+          label: "12-20",
+          requests: 11510,
+          errors: 0,
+          freshInputTokens: 1000,
+          cacheReadTokens: 0,
+          cacheWriteTokens: 0,
+          visibleOutputTokens: 500,
+          reasoningTokens: 0,
+          totalTokens: 1500,
+          estimatedCostUsd: null,
+          cacheHitRate: null,
+          ttftP50Ms: null,
+          avgTps: null,
+        },
+      ];
+      const unpricedZhHtml = renderToStaticMarkup(
+        createElement(UsageTrendChart, { series: unpricedCostSeries, view: "cost" }),
+      );
+      assert.ok(unpricedZhHtml.includes("当前区间请求均未匹配参考单价，暂无费用趋势"));
+      assert.ok(!unpricedZhHtml.includes("发起对话或放大上方时间范围"));
+
+      i18n.set("en");
+      const unpricedEnHtml = renderToStaticMarkup(
+        createElement(UsageTrendChart, { series: unpricedCostSeries, view: "cost" }),
+      );
+      assert.ok(unpricedEnHtml.includes("No priced requests in this range yet"));
+      assert.ok(!unpricedEnHtml.includes("Start a chat or widen"));
+      i18n.set("zh-CN");
 
       const nativeHtml = renderToStaticMarkup(
         createElement(UsageNativeMetaStrip, {

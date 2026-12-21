@@ -351,6 +351,12 @@ test("scenarios use existing shell focus, validated options and plugin settings 
   ];
   assert.equal(pickPreferredTrustedHarnessId(choices, "desktop"), "desktop");
   assert.equal(pickPreferredTrustedHarnessId(choices, "missing"), "codex");
+
+  const authBrokenCli = registered({ id: "broken-cli", targetId: "claude-code-cli", granted: true, quota: { errorKind: "auth" } });
+  const healthyCli = registered({ id: "healthy-cli", targetId: "codex-cli", granted: true, quota: null });
+  const authBrokenDesktop = registered({ id: "broken-desktop", targetId: "example-desktop", granted: true, quota: { errorKind: "auth" } });
+  assert.equal(pickPreferredTrustedHarnessId([authBrokenCli, healthyCli], null), "healthy-cli");
+  assert.equal(pickPreferredTrustedHarnessId([authBrokenCli, authBrokenDesktop], null), "broken-cli");
 });
 
 test("CatalogOnboardingWizard renders previous and current paths for changed candidates in zh-CN and en", async () => {
