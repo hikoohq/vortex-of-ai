@@ -335,9 +335,11 @@ test("manual quota probes a clean profile before the first session and verifies 
   const configDir = join(home, "runtime", "clean-profiles", adapter.targetId, "local");
   const accountFingerprint = "a".repeat(16);
   let fingerprint: string | null = null;
-  const read = t.mock.fn(async (_options: HarnessReadQuotaOptions): Promise<HarnessQuotaUpdate> => ({
-    source: "adapter-query", state: "ok", remaining: 42, checkedAt: new Date().toISOString(), accountFingerprint,
-  }));
+  let loginDuringProbe = false;
+  const read = t.mock.fn(async (_options: HarnessReadQuotaOptions): Promise<HarnessQuotaUpdate> => {
+    if (loginDuringProbe) fingerprint = accountFingerprint;
+    return { source: "adapter-query", state: "ok", remaining: 42, checkedAt: new Date().toISOString(), accountFingerprint };
+  });
   Object.assign(adapter, { readQuotaOffline: read, readAccountFingerprint: async () => fingerprint });
   const refresh = (auto: boolean) => f.core<QuotaGetResult>("quota.refresh", { scope: "harness", scopeId: "local", auto });
   assert.deepEqual(await refresh(true), { snapshot: null });
@@ -348,8 +350,9 @@ test("manual quota probes a clean profile before the first session and verifies 
   const [options] = read.mock.calls[0].arguments;
   assert.deepEqual([options.entryPath, options.environment?.configDir, options.expectedFingerprint], [entryPath, configDir, undefined]);
   assert.equal((await lstat(configDir)).isDirectory(), true);
-  fingerprint = accountFingerprint;
+  loginDuringProbe = true;
   assert.equal((await refresh(false)).snapshot?.accountFingerprint, accountFingerprint);
+  assert.equal(read.mock.callCount(), 2);
   assert.equal(adapter.opened.length, 0);
 });
 

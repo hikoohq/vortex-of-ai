@@ -3,7 +3,20 @@ import { mkdtemp, rm, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
+import type { NotificationCenterSnapshot } from "@hikoo-core/ai-law-contracts";
 import { Notifications } from "../notifications.js";
+import { setupSessions } from "./session-fixture.js";
+
+test("only registered desktop engines appear in the quick restart list", async t => {
+  const { adapter, confirm, core } = await setupSessions(t);
+  Object.assign(adapter.capabilities, { openDesktop: true, recoveryActions: ["reopen-desktop"] });
+  Object.assign(adapter, { recover: async () => ({ action: "reopen-desktop", recovered: true }) });
+  await confirm();
+  const targets = async () => (await core<NotificationCenterSnapshot>("notifications.list", {})).restartTargets;
+  assert.deepEqual(await targets(), []);
+  Object.assign(adapter, { kind: "desktop" });
+  assert.deepEqual((await targets()).map(target => target.targetId), [adapter.targetId]);
+});
 
 test("notification suppression survives a restart and a new version is unread", async t => {
   const dir = await mkdtemp(join(tmpdir(), "notifications-"));

@@ -96,7 +96,7 @@ function canonicalOrResolved(path: string): Promise<string> {
   return canonicalSandboxPath(path).catch(() => resolve(path));
 }
 
-async function validateDirectory(path: string, hikooHome: string, homeDir?: string): Promise<string> {
+async function validateDirectory(path: string, hikooHome: string, homeDir?: string) {
   const { canonical, ancestor } = await directoryPath(path);
   if (isWorkspaceVolumeRoot(canonical)) throw invalidDir("volume_root");
 
@@ -108,24 +108,30 @@ async function validateDirectory(path: string, hikooHome: string, homeDir?: stri
   if ([...protectedPaths, ...canonicalProtectedPaths].some(path => overlaps(path, canonical))) {
     throw invalidDir("protected_path");
   }
-  await access(ancestor, constants.W_OK).catch(() => { throw invalidDir("parent_not_writable"); });
-  return canonical;
+  return { canonical, ancestor };
+}
+
+function requireWritable(ancestor: string): Promise<void> {
+  return access(ancestor, constants.W_OK).catch(() => { throw invalidDir("parent_not_writable"); });
 }
 
 export async function validateDefaultWorkspacesDir(dir: string, hikooHome: string, homeDir?: string): Promise<string> {
-  return validateDirectory(absoluteDirectoryPath(dir, homeDir), hikooHome, homeDir);
+  const { canonical, ancestor } = await validateDirectory(absoluteDirectoryPath(dir, homeDir), hikooHome, homeDir);
+  await requireWritable(ancestor);
+  return canonical;
 }
 
 export async function validateDefaultWorkspacesDirSetting(value: unknown, hikooHome: string, homeDir?: string): Promise<string | undefined> {
   if (value == null || (typeof value === "string" && !value.trim())) return undefined;
   if (typeof value !== "string") throw invalidDir("invalid_path");
   const path = absoluteDirectoryPath(value, homeDir);
-  const canonical = await validateDirectory(path, hikooHome, homeDir);
+  const { canonical, ancestor } = await validateDirectory(path, hikooHome, homeDir);
   const canonicalDefault = await canonicalOrResolved(defaultWorkspacesDirPath(homeDir));
   if (workspaceRootPathKey(canonical, process.platform) === workspaceRootPathKey(canonicalDefault, process.platform)) {
     if (overlaps(path, resolve(hikooHome))) throw invalidDir("protected_path");
     return undefined;
   }
+  await requireWritable(ancestor);
   return canonical;
 }
 

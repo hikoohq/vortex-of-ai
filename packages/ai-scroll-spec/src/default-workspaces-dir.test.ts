@@ -6,7 +6,7 @@ import { test, type TestContext } from "node:test";
 import { DETAIL_CODES, failedPrecondition } from "@hikoo-core/ai-law-contracts";
 import {
   allocatePlannedWorkspaceRootPath, allocateWorkspaceRootPath, createWorkspaceInDefaultDir, planWorkspaceRootPath,
-  readDefaultWorkspacesDir, validateDefaultWorkspacesDir, validateDefaultWorkspacesDirSetting,
+  defaultWorkspacesDirPath, readDefaultWorkspacesDir, validateDefaultWorkspacesDir, validateDefaultWorkspacesDirSetting,
 } from "./default-workspaces-dir.js";
 import { createWorkspace } from "./files.js";
 
@@ -40,7 +40,8 @@ test("default workspace directory rejects unsafe paths, including symlink target
 test("default workspace directory requires the nearest existing directory to be writable", {
   skip: process.platform === "win32" || process.getuid?.() === 0,
 }, async t => {
-  const { userHome, home, base } = await fixture(t);
+  const { userHome, home } = await fixture(t);
+  const base = join(userHome, "custom-workspaces");
   const writable = join(base, "writable");
   await mkdir(writable, { recursive: true });
   await chmod(base, 0o500);
@@ -55,6 +56,23 @@ test("default workspace directory requires the nearest existing directory to be 
       join(virtualHome, "hikoo-workspaces"));
   } finally {
     await chmod(base, 0o700);
+  }
+});
+
+test("workspace directory settings can restore the system default from a read-only home", {
+  skip: process.platform === "win32" || process.getuid?.() === 0,
+}, async t => {
+  const { userHome, home } = await fixture(t);
+  const systemDefault = defaultWorkspacesDirPath(userHome);
+  await chmod(userHome, 0o555);
+  try {
+    assert.equal(await validateDefaultWorkspacesDirSetting(systemDefault, home, userHome), undefined);
+    await assert.rejects(validateDefaultWorkspacesDirSetting(join(userHome, "custom"), home, userHome), {
+      code: "INVALID_ARGUMENT", details: { code: DETAIL_CODES.DEFAULT_WORKSPACES_DIR_INVALID, reason: "parent_not_writable" },
+    });
+    await assert.rejects(stat(systemDefault), { code: "ENOENT" });
+  } finally {
+    await chmod(userHome, 0o700);
   }
 });
 

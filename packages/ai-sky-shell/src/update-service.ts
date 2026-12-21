@@ -1,7 +1,7 @@
 import { execFile } from "node:child_process";
 import { createHash, verify as cryptoVerify } from "node:crypto";
 import { constants as fsConstants, createWriteStream } from "node:fs";
-import { access, mkdir, mkdtemp, open, readdir, realpath, rename, rm, rmdir } from "node:fs/promises";
+import { access, mkdir, mkdtemp, open, readdir, realpath, rename, rm, rmdir, writeFile } from "node:fs/promises";
 import { request as httpRequest, type IncomingMessage } from "node:http";
 import { request as httpsRequest } from "node:https";
 import { tmpdir } from "node:os";
@@ -9,9 +9,12 @@ import { basename, dirname, join } from "node:path";
 import { promisify } from "node:util";
 import { failedPrecondition, invalidArgument, isVortexError, unavailable } from "@hikoo-core/ai-law-contracts";
 import { DEFAULT_PLATFORM_ORIGIN } from "@hikoo-core/ai-throne-runtime";
+import { waitForProcessExit } from "./autostart.js";
 import { isPermissionError, readMacosBundleIdentifier } from "./macos-app-location.js";
 
 const execFileAsync = promisify(execFile);
+type MacosUpdateCommand = (file: string, args: string[], options: { timeout: number }) =>
+  Promise<{ stdout: string; stderr: string }>;
 
 export const UPDATE_CHANGED_EVENT = "shell.update.changed";
 
@@ -344,9 +347,9 @@ export async function verifyNativeInstallerSignature(
 }
 
 export async function verifyMacosUpdateBundle(
-  bundlePath: string, bundleId: string, expectedVersion: string,
+  bundlePath: string, bundleId: string, expectedVersion: string, run: MacosUpdateCommand = execFileAsync,
 ): Promise<string> {
-  const { stdout } = await execFileAsync(
+  const { stdout } = await run(
     "/usr/bin/plutil", ["-convert", "json", "-o", "-", join(bundlePath, "Contents", "Info.plist")], { timeout: 5_000 },
   );
   const { CFBundleIdentifier: id, CFBundleExecutable: executable, CFBundleShortVersionString: version } = JSON.parse(stdout);
@@ -356,12 +359,12 @@ export async function verifyMacosUpdateBundle(
     throw failedPrecondition("更新应用的标识、版本或可执行文件与发行信息不符。");
   }
 
-  const { stdout: ruleOutput, stderr } = await execFileAsync(
+  const { stdout: ruleOutput, stderr } = await run(
     "/usr/bin/codesign", ["--display", "-r-", String(process.pid)], { timeout: 10_000 },
   );
   const requirement = /^designated\s*=>\s*(.+)$/m.exec(ruleOutput + "\n" + stderr)?.[1];
   if (!requirement) throw failedPrecondition("无法确认当前应用的代码签名身份。");
-  await execFileAsync("/usr/bin/codesign", [
+  await run("/usr/bin/codesign", [
     "--verify", "--deep", "--strict", "--test-requirement", "=" + requirement, bundlePath,
   ], { timeout: 30_000 });
   const execPath = join(bundlePath, "Contents", "MacOS", executable);
@@ -370,31 +373,47 @@ export async function verifyMacosUpdateBundle(
   return execPath;
 }
 
-async function exchangeAppBundles(current: string, staged: string): Promise<void> {
+async function exchangeAppBundles(current: string, staged: string, run: MacosUpdateCommand): Promise<void> {
   // renamex_np with RENAME_SWAP exchanges populated directories in one filesystem operation.
-  await execFileAsync("/usr/bin/osascript", ["-l", "JavaScript", "-e", `
+  await run("/usr/bin/osascript", ["-l", "JavaScript", "-e", `
     function run(paths) {
       ObjC.bindFunction("renamex_np", ["int", ["char *", "char *", "unsigned int"]]);
       if ($.renamex_np(paths[0], paths[1], 2) !== 0) throw Error("Application bundle exchange failed");
     }`, current, staged], { timeout: 10_000 });
 }
 
+export async function sweepMacosUpdateStaging(currentBundle: string): Promise<void> {
+  const target = await realpath(currentBundle);
+  const parent = dirname(target);
+  const entries = await readdir(parent, { withFileTypes: true });
+  await Promise.all(entries.map(async entry => {
+    const pid = Number(/^\.hikoo-update-([1-9]\d*)-[A-Za-z0-9]{6}$/.exec(entry.name)?.[1]);
+    if (!entry.isDirectory() || !pid || pid === process.pid) return;
+    const staging = join(parent, entry.name);
+    // The new instance can start while the previous one is still handing off.
+    if (!await waitForProcessExit(pid)) return;
+    const installed = await access(join(staging, basename(target) + ".installed")).then(() => true, () => false);
+    if (installed) await rm(staging, { recursive: true, force: true });
+  }));
+}
+
 export async function installMacosDmgUpdate(
   installer: string, currentBundle: string, bundleId: string, version: string, relaunch: (bundle: string) => Promise<void>,
+  run: MacosUpdateCommand = execFileAsync,
 ): Promise<boolean> {
   if (!installer.toLowerCase().endsWith(".dmg")) return false;
   const target = await realpath(currentBundle);
-  const staging = await mkdtemp(join(dirname(target), ".hikoo-update-")).catch((error: unknown) => {
+  const staging = await mkdtemp(join(dirname(target), `.hikoo-update-${process.pid}-`)).catch((error: unknown) => {
     if (!isPermissionError(error)) throw error;
   });
   if (!staging) return false;
-  const stagedBundle = join(await realpath(staging), basename(target));
   let preserveBackup = false;
   try {
+    const stagedBundle = join(staging, basename(target));
     const mount = await mkdtemp(join(tmpdir(), "hikoo-update-"));
     let attached = false;
     try {
-      await execFileAsync("/usr/bin/hdiutil", ["attach", "-readonly", "-nobrowse", "-mountpoint", mount, installer], { timeout: 60_000 });
+      await run("/usr/bin/hdiutil", ["attach", "-readonly", "-nobrowse", "-mountpoint", mount, installer], { timeout: 60_000 });
       attached = true;
       const candidates = (await readdir(mount, { withFileTypes: true }))
         .filter(entry => entry.isDirectory() && entry.name.endsWith(".app"))
@@ -402,27 +421,32 @@ export async function installMacosDmgUpdate(
       const matching = (await Promise.all(candidates.map(async path => ({ path, id: await readMacosBundleIdentifier(path) }))))
         .filter(candidate => candidate.id === bundleId);
       if (matching.length !== 1) throw failedPrecondition("安装包内找不到唯一匹配的 Hikoo 应用。");
-      await execFileAsync("/usr/bin/ditto", [matching[0].path, stagedBundle], { timeout: 120_000 });
-      await verifyMacosUpdateBundle(stagedBundle, bundleId, version);
+      await run("/usr/bin/ditto", [matching[0].path, stagedBundle], { timeout: 120_000 });
+      await verifyMacosUpdateBundle(stagedBundle, bundleId, version, run);
     } finally {
       try {
-        if (attached) await execFileAsync("/usr/bin/hdiutil", ["detach", mount], { timeout: 30_000 });
+        if (attached) {
+          await run("/usr/bin/hdiutil", ["detach", mount], { timeout: 30_000 })
+            .catch(() => run("/usr/bin/hdiutil", ["detach", mount, "-force"], { timeout: 30_000 }));
+        }
       } finally {
         await rmdir(mount).catch(() => {});
       }
     }
-    await exchangeAppBundles(target, stagedBundle);
+    await exchangeAppBundles(target, stagedBundle, run);
+    preserveBackup = true;
     try {
       await relaunch(target);
     } catch (error) {
       try {
-        await exchangeAppBundles(target, stagedBundle);
+        await exchangeAppBundles(target, stagedBundle, run);
+        preserveBackup = false;
       } catch {
-        preserveBackup = true;
         throw unavailable("新版未能启动，原应用已保留在安装目录的备份中。");
       }
       throw error;
     }
+    await writeFile(join(staging, basename(target) + ".installed"), "").catch(() => {});
     return true;
   } finally {
     if (!preserveBackup) await rm(staging, { recursive: true, force: true }).catch(() => {});

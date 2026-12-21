@@ -20,7 +20,7 @@ import { PreferencesStore, validateWorkspaceDirectoryPatch } from "./preferences
 import { prepareSkyProtocol } from "./protocol.js";
 import { invalidatePluginPages, type SkyThrone } from "./plugin-page.js";
 import { launchSkyShell, type LaunchSkyShellOptions, type SkyShellInstance } from "./shell.js";
-import { compareSemver, installMacosDmgUpdate, isValidFullSemver, verifyMacosUpdateBundle } from "./update-service.js";
+import { compareSemver, installMacosDmgUpdate, isValidFullSemver, sweepMacosUpdateStaging, verifyMacosUpdateBundle } from "./update-service.js";
 import { logShell, watchAppProcesses } from "./watchdog.js";
 
 const execFileAsync = promisify(execFile);
@@ -137,6 +137,8 @@ export async function launchSkyDesktop(options: SkyDesktopOptions): Promise<SkyD
     Boolean(value && typeof value === "object" && !Array.isArray(value));
   const currentBundle = process.platform === "darwin" && app.isPackaged
     ? extractMacosAppBundlePath(process.execPath) : undefined;
+  if (currentBundle) void sweepMacosUpdateStaging(currentBundle)
+    .catch(error => logShell("warn", `could not remove the previous app update: ${String(error)}`));
   const relaunchArgs = [...argv.slice(1).filter(arg => !["--background", VERSION_HANDOFF_FLAG].includes(arg) && !arg.startsWith("-psn_")),
     VERSION_HANDOFF_FLAG];
   function quitAfterHandoff() {

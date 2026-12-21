@@ -110,11 +110,11 @@ test("fixed and pooled sessions use the native Codex login without changing its 
   assert.equal(offline.mock.calls[1].arguments[0].entryPath, f.entryPath);
   assert.equal(offline.mock.calls[1].arguments[0].environment?.configDir, managedDir);
   const cachedStatus = await core<HarnessAccountAuthStatusResult>(method("auth.status"), account);
-  assert.equal(cachedStatus.state, "logged-out");
+  assert.equal(cachedStatus.state, "logged-in");
   const refreshPool = (auto: boolean) => core<HarnessAccountPoolRefreshResult>(method("pool.refresh"), { targetId, auto });
   const managedReads = () => offline.mock.calls.filter(({ arguments: [options] }) => options.environment?.configDir === managedDir);
   const automatic = await refreshPool(true);
-  assert.equal(automatic.results.some(row => row.accountId === accountId), false);
+  assert.equal(automatic.results.find(row => row.accountId === accountId)?.snapshot?.accountFingerprint, managedFingerprint);
   assert.equal(managedReads().length, 1);
   const manual = await refreshPool(false);
   assert.equal(manual.results.find(row => row.accountId === accountId)?.snapshot?.accountFingerprint, managedFingerprint);
@@ -186,23 +186,32 @@ test("fixed and pooled sessions use the native Codex login without changing its 
   assert.deepEqual({ bytes: await readFile(authFile), mtimeMs: (await lstat(authFile)).mtimeMs }, original);
 });
 
-test("manual account quota restores a missing managed profile before probing", async t => {
+test("first manual quota refresh restores a missing profile and clears stale logged-out state", async t => {
   const f = await setupSessions(t);
   await f.confirm();
   await f.core(method("create"), { id: accountId, targetId: f.adapter.targetId, label: "Work" });
   const configDir = join(f.privateRoot, "harness-accounts", f.adapter.targetId, accountId);
   await rm(configDir, { recursive: true });
-  const read = t.mock.fn(async (_options: HarnessReadQuotaOptions): Promise<HarnessQuotaUpdate> => ({
-    source: "adapter-query", state: "ok", remaining: 42, checkedAt: new Date().toISOString(),
-  }));
-  Object.assign(f.adapter, { readQuotaOffline: read });
-  const refresh = (auto: boolean) => f.core<QuotaGetResult>("quota.refresh", { scope: "account", scopeId: accountId, auto });
+  const ref = { scope: "account", scopeId: accountId };
+  const accountFingerprint = "a".repeat(16);
+  let fingerprint: string | null = null;
+  const read = t.mock.fn(async (_options: HarnessReadQuotaOptions): Promise<HarnessQuotaUpdate> => {
+    fingerprint = accountFingerprint;
+    return { source: "adapter-query", state: "ok", remaining: 42, checkedAt: new Date().toISOString(), accountFingerprint };
+  });
+  Object.assign(f.adapter, { readQuotaOffline: read, readAccountFingerprint: async () => fingerprint });
+  const refresh = (auto: boolean) => f.core<QuotaGetResult>("quota.refresh", { ...ref, auto });
+  const status = () => f.core<HarnessAccountAuthStatusResult>(method("auth.status"), account);
+  assert.equal((await status()).state, "logged-out");
   assert.deepEqual(await refresh(true), { snapshot: null });
   assert.equal(read.mock.callCount(), 0);
   await assert.rejects(lstat(configDir), { code: "ENOENT" });
-  assert.equal((await refresh(false)).snapshot?.remaining, 42);
-  const { entryPath, environment } = read.mock.calls[0].arguments[0];
-  assert.deepEqual([entryPath, environment?.configDir], [f.entryPath, configDir]);
+  const { snapshot } = await refresh(false);
+  assert.deepEqual([snapshot?.remaining, snapshot?.accountFingerprint], [42, accountFingerprint]);
+  assert.equal((await status()).state, "logged-in");
+  assert.deepEqual(await f.core("quota.get", ref), { snapshot });
+  const { entryPath, environment, expectedFingerprint } = read.mock.calls[0].arguments[0];
+  assert.deepEqual([entryPath, environment?.configDir, expectedFingerprint], [f.entryPath, configDir, undefined]);
   assert.equal((await lstat(configDir)).isDirectory(), true);
   assert.equal(f.adapter.opened.length, 0);
 });

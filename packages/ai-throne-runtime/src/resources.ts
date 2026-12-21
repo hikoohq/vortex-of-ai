@@ -481,7 +481,7 @@ export class OpenResources {
       const stale = new Map(services.hostMcpStatus?.().items.map(item => [item.targetId, item]));
       return harnesses.flatMap(harness => {
         const adapter = services.chase.adapters.get(harness.targetId);
-        if (!harness.available || !harness.granted || !adapter?.recover || !harness.capabilities?.openDesktop ||
+        if (!harness.available || !harness.granted || adapter?.kind !== "desktop" || !adapter.recover || !harness.capabilities?.openDesktop ||
           !adapter.capabilities.recoveryActions?.includes("reopen-desktop")) return [];
         const status = stale.get(harness.targetId);
         return [{ harnessId: harness.id, targetId: harness.targetId, displayName: harness.name, available: true,
@@ -989,7 +989,8 @@ export class OpenResources {
     return buckets;
   }
 
-  private syncQuotaFingerprint(scope: StoredQuotaScope, scopeId: string, knownAccount?: HarnessAccountRecord) {
+  private syncQuotaFingerprint(scope: StoredQuotaScope, scopeId: string, knownAccount?: HarnessAccountRecord,
+    firstRead?: { update: HarnessQuotaUpdate; current: () => boolean }) {
     return this.quotaFingerprints.run(quotaScopeKey({ scope, id: scopeId }), async () => {
       if (this.closing) return null;
       const account = scope === "account" ? knownAccount ?? await this.harnessAccounts.findRecord(scopeId) : undefined;
@@ -1009,9 +1010,13 @@ export class OpenResources {
         try { fingerprint = await adapter.readAccountFingerprint(configDir ? { environment: { configDir } } : undefined); }
         catch { return null; }
       }
-      if (this.closing) return null;
+      if (this.closing || (firstRead && !firstRead.current())) return null;
       const expected = isValidAccountFingerprint(fingerprint) ? fingerprint : null;
-      await this.quota.setActiveFingerprint(scope, scopeId, expected);
+      // Establishing a fingerprint closes the old flight. Record its verified first
+      // observation in the same turn, before another refresh can claim the scope.
+      const activated = this.quota.setActiveFingerprint(scope, scopeId, expected);
+      if (firstRead && firstRead.update.accountFingerprint === expected) this.quota.record(scope, scopeId, firstRead.update);
+      await activated;
       return expected;
     });
   }
@@ -1105,7 +1110,7 @@ export class OpenResources {
     if (auto && expectedFingerprint === null) return { snapshot: null };
     const input = { ...target, bucket, auto };
     const { snapshot } = await (auto ? this.refreshAutomaticQuota(input, expectedFingerprint ?? undefined)
-      : this.refreshStoredQuota(input, expectedFingerprint));
+      : this.refreshStoredQuota(input, expectedFingerprint, account));
     return { snapshot: snapshot && projectQuotaScope(snapshot, scope, scopeId) };
   }
 
@@ -1167,14 +1172,21 @@ export class OpenResources {
     }
   }
 
-  private async refreshStoredQuota(input: StoredQuotaInput, expectedFingerprint: string | null | undefined): Promise<QuotaGetResult> {
+  private async refreshStoredQuota(input: StoredQuotaInput, expectedFingerprint: string | null | undefined,
+    account?: HarnessAccountRecord): Promise<QuotaGetResult> {
     const { scope, scopeId, bucket, auto } = input;
     const id = quotaScopeKey({ scope, id: scopeId, bucket });
+    const firstRead = !auto && expectedFingerprint === null;
     const result = await this.quota.refresh(scope, scopeId, async (ownsFlight, generation) => {
       const current = () => !this.closing && ownsFlight();
       const read = this.readQuotaUpdate(input, { current, generation, expectedFingerprint });
       const update = auto ? await read.catch(() => null) : await read;
       if (!current()) return null;
+      if (firstRead) {
+        if (update && isValidAccountFingerprint(update.accountFingerprint))
+          await this.syncQuotaFingerprint(scope, scopeId, undefined, { current, update: { ...update, bucket } });
+        return null;
+      }
       if (auto && (!update || update.errorKind === "transient" || update.errorKind === "parse" || isRuntimeQuotaCooldown(update))) {
         const kind = update?.errorKind === "parse" ? "parse" : "transient";
         const previous = this.quotaAutoBackoff.get(id);
@@ -1189,8 +1201,20 @@ export class OpenResources {
       return update;
     }, bucket, auto);
     const { snapshot, observation } = result;
-    if (snapshot?.accountFingerprint !== expectedFingerprint) return { snapshot: null };
-    if (!auto && isSuccessfulQuotaRead(observation)) this.quotaAutoBackoff.delete(id);
+    if (!snapshot || (firstRead ? !isValidAccountFingerprint(snapshot.accountFingerprint)
+      : snapshot.accountFingerprint !== expectedFingerprint)) return { snapshot: null };
+    if (!auto && isSuccessfulQuotaRead(observation ?? (firstRead ? snapshot : undefined))) {
+      this.quotaAutoBackoff.delete(id);
+      if (account && account.lastAuthState !== "logged-in") {
+        await this.harnessAccounts.withAccountLock(account.id, async () => {
+          const latest = await this.harnessAccounts.findRecord(account.id);
+          const cached = this.quota.get(scope, scopeId, bucket);
+          if (latest && latest.lastAuthState !== "logged-in" && cached &&
+            cached.accountFingerprint === snapshot.accountFingerprint && isSuccessfulQuotaRead(cached))
+            await this.harnessAccounts.recordLoginStatus(account.id, { state: "logged-in" });
+        });
+      }
+    }
     return { snapshot };
   }
 
@@ -1213,8 +1237,8 @@ export class OpenResources {
       if (expectedFingerprint === null && (!options.entryPath || !options.environment?.configDir)) return null;
       const update = await adapter.readQuotaOffline({ ...options, manual: true, generation,
         ...(expectedFingerprint != null && { expectedFingerprint }) }).catch(() => null);
-      if (expectedFingerprint === null || update?.accountFingerprint !== expectedFingerprint || (expectedFingerprint !== undefined &&
-          await this.syncQuotaFingerprint(scope, scopeId) !== expectedFingerprint)) return null;
+      if (expectedFingerprint !== null && (update?.accountFingerprint !== expectedFingerprint || (expectedFingerprint !== undefined &&
+          await this.syncQuotaFingerprint(scope, scopeId) !== expectedFingerprint))) return null;
       if (!update || !bucketed) return update;
       return (update.bucket ?? normalizeModelFamilyBucket(update.servedModel)) === bucket ? update : null;
     };

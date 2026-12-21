@@ -1,14 +1,17 @@
 import * as assert from "node:assert/strict";
+import { spawn } from "node:child_process";
 import { createHash, generateKeyPairSync, sign as cryptoSign } from "node:crypto";
+import { once } from "node:events";
 import { existsSync } from "node:fs";
-import { mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { cp, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { unavailable } from "@hikoo-core/ai-law-contracts";
-import { buildReleaseSignaturePayload, compareSemver, DesktopUpdateService, isValidFullSemver } from "./update-service.js";
+import { buildReleaseSignaturePayload, compareSemver, DesktopUpdateService, installMacosDmgUpdate, isValidFullSemver,
+  sweepMacosUpdateStaging } from "./update-service.js";
 
 test("SemVer parser and comparator handle stable and prerelease versions", () => {
   assert.equal(isValidFullSemver("0.3.10"), true);
@@ -20,6 +23,79 @@ test("SemVer parser and comparator handle stable and prerelease versions", () =>
   assert.equal(compareSemver("0.3.10-beta.1", "0.3.10"), -1);
   assert.equal(compareSemver("0.3.10-beta.2", "0.3.10-beta.10"), -1);
   assert.equal(compareSemver("0.4.0", "0.3.99"), 1);
+});
+
+test("DMG update retains the running app until a later startup and force-detaches a busy image", async t => {
+  const tmpHome = await realpath(await mkdtemp(join(tmpdir(), "hikoo-update-home-")));
+  t.after(() => rm(tmpHome, { recursive: true, force: true }));
+  const applications = join(tmpHome, "Applications");
+  const bundle = join(applications, "Hikoo.app");
+  const executable = join("Contents", "MacOS", "Hikoo");
+  const bundleId = "com.hikoohq.hikoo";
+  const plist = { CFBundleIdentifier: bundleId, CFBundleExecutable: "Hikoo", CFBundleShortVersionString: "0.1.4" };
+  await mkdir(join(bundle, "Contents", "MacOS"), { recursive: true });
+  await writeFile(join(bundle, executable), "previous", { mode: 0o755 });
+  const detach: string[][] = [];
+
+  const run = async (file: string, args: string[]) => {
+    if (file === "/usr/bin/hdiutil") {
+      if (args[0] === "attach") {
+        const staged = join(args[args.indexOf("-mountpoint") + 1], "Hikoo.app");
+        await mkdir(join(staged, "Contents", "MacOS"), { recursive: true });
+        await writeFile(join(staged, executable), "replacement", { mode: 0o755 });
+        await writeFile(join(staged, "Contents", "Info.plist"),
+          `<plist version="1.0"><dict><key>CFBundleIdentifier</key><string>${bundleId}</string></dict></plist>`);
+      } else {
+        assert.equal(args[0], "detach");
+        detach.push(args);
+        if (!args.includes("-force")) throw new Error("resource busy");
+        await rm(join(args[1], "Hikoo.app"), { recursive: true });
+      }
+    } else if (file === "/usr/bin/ditto") {
+      await cp(args[0], args[1], { recursive: true });
+    } else if (file === "/usr/bin/plutil") {
+      return { stdout: JSON.stringify(plist), stderr: "" };
+    } else if (file === "/usr/bin/codesign") {
+      return { stdout: "", stderr: args[0] === "--display" ? `designated => identifier "${bundleId}"` : "" };
+    } else {
+      assert.equal(file, "/usr/bin/osascript");
+      const [current, staged] = args.slice(-2);
+      await rename(current, staged + ".swap");
+      await rename(staged, current);
+      await rename(staged + ".swap", staged);
+    }
+    return { stdout: "", stderr: "" };
+  };
+  const install = (relaunch: (path: string) => Promise<void>) =>
+    installMacosDmgUpdate(join(tmpHome, "Hikoo.dmg"), bundle, bundleId, "0.1.4", relaunch, run);
+  const failure = new Error("relaunch failed");
+  await assert.rejects(install(async () => { throw failure; }), { message: failure.message });
+  assert.deepEqual(await readdir(applications), ["Hikoo.app"]);
+  assert.equal(await readFile(join(bundle, executable), "utf8"), "previous");
+
+  const relaunch = t.mock.fn(async (path: string) => {
+    assert.equal(path, bundle);
+    assert.equal(await readFile(join(path, executable), "utf8"), "replacement");
+  });
+  assert.equal(await install(relaunch), true);
+  assert.equal(relaunch.mock.callCount(), 1);
+  const [plain, forced] = detach.slice(2);
+  assert.deepEqual(forced, [...plain, "-force"]);
+  const [stageName] = (await readdir(applications)).filter(name => name.startsWith(".hikoo-update-"));
+  const staging = join(applications, stageName);
+  const oldExecutable = join(staging, "Hikoo.app", executable);
+  await sweepMacosUpdateStaging(bundle);
+  assert.equal(await readFile(oldExecutable, "utf8"), "previous");
+
+  const previous = spawn(process.execPath, ["--version"], { stdio: "ignore" });
+  await once(previous, "exit");
+  const retiredStaging = join(applications, stageName.replace(`-${process.pid}-`, `-${previous.pid}-`));
+  await rename(staging, retiredStaging);
+  const backup = await mkdtemp(join(applications, `.hikoo-update-${previous.pid}-`));
+  await sweepMacosUpdateStaging(bundle);
+  assert.equal(existsSync(retiredStaging), false);
+  assert.equal(existsSync(backup), true);
+  assert.equal(await readFile(join(bundle, executable), "utf8"), "replacement");
 });
 
 test("the update channel follows the version unless explicitly selected", t => {
