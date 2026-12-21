@@ -730,6 +730,45 @@ test("enabled evaluation restores the drawer for legacy Path of AI navigation", 
   assert.equal(window.webContents.sent.some(([, topic]) => topic === "shell.navigate"), false);
 });
 
+test("desktop pop-outs route through the main shell and preserve its drawer behavior", async t => {
+  const f = await fixture(t, { withEvaluationOverlays: true });
+  setEnv(t, "HIKOO_DISABLE_UPDATE_CHECK", "1");
+  const options = { entry, electron: f.electron, throne: f.throne, staticRootDir: join(f.root, "ui") };
+  const desktop = await launchSkyDesktop({ ...options, home: f.root, argv: ["--background"], evaluationMode: "enabled" });
+  assert.ok(desktop);
+  const asBridge = (shell: Awaited<ReturnType<typeof launchSkyShell>>) => {
+    t.after(() => shell.close());
+    return f.bridge(f.asWindow(shell.window));
+  };
+  const main = await desktop.openMain();
+  const host = asBridge(main), harness = asBridge(await desktop.openTool("harness"));
+  const market = { pageId: "market", tab: "market" };
+  const navigationEvents = () => f.asWindow(main.window).webContents.sent.filter(([, topic]) => topic === "shell.navigate");
+  assert.equal(await harness.invoke("shell.navigate", market), true);
+  assert.deepEqual(navigationEvents(), [[SKY_IPC.EVENT, "shell.navigate", market]]);
+  assert.equal(await harness.invoke("shell.focusTerminal", { terminalId: "shell-1" }), true);
+  const terminal = f.createdViews.find(view => view.webContents.getURL().endsWith("/terminal-drawer.html"));
+  assert.ok(terminal?.webContents.sent.some(([, topic, payload]) =>
+    topic === "shell.terminal.focus" && (payload as { terminalId?: string }).terminalId === "shell-1"));
+
+  const path = asBridge(await desktop.openTool(official));
+  const publish = { pageId: "market", tab: "publish" };
+  assert.equal(await path.invoke("shell.navigate", publish), true);
+  assert.equal((await host.invoke<{ open: boolean }>("shell.overlay.marketPublishState")).open, true);
+  assert.equal(await path.invoke("shell.navigate", { pageId: "plugin-hikoo-path-of-ai", tab: "evaluate", itemId: "ws-demo" }), true);
+  const evaluation = await host.invoke<{ open: boolean; request: { itemId: string } }>("shell.overlay.evaluationState");
+  assert.equal(evaluation.open, true);
+  assert.equal(evaluation.request.itemId, "ws-demo");
+
+  const unofficial = asBridge(await desktop.openTool(community));
+  await assert.rejects(unofficial.invoke("shell.navigate", market), { code: "FORBIDDEN" });
+  const standalone = asBridge(await launchSkyShell({
+    ...options, entry: { ...entry, mode: "standalone", builtinTarget: "harness" }, userDataDir: f.root,
+  }));
+  await assert.rejects(standalone.invoke("shell.navigate", market), { code: "NOT_FOUND" });
+  assert.deepEqual(navigationEvents(), [[SKY_IPC.EVENT, "shell.navigate", market]]);
+});
+
 test("macOS permissions IPC is restricted to the main Hikoo host", async t => {
   const f = await fixture(t);
   setEnv(t, "HIKOO_DISABLE_UPDATE_CHECK", "1");

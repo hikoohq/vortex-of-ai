@@ -392,7 +392,7 @@ export function ContextWindowOverrideField({
       : tr("shared.identity.contextWindowInherit", "留空继承网关模型/引擎默认");
 
   const error = state.invalid
-    ? tr("shared.identity.contextWindowInvalid", "请输入 1,024–100,000,000（1K–100M）之间的整数 token 数，或留空。")
+    ? tr("shared.identity.contextWindowInvalid", "请输入 1,024–100,000,000 之间的整数 token 数，或留空。")
     : undefined;
 
   let hint: string | undefined;

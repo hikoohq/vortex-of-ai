@@ -132,13 +132,14 @@ export function resolveHarnessProbeStatus(input: HarnessProbeStatusInput): Harne
       instanceCaps.openTui === false &&
       instanceCaps.openDesktop === false,
   );
-  const probeFailed = explicitUnavailable || cliDegradedUnavailable;
+  const unavailable = explicitUnavailable || cliDegradedUnavailable;
+  const probeFailed = !isDeclaredDesktopAdapter && unavailable;
 
   const rawTui = supportsTuiLaunch(input.effectiveCapabilities ?? undefined);
   const rawDesktop = supportsDesktopLaunch(input.effectiveCapabilities ?? undefined);
-  const supportsTui = !probeFailed && rawTui;
-  const supportsDesktop = (!probeFailed || isDeclaredDesktopAdapter) && rawDesktop;
-  const isPureDesktopInstance = !probeFailed && !supportsTui && supportsDesktop;
+  const supportsTui = !unavailable && rawTui;
+  const supportsDesktop = !unavailable && rawDesktop;
+  const isPureDesktopInstance = !unavailable && !supportsTui && supportsDesktop;
   const isDesktopEngine = isDeclaredDesktopAdapter || isPureDesktopInstance;
 
   const failureText = probeFailed
@@ -416,10 +417,10 @@ export function partitionCliLaunchCardsWithProbe<T extends CliProbeCardCandidate
   let probeFailedCount = 0;
   let unsupportedCount = 0;
   for (const card of cards) {
-    if (card.probeFailed) {
-      probeFailedCount += 1;
-    } else if (card.tuiSupported) {
+    if (card.tuiSupported) {
       launchableAll.push(card);
+    } else if (card.probeFailed) {
+      probeFailedCount += 1;
     } else if (card.desktopSupported) {
       desktopOnlyCount += 1;
     } else {

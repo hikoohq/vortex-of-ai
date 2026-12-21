@@ -146,7 +146,7 @@ export class Locations {
       }
       const envRoot = accountProfilesRoot ?? target.member?.root ?? cleanProfilesRoot;
       if (envRoot && location.environment.tempDir) await ensureMemberDirectory(envRoot, location.environment.tempDir);
-      return { ...location, cwd: target.cwd, identity: target.identity,
+      return { ...location, cwd: target.cwd, identity: target.identity, harness: target.harness,
         entryPath: adapter.kind === "cli" && extname(target.harness.entryPath).toLowerCase() === ".app" ? entry : target.harness.entryPath,
         isolatedLogin: identityProfileDir !== undefined };
     };
@@ -291,10 +291,11 @@ export class Locations {
     const warnings = isolated === false ? [{ code: "BROWSER_NOT_ISOLATED" }] : [];
     if (mode !== "external" && this.terminals?.pty.supported && this.terminals.shellOnline()) {
       try {
+        const identityName = location.identity?.name ?? location.harness.name;
         const { terminalId } = await this.terminals.pty.open({
-          kind: "shell", title: location.identity?.name, cwd: location.cwd,
+          kind: "shell", title: identityName, cwd: location.cwd,
           command: shell, args: ["-i"], env: shellEnv, focus: !workbench,
-          ...(workbench && { meta: { workbench: true, identityId: location.identity?.id, identityName: location.identity?.name } }),
+          ...(workbench && { meta: { workbench: true, identityName, ...(location.identity && { identityId: location.identity.id }) } }),
         }, () => { void cleanBrowser().catch(() => {}); });
         return { opened: true as const, mode: "embedded" as const, terminalId, warnings };
       } catch (error) {

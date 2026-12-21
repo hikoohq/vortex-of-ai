@@ -71,7 +71,7 @@ function getScrollAncestorBounds(anchor: HTMLElement, viewW: number, viewH: numb
     if (isScrollY || isScrollX) {
       const r = cur.getBoundingClientRect();
       if (r.height > 0 && r.bottom > r.top) {
-        const verticalScrollable = isScrollY && (cur.scrollHeight > cur.clientHeight + 1 || r.height >= 120);
+        const verticalScrollable = isScrollY && cur.scrollHeight > cur.clientHeight + 1;
         if (verticalScrollable) {
           top = Math.max(top, r.top);
           bottom = Math.min(bottom, r.bottom);
@@ -79,7 +79,7 @@ function getScrollAncestorBounds(anchor: HTMLElement, viewW: number, viewH: numb
         }
       }
       if (r.width > 0 && r.right > r.left) {
-        const horizontalScrollable = isScrollX && (cur.scrollWidth > cur.clientWidth + 1 || r.width >= 160);
+        const horizontalScrollable = isScrollX && cur.scrollWidth > cur.clientWidth + 1;
         if (horizontalScrollable) {
           left = Math.max(left, r.left);
           right = Math.min(right, r.right);
@@ -99,6 +99,62 @@ function getTopChromeBottom(anchor: HTMLElement, viewH: number): number {
   const rect = chrome.getBoundingClientRect();
   if (rect.height <= 0 || rect.bottom <= 0 || rect.bottom >= viewH * 0.35) return 0;
   return rect.bottom + 4;
+}
+
+export function isAnchorSubstantiallyClipped(
+  rect: { top: number; bottom: number; left: number; right: number; width: number; height: number },
+  clip: { top: number; bottom: number; left: number; right: number },
+): boolean {
+  if (rect.width === 0 && rect.height === 0) return false;
+  if (rect.bottom <= clip.top + 1 || rect.top >= clip.bottom - 1) return true;
+  if (rect.right <= clip.left + 1 || rect.left >= clip.right - 1) return true;
+  const visibleH = Math.max(0, Math.min(rect.bottom, clip.bottom) - Math.max(rect.top, clip.top));
+  if (rect.height > 0 && visibleH <= rect.height * 0.5) return true;
+  const visibleW = Math.max(0, Math.min(rect.right, clip.right) - Math.max(rect.left, clip.left));
+  if (rect.width > 0 && visibleW <= rect.width * 0.5) return true;
+  return false;
+}
+
+export function resolveAnchoredVerticalBounds(input: {
+  anchorTop: number;
+  anchorBottom: number;
+  viewH: number;
+  pad: number;
+  offset: number;
+  topChromeBottom: number;
+  placement: "bottom" | "top";
+  scrollBounds: Pick<ScrollAncestorBounds, "top" | "bottom" | "hasVerticalScrollContainer">;
+}): { minTop: number; maxBottom: number; spaceAbove: number; spaceBelow: number } {
+  const { anchorTop, anchorBottom, viewH, pad, offset, topChromeBottom, placement, scrollBounds } = input;
+  const baseMinTop = Math.max(pad, topChromeBottom);
+  const containerTop =
+    scrollBounds.hasVerticalScrollContainer && scrollBounds.top > baseMinTop
+      ? Math.min(scrollBounds.top, Math.max(baseMinTop, viewH - pad - 120))
+      : baseMinTop;
+  const containerBottom =
+    scrollBounds.hasVerticalScrollContainer && scrollBounds.bottom - containerTop >= 180
+      ? Math.min(viewH - pad, scrollBounds.bottom)
+      : viewH - pad;
+  const containerSpaceAbove = anchorTop - offset - containerTop;
+  const containerSpaceBelow = containerBottom - anchorBottom - offset;
+  const rawSpaceAbove = anchorTop - offset - baseMinTop;
+  const rawSpaceBelow = viewH - anchorBottom - offset - pad;
+
+  const useContainerTop =
+    placement === "top"
+      ? containerSpaceAbove >= 120 || containerSpaceAbove >= rawSpaceAbove
+      : Math.max(containerSpaceAbove, containerSpaceBelow) >= 120;
+  const minTop = useContainerTop ? containerTop : baseMinTop;
+  const spaceAbove = useContainerTop ? containerSpaceAbove : rawSpaceAbove;
+
+  const useContainerBottom =
+    placement === "bottom"
+      ? containerSpaceBelow >= 120 || containerSpaceBelow >= rawSpaceBelow
+      : Math.max(containerSpaceBelow, spaceAbove) >= 120;
+  const maxBottom = useContainerBottom ? containerBottom : viewH - pad;
+  const spaceBelow = useContainerBottom ? containerSpaceBelow : rawSpaceBelow;
+
+  return { minTop, maxBottom, spaceAbove, spaceBelow };
 }
 
 function isAnchorOutOfScrollBounds(
@@ -132,13 +188,12 @@ function isAnchorOutOfScrollBounds(
   }
   const chromeTop = getTopChromeBottom(anchor, viewH);
   if (chromeTop > clipTop) clipTop = chromeTop;
-  if (rect.bottom <= clipTop + 1 || rect.top >= clipBottom - 1) return true;
-  if (rect.right <= clipLeft + 1 || rect.left >= clipRight - 1) return true;
-  const clipH = clipBottom - clipTop;
-  if (clipH > 0 && rect.height <= clipH && (rect.top < clipTop - 1 || rect.bottom > clipBottom + 1)) {
-    return true;
-  }
-  return false;
+  return isAnchorSubstantiallyClipped(rect, {
+    top: clipTop,
+    bottom: clipBottom,
+    left: clipLeft,
+    right: clipRight,
+  });
 }
 
 /**
@@ -222,21 +277,16 @@ export function useAnchoredPopover<A extends HTMLElement, P extends HTMLElement>
 
     const scrollBounds = getScrollAncestorBounds(anchor, viewW, viewH);
     const topChromeBottom = getTopChromeBottom(anchor, viewH);
-    const scrollTopLimit =
-      scrollBounds.hasVerticalScrollContainer && scrollBounds.top > pad
-        ? Math.min(scrollBounds.top, Math.max(pad, viewH - pad - 120))
-        : pad;
-    const minTop = Math.max(pad, scrollTopLimit, topChromeBottom);
-    const rawSpaceBelow = viewH - rect.bottom - offset - pad;
-    const containerBottom =
-      scrollBounds.hasVerticalScrollContainer && scrollBounds.bottom - minTop >= 180
-        ? Math.min(viewH - pad, scrollBounds.bottom)
-        : viewH - pad;
-    const containerSpaceBelow = containerBottom - rect.bottom - offset;
-    const spaceAbove = rect.top - offset - minTop;
-    const useContainerBottom = Math.max(containerSpaceBelow, spaceAbove) >= 120;
-    const maxBottom = useContainerBottom ? containerBottom : viewH - pad;
-    const spaceBelow = useContainerBottom ? containerSpaceBelow : rawSpaceBelow;
+    const { minTop, maxBottom, spaceAbove, spaceBelow } = resolveAnchoredVerticalBounds({
+      anchorTop: rect.top,
+      anchorBottom: rect.bottom,
+      viewH,
+      pad,
+      offset,
+      topChromeBottom,
+      placement,
+      scrollBounds,
+    });
 
     const openAbove =
       placement === "top"

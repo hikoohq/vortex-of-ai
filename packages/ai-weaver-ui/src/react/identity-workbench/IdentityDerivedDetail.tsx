@@ -176,7 +176,7 @@ export interface IdentityDerivedDetailProps {
   gatewayQuotasById?: ReadonlyMap<string, UnifiedQuotaSnapshot>;
   allTags: readonly string[];
   isMobile: boolean;
-  requestedSubTab?: { seq: number; tab: DerivedSubTab } | null;
+  requestedSubTab?: { seq: number; tab: DerivedSubTab; identityId?: string } | null;
   renderIdentityActions?: (item: IdentityWorkbenchItem) => ReactNode;
   getIdentityMoreActions?: (item: IdentityWorkbenchItem) => readonly ActionMenuItem[];
   onOpenPublish?: (item: IdentityWorkbenchItem) => void;
@@ -276,9 +276,10 @@ export const IdentityDerivedDetail = memo(function IdentityDerivedDetail({
 
   useEffect(() => {
     if (!requestedSubTab || requestedSubTab.seq === lastRequestedSubTabSeqRef.current) return;
+    if (requestedSubTab.identityId && requestedSubTab.identityId !== selected?.ref.identity) return;
     lastRequestedSubTabSeqRef.current = requestedSubTab.seq;
     setSubTab(requestedSubTab.tab);
-  }, [requestedSubTab]);
+  }, [requestedSubTab, selected?.ref.identity]);
 
   const matchedHarness = harnesses.find((h) => h.id === draft.harness);
   const matchedAdapter = matchedHarness ? adaptersByTarget.get(matchedHarness.targetId) : undefined;

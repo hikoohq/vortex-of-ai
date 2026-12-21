@@ -37,8 +37,10 @@ test("mixed proxy lines retain the selected default and separate all encrypted c
 });
 
 test("standard proxy URI fragments supply a display name", () => {
-  const result = parseProxyImport("# proxies\nhttp://proxy.example.com:8080#%20上海%20\nsocks5://proxy.example.com:1080/#备用");
-  assert.deepEqual(result.nodes.map(({ node }) => [node.protocol, node.name]), [["http", "上海"], ["socks5", "备用"]]);
+  const percent = "http://proxy.example.com:8080#香港0.5%倍率";
+  const result = parseProxyImport(["# proxies", "http://proxy.example.com:8080#%20上海%20", "socks5://proxy.example.com:1080/#备用", percent].join("\n"));
+  assert.deepEqual(result.nodes.map(({ node }) => [node.protocol, node.name]),
+    [["http", "上海"], ["socks5", "备用"], ["http", new URL(percent).hash.slice(1)]]);
   assert.deepEqual(result.skippedUnsupported, []);
 });
 

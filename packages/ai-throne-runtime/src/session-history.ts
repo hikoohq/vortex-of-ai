@@ -309,11 +309,13 @@ export class SessionHistory {
           ]);
           const local = root && scoped ? await Promise.all(rows.map(async row => ({ ...row, cwd: await workspaceCwd(root, row.cwd) }))) : rows;
           return { rows: local.filter(row => !root || (row.cwd && isAbsolute(row.cwd) && isPathWithin(root, row.cwd))).slice(0, limit), harness };
-        } catch {
+        } catch (error) {
+          const causeCode = (error as { code?: unknown } | null)?.code;
           return { warning: {
             code: "NATIVE_SESSIONS_LIST_FAILED",
-            message: `无法读取 ${harness.targetId} 的原生会话。`,
+            message: `Could not list native sessions for ${harness.targetId}.`,
             targetId: harness.targetId,
+            ...(typeof causeCode === "string" && { causeCode }),
           } };
         } finally { clearTimeout(timer); }
       }));

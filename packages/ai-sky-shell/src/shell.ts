@@ -174,7 +174,7 @@ export interface LaunchSkyShellOptions {
   openTool?: (pluginId: string) => Promise<void>;
   closeTool?: (pluginId: string) => void | Promise<void>;
   emitMainEvent?: (topic: string, payload: unknown) => void;
-  navigateHost?: (payload: ShellFocusPayload) => Promise<void>;
+  navigateHost?: (payload: ShellFocusPayload, evaluationOverlay?: boolean) => Promise<void>;
   focusHostTerminal?: (terminalId?: string) => Promise<void>;
   autostart?: {
     get(): Promise<{ supported: boolean; enabled: boolean }>;
@@ -208,7 +208,7 @@ export interface SkyShellInstance {
   readonly views: EmbeddedViewManager;
   readonly staticProtocol?: StaticProtocolRegistry;
   emitEvent(topic: string, payload?: unknown, ownerCallerId?: string): void;
-  dispatchNavigate(payload: ShellNavigatePayload): void;
+  dispatchNavigate(payload: ShellNavigatePayload, evaluationOverlay?: boolean): Promise<void>;
   dispatchFocusTerminal(terminalId?: string): void;
   submitSecretaryFeedback?(params: Record<string, unknown>): Promise<FeedbackSubmitResult>;
   close(): Promise<void>;
@@ -672,6 +672,44 @@ export async function launchSkyShell(
     });
     mainWindow.on("resize", () => overlayViews?.refreshBounds());
   }
+  const navigateWithOverlays = async (
+    payload: ShellFocusPayload, evaluationOverlay: boolean, originLayer?: ManagedOverlayLayer | null,
+  ) => {
+    const fromEvalDrawer = originLayer === "evaluation-drawer";
+    const fromMarketPublishDrawer = originLayer === "market-publish-drawer";
+    const publishOverlayRoute = payload.pageId === "market" && payload.tab === "publish";
+    if (fromEvalDrawer) await overlayViews?.setEvaluation({ open: false });
+    if (fromMarketPublishDrawer) await overlayViews?.setMarketPublish({ open: false });
+    if (overlayViews && publishOverlayRoute && !fromMarketPublishDrawer) {
+      const next = await overlayViews.setMarketPublish({ open: true, request: { ...payload, originBookmark: activeBookmark } });
+      if (next.marketPublishOpen) return;
+    } else if (evaluationEnabled && overlayViews && !fromEvalDrawer && evaluationOverlay) {
+      const next = await overlayViews.setEvaluation({ open: true, request: { ...payload, originBookmark: activeBookmark } });
+      if (next.evaluationOpen) return;
+    }
+    navigateMain(payload);
+  };
+  const navigateFromTool = async (
+    params: Record<string, unknown>, caller: SkyInvokeContext, originLayer?: ManagedOverlayLayer | null,
+  ) => {
+    const payload = normalizeNavigatePayload(params);
+    if (payload.tab === "resume-seat" && (caller.pluginId !== "hikoo.library-of-ai" ||
+        !pages.has(caller.webContentsId) || !(standalone ? mainWindow.isVisible() : views.isVisibleWebContents(caller.webContentsId)))) {
+      throw forbidden("Seat resume navigation requires the visible Library workspace page.");
+    }
+    const evaluationOverlay = isLegacyEvaluationOverlayRoute(params.pageId, params.tab);
+    if (standalone && options.navigateHost) await options.navigateHost(payload, evaluationOverlay);
+    else await navigateWithOverlays(payload, evaluationOverlay, originLayer);
+    return true;
+  };
+  const focusTerminalFromTool = async (params: Record<string, unknown>) => {
+    const terminalId = terminalFocusId(params.terminalId);
+    if (standalone) {
+      if (!options.focusHostTerminal) throw forbidden("Host routing requires a host window.");
+      await options.focusHostTerminal(terminalId);
+    } else focusMainTerminal(terminalId);
+    return true;
+  };
   let feedbackCaptureInFlight = false;
 
   async function captureFeedbackSnapshot(
@@ -1196,10 +1234,14 @@ export async function launchSkyShell(
         default: throw notFound("Unknown update method.");
       }
     }
+    if (isHarnessHost && options.navigateHost) {
+      if (method === "shell.navigate") return navigateFromTool(params, invokeContext);
+      if (method === "shell.focusTerminal") return focusTerminalFromTool(params);
+    }
     if (invokeContext.pluginId) {
       const expectedPage = pages.get(invokeContext.webContentsId);
       const popOutWithHost = standalone && invokeContext.webContentsId === mainWindow.webContents.id &&
-        Boolean(expectedPage && options.navigateHost && options.focusHostTerminal);
+        Boolean(expectedPage && options.navigateHost);
       const hostRoute = pluginHostRoute(method, invokeContext, {
         inMainShell: !standalone, popOutWithHost, canReadIdentityReferences: invokeContext.pluginId === "hikoo.path-of-ai",
       });
@@ -1229,54 +1271,8 @@ export async function launchSkyShell(
           });
         }
       }
-      if (hostRoute === "navigate") {
-        const payload = normalizeNavigatePayload(params);
-        if (payload.tab === "resume-seat" && (invokeContext.pluginId !== "hikoo.library-of-ai" ||
-            !expectedPage || !(popOutWithHost ? mainWindow.isVisible() : views.isVisibleWebContents(invokeContext.webContentsId)))) {
-          throw forbidden("Seat resume navigation requires the visible Library workspace page.");
-        }
-        if (popOutWithHost && options.navigateHost) {
-          await options.navigateHost(payload);
-          return true;
-        }
-        const fromEvalDrawer = overlayLayer === "evaluation-drawer";
-        const fromMarketPublishDrawer = overlayLayer === "market-publish-drawer";
-        const publishOverlayRoute = payload.pageId === "market" && payload.tab === "publish";
-        if (fromEvalDrawer) {
-          await overlayViews?.setEvaluation({ open: false });
-        }
-        if (fromMarketPublishDrawer) {
-          await overlayViews?.setMarketPublish({ open: false });
-        }
-        if (overlayViews && publishOverlayRoute && !fromMarketPublishDrawer) {
-          const next = await overlayViews.setMarketPublish({
-            open: true,
-            request: {
-              ...payload,
-              originBookmark: activeBookmark,
-            },
-          });
-          if (next.marketPublishOpen) return true;
-        } else if (evaluationEnabled && overlayViews && !fromEvalDrawer &&
-          isLegacyEvaluationOverlayRoute(params.pageId, params.tab)) {
-          const next = await overlayViews.setEvaluation({
-            open: true,
-            request: {
-              ...payload,
-              originBookmark: activeBookmark,
-            },
-          });
-          if (next.evaluationOpen) return true;
-        }
-        navigateMain(payload);
-        return true;
-      }
-      if (hostRoute === "focus") {
-        const terminalId = terminalFocusId(params.terminalId);
-        if (popOutWithHost && options.focusHostTerminal) await options.focusHostTerminal(terminalId);
-        else focusMainTerminal(terminalId);
-        return true;
-      }
+      if (hostRoute === "navigate") return navigateFromTool(params, invokeContext, overlayLayer);
+      if (hostRoute === "focus") return focusTerminalFromTool(params);
       if (hostRoute === "identityReferences") return loadIdentityReferences(options.throne, identityReferenceTarget(params));
       if (openHarness) return openTool(params);
       if (managementMethod) {
@@ -1719,8 +1715,8 @@ export async function launchSkyShell(
     staticProtocol,
     emitEvent,
     ...(feedback && { submitSecretaryFeedback: (params: Record<string, unknown>) => feedback.submitSecretaryFeedback(params) }),
-    dispatchNavigate(payload: ShellNavigatePayload) {
-      navigateMain(normalizeNavigatePayload({ ...payload }));
+    dispatchNavigate(payload, evaluationOverlay = isLegacyEvaluationOverlayRoute(payload.pageId, payload.tab)) {
+      return navigateWithOverlays(normalizeNavigatePayload({ ...payload }), evaluationOverlay);
     },
     dispatchFocusTerminal: focusMainTerminal,
     async close() {

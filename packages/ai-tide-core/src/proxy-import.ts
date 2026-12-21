@@ -275,8 +275,10 @@ export function parseProxyImport(raw: string, options?: { defaultFourPartProtoco
             const url = new URL(line);
             if ((url.pathname && url.pathname !== "/") || url.search) throw new Error();
             const address = hostAndPort(url.hostname, url.port || (type === "http" ? 80 : type === "https" ? 443 : 1080));
-            const name = decodeURIComponent(url.hash.slice(1)).trim();
-            candidate = standard(protocol, address, name, credentials(decodeURIComponent(url.username), decodeURIComponent(url.password)));
+            let name = url.hash.slice(1);
+            try { name = decodeURIComponent(name); }
+            catch (error) { if (!(error instanceof URIError)) throw error; }
+            candidate = standard(protocol, address, name.trim(), credentials(decodeURIComponent(url.username), decodeURIComponent(url.password)));
           }
         }
       } else {

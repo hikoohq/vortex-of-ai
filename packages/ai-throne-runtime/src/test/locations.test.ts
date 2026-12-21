@@ -16,7 +16,7 @@ import { buildWindowsExternalLaunch, discoverTerminalApps, openExternalTui, term
 import { sandbox, setTestEnv, temporaryDirectory } from "./daemon-fixture.js";
 import { host, library, owner, setupSessions } from "./session-fixture.js";
 
-test("terminal preflight validates cwd and workbench launch uses the same directory", { skip: process.platform === "win32" }, async t => {
+test("workbench shell uses the validated directory and base engine name", { skip: process.platform === "win32" }, async t => {
   const f = await setupSessions(t, undefined, undefined, "fake-cli");
   const open = t.mock.method(PtyManager.prototype, "open", async (_options: TerminalOpenOptions) => ({ terminalId: "shell-1" }));
   const link = join(f.root, "workspace-link"), missing = join(f.workspace, "missing");
@@ -27,13 +27,16 @@ test("terminal preflight validates cwd and workbench launch uses the same direct
     await assert.rejects(f.core("locations.openTerminal", params, host),
       { code: "FAILED_PRECONDITION", details: { code: "TERMINAL_CWD_NOT_FOUND", path: missing } });
   }
+  await writeResource(f.home, "harness", "local", { name: "Local CLI", targetId: f.adapter.targetId, entryPath: f.entryPath });
   await f.confirm();
   const result = await f.core("locations.openTerminal", { harness: "local", cwd: link, mode: "embedded", surface: "workbench" }, host);
   assert.deepEqual(result, { opened: true, mode: "embedded", terminalId: "shell-1", warnings: [] });
   const options = open.mock.calls[0].arguments[0];
   assert.ok(options);
-  const { cwd, kind, meta, focus } = options;
-  assert.deepEqual([cwd, kind, meta?.workbench, focus], [f.workspace, "shell", true, false]);
+  const { cwd, kind, title, meta, focus } = options;
+  assert.deepEqual({ cwd, kind, title, meta, focus }, {
+    cwd: f.workspace, kind: "shell", title: "Local CLI", meta: { workbench: true, identityName: "Local CLI" }, focus: false,
+  });
 });
 
 test("workspace locations enforce the registered root and never retry a timed-out Trash request", async t => {

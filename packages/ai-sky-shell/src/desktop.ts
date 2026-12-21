@@ -290,7 +290,7 @@ export async function launchSkyDesktop(options: SkyDesktopOptions): Promise<SkyD
 
   async function dispatchLink(link: MarketDeepLink): Promise<void> {
     const view = await open("app");
-    view.dispatchNavigate(link.tab === "installed" ? { pageId: "market", ...link }
+    await view.dispatchNavigate(link.tab === "installed" ? { pageId: "market", ...link }
       : buildMarketInstallNavigatePayload(link.pin, createDeepLinkIntentId(++deepLinkSeq)));
   }
 
@@ -345,7 +345,7 @@ export async function launchSkyDesktop(options: SkyDesktopOptions): Promise<SkyD
       closeTool: (key) => close(toolId(key)),
       emitMainEvent: (topic, payload) => emitWindowEvent("app", topic, payload),
       ...(!options.defaultTool && id !== "app" && {
-        navigateHost: async (payload) => { (await open("app")).dispatchNavigate(payload); },
+        navigateHost: async (payload, evaluationOverlay) => (await open("app")).dispatchNavigate(payload, evaluationOverlay),
         focusHostTerminal: async (terminalId) => { (await open("app")).dispatchFocusTerminal(terminalId); },
       }),
       ...(currentBundle && { installAndRestart: async (installer, release) => {

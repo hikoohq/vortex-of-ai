@@ -685,11 +685,11 @@ export function IdentityQuickLaunchDialog({
     useNativeSessionId?: string,
   ) => {
     if (!bridge || !launchState.resolvedTarget) return;
-    const trimmedCwd = cwd.trim();
-    if (!useRecordId && launchState.requiresCwd && !trimmedCwd) {
+    const trimmedCwd = launchState.showCwdField ? cwd.trim() : "";
+    if (!useRecordId && launchState.showCwdField && launchState.requiresCwd && !trimmedCwd) {
       throw new Error(tr("shared.launch.errNeedCwd", "请先选择一个工作目录。"));
     }
-    if (!useRecordId && trimmedCwd && !isValidAbsoluteCwdFormat(trimmedCwd)) {
+    if (!useRecordId && launchState.showCwdField && trimmedCwd && !isValidAbsoluteCwdFormat(trimmedCwd)) {
       throw new Error(
         tr("shared.cli.invalidCwdFormat", "工作目录无效：请输入已存在的绝对路径（例如 /Users/you/project）后再启动。"),
       );
@@ -810,13 +810,14 @@ export function IdentityQuickLaunchDialog({
     try {
       // Pre-validate CWD syntax and directory existence BEFORE any write RPC (copy / attachCombination)
       // so combination fork/create flows never leave orphan derived identities behind.
-      if (!isRecordResume) {
+      if (!isRecordResume && launchState.showCwdField) {
         const shouldCheckExistence = mode === "combination" && comboStrategy !== "mounted";
         const preflight = await preflightLaunchCwd({
           invoke: (method, params) => bridge.invoke(method, params),
           cwd,
           required: launchState.requiresCwd,
           checkExists: shouldCheckExistence,
+          showCwdField: launchState.showCwdField,
         });
         if (!preflight.ok) {
           setCwdError(preflight.error);
@@ -977,6 +978,7 @@ export function IdentityQuickLaunchDialog({
         terminalApp: effectiveCliTerminal,
         embeddedSupported,
       });
+      if (result.opened === false) return;
       onClose();
       if (result.targetKind === "workbench") {
         void bridge
@@ -1454,7 +1456,7 @@ export function IdentityQuickLaunchDialog({
                   onChange={(nextKey) => {
                     setSelectedRefKey(nextKey);
                     const picked = identityByKey.get(nextKey);
-                    if (picked && !userEditedCwdRef.current && !defaultCwdPropRef.current?.trim()) {
+                    if (launchState.showCwdField && picked && !userEditedCwdRef.current && !defaultCwdPropRef.current?.trim()) {
                       const remembered = readRememberedLaunchCwd(picked.ref);
                       if (remembered) {
                         cwdRef.current = remembered;

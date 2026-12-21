@@ -103,6 +103,7 @@ export function IdentityWorkbench({
   const [requestedDerivedSubTab, setRequestedDerivedSubTab] = useState<{
     seq: number;
     tab: DerivedSubTab;
+    identityId: string;
   } | null>(null);
   const [quickLaunchTarget, setQuickLaunchTarget] = useState<IdentityLaunchRequest | null>(null);
   const [matrixOpen, setMatrixOpen] = useState(false);
@@ -206,8 +207,12 @@ export function IdentityWorkbench({
       setRequestedBaseSubTab({ seq: ++subTabSeqRef.current, tab: focusRequest.baseSubTab });
     }
     const nextDerivedTab = resolveRequestedDerivedSubTab(focusRequest);
-    if (nextDerivedTab) {
-      setRequestedDerivedSubTab({ seq: ++subTabSeqRef.current, tab: nextDerivedTab });
+    if (nextDerivedTab && focusRequest.ref?.identity) {
+      setRequestedDerivedSubTab({
+        seq: ++subTabSeqRef.current,
+        tab: nextDerivedTab,
+        identityId: focusRequest.ref.identity,
+      });
     }
   }, [ctrl, focusRequest, revealDetail]);
 

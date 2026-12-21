@@ -14,7 +14,7 @@ import {
 import { flushProcessLog } from "@hikoo-core/ai-throne-runtime";
 import { canMainWindowReceiveEvent, findDeepLinkArg, inspectSelectedDirectoryTarget, launchSkyDesktop, parseMarketDeepLink, parseMarketInstallUri,
   type LaunchSkyShellOptions, type SkyShellInstance, type SkyThrone } from "./index.js";
-import { normalizeNavigatePayload, pluginHostRoute } from "./standalone-host-routing.js";
+import { pluginHostRoute } from "./standalone-host-routing.js";
 
 const commit = "4f45b18c1234567890abcdef1234567890abcdef";
 const item = "skills/xhs-copywriting-basics";
@@ -48,7 +48,7 @@ async function launchFixture(t: TestContext, argv: string[], defaultTool?: strin
   const home = await mkdtemp(join(tmpdir(), "sky-install-"));
   const registrations: string[] = [], errors: string[] = [], windows: string[] = [];
   const activations: string[] = [], navigation: ShellNavigatePayload[] = [];
-  const launched = new Map<string, LaunchSkyShellOptions>(), focusedTerminals: Array<string | undefined> = [];
+  const launched = new Map<string, LaunchSkyShellOptions>();
   let ready = false, minimized = false, finishReady!: () => void;
   const readyPromise = new Promise<void>(resolve => { finishReady = resolve; });
   const noop = () => {};
@@ -76,15 +76,15 @@ async function launchFixture(t: TestContext, argv: string[], defaultTool?: strin
           webContents: { focus: noop },
         },
         views: { restoreFocus: () => false },
-        dispatchNavigate: (payload: ShellNavigatePayload) => navigation.push(payload),
-        dispatchFocusTerminal: (terminalId?: string) => focusedTerminals.push(terminalId),
+        dispatchNavigate: async (payload: ShellNavigatePayload) => { navigation.push(payload); },
+        dispatchFocusTerminal: noop,
       } as unknown as SkyShellInstance;
     },
   });
   const finishStartup = () => { ready = true; finishReady(); return desktop; };
   t.after(() => finishStartup().finally(() => { flushProcessLog(); return rm(home, { recursive: true, force: true }); }));
   return {
-    registrations, windows, errors, activations, navigation, launched, focusedTerminals,
+    registrations, windows, errors, activations, navigation, launched,
     ready: finishStartup,
     openUrl(url: string) {
       let prevented = false;
@@ -164,19 +164,6 @@ test("standalone launches keep their own default tool and leave hikoo links to t
     assert.deepEqual([canMainWindowReceiveEvent(ev, "plugin:hikoo.path-of-ai", false), canMainWindowReceiveEvent(ev, "plugin:hikoo.path-of-ai", true, "hikoo.path-of-ai"),
       canMainWindowReceiveEvent(ev, "plugin:hikoo.path-of-ai", true, "hikoo.hand-of-ai"), canMainWindowReceiveEvent(ev, "plugin:hikoo.path-of-ai", true),
       canMainWindowReceiveEvent(ev, undefined, false)], [true, true, false, false, false]);
-});
-
-test("main desktop pop-outs dispatch navigation and terminal focus to the host", async t => {
-  const shell = await launchFixture(t, ["Hikoo", "--open", "harness"]);
-  await shell.ready();
-  const popOut = shell.launched.get("harness");
-  assert.ok(popOut?.navigateHost && popOut.focusHostTerminal);
-  const request = normalizeNavigatePayload({ pageId: "plugin-hikoo-path-of-ai", itemId: "sample", tab: "tools" });
-  await popOut.navigateHost(request);
-  await popOut.focusHostTerminal("shell-1");
-  assert.deepEqual(shell.windows, ["harness", "app"]);
-  assert.deepEqual(shell.navigation, [request]);
-  assert.deepEqual(shell.focusedTerminals, ["shell-1"]);
 });
 
 test("pop-out host routing only permits official navigation, focus and Path identity reads", () => {

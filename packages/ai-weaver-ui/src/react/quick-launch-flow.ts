@@ -158,7 +158,11 @@ export async function preflightLaunchCwd(input: {
   cwd: string;
   required: boolean;
   checkExists: boolean;
+  showCwdField?: boolean;
 }): Promise<LaunchCwdPreflightResult> {
+  if (input.showCwdField === false) {
+    return { ok: true, cwd: "" };
+  }
   const trimmed = input.cwd.trim();
   if (input.required && !trimmed) {
     return {

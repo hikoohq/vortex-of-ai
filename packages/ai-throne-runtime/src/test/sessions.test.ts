@@ -577,12 +577,13 @@ test("legacy member predecessors use creation order within a seat and skip an in
   assert.ok(!Object.hasOwn(reread.records[0]["x-vortex"] as object, "predecessorRecordId"));
 });
 
-test("native session discovery returns a warning code and engine target when an adapter is missing", async t => {
+test("native session discovery preserves the engine target and cause code in its warning", async t => {
   const f = await setupSessions(t), id = "missing-adapter", targetId = "unavailable-cli";
   await writeResource(f.home, "harness", id, { id, targetId, entryPath: f.entryPath });
   const { items, warnings } = await f.call<SessionsListRecordsResult>("sessions.listRecords", { includeNative: true, targetId }, archive);
   assert.deepEqual(items, []);
-  assert.deepEqual(warnings, [{ code: "NATIVE_SESSIONS_LIST_FAILED", targetId, message: `无法读取 ${targetId} 的原生会话。` }]);
+  assert.deepEqual(warnings, [{ code: "NATIVE_SESSIONS_LIST_FAILED", targetId, causeCode: "NOT_FOUND",
+    message: `Could not list native sessions for ${targetId}.` }]);
 });
 
 test("workspace discovery preserves registered records and keeps active members visible after a root move", async (t) => {

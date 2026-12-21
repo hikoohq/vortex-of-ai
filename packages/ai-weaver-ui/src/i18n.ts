@@ -1174,7 +1174,7 @@ export const DEFAULT_MESSAGES: MessageBundle = {
   "shared.identity.contextWindowUnsupportedGatewayValue": { "zh-CN": "当前引擎不支持客户端覆写上下文；已自动沿用网关模型配置（{value}）。", en: "Client override unsupported; using Gateway model limit ({value})." },
   "shared.identity.contextWindowUnsupportedGatewayStatic": { "zh-CN": "当前引擎不支持客户端覆写上下文；当前按模型参考值显示 {value}（静态估算，非网关配置），可在网关模型行显式配置。", en: "Client override unsupported; showing static model estimate ({value}, not gateway-configured). Set context length in Gateway if needed." },
   "shared.identity.contextWindowUnsupportedGatewayHint": { "zh-CN": "当前引擎不支持客户端覆写上下文；可在网关模型行配置上下文窗口供统计展示。", en: "Client override unsupported; set context length per model in Gateway for display & metrics." },
-  "shared.identity.contextWindowInvalid": { "zh-CN": "请输入 1,024–100,000,000（1K–100M）之间的整数 token 数，或留空。", en: "Enter an integer between 1,024 and 100,000,000 (1K–100M), or leave blank." },
+  "shared.identity.contextWindowInvalid": { "zh-CN": "请输入 1,024–100,000,000 之间的整数 token 数，或留空。", en: "Enter an integer between 1,024 and 100,000,000, or leave blank." },
   "shared.identity.contextWindowParsedHint": { "zh-CN": "生效覆写：{formatted}（{tokens} tokens）", en: "Active override: {formatted} ({tokens} tokens)" },
   "shared.identity.modelUnsupported": { "zh-CN": "当前适配器不支持模型覆写", en: "Model override unsupported by adapter" },
   "shared.identity.effortUnsupported": { "zh-CN": "当前适配器不支持思考强度覆写", en: "Reasoning effort unsupported" },

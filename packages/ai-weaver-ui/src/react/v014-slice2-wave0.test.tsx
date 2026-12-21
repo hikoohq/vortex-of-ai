@@ -15,7 +15,7 @@ import {
   type HarnessCapabilities,
   type UiBridge,
 } from "@hikoo-core/ai-law-contracts";
-import { i18n } from "../i18n.js";
+import { i18n, tr } from "../i18n.js";
 import { UiBridgeProvider } from "./bridge.js";
 import { formatVortexError } from "./errors.js";
 import {
@@ -43,7 +43,11 @@ import {
 } from "./page-draft-state.js";
 import * as PageSaveBarModule from "./page-save-bar.js";
 import { PaperToastProvider } from "./paper-toast.js";
-import { useAnchoredPopover } from "./popover.js";
+import {
+  isAnchorSubstantiallyClipped,
+  resolveAnchoredVerticalBounds,
+  useAnchoredPopover,
+} from "./popover.js";
 import {
   buildShellDebugRequest,
   dispatchShellDebugLaunch,
@@ -470,13 +474,46 @@ describe("Wave 0 shared UI regressions", () => {
         assert.ok(Number.parseInt(popover.style.top, 10) >= 56, `popover top ${popover.style.top} must not overlap top chrome`);
       }
 
-      // Scrolling the ancestor so anchor crosses above the scroll container top dismisses immediately.
+      // Scrolling only 2px past the scroll container top must NOT dismiss the popover.
+      anchor.rect = { top: 54, bottom: 88, left: 40, right: 240, width: 200, height: 34 };
+      await act(async () => { document.dispatchEvent({ type: "scroll", target: scroller }); });
+      assert.equal(closedCount, 0);
+
+      // Scrolling the ancestor so >= 50% of anchor crosses above the scroll container top dismisses it.
       anchor.rect = { top: 30, bottom: 64, left: 40, right: 240, width: 200, height: 34 };
       await act(async () => { document.dispatchEvent({ type: "scroll", target: scroller }); });
       assert.equal(closedCount, 1);
 
       await act(async () => { root.unmount(); });
     });
+
+    // Pure geometry assertions for symmetric top escape and 50% clip threshold.
+    assert.equal(
+      isAnchorSubstantiallyClipped(
+        { top: 54, bottom: 88, left: 40, right: 240, width: 200, height: 34 },
+        { top: 56, bottom: 760, left: 0, right: 1280 },
+      ),
+      false,
+    );
+    assert.equal(
+      isAnchorSubstantiallyClipped(
+        { top: 39, bottom: 73, left: 40, right: 240, width: 200, height: 34 },
+        { top: 56, bottom: 760, left: 0, right: 1280 },
+      ),
+      true,
+    );
+    const escapedTop = resolveAnchoredVerticalBounds({
+      anchorTop: 520,
+      anchorBottom: 554,
+      viewH: 760,
+      pad: 8,
+      offset: 6,
+      topChromeBottom: 48,
+      placement: "top",
+      scrollBounds: { top: 460, bottom: 700, hasVerticalScrollContainer: true },
+    });
+    assert.equal(escapedTop.minTop, 48);
+    assert.equal(escapedTop.spaceAbove, 520 - 6 - 48);
   });
 
   it("re-exports extracted page-draft-state pure helpers from page-save-bar", () => {
@@ -500,6 +537,20 @@ describe("Wave 0 shared UI regressions", () => {
     assert.deepEqual(parseContextWindowTokensInput("100000001"), { kind: "invalid" });
     assert.deepEqual(parseContextWindowTokensInput("1000000000M"), { kind: "invalid" });
     assert.deepEqual(parseContextWindowTokensInput("999999999999999"), { kind: "invalid" });
+
+    const prevLocale = i18n.get();
+    try {
+      i18n.set("zh-CN");
+      const zhMsg = tr("shared.identity.contextWindowInvalid", "");
+      assert.match(zhMsg, /1,024–100,000,000/);
+      assert.doesNotMatch(zhMsg, /1K–100M/);
+      i18n.set("en");
+      const enMsg = tr("shared.identity.contextWindowInvalid", "");
+      assert.match(enMsg, /1,024 and 100,000,000/);
+      assert.doesNotMatch(enMsg, /1K–100M/);
+    } finally {
+      i18n.set(prevLocale);
+    }
   });
 
   it("formats newly registered error codes and raw share-login text in zh-CN and en", () => {
@@ -718,6 +769,37 @@ describe("Wave 0 shared UI regressions", () => {
     assert.equal(partitioned.probeFailedCount, 1);
     assert.equal(partitioned.desktopOnlyCount, 0);
 
+    // Uninstalled declared desktop adapter must NOT be misclassified as CLI probe failure.
+    const uninstalledDesktop = resolveHarnessProbeStatus({
+      harness: {
+        id: "cursor-desktop",
+        targetId: "cursor-desktop",
+        name: "Cursor",
+        available: false,
+        granted: true,
+        entry: "/Applications/Cursor.app",
+        error: "app not installed",
+      } as never,
+      adapter: { id: "cursor-desktop", kind: "desktop" } as never,
+      effectiveCapabilities: harnessCaps({ openTui: false, openDesktop: true }),
+    });
+    assert.equal(uninstalledDesktop.probeFailed, false);
+    assert.equal(uninstalledDesktop.supportsDesktop, false);
+    assert.equal(uninstalledDesktop.isDesktopEngine, true);
+    assert.equal(uninstalledDesktop.failureText, undefined);
+
+    // Launchable CLI card must always take precedence in partitionCliLaunchCardsWithProbe.
+    const mixed = partitionCliLaunchCardsWithProbe(
+      [
+        { key: "cli-ok", tuiSupported: true, probeFailed: true },
+        { key: "cli-bad", tuiSupported: false, probeFailed: true },
+      ],
+      6,
+    );
+    assert.equal(mixed.launchable.length, 1);
+    assert.equal(mixed.launchable[0].key, "cli-ok");
+    assert.equal(mixed.probeFailedCount, 1);
+
     assert.equal(resolveRequestedDerivedSubTab({ tab: "tools" }), "toolsPrompt");
     assert.equal(resolveRequestedDerivedSubTab({ derivedSubTab: "launch" }), "launch");
   });
@@ -766,9 +848,64 @@ describe("Wave 0 shared UI regressions", () => {
       assert.match(refList.textContent, /核心研发组/);
       await act(async () => { root.unmount(); });
     });
+
+    // When reference lookup fails or returns available: false, delete must remain blocked.
+    await withFakeDom(async ({ container, document }) => {
+      let submitted = 0;
+      const failBridge = createBridge(async (method) => {
+        if (method === "shell.identityReferences") {
+          return { available: false, items: [] };
+        }
+        return {};
+      });
+      const target = {
+        id: "dev-fail",
+        name: "失败校验身份",
+        default: false,
+        ref: { identity: "dev-fail" },
+        issues: [],
+        document: {},
+      } as unknown as IdentityWorkbenchItem;
+      const root = createRoot(container as unknown as Element);
+      await act(async () => {
+        root.render(
+          <UiBridgeProvider bridge={failBridge}>
+            <SharedRemoveIdentityDrawer
+              target={target}
+              busy={false}
+              onClose={() => {}}
+              onSubmit={() => { submitted += 1; }}
+            />
+          </UiBridgeProvider>,
+        );
+      });
+      await new Promise((r) => setTimeout(r, 10));
+      await act(async () => {});
+      const submitBtn = document.body.findAll(
+        (el) => el.tagName === "BUTTON" && el.getAttribute("type") === "submit",
+      )[0];
+      assert.ok(submitBtn, "submit button should exist");
+      assert.equal(submitBtn.hasAttribute("disabled"), true, "submit button must stay disabled when refs check failed");
+      assert.equal(submitted, 0);
+      await act(async () => { root.unmount(); });
+    });
   });
 
   it("preflights CWD before write RPCs, merges partial-success identities, and routes shell debug targets", async () => {
+    let skippedInvokeCalls = 0;
+    const hiddenCwdPreflight = await preflightLaunchCwd({
+      invoke: async () => {
+        skippedInvokeCalls += 1;
+        throw failedPrecondition("missing dir", { code: "TERMINAL_CWD_NOT_FOUND", path: "/deleted/dir" });
+      },
+      cwd: "/deleted/dir",
+      required: true,
+      checkExists: true,
+      showCwdField: false,
+    });
+    assert.deepEqual(hiddenCwdPreflight, { ok: true, cwd: "" });
+    assert.equal(skippedInvokeCalls, 0);
+
     const failedPreflight = await preflightLaunchCwd({
       invoke: async () => {
         throw failedPrecondition("missing dir", { code: "TERMINAL_CWD_NOT_FOUND", path: "/no/such/dir" });

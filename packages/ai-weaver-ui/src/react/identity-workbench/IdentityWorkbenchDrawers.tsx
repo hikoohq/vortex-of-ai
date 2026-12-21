@@ -304,8 +304,13 @@ export function SharedRemoveIdentityDrawer({
   const idPrefix = useId();
   const [cached, setCached] = useState<IdentityWorkbenchItem | null>(target);
   const [removeBrowsers, setRemoveBrowsers] = useState(false);
-  const [references, setReferences] = useState<IdentityReferenceItem[]>([]);
-  const [refsLoading, setRefsLoading] = useState(false);
+  const [refsRetrySeq, setRefsRetrySeq] = useState(0);
+  const [refsState, setRefsState] = useState<{
+    status: "idle" | "loading" | "ok" | "failed";
+    identityId: string;
+    items: IdentityReferenceItem[];
+    error: string | null;
+  }>({ status: "idle", identityId: "", items: [], error: null });
 
   const targetIdentityId = target?.ref.identity?.trim() || "";
 
@@ -316,32 +321,57 @@ export function SharedRemoveIdentityDrawer({
   }, [target]);
 
   useEffect(() => {
-    if (!targetIdentityId || !bridge) {
-      setReferences([]);
-      setRefsLoading(false);
+    if (!targetIdentityId) {
+      setRefsState({ status: "idle", identityId: "", items: [], error: null });
+      return;
+    }
+    if (!bridge) {
+      setRefsState({
+        status: "failed",
+        identityId: targetIdentityId,
+        items: [],
+        error: formatIdentityError(new Error("Host bridge unavailable")),
+      });
       return;
     }
     let alive = true;
-    setRefsLoading(true);
-    setReferences([]);
+    setRefsState({ status: "loading", identityId: targetIdentityId, items: [], error: null });
     void bridge
       .invoke<IdentityReferencesResult>("shell.identityReferences", { identityId: targetIdentityId })
       .then((res) => {
         if (!alive) return;
-        setReferences(res?.available === true && Array.isArray(res.items) ? res.items : []);
+        if (res?.available === true && Array.isArray(res.items)) {
+          setRefsState({ status: "ok", identityId: targetIdentityId, items: res.items, error: null });
+        } else {
+          setRefsState({
+            status: "failed",
+            identityId: targetIdentityId,
+            items: [],
+            error: formatIdentityError(new Error("Identity references unavailable")),
+          });
+        }
       })
-      .catch(() => {
-        if (alive) setReferences([]);
-      })
-      .finally(() => {
-        if (alive) setRefsLoading(false);
+      .catch((err) => {
+        if (!alive) return;
+        setRefsState({
+          status: "failed",
+          identityId: targetIdentityId,
+          items: [],
+          error: formatIdentityError(err),
+        });
       });
     return () => {
       alive = false;
     };
-  }, [bridge, targetIdentityId]);
+  }, [bridge, targetIdentityId, refsRetrySeq]);
 
   const shown = target ?? cached;
+  const refsMatched = refsState.identityId === targetIdentityId;
+  const refsLoading = Boolean(targetIdentityId) && (!refsMatched || refsState.status === "loading");
+  const refsFailed = Boolean(targetIdentityId) && refsMatched && refsState.status === "failed";
+  const refsOk = !targetIdentityId || (refsMatched && refsState.status === "ok");
+  const deleteBlockedByRefs = !refsOk;
+  const references = refsMatched && refsState.status === "ok" ? refsState.items : [];
   const activeRefs = references.filter((item) => !item.archived);
   const secretaries = activeRefs.filter((item) => item.kind === "secretary");
   const groups = activeRefs.filter((item) => item.kind === "group");
@@ -355,7 +385,7 @@ export function SharedRemoveIdentityDrawer({
       onExited={() => {
         if (!target) {
           setCached(null);
-          setReferences([]);
+          setRefsState({ status: "idle", identityId: "", items: [], error: null });
         }
       }}
       size="sm"
@@ -368,7 +398,14 @@ export function SharedRemoveIdentityDrawer({
             <Button size="small" disabled={busy} onClick={onClose}>
               {tr("shared.feedback.cancel", "取消")}
             </Button>
-            <Button size="small" variant="danger" type="submit" form={`${idPrefix}-form`} busy={busy}>
+            <Button
+              size="small"
+              variant="danger"
+              type="submit"
+              form={`${idPrefix}-form`}
+              busy={busy}
+              disabled={busy || deleteBlockedByRefs}
+            >
               {tr("shared.identity.removeSubmit", "确认删除")}
             </Button>
           </>
@@ -381,11 +418,22 @@ export function SharedRemoveIdentityDrawer({
           id={`${idPrefix}-form`}
           onSubmit={(event) => {
             event.preventDefault();
+            if (busy || deleteBlockedByRefs) return;
             onSubmit(removeBrowsers);
           }}
         >
           {refsLoading ? (
             <p className="sp-meta">{tr("shared.identity.removeCheckingRefs", "正在检查秘书与项目组引用…")}</p>
+          ) : refsFailed ? (
+            <Notice
+              tone="error"
+              text={refsState.error ?? formatIdentityError(new Error("Identity references unavailable"))}
+              actions={
+                <Button size="small" variant="quiet" onClick={() => setRefsRetrySeq((n) => n + 1)}>
+                  {tr("shared.error.action.retry", "重试")}
+                </Button>
+              }
+            />
           ) : activeRefs.length > 0 ? (
             <Notice
               tone="error"
