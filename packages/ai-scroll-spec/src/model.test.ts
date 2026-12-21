@@ -4,8 +4,8 @@ import { mkdir, mkdtemp, readFile, realpath, rename, rm, stat, writeFile } from 
 import { tmpdir } from "node:os";
 import { dirname, join, parse } from "node:path";
 import { test } from "node:test";
-import type { CoreIdentityItem, ExecutionPermissionMode } from "@hikoo-core/ai-law-contracts";
-import { freezeTools, putSkill, readCatalog } from "./files.js";
+import { DETAIL_CODES, type CoreIdentityItem, type ExecutionPermissionMode, type MarketMirrorUrlErrorReason } from "@hikoo-core/ai-law-contracts";
+import { freezeTools, inspectSkill, putSkill, readCatalog } from "./files.js";
 import { parseMarkdownFrontmatter } from "./frontmatter.js";
 import { isExternalGateway, isProviderGateway, validateGatewayGroupCatalog } from "./gateway.js";
 import { validateGlobalHistorianConfig } from "./historian.js";
@@ -164,17 +164,60 @@ test("identity context windows are optional, validated and overridden for a sing
 });
 
 test("identity avatars and categories accept the open format and enforce its bounds", () => {
-  for (const avatar of ["avatar://1234.png", "https://example.invalid/portrait.jpg", "data:image/webp;base64,AA=="]) {
+  for (const avatar of ["avatar://1234.png", "https://example.invalid/portrait.jpg", "HTTPS://example.com/a.png", "data:image/webp;base64,AA=="]) {
     const parsed = localIdentity({ avatar, categories: [" 忆庭 ", "秘书", "忆庭"] });
     assert.deepEqual([parsed.avatar, parsed.categories], [avatar, ["忆庭", "秘书"]]);
   }
-  for (const avatar of ["avatar://a..b.png", "http://example.invalid/a.png", "https://user@example.invalid/a.png",
+  for (const avatar of [null, 42, "", "  ", "avatar://a..b.png", "http://example.invalid/a.png", "HTTPS://user@example.invalid/a.png",
     "file:///portrait.jpg", "javascript:alert(1)", "data:image/svg+xml;base64,AA==", "data:image/png;base64,invalid",
-    "data:image/png;base64," + Buffer.alloc(65537).toString("base64")])
-    assert.throws(() => localIdentity({ avatar }), { code: "INVALID_ARGUMENT" });
+    "HTTPS://example.com/" + "a".repeat(2048), "data:image/png;base64," + Buffer.alloc(65537).toString("base64")])
+    assert.throws(() => localIdentity({ avatar }), { code: "INVALID_ARGUMENT", details: { code: DETAIL_CODES.INVALID_AVATAR_URI } });
   for (const categories of [[42], [" "], ["a\nb"], ["a".repeat(41)], Array(17).fill("忆庭")])
     assert.throws(() => localIdentity({ categories }), { code: "INVALID_ARGUMENT" });
 });
+
+test("market mirror validation reports the specific reason for a rejected URL", () => {
+  const validate = (marketMirrorUrl: unknown) =>
+    validateNetworkRoutingConfig({ specVersion: "1", nodes: [], rules: [], marketMirrorUrl }).marketMirrorUrl;
+  const cases: Array<[unknown, MarketMirrorUrlErrorReason]> = [
+    [42, "invalid_url"], ["https://", "invalid_url"], ["http://mirror.example/market", "invalid_url"],
+    ["https://user:secret@mirror.example/market", "credentials"],
+    ["https://mirror.example/market?", "query_or_fragment"], ["https://mirror.example/market#top", "query_or_fragment"],
+    ["https://127.0.0.1/market", "private_host"], ["https://[::1]/market", "private_host"],
+  ];
+  for (const [value, reason] of cases) {
+    assert.throws(() => validate(value), { code: "INVALID_ARGUMENT", details: { code: DETAIL_CODES.MARKET_MIRROR_URL_INVALID, reason } });
+  }
+  assert.equal(validate(" https://mirror.example/market/ "), "https://mirror.example/market/");
+  assert.equal(validate("  "), undefined);
+});
+
+test("proxy route pattern errors identify the rule and pattern", () => {
+  const config = { specVersion: "1", nodes: [], rules: [] };
+  const rule = { id: "custom-route", kind: "custom", label: "Custom destinations", nodeId: "direct" };
+  const validate = (domains: string[], label = rule.label) =>
+    validateNetworkRoutingConfig({ ...config, rules: [{ ...rule, domains, label }] });
+  const patternError = (pattern: string, ruleName = rule.label) => ({
+    code: "INVALID_ARGUMENT", message: "Invalid proxy route pattern.",
+    details: { code: DETAIL_CODES.INVALID_PROXY_ROUTE_PATTERN, pattern, ruleName },
+  });
+  for (const pattern of ["", " https://example.invalid/path ", "*.bad domain", "2001:db8::z", "192.0.2.0/33"])
+    assert.throws(() => validate([pattern]), patternError(pattern.trim()));
+  for (const [pattern, preview] of [
+    ["https://user:secret@bad.host/path?token=tok123#frag", "https://bad.host/path"],
+    ["user:p@ss@bad host#tok123", "bad host"],
+    ["https://bad.host?token=tok123@other.host", "https://bad.host"],
+    ["x".repeat(80) + " bad", "x".repeat(64)],
+  ]) assert.throws(() => validate([pattern]), patternError(preview));
+  assert.throws(() => validate(["*."], ""), patternError("*.", rule.id));
+  assert.deepEqual(validate(["Portal.Example.", "*.Example.Com", "192.0.2.1", "[2001:db8::1]", "192.0.2.0/24", "portal.example"]).rules[0].domains,
+    ["portal.example", "*.example.com", "192.0.2.1", "2001:db8::1", "192.0.2.0/24"]);
+  const node = { id: "proxy", name: "Proxy", protocol: "http", host: "https://example.invalid", port: 8080 };
+  assert.throws(() => validateNetworkRoutingConfig({ ...config, nodes: [node] }), {
+    code: "INVALID_ARGUMENT", message: "Expected a proxy hostname or IP address.",
+  });
+});
+
 test("legacy identity permissions are readable, cleared on save, and never applied by identity resolution", () => {
   const ref = { identity: "daily" };
   for (const mode of ["read-only", "edits", "full-access"] as const) {
@@ -267,6 +310,18 @@ test("configDigest uses UTF-16 lexicographical key order even for integer-like k
   const expected = createHash("sha256").update('{"10":"ten","2":"two","a":1}').digest("hex");
   assert.equal(configDigest({ "2": "two", a: 1, "10": "ten" }), expected);
 });
+test("Skill preview and import report a missing SKILL.md entrypoint", async t => {
+  const root = await mkdtemp(join(tmpdir(), "hikoo-spec-skill-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const source = join(root, "source"), home = join(root, "home");
+  await mkdir(source);
+  await writeFile(join(source, "README.md"), "No entrypoint");
+  const error = { code: "INVALID_ARGUMENT", details: { code: DETAIL_CODES.SKILL_MISSING_ENTRYPOINT } };
+  await assert.rejects(inspectSkill(source, "demo"), error);
+  await assert.rejects(putSkill(home, "demo", { directory: source }, {}), error);
+  await assert.rejects(stat(join(home, "skills", "demo")), { code: "ENOENT" });
+});
+
 test("skill import and workspace freeze preserve bytes and execute permissions and recover backups", async (t) => {
   const base = await realpath(await mkdtemp(join(tmpdir(), "hikoo-spec-files-")));
   t.after(() => rm(base, { recursive: true, force: true }));

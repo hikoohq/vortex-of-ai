@@ -4,8 +4,9 @@ import { BlockList, isIP } from "node:net";
 import { dirname, join } from "node:path";
 import { domainToASCII } from "node:url";
 import {
-  invalidArgument, isVortexError, isEncryptedProxyProtocol, PROXY_NODE_DIRECT, PROXY_NODE_PROTOCOLS, PROXY_NODE_SYSTEM,
-  validateProxyNodeXrayOptions, type NetworkRoutingConfig, type ProxyNode, type ProxyNodeProtocol, type ProxyNodeSecret, type VendorRouteRule,
+  DETAIL_CODES, invalidArgument, isVortexError, isEncryptedProxyProtocol, PROXY_NODE_DIRECT, PROXY_NODE_PROTOCOLS, PROXY_NODE_SYSTEM,
+  validateProxyNodeXrayOptions, type MarketMirrorUrlErrorReason, type NetworkRoutingConfig, type ProxyNode, type ProxyNodeProtocol,
+  type ProxyNodeSecret, type VendorRouteRule,
 } from "@hikoo-core/ai-law-contracts";
 import { resolveHikooHome } from "./files.js";
 import { assertWritableSpecVersion, checkId, object, rejectSecretFields, shortLine, strings, type Document } from "./primitives.js";
@@ -39,13 +40,27 @@ export function publicHttpsUrl(raw: string | URL): URL {
   return url;
 }
 
+const marketMirrorErrors: Record<MarketMirrorUrlErrorReason, string> = {
+  invalid_url: "Expected an HTTPS market mirror URL.",
+  credentials: "Market mirror URL cannot contain credentials.",
+  query_or_fragment: "Market mirror URL cannot contain a query or fragment.",
+  private_host: "Market mirror URL must use a public host.",
+};
+
+function invalidMarketMirrorUrl(reason: MarketMirrorUrlErrorReason) {
+  return invalidArgument(marketMirrorErrors[reason], { code: DETAIL_CODES.MARKET_MIRROR_URL_INVALID, reason });
+}
+
 export function validateMarketMirrorUrl(value: unknown): string | undefined {
   if (value === undefined || (typeof value === "string" && !value.trim())) return;
-  if (typeof value !== "string") throw invalidArgument("Expected an HTTPS market mirror URL.");
+  if (typeof value !== "string") throw invalidMarketMirrorUrl("invalid_url");
   let url: URL;
-  try { url = publicHttpsUrl(value.trim()); }
-  catch { throw invalidArgument("Expected a public HTTPS market mirror URL without credentials."); }
-  if (/[?#]/.test(url.href)) throw invalidArgument("Market mirror URL cannot contain a query or fragment.");
+  try { url = new URL(value.trim()); }
+  catch { throw invalidMarketMirrorUrl("invalid_url"); }
+  if (url.protocol !== "https:") throw invalidMarketMirrorUrl("invalid_url");
+  if (url.username || url.password) throw invalidMarketMirrorUrl("credentials");
+  if (!isPublicDownloadHost(url.hostname)) throw invalidMarketMirrorUrl("private_host");
+  if (/[?#]/.test(url.href)) throw invalidMarketMirrorUrl("query_or_fragment");
   return url.href;
 }
 
@@ -73,15 +88,21 @@ function matchCidr(host: string, address: string, bits: number): boolean {
   return Math.floor(number(host) / block) === Math.floor(number(address) / block);
 }
 
-function parsePattern(raw: string): string {
+function routePatternPreview(pattern: string): string {
+  return pattern.split(/[?#]/, 1)[0].replace(/^((?:[a-z][a-z\d+.-]*:)?[\\/]+)?[^\\/]*@/i, "$1").slice(0, 64);
+}
+
+function parsePattern(raw: string, ruleName?: string): string {
   const pattern = raw.trim();
   const cidr = /^([0-9.]+)\/(0|[1-9][0-9]?)$/.exec(pattern);
-  if (cidr) {
-    if (isIP(cidr[1]) === 4 && Number(cidr[2]) <= 32) return pattern;
-    throw invalidArgument("Invalid IPv4 CIDR route.");
+  if (cidr && isIP(cidr[1]) === 4 && Number(cidr[2]) <= 32) return pattern;
+  try {
+    return pattern.startsWith("*.") ? "*." + parseHost(pattern.slice(2)) : parseHost(pattern);
+  } catch {
+    throw invalidArgument("Invalid proxy route pattern.", {
+      code: DETAIL_CODES.INVALID_PROXY_ROUTE_PATTERN, pattern: routePatternPreview(pattern), ...(ruleName ? { ruleName } : {}),
+    });
   }
-  if (pattern.startsWith("*.")) return "*." + parseHost(pattern.slice(2));
-  return parseHost(pattern);
 }
 
 function validateNode(raw: unknown): ProxyNode {
@@ -129,7 +150,8 @@ export function validateNetworkRoutingConfig(value: unknown): NetworkRoutingConf
     const id = checkId(rule.id);
     if (ids.has(id)) throw invalidArgument("Duplicate egress rule ID.");
     ids.add(id);
-    const domains = [...new Set(strings(rule.domains, "rule domains").map(parsePattern))];
+    const ruleName = typeof rule.label === "string" ? rule.label.trim() || id : id;
+    const domains = [...new Set(strings(rule.domains, "rule domains").map(pattern => parsePattern(pattern, ruleName)))];
     if (!domains.length) throw invalidArgument("An egress rule needs at least one domain or IP range.");
     const enabled = optionalBoolean(rule, "enabled");
     return {

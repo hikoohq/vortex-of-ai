@@ -39,7 +39,7 @@
   line-height: 1.35;
 }
 
-.sp-field.is-required .sp-field-label::after {
+.sp-field.is-required > .sp-field-label::after {
   content: " *";
   color: var(--sp-tone-error, #a6473a);
   font-weight: 400;

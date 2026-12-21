@@ -247,7 +247,7 @@ export class HostTextService {
 
   private assertCaller(caller?: RpcCallContext): void {
     if (!caller || !this.allowed(caller)) {
-      throw forbidden("Only the host or the official Path of AI plugin may call host.text.*.");
+      throw forbidden("Only the host or the official Identities plugin may call host.text.*.");
     }
   }
 

@@ -887,7 +887,7 @@ export const IdentityDerivedDetail = memo(function IdentityDerivedDetail({
     if (requiresHarnessOnSave && !draft.harness.trim()) {
       issues.push({
         fieldId: `${idPrefix}-harness`,
-        label: tr("shared.identity.fieldBaseHarness", "父级基类引擎"),
+        label: tr("shared.identity.fieldParentBase", "父级基类引擎"),
         message: tr("shared.launch.errPickBase", "请选择父级基类引擎。"),
         tabId: basicTabId,
       });
@@ -1145,7 +1145,7 @@ export const IdentityDerivedDetail = memo(function IdentityDerivedDetail({
       },
       {
         value: "gateway",
-        label: tr("shared.identity.supplyGateway", "万径通模型组"),
+        label: tr("shared.identity.supplyGateway", "网关模型组"),
         disabled: Boolean(matchedHarness && !supportsGateway && draft.supplyMode !== "gateway"),
       },
     ];
@@ -1743,6 +1743,11 @@ export const IdentityDerivedDetail = memo(function IdentityDerivedDetail({
                         <StatusBadge tone="waiting">
                           {tr("shared.quota.state.rateLimited", "触发限流")}
                         </StatusBadge>
+                      ) : accountPoolView && accountPoolView.statusKind === "auth-required" &&
+                          accountPoolView.decision.candidates.some((c) => c.enabled && c.reason === "auth") ? (
+                        <StatusBadge tone="error">
+                          {tr("shared.quota.state.authError", "凭据异常")}
+                        </StatusBadge>
                       ) : accountPoolView && accountPoolView.orderedAccounts.length > 0 ? (
                         <StatusBadge tone="waiting">
                           {accountPoolView.statusKind === "all-disabled"
@@ -1923,7 +1928,7 @@ export const IdentityDerivedDetail = memo(function IdentityDerivedDetail({
                 ariaDescribedBy={gatewayFieldError ? `${idPrefix}-gateway-msg` : undefined}
                 options={gatewayOptions}
                 value={draft.gateway}
-                placeholder={tr("shared.identity.selectGatewayPh", "选择一个万径通模型组…")}
+                placeholder={tr("shared.identity.selectGatewayPh", "选择一个网关模型组…")}
                 onChange={(gateway) =>
                   onDraftChange((prev) => ({
                     ...prev,
@@ -2417,11 +2422,11 @@ export const IdentityDerivedDetail = memo(function IdentityDerivedDetail({
                       matchedAdapter?.capabilities?.externalKeyConfig === "codebuddy-models-json"
                         ? tr(
                             "shared.identity.openGateKeygenHint",
-                            "该引擎支持在万径通中导出 Key 并写入本地 models.json，随后执行 15s 连通验证。",
+                            "该引擎支持在网关中导出 Key 并写入本地 models.json，随后执行 15s 连通验证。",
                           )
                         : tr(
                             "shared.identity.openGateKeygenManualHint",
-                            "该引擎当前需在登录厂商账号后于应用内手动配置万径通导出 Key 与网关地址。",
+                            "该引擎当前需在登录厂商账号后于应用内手动配置网关导出 Key 与网关地址。",
                           )
                     }
                     actions={
@@ -2431,7 +2436,7 @@ export const IdentityDerivedDetail = memo(function IdentityDerivedDetail({
                         data-action="open-gate-keygen"
                         onClick={() => onOpenGateKeygen(draft.gateway.trim() || undefined)}
                       >
-                        {tr("shared.identity.openGateKeygenBtn", "配置万径通网关 Key ↗")}
+                        {tr("shared.identity.openGateKeygenBtn", "配置网关 Key ↗")}
                       </Button>
                     }
                   />

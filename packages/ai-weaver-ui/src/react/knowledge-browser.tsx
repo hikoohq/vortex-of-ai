@@ -346,7 +346,7 @@ export function KnowledgeBrowser({
 
   const activeNewTier = tiers.find((t) => tierOptionKey(t) === newTierKey) ?? tiers[0];
 
-  const effectiveDistillLabel = distillButtonLabel ?? tr("shared.knowledge.distillAction", "忆庭提炼…");
+  const effectiveDistillLabel = distillButtonLabel ?? tr("shared.knowledge.distillAction", "知识提炼…");
 
   return (
     <div className={`sp-knowledge-browser${className ? ` ${className}` : ""}`}>

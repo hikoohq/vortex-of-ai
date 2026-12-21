@@ -23,6 +23,7 @@ import {
   PageSaveBar,
   usePageDraftState,
   type PageSaveBarDirtySection,
+  type PageSaveValidationIssue,
 } from "../config-card.js";
 import { Button, Notice, StatusBadge } from "../controls.js";
 import { UserTagEditor } from "../dual-tag-fields.js";
@@ -32,7 +33,9 @@ import {
   HarnessReadonlyAdapterField,
   HarnessTrustPathSummary,
   formatHarnessUnavailableError,
+  isAbsoluteHarnessEntryPath,
   resolveHarnessEntryHint,
+  validateHarnessEntryPathInput,
 } from "../harness-detail.js";
 import { HarnessInstallGuideCard } from "../harness-install-guide.js";
 import type { HarnessAdapterSummary, HarnessEntry } from "../harness-manager.js";
@@ -412,6 +415,7 @@ export function HarnessBaseDetail({
   const handleSaveEdit = async (event?: FormEvent<HTMLFormElement>) => {
     event?.preventDefault();
     if (!bridge || saving || !isDirty || !formEntryPath.trim() || !harness.targetId.trim() || Boolean(busyKey)) return;
+    const submittedDraft = pageDraft.draft;
     setSaving(true);
     try {
       const saved = await bridge.invoke<HarnessEntry>("harnesses.save", {
@@ -442,6 +446,7 @@ export function HarnessBaseDetail({
           userTags: saved.userTags ?? formUserTags,
         },
         harness.id,
+        submittedDraft,
       );
       await onSaved(saved, true);
     } catch (error) {
@@ -450,6 +455,21 @@ export function HarnessBaseDetail({
       setSaving(false);
     }
   };
+
+  const editValidationIssues = useMemo<PageSaveValidationIssue[]>(() => {
+    if (!isDirty) return [];
+    const issues: PageSaveValidationIssue[] = [];
+    const entryError = validateHarnessEntryPathInput(formEntryPath);
+    if (entryError) {
+      issues.push({
+        fieldId: `${idPrefix}-entry`,
+        label: tr("shared.harness.fieldEntryPath", "可执行入口路径"),
+        message: entryError,
+        tabId: "install",
+      });
+    }
+    return issues;
+  }, [formEntryPath, idPrefix, isDirty]);
 
   const dirtySections = useMemo<PageSaveBarDirtySection[]>(() => {
     const out: PageSaveBarDirtySection[] = [];
@@ -635,7 +655,7 @@ export function HarnessBaseDetail({
               adapter.capabilities.externalKeyConfig === "workbuddy-models-json"
                 ? tr(
                     "shared.matrix.desktopLaunchNoticeWorkbuddy",
-                    "该桌面端暂不支持稳定群聊全托管，建议用于启动自用；可在「万径通」导出 Key 区域一键写入本地 models.json 接入模型组。",
+                    "该桌面端暂不支持稳定群聊全托管，建议用于启动自用；可在「网关」导出 Key 区域一键写入本地 models.json 接入模型组。",
                   )
                 : tr(
                     "shared.matrix.desktopLaunchNoticeGeneric",
@@ -658,7 +678,7 @@ export function HarnessBaseDetail({
                 ? (adapter.capabilities.supportedModelProtocols?.length ?? 0) > 0
                   ? tr(
                       "shared.matrix.desktopBetaHybridText",
-                      "支持 macOS 无障碍派发与内置无头 CLI 直连万径通网关，并可一键写入本地 models.json；原生桌面对话需先完成官方登录。",
+                      "支持 macOS 无障碍派发与内置无头 CLI 直连网关，并可一键写入本地 models.json；原生桌面对话需先完成官方登录。",
                     )
                   : tr(
                       "shared.matrix.desktopBetaDispatchText",
@@ -757,28 +777,38 @@ export function HarnessBaseDetail({
                     />
                   </Field>
                 </div>
-                <Field
-                  label={tr("shared.harness.fieldEntryPath", "可执行入口路径")}
-                  htmlFor={`${idPrefix}-entry`}
-                  required
-                  hint={entryMeta.hint}
-                >
-                  <div className="sp-harness-file-row">
-                    <input
-                      id={`${idPrefix}-entry`}
-                      className="sp-input sp-input--mono"
-                      value={formEntryPath}
-                      placeholder={entryMeta.placeholder}
+                {(() => {
+                  const entryError =
+                    formEntryPath.trim() && !isAbsoluteHarnessEntryPath(formEntryPath)
+                      ? validateHarnessEntryPathInput(formEntryPath)
+                      : undefined;
+                  return (
+                    <Field
+                      label={tr("shared.harness.fieldEntryPath", "可执行入口路径")}
+                      htmlFor={`${idPrefix}-entry`}
                       required
-                      onChange={(event) => pageDraft.patchDraft({ entryPath: event.target.value })}
-                    />
-                    {bridge?.chooseFile && (
-                      <Button size="small" onClick={() => void handlePickExecutable()}>
-                        {tr("shared.action.browse", "浏览…")}
-                      </Button>
-                    )}
-                  </div>
-                </Field>
+                      hint={entryMeta.hint}
+                      error={entryError}
+                    >
+                      <div className="sp-harness-file-row">
+                        <input
+                          id={`${idPrefix}-entry`}
+                          className="sp-input sp-input--mono"
+                          value={formEntryPath}
+                          placeholder={entryMeta.placeholder}
+                          required
+                          aria-invalid={entryError ? true : undefined}
+                          onChange={(event) => pageDraft.patchDraft({ entryPath: event.target.value })}
+                        />
+                        {bridge?.chooseFile && (
+                          <Button size="small" onClick={() => void handlePickExecutable()}>
+                            {tr("shared.action.browse", "浏览…")}
+                          </Button>
+                        )}
+                      </div>
+                    </Field>
+                  );
+                })()}
                 <ModelEffortCascader
                   idPrefix={`${idPrefix}-base-defaults`}
                   modelLabel={
@@ -871,11 +901,11 @@ export function HarnessBaseDetail({
                     isAutoModelsJsonKeygen
                       ? tr(
                           "shared.identity.openGateKeygenHint",
-                          "该引擎支持在万径通中导出 Key 并写入本地 models.json，随后执行 15s 连通验证。",
+                          "该引擎支持在网关中导出 Key 并写入本地 models.json，随后执行 15s 连通验证。",
                         )
                       : tr(
                           "shared.identity.openGateKeygenManualHint",
-                          "该引擎当前需在登录厂商账号后于应用内手动配置万径通导出 Key 与网关地址。",
+                          "该引擎当前需在登录厂商账号后于应用内手动配置网关导出 Key 与网关地址。",
                         )
                   }
                   actions={
@@ -885,7 +915,7 @@ export function HarnessBaseDetail({
                       data-action="open-gate-keygen"
                       onClick={() => onOpenGateKeygen()}
                     >
-                      {tr("shared.identity.openGateKeygenBtn", "配置万径通网关 Key ↗")}
+                      {tr("shared.identity.openGateKeygenBtn", "配置网关 Key ↗")}
                     </Button>
                   }
                 />
@@ -992,18 +1022,18 @@ export function HarnessBaseDetail({
                       <div className="sp-idw-desktop-keygen-copy">
                         <strong className="sp-idw-desktop-keygen-title">
                           {isAutoModelsJsonKeygen
-                            ? tr("shared.identity.desktopKeygenWorkbuddyTitle", "万径通导出 Key · 一键写入 models.json")
-                            : tr("shared.identity.desktopKeygenManualTitle", "万径通模型网关接入引导")}
+                            ? tr("shared.identity.desktopKeygenWorkbuddyTitle", "网关导出 Key · 一键写入 models.json")
+                            : tr("shared.identity.desktopKeygenManualTitle", "模型网关接入引导")}
                         </strong>
                         <p className="sp-meta sp-idw-desktop-keygen-desc">
                           {isAutoModelsJsonKeygen
                             ? tr(
                                 "shared.identity.openGateKeygenHint",
-                                "该引擎支持在万径通中导出 Key 并写入本地 models.json，随后执行 15s 连通验证。",
+                                "该引擎支持在网关中导出 Key 并写入本地 models.json，随后执行 15s 连通验证。",
                               )
                             : tr(
                                 "shared.identity.openGateKeygenManualHint",
-                                "该引擎当前需在登录厂商账号后于应用内手动配置万径通导出 Key 与网关地址。",
+                                "该引擎当前需在登录厂商账号后于应用内手动配置网关导出 Key 与网关地址。",
                               )}
                         </p>
                       </div>
@@ -1013,7 +1043,7 @@ export function HarnessBaseDetail({
                         data-action="open-gate-keygen"
                         onClick={() => onOpenGateKeygen()}
                       >
-                        {tr("shared.identity.openGateKeygenBtn", "配置万径通网关 Key ↗")}
+                        {tr("shared.identity.openGateKeygenBtn", "配置网关 Key ↗")}
                       </Button>
                     </div>
                   )}
@@ -1026,7 +1056,7 @@ export function HarnessBaseDetail({
                 title={tr("shared.identity.apiKeyEngineTitle", "API Key 与模型网关模式")}
                 subtitle={tr(
                   "shared.identity.apiKeyEngineSub",
-                  "该引擎由本机 API Key 配置或万径通模型网关驱动，无需维护独立官方账号池。",
+                  "该引擎由本机 API Key 配置或模型网关驱动，无需维护独立官方账号池。",
                 )}
                 badge={
                   <StatusBadge tone="ok" plain>
@@ -1045,24 +1075,24 @@ export function HarnessBaseDetail({
                     quiet
                     text={tr(
                       "shared.identity.apiKeyEngineHint",
-                      "可直接使用本机环境变量或配置文件中的 API Key，也可在派生身份中绑定万径通模型网关，实现多模型路由与额度统计。",
+                      "可直接使用本机环境变量或配置文件中的 API Key，也可在派生身份中绑定模型网关，实现多模型路由与额度统计。",
                     )}
                   />
                   {onOpenGateKeygen && Boolean(externalKeyConfig) && (
                     <div className="sp-idw-desktop-keygen-box">
                       <div className="sp-idw-desktop-keygen-copy">
                         <strong className="sp-idw-desktop-keygen-title">
-                          {tr("shared.identity.desktopKeygenManualTitle", "万径通模型网关接入引导")}
+                          {tr("shared.identity.desktopKeygenManualTitle", "模型网关接入引导")}
                         </strong>
                         <p className="sp-meta sp-idw-desktop-keygen-desc">
                           {isAutoModelsJsonKeygen
                             ? tr(
                                 "shared.identity.openGateKeygenHint",
-                                "该引擎支持在万径通中导出 Key 并写入本地 models.json，随后执行 15s 连通验证。",
+                                "该引擎支持在网关中导出 Key 并写入本地 models.json，随后执行 15s 连通验证。",
                               )
                             : tr(
                                 "shared.identity.openGateKeygenManualHint",
-                                "该引擎当前需在登录厂商账号后于应用内手动配置万径通导出 Key 与网关地址。",
+                                "该引擎当前需在登录厂商账号后于应用内手动配置网关导出 Key 与网关地址。",
                               )}
                         </p>
                       </div>
@@ -1072,7 +1102,7 @@ export function HarnessBaseDetail({
                         data-action="open-gate-keygen"
                         onClick={() => onOpenGateKeygen()}
                       >
-                        {tr("shared.identity.openGateKeygenBtn", "配置万径通网关 Key ↗")}
+                        {tr("shared.identity.openGateKeygenBtn", "配置网关 Key ↗")}
                       </Button>
                     </div>
                   )}
@@ -1110,7 +1140,7 @@ export function HarnessBaseDetail({
                     <span className="sp-meta sp-harness-share-desc">
                       {tr(
                         "shared.harness.shareToggleDesc",
-                        "只读挂载本机已有 Skills 与 MCP 供多工具共用（索引位于当前数据目录 {hikooHome}），绝不改动或删除原工具文件。\n随时可在「命途」一键关闭（关闭仅断开关联，原工具目录 100% 完好）。",
+                        "只读挂载本机已有 Skills 与 MCP 供多工具共用（索引位于当前数据目录 {hikooHome}），绝不改动或删除原工具文件。\n随时可在「身份」一键关闭（关闭仅断开关联，原工具目录 100% 完好）。",
                         { hikooHome: formatHikooHomeDisplay(bridge?.hikooHome, bridge?.homeDir) },
                       )}
                     </span>
@@ -1350,8 +1380,11 @@ export function HarnessBaseDetail({
         mode="edit"
         dirty={isDirty}
         saving={saving}
-        canSave={Boolean(formEntryPath.trim() && harness.targetId.trim() && !busyKey)}
+        canSave={Boolean(formEntryPath.trim() && isAbsoluteHarnessEntryPath(formEntryPath) && harness.targetId.trim() && !busyKey)}
+        conflictedKeys={pageDraft.conflictedKeys}
         dirtySections={dirtySections}
+        validationIssues={editValidationIssues}
+        onSwitchTab={(tabId) => setSubTab(tabId as BaseHarnessSubTab)}
         saveLabel={
           entryPathChanged
             ? tr("shared.harness.saveAndTrust", "保存并信任")

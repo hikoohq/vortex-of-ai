@@ -42,7 +42,7 @@ export interface CatalogOnboardingWizardProps {
   installedAdapterCount: number;
   installedPageIds: ReadonlySet<string>;
   onDismiss: () => void;
-  onSuppressAutoOpen?: () => void;
+  onSetSuppressAutoOpen?: (suppress: boolean) => void;
   onCompleteAndNavigate: (target: OnboardingScenarioTarget) => void;
   onHarnessesChanged: () => void;
   onOpenPathManager: () => void;
@@ -112,7 +112,7 @@ export function CatalogOnboardingWizard({
   installedAdapterCount,
   installedPageIds,
   onDismiss,
-  onSuppressAutoOpen,
+  onSetSuppressAutoOpen,
   onCompleteAndNavigate,
   onHarnessesChanged,
   onOpenPathManager,
@@ -353,7 +353,7 @@ export function CatalogOnboardingWizard({
   );
   const hasAnyTrusted = trustedHarnesses.length > 0 || (batchResult?.trustedHarnessIds.length ?? 0) > 0;
   const hasAnySetup = hasAnyTrusted || gatewayCount > 0;
-  const canSuppressAutoOpen = !hasAnySetup && !autoOpenSuppressed && Boolean(onSuppressAutoOpen);
+  const canShowSuppressOption = !hasAnySetup && Boolean(onSetSuppressAutoOpen);
   const adapterNameByTarget = new Map(mergedAdapters.map((a) => [a.targetId, a.displayName]));
   const engineOptions = trustedHarnesses.map((entry) => {
     const label = entry.label?.trim() || entry.name || formatTargetDisplayLabel(entry.targetId, adapterNameByTarget.get(entry.targetId));
@@ -405,24 +405,9 @@ export function CatalogOnboardingWizard({
           </div>
 
           <div className="hikoo-onboard-head-actions">
-            {canSuppressAutoOpen && (
-              <Button
-                size="small"
-                variant="quiet"
-                className="hikoo-onboard-suppress-btn"
-                data-action="onboarding-suppress-auto-open"
-                title={tr(
-                  "sky.onboarding.suppressAutoOpenTitle",
-                  "下次启动不再自动弹出，仍可随时点击「新手指引」重新打开",
-                )}
-                onClick={onSuppressAutoOpen}
-              >
-                {tr("sky.onboarding.suppressAutoOpen", "不再自动弹出")}
-              </Button>
-            )}
             <Button
               size="small"
-              variant={canSuppressAutoOpen ? "default" : "quiet"}
+              variant="quiet"
               data-action="onboarding-dismiss"
               onClick={onDismiss}
             >
@@ -914,6 +899,23 @@ export function CatalogOnboardingWizard({
       </div>
 
       <footer className="hikoo-onboard-foot" data-onboarding-footer="">
+        {canShowSuppressOption && (
+          <label
+            className="hikoo-onboard-suppress-check"
+            title={tr(
+              "sky.onboarding.suppressAutoOpenTitle",
+              "下次启动不再自动弹出，仍可随时点击「新手指引」重新打开",
+            )}
+          >
+            <input
+              type="checkbox"
+              data-action="onboarding-suppress-auto-open"
+              checked={Boolean(autoOpenSuppressed)}
+              onChange={(event) => onSetSuppressAutoOpen?.(event.target.checked)}
+            />
+            <span>{tr("sky.onboarding.suppressAutoOpenCheck", "以后不再自动弹出")}</span>
+          </label>
+        )}
         {step === 1 ? (
           candidates.length > 0 ? (
             <div className="hikoo-onboard-actions">

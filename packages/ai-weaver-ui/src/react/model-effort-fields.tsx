@@ -413,7 +413,7 @@ export function ContextWindowOverrideField({
       } else if (supplyMode === "gateway") {
         hint = tr(
           "shared.identity.contextWindowUnsupportedGatewayHint",
-          "当前引擎不支持客户端覆写上下文；可在万径通模型行配置上下文窗口供统计展示。",
+          "当前引擎不支持客户端覆写上下文；可在网关模型行配置上下文窗口供统计展示。",
         );
       } else {
         hint = unsupportedText;

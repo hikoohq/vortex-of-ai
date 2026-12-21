@@ -69,7 +69,7 @@ export type UsageTableSortKey =
   | "errorRate"
   | "requests";
 
-export type UsageFilterField = "workspace" | "member" | "identity" | "account" | "target" | "model";
+export type UsageFilterField = "workspace" | "secretary" | "member" | "identity" | "account" | "target" | "model";
 
 export interface UsagePerspectiveConfig {
   readonly defaultSource: UnifiedUsageSourceFilter;

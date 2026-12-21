@@ -129,7 +129,7 @@ test("formatVortexError maps standard VortexError codes, Zod issues, and domain 
   );
   assert.match(
     formatVortexError(failedPrecondition("Unsupported", { code: "CLI_UNSUPPORTED", engineName: "Codex" })),
-    /Codex 启动失败.*命途/,
+    /Codex 启动失败.*身份/,
   );
   assert.match(
     formatVortexError(failedPrecondition("Unverified", { code: "DELIVERY_UNVERIFIED", memberName: "Sol1" })),
@@ -256,7 +256,7 @@ test("formatVortexError maps standard VortexError codes, Zod issues, and domain 
     formatVortexError(failedPrecondition("Workspace not found.", { code: "WORKSPACE_NOT_FOUND" })),
     /未找到对应工作区/,
   );
-  assert.match(formatVortexError(failedPrecondition("Login required", { code: "LOGIN_REQUIRED" })), /命途/);
+  assert.match(formatVortexError(failedPrecondition("Login required", { code: "LOGIN_REQUIRED" })), /身份/);
   assert.match(
     formatVortexError(failedPrecondition("Harness missing", { code: "HARNESS_UNAVAILABLE" })),
     /AI 引擎当前不可用/,

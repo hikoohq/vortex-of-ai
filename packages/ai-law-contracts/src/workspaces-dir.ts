@@ -4,7 +4,7 @@ export const DEFAULT_WORKSPACES_DIR_NAME = "hikoo-workspaces";
 
 export type DefaultWorkspacesDirErrorReason =
   | "invalid_path" | "relative_path" | "volume_root"
-  | "protected_path" | "not_directory" | "broken_symlink";
+  | "protected_path" | "not_directory" | "broken_symlink" | "parent_not_writable";
 
 export function hasAsciiWorkspaceSlug(idOrName: string): boolean {
   return /[a-z0-9]/i.test(idOrName.normalize("NFKD"));

@@ -450,18 +450,20 @@ describe("auto-refresh scheduler helpers", () => {
 
     assert.equal(getUsagePerspectiveConfig("global").groupByOptions.includes("provider"), true);
 
-    // M6/M9: batch refresh includes accounts & harnesses via capabilities.quotaMode or adapterCapabilities fallback and excludes disabled/logged-out/external
-    const batch = selectBatchRefreshQuotaScopes({
+    // M6/M9 + U-2: manual batch refresh includes enabled managed accounts even when cached lastAuthState is logged-out,
+    // while keeping disabled & native logged-out accounts excluded; auto mode keeps strict logged-out filtering.
+    const batchInputs = {
       gateways: [
-        { id: "gw-ok", entryKind: "provider" },
-        { id: "gw-ext", entryKind: "external" },
-        { id: "gw-grp", entryKind: "group" },
+        { id: "gw-ok", entryKind: "provider" as const },
+        { id: "gw-ext", entryKind: "external" as const },
+        { id: "gw-grp", entryKind: "group" as const },
       ],
       accounts: [
-        { id: "acc-mode-only", targetId: "codex-cli", enabled: true, lastAuthState: "logged-in" },
-        { id: "acc-cap-fallback", targetId: "gemini-cli", enabled: true, lastAuthState: "logged-in" },
-        { id: "acc-disabled", targetId: "codex-cli", enabled: false, lastAuthState: "logged-in" },
-        { id: "acc-logged-out", targetId: "codex-cli", enabled: true, lastAuthState: "logged-out" },
+        { id: "acc-mode-only", targetId: "codex-cli", enabled: true, lastAuthState: "logged-in" as const },
+        { id: "acc-cap-fallback", targetId: "gemini-cli", enabled: true, lastAuthState: "logged-in" as const },
+        { id: "acc-disabled", targetId: "codex-cli", enabled: false, lastAuthState: "logged-in" as const },
+        { id: "acc-managed-stale-logged-out", targetId: "codex-cli", enabled: true, lastAuthState: "logged-out" as const },
+        { id: "acc-native-logged-out", targetId: "codex-cli", enabled: true, isNative: true as const, lastAuthState: "logged-out" as const },
       ],
       harnesses: [
         { id: "h-codex", targetId: "codex-cli", available: true },
@@ -471,13 +473,18 @@ describe("auto-refresh scheduler helpers", () => {
       gatewayQuotasById: new Map(),
       harnessQuotasById: new Map(),
       adaptersByTarget: new Map([
-        ["codex-cli", { capabilities: { quotaMode: "offline" } }],
+        ["codex-cli", { capabilities: { quotaMode: "offline" as const } }],
       ]),
       adapterCapabilities: {
-        "gemini-cli": { quotaMode: "manual-online", supportsOfflineQuota: true },
+        "gemini-cli": { quotaMode: "manual-online" as const, supportsOfflineQuota: true },
       },
+    };
+    assert.deepEqual(selectBatchRefreshQuotaScopes({ ...batchInputs, mode: "manual" }), {
+      gatewayIds: ["gw-ok"],
+      accountIds: ["acc-mode-only", "acc-cap-fallback", "acc-managed-stale-logged-out"],
+      harnessIds: ["h-codex", "h-gemini"],
     });
-    assert.deepEqual(batch, {
+    assert.deepEqual(selectBatchRefreshQuotaScopes({ ...batchInputs, mode: "auto" }), {
       gatewayIds: ["gw-ok"],
       accountIds: ["acc-mode-only", "acc-cap-fallback"],
       harnessIds: ["h-codex", "h-gemini"],

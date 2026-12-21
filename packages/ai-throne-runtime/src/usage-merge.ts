@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { computeEquivalentApiCost, resolveEffectiveModelPrice, resolveReferenceModelPrice,
   type CustomModelPriceRule, type GatewayUsageFeed, type HarnessUsageRecord, type RuntimeTurnUsageRecord,
-  type UnifiedUsageFilters, type UnifiedUsageLedgerEntry } from "@hikoo-core/ai-law-contracts";
+  type UnifiedUsageLedgerEntry } from "@hikoo-core/ai-law-contracts";
 import type { Resource } from "@hikoo-core/ai-scroll-spec";
 import { isPathWithin } from "@hikoo-core/ai-tide-core";
 
@@ -150,11 +150,8 @@ export function mergeUsageSources(
   runtime: readonly StoredTurnUsage[], offline: readonly LocalUsageEntry[], feed: GatewayUsageFeed | undefined,
   accounts: ReadonlyMap<string, string>, recordDirs: ReadonlyMap<string, string> | undefined,
   previousGatewayBilling: ReadonlyMap<string, RecordedUsageBilling>,
-  query: Pick<UnifiedUsageFilters, "secretaryId" | "recordId"> = {},
+  hasQueriedAttribution: (row: GatewayUsageFeed["buckets"][number] | UnifiedUsageLedgerEntry) => boolean,
 ) {
-  // Legacy gateway buckets can cover a turn globally while lacking the IDs needed for a scoped query.
-  const hasQueriedAttribution = (row: Scope) => (!query.secretaryId || row.secretaryId === query.secretaryId) &&
-    (!query.recordId || row.recordId === query.recordId);
   const turns = runtime.map(turn => ({ turn, entry: runtimeEntry(turn), directory: recordDirs?.get(turn.recordId), matchedFile: undefined as string | undefined,
     from: Date.parse(turn.startedAt) - 5_000, to: Date.parse(turn.ts) + 15_000 }));
   const runtimeTurns = new Map(turns.map(({ turn }) => [turn.id, turn]));
@@ -292,6 +289,7 @@ export function mergeUsageSources(
         (!matches || matches.every(match => match.billing === evidence.billing && match.accountId === evidence.accountId))) {
       gatewayBilling.set(row.id, { billing: evidence.billing, accountId: evidence.accountId });
     }
+    // Legacy gateway entries can cover a turn globally while lacking the IDs needed for a scoped query.
     const duplicate = (matches?.length && matches.every(hasQueriedAttribution)) || capacity;
     if (duplicate && row.nativeOrigin === "offline") dedupedNativeCount++;
     return !duplicate;

@@ -112,9 +112,11 @@ export function PaperSelect({
   );
   const allEntries: PaperSelectOption[] = useMemo(
     () =>
-      !multiple && allowEmpty && !hasExplicitEmpty
-        ? [{ value: "", label: emptyLabel }, ...options]
-        : [...options],
+      options.length === 0
+        ? []
+        : !multiple && allowEmpty && !hasExplicitEmpty
+          ? [{ value: "", label: emptyLabel }, ...options]
+          : [...options],
     [multiple, allowEmpty, hasExplicitEmpty, emptyLabel, options],
   );
 
@@ -311,7 +313,10 @@ export function PaperSelect({
             >
               {entries.length === 0 ? (
                 <div className="paper-select-empty">
-                  {emptyText ?? tr("shared.select.noMatch", "没有匹配选项")}
+                  {emptyText ??
+                    (allEntries.length === 0
+                      ? tr("shared.select.empty", "暂无可选项")
+                      : tr("shared.select.noMatch", "没有匹配选项"))}
                 </div>
               ) : (
                 entries.flatMap((entry, index) => {

@@ -1,4 +1,4 @@
-import { useEffect, useId, useMemo, useRef, useState, type KeyboardEvent } from "react";
+import { useEffect, useId, useMemo, useRef, useState, type FocusEvent, type KeyboardEvent, type MutableRefObject } from "react";
 import { PopoverPortal, useAnchoredPopover } from "./popover.js";
 
 export interface PaperComboboxOption {
@@ -18,6 +18,12 @@ export interface PaperComboboxProps {
   onChange: (value: string) => void;
   /** Fired when user chooses a suggestion or presses Enter (outside IME composition). */
   onCommit?: (value: string) => void;
+  /** Fired when focus leaves both the input and its suggestion popover. */
+  onBlurOutside?: (event: FocusEvent<HTMLInputElement>) => void;
+  /** Optional input keydown hook invoked before combobox default key handling. */
+  onInputKeyDown?: (event: KeyboardEvent<HTMLInputElement>) => void;
+  /** Optional ref mirrored with the rendered suggestion popover DOM node. */
+  popoverElementRef?: MutableRefObject<HTMLDivElement | null>;
   placeholder?: string;
   ariaLabel?: string;
   ariaInvalid?: boolean;
@@ -81,6 +87,9 @@ export function PaperCombobox({
   options,
   onChange,
   onCommit,
+  onBlurOutside,
+  onInputKeyDown,
+  popoverElementRef,
   placeholder,
   ariaLabel,
   ariaInvalid = false,
@@ -177,7 +186,22 @@ export function PaperCombobox({
     restoreInputFocus();
   };
 
+  const setPopoverNode = (node: HTMLDivElement | null) => {
+    popoverRef.current = node;
+    if (popoverElementRef) popoverElementRef.current = node;
+  };
+
+  useEffect(() => {
+    if (!showMenu && popoverElementRef) {
+      popoverElementRef.current = null;
+    }
+  }, [showMenu, popoverElementRef]);
+
   const onKeyDown = (event: KeyboardEvent<HTMLElement>) => {
+    if (event.target === anchorRef.current && onInputKeyDown) {
+      onInputKeyDown(event as KeyboardEvent<HTMLInputElement>);
+      if (event.defaultPrevented) return;
+    }
     if (event.nativeEvent.isComposing || event.keyCode === 229) return;
     if (event.key === "Escape") {
       if (showMenu) {
@@ -272,6 +296,7 @@ export function PaperCombobox({
             setTypedSinceOpen(false);
             setActive(-1);
           }
+          onBlurOutside?.(event);
         }}
         onChange={(event) => {
           onChange(event.target.value);
@@ -285,7 +310,7 @@ export function PaperCombobox({
       />
       {showMenu && (
         <PopoverPortal>
-          <div ref={popoverRef} className="paper-popover paper-combobox-popover" onKeyDown={onKeyDown}>
+          <div ref={setPopoverNode} className="paper-popover paper-combobox-popover" onKeyDown={onKeyDown}>
             <div
               ref={listRef}
               id={`${baseId}-list`}

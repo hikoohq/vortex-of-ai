@@ -105,6 +105,42 @@ function readReferencedBy(err: VortexErrorLike): string[] {
   return raw.filter((item): item is string => typeof item === "string" && item.trim().length > 0).map((item) => item.trim());
 }
 
+function readExportConflicts(err: VortexErrorLike): string[] {
+  const raw = err.details?.conflicts;
+  if (!Array.isArray(raw)) return [];
+  return raw.filter((item): item is string => typeof item === "string" && item.trim().length > 0).map((item) => item.trim());
+}
+
+export function formatMarketMirrorUrlReason(reason: unknown, zh: boolean): string | undefined {
+  if (typeof reason !== "string" || !reason) return undefined;
+  if (zh) {
+    switch (reason) {
+      case "credentials":
+        return "镜像地址不可包含账号或密码凭据，请移除网址中的用户名和密码。";
+      case "query_or_fragment":
+        return "市场镜像地址不可包含查询参数（?）或锚点（#）。";
+      case "private_host":
+        return "自定义镜像源不支持本机（localhost）或内网私有地址，请填写公网 HTTPS 镜像源。";
+      case "invalid_url":
+        return "请输入以 https:// 开头的完整有效网址。";
+      default:
+        return undefined;
+    }
+  }
+  switch (reason) {
+    case "credentials":
+      return "Mirror URL cannot contain embedded username or password credentials.";
+    case "query_or_fragment":
+      return "Market mirror URL cannot include query parameters (?) or hash fragments (#).";
+    case "private_host":
+      return "Custom market mirrors cannot point to localhost or private network addresses — enter a public HTTPS mirror URL.";
+    case "invalid_url":
+      return "Enter a complete valid URL starting with https://.";
+    default:
+      return undefined;
+  }
+}
+
 export function formatDefaultWorkspacesDirReason(reason: unknown, zh: boolean): string | undefined {
   if (typeof reason !== "string" || !reason) return undefined;
   if (zh) {
@@ -121,6 +157,8 @@ export function formatDefaultWorkspacesDirReason(reason: unknown, zh: boolean): 
         return "该路径指向已有文件而非文件夹，请重新选择目录。";
       case "broken_symlink":
         return "该路径包含失效的符号链接，请改选有效目录。";
+      case "parent_not_writable":
+        return "目标目录或其上级父目录无写入权限（只读），请改选可写目录。";
       default:
         return undefined;
     }
@@ -138,6 +176,8 @@ export function formatDefaultWorkspacesDirReason(reason: unknown, zh: boolean): 
       return "Target path points to an existing file rather than a folder. Choose a directory instead.";
     case "broken_symlink":
       return "Target path contains a broken symbolic link. Choose a valid directory.";
+    case "parent_not_writable":
+      return "The target folder or its parent directory is not writable (read-only). Choose a writable directory instead.";
     default:
       return undefined;
   }
@@ -149,9 +189,52 @@ const ZH_DETAIL_MESSAGES: Readonly<Record<string, DetailMessageEntry>> = {
     "所选默认工作区目录无效，请选择一个可写的具体子目录。",
   ENTRY_NOT_EXECUTABLE:
     "所选路径无法作为 AI 引擎启动。请选择有效的引擎程序文件（或 macOS 下的 .app 应用），不要选择普通文件夹或无执行权限的文件。",
+  HARNESS_ENTRY_RELATIVE:
+    "引擎程序路径必须为绝对路径（例如 /usr/local/bin/codex、~/bin/codex 或 /Applications/xxx.app），不能填写相对路径。",
+  HARNESS_ENTRY_NOT_FOUND:
+    "未找到该路径对应的引擎程序文件，请检查路径拼写或点击「浏览…」重新选择。",
+  SKILL_MISSING_ENTRYPOINT:
+    "所选目录中未找到 SKILL.md 入口文件，请选择包含 SKILL.md 的有效 Skill 目录。",
+  EXPORT_DEST_EXISTS: (err) => {
+    const conflicts = readExportConflicts(err);
+    if (conflicts.length > 0) {
+      const preview = conflicts.slice(0, 5).join("、");
+      const suffix = conflicts.length > 5 ? ` 等 ${conflicts.length} 项` : "";
+      return `目标目录已存在同名文件或文件夹（${preview}${suffix}），本次未写入任何文件。请更换导出目录或取消勾选冲突项后重试。`;
+    }
+    return "目标目录已存在同名文件或文件夹，本次未写入任何文件。请更换导出目录或取消勾选冲突项后重试。";
+  },
+  MCP_COMMAND_NOT_FOUND: (err) => {
+    const cmd = readDetailLabel(err, "command");
+    return cmd
+      ? `找不到该 MCP 可执行命令「${cmd}」，请检查命令名称或改填完整绝对路径。`
+      : "找不到该 MCP 可执行命令，请检查命令名称或改填完整绝对路径。";
+  },
+  MCP_PREVIEW_INVALID_COMMAND:
+    "无法解析该 MCP 启动命令，请将可执行程序路径与启动参数分开填写后重试。",
+  PUBLISHER_RESERVED_PREFIX:
+    "hikoo.* 与 community.* 为平台保留前缀，不可手动登记自定义信任公钥。",
+  PUBLISHER_INVALID_PEM:
+    "公钥格式无效，请粘贴完整的 PEM 公钥内容（以 -----BEGIN PUBLIC KEY----- 开头）。",
+  INVALID_AVATAR_URI:
+    "头像地址格式无效：请上传本地图片、填写 https:// 图片链接（不可包含账号密码），或使用不超过 64 KB 的 PNG/JPEG/WebP 图片数据。",
+  INVALID_PROXY_ROUTE_PATTERN: (err) => {
+    const pattern = readDetailLabel(err, "pattern");
+    const ruleName = readDetailLabel(err, "ruleName");
+    if (ruleName && pattern) {
+      return `路由规则「${ruleName}」包含无效的目标域名或 IP/CIDR 条目「${pattern}」，请填写纯域名（如 api.example.com）、通配符域名（*.example.com）或 IP/CIDR，不要包含协议头或空格。`;
+    }
+    if (pattern) {
+      return `目标域名或 IP/CIDR 条目「${pattern}」格式无效，请填写纯域名（如 api.example.com）、通配符域名（*.example.com）或 IP/CIDR，不要包含协议头或空格。`;
+    }
+    return "路由规则包含无效的目标域名或 IP/CIDR 条目，请填写纯域名、通配符域名（*.example.com）或 IP/CIDR。";
+  },
+  MARKET_MIRROR_URL_INVALID: (err) =>
+    formatMarketMirrorUrlReason(readDetailLabel(err, "reason"), true) ??
+    "市场镜像地址无效，请填写公网 https:// 根地址（不含凭据、查询参数或内网地址）。",
   WORKSPACE_NOT_FOUND: (err) =>
     WORKSPACE_MISMATCH_RE.test(err.message ?? "")
-      ? "所选工作区目录与登记记录不一致（缺少或损坏 .hikoo/workspace.json），请前往「友AI之馆」重新登记或修复该工作区后再试。"
+      ? "所选工作区目录与登记记录不一致（缺少或损坏 .hikoo/workspace.json），请前往「工作区」重新登记或修复该工作区后再试。"
       : "未找到对应工作区，可能已被移除，请刷新后重选。",
   LOGIN_REQUIRED: (err) => {
     const engine = readDetailLabel(err, "engineName", "targetName", "harnessName");
@@ -161,15 +244,15 @@ const ZH_DETAIL_MESSAGES: Readonly<Record<string, DetailMessageEntry>> = {
       /sharing credentials/i.test(err.message ?? "");
     if (isShare) {
       const target = engine || "所选 AI 引擎";
-      return `无法共享 ${target} 的登录状态，因为它在本机还没登录。请先在 ${target} 中完成登录，再回到「命途」重试。`;
+      return `无法共享 ${target} 的登录状态，因为它在本机还没登录。请先在 ${target} 中完成登录，再回到「身份」重试。`;
     }
     if (engine) {
-      return `${engine} 尚未完成登录认证，请先在 ${engine} 中完成登录，或前往「命途」检查登录后再试。`;
+      return `${engine} 尚未完成登录认证，请先在 ${engine} 中完成登录，或前往「身份」检查登录后再试。`;
     }
-    return "当前身份尚未完成登录认证，请先前往「命途」完成登录后再试。";
+    return "当前身份尚未完成登录认证，请先前往「身份」完成登录后再试。";
   },
-  HARNESS_UNAVAILABLE: "所选 AI 引擎当前不可用，请前往「命途」检查可执行路径与状态后再试。",
-  HARNESS_UNCONFIGURED: "该身份尚未配置 AI 引擎（待配置），请先前往「命途」为其绑定本机 AI 引擎后再试。",
+  HARNESS_UNAVAILABLE: "所选 AI 引擎当前不可用，请前往「身份」检查可执行路径与状态后再试。",
+  HARNESS_UNCONFIGURED: "该身份尚未配置 AI 引擎（待配置），请先前往「身份」为其绑定本机 AI 引擎后再试。",
   HARNESS_PATH_MISMATCH: (err) => {
     const actual = typeof err.details?.actualResolvedEntry === "string" && err.details.actualResolvedEntry.trim() ? err.details.actualResolvedEntry : "";
     const expected = typeof err.details?.expectedResolvedEntry === "string" && err.details.expectedResolvedEntry.trim() ? err.details.expectedResolvedEntry : "";
@@ -177,8 +260,8 @@ const ZH_DETAIL_MESSAGES: Readonly<Record<string, DetailMessageEntry>> = {
       ? `程序实际解析位置（${actual}）与扫描时看到的（${expected}）不一致，为安全起见未保存也未信任。请点「重新扫描」核对后再试。`
       : "程序实际解析位置与预期不一致，为安全起见未保存也未信任。请重新扫描核对后再试。";
   },
-  GATEWAY_PROVIDER_UNAVAILABLE: "所选模型网关服务暂不可用，请前往「万径通」检查网关配置与网络状态。",
-  TOOLING_PROVIDER_UNAVAILABLE: "工具配置服务暂不可用（请确认官方「AI之手」插件已启用并更新至最新版本）。",
+  GATEWAY_PROVIDER_UNAVAILABLE: "所选模型网关服务暂不可用，请前往「网关」检查网关配置与网络状态。",
+  TOOLING_PROVIDER_UNAVAILABLE: "工具配置服务暂不可用（请确认官方「工具」插件已启用并更新至最新版本）。",
   HARNESS_ASSET_READONLY: "该工具为本机 AI 引擎原生软链资产，在 Hikoo 中为只读，请前往来源引擎编辑。",
   COMBINATION_CONFLICT: "工具组合在别处刚被修改过，请重新加载最新内容后再保存。",
   UNRECOGNIZED_MCP_CREDENTIAL_KEY: "存在未声明的 MCP 密钥键名，请核对环境变量或请求头配置后再保存。",
@@ -201,7 +284,7 @@ const ZH_DETAIL_MESSAGES: Readonly<Record<string, DetailMessageEntry>> = {
     "消息没发出，Hikoo 缺少 macOS 桌面控制权限。请打开「系统设置 → 隐私与安全性」，在「辅助功能」和「自动化」中勾选允许 Hikoo，完成后再重发。",
   CLI_UNSUPPORTED: (err) => {
     const engine = readDetailLabel(err, "engineName", "targetName", "harnessName") || "所选 AI 引擎";
-    return `${engine} 启动失败，当前选中的程序版本与 Hikoo 不兼容。请升级 ${engine}，或在「命途」重新选择可用程序路径。`;
+    return `${engine} 启动失败，当前选中的程序版本与 Hikoo 不兼容。请升级 ${engine}，或在「身份」重新选择可用程序路径。`;
   },
   DELIVERY_UNVERIFIED: (err) => {
     const target = readDetailLabel(err, "memberName", "engineName", "targetName") || "对应 AI 引擎";
@@ -304,9 +387,52 @@ const EN_DETAIL_MESSAGES: Readonly<Record<string, DetailMessageEntry>> = {
     "Selected default workspaces folder is invalid. Choose a writable subdirectory.",
   ENTRY_NOT_EXECUTABLE:
     "Selected path cannot be launched as an AI engine. Choose a valid executable program (or a supported macOS .app bundle), not a regular folder or non-executable file.",
+  HARNESS_ENTRY_RELATIVE:
+    "The AI engine executable path must be an absolute path (for example /usr/local/bin/codex, ~/bin/codex, or /Applications/xxx.app), not a relative path.",
+  HARNESS_ENTRY_NOT_FOUND:
+    "No AI engine executable was found at this path. Verify the path or click Browse to pick an existing file.",
+  SKILL_MISSING_ENTRYPOINT:
+    "No SKILL.md entrypoint file was found in the selected directory. Choose a valid Skill folder containing SKILL.md.",
+  EXPORT_DEST_EXISTS: (err) => {
+    const conflicts = readExportConflicts(err);
+    if (conflicts.length > 0) {
+      const preview = conflicts.slice(0, 5).join(", ");
+      const suffix = conflicts.length > 5 ? ` (+${conflicts.length - 5} more)` : "";
+      return `Destination folder already contains conflicting file(s) or folder(s): ${preview}${suffix}. No files were written. Choose another destination or uncheck the conflicting entries.`;
+    }
+    return "Destination folder already contains conflicting file(s) or folder(s). No files were written. Choose another destination or uncheck the conflicting entries.";
+  },
+  MCP_COMMAND_NOT_FOUND: (err) => {
+    const cmd = readDetailLabel(err, "command");
+    return cmd
+      ? `Could not find executable command "${cmd}". Verify the command name or enter a full absolute path.`
+      : "Could not find the MCP executable command. Verify the command name or enter a full absolute path.";
+  },
+  MCP_PREVIEW_INVALID_COMMAND:
+    "Could not parse this MCP command. Enter only the executable in Command and place flags in Arguments.",
+  PUBLISHER_RESERVED_PREFIX:
+    "The hikoo.* and community.* prefixes are reserved by the platform and cannot be registered manually.",
+  PUBLISHER_INVALID_PEM:
+    "Invalid public key format. Paste a complete PEM public key starting with -----BEGIN PUBLIC KEY-----.",
+  INVALID_AVATAR_URI:
+    "Invalid avatar URI. Upload a local image, enter an https:// image URL (without embedded credentials), or use a PNG/JPEG/WebP data URI up to 64 KB.",
+  INVALID_PROXY_ROUTE_PATTERN: (err) => {
+    const pattern = readDetailLabel(err, "pattern");
+    const ruleName = readDetailLabel(err, "ruleName");
+    if (ruleName && pattern) {
+      return `Routing rule "${ruleName}" contains an invalid target domain or IP/CIDR entry ("${pattern}"). Enter a plain hostname (e.g. api.example.com), wildcard (*.example.com), or IP/CIDR without protocols or spaces.`;
+    }
+    if (pattern) {
+      return `Invalid routing target domain or IP/CIDR entry ("${pattern}"). Enter a plain hostname (e.g. api.example.com), wildcard (*.example.com), or IP/CIDR without protocols or spaces.`;
+    }
+    return "Routing rule contains an invalid target domain or IP/CIDR entry. Enter a plain hostname, wildcard (*.example.com), or IP/CIDR.";
+  },
+  MARKET_MIRROR_URL_INVALID: (err) =>
+    formatMarketMirrorUrlReason(readDetailLabel(err, "reason"), false) ??
+    "Invalid market mirror URL. Enter a public https:// base URL without credentials, query parameters, or private hosts.",
   WORKSPACE_NOT_FOUND: (err) =>
     WORKSPACE_MISMATCH_RE.test(err.message ?? "")
-      ? "The selected workspace directory does not match its registration (missing or invalid .hikoo/workspace.json). Re-register or repair it in Library of AI and try again."
+      ? "The selected workspace directory does not match its registration (missing or invalid .hikoo/workspace.json). Re-register or repair it in Workspaces and try again."
       : "Workspace not found — it may have been removed. Refresh and choose another workspace.",
   LOGIN_REQUIRED: (err) => {
     const engine = readDetailLabel(err, "engineName", "targetName", "harnessName");
@@ -316,15 +442,15 @@ const EN_DETAIL_MESSAGES: Readonly<Record<string, DetailMessageEntry>> = {
       /sharing credentials/i.test(err.message ?? "");
     if (isShare) {
       const target = engine || "the selected AI engine";
-      return `Cannot share login state for ${target} because it is not signed in locally. Sign in to ${target} first, then retry in Path of AI.`;
+      return `Cannot share login state for ${target} because it is not signed in locally. Sign in to ${target} first, then retry in Identities.`;
     }
     if (engine) {
-      return `${engine} requires sign-in before continuing. Sign in to ${engine} or in Path of AI and try again.`;
+      return `${engine} requires sign-in before continuing. Sign in to ${engine} or in Identities and try again.`;
     }
-    return "Authentication is required for this identity. Sign in from Path of AI and try again.";
+    return "Authentication is required for this identity. Sign in from Identities and try again.";
   },
-  HARNESS_UNAVAILABLE: "The selected AI engine is currently unavailable. Check its executable path and status in Path of AI.",
-  HARNESS_UNCONFIGURED: "This identity does not have an AI engine configured yet. Configure an engine in Path of AI first.",
+  HARNESS_UNAVAILABLE: "The selected AI engine is currently unavailable. Check its executable path and status in Identities.",
+  HARNESS_UNCONFIGURED: "This identity does not have an AI engine configured yet. Configure an engine in Identities first.",
   HARNESS_PATH_MISMATCH: (err) => {
     const actual = typeof err.details?.actualResolvedEntry === "string" && err.details.actualResolvedEntry.trim() ? err.details.actualResolvedEntry : "";
     const expected = typeof err.details?.expectedResolvedEntry === "string" && err.details.expectedResolvedEntry.trim() ? err.details.expectedResolvedEntry : "";
@@ -333,7 +459,7 @@ const EN_DETAIL_MESSAGES: Readonly<Record<string, DetailMessageEntry>> = {
       : "Resolved executable path does not match the expected path, so it was neither saved nor trusted. Rescan and try again.";
   },
   GATEWAY_PROVIDER_UNAVAILABLE: "The selected model gateway is currently unavailable. Check gateway settings and connectivity.",
-  TOOLING_PROVIDER_UNAVAILABLE: "Inline tool configuration is currently unavailable. Make sure the official Hand of AI plugin is enabled and up to date.",
+  TOOLING_PROVIDER_UNAVAILABLE: "Inline tool configuration is currently unavailable. Make sure the official Tools plugin is enabled and up to date.",
   HARNESS_ASSET_READONLY: "This tool is a read-only native asset linked from a local AI engine. Edit it in its source engine instead.",
   COMBINATION_CONFLICT: "This tool combination was modified elsewhere. Reload the latest version and save again.",
   UNRECOGNIZED_MCP_CREDENTIAL_KEY: "One or more credential keys are not declared in this MCP configuration. Check the keys and try again.",
@@ -356,7 +482,7 @@ const EN_DETAIL_MESSAGES: Readonly<Record<string, DetailMessageEntry>> = {
     "Message was not sent because Hikoo lacks macOS desktop control permissions. Open System Settings → Privacy & Security, enable Hikoo under Accessibility and Automation, then try again.",
   CLI_UNSUPPORTED: (err) => {
     const engine = readDetailLabel(err, "engineName", "targetName", "harnessName") || "The selected AI engine";
-    return `${engine} failed to start because the selected binary version is incompatible with Hikoo. Upgrade ${engine} or choose another executable path in Path of AI.`;
+    return `${engine} failed to start because the selected binary version is incompatible with Hikoo. Upgrade ${engine} or choose another executable path in Identities.`;
   },
   DELIVERY_UNVERIFIED: (err) => {
     const target = readDetailLabel(err, "memberName", "engineName", "targetName") || "the AI engine";
@@ -524,8 +650,8 @@ function isNativeJsRuntimeError(error: unknown, err: VortexErrorLike | null): bo
 
 function workspaceMismatchText(zh: boolean): string {
   return zh
-    ? "所选工作区目录与登记记录不一致（缺少或损坏 .hikoo/workspace.json），请前往「友AI之馆」重新登记或修复该工作区后再试。"
-    : "The selected workspace directory does not match its registration (missing or invalid .hikoo/workspace.json). Re-register or repair it in Library of AI and try again.";
+    ? "所选工作区目录与登记记录不一致（缺少或损坏 .hikoo/workspace.json），请前往「工作区」重新登记或修复该工作区后再试。"
+    : "The selected workspace directory does not match its registration (missing or invalid .hikoo/workspace.json). Re-register or repair it in Workspaces and try again.";
 }
 
 function workspaceGroupExistsText(zh: boolean): string {
@@ -643,7 +769,7 @@ function localizeValidationIssue(raw: string, zh: boolean): string {
   const resourceIdText = resourceIdErrorText(raw);
   if (resourceIdText) return resourceIdText;
   if (!zh || !raw || HAS_HAN_RE.test(raw)) return raw;
-  const normalized = raw.replace(/^invalid input:\s*/i, "");
+  const normalized = raw.replace(/^invalid input:\s*/i, "").trim();
   if (/^required$/i.test(normalized)) return "必填项不能为空";
   if (/^invalid url$/i.test(normalized)) return "网址格式不正确";
   if (/^invalid email$/i.test(normalized)) return "邮箱格式不正确";
@@ -651,24 +777,54 @@ function localizeValidationIssue(raw: string, zh: boolean): string {
   if (/^expected number\b/i.test(normalized) || /^invalid number$/i.test(normalized)) return "请输入有效数字";
   if (/^expected boolean\b/i.test(normalized)) return "请选择开启或关闭";
   if (/^invalid enum value\b/i.test(normalized) || /^invalid option\b/i.test(normalized)) return "所选项不在允许范围内";
+  const singleLineMax = normalized.match(/single line.*(?:at most|<=?)\s*(\d+)\s*char/i);
+  if (singleLineMax) return `单行内容不能超过 ${singleLineMax[1]} 个字符，且不可包含换行`;
+  const maxChars = normalized.match(/(?:at most|<=|no more than|exceeds?|maximum(?: of)?)\s*(\d+)\s*characters?/i);
+  if (maxChars) return `内容不能超过 ${maxChars[1]} 个字符`;
+  const minChars = normalized.match(/(?:at least|>=|minimum(?: of)?)\s*(\d+)\s*characters?/i);
+  if (minChars) return `内容至少需要 ${minChars[1]} 个字符`;
+  const maxItems = normalized.match(/(?:at most|<=|no more than|maximum(?: of)?)\s*(\d+)\s*(?:items?|steps?|entries)/i);
+  if (maxItems) return `最多不能超过 ${maxItems[1]} 项`;
+  if (/single line|must not contain (?:newlines|line breaks)/i.test(normalized)) return "内容不能包含换行符";
   if (/^string must contain at least \d+/i.test(normalized) || /^too small\b/i.test(normalized)) return "内容长度不足";
   if (/^string must contain at most \d+/i.test(normalized) || /^too big\b/i.test(normalized)) return "内容超出长度限制";
   if (/^unrecognized key/i.test(normalized)) return "包含不支持的配置项";
   return "内容格式不符合要求";
 }
 
-function formatIssuePath(rawPath: VortexErrorIssue["path"]): string {
-  if (Array.isArray(rawPath)) {
-    return rawPath.map((seg) => String(seg).trim()).filter(Boolean).join(".");
-  }
-  return typeof rawPath === "string" && rawPath.trim() ? rawPath.trim() : "";
+export interface FormatVortexErrorOptions {
+  /** Optional caller-supplied path → friendly label resolver for structured validation issues. */
+  fieldLabels?: Readonly<Record<string, string>> | ((path: string) => string | undefined);
 }
 
-function formatIssues(issues: readonly VortexErrorIssue[] | undefined, zh: boolean): string {
+function formatIssuePath(
+  rawPath: VortexErrorIssue["path"],
+  fieldLabels?: FormatVortexErrorOptions["fieldLabels"],
+): string {
+  const joined = Array.isArray(rawPath)
+    ? rawPath.map((seg) => String(seg).trim()).filter(Boolean).join(".")
+    : typeof rawPath === "string" && rawPath.trim()
+      ? rawPath.trim()
+      : "";
+  if (!joined) return "";
+  if (typeof fieldLabels === "function") {
+    const mapped = fieldLabels(joined);
+    if (mapped) return mapped;
+  } else if (fieldLabels && Object.hasOwn(fieldLabels, joined)) {
+    return fieldLabels[joined]!;
+  }
+  return joined;
+}
+
+function formatIssues(
+  issues: readonly VortexErrorIssue[] | undefined,
+  zh: boolean,
+  fieldLabels?: FormatVortexErrorOptions["fieldLabels"],
+): string {
   if (!Array.isArray(issues) || issues.length === 0) return "";
   const parts = issues
     .map((issue) => {
-      const path = formatIssuePath(issue?.path);
+      const path = formatIssuePath(issue?.path, fieldLabels);
       const raw = typeof issue?.message === "string" ? issue.message.trim() : "";
       const msg = localizeValidationIssue(raw, zh);
       if (path && msg) return `${path}: ${msg}`;
@@ -693,17 +849,25 @@ function resolveOverride(
  * public reference, which users quote when reporting a problem. Caller overrides and raw text passed
  * through unchanged are returned as they are.
  */
-export function formatVortexError(error: unknown, overrides?: VortexErrorOverrides): string {
+export function formatVortexError(
+  error: unknown,
+  overrides?: VortexErrorOverrides,
+  options?: FormatVortexErrorOptions,
+): string {
   const err = asErrorLike(error);
   const detailCode = typeof err?.details?.code === "string" ? err.details.code : undefined;
-  const text = formatVortexErrorText(error, overrides);
+  const text = formatVortexErrorText(error, overrides, options);
   const ref = detailErrorRef(err);
   if (!ref || (overrides && detailCode && Object.hasOwn(overrides, detailCode)) || text.includes(ref) ||
     text === (typeof err?.message === "string" ? err.message.trim() : undefined)) return text;
   return i18n.get().toLowerCase().startsWith("zh") ? `${text}（错误编号 ${ref}）` : `${text} (error ${ref})`;
 }
 
-function formatVortexErrorText(error: unknown, overrides?: VortexErrorOverrides): string {
+function formatVortexErrorText(
+  error: unknown,
+  overrides?: VortexErrorOverrides,
+  options?: FormatVortexErrorOptions,
+): string {
   const zh = i18n.get().toLowerCase().startsWith("zh");
   const err = asErrorLike(error);
   if (!err) {
@@ -740,7 +904,7 @@ function formatVortexErrorText(error: unknown, overrides?: VortexErrorOverrides)
   const table = zh ? ZH_MESSAGES : EN_MESSAGES;
   const base = customCode ?? (code && Object.hasOwn(table, code) ? table[code as VortexErrorCode] : undefined);
 
-  const issueText = formatIssues(err.details?.issues, zh);
+  const issueText = formatIssues(err.details?.issues, zh, options?.fieldLabels);
   if (base) {
     if (issueText) return zh ? `${base}：${issueText}` : `${base}: ${issueText}`;
     const rawMsg = typeof err.message === "string" ? err.message.trim() : "";

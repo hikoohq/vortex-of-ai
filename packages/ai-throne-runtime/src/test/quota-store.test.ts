@@ -328,6 +328,31 @@ test("quota RPC reads active native sessions and stays cold without a profile", 
   await assert.rejects(f.core("quota.refresh", ref, { callerKind: "plugin", callerId: "example.third-party" }), { code: "FORBIDDEN" });
 });
 
+test("manual quota probes a clean profile before the first session and verifies its fingerprint", async t => {
+  const f = await setupSessions(t), { home, entryPath, adapter } = f;
+  await writeResource(home, "harness", "local", { targetId: adapter.targetId, entryPath, nativeExtensions: false });
+  await f.confirm();
+  const configDir = join(home, "runtime", "clean-profiles", adapter.targetId, "local");
+  const accountFingerprint = "a".repeat(16);
+  let fingerprint: string | null = null;
+  const read = t.mock.fn(async (_options: HarnessReadQuotaOptions): Promise<HarnessQuotaUpdate> => ({
+    source: "adapter-query", state: "ok", remaining: 42, checkedAt: new Date().toISOString(), accountFingerprint,
+  }));
+  Object.assign(adapter, { readQuotaOffline: read, readAccountFingerprint: async () => fingerprint });
+  const refresh = (auto: boolean) => f.core<QuotaGetResult>("quota.refresh", { scope: "harness", scopeId: "local", auto });
+  assert.deepEqual(await refresh(true), { snapshot: null });
+  assert.equal(read.mock.callCount(), 0);
+  await assert.rejects(lstat(configDir), { code: "ENOENT" });
+  assert.deepEqual(await refresh(false), { snapshot: null });
+  assert.equal(read.mock.callCount(), 1);
+  const [options] = read.mock.calls[0].arguments;
+  assert.deepEqual([options.entryPath, options.environment?.configDir, options.expectedFingerprint], [entryPath, configDir, undefined]);
+  assert.equal((await lstat(configDir)).isDirectory(), true);
+  fingerprint = accountFingerprint;
+  assert.equal((await refresh(false)).snapshot?.accountFingerprint, accountFingerprint);
+  assert.equal(adapter.opened.length, 0);
+});
+
 test("automatic quota refresh respects both TTLs and an exhausted window's reset", async t => {
   const { core, adapter } = await setupSessions(t);
   t.mock.timers.enable({ apis: ["Date"], now: Date.UTC(2026, 0, 1) });

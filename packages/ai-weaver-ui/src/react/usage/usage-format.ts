@@ -11,7 +11,7 @@ import type {
 export function sourceTagLabel(source: UnifiedUsageRowSource): string {
   switch (source) {
     case "gateway":
-      return tr("shared.usage.src.gateway", "万径通网关");
+      return tr("shared.usage.src.gateway", "网关");
     case "account-pool":
       return tr("shared.usage.src.accountPool", "官方账号池");
     case "native":

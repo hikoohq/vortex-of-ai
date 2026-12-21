@@ -1,4 +1,4 @@
-import { useEffect, type CSSProperties } from "react";
+import { useEffect } from "react";
 import type { UiBridge, UiPreferences } from "@hikoo-core/ai-law-contracts";
 import { theme, tr } from "@hikoo-core/ai-weaver-ui";
 import {
@@ -7,7 +7,6 @@ import {
   formatNotificationBadgeCount,
   formatVortexError,
   Notice,
-  useSaveBarBottomLift,
   useUiLocale,
 } from "@hikoo-core/ai-weaver-ui/react";
 import type { TerminalDockSummary } from "./TerminalDock.js";
@@ -229,61 +228,6 @@ export function useSkyChrome({
       themeBtn?.removeEventListener("click", onThemeToggle);
     };
   }, [bridge, setPreferences, toolsRef, activePageRef, windowFrameRef, onToggleNotifications, onToggleTerminal, onError]);
-}
-
-export function FloatingFeedbackOrb({
-  visible,
-  capturing = false,
-  onCapture,
-}: {
-  visible: boolean;
-  capturing?: boolean;
-  onCapture: () => void;
-}) {
-  useUiLocale();
-  const saveBarLift = useSaveBarBottomLift(16, 12);
-  if (!visible) return null;
-
-  const label = tr("sky.chrome.quickFeedbackLabel", "提反馈");
-  const title = capturing
-    ? tr("sky.chrome.quickFeedbackCapturing", "正在截取当前页面…")
-    : tr("sky.chrome.quickFeedbackTitle", "遇到问题、卡顿或好点子？点击一键截屏提反馈");
-  const orbStyle = saveBarLift > 0
-    ? ({ "--sp-feedback-orb-lift": `${saveBarLift}px` } as CSSProperties)
-    : undefined;
-
-  return (
-    <button
-      id="btn-sky-feedback-orb"
-      type="button"
-      className="sky-feedback-orb"
-      style={orbStyle}
-      data-action="feedback-orb-capture"
-      data-save-bar-lift={saveBarLift > 0 ? String(saveBarLift) : undefined}
-      title={title}
-      aria-label={title}
-      aria-busy={capturing || undefined}
-      disabled={capturing}
-      onClick={onCapture}
-    >
-      <svg
-        className="sky-feedback-orb-icon"
-        viewBox="0 0 24 24"
-        fill="none"
-        stroke="currentColor"
-        strokeWidth="1.8"
-        strokeLinecap="round"
-        strokeLinejoin="round"
-        aria-hidden="true"
-        focusable="false"
-      >
-        <path d="M5 17.5 4.2 20.5l3.4-1.2H17a2.5 2.5 0 0 0 2.5-2.5V7A2.5 2.5 0 0 0 17 4.5H7A2.5 2.5 0 0 0 4.5 7v8c0 .95.2 1.8.5 2.5Z" />
-        <path d="M9 10.2h6" />
-        <path d="M9 13.8h3.8" />
-      </svg>
-      <span className="sky-feedback-orb-label">{label}</span>
-    </button>
-  );
 }
 
 export function EmbeddedPlaceholder({

@@ -93,7 +93,7 @@ export class Locations {
     const target = await this.resolveTarget(params, "opening a terminal");
     if (target.route.mode === "gateway") {
       throw failedPrecondition(
-        "This identity uses a model gateway and does not use native CLI subscription login. Configure gateway credentials in Gate of AI.",
+        "This identity uses a model gateway and does not use native CLI subscription login. Configure gateway credentials in Gateway.",
         { code: DETAIL_CODES.GATEWAY_LOGIN_NOT_APPLICABLE, gatewayId: target.route.gatewayId },
       );
     }

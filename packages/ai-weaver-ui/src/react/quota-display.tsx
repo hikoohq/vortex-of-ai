@@ -1505,7 +1505,7 @@ export function QuotaStatusPill({ quota, fullSnapshot, onClick, className = "" }
         ? " is-warn"
         : " is-calm";
   const fullTitle = onClick
-    ? `${tooltip} · ${tr("shared.quota.pill.jumpHint", "点击前往「命途」查看 ↗")}`
+    ? `${tooltip} · ${tr("shared.quota.pill.jumpHint", "点击前往「身份」查看 ↗")}`
     : tooltip;
 
   if (onClick) {

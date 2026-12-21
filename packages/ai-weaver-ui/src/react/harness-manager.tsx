@@ -830,13 +830,14 @@ export function HarnessManagerPanel({ active = true, onChanged, focusRequest, on
     <>
       <Button
         size="small"
-        variant={hasHarnesses ? "primary" : "default"}
+        variant="primary"
+        data-action="harness-scan"
         disabled={Boolean(busyId)}
         onClick={() => handleOpenScan()}
       >
         {tr("shared.harness.scan", "扫描本机")}
       </Button>
-      <Button size="small" disabled={Boolean(busyId)} onClick={handleOpenCreate}>
+      <Button size="small" data-action="harness-register" disabled={Boolean(busyId)} onClick={handleOpenCreate}>
         {tr("shared.harness.register", "手动登记")}
       </Button>
       {onOpenMarket && (
@@ -863,17 +864,6 @@ export function HarnessManagerPanel({ active = true, onChanged, focusRequest, on
         onClick={() => void loadList()}
       >
         {REFRESH_ICON}
-      </Button>
-    </>
-  );
-
-  const emptyDetailActions = (
-    <>
-      <Button size="small" variant="primary" disabled={Boolean(busyId)} onClick={() => handleOpenScan()}>
-        {tr("shared.harness.scanLocal", "扫描本机安装")}
-      </Button>
-      <Button size="small" variant="quiet" disabled={Boolean(busyId)} onClick={handleOpenCreate}>
-        {tr("shared.harness.register", "手动登记")}
       </Button>
     </>
   );
@@ -1038,6 +1028,7 @@ export function HarnessManagerPanel({ active = true, onChanged, focusRequest, on
           ) : (
             <HarnessDetailPane
               active={active}
+              hasHarnesses={hasHarnesses}
               selected={selected}
               selectedStatus={selectedStatus}
               adapters={adapters}
@@ -1048,7 +1039,7 @@ export function HarnessManagerPanel({ active = true, onChanged, focusRequest, on
               nativeLoading={nativeLoading}
               nativeBusy={nativeBusy}
               isMobile={tier === "mobile"}
-              actionButtons={emptyDetailActions}
+              actionButtons={null}
               requestedSubTab={requestedSubTab}
               onBack={() => setMobileView("list")}
               onApprove={(entry) => void handleApprove(entry)}
@@ -1095,7 +1086,7 @@ export function HarnessManagerPanel({ active = true, onChanged, focusRequest, on
           confirmRemove?.usedBy.length
             ? tr(
                 "shared.harness.confirmRemoveUsed",
-                "移除后，它的信任记录会一起清除；有 {count} 个自定义身份（{names}）在用它，需要到「命途」里改用别的工具。",
+                "移除后，它的信任记录会一起清除；有 {count} 个自定义身份（{names}）在用它，需要到「身份」里改用别的工具。",
                 {
                   count: confirmRemove.usedBy.length,
                   names: confirmRemove.usedBy.map((u) => u.name).join("、"),

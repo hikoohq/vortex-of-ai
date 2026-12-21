@@ -511,7 +511,7 @@ export function describeIdentityIssue(issue: CoreIdentityIssue): { title: string
     case "TOOL_NOT_FOUND":
       return {
         title: tr("shared.identity.issue.toolMissingTitle", "引用的工具未安装"),
-        text: tr("shared.identity.issue.toolMissingText", "找不到 {kind}「{id}」，请前往 AI之手安装或移除该引用。", {
+        text: tr("shared.identity.issue.toolMissingText", "找不到 {kind}「{id}」，请前往工具安装或移除该引用。", {
           kind: String(d.kind ?? "tool"),
           id: String(d.id ?? ""),
         }),
@@ -531,7 +531,7 @@ export function describeIdentityIssue(issue: CoreIdentityIssue): { title: string
     case "GATEWAY_NOT_FOUND":
       return {
         title: tr("shared.identity.issue.gatewayMissingTitle", "模型网关不存在"),
-        text: tr("shared.identity.issue.gatewayMissingText", "未找到网关「{id}」，请在万径通确认或切换模型来源。", {
+        text: tr("shared.identity.issue.gatewayMissingText", "未找到网关「{id}」，请在网关确认或切换模型来源。", {
           id: String(d.id ?? ""),
         }),
       };
@@ -1007,7 +1007,7 @@ export function evaluateIdentitySupplyDiagnostics(
       return {
         tone: "error",
         title: tr("shared.identity.issue.gatewayMissingTitle", "模型网关不存在"),
-        text: tr("shared.identity.issue.gatewayMissingText", "未找到网关「{id}」，请在万径通确认或切换模型来源。", {
+        text: tr("shared.identity.issue.gatewayMissingText", "未找到网关「{id}」，请在网关确认或切换模型来源。", {
           id: draft.gateway.trim(),
         }),
       };
@@ -1778,12 +1778,12 @@ export function resolveDerivedCoreSpecs(input: {
       ? {
           key: "provider",
           label: tr("shared.identity.specs.provider", "供应商"),
-          value: tr("shared.identity.specs.providerGateway", "万径通 · {name}", { name: gwName }),
+          value: tr("shared.identity.specs.providerGateway", "网关 · {name}", { name: gwName }),
         }
       : {
           key: "provider",
           label: tr("shared.identity.specs.provider", "供应商"),
-          value: tr("shared.identity.specs.providerGatewayUnset", "万径通 · 未选择"),
+          value: tr("shared.identity.specs.providerGatewayUnset", "网关 · 未选择"),
           muted: true,
         };
   } else if (draft.supplyMode === "account") {

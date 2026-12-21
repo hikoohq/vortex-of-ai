@@ -90,7 +90,7 @@ export function HarnessCapabilityMatrix({
       { value: "installed", label: tr("shared.matrix.filterInstalled", "已登记"), count: summary.installed },
       { value: "ga", label: tr("shared.matrix.filterGa", "稳定主力"), count: summary.ga },
       { value: "managed", label: tr("shared.matrix.filterManaged", "支持全托管"), count: summary.managed },
-      { value: "gateway", label: tr("shared.matrix.filterGateway", "支持万径通"), count: summary.gateway },
+      { value: "gateway", label: tr("shared.matrix.filterGateway", "支持网关"), count: summary.gateway },
     ],
     [locale, summary],
   );
@@ -134,7 +134,7 @@ export function HarnessCapabilityMatrix({
           <p className="sp-hm-subtitle">
             {tr(
               "shared.matrix.subtitle",
-              "数据实时来自已加载的 Harness 适配器能力声明与本机登记状态，如实区分主力 GA、公测 Beta、桌面派发/无头与万径通 接入方式。",
+              "数据实时来自已加载的 Harness 适配器能力声明与本机登记状态，如实区分主力 GA、公测 Beta、桌面派发/无头与网关接入方式。",
             )}
           </p>
         </div>
@@ -220,7 +220,7 @@ export function HarnessCapabilityMatrix({
                   {tr("shared.matrix.colScenario", "适用场景")}
                 </th>
                 <th scope="col" className="sp-hm-col-gateway">
-                  {tr("shared.matrix.colGateway", "万径通 接入")}
+                  {tr("shared.matrix.colGateway", "网关接入")}
                 </th>
                 <th scope="col" className="sp-hm-col-model">
                   {tr("shared.matrix.colModel", "切自带模型")}

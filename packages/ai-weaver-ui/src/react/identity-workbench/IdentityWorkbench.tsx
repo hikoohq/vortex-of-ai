@@ -430,22 +430,28 @@ export function IdentityWorkbench({
             )}
             actions={
               <>
-                <Button size="small" variant="primary" onClick={() => ctrl.startScanHarness()}>
+                <Button
+                  size="small"
+                  variant={ctrl.harnesses.length === 0 ? "primary" : "default"}
+                  data-action="scan-harness"
+                  onClick={() => ctrl.startScanHarness()}
+                >
                   {tr("shared.identity.scanNow", "扫描本机引擎")}
                 </Button>
-                {ctrl.harnesses.length > 0 && (
-                  <Button size="small" onClick={() => ctrl.startCreateDerived(ctrl.harnesses[0].id)}>
+                {ctrl.harnesses.length === 0 ? (
+                  <Button size="small" data-action="register-harness" onClick={() => ctrl.startRegisterHarness()}>
+                    {tr("shared.identity.registerManual", "手动登记")}
+                  </Button>
+                ) : (
+                  <Button size="small" variant="primary" onClick={() => ctrl.startCreateDerived(ctrl.harnesses[0].id)}>
                     {tr("shared.identity.newDerivedBtn", "+ 派生身份")}
                   </Button>
                 )}
-                {onOpenMarket && (
-                  <Button size="small" data-action="open-identity-market" onClick={() => ctrl.guardNavigation(onOpenMarket)}>
+                {onOpenMarket && ctrl.harnesses.length === 0 && (
+                  <Button size="small" variant="quiet" data-action="open-identity-market" onClick={() => ctrl.guardNavigation(onOpenMarket)}>
                     {tr("shared.market.installFromMarket", "从市场安装")}
                   </Button>
                 )}
-                <Button size="small" variant="quiet" onClick={() => ctrl.guardNavigation(() => setMatrixOpen(true))}>
-                  {tr("shared.matrix.openBtn", "能力一览")}
-                </Button>
               </>
             }
           />
@@ -520,12 +526,14 @@ export function IdentityWorkbench({
             harnessQuotasById={ctrl.harnessQuotasById}
             gatewayQuotasById={ctrl.gatewayQuotasById}
             refreshingAllQuotas={ctrl.refreshingAllQuotas}
+            canRefreshAllQuotas={ctrl.hasBatchRefreshTargets}
             allTags={ctrl.allTags}
             selection={ctrl.selection}
             focusSeq={focusRequest?.seq}
             blockedQuickLaunchId={blockedQuickLaunchId}
             loading={ctrl.loading}
             loadedOnce={ctrl.loadedOnce}
+            hasEmptyDetailActions={Boolean(!ctrl.selection && tier !== "mobile" && effectiveMode !== "list")}
             filter={filter}
             onFilterChange={setFilter}
             onSelectBase={(id) => {

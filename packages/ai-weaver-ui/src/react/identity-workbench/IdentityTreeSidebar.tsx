@@ -64,6 +64,8 @@ export interface IdentityTreeSidebarProps {
   harnessQuotasById?: ReadonlyMap<string, UnifiedQuotaSnapshot>;
   gatewayQuotasById?: ReadonlyMap<string, UnifiedQuotaSnapshot>;
   refreshingAllQuotas?: boolean;
+  /** Whether any real batch-refreshable quota scopes exist (accounts, harnesses, or gateways). */
+  canRefreshAllQuotas?: boolean;
   allTags: readonly string[];
   selection: WorkbenchSelection;
   focusSeq?: number;
@@ -71,6 +73,8 @@ export interface IdentityTreeSidebarProps {
   loading: boolean;
   /** False until the first catalog load settles; gates initial empty states. Defaults to true for standalone callers. */
   loadedOnce?: boolean;
+  /** True when the adjacent detail pane already renders the primary empty-state CTAs (prevents duplicate buttons). */
+  hasEmptyDetailActions?: boolean;
   filter: FilterState;
   onFilterChange: (next: FilterState) => void;
   onSelectBase: (harnessId: string) => void;
@@ -131,12 +135,14 @@ export const IdentityTreeSidebar = memo(function IdentityTreeSidebar({
   harnessQuotasById,
   gatewayQuotasById,
   refreshingAllQuotas = false,
+  canRefreshAllQuotas,
   allTags,
   selection,
   focusSeq,
   blockedQuickLaunchId,
   loading,
   loadedOnce = true,
+  hasEmptyDetailActions = false,
   filter,
   onFilterChange,
   onSelectBase,
@@ -302,13 +308,25 @@ export const IdentityTreeSidebar = memo(function IdentityTreeSidebar({
     }
   }, [selection, focusSeq, treeGroups, collapsedIds]);
 
+  const isEmptyCatalog = loadedOnce && !loading && harnesses.length === 0 && derivedItems.length === 0;
+  const suppressDuplicateEmptyToolbar = isEmptyCatalog && hasEmptyDetailActions;
+  const hasAnyRefreshableTargets =
+    canRefreshAllQuotas ?? (harnesses.length > 0 || derivedItems.length > 0 || gatewaysById.size > 0);
+  const quotaRefreshDisabled = !hasAnyRefreshableTargets;
+
   return (
     <div className="sp-idw-sidebar" data-identity-tree-sidebar="">
       <div className="sp-idw-toolbar">
         <div className="sp-idw-toolbar-actions">
           <Button
             size="small"
-            variant="primary"
+            variant={harnesses.length > 0 ? "primary" : "default"}
+            disabled={harnesses.length === 0}
+            title={
+              harnesses.length === 0
+                ? tr("shared.identity.deriveNeedsHarness", "请先扫描或登记至少一个本机 AI 引擎")
+                : undefined
+            }
             data-action="new-derived-identity"
             onClick={() =>
               onCreateDerived(selection?.kind === "base" ? selection.harnessId : harnesses[0]?.id)
@@ -316,13 +334,17 @@ export const IdentityTreeSidebar = memo(function IdentityTreeSidebar({
           >
             {tr("shared.identity.newDerivedBtn", "+ 派生身份")}
           </Button>
-          <Button size="small" data-action="scan-harness" onClick={onScanHarness}>
-            {tr("shared.identity.scanBtn", "扫描引擎")}
-          </Button>
-          <Button size="small" variant="quiet" data-action="register-harness" onClick={onRegisterHarness}>
-            {tr("shared.identity.registerBtn", "登记")}
-          </Button>
-          {onOpenMarket && (
+          {!isEmptyCatalog && (
+            <Button size="small" data-action="scan-harness" onClick={onScanHarness}>
+              {tr("shared.identity.scanBtn", "扫描引擎")}
+            </Button>
+          )}
+          {!suppressDuplicateEmptyToolbar && (
+            <Button size="small" variant="quiet" data-action="register-harness" onClick={onRegisterHarness}>
+              {tr("shared.identity.registerBtn", "登记")}
+            </Button>
+          )}
+          {onOpenMarket && !suppressDuplicateEmptyToolbar && (
             <Button size="small" data-action="open-identity-market" onClick={onOpenMarket}>
               {tr("shared.market.installFromMarket", "从市场安装")}
             </Button>
@@ -337,8 +359,19 @@ export const IdentityTreeSidebar = memo(function IdentityTreeSidebar({
           {onRefreshAllQuotas && (
             <QuotaRefreshButton
               refreshing={refreshingAllQuotas}
+              disabled={quotaRefreshDisabled}
               label={tr("shared.quota.refreshAll", "刷新全部额度")}
-              title={tr("shared.quota.refreshAll", "按需刷新所有支持查询的网关与已登录账号额度")}
+              title={
+                quotaRefreshDisabled
+                  ? tr(
+                      "shared.quota.refreshAllDisabledHint",
+                      "暂无可刷新的账号或网关额度",
+                    )
+                  : tr(
+                      "shared.quota.refreshAllHint",
+                      "按需向支持查询的服务拉取当前账号与网关的剩余额度（不刷新左侧引擎列表）",
+                    )
+              }
               dataAction="refresh-all-quotas"
               onRefresh={onRefreshAllQuotas}
             />
@@ -392,21 +425,20 @@ export const IdentityTreeSidebar = memo(function IdentityTreeSidebar({
             <EmptyState
               center
               title={tr("shared.identity.emptyTitle", "尚未登记本机 AI 引擎")}
-              text={tr("shared.identity.emptyText", "扫描本机已安装的 AI 工具，即可直接使用或派生专属身份。")}
+              text={
+                hasEmptyDetailActions
+                  ? tr(
+                      "shared.identity.emptySidebarGuide",
+                      "点击右侧「扫描本机引擎」开始配置，或使用手动登记接入已有工具。",
+                    )
+                  : tr("shared.identity.emptyText", "扫描本机已安装的 AI 工具，即可直接使用或派生专属身份。")
+              }
               actions={
-                <>
+                hasEmptyDetailActions ? undefined : (
                   <Button size="small" variant="primary" onClick={onScanHarness}>
                     {tr("shared.identity.scanNow", "扫描本机引擎")}
                   </Button>
-                  <Button size="small" onClick={onRegisterHarness}>
-                    {tr("shared.identity.registerManual", "手动登记")}
-                  </Button>
-                  {onOpenMarket && (
-                    <Button size="small" data-action="open-identity-market" onClick={onOpenMarket}>
-                      {tr("shared.market.installFromMarket", "从市场安装")}
-                    </Button>
-                  )}
-                </>
+                )
               }
             />
           </div>

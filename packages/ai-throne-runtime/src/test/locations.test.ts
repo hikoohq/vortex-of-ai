@@ -3,7 +3,7 @@ import { lstat, mkdir, readFile, readdir, realpath, rename, rm, symlink, writeFi
 import { homedir } from "node:os";
 import { basename, delimiter, dirname, join } from "node:path";
 import { test } from "node:test";
-import { timeoutError, type HarnessInstallationCapabilityOverride, type HarnessLocationOptions, type HarnessOpenDesktopOptions,
+import { DETAIL_CODES, timeoutError, type HarnessInstallationCapabilityOverride, type HarnessLocationOptions, type HarnessOpenDesktopOptions,
   type HarnessOpenDesktopResult, type HarnessRecoverOptions } from "@hikoo-core/ai-law-contracts";
 import { createWorkspace, harnessPath, readGroup, workspacePaths, worktreePath, writeGroup, writeResource } from "@hikoo-core/ai-scroll-spec";
 import { quitMacApp, runProcess } from "@hikoo-core/ai-tide-core";
@@ -289,6 +289,16 @@ test("host recovery checks caller, confirmation, and the actual session profile"
   await core("harnesses.setNativeOptions", { id: "local", nativeExtensions: false });
   assert.deepEqual(await recover({ ...member, ...reopen }), { recovered: true, action: reopen.action });
   assert.equal(forward.mock.calls.at(-1)?.arguments[0].environment?.configDir, harnessPath(workspace, "lead", adapter.targetId));
+});
+
+test("terminal launch directs gateway identities to Gateway credentials", async t => {
+  const { home, core } = await setupSessions(t);
+  await writeResource(home, "gateway", "proxy", { upstreamUrl: "https://example.invalid/v1", protocol: "openai-chat", authMode: "none" });
+  await writeResource(home, "identity", "routed", { harness: "local", gateway: "proxy" });
+  await assert.rejects(core("locations.openTerminal", { identity: "routed" }), {
+    code: "FAILED_PRECONDITION", message: /Configure gateway credentials in Gateway\.$/,
+    details: { code: DETAIL_CODES.GATEWAY_LOGIN_NOT_APPLICABLE, gatewayId: "proxy" },
+  });
 });
 
 test("registered worktree launch uses the signed CLI and keeps private login outside the workspace", async (t) => {

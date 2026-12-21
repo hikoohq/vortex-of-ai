@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { tr } from "../i18n.js";
 import { useUiBridge, useUiLocale, useUiPreferences } from "./bridge.js";
 import { Button, ConfirmDialog } from "./controls.js";
@@ -179,13 +179,22 @@ export interface PageDraftSyncOutput<TDraft> {
   readonly baseline: TDraft;
   readonly dirty: boolean;
   readonly synced: boolean;
+  readonly conflictedKeys?: readonly string[];
+}
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  if (typeof value !== "object" || value === null) return false;
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
 }
 
 /**
  * Reconciles a page's aggregated local draft against a refreshed server snapshot:
  * - On entity switch (`entityChanged`): always resets `draft` and `baseline` to `nextServer`.
  * - When clean (`draft` equals previous `baseline`): adopts `nextServer` silently.
- * - When dirty: preserves user `draft` while advancing `baseline` to `nextServer`.
+ * - When dirty: for plain-object drafts performs field-level three-way merge so untouched fields
+ *   follow `nextServer`, locally-only edited fields keep `draft`, and dual-edited fields keep
+ *   local `draft` while reporting `conflictedKeys`. Non-object drafts preserve the whole `draft`.
  */
 export function reconcilePageDraftSync<TDraft>({
   draft,
@@ -202,6 +211,44 @@ export function reconcilePageDraftSync<TDraft>({
     const changed = !isEqual(baseline, nextServer);
     return { draft: nextServer, baseline: nextServer, dirty: false, synced: changed };
   }
+  if (isPlainRecord(draft) && isPlainRecord(baseline) && isPlainRecord(nextServer)) {
+    const keys = new Set<string>([
+      ...Object.keys(draft),
+      ...Object.keys(baseline),
+      ...Object.keys(nextServer),
+    ]);
+    const merged: Record<string, unknown> = {};
+    const conflictedKeys: string[] = [];
+    let anyMergedFromServer = false;
+
+    for (const key of keys) {
+      const inDraft = Object.prototype.hasOwnProperty.call(draft, key);
+      const inBase = Object.prototype.hasOwnProperty.call(baseline, key);
+      const inNext = Object.prototype.hasOwnProperty.call(nextServer, key);
+      const localChanged = inDraft !== inBase || (inDraft && !deepEqualSlice(draft[key], baseline[key]));
+      const serverChanged = inNext !== inBase || (inNext && !deepEqualSlice(nextServer[key], baseline[key]));
+
+      if (!localChanged) {
+        if (inNext) merged[key] = nextServer[key];
+        if (serverChanged) anyMergedFromServer = true;
+      } else if (!serverChanged) {
+        if (inDraft) merged[key] = draft[key];
+      } else {
+        const sameTarget = inDraft === inNext && (!inDraft || deepEqualSlice(draft[key], nextServer[key]));
+        if (inDraft) merged[key] = draft[key];
+        if (!sameTarget) conflictedKeys.push(key);
+      }
+    }
+
+    const nextDraft = anyMergedFromServer ? (merged as TDraft) : draft;
+    return {
+      draft: nextDraft,
+      baseline: nextServer,
+      dirty: !isEqual(nextDraft, nextServer),
+      synced: anyMergedFromServer,
+      ...(conflictedKeys.length > 0 ? { conflictedKeys } : {}),
+    };
+  }
   return {
     draft,
     baseline: nextServer,
@@ -215,25 +262,83 @@ export interface PageDraftCommitState<TDraft> {
   readonly baseline: TDraft;
   readonly entityKey: string | number | null | undefined;
   readonly changeToken: number;
+  readonly conflictedKeys?: readonly string[];
+}
+
+function pruneResolvedConflicts<TDraft>(
+  conflictedKeys: readonly string[] | undefined,
+  draft: TDraft,
+  baseline: TDraft,
+): string[] {
+  if (!conflictedKeys || conflictedKeys.length === 0) return [];
+  if (!isPlainRecord(draft) || !isPlainRecord(baseline)) return [...conflictedKeys];
+  return conflictedKeys.filter((key) => {
+    const inDraft = Object.prototype.hasOwnProperty.call(draft, key);
+    const inBase = Object.prototype.hasOwnProperty.call(baseline, key);
+    return inDraft !== inBase || (inDraft && !deepEqualSlice(draft[key], baseline[key]));
+  });
+}
+
+function sameStringList(a: readonly string[] | undefined, b: readonly string[] | undefined): boolean {
+  const la = a ?? [];
+  const lb = b ?? [];
+  return la.length === lb.length && la.every((v, i) => v === lb[i]);
 }
 
 /**
  * Applies a save acknowledgement to page draft state:
  * - Ignores `undefined` calls so unsent local edits are never marked clean.
  * - Ignores stale acknowledgements whose `submittedEntityKey` does not match the active entity.
- * - Advances `baseline` to the saved snapshot while preserving any post-submit local edits.
+ * - When `submittedDraft` is supplied, fields not modified further while the save was in flight
+ *   adopt the server's normalized `savedDraft` values (e.g. expanded `~/` paths), while any
+ *   post-submit local edits are preserved.
  */
 export function reconcilePageDraftCommit<TDraft>(
   prev: PageDraftCommitState<TDraft>,
   savedDraft: TDraft,
   submittedEntityKey?: string | number | null,
+  submittedDraft?: TDraft,
 ): PageDraftCommitState<TDraft> {
   if (savedDraft === undefined) return prev;
   if (submittedEntityKey !== undefined && !Object.is(submittedEntityKey, prev.entityKey)) return prev;
+
+  let nextDraft = prev.draft;
+  if (submittedDraft !== undefined) {
+    if (isPlainRecord(prev.draft) && isPlainRecord(submittedDraft) && isPlainRecord(savedDraft)) {
+      const keys = new Set<string>([
+        ...Object.keys(prev.draft),
+        ...Object.keys(submittedDraft),
+        ...Object.keys(savedDraft),
+      ]);
+      const merged: Record<string, unknown> = {};
+      let changed = false;
+      for (const key of keys) {
+        const inCur = Object.prototype.hasOwnProperty.call(prev.draft, key);
+        const inSub = Object.prototype.hasOwnProperty.call(submittedDraft, key);
+        const inSaved = Object.prototype.hasOwnProperty.call(savedDraft, key);
+        const editedAfterSubmit =
+          inCur !== inSub || (inCur && !deepEqualSlice(prev.draft[key], submittedDraft[key]));
+        if (editedAfterSubmit) {
+          if (inCur) merged[key] = prev.draft[key];
+        } else {
+          if (inSaved) merged[key] = savedDraft[key];
+          if (inCur !== inSaved || (inSaved && !deepEqualSlice(prev.draft[key], savedDraft[key]))) {
+            changed = true;
+          }
+        }
+      }
+      if (changed) nextDraft = merged as TDraft;
+    } else if (deepEqualSlice(prev.draft, submittedDraft)) {
+      nextDraft = savedDraft;
+    }
+  }
+
   return {
     ...prev,
+    draft: nextDraft,
     baseline: savedDraft,
     changeToken: prev.changeToken + 1,
+    conflictedKeys: [],
   };
 }
 
@@ -249,14 +354,16 @@ export interface PageDraftState<TDraft> {
   readonly draft: TDraft;
   readonly baseline: TDraft;
   readonly dirty: boolean;
+  /** Top-level field keys where both local draft and server changed to different values. */
+  readonly conflictedKeys: readonly string[];
   /** Monotonic sequence counter; pass to `<PageSaveBar changeToken={pageDraft.changeToken} />`. */
   readonly changeToken: number;
   setDraft: (next: TDraft | ((prev: TDraft) => TDraft)) => void;
   patchDraft: (patch: Partial<TDraft>) => void;
   /** Reverts `draft` back to `baseline`. */
   reset: () => void;
-  /** Advances saved `baseline` to the committed snapshot; ignores stale entity keys and keeps post-submit edits. */
-  commit: (savedDraft: TDraft, submittedEntityKey?: string | number | null) => void;
+  /** Advances saved `baseline` to the committed snapshot; ignores stale entity keys, absorbs normalized fields when `submittedDraft` is given, and keeps post-submit edits. */
+  commit: (savedDraft: TDraft, submittedEntityKey?: string | number | null, submittedDraft?: TDraft) => void;
   /** Replaces both `draft` and `baseline` immediately. */
   replace: (nextSnapshot: TDraft) => void;
 }
@@ -280,6 +387,7 @@ export function usePageDraftState<TDraft>(
     baseline: serverSnapshot,
     entityKey,
     changeToken: 0,
+    conflictedKeys: [],
   }));
 
   // Synchronous reset when entityKey changes so switching items never flashes the previous entity's draft.
@@ -289,6 +397,7 @@ export function usePageDraftState<TDraft>(
       baseline: serverSnapshot,
       entityKey,
       changeToken: prev.changeToken + 1,
+      conflictedKeys: [],
     }));
   }
 
@@ -304,11 +413,22 @@ export function usePageDraftState<TDraft>(
         entityChanged,
         isEqual: eq,
       });
+      const remaining = entityChanged || !next.dirty
+        ? []
+        : pruneResolvedConflicts(prev.conflictedKeys, next.draft, next.baseline);
+      const nextConflicts =
+        entityChanged || !next.dirty
+          ? []
+          : next.conflictedKeys && next.conflictedKeys.length > 0
+            ? Array.from(new Set([...remaining, ...next.conflictedKeys]))
+            : remaining;
+      const conflictsChanged = !sameStringList(prev.conflictedKeys, nextConflicts);
       return {
         draft: next.draft,
         baseline: next.baseline,
         entityKey,
-        changeToken: entityChanged || next.synced ? prev.changeToken + 1 : prev.changeToken,
+        changeToken: entityChanged || next.synced || conflictsChanged ? prev.changeToken + 1 : prev.changeToken,
+        conflictedKeys: nextConflicts,
       };
     });
   }, [serverSnapshot, entityKey]);
@@ -317,7 +437,12 @@ export function usePageDraftState<TDraft>(
     setState((prev) => {
       const resolved = typeof next === "function" ? (next as (p: TDraft) => TDraft)(prev.draft) : next;
       if (Object.is(resolved, prev.draft)) return prev;
-      return { ...prev, draft: resolved, changeToken: prev.changeToken + 1 };
+      return {
+        ...prev,
+        draft: resolved,
+        changeToken: prev.changeToken + 1,
+        conflictedKeys: pruneResolvedConflicts(prev.conflictedKeys, resolved, prev.baseline),
+      };
     });
   }, []);
 
@@ -328,10 +453,12 @@ export function usePageDraftState<TDraft>(
       if (entries.length === 0 || entries.every(([k, v]) => Object.is(current[k], v))) {
         return prev;
       }
+      const nextDraft = { ...current, ...(patch as Record<string, unknown>) } as TDraft;
       return {
         ...prev,
-        draft: { ...current, ...(patch as Record<string, unknown>) } as TDraft,
+        draft: nextDraft,
         changeToken: prev.changeToken + 1,
+        conflictedKeys: pruneResolvedConflicts(prev.conflictedKeys, nextDraft, prev.baseline),
       };
     });
   }, []);
@@ -341,12 +468,16 @@ export function usePageDraftState<TDraft>(
       ...prev,
       draft: prev.baseline,
       changeToken: prev.changeToken + 1,
+      conflictedKeys: [],
     }));
   }, []);
 
-  const commit = useCallback((savedDraft: TDraft, submittedEntityKey?: string | number | null) => {
-    setState((prev) => reconcilePageDraftCommit(prev, savedDraft, submittedEntityKey));
-  }, []);
+  const commit = useCallback(
+    (savedDraft: TDraft, submittedEntityKey?: string | number | null, submittedDraft?: TDraft) => {
+      setState((prev) => reconcilePageDraftCommit(prev, savedDraft, submittedEntityKey, submittedDraft));
+    },
+    [],
+  );
 
   const replace = useCallback((nextSnapshot: TDraft) => {
     setState((prev) => ({
@@ -354,16 +485,19 @@ export function usePageDraftState<TDraft>(
       draft: nextSnapshot,
       baseline: nextSnapshot,
       changeToken: prev.changeToken + 1,
+      conflictedKeys: [],
     }));
   }, []);
 
-  const dirty = Object.is(state.entityKey, entityKey) ? !isEqual(state.draft, state.baseline) : false;
+  const sameEntity = Object.is(state.entityKey, entityKey);
+  const dirty = sameEntity ? !isEqual(state.draft, state.baseline) : false;
   useKeepViewAlive(keepAlive && dirty, "dirty");
 
   return {
-    draft: Object.is(state.entityKey, entityKey) ? state.draft : serverSnapshot,
-    baseline: Object.is(state.entityKey, entityKey) ? state.baseline : serverSnapshot,
+    draft: sameEntity ? state.draft : serverSnapshot,
+    baseline: sameEntity ? state.baseline : serverSnapshot,
     dirty,
+    conflictedKeys: sameEntity && dirty ? (state.conflictedKeys ?? []) : [],
     changeToken: state.changeToken,
     setDraft,
     patchDraft,
@@ -371,6 +505,96 @@ export function usePageDraftState<TDraft>(
     commit,
     replace,
   };
+}
+
+export interface RectBoundsLike {
+  readonly top: number;
+  readonly bottom: number;
+  readonly left: number;
+  readonly right: number;
+  readonly width: number;
+  readonly height: number;
+}
+
+/**
+ * Computes scroll delta (px) needed so a focused input control stays clear above a newly revealed
+ * sticky/fixed `PageSaveBar`. Returns `0` when there is no overlap.
+ */
+export function computeSaveBarFocusOverlap(
+  activeRect: RectBoundsLike | null | undefined,
+  barRect: RectBoundsLike | null | undefined,
+  marginPx = 16,
+): number {
+  if (!activeRect || !barRect) return 0;
+  if (activeRect.width <= 0 || activeRect.height <= 0 || barRect.width <= 0 || barRect.height <= 0) {
+    return 0;
+  }
+  if (activeRect.right <= barRect.left || activeRect.left >= barRect.right) {
+    return 0;
+  }
+  const clearance = barRect.top - activeRect.bottom;
+  if (clearance >= marginPx) return 0;
+  return Math.ceil(marginPx - clearance);
+}
+
+function isEditableFocusControl(el: Element | null): el is HTMLElement {
+  if (!el || typeof (el as HTMLElement).getBoundingClientRect !== "function") return false;
+  const htmlEl = el as HTMLElement;
+  const tag = htmlEl.tagName?.toUpperCase();
+  if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return true;
+  return Boolean(htmlEl.isContentEditable || htmlEl.getAttribute?.("contenteditable") === "true");
+}
+
+function findScrollableAncestor(el: HTMLElement): HTMLElement | null {
+  let cur = el.parentElement;
+  while (cur) {
+    if (cur.scrollHeight > cur.clientHeight + 1) {
+      if (typeof window !== "undefined" && typeof window.getComputedStyle === "function") {
+        const overflowY = window.getComputedStyle(cur).overflowY;
+        if (overflowY === "auto" || overflowY === "scroll" || overflowY === "overlay") return cur;
+      } else {
+        return cur;
+      }
+    }
+    cur = cur.parentElement;
+  }
+  if (typeof document !== "undefined" && document.scrollingElement) {
+    const root = document.scrollingElement as HTMLElement;
+    if (root.scrollHeight > root.clientHeight + 1) return root;
+  }
+  return null;
+}
+
+/**
+ * Ensures the currently focused form control is not covered by a newly revealed `PageSaveBar`
+ * by scrolling its nearest scrollable ancestor downward just enough to clear the bar.
+ */
+export function ensureFocusedControlAboveSaveBar(
+  barEl: HTMLElement | null,
+  activeEl?: Element | null,
+  marginPx = 16,
+): number {
+  if (!barEl || typeof document === "undefined") return 0;
+  const target = activeEl ?? document.activeElement;
+  if (!isEditableFocusControl(target)) return 0;
+  if (barEl.contains(target)) return 0;
+  const delta = computeSaveBarFocusOverlap(
+    target.getBoundingClientRect(),
+    barEl.getBoundingClientRect(),
+    marginPx,
+  );
+  if (delta <= 0) return 0;
+  const scroller = findScrollableAncestor(target);
+  if (scroller) {
+    if (typeof scroller.scrollBy === "function") scroller.scrollBy({ top: delta, behavior: "auto" });
+    else scroller.scrollTop += delta;
+    return delta;
+  }
+  if (typeof window !== "undefined" && typeof window.scrollBy === "function") {
+    window.scrollBy({ top: delta, behavior: "auto" });
+    return delta;
+  }
+  return 0;
 }
 
 export interface SaveBarShortcutCheckInput {
@@ -467,6 +691,8 @@ export interface PageSaveBarProps {
   dirtySections?: readonly PageSaveBarDirtySection[];
   /** Validation issues for save-time guidance: names invalid fields and jumps/focuses the first issue on Save. */
   validationIssues?: readonly PageSaveValidationIssue[];
+  /** Optional conflicted field keys detected when reconciling concurrent external updates. */
+  conflictedKeys?: readonly string[];
   /** Called when clicking Save is blocked by `validationIssues` so forms can reveal empty/deferred field errors (`aria-invalid`). */
   onValidationBlocked?: () => void;
   /** Called before focusing an issue whose `tabId` is set, so hidden sub-tabs activate first. */
@@ -517,6 +743,7 @@ export function PageSaveBar({
   canSave = true,
   dirtySections,
   validationIssues,
+  conflictedKeys,
   onValidationBlocked,
   onSwitchTab,
   statusText,
@@ -546,6 +773,7 @@ export function PageSaveBar({
   const [armed, setArmed] = useState<PageSaveArmedAction | null>(null);
   const [resetConfirmOpen, setResetConfirmOpen] = useState(false);
   const prevTokenRef = useRef(changeToken);
+  const prevVisibleRef = useRef(false);
   const focusFrameRef = useRef<number | null>(null);
 
   const issues = validationIssues ?? [];
@@ -591,6 +819,22 @@ export function PageSaveBar({
     [onSwitchTab],
   );
 
+  useLayoutEffect(() => {
+    const becameVisible = !prevVisibleRef.current && visible;
+    prevVisibleRef.current = visible;
+    if (!becameVisible || !surfaceActive) return;
+    const bar = barRef.current;
+    if (!bar) return;
+    if (ensureFocusedControlAboveSaveBar(bar) > 0) return;
+    if (typeof requestAnimationFrame !== "function") return;
+    const rafId = requestAnimationFrame(() => {
+      if (barRef.current) ensureFocusedControlAboveSaveBar(barRef.current);
+    });
+    return () => {
+      if (typeof cancelAnimationFrame === "function") cancelAnimationFrame(rafId);
+    };
+  }, [visible, surfaceActive]);
+
   useEffect(() => {
     if (!visible || !surfaceActive) return;
     notifyPageSaveBarLayout();
@@ -606,13 +850,19 @@ export function PageSaveBar({
     };
   }, [visible, surfaceActive, dirty, hasError, hasIssues, dirtySectionCount]);
 
-  // Auto-disarm when edits continue, dirty clears, saving starts, surface becomes inactive, or confirm disables.
+  const conflictSignature = (conflictedKeys ?? []).join("\0");
+  const prevConflictSigRef = useRef(conflictSignature);
+
+  // Auto-disarm when edits/conflicts change, dirty clears, saving starts, surface becomes inactive, or confirm disables.
   useEffect(() => {
     const tokenChanged = !Object.is(prevTokenRef.current, changeToken);
     prevTokenRef.current = changeToken;
+    const conflictsChanged = prevConflictSigRef.current !== conflictSignature;
+    prevConflictSigRef.current = conflictSignature;
     if (
       armed !== null &&
       (tokenChanged ||
+        conflictsChanged ||
         !dirty ||
         saving ||
         !requireSaveConfirm ||
@@ -625,7 +875,7 @@ export function PageSaveBar({
     if (resetConfirmOpen && (!dirty || saving || !surfaceActive || !visible)) {
       setResetConfirmOpen(false);
     }
-  }, [armed, changeToken, dirty, saving, canSave, requireSaveConfirm, resetConfirmOpen, surfaceActive, visible]);
+  }, [armed, changeToken, conflictSignature, dirty, saving, canSave, requireSaveConfirm, resetConfirmOpen, surfaceActive, visible]);
 
   // Auto-disarm after timeout, on Escape (prioritized before closing enclosing dialogs), or outside pointerdown.
   useEffect(() => {
@@ -689,6 +939,7 @@ export function PageSaveBar({
   useEffect(() => {
     if (!enableShortcut || !surfaceActive || !visible || typeof document === "undefined") return;
     const onKeyDown = (event: KeyboardEvent) => {
+      if (event.defaultPrevented) return;
       const matched = shouldHandleSaveBarShortcut({
         enableShortcut,
         surfaceActive,
@@ -771,17 +1022,20 @@ export function PageSaveBar({
       }
 
       if (dirty) {
+        const hasConflicts = Boolean(conflictedKeys && conflictedKeys.length > 0);
         return (
           <span className="sp-page-save-bar-copy is-dirty">
             <span className="spc-dirty-dot" aria-hidden="true" />
             <span>
               {hasRenderableContent(statusText)
                 ? statusText
-                : activeSections.length > 0
-                  ? tr("shared.pageSaveBar.dirtyCount", "有 {count} 处未保存改动", {
-                      count: activeSections.length,
-                    })
-                  : tr("shared.config.unsaved", "有未保存改动")}
+                : hasConflicts
+                  ? tr("shared.pageSaveBar.conflictNotice", "远端已更新，保存将覆盖远端在冲突项上的改动")
+                  : activeSections.length > 0
+                    ? tr("shared.pageSaveBar.dirtyCount", "有 {count} 处未保存改动", {
+                        count: activeSections.length,
+                      })
+                    : tr("shared.config.unsaved", "有未保存改动")}
             </span>
           </span>
         );
@@ -801,7 +1055,13 @@ export function PageSaveBar({
       );
     })();
 
-    const issueNames = issues.map((item) => item.label).join(tr("shared.list.separator", "、"));
+    const issueSummary = issues
+      .map((item) =>
+        item.message
+          ? `${item.label}${tr("shared.pageSaveBar.issueDetail", "（{message}）", { message: item.message })}`
+          : item.label,
+      )
+      .join(tr("shared.pageSaveBar.issueSeparator", "；"));
 
     return (
       <div className="sp-page-save-bar-status">
@@ -809,8 +1069,7 @@ export function PageSaveBar({
           <div className="sp-page-save-bar-error" role="alert" data-validation-issues="true">
             <span className="sp-page-save-bar-error-dot" aria-hidden="true" />
             <span className="sp-page-save-bar-error-text">
-              {tr("shared.pageSaveBar.needsAttention", "还需完善：{fields}", { fields: issueNames })}
-              {issues[0]?.message ? `（${issues[0].message}）` : ""}
+              {tr("shared.pageSaveBar.needsAttention", "还需完善：{fields}", { fields: issueSummary })}
             </span>
           </div>
         ) : hasError ? (

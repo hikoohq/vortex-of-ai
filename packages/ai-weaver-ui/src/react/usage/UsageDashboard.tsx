@@ -46,6 +46,7 @@ function toFilterBarValues(filters?: UnifiedUsageFilters): UsageFilterBarValues 
       : "";
   return {
     workspace,
+    secretary: filters?.secretaryId ?? "",
     member: filters?.memberId ?? "",
     identity: filters?.identityId ?? "",
     account: filters?.accountId ?? "",
@@ -84,17 +85,25 @@ export function UsageDashboard<TSummary extends UnifiedUsageSummary = UnifiedUsa
   const toast = usePaperToast();
   const cfg = getUsagePerspectiveConfig(perspective);
   const hasInitialWorkspace = Boolean(initialFilters?.workspaceId || initialFilters?.workspacePath);
+  const hasInitialSecretary = Boolean(initialFilters?.secretaryId);
+  const hasInitialScopedFocus = hasInitialWorkspace || hasInitialSecretary;
 
   const [source, setSource] = useState<UnifiedUsageSourceFilter>(
     () => cfg.fixedSource ?? initialSource ?? cfg.defaultSource,
   );
   const [range, setRange] = useState<UnifiedUsageRange>(
-    () => initialRange ?? (hasInitialWorkspace ? "90d" : "7d"),
+    () => initialRange ?? (hasInitialScopedFocus ? "90d" : "7d"),
   );
   const [customFrom, setCustomFrom] = useState<string>(() => shiftLocalDateIso(-6));
   const [customTo, setCustomTo] = useState<string>(() => localDateIso());
   const [groupBy, setGroupBy] = useState<UsageDimensionGroupBy>(
-    () => initialGroupBy ?? (hasInitialWorkspace ? "member" : cfg.defaultGroupBy),
+    () =>
+      initialGroupBy ??
+      (hasInitialWorkspace
+        ? "member"
+        : hasInitialSecretary && cfg.groupByOptions.includes("model")
+          ? "model"
+          : cfg.defaultGroupBy),
   );
   const [filterValues, setFilterValues] = useState<UsageFilterBarValues>(() => toFilterBarValues(initialFilters));
   const [chartView, setChartView] = useState<UsageChartView>("tokens");
@@ -137,13 +146,15 @@ export function UsageDashboard<TSummary extends UnifiedUsageSummary = UnifiedUsa
     setDrillRow(null);
     const nextFilters = toFilterBarValues(initialFilters);
     const wsPresent = Boolean(initialFilters?.workspaceId || initialFilters?.workspacePath);
+    const secPresent = Boolean(initialFilters?.secretaryId);
     if (!cfg.fixedSource && initialSource) setSource(initialSource);
-    else if (!cfg.fixedSource && wsPresent) setSource("all");
+    else if (!cfg.fixedSource && (wsPresent || secPresent)) setSource("all");
     if (initialRange) setRange(initialRange);
-    else if (wsPresent) setRange("90d");
+    else if (wsPresent || secPresent) setRange("90d");
     setFilterValues(nextFilters);
     if (initialGroupBy && cfg.groupByOptions.includes(initialGroupBy)) setGroupBy(initialGroupBy);
     else if (wsPresent && cfg.groupByOptions.includes("member")) setGroupBy("member");
+    else if (secPresent && cfg.groupByOptions.includes("model")) setGroupBy("model");
   }, [cfg, initialFilters, initialGroupBy, initialRange, initialSource, jumpSeq]);
 
   const sourceOptions = useMemo(() => getUsageSourceOptions(), [locale]);
@@ -156,6 +167,7 @@ export function UsageDashboard<TSummary extends UnifiedUsageSummary = UnifiedUsa
     const ws = decodeWorkspaceFilterValue(filterValues.workspace);
     return {
       ...ws,
+      ...(filterValues.secretary ? { secretaryId: filterValues.secretary } : {}),
       ...(filterValues.member ? { memberId: filterValues.member } : {}),
       ...(filterValues.identity ? { identityId: filterValues.identity } : {}),
       ...(filterValues.account ? { accountId: filterValues.account } : {}),
@@ -169,6 +181,7 @@ export function UsageDashboard<TSummary extends UnifiedUsageSummary = UnifiedUsa
       JSON.stringify({
         wsId: activeFilters.workspaceId ?? "",
         wsPath: activeFilters.workspacePath ?? "",
+        sec: activeFilters.secretaryId ?? "",
         member: activeFilters.memberId ?? "",
         id: activeFilters.identityId ?? "",
         acc: activeFilters.accountId ?? "",
@@ -273,8 +286,10 @@ export function UsageDashboard<TSummary extends UnifiedUsageSummary = UnifiedUsa
   const facets = scopedSummary?.facets ?? cachedFacets;
   const activeFilterChips = useMemo<UsageActiveFilterChip[]>(
     () =>
-      buildActiveFilterChips(facets, filterValues, (field) =>
-        setFilterValues((prev) => ({ ...prev, [field]: "" })),
+      buildActiveFilterChips(
+        facets,
+        filterValues,
+        (field) => setFilterValues((prev) => ({ ...prev, [field]: "" })),
       ),
     [facets, filterValues, locale],
   );
@@ -293,7 +308,7 @@ export function UsageDashboard<TSummary extends UnifiedUsageSummary = UnifiedUsa
   }, []);
 
   const handleClearFilters = useCallback(() => {
-    setFilterValues({ workspace: "", member: "", identity: "", account: "", target: "", model: "" });
+    setFilterValues({ workspace: "", secretary: "", member: "", identity: "", account: "", target: "", model: "" });
   }, []);
 
   const handleQuickFilterWorkspace = useCallback(
@@ -396,7 +411,7 @@ export function UsageDashboard<TSummary extends UnifiedUsageSummary = UnifiedUsa
 
         <div className="sp-usage-actions">
           {resolvedHeaderActions}
-          <Button size="small" busy={loading} onClick={() => void loadUsage(true)}>
+          <Button size="small" busy={loading} disabled={!validCustom} onClick={() => void loadUsage(true)}>
             {tr("shared.usage.refresh", "刷新")}
           </Button>
         </div>
@@ -490,26 +505,28 @@ export function UsageDashboard<TSummary extends UnifiedUsageSummary = UnifiedUsa
         </div>
       )}
 
-      <UsageBreakdownTable
-        perspective={perspective}
-        groupBy={groupBy}
-        onGroupByChange={setGroupBy}
-        rows={tableRows}
-        totals={totals}
-        loading={tableLoading}
-        effectiveSource={effectiveSource}
-        activeFilters={activeFilters}
-        hasActiveFilters={hasActiveFilters}
-        sortKey={sortKey}
-        sortDir={sortDir}
-        onSort={handleSort}
-        onSelectRow={setDrillRow}
-        onQuickFilterWorkspace={cfg.groupByOptions.includes("member") ? handleQuickFilterWorkspace : undefined}
-        renderRowExtra={renderRowExtra}
-      />
+      {validCustom && (
+        <UsageBreakdownTable
+          perspective={perspective}
+          groupBy={groupBy}
+          onGroupByChange={setGroupBy}
+          rows={tableRows}
+          totals={totals}
+          loading={tableLoading}
+          effectiveSource={effectiveSource}
+          activeFilters={activeFilters}
+          hasActiveFilters={hasActiveFilters}
+          sortKey={sortKey}
+          sortDir={sortDir}
+          onSort={handleSort}
+          onSelectRow={setDrillRow}
+          onQuickFilterWorkspace={cfg.groupByOptions.includes("member") ? handleQuickFilterWorkspace : undefined}
+          renderRowExtra={renderRowExtra}
+        />
+      )}
 
       <UsageLedgerDrawer
-        open={Boolean(drillRow)}
+        open={Boolean(drillRow) && validCustom}
         perspective={perspective}
         row={drillRow}
         groupBy={groupBy}

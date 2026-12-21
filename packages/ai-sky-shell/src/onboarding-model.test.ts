@@ -860,13 +860,21 @@ test("CatalogOnboardingWizard renders previous and current paths for changed can
       await legacySession.unmount();
       storageMap.clear();
 
-      // 2) Fresh launch with 0 engines & 0 gateways auto-opens and shows both actions; "稍后再说" is session-only.
+      // 2) Fresh launch with 0 engines & 0 gateways auto-opens and shows dismiss + footer checkbox (#14); "稍后再说" is session-only.
       const s1 = await mountCatalog({ resources: [], resourcesLoaded: true });
       assert.equal(Boolean(wizardEl()), true, "must auto-open when 0 trusted engines and 0 gateways");
       const dismissBtn1 = actionBtn("onboarding-dismiss");
-      const suppressBtn1 = actionBtn("onboarding-suppress-auto-open");
+      const suppressCheck1 = catDoc.body.findAll(
+        (el) => el.tagName === "INPUT" && el.getAttribute("data-action") === "onboarding-suppress-auto-open",
+      )[0];
       assert.ok(dismissBtn1 && dismissBtn1.textContent.includes("稍后再说"));
-      assert.ok(suppressBtn1 && suppressBtn1.textContent.includes("不再自动弹出"));
+      assert.ok(
+        suppressCheck1 &&
+          (suppressCheck1.getAttribute("type") === "checkbox" ||
+            (suppressCheck1 as unknown as { type?: string }).type === "checkbox"),
+        "#14: suppress option must be an explicit footer checkbox",
+      );
+      assert.equal(Boolean(actionBtn("onboarding-suppress-auto-open")), false, "#14: quiet header suppress button must be removed");
       await act(async () => { (rProps(dismissBtn1)?.onClick as () => void)(); });
       await flush();
       assert.equal(Boolean(wizardEl()), false, "clicking 稍后再说 closes wizard for current session");
@@ -927,18 +935,30 @@ test("CatalogOnboardingWizard renders previous and current paths for changed can
       assert.ok(switcher.textContent.includes("简体中文") && switcher.textContent.includes("English"));
       const enWizardWithoutSwitcher = enWizard!.textContent.replace(switcher.textContent, "");
       assert.doesNotMatch(enWizardWithoutSwitcher, /[\u4e00-\u9fff]/, "English onboarding wizard must have zero Chinese leakage outside native locale switcher");
-      const suppressEn = actionBtn("onboarding-suppress-auto-open");
-      assert.ok(suppressEn && suppressEn.textContent.includes("Don't show automatically"));
-      await act(async () => { (rProps(suppressEn)?.onClick as () => void)(); });
+      const suppressEnCheck = catDoc.body.findAll(
+        (el) => el.tagName === "INPUT" && el.getAttribute("data-action") === "onboarding-suppress-auto-open",
+      )[0];
+      assert.ok(suppressEnCheck, "expected footer suppress checkbox in English");
+      assert.match(enWizardWithoutSwitcher, /Don't show automatically at startup/);
+      await act(async () => {
+        (rProps(suppressEnCheck)?.onChange as (ev: { target: { checked: boolean } }) => void)({
+          target: { checked: true },
+        });
+      });
       await flush();
-      assert.equal(Boolean(wizardEl()), false);
+      assert.equal(Boolean(wizardEl()), true, "toggling suppress checkbox persists without abruptly closing dialog");
       assert.deepEqual(parseStoredOnboardingState(storageMap.get("hikoo.guide.sky-shell")), {
         suppressAutoOpen: true,
         version: 3,
       });
+      const dismissEn = actionBtn("onboarding-dismiss");
+      assert.ok(dismissEn);
+      await act(async () => { (rProps(dismissEn)?.onClick as () => void)(); });
+      await flush();
+      assert.equal(Boolean(wizardEl()), false);
       await s3.unmount();
 
-      // 5) Fourth entry stays closed automatically, while manual trigger button reopens cleanly without redundant suppress button.
+      // 5) Fourth entry stays closed automatically, while manual trigger button reopens cleanly with checkbox reflecting suppressed state.
       currentLocale = "zh-CN";
       i18n.set("zh-CN");
       const s4 = await mountCatalog({ resources: [], resourcesLoaded: true });
@@ -948,7 +968,10 @@ test("CatalogOnboardingWizard renders previous and current paths for changed can
       await act(async () => { (rProps(triggerBtn)?.onClick as () => void)(); });
       await flush();
       assert.equal(Boolean(wizardEl()), true, "manual trigger must still open onboarding wizard");
-      assert.equal(Boolean(actionBtn("onboarding-suppress-auto-open")), false, "already-suppressed wizard should not show redundant suppress button");
+      const suppressCheckReopen = catDoc.body.findAll(
+        (el) => el.tagName === "INPUT" && el.getAttribute("data-action") === "onboarding-suppress-auto-open",
+      )[0];
+      assert.ok(suppressCheckReopen && rProps(suppressCheckReopen)?.checked === true, "reopened wizard checkbox reflects persisted suppressed state");
       assert.ok(actionBtn("onboarding-dismiss")?.textContent.includes("收起"));
       await s4.unmount();
     } finally {

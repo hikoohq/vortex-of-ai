@@ -127,6 +127,7 @@
     </header>
 
     <div class="sky-utility-bar" id="sky-utility-bar">
+      <button type="button" class="catalog-return" id="catalog-return" hidden>回到目录</button>
       <button type="button" class="sky-utility-btn sky-utility-btn--overflowable" id="btn-popout-tool" hidden>
         <svg class="icon" aria-hidden="true"><use href="#i-popout"/></svg>
         <span id="popout-tool-label">独立窗口</span>
@@ -152,8 +153,6 @@
       <span class="sky-utility-more-slot" id="sky-utility-more-slot"></span>
     </div>
 
-    <button type="button" class="catalog-return" id="catalog-return" hidden>回到目录</button>
-
     <div class="sky-content-stage" id="sky-content-stage" data-dock-open="false" data-dock-position="bottom">
       <main class="work-area" id="work-area">
         <section class="capability-page book-tab-page" id="panel-catalog" data-dialog-inert-root="">
@@ -170,6 +169,7 @@
 
     <nav class="capability-rail" id="capability-rail" aria-label="书签目录">
       <div class="capability-tabs" id="capability-tabs" role="tablist" aria-orientation="vertical"></div>
+      <div class="capability-rail-footer" id="capability-rail-footer"></div>
     </nav>
   </div>
 

@@ -291,7 +291,7 @@ function resolveGateway(
         title: hasModelsJson
           ? tr(
               "shared.matrix.gatewayDirectAndModelsJsonTitle",
-              "支持直连万径通网关（{protocols}），并可在万径通一键写入本地 models.json",
+              "支持直连网关（{protocols}），并可在网关一键写入本地 models.json",
               { protocols: protoText },
             )
           : protoText,
@@ -308,7 +308,7 @@ function resolveGateway(
         detail: "Chat · Responses",
         title: tr(
           "shared.matrix.gatewayOneClickTitle",
-          "可在「万径通」一键写入 models.json 并自动热加载",
+          "可在「网关」一键写入 models.json 并自动热加载",
         ),
         tone: "info",
       },

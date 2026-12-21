@@ -310,7 +310,7 @@
   align-items: center;
   justify-content: center;
   gap: .12rem;
-  min-height: clamp(2.05rem, calc((100dvh - var(--book-top) - var(--book-bottom) - 1rem) / 16 - 3px), 3.1rem);
+  min-height: clamp(1.85rem, calc((100dvh - var(--book-top) - var(--book-bottom) - 1rem) / 16 - 3px), 2.95rem);
   margin-right: .45rem;
   padding: .18rem .42rem .2rem .24rem;
   border: 1px solid var(--bookmark-line);
@@ -323,6 +323,14 @@
   font-weight: 640;
   line-height: 1.16;
   text-align: center;
+}
+
+.capability-tabs button[hidden] {
+  display: none;
+}
+
+.capability-rail:has(.capability-rail-footer:not(:empty)) .capability-tabs button {
+  min-height: clamp(1.75rem, calc((100dvh - var(--book-top) - var(--book-bottom) - 4.75rem) / 15 - 3px), 2.95rem);
 }
 
 .capability-tabs button .icon { width: .96rem; height: .96rem; }
@@ -572,7 +580,7 @@
 }
 
 :root[data-sp-frame="borderless"] .capability-tabs button {
-  min-height: clamp(2.05rem, calc((100dvh - var(--book-top) - 1rem) / 16 - 3px), 3.05rem);
+  min-height: clamp(1.85rem, calc((100dvh - var(--book-top) - .75rem) / 16 - 2px), 2.9rem);
   margin-right: 0;
   padding: .18rem .2rem;
   border: 1px solid transparent;
@@ -580,6 +588,10 @@
   background: transparent;
   color: var(--sp-ink-2);
   box-shadow: none;
+}
+
+:root[data-sp-frame="borderless"] .capability-rail:has(.capability-rail-footer:not(:empty)) .capability-tabs button {
+  min-height: clamp(1.75rem, calc((100dvh - var(--book-top) - 4.25rem) / 15 - 2px), 2.9rem);
 }
 
 :root[data-sp-frame="borderless"] .capability-tabs button:not([aria-selected="true"]):hover {

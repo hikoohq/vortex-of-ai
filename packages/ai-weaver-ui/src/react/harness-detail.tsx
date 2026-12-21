@@ -62,6 +62,8 @@ export interface HarnessStatusMeta {
 
 export interface HarnessDetailPaneProps {
   active?: boolean;
+  /** Whether at least one local AI engine is registered in the list pane (defaults to true). */
+  hasHarnesses?: boolean;
   selected: HarnessEntry | null;
   selectedStatus: HarnessStatusMeta | null;
   adapters: readonly HarnessAdapterSummary[];
@@ -84,6 +86,31 @@ export interface HarnessDetailPaneProps {
   rescanning?: boolean;
   onAccountsChanged?: () => void;
   onDirtyChange?: (dirty: boolean) => void;
+}
+
+/** Validates that a manually entered harness executable path is absolute (POSIX, ~/..., Windows drive, or UNC). */
+export function isAbsoluteHarnessEntryPath(raw: string): boolean {
+  const trimmed = raw.trim();
+  if (!trimmed || /[\r\n\u0000-\u001f\u007f]/.test(trimmed)) return false;
+  if (trimmed.startsWith("/")) return true;
+  if (/^~[\\/]/.test(trimmed)) return true;
+  if (/^[A-Za-z]:[\\/]/.test(trimmed)) return true;
+  if (/^\\\\[^\\]/.test(trimmed)) return true;
+  return false;
+}
+
+export function validateHarnessEntryPathInput(raw: string): string | undefined {
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    return tr("shared.harness.errEntryRequired", "请填写可执行入口路径。");
+  }
+  if (!isAbsoluteHarnessEntryPath(trimmed)) {
+    return tr(
+      "shared.harness.errEntryRelative",
+      "入口路径必须为绝对路径（如 /usr/local/bin/codex、~/bin/codex 或 C:\\...），不能填写相对路径。",
+    );
+  }
+  return undefined;
 }
 
 export function resolveHarnessEntryHint(
@@ -255,6 +282,7 @@ export function HarnessReadonlyAdapterField({
 
 export function HarnessDetailPane({
   active = true,
+  hasHarnesses = true,
   selected,
   selectedStatus,
   adapters,
@@ -423,12 +451,23 @@ export function HarnessDetailPane({
         <div className="sp-harness-empty-detail">
           <EmptyState
             center
-            title={tr("shared.harness.emptyDetailTitle", "选择或登记一个本机 AI 引擎")}
-            text={tr(
-              "shared.harness.emptyDetailText",
-              "点击左侧卡片查看详情与信任状态，或扫描本机已安装的 AI 工具。",
-            )}
-            actions={actionButtons}
+            title={
+              hasHarnesses
+                ? tr("shared.harness.emptyDetailTitle", "选择或登记一个本机 AI 引擎")
+                : tr("shared.harness.emptyDetailNoHarnessesTitle", "先扫描或登记本机 AI 引擎")
+            }
+            text={
+              hasHarnesses
+                ? tr(
+                    "shared.harness.emptyDetailText",
+                    "点击左侧卡片查看详情与信任状态，或扫描本机已安装的 AI 工具。",
+                  )
+                : tr(
+                    "shared.harness.emptyDetailNoHarnessesText",
+                    "点击左上角「扫描本机」自动发现已安装的 AI 工具，或点「手动登记」指定可执行入口。",
+                  )
+            }
+            actions={hasHarnesses ? actionButtons : null}
           />
         </div>
       </div>
@@ -461,6 +500,7 @@ export function HarnessDetailPane({
   const handleSaveEdit = async (event?: FormEvent<HTMLFormElement>) => {
     event?.preventDefault();
     if (!bridge || saving || !isDirty || !formEntryPath.trim() || !selected.targetId.trim() || Boolean(busyId)) return;
+    const submittedDraft = pageDraft.draft;
     setSaving(true);
     try {
       const saved = await bridge.invoke<HarnessEntry>("harnesses.save", {
@@ -487,6 +527,7 @@ export function HarnessDetailPane({
           userTags: saved.userTags ?? formUserTags,
         },
         selected.id,
+        submittedDraft,
       );
       await onSaved(saved, true);
     } catch (error) {
@@ -496,19 +537,18 @@ export function HarnessDetailPane({
     }
   };
 
-  const editValidationIssues = useMemo<PageSaveValidationIssue[]>(() => {
-    if (!isDirty) return [];
-    const issues: PageSaveValidationIssue[] = [];
-    if (!formEntryPath.trim()) {
-      issues.push({
+  const editValidationIssues: PageSaveValidationIssue[] = [];
+  if (isDirty) {
+    const entryError = validateHarnessEntryPathInput(formEntryPath);
+    if (entryError) {
+      editValidationIssues.push({
         fieldId: `${idPrefix}-entry`,
         label: tr("shared.harness.fieldEntryPath", "可执行入口路径"),
-        message: tr("shared.harness.errEntryRequired", "请填写可执行入口路径。"),
+        message: entryError,
         tabId: "overview",
       });
     }
-    return issues;
-  }, [formEntryPath, idPrefix, isDirty]);
+  }
 
   const dirtySections: PageSaveBarDirtySection[] = [];
   if (targetDirty || tagsDirty) {
@@ -718,12 +758,16 @@ export function HarnessDetailPane({
               </div>
               {(() => {
                 const entryMeta = resolveHarnessEntryHint(selectedAdapter);
+                const entryError = formEntryPath.trim() && !isAbsoluteHarnessEntryPath(formEntryPath)
+                  ? validateHarnessEntryPathInput(formEntryPath)
+                  : undefined;
                 return (
                   <Field
                     label={tr("shared.harness.fieldEntryPath", "可执行入口路径")}
                     htmlFor={`${idPrefix}-entry`}
                     required
                     hint={entryMeta.hint}
+                    error={entryError}
                   >
                     <div className="sp-harness-file-row">
                       <input
@@ -732,6 +776,7 @@ export function HarnessDetailPane({
                         value={formEntryPath}
                         placeholder={entryMeta.placeholder}
                         required
+                        aria-invalid={entryError ? true : undefined}
                         onChange={(event) => pageDraft.patchDraft({ entryPath: event.target.value })}
                       />
                       {bridge?.chooseFile && (
@@ -779,7 +824,7 @@ export function HarnessDetailPane({
                   <span className="sp-meta sp-harness-share-desc">
                     {tr(
                       "shared.harness.shareToggleDesc",
-                      "只读挂载本机已有 Skills 与 MCP 供多工具共用（索引位于当前数据目录 {hikooHome}），绝不改动或删除原工具文件。\n随时可在「命途」一键关闭（关闭仅断开关联，原工具目录 100% 完好）。",
+                      "只读挂载本机已有 Skills 与 MCP 供多工具共用（索引位于当前数据目录 {hikooHome}），绝不改动或删除原工具文件。\n随时可在「身份」一键关闭（关闭仅断开关联，原工具目录 100% 完好）。",
                       { hikooHome: formatHikooHomeDisplay(bridge?.hikooHome, bridge?.homeDir) },
                     )}
                   </span>
@@ -949,7 +994,7 @@ export function HarnessDetailPane({
             <p className="sp-meta">
               {tr(
                 "shared.harness.usageEmpty",
-                "当前尚无自定义身份引用该 Harness（可直接使用其本机原生引擎；如需独立账号、模型网关或工具组合，可在「命途」新建自定义身份）。",
+                "当前尚无自定义身份引用该 AI 引擎（可直接使用其本机原生引擎；如需独立账号、模型网关或工具组合，可在「身份」新建自定义身份）。",
               )}
             </p>
           )}
@@ -984,6 +1029,7 @@ export function HarnessDetailPane({
         dirty={isDirty}
         saving={saving}
         canSave={!busyId}
+        conflictedKeys={pageDraft.conflictedKeys}
         dirtySections={dirtySections}
         validationIssues={editValidationIssues}
         onSwitchTab={(tabId) => setSubTab(tabId as HarnessDetailSubTab)}
@@ -1195,11 +1241,12 @@ export function HarnessCreatePane({
         message: idCheck.message,
       });
     }
-    if (!formEntryPath.trim()) {
+    const entryError = validateHarnessEntryPathInput(formEntryPath);
+    if (entryError) {
       issues.push({
         fieldId: `${idPrefix}-entry`,
         label: tr("shared.harness.fieldEntryPath", "可执行入口路径"),
-        message: tr("shared.harness.errEntryRequired", "请填写可执行入口路径。"),
+        message: entryError,
       });
     }
     return issues;
@@ -1219,6 +1266,12 @@ export function HarnessCreatePane({
     if (!idCheck.valid) {
       toast.push({ tone: "error", text: idCheck.message });
       focusFormField(`${idPrefix}-id`);
+      return;
+    }
+    const entryError = validateHarnessEntryPathInput(formEntryPath);
+    if (entryError) {
+      toast.push({ tone: "error", text: entryError });
+      focusFormField(`${idPrefix}-entry`);
       return;
     }
     setSaving(true);
@@ -1327,12 +1380,21 @@ export function HarnessCreatePane({
               </div>
               {(() => {
                 const entryMeta = resolveHarnessEntryHint(adapters.find((a) => a.targetId === formTargetId));
+                const entryError =
+                  formEntryPath.trim()
+                    ? !isAbsoluteHarnessEntryPath(formEntryPath)
+                      ? validateHarnessEntryPathInput(formEntryPath)
+                      : undefined
+                    : submitted
+                      ? validateHarnessEntryPathInput(formEntryPath)
+                      : undefined;
                 return (
                   <Field
                     label={tr("shared.harness.fieldEntryPath", "可执行入口路径")}
                     htmlFor={`${idPrefix}-entry`}
                     required
                     hint={entryMeta.hint}
+                    error={entryError}
                   >
                     <div className="sp-harness-file-row">
                       <input
@@ -1340,6 +1402,7 @@ export function HarnessCreatePane({
                         className="sp-input sp-input--mono"
                         value={formEntryPath}
                         required
+                        aria-invalid={entryError ? true : undefined}
                         placeholder={entryMeta.placeholder}
                         onChange={(event) => {
                           const next = event.target.value;
@@ -1375,7 +1438,7 @@ export function HarnessCreatePane({
                     <span className="sp-meta sp-harness-share-desc">
                       {tr(
                         "shared.harness.shareToggleDesc",
-                        "只读挂载本机已有 Skills 与 MCP 供多工具共用（索引位于当前数据目录 {hikooHome}），绝不改动或删除原工具文件。\n随时可在「命途」一键关闭（关闭仅断开关联，原工具目录 100% 完好）。",
+                        "只读挂载本机已有 Skills 与 MCP 供多工具共用（索引位于当前数据目录 {hikooHome}），绝不改动或删除原工具文件。\n随时可在「身份」一键关闭（关闭仅断开关联，原工具目录 100% 完好）。",
                         { hikooHome: formatHikooHomeDisplay(bridge?.hikooHome, bridge?.homeDir) },
                       )}
                     </span>
@@ -1688,7 +1751,7 @@ export function HarnessScanPane({
                 <span className="sp-meta sp-harness-share-desc">
                   {tr(
                     "shared.harness.shareToggleDesc",
-                    "只读挂载本机已有 Skills 与 MCP 供多工具共用（索引位于当前数据目录 {hikooHome}），绝不改动或删除原工具文件。\n随时可在「命途」一键关闭（关闭仅断开关联，原工具目录 100% 完好）。",
+                    "只读挂载本机已有 Skills 与 MCP 供多工具共用（索引位于当前数据目录 {hikooHome}），绝不改动或删除原工具文件。\n随时可在「身份」一键关闭（关闭仅断开关联，原工具目录 100% 完好）。",
                     { hikooHome: formatHikooHomeDisplay(bridge?.hikooHome, bridge?.homeDir) },
                   )}
                 </span>

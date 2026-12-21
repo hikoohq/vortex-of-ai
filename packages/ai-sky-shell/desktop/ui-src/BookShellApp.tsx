@@ -39,6 +39,7 @@ import {
   dialogStack,
   formatVortexError,
   isSafeHttpsUrl,
+  useOverlayFocusAndEscape,
   usePaperToast,
   useUiBridge,
   useUiEvent,
@@ -68,7 +69,8 @@ import {
   type CredentialsFocusRequest,
   type SettingsTabId,
 } from "./SettingsView.js";
-import { EmbeddedPlaceholder, FloatingFeedbackOrb, useSkyChrome } from "./skyChrome.js";
+import { RailFeedbackButton } from "./RailFeedbackButton.js";
+import { EmbeddedPlaceholder, useSkyChrome } from "./skyChrome.js";
 import { isDockManagedTerminal, TerminalDock, type TerminalDockSummary } from "./TerminalDock.js";
 import {
   SHELL_SLOTS,
@@ -147,9 +149,11 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
   const [feedbackPrefill, setFeedbackPrefill] = useState<{
     seq: number;
     payload: FeedbackPrefillPayload;
+    mode: "append" | "cross-page";
   } | null>(null);
   const [feedbackOrbCapturing, setFeedbackOrbCapturing] = useState(false);
   const feedbackOrbBusyRef = useRef(false);
+  const recapturePendingRef = useRef(false);
   const [settingsTab, setSettingsTab] = useState<SettingsTabId>("general");
   const [cliRunningCount, setCliRunningCount] = useState(0);
   const [cliFocusTerminalId, setCliFocusTerminalId] = useState<string | null>(null);
@@ -224,6 +228,25 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
   const notificationOpenRef = useRef(notificationOpen);
   notificationOpenRef.current = notificationOpen;
   const desiredNotificationOpenRef = useRef(false);
+  const notificationFallbackRef = useRef<HTMLDivElement | null>(null);
+  const prevNotificationOpenRef = useRef(false);
+
+  const restoreNotificationButtonFocus = useCallback(() => {
+    if (typeof document === "undefined") return;
+    if (dialogStack.size() > 0) return;
+    document.getElementById("btn-sky-notifications")?.focus();
+  }, []);
+
+  const handleCloseNotifications = useCallback(() => {
+    desiredNotificationOpenRef.current = false;
+    if (nativeOverlaysAvailable && notificationAvailable && !notificationFallbackOpen && bridge) {
+      void bridge
+        .invoke("shell.overlay.setNotification", { open: false })
+        .catch(() => undefined);
+    }
+    setNotificationFallbackOpen(false);
+    setNotificationOpen(false);
+  }, [bridge, nativeOverlaysAvailable, notificationAvailable, notificationFallbackOpen]);
 
   const handleToggleTerminal = useCallback(() => {
     if (nativeOverlaysAvailable && bridge) {
@@ -341,10 +364,27 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
     syncHostContext({ activePageId });
   }, [activePageId, syncHostContext]);
 
+  useOverlayFocusAndEscape({
+    open: notificationOpen,
+    containerRef: notificationFallbackRef,
+    autoFocus: !useNativeNotification,
+    onRequestClose: handleCloseNotifications,
+  });
+
   useEffect(() => {
-    if (!notificationOpen) return;
+    const wasOpen = prevNotificationOpenRef.current;
+    prevNotificationOpenRef.current = notificationOpen;
+    if (!notificationOpen) {
+      if (wasOpen && typeof document !== "undefined") {
+        const activeEl = document.activeElement;
+        if (!activeEl || activeEl === document.body || activeEl === document.documentElement) {
+          restoreNotificationButtonFocus();
+        }
+      }
+      return;
+    }
     return dialogStack.registerOverlay();
-  }, [notificationOpen]);
+  }, [notificationOpen, restoreNotificationButtonFocus]);
 
   useEffect(() => {
     if (!bridge) return;
@@ -645,6 +685,17 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
     // Rebuild book frame strictly when locale changes.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [bookSignature]);
+
+  // Keep Feedback as a single rail entry: when the pinned rail footer button is enabled,
+  // hide the duplicate `#tab-feedback` in the scrollable tab list (15 tabs + 1 pinned footer = 16);
+  // when disabled in Settings, unhide `#tab-feedback` so Feedback stays reachable.
+  useLayoutEffect(() => {
+    if (typeof document === "undefined") return;
+    const feedbackTab = document.getElementById("tab-feedback");
+    if (feedbackTab) {
+      feedbackTab.hidden = preferences.feedbackOrb !== false;
+    }
+  }, [slots, preferences.feedbackOrb, bookSignature]);
 
   const runRefresh = useCallback(
     async (scope: { tools: boolean; resources: boolean; inventory: boolean; manual?: boolean }) => {
@@ -958,6 +1009,7 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
 
   const handleCaptureFeedbackOrb = useCallback(async () => {
     if (!bridge || feedbackOrbBusyRef.current || activePageRef.current === "feedback") return;
+    recapturePendingRef.current = false;
     feedbackOrbBusyRef.current = true;
     setFeedbackOrbCapturing(true);
     try {
@@ -981,18 +1033,25 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
     const candidate = lastOriginPageRef.current;
     const target: FeedbackOriginPageId =
       candidate && candidate !== "feedback" && candidate !== "unknown" ? candidate : "catalog";
+    recapturePendingRef.current = true;
     if (bookRef.current && activePageRef.current !== target) {
       await bookRef.current.selectPage(target, false);
       await syncActive(target, toolsRef.current);
       await new Promise((resolve) => setTimeout(resolve, 120));
     }
-    await bridge.invoke("shell.feedback.captureAndOpen", { originPageId: target }).catch(() => undefined);
+    try {
+      await bridge.invoke("shell.feedback.captureAndOpen", { originPageId: target });
+    } catch {
+      recapturePendingRef.current = false;
+    }
   }, [bridge, syncActive]);
 
   useUiEvent<FeedbackPrefillPayload>(FEEDBACK_PREFILL_EVENT, (payload) => {
     if (!payload?.capture) return;
     const seq = ++prefillSeqRef.current;
-    setFeedbackPrefill({ seq, payload });
+    const mode: "append" | "cross-page" = recapturePendingRef.current ? "append" : "cross-page";
+    recapturePendingRef.current = false;
+    setFeedbackPrefill({ seq, payload, mode });
   });
 
   const blockingDotsProbe = useMemo(() => {
@@ -1601,16 +1660,19 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
           );
         })}
 
-      {slots?.workArea &&
+      {slots?.capabilityRailFooter &&
         preferences.feedbackOrb !== false &&
-        activePageId !== "feedback" &&
         createPortal(
-          <FloatingFeedbackOrb
+          <RailFeedbackButton
             visible
+            active={activePageId === "feedback"}
             capturing={feedbackOrbCapturing}
-            onCapture={() => void handleCaptureFeedbackOrb()}
+            onCapture={() => {
+              if (activePageId === "feedback") return;
+              void handleCaptureFeedbackOrb();
+            }}
           />,
-          slots.workArea,
+          slots.capabilityRailFooter,
         )}
 
       {slots?.workArea &&
@@ -1642,14 +1704,15 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
         notificationOpen &&
         typeof document !== "undefined" &&
         createPortal(
-          <div className="sky-nc-fallback-popover" data-dialog-stack-layer="true">
+          <div
+            ref={notificationFallbackRef}
+            tabIndex={-1}
+            className="sky-nc-fallback-popover"
+            data-dialog-stack-layer="true"
+          >
             <NotificationCenterPanel
               visible={notificationOpen}
-              onClose={() => {
-                desiredNotificationOpenRef.current = false;
-                setNotificationFallbackOpen(false);
-                setNotificationOpen(false);
-              }}
+              onClose={handleCloseNotifications}
               onSnapshotChange={(snap) => setNotificationUnreadCount(snap.unreadCount)}
               onNavigate={(payload) => {
                 const focus = normalizeFocusPayload(payload);

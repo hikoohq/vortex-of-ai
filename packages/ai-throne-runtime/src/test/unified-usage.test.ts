@@ -197,6 +197,32 @@ test("unattributed drilldown matches unknown workspace and seat without matching
   }
 });
 
+test("usage groups by secretary and filters unattributed turns", async t => {
+  const pluginId = "hikoo.gate-of-ai", f = await setupSessions(t, { pluginId }), now = new Date();
+  const bucket: GatewayUsageFeedBucket = { date: dateKey(now), hour: now.getHours(), source: "gateway", gatewayId: "upstream", model: "fixture",
+    secretaryId: "helper", secretaryName: " 计划秘书 ", priceSource: "unpriced", estimatedCostUsd: null,
+    cacheSavedUsd: null, unpricedRequests: 1, requests: 1, errors: 0, failoverSaves: 0, usageKnownRequests: 1, usageUnknownRequests: 0,
+    inputTokens: 6, outputTokens: 2, cacheReadTokens: 0, cacheWriteTokens: 0, reasoningTokens: 0, tpsCount: 0, tpsSum: 0 };
+  const feed: GatewayUsageFeed = { buckets: [bucket, { ...bucket, secretaryName: " ", inputTokens: 1, outputTokens: 1 },
+    { ...bucket, secretaryId: "organizer", secretaryName: "协调秘书" }], dayHours: {}, gatewayNames: {}, recentLedger: [] };
+  f.runtime.registerModule({ manifest: { id: pluginId, name: "Gateway", kind: "capability", version: "1.0.0", manifestVersion: 1, protocolMajor: 1 },
+    activate: () => ({ methods: { "gateway.usage.feed": () => feed } }) });
+  await f.resources.turnUsage.record({ attribution: { recordId: "third", targetId: f.adapter.targetId, routeMode: "native" },
+    model: "fixture", messageId: "third", startedAtMs: now.getTime(), endedAtMs: now.getTime(),
+    usage: { source: "fixture", inputTokens: 4, outputTokens: 2 } });
+  const summary = (secretaryId?: string) => f.core<UnifiedUsageSummary>("usage.unified.summary", { groupBy: "secretary", secretaryId });
+  const report = await summary();
+  assert.deepEqual(report.rows.map(row => [row.key, row.label, row.totalTokens]), [
+    ["helper", "计划秘书", 10], ["organizer", "协调秘书", 8], ["__unattributed__", "未归因", 6],
+  ]);
+  assert.deepEqual(report.facets?.secretaries, [
+    { secretaryId: "helper", secretaryName: "计划秘书" }, { secretaryId: "organizer", secretaryName: "协调秘书" },
+  ]);
+  assert.deepEqual((await summary("__unattributed__")).rows.map(row => row.key), ["__unattributed__"]);
+  const { entries } = await f.core<UnifiedUsageLedgerResult>("usage.unified.ledger", { secretaryId: "__unattributed__" });
+  assert.deepEqual(entries.map(row => row.recordId), ["third"]);
+});
+
 test("local subscription estimates use online overrides and offline references including cache savings", async t => {
   const pluginId = "hikoo.gate-of-ai", f = await setupSessions(t, { pluginId }), now = Date.now();
   const feed: GatewayUsageFeed = { buckets: [], recentLedger: [], dayHours: {}, gatewayNames: {},

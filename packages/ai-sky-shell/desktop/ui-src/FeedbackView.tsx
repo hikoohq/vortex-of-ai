@@ -56,11 +56,32 @@ export interface FeedbackDraftState {
   captureWarn: string;
 }
 
+export const FEEDBACK_DESC_MIN_CHARS = 10;
+export const FEEDBACK_DESC_MAX_CHARS = 4000;
+export const FEEDBACK_CONTACT_MAX_CHARS = 128;
+
+export function countFeedbackCodepoints(value: string): number {
+  return Array.from(value).length;
+}
+
+export function deduplicateAttachmentName(name: string, existingNames: ReadonlySet<string>): string {
+  const trimmed = name.trim() || "screenshot.webp";
+  if (!existingNames.has(trimmed)) return trimmed;
+  const dot = trimmed.lastIndexOf(".");
+  const stem = dot > 0 ? trimmed.slice(0, dot) : trimmed;
+  const ext = dot > 0 ? trimmed.slice(dot) : "";
+  let index = 2;
+  while (existingNames.has(`${stem}-${index}${ext}`)) {
+    index += 1;
+  }
+  return `${stem}-${index}${ext}`;
+}
+
 export interface FeedbackViewProps {
   active: boolean;
   lastOriginPageId: FeedbackOriginPageId;
   draftRef: { current: FeedbackDraftState | null };
-  prefill: { seq: number; payload: FeedbackPrefillPayload } | null;
+  prefill: { seq: number; payload: FeedbackPrefillPayload; mode?: "append" | "cross-page" } | null;
   onConsumePrefill: (seq: number) => void;
   onRecapturePreviousPage: () => Promise<void>;
   onReturnPreviousPage: () => void;
@@ -223,6 +244,14 @@ export function FeedbackView({
   );
   const [descError, setDescError] = useState<string>("");
   const [contactError, setContactError] = useState<string>("");
+  const [unredactedAppendNotice, setUnredactedAppendNotice] = useState(false);
+  const [pendingCrossPage, setPendingCrossPage] = useState<{
+    seq: number;
+    originPageId: FeedbackOriginPageId;
+    degraded: boolean;
+    shot: FeedbackAttachmentItem | null;
+    resolving: boolean;
+  } | null>(null);
   const [submitSuccess, setSubmitSuccess] = useState<FeedbackSubmitSuccess | null>(null);
   const [submittedPublicOptIn, setSubmittedPublicOptIn] = useState(false);
   const [exportSuccess, setExportSuccess] = useState<ExportSuccessState | null>(null);
@@ -233,17 +262,22 @@ export function FeedbackView({
 
   const consumedSeqRef = useRef(0);
   const draftVersionRef = useRef(0);
+  const draftEpochRef = useRef(0);
   const idempotencyKeyRef = useRef(initialDraft?.idempotencyKey ?? makeId());
   const diagRequestSeqRef = useRef(0);
   const attachmentsRef = useRef(attachments);
   attachmentsRef.current = attachments;
   const descriptionRef = useRef(description);
   descriptionRef.current = description;
+  const contactValueRef = useRef(contact);
+  contactValueRef.current = contact;
   const submittingRef = useRef(submitting);
   submittingRef.current = submitting;
   const mountedRef = useRef(true);
   const prevActiveRef = useRef(active);
   const submittedSuccessRef = useRef(false);
+  const pendingScrollTopRef = useRef(false);
+  const [scrollTopSignal, setScrollTopSignal] = useState(0);
 
   const captureWarnNotice = resolveCaptureWarn(captureWarnState, attachments.length);
   const persistedCaptureWarn = captureWarnNotice?.text ?? "";
@@ -375,54 +409,156 @@ export function FeedbackView({
     }
   }, [active, bridge, includeDiagnostics, originPageId, diagnostics, refreshDiagnostics]);
 
-  // Consume one-shot capture prefill from the rail quick feedback button or recapture button.
+  const scheduleScrollTop = useCallback(() => {
+    pendingScrollTopRef.current = true;
+    setScrollTopSignal((n) => n + 1);
+  }, []);
+
+  useEffect(() => {
+    if (!active || !pendingScrollTopRef.current) return;
+    pendingScrollTopRef.current = false;
+    const run = () => scrollContainerRef.current?.scrollTo({ top: 0 });
+    if (typeof requestAnimationFrame === "function") {
+      const raf = requestAnimationFrame(run);
+      return () => cancelAnimationFrame(raf);
+    }
+    run();
+    return undefined;
+  }, [active, scrollTopSignal]);
+
+  const appendShotsToDraft = useCallback(
+    (incoming: readonly FeedbackAttachmentItem[]): { inserted: number; trimmed: boolean } => {
+      const prev = attachmentsRef.current;
+      const room = MAX_FEEDBACK_ATTACHMENTS - prev.length;
+      if (room <= 0) {
+        return { inserted: 0, trimmed: incoming.length > 0 };
+      }
+      const trimmed = incoming.length > room;
+      const hadRedacted = prev.some((item) => item.redacted);
+      const existingNames = new Set(prev.map((item) => item.name));
+      let appendedUnredactedOverRedacted = false;
+      const toAppend = incoming.slice(0, room).map((item) => {
+        const uniqueName = deduplicateAttachmentName(item.name, existingNames);
+        existingNames.add(uniqueName);
+        if (hadRedacted && !item.redacted) appendedUnredactedOverRedacted = true;
+        return uniqueName === item.name ? item : { ...item, name: uniqueName };
+      });
+      const inserted = toAppend.length;
+      if (inserted > 0) {
+        const next = [...prev, ...toAppend];
+        attachmentsRef.current = next;
+        setAttachments(next);
+        if (appendedUnredactedOverRedacted) setUnredactedAppendNotice(true);
+        markDraftChanged();
+      }
+      return { inserted, trimmed };
+    },
+    [markDraftChanged],
+  );
+
+  // Consume one-shot capture prefill from the rail quick feedback button or in-page recapture button.
   useEffect(() => {
     if (!prefill || prefill.seq <= consumedSeqRef.current) return;
-    consumedSeqRef.current = prefill.seq;
-    onConsumePrefill(prefill.seq);
+    const currentSeq = prefill.seq;
+    consumedSeqRef.current = currentSeq;
+    onConsumePrefill(currentSeq);
 
     const nextOrigin = prefill.payload.originPageId;
-    const isFull = attachmentsRef.current.length >= MAX_FEEDBACK_ATTACHMENTS;
-    if (!isFull) {
-      submittedSuccessRef.current = false;
-      setOriginLocked(true);
-      setOriginPageId(nextOrigin);
-      setSubmitSuccess(null);
-      setSubmittedPublicOptIn(false);
-      setExportSuccess(null);
-      setShotNotice("");
-      setDescError("");
-      setContactError("");
-      markDraftChanged();
-      scrollContainerRef.current?.scrollTo({ top: 0 });
+    const mode = prefill.mode ?? "cross-page";
+    const degraded = Boolean(prefill.payload.capture.degraded);
+
+    if (mode === "append") {
+      // In-page append: keep existing draft, origin, and current scroll position.
+      const appendEpoch = draftEpochRef.current;
+      if (!originLocked && attachmentsRef.current.length === 0 && !descriptionRef.current.trim()) {
+        setOriginLocked(true);
+        setOriginPageId(nextOrigin);
+        if (includeDiagnostics) void refreshDiagnostics(nextOrigin);
+      }
+      void compositeCaptureToAttachment(prefill.payload.capture, makeId()).then((shot) => {
+        if (!mountedRef.current || appendEpoch !== draftEpochRef.current) return;
+        if (shot) {
+          const { inserted, trimmed } = appendShotsToDraft([shot]);
+          if (trimmed && inserted === 0) {
+            setShotNotice(
+              tr("sky.feedback.shotLimitWarn", "最多只能附带 4 张截图，请先移除部分附件后再添加。"),
+            );
+          }
+          setCaptureWarnState(degraded ? { kind: "partial" } : null);
+        } else if (degraded) {
+          setCaptureWarnState({ kind: "empty" });
+        } else {
+          setCaptureWarnState(null);
+        }
+      });
+      return;
     }
 
+    // Cross-page quick feedback: guard dirty unsubmitted draft instead of silently overwriting.
+    const hasUnsavedDraft =
+      !submittedSuccessRef.current &&
+      (descriptionRef.current.trim().length > 0 ||
+        contactValueRef.current.trim().length > 0 ||
+        attachmentsRef.current.length > 0);
+
+    scheduleScrollTop();
+
+    if (hasUnsavedDraft) {
+      const pendingEpoch = draftEpochRef.current;
+      setPendingCrossPage({
+        seq: currentSeq,
+        originPageId: nextOrigin,
+        degraded,
+        shot: null,
+        resolving: true,
+      });
+      void compositeCaptureToAttachment(prefill.payload.capture, makeId()).then((shot) => {
+        if (!mountedRef.current || pendingEpoch !== draftEpochRef.current) return;
+        setPendingCrossPage((prev) =>
+          prev && prev.seq === currentSeq ? { ...prev, shot, resolving: false } : prev,
+        );
+      });
+      return;
+    }
+
+    const freshEpoch = ++draftEpochRef.current;
+    submittedSuccessRef.current = false;
+    setPendingCrossPage(null);
+    setUnredactedAppendNotice(false);
+    setOriginLocked(true);
+    setOriginPageId(nextOrigin);
+    setSubmitSuccess(null);
+    setSubmittedPublicOptIn(false);
+    setExportSuccess(null);
+    setShotNotice("");
+    setDescError("");
+    setContactError("");
+    markDraftChanged();
+
     void compositeCaptureToAttachment(prefill.payload.capture, makeId()).then((shot) => {
-      if (!mountedRef.current) return;
+      if (!mountedRef.current || freshEpoch !== draftEpochRef.current) return;
       if (shot) {
-        if (attachmentsRef.current.length >= MAX_FEEDBACK_ATTACHMENTS) {
-          setShotNotice(
-            tr("sky.feedback.shotLimitWarn", "最多只能附带 4 张截图，请先移除部分附件后再添加。"),
-          );
-        } else {
-          setAttachments((prev) => {
-            if (prev.length >= MAX_FEEDBACK_ATTACHMENTS) return prev;
-            const next = [shot, ...prev];
-            attachmentsRef.current = next;
-            return next;
-          });
-          markDraftChanged();
-        }
-        setCaptureWarnState(prefill.payload.capture.degraded ? { kind: "partial" } : null);
-      } else if (prefill.payload.capture.degraded) {
+        appendShotsToDraft([shot]);
+        setCaptureWarnState(degraded ? { kind: "partial" } : null);
+      } else if (degraded) {
         setCaptureWarnState({ kind: "empty" });
       } else {
         setCaptureWarnState(null);
       }
     });
 
-    if (!isFull && includeDiagnostics) void refreshDiagnostics(nextOrigin);
-  }, [prefill, onConsumePrefill, includeDiagnostics, refreshDiagnostics, markDraftChanged]);
+    if (includeDiagnostics) void refreshDiagnostics(nextOrigin);
+  }, [
+    prefill,
+    onConsumePrefill,
+    includeDiagnostics,
+    originLocked,
+    refreshDiagnostics,
+    markDraftChanged,
+    appendShotsToDraft,
+    scheduleScrollTop,
+    setShotNotice,
+  ]);
 
   // Page-level clipboard paste (⌘V / Ctrl+V) for screenshots.
   useEffect(() => {
@@ -449,21 +585,7 @@ export function FeedbackView({
           else invalidCount += 1;
         }
         if (added.length) {
-          let trimmed = false;
-          let inserted = false;
-          setAttachments((prev) => {
-            const room = MAX_FEEDBACK_ATTACHMENTS - prev.length;
-            if (room <= 0) {
-              trimmed = true;
-              return prev;
-            }
-            if (added.length > room) trimmed = true;
-            inserted = true;
-            const next = [...prev, ...added.slice(0, room)];
-            attachmentsRef.current = next;
-            return next;
-          });
-          if (inserted) markDraftChanged();
+          const { trimmed } = appendShotsToDraft(added);
           setShotNotice(
             trimmed
               ? tr("sky.feedback.shotLimitWarn", "最多只能附带 4 张截图，请先移除部分附件后再添加。")
@@ -478,7 +600,7 @@ export function FeedbackView({
     };
     window.addEventListener("paste", onPaste);
     return () => window.removeEventListener("paste", onPaste);
-  }, [active, mosaicTargetId, previewTargetId, markDraftChanged]);
+  }, [active, mosaicTargetId, previewTargetId, appendShotsToDraft, setShotNotice]);
 
   const originOptions = useMemo<SelectOptionItem[]>(
     () => [
@@ -489,8 +611,24 @@ export function FeedbackView({
     [locale],
   );
 
-  const descriptionChars = useMemo(() => [...description.trim()].length, [description]);
-  const contactChars = useMemo(() => [...contact.trim()].length, [contact]);
+  const descriptionChars = useMemo(() => countFeedbackCodepoints(description.trim()), [description]);
+  const contactChars = useMemo(() => countFeedbackCodepoints(contact.trim()), [contact]);
+  const liveDescError =
+    descriptionChars > FEEDBACK_DESC_MAX_CHARS
+      ? tr(
+          "sky.feedback.descTooLongLive",
+          "说明超出 {max} 字上限（当前 {count} / {max} 字），请删减后再提交。",
+          { count: descriptionChars, max: FEEDBACK_DESC_MAX_CHARS },
+        )
+      : descError;
+  const liveContactError =
+    contactChars > FEEDBACK_CONTACT_MAX_CHARS
+      ? tr(
+          "sky.feedback.contactTooLongLive",
+          "联系方式超出 {max} 字上限（当前 {count} / {max} 字），请删减后再提交。",
+          { count: contactChars, max: FEEDBACK_CONTACT_MAX_CHARS },
+        )
+      : contactError;
 
   const reportValidationError = useCallback(
     (message: string, field: "desc" | "contact" | "diag") => {
@@ -509,8 +647,8 @@ export function FeedbackView({
   );
 
   const validateBeforeSend = (): boolean => {
-    if (descriptionChars < 10) {
-      const remaining = 10 - descriptionChars;
+    if (descriptionChars < FEEDBACK_DESC_MIN_CHARS) {
+      const remaining = FEEDBACK_DESC_MIN_CHARS - descriptionChars;
       reportValidationError(
         tr("sky.feedback.descTooShort", "请至少填写 10 个字符的说明（当前 {count} 字，还差 {remaining} 字）。", {
           count: descriptionChars,
@@ -520,16 +658,24 @@ export function FeedbackView({
       );
       return false;
     }
-    if (descriptionChars > 4000) {
+    if (descriptionChars > FEEDBACK_DESC_MAX_CHARS) {
       reportValidationError(
-        tr("sky.feedback.descTooLong", "说明不能超过 4000 个字符。"),
+        tr(
+          "sky.feedback.descTooLongLive",
+          "说明超出 {max} 字上限（当前 {count} / {max} 字），请删减后再提交。",
+          { count: descriptionChars, max: FEEDBACK_DESC_MAX_CHARS },
+        ),
         "desc",
       );
       return false;
     }
-    if (contactChars > 128) {
+    if (contactChars > FEEDBACK_CONTACT_MAX_CHARS) {
       reportValidationError(
-        tr("sky.feedback.contactHint", "联系方式最多 128 个字符。"),
+        tr(
+          "sky.feedback.contactTooLongLive",
+          "联系方式超出 {max} 字上限（当前 {count} / {max} 字），请删减后再提交。",
+          { count: contactChars, max: FEEDBACK_CONTACT_MAX_CHARS },
+        ),
         "contact",
       );
       return false;
@@ -576,12 +722,7 @@ export function FeedbackView({
       const measured = await Promise.all(toAdd.map((item) => measureAttachment(item, makeId())));
       if (!mountedRef.current) return;
       if (measured.length) {
-        setAttachments((prev) => {
-          const next = [...prev, ...measured].slice(0, MAX_FEEDBACK_ATTACHMENTS);
-          attachmentsRef.current = next;
-          return next;
-        });
-        markDraftChanged();
+        appendShotsToDraft(measured);
       }
       if (picked.images.length > room) {
         setShotNotice(tr("sky.feedback.shotLimitWarn", "最多只能附带 4 张截图，请先移除部分附件后再添加。"));
@@ -628,6 +769,7 @@ export function FeedbackView({
         setSubmittedPublicOptIn(optedInPublic);
         setCopiedTicket(false);
         if (draftUnchanged) {
+          draftEpochRef.current += 1;
           submittedSuccessRef.current = true;
           // Clear the submitted form payload immediately so re-entering or submitting
           // again never carries over stale text/screenshots or replays the old ticket.
@@ -733,13 +875,18 @@ export function FeedbackView({
   };
 
   const handleResetForm = () => {
+    draftEpochRef.current += 1;
     submittedSuccessRef.current = false;
+    setPendingCrossPage(null);
+    setUnredactedAppendNotice(false);
     setOriginLocked(false);
     draftRef.current = null;
     setCategory("bug");
     setOriginPageId(lastOriginPageId !== "feedback" ? lastOriginPageId : "written-chat");
     descriptionRef.current = "";
     setDescription("");
+    contactValueRef.current = "";
+    setContact("");
     attachmentsRef.current = [];
     setAttachments([]);
     setPublishPublicIssue(true);
@@ -752,6 +899,54 @@ export function FeedbackView({
     setExportSuccess(null);
     setCopiedTicket(false);
     markDraftChanged();
+  };
+
+  const handleCrossPageStartNew = () => {
+    if (!pendingCrossPage) return;
+    const incoming = pendingCrossPage;
+    draftEpochRef.current += 1;
+    submittedSuccessRef.current = false;
+    setPendingCrossPage(null);
+    setUnredactedAppendNotice(false);
+    setOriginLocked(true);
+    setOriginPageId(incoming.originPageId);
+    setCategory("bug");
+    descriptionRef.current = "";
+    setDescription("");
+    contactValueRef.current = "";
+    setContact("");
+    const nextShots = incoming.shot ? [incoming.shot] : [];
+    attachmentsRef.current = nextShots;
+    setAttachments(nextShots);
+    setSubmitSuccess(null);
+    setSubmittedPublicOptIn(false);
+    setExportSuccess(null);
+    setCopiedTicket(false);
+    setDescError("");
+    setContactError("");
+    setCaptureWarnState(
+      incoming.shot ? (incoming.degraded ? { kind: "partial" } : null) : incoming.degraded ? { kind: "empty" } : null,
+    );
+    markDraftChanged();
+    if (includeDiagnostics) void refreshDiagnostics(incoming.originPageId);
+  };
+
+  const handleCrossPageMerge = () => {
+    if (!pendingCrossPage) return;
+    const incoming = pendingCrossPage;
+    if (incoming.shot && attachmentsRef.current.length >= MAX_FEEDBACK_ATTACHMENTS) {
+      setShotNotice(
+        tr("sky.feedback.shotLimitWarn", "最多只能附带 4 张截图，请先移除部分附件后再添加。"),
+      );
+      return;
+    }
+    setPendingCrossPage(null);
+    if (incoming.shot) {
+      appendShotsToDraft([incoming.shot]);
+      if (incoming.degraded) setCaptureWarnState({ kind: "partial" });
+    } else if (incoming.degraded) {
+      setCaptureWarnState({ kind: "empty" });
+    }
   };
 
   const mosaicTarget = mosaicTargetId ? attachments.find((item) => item.id === mosaicTargetId) ?? null : null;
@@ -928,6 +1123,56 @@ export function FeedbackView({
           </div>
         )}
 
+        {pendingCrossPage && (
+          <Notice
+            tone="warn"
+            title={tr("sky.feedback.dirtyDraftTitle", "当前有未提交的反馈草稿")}
+            text={tr(
+              "sky.feedback.dirtyDraftText",
+              "您刚从「{origin}」发起了快速反馈截图。请选择另起新反馈（清空当前草稿）或将新截图合并追加到当前草稿。",
+              {
+                origin:
+                  originOptions.find((opt) => opt.value === pendingCrossPage.originPageId)?.label ??
+                  pendingCrossPage.originPageId,
+              },
+            )}
+            actions={
+              <div className="hikoo-fb-notice-actions">
+                <Button
+                  size="small"
+                  variant="primary"
+                  disabled={pendingCrossPage.resolving}
+                  data-action="feedback-prefill-start-new"
+                  onClick={handleCrossPageStartNew}
+                >
+                  {tr("sky.feedback.dirtyDraftStartNew", "另起新反馈")}
+                </Button>
+                <Button
+                  size="small"
+                  disabled={pendingCrossPage.resolving || (Boolean(pendingCrossPage.shot) && shotsAtLimit)}
+                  title={
+                    Boolean(pendingCrossPage.shot) && shotsAtLimit
+                      ? tr("sky.feedback.shotLimitWarn", "最多只能附带 4 张截图，请先移除部分附件后再添加。")
+                      : undefined
+                  }
+                  data-action="feedback-prefill-merge"
+                  onClick={handleCrossPageMerge}
+                >
+                  {tr("sky.feedback.dirtyDraftMerge", "合并并追加截图")}
+                </Button>
+                <Button
+                  size="small"
+                  variant="quiet"
+                  data-action="feedback-prefill-ignore"
+                  onClick={() => setPendingCrossPage(null)}
+                >
+                  {tr("sky.feedback.dirtyDraftIgnore", "忽略本次截图")}
+                </Button>
+              </div>
+            }
+          />
+        )}
+
         {captureWarnNotice && (
           <Notice
             tone="warn"
@@ -995,12 +1240,12 @@ export function FeedbackView({
               messageId={`${descId}-msg`}
               required
               reserveMessageSlot={2}
-              error={descError || undefined}
+              error={liveDescError || undefined}
               hint={
-                descriptionChars < 10
+                descriptionChars < FEEDBACK_DESC_MIN_CHARS
                   ? tr("sky.feedback.descCounterShort", "已填 {count} 字（至少需 10 字，还差 {remaining} 字）", {
                       count: descriptionChars,
-                      remaining: 10 - descriptionChars,
+                      remaining: FEEDBACK_DESC_MIN_CHARS - descriptionChars,
                     })
                   : tr("sky.feedback.descCounter", "{count} / 4000 字", { count: descriptionChars })
               }
@@ -1010,9 +1255,8 @@ export function FeedbackView({
                 id={descId}
                 className="sp-input hikoo-fb-textarea"
                 rows={5}
-                maxLength={4500}
                 value={description}
-                aria-invalid={Boolean(descError) || undefined}
+                aria-invalid={Boolean(liveDescError) || undefined}
                 aria-describedby={`${descId}-msg`}
                 placeholder={tr(
                   "sky.feedback.descPlaceholder",
@@ -1031,7 +1275,7 @@ export function FeedbackView({
               label={tr("sky.feedback.contactLabel", "联系方式（可选）")}
               htmlFor={contactId}
               messageId={`${contactId}-msg`}
-              error={contactError || undefined}
+              error={liveContactError || undefined}
               hint={tr("sky.feedback.contactHint", "可留空匿名提交；最多 128 个字符。")}
             >
               <input
@@ -1039,12 +1283,12 @@ export function FeedbackView({
                 id={contactId}
                 type="text"
                 className="sp-input"
-                maxLength={128}
                 value={contact}
-                aria-invalid={Boolean(contactError) || undefined}
+                aria-invalid={Boolean(liveContactError) || undefined}
                 aria-describedby={`${contactId}-msg`}
                 placeholder={tr("sky.feedback.contactPlaceholder", "邮箱 / 微信 / GitHub（仅用于回访跟进）")}
                 onChange={(event) => {
+                  contactValueRef.current = event.target.value;
                   setContact(event.target.value);
                   if (contactError) setContactError("");
                   markDraftChanged();
@@ -1071,7 +1315,9 @@ export function FeedbackView({
               >
                 {recapturing
                   ? tr("sky.feedback.capturingBtn", "截图中…")
-                  : tr("sky.feedback.recaptureBtn", "重新截取上一页")}
+                  : attachments.length > 0
+                    ? tr("sky.feedback.appendCaptureBtn", "追加截取上一页")
+                    : tr("sky.feedback.capturePrevBtn", "截取上一页")}
               </Button>
               <Button
                 size="small"
@@ -1083,9 +1329,20 @@ export function FeedbackView({
             </div>
           }
         >
+          {unredactedAppendNotice && attachments.some((item) => !item.redacted) && (
+            <div className="hikoo-fb-inline-notice">
+              <Notice
+                tone="warn"
+                text={tr(
+                  "sky.feedback.unredactedAppendWarn",
+                  "新追加的截图尚未打码，提交或导出前请核查是否需要打码脱敏。",
+                )}
+              />
+            </div>
+          )}
           {attachments.length === 0 ? (
             <div className="hikoo-fb-shots-empty">
-              <p>{tr("sky.feedback.shotsEmpty", "尚未附带截图。可点击上方「重新截取上一页」「添加本地图片」，或直接按 ⌘V / Ctrl+V 粘贴截图。")}</p>
+              <p>{tr("sky.feedback.shotsEmpty", "尚未附带截图。可点击上方「截取上一页」「添加本地图片」，或直接按 ⌘V / Ctrl+V 粘贴截图。")}</p>
             </div>
           ) : (
             <div className="hikoo-fb-shots-grid">
@@ -1131,6 +1388,7 @@ export function FeedbackView({
                         const next = attachmentsRef.current.filter((item) => item.id !== shot.id);
                         attachmentsRef.current = next;
                         setAttachments(next);
+                        if (!next.some((item) => !item.redacted)) setUnredactedAppendNotice(false);
                         if (next.length === 0) {
                           setCaptureWarnState((prev) =>
                             prev?.kind === "partial" ? { kind: "empty" } : prev,
@@ -1356,6 +1614,7 @@ export function FeedbackView({
                 : item,
             );
             attachmentsRef.current = updated;
+            if (!updated.some((item) => !item.redacted)) setUnredactedAppendNotice(false);
             return updated;
           });
           markDraftChanged();

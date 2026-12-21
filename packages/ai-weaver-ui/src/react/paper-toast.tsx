@@ -202,8 +202,8 @@ export function PaperToastViewport({
               }}
             >
               <div className="sp-toast-body">
-                {item.title && <p className="sp-toast-title">{item.title}</p>}
-                <p className="sp-toast-text sp-selectable">{item.text}</p>
+                {item.title && <p className="sp-toast-title" title={item.title}>{item.title}</p>}
+                <p className="sp-toast-text sp-selectable" title={item.text}>{item.text}</p>
               </div>
               <div className="sp-toast-actions">
                 {item.action && (

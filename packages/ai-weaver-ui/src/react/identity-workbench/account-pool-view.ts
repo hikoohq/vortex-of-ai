@@ -52,8 +52,10 @@ export function classifyAccountPoolStatus(
   if (decision.selectedAccountId !== null) return "active";
   const enabledCandidates = decision.candidates.filter((c) => c.enabled);
   if (enabledCandidates.length === 0) return "all-disabled";
-  if (enabledCandidates.some((c) => c.tier === "exhausted")) return "exhausted";
-  if (enabledCandidates.some((c) => c.tier === "cooldown")) return "rate-limited";
+  const allQuotaBlocked = enabledCandidates.every((c) => c.tier === "exhausted" || c.tier === "cooldown");
+  if (allQuotaBlocked) {
+    return enabledCandidates.some((c) => c.tier === "cooldown") ? "rate-limited" : "exhausted";
+  }
   return "auth-required";
 }
 
@@ -387,7 +389,7 @@ export function buildAccountPoolView(
     const snapshot = accountQuotaToDisplaySnapshot(acc, cand.tier, nowMs, normalizedBuckets);
 
     let itemState: QuotaDisplayState = snapshot?.state ?? "unknown";
-    if (!cand.enabled || acc.lastAuthState === "logged-out") {
+    if (!cand.enabled || acc.lastAuthState === "logged-out" || acc.quota?.errorKind === "auth") {
       itemState = "unknown";
     } else if (cand.tier === "cooldown") {
       itemState = "rate_limited";
@@ -395,8 +397,6 @@ export function buildAccountPoolView(
       itemState = "exhausted";
     } else if (cand.tier === "paid-credits") {
       itemState = "low";
-    } else if (acc.quota?.errorKind === "auth") {
-      itemState = "exhausted";
     }
 
     orderedAccounts.push({

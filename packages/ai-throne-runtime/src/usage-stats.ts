@@ -54,7 +54,7 @@ export function localBucket(row: LocalUsageEntry): UsageBucket {
   return {
     date: dateKey(date), hour: date.getHours(), source: row.source, gatewayId: row.gatewayId, groupId: row.groupId,
     targetId: row.targetId, workspaceId: row.workspaceId, workspacePath: row.workspacePath, memberId: row.memberId,
-    secretaryId: row.secretaryId, recordId: row.recordId,
+    secretaryId: row.secretaryId, secretaryName: row.secretaryName, recordId: row.recordId,
     identityId: row.identityId, accountId: row.accountId, model: row.model, upstreamModel: row.upstreamModel,
     billing: row.billing, priceSource: row.priceSource ?? "unpriced", estimatedCostUsd: row.estimatedCostUsd, cacheSavedUsd: row.cacheSavedUsd ?? null,
     unpricedRequests: row.unpricedRequests ?? 0, requests: 1, errors: 0, failoverSaves: 0, usageKnownRequests: 1,

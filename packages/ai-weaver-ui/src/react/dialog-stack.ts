@@ -540,3 +540,63 @@ export function useDialogStackEntry({
 
   return { ...state, token };
 }
+
+export interface UseOverlayFocusAndEscapeOptions {
+  open: boolean;
+  /** Container of the overlay surface (may be null when rendered inside an isolated native WebContentsView). */
+  containerRef: RefObject<HTMLElement | null>;
+  /** Called when the user presses Escape while no blocking modal sits above this overlay. */
+  onRequestClose: () => void;
+  /** Move focus to the first focusable descendant inside `containerRef` when opened (default true). */
+  autoFocus?: boolean;
+  /** Escape interceptor priority inside `dialogStack` (default `ESCAPE_PRIORITY_POPOVER`). */
+  priority?: number;
+}
+
+/**
+ * Shared focus + Escape hook for lightweight non-modal overlays (e.g. Notification Center in
+ * both DOM fallback and standalone Electron WebContentsView) backed by `dialogStack` and
+ * `DIALOG_FOCUSABLE_SELECTOR`.
+ */
+export function useOverlayFocusAndEscape({
+  open,
+  containerRef,
+  onRequestClose,
+  autoFocus = true,
+  priority = ESCAPE_PRIORITY_POPOVER,
+}: UseOverlayFocusAndEscapeOptions): void {
+  const onCloseRef = useRef(onRequestClose);
+  onCloseRef.current = onRequestClose;
+
+  useLayoutEffect(() => {
+    if (!open) return;
+    let rafId: number | null = null;
+    if (autoFocus) {
+      const focusInside = () => {
+        const container = containerRef.current;
+        if (!container) return;
+        const focusables = getFocusableElements(container);
+        (focusables[0] ?? container).focus({ preventScroll: true });
+      };
+      if (typeof requestAnimationFrame === "function") {
+        rafId = requestAnimationFrame(focusInside);
+      } else {
+        focusInside();
+      }
+    }
+    const unregEsc = dialogStack.registerEscapeInterceptor(
+      () => containerRef.current,
+      () => {
+        onCloseRef.current();
+        return true;
+      },
+      priority,
+    );
+    return () => {
+      if (rafId !== null && typeof cancelAnimationFrame === "function") {
+        cancelAnimationFrame(rafId);
+      }
+      unregEsc();
+    };
+  }, [open, containerRef, autoFocus, priority]);
+}

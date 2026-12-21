@@ -964,7 +964,13 @@ export function CliWorkbench({
         <div className="sp-cli-controls" data-cli-controls="">
           <Button
             size="small"
-            variant="primary"
+            variant={identities.length > 0 ? "primary" : "default"}
+            disabled={identities.length === 0}
+            title={
+              identities.length === 0
+                ? tr("shared.identity.deriveNeedsHarness", "请先扫描或登记至少一个本机 AI 引擎")
+                : undefined
+            }
             data-action="cli-launch-identity"
             onClick={() => setQuickLaunchOpen(true)}
           >
@@ -1478,7 +1484,7 @@ export function CliWorkbench({
                   }
                   actions={
                     canOpenIdentities ? (
-                      <Button size="small" variant="quiet" onClick={handleOpenIdentities}>
+                      <Button size="small" variant="primary" onClick={handleOpenIdentities}>
                         {tr("shared.cli.gotoPathOfAi", "前往「身份」↗")}
                       </Button>
                     ) : undefined
@@ -1486,7 +1492,7 @@ export function CliWorkbench({
                 />
               )}
 
-              {!(recentCards.length === 0 && desktopOnlyCount > 0) && (
+              {identities.length > 0 && !(recentCards.length === 0 && desktopOnlyCount > 0) && (
                 <div className="sp-cli-empty-foot">
                   <Button size="small" variant="primary" onClick={() => setQuickLaunchOpen(true)}>
                     {embeddedSupported

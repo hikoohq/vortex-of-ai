@@ -45,6 +45,7 @@ export function buildUsageLedgerQuery(params: {
     ...(scopedGatewayId ? { gatewayId: scopedGatewayId } : {}),
     ...(filters?.workspaceId ? { workspaceId: filters.workspaceId } : {}),
     ...(filters?.workspacePath ? { workspacePath: filters.workspacePath } : {}),
+    ...(filters?.secretaryId ? { secretaryId: filters.secretaryId } : {}),
     ...(filters?.identityId ? { identityId: filters.identityId } : {}),
     ...(filters?.memberId ? { memberId: filters.memberId } : {}),
     ...(filters?.accountId ? { accountId: filters.accountId } : {}),
@@ -99,6 +100,8 @@ export function buildUsageLedgerQuery(params: {
     } else {
       query.workspaceId = UNATTRIBUTED_SENTINEL;
     }
+  } else if (groupBy === "secretary") {
+    query.secretaryId = row.secretaryId || UNATTRIBUTED_SENTINEL;
   } else if (groupBy === "identity") {
     query.identityId = row.identityId || UNATTRIBUTED_SENTINEL;
   } else if (groupBy === "member") {

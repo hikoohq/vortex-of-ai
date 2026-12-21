@@ -1,5 +1,6 @@
 import { randomBytes } from "node:crypto";
-import { lstat, mkdir, readFile, realpath, rm, rmdir, stat } from "node:fs/promises";
+import { constants } from "node:fs";
+import { access, lstat, mkdir, readFile, realpath, rm, rmdir, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, parse, relative, resolve, sep } from "node:path";
 import {
@@ -39,28 +40,33 @@ const messages: Record<DefaultWorkspacesDirErrorReason, string> = {
   protected_path: "The default workspace directory overlaps a protected location.",
   not_directory: "The default workspace directory must point to a directory.",
   broken_symlink: "The default workspace directory contains a broken symbolic link.",
+  parent_not_writable: "The default workspace directory or its nearest existing parent is not writable.",
 };
 
 function invalidDir(reason: DefaultWorkspacesDirErrorReason) {
   return invalidArgument(messages[reason], { code: DETAIL_CODES.DEFAULT_WORKSPACES_DIR_INVALID, reason });
 }
 
-async function directoryPath(path: string): Promise<string> {
+async function directoryPath(path: string): Promise<{ canonical: string; ancestor: string }> {
   const entry = await lstat(path).catch(error => {
     const code = (error as NodeJS.ErrnoException).code;
     if (code === "ENOENT") return;
+    if (code === "EACCES" || code === "EPERM") throw invalidDir("parent_not_writable");
     throw invalidDir(code === "ENOTDIR" ? "not_directory" : code === "ELOOP" ? "broken_symlink" : "invalid_path");
   });
   if (!entry) {
     const parent = dirname(path);
-    return parent === path ? path : join(await directoryPath(parent), basename(path));
+    if (parent === path) return { canonical: path, ancestor: path };
+    const { canonical, ancestor } = await directoryPath(parent);
+    return { canonical: join(canonical, basename(path)), ancestor };
   }
   const target = entry.isSymbolicLink() ? await stat(path).catch(error => {
     const code = (error as NodeJS.ErrnoException).code;
     throw invalidDir(code === "ENOENT" || code === "ENOTDIR" || code === "ELOOP" ? "broken_symlink" : "invalid_path");
   }) : entry;
   if (!target.isDirectory()) throw invalidDir("not_directory");
-  return realpath(path).catch(() => { throw invalidDir("invalid_path"); });
+  const canonical = await realpath(path).catch(() => { throw invalidDir("invalid_path"); });
+  return { canonical, ancestor: canonical };
 }
 
 function within(root: string, path: string): boolean {
@@ -91,7 +97,7 @@ function canonicalOrResolved(path: string): Promise<string> {
 }
 
 async function validateDirectory(path: string, hikooHome: string, homeDir?: string): Promise<string> {
-  const canonical = await directoryPath(path);
+  const { canonical, ancestor } = await directoryPath(path);
   if (isWorkspaceVolumeRoot(canonical)) throw invalidDir("volume_root");
 
   const protectedPaths = homeDir === undefined
@@ -102,6 +108,7 @@ async function validateDirectory(path: string, hikooHome: string, homeDir?: stri
   if ([...protectedPaths, ...canonicalProtectedPaths].some(path => overlaps(path, canonical))) {
     throw invalidDir("protected_path");
   }
+  await access(ancestor, constants.W_OK).catch(() => { throw invalidDir("parent_not_writable"); });
   return canonical;
 }
 
@@ -113,16 +120,13 @@ export async function validateDefaultWorkspacesDirSetting(value: unknown, hikooH
   if (value == null || (typeof value === "string" && !value.trim())) return undefined;
   if (typeof value !== "string") throw invalidDir("invalid_path");
   const path = absoluteDirectoryPath(value, homeDir);
-  const defaultDir = resolve(defaultWorkspacesDirPath(homeDir));
-  const canonicalDefault = await canonicalOrResolved(defaultDir);
-  const canonical = path === defaultDir ? canonicalDefault : await canonicalOrResolved(path);
+  const canonical = await validateDirectory(path, hikooHome, homeDir);
+  const canonicalDefault = await canonicalOrResolved(defaultWorkspacesDirPath(homeDir));
   if (workspaceRootPathKey(canonical, process.platform) === workspaceRootPathKey(canonicalDefault, process.platform)) {
-    if (overlaps(path, resolve(hikooHome)) || overlaps(canonical, await canonicalOrResolved(hikooHome))) {
-      throw invalidDir("protected_path");
-    }
+    if (overlaps(path, resolve(hikooHome))) throw invalidDir("protected_path");
     return undefined;
   }
-  return validateDirectory(path, hikooHome, homeDir);
+  return canonical;
 }
 
 async function registeredPaths(hikooHome: string): Promise<string[]> {

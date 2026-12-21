@@ -1610,6 +1610,41 @@ export function IdentityQuickLaunchDialog({
                 </div>
                 {workspaceName && <StatusBadge tone="idle">{workspaceName}</StatusBadge>}
               </div>
+            ) : !loading && allIdentityOptions.length === 0 ? (
+              <Notice
+                tone="info"
+                title={tr("shared.launch.noIdentitiesTitle", "尚未登记本机 AI 引擎")}
+                text={tr(
+                  "shared.launch.noIdentitiesText",
+                  "当前没有可启动的 AI 引擎或身份，请先前往「身份」扫描或登记本机 AI 工具。",
+                )}
+                actions={
+                  bridge ? (
+                    <Button
+                      size="small"
+                      variant="primary"
+                      data-action="iql-goto-identities"
+                      onClick={() => {
+                        void bridge
+                          .invoke("shell.navigate", { pageId: "plugin-hikoo-path-of-ai" })
+                          .then(() => onClose())
+                          .catch(() => {
+                            toast.push({
+                              id: "iql-goto-identities-standalone",
+                              tone: "info",
+                              text: tr(
+                                "shared.launch.gotoIdentitiesStandaloneHint",
+                                "请在 Hikoo 主应用的「身份」页扫描或登记本机 AI 工具后再启动。",
+                              ),
+                            });
+                          });
+                      }}
+                    >
+                      {tr("shared.launch.gotoIdentities", "前往「身份」扫描 ↗")}
+                    </Button>
+                  ) : undefined
+                }
+              />
             ) : (
               <Field
                 label={tr("shared.launch.pickIdentity", "选择启动身份")}

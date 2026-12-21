@@ -2,7 +2,7 @@ import * as assert from "node:assert/strict";
 import { chmod, mkdir, readFile, realpath, rename, symlink, unlink, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
-import type { HarnessAdapter, HarnessInstallation, HarnessListModelsOptions, RpcCallContext } from "@hikoo-core/ai-law-contracts";
+import { DETAIL_CODES, type HarnessAdapter, type HarnessInstallation, type HarnessListModelsOptions, type RpcCallContext } from "@hikoo-core/ai-law-contracts";
 import { writeResource } from "@hikoo-core/ai-scroll-spec";
 import { hashFileSha256, type BinaryCodeSignature, type CodeSignatureCheck } from "../harness-signature.js";
 import { bindHarness, type HarnessPreview } from "../harness-trust.js";
@@ -10,7 +10,7 @@ import { servicePaths } from "../local-security.js";
 import { QuotaStore } from "../quota-store.js";
 import type { OpenResources } from "../resources.js";
 import { legacyHarnessConfirmationKey, legacyHarnessDigest, SecretVault } from "../vault.js";
-import { bundledFakeAdapter, sandbox } from "./daemon-fixture.js";
+import { bundledFakeAdapter, sandbox, setTestEnv } from "./daemon-fixture.js";
 import { FakeAdapter } from "./fake-adapter.js";
 import { host, library, setupSessions } from "./session-fixture.js";
 
@@ -77,6 +77,18 @@ async function fixture(t: TestContext, app?: typeof bundle) {
     beforeNextResolution: (work: () => Promise<void>) => { nextResolution = work; },
     afterNextInspection: (work: () => Promise<void>) => { nextInspection = work; } };
 }
+
+test("Harness save reports structured path errors and expands a home-relative entry", async t => {
+  const f = await setupSessions(t);
+  setTestEnv(t, process.platform === "win32" ? "USERPROFILE" : "HOME", f.root);
+  const save = (entryPath: string) => f.core<{ entryPath: string }>("harnesses.save", {
+    id: "local", targetId: f.adapter.targetId, entryPath,
+  });
+  await assert.rejects(save("bin/cli"), { code: "INVALID_ARGUMENT", details: { code: DETAIL_CODES.HARNESS_ENTRY_RELATIVE } });
+  await assert.rejects(save("~/missing"), { code: "INVALID_ARGUMENT", details: { code: DETAIL_CODES.HARNESS_ENTRY_NOT_FOUND } });
+  assert.equal((await save(" ~/cli ")).entryPath, f.entryPath);
+  assert.equal(JSON.parse(await readFile(join(f.home, "harnesses", "local.json"), "utf8")).entryPath, f.entryPath);
+});
 
 test("trusted save binds the actual registration before side effects and denies other callers", async t => {
   const f = await fixture(t), targetId = f.adapter.targetId, entryPath = f.entryPath;

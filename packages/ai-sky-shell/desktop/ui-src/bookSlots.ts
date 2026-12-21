@@ -7,6 +7,7 @@ export const BUILTIN_PAGE_IDS = new Set<string>(
 
 export interface BookPortalSlots {
   workArea: HTMLElement | null;
+  capabilityRailFooter: HTMLElement | null;
   utilityMoreSlot: HTMLElement | null;
   catalogContent: HTMLElement | null;
   cliWorkbenchContent: HTMLElement | null;
@@ -58,6 +59,7 @@ export function queryBookSlots(embeddedPageIds: readonly string[]): BookPortalSl
   }
   return {
     workArea: document.getElementById("work-area"),
+    capabilityRailFooter: document.getElementById("capability-rail-footer"),
     utilityMoreSlot: document.getElementById("sky-utility-more-slot"),
     catalogContent: document.getElementById("catalog-content"),
     cliWorkbenchContent: document.getElementById("cli-workbench-content"),

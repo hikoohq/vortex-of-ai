@@ -287,7 +287,7 @@ export function IdentityToolConfigDrawer({
     } catch {
       if (!mountedRef.current) return;
       setNavError(
-        tr("shared.identity.toolDrawer.openInHandFailed", "暂时无法跳转到 AI之手，请重试或从左侧栏手动打开。"),
+        tr("shared.identity.toolDrawer.openInHandFailed", "暂时无法跳转到工具，请重试或从左侧栏手动打开。"),
       );
     }
   }, [bridge, detail, onClose]);
@@ -614,7 +614,7 @@ export function IdentityToolConfigDrawer({
               quiet
               text={tr(
                 "shared.identity.toolDrawer.transportSwitchWarn",
-                "已切换连接方式：保存后原连接方式下已保存的密钥会被清空，且需前往 AI之手 为相关引擎重新签认。",
+                "已切换连接方式：保存后原连接方式下已保存的密钥会被清空，且需前往「工具」为相关引擎重新签认。",
               )}
             />
           ) : (
@@ -625,7 +625,7 @@ export function IdentityToolConfigDrawer({
                   quiet
                   text={tr(
                     "shared.identity.toolDrawer.transportNetworkSwitchWarn",
-                    "已切换网络传输模式：原访问密钥配置将保留，保存后需前往 AI之手 为相关引擎重新签认。",
+                    "已切换网络传输模式：原访问密钥配置将保留，保存后需前往「工具」为相关引擎重新签认。",
                   )}
                 />
               )}
@@ -633,7 +633,7 @@ export function IdentityToolConfigDrawer({
                 <p className="sp-idw-td-empty-note">
                   {tr(
                     "shared.identity.toolDrawer.secretsEmpty",
-                    "当前工具未声明需要填写的密钥；如需新增或管理密钥项，请前往 AI之手 设置。",
+                    "当前工具未声明需要填写的密钥；如需新增或管理密钥项，请前往「工具」设置。",
                   )}
                 </p>
               ) : (
@@ -756,7 +756,7 @@ export function IdentityToolConfigDrawer({
                 quiet
                 text={tr(
                   "shared.identity.toolDrawer.reapproveHint",
-                  "修改连接信息后，需前往 AI之手 为相关 AI 引擎重新签认授权。",
+                  "修改连接信息后，需前往「工具」为相关 AI 引擎重新签认授权。",
                 )}
               />
             )}
@@ -1087,7 +1087,7 @@ export function IdentityToolConfigDrawer({
             disabled={busy}
             onClick={handleRequestOpenHand}
           >
-            {tr("shared.identity.toolDrawer.openInHand", "前往 AI之手 ↗")}
+            {tr("shared.identity.toolDrawer.openInHand", "前往工具 ↗")}
           </Button>
         )}
       </div>
@@ -1173,7 +1173,7 @@ export function IdentityToolConfigDrawer({
                   title={tr("shared.identity.toolDrawer.readOnlyTitle", "外部同步工具（只读）")}
                   text={tr(
                     "shared.identity.toolDrawer.readOnlyText",
-                    "该工具同步自「{source}」，在 Hikoo 中仅可查看；如需修改，请在来源引擎或 AI之手 中管理。",
+                    "该工具同步自「{source}」，在 Hikoo 中仅可查看；如需修改，请在来源引擎或「工具」中管理。",
                     { source: readOnlySourceLabel || tr("shared.identity.toolSourceNativeTag", "外部共享") },
                   )}
                 />

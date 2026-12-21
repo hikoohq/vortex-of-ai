@@ -5971,12 +5971,9 @@ describe("HarnessAccountsPanel native slot interactions (TODO #AF)", () => {
         });
         await act(async () => { await Promise.resolve(); await Promise.resolve(); await new Promise((r) => setTimeout(r, 0)); });
 
+        // 1) U-1/#15: Embedded surfaces no longer mount floating .sp-feedback-orb (quick feedback lives on outer shell rail footer)
         const orbBtn = document.body.findAll((el) => el.getAttribute("data-action") === "feedback-orb-capture")[0];
-        assert.ok(orbBtn, "embedded surface must render feedback orb");
-        await clickButton(orbBtn);
-        await act(async () => { await Promise.resolve(); await Promise.resolve(); });
-        const orbAlert = document.body.findAll((el) => el.classList.contains("sp-feedback-orb-error") && el.getAttribute("role") === "alert")[0];
-        assert.ok(orbAlert, "failed embedded orb capture must surface visible role=alert error instead of swallowing");
+        assert.equal(orbBtn, undefined, "embedded surface must not render floating feedback orb (U-1)");
 
         // 2) R-7: Submitting combination quick launch with invalid relative CWD blocks BEFORE any write or launch RPC
         const submitBtn = document.body.findAll((el) => el.getAttribute("data-action") === "quick-launch-submit")[0];

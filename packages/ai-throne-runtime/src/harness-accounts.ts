@@ -93,6 +93,11 @@ export async function existingAccountDir(privateRoot: string, account: AccountLo
   if (await directoryExists(accountRoot(privateRoot)) && await directoryExists(dirname(dir)) && await directoryExists(dir))
     return dir;
 }
+export async function ensureAccountDir(privateRoot: string, account: AccountLocation) {
+  const dir = accountDirectory(privateRoot, account);
+  await ensureMemberDirectory(privateRoot, dir);
+  return dir;
+}
 export function accountLoginRequired(account?: AccountLocation) {
   if (!account || account.isNative === true)
     return failedPrecondition("Log in with the CLI before starting this session.", { code: DETAIL_CODES.LOGIN_REQUIRED });
@@ -326,7 +331,7 @@ export class HarnessAccountManager {
       const persisted = await this.persistedRecords();
       if (persisted.some(row => row.id === id)) throw alreadyExists("This Harness account ID is already in use.", { accountId: id });
       const records = (await this.mergeRecords(persisted)).filter(row => row.targetId === targetId);
-      await ensureMemberDirectory(this.options.privateRoot, accountDirectory(this.options.privateRoot, { targetId, id }));
+      await ensureAccountDir(this.options.privateRoot, { targetId, id });
       const now = new Date().toISOString();
       const priority = records.length + 1;
       const record: HarnessAccountRecord = { id, targetId, label, priority, enabled, lastAuthState: "logged-out", createdAt: now, updatedAt: now };
@@ -560,8 +565,7 @@ export class HarnessAccountManager {
   }
 
   private async authEnvironment(account: HarnessAccountRecord, { adapter, installation }: Available) {
-    const dir = accountDirectory(this.options.privateRoot, account);
-    await ensureMemberDirectory(this.options.privateRoot, dir);
+    const dir = await ensureAccountDir(this.options.privateRoot, account);
     return (await adapter.resolveLocation({ installation, identityProfileDir: dir })).environment;
   }
 

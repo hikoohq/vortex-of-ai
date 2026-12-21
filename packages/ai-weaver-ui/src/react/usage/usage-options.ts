@@ -21,9 +21,9 @@ const PERSPECTIVE_CONFIGS: Readonly<Record<UsagePerspective, UsagePerspectiveCon
   global: {
     defaultSource: "all",
     defaultGroupBy: "workspace",
-    groupByOptions: ["workspace", "member", "identity", "account", "provider", "target", "model", "source", "date"],
+    groupByOptions: ["workspace", "secretary", "member", "identity", "account", "provider", "target", "model", "source", "date"],
     chartViews: ["tokens", "cost", "cache", "requests"],
-    filterFields: ["workspace", "member", "identity", "account", "model", "target"],
+    filterFields: ["workspace", "secretary", "member", "identity", "account", "model", "target"],
     showSourceSwitcher: true,
     showCost: true,
     showPerf: false,
@@ -140,6 +140,16 @@ export function formatUsageRowDisplay(
           : undefined;
     return { primary, secondary };
   }
+  if (groupBy === "secretary") {
+    const isUnattr =
+      row.key === UNATTRIBUTED_SENTINEL ||
+      row.secretaryId === UNATTRIBUTED_SENTINEL ||
+      (!row.secretaryId && !row.secretaryName);
+    if (isUnattr) return { primary: unattributed };
+    const primary = row.secretaryName || row.label || row.secretaryId || row.key;
+    const secondary = row.secretaryId && row.secretaryId !== primary ? row.secretaryId : undefined;
+    return { primary, secondary };
+  }
   if (groupBy === "identity") {
     const isUnattr =
       row.key === UNATTRIBUTED_SENTINEL ||
@@ -188,7 +198,7 @@ export function formatUsageRowDisplay(
 export function getUsageSourceOptions(): ReadonlyArray<{ value: UnifiedUsageSourceFilter; label: string }> {
   return [
     { value: "all", label: tr("shared.usage.src.all", "全部来源") },
-    { value: "gateway", label: tr("shared.usage.src.gateway", "万径通网关") },
+    { value: "gateway", label: tr("shared.usage.src.gateway", "网关") },
     { value: "account-pool", label: tr("shared.usage.src.accountPool", "官方账号池") },
     { value: "native", label: tr("shared.usage.src.native", "本机原生") },
   ];
@@ -208,7 +218,9 @@ export function getUsageRangeOptions(): ReadonlyArray<{ value: UnifiedUsageRange
 function groupByMeta(value: UsageDimensionGroupBy): { value: UsageDimensionGroupBy; label: string; columnHeader: string } {
   switch (value) {
     case "workspace":
-      return { value, label: tr("shared.usage.dim.workspace", "按项目组"), columnHeader: tr("shared.usage.col.workspace", "项目组 / 工作区") };
+      return { value, label: tr("shared.usage.dim.workspace", "按项目组 / 工作区"), columnHeader: tr("shared.usage.col.workspace", "项目组 / 工作区") };
+    case "secretary":
+      return { value, label: tr("shared.usage.dim.secretary", "按秘书"), columnHeader: tr("shared.usage.col.secretary", "秘书") };
     case "member":
       return { value, label: tr("shared.usage.dim.member", "按成员"), columnHeader: tr("shared.usage.col.member", "成员 / 身份") };
     case "identity":
@@ -237,7 +249,7 @@ export function getUsageGroupByOptions(
 ): ReadonlyArray<{ value: UsageDimensionGroupBy; label: string; columnHeader: string }> {
   const dims: readonly UsageDimensionGroupBy[] = perspective
     ? PERSPECTIVE_CONFIGS[perspective].groupByOptions
-    : ["workspace", "member", "identity", "account", "target", "model", "source", "provider", "group", "external-key", "date"];
+    : ["workspace", "secretary", "member", "identity", "account", "target", "model", "source", "provider", "group", "external-key", "date"];
   return dims.map(groupByMeta);
 }
 

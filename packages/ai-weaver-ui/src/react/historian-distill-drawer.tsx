@@ -269,7 +269,7 @@ export function HistorianDistillDrawer({
       }
       setError("");
     } else if (activeJob.state === "failed") {
-      setError(activeJob.error || tr("shared.historian.failed", "忆庭提炼失败，请重试。"));
+      setError(activeJob.error || tr("shared.historian.failed", "知识提炼失败，请重试。"));
     } else if (activeJob.state === "cancelled") {
       setError(tr("shared.historian.cancelled", "已取消本次提炼。"));
     }
@@ -332,7 +332,7 @@ export function HistorianDistillDrawer({
       batchCount: 1,
       message: willBatch
         ? tr("shared.historian.batchStart", "素材较长，正在分段抽取关键证据…")
-        : tr("shared.historian.running", "忆庭正在整理提炼草稿…"),
+        : tr("shared.historian.running", "正在整理提炼草稿…"),
     };
     setError("");
     setSavedResult(null);
@@ -345,7 +345,7 @@ export function HistorianDistillDrawer({
       } catch (err) {
         setDistilling(false);
         setProgress(null);
-        setError(err ? formatVortexError(err) : tr("shared.historian.failed", "忆庭提炼失败，请重试。"));
+        setError(err ? formatVortexError(err) : tr("shared.historian.failed", "知识提炼失败，请重试。"));
       }
       return;
     }
@@ -372,7 +372,7 @@ export function HistorianDistillDrawer({
       if (controller.signal.aborted) {
         setError(tr("shared.historian.cancelled", "已取消本次提炼。"));
       } else {
-        setError(err ? formatVortexError(err) : tr("shared.historian.failed", "忆庭提炼失败，请重试。"));
+        setError(err ? formatVortexError(err) : tr("shared.historian.failed", "知识提炼失败，请重试。"));
       }
     } finally {
       if (abortRef.current === controller) abortRef.current = null;
@@ -451,16 +451,16 @@ export function HistorianDistillDrawer({
     <Drawer
       open={open}
       onClose={onClose}
-      title={title ?? tr("shared.historian.drawerTitle", "忆庭提炼")}
+      title={title ?? tr("shared.historian.drawerTitle", "知识提炼")}
       eyebrow={eyebrow ?? tr("shared.historian.drawerEyebrow", "开放 Markdown 知识沉淀")}
       fixed
       form
       className="sp-historian-drawer"
     >
       <div className="sp-form sp-historian-form">
-        <Field label={tr("shared.historian.identityLabel", "忆庭身份（沿用该身份的 AI 引擎、模型与默认形象）")} required>
+        <Field label={tr("shared.historian.identityLabel", "提炼身份（沿用该身份的 AI 引擎、模型与默认形象）")} required>
           <IdentitySelect
-            label={tr("shared.historian.identityLabel", "忆庭身份")}
+            label={tr("shared.historian.identityLabel", "提炼身份")}
             options={identities}
             value={identityId}
             preferredTags={["忆庭", "秘书"]}

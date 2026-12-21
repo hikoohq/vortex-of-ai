@@ -1,4 +1,4 @@
-import { useId, useMemo, useState } from "react";
+import { useId, useMemo, useRef, useState, type FocusEvent, type KeyboardEvent } from "react";
 import { OFFICIAL_MARKET_CATEGORIES } from "@hikoo-core/ai-law-contracts";
 import { tr } from "../i18n.js";
 import { useUiLocale } from "./bridge.js";
@@ -78,6 +78,8 @@ export interface TokenListInputProps {
   maxItems?: number;
   maxLength?: number;
   maxQuickPresets?: number;
+  /** Auto-commit non-empty typed draft when focus leaves this control (default true). */
+  commitOnBlur?: boolean;
   /** When false, only entries present in `options` or `presets` may be committed (e.g. official market shelf categories). */
   allowCustom?: boolean;
   disabled?: boolean;
@@ -103,6 +105,7 @@ export function TokenListInput({
   maxItems = 32,
   maxLength = 40,
   maxQuickPresets = 12,
+  commitOnBlur = true,
   allowCustom = true,
   disabled = false,
   invalid = false,
@@ -115,6 +118,8 @@ export function TokenListInput({
   const toast = usePaperToast();
   const autoId = useId();
   const inputId = id ?? autoId;
+  const rootRef = useRef<HTMLDivElement | null>(null);
+  const comboboxPopoverRef = useRef<HTMLDivElement | null>(null);
   const [draft, setDraft] = useState("");
   const labelOf = (val: string) => (formatLabel ? formatLabel(val) : val);
 
@@ -216,10 +221,44 @@ export function TokenListInput({
     onChange(values.filter((item) => item !== target));
   };
 
+  const handleContainerBlur = (event: FocusEvent<HTMLDivElement>) => {
+    if (!commitOnBlur || disabled || atLimit || !draft.trim()) return;
+    const nextFocus = event.relatedTarget as Node | null;
+    if (
+      nextFocus &&
+      (rootRef.current?.contains(nextFocus) || comboboxPopoverRef.current?.contains(nextFocus))
+    ) {
+      return;
+    }
+    commit(draft);
+  };
+
+  const handleInputKeyDown = (event: KeyboardEvent<HTMLInputElement>) => {
+    if (event.nativeEvent.isComposing || event.keyCode === 229) return;
+    if (
+      (event.metaKey || event.ctrlKey) &&
+      !event.altKey &&
+      !event.shiftKey &&
+      event.key.toLowerCase() === "s" &&
+      !disabled &&
+      !atLimit &&
+      draft.trim()
+    ) {
+      event.preventDefault();
+      event.stopPropagation();
+      event.nativeEvent.stopImmediatePropagation?.();
+      commit(draft);
+    }
+  };
+
   const tokenClass = tone === "category" ? "sp-tag sp-tag--category" : "sp-tag sp-tag--user";
 
   return (
-    <div className={`sp-token-input${className ? ` ${className}` : ""}`}>
+    <div
+      ref={rootRef}
+      className={`sp-token-input${className ? ` ${className}` : ""}`}
+      onBlur={handleContainerBlur}
+    >
       {values.length > 0 && (
         <div className="sp-tags">
           {values.map((item) => {
@@ -246,10 +285,12 @@ export function TokenListInput({
           id={inputId}
           value={draft}
           options={availableOptions}
+          popoverElementRef={comboboxPopoverRef}
           onChange={(val) => {
             setDraft(val);
           }}
           onCommit={commit}
+          onInputKeyDown={handleInputKeyDown}
           placeholder={
             atLimit
               ? tr("shared.tags.limitReached", "已达上限（{max} 项）", { max: maxItems })

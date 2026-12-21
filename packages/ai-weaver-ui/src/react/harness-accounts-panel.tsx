@@ -257,7 +257,8 @@ export function HarnessAccountsPanel({
 
   const handleRefreshAccountQuota = async (accountId: string) => {
     if (!bridge || busyKey) return;
-    const prevQuota = accountsById.get(accountId)?.quota ?? null;
+    const prevAccount = accountsById.get(accountId);
+    const prevQuota = prevAccount?.quota ?? null;
     const prevCheckedAt = prevQuota?.checkedAt ?? null;
     setBusyKey(`quota:${accountId}`);
     setNotice(null);
@@ -269,6 +270,9 @@ export function HarnessAccountsPanel({
       const snap = res?.snapshot ?? null;
       if (snap) {
         onQuotaUpdated?.(accountId, snap);
+      }
+      if (prevAccount && prevAccount.lastAuthState !== "logged-in" && snap && !snap.errorKind) {
+        await onReload();
       }
       if (isFreshValidQuotaSnapshot(snap, prevCheckedAt)) {
         autoQuota.markRefreshed(`account:${accountId}`);
@@ -588,7 +592,7 @@ export function HarnessAccountsPanel({
             : tr("shared.harnessAccounts.activeFreeBadge", "当前生效")
           : undefined,
         snapshot,
-        canRefresh: acc.lastAuthState !== "logged-out",
+        canRefresh: acc.enabled !== false && (!isNative || acc.lastAuthState !== "logged-out"),
         refreshing: busyKey === `quota:${acc.id}`,
         expanded: isRowExpanded(acc.id),
       };
@@ -686,7 +690,9 @@ export function HarnessAccountsPanel({
             />
           }
           refreshingAll={busyKey === "quota:all"}
-          canRefreshAll={orderedAccounts.length > 0}
+          canRefreshAll={orderedAccounts.some(
+            (acc) => acc.enabled !== false && (acc.isNative !== true || acc.lastAuthState !== "logged-out"),
+          )}
           onRefreshAll={handleRefreshAllQuotas}
           onRefreshRow={handleRefreshAccountQuota}
           onReorderRows={handleReorderRows}
@@ -839,8 +845,8 @@ export function HarnessAccountsPanel({
                   snapshot={displaySnapshot}
                   showSourceBadge
                   sourceKind={isNative ? "harness" : "account"}
-                  unsupportedReason={acc.lastAuthState === "logged-out" ? "not-queried" : undefined}
-                  canRefresh={acc.lastAuthState !== "logged-out"}
+                  unsupportedReason={isNative && acc.lastAuthState === "logged-out" ? "not-queried" : undefined}
+                  canRefresh={acc.enabled !== false && (!isNative || acc.lastAuthState !== "logged-out")}
                   refreshing={busyKey === `quota:${acc.id}`}
                   onRefresh={() => handleRefreshAccountQuota(acc.id)}
                   {...(isNative ? {} : { onRepairAuth: () => setAuthDialog({ open: true, account: acc }) })}

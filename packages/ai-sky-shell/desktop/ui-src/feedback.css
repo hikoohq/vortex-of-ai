@@ -493,26 +493,36 @@
   border: 1px solid var(--sp-line-strong);
 }
 
-/* Bottom-right floating feedback shortcut orb inside #work-area (always clears the right bookmark rail & PageSaveBar). */
-.sky-feedback-orb {
-  position: absolute;
-  right: 24px;
-  bottom: calc(16px + var(--sp-feedback-orb-lift, 0px));
-  z-index: var(--sp-z-sticky);
-  display: inline-flex;
+/* Fixed quick feedback shortcut anchored at the bottom of .capability-rail (0 content overlap, 0 hex, 0 transition:all) */
+.capability-rail-footer {
+  flex: 0 0 auto;
+  position: relative;
+  display: flex;
   align-items: center;
-  gap: 6px;
-  height: 36px;
-  padding: 0 13px 0 11px;
-  border: 1px solid var(--sp-line-gold, var(--sp-line-strong));
-  border-radius: 999px;
-  background: var(--sp-paper-raised);
-  color: var(--sp-ink);
-  box-shadow: var(--sp-shadow-floating, var(--sp-shadow-pop));
-  font: inherit;
-  font-size: var(--sp-text-data-small);
-  font-weight: 600;
-  line-height: 1;
+  justify-content: center;
+  padding: 5px 0.45rem 4px 0.2rem;
+}
+
+.capability-rail-footer:empty {
+  display: none;
+}
+
+.sky-rail-feedback-btn {
+  width: 100%;
+  max-width: 68px;
+  min-height: 40px;
+  padding: 4px 4px 3px;
+  margin: 0;
+  display: inline-flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 2px;
+  border-radius: var(--sp-radius-l);
+  border: 1px solid var(--sp-line-gold);
+  background: var(--sp-seal);
+  color: var(--sp-primary-ink);
+  box-shadow: var(--bookmark-open-shadow);
   cursor: pointer;
   transition:
     transform 150ms var(--sp-ease-out-fast, cubic-bezier(0.23, 1, 0.32, 1)),
@@ -523,39 +533,151 @@
     opacity 140ms ease;
 }
 
-.sky-feedback-orb-icon {
-  width: 16px;
-  height: 16px;
-  flex: none;
-  color: var(--sp-seal, var(--sp-gold));
-  pointer-events: none;
-}
-
-.sky-feedback-orb-label {
-  white-space: nowrap;
-  pointer-events: none;
+.sky-rail-feedback-btn.is-active {
+  border-color: var(--sp-gold);
+  background: var(--bookmark-open-face);
+  color: var(--bookmark-open-ink);
+  box-shadow: var(--bookmark-open-shadow);
+  cursor: default;
 }
 
 @media (hover: hover) and (pointer: fine) {
-  .sky-feedback-orb:hover:not(:disabled) {
+  .sky-rail-feedback-btn:hover:not(:disabled) {
     border-color: var(--sp-gold);
-    background: var(--sp-raised-hover);
+    background: color-mix(in srgb, var(--sp-seal) 88%, var(--sp-ink));
+    color: var(--sp-primary-ink);
+    box-shadow: var(--sp-shadow-floating);
     transform: translateY(-1px);
   }
 }
 
-.sky-feedback-orb:active:not(:disabled) {
-  transform: scale(0.97);
+.sky-rail-feedback-btn:active:not(:disabled) {
+  border-color: var(--sp-focus);
+  background: color-mix(in srgb, var(--sp-seal) 82%, var(--sp-ink));
+  box-shadow: none;
+  transform: scale(0.96);
 }
 
-.sky-feedback-orb:focus-visible {
+.sky-rail-feedback-btn:focus-visible {
   outline: 2px solid var(--sp-focus);
   outline-offset: 2px;
 }
 
-.sky-feedback-orb:disabled {
-  opacity: 0.7;
+.sky-rail-feedback-btn:disabled {
+  opacity: 0.72;
   cursor: progress;
+}
+
+.sky-rail-feedback-icon {
+  width: 17px;
+  height: 17px;
+  flex: none;
+  display: block;
+  pointer-events: none;
+}
+
+.sky-rail-feedback-label {
+  display: block;
+  max-width: 100%;
+  font-size: 0.6875rem;
+  font-weight: 600;
+  line-height: 1.15;
+  letter-spacing: 0.01em;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  pointer-events: none;
+}
+
+.sky-rail-feedback-btn:lang(en) .sky-rail-feedback-label {
+  font-size: 0.65rem;
+  letter-spacing: 0;
+}
+
+:root[data-sp-frame="borderless"] .capability-rail-footer {
+  padding: 5px 4px 6px;
+  border-top: 1px solid var(--sp-line);
+  background: var(--sp-paper-deep);
+}
+
+:root[data-sp-frame="borderless"] .sky-rail-feedback-btn {
+  max-width: 100%;
+  min-height: 38px;
+  padding: 4px 3px;
+  border-width: 1px;
+  border-color: var(--sp-line-gold);
+  background: var(--sp-seal);
+  color: var(--sp-primary-ink);
+  box-shadow: none;
+}
+
+:root[data-sp-frame="borderless"] .sky-rail-feedback-btn.is-active {
+  border-color: var(--sp-line-gold);
+  background: var(--sp-paper-raised);
+  color: var(--sp-ink);
+  box-shadow: inset 3px 0 0 var(--sp-selected-bar);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  :root[data-sp-frame="borderless"] .sky-rail-feedback-btn:hover:not(:disabled) {
+    border-color: var(--sp-gold);
+    background: color-mix(in srgb, var(--sp-seal) 88%, var(--sp-ink));
+    color: var(--sp-primary-ink);
+    box-shadow: none;
+    transform: translateY(-1px);
+  }
+}
+
+@media (max-width: 55rem) {
+  .capability-rail-footer {
+    padding: 7px 0.28rem 5px 0.16rem;
+  }
+  .sky-rail-feedback-btn {
+    max-width: 64px;
+    min-height: 42px;
+    padding: 5px 3px 4px;
+    gap: 2px;
+  }
+  .sky-rail-feedback-icon {
+    width: 16px;
+    height: 16px;
+  }
+  .sky-rail-feedback-label {
+    font-size: 0.625rem;
+  }
+  .sky-rail-feedback-btn:lang(en) .sky-rail-feedback-label {
+    font-size: 0.6rem;
+  }
+  :root[data-sp-frame="borderless"] .capability-rail-footer {
+    padding: 6px 4px 7px;
+  }
+  :root[data-sp-frame="borderless"] .sky-rail-feedback-btn {
+    min-height: 40px;
+    padding: 4px 3px;
+  }
+}
+
+@media (max-height: 600px) {
+  .capability-rail-footer {
+    padding-top: 6px;
+    padding-bottom: 4px;
+  }
+  .sky-rail-feedback-btn,
+  :root[data-sp-frame="borderless"] .sky-rail-feedback-btn {
+    min-height: 36px;
+    padding: 4px 3px 3px;
+    gap: 2px;
+  }
+  .sky-rail-feedback-icon {
+    width: 15px;
+    height: 15px;
+  }
+  .sky-rail-feedback-label {
+    font-size: 0.625rem;
+  }
+  :root[data-sp-frame="borderless"] .capability-rail-footer {
+    padding: 5px 4px 6px;
+  }
 }
 
 @container hikoo-fb (max-width: 640px) {
@@ -581,24 +703,26 @@
 @media (prefers-reduced-motion: reduce) {
   .hikoo-fb-pill-btn,
   .hikoo-fb-public-toggle,
-  .sky-feedback-orb {
+  .sky-rail-feedback-btn {
     transition: none;
   }
   .hikoo-fb-pill-btn:active,
-  .sky-feedback-orb:hover:not(:disabled),
-  .sky-feedback-orb:active:not(:disabled) {
+  .sky-rail-feedback-btn:hover:not(:disabled),
+  .sky-rail-feedback-btn:active:not(:disabled),
+  :root[data-sp-frame="borderless"] .sky-rail-feedback-btn:hover:not(:disabled) {
     transform: none;
   }
 }
 
 :root[data-sp-reduced-motion="true"] .hikoo-fb-pill-btn,
 :root[data-sp-reduced-motion="true"] .hikoo-fb-public-toggle,
-:root[data-sp-reduced-motion="true"] .sky-feedback-orb {
+:root[data-sp-reduced-motion="true"] .sky-rail-feedback-btn {
   transition: none;
 }
 
 :root[data-sp-reduced-motion="true"] .hikoo-fb-pill-btn:active,
-:root[data-sp-reduced-motion="true"] .sky-feedback-orb:hover:not(:disabled),
-:root[data-sp-reduced-motion="true"] .sky-feedback-orb:active:not(:disabled) {
+:root[data-sp-reduced-motion="true"] .sky-rail-feedback-btn:hover:not(:disabled),
+:root[data-sp-reduced-motion="true"] .sky-rail-feedback-btn:active:not(:disabled),
+:root[data-sp-reduced-motion="true"][data-sp-frame="borderless"] .sky-rail-feedback-btn:hover:not(:disabled) {
   transform: none;
 }

@@ -536,6 +536,11 @@
   margin: 0;
   font-weight: 600;
   color: var(--sp-ink);
+  overflow-wrap: anywhere;
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
 }
 
 .sp-toast-text {
@@ -543,6 +548,14 @@
   color: var(--sp-ink);
   font-size: var(--sp-text-meta);
   overflow-wrap: anywhere;
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 3;
+  overflow: hidden;
+}
+
+.sp-toast[data-tone="error"] .sp-toast-text {
+  -webkit-line-clamp: 5;
 }
 
 .sp-toast-actions {

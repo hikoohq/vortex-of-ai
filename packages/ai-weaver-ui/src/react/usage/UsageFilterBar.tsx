@@ -21,6 +21,7 @@ import {
 
 export interface UsageFilterBarValues {
   workspace: string;
+  secretary?: string;
   member: string;
   identity: string;
   account: string;
@@ -46,7 +47,7 @@ export function buildUsageFilterOptions(
 
   const buildWorkspaces = (): SelectOptionItem[] => {
     const seen = new Set<string>();
-    const opts: SelectOptionItem[] = [{ value: "", label: tr("shared.usage.filter.allWorkspaces", "全部项目组") }];
+    const opts: SelectOptionItem[] = [{ value: "", label: tr("shared.usage.filter.allWorkspaces", "全部项目组 / 工作区") }];
     let hasUnattributed = false;
     for (const item of facets?.workspaces ?? []) {
       const value = encodeWorkspaceFilterValue(item);
@@ -70,6 +71,31 @@ export function buildUsageFilterOptions(
       opts.push({ value: values.workspace, label: decoded.workspaceId ?? decoded.workspacePath ?? values.workspace });
     }
     if (hasUnattributed || values.workspace === UNATTRIBUTED_SENTINEL) {
+      opts.push({ value: UNATTRIBUTED_SENTINEL, label: unattrLabel });
+    }
+    return opts;
+  };
+
+  const buildSecretaries = (): SelectOptionItem[] => {
+    const seen = new Set<string>();
+    const opts: SelectOptionItem[] = [{ value: "", label: tr("shared.usage.filter.allSecretaries", "全部秘书") }];
+    const currentSec = values.secretary ?? "";
+    let hasUnattributed = false;
+    for (const item of facets?.secretaries ?? []) {
+      if (!item.secretaryId || item.secretaryId === UNATTRIBUTED_SENTINEL) {
+        hasUnattributed = true;
+        continue;
+      }
+      if (seen.has(item.secretaryId)) continue;
+      seen.add(item.secretaryId);
+      const label = item.secretaryName || item.secretaryId;
+      const description = item.secretaryId !== label ? item.secretaryId : undefined;
+      opts.push({ value: item.secretaryId, label, ...(description ? { description } : {}) });
+    }
+    if (currentSec && currentSec !== UNATTRIBUTED_SENTINEL && !seen.has(currentSec)) {
+      opts.push({ value: currentSec, label: currentSec });
+    }
+    if (hasUnattributed || currentSec === UNATTRIBUTED_SENTINEL) {
       opts.push({ value: UNATTRIBUTED_SENTINEL, label: unattrLabel });
     }
     return opts;
@@ -187,6 +213,7 @@ export function buildUsageFilterOptions(
 
   return {
     workspaces: buildWorkspaces(),
+    secretaries: buildSecretaries(),
     members: buildMembers(),
     identities: buildIdentities(),
     accounts: buildAccounts(),
@@ -206,8 +233,16 @@ export function buildActiveFilterChips(
     const opt = options.workspaces.find((o) => o.value === values.workspace);
     chips.push({
       key: "workspace",
-      label: tr("shared.usage.filter.chipWorkspace", "项目组：{name}", { name: opt?.label ?? values.workspace }),
+      label: tr("shared.usage.filter.chipWorkspace", "项目组 / 工作区：{name}", { name: opt?.label ?? values.workspace }),
       onClear: () => onClearField("workspace"),
+    });
+  }
+  if (values.secretary) {
+    const opt = options.secretaries.find((o) => o.value === values.secretary);
+    chips.push({
+      key: "secretary",
+      label: tr("shared.usage.filter.chipSecretary", "秘书：{name}", { name: opt?.label ?? values.secretary }),
+      onClear: () => onClearField("secretary"),
     });
   }
   if (values.member) {
@@ -262,17 +297,26 @@ export function UsageFilterBar({
 }: UsageFilterBarProps) {
   const locale = useUiLocale();
   const visibleFields = fields ?? getUsagePerspectiveConfig(perspective).filterFields;
-  const options = useMemo(() => buildUsageFilterOptions(facets, values), [facets, locale, values]);
+  const options = useMemo(
+    () => buildUsageFilterOptions(facets, values),
+    [facets, locale, values],
+  );
 
   const fieldMeta: Record<
     UsageFilterField,
     { label: string; value: string; options: SelectOptionItem[]; onSelect: (next: string) => void }
   > = {
     workspace: {
-      label: tr("shared.usage.filter.workspaceLabel", "项目组"),
+      label: tr("shared.usage.filter.workspaceLabel", "项目组 / 工作区"),
       value: values.workspace,
       options: options.workspaces,
       onSelect: (workspace) => onChange({ workspace }),
+    },
+    secretary: {
+      label: tr("shared.usage.filter.secretaryLabel", "秘书"),
+      value: values.secretary ?? "",
+      options: options.secretaries,
+      onSelect: (secretary) => onChange({ secretary }),
     },
     member: {
       label: tr("shared.usage.filter.memberLabel", "成员"),

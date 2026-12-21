@@ -106,6 +106,20 @@ test("fixed and pooled sessions use the native Codex login without changing its 
   const refresh = (scopeId: string) => core<QuotaGetResult>("quota.refresh", { scope: "account", scopeId });
   assert.equal((await refresh(nativeId)).snapshot?.accountFingerprint, nativeFingerprint);
   assert.equal(offline.mock.calls[0].arguments[0].environment, undefined);
+  assert.equal((await refresh(accountId)).snapshot?.accountFingerprint, managedFingerprint);
+  assert.equal(offline.mock.calls[1].arguments[0].entryPath, f.entryPath);
+  assert.equal(offline.mock.calls[1].arguments[0].environment?.configDir, managedDir);
+  const cachedStatus = await core<HarnessAccountAuthStatusResult>(method("auth.status"), account);
+  assert.equal(cachedStatus.state, "logged-out");
+  const refreshPool = (auto: boolean) => core<HarnessAccountPoolRefreshResult>(method("pool.refresh"), { targetId, auto });
+  const managedReads = () => offline.mock.calls.filter(({ arguments: [options] }) => options.environment?.configDir === managedDir);
+  const automatic = await refreshPool(true);
+  assert.equal(automatic.results.some(row => row.accountId === accountId), false);
+  assert.equal(managedReads().length, 1);
+  const manual = await refreshPool(false);
+  assert.equal(manual.results.find(row => row.accountId === accountId)?.snapshot?.accountFingerprint, managedFingerprint);
+  assert.equal(managedReads().length, 2);
+  assert.equal(managedReads()[1].arguments[0].entryPath, f.entryPath);
   const status = (accountId: string) => core<HarnessAccountAuthStatusResult>(method("auth.status"), { accountId, harnessId: "local", refresh: true });
   assert.equal((await status(nativeId)).accountFingerprint, nativeFingerprint);
   assert.equal(login.mock.calls[0].arguments[0].environment.configDir, nativeDir);
@@ -170,6 +184,27 @@ test("fixed and pooled sessions use the native Codex login without changing its 
   assert.deepEqual([authLogout.mock.callCount(), authStart.mock.callCount()], [0, 0]);
   await assert.rejects(lstat(join(privateRoot, "harness-accounts", targetId, nativeId)), { code: "ENOENT" });
   assert.deepEqual({ bytes: await readFile(authFile), mtimeMs: (await lstat(authFile)).mtimeMs }, original);
+});
+
+test("manual account quota restores a missing managed profile before probing", async t => {
+  const f = await setupSessions(t);
+  await f.confirm();
+  await f.core(method("create"), { id: accountId, targetId: f.adapter.targetId, label: "Work" });
+  const configDir = join(f.privateRoot, "harness-accounts", f.adapter.targetId, accountId);
+  await rm(configDir, { recursive: true });
+  const read = t.mock.fn(async (_options: HarnessReadQuotaOptions): Promise<HarnessQuotaUpdate> => ({
+    source: "adapter-query", state: "ok", remaining: 42, checkedAt: new Date().toISOString(),
+  }));
+  Object.assign(f.adapter, { readQuotaOffline: read });
+  const refresh = (auto: boolean) => f.core<QuotaGetResult>("quota.refresh", { scope: "account", scopeId: accountId, auto });
+  assert.deepEqual(await refresh(true), { snapshot: null });
+  assert.equal(read.mock.callCount(), 0);
+  await assert.rejects(lstat(configDir), { code: "ENOENT" });
+  assert.equal((await refresh(false)).snapshot?.remaining, 42);
+  const { entryPath, environment } = read.mock.calls[0].arguments[0];
+  assert.deepEqual([entryPath, environment?.configDir], [f.entryPath, configDir]);
+  assert.equal((await lstat(configDir)).isDirectory(), true);
+  assert.equal(f.adapter.opened.length, 0);
 });
 
 test("native member pools share login and continue history in the existing member directory", async t => {
@@ -475,7 +510,8 @@ test("pool refresh bounds concurrency and preserves results when a slot fails", 
   assert.equal(peak, 3);
   const nativeId = nativeHarnessAccountId(targetId);
   assert.deepEqual(result.results.map(row => [row.accountId, row.snapshot?.state, row.error]),
-    [[nativeId, "ok", undefined], ["one", "ok", undefined], ["two", "ok", undefined], ["three", "ok", undefined], ["four", undefined, "FAILED_PRECONDITION"]]);
+    [[nativeId, "ok", undefined], ["one", "ok", undefined], ["two", "ok", undefined], ["three", "ok", undefined],
+      ["four", undefined, "FAILED_PRECONDITION"], ["signed-out", "ok", undefined]]);
   assert.equal(result.pool.selectedAccountId, nativeId);
   assert.ok(JSON.parse(await readFile(registry, "utf8")).some((row: { id: string }) => row.id === "four"));
 });

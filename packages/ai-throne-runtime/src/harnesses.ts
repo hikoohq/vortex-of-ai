@@ -1,5 +1,6 @@
 import { constants } from "node:fs";
 import { access, lstat, realpath, stat } from "node:fs/promises";
+import { homedir } from "node:os";
 import { extname, isAbsolute, join, resolve } from "node:path";
 import { DETAIL_CODES, alreadyExists, disambiguateHarnessInstallations, failedPrecondition, invalidArgument, isVortexError,
   mergeHarnessCapabilities, notFound, registeredHarnessDisplayNames, type UnifiedQuotaSnapshot } from "@hikoo-core/ai-law-contracts";
@@ -74,9 +75,9 @@ async function registrations(catalog: Catalog) {
 }
 
 async function validateEntryPath(path: string): Promise<void> {
-  if (!isAbsolute(path)) throw invalidArgument("Harness 入口路径必须为绝对路径。");
+  if (!isAbsolute(path)) throw invalidArgument("Harness 入口路径必须为绝对路径。", { code: DETAIL_CODES.HARNESS_ENTRY_RELATIVE });
   const info = await stat(path).catch((error: unknown) => {
-    if (absent(error)) throw invalidArgument("找不到指定的 Harness 入口路径，请检查路径是否正确。");
+    if (absent(error)) throw invalidArgument("找不到指定的 Harness 入口路径，请检查路径是否正确。", { code: DETAIL_CODES.HARNESS_ENTRY_NOT_FOUND });
     throw invalidArgument(`无法访问 Harness 入口路径：${String(error)}`);
   });
   if (info.isDirectory() && process.platform === "darwin" && extname(path).toLowerCase() === ".app") return;
@@ -263,7 +264,9 @@ export class Harnesses {
       const catalog = await readCatalog(this.home, ["harness", "identity"]);
       const identities = await readIdentityReferences(this.home, catalog);
       const { targetId } = input;
-      const entryPath = input.expectedResolvedEntry === undefined ? input.entryPath.trim() : input.entryPath;
+      const path = input.expectedResolvedEntry === undefined ? input.entryPath.trim() : input.entryPath;
+      const entryPath = path.startsWith("~/") || (process.platform === "win32" && path.startsWith("~\\"))
+        ? join(homedir(), path.slice(2)) : path;
       await validateEntryPath(entryPath);
       const existing = input.id === undefined
         ? (await registrations(catalog)).get(targetId + "\0" + await normalizedEntry(entryPath)) : undefined;

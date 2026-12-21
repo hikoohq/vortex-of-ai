@@ -267,13 +267,14 @@ export function CatalogView({
     guideTriggerWrapRef.current?.querySelector<HTMLButtonElement>("button")?.focus();
   }, []);
 
-  const handleSuppressAutoOpen = useCallback(() => {
-    const next: StoredOnboardingState = { ...storedOnboarding, suppressAutoOpen: true, version: 3 };
-    writeStoredOnboarding(next);
-    setStoredOnboarding(next);
-    setManualOpen(false);
-    guideTriggerWrapRef.current?.querySelector<HTMLButtonElement>("button")?.focus();
-  }, [storedOnboarding]);
+  const handleSetSuppressAutoOpen = useCallback(
+    (suppress: boolean) => {
+      const next: StoredOnboardingState = { ...storedOnboarding, suppressAutoOpen: suppress, version: 3 };
+      writeStoredOnboarding(next);
+      setStoredOnboarding(next);
+    },
+    [storedOnboarding],
+  );
 
   // Viewport-centered modal overlay wired into shared dialogStack:
   // locks background inert, focuses inside modal on open, traps Tab/Shift+Tab, and handles top-layer Escape + focus restore.
@@ -428,7 +429,7 @@ export function CatalogView({
                   installedAdapterCount={installedAdapterCount}
                   installedPageIds={installedPageIds}
                   onDismiss={handleDismissWizard}
-                  onSuppressAutoOpen={handleSuppressAutoOpen}
+                  onSetSuppressAutoOpen={handleSetSuppressAutoOpen}
                   onCompleteAndNavigate={handleCompleteAndNavigate}
                   onHarnessesChanged={handleHarnessesChanged}
                   onOpenPathManager={handleOpenPathManager}
@@ -495,14 +496,16 @@ export function CatalogView({
                   }}
                 >
                   <span className="hikoo-codex-frame">
-                    <span className="hikoo-codex-index" aria-hidden="true">
-                      {String(item.serial).padStart(2, "0")}
-                    </span>
-                    {item.comingSoon && (
-                      <span className="hikoo-codex-coming-soon-badge">
-                        {tr("sky.catalog.comingSoonBadge", "即将上线")}
+                    <span className="hikoo-codex-frame-head">
+                      <span className="hikoo-codex-index" aria-hidden="true">
+                        {String(item.serial).padStart(2, "0")}
                       </span>
-                    )}
+                      {item.comingSoon && (
+                        <span className="hikoo-codex-coming-soon-badge">
+                          {tr("sky.catalog.comingSoonBadge", "即将上线")}
+                        </span>
+                      )}
+                    </span>
                     {!item.comingSoon && item.badge && (
                       <span className="hikoo-codex-badge" aria-label={tr("sky.catalog.needsAttention", "有异常需要处理")}>
                         {item.badge}
@@ -516,8 +519,8 @@ export function CatalogView({
                     />
                   </span>
                   <span className="hikoo-codex-meta">
-                    <strong className="hikoo-codex-name">{item.tileTitle}</strong>
-                    <span className="hikoo-codex-sub">{item.subtitle}</span>
+                    <strong className="hikoo-codex-name" title={item.tileTitle}>{item.tileTitle}</strong>
+                    <span className="hikoo-codex-sub" title={item.subtitle}>{item.subtitle}</span>
                   </span>
                 </button>
                 {item.canStandalone && item.standaloneTarget && (

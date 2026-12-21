@@ -104,7 +104,7 @@ async function produceDraft(
   const body = draft.replace(/^\x60{3}(?:markdown|md)?[ \t]*\r?\n([\s\S]*?)\r?\n\x60{3}$/i, "$1")
     .replace(/^---[ \t]*\r?\n[\s\S]*?\r?\n---[ \t]*\r?\n/, "").trim();
   if (!body) throw failedPrecondition("Historian did not return Markdown content.");
-  const title = /^#[ \t]+([^\r\n]+)/m.exec(body)?.[1].trim() || request.topic?.trim() || "忆庭纪要";
+  const title = /^#[ \t]+([^\r\n]+)/m.exec(body)?.[1].trim() || request.topic?.trim() || "知识纪要";
   const fileName = Array.from(title.replace(/[^\p{L}\p{N} ._-]+/gu, "-").trim()).slice(0, 80).join("")
     .replace(/^[. ]+|[. ]+$/g, "");
   const providers = [...new Set(request.sources.flatMap((source) => source.provider ? [source.provider] : []))];

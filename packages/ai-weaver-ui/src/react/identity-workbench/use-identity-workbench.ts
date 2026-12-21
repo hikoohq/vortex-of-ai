@@ -152,13 +152,15 @@ function consumeSelfToken(map: Map<string, number[]>, key: string): boolean {
 
 export function selectBatchRefreshQuotaScopes(input: {
   gateways: readonly Pick<IdentityGatewaySummary, "id" | "entryKind">[];
-  accounts: readonly Pick<HarnessAccountSummary, "id" | "targetId" | "enabled" | "lastAuthState" | "quota">[];
+  accounts: readonly Pick<HarnessAccountSummary, "id" | "targetId" | "enabled" | "isNative" | "lastAuthState" | "quota">[];
   harnesses: readonly Pick<HarnessEntry, "id" | "targetId" | "available" | "quota">[];
   gatewayQuotasById: ReadonlyMap<string, UnifiedQuotaSnapshot>;
   harnessQuotasById: ReadonlyMap<string, UnifiedQuotaSnapshot>;
   adaptersByTarget: ReadonlyMap<string, Parameters<typeof resolveHarnessAutoRefreshTier>[0]>;
   adapterCapabilities: Record<string, Parameters<typeof resolveHarnessAutoRefreshTier>[0]>;
+  mode?: "manual" | "auto";
 }): { gatewayIds: string[]; accountIds: string[]; harnessIds: string[] } {
+  const isAuto = input.mode === "auto";
   const gatewayIds = input.gateways
     .filter(
       (gw) =>
@@ -171,7 +173,9 @@ export function selectBatchRefreshQuotaScopes(input: {
     .filter(
       (acc) =>
         acc.enabled !== false &&
-        acc.lastAuthState !== "logged-out" &&
+        (isAuto
+          ? acc.lastAuthState !== "logged-out"
+          : acc.isNative !== true || acc.lastAuthState !== "logged-out") &&
         acc.quota?.state !== "unsupported" &&
         resolveHarnessAutoRefreshTier(
           input.adaptersByTarget.get(acc.targetId) ?? input.adapterCapabilities[acc.targetId],
@@ -1259,11 +1263,30 @@ export function useIdentityWorkbenchController(options: {
     [accounts, autoQuota, bridge, gatewayQuotasById, harnessQuotasById, harnesses],
   );
 
+  const batchRefreshScopes = useMemo(
+    () =>
+      selectBatchRefreshQuotaScopes({
+        gateways,
+        accounts,
+        harnesses,
+        gatewayQuotasById,
+        harnessQuotasById,
+        adaptersByTarget,
+        adapterCapabilities,
+        mode: "manual",
+      }),
+    [accounts, adapterCapabilities, adaptersByTarget, gatewayQuotasById, gateways, harnessQuotasById, harnesses],
+  );
+  const hasBatchRefreshTargets =
+    batchRefreshScopes.gatewayIds.length > 0 ||
+    batchRefreshScopes.accountIds.length > 0 ||
+    batchRefreshScopes.harnessIds.length > 0;
+
   const refreshAllSupportedQuotas = useCallback(async (): Promise<void> => {
     if (!bridge || refreshingAllQuotas) return;
     setRefreshingAllQuotas(true);
     try {
-      // Explicit user click; refreshes supported gateways & enabled logged-in adapters immediately.
+      // Explicit user click; refreshes supported gateways & enabled managed/logged-in accounts & adapters immediately.
       const { gatewayIds, accountIds, harnessIds } = selectBatchRefreshQuotaScopes({
         gateways,
         accounts,
@@ -1272,6 +1295,7 @@ export function useIdentityWorkbenchController(options: {
         harnessQuotasById,
         adaptersByTarget,
         adapterCapabilities,
+        mode: "manual",
       });
 
       const tasks: Promise<unknown>[] = [];
@@ -1575,6 +1599,7 @@ export function useIdentityWorkbenchController(options: {
     refreshQuotaScope,
     refreshAccountPool,
     refreshAllSupportedQuotas,
+    hasBatchRefreshTargets,
     refreshAccountStatus,
     openDesktopForRef,
     openBrowserForIdentity,

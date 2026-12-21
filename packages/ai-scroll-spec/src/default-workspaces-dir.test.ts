@@ -37,6 +37,27 @@ test("default workspace directory rejects unsafe paths, including symlink target
   await assert.rejects(stat(base), { code: "ENOENT" });
 });
 
+test("default workspace directory requires the nearest existing directory to be writable", {
+  skip: process.platform === "win32" || process.getuid?.() === 0,
+}, async t => {
+  const { userHome, home, base } = await fixture(t);
+  const writable = join(base, "writable");
+  await mkdir(writable, { recursive: true });
+  await chmod(base, 0o500);
+  try {
+    const error = { code: "INVALID_ARGUMENT", details: {
+      code: DETAIL_CODES.DEFAULT_WORKSPACES_DIR_INVALID, reason: "parent_not_writable",
+    } };
+    await assert.rejects(validateDefaultWorkspacesDirSetting(base, home, userHome), error);
+    await assert.rejects(validateDefaultWorkspacesDir(join(base, "missing", "nested"), home, userHome), error);
+    const virtualHome = join(writable, "account");
+    assert.equal(await validateDefaultWorkspacesDir("~/hikoo-workspaces", join(virtualHome, ".hikoo"), virtualHome),
+      join(virtualHome, "hikoo-workspaces"));
+  } finally {
+    await chmod(base, 0o700);
+  }
+});
+
 test("workspace directory preferences normalize the implicit default through a home-directory alias", async t => {
   const { userHome } = await fixture(t);
   const account = join(userHome, "account"), alias = join(userHome, "alias");

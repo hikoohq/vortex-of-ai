@@ -21,7 +21,7 @@ interface FeedbackViewTestProps {
   active: boolean;
   lastOriginPageId: FeedbackDiagnostics["origin_page_id"];
   draftRef: { current: unknown };
-  prefill: { seq: number; payload: FeedbackPrefillPayload } | null;
+  prefill: { seq: number; payload: FeedbackPrefillPayload; mode?: "append" | "cross-page" } | null;
   onConsumePrefill: (seq: number) => void;
   onRecapturePreviousPage: () => Promise<void>;
   onReturnPreviousPage: () => void;
@@ -29,6 +29,8 @@ interface FeedbackViewTestProps {
 
 interface LoadedFeedbackViewModule {
   FeedbackView: ComponentType<FeedbackViewTestProps>;
+  countFeedbackCodepoints: (value: string) => number;
+  deduplicateAttachmentName: (name: string, existingNames: ReadonlySet<string>) => string;
   SKY_MESSAGES: MessageBundle;
   registerSkyI18n: () => void;
 }
@@ -36,7 +38,9 @@ interface LoadedFeedbackViewModule {
 let loadedPromise: Promise<LoadedFeedbackViewModule> | undefined;
 
 function loadModule(): Promise<LoadedFeedbackViewModule> {
-  return loadedPromise ??= loadFeedbackUi('export { FeedbackView } from "./FeedbackView.tsx";');
+  return loadedPromise ??= loadFeedbackUi(
+    'export { FeedbackView, countFeedbackCodepoints, deduplicateAttachmentName } from "./FeedbackView.tsx";',
+  );
 }
 
 const sampleDiag: FeedbackDiagnostics = {
@@ -712,7 +716,7 @@ describe("FeedbackView dual-track privacy notice, public Issue opt-in, and recei
       } } });
       const emptyShots = container.findAll(el => el.classList.contains("hikoo-fb-shots-empty"))[0];
       assert.ok(emptyShots);
-      assert.match(emptyShots.textContent, /重新截取上一页.*添加本地图片/);
+      assert.match(emptyShots.textContent, /截取上一页.*添加本地图片/);
       assert.doesNotMatch(emptyShots.textContent, /右下角/);
       assert.match(container.textContent, /自动截图未捕获到画面.*自动截图超时/);
       assert.doesNotMatch(container.textContent, /截图已降级保留/);
@@ -790,5 +794,267 @@ describe("FeedbackView dual-track privacy notice, public Issue opt-in, and recei
         "handleResetForm must reset publishPublicIssue to true",
       );
     });
+  });
+
+  it("#38/#39/#45: validates codepoint counting, filename deduplication, no UTF-16 maxLength, and dirty cross-page prefill choice", async () => {
+    const { countFeedbackCodepoints, deduplicateAttachmentName } = await loadModule();
+    assert.equal(countFeedbackCodepoints("😀😀😀"), 3, "surrogate pairs count as 1 codepoint each");
+    assert.equal(deduplicateAttachmentName("screenshot.webp", new Set(["screenshot.webp"])), "screenshot-2.webp");
+    assert.equal(
+      deduplicateAttachmentName("screenshot.webp", new Set(["screenshot.webp", "screenshot-2.webp"])),
+      "screenshot-3.webp",
+    );
+
+    const { bridge } = makeFeedbackBridge({ locale: "zh-CN" });
+    await withFeedbackView(bridge, async ({ container, render }) => {
+      await render();
+      const textarea = findTextarea(container);
+      assert.equal(textarea.getAttribute("maxLength"), null, "#45: description textarea must not impose UTF-16 maxLength");
+      assert.equal(textarea.getAttribute("maxlength"), null);
+      const contactInput = container.findAll(
+        (el) =>
+          el.tagName === "INPUT" &&
+          (el.getAttribute("type") === "text" || (el as unknown as { type?: string }).type === "text"),
+      )[0];
+      assert.ok(contactInput);
+      assert.equal(contactInput.getAttribute("maxLength"), null, "#45: contact input must not impose UTF-16 maxLength");
+
+      // #45: 129 emoji codepoints show live error and preserve full input
+      const onContactChange = getReactProps(contactInput)?.onChange as (e: { target: { value: string } }) => void;
+      await act(async () => {
+        onContactChange({ target: { value: "😀".repeat(129) } });
+        await flushMicrotasks();
+      });
+      assert.match(container.textContent, /129 \/ 128/);
+
+      // #39: cross-page prefill when draft is dirty shows start-new / merge / ignore choice instead of overwriting
+      await render({
+        prefill: {
+          seq: 9,
+          mode: "cross-page",
+          payload: {
+            originPageId: "market",
+            capture: {
+              capturedAt: "2026-12-21T00:00:00Z",
+              originPageId: "market",
+              viewport: { width: 1, height: 1 },
+              shell: null,
+              embedded: null,
+              degraded: false,
+            },
+          },
+        },
+      });
+      assert.match(container.textContent, /当前有未提交的反馈草稿/);
+      assert.ok(container.findAll((el) => el.getAttribute("data-action") === "feedback-prefill-start-new")[0]);
+      assert.ok(container.findAll((el) => el.getAttribute("data-action") === "feedback-prefill-merge")[0]);
+      assert.ok(container.findAll((el) => el.getAttribute("data-action") === "feedback-prefill-ignore")[0]);
+
+      // Ignoring preserves original draft text
+      await clickFeedbackButton(container, /^忽略本次截图$/);
+      assert.equal(findTextarea(container).value, "已有未提交草稿内容超过十个字");
+      assert.doesNotMatch(container.textContent, /当前有未提交的反馈草稿/);
+    }, {
+      description: "已有未提交草稿内容超过十个字",
+      originPageId: "settings",
+      includeDiagnostics: false,
+    });
+  });
+
+  it("#38/#39: real screenshot merge updates unredacted notice & idempotency key, guards 4-shot limit, and drops stale async captures across draft epochs", async () => {
+    const g = globalThis as Record<string, unknown>;
+    const hadImage = "Image" in g;
+    const prevImage = g.Image;
+    const pendingImages = new Map<string, Array<() => void>>();
+
+    class MockImage {
+      naturalWidth = 10;
+      naturalHeight = 10;
+      onload?: () => void;
+      onerror?: () => void;
+      set src(url: string) {
+        const waiters = pendingImages.get(url);
+        if (waiters) {
+          waiters.push(() => this.onload?.());
+          return;
+        }
+        queueMicrotask(() => this.onload?.());
+      }
+    }
+
+    const patchCanvas = (doc: FakeDom["document"]) => {
+      const origCreate = doc.createElement.bind(doc);
+      doc.createElement = ((tag: string) => {
+        if (tag.toLowerCase() === "canvas") {
+          return {
+            width: 0,
+            height: 0,
+            getContext: () => ({ drawImage() {}, fillRect() {} }),
+            toDataURL: () => `data:image/png;base64,${pixel.toString("base64")}`,
+          } as unknown as FakeElement;
+        }
+        return origCreate(tag);
+      }) as typeof doc.createElement;
+    };
+
+    const makeCapture = (originPageId: FeedbackDiagnostics["origin_page_id"], marker: string) => ({
+      capturedAt: "2026-12-21T01:00:00Z",
+      originPageId,
+      viewport: { width: 10, height: 10 },
+      shell: { dataUrl: `data:image/png;base64,${marker}`, width: 10, height: 10 },
+      embedded: null,
+      degraded: false,
+    });
+
+    const installMockImage = () => {
+      g.Image = MockImage;
+    };
+
+    try {
+      // 1) Merge real unredacted screenshot onto an existing redacted draft + in-flight submit protection
+      let resolveSubmit!: (val: FeedbackSubmitResult) => void;
+      const submitDeferred = new Promise<FeedbackSubmitResult>((r) => { resolveSubmit = r; });
+      const { bridge, submittedPayloads } = makeFeedbackBridge({
+        locale: "zh-CN",
+        submitResponse: submitDeferred,
+      });
+
+      await withFeedbackView(bridge, async ({ container, document, render }) => {
+        installMockImage();
+        patchCanvas(document);
+        await render();
+
+        // Start a submit before merging so draftVersionRef captures pre-merge version
+        await clickFeedbackButton(container, /^提交反馈$/);
+        assert.equal(submittedPayloads.length, 1);
+        const keyBeforeMerge = submittedPayloads[0]!.idempotencyKey;
+
+        // Cross-page capture arrives while submit is in flight
+        await render({
+          prefill: {
+            seq: 21,
+            mode: "cross-page",
+            payload: { originPageId: "market", capture: makeCapture("market", "MERGE_SHOT") },
+          },
+        });
+        await act(async () => { await flushMicrotasks(8); });
+
+        await clickFeedbackButton(container, /^合并并追加截图$/);
+        await act(async () => { await flushMicrotasks(6); });
+
+        // Must have 2 shots (original redacted + new unredacted) and show unredacted append warning
+        const cards = container.findAll((el) => el.className.includes("hikoo-fb-shot-card"));
+        assert.equal(cards.length, 2, "merge must append new screenshot after existing redacted screenshot");
+        assert.match(cards[0]!.textContent, /已打码/);
+        assert.doesNotMatch(cards[1]!.textContent, /已打码/);
+        assert.match(container.textContent, /新追加的截图尚未打码/);
+
+        // Resolving the earlier in-flight submit must NOT wipe the merged screenshot (draftVersion advanced)
+        await act(async () => {
+          resolveSubmit({
+            ok: true,
+            id: "fb-merge-1",
+            ticket_no: "FB-MERGE-001",
+            status: "received",
+            attachments_count: 1,
+            created_at: "2026-12-21T01:00:00Z",
+          });
+          await flushMicrotasks(8);
+        });
+        assert.equal(
+          container.findAll((el) => el.className.includes("hikoo-fb-shot-card")).length,
+          2,
+          "earlier submit receipt must not clear screenshot merged after submit started",
+        );
+
+        // Next submit must use a fresh idempotencyKey
+        await clickFeedbackButton(container, /^提交反馈$/);
+        assert.equal(submittedPayloads.length, 2);
+        assert.notEqual(submittedPayloads[1]!.idempotencyKey, keyBeforeMerge, "merge must advance idempotency key");
+      }, {
+        description: "已有已打码截图和描述内容的草稿",
+        originPageId: "settings",
+        includeDiagnostics: false,
+        attachments: [
+          { ...pngAttachment("redacted-1.png"), id: "r1", width: 10, height: 10, byteSize: pixel.length, redacted: true },
+        ],
+      });
+
+      // 2) Full 4-shot guard: merge button is disabled instead of silently dropping the 5th capture
+      const { bridge: fullBridge } = makeFeedbackBridge({ locale: "zh-CN" });
+      await withFeedbackView(fullBridge, async ({ container, document, render }) => {
+        installMockImage();
+        patchCanvas(document);
+        await render();
+        await render({
+          prefill: {
+            seq: 31,
+            mode: "cross-page",
+            payload: { originPageId: "market", capture: makeCapture("market", "FIFTH_SHOT") },
+          },
+        });
+        await act(async () => { await flushMicrotasks(8); });
+        const mergeBtn = container.findAll((el) => el.getAttribute("data-action") === "feedback-prefill-merge")[0];
+        assert.ok(mergeBtn);
+        assert.equal(mergeBtn.disabled, true, "merge button must be disabled when draft already has 4 screenshots");
+        assert.match(container.textContent, /当前有未提交的反馈草稿/);
+      }, {
+        description: "四张截图已满的未提交反馈草稿",
+        originPageId: "settings",
+        includeDiagnostics: false,
+        attachments: [1, 2, 3, 4].map((n) => ({
+          ...pngAttachment(`shot-${n}.png`),
+          id: `s-${n}`,
+          width: 10,
+          height: 10,
+          byteSize: pixel.length,
+        })),
+      });
+
+      // 3) Out-of-order async capture across draft epochs: slow Page A capture must not contaminate fresh Page B draft
+      const { bridge: epochBridge } = makeFeedbackBridge({ locale: "zh-CN" });
+      const slowUrl = "data:image/png;base64,SLOW_PAGE_A";
+      const slowWaiters: Array<() => void> = [];
+      pendingImages.set(slowUrl, slowWaiters);
+      await withFeedbackView(epochBridge, async ({ container, document, render }) => {
+        installMockImage();
+        patchCanvas(document);
+        await render({
+          prefill: {
+            seq: 41,
+            mode: "cross-page",
+            payload: { originPageId: "settings", capture: makeCapture("settings", "SLOW_PAGE_A") },
+          },
+        });
+        await act(async () => { await flushMicrotasks(4); });
+        assert.equal(slowWaiters.length, 1, "expected slow Page A image load pending");
+
+        // Start a fresh capture from Page B while Page A decode is still pending
+        await render({
+          prefill: {
+            seq: 42,
+            mode: "cross-page",
+            payload: { originPageId: "market", capture: makeCapture("market", "FAST_PAGE_B") },
+          },
+        });
+        await act(async () => { await flushMicrotasks(8); });
+        assert.equal(container.findAll((el) => el.className.includes("hikoo-fb-shot-card")).length, 1);
+
+        // Now resolve the late Page A capture -> draftEpochRef must discard it
+        await act(async () => {
+          for (const wake of slowWaiters) wake();
+          await flushMicrotasks(8);
+        });
+        assert.equal(
+          container.findAll((el) => el.className.includes("hikoo-fb-shot-card")).length,
+          1,
+          "late async capture from prior draft epoch must never contaminate the new draft",
+        );
+      });
+    } finally {
+      pendingImages.clear();
+      if (hadImage) g.Image = prevImage;
+      else delete g.Image;
+    }
   });
 });

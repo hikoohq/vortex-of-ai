@@ -81,7 +81,7 @@ export type UnifiedUsageEntrySource = "gateway" | "account-pool" | "native";
 export type UnifiedUsageSourceFilter = "all" | UnifiedUsageEntrySource;
 export type UnifiedUsageRowSource = UnifiedUsageEntrySource | "mixed";
 export type UnifiedUsageRange = RuntimeUsageRange | "24h" | "custom";
-export type UnifiedUsageGroupBy = "workspace" | "member" | "identity" | "account" | "target" | "model"
+export type UnifiedUsageGroupBy = "workspace" | "member" | "secretary" | "identity" | "account" | "target" | "model"
   | "source" | "provider" | "group" | "external-key" | "date" | "detail";
 export type UnifiedUsagePriceSource = "custom" | "ollama-free" | "default" | "native" | "unpriced" | "subscription" | "mixed";
 export type UnifiedUsageErrorKind = "429" | "5xx" | "timeout" | "network" | "other";
@@ -136,6 +136,7 @@ export interface UnifiedUsageTotals extends RuntimeUsageTotals {
 interface UnifiedUsageAttribution extends UnifiedUsageFilters {
   workspaceName?: string;
   memberName?: string;
+  secretaryName?: string;
   identityName?: string;
   accountLabel?: string;
   externalKeyName?: string;
@@ -181,6 +182,7 @@ export interface UnifiedUsageHeatmapCell {
 export interface UnifiedUsageFacets {
   workspaces: Array<{ workspaceId?: string; workspacePath?: string; workspaceName: string }>;
   members: Array<{ workspaceId?: string; workspacePath?: string; memberId: string; memberName: string }>;
+  secretaries?: Array<{ secretaryId: string; secretaryName: string }>;
   identities: Array<{ identityId: string; identityName: string }>;
   accounts: Array<{ accountId: string; accountLabel: string }>;
   targets: string[];

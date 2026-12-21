@@ -74,10 +74,10 @@ import { checkMcp } from "./mcp-check.js";
 import { gatewayCommitSchema, legacyHarnessDigest, SecretVault, type ConfirmedHarnessMeta } from "./vault.js";
 import { MemberKeys } from "./member-keys.js";
 import { SessionPlanner, type PluginLease } from "./sessions.js";
-import { registeredWorkspace } from "./session-records.js";
+import { ensureMemberDirectory, registeredWorkspace } from "./session-records.js";
 import type { SessionHistory } from "./session-history.js";
 import { accountQuotaProfiles, cleanProfilesPath, existingQuotaProfile, type Services } from "./session-helpers.js";
-import { existingAccountDir, HarnessAccountManager, poolInput, resolvePoolInput } from "./harness-accounts.js";
+import { ensureAccountDir, existingAccountDir, HarnessAccountManager, poolInput, resolvePoolInput } from "./harness-accounts.js";
 import { GatewayAuthManager } from "./gateway-auth.js";
 import { PlatformAccountGateway } from "./platform-auth.js";
 import { HostTextService } from "./host-text.js";
@@ -992,7 +992,8 @@ export class OpenResources {
 
   private async refreshPool(targetId: string, auto?: boolean): Promise<HarnessAccountPoolRefreshResult> {
     const accounts = (await this.harnessAccounts.records()).filter(record =>
-      record.targetId === targetId && record.enabled !== false && record.lastAuthState !== "logged-out");
+      record.targetId === targetId && record.enabled !== false &&
+      (record.lastAuthState !== "logged-out" || (auto !== true && record.isNative !== true)));
     const results: HarnessAccountPoolRefreshResult["results"] = [];
     const pending = accounts.entries();
     await Promise.all(Array.from({ length: Math.min(MAX_AUTO_QUOTA_CONCURRENCY, accounts.length) }, async () => {
@@ -1050,9 +1051,10 @@ export class OpenResources {
     }
     const target = await this.quotaTarget(scope, scopeId, account);
     const expectedFingerprint = await this.syncQuotaFingerprint(target.scope, target.scopeId, account);
-    if (expectedFingerprint === null) return { snapshot: null };
+    if (auto && expectedFingerprint === null) return { snapshot: null };
     const input = { ...target, bucket, auto };
-    const { snapshot } = await (auto ? this.refreshAutomaticQuota(input, expectedFingerprint) : this.refreshStoredQuota(input, expectedFingerprint));
+    const { snapshot } = await (auto ? this.refreshAutomaticQuota(input, expectedFingerprint ?? undefined)
+      : this.refreshStoredQuota(input, expectedFingerprint));
     return { snapshot: snapshot && projectQuotaScope(snapshot, scope, scopeId) };
   }
 
@@ -1114,7 +1116,7 @@ export class OpenResources {
     }
   }
 
-  private async refreshStoredQuota(input: StoredQuotaInput, expectedFingerprint?: string): Promise<QuotaGetResult> {
+  private async refreshStoredQuota(input: StoredQuotaInput, expectedFingerprint: string | null | undefined): Promise<QuotaGetResult> {
     const { scope, scopeId, bucket, auto } = input;
     const id = quotaScopeKey({ scope, id: scopeId, bucket });
     const result = await this.quota.refresh(scope, scopeId, async (ownsFlight, generation) => {
@@ -1142,12 +1144,12 @@ export class OpenResources {
   }
 
   private async readQuotaUpdate({ scope, scopeId, bucket, auto }: StoredQuotaInput, { current, generation, expectedFingerprint }: {
-    current: () => boolean; generation: number; expectedFingerprint?: string;
+    current: () => boolean; generation: number; expectedFingerprint: string | null | undefined;
   }): Promise<HarnessQuotaUpdate | null> {
     const refresh = async (targetId: string, offline: () => Promise<HarnessReadQuotaOptions | undefined>) => {
       const adapter = this.chase.adapters.get(targetId);
       if (!current() || (auto && !adapter?.readQuotaOffline)) return null;
-      const active = await this.chase.readActiveSessionQuota(scope, scopeId, bucket, expectedFingerprint);
+      const active = expectedFingerprint === null ? null : await this.chase.readActiveSessionQuota(scope, scopeId, bucket, expectedFingerprint);
       if (active) return active.accountFingerprint === expectedFingerprint &&
         (expectedFingerprint === undefined || await this.syncQuotaFingerprint(scope, scopeId) === expectedFingerprint)
         ? active : null;
@@ -1156,9 +1158,11 @@ export class OpenResources {
       if (bucket && !bucketed) return null;
       const options = await offline();
       if (!options || !current()) return null;
+      // A manual probe can run before the isolated profile has verifiable credentials.
+      if (expectedFingerprint === null && (!options.entryPath || !options.environment?.configDir)) return null;
       const update = await adapter.readQuotaOffline({ ...options, manual: true, generation,
-        ...(expectedFingerprint !== undefined && { expectedFingerprint }) }).catch(() => null);
-      if (update?.accountFingerprint !== expectedFingerprint || (expectedFingerprint !== undefined &&
+        ...(expectedFingerprint != null && { expectedFingerprint }) }).catch(() => null);
+      if (expectedFingerprint === null || update?.accountFingerprint !== expectedFingerprint || (expectedFingerprint !== undefined &&
           await this.syncQuotaFingerprint(scope, scopeId) !== expectedFingerprint)) return null;
       if (!update || !bucketed) return update;
       return (update.bucket ?? normalizeModelFamilyBucket(update.servedModel)) === bucket ? update : null;
@@ -1168,9 +1172,15 @@ export class OpenResources {
         if (!current()) return null;
         const account = await this.harnessAccounts.requireRecord(scopeId);
         if (auto && (account.enabled === false || account.lastAuthState === "logged-out")) return null;
-        if (account.isNative === true) return refresh(account.targetId, async () => ({ entryPath: await this.confirmedQuotaEntry(account.targetId) }));
-        if (account.lastAuthState === "logged-out") return null;
+        if (account.isNative === true) {
+          if (expectedFingerprint === null) return null;
+          return refresh(account.targetId, async () => ({ entryPath: await this.confirmedQuotaEntry(account.targetId) }));
+        }
         return refresh(account.targetId, async () => {
+          let configDir = await existingAccountDir(this.privateRoot, account);
+          const entryPath = !auto || (configDir && account.lastAuthState === "logged-in")
+            ? await this.confirmedQuotaEntry(account.targetId) : undefined;
+          if (!configDir && entryPath) configDir = await ensureAccountDir(this.privateRoot, account);
           const catalog = await readCatalog(this.home, ["harness", "identity"]);
           // Only identities explicitly bound to this fixed account may expose their 2-level profile;
           // other accounts' 2-level profile directories are never scanned.
@@ -1178,8 +1188,6 @@ export class OpenResources {
             row.kind === "identity" && row.accountId === scopeId && row.accountPool !== true ? [row.id] : []);
           const extraDirs = await accountQuotaProfiles(this.privateRoot, account, this.home, fixedIdentityIds);
           if (!extraDirs.length) return;
-          const configDir = await existingAccountDir(this.privateRoot, account);
-          const entryPath = configDir && account.lastAuthState === "logged-in" ? await this.confirmedQuotaEntry(account.targetId) : undefined;
           return { extraDirs, ...(configDir && { environment: { configDir } }), entryPath };
         });
       });
@@ -1188,11 +1196,16 @@ export class OpenResources {
       if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
       throw notFound("Harness not found.", { harnessId: scopeId });
     }) as Harness;
+    if (expectedFingerprint === null && harness.nativeExtensions !== false) return null;
     const update = await refresh(harness.targetId, async () => {
       const entryPath = (await this.confirmSession(harness, [], false).catch(() => undefined))?.entry;
       if (harness.nativeExtensions !== false) return { entryPath };
-      const configDir = await existingQuotaProfile(this.home, join(cleanProfilesPath(this.home), harness.targetId, scopeId));
-      return configDir ? { entryPath, environment: { configDir } } : undefined;
+      const path = join(cleanProfilesPath(this.home), harness.targetId, scopeId);
+      const configDir = await existingQuotaProfile(this.home, path);
+      if (configDir) return { entryPath, environment: { configDir } };
+      if (auto || !entryPath) return;
+      await ensureMemberDirectory(this.home, path);
+      return { entryPath, environment: { configDir: path } };
     });
     if (!update) return null;
     const latest = await readResource(this.home, "harness", scopeId).catch(() => undefined);

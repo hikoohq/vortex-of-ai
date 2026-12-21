@@ -9,15 +9,17 @@ import { act, createElement, type ComponentType } from "react";
 import { createRoot } from "react-dom/client";
 import {
   DEFAULT_UI_PREFERENCES,
+  DETAIL_CODES,
   EVALUATION_CAPABILITY,
   MARKET_CAPABILITY,
+  invalidArgument,
   type EvaluationFeatureMode,
   type ShellFocusPayload,
   type UiBridge,
   type UiPreferences,
 } from "@hikoo-core/ai-law-contracts";
 import { i18n, type MessageBundle } from "@hikoo-core/ai-weaver-ui";
-import { UiBridgeProvider } from "@hikoo-core/ai-weaver-ui/react";
+import { formatVortexError, UiBridgeProvider } from "@hikoo-core/ai-weaver-ui/react";
 
 type SettingsTabId = "general" | "appearance" | "credentials" | "network" | "system" | "harness";
 
@@ -34,6 +36,7 @@ interface LoadedSettingsModule {
     credentialsFocusRequest?: { seq: number; itemId?: string; section?: "pending-mcp" | "mcp-secrets" | "external-gateways" } | null;
   }>;
   resolveSettingsTabId: (tab?: string) => SettingsTabId | undefined;
+  validateMarketMirrorInput: (raw: string) => string | null;
   EvaluationComingSoon: ComponentType<Record<string, never>>;
   getEvaluationComingSoonContent: () => {
     title: string;
@@ -75,7 +78,7 @@ function loadModule(): Promise<LoadedSettingsModule> {
       await build({
         stdin: {
           contents:
-            'export { SettingsView, resolveSettingsTabId } from "./SettingsView.tsx";\n' +
+            'export { SettingsView, resolveSettingsTabId, validateMarketMirrorInput } from "./SettingsView.tsx";\n' +
             'export { EvaluationComingSoon, getEvaluationComingSoonContent } from "./EvaluationComingSoon.tsx";\n' +
             'export { SHELL_SLOTS, slotForPageId, isSlotInstalled, toolForSlot, normalizeFocusPayload, hasPluginIssue } from "./types.ts";\n' +
             'export * from "./i18n.ts";\n',
@@ -1184,7 +1187,7 @@ describe("SettingsView 5-tab categorization & deep-link compatibility", () => {
     assert.equal(SKY_MESSAGES["sky.slot.market.title"]?.["zh-CN"], "插件与市场");
     assert.equal(SKY_MESSAGES["sky.slot.market.title"]?.en, "Plugins & Market");
     assert.equal(SKY_MESSAGES["sky.slot.market.rail"]?.["zh-CN"], "插件与市场");
-    assert.equal(SKY_MESSAGES["sky.slot.market.rail"]?.en, "Plugins & Market");
+    assert.equal(SKY_MESSAGES["sky.slot.market.rail"]?.en, "Market");
     assert.equal(SKY_MESSAGES["sky.slot.evaluation.title"]?.["zh-CN"], "评测");
     assert.equal(SKY_MESSAGES["sky.slot.evaluation.title"]?.en, "Evaluation");
 
@@ -1260,9 +1263,9 @@ describe("SettingsView 5-tab categorization & deep-link compatibility", () => {
       assert.ok(String(SKY_MESSAGES[`sky.slot.${pageId}.full`]?.en ?? "").startsWith(names.enTitle));
     }
 
-    // Knowledge slot sigil uses plain character rather than retired term.
+    // Knowledge slot sigil & subtitle use unified plain naming without legacy terms (#17).
     assert.equal(SHELL_SLOTS.find((s) => s.pageId === "written-historian")?.sigil, "知");
-    assert.equal(SKY_MESSAGES["sky.slot.written-historian.sub"]?.["zh-CN"], "忆庭沉淀与经验提炼");
+    assert.equal(SKY_MESSAGES["sky.slot.written-historian.sub"]?.["zh-CN"], "知识沉淀与经验提炼");
   });
 
   it("flags disabled-revoked plugins as issues while keeping manual disabled clean", async () => {
@@ -1723,6 +1726,190 @@ describe("SettingsView 5-tab categorization & deep-link compatibility", () => {
       });
     } finally {
       i18n.set(prevLocale);
+    }
+  });
+
+  it("#31/#13/#17: validateMarketMirrorInput checks https/credentials/query; backend MARKET_MIRROR_URL_INVALID formats private_host; SKY_MESSAGES clean", async () => {
+    const { validateMarketMirrorInput, SKY_MESSAGES } = await loadModule();
+    const prev = i18n.get();
+    try {
+      i18n.set("zh-CN");
+      assert.equal(validateMarketMirrorInput(""), null);
+      assert.equal(validateMarketMirrorInput("https://mirror.example.com/market"), null);
+      assert.match(validateMarketMirrorInput("https://user:pass@mirror.example.com") ?? "", /凭据/);
+      assert.match(validateMarketMirrorInput("http://mirror.example.com") ?? "", /https:\/\//);
+      assert.match(validateMarketMirrorInput("not-a-url") ?? "", /https:\/\//);
+      assert.match(validateMarketMirrorInput("https://mirror.example.com/market?token=1") ?? "", /查询参数/);
+      // Private/loopback host classification lives exclusively on the backend (single source of truth)
+      assert.equal(validateMarketMirrorInput("https://localhost/market"), null);
+      assert.match(
+        formatVortexError(
+          invalidArgument("raw", { code: DETAIL_CODES.MARKET_MIRROR_URL_INVALID, reason: "private_host" }),
+        ),
+        /本机|内网/,
+      );
+
+      // #13 EN rail label for Market
+      assert.equal(SKY_MESSAGES["sky.slot.market.rail"]?.en, "Market");
+
+      // #17 static guard across SKY_MESSAGES
+      const legacyTerms = /(?:万径通|AI之手|友AI之馆|命途|AI的回响|忆庭|Path of AI|Library of AI|Gate of AI|Hand of AI|Echoes of AI)/;
+      const hanRe = /[\u4e00-\u9fff]/;
+      for (const [key, entry] of Object.entries(SKY_MESSAGES)) {
+        const zhVal = typeof entry["zh-CN"] === "string" ? entry["zh-CN"] : JSON.stringify(entry["zh-CN"]);
+        const enVal = typeof entry.en === "string" ? entry.en : JSON.stringify(entry.en);
+        assert.doesNotMatch(zhVal, legacyTerms, `SKY_MESSAGES[${key}]["zh-CN"] must not contain legacy names`);
+        assert.doesNotMatch(enVal, legacyTerms, `SKY_MESSAGES[${key}]["en"] must not contain legacy names`);
+        assert.doesNotMatch(enVal, hanRe, `SKY_MESSAGES[${key}]["en"] must not contain Chinese characters`);
+      }
+    } finally {
+      i18n.set(prev);
+    }
+  });
+
+  it("#28/#62: rapid chatImageLimit clicks accumulate AND reverting while an earlier write is in flight queues a follow-up write", async () => {
+    const { SettingsView } = await loadModule();
+    const prev = i18n.get();
+    try {
+      i18n.set("zh-CN");
+      await withFakeDom(async ({ container }) => {
+        const persistedLimits: number[] = [];
+        const { bridge } = makeMockBridge({ locale: "zh-CN", chatImageLimit: 10 });
+        bridge.setPreferences = async (patch: Partial<UiPreferences>) => {
+          if (typeof patch.chatImageLimit === "number") persistedLimits.push(patch.chatImageLimit);
+          return { ...DEFAULT_UI_PREFERENCES, locale: "zh-CN", ...patch };
+        };
+        const root = createRoot(container as unknown as Element);
+        try {
+          await act(async () => {
+            root.render(
+              createElement(UiBridgeProvider, {
+                bridge,
+                scrollbars: "native",
+                children: createElement(SettingsView, {
+                  active: true,
+                  activeTab: "general",
+                  onTabChange: () => {},
+                  pathInstalled: true,
+                  onOpenPath: () => {},
+                }),
+              }),
+            );
+            await flushMicrotasks(8);
+          });
+          assert.match(container.textContent, /即时生效.*默认工作区存放位置/);
+          const incBtn = container.findAll((el) => el.tagName === "BUTTON" && el.getAttribute("aria-label") === "增加单条图片上限")[0];
+          assert.ok(incBtn, "expected increment stepper button");
+          const clickInc = () => {
+            const k = Object.keys(incBtn).find((key) => key.startsWith("__reactProps$"));
+            const onClick = k ? ((incBtn as unknown as Record<string, { onClick?: () => void }>)[k]?.onClick) : undefined;
+            onClick?.();
+          };
+          await act(async () => {
+            clickInc();
+            clickInc();
+            clickInc();
+            clickInc();
+            clickInc();
+          });
+          const readNumInput = () => {
+            const numInput = container.findAll((el) => el.tagName === "INPUT" && el.className.includes("sky-limit-input"))[0];
+            const numReactProps = numInput
+              ? ((numInput as unknown as Record<string, { value?: string }>)[
+                  Object.keys(numInput).find((key) => key.startsWith("__reactProps$")) ?? ""
+                ])
+              : undefined;
+            return numInput?.value || numReactProps?.value;
+          };
+          assert.equal(readNumInput(), "15", "5 rapid clicks from 10 must reach 15 without dropping steps");
+          await act(async () => {
+            await new Promise<void>((r) => setTimeout(r, 160));
+          });
+          assert.equal(persistedLimits.at(-1), 15, "debounced persistence writes final accumulated value 15");
+        } finally {
+          await act(async () => { root.unmount(); });
+        }
+      });
+
+      // Delayed-response revert regression: start at 10 -> click preset 4 (slow in-flight) -> revert to 10 before 4 resolves ->
+      // resolving 4 must trigger serialized follow-up write of 10 and keep UI at 10.
+      await withFakeDom(async ({ container }) => {
+        const writes: number[] = [];
+        const resolvers: Array<() => void> = [];
+        let prefState: UiPreferences = { ...DEFAULT_UI_PREFERENCES, locale: "zh-CN", chatImageLimit: 10 };
+        const prefListeners = new Set<(next: UiPreferences) => void>();
+        const { bridge } = makeMockBridge({ locale: "zh-CN", chatImageLimit: 10 });
+        bridge.getPreferences = async () => prefState;
+        bridge.onPreferencesChange = (cb) => {
+          prefListeners.add(cb);
+          return () => { prefListeners.delete(cb); };
+        };
+        bridge.setPreferences = (patch: Partial<UiPreferences>) =>
+          new Promise<UiPreferences>((resolve) => {
+            const nextVal = patch.chatImageLimit;
+            if (typeof nextVal === "number") writes.push(nextVal);
+            resolvers.push(() => {
+              prefState = { ...prefState, ...patch };
+              for (const cb of prefListeners) cb(prefState);
+              resolve(prefState);
+            });
+          });
+
+        const root = createRoot(container as unknown as Element);
+        try {
+          await act(async () => {
+            root.render(
+              createElement(UiBridgeProvider, {
+                bridge,
+                scrollbars: "native",
+                children: createElement(SettingsView, {
+                  active: true,
+                  activeTab: "general",
+                  onTabChange: () => {},
+                  pathInstalled: true,
+                  onOpenPath: () => {},
+                }),
+              }),
+            );
+            await flushMicrotasks(8);
+          });
+
+          const findPreset = (text: string) =>
+            container.findAll((el) => el.tagName === "BUTTON" && el.textContent.trim() === text)[0];
+          const clickBtn = (btn: FakeElement | undefined) => {
+            assert.ok(btn, "expected preset button");
+            const k = Object.keys(btn).find((key) => key.startsWith("__reactProps$"));
+            ((btn as unknown as Record<string, { onClick?: () => void }>)[k!]?.onClick)?.();
+          };
+
+          // Click preset 4 -> starts in-flight write 4
+          await act(async () => { clickBtn(findPreset("4 张")); await flushMicrotasks(4); });
+          assert.deepEqual(writes, [4]);
+
+          // Before 4 resolves, revert back to preset 10 -> must queue follow-up instead of dropping
+          await act(async () => { clickBtn(findPreset("10 张（默认）")); await flushMicrotasks(4); });
+          assert.deepEqual(writes, [4], "must serialize rather than fire concurrent write while 4 is in flight");
+
+          // Resolve 4 -> .finally() must automatically dispatch follow-up write 10
+          await act(async () => { resolvers.shift()?.(); await flushMicrotasks(8); });
+          assert.deepEqual(writes, [4, 10], "reverting while 4 is in flight must write 10 once 4 settles");
+
+          // Resolve 10 -> final UI & store both hold 10
+          await act(async () => { resolvers.shift()?.(); await flushMicrotasks(8); });
+          const numInput = container.findAll((el) => el.tagName === "INPUT" && el.className.includes("sky-limit-input"))[0];
+          const val =
+            numInput?.value ||
+            ((numInput as unknown as Record<string, { value?: string }>)[
+              Object.keys(numInput ?? {}).find((key) => key.startsWith("__reactProps$")) ?? ""
+            ]?.value);
+          assert.equal(val, "10");
+          assert.equal(prefState.chatImageLimit, 10);
+        } finally {
+          await act(async () => { root.unmount(); });
+        }
+      });
+    } finally {
+      i18n.set(prev);
     }
   });
 });

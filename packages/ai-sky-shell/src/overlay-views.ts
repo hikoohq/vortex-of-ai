@@ -568,6 +568,11 @@ export class ShellOverlayViewsController {
         slot.view.setVisible(false);
         slot.view.webContents.setBackgroundThrottling?.(true);
       }
+      if (!recordClosedAt && !this.modalSuspended) {
+        if (!this.options.views.restoreFocus() && !this.options.window.isDestroyed()) {
+          this.options.window.webContents.focus();
+        }
+      }
     }
     if (changed) this.options.onStateChange(this.getState());
   }

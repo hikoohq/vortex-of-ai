@@ -122,7 +122,7 @@ export function UsageBreakdownTable({
     : perspective === "account-pool"
       ? tr("shared.usage.table.emptyAccountPool", "当前区间暂无官方账号池用量记录。")
       : perspective === "gateway"
-        ? tr("shared.usage.table.emptyGateway", "当前区间暂无万径通网关用量记录。")
+        ? tr("shared.usage.table.emptyGateway", "当前区间暂无网关用量记录。")
         : tr("shared.usage.table.emptyAll", "当前区间暂无用量记录。");
 
   return (

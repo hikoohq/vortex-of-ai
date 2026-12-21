@@ -163,6 +163,12 @@ export function UsageKpiGrid({
       return tr("shared.usage.kpi.subBill", "按 API 参考价折算，不代表实际扣款");
     }
     if (perspective === "gateway" && budgetStatus) {
+      const hasPredictableCost =
+        (totals.requests > 0 || budgetStatus.monthUsd > 0 || budgetStatus.projectedMonthUsd > 0) &&
+        (totals.estimatedCostUsd !== null || budgetStatus.monthUsd > 0);
+      if (!hasPredictableCost) {
+        return tr("shared.usage.kpi.noProjection", "暂无可预测用量");
+      }
       return tr("shared.usage.kpi.projected", "真实 API 预测月底 {usd}{saved}{suffix}", {
         usd: fmtUsd(budgetStatus.projectedMonthUsd),
         saved: totals.cacheSavedUsd

@@ -503,7 +503,7 @@ export function QuickDeriveIdentityDialog({
           />
         </div>
         <Field label={tr("shared.identity.fieldSupply", "账号与模型供给")}>
-          <PaperSegmented size="small" ariaLabel={tr("shared.identity.fieldSupply", "账号与模型供给")} value={supply} onChange={(next) => { setSupply(next); }} options={[{ value: "native", label: tr("shared.identity.supplyNative", "本机原生") }, { value: "account", label: tr("shared.identity.supplyAccount", "官方账号"), disabled: matchingAccounts.length === 0 }, { value: "gateway", label: tr("shared.identity.supplyGateway", "万径通模型组"), disabled: compatibleGateways.length === 0 }]} />
+          <PaperSegmented size="small" ariaLabel={tr("shared.identity.fieldSupply", "账号与模型供给")} value={supply} onChange={(next) => { setSupply(next); }} options={[{ value: "native", label: tr("shared.identity.supplyNative", "本机原生") }, { value: "account", label: tr("shared.identity.supplyAccount", "官方账号"), disabled: matchingAccounts.length === 0 }, { value: "gateway", label: tr("shared.identity.supplyGateway", "网关模型组"), disabled: compatibleGateways.length === 0 }]} />
         </Field>
         {supply === "account" && (
           <Field
@@ -547,7 +547,7 @@ export function QuickDeriveIdentityDialog({
               value={gatewayId}
               onChange={(val) => { setGatewayId(val); }}
               options={gatewayOptions}
-              placeholder={tr("shared.identity.selectGatewayPh", "选择一个万径通模型组…")}
+              placeholder={tr("shared.identity.selectGatewayPh", "选择一个网关模型组…")}
             />
           </Field>
         )}

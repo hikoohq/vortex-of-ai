@@ -16,7 +16,7 @@ import { isPathWithin, redactLogText } from "@hikoo-core/ai-tide-core";
 import { inWindow, type UsageBucket, type UsageWindow } from "./usage-stats.js";
 
 const filters = ["workspaceId", "workspacePath", "memberId", "secretaryId", "recordId", "identityId", "accountId", "targetId", "model", "groupId", "externalKeyId"] as const;
-const unattributed = "__unattributed__";
+export const unattributed = "__unattributed__";
 export const safeUsageText = (value?: string, max = 160) => typeof value === "string"
   ? redactLogText(value).replace(/[\x00-\x1f\x7f]/g, " ").trim().slice(0, max) || undefined : undefined;
 
@@ -30,7 +30,7 @@ export function matchesUsage(row: UsageDimensions, query: UnifiedUsageQuery) {
       if (selected === undefined) return true;
       if (selected === unattributed) {
         if (key === "workspaceId" || key === "workspacePath") return !row.workspaceId && !row.workspacePath;
-        if (key === "memberId" || key === "identityId" || key === "accountId" || key === "externalKeyId") return !row[key];
+        if (key === "memberId" || key === "secretaryId" || key === "identityId" || key === "accountId" || key === "externalKeyId") return !row[key];
       }
       return (row[key] ?? "") === selected;
     });
@@ -81,11 +81,11 @@ export async function usageLabels(resources: readonly Resource[], accountLabels:
 }
 
 type RowIdentity = Omit<UnifiedUsageRow, keyof import("@hikoo-core/ai-law-contracts").UnifiedUsageTotals | "source" | "priceSource">;
-type UsageRowDimensions = UsageDimensions & Pick<UsageBucket, "date" | "workspaceName" | "memberName" | "identityName"
+type UsageRowDimensions = UsageDimensions & Pick<UsageBucket, "date" | "workspaceName" | "memberName" | "secretaryName" | "identityName"
   | "accountLabel" | "upstreamModel">;
 export function usageRow(bucket: UsageRowDimensions, by: UnifiedUsageGroupBy, gatewayName: (id?: string) => string | undefined): RowIdentity {
   const { workspaceId, workspacePath, workspaceName, memberId, memberName, identityId, identityName, accountId, accountLabel,
-    targetId, gatewayId, groupId, date, model, source, upstreamModel, externalKeyId, externalKeyName } = bucket;
+    secretaryId, targetId, gatewayId, groupId, date, model, source, upstreamModel, externalKeyId, externalKeyName } = bucket;
   const workspace = workspaceId ?? workspacePath;
   const workspaceLabel = workspaceName ?? workspace;
   const keyed = (key?: string, label = key): RowIdentity => ({ key: key ?? unattributed, label: label ?? "未归因", model: "", gatewayId: "" });
@@ -94,6 +94,10 @@ export function usageRow(bucket: UsageRowDimensions, by: UnifiedUsageGroupBy, ga
     case "member": return { ...keyed(JSON.stringify([workspace, memberId, identityId]),
       [memberName ?? memberId, identityName ?? identityId].filter(Boolean).join(" · ") || "未归因"),
       workspaceId, workspacePath, workspaceName, memberId, memberName, identityId, identityName };
+    case "secretary": {
+      const secretaryName = safeUsageText(bucket.secretaryName);
+      return { ...keyed(secretaryId, secretaryName ?? secretaryId), secretaryId, ...(secretaryName && { secretaryName }) };
+    }
     case "identity": return { ...keyed(identityId, identityName ?? identityId), identityId, identityName };
     case "account": return { ...keyed(accountId, accountLabel ?? accountId), accountId, accountLabel };
     case "target": return { ...keyed(targetId), targetId };
@@ -112,11 +116,16 @@ export function usageRow(bucket: UsageRowDimensions, by: UnifiedUsageGroupBy, ga
 export function usageFacets(buckets: readonly UsageBucket[], gatewayName: (id?: string) => string | undefined): UnifiedUsageFacets {
   const unique = <T>(items: Array<T | undefined>, key: (row: T) => string) =>
     [...new Map(items.flatMap(item => item === undefined ? [] : [[key(item), item] as const])).values()].sort((a, b) => key(a).localeCompare(key(b)));
+  const secretaryNames = new Map<string, string>();
+  for (const { secretaryId, secretaryName } of buckets) {
+    if (secretaryId) secretaryNames.set(secretaryId, safeUsageText(secretaryName) ?? secretaryNames.get(secretaryId) ?? secretaryId);
+  }
   return {
     workspaces: unique(buckets.map(({ workspaceId, workspacePath, workspaceName }) => workspaceId || workspacePath
       ? { workspaceId, workspacePath, workspaceName: workspaceName ?? workspaceId ?? workspacePath! } : undefined), row => row.workspaceId ?? row.workspacePath!),
     members: unique(buckets.map(({ workspaceId, workspacePath, memberId, memberName }) => memberId
       ? { workspaceId, workspacePath, memberId, memberName: memberName ?? memberId } : undefined), row => JSON.stringify([row.workspaceId ?? row.workspacePath, row.memberId])),
+    secretaries: [...secretaryNames].sort(([a], [b]) => a.localeCompare(b)).map(([secretaryId, secretaryName]) => ({ secretaryId, secretaryName })),
     identities: unique(buckets.map(({ identityId, identityName }) => identityId ? { identityId, identityName: identityName ?? identityId } : undefined), row => row.identityId),
     accounts: unique(buckets.map(({ accountId, accountLabel }) => accountId ? { accountId, accountLabel: accountLabel ?? accountId } : undefined), row => row.accountId),
     targets: unique(buckets.map(row => row.targetId), id => id), models: unique(buckets.map(row => row.model), id => id),
@@ -178,7 +187,7 @@ export function publicUsageEntry(row: UnifiedUsageLedgerEntry): UnifiedUsageLedg
     groupId: safeUsageText(row.groupId), externalKeyId: safeUsageText(row.externalKeyId), externalKeyName: safeUsageText(row.externalKeyName),
     targetId: safeUsageText(row.targetId), workspaceId: safeUsageText(row.workspaceId), workspaceName: safeUsageText(row.workspaceName),
     workspacePath: safeUsageText(row.workspacePath, 1024), memberId: safeUsageText(row.memberId), memberName: safeUsageText(row.memberName),
-    secretaryId: safeUsageText(row.secretaryId), recordId: safeUsageText(row.recordId, 256),
+    secretaryId: safeUsageText(row.secretaryId), secretaryName: safeUsageText(row.secretaryName), recordId: safeUsageText(row.recordId, 256),
     identityId: safeUsageText(row.identityId), identityName: safeUsageText(row.identityName), accountId: safeUsageText(row.accountId),
     accountLabel: safeUsageText(row.accountLabel), protocol: row.protocol, model: safeUsageText(row.model) ?? "(unknown)",
     upstreamModel: safeUsageText(row.upstreamModel), billing: row.billing, priceSource: row.priceSource, unpricedRequests: row.unpricedRequests,

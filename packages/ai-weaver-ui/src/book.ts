@@ -463,7 +463,7 @@ export function createBook(options: CreateBookOptions): BookController {
   };
   const onTabKeydown = (event: KeyboardEvent): void => {
     const tabs = Array.from(capabilityTabs!.children).filter(
-      (node): node is HTMLElement => node instanceof HTMLElement,
+      (node): node is HTMLElement => node instanceof HTMLElement && !node.hidden,
     );
     const index = tabs.indexOf(event.target as HTMLElement);
     if (index < 0 || !tabs.length) return;

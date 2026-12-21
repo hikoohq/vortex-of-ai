@@ -61,11 +61,13 @@ function summarizePool(
 ): { text: string; tone: QuotaVisualTone; enabledCount: number } {
   const enabledItems = items.filter((item) => item.enabled);
   const enabledCount = enabledItems.length;
+  const isAuthErrorItem = (i: QuotaInlinePoolItem) => i.snapshot?.errorKind === "auth";
   if (explicitSummary?.trim()) {
     const active = items.find((i) => i.active && i.enabled) ?? items.find((i) => i.active);
     const allBlocked =
       enabledCount > 0 &&
-      enabledItems.every((i) => i.state === "exhausted" || i.state === "rate_limited");
+      enabledItems.every((i) => !isAuthErrorItem(i) && (i.state === "exhausted" || i.state === "rate_limited"));
+    const hasAuthError = enabledItems.some(isAuthErrorItem);
     const tone: QuotaVisualTone = !enabledCount
       ? "idle"
       : active
@@ -74,16 +76,18 @@ function summarizePool(
             paidCreditsFallback: active.paidCreditsFallback || active.snapshot?.paidCreditsFallback,
           })
         : allBlocked
-          ? enabledItems.some((i) => i.state === "rate_limited")
+          ? enabledItems.some((i) => !isAuthErrorItem(i) && i.state === "rate_limited")
             ? "warn"
             : "error"
-          : enabledItems.some((i) => i.state === "ok")
-            ? "ok"
-            : enabledItems.some(
-                  (i) => i.state === "low" || i.state === "rate_limited" || i.paidCreditsFallback,
-                )
-              ? "warn"
-              : "idle";
+          : hasAuthError
+            ? "error"
+            : enabledItems.some((i) => i.state === "ok")
+              ? "ok"
+              : enabledItems.some(
+                    (i) => i.state === "low" || i.state === "rate_limited" || i.paidCreditsFallback,
+                  )
+                ? "warn"
+                : "idle";
     return { text: explicitSummary.trim(), tone, enabledCount };
   }
   if (enabledCount === 0) {
@@ -97,11 +101,19 @@ function summarizePool(
     items.find((i) => i.active && i.enabled) ??
     items.find((i) => i.active);
 
+  const allAuthError = enabledItems.every(isAuthErrorItem);
   const allBlocked = enabledItems.every(
-    (i) => i.state === "exhausted" || i.state === "rate_limited",
+    (i) => !isAuthErrorItem(i) && (i.state === "exhausted" || i.state === "rate_limited"),
   );
   if (!active) {
-    const anyRateLimited = enabledItems.some((i) => i.state === "rate_limited");
+    if (allAuthError) {
+      return {
+        text: tr("shared.quota.state.authError", "凭据异常"),
+        tone: "error",
+        enabledCount,
+      };
+    }
+    const anyRateLimited = enabledItems.some((i) => !isAuthErrorItem(i) && i.state === "rate_limited");
     if (allBlocked) {
       return {
         text: anyRateLimited
@@ -111,9 +123,15 @@ function summarizePool(
         enabledCount,
       };
     }
-    const hasHardError = enabledItems.some(
-      (i) => i.snapshot?.errorKind === "auth" || i.state === "exhausted",
-    );
+    const hasAuthError = enabledItems.some(isAuthErrorItem);
+    if (hasAuthError) {
+      return {
+        text: tr("shared.quota.state.authError", "凭据异常"),
+        tone: "error",
+        enabledCount,
+      };
+    }
+    const hasHardError = enabledItems.some((i) => i.state === "exhausted");
     return {
       text: tr("shared.quota.inline.poolNoActive", "暂无可用成员"),
       tone: hasHardError ? "error" : "warn",

@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { failedPrecondition, invalidArgument, isValidHikooId } from "@hikoo-core/ai-law-contracts";
+import { DETAIL_CODES, failedPrecondition, invalidArgument, isValidHikooId } from "@hikoo-core/ai-law-contracts";
 
 export type Kind = "skill" | "mcp" | "combination" | "harness" | "identity" | "workspace" | "gateway";
 export const directories: Record<Kind, string> = {
@@ -61,10 +61,11 @@ const LOCAL_AVATAR = /^avatar:\/\/[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}\.(?:png|jpg|jp
 const DATA_AVATAR_PREFIX = /^data:image\/(?:png|jpeg|webp);base64,/;
 const DATA_AVATAR_LIMIT = 64 * 1024;
 
-export function validateAvatarUri(value: unknown, field = "avatar"): string {
-  const uri = string(value, field);
+export function validateAvatarUri(uri: unknown, field = "avatar"): string {
+  const details = { code: DETAIL_CODES.INVALID_AVATAR_URI };
+  if (typeof uri !== "string" || !uri.trim()) throw invalidArgument(field + " must be a non-empty string", details);
   if (LOCAL_AVATAR.test(uri) && !uri.includes("..")) return uri;
-  if (uri.startsWith("https://") && uri.length <= 2048) {
+  if (/^https:\/\//i.test(uri) && uri.length <= 2048) {
     try {
       const { protocol, username, password } = new URL(uri);
       if (protocol === "https:" && !username && !password) return uri;
@@ -76,7 +77,7 @@ export function validateAvatarUri(value: unknown, field = "avatar"): string {
     const bytes = Buffer.from(encoded, "base64");
     if (bytes.length && bytes.length <= DATA_AVATAR_LIMIT && bytes.toString("base64") === encoded) return uri;
   }
-  throw invalidArgument(field + " must be an avatar:// URI, an HTTPS URL, or a raster data URI of at most 64 KB");
+  throw invalidArgument(field + " must be an avatar:// URI, an HTTPS URL, or a raster data URI of at most 64 KB", details);
 }
 
 function isV1SpecVersion(value: unknown): boolean {

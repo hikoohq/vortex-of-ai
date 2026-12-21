@@ -1,5 +1,5 @@
 import "./i18n.js";
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { VORTEX_BRIDGE_GLOBAL, type ShellHostBridge } from "@hikoo-core/ai-law-contracts";
 import {
@@ -7,6 +7,7 @@ import {
   NotificationCenterPanel,
   PaperToastProvider,
   UiBridgeProvider,
+  useOverlayFocusAndEscape,
   useUiBridge,
   useUiEvent,
   useUiPreferences,
@@ -16,6 +17,7 @@ function NotificationCenterOverlayApp() {
   const bridge = useUiBridge();
   const { preferences } = useUiPreferences();
   const [visible, setVisible] = useState(true);
+  const surfaceRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
     document.documentElement.lang = preferences.locale || "zh-CN";
@@ -48,8 +50,15 @@ function NotificationCenterOverlayApp() {
     void bridge.invoke("shell.overlay.setNotification", { open: false }).catch(() => undefined);
   }, [bridge]);
 
+  useOverlayFocusAndEscape({
+    open: visible,
+    containerRef: surfaceRef,
+    autoFocus: true,
+    onRequestClose: handleClose,
+  });
+
   return (
-    <div className="sky-nc-overlay-surface" data-visible={visible ? "true" : "false"}>
+    <div ref={surfaceRef} tabIndex={-1} className="sky-nc-overlay-surface" data-visible={visible ? "true" : "false"}>
       <NotificationCenterPanel visible={visible} onClose={handleClose} />
     </div>
   );

@@ -584,7 +584,7 @@ describe("Inline tool configuration model, mounted list, and drawer payloads", (
     assert.equal(zhVersionIssue.text.includes("清除版本固定"), false);
     assert.match(
       formatVortexError({ code: "FAILED_PRECONDITION", details: { code: "TOOLING_PROVIDER_UNAVAILABLE" } }),
-      /AI之手/,
+      /工具/,
     );
     assert.match(
       formatVortexError({ code: "FAILED_PRECONDITION", details: { code: "HARNESS_ASSET_READONLY" } }),
@@ -605,7 +605,7 @@ describe("Inline tool configuration model, mounted list, and drawer payloads", (
     assert.match(enVersionIssue.text, /Remove and re-mount/);
     assert.match(
       formatVortexError({ code: "FAILED_PRECONDITION", details: { code: "TOOLING_PROVIDER_UNAVAILABLE" } }),
-      /Hand of AI/,
+      /Tools/,
     );
     assert.match(
       formatVortexError({ code: "FAILED_PRECONDITION", details: { code: "HARNESS_ASSET_READONLY" } }),

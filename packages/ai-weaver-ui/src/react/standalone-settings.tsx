@@ -180,8 +180,8 @@ export function DefaultWorkspacesDirSettingRow({ draft: controlledDraft }: Defau
         </div>
         <p className="paper-settings-status">
           {t(
-            "新建工作区或项目组未手动选目录时，将自动在此下创建子目录；原始 Git 仓库保持原位不变。修改后请点击底部「保存」生效，清空路径并保存可恢复系统默认目录。",
-            "New workspaces and project groups create subfolders here unless you pick another directory. Original Git repositories stay in place. Click Save below to apply, or clear the path and save to restore the system default.",
+            "新建工作区或项目组未手动选目录时，将自动在此下创建子目录；原始 Git 仓库保持原位不变。开关与下拉项更改后即时自动生效；修改默认工作区目录后，点击页面底部自动浮现的「保存」栏生效，清空路径并保存可恢复系统默认目录。",
+            "New workspaces and project groups create subfolders here unless you pick another directory. Original Git repositories stay in place. Toggles and dropdowns save automatically; after editing this path, click Save in the bottom bar that appears (or clear the path and save to restore the default).",
           )}
         </p>
       </fieldset>
@@ -488,15 +488,15 @@ export function StandaloneSettingsPanel({
       ? [
           {
             name: "feedbackOrb" as const,
-            heading: t("右下角悬浮提反馈快捷球", "Floating Feedback Shortcut"),
+            heading: t("书签栏底部「提反馈」快捷入口", "Bookmark Rail Feedback Shortcut"),
             options: [
               {
                 value: "on",
                 checked: preferences.feedbackOrb !== false,
                 title: t("开启（默认）", "On (default)"),
                 desc: t(
-                  "在主窗口各页右下角显示悬浮「提反馈」快捷球（水平避让右侧书签栏不压栏），点击可一键截屏并打开反馈页。",
-                  "Show a floating Feedback button at the bottom-right of main window pages (clearing the right bookmark rail) for one-click screenshot reporting.",
+                  "在主窗口右侧书签栏底部固定显示「提反馈」快捷入口（与正文零重叠），点击可一键截屏并打开反馈页。",
+                  "Pin a Feedback shortcut button in the bottom slot of the right bookmark rail (zero content overlap) for one-click screenshot reporting.",
                 ),
               },
               {
@@ -504,8 +504,8 @@ export function StandaloneSettingsPanel({
                 checked: preferences.feedbackOrb === false,
                 title: t("关闭", "Off"),
                 desc: t(
-                  "隐藏右下角悬浮快捷球；仍可随时从右侧「反馈」书签进入完整问题反馈页。",
-                  "Hide the floating shortcut; the full Feedback page remains available from the right bookmark rail.",
+                  "隐藏书签栏底部快捷入口；仍可随时从右侧「反馈」书签进入完整问题反馈页。",
+                  "Hide the bookmark rail shortcut; the full Feedback page remains available from the Feedback bookmark.",
                 ),
               },
             ],

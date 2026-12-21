@@ -199,24 +199,31 @@ export function resolveSettingsTabId(tab?: string): SettingsTabId | undefined {
   }
 }
 
-function validateMarketMirrorInput(raw: string): string | null {
+export function validateMarketMirrorInput(raw: string): string | null {
   const trimmed = raw.trim();
   if (!trimmed) return null;
   if (/[\u0000-\u001f\s]/.test(trimmed)) {
-    return tr("sky.settings.mirrorInvalidUrl", "请输入以 https:// 开头的完整网址");
+    return tr("sky.settings.mirrorInvalidUrl", "请输入以 https:// 开头的完整有效网址");
   }
+  let parsed: URL;
   try {
-    const parsed = new URL(trimmed);
-    if (parsed.protocol !== "https:" || !parsed.hostname || parsed.username || parsed.password) {
-      return tr("sky.settings.mirrorInvalidUrl", "请输入以 https:// 开头的完整网址");
-    }
-    if (parsed.search || parsed.hash) {
-      return tr("sky.settings.mirrorNoQueryOrHash", "市场镜像地址不可包含查询参数（?）或锚点（#）");
-    }
-    return null;
+    parsed = new URL(trimmed);
   } catch {
-    return tr("sky.settings.mirrorInvalidUrl", "请输入以 https:// 开头的完整网址");
+    if (/^https?:\/\/[^/\s]*@/i.test(trimmed)) {
+      return tr("sky.settings.mirrorNoCredentials", "镜像地址不可包含账号或密码凭据，请移除网址中的用户名和密码");
+    }
+    return tr("sky.settings.mirrorInvalidUrl", "请输入以 https:// 开头的完整有效网址");
   }
+  if (parsed.username || parsed.password) {
+    return tr("sky.settings.mirrorNoCredentials", "镜像地址不可包含账号或密码凭据，请移除网址中的用户名和密码");
+  }
+  if (parsed.protocol !== "https:" || !parsed.hostname) {
+    return tr("sky.settings.mirrorInvalidUrl", "请输入以 https:// 开头的完整有效网址");
+  }
+  if (parsed.search || parsed.hash) {
+    return tr("sky.settings.mirrorNoQueryOrHash", "市场镜像地址不可包含查询参数（?）或锚点（#）");
+  }
+  return null;
 }
 
 export interface SettingsViewProps {
@@ -253,16 +260,105 @@ function GeneralSettingsTab({
   const startupLanding: StartupLanding = preferences.startupLanding ?? "catalog";
   const sendShortcut: SendShortcut = preferences.sendShortcut ?? "enter";
   const busySendMode: BusySendMode = preferences.busySendMode ?? "queue";
-  const chatImageLimit = clampChatImageLimit(preferences.chatImageLimit);
+  const savedChatImageLimit = clampChatImageLimit(preferences.chatImageLimit);
 
+  const [optimisticLimit, setOptimisticLimit] = useState<number>(savedChatImageLimit);
+  const desiredLimitRef = useRef<number>(savedChatImageLimit);
+  const lastSavedLimitRef = useRef<number>(savedChatImageLimit);
+  const inFlightLimitRef = useRef<boolean>(false);
+  const limitMountedRef = useRef<boolean>(true);
+  const setPreferencesRef = useRef(setPreferences);
+  setPreferencesRef.current = setPreferences;
+  const limitDebounceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [editingLimit, setEditingLimit] = useState<string | null>(null);
-  const displayedLimit = editingLimit ?? String(chatImageLimit);
+  const displayedLimit = editingLimit ?? String(optimisticLimit);
+
+  const drainChatImageLimit = useCallback(() => {
+    if (inFlightLimitRef.current) return;
+    const target = desiredLimitRef.current;
+    if (target === lastSavedLimitRef.current) return;
+    inFlightLimitRef.current = true;
+    void setPreferencesRef
+      .current({ chatImageLimit: target })
+      .then(() => {
+        lastSavedLimitRef.current = target;
+      })
+      .catch(() => {
+        if (desiredLimitRef.current === target) {
+          desiredLimitRef.current = lastSavedLimitRef.current;
+          if (limitMountedRef.current) {
+            setOptimisticLimit(lastSavedLimitRef.current);
+          }
+        }
+      })
+      .finally(() => {
+        inFlightLimitRef.current = false;
+        if (
+          !limitDebounceTimerRef.current &&
+          desiredLimitRef.current !== lastSavedLimitRef.current
+        ) {
+          drainChatImageLimit();
+        }
+      });
+  }, []);
+
+  const flushChatImageLimit = useCallback(() => {
+    if (limitDebounceTimerRef.current) {
+      clearTimeout(limitDebounceTimerRef.current);
+      limitDebounceTimerRef.current = null;
+    }
+    drainChatImageLimit();
+  }, [drainChatImageLimit]);
+
+  useEffect(() => {
+    if (
+      inFlightLimitRef.current ||
+      limitDebounceTimerRef.current ||
+      desiredLimitRef.current !== lastSavedLimitRef.current
+    ) {
+      return;
+    }
+    lastSavedLimitRef.current = savedChatImageLimit;
+    desiredLimitRef.current = savedChatImageLimit;
+    setOptimisticLimit(savedChatImageLimit);
+  }, [savedChatImageLimit]);
+
+  useEffect(() => {
+    limitMountedRef.current = true;
+    return () => {
+      limitMountedRef.current = false;
+      if (limitDebounceTimerRef.current) {
+        clearTimeout(limitDebounceTimerRef.current);
+        limitDebounceTimerRef.current = null;
+      }
+      if (!inFlightLimitRef.current && desiredLimitRef.current !== lastSavedLimitRef.current) {
+        const latest = desiredLimitRef.current;
+        lastSavedLimitRef.current = latest;
+        void setPreferencesRef.current({ chatImageLimit: latest });
+      }
+    };
+  }, []);
+
+  const stepChatImageLimit = (delta: number) => {
+    setEditingLimit(null);
+    const next = clampChatImageLimit(desiredLimitRef.current + delta);
+    if (next === desiredLimitRef.current) return;
+    desiredLimitRef.current = next;
+    setOptimisticLimit(next);
+    if (limitDebounceTimerRef.current) clearTimeout(limitDebounceTimerRef.current);
+    limitDebounceTimerRef.current = setTimeout(() => {
+      limitDebounceTimerRef.current = null;
+      drainChatImageLimit();
+    }, 120);
+  };
 
   const commitChatImageLimit = (raw: number) => {
     setEditingLimit(null);
     if (!Number.isFinite(raw)) return;
     const clamped = clampChatImageLimit(Math.round(raw));
-    if (clamped !== chatImageLimit) void setPreferences({ chatImageLimit: clamped });
+    desiredLimitRef.current = clamped;
+    setOptimisticLimit(clamped);
+    flushChatImageLimit();
   };
 
   const updatePref = (patch: Partial<UiPreferences>) => {
@@ -272,6 +368,12 @@ function GeneralSettingsTab({
   return (
     <div className="paper-scroll-body sky-settings-scroll-body">
       <div className="paper-settings sp-standalone-settings">
+        <AutoSaveBadge
+          text={tr(
+            "sky.settings.generalSaveGuide",
+            "本页开关与快捷项修改后即时生效；仅调整「默认工作区存放位置」时需通过底部保存栏确认",
+          )}
+        />
         <div className="paper-settings-row" data-setting-row="startupLanding">
           <h2>{tr("sky.settings.landingTitle", "启动默认落点")}</h2>
           <fieldset>
@@ -406,9 +508,9 @@ function GeneralSettingsTab({
                 <Button
                   size="small"
                   variant="quiet"
-                  disabled={chatImageLimit <= 1}
+                  disabled={optimisticLimit <= 1}
                   aria-label={tr("sky.settings.chatImageLimitDec", "减少单条图片上限")}
-                  onClick={() => commitChatImageLimit(chatImageLimit - 1)}
+                  onClick={() => stepChatImageLimit(-1)}
                 >
                   −
                 </Button>
@@ -426,7 +528,9 @@ function GeneralSettingsTab({
                     if (/^\d+$/.test(nextText.trim())) {
                       const parsed = Number.parseInt(nextText.trim(), 10);
                       if (parsed >= 1 && parsed <= MAX_CHAT_IMAGE_LIMIT) {
-                        void setPreferences({ chatImageLimit: parsed });
+                        desiredLimitRef.current = parsed;
+                        setOptimisticLimit(parsed);
+                        flushChatImageLimit();
                       }
                     }
                   }}
@@ -444,9 +548,9 @@ function GeneralSettingsTab({
                 <Button
                   size="small"
                   variant="quiet"
-                  disabled={chatImageLimit >= MAX_CHAT_IMAGE_LIMIT}
+                  disabled={optimisticLimit >= MAX_CHAT_IMAGE_LIMIT}
                   aria-label={tr("sky.settings.chatImageLimitInc", "增加单条图片上限")}
-                  onClick={() => commitChatImageLimit(chatImageLimit + 1)}
+                  onClick={() => stepChatImageLimit(1)}
                 >
                   +
                 </Button>
@@ -456,7 +560,7 @@ function GeneralSettingsTab({
                   <Button
                     key={preset}
                     size="small"
-                    variant={chatImageLimit === preset ? "primary" : "quiet"}
+                    variant={optimisticLimit === preset ? "primary" : "quiet"}
                     onClick={() => commitChatImageLimit(preset)}
                   >
                     {preset === DEFAULT_CHAT_IMAGE_LIMIT

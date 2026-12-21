@@ -7,17 +7,17 @@ import { quotaUsage, type QuotaConsumptionStore } from "./quota-consumption-stor
 import { enforceSubscription, mergeUsageSources, priceLocalUsage, usageAccountBindings, type RecordedUsageBilling } from "./usage-merge.js";
 import { NativeUsageScanner, type NativeUsageReader } from "./usage-native-scanner.js";
 import { dateKey, inWindow, ledgerBucket, localBucket, UsageAggregate, usageSeries, usageWindows, validDate } from "./usage-stats.js";
-import { matchesLedger, matchesUsage, publicUsageEntry, safeUsageText, usageFacets, usageHeatmap, usageLabels, usageRow } from "./usage-view.js";
+import { matchesLedger, matchesUsage, publicUsageEntry, safeUsageText, unattributed, usageFacets, usageHeatmap, usageLabels, usageRow } from "./usage-view.js";
 
 const text = z.string().max(160).optional();
 const date = z.string().refine(validDate, "Expected a calendar date in YYYY-MM-DD format.").optional();
 const queryInput = z.strictObject({
   workspaceId: text, workspacePath: z.string().max(1024).optional(), memberId: text, identityId: text, accountId: text,
-  secretaryId: hikooIdSchema.optional(), recordId: z.string().min(1).max(256).optional(),
+  secretaryId: z.union([hikooIdSchema, z.literal(unattributed)]).optional(), recordId: z.string().min(1).max(256).optional(),
   targetId: text, model: text, gatewayId: text, groupId: text, externalKeyId: text,
   range: z.enum(["today", "24h", "7d", "30d", "90d", "custom"]).optional(), fromDate: date, toDate: date,
   source: z.enum(["all", "gateway", "account-pool", "native"]).optional(),
-  groupBy: z.enum(["workspace", "member", "identity", "account", "target", "model", "source", "provider", "group", "external-key", "date", "detail"]).optional(),
+  groupBy: z.enum(["workspace", "member", "secretary", "identity", "account", "target", "model", "source", "provider", "group", "external-key", "date", "detail"]).optional(),
 });
 const ledgerInput = queryInput.extend({
   date, status: z.union([z.enum(["all", "success", "ok", "error", "429", "5xx", "timeout", "network", "other"]), z.int().min(100).max(599)]).optional(),
@@ -88,8 +88,9 @@ export class UnifiedUsageService {
       const { workspaceId } = labels.scope({ ...row, source: "native" });
       return { ...row, workspaceId };
     });
+    const attribution = { secretaryId: query.secretaryId, recordId: query.recordId };
     const { local: merged, gateway, gatewayBilling, ledgerWindowStart, dedupedNativeCount } = mergeUsageSources(
-      runtime, native.entries.map(labels.scope), feed, identities, native.recordDirs, this.gatewayBilling, query,
+      runtime, native.entries.map(labels.scope), feed, identities, native.recordDirs, this.gatewayBilling, row => matchesUsage(row, attribution),
     );
     this.gatewayBilling = gatewayBilling;
     if (feed && gatewayBilling.size) await this.services.rememberGatewayBilling?.(gatewayBilling)

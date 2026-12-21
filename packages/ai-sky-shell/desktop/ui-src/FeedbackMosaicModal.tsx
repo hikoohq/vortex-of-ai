@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { tr } from "@hikoo-core/ai-weaver-ui";
-import { Button, LightDialog, usePaperToast, useUiLocale } from "@hikoo-core/ai-weaver-ui/react";
+import { Button, ConfirmDialog, LightDialog, usePaperToast, useUiLocale } from "@hikoo-core/ai-weaver-ui/react";
 import {
   DEFAULT_MOSAIC_BLOCK_SIZE,
   applyMosaicBrush,
@@ -47,6 +47,7 @@ export function FeedbackMosaicModal({ attachment, onCancel, onApply }: FeedbackM
   const [dirty, setDirty] = useState(false);
   const [ready, setReady] = useState(false);
   const [previewRect, setPreviewRect] = useState<DragRectPreview | null>(null);
+  const [discardConfirmOpen, setDiscardConfirmOpen] = useState(false);
 
   const hasCanvasDiff = useCallback((ctx: CanvasRenderingContext2D): boolean => {
     const baseline = originalPixelsRef.current;
@@ -62,6 +63,7 @@ export function FeedbackMosaicModal({ attachment, onCancel, onApply }: FeedbackM
     setCanUndo(false);
     setDirty(false);
     setPreviewRect(null);
+    setDiscardConfirmOpen(false);
     originalPixelsRef.current = null;
     undoSnapshotRef.current = null;
     dragStateRef.current = null;
@@ -258,24 +260,33 @@ export function FeedbackMosaicModal({ attachment, onCancel, onApply }: FeedbackM
     onApply(encoded);
   };
 
+  const handleRequestClose = useCallback(() => {
+    if (dirty) {
+      setDiscardConfirmOpen(true);
+      return;
+    }
+    onCancel();
+  }, [dirty, onCancel]);
+
   return (
-    <LightDialog
-      open={Boolean(attachment)}
-      onClose={onCancel}
-      size="lg"
-      title={tr("sky.feedback.mosaicTitle", "本地马赛克打码脱敏")}
-      className="hikoo-fb-dialog"
-      footer={
-        <div className="hikoo-fb-dialog-foot">
-          <Button size="small" onClick={onCancel}>
-            {tr("sky.feedback.mosaicCancel", "取消")}
-          </Button>
-          <Button size="small" variant="primary" disabled={!ready || !dirty} onClick={handleApply}>
-            {tr("sky.feedback.mosaicApply", "应用脱敏")}
-          </Button>
-        </div>
-      }
-    >
+    <>
+      <LightDialog
+        open={Boolean(attachment)}
+        onClose={handleRequestClose}
+        size="lg"
+        title={tr("sky.feedback.mosaicTitle", "本地马赛克打码脱敏")}
+        className="hikoo-fb-dialog"
+        footer={
+          <div className="hikoo-fb-dialog-foot">
+            <Button size="small" onClick={handleRequestClose}>
+              {tr("sky.feedback.mosaicCancel", "取消")}
+            </Button>
+            <Button size="small" variant="primary" disabled={!ready || !dirty} onClick={handleApply}>
+              {tr("sky.feedback.mosaicApply", "应用脱敏")}
+            </Button>
+          </div>
+        }
+      >
       <div className="hikoo-fb-mosaic-body">
         <div className="hikoo-fb-mosaic-toolbar">
           <p className="hikoo-fb-modal-sub">
@@ -337,6 +348,24 @@ export function FeedbackMosaicModal({ attachment, onCancel, onApply }: FeedbackM
           </div>
         </div>
       </div>
-    </LightDialog>
+      </LightDialog>
+
+      <ConfirmDialog
+        open={discardConfirmOpen}
+        danger
+        title={tr("sky.feedback.mosaicDiscardTitle", "放弃未应用的打码？")}
+        text={tr(
+          "sky.feedback.mosaicDiscardText",
+          "当前截图上还有未应用的马赛克修改，直接关闭会丢失本次打码结果。",
+        )}
+        cancelLabel={tr("sky.feedback.mosaicDiscardCancel", "继续打码")}
+        confirmLabel={tr("sky.feedback.mosaicDiscardConfirm", "放弃修改")}
+        onCancel={() => setDiscardConfirmOpen(false)}
+        onConfirm={() => {
+          setDiscardConfirmOpen(false);
+          onCancel();
+        }}
+      />
+    </>
   );
 }

@@ -68,6 +68,8 @@ export interface VendorRouteRule {
   enabled?: boolean;
 }
 
+export type MarketMirrorUrlErrorReason = "invalid_url" | "credentials" | "query_or_fragment" | "private_host";
+
 export interface NetworkRoutingConfig {
   specVersion: "1";
   nodes: ProxyNode[];

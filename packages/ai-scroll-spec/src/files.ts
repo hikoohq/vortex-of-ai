@@ -2,7 +2,7 @@ import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { link, lstat, mkdir, mkdtemp, open, readdir, readFile, realpath, rename, rm, rmdir, stat, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
-import { alreadyExists, failedPrecondition, invalidArgument, notFound } from "@hikoo-core/ai-law-contracts";
+import { DETAIL_CODES, alreadyExists, failedPrecondition, invalidArgument, notFound } from "@hikoo-core/ai-law-contracts";
 import { parseMarkdownFrontmatter, SKILL_FRONTMATTER_MAX_ALIASES } from "./frontmatter.js";
 import { checkId, common, directories, parseJson, versioned, type Document, type Kind, type Resource, type ResolvedTool, type Skill } from "./model.js";
 import { readWorkspaceFile, validateWorkspaceFile, workspacePaths, type WorkspaceFile } from "./workspace.js";
@@ -102,7 +102,7 @@ async function skillFiles(root: string, destination?: string, entries?: readonly
       await writeFile(target, bytes, { flag: "wx", mode });
     }
   }
-  if (markdown === undefined) throw invalidArgument("Missing SKILL.md");
+  if (markdown === undefined) throw invalidArgument("Missing SKILL.md", { code: DETAIL_CODES.SKILL_MISSING_ENTRYPOINT });
   return { digest: hash.digest("hex"), markdown, sidecar };
 }
 export async function readSkill(path: string, id: string): Promise<Skill> {

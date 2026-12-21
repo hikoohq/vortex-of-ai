@@ -19,7 +19,7 @@ body {
   background: var(--sp-paper-deep);
 }
 
-/* Top-right starry-sky controls, aligned with .sp-window-title and sitting clear above .catalog-return */
+/* Top-right starry-sky controls, aligned with .sp-window-title and hosting #catalog-return inline */
 .sky-utility-bar {
   position: absolute;
   top: max(12px, calc((var(--book-top) - var(--frame-edge)) / 2 - 15px));
@@ -232,13 +232,25 @@ body {
 }
 .hikoo-codex-tile:focus-visible .hikoo-codex-frame { outline: 2px solid var(--sp-focus); outline-offset: 2px; }
 
-.hikoo-codex-index {
+.hikoo-codex-frame-head {
   position: absolute;
-  top: 2px;
-  left: 6px;
-  z-index: var(--sp-z-local);
+  top: 4px;
+  left: 4px;
+  right: 4px;
+  z-index: var(--sp-z-controls);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 3px;
+  min-width: 0;
+  max-width: calc(100% - 8px);
+  pointer-events: none;
+}
+
+.hikoo-codex-index {
+  flex: 0 0 auto;
   font-family: var(--sp-font-title);
-  font-size: clamp(0.95rem, 1.35vw, 1.2rem);
+  font-size: clamp(0.75rem, 1.05vw, 0.95rem);
   font-weight: 500;
   line-height: 1;
   color: var(--codex-gold-deep);
@@ -266,22 +278,29 @@ body {
 }
 
 .hikoo-codex-coming-soon-badge {
-  position: absolute;
-  top: 5px;
-  right: 5px;
-  z-index: var(--sp-z-controls);
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 100%;
+  box-sizing: border-box;
   display: inline-flex;
   align-items: center;
-  padding: 2px 6px;
+  padding: 1px 5px;
   border: 1px solid var(--sp-line-gold, var(--sp-line-strong));
   border-radius: 999px;
   background: var(--sp-paper);
   color: var(--sp-ink-2);
-  font-size: 0.625rem;
+  font-size: 0.5625rem;
   font-weight: 600;
-  line-height: 1.2;
+  letter-spacing: -0.01em;
+  line-height: 1.25;
   white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
   pointer-events: none;
+}
+
+:root:lang(en) .hikoo-codex-coming-soon-badge {
+  padding: 1px 4px;
 }
 
 .hikoo-codex-card.is-coming-soon .hikoo-codex-emblem {
@@ -290,8 +309,32 @@ body {
 
 .hikoo-codex-emblem { display: block; width: 100%; height: 100%; }
 .hikoo-codex-meta { display: grid; gap: 2px; min-width: 0; }
-.hikoo-codex-sub { font-size: 0.625rem; line-height: 1.2; letter-spacing: 0.03em; color: var(--sp-ink-3); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.hikoo-codex-name { font-family: var(--sp-font-title); font-size: clamp(0.8rem, 0.98vw, 0.92rem); font-weight: 600; line-height: 1.25; color: var(--sp-ink); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.hikoo-codex-sub {
+  font-size: 0.625rem;
+  line-height: 1.28;
+  letter-spacing: 0.02em;
+  color: var(--sp-ink-3);
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.hikoo-codex-name {
+  font-family: var(--sp-font-title);
+  font-size: clamp(0.8rem, 0.98vw, 0.92rem);
+  font-weight: 600;
+  line-height: 1.25;
+  color: var(--sp-ink);
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: normal;
+}
 .hikoo-codex-rule { display: block; height: 1px; margin-top: 3px; background: var(--codex-gold); opacity: 0.65; transition: opacity 160ms ease; }
 .hikoo-codex-card:hover .hikoo-codex-rule, .hikoo-codex-card.is-active .hikoo-codex-rule { opacity: 1; }
 
@@ -497,6 +540,33 @@ body {
   color: var(--sp-ink);
 }
 
+/* Flow #catalog-return inline inside .sky-utility-bar so badges or EN labels never cause overlap (#34) */
+.sky-utility-bar > .catalog-return {
+  position: static;
+  top: auto;
+  right: auto;
+  bottom: auto;
+  flex: none;
+  min-width: auto;
+  min-height: 28px;
+  height: 28px;
+  padding: 0 11px;
+  border-radius: 999px;
+  border-bottom: 1px solid var(--sp-line-gold);
+  box-shadow: none;
+  font-size: 0.75rem;
+  font-weight: 600;
+  line-height: 1;
+}
+
+.sky-utility-bar > .catalog-return[hidden] {
+  display: none;
+}
+
+.sky-utility-bar > .catalog-return:hover {
+  transform: none;
+}
+
 /* Desktop (>55rem) top-bar button spacing, strictly isolated from <=55rem narrow rules */
 @media (min-width: 55.01rem) {
   :root:not([data-sp-frame="borderless"]) .sky-utility-bar {
@@ -504,13 +574,9 @@ body {
       6px,
       min(
         calc((var(--book-top) - var(--frame-edge)) / 2 - 15px),
-        calc(var(--book-top) - var(--frame-edge) - clamp(1.9rem, 3.6vh, 2.25rem) - 33px)
+        calc(var(--book-top) - var(--frame-edge) - 34px)
       )
     );
-  }
-  /* Seat the book-edge catalog tab right under the utility bar, strictly clear of the top-right corner ornament */
-  :root:not([data-sp-frame="borderless"]) .workspace .catalog-return {
-    right: calc(var(--book-end) - var(--frame-edge) + max(5.3rem, calc(88 * var(--frame-scale) + 10px)));
   }
   :root:not([data-sp-frame="borderless"]) .workspace .sp-window-title {
     max-width: calc(100% - var(--book-start) - var(--book-end) - 24.3rem);
@@ -518,25 +584,19 @@ body {
   :root:not([data-sp-frame="borderless"]):lang(en) .workspace .sp-window-title {
     max-width: calc(100% - var(--book-start) - var(--book-end) - 26.8rem);
   }
-  :root:not([data-sp-frame="borderless"]) .workspace:has(#btn-popout-tool:not([hidden])) .sp-window-title {
+  :root:not([data-sp-frame="borderless"]) .workspace:has(#catalog-return:not([hidden])) .sp-window-title {
     max-width: calc(100% - var(--book-start) - var(--book-end) - 30.8rem);
   }
-  :root:not([data-sp-frame="borderless"]):lang(en) .workspace:has(#btn-popout-tool:not([hidden])) .sp-window-title {
+  :root:not([data-sp-frame="borderless"]):lang(en) .workspace:has(#catalog-return:not([hidden])) .sp-window-title {
     max-width: calc(100% - var(--book-start) - var(--book-end) - 33.8rem);
   }
+  :root:not([data-sp-frame="borderless"]) .workspace:has(#catalog-return:not([hidden])):has(#btn-popout-tool:not([hidden])) .sp-window-title {
+    max-width: calc(100% - var(--book-start) - var(--book-end) - 36.8rem);
+  }
+  :root:not([data-sp-frame="borderless"]):lang(en) .workspace:has(#catalog-return:not([hidden])):has(#btn-popout-tool:not([hidden])) .sp-window-title {
+    max-width: calc(100% - var(--book-start) - var(--book-end) - 39.8rem);
+  }
 
-  :root[data-sp-frame="borderless"] .workspace .catalog-return {
-    right: 22.2rem;
-  }
-  :root[data-sp-frame="borderless"]:lang(en) .workspace .catalog-return {
-    right: 24.0rem;
-  }
-  :root[data-sp-frame="borderless"] .workspace:has(#btn-popout-tool:not([hidden])) .catalog-return {
-    right: 28.0rem;
-  }
-  :root[data-sp-frame="borderless"]:lang(en) .workspace:has(#btn-popout-tool:not([hidden])) .catalog-return {
-    right: 30.0rem;
-  }
   :root[data-sp-frame="borderless"] .workspace .sp-window-title {
     max-width: calc(100% - 24.3rem);
   }
@@ -555,10 +615,11 @@ body {
   :root:not([data-sp-frame="borderless"]) .sky-utility-btn {
     min-height: 24px;
   }
-  :root:not([data-sp-frame="borderless"]) .workspace .catalog-return {
+  :root:not([data-sp-frame="borderless"]) .sky-utility-bar > .catalog-return {
     min-height: 24px;
-    padding: 0.14rem 0.78rem 0.18rem;
-    font-size: 0.78rem;
+    height: 24px;
+    padding: 0 9px;
+    font-size: 0.74rem;
   }
 }
 
@@ -571,20 +632,11 @@ body {
   }
   .sky-utility-btn > span:not(.sky-utility-btn-badge) { display: none; }
   .sky-utility-btn { padding: 0 8px; }
-  :root:not([data-sp-frame="borderless"]) .workspace .catalog-return {
-    top: auto;
-    bottom: calc(100% - var(--book-top) + var(--frame-edge) - 1px);
-    right: calc(var(--sky-bar-right) + 218px);
-    z-index: var(--sp-z-controls);
-    min-width: auto;
+  .sky-utility-bar > .catalog-return {
     min-height: 26px;
     height: 26px;
     padding: 0 10px;
     font-size: 0.75rem;
-    line-height: 1;
-  }
-  :root:not([data-sp-frame="borderless"]) .workspace:has(#btn-popout-tool:not([hidden])) .catalog-return {
-    right: calc(var(--sky-bar-right) + 256px);
   }
   :root:not([data-sp-frame="borderless"]) .workspace .sp-window-title {
     max-width: calc(100% - var(--sky-bar-right) - 236px);
@@ -601,20 +653,9 @@ body {
     right: 10px;
     gap: 6px;
   }
-  :root[data-sp-frame="borderless"] .workspace .catalog-return {
-    top: 6px;
-    bottom: auto;
-    right: 226px;
-    z-index: var(--sp-z-controls);
-    min-width: auto;
+  :root[data-sp-frame="borderless"] .sky-utility-bar > .catalog-return {
     min-height: 28px;
     height: 28px;
-    padding: 0 10px;
-    font-size: 0.75rem;
-    line-height: 1;
-  }
-  :root[data-sp-frame="borderless"] .workspace:has(#btn-popout-tool:not([hidden])) .catalog-return {
-    right: 264px;
   }
   :root[data-sp-frame="borderless"] .workspace .sp-window-title {
     max-width: calc(100% - 236px);
@@ -631,20 +672,12 @@ body {
   .workspace { --sky-bar-right: 10px; }
   .sky-utility-btn--overflowable { display: none !important; }
   .sky-utility-more-slot { display: inline-flex; }
-  :root:not([data-sp-frame="borderless"]) .workspace .catalog-return,
-  :root:not([data-sp-frame="borderless"]) .workspace:has(#btn-popout-tool:not([hidden])) .catalog-return {
-    right: calc(var(--sky-bar-right) + 84px);
-  }
   :root:not([data-sp-frame="borderless"]) .workspace .sp-window-title {
     max-width: calc(100% - var(--sky-bar-right) - 96px);
   }
   :root:not([data-sp-frame="borderless"]) .workspace:has(#catalog-return:not([hidden])) .sp-window-title,
   :root:not([data-sp-frame="borderless"]) .workspace:has(#catalog-return:not([hidden])):has(#btn-popout-tool:not([hidden])) .sp-window-title {
     max-width: calc(100% - var(--sky-bar-right) - 178px);
-  }
-  :root[data-sp-frame="borderless"] .workspace .catalog-return,
-  :root[data-sp-frame="borderless"] .workspace:has(#btn-popout-tool:not([hidden])) .catalog-return {
-    right: 92px;
   }
   :root[data-sp-frame="borderless"] .workspace .sp-window-title {
     max-width: calc(100% - 104px);
@@ -1033,9 +1066,36 @@ body {
 
 .hikoo-onboard-foot {
   flex: 0 0 auto;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 16px;
   padding: var(--sp-space-3, 12px) var(--sp-space-4, 16px);
   border-top: 1px solid var(--sp-line);
   background: var(--sp-paper-raised);
+}
+
+.hikoo-onboard-suppress-check {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: var(--sp-text-data-small, 0.75rem);
+  color: var(--sp-ink-2);
+  cursor: pointer;
+  user-select: none;
+}
+
+.hikoo-onboard-suppress-check input[type="checkbox"] {
+  width: 15px;
+  height: 15px;
+  margin: 0;
+  accent-color: var(--sp-gold);
+  cursor: pointer;
+}
+
+.hikoo-onboard-suppress-check:hover {
+  color: var(--sp-ink);
 }
 
 @keyframes hikoo-onboard-enter {
