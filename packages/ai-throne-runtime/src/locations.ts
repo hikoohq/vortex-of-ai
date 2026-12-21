@@ -1,7 +1,7 @@
 import { lstat, realpath, rm } from "node:fs/promises";
 import { homedir } from "node:os";
 import { delimiter, dirname, extname, isAbsolute, join, resolve } from "node:path";
-import { DETAIL_CODES, failedPrecondition, invalidArgument, mergeHarnessCapabilities, notSupported, supportsEmbeddedTerminal,
+import { DETAIL_CODES, failedPrecondition, forbidden, invalidArgument, mergeHarnessCapabilities, notSupported, supportsEmbeddedTerminal, unavailable,
   type HarnessAdapter, type HarnessInstallation,
   type RpcCallContext } from "@hikoo-core/ai-law-contracts";
 import { checkId, object, readCatalog, readResource, resolveIdentity, resolveSessionRoute, worktreePath,
@@ -17,6 +17,20 @@ import { terminalPlatformUnsupported } from "./pty-session.js";
 import { discoverDefaultWindowsTerminal, launchWindowsTerminal, openExternalTui } from "./terminal-apps.js";
 
 export { writeLauncher } from "./launchers.js";
+
+async function resolveTerminalCwd(cwd: unknown): Promise<string> {
+  if (typeof cwd !== "string" || !isAbsolute(cwd) || cwd.includes("\0"))
+    throw invalidArgument("Terminal cwd must be an absolute path.");
+  const missing = (error: NodeJS.ErrnoException) => {
+    if (error.code !== "ENOENT" && error.code !== "ENOTDIR") throw error;
+  };
+  const directory = await realpath(cwd).catch(missing);
+  if (!directory || !(await lstat(directory).catch(missing))?.isDirectory()) {
+    throw failedPrecondition("Terminal working directory does not exist or is not a directory.",
+      { code: "TERMINAL_CWD_NOT_FOUND", path: cwd });
+  }
+  return directory;
+}
 
 export async function openExternalAt(cwd: string) {
   if (!isAbsolute(cwd)) throw invalidArgument("Terminal cwd must be absolute.");
@@ -48,11 +62,11 @@ export class Locations {
     if (result.code !== 0) throw failedPrecondition("Could not open the identity browser.");
     return { ...plan, warnings: plan.isolated ? [] : [{ code: "BROWSER_NOT_ISOLATED" }] };
   }
-  private async resolveTarget(params: Record<string, unknown>, actionLabel: string, allowCwd = false) {
+  private async resolveTarget(params: Record<string, unknown>, actionLabel: string, cwdKind?: "desktop" | "terminal") {
     const worktreeLocation = params.worktree !== undefined;
     const memberLocation = params.workspaceId !== undefined || params.memberId !== undefined;
     const allowed = worktreeLocation ? ["workspaceId", "worktree", "identity", "harness"]
-      : memberLocation ? ["workspaceId", "memberId"] : allowCwd ? ["identity", "harness", "cwd"] : ["identity", "harness"];
+      : memberLocation ? ["workspaceId", "memberId"] : cwdKind ? ["identity", "harness", "cwd"] : ["identity", "harness"];
     if (Object.keys(params).some((key) => !allowed.includes(key))) throw invalidArgument("Unsupported location parameter.");
     let ref: IdentityRef, cwd = homedir(), root: string | undefined;
     let member: { root: string; workspaceId: string; memberId: string } | undefined;
@@ -76,6 +90,8 @@ export class Locations {
         cwd = await existingLocation(root, worktreePath(root, member, repo));
         if (cwd === root || !await lstat(join(cwd, ".git")).then(info => info.isFile(), () => false))
           throw failedPrecondition("Expected a linked Git worktree.", { code: "WORKTREE_NOT_LINKED" });
+      } else if (params.cwd !== undefined && cwdKind === "terminal") {
+        cwd = await resolveTerminalCwd(params.cwd);
       } else if (params.cwd !== undefined) {
         if (typeof params.cwd !== "string" || !isAbsolute(params.cwd)) throw invalidArgument("Desktop cwd must be absolute.");
         const directory = await realpath(params.cwd).catch(() => undefined);
@@ -90,7 +106,7 @@ export class Locations {
     return { harness, identity: resolved.identity, model: resolved.options.model, route: resolveSessionRoute(resolved.identity), cwd, member, root };
   }
   private async location(params: Record<string, unknown>) {
-    const target = await this.resolveTarget(params, "opening a terminal");
+    const target = await this.resolveTarget(params, "opening a terminal", "terminal");
     if (target.route.mode === "gateway") {
       throw failedPrecondition(
         "This identity uses a model gateway and does not use native CLI subscription login. Configure gateway credentials in Gateway.",
@@ -140,7 +156,7 @@ export class Locations {
     if (caller.callerKind === "ui" && Object.keys(params).some(key => !["identity", "harness", "cwd"].includes(key)))
       throw invalidArgument("Expected an identity or harness.");
     const allowCwd = caller.callerKind === "plugin" || caller.callerKind === "ui" || caller.callerKind === "host";
-    const target = await this.resolveTarget(params, "opening the desktop app", allowCwd);
+    const target = await this.resolveTarget(params, "opening the desktop app", allowCwd ? "desktop" : undefined);
     await this.requireNativeDesktop(target.route, target.harness.targetId);
     const adapter = this.adapterFor(target.harness.targetId);
     if (!adapter.capabilities.openDesktop || !adapter.openDesktop) {
@@ -215,13 +231,24 @@ export class Locations {
     return adapter.recover({ action, installation, cwd, environment });
   }
   async openTerminal(params: Record<string, unknown>, caller: RpcCallContext) {
-    const { mode, ...locationParams } = params;
-    if (caller.callerKind === "ui" && Object.keys(locationParams).some(key => key !== "identity" && key !== "harness"))
+    const { mode, surface, validateOnly, ...locationParams } = params;
+    if (validateOnly !== undefined) {
+      if (validateOnly !== true || mode !== undefined || surface !== undefined ||
+          Object.keys(locationParams).some(key => key !== "cwd")) throw invalidArgument("Expected only a working directory.");
+      return { cwd: await resolveTerminalCwd(locationParams.cwd) };
+    }
+    if (caller.callerKind === "ui" && Object.keys(locationParams).some(key => !["identity", "harness", "cwd"].includes(key)))
       throw invalidArgument("Expected an identity or harness.");
     if (mode !== undefined && mode !== "embedded" && mode !== "external")
       throw invalidArgument("Invalid terminal mode.");
-    if (mode === "embedded" && !(this.terminals?.pty.supported ?? supportsEmbeddedTerminal(process.platform)))
+    if (surface !== undefined && (surface !== "workbench" || mode === "external")) throw invalidArgument("Invalid terminal surface.");
+    const workbench = surface === "workbench";
+    if (workbench && caller.callerKind !== "host" && caller.callerKind !== "ui")
+      throw forbidden("The CLI workbench requires an official identity UI or host.");
+    const embedded = mode === "embedded" || workbench;
+    if (embedded && !(this.terminals?.pty.supported ?? supportsEmbeddedTerminal(process.platform)))
       throw terminalPlatformUnsupported();
+    if (embedded && !this.terminals?.shellOnline()) throw unavailable("The Hikoo terminal is unavailable.");
     const location = await this.location(locationParams);
     const env: Record<string, string> = { ...location.environment.env,
       PATH: dirname(location.entryPath) + delimiter + (process.env.PATH ?? "") };
@@ -266,7 +293,8 @@ export class Locations {
       try {
         const { terminalId } = await this.terminals.pty.open({
           kind: "shell", title: location.identity?.name, cwd: location.cwd,
-          command: shell, args: ["-i"], env: shellEnv, focus: true,
+          command: shell, args: ["-i"], env: shellEnv, focus: !workbench,
+          ...(workbench && { meta: { workbench: true, identityId: location.identity?.id, identityName: location.identity?.name } }),
         }, () => { void cleanBrowser().catch(() => {}); });
         return { opened: true as const, mode: "embedded" as const, terminalId, warnings };
       } catch (error) {
@@ -276,6 +304,7 @@ export class Locations {
     }
     let file: string | undefined;
     try {
+      if (embedded) throw unavailable("The Hikoo terminal is unavailable.");
       file = await writeLauncher(this.privateRoot, `const {spawn} = require('node:child_process');
 const {rm} = require('node:fs/promises');
 const env = {...${location.isolatedLogin ? "{TERM: process.env.TERM || 'xterm-256color'}" : "process.env"},...${JSON.stringify(shellEnv)}}; delete env.ELECTRON_RUN_AS_NODE;

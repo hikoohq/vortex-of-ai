@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { createWorkspace, globalKnowledgeDir, putSkill, readCatalog, readResource, writeResource } from "./files.js";
-import { appendEvent, browserPath, harnessPath, inspectRelayCleanupGuard, memberPaths, readCursors, readEvents, readGroup,
+import { appendEvent, browserPath, countWorkspaceRelayThreads, harnessPath, inspectRelayCleanupGuard, memberPaths, readCursors, readEvents, readGroup,
   readSessionIndex, readWorkspaceFile, relayThreadPaths, repoKnowledgeDir, resolveWorkspaceArchived, subagentWorktreeMemberId, workspacePaths,
   validateGroup, validateWorkspaceFile, validateWorkspacePortRange, validateWorkspaceServices,
   worktreePath, writeCursors, writeGroup, writeSessionIndex, writeWorkspaceFile, type GroupEvent } from "./workspace.js";
@@ -66,6 +66,19 @@ test("identity edits preserve unknown fields and reject invalid writes before re
   assert.deepEqual((await readCatalog(home)).errors, []);
 });
 
+test("legacy context windows fall back without losing the identity or blocking edits", async t => {
+  const home = await temporary(t), dir = join(home, "identities");
+  await mkdir(dir);
+  await writeFile(join(dir, "daily.json"), JSON.stringify({ specVersion: "1", harness: "local", contextWindowTokens: 1 }));
+  assert.equal((await readResource(home, "identity", "daily")).document.contextWindowTokens, undefined);
+  await assert.rejects(writeResource(home, "identity", "daily", { contextWindowTokens: 1 }), { code: "INVALID_ARGUMENT" });
+  await writeResource(home, "identity", "daily", { name: "Daily" });
+  assert.equal((await readResource(home, "identity", "daily")).name, "Daily");
+  await assert.rejects(writeResource(home, "identity", "daily", { contextWindowTokens: 100_000_001 }), { code: "INVALID_ARGUMENT" });
+  await writeResource(home, "identity", "daily", { contextWindowTokens: 1_024 });
+  assert.equal((await readResource(home, "identity", "daily")).document.contextWindowTokens, 1_024);
+});
+
 test("shared workspace layout persists project settings, group, session and cursor contracts", async (t) => {
   const root = await temporary(t);
   assert.equal(harnessPath(root, "lead", "codex"), join(root, ".hikoo", "harness", "lead", "codex"));
@@ -114,8 +127,11 @@ test("shared workspace layout persists project settings, group, session and curs
   await assert.rejects(writeCursors(root, { lead: -1 }));
   assert.deepEqual(await readCursors(root), { lead: 3 });
   const relay = relayThreadPaths(root, "review"), worktreeMemberId = subagentWorktreeMemberId("draft");
+  assert.equal(await countWorkspaceRelayThreads(root), 0);
   const tree = worktreePath(root, worktreeMemberId, "web"), done = { id: "draft", status: "completed", worktreeMemberId, repoId: "web" };
   await Promise.all([mkdir(relay.dir, { recursive: true }), mkdir(tree, { recursive: true })]);
+  await symlink(relay.dir, join(workspacePaths(root).relayThreads, "alias"), "dir");
+  assert.equal(await countWorkspaceRelayThreads(root), 1);
   await Promise.all([writeFile(relay.meta, JSON.stringify({ status: "idle", activeTurnId: "turn" })),
     writeFile(relay.subagents, JSON.stringify({ specVersion: "1", items: [{ id: "run", status: "running" }, done] }))]);
   const guard = await inspectRelayCleanupGuard(root);

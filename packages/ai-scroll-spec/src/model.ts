@@ -1,5 +1,5 @@
 import { isAbsolute } from "node:path";
-import { invalidArgument, isExecutionPermissionMode, isValidHikooId,
+import { invalidArgument, isExecutionPermissionMode, isValidHikooId, MAX_CONTEXT_WINDOW_TOKENS, MIN_CONTEXT_WINDOW_TOKENS,
   type ExecutionPermissionMode, type HarnessDefaults, type IdentityMarketRecommendations } from "@hikoo-core/ai-law-contracts";
 import type { Issue } from "./issues.js";
 import {
@@ -26,6 +26,7 @@ import {
 } from "./primitives.js";
 
 export * from "./gateway.js";
+export { MAX_CONTEXT_WINDOW_TOKENS, MIN_CONTEXT_WINDOW_TOKENS } from "@hikoo-core/ai-law-contracts";
 export {
   assertWritableSpecVersion, checkId, common, configDigest, directories, object, string, versioned,
   FORBIDDEN_SECRET_FIELDS, rejectSecretFields, validateAvatarUri, type Document, type Kind,
@@ -118,12 +119,14 @@ export function parseSelections(value: unknown, field = "tools"): Selection[] {
 
 const MCP_BINDINGS_KEYS = new Set(["env", "headers"]);
 
-function parseContextWindowTokens(value: unknown): number | undefined {
+function parseContextWindowTokens(value: unknown, allowLegacyContextWindow = false): number | undefined {
   if (value === undefined) return undefined;
-  if (typeof value !== "number" || !Number.isSafeInteger(value) || value <= 0) {
-    throw invalidArgument("contextWindowTokens must be a positive safe integer.");
+  if (typeof value === "number" && Number.isSafeInteger(value)) {
+    if (value >= MIN_CONTEXT_WINDOW_TOKENS && value <= MAX_CONTEXT_WINDOW_TOKENS) return value;
+    if (allowLegacyContextWindow && value > 0) return undefined;
   }
-  return value;
+  throw invalidArgument(`contextWindowTokens must be an integer between ${MIN_CONTEXT_WINDOW_TOKENS} and ${MAX_CONTEXT_WINDOW_TOKENS}.`,
+    { field: "contextWindowTokens", min: MIN_CONTEXT_WINDOW_TOKENS, max: MAX_CONTEXT_WINDOW_TOKENS });
 }
 
 export function parseHarnessDefault(value: unknown, field: keyof HarnessDefaults, { allowBlank = false } = {}): string | undefined {
@@ -150,12 +153,15 @@ function parseMarketRecommendations(value: unknown): IdentityMarketRecommendatio
   };
 }
 
-export function parseJson(kind: Exclude<Kind, "skill">, id: string, value: unknown): Exclude<Resource, Skill> {
+export function parseJson(kind: Exclude<Kind, "skill">, id: string, value: unknown,
+  { allowLegacyContextWindow = false } = {}): Exclude<Resource, Skill> {
   if (kind === "gateway") return validateGateway(id, value);
   let doc = versioned(value);
-  if (kind === "identity" && Object.hasOwn(doc, "login")) {
-    const { login: _legacyLogin, ...identity } = doc;
-    doc = identity;
+  let contextWindowTokens: number | undefined;
+  if (kind === "identity") {
+    const { login: _legacyLogin, contextWindowTokens: rawContextWindow, ...identity } = doc;
+    contextWindowTokens = parseContextWindowTokens(rawContextWindow, allowLegacyContextWindow);
+    doc = { ...identity, ...(contextWindowTokens !== undefined && { contextWindowTokens }) };
   }
   rejectSecretFields(doc, "open " + kind + " document", kind === "mcp" ? { skipKeys: MCP_BINDINGS_KEYS } : undefined);
   const fields = common(id, doc);
@@ -178,7 +184,6 @@ export function parseJson(kind: Exclude<Kind, "skill">, id: string, value: unkno
       delete options.gateway;
     }
     const avatar = doc.avatar === undefined ? undefined : validateAvatarUri(doc.avatar);
-    const contextWindowTokens = parseContextWindowTokens(doc.contextWindowTokens);
     const harness = doc.harness === undefined || doc.harness === "" ? undefined : checkId(doc.harness);
     const marketRecommendations = doc.marketRecommendations === undefined ? undefined : parseMarketRecommendations(doc.marketRecommendations);
     return { ...fields, ...options, kind, harness, tools: parseSelections(doc.tools),

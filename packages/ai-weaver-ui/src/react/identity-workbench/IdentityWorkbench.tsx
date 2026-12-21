@@ -15,7 +15,8 @@ import { usePaperToast } from "../paper-toast.js";
 import { EMPTY_FILTER_STATE, type FilterState } from "../workbench-model.js";
 import { HarnessBaseDetail, type BaseHarnessSubTab } from "./HarnessBaseDetail.js";
 import { HarnessCapabilityMatrix } from "./HarnessCapabilityMatrix.js";
-import { IdentityDerivedDetail } from "./IdentityDerivedDetail.js";
+import { IdentityDerivedDetail, type DerivedSubTab } from "./IdentityDerivedDetail.js";
+import { resolveRequestedDerivedSubTab } from "./harness-probe-status.js";
 import { IdentityTreeSidebar } from "./IdentityTreeSidebar.js";
 import {
   SharedCopyIdentityDrawer,
@@ -34,6 +35,8 @@ export interface IdentityWorkbenchFocusRequest {
   seq: number;
   ref?: CoreIdentityRef;
   baseSubTab?: BaseHarnessSubTab;
+  derivedSubTab?: DerivedSubTab;
+  tab?: string;
   scan?: boolean;
   returnPageId?: ShellBookmarkPageId;
 }
@@ -96,6 +99,10 @@ export function IdentityWorkbench({
   const [requestedBaseSubTab, setRequestedBaseSubTab] = useState<{
     seq: number;
     tab: BaseHarnessSubTab;
+  } | null>(null);
+  const [requestedDerivedSubTab, setRequestedDerivedSubTab] = useState<{
+    seq: number;
+    tab: DerivedSubTab;
   } | null>(null);
   const [quickLaunchTarget, setQuickLaunchTarget] = useState<IdentityLaunchRequest | null>(null);
   const [matrixOpen, setMatrixOpen] = useState(false);
@@ -197,6 +204,10 @@ export function IdentityWorkbench({
     }
     if (focusRequest.baseSubTab) {
       setRequestedBaseSubTab({ seq: ++subTabSeqRef.current, tab: focusRequest.baseSubTab });
+    }
+    const nextDerivedTab = resolveRequestedDerivedSubTab(focusRequest);
+    if (nextDerivedTab) {
+      setRequestedDerivedSubTab({ seq: ++subTabSeqRef.current, tab: nextDerivedTab });
     }
   }, [ctrl, focusRequest, revealDetail]);
 
@@ -368,6 +379,7 @@ export function IdentityWorkbench({
           gatewayQuotasById={ctrl.gatewayQuotasById}
           allTags={ctrl.allTags}
           isMobile={tier === "mobile"}
+          requestedSubTab={requestedDerivedSubTab}
           renderIdentityActions={renderIdentityActions}
           getIdentityMoreActions={getIdentityMoreActions}
           onOpenPublish={onOpenPublish}

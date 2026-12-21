@@ -42,12 +42,112 @@ export function PopoverPortal({ children }: { children: ReactNode }) {
   return createPortal(children, document.body);
 }
 
+const SCROLL_OVERFLOW_RE = /^(?:auto|scroll|overlay)$/;
+
+interface ScrollAncestorBounds {
+  top: number;
+  bottom: number;
+  left: number;
+  right: number;
+  hasVerticalScrollContainer: boolean;
+}
+
+function getScrollAncestorBounds(anchor: HTMLElement, viewW: number, viewH: number): ScrollAncestorBounds {
+  let top = 0;
+  let bottom = viewH;
+  let left = 0;
+  let right = viewW;
+  let hasVerticalScrollContainer = false;
+  if (typeof window === "undefined" || typeof window.getComputedStyle !== "function") {
+    return { top, bottom, left, right, hasVerticalScrollContainer };
+  }
+  let cur = anchor.parentElement;
+  while (cur && cur !== document.body && cur !== document.documentElement) {
+    const style = window.getComputedStyle(cur);
+    const overflowY = style?.overflowY ?? "";
+    const overflowX = style?.overflowX ?? "";
+    const isScrollY = SCROLL_OVERFLOW_RE.test(overflowY);
+    const isScrollX = SCROLL_OVERFLOW_RE.test(overflowX);
+    if (isScrollY || isScrollX) {
+      const r = cur.getBoundingClientRect();
+      if (r.height > 0 && r.bottom > r.top) {
+        const verticalScrollable = isScrollY && (cur.scrollHeight > cur.clientHeight + 1 || r.height >= 120);
+        if (verticalScrollable) {
+          top = Math.max(top, r.top);
+          bottom = Math.min(bottom, r.bottom);
+          hasVerticalScrollContainer = true;
+        }
+      }
+      if (r.width > 0 && r.right > r.left) {
+        const horizontalScrollable = isScrollX && (cur.scrollWidth > cur.clientWidth + 1 || r.width >= 160);
+        if (horizontalScrollable) {
+          left = Math.max(left, r.left);
+          right = Math.min(right, r.right);
+        }
+      }
+    }
+    cur = cur.parentElement;
+  }
+  return { top, bottom, left, right, hasVerticalScrollContainer };
+}
+
+function getTopChromeBottom(anchor: HTMLElement, viewH: number): number {
+  if (typeof document === "undefined" || typeof document.querySelector !== "function") return 0;
+  if (anchor.closest?.("[data-dialog-stack-layer='true']")) return 0;
+  const chrome = document.querySelector<HTMLElement>(".sky-utility-bar");
+  if (!chrome || chrome.hidden || chrome.contains(anchor)) return 0;
+  const rect = chrome.getBoundingClientRect();
+  if (rect.height <= 0 || rect.bottom <= 0 || rect.bottom >= viewH * 0.35) return 0;
+  return rect.bottom + 4;
+}
+
+function isAnchorOutOfScrollBounds(
+  anchor: HTMLElement,
+  viewW: number,
+  viewH: number,
+  scrollTarget?: EventTarget | null,
+): boolean {
+  const rect = anchor.getBoundingClientRect();
+  if (rect.width === 0 && rect.height === 0) return false;
+  const bounds = getScrollAncestorBounds(anchor, viewW, viewH);
+  let clipTop = bounds.top;
+  let clipBottom = bounds.bottom;
+  let clipLeft = bounds.left;
+  let clipRight = bounds.right;
+  if (
+    scrollTarget instanceof HTMLElement &&
+    scrollTarget !== document.body &&
+    scrollTarget !== document.documentElement &&
+    scrollTarget.contains(anchor)
+  ) {
+    const tr = scrollTarget.getBoundingClientRect();
+    if (tr.height > 0 && tr.bottom > tr.top) {
+      clipTop = Math.max(clipTop, tr.top);
+      clipBottom = Math.min(clipBottom, tr.bottom);
+    }
+    if (tr.width > 0 && tr.right > tr.left) {
+      clipLeft = Math.max(clipLeft, tr.left);
+      clipRight = Math.min(clipRight, tr.right);
+    }
+  }
+  const chromeTop = getTopChromeBottom(anchor, viewH);
+  if (chromeTop > clipTop) clipTop = chromeTop;
+  if (rect.bottom <= clipTop + 1 || rect.top >= clipBottom - 1) return true;
+  if (rect.right <= clipLeft + 1 || rect.left >= clipRight - 1) return true;
+  const clipH = clipBottom - clipTop;
+  if (clipH > 0 && rect.height <= clipH && (rect.top < clipTop - 1 || rect.bottom > clipBottom + 1)) {
+    return true;
+  }
+  return false;
+}
+
 /**
  * Positions a `position: fixed` popover under its anchor so it escapes
  * scrolling list panes and drawers, flips above when there is more room above,
- * clamps max-height to available viewport space, and stays within the viewport.
+ * clamps max-height to available viewport space, and stays within safe bounds.
  *
- * `onClose(restoreFocus)` fires on Escape (true) and outside pointer (false).
+ * `onClose(restoreFocus)` fires on Escape (true), outside pointer (false), or
+ * when the anchor scrolls outside its scrollable ancestor / viewport bounds.
  */
 export function useAnchoredPopover<A extends HTMLElement, P extends HTMLElement>(
   open: boolean,
@@ -120,8 +220,24 @@ export function useAnchoredPopover<A extends HTMLElement, P extends HTMLElement>
       naturalH = origin.height;
     }
 
-    const spaceBelow = viewH - rect.bottom - offset - pad;
-    const spaceAbove = rect.top - offset - pad;
+    const scrollBounds = getScrollAncestorBounds(anchor, viewW, viewH);
+    const topChromeBottom = getTopChromeBottom(anchor, viewH);
+    const scrollTopLimit =
+      scrollBounds.hasVerticalScrollContainer && scrollBounds.top > pad
+        ? Math.min(scrollBounds.top, Math.max(pad, viewH - pad - 120))
+        : pad;
+    const minTop = Math.max(pad, scrollTopLimit, topChromeBottom);
+    const rawSpaceBelow = viewH - rect.bottom - offset - pad;
+    const containerBottom =
+      scrollBounds.hasVerticalScrollContainer && scrollBounds.bottom - minTop >= 180
+        ? Math.min(viewH - pad, scrollBounds.bottom)
+        : viewH - pad;
+    const containerSpaceBelow = containerBottom - rect.bottom - offset;
+    const spaceAbove = rect.top - offset - minTop;
+    const useContainerBottom = Math.max(containerSpaceBelow, spaceAbove) >= 120;
+    const maxBottom = useContainerBottom ? containerBottom : viewH - pad;
+    const spaceBelow = useContainerBottom ? containerSpaceBelow : rawSpaceBelow;
+
     const openAbove =
       placement === "top"
         ? spaceAbove >= Math.min(naturalH || 120, 140) || spaceAbove >= spaceBelow
@@ -137,13 +253,16 @@ export function useAnchoredPopover<A extends HTMLElement, P extends HTMLElement>
     pop.style.left = `${Math.round(left - originLeft)}px`;
 
     if (placement === "top" && openAbove && inBody) {
-      const bottom = Math.min(Math.max(pad, viewH - rect.top + offset), Math.max(pad, viewH - pad - 120));
+      const bottom = Math.min(
+        Math.max(viewH - maxBottom, viewH - rect.top + offset),
+        Math.max(pad, viewH - minTop - height),
+      );
       pop.style.top = "";
       pop.style.bottom = `${Math.round(bottom)}px`;
     } else {
       pop.style.bottom = "";
       let top = openAbove ? rect.top - height - offset : rect.bottom + offset;
-      top = Math.min(Math.max(pad, top), Math.max(pad, viewH - height - pad));
+      top = Math.min(Math.max(minTop, top), Math.max(minTop, maxBottom - height));
       pop.style.top = `${Math.round(top - originTop)}px`;
     }
     pop.style.transformOrigin = `${align === "end" ? "right" : "left"} ${openAbove ? "bottom" : "top"}`;
@@ -215,7 +334,21 @@ export function useAnchoredPopover<A extends HTMLElement, P extends HTMLElement>
     closeIfObscured();
     const unsubStack = dialogStack.subscribe(closeIfObscured);
     const onScroll = (event: Event) => {
-      if (!(event.target instanceof Node && popoverRef.current?.contains(event.target))) place();
+      const target = event.target;
+      if (target instanceof Node && popoverRef.current?.contains(target)) return;
+      const anchor = anchorRef.current;
+      if (!anchor) return;
+      const isAncestorScroll =
+        target === document ||
+        target === document.documentElement ||
+        target === document.body ||
+        (target instanceof Node && target.contains(anchor));
+      if (!isAncestorScroll) return;
+      if (isAnchorOutOfScrollBounds(anchor, document.documentElement.clientWidth, window.innerHeight, target)) {
+        onCloseRef.current(false);
+        return;
+      }
+      place();
     };
     document.addEventListener("pointerdown", onPointer, true);
     document.addEventListener("scroll", onScroll, true);

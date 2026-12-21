@@ -1485,7 +1485,12 @@ export function useIdentityWorkbenchController(options: {
       if (!bridge || busyKey) return;
       setBusyKey("shell-debug");
       try {
-        await bridge.invoke("locations.openTerminal", ref);
+        const res = await bridge.invoke<{ mode?: string; terminalId?: string }>("locations.openTerminal", ref);
+        if (res?.mode === "embedded") {
+          void bridge
+            .invoke("shell.focusTerminal", res.terminalId ? { terminalId: res.terminalId } : {})
+            .catch(() => undefined);
+        }
         toast.push({
           id: "idw-shell-debug",
           tone: "ok",

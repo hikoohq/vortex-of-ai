@@ -87,7 +87,7 @@ export const IdentityReferencesSection = memo(function IdentityReferencesSection
   const cleanIdentityId = identityId?.trim() || "";
   const cleanHarnessId = !cleanIdentityId ? (harnessId?.trim() || "") : "";
   const targetKey = cleanIdentityId ? `identity:${cleanIdentityId}` : cleanHarnessId ? `harness:${cleanHarnessId}` : "";
-  const enabled = surface === "embedded" && Boolean(bridge) && Boolean(targetKey);
+  const enabled = Boolean(bridge) && Boolean(targetKey);
 
   const [state, setState] = useState<{
     key: string;

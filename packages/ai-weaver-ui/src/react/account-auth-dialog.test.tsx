@@ -2358,10 +2358,15 @@ describe("AccountAuthDialog P0-11 status-read resilience & MarketInstallPanel er
       await act(async () => { await new Promise((resolve) => setTimeout(resolve, 25)); });
       assert.equal(document.body.findAll((el) => el.tagName === "BUTTON" && el.textContent.trim() === "卸载").length, 1, "adopted gateway with receipt must show Uninstall");
 
-      // MarketPanel standalone fallback toast vs embedded shell.navigate + secretary card SOUL summary
+      // MarketPanel Pop-out standalone host routing & hostless fallback toast vs embedded shell.navigate + secretary card SOUL summary
       const navCalls: Array<Record<string, unknown>> = [];
+      let rejectStandaloneNav = true;
       const { bridge: panelBridge } = createMockBridge(async (method, params) => {
-        if (method === "shell.navigate") { navCalls.push(params ?? {}); return {}; }
+        if (method === "shell.navigate") {
+          navCalls.push(params ?? {});
+          if (rejectStandaloneNav) throw new Error("NOT_SUPPORTED");
+          return {};
+        }
         if (method === "market.list") {
           return {
             catalog_revision: 1,
@@ -2397,9 +2402,12 @@ describe("AccountAuthDialog P0-11 status-read resilience & MarketInstallPanel er
       const manageBtnStandalone = document.body.findAll((el) => el.tagName === "BUTTON" && el.getAttribute("data-action") === "market-manage-installed")[0];
       assert.ok(manageBtnStandalone);
       await clickButton(manageBtnStandalone);
-      assert.equal(navCalls.length, 0, "standalone window must not invoke shell.navigate");
+      await act(async () => { await new Promise((resolve) => setTimeout(resolve, 10)); });
+      assert.deepEqual(navCalls, [{ pageId: "market", tab: "installed" }]);
       assert.ok(document.body.textContent.includes("当前为独立应用窗口"));
 
+      navCalls.length = 0;
+      rejectStandaloneNav = false;
       await act(async () => {
         root.render(
           <UiBridgeProvider bridge={panelBridge} scrollbars="native">
@@ -2979,14 +2987,14 @@ describe("AccountAuthDialog P0-11 status-read resilience & MarketInstallPanel er
       await act(async () => { await new Promise((resolve) => setTimeout(resolve, 20)); });
       assert.equal(closedOnFailure, false, "dialog must stay open when openDesktop returns opened: false");
       assert.equal(launchedOnFailure, false, "onLaunched must not fire when openDesktop returns opened: false");
-      const toastAlert = document.body.findAll((el) => el.classList.contains("sp-toast") && el.getAttribute("role") === "alert")[0];
-      assert.ok(toastAlert, "launch failure must surface via PaperToast alert");
-      assert.match(toastAlert.textContent, /未能打开原生桌面端/);
-      const iqlBodyAfterFail = document.body.findAll((el) => el.classList.contains("sp-iql-body"))[0];
+      const inlineFailWrap = document.body.findAll((el) => el.hasAttribute("data-iql-action-error"))[0];
+      const inlineFailAlert = inlineFailWrap?.findAll((el) => el.getAttribute("role") === "alert")[0];
+      assert.ok(inlineFailAlert, "launch failure must surface via inline error notice above footer");
+      assert.match(inlineFailAlert.textContent, /未能打开原生桌面端/);
       assert.equal(
-        iqlBodyAfterFail?.findAll((el) => el.getAttribute("role") === "alert").length ?? 0,
+        document.body.findAll((el) => el.classList.contains("sp-toast") && el.getAttribute("role") === "alert").length,
         0,
-        "launch failure must NOT inject an inline alert inside .sp-iql-body (zero DOM jitter)",
+        "launch failure must NOT pop a bottom-right PaperToast alert over the submit button",
       );
       desktopOpenResult = null;
 
@@ -4396,17 +4404,18 @@ describe("AccountAuthDialog P0-11 status-read resilience & MarketInstallPanel er
         assert.equal(gwHintSlot?.getAttribute("data-launch-hint-tone"), "warn");
         assert.match(gwHintSlot?.textContent ?? "", /网关隔离配置/);
 
-        // Submitting without CWD triggers toast alert with zero inline error notice in .sp-iql-body
+        // Submitting without CWD triggers inline error notice + field error without blocking submit button with bottom-right toast
         const gwSubmit = document.body.findAll((el) => el.getAttribute("data-action") === "quick-launch-submit")[0];
         await clickButton(gwSubmit);
         await act(async () => { await flush(); });
-        const missingCwdToast = document.body.findAll((el) => el.classList.contains("sp-toast") && el.getAttribute("role") === "alert")[0];
-        assert.ok(missingCwdToast, "missing CWD validation error must use PaperToast alert");
-        assert.match(missingCwdToast.textContent, /工作目录/);
+        const missingCwdWrap = document.body.findAll((el) => el.hasAttribute("data-iql-action-error"))[0];
+        const missingCwdAlert = missingCwdWrap?.findAll((el) => el.getAttribute("role") === "alert")[0];
+        assert.ok(missingCwdAlert, "missing CWD validation error must use inline error notice");
+        assert.match(missingCwdAlert.textContent, /工作目录/);
         assert.equal(
-          document.body.findAll((el) => el.classList.contains("sp-iql-body"))[0]?.findAll((el) => el.getAttribute("role") === "alert").length ?? 0,
+          document.body.findAll((el) => el.classList.contains("sp-toast") && el.getAttribute("role") === "alert").length,
           0,
-          "missing CWD error must not inject inline alert into .sp-iql-body",
+          "missing CWD error must not pop a bottom-right PaperToast alert over the submit button",
         );
 
         // 3. Pure-CLI Codex (/Volumes/Work) with per-install openDesktop=false -> hides primary switch & hides desktop button in detail

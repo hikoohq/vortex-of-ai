@@ -204,6 +204,42 @@ const ZH_DETAIL_MESSAGES: Readonly<Record<string, DetailMessageEntry>> = {
     }
     return "目标目录已存在同名文件或文件夹，本次未写入任何文件。请更换导出目录或取消勾选冲突项后重试。";
   },
+  SANDBOX_WRITE_PATH_MISSING: (err) => {
+    const path = readDetailLabel(err, "path");
+    return path
+      ? `额外允许写入目录「${path}」不存在或不是文件夹，请先确认路径有效后再保存。`
+      : "额外允许写入目录不存在或不是文件夹，请先确认路径有效后再保存。";
+  },
+  SANDBOX_WRITE_PATH_PROTECTED: (err) => {
+    const path = readDetailLabel(err, "path");
+    return path
+      ? `额外允许写入目录「${path}」位于系统或受保护路径（如磁盘根目录、/Volumes、~/.hikoo、~/.ssh），出于安全限制不可加入白名单。`
+      : "所选额外允许写入目录位于系统或受保护路径，出于安全限制不可加入白名单。";
+  },
+  WORKSPACE_FILE_NOT_FOUND: (err) => {
+    const path = readDetailLabel(err, "path");
+    return path
+      ? `原文件「${path}」已不存在（可能已在外部被移动、改名或删除）。请先复制保留当前编辑草稿，再刷新文件树查看最新文件。`
+      : "原文件已不存在（可能已在外部被移动、改名或删除）。请先复制保留当前编辑草稿，再刷新文件树查看最新文件。";
+  },
+  MEMBER_CWD_OUTSIDE_WORKSPACE: (err) => {
+    const cwd = readDetailLabel(err, "cwd", "path");
+    return cwd
+      ? `成员工作目录「${cwd}」超出了当前工作区范围（不能填绝对路径、使用 .. 越界或指向 .hikoo 内部目录），请改为工作区内的相对路径。`
+      : "成员工作目录必须是当前工作区内的相对路径（不能填绝对路径、使用 .. 越界或指向 .hikoo 内部目录）。";
+  },
+  GATEWAY_FORBIDDEN_HEADER: (err) => {
+    const header = readDetailLabel(err, "header");
+    return header
+      ? `请求头「${header}」属于系统保留或禁用请求头，不可在网关配置中覆盖，请移除后再保存。`
+      : "包含系统保留或禁用的请求头，不可在网关配置中覆盖，请移除后再保存。";
+  },
+  GATEWAY_DUPLICATE_VIRTUAL_MODEL: (err) => {
+    const modelId = readDetailLabel(err, "modelId", "id");
+    return modelId
+      ? `虚拟模型标识「${modelId}」在当前模型组中重复出现，请确保每个对外虚拟模型名称唯一。`
+      : "当前模型组存在重名的虚拟模型标识，请修改为唯一名称后再保存。";
+  },
   MCP_COMMAND_NOT_FOUND: (err) => {
     const cmd = readDetailLabel(err, "command");
     return cmd
@@ -401,6 +437,42 @@ const EN_DETAIL_MESSAGES: Readonly<Record<string, DetailMessageEntry>> = {
       return `Destination folder already contains conflicting file(s) or folder(s): ${preview}${suffix}. No files were written. Choose another destination or uncheck the conflicting entries.`;
     }
     return "Destination folder already contains conflicting file(s) or folder(s). No files were written. Choose another destination or uncheck the conflicting entries.";
+  },
+  SANDBOX_WRITE_PATH_MISSING: (err) => {
+    const path = readDetailLabel(err, "path");
+    return path
+      ? `Extra writable directory "${path}" does not exist or is not a folder. Verify the path and try again.`
+      : "Extra writable directory does not exist or is not a folder. Verify the path and try again.";
+  },
+  SANDBOX_WRITE_PATH_PROTECTED: (err) => {
+    const path = readDetailLabel(err, "path");
+    return path
+      ? `Extra writable directory "${path}" overlaps a protected system or private path (such as a volume root, /Volumes, ~/.hikoo, or ~/.ssh) and cannot be allowlisted.`
+      : "Selected extra writable directory overlaps a protected system or private path and cannot be allowlisted.";
+  },
+  WORKSPACE_FILE_NOT_FOUND: (err) => {
+    const path = readDetailLabel(err, "path");
+    return path
+      ? `Original file "${path}" no longer exists (it may have been moved, renamed, or deleted externally). Copy your draft first, then refresh the file tree.`
+      : "Original file no longer exists (it may have been moved, renamed, or deleted externally). Copy your draft first, then refresh the file tree.";
+  },
+  MEMBER_CWD_OUTSIDE_WORKSPACE: (err) => {
+    const cwd = readDetailLabel(err, "cwd", "path");
+    return cwd
+      ? `Member working directory "${cwd}" must stay inside the workspace (use a relative path without ".." escape or .hikoo internal directories).`
+      : "Member working directory must be a relative path inside the workspace (no absolute paths, \"..\" escape, or .hikoo directories).";
+  },
+  GATEWAY_FORBIDDEN_HEADER: (err) => {
+    const header = readDetailLabel(err, "header");
+    return header
+      ? `Header "${header}" is reserved or forbidden and cannot be overridden in gateway settings. Remove it and try again.`
+      : "A reserved or forbidden header cannot be overridden in gateway settings. Remove it and try again.";
+  },
+  GATEWAY_DUPLICATE_VIRTUAL_MODEL: (err) => {
+    const modelId = readDetailLabel(err, "modelId", "id");
+    return modelId
+      ? `Virtual model ID "${modelId}" is duplicated in this model group. Use a unique ID for each exposed virtual model.`
+      : "Duplicate virtual model ID found in this model group. Use unique IDs and try again.";
   },
   MCP_COMMAND_NOT_FOUND: (err) => {
     const cmd = readDetailLabel(err, "command");
@@ -684,6 +756,12 @@ function mapRawTechnicalFallback(raw: string, zh: boolean): string | undefined {
     return zh
       ? "技能目录存在循环软链接或不支持的文件类型，无法读取。"
       : "A skill folder contains a cyclic symlink or unsupported entry and could not be read.";
+  }
+  if (/log in with the cli before sharing credentials/i.test(trimmed)) {
+    const loginEntry = (zh ? ZH_DETAIL_MESSAGES : EN_DETAIL_MESSAGES).LOGIN_REQUIRED;
+    return typeof loginEntry === "function"
+      ? loginEntry({ message: trimmed, details: { shareLogin: true } })
+      : loginEntry;
   }
   if (/invalid vault master key/i.test(trimmed)) {
     return (zh ? ZH_DETAIL_MESSAGES : EN_DETAIL_MESSAGES).VAULT_MASTER_KEY_INVALID as string;

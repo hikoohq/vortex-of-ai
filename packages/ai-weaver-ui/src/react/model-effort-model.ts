@@ -1,11 +1,15 @@
-import type {
-  GatewayProtocol,
-  HarnessModelCatalogGrouping,
-  HarnessesListModelsResult,
+import {
+  MAX_CONTEXT_WINDOW_TOKENS,
+  MIN_CONTEXT_WINDOW_TOKENS,
+  type GatewayProtocol,
+  type HarnessModelCatalogGrouping,
+  type HarnessesListModelsResult,
 } from "@hikoo-core/ai-law-contracts";
 import { tr } from "../i18n.js";
 import type { PaperComboboxOption } from "./paper-combobox.js";
 import type { SelectOptionItem } from "./inputs.js";
+
+export { MAX_CONTEXT_WINDOW_TOKENS, MIN_CONTEXT_WINDOW_TOKENS };
 
 export type ModelSupplyMode = "native" | "account" | "gateway";
 
@@ -105,17 +109,26 @@ export function validPositiveInt(value: unknown): number | undefined {
   return typeof value === "number" && Number.isSafeInteger(value) && value > 0 ? value : undefined;
 }
 
+export function validContextWindowTokens(value: unknown): number | undefined {
+  return typeof value === "number" &&
+    Number.isSafeInteger(value) &&
+    value >= MIN_CONTEXT_WINDOW_TOKENS &&
+    value <= MAX_CONTEXT_WINDOW_TOKENS
+    ? value
+    : undefined;
+}
+
 export function parseContextWindowTokensInput(raw: string): ParsedContextWindowInput {
   const trimmed = raw.trim();
   if (!trimmed) return { kind: "empty" };
   if (/^\d+$/.test(trimmed) || /^\d{1,3}(?:,\d{3})+$/.test(trimmed) || /^\d{1,3}(?:_\d{3})+$/.test(trimmed)) {
-    const tokens = validPositiveInt(Number(trimmed.replace(/[,_]/g, "")));
+    const tokens = validContextWindowTokens(Number(trimmed.replace(/[,_]/g, "")));
     return tokens !== undefined ? { kind: "valid", tokens } : { kind: "invalid" };
   }
   const unitMatch = /^(\d+)\s*([kKmM])$/.exec(trimmed);
   if (unitMatch) {
     const multiplier = unitMatch[2].toLowerCase() === "m" ? 1_000_000 : 1_000;
-    const tokens = validPositiveInt(Number(unitMatch[1]) * multiplier);
+    const tokens = validContextWindowTokens(Number(unitMatch[1]) * multiplier);
     return tokens !== undefined ? { kind: "valid", tokens } : { kind: "invalid" };
   }
   return { kind: "invalid" };

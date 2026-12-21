@@ -53,10 +53,14 @@ import {
 import { QuotaMetricGrid } from "../quota-components/index.js";
 import {
   supportsDesktopDirectory,
-  supportsDesktopLaunch,
-  supportsTuiLaunch,
   unifiedLaunchUnsupportedHint,
 } from "../tui-support.js";
+import {
+  resolveBaseLaunchCopy,
+  resolveBaseStatus,
+  resolveDesktopLoginCardMeta,
+  resolveHarnessProbeStatus,
+} from "./harness-probe-status.js";
 import { IdentityCoreSpecsBar } from "./IdentityCoreSpecsBar.js";
 import { IdentityReferencesSection } from "./IdentityReferencesSection.js";
 import { quotaToDisplaySnapshot } from "./account-pool-view.js";
@@ -107,55 +111,7 @@ export interface HarnessBaseDetailProps {
   onOpenShellDebug: () => void;
 }
 
-function resolveBaseStatus(entry: HarnessEntry): {
-  key: "unavailable" | "granted" | "pending" | "changed";
-  tone: "ok" | "waiting" | "error";
-  label: string;
-} {
-  if (!entry.available) {
-    return { key: "unavailable", tone: "error", label: tr("shared.harness.statusUnavailable", "不可用") };
-  }
-  const state = entry.approvalState ?? (entry.granted ? "granted" : "pending");
-  if (state === "granted") {
-    return { key: "granted", tone: "ok", label: tr("shared.harness.statusTrusted", "已信任") };
-  }
-  if (state === "changed") {
-    return { key: "changed", tone: "waiting", label: tr("shared.harness.statusChanged", "有变化，需重新确认") };
-  }
-  return { key: "pending", tone: "waiting", label: tr("shared.harness.statusPending", "待确认") };
-}
-
-export function resolveDesktopLoginCardMeta(
-  entry: Pick<HarnessEntry, "available" | "granted" | "approvalState">,
-): { key: "unavailable" | "granted" | "pending" | "changed"; tone: "ok" | "waiting" | "error"; label: string } {
-  const status = resolveBaseStatus(entry as HarnessEntry);
-  if (status.key === "unavailable") {
-    return {
-      key: "unavailable",
-      tone: "error",
-      label: tr("shared.identity.desktopStateMissing", "未检测到桌面客户端"),
-    };
-  }
-  if (status.key === "changed") {
-    return {
-      key: "changed",
-      tone: "waiting",
-      label: tr("shared.identity.desktopStateChanged", "程序已更新，请重新确认"),
-    };
-  }
-  if (status.key === "pending") {
-    return {
-      key: "pending",
-      tone: "waiting",
-      label: tr("shared.identity.desktopStatePending", "已安装 · 待确认信任"),
-    };
-  }
-  return {
-    key: "granted",
-    tone: "ok",
-    label: tr("shared.identity.desktopStateReady", "已就绪 · 沿用本机客户端登录"),
-  };
-}
+export { resolveDesktopLoginCardMeta };
 
 export function HarnessBaseDetail({
   harness,
@@ -261,12 +217,15 @@ export function HarnessBaseDetail({
     [adaptersByTarget, harness, harnessCapabilities],
   );
   const adapterName = resolveAccountEngineName(harness.targetId, adapter?.displayName);
-  const supportsAccounts = Boolean(effectiveCapabilities?.identityLogin);
-  const supportsTui = supportsTuiLaunch(effectiveCapabilities);
-  const supportsDesktop = supportsDesktopLaunch(effectiveCapabilities);
+  const probeStatus = resolveHarnessProbeStatus({
+    harness,
+    adapter,
+    effectiveCapabilities,
+    harnessCapabilities,
+  });
+  const supportsAccounts = !probeStatus.probeFailed && Boolean(effectiveCapabilities?.identityLogin);
+  const { supportsTui, supportsDesktop, isDesktopEngine } = probeStatus;
   const supportsDesktopDir = supportsDesktopDirectory(effectiveCapabilities);
-  const isPureDesktopInstance = !supportsTui && supportsDesktop;
-  const isDesktopEngine = adapter?.kind === "desktop" || harness.targetId.endsWith("-desktop") || isPureDesktopInstance;
   const status = resolveBaseStatus(harness);
   const desktopLoginMeta = resolveDesktopLoginCardMeta(harness);
   const resolvedQuota = harnessQuota !== undefined ? harnessQuota : (harness.quota ?? null);
@@ -490,9 +449,15 @@ export function HarnessBaseDetail({
     return out;
   }, [installDirty, nativeDirty, tagsDirty]);
 
-  const canLaunchAny = supportsTui || supportsDesktop;
+  const canLaunchAny = !probeStatus.probeFailed && (supportsTui || supportsDesktop);
   const directDesktopOnly = !supportsTui && supportsDesktop && !supportsDesktopDir;
-  const launchUnsupportedHint = canLaunchAny ? undefined : unifiedLaunchUnsupportedHint();
+  const launchUnsupportedHint = canLaunchAny || probeStatus.probeFailed ? undefined : unifiedLaunchUnsupportedHint();
+  const baseLaunchCopy = resolveBaseLaunchCopy({
+    supportsTui,
+    supportsDesktop,
+    supportsDesktopDir,
+    probeFailed: probeStatus.probeFailed,
+  });
   const baseLaunchDisabled = !harness.available || status.key !== "granted" || !canLaunchAny;
   const baseLaunchTitle =
     !harness.available || status.key !== "granted"
@@ -713,7 +678,7 @@ export function HarnessBaseDetail({
               dirty: nativeDirty,
               badge: nativeCount > 0 ? nativeCount : undefined,
             },
-            { id: "launch", label: tr("shared.identity.baseTabLaunch", "启动") },
+            { id: "launch", label: tr("shared.identity.baseTabLaunch", "启动项") },
           ]}
         />
 
@@ -937,6 +902,17 @@ export function HarnessBaseDetail({
                 onChanged={onAccountsChanged}
               />
             </>
+          ) : probeStatus.probeFailed && !isDesktopEngine ? (
+            <Notice
+              tone="error"
+              title={tr("shared.identity.cliProbeFailedTitle", "CLI 探针校验未通过")}
+              text={probeStatus.failureText ?? formatHarnessUnavailableError(harness.error, harness.errorCode)}
+              actions={
+                <Button size="small" variant="primary" onClick={() => setSubTab("install")}>
+                  {tr("shared.identity.gotoInstallTab", "检查路径")}
+                </Button>
+              }
+            />
           ) : isDesktopEngine ? (
             <div data-desktop-login-card={harness.targetId}>
               <ConfigSectionCard
@@ -1291,32 +1267,7 @@ export function HarnessBaseDetail({
         <ConfigSubTabPanel id="launch" activeValue={subTab} idPrefix={`${idPrefix}-base-sub`}>
           <ConfigSectionCard
             title={tr("shared.identity.baseLaunchTitle", "启动基类原生身份")}
-            subtitle={
-              supportsTui && supportsDesktop
-                ? tr(
-                    "shared.identity.baseLaunchSubUnified",
-                    "按引擎真实能力直接启动交互式 AI CLI 或原生桌面端；CLI 会话退出后自动清理临时挂载。",
-                  )
-                : !supportsTui && supportsDesktop
-                  ? supportsDesktopDir
-                    ? tr(
-                        "shared.identity.baseLaunchDesktopSub",
-                        "直接唤起该引擎的本机原生桌面客户端，可按需选择工作目录。",
-                      )
-                    : tr(
-                        "shared.identity.baseLaunchDesktopNoDirSub",
-                        "直接唤起该引擎的本机原生桌面客户端主窗口（该程序不支持按目录打开）。",
-                      )
-                  : supportsTui
-                    ? tr(
-                        "shared.identity.baseLaunchSub",
-                        "直接以该引擎的本机原生登录与默认配置启动交互式 AI CLI；退出后自动清理隔离挂载。",
-                      )
-                    : tr(
-                        "shared.identity.baseLaunchUnsupportedSub",
-                        "当前引擎暂不支持在 Hikoo 中直接启动交互式 CLI 或原生桌面端。",
-                      )
-            }
+            subtitle={baseLaunchCopy.subtitle}
           >
             <div className="sp-idw-launch-actions">
               <Button
@@ -1337,13 +1288,7 @@ export function HarnessBaseDetail({
                   });
                 }}
               >
-                {supportsTui && supportsDesktop
-                  ? tr("shared.identity.launchUnifiedPrimary", "启动身份（CLI / 桌面端）")
-                  : !supportsTui && supportsDesktop
-                    ? supportsDesktopDir
-                      ? tr("shared.identity.launchDesktopPrimary", "选择目录并启动桌面端…")
-                      : tr("shared.identity.launchDesktopDirect", "直接唤起原生桌面端")
-                    : tr("shared.identity.launchCliPrimary", "启动 AI CLI（工作台 / 默认终端）")}
+                {baseLaunchCopy.primaryLabel}
               </Button>
               {supportsDesktop && !directDesktopOnly && (
                 <Button

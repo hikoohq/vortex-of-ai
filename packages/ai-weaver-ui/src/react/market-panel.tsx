@@ -194,21 +194,21 @@ function BookmarkPanel({ bookmark, active, onInstalled, onViewLocal, onUninstall
   const selectedRelease = selection && (versions.find(r => sameMarketPin(marketPin(r), selection))
     ?? catalog?.items.find(i => sameMarketPin(marketPin(i), selection)));
   const publishMeta = surface === "standalone" ? undefined : publishMetaByBookmark[bookmark];
-  const notifyStandaloneManage = useCallback((itemId?: string) => {
+  const notifyStandaloneManage = useCallback((itemId?: string, tab: "installed" | "market" = "installed") => {
     if (onManageInstalledFallback) { onManageInstalledFallback(itemId); return; }
     toast.push({
       id: "market-standalone-manage",
       tone: "info",
       text: en
-        ? "Standalone window: open Plugins & Market → Installed in the main Hikoo app to manage all plugins."
-        : "当前为独立应用窗口，请在 Hikoo 主应用的「插件与市场 → 已安装」中统一管理。",
+        ? `Standalone window: open Plugins & Market → ${tab === "market" ? "Discover" : "Installed"} in the main Hikoo app to manage plugins.`
+        : `当前为独立应用窗口，请在 Hikoo 主应用的「插件与市场 → ${tab === "market" ? "发现" : "已安装"}」中统一管理。`,
     });
   }, [en, onManageInstalledFallback, toast]);
-  const openManageInstalled = useCallback((itemId?: string) => {
-    if (surface === "standalone" || !bridge) { notifyStandaloneManage(itemId); return; }
-    void bridge.invoke("shell.navigate", { pageId: "market", tab: "installed", ...(itemId ? { itemId } : {}) })
-      .catch(() => notifyStandaloneManage(itemId));
-  }, [bridge, notifyStandaloneManage, surface]);
+  const openManageInstalled = useCallback((itemId?: string, tab: "installed" | "market" = "installed") => {
+    if (!bridge) { notifyStandaloneManage(itemId, tab); return; }
+    void bridge.invoke("shell.navigate", { pageId: "market", tab, ...(itemId ? { itemId } : {}) })
+      .catch(() => notifyStandaloneManage(itemId, tab));
+  }, [bridge, notifyStandaloneManage]);
   const openMarketPublish = (actionMode: string, itemId?: string) => {
     if (!bridge || !publishMeta) return;
     void bridge.invoke("shell.navigate", {

@@ -16,8 +16,6 @@ import {
   forbidden,
   MARKET_CAPABILITY,
   MARKET_PLUGIN_ID,
-  normalizeLegacyBookmarkPageId,
-  normalizeScenarioRef,
   NOTIFICATIONS_CHANGED_EVENT,
   PLATFORM_ACCOUNT_CHANGED_EVENT,
   PLATFORM_CONTRIBUTION_AUTH_CHANGED_EVENT,
@@ -29,7 +27,6 @@ import {
   isMarketBrowseMethod,
   isMarketScopedMethod,
   isValidPluginId,
-  isValidHikooId,
   isVortexError,
   notFound,
   notSupported,
@@ -47,7 +44,6 @@ import {
   type ShellEntryConfig,
   type ShellFocusPayload,
   type ShellInvokeEnvelope,
-  type ShellMainSection,
   type ShellNavigatePayload,
   type UiPreferences,
   uiPreferencesEqual,
@@ -88,6 +84,10 @@ import {
 import { PreferencesStore, validateWorkspaceDirectoryPatch } from "./preferences.js";
 import { PreviewViewManager } from "./preview-view-manager.js";
 import { prepareSkyProtocol, registerStaticProtocol, type StaticProtocolRegistry } from "./protocol.js";
+import {
+  identityReferenceTarget, mainSectionPayload, normalizeNavigatePayload as parseNavigatePayload,
+  pluginHostRoute, terminalFocusId,
+} from "./standalone-host-routing.js";
 import { terminalEventAudience } from "./terminal-events.js";
 import { DesktopUpdateService, UPDATE_CHANGED_EVENT, type DesktopUpdateServiceOptions, type UpdateChannel } from "./update-service.js";
 import { EmbeddedViewManager, type MountEmbeddedViewOptions } from "./views.js";
@@ -96,8 +96,6 @@ import { forwardConsole, logShell, watchHostWindow } from "./watchdog.js";
 const ALLOWED_EXTERNAL_PROTOCOLS = new Set(["http:", "https:", "mailto:"]);
 const WRITTEN_VIEW_ID = "plugin-hikoo-as-ai-has-written";
 const GROUPS_PLUGIN_ID = "hikoo.as-ai-has-written";
-const MAIN_SECTIONS = new Set(["chat", "secretary", "groups", "templates", "historian", "usage"]);
-const UNSAFE_NAVIGATION_LINE = /[\x00-\x1f\x7f-\x9f\u2028\u2029]/;
 const RECONNECT_STAGGER_MS = 400;
 const MARKET_BOOKMARKS = [
   { page: "skill", type: "skill", prefix: "skills/" },
@@ -118,18 +116,12 @@ const CLOSED_OVERLAY_STATE: Readonly<ShellOverlayState> = Object.freeze({
   marketPublishOpen: false,
 });
 
-function mainSectionPayload(params: Record<string, unknown>) {
-  const { section, workspaceId, secretaryId } = params;
-  if (typeof section !== "string" || !MAIN_SECTIONS.has(section) ||
-      (workspaceId !== undefined && typeof workspaceId !== "string") ||
-      (secretaryId !== undefined && typeof secretaryId !== "string")) {
-    throw invalidArgument("Expected a main section and optional workspaceId or secretaryId strings.");
-  }
-  return { section, ...(workspaceId !== undefined ? { workspaceId } : {}), ...(secretaryId !== undefined ? { secretaryId } : {}) };
-}
-
 function isLegacyEvaluationOverlayRoute(pageId: unknown, tab: unknown): boolean {
   return tab === "evaluate" && (pageId === "path-evaluation" || pageId === "plugin-hikoo-path-of-ai");
+}
+
+function normalizeNavigatePayload(params: Record<string, unknown>): ShellFocusPayload {
+  return parseNavigatePayload(params, isLegacyEvaluationOverlayRoute(params.pageId, params.tab));
 }
 
 function requestedMarketPage(method: string, { types, id, type }: Record<string, unknown>): MarketPage | undefined {
@@ -148,83 +140,6 @@ function matchesMarketPluginType(plugin: PluginInventoryItem, type: MarketExecut
   if (type === "harness_adapter") return plugin.kind === "harness-adapter";
   return plugin.kind !== "harness-adapter" &&
     (plugin.capabilities?.includes(CHANNEL_PROVIDER_CAPABILITY) ?? plugin.id.startsWith("hikoo.channel-"));
-}
-
-function normalizeNavigatePayload(params: Record<string, unknown>): ShellFocusPayload {
-  const { pageId, section, tab, returnPageId, selectedHarnessId, cwd } = params;
-  if (section !== undefined && (typeof section !== "string" || !MAIN_SECTIONS.has(section)))
-    throw invalidArgument("Invalid main section.");
-  const legacyMarketEvaluation = pageId === "market" &&
-    (tab === "evaluate" || tab === "evaluation" || tab === "scenarios");
-  const legacyPluginSettings = pageId === "settings" && tab === "plugins";
-  let target = typeof pageId === "string" ? normalizeLegacyBookmarkPageId(pageId) : undefined;
-  if (pageId === undefined && section !== undefined) {
-    target = "written-" + section;
-  } else if (legacyMarketEvaluation || isLegacyEvaluationOverlayRoute(pageId, tab)) {
-    target = "evaluation";
-  } else if (legacyPluginSettings || (pageId === "plugin-hikoo-path-of-ai" && tab === "publish")) {
-    target = "market";
-  }
-  const page = SHELL_BOOKMARK_PAGE_IDS.find((id) => id === target);
-  if (!page) throw invalidArgument("Expected a valid bookmark pageId or main section.");
-  if (pageId !== undefined && section !== undefined && page !== "written-" + section) throw invalidArgument("pageId does not match section.");
-  const payload: ShellFocusPayload = { pageId: page };
-  if (page.startsWith("written-")) payload.section = page.slice("written-".length) as ShellMainSection;
-  for (const key of [
-    "workspaceId",
-    "secretaryId",
-    "tab",
-    "itemId",
-    "intentId",
-    "intentVersion",
-    "intentCommit",
-    "action",
-  ] as const) {
-    const value = params[key];
-    if (value === undefined) continue;
-    if (typeof value !== "string" || !value.trim() || value.length > 128 || UNSAFE_NAVIGATION_LINE.test(value))
-      throw invalidArgument(key + " must be a single line of at most 128 characters.");
-    payload[key] = key === "tab" && legacyPluginSettings ? "installed" : value;
-  }
-  if (returnPageId !== undefined) {
-    const migrated = typeof returnPageId === "string" ? normalizeLegacyBookmarkPageId(returnPageId) : undefined;
-    // Return targets accept the evaluation alias and otherwise require canonical IDs.
-    const normalizedReturn = migrated === "evaluation" ? migrated : returnPageId;
-    const returnPage = SHELL_BOOKMARK_PAGE_IDS.find((id) => id === normalizedReturn);
-    if (!returnPage) throw invalidArgument("Invalid returnPageId.");
-    payload.returnPageId = returnPage;
-  }
-  if (params.companionScenarioRef !== undefined) {
-    const ref = normalizeScenarioRef(params.companionScenarioRef);
-    if (!ref) throw invalidArgument("Invalid companionScenarioRef.");
-    payload.companionScenarioRef = ref;
-  }
-  if (selectedHarnessId !== undefined) {
-    if (!isValidHikooId(selectedHarnessId)) throw invalidArgument("Invalid selectedHarnessId.");
-    payload.selectedHarnessId = selectedHarnessId;
-  }
-  if (cwd !== undefined) {
-    if (typeof cwd !== "string" || !cwd.trim() || cwd.length > 1024 || UNSAFE_NAVIGATION_LINE.test(cwd))
-      throw invalidArgument("cwd must be a non-empty single line of at most 1024 characters.");
-    payload.cwd = cwd;
-  }
-  if (params.firstTask !== undefined) {
-    const rawTask = params.firstTask;
-    if (
-      typeof rawTask !== "string" ||
-      !rawTask.trim() ||
-      rawTask.length > 2000 ||
-      /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]/.test(rawTask)
-    ) {
-      throw invalidArgument("firstTask must be plain text of at most 2000 characters.");
-    }
-    payload.firstTask = rawTask.trim();
-  }
-  if (payload.tab === "resume-seat" && (page !== "written-chat" ||
-      !isValidHikooId(payload.workspaceId) || !isValidHikooId(payload.itemId) || !payload.intentId)) {
-    throw invalidArgument("A seat resume requires its workspace, member and record in the chat view.");
-  }
-  return payload;
 }
 
 export interface SkyInvokeContext extends RpcCallContext {
@@ -259,6 +174,8 @@ export interface LaunchSkyShellOptions {
   openTool?: (pluginId: string) => Promise<void>;
   closeTool?: (pluginId: string) => void | Promise<void>;
   emitMainEvent?: (topic: string, payload: unknown) => void;
+  navigateHost?: (payload: ShellFocusPayload) => Promise<void>;
+  focusHostTerminal?: (terminalId?: string) => Promise<void>;
   autostart?: {
     get(): Promise<{ supported: boolean; enabled: boolean }>;
     set(enabled: boolean): Promise<{ supported: boolean; enabled: boolean }>;
@@ -292,6 +209,7 @@ export interface SkyShellInstance {
   readonly staticProtocol?: StaticProtocolRegistry;
   emitEvent(topic: string, payload?: unknown, ownerCallerId?: string): void;
   dispatchNavigate(payload: ShellNavigatePayload): void;
+  dispatchFocusTerminal(terminalId?: string): void;
   submitSecretaryFeedback?(params: Record<string, unknown>): Promise<FeedbackSubmitResult>;
   close(): Promise<void>;
 }
@@ -466,8 +384,26 @@ export async function launchSkyShell(
     sendMainEvent("shell.navigate", payload);
   };
   const isBlockingModalActive = () => hostBlockingModalOpen || views.isActiveViewBlockingModalOpen() || nativeDialogs > 0;
+  let pendingTerminalFocus: { terminalId?: string } | undefined;
+  const focusMainTerminal = (terminalId?: string) => {
+    if (isBlockingModalActive()) {
+      pendingTerminalFocus = { terminalId };
+      return;
+    }
+    if (overlayViews) overlayViews.setTerminal({ open: true, focusTerminalId: terminalId });
+    else if (!mainWindow.isDestroyed()) {
+      mainWindow.webContents.focus();
+      sendMainEvent("shell.terminal.focus", { terminalId });
+    }
+  };
   const syncOverlayModalSuspension = () => {
-    overlayViews?.setModalSuspended(isBlockingModalActive());
+    const blocked = isBlockingModalActive();
+    overlayViews?.setModalSuspended(blocked);
+    if (!blocked && pendingTerminalFocus) {
+      const { terminalId } = pendingTerminalFocus;
+      pendingTerminalFocus = undefined;
+      focusMainTerminal(terminalId);
+    }
   };
   const bindTerminalShortcut = (contents: Electron.WebContents) => {
     if (standalone) return;
@@ -1260,25 +1196,13 @@ export async function launchSkyShell(
         default: throw notFound("Unknown update method.");
       }
     }
-    const focusTerminal = () => {
-      if (params.terminalId !== undefined && (typeof params.terminalId !== "string" || !params.terminalId.trim()))
-        throw invalidArgument("Invalid terminalId.");
-      if (overlayViews) {
-        overlayViews.setTerminal({
-          open: true,
-          focusTerminalId: typeof params.terminalId === "string" ? params.terminalId : undefined,
-        });
-        return true;
-      }
-      mainWindow.webContents.focus();
-      sendMainEvent("shell.terminal.focus", { terminalId: params.terminalId });
-      return true;
-    };
     if (invokeContext.pluginId) {
-      const embeddedOfficial = !standalone && invokeContext.windowKind === "embedded" && isOfficialPluginId(invokeContext.pluginId);
-      const navigate = method === "shell.navigate" && embeddedOfficial;
-      const focus = method === "shell.focusTerminal" && embeddedOfficial;
-      const identityReferences = method === "shell.identityReferences" && embeddedOfficial && invokeContext.pluginId === "hikoo.path-of-ai";
+      const expectedPage = pages.get(invokeContext.webContentsId);
+      const popOutWithHost = standalone && invokeContext.webContentsId === mainWindow.webContents.id &&
+        Boolean(expectedPage && options.navigateHost && options.focusHostTerminal);
+      const hostRoute = pluginHostRoute(method, invokeContext, {
+        inMainShell: !standalone, popOutWithHost, canReadIdentityReferences: invokeContext.pluginId === "hikoo.path-of-ai",
+      });
       const marketProviderId = await resolveMarketProviderId();
       const evaluationProviderId = options.throne
         ? await capabilityPluginId(options.throne, EVALUATION_CAPABILITY, "evaluation")
@@ -1294,10 +1218,9 @@ export async function launchSkyShell(
         (isEvaluationPlugin || isEvalOverlay || invokeContext.pluginId === "hikoo.path-of-ai") &&
         params.pluginId === "harness" && (standalone ? invokeContext.webContentsId === mainWindow.webContents.id
           : (isEvalOverlay ? evaluationOpen : views.isVisibleWebContents(invokeContext.webContentsId)));
-      if (!navigate && !focus && !openHarness && !identityReferences && !(managementMethod && canManageMarket()) &&
+      if (!hostRoute && !openHarness && !(managementMethod && canManageMarket()) &&
           (method.startsWith("throne.") || method.startsWith("shell.")))
         throw forbidden("Host routing requires a host window.");
-      const expectedPage = pages.get(invokeContext.webContentsId);
       if (expectedPage && options.throne) {
         const active = await pluginPage(options.throne, invokeContext.pluginId);
         if (active?.mountKey !== expectedPage.mountKey) {
@@ -1306,11 +1229,15 @@ export async function launchSkyShell(
           });
         }
       }
-      if (navigate) {
+      if (hostRoute === "navigate") {
         const payload = normalizeNavigatePayload(params);
         if (payload.tab === "resume-seat" && (invokeContext.pluginId !== "hikoo.library-of-ai" ||
-            !expectedPage || !views.isVisibleWebContents(invokeContext.webContentsId))) {
+            !expectedPage || !(popOutWithHost ? mainWindow.isVisible() : views.isVisibleWebContents(invokeContext.webContentsId)))) {
           throw forbidden("Seat resume navigation requires the visible Library workspace page.");
+        }
+        if (popOutWithHost && options.navigateHost) {
+          await options.navigateHost(payload);
+          return true;
         }
         const fromEvalDrawer = overlayLayer === "evaluation-drawer";
         const fromMarketPublishDrawer = overlayLayer === "market-publish-drawer";
@@ -1344,14 +1271,13 @@ export async function launchSkyShell(
         navigateMain(payload);
         return true;
       }
-      if (focus) return focusTerminal();
-      if (identityReferences) {
-        const identityId = params.identityId === undefined ? undefined : String(params.identityId).trim();
-        const harnessId = params.harnessId === undefined ? undefined : String(params.harnessId).trim();
-        if (identityId !== undefined && !isValidHikooId(identityId)) throw invalidArgument("Invalid identityId.");
-        if (harnessId !== undefined && !isValidHikooId(harnessId)) throw invalidArgument("Invalid harnessId.");
-        return loadIdentityReferences(options.throne, { identityId, harnessId });
+      if (hostRoute === "focus") {
+        const terminalId = terminalFocusId(params.terminalId);
+        if (popOutWithHost && options.focusHostTerminal) await options.focusHostTerminal(terminalId);
+        else focusMainTerminal(terminalId);
+        return true;
       }
+      if (hostRoute === "identityReferences") return loadIdentityReferences(options.throne, identityReferenceTarget(params));
       if (openHarness) return openTool(params);
       if (managementMethod) {
         if (!canManageMarket() || !options.throne) throw forbidden("Plugin management requires the visible Market center.");
@@ -1391,14 +1317,12 @@ export async function launchSkyShell(
       navigateMain(payload);
       return true;
     }
-    if (invokeContext.callerKind === "host" && !standalone && method === "shell.focusTerminal") return focusTerminal();
-    if (isMainHost && !standalone && method === "shell.identityReferences") {
-      const identityId = params.identityId === undefined ? undefined : String(params.identityId).trim();
-      const harnessId = params.harnessId === undefined ? undefined : String(params.harnessId).trim();
-      if (identityId !== undefined && !isValidHikooId(identityId)) throw invalidArgument("Invalid identityId.");
-      if (harnessId !== undefined && !isValidHikooId(harnessId)) throw invalidArgument("Invalid harnessId.");
-      return loadIdentityReferences(options.throne, { identityId, harnessId });
+    if (invokeContext.callerKind === "host" && !standalone && method === "shell.focusTerminal") {
+      focusMainTerminal(terminalFocusId(params.terminalId));
+      return true;
     }
+    if (isMainHost && !standalone && method === "shell.identityReferences")
+      return loadIdentityReferences(options.throne, identityReferenceTarget(params));
     if (isMainHost && method === "shell.syncHostContext") {
       if (typeof params.dialogOpen === "boolean") hostDialogOpen = params.dialogOpen;
       if (typeof params.blockingModalOpen === "boolean") hostBlockingModalOpen = params.blockingModalOpen;
@@ -1798,6 +1722,7 @@ export async function launchSkyShell(
     dispatchNavigate(payload: ShellNavigatePayload) {
       navigateMain(normalizeNavigatePayload({ ...payload }));
     },
+    dispatchFocusTerminal: focusMainTerminal,
     async close() {
       if (!mainWindow.isDestroyed()) mainWindow.close();
     },

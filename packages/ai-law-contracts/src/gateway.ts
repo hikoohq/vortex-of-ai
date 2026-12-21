@@ -2,6 +2,22 @@ import type { GatewayProtocol } from "./harness.js";
 import type { EgressPreset } from "./network.js";
 import type { QuotaMetadata, QuotaSource, QuotaState, QuotaUnit, QuotaWindow } from "./quota.js";
 
+const FORBIDDEN_GATEWAY_TRANSPORT_HEADERS = new Set([
+  "host", "content-length", "transfer-encoding", "connection", "keep-alive", "te", "trailer", "upgrade",
+  "proxy-authorization", "proxy-connection", "proxy-authenticate", "forwarded", "via",
+  "x-forwarded-for", "x-forwarded-host", "x-forwarded-proto",
+]);
+
+export function isForbiddenGatewayTransportHeader(header: string): boolean {
+  return FORBIDDEN_GATEWAY_TRANSPORT_HEADERS.has(header.trim().toLowerCase());
+}
+
+export function isForbiddenGatewayHeader(header: string, authHeader?: string): boolean {
+  const lower = header.trim().toLowerCase();
+  return lower === "authorization" || lower === "x-api-key" ||
+    FORBIDDEN_GATEWAY_TRANSPORT_HEADERS.has(lower) || lower === authHeader?.trim().toLowerCase();
+}
+
 export const PROVIDER_UPSTREAM_PROTOCOLS = [
   "openai-chat",
   "openai-responses",

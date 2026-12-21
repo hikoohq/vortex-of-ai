@@ -59,11 +59,13 @@ export async function resolveWorkspaceExtraWritePaths(paths: string[], hikooHome
   const protectedPaths = await Promise.all([...workspaceSandboxProtectedPaths(hikooHome), join(homedir(), ".gemini"),
     workspaceTmpLinkBase].map(canonicalSandboxPath));
   const resolved = await Promise.all(paths.map(async path => {
-    const actual = await existingSandboxDirectory(path);
-    if (!actual) throw invalidArgument("Sandbox write path must be an existing directory.", { path });
+    const actual = await existingSandboxDirectory(path).catch((error: NodeJS.ErrnoException) => {
+      if (error.code !== "ENOTDIR") throw error;
+    });
+    if (!actual) throw invalidArgument("Sandbox write path must be an existing directory.", { code: "SANDBOX_WRITE_PATH_MISSING", path });
     if (isWorkspaceVolumeRoot(actual) ||
         protectedPaths.some(protectedPath => within(protectedPath, actual) || within(actual, protectedPath))) {
-      throw invalidArgument("Sandbox write path overlaps a protected location.", { path });
+      throw invalidArgument("Sandbox write path overlaps a protected location.", { code: "SANDBOX_WRITE_PATH_PROTECTED", path });
     }
     return actual;
   }));

@@ -55,6 +55,7 @@ export async function readNativeMcpFile(
     if (code === "ENOENT" || code === "ENOTDIR") return { mcps: [] };
     return { mcps: [], warning: `Could not read ${sourcePath}: ${code ?? "error"}` };
   }
+  if (!raw.trim()) return { mcps: [] };
   try {
     const doc = JSON.parse(raw.replace(/^\uFEFF/, ""));
     if (!doc || typeof doc !== "object" || Array.isArray(doc)) return { mcps: [] };

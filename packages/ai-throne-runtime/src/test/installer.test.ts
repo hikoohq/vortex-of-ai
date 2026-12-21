@@ -389,14 +389,16 @@ test("cold startup verifies bundles and respects disable and uninstall across re
   assert.deepEqual(JSON.parse(await readFile(join(f.home, "bundled-dismissed.json"), "utf8")), []);
 });
 
-test("shipped channel plugins install only on request and then follow app upgrades", async t => {
-  const f = await setup(t), bundle = join(f.root, "bundled-plugins"), id = "hikoo.channel-test";
+test("shipped channel plugins show inventory metadata and only install on request", async t => {
+  const f = await setup(t), bundle = join(f.root, "bundled-plugins"), id = "hikoo.channel-discord";
   await mkdir(bundle);
   await packRelease(bundle, id, "1.0.0", f.official.privateKey);
   setTestEnv(t, "HIKOO_BUNDLED_PLUGINS_DIR", bundle);
   let control = await f.restart();
   const row = async () => (await control.getPluginInventory()).plugins.find(plugin => plugin.id === id);
-  assert.deepEqual([(await row())?.source, (await row())?.state], ["available", "available"]);
+  const available = await row();
+  assert.deepEqual([available?.source, available?.state, available?.name], ["available", "available", "Discord 渠道"]);
+  assert.ok(available?.description && [...available.description].length <= 15);
   await assert.rejects(control.call(id, "probe", {}), { code: "NOT_FOUND" });
   await control.installBundledPlugin({ id });
   assert.equal(await control.call(id, "probe", {}), "1.0.0");

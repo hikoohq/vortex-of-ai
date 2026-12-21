@@ -1,4 +1,5 @@
 export * from "./model.js";
+export * from "./harness-probe-status.js";
 export * from "./account-pool-view.js";
 export * from "./tool-picker-model.js";
 export * from "./IdentityToolPicker.js";

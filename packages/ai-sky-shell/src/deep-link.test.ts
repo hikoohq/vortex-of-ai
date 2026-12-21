@@ -13,7 +13,8 @@ import {
 } from "@hikoo-core/ai-law-contracts";
 import { flushProcessLog } from "@hikoo-core/ai-throne-runtime";
 import { canMainWindowReceiveEvent, findDeepLinkArg, inspectSelectedDirectoryTarget, launchSkyDesktop, parseMarketDeepLink, parseMarketInstallUri,
-  type SkyShellInstance, type SkyThrone } from "./index.js";
+  type LaunchSkyShellOptions, type SkyShellInstance, type SkyThrone } from "./index.js";
+import { normalizeNavigatePayload, pluginHostRoute } from "./standalone-host-routing.js";
 
 const commit = "4f45b18c1234567890abcdef1234567890abcdef";
 const item = "skills/xhs-copywriting-basics";
@@ -47,6 +48,7 @@ async function launchFixture(t: TestContext, argv: string[], defaultTool?: strin
   const home = await mkdtemp(join(tmpdir(), "sky-install-"));
   const registrations: string[] = [], errors: string[] = [], windows: string[] = [];
   const activations: string[] = [], navigation: ShellNavigatePayload[] = [];
+  const launched = new Map<string, LaunchSkyShellOptions>(), focusedTerminals: Array<string | undefined> = [];
   let ready = false, minimized = false, finishReady!: () => void;
   const readyPromise = new Promise<void>(resolve => { finishReady = resolve; });
   const noop = () => {};
@@ -62,8 +64,10 @@ async function launchFixture(t: TestContext, argv: string[], defaultTool?: strin
   const desktop = launchSkyDesktop({
     home, argv, defaultTool, electron, throne,
     entry: { mode: "main", appId: "com.hikoohq.desktop", title: "Hikoo", entryUrl: "vortex://app/" },
-    launchShell: async ({ entry }) => {
-      windows.push(entry.mode === "main" ? "app" : entry.builtinTarget!);
+    launchShell: async (options) => {
+      const key = options.entry.mode === "main" ? "app" : options.entry.builtinTarget!;
+      windows.push(key);
+      launched.set(key, options);
       return {
         window: {
           isDestroyed: () => false, isMinimized: () => minimized, once: noop,
@@ -73,13 +77,14 @@ async function launchFixture(t: TestContext, argv: string[], defaultTool?: strin
         },
         views: { restoreFocus: () => false },
         dispatchNavigate: (payload: ShellNavigatePayload) => navigation.push(payload),
+        dispatchFocusTerminal: (terminalId?: string) => focusedTerminals.push(terminalId),
       } as unknown as SkyShellInstance;
     },
   });
   const finishStartup = () => { ready = true; finishReady(); return desktop; };
   t.after(() => finishStartup().finally(() => { flushProcessLog(); return rm(home, { recursive: true, force: true }); }));
   return {
-    registrations, windows, errors, activations, navigation,
+    registrations, windows, errors, activations, navigation, launched, focusedTerminals,
     ready: finishStartup,
     openUrl(url: string) {
       let prevented = false;
@@ -153,10 +158,37 @@ test("standalone launches keep their own default tool and leave hikoo links to t
   assert.deepEqual(shell.registrations, []);
   assert.deepEqual(shell.windows, ["harness"]);
   assert.deepEqual(shell.navigation, []);
+  assert.equal(shell.launched.get("harness")?.navigateHost, undefined);
+  assert.equal(shell.launched.get("harness")?.focusHostTerminal, undefined);
   for (const ev of [PLATFORM_ACCOUNT_CHANGED_EVENT, PLATFORM_CONTRIBUTION_AUTH_CHANGED_EVENT])
     assert.deepEqual([canMainWindowReceiveEvent(ev, "plugin:hikoo.path-of-ai", false), canMainWindowReceiveEvent(ev, "plugin:hikoo.path-of-ai", true, "hikoo.path-of-ai"),
       canMainWindowReceiveEvent(ev, "plugin:hikoo.path-of-ai", true, "hikoo.hand-of-ai"), canMainWindowReceiveEvent(ev, "plugin:hikoo.path-of-ai", true),
       canMainWindowReceiveEvent(ev, undefined, false)], [true, true, false, false, false]);
+});
+
+test("main desktop pop-outs dispatch navigation and terminal focus to the host", async t => {
+  const shell = await launchFixture(t, ["Hikoo", "--open", "harness"]);
+  await shell.ready();
+  const popOut = shell.launched.get("harness");
+  assert.ok(popOut?.navigateHost && popOut.focusHostTerminal);
+  const request = normalizeNavigatePayload({ pageId: "plugin-hikoo-path-of-ai", itemId: "sample", tab: "tools" });
+  await popOut.navigateHost(request);
+  await popOut.focusHostTerminal("shell-1");
+  assert.deepEqual(shell.windows, ["harness", "app"]);
+  assert.deepEqual(shell.navigation, [request]);
+  assert.deepEqual(shell.focusedTerminals, ["shell-1"]);
+});
+
+test("pop-out host routing only permits official navigation, focus and Path identity reads", () => {
+  const caller = { windowKind: "standalone", pluginId: "hikoo.library-of-ai" } as const;
+  const scope = { inMainShell: false, popOutWithHost: true, canReadIdentityReferences: false };
+  assert.equal(pluginHostRoute("shell.navigate", caller, scope), "navigate");
+  assert.equal(pluginHostRoute("shell.focusTerminal", caller, scope), "focus");
+  assert.equal(pluginHostRoute("shell.identityReferences", caller, { ...scope, canReadIdentityReferences: true }), "identityReferences");
+  assert.equal(pluginHostRoute("shell.navigate", caller, { ...scope, popOutWithHost: false }), undefined);
+  assert.equal(pluginHostRoute("shell.navigate", { ...caller, pluginId: "community.example" }, scope), undefined);
+  assert.equal(pluginHostRoute("shell.identityReferences", caller, scope), undefined);
+  assert.equal(pluginHostRoute("throne.plugins.install", caller, scope), undefined);
 });
 
 test("the selected directory and its parent are bound to real identities", async t => {

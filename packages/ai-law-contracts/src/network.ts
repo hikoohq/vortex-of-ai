@@ -79,10 +79,15 @@ export interface NetworkRoutingConfig {
   marketMirrorUrl?: string;
 }
 
+export type ProxyImportSkipReasonCode = "DOCUMENT_TOO_LARGE" | "INVALID_DOCUMENT" | "NODE_LIMIT_EXCEEDED" |
+  "KERNEL_PROTOCOL_UNSUPPORTED" | "PROTOCOL_UNSUPPORTED" | "SHADOWSOCKS_PLUGIN_UNSUPPORTED" |
+  "INVALID_NODE_OPTIONS" | "INVALID_ENDPOINT_OR_CREDENTIALS";
+
 export interface ProxyImportSkipped {
   name: string;
   type: string;
   reason: string;
+  reasonCode?: ProxyImportSkipReasonCode;
 }
 
 export interface ProxyImportPreviewItem {

@@ -119,17 +119,11 @@ function formatHintBrief(hint: MarketIdentityHintView | undefined): string | und
   return hint ? ([hint.model, hint.reasoningEffort].filter(Boolean).join(" · ") || hint.harness) : undefined;
 }
 
-function targetKindForPackageType(type: string): string {
-  switch (type) {
-    case "identity_template": return "identity";
-    case "group_template": return "group-template";
-    case "secretary_template": return "secretary";
-    case "provider_preset": return "gateway";
-    case "skill": return "skill";
-    case "mcp": return "mcp";
-    default: return "plugin";
-  }
-}
+const PACKAGE_TARGET_KIND: Record<string, string> = {
+  identity_template: "identity", group_template: "group-template", secretary_template: "secretary",
+  provider_preset: "gateway", skill: "skill", mcp: "mcp",
+};
+const targetKindForPackageType = (type: string) => PACKAGE_TARGET_KIND[type] ?? "plugin";
 
 function summarizeLocalChanges(changes: readonly MarketChange[], en: boolean): string {
   const created = changes.filter((c) => c.action === "create").length;
@@ -697,8 +691,6 @@ function SeatIdentitySection({ title, plan, staticSeats, seatExtras, options, on
   );
 }
 
-const templateTargetKind: Record<string, string> = { group_template: "group-template", secretary_template: "secretary", provider_preset: "gateway" };
-
 function collectInstalledCopies(pkg?: MarketPackage, changes?: readonly MarketChange[], keptIds?: readonly string[]) {
   if (!pkg) return [];
   const out: Array<{ target: MarketTarget; version: string; uninstallable: boolean }> = []; const seen = new Set<string>();
@@ -711,7 +703,7 @@ function collectInstalledCopies(pkg?: MarketPackage, changes?: readonly MarketCh
   for (const row of pkg.identityInstances ?? []) push("identity", row.localId, row.base.version, true);
   for (const row of pkg.skillInstances ?? []) push("skill", row.localId, row.base.version, true);
   for (const row of pkg.mcpInstances ?? []) push("mcp", row.localId, row.base.version, true);
-  for (const row of pkg.templateInstances ?? []) { const kind = templateTargetKind[row.resourceType]; if (kind) push(kind, row.localId, row.base.version, true); }
+  for (const row of pkg.templateInstances ?? []) { const kind = PACKAGE_TARGET_KIND[row.resourceType]; if (kind) push(kind, row.localId, row.base.version, true); }
   if (pkg.type === "provider_preset" && changes?.length && !keptIds?.includes(pkg.id)) {
     for (const c of changes) if (c.packageId === pkg.id && c.target.kind === "gateway" && c.action === "reuse") push("gateway", c.target.id, pkg.version, false);
   }
@@ -761,7 +753,7 @@ interface Props<P extends MarketPackage> {
   renderResultActions?: (pkg: P) => ReactNode;
   onViewLocal?: (target: MarketTarget, pkg?: P) => void;
   onUninstallLocal?: (target: MarketTarget, options?: { removeBrowsers?: boolean }) => Promise<void>;
-  onManageInstalled?: (itemId?: string) => void;
+  onManageInstalled?: (itemId?: string, tab?: "installed" | "market") => void;
   formatError?: (error: unknown) => string; refreshKey?: number;
 }
 
@@ -1423,7 +1415,7 @@ export function MarketInstallPanel<P extends MarketPackage>({
         {!isLocalPlugin && (showSetupForm ? (
           <>{primaryButton}{(alreadyInstalledUpToDate || (reinstallExpanded && installedCopies.length > 0 && !hasPendingUpgrade)) && <Button variant="quiet" disabled={saving} onClick={() => { setReinstallExpanded(false); setOptions({}); }}>{en ? "Collapse options" : "收起选项"}</Button>}</>
         ) : <Button size="small" variant="quiet" disabled={saving} onClick={() => setReinstallExpanded(true)}>{en ? "Install another copy or adjust local ID" : "另装新副本或调整本机 ID"}</Button>)}
-        {isLocalPlugin && installedCopies.length === 0 && onManageInstalled && <Button size="small" variant="primary" data-action="market-goto-installed" disabled={saving} onClick={() => onManageInstalled(preview?.target.pluginRelease?.pluginId)}>{en ? "Plugins & Market → Installed ↗" : "前往插件与市场 → 已安装"}</Button>}
+        {isLocalPlugin && installedCopies.length === 0 && onManageInstalled && <Button size="small" variant="primary" data-action="market-goto-discover" disabled={saving} onClick={() => onManageInstalled(preview?.target.pluginRelease?.pluginId, "market")}>{en ? "Plugins & Market → Discover ↗" : "前往插件与市场 → 发现 ↗"}</Button>}
         {!isLocalPlugin && (error || actionFailed || blockingIssues.length > 0 || invalidRelease) ? <Button disabled={saving} onClick={retry}>{en ? "Refresh preview" : "重新预览"}</Button> : null}
         <Button variant="quiet" disabled={saving} onClick={onCancel}>{alreadyInstalledUpToDate ? (en ? "Back to market" : "返回市场") : (en ? "Cancel" : "取消")}</Button>
       </div>

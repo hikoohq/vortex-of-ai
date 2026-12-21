@@ -1,9 +1,10 @@
 import { randomUUID } from "node:crypto";
 import { constants } from "node:fs";
 import { lstat, mkdir, open, readdir, rename, rm, writeFile } from "node:fs/promises";
-import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { dirname, isAbsolute, join } from "node:path";
 import {
   failedPrecondition, invalidArgument, isExecutionPermissionMode, isValidHikooId, MAX_WORKSPACE_CLONED_PATHS,
+  validateWorkspaceRelativeMemberCwd,
   type ExecutionPermissionMode, type WorkspaceHistorianConfig, type WorkspaceOwnership, type WorkspacePortRange,
   type WorkspaceServiceProtocol, type WorkspaceServiceSpec,
 } from "@hikoo-core/ai-law-contracts";
@@ -12,6 +13,7 @@ import { shortLine, validateAvatarUri } from "./primitives.js";
 import { workspaceRelativePath } from "./workspace-path.js";
 
 export type { WorkspaceHistorianConfig };
+export { RESERVED_GROUP_MEMBER_IDS, validateWorkspaceRelativeMemberCwd } from "@hikoo-core/ai-law-contracts";
 export { MAX_WORKSPACE_CLONED_PATHS, type WorkspaceCreateTargetInput, type WorkspaceInspectTargetsResult,
   type WorkspaceOwnership, type WorkspaceTargetMode } from "@hikoo-core/ai-law-contracts";
 export {
@@ -365,10 +367,7 @@ export function validateGroup(value: unknown): Group {
     if (row.overrideName !== undefined) shortLine(row.overrideName, "member.overrideName", 80);
     if (row.overrideAvatar !== undefined) validateAvatarUri(row.overrideAvatar, "member.overrideAvatar");
     parseSelections(row.tools, "member.tools");
-    if (row.cwd !== undefined) {
-      const cwd = string(row.cwd, "cwd"), rel = relative(resolve("."), resolve(".", cwd));
-      if (isAbsolute(cwd) || rel === ".." || rel.startsWith(".." + sep)) throw invalidArgument("cwd must stay inside the workspace");
-    }
+    if (row.cwd !== undefined) validateWorkspaceRelativeMemberCwd(string(row.cwd, "cwd"));
     return row;
   });
   uniqueIds(members, "members");
@@ -460,6 +459,10 @@ async function relayDirectories(root: string) {
   }
   const entries = await readdir(paths.relayThreads, { withFileTypes: true }).catch(missingDirectory) ?? [];
   return entries.filter(entry => entry.isDirectory() && isValidHikooId(entry.name)).map(entry => entry.name);
+}
+
+export async function countWorkspaceRelayThreads(root: string): Promise<number> {
+  return (await relayDirectories(root)).length;
 }
 
 export async function workspaceRelayRecords(root: string, workspaceId: string) {

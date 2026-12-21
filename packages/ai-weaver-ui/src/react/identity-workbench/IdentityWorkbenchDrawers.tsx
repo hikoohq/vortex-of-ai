@@ -3,6 +3,8 @@ import { validateHikooIdInput } from "../../hikoo-id.js";
 import { tr } from "../../i18n.js";
 import { AvatarBadge, resolveAvatarSrc, type AvatarBadgeTone } from "../avatar-badge.js";
 import { useUiBridge, useUiLocale } from "../bridge.js";
+import { resolveReadableName } from "../readable-label.js";
+import type { IdentityReferenceItem, IdentityReferencesResult } from "./IdentityReferencesSection.js";
 import { Button, Notice } from "../controls.js";
 import { prepareAvatarUpload } from "../image-upload.js";
 import { Field, focusFormField } from "../inputs.js";
@@ -298,9 +300,14 @@ export function SharedRemoveIdentityDrawer({
   onSubmit,
 }: SharedRemoveIdentityDrawerProps) {
   useUiLocale();
+  const bridge = useUiBridge();
   const idPrefix = useId();
   const [cached, setCached] = useState<IdentityWorkbenchItem | null>(target);
   const [removeBrowsers, setRemoveBrowsers] = useState(false);
+  const [references, setReferences] = useState<IdentityReferenceItem[]>([]);
+  const [refsLoading, setRefsLoading] = useState(false);
+
+  const targetIdentityId = target?.ref.identity?.trim() || "";
 
   useEffect(() => {
     if (!target) return;
@@ -308,14 +315,48 @@ export function SharedRemoveIdentityDrawer({
     setRemoveBrowsers(false);
   }, [target]);
 
+  useEffect(() => {
+    if (!targetIdentityId || !bridge) {
+      setReferences([]);
+      setRefsLoading(false);
+      return;
+    }
+    let alive = true;
+    setRefsLoading(true);
+    setReferences([]);
+    void bridge
+      .invoke<IdentityReferencesResult>("shell.identityReferences", { identityId: targetIdentityId })
+      .then((res) => {
+        if (!alive) return;
+        setReferences(res?.available === true && Array.isArray(res.items) ? res.items : []);
+      })
+      .catch(() => {
+        if (alive) setReferences([]);
+      })
+      .finally(() => {
+        if (alive) setRefsLoading(false);
+      });
+    return () => {
+      alive = false;
+    };
+  }, [bridge, targetIdentityId]);
+
   const shown = target ?? cached;
+  const activeRefs = references.filter((item) => !item.archived);
+  const secretaries = activeRefs.filter((item) => item.kind === "secretary");
+  const groups = activeRefs.filter((item) => item.kind === "group");
+  const templates = activeRefs.filter((item) => item.kind === "template");
+  const archivedCount = references.length - activeRefs.length;
 
   return (
     <LightDialog
       open={Boolean(target)}
       onClose={onClose}
       onExited={() => {
-        if (!target) setCached(null);
+        if (!target) {
+          setCached(null);
+          setReferences([]);
+        }
       }}
       size="sm"
       busy={busy}
@@ -343,10 +384,48 @@ export function SharedRemoveIdentityDrawer({
             onSubmit(removeBrowsers);
           }}
         >
+          {refsLoading ? (
+            <p className="sp-meta">{tr("shared.identity.removeCheckingRefs", "正在检查秘书与项目组引用…")}</p>
+          ) : activeRefs.length > 0 ? (
+            <Notice
+              tone="error"
+              title={tr("shared.identity.removeActiveRefsTitle", "该身份正被 {count} 处活跃配置引用，删除后绑定将立即失效", {
+                count: activeRefs.length,
+              })}
+            >
+              <ul className="sp-idw-remove-refs-list" data-remove-identity-refs="">
+                {secretaries.map((item) => (
+                  <li key={`sec:${item.targetId}`}>
+                    <strong>{tr("shared.identity.refs.kindSecretary", "秘书")}</strong>：
+                    {resolveReadableName(item.name, tr("shared.identity.refs.unnamedSecretary", "未命名秘书"))}
+                  </li>
+                ))}
+                {groups.map((item) => (
+                  <li key={`grp:${item.targetId}`}>
+                    <strong>{tr("shared.identity.refs.kindGroup", "项目组")}</strong>：
+                    {resolveReadableName(item.name, tr("shared.identity.refs.unnamedGroup", "未命名项目组"))}
+                  </li>
+                ))}
+                {templates.map((item) => (
+                  <li key={`tpl:${item.targetId}`}>
+                    <strong>{tr("shared.identity.refs.kindTemplate", "项目组模板")}</strong>：
+                    {resolveReadableName(item.name, tr("shared.identity.refs.unnamedTemplate", "未命名模板"))}
+                  </li>
+                ))}
+              </ul>
+              {archivedCount > 0 && (
+                <p className="sp-meta">
+                  {tr("shared.identity.removeArchivedRefsNote", "另有 {count} 处已归档记录引用。", {
+                    count: archivedCount,
+                  })}
+                </p>
+              )}
+            </Notice>
+          ) : null}
           <Notice
             tone="warn"
             title={tr("shared.identity.removeConfirmTitle", "确定删除派生身份「{name}」？", { name: shown.name })}
-            text={tr("shared.identity.removeConfirmText", "不会影响其父级基类 Harness 与原生配置。")}
+            text={tr("shared.identity.removeConfirmText", "不会影响其父级基类引擎与原生配置。")}
           />
           <label className="sp-check">
             <input

@@ -74,13 +74,16 @@ import {
   useAccountPoolExpiryClock,
 } from "./account-pool-view.js";
 import {
-  desktopPureRouteBoundaryHint,
-  desktopRouteBoundaryHint,
   supportsDesktopDirectory,
-  supportsDesktopLaunch,
-  supportsTuiLaunch,
-  unifiedLaunchUnsupportedHint,
 } from "../tui-support.js";
+import {
+  buildDerivedSupplyOptions,
+  computeHarnessChangeDraft,
+  resolveDerivedLaunchMeta,
+  resolveDerivedSupplyDisabledReasons,
+  resolveHarnessProbeStatus,
+  type DerivedIdentitySubTab,
+} from "./harness-probe-status.js";
 import { IdentityCoreSpecsBar } from "./IdentityCoreSpecsBar.js";
 import { IdentityMountedToolsList } from "./IdentityMountedToolsList.js";
 import { IdentityReferencesSection } from "./IdentityReferencesSection.js";
@@ -117,7 +120,7 @@ import {
   type OfficialAccountMode,
 } from "./model.js";
 
-type DerivedSubTab = "basic" | "toolsPrompt" | "launch" | "issues";
+export type DerivedSubTab = DerivedIdentitySubTab;
 
 const MODEL_QUOTA_BUCKET_CACHE_MAX = 256;
 
@@ -173,6 +176,7 @@ export interface IdentityDerivedDetailProps {
   gatewayQuotasById?: ReadonlyMap<string, UnifiedQuotaSnapshot>;
   allTags: readonly string[];
   isMobile: boolean;
+  requestedSubTab?: { seq: number; tab: DerivedSubTab } | null;
   renderIdentityActions?: (item: IdentityWorkbenchItem) => ReactNode;
   getIdentityMoreActions?: (item: IdentityWorkbenchItem) => readonly ActionMenuItem[];
   onOpenPublish?: (item: IdentityWorkbenchItem) => void;
@@ -228,6 +232,7 @@ export const IdentityDerivedDetail = memo(function IdentityDerivedDetail({
   gatewayQuotasById,
   allTags,
   isMobile,
+  requestedSubTab,
   renderIdentityActions,
   getIdentityMoreActions,
   onOpenPublish,
@@ -262,11 +267,18 @@ export const IdentityDerivedDetail = memo(function IdentityDerivedDetail({
   const [createSubmitted, setCreateSubmitted] = useState(false);
   const [configToolTarget, setConfigToolTarget] = useState<InlineToolGetInput | null>(null);
   const supplyBoxRef = useRef<HTMLDivElement | null>(null);
+  const lastRequestedSubTabSeqRef = useRef<number | null>(null);
 
   useEffect(() => {
     setCreateSubmitted(false);
     setConfigToolTarget(null);
   }, [creating, createSessionKey, selected?.ref.identity]);
+
+  useEffect(() => {
+    if (!requestedSubTab || requestedSubTab.seq === lastRequestedSubTabSeqRef.current) return;
+    lastRequestedSubTabSeqRef.current = requestedSubTab.seq;
+    setSubTab(requestedSubTab.tab);
+  }, [requestedSubTab]);
 
   const matchedHarness = harnesses.find((h) => h.id === draft.harness);
   const matchedAdapter = matchedHarness ? adaptersByTarget.get(matchedHarness.targetId) : undefined;
@@ -303,9 +315,21 @@ export const IdentityDerivedDetail = memo(function IdentityDerivedDetail({
     gateway: selectedGateway,
     capabilities: effectiveCapability,
   });
-  const supportsAccounts = Boolean(effectiveCapability?.identityLogin);
-  const supportsTui = supportsTuiLaunch(effectiveCapability);
-  const supportsDesktop = supportsDesktopLaunch(effectiveCapability);
+  const probeStatus = useMemo(
+    () =>
+      resolveHarnessProbeStatus({
+        harness: matchedHarness,
+        adapter: matchedAdapter,
+        harnessId: matchedHarness?.id ?? draft.harness,
+        targetId: matchedHarness?.targetId ?? selected?.targetId,
+        effectiveCapabilities: effectiveCapability,
+        harnessCapabilities,
+        adapterCapabilities,
+      }),
+    [adapterCapabilities, draft.harness, effectiveCapability, harnessCapabilities, matchedAdapter, matchedHarness, selected?.targetId],
+  );
+  const supportsAccounts = !probeStatus.probeFailed && Boolean(effectiveCapability?.identityLogin);
+  const { supportsTui, supportsDesktop } = probeStatus;
   const supportsDesktopDir = supportsDesktopDirectory(effectiveCapability);
   const issues = selected?.issues ?? [];
   const pendingSetup = !creating && isIdentityPendingSetup(selected);
@@ -817,7 +841,7 @@ export const IdentityDerivedDetail = memo(function IdentityDerivedDetail({
     if (contextWindowState.invalid) {
       toast.push({
         tone: "error",
-        text: tr("shared.identity.contextWindowInvalid", "请输入正整数 token 数（如 200000 或 1M），或留空继承默认。"),
+        text: tr("shared.identity.contextWindowInvalid", "请输入 1,024 至 100,000,000（1K–100M）之间的整数 token 数（如 200000 或 1M），或留空继承默认。"),
       });
       focusFormField(`${idPrefix}-context-window`);
       return false;
@@ -930,7 +954,7 @@ export const IdentityDerivedDetail = memo(function IdentityDerivedDetail({
       issues.push({
         fieldId: `${idPrefix}-context-window`,
         label: tr("shared.identity.fieldContextWindow", "上下文窗口"),
-        message: tr("shared.identity.contextWindowInvalid", "请输入正整数 token 数（如 200000 或 1M），或留空继承默认。"),
+        message: tr("shared.identity.contextWindowInvalid", "请输入 1,024 至 100,000,000（1K–100M）之间的整数 token 数（如 200000 或 1M），或留空继承默认。"),
         tabId: basicTabId,
       });
     }
@@ -1128,34 +1152,29 @@ export const IdentityDerivedDetail = memo(function IdentityDerivedDetail({
   }, [locale]);
 
   const supportsGateway =
-    effectiveCapability?.supportedModelProtocols === undefined ||
-    effectiveCapability.supportedModelProtocols.length > 0;
-  const supplyOptions = useMemo<readonly PaperSegmentedOption<IdentitySupplyMode>[]>(() => {
+    !probeStatus.probeFailed &&
+    (effectiveCapability?.supportedModelProtocols === undefined ||
+      effectiveCapability.supportedModelProtocols.length > 0);
+  const supplyDisabledReasons = useMemo(() => {
     void locale;
-    return [
-      { value: "native", label: tr("shared.identity.supplyNative", "继承基类登录") },
-      {
-        value: "account",
-        label: tr("shared.identity.supplyAccount", "独立官方账号"),
-        disabled: Boolean(matchedHarness && !supportsAccounts && draft.supplyMode !== "account"),
-        title:
-          matchedHarness && !supportsAccounts
-            ? tr("shared.identity.accountUnsupportedHint", "当前引擎不支持托管官方账号。")
-            : undefined,
-      },
-      {
-        value: "gateway",
-        label: tr("shared.identity.supplyGateway", "网关模型组"),
-        disabled: Boolean(matchedHarness && !supportsGateway && draft.supplyMode !== "gateway"),
-      },
-    ];
-  }, [draft.supplyMode, locale, matchedHarness, supportsAccounts, supportsGateway]);
-
-  const accountDisabledReason = !matchedHarness
-    ? tr("shared.identity.accountNeedHarnessHint", "请先在上方选择父级基类引擎，再绑定或新增官方账号。")
-    : !supportsAccounts
-      ? tr("shared.identity.accountUnsupportedHint", "当前引擎不支持托管官方账号。")
-      : undefined;
+    return resolveDerivedSupplyDisabledReasons({
+      harness: matchedHarness,
+      probeStatus,
+      supportsAccounts,
+      supportsGateway,
+    });
+  }, [locale, matchedHarness, probeStatus, supportsAccounts, supportsGateway]);
+  const supplyOptions = useMemo(() => {
+    void locale;
+    return buildDerivedSupplyOptions({
+      matchedHarness,
+      draftSupplyMode: draft.supplyMode,
+      supportsAccounts,
+      supportsGateway,
+      reasons: supplyDisabledReasons,
+    });
+  }, [draft.supplyMode, locale, matchedHarness, supplyDisabledReasons, supportsAccounts, supportsGateway]);
+  const accountDisabledReason = supplyDisabledReasons.accountDisabledReason;
   const accountSharedHint = tr(
     "shared.identity.accountSharedHint",
     "官方账号归属父级引擎，同引擎下所有身份及本机入口共用。",
@@ -1209,55 +1228,19 @@ export const IdentityDerivedDetail = memo(function IdentityDerivedDetail({
   );
 
   const handleHarnessChange = (nextHarnessId: string) => {
-    const nextHarness = harnesses.find((h) => h.id === nextHarnessId);
-    const nextCap = resolveEffectiveHarnessCapabilities({
-      harnessId: nextHarnessId,
-      targetId: nextHarness?.targetId,
-      harness: nextHarness,
-      harnessCapabilities,
-      adapterCapabilities,
-      adaptersByTarget,
-    });
-    const nextSupportsAcc = Boolean(nextCap?.identityLogin);
-    const nextProtocols = nextCap?.supportedModelProtocols;
-    const nextSupportsContextOverride = nextCap?.contextWindowOverride === true;
-    onDraftChange((prev) => {
-      const prevAcc = prev.accountId.trim() ? accountsById.get(prev.accountId.trim()) : undefined;
-      const incompatibleAccount =
-        (prev.accountPool && !nextSupportsAcc) ||
-        (Boolean(prev.accountId.trim()) &&
-          (!nextSupportsAcc || !nextHarness || (prevAcc ? prevAcc.targetId !== nextHarness.targetId : true)));
-      const prevGwId = prev.gateway.trim();
-      const prevGw = prevGwId ? gatewaysById.get(prevGwId) : undefined;
-      const incompatibleGateway =
-        nextProtocols !== undefined &&
-        (nextProtocols.length === 0
-          ? prev.supplyMode === "gateway" || Boolean(prevGwId)
-          : Boolean(prevGwId) && (!prevGw || !isGatewayCompatibleWithProtocols(prevGw, nextProtocols)));
-      let nextSupplyMode = prev.supplyMode;
-      if (incompatibleAccount && nextSupplyMode === "account") nextSupplyMode = "native";
-      if (incompatibleGateway && nextSupplyMode === "gateway") nextSupplyMode = "native";
-      const nextEffort = clampDraftEffortForModel(
-        prev.reasoningEffort,
-        prev.model,
+    onDraftChange((prev) =>
+      computeHarnessChangeDraft({
+        prev,
         nextHarnessId,
-        nextCap?.reasoningEfforts,
-      );
-      return {
-        ...prev,
-        harness: nextHarnessId,
-        ...(nextEffort !== prev.reasoningEffort ? { reasoningEffort: nextEffort } : {}),
-        ...(!nextSupportsContextOverride && prev.contextWindowTokens ? { contextWindowTokens: "" } : {}),
-        ...(incompatibleAccount
-          ? {
-              accountPool: false,
-              accountId: "",
-            }
-          : {}),
-        ...(incompatibleGateway ? { gateway: "" } : {}),
-        ...(nextSupplyMode !== prev.supplyMode ? { supplyMode: nextSupplyMode } : {}),
-      };
-    });
+        harnesses,
+        accountsById,
+        gatewaysById,
+        harnessCapabilities,
+        adapterCapabilities,
+        adaptersByTarget,
+        clampEffort: clampDraftEffortForModel,
+      }),
+    );
   };
 
   const displayName = creating
@@ -1544,24 +1527,24 @@ export const IdentityDerivedDetail = memo(function IdentityDerivedDetail({
   ]);
   const identityId = selected?.ref.identity ?? draft.id;
   const effectiveSubTab: DerivedSubTab = subTab === "issues" && diagnosticIssues.length === 0 ? "basic" : subTab;
-  const desktopAllowedForRoute = supportsDesktop && savedLaunchMode === "native";
-  const directDesktopOnly = !supportsTui && supportsDesktop && !supportsDesktopDir;
-  const canLaunchAny = !effectiveTargetId ? false : supportsTui || desktopAllowedForRoute;
-  const desktopBoundaryReason =
-    supportsDesktop && savedLaunchMode !== "native" ? desktopRouteBoundaryHint(savedLaunchMode) : undefined;
-  const launchBlockHint =
-    !effectiveTargetId
-      ? undefined
-      : !supportsTui && supportsDesktop && savedLaunchMode !== "native"
-        ? desktopPureRouteBoundaryHint(savedLaunchMode)
-        : !supportsTui && !supportsDesktop
-          ? unifiedLaunchUnsupportedHint()
-          : undefined;
-  const entranceDirtyHint = tr(
-    "shared.identity.entranceDirtyHint",
-    "基类、供给方式或执行权限存在未保存改动，请先保存后再启动。",
-  );
-  const launchDisabledTitle = launchBlockHint ?? (entranceDirty ? entranceDirtyHint : undefined);
+  const launchMeta = resolveDerivedLaunchMeta({
+    effectiveTargetId,
+    supportsTui,
+    supportsDesktop,
+    supportsDesktopDir,
+    savedLaunchMode,
+    probeFailed: probeStatus.probeFailed,
+    entranceDirty,
+  });
+  const {
+    desktopAllowedForRoute,
+    directDesktopOnly,
+    canLaunchAny,
+    desktopBoundaryReason,
+    launchBlockHint,
+    launchDisabledTitle,
+    entranceDirtyHint,
+  } = launchMeta;
 
   const basicCard = (
     <ConfigSectionCard
@@ -1671,6 +1654,20 @@ export const IdentityDerivedDetail = memo(function IdentityDerivedDetail({
           ref={supplyBoxRef}
           className={`sp-idw-supply-box${gatewayFocusPulse ? " is-focus-highlight" : ""}`}
         >
+          {supplyDisabledReasons.probeFailureNotice && (
+            <Notice
+              tone="error"
+              title={supplyDisabledReasons.probeFailureNotice.title}
+              text={supplyDisabledReasons.probeFailureNotice.text}
+              actions={
+                matchedHarness ? (
+                  <Button size="small" variant="quiet" onClick={() => onJumpBase(matchedHarness.id, "install")}>
+                    {tr("shared.identity.gotoInstallTab", "检查路径")}
+                  </Button>
+                ) : undefined
+              }
+            />
+          )}
           <Field label={tr("shared.identity.fieldSupply", "账号与模型供给方式")} htmlFor={`${idPrefix}-supply-native`}>
             <PaperSegmented<IdentitySupplyMode>
               idPrefix={`${idPrefix}-supply`}
@@ -2473,37 +2470,7 @@ export const IdentityDerivedDetail = memo(function IdentityDerivedDetail({
               <ConfigSubTabPanel id="launch" activeValue={effectiveSubTab} idPrefix={`${idPrefix}-der-sub`}>
                 <ConfigSectionCard
                   title={tr("shared.identity.secLaunchTitle", "启动交互环境与独立浏览器")}
-                  subtitle={
-                    supportsTui && desktopAllowedForRoute
-                      ? tr(
-                          "shared.identity.secLaunchSubUnified",
-                          "CLI 启动会自动应用此派生身份的账号/网关、模型、提示词与工具组合（退出后清理临时挂载）；也可直接唤起原生桌面端。",
-                        )
-                      : supportsTui
-                        ? tr(
-                            "shared.identity.secLaunchSub",
-                            "自动应用此派生身份的账号/网关、模型、提示词与工具组合，并在退出后清理临时挂载。",
-                          )
-                        : supportsDesktop
-                          ? savedLaunchMode !== "native"
-                            ? tr(
-                                "shared.identity.secLaunchSubDesktopBlocked",
-                                "当前引擎仅支持原生桌面端；如需使用独立账号或隔离网关，请改用支持 CLI 的引擎或切回原生路由。",
-                              )
-                            : supportsDesktopDir
-                              ? tr(
-                                  "shared.identity.secLaunchSubDesktopDir",
-                                  "当前引擎仅支持通过外部原生桌面端启动，可按需选择工作目录（不会动态注入隔离账号、网关或临时挂载）。",
-                                )
-                              : tr(
-                                  "shared.identity.secLaunchSubDesktopNoDir",
-                                  "当前引擎仅支持直接唤起原生桌面端主窗口（不支持按目录打开，也不会动态注入隔离账号或网关）。",
-                                )
-                          : tr(
-                              "shared.identity.secLaunchSubUnsupported",
-                              "当前引擎暂不支持交互式 CLI 或原生桌面端启动，仍可使用独立隔离浏览器。",
-                            )
-                  }
+                  subtitle={launchMeta.subtitle}
                 >
                   <div className="sp-idw-launch-actions">
                     <Button
@@ -2524,13 +2491,7 @@ export const IdentityDerivedDetail = memo(function IdentityDerivedDetail({
                         });
                       }}
                     >
-                      {supportsTui && desktopAllowedForRoute
-                        ? tr("shared.identity.launchUnifiedPrimary", "启动身份（CLI / 桌面端）")
-                        : !supportsTui && supportsDesktop
-                          ? supportsDesktopDir
-                            ? tr("shared.identity.launchDesktopPrimary", "选择目录并启动桌面端…")
-                            : tr("shared.identity.launchDesktopDirect", "直接唤起原生桌面端")
-                          : tr("shared.identity.launchCliPrimary", "启动 AI CLI（工作台 / 默认终端）")}
+                      {launchMeta.primaryLabel}
                     </Button>
                     <Button
                       disabled={Boolean(busyKey)}

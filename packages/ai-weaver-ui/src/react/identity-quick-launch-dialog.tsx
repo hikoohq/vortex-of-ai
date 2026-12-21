@@ -13,19 +13,14 @@ import { slugifyHikooId, validateHikooIdInput } from "../hikoo-id.js";
 import { tr } from "../i18n.js";
 import { AvatarBadge } from "./avatar-badge.js";
 import { useUiBridge, useUiLocale, useUiPreferences } from "./bridge.js";
-import { Button, Notice, StatusBadge, type NoticeTone } from "./controls.js";
+import { Button, Notice, StatusBadge } from "./controls.js";
 import type { HarnessAdapterSummary, HarnessEntry } from "./harness-manager.js";
 import { DirectoryPickerField, Field, Select, focusFormField, type SelectOptionItem } from "./inputs.js";
 import { usePaperToast } from "./paper-toast.js";
 import { ResourceIdField } from "./resource-id-field.js";
 import { PaperSegmented, type PaperSegmentedOption } from "./sliding-indicator.js";
 import { LightDialog } from "./surfaces.js";
-import {
-  desktopPureRouteBoundaryHint,
-  desktopRouteBoundaryHint,
-  tuiResumeUnsupportedHint,
-  unifiedLaunchUnsupportedHint,
-} from "./tui-support.js";
+import { desktopRouteBoundaryHint } from "./tui-support.js";
 import {
   extractLoginRequiredTarget,
   isValidAbsoluteCwdFormat,
@@ -33,11 +28,37 @@ import {
   type CliLoginRedirectTarget,
 } from "../terminal/cli-workbench-model.js";
 import {
+  buildCliTerminalSelectOptions,
+  dispatchShellDebugLaunch,
+  isTerminalCwdError,
+  mergeCommittedCombinationIdentity,
+  preflightLaunchCwd,
+  readLastLaunchIdentityKey,
+  readRecentLaunchedIdentities,
+  readRememberedLaunchCwd,
+  readRememberedLaunchMode,
+  readRememberedLaunchModeByKey,
+  recordRecentLaunchedIdentity,
+  recordRememberedLaunchMode,
+  resolveQuickLaunchBlockNotice,
+  resolveQuickLaunchPrimaryModeHint,
+  resolveQuickLaunchTargetContext,
+  type RecentLaunchedIdentity,
+} from "./quick-launch-flow.js";
+
+export {
+  readRecentLaunchedIdentities,
+  readRememberedLaunchCwd,
+  readRememberedLaunchMode,
+  recordRecentLaunchedIdentity,
+  recordRememberedLaunchMode,
+  type RecentLaunchedIdentity,
+};
+import {
   buildQuickLaunchRequest,
   evaluateQuickLaunchState,
   formatIdentityError,
   getIdentityParentHarnessId,
-  getIdentityLaunchRouteMode,
   identityRefKey,
   normalizeWorkbenchItem,
   partitionIdentitiesForCombination,
@@ -46,7 +67,6 @@ import {
   resolveHandoffResumeIds,
   suggestForkedIdentityId,
   type IdentityCatalogResponse,
-  type IdentitySupplyMode,
   type IdentityWorkbenchItem,
   type QuickLaunchPrimaryMode,
   type QuickLaunchTarget,
@@ -86,24 +106,7 @@ export interface IdentityQuickLaunchDialogProps {
   onOpenLogin?: (target: CliLoginRedirectTarget) => void;
 }
 
-export interface RecentLaunchedIdentity {
-  key: string;
-  ref: CoreIdentityRef;
-  name: string;
-  harnessId?: string;
-  avatar?: string;
-  cwd: string;
-  launchedAt: number;
-}
-
 type ComboStrategy = "mounted" | "fork" | "attach" | "create";
-
-const LAST_CWD_PREFIX = "hikoo.launch.lastCwd.";
-const LAST_MODE_PREFIX = "hikoo.launch.lastMode.";
-const LAST_GLOBAL_CWD_KEY = "hikoo.launch.lastGlobalCwd";
-const LAST_IDENTITY_KEY = "hikoo.launch.lastIdentity";
-const RECENT_IDENTITIES_KEY = "hikoo.launch.recentIdentities";
-const MAX_RECENT_IDENTITIES = 8;
 
 const CLI_MODE_ICON = (
   <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.65" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
@@ -118,84 +121,6 @@ const DESKTOP_MODE_ICON = (
     <path d="M5.5 13.5h5M8 11.25v2.25" />
   </svg>
 );
-
-function readStorage(key: string): string {
-  try {
-    if (typeof window === "undefined" || !window.localStorage) return "";
-    return window.localStorage.getItem(key) ?? "";
-  } catch {
-    return "";
-  }
-}
-
-function writeStorage(key: string, value: string): void {
-  try {
-    if (typeof window === "undefined" || !window.localStorage) return;
-    if (value) window.localStorage.setItem(key, value);
-  } catch {
-    // Ignore restricted storage errors.
-  }
-}
-
-function readRememberedLaunchModeByKey(key: string): QuickLaunchPrimaryMode | null {
-  if (!key) return null;
-  const saved = readStorage(`${LAST_MODE_PREFIX}${key}`);
-  return saved === "cli" || saved === "desktop" ? saved : null;
-}
-
-export function readRememberedLaunchMode(ref?: CoreIdentityRef | null): QuickLaunchPrimaryMode | null {
-  return ref ? readRememberedLaunchModeByKey(identityRefKey(ref)) : null;
-}
-
-export function recordRememberedLaunchMode(
-  refOrKey: CoreIdentityRef | string,
-  mode: QuickLaunchPrimaryMode,
-): void {
-  const key = typeof refOrKey === "string" ? refOrKey.trim() : identityRefKey(refOrKey);
-  if (!key) return;
-  writeStorage(`${LAST_MODE_PREFIX}${key}`, mode);
-}
-
-export function readRecentLaunchedIdentities(): RecentLaunchedIdentity[] {
-  try {
-    const raw = window.localStorage.getItem(RECENT_IDENTITIES_KEY);
-    if (!raw) return [];
-    const parsed = JSON.parse(raw);
-    if (!Array.isArray(parsed)) return [];
-    return parsed.filter(
-      (item): item is RecentLaunchedIdentity =>
-        Boolean(item && typeof item === "object" && typeof item.key === "string" && item.ref),
-    );
-  } catch {
-    return [];
-  }
-}
-
-export function recordRecentLaunchedIdentity(entry: Omit<RecentLaunchedIdentity, "launchedAt">): void {
-  try {
-    const existing = readRecentLaunchedIdentities().filter((item) => item.key !== entry.key);
-    const next: RecentLaunchedIdentity[] = [{ ...entry, launchedAt: Date.now() }, ...existing].slice(
-      0,
-      MAX_RECENT_IDENTITIES,
-    );
-    window.localStorage.setItem(RECENT_IDENTITIES_KEY, JSON.stringify(next));
-    if (entry.cwd) {
-      writeStorage(`${LAST_CWD_PREFIX}${entry.key}`, entry.cwd);
-      writeStorage(LAST_GLOBAL_CWD_KEY, entry.cwd);
-    }
-    writeStorage(LAST_IDENTITY_KEY, entry.key);
-  } catch {
-    // Ignore storage quota errors.
-  }
-}
-
-export function readRememberedLaunchCwd(ref?: CoreIdentityRef | null): string {
-  if (ref) {
-    const perIdentity = readStorage(`${LAST_CWD_PREFIX}${identityRefKey(ref)}`);
-    if (perIdentity) return perIdentity;
-  }
-  return readStorage(LAST_GLOBAL_CWD_KEY);
-}
 
 export function IdentityQuickLaunchDialog({
   mode,
@@ -233,6 +158,8 @@ export function IdentityQuickLaunchDialog({
   const [embeddedSupported, setEmbeddedSupported] = useState<boolean>(() => bridge?.platform !== "win32");
   const [loading, setLoading] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
+  const [cwdError, setCwdError] = useState<string | null>(null);
   const [submitBusy, setSubmitBusy] = useState(false);
   const [shellBusy, setShellBusy] = useState(false);
   const [comboSubmitted, setComboSubmitted] = useState(false);
@@ -253,6 +180,8 @@ export function IdentityQuickLaunchDialog({
     userEditedCwdRef.current = true;
     cwdRef.current = next;
     setCwd(next);
+    setCwdError(null);
+    setActionError(null);
   }, []);
 
   // Combination mode state (zero temporary override: mounted / fork / attach / create).
@@ -352,6 +281,9 @@ export function IdentityQuickLaunchDialog({
     const initComboId = combinationIdRef.current;
     setLoading(true);
     setLoadError(null);
+    setActionError(null);
+    setCwdError(null);
+    setLoginRedirect(null);
     setComboSubmitted(false);
     setCliTerminalApp(preferredTerminalRef.current);
     setSelectedPrimaryMode(readRememberedLaunchMode(initIdentity) ?? "cli");
@@ -431,7 +363,7 @@ export function IdentityQuickLaunchDialog({
               nextIdentities,
               preferredIdentityRefsRef.current,
             );
-            const lastKey = readStorage(LAST_IDENTITY_KEY);
+            const lastKey = readLastLaunchIdentityKey();
             const fallback =
               ordered.find((item) => prefKeys.has(identityRefKey(item.ref))) ??
               ordered.find((item) => identityRefKey(item.ref) === lastKey) ??
@@ -561,59 +493,41 @@ export function IdentityQuickLaunchDialog({
     return map;
   }, [harnesses]);
 
-  const effectiveHarnessId = useMemo(() => {
-    const resolveItemHarness = (item?: IdentityWorkbenchItem) =>
-      item ? getIdentityParentHarnessId(item) || undefined : undefined;
-    if (isRecordResume) {
-      return resolveItemHarness(lockedIdentityItem) || identity?.harness || undefined;
-    }
-    if (mode === "combination") {
-      if (comboStrategy === "mounted") return resolveItemHarness(identityByKey.get(selectedRefKey));
-      if (comboStrategy === "fork") return resolveItemHarness(identityByKey.get(forkSourceKey));
-      if (comboStrategy === "attach") {
-        const target = attachableDerived.find((item) => (item.ref.identity ?? item.id) === attachTargetId);
-        return resolveItemHarness(target);
-      }
-      return createBaseHarnessId || undefined;
-    }
-    return resolveItemHarness(activeIdentityItem) || identity?.harness || undefined;
-  }, [
-    activeIdentityItem,
-    attachTargetId,
-    attachableDerived,
-    comboStrategy,
-    createBaseHarnessId,
-    forkSourceKey,
-    identity?.harness,
-    identityByKey,
-    isRecordResume,
-    lockedIdentityItem,
-    mode,
-    selectedRefKey,
-  ]);
-
-  const activeTargetRefKey = useMemo(() => {
-    if (isRecordResume) {
-      return identity ? identityRefKey(identity) : lockedIdentityItem ? identityRefKey(lockedIdentityItem.ref) : "";
-    }
-    if (mode === "combination") {
-      if (comboStrategy === "mounted") return selectedRefKey;
-      if (comboStrategy === "fork") return forkSourceKey;
-      if (comboStrategy === "attach") return attachTargetId ? `identity:${attachTargetId}` : "";
-      return createBaseHarnessId ? `harness:${createBaseHarnessId}` : "";
-    }
-    return identity ? identityRefKey(identity) : selectedRefKey;
-  }, [
-    attachTargetId,
-    comboStrategy,
-    createBaseHarnessId,
-    forkSourceKey,
-    identity,
-    isRecordResume,
-    lockedIdentityItem,
-    mode,
-    selectedRefKey,
-  ]);
+  const { effectiveHarnessId, activeTargetRefKey, effectiveTargetId, effectiveRouteMode } = useMemo(
+    () =>
+      resolveQuickLaunchTargetContext({
+        mode,
+        comboStrategy,
+        isRecordResume,
+        identity,
+        targetId,
+        selectedRefKey,
+        forkSourceKey,
+        attachTargetId,
+        createBaseHarnessId,
+        lockedIdentityItem,
+        activeIdentityItem,
+        attachableDerived,
+        identityByKey,
+        harnessTargetById,
+      }),
+    [
+      activeIdentityItem,
+      attachTargetId,
+      attachableDerived,
+      comboStrategy,
+      createBaseHarnessId,
+      forkSourceKey,
+      harnessTargetById,
+      identity,
+      identityByKey,
+      isRecordResume,
+      lockedIdentityItem,
+      mode,
+      selectedRefKey,
+      targetId,
+    ],
+  );
 
   useEffect(() => {
     if (!open || loading || !activeTargetRefKey) return;
@@ -621,77 +535,6 @@ export function IdentityQuickLaunchDialog({
     lastSyncedModeKeyRef.current = activeTargetRefKey;
     setSelectedPrimaryMode(readRememberedLaunchModeByKey(activeTargetRefKey) ?? "cli");
   }, [activeTargetRefKey, loading, open]);
-
-  const effectiveTargetId = useMemo(() => {
-    const resolveItemTarget = (item?: IdentityWorkbenchItem) =>
-      item?.targetId ?? (item?.harnessId ? harnessTargetById.get(item.harnessId) : undefined);
-    if (isRecordResume) {
-      return targetId || resolveItemTarget(lockedIdentityItem) || (identity?.harness ? harnessTargetById.get(identity.harness) : undefined);
-    }
-    if (mode === "combination") {
-      if (comboStrategy === "mounted") return resolveItemTarget(identityByKey.get(selectedRefKey));
-      if (comboStrategy === "fork") return resolveItemTarget(identityByKey.get(forkSourceKey));
-      if (comboStrategy === "attach") {
-        const target = attachableDerived.find((item) => (item.ref.identity ?? item.id) === attachTargetId);
-        return resolveItemTarget(target);
-      }
-      return createBaseHarnessId ? harnessTargetById.get(createBaseHarnessId) : undefined;
-    }
-    return (
-      resolveItemTarget(activeIdentityItem) ??
-      (effectiveHarnessId ? harnessTargetById.get(effectiveHarnessId) : undefined) ??
-      targetId
-    );
-  }, [
-    activeIdentityItem,
-    attachTargetId,
-    attachableDerived,
-    comboStrategy,
-    createBaseHarnessId,
-    effectiveHarnessId,
-    forkSourceKey,
-    harnessTargetById,
-    identity?.harness,
-    identityByKey,
-    isRecordResume,
-    lockedIdentityItem,
-    mode,
-    selectedRefKey,
-    targetId,
-  ]);
-
-  const effectiveRouteMode = useMemo<IdentitySupplyMode>(() => {
-    if (isRecordResume) {
-      return lockedIdentityItem ? getIdentityLaunchRouteMode(lockedIdentityItem) : "native";
-    }
-    if (mode === "combination") {
-      if (comboStrategy === "mounted") {
-        const item = identityByKey.get(selectedRefKey);
-        return item ? getIdentityLaunchRouteMode(item) : "native";
-      }
-      if (comboStrategy === "fork") {
-        const item = identityByKey.get(forkSourceKey);
-        return item ? getIdentityLaunchRouteMode(item) : "native";
-      }
-      if (comboStrategy === "attach") {
-        const target = attachableDerived.find((item) => (item.ref.identity ?? item.id) === attachTargetId);
-        return target ? getIdentityLaunchRouteMode(target) : "native";
-      }
-      return "native";
-    }
-    return activeIdentityItem ? getIdentityLaunchRouteMode(activeIdentityItem) : "native";
-  }, [
-    activeIdentityItem,
-    attachTargetId,
-    attachableDerived,
-    comboStrategy,
-    forkSourceKey,
-    identityByKey,
-    isRecordResume,
-    lockedIdentityItem,
-    mode,
-    selectedRefKey,
-  ]);
 
   const effectiveHarness = effectiveHarnessId ? harnessById.get(effectiveHarnessId) : undefined;
   const effectiveCapabilities = useMemo(
@@ -798,115 +641,25 @@ export function IdentityQuickLaunchDialog({
     ];
   }, [launchState.desktopDisabledReason, launchState.desktopSelectable, locale]);
 
-  const primaryModeHint = useMemo<{ tone: "info" | "warn"; text: string }>(() => {
+  const primaryModeHint = useMemo(() => {
     void locale;
-    if (launchState.desktopDisabledReason) {
-      return { tone: "warn", text: desktopRouteBoundaryHint(launchState.desktopDisabledReason) };
-    }
-    if (launchState.showCombinationDesktopWarning) {
-      return {
-        tone: "warn",
-        text: tr(
-          "shared.launch.desktopComboBoundary",
-          "原生桌面端无法在启动时动态挂载工具组合的 Skills / MCP；点击启动仅唤起外部程序（如需携带组合工具运行，请改选 CLI 终端启动）。",
-        ),
-      };
-    }
-    if (launchState.primaryMode === "desktop") {
-      if (launchState.showDesktopNoDirNotice) {
-        return {
-          tone: "info",
-          text: tr(
-            "shared.launch.desktopNoDirNotice",
-            "该桌面端不支持直接按目录打开，将直接唤起程序主窗口（无需填写工作目录）。",
-          ),
-        };
-      }
-      return {
-        tone: "info",
-        text: tr(
-          "shared.launch.modeDesktopHint",
-          "直接唤起本机原生桌面客户端，沿用桌面端原生配置与登录态。",
-        ),
-      };
-    }
-    return {
-      tone: "info",
-      text: tr(
-        "shared.launch.modeCliHint",
-        "以隔离配置与挂载工具启动交互式 CLI，支持内置工作台或外部终端。",
-      ),
-    };
-  }, [
-    launchState.desktopDisabledReason,
-    launchState.primaryMode,
-    launchState.showCombinationDesktopWarning,
-    launchState.showDesktopNoDirNotice,
-    locale,
-  ]);
+    return resolveQuickLaunchPrimaryModeHint(launchState);
+  }, [launchState, locale]);
 
-  const cliTerminalOptions = useMemo<SelectOptionItem[]>(() => {
+  const cliTerminalOptions = useMemo(() => {
     void locale;
-    if (!launchState.canTui) return [];
-    const opts: SelectOptionItem[] = [];
-    const workbenchOption: SelectOptionItem = embeddedSupported
-      ? { value: "cli-workbench", label: tr("shared.launch.terminalWorkbench", "内置 CLI 工作台（推荐）") }
-      : {
-          value: "cli-workbench",
-          label: tr("shared.launch.terminalWorkbenchUnsupported", "内置 CLI 工作台（Windows 暂不支持）"),
-          disabled: true,
-        };
-    const externalOpts: SelectOptionItem[] = [];
-    if (hasLaunchableExternal) {
-      externalOpts.push({
-        value: "auto",
-        label: embeddedSupported
-          ? tr("shared.launch.terminalAuto", "自动检测外部终端")
-          : tr("shared.launch.terminalAutoRecommended", "自动检测外部终端（推荐）"),
-      });
-    }
-    for (const app of terminalApps) {
-      externalOpts.push({
-        value: app.id,
-        label: app.launchable
-          ? app.name
-          : `${app.name} ${tr("shared.launch.appUnavailable", "（暂不支持隔离命令直启）")}`,
-        disabled: !app.launchable,
-      });
-    }
-    if (embeddedSupported) {
-      opts.push(workbenchOption, ...externalOpts);
-    } else {
-      opts.push(...externalOpts, workbenchOption);
-    }
-    if (effectiveCliTerminal && !opts.some((opt) => opt.value === effectiveCliTerminal)) {
-      opts.push({ value: effectiveCliTerminal, label: effectiveCliTerminal });
-    }
-    return opts;
+    return buildCliTerminalSelectOptions({
+      canTui: launchState.canTui,
+      embeddedSupported,
+      hasLaunchableExternal,
+      terminalApps,
+      effectiveCliTerminal,
+    });
   }, [effectiveCliTerminal, embeddedSupported, hasLaunchableExternal, launchState.canTui, locale, terminalApps]);
 
-  const blockNotice: { tone: NoticeTone; text: string } | null = useMemo(() => {
+  const blockNotice = useMemo(() => {
     void locale;
-    switch (launchState.blockReason) {
-      case "handoff-resume-unsupported":
-        return { tone: "info", text: tuiResumeUnsupportedHint() };
-      case "pure-desktop-gateway":
-        return { tone: "warn", text: desktopPureRouteBoundaryHint("gateway") };
-      case "pure-desktop-account":
-        return { tone: "warn", text: desktopPureRouteBoundaryHint("account") };
-      case "terminal-platform-unsupported":
-        return {
-          tone: "warn",
-          text: tr(
-            "shared.launch.windowsNoTerminalBlock",
-            "Windows 暂不支持内置终端，且未检测到可用的外部终端（Windows Terminal 或 PowerShell）。请先安装 Windows Terminal 后重试。",
-          ),
-        };
-      case "engine-unsupported":
-        return { tone: "info", text: unifiedLaunchUnsupportedHint() };
-      default:
-        return null;
-    }
+    return resolveQuickLaunchBlockNotice(launchState.blockReason);
   }, [launchState.blockReason, locale]);
 
   const showCliTerminalPicker =
@@ -1037,6 +790,8 @@ export function IdentityQuickLaunchDialog({
 
   const handleSubmitLaunch = async () => {
     if (!bridge || loading || submitBusy || shellBusy || !launchState.canLaunch) return;
+    setActionError(null);
+    setCwdError(null);
     if (mode === "combination" && combinationId && (comboStrategy === "fork" || comboStrategy === "create")) {
       setComboSubmitted(true);
       const idCheck = validateHikooIdInput(newIdentityId, {
@@ -1044,33 +799,8 @@ export function IdentityQuickLaunchDialog({
         existingIds: existingIdentityIds,
       });
       if (!idCheck.valid) {
-        toast.push({ tone: "error", text: idCheck.message });
+        setActionError(idCheck.message);
         focusFormField(comboStrategy === "fork" ? `${idPrefix}-fork-id` : `${idPrefix}-create-id`);
-        return;
-      }
-    }
-    // Validate deterministic CWD requirements BEFORE any write RPC (copy / attachCombination / launch).
-    if (!isRecordResume) {
-      const trimmedCwd = cwd.trim();
-      if (launchState.requiresCwd && !trimmedCwd) {
-        toast.push({
-          id: "iql-launch-error",
-          tone: "error",
-          text: tr("shared.launch.errNeedCwd", "请先选择一个工作目录。"),
-        });
-        focusFormField(`${idPrefix}-cwd`);
-        return;
-      }
-      if (trimmedCwd && !isValidAbsoluteCwdFormat(trimmedCwd)) {
-        toast.push({
-          id: "iql-launch-error",
-          tone: "error",
-          text: tr(
-            "shared.cli.invalidCwdFormat",
-            "工作目录无效：请输入合法的绝对路径（例如 /Users/you/project）后再启动。",
-          ),
-        });
-        focusFormField(`${idPrefix}-cwd`);
         return;
       }
     }
@@ -1078,18 +808,41 @@ export function IdentityQuickLaunchDialog({
     setLoginRedirect(null);
     let attemptedLoginTarget: CliLoginRedirectTarget | null = null;
     try {
+      // Pre-validate CWD syntax and directory existence BEFORE any write RPC (copy / attachCombination)
+      // so combination fork/create flows never leave orphan derived identities behind.
+      if (!isRecordResume) {
+        const shouldCheckExistence = mode === "combination" && comboStrategy !== "mounted";
+        const preflight = await preflightLaunchCwd({
+          invoke: (method, params) => bridge.invoke(method, params),
+          cwd,
+          required: launchState.requiresCwd,
+          checkExists: shouldCheckExistence,
+        });
+        if (!preflight.ok) {
+          setCwdError(preflight.error);
+          setActionError(preflight.error);
+          focusFormField(`${idPrefix}-cwd`);
+          return;
+        }
+      }
+
       if (mode === "combination" && combinationId) {
+        const commitAndSwitchToMounted = (committedItem: IdentityWorkbenchItem) => {
+          const merged = mergeCommittedCombinationIdentity({
+            identities,
+            committedItem,
+            combinationId,
+          });
+          setIdentities(merged.identities);
+          setComboStrategy(merged.nextStrategy);
+          setSelectedRefKey(merged.nextSelectedRefKey);
+        };
         if (comboStrategy === "mounted") {
           const picked = identityByKey.get(selectedRefKey);
           if (!picked) throw new Error(tr("shared.launch.errPickIdentity", "请选择一个身份。"));
           const pickedHarnessId = getIdentityParentHarnessId(picked);
           attemptedLoginTarget = { harnessId: pickedHarnessId, identityId: picked.ref.identity };
-          await launchResolvedIdentity(
-            picked.ref,
-            picked.name,
-            pickedHarnessId,
-            picked.avatar,
-          );
+          await launchResolvedIdentity(picked.ref, picked.name, pickedHarnessId, picked.avatar);
           return;
         }
         if (comboStrategy === "fork") {
@@ -1104,14 +857,10 @@ export function IdentityQuickLaunchDialog({
             combinationId,
           });
           const copied = normalizeWorkbenchItem(copiedRaw);
+          commitAndSwitchToMounted(copied);
           const copiedHarnessId = getIdentityParentHarnessId(copied);
           attemptedLoginTarget = { harnessId: copiedHarnessId, identityId: copied.ref.identity };
-          await launchResolvedIdentity(
-            copied.ref,
-            copied.name,
-            copiedHarnessId,
-            copied.avatar,
-          );
+          await launchResolvedIdentity(copied.ref, copied.name, copiedHarnessId, copied.avatar);
           return;
         }
         if (comboStrategy === "attach") {
@@ -1124,17 +873,12 @@ export function IdentityQuickLaunchDialog({
             combinationId,
           });
           const saved = normalizeWorkbenchItem(savedRaw);
+          commitAndSwitchToMounted(saved);
           const savedHarnessId = getIdentityParentHarnessId(saved);
           attemptedLoginTarget = { harnessId: savedHarnessId, identityId: saved.ref.identity };
-          await launchResolvedIdentity(
-            saved.ref,
-            saved.name,
-            savedHarnessId,
-            saved.avatar,
-          );
+          await launchResolvedIdentity(saved.ref, saved.name, savedHarnessId, saved.avatar);
           return;
         }
-        // comboStrategy === "create"
         const trimmedNewId = newIdentityId.trim();
         if (!createBaseHarnessId) throw new Error(tr("shared.launch.errPickBase", "请选择父级基类 Harness。"));
         if (!trimmedNewId) throw new Error(tr("shared.launch.errNeedNewId", "请填写新身份 ID。"));
@@ -1145,14 +889,10 @@ export function IdentityQuickLaunchDialog({
           combinationId,
         });
         const created = normalizeWorkbenchItem(createdRaw);
+        commitAndSwitchToMounted(created);
         const createdHarnessId = getIdentityParentHarnessId(created) ?? createBaseHarnessId;
         attemptedLoginTarget = { harnessId: createdHarnessId, identityId: created.ref.identity };
-        await launchResolvedIdentity(
-          created.ref,
-          created.name,
-          createdHarnessId,
-          created.avatar,
-        );
+        await launchResolvedIdentity(created.ref, created.name, createdHarnessId, created.avatar);
         return;
       }
 
@@ -1200,11 +940,12 @@ export function IdentityQuickLaunchDialog({
         },
       );
       setLoginRedirect(loginTarget);
-      toast.push({
-        id: "iql-launch-error",
-        tone: "error",
-        text: formatIdentityError(error),
-      });
+      const formatted = formatIdentityError(error);
+      if (isTerminalCwdError(error)) {
+        setCwdError(formatted);
+        focusFormField(`${idPrefix}-cwd`);
+      }
+      setActionError(formatted);
     } finally {
       setSubmitBusy(false);
     }
@@ -1214,16 +955,62 @@ export function IdentityQuickLaunchDialog({
     if (!bridge || loading || shellBusy || submitBusy || !canOpenShellDebug) return;
     const targetRef = identity ?? activeIdentityItem?.ref;
     if (!targetRef) return;
+    setActionError(null);
+    setCwdError(null);
+    const trimmedCwd = cwd.trim();
+    if (trimmedCwd && !isValidAbsoluteCwdFormat(trimmedCwd)) {
+      const msg = tr(
+        "shared.cli.invalidCwdFormat",
+        "工作目录无效：请输入合法的绝对路径（例如 /Users/you/project）后再启动。",
+      );
+      setCwdError(msg);
+      setActionError(msg);
+      focusFormField(`${idPrefix}-cwd`);
+      return;
+    }
     setShellBusy(true);
     try {
-      await bridge.invoke("locations.openTerminal", targetRef);
-      onClose();
-    } catch (error) {
-      toast.push({
-        id: "iql-shell-error",
-        tone: "error",
-        text: formatIdentityError(error),
+      const result = await dispatchShellDebugLaunch({
+        invoke: (method, params) => bridge.invoke(method, params),
+        targetRef,
+        cwd: trimmedCwd || undefined,
+        terminalApp: effectiveCliTerminal,
+        embeddedSupported,
       });
+      onClose();
+      if (result.targetKind === "workbench") {
+        void bridge
+          .invoke("shell.navigate", {
+            pageId: "cli-workbench",
+            ...(result.terminalId ? { itemId: result.terminalId } : {}),
+          })
+          .catch(() => undefined);
+        onLaunched?.({
+          mode: "embedded",
+          terminalId: result.terminalId,
+          terminalApp: "cli-workbench",
+          identityRef: targetRef,
+          identityName: activeIdentityItem?.name,
+          ...(result.cwd ? { cwd: result.cwd } : {}),
+        });
+      } else if (result.mode === "embedded") {
+        void bridge
+          .invoke("shell.focusTerminal", result.terminalId ? { terminalId: result.terminalId } : {})
+          .catch(() => undefined);
+      } else {
+        toast.push({
+          id: "iql-shell-opened",
+          tone: "ok",
+          text: tr("shared.launch.shellDebugExternalOpened", "已在外部终端打开纯 Shell 调试环境。"),
+        });
+      }
+    } catch (error) {
+      const formatted = formatIdentityError(error);
+      if (isTerminalCwdError(error)) {
+        setCwdError(formatted);
+        focusFormField(`${idPrefix}-cwd`);
+      }
+      setActionError(formatted);
     } finally {
       setShellBusy(false);
     }
@@ -1771,6 +1558,7 @@ export function IdentityQuickLaunchDialog({
                 label={tr("shared.launch.fieldCwd", "工作目录")}
                 htmlFor={`${idPrefix}-cwd`}
                 required={launchState.requiresCwd}
+                error={cwdError ?? undefined}
                 hint={
                   launchState.effectiveIsDesktop
                     ? tr(
@@ -1785,6 +1573,7 @@ export function IdentityQuickLaunchDialog({
                 <DirectoryPickerField
                   id={`${idPrefix}-cwd`}
                   value={cwd}
+                  invalid={Boolean(cwdError)}
                   onChange={handleCwdChange}
                   title={tr("shared.launch.pickCwdTitle", "选择启动目录")}
                   placeholder={tr("shared.launch.cwdPlaceholder", "请选择或输入工作目录（例如 /Users/you/project）")}
@@ -1811,6 +1600,12 @@ export function IdentityQuickLaunchDialog({
                 />
               </Field>
             )}
+          </div>
+        )}
+
+        {actionError && !loginRedirect && (
+          <div data-iql-action-error="true">
+            <Notice tone="error" text={actionError} />
           </div>
         )}
       </div>

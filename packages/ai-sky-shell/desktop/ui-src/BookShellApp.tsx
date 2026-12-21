@@ -71,6 +71,7 @@ import {
 } from "./SettingsView.js";
 import { RailFeedbackButton } from "./RailFeedbackButton.js";
 import { EmbeddedPlaceholder, useSkyChrome } from "./skyChrome.js";
+import { terminalOpenFocus } from "./terminal-open-focus.js";
 import { isDockManagedTerminal, TerminalDock, type TerminalDockSummary } from "./TerminalDock.js";
 import {
   SHELL_SLOTS,
@@ -917,18 +918,19 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
     [bridge, toast],
   );
 
+  const applyTerminalFocus = useCallback((pageId: string, focus: Omit<ShellFocusPayload, "pageId"> | undefined, allowAutoLaunch: boolean) => {
+    const target = terminalOpenFocus(pageId, focus);
+    if (!target) return;
+    if ("terminalId" in target) {
+      setCliFocusTerminalId(target.terminalId);
+      setCliLaunchIntent(null);
+    } else setCliLaunchIntent({ seq: ++cliPrefillSeqRef.current, allowAutoLaunch, ...target.launch });
+  }, []);
+
   const handleGotoPage = useCallback((pageId: string, focus?: Omit<ShellFocusPayload, "pageId">) => {
     if (!initializedLandingRef.current) userNavigatedRef.current = true;
     const slot = slotForPageId(pageId);
-    if (slot?.pageId === "cli-workbench" && (focus?.cwd || focus?.selectedHarnessId || focus?.action)) {
-      setCliLaunchIntent({
-        seq: ++cliPrefillSeqRef.current,
-        allowAutoLaunch: true,
-        ...(focus.cwd ? { cwd: focus.cwd } : {}),
-        ...(focus.selectedHarnessId ? { harnessId: focus.selectedHarnessId } : {}),
-        ...(focus.action ? { action: focus.action } : {}),
-      });
-    }
+    if (slot) applyTerminalFocus(slot.pageId, focus, true);
     if (slot?.pageId === "settings") {
       const targetTab = resolveSettingsTabId(focus?.tab);
       if (targetTab) {
@@ -957,7 +959,7 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
       }
     }
     void bookRef.current?.selectPage(pageId, true);
-  }, [dispatchFocusForPage]);
+  }, [applyTerminalFocus, dispatchFocusForPage]);
 
   const handleOpenMarketInstalled = useCallback((itemId?: string) => {
     const id = typeof itemId === "string" && itemId.trim() ? itemId.trim() : undefined;
@@ -1189,18 +1191,7 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
     const focus = normalizeFocusPayload(raw);
     if (!focus) return;
     if (!initializedLandingRef.current) userNavigatedRef.current = true;
-    if (focus.pageId === "cli-workbench") {
-      if (focus.itemId) setCliFocusTerminalId(focus.itemId);
-      if (focus.cwd || focus.selectedHarnessId || focus.action) {
-        setCliLaunchIntent({
-          seq: ++cliPrefillSeqRef.current,
-          allowAutoLaunch: false,
-          ...(focus.cwd ? { cwd: focus.cwd } : {}),
-          ...(focus.selectedHarnessId ? { harnessId: focus.selectedHarnessId } : {}),
-          ...(focus.action ? { action: focus.action } : {}),
-        });
-      }
-    }
+    applyTerminalFocus(focus.pageId, focus, false);
     const requestHarnessFallback = (payload: ShellFocusPayload) => {
       setSettingsTab("harness");
       if (payload.action === "scan" || payload.itemId || payload.returnPageId) {

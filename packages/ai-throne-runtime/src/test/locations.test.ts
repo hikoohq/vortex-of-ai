@@ -4,7 +4,7 @@ import { homedir } from "node:os";
 import { basename, delimiter, dirname, join } from "node:path";
 import { test } from "node:test";
 import { DETAIL_CODES, timeoutError, type HarnessInstallationCapabilityOverride, type HarnessLocationOptions, type HarnessOpenDesktopOptions,
-  type HarnessOpenDesktopResult, type HarnessRecoverOptions } from "@hikoo-core/ai-law-contracts";
+  type HarnessOpenDesktopResult, type HarnessRecoverOptions, type TerminalOpenOptions } from "@hikoo-core/ai-law-contracts";
 import { createWorkspace, harnessPath, readGroup, workspacePaths, worktreePath, writeGroup, writeResource } from "@hikoo-core/ai-scroll-spec";
 import { quitMacApp, runProcess } from "@hikoo-core/ai-tide-core";
 import { writeLauncher } from "../locations.js";
@@ -15,6 +15,26 @@ import { isLegacyMiniMaxNativeLocation } from "../session-helpers.js";
 import { buildWindowsExternalLaunch, discoverTerminalApps, openExternalTui, terminalAppsResult } from "../terminal-apps.js";
 import { sandbox, setTestEnv, temporaryDirectory } from "./daemon-fixture.js";
 import { host, library, owner, setupSessions } from "./session-fixture.js";
+
+test("terminal preflight validates cwd and workbench launch uses the same directory", { skip: process.platform === "win32" }, async t => {
+  const f = await setupSessions(t, undefined, undefined, "fake-cli");
+  const open = t.mock.method(PtyManager.prototype, "open", async (_options: TerminalOpenOptions) => ({ terminalId: "shell-1" }));
+  const link = join(f.root, "workspace-link"), missing = join(f.workspace, "missing");
+  await symlink(f.workspace, link, "dir");
+  assert.deepEqual(await f.core("locations.openTerminal", { cwd: link, validateOnly: true }, host), { cwd: f.workspace });
+  assert.equal(open.mock.callCount(), 0);
+  for (const params of [{ cwd: missing, validateOnly: true }, { cwd: missing, harness: "local" }]) {
+    await assert.rejects(f.core("locations.openTerminal", params, host),
+      { code: "FAILED_PRECONDITION", details: { code: "TERMINAL_CWD_NOT_FOUND", path: missing } });
+  }
+  await f.confirm();
+  const result = await f.core("locations.openTerminal", { harness: "local", cwd: link, mode: "embedded", surface: "workbench" }, host);
+  assert.deepEqual(result, { opened: true, mode: "embedded", terminalId: "shell-1", warnings: [] });
+  const options = open.mock.calls[0].arguments[0];
+  assert.ok(options);
+  const { cwd, kind, meta, focus } = options;
+  assert.deepEqual([cwd, kind, meta?.workbench, focus], [f.workspace, "shell", true, false]);
+});
 
 test("workspace locations enforce the registered root and never retry a timed-out Trash request", async t => {
   const f = await setupSessions(t), item = join(f.workspace, "note.txt");

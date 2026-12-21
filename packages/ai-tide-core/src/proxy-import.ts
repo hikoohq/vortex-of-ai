@@ -4,7 +4,7 @@ import { domainToASCII } from "node:url";
 import { parseDocument } from "yaml";
 import {
   isEncryptedProxyProtocol, isVortexError, PROXY_NODE_PROTOCOLS, validateProxyNodeXrayOptions,
-  type EncryptedProxyProtocol, type ProxyImportSkipped, type ProxyNode, type ProxyNodeProtocol,
+  type EncryptedProxyProtocol, type ProxyImportSkipped, type ProxyImportSkipReasonCode, type ProxyNode, type ProxyNodeProtocol,
   type ProxyNodeSecret,
 } from "@hikoo-core/ai-law-contracts";
 import { stripIpv6Brackets, type ProxyAuthCredentials } from "./proxy-tunnel.js";
@@ -128,7 +128,7 @@ function encrypted(protocol: EncryptedProxyProtocol, row: Row): Candidate {
   const credential = secret.uuid ?? (secret.password && secret.password.length >= 8 ? secret.password : undefined);
   if (credential && [options.path, options.realitySpiderX, options.hostHeader, options.serviceName].some(field =>
     field?.includes(credential) || (field?.includes("%") && decodeTransportField(field).includes(credential))))
-    throw new ImportSkip("Encrypted node transport field must not embed its authentication secret.");
+    throw new ImportSkip("INVALID_NODE_OPTIONS", "Encrypted node transport field must not embed its authentication secret.");
   return {
     node: { ...address, protocol, name: nameOr(row.name, label(address)), hasAuth: true, xray: options },
     secret,
@@ -143,7 +143,7 @@ function shadowsocksUri(raw: string): Candidate {
   const queryIndex = body.indexOf("?");
   if (queryIndex !== -1) {
     const query = new URLSearchParams(body.slice(queryIndex + 1));
-    if (query.has("plugin")) throw new ImportSkip("Shadowsocks SIP003 plugins are not supported.");
+    if (query.has("plugin")) throw new ImportSkip("SHADOWSOCKS_PLUGIN_UNSUPPORTED", "Shadowsocks SIP003 plugins are not supported.");
     body = body.slice(0, queryIndex);
   }
   if (!body.includes("@")) body = decode64(body);
@@ -212,10 +212,13 @@ function encryptedUri(protocol: EncryptedProxyProtocol, raw: string): Candidate 
   });
 }
 
-class ImportSkip extends Error {}
+class ImportSkip extends Error {
+  constructor(readonly reasonCode: ProxyImportSkipReasonCode, message: string) { super(message); }
+}
 function checkProtocol(type: string): ProxyNodeProtocol {
   if (PROXY_NODE_PROTOCOLS.includes(type as ProxyNodeProtocol)) return type as ProxyNodeProtocol;
-  throw new ImportSkip(unsupported.has(type) ? "Protocol is not supported by the built-in Xray-core kernel." : "Unsupported proxy protocol.");
+  if (unsupported.has(type)) throw new ImportSkip("KERNEL_PROTOCOL_UNSUPPORTED", "Protocol is not supported by the built-in Xray-core kernel.");
+  throw new ImportSkip("PROTOCOL_UNSUPPORTED", "Unsupported proxy protocol.");
 }
 
 export function allocateProxyImportId(node: Pick<ProxyNode, "protocol" | "host" | "port" | "name">, used: Set<string>): string {
@@ -229,7 +232,7 @@ export function allocateProxyImportId(node: Pick<ProxyNode, "protocol" | "host" 
 export function parseProxyImport(raw: string, options?: { defaultFourPartProtocol?: "http" | "socks5" }): ProxyImportResult {
   const result: ProxyImportResult = { nodes: [], skippedUnsupported: [] };
   if (Buffer.byteLength(raw) > 1024 * 1024) {
-    result.skippedUnsupported.push({ name: "Import", type: "document", reason: "Proxy import exceeds 1 MiB." });
+    result.skippedUnsupported.push({ name: "Import", type: "document", reasonCode: "DOCUMENT_TOO_LARGE", reason: "Proxy import exceeds 1 MiB." });
     return result;
   }
   const lines = raw.split(/\r?\n/).filter(line => line.trim() && !line.trimStart().startsWith("#"));
@@ -244,7 +247,7 @@ export function parseProxyImport(raw: string, options?: { defaultFourPartProtoco
       if (doc.errors.length) throw new Error();
       input = rows(doc.toJS({ maxAliasCount: 64 }));
     } catch {
-      result.skippedUnsupported.push({ name: "Import", type: "document", reason: "Invalid JSON or YAML proxy configuration." });
+      result.skippedUnsupported.push({ name: "Import", type: "document", reasonCode: "INVALID_DOCUMENT", reason: "Invalid JSON or YAML proxy configuration." });
       return result;
     }
   }
@@ -270,9 +273,10 @@ export function parseProxyImport(raw: string, options?: { defaultFourPartProtoco
           if (isEncryptedProxyProtocol(protocol)) candidate = encryptedUri(protocol, line);
           else {
             const url = new URL(line);
-            if ((url.pathname && url.pathname !== "/") || url.search || url.hash) throw new Error();
+            if ((url.pathname && url.pathname !== "/") || url.search) throw new Error();
             const address = hostAndPort(url.hostname, url.port || (type === "http" ? 80 : type === "https" ? 443 : 1080));
-            candidate = standard(protocol, address, undefined, credentials(decodeURIComponent(url.username), decodeURIComponent(url.password)));
+            const name = decodeURIComponent(url.hash.slice(1)).trim();
+            candidate = standard(protocol, address, name, credentials(decodeURIComponent(url.username), decodeURIComponent(url.password)));
           }
         }
       } else {
@@ -286,7 +290,8 @@ export function parseProxyImport(raw: string, options?: { defaultFourPartProtoco
         const protocol = checkProtocol(type);
         if (typeof row.name === "string" && control.test(row.name)) throw new Error();
         if (isEncryptedProxyProtocol(protocol)) {
-          if (protocol === "ss" && row.plugin !== undefined) throw new ImportSkip("Shadowsocks SIP003 plugins are not supported.");
+          if (protocol === "ss" && row.plugin !== undefined)
+            throw new ImportSkip("SHADOWSOCKS_PLUGIN_UNSUPPORTED", "Shadowsocks SIP003 plugins are not supported.");
           candidate = encrypted(protocol, { ...row, server: row.server ?? row.host });
         } else {
           let host = row.server ?? row.host ?? (listener ? row.listen ?? "127.0.0.1" : undefined);
@@ -298,10 +303,12 @@ export function parseProxyImport(raw: string, options?: { defaultFourPartProtoco
       result.nodes.push({ ...candidate, node: { ...node, id: allocateProxyImportId(node, ids) } });
     } catch (error) {
       const safeType = PROXY_NODE_PROTOCOLS.includes(type as ProxyNodeProtocol) || unsupported.has(type) ? type : "unknown";
-      const reason = error instanceof ImportSkip || isVortexError(error) ? error.message : "Invalid proxy endpoint or credentials.";
-      result.skippedUnsupported.push({ name, type: safeType, reason });
+      const detail = error instanceof ImportSkip ? { reasonCode: error.reasonCode, reason: error.message }
+        : isVortexError(error) ? { reasonCode: "INVALID_NODE_OPTIONS" as const, reason: error.message }
+        : { reasonCode: "INVALID_ENDPOINT_OR_CREDENTIALS" as const, reason: "Invalid proxy endpoint or credentials." };
+      result.skippedUnsupported.push({ name, type: safeType, ...detail });
     }
   }
-  if (input.length > 500) result.skippedUnsupported.push({ name: "Import", type: "document", reason: "Proxy import is limited to 500 nodes." });
+  if (input.length > 500) result.skippedUnsupported.push({ name: "Import", type: "document", reasonCode: "NODE_LIMIT_EXCEEDED", reason: "Proxy import is limited to 500 nodes." });
   return result;
 }

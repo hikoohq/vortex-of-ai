@@ -26,7 +26,7 @@ import { logShell, watchAppProcesses } from "./watchdog.js";
 const execFileAsync = promisify(execFile);
 export const VERSION_HANDOFF_FLAG = "--hikoo-version-handoff";
 
-export interface SkyDesktopOptions extends Omit<LaunchSkyShellOptions, "preferences" | "userDataDir" | "hikooHome" | "avatarsDir" | "openTool" | "closeTool" | "emitMainEvent" | "throne" | "installAndRestart" | "quitForInstaller"> {
+export interface SkyDesktopOptions extends Omit<LaunchSkyShellOptions, "preferences" | "userDataDir" | "hikooHome" | "avatarsDir" | "openTool" | "closeTool" | "emitMainEvent" | "navigateHost" | "focusHostTerminal" | "throne" | "installAndRestart" | "quitForInstaller"> {
   home?: string;
   /** Default standalone plugin ID opened instead of the main host window. */
   defaultTool?: string;
@@ -344,6 +344,10 @@ export async function launchSkyDesktop(options: SkyDesktopOptions): Promise<SkyD
       openTool: async (key) => { await open(toolId(key)); },
       closeTool: (key) => close(toolId(key)),
       emitMainEvent: (topic, payload) => emitWindowEvent("app", topic, payload),
+      ...(!options.defaultTool && id !== "app" && {
+        navigateHost: async (payload) => { (await open("app")).dispatchNavigate(payload); },
+        focusHostTerminal: async (terminalId) => { (await open("app")).dispatchFocusTerminal(terminalId); },
+      }),
       ...(currentBundle && { installAndRestart: async (installer, release) => {
         if (applyingUpdate || handingOff) throw busy("Hikoo 正在处理更新。");
         applyingUpdate = true;

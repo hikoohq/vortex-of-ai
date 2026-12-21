@@ -10,11 +10,11 @@
 .sp-confirm-backdrop {
   position: fixed;
   inset: 0;
-  z-index: 1200;
+  z-index: var(--sp-z-modal, 1200);
   display: grid;
   place-items: center;
   padding: 24px 16px;
-  background: rgba(24, 18, 12, 0.36);
+  background: var(--sp-scrim, rgba(24, 18, 12, 0.36));
 }
 
 .sp-confirm-backdrop[data-scoped-portal="true"] {
@@ -30,16 +30,8 @@
   display: none;
 }
 
-:root[data-sp-theme="night"] .sp-confirm-backdrop {
-  background: rgba(4, 8, 22, 0.56);
-}
-
 .sp-confirm-backdrop:not([data-stack-depth="0"]) {
-  background: rgba(24, 18, 12, 0.22);
-}
-
-:root[data-sp-theme="night"] .sp-confirm-backdrop:not([data-stack-depth="0"]) {
-  background: rgba(4, 8, 22, 0.34);
+  background: var(--sp-scrim-nested, rgba(24, 18, 12, 0.22));
 }
 
 .sp-confirm--modal {

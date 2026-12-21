@@ -32,7 +32,7 @@ const nativePluginIdForRow = (item: MarketCatalogRow, expectedType: "channel" | 
   `${expectedType === "channel" ? "hikoo.channel-" : "vortex.adapter."}${item.id.replace(/^(?:channels|harness-adapters)\//, "")}`;
 
 const localPluginSummary = (plugin: LocalPluginInventoryRow) =>
-  [plugin.description?.trim(), plugin.loadError || (plugin.enabled === false ? "已停用 / Disabled" : "")].filter(Boolean).join(" · ") || plugin.id;
+  [plugin.description?.trim(), plugin.loadError || (plugin.source !== "available" && plugin.enabled === false ? "已停用 / Disabled" : "")].filter(Boolean).join(" · ") || (plugin.source === "available" ? "随壳内置 · 待安装 / Bundled · Available" : plugin.id);
 
 /** Type filters narrow the display. The shell and Market authenticate and authorize each request. */
 export function bookmarkMarketClient(bridge: UiBridge, bookmark: MarketBookmark): BookmarkClient {
@@ -60,7 +60,7 @@ export function bookmarkMarketClient(bridge: UiBridge, bookmark: MarketBookmark)
           const matched = byNative.get(plugin.id);
           if (matched) { if (plugin.source !== "available" && !matched.local_status) { matched.local_status = "installed"; matched.local_copies = 1; } continue; }
           const id = `plugin:${plugin.id}`, installed = plugin.source !== "available", version = plugin.activeVersion || plugin.installedVersions?.[0]?.version || "0.0.0";
-          const tags = [installed ? "bundled" : "available", ...(plugin.enabled === false ? ["disabled"] : []), ...(plugin.loadError ? ["error"] : [])];
+          const tags = [installed ? "bundled" : "available", ...(installed && plugin.enabled === false ? ["disabled"] : []), ...(plugin.loadError ? ["error"] : [])];
           localPlugins.set(id, plugin);
           items.push({
             id, version, commit_sha: "local", content_sha256: "", type: localType, name: plugin.name || plugin.id,

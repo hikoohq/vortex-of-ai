@@ -22,13 +22,11 @@ import {
 import {
   formatDesktopLaunchNotice,
   formatIdentityError,
-  getIdentityParentHarnessId,
   identityRefKey,
   identityToolKindLabel,
   middleTruncatePath,
   normalizeToolsList,
   normalizeWorkbenchItem,
-  resolveEffectiveHarnessCapabilities,
   type IdentityCatalogResponse,
   type IdentityWorkbenchItem,
 } from "../react/identity-workbench/model.js";
@@ -36,7 +34,10 @@ import { DirectoryPickerField } from "../react/inputs.js";
 import { usePaperToast } from "../react/paper-toast.js";
 import { PopoverPortal, useAnchoredPopover } from "../react/popover.js";
 import { formatTargetDisplayLabel } from "../react/readable-label.js";
-import { supportsDesktopLaunch, supportsTuiLaunch } from "../react/tui-support.js";
+import {
+  buildCliWorkbenchLaunchCards,
+  partitionCliLaunchCardsWithProbe,
+} from "../react/identity-workbench/harness-probe-status.js";
 import { EmbeddedTerminalView, type TerminalReadinessState } from "./EmbeddedTerminalView.js";
 import { TerminalToolbarControls } from "./TerminalToolbarControls.js";
 import {
@@ -54,7 +55,6 @@ import {
   isWorkbenchTerminalSession,
   markWorkbenchSessionExited,
   mergeWorkbenchSessionList,
-  partitionCliLaunchCards,
   planCliWorkbenchLaunchIntent,
   removeWorkbenchSession,
   reorderCardsForPreferredHarness,
@@ -325,76 +325,23 @@ export function CliWorkbench({
 
   const allLaunchCards = useMemo(() => {
     void recentVersion;
-    const recents = readRecentLaunchedIdentities();
-    const picked: Array<{
-      key: string;
-      ref: CoreIdentityRef;
-      name: string;
-      avatar?: string;
-      harnessId?: string;
-      targetId?: string;
-      tuiSupported: boolean;
-      desktopSupported: boolean;
-      lastCwd?: string;
-      subtitle: string;
-    }> = [];
-    const seen = new Set<string>();
-
-    const pushItem = (live: IdentityWorkbenchItem, lastCwd?: string) => {
-      const key = identityRefKey(live.ref);
-      if (seen.has(key)) return;
-      seen.add(key);
-      const parentHarnessId = getIdentityParentHarnessId(live);
-      const caps = resolveEffectiveHarnessCapabilities({
-        harnessId: parentHarnessId,
-        targetId: live.targetId,
-        harnessCapabilities,
-        adapterCapabilities,
-      });
-      picked.push({
-        key,
-        ref: live.ref,
-        name: live.name,
-        avatar: live.avatar,
-        harnessId: parentHarnessId,
-        targetId: live.targetId,
-        tuiSupported: supportsTuiLaunch(caps),
-        desktopSupported: supportsDesktopLaunch(caps),
-        ...(lastCwd ? { lastCwd } : {}),
-        subtitle: live.default
-          ? tr("shared.cli.cardBaseSub", "基类引擎 · {id}", { id: live.ref.harness ?? live.id })
-          : `${live.harnessId ?? ""}${live.gatewayName ? ` · ${live.gatewayName}` : ""}`,
-      });
-    };
-
-    if (preferredHarnessId) {
-      const exactBase = identityById.get(`harness:${preferredHarnessId}`);
-      if (exactBase) pushItem(exactBase);
-      for (const item of identities) {
-        if (getIdentityParentHarnessId(item) === preferredHarnessId) {
-          pushItem(item);
-        }
-      }
-    }
-
-    for (const rec of recents) {
-      const live = identityById.get(rec.key);
-      if (!live) continue;
-      pushItem(live, rec.cwd);
-    }
-
-    for (const item of identities) {
-      pushItem(item);
-    }
-
-    return reorderCardsForPreferredHarness(picked, preferredHarnessId);
+    return buildCliWorkbenchLaunchCards({
+      identities,
+      identityById,
+      recents: readRecentLaunchedIdentities(),
+      preferredHarnessId,
+      harnessCapabilities,
+      adapterCapabilities,
+      reorder: reorderCardsForPreferredHarness,
+    });
   }, [adapterCapabilities, harnessCapabilities, identities, identityById, preferredHarnessId, recentVersion]);
 
   const {
     launchable: recentCards,
     desktopOnlyCount,
+    probeFailedCount,
     unsupportedCount,
-  } = useMemo(() => partitionCliLaunchCards(allLaunchCards, 6), [allLaunchCards]);
+  } = useMemo(() => partitionCliLaunchCardsWithProbe(allLaunchCards, 6), [allLaunchCards]);
 
   const canOpenIdentities = Boolean(onOpenIdentities || (surface === "host" && bridge));
   const handleOpenIdentities = useCallback(() => {
@@ -1453,6 +1400,23 @@ export function CliWorkbench({
                     )}
                   </div>
                 </div>
+              ) : probeFailedCount > 0 ? (
+                <Notice
+                  tone="error"
+                  title={tr("shared.cli.probeFailedTitle", "已登记的 CLI 引擎探针校验未通过")}
+                  text={tr(
+                    "shared.cli.probeFailedText",
+                    "检测到 {count} 个身份所绑定的引擎未通过可用性探针（不可执行或版本无法识别），请前往「身份」核对可执行路径。",
+                    { count: probeFailedCount },
+                  )}
+                  actions={
+                    canOpenIdentities ? (
+                      <Button size="small" variant="primary" onClick={handleOpenIdentities}>
+                        {tr("shared.cli.gotoPathOfAi", "前往「身份」↗")}
+                      </Button>
+                    ) : undefined
+                  }
+                />
               ) : unsupportedCount > 0 ? (
                 <Notice
                   tone="info"

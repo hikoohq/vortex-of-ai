@@ -466,7 +466,9 @@ export class DesktopUpdateService {
     this.showItemInFolderFn = options.showItemInFolder;
     this.installAndRestartFn = options.installAndRestart;
     this.quitForInstaller = options.quitForInstaller;
-    const channel: UpdateChannel = options.channel === "beta" || process.env.HIKOO_UPDATE_CHANNEL === "beta" ? "beta" : "stable";
+    const envChannel = process.env.HIKOO_UPDATE_CHANNEL;
+    const channel: UpdateChannel = options.channel ?? (envChannel === "beta" || envChannel === "stable" ? envChannel
+      : SEMVER_RE.exec(currentVersion)?.[4] ? "beta" : "stable");
     const osName = mapReleasePlatform(options.platform);
     const arch = mapReleaseArch(options.arch);
     this.state = {

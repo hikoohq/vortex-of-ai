@@ -3,7 +3,19 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { mountHarnessSkills } from "./native-assets.js";
+import { mountHarnessSkills, readNativeMcpFile } from "./native-assets.js";
+
+test("empty native MCP files read as an empty configuration", async t => {
+  const root = await mkdtemp(join(tmpdir(), "native-mcp-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const file = join(root, "mcp_config.json");
+  for (const raw of ["", "\n\t  ", "\uFEFF\n"]) {
+    await writeFile(file, raw);
+    assert.deepEqual(await readNativeMcpFile(file), { mcps: [] });
+  }
+  await writeFile(file, "{");
+  assert.match((await readNativeMcpFile(file)).warning ?? "", /Invalid JSON/);
+});
 
 test("identical frozen skills share a mount until the last session releases it", async t => {
   const root = await mkdtemp(join(tmpdir(), "native-skill-"));

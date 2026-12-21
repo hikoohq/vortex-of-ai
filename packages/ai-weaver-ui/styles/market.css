@@ -994,8 +994,8 @@
 .moc-modal-backdrop {
   position: fixed;
   inset: 0;
-  z-index: 1200;
-  background: color-mix(in srgb, var(--sp-ink) 45%, transparent);
+  z-index: var(--sp-z-modal, 1200);
+  background: var(--sp-scrim, rgba(24, 18, 12, 0.36));
   display: flex;
   align-items: center;
   justify-content: center;

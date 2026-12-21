@@ -525,7 +525,12 @@ test("sandbox extra directories reject protected aliases, ancestors and volume r
   await mkdir(allowed);
   await symlink(hikooHome, alias);
   assert.deepEqual(await resolveWorkspaceExtraWritePaths([allowed, allowed], hikooHome), [allowed]);
-  for (const path of ["/", "/Volumes", base, hikooHome, hikooHome.toUpperCase(), alias]) {
-    await assert.rejects(resolveWorkspaceExtraWritePaths([path], hikooHome), { code: "INVALID_ARGUMENT" });
+  for (const path of ["/", "/Volumes", base, hikooHome, alias]) {
+    await assert.rejects(resolveWorkspaceExtraWritePaths([path], hikooHome),
+      { code: "INVALID_ARGUMENT", details: { code: "SANDBOX_WRITE_PATH_PROTECTED", path } });
   }
+  await assert.rejects(resolveWorkspaceExtraWritePaths([hikooHome.toUpperCase()], hikooHome), { code: "INVALID_ARGUMENT" });
+  const missing = join(base, "missing");
+  await assert.rejects(resolveWorkspaceExtraWritePaths([missing], hikooHome),
+    { code: "INVALID_ARGUMENT", details: { code: "SANDBOX_WRITE_PATH_MISSING", path: missing } });
 });

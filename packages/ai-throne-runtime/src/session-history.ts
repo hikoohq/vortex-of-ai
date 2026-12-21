@@ -309,10 +309,10 @@ export class SessionHistory {
           ]);
           const local = root && scoped ? await Promise.all(rows.map(async row => ({ ...row, cwd: await workspaceCwd(root, row.cwd) }))) : rows;
           return { rows: local.filter(row => !root || (row.cwd && isAbsolute(row.cwd) && isPathWithin(root, row.cwd))).slice(0, limit), harness };
-        } catch (error) {
+        } catch {
           return { warning: {
-            code: isVortexError(error) ? error.code : "UNAVAILABLE",
-            message: "Could not list native sessions for " + harness.targetId + ".",
+            code: "NATIVE_SESSIONS_LIST_FAILED",
+            message: `无法读取 ${harness.targetId} 的原生会话。`,
             targetId: harness.targetId,
           } };
         } finally { clearTimeout(timer); }

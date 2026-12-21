@@ -97,9 +97,13 @@ export function shouldShowUsageNativeMetaStrip(
 export function UsageNativeMetaStrip({
   nativeMeta,
   effectiveSource,
+  open,
+  onOpenChange,
 }: {
   nativeMeta: UnifiedUsageNativeMeta;
   effectiveSource: UnifiedUsageSourceFilter;
+  open?: boolean;
+  onOpenChange?: (nextOpen: boolean) => void;
 }) {
   const indexedFiles = Object.values(nativeMeta.targets).reduce(
     (sum, item) => sum + (item?.files ?? 0),
@@ -125,7 +129,13 @@ export function UsageNativeMetaStrip({
   return (
     <>
       <div className="sp-usage-native-strip sp-meta" data-usage-native-meta="">
-        <details className="sp-usage-native-details">
+        <details
+          className="sp-usage-native-details"
+          {...(open !== undefined ? { open } : {})}
+          onToggle={(event) => {
+            onOpenChange?.(event.currentTarget.open);
+          }}
+        >
           <summary className="sp-usage-native-summary" title={detailText}>
             <span>{tr("shared.usage.nativeDiagLabel", "本地日志索引详情")}</span>
           </summary>

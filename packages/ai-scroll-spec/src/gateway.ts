@@ -1,8 +1,9 @@
-import { invalidArgument } from "@hikoo-core/ai-law-contracts";
+import { invalidArgument, isForbiddenGatewayHeader, isForbiddenGatewayTransportHeader } from "@hikoo-core/ai-law-contracts";
 import type { GatewayProtocol } from "@hikoo-core/ai-law-contracts";
 import { checkId, common, configDigest, object, rejectSecretFields, string, versioned, type Document, type Entry } from "./primitives.js";
 
 export type { GatewayProtocol } from "@hikoo-core/ai-law-contracts";
+export { isForbiddenGatewayHeader, isForbiddenGatewayTransportHeader } from "@hikoo-core/ai-law-contracts";
 export type GatewayAuthMode = "api-key" | "none" | "subscription";
 export type GatewayEntryKind = "provider" | "group" | "external";
 export type GatewayProxyMode = "default" | "direct" | "node" | "custom";
@@ -89,15 +90,6 @@ const GATEWAY_PROXY_MODES: ReadonlySet<string> = new Set(["default", "direct", "
 const GATEWAY_PROXY_SCHEMES: ReadonlySet<string> = new Set(["http:", "https:", "socks5:", "socks5h:"]);
 const GATEWAY_ADAPTER_ID = /^[a-z0-9][a-z0-9._/-]{0,127}$/;
 const GATEWAY_HEADER_NAME = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
-const FORBIDDEN_GATEWAY_TRANSPORT_HEADERS: ReadonlySet<string> = new Set([
-  "host", "content-length", "transfer-encoding", "connection", "keep-alive", "te", "trailer", "upgrade",
-  "proxy-authorization", "proxy-connection", "proxy-authenticate", "forwarded", "via",
-  "x-forwarded-for", "x-forwarded-host", "x-forwarded-proto",
-]);
-const FORBIDDEN_GATEWAY_HEADERS: ReadonlySet<string> = new Set([
-  "authorization", "x-api-key",
-  ...FORBIDDEN_GATEWAY_TRANSPORT_HEADERS,
-]);
 const FORBIDDEN_GATEWAY_PROXY_FIELDS: ReadonlySet<string> = new Set([
   "username", "user", "password", "pass", "auth", "token", "secret", "credentials",
 ]);
@@ -526,7 +518,8 @@ function validateGatewayGroup(id: string, fields: ReturnType<typeof common>, doc
     virtualModels = doc.virtualModels.map((value) => {
       const row = object(value, "virtual model");
       const modelId = singleLine(row.id, "virtualModels[].id");
-      if (ids.has(modelId)) throw invalidArgument("Duplicate virtual model ID: " + modelId);
+      if (ids.has(modelId)) throw invalidArgument("Duplicate virtual model ID: " + modelId,
+        { code: "GATEWAY_DUPLICATE_VIRTUAL_MODEL", modelId });
       ids.add(modelId);
       if (row.exposed !== undefined && typeof row.exposed !== "boolean")
         throw invalidArgument("virtualModels[].exposed must be a boolean");
@@ -621,7 +614,7 @@ function parseGatewayModels(raw: unknown): GatewayModelMapping[] | undefined {
 
 function validateProviderEndpoint(doc: Document, gateway: Parameters<typeof effectiveGatewayAuth>[0]): ProviderProtocolEndpoint {
   const upstreamUrl = normalizeGatewayUpstreamUrl(doc.upstreamUrl);
-  const configuredAuthHeaderLower = effectiveGatewayAuth(gateway).authHeader?.toLowerCase();
+  const authHeader = effectiveGatewayAuth(gateway).authHeader;
   let headers: Record<string, string> | undefined;
   if (doc.headers !== undefined) {
     const rawHeaders = object(doc.headers, "headers");
@@ -630,8 +623,8 @@ function validateProviderEndpoint(doc: Document, gateway: Parameters<typeof effe
       const key = rawKey.trim();
       if (!key || !GATEWAY_HEADER_NAME.test(key)) throw invalidArgument("Invalid gateway header name: " + rawKey);
       const lower = key.toLowerCase();
-      if (FORBIDDEN_GATEWAY_HEADERS.has(lower) || (configuredAuthHeaderLower && lower === configuredAuthHeaderLower)) {
-        throw invalidArgument("Forbidden gateway custom header: " + rawKey);
+      if (isForbiddenGatewayHeader(key, authHeader)) {
+        throw invalidArgument("Forbidden gateway custom header: " + rawKey, { code: "GATEWAY_FORBIDDEN_HEADER", header: key });
       }
       if (seen.has(lower)) throw invalidArgument("Duplicate gateway header: " + rawKey);
       seen.add(lower);
@@ -709,8 +702,8 @@ export function validateGateway(id: string, value: unknown): Gateway {
   const authHeader = doc.authHeader === undefined ? undefined : singleLine(doc.authHeader, "authHeader");
   if (authHeader !== undefined) {
     if (!GATEWAY_HEADER_NAME.test(authHeader)) throw invalidArgument("Invalid authHeader name");
-    if (FORBIDDEN_GATEWAY_TRANSPORT_HEADERS.has(authHeader.toLowerCase())) {
-      throw invalidArgument("Forbidden gateway authHeader: " + authHeader);
+    if (isForbiddenGatewayTransportHeader(authHeader)) {
+      throw invalidArgument("Forbidden gateway authHeader: " + authHeader, { code: "GATEWAY_FORBIDDEN_HEADER", header: authHeader });
     }
   }
   const authPrefix = doc.authPrefix;

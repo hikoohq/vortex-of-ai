@@ -7,14 +7,14 @@ import { test } from "node:test";
 import { DETAIL_CODES, type CoreIdentityItem, type ExecutionPermissionMode, type MarketMirrorUrlErrorReason } from "@hikoo-core/ai-law-contracts";
 import { freezeTools, inspectSkill, putSkill, readCatalog } from "./files.js";
 import { parseMarkdownFrontmatter } from "./frontmatter.js";
-import { isExternalGateway, isProviderGateway, validateGatewayGroupCatalog } from "./gateway.js";
+import { isExternalGateway, isForbiddenGatewayHeader, isProviderGateway, validateGatewayGroupCatalog } from "./gateway.js";
 import { validateGlobalHistorianConfig } from "./historian.js";
 import { identityDocument } from "./identity-document.js";
 import { formatKnowledgeMarkdown, parseKnowledgeFrontmatter } from "./knowledge.js";
 import { validateNetworkRoutingConfig } from "./network.js";
 import { configDigest, gatewayDestinationDigest, isGatewayGroup, parseJson, parseSessionRoute, resolveIdentity, resolveSessionRoute,
   resolveTools, sameSessionRoute, validateGateway, type Identity, type IdentityRef, type Resource, type Selection } from "./model.js";
-import { validateCursors, validateEvent, validateGroup, validateSessionIndex, validateWorkspaceFile, workspacePaths } from "./workspace.js";
+import { RESERVED_GROUP_MEMBER_IDS, validateCursors, validateEvent, validateGroup, validateSessionIndex, validateWorkspaceFile, workspacePaths } from "./workspace.js";
 import { validateUserTagsFile } from "./user-tags.js";
 
 const harness = parseJson("harness", "local", { specVersion: "1", id: "local", targetId: "codex",
@@ -155,9 +155,11 @@ test("identity context windows are optional, validated and overridden for a sing
   assert.equal(resolveIdentity([harness, identity], ref).options.contextWindowTokens, 256_000);
   assert.equal(resolveIdentity([harness, localIdentity()], ref).options.contextWindowTokens, undefined);
   const doc = { specVersion: "1", harness: "local" };
-  assert.equal(identityDocument("daily", { ...doc, contextWindowTokens: 1 }).contextWindowTokens, 1);
+  for (const value of [1_024, 100_000_000]) {
+    assert.equal(identityDocument("daily", { ...doc, contextWindowTokens: value }).contextWindowTokens, value);
+  }
   assert.deepEqual(identityDocument("daily", { ...doc, contextWindowTokens: undefined }), doc);
-  for (const value of [0, -1, 1.5, Number.MAX_SAFE_INTEGER + 1, "128000", null]) {
+  for (const value of [0, -1, 1.5, 1_023, 100_000_001, Number.MAX_SAFE_INTEGER + 1, "128000", null]) {
     assert.throws(() => localIdentity({ contextWindowTokens: value }), { code: "INVALID_ARGUMENT" });
     assert.throws(() => resolveIdentity([harness, identity], ref, { contextWindowTokens: value as number }), { code: "INVALID_ARGUMENT" });
   }
@@ -301,6 +303,14 @@ test("group members validate tools and instructions alongside the identity refer
     instructions: "Check sources\nSummarize changes", tools: [{ kind: "combination", id: "daily" }] };
   const group = { specVersion: "1", name: "Team", leadMemberId: "lead", rules: "", members: [member] };
   assert.equal(validateGroup(group), group);
+  assert.ok(RESERVED_GROUP_MEMBER_IDS.includes("all"));
+  for (const cwd of [".", "repos/example", "repos/../example"]) {
+    assert.equal(validateGroup({ ...group, members: [{ ...member, cwd }] }).members[0].cwd, cwd);
+  }
+  for (const cwd of ["/outside", "C:\\outside", "../outside", "repos/../.Hikoo/cache"]) {
+    assert.throws(() => validateGroup({ ...group, members: [{ ...member, cwd }] }),
+      { code: "INVALID_ARGUMENT", details: { code: "MEMBER_CWD_OUTSIDE_WORKSPACE", cwd } });
+  }
   for (const patch of [{ identity: "daily" }, { harness: undefined }, { cwd: "../outside" },
     { instructions: 1 }, { tools: [{ kind: "skill", id: "../outside" }] }, { tools: "daily" }])
     assert.throws(() => validateGroup({ ...group, members: [{ ...member, ...patch }] }), { code: "INVALID_ARGUMENT" });
@@ -346,8 +356,14 @@ const gateway = (patch = {}, id = "test") =>
 test("gateway validation protects credentials and normalizes adapter and subscription destinations", () => {
   assert.throws(() => gateway({ apiKey: "sk-live-secret" }),
     (err: unknown) => err instanceof Error && /Private credential field/.test(err.message) && !err.message.includes("sk-live-secret"));
-  assert.throws(() => gateway({ authHeader: "Host" }));
-  assert.throws(() => gateway({ authHeader: "X-Custom-Key", headers: { "x-custom-key": "nope" } }));
+  assert.throws(() => gateway({ authHeader: "Host" }),
+    { code: "INVALID_ARGUMENT", details: { code: "GATEWAY_FORBIDDEN_HEADER", header: "Host" } });
+  assert.throws(() => gateway({ authHeader: "X-Custom-Key", headers: { "x-custom-key": "nope" } }),
+    { code: "INVALID_ARGUMENT", details: { code: "GATEWAY_FORBIDDEN_HEADER", header: "x-custom-key" } });
+  assert.throws(() => gateway({ headers: { Authorization: "nope" } }),
+    { code: "INVALID_ARGUMENT", details: { code: "GATEWAY_FORBIDDEN_HEADER", header: "Authorization" } });
+  assert.equal(isForbiddenGatewayHeader(" x-CUSTOM-key ", "X-Custom-Key"), true);
+  assert.equal(isForbiddenGatewayHeader("X-Tenant", "X-Custom-Key"), false);
   const upper = gateway({ upstreamUrl: "https://api.example.com/v1/", authHeader: "X-Custom-Key", headers: { "X-Tenant": "t1" } });
   const lower = gateway({ authHeader: "x-custom-key", headers: { "x-tenant": "t1" } });
   assert.ok(isProviderGateway(upper) && isProviderGateway(lower)); assert.equal(upper.upstreamUrl, "https://api.example.com/v1");
@@ -393,6 +409,9 @@ test("model groups validate routes and exclude failover tuning from the destinat
   const a = group({ strategy: "priority", failover: { cooldownMs: 30_000, maxAttempts: 2 } });
   const b = group({ strategy: "round-robin", failover: { cooldownMs: 90_000, maxAttempts: 3 } });
   const c = group({ routes: [{ ...route, model: "m2" }] });
+  const model = { id: "virtual", routes: [route] };
+  assert.throws(() => group({ virtualModels: [model, model] }),
+    { code: "INVALID_ARGUMENT", details: { code: "GATEWAY_DUPLICATE_VIRTUAL_MODEL", modelId: model.id } });
   assert.ok(isGatewayGroup(a) && isGatewayGroup(b) && isGatewayGroup(c));
   assert.equal(gatewayDestinationDigest(a), gatewayDestinationDigest(b));
   assert.notEqual(gatewayDestinationDigest(a), gatewayDestinationDigest(c));

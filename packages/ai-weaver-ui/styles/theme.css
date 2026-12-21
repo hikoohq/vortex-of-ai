@@ -120,6 +120,8 @@
   --sp-shadow-pop: 0 12px 28px #38271329, 0 1px 2px #38271314;
   --sp-shadow-floating: inset 0 1px #fff, 0 .75rem 1.7rem #323c5920, 0 .2rem .6rem #323c5909;
   --sp-surface-glass: #f3ede3e8;
+  --sp-scrim: rgba(24, 18, 12, 0.36);
+  --sp-scrim-nested: rgba(24, 18, 12, 0.22);
   --sp-duration: 160ms;
 
   /* Wave A unified layer scale (shared across weaver-ui, sky-shell, and all plugins). */
@@ -129,8 +131,10 @@
   --sp-z-controls: 4;
   --sp-z-sticky: 10;
   --sp-z-header: 40;
+  --sp-z-floating: 900;
   --sp-z-dock: 1120;
   --sp-z-drawer: 1150;
+  --sp-z-modal: 1200;
   --sp-z-popover: 2100;
 
   /* Sky chrome & codex catalog semantic palette (consumed by ai-sky-shell without raw hex). */
@@ -282,6 +286,8 @@
   --sp-shadow-pop: 0 12px 28px rgba(0, 3, 16, .55), 0 1px 2px rgba(0, 3, 16, .4);
   --sp-shadow-floating: 0 .75rem 1.7rem rgba(0, 3, 16, .45), 0 .2rem .6rem rgba(0, 3, 16, .3);
   --sp-surface-glass: rgba(12, 19, 49, .87);
+  --sp-scrim: rgba(4, 8, 22, 0.56);
+  --sp-scrim-nested: rgba(4, 8, 22, 0.34);
 
   --sp-primary-bg: linear-gradient(#b3c6ff, #8fa9f5);
   --sp-primary-line: #c9d6ff;

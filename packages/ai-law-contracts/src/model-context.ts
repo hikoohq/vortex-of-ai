@@ -1,3 +1,6 @@
+export const MIN_CONTEXT_WINDOW_TOKENS = 1_024;
+export const MAX_CONTEXT_WINDOW_TOKENS = 100_000_000;
+
 const MODEL_CONTEXT_WINDOWS: ReadonlyArray<readonly [RegExp, number]> = [
   [/^claude-(?:(?:3[.-][57]|4|5)(?:[.\-_]|$)|(?:sonnet|opus|haiku)-[345](?:[.\-_]|$))/, 200_000],
   [/^gemini-(?:2\.5|3|4)(?:[.\-_]|$)/, 1_000_000],

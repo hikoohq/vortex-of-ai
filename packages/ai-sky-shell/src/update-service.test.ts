@@ -22,6 +22,21 @@ test("SemVer parser and comparator handle stable and prerelease versions", () =>
   assert.equal(compareSemver("0.4.0", "0.3.99"), 1);
 });
 
+test("the update channel follows the version unless explicitly selected", t => {
+  const key = "HIKOO_UPDATE_CHANNEL", original = process.env[key];
+  t.after(() => { if (original === undefined) delete process.env[key]; else process.env[key] = original; });
+  delete process.env[key];
+  const state = (currentVersion: string, channel?: "stable" | "beta") =>
+    new DesktopUpdateService({ currentVersion, channel, downloadsDir: tmpdir() }).getState();
+  assert.equal(state("0.1.4-dev.3").channel, "beta");
+  assert.equal(state("0.1.4+build-tag").channel, "stable");
+  assert.equal(state("0.1.4-dev.3", "stable").channel, "stable");
+  process.env[key] = "stable";
+  assert.match(state("0.1.4-dev.3").downloadPageUrl, /channel=stable$/);
+  process.env[key] = "beta";
+  assert.equal(state("0.1.4").channel, "beta");
+  assert.equal(state("0.1.4-dev.3", "stable").channel, "stable");
+});
 test("DesktopUpdateService checks /api/releases/latest, detects mandatory updates, and verifies SHA-256 on download", async (t) => {
   const payload = Buffer.from("fake-hikoo-installer-bytes-v0.3.11");
   const digest = createHash("sha256").update(payload).digest("hex");

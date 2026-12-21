@@ -40,13 +40,12 @@ import type { SecretVault } from "./vault.js";
 import { communityId, communitySandboxSupported, needsCommunitySandbox } from "./community-sandbox.js";
 import { CommunityRevocationStore, type CommunityInstalled } from "./community-revocations.js";
 import { defaultLogger } from "./plugin-logger.js";
+import { availableBundledPlugin, bundledPluginDisplay, onRequestOnly } from "./bundled-plugin-meta.js";
 
 export type {
   InstalledRelease, PluginSignatureStatus, PluginVerifyParams, PluginVerifyResult, ReleaseSignature,
 } from "./installer-verify.js";
 
-/** Channel plugins connect to third-party messaging services, so the app ships them but installs them only on request. */
-const onRequestOnly = (id: string) => id.startsWith("hikoo.channel-");
 const marketCenterProtected = () => forbidden("「插件与市场」中心为核心组件，不可停用或卸载");
 
 export interface PluginInventoryItem {
@@ -439,8 +438,10 @@ export class PluginInstaller {
           ? await recordedSignatureStatus(join(this.directory(id, active), releaseMetadata), id, active,
             installedCommunity(registered) ? registered.community.publisherPem : pem)
           : "invalid";
+      const fallback = this.isOfficial(id) ? bundledPluginDisplay(id) : undefined;
       return {
-        id, name: manifest?.name ?? id, kind: manifest?.kind, description: manifest?.description,
+        id, name: manifest?.name ?? fallback?.name ?? id, kind: manifest?.kind,
+        description: manifest?.description ?? fallback?.description,
         capabilities: manifest?.capabilities?.map((capability) => capability.name),
         source: installed ? "installed" : "bundled",
         publisher: this.isOfficial(id) ? "official" : pem ? "trusted" : "untrusted",
@@ -450,14 +451,8 @@ export class PluginInstaller {
         error: disabled ?? loadError ?? status?.error, versions,
       };
     }));
-    for (const { signature } of await this.availableBundled()) {
-      if (ids.has(signature.pluginId)) continue;
-      plugins.push({
-        id: signature.pluginId, name: signature.pluginId, source: "available", publisher: "official",
-        activeVersion: signature.version, activeTarget: signature.target, signatureStatus: "bundled",
-        enabled: false, state: "available", versions: [],
-      });
-    }
+    for (const { signature } of await this.availableBundled())
+      if (!ids.has(signature.pluginId)) plugins.push(availableBundledPlugin(signature));
     return {
       officialKeyConfigured: Boolean(this.official),
       officialKeyFingerprint: publisherFingerprint(this.official),

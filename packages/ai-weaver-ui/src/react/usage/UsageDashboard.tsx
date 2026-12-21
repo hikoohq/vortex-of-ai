@@ -118,6 +118,7 @@ export function UsageDashboard<TSummary extends UnifiedUsageSummary = UnifiedUsa
   const [settledQueryKey, setSettledQueryKey] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [drillRow, setDrillRow] = useState<UnifiedUsageRow | null>(null);
+  const [nativeMetaOpen, setNativeMetaOpen] = useState(false);
 
   const requestSeq = useRef(0);
   const lastJumpSeqRef = useRef(jumpSeq);
@@ -438,7 +439,12 @@ export function UsageDashboard<TSummary extends UnifiedUsageSummary = UnifiedUsa
       />
 
       {nativeMeta && shouldShowUsageNativeMetaStrip(perspective, effectiveSource, nativeMeta) && (
-        <UsageNativeMetaStrip nativeMeta={nativeMeta} effectiveSource={effectiveSource} />
+        <UsageNativeMetaStrip
+          nativeMeta={nativeMeta}
+          effectiveSource={effectiveSource}
+          open={nativeMetaOpen}
+          onOpenChange={setNativeMetaOpen}
+        />
       )}
 
       {awaitingScopedSummary && (

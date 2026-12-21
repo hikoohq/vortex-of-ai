@@ -150,7 +150,7 @@ async function readResourceInDirectory(dir: string, kind: Kind, id: string): Pro
   }
   const file = join(dir, id + ".json");
   if (!(await lstat(file)).isFile()) throw failedPrecondition("Expected a regular JSON resource: " + id);
-  return parseJson(kind, id, JSON.parse((await checkedFile(dir, file)).toString("utf8")));
+  return parseJson(kind, id, JSON.parse((await checkedFile(dir, file)).toString("utf8")), { allowLegacyContextWindow: true });
 }
 export interface Catalog { resources: Resource[]; errors: { kind: Kind; file: string; message: string }[] }
 export async function readCatalog(home: string, kinds: Kind[] = ["skill", "mcp", "combination", "harness", "identity", "workspace", "gateway"]): Promise<Catalog> {
@@ -263,7 +263,7 @@ export async function writeResource(home: string, kind: Kind, id: string, patch:
     }
   }
   if (kind === "skill") { common(id, next); checkId(next.targetId ?? id); }
-  else parseJson(kind, id, next);
+  else parseJson(kind, id, next, { allowLegacyContextWindow: !replace && !Object.hasOwn(patch, "contextWindowTokens") });
   const temp = join(local, "." + randomUUID() + ".tmp");
   try {
     await writeFile(temp, JSON.stringify(next, null, 2) + "\n", { flag: "wx", mode: 0o600 });

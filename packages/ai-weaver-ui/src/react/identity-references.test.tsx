@@ -220,13 +220,15 @@ describe("IdentityReferencesSection", () => {
     );
   });
 
-  it("stays silent in standalone surface and never flashes empty state while loading or at 0 references", async () => {
+  it("stays silent when standalone host rejects and never flashes empty state while loading or at 0 references", async () => {
     await withFakeDom(async ({ container }) => {
       const calls: string[] = [];
+      let rejectStandalone = true;
       let resolveRefs: ((value: unknown) => void) | null = null;
       const bridge = makeBridge((method) => {
         calls.push(method);
         if (method === "shell.identityReferences") {
+          if (rejectStandalone) return Promise.reject(new Error("NOT_SUPPORTED"));
           return new Promise((resolve) => { resolveRefs = resolve; });
         }
         return Promise.resolve(true);
@@ -236,17 +238,19 @@ describe("IdentityReferencesSection", () => {
         await act(async () => {
           root.render(
             <UiBridgeProvider bridge={bridge} scrollbars="native">
-              <IdentityReferencesSection identityId="neko" surface="standalone" active />
+              <IdentityReferencesSection key="standalone" identityId="neko" surface="standalone" active />
             </UiBridgeProvider>,
           );
         });
-        assert.equal(calls.length, 0);
+        assert.deepEqual(calls, ["shell.identityReferences"]);
         assert.equal(container.textContent, "");
 
+        calls.length = 0;
+        rejectStandalone = false;
         await act(async () => {
           root.render(
             <UiBridgeProvider bridge={bridge} scrollbars="native">
-              <IdentityReferencesSection identityId="neko" surface="embedded" active />
+              <IdentityReferencesSection key="embedded" identityId="neko" surface="embedded" active />
             </UiBridgeProvider>,
           );
         });

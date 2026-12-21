@@ -29,8 +29,17 @@ test("mixed proxy lines retain the selected default and separate all encrypted c
   assert.equal(result.nodes[5].secret?.password, password);
   assert.equal(result.nodes[6].secret?.password, password + ":demo-psk");
   assert.deepEqual(result.skippedUnsupported.map(row => row.type), ["vless", "hysteria2", "ss", "http"]);
+  assert.deepEqual(result.skippedUnsupported.map(row => row.reasonCode), [
+    "INVALID_NODE_OPTIONS", "KERNEL_PROTOCOL_UNSUPPORTED", "SHADOWSOCKS_PLUGIN_UNSUPPORTED", "INVALID_ENDPOINT_OR_CREDENTIALS",
+  ]);
   assert.match(result.skippedUnsupported[0].reason, /REALITY/);
   assert.doesNotMatch(JSON.stringify(result.nodes.map(n => n.node)) + JSON.stringify(result.skippedUnsupported), new RegExp(uuid + "|" + password));
+});
+
+test("standard proxy URI fragments supply a display name", () => {
+  const result = parseProxyImport("# proxies\nhttp://proxy.example.com:8080#%20上海%20\nsocks5://proxy.example.com:1080/#备用");
+  assert.deepEqual(result.nodes.map(({ node }) => [node.protocol, node.name]), [["http", "上海"], ["socks5", "备用"]]);
+  assert.deepEqual(result.skippedUnsupported, []);
 });
 
 test("four-part SOCKS5 imports use remote DNS and leave explicit proxy protocols intact", () => {

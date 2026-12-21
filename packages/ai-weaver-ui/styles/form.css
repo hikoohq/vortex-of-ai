@@ -68,11 +68,20 @@
   -webkit-box-orient: vertical;
   -webkit-line-clamp: var(--sp-field-slot-lines);
   overflow: hidden;
-  height: calc(var(--sp-field-slot-lines) * 1.5em);
+  min-height: calc(var(--sp-field-slot-lines) * 1.5em);
   margin: 0;
   font-size: var(--sp-text-meta);
   line-height: 1.5;
   overflow-wrap: anywhere;
+}
+
+.sp-field-slot.sp-field-error,
+.sp-field-slot.is-error,
+.sp-field-slot[data-state="error"] {
+  display: block;
+  height: auto;
+  -webkit-line-clamp: unset;
+  overflow: visible;
 }
 
 .sp-field-slot--1 {
