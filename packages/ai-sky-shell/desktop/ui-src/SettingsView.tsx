@@ -13,6 +13,7 @@ import {
 import { tr } from "@hikoo-core/ai-weaver-ui";
 import {
   ActionableErrorNotice,
+  AdvancedSection,
   AutoSaveBadge,
   Button,
   DefaultTerminalSettingRow,
@@ -20,6 +21,7 @@ import {
   EmptyState,
   Field,
   HarnessManagerPanel,
+  HelpTip,
   Notice,
   PageSaveBar,
   PaperTabs,
@@ -34,12 +36,12 @@ import {
   useUiEvent,
   useUiLocale,
   useUiPreferences,
+  type AdvancedSummaryItem,
   type HarnessManagerFocusRequest,
   type PageSaveValidationIssue,
   type PaperTabItem,
 } from "@hikoo-core/ai-weaver-ui/react";
 import {
-  SHELL_SLOTS,
   type SendShortcut,
   type StartupLanding,
 } from "./types.js";
@@ -306,18 +308,35 @@ function GeneralSettingsTab({
     void setPreferences(patch);
   };
 
+  const generalAdvSummary: AdvancedSummaryItem[] = [];
+  if (optimisticLimit !== DEFAULT_CHAT_IMAGE_LIMIT) {
+    generalAdvSummary.push({
+      key: "imgLimit",
+      label: tr("sky.settings.advImgLimit", "单条 {count}图", { count: optimisticLimit }),
+    });
+  }
+  if (evaluationEnabled && preferences.showEvalDistillActions === true) {
+    generalAdvSummary.push({
+      key: "evalActions",
+      label: tr("sky.settings.advEvalOn", "评测入口开"),
+    });
+  }
+  if (preferences.quotaAutoRefresh === false) {
+    generalAdvSummary.push({
+      key: "quotaManual",
+      label: tr("sky.settings.advQuotaManual", "额度手动"),
+    });
+  }
+
   return (
     <div className="paper-scroll-body sky-settings-scroll-body">
       <div className="paper-settings sp-standalone-settings">
-        <AutoSaveBadge
-          text={tr(
-            "sky.settings.generalSaveGuide",
-            "本页开关与快捷项修改后即时生效；仅调整「默认工作区存放位置」时需通过底部保存栏确认",
-          )}
-        />
+        <div className="sp-settings-autosave-head">
+          <AutoSaveBadge />
+        </div>
         <div className="paper-settings-row" data-setting-row="startupLanding">
           <h2>{tr("sky.settings.landingTitle", "启动默认落点")}</h2>
-          <fieldset>
+          <fieldset className="paper-settings-options-inline">
             <label>
               <input
                 type="radio"
@@ -329,11 +348,6 @@ function GeneralSettingsTab({
               <span>
                 <strong>{tr("sky.settings.landingCatalog", "首页书阁目录")}</strong>
               </span>
-              <small>
-                {tr("sky.settings.landingCatalogDesc", "启动主窗口时先打开 {count} 卷书阁总目，再按需翻页。", {
-                  count: SHELL_SLOTS.length,
-                })}
-              </small>
             </label>
             <label>
               <input
@@ -346,7 +360,6 @@ function GeneralSettingsTab({
               <span>
                 <strong>{tr("sky.settings.landingChat", "如AI所书")}</strong>
               </span>
-              <small>{tr("sky.settings.landingChatDesc", "")}</small>
             </label>
             <label>
               <input
@@ -359,14 +372,13 @@ function GeneralSettingsTab({
               <span>
                 <strong>{tr("sky.settings.landingLast", "恢复上次停留书页")}</strong>
               </span>
-              <small>{tr("sky.settings.landingLastDesc", "")}</small>
             </label>
           </fieldset>
         </div>
 
         <div className="paper-settings-row" data-setting-row="sendShortcut">
           <h2>{tr("sky.settings.shortcutTitle", "聊天发送快捷键")}</h2>
-          <fieldset>
+          <fieldset className="paper-settings-options-inline">
             <label>
               <input
                 type="radio"
@@ -378,7 +390,6 @@ function GeneralSettingsTab({
               <span>
                 <strong>{tr("sky.settings.shortcutEnter", "Enter 发送 · Shift + Enter 换行")}</strong>
               </span>
-              <small>{tr("sky.settings.shortcutEnterDesc", "")}</small>
             </label>
             <label>
               <input
@@ -391,14 +402,22 @@ function GeneralSettingsTab({
               <span>
                 <strong>{tr("sky.settings.shortcutMod", "⌘ / Ctrl + Enter 发送 · Enter 换行")}</strong>
               </span>
-              <small>{tr("sky.settings.shortcutModDesc", "")}</small>
             </label>
           </fieldset>
         </div>
 
         <div className="paper-settings-row" data-setting-row="busySendMode">
-          <h2>{tr("sky.settings.busySendTitle", "对方忙碌时默认发送方式")}</h2>
-          <fieldset>
+          <div className="paper-settings-heading-row">
+            <h2>{tr("sky.settings.busySendTitle", "对方忙碌时发送方式")}</h2>
+            <HelpTip
+              fieldLabel={tr("sky.settings.busySendTitle", "对方忙碌时发送方式")}
+              content={tr(
+                "sky.settings.tip.busySend",
+                "排队等待本轮结束；插话会注入当前回合（不支持时自动排队）；打断将立即中止本轮并发送。",
+              )}
+            />
+          </div>
+          <fieldset className="paper-settings-options-inline">
             <label>
               <input
                 type="radio"
@@ -410,7 +429,6 @@ function GeneralSettingsTab({
               <span>
                 <strong>{tr("sky.settings.busySendQueue", "排队等本轮结束（默认）")}</strong>
               </span>
-              <small>{tr("sky.settings.busySendQueueDesc", "")}</small>
             </label>
             <label>
               <input
@@ -423,7 +441,6 @@ function GeneralSettingsTab({
               <span>
                 <strong>{tr("sky.settings.busySendSteer", "优先中途插话")}</strong>
               </span>
-              <small>{tr("sky.settings.busySendSteerDesc", "")}</small>
             </label>
             <label>
               <input
@@ -436,156 +453,163 @@ function GeneralSettingsTab({
               <span>
                 <strong>{tr("sky.settings.busySendInterrupt", "打断当前回合并立即发送")}</strong>
               </span>
-              <small>{tr("sky.settings.busySendInterruptDesc", "")}</small>
             </label>
           </fieldset>
         </div>
-
-        <div className="paper-settings-row" data-setting-row="chatImageLimit">
-          <h2>{tr("sky.settings.chatImageLimitTitle", "聊天单条图片上限")}</h2>
-          <fieldset>
-            <div className="sky-limit-control">
-              <div className="sky-limit-stepper" role="group" aria-label={tr("sky.settings.chatImageLimitTitle", "聊天单条图片上限")}>
-                <Button
-                  size="small"
-                  variant="quiet"
-                  disabled={optimisticLimit <= 1}
-                  aria-label={tr("sky.settings.chatImageLimitDec", "减少单条图片上限")}
-                  onClick={() => stepChatImageLimit(-1)}
-                >
-                  −
-                </Button>
-                <input
-                  type="number"
-                  className="sp-input sky-limit-input"
-                  min={1}
-                  max={MAX_CHAT_IMAGE_LIMIT}
-                  step={1}
-                  value={displayedLimit}
-                  aria-label={tr("sky.settings.chatImageLimitTitle", "聊天单条图片上限")}
-                  onChange={(e) => {
-                    const nextText = e.target.value;
-                    setEditingLimit(nextText);
-                    if (/^\d+$/.test(nextText.trim())) {
-                      const parsed = Number.parseInt(nextText.trim(), 10);
-                      if (parsed >= 1 && parsed <= MAX_CHAT_IMAGE_LIMIT) scheduleLimit(parsed);
-                    }
-                  }}
-                  onBlur={() => {
-                    const parsed = Number.parseInt(displayedLimit.trim(), 10);
-                    commitChatImageLimit(parsed);
-                  }}
-                  onKeyDown={(e) => {
-                    if (e.key === "Enter") {
-                      const parsed = Number.parseInt(displayedLimit.trim(), 10);
-                      commitChatImageLimit(parsed);
-                    }
-                  }}
-                />
-                <Button
-                  size="small"
-                  variant="quiet"
-                  disabled={optimisticLimit >= MAX_CHAT_IMAGE_LIMIT}
-                  aria-label={tr("sky.settings.chatImageLimitInc", "增加单条图片上限")}
-                  onClick={() => stepChatImageLimit(1)}
-                >
-                  +
-                </Button>
-              </div>
-              <div className="sky-limit-presets">
-                {[4, DEFAULT_CHAT_IMAGE_LIMIT, MAX_CHAT_IMAGE_LIMIT].map((preset) => (
-                  <Button
-                    key={preset}
-                    size="small"
-                    variant={optimisticLimit === preset ? "primary" : "quiet"}
-                    onClick={() => commitChatImageLimit(preset)}
-                  >
-                    {preset === DEFAULT_CHAT_IMAGE_LIMIT
-                      ? tr("sky.settings.chatImageLimitDefault", "{count} 张（默认）", { count: preset })
-                      : tr("sky.settings.chatImageLimitPreset", "{count} 张", { count: preset })}
-                  </Button>
-                ))}
-              </div>
-            </div>
-            <p className="paper-settings-status">
-              {tr(
-                "sky.settings.chatImageLimitHint",
-                "单条消息可附带的图片上限（1～20 张，默认 10 张），在秘书私聊、项目组群聊与多身份接力中实时同步生效。",
-              )}
-            </p>
-          </fieldset>
-        </div>
-
-        {evaluationEnabled && (
-          <div className="paper-settings-row" data-setting-row="showEvalDistillActions">
-            <h2>{tr("sky.settings.evalDistillTitle", "聊天「转为评测题」入口")}</h2>
-            <fieldset>
-              <label>
-                <input
-                  type="checkbox"
-                  checked={preferences.showEvalDistillActions === true}
-                  onChange={(e) => updatePref({ showEvalDistillActions: e.target.checked })}
-                />
-                <span>
-                  <strong>{tr("sky.settings.evalDistillLabel", "在聊天消息中展示「转为评测题」按钮")}</strong>
-                </span>
-                <small>
-                  {tr(
-                    "sky.settings.evalDistillDesc",
-                    "开启后，秘书私聊、项目组群聊与多身份接力的消息操作栏及引用队列会显示「转为评测题 / 提炼为评测题」按钮，可将真实对话一键提炼为本机评测考题（默认关闭）。",
-                  )}
-                </small>
-              </label>
-            </fieldset>
-          </div>
-        )}
-
-        <QuotaAutoRefreshSettingRow />
 
         <DefaultWorkspacesDirSettingRow draft={wsDirDraft} />
 
         <DefaultTerminalSettingRow />
 
-        <div className="paper-settings-row" data-setting-row="harnessFallback">
-          <h2>{tr("sky.settings.harnessFallbackTitle", "本机 AI 引擎")}</h2>
-          <fieldset>
-            {!pathInstalled ? (
-              <>
-                <Notice
-                  tone="info"
-                  text={tr(
-                    "sky.settings.harnessFallbackDescPathOff",
-                    "「身份」当前未启用或未安装，您仍可通过此处内置兜底入口扫描本机 AI 工具、确认执行信任并管理引擎账号池。",
-                  )}
-                />
-                <div className="sky-settings-actions">
+        {!pathInstalled && (
+          <div className="paper-settings-row" data-setting-row="harnessFallback">
+            <h2>{tr("sky.settings.harnessFallbackTitle", "本机 AI 引擎")}</h2>
+            <fieldset>
+              <Notice
+                tone="info"
+                text={tr(
+                  "sky.settings.harnessFallbackDescPathOff",
+                  "「身份」当前未启用或未安装，您仍可通过此处内置兜底入口扫描本机 AI 工具、确认执行信任并管理引擎账号池。",
+                )}
+              />
+              <div className="sky-settings-actions">
+                <Button
+                  size="small"
+                  variant="primary"
+                  data-action="open-harness-fallback"
+                  onClick={onOpenHarnessFallback}
+                >
+                  {tr("sky.settings.harnessFallbackOpenDirect", "打开本机引擎兜底")}
+                </Button>
+              </div>
+            </fieldset>
+          </div>
+        )}
+
+        <AdvancedSection
+          title={tr("sky.settings.generalAdvTitle", "图片上限、评测按钮与额度自动刷新")}
+          summaryItems={generalAdvSummary}
+        >
+          <div className="paper-settings-row" data-setting-row="chatImageLimit">
+            <div className="paper-settings-heading-row">
+              <h2>{tr("sky.settings.chatImageLimitTitle", "聊天单条图片上限")}</h2>
+              <HelpTip
+                fieldLabel={tr("sky.settings.chatImageLimitTitle", "聊天单条图片上限")}
+                content={tr(
+                  "sky.settings.chatImageLimitHint",
+                  "单条消息可附带的图片上限（1～20 张，默认 10 张），在秘书私聊、项目组群聊与多身份接力中实时同步生效。",
+                )}
+              />
+            </div>
+            <fieldset>
+              <div className="sky-limit-control">
+                <div className="sky-limit-stepper" role="group" aria-label={tr("sky.settings.chatImageLimitTitle", "聊天单条图片上限")}>
                   <Button
                     size="small"
-                    variant="primary"
-                    data-action="open-harness-fallback"
-                    onClick={onOpenHarnessFallback}
+                    variant="quiet"
+                    disabled={optimisticLimit <= 1}
+                    aria-label={tr("sky.settings.chatImageLimitDec", "减少单条图片上限")}
+                    onClick={() => stepChatImageLimit(-1)}
                   >
-                    {tr("sky.settings.harnessFallbackOpenDirect", "打开本机引擎兜底")}
+                    −
+                  </Button>
+                  <input
+                    type="number"
+                    className="sp-input sky-limit-input"
+                    min={1}
+                    max={MAX_CHAT_IMAGE_LIMIT}
+                    step={1}
+                    value={displayedLimit}
+                    aria-label={tr("sky.settings.chatImageLimitTitle", "聊天单条图片上限")}
+                    onChange={(e) => {
+                      const nextText = e.target.value;
+                      setEditingLimit(nextText);
+                      if (/^\d+$/.test(nextText.trim())) {
+                        const parsed = Number.parseInt(nextText.trim(), 10);
+                        if (parsed >= 1 && parsed <= MAX_CHAT_IMAGE_LIMIT) scheduleLimit(parsed);
+                      }
+                    }}
+                    onBlur={() => {
+                      const parsed = Number.parseInt(displayedLimit.trim(), 10);
+                      commitChatImageLimit(parsed);
+                    }}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter") {
+                        const parsed = Number.parseInt(displayedLimit.trim(), 10);
+                        commitChatImageLimit(parsed);
+                      }
+                    }}
+                  />
+                  <Button
+                    size="small"
+                    variant="quiet"
+                    disabled={optimisticLimit >= MAX_CHAT_IMAGE_LIMIT}
+                    aria-label={tr("sky.settings.chatImageLimitInc", "增加单条图片上限")}
+                    onClick={() => stepChatImageLimit(1)}
+                  >
+                    +
                   </Button>
                 </div>
-              </>
-            ) : (
-              <>
-                <p className="paper-settings-status">
-                  {tr(
-                    "sky.settings.harnessFallbackDescPathReady",
-                    "本机 AI 引擎与自定义身份已合并至「身份」统一管理，请前往「身份」扫描引擎、确认信任并管理账号池。",
+                <div className="sky-limit-presets">
+                  {[4, DEFAULT_CHAT_IMAGE_LIMIT, MAX_CHAT_IMAGE_LIMIT].map((preset) => (
+                    <Button
+                      key={preset}
+                      size="small"
+                      variant={optimisticLimit === preset ? "primary" : "quiet"}
+                      onClick={() => commitChatImageLimit(preset)}
+                    >
+                      {preset === DEFAULT_CHAT_IMAGE_LIMIT
+                        ? tr("sky.settings.chatImageLimitDefault", "{count} 张（默认）", { count: preset })
+                        : tr("sky.settings.chatImageLimitPreset", "{count} 张", { count: preset })}
+                    </Button>
+                  ))}
+                </div>
+              </div>
+            </fieldset>
+          </div>
+
+          {evaluationEnabled && (
+            <div className="paper-settings-row" data-setting-row="showEvalDistillActions">
+              <div className="paper-settings-heading-row">
+                <h2>{tr("sky.settings.evalDistillTitle", "聊天「转为评测题」入口")}</h2>
+                <HelpTip
+                  fieldLabel={tr("sky.settings.evalDistillTitle", "聊天「转为评测题」入口")}
+                  content={tr(
+                    "sky.settings.tip.evalDistill",
+                    "开启后在聊天消息操作栏与引用队列展示「转为评测题」，可将真实对话一键提炼为本机考题（默认关闭）。",
                   )}
-                </p>
+                />
+              </div>
+              <fieldset>
+                <label>
+                  <input
+                    type="checkbox"
+                    checked={preferences.showEvalDistillActions === true}
+                    onChange={(e) => updatePref({ showEvalDistillActions: e.target.checked })}
+                  />
+                  <span>
+                    <strong>{tr("sky.settings.evalDistillLabel", "在聊天消息中展示「转为评测题」按钮")}</strong>
+                  </span>
+                </label>
+              </fieldset>
+            </div>
+          )}
+
+          <QuotaAutoRefreshSettingRow />
+
+          {pathInstalled && (
+            <div className="paper-settings-row" data-setting-row="harnessFallback">
+              <h2>{tr("sky.settings.harnessFallbackTitle", "本机 AI 引擎")}</h2>
+              <fieldset>
                 <div className="sky-settings-actions">
-                  <Button size="small" variant="primary" onClick={onOpenPath}>
+                  <Button size="small" variant="quiet" onClick={onOpenPath}>
                     {tr("sky.settings.harnessFallbackOpenPath", "前往「身份」")}
                   </Button>
                 </div>
-              </>
-            )}
-          </fieldset>
-        </div>
+              </fieldset>
+            </div>
+          )}
+        </AdvancedSection>
       </div>
       <PageSaveBar
         mode="edit"
@@ -701,7 +725,16 @@ function NetworkMarketSettingsTab({
     <div className="paper-scroll-body sky-settings-scroll-body">
       <div className="paper-settings sp-standalone-settings">
         <div className="paper-settings-row" data-setting-row="marketCommunity">
-          <h2>{tr("sky.settings.marketTitle", "市场")}</h2>
+          <div className="paper-settings-heading-row">
+            <h2>{tr("sky.settings.marketTitle", "市场")}</h2>
+            <HelpTip
+              fieldLabel={tr("sky.settings.marketTitle", "市场")}
+              content={tr(
+                "sky.settings.tip.market",
+                "社区渠道/适配器安装前仍需确认公钥信任；安装计数仅含条目编号，不含账号与设备信息。",
+              )}
+            />
+          </div>
           <fieldset>
             <label>
               <input
@@ -712,12 +745,6 @@ function NetworkMarketSettingsTab({
               <span>
                 <strong>{tr("sky.settings.communityExecutables", "显示社区渠道和适配器")}</strong>
               </span>
-              <small>
-                {tr(
-                  "sky.settings.communityExecutablesDesc",
-                  "开启后在市场中显示社区发布的外部渠道与 AI 引擎适配器；安装前仍需确认发布者公钥信任（默认关闭）。",
-                )}
-              </small>
             </label>
             <label>
               <input
@@ -728,25 +755,22 @@ function NetworkMarketSettingsTab({
               <span>
                 <strong>{tr("sky.settings.installPing", "安装后发送匿名计数")}</strong>
               </span>
-              <small>
-                {tr(
-                  "sky.settings.installPingDesc",
-                  "只发送条目编号，不含账号和设备信息，用于市场排序和给作者的回报。",
-                )}
-              </small>
             </label>
           </fieldset>
         </div>
 
         <div className="paper-settings-row" data-setting-row="networkProxy">
-          <h2>{tr("sky.settings.networkProxyTitle", "网络出口与代理")}</h2>
-          <fieldset>
-            <p className="paper-settings-status">
-              {tr(
+          <div className="paper-settings-heading-row">
+            <h2>{tr("sky.settings.networkProxyTitle", "网络出口与代理")}</h2>
+            <HelpTip
+              fieldLabel={tr("sky.settings.networkProxyTitle", "网络出口与代理")}
+              content={tr(
                 "sky.settings.networkProxyDesc",
                 "全局代理节点、本地代理内核与分流规则统一在「网关 → 网络代理」中配置，市场拉取与上游模型请求会自动沿用该出口。",
               )}
-            </p>
+            />
+          </div>
+          <fieldset>
             {onOpenGateProxy && (
               <div className="sky-settings-actions">
                 <Button
@@ -770,7 +794,15 @@ function NetworkMarketSettingsTab({
               htmlFor="sky-setting-market-mirror"
               messageId="sky-setting-market-mirror-msg"
               label={tr("sky.settings.mirrorLabel", "自定义 HTTPS 镜像地址")}
-              hint={tr("sky.settings.mirrorHint", "")}
+              helpTip={
+                <HelpTip
+                  fieldLabel={tr("sky.settings.mirrorLabel", "自定义 HTTPS 镜像地址")}
+                  content={tr(
+                    "sky.settings.tip.mirror",
+                    "留空默认走官方市场源；仅支持 https:// 根地址（不可含凭据、查询参数或锚点）。",
+                  )}
+                />
+              }
               error={mirrorInvalidMsg ?? mirrorError ?? undefined}
             >
               <input
@@ -1032,7 +1064,13 @@ function SystemUpdatesSettingsTab({ active }: { active: boolean }) {
         <MacosPermissionsRow active={active} />
 
         <div className="paper-settings-row" data-setting-row="autostart">
-          <h2>{tr("sky.settings.autostartTitle", "系统自启")}</h2>
+          <div className="paper-settings-heading-row">
+            <h2>{tr("sky.settings.autostartTitle", "系统自启")}</h2>
+            <HelpTip
+              fieldLabel={tr("sky.settings.autostartTitle", "系统自启")}
+              content={tr("sky.settings.autostartDesc", "")}
+            />
+          </div>
           <fieldset>
             <label className={autostartDisabled ? "is-disabled" : undefined}>
               <input
@@ -1044,24 +1082,25 @@ function SystemUpdatesSettingsTab({ active }: { active: boolean }) {
               <span>
                 <strong>{tr("sky.settings.autostartLabel", "开机自动启动 Hikoo")}</strong>
               </span>
-              <small>
-                {autostart && !autostart.supported
-                  ? tr("sky.settings.autostartUnsupported", "")
-                  : tr("sky.settings.autostartDesc", "")}
-              </small>
+              {autostart && !autostart.supported && (
+                <small>{tr("sky.settings.autostartUnsupported", "")}</small>
+              )}
             </label>
           </fieldset>
         </div>
 
         <div className="paper-settings-row" data-setting-row="backgroundServices">
-          <h2>{tr("sky.settings.bgServicesTitle", "后台服务管理")}</h2>
-          <fieldset>
-            <p className="paper-settings-status">
-              {tr(
+          <div className="paper-settings-heading-row">
+            <h2>{tr("sky.settings.bgServicesTitle", "后台服务管理")}</h2>
+            <HelpTip
+              fieldLabel={tr("sky.settings.bgServicesTitle", "后台服务管理")}
+              content={tr(
                 "sky.settings.bgServicesDesc",
                 "管理本机注册的 Hikoo 后台服务项；当前活跃主服务与受保护实例默认锁定，仅可清理已失效或历史残留项。",
               )}
-            </p>
+            />
+          </div>
+          <fieldset>
             {bgServices === null ? (
               bgLoadError ? (
                 <div className="sky-bg-toolbar">

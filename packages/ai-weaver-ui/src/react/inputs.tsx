@@ -58,6 +58,8 @@ export function SearchInput({
 
 export interface FieldProps {
   label?: ReactNode;
+  /** Optional inline help disclosure rendered beside `<label>` (never nested inside `<label>`). */
+  helpTip?: ReactNode;
   htmlFor?: string;
   /** Optional stable field identifier (`data-field-id`) for PageSaveBar validation scroll/focus guidance. */
   fieldId?: string;
@@ -79,6 +81,7 @@ export interface FieldProps {
 
 export function Field({
   label,
+  helpTip,
   htmlFor,
   fieldId,
   required = false,
@@ -94,6 +97,7 @@ export function Field({
   const slotState: "error" | "hint" | "empty" = error ? "error" : hint ? "hint" : "empty";
   const slotContent = error || hint || null;
   const slotTitle = typeof slotContent === "string" && slotContent.trim() ? slotContent : undefined;
+  const hasHelpTip = helpTip !== undefined && helpTip !== null && helpTip !== false;
 
   return (
     <div
@@ -101,11 +105,20 @@ export function Field({
       data-field-id={fieldId}
       data-invalid={error ? "true" : undefined}
     >
-      {label && (
+      {label && hasHelpTip ? (
+        <div className="sp-field-label-row">
+          <label className="sp-field-label" htmlFor={htmlFor}>
+            {label}
+          </label>
+          {helpTip}
+        </div>
+      ) : label ? (
         <label className="sp-field-label" htmlFor={htmlFor}>
           {label}
         </label>
-      )}
+      ) : hasHelpTip ? (
+        <div className="sp-field-label-row">{helpTip}</div>
+      ) : null}
       {children}
       {hasSlot ? (
         <p
@@ -178,6 +191,19 @@ export function focusFormField(target: string | HTMLElement | null | undefined):
   }
   if (!el || isHiddenInDom(el)) return false;
 
+  const expandedSections: HTMLElement[] = [];
+  for (let cur: HTMLElement | null = el; cur; cur = cur.parentElement ?? (cur.parentNode as HTMLElement | null)) {
+    if (cur.nodeType === 1 && cur.getAttribute?.("data-sp-advanced-closed") === "true") {
+      const evt =
+        typeof CustomEvent === "function"
+          ? new CustomEvent("sp:expand-advanced", { bubbles: false })
+          : ({ type: "sp:expand-advanced", bubbles: false } as unknown as Event);
+      cur.dispatchEvent?.(evt);
+      expandedSections.push(cur);
+    }
+  }
+  const expandedAdvanced = expandedSections.length > 0;
+
   let focusable: HTMLElement = el;
   const tag = el.tagName?.toUpperCase();
   const isControl =
@@ -201,20 +227,55 @@ export function focusFormField(target: string | HTMLElement | null | undefined):
       typeof window.matchMedia === "function" &&
       window.matchMedia("(prefers-reduced-motion: reduce)").matches);
   const behavior: ScrollBehavior = reducedMotion ? "auto" : "smooth";
-  if (typeof el.scrollIntoView === "function") {
-    try {
-      el.scrollIntoView({ behavior, block: "center", inline: "nearest" });
-    } catch {
-      el.scrollIntoView();
+  const applyFocus = () => {
+    if (typeof el.scrollIntoView === "function") {
+      try {
+        el.scrollIntoView({ behavior, block: "center", inline: "nearest" });
+      } catch {
+        el.scrollIntoView();
+      }
     }
-  }
 
-  if (typeof focusable.focus === "function") {
-    try {
-      focusable.focus({ preventScroll: true });
-    } catch {
-      focusable.focus();
+    if (typeof focusable.focus === "function") {
+      try {
+        focusable.focus({ preventScroll: true });
+      } catch {
+        focusable.focus();
+      }
     }
+  };
+  if (expandedAdvanced) {
+    const deepest = expandedSections[0];
+    const collapseEl = deepest?.querySelector?.<HTMLElement>(".sp-collapse") ?? null;
+    const transitionDuration =
+      !reducedMotion &&
+      collapseEl &&
+      typeof window !== "undefined" &&
+      typeof window.getComputedStyle === "function"
+        ? Number.parseFloat(window.getComputedStyle(collapseEl).transitionDuration || "0")
+        : 0;
+    if (collapseEl && transitionDuration > 0 && typeof collapseEl.addEventListener === "function") {
+      let settled = false;
+      let timerId: number | null = null;
+      const finish = () => {
+        if (settled) return;
+        settled = true;
+        if (timerId !== null && typeof window !== "undefined") window.clearTimeout(timerId);
+        collapseEl.removeEventListener("transitionend", onEnd);
+        applyFocus();
+      };
+      const onEnd = (event: Event) => {
+        if (event.target === collapseEl) finish();
+      };
+      collapseEl.addEventListener("transitionend", onEnd);
+      timerId = window.setTimeout(finish, Math.max(180, Math.ceil(transitionDuration * 1000) + 60));
+    } else if (typeof requestAnimationFrame === "function") {
+      requestAnimationFrame(applyFocus);
+    } else {
+      applyFocus();
+    }
+  } else {
+    applyFocus();
   }
   return true;
 }

@@ -24,6 +24,7 @@ import {
 import { ActionMenu } from "./action-menu.js";
 import { useUiBridge, useUiLocale } from "./bridge.js";
 import { ConfigSectionCard } from "./config-card.js";
+import { HelpTip } from "./help-tip.js";
 import { Button, ConfirmDialog, EmptyState, type NoticeTone, type StatusTone } from "./controls.js";
 import { usePaperToast } from "./paper-toast.js";
 import {
@@ -633,12 +634,19 @@ export function HarnessAccountsPanel({
   return (
     <div className="sp-ha-panel">
       <ConfigSectionCard
-        title={tr("shared.harnessAccounts.cardTitle", "官方账号池")}
+        title={
+          <span className="sp-field-label-row">
+            <span>{tr("shared.harnessAccounts.cardTitle", "官方账号池")}</span>
+            <HelpTip
+              fieldLabel={tr("shared.harnessAccounts.cardTitle", "官方账号池")}
+              content={tr(
+                "shared.tip.harnessAccounts.pool",
+                "按 #1 → #2 → #3 顺序优先选取有免费订阅额度的启用账号，免费窗口全满时再降级付费积分。",
+              )}
+            />
+          </span>
+        }
         count={orderedAccounts.length}
-        subtitle={tr(
-          "shared.harnessAccounts.poolCardSub",
-          "按 #1 → #2 → #3 顺序调度：新会话与空闲下一轮优先选取首个有免费订阅额度的启用账号，免费窗口全满时才降级付费积分。",
-        )}
         actions={
           <div className="sp-ha-head-actions">
             <Button

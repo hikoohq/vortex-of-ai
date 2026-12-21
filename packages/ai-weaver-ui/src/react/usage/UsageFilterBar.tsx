@@ -362,6 +362,7 @@ export function UsageFilterBar({
       <div className="sp-usage-filter-selects">
         {visibleFields.map((field) => {
           const item = fieldMeta[field];
+          const isEmptyFilter = item.options.length <= 1 && !item.value;
           return (
             <div className="sp-usage-filter-item" key={field}>
               <span className="sp-usage-filter-label">{item.label}</span>
@@ -370,6 +371,7 @@ export function UsageFilterBar({
                 ariaLabel={item.label}
                 value={item.value}
                 options={item.options}
+                disabled={isEmptyFilter}
                 searchable={item.options.length > 8}
                 onChange={item.onSelect}
               />

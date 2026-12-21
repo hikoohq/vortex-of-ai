@@ -314,6 +314,26 @@ describe("usage formatting helpers", () => {
 });
 
 describe("shared usage UI perspective rendering", () => {
+  it("disables an empty ledger filter and keeps available or selected filters editable", () => {
+    const renderFilter = (facets: UnifiedUsageFacets | null, model = "") => renderToStaticMarkup(
+      createElement(UsageFilterBar, {
+        perspective: "global",
+        fields: ["model"],
+        facets,
+        values: { workspace: "", member: "", identity: "", account: "", target: "", model },
+        onChange: () => {},
+        onClearAll: () => {},
+        chips: [],
+      }),
+    );
+    assert.match(renderFilter(null), /<button[^>]*\sdisabled=""/);
+    assert.doesNotMatch(renderFilter(null, "previous-model"), /<button[^>]*\sdisabled=""/);
+    assert.doesNotMatch(renderFilter({
+      workspaces: [], members: [], identities: [], accounts: [], targets: [],
+      models: ["available-model"], gateways: [], externalKeys: [],
+    }), /<button[^>]*\sdisabled=""/);
+  });
+
   it("renders equivalent API cost, subscription disclaimer, quota consumption strip, and row extra slot in account-pool perspective", () => {
     const prevLocale = i18n.get();
     try {
@@ -818,7 +838,7 @@ describe("shared usage UI perspective rendering", () => {
       );
       assert.ok(nativeHtml.includes('class="sp-usage-native-details"'), "native scan diagnostics must be collapsed inside <details>");
       assert.ok(!nativeHtml.includes("<details open"), "native scan details must be closed by default");
-      assert.ok(nativeHtml.includes("本地日志索引详情"));
+      assert.match(nativeHtml, /<summary\b[^>]*>.*本地日志索引详情.*<\/summary>/);
     } finally {
       i18n.set(prevLocale);
     }

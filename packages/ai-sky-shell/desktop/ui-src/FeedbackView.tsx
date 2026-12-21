@@ -1563,10 +1563,15 @@ export function FeedbackView({
               </span>
             </label>
             <p className="hikoo-fb-public-hint">
-              {tr(
-                "sky.feedback.publicIssueHint",
-                "公开 Issue 仅含工单号、分类、基础环境、服务端二次脱敏后的描述与脱敏外壳事件摘要，不包含截图、联系方式、插件清单与本机路径。",
-              )}
+              {includeDiagnostics
+                ? tr(
+                    "sky.feedback.publicIssueHint",
+                    "公开 Issue 仅含工单号、分类、基础环境、服务端二次脱敏后的描述与脱敏外壳事件摘要，不包含截图、联系方式、插件清单与本机路径。",
+                  )
+                : tr(
+                    "sky.feedback.publicIssueHintNoDiag",
+                    "公开 Issue 仅含工单号、分类、基础环境与服务端二次脱敏后的描述；已关闭诊断，不包含截图、联系方式、插件清单与本机路径。",
+                  )}
             </p>
             {!isOnline && (
               <p className="hikoo-fb-public-offline">

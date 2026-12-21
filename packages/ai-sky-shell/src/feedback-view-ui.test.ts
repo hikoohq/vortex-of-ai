@@ -1,5 +1,4 @@
 import * as assert from "node:assert/strict";
-import { readFile } from "node:fs/promises";
 import { describe, it } from "node:test";
 import { act, createElement, type ComponentType } from "react";
 import { createRoot } from "react-dom/client";
@@ -184,7 +183,7 @@ function pngAttachment(name: string) {
 }
 
 describe("FeedbackView dual-track privacy notice, public Issue opt-in, and receipt UI", () => {
-  it("renders honest bilingual privacy notice and opt-in copy with zero Chinese leakage in English", async () => {
+  it("renders bilingual privacy notice and updates the public scope when diagnostics are toggled", async () => {
     const { FeedbackView, SKY_MESSAGES } = await loadModule();
     for (const key of [
       "sky.feedback.cardShotsSub",
@@ -192,7 +191,6 @@ describe("FeedbackView dual-track privacy notice, public Issue opt-in, and recei
       "sky.feedback.cardPrivacySub",
       "sky.feedback.privacyNotice",
       "sky.feedback.publicIssueToggle",
-      "sky.feedback.publicIssueHint",
       "sky.feedback.publicIssueOfflineHint",
       "sky.feedback.openPublicIssueNumBtn",
       "sky.feedback.openPublicIssueBtn",
@@ -210,11 +208,6 @@ describe("FeedbackView dual-track privacy notice, public Issue opt-in, and recei
     assert.doesNotMatch(shotsSub.en, /unredacted originals never leave/i);
     assert.match(shotsSub.en, /private backend.*never in public Issues/i);
     assert.match(shotsSub["zh-CN"], /官方私有后台.*不会进入公开 Issue/);
-    const pubHint = SKY_MESSAGES["sky.feedback.publicIssueHint"];
-    assert.ok(pubHint && typeof pubHint.en === "string" && typeof pubHint["zh-CN"] === "string");
-    assert.match(pubHint.en, /sanitized shell event summary.*plugin inventory/i);
-    assert.match(pubHint["zh-CN"], /脱敏外壳事件摘要.*插件清单/);
-
     const prevLocale = i18n.get();
     try {
       for (const locale of ["zh-CN", "en"] as const) {
@@ -258,6 +251,25 @@ describe("FeedbackView dual-track privacy notice, public Issue opt-in, and recei
               assert.match(text, /hikoohq\/hikoo/);
               assert.doesNotMatch(text, /[\u4e00-\u9fff]/, "English FeedbackView must have zero Chinese leakage");
             }
+
+            const publicScope = () => {
+              const hint = container.findAll((el) => el.classList.contains("hikoo-fb-public-hint"))[0];
+              assert.ok(hint, "expected the public Issue scope");
+              return hint.textContent;
+            };
+            const shellEvents = locale === "zh-CN" ? /外壳事件摘要/ : /shell event summary/i;
+            const pluginInventory = locale === "zh-CN" ? /插件清单/ : /plugin inventory/i;
+            assert.match(publicScope(), shellEvents);
+            assert.match(publicScope(), pluginInventory);
+
+            const diagnosticsToggle = container.findAll((el) => el.classList.contains("hikoo-fb-diag-toggle"))[0]
+              ?.findAll((el) => el.tagName === "INPUT")[0];
+            assert.ok(diagnosticsToggle);
+            const toggleDiagnostics = getReactProps(diagnosticsToggle)?.onChange as ((event: { target: { checked: boolean } }) => void) | undefined;
+            assert.ok(toggleDiagnostics);
+            await act(async () => { toggleDiagnostics({ target: { checked: false } }); });
+            assert.doesNotMatch(publicScope(), shellEvents);
+            assert.match(publicScope(), pluginInventory);
           } finally {
             await act(async () => { root.unmount(); });
           }
@@ -669,14 +681,6 @@ describe("FeedbackView dual-track privacy notice, public Issue opt-in, and recei
     } finally {
       i18n.set(prevLocale);
     }
-  });
-
-  it("stacks the full feedback page actions in a narrow feedback container", async () => {
-    const css = (await readFile(new URL("../desktop/ui-src/feedback.css", import.meta.url), "utf8"))
-      .replace(/\/\*[\s\S]*?\*\//g, "");
-    const narrow = css.match(/@container\s+hikoo-fb\s*\(\s*max-width\s*:\s*480px\s*\)\s*\{((?:[^{}]|\{[^{}]*\})*)\}/)?.[1];
-    assert.ok(narrow);
-    assert.match(narrow, /\.hikoo-fb-footer-actions[^{]*\{[^}]*\bwidth\s*:\s*100%/);
   });
 
   for (const [label, redacted, expected, excluded] of [

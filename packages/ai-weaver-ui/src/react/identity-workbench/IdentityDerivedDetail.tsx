@@ -20,6 +20,7 @@ import {
   nativeHarnessAccountSubtitle,
 } from "../account-display.js";
 import { ActionMenu, type ActionMenuItem } from "../action-menu.js";
+import { AdvancedSection, type AdvancedSummaryItem } from "../advanced-section.js";
 import { AiContextIndicator } from "../ai-context-indicator.js";
 import { AvatarBadge } from "../avatar-badge.js";
 import { useUiBridge, useUiLocale } from "../bridge.js";
@@ -27,17 +28,15 @@ import {
   ConfigSectionCard,
   ConfigSubTabPanel,
   ConfigSubTabs,
-  CreateGuideBanner,
-  LockedPreviewGrid,
   PageSaveBar,
   usePageDraftState,
-  type LockedPreviewItem,
   type PageSaveBarDirtySection,
   type PageSaveValidationIssue,
 } from "../config-card.js";
 import { Button, Notice, StatusBadge } from "../controls.js";
 import { MarketCategoryList, UserTagEditor } from "../dual-tag-fields.js";
 import type { HarnessAdapterSummary, HarnessEntry } from "../harness-manager.js";
+import { HelpTip } from "../help-tip.js";
 import { Field, Select, focusFormField, type SelectOptionItem } from "../inputs.js";
 import { usePaperToast } from "../paper-toast.js";
 import { ResourceIdField } from "../resource-id-field.js";
@@ -1176,11 +1175,17 @@ export const IdentityDerivedDetail = memo(function IdentityDerivedDetail({
     });
   }, [draft.supplyMode, locale, matchedHarness, supplyDisabledReasons, supportsAccounts, supportsGateway]);
   const accountDisabledReason = supplyDisabledReasons.accountDisabledReason;
+  const gatewayDisabledReason = supplyDisabledReasons.gatewayDisabledReason;
+  const supplyDisabledHelp = [
+    matchedHarness && !supportsAccounts ? accountDisabledReason : undefined,
+    matchedHarness && !supportsGateway ? gatewayDisabledReason : undefined,
+  ]
+    .filter(Boolean)
+    .join(" ");
   const accountSharedHint = tr(
     "shared.identity.accountSharedHint",
     "官方账号归属父级引擎，同引擎下所有身份及本机入口共用。",
   );
-  const accountScopeHint = accountDisabledReason ?? accountSharedHint;
 
   const allToolTags = useMemo(() => {
     const set = new Set<string>();
@@ -1192,17 +1197,6 @@ export const IdentityDerivedDetail = memo(function IdentityDerivedDetail({
     }
     return [...set].sort();
   }, [tools]);
-
-  const lockedPreviewItems = useMemo<readonly LockedPreviewItem[]>(() => {
-    void locale;
-    return [
-      {
-        id: "launch",
-        title: tr("shared.identity.createLockLaunchTitle", "CLI 启动与独立浏览器"),
-        description: tr("shared.identity.createLockLaunchDesc", "创建保存后即可一键启动 CLI 工作台或打开隔离浏览器。"),
-      },
-    ];
-  }, [locale]);
 
   const toggleTool = (kind: IdentityToolSelection["kind"], id: string) => {
     onDraftChange((prev) => {
@@ -1547,17 +1541,46 @@ export const IdentityDerivedDetail = memo(function IdentityDerivedDetail({
     entranceDirtyHint,
   } = launchMeta;
 
+  const basicAdvSummary: AdvancedSummaryItem[] = [];
+  if (draft.avatar.trim()) {
+    basicAdvSummary.push({ key: "avatar", label: tr("shared.identity.advAvatar", "专属头像") });
+  }
+  if (draft.contextWindowTokens.trim()) {
+    basicAdvSummary.push({
+      key: "ctx",
+      label: tr("shared.identity.advCtx", "窗口 {value}", { value: draft.contextWindowTokens.trim() }),
+    });
+  }
+  if (draft.draftUserTags.length > 0) {
+    basicAdvSummary.push({
+      key: "tags",
+      label: tr("shared.identity.advTags", "{count} 标签", { count: draft.draftUserTags.length }),
+    });
+  }
+  const basicAdvHasError = validationIssues.some(
+    (issue) =>
+      issue.fieldId === `${idPrefix}-avatar` || issue.fieldId === `${idPrefix}-context-window`,
+  );
+
+  const createToolsSummary: AdvancedSummaryItem[] = [];
+  if (draft.tools.length > 0) {
+    createToolsSummary.push({
+      key: "tools",
+      label: tr("shared.identity.advToolsCount", "{count} 工具", { count: draft.tools.length }),
+    });
+  }
+  if (draft.systemPrompt.trim()) {
+    createToolsSummary.push({
+      key: "prompt",
+      label: tr("shared.identity.advPromptSet", "已设提示词"),
+    });
+  }
+
   const basicCard = (
     <ConfigSectionCard
       title={tr("shared.identity.secBasicTitle", "身份与覆写配置")}
-      subtitle={tr("shared.identity.secBasicSub", "留空字段默认继承父级基类；仅需填写相对基类覆写的项。")}
-      dirty={creating ? false : basicDirty}
+      dirty={creating ? false : basicDirty || userTagsDirty}
     >
-      {creating && (
-        <CreateGuideBanner>
-          {tr("shared.identity.createGuide", "选择父级基类 Harness，并按需覆写独立账号、模型网关、模型参数或工具组合。")}
-        </CreateGuideBanner>
-      )}
       <div className="sp-form">
         <div className="sp-form-row">
           <Field
@@ -1586,22 +1609,8 @@ export const IdentityDerivedDetail = memo(function IdentityDerivedDetail({
             resetKey={creating ? `create-${createSessionKey}` : `edit-${selected?.ref.identity ?? ""}`}
             reserveMessageSlot={creating ? 2 : false}
             placeholder="frontend-architect"
-            hint={
-              creating
-                ? tr("shared.identity.fieldIdHint", "仅支持小写字母、数字和连字符 -，创建后不可更改。")
-                : undefined
-            }
           />
         </div>
-
-        <SharedAvatarField
-          id={`${idPrefix}-avatar`}
-          value={draft.avatar}
-          displayName={draft.name.trim() || displayName}
-          tone="seal"
-          onChange={(avatar) => onDraftChange((prev) => ({ ...prev, avatar }))}
-          onUploadingChange={setAvatarUploading}
-        />
 
         <Field
           label={tr("shared.identity.fieldParentBase", "父级基类 Harness")}
@@ -1669,7 +1678,18 @@ export const IdentityDerivedDetail = memo(function IdentityDerivedDetail({
               }
             />
           )}
-          <Field label={tr("shared.identity.fieldSupply", "账号与模型供给方式")} htmlFor={`${idPrefix}-supply-native`}>
+          <Field
+            label={tr("shared.identity.fieldSupply", "账号与模型供给方式")}
+            htmlFor={`${idPrefix}-supply-native`}
+            helpTip={
+              supplyDisabledHelp ? (
+                <HelpTip
+                  fieldLabel={tr("shared.identity.fieldSupply", "账号与模型供给方式")}
+                  content={supplyDisabledHelp}
+                />
+              ) : undefined
+            }
+          >
             <PaperSegmented<IdentitySupplyMode>
               idPrefix={`${idPrefix}-supply`}
               fullWidth
@@ -1689,19 +1709,20 @@ export const IdentityDerivedDetail = memo(function IdentityDerivedDetail({
             />
           </Field>
 
-          {draft.supplyMode === "native" && (
-            <div className="sp-idw-supply-row">
-              <span className="sp-field-hint">
-                {tr("shared.identity.supplyNativeHint", "直接沿用父级基类的本机原生登录态与订阅额度。")}
-              </span>
-            </div>
-          )}
-
           {draft.supplyMode === "account" && (
             <>
               <Field
                 label={tr("shared.identity.accountModeLabel", "官方账号调度方式")}
                 htmlFor={`${idPrefix}-account-mode-pool`}
+                helpTip={
+                  <HelpTip
+                    fieldLabel={tr("shared.identity.accountModeLabel", "官方账号调度方式")}
+                    content={tr(
+                      "shared.tip.identity.accountPool",
+                      "顺序池按优先级自动选取首个有免费额度的账号（活跃对话不中断）；官方账号归属父级引擎，同引擎下所有身份共用。",
+                    )}
+                  />
+                }
               >
                 <PaperSegmented<OfficialAccountMode>
                   idPrefix={`${idPrefix}-account-mode`}
@@ -1794,24 +1815,18 @@ export const IdentityDerivedDetail = memo(function IdentityDerivedDetail({
                       </Button>
                     </div>
                   </div>
-                  <p className="sp-field-hint sp-idw-pool-card-desc">
-                    {accountDisabledReason ??
-                      (accountPoolView?.decision.fallbackUsed && accountPoolView.activeAccount
-                        ? tr(
-                            "shared.identity.accountPoolPaidHint",
-                            "免费订阅窗口均已满，当前正使用 #{rank} {name} 的付费积分兜底。",
-                            {
-                              rank: accountPoolView.activeAccount.rank || 1,
-                              name: formatHarnessAccountDisplayLabel(accountPoolView.activeAccount),
-                            },
-                          )
-                        : tr(
-                            "shared.identity.accountPoolDesc",
-                            "新会话与空闲后的下一轮将自动按顺序池选取首个有免费订阅额度的账号；活跃运行中的对话绝不中断。",
-                          ))}
-                  </p>
-                  {!accountDisabledReason && (
-                    <p className="sp-field-hint sp-idw-pool-card-desc">{accountSharedHint}</p>
+                  {(accountDisabledReason || (accountPoolView?.decision.fallbackUsed && accountPoolView.activeAccount)) && (
+                    <p className="sp-field-hint sp-idw-pool-card-desc">
+                      {accountDisabledReason ??
+                        tr(
+                          "shared.identity.accountPoolPaidHint",
+                          "免费订阅窗口均已满，当前正使用 #{rank} {name} 的付费积分兜底。",
+                          {
+                            rank: accountPoolView!.activeAccount!.rank || 1,
+                            name: formatHarnessAccountDisplayLabel(accountPoolView!.activeAccount!),
+                          },
+                        )}
+                    </p>
                   )}
                 </div>
               ) : (
@@ -1819,10 +1834,16 @@ export const IdentityDerivedDetail = memo(function IdentityDerivedDetail({
                   <Field
                     className="sp-idw-account-field"
                     label={tr("shared.identity.fieldAccount", "绑定官方账号")}
+                    helpTip={
+                      <HelpTip
+                        fieldLabel={tr("shared.identity.fieldAccount", "绑定官方账号")}
+                        content={accountSharedHint}
+                      />
+                    }
                     htmlFor={`${idPrefix}-account`}
                     messageId={`${idPrefix}-account-msg`}
                     reserveMessageSlot={2}
-                    hint={accountScopeHint}
+                    hint={accountDisabledReason}
                     error={accountFieldError}
                   >
                     <div className="sp-idw-inline-row">
@@ -1897,12 +1918,13 @@ export const IdentityDerivedDetail = memo(function IdentityDerivedDetail({
                         )}
                       </div>
                       {selectedAccount.isNative === true && (
-                        <p className="sp-field-hint sp-idw-account-card-note">
-                          {tr(
-                            "shared.harnessAccounts.nativeReadonlyNote",
-                            "内置只读槽位：本机原生登录态由本机 CLI 直接管理，Hikoo 仅只读复用，不会删除、改名或退出该登录态；如需变更请直接在本机 CLI 中操作。",
+                        <HelpTip
+                          fieldLabel={nativeHarnessAccountBadgeLabel()}
+                          content={tr(
+                            "shared.tip.harnessAccounts.nativeReadonly",
+                            "本机原生登录态由本机 CLI 管理，Hikoo 仅只读复用；如需变更请直接在本机 CLI 中操作。",
                           )}
-                        </p>
+                        />
                       )}
                     </div>
                   )}
@@ -2107,72 +2129,98 @@ export const IdentityDerivedDetail = memo(function IdentityDerivedDetail({
           </div>
         )}
 
-        <ContextWindowOverrideField
-          id={`${idPrefix}-context-window`}
-          value={draft.contextWindowTokens}
-          onChange={(contextWindowTokens) => onDraftChange((prev) => ({ ...prev, contextWindowTokens }))}
-          capabilities={effectiveCapability}
-          supplyMode={draft.supplyMode}
-          inheritedTokens={inheritedContext?.tokens}
-          inheritedSource={inheritedContext?.source}
-        />
+        <AdvancedSection
+          title={tr("shared.identity.advTitle", "头像、上下文窗口与分类标签")}
+          summaryItems={basicAdvSummary}
+          dirty={userTagsDirty}
+          hasError={basicAdvHasError}
+        >
+          <SharedAvatarField
+            id={`${idPrefix}-avatar`}
+            value={draft.avatar}
+            displayName={draft.name.trim() || displayName}
+            tone="seal"
+            onChange={(avatar) => onDraftChange((prev) => ({ ...prev, avatar }))}
+            onUploadingChange={setAvatarUploading}
+          />
 
-        {creating && (
+          <ContextWindowOverrideField
+            id={`${idPrefix}-context-window`}
+            value={draft.contextWindowTokens}
+            onChange={(contextWindowTokens) => onDraftChange((prev) => ({ ...prev, contextWindowTokens }))}
+            capabilities={effectiveCapability}
+            supplyMode={draft.supplyMode}
+            inheritedTokens={inheritedContext?.tokens}
+            inheritedSource={inheritedContext?.source}
+          />
+
           <UserTagEditor
-            itemKey="new-derived-identity"
+            itemKey={creating || !selected ? "new-derived-identity" : identityRefKey(selected.ref)}
             userTags={draft.draftUserTags}
             suggestions={[...allTags]}
             onChange={(draftUserTags) => onDraftChange((prev) => ({ ...prev, draftUserTags }))}
           />
-        )}
+
+          {!creating && selected?.fromMarket && (
+            <MarketCategoryList
+              categories={readIdentityMarketCategories(selected)}
+              sourceLabel={formatMarketSourceLabel(selected.marketProvenance)}
+              version={selected.marketProvenance?.baseVersion}
+              hideWhenEmpty
+            />
+          )}
+        </AdvancedSection>
       </div>
     </ConfigSectionCard>
+  );
+
+  const toolsPromptBody = (
+    <div className="sp-form">
+      <IdentityToolPicker
+        idPrefix={idPrefix}
+        tools={tools}
+        selectedTools={draft.tools}
+        onToggleTool={toggleTool}
+      />
+
+      <IdentityMountedToolsList
+        idPrefix={`${idPrefix}-mounted`}
+        mountedTools={draft.tools}
+        tools={tools}
+        toolingConfigAvailable={toolingConfigAvailable}
+        onConfigureTool={setConfigToolTarget}
+        onRemoveTool={toggleTool}
+        onClearAllTools={handleClearAllTools}
+        onReplaceVariant={handleReplaceToolVariant}
+      />
+
+      <Field
+        label={
+          <>
+            {tr("shared.identity.fieldPrompt", "系统提示词（可选）")}
+            <AiContextIndicator />
+          </>
+        }
+        htmlFor={`${idPrefix}-prompt`}
+      >
+        <textarea
+          id={`${idPrefix}-prompt`}
+          className="sp-textarea sp-idw-prompt-area"
+          value={draft.systemPrompt}
+          placeholder={tr("shared.identity.promptPh", "输入该身份的行为规范、角色边界或工作偏好…")}
+          onChange={(event) => onDraftChange((prev) => ({ ...prev, systemPrompt: event.target.value }))}
+        />
+      </Field>
+    </div>
   );
 
   const toolsPromptCard = (
     <ConfigSectionCard
       title={tr("shared.identity.secToolsTitle", "工具组合与系统提示词覆写")}
       count={draft.tools.length}
-      subtitle={tr("shared.identity.secToolsSub", "为该派生身份挂载 Skill / MCP / 工具组合，并附加专属系统提示词。")}
       dirty={creating ? false : toolsPromptDirty}
     >
-      <div className="sp-form">
-        <IdentityToolPicker
-          idPrefix={idPrefix}
-          tools={tools}
-          selectedTools={draft.tools}
-          onToggleTool={toggleTool}
-        />
-
-        <IdentityMountedToolsList
-          idPrefix={`${idPrefix}-mounted`}
-          mountedTools={draft.tools}
-          tools={tools}
-          toolingConfigAvailable={toolingConfigAvailable}
-          onConfigureTool={setConfigToolTarget}
-          onRemoveTool={toggleTool}
-          onClearAllTools={handleClearAllTools}
-          onReplaceVariant={handleReplaceToolVariant}
-        />
-
-        <Field
-          label={
-            <>
-              {tr("shared.identity.fieldPrompt", "系统提示词（可选）")}
-              <AiContextIndicator />
-            </>
-          }
-          htmlFor={`${idPrefix}-prompt`}
-        >
-          <textarea
-            id={`${idPrefix}-prompt`}
-            className="sp-textarea sp-idw-prompt-area"
-            value={draft.systemPrompt}
-            placeholder={tr("shared.identity.promptPh", "输入该身份的行为规范、角色边界或工作偏好…")}
-            onChange={(event) => onDraftChange((prev) => ({ ...prev, systemPrompt: event.target.value }))}
-          />
-        </Field>
-      </div>
+      {toolsPromptBody}
     </ConfigSectionCard>
   );
 
@@ -2372,12 +2420,12 @@ export const IdentityDerivedDetail = memo(function IdentityDerivedDetail({
         {creating ? (
           <>
             {basicCard}
-            {toolsPromptCard}
-            <LockedPreviewGrid
-              items={lockedPreviewItems}
-              lockedLabel={tr("shared.identity.unlockAfterSave", "创建后解锁")}
-              ariaLabel={tr("shared.identity.unlockAfterSave", "创建后解锁")}
-            />
+            <AdvancedSection
+              title={tr("shared.identity.createToolsAdvTitle", "初始工具与提示词（选填）")}
+              summaryItems={createToolsSummary}
+            >
+              {toolsPromptBody}
+            </AdvancedSection>
           </>
         ) : (
           selected && (
@@ -2440,28 +2488,6 @@ export const IdentityDerivedDetail = memo(function IdentityDerivedDetail({
                   />
                 )}
                 {basicCard}
-                <ConfigSectionCard
-                  title={tr("shared.identity.secTagsTitle", "我的标签")}
-                  subtitle={tr("shared.identity.secTagsSubDraft", "私人标签仅本机生效，随底部「保存」一并落盘且绝不随分享外泄。")}
-                  dirty={userTagsDirty}
-                >
-                  <div className="sp-form">
-                    <UserTagEditor
-                      itemKey={identityRefKey(selected.ref)}
-                      userTags={draft.draftUserTags}
-                      suggestions={[...allTags]}
-                      onChange={(draftUserTags) => onDraftChange((prev) => ({ ...prev, draftUserTags }))}
-                    />
-                    {selected.fromMarket && (
-                      <MarketCategoryList
-                        categories={readIdentityMarketCategories(selected)}
-                        sourceLabel={formatMarketSourceLabel(selected.marketProvenance)}
-                        version={selected.marketProvenance?.baseVersion}
-                        hideWhenEmpty
-                      />
-                    )}
-                  </div>
-                </ConfigSectionCard>
               </ConfigSubTabPanel>
 
               <ConfigSubTabPanel id="toolsPrompt" activeValue={effectiveSubTab} idPrefix={`${idPrefix}-der-sub`}>
@@ -2470,8 +2496,15 @@ export const IdentityDerivedDetail = memo(function IdentityDerivedDetail({
 
               <ConfigSubTabPanel id="launch" activeValue={effectiveSubTab} idPrefix={`${idPrefix}-der-sub`}>
                 <ConfigSectionCard
-                  title={tr("shared.identity.secLaunchTitle", "启动交互环境与独立浏览器")}
-                  subtitle={launchMeta.subtitle}
+                  title={
+                    <span className="sp-field-label-row">
+                      <span>{tr("shared.identity.secLaunchTitle", "启动交互环境与独立浏览器")}</span>
+                      <HelpTip
+                        fieldLabel={tr("shared.identity.secLaunchTitle", "启动交互环境与独立浏览器")}
+                        content={launchMeta.subtitle}
+                      />
+                    </span>
+                  }
                 >
                   <div className="sp-idw-launch-actions">
                     <Button

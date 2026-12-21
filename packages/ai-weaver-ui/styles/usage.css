@@ -176,28 +176,72 @@
 
 .sp-usage-native-summary {
   cursor: pointer;
-  color: var(--sp-ink-3);
+  color: var(--sp-ink-2);
+  background: var(--sp-paper-raised);
+  border: 1px solid var(--sp-line-strong);
+  border-radius: 999px;
+  padding: 3px 10px 3px 8px;
+  font-size: var(--sp-text-data-tiny);
+  font-weight: 500;
+  line-height: 1.35;
   list-style: none;
   display: inline-flex;
   align-items: center;
-  gap: 4px;
+  gap: 5px;
+  user-select: none;
+  -webkit-user-select: none;
+  transition:
+    background-color var(--sp-dur-micro, 130ms) ease,
+    border-color var(--sp-dur-micro, 130ms) ease,
+    color var(--sp-dur-micro, 130ms) ease;
 }
 
 .sp-usage-native-summary::-webkit-details-marker {
   display: none;
 }
 
-.sp-usage-native-summary::before {
-  content: "▸";
-  font-size: 0.7em;
+.sp-usage-native-chevron {
+  width: 11px;
+  height: 11px;
+  flex: none;
+  color: var(--sp-ink-3);
+  transition: transform var(--sp-dur-micro, 130ms) var(--sp-ease-out-fast, ease-out);
 }
 
-.sp-usage-native-details[open] > .sp-usage-native-summary::before {
-  content: "▾";
+.sp-usage-native-details[open] > .sp-usage-native-summary {
+  border-color: color-mix(in srgb, var(--sp-action) 42%, var(--sp-line-strong));
+  background: var(--sp-action-soft);
+  color: var(--sp-action);
 }
 
-.sp-usage-native-summary:hover {
-  color: var(--sp-ink-2);
+.sp-usage-native-details[open] > .sp-usage-native-summary .sp-usage-native-chevron {
+  color: var(--sp-action);
+  transform: rotate(90deg);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .sp-usage-native-summary:hover {
+    border-color: color-mix(in srgb, var(--sp-action) 45%, var(--sp-line-strong));
+    background: var(--sp-hover);
+    color: var(--sp-ink);
+  }
+}
+
+.sp-usage-native-summary:focus-visible {
+  outline: 2px solid var(--sp-focus);
+  outline-offset: 2px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .sp-usage-native-summary,
+  .sp-usage-native-chevron {
+    transition: none;
+  }
+}
+
+:root[data-sp-reduced-motion="true"] .sp-usage-native-summary,
+:root[data-sp-reduced-motion="true"] .sp-usage-native-chevron {
+  transition: none;
 }
 
 .sp-usage-native-detail-body {

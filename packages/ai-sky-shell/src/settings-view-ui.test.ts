@@ -680,12 +680,17 @@ describe("SettingsView 5-tab categorization & deep-link compatibility", () => {
             "startupLanding",
             "sendShortcut",
             "busySendMode",
-            "chatImageLimit",
-            "quotaAutoRefresh",
             "defaultWorkspacesDir",
             "defaultTerminalApp",
+            "chatImageLimit",
+            "quotaAutoRefresh",
             "harnessFallback",
           ]);
+          const advanced = panels[0]!.findAll((el) => el.getAttribute("data-sp-advanced-closed") === "true")[0];
+          assert.ok(advanced, "general advanced settings start collapsed");
+          assert.deepEqual(advanced.findAll((el) => el.hasAttribute("data-setting-row")).map((el) =>
+            el.getAttribute("data-setting-row"),
+          ), ["chatImageLimit", "quotaAutoRefresh", "harnessFallback"]);
 
           // Explicit evaluationMode="enabled" restores the chat-to-eval distillation preference row.
           await act(async () => {
@@ -713,11 +718,11 @@ describe("SettingsView 5-tab categorization & deep-link compatibility", () => {
             "startupLanding",
             "sendShortcut",
             "busySendMode",
+            "defaultWorkspacesDir",
+            "defaultTerminalApp",
             "chatImageLimit",
             "showEvalDistillActions",
             "quotaAutoRefresh",
-            "defaultWorkspacesDir",
-            "defaultTerminalApp",
             "harnessFallback",
           ]);
           // Wave A Base 4: General tab hides idle PageSaveBar on clean load (dirty-only default) with 0 inline save/reset buttons
@@ -1770,6 +1775,17 @@ describe("SettingsView 5-tab categorization & deep-link compatibility", () => {
   it("#28/#62: rapid chatImageLimit clicks accumulate AND reverting while an earlier write is in flight queues a follow-up write", async () => {
     const { SettingsView } = await loadModule();
     const prev = i18n.get();
+    const openImageLimitSettings = async (container: FakeElement) => {
+      const section = container.findAll((el) => el.getAttribute("data-sp-advanced-closed") === "true" &&
+        el.findAll((row) => row.getAttribute("data-setting-row") === "chatImageLimit").length > 0,
+      )[0];
+      const trigger = section?.findAll((el) => el.tagName === "BUTTON" && el.getAttribute("aria-expanded") === "false")[0];
+      assert.ok(trigger, "expected the collapsed image limit settings");
+      const onClick = getReactProps(trigger).onClick;
+      assert.equal(typeof onClick, "function");
+      await act(async () => { (onClick as () => void)(); });
+      assert.equal(trigger.getAttribute("aria-expanded"), "true");
+    };
     try {
       i18n.set("zh-CN");
       await withFakeDom(async ({ container }) => {
@@ -1797,7 +1813,7 @@ describe("SettingsView 5-tab categorization & deep-link compatibility", () => {
             );
             await flushMicrotasks(8);
           });
-          assert.match(container.textContent, /即时生效.*默认工作区存放位置/);
+          await openImageLimitSettings(container);
           const incBtn = container.findAll((el) => el.tagName === "BUTTON" && el.getAttribute("aria-label") === "增加单条图片上限")[0];
           assert.ok(incBtn, "expected increment stepper button");
           const clickInc = () => {
@@ -1874,6 +1890,7 @@ describe("SettingsView 5-tab categorization & deep-link compatibility", () => {
             await flushMicrotasks(8);
           });
 
+          await openImageLimitSettings(container);
           const findPreset = (text: string) =>
             container.findAll((el) => el.tagName === "BUTTON" && el.textContent.trim() === text)[0];
           const clickBtn = (btn: FakeElement | undefined) => {

@@ -196,6 +196,9 @@ export function resolveDerivedSupplyDisabledReasons(input: {
     accountDisabledReason: !supportsAccounts
       ? tr("shared.identity.accountUnsupportedHint", "当前引擎不支持托管官方账号。")
       : undefined,
+    gatewayDisabledReason: !supportsGateway
+      ? tr("shared.identity.gatewayUnsupportedHint", "当前引擎不支持直挂网关模型组。")
+      : undefined,
   };
 }
 

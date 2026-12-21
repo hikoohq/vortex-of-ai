@@ -1014,7 +1014,8 @@ describe("useAutoQuotaRefresh, preferencesReady, and QuotaAutoRefreshSettingRow"
           const row = container.findAll((el) => el.getAttribute("data-setting-row") === "quotaAutoRefresh")[0];
           assert.ok(row, "expected quotaAutoRefresh setting row");
           assert.match(row.textContent, /自动刷新剩余额度/);
-          assert.match(row.textContent, /每 60 秒.*每 5 分钟/);
+          const help = row.findAll((el) => el.getAttribute("aria-label") === "自动刷新剩余额度说明")[0];
+          assert.ok(help, "expected the refresh timing help trigger");
           const input = row.findAll((el) => el.tagName === "INPUT")[0];
           assert.ok(input);
           assert.equal(input.checked, true);
@@ -1032,8 +1033,8 @@ describe("useAutoQuotaRefresh, preferencesReady, and QuotaAutoRefreshSettingRow"
             await bridge.setPreferences({ locale: "en", quotaAutoRefresh: true });
             await flushMicrotasks();
           });
-          assert.match(row.textContent, /Auto-Refresh Remaining Quota/);
-          assert.match(row.textContent, /60s.*5m/);
+          assert.match(row.textContent, /auto-refresh remaining quota/i);
+          assert.equal(help.getAttribute("aria-label"), "More info about Auto-Refresh Quota");
           assert.equal(input.checked, true);
 
           // StandaloneSettingsPanel includes row by default and omits when showQuotaAutoRefresh={false}

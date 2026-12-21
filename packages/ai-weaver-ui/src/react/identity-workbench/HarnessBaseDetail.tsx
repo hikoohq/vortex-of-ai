@@ -13,6 +13,7 @@ import {
 import { formatTargetDisplayLabel } from "../readable-label.js";
 import { tr } from "../../i18n.js";
 import { ActionMenu } from "../action-menu.js";
+import { AdvancedSection, type AdvancedSummaryItem } from "../advanced-section.js";
 import { resolveAccountEngineName } from "../account-auth-dialog.js";
 import { AvatarBadge } from "../avatar-badge.js";
 import { formatHikooHomeDisplay, useUiBridge, useUiEvent, useUiLocale } from "../bridge.js";
@@ -39,6 +40,7 @@ import {
 } from "../harness-detail.js";
 import { HarnessInstallGuideCard } from "../harness-install-guide.js";
 import type { HarnessAdapterSummary, HarnessEntry } from "../harness-manager.js";
+import { HelpTip } from "../help-tip.js";
 import { Field } from "../inputs.js";
 import { DetailBar, PropList } from "../layout.js";
 import { usePaperToast } from "../paper-toast.js";
@@ -686,62 +688,9 @@ export function HarnessBaseDetail({
           <form onSubmit={(event) => void handleSaveEdit(event)}>
             <ConfigSectionCard
               title={tr("shared.harness.cardTargetTitle", "执行目标与配置")}
-              subtitle={tr(
-                "shared.harness.cardTargetSub",
-                "可以修改显示名称或程序位置；修改程序位置后保存将一步生效并信任。",
-              )}
               dirty={installDirty || tagsDirty}
             >
-              <PropList
-                items={[
-                  {
-                    label: tr("shared.harness.filterTrust", "信任状态"),
-                    value: <StatusBadge tone={status.tone}>{status.label}</StatusBadge>,
-                  },
-                  status.key === "changed" && harness.previousTargetId && harness.previousTargetId !== harness.targetId
-                    ? {
-                        label: tr("shared.harness.fieldPreviousAdapter", "上次适配引擎"),
-                        value: formatTargetDisplayLabel(harness.previousTargetId),
-                      }
-                    : null,
-                  status.key === "changed" && harness.previousResolvedEntry
-                    ? {
-                        label: tr("shared.harness.fieldPreviousPath", "上次信任路径"),
-                        value: harness.previousResolvedEntry,
-                        mono: true,
-                      }
-                    : null,
-                  {
-                    label: tr("shared.harness.fieldResolvedPath", "解析真实路径"),
-                    value: harness.resolvedEntry,
-                    mono: true,
-                  },
-                  harness.digest
-                    ? {
-                        label: tr("shared.harness.fieldDigest", "目标摘要"),
-                        value: `${harness.digest.slice(0, 16)}…`,
-                        mono: true,
-                      }
-                    : null,
-                ]}
-              />
               <div className="sp-form">
-                <div className="sp-form-row">
-                  <HarnessReadonlyAdapterField
-                    id={`${idPrefix}-target`}
-                    targetId={harness.targetId}
-                    adapter={adapter}
-                  />
-                  <Field label={tr("shared.harness.fieldLabel", "显示名称（可选）")} htmlFor={`${idPrefix}-label`}>
-                    <input
-                      id={`${idPrefix}-label`}
-                      className="sp-input"
-                      value={formLabel}
-                      placeholder={tr("shared.harness.fieldLabelPlaceholder", "例如 Codex 本机")}
-                      onChange={(event) => pageDraft.patchDraft({ label: event.target.value })}
-                    />
-                  </Field>
-                </div>
                 {(() => {
                   const entryError =
                     formEntryPath.trim() && !isAbsoluteHarnessEntryPath(formEntryPath)
@@ -750,9 +699,16 @@ export function HarnessBaseDetail({
                   return (
                     <Field
                       label={tr("shared.harness.fieldEntryPath", "可执行入口路径")}
+                      helpTip={
+                        entryMeta.hint ? (
+                          <HelpTip
+                            fieldLabel={tr("shared.harness.fieldEntryPath", "可执行入口路径")}
+                            content={entryMeta.hint}
+                          />
+                        ) : undefined
+                      }
                       htmlFor={`${idPrefix}-entry`}
                       required
-                      hint={entryMeta.hint}
                       error={entryError}
                     >
                       <div className="sp-harness-file-row">
@@ -786,10 +742,6 @@ export function HarnessBaseDetail({
                   modelValue={formDefaultModel}
                   onModelChange={(nextModel) => pageDraft.patchDraft({ defaultModel: nextModel })}
                   modelPlaceholder={cmodelTr("shared.cmodel.baseNativeDefault", "留空跟随引擎原生默认")}
-                  modelHint={cmodelTr(
-                    "shared.cmodel.baseDefaultHint",
-                    "留空完全跟随引擎原生默认；显式设定后启动时强制传参，避免被外部配置劫持，未覆写的派生子身份（非网关）将自动继承。",
-                  )}
                   effortValue={formDefaultEffort}
                   onEffortChange={(nextEffort) => pageDraft.patchDraft({ defaultEffort: nextEffort })}
                   onPairChange={(nextModel, nextEffort) => {
@@ -803,11 +755,80 @@ export function HarnessBaseDetail({
                   loading={modelEffort.loading}
                   disabled={saving}
                 />
-                <UserTagEditor
-                  itemKey={`harness:${harness.id}`}
-                  userTags={formUserTags}
-                  onChange={(userTags) => pageDraft.patchDraft({ userTags })}
-                />
+                {(() => {
+                  const advSummary: AdvancedSummaryItem[] = [];
+                  if (formLabel.trim()) {
+                    advSummary.push({ key: "label", label: tr("shared.harness.advCustomLabel", "自定义名称") });
+                  }
+                  if (formUserTags.length > 0) {
+                    advSummary.push({
+                      key: "tags",
+                      label: tr("shared.identity.advTags", "{count} 标签", { count: formUserTags.length }),
+                    });
+                  }
+                  return (
+                    <AdvancedSection
+                      title={tr("shared.harness.advInstallTitle", "显示名称覆写、程序指纹与标签")}
+                      summaryItems={advSummary}
+                      dirty={tagsDirty}
+                    >
+                      <div className="sp-form-row">
+                        <HarnessReadonlyAdapterField
+                          id={`${idPrefix}-target`}
+                          targetId={harness.targetId}
+                          adapter={adapter}
+                        />
+                        <Field label={tr("shared.harness.fieldLabel", "显示名称（可选）")} htmlFor={`${idPrefix}-label`}>
+                          <input
+                            id={`${idPrefix}-label`}
+                            className="sp-input"
+                            value={formLabel}
+                            placeholder={tr("shared.harness.fieldLabelPlaceholder", "例如 Codex 本机")}
+                            onChange={(event) => pageDraft.patchDraft({ label: event.target.value })}
+                          />
+                        </Field>
+                      </div>
+                      <PropList
+                        items={[
+                          {
+                            label: tr("shared.harness.filterTrust", "信任状态"),
+                            value: <StatusBadge tone={status.tone}>{status.label}</StatusBadge>,
+                          },
+                          status.key === "changed" && harness.previousTargetId && harness.previousTargetId !== harness.targetId
+                            ? {
+                                label: tr("shared.harness.fieldPreviousAdapter", "上次适配引擎"),
+                                value: formatTargetDisplayLabel(harness.previousTargetId),
+                              }
+                            : null,
+                          status.key === "changed" && harness.previousResolvedEntry
+                            ? {
+                                label: tr("shared.harness.fieldPreviousPath", "上次信任路径"),
+                                value: harness.previousResolvedEntry,
+                                mono: true,
+                              }
+                            : null,
+                          {
+                            label: tr("shared.harness.fieldResolvedPath", "解析真实路径"),
+                            value: harness.resolvedEntry,
+                            mono: true,
+                          },
+                          harness.digest
+                            ? {
+                                label: tr("shared.harness.fieldDigest", "目标摘要"),
+                                value: `${harness.digest.slice(0, 16)}…`,
+                                mono: true,
+                              }
+                            : null,
+                        ]}
+                      />
+                      <UserTagEditor
+                        itemKey={`harness:${harness.id}`}
+                        userTags={formUserTags}
+                        onChange={(userTags) => pageDraft.patchDraft({ userTags })}
+                      />
+                    </AdvancedSection>
+                  );
+                })()}
               </div>
             </ConfigSectionCard>
           </form>
@@ -917,10 +938,6 @@ export function HarnessBaseDetail({
             <div data-desktop-login-card={harness.targetId}>
               <ConfigSectionCard
                 title={tr("shared.identity.desktopLoginTitle", "本机桌面端登录态")}
-                subtitle={tr(
-                  "shared.identity.desktopLoginSub",
-                  "桌面客户端由本机单实例统一托管登录态，无需单独建账号池，直接使用本机登录即可。",
-                )}
                 badge={<StatusBadge tone={desktopLoginMeta.tone}>{desktopLoginMeta.label}</StatusBadge>}
                 actions={
                   harness.available && status.key === "granted" && supportsDesktop ? (
@@ -1030,10 +1047,6 @@ export function HarnessBaseDetail({
             <div data-apikey-engine-card={harness.targetId}>
               <ConfigSectionCard
                 title={tr("shared.identity.apiKeyEngineTitle", "API Key 与模型网关模式")}
-                subtitle={tr(
-                  "shared.identity.apiKeyEngineSub",
-                  "该引擎由本机 API Key 配置或模型网关驱动，无需维护独立官方账号池。",
-                )}
                 badge={
                   <StatusBadge tone="ok" plain>
                     {tr("shared.identity.apiKeyEngineBadge", "API Key / 网关驱动")}
@@ -1093,10 +1106,6 @@ export function HarnessBaseDetail({
             title={tr("shared.harness.cardNativeTitle", "原生能力与只读共享")}
             count={nativeCount}
             dirty={nativeDirty}
-            subtitle={tr(
-              "shared.harness.cardNativeSub",
-              "只读挂载原生 Skills 与 MCP，原工具目录与配置始终原地不动、绝不改动。",
-            )}
             actions={
               <Button
                 size="small"
@@ -1110,19 +1119,25 @@ export function HarnessBaseDetail({
           >
             <div className="sp-harness-native-box">
               <div className="sp-harness-toggle-list">
-                <label className="sp-harness-toggle-row">
-                  <span className="sp-harness-toggle-copy">
-                    <strong>{tr("shared.harness.shareToggleTitle", "共享原生 Skills 与 MCP 到 Hikoo（跨引擎可用）")}</strong>
-                    <span className="sp-meta sp-harness-share-desc">
-                      {tr(
-                        "shared.harness.shareToggleDesc",
-                        "只读挂载本机已有 Skills 与 MCP 供多工具共用（索引位于当前数据目录 {hikooHome}），绝不改动或删除原工具文件。\n随时可在「身份」一键关闭（关闭仅断开关联，原工具目录 100% 完好）。",
-                        { hikooHome: formatHikooHomeDisplay(bridge?.hikooHome, bridge?.homeDir) },
-                      )}
-                    </span>
-                  </span>
-                  <span className="sp-harness-switch">
+                <div className="sp-harness-toggle-row">
+                  <div className="sp-harness-toggle-copy">
+                    <div className="sp-field-label-row">
+                      <label htmlFor={`${idPrefix}-share-native`}>
+                        <strong>{tr("shared.harness.shareToggleTitle", "共享原生 Skills 与 MCP 到 Hikoo（跨引擎可用）")}</strong>
+                      </label>
+                      <HelpTip
+                        fieldLabel={tr("shared.harness.shareToggleTitle", "共享原生 Skills 与 MCP 到 Hikoo（跨引擎可用）")}
+                        content={tr(
+                          "shared.tip.harness.nativeShare",
+                          "只读软链本机已有 Skills 与 MCP 供多工具共用（索引位于 {hikooHome}），绝不改动原工具文件，随时可关闭。",
+                          { hikooHome: formatHikooHomeDisplay(bridge?.hikooHome, bridge?.homeDir) },
+                        )}
+                      />
+                    </div>
+                  </div>
+                  <label className="sp-harness-switch" htmlFor={`${idPrefix}-share-native`}>
                     <input
+                      id={`${idPrefix}-share-native`}
                       type="checkbox"
                       role="switch"
                       checked={shareEnabled}
@@ -1130,26 +1145,34 @@ export function HarnessBaseDetail({
                       onChange={(event) => pageDraft.patchDraft({ shareNativeAssets: event.target.checked })}
                     />
                     <span className="sp-harness-switch-track" aria-hidden="true" />
-                  </span>
-                </label>
+                  </label>
+                </div>
 
-                <label className={`sp-harness-toggle-row${!supportsIsolation ? " is-disabled" : ""}`}>
-                  <span className="sp-harness-toggle-copy">
-                    <strong>{tr("shared.harness.extToggleTitle", "本机原生引擎直通原生插件与配置")}</strong>
-                    <span className="sp-meta">
-                      {supportsIsolation
-                        ? tr(
-                            "shared.harness.extToggleDesc",
-                            "开启时基类默认身份直接加载该引擎原生扩展；关闭则切隔离纯净模式（仅共享登录凭证）。",
-                          )
-                        : tr(
-                            "shared.harness.extToggleNoIso",
-                            "该桌面端引擎暂不支持单会话隔离；仍可开关上方的 Skills / MCP 跨引擎软链。",
-                          )}
-                    </span>
-                  </span>
-                  <span className="sp-harness-switch">
+                <div className={`sp-harness-toggle-row${!supportsIsolation ? " is-disabled" : ""}`}>
+                  <div className="sp-harness-toggle-copy">
+                    <div className="sp-field-label-row">
+                      <label htmlFor={`${idPrefix}-native-ext`}>
+                        <strong>{tr("shared.harness.extToggleTitle", "本机原生引擎直通原生插件与配置")}</strong>
+                      </label>
+                      <HelpTip
+                        fieldLabel={tr("shared.harness.extToggleTitle", "本机原生引擎直通原生插件与配置")}
+                        content={
+                          supportsIsolation
+                            ? tr(
+                                "shared.harness.extToggleDesc",
+                                "开启时基类默认身份直接加载该引擎原生扩展；关闭则切隔离纯净模式（仅共享登录凭证）。",
+                              )
+                            : tr(
+                                "shared.harness.extToggleNoIso",
+                                "该桌面端引擎暂不支持单会话隔离；仍可开关上方的 Skills / MCP 跨引擎软链。",
+                              )
+                        }
+                      />
+                    </div>
+                  </div>
+                  <label className="sp-harness-switch" htmlFor={`${idPrefix}-native-ext`}>
                     <input
+                      id={`${idPrefix}-native-ext`}
                       type="checkbox"
                       role="switch"
                       checked={supportsIsolation ? nativeExtEnabled : true}
@@ -1157,8 +1180,8 @@ export function HarnessBaseDetail({
                       onChange={(event) => pageDraft.patchDraft({ nativeExtensions: event.target.checked })}
                     />
                     <span className="sp-harness-switch-track" aria-hidden="true" />
-                  </span>
-                </label>
+                  </label>
+                </div>
               </div>
 
               {matchedNativeAssets?.warnings && matchedNativeAssets.warnings.length > 0 && (
@@ -1176,6 +1199,21 @@ export function HarnessBaseDetail({
                   {tr("shared.harness.nativeUnsupported", "当前适配器版本暂未声明原生资产扫描能力。")}
                 </p>
               ) : matchedNativeAssets ? (
+                <AdvancedSection
+                  title={tr("shared.harness.nativeAssetsAdvTitle", "已扫描原生资产清单")}
+                  emptySummary={tr("shared.harness.nativeAssetsEmpty", "暂无资产")}
+                  summaryItems={[
+                    ...(matchedNativeAssets.skills.length > 0
+                      ? [{ key: "skills", label: `Skills ${matchedNativeAssets.skills.length}` }]
+                      : []),
+                    ...(matchedNativeAssets.mcps.length > 0
+                      ? [{ key: "mcps", label: `MCP ${matchedNativeAssets.mcps.length}` }]
+                      : []),
+                    ...(matchedNativeAssets.plugins.length > 0
+                      ? [{ key: "plugins", label: tr("shared.harness.advPlugins", "插件 {count}", { count: matchedNativeAssets.plugins.length }) }]
+                      : []),
+                  ]}
+                >
                 <div className="sp-harness-native-groups">
                   <div className="sp-harness-native-group">
                     <div className="sp-harness-native-group-head">
@@ -1259,6 +1297,7 @@ export function HarnessBaseDetail({
                     )}
                   </div>
                 </div>
+                </AdvancedSection>
               ) : null}
             </div>
           </ConfigSectionCard>
@@ -1266,8 +1305,15 @@ export function HarnessBaseDetail({
 
         <ConfigSubTabPanel id="launch" activeValue={subTab} idPrefix={`${idPrefix}-base-sub`}>
           <ConfigSectionCard
-            title={tr("shared.identity.baseLaunchTitle", "启动基类原生身份")}
-            subtitle={baseLaunchCopy.subtitle}
+            title={
+              <span className="sp-field-label-row">
+                <span>{tr("shared.identity.baseLaunchTitle", "启动基类原生身份")}</span>
+                <HelpTip
+                  fieldLabel={tr("shared.identity.baseLaunchTitle", "启动基类原生身份")}
+                  content={baseLaunchCopy.subtitle}
+                />
+              </span>
+            }
           >
             <div className="sp-idw-launch-actions">
               <Button

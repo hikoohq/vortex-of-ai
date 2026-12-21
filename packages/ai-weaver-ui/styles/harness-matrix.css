@@ -134,6 +134,62 @@
   white-space: nowrap;
 }
 
+.sp-hm-scroll-hint {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 999px;
+  border: 1px solid color-mix(in srgb, var(--sp-action) 35%, var(--sp-line-strong));
+  background: var(--sp-action-soft);
+  color: var(--sp-action);
+  font-size: var(--sp-text-data-tiny);
+  font-weight: 500;
+  line-height: 1.35;
+  white-space: nowrap;
+  cursor: pointer;
+  transition:
+    background-color 140ms ease,
+    border-color 140ms ease;
+}
+
+.sp-hm-scroll-hint:focus-visible {
+  outline: 2px solid var(--sp-focus);
+  outline-offset: 2px;
+}
+
+.sp-hm-table-frame {
+  position: relative;
+  display: flex;
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 0;
+}
+
+.sp-hm-table-frame::after {
+  content: "";
+  position: absolute;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  width: 28px;
+  pointer-events: none;
+  z-index: 6;
+  opacity: 0;
+  background: linear-gradient(
+    to left,
+    color-mix(in srgb, var(--sp-paper-deep) 92%, transparent) 0%,
+    color-mix(in srgb, var(--sp-paper) 65%, transparent) 45%,
+    transparent 100%
+  );
+  box-shadow: inset -6px 0 10px -8px color-mix(in srgb, var(--sp-ink) 32%, transparent);
+  transition: opacity 160ms ease;
+}
+
+.sp-hm-table-frame[data-scroll-right="true"]::after {
+  opacity: 1;
+}
+
 .sp-hm-table-viewport {
   position: relative;
   flex: 1 1 auto;
@@ -142,6 +198,13 @@
   overflow: auto;
   background: var(--sp-paper);
   overscroll-behavior: contain;
+}
+
+.sp-hm-table-frame[data-scroll-left="true"] .sp-hm-table thead th.sp-hm-col-engine,
+.sp-hm-table-frame[data-scroll-left="true"] .sp-hm-table tbody th.sp-hm-col-engine {
+  box-shadow:
+    inset -1px 0 0 var(--sp-line-strong),
+    6px 0 12px -8px color-mix(in srgb, var(--sp-ink) 28%, transparent);
 }
 
 .sp-hm-empty {
@@ -153,7 +216,7 @@
 
 .sp-hm-table {
   width: 100%;
-  min-width: 920px;
+  min-width: 840px;
   border-collapse: separate;
   border-spacing: 0;
   font-size: var(--sp-text-data);
@@ -235,32 +298,32 @@
 }
 
 .sp-hm-col-engine {
-  min-width: 244px;
-  max-width: 296px;
+  min-width: 216px;
+  max-width: 272px;
 }
 
 .sp-hm-col-scenario {
-  min-width: 170px;
+  min-width: 148px;
 }
 
 .sp-hm-col-gateway {
-  min-width: 162px;
+  min-width: 144px;
 }
 
 .sp-hm-col-model {
-  min-width: 102px;
+  min-width: 92px;
 }
 
 .sp-hm-col-compact {
-  min-width: 84px;
+  min-width: 78px;
 }
 
 .sp-hm-col-skill {
-  min-width: 96px;
+  min-width: 86px;
 }
 
 .sp-hm-col-usage {
-  min-width: 112px;
+  min-width: 104px;
 }
 
 .sp-hm-engine-cell {
@@ -543,7 +606,9 @@
 @media (prefers-reduced-motion: reduce) {
   .sp-hm-table tbody th,
   .sp-hm-table tbody td,
-  .sp-hm-engine-link {
+  .sp-hm-engine-link,
+  .sp-hm-scroll-hint,
+  .sp-hm-table-frame::after {
     transition: none;
   }
 
@@ -554,7 +619,9 @@
 
 :root[data-sp-reduced-motion="true"] .sp-hm-table tbody th,
 :root[data-sp-reduced-motion="true"] .sp-hm-table tbody td,
-:root[data-sp-reduced-motion="true"] .sp-hm-engine-link {
+:root[data-sp-reduced-motion="true"] .sp-hm-engine-link,
+:root[data-sp-reduced-motion="true"] .sp-hm-scroll-hint,
+:root[data-sp-reduced-motion="true"] .sp-hm-table-frame::after {
   transition: none;
 }
 

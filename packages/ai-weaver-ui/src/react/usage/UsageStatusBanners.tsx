@@ -137,6 +137,18 @@ export function UsageNativeMetaStrip({
           }}
         >
           <summary className="sp-usage-native-summary" title={detailText}>
+            <svg
+              className="sp-usage-native-chevron"
+              viewBox="0 0 16 16"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="1.75"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+              aria-hidden="true"
+            >
+              <path d="M6 3.5L10.5 8L6 12.5" />
+            </svg>
             <span>{tr("shared.usage.nativeDiagLabel", "本地日志索引详情")}</span>
           </summary>
           <span className="sp-usage-native-detail-body sp-mono">{detailText}</span>

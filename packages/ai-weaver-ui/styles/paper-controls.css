@@ -349,6 +349,43 @@
   overflow-wrap: anywhere;
 }
 
+.paper-settings-heading-row {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 2px;
+  min-width: 0;
+}
+
+.paper-settings fieldset.paper-settings-options-inline {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px 20px;
+}
+
+.paper-settings fieldset.paper-settings-options-inline > .paper-settings-status,
+.paper-settings fieldset.paper-settings-options-inline > .sp-settings-sound-actions {
+  flex: 1 0 100%;
+}
+
+.paper-settings > .sp-adv {
+  margin-top: var(--sp-page-head-gap, 16px);
+}
+
+.paper-settings .sp-adv-body .paper-settings-row {
+  padding-bottom: 12px;
+}
+
+.paper-settings .sp-adv-body .paper-settings-row + .paper-settings-row {
+  margin-top: 0;
+}
+
+.paper-settings .sp-adv-body .paper-settings-row:last-child {
+  padding-bottom: 0;
+  border-bottom: 0;
+}
+
 .paper-settings fieldset {
   display: grid;
   grid-template-columns: minmax(0, 1fr);

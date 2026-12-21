@@ -67,6 +67,8 @@ export * from "./surface-scope.js";
 export * from "./keep-alive.js";
 export * from "./ai-context-indicator.js";
 export * from "./config-card.js";
+export * from "./help-tip.js";
+export * from "./advanced-section.js";
 export { sound, type StudySoundCue } from "../sound.js";
 export * from "./market-model.js";
 export * from "./market-catalog-list.js";

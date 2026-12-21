@@ -11,6 +11,11 @@ import { IdentityDerivedDetail } from "./identity-workbench/IdentityDerivedDetai
 import { IdentityTreeSidebar } from "./identity-workbench/IdentityTreeSidebar.js";
 import { PermissionModeField } from "./identity-workbench/PermissionModeField.js";
 import {
+  buildDerivedSupplyOptions,
+  resolveDerivedSupplyDisabledReasons,
+  resolveHarnessProbeStatus,
+} from "./identity-workbench/harness-probe-status.js";
+import {
   buildDerivedIdentitySaveRequest,
   buildIdentityCreateDocument,
   buildIdentityFullDocument,
@@ -108,6 +113,22 @@ function makeDerived(
 }
 
 describe("IdentityWorkbench pure model", () => {
+  it("explains why a healthy parent engine cannot connect directly to a gateway", () => {
+    const harness = makeHarness("legacy");
+    const probeStatus = resolveHarnessProbeStatus({ harness });
+    for (const supportsGateway of [false, true]) {
+      const reasons = resolveDerivedSupplyDisabledReasons({ harness, probeStatus, supportsAccounts: true, supportsGateway });
+      const gateway = buildDerivedSupplyOptions({
+        matchedHarness: harness, draftSupplyMode: "native", supportsAccounts: true, supportsGateway, reasons,
+      }).find((option) => option.value === "gateway");
+      assert.ok(gateway);
+      assert.equal(gateway.disabled, !supportsGateway);
+      assert.equal(gateway.title, supportsGateway ? undefined : tr(
+        "shared.identity.gatewayUnsupportedHint", "当前引擎不支持直挂网关模型组。",
+      ));
+    }
+  });
+
   it("groups derived identities under base harnesses and isolates missing-base orphans", () => {
     const harnesses = [makeHarness("claude", "claude-code-cli", "Claude Code"), makeHarness("codex", "codex-cli", "Codex")];
     const identities = [
@@ -1788,10 +1809,11 @@ describe("IdentityTreeSidebar derived override chips (#287)", () => {
         i18n.set(locale);
         const needHarnessText = tr("shared.identity.accountNeedHarnessHint", "");
         const unsupportedText = tr("shared.identity.accountUnsupportedHint", "");
-        const sharedText = tr("shared.identity.accountSharedHint", "");
+        const routingLabel = tr("shared.identity.accountModeLabel", "");
+        const routingHelpLabel = tr("shared.helpTip.ariaNamed", "", { field: routingLabel });
         assert.ok(needHarnessText.length > 0);
         assert.ok(unsupportedText.length > 0);
-        assert.ok(sharedText.length > 0);
+        assert.ok(routingLabel.length > 0 && routingHelpLabel.length > 0);
 
         for (const pool of [true, false]) {
           const noHarnessHtml = renderDetail("", pool);
@@ -1803,7 +1825,7 @@ describe("IdentityTreeSidebar derived override chips (#287)", () => {
           assert.ok(unsupportedHtml.includes(`title="${unsupportedText}"`));
 
           const supportedHtml = renderDetail("codex", pool);
-          assert.ok(supportedHtml.includes(sharedText));
+          assert.ok(supportedHtml.includes(`aria-label="${routingHelpLabel}"`));
           assert.equal(supportedHtml.includes(needHarnessText), false);
           assert.equal(supportedHtml.includes(`title="${unsupportedText}"`), false);
         }

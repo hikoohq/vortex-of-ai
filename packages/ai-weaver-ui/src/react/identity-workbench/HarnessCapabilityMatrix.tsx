@@ -1,7 +1,8 @@
-import { useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { tr } from "../../i18n.js";
 import { useUiLocale } from "../bridge.js";
 import { Button, EmptyState, StatusBadge } from "../controls.js";
+import { HelpTip } from "../help-tip.js";
 import { SearchInput } from "../inputs.js";
 import { PaperSegmented, type PaperSegmentedOption } from "../sliding-indicator.js";
 import type { HarnessEntry } from "../harness-manager.js";
@@ -60,6 +61,22 @@ export function HarnessCapabilityMatrix({
   const locale = useUiLocale();
   const [preset, setPreset] = useState<MatrixFilterPreset>("all");
   const [query, setQuery] = useState("");
+  const viewportRef = useRef<HTMLDivElement | null>(null);
+  const [scrollState, setScrollState] = useState<{ canLeft: boolean; canRight: boolean }>({
+    canLeft: false,
+    canRight: false,
+  });
+
+  const syncScrollIndicators = useCallback(() => {
+    const el = viewportRef.current;
+    if (!el) return;
+    const maxScroll = el.scrollWidth - el.clientWidth;
+    const canLeft = maxScroll > 2 && el.scrollLeft > 2;
+    const canRight = maxScroll > 2 && el.scrollLeft < maxScroll - 2;
+    setScrollState((prev) =>
+      prev.canLeft === canLeft && prev.canRight === canRight ? prev : { canLeft, canRight },
+    );
+  }, []);
 
   useEffect(() => {
     if (!onClose) return;
@@ -83,6 +100,21 @@ export function HarnessCapabilityMatrix({
     () => filterHarnessMatrixRows(allRows, preset, query),
     [allRows, preset, query],
   );
+
+  useEffect(() => {
+    const el = viewportRef.current;
+    if (!el) return;
+    syncScrollIndicators();
+    const raf = typeof requestAnimationFrame === "function" ? requestAnimationFrame(syncScrollIndicators) : 0;
+    const ro = typeof ResizeObserver === "function" ? new ResizeObserver(() => syncScrollIndicators()) : null;
+    ro?.observe(el);
+    window.addEventListener("resize", syncScrollIndicators);
+    return () => {
+      if (raf && typeof cancelAnimationFrame === "function") cancelAnimationFrame(raf);
+      ro?.disconnect();
+      window.removeEventListener("resize", syncScrollIndicators);
+    };
+  }, [syncScrollIndicators, visibleRows.length, locale]);
 
   const filterOptions = useMemo<readonly PaperSegmentedOption<MatrixFilterPreset>[]>(
     () => [
@@ -127,16 +159,17 @@ export function HarnessCapabilityMatrix({
               </Button>
             )}
             <h2 className="sp-hm-title">{tr("shared.matrix.title", "AI 引擎能力支持一览")}</h2>
+            <HelpTip
+              fieldLabel={tr("shared.matrix.title", "AI 引擎能力支持一览")}
+              content={tr(
+                "shared.matrix.subtitle",
+                "数据实时来自已加载的 Harness 适配器能力声明与本机登记状态，如实区分主力 GA、公测 Beta、桌面派发/无头与网关接入方式。",
+              )}
+            />
             <span className="sp-hm-count" aria-label={tr("shared.matrix.countAria", "共 {count} 家引擎", { count: summary.total })}>
               {summary.total}
             </span>
           </div>
-          <p className="sp-hm-subtitle">
-            {tr(
-              "shared.matrix.subtitle",
-              "数据实时来自已加载的 Harness 适配器能力声明与本机登记状态，如实区分主力 GA、公测 Beta、桌面派发/无头与网关接入方式。",
-            )}
-          </p>
         </div>
         <div className="sp-hm-head-actions">
           {onScanHarness && (
@@ -170,10 +203,32 @@ export function HarnessCapabilityMatrix({
               total: summary.total,
             })}
           </span>
+          {scrollState.canRight && (
+            <button
+              type="button"
+              className="sp-hm-scroll-hint"
+              onClick={() => {
+                const el = viewportRef.current;
+                if (!el) return;
+                el.scrollBy({ left: Math.max(220, Math.round(el.clientWidth * 0.55)), behavior: "smooth" });
+              }}
+            >
+              {tr("shared.matrix.scrollRightHint", "向右滚动查看用量与额度 →")}
+            </button>
+          )}
         </div>
       </div>
 
-      <div className="sp-hm-table-viewport">
+      <div
+        className="sp-hm-table-frame"
+        data-scroll-left={scrollState.canLeft ? "true" : undefined}
+        data-scroll-right={scrollState.canRight ? "true" : undefined}
+      >
+      <div
+        ref={viewportRef}
+        className="sp-hm-table-viewport"
+        onScroll={syncScrollIndicators}
+      >
         {loading && allRows.length === 0 ? (
           <div className="sp-hm-empty">
             <EmptyState
@@ -340,6 +395,7 @@ export function HarnessCapabilityMatrix({
             </tbody>
           </table>
         )}
+      </div>
       </div>
     </section>
   );

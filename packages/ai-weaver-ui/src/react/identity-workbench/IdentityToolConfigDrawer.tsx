@@ -9,6 +9,7 @@ import type {
 } from "@hikoo-core/ai-law-contracts";
 import { tr } from "../../i18n.js";
 import { useUiBridge, useUiLocale } from "../bridge.js";
+import { AdvancedSection } from "../advanced-section.js";
 import { Button, ConfirmDialog, EmptyState, Notice, StatusBadge } from "../controls.js";
 import { UserTagEditor } from "../dual-tag-fields.js";
 import { formatVortexError } from "../errors.js";
@@ -738,18 +739,18 @@ export function IdentityToolConfigDrawer({
           )}
         </section>
 
-        {/* P1 #1 & #3: Collapsible Advanced Connection Settings (collapsed by default on edit, expanded on readOnly) */}
-        <details
-          className="sp-idw-td-advanced"
-          data-mcp-advanced-settings=""
+        <AdvancedSection
+          title={tr("shared.identity.toolDrawer.advancedTitle", "连接设置（高级）")}
           open={advancedOpen}
-          onToggle={(e) => setAdvancedOpen((e.currentTarget as HTMLDetailsElement).open)}
+          onOpenChange={setAdvancedOpen}
+          summaryItems={[
+            { key: "transport", label: draft.transport.toUpperCase() },
+            ...(isStdio && draft.cwd.trim()
+              ? [{ key: "cwd", label: tr("shared.identity.toolDrawer.advCwd", "自定义目录") }]
+              : []),
+          ]}
         >
-          <summary className="sp-idw-td-advanced-summary">
-            <span>{tr("shared.identity.toolDrawer.advancedTitle", "连接设置（高级）")}</span>
-          </summary>
-
-          <div className="sp-form sp-idw-td-advanced-body">
+          <div className="sp-form sp-idw-td-advanced-body" data-mcp-advanced-settings="">
             {!readOnly && (
               <Notice
                 tone="info"
@@ -895,7 +896,7 @@ export function IdentityToolConfigDrawer({
               </div>
             )}
           </div>
-        </details>
+        </AdvancedSection>
       </>
     );
   };

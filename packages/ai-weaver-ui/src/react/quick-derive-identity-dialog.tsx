@@ -6,6 +6,7 @@ import { tr } from "../i18n.js";
 import { useUiBridge, useUiLocale } from "./bridge.js";
 import { Button } from "./controls.js";
 import { formatVortexError } from "./errors.js";
+import { HelpTip } from "./help-tip.js";
 import { Field, Select, focusFormField, type SelectOptionItem } from "./inputs.js";
 import { usePaperToast } from "./paper-toast.js";
 import { ResourceIdField } from "./resource-id-field.js";
@@ -232,6 +233,7 @@ export function QuickDeriveIdentityDialog({
     activeCapabilities?.supportedModelProtocols ??
     (activeTargetId ? catalog?.adapterProtocols?.[activeTargetId] : undefined);
   const supportsAccounts = activeCapabilities?.identityLogin !== false;
+  const supportsGateway = allowedProtocols === undefined || allowedProtocols.length > 0;
   const compatibleGateways = useMemo(() => {
     if (!catalog) return [];
     return allowedProtocols !== undefined
@@ -242,6 +244,22 @@ export function QuickDeriveIdentityDialog({
     () => (supportsAccounts ? (catalog?.accounts ?? []).filter((a) => !activeHarnessId || a.harnessId === activeHarnessId) : []),
     [catalog, activeHarnessId, supportsAccounts],
   );
+  const accountDisabledReason = !supportsAccounts
+    ? tr("shared.identity.accountUnsupportedHint", "当前引擎不支持托管官方账号。")
+    : matchingAccounts.length === 0
+      ? tr("shared.identity.noAccountsHint", "当前引擎尚未添加官方账号，可先在「身份」新增。")
+      : undefined;
+  const gatewayDisabledReason = !supportsGateway
+    ? tr("shared.identity.gatewayUnsupportedHint", "当前父级引擎暂不支持直挂模型网关。")
+    : compatibleGateways.length === 0
+      ? tr("shared.identity.noCompatibleGatewaysHint", "暂无兼容当前引擎协议的网关模型组。")
+      : undefined;
+  const supplyDisabledHelp = [
+    !supportsAccounts ? accountDisabledReason : undefined,
+    !supportsGateway ? gatewayDisabledReason : undefined,
+  ]
+    .filter(Boolean)
+    .join(" ");
   const existingIds = useMemo(() => new Set((catalog?.sources ?? []).map((s) => s.id)), [catalog]);
 
   useEffect(() => {
@@ -502,8 +520,38 @@ export function QuickDeriveIdentityDialog({
             resetKey={`qderive-${openSeq}`}
           />
         </div>
-        <Field label={tr("shared.identity.fieldSupply", "账号与模型供给")}>
-          <PaperSegmented size="small" ariaLabel={tr("shared.identity.fieldSupply", "账号与模型供给")} value={supply} onChange={(next) => { setSupply(next); }} options={[{ value: "native", label: tr("shared.identity.supplyNative", "本机原生") }, { value: "account", label: tr("shared.identity.supplyAccount", "官方账号"), disabled: matchingAccounts.length === 0 }, { value: "gateway", label: tr("shared.identity.supplyGateway", "网关模型组"), disabled: compatibleGateways.length === 0 }]} />
+        <Field
+          label={tr("shared.identity.fieldSupply", "账号与模型供给")}
+          helpTip={
+            supplyDisabledHelp ? (
+              <HelpTip
+                fieldLabel={tr("shared.identity.fieldSupply", "账号与模型供给")}
+                content={supplyDisabledHelp}
+              />
+            ) : undefined
+          }
+        >
+          <PaperSegmented
+            size="small"
+            ariaLabel={tr("shared.identity.fieldSupply", "账号与模型供给")}
+            value={supply}
+            onChange={(next) => { setSupply(next); }}
+            options={[
+              { value: "native", label: tr("shared.identity.supplyNative", "本机原生") },
+              {
+                value: "account",
+                label: tr("shared.identity.supplyAccount", "官方账号"),
+                disabled: matchingAccounts.length === 0,
+                title: matchingAccounts.length === 0 ? accountDisabledReason : undefined,
+              },
+              {
+                value: "gateway",
+                label: tr("shared.identity.supplyGateway", "网关模型组"),
+                disabled: compatibleGateways.length === 0,
+                title: compatibleGateways.length === 0 ? gatewayDisabledReason : undefined,
+              },
+            ]}
+          />
         </Field>
         {supply === "account" && (
           <Field

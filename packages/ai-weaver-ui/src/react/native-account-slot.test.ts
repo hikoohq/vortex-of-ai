@@ -512,13 +512,11 @@ describe("IdentityDerivedDetail native slot rendering", () => {
     );
   };
 
-  it("supports selecting the native slot as fixed account with badge, readonly note, and zero raw ID", () => {
+  it("supports selecting the native slot as fixed account with its badge and help affordance", () => {
     const html = withLocale("zh-CN", () => renderDetail({}, [native, managed]));
     assert.match(html, /本机原生/);
     assert.match(html, /data-tone="info"/);
-    assert.match(html, /内置只读槽位/);
-    assert.doesNotMatch(visibleStrings(html), /native-codex-cli/);
-    // Native detail subtitle uses the localized name and no raw ID is rendered.
+    assert.match(html, /aria-label="内置说明"/);
     assert.match(html, /Codex · 本机原生/);
     assert.doesNotMatch(visibleStrings(html), /native-codex-cli/);
     // Core specs resolve the fixed native slot to its localized name (not raw ID).
