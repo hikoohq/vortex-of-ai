@@ -1157,7 +1157,7 @@ describe("Wave 0 ai-weaver-ui systemic base fixes", () => {
     assert.doesNotMatch(gatewayOnlyHtml, /<button[^>]*disabled=""[^>]*data-action="refresh-all-quotas"/);
   });
 
-  it("#80 (docs/004re P1): HarnessManager 0-engine fallback page keeps a single Scan/Register CTA and removes 'Select a card on the left'", async () => {
+  it("#80: HarnessManager 0-engine fallback page keeps a single Scan/Register CTA and removes 'Select a card on the left'", async () => {
     const prev = i18n.get();
     try {
       for (const locale of ["zh-CN", "en"] as const) {
