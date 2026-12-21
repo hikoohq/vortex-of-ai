@@ -3,12 +3,16 @@ import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
+import { createElement } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
+import { i18n } from "../i18n.js";
 import {
   filterMarketItemsByBookmarks,
   parseMarketBookmarks,
   updateMarketBookmarkMap,
 } from "./market-bookmarks.js";
 import {
+  TagBookmarkBar,
   buildTagBookmarkOptions,
   partitionBookmarkTags,
   toggleBookmarkTagSelection,
@@ -75,5 +79,51 @@ describe("TagBookmarkBar helpers", () => {
       filterMarketItemsByBookmarks(items, cleared, ["效率"]).map((i) => i.id),
       ["skills/foo"],
     );
+  });
+
+  it("#135: keeps the right-side bookmark button visible with clear text even before an item is selected", () => {
+    const prev = i18n.get();
+    try {
+      i18n.set("zh-CN");
+      const unselectedZh = renderToStaticMarkup(
+        createElement(TagBookmarkBar, {
+          tags: [],
+          totalCount: 12,
+          activeTags: [],
+          onChangeActiveTags: () => {},
+          currentItem: null,
+        }),
+      );
+      assert.match(unselectedZh, /sp-tbm-star[^>]*disabled=""/);
+      assert.match(unselectedZh, /<span class="sp-tbm-star-label">收藏打标<\/span>/);
+      assert.match(unselectedZh, /请先选中一项资源后再收藏打标/);
+
+      const selectedZh = renderToStaticMarkup(
+        createElement(TagBookmarkBar, {
+          tags: [],
+          totalCount: 12,
+          activeTags: [],
+          onChangeActiveTags: () => {},
+          currentItem: { name: "示例模板", tags: [], onSave: () => {} },
+        }),
+      );
+      assert.doesNotMatch(selectedZh, /sp-tbm-star[^>]*disabled=/);
+      assert.match(selectedZh, /<span class="sp-tbm-star-label">收藏打标<\/span>/);
+
+      i18n.set("en");
+      const unselectedEn = renderToStaticMarkup(
+        createElement(TagBookmarkBar, {
+          tags: [],
+          totalCount: 12,
+          activeTags: [],
+          onChangeActiveTags: () => {},
+          currentItem: null,
+        }),
+      );
+      assert.match(unselectedEn, /<span class="sp-tbm-star-label">Bookmark<\/span>/);
+      assert.doesNotMatch(unselectedEn, /[\u4e00-\u9fff]/);
+    } finally {
+      i18n.set(prev);
+    }
   });
 });

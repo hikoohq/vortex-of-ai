@@ -242,12 +242,14 @@ export interface RectBoundsLike {
 
 /**
  * Computes scroll delta (px) needed so a focused input control stays clear above a newly revealed
- * sticky/fixed `PageSaveBar`. Returns `0` when there is no overlap.
+ * sticky/fixed `PageSaveBar`. Returns `0` when there is no overlap, and never scrolls the control's
+ * top edge past `viewportTop + marginPx` when `viewportTop` is provided.
  */
 export function computeSaveBarFocusOverlap(
   activeRect: RectBoundsLike | null | undefined,
   barRect: RectBoundsLike | null | undefined,
   marginPx = 16,
+  viewportTop?: number,
 ): number {
   if (!activeRect || !barRect) return 0;
   if (activeRect.width <= 0 || activeRect.height <= 0 || barRect.width <= 0 || barRect.height <= 0) {
@@ -258,7 +260,12 @@ export function computeSaveBarFocusOverlap(
   }
   const clearance = barRect.top - activeRect.bottom;
   if (clearance >= marginPx) return 0;
-  return Math.ceil(marginPx - clearance);
+  const rawDelta = Math.ceil(marginPx - clearance);
+  if (typeof viewportTop === "number" && Number.isFinite(viewportTop)) {
+    const maxSafeDelta = Math.max(0, Math.floor(activeRect.top - (viewportTop + marginPx)));
+    return Math.min(rawDelta, maxSafeDelta);
+  }
+  return rawDelta;
 }
 
 function isEditableFocusControl(el: Element | null): el is HTMLElement {
@@ -267,6 +274,126 @@ function isEditableFocusControl(el: Element | null): el is HTMLElement {
   const tag = htmlEl.tagName?.toUpperCase();
   if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return true;
   return Boolean(htmlEl.isContentEditable || htmlEl.getAttribute?.("contenteditable") === "true");
+}
+
+function measureTextareaCaretOffset(
+  textarea: HTMLTextAreaElement,
+  beforeCaret: string,
+  style: CSSStyleDeclaration | null,
+  lineHeight: number,
+  paddingTop: number,
+): { offsetTop: number; lineHeight: number } {
+  if (
+    style &&
+    textarea.clientWidth > 0 &&
+    typeof document !== "undefined" &&
+    typeof document.createElement === "function" &&
+    document.body
+  ) {
+    const mirror = document.createElement("div");
+    const marker = document.createElement("span");
+    try {
+      const ms = mirror.style;
+      ms.position = "fixed";
+      ms.visibility = "hidden";
+      ms.pointerEvents = "none";
+      ms.top = "-9999px";
+      ms.left = "-9999px";
+      ms.boxSizing = "border-box";
+      ms.width = `${textarea.clientWidth}px`;
+      ms.paddingTop = style.paddingTop;
+      ms.paddingRight = style.paddingRight;
+      ms.paddingBottom = style.paddingBottom;
+      ms.paddingLeft = style.paddingLeft;
+      ms.fontFamily = style.fontFamily;
+      ms.fontSize = style.fontSize;
+      ms.fontWeight = style.fontWeight;
+      ms.fontStyle = style.fontStyle;
+      ms.lineHeight = style.lineHeight;
+      ms.letterSpacing = style.letterSpacing;
+      ms.wordSpacing = style.wordSpacing;
+      ms.tabSize = style.tabSize;
+      ms.whiteSpace = "pre-wrap";
+      ms.overflowWrap = "break-word";
+      ms.wordBreak = style.wordBreak;
+      mirror.textContent = beforeCaret;
+      marker.textContent = "\u200b";
+      mirror.appendChild(marker);
+      document.body.appendChild(mirror);
+      if (marker.offsetHeight > 0) {
+        return { offsetTop: marker.offsetTop, lineHeight: Math.max(marker.offsetHeight, lineHeight) };
+      }
+    } finally {
+      mirror.remove?.();
+    }
+  }
+  const lineIndex = beforeCaret.split("\n").length - 1;
+  return { offsetTop: paddingTop + lineIndex * lineHeight, lineHeight };
+}
+
+function resolveEditableFocusRect(target: HTMLElement): RectBoundsLike {
+  const rect = target.getBoundingClientRect();
+  const tag = target.tagName?.toUpperCase();
+  if (tag === "TEXTAREA") {
+    const textarea = target as HTMLTextAreaElement;
+    const style =
+      typeof window !== "undefined" && typeof window.getComputedStyle === "function"
+        ? window.getComputedStyle(textarea)
+        : null;
+    const fontSize = Number.parseFloat(style?.fontSize ?? "") || 14;
+    const parsedLineHeight = Number.parseFloat(style?.lineHeight ?? "");
+    const baseLineHeight =
+      Number.isFinite(parsedLineHeight) && parsedLineHeight > 0 ? parsedLineHeight : Math.round(fontSize * 1.45);
+    const paddingTop = Number.parseFloat(style?.paddingTop ?? "") || 0;
+    const borderTop = Number.parseFloat(style?.borderTopWidth ?? "") || 0;
+    const value = typeof textarea.value === "string" ? textarea.value : "";
+    const caretIndex =
+      typeof textarea.selectionEnd === "number" && Number.isFinite(textarea.selectionEnd)
+        ? Math.max(0, Math.min(value.length, textarea.selectionEnd))
+        : value.length;
+    const { offsetTop, lineHeight } = measureTextareaCaretOffset(
+      textarea,
+      value.slice(0, caretIndex),
+      style,
+      baseLineHeight,
+      paddingTop,
+    );
+    const scrollTop =
+      typeof textarea.scrollTop === "number" && Number.isFinite(textarea.scrollTop) ? textarea.scrollTop : 0;
+    const maxTop = Math.max(rect.top, rect.bottom - lineHeight);
+    const caretTop = Math.min(Math.max(rect.top + borderTop + offsetTop - scrollTop, rect.top), maxTop);
+    const caretBottom = Math.min(rect.bottom, caretTop + lineHeight);
+    return {
+      left: rect.left,
+      right: rect.right,
+      width: rect.width,
+      top: caretTop,
+      bottom: caretBottom,
+      height: Math.max(1, caretBottom - caretTop),
+    };
+  }
+  if (
+    (target.isContentEditable || target.getAttribute?.("contenteditable") === "true") &&
+    typeof window !== "undefined" &&
+    typeof window.getSelection === "function"
+  ) {
+    const sel = window.getSelection();
+    if (sel && sel.rangeCount > 0) {
+      const range = sel.getRangeAt(0);
+      const caretRect = range.getClientRects?.()[0] ?? range.getBoundingClientRect?.();
+      if (caretRect && caretRect.height > 0 && caretRect.top >= rect.top && caretRect.bottom <= rect.bottom + 4) {
+        return {
+          left: rect.left,
+          right: rect.right,
+          width: rect.width,
+          top: caretRect.top,
+          bottom: caretRect.bottom,
+          height: caretRect.height,
+        };
+      }
+    }
+  }
+  return rect;
 }
 
 function findScrollableAncestor(el: HTMLElement): HTMLElement | null {
@@ -290,8 +417,9 @@ function findScrollableAncestor(el: HTMLElement): HTMLElement | null {
 }
 
 /**
- * Ensures the currently focused form control is not covered by a newly revealed `PageSaveBar`
- * by scrolling its nearest scrollable ancestor downward just enough to clear the bar.
+ * Ensures the currently focused form control (or active caret line inside a tall `<textarea>`)
+ * is not covered by a newly revealed `PageSaveBar` by scrolling its nearest scrollable ancestor
+ * downward just enough to clear the bar without pushing the caret out of the top viewport edge.
  */
 export function ensureFocusedControlAboveSaveBar(
   barEl: HTMLElement | null,
@@ -302,13 +430,18 @@ export function ensureFocusedControlAboveSaveBar(
   const target = activeEl ?? document.activeElement;
   if (!isEditableFocusControl(target)) return 0;
   if (barEl.contains(target)) return 0;
+  const scroller = findScrollableAncestor(target);
+  const visibleTop =
+    scroller && typeof scroller.getBoundingClientRect === "function"
+      ? Math.max(0, scroller.getBoundingClientRect().top)
+      : 0;
   const delta = computeSaveBarFocusOverlap(
-    target.getBoundingClientRect(),
+    resolveEditableFocusRect(target),
     barEl.getBoundingClientRect(),
     marginPx,
+    visibleTop,
   );
   if (delta <= 0) return 0;
-  const scroller = findScrollableAncestor(target);
   if (scroller) {
     if (typeof scroller.scrollBy === "function") scroller.scrollBy({ top: delta, behavior: "auto" });
     else scroller.scrollTop += delta;

@@ -163,6 +163,7 @@ export const SKY_MESSAGES: MessageBundle = {
   "sky.chrome.terminalExternalOpenTitle": { "zh-CN": "展开外部终端面板 (Ctrl+`)", en: "Open external terminal panel (Ctrl+`)" },
   "sky.chrome.frameBook": { "zh-CN": "书阁", en: "Book" },
   "sky.chrome.frameBorderless": { "zh-CN": "无边框", en: "Borderless" },
+  "sky.chrome.frameBorderlessOn": { "zh-CN": "无边框 · 已开", en: "Borderless · On" },
   "sky.chrome.frameBookAria": { "zh-CN": "切换回经典书阁边框模式", en: "Switch back to classic book frame" },
   "sky.chrome.frameBorderlessAria": { "zh-CN": "切换为简洁无边框高屏效模式", en: "Switch to borderless high-efficiency mode" },
   "sky.chrome.frameBookTitle": { "zh-CN": "切回经典书阁边框（可在「设置 → 外观与手感」随时调整）", en: "Switch back to classic book frame (also in Settings → Appearance & Feel)" },

@@ -156,7 +156,7 @@ describe("Wave A sky-shell catalog and top chrome behavior", () => {
     }
   });
 
-  it("keeps the Borderless button label constant across frame toggles and localizes all window chrome including theme aria-label in English", async () => {
+  it("#134: updates Borderless toggle label, active class, and aria-pressed across frame toggles and localizes all window chrome in English", async () => {
     const { useSkyChrome } = await loadModule();
     const prevLocale = i18n.get();
     try {
@@ -214,19 +214,28 @@ describe("Wave A sky-shell catalog and top chrome behavior", () => {
           });
           assert.equal(frameLabel.textContent, "无边框");
           assert.equal(frameBtn.getAttribute("aria-pressed"), "false");
+          assert.equal(frameBtn.classList.contains("is-active"), false);
 
           await act(async () => {
             root.render(createElement(ChromeHarness, { locale: "zh-CN", windowFrame: "borderless" }));
           });
-          assert.equal(frameLabel.textContent, "无边框", "borderless label must never morph to 书阁");
+          assert.equal(frameLabel.textContent, "无边框 · 已开");
           assert.equal(frameBtn.getAttribute("aria-pressed"), "true");
+          assert.equal(frameBtn.classList.contains("is-active"), true);
 
           i18n.set("en");
           await act(async () => {
-            root.render(createElement(ChromeHarness, { locale: "en", windowFrame: "borderless" }));
+            root.render(createElement(ChromeHarness, { locale: "en", windowFrame: "book" }));
           });
           assert.equal(frameLabel.textContent, "Borderless");
+          assert.equal(frameBtn.getAttribute("aria-pressed"), "false");
+
+          await act(async () => {
+            root.render(createElement(ChromeHarness, { locale: "en", windowFrame: "borderless" }));
+          });
+          assert.equal(frameLabel.textContent, "Borderless · On");
           assert.equal(frameBtn.getAttribute("aria-pressed"), "true");
+          assert.equal(frameBtn.classList.contains("is-active"), true);
           assert.doesNotMatch((document as unknown as { title: string }).title, /[\u4e00-\u9fff]/);
           assert.doesNotMatch(appEl.textContent, /[\u4e00-\u9fff]/);
           assert.doesNotMatch(pageEl.textContent, /[\u4e00-\u9fff]/);

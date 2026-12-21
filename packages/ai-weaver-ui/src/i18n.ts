@@ -56,6 +56,7 @@ export const DEFAULT_MESSAGES: MessageBundle = {
     en: "Select any market item, then click Bookmark on the right to pin quick-switch tags here",
   },
   "shared.tagBookmark.starTitle": { "zh-CN": "为「{name}」管理收藏标签", en: "Manage bookmark tags for “{name}”" },
+  "shared.tagBookmark.starDisabledTitle": { "zh-CN": "请先选中一项资源后再收藏打标", en: "Select an item first to bookmark and tag it" },
   "shared.tagBookmark.starredCount": { "zh-CN": "已收藏 · {count}", en: "Bookmarked · {count}" },
   "shared.tagBookmark.starBtn": { "zh-CN": "收藏打标", en: "Bookmark" },
   "shared.tagBookmark.popoverAria": { "zh-CN": "管理收藏标签", en: "Manage bookmark tags" },

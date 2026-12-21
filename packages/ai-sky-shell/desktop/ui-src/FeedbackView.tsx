@@ -48,6 +48,7 @@ export interface FeedbackDraftState {
   originLocked: boolean;
   description: string;
   contact: string;
+  rememberedContact?: string;
   attachments: FeedbackAttachmentItem[];
   includeDiagnostics: boolean;
   publishPublicIssue: boolean;
@@ -237,7 +238,10 @@ export function FeedbackView({
   const setShotNotice = useCallback(
     (message: string) => {
       const trimmed = message.trim();
-      if (!trimmed) return;
+      if (!trimmed) {
+        toast.dismiss("feedback-shot-notice");
+        return;
+      }
       toast.push({ id: "feedback-shot-notice", tone: "warn", text: trimmed });
     },
     [toast],
@@ -271,6 +275,7 @@ export function FeedbackView({
   descriptionRef.current = description;
   const contactValueRef = useRef(contact);
   contactValueRef.current = contact;
+  const rememberedContactRef = useRef(initialDraft?.rememberedContact ?? "");
   const submittingRef = useRef(submitting);
   submittingRef.current = submitting;
   const mountedRef = useRef(true);
@@ -297,6 +302,7 @@ export function FeedbackView({
       originLocked,
       description,
       contact,
+      rememberedContact: rememberedContactRef.current,
       attachments,
       includeDiagnostics,
       publishPublicIssue,
@@ -368,6 +374,7 @@ export function FeedbackView({
       setExportSuccess(null);
       setCopiedTicket(false);
       if (!description.trim() && attachmentsRef.current.length === 0) {
+        setPublishPublicIssue(true);
         setCaptureWarnState(null);
         setShotNotice("");
         setDescError("");
@@ -383,7 +390,7 @@ export function FeedbackView({
         }
       }
     }
-  }, [active, description, lastOriginPageId, includeDiagnostics, refreshDiagnostics, resetIdempotency]);
+  }, [active, description, lastOriginPageId, includeDiagnostics, refreshDiagnostics, resetIdempotency, setShotNotice]);
 
   // Load endpoint status & diagnostics whenever the Feedback page becomes active.
   useEffect(() => {
@@ -495,10 +502,14 @@ export function FeedbackView({
     }
 
     // Cross-page quick feedback: guard dirty unsubmitted draft instead of silently overwriting.
+    // Ignore contact when it matches the contact auto-retained from a completed submission.
+    const trimmedContact = contactValueRef.current.trim();
+    const hasUnsavedContact =
+      trimmedContact.length > 0 && trimmedContact !== rememberedContactRef.current;
     const hasUnsavedDraft =
       !submittedSuccessRef.current &&
       (descriptionRef.current.trim().length > 0 ||
-        contactValueRef.current.trim().length > 0 ||
+        hasUnsavedContact ||
         attachmentsRef.current.length > 0);
 
     scheduleScrollTop();
@@ -530,6 +541,7 @@ export function FeedbackView({
     setSubmitSuccess(null);
     setSubmittedPublicOptIn(false);
     setExportSuccess(null);
+    setPublishPublicIssue(true);
     setShotNotice("");
     setDescError("");
     setContactError("");
@@ -773,6 +785,7 @@ export function FeedbackView({
           submittedSuccessRef.current = true;
           // Clear the submitted form payload immediately so re-entering or submitting
           // again never carries over stale text/screenshots or replays the old ticket.
+          rememberedContactRef.current = contactValueRef.current.trim();
           setOriginLocked(false);
           descriptionRef.current = "";
           setDescription("");
@@ -886,6 +899,7 @@ export function FeedbackView({
     descriptionRef.current = "";
     setDescription("");
     contactValueRef.current = "";
+    rememberedContactRef.current = "";
     setContact("");
     attachmentsRef.current = [];
     setAttachments([]);
@@ -914,10 +928,13 @@ export function FeedbackView({
     descriptionRef.current = "";
     setDescription("");
     contactValueRef.current = "";
+    rememberedContactRef.current = "";
     setContact("");
     const nextShots = incoming.shot ? [incoming.shot] : [];
     attachmentsRef.current = nextShots;
     setAttachments(nextShots);
+    setPublishPublicIssue(true);
+    setShotNotice("");
     setSubmitSuccess(null);
     setSubmittedPublicOptIn(false);
     setExportSuccess(null);

@@ -263,7 +263,8 @@ export function TagBookmarkBar({
     void commitTags(res.next);
   }, [commitTags, currentItem, draft, normalizedCurrentTags]);
 
-  const isStarred = normalizedCurrentTags.length > 0;
+  const isStarred = Boolean(currentItem) && normalizedCurrentTags.length > 0;
+  const popoverOpen = Boolean(currentItem && open);
   const resolvedAllLabel = allLabel ?? tr("shared.filter.all", "全部");
 
   return (
@@ -388,17 +389,23 @@ export function TagBookmarkBar({
         )}
       </div>
 
-      {currentItem && (
+      {currentItem !== undefined && (
         <div className="sp-tbm-actions">
           <button
             ref={anchorRef}
             type="button"
-            className={`sp-tbm-star${isStarred ? " is-starred" : ""}${open ? " is-open" : ""}`}
-            aria-expanded={open}
-            aria-controls={open ? popoverId : undefined}
-            aria-haspopup="dialog"
-            title={tr("shared.tagBookmark.starTitle", "为「{name}」管理收藏标签", { name: currentItem.name })}
+            className={`sp-tbm-star${isStarred ? " is-starred" : ""}${popoverOpen ? " is-open" : ""}`}
+            disabled={!currentItem}
+            aria-expanded={currentItem ? popoverOpen : undefined}
+            aria-controls={popoverOpen ? popoverId : undefined}
+            aria-haspopup={currentItem ? "dialog" : undefined}
+            title={
+              currentItem
+                ? tr("shared.tagBookmark.starTitle", "为「{name}」管理收藏标签", { name: currentItem.name })
+                : tr("shared.tagBookmark.starDisabledTitle", "请先选中一项资源后再收藏打标")
+            }
             onClick={() => {
+              if (!currentItem) return;
               setFeedback("");
               setOpen((prev) => !prev);
             }}
@@ -413,7 +420,7 @@ export function TagBookmarkBar({
             </span>
           </button>
 
-          {open && (
+          {popoverOpen && currentItem && (
             <PopoverPortal>
               <div
                 ref={popoverRef}

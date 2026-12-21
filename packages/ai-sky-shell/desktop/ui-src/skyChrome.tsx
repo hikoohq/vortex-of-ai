@@ -162,10 +162,15 @@ export function useSkyChrome({
       termBadge.textContent = String(count);
       termBadge.classList.toggle("is-tui", tuiCount > 0);
     }
-    if (frameLabel) frameLabel.textContent = tr("sky.chrome.frameBorderless", "无边框");
+    if (frameLabel) {
+      frameLabel.textContent = isBorderless
+        ? tr("sky.chrome.frameBorderlessOn", "无边框 · 已开")
+        : tr("sky.chrome.frameBorderless", "无边框");
+    }
     frameUse?.setAttribute("href", "#i-frame-borderless");
     if (frameBtn) {
       frameBtn.setAttribute("aria-pressed", String(isBorderless));
+      frameBtn.classList.toggle("is-active", isBorderless);
       frameBtn.setAttribute(
         "aria-label",
         isBorderless

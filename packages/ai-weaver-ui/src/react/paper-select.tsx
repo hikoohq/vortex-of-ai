@@ -110,14 +110,20 @@ export function PaperSelect({
     () => options.some((option) => option.value === ""),
     [options],
   );
+  const hasNonEmptyValue = useMemo(
+    () => values.some((value) => value !== ""),
+    [values],
+  );
   const allEntries: PaperSelectOption[] = useMemo(
     () =>
       options.length === 0
-        ? []
+        ? !multiple && allowEmpty && hasNonEmptyValue
+          ? [{ value: "", label: emptyLabel }]
+          : []
         : !multiple && allowEmpty && !hasExplicitEmpty
           ? [{ value: "", label: emptyLabel }, ...options]
           : [...options],
-    [multiple, allowEmpty, hasExplicitEmpty, emptyLabel, options],
+    [multiple, allowEmpty, hasExplicitEmpty, hasNonEmptyValue, emptyLabel, options],
   );
 
   const entries = useMemo(

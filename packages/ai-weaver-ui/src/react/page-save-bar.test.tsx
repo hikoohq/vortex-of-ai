@@ -12,8 +12,10 @@ import { dialogStack } from "./dialog-stack.js";
 import { UserTagEditor } from "./dual-tag-fields.js";
 import { getKeepViewAliveSnapshot } from "./keep-alive.js";
 import {
+  computeSaveBarFocusOverlap,
   computeToastSaveBarOffset,
   deepEqualSlice,
+  ensureFocusedControlAboveSaveBar,
   PageSaveBar,
   reconcilePageDraftCommit,
   reconcilePageDraftSync,
@@ -23,6 +25,7 @@ import {
   type PageDraftState,
 } from "./page-save-bar.js";
 import { PaperCard } from "./paper-card.js";
+import { PaperSelect } from "./paper-select.js";
 import { SurfaceScopeProvider } from "./surface-scope.js";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -188,6 +191,9 @@ class FakeElement extends FakeNode {
       cur = cur.parentNode;
     }
     return null;
+  }
+  getBoundingClientRect() {
+    return { top: 40, bottom: 72, left: 20, right: 220, width: 200, height: 32 };
   }
   addEventListener(type: string, listener: (event: unknown) => void): void {
     let set = this.listeners.get(type);
@@ -1044,5 +1050,106 @@ describe("PageSaveBar static CSS craft gates", () => {
       Number.isFinite(popZ) && Number.isFinite(scrollZ) && Number.isFinite(tipZ) && tipZ > scrollZ && scrollZ > popZ,
       `Expected tooltip z-index (${tipZ}) > overlay scrollbar (${scrollZ}) > popover (${popZ})`,
     );
+  });
+
+  it("C3: tall textarea scrolls only when caret line is covered and never pushes top past viewportTop; PaperSelect clears stale value when options empty", async () => {
+    // 1. Tall element top clamping via viewportTop
+    assert.equal(
+      computeSaveBarFocusOverlap(
+        { top: 40, bottom: 720, left: 20, right: 500, width: 480, height: 680 },
+        { top: 540, bottom: 600, left: 0, right: 800, width: 800, height: 60 },
+        16,
+        0,
+      ),
+      24,
+      "delta must cap at top - (viewportTop + margin) so focused area top stays visible",
+    );
+
+    // 2. Tall textarea: caret on line 1 (above save bar) must NOT scroll; caret on line 23 (covered) scrolls gently
+    const g = globalThis as Record<string, unknown>;
+    const prevDoc = g.document;
+    let scrolledBy = 0;
+    const scroller = {
+      scrollHeight: 1600,
+      clientHeight: 600,
+      scrollTop: 0,
+      parentElement: null,
+      getBoundingClientRect: () => ({ top: 0, bottom: 600, left: 0, right: 800, width: 800, height: 600 }),
+      scrollBy(opts: { top: number }) {
+        scrolledBy += opts.top;
+        this.scrollTop += opts.top;
+      },
+    };
+    const lines = Array.from({ length: 30 }, (_, i) => `line-${i}`).join("\n");
+    const textarea = {
+      tagName: "TEXTAREA",
+      value: lines,
+      selectionEnd: 3, // line 0 (top of textarea)
+      scrollTop: 0,
+      clientWidth: 0,
+      parentElement: scroller,
+      getBoundingClientRect: () => ({ top: 80, bottom: 760, left: 20, right: 500, width: 480, height: 680 }),
+    };
+    const barEl = {
+      contains: () => false,
+      getBoundingClientRect: () => ({ top: 540, bottom: 600, left: 0, right: 800, width: 800, height: 60 }),
+    };
+    g.document = { activeElement: textarea };
+    try {
+      const topDelta = ensureFocusedControlAboveSaveBar(barEl as unknown as HTMLElement, textarea as unknown as Element, 16);
+      assert.equal(topDelta, 0, "typing at top line of a tall textarea must not scroll");
+      assert.equal(scrolledBy, 0);
+
+      // Move caret down to line 23 (~80 + 23*20 = 540..560, covered by save bar at 540)
+      textarea.selectionEnd = lines.indexOf("line-23") + 2;
+      const bottomDelta = ensureFocusedControlAboveSaveBar(barEl as unknown as HTMLElement, textarea as unknown as Element, 16);
+      assert.ok(bottomDelta > 0 && bottomDelta < 80, `expected gentle caret-line scroll, got ${bottomDelta}`);
+      assert.equal(scrolledBy, bottomDelta);
+    } finally {
+      if (prevDoc === undefined) delete g.document;
+      else g.document = prevDoc;
+    }
+
+    // 3. PaperSelect: options=[] with stale non-empty value still offers emptyLabel and clears on click
+    const prevLocale = i18n.get();
+    try {
+      i18n.set("zh-CN");
+      await withFakeDom(async ({ document, container }) => {
+        const changes: string[][] = [];
+        const root = createRoot(container as unknown as Element);
+        try {
+          await act(async () => {
+            root.render(
+              <PaperSelect
+                label="出口代理"
+                options={[]}
+                values={["stale-proxy-id"]}
+                placeholder="直连（无代理）"
+                onChange={(next) => changes.push(next)}
+              />,
+            );
+          });
+          const trigger = container.findAll((el) => el.tagName === "BUTTON")[0]!;
+          assert.match(trigger.textContent, /直连（无代理）/);
+          assert.doesNotMatch(trigger.textContent, /stale-proxy-id/);
+          await act(async () => {
+            clickElement(trigger);
+          });
+          const opts = document.body.findAll((el) => el.getAttribute("role") === "option");
+          assert.equal(opts.length, 1, "stale value with empty options must still expose emptyLabel option");
+          assert.equal(opts[0]!.textContent.trim(), "直连（无代理）");
+          await act(async () => {
+            clickElement(opts[0]!);
+          });
+          assert.deepEqual(changes, [[]], "selecting emptyLabel option must clear stale value");
+        } finally {
+          await act(async () => {
+            root.unmount();
+          });
+        }
+      });
+    } finally {
+      i18n.set(prevLocale);
+    }
   });
 });

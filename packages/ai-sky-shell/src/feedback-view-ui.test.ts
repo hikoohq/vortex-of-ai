@@ -1057,4 +1057,123 @@ describe("FeedbackView dual-track privacy notice, public Issue opt-in, and recei
       else delete g.Image;
     }
   });
+
+  it("C2: ignores auto-retained contact in dirty draft check, resets publishPublicIssue on start-new, and dismisses shot toast on clear", async () => {
+    const { bridge } = makeFeedbackBridge({ locale: "zh-CN" });
+    await withFeedbackView(bridge, async ({ container, render }) => {
+      await render();
+      const contactInput = container.findAll(
+        (el) => el.tagName === "INPUT" && (el.getAttribute("type") === "text" || el.type === "text"),
+      )[0]!;
+      await act(async () => {
+        (getReactProps(findTextarea(container))?.onChange as (e: { target: { value: string } }) => void)({
+          target: { value: "这是一条包含联系方式的正式反馈描述内容。" },
+        });
+        (getReactProps(contactInput)?.onChange as (e: { target: { value: string } }) => void)({
+          target: { value: "dev@example.com" },
+        });
+        await flushMicrotasks();
+      });
+      await clickFeedbackButton(container, /^提交反馈$/);
+      await act(async () => { await flushMicrotasks(); });
+
+      // Leave and re-enter Feedback (clears submittedSuccessRef), then leave again with only remembered contact.
+      await render({ active: false });
+      await render({ active: true });
+      await render({ active: false });
+
+      // Cross-page quick feedback with only auto-retained contact must NOT trigger dirty-draft warning.
+      await render({
+        active: true,
+        prefill: {
+          seq: 51,
+          mode: "cross-page",
+          payload: {
+            originPageId: "market",
+            capture: {
+              capturedAt: "2026-12-22T00:00:00Z",
+              originPageId: "market",
+              viewport: { width: 1, height: 1 },
+              shell: null,
+              embedded: null,
+              degraded: false,
+            },
+          },
+        },
+      });
+      await act(async () => { await flushMicrotasks(); });
+      assert.doesNotMatch(container.textContent, /当前有未提交的反馈草稿/);
+
+      // Editing contact to a new unsaved value + unchecking public Issue + triggering start-new must guard and reset public Issue.
+      await act(async () => {
+        (getReactProps(contactInput)?.onChange as (e: { target: { value: string } }) => void)({
+          target: { value: "changed@example.com" },
+        });
+        (getReactProps(findPublicCheckbox(container))?.onChange as (e: { target: { checked: boolean } }) => void)({
+          target: { checked: false },
+        });
+        await flushMicrotasks();
+      });
+      assert.equal(findPublicCheckbox(container).checked, false);
+
+      await render({
+        active: true,
+        prefill: {
+          seq: 52,
+          mode: "cross-page",
+          payload: {
+            originPageId: "settings",
+            capture: {
+              capturedAt: "2026-12-22T00:01:00Z",
+              originPageId: "settings",
+              viewport: { width: 1, height: 1 },
+              shell: null,
+              embedded: null,
+              degraded: false,
+            },
+          },
+        },
+      });
+      await act(async () => { await flushMicrotasks(); });
+      assert.match(container.textContent, /当前有未提交的反馈草稿/);
+      await clickFeedbackButton(container, /^另起新反馈$/);
+      await act(async () => { await flushMicrotasks(); });
+      assert.equal(findPublicCheckbox(container).checked, true, "start-new must reset publishPublicIssue to true");
+    });
+
+    // setShotNotice("") must dismiss an active shot-notice toast when submitting or resetting.
+    const { bridge: toastBridge } = makeFeedbackBridge({ locale: "zh-CN" });
+    const origInvoke = toastBridge.invoke;
+    toastBridge.invoke = async <T,>(channel: string, payload?: Record<string, unknown>) => {
+      if (channel === "shell.feedback.pickImages") {
+        return { images: [], skipped: ["oversized.png 超过 5 MB 上限"] } as T;
+      }
+      return origInvoke<T>(channel, payload);
+    };
+    await withFeedbackView(toastBridge, async ({ container, document, render }) => {
+      await render();
+      await clickFeedbackButton(container, /添加本地图片/);
+      await act(async () => { await flushMicrotasks(); });
+      assert.match(document.body.textContent, /oversized\.png 超过 5 MB 上限/, "expected shot-notice toast");
+
+      // Submit valid feedback -> calls setShotNotice("") -> must dismiss feedback-shot-notice toast
+      await act(async () => {
+        (getReactProps(findTextarea(container))?.onChange as (e: { target: { value: string } }) => void)({
+          target: { value: "提交成功后应自动关闭之前的截图告警提示。" },
+        });
+        await flushMicrotasks();
+      });
+      await clickFeedbackButton(container, /^提交反馈$/);
+      await act(async () => {
+        await flushMicrotasks();
+        await new Promise((r) => setTimeout(r, 180));
+        await flushMicrotasks();
+      });
+      assert.doesNotMatch(
+        document.body.textContent,
+        /oversized\.png 超过 5 MB 上限/,
+        "setShotNotice('') must dismiss the active feedback-shot-notice toast",
+      );
+    });
+  });
 });

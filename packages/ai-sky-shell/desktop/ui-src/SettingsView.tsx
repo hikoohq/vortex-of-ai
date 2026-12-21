@@ -261,105 +261,46 @@ function GeneralSettingsTab({
   const sendShortcut: SendShortcut = preferences.sendShortcut ?? "enter";
   const busySendMode: BusySendMode = preferences.busySendMode ?? "queue";
   const savedChatImageLimit = clampChatImageLimit(preferences.chatImageLimit);
-
-  const [optimisticLimit, setOptimisticLimit] = useState<number>(savedChatImageLimit);
-  const desiredLimitRef = useRef<number>(savedChatImageLimit);
-  const lastSavedLimitRef = useRef<number>(savedChatImageLimit);
-  const inFlightLimitRef = useRef<boolean>(false);
-  const limitMountedRef = useRef<boolean>(true);
-  const setPreferencesRef = useRef(setPreferences);
-  setPreferencesRef.current = setPreferences;
-  const limitDebounceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const [optimisticLimit, setOptimisticLimit] = useState(savedChatImageLimit);
   const [editingLimit, setEditingLimit] = useState<string | null>(null);
   const displayedLimit = editingLimit ?? String(optimisticLimit);
+  const limitSync = useRef({
+    desired: savedChatImageLimit, saved: savedChatImageLimit,
+    inFlight: false, timer: null as ReturnType<typeof setTimeout> | null, save: setPreferences,
+  });
+  limitSync.current.save = setPreferences;
 
-  const drainChatImageLimit = useCallback(() => {
-    if (inFlightLimitRef.current) return;
-    const target = desiredLimitRef.current;
-    if (target === lastSavedLimitRef.current) return;
-    inFlightLimitRef.current = true;
-    void setPreferencesRef
-      .current({ chatImageLimit: target })
-      .then(() => {
-        lastSavedLimitRef.current = target;
-      })
-      .catch(() => {
-        if (desiredLimitRef.current === target) {
-          desiredLimitRef.current = lastSavedLimitRef.current;
-          if (limitMountedRef.current) {
-            setOptimisticLimit(lastSavedLimitRef.current);
-          }
-        }
-      })
-      .finally(() => {
-        inFlightLimitRef.current = false;
-        if (
-          !limitDebounceTimerRef.current &&
-          desiredLimitRef.current !== lastSavedLimitRef.current
-        ) {
-          drainChatImageLimit();
-        }
-      });
-  }, []);
-
-  const flushChatImageLimit = useCallback(() => {
-    if (limitDebounceTimerRef.current) {
-      clearTimeout(limitDebounceTimerRef.current);
-      limitDebounceTimerRef.current = null;
-    }
-    drainChatImageLimit();
-  }, [drainChatImageLimit]);
-
-  useEffect(() => {
-    if (
-      inFlightLimitRef.current ||
-      limitDebounceTimerRef.current ||
-      desiredLimitRef.current !== lastSavedLimitRef.current
-    ) {
-      return;
-    }
-    lastSavedLimitRef.current = savedChatImageLimit;
-    desiredLimitRef.current = savedChatImageLimit;
-    setOptimisticLimit(savedChatImageLimit);
-  }, [savedChatImageLimit]);
-
-  useEffect(() => {
-    limitMountedRef.current = true;
-    return () => {
-      limitMountedRef.current = false;
-      if (limitDebounceTimerRef.current) {
-        clearTimeout(limitDebounceTimerRef.current);
-        limitDebounceTimerRef.current = null;
-      }
-      if (!inFlightLimitRef.current && desiredLimitRef.current !== lastSavedLimitRef.current) {
-        const latest = desiredLimitRef.current;
-        lastSavedLimitRef.current = latest;
-        void setPreferencesRef.current({ chatImageLimit: latest });
-      }
-    };
-  }, []);
-
-  const stepChatImageLimit = (delta: number) => {
-    setEditingLimit(null);
-    const next = clampChatImageLimit(desiredLimitRef.current + delta);
-    if (next === desiredLimitRef.current) return;
-    desiredLimitRef.current = next;
-    setOptimisticLimit(next);
-    if (limitDebounceTimerRef.current) clearTimeout(limitDebounceTimerRef.current);
-    limitDebounceTimerRef.current = setTimeout(() => {
-      limitDebounceTimerRef.current = null;
-      drainChatImageLimit();
-    }, 120);
+  const drainLimit = () => {
+    const s = limitSync.current;
+    if (s.inFlight || s.desired === s.saved) return;
+    const target = s.desired;
+    s.inFlight = true;
+    void s.save({ chatImageLimit: target }).then(
+      () => { s.saved = target; },
+      () => { if (s.desired === target) { s.desired = s.saved; setOptimisticLimit(s.saved); } },
+    ).finally(() => { s.inFlight = false; if (!s.timer && s.desired !== s.saved) drainLimit(); });
   };
-
-  const commitChatImageLimit = (raw: number) => {
-    setEditingLimit(null);
-    if (!Number.isFinite(raw)) return;
-    const clamped = clampChatImageLimit(Math.round(raw));
-    desiredLimitRef.current = clamped;
+  const scheduleLimit = (next: number, debounceMs = 0) => {
+    const s = limitSync.current;
+    const clamped = clampChatImageLimit(Math.round(next));
+    if (debounceMs > 0 && clamped === s.desired) return;
+    s.desired = clamped;
     setOptimisticLimit(clamped);
-    flushChatImageLimit();
+    if (s.timer) { clearTimeout(s.timer); s.timer = null; }
+    if (debounceMs > 0) s.timer = setTimeout(() => { s.timer = null; drainLimit(); }, debounceMs);
+    else drainLimit();
   };
+  const stepChatImageLimit = (delta: number) => { setEditingLimit(null); scheduleLimit(limitSync.current.desired + delta, 120); };
+  const commitChatImageLimit = (raw: number) => { setEditingLimit(null); if (Number.isFinite(raw)) scheduleLimit(raw); };
+  useEffect(() => {
+    const s = limitSync.current;
+    if (!s.inFlight && !s.timer && s.desired === s.saved) { s.saved = s.desired = savedChatImageLimit; setOptimisticLimit(savedChatImageLimit); }
+  }, [savedChatImageLimit]);
+  useEffect(() => () => {
+    const s = limitSync.current;
+    if (s.timer) { clearTimeout(s.timer); s.timer = null; }
+    if (!s.inFlight && s.desired !== s.saved) void s.save({ chatImageLimit: (s.saved = s.desired) });
+  }, []);
 
   const updatePref = (patch: Partial<UiPreferences>) => {
     void setPreferences(patch);
@@ -527,11 +468,7 @@ function GeneralSettingsTab({
                     setEditingLimit(nextText);
                     if (/^\d+$/.test(nextText.trim())) {
                       const parsed = Number.parseInt(nextText.trim(), 10);
-                      if (parsed >= 1 && parsed <= MAX_CHAT_IMAGE_LIMIT) {
-                        desiredLimitRef.current = parsed;
-                        setOptimisticLimit(parsed);
-                        flushChatImageLimit();
-                      }
+                      if (parsed >= 1 && parsed <= MAX_CHAT_IMAGE_LIMIT) scheduleLimit(parsed);
                     }
                   }}
                   onBlur={() => {
