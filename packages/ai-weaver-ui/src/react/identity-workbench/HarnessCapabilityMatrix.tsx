@@ -163,7 +163,7 @@ export function HarnessCapabilityMatrix({
               fieldLabel={tr("shared.matrix.title", "AI 引擎能力支持一览")}
               content={tr(
                 "shared.matrix.subtitle",
-                "数据实时来自已加载的 Harness 适配器能力声明与本机登记状态，如实区分主力 GA、公测 Beta、桌面派发/无头与网关接入方式。",
+                "汇总各 AI 引擎支持的交互方式、工具挂载、模型网关与额度查询能力。",
               )}
             />
             <span className="sp-hm-count" aria-label={tr("shared.matrix.countAria", "共 {count} 家引擎", { count: summary.total })}>

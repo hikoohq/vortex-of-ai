@@ -48,7 +48,6 @@ export const DEFAULT_MESSAGES: MessageBundle = {
   "shared.helpTip.aria": { "zh-CN": "查看说明", en: "More info" },
   "shared.helpTip.ariaNamed": { "zh-CN": "{field}说明", en: "More info about {field}" },
   "shared.advanced.title": { "zh-CN": "高级设置", en: "Advanced" },
-  "shared.advanced.titleNamed": { "zh-CN": "高级设置 · {scope}", en: "Advanced · {scope}" },
   "shared.advanced.allDefault": { "zh-CN": "全部默认", en: "All defaults" },
   "shared.advanced.moreCount": { "zh-CN": "+{count}", en: "+{count}" },
   "shared.advanced.hasError": { "zh-CN": "含错误", en: "Has errors" },
@@ -149,7 +148,7 @@ export const DEFAULT_MESSAGES: MessageBundle = {
   "shared.resourceId.fixBtn": { "zh-CN": "修正", en: "Fix" },
   "shared.resourceId.fixTitle": { "zh-CN": "修正为「{id}」", en: "Fix to {id}" },
   "shared.resourceId.fixAria": { "zh-CN": "将资源 ID 修正为「{id}」", en: "Fix resource ID to {id}" },
-  "shared.resourceId.error.empty": { "zh-CN": "请输入资源 ID。", en: "Enter a resource ID." },
+  "shared.resourceId.error.empty": { "zh-CN": "请输入标识。", en: "Enter an ID." },
   "shared.resourceId.error.invalid_chars": {
     "zh-CN": "含中文或特殊符号，仅支持小写字母、数字和连字符 -。",
     en: "Invalid characters. Use lowercase letters, digits, or hyphens (-).",
@@ -1223,10 +1222,6 @@ export const DEFAULT_MESSAGES: MessageBundle = {
     "zh-CN": "当前父级引擎暂不支持直挂模型网关。",
     en: "This parent engine does not support direct gateway routing.",
   },
-  "shared.identity.gatewayNeedHarnessHint": {
-    "zh-CN": "请先在上方选择父级基类引擎，再绑定网关模型组。",
-    en: "Select a parent base engine above before binding a gateway model group.",
-  },
   "shared.identity.noAccountsHint": {
     "zh-CN": "当前引擎尚未添加官方账号，可先在「身份」新增。",
     en: "No official accounts added for this engine yet.",
@@ -1267,6 +1262,7 @@ export const DEFAULT_MESSAGES: MessageBundle = {
     "zh-CN": "只读软链本机已有 Skills 与 MCP 供多工具共用（索引位于 {hikooHome}），绝不改动原工具文件，随时可关闭。",
     en: "Read-only symlinks your local Skills and MCPs across tools (indexed in {hikooHome}) without modifying original files. Toggle off anytime.",
   },
+  "shared.identity.toolDrawer.advArgs": { "zh-CN": "含参数", en: "Args set" },
   "shared.identity.toolDrawer.advCwd": { "zh-CN": "自定义目录", en: "Custom dir" },
   "shared.identity.accountSharedHint": {
     "zh-CN": "官方账号归属父级引擎，同引擎下所有身份及本机入口共用。",
@@ -1592,8 +1588,8 @@ export const DEFAULT_MESSAGES: MessageBundle = {
   "shared.matrix.title": { "zh-CN": "AI 引擎能力支持一览", en: "AI Engine Capability Matrix" },
   "shared.matrix.countAria": { "zh-CN": "共 {count} 家引擎", en: { one: "{count} engine", other: "{count} engines" } },
   "shared.matrix.subtitle": {
-    "zh-CN": "数据实时来自已加载的 Harness 适配器能力声明与本机登记状态，如实区分主力 GA、公测 Beta、桌面派发/无头与网关接入方式。",
-    en: "Driven live by loaded Harness adapter capabilities and local registrations, honestly distinguishing GA, Beta, desktop dispatch/headless, and Gateway integration.",
+    "zh-CN": "汇总各 AI 引擎支持的交互方式、工具挂载、模型网关与额度查询能力。",
+    en: "Summarizes each AI engine's supported interaction modes, tools, gateway routing, and quota tracking.",
   },
   "shared.matrix.filterAria": { "zh-CN": "按能力筛选引擎", en: "Filter engines by capability" },
   "shared.matrix.filterAll": { "zh-CN": "全部", en: "All" },

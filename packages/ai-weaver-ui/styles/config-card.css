@@ -154,45 +154,6 @@
 }
 .spc-card-foot-hint { font-size: var(--sp-text-data-tiny); color: var(--sp-ink-2); min-width: 0; overflow-wrap: anywhere; }
 .spc-card-foot-actions { display: inline-flex; align-items: center; flex-wrap: wrap; gap: 8px; margin-left: auto; }
-.spc-guide-banner {
-  margin: 0;
-  padding: 8px 11px;
-  border-radius: var(--sp-radius-m);
-  border: 1px solid color-mix(in srgb, var(--sp-gold) 34%, var(--sp-line));
-  background: color-mix(in srgb, var(--sp-tone-waiting-soft) 68%, transparent);
-  color: var(--sp-ink);
-  font-size: var(--sp-text-data-small);
-  line-height: 1.45;
-  overflow-wrap: anywhere;
-}
-.spc-locked-preview { display: grid; grid-template-columns: minmax(0, 1fr); gap: 12px; min-width: 0; pointer-events: none; }
-.spc-locked-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(220px, 100%), 1fr)); gap: 12px; min-width: 0; }
-.spc-locked-card {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr);
-  gap: 6px;
-  padding: 12px 14px;
-  border: 1px dashed var(--sp-line-strong);
-  border-radius: var(--sp-radius-l);
-  background: color-mix(in srgb, var(--sp-paper-raised) 58%, transparent);
-  min-width: 0;
-}
-.spc-locked-card-head { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 6px; min-width: 0; }
-.spc-locked-card-title { font-size: var(--sp-text-data); font-weight: 600; color: var(--sp-ink); min-width: 0; overflow-wrap: anywhere; }
-.spc-locked-label {
-  display: inline-flex;
-  align-items: center;
-  flex: none;
-  padding: 1px 7px;
-  border-radius: var(--sp-radius-s);
-  background: color-mix(in srgb, var(--sp-ink-2) 10%, transparent);
-  color: var(--sp-ink-2);
-  font-size: var(--sp-text-data-tiny);
-  font-weight: 500;
-  line-height: 1.4;
-  white-space: nowrap;
-}
-.spc-locked-card-desc { margin: 0; font-size: var(--sp-text-data-tiny); line-height: 1.45; color: var(--sp-ink-2); overflow-wrap: anywhere; }
 .spc-unlock-enter { animation: spc-unlock-rise 240ms var(--sp-ease-expo, cubic-bezier(0.23, 1, 0.32, 1)) both; }
 @keyframes spc-unlock-rise { from { opacity: 0; transform: translate3d(0, 10px, 0); } to { opacity: 1; transform: translate3d(0, 0, 0); } }
 

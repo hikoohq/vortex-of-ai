@@ -350,10 +350,10 @@
 }
 
 .paper-settings-heading-row {
-  display: inline-flex;
+  display: flex;
   align-items: center;
-  flex-wrap: wrap;
-  gap: 2px;
+  flex-wrap: nowrap;
+  gap: 4px;
   min-width: 0;
 }
 

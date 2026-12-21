@@ -305,13 +305,6 @@ export function DefaultTerminalSettingRow() {
     <div className="paper-settings-row" data-setting-row="defaultTerminalApp">
       <div className="paper-settings-heading-row">
         <h2>{terminalHeading}</h2>
-        <HelpTip
-          fieldLabel={terminalHeading}
-          content={t(
-            "发起快捷启动时默认使用的终端；单次启动仍可临时切换，不改此默认值。",
-            "Default terminal for quick launches; you can still switch per launch without changing this setting.",
-          )}
-        />
       </div>
       <fieldset>
         {options.map((opt) => (
@@ -609,6 +602,9 @@ export function StandaloneSettingsPanel({
   if (showQuotaAutoRefresh && preferences.quotaAutoRefresh === false) {
     advancedSummary.push({ key: "quotaRefresh", label: t("额度手动", "Manual quota") });
   }
+  if (showDefaultTerminal && preferences.defaultTerminalApp && preferences.defaultTerminalApp !== "cli-workbench") {
+    advancedSummary.push({ key: "terminal", label: t("自定终端", "Custom terminal") });
+  }
 
   const renderSettingRow = (row: SettingRow) => (
     <div className="paper-settings-row" key={row.name} data-setting-row={row.name}>
@@ -667,11 +663,11 @@ export function StandaloneSettingsPanel({
         )}
         {primaryRows.map(renderSettingRow)}
         {showDefaultWorkspacesDir && <DefaultWorkspacesDirSettingRow draft={wsDirDraft} />}
-        {showDefaultTerminal && <DefaultTerminalSettingRow />}
         <AdvancedSection
-          title={t("动效、音效、保存确认与标记", "Motion, sound & indicators")}
+          title={t("终端、动效、音效与标记", "Terminal, motion & indicators")}
           summaryItems={advancedSummary}
         >
+          {showDefaultTerminal && <DefaultTerminalSettingRow />}
           {advancedRows.map(renderSettingRow)}
           {showQuotaAutoRefresh && <QuotaAutoRefreshSettingRow />}
         </AdvancedSection>

@@ -6,7 +6,6 @@ import { tr } from "../i18n.js";
 import { useUiBridge, useUiLocale } from "./bridge.js";
 import { Button } from "./controls.js";
 import { formatVortexError } from "./errors.js";
-import { HelpTip } from "./help-tip.js";
 import { Field, Select, focusFormField, type SelectOptionItem } from "./inputs.js";
 import { usePaperToast } from "./paper-toast.js";
 import { ResourceIdField } from "./resource-id-field.js";
@@ -522,14 +521,7 @@ export function QuickDeriveIdentityDialog({
         </div>
         <Field
           label={tr("shared.identity.fieldSupply", "账号与模型供给")}
-          helpTip={
-            supplyDisabledHelp ? (
-              <HelpTip
-                fieldLabel={tr("shared.identity.fieldSupply", "账号与模型供给")}
-                content={supplyDisabledHelp}
-              />
-            ) : undefined
-          }
+          hint={supplyDisabledHelp || undefined}
         >
           <PaperSegmented
             size="small"

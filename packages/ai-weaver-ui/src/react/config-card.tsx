@@ -226,29 +226,3 @@ export function ConfigSubTabPanel<V extends string = string>({
     </div>
   );
 }
-
-export interface CreateGuideBannerProps { children: ReactNode; className?: string; }
-export function CreateGuideBanner({ children, className = "" }: CreateGuideBannerProps) {
-  return <div className={`spc-guide-banner${className ? ` ${className}` : ""}`}>{children}</div>;
-}
-
-export interface LockedPreviewItem { id: string; title: ReactNode; description?: ReactNode; badge?: ReactNode; }
-export interface LockedPreviewGridProps { items: readonly LockedPreviewItem[]; lockedLabel?: ReactNode; ariaLabel?: string; className?: string; }
-
-export function LockedPreviewGrid({ items, lockedLabel, ariaLabel, className = "" }: LockedPreviewGridProps) {
-  return (
-    <section className={`spc-locked-preview${className ? ` ${className}` : ""}`} aria-label={ariaLabel} aria-disabled="true">
-      <div className="spc-locked-grid">
-        {items.map((item) => (
-          <div key={item.id} className="spc-locked-card">
-            <div className="spc-locked-card-head">
-              <span className="spc-locked-card-title">{item.title}</span>
-              {item.badge != null ? <span inert>{item.badge}</span> : lockedLabel !== undefined && <span className="spc-locked-label">{lockedLabel}</span>}
-            </div>
-            {item.description !== undefined && <p className="spc-locked-card-desc">{item.description}</p>}
-          </div>
-        ))}
-      </div>
-    </section>
-  );
-}

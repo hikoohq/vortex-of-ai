@@ -1681,14 +1681,7 @@ export const IdentityDerivedDetail = memo(function IdentityDerivedDetail({
           <Field
             label={tr("shared.identity.fieldSupply", "账号与模型供给方式")}
             htmlFor={`${idPrefix}-supply-native`}
-            helpTip={
-              supplyDisabledHelp ? (
-                <HelpTip
-                  fieldLabel={tr("shared.identity.fieldSupply", "账号与模型供给方式")}
-                  content={supplyDisabledHelp}
-                />
-              ) : undefined
-            }
+            hint={supplyDisabledHelp || undefined}
           >
             <PaperSegmented<IdentitySupplyMode>
               idPrefix={`${idPrefix}-supply`}

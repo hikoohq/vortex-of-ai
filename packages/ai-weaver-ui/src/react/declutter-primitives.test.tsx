@@ -15,7 +15,7 @@ import { tr } from "../i18n.js";
 import { AdvancedSection } from "./advanced-section.js";
 import { dialogStack } from "./dialog-stack.js";
 import { HelpTip } from "./help-tip.js";
-import { focusFormField } from "./inputs.js";
+import { focusFormField, SearchInput } from "./inputs.js";
 
 test("empty HelpTip content leaves no trigger", () => {
   for (const content of [undefined, null, false, ""]) {
@@ -45,6 +45,7 @@ async function checkInteractions() {
   const root = createRoot(mount);
   let labelClicks = 0;
   let lowerPriorityEscapes = 0;
+  let searchValue = "model";
   const stopIntercepting = dialogStack.registerEscapeInterceptor(() => mount, () => {
     lowerPriorityEscapes += 1;
     return true;
@@ -54,13 +55,26 @@ async function checkInteractions() {
       createElement("input", { id: "choice", type: "checkbox" }),
       createElement("label", { htmlFor: "choice", onClick: () => { labelClicks += 1; } },
         createElement(HelpTip, { content: "Field help", ariaLabel: "More information" })),
+      createElement(SearchInput, {
+        value: searchValue, label: "Filter models", onChange: (value: string) => { searchValue = value; },
+      }),
       createElement(AdvancedSection, {
-        id: "advanced", hasError, children: createElement("input", { id: "advanced-field" }),
+        id: "advanced", hasError, children: createElement("div", { id: "advanced-field-group" },
+          createElement(HelpTip, { content: "Field help", ariaLabel: "Advanced field help" }),
+          createElement("input", { id: "advanced-field" }),
+        ),
       }),
     ));
   });
   try {
     await render(false);
+    const search = mount.querySelector<HTMLInputElement>('input[type="search"]');
+    const clearSearch = mount.querySelector<HTMLButtonElement>(".sp-search-clear");
+    check(search?.labels?.[0]?.textContent === "Filter models", "search input lost its associated label");
+    check(clearSearch && !clearSearch.closest("label"), "clear action is nested in the search label");
+    await act(async () => { clearSearch.click(); });
+    check(searchValue === "", "clear action did not send an empty search value");
+
     const tip = mount.querySelector<HTMLButtonElement>('button[aria-label="More information"]');
     const choice = mount.querySelector<HTMLInputElement>("#choice");
     const field = mount.querySelector<HTMLInputElement>("#advanced-field");
@@ -85,10 +99,10 @@ async function checkInteractions() {
     await act(async () => { toggle.click(); });
     check(toggle.getAttribute("aria-expanded") === "false", "the section did not collapse");
     check(mount.querySelector("#advanced-field") === field && field.value === "keep my draft", "collapse remounted the field");
-    await act(async () => { check(focusFormField(field.id), "focusFormField did not find the field"); });
+    await act(async () => { check(focusFormField("advanced-field-group"), "focusFormField did not find the field group"); });
     await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
     check(toggle.getAttribute("aria-expanded") === "true", "focusFormField did not reopen the section");
-    check(document.activeElement === field, "focusFormField did not focus the reopened field");
+    check(document.activeElement === field, "focusFormField did not focus the reopened input ahead of its help button");
   } finally {
     stopIntercepting();
     await act(async () => { root.unmount(); });
@@ -101,7 +115,7 @@ const chromium = process.env.HIKOO_TEST_CHROMIUM ?? [
   "/usr/bin/google-chrome",
 ].find(existsSync);
 
-test("native label, Escape and validation focus behavior in Chromium", { skip: !chromium }, async () => {
+test("search labeling, HelpTip Escape and validation focus behavior in Chromium", { skip: !chromium }, async () => {
   assert.ok(chromium);
   const { outputFiles } = await build({
     stdin: {
@@ -112,7 +126,7 @@ test("native label, Escape and validation focus behavior in Chromium", { skip: !
         import { AdvancedSection } from "./advanced-section.js";
         import { dialogStack } from "./dialog-stack.js";
         import { HelpTip } from "./help-tip.js";
-        import { focusFormField } from "./inputs.js";
+        import { focusFormField, SearchInput } from "./inputs.js";
         globalThis.declutterChecks = (${checkInteractions.toString()})();
       `,
     },

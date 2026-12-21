@@ -24,12 +24,12 @@ export function SearchInput({
   const id = useId();
   const hint = placeholder ?? tr("shared.select.search", "搜索");
   return (
-    <label className={`sp-search${className ? ` ${className}` : ""}`} htmlFor={id}>
+    <div className={`sp-search${className ? ` ${className}` : ""}`}>
       <svg className="sp-search-icon" viewBox="0 0 24 24" aria-hidden="true">
         <circle cx="10.8" cy="10.8" r="6.3" />
         <path d="m15.4 15.4 4.2 4.2" />
       </svg>
-      <span className="sr-only">{label ?? hint}</span>
+      <label className="sr-only" htmlFor={id}>{label ?? hint}</label>
       <input
         id={id}
         type="search"
@@ -52,7 +52,7 @@ export function SearchInput({
           </svg>
         </button>
       )}
-    </label>
+    </div>
   );
 }
 
@@ -213,9 +213,13 @@ export function focusFormField(target: string | HTMLElement | null | undefined):
     tag === "BUTTON" ||
     el.tabIndex >= 0;
   if (!isControl && typeof el.querySelector === "function") {
-    const inner = el.querySelector<HTMLElement>(
-      'input:not(:disabled):not([type="hidden"]), textarea:not(:disabled), select:not(:disabled), button:not(:disabled), [tabindex]:not([tabindex="-1"])',
-    );
+    const inner =
+      el.querySelector<HTMLElement>(
+        'input:not(:disabled):not([type="hidden"]), textarea:not(:disabled), select:not(:disabled), [role="combobox"]:not([aria-disabled="true"]), [role="switch"]:not([aria-disabled="true"]), button:not(:disabled):not(.sp-help-tip-btn)',
+      ) ??
+      el.querySelector<HTMLElement>(
+        'button:not(:disabled), [tabindex]:not([tabindex="-1"])',
+      );
     if (inner) focusable = inner;
   }
   if (isHiddenInDom(focusable)) return false;
@@ -244,36 +248,8 @@ export function focusFormField(target: string | HTMLElement | null | undefined):
       }
     }
   };
-  if (expandedAdvanced) {
-    const deepest = expandedSections[0];
-    const collapseEl = deepest?.querySelector?.<HTMLElement>(".sp-collapse") ?? null;
-    const transitionDuration =
-      !reducedMotion &&
-      collapseEl &&
-      typeof window !== "undefined" &&
-      typeof window.getComputedStyle === "function"
-        ? Number.parseFloat(window.getComputedStyle(collapseEl).transitionDuration || "0")
-        : 0;
-    if (collapseEl && transitionDuration > 0 && typeof collapseEl.addEventListener === "function") {
-      let settled = false;
-      let timerId: number | null = null;
-      const finish = () => {
-        if (settled) return;
-        settled = true;
-        if (timerId !== null && typeof window !== "undefined") window.clearTimeout(timerId);
-        collapseEl.removeEventListener("transitionend", onEnd);
-        applyFocus();
-      };
-      const onEnd = (event: Event) => {
-        if (event.target === collapseEl) finish();
-      };
-      collapseEl.addEventListener("transitionend", onEnd);
-      timerId = window.setTimeout(finish, Math.max(180, Math.ceil(transitionDuration * 1000) + 60));
-    } else if (typeof requestAnimationFrame === "function") {
-      requestAnimationFrame(applyFocus);
-    } else {
-      applyFocus();
-    }
+  if (expandedAdvanced && typeof requestAnimationFrame === "function") {
+    requestAnimationFrame(applyFocus);
   } else {
     applyFocus();
   }

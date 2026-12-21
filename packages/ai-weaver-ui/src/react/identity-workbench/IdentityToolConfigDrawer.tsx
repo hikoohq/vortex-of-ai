@@ -739,92 +739,95 @@ export function IdentityToolConfigDrawer({
           )}
         </section>
 
-        <AdvancedSection
-          title={tr("shared.identity.toolDrawer.advancedTitle", "连接设置（高级）")}
-          open={advancedOpen}
-          onOpenChange={setAdvancedOpen}
-          summaryItems={[
-            { key: "transport", label: draft.transport.toUpperCase() },
-            ...(isStdio && draft.cwd.trim()
-              ? [{ key: "cwd", label: tr("shared.identity.toolDrawer.advCwd", "自定义目录") }]
-              : []),
-          ]}
-        >
-          <div className="sp-form sp-idw-td-advanced-body" data-mcp-advanced-settings="">
-            {!readOnly && (
-              <Notice
-                tone="info"
-                quiet
-                text={tr(
-                  "shared.identity.toolDrawer.reapproveHint",
-                  "修改连接信息后，需前往「工具」为相关 AI 引擎重新签认授权。",
-                )}
+        <div className="sp-form-row">
+          <Field
+            label={tr("shared.identity.toolDrawer.fieldTransport", "连接方式")}
+            htmlFor={`${idPrefix}-transport`}
+          >
+            <Select
+              id={`${idPrefix}-transport`}
+              options={transportOptions}
+              value={draft.transport}
+              disabled={controlsDisabled}
+              searchable={false}
+              onChange={handleTransportChange}
+            />
+          </Field>
+
+          {isStdio ? (
+            <Field
+              label={tr("shared.identity.toolDrawer.fieldCommand", "启动命令")}
+              htmlFor={`${idPrefix}-mcp-cmd`}
+              required={!readOnly}
+              error={
+                submitAttempted && !readOnly && !draft.command.trim()
+                  ? tr("shared.identity.toolDrawer.valCommandRequired", "本地命令模式必须填写启动命令。")
+                  : undefined
+              }
+            >
+              <input
+                id={`${idPrefix}-mcp-cmd`}
+                type="text"
+                className="sp-input sp-mono"
+                value={draft.command}
+                readOnly={readOnly}
+                disabled={controlsDisabled}
+                spellCheck={false}
+                placeholder={tr("shared.identity.toolDrawer.fieldCommandPh", "例如 npx、uvx、node")}
+                onChange={(e) => setMcpDraft((prev) => (prev ? { ...prev, command: e.target.value } : prev))}
               />
-            )}
+            </Field>
+          ) : (
+            <Field
+              label={tr("shared.identity.toolDrawer.fieldUrl", "服务地址 (URL)")}
+              htmlFor={`${idPrefix}-mcp-url`}
+              required={!readOnly}
+              error={
+                submitAttempted && !readOnly && !isValidHttpUrl(draft.url)
+                  ? tr("shared.identity.toolDrawer.valUrlRequired", "请输入有效的 http:// 或 https:// 服务地址。")
+                  : undefined
+              }
+            >
+              <input
+                id={`${idPrefix}-mcp-url`}
+                type="url"
+                className="sp-input sp-mono"
+                value={draft.url}
+                readOnly={readOnly}
+                disabled={controlsDisabled}
+                spellCheck={false}
+                placeholder={tr("shared.identity.toolDrawer.fieldUrlPh", "https://example.com/mcp")}
+                onChange={(e) => setMcpDraft((prev) => (prev ? { ...prev, url: e.target.value } : prev))}
+              />
+            </Field>
+          )}
+        </div>
 
-            <div className="sp-form-row">
-              <Field
-                label={tr("shared.identity.toolDrawer.fieldTransport", "连接方式")}
-                htmlFor={`${idPrefix}-transport`}
-              >
-                <Select
-                  id={`${idPrefix}-transport`}
-                  options={transportOptions}
-                  value={draft.transport}
-                  disabled={controlsDisabled}
-                  searchable={false}
-                  onChange={handleTransportChange}
+        {(isStdio || publicBindings.length > 0 || !readOnly) && (
+          <AdvancedSection
+            title={tr("shared.identity.toolDrawer.advancedTitle", "连接设置（高级）")}
+            open={advancedOpen}
+            onOpenChange={setAdvancedOpen}
+            summaryItems={[
+              ...(isStdio && draft.argsText.trim()
+                ? [{ key: "args", label: tr("shared.identity.toolDrawer.advArgs", "含参数") }]
+                : []),
+              ...(isStdio && draft.cwd.trim()
+                ? [{ key: "cwd", label: tr("shared.identity.toolDrawer.advCwd", "自定义目录") }]
+                : []),
+            ]}
+          >
+            <div className="sp-form sp-idw-td-advanced-body" data-mcp-advanced-settings="">
+              {!readOnly && (
+                <Notice
+                  tone="info"
+                  quiet
+                  text={tr(
+                    "shared.identity.toolDrawer.reapproveHint",
+                    "修改连接信息后，需前往「工具」为相关 AI 引擎重新签认授权。",
+                  )}
                 />
-              </Field>
-
-              {isStdio ? (
-                <Field
-                  label={tr("shared.identity.toolDrawer.fieldCommand", "启动命令")}
-                  htmlFor={`${idPrefix}-mcp-cmd`}
-                  required={!readOnly}
-                  error={
-                    submitAttempted && !readOnly && !draft.command.trim()
-                      ? tr("shared.identity.toolDrawer.valCommandRequired", "本地命令模式必须填写启动命令。")
-                      : undefined
-                  }
-                >
-                  <input
-                    id={`${idPrefix}-mcp-cmd`}
-                    type="text"
-                    className="sp-input sp-mono"
-                    value={draft.command}
-                    readOnly={readOnly}
-                    disabled={controlsDisabled}
-                    spellCheck={false}
-                    placeholder={tr("shared.identity.toolDrawer.fieldCommandPh", "例如 npx、uvx、node")}
-                    onChange={(e) => setMcpDraft((prev) => (prev ? { ...prev, command: e.target.value } : prev))}
-                  />
-                </Field>
-              ) : (
-                <Field
-                  label={tr("shared.identity.toolDrawer.fieldUrl", "服务地址 (URL)")}
-                  htmlFor={`${idPrefix}-mcp-url`}
-                  required={!readOnly}
-                  error={
-                    submitAttempted && !readOnly && !isValidHttpUrl(draft.url)
-                      ? tr("shared.identity.toolDrawer.valUrlRequired", "请输入有效的 http:// 或 https:// 服务地址。")
-                      : undefined
-                  }
-                >
-                  <input
-                    id={`${idPrefix}-mcp-url`}
-                    type="url"
-                    className="sp-input sp-mono"
-                    value={draft.url}
-                    readOnly={readOnly}
-                    disabled={controlsDisabled}
-                    spellCheck={false}
-                    placeholder={tr("shared.identity.toolDrawer.fieldUrlPh", "https://example.com/mcp")}
-                    onChange={(e) => setMcpDraft((prev) => (prev ? { ...prev, url: e.target.value } : prev))}
-                  />
-                </Field>
               )}
-            </div>
 
             {isStdio && (
               <div className="sp-form-row">
@@ -895,8 +898,9 @@ export function IdentityToolConfigDrawer({
                 </div>
               </div>
             )}
-          </div>
-        </AdvancedSection>
+            </div>
+          </AdvancedSection>
+        )}
       </>
     );
   };
@@ -1229,18 +1233,6 @@ export function IdentityToolConfigDrawer({
                 {detail.kind === "skill" && skillDraft && renderSkillForm(detail, skillDraft)}
                 {detail.kind === "combination" && comboDraft && renderCombinationForm(detail, comboDraft)}
               </fieldset>
-
-              <details className="sp-idw-td-tech">
-                <summary>{tr("shared.identity.toolDrawer.techDetails", "技术信息")}</summary>
-                <dl className="sp-idw-td-tech-dl">
-                  <div className="sp-idw-td-tech-row">
-                    <dt>{tr("shared.identity.toolDrawer.techId", "资源 ID")}</dt>
-                    <dd>
-                      <code>{detail.id}</code>
-                    </dd>
-                  </div>
-                </dl>
-              </details>
             </>
           ) : null}
         </div>

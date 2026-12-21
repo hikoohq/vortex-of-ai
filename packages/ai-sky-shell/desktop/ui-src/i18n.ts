@@ -523,7 +523,7 @@ export const SKY_MESSAGES: MessageBundle = {
   "sky.settings.bgServicesSkipped": { "zh-CN": "未清理所选服务：{reason}", en: "Skipped selected services: {reason}" },
   "sky.settings.networkProxyTitle": { "zh-CN": "网络出口与代理", en: "Network Proxy & Egress" },
   "sky.settings.networkProxyDesc": { "zh-CN": "全局代理节点、本地代理内核与分流规则统一在「网关 → 网络代理」中配置，市场拉取与上游模型请求会自动沿用该出口。", en: "Global proxy nodes, local proxy kernel, and routing rules are configured in Gateway → Network Proxy and shared across Market and model requests." },
-  "sky.settings.networkProxyOpenGate": { "zh-CN": "前往「网关 → 网络代理」→", en: "Open Gateway → Network Proxy →" },
+  "sky.settings.networkProxyOpenGate": { "zh-CN": "前往「网关 · 网络代理」→", en: "Open Gateway · Network Proxy →" },
   "sky.settings.mirrorTitle": { "zh-CN": "市场镜像源（可选）", en: "Market Mirror URL (Optional)" },
   "sky.settings.mirrorLabel": { "zh-CN": "自定义 HTTPS 镜像地址", en: "Custom HTTPS mirror base URL" },
   "sky.settings.mirrorHint": { "zh-CN": "留空时默认经全局代理出口访问官方市场；如需国内或企业镜像，请填写仅含 https:// 的根地址（不可含凭据、查询参数或内网/回环地址）。使用代理时，最终目的地址与私网访问限制由所配置的可信代理负责。", en: "Leave blank to use the official market source through your global proxy pool. HTTPS base URL only (no credentials, query, or private/loopback hosts). When using a proxy, destination resolution and private-network filtering are enforced by your configured trusted proxy." },

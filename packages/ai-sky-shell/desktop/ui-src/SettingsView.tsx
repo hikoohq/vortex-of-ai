@@ -1066,10 +1066,6 @@ function SystemUpdatesSettingsTab({ active }: { active: boolean }) {
         <div className="paper-settings-row" data-setting-row="autostart">
           <div className="paper-settings-heading-row">
             <h2>{tr("sky.settings.autostartTitle", "系统自启")}</h2>
-            <HelpTip
-              fieldLabel={tr("sky.settings.autostartTitle", "系统自启")}
-              content={tr("sky.settings.autostartDesc", "")}
-            />
           </div>
           <fieldset>
             <label className={autostartDisabled ? "is-disabled" : undefined}>
