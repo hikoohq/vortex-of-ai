@@ -14,11 +14,11 @@ import { openExternalBrowser, planBrowser, writeBrowserLauncher, writeBrowserOpe
 import type { HarnessAccountManager } from "./harness-accounts.js";
 import type { EmbeddedTerminals } from "./pty-manager.js";
 import { terminalPlatformUnsupported } from "./pty-session.js";
-import { discoverDefaultWindowsTerminal, launchWindowsTerminal, openExternalTui } from "./terminal-apps.js";
+import { discoverDefaultWindowsTerminal, discoverTerminalApps, launchLinuxTerminal, launchWindowsTerminal, openExternalTui } from "./terminal-apps.js";
 
 export { writeLauncher } from "./launchers.js";
 
-async function resolveTerminalCwd(cwd: unknown): Promise<string> {
+export async function resolveTerminalCwd(cwd: unknown): Promise<string> {
   if (typeof cwd !== "string" || !isAbsolute(cwd) || cwd.includes("\0"))
     throw invalidArgument("Terminal cwd must be an absolute path.");
   const missing = (error: NodeJS.ErrnoException) => {
@@ -36,6 +36,12 @@ export async function openExternalAt(cwd: string) {
   if (!isAbsolute(cwd)) throw invalidArgument("Terminal cwd must be absolute.");
   const dir = await realpath(cwd);
   if (!(await lstat(dir)).isDirectory()) throw invalidArgument("Terminal cwd must be a directory.");
+  if (process.platform === "linux") {
+    const app = (await discoverTerminalApps()).find(terminal => "launch" in terminal && terminal.launch === "linux");
+    if (!app) throw failedPrecondition("No supported Linux terminal is available.");
+    await launchLinuxTerminal(app, dir);
+    return { opened: true as const, mode: "external" as const };
+  }
   const opened = process.platform === "win32"
     ? await launchWindowsTerminal(await discoverDefaultWindowsTerminal(), dir)
     : (await runProcess("open", ["-a", "Terminal", dir])).code === 0;
@@ -243,6 +249,8 @@ export class Locations {
       throw invalidArgument("Invalid terminal mode.");
     if (surface !== undefined && (surface !== "workbench" || mode === "external")) throw invalidArgument("Invalid terminal surface.");
     const workbench = surface === "workbench";
+    if (!workbench && caller.callerKind === "ui" && caller.callerId === "hikoo.as-ai-has-written")
+      throw forbidden("The main workbench may only open a workbench terminal.");
     if (workbench && caller.callerKind !== "host" && caller.callerKind !== "ui")
       throw forbidden("The CLI workbench requires an official identity UI or host.");
     const embedded = mode === "embedded" || workbench;

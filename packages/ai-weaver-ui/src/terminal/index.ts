@@ -29,6 +29,10 @@ export {
   type EmbeddedTerminalViewProps,
 } from "./EmbeddedTerminalView.js";
 export {
+  matchTerminalHostShortcut,
+  type TerminalHostShortcutAction,
+} from "./cli-workbench-model.js";
+export {
   TerminalPanel,
   type TerminalPanelHandle,
   type TerminalPanelProps,

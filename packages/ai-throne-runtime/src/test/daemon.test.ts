@@ -1294,7 +1294,11 @@ test("the host and authorized Written callers can derive identities and read the
   });
   await assert.rejects(ui("identities.derive", { ...input, document: {} }), { code: "INVALID_ARGUMENT" });
   await assert.rejects(ui("identities.save", {}), { code: "FORBIDDEN" });
-  await assert.rejects(ui("identities.catalog", {}), { code: "FORBIDDEN" });
+  const identities = await ui("identities.catalog", {}) as { identities: { id: string }[] };
+  assert.ok(identities.identities.some(identity => identity.id === "source"));
+  await assert.rejects(ui("identities.catalog", {}, community), { code: "FORBIDDEN" });
+  assert.deepEqual(await ui("locations.openTerminal", { cwd: f.root, validateOnly: true }), { cwd: await realpath(f.root) });
+  await assert.rejects(ui("locations.openTerminal", { cwd: f.root }), { code: "FORBIDDEN" });
   const derived = await ui("identities.derive", input) as { id: string; name: string; ref: unknown };
   assert.deepEqual([derived.id, derived.name, derived.ref], ["derived", "New identity", { identity: "derived" }]);
   await assert.rejects(ui("identities.derive", { ...input, name: "Overwrite" }), {

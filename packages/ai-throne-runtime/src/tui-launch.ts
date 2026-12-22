@@ -33,7 +33,7 @@ async function validatedTempRoot(spec?: HarnessEnvironmentSpec): Promise<string 
   throw failedPrecondition("TUI materials require the workspace temporary directory.");
 }
 
-function withoutSandboxMarkers(env: Record<string, string>) {
+export function withoutSandboxMarkers(env: Record<string, string>) {
   return Object.fromEntries(Object.entries(env).filter(([key]) => !key.startsWith("HIKOO_SANDBOX_")));
 }
 

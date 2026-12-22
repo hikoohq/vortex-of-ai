@@ -17,7 +17,7 @@ export type WindowFrameMode = "book" | "borderless";
 export type ShellMainSection = "chat" | "secretary" | "groups" | "templates" | "historian" | "usage";
 export const SHELL_BOOKMARK_PAGE_IDS = [
   "written-chat", "written-secretary", "written-groups",
-  "plugin-hikoo-library-of-ai", "cli-workbench", "plugin-hikoo-echoes-of-ai",
+  "plugin-hikoo-library-of-ai", "plugin-hikoo-echoes-of-ai",
   "plugin-hikoo-path-of-ai", "written-templates", "plugin-hikoo-gate-of-ai", "plugin-hikoo-hand-of-ai",
   "market", "written-usage",
   "written-historian", "evaluation",
@@ -26,6 +26,7 @@ export const SHELL_BOOKMARK_PAGE_IDS = [
 export type ShellBookmarkPageId = (typeof SHELL_BOOKMARK_PAGE_IDS)[number];
 
 export function normalizeLegacyBookmarkPageId(pageId: string | undefined): string | undefined {
+  if (pageId === "cli-workbench") return "written-chat";
   if (pageId === "path-evaluation") return "evaluation";
   if (pageId === "harness" || pageId === "plugin-hikoohq-path") return "plugin-hikoo-path-of-ai";
   return pageId;

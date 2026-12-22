@@ -113,7 +113,6 @@ export interface MainSectionNavPayload {
 export type ShellSlotKind =
   | "main-section"
   | "plugin"
-  | "builtin-cli-workbench"
   | "builtin-evaluation-coming-soon"
   | "builtin-feedback"
   | "builtin-settings";
@@ -177,15 +176,6 @@ const SLOT_DEFS: Readonly<Record<ShellBookmarkPageId, Omit<ShellBookmarkSlot, "p
     sigil: "馆",
     icon: "library",
     tone: "seal",
-  },
-  "cli-workbench": {
-    kind: "builtin-cli-workbench",
-    canStandalone: false,
-    emblemId: "cli-workbench",
-    sigil: "台",
-    icon: "terminal",
-    tone: "gold",
-    hasTileTitle: true,
   },
   "plugin-hikoo-echoes-of-ai": {
     kind: "plugin",
@@ -296,8 +286,8 @@ const SLOT_DEFS: Readonly<Record<ShellBookmarkPageId, Omit<ShellBookmarkSlot, "p
 };
 
 /**
- * Single-source 16 outer bookmark & catalog slots derived directly from `SHELL_BOOKMARK_PAGE_IDS`.
- * 14 destination bookmarks (#1–#14, including independent `market` and `evaluation` slots) plus `feedback` (#15) and `settings` (#16).
+ * Single-source 15 outer bookmark & catalog slots derived directly from `SHELL_BOOKMARK_PAGE_IDS`.
+ * 13 destination bookmarks (#1–#13, including independent `market` and `evaluation` slots) plus `feedback` (#14) and `settings` (#15).
  */
 export const SHELL_SLOTS: readonly ShellBookmarkSlot[] = Object.freeze(
   SHELL_BOOKMARK_PAGE_IDS.map((pageId) => Object.freeze({ pageId, ...SLOT_DEFS[pageId] })),
@@ -369,18 +359,21 @@ export function normalizeFocusPayload(raw: unknown): ShellFocusPayload | null {
   const rawPageId = opt(input.pageId);
   const rawTab = opt(input.tab);
   const legacySettingsPlugins = rawPageId === "settings" && rawTab === "plugins";
-  const tab = legacySettingsPlugins ? "installed" : rawTab;
+  const legacyCliWorkbench = rawPageId === "cli-workbench";
+  const tab = legacySettingsPlugins ? "installed" : rawTab ?? (legacyCliWorkbench ? "cli-groups" : undefined);
   const legacyMarketEval =
     rawPageId === "market" && (rawTab === "evaluate" || rawTab === "evaluation" || rawTab === "scenarios");
   const legacyPathEval = rawPageId === "plugin-hikoo-path-of-ai" && rawTab === "evaluate";
   const legacyPathPublish = rawPageId === "plugin-hikoo-path-of-ai" && rawTab === "publish";
   const mappedPageId = legacySettingsPlugins
     ? "market"
-    : legacyMarketEval || legacyPathEval
-      ? "evaluation"
-      : legacyPathPublish
-        ? "market"
-        : normalizeLegacyBookmarkPageId(rawPageId);
+    : legacyCliWorkbench
+      ? "written-chat"
+      : legacyMarketEval || legacyPathEval
+        ? "evaluation"
+        : legacyPathPublish
+          ? "market"
+          : normalizeLegacyBookmarkPageId(rawPageId);
   const targetPageId = mappedPageId || (rawSection ? pageIdForMainSection(rawSection) : undefined);
   if (!targetPageId) return null;
   const slot = slotForPageId(targetPageId);
@@ -396,7 +389,10 @@ export function normalizeFocusPayload(raw: unknown): ShellFocusPayload | null {
   const action = opt(input.action);
   const rawReturnPageId = opt(input.returnPageId);
   const migratedReturnPageId = normalizeLegacyBookmarkPageId(rawReturnPageId);
-  const normalizedReturnPageId = migratedReturnPageId === "evaluation" ? migratedReturnPageId : rawReturnPageId;
+  const normalizedReturnPageId =
+    migratedReturnPageId === "evaluation" || (rawReturnPageId === "cli-workbench" && migratedReturnPageId === "written-chat")
+      ? migratedReturnPageId
+      : rawReturnPageId;
   const returnPageId = normalizedReturnPageId
     ? SHELL_BOOKMARK_PAGE_IDS.find((id) => id === normalizedReturnPageId)
     : undefined;
@@ -436,7 +432,6 @@ export function isMainSectionPageId(pageId: string): boolean {
 
 export function isBuiltinSlot(slot: Pick<ShellBookmarkSlot, "kind">): boolean {
   return (
-    slot.kind === "builtin-cli-workbench" ||
     slot.kind === "builtin-evaluation-coming-soon" ||
     slot.kind === "builtin-feedback" ||
     slot.kind === "builtin-settings"

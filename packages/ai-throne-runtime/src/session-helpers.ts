@@ -75,28 +75,30 @@ export function parseSessionSandbox(raw: unknown): SessionSandboxSpec | undefine
     policy: value.policy === undefined ? undefined : validateWorkspaceSandboxPolicy(value.policy) };
 }
 
+async function registeredSandboxScope(home: string, { root, workspace, registration }: Awaited<ReturnType<typeof memberWorkspace>>, member: boolean) {
+  return { root: await realpath(root), workspace, policy: resolveSandboxPolicy(workspace.sandbox),
+    workspaceIds: [registration.id], workspaceRegistered: true, member,
+    readPolicy: async () => resolveSandboxPolicy((await memberWorkspace(home, registration.id)).workspace.sandbox) };
+}
+
+export async function resolveWorkspaceSandbox(home: string, cwd: string, catalog: readonly Resource[], workspaceId?: string) {
+  if (workspaceId) return registeredSandboxScope(home, await memberWorkspace(home, workspaceId), false);
+  const candidates = await Promise.all(catalog.flatMap(entry => entry.kind === "workspace" ? [
+    realpath(entry.rootPath).then(root => ({ id: entry.id, root }), () => undefined),
+  ] : []));
+  const match = candidates.flatMap(entry => entry && isPathWithin(entry.root, cwd) ? [entry] : [])
+    .sort((a, b) => b.root.length - a.root.length)[0];
+  if (match) return registeredSandboxScope(home, await memberWorkspace(home, match.id), false);
+  return { root: cwd, workspace: { repos: [] }, workspaceIds: [], workspaceRegistered: false, member: false,
+    policy: resolveSandboxPolicy(), readPolicy: undefined };
+}
+
 export async function resolveSessionSandbox(home: string, input: Input, cwd: string, catalog: readonly Resource[]) {
   const { sandbox } = input;
   const profile = input.member ?? (input.profileMember && await memberWorkspace(home, input.profileMember.workspaceId));
-  const fromWorkspace = async (location: Awaited<ReturnType<typeof memberWorkspace>>) => {
-    const { root, workspace, registration } = location;
-    return { root: await realpath(root), workspace, policy: resolveSandboxPolicy(workspace.sandbox),
-      workspaceIds: [registration.id], workspaceRegistered: true, member: profile !== undefined,
-      readPolicy: async () => resolveSandboxPolicy((await memberWorkspace(home, registration.id)).workspace.sandbox) };
-  };
-  if (profile) return fromWorkspace(profile);
+  if (profile) return registeredSandboxScope(home, profile, true);
   if (!sandbox || sandbox.scope === "none") return;
-  if (sandbox.scope === "workspace") {
-    if (sandbox.workspaceId) return fromWorkspace(await memberWorkspace(home, sandbox.workspaceId));
-    const candidates = await Promise.all(catalog.flatMap(entry => entry.kind === "workspace" ? [
-      realpath(entry.rootPath).then(root => ({ id: entry.id, root }), () => undefined),
-    ] : []));
-    const match = candidates.flatMap(entry => entry && isPathWithin(entry.root, cwd) ? [entry] : [])
-      .sort((a, b) => b.root.length - a.root.length)[0];
-    if (match) return fromWorkspace(await memberWorkspace(home, match.id));
-    return { root: cwd, workspace: { repos: [] }, workspaceIds: [], workspaceRegistered: false, member: false,
-      policy: resolveSandboxPolicy() };
-  }
+  if (sandbox.scope === "workspace") return resolveWorkspaceSandbox(home, cwd, catalog, sandbox.workspaceId);
   const items = join(home, "secretary", "items");
   const secretaryId = relative(items, dirname(sandbox.ownWorkspaceDir));
   if (!hikooIdSchema.safeParse(secretaryId).success || resolve(sandbox.ownWorkspaceDir) !== join(items, secretaryId, "workspace"))

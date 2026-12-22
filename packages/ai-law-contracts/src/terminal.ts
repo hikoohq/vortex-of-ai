@@ -4,6 +4,7 @@ import type { CoreIdentityRef } from "./identities.js";
 export type TerminalKind = "shell" | "auth" | "tui";
 export type TerminalMode = "embedded" | "external";
 export type TerminalSessionStatus = "running" | "exited";
+export type TerminalActivityState = "starting" | "active" | "idle" | "awaiting-input" | "exited";
 export type TerminalDockPosition = "bottom" | "right";
 export type TerminalSignal = "SIGHUP" | "SIGTERM" | "SIGKILL";
 export type TuiTakeoverMode = "attach" | "resume";
@@ -44,7 +45,11 @@ export interface TerminalAppsResult {
 export type WorkbenchLaunchTarget = ((CoreIdentityRef & { cwd: string; nativeSessionId?: string }) | { recordId: string }) & {
   workspaceIsolation?: boolean;
 };
-export type WorkbenchOpenTuiInput = WorkbenchLaunchTarget & { surface: "workbench" };
+export type WorkbenchOpenTuiInput = WorkbenchLaunchTarget & {
+  surface: "workbench";
+  cliGroupId?: string;
+  cliPaneId?: string;
+};
 export type ExternalOpenTuiInput = (WorkbenchLaunchTarget | { terminalId: string; workspaceIsolation?: boolean }) & {
   terminalApp: "auto" | ExternalTerminalAppId;
 };
@@ -63,6 +68,8 @@ export interface TerminalSessionMeta {
   inline?: boolean;
   workbench?: true;
   workspaceIsolation?: boolean;
+  cliGroupId?: string;
+  cliPaneId?: string;
   identityId?: string;
   harnessId?: string;
   identityName?: string;
@@ -88,6 +95,8 @@ export interface TerminalSessionInfo {
   cols: number;
   rows: number;
   status: TerminalSessionStatus;
+  activity?: TerminalActivityState;
+  lastOutputAt?: string;
   pid?: number;
   createdAt: string;
   exitedAt?: string;
@@ -106,6 +115,10 @@ export interface TerminalOpenOptions {
   cols?: number;
   rows?: number;
   focus?: boolean;
+  surface?: "workbench";
+  workspaceIsolation?: boolean;
+  cliGroupId?: string;
+  cliPaneId?: string;
   meta?: TerminalSessionMeta;
 }
 
@@ -131,6 +144,13 @@ export interface TerminalExitEvent {
   workbench?: true;
   /** The workbench session was closed and its retained replay was removed. */
   removed?: true;
+}
+
+export interface TerminalStateEvent {
+  terminalId: string;
+  activity: TerminalActivityState;
+  lastOutputAt?: string;
+  workbench?: true;
 }
 
 export type TerminalTuiExitedEvent = Pick<TerminalExitEvent, "terminalId" | "exitCode" | "signal"> & {
@@ -185,6 +205,7 @@ export const TERMINAL_HOST_EVENTS = [
   "terminal.opened",
   "terminal.data",
   "terminal.exit",
+  "terminal.state",
 ] as const;
 
 export type TerminalHostEvent = (typeof TERMINAL_HOST_EVENTS)[number];

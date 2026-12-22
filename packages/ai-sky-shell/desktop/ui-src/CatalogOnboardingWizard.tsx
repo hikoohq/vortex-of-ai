@@ -344,6 +344,7 @@ export function CatalogOnboardingWizard({
 
   const isMac = bridge?.platform === "darwin";
   const gateInstalled = installedPageIds.has("plugin-hikoo-gate-of-ai");
+  const writtenChatInstalled = installedPageIds.has("written-chat");
   const writtenTemplatesInstalled = installedPageIds.has("written-templates");
   const writtenSecretaryInstalled = installedPageIds.has("written-secretary");
   const adapterDisplayCount = Math.max(installedAdapterCount, mergedAdapters.length);
@@ -807,7 +808,7 @@ export function CatalogOnboardingWizard({
                 {tr("sky.onboarding.cardCodeTitle", "让 AI 帮你写代码")}
               </h4>
               <p className="hikoo-onboard-card-desc">
-                {tr("sky.onboarding.cardCodeDesc", "选一个项目文件夹，在内置的 AI 命令行（CLI 工作台）里让 AI 改代码、跑测试。")}
+                {tr("sky.onboarding.cardCodeDesc", "选一个项目文件夹，在主工作台「CLI 组」里让 AI 改代码、跑测试。")}
               </p>
               <div className="hikoo-onboard-card-cwd">
                 <span className="hikoo-onboard-card-cwd-label">
@@ -821,14 +822,21 @@ export function CatalogOnboardingWizard({
                   chooseLabel={tr("shared.action.browse", "浏览…")}
                 />
               </div>
+              {!writtenChatInstalled && (
+                <p className="hikoo-onboard-card-note">
+                  {tr("sky.onboarding.writtenMissingNote", "这需要「如AI所书」插件（聊天、秘书、团队和 CLI 组都在里面），点下方按钮去安装。")}
+                </p>
+              )}
               <div className="hikoo-onboard-card-foot">
                 <Button
                   size="small"
-                  variant="primary"
+                  variant={writtenChatInstalled ? "primary" : "default"}
                   data-action="scenario-write-code"
                   onClick={() => handleScenarioClick("write-code")}
                 >
-                  {tr("sky.onboarding.cardCodeAction", "打开 CLI 工作台 →")}
+                  {writtenChatInstalled
+                    ? tr("sky.onboarding.cardCodeAction", "打开 CLI 组 →")
+                    : tr("sky.onboarding.installWrittenAction", "先安装「如AI所书」→")}
                 </Button>
               </div>
             </article>

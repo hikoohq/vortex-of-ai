@@ -449,10 +449,7 @@ body {
   line-height: 1.35;
 }
 
-/* Built-in 2.0 Tabbed Pages (CLI Workbench, Feedback & Settings) and Standalone Harness Window */
-.hikoo-cli-workbench-page {
-  padding: 0 !important;
-}
+/* Built-in 2.0 Tabbed Pages (Feedback & Settings) and Standalone Harness Window */
 .sky-bookmark-dot {
   position: absolute;
   top: 5px;

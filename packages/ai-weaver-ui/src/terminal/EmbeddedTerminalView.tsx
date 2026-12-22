@@ -23,6 +23,7 @@ import {
   disposeXtermInstance,
   fitXtermLocal,
   type MountedXterm,
+  type TerminalHostShortcutAction,
 } from "./xterm-instance.js";
 
 const KEY_FONT_SIZE = "hikoo.terminal.fontSize";
@@ -48,10 +49,12 @@ export interface EmbeddedTerminalViewProps {
   visible?: boolean;
   hideHeader?: boolean;
   clearSignal?: number;
+  scrollback?: number;
   fontSize?: number;
   surface?: TerminalSurfaceMode;
   onFontSizeChange?: (next: number) => void;
   onSurfaceChange?: (next: TerminalSurfaceMode) => void;
+  onHostShortcut?: (action: TerminalHostShortcutAction) => boolean;
   onReadinessChange?: (state: TerminalReadinessState) => void;
   onExit?: (event: TerminalExitEvent) => void;
   onError?: (message: string) => void;
@@ -99,10 +102,12 @@ export function EmbeddedTerminalView({
   visible = true,
   hideHeader = false,
   clearSignal = 0,
+  scrollback,
   fontSize: controlledFontSize,
   surface: controlledSurface,
   onFontSizeChange: onControlledFontSizeChange,
   onSurfaceChange: onControlledSurfaceChange,
+  onHostShortcut,
   onReadinessChange,
   onExit,
   onError,
@@ -145,7 +150,9 @@ export function EmbeddedTerminalView({
   const terminalIdRef = useRef(terminalId);
   const visibleRef = useRef(visible);
   const fontSizeRef = useRef(fontSize);
+  const scrollbackRef = useRef(scrollback);
   const themeRef = useRef(resolved.theme);
+  const onHostShortcutRef = useRef(onHostShortcut);
   const onReadinessChangeRef = useRef(onReadinessChange);
   const readinessRef = useRef<TerminalReadinessState | null>(null);
   const onExitRef = useRef(onExit);
@@ -155,7 +162,9 @@ export function EmbeddedTerminalView({
   terminalIdRef.current = terminalId;
   visibleRef.current = visible;
   fontSizeRef.current = fontSize;
+  scrollbackRef.current = scrollback;
   themeRef.current = resolved.theme;
+  onHostShortcutRef.current = onHostShortcut;
   onReadinessChangeRef.current = onReadinessChange;
   onExitRef.current = onExit;
   onErrorRef.current = onError;
@@ -442,9 +451,12 @@ export function EmbeddedTerminalView({
     const mounted = createXtermInstance({
       host,
       fontSize: fontSizeRef.current,
+      scrollback: scrollbackRef.current,
+      cursorBlink: visibleRef.current,
       theme: themeRef.current,
       getFontSize: () => fontSizeRef.current,
       onFontSizeChange: handleFontSizeChange,
+      onHostShortcut: (action) => onHostShortcutRef.current?.(action) === true,
       onData: (data) => {
         if (!data || !bridgeRef.current) return;
         const aid = attachIdRef.current;
@@ -506,11 +518,20 @@ export function EmbeddedTerminalView({
     };
   }, [terminalId, bridge, visible, attachCurrent, releaseForId]);
 
-  // Live-update theme & fontSize without clearing scrollback.
+  // Live-update theme, fontSize, scrollback & visibility cursorBlink without clearing scrollback.
   useEffect(() => {
     const inst = instRef.current;
     if (!inst) return;
     inst.term.options.theme = resolved.theme;
+    inst.term.options.cursorBlink = visible;
+    if (
+      typeof scrollback === "number" &&
+      Number.isFinite(scrollback) &&
+      scrollback >= 100 &&
+      inst.term.options.scrollback !== Math.trunc(scrollback)
+    ) {
+      inst.term.options.scrollback = Math.trunc(scrollback);
+    }
     if (inst.term.options.fontSize !== fontSize) {
       inst.term.options.fontSize = fontSize;
       inst.lastCols = 0;
@@ -521,7 +542,7 @@ export function EmbeddedTerminalView({
       return () => cancelAnimationFrame(frame);
     }
     return undefined;
-  }, [resolved.theme, fontSize, visible, fitNow]);
+  }, [resolved.theme, fontSize, scrollback, visible, fitNow]);
 
   useUiEvent<PeerTerminalDataEvent>("terminal.data", (ev) => {
     if (

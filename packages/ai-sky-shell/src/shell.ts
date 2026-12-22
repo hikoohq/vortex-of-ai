@@ -1144,6 +1144,8 @@ export async function launchSkyShell(
     }
     if (id === "vortex.core" && (
       method === "terminal.list" && params.scope === "workbench" ||
+      method === "terminal.open" && params.surface === "workbench" ||
+      method === "locations.openTerminal" && params.surface === "workbench" ||
       method === "sessions.openTui" && params.surface === "workbench" ||
       method === "terminal.attach" && (result as { attachId?: string } | undefined)?.attachId
     )) {

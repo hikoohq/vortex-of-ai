@@ -162,21 +162,20 @@ export const CORE_BASE_POLICY = {
   "app.restart": hostOrGroups,
 } as const satisfies Record<string, CoreMethodPolicy>;
 
-const terminalWorkbench = { host: true, ui: identityPrivileges } as const;
-const terminalData = { ...terminalWorkbench, ui: [...identityPrivileges, "groups"] } as const;
+const terminalWorkbench = { host: true, ui: [...identityPrivileges, "groups"] } as const;
 export const CORE_TERMINAL_POLICY = {
   "terminal.list": terminalWorkbench,
-  "terminal.attach": terminalData,
+  "terminal.attach": terminalWorkbench,
   "locations.terminalApps": terminalWorkbench,
   "sessions.openTuiExternal": terminalWorkbench,
-  "terminal.write": terminalData,
+  "terminal.write": terminalWorkbench,
   "sessions.canAttachTui": hostOrGroups,
   "sessions.openTui": { ...terminalWorkbench, plugin: "groups" },
-  "terminal.ack": terminalData,
-  "terminal.openExternal": { host: "main" },
+  "terminal.ack": terminalWorkbench,
+  "terminal.openExternal": terminalWorkbench,
   "terminal.kill": { ...terminalWorkbench, plugin: "groups" },
-  "terminal.resize": terminalData,
-  "terminal.open": { host: "main" },
+  "terminal.resize": terminalWorkbench,
+  "terminal.open": terminalWorkbench,
 } as const satisfies Record<string, CoreMethodPolicy>;
 
 export const CORE_METHOD_POLICY = { ...CORE_BASE_POLICY, ...CORE_TERMINAL_POLICY } as const satisfies Record<string, CoreMethodPolicy>;
@@ -204,7 +203,8 @@ export function assertCorePolicy(method: CoreMethod, caller: RpcCallContext | un
   if (caller) {
     const { callerKind, callerId, windowKind } = caller;
     if (any) return;
-    if ((method === "identities.derive" || method === "identities.deriveCatalog" || method === "harnesses.listModels") &&
+    if ((method === "identities.derive" || method === "identities.deriveCatalog" || method === "harnesses.listModels" ||
+        method === "identities.catalog" || method === "locations.openTerminal") &&
         callerKind === "ui" && callerId === "hikoo.as-ai-has-written" &&
         (windowKind === "embedded" || windowKind === "standalone") && authority.hasPrivilege(callerId, "groups")) return;
     if ((method === "identities.derive" || method === "identities.deriveCatalog" ||

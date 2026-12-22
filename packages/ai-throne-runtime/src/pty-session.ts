@@ -7,8 +7,8 @@ import type { Readable, Writable } from "node:stream";
 import { StringDecoder } from "node:string_decoder";
 import {
   DETAIL_CODES, failedPrecondition, notSupported, supportsEmbeddedTerminal, unavailable, type RpcCallContext, type TerminalAttachResult,
-  type TerminalDataEvent, type TerminalExitEvent,
-  type TerminalOpenOptions, type TerminalSessionInfo, type TerminalSignal,
+  type TerminalActivityState, type TerminalDataEvent, type TerminalExitEvent,
+  type TerminalOpenOptions, type TerminalSessionInfo, type TerminalSignal, type TerminalStateEvent,
 } from "@hikoo-core/ai-law-contracts";
 import { buildIsolatedEnv } from "@hikoo-core/ai-tide-core";
 
@@ -16,9 +16,17 @@ const BATCH_BYTES = 16 * 1024;
 const REPLAY_BYTES = 128 * 1024;
 const HIGH_WATER_BYTES = 256 * 1024;
 const LOW_WATER_BYTES = 64 * 1024;
+const ACTIVITY_IDLE_SETTLE_MS = 1_800;
+const ACTIVITY_TAIL_CHARS = 256;
+const confirmationPrompt = /\[(?:[yY]\/[nN]|yes\/no)\]|\b(?:Allow|Approve|Confirm|Proceed|Continue|Trust|Password|Passphrase)\b[^\r\n]{0,60}[?:]\s*$|(?:确认|允许|继续|是否|密码|授权)[^\r\n]{0,40}[？?:：]\s*$/i;
 
 export type TerminalPeer = NonNullable<RpcCallContext["terminalPeer"]>;
 type Attachment = { owner: TerminalPeer; bytes: number; lastSeq?: number };
+type ActivityEscape = "escape" | "csi" | "osc" | "osc-escape";
+
+export function defaultTerminalShell() {
+  return process.env.SHELL || (process.platform === "darwin" ? "/bin/zsh" : "/bin/sh");
+}
 
 function dimension(value: number | undefined, fallback: number, min: number, max: number) {
   return typeof value === "number" && Number.isFinite(value) ? Math.max(min, Math.min(max, Math.trunc(value))) : fallback;
@@ -72,6 +80,11 @@ export class PtySession {
   private unackedBytes = 0;
   private readonly peers = new Map<string, Attachment>();
   private paused = false;
+  private activityReady = false;
+  private activityStopped = false;
+  private activityTimer?: ReturnType<typeof setTimeout>;
+  private activityEscape?: ActivityEscape;
+  private promptTail = "";
   readonly ready: Promise<void>;
   readonly closed: Promise<void>;
 
@@ -81,10 +94,11 @@ export class PtySession {
     onExit: (event: TerminalExitEvent) => void,
     readonly owner?: string,
     platform: NodeJS.Platform = process.platform,
+    private readonly onState?: (event: TerminalStateEvent) => void,
   ) {
     if (!supportsEmbeddedTerminal(platform)) throw terminalPlatformUnsupported();
     const terminalId = randomUUID(), dims = size(options.cols, options.rows);
-    const command = options.command ?? (process.env.SHELL || "/bin/zsh");
+    const command = options.command ?? defaultTerminalShell();
     const cwd = resolve(options.cwd ?? homedir());
     const directoryError = cwdError(cwd);
     if (directoryError) throw directoryError;
@@ -104,6 +118,7 @@ export class PtySession {
       terminalId, kind: options.kind ?? "shell", title: options.title ?? basename(command), cwd, command,
       ...dims, status: "running", pid: child.pid, createdAt: new Date().toISOString(),
       ...(options.meta && { meta: { ...options.meta } }),
+      ...(options.meta?.workbench && { activity: "starting" }),
     };
     this.input = child.stdin!;
     this.output = child.stdout!;
@@ -130,15 +145,22 @@ export class PtySession {
         if (failed) return;
         started = true;
         resolve();
+        if (this.workbench && !this.activityStopped) {
+          this.activityReady = true;
+          if (this.session.lastOutputAt) this.session.activity = "active";
+          this.settleActivity();
+        }
       });
     });
     this.closed = new Promise<void>((resolve) => {
       child.once("close", (exitCode, signal) => {
+        this.stopActivity();
         this.append(this.decoder.end());
         this.flush();
         this.detach();
         const exitedAt = new Date().toISOString();
         Object.assign(this.session, { status: "exited", exitCode, signal, exitedAt });
+        if (started && this.workbench) this.setActivity("exited");
         for (const [attachId, peer] of this.peers) this.resyncPeer(attachId, peer);
         this.peers.clear();
         resolve();
@@ -206,6 +228,14 @@ export class PtySession {
 
   write(data: string): Promise<void> {
     this.requireRunning();
+    if (this.workbench && data) {
+      if (this.pendingSize > 0) this.flush();
+      this.promptTail = "";
+      if (this.session.activity === "awaiting-input") {
+        this.setActivity("active");
+        this.settleActivity();
+      }
+    }
     if (this.paused && data.includes("\x03")) {
       this.unackedBytes = 0;
       this.resumeOutput();
@@ -223,6 +253,7 @@ export class PtySession {
   }
 
   kill(signal?: TerminalSignal): Promise<void> {
+    this.stopActivity();
     if (!this.control.destroyed && !this.control.writableEnded) {
       if (signal) this.control.end("K " + constants.signals[signal] + "\n");
       else this.control.end();
@@ -262,12 +293,74 @@ export class PtySession {
     this.onData({ terminalId: this.session.terminalId, attachId, seq: this.seq, data: "", resync: true }, peer.owner);
   }
 
+  private setActivity(activity: TerminalActivityState) {
+    if (this.session.activity === activity) return;
+    const { terminalId, lastOutputAt } = this.session;
+    this.session.activity = activity;
+    this.onState?.({ terminalId, activity, ...(lastOutputAt && { lastOutputAt }), workbench: true });
+  }
+
+  private stopActivity() {
+    this.activityStopped = true;
+    clearTimeout(this.activityTimer);
+    this.activityTimer = undefined;
+  }
+
+  private settleActivity() {
+    if (!this.activityReady || this.activityStopped) return;
+    clearTimeout(this.activityTimer);
+    this.activityTimer = setTimeout(() => {
+      this.activityTimer = undefined;
+      const line = this.promptTail.trimEnd().split(/[\r\n]/).at(-1) ?? "";
+      this.setActivity(this.promptTail.endsWith("\x07") || confirmationPrompt.test(line) ? "awaiting-input" : "idle");
+    }, ACTIVITY_IDLE_SETTLE_MS);
+    this.activityTimer.unref();
+  }
+
+  private recordActivity(output: string) {
+    this.session.lastOutputAt = new Date().toISOString();
+    if (this.activityStopped) return;
+    // Strip CSI and OSC sequences, including escapes split over multiple output batches.
+    let visible = "", start = 0;
+    for (let i = this.activityEscape ? 0 : output.indexOf("\x1b"); i >= 0 && i < output.length; i++) {
+      const char = output[i];
+      switch (this.activityEscape) {
+        case "escape":
+          this.activityEscape = char === "[" ? "csi" : char === "]" ? "osc" : undefined;
+          break;
+        case "csi":
+          if (char === "\x1b") this.activityEscape = "escape";
+          else if (char >= "@" && char <= "~") this.activityEscape = undefined;
+          break;
+        case "osc":
+          if (char === "\x07") this.activityEscape = undefined;
+          else if (char === "\x1b") this.activityEscape = "osc-escape";
+          break;
+        case "osc-escape":
+          this.activityEscape = char === "\\" || char === "\x07" ? undefined : "osc";
+          break;
+        default:
+          if (char !== "\x1b") continue;
+          visible += output.slice(start, i);
+          this.activityEscape = "escape";
+      }
+      start = i + 1;
+    }
+    this.promptTail = (this.promptTail + visible + output.slice(start)).slice(-ACTIVITY_TAIL_CHARS);
+    if (this.activityReady) {
+      this.setActivity("active");
+      this.settleActivity();
+    }
+  }
+
   private flush() {
     clearTimeout(this.flushTimer);
     this.flushTimer = undefined;
-    let bytes = Buffer.from(this.pending);
+    const output = this.pending;
     this.pending = "";
     this.pendingSize = 0;
+    if (output && this.workbench) this.recordActivity(output);
+    let bytes = Buffer.from(output);
     while (bytes.length) {
       const end = boundary(bytes, Math.min(bytes.length, BATCH_BYTES), -1);
       const chunk = bytes.subarray(0, end);

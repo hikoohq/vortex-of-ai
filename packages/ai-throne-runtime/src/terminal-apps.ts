@@ -7,7 +7,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import {
   failedPrecondition, supportsEmbeddedTerminal, unavailable, type ExternalTerminalAppId, type TerminalAppsResult, type TerminalOpenOptions,
 } from "@hikoo-core/ai-law-contracts";
-import { findPathExecutables, runProcess } from "@hikoo-core/ai-tide-core";
+import { findPathExecutables, runProcess, spawnOwned } from "@hikoo-core/ai-tide-core";
 import { writeLauncher } from "./launchers.js";
 
 const terminals = [
@@ -17,11 +17,23 @@ const terminals = [
   { id: "ghostty", name: "Ghostty", bundle: "com.mitchellh.ghostty", launch: "command" },
   { id: "alacritty", name: "Alacritty", bundle: "org.alacritty", launch: "command" },
 ] as const;
+const linuxTerminals = [
+  { id: "terminal", name: "System Terminal", command: "x-terminal-emulator", execFlag: "-e" },
+  { id: "terminal", name: "GNOME Terminal", command: "gnome-terminal", execFlag: "--", directoryFlag: "--working-directory" },
+  { id: "terminal", name: "Konsole", command: "konsole", execFlag: "-e", directoryFlag: "--workdir" },
+  { id: "terminal", name: "Xfce Terminal", command: "xfce4-terminal", execFlag: "-x", directoryFlag: "--working-directory" },
+  { id: "ghostty", name: "Ghostty", command: "ghostty", execFlag: "-e", directoryFlag: "--working-directory" },
+  { id: "alacritty", name: "Alacritty", command: "alacritty", execFlag: "-e", directoryFlag: "--working-directory" },
+] as const;
+type LinuxTerminal = {
+  id: "terminal" | "ghostty" | "alacritty"; name: string; launch: "linux"; executable: string;
+  preferred: boolean; execFlag: string; directoryFlag?: string;
+};
 type WindowsTerminal = (
   { id: "windows-terminal"; launch: "wt"; powerShell?: string } |
   { id: "powershell"; launch: "powershell" }
 ) & { name: string; executable: string; preferred: boolean };
-type InstalledTerminal = ((typeof terminals)[number] & { preferred: boolean }) | WindowsTerminal;
+type InstalledTerminal = ((typeof terminals)[number] & { preferred: boolean }) | WindowsTerminal | LinuxTerminal;
 type LaunchableTerminal = Extract<InstalledTerminal, { launch: string }>;
 const isWindowsTerminal = (app: InstalledTerminal): app is WindowsTerminal =>
   app.id === "windows-terminal" || app.id === "powershell";
@@ -38,6 +50,17 @@ function run(args) {
 }`;
 
 export async function discoverTerminalApps(run = runProcess, platform = process.platform, findExecutable = findPathExecutables): Promise<InstalledTerminal[]> {
+  if (platform === "linux") {
+    const installed = await Promise.all(linuxTerminals.map(async terminal => {
+      const [executable] = await findExecutable([terminal.command]);
+      return executable ? { ...terminal, executable, launch: "linux" as const } : undefined;
+    }));
+    const apps = new Map<LinuxTerminal["id"], LinuxTerminal>();
+    for (const terminal of installed) {
+      if (terminal && !apps.has(terminal.id)) apps.set(terminal.id, { ...terminal, preferred: apps.size === 0 });
+    }
+    return [...apps.values()];
+  }
   if (platform === "win32") {
     const { LOCALAPPDATA, SystemRoot, WINDIR } = process.env;
     const system = SystemRoot ?? WINDIR;
@@ -83,6 +106,13 @@ export async function discoverDefaultWindowsTerminal(): Promise<WindowsTerminal>
   const app = (await discoverTerminalApps()).find(isWindowsTerminal);
   if (!app) throw failedPrecondition("No supported Windows terminal is available.");
   return app;
+}
+
+export async function launchLinuxTerminal(app: LinuxTerminal, cwd: string, runner?: string) {
+  const args = app.directoryFlag ? [app.directoryFlag + "=" + cwd] : [];
+  if (runner) args.push(app.execFlag, runner);
+  const child = await spawnOwned(app.executable, args, { cwd, stdio: "ignore" });
+  child.unref();
 }
 
 // PowerShell recognizes typographic single quotes as delimiters too.
@@ -204,6 +234,9 @@ for (const signal of ["SIGHUP", "SIGTERM", "SIGINT"]) process.on(signal, () => s
     let opened: boolean;
     if (windows) {
       opened = await launchWindowsTerminal(app, launch.cwd ?? homedir(), launcher, run);
+    } else if (app.launch === "linux") {
+      await launchLinuxTerminal(app, launch.cwd ?? homedir(), launcher);
+      opened = true;
     } else {
       const result = app.launch === "applescript"
         ? await open("osascript", ["-e", `on run argv

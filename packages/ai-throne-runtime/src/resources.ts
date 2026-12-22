@@ -485,10 +485,13 @@ export class OpenResources {
       (harness) => this.confirmSession(harness, [], false), this.harnessAccounts, services.chase, services.terminals);
     this.workspaceLocations = new WorkspaceLocations(home, services.workspaceDesktop);
     if (services.terminals)
-      this.terminals = new TerminalService(services.terminals, this.sessions, privateRoot, services.adapterFor, caller =>
+      this.terminals = new TerminalService({ ...services.terminals, shellSandbox: {
+        home, network: this.network, runtimeDir: services.runtimeDir, listWorkspacePorts: workspaceId => this.workspaceServices.listPorts(workspaceId),
+      } }, this.sessions, privateRoot, services.adapterFor, caller =>
         caller?.callerKind === "host" ||
         caller?.callerKind === "ui" && ["embedded", "standalone"].some(kind => kind === caller.windowKind) &&
-          (this.authority.hasPrivilege(caller.callerId, "harness") || this.authority.hasPrivilege(caller.callerId, "identity-auth")));
+          (this.authority.hasPrivilege(caller.callerId, "harness") || this.authority.hasPrivilege(caller.callerId, "identity-auth") ||
+            this.authority.hasPrivilege(caller.callerId, "groups")));
     this.notifications = new Notifications(join(home, "cache", "notification-state.json"), async () => {
       const { harnesses } = await this.harnesses.list();
       const stale = new Map(services.hostMcpStatus?.().items.map(item => [item.targetId, item]));

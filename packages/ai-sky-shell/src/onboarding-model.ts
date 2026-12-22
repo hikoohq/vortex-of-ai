@@ -461,8 +461,15 @@ export function buildOnboardingScenarioNavigation({ scenario, selectedHarnessId,
 }): OnboardingScenarioTarget {
   const focus = { action: scenario, ...(isValidHikooId(selectedHarnessId) && { selectedHarnessId }) };
   if (scenario === "write-code") {
+    const pageId = "written-chat" as const;
+    if (!installedPageIds.has(pageId)) {
+      return { pageId: "market", focus: { tab: "installed" }, requiresPluginInstall: true, missingPluginPageId: pageId };
+    }
     const safeCwd = cwd && cwd.length <= 1024 && !/[\x00-\x1f\x7f-\x9f\u2028\u2029]/.test(cwd) && cwd.trim();
-    return { pageId: "cli-workbench", focus: { ...focus, ...(safeCwd && { cwd: safeCwd }) } };
+    return {
+      pageId,
+      focus: { ...focus, section: "chat", tab: "cli-groups", ...(safeCwd && { cwd: safeCwd }) },
+    };
   }
   const section = scenario === "browse-templates" ? "templates" : "secretary";
   const pageId = "written-" + section as "written-templates" | "written-secretary";

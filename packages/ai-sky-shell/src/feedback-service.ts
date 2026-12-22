@@ -7,7 +7,7 @@ import { homedir, release } from "node:os";
 import { basename, join } from "node:path";
 import type { BrowserWindow, Dialog, Shell } from "electron";
 import {
-  DEFAULT_UI_PREFERENCES, FEEDBACK_CATEGORIES, SHELL_BOOKMARK_PAGE_IDS, invalidArgument, isVortexError,
+  DEFAULT_UI_PREFERENCES, FEEDBACK_CATEGORIES, SHELL_BOOKMARK_PAGE_IDS, invalidArgument, isVortexError, normalizeLegacyBookmarkPageId,
   type FeedbackAttachmentInput, type FeedbackDiagnostics, type FeedbackEndpointStatus, type FeedbackExportResult,
   type FeedbackOriginPageId, type FeedbackPickImagesResult, type FeedbackSubmitFailure, type FeedbackSubmitRequest,
   type FeedbackSubmitResult, type FeedbackSubmitSuccess, type NetworkEgressEndpoint, type SecretaryFeedbackSubmitParams, type UiPreferences,
@@ -27,7 +27,9 @@ type ImageMime = FeedbackAttachmentInput["mimeType"];
 type FeedbackRequest = ReturnType<typeof validateFeedback>;
 
 export function feedbackOriginPageId(value: unknown): FeedbackOriginPageId {
-  return value === "catalog" ? value : SHELL_BOOKMARK_PAGE_IDS.find(id => id === value) ?? "unknown";
+  if (value === "catalog") return value;
+  const normalized = typeof value === "string" ? normalizeLegacyBookmarkPageId(value) : undefined;
+  return SHELL_BOOKMARK_PAGE_IDS.find(id => id === normalized) ?? "unknown";
 }
 
 const isLoopbackHttpHost = (host: string) => host === "localhost" || host === "127.0.0.1";

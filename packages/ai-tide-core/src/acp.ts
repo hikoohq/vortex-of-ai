@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { stat } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { isAbsolute, join, resolve } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import {
   DETAIL_CODES,
   HARNESS_STEER_REASONS,
@@ -50,6 +51,10 @@ import { LineTransport } from "./transport.js";
 
 type ToolPart = Extract<HarnessMessagePart, { type: "tool" }>;
 
+export const DEFAULT_ACP_INIT_TIMEOUT_MS = 15_000;
+export const DEFAULT_ACP_SESSION_OPEN_TIMEOUT_MS = 60_000;
+export const DEFAULT_ACP_COLD_START_RETRY_BACKOFF_MS = 1_200;
+
 export type AcpMcpServer =
   | { name: string; command: string; args: string[]; env: Array<{ name: string; value: string }> }
   | { type: "http" | "sse"; name: string; url: string; headers: Array<{ name: string; value: string }> };
@@ -62,6 +67,8 @@ export interface AcpConnection {
   authMethods?: unknown[];
   failureContext(): string | undefined;
   stop(): Promise<void>;
+  /** Confirms that the owned process tree and launch resources are gone before another attempt. */
+  stopAndConfirmCleanup?(): Promise<boolean>;
 }
 
 export interface ConnectAcpOptions {
@@ -83,6 +90,7 @@ export interface AcpSessionOpenOptions {
   label: string;
   targetId: string;
   cwd: string;
+  sessionOpenTimeoutMs?: number;
   resume?: boolean;
   nativeSessionId?: string;
   mcpServers?: AcpMcpServer[];
@@ -502,17 +510,18 @@ export async function connectAcpStdio(
   plan: HarnessLaunchPlan,
   options: ConnectAcpOptions,
 ): Promise<AcpConnection> {
-  const { label, timeoutMs = 15_000, diagnostics = DEFAULT_ACP_DIAGNOSTICS, onStop } = options;
+  const { label, timeoutMs = DEFAULT_ACP_INIT_TIMEOUT_MS, diagnostics = DEFAULT_ACP_DIAGNOSTICS, onStop } = options;
   const child = await spawnOwned(plan.command, plan.args, {
     cwd: plan.cwd,
     env: plan.env,
     stdio: ["pipe", "pipe", "pipe"],
   });
-  let stopped: Promise<void> | undefined;
-  const stopChild = () => (stopped ??= stopOwned(child)
-    .catch(() => undefined)
-    .then(() => onStop?.().catch(() => undefined))
-    .then(() => undefined));
+  let stopped: Promise<boolean> | undefined;
+  const stopChild = () => stopped ??= Promise.resolve().then(async () => {
+    const terminated = await stopOwned(child).catch(() => false);
+    try { await onStop?.(); } catch { return false; }
+    return terminated;
+  });
 
   if (!child.stdout || !child.stdin || !child.stderr) {
     await stopChild();
@@ -537,16 +546,17 @@ export async function connectAcpStdio(
     new LineTransport({ input: child.stdout, output: child.stdin }),
     { defaultTimeoutMs: timeoutMs },
   );
-  const stop = () => {
+  const stopAndConfirmCleanup = () => {
     peer.close();
     return stopChild();
   };
+  const stop = async () => { await stopAndConfirmCleanup(); };
   peer.onClose(() => void stopChild());
   child.once("error", () => peer.close());
   child.once("exit", () => peer.close());
 
   try {
-    const info = asRecord(await peer.call("initialize", { protocolVersion: 1, clientCapabilities: {} }));
+    const info = asRecord(await peer.call("initialize", { protocolVersion: 1, clientCapabilities: {} }, timeoutMs));
     if (info?.protocolVersion !== 1) {
       throw unavailable(`${label} did not negotiate ACP protocol version 1.`);
     }
@@ -555,6 +565,7 @@ export async function connectAcpStdio(
     return {
       peer,
       stop,
+      stopAndConfirmCleanup,
       failureContext,
       agentCapabilities,
       authMethods: Array.isArray(info.authMethods) ? info.authMethods : undefined,
@@ -564,9 +575,68 @@ export async function connectAcpStdio(
   } catch (error) {
     const diagnostic = failureContext();
     await stop();
+    if (isVortexError(error) && error.code === "TIMEOUT" && error.details?.method === "initialize") {
+      throw timeoutError(
+        `${label} ACP process did not respond to initialize within ${timeoutMs} ms. Check local CLI startup.`
+          + (diagnostic ? ` ${diagnostic}` : ""),
+        { code: "ACP_INITIALIZE_TIMEOUT", phase: "initialize", method: "initialize", timeoutMs, ...(diagnostic && { diagnostic }) },
+      );
+    }
     if (!diagnostic) throw error;
     if (isVortexError(error)) throw new VortexError(error.code, `${error.message} ${diagnostic}`, error.details);
     throw unavailable(`${label} ACP initialization failed. ${diagnostic}`);
+  }
+}
+
+type AcpSessionOpenFailureOptions = Pick<AcpSessionOpenOptions, "label" | "sessionOpenTimeoutMs" | "usingGateway"> & {
+  mcpServers?: readonly { name: string }[];
+};
+
+function acpSessionOpenFailure(error: unknown, options: AcpSessionOpenFailureOptions, diagnostic?: string, cleaned = false) {
+  const method = isVortexError(error) && error.code === "TIMEOUT" ? error.details?.method : undefined;
+  if (method === "session/new" || method === "session/load" || method === "session/resume") {
+    const { label, sessionOpenTimeoutMs: timeoutMs = DEFAULT_ACP_SESSION_OPEN_TIMEOUT_MS } = options;
+    const mcpServers = options.mcpServers?.map(({ name }) => name) ?? [];
+    return timeoutError(
+      `${label} ACP initialized, but ${method} timed out after ${timeoutMs} ms. Check the remote connection and MCP startup (configured MCP: ${mcpServers.join(", ") || "none"}).`
+        + (diagnostic ? ` ${diagnostic}` : ""),
+      { code: "ACP_SESSION_OPEN_TIMEOUT", phase: "session-open", method, timeoutMs, mcpServers,
+        retryable: method === "session/new" && cleaned, ...(diagnostic && { diagnostic }) },
+    );
+  }
+  const classified = classifyAcpError(error, options);
+  return diagnostic && isVortexError(classified)
+    ? new VortexError(classified.code, `${classified.message} ${diagnostic}`, classified.details)
+    : classified;
+}
+
+/** Adapters that open ACP sessions directly can share the same diagnostic and cleanup contract. */
+export async function stopAcpAfterSessionOpenFailure(
+  connection: Pick<AcpConnection, "failureContext" | "stop" | "stopAndConfirmCleanup">,
+  error: unknown,
+  options: AcpSessionOpenFailureOptions,
+): Promise<Error> {
+  const diagnostic = connection.failureContext();
+  const cleaned = await (connection.stopAndConfirmCleanup?.() ?? connection.stop()).catch(() => false);
+  return acpSessionOpenFailure(error, options, diagnostic, cleaned === true);
+}
+
+/** Use only for cold starts whose driver can safely repeat session/new after cleanup. */
+export async function withAcpColdStartRetry<T>(
+  openAttempt: (attempt: number) => Promise<T>,
+  { resume, backoffMs = DEFAULT_ACP_COLD_START_RETRY_BACKOFF_MS, signal }: {
+    resume?: boolean; backoffMs?: number; signal?: AbortSignal;
+  } = {},
+): Promise<T> {
+  signal?.throwIfAborted();
+  try {
+    return await openAttempt(1);
+  } catch (error) {
+    if (resume || !isVortexError(error) || error.code !== "TIMEOUT" || error.details?.code !== "ACP_SESSION_OPEN_TIMEOUT" ||
+        error.details.method !== "session/new" || error.details.retryable !== true) throw error;
+    await delay(backoffMs, undefined, { signal });
+    signal?.throwIfAborted();
+    return openAttempt(2);
   }
 }
 
@@ -1400,10 +1470,12 @@ export async function openAcpSession(
   const systemPrompt = options.systemPrompt?.trim();
   const resume = Boolean(options.resume && options.nativeSessionId?.trim());
   const requestedId = resume ? options.nativeSessionId!.trim() : undefined;
+  const sessionOpenTimeoutMs = options.sessionOpenTimeoutMs ?? DEFAULT_ACP_SESSION_OPEN_TIMEOUT_MS;
   const commands = captureAcpCommands(peer);
+  let mcpServers: AcpMcpServer[] | undefined;
 
   try {
-    const mcpServers = options.mcpServers ?? await buildAcpMcpServers(options.rawMcpServers, {
+    mcpServers = options.mcpServers ?? await buildAcpMcpServers(options.rawMcpServers, {
       label: options.label,
       cwd: options.cwd,
       env: options.mcpEnv,
@@ -1458,10 +1530,10 @@ export async function openAcpSession(
         const primary = supportsLoad ? "session/load" : "session/resume";
         const fallback = supportsLoad ? "session/resume" : "session/load";
         attached = asRecord(
-          await peer.call(primary, { ...params, sessionId: requestedId })
+          await peer.call(primary, { ...params, sessionId: requestedId }, sessionOpenTimeoutMs)
             .catch(async (err) => {
               if ((err as { code?: string })?.code === "NOT_SUPPORTED") {
-                return peer.call(fallback, { ...params, sessionId: requestedId });
+                return peer.call(fallback, { ...params, sessionId: requestedId }, sessionOpenTimeoutMs);
               }
               throw err;
             }),
@@ -1471,7 +1543,7 @@ export async function openAcpSession(
       }
       initialTranscript = collector.finish();
     } else {
-      attached = asRecord(await peer.call("session/new", params));
+      attached = asRecord(await peer.call("session/new", params, sessionOpenTimeoutMs));
     }
 
     const nativeSessionId = requestedId ?? asString(attached?.sessionId);
@@ -1570,8 +1642,9 @@ export async function openAcpSession(
       locateFile: options.locateFile,
     });
   } catch (error) {
-    await connection.stop();
-    throw classifyAcpError(error, { label: options.label, usingGateway: options.usingGateway });
+    throw await stopAcpAfterSessionOpenFailure(connection, error, {
+      label: options.label, usingGateway: options.usingGateway, sessionOpenTimeoutMs, mcpServers,
+    });
   } finally {
     commands.dispose();
   }
@@ -1579,14 +1652,15 @@ export async function openAcpSession(
 
 export async function readAcpHistory(
   plan: HarnessLaunchPlan,
-  options: HarnessReadHistoryOptions & { label: string; timeoutMs?: number; retryInSpawnCwd?: boolean },
+  options: HarnessReadHistoryOptions & { label: string; timeoutMs?: number; sessionOpenTimeoutMs?: number; retryInSpawnCwd?: boolean },
 ): Promise<HarnessHistoryResult> {
   const sessionId = options.nativeSessionId?.trim();
   if (!sessionId) throw invalidArgument("Missing nativeSessionId for ACP history read.");
   const spawnCwd = await resolveSpawnCwd(plan.cwd);
+  const sessionOpenTimeoutMs = options.sessionOpenTimeoutMs ?? DEFAULT_ACP_SESSION_OPEN_TIMEOUT_MS;
   const connection = await connectAcpStdio({ ...plan, cwd: spawnCwd }, {
     label: options.label,
-    timeoutMs: options.timeoutMs ?? 15_000,
+    timeoutMs: options.timeoutMs,
   });
   let collector = new AcpReplayCollector();
   const offReplay = connection.peer.onNotification("session/update", (notif) => {
@@ -1600,7 +1674,7 @@ export async function readAcpHistory(
         cwd: plan.cwd,
         sessionId,
         mcpServers: [],
-      });
+      }, sessionOpenTimeoutMs);
     } catch (error) {
       // Adapters whose CLI persists the load cwd must explicitly handle moved workspaces.
       if (options.retryInSpawnCwd !== false && spawnCwd !== plan.cwd && isVortexError(error) && error.code === "INVALID_ARGUMENT") {
@@ -1609,7 +1683,7 @@ export async function readAcpHistory(
           cwd: spawnCwd,
           sessionId,
           mcpServers: [],
-        });
+        }, sessionOpenTimeoutMs);
       } else {
         throw error;
       }
@@ -1617,7 +1691,7 @@ export async function readAcpHistory(
     const messages = collector.finish();
     return pageHistory(messages, options);
   } catch (error) {
-    throw classifyAcpError(error, { label: options.label });
+    throw acpSessionOpenFailure(error, options, connection.failureContext());
   } finally {
     offReplay();
     if (!connection.peer.isClosed && connection.closeSession) {

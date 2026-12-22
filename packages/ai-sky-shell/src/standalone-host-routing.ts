@@ -23,9 +23,12 @@ export function normalizeNavigatePayload(params: Record<string, unknown>, legacy
   const legacyMarketEvaluation = pageId === "market" &&
     (tab === "evaluate" || tab === "evaluation" || tab === "scenarios");
   const legacyPluginSettings = pageId === "settings" && tab === "plugins";
+  const legacyCliWorkbench = pageId === "cli-workbench";
   let target = typeof pageId === "string" ? normalizeLegacyBookmarkPageId(pageId) : undefined;
   if (pageId === undefined && section !== undefined) {
     target = "written-" + section;
+  } else if (legacyCliWorkbench) {
+    target = "written-chat";
   } else if (legacyMarketEvaluation || legacyEvaluationRoute) {
     target = "evaluation";
   } else if (legacyPluginSettings || (pageId === "plugin-hikoo-path-of-ai" && tab === "publish")) {
@@ -52,10 +55,16 @@ export function normalizeNavigatePayload(params: Record<string, unknown>, legacy
       throw invalidArgument(key + " must be a single line of at most 128 characters.");
     payload[key] = key === "tab" && legacyPluginSettings ? "installed" : value;
   }
+  if (legacyCliWorkbench && payload.tab === undefined) {
+    payload.tab = "cli-groups";
+  }
   if (returnPageId !== undefined) {
     const migrated = typeof returnPageId === "string" ? normalizeLegacyBookmarkPageId(returnPageId) : undefined;
-    // Return targets accept the evaluation alias and otherwise require canonical IDs.
-    const normalizedReturn = migrated === "evaluation" ? migrated : returnPageId;
+    // Return targets accept the evaluation and legacy cli-workbench aliases and otherwise require canonical IDs.
+    const normalizedReturn =
+      migrated === "evaluation" || (returnPageId === "cli-workbench" && migrated === "written-chat")
+        ? migrated
+        : returnPageId;
     const returnPage = SHELL_BOOKMARK_PAGE_IDS.find((id) => id === normalizedReturn);
     if (!returnPage) throw invalidArgument("Invalid returnPageId.");
     payload.returnPageId = returnPage;

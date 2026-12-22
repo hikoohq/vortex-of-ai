@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
   DEFAULT_UI_PREFERENCES, EVALUATION_COMING_SOON_CODE, EVALUATION_FEATURE_MODE, HISTORIAN_COMING_SOON_CODE, HISTORIAN_FEATURE_MODE,
-  SHELL_BOOKMARK_PAGE_IDS, classifyHarnessInstallSource, disambiguateHarnessInstallations, formatContextWindowTokens,
+  SHELL_BOOKMARK_PAGE_IDS, TERMINAL_HOST_EVENTS, classifyHarnessInstallSource, disambiguateHarnessInstallations, formatContextWindowTokens,
   formatHarnessInstallName, isEvaluationFeatureEnabled, isHistorianFeatureEnabled, mergeHarnessCapabilities, nameDiscoveredHarnessInstallations,
   isPeriodicQuotaWindow, isValidQuotaBucket, normalizeModelFamilyBucket, projectExpiredPeriodicWindow, projectQuotaSnapshot,
   quotaAlertDedupKey, quotaScopeKey, registeredHarnessDisplayNames, resolveModelContextWindow, resolveSystemLocale,
@@ -79,7 +79,7 @@ test("evaluation defaults to coming soon and supports the enabled mode", () => {
 test("deferred slots sit before feedback/settings in canonical bookmarks and saved evaluation pages migrate", () => {
   assert.deepEqual(SHELL_BOOKMARK_PAGE_IDS, [
     "written-chat", "written-secretary", "written-groups",
-    "plugin-hikoo-library-of-ai", "cli-workbench", "plugin-hikoo-echoes-of-ai",
+    "plugin-hikoo-library-of-ai", "plugin-hikoo-echoes-of-ai",
     "plugin-hikoo-path-of-ai", "written-templates", "plugin-hikoo-gate-of-ai", "plugin-hikoo-hand-of-ai",
     "market", "written-usage",
     "written-historian", "evaluation",
@@ -89,6 +89,7 @@ test("deferred slots sit before feedback/settings in canonical bookmarks and sav
     ["path-evaluation", "evaluation"],
     ["evaluation", "evaluation"],
     ["market", "market"],
+    ["cli-workbench", "written-chat"],
     ["harness", "plugin-hikoo-path-of-ai"],
     ["plugin-hikoohq-path", "plugin-hikoo-path-of-ai"],
   ]) {
@@ -96,6 +97,12 @@ test("deferred slots sit before feedback/settings in canonical bookmarks and sav
     assert.equal(preferences.lastPageId, expected);
     assert.equal(preferences.showEvalDistillActions, true);
   }
+});
+
+test("the legacy terminal preference remains valid and the host exposes terminal state events", () => {
+  assert.equal(sanitizeUiPreferences({ defaultTerminalApp: "cli-workbench" }, { ...DEFAULT_UI_PREFERENCES, defaultTerminalApp: "auto" })
+    .defaultTerminalApp, "cli-workbench");
+  assert.deepEqual(TERMINAL_HOST_EVENTS, ["terminal.opened", "terminal.data", "terminal.exit", "terminal.state"]);
 });
 
 test("busy sends default to queue and preserve a valid saved mode", () => {

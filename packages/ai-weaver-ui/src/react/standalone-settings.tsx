@@ -246,12 +246,12 @@ export function DefaultTerminalSettingRow() {
   const workbenchOption: { value: DefaultTerminalApp; title: string; desc?: string; disabled: boolean } = embeddedSupported
     ? {
         value: "cli-workbench",
-        title: t("内置 CLI 工作台（默认）", "Built-in CLI Workbench (default)"),
+        title: t("内置 CLI 组（主工作台，默认）", "Built-in CLI Groups (Main Workbench, default)"),
         disabled: false,
       }
     : {
         value: "cli-workbench",
-        title: t("内置 CLI 工作台（Windows 暂不支持）", "Built-in CLI Workbench (Unsupported on Windows)"),
+        title: t("内置 CLI 组（Windows 暂不支持）", "Built-in CLI Groups (Unsupported on Windows)"),
         desc: t(
           "Windows 暂不支持内置 PTY，将自动使用外部终端。",
           "In-app PTY is unsupported on Windows; external terminal is used instead.",
@@ -294,8 +294,8 @@ export function DefaultTerminalSettingRow() {
       )
     : !embeddedSupported && current === "cli-workbench"
       ? t(
-          "Windows 暂不支持内置 CLI 工作台，当前自动使用外部终端。",
-          "Built-in CLI Workbench is unsupported on Windows; external terminals are used automatically.",
+          "Windows 暂不支持内置 CLI 组终端，当前自动使用外部终端。",
+          "Built-in CLI Groups terminal is unsupported on Windows; external terminals are used automatically.",
         )
       : null;
 

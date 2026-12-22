@@ -320,7 +320,6 @@ function renderMotif(
         </g>
       );
 
-    case "cli-workbench":
     case "harness":
       return (
         <g strokeLinecap="round" strokeLinejoin="round">

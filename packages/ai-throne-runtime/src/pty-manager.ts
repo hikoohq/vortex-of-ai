@@ -1,7 +1,7 @@
 import { fileURLToPath } from "node:url";
 import {
   failedPrecondition, notFound, supportsEmbeddedTerminal, type TerminalDataEvent, type TerminalExitEvent,
-  type TerminalOpenedEvent, type TerminalOpenOptions, type TerminalSignal,
+  type TerminalOpenedEvent, type TerminalOpenOptions, type TerminalSignal, type TerminalStateEvent,
 } from "@hikoo-core/ai-law-contracts";
 import { unpackedPath } from "@hikoo-core/ai-tide-core";
 import { PtySession, terminalPlatformUnsupported, type TerminalPeer } from "./pty-session.js";
@@ -18,6 +18,7 @@ export class PtyManager {
   private readonly opened = new Set<Listener<TerminalOpenedEvent>>();
   private readonly data = new Set<Listener<TerminalDataEvent>>();
   private readonly exited = new Set<Listener<TerminalExitEvent>>();
+  private readonly state = new Set<Listener<TerminalStateEvent>>();
   private disposing?: Promise<void>;
 
   readonly supported: boolean;
@@ -39,7 +40,8 @@ export class PtyManager {
         } finally {
           if (!event.workbench && (options.meta?.inline || options.kind === "tui")) this.sessions.delete(event.terminalId);
         }
-      }, owner, this.platform);
+      }, owner, this.platform,
+      event => { for (const listener of this.state) listener(event, owner); });
     const { terminalId } = session.info;
     this.sessions.set(terminalId, session);
     try {
@@ -108,6 +110,11 @@ export class PtyManager {
   onExit(listener: Listener<TerminalExitEvent>) {
     this.exited.add(listener);
     return () => { this.exited.delete(listener); };
+  }
+
+  onState(listener: Listener<TerminalStateEvent>) {
+    this.state.add(listener);
+    return () => { this.state.delete(listener); };
   }
 
   private require(terminalId: string) {

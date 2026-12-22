@@ -155,6 +155,7 @@ interface WorkspaceSandboxContext {
   policy?: ResolvedSandboxPolicy;
   additionalWorkspaces?: WorkspaceLocation[];
   workspaceRegistered?: boolean;
+  ephemeralTemp?: boolean;
   member?: boolean;
   secretary?: { workspace: string; isChief?: boolean };
   runtimeDir?: string;
@@ -178,7 +179,7 @@ function seatbeltFileRules(boundary: WorkspaceFileBoundary, gitPatterns: string[
 }
 
 export async function prepareWorkspaceSandbox(
-  root: string, workspace: WorkspaceFile | Pick<WorkspaceFile, "repos" | "sandbox">, memberId: string, harnessDir: string,
+  root: string, workspace: WorkspaceFile | Pick<WorkspaceFile, "repos" | "sandbox">, memberId: string, harnessDir: string | undefined,
   environment: HarnessEnvironmentSpec | undefined, hikooHome: string, privateRoot: string, kind: "cli" | "desktop",
   nativeCodex = false, readOnly = false, allowedMemberKeyFile?: string,
   context: WorkspaceSandboxContext = {},
@@ -247,7 +248,7 @@ export async function prepareWorkspaceSandbox(
     ...credentials.map(path => ({ path, tree: true as const })),
     { path: memberDir, tree: true }, { path: join(privateDir, "harness-launchers"), tree: true }]);
   const accountFiles = await accountWritePaths(accountDir, environment?.accountWritableFiles);
-  const useShortLink = registered && process.platform === "darwin" && (await probeWorkspaceSandbox()).supported;
+  const useShortLink = !context.ephemeralTemp && registered && process.platform === "darwin" && (await probeWorkspaceSandbox()).supported;
   const short = useShortLink ? await ensureWorkspaceTmpLink(root, memberId) :
     await mkdtemp(join(tmpdir(), "hikoo-sandbox-"));
   const release = useShortLink ? undefined : async () => { await rm(short, { recursive: true, force: true }); };

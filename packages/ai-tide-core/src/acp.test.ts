@@ -4,11 +4,12 @@ import { lstat, mkdir, readFile, readlink, realpath, rm, symlink, writeFile } fr
 import { join } from "node:path";
 import { PassThrough } from "node:stream";
 import { test, type TestContext } from "node:test";
-import { fromJsonRpcError, VortexError, type HarnessMessagePart, type HarnessTurnEvent } from "@hikoo-core/ai-law-contracts";
+import { fromJsonRpcError, timeoutError, VortexError, type HarnessMessagePart, type HarnessTurnEvent } from "@hikoo-core/ai-law-contracts";
 import {
+  DEFAULT_ACP_SESSION_OPEN_TIMEOUT_MS,
   AcpReplayCollector, AcpStdioSession, AcpTurnStream, acpSessionPermissions, buildAcpMcpServers, classifyAcpError, extractServedModel,
   findAcpModelOptionValue, isConfiguredAcpMcpPermission, listAcpNativeSessions, mergeNativeSessionLists,
-  openAcpSession, readAcpCommands, readAcpHistory,
+  connectAcpStdio, openAcpSession, readAcpCommands, readAcpHistory, withAcpColdStartRetry,
 } from "./acp.js";
 import { cachedFileSize, checkNativeSessionId, linkLoginFile } from "./adapter.js";
 import { JsonRpcPeer } from "./json-rpc.js";
@@ -19,6 +20,103 @@ import { agent, fakeAgent, temporary } from "./test/acp-fixture.js";
 
 const chunk = (role: string, text: string) => ({ sessionUpdate: role + "_chunk", content: { type: "text", text } });
 const textOf = (part: HarnessMessagePart) => part.type === "text" ? part.text : undefined;
+
+test("ACP uses a separate budget for new, resume fallback, and both history load calls", async t => {
+  const f = await fakeAgent(t), call = t.mock.method(JsonRpcPeer.prototype, "call");
+  const fresh = await openAcpSession(await f.connect("history"), { ...agent, cwd: f.cwd });
+  await fresh.close();
+  const resumed = await openAcpSession(await f.connect("resume-fallback"), { ...f.resume, sessionOpenTimeoutMs: 71_000 });
+  await resumed.close();
+  await readAcpHistory(f.plan("moved-history", join(f.cwd, "missing-workspace")), {
+    ...agent, entryPath: process.execPath, nativeSessionId: "native", timeoutMs: 2_000, sessionOpenTimeoutMs: 68_000,
+  });
+  const durations = call.mock.calls.flatMap(({ arguments: [method, , timeout] }) =>
+    /^(initialize|session\/(?:new|load|resume))$/.test(method) ? [[method, timeout]] : []);
+  assert.deepEqual(durations, [
+    ["initialize", 5_000], ["session/new", DEFAULT_ACP_SESSION_OPEN_TIMEOUT_MS],
+    ["initialize", 5_000], ["session/load", 71_000], ["session/resume", 71_000],
+    ["initialize", 2_000], ["session/load", 68_000], ["session/load", 68_000],
+  ]);
+  assert.equal(DEFAULT_ACP_SESSION_OPEN_TIMEOUT_MS, 60_000);
+});
+
+test("ACP initializes within its own deadline and does not retry an initialization timeout", async t => {
+  const f = await fakeAgent(t), cleanup = t.mock.fn(async () => {});
+  const attempt = t.mock.fn(() => connectAcpStdio(f.plan("initialize-timeout"), { ...agent, timeoutMs: 120, onStop: cleanup }));
+  await assert.rejects(withAcpColdStartRetry(attempt, { backoffMs: 1 }), {
+    code: "TIMEOUT",
+    details: { code: "ACP_INITIALIZE_TIMEOUT", phase: "initialize", method: "initialize", timeoutMs: 120 },
+  });
+  assert.equal(attempt.mock.callCount(), 1);
+  assert.equal(cleanup.mock.callCount(), 1);
+});
+
+test("ACP retries once after the timed-out child and its mounted resources have been cleaned up", async t => {
+  const f = await fakeAgent(t), mount = join(f.cwd, "mounted-skill");
+  await writeFile(mount, "fixture");
+  const cleanup = t.mock.fn(() => rm(mount));
+  let firstError: unknown;
+  const attempt = t.mock.fn(async (number: number) => {
+    if (number === 2) {
+      assert.equal(cleanup.mock.callCount(), 1);
+      await assert.rejects(lstat(mount), { code: "ENOENT" });
+      const pid = Number(await readFile(join(f.cwd, "agent.pid"), "utf8"));
+      assert.throws(() => process.kill(pid, 0), { code: "ESRCH" });
+    }
+    const connection = await f.connect(number === 1 ? "new-timeout" : "history", undefined, {
+      diagnostics: [[/waiting for fixture MCP/, "MCP startup"]],
+      ...(number === 1 && { onStop: cleanup }),
+    });
+    return openAcpSession(connection, { ...agent, cwd: f.cwd, sessionOpenTimeoutMs: 120,
+      mcpServers: [{ type: "http", name: "fixture", url: "http://localhost", headers: [{ name: "authorization", value: "private-fixture" }] }],
+    }).catch(error => { firstError = error; throw error; });
+  });
+  const session = await withAcpColdStartRetry(attempt, { backoffMs: 1 });
+  assert.deepEqual(attempt.mock.calls.map(call => call.arguments[0]), [1, 2]);
+  assert.equal(session.nativeSessionId, "native");
+  assert.ok(firstError instanceof VortexError);
+  assert.equal(firstError.code, "TIMEOUT");
+  assert.deepEqual(firstError.details, { code: "ACP_SESSION_OPEN_TIMEOUT", phase: "session-open", method: "session/new",
+    timeoutMs: 120, mcpServers: ["fixture"], retryable: true, diagnostic: "MockACP ACP diagnostic: MCP startup." });
+  assert.doesNotMatch(firstError.message, /SIGTERM|private-fixture/);
+  await session.close();
+});
+
+test("ACP retry requires cleanup confirmation and stops on resume, abort, or a second failure", async t => {
+  const f = await fakeAgent(t);
+  const resume = t.mock.fn(async () =>
+    openAcpSession(await f.connect("resume-timeout"), { ...f.resume, sessionOpenTimeoutMs: 60 }));
+  await assert.rejects(withAcpColdStartRetry(resume), {
+    code: "TIMEOUT",
+    details: { code: "ACP_SESSION_OPEN_TIMEOUT", phase: "session-open", method: "session/resume",
+      timeoutMs: 60, mcpServers: [], retryable: false },
+  });
+  assert.equal(resume.mock.callCount(), 1);
+
+  const failedCleanup = t.mock.fn(async () => {
+    const connection = await f.connect("new-timeout", undefined, { onStop: async () => { throw new Error("cleanup failed"); } });
+    return openAcpSession(connection, { ...agent, cwd: f.cwd, sessionOpenTimeoutMs: 60 });
+  });
+  await assert.rejects(withAcpColdStartRetry(failedCleanup), (error: VortexError) => error.details?.retryable === false);
+  assert.equal(failedCleanup.mock.callCount(), 1);
+
+  const timeout = timeoutError("Timed out", { code: "ACP_SESSION_OPEN_TIMEOUT", method: "session/new", retryable: true });
+  const attempt = t.mock.fn(async () => { throw timeout; });
+  await assert.rejects(withAcpColdStartRetry(attempt, { resume: true, backoffMs: 1 }), timeout);
+  assert.equal(attempt.mock.callCount(), 1);
+  attempt.mock.resetCalls();
+  await assert.rejects(withAcpColdStartRetry(attempt, { backoffMs: 1 }), timeout);
+  assert.equal(attempt.mock.callCount(), 2);
+
+  const controller = new AbortController();
+  const aborting = t.mock.fn(async () => {
+    queueMicrotask(() => controller.abort());
+    throw timeout;
+  });
+  await assert.rejects(withAcpColdStartRetry(aborting, { signal: controller.signal }), { name: "AbortError" });
+  assert.equal(aborting.mock.callCount(), 1);
+});
+
 test("ACP exposes commands sent before session/new returns and replaces them with an empty update", async t => {
   const { cwd, connect } = await fakeAgent(t);
   const session = await openAcpSession(await connect("commands"), { ...agent, cwd });

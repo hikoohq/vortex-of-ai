@@ -20,6 +20,7 @@ import {
   type TerminalExitEvent,
   type TerminalOpenedEvent,
   type TerminalSessionInfo,
+  type TerminalStateEvent,
   type UiPreferences,
 } from "@hikoo-core/ai-law-contracts";
 import {
@@ -48,7 +49,6 @@ import {
   type ActionMenuItem,
   type HarnessEntry,
 } from "@hikoo-core/ai-weaver-ui/react";
-import { CliWorkbench, type CliWorkbenchLaunchIntent } from "@hikoo-core/ai-weaver-ui/terminal";
 import {
   BUILTIN_PAGE_IDS,
   queryBookSlots,
@@ -71,7 +71,6 @@ import {
 } from "./SettingsView.js";
 import { RailFeedbackButton } from "./RailFeedbackButton.js";
 import { EmbeddedPlaceholder, useSkyChrome } from "./skyChrome.js";
-import { terminalOpenFocus } from "./terminal-open-focus.js";
 import { isDockManagedTerminal, TerminalDock, type TerminalDockSummary } from "./TerminalDock.js";
 import {
   SHELL_SLOTS,
@@ -156,9 +155,7 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
   const feedbackOrbBusyRef = useRef(false);
   const recapturePendingRef = useRef(false);
   const [settingsTab, setSettingsTab] = useState<SettingsTabId>("general");
-  const [cliRunningCount, setCliRunningCount] = useState(0);
-  const [cliFocusTerminalId, setCliFocusTerminalId] = useState<string | null>(null);
-  const [cliLaunchIntent, setCliLaunchIntent] = useState<CliWorkbenchLaunchIntent | null>(null);
+  const [workbenchSessions, setWorkbenchSessions] = useState<TerminalSessionInfo[]>([]);
   const [harnessFallbackFocus, setHarnessFallbackFocus] = useState<{
     seq: number;
     harnessId?: string;
@@ -203,6 +200,16 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
     }
     return { open: nativeTerminalOpen, runningCount, tuiCount: 0 };
   }, [nativeOverlaysAvailable, fallbackTerminalSummary, dockSessions, nativeTerminalOpen]);
+  const { cliRunningCount, cliAttentionCount } = useMemo(() => {
+    let running = 0;
+    let attention = 0;
+    for (const session of workbenchSessions) {
+      if (session.status !== "running") continue;
+      running += 1;
+      if (session.activity === "awaiting-input") attention += 1;
+    }
+    return { cliRunningCount: running, cliAttentionCount: attention };
+  }, [workbenchSessions]);
   const notificationSummary = useMemo(
     () => ({ open: notificationOpen, unreadCount: notificationUnreadCount }),
     [notificationOpen, notificationUnreadCount],
@@ -214,7 +221,6 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
   const lastOriginPageRef = useRef<FeedbackOriginPageId>(lastOriginPageId);
   const feedbackDraftRef = useRef<FeedbackDraftState | null>(null);
   const prefillSeqRef = useRef(0);
-  const cliPrefillSeqRef = useRef(0);
   const harnessFallbackSeqRef = useRef(0);
   const credentialsFocusSeqRef = useRef(0);
   const toolsRef = useRef(tools);
@@ -467,6 +473,19 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
     }
   }, [bridge, nativeOverlaysAvailable]);
 
+  const syncWorkbenchTerminals = useCallback(async () => {
+    if (!bridge) return;
+    try {
+      // Invoke directly (not via coreCall/throne.call) so shell.ts delegate() registers mainWindow in workbenchWindows.
+      const res = await bridge.invoke<{ sessions: TerminalSessionInfo[] }>("terminal.list", {
+        scope: "workbench",
+      });
+      setWorkbenchSessions((res?.sessions ?? []).filter((s) => s.meta?.workbench === true));
+    } catch {
+      // Ignore transient daemon startup gaps.
+    }
+  }, [bridge]);
+
   const syncNotificationUnread = useCallback(async () => {
     if (!bridge) return;
     try {
@@ -482,6 +501,10 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
   }, [syncHostTerminalCount]);
 
   useEffect(() => {
+    void syncWorkbenchTerminals();
+  }, [syncWorkbenchTerminals]);
+
+  useEffect(() => {
     void syncNotificationUnread();
   }, [syncNotificationUnread]);
 
@@ -491,7 +514,20 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
 
   useUiEvent<TerminalOpenedEvent>("terminal.opened", (payload) => {
     const session = payload?.session;
-    if (!nativeOverlaysAvailable || !session?.terminalId || !isDockManagedTerminal(session)) return;
+    if (!session?.terminalId) return;
+    if (session.meta?.workbench === true) {
+      setWorkbenchSessions((prev) => {
+        const idx = prev.findIndex((s) => s.terminalId === session.terminalId);
+        if (idx >= 0) {
+          const next = [...prev];
+          next[idx] = session;
+          return next;
+        }
+        return [...prev, session];
+      });
+      return;
+    }
+    if (!nativeOverlaysAvailable || !isDockManagedTerminal(session)) return;
     setDockSessions((prev) => {
       const idx = prev.findIndex((s) => s.terminalId === session.terminalId);
       if (idx >= 0) {
@@ -503,8 +539,44 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
     });
   });
 
+  useUiEvent<TerminalStateEvent>("terminal.state", (ev) => {
+    if (!ev?.terminalId || ev.workbench !== true) return;
+    setWorkbenchSessions((prev) => {
+      const idx = prev.findIndex((s) => s.terminalId === ev.terminalId);
+      if (idx < 0) return prev;
+      const cur = prev[idx]!;
+      if (cur.activity === ev.activity && cur.lastOutputAt === ev.lastOutputAt) return prev;
+      const next = [...prev];
+      next[idx] = {
+        ...cur,
+        activity: ev.activity,
+        ...(ev.lastOutputAt ? { lastOutputAt: ev.lastOutputAt } : {}),
+      };
+      return next;
+    });
+  });
+
   useUiEvent<TerminalExitEvent>("terminal.exit", (ev) => {
-    if (!nativeOverlaysAvailable || !ev?.terminalId) return;
+    if (!ev?.terminalId) return;
+    if (ev.workbench === true) {
+      setWorkbenchSessions((prev) => {
+        if (ev.removed === true) return prev.filter((s) => s.terminalId !== ev.terminalId);
+        const idx = prev.findIndex((s) => s.terminalId === ev.terminalId);
+        if (idx < 0) return prev;
+        const next = [...prev];
+        next[idx] = {
+          ...next[idx]!,
+          status: "exited",
+          activity: "exited",
+          exitCode: ev.exitCode,
+          signal: ev.signal,
+          exitedAt: ev.exitedAt,
+        };
+        return next;
+      });
+      return;
+    }
+    if (!nativeOverlaysAvailable) return;
     setDockSessions((prev) =>
       prev.map((s) =>
         s.terminalId === ev.terminalId
@@ -941,19 +1013,32 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
     [bridge, toast],
   );
 
-  const applyTerminalFocus = useCallback((pageId: string, focus: Omit<ShellFocusPayload, "pageId"> | undefined, allowAutoLaunch: boolean) => {
-    const target = terminalOpenFocus(pageId, focus);
-    if (!target) return;
-    if ("terminalId" in target) {
-      setCliFocusTerminalId(target.terminalId);
-      setCliLaunchIntent(null);
-    } else setCliLaunchIntent({ seq: ++cliPrefillSeqRef.current, allowAutoLaunch, ...target.launch });
-  }, []);
+  const redirectMissingWrittenCliGroups = useCallback(
+    (pageId: string, focus?: Omit<ShellFocusPayload, "pageId">): boolean => {
+      if (pageId !== "written-chat" || focus?.tab !== "cli-groups") return false;
+      const chatSlot = slotForPageId("written-chat");
+      if (!chatSlot || isSlotInstalled(chatSlot, toolsRef.current)) return false;
+      toast.push({
+        id: "sky-cli-written-missing",
+        tone: "warn",
+        text: tr("sky.chrome.writtenRequiredForCli", "请先在「插件与市场」安装「如AI所书」以使用 CLI 组。"),
+      });
+      const marketPayload: ShellFocusPayload = { pageId: "market", tab: "installed" };
+      pendingFocusRef.current = marketPayload;
+      if (activePageRef.current === "market") {
+        void dispatchFocusForPage("market", marketPayload);
+      } else {
+        void bookRef.current?.selectPage("market", true);
+      }
+      return true;
+    },
+    [dispatchFocusForPage, toast],
+  );
 
   const handleGotoPage = useCallback((pageId: string, focus?: Omit<ShellFocusPayload, "pageId">) => {
     if (!initializedLandingRef.current) userNavigatedRef.current = true;
     const slot = slotForPageId(pageId);
-    if (slot) applyTerminalFocus(slot.pageId, focus, true);
+    if (slot && redirectMissingWrittenCliGroups(slot.pageId, focus)) return;
     if (slot?.pageId === "settings") {
       const targetTab = resolveSettingsTabId(focus?.tab);
       if (targetTab) {
@@ -982,7 +1067,7 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
       }
     }
     void bookRef.current?.selectPage(pageId, true);
-  }, [applyTerminalFocus, dispatchFocusForPage]);
+  }, [dispatchFocusForPage, redirectMissingWrittenCliGroups]);
 
   const handleOpenMarketInstalled = useCallback((itemId?: string) => {
     const id = typeof itemId === "string" && itemId.trim() ? itemId.trim() : undefined;
@@ -1017,10 +1102,6 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
 
   const handleConsumePrefill = useCallback((seq: number) => {
     setFeedbackPrefill((prev) => (prev && prev.seq === seq ? null : prev));
-  }, []);
-
-  const handleConsumeCliLaunchIntent = useCallback((seq: number) => {
-    setCliLaunchIntent((prev) => (prev && prev.seq === seq ? null : prev));
   }, []);
 
   const handleReturnPreviousPage = useCallback(() => {
@@ -1254,7 +1335,7 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
     const focus = normalizeFocusPayload(raw);
     if (!focus) return;
     if (!initializedLandingRef.current) userNavigatedRef.current = true;
-    applyTerminalFocus(focus.pageId, focus, false);
+    if (redirectMissingWrittenCliGroups(focus.pageId, focus)) return;
     const requestHarnessFallback = (payload: ShellFocusPayload) => {
       setSettingsTab("harness");
       if (payload.action === "scan" || payload.itemId || payload.returnPageId) {
@@ -1439,6 +1520,7 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
     dirtyFlagsRef.current.resources = true;
     dirtyFlagsRef.current.inventory = true;
     void syncHostTerminalCount();
+    void syncWorkbenchTerminals();
     void syncNotificationUnread();
     const onCatalog = activePageRef.current === "catalog";
     const onMarket = activePageRef.current === "market";
@@ -1465,22 +1547,38 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
   }, [tools]);
 
   useEffect(() => {
-    const activeDots = new Set<string>();
+    const activeDots = new Map<string, string>();
+    const blockingAria = tr("sky.chrome.blockingDotAria", "有阻塞项待处理");
     if (blockingDots.path) {
-      activeDots.add(pathInstalled ? "plugin-hikoo-path-of-ai" : "settings");
+      activeDots.set(pathInstalled ? "plugin-hikoo-path-of-ai" : "settings", blockingAria);
     }
     if (blockingDots.settings) {
-      activeDots.add("settings");
+      activeDots.set("settings", blockingAria);
     }
     if (pluginErrorCount > 0) {
-      activeDots.add("market");
+      activeDots.set("market", blockingAria);
     }
-    const dotAria = tr("sky.chrome.blockingDotAria", "有阻塞项待处理");
+    if (cliAttentionCount > 0) {
+      activeDots.set("written-chat", tr("sky.chrome.cliAttentionDotAria", "有 CLI 窗格等待输入或确认"));
+    }
     for (const slot of SHELL_SLOTS) {
       const btn = document.getElementById(`tab-${slot.pageId}`);
       if (!btn) continue;
+      if (slot.pageId === "written-chat") {
+        const baseTitle = slotFullTitle(slot);
+        if (cliRunningCount > 0) {
+          btn.title = baseTitle + tr("sky.chrome.cliRunningTitleSuffix", "（{count} 个 CLI 运行中）", {
+            count: cliRunningCount,
+          });
+          btn.dataset.cliRunning = String(cliRunningCount);
+        } else {
+          btn.title = baseTitle;
+          delete btn.dataset.cliRunning;
+        }
+      }
       const existing = btn.querySelector<HTMLElement>(".sky-bookmark-dot");
-      if (activeDots.has(slot.pageId)) {
+      const dotAria = activeDots.get(slot.pageId);
+      if (dotAria) {
         const dot = existing ?? document.createElement("span");
         dot.className = "sky-bookmark-dot";
         dot.setAttribute("aria-label", dotAria);
@@ -1490,7 +1588,16 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
         existing.remove();
       }
     }
-  }, [blockingDots.path, blockingDots.settings, pathInstalled, pluginErrorCount, bookSignature, locale]);
+  }, [
+    blockingDots.path,
+    blockingDots.settings,
+    cliAttentionCount,
+    cliRunningCount,
+    pathInstalled,
+    pluginErrorCount,
+    bookSignature,
+    locale,
+  ]);
 
   const activeSlot = slotForPageId(activePageId);
   const activeTool = activeSlot ? toolForSlot(tools, activeSlot) : undefined;
@@ -1590,22 +1697,6 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
             />
           </SurfaceScopeProvider>,
           slots.catalogContent,
-        )}
-
-      {slots?.cliWorkbenchContent &&
-        createPortal(
-          <SurfaceScopeProvider active={activePageId === "cli-workbench"} portalContainer={slots.workArea}>
-            <CliWorkbench
-              surface="host"
-              active={activePageId === "cli-workbench"}
-              focusTerminalId={cliFocusTerminalId}
-              launchIntent={cliLaunchIntent}
-              onConsumeLaunchIntent={handleConsumeCliLaunchIntent}
-              onRunningCountChange={setCliRunningCount}
-              onOpenIdentities={() => (pathInstalled ? handleGotoPage("plugin-hikoo-path-of-ai") : handleOpenSettingsHarness())}
-            />
-          </SurfaceScopeProvider>,
-          slots.cliWorkbenchContent,
         )}
 
       {slots?.evaluationComingSoonContent &&

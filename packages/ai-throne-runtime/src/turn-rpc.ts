@@ -1,5 +1,11 @@
 const privateSendMethods = new Set(["secretary.chat.send", "members.directSend", "relay.send"]);
+const sessionOpenMethods = new Set([
+  "sessions.open", "sessions.openMember", "sessions.resume", "members.start", "members.restart", "relay.start", "secretary.session.start",
+]);
 const qoderWizardTargets = new Set(["qoder-cli", "qoder-cn-cli"]);
+
+/** Covers two ACP launch attempts and their cleanup and backoff. */
+export const SESSION_OPEN_RPC_TIMEOUT_MS = 240_000;
 
 /** Bounded RPC timeout for Qoder interactive login (10 min) + probe/navigation/cleanup. */
 export const QODER_WIZARD_PROBE_TIMEOUT_MS = 720_000;
@@ -17,6 +23,10 @@ export function isTurnRpc(method: unknown, params?: unknown): boolean {
     typeof input.text === "string" && /^\/[^\s/]+(?=\s|$)/.test(input.text.trimStart());
 }
 
+export function sessionOpenRpcTimeoutMs(method: unknown): number | undefined {
+  return typeof method === "string" && sessionOpenMethods.has(method) ? SESSION_OPEN_RPC_TIMEOUT_MS : undefined;
+}
+
 export function gatewayWizardTimeoutMs(method: unknown, params?: unknown): number | undefined {
   if (typeof params !== "object" || params === null) return undefined;
   const input = params as Record<string, unknown>;
@@ -24,4 +34,8 @@ export function gatewayWizardTimeoutMs(method: unknown, params?: unknown): numbe
   if (method === "gateways.externalConfig.runWizard") return QODER_WIZARD_CLIENT_TIMEOUT_MS;
   if (method === "harnesses.configureGateway" && input.phase !== "commit") return QODER_WIZARD_PROBE_TIMEOUT_MS;
   return undefined;
+}
+
+export function hostCallTimeoutMs(method: unknown, params: unknown): number {
+  return isTurnRpc(method, params) ? 0 : sessionOpenRpcTimeoutMs(method) ?? gatewayWizardTimeoutMs(method, params) ?? 120_000;
 }
