@@ -3,7 +3,10 @@ import { useUiLocale } from "@hikoo-core/ai-weaver-ui/react";
 
 export interface RailFeedbackButtonProps {
   visible: boolean;
+  /** True when the full Feedback bookmark page is currently active. */
   active?: boolean;
+  /** True when the in-place quick-feedback overlay popup is currently open. */
+  popupOpen?: boolean;
   capturing?: boolean;
   onCapture: () => void;
 }
@@ -11,26 +14,32 @@ export interface RailFeedbackButtonProps {
 export function RailFeedbackButton({
   visible,
   active = false,
+  popupOpen = false,
   capturing = false,
   onCapture,
 }: RailFeedbackButtonProps) {
   useUiLocale();
   if (!visible) return null;
 
+  const highlighted = active || popupOpen;
   const visibleLabel = tr("sky.slot.feedback.rail", "反馈");
   const title = capturing
     ? tr("sky.chrome.quickFeedbackCapturing", "正在截取当前页面…")
-    : tr("sky.chrome.quickFeedbackTitle", "遇到问题、卡顿或好点子？随时告诉我们");
+    : popupOpen
+      ? tr("sky.chrome.quickFeedbackCloseAria", "收起快速反馈浮窗")
+      : tr("sky.chrome.quickFeedbackTitle", "遇到问题、卡顿或好点子？随时告诉我们");
 
   return (
     <button
       id="btn-rail-feedback-capture"
       type="button"
-      className={`sky-rail-feedback-btn${active ? " is-active" : ""}`}
+      className={`sky-rail-feedback-btn${highlighted ? " is-active" : ""}${popupOpen ? " is-popup-open" : ""}`}
       data-action="rail-feedback-capture"
       title={title}
       aria-label={title}
-      aria-current={active ? "page" : undefined}
+      aria-haspopup="dialog"
+      aria-expanded={popupOpen}
+      aria-current={active && !popupOpen ? "page" : undefined}
       aria-busy={capturing || undefined}
       disabled={capturing}
       onClick={onCapture}

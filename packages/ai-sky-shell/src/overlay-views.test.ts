@@ -1,18 +1,20 @@
 import * as assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
-import { test } from "node:test";
+import { test, type TestContext } from "node:test";
 import type { BrowserWindow, WebContentsView } from "electron";
 import {
   BELL_TOGGLE_DEBOUNCE_MS,
   clampTerminalRatio,
   computeEvaluationDrawerBounds,
   computeNotificationBounds,
+  computeQuickFeedbackBounds,
   computeTerminalDrawerBounds,
   ShellOverlayViewsController,
   type ShellOverlayState,
 } from "./overlay-views.js";
 import type { PreferencesStore } from "./preferences.js";
 import type { StaticProtocolRegistry } from "./protocol.js";
+import { QUICK_FEEDBACK_OPEN_EVENT, type QuickFeedbackOverlaySession } from "./quick-feedback-contract.js";
 import { EmbeddedViewManager } from "./views.js";
 
 function createFakeHostWindow() {
@@ -132,23 +134,25 @@ test("EmbeddedViewManager maintains terminal-drawer < notification-center z-orde
   assert.deepEqual(children, [embedded, notif]);
 });
 
-test("notification-center stays above drawers and degrades notificationAvailable=false on load/renderer failure", async t => {
+test("quick feedback is topmost and notification-center degrades on load/renderer failure", async t => {
   assert.equal(BELL_TOGGLE_DEBOUNCE_MS, 320);
   const { win, children } = createFakeHostWindow();
   const { FakeView } = createFakeViewClass();
   const manager = new EmbeddedViewManager({ window: win, preloadPath: "", createView: () => new FakeView() });
   const notification = new FakeView();
+  const quickFeedback = new FakeView();
   const market = new FakeView();
   const evaluation = new FakeView();
   const terminal = new FakeView();
   const embedded = new FakeView();
   manager.setOverlayView("evaluation-drawer", evaluation);
+  manager.setOverlayView("quick-feedback", quickFeedback);
   manager.setOverlayView("terminal-drawer", terminal);
   manager.setOverlayView("notification-center", notification);
   manager.setOverlayView("market-publish-drawer", market);
   win.contentView.addChildView(embedded);
   manager.ensureOverlayOnTop();
-  assert.deepEqual(children, [embedded, terminal, evaluation, market, notification]);
+  assert.deepEqual(children, [embedded, terminal, evaluation, market, notification, quickFeedback]);
   manager.disposeAll();
 
   for (const failure of ["load", "renderer"] as const) {
@@ -182,6 +186,116 @@ test("notification-center stays above drawers and degrades notificationAvailable
       assert.equal(controller.getState().notificationOpen, false);
       assert.equal(states.at(-1)?.notificationAvailable, false);
       assert.equal(controller.setNotification({ open: true }).notificationOpen, false);
+    });
+  }
+});
+
+const feedbackSession: QuickFeedbackOverlaySession = {
+  seq: 1,
+  originPageId: "catalog",
+  capture: {
+    capturedAt: "2026-12-22T12:00:00.000Z", originPageId: "catalog", viewport: { width: 1200, height: 800 },
+    degraded: true, shell: null, embedded: null,
+  },
+};
+
+function quickFeedbackFixture(t: TestContext, load?: (url: string) => Promise<void>) {
+  const { win, children } = createFakeHostWindow();
+  const { FakeView, created } = createFakeViewClass(load);
+  const views = new EmbeddedViewManager({ window: win, preloadPath: "", createView: () => new FakeView() });
+  const states: ShellOverlayState[] = [];
+  const controller = new ShellOverlayViewsController({
+    window: win,
+    views,
+    preloadPath: "",
+    homeArguments: [],
+    hasQuickFeedbackOverlay: true,
+    WebContentsView: FakeView,
+    preferences: { get: () => ({}) } as PreferencesStore,
+    staticProtocol: {
+      urlFor: (_scope: string, file: string) => `vortex://app/${file}`,
+      useSession: () => {},
+    } as unknown as StaticProtocolRegistry,
+    bindOverlayView: () => {},
+    onStateChange: state => states.push(state),
+  });
+  t.after(() => controller.dispose());
+  return { win, children, created, states, controller };
+}
+
+test("quick feedback uses stage bounds and retains its view across hiding, suspension and notification changes", async t => {
+  const { win, children, created, controller } = quickFeedbackFixture(t);
+  const hostFocus = t.mock.method(win.webContents, "focus");
+  controller.setNotification({ open: true });
+  controller.setQuickFeedback({ open: true, session: feedbackSession });
+  const [notification, popup] = created;
+  const sent = t.mock.method(popup.webContents, "send");
+  assert.equal(controller.getState().notificationOpen, false);
+  await new Promise<void>(resolve => setImmediate(resolve));
+  assert.equal(popup.visible, true);
+  assert.equal(notification.visible, false);
+  assert.deepEqual(popup.bounds, { x: 0, y: 0, width: 1200, height: 800 });
+  assert.equal(children.at(-1), popup);
+
+  const stage = { x: 0.5, y: 40.7, width: 519.6, height: 379.4 };
+  controller.syncLayout({ stageBounds: stage });
+  assert.deepEqual(popup.bounds, computeQuickFeedbackBounds(stage));
+  assert.deepEqual(popup.bounds, { x: 1, y: 41, width: 520, height: 379 });
+
+  const previousFocus = popup.webContents.focused;
+  controller.setQuickFeedbackTemporarilyHidden(true);
+  assert.equal(popup.visible, false);
+  assert.equal(popup.webContents.throttled, true);
+  assert.equal(controller.getQuickFeedbackState().open, true);
+  controller.setModalSuspended(true);
+  assert.equal(controller.getQuickFeedbackState().open, false);
+  assert.equal(controller.getQuickFeedbackState().session, feedbackSession);
+  controller.setModalSuspended(false);
+  assert.equal(popup.visible, false);
+  controller.setQuickFeedbackTemporarilyHidden(false);
+  assert.equal(popup.visible, true);
+  assert.equal(popup.webContents.throttled, false);
+  assert.equal(popup.webContents.focused, previousFocus + 1);
+
+  controller.setNotification({ open: true });
+  assert.equal(notification.visible, true);
+  assert.equal(popup.visible, false);
+  assert.equal(controller.getQuickFeedbackState().session, null);
+  const second = { ...feedbackSession, seq: 2 };
+  controller.setQuickFeedback({ open: true, session: second });
+  assert.equal(popup.visible, true);
+  assert.equal(notification.visible, false);
+  assert.deepEqual(created, [notification, popup]);
+  const sessionEvents = sent.mock.calls.filter(({ arguments: args }) => args[1] === QUICK_FEEDBACK_OPEN_EVENT);
+  assert.deepEqual(sessionEvents.map(({ arguments: args }) => args[2]), [feedbackSession, second]);
+
+  const priorHostFocus = hostFocus.mock.callCount();
+  controller.setModalSuspended(true);
+  assert.equal(popup.visible, false);
+  controller.setModalSuspended(false);
+  assert.equal(popup.visible, true);
+  controller.setQuickFeedback({ open: false });
+  assert.equal(popup.visible, false);
+  assert.equal(popup.webContents.destroyed, false);
+  assert.equal(hostFocus.mock.callCount(), priorHostFocus + 1);
+});
+
+test("quick feedback removes its view and broadcasts unavailable on renderer or load failure", async t => {
+  for (const failure of ["load", "renderer"] as const) {
+    await t.test(failure, async t => {
+      const { children, created, states, controller } = quickFeedbackFixture(t, failure === "load"
+        ? async () => { throw new Error("quick feedback load failed"); }
+        : undefined);
+      assert.equal(controller.isQuickFeedbackAvailable(), true);
+      controller.setQuickFeedback({ open: true, session: feedbackSession });
+      await new Promise<void>(resolve => setImmediate(resolve));
+      if (failure === "renderer") created[0].webContents.emit("render-process-gone");
+      assert.deepEqual(controller.getQuickFeedbackState(), { available: false, open: false, session: null });
+      assert.equal(states.at(-1)?.quickFeedbackAvailable, false);
+      assert.equal(states.at(-1)?.quickFeedbackOpen, false);
+      assert.equal(created[0].webContents.destroyed, true);
+      assert.deepEqual(children, []);
+      assert.equal(controller.setQuickFeedback({ open: true, session: feedbackSession }).quickFeedbackOpen, false);
     });
   }
 });

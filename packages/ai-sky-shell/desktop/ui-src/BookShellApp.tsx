@@ -177,6 +177,8 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
   const [nativeOverlaysAvailable, setNativeOverlaysAvailable] = useState(Boolean(views));
   const [notificationAvailable, setNotificationAvailable] = useState(Boolean(views));
   const [notificationOpen, setNotificationOpen] = useState(false);
+  const [quickFeedbackAvailable, setQuickFeedbackAvailable] = useState(Boolean(views));
+  const [quickFeedbackOpen, setQuickFeedbackOpen] = useState(false);
   const [notificationUnreadCount, setNotificationUnreadCount] = useState(0);
   const [blockingDots, setBlockingDots] = useState<{ path: boolean; settings: boolean }>({
     path: false,
@@ -228,6 +230,8 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
   useNativeNotificationRef.current = useNativeNotification;
   const notificationOpenRef = useRef(notificationOpen);
   notificationOpenRef.current = notificationOpen;
+  const quickFeedbackOpenRef = useRef(quickFeedbackOpen);
+  quickFeedbackOpenRef.current = quickFeedbackOpen;
   const desiredNotificationOpenRef = useRef(false);
   const notificationFallbackRef = useRef<HTMLDivElement | null>(null);
   const prevNotificationOpenRef = useRef(false);
@@ -395,21 +399,28 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
         available?: boolean;
         notificationOpen?: boolean;
         notificationAvailable?: boolean;
+        quickFeedbackOpen?: boolean;
+        quickFeedbackAvailable?: boolean;
         terminalOpen?: boolean;
       }>("shell.overlay.state", {})
       .then((res) => {
         if (!alive || !res) return;
         const overlaysOk = Boolean(res.available);
         const notifOk = typeof res.notificationAvailable === "boolean" ? res.notificationAvailable : overlaysOk;
+        const qfOk = typeof res.quickFeedbackAvailable === "boolean" ? res.quickFeedbackAvailable : overlaysOk;
         setNativeOverlaysAvailable(overlaysOk);
         setNotificationAvailable(notifOk);
+        setQuickFeedbackAvailable(qfOk);
         if (typeof res.notificationOpen === "boolean") setNotificationOpen(res.notificationOpen);
+        if (typeof res.quickFeedbackOpen === "boolean") setQuickFeedbackOpen(res.quickFeedbackOpen);
         if (typeof res.terminalOpen === "boolean") setNativeTerminalOpen(res.terminalOpen);
       })
       .catch(() => {
         if (alive) {
           setNativeOverlaysAvailable(false);
           setNotificationAvailable(false);
+          setQuickFeedbackAvailable(false);
+          setQuickFeedbackOpen(false);
         }
       });
     return () => {
@@ -420,9 +431,17 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
   useUiEvent<{
     notificationOpen?: boolean;
     notificationAvailable?: boolean;
+    quickFeedbackOpen?: boolean;
+    quickFeedbackAvailable?: boolean;
     terminalOpen?: boolean;
   }>("shell.overlay.state", (payload) => {
     if (typeof payload?.terminalOpen === "boolean") setNativeTerminalOpen(payload.terminalOpen);
+    if (typeof payload?.quickFeedbackAvailable === "boolean") {
+      setQuickFeedbackAvailable(payload.quickFeedbackAvailable);
+    }
+    if (typeof payload?.quickFeedbackOpen === "boolean") {
+      setQuickFeedbackOpen(payload.quickFeedbackOpen);
+    }
     if (typeof payload?.notificationAvailable === "boolean") {
       setNotificationAvailable(payload.notificationAvailable);
       if (payload.notificationAvailable) setNotificationFallbackOpen(false);
@@ -687,16 +706,20 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [bookSignature]);
 
-  // Keep Feedback as a single rail entry: when the pinned rail footer button is enabled,
-  // hide the duplicate `#tab-feedback` in the scrollable tab list (15 tabs + 1 pinned footer = 16);
-  // when disabled in Settings, unhide `#tab-feedback` so Feedback stays reachable.
+  // Keep Feedback as a single rail entry: when the pinned rail footer button is enabled
+  // and the in-place quick-feedback overlay is available, hide the duplicate `#tab-feedback`
+  // in the scrollable tab list; when disabled or unavailable, unhide `#tab-feedback` so full
+  // Feedback stays directly reachable without forcing an unexpected page navigation.
   useLayoutEffect(() => {
     if (typeof document === "undefined") return;
     const feedbackTab = document.getElementById("tab-feedback");
     if (feedbackTab) {
-      feedbackTab.hidden = preferences.feedbackOrb !== false;
+      feedbackTab.hidden =
+        preferences.feedbackOrb !== false &&
+        nativeOverlaysAvailable &&
+        quickFeedbackAvailable;
     }
-  }, [slots, preferences.feedbackOrb, bookSignature]);
+  }, [slots, preferences.feedbackOrb, nativeOverlaysAvailable, quickFeedbackAvailable, bookSignature]);
 
   const runRefresh = useCallback(
     async (scope: { tools: boolean; resources: boolean; inventory: boolean; manual?: boolean }) => {
@@ -1011,24 +1034,65 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
 
   const handleCaptureFeedbackOrb = useCallback(async () => {
     if (!bridge || feedbackOrbBusyRef.current || activePageRef.current === "feedback") return;
+    const warnUnavailable = () => {
+      toast.push({
+        id: "quick-feedback-unavailable",
+        tone: "warn",
+        text: tr(
+          "sky.feedback.quickOverlayUnavailable",
+          "快速反馈弹窗暂不可用，请点击右侧「反馈」书签提交。",
+        ),
+      });
+    };
+    if (quickFeedbackOpenRef.current) {
+      feedbackOrbBusyRef.current = true;
+      try {
+        const nextState = await bridge.invoke<{
+          quickFeedbackOpen?: boolean;
+          quickFeedbackAvailable?: boolean;
+        }>("shell.overlay.setQuickFeedback", { open: false });
+        if (typeof nextState?.quickFeedbackAvailable === "boolean") {
+          setQuickFeedbackAvailable(nextState.quickFeedbackAvailable);
+        }
+        setQuickFeedbackOpen(Boolean(nextState?.quickFeedbackOpen));
+      } catch {
+        setQuickFeedbackOpen(false);
+      } finally {
+        feedbackOrbBusyRef.current = false;
+      }
+      return;
+    }
+    if (!nativeOverlaysAvailable || !quickFeedbackAvailable) {
+      warnUnavailable();
+      return;
+    }
     recapturePendingRef.current = false;
     feedbackOrbBusyRef.current = true;
     setFeedbackOrbCapturing(true);
     try {
       const origin = normalizeOriginPageId(activePageRef.current);
-      if (typeof bridge.feedbackCaptureAndOpen === "function") {
-        await bridge.feedbackCaptureAndOpen(origin);
-      } else {
-        await bridge.invoke("shell.feedback.captureAndOpen", { originPageId: origin });
+      const nextState = await bridge.invoke<{
+        quickFeedbackOpen?: boolean;
+        quickFeedbackAvailable?: boolean;
+      }>("shell.overlay.setQuickFeedback", { open: true, originPageId: origin });
+      if (typeof nextState?.quickFeedbackAvailable === "boolean") {
+        setQuickFeedbackAvailable(nextState.quickFeedbackAvailable);
+      }
+      if (typeof nextState?.quickFeedbackOpen === "boolean") {
+        setQuickFeedbackOpen(nextState.quickFeedbackOpen);
+      }
+      if (nextState?.quickFeedbackAvailable === false) {
+        warnUnavailable();
       }
     } catch {
-      // Fallback: open the feedback page even if screenshot capture is unavailable.
-      handleGotoPage("feedback");
+      setQuickFeedbackAvailable(false);
+      setQuickFeedbackOpen(false);
+      warnUnavailable();
     } finally {
       feedbackOrbBusyRef.current = false;
       setFeedbackOrbCapturing(false);
     }
-  }, [bridge, handleGotoPage]);
+  }, [bridge, nativeOverlaysAvailable, quickFeedbackAvailable, toast]);
 
   const handleRecapturePreviousPage = useCallback(async () => {
     if (!bridge) return;
@@ -1657,6 +1721,7 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
           <RailFeedbackButton
             visible
             active={activePageId === "feedback"}
+            popupOpen={quickFeedbackOpen}
             capturing={feedbackOrbCapturing}
             onCapture={() => {
               if (activePageId === "feedback") return;

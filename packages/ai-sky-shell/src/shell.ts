@@ -87,6 +87,7 @@ import {
 import { PreferencesStore, validateWorkspaceDirectoryPatch } from "./preferences.js";
 import { PreviewViewManager } from "./preview-view-manager.js";
 import { prepareSkyProtocol, registerStaticProtocol, type StaticProtocolRegistry } from "./protocol.js";
+import type { QuickFeedbackOverlayState } from "./quick-feedback-contract.js";
 import {
   identityReferenceTarget, mainSectionPayload, normalizeNavigatePayload as parseNavigatePayload,
   pluginHostRoute, terminalFocusId,
@@ -117,7 +118,27 @@ const CLOSED_OVERLAY_STATE: Readonly<ShellOverlayState> = Object.freeze({
   terminalOpen: false,
   evaluationOpen: false,
   marketPublishOpen: false,
+  quickFeedbackOpen: false,
+  quickFeedbackAvailable: false,
 });
+const QUICK_FEEDBACK_CHANNELS = new Set<string>([
+  SKY_IPC.INVOKE,
+  SKY_IPC.PREFS_GET,
+  SKY_IPC.OPEN_EXTERNAL,
+  SKY_IPC.VIEW_KEEP_ALIVE,
+]);
+const QUICK_FEEDBACK_METHODS = new Set([
+  "shell.overlay.state",
+  "shell.overlay.quickFeedbackState",
+  "shell.overlay.setQuickFeedback",
+  "shell.feedback.status",
+  "shell.feedback.submit",
+  "shell.feedback.capture",
+  "shell.feedback.diagnostics",
+  "shell.feedback.export",
+  "shell.feedback.revealExport",
+  "shell.feedback.pickImages",
+]);
 
 function isLegacyEvaluationOverlayRoute(pageId: unknown, tab: unknown): boolean {
   return tab === "evaluate" && (pageId === "path-evaluation" || pageId === "plugin-hikoo-path-of-ai");
@@ -372,9 +393,13 @@ export async function launchSkyShell(
   let activeBookmark = "catalog", activeFeedbackPageId = "catalog", bookmarkRevision = 0;
   let preview: PreviewViewManager | undefined;
   let overlayViews: ShellOverlayViewsController | undefined;
+  let quickFeedbackOpen = false;
+  let pendingQuickFeedbackCapture: symbol | undefined;
+  let quickFeedbackSessionSeq = 0;
   let mountedEvaluationPluginId: string | undefined;
   let mountedMarketPublishPluginId: string | undefined;
   let hostDialogOpen = false, hostBlockingModalOpen = false, notificationOpen = false, evaluationOpen = false, marketPublishOpen = false, pageTurnInFlight = false, terminalDockOpen = false, nativeDialogs = 0;
+  let quickFeedbackNativeDialogs = 0;
   const workbenchWindows = new Set<number>();
   const terminalOverlayWindows = new Set<number>();
   if (page) pages.set(mainWindow.webContents.id, { ...page, documentId: randomUUID() });
@@ -383,10 +408,16 @@ export async function launchSkyShell(
       mainWindow.webContents.send(SKY_IPC.EVENT, topic, payload);
     }
   };
+  const closeQuickFeedback = () => {
+    pendingQuickFeedbackCapture = undefined;
+    return overlayViews?.setQuickFeedback({ open: false }) ?? CLOSED_OVERLAY_STATE;
+  };
   const navigateMain = (payload: ShellFocusPayload) => {
+    closeQuickFeedback();
     sendMainEvent("shell.navigate", payload);
   };
-  const isBlockingModalActive = () => hostBlockingModalOpen || views.isActiveViewBlockingModalOpen() || nativeDialogs > 0;
+  const isPageModalActive = () => hostBlockingModalOpen || views.isActiveViewBlockingModalOpen();
+  const isBlockingModalActive = () => isPageModalActive() || nativeDialogs > 0;
   let pendingTerminalFocus: { terminalId?: string } | undefined;
   const focusMainTerminal = (terminalId?: string) => {
     if (isBlockingModalActive()) {
@@ -400,8 +431,10 @@ export async function launchSkyShell(
     }
   };
   const syncOverlayModalSuspension = () => {
-    const blocked = isBlockingModalActive();
-    overlayViews?.setModalSuspended(blocked);
+    const pageBlocked = isPageModalActive();
+    const blocked = pageBlocked || nativeDialogs > 0;
+    if (blocked) pendingQuickFeedbackCapture = undefined;
+    overlayViews?.setModalSuspended(blocked, pageBlocked || nativeDialogs > quickFeedbackNativeDialogs);
     if (!blocked && pendingTerminalFocus) {
       const { terminalId } = pendingTerminalFocus;
       pendingTerminalFocus = undefined;
@@ -507,7 +540,7 @@ export async function launchSkyShell(
         (webContentsId === mainWindow.webContents.id ? hostDocument : pages.get(webContentsId)?.documentId),
       surface: owner => {
         if (mainWindow.isDestroyed() || !mainWindow.isVisible() || mainWindow.isMinimized() ||
-          hostDialogOpen || notificationOpen || evaluationOpen || marketPublishOpen ||
+          hostDialogOpen || notificationOpen || evaluationOpen || marketPublishOpen || quickFeedbackOpen ||
           pageTurnInFlight || terminalDockOpen || nativeDialogs) return;
         const { width, height } = mainWindow.getContentBounds();
         const viewport = { x: 0, y: 0, width, height };
@@ -523,12 +556,18 @@ export async function launchSkyShell(
       .on("restore", refreshPreview).on("resize", refreshPreview);
   }
 
-  async function withNativeDialog<T>(show: () => Promise<T>): Promise<T> {
+  async function withNativeDialog<T>(show: () => Promise<T>, fromQuickFeedback = false): Promise<T> {
     nativeDialogs++;
+    if (fromQuickFeedback) quickFeedbackNativeDialogs++;
     preview?.refresh();
     syncOverlayModalSuspension();
     try { return await show(); }
-    finally { nativeDialogs--; preview?.refresh(); syncOverlayModalSuspension(); }
+    finally {
+      nativeDialogs--;
+      if (fromQuickFeedback) quickFeedbackNativeDialogs--;
+      preview?.refresh();
+      syncOverlayModalSuspension();
+    }
   }
 
   function watchPage(contents: Electron.WebContents, context: SkyInvokeContext) {
@@ -602,6 +641,8 @@ export async function launchSkyShell(
       staticProtocol,
       preloadPath,
       homeArguments,
+      hasQuickFeedbackOverlay: ["quick-feedback.html", "quick-feedback.js", "quick-feedback.css"]
+        .every(file => existsSync(join(overlayRoot, file))),
       initialPrefsArg: () => {
         const cur = preferences.get();
         const dark = cur.theme === "night" || (cur.theme === "system" && nativeTheme.shouldUseDarkColors);
@@ -632,6 +673,11 @@ export async function launchSkyShell(
       },
       bindOverlayView(view, url, layer: ManagedOverlayLayer, meta?: unknown) {
         bindNativeContextMenu(view.webContents);
+        if (layer === "quick-feedback") {
+          forwardConsole(view.webContents, `overlay ${layer}`, ["error"]);
+          bindWindowIpc(ipcMain, view.webContents, url, ipcHandlers.filter(([channel]) => QUICK_FEEDBACK_CHANNELS.has(channel)));
+          return;
+        }
         if (layer === "evaluation-drawer" || layer === "market-publish-drawer") {
           const pluginOverlayPage = meta as PluginPage | undefined;
           const contentsId = view.webContents.id;
@@ -669,6 +715,8 @@ export async function launchSkyShell(
         terminalDockOpen = state.terminalOpen;
         evaluationOpen = state.evaluationOpen;
         marketPublishOpen = state.marketPublishOpen;
+        quickFeedbackOpen = state.quickFeedbackOpen;
+        if (notificationOpen || !state.quickFeedbackAvailable) pendingQuickFeedbackCapture = undefined;
         preview?.refresh();
         sendMainEvent("shell.overlay.state", state);
       },
@@ -717,10 +765,20 @@ export async function launchSkyShell(
 
   async function captureFeedbackSnapshot(
     originOverride?: unknown,
+    hideQuickFeedback = false,
   ): Promise<FeedbackPrefillPayload | null> {
     if (standalone || !feedback || feedbackCaptureInFlight || mainWindow.isDestroyed()) return null;
+    const controller = hideQuickFeedback ? overlayViews : undefined;
+    if (hideQuickFeedback && (!controller || !quickFeedbackOpen || isBlockingModalActive())) return null;
+    const recaptureRequest = hideQuickFeedback ? Symbol() : undefined;
+    if (recaptureRequest) pendingQuickFeedbackCapture = recaptureRequest;
     feedbackCaptureInFlight = true;
     try {
+      if (controller) {
+        controller.setQuickFeedbackTemporarilyHidden(true);
+        await delay(48);
+        if (pendingQuickFeedbackCapture !== recaptureRequest || mainWindow.isDestroyed()) return null;
+      }
       const originPageId = feedbackOriginPageId(originOverride ?? activeFeedbackPageId ?? activeBookmark);
       const capturedAt = new Date().toISOString();
       const { width, height } = mainWindow.getContentBounds();
@@ -729,7 +787,7 @@ export async function launchSkyShell(
         capturePageWithTimeout(() => mainWindow.webContents.capturePage(), 800),
         visible && views.capture(visible.id, 800),
       ]);
-      if (mainWindow.isDestroyed()) return null;
+      if (mainWindow.isDestroyed() || (recaptureRequest && pendingQuickFeedbackCapture !== recaptureRequest)) return null;
       let shellImage: ShellCapturedViewImage | null = null;
       try {
         if (image && !image.isEmpty()) shellImage = { dataUrl: encodeCapture(image), width, height };
@@ -743,6 +801,8 @@ export async function launchSkyShell(
         },
       };
     } finally {
+      if (recaptureRequest && pendingQuickFeedbackCapture === recaptureRequest) pendingQuickFeedbackCapture = undefined;
+      controller?.setQuickFeedbackTemporarilyHidden(false);
       feedbackCaptureInFlight = false;
     }
   }
@@ -755,6 +815,39 @@ export async function launchSkyShell(
     navigateMain({ pageId: "feedback" });
     sendMainEvent(FEEDBACK_PREFILL_EVENT, payload);
     return true;
+  }
+
+  function canOpenQuickFeedback(controller: ShellOverlayViewsController): boolean {
+    return controller.isQuickFeedbackAvailable() && !mainWindow.isDestroyed() && !isBlockingModalActive() &&
+      activeFeedbackPageId !== "feedback" && preferences.get().feedbackOrb !== false;
+  }
+
+  async function setQuickFeedback(params: Record<string, unknown>): Promise<Readonly<ShellOverlayState>> {
+    const open = params.toggle === true ? !quickFeedbackOpen : params.open;
+    if (open === false) return closeQuickFeedback();
+
+    const controller = overlayViews;
+    if (!controller) return CLOSED_OVERLAY_STATE;
+    if (open !== true || quickFeedbackOpen || pendingQuickFeedbackCapture || !canOpenQuickFeedback(controller)) {
+      return controller.getState();
+    }
+
+    if (notificationOpen) controller.setNotification({ open: false });
+    const request = Symbol();
+    pendingQuickFeedbackCapture = request;
+    try {
+      const originPageId = feedbackOriginPageId(params.originPageId ?? activeFeedbackPageId);
+      const snapshot = params.capture === false ? null : await captureFeedbackSnapshot(originPageId);
+      if (pendingQuickFeedbackCapture !== request || !canOpenQuickFeedback(controller)) return controller.getState();
+      const { width, height } = mainWindow.getContentBounds();
+      const capture = snapshot?.capture ?? {
+        capturedAt: new Date().toISOString(), originPageId, viewport: { width, height },
+        shell: null, embedded: null, degraded: true,
+      };
+      return controller.setQuickFeedback({ open: true, session: { seq: ++quickFeedbackSessionSeq, originPageId, capture } });
+    } finally {
+      if (pendingQuickFeedbackCapture === request) pendingQuickFeedbackCapture = undefined;
+    }
   }
 
   const emitEvent = (topic: string, payload?: unknown, ownerCallerId?: string, terminalWebContentsId?: number): void => {
@@ -847,6 +940,7 @@ export async function launchSkyShell(
 
   let viewPrefs = initialPrefs;
   const unsubscribePrefs = preferences.subscribe((nextPrefs) => {
+    if (nextPrefs.feedbackOrb === false) closeQuickFeedback();
     syncNativeTheme(nativeTheme, nextPrefs);
     if (!mainWindow.isDestroyed() && sameDocument(documentUrl, mainWindow.webContents.getURL())) {
       mainWindow.webContents.send(SKY_IPC.PREFS_CHANGED, nextPrefs);
@@ -1097,6 +1191,11 @@ export async function launchSkyShell(
     invokeContext: SkyInvokeContext,
   ): Promise<unknown> => {
     const isMainHost = invokeContext.callerKind === "host" && invokeContext.webContentsId === mainWindow.webContents.id;
+    const isQuickFeedbackOverlay = overlayViews?.isOverlayWebContents(invokeContext.webContentsId) === "quick-feedback";
+    if (isQuickFeedbackOverlay && (!QUICK_FEEDBACK_METHODS.has(method) ||
+      (method === "shell.overlay.setQuickFeedback" && (params.open !== false || Object.keys(params).length !== 1)))) {
+      throw forbidden("The quick feedback overlay may only access feedback and close itself.");
+    }
     const isHarnessHost = isMainHost && builtinHarness;
     const marketPluginRoute = method === "market.plugin.inventory" ? listMarketPlugins
       : method === "market.plugin.uninstall" ? uninstallMarketPlugin : undefined;
@@ -1177,6 +1276,14 @@ export async function launchSkyShell(
             available: Boolean(overlayViews),
             ...(overlayViews?.getState() ?? CLOSED_OVERLAY_STATE),
           };
+        case "shell.overlay.quickFeedbackState":
+          if (!isMainHost && !isQuickFeedbackOverlay) throw forbidden("Only the main host and feedback overlay may read the feedback session.");
+          return overlayViews?.getQuickFeedbackState() ?? {
+            available: false, open: false, session: null,
+          } satisfies QuickFeedbackOverlayState;
+        case "shell.overlay.setQuickFeedback":
+          if (!isMainHost && !isQuickFeedbackOverlay) throw forbidden("Only the main host may open quick feedback.");
+          return setQuickFeedback(params);
         case "shell.overlay.syncLayout": {
           overlayViews?.syncLayout({
             stageBounds: params.stageBounds as EmbeddedViewBounds | undefined,
@@ -1209,15 +1316,18 @@ export async function launchSkyShell(
       }
     }
     if (method.startsWith("shell.feedback.")) {
-      if (!feedback || !isMainHost) throw forbidden("Feedback requires the main host window.");
+      if (!feedback || (!isMainHost && !isQuickFeedbackOverlay)) throw forbidden("Feedback requires the main host or feedback overlay.");
       switch (method) {
         case "shell.feedback.status": return feedback.endpointStatus();
         case "shell.feedback.submit": return feedback.submitFeedback(params);
-        case "shell.feedback.capture": return captureFeedbackSnapshot(params.originPageId);
+        case "shell.feedback.capture": return captureFeedbackSnapshot(params.originPageId, isQuickFeedbackOverlay);
         case "shell.feedback.diagnostics": return feedback.collectFeedbackDiagnostics(params.originPageId);
-        case "shell.feedback.export": return feedback.exportFeedbackBundle(params);
+        case "shell.feedback.export":
+          return isQuickFeedbackOverlay
+            ? withNativeDialog(() => feedback.exportFeedbackBundle(params), true)
+            : feedback.exportFeedbackBundle(params);
         case "shell.feedback.revealExport": return feedback.revealLastExportedBundle(params.filePath);
-        case "shell.feedback.pickImages": return withNativeDialog(() => feedback.pickFeedbackImages());
+        case "shell.feedback.pickImages": return withNativeDialog(() => feedback.pickFeedbackImages(), isQuickFeedbackOverlay);
         case "shell.feedback.captureAndOpen": return captureAndOpenFeedback(params.originPageId);
         default: throw notFound("Unknown feedback method.");
       }
@@ -1363,6 +1473,7 @@ export async function launchSkyShell(
       if (typeof params.pageTurnInFlight === "boolean") pageTurnInFlight = params.pageTurnInFlight;
       if (typeof params.terminalDockOpen === "boolean") terminalDockOpen = params.terminalDockOpen;
       if (typeof params.activePageId === "string" && activeFeedbackPageId !== params.activePageId) {
+        closeQuickFeedback();
         activeFeedbackPageId = params.activePageId;
       }
       preview?.refresh();
@@ -1374,6 +1485,7 @@ export async function launchSkyShell(
       if (standalone || (page !== "catalog" && !SHELL_BOOKMARK_PAGE_IDS.some(id => id === page))) {
         throw invalidArgument("Expected a bookmark from the main window.");
       }
+      if (activeFeedbackPageId !== page || activeBookmark !== page) closeQuickFeedback();
       activeFeedbackPageId = page as string;
       if (activeBookmark !== page) {
         preview?.hide();

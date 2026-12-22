@@ -9,14 +9,18 @@ import type * as Electron from "electron";
 import type { PluginInventory } from "@hikoo-core/ai-throne-runtime";
 import {
   CHANNEL_PROVIDER_CAPABILITY, FEEDBACK_PREFILL_EVENT, MARKET_PLUGIN_ID, VORTEX_BRIDGE_GLOBAL, sanitizeUiPreferences,
-  type EmbeddedViewBounds, type FeedbackPrefillPayload, type FeedbackSubmitResult, type RpcCallContext, type RpcHandler,
+  type EmbeddedViewBounds, type FeedbackDiagnostics, type FeedbackExportResult, type FeedbackPrefillPayload,
+  type FeedbackSubmitResult, type RpcCallContext, type RpcHandler,
   type ShellHostBridge,
 } from "@hikoo-core/ai-law-contracts";
 import { SKY_IPC } from "./channels.js";
 import { launchSkyDesktop, VERSION_HANDOFF_FLAG } from "./desktop.js";
+import { FeedbackService } from "./feedback-service.js";
 import { MACOS_PRIVACY_PANE_URLS, type MacosPermissionsOpenResult, type MacosPermissionsStatus } from "./macos-permissions.js";
+import type { ShellOverlayState } from "./overlay-views.js";
 import { pluginPage, type SkyThrone } from "./plugin-page.js";
 import { PreferencesStore } from "./preferences.js";
+import { QUICK_FEEDBACK_OPEN_EVENT, type QuickFeedbackOverlayState } from "./quick-feedback-contract.js";
 import { launchSkyShell } from "./shell.js";
 
 const entry = { mode: "main", appId: "hikoo.test", title: "Hikoo test", entryUrl: "vortex://app/" } as const;
@@ -32,18 +36,17 @@ function setEnv(t: TestContext, key: string, value?: string) {
 
 async function fixture(t: TestContext, {
   withEvaluationOverlays = false,
+  withQuickFeedbackOverlay = false,
 } = {}) {
   const temp = await mkdtemp(join(tmpdir(), "hikoo-shell-"));
   t.after(() => rm(temp, { recursive: true, force: true }));
   const root = await realpath(temp);
   await mkdir(join(root, "ui"));
   await writeFile(join(root, "ui", "index.html"), "");
-  if (withEvaluationOverlays) {
-    await Promise.all([
-      writeFile(join(root, "ui", "notification-center.html"), ""),
-      writeFile(join(root, "ui", "terminal-drawer.html"), ""),
-    ]);
-  }
+  const overlayFiles = [];
+  if (withEvaluationOverlays || withQuickFeedbackOverlay) overlayFiles.push("notification-center.html", "terminal-drawer.html");
+  if (withQuickFeedbackOverlay) overlayFiles.push("quick-feedback.html", "quick-feedback.js", "quick-feedback.css");
+  await Promise.all(overlayFiles.map(file => writeFile(join(root, "ui", file), "")));
   const preload = await readFile(new URL("./preload.cjs", import.meta.url), "utf8");
   const protocol = { handle() {}, registerSchemesAsPrivileged() {} };
   const session = { protocol, on() {}, off() {}, setPermissionRequestHandler() {}, setPermissionCheckHandler() {} };
@@ -122,7 +125,11 @@ async function fixture(t: TestContext, {
     systemPreferences: {
       isTrustedAccessibilityClient(prompt: boolean) { accessibilityPrompts.push(prompt); return true; },
     },
-    shell: { async openExternal(url: string) { openedUrls.push(url); } },
+    dialog: {
+      async showOpenDialog() { return { canceled: true, filePaths: [] }; },
+      async showSaveDialog() { return { canceled: true }; },
+    },
+    shell: { async openExternal(url: string) { openedUrls.push(url); }, showItemInFolder() {} },
   } as unknown as typeof Electron;
   const overlayProviders = withEvaluationOverlays ? ["market", "evaluation"].map(name => ({
     id: `hikoo.${name}`, capabilities: [{ name }], privileges: [name],
@@ -831,21 +838,23 @@ test("generic openExternal rejects the macOS privacy scheme and still opens HTTP
   assert.deepEqual(f.openedUrls, ["https://example.test/"]);
 });
 
-test("feedbackCaptureAndOpen captures without spawning any floating orb WebContentsView", async t => {
-  const f = await fixture(t);
+test("feedbackCaptureAndOpen keeps the full-page path when quick feedback assets are incomplete", async t => {
+  const f = await fixture(t, { withEvaluationOverlays: true });
   setEnv(t, "HIKOO_DISABLE_UPDATE_CHECK", "1");
   const staticRootDir = join(f.root, "ui");
+  await writeFile(join(staticRootDir, "quick-feedback.html"), "");
   const main = await launchSkyShell({ entry, electron: f.electron, throne: f.throne, userDataDir: f.root, staticRootDir });
   t.after(() => main.close());
   const mainWindow = f.asWindow(main.window);
   mainWindow.emit("ready-to-show");
   const host = f.bridge(mainWindow);
 
-  // Floating orb overlay view and retired quick-feedback IPC must no longer exist.
+  // The legacy route does not create a native feedback view.
   assert.equal(mainWindow.contentView.children.length, 0);
   assert.equal(Object.hasOwn(host, "feedbackOrbDrag"), false);
   assert.equal(typeof host.feedbackCaptureAndOpen, "function");
-  await assert.rejects(host.invoke("shell.overlay.quickFeedbackState"), { code: "NOT_FOUND" });
+  assert.deepEqual(await host.invoke("shell.overlay.quickFeedbackState"), { available: false, open: false, session: null });
+  assert.equal((await host.invoke<ShellOverlayState>("shell.overlay.setQuickFeedback", { open: true })).quickFeedbackOpen, false);
 
   // Track active bookmark via shell.setBookmarkPage and trigger 0-arg capture.
   assert.equal(await host.invoke("shell.setBookmarkPage", { pageId: "cli-workbench" }), true);
@@ -865,6 +874,197 @@ test("feedbackCaptureAndOpen captures without spawning any floating orb WebConte
   assert.equal(await host.feedbackCaptureAndOpen!("settings"), true);
   const overridePrefill = mainWindow.webContents.sent.find(([, topic]) => topic === FEEDBACK_PREFILL_EVENT)?.[2] as FeedbackPrefillPayload;
   assert.equal(overridePrefill?.originPageId, "settings");
+});
+
+async function quickFeedbackFixture(t: TestContext) {
+  const f = await fixture(t, { withQuickFeedbackOverlay: true });
+  setEnv(t, "HIKOO_DISABLE_UPDATE_CHECK", "1");
+  const main = await launchSkyShell({
+    entry, electron: f.electron, throne: f.throne, userDataDir: f.root, staticRootDir: join(f.root, "ui"),
+  });
+  t.after(() => main.close());
+  const window = f.asWindow(main.window);
+  const host = f.bridge(window);
+  const popupView = () => {
+    const view = f.createdViews.find(view => view.options.webPreferences?.partition === "persist:vortex-overlay-quick-feedback");
+    assert.ok(view);
+    return view;
+  };
+  return { ...f, main, window, host, popupView };
+}
+
+function holdCapture<Image>(t: TestContext, contents: { capturePage(): Promise<Image> }) {
+  let signalStarted!: () => void;
+  let finish!: () => void;
+  const started = new Promise<void>(resolve => { signalStarted = resolve; });
+  const waiting = new Promise<void>(resolve => { finish = resolve; });
+  const capture = contents.capturePage.bind(contents);
+  const mocked = t.mock.method(contents, "capturePage", async () => {
+    signalStarted();
+    await waiting;
+    return capture();
+  });
+  t.after(finish);
+  return { started, finish, mocked };
+}
+
+test("quick feedback captures the current host and embedded plugin before opening in place", async t => {
+  const f = await quickFeedbackFixture(t);
+  const pageId = "plugin-hikoo-path-of-ai";
+  await f.mount(f.main, official, { x: 20, y: 60, width: 800, height: 650 });
+  await f.host.invoke("shell.setBookmarkPage", { pageId });
+  const plugin = f.createdViews[0];
+  const embeddedCapture = t.mock.method(plugin.webContents, "capturePage");
+  const capture = holdCapture(t, f.window.webContents);
+  const opening = f.host.invoke<ShellOverlayState>("shell.overlay.setQuickFeedback", { open: true });
+  await capture.started;
+  assert.deepEqual(f.window.contentView.children, [plugin]);
+  assert.equal(plugin.visible, true);
+  capture.finish();
+
+  assert.equal((await opening).quickFeedbackOpen, true);
+  const popup = f.popupView();
+  const { session } = await f.host.invoke<QuickFeedbackOverlayState>("shell.overlay.quickFeedbackState");
+  assert.ok(session?.capture.shell);
+  assert.equal(session.originPageId, pageId);
+  assert.equal(session.capture.embedded?.viewId, official);
+  assert.equal(embeddedCapture.mock.callCount(), 1);
+  assert.equal(popup.visible, true);
+  assert.deepEqual(popup.webContents.sent.find(([, topic]) => topic === QUICK_FEEDBACK_OPEN_EVENT),
+    [SKY_IPC.EVENT, QUICK_FEEDBACK_OPEN_EVENT, session]);
+  assert.equal(popup.options.webPreferences?.preload, f.window.options.webPreferences?.preload);
+  assert.equal(popup.options.webPreferences?.sandbox, true);
+  assert.equal(popup.options.webPreferences?.contextIsolation, true);
+  assert.deepEqual(popup.options.webPreferences?.additionalArguments?.map(arg => arg.split("=")[0]), ["--hikoo-initial-prefs"]);
+
+  await f.host.invoke("shell.overlay.setQuickFeedback", { toggle: true });
+  await f.host.invoke("shell.overlay.setQuickFeedback", { open: true, capture: false });
+  const skipped = await f.host.invoke<QuickFeedbackOverlayState>("shell.overlay.quickFeedbackState");
+  assert.equal(skipped.session?.seq, session.seq + 1);
+  assert.equal(skipped.session?.capture.degraded, true);
+  assert.equal(skipped.session?.capture.shell, null);
+  assert.equal(skipped.session?.capture.embedded, null);
+  assert.equal(capture.mocked.mock.callCount(), 1);
+
+  popup.webContents.emit("render-process-gone");
+  const state = f.window.webContents.sent.filter(([, topic]) => topic === "shell.overlay.state").at(-1)?.[2] as ShellOverlayState;
+  assert.equal(state.quickFeedbackAvailable, false);
+  assert.equal(state.quickFeedbackOpen, false);
+  assert.equal(f.window.webContents.sent.filter(([, topic]) => topic === "shell.navigate").length, 0);
+  assert.equal(f.window.webContents.sent.some(([, topic]) => topic === FEEDBACK_PREFILL_EVENT), false);
+});
+
+test("quick feedback discards an in-flight open after host state changes", async t => {
+  const cases: Array<[string, (host: ShellHostBridge) => Promise<unknown>]> = [
+    ["close", host => host.invoke("shell.overlay.setQuickFeedback", { open: false })],
+    ["bookmark", host => host.invoke("shell.setBookmarkPage", { pageId: "settings" })],
+    ["active page", host => host.invoke("shell.syncHostContext", { activePageId: "settings" })],
+    ["notification", host => host.invoke("shell.overlay.setNotification", { open: true })],
+    ["blocking modal", async host => {
+      await host.invoke("shell.syncHostContext", { blockingModalOpen: true });
+      await host.invoke("shell.syncHostContext", { blockingModalOpen: false });
+    }],
+    ["preference", async host => {
+      await host.setPreferences({ feedbackOrb: false });
+      await host.setPreferences({ feedbackOrb: true });
+    }],
+  ];
+  for (const [name, invalidate] of cases) {
+    await t.test(name, async t => {
+      const f = await quickFeedbackFixture(t);
+      const capture = holdCapture(t, f.window.webContents);
+      const opening = f.host.invoke<ShellOverlayState>("shell.overlay.setQuickFeedback", { open: true });
+      await capture.started;
+      await invalidate(f.host);
+      capture.finish();
+      assert.equal((await opening).quickFeedbackOpen, false);
+      assert.deepEqual(await f.host.invoke("shell.overlay.quickFeedbackState"), { available: true, open: false, session: null });
+      assert.equal(f.window.webContents.sent.some(([, topic]) => topic === "shell.navigate"), false);
+    });
+  }
+});
+
+test("the quick feedback bridge only allows feedback and its own close", async t => {
+  const f = await quickFeedbackFixture(t);
+  setEnv(t, "HIKOO_FEEDBACK_ENDPOINT", "unconfigured");
+  const submitResult: FeedbackSubmitResult = {
+    ok: true, id: "fixture", ticket_no: "FB-fixture", status: "open",
+    attachments_count: 0, created_at: new Date(0).toISOString(),
+  };
+  const submit = t.mock.method(FeedbackService.prototype, "submitFeedback", async () => submitResult);
+  await f.host.invoke("shell.overlay.setQuickFeedback", { open: true, capture: false });
+  const popup = f.popupView();
+  const bridge = f.bridge(popup);
+  assert.equal((await bridge.invoke<ShellOverlayState>("shell.overlay.state")).quickFeedbackOpen, true);
+  assert.equal((await bridge.invoke<QuickFeedbackOverlayState>("shell.overlay.quickFeedbackState")).open, true);
+  assert.deepEqual(await bridge.getPreferences(), await f.host.getPreferences());
+  await bridge.setViewKeepAlive?.(true, "feedback test", true, true);
+  await bridge.openExternal("https://example.test/issue");
+  assert.deepEqual(f.openedUrls, ["https://example.test/issue"]);
+  assert.deepEqual(await bridge.invoke("shell.feedback.status"), { configured: false, mode: "offline-only" });
+  const diagnostics = await bridge.invoke<FeedbackDiagnostics>("shell.feedback.diagnostics", { originPageId: "catalog" });
+  assert.equal(diagnostics.origin_page_id, "catalog");
+  const payload = {
+    category: "ux", description: "Example popup feedback.", originPageId: "catalog",
+    attachments: [], diagnostics, includeDiagnostics: true, publishPublicIssue: true,
+  };
+  assert.deepEqual(await bridge.invoke("shell.feedback.submit", payload), submitResult);
+  assert.deepEqual(submit.mock.calls[0].arguments, [payload]);
+
+  t.mock.method(f.electron.dialog, "showOpenDialog", async () => {
+    assert.equal(popup.visible, true);
+    return { canceled: true, filePaths: [] };
+  });
+  assert.deepEqual(await bridge.invoke("shell.feedback.pickImages"), { images: [], skipped: [] });
+  const filePath = join(f.root, "feedback.zip");
+  t.mock.method(f.electron.dialog, "showSaveDialog", async () => {
+    assert.equal(popup.visible, true);
+    return { canceled: false, filePath };
+  });
+  const exported = await bridge.invoke<FeedbackExportResult>("shell.feedback.export", payload);
+  assert.deepEqual(exported, { canceled: false, filePath });
+  const reveal = t.mock.method(f.electron.shell, "showItemInFolder");
+  assert.equal(await bridge.invoke("shell.feedback.revealExport", { filePath }), true);
+  assert.deepEqual(reveal.mock.calls[0].arguments, [filePath]);
+
+  for (const method of ["throne.listPlugins", "market.plugin.inventory", "shell.openTool", "shell.feedback.captureAndOpen", "shell.overlay.setNotification"]) {
+    await assert.rejects(bridge.invoke(method), { code: "FORBIDDEN" });
+  }
+  await assert.rejects(bridge.invoke("shell.overlay.setQuickFeedback", { open: true }), { code: "FORBIDDEN" });
+  await assert.rejects(bridge.invoke("shell.overlay.setQuickFeedback", { open: false, toggle: true }), { code: "FORBIDDEN" });
+  await assert.rejects(bridge.feedbackCaptureAndOpen!(), { code: "FORBIDDEN" });
+  await assert.rejects(bridge.setPreferences({ feedbackOrb: false }), { code: "FORBIDDEN" });
+  assert.equal((await bridge.invoke<ShellOverlayState>("shell.overlay.setQuickFeedback", { open: false })).quickFeedbackOpen, false);
+  assert.equal(popup.visible, false);
+});
+
+test("quick feedback recapture hides the popup and restores it only for a live session", async t => {
+  const f = await quickFeedbackFixture(t);
+  await f.host.invoke("shell.overlay.setQuickFeedback", { open: true, capture: false });
+  const popup = f.popupView();
+  const bridge = f.bridge(popup);
+
+  await t.test("restore after capture", async t => {
+    const capture = holdCapture(t, f.window.webContents);
+    const recapture = bridge.invoke<FeedbackPrefillPayload>("shell.feedback.capture");
+    assert.equal(popup.visible, false);
+    await capture.started;
+    assert.equal(popup.visible, false);
+    capture.finish();
+    assert.ok((await recapture).capture.shell);
+    assert.equal(popup.visible, true);
+  });
+
+  await t.test("discard after close during capture", async t => {
+    const capture = holdCapture(t, f.window.webContents);
+    const recapture = bridge.invoke("shell.feedback.capture");
+    await capture.started;
+    await f.host.invoke("shell.overlay.setQuickFeedback", { open: false });
+    capture.finish();
+    assert.equal(await recapture, null);
+    assert.equal(popup.visible, false);
+  });
+  assert.equal(f.window.webContents.sent.some(([, topic]) => topic === "shell.navigate"), false);
 });
 
 test("only visible official embedded pages can open one host feedback prefill", async t => {

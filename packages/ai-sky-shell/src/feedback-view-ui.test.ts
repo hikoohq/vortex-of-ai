@@ -18,16 +18,36 @@ import { flushMicrotasks, getReactProps, loadFeedbackUi, withFakeDom, type FakeD
 
 interface FeedbackViewTestProps {
   active: boolean;
+  variant?: "page" | "modal";
   lastOriginPageId: FeedbackDiagnostics["origin_page_id"];
   draftRef: { current: unknown };
-  prefill: { seq: number; payload: FeedbackPrefillPayload; mode?: "append" | "cross-page" } | null;
+  prefill: {
+    seq: number;
+    payload: {
+      originPageId: FeedbackDiagnostics["origin_page_id"];
+      capture: FeedbackPrefillPayload["capture"] | null;
+    };
+    mode?: "append" | "cross-page";
+  } | null;
   onConsumePrefill: (seq: number) => void;
   onRecapturePreviousPage: () => Promise<void>;
-  onReturnPreviousPage: () => void;
+  onReturnPreviousPage?: () => void;
+  onClose?: () => void;
+  onBusyChange?: (busy: boolean) => void;
+}
+
+interface RailFeedbackButtonTestProps {
+  visible: boolean;
+  active?: boolean;
+  popupOpen?: boolean;
+  capturing?: boolean;
+  onCapture: () => void;
 }
 
 interface LoadedFeedbackViewModule {
   FeedbackView: ComponentType<FeedbackViewTestProps>;
+  QuickFeedbackOverlayApp: ComponentType<Record<string, never>>;
+  RailFeedbackButton: ComponentType<RailFeedbackButtonTestProps>;
   countFeedbackCodepoints: (value: string) => number;
   deduplicateAttachmentName: (name: string, existingNames: ReadonlySet<string>) => string;
   SKY_MESSAGES: MessageBundle;
@@ -38,7 +58,11 @@ let loadedPromise: Promise<LoadedFeedbackViewModule> | undefined;
 
 function loadModule(): Promise<LoadedFeedbackViewModule> {
   return loadedPromise ??= loadFeedbackUi(
-    'export { FeedbackView, countFeedbackCodepoints, deduplicateAttachmentName } from "./FeedbackView.tsx";',
+    [
+      'export { FeedbackView, countFeedbackCodepoints, deduplicateAttachmentName } from "./FeedbackView.tsx";',
+      'export { QuickFeedbackOverlayApp } from "./quick-feedback-main.tsx";',
+      'export { RailFeedbackButton } from "./RailFeedbackButton.tsx";',
+    ].join("\n"),
   );
 }
 
@@ -1179,5 +1203,430 @@ describe("FeedbackView dual-track privacy notice, public Issue opt-in, and recei
         "setShotNotice('') must dismiss the active feedback-shot-notice toast",
       );
     });
+  });
+
+  it("variant='modal' renders compact shared form without DetailBar, bilingual 0 Han in en, inline receipt with close, and busy/status callbacks", async () => {
+    const { FeedbackView, SKY_MESSAGES } = await loadModule();
+    for (const key of [
+      "sky.feedback.recaptureCurrentBtn",
+      "sky.feedback.quickOverlayUnavailable",
+      "sky.feedback.shotsEmptyModal",
+      "sky.chrome.quickFeedbackCloseAria",
+    ]) {
+      const entry = SKY_MESSAGES[key];
+      assert.ok(entry && typeof entry["zh-CN"] === "string" && entry["zh-CN"].trim(), `missing zh-CN for ${key}`);
+      assert.ok(entry && typeof entry.en === "string" && entry.en.trim(), `missing en for ${key}`);
+      assert.doesNotMatch(entry.en, /[\u4e00-\u9fff]/, `${key} en copy must not contain Chinese characters`);
+    }
+
+    const prevLocale = i18n.get();
+    try {
+      for (const locale of ["zh-CN", "en"] as const) {
+        i18n.set(locale);
+        const busyTransitions: boolean[] = [];
+        let closeCalls = 0;
+        let resolveSubmit!: (value: FeedbackSubmitResult) => void;
+        const submitDeferred = new Promise<FeedbackSubmitResult>((r) => { resolveSubmit = r; });
+        const { bridge, submittedPayloads } = makeFeedbackBridge({
+          locale,
+          submitResponse: submitDeferred,
+        });
+        await withFakeDom(async ({ container }) => {
+          const root = createRoot(container as unknown as Element);
+          const draftRef: { current: unknown } = { current: null };
+          try {
+            await act(async () => {
+              root.render(
+                createElement(UiBridgeProvider, {
+                  bridge,
+                  scrollbars: "native",
+                  children: createElement(PaperToastProvider, {
+                    children: createElement(FeedbackView, {
+                      active: true,
+                      variant: "modal",
+                      lastOriginPageId: "written-chat",
+                      draftRef,
+                      prefill: null,
+                      onConsumePrefill: () => {},
+                      onRecapturePreviousPage: async () => {},
+                      onClose: () => { closeCalls += 1; },
+                      onBusyChange: (busy) => { busyTransitions.push(busy); },
+                    }),
+                  }),
+                }),
+              );
+              await flushMicrotasks();
+            });
+
+            // Modal mode omits full-page DetailBar and return-to-previous-page button.
+            assert.equal(container.findAll((el) => el.className.includes("hikoo-fb-bar")).length, 0);
+            assert.equal(findButtonByText(container, /返回上一页|Back to previous page/), undefined);
+            assert.ok(container.findAll((el) => el.className.includes("hikoo-fb-page--modal")).length > 0);
+            assert.ok(container.findAll((el) => el.className.includes("hikoo-fb-footer--modal")).length > 0);
+
+            const textarea = findTextarea(container);
+            assert.equal(textarea.getAttribute("rows"), "3");
+            assert.equal(textarea.hasAttribute("data-drawer-autofocus"), true);
+
+            if (locale === "zh-CN") {
+              assert.ok(findButtonByText(container, /^重新截当前页$/));
+            } else {
+              assert.ok(findButtonByText(container, /^Recapture current page$/));
+              assert.doesNotMatch(container.textContent, /[\u4e00-\u9fff]/, "English modal UI must have 0 Han chars");
+            }
+
+            assert.equal(findPublicCheckbox(container).checked, true, "modal default publishPublicIssue must be true");
+            assert.match(container.textContent, locale === "zh-CN" ? /在线通道就绪/ : /Online ready/);
+
+            await act(async () => {
+              (getReactProps(textarea)?.onChange as (e: { target: { value: string } }) => void)({
+                target: { value: "Modal feedback description with enough length for validation." },
+              });
+              await flushMicrotasks();
+            });
+            await clickFeedbackButton(container, locale === "zh-CN" ? /^提交反馈$/ : /^Submit Feedback$/);
+            await act(async () => { await flushMicrotasks(); });
+            assert.equal(busyTransitions.at(-1), true, "onBusyChange must report true while submit is in flight");
+
+            await act(async () => {
+              resolveSubmit({
+                ok: true,
+                id: "fb-modal-1",
+                ticket_no: "FB-20261222-MODAL1",
+                status: "received",
+                attachments_count: 0,
+                created_at: "2026-12-22T12:00:00Z",
+                publicIssueUrl: "https://github.com/hikoohq/hikoo/issues/108",
+                publicIssueNumber: 108,
+                publicIssueStatus: "created",
+              });
+              await flushMicrotasks();
+            });
+
+            assert.equal(submittedPayloads.length, 1);
+            assert.equal(submittedPayloads[0]?.publishPublicIssue, true);
+            assert.equal(container.findAll((el) => el.className.includes("hikoo-fb-receipt-inline")).length, 1);
+            assert.equal(container.findAll((el) => el.className.includes("hikoo-fb-receipt-dock")).length, 0);
+            assert.equal(busyTransitions.at(-1), false, "onBusyChange must report false once submit settles");
+
+            await clickFeedbackButton(container, locale === "zh-CN" ? /^关闭$/ : /^Close$/);
+            assert.equal(closeCalls, 1, "inline receipt close button must invoke onClose");
+          } finally {
+            await act(async () => { root.unmount(); });
+          }
+        });
+      }
+    } finally {
+      i18n.set(prevLocale);
+    }
+  });
+
+  it("enforces publishPublicIssue=true across all 5 reopen/reset paths and clears stale auto-capture on fresh reopen without cross-page leak", async () => {
+    const g = globalThis as Record<string, unknown>;
+    const hadImage = "Image" in g;
+    const prevImage = g.Image;
+    class InstantImage {
+      naturalWidth = 10;
+      naturalHeight = 10;
+      onload?: () => void;
+      set src(_value: string) {
+        queueMicrotask(() => this.onload?.());
+      }
+    }
+    const patchCanvas = (doc: FakeDom["document"]) => {
+      const origCreate = doc.createElement.bind(doc);
+      doc.createElement = ((tag: string) => {
+        if (tag.toLowerCase() === "canvas") {
+          let drawnMarker = "canvas";
+          return {
+            width: 0,
+            height: 0,
+            getContext: () => ({
+              drawImage() { drawnMarker = "drawn"; },
+              fillRect() {},
+            }),
+            toDataURL: () => `data:image/png;base64,${Buffer.concat([pixel, Buffer.from(drawnMarker)]).toString("base64")}`,
+          } as unknown as FakeElement;
+        }
+        return origCreate(tag);
+      }) as typeof doc.createElement;
+    };
+    const makeCapture = (originPageId: FeedbackDiagnostics["origin_page_id"], tag: string) => ({
+      capturedAt: "2026-12-22T12:00:00Z",
+      originPageId,
+      viewport: { width: 10, height: 10 },
+      shell: { dataUrl: `data:image/png;base64,${tag}`, width: 10, height: 10 },
+      embedded: null,
+      degraded: false,
+    });
+
+    const { bridge } = makeFeedbackBridge({ locale: "zh-CN" });
+    try {
+      await withFeedbackView(bridge, async ({ container, document, render }) => {
+        g.Image = InstantImage;
+        patchCanvas(document);
+
+        // Path 1: initial open defaults publishPublicIssue=true and loads Page A auto-capture
+        await render({
+          variant: "modal",
+          prefill: { seq: 1, mode: "cross-page", payload: { originPageId: "written-chat", capture: makeCapture("written-chat", "PAGE_A") } },
+        });
+        await act(async () => { await flushMicrotasks(8); });
+        assert.equal(findPublicCheckbox(container).checked, true);
+        assert.equal(container.findAll((el) => el.className.includes("hikoo-fb-shot-card")).length, 1);
+
+        // User unchecks publishPublicIssue without substantive edits, closes, and reopens from Page B
+        await act(async () => {
+          (getReactProps(findPublicCheckbox(container))?.onChange as (e: { target: { checked: boolean } }) => void)({
+            target: { checked: false },
+          });
+          await flushMicrotasks();
+        });
+        assert.equal(findPublicCheckbox(container).checked, false);
+        await render({ variant: "modal", active: false });
+
+        // Path 2: fresh reopen clears old auto-capture synchronously (no dirty draft prompt, no 2-shot leak) & resets publishPublicIssue=true
+        await render({
+          variant: "modal",
+          active: true,
+          lastOriginPageId: "market",
+          prefill: { seq: 2, mode: "cross-page", payload: { originPageId: "market", capture: makeCapture("market", "PAGE_B") } },
+        });
+        await act(async () => { await flushMicrotasks(8); });
+        assert.doesNotMatch(container.textContent, /当前有未提交的反馈草稿/);
+        assert.equal(findPublicCheckbox(container).checked, true, "fresh reopen after non-substantive close must reset publishPublicIssue=true");
+        assert.equal(
+          container.findAll((el) => el.className.includes("hikoo-fb-shot-card")).length,
+          1,
+          "fresh reopen must clear previous auto-capture so old screenshot does not leak across pages",
+        );
+
+        // Path 3: substantive edit (description) + uncheck -> reopen triggers pendingCrossPage -> start-new resets publishPublicIssue=true
+        await act(async () => {
+          (getReactProps(findTextarea(container))?.onChange as (e: { target: { value: string } }) => void)({
+            target: { value: "实质草稿说明超过十个字符，关闭重开必须保留。" },
+          });
+          (getReactProps(findPublicCheckbox(container))?.onChange as (e: { target: { checked: boolean } }) => void)({
+            target: { checked: false },
+          });
+          await flushMicrotasks();
+        });
+        await render({ variant: "modal", active: false });
+        await render({
+          variant: "modal",
+          active: true,
+          lastOriginPageId: "settings",
+          prefill: { seq: 3, mode: "cross-page", payload: { originPageId: "settings", capture: makeCapture("settings", "PAGE_C") } },
+        });
+        await act(async () => { await flushMicrotasks(8); });
+        assert.match(container.textContent, /当前有未提交的反馈草稿/);
+        await clickFeedbackButton(container, /^另起新反馈$/);
+        await act(async () => { await flushMicrotasks(6); });
+        assert.equal(findPublicCheckbox(container).checked, true, "start-new must reset publishPublicIssue=true");
+
+        // Path 4 & 5: submit -> receipt resets publishPublicIssue=true, close+reopen stays true, and reset form stays true
+        await act(async () => {
+          (getReactProps(findTextarea(container))?.onChange as (e: { target: { value: string } }) => void)({
+            target: { value: "提交后再关再开与点击继续提交新反馈都保持默认公开勾选。" },
+          });
+          await flushMicrotasks();
+        });
+        await clickFeedbackButton(container, /^提交反馈$/);
+        await act(async () => { await flushMicrotasks(8); });
+        assert.equal(findPublicCheckbox(container).checked, true);
+
+        await clickFeedbackButton(container, /^继续提交新反馈$/);
+        await act(async () => { await flushMicrotasks(6); });
+        assert.equal(findPublicCheckbox(container).checked, true);
+
+        // Nullable capture prefill does not throw and shows degraded empty warning cleanly
+        await render({
+          variant: "modal",
+          active: true,
+          prefill: { seq: 4, mode: "cross-page", payload: { originPageId: "catalog", capture: null } },
+        });
+        await act(async () => { await flushMicrotasks(6); });
+        assert.match(container.textContent, /自动截图未捕获到画面/);
+        assert.equal(findPublicCheckbox(container).checked, true);
+      });
+    } finally {
+      if (hadImage) g.Image = prevImage;
+      else delete g.Image;
+    }
+  });
+
+  it("QuickFeedbackOverlayApp uses monotonic local prefillSeq across recaptures + reopen and RailFeedbackButton sets accessible dialog attrs", async () => {
+    const { QuickFeedbackOverlayApp, RailFeedbackButton } = await loadModule();
+    const prevLocale = i18n.get();
+    i18n.set("zh-CN");
+    try {
+      await withFakeDom(async ({ container, document }) => {
+        const listeners = new Map<string, Set<(payload: unknown) => void>>();
+        const invocations: Array<{ method: string; params: Record<string, unknown> | undefined }> = [];
+        const prefs: UiPreferences = { ...DEFAULT_UI_PREFERENCES, locale: "zh-CN" };
+        const bridge: UiBridge = {
+          platform: "darwin",
+          nodeId: "local",
+          invoke: async <T,>(method: string, params?: Record<string, unknown>) => {
+            invocations.push({ method, params });
+            if (method === "shell.overlay.quickFeedbackState") {
+              return {
+                available: true,
+                open: true,
+                session: {
+                  seq: 1,
+                  originPageId: "written-chat",
+                  capture: {
+                    capturedAt: "2026-12-22T12:00:00Z",
+                    originPageId: "written-chat",
+                    viewport: { width: 100, height: 100 },
+                    shell: null,
+                    embedded: null,
+                    degraded: false,
+                  },
+                },
+              } as T;
+            }
+            if (method === "shell.feedback.status") {
+              return { configured: true, mode: "online", displayOrigin: "https://hikoohq.com" } as T;
+            }
+            if (method === "shell.feedback.diagnostics") {
+              const origin = (params?.originPageId as FeedbackDiagnostics["origin_page_id"]) ?? "written-chat";
+              return { ...sampleDiag, origin_page_id: origin } as T;
+            }
+            if (method === "shell.feedback.capture") {
+              return {
+                originPageId: (params?.originPageId as FeedbackDiagnostics["origin_page_id"]) ?? "written-chat",
+                capture: {
+                  capturedAt: "2026-12-22T12:01:00Z",
+                  originPageId: "written-chat",
+                  viewport: { width: 100, height: 100 },
+                  shell: null,
+                  embedded: null,
+                  degraded: true,
+                },
+              } as T;
+            }
+            if (method === "shell.overlay.setQuickFeedback") {
+              return { quickFeedbackOpen: false, quickFeedbackAvailable: true } as T;
+            }
+            return {} as T;
+          },
+          onEvent: (topic, listener) => {
+            const set = listeners.get(topic) ?? new Set();
+            set.add(listener);
+            listeners.set(topic, set);
+            return () => { set.delete(listener); };
+          },
+          getPreferences: async () => prefs,
+          setPreferences: async () => prefs,
+          onPreferencesChange: () => () => {},
+        };
+
+        const root = createRoot(container as unknown as Element);
+        try {
+          await act(async () => {
+            root.render(
+              createElement(UiBridgeProvider, {
+                bridge,
+                scrollbars: "native",
+                children: createElement(PaperToastProvider, {
+                  children: createElement(QuickFeedbackOverlayApp),
+                }),
+              }),
+            );
+            await flushMicrotasks(8);
+          });
+
+          // Click "重新截当前页" twice (advances localPrefillSeq past 2 -> 3)
+          await clickFeedbackButton(document.body, /^重新截当前页$/);
+          await act(async () => { await flushMicrotasks(6); });
+          await clickFeedbackButton(document.body, /^重新截当前页$/);
+          await act(async () => { await flushMicrotasks(6); });
+          assert.equal(
+            invocations.filter((c) => c.method === "shell.feedback.capture").length,
+            2,
+          );
+
+          // Now main process emits session seq=2 (smaller than localPrefillSeq=3) from "market":
+          // must NOT be swallowed by FeedbackView.consumedSeqRef!
+          await act(async () => {
+            for (const fn of listeners.get("shell.quickFeedback.open") ?? []) {
+              fn({
+                seq: 2,
+                originPageId: "market",
+                capture: {
+                  capturedAt: "2026-12-22T12:02:00Z",
+                  originPageId: "market",
+                  viewport: { width: 100, height: 100 },
+                  shell: null,
+                  embedded: null,
+                  degraded: false,
+                },
+              });
+            }
+            await flushMicrotasks(8);
+          });
+          assert.ok(
+            invocations.some((c) => c.method === "shell.feedback.diagnostics" && c.params?.originPageId === "market"),
+            "session seq=2 after recaptures must still apply and refresh diagnostics for the new origin page",
+          );
+
+          // Clicking LightDialog close button invokes shell.overlay.setQuickFeedback({ open: false })
+          const closeBtn = document.body.findAll((el) => el.className.includes("paper-drawer-close"))[0];
+          assert.ok(closeBtn, "expected LightDialog close button");
+          await act(async () => {
+            (getReactProps(closeBtn)?.onClick as () => void)();
+            await flushMicrotasks(6);
+          });
+          assert.ok(
+            invocations.some((c) => c.method === "shell.overlay.setQuickFeedback" && c.params?.open === false),
+            "closing quick-feedback dialog must invoke shell.overlay.setQuickFeedback({ open: false })",
+          );
+        } finally {
+          await act(async () => { root.unmount(); });
+        }
+
+        // RailFeedbackButton accessibility attributes in popup-open vs full-page-active states
+        const btnRoot = createRoot(container as unknown as Element);
+        try {
+          await act(async () => {
+            btnRoot.render(
+              createElement(RailFeedbackButton, {
+                visible: true,
+                active: false,
+                popupOpen: true,
+                onCapture: () => {},
+              }),
+            );
+            await flushMicrotasks();
+          });
+          const popupBtn = container.findAll((el) => el.getAttribute("id") === "btn-rail-feedback-capture")[0]!;
+          assert.equal(popupBtn.getAttribute("aria-haspopup"), "dialog");
+          assert.equal(popupBtn.getAttribute("aria-expanded"), "true");
+          assert.equal(popupBtn.getAttribute("aria-current"), null, "popup state must not set aria-current='page'");
+          assert.ok(popupBtn.classList.contains("is-active") && popupBtn.classList.contains("is-popup-open"));
+
+          await act(async () => {
+            btnRoot.render(
+              createElement(RailFeedbackButton, {
+                visible: true,
+                active: true,
+                popupOpen: false,
+                onCapture: () => {},
+              }),
+            );
+            await flushMicrotasks();
+          });
+          const pageBtn = container.findAll((el) => el.getAttribute("id") === "btn-rail-feedback-capture")[0]!;
+          assert.equal(pageBtn.getAttribute("aria-expanded"), "false");
+          assert.equal(pageBtn.getAttribute("aria-current"), "page");
+        } finally {
+          await act(async () => { btnRoot.unmount(); });
+        }
+      });
+    } finally {
+      i18n.set(prevLocale);
+    }
   });
 });

@@ -15,6 +15,60 @@
   gap: 14px;
 }
 
+.hikoo-fb-modal-shell {
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 auto;
+  min-height: 0;
+  height: 100%;
+  overflow: hidden;
+}
+
+.hikoo-fb-scroll--modal {
+  flex: 1 1 auto;
+  min-height: 0;
+  height: auto;
+  padding: 12px 16px 14px;
+  box-sizing: border-box;
+}
+
+.hikoo-fb-page--modal {
+  max-width: none;
+  padding: 0;
+  gap: 10px;
+}
+
+.hikoo-fb-page--modal .hikoo-fb-form-grid {
+  gap: 10px;
+}
+
+.hikoo-fb-page--modal .hikoo-fb-row-split {
+  gap: 10px;
+}
+
+.hikoo-fb-page--modal .hikoo-fb-textarea {
+  min-height: 4.75rem;
+}
+
+.hikoo-fb-page--modal .hikoo-fb-shots-empty {
+  padding: 12px;
+}
+
+.hikoo-fb-page--modal .hikoo-fb-shots-grid {
+  grid-template-columns: repeat(auto-fill, minmax(min(10.5rem, 100%), 1fr));
+  gap: 8px;
+}
+
+.hikoo-fb-page--modal .hikoo-fb-shot-card {
+  gap: 6px;
+  padding: 6px;
+}
+
+.hikoo-fb-receipt-inline {
+  display: grid;
+  gap: 8px;
+}
+
 .hikoo-fb-bar {
   padding-inline: 0;
 }
@@ -385,6 +439,41 @@
   color: var(--sp-ink-2);
 }
 
+.hikoo-fb-footer--modal {
+  flex: none;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 8px;
+  padding: 10px 16px 12px;
+  border: 0;
+  border-top: 1px solid var(--sp-line);
+  border-radius: 0;
+  background: color-mix(in srgb, var(--sp-paper-deep) 42%, var(--sp-paper-raised));
+}
+
+.hikoo-fb-footer--modal .hikoo-fb-public-optin {
+  gap: 2px;
+}
+
+.hikoo-fb-footer--modal .hikoo-fb-public-toggle {
+  font-size: var(--sp-text-data-small);
+}
+
+.hikoo-fb-modal-foot-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.hikoo-fb-modal-foot-meta {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
 .hikoo-fb-receipt-dock {
   position: fixed;
   right: 20px;
@@ -539,6 +628,10 @@
   color: var(--bookmark-open-ink);
   box-shadow: var(--bookmark-open-shadow);
   cursor: default;
+}
+
+.sky-rail-feedback-btn.is-popup-open {
+  cursor: pointer;
 }
 
 @media (hover: hover) and (pointer: fine) {

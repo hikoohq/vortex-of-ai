@@ -2,6 +2,7 @@ import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react"
 import {
   FEEDBACK_CATEGORIES,
   type FeedbackAttachmentInput,
+  type FeedbackCaptureSnapshot,
   type FeedbackCategory,
   type FeedbackDiagnostics,
   type FeedbackEndpointStatus,
@@ -78,14 +79,22 @@ export function deduplicateAttachmentName(name: string, existingNames: ReadonlyS
   return `${stem}-${index}${ext}`;
 }
 
+export interface FeedbackPrefillInput {
+  originPageId: FeedbackOriginPageId;
+  capture: FeedbackCaptureSnapshot | null;
+}
+
 export interface FeedbackViewProps {
   active: boolean;
+  variant?: "page" | "modal";
   lastOriginPageId: FeedbackOriginPageId;
   draftRef: { current: FeedbackDraftState | null };
-  prefill: { seq: number; payload: FeedbackPrefillPayload; mode?: "append" | "cross-page" } | null;
+  prefill: { seq: number; payload: FeedbackPrefillInput; mode?: "append" | "cross-page" } | null;
   onConsumePrefill: (seq: number) => void;
   onRecapturePreviousPage: () => Promise<void>;
-  onReturnPreviousPage: () => void;
+  onReturnPreviousPage?: () => void;
+  onClose?: () => void;
+  onBusyChange?: (busy: boolean) => void;
 }
 
 function makeId(): string {
@@ -192,13 +201,17 @@ function resolveCaptureWarn(
 
 export function FeedbackView({
   active,
+  variant = "page",
   lastOriginPageId,
   draftRef,
   prefill,
   onConsumePrefill,
   onRecapturePreviousPage,
   onReturnPreviousPage,
+  onClose,
+  onBusyChange,
 }: FeedbackViewProps) {
+  const isModal = variant === "modal";
   const bridge = useUiBridge();
   const locale = useUiLocale();
   const toast = usePaperToast();
@@ -282,10 +295,20 @@ export function FeedbackView({
   const prevActiveRef = useRef(active);
   const submittedSuccessRef = useRef(false);
   const pendingScrollTopRef = useRef(false);
+  const onBusyChangeRef = useRef(onBusyChange);
+  onBusyChangeRef.current = onBusyChange;
   const [scrollTopSignal, setScrollTopSignal] = useState(0);
 
   const captureWarnNotice = resolveCaptureWarn(captureWarnState, attachments.length);
   const persistedCaptureWarn = captureWarnNotice?.text ?? "";
+
+  const isBusy = submitting || exporting || recapturing;
+  useEffect(() => {
+    onBusyChangeRef.current?.(isBusy);
+  }, [isBusy]);
+  useEffect(() => () => {
+    onBusyChangeRef.current?.(false);
+  }, []);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -472,7 +495,8 @@ export function FeedbackView({
 
     const nextOrigin = prefill.payload.originPageId;
     const mode = prefill.mode ?? "cross-page";
-    const degraded = Boolean(prefill.payload.capture.degraded);
+    const capture = prefill.payload.capture;
+    const degraded = capture ? Boolean(capture.degraded) : true;
 
     if (mode === "append") {
       // In-page append: keep existing draft, origin, and current scroll position.
@@ -482,7 +506,10 @@ export function FeedbackView({
         setOriginPageId(nextOrigin);
         if (includeDiagnostics) void refreshDiagnostics(nextOrigin);
       }
-      void compositeCaptureToAttachment(prefill.payload.capture, makeId()).then((shot) => {
+      const compositePromise = capture
+        ? compositeCaptureToAttachment(capture, makeId())
+        : Promise.resolve(null);
+      void compositePromise.then((shot) => {
         if (!mountedRef.current || appendEpoch !== draftEpochRef.current) return;
         if (shot) {
           const { inserted, trimmed } = appendShotsToDraft([shot]);
@@ -501,34 +528,41 @@ export function FeedbackView({
       return;
     }
 
-    // Cross-page quick feedback: guard dirty unsubmitted draft instead of silently overwriting.
-    // Ignore contact when it matches the contact auto-retained from a completed submission.
+    // Cross-page quick feedback: guard substantive unsubmitted drafts instead of silently overwriting.
+    // A lone unmodified auto-captured screenshot (or contact auto-retained from a completed submit)
+    // is not a substantive edit, so reopening fresh clears the stale auto-capture and loads the new page.
     const trimmedContact = contactValueRef.current.trim();
     const hasUnsavedContact =
       trimmedContact.length > 0 && trimmedContact !== rememberedContactRef.current;
-    const hasUnsavedDraft =
+    const currentAttachments = attachmentsRef.current;
+    const hasSubstantiveAttachments =
+      currentAttachments.length > 1 ||
+      currentAttachments.some((item) => !item.captured || item.redacted);
+    const hasSubstantiveDraft =
       !submittedSuccessRef.current &&
       (descriptionRef.current.trim().length > 0 ||
         hasUnsavedContact ||
-        attachmentsRef.current.length > 0);
+        hasSubstantiveAttachments);
 
     scheduleScrollTop();
 
-    if (hasUnsavedDraft) {
+    if (hasSubstantiveDraft) {
       const pendingEpoch = draftEpochRef.current;
       setPendingCrossPage({
         seq: currentSeq,
         originPageId: nextOrigin,
         degraded,
         shot: null,
-        resolving: true,
+        resolving: Boolean(capture),
       });
-      void compositeCaptureToAttachment(prefill.payload.capture, makeId()).then((shot) => {
-        if (!mountedRef.current || pendingEpoch !== draftEpochRef.current) return;
-        setPendingCrossPage((prev) =>
-          prev && prev.seq === currentSeq ? { ...prev, shot, resolving: false } : prev,
-        );
-      });
+      if (capture) {
+        void compositeCaptureToAttachment(capture, makeId()).then((shot) => {
+          if (!mountedRef.current || pendingEpoch !== draftEpochRef.current) return;
+          setPendingCrossPage((prev) =>
+            prev && prev.seq === currentSeq ? { ...prev, shot, resolving: false } : prev,
+          );
+        });
+      }
       return;
     }
 
@@ -538,26 +572,35 @@ export function FeedbackView({
     setUnredactedAppendNotice(false);
     setOriginLocked(true);
     setOriginPageId(nextOrigin);
+    setCategory("bug");
+    attachmentsRef.current = [];
+    setAttachments([]);
     setSubmitSuccess(null);
     setSubmittedPublicOptIn(false);
     setExportSuccess(null);
+    setCopiedTicket(false);
     setPublishPublicIssue(true);
+    setCaptureWarnState(null);
     setShotNotice("");
     setDescError("");
     setContactError("");
     markDraftChanged();
 
-    void compositeCaptureToAttachment(prefill.payload.capture, makeId()).then((shot) => {
-      if (!mountedRef.current || freshEpoch !== draftEpochRef.current) return;
-      if (shot) {
-        appendShotsToDraft([shot]);
-        setCaptureWarnState(degraded ? { kind: "partial" } : null);
-      } else if (degraded) {
-        setCaptureWarnState({ kind: "empty" });
-      } else {
-        setCaptureWarnState(null);
-      }
-    });
+    if (capture) {
+      void compositeCaptureToAttachment(capture, makeId()).then((shot) => {
+        if (!mountedRef.current || freshEpoch !== draftEpochRef.current) return;
+        if (shot) {
+          appendShotsToDraft([shot]);
+          setCaptureWarnState(degraded ? { kind: "partial" } : null);
+        } else if (degraded) {
+          setCaptureWarnState({ kind: "empty" });
+        } else {
+          setCaptureWarnState(null);
+        }
+      });
+    } else {
+      setCaptureWarnState({ kind: "empty" });
+    }
 
     if (includeDiagnostics) void refreshDiagnostics(nextOrigin);
   }, [
@@ -799,6 +842,7 @@ export function FeedbackView({
           resetIdempotency();
           draftRef.current = null;
         }
+        if (isModal) scheduleScrollTop();
         toast.push({
           id: "feedback-submit-result",
           tone: "ok",
@@ -854,6 +898,7 @@ export function FeedbackView({
           attachmentCount,
           hasUnredacted,
         });
+        if (isModal) scheduleScrollTop();
         toast.push({
           id: "feedback-export-result",
           tone: "ok",
@@ -1005,29 +1050,121 @@ export function FeedbackView({
     void bridge.openExternal(publicIssueHref).catch(() => undefined);
   };
 
-  return (
-    <div ref={scrollContainerRef} className="paper-scroll-body hikoo-fb-scroll">
-      <div className="hikoo-fb-page">
-        <DetailBar
-          className="hikoo-fb-bar"
-          title={tr("sky.feedback.title", "问题反馈")}
-          subtitle={tr("sky.feedback.subtitle", "一键截图、本地打码脱敏，并可完整审阅脱敏诊断信息")}
-          actions={
-            <div className="hikoo-fb-bar-actions">
-              <StatusBadge tone={isOnline ? "ok" : "idle"}>
-                {isOnline
-                  ? tr("sky.feedback.statusOnline", "在线通道就绪")
-                  : tr("sky.feedback.statusOffline", "本地导出模式")}
-              </StatusBadge>
-              <Button size="small" onClick={onReturnPreviousPage}>
-                {tr("sky.feedback.returnPrevBtn", "返回上一页")}
-              </Button>
-            </div>
-          }
+  const publicOptInControl = (
+    <div className="hikoo-fb-public-optin">
+      <label
+        className={`hikoo-checkbox-row hikoo-fb-public-toggle${!isOnline ? " is-disabled" : ""}`}
+        htmlFor={publicIssueId}
+      >
+        <input
+          id={publicIssueId}
+          type="checkbox"
+          checked={isOnline && publishPublicIssue}
+          disabled={!isOnline}
+          onChange={(event) => {
+            setPublishPublicIssue(event.target.checked);
+            markDraftChanged();
+          }}
         />
+        <span>
+          {tr(
+            "sky.feedback.publicIssueToggle",
+            "同时将脱敏摘要发布为 hikoohq/hikoo 公开 Issue 以追踪处理进度",
+          )}
+        </span>
+      </label>
+      {isModal ? (
+        <p className="hikoo-fb-public-hint">
+          {!isOnline
+            ? tr("sky.feedback.publicIssueOfflineHint", "仅在在线提交模式下可同步公开 Issue。")
+            : tr(
+                "sky.feedback.privacyNotice",
+                "敏感诊断、联系方式与截图仅保留在官方后台用于排查，绝不对外公开。",
+              )}
+        </p>
+      ) : (
+        <>
+          <p className="hikoo-fb-public-hint">
+            {includeDiagnostics
+              ? tr(
+                  "sky.feedback.publicIssueHint",
+                  "公开 Issue 仅含工单号、分类、基础环境、服务端二次脱敏后的描述与脱敏外壳事件摘要，不包含截图、联系方式、插件清单与本机路径。",
+                )
+              : tr(
+                  "sky.feedback.publicIssueHintNoDiag",
+                  "公开 Issue 仅含工单号、分类、基础环境与服务端二次脱敏后的描述；已关闭诊断，不包含截图、联系方式、插件清单与本机路径。",
+                )}
+          </p>
+          {!isOnline && (
+            <p className="hikoo-fb-public-offline">
+              {tr("sky.feedback.publicIssueOfflineHint", "仅在在线提交模式下可同步公开 Issue。")}
+            </p>
+          )}
+        </>
+      )}
+    </div>
+  );
+
+  const footerActionButtons = (
+    <div className="hikoo-fb-footer-actions">
+      <Button
+        size={isModal ? "small" : undefined}
+        variant={isOnline ? "default" : "primary"}
+        busy={exporting}
+        disabled={submitting}
+        onClick={() => void handleExport()}
+      >
+        {exporting
+          ? tr("sky.feedback.exportingBtn", "正在导出…")
+          : tr("sky.feedback.exportBtn", "导出本地反馈包 (.zip)")}
+      </Button>
+      {isOnline && (
+        <Button
+          size={isModal ? "small" : undefined}
+          variant="primary"
+          busy={submitting}
+          disabled={exporting}
+          onClick={() => void handleSubmit()}
+        >
+          {submitting
+            ? tr("sky.feedback.submittingBtn", "提交中…")
+            : tr("sky.feedback.submitBtn", "提交反馈")}
+        </Button>
+      )}
+    </div>
+  );
+
+  const formContent = (
+    <div ref={scrollContainerRef} className={`paper-scroll-body hikoo-fb-scroll${isModal ? " hikoo-fb-scroll--modal" : ""}`}>
+      <div className={`hikoo-fb-page${isModal ? " hikoo-fb-page--modal" : ""}`}>
+        {!isModal && (
+          <DetailBar
+            className="hikoo-fb-bar"
+            title={tr("sky.feedback.title", "问题反馈")}
+            subtitle={tr("sky.feedback.subtitle", "一键截图、本地打码脱敏，并可完整审阅脱敏诊断信息")}
+            actions={
+              <div className="hikoo-fb-bar-actions">
+                <StatusBadge tone={isOnline ? "ok" : "idle"}>
+                  {isOnline
+                    ? tr("sky.feedback.statusOnline", "在线通道就绪")
+                    : tr("sky.feedback.statusOffline", "本地导出模式")}
+                </StatusBadge>
+                {onReturnPreviousPage && (
+                  <Button size="small" onClick={onReturnPreviousPage}>
+                    {tr("sky.feedback.returnPrevBtn", "返回上一页")}
+                  </Button>
+                )}
+              </div>
+            }
+          />
+        )}
 
         {(submitSuccess || exportSuccess) && (
-          <div className="hikoo-fb-receipt-dock" role="region" aria-label={tr("sky.feedback.submitSuccessTitle", "反馈已收到")}>
+          <div
+            className={isModal ? "hikoo-fb-receipt-inline" : "hikoo-fb-receipt-dock"}
+            role="region"
+            aria-label={tr("sky.feedback.submitSuccessTitle", "反馈已收到")}
+          >
             {submitSuccess && (
               <Notice
                 tone="ok"
@@ -1056,6 +1193,11 @@ export function FeedbackView({
                     <Button size="small" variant="quiet" onClick={handleResetForm}>
                       {tr("sky.feedback.newFeedbackBtn", "继续提交新反馈")}
                     </Button>
+                    {isModal && onClose && (
+                      <Button size="small" variant="quiet" onClick={onClose}>
+                        {tr("shared.action.close", "关闭")}
+                      </Button>
+                    )}
                   </div>
                 }
               >
@@ -1271,7 +1413,8 @@ export function FeedbackView({
                 ref={descRef}
                 id={descId}
                 className="sp-input hikoo-fb-textarea"
-                rows={5}
+                rows={isModal ? 3 : 5}
+                data-drawer-autofocus={isModal ? "" : undefined}
                 value={description}
                 aria-invalid={Boolean(liveDescError) || undefined}
                 aria-describedby={`${descId}-msg`}
@@ -1332,9 +1475,11 @@ export function FeedbackView({
               >
                 {recapturing
                   ? tr("sky.feedback.capturingBtn", "截图中…")
-                  : attachments.length > 0
-                    ? tr("sky.feedback.appendCaptureBtn", "追加截取上一页")
-                    : tr("sky.feedback.capturePrevBtn", "截取上一页")}
+                  : isModal
+                    ? tr("sky.feedback.recaptureCurrentBtn", "重新截当前页")
+                    : attachments.length > 0
+                      ? tr("sky.feedback.appendCaptureBtn", "追加截取上一页")
+                      : tr("sky.feedback.capturePrevBtn", "截取上一页")}
               </Button>
               <Button
                 size="small"
@@ -1359,7 +1504,17 @@ export function FeedbackView({
           )}
           {attachments.length === 0 ? (
             <div className="hikoo-fb-shots-empty">
-              <p>{tr("sky.feedback.shotsEmpty", "尚未附带截图。可点击上方「截取上一页」「添加本地图片」，或直接按 ⌘V / Ctrl+V 粘贴截图。")}</p>
+              <p>
+                {isModal
+                  ? tr(
+                      "sky.feedback.shotsEmptyModal",
+                      "尚未附带截图。可点击上方「重新截当前页」「添加本地图片」，或直接按 ⌘V / Ctrl+V 粘贴截图。",
+                    )
+                  : tr(
+                      "sky.feedback.shotsEmpty",
+                      "尚未附带截图。可点击上方「截取上一页」「添加本地图片」，或直接按 ⌘V / Ctrl+V 粘贴截图。",
+                    )}
+              </p>
             </div>
           ) : (
             <div className="hikoo-fb-shots-grid">
@@ -1509,113 +1664,60 @@ export function FeedbackView({
           ) : null}
         </ConfigSectionCard>
 
-        <ConfigSectionCard
-          title={tr("sky.feedback.cardPrivacyTitle", "隐私与公开追踪")}
-          subtitle={tr(
-            "sky.feedback.cardPrivacySub",
-            "敏感信息仅留官方后台；可按需将脱敏摘要同步至 hikoohq/hikoo 公开 Issue",
-          )}
-        >
-          <div className="hikoo-fb-privacy-banner" role="note">
-            <svg className="hikoo-fb-privacy-icon" viewBox="0 0 20 20" fill="none" aria-hidden="true">
-              <path
-                d="M10 2.5L4 5v4.6c0 3.7 2.55 6.95 6 7.9 3.45-.95 6-4.2 6-7.9V5l-6-2.5Z"
-                stroke="currentColor"
-                strokeWidth="1.5"
-                strokeLinejoin="round"
-              />
-              <path
-                d="M7.6 10.1l1.65 1.65 3.35-3.45"
-                stroke="currentColor"
-                strokeWidth="1.5"
-                strokeLinecap="round"
-                strokeLinejoin="round"
-              />
-            </svg>
-            <p className="hikoo-fb-privacy-text">
-              {tr(
-                "sky.feedback.privacyNotice",
-                "敏感诊断、联系方式与截图仅保留在官方后台用于排查，绝不对外公开。",
+        {!isModal && (
+          <>
+            <ConfigSectionCard
+              title={tr("sky.feedback.cardPrivacyTitle", "隐私与公开追踪")}
+              subtitle={tr(
+                "sky.feedback.cardPrivacySub",
+                "敏感信息仅留官方后台；可按需将脱敏摘要同步至 hikoohq/hikoo 公开 Issue",
               )}
-            </p>
-          </div>
-
-          <div className="hikoo-fb-public-optin">
-            <label
-              className={`hikoo-checkbox-row hikoo-fb-public-toggle${!isOnline ? " is-disabled" : ""}`}
-              htmlFor={publicIssueId}
             >
-              <input
-                id={publicIssueId}
-                type="checkbox"
-                checked={isOnline && publishPublicIssue}
-                disabled={!isOnline}
-                onChange={(event) => {
-                  setPublishPublicIssue(event.target.checked);
-                  markDraftChanged();
-                }}
-              />
-              <span>
-                {tr(
-                  "sky.feedback.publicIssueToggle",
-                  "同时将脱敏摘要发布为 hikoohq/hikoo 公开 Issue 以追踪处理进度",
-                )}
-              </span>
-            </label>
-            <p className="hikoo-fb-public-hint">
-              {includeDiagnostics
-                ? tr(
-                    "sky.feedback.publicIssueHint",
-                    "公开 Issue 仅含工单号、分类、基础环境、服务端二次脱敏后的描述与脱敏外壳事件摘要，不包含截图、联系方式、插件清单与本机路径。",
-                  )
-                : tr(
-                    "sky.feedback.publicIssueHintNoDiag",
-                    "公开 Issue 仅含工单号、分类、基础环境与服务端二次脱敏后的描述；已关闭诊断，不包含截图、联系方式、插件清单与本机路径。",
+              <div className="hikoo-fb-privacy-banner" role="note">
+                <svg className="hikoo-fb-privacy-icon" viewBox="0 0 20 20" fill="none" aria-hidden="true">
+                  <path
+                    d="M10 2.5L4 5v4.6c0 3.7 2.55 6.95 6 7.9 3.45-.95 6-4.2 6-7.9V5l-6-2.5Z"
+                    stroke="currentColor"
+                    strokeWidth="1.5"
+                    strokeLinejoin="round"
+                  />
+                  <path
+                    d="M7.6 10.1l1.65 1.65 3.35-3.45"
+                    stroke="currentColor"
+                    strokeWidth="1.5"
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                  />
+                </svg>
+                <p className="hikoo-fb-privacy-text">
+                  {tr(
+                    "sky.feedback.privacyNotice",
+                    "敏感诊断、联系方式与截图仅保留在官方后台用于排查，绝不对外公开。",
                   )}
-            </p>
-            {!isOnline && (
-              <p className="hikoo-fb-public-offline">
-                {tr("sky.feedback.publicIssueOfflineHint", "仅在在线提交模式下可同步公开 Issue。")}
-              </p>
-            )}
-          </div>
-        </ConfigSectionCard>
+                </p>
+              </div>
 
-        <footer className="hikoo-fb-footer">
-          <span className="hikoo-fb-footer-hint">
-            {isOnline && endpointStatus?.displayOrigin
-              ? tr("sky.feedback.footerOnlineHint", "线上通道：{origin}（走全局代理设置）", {
-                  origin: endpointStatus.displayOrigin,
-                })
-              : tr("sky.feedback.footerOfflineHint", "当前未配置线上反馈服务端，可直接导出本地 .zip 反馈包离线提交。")}
-          </span>
-          <div className="hikoo-fb-footer-actions">
-            <Button
-              variant={isOnline ? "default" : "primary"}
-              busy={exporting}
-              disabled={submitting}
-              onClick={() => void handleExport()}
-            >
-              {exporting
-                ? tr("sky.feedback.exportingBtn", "正在导出…")
-                : tr("sky.feedback.exportBtn", "导出本地反馈包 (.zip)")}
-            </Button>
-            {isOnline && (
-              <Button
-                variant="primary"
-                busy={submitting}
-                disabled={exporting}
-                onClick={() => void handleSubmit()}
-              >
-                {submitting
-                  ? tr("sky.feedback.submittingBtn", "提交中…")
-                  : tr("sky.feedback.submitBtn", "提交反馈")}
-              </Button>
-            )}
-          </div>
-        </footer>
+              {publicOptInControl}
+            </ConfigSectionCard>
+
+            <footer className="hikoo-fb-footer">
+              <span className="hikoo-fb-footer-hint">
+                {isOnline && endpointStatus?.displayOrigin
+                  ? tr("sky.feedback.footerOnlineHint", "线上通道：{origin}（走全局代理设置）", {
+                      origin: endpointStatus.displayOrigin,
+                    })
+                  : tr("sky.feedback.footerOfflineHint", "当前未配置线上反馈服务端，可直接导出本地 .zip 反馈包离线提交。")}
+              </span>
+              {footerActionButtons}
+            </footer>
+          </>
+        )}
       </div>
+    </div>
+  );
 
+  const subModals = (
+    <>
       <FeedbackMosaicModal
         attachment={mosaicTarget}
         onCancel={() => setMosaicTargetId(null)}
@@ -1676,6 +1778,35 @@ export function FeedbackView({
           </div>
         )}
       </LightDialog>
-    </div>
+    </>
+  );
+
+  if (isModal) {
+    return (
+      <div className="hikoo-fb-modal-shell">
+        {formContent}
+        <footer className="hikoo-fb-footer hikoo-fb-footer--modal">
+          {publicOptInControl}
+          <div className="hikoo-fb-modal-foot-row">
+            <div className="hikoo-fb-modal-foot-meta">
+              <StatusBadge tone={isOnline ? "ok" : "idle"}>
+                {isOnline
+                  ? tr("sky.feedback.statusOnline", "在线通道就绪")
+                  : tr("sky.feedback.statusOffline", "本地导出模式")}
+              </StatusBadge>
+            </div>
+            {footerActionButtons}
+          </div>
+        </footer>
+        {subModals}
+      </div>
+    );
+  }
+
+  return (
+    <>
+      {formContent}
+      {subModals}
+    </>
   );
 }
