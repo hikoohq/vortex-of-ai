@@ -19,6 +19,7 @@ import {
   pickFeaturedInstallGuideAdapters,
   pickPreferredTrustedHarnessId,
   resolveInitialOnboardingStep,
+  resolveOnboardingSelectedHarnessId,
   serializeOnboardingState,
   shouldAutoOpenOnboarding,
   trustSelectedHarnesses,
@@ -357,6 +358,9 @@ test("scenarios use existing shell focus, validated options and plugin settings 
   const authBrokenDesktop = registered({ id: "broken-desktop", targetId: "example-desktop", granted: true, quota: { errorKind: "auth" } });
   assert.equal(pickPreferredTrustedHarnessId([authBrokenCli, healthyCli], null), "healthy-cli");
   assert.equal(pickPreferredTrustedHarnessId([authBrokenCli, authBrokenDesktop], null), "broken-cli");
+  assert.equal(resolveOnboardingSelectedHarnessId([authBrokenCli, healthyCli], null, "broken-cli"), "healthy-cli");
+  assert.equal(resolveOnboardingSelectedHarnessId([authBrokenCli, healthyCli], "broken-cli", "broken-cli"), "broken-cli");
+  assert.equal(resolveOnboardingSelectedHarnessId([], null, "broken-cli"), "broken-cli");
 });
 
 test("CatalogOnboardingWizard renders previous and current paths for changed candidates in zh-CN and en", async () => {

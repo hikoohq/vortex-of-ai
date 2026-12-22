@@ -441,6 +441,18 @@ export function pickPreferredTrustedHarnessId(
   return pool.find((harness) => !desktopOnly(harness.capabilities) && isCli(harness.targetId))?.id ?? pool[0]?.id;
 }
 
+export function resolveOnboardingSelectedHarnessId(
+  harnesses: readonly OnboardingHarnessLike[],
+  userSelectedId: string | null | undefined,
+  batchRecommendedId?: string | null,
+): string | null {
+  return (
+    pickPreferredTrustedHarnessId(harnesses, userSelectedId) ??
+    (userSelectedId || null) ??
+    (batchRecommendedId || null)
+  );
+}
+
 export function buildOnboardingScenarioNavigation({ scenario, selectedHarnessId, cwd, installedPageIds }: {
   scenario: OnboardingScenarioId;
   selectedHarnessId?: string | null;

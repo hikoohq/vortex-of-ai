@@ -155,6 +155,7 @@ export const USAGE_MESSAGES: MessageBundle = {
   "shared.usage.kpi.estCostValue": { "zh-CN": "约 {usd}", en: "~{usd}" },
   "shared.usage.kpi.subBill": { "zh-CN": "按 API 参考价折算，不代表实际扣款", en: "API reference estimate; not actual billing" },
   "shared.usage.kpi.subMixedNote": { "zh-CN": "含订阅折算（不代表实际扣款）", en: "Incl. subscription API-equiv. estimates (not billed)" },
+  "shared.usage.kpi.allUnpriced": { "zh-CN": "{n} 次请求均未匹配参考单价", en: "{n} unpriced requests" },
   "shared.usage.kpi.moreUnpriced": { "zh-CN": "另有 {n} 次请求未匹配参考单价", en: "{n} unpriced requests" },
   "shared.usage.kpi.noProjection": { "zh-CN": "暂无可预测用量", en: "No usage to project yet" },
   "shared.usage.kpi.projected": { "zh-CN": "真实 API 预测月底 {usd}{saved}{suffix}", en: "API proj. {usd}/mo{saved}{suffix}" },

@@ -116,6 +116,7 @@ export function TokenStructureBar({ totals }: { totals: UnifiedUsageTotals }) {
 
 export interface UsageTrendChartProps {
   series: readonly UnifiedUsageSeriesPoint[];
+  totals?: Pick<UnifiedUsageTotals, "requests" | "unpricedRequests" | "estimatedCostUsd"> | null;
   view: UsageChartView;
   onViewChange?: (next: UsageChartView) => void;
   perspective?: UsagePerspective;
@@ -135,6 +136,7 @@ function effectivePointTotal(p: UnifiedUsageSeriesPoint): number {
 
 export function UsageTrendChart({
   series,
+  totals,
   view,
   onViewChange,
   perspective,
@@ -178,10 +180,15 @@ export function UsageTrendChart({
     );
   }, [effectiveView, series]);
 
-  const hasUnpricedRequestsOnly = useMemo(
-    () => effectiveView === "cost" && !hasSeriesData && series.some((p) => finiteNonNeg(p.requests) > 0),
-    [effectiveView, hasSeriesData, series],
-  );
+  const hasUnpricedRequestsOnly =
+    effectiveView === "cost" &&
+    !hasSeriesData &&
+    Boolean(
+      totals &&
+        finiteNonNeg(totals.requests) > 0 &&
+        finiteNonNeg(totals.unpricedRequests) === finiteNonNeg(totals.requests) &&
+        finiteNonNeg(totals.estimatedCostUsd) === 0,
+    );
 
   const scale = useMemo(() => {
     if (!hasSeriesData) return { maxY: 1, maxY2: 1 };

@@ -482,6 +482,7 @@ export function UsageDashboard<TSummary extends UnifiedUsageSummary = UnifiedUsa
         <div className="sp-usage-visuals">
           <UsageTrendChart
             series={scopedSummary.series ?? []}
+            totals={totals}
             view={chartView}
             onViewChange={setChartView}
             perspective={perspective}

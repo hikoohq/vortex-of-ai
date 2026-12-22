@@ -797,61 +797,72 @@ describe("shared usage UI perspective rendering", () => {
       assert.deepEqual(fmtDelta(10, 0), { text: "新增", dir: "up" }, "prev=0 with positive cur returns 新增");
       assert.deepEqual(fmtDelta(120, 100), { text: "+20.0%", dir: "up" });
 
+      const zeroPoint = {
+        key: "2026-12-20",
+        label: "12-20",
+        requests: 0,
+        errors: 0,
+        freshInputTokens: 0,
+        cacheReadTokens: 0,
+        cacheWriteTokens: 0,
+        visibleOutputTokens: 0,
+        reasoningTokens: 0,
+        totalTokens: 0,
+        estimatedCostUsd: 0 as number | null,
+        cacheHitRate: null,
+        ttftP50Ms: null,
+        avgTps: null,
+      };
       const emptyChartHtml = renderToStaticMarkup(
-        createElement(UsageTrendChart, {
-          series: [
-            {
-              key: "2026-12-20",
-              label: "12-20",
-              requests: 0,
-              errors: 0,
-              freshInputTokens: 0,
-              cacheReadTokens: 0,
-              cacheWriteTokens: 0,
-              visibleOutputTokens: 0,
-              reasoningTokens: 0,
-              totalTokens: 0,
-              estimatedCostUsd: 0,
-              cacheHitRate: null,
-              ttftP50Ms: null,
-              avgTps: null,
-            },
-          ],
-          view: "requests",
-        }),
+        createElement(UsageTrendChart, { series: [zeroPoint], view: "requests" }),
       );
       assert.ok(emptyChartHtml.includes("sp-usage-chart-empty"), "empty chart must render quiet empty placeholder");
       assert.ok(!emptyChartHtml.includes("悬停柱子查看"), "empty chart must hide hover hint");
       assert.ok(!emptyChartHtml.includes("<svg"), "empty chart must not render misleading 0/1/1 axis SVG");
       assert.ok(emptyChartHtml.includes("发起对话或放大上方时间范围"), "true empty chart keeps range guide");
 
-      const unpricedCostSeries = [
-        {
-          key: "2026-12-20",
-          label: "12-20",
-          requests: 11510,
-          errors: 0,
-          freshInputTokens: 1000,
-          cacheReadTokens: 0,
-          cacheWriteTokens: 0,
-          visibleOutputTokens: 500,
-          reasoningTokens: 0,
-          totalTokens: 1500,
-          estimatedCostUsd: null,
-          cacheHitRate: null,
-          ttftP50Ms: null,
-          avgTps: null,
-        },
-      ];
+      const unpricedPoint = { ...zeroPoint, requests: 11748, freshInputTokens: 1000, visibleOutputTokens: 500, totalTokens: 1500, estimatedCostUsd: null };
+      const allUnpricedTotals = { requests: 11748, unpricedRequests: 11748, estimatedCostUsd: null };
       const unpricedZhHtml = renderToStaticMarkup(
-        createElement(UsageTrendChart, { series: unpricedCostSeries, view: "cost" }),
+        createElement(UsageTrendChart, { series: [unpricedPoint], totals: allUnpricedTotals, view: "cost" }),
       );
       assert.ok(unpricedZhHtml.includes("当前区间请求均未匹配参考单价，暂无费用趋势"));
       assert.ok(!unpricedZhHtml.includes("发起对话或放大上方时间范围"));
 
+      const freeZeroHtml = renderToStaticMarkup(
+        createElement(UsageTrendChart, {
+          series: [{ ...zeroPoint, requests: 1, freshInputTokens: 500, visibleOutputTokens: 300, totalTokens: 800, estimatedCostUsd: 0 }],
+          totals: { requests: 1, unpricedRequests: 0, estimatedCostUsd: 0 },
+          view: "cost",
+        }),
+      );
+      assert.ok(!freeZeroHtml.includes("均未匹配参考单价"), "free $0 model must not show unpriced empty state");
+
+      const unknownUsageHtml = renderToStaticMarkup(
+        createElement(UsageTrendChart, {
+          series: [{ ...zeroPoint, requests: 1, errors: 1, estimatedCostUsd: null }],
+          totals: { requests: 1, unpricedRequests: 0, estimatedCostUsd: null },
+          view: "cost",
+        }),
+      );
+      assert.ok(!unknownUsageHtml.includes("均未匹配参考单价"), "unknown-usage 503 request must not show unpriced empty state");
+
+      const kpiAllUnpricedHtml = renderToStaticMarkup(
+        createElement(UsageKpiGrid, {
+          perspective: "global",
+          totals: makeRow({ requests: 11748, unpricedRequests: 11748, estimatedCostUsd: null, priceSource: "unpriced" }),
+          previousTotals: null,
+          rows: [],
+          facets: null,
+          gatewayAvailable: true,
+        }),
+      );
+      assert.ok(kpiAllUnpricedHtml.includes("11,748 次请求均未匹配参考单价"));
+      assert.ok(!kpiAllUnpricedHtml.includes("另有"));
+
       i18n.set("en");
       const unpricedEnHtml = renderToStaticMarkup(
-        createElement(UsageTrendChart, { series: unpricedCostSeries, view: "cost" }),
+        createElement(UsageTrendChart, { series: [unpricedPoint], totals: allUnpricedTotals, view: "cost" }),
       );
       assert.ok(unpricedEnHtml.includes("No priced requests in this range yet"));
       assert.ok(!unpricedEnHtml.includes("Start a chat or widen"));

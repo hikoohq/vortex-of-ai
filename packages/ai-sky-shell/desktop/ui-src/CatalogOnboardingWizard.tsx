@@ -22,7 +22,7 @@ import {
   buildOnboardingScenarioNavigation,
   mergeOnboardingCandidates,
   pickFeaturedInstallGuideAdapters,
-  pickPreferredTrustedHarnessId,
+  resolveOnboardingSelectedHarnessId,
   trustSelectedHarnesses,
   type OnboardingCandidateItem,
   type OnboardingScenarioId,
@@ -135,8 +135,9 @@ export function CatalogOnboardingWizard({
   const [checkedKeys, setCheckedKeys] = useState<ReadonlySet<string>>(() => new Set());
   const [trusting, setTrusting] = useState(false);
   const [batchResult, setBatchResult] = useState<OnboardingTrustBatchResult | null>(null);
-  const [selectedHarnessId, setSelectedHarnessId] = useState<string | null>(null);
-  const [selectedHarnessLabel, setSelectedHarnessLabel] = useState<string | null>(null);
+  const [userSelectedHarnessId, setUserSelectedHarnessId] = useState<string | null>(null);
+  const [recommendedHarnessId, setRecommendedHarnessId] = useState<string | null>(null);
+  const [recommendedHarnessLabel, setRecommendedHarnessLabel] = useState<string | null>(null);
   const [codeCwd, setCodeCwd] = useState<string>(() => readRememberedLaunchCwd(null));
   const [featuredGuideId, setFeaturedGuideId] = useState<string | null>(null);
 
@@ -161,8 +162,8 @@ export function CatalogOnboardingWizard({
   );
 
   const effectiveSelectedHarnessId = useMemo(
-    () => selectedHarnessId ?? pickPreferredTrustedHarnessId(harnesses, null) ?? null,
-    [harnesses, selectedHarnessId],
+    () => resolveOnboardingSelectedHarnessId(harnesses, userSelectedHarnessId, recommendedHarnessId),
+    [harnesses, userSelectedHarnessId, recommendedHarnessId],
   );
 
   const featuredGuides = useMemo(
@@ -209,6 +210,9 @@ export function CatalogOnboardingWizard({
     if (open && !wasOpenRef.current) {
       setStep(initialStep);
       setBatchResult(null);
+      setUserSelectedHarnessId(null);
+      setRecommendedHarnessId(null);
+      setRecommendedHarnessLabel(null);
       setHasScanned(false);
       userTouchedTokensRef.current.clear();
       mismatchedIdsRef.current.clear();
@@ -277,13 +281,13 @@ export function CatalogOnboardingWizard({
       const result = await trustSelectedHarnesses(bridge, actionableSelected);
       setBatchResult(result);
       if (result.recommendedHarnessId) {
-        setSelectedHarnessId(result.recommendedHarnessId);
+        setRecommendedHarnessId(result.recommendedHarnessId);
         const matched = result.outcomes.find(
           (o) =>
             (o.status === "trusted" || o.status === "already-trusted") &&
             o.harnessId === result.recommendedHarnessId,
         );
-        setSelectedHarnessLabel(matched?.displayName ?? null);
+        setRecommendedHarnessLabel(matched?.displayName ?? null);
       }
       const mismatchedTokens = new Set<string>();
       if (result.mismatchCount > 0) {
@@ -329,7 +333,7 @@ export function CatalogOnboardingWizard({
   const handleScenarioClick = (scenario: OnboardingScenarioId) => {
     const target = buildOnboardingScenarioNavigation({
       scenario,
-      selectedHarnessId: selectedHarnessId ?? effectiveSelectedHarnessId,
+      selectedHarnessId: effectiveSelectedHarnessId,
       cwd: scenario === "write-code" ? codeCwd : undefined,
       installedPageIds,
     });
@@ -771,7 +775,7 @@ export function CatalogOnboardingWizard({
                     size="small"
                     ariaLabel={tr("sky.onboarding.enginePickerLabel", "使用的 AI 工具")}
                     value={effectiveSelectedHarnessId ?? ""}
-                    onChange={(val) => setSelectedHarnessId(val || null)}
+                    onChange={(val) => setUserSelectedHarnessId(val || null)}
                     options={engineOptions}
                   />
                 </div>
@@ -779,9 +783,9 @@ export function CatalogOnboardingWizard({
                 <StatusBadge tone="ok" plain>
                   {`${tr("sky.onboarding.enginePickerLabel", "使用的 AI 工具")} · ${engineOptions[0].label}`}
                 </StatusBadge>
-              ) : selectedHarnessId ? (
+              ) : effectiveSelectedHarnessId ? (
                 <StatusBadge tone="ok" plain>
-                  {`${tr("sky.onboarding.enginePickerLabel", "使用的 AI 工具")} · ${selectedHarnessLabel ?? selectedHarnessId}`}
+                  {`${tr("sky.onboarding.enginePickerLabel", "使用的 AI 工具")} · ${recommendedHarnessLabel ?? effectiveSelectedHarnessId}`}
                 </StatusBadge>
               ) : (
                 <span className="hikoo-onboard-inline-hint">
