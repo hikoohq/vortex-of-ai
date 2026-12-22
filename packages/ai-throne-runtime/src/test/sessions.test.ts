@@ -495,7 +495,7 @@ test("closing a cancelled seeded member handoff restores the previous current re
   assert.equal(restored.current, previous.recordId);
   assert.deepEqual(restored.records.map(row => row.id), [previous.recordId, abandoned.recordId]);
   assert.deepEqual(await f.resources.activeInWorkspace({ workspaceId: locator.workspaceId }, owner),
-    [{ memberId: locator.memberId, recordId: previous.recordId }]);
+    [{ memberId: locator.memberId, recordId: previous.recordId, cwd: f.workspace }]);
 });
 
 test("closing a seeded member handoff after its first send keeps the new current record", async t => {
@@ -605,7 +605,7 @@ test("workspace discovery preserves registered records and keeps active members 
   assert.deepEqual((await f.call<SessionsListRecordsResult>("sessions.listRecords", {}, outsider)).items, []);
   await rename(f.workspace, join(f.root, "moved-workspace"));
   assert.deepEqual(await f.resources.activeInWorkspace({ workspaceId: locator.workspaceId }, owner),
-    [{ memberId: locator.memberId, recordId: opened.recordId }]);
+    [{ memberId: locator.memberId, recordId: opened.recordId, cwd: f.workspace }]);
 });
 
 test("adapter RPC binds a native ID silently and forwards history cursors and send attachments", async (t) => {

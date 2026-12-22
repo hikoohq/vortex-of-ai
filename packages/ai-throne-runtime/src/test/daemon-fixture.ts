@@ -1,4 +1,5 @@
 import * as assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { createHash, sign, type KeyObject } from "node:crypto";
 import { once } from "node:events";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
@@ -8,10 +9,24 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { TestContext } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
+import { fileURLToPath } from "node:url";
 import { create } from "tar";
 import { PLUGIN_MANIFEST_VERSION, PLUGIN_PROTOCOL_MAJOR, type OfficialPrivilege, type PluginManifest } from "@hikoo-core/ai-law-contracts";
 import { ThroneClient, type ClientRole } from "../client.js";
 import { startThroneDaemon } from "../daemon.js";
+
+let ptyProbe: ReturnType<typeof spawnSync> | undefined;
+export function skipIfOuterSandboxBlocksPty(t: TestContext) {
+  const helper = fileURLToPath(new URL("../hikoo-pty-helper", import.meta.url));
+  ptyProbe ??= spawnSync(helper, ["80", "24", "3", "--", "/usr/bin/true"], { stdio: ["ignore", "ignore", "pipe", "pipe"], timeout: 3000 });
+  if (ptyProbe.error) throw ptyProbe.error;
+  if (ptyProbe.status === 125) {
+    t.skip("Outer sandbox blocks openpty");
+    return true;
+  }
+  assert.equal(ptyProbe.status, 0, "The PTY helper probe failed");
+  return false;
+}
 
 export async function temporaryDirectory(t: TestContext, prefix: string) {
   const root = await mkdtemp(join(tmpdir(), prefix));

@@ -3,15 +3,16 @@ import { join } from "node:path";
 import {
   invalidArgument, isEncryptedProxyProtocol, notFound, PROXY_NODE_DIRECT, PROXY_NODE_SYSTEM, unavailable,
   type NetworkEgressEndpoint, type NetworkRoutingConfig, type ProxyKernelInstallParams, type ProxyNode,
-  type RpcHandler,
+  type ResolvedSandboxPolicy, type RpcHandler, type SandboxEgressMode,
 } from "@hikoo-core/ai-law-contracts";
 import {
-  assertWritableSpecVersion, checkId, networkRoutingPath, normalizeGatewayProxyUrl, readNetworkRoutingConfig, resolveEgressNode,
+  assertWritableSpecVersion, checkId, isLiteralLoopbackHost, matchesDomainPattern, networkRoutingPath, normalizeGatewayProxyUrl,
+  readNetworkRoutingConfig, resolveEgressNode,
   validateNetworkRoutingSave, validateProxyNodeSecret, validateStandardProxyAuth, writeNetworkRoutingConfig,
 } from "@hikoo-core/ai-scroll-spec";
 import { readJsonFile, SerialQueue } from "@hikoo-core/ai-tide-core";
 import {
-  EgressProxyServer, parseProxyImport, probeProxyEndpoint, probeProxyNode, resolveEgressProxy,
+  EgressProxyServer, parseProxyImport, probeProxyEndpoint, probeProxyNode, resolveEgressProxy, type EgressProxyOptions,
 } from "@hikoo-core/ai-tide-core/net";
 import { NetworkImports } from "./network-imports.js";
 import { RequiredDownloadProxyError, type DownloadProxy } from "./public-download.js";
@@ -20,6 +21,15 @@ import type { SecretVault } from "./vault.js";
 import { XrayManager } from "./xray-manager.js";
 
 interface ProxyLease { url: string; release(): Promise<void> }
+export interface HarnessProxyPolicy {
+  policy?: Pick<ResolvedSandboxPolicy, "localPortMode" | "allowedLocalPorts" | "egressMode" | "allowedDomains">;
+  readPolicy?(): Promise<HarnessProxyPolicy["policy"]>;
+  listLocalPorts?(): Promise<readonly number[]>;
+}
+
+function effectiveEgressMode(config: NetworkRoutingConfig, policy: HarnessProxyPolicy["policy"]): SandboxEgressMode {
+  return policy?.egressMode ?? config.defaultEgressMode ?? (config.harnessLockdown ? "proxy-only" : "proxy-routed");
+}
 type Changed = (event: { kind: string; id?: string }) => void;
 
 function installParams(params: Record<string, unknown>): ProxyKernelInstallParams {
@@ -129,11 +139,12 @@ export class NetworkService {
     });
   }
 
-  private async open(pinned?: string, harnessId?: string): Promise<ProxyLease> {
+  private async open(pinned?: string, harnessId?: string, checkAccess?: EgressProxyOptions["checkAccess"]): Promise<ProxyLease> {
     if (this.disposed) throw unavailable("Network service is stopping.");
     const holders = new Set<string>(pinned ? ["endpoint:" + pinned] : []);
     const server = new EgressProxyServer({
       getConfig: () => this.config(),
+      checkAccess,
       resolveNode: resolveEgressNode,
       resolveAuth: id => this.vault.proxyNodeAuth(id),
       pinnedNodeId: pinned,
@@ -173,9 +184,25 @@ export class NetworkService {
     return { url: (await opening).url, mode: nodeId === PROXY_NODE_DIRECT ? "direct" : "proxy", nodeId };
   }
 
-  async openHarnessProxy(): Promise<ProxyLease & { lockdown: boolean }> {
-    const { harnessLockdown } = await this.config();
-    return { ...await this.open(undefined, randomUUID()), lockdown: harnessLockdown === true };
+  async openHarnessProxy({ policy, readPolicy, listLocalPorts }: HarnessProxyPolicy = {}) {
+    const egressMode = effectiveEgressMode(await this.config(), policy);
+    let proxyPort: number;
+    const lease = await this.open(undefined, randomUUID(), async (target, config) => {
+      const current = readPolicy ? await readPolicy() : policy;
+      const host = target.hostname;
+      if (isLiteralLoopbackHost(host)) {
+        if (current?.localPortMode !== "restricted") return;
+        const port = Number(target.port || 80);
+        if (port === proxyPort || current.allowedLocalPorts.includes(port) || (await listLocalPorts?.())?.includes(port)) return;
+        return "local-port-restricted";
+      }
+      if (effectiveEgressMode(config, current) === "offline") return "egress-offline";
+      if (config.blockedDomains?.some(pattern => matchesDomainPattern(host, pattern))) return "domain-blocked";
+      const allowed = current?.allowedDomains.length ? current.allowedDomains : config.allowedDomains;
+      if (allowed?.length && !allowed.some(pattern => matchesDomainPattern(host, pattern))) return "domain-not-allowed";
+    });
+    proxyPort = Number(new URL(lease.url).port);
+    return { ...lease, egressMode, localPortMode: policy?.localPortMode ?? "all-local" as const };
   }
 
   async test(rawId: unknown) {

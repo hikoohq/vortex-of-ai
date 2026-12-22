@@ -459,6 +459,19 @@ export class OpenResources {
       resolveModelQuota: (targetId, model) => this.resolveModelQuota(targetId, model),
     });
     this.sessions = new SessionPlanner({ home, privateRoot, vault, ...services, network: this.network, accounts: this.harnessAccounts,
+      listWorkspacePorts: workspaceId => this.workspaceServices.listPorts(workspaceId),
+      gatewayPort: async () => {
+        const gateway = "hikoo.gate-of-ai";
+        if (!services.leasePlugin || !this.authority.hasPrivilege(gateway, "gateway")) return;
+        let lease: PluginLease | undefined;
+        try {
+          lease = await services.leasePlugin(gateway);
+          const { running, actualPort } = await lease.call<{ running: boolean; actualPort: number | null }>(
+            "gateway.status", {}, { callerKind: "host", callerId: "vortex.core" });
+          if (running && actualPort !== null && Number.isInteger(actualPort) && actualPort > 0 && actualPort <= 65535) return actualPort;
+        } catch { /* The gateway is optional for native sessions. */ }
+        finally { lease?.release(); }
+      },
       nativeQuotaTarget: async (targetId, harnessId) => await this.nativeQuotaTarget(targetId) ?? { scope: "harness", scopeId: harnessId },
       canOpenMember: (c) => c.callerKind === "host" ||
         (c.callerKind === "plugin" && this.authority.hasPrivilege(c.callerId, "groups")),

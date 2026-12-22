@@ -41,9 +41,11 @@ export interface TerminalAppsResult {
   embeddedSupported: boolean;
 }
 
-export type WorkbenchLaunchTarget = (CoreIdentityRef & { cwd: string; nativeSessionId?: string }) | { recordId: string };
+export type WorkbenchLaunchTarget = ((CoreIdentityRef & { cwd: string; nativeSessionId?: string }) | { recordId: string }) & {
+  workspaceIsolation?: boolean;
+};
 export type WorkbenchOpenTuiInput = WorkbenchLaunchTarget & { surface: "workbench" };
-export type ExternalOpenTuiInput = (WorkbenchLaunchTarget | { terminalId: string }) & {
+export type ExternalOpenTuiInput = (WorkbenchLaunchTarget | { terminalId: string; workspaceIsolation?: boolean }) & {
   terminalApp: "auto" | ExternalTerminalAppId;
 };
 export interface ExternalOpenTuiResult {
@@ -60,6 +62,7 @@ export interface TerminalListInput {
 export interface TerminalSessionMeta {
   inline?: boolean;
   workbench?: true;
+  workspaceIsolation?: boolean;
   identityId?: string;
   harnessId?: string;
   identityName?: string;

@@ -67,7 +67,7 @@ export async function prepareTuiLaunch(
         { code: "TUI_RESUME_UNSUPPORTED", targetId });
 
     const { environment: spec } = options;
-    const launcher = spec?.env?.HIKOO_SANDBOX_EXEC;
+    const launcher = (connection && await plan.tuiLauncher?.(connection.url)) ?? spec?.env?.HIKOO_SANDBOX_EXEC;
     const sandboxTempRoot = await validatedTempRoot(spec);
     for (const server of options.mcpServers ?? [])
       resolveMcpPairs(server.transport === "stdio" ? server.env : server.headers);

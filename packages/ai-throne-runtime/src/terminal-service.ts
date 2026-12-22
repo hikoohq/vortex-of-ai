@@ -35,16 +35,17 @@ const tuiInput = z.strictObject({
   identity: hikooIdSchema.optional(), harness: hikooIdSchema.optional(), cwd: id.optional(), hostMcp: z.unknown().optional(),
   permissionMode: z.enum(EXECUTION_PERMISSION_MODES).optional(),
 });
-const launchFields = { cwd: id, nativeSessionId: id.optional() };
+const isolationField = { workspaceIsolation: z.boolean().optional() };
+const launchFields = { cwd: id, nativeSessionId: id.optional(), ...isolationField };
 const workbenchTarget = z.strictObject({ identity: hikooIdSchema, ...launchFields });
 const workbenchHarness = z.strictObject({ harness: hikooIdSchema, ...launchFields });
-const recordTarget = z.strictObject({ recordId: id });
+const recordTarget = z.strictObject({ recordId: id, ...isolationField });
 const surface = { surface: z.literal("workbench") };
 const workbenchInput = z.union([workbenchTarget.extend(surface), workbenchHarness.extend(surface), recordTarget.extend(surface)]);
 const externalApp = { terminalApp: z.enum(["auto", ...EXTERNAL_TERMINAL_APP_IDS]) };
 const externalInput = z.union([
   workbenchTarget.extend(externalApp), workbenchHarness.extend(externalApp),
-  recordTarget.extend(externalApp), terminalIdInput.extend(externalApp),
+  recordTarget.extend(externalApp), terminalIdInput.extend({ ...externalApp, ...isolationField }),
 ]);
 const workbenchCaller = { callerId: "vortex.core", callerKind: "plugin" } as const satisfies RpcCallContext;
 const TERMINAL_APPS_TTL_MS = 30_000;
@@ -227,9 +228,9 @@ export class TerminalService {
     return prepareTuiLaunch(plan, adapter, connection);
   }
 
-  private async openTui(input: z.infer<typeof tuiInput> & { nativeSessionId?: string }, caller: RpcCallContext, workbench = false) {
+  private async openTui(input: z.infer<typeof tuiInput> & { nativeSessionId?: string; workspaceIsolation?: boolean }, caller: RpcCallContext, workbench = false) {
     if (!this.services.pty.supported) throw terminalPlatformUnsupported();
-    const { workspaceId, memberId, relayThreadId, secretaryId, recordId, sessionId, title, permissionMode, ...target } = input;
+    const { workspaceId, memberId, relayThreadId, secretaryId, recordId, sessionId, title, permissionMode, workspaceIsolation, ...target } = input;
     if (Boolean(workspaceId) !== Boolean(memberId || relayThreadId) || (memberId && relayThreadId) || (workspaceId && secretaryId))
       throw invalidArgument("Expected a member, a relay thread, a secretary or an unbound target.");
     if (permissionMode !== undefined && !secretaryId && !relayThreadId) throw invalidArgument("An execution permission override requires a secretary or relay thread.");
@@ -244,6 +245,7 @@ export class TerminalService {
       ...(recordId ? { ...member, recordId }
         : { ...(member ? { ...member, hostMcp: [{ name: "hikoo-group-chat" }] } : target), ...(title && { extra: { title } }) }),
       ...(permissionMode !== undefined && { permissionMode }),
+      ...(workspaceIsolation !== undefined && { workspaceIsolation }),
     };
     const plan = live ?? await this.planner.plan(targetParams, workbench && !recordId ? workbenchCaller : caller,
       workbench ? recordId ? "workbenchResume" : "workbenchOpen" : recordId ? "resume" : member ? "openMember" : "open");
@@ -306,7 +308,7 @@ export class TerminalService {
       if (!session.meta.recordId || !session.meta.nativeSessionId) {
         throw failedPrecondition("The native session ID is not available for migration.");
       }
-      target = { recordId: session.meta.recordId };
+      target = { recordId: session.meta.recordId, ...(source.workspaceIsolation !== undefined && { workspaceIsolation: source.workspaceIsolation }) };
     } else target = source;
     const retryRecordId = "recordId" in target ? target.recordId : undefined;
     const lease = terminalId ? this.tui.get(terminalId) : undefined;

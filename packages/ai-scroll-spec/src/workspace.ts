@@ -4,12 +4,14 @@ import { lstat, mkdir, open, readdir, rename, rm, writeFile } from "node:fs/prom
 import { dirname, isAbsolute, join } from "node:path";
 import {
   failedPrecondition, invalidArgument, isExecutionPermissionMode, isValidHikooId, MAX_WORKSPACE_CLONED_PATHS,
+  SANDBOX_EGRESS_MODES, SANDBOX_FILE_SCOPES, SANDBOX_LOCAL_PORT_MODES,
   validateWorkspaceRelativeMemberCwd,
-  type ExecutionPermissionMode, type WorkspaceHistorianConfig, type WorkspaceOwnership, type WorkspacePortRange,
+  type ExecutionPermissionMode, type SandboxPolicy, type WorkspaceHistorianConfig, type WorkspaceOwnership, type WorkspacePortRange,
   type WorkspaceServiceProtocol, type WorkspaceServiceSpec,
 } from "@hikoo-core/ai-law-contracts";
 import { checkId, object, parseSelections, string, versioned, type Document, type Selection } from "./model.js";
 import { shortLine, validateAvatarUri } from "./primitives.js";
+import { validateDomainPatterns } from "./network-patterns.js";
 import { workspaceRelativePath } from "./workspace-path.js";
 
 export type { WorkspaceHistorianConfig };
@@ -36,10 +38,7 @@ export type WorkspaceRepoProvenance =
   | { origin: "mounted" };
 const isoTimestamp = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/;
 export type WorkspaceCowPolicy = "auto" | "copy";
-export interface WorkspaceSandboxPolicy extends Document {
-  enabled?: boolean;
-  extraWritePaths?: string[];
-}
+export interface WorkspaceSandboxPolicy extends Document, SandboxPolicy {}
 export interface WorkspaceFile extends Document {
   specVersion: string;
   id: string;
@@ -183,19 +182,42 @@ export function validateWorkspaceHistorianConfig(value: unknown): WorkspaceHisto
 }
 
 export function validateWorkspaceSandboxPolicy(value: unknown): WorkspaceSandboxPolicy {
-  const sandbox = object(value, "sandbox");
+  const { fileScope, localPortMode, allowedLocalPorts, egressMode, allowedDomains, blockedDomains: _globalOnly,
+    ...sandbox } = object(value, "sandbox");
+  const invalid = (message: string) => invalidArgument(message, { code: "INVALID_WORKSPACE_SANDBOX_POLICY" });
+  const option = <T extends string>(raw: unknown, options: readonly T[], message: string): T | undefined => {
+    if (raw === undefined) return;
+    const match = options.find(choice => choice === raw);
+    if (!match) throw invalid(message);
+    return match;
+  };
   if (sandbox.enabled !== undefined && typeof sandbox.enabled !== "boolean")
     throw invalidArgument("sandbox.enabled must be a boolean");
-  if (sandbox.extraWritePaths === undefined) return sandbox;
-  const paths = array(sandbox.extraWritePaths, "sandbox.extraWritePaths");
-  if (paths.length > 32) throw invalidArgument("sandbox.extraWritePaths must have at most 32 entries");
-  const unique = new Set(paths.map(value => {
-    const path = absolute(value, "sandbox.extraWritePaths item");
-    if (/[\x00-\x1f\x7f-\x9f]/.test(path))
-      throw invalidArgument("sandbox.extraWritePaths cannot contain control characters");
-    return path;
-  }));
-  return { ...sandbox, extraWritePaths: [...unique] };
+  if (sandbox.extraWritePaths !== undefined) {
+    const paths = array(sandbox.extraWritePaths, "sandbox.extraWritePaths");
+    if (paths.length > 32) throw invalidArgument("sandbox.extraWritePaths must have at most 32 entries");
+    sandbox.extraWritePaths = [...new Set(paths.map(value => {
+      const path = absolute(value, "sandbox.extraWritePaths item");
+      if (/[\x00-\x1f\x7f-\x9f]/.test(path))
+        throw invalidArgument("sandbox.extraWritePaths cannot contain control characters");
+      return path;
+    }))];
+  }
+  const scope = option(fileScope, SANDBOX_FILE_SCOPES, "无效的文件访问范围。");
+  const ports = option(localPortMode, SANDBOX_LOCAL_PORT_MODES, "无效的本机端口策略。");
+  const egress = egressMode === null ? null : option(egressMode, SANDBOX_EGRESS_MODES, "无效的工作区外网访问方式。");
+  const domains = validateDomainPatterns(allowedDomains, "工作区允许域名");
+  if (allowedLocalPorts !== undefined && (!Array.isArray(allowedLocalPorts) || allowedLocalPorts.length > 64 ||
+    allowedLocalPorts.some(port => !Number.isInteger(port) || port < 1 || port > 65535)))
+    throw invalid("本机端口须为 1 至 65535 的整数，最多 64 项。");
+  return {
+    ...sandbox,
+    ...(scope !== undefined && { fileScope: scope }),
+    ...(ports !== undefined && { localPortMode: ports }),
+    ...(allowedLocalPorts !== undefined && { allowedLocalPorts: [...new Set(allowedLocalPorts)] }),
+    ...(egress !== undefined && { egressMode: egress }),
+    ...(domains !== undefined && { allowedDomains: domains }),
+  };
 }
 
 const controlCharacters = /[\x00-\x1f\x7f-\x9f]/;

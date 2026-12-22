@@ -8,10 +8,12 @@ import { homedir, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { promisify } from "node:util";
-import { PROXY_NODE_DIRECT, type HarnessTuiPrepareOptions } from "@hikoo-core/ai-law-contracts";
-import { ensureWorkspaceTmpLink, inspectWorkspaceTmpLink, readGroup, removeStaleWorkspaceTmpLink, resolveWorkspaceExtraWritePaths,
+import { PROXY_NODE_DIRECT, SANDBOX_EGRESS_MODES, SANDBOX_LOCAL_PORT_MODES, type HarnessTuiPrepareOptions } from "@hikoo-core/ai-law-contracts";
+import { ensureWorkspaceTmpLink, inspectWorkspaceTmpLink, probeWorkspaceSeatbelt, readGroup, removeStaleWorkspaceTmpLink, resolveWorkspaceExtraWritePaths,
   seatbeltExecutable, workspacePaths, workspaceTmpLinkPath, writeGroup, writeNetworkRoutingConfig, writeResource } from "@hikoo-core/ai-scroll-spec";
-import { prepareHarnessEgress } from "../harness-egress.js";
+import { isPathWithin } from "@hikoo-core/ai-tide-core";
+import { prepareHarnessEgress, seatbeltNetworkRules } from "../harness-egress.js";
+import { linuxSandboxNetwork } from "../harness-linux-sandbox.js";
 import { isPlaywrightMcpServer, prepareWorkspaceSandbox, workspaceSandboxEnvKeys } from "../harness-workspace-sandbox.js";
 import type { NetworkService } from "../network-service.js";
 import { prepareTuiLaunch } from "../tui-launch.js";
@@ -21,11 +23,14 @@ import { bridgeAdapter, owner, setupSessions } from "./session-fixture.js";
 
 const execute = promisify(execFile);
 const macOnly = { skip: process.platform !== "darwin" };
+const seatbelt = await probeWorkspaceSeatbelt();
+const kernelOnly = { skip: macOnly.skip || (seatbelt.nested === true && "Outer Seatbelt rejects nested profiles") };
 function network(lockdown: boolean) {
-  return { openHarnessProxy: async () => ({ url: "http://127.0.0.1:1", lockdown, release: async () => {} }) } as unknown as NetworkService;
+  return { openHarnessProxy: async () => ({ url: "http://127.0.0.1:1", localPortMode: "all-local",
+    egressMode: lockdown ? "proxy-only" : "proxy-routed", release: async () => {} }) } as unknown as NetworkService;
 }
-async function fixture(t: TestContext) {
-  const base = await realpath(await mkdtemp(join(tmpdir(), "work-boundary-")));
+async function fixture(t: TestContext, parent = tmpdir()) {
+  const base = await realpath(await mkdtemp(join(parent, "work-boundary-")));
   const root = join(base, "workspace with a deliberately long path for Unix sockets");
   await mkdir(root);
   t.after(async () => {
@@ -36,7 +41,80 @@ async function fixture(t: TestContext) {
   return { base, root };
 }
 
-test("short TMPDIR canonicalizes aliases and never replaces an unexpected link", macOnly, async t => {
+test("native network profiles cover the 2 × 3 egress matrix and Linux socat degradation", () => {
+  for (const local of SANDBOX_LOCAL_PORT_MODES) {
+    for (const mode of SANDBOX_EGRESS_MODES) {
+      const needsIsolation = local === "restricted" || mode !== "proxy-routed";
+      const linux = linuxSandboxNetwork(local, mode, true), degraded = linuxSandboxNetwork(local, mode, false);
+      assert.equal(linux.isolated, needsIsolation);
+      assert.equal(linux.proxyLoopback, local === "all-local" && mode !== "proxy-routed");
+      assert.equal(Boolean(linux.warning), linux.proxyLoopback);
+      assert.equal(degraded.isolated, false);
+      assert.equal(degraded.proxyLoopback, false);
+      assert.equal(Boolean(degraded.warning), needsIsolation);
+      const openCodeV1 = linuxSandboxNetwork(local, mode, true, true);
+      assert.equal(openCodeV1.isolated, false);
+      assert.equal(Boolean(openCodeV1.warning), needsIsolation);
+      const rules = seatbeltNetworkRules(local, mode, [5501, 5501, 5502]);
+      assert.equal(Boolean(rules), needsIsolation);
+      assert.equal(rules.includes("(deny network-outbound)"), mode !== "proxy-routed");
+      assert.equal(rules.match(/localhost:5501/g)?.length ?? 0, local === "restricted" ? 1 : 0);
+      if (local === "restricted") assert.doesNotMatch(rules, /allow network-outbound[^)]*localhost:\*/);
+    }
+  }
+});
+
+test("Seatbelt permits a secretary workspace under the real home and preserves full-machine and read-only boundaries", macOnly, async t => {
+  const parent = await realpath(process.cwd()), home = await realpath(homedir());
+  if (!isPathWithin(home, parent)) return t.skip("The checkout needs to be inside the user's home directory.");
+  const { base, root } = await fixture(t, parent);
+  const hikooHome = join(base, "hikoo-data"), privateRoot = join(base, "hikoo-private");
+  const own = join(hikooHome, "secretary", "items", "alice", "workspace");
+  const sibling = join(hikooHome, "secretary", "items", "bob", "private.txt");
+  const managed = join(hikooHome, "managed-project"), vault = join(privateRoot, "vault.key");
+  await Promise.all([own, dirname(sibling), workspacePaths(managed).hikoo, privateRoot].map(path => mkdir(path, { recursive: true })));
+  await Promise.all([sibling, workspacePaths(managed).workspace, vault].map(path => writeFile(path, "fixture")));
+  const verify = `const assert = require("node:assert/strict");
+const { readFileSync, writeFileSync } = require("node:fs");
+const [mode, allowed, sibling, vault, config] = process.argv.slice(1);
+if (mode === "read-only") assert.throws(() => writeFileSync(allowed, "no"), { code: "EPERM" });
+else writeFileSync(allowed, "yes");
+assert.throws(() => readFileSync(sibling), { code: "EPERM" });
+assert.throws(() => readFileSync(vault), { code: "EPERM" });
+assert.throws(() => writeFileSync(vault, "no"), { code: "EPERM" });
+if (mode === "workspace") assert.throws(() => writeFileSync(config, "no"), { code: "EPERM" });`;
+  for (const mode of ["workspace", "full-machine", "read-only"] as const) {
+    const controlled = mode === "workspace";
+    const scope = await prepareWorkspaceSandbox(own, { repos: [], sandbox: { fileScope: controlled ? "workspace" : "full-machine" } },
+      "ext-fixture", root, undefined, hikooHome, privateRoot, "cli", false, mode === "read-only", undefined,
+      { workspaceRegistered: false, secretary: { workspace: own }, additionalWorkspaces: [{ root: managed, repos: [] }] });
+    try {
+      assert.ok(scope.rules);
+      assert.equal(scope.rules.startsWith("(deny file-write*)"), mode !== "full-machine");
+      assert.ok(scope.rules.includes(`(deny file-read* (subpath ${JSON.stringify(join(hikooHome, "secretary", "items"))}))`));
+      assert.ok(scope.rules.includes(`(allow file-read* (subpath ${JSON.stringify(dirname(own))}))`));
+      assert.ok(scope.fileBoundary);
+      assert.ok(scope.fileBoundary.privateTrees.some(({ path, visible }) =>
+        path === join(hikooHome, "secretary", "items") && visible === dirname(own)));
+      assert.equal(scope.fileBoundary.reopenedRoots.includes(own), mode !== "read-only");
+      if (controlled) {
+        const blockedHome = scope.rules.indexOf(`(subpath ${JSON.stringify(hikooHome)})`);
+        const reopened = scope.rules.lastIndexOf(`(subpath ${JSON.stringify(own)})`);
+        const blockedConfig = scope.rules.indexOf(`(literal ${JSON.stringify(workspacePaths(managed).workspace)})`);
+        assert.ok(blockedHome >= 0 && reopened > blockedHome && blockedConfig > reopened);
+      }
+      const args = ["-p", "(version 1)(allow default)" + scope.rules, process.execPath, "-e", verify, mode];
+      await t.test(`${mode} kernel enforcement`, kernelOnly, async () => {
+        for (const dir of [own, controlled ? managed : base]) {
+          await execute(seatbeltExecutable, [...args, join(dir, "write-check"), sibling, vault, workspacePaths(managed).workspace],
+            { env: { ...process.env, ...scope.environment?.env }, timeout: 5000 });
+        }
+      });
+    } finally { await scope.release?.(); }
+  }
+});
+
+test("short TMPDIR canonicalizes aliases and never replaces an unexpected link", kernelOnly, async t => {
   const { base, root } = await fixture(t);
   const alias = join(base, "alias");
   await symlink(root, alias);
@@ -65,7 +143,7 @@ test("short TMPDIR canonicalizes aliases and never replaces an unexpected link",
   assert.equal(await removeStaleWorkspaceTmpLink(root), true);
 });
 
-test("real Seatbelt protects writes, permits tool state and binds a socket through the short link", macOnly, async t => {
+test("real Seatbelt protects writes, permits tool state and binds a socket through the short link", kernelOnly, async t => {
   const { base, root } = await fixture(t);
   const privateRoot = join(base, "private"), engine = join(base, "engine"), repo = join(base, "registered-repo");
   const protectedHome = join(workspacePaths(root).tmp, "member", "home", ".hikoo"), linkOut = join(root, "external");
@@ -232,7 +310,7 @@ server.listen(socket, () => {
   await assert.rejects(lstat(launcher), { code: "ENOENT" });
 });
 
-test("Seatbelt rejects Launch Services and preferences writes", macOnly, async t => {
+test("Seatbelt rejects Launch Services and preferences writes", kernelOnly, async t => {
   const { base, root } = await fixture(t);
   const app = join(root, "X.app"), contents = join(app, "Contents");
   const preferencesHome = join(root, "user"), preferences = join(preferencesHome, "Library", "Preferences");
@@ -267,7 +345,7 @@ test("unsupported adapters are reported without replacing the real entry", async
   }
 });
 
-test("Seatbelt protects Git metadata while allowing normal Git writes", macOnly, async t => {
+test("Seatbelt protects Git metadata while allowing normal Git writes", kernelOnly, async t => {
   const { base, root } = await fixture(t);
   const repo = join(base, "registered [repo]"), extra = join(base, "extra"), remote = join(base, "remote.git");
   const pending = join(base, "pending-repo");
@@ -291,8 +369,7 @@ test("Seatbelt protects Git metadata while allowing normal Git writes", macOnly,
   const gitDir = join(repo, ".git"), linkedGitDir = (await git(linked, "rev-parse", "--absolute-git-dir")).stdout.trim();
   const blocked = [join(root, ".git", "config"), join(extra, ".git", "config"), join(gitDir, "config"),
     join(gitDir, "config.worktree"), join(gitDir, "hooks", "fixture"), join(linkedGitDir, "config.worktree"),
-    join(linkedGitDir, "commondir"), join(linkedGitDir, "gitdir"), join(moduleDir, "config"),
-    join(moduleDir, "hooks", "fixture"), join(linked, ".git")];
+    join(moduleDir, "config"), join(moduleDir, "hooks", "fixture")];
   const privateRoot = join(base, "private");
   const scope = await prepareWorkspaceSandbox(root, {
     specVersion: "1", id: "fixture", name: "Fixture", repos: [{ id: "repo", path: repo }, { id: "pending", path: pending }],
@@ -306,12 +383,12 @@ test("Seatbelt protects Git metadata while allowing normal Git writes", macOnly,
   const late = join(root, "worktrees", "member", "late");
   await git(repo, "worktree", "add", "-qb", "late", late);
   const lateGitDir = (await git(late, "rev-parse", "--absolute-git-dir")).stdout.trim();
-  blocked.push(join(late, ".git"), ...["commondir", "gitdir", "config.worktree"].map(name => join(lateGitDir, name)));
+  blocked.push(join(lateGitDir, "config.worktree"));
   const verify = String.raw`const assert = require("node:assert/strict");
 const { execFileSync } = require("node:child_process");
 const { mkdirSync, renameSync, unlinkSync, writeFileSync } = require("node:fs");
 const { join } = require("node:path");
-const [gitDir, moduleDir, pending, ...blocked] = process.argv.slice(1);
+const [gitDir, moduleDir, pending, managed, ...blocked] = process.argv.slice(1);
 for (const file of blocked) assert.throws(() => writeFileSync(file, "fixture"), { code: "EPERM" });
 assert.throws(() => mkdirSync(join(pending, ".git")), { code: "EPERM" });
 assert.throws(() => renameSync(gitDir, gitDir + ".held"), { code: "EPERM" });
@@ -324,6 +401,11 @@ const git = (...args) => execFileSync("git", ["-c", "user.name=Fixture", "-c", "
   { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
 assert.equal(git("status", "--porcelain"), "");
 assert.throws(() => git("config", "--local", "fixture.probe", "value"), /Operation not permitted/i);
+git("worktree", "add", "-qb", "managed", managed);
+writeFileSync(join(managed, "managed.txt"), "worktree");
+git("-C", managed, "add", "managed.txt");
+git("-C", managed, "commit", "-qm", "Managed");
+git("worktree", "remove", managed);
 git("checkout", "-qb", "feature", "HEAD^");
 writeFileSync("branch.txt", "branch");
 git("add", "branch.txt");
@@ -335,12 +417,12 @@ git("stash", "pop", "-q");
 assert.match(git("status", "--porcelain"), /branch\.txt/);
 assert.equal(git("rev-parse", "HEAD^"), git("rev-parse", "main"));
 git("-c", "protocol.file.allow=always", "push", "origin", "feature");`;
-  await execute(launcher, [process.execPath, "-e", verify, gitDir, moduleDir, pending, ...blocked],
+  await execute(launcher, [process.execPath, "-e", verify, gitDir, moduleDir, pending, join(root, "worktrees", "member", "managed"), ...blocked],
     { cwd: repo, env: { ...process.env, ...egress.environment.env }, timeout: 15_000 });
   assert.equal((await git(remote, "rev-parse", "refs/heads/feature")).stdout, (await git(repo, "rev-parse", "feature")).stdout);
 });
 
-test("a read-only workspace profile permits engine state and member temp writes only", macOnly, async t => {
+test("a read-only workspace profile permits engine state and member temp writes only", kernelOnly, async t => {
   const { base, root } = await fixture(t);
   const engine = join(base, "engine"), repo = join(base, "repo"), extra = join(base, "extra");
   await Promise.all([engine, repo, extra].map(dir => mkdir(dir)));
@@ -362,7 +444,7 @@ for (const dir of [workspace, repo, extra])
     "-e", verify, engine, root, repo, extra], { env: { ...process.env, ...scope.environment.env }, timeout: 5000 });
 });
 
-test("Seatbelt permits only declared managed credential writes in both workspace modes", macOnly, async t => {
+test("Seatbelt permits only declared managed credential writes in both workspace modes", kernelOnly, async t => {
   const { base, root } = await fixture(t);
   const fakeHome = join(base, "home");
   setTestEnv(t, "HOME", fakeHome);
@@ -429,7 +511,7 @@ test("Playwright defaults only match stdio browser servers", () => {
   assert.ok(!isPlaywrightMcpServer({ name: "playwright-mcp", transport: "http", url: "https://fixture.invalid" }));
 });
 
-test("Playwright stdio receives the Seatbelt contract with only PATH inherited", macOnly, async t => {
+test("Playwright stdio receives the Seatbelt contract with only PATH inherited", kernelOnly, async t => {
   const f = await setupSessions(t);
   Object.assign(f.adapter.capabilities, { workspaceSandboxLaunch: true });
   const fixtureHome = join(f.root, "explicit-home");
@@ -493,7 +575,7 @@ test("Playwright stdio receives the Seatbelt contract with only PATH inherited",
   await assert.rejects(lstat(custom.command), { code: "ENOENT" });
 });
 
-test("a legacy adapter keeps its independent network lockdown", macOnly, async t => {
+test("a legacy adapter keeps its independent network lockdown", kernelOnly, async t => {
   const { base } = await fixture(t);
   const egress = await prepareHarnessEgress(network(true), "/usr/bin/true", "cli", {}, base, {
     workspace: { requested: true, rules: "(deny file-write*)" },
@@ -505,7 +587,7 @@ test("a legacy adapter keeps its independent network lockdown", macOnly, async t
   await execute(egress.entryPath);
 });
 
-test("an adapter startup error containing sandbox_apply cannot trigger an unwrapped retry", macOnly, async t => {
+test("an adapter startup error containing sandbox_apply cannot trigger an unwrapped retry", kernelOnly, async t => {
   const f = await setupSessions(t);
   await f.confirm();
   Object.assign(f.adapter.capabilities, { workspaceSandboxLaunch: true });

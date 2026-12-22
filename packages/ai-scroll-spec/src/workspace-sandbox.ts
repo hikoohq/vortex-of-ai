@@ -1,17 +1,32 @@
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
-import { statSync } from "node:fs";
-import { lstat, mkdir, readlink, realpath, stat, symlink, unlink } from "node:fs/promises";
+import { constants, statSync } from "node:fs";
+import { access, lstat, mkdir, readlink, realpath, stat, symlink, unlink } from "node:fs/promises";
 import { homedir } from "node:os";
-import { dirname, isAbsolute, join, parse, relative, sep } from "node:path";
+import { delimiter, dirname, isAbsolute, join, parse, relative, resolve, sep } from "node:path";
 import { promisify } from "node:util";
-import { failedPrecondition, invalidArgument } from "@hikoo-core/ai-law-contracts";
+import { failedPrecondition, invalidArgument, type ResolvedSandboxPolicy, type SandboxPolicy } from "@hikoo-core/ai-law-contracts";
 import { checkId } from "./model.js";
 import { workspacePaths, type WorkspaceRepo } from "./workspace.js";
 
 export const seatbeltExecutable = "/usr/bin/sandbox-exec";
 export const workspaceTmpLinkBase = "/tmp/sk";
 const execute = promisify(execFile);
+
+export function resolveSandboxPolicy(raw?: SandboxPolicy,
+  defaults: Pick<ResolvedSandboxPolicy, "fileScope" | "localPortMode"> = { fileScope: "workspace", localPortMode: "restricted" },
+): ResolvedSandboxPolicy {
+  const fileScope = raw?.fileScope ?? (raw?.enabled === false ? "full-machine"
+    : raw?.extraWritePaths?.length ? "workspace-plus" : defaults.fileScope);
+  return {
+    fileScope,
+    extraWritePaths: fileScope === "workspace-plus" ? raw?.extraWritePaths ?? [] : [],
+    localPortMode: raw?.localPortMode ?? defaults.localPortMode,
+    allowedLocalPorts: raw?.allowedLocalPorts ?? [],
+    egressMode: raw?.egressMode ?? undefined,
+    allowedDomains: raw?.allowedDomains ?? [],
+  };
+}
 
 function missing(error: NodeJS.ErrnoException) {
   if (error.code !== "ENOENT") throw error;
@@ -56,7 +71,7 @@ export async function canonicalSandboxPath(path: string): Promise<string> {
 }
 
 export async function resolveWorkspaceExtraWritePaths(paths: string[], hikooHome: string): Promise<string[]> {
-  const protectedPaths = await Promise.all([...workspaceSandboxProtectedPaths(hikooHome), join(homedir(), ".gemini"),
+  const protectedPaths = await Promise.all([...workspaceSandboxProtectedPaths(hikooHome),
     workspaceTmpLinkBase].map(canonicalSandboxPath));
   const resolved = await Promise.all(paths.map(async path => {
     const actual = await existingSandboxDirectory(path).catch((error: NodeJS.ErrnoException) => {
@@ -79,13 +94,23 @@ export async function workspaceSandboxWriteRoots(root: string, repos: WorkspaceR
   return roots;
 }
 
-export async function probeWorkspaceSeatbelt(profile = "(version 1)(allow default)") {
+export function isNestedSeatbeltFailure(message: string) {
+  return /sandbox[_ -]?(?:apply|init).*operation not permitted|sandbox.*already (?:active|applied)|nested sandbox/i.test(message);
+}
+
+export async function probeWorkspaceSeatbelt(profile = "(version 1)(allow default)"): Promise<{
+  supported: boolean;
+  reason?: string;
+  nested?: true;
+}> {
   if (process.platform !== "darwin") return { supported: false, reason: "工作区写边界仅适用于 macOS。" };
   try {
     await execute(seatbeltExecutable, ["-p", profile, "/usr/bin/true"], { timeout: 2000 });
     return { supported: true };
   } catch (error) {
     const failure = error as NodeJS.ErrnoException & { stderr?: string };
+    if (isNestedSeatbeltFailure(failure.stderr ?? failure.message))
+      return { supported: false, nested: true, reason: "当前进程已在 Seatbelt 内，无法叠加工作区沙箱。" };
     return {
       supported: false,
       reason: failure.code === "ENOENT"
@@ -93,6 +118,40 @@ export async function probeWorkspaceSeatbelt(profile = "(version 1)(allow defaul
         : "当前系统环境下暂时无法启用工作区安全隔离，不影响正常使用，只是无法限制 AI 写入其他目录。",
     };
   }
+}
+
+async function executableOnPath(name: string) {
+  for (const directory of (process.env.PATH ?? "").split(delimiter).filter(Boolean)) {
+    const candidate = resolve(directory, name);
+    try {
+      await access(candidate, constants.X_OK);
+      if ((await stat(candidate)).isFile()) return candidate;
+    } catch { /* Try the next PATH entry. */ }
+  }
+}
+
+async function probeLinuxWorkspaceSandbox() {
+  const base = { platform: "linux" as const, proxyEnforced: true };
+  const [bwrap, socat] = await Promise.all([executableOnPath("bwrap"), executableOnPath("socat")]);
+  if (!bwrap) return { ...base, supported: false, reason: "未检测到 bubblewrap，当前仅由引擎与代理层约束。" };
+  try {
+    await execute(bwrap, ["--ro-bind", "/", "/", "--", "/usr/bin/true"], { timeout: 2000 });
+  } catch {
+    return { ...base, supported: false, reason: "当前 Linux 环境无法启用 bubblewrap，当前仅由引擎与代理层约束。" };
+  }
+  return { ...base, supported: true, bwrap, socat,
+    ...(!socat && { reason: "未检测到 socat，网络与本机端口由代理层约束。" }) };
+}
+
+let linuxProbe: ReturnType<typeof probeLinuxWorkspaceSandbox> | undefined;
+let seatbeltProbe: ReturnType<typeof probeWorkspaceSeatbelt> | undefined;
+export async function probeWorkspaceSandbox() {
+  if (process.platform === "linux") return linuxProbe ??= probeLinuxWorkspaceSandbox();
+  if (process.platform === "darwin") return { platform: "darwin" as const, proxyEnforced: true,
+    ...await (seatbeltProbe ??= probeWorkspaceSeatbelt()) };
+  return { platform: process.platform, supported: false, proxyEnforced: true,
+    reason: process.platform === "win32" ? "当前 Windows 环境由底层引擎原生权限与本机代理层约束。"
+      : "当前平台由底层引擎权限与本机代理层约束。" };
 }
 
 function tmpLinkForCanonicalRoot(root: string) {

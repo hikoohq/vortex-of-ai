@@ -169,6 +169,8 @@ export class WorkspaceServiceSupervisor {
 
   recover(): Promise<void> { return this.ports.gc(); }
 
+  listPorts(workspaceId?: string): Promise<WorkspacePortLease[]> { return this.ports.list(workspaceId); }
+
   methods(): Methods {
     return {
       "workspace.services.list": async p => {
@@ -190,7 +192,7 @@ export class WorkspaceServiceSupervisor {
       },
       "workspace.ports.list": async p => {
         const { workspaceId } = parseWithSchema(listPortsInput, p);
-        const leases = await this.ports.list(workspaceId);
+        const leases = await this.listPorts(workspaceId);
         if (workspaceId !== undefined) {
           await this.readWorkspace(workspaceId);
           return { leases };

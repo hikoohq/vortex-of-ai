@@ -13,7 +13,7 @@ import type { TerminalAttachResult, TerminalDataEvent, TerminalExitEvent, Termin
 import { PtyManager } from "../pty-manager.js";
 import { PtySession } from "../pty-session.js";
 import { TerminalService } from "../terminal-service.js";
-import { sandbox, temporaryDirectory } from "./daemon-fixture.js";
+import { sandbox, skipIfOuterSandboxBlocksPty, temporaryDirectory } from "./daemon-fixture.js";
 
 const helper = fileURLToPath(new URL("../hikoo-pty-helper", import.meta.url));
 const supported = process.platform === "darwin" || process.platform === "linux";
@@ -69,6 +69,7 @@ test("PTY distinguishes missing directories from launcher failures", { skip: !su
 });
 
 test("PTY rejects an exec failure but accepts a command that starts and exits with 127", { skip: !supported }, async t => {
+  if (skipIfOuterSandboxBlocksPty(t)) return;
   const cwd = await temporaryDirectory(t, "pty-"), manager = new PtyManager();
   t.after(() => manager.disposeAll());
   await assert.rejects(manager.open({ cwd, command: join(cwd, "missing-command") }), {
@@ -82,6 +83,7 @@ test("PTY rejects an exec failure but accepts a command that starts and exits wi
 });
 
 test("PTY handles inline ownership and retains a byte-bounded UTF-8 replay after normal exit", { skip: !supported, timeout: 8000 }, async t => {
+  if (skipIfOuterSandboxBlocksPty(t)) return;
   assert.equal((await stat(helper)).mode & 0o777, 0o755);
   const manager = new PtyManager(), chunks: TerminalDataEvent[] = [], exits: TerminalExitEvent[] = [];
   const caller = { callerKind: "ui", callerId: "hikoo.as-ai-has-written", windowKind: "embedded" } as const;
@@ -138,6 +140,7 @@ test("PTY handles inline ownership and retains a byte-bounded UTF-8 replay after
 });
 
 test("standalone daemon scopes terminal events and resyncs slow peers on ACK or exit", { skip: !supported, timeout: 8000 }, async t => {
+  if (skipIfOuterSandboxBlocksPty(t)) return;
   const f = await sandbox(t), onOpened = t.mock.method(PtyManager.prototype, "onOpened");
   await f.start();
   const manager = onOpened.mock.calls[0].this as PtyManager;
@@ -230,6 +233,7 @@ test("standalone daemon scopes terminal events and resyncs slow peers on ACK or 
 });
 
 test("control pipe EOF reaps the terminal child even when it ignores HUP and TERM", { skip: !supported, timeout: 8000 }, async t => {
+  if (skipIfOuterSandboxBlocksPty(t)) return;
   const child = spawn(helper, ["80", "24", "3", "--", process.execPath, "-e",
     'process.on("SIGHUP",()=>{}); process.on("SIGTERM",()=>{}); process.stdout.write("pid="+process.pid+"\\n"); setInterval(()=>{},10_000);'],
     { stdio: ["pipe", "pipe", "pipe", "pipe"] });

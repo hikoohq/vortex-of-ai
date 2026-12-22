@@ -1,3 +1,5 @@
+import type { SandboxEgressMode } from "./sandbox.js";
+
 export const PROXY_NODE_DIRECT = "direct" as const;
 export const PROXY_NODE_SYSTEM = "system" as const;
 
@@ -76,6 +78,9 @@ export interface NetworkRoutingConfig {
   rules: VendorRouteRule[];
   defaultNodeId: string;
   harnessLockdown?: boolean;
+  defaultEgressMode?: SandboxEgressMode;
+  allowedDomains?: string[];
+  blockedDomains?: string[];
   marketMirrorUrl?: string;
 }
 

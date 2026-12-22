@@ -4,13 +4,14 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { promisify } from "node:util";
 import { validateAdapterInfo, type ExecutionPermissionMode, type HarnessSessionOptions, type HarnessTuiPrepareOptions } from "@hikoo-core/ai-law-contracts";
-import { readGroup, writeGroup, writeResource } from "@hikoo-core/ai-scroll-spec";
+import { probeWorkspaceSeatbelt, readGroup, writeGroup, writeResource } from "@hikoo-core/ai-scroll-spec";
 import { prepareTuiLaunch } from "../tui-launch.js";
 import { FakeAdapter } from "./fake-adapter.js";
 import { archive, bridgeAdapter, library, owner, setupSessions, written } from "./session-fixture.js";
 
 type Opened = { id: string; recordId: string };
 const execute = promisify(execFile);
+const seatbelt = await probeWorkspaceSeatbelt();
 
 test("adapter permission capabilities accept a distinct subset of explicit modes", async t => {
   const fixture = await setupSessions(t), adapter = await bridgeAdapter(fixture, "example.permission-adapter");
@@ -150,7 +151,7 @@ test("seat sessions use their own mode on resume and fall back to the original b
     await save(seat);
     const resumed = await f.call<Opened>("sessions.resume", { ...location, recordId: first.recordId });
     assert.deepEqual([options().action, options().permissionMode], ["resume", expected]);
-    if (process.platform === "darwin") {
+    if (process.platform === "darwin" && !seatbelt.nested) {
       const launcher = options().environment?.env?.HIKOO_SANDBOX_EXEC;
       assert.ok(launcher);
       const probe = `const assert = require('node:assert/strict');
@@ -188,6 +189,32 @@ test("inline secretary TUI keeps its permission while workbench launches omit it
     assert.equal(options.permissionMode, mode);
     assert.equal(Object.hasOwn(options, "permissionMode"), mode !== undefined);
   }
+});
+
+test("workbench isolation is opt-in and restoring a group record inherits the seat's current read-only mode", async t => {
+  const f = await setupSessions(t, undefined, undefined, "fixture-cli");
+  Object.assign(f.adapter.capabilities, { workspaceSandboxLaunch: true });
+  await f.confirm();
+  const location = { workspaceId: "project", memberId: "lead" };
+  const group = (await readGroup(f.workspace))!;
+  const original = await f.call<Opened>("sessions.openMember", location);
+  await f.call("harness.closeSession", { sessionId: original.id });
+  await writeGroup(f.workspace, { ...group, members: group.members.map(member => ({ ...member, permissionMode: "read-only" })) });
+
+  const prepared = new Error("Reached interactive adapter");
+  const prepare = f.adapter.prepareTuiLaunch = t.mock.fn(async (_input: HarnessTuiPrepareOptions) => { throw prepared; });
+  const open = (p: Record<string, unknown>) => f.core("sessions.openTui", { ...p, surface: "workbench" }, library);
+  const target = { harness: "local", cwd: f.root };
+  await assert.rejects(open(target), prepared);
+  assert.equal(prepare.mock.calls.at(-1)!.arguments[0].outerWriteBoundary, false);
+  await assert.rejects(open({ ...target, workspaceIsolation: true }), prepared);
+  const optedIn = prepare.mock.calls.at(-1)!.arguments[0];
+  assert.equal(optedIn.options.permissionMode, undefined);
+  if (process.platform === "darwin") assert.equal(optedIn.outerWriteBoundary, !seatbelt.nested);
+  await assert.rejects(open({ recordId: original.recordId, workspaceIsolation: false }), prepared);
+  const restored = prepare.mock.calls.at(-1)!.arguments[0];
+  assert.equal(restored.options.permissionMode, "read-only");
+  if (process.platform === "darwin") assert.equal(restored.outerWriteBoundary, !seatbelt.nested);
 });
 
 test("secretary TUI rejects a stale live plan and preserves the read-only permission after resume", async t => {

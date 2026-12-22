@@ -2,22 +2,21 @@ import { randomUUID } from "node:crypto";
 import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { BlockList, isIP } from "node:net";
 import { dirname, join } from "node:path";
-import { domainToASCII } from "node:url";
 import {
   DETAIL_CODES, invalidArgument, isVortexError, isEncryptedProxyProtocol, PROXY_NODE_DIRECT, PROXY_NODE_PROTOCOLS, PROXY_NODE_SYSTEM,
+  SANDBOX_EGRESS_MODES,
   validateProxyNodeXrayOptions, type MarketMirrorUrlErrorReason, type NetworkRoutingConfig, type ProxyNode, type ProxyNodeProtocol,
   type ProxyNodeSecret, type VendorRouteRule,
 } from "@hikoo-core/ai-law-contracts";
 import { resolveHikooHome } from "./files.js";
 import { assertWritableSpecVersion, checkId, object, rejectSecretFields, shortLine, strings, type Document } from "./primitives.js";
 import { normalizeUserTags } from "./user-tags.js";
+import { hostname, isLiteralLoopbackHost, matchesDomainPattern, parseHost, parsePattern, validateDomainPatterns } from "./network-patterns.js";
+
+export { isLiteralLoopbackHost, matchesDomainPattern, parsePattern } from "./network-patterns.js";
 
 export function networkRoutingPath(home?: string): string {
   return join(resolveHikooHome(home), "network-routing.json");
-}
-
-function hostname(value: string): string {
-  return value.replace(/^\[([^\]]+)\]$/, "$1").replace(/\.$/, "").toLowerCase();
 }
 
 const nonPublic = new BlockList();
@@ -64,45 +63,10 @@ export function validateMarketMirrorUrl(value: unknown): string | undefined {
   return url.href;
 }
 
-function parseHost(value: unknown): string {
-  const host = hostname(shortLine(value, "host", 253));
-  if (isIP(host)) return host;
-  if (/[:\/\\@?#\s]/.test(host)) throw invalidArgument("Expected a proxy hostname or IP address.");
-  const ascii = domainToASCII(host);
-  if (!ascii || !/^[a-z0-9-]+(?:\.[a-z0-9-]+)*$/i.test(ascii)) {
-    throw invalidArgument("Expected a proxy hostname or IP address.");
-  }
-  return ascii;
-}
-
 function optionalBoolean(doc: Document, key: string): boolean | undefined {
   const value = doc[key];
   if (value !== undefined && typeof value !== "boolean") throw invalidArgument(key + " must be a boolean.");
   return value;
-}
-
-function matchCidr(host: string, address: string, bits: number): boolean {
-  if (isIP(host) !== 4) return false;
-  const number = (ip: string) => ip.split(".").reduce((n, part) => n * 256 + Number(part), 0);
-  const block = 2 ** (32 - bits);
-  return Math.floor(number(host) / block) === Math.floor(number(address) / block);
-}
-
-function routePatternPreview(pattern: string): string {
-  return pattern.split(/[?#]/, 1)[0].replace(/^((?:[a-z][a-z\d+.-]*:)?[\\/]+)?[^\\/]*@/i, "$1").slice(0, 64);
-}
-
-function parsePattern(raw: string, ruleName?: string): string {
-  const pattern = raw.trim();
-  const cidr = /^([0-9.]+)\/(0|[1-9][0-9]?)$/.exec(pattern);
-  if (cidr && isIP(cidr[1]) === 4 && Number(cidr[2]) <= 32) return pattern;
-  try {
-    return pattern.startsWith("*.") ? "*." + parseHost(pattern.slice(2)) : parseHost(pattern);
-  } catch {
-    throw invalidArgument("Invalid proxy route pattern.", {
-      code: DETAIL_CODES.INVALID_PROXY_ROUTE_PATTERN, pattern: routePatternPreview(pattern), ...(ruleName ? { ruleName } : {}),
-    });
-  }
 }
 
 function validateNode(raw: unknown): ProxyNode {
@@ -161,12 +125,21 @@ export function validateNetworkRoutingConfig(value: unknown): NetworkRoutingConf
     };
   });
   const harnessLockdown = optionalBoolean(doc, "harnessLockdown");
-  const { marketMirrorUrl: rawMirrorUrl, ...fields } = doc;
+  const { marketMirrorUrl: rawMirrorUrl, defaultEgressMode: rawMode, allowedDomains: rawAllowed, blockedDomains: rawBlocked, ...fields } = doc;
   const marketMirrorUrl = validateMarketMirrorUrl(rawMirrorUrl);
+  const defaultEgressMode = rawMode === undefined ? (harnessLockdown ? "proxy-only" : undefined)
+    : SANDBOX_EGRESS_MODES.find(mode => mode === rawMode);
+  if (rawMode !== undefined && defaultEgressMode === undefined)
+    throw invalidArgument("无效的全局外网访问方式。", { code: "INVALID_EGRESS_POLICY" });
+  const allowedDomains = validateDomainPatterns(rawAllowed, "全局允许域名");
+  const blockedDomains = validateDomainPatterns(rawBlocked, "全局阻止域名");
   return {
     ...fields,
     specVersion: "1", nodes, rules, defaultNodeId: nodeId(doc.defaultNodeId ?? PROXY_NODE_SYSTEM),
     ...(harnessLockdown !== undefined ? { harnessLockdown } : {}),
+    ...(defaultEgressMode !== undefined ? { defaultEgressMode } : {}),
+    ...(allowedDomains !== undefined ? { allowedDomains } : {}),
+    ...(blockedDomains !== undefined ? { blockedDomains } : {}),
     ...(marketMirrorUrl !== undefined ? { marketMirrorUrl } : {}),
   };
 }
@@ -256,7 +229,8 @@ export async function writeNetworkRoutingConfig(home: string, value: unknown): P
   const nodes = new Map(previous?.nodes.map(node => [node.id, node]));
   const rules = new Map(previous?.rules.map(rule => [rule.id, rule]));
   const document: NetworkRoutingConfig = {
-    ...extensions(previous, ["specVersion", "nodes", "rules", "defaultNodeId", "harnessLockdown", "marketMirrorUrl"]),
+    ...extensions(previous, ["specVersion", "nodes", "rules", "defaultNodeId", "harnessLockdown", "marketMirrorUrl",
+      "defaultEgressMode", "allowedDomains", "blockedDomains"]),
     ...config,
     nodes: config.nodes.map(node => ({
       ...extensions(nodes.get(node.id), ["id", "name", "protocol", "host", "port", "hasAuth", "enabled", "xray"]), ...node,
@@ -279,17 +253,10 @@ export async function writeNetworkRoutingConfig(home: string, value: unknown): P
 }
 
 export function resolveEgressNode(host: string, config: NetworkRoutingConfig): string {
-  const name = hostname(host);
-  if (name === "localhost" || name === "::1" || name === "::ffff:127.0.0.1" ||
-      (isIP(name) === 4 && name.startsWith("127."))) return PROXY_NODE_DIRECT;
+  if (isLiteralLoopbackHost(host)) return PROXY_NODE_DIRECT;
   for (const rule of config.rules) {
     if (rule.enabled === false) continue;
-    if (rule.domains.some((pattern) => {
-      if (pattern.startsWith("*.")) return name.endsWith(pattern.slice(1));
-      if (!pattern.includes("/")) return name === pattern;
-      const [address, bits] = pattern.split("/");
-      return matchCidr(name, address, Number(bits));
-    })) return rule.nodeId;
+    if (rule.domains.some(pattern => matchesDomainPattern(host, pattern))) return rule.nodeId;
   }
   return config.defaultNodeId || PROXY_NODE_SYSTEM;
 }

@@ -1,9 +1,10 @@
-import { lstat, readdir, readFile, realpath } from "node:fs/promises";
-import { homedir } from "node:os";
+import { lstat, mkdtemp, readdir, readFile, realpath, rm } from "node:fs/promises";
+import { homedir, tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, posix, resolve } from "node:path";
-import type { HarnessEnvironmentSpec, HarnessMcpServer } from "@hikoo-core/ai-law-contracts";
+import type { HarnessEnvironmentSpec, HarnessMcpServer, ResolvedSandboxPolicy } from "@hikoo-core/ai-law-contracts";
 import { isPathWithin } from "@hikoo-core/ai-tide-core";
-import { canonicalSandboxPath, ensureWorkspaceTmpLink, existingSandboxDirectory, isWorkspaceVolumeRoot, resolveWorkspaceExtraWritePaths,
+import { canonicalSandboxPath, ensureWorkspaceTmpLink, existingSandboxDirectory, isWorkspaceVolumeRoot, probeWorkspaceSandbox,
+  resolveSandboxPolicy, resolveWorkspaceExtraWritePaths,
   workspacePaths, workspaceArtifactLockName, workspaceQuarantineName, workspaceSandboxProtectedPaths, workspaceSandboxWriteRoots, workspaceTmpLinkBase,
   type WorkspaceFile } from "@hikoo-core/ai-scroll-spec";
 import { hostTokenFile, privateDirectory } from "./local-security.js";
@@ -16,7 +17,7 @@ function pathRegex(directory: string, suffix: string) {
   return "(regex " + JSON.stringify("^" + prefix + suffix + "$") + ")";
 }
 
-async function accountWriteLiterals(accountDir?: string, files: readonly string[] = []) {
+async function accountWritePaths(accountDir?: string, files: readonly string[] = []) {
   if (!accountDir || !isAbsolute(accountDir) || !files.length) return [];
   const base = resolve(accountDir);
   const root = await existingSandboxDirectory(base);
@@ -34,7 +35,7 @@ async function accountWriteLiterals(accountDir?: string, files: readonly string[
     const canonical = await canonicalSandboxPath(path);
     return inside(root, canonical) ? [path, canonical] : [];
   }));
-  return [...new Set(allowed.flat())].map(literal);
+  return [...new Set(allowed.flat())];
 }
 
 const previewEnvironment = {
@@ -63,14 +64,19 @@ async function gitEntries(path: string) {
   return await readdir(path, { withFileTypes: true }).catch(missingGitPath) ?? [];
 }
 
-async function gitWriteDenials(root: string, workspace: WorkspaceFile, defaultRoots: string[], extra: string[]) {
-  const paths = new Map<string, typeof literal>();
-  const registered = new Set(await Promise.all([...new Set(workspace.repos.map(repo => repo.path))].map(existingSandboxDirectory)));
-  const rules = new Set([pathRegex(join(root, "worktrees"), "/[^/]+/[^/]+/\\.git")]);
+type WorkspaceLocation = { root: string; repos: WorkspaceFile["repos"] };
+type PathRule = { path: string; tree?: true; seatbeltOnly?: true };
+
+async function gitWriteDenials(locations: WorkspaceLocation[], defaultRoots: string[], extra: string[]) {
+  const paths = new Map<string, PathRule>();
+  const registered = new Set(await Promise.all(locations.flatMap(({ repos }) => repos.map(repo => repo.path)).map(existingSandboxDirectory)));
+  const worktrees = locations.map(({ root }) => workspacePaths(root).worktrees);
+  const patterns: string[] = [];
   function protectConfig(gitDir: string, worktreeConfig = false) {
-    paths.set(join(gitDir, "config"), literal);
-    paths.set(join(gitDir, "hooks"), subpath);
-    if (worktreeConfig) paths.set(join(gitDir, "config.worktree"), literal);
+    const config = join(gitDir, "config"), hooks = join(gitDir, "hooks"), worktree = join(gitDir, "config.worktree");
+    paths.set(config, { path: config });
+    paths.set(hooks, { path: hooks, tree: true });
+    if (worktreeConfig) paths.set(worktree, { path: worktree });
   }
   async function protectModules(dir: string): Promise<void> {
     const entries = await gitEntries(dir);
@@ -86,105 +92,185 @@ async function gitWriteDenials(root: string, workspace: WorkspaceFile, defaultRo
     const markerType = await lstat(marker).catch(missingGitPath);
     if (!markerType) {
       if (registered.has(repo)) {
-        paths.set(marker, literal);
+        paths.set(marker, { path: marker, seatbeltOnly: true });
         protectConfig(marker, true);
       }
       continue;
     }
-    paths.set(marker, literal);
     const gitDir = await canonicalSandboxPath(marker);
     const type = markerType.isSymbolicLink() ? await lstat(gitDir).catch(missingGitPath) : markerType;
+    if (!type?.isFile() || !worktrees.some(directory => isPathWithin(directory, repo)))
+      paths.set(marker, { path: marker, seatbeltOnly: true });
     if (type?.isDirectory()) {
       protectConfig(gitDir, true);
-      rules.add(pathRegex(join(gitDir, "worktrees"), "/[^/]+/(commondir|gitdir|config\\.worktree)"));
+      const linked = join(gitDir, "worktrees");
+      patterns.push(pathRegex(linked, "/[^/]+/(?:config(?:\\.worktree)?|hooks(?:/.*)?)"));
+      if (process.platform === "linux") {
+        for (const { name } of (await gitEntries(linked)).filter(entry => entry.isDirectory()))
+          protectConfig(join(linked, name), true);
+      }
       await protectModules(join(gitDir, "modules"));
     } else if (type?.isFile()) {
       const pointer = /^gitdir: (.+)$/.exec((await readFile(gitDir, "utf8")).trimEnd());
       if (!pointer) continue;
       const target = await canonicalSandboxPath(resolve(repo, pointer[1]));
       protectConfig(target, true);
-      paths.set(join(target, "commondir"), literal);
-      paths.set(join(target, "gitdir"), literal);
       const common = (await readFile(join(target, "commondir"), "utf8").catch(missingGitPath))?.trimEnd();
       if (common) protectConfig(await canonicalSandboxPath(resolve(target, common)));
     }
   }
-  await Promise.all([...paths].map(async ([path, rule]) => {
-    const canonical = await canonicalSandboxPath(path);
-    rules.add(rule(path));
-    rules.add(rule(canonical));
-  }));
-  return rules;
+  return { paths: await canonicalRules([...paths.values()]), patterns };
+}
+
+async function canonicalRules(rules: PathRule[]) {
+  return (await Promise.all(rules.map(async rule => {
+    const path = await canonicalSandboxPath(rule.path);
+    return path === rule.path ? [rule] : [rule, { ...rule, path }];
+  }))).flat();
+}
+
+export interface WorkspaceFileBoundary {
+  restrictWrites: boolean;
+  writeRoots: string[];
+  writeFiles: string[];
+  hostWriteDenials: PathRule[];
+  writeDenials: PathRule[];
+  reopenedRoots: string[];
+  privateFiles: string[];
+  privateTempRoots: string[];
+  privateTrees: Array<{ path: string; visible?: string; memberKeys?: true }>;
+}
+
+export interface WorkspaceSandbox {
+  requested: boolean;
+  environment?: HarnessEnvironmentSpec;
+  rules?: string;
+  fileBoundary?: WorkspaceFileBoundary;
+  tempRoot?: string;
+  sandboxEnv?: Record<string, string>;
+  release?(): Promise<void>;
+}
+
+interface WorkspaceSandboxContext {
+  policy?: ResolvedSandboxPolicy;
+  additionalWorkspaces?: WorkspaceLocation[];
+  workspaceRegistered?: boolean;
+  member?: boolean;
+  secretary?: { workspace: string; isChief?: boolean };
+  runtimeDir?: string;
+}
+
+function seatbeltFileRules(boundary: WorkspaceFileBoundary, gitPatterns: string[]) {
+  const block = (op: "read" | "write", rules: string[]) => rules.length ?
+    "(deny file-" + op + "* " + [...new Set(rules)].join(" ") + ")" : "";
+  const allow = (op: "read" | "write", rules: string[]) => rules.length ?
+    "(allow file-" + op + "* " + [...new Set(rules)].join(" ") + ")" : "";
+  const pathRule = ({ path, tree }: PathRule) => (tree ? subpath : literal)(path);
+  return (boundary.restrictWrites ? "(deny file-write*)" +
+    allow("write", [...boundary.writeRoots.map(subpath), ...boundary.writeFiles.map(literal)]) : "") +
+    block("write", boundary.hostWriteDenials.map(pathRule)) +
+    (boundary.restrictWrites ? allow("write", boundary.reopenedRoots.map(subpath)) : "") +
+    block("write", [...boundary.writeDenials.map(pathRule), ...gitPatterns]) +
+    block("read", [...boundary.privateFiles.map(literal), ...boundary.privateTempRoots.map(dir => pathRegex(dir, "/\\.[^/]+\\.tmp"))]) +
+    boundary.privateTrees.map(({ path, visible, memberKeys }) =>
+      block("read", memberKeys ? [pathRegex(path, "/(?:[^/]+\\.key|\\.[^/]+\\.tmp)")] : [subpath(path)]) +
+      (visible ? allow("read", [memberKeys ? literal(visible) : subpath(visible)]) : "")).join("");
 }
 
 export async function prepareWorkspaceSandbox(
-  root: string, workspace: WorkspaceFile, memberId: string, harnessDir: string,
+  root: string, workspace: WorkspaceFile | Pick<WorkspaceFile, "repos" | "sandbox">, memberId: string, harnessDir: string,
   environment: HarnessEnvironmentSpec | undefined, hikooHome: string, privateRoot: string, kind: "cli" | "desktop",
   nativeCodex = false, readOnly = false, allowedMemberKeyFile?: string,
-) {
-  const requested = workspace.sandbox?.enabled !== false;
-  if (kind !== "cli" || process.platform !== "darwin") return { environment, requested };
-
-  const defaultRoots = readOnly ? [] : await workspaceSandboxWriteRoots(root, workspace.repos);
-  const paths = workspacePaths(root);
-  const short = await ensureWorkspaceTmpLink(root, memberId), tempRoot = await realpath(short);
-  const spec: HarnessEnvironmentSpec = { ...environment, env: { ...environment?.env, TMPDIR: short, TMP: short, TEMP: short } };
-  if (!requested) return { environment: spec, requested, tempRoot };
-
-  const cacheDirPath = await privateDirectory(join(readOnly ? tempRoot : paths.hikoo, "cache"));
-  const cacheBase = readOnly ? join(short, "cache") : cacheDirPath;
-  const sandboxEnv: Record<string, string> = {
-    MAC_CHROMIUM_TMPDIR: short,
-    ...previewEnvironment,
-    ...Object.fromEntries(Object.entries(cacheDirectories).map(([key, name]) => [key, join(cacheBase, name)])),
-  };
+  context: WorkspaceSandboxContext = {},
+): Promise<WorkspaceSandbox> {
+  const requested = true;
+  if (kind !== "cli" || (process.platform !== "darwin" && process.platform !== "linux")) return { environment, requested };
+  const policy = context.policy ?? resolveSandboxPolicy(workspace.sandbox);
+  const controlled = policy.fileScope !== "full-machine";
+  const restrictWrites = controlled || readOnly;
+  const locations = [{ root, repos: workspace.repos }, ...(context.additionalWorkspaces ?? [])];
+  const defaultRoots = controlled && !readOnly ? (await Promise.all(locations.map(({ root, repos }) => workspaceSandboxWriteRoots(root, repos)))).flat() : [];
+  const paths = workspacePaths(root), registered = context.workspaceRegistered !== false;
+  const extra = controlled && !readOnly ? await resolveWorkspaceExtraWritePaths(policy.extraWritePaths, hikooHome) : [];
   const { accountDir, configDir, dataDir, stateDir, cacheDir } = environment ?? {};
   const enginePaths = [harnessDir, configDir, dataDir, stateDir, cacheDir];
   if (nativeCodex) {
     enginePaths.push(environment?.env?.CODEX_HOME ?? join(homedir(), ".codex"), environment?.env?.CODEX_SQLITE_HOME);
   }
-  const [extra, engine, protectedPaths, gemini, userHome] = await Promise.all([
-    readOnly ? [] : resolveWorkspaceExtraWritePaths(workspace.sandbox?.extraWritePaths ?? [], hikooHome),
+  const [engine, canonicalHome, userHome, privateDir] = await Promise.all([
     Promise.all(enginePaths.filter(
       (value): value is string => value !== undefined && isAbsolute(value),
     ).map(existingSandboxDirectory)),
-    Promise.all([...workspaceSandboxProtectedPaths(hikooHome), workspaceTmpLinkBase, join(paths.hikoo, workspaceQuarantineName),
-      playwrightBrowsersPath()].map(canonicalSandboxPath)),
-    canonicalSandboxPath(join(homedir(), ".gemini")),
+    canonicalSandboxPath(hikooHome),
     canonicalSandboxPath(homedir()),
+    canonicalSandboxPath(privateRoot),
   ]);
-  const ownGemini = await canonicalSandboxPath(harnessDir) === gemini ||
-    Boolean(configDir && isAbsolute(configDir) && await canonicalSandboxPath(configDir) === gemini);
-  if (!ownGemini) protectedPaths.push(gemini);
   const engineRoots = engine.filter((path): path is string => path !== undefined && !isWorkspaceVolumeRoot(path) && !isPathWithin(path, userHome));
-  const writable = [...new Set([...defaultRoots, ...extra, ...engineRoots, ...(readOnly ? [tempRoot] : [])])].map(subpath);
-  const literals = [...devices.map(literal), ...await accountWriteLiterals(accountDir, environment?.accountWritableFiles)];
-  const blocked = [...new Set(protectedPaths)].map(subpath);
-  blocked.push(...[paths.hikoo, paths.workspace, paths.group, join(paths.tmp, "events.lock"), join(paths.hikoo, workspaceArtifactLockName)].map(literal));
-  if (!readOnly) blocked.push(...await gitWriteDenials(root, workspace, defaultRoots, extra));
-
-  const [privateDir, ...runtimeDirs] = await Promise.all([
-    privateRoot, join(hikooHome, "runtime"), join(homedir(), ".hikoo", "runtime"),
-  ].map(canonicalSandboxPath));
-  const members = join(privateDir, "members");
-  // The vault and the host-role token are neither readable nor writable.
-  const vaultFiles = [join(privateDir, "vault.key"), join(privateDir, "vault.json"), join(privateDir, hostTokenFile)];
-  const [memberDir, ...vaultPaths] = await Promise.all([members, ...vaultFiles].map(canonicalSandboxPath));
-  blocked.push(subpath(members), subpath(memberDir), ...[...vaultFiles, ...vaultPaths].map(literal));
-
-  const daemonPaths = await Promise.all([...new Set(runtimeDirs)].map(dir => canonicalSandboxPath(join(dir, "daemon.json"))));
-  const unreadable = [...daemonPaths, ...vaultPaths].map(literal);
-  unreadable.push(pathRegex(memberDir, "/[^/]+\\.key"));
-  for (const dir of new Set([privateDir, ...runtimeDirs])) unreadable.push(pathRegex(dir, "/\\.[^/]+\\.tmp"));
-
-  // Key issuance replaces the leaf. Resolve its directory without following the old leaf.
-  const allowedKey = allowedMemberKeyFile
-    ? literal(join(await canonicalSandboxPath(dirname(allowedMemberKeyFile)), basename(allowedMemberKeyFile)))
-    : undefined;
-  const rules = "(deny file-write*)" +
-    "(allow file-write* " + [...writable, ...literals].join(" ") + ")" +
-    "(deny file-write* " + [...new Set(blocked)].join(" ") + ")" +
-    "(deny file-read* " + [...new Set(unreadable)].join(" ") + ")" +
-    (allowedKey ? "(allow file-read* " + allowedKey + ")" : "");
-  return { environment: spec, requested, rules, tempRoot, sandboxEnv };
+  const secretaryRoot = join(canonicalHome, "secretary"), ownWorkspace = context.secretary?.workspace;
+  const reserved = [secretaryRoot, join(canonicalHome, "runtime"), join(canonicalHome, "plugins")];
+  const reopenedRoots = new Set<string>();
+  if (ownWorkspace && !readOnly) {
+    for (const { path } of await canonicalRules([{ path: ownWorkspace }])) reopenedRoots.add(path);
+  }
+  if (controlled && !readOnly) {
+    for (const path of defaultRoots) {
+      if (isPathWithin(canonicalHome, path) && path !== canonicalHome &&
+        !reserved.some(dir => isPathWithin(dir, path) || isPathWithin(path, dir))) reopenedRoots.add(path);
+    }
+  }
+  const hostDenials = controlled ? (await canonicalRules(workspaceSandboxProtectedPaths(hikooHome).map(path => ({ path, tree: true })))).map(({ path }) => path) : [];
+  const runtimeDirs = await Promise.all([join(hikooHome, "runtime"), join(userHome, ".hikoo", "runtime"),
+    ...(context.runtimeDir ? [context.runtimeDir] : [])].map(canonicalSandboxPath));
+  const memberDir = await canonicalSandboxPath(join(privateDir, "members"));
+  const secretFiles = [...["vault.key", "vault.json", hostTokenFile].map(name => join(privateDir, name)),
+    ...runtimeDirs.map(dir => join(dir, "daemon.json"))];
+  const secretAliases = await Promise.all(secretFiles.map(path => canonicalSandboxPath(path).catch(error => {
+    if (["EPERM", "EACCES"].includes(error.code)) return path;
+    throw error;
+  })));
+  const privateFiles = [...new Set([...secretFiles, ...secretAliases])];
+  const credentials = controlled ? (await canonicalRules([join(userHome, ".ssh"), join(userHome, ".aws")].map(path => ({ path })))).map(({ path }) => path) : [];
+  const allowedKey = allowedMemberKeyFile && join(await canonicalSandboxPath(dirname(allowedMemberKeyFile)), basename(allowedMemberKeyFile));
+  const privateTrees: WorkspaceFileBoundary["privateTrees"] = [{ path: memberDir, visible: allowedKey, memberKeys: true }];
+  if (context.member ?? !context.secretary) privateTrees.push({ path: secretaryRoot });
+  if (ownWorkspace && !context.secretary?.isChief) privateTrees.push({ path: join(secretaryRoot, "items"), visible: dirname(ownWorkspace) });
+  privateTrees.push(...credentials.map(path => ({ path })));
+  const git = controlled && !readOnly ? await gitWriteDenials(locations, defaultRoots, extra) : { paths: [], patterns: [] };
+  const workspaceDenials = controlled ? (registered ? locations : locations.slice(1)).flatMap(({ root }) => {
+    const p = workspacePaths(root);
+    return [{ path: p.hikoo, seatbeltOnly: true as const }, { path: p.workspace }, { path: p.group },
+      { path: join(p.tmp, "events.lock") }, { path: join(p.hikoo, workspaceArtifactLockName) },
+      { path: join(p.hikoo, workspaceQuarantineName), tree: true as const }];
+  }) : [];
+  const writeDenials = await canonicalRules([...workspaceDenials, ...git.paths,
+    ...(controlled && process.platform === "darwin" ? [workspaceTmpLinkBase, playwrightBrowsersPath()].map(path => ({ path, tree: true as const })) : []),
+    ...credentials.map(path => ({ path, tree: true as const })),
+    { path: memberDir, tree: true }, { path: join(privateDir, "harness-launchers"), tree: true }]);
+  const accountFiles = await accountWritePaths(accountDir, environment?.accountWritableFiles);
+  const useShortLink = registered && process.platform === "darwin" && (await probeWorkspaceSandbox()).supported;
+  const short = useShortLink ? await ensureWorkspaceTmpLink(root, memberId) :
+    await mkdtemp(join(tmpdir(), "hikoo-sandbox-"));
+  const release = useShortLink ? undefined : async () => { await rm(short, { recursive: true, force: true }); };
+  try {
+    const tempRoot = await realpath(short);
+    const cacheDir = await privateDirectory(join(registered && controlled && !readOnly ? paths.hikoo : tempRoot, "cache"));
+    const cacheBase = cacheDir === join(tempRoot, "cache") ? join(short, "cache") : cacheDir;
+    const spec: HarnessEnvironmentSpec = { ...environment, env: { ...environment?.env, TMPDIR: short, TMP: short, TEMP: short } };
+    const sandboxEnv: Record<string, string> | undefined = restrictWrites ? {
+      ...(process.platform === "darwin" && { MAC_CHROMIUM_TMPDIR: short }),
+      ...previewEnvironment,
+      ...Object.fromEntries(Object.entries(cacheDirectories).map(([key, name]) => [key, join(cacheBase, name)])),
+    } : undefined;
+    const boundary: WorkspaceFileBoundary = {
+      restrictWrites, writeRoots: [...new Set([...defaultRoots, ...extra, ...engineRoots, tempRoot, cacheDir])],
+      writeFiles: [...devices, ...accountFiles], hostWriteDenials: hostDenials.map(path => ({ path, tree: true })),
+      writeDenials: [...writeDenials, ...privateFiles.map(path => ({ path }))], reopenedRoots: [...reopenedRoots], privateFiles,
+      privateTempRoots: [...new Set([privateDir, ...runtimeDirs])], privateTrees,
+    };
+    const rules = process.platform === "darwin" ? seatbeltFileRules(boundary, git.patterns) : undefined;
+    return { environment: spec, requested, rules, fileBoundary: boundary, tempRoot, sandboxEnv, release };
+  } catch (error) {
+    await release?.();
+    throw error;
+  }
 }

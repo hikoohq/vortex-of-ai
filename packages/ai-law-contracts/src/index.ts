@@ -18,6 +18,7 @@ export * from "./feedback.js";
 export * from "./knowledge.js";
 export * from "./evaluation.js";
 export * from "./network.js";
+export * from "./sandbox.js";
 export * from "./proxy-node-options.js";
 export * from "./tags.js";
 export * from "./market.js";

@@ -27,11 +27,15 @@ const hopHeaders = new Set([
 
 export interface EgressProxyOptions {
   getConfig(): NetworkRoutingConfig | Promise<NetworkRoutingConfig>;
+  checkAccess?(target: URL, config: NetworkRoutingConfig): Promise<EgressProxyDenial | undefined>;
   resolveNode(host: string, config: NetworkRoutingConfig): string;
   resolveAuth(nodeId: string): ProxyAuthCredentials | undefined | Promise<ProxyAuthCredentials | undefined>;
   resolveEncryptedNode?(node: ProxyNode): Promise<EgressProxyRoute>;
   pinnedNodeId?: string;
 }
+
+type EgressProxyDenial = "local-port-restricted" | "egress-offline" | "domain-blocked" | "domain-not-allowed";
+const denyHeader = "X-Hikoo-Sandbox-Deny";
 
 type EgressProxyRoute = ResolvedProxyConfig & { finish?(): void };
 
@@ -137,8 +141,13 @@ export class EgressProxyServer {
     })();
   }
 
-  private async route(target: URL, secure: boolean): Promise<EgressProxyRoute | undefined> {
+  private async checkTarget(target: URL) {
     const config = await this.options.getConfig();
+    const denial = await this.options.checkAccess?.(target, config);
+    return { config, denial };
+  }
+
+  private route(target: URL, secure: boolean, config: NetworkRoutingConfig): Promise<EgressProxyRoute | undefined> {
     const pinned = this.options.pinnedNodeId;
     const id = this.options.resolveNode(target.hostname, pinned ? { ...config, rules: [], defaultNodeId: pinned } : config);
     return resolveEgressProxy(config, secure ? new URL("https://" + target.host) : target, id, this.options.resolveAuth,
@@ -155,7 +164,14 @@ export class EgressProxyServer {
     const abort = new AbortController();
     req.once("error", () => abort.abort());
     res.once("close", () => abort.abort());
-    const proxy = await this.route(target, false);
+    const { config, denial } = await this.checkTarget(target);
+    if (res.destroyed) return;
+    if (denial) {
+      res.writeHead(403, { connection: "close", [denyHeader]: denial }).end();
+      req.resume();
+      return;
+    }
+    const proxy = await this.route(target, false, config);
     if (res.destroyed) { proxy?.finish?.(); return; }
     if (proxy?.finish) res.once("close", proxy.finish);
     const tunnel = proxy ? await openProxyConnection(target, proxy, HANDSHAKE_MS, abort.signal) : undefined;
@@ -189,7 +205,13 @@ export class EgressProxyServer {
     const abort = new AbortController();
     downstream.on("error", () => abort.abort());
     downstream.once("close", () => abort.abort());
-    const proxy = await this.route(target, true);
+    const { config, denial } = await this.checkTarget(target);
+    if (downstream.destroyed) return;
+    if (denial) {
+      downstream.end(`HTTP/1.1 403 Forbidden\r\n${denyHeader}: ${denial}\r\nConnection: close\r\n\r\n`);
+      return;
+    }
+    const proxy = await this.route(target, true, config);
     if (downstream.destroyed) { proxy?.finish?.(); return; }
     if (proxy?.finish) downstream.once("close", proxy.finish);
     const signal = AbortSignal.any([abort.signal, AbortSignal.timeout(HANDSHAKE_MS)]);

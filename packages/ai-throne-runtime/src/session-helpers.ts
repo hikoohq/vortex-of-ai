@@ -1,17 +1,18 @@
 import { lstat, mkdir, readdir, realpath, stat } from "node:fs/promises";
 import { homedir } from "node:os";
-import { join, relative, resolve } from "node:path";
+import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { DETAIL_CODES, failedPrecondition, forbidden, invalidArgument,
   type ExecutionPermissionMode, type HarnessAccountRecord, type HarnessAdapter, type HarnessInstallation, type HarnessMcpServer, type HarnessModelEndpoint, type HostMcpName,
-  type RpcCallContext } from "@hikoo-core/ai-law-contracts";
-import { checkId, freezeTools, gatewayDestinationDigest, harnessPath, isGatewayGroup, memberPaths, object, parseSessionRoute, sameSessionRoute, workspacePaths,
+  type RpcCallContext, type SessionSandboxSpec, type WorkspacePortLease } from "@hikoo-core/ai-law-contracts";
+import { checkId, freezeTools, gatewayDestinationDigest, harnessPath, isGatewayGroup, memberPaths, object, parseSessionRoute,
+  resolveSandboxPolicy, sameSessionRoute, validateWorkspaceSandboxPolicy, workspacePaths,
   type ExternalGateway, type Gateway, type GatewayProtocol, type Harness, type IdentityExtra, type IdentityRef, type ResolvedTool,
-  type SessionRecord, type SessionRoute } from "@hikoo-core/ai-scroll-spec";
-import { isPathWithin, z } from "@hikoo-core/ai-tide-core";
+  type Resource, type SessionRecord, type SessionRoute } from "@hikoo-core/ai-scroll-spec";
+import { hikooIdSchema, isPathWithin, z } from "@hikoo-core/ai-tide-core";
 import type { ChaseRuntime, SessionPlan } from "@hikoo-core/ai-chase-runtime";
 import { accountLoginRequired, existingAccountDir, requireAccountLogin, type HarnessAccountManager } from "./harness-accounts.js";
 import type { MemberKeys } from "./member-keys.js";
-import { ensureMemberDirectory, existingLocation, type workspaceMember } from "./session-records.js";
+import { ensureMemberDirectory, existingLocation, memberWorkspace, type workspaceMember } from "./session-records.js";
 import type { SecretVault } from "./vault.js";
 import type { NetworkService } from "./network-service.js";
 
@@ -33,6 +34,8 @@ export interface Services {
   canOpenAssessment?(caller: RpcCallContext): boolean;
   memberOwner(caller: RpcCallContext): string;
   gatewayProvider?(): string;
+  gatewayPort?(): Promise<number | undefined>;
+  listWorkspacePorts?(workspaceId: string): Promise<WorkspacePortLease[]>;
   leasePlugin?(pluginId: string): Promise<PluginLease>;
   confirm(harness: Harness, tools: ResolvedTool[], resume: boolean): Promise<SessionDestination>;
   freeze(tools: ResolvedTool[], caller: RpcCallContext, runsDir?: string): ReturnType<typeof freezeTools>;
@@ -51,8 +54,64 @@ export interface Input {
   nativeSessionId?: string; member?: MemberLocation; record?: SessionRecord; hostMcp: HostMcpName | false;
   relayThreadId?: string;
   profileMember?: MemberProfile;
+  sandbox?: SessionSandboxSpec;
   poolSwitch?: true;
   workbench?: true;
+}
+
+const sandboxInput = z.discriminatedUnion("scope", [
+  z.strictObject({ scope: z.literal("none") }),
+  z.strictObject({ scope: z.literal("workspace"), workspaceId: hikooIdSchema.optional() }),
+  z.strictObject({ scope: z.literal("secretary"), ownWorkspaceDir: z.string().refine(path => isAbsolute(path) && !/\p{Cc}/u.test(path)),
+    managedWorkspaceIds: z.array(hikooIdSchema), policy: z.unknown().optional(), isChief: z.boolean().optional() }),
+]);
+
+export function parseSessionSandbox(raw: unknown): SessionSandboxSpec | undefined {
+  if (raw === undefined) return;
+  const result = sandboxInput.safeParse(raw);
+  if (!result.success) throw invalidArgument("无效的会话沙箱配置。", { code: "INVALID_SESSION_SANDBOX" });
+  const value = result.data;
+  return value.scope !== "secretary" ? value : { ...value, managedWorkspaceIds: [...new Set(value.managedWorkspaceIds)],
+    policy: value.policy === undefined ? undefined : validateWorkspaceSandboxPolicy(value.policy) };
+}
+
+export async function resolveSessionSandbox(home: string, input: Input, cwd: string, catalog: readonly Resource[]) {
+  const { sandbox } = input;
+  const profile = input.member ?? (input.profileMember && await memberWorkspace(home, input.profileMember.workspaceId));
+  const fromWorkspace = async (location: Awaited<ReturnType<typeof memberWorkspace>>) => {
+    const { root, workspace, registration } = location;
+    return { root: await realpath(root), workspace, policy: resolveSandboxPolicy(workspace.sandbox),
+      workspaceIds: [registration.id], workspaceRegistered: true, member: profile !== undefined,
+      readPolicy: async () => resolveSandboxPolicy((await memberWorkspace(home, registration.id)).workspace.sandbox) };
+  };
+  if (profile) return fromWorkspace(profile);
+  if (!sandbox || sandbox.scope === "none") return;
+  if (sandbox.scope === "workspace") {
+    if (sandbox.workspaceId) return fromWorkspace(await memberWorkspace(home, sandbox.workspaceId));
+    const candidates = await Promise.all(catalog.flatMap(entry => entry.kind === "workspace" ? [
+      realpath(entry.rootPath).then(root => ({ id: entry.id, root }), () => undefined),
+    ] : []));
+    const match = candidates.flatMap(entry => entry && isPathWithin(entry.root, cwd) ? [entry] : [])
+      .sort((a, b) => b.root.length - a.root.length)[0];
+    if (match) return fromWorkspace(await memberWorkspace(home, match.id));
+    return { root: cwd, workspace: { repos: [] }, workspaceIds: [], workspaceRegistered: false, member: false,
+      policy: resolveSandboxPolicy() };
+  }
+  const items = join(home, "secretary", "items");
+  const secretaryId = relative(items, dirname(sandbox.ownWorkspaceDir));
+  if (!hikooIdSchema.safeParse(secretaryId).success || resolve(sandbox.ownWorkspaceDir) !== join(items, secretaryId, "workspace"))
+    throw invalidArgument("秘书的可写目录必须为本地秘书工作目录。", { code: "INVALID_SESSION_SANDBOX" });
+  const ownWorkspace = await existingLocation(join(items, secretaryId), sandbox.ownWorkspaceDir);
+  const workspaceIds = sandbox.managedWorkspaceIds.filter(id => catalog.some(entry => entry.kind === "workspace" && entry.id === id));
+  const additionalWorkspaces = await Promise.all(workspaceIds.map(async id => {
+    const { root, workspace } = await memberWorkspace(home, id);
+    return { root: await realpath(root), repos: workspace.repos };
+  }));
+  const { fileScope, localPortMode, extraWritePaths, enabled } = sandbox.policy ?? {};
+  const policy = resolveSandboxPolicy({ fileScope, localPortMode, extraWritePaths, enabled }, sandbox.isChief
+    ? { fileScope: "full-machine", localPortMode: "all-local" } : undefined);
+  return { root: ownWorkspace, workspace: { repos: [] }, workspaceIds, workspaceRegistered: false, member: false, policy,
+    secretary: { workspace: ownWorkspace, isChief: sandbox.isChief }, additionalWorkspaces };
 }
 export function parseHostMcpParam(raw: unknown, allowed: HostMcpName | readonly HostMcpName[]): HostMcpName | false {
   if (raw === undefined) return false;

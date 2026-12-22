@@ -6,6 +6,7 @@ import type { HarnessTuiPrepareOptions, OpenTuiResult, SessionsHistoryResult, Se
 import { configDigest, putSkill, readGroup, readSessionIndex, relayThreadPaths, writeGroup, writeResource, writeSessionIndex } from "@hikoo-core/ai-scroll-spec";
 import { SessionPlanner } from "../sessions.js";
 import { prepareTuiLaunch } from "../tui-launch.js";
+import { skipIfOuterSandboxBlocksPty } from "./daemon-fixture.js";
 import { FakeAdapter } from "./fake-adapter.js";
 import { archive as echoes, library, owner, setupSessions, written } from "./session-fixture.js";
 
@@ -63,6 +64,7 @@ test("workbench continuation uses the interactive resume capability for native I
 });
 
 test("workspace history discovers and resumes records on their original identity and directory", async t => {
+  if (skipIfOuterSandboxBlocksPty(t)) return;
   const f = await setupSessions(t, undefined, undefined, "fixture-cli");
   const plans = t.mock.method(SessionPlanner.prototype, "plan");
   await writeFile(f.entryPath, '#!/bin/sh\nexit 0\n');

@@ -15,6 +15,7 @@ import {
   type RpcCallContext,
   type SessionsHistoryResult,
   type SessionsListRecordsResult,
+  type WorkspaceActiveSession,
 } from "@hikoo-core/ai-law-contracts";
 import { ChaseRuntime, HARNESS_RUNTIME_CAPABILITY, withConfiguredContextWindow, type SessionPlan } from "./runtime.js";
 
@@ -61,7 +62,7 @@ const methods = [
 methods.push("sessions.open", "sessions.openMember", "sessions.resume", "sessions.activeInWorkspace",
   "sessions.listRecords", "sessions.history", "sessions.nativeCandidates");
 export function createChasePlugin(runtime?: ChaseRuntime, plan?: SessionPlanner,
-  activeInWorkspace?: (params: Record<string, unknown>, caller: RpcCallContext) => Promise<{ memberId: string; recordId: string }[]>,
+  activeInWorkspace?: (params: Record<string, unknown>, caller: RpcCallContext) => Promise<WorkspaceActiveSession[]>,
   sessionHistory?: {
     nativeCandidates?(params: Record<string, unknown>, caller: RpcCallContext): Promise<unknown>;
     listRecords(params: Record<string, unknown>, caller: RpcCallContext): Promise<SessionsListRecordsResult>;

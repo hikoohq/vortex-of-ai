@@ -1,12 +1,12 @@
 import * as assert from "node:assert/strict";
 import { mkdir, readFile, rename, rmdir, writeFile } from "node:fs/promises";
-import { createServer, request } from "node:http";
+import { createServer, request, type IncomingMessage } from "node:http";
 import { join } from "node:path";
 import { json, text } from "node:stream/consumers";
 import { test, type TestContext } from "node:test";
 import { PROXY_NODE_DIRECT, type NetworkEgressEndpoint, type NetworkRoutingConfig, type UserTagsStoreFile } from "@hikoo-core/ai-law-contracts";
 import { EgressProxyServer } from "@hikoo-core/ai-tide-core/net";
-import { readUserTagsFile, writeResource } from "@hikoo-core/ai-scroll-spec";
+import { readSessionIndex, readUserTagsFile, readWorkspaceFile, writeNetworkRoutingConfig, writeResource, writeWorkspaceFile } from "@hikoo-core/ai-scroll-spec";
 import { listenLoopback } from "./daemon-fixture.js";
 import { setupSessions, owner } from "./session-fixture.js";
 
@@ -20,6 +20,18 @@ function through(endpoint: string, target: string): Promise<unknown> {
       res => { void json(res).then(resolve, reject); });
     req.once("error", reject);
     req.end();
+  });
+}
+
+function proxyDecision(endpoint: string, target: string, connect = false) {
+  return new Promise<{ status?: number; denial?: string }>((resolve, reject) => {
+    const result = (res: IncomingMessage) => ({
+      status: res.statusCode, denial: res.headers["x-hikoo-sandbox-deny"] as string | undefined,
+    });
+    const req = request(endpoint, { path: connect ? new URL(target).host : target, agent: false,
+      method: connect ? "CONNECT" : "GET" }, res => { res.resume(); resolve(result(res)); });
+    req.once("connect", (res, socket) => { socket.destroy(); resolve(result(res)); });
+    req.once("error", reject).end();
   });
 }
 
@@ -51,6 +63,45 @@ test("loopback egress rejects origin-form and accepts forward HTTP and CONNECT",
     }).end();
   });
   assert.match(tunnel, /fixture.*\/tunnel/);
+});
+
+test("a resumed workspace scope uses live port approvals and shares the proxy decision for HTTP and CONNECT", async t => {
+  const f = await setupSessions(t);
+  Object.assign(f.adapter, { kind: "desktop" });
+  const upstreamUrl = await upstream(t, "policy"), { port } = new URL(upstreamUrl);
+  const workspace = (await readWorkspaceFile(f.workspace))!;
+  const config: NetworkRoutingConfig = { specVersion: "1", nodes: [{ id: "fixture", name: "Fixture", protocol: "http",
+    host: "127.0.0.1", port: Number(port) }], rules: [], defaultNodeId: "fixture", allowedDomains: ["global.invalid"],
+    blockedDomains: ["blocked.invalid"] };
+  const savePolicy = (patch: NonNullable<typeof workspace.sandbox>) =>
+    writeWorkspaceFile(f.workspace, { ...workspace, sandbox: { allowedDomains: ["workspace.invalid", "blocked.invalid"], ...patch } });
+  await f.confirm();
+  await writeNetworkRoutingConfig(f.home, config);
+  await savePolicy({});
+  const input = { harness: "local", cwd: f.workspace, relayThreadId: "relay", permissionMode: "edits",
+    sandbox: { scope: "workspace", workspaceId: "project" } };
+  const open = await f.call<{ id: string; recordId: string }>("sessions.open", input);
+  const endpoint = () => f.adapter.opened.at(-1)!.environment!.env!.HTTP_PROXY;
+  assert.equal(f.adapter.opened.at(-1)?.permissionMode, "edits");
+  assert.equal(await readSessionIndex(f.workspace, "lead"), undefined);
+  assert.deepEqual(await f.resources.activeInWorkspace({ workspaceId: "project" }, owner), [{ recordId: open.recordId, cwd: f.workspace }]);
+  for (const connect of [false, true]) {
+    assert.deepEqual(await proxyDecision(endpoint(), upstreamUrl, connect), { status: 403, denial: "local-port-restricted" });
+    assert.deepEqual(await proxyDecision(endpoint(), "http://blocked.invalid:443", connect), { status: 403, denial: "domain-blocked" });
+    assert.deepEqual(await proxyDecision(endpoint(), "http://global.invalid:443", connect), { status: 403, denial: "domain-not-allowed" });
+  }
+  assert.deepEqual(await through(endpoint(), "http://workspace.invalid/check"), ["policy", "http://workspace.invalid/check", null]);
+  await f.core("workspace.ports.register", { workspaceId: "project", serviceId: "fixture", port: Number(port) });
+  assert.deepEqual(await through(endpoint(), upstreamUrl), ["policy", "/", null]);
+  assert.equal((await proxyDecision(endpoint(), upstreamUrl, true)).status, 200);
+  await f.core("workspace.ports.release", { workspaceId: "project", serviceId: "fixture" });
+  await f.call("harness.closeSession", { sessionId: open.id });
+  const resumed = await f.call<{ id: string }>("sessions.resume", { recordId: open.recordId });
+  assert.deepEqual(await proxyDecision(endpoint(), upstreamUrl), { status: 403, denial: "local-port-restricted" });
+  await savePolicy({ allowedLocalPorts: [Number(port)], egressMode: "offline" });
+  assert.deepEqual(await through(endpoint(), upstreamUrl), ["policy", "/", null]);
+  assert.deepEqual(await proxyDecision(endpoint(), "http://workspace.invalid:443", true), { status: 403, denial: "egress-offline" });
+  await f.call("harness.closeSession", { sessionId: resumed.id });
 });
 
 test("migrated proxy credentials stay in the Vault while a pinned endpoint follows saves", async (t) => {

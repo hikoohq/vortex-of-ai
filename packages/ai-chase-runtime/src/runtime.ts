@@ -72,12 +72,13 @@ export interface SessionPlan {
   usageAttribution?: SessionUsageAttribution;
   initialPrompt?: string;
   continuation?: string;
-  workbenchMeta?: Pick<TerminalSessionMeta, "identityId" | "harnessId" | "identityName" | "supplySummary" | "toolCount">;
+  workbenchMeta?: Pick<TerminalSessionMeta, "identityId" | "harnessId" | "identityName" | "supplySummary" | "toolCount" | "workspaceIsolation">;
   quotaScope?: { scope: "account" | "harness"; scopeId: string; bucket?: string; accountFingerprint?: string };
   warnings?: { code: string; message?: string }[];
   serializeOpen?<T>(work: () => Promise<T>): Promise<T>;
   retryOnLaunchError?(error: unknown, options: HarnessSessionOptions): HarnessSessionOptions | undefined;
   bindNative?(id: string): Promise<void>;
+  tuiLauncher?(endpoint: string): Promise<string | undefined>;
   rollbackOpen?(): Promise<void>;
   release?(): Promise<void>;
   onInvalidated?(listener: (reason: string) => void): () => void;
