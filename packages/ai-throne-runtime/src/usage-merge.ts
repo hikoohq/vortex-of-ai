@@ -309,30 +309,42 @@ export function mergeUsageSources(
         (time >= from && time <= to || ids.has(entry.id) && time >= from - 5000 && time <= to + 15_000));
     if (!related.length) return;
     const identified = related.filter(({ entry }) => ids.has(entry.id)).map(({ entry }) => entry);
+    const expectedInput = inputTokens(row), expectedOutput = outputTokens(row);
     const wholeTurn = (entries: UnifiedUsageLedgerEntry[]) =>
-      entries.reduce((sum, entry) => sum + inputTokens(entry), 0) === inputTokens(row) &&
-      entries.reduce((sum, entry) => sum + outputTokens(entry), 0) === outputTokens(row);
+      entries.reduce((sum, entry) => sum + inputTokens(entry), 0) === expectedInput &&
+      entries.reduce((sum, entry) => sum + outputTokens(entry), 0) === expectedOutput;
     if (identified.length) return wholeTurn(identified) ? identified : [];
 
+    const closestRequest = (entries: UnifiedUsageLedgerEntry[]) => entries.filter(entry => outputTokens(entry) === expectedOutput &&
+      Math.abs(expectedInput - inputTokens(entry)) <= Math.max(10, expectedInput * 0.01))
+      .sort((a, b) => Math.abs(Date.parse(a.ts) - time) - Math.abs(Date.parse(b.ts) - time) || ordered(a, b))[0];
+    const entries = related.map(({ entry }) => entry);
     if (turn) {
       const keys = models(row);
-      const entries = related.map(({ entry }) => entry);
       const tagged = entries.filter(entry => entry.recordId === turn.recordId);
       const scoped = tagged.length ? tagged : entries.filter(entry => entry.recordId === undefined &&
         sameGatewayAttribution({ ...row, recordId: undefined }, entry) &&
         (row.memberId && row.workspaceId || row.secretaryId || row.identityId || sharedSeat(row, entry)));
       const first = scoped[0];
       if (first && (tagged.length > 0 || scoped.length > 1)) {
-        return scoped.every(entry => sameGatewayAttribution(first, entry) &&
-          (scoped.length === 1 || models(entry).some(model => keys.includes(model)))) && wholeTurn(scoped) ? scoped : [];
+        if (!scoped.every(entry => sameGatewayAttribution(first, entry) &&
+          (scoped.length === 1 || models(entry).some(model => keys.includes(model))))) return [];
+        if (wholeTurn(scoped)) return scoped;
+        if (row.source !== "gateway") return [];
+        const single = closestRequest(scoped);
+        if (single) return [single];
+        if (scoped.length > 2 && scoped.length <= 12) {
+          for (let mask = 1; mask < (1 << scoped.length); mask++) {
+            const subset = scoped.filter((_, index) => (mask & (1 << index)) !== 0);
+            if (wholeTurn(subset)) return subset;
+          }
+        }
+        return [];
       }
       if (related.length > 1) return [];
     }
-    const expected = inputTokens(row);
-    const match = related.filter(({ entry }) => outputTokens(entry) === outputTokens(row) &&
-      Math.abs(expected - inputTokens(entry)) <= Math.max(10, expected * 0.01))
-      .sort((a, b) => Math.abs(a.time - time) - Math.abs(b.time - time) || ordered(a.entry, b.entry))[0];
-    return match ? [match.entry] : [];
+    const match = closestRequest(entries);
+    return match ? [match] : [];
   };
   // The recent ledger already accounts for its share of each bucket. Only the residual can cover older local turns.
   type BucketCapacity = { bucket: GatewayUsageFeed["buckets"][number]; requests: number; input: number; output: number };

@@ -10,8 +10,8 @@ import { DETAIL_CODES, callerKey, busy, conflict, failedPrecondition, forbidden,
 import { acquireWorkspaceArtifactLock, canonicalSandboxPath, collectProviderModels, configDigest, freezeTools,
   getGatewayIngressProtocols, getProviderNativeProtocols, harnessPath, isExternalGateway, isGatewayGroup, isLiteralLoopbackHost, isProviderGateway,
   legacyPermissionIdentity, object, readCatalog, readGroup, readResource,
-  resolveEffectivePermissionMode, resolveIdentity, resolveProviderModelEndpoint, resolveSessionRoute, workspacePaths,
-  type GatewayProtocol, type GroupMember, type IdentityExtra, type ProviderGateway, type Resource,
+  resolveEffectivePermissionMode, resolveIdentity, resolveProviderModelEndpoint, resolveSessionRoute, resolveTools, workspacePaths,
+  type GatewayProtocol, type GroupMember, type IdentityExtra, type Issue, type ProviderGateway, type Resource,
   type SessionRecord, type SessionRoute } from "@hikoo-core/ai-scroll-spec";
 import type { SessionPlan } from "@hikoo-core/ai-chase-runtime";
 import { isPathWithin, redactLogText, unpackedPath } from "@hikoo-core/ai-tide-core";
@@ -64,6 +64,52 @@ function validateHostMcpOptions(hostMcp: Input["hostMcp"], { omitTools, assessme
 
 function resolveSeatPermissionMode(member: GroupMember, catalog: readonly Resource[]) {
   return resolveEffectivePermissionMode(member.permissionMode, legacyPermissionIdentity(member, catalog)?.permissionMode);
+}
+
+const toolScopeLabels = {
+  "member-tools": ["成员岗位工具", "该成员岗位设置"],
+  "group-tools": ["项目组共享工具", "项目组设置"],
+  "extra-tools": ["会话附加工具", "本次会话的工具选项"],
+} as const;
+
+function toolIssueMessage(issue: Issue, scope: keyof typeof toolScopeLabels): string {
+  const [label, settings] = toolScopeLabels[scope];
+  const { kind, id, target, version } = issue.details;
+  const kindLabel = kind === "skill" ? "技能" : kind === "mcp" ? "MCP 工具" : "工具组合";
+  switch (issue.code) {
+    case "TOOL_NOT_FOUND":
+      return `${label}中的${kindLabel}「${id}」不存在或已卸载，请在${settings}中移除或重新选择`;
+    case "TOOL_VERSION_UNSUPPORTED":
+      return `${label}中的${kindLabel}「${id}」指定了不受支持的版本「${version}」，请在${settings}中取消版本指定`;
+    case "TOOL_CONFLICT":
+      return scope === "extra-tools"
+        ? `${label}「${target}」存在重复挂载冲突，请检查${settings}`
+        : `成员岗位或项目组工具「${target}」存在重复挂载冲突，请检查成员岗位与项目组工具设置`;
+    default:
+      return `${label}配置无效，请检查${settings}中的工具类型、ID 和版本`;
+  }
+}
+
+function sessionToolError(catalog: readonly Resource[], { member, extra }: Input, issues: readonly Issue[]) {
+  const selections = [
+    ["member-tools", member?.member.tools],
+    ["group-tools", member?.group.sharedTools],
+    ["extra-tools", extra.tools],
+  ] as const;
+  const resolvedScopes = selections.flatMap(([scope, tools]) => tools?.length ? [{ scope, ...resolveTools(catalog, tools) }] : []);
+  // Match repeated validation issues in the order in which the tool selections were merged.
+  const scopeIssues = [...resolvedScopes].reverse().flatMap(({ scope, issues }) => issues.map(issue => ({ scope, issue })));
+  const enriched = issues.map(issue => {
+    if (issue.severity !== "error") return issue;
+    const index = scopeIssues.findIndex(candidate => isDeepStrictEqual(candidate.issue, issue));
+    const directScope = index >= 0 ? scopeIssues.splice(index, 1)[0].scope : undefined;
+    const conflictScope = issue.code === "TOOL_CONFLICT" ? resolvedScopes.find(({ tools }) =>
+      tools.some(({ tool }) => `${tool.kind}:${tool.targetId}` === issue.details.target))?.scope : undefined;
+    const scope = directScope ?? conflictScope ?? "extra-tools";
+    return { ...issue, message: toolIssueMessage(issue, scope), details: { ...issue.details, scope } };
+  });
+  const primary = enriched.find(issue => "message" in issue)!;
+  return failedPrecondition(`${primary.message}。`, { userFacing: true, scope: primary.details.scope, issues: enriched });
 }
 
 export class SessionPlanner {
@@ -136,8 +182,12 @@ export class SessionPlanner {
       ...(input.extra.tools ?? []), ...(input.member?.group.sharedTools ?? []), ...(input.member?.member.tools ?? []),
     ] };
     const resolved = resolveIdentity(catalog.resources, input.ref, extra, input.omitTools);
-    if (resolved.issues.some((issue) => issue.severity === "error"))
-      throw failedPrecondition("Resolve identity issues before continuing.", { issues: resolved.issues });
+    if (resolved.issues.some(issue => issue.severity === "error")) {
+      const base = resolveIdentity(catalog.resources, input.ref, { ...extra, tools: undefined }, input.omitTools);
+      if (base.issues.some(issue => issue.severity === "error"))
+        throw failedPrecondition("Resolve identity issues before continuing.", { issues: resolved.issues });
+      throw sessionToolError(catalog.resources, input, resolved.issues);
+    }
     const harness = resolved.harness!;
     if (input.workbench && input.nativeSessionId) {
       const nativeId = input.nativeSessionId;

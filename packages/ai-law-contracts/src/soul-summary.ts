@@ -1,4 +1,5 @@
 export interface SecretarySoulSummary {
+  readonly source: "soul" | "memory";
   title?: string;
   persona?: string;
   guidelines: string[];
@@ -54,16 +55,17 @@ export function summarizeSecretarySoul(
   }
   const guidelines = new Set<string>();
   const take = Math.max(0, Math.floor(maxGuidelines));
-  if (take > 0) {
-    for (const line of [...lines, ...markdownLines(memory)]) {
+  const addGuidelines = (rows: string[]) => {
+    for (const line of rows) {
       const item = listItem.exec(line)?.[1];
-      if (item) {
-        const text = plainText(item);
-        if (text) guidelines.add(text);
-        if (guidelines.size >= take) break;
-      }
+      const text = item && plainText(item);
+      if (text) guidelines.add(text);
+      if (guidelines.size >= take) break;
     }
-  }
+  };
+  if (take > 0) addGuidelines(lines);
+  const source = title || persona || guidelines.size ? "soul" : "memory";
+  if (guidelines.size < take) addGuidelines(markdownLines(memory));
   if (!title && !persona && !guidelines.size) return undefined;
-  return { ...(title && { title }), ...(persona && { persona }), guidelines: [...guidelines] };
+  return { source, ...(title && { title }), ...(persona && { persona }), guidelines: [...guidelines] };
 }

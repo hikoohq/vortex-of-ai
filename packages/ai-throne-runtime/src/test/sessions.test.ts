@@ -273,6 +273,34 @@ async function openMember(t: TestContext, caller = owner) {
   return { ...f, opened: await f.call<Opened>("sessions.openMember", locator, caller) };
 }
 
+test("member session errors distinguish identity setup from missing tools at each scope", async t => {
+  const f = await setupSessions(t);
+  const group = (await readGroup(f.workspace))!;
+  const member = { ...group.members[0], harness: undefined, identity: "daily" };
+  await writeResource(f.home, "identity", "daily", { name: "Daily" });
+  await writeGroup(f.workspace, { ...group, members: [member] });
+  await assert.rejects(f.call("sessions.openMember", locator), {
+    ...failed, message: "Resolve identity issues before continuing.",
+    details: { issues: [{ code: "HARNESS_UNCONFIGURED", severity: "error", details: {} }] },
+  });
+
+  await writeResource(f.home, "identity", "daily", { harness: "local" });
+  for (const [scope, tool, message] of [
+    ["member-tools", { kind: "mcp", id: "missing-role" }, "成员岗位工具中的MCP 工具「missing-role」不存在或已卸载，请在该成员岗位设置中移除或重新选择"],
+    ["group-tools", { kind: "skill", id: "missing-shared" }, "项目组共享工具中的技能「missing-shared」不存在或已卸载，请在项目组设置中移除或重新选择"],
+    ["extra-tools", { kind: "combination", id: "missing-extra" }, "会话附加工具中的工具组合「missing-extra」不存在或已卸载，请在本次会话的工具选项中移除或重新选择"],
+  ] as const) {
+    await writeGroup(f.workspace, { ...group, sharedTools: scope === "group-tools" ? [tool] : [],
+      members: [{ ...member, tools: scope === "member-tools" ? [tool] : [] }] });
+    const extra = scope === "extra-tools" ? { tools: [tool] } : undefined;
+    await assert.rejects(f.call("sessions.openMember", { ...locator, extra }), {
+      ...failed, message: `${message}。`, details: { userFacing: true, scope, issues: [{
+        code: "TOOL_NOT_FOUND", severity: "error", message, details: { ...tool, source: `${tool.kind}:${tool.id}`, scope },
+      }] },
+    });
+  }
+});
+
 test("member tools reject conflicts and unsupported MCP, and preserve skipped skills on open and resume", async (t) => {
   const f = await setupSessions(t, undefined, ["Kimi.app", "Contents/Resources/resources/daimon-bundle/bin/kimi-daimon"]);
   const open = (caller = owner) => f.call<Opened>("sessions.openMember", locator, caller);
@@ -289,8 +317,10 @@ test("member tools reject conflicts and unsupported MCP, and preserve skipped sk
     members: [{ ...group.members[0], harness: undefined, identity: "daily",
       tools: [{ kind: "skill", id: alpha.id }, { kind: "mcp", id: "other" }] }],
   });
-  await assert.rejects(open(), { ...failed, details: { issues: [{ code: "TOOL_CONFLICT", severity: "error",
-    details: { target: "mcp:notes", sources: ["mcp:notes", "mcp:other"] } }] } });
+  const message = "成员岗位或项目组工具「mcp:notes」存在重复挂载冲突，请检查成员岗位与项目组工具设置";
+  await assert.rejects(open(), { ...failed, message: `${message}。`, details: { userFacing: true, scope: "member-tools",
+    issues: [{ code: "TOOL_CONFLICT", severity: "error", message,
+      details: { target: "mcp:notes", sources: ["mcp:notes", "mcp:other"], scope: "member-tools" } }] } });
   await writeResource(f.home, "mcp", "other", { args: ["notes"] });
   f.adapter.capabilities.mcp = false;
   await assert.rejects(open(), { code: "NOT_SUPPORTED", details: { code: "ADAPTER_MCP_UNSUPPORTED", targetId: f.adapter.targetId, tools: ["notes"] } });

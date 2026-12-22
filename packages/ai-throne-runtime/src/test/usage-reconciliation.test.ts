@@ -336,6 +336,45 @@ test("two gateway requests cover one turn and nearby incomplete evidence stays w
   assert.deepEqual((await ledger()).entries.filter(row => row.nativeOrigin === "runtime").map(row => row.totalTokens), [1_100_000, 1_100_000]);
 });
 
+test("gateway reconciliation claims only the requests that cover a turn with an auxiliary request in the same window", async t => {
+  const f = await codex(t), now = Date.now() - 60_000;
+  const attribution = { recordId: "gateway-record", targetId: f.adapter.targetId, identityId, gatewayId, routeMode: "gateway" as const };
+  const record = (messageId: string, duration: number, inputTokens = 23_000, outputTokens = 294) => f.resources.turnUsage.record({
+    attribution, startedAtMs: now, endedAtMs: now + duration, messageId, model,
+    usage: { source: "fixture", inputTokens, outputTokens },
+  });
+  const feed = publishFeed(f, new Date(now));
+  const [example] = feed.recentLedger, [bucket] = feed.buckets;
+  const request = (id: string, offset: number, input: number, output: number) => ({
+    ...example, id, recordId: attribution.recordId, ts: new Date(now + offset).toISOString(),
+    freshInputTokens: input, visibleOutputTokens: output, totalTokens: input + output,
+  });
+  const setRequests = (...requests: GatewayUsageFeed["recentLedger"]) => {
+    feed.recentLedger = requests;
+    feed.buckets = requests.map(row => ({ ...bucket, date: dateKey(new Date(row.ts)), hour: new Date(row.ts).getHours(),
+      recordId: row.recordId, inputTokens: row.freshInputTokens, outputTokens: row.visibleOutputTokens }));
+  };
+  const check = async (gatewayIds: string[], remainingTurns: number[], tokens: number) => {
+    const query = { recordId: attribution.recordId, range: "7d" };
+    const { entries } = await f.core<UnifiedUsageLedgerResult>("usage.unified.ledger", query);
+    assert.deepEqual(entries.filter(row => row.nativeOrigin === undefined).map(row => row.id).sort(), gatewayIds);
+    assert.deepEqual(entries.filter(row => row.nativeOrigin === "runtime").map(row => row.totalTokens), remainingTurns);
+    const { totals } = await f.core<UnifiedUsageSummary>("usage.unified.summary", query);
+    assert.deepEqual([totals.requests, totals.totalTokens], [gatewayIds.length + remainingTurns.length, tokens]);
+  };
+
+  const auxiliary = request("auxiliary", 200, 500, 17);
+  setRequests(auxiliary, request("main", 400, 23_000, 294));
+  await record("first", 800);
+  await check(["auxiliary", "main"], [], 23_811);
+  await record("second", 900);
+  await check(["auxiliary", "main"], [23_294], 47_105);
+
+  setRequests(request("main-1", 100, 11_000, 104), auxiliary, request("main-2", 400, 12_000, 190));
+  await record("auxiliary-turn", 1000, 500, 17);
+  await check(["auxiliary", "main-1", "main-2"], [23_294], 47_105);
+});
+
 test("gateway billing survives a cold offline read, including evidence from a single attributed bucket", async t => {
   const f = await codex(t), time = new Date(Date.now() - 60_000);
   const scope = { identityId, gatewayId, routeMode: "gateway" as const };
