@@ -1,4 +1,5 @@
 import {
+  EXECUTION_PERMISSION_MODES,
   formatContextWindowTokens,
   isNativeHarnessAccountId,
   resolveModelContextWindow,
@@ -359,6 +360,33 @@ export function permissionModeBadgeLabel(mode: Exclude<ExecutionPermissionMode, 
     case "full-access":
       return tr("shared.perm.badgeFullAccess", "完全自主");
   }
+}
+
+export function getSelectablePermissionModes(allowInherit = true): readonly ExecutionPermissionMode[] {
+  return allowInherit
+    ? EXECUTION_PERMISSION_MODES
+    : EXECUTION_PERMISSION_MODES.filter((mode) => mode !== "inherit");
+}
+
+export function resolvePermissionModeKeyNavigation(
+  modes: readonly ExecutionPermissionMode[],
+  currentIndex: number,
+  key: string,
+): { nextIndex: number; mode: ExecutionPermissionMode } | null {
+  if (modes.length === 0) return null;
+  let nextIndex = -1;
+  if (key === "ArrowRight" || key === "ArrowDown") {
+    nextIndex = (currentIndex + 1) % modes.length;
+  } else if (key === "ArrowLeft" || key === "ArrowUp") {
+    nextIndex = (currentIndex - 1 + modes.length) % modes.length;
+  } else if (key === "Home") {
+    nextIndex = 0;
+  } else if (key === "End") {
+    nextIndex = modes.length - 1;
+  }
+  if (nextIndex < 0) return null;
+  const mode = modes[nextIndex];
+  return mode ? { nextIndex, mode } : null;
 }
 
 export function evaluatePermissionModeSupport(
@@ -1535,6 +1563,7 @@ export interface BuildQuickLaunchRequestInput {
   recordId?: string | null;
   nativeSessionId?: string | null;
   supportsDesktopDirectory?: boolean;
+  workspaceIsolation?: boolean;
 }
 
 export function resolveHandoffResumeIds(input: {
@@ -1576,6 +1605,7 @@ export function buildQuickLaunchRequest(input: BuildQuickLaunchRequestInput): Qu
     ...input.targetRef,
     cwd: trimmedCwd,
     ...(trimmedNativeId ? { nativeSessionId: trimmedNativeId } : {}),
+    ...(input.workspaceIsolation === true ? { workspaceIsolation: true } : {}),
   };
   return input.terminalApp === "cli-workbench"
     ? { method: "sessions.openTui", params: { surface: "workbench", ...launchTarget } }

@@ -84,6 +84,7 @@ export interface IdentityQuickLaunchResult {
   recordId?: string | null;
   nativeSessionId?: string | null;
   directoryApplied?: boolean;
+  workspaceIsolation?: boolean;
 }
 
 export interface IdentityQuickLaunchDialogProps {
@@ -99,6 +100,7 @@ export interface IdentityQuickLaunchDialogProps {
   recordId?: string;
   nativeSessionId?: string | null;
   defaultCwd?: string;
+  defaultWorkspaceIsolation?: boolean;
   open: boolean;
   onClose: () => void;
   onExited?: () => void;
@@ -134,6 +136,7 @@ export function IdentityQuickLaunchDialog({
   recordId,
   nativeSessionId,
   defaultCwd,
+  defaultWorkspaceIsolation = false,
   open,
   onClose,
   onExited,
@@ -167,6 +170,7 @@ export function IdentityQuickLaunchDialog({
 
   const [selectedRefKey, setSelectedRefKey] = useState("");
   const [cwd, setCwd] = useState("");
+  const [workspaceIsolation, setWorkspaceIsolation] = useState(Boolean(defaultWorkspaceIsolation));
   const [selectedPrimaryMode, setSelectedPrimaryMode] = useState<QuickLaunchPrimaryMode>("cli");
   const [cliTerminalApp, setCliTerminalApp] = useState<DefaultTerminalApp>(preferredTerminal);
 
@@ -254,6 +258,8 @@ export function IdentityQuickLaunchDialog({
   identityPropRef.current = identity;
   const defaultCwdPropRef = useRef(defaultCwd);
   defaultCwdPropRef.current = defaultCwd;
+  const defaultWorkspaceIsolationPropRef = useRef(defaultWorkspaceIsolation);
+  defaultWorkspaceIsolationPropRef.current = defaultWorkspaceIsolation;
   const preferredTerminalRef = useRef(preferredTerminal);
   preferredTerminalRef.current = preferredTerminal;
   const combinationIdRef = useRef(combinationId);
@@ -285,6 +291,7 @@ export function IdentityQuickLaunchDialog({
     setCwdError(null);
     setLoginRedirect(null);
     setComboSubmitted(false);
+    setWorkspaceIsolation(Boolean(defaultWorkspaceIsolationPropRef.current));
     setCliTerminalApp(preferredTerminalRef.current);
     setSelectedPrimaryMode(readRememberedLaunchMode(initIdentity) ?? "cli");
 
@@ -695,6 +702,7 @@ export function IdentityQuickLaunchDialog({
       );
     }
     const key = identityRefKey(targetRef);
+    const applyWorkspaceIsolation = !useRecordId && !launchState.effectiveIsDesktop && workspaceIsolation;
     const request = buildQuickLaunchRequest({
       terminalApp: launchState.resolvedTarget,
       targetRef,
@@ -702,6 +710,7 @@ export function IdentityQuickLaunchDialog({
       recordId: useRecordId,
       nativeSessionId: useNativeSessionId,
       supportsDesktopDirectory: launchState.desktopDirectorySupported,
+      workspaceIsolation: applyWorkspaceIsolation,
     });
 
     if (request.method === "locations.openDesktop") {
@@ -759,6 +768,7 @@ export function IdentityQuickLaunchDialog({
         cwd: res?.session?.cwd ?? trimmedCwd,
         recordId: res?.session?.meta?.recordId ?? useRecordId ?? null,
         nativeSessionId: res?.nativeSessionId ?? useNativeSessionId ?? null,
+        ...(applyWorkspaceIsolation ? { workspaceIsolation: true } : {}),
       });
       onClose();
       return;
@@ -784,6 +794,7 @@ export function IdentityQuickLaunchDialog({
       cwd: trimmedCwd,
       recordId: extRes?.recordId ?? useRecordId ?? null,
       nativeSessionId: extRes?.nativeSessionId ?? useNativeSessionId ?? null,
+      ...(applyWorkspaceIsolation ? { workspaceIsolation: true } : {}),
     });
     onClose();
   };
@@ -1582,6 +1593,24 @@ export function IdentityQuickLaunchDialog({
                   chooseLabel={tr("shared.action.browse", "浏览…")}
                 />
               </Field>
+            )}
+
+            {!isRecordResume && launchState.showCwdField && !launchState.effectiveIsDesktop && (
+              <label className="sp-check" data-iql-workspace-isolation="">
+                <input
+                  type="checkbox"
+                  checked={workspaceIsolation}
+                  disabled={submitBusy || shellBusy}
+                  onChange={(e) => setWorkspaceIsolation(e.target.checked)}
+                />
+                <span>{tr("shared.launch.workspaceIsolationLabel", "套用工作区隔离")}</span>
+                <small>
+                  {tr(
+                    "shared.launch.workspaceIsolationHint",
+                    "默认不套外层沙箱；勾选后若目录属于已登记工作区则套用其策略，否则仅限当前目录。",
+                  )}
+                </small>
+              </label>
             )}
 
             {showCliTerminalPicker && (

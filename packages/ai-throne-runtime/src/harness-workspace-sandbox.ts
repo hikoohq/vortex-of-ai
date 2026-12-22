@@ -104,7 +104,7 @@ async function gitWriteDenials(locations: WorkspaceLocation[], defaultRoots: str
     if (type?.isDirectory()) {
       protectConfig(gitDir, true);
       const linked = join(gitDir, "worktrees");
-      patterns.push(pathRegex(linked, "/[^/]+/(?:config(?:\\.worktree)?|hooks(?:/.*)?)"));
+      patterns.push(pathRegex(linked, "/[^/]+/(config(\\.worktree)?|hooks(/.*)?)"));
       if (process.platform === "linux") {
         for (const { name } of (await gitEntries(linked)).filter(entry => entry.isDirectory()))
           protectConfig(join(linked, name), true);
@@ -173,7 +173,7 @@ function seatbeltFileRules(boundary: WorkspaceFileBoundary, gitPatterns: string[
     block("write", [...boundary.writeDenials.map(pathRule), ...gitPatterns]) +
     block("read", [...boundary.privateFiles.map(literal), ...boundary.privateTempRoots.map(dir => pathRegex(dir, "/\\.[^/]+\\.tmp"))]) +
     boundary.privateTrees.map(({ path, visible, memberKeys }) =>
-      block("read", memberKeys ? [pathRegex(path, "/(?:[^/]+\\.key|\\.[^/]+\\.tmp)")] : [subpath(path)]) +
+      block("read", memberKeys ? [pathRegex(path, "/([^/]+\\.key|\\.[^/]+\\.tmp)")] : [subpath(path)]) +
       (visible ? allow("read", [memberKeys ? literal(visible) : subpath(visible)]) : "")).join("");
 }
 

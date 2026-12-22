@@ -28,6 +28,7 @@ import {
   evaluateQuickLaunchState,
   formatDesktopLaunchNotice,
   formatShortDirectoryName,
+  getSelectablePermissionModes,
   isIdentityBasicDirty,
   isIdentityEntranceDirty,
   matchHarnessNativeAssets,
@@ -43,6 +44,7 @@ import {
   resolveEffectiveHarnessCapabilities,
   resolveHandoffResumeIds,
   resolveInheritedContextWindow,
+  resolvePermissionModeKeyNavigation,
   shouldApplyIdentitySaveToDraft,
   suggestForkedIdentityId,
   type IdentityGatewaySummary,
@@ -305,6 +307,35 @@ describe("IdentityWorkbench pure model", () => {
       assert.match(secHtml, /data-permission-scope="secretary"/);
       assert.match(secHtml, /Codex CLI 不支持只读模式/);
       assert.equal(secHtml.includes("data-legacy-permission-hint"), false);
+
+      // allowInherit=false omits "inherit" and wraps arrow navigation across visible modes only
+      const explicitModes = getSelectablePermissionModes(false);
+      assert.deepEqual(explicitModes, ["read-only", "edits", "full-access"]);
+      assert.deepEqual(resolvePermissionModeKeyNavigation(explicitModes, 2, "ArrowRight"), {
+        nextIndex: 0,
+        mode: "read-only",
+      });
+      assert.deepEqual(resolvePermissionModeKeyNavigation(explicitModes, 0, "ArrowLeft"), {
+        nextIndex: 2,
+        mode: "full-access",
+      });
+      assert.deepEqual(resolvePermissionModeKeyNavigation(explicitModes, 1, "End"), {
+        nextIndex: 2,
+        mode: "full-access",
+      });
+      const noInheritHtml = renderToStaticMarkup(
+        createElement(PermissionModeField, {
+          idPrefix: "sec-create-test",
+          scope: "secretary",
+          allowInherit: false,
+          value: "edits",
+          onChange: () => {},
+        }),
+      );
+      assert.equal(noInheritHtml.includes('data-permission-mode="inherit"'), false);
+      assert.match(noInheritHtml, /data-permission-mode="read-only"/);
+      assert.match(noInheritHtml, /data-permission-mode="edits"/);
+      assert.match(noInheritHtml, /data-permission-mode="full-access"/);
     } finally {
       i18n.set(prevLocale);
     }
@@ -353,6 +384,43 @@ describe("IdentityWorkbench pure model", () => {
       method: "sessions.openTui",
       params: { surface: "workbench", recordId: "rec-9" },
     });
+    assert.deepEqual(
+      buildQuickLaunchRequest({
+        terminalApp: "cli-workbench",
+        targetRef: ref,
+        cwd: "/work/repo",
+        workspaceIsolation: true,
+      }),
+      {
+        method: "sessions.openTui",
+        params: { surface: "workbench", harness: "claude", cwd: "/work/repo", workspaceIsolation: true },
+      },
+    );
+    assert.deepEqual(
+      buildQuickLaunchRequest({
+        terminalApp: "iterm2",
+        targetRef: ref,
+        cwd: "/work/repo",
+        workspaceIsolation: true,
+      }),
+      {
+        method: "sessions.openTuiExternal",
+        params: { terminalApp: "iterm2", harness: "claude", cwd: "/work/repo", workspaceIsolation: true },
+      },
+    );
+    assert.deepEqual(
+      buildQuickLaunchRequest({
+        terminalApp: "cli-workbench",
+        targetRef: ref,
+        cwd: "/work/repo",
+        recordId: "rec-9",
+        workspaceIsolation: true,
+      }),
+      {
+        method: "sessions.openTui",
+        params: { surface: "workbench", recordId: "rec-9" },
+      },
+    );
     assert.deepEqual(resolveHandoffResumeIds({ mode: "identity", lockedIdentity: { identity: "arch" }, targetRef: { identity: "arch" }, recordId: "rec-9", nativeSessionId: "nat-9" }), {});
   });
 

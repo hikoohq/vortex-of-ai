@@ -634,7 +634,11 @@ describe("SettingsView 5-tab categorization & deep-link compatibility", () => {
   });
 
   it("renders 5 core PaperTabs (+ conditional harness tab), preserves every setting row with zero duplicates, and gates system-tab probes by active tab", async () => {
-    const { SettingsView } = await loadModule();
+    const { SettingsView, SKY_MESSAGES } = await loadModule();
+    assert.deepEqual(SKY_MESSAGES["sky.settings.generalAdvTitle"], {
+      "zh-CN": "图片上限、额度自动刷新与本机引擎",
+      en: "Image limit, quota refresh & local engines",
+    });
     const prevLocale = i18n.get();
     i18n.set("zh-CN");
     try {
@@ -688,6 +692,8 @@ describe("SettingsView 5-tab categorization & deep-link compatibility", () => {
           ]);
           const advanced = panels[0]!.findAll((el) => el.getAttribute("data-sp-advanced-closed") === "true")[0];
           assert.ok(advanced, "general advanced settings start collapsed");
+          assert.ok(advanced.textContent.includes("图片上限、额度自动刷新与本机引擎"));
+          assert.equal(advanced.textContent.includes("评测按钮"), false);
           assert.deepEqual(advanced.findAll((el) => el.hasAttribute("data-setting-row")).map((el) =>
             el.getAttribute("data-setting-row"),
           ), ["chatImageLimit", "quotaAutoRefresh", "harnessFallback"]);

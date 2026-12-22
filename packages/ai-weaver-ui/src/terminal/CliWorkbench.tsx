@@ -47,6 +47,8 @@ import {
 } from "./terminal-themes.js";
 import {
   buildMigrationRecoveryRequest,
+  buildWorkbenchDirectLaunchRequest,
+  buildWorkbenchRelaunchRequest,
   countRunningWorkbenchSessions,
   extractLoginRequiredTarget,
   extractMigrationRetryRecordId,
@@ -59,6 +61,7 @@ import {
   removeWorkbenchSession,
   reorderCardsForPreferredHarness,
   resolveLoginNavItemId,
+  resolveSessionWorkspaceIsolation,
   upsertWorkbenchSession,
   type CliLoginRedirectTarget,
   type CliWorkbenchLaunchIntent,
@@ -144,6 +147,10 @@ export function CliWorkbench({
     emptyCwdRef.current = next;
     setEmptyCwd(next);
   }, []);
+  const [workspaceIsolation, setWorkspaceIsolation] = useState(false);
+  const workspaceIsolationRef = useRef(workspaceIsolation);
+  workspaceIsolationRef.current = workspaceIsolation;
+  const sessionIsolationByTerminalRef = useRef<Map<string, boolean>>(new Map());
   const [readinessByTerminal, setReadinessByTerminal] = useState<Record<string, TerminalReadinessState>>({});
   const [launchingCardKey, setLaunchingCardKey] = useState<string | null>(null);
   const [migratingExternal, setMigratingExternal] = useState(false);
@@ -257,6 +264,7 @@ export function CliWorkbench({
     if (!ev?.terminalId) return;
     if (ev.removed === true) {
       dismissedIdsRef.current.add(ev.terminalId);
+      sessionIsolationByTerminalRef.current.delete(ev.terminalId);
       setConfirmCloseId((curr) => (curr === ev.terminalId ? null : curr));
       setFailedMigrationByTerminal((prev) => {
         if (!(ev.terminalId in prev)) return prev;
@@ -442,6 +450,7 @@ export function CliWorkbench({
         }
       }
       dismissedIdsRef.current.add(session.terminalId);
+      sessionIsolationByTerminalRef.current.delete(session.terminalId);
       setFailedMigrationByTerminal((prev) => {
         if (!(session.terminalId in prev)) return prev;
         const next = { ...prev };
@@ -525,13 +534,16 @@ export function CliWorkbench({
       setWorkbenchError(null);
       setLoginRedirect(null);
       try {
-        if (!embeddedSupported) {
-          const targetApp = preferredExternalApp!.id;
-          const extRes = await bridge.invoke<ExternalOpenTuiResult>("sessions.openTuiExternal", {
-            terminalApp: targetApp,
-            ...card.ref,
-            cwd: targetCwd,
-          });
+        const useIsolation = workspaceIsolationRef.current;
+        const launchReq = buildWorkbenchDirectLaunchRequest({
+          embeddedSupported,
+          externalTerminalApp: preferredExternalApp?.id,
+          targetRef: card.ref,
+          cwd: targetCwd,
+          workspaceIsolation: useIsolation,
+        });
+        if (launchReq.method === "sessions.openTuiExternal") {
+          const extRes = await bridge.invoke<ExternalOpenTuiResult>(launchReq.method, launchReq.params);
           recordRecentLaunchedIdentity({
             key: card.key,
             ref: card.ref,
@@ -554,11 +566,7 @@ export function CliWorkbench({
           });
           return;
         }
-        const res = await bridge.invoke<OpenTuiResult>("sessions.openTui", {
-          surface: "workbench",
-          ...card.ref,
-          cwd: targetCwd,
-        });
+        const res = await bridge.invoke<OpenTuiResult>(launchReq.method, launchReq.params);
         recordRecentLaunchedIdentity({
           key: card.key,
           ref: card.ref,
@@ -569,6 +577,7 @@ export function CliWorkbench({
         });
         setRecentVersion((n) => n + 1);
         if (res?.session && isWorkbenchTerminalSession(res.session)) {
+          if (useIsolation) sessionIsolationByTerminalRef.current.set(res.session.terminalId, true);
           dismissedIdsRef.current.delete(res.session.terminalId);
           setSessions((prev) => upsertWorkbenchSession(prev, res.session));
           setActiveId(res.session.terminalId);
@@ -689,13 +698,16 @@ export function CliWorkbench({
       }
       setWorkbenchError(null);
       try {
-        const res = await bridge.invoke<OpenTuiResult>("sessions.openTui", {
-          surface: "workbench",
-          ...ref,
-          cwd: session.cwd,
-        });
+        const isolated =
+          resolveSessionWorkspaceIsolation(session) ||
+          sessionIsolationByTerminalRef.current.get(session.terminalId) === true;
+        const res = await bridge.invoke<OpenTuiResult>(
+          "sessions.openTui",
+          buildWorkbenchRelaunchRequest(session, ref, isolated),
+        );
         await closeSessionNow(session);
         if (res?.session && isWorkbenchTerminalSession(res.session)) {
+          if (isolated) sessionIsolationByTerminalRef.current.set(res.session.terminalId, true);
           dismissedIdsRef.current.delete(res.session.terminalId);
           setSessions((prev) => upsertWorkbenchSession(prev, res.session));
           setActiveId(res.session.terminalId);
@@ -814,6 +826,9 @@ export function CliWorkbench({
         return;
       }
       if (result.mode === "embedded" && result.terminalId) {
+        if (result.workspaceIsolation) {
+          sessionIsolationByTerminalRef.current.set(result.terminalId, true);
+        }
         dismissedIdsRef.current.delete(result.terminalId);
         setActiveId(result.terminalId);
         void loadWorkbenchState();
@@ -1061,6 +1076,13 @@ export function CliWorkbench({
               </span>
             </button>
 
+            {(resolveSessionWorkspaceIsolation(activeSession) ||
+              sessionIsolationByTerminalRef.current.get(activeSession.terminalId) === true) && (
+              <StatusBadge tone="info" plain>
+                {tr("shared.cli.subIsolated", "工作区隔离")}
+              </StatusBadge>
+            )}
+
             <span className="sp-cli-sub-cwd sp-mono" title={activeSession.cwd}>
               {middleTruncatePath(activeSession.cwd, 52)}
             </span>
@@ -1289,6 +1311,20 @@ export function CliWorkbench({
                   placeholder={tr("shared.launch.cwdPlaceholder", "请选择或输入工作目录（例如 /Users/you/project）")}
                   chooseLabel={tr("shared.action.browse", "浏览…")}
                 />
+                <label className="sp-check" data-cli-workspace-isolation="">
+                  <input
+                    type="checkbox"
+                    checked={workspaceIsolation}
+                    onChange={(e) => setWorkspaceIsolation(e.target.checked)}
+                  />
+                  <span>{tr("shared.launch.workspaceIsolationLabel", "套用工作区隔离")}</span>
+                  <small>
+                    {tr(
+                      "shared.launch.workspaceIsolationHint",
+                      "默认不套外层沙箱；勾选后若目录属于已登记工作区则套用其策略，否则仅限当前目录。",
+                    )}
+                  </small>
+                </label>
               </div>
 
               {onboardingHint && <Notice tone="info" text={onboardingHint} />}
@@ -1475,6 +1511,7 @@ export function CliWorkbench({
         identity={quickLaunchSeedRef}
         open={quickLaunchOpen}
         defaultCwd={emptyCwd.trim() || undefined}
+        defaultWorkspaceIsolation={activeSession ? false : workspaceIsolation}
         onClose={() => {
           setQuickLaunchOpen(false);
           setQuickLaunchSeedRef(null);

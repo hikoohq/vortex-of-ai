@@ -1,5 +1,6 @@
 import {
   isValidHikooId,
+  type CoreIdentityRef,
   type ExternalOpenTuiInput,
   type ExternalTerminalAppId,
   type TerminalExitEvent,
@@ -163,6 +164,60 @@ export function isWorkbenchTerminalSession(
   session: Pick<WorkbenchTerminalSession, "meta"> | null | undefined,
 ): boolean {
   return Boolean(session?.meta?.workbench === true);
+}
+
+export function resolveSessionWorkspaceIsolation(
+  session: Pick<WorkbenchTerminalSession, "meta"> | null | undefined,
+): boolean {
+  return session?.meta?.workspaceIsolation === true;
+}
+
+export type WorkbenchDirectLaunchRequest =
+  | { method: "sessions.openTui"; params: WorkbenchOpenTuiInput }
+  | { method: "sessions.openTuiExternal"; params: ExternalOpenTuiInput };
+
+export function buildWorkbenchDirectLaunchRequest(input: {
+  embeddedSupported: boolean;
+  externalTerminalApp?: "auto" | ExternalTerminalAppId;
+  targetRef: CoreIdentityRef;
+  cwd: string;
+  workspaceIsolation?: boolean;
+}): WorkbenchDirectLaunchRequest {
+  const isolation = input.workspaceIsolation === true ? { workspaceIsolation: true as const } : {};
+  if (!input.embeddedSupported) {
+    return {
+      method: "sessions.openTuiExternal",
+      params: {
+        terminalApp: input.externalTerminalApp ?? "auto",
+        ...input.targetRef,
+        cwd: input.cwd,
+        ...isolation,
+      },
+    };
+  }
+  return {
+    method: "sessions.openTui",
+    params: {
+      surface: "workbench",
+      ...input.targetRef,
+      cwd: input.cwd,
+      ...isolation,
+    },
+  };
+}
+
+export function buildWorkbenchRelaunchRequest(
+  session: Pick<WorkbenchTerminalSession, "cwd" | "meta">,
+  targetRef: CoreIdentityRef,
+  fallbackIsolation?: boolean,
+): WorkbenchOpenTuiInput {
+  const isolated = resolveSessionWorkspaceIsolation(session) || fallbackIsolation === true;
+  return {
+    surface: "workbench",
+    ...targetRef,
+    cwd: session.cwd,
+    ...(isolated ? { workspaceIsolation: true } : {}),
+  };
 }
 
 export function countRunningWorkbenchSessions(

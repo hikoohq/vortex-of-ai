@@ -467,7 +467,7 @@ export const SKY_MESSAGES: MessageBundle = {
     "zh-CN": "排队等待本轮结束；插话会注入当前回合（不支持时自动排队）；打断将立即中止本轮并发送。",
     en: "Queue waits for the current turn; Steer injects mid-turn when supported (falls back to queue); Interrupt aborts and sends right away.",
   },
-  "sky.settings.generalAdvTitle": { "zh-CN": "图片上限、评测按钮与额度自动刷新", en: "Image limit, eval actions & quota refresh" },
+  "sky.settings.generalAdvTitle": { "zh-CN": "图片上限、额度自动刷新与本机引擎", en: "Image limit, quota refresh & local engines" },
   "sky.settings.advImgLimit": { "zh-CN": "单条 {count}图", en: "{count} imgs" },
   "sky.settings.advEvalOn": { "zh-CN": "评测入口开", en: "Eval actions" },
   "sky.settings.advQuotaManual": { "zh-CN": "额度手动", en: "Manual quota" },

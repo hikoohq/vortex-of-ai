@@ -1,11 +1,14 @@
 import * as assert from "node:assert/strict";
 import { test } from "node:test";
 import {
+  buildWorkbenchDirectLaunchRequest,
+  buildWorkbenchRelaunchRequest,
   extractLoginRequiredTarget,
   isValidAbsoluteCwdFormat,
   planCliWorkbenchLaunchIntent,
   reorderCardsForPreferredHarness,
   resolveLoginNavItemId,
+  resolveSessionWorkspaceIsolation,
 } from "../terminal/cli-workbench-model.js";
 import { findReusableUnloggedAccount } from "./harness-accounts-panel.js";
 
@@ -145,5 +148,54 @@ test("Wave C1 A10: validates absolute CWD format, extracts LOGIN_REQUIRED target
       { ...baseAcc, id: "acc-email", label: "Pro", rank: 3, lastAuthState: "logged-out", accountLabel: "a@b.com" },
     ]),
     null,
+  );
+});
+
+test("v0.1.5 CLI workbench propagates workspaceIsolation on direct launch, external launch, and relaunch", () => {
+  const ref = { harness: "codex" } as const;
+  assert.deepEqual(
+    buildWorkbenchDirectLaunchRequest({ embeddedSupported: true, targetRef: ref, cwd: "/work/app" }),
+    { method: "sessions.openTui", params: { surface: "workbench", harness: "codex", cwd: "/work/app" } },
+  );
+  assert.deepEqual(
+    buildWorkbenchDirectLaunchRequest({
+      embeddedSupported: true,
+      targetRef: ref,
+      cwd: "/work/app",
+      workspaceIsolation: true,
+    }),
+    {
+      method: "sessions.openTui",
+      params: { surface: "workbench", harness: "codex", cwd: "/work/app", workspaceIsolation: true },
+    },
+  );
+  assert.deepEqual(
+    buildWorkbenchDirectLaunchRequest({
+      embeddedSupported: false,
+      externalTerminalApp: "iterm2",
+      targetRef: ref,
+      cwd: "/work/app",
+      workspaceIsolation: true,
+    }),
+    {
+      method: "sessions.openTuiExternal",
+      params: { terminalApp: "iterm2", harness: "codex", cwd: "/work/app", workspaceIsolation: true },
+    },
+  );
+
+  const isolatedMeta = { workbench: true as const, workspaceIsolation: true };
+  assert.equal(resolveSessionWorkspaceIsolation({ meta: isolatedMeta }), true);
+  assert.equal(resolveSessionWorkspaceIsolation({ meta: { workbench: true } }), false);
+  assert.deepEqual(
+    buildWorkbenchRelaunchRequest({ cwd: "/work/app", meta: isolatedMeta }, ref),
+    { surface: "workbench", harness: "codex", cwd: "/work/app", workspaceIsolation: true },
+  );
+  assert.deepEqual(
+    buildWorkbenchRelaunchRequest({ cwd: "/work/app", meta: { workbench: true } }, ref, true),
+    { surface: "workbench", harness: "codex", cwd: "/work/app", workspaceIsolation: true },
+  );
+  assert.deepEqual(
+    buildWorkbenchRelaunchRequest({ cwd: "/work/app", meta: { workbench: true } }, ref, false),
+    { surface: "workbench", harness: "codex", cwd: "/work/app" },
   );
 });

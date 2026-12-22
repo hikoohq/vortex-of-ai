@@ -1,14 +1,18 @@
 import { memo, useRef, type KeyboardEvent } from "react";
-import {
-  EXECUTION_PERMISSION_MODES,
-  type AdapterCapabilitySummary,
-  type ExecutionPermissionMode,
+import type {
+  AdapterCapabilitySummary,
+  ExecutionPermissionMode,
 } from "@hikoo-core/ai-law-contracts";
 import { tr } from "../../i18n.js";
 import { useUiLocale } from "../bridge.js";
 import { Notice } from "../controls.js";
 import { Field } from "../inputs.js";
-import { evaluatePermissionModeSupport, permissionModeLabel } from "./model.js";
+import {
+  evaluatePermissionModeSupport,
+  getSelectablePermissionModes,
+  permissionModeLabel,
+  resolvePermissionModeKeyNavigation,
+} from "./model.js";
 
 export type PermissionModeScope = "seat" | "secretary";
 
@@ -30,6 +34,8 @@ export interface PermissionModeFieldProps {
   legacyInheritedMode?: Exclude<ExecutionPermissionMode, "inherit">;
   /** Slightly tighter padding for compact containers. */
   compact?: boolean;
+  /** Whether the `"inherit"` option is shown. Defaults to `true`. */
+  allowInherit?: boolean;
 }
 
 interface PermissionModeOptionMeta {
@@ -50,6 +56,7 @@ export const PermissionModeField = memo(function PermissionModeField({
   engineName,
   legacyInheritedMode,
   compact = false,
+  allowInherit = true,
 }: PermissionModeFieldProps) {
   useUiLocale();
   const buttonRefs = useRef<Array<HTMLButtonElement | null>>([]);
@@ -92,25 +99,19 @@ export const PermissionModeField = memo(function PermissionModeField({
     },
   ];
 
+  const allowedModes = getSelectablePermissionModes(allowInherit);
+  const visibleOptions = options.filter((opt) => allowedModes.includes(opt.value));
+  const visibleModes = visibleOptions.map((opt) => opt.value);
+  const selectedVisibleIndex = visibleOptions.findIndex((opt) => opt.value === value);
+  const htmlForMode = selectedVisibleIndex >= 0 ? value : (visibleOptions[0]?.value ?? value);
+
   const handleKeyDown = (index: number, event: KeyboardEvent<HTMLButtonElement>) => {
     if (disabled) return;
-    let nextIndex = -1;
-    if (event.key === "ArrowRight" || event.key === "ArrowDown") {
-      nextIndex = (index + 1) % EXECUTION_PERMISSION_MODES.length;
-    } else if (event.key === "ArrowLeft" || event.key === "ArrowUp") {
-      nextIndex = (index - 1 + EXECUTION_PERMISSION_MODES.length) % EXECUTION_PERMISSION_MODES.length;
-    } else if (event.key === "Home") {
-      nextIndex = 0;
-    } else if (event.key === "End") {
-      nextIndex = EXECUTION_PERMISSION_MODES.length - 1;
-    }
-    if (nextIndex < 0) return;
+    const nav = resolvePermissionModeKeyNavigation(visibleModes, index, event.key);
+    if (!nav) return;
     event.preventDefault();
-    const nextMode = EXECUTION_PERMISSION_MODES[nextIndex];
-    if (nextMode) {
-      onChange(nextMode);
-      buttonRefs.current[nextIndex]?.focus();
-    }
+    onChange(nav.mode);
+    buttonRefs.current[nav.nextIndex]?.focus();
   };
 
   const displayEngine = engineName?.trim() || tr("shared.identity.perm.currentEngine", "当前引擎");
@@ -173,15 +174,16 @@ export const PermissionModeField = memo(function PermissionModeField({
       data-permission-field=""
       data-permission-scope={scope}
     >
-      <Field label={resolvedLabel} htmlFor={`${idPrefix}-perm-${value}`} hint={resolvedHint}>
+      <Field label={resolvedLabel} htmlFor={`${idPrefix}-perm-${htmlForMode}`} hint={resolvedHint}>
         <div
           className="sp-perm-grid"
           role="radiogroup"
           aria-label={resolvedLabel}
           aria-disabled={disabled || undefined}
         >
-          {options.map((opt, index) => {
+          {visibleOptions.map((opt, index) => {
             const selected = opt.value === value;
+            const isTabStop = selectedVisibleIndex >= 0 ? selected : index === 0;
             return (
               <button
                 key={opt.value}
@@ -192,7 +194,7 @@ export const PermissionModeField = memo(function PermissionModeField({
                 type="button"
                 role="radio"
                 aria-checked={selected}
-                tabIndex={disabled ? -1 : selected ? 0 : -1}
+                tabIndex={disabled ? -1 : isTabStop ? 0 : -1}
                 disabled={disabled}
                 data-permission-mode={opt.value}
                 data-tone={opt.tone === "warn" ? "warn" : undefined}

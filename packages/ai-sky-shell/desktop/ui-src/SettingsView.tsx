@@ -487,7 +487,7 @@ function GeneralSettingsTab({
         )}
 
         <AdvancedSection
-          title={tr("sky.settings.generalAdvTitle", "图片上限、评测按钮与额度自动刷新")}
+          title={tr("sky.settings.generalAdvTitle", "图片上限、额度自动刷新与本机引擎")}
           summaryItems={generalAdvSummary}
         >
           <div className="paper-settings-row" data-setting-row="chatImageLimit">
