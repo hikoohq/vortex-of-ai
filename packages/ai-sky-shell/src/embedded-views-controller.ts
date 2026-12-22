@@ -55,6 +55,7 @@ export interface EmbeddedViewsController {
   reloadStaleView(pageId: string, tools: readonly EmbeddedToolEntry[]): Promise<void>;
   captureForTurn(plan: BookPageTurnPlan, rect: EmbeddedViewBounds):
     Promise<{ images: Record<string, BookPageFaceImage>; cancelAnimation?: boolean }>;
+  rememberSnapshot(pageId: string, image: BookPageFaceImage): void;
   invalidateSnapshots(pageId?: string): void;
   pruneStale(tools: readonly EmbeddedToolEntry[]): Promise<void>;
   retryView(pageId: string, tools: readonly EmbeddedToolEntry[]): Promise<void>;
@@ -113,7 +114,7 @@ const MAX_SNAPSHOT_CACHE_ENTRIES = 6;
 
 export function createEmbeddedViewsController(deps: EmbeddedViewsControllerDeps): EmbeddedViewsController {
   const { views, bridge, activePageRef, pendingFocusRef, toolsRef, resolveSlot, resolveTool,
-    viewIdForPage, computeBounds, getSnapshotContext, getViewportSize,
+    viewIdForPage, computeBounds, getSnapshotContext,
     maxSnapshotCacheBytes = DEFAULT_SNAPSHOT_CACHE_MAX_BYTES, onStateChange, formatViewError } = deps;
   const mountedViews = new Map<string, { pluginId: string; baseUrl: string; section?: ShellMainSection }>();
   const mountingViews = new Map<string, Promise<void>>();
@@ -124,10 +125,8 @@ export function createEmbeddedViewsController(deps: EmbeddedViewsControllerDeps)
   const errors = new Map<string, string>();
   const reclaimedHashes = new Map<string, string>();
   const snapshotCache = new Map<string, { image: BookPageFaceImage; bytes: number }>();
-  const pageCaptureSeq = new Map<string, number>();
   let snapshotCachedBytes = 0;
   let snapshotContextKey = "";
-  let snapshotEpoch = 0;
   let visibleViewId: string | null = null;
   let visiblePageId: string | null = null;
   let pageTurnInFlight = false;
@@ -138,12 +137,6 @@ export function createEmbeddedViewsController(deps: EmbeddedViewsControllerDeps)
   const isEmbeddedSlot = (slot?: EmbeddedSlotDescriptor) =>
     slot?.kind === "main-section" || slot?.kind === "plugin";
 
-  function bumpPageCaptureSeq(pageId: string): number {
-    const next = (pageCaptureSeq.get(pageId) ?? 0) + 1;
-    pageCaptureSeq.set(pageId, next);
-    return next;
-  }
-
   function deleteCachedSnapshot(pageId: string): void {
     const existing = snapshotCache.get(pageId);
     if (!existing) return;
@@ -152,14 +145,12 @@ export function createEmbeddedViewsController(deps: EmbeddedViewsControllerDeps)
   }
 
   function clearSnapshotCache(): void {
-    snapshotEpoch += 1;
     snapshotCache.clear();
     snapshotCachedBytes = 0;
   }
 
   function invalidateSnapshots(pageId?: string): void {
     if (pageId) {
-      bumpPageCaptureSeq(pageId);
       deleteCachedSnapshot(pageId);
     } else {
       clearSnapshotCache();
@@ -167,10 +158,8 @@ export function createEmbeddedViewsController(deps: EmbeddedViewsControllerDeps)
   }
 
   function invalidateSnapshotsForViewId(viewId: string): void {
-    const candidatePages = new Set([...snapshotCache.keys(), ...pageCaptureSeq.keys()]);
-    for (const pageId of candidatePages) {
+    for (const pageId of [...snapshotCache.keys()]) {
       if (viewIdForPage(pageId) === viewId) {
-        bumpPageCaptureSeq(pageId);
         deleteCachedSnapshot(pageId);
       }
     }
@@ -187,13 +176,16 @@ export function createEmbeddedViewsController(deps: EmbeddedViewsControllerDeps)
       Math.round((ctx?.dpr ?? 1) * 100),
     ].join("|");
     if (key !== snapshotContextKey) {
-      clearSnapshotCache();
+      if (snapshotContextKey !== "") {
+        clearSnapshotCache();
+      }
       snapshotContextKey = key;
     }
   }
 
   function rememberSnapshot(pageId: string, image: BookPageFaceImage): void {
     deleteCachedSnapshot(pageId);
+    if (!image.dataUrl) return;
     const bytes = image.dataUrl.length;
     if (bytes > maxSnapshotCacheBytes || maxSnapshotCacheBytes <= 0) return;
     while (
@@ -206,20 +198,6 @@ export function createEmbeddedViewsController(deps: EmbeddedViewsControllerDeps)
     }
     snapshotCache.set(pageId, { image, bytes });
     snapshotCachedBytes += bytes;
-  }
-
-  function inwardCaptureRect(rect: EmbeddedViewBounds): EmbeddedViewBounds | null {
-    const viewport = getViewportSize?.();
-    const left = Math.max(0, Math.ceil(rect.x));
-    const top = Math.max(0, Math.ceil(rect.y));
-    const maxRight = viewport ? Math.floor(viewport.width) : Infinity;
-    const maxBottom = viewport ? Math.floor(viewport.height) : Infinity;
-    const right = Math.min(maxRight, Math.floor(rect.x + rect.width));
-    const bottom = Math.min(maxBottom, Math.floor(rect.y + rect.height));
-    const width = right - left;
-    const height = bottom - top;
-    if (width <= 0 || height <= 0) return null;
-    return { x: left, y: top, width, height };
   }
 
   function markLoaded(id: string, value: boolean): void {
@@ -405,63 +383,22 @@ export function createEmbeddedViewsController(deps: EmbeddedViewsControllerDeps)
   async function captureForTurn(plan: BookPageTurnPlan, rect: EmbeddedViewBounds) {
     pageTurnInFlight = true;
     syncSnapshotContext(rect);
-    const images: Record<string, BookPageFaceImage> = {};
     const leavingPageId = plan.ids[0];
     const targetPageId = plan.targetId;
-    const startEpoch = snapshotEpoch;
-    const startContextKey = snapshotContextKey;
-    const startCaptureSeq = bumpPageCaptureSeq(leavingPageId);
-    const isCaptureStillValid = () =>
-      snapshotEpoch === startEpoch &&
-      snapshotContextKey === startContextKey &&
-      pageCaptureSeq.get(leavingPageId) === startCaptureSeq;
-
-    // 1. Opportunistically reuse cached bitmap for target page (never block to capture target).
-    const cachedTarget = snapshotCache.get(targetPageId)?.image;
-    if (cachedTarget) {
-      rememberSnapshot(targetPageId, cachedTarget);
-      if (!plan.forward || isEmbeddedSlot(resolveSlot(targetPageId))) {
+    const cachedLeaving = snapshotCache.get(leavingPageId)?.image;
+    if (!cachedLeaving?.dataUrl) {
+      return { images: {}, cancelAnimation: true };
+    }
+    const images: Record<string, BookPageFaceImage> = {};
+    rememberSnapshot(leavingPageId, cachedLeaving);
+    images[leavingPageId] = cachedLeaving;
+    if (!plan.forward || isEmbeddedSlot(resolveSlot(targetPageId))) {
+      const cachedTarget = snapshotCache.get(targetPageId)?.image;
+      if (cachedTarget?.dataUrl) {
+        rememberSnapshot(targetPageId, cachedTarget);
         images[targetPageId] = cachedTarget;
       }
     }
-
-    // 2. Capture ONLY the currently visible leaving page (embedded WebContentsView or native shell DOM).
-    if (views && visiblePageId === leavingPageId && visibleViewId && mountedViews.has(visibleViewId)) {
-      const shot = await views.capture(visibleViewId).catch(() => null);
-      if (!shot?.dataUrl || !isCaptureStillValid()) return { images: {}, cancelAnimation: true };
-      const bounds = computeBounds(leavingPageId);
-      const face: BookPageFaceImage = {
-        dataUrl: shot.dataUrl,
-        width: shot.bounds?.width ?? shot.width,
-        height: shot.bounds?.height ?? shot.height,
-        offsetX: bounds ? bounds.x - rect.x : 0,
-        offsetY: bounds ? bounds.y - rect.y : 0,
-      };
-      images[leavingPageId] = face;
-      rememberSnapshot(leavingPageId, face);
-      return { images };
-    }
-
-    if (bridge?.capturePage) {
-      const captureRect = inwardCaptureRect(rect);
-      if (!captureRect) return { images, cancelAnimation: true };
-      const shot = await bridge.capturePage(captureRect).catch(() => null);
-      if (!shot?.dataUrl || !isCaptureStillValid()) return { images: {}, cancelAnimation: true };
-      const face: BookPageFaceImage = {
-        dataUrl: shot.dataUrl,
-        width: shot.bounds?.width ?? shot.width,
-        height: shot.bounds?.height ?? shot.height,
-        offsetX: (shot.bounds?.x ?? captureRect.x) - rect.x,
-        offsetY: (shot.bounds?.y ?? captureRect.y) - rect.y,
-      };
-      images[leavingPageId] = face;
-      // Avoid caching transient native loading/error placeholders for unloaded embedded plugin slots.
-      if (!isEmbeddedSlot(resolveSlot(leavingPageId))) {
-        rememberSnapshot(leavingPageId, face);
-      }
-      return { images };
-    }
-
     return { images };
   }
   async function pruneStale(tools: readonly EmbeddedToolEntry[]): Promise<void> {
@@ -501,7 +438,7 @@ export function createEmbeddedViewsController(deps: EmbeddedViewsControllerDeps)
 
   return {
     setPageTurnInFlight: (value) => { pageTurnInFlight = value; },
-    hideAll, dispatchFocusForPage, syncActive, reloadStaleView, captureForTurn, invalidateSnapshots, pruneStale, retryView,
+    hideAll, dispatchFocusForPage, syncActive, reloadStaleView, captureForTurn, rememberSnapshot, invalidateSnapshots, pruneStale, retryView,
     syncVisibleBounds, handleViewStateEvent,
     getVisibleViewId: () => visibleViewId,
     getMountedViewIds: () => [...mountedViews.keys()],

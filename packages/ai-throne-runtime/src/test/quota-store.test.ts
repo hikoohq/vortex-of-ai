@@ -369,12 +369,13 @@ test("automatic quota refresh respects both TTLs and an exhausted window's reset
     adapter.capabilities.quotaMode = mode;
     const initial = await refresh(false);
     const reads = read.mock.callCount();
+    assert.equal(read.mock.calls[reads - 1].arguments[0].manual, true);
     t.mock.timers.tick(ttl - 1);
     assert.deepEqual(await refresh(), initial);
     assert.equal(read.mock.callCount(), reads);
     t.mock.timers.tick(1);
-    assert.notEqual((await refresh()).snapshot?.checkedAt, initial.snapshot?.checkedAt);
-    assert.equal(read.mock.calls[reads].arguments[0].manual, true);
+    assert.notEqual((await refresh(true)).snapshot?.checkedAt, initial.snapshot?.checkedAt);
+    assert.equal(read.mock.calls[reads].arguments[0].manual, false);
   }
   for (const expiredQuota of ["window", "balance"]) {
     t.mock.timers.tick(1);
@@ -443,6 +444,33 @@ test("automatic quota backs off failures without replacing valid cache and manua
   t.mock.timers.tick(60_000);
   values = { remaining: 55 };
   assert.equal((await refresh()).snapshot?.remaining, 55);
+});
+
+test("an automatic quota miss keeps the cached snapshot and lets manual refresh bypass backoff", async t => {
+  const { core, adapter } = await setupSessions(t);
+  t.mock.timers.enable({ apis: ["Date"], now: Date.UTC(2026, 0, 1) });
+  let remaining = 75;
+  const read = t.mock.fn(async ({ manual }: HarnessReadQuotaOptions): Promise<HarnessQuotaUpdate | null> => {
+    if (manual !== true) return null;
+    return { checkedAt: new Date().toISOString(), source: "adapter-query", state: "ok", remaining };
+  });
+  Object.assign(adapter, { readQuotaOffline: read });
+  const ref = { scope: "harness", scopeId: "local" };
+  const refresh = (auto: boolean) => core<QuotaGetResult>("quota.refresh", { ...ref, auto });
+  const cached = await refresh(false);
+  assert.equal(cached.snapshot?.remaining, 75);
+
+  t.mock.timers.tick(60_000);
+  remaining = 60;
+  assert.deepEqual(await refresh(true), cached);
+  assert.equal(read.mock.callCount(), 2);
+  assert.deepEqual(await core("quota.get", ref), cached);
+  t.mock.timers.tick(59_999);
+  assert.deepEqual(await refresh(true), cached);
+  assert.equal(read.mock.callCount(), 2);
+
+  assert.equal((await refresh(false)).snapshot?.remaining, 60);
+  assert.deepEqual(read.mock.calls.map(({ arguments: [{ manual }] }) => manual), [true, false, true]);
 });
 
 test("manual callers share a retry after a failed automatic flight and an unchanged read keeps the backoff", { timeout: 5000 }, async t => {

@@ -978,3 +978,152 @@ test("preload caches latest shell.visibility event for late subscribers and mirr
   unsubA();
   unsubB();
 });
+
+test("ordinary plugin RPCs skip listPlugins while market/evaluation routes resolve lazily at most once", async t => {
+  const f = await fixture(t, { withEvaluationOverlays: true });
+  setEnv(t, "HIKOO_DISABLE_UPDATE_CHECK", "1");
+  const writtenId = "hikoo.as-ai-has-written";
+  const handId = "hikoo.hand-of-ai";
+  const evalId = "hikoo.evaluation";
+  let writtenVersion = "1.0.0";
+  const openedTools: string[] = [];
+  const delegatedCalls: Array<{ id: string; method: string; marketPage?: string }> = [];
+  const preferences = new PreferencesStore({ defaults: { showCommunityExecutablePlugins: true } });
+
+  Object.assign(f.electron, {
+    dialog: {
+      showMessageBox: async () => ({ response: 1 }),
+      showErrorBox: () => {},
+    },
+  });
+  Object.assign(f.throne, {
+    getPluginManifest: (id: string) => ({
+      id,
+      name: id,
+      version: id === writtenId ? writtenVersion : "1.0.0",
+      ui: { entry: "ui/index.html" },
+    }),
+    getPluginInventory: async () => ({
+      officialKeyConfigured: true,
+      officialKeyFingerprint: "fp",
+      platformTarget: "any",
+      trustedPublishers: [],
+      plugins: [],
+    }),
+    call: async (id: string, method: string, _params: Record<string, unknown>, ctx: RpcCallContext) => {
+      delegatedCalls.push({ id, method, marketPage: ctx.marketCaller?.page });
+      return { ok: true, id, method };
+    },
+    reviewMarketPublisher: async () => ({
+      token: "tok-1",
+      pluginId: "community.demo.channel",
+      version: "1.0.0",
+      kind: "channel" as const,
+      ownerGithub: "demo",
+      ownerGithubId: "1",
+      archiveSha256: "b".repeat(64),
+      nextSpki: "c".repeat(64),
+      egressHosts: [],
+      build: {
+        build_mode: "ci_rebuilt" as const,
+        source_repo: "demo/channel",
+        source_commit: "a".repeat(40),
+        archive_sha256: "b".repeat(64),
+      },
+    }),
+    confirmMarketPublisher: async (_token: string, confirmed: boolean) => ({ trusted: confirmed }),
+  });
+  const listPluginsSpy = t.mock.method(f.throne, "listPlugins");
+
+  const shell = await launchSkyShell({
+    entry,
+    electron: f.electron,
+    throne: f.throne,
+    userDataDir: f.root,
+    staticRootDir: join(f.root, "ui"),
+    preferences,
+    evaluationMode: "enabled",
+    openTool: async id => { openedTools.push(id); },
+  });
+  t.after(() => shell.close());
+  const host = f.bridge(f.asWindow(shell.window));
+  const written = await f.mount(shell, writtenId);
+  const path = await f.mount(shell, official);
+  const hand = await f.mount(shell, handId);
+  const market = await f.mount(shell, MARKET_PLUGIN_ID);
+  const evalPlugin = await f.mount(shell, evalId);
+
+  const countListPlugins = async <T>(fn: () => Promise<T>): Promise<{ result: T; listCalls: number }> => {
+    const before = listPluginsSpy.mock.callCount();
+    const result = await fn();
+    return { result, listCalls: listPluginsSpy.mock.callCount() - before };
+  };
+
+  // 1. Ordinary plugin calls must invoke throne.listPlugins 0 times.
+  assert.equal((await countListPlugins(() => written.invoke("groups.list"))).listCalls, 0);
+  assert.equal((await countListPlugins(() => path.invoke("identities.list"))).listCalls, 0);
+  assert.equal((await countListPlugins(() => path.invoke("shell.navigate", { pageId: "cli-workbench" }))).listCalls, 0);
+  await host.invoke("shell.setBookmarkPage", { pageId: "written-secretary" });
+  assert.equal((await countListPlugins(() => written.invoke("market.plugin.inventory", { expectedType: "channel" }))).listCalls, 0);
+  assert.equal((await countListPlugins(() => path.invoke("shell.openTool", { pluginId: "harness" }))).listCalls, 0);
+  assert.equal(openedTools.at(-1), "harness");
+
+  // Non-market plugin or hidden market plugin fails fast with FORBIDDEN and 0 listPlugins calls.
+  const beforeForbidden = listPluginsSpy.mock.callCount();
+  await assert.rejects(written.invoke("throne.plugins.inventory"), { code: "FORBIDDEN" });
+  shell.views.hide(MARKET_PLUGIN_ID);
+  await assert.rejects(market.invoke("throne.plugins.inventory"), { code: "FORBIDDEN" });
+  assert.equal(listPluginsSpy.mock.callCount() - beforeForbidden, 0);
+  shell.views.show(MARKET_PLUGIN_ID);
+
+  // 2. Market scoped delegation, market self-call pass-through, and dual-provider openTool each use <= 1 listPlugins call.
+  await host.invoke("shell.setBookmarkPage", { pageId: "plugin-hikoo-hand-of-ai" });
+  const scoped = await countListPlugins(() => hand.invoke("market.list", { types: ["skill"] }));
+  assert.equal(scoped.listCalls, 1);
+  assert.deepEqual(delegatedCalls.at(-1), { id: MARKET_PLUGIN_ID, method: "market.list", marketPage: "skill" });
+
+  const selfCall = await countListPlugins(() => market.invoke("market.list", { types: ["skill"] }));
+  assert.equal(selfCall.listCalls, 1);
+  assert.deepEqual(delegatedCalls.at(-1), { id: MARKET_PLUGIN_ID, method: "market.list", marketPage: undefined });
+
+  // Visible Market opening harness checks both evaluation (openHarness) and market management in one shared listPlugins call.
+  const marketOpenHarness = await countListPlugins(() => market.invoke("shell.openTool", { pluginId: "harness" }));
+  assert.equal(marketOpenHarness.result, true);
+  assert.equal(marketOpenHarness.listCalls, 1);
+
+  // Embedded evaluation plugin resolves evaluation provider once when visible and rejects when hidden with 0 calls.
+  const evalOpenHarness = await countListPlugins(() => evalPlugin.invoke("shell.openTool", { pluginId: "harness" }));
+  assert.equal(evalOpenHarness.result, true);
+  assert.equal(evalOpenHarness.listCalls, 1);
+  shell.views.hide(evalId);
+  const beforeHiddenEval = listPluginsSpy.mock.callCount();
+  await assert.rejects(evalPlugin.invoke("shell.openTool", { pluginId: "harness" }), { code: "FORBIDDEN" });
+  assert.equal(listPluginsSpy.mock.callCount() - beforeHiddenEval, 0);
+
+  // Evaluation drawer overlay short-circuits without listPlugins.
+  await host.invoke("shell.overlay.setEvaluation", { open: true });
+  const evalOverlayView = f.createdViews.find(view => new URL(view.webContents.getURL()).hash === "#overlay=evaluation");
+  assert.ok(evalOverlayView);
+  const evalOverlay = f.bridge(evalOverlayView);
+  const drawerOpenHarness = await countListPlugins(() => evalOverlay.invoke("shell.openTool", { pluginId: "harness" }));
+  assert.equal(drawerOpenHarness.result, true);
+  assert.equal(drawerOpenHarness.listCalls, 0);
+
+  // market.community.trust resolves market provider once and enforces visibility.
+  await host.invoke("shell.setBookmarkPage", { pageId: "written-secretary" });
+  const pin = { id: "channels/demo", version: "1.0.0", commit: "a".repeat(40) };
+  const trust = await countListPlugins(() => written.invoke<{ trusted: boolean }>("market.community.trust", pin));
+  assert.deepEqual(trust.result, { trusted: true });
+  assert.equal(trust.listCalls, 1);
+  shell.views.hide(writtenId);
+  await assert.rejects(written.invoke("market.community.trust", pin), { code: "FORBIDDEN" });
+  shell.views.show(writtenId);
+
+  // 3. Stale mountKey preserves exact ordering: host-route FORBIDDEN runs before FAILED_PRECONDITION, both 0 listPlugins.
+  writtenVersion = "2.0.0";
+  shell.emitEvent("throne.plugin.updated", { pluginId: writtenId });
+  const beforeStale = listPluginsSpy.mock.callCount();
+  await assert.rejects(written.invoke("throne.plugins.inventory"), { code: "FORBIDDEN" });
+  await assert.rejects(written.invoke("groups.list"), { code: "FAILED_PRECONDITION" });
+  assert.equal(listPluginsSpy.mock.callCount() - beforeStale, 0);
+});

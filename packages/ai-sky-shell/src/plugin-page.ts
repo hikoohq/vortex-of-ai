@@ -87,13 +87,12 @@ export function pluginPage(throne: SkyThrone, id: string): Promise<PluginPage | 
   return loadPage(activePlugin(throne, id), id);
 }
 
-/** Resolve the active plugin ID providing a capability (optionally requiring a daemon-verified privilege). */
-export async function capabilityPluginId(
-  throne: SkyThrone,
+/** Find the active plugin ID providing a capability from a pre-fetched plugin list. */
+export function findCapabilityPluginId(
+  plugins: PluginStatus[] | undefined,
   capability: string,
   requiredPrivilege?: OfficialPrivilege,
-): Promise<string | undefined> {
-  const plugins = await throne.listPlugins?.();
+): string | undefined {
   if (!Array.isArray(plugins)) return undefined;
   for (const plugin of plugins) {
     if (!plugin?.capabilities?.some((c) => c.name === capability)) continue;
@@ -101,6 +100,15 @@ export async function capabilityPluginId(
     return plugin.id;
   }
   return undefined;
+}
+
+/** Resolve the active plugin ID providing a capability (optionally requiring a daemon-verified privilege). */
+export async function capabilityPluginId(
+  throne: SkyThrone,
+  capability: string,
+  requiredPrivilege?: OfficialPrivilege,
+): Promise<string | undefined> {
+  return findCapabilityPluginId(await throne.listPlugins?.(), capability, requiredPrivilege);
 }
 
 /** Resolve the embedded UI page for the plugin providing a capability. */

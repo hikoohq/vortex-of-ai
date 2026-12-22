@@ -177,16 +177,15 @@ test("the built-in evaluation bookmark never mounts or reloads its installed plu
   assert.equal(pendingFocusRef.current, null);
 });
 
-test("captureForTurn captures only the leaving page (native or embedded), caches it for backward turns, and invalidates on theme/size/dpr changes", async () => {
+test("captureForTurn skips live capture, cancels on cache miss, reuses cached snapshots, and invalidates on theme/size/dpr/manual invalidation", async () => {
   const activePageRef = { current: "catalog" };
   const pendingFocusRef = { current: null as ShellFocusPayload | null };
   const ctx = { theme: "day", windowFrame: "book", locale: "zh-CN", dpr: 2 };
   const capturedViews: string[] = [];
   const capturedNativeRects: Array<{ x: number; y: number; width: number; height: number }> = [];
-  let nativeShot: { dataUrl: string; width: number; height: number; bounds?: { x: number; y: number; width: number; height: number } } | null =
-    { dataUrl: "data:image/png;base64,CAT", width: 800, height: 600, bounds: { x: 10, y: 20, width: 800, height: 600 } };
-  let viewShot: { dataUrl: string; width: number; height: number } | null =
-    { dataUrl: "data:image/png;base64,LIB", width: 800, height: 600 };
+  const catFace = { dataUrl: "data:image/png;base64,CAT", width: 800, height: 600, offsetX: 0, offsetY: 0 };
+  const libFace = { dataUrl: "data:image/png;base64,LIB", width: 800, height: 600, offsetX: 0, offsetY: 0 };
+  const settingsFace = { dataUrl: "data:image/png;base64,SET", width: 800, height: 600, offsetX: 0, offsetY: 0 };
 
   const tools = [{ id: "hikoo.library", embeddedUrl: "https://example.test/library" }];
   const controller = createEmbeddedViewsController({
@@ -198,7 +197,7 @@ test("captureForTurn captures only the leaving page (native or embedded), caches
       setBounds: async () => {},
       capture: async (id) => {
         capturedViews.push(id);
-        return viewShot;
+        return { dataUrl: "data:image/png;base64,UNEXPECTED_VIEW", width: 800, height: 600 };
       },
     },
     bridge: {
@@ -209,7 +208,7 @@ test("captureForTurn captures only the leaving page (native or embedded), caches
       onPreferencesChange: () => () => {},
       capturePage: async (rect) => {
         if (rect) capturedNativeRects.push(rect);
-        return nativeShot;
+        return { dataUrl: "data:image/png;base64,UNEXPECTED_NATIVE", width: 800, height: 600 };
       },
     },
     activePageRef,
@@ -229,58 +228,106 @@ test("captureForTurn captures only the leaving page (native or embedded), caches
 
   const rect = { x: 10.2, y: 20.4, width: 800.4, height: 600.4 };
 
-  // 1. Forward from native "catalog" -> embedded "library": captures ONLY leaving "catalog" via capturePage.
-  const first = await controller.captureForTurn({ ids: ["catalog", "library"], targetId: "library", forward: true }, rect);
-  assert.equal(first.cancelAnimation, undefined);
-  assert.equal(first.images.catalog?.dataUrl, "data:image/png;base64,CAT");
-  assert.equal(first.images.library, undefined);
-  assert.deepEqual(capturedNativeRects, [{ x: 11, y: 21, width: 799, height: 599 }]);
-  assert.deepEqual(capturedViews, []);
-
-  // Settle on embedded "library"
+  // 1. Cold cache: never invokes live capture (neither capturePage nor views.capture); returns cancelAnimation: true.
+  const coldNative = await controller.captureForTurn({ ids: ["catalog", "library"], targetId: "library", forward: true }, rect);
+  assert.deepEqual(coldNative, { images: {}, cancelAnimation: true });
   controller.setPageTurnInFlight(false);
   activePageRef.current = "library";
   await controller.syncActive("library", tools);
+  const coldEmbedded = await controller.captureForTurn({ ids: ["library", "catalog"], targetId: "catalog", forward: false }, rect);
+  assert.deepEqual(coldEmbedded, { images: {}, cancelAnimation: true });
 
-  // 2. Backward from embedded "library" -> native "catalog": captures leaving "library" via views.capture,
-  //    and reuses cached "catalog" bitmap WITHOUT calling capturePage again!
-  const back = await controller.captureForTurn({ ids: ["library", "catalog"], targetId: "catalog", forward: false }, rect);
-  assert.equal(back.cancelAnimation, undefined);
-  assert.equal(back.images.library?.dataUrl, "data:image/png;base64,LIB");
-  assert.equal(back.images.catalog?.dataUrl, "data:image/png;base64,CAT");
-  assert.deepEqual(capturedViews, ["library"]);
-  assert.equal(capturedNativeRects.length, 1);
+  // 2. Pre-populated cache on a fresh controller is preserved across the initial snapshotContextKey initialization.
+  const freshController = createEmbeddedViewsController({
+    views: null,
+    bridge: null,
+    activePageRef: { current: "catalog" },
+    pendingFocusRef: { current: null },
+    resolveSlot: (pageId) => (pageId === "library" ? { pageId, kind: "plugin" } : { pageId, kind: "builtin" }),
+    resolveTool: () => undefined,
+    viewIdForPage: (pageId) => pageId,
+    computeBounds: () => rect,
+    getSnapshotContext: () => ({ ...ctx }),
+    onStateChange: () => {},
+    formatViewError: (kind) => kind,
+  });
+  freshController.rememberSnapshot("catalog", catFace);
+  const initialHit = await freshController.captureForTurn({ ids: ["catalog", "library"], targetId: "library", forward: true }, rect);
+  assert.equal(initialHit.cancelAnimation, undefined);
+  assert.equal(initialHit.images.catalog?.dataUrl, catFace.dataUrl);
+  assert.equal(initialHit.images.library, undefined);
 
-  // 3. Forward from native "catalog" -> embedded "library" reuses cached "library" snapshot underneath!
-  controller.setPageTurnInFlight(false);
-  activePageRef.current = "catalog";
-  await controller.syncActive("catalog", tools);
-  const forwardAgain = await controller.captureForTurn({ ids: ["catalog", "library"], targetId: "library", forward: true }, rect);
-  assert.equal(forwardAgain.images.library?.dataUrl, "data:image/png;base64,LIB");
-  assert.equal(forwardAgain.images.catalog?.dataUrl, "data:image/png;base64,CAT");
+  // 3. Cached leaving + target snapshots follow forward-embedded / backward-all rules.
+  controller.rememberSnapshot("catalog", catFace);
+  controller.rememberSnapshot("library", libFace);
+  controller.rememberSnapshot("settings", settingsFace);
 
-  // 4. Theme change invalidates cache automatically.
+  const forwardEmbedded = await controller.captureForTurn({ ids: ["catalog", "library"], targetId: "library", forward: true }, rect);
+  assert.equal(forwardEmbedded.cancelAnimation, undefined);
+  assert.equal(forwardEmbedded.images.catalog?.dataUrl, catFace.dataUrl);
+  assert.equal(forwardEmbedded.images.library?.dataUrl, libFace.dataUrl);
+
+  const forwardBuiltin = await controller.captureForTurn({ ids: ["catalog", "settings"], targetId: "settings", forward: true }, rect);
+  assert.equal(forwardBuiltin.cancelAnimation, undefined);
+  assert.equal(forwardBuiltin.images.catalog?.dataUrl, catFace.dataUrl);
+  assert.equal(forwardBuiltin.images.settings, undefined);
+
+  const backwardBuiltin = await controller.captureForTurn({ ids: ["library", "catalog"], targetId: "catalog", forward: false }, rect);
+  assert.equal(backwardBuiltin.cancelAnimation, undefined);
+  assert.equal(backwardBuiltin.images.library?.dataUrl, libFace.dataUrl);
+  assert.equal(backwardBuiltin.images.catalog?.dataUrl, catFace.dataUrl);
+
+  // 4. Theme, viewport rect size, and DPR changes invalidate cached snapshots immediately.
   ctx.theme = "night";
-  const afterTheme = await controller.captureForTurn({ ids: ["catalog", "library"], targetId: "library", forward: true }, rect);
-  assert.equal(afterTheme.images.library, undefined);
-  assert.equal(afterTheme.images.catalog?.dataUrl, "data:image/png;base64,CAT");
+  assert.deepEqual(
+    await controller.captureForTurn({ ids: ["catalog", "library"], targetId: "library", forward: true }, rect),
+    { images: {}, cancelAnimation: true },
+  );
 
-  // 5. Capture failure degrades cleanly to cancelAnimation: true.
-  nativeShot = null;
-  const failed = await controller.captureForTurn({ ids: ["catalog", "library"], targetId: "library", forward: true }, rect);
-  assert.equal(failed.cancelAnimation, true);
-  assert.equal(failed.images.catalog, undefined);
+  controller.rememberSnapshot("catalog", catFace);
+  const resized = await controller.captureForTurn({ ids: ["catalog", "library"], targetId: "library", forward: true }, { ...rect, width: 920 });
+  assert.deepEqual(resized, { images: {}, cancelAnimation: true });
+
+  controller.rememberSnapshot("catalog", catFace);
+  ctx.dpr = 1;
+  const dprChanged = await controller.captureForTurn({ ids: ["catalog", "library"], targetId: "library", forward: true }, { ...rect, width: 920 });
+  assert.deepEqual(dprChanged, { images: {}, cancelAnimation: true });
+
+  // 5. Targeted and global invalidateSnapshots() drop matching cache entries immediately.
+  controller.rememberSnapshot("catalog", catFace);
+  controller.rememberSnapshot("library", libFace);
+  controller.invalidateSnapshots("catalog");
+  assert.deepEqual(
+    await controller.captureForTurn({ ids: ["catalog", "library"], targetId: "library", forward: true }, { ...rect, width: 920 }),
+    { images: {}, cancelAnimation: true },
+  );
+  const libStillCached = await controller.captureForTurn({ ids: ["library", "catalog"], targetId: "catalog", forward: false }, { ...rect, width: 920 });
+  assert.equal(libStillCached.cancelAnimation, undefined);
+  assert.equal(libStillCached.images.library?.dataUrl, libFace.dataUrl);
+  assert.equal(libStillCached.images.catalog, undefined);
+
+  controller.invalidateSnapshots();
+  assert.deepEqual(
+    await controller.captureForTurn({ ids: ["library", "catalog"], targetId: "catalog", forward: false }, { ...rect, width: 920 }),
+    { images: {}, cancelAnimation: true },
+  );
+
+  // Zero live captures ever executed on any page turn.
+  assert.deepEqual(capturedViews, []);
+  assert.deepEqual(capturedNativeRects, []);
 });
 
-test("embedded views controller enforces snapshot LRU byte budget and evicts oldest bitmaps", async () => {
-  const shots: Record<string, string> = {
-    catalog: "data:image/bmp;base64," + "A".repeat(40),
-    settings: "data:image/bmp;base64," + "B".repeat(40),
-    about: "data:image/bmp;base64," + "C".repeat(40),
-  };
-  let active = "catalog";
+test("embedded views controller enforces snapshot LRU byte budget and 6-entry cap without live capture", async () => {
+  const face = (tag: string, len = 40) => ({
+    dataUrl: "data:image/bmp;base64," + tag.repeat(len),
+    width: 800,
+    height: 600,
+    offsetX: 0,
+    offsetY: 0,
+  });
   const rect = { x: 0, y: 0, width: 800, height: 600 };
-  const controller = createEmbeddedViewsController({
+  let capturePageCalls = 0;
+  const makeController = (maxSnapshotCacheBytes?: number) => createEmbeddedViewsController({
     views: null,
     bridge: {
       invoke: async <T,>() => undefined as T,
@@ -288,7 +335,10 @@ test("embedded views controller enforces snapshot LRU byte budget and evicts old
       getPreferences: async () => ({ locale: "zh-CN", theme: "day", density: "compact", motion: "system" }),
       setPreferences: async () => ({ locale: "zh-CN", theme: "day", density: "compact", motion: "system" }),
       onPreferencesChange: () => () => undefined,
-      capturePage: async () => ({ dataUrl: shots[active]!, width: 800, height: 600, bounds: rect }),
+      capturePage: async () => {
+        capturePageCalls += 1;
+        return { dataUrl: "data:image/bmp;base64,UNEXPECTED", width: 800, height: 600, bounds: rect };
+      },
     },
     activePageRef: { current: "catalog" },
     pendingFocusRef: { current: null },
@@ -298,78 +348,96 @@ test("embedded views controller enforces snapshot LRU byte budget and evicts old
     computeBounds: () => rect,
     getSnapshotContext: () => ({ theme: "day", windowFrame: "book", locale: "zh-CN", dpr: 2 }),
     getViewportSize: () => ({ width: 1200, height: 800 }),
-    // Budget fits at most 2 entries (each ~62 chars), forcing LRU eviction on the 3rd page.
-    maxSnapshotCacheBytes: 140,
+    ...(maxSnapshotCacheBytes !== undefined && { maxSnapshotCacheBytes }),
     onStateChange: () => undefined,
     formatViewError: (k) => k,
   });
 
-  // Leave catalog -> cached (62 bytes)
-  active = "catalog";
-  await controller.captureForTurn({ ids: ["catalog", "settings"], targetId: "settings", forward: true }, rect);
-  // Leave settings -> cached (124 bytes <= 140)
-  active = "settings";
-  await controller.captureForTurn({ ids: ["settings", "about"], targetId: "about", forward: true }, rect);
-  // Leave about -> adding 62 bytes exceeds 140, evicting oldest ("catalog")
-  active = "about";
-  const backToCatalog = await controller.captureForTurn({ ids: ["about", "catalog"], targetId: "catalog", forward: false }, rect);
-  // Target "catalog" was still present before storing "about"
-  assert.equal(backToCatalog.images.catalog?.dataUrl, shots.catalog);
-  // After storing "about", "settings" (oldest after catalog hit bumped catalog) should be evicted!
-  active = "catalog";
-  const toSettings = await controller.captureForTurn({ ids: ["catalog", "settings"], targetId: "settings", forward: false }, rect);
-  assert.equal(toSettings.images.settings, undefined);
+  // 1. Byte budget (140 bytes fits 2 entries of ~62 bytes): hitting "catalog" refreshes LRU so "settings" is evicted by "about".
+  const budgeted = makeController(140);
+  const cat = face("A"), set = face("B"), abt = face("C");
+  budgeted.rememberSnapshot("catalog", cat);
+  budgeted.rememberSnapshot("settings", set);
+  const hitCatalog = await budgeted.captureForTurn({ ids: ["catalog", "settings"], targetId: "settings", forward: true }, rect);
+  assert.equal(hitCatalog.images.catalog?.dataUrl, cat.dataUrl);
+  budgeted.rememberSnapshot("about", abt);
+  const fromSettings = await budgeted.captureForTurn({ ids: ["settings", "catalog"], targetId: "catalog", forward: false }, rect);
+  assert.deepEqual(fromSettings, { images: {}, cancelAnimation: true });
+  const fromAbout = await budgeted.captureForTurn({ ids: ["about", "catalog"], targetId: "catalog", forward: false }, rect);
+  assert.equal(fromAbout.images.about?.dataUrl, abt.dataUrl);
+  assert.equal(fromAbout.images.catalog?.dataUrl, cat.dataUrl);
+
+  // 2. Entry count cap (6 entries): adding a 7th page evicts the oldest entry.
+  const capped = makeController();
+  for (let i = 1; i <= 7; i += 1) {
+    capped.rememberSnapshot(`page-${i}`, face(String(i), 8));
+  }
+  assert.deepEqual(
+    await capped.captureForTurn({ ids: ["page-1", "page-2"], targetId: "page-2", forward: true }, rect),
+    { images: {}, cancelAnimation: true },
+  );
+  const page2Hit = await capped.captureForTurn({ ids: ["page-2", "page-7"], targetId: "page-7", forward: false }, rect);
+  assert.equal(page2Hit.cancelAnimation, undefined);
+  assert.equal(page2Hit.images["page-2"]?.dataUrl, face("2", 8).dataUrl);
+  assert.equal(page2Hit.images["page-7"]?.dataUrl, face("7", 8).dataUrl);
+  assert.equal(capturePageCalls, 0);
 });
 
-test("embedded views controller discards stale in-flight capture after invalidation or theme switch (B13)", async () => {
+test("reclaiming or forgetting a view invalidates only its cached snapshots without triggering capture", async () => {
   const rect = { x: 0, y: 0, width: 800, height: 600 };
-  let theme: "day" | "night" = "day";
-  let resolveSlowDayCapture!: (val: { dataUrl: string; width: number; height: number; bounds: typeof rect }) => void;
-  let captureCount = 0;
-
+  let viewCaptureCalls = 0;
+  let pageCaptureCalls = 0;
+  const tools = [{ id: "hikoo.library", embeddedUrl: "https://example.test/library" }];
+  const activePageRef = { current: "library" };
   const controller = createEmbeddedViewsController({
-    views: null,
+    views: {
+      mount: async ({ id, url }) => ({ id, url }),
+      show: async () => {},
+      hide: async () => {},
+      dispose: async () => {},
+      setBounds: async () => {},
+      capture: async () => {
+        viewCaptureCalls += 1;
+        return null;
+      },
+    },
     bridge: {
       invoke: async <T,>() => undefined as T,
       onEvent: () => () => undefined,
-      getPreferences: async () => ({ locale: "zh-CN", theme, density: "compact", motion: "system" }),
-      setPreferences: async () => ({ locale: "zh-CN", theme, density: "compact", motion: "system" }),
+      getPreferences: async () => ({ locale: "zh-CN", theme: "day", density: "compact", motion: "system" }),
+      setPreferences: async () => ({ locale: "zh-CN", theme: "day", density: "compact", motion: "system" }),
       onPreferencesChange: () => () => undefined,
       capturePage: async () => {
-        captureCount += 1;
-        if (captureCount === 1) {
-          return new Promise((resolve) => {
-            resolveSlowDayCapture = resolve;
-          });
-        }
-        return { dataUrl: `data:image/bmp;base64,NIGHT_${captureCount}`, width: 800, height: 600, bounds: rect };
+        pageCaptureCalls += 1;
+        return null;
       },
     },
-    activePageRef: { current: "catalog" },
+    activePageRef,
     pendingFocusRef: { current: null },
-    resolveSlot: (id) => ({ pageId: id, kind: "native" }),
-    resolveTool: () => undefined,
+    resolveSlot: (id) => ({ pageId: id, kind: id === "library" ? "plugin" : "builtin" }),
+    resolveTool: (entries, id) => entries.find((entry) => entry.id === `hikoo.${id}`),
     viewIdForPage: (id) => id,
     computeBounds: () => rect,
-    getSnapshotContext: () => ({ theme, windowFrame: "book", locale: "zh-CN", dpr: 2 }),
-    getViewportSize: () => ({ width: 1200, height: 800 }),
+    getSnapshotContext: () => ({ theme: "day", windowFrame: "book", locale: "zh-CN", dpr: 2 }),
     onStateChange: () => undefined,
     formatViewError: (k) => k,
   });
 
-  // 1. Start day capture A -> B (in flight)
-  const slowDayPromise = controller.captureForTurn({ ids: ["catalog", "settings"], targetId: "settings", forward: true }, rect);
-  // 2. Switch to night theme and invalidate before day capture resolves
-  theme = "night";
-  controller.invalidateSnapshots();
-  // 3. Complete night capture A -> C cleanly
-  const nightTurn = await controller.captureForTurn({ ids: ["catalog", "about"], targetId: "about", forward: true }, rect);
-  assert.equal(nightTurn.images.catalog?.dataUrl, "data:image/bmp;base64,NIGHT_2");
-  // 4. Late day capture finally resolves — must be discarded and NOT overwrite night cache!
-  resolveSlowDayCapture({ dataUrl: "data:image/bmp;base64,STALE_DAY_1", width: 800, height: 600, bounds: rect });
-  const staleRes = await slowDayPromise;
-  assert.equal(staleRes.cancelAnimation, true);
-  // 5. Turning back C -> A must hit NIGHT_2, never STALE_DAY_1
-  const backToA = await controller.captureForTurn({ ids: ["about", "catalog"], targetId: "catalog", forward: false }, rect);
-  assert.equal(backToA.images.catalog?.dataUrl, "data:image/bmp;base64,NIGHT_2");
+  await controller.syncActive("library", tools);
+  controller.rememberSnapshot("library", { dataUrl: "data:image/png;base64,LIB", width: 800, height: 600, offsetX: 0, offsetY: 0 });
+  controller.rememberSnapshot("catalog", { dataUrl: "data:image/png;base64,CAT", width: 800, height: 600, offsetX: 0, offsetY: 0 });
+  const beforeReclaim = await controller.captureForTurn({ ids: ["library", "catalog"], targetId: "catalog", forward: false }, rect);
+  assert.equal(beforeReclaim.images.library?.dataUrl, "data:image/png;base64,LIB");
+  assert.equal(beforeReclaim.images.catalog?.dataUrl, "data:image/png;base64,CAT");
+
+  controller.handleViewStateEvent({ id: "library", state: "reclaimed", hash: "#tab=all" });
+  assert.deepEqual(
+    await controller.captureForTurn({ ids: ["library", "catalog"], targetId: "catalog", forward: false }, rect),
+    { images: {}, cancelAnimation: true },
+  );
+  const catalogStillCached = await controller.captureForTurn({ ids: ["catalog", "library"], targetId: "library", forward: true }, rect);
+  assert.equal(catalogStillCached.images.catalog?.dataUrl, "data:image/png;base64,CAT");
+  assert.equal(catalogStillCached.images.library, undefined);
+  assert.equal(viewCaptureCalls, 0);
+  assert.equal(pageCaptureCalls, 0);
 });

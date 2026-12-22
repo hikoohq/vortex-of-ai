@@ -32,6 +32,8 @@ import {
   notSupported,
   SHELL_BOOKMARK_PAGE_IDS,
   type MarketPage,
+  type OfficialPrivilege,
+  type PluginStatus,
   type DirectoryDialogOptions,
   type EmbeddedViewBounds,
   type EvaluationFeatureMode,
@@ -63,6 +65,7 @@ import { uiCoreMethod } from "./core-ui-method.js";
 import {
   capabilityPluginId,
   capabilityPluginPage,
+  findCapabilityPluginId,
   invalidatePluginPages,
   listPluginTools,
   pluginManagementRoutes,
@@ -1245,23 +1248,49 @@ export async function launchSkyShell(
       const hostRoute = pluginHostRoute(method, invokeContext, {
         inMainShell: !standalone, popOutWithHost, canReadIdentityReferences: invokeContext.pluginId === "hikoo.path-of-ai",
       });
-      const marketProviderId = await resolveMarketProviderId();
-      const evaluationProviderId = options.throne
-        ? await capabilityPluginId(options.throne, EVALUATION_CAPABILITY, "evaluation")
-        : undefined;
-      const isMarketPlugin = Boolean(marketProviderId && invokeContext.pluginId === marketProviderId);
-      const isEvaluationPlugin = Boolean(evaluationProviderId && invokeContext.pluginId === evaluationProviderId);
+      let listedPluginsPromise: Promise<PluginStatus[] | undefined> | undefined;
+      const resolveCapabilityProvider = async (
+        capability: string,
+        requiredPrivilege: OfficialPrivilege,
+      ): Promise<string | undefined> => {
+        if (!options.throne) return undefined;
+        listedPluginsPromise ??= (async () => options.throne?.listPlugins?.())();
+        return findCapabilityPluginId(await listedPluginsPromise, capability, requiredPrivilege);
+      };
+      let marketProviderIdPromise: Promise<string | undefined> | undefined;
+      const getMarketProviderId = () =>
+        (marketProviderIdPromise ??= resolveCapabilityProvider(MARKET_CAPABILITY, "market"));
+      let evaluationProviderIdPromise: Promise<string | undefined> | undefined;
+      const getEvaluationProviderId = () =>
+        (evaluationProviderIdPromise ??= resolveCapabilityProvider(EVALUATION_CAPABILITY, "evaluation"));
       const overlayLayer = overlayViews?.isOverlayWebContents(invokeContext.webContentsId);
       const isEvalOverlay = overlayLayer === "evaluation-drawer";
       const managementMethod = pluginManagementRoutes.has(method) || method === "shell.listTools" || method === "shell.openTool";
-      const canManageMarket = () => !standalone && invokeContext.windowKind === "embedded" && isMarketPlugin &&
-        invokeContext.pluginId === MARKET_PLUGIN_ID && !overlayLayer && views.isVisibleWebContents(invokeContext.webContentsId);
-      const openHarness = method === "shell.openTool" &&
-        (isEvaluationPlugin || isEvalOverlay || invokeContext.pluginId === "hikoo.path-of-ai") &&
-        params.pluginId === "harness" && (standalone ? invokeContext.webContentsId === mainWindow.webContents.id
+      const canManageMarket = async (): Promise<boolean> => {
+        if (standalone || invokeContext.windowKind !== "embedded" || invokeContext.pluginId !== MARKET_PLUGIN_ID ||
+            overlayLayer || !views.isVisibleWebContents(invokeContext.webContentsId)) {
+          return false;
+        }
+        const marketProviderId = await getMarketProviderId();
+        return Boolean(marketProviderId && invokeContext.pluginId === marketProviderId &&
+          views.isVisibleWebContents(invokeContext.webContentsId));
+      };
+      const canOpenHarnessWindow = method === "shell.openTool" && params.pluginId === "harness" &&
+        (standalone ? invokeContext.webContentsId === mainWindow.webContents.id
           : (isEvalOverlay ? evaluationOpen : views.isVisibleWebContents(invokeContext.webContentsId)));
-      if (!hostRoute && !openHarness && !(managementMethod && canManageMarket()) &&
-          (method.startsWith("throne.") || method.startsWith("shell.")))
+      let openHarness = false;
+      if (canOpenHarnessWindow) {
+        if (isEvalOverlay || invokeContext.pluginId === "hikoo.path-of-ai") {
+          openHarness = true;
+        } else {
+          const evaluationProviderId = await getEvaluationProviderId();
+          openHarness = Boolean(evaluationProviderId && invokeContext.pluginId === evaluationProviderId) &&
+            (standalone ? invokeContext.webContentsId === mainWindow.webContents.id
+              : views.isVisibleWebContents(invokeContext.webContentsId));
+        }
+      }
+      if ((method.startsWith("throne.") || method.startsWith("shell.")) &&
+          !hostRoute && !openHarness && !(managementMethod && await canManageMarket()))
         throw forbidden("Host routing requires a host window.");
       if (expectedPage && options.throne) {
         const active = await pluginPage(options.throne, invokeContext.pluginId);
@@ -1276,7 +1305,7 @@ export async function launchSkyShell(
       if (hostRoute === "identityReferences") return loadIdentityReferences(options.throne, identityReferenceTarget(params));
       if (openHarness) return openTool(params);
       if (managementMethod) {
-        if (!canManageMarket() || !options.throne) throw forbidden("Plugin management requires the visible Market center.");
+        if (!(await canManageMarket()) || !options.throne) throw forbidden("Plugin management requires the visible Market center.");
         if (method === "shell.listTools") return listPluginTools(options.throne);
         if (method === "shell.openTool") return openTool(params);
         return managePlugin(method, params);
@@ -1289,17 +1318,23 @@ export async function launchSkyShell(
       if (method === "market.community.trust") {
         const pin = communityPinSchema.parse(params), revision = bookmarkRevision;
         const page = requestedMarketPage(method, pin);
+        const marketProviderId = await getMarketProviderId();
+        const isMarketPlugin = Boolean(marketProviderId && invokeContext.pluginId === marketProviderId);
         const visible = () => bookmarkRevision === revision && (isMarketPlugin
           ? standalone && invokeContext.webContentsId === mainWindow.webContents.id || views.isVisibleWebContents(invokeContext.webContentsId)
           : (page === "channel" || page === "harness") && canUseMarketPage(invokeContext, page));
         return reviewCommunityPublisher(pin, visible);
       }
-      if (isMarketScopedMethod(method) && !isMarketPlugin) {
-        const market = marketPageForPlugin(invokeContext, method, params);
-        if (!market || !expectedPage || !options.throne || !marketProviderId) throw forbidden("This document cannot invoke the market.");
-        return options.throne.call(marketProviderId, method, params, {
-          ...invokeContext, marketCaller: { page: market, document: expectedPage.documentId + ":" + bookmarkRevision },
-        });
+      if (isMarketScopedMethod(method)) {
+        const marketProviderId = await getMarketProviderId();
+        const isMarketPlugin = Boolean(marketProviderId && invokeContext.pluginId === marketProviderId);
+        if (!isMarketPlugin) {
+          const market = marketPageForPlugin(invokeContext, method, params);
+          if (!market || !expectedPage || !options.throne || !marketProviderId) throw forbidden("This document cannot invoke the market.");
+          return options.throne.call(marketProviderId, method, params, {
+            ...invokeContext, marketCaller: { page: market, document: expectedPage.documentId + ":" + bookmarkRevision },
+          });
+        }
       }
       if (options.throne) {
         const coreMethod = uiCoreMethod(method, invokeContext.pluginId);

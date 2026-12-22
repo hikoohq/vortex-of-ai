@@ -1248,7 +1248,7 @@ export class OpenResources {
       if (!options || !current()) return null;
       // A manual probe can run before the isolated profile has verifiable credentials.
       if (expectedFingerprint === null && (!options.entryPath || !options.environment?.configDir)) return null;
-      const update = await adapter.readQuotaOffline({ ...options, manual: true, generation,
+      const update = await adapter.readQuotaOffline({ ...options, manual: !auto, generation,
         ...(expectedFingerprint != null && { expectedFingerprint }) }).catch(() => null);
       if (expectedFingerprint !== null && (update?.accountFingerprint !== expectedFingerprint || (expectedFingerprint !== undefined &&
           await this.syncQuotaFingerprint(scope, scopeId) !== expectedFingerprint))) return null;
