@@ -1360,7 +1360,7 @@ describe("FeedbackView dual-track privacy notice, public Issue opt-in, and recei
       degraded: false,
     });
 
-    const { bridge } = makeFeedbackBridge({ locale: "zh-CN" });
+    const { bridge, submittedPayloads } = makeFeedbackBridge({ locale: "zh-CN" });
     try {
       await withFeedbackView(bridge, async ({ container, document, render }) => {
         g.Image = InstantImage;
@@ -1424,30 +1424,58 @@ describe("FeedbackView dual-track privacy notice, public Issue opt-in, and recei
         await act(async () => { await flushMicrotasks(6); });
         assert.equal(findPublicCheckbox(container).checked, true, "start-new must reset publishPublicIssue=true");
 
-        // Path 4 & 5: submit -> receipt resets publishPublicIssue=true, close+reopen stays true, and reset form stays true
+        // Path 4: uncheck before submit -> submitted payload is false -> receipt resets checkbox to true -> close+reopen stays true
         await act(async () => {
           (getReactProps(findTextarea(container))?.onChange as (e: { target: { value: string } }) => void)({
             target: { value: "提交后再关再开与点击继续提交新反馈都保持默认公开勾选。" },
           });
+          (getReactProps(findPublicCheckbox(container))?.onChange as (e: { target: { checked: boolean } }) => void)({
+            target: { checked: false },
+          });
           await flushMicrotasks();
         });
+        assert.equal(findPublicCheckbox(container).checked, false, "checkbox must be unchecked before submit");
+        await clickFeedbackButton(container, /^提交反馈$/);
+        await act(async () => { await flushMicrotasks(8); });
+        assert.equal(submittedPayloads.at(-1)?.publishPublicIssue, false, "submit must honor user uncheck");
+        assert.equal(findPublicCheckbox(container).checked, true, "submit success must reset publishPublicIssue=true");
+
+        // Path 5: uncheck while receipt is shown -> clicking 继续提交新反馈 resets checkbox to true
+        await act(async () => {
+          (getReactProps(findPublicCheckbox(container))?.onChange as (e: { target: { checked: boolean } }) => void)({
+            target: { checked: false },
+          });
+          await flushMicrotasks();
+        });
+        assert.equal(findPublicCheckbox(container).checked, false);
+        await clickFeedbackButton(container, /^继续提交新反馈$/);
+        await act(async () => { await flushMicrotasks(6); });
+        assert.equal(findPublicCheckbox(container).checked, true, "handleResetForm must reset publishPublicIssue=true");
+
+        // Submit again with uncheck, then close and reopen without clicking reset -> must stay true
+        await act(async () => {
+          (getReactProps(findTextarea(container))?.onChange as (e: { target: { value: string } }) => void)({
+            target: { value: "二次提交关闭再开同样默认勾选公开 Issue。" },
+          });
+          (getReactProps(findPublicCheckbox(container))?.onChange as (e: { target: { checked: boolean } }) => void)({
+            target: { checked: false },
+          });
+          await flushMicrotasks();
+        });
+        assert.equal(findPublicCheckbox(container).checked, false);
         await clickFeedbackButton(container, /^提交反馈$/);
         await act(async () => { await flushMicrotasks(8); });
         assert.equal(findPublicCheckbox(container).checked, true);
-
-        await clickFeedbackButton(container, /^继续提交新反馈$/);
-        await act(async () => { await flushMicrotasks(6); });
-        assert.equal(findPublicCheckbox(container).checked, true);
-
-        // Nullable capture prefill does not throw and shows degraded empty warning cleanly
+        await render({ variant: "modal", active: false });
         await render({
           variant: "modal",
           active: true,
+          lastOriginPageId: "catalog",
           prefill: { seq: 4, mode: "cross-page", payload: { originPageId: "catalog", capture: null } },
         });
         await act(async () => { await flushMicrotasks(6); });
         assert.match(container.textContent, /自动截图未捕获到画面/);
-        assert.equal(findPublicCheckbox(container).checked, true);
+        assert.equal(findPublicCheckbox(container).checked, true, "close+reopen after submit must remain publishPublicIssue=true");
       });
     } finally {
       if (hadImage) g.Image = prevImage;
@@ -1627,6 +1655,284 @@ describe("FeedbackView dual-track privacy notice, public Issue opt-in, and recei
       });
     } finally {
       i18n.set(prevLocale);
+    }
+  });
+
+  it("M1/M2 regressions: drops stale async pick/paste across draft epochs, keeps same-draft pick across hide/show, and restores paste after preview + fresh reopen", async () => {
+    const g = globalThis as Record<string, unknown>;
+    const hadImage = "Image" in g;
+    const prevImage = g.Image;
+    const hadFileReader = "FileReader" in g;
+    const prevFileReader = g.FileReader;
+    const deferredImages = new Map<string, Array<() => void>>();
+    const deferredReaders: Array<() => void> = [];
+
+    class ControlledImage {
+      naturalWidth = 10;
+      naturalHeight = 10;
+      onload?: () => void;
+      onerror?: () => void;
+      set src(url: string) {
+        const waiters = deferredImages.get(url);
+        if (waiters) {
+          waiters.push(() => this.onload?.());
+          return;
+        }
+        queueMicrotask(() => this.onload?.());
+      }
+    }
+
+    let deferFileReader = false;
+    class ControlledFileReader {
+      result: string | null = null;
+      onload?: () => void;
+      onerror?: () => void;
+      readAsDataURL(file: { name?: string }) {
+        const finish = () => {
+          this.result = pngAttachment(file.name ?? "pasted.png").dataUrl;
+          this.onload?.();
+        };
+        if (deferFileReader) deferredReaders.push(finish);
+        else queueMicrotask(finish);
+      }
+    }
+
+    const patchCanvas = (doc: FakeDom["document"]) => {
+      const origCreate = doc.createElement.bind(doc);
+      doc.createElement = ((tag: string) => {
+        if (tag.toLowerCase() === "canvas") {
+          return {
+            width: 0,
+            height: 0,
+            getContext: () => ({ drawImage() {}, fillRect() {} }),
+            toDataURL: () => `data:image/png;base64,${pixel.toString("base64")}`,
+          } as unknown as FakeElement;
+        }
+        return origCreate(tag);
+      }) as typeof doc.createElement;
+    };
+
+    const makeCapture = (originPageId: FeedbackDiagnostics["origin_page_id"], tag: string) => ({
+      capturedAt: "2026-12-23T01:00:00Z",
+      originPageId,
+      viewport: { width: 10, height: 10 },
+      shell: { dataUrl: `data:image/png;base64,${tag}`, width: 10, height: 10 },
+      embedded: null,
+      degraded: false,
+    });
+
+    const installPasteBus = () => {
+      const listeners = new Set<(event: unknown) => void>();
+      const win = g.window as {
+        addEventListener: (type: string, fn: (event: unknown) => void) => void;
+        removeEventListener: (type: string, fn: (event: unknown) => void) => void;
+      };
+      win.addEventListener = (type, fn) => {
+        if (type === "paste") listeners.add(fn);
+      };
+      win.removeEventListener = (type, fn) => {
+        if (type === "paste") listeners.delete(fn);
+      };
+      const dispatchPaste = (name: string) => {
+        let prevented = false;
+        const fakeFile = { name, type: "image/png", size: 64 };
+        const event = {
+          clipboardData: {
+            items: [{ kind: "file", type: "image/png", getAsFile: () => fakeFile }],
+          },
+          preventDefault: () => { prevented = true; },
+        };
+        for (const fn of [...listeners]) fn(event);
+        return prevented;
+      };
+      return { listeners, dispatchPaste };
+    };
+
+    try {
+      // 1) M1: late pickImages decode from Page A must not leak into Page B after start-new,
+      //    and late paste FileReader from Page A must not leak into fresh Page B draft.
+      const oldPicked = pngAttachment("old-a.png");
+      const oldPickedWaiters: Array<() => void> = [];
+      deferredImages.set(oldPicked.dataUrl, oldPickedWaiters);
+      const sameDraftPicked = pngAttachment("same-draft.png");
+      let nextPickResult = { images: [oldPicked], skipped: [] as string[] };
+      const { bridge, submittedPayloads } = makeFeedbackBridge({ locale: "zh-CN" });
+      const origInvoke = bridge.invoke;
+      bridge.invoke = async <T,>(channel: string, payload?: Record<string, unknown>) => {
+        if (channel === "shell.feedback.pickImages") return nextPickResult as T;
+        return origInvoke<T>(channel, payload);
+      };
+
+      await withFeedbackView(bridge, async ({ container, document, render }) => {
+        g.Image = ControlledImage;
+        g.FileReader = ControlledFileReader;
+        patchCanvas(document);
+        const { dispatchPaste } = installPasteBus();
+
+        await render({
+          variant: "modal",
+          active: true,
+          lastOriginPageId: "written-chat",
+          prefill: { seq: 1, mode: "cross-page", payload: { originPageId: "written-chat", capture: makeCapture("written-chat", "A1") } },
+        });
+        await act(async () => { await flushMicrotasks(8); });
+
+        // Type substantive draft on Page A, then trigger pickImages whose Image decode stays pending
+        await act(async () => {
+          (getReactProps(findTextarea(container))?.onChange as (e: { target: { value: string } }) => void)({
+            target: { value: "Page A 草稿内容，随后切到 Page B 另起新反馈。" },
+          });
+          await flushMicrotasks();
+        });
+        await clickFeedbackButton(container, /添加本地图片/);
+        await act(async () => { await flushMicrotasks(4); });
+        assert.equal(oldPickedWaiters.length, 1, "expected deferred Image decode for old-a.png");
+
+        // Close and reopen on Page B, click "另起新反馈"
+        await render({ variant: "modal", active: false });
+        await render({
+          variant: "modal",
+          active: true,
+          lastOriginPageId: "settings",
+          prefill: { seq: 2, mode: "cross-page", payload: { originPageId: "settings", capture: makeCapture("settings", "B1") } },
+        });
+        await act(async () => { await flushMicrotasks(8); });
+        await clickFeedbackButton(container, /^另起新反馈$/);
+        await act(async () => { await flushMicrotasks(8); });
+        assert.equal(container.findAll((el) => el.className.includes("hikoo-fb-shot-card")).length, 1);
+
+        // Now resolve deferred Page A pick decode -> must be dropped by draftEpochRef!
+        await act(async () => {
+          for (const wake of oldPickedWaiters) wake();
+          await flushMicrotasks(8);
+        });
+        assert.equal(
+          container.findAll((el) => el.className.includes("hikoo-fb-shot-card")).length,
+          1,
+          "late pickImages decode from prior draft must not leak into new feedback",
+        );
+
+        // Also verify late clipboard paste FileReader is dropped across fresh cross-page reopen
+        deferFileReader = true;
+        await act(async () => {
+          assert.equal(dispatchPaste("prior-paste.png"), true);
+          await flushMicrotasks(4);
+        });
+        assert.equal(deferredReaders.length, 1);
+
+        // Fresh cross-page reopen (Page B only has 1 unmodified auto-capture)
+        await render({ variant: "modal", active: false });
+        await render({
+          variant: "modal",
+          active: true,
+          lastOriginPageId: "market",
+          prefill: { seq: 3, mode: "cross-page", payload: { originPageId: "market", capture: makeCapture("market", "C1") } },
+        });
+        await act(async () => { await flushMicrotasks(8); });
+
+        // Resolve stale paste from Page B -> must be discarded!
+        await act(async () => {
+          for (const wake of deferredReaders.splice(0)) wake();
+          await flushMicrotasks(8);
+        });
+        const namesAfterLatePaste = container
+          .findAll((el) => el.className.includes("hikoo-fb-shot-name"))
+          .map((el) => el.textContent);
+        assert.equal(namesAfterLatePaste.length, 1, "stale async paste must not contaminate fresh draft");
+        assert.ok(!namesAfterLatePaste.some((n) => n.includes("prior-paste.png")));
+
+        // Verify submit payload contains only the current draft's screenshot (zero old-a / prior-paste)
+        await act(async () => {
+          (getReactProps(findTextarea(container))?.onChange as (e: { target: { value: string } }) => void)({
+            target: { value: "验证提交载荷绝不夹带旧草稿延迟图片。" },
+          });
+          await flushMicrotasks();
+        });
+        await clickFeedbackButton(container, /^提交反馈$/);
+        await act(async () => { await flushMicrotasks(8); });
+        assert.equal(submittedPayloads.at(-1)?.attachments.length, 1);
+        assert.ok(!submittedPayloads.at(-1)?.attachments.some((a) => a.name === "old-a.png" || a.name === "prior-paste.png"));
+
+        // Same-draft hide + restore while pickImages is in flight must STILL accept the image
+        const sameWaiters: Array<() => void> = [];
+        deferredImages.set(sameDraftPicked.dataUrl, sameWaiters);
+        nextPickResult = { images: [sameDraftPicked], skipped: [] };
+        await render({
+          variant: "modal",
+          active: true,
+          lastOriginPageId: "settings",
+          prefill: { seq: 4, mode: "cross-page", payload: { originPageId: "settings", capture: makeCapture("settings", "D1") } },
+        });
+        await act(async () => { await flushMicrotasks(8); });
+        await clickFeedbackButton(container, /添加本地图片/);
+        await act(async () => { await flushMicrotasks(4); });
+        await render({ variant: "modal", active: false });
+        await render({ variant: "modal", active: true });
+        await act(async () => {
+          for (const wake of sameWaiters) wake();
+          await flushMicrotasks(8);
+        });
+        assert.equal(
+          container.findAll((el) => el.className.includes("hikoo-fb-shot-card")).length,
+          2,
+          "hiding and restoring the same draft must still accept its in-flight picked image",
+        );
+      });
+
+      // 2) M2: opening screenshot preview, externally hiding, and fresh reopening must clear stale
+      //    previewTargetId/lastPreviewRef and keep window paste listener active.
+      deferFileReader = false;
+      const { bridge: m2Bridge } = makeFeedbackBridge({ locale: "zh-CN" });
+      await withFeedbackView(m2Bridge, async ({ container, document, render }) => {
+        g.Image = ControlledImage;
+        g.FileReader = ControlledFileReader;
+        patchCanvas(document);
+        const { listeners, dispatchPaste } = installPasteBus();
+
+        await render({
+          variant: "modal",
+          active: true,
+          lastOriginPageId: "written-chat",
+          prefill: { seq: 11, mode: "cross-page", payload: { originPageId: "written-chat", capture: makeCapture("written-chat", "M2_A") } },
+        });
+        await act(async () => { await flushMicrotasks(8); });
+        assert.equal(listeners.size, 1, "paste listener should be active initially");
+
+        // Open screenshot preview -> paste listener pauses while preview sub-modal is open
+        await clickFeedbackButton(container, /^预览$/);
+        await act(async () => { await flushMicrotasks(4); });
+        assert.equal(listeners.size, 0, "paste listener pauses while preview modal is open");
+
+        // Externally hide popup and fresh-reopen from another page
+        await render({ variant: "modal", active: false });
+        await render({
+          variant: "modal",
+          active: true,
+          lastOriginPageId: "market",
+          prefill: { seq: 12, mode: "cross-page", payload: { originPageId: "market", capture: makeCapture("market", "M2_B") } },
+        });
+        await act(async () => { await flushMicrotasks(8); });
+
+        // Preview must be closed, paste listener must be restored, and pasting appends a 2nd screenshot
+        assert.equal(listeners.size, 1, "paste listener must rebind after fresh reopen clears previewTargetId");
+        assert.equal(document.body.findAll((el) => el.className.includes("hikoo-fb-preview-img")).length, 0);
+        await act(async () => {
+          assert.equal(dispatchPaste("fresh-paste.png"), true);
+          await flushMicrotasks(8);
+        });
+        assert.equal(
+          container.findAll((el) => el.className.includes("hikoo-fb-shot-card")).length,
+          2,
+          "clipboard paste must append screenshot after preview + fresh reopen",
+        );
+      });
+    } finally {
+      deferredImages.clear();
+      deferredReaders.length = 0;
+      if (hadImage) g.Image = prevImage;
+      else delete g.Image;
+      if (hadFileReader) g.FileReader = prevFileReader;
+      else delete g.FileReader;
     }
   });
 });

@@ -1,4 +1,3 @@
-import { existsSync } from "node:fs";
 import { createRequire } from "node:module";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -6,8 +5,6 @@ import { build } from "esbuild";
 
 const root = fileURLToPath(new URL("../", import.meta.url));
 const outDir = join(root, "desktop", "ui");
-const quickFeedbackJs = join(root, "desktop", "ui-src", "quick-feedback-main.tsx");
-const quickFeedbackCss = join(root, "desktop", "ui-src", "quick-feedback.css");
 const require = createRequire(import.meta.url);
 
 const dedupeReactPlugin = {
@@ -60,6 +57,11 @@ const builds = [
     outfile: join(outDir, "terminal-drawer.js"),
   }),
   build({
+    ...sharedJsOptions,
+    entryPoints: [join(root, "desktop", "ui-src", "quick-feedback-main.tsx")],
+    outfile: join(outDir, "quick-feedback.js"),
+  }),
+  build({
     ...sharedCssOptions,
     entryPoints: [join(root, "desktop", "ui-src", "styles.css")],
     outfile: join(outDir, "styles.css"),
@@ -74,19 +76,10 @@ const builds = [
     entryPoints: [join(root, "desktop", "ui-src", "terminal-drawer.css")],
     outfile: join(outDir, "terminal-drawer.css"),
   }),
-];
-if (existsSync(quickFeedbackJs)) {
-  builds.push(build({
-    ...sharedJsOptions,
-    entryPoints: [quickFeedbackJs],
-    outfile: join(outDir, "quick-feedback.js"),
-  }));
-}
-if (existsSync(quickFeedbackCss)) {
-  builds.push(build({
+  build({
     ...sharedCssOptions,
-    entryPoints: [quickFeedbackCss],
+    entryPoints: [join(root, "desktop", "ui-src", "quick-feedback.css")],
     outfile: join(outDir, "quick-feedback.css"),
-  }));
-}
+  }),
+];
 await Promise.all(builds);

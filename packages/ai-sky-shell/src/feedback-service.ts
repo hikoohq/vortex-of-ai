@@ -20,6 +20,7 @@ const OFFICIAL_FEEDBACK_API_URL = "https://hikoohq.com";
 const hostCaller = { callerKind: "host", callerId: "host", windowKind: "host" } as const;
 const maxAttachmentBytes = 5 * 1024 * 1024;
 const maxAttachments = 4;
+const maxDiagnosticsPreviews = 8;
 const timeoutMs = 15_000;
 const attachmentExtensions = { "image/png": "png", "image/jpeg": "jpg", "image/webp": "webp" } as const;
 type ImageMime = FeedbackAttachmentInput["mimeType"];
@@ -356,7 +357,7 @@ function feedbackResult({ status, payload, retryAfter }: FeedbackHttpResponse): 
 
 export class FeedbackService {
   private lastExportedPath?: string;
-  private preview?: FeedbackDiagnostics;
+  private readonly previews: FeedbackDiagnostics[] = [];
 
   constructor(private readonly options: {
     appVersion: string;
@@ -409,16 +410,21 @@ export class FeedbackService {
       collected_at: new Date().toISOString(),
       ...(recentShellEvents.length ? { recent_shell_events: recentShellEvents } : {}),
     };
-    if (cachePreview) this.preview = diagnostics;
+    if (cachePreview) {
+      this.previews.unshift(diagnostics);
+      if (this.previews.length > maxDiagnosticsPreviews) this.previews.pop();
+    }
     return diagnostics;
   }
 
   private diagnosticsFor(feedback: FeedbackRequest): FeedbackDiagnostics | undefined {
     if (!feedback.includeDiagnostics) return;
     const { diagnostics, originPageId } = feedback;
-    const preview = this.preview;
-    if (preview && diagnostics && preview.collected_at === diagnostics.collected_at &&
-        preview.origin_page_id === diagnostics.origin_page_id && preview.origin_page_id === originPageId) return preview;
+    if (diagnostics?.origin_page_id === originPageId) {
+      const preview = this.previews.find(entry =>
+        entry.collected_at === diagnostics.collected_at && entry.origin_page_id === originPageId);
+      if (preview) return preview;
+    }
     throw invalidArgument("Refresh the feedback diagnostics preview and try again.");
   }
 

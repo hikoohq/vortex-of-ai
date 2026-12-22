@@ -1066,7 +1066,6 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
       warnUnavailable();
       return;
     }
-    recapturePendingRef.current = false;
     feedbackOrbBusyRef.current = true;
     setFeedbackOrbCapturing(true);
     try {

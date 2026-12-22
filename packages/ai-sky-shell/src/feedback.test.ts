@@ -6,7 +6,7 @@ import { homedir, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
 import type { BrowserWindow } from "electron";
-import { DEFAULT_UI_PREFERENCES, type FeedbackSubmitRequest } from "@hikoo-core/ai-law-contracts";
+import { DEFAULT_UI_PREFERENCES, type FeedbackDiagnostics, type FeedbackSubmitRequest } from "@hikoo-core/ai-law-contracts";
 import {
   extractRecentShellEvents, FeedbackService, resolveFeedbackEndpoint, sanitizeFeedbackLogLine,
   validatePublicIssueUrl,
@@ -65,6 +65,37 @@ function readStoreZip(zip: Buffer) {
   }
   return files;
 }
+
+test("feedback retains the eight most recent diagnostics previews across overlapping requests", async t => {
+  t.mock.timers.enable({ apis: ["Date"], now: 0 });
+  const root = await mkdtemp(join(tmpdir(), "hikoo-feedback-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const filePath = join(root, "feedback.zip");
+  const service = new FeedbackService({ appVersion: "0.0.0", getPreferences: () => DEFAULT_UI_PREFERENCES,
+    window: {} as BrowserWindow, getShellLogPath: () => join(root, "shell.log"),
+    dialog: { showOpenDialog: async () => ({ canceled: true, filePaths: [] }), showSaveDialog: async () => ({ canceled: false, filePath }) },
+    shell: { showItemInFolder() {} } });
+  const request = (diagnostics: FeedbackDiagnostics): FeedbackSubmitRequest =>
+    ({ ...draft, originPageId: diagnostics.origin_page_id, includeDiagnostics: true, diagnostics });
+
+  const oldest = await service.collectFeedbackDiagnostics("market");
+  t.mock.timers.tick(1);
+  const pageAndOverlay = await Promise.all([
+    service.collectFeedbackDiagnostics("settings"),
+    service.collectFeedbackDiagnostics("market"),
+  ]);
+  for (let index = 0; index < 6; index++) {
+    t.mock.timers.tick(1);
+    await service.collectFeedbackDiagnostics("market");
+  }
+
+  await assert.rejects(service.exportFeedbackBundle(request(oldest)), { code: "INVALID_ARGUMENT" });
+  for (const preview of pageAndOverlay) {
+    assert.deepEqual(await service.exportFeedbackBundle(request(preview)), { canceled: false, filePath });
+    const files = readStoreZip(await readFile(filePath));
+    assert.deepEqual(JSON.parse(files.get("diagnostics.json")!.toString()), preview);
+  }
+});
 
 test("feedback shares the confirmed preview between loopback POST and ZIP export", async t => {
   let received: { request: IncomingMessage; body: string } | undefined;

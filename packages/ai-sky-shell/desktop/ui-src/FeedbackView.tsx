@@ -314,6 +314,7 @@ export function FeedbackView({
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
+      lastPreviewRef.current = null;
     };
   }, []);
 
@@ -575,6 +576,9 @@ export function FeedbackView({
     setCategory("bug");
     attachmentsRef.current = [];
     setAttachments([]);
+    setMosaicTargetId(null);
+    setPreviewTargetId(null);
+    lastPreviewRef.current = null;
     setSubmitSuccess(null);
     setSubmittedPublicOptIn(false);
     setExportSuccess(null);
@@ -615,9 +619,15 @@ export function FeedbackView({
     setShotNotice,
   ]);
 
+  const mosaicTarget = mosaicTargetId ? attachments.find((item) => item.id === mosaicTargetId) ?? null : null;
+  const previewTarget = previewTargetId ? attachments.find((item) => item.id === previewTargetId) ?? null : null;
+  if (previewTarget) lastPreviewRef.current = previewTarget;
+  const displayPreview = previewTarget ?? lastPreviewRef.current;
+  const subModalOpen = Boolean(mosaicTarget || previewTarget);
+
   // Page-level clipboard paste (⌘V / Ctrl+V) for screenshots.
   useEffect(() => {
-    if (!active || mosaicTargetId || previewTargetId) return;
+    if (!active || subModalOpen) return;
     const onPaste = (event: ClipboardEvent) => {
       const items = event.clipboardData?.items;
       if (!items) return;
@@ -631,14 +641,17 @@ export function FeedbackView({
       if (!imageFiles.length) return;
       event.preventDefault();
 
+      const pasteEpoch = draftEpochRef.current;
       void (async () => {
         const added: FeedbackAttachmentItem[] = [];
         let invalidCount = 0;
         for (const file of imageFiles) {
           const item = await fileToFeedbackAttachment(file, makeId());
+          if (!mountedRef.current || pasteEpoch !== draftEpochRef.current) return;
           if (item) added.push(item);
           else invalidCount += 1;
         }
+        if (!mountedRef.current || pasteEpoch !== draftEpochRef.current) return;
         if (added.length) {
           const { trimmed } = appendShotsToDraft(added);
           setShotNotice(
@@ -655,7 +668,7 @@ export function FeedbackView({
     };
     window.addEventListener("paste", onPaste);
     return () => window.removeEventListener("paste", onPaste);
-  }, [active, mosaicTargetId, previewTargetId, appendShotsToDraft, setShotNotice]);
+  }, [active, subModalOpen, appendShotsToDraft, setShotNotice]);
 
   const originOptions = useMemo<SelectOptionItem[]>(
     () => [
@@ -769,13 +782,14 @@ export function FeedbackView({
       setShotNotice(tr("sky.feedback.shotLimitWarn", "最多只能附带 4 张截图，请先移除部分附件后再添加。"));
       return;
     }
+    const pickEpoch = draftEpochRef.current;
     try {
       const picked = await bridge.invoke<FeedbackPickImagesResult>("shell.feedback.pickImages", {});
-      if (!mountedRef.current || !picked) return;
+      if (!mountedRef.current || pickEpoch !== draftEpochRef.current || !picked) return;
       const room = MAX_FEEDBACK_ATTACHMENTS - attachmentsRef.current.length;
       const toAdd = picked.images.slice(0, Math.max(0, room));
       const measured = await Promise.all(toAdd.map((item) => measureAttachment(item, makeId())));
-      if (!mountedRef.current) return;
+      if (!mountedRef.current || pickEpoch !== draftEpochRef.current) return;
       if (measured.length) {
         appendShotsToDraft(measured);
       }
@@ -787,6 +801,7 @@ export function FeedbackView({
         setShotNotice("");
       }
     } catch (error) {
+      if (!mountedRef.current || pickEpoch !== draftEpochRef.current) return;
       setShotNotice(formatVortexError(error));
     }
   };
@@ -834,6 +849,9 @@ export function FeedbackView({
           setDescription("");
           attachmentsRef.current = [];
           setAttachments([]);
+          setMosaicTargetId(null);
+          setPreviewTargetId(null);
+          lastPreviewRef.current = null;
           setPublishPublicIssue(true);
           setCaptureWarnState(null);
           setShotNotice("");
@@ -948,6 +966,9 @@ export function FeedbackView({
     setContact("");
     attachmentsRef.current = [];
     setAttachments([]);
+    setMosaicTargetId(null);
+    setPreviewTargetId(null);
+    lastPreviewRef.current = null;
     setPublishPublicIssue(true);
     setCaptureWarnState(null);
     setShotNotice("");
@@ -978,6 +999,9 @@ export function FeedbackView({
     const nextShots = incoming.shot ? [incoming.shot] : [];
     attachmentsRef.current = nextShots;
     setAttachments(nextShots);
+    setMosaicTargetId(null);
+    setPreviewTargetId(null);
+    lastPreviewRef.current = null;
     setPublishPublicIssue(true);
     setShotNotice("");
     setSubmitSuccess(null);
@@ -1011,10 +1035,6 @@ export function FeedbackView({
     }
   };
 
-  const mosaicTarget = mosaicTargetId ? attachments.find((item) => item.id === mosaicTargetId) ?? null : null;
-  const previewTarget = previewTargetId ? attachments.find((item) => item.id === previewTargetId) ?? null : null;
-  if (previewTarget) lastPreviewRef.current = previewTarget;
-  const displayPreview = previewTarget ?? lastPreviewRef.current;
   const isOnline = Boolean(endpointStatus?.configured);
   const shotsAtLimit = attachments.length >= MAX_FEEDBACK_ATTACHMENTS;
   const diagJsonText = useMemo(
@@ -1749,6 +1769,9 @@ export function FeedbackView({
       <LightDialog
         open={Boolean(previewTarget)}
         onClose={() => setPreviewTargetId(null)}
+        onExited={() => {
+          lastPreviewRef.current = null;
+        }}
         size="lg"
         title={displayPreview?.name ?? tr("sky.feedback.shotPreviewBtn", "预览")}
         className="hikoo-fb-dialog"
