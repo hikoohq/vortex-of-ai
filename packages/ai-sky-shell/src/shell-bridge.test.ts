@@ -1126,4 +1126,63 @@ test("ordinary plugin RPCs skip listPlugins while market/evaluation routes resol
   await assert.rejects(written.invoke("throne.plugins.inventory"), { code: "FORBIDDEN" });
   await assert.rejects(written.invoke("groups.list"), { code: "FAILED_PRECONDITION" });
   assert.equal(listPluginsSpy.mock.callCount() - beforeStale, 0);
+
+  // 4. Unauthorized/hidden market.community.trust rejects FORBIDDEN even on malformed pin params (S-6).
+  await assert.rejects(hand.invoke("market.community.trust", { bad: true }), { code: "FORBIDDEN" });
+});
+
+test("hot-updating a plugin while market provider lookup is in flight rejects the first call with FAILED_PRECONDITION and 0 delegations", async t => {
+  const f = await fixture(t, { withEvaluationOverlays: true });
+  setEnv(t, "HIKOO_DISABLE_UPDATE_CHECK", "1");
+  const handId = "hikoo.hand-of-ai";
+  let handVersion = "1.0.0";
+  const delegatedCalls: Array<{ id: string; method: string }> = [];
+  const baseListPlugins = f.throne.listPlugins;
+  const gate = { entered: () => {}, release: () => {} };
+  let gateNextList = false;
+
+  Object.assign(f.throne, {
+    getPluginManifest: (id: string) => ({
+      id,
+      name: id,
+      version: id === handId ? handVersion : "1.0.0",
+      ui: { entry: "ui/index.html" },
+    }),
+    listPlugins: async () => {
+      if (gateNextList) {
+        gateNextList = false;
+        gate.entered();
+        await new Promise<void>(resolve => { gate.release = resolve; });
+      }
+      return baseListPlugins();
+    },
+    call: async (id: string, method: string) => {
+      delegatedCalls.push({ id, method });
+      return { ok: true };
+    },
+  });
+
+  const shell = await launchSkyShell({
+    entry,
+    electron: f.electron,
+    throne: f.throne,
+    userDataDir: f.root,
+    staticRootDir: join(f.root, "ui"),
+  });
+  t.after(() => shell.close());
+  const host = f.bridge(f.asWindow(shell.window));
+  const hand = await f.mount(shell, handId);
+  await host.invoke("shell.setBookmarkPage", { pageId: "plugin-hikoo-hand-of-ai" });
+
+  // Pause listPlugins during the first market.list call, hot-update Hand v1 -> v2, then resume.
+  const entered = new Promise<void>(resolve => { gate.entered = resolve; });
+  gateNextList = true;
+  const firstCall = hand.invoke("market.list", { types: ["skill"] });
+  await entered;
+  handVersion = "2.0.0";
+  shell.emitEvent("throne.plugin.updated", { pluginId: handId });
+  gate.release();
+
+  await assert.rejects(firstCall, { code: "FAILED_PRECONDITION" });
+  assert.deepEqual(delegatedCalls, []);
 });

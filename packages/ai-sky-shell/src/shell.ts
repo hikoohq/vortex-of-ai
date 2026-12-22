@@ -1292,6 +1292,9 @@ export async function launchSkyShell(
       if ((method.startsWith("throne.") || method.startsWith("shell.")) &&
           !hostRoute && !openHarness && !(managementMethod && await canManageMarket()))
         throw forbidden("Host routing requires a host window.");
+      const needsMarketProvider = !hostRoute && !openHarness && !managementMethod && !marketPluginRoute &&
+        (method === "market.community.trust" || isMarketScopedMethod(method));
+      const marketProviderId = needsMarketProvider ? await getMarketProviderId() : undefined;
       if (expectedPage && options.throne) {
         const active = await pluginPage(options.throne, invokeContext.pluginId);
         if (active?.mountKey !== expectedPage.mountKey) {
@@ -1316,17 +1319,17 @@ export async function launchSkyShell(
           pages.get(invokeContext.webContentsId) === expectedPage && canUseMarketPage(invokeContext, page));
       }
       if (method === "market.community.trust") {
-        const pin = communityPinSchema.parse(params), revision = bookmarkRevision;
-        const page = requestedMarketPage(method, pin);
-        const marketProviderId = await getMarketProviderId();
+        const revision = bookmarkRevision;
+        const page = requestedMarketPage(method, params);
         const isMarketPlugin = Boolean(marketProviderId && invokeContext.pluginId === marketProviderId);
         const visible = () => bookmarkRevision === revision && (isMarketPlugin
           ? standalone && invokeContext.webContentsId === mainWindow.webContents.id || views.isVisibleWebContents(invokeContext.webContentsId)
           : (page === "channel" || page === "harness") && canUseMarketPage(invokeContext, page));
+        if (!visible()) throw forbidden("This window cannot review a community publisher.");
+        const pin = communityPinSchema.parse(params);
         return reviewCommunityPublisher(pin, visible);
       }
       if (isMarketScopedMethod(method)) {
-        const marketProviderId = await getMarketProviderId();
         const isMarketPlugin = Boolean(marketProviderId && invokeContext.pluginId === marketProviderId);
         if (!isMarketPlugin) {
           const market = marketPageForPlugin(invokeContext, method, params);
