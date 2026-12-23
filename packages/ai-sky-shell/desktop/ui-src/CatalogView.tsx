@@ -70,6 +70,7 @@ interface CatalogTileItem {
   installed: boolean;
   comingSoon: boolean;
   badge?: string;
+  badgeAria?: string;
   canStandalone: boolean;
   standaloneTarget?: string;
 }
@@ -177,8 +178,16 @@ export function CatalogView({
           (!tool?.modes || tool.modes.includes("standalone")),
       );
       let badge: string | undefined;
-      if (slot.pageId === "market" && pluginErrorCount > 0) badge = "!";
-      else if (slot.kind === "builtin-cli-workbench" && cliRunningCount > 0) badge = String(cliRunningCount);
+      let badgeAria: string | undefined;
+      if (slot.pageId === "market" && pluginErrorCount > 0) {
+        badge = "!";
+        badgeAria = tr("sky.catalog.needsAttention", "有异常需要处理");
+      } else if (slot.pageId === "written-chat" && cliRunningCount > 0) {
+        badge = String(cliRunningCount);
+        badgeAria = tr("sky.catalog.cliRunningBadgeAria", "{count} 个 CLI 窗格运行中", {
+          count: cliRunningCount,
+        });
+      }
       const baseDesc = slotDescription(slot);
       return {
         slot,
@@ -200,6 +209,7 @@ export function CatalogView({
         installed,
         comingSoon,
         badge,
+        badgeAria,
         canStandalone,
         standaloneTarget: slot.standaloneTarget,
       };
@@ -507,7 +517,10 @@ export function CatalogView({
                       )}
                     </span>
                     {!item.comingSoon && item.badge && (
-                      <span className="hikoo-codex-badge" aria-label={tr("sky.catalog.needsAttention", "有异常需要处理")}>
+                      <span
+                        className="hikoo-codex-badge"
+                        aria-label={item.badgeAria ?? tr("sky.catalog.needsAttention", "有异常需要处理")}
+                      >
                         {item.badge}
                       </span>
                     )}

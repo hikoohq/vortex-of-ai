@@ -381,10 +381,10 @@ export function buildCliTerminalSelectOptions(input: {
   if (!canTui) return [];
   const opts: SelectOptionItem[] = [];
   const workbenchOption: SelectOptionItem = embeddedSupported
-    ? { value: "cli-workbench", label: tr("shared.launch.terminalWorkbench", "内置 CLI 工作台（推荐）") }
+    ? { value: "cli-workbench", label: tr("shared.launch.terminalWorkbench", "内置 CLI 组（主工作台，推荐）") }
     : {
         value: "cli-workbench",
-        label: tr("shared.launch.terminalWorkbenchUnsupported", "内置 CLI 工作台（Windows 暂不支持）"),
+        label: tr("shared.launch.terminalWorkbenchUnsupported", "内置 CLI 组（Windows 暂不支持）"),
         disabled: true,
       };
   const externalOpts: SelectOptionItem[] = [];

@@ -5,6 +5,8 @@ import {
   XTERM_MIN_COLS,
   XTERM_MIN_ROWS,
   fitXtermLocal,
+  matchTerminalHostShortcut,
+  type TerminalHostShortcutAction,
   type TerminalResizeDims,
 } from "./cli-workbench-model.js";
 import {
@@ -13,7 +15,8 @@ import {
   clampTerminalFontSize,
 } from "./terminal-themes.js";
 
-export { XTERM_MIN_COLS, XTERM_MIN_ROWS, fitXtermLocal };
+export { XTERM_MIN_COLS, XTERM_MIN_ROWS, fitXtermLocal, matchTerminalHostShortcut };
+export type { TerminalHostShortcutAction };
 export type XtermDimensions = TerminalResizeDims;
 export const XTERM_FIT_DEBOUNCE_MS = 65;
 export const XTERM_RESIZE_SETTLE_MS = 280;
@@ -31,11 +34,14 @@ export interface CreateXtermOptions {
   host: HTMLDivElement;
   fontSize: number;
   theme: ITheme;
+  scrollback?: number;
+  cursorBlink?: boolean;
   getFontSize(): number;
   onFontSizeChange(size: number): void;
   onData(data: string): void;
   onOpenExternalUrl?(url: string): void;
   onCloseShortcut?(): void;
+  onHostShortcut?(action: TerminalHostShortcutAction): boolean;
 }
 
 export function createXtermInstance(options: CreateXtermOptions): MountedXterm {
@@ -43,22 +49,30 @@ export function createXtermInstance(options: CreateXtermOptions): MountedXterm {
     host,
     fontSize,
     theme,
+    scrollback,
+    cursorBlink = true,
     getFontSize,
     onFontSizeChange,
     onData,
     onOpenExternalUrl,
     onCloseShortcut,
+    onHostShortcut,
   } = options;
+
+  const resolvedScrollback =
+    typeof scrollback === "number" && Number.isFinite(scrollback) && scrollback >= 100
+      ? Math.trunc(scrollback)
+      : 5000;
 
   const term = new Terminal({
     allowProposedApi: false,
-    cursorBlink: true,
+    cursorBlink,
     cursorStyle: "bar",
     cursorWidth: 2,
     fontFamily: TERMINAL_FONT_FAMILY,
     fontSize: clampTerminalFontSize(fontSize),
     lineHeight: 1.24,
-    scrollback: 5000,
+    scrollback: resolvedScrollback,
     smoothScrollDuration: 0,
     macOptionIsMeta: true,
     macOptionClickForcesSelection: true,
@@ -77,6 +91,11 @@ export function createXtermInstance(options: CreateXtermOptions): MountedXterm {
 
   term.attachCustomKeyEventHandler((event) => {
     if (event.type !== "keydown") return true;
+    const hostAction = onHostShortcut ? matchTerminalHostShortcut(event) : null;
+    if (hostAction && onHostShortcut?.(hostAction)) {
+      event.preventDefault();
+      return false;
+    }
     const isMacMod = event.metaKey && !event.ctrlKey && !event.altKey;
     const isCtrlShift = event.ctrlKey && event.shiftKey && !event.metaKey && !event.altKey;
     const key = event.key.toLowerCase();

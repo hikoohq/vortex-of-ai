@@ -4,10 +4,11 @@ import { homedir } from "node:os";
 import { basename, delimiter, dirname, join } from "node:path";
 import { test } from "node:test";
 import { DETAIL_CODES, timeoutError, type HarnessInstallationCapabilityOverride, type HarnessLocationOptions, type HarnessOpenDesktopOptions,
-  type HarnessOpenDesktopResult, type HarnessRecoverOptions, type TerminalOpenOptions } from "@hikoo-core/ai-law-contracts";
-import { createWorkspace, harnessPath, readGroup, workspacePaths, worktreePath, writeGroup, writeResource } from "@hikoo-core/ai-scroll-spec";
+  type HarnessOpenDesktopResult, type HarnessRecoverOptions, type TerminalExitEvent, type TerminalOpenOptions } from "@hikoo-core/ai-law-contracts";
+import { createWorkspace, harnessPath, probeWorkspaceSandbox, readGroup, workspacePaths, worktreePath, writeGroup, writeResource } from "@hikoo-core/ai-scroll-spec";
 import { quitMacApp, runProcess } from "@hikoo-core/ai-tide-core";
 import { writeLauncher } from "../locations.js";
+import { NetworkService } from "../network-service.js";
 import { PtyManager } from "../pty-manager.js";
 import { TerminalService } from "../terminal-service.js";
 import { WorkspaceLocations } from "../workspace-locations.js";
@@ -15,6 +16,8 @@ import { isLegacyMiniMaxNativeLocation } from "../session-helpers.js";
 import { buildWindowsExternalLaunch, discoverTerminalApps, openExternalTui, terminalAppsResult } from "../terminal-apps.js";
 import { sandbox, setTestEnv, temporaryDirectory } from "./daemon-fixture.js";
 import { host, library, owner, setupSessions } from "./session-fixture.js";
+
+const writtenUi = { callerKind: "ui", callerId: "hikoo.as-ai-has-written", windowKind: "embedded" } as const;
 
 test("workbench shell uses the validated directory and base engine name", { skip: process.platform === "win32" }, async t => {
   const f = await setupSessions(t, undefined, undefined, "fake-cli");
@@ -37,6 +40,84 @@ test("workbench shell uses the validated directory and base engine name", { skip
   assert.deepEqual({ cwd, kind, title, meta, focus }, {
     cwd: f.workspace, kind: "shell", title: "Local CLI", meta: { workbench: true, identityName: "Local CLI" }, focus: false,
   });
+});
+
+test("workbench launches accept pane IDs without allowing UI access to dock launches or migration", { skip: process.platform === "win32" }, async t => {
+  const f = await setupSessions(t, undefined, undefined, "fake-cli");
+  const open = t.mock.method(PtyManager.prototype, "open", async () => ({ terminalId: "pane-terminal" }));
+  const rpc = (method: string, input: Record<string, unknown>) => f.core(method, input, writtenUi);
+  const pane = { cliGroupId: "group-1", cliPaneId: "pane-1" };
+  const options = { surface: "workbench", cwd: f.workspace, ...pane };
+  for (const extra of [{ command: "shell" }, { args: [] }, { env: {} }, { focus: true }, { cliPaneId: "invalid/id" }]) {
+    await assert.rejects(rpc("terminal.open", { ...options, ...extra }), { code: "INVALID_ARGUMENT" });
+  }
+  await assert.rejects(rpc("terminal.open", { cwd: f.workspace }), { code: "INVALID_ARGUMENT" });
+  assert.equal(open.mock.callCount(), 0);
+  await rpc("terminal.open", options);
+  const shell = open.mock.calls[0].arguments[0];
+  assert.equal(shell?.kind, "shell");
+  assert.equal(shell?.focus, false);
+  assert.deepEqual(shell?.meta, { workbench: true, ...pane });
+
+  await writeResource(f.home, "harness", "local", { name: "Local CLI", targetId: f.adapter.targetId, entryPath: f.entryPath });
+  await f.confirm();
+  await rpc("sessions.openTui", { ...options, harness: "local" });
+  const tui = open.mock.calls[1].arguments[0];
+  assert.equal(tui?.kind, "tui");
+  assert.equal(tui?.meta?.cliGroupId, pane.cliGroupId);
+  assert.equal(tui?.meta?.cliPaneId, pane.cliPaneId);
+  assert.equal(tui?.meta?.workbench, true);
+
+  t.mock.method(PtyManager.prototype, "info", (terminalId: string) =>
+    terminalId === "inline" ? { cwd: f.workspace, meta: { inline: true } } : undefined);
+  await assert.rejects(rpc("terminal.openExternal", { terminalId: "inline" }), { code: "FORBIDDEN" });
+  await assert.rejects(rpc("terminal.openExternal", { terminalId: "missing" }), { code: "NOT_FOUND" });
+});
+
+test("isolated shells apply the workspace launcher and release resources on exit and launch failure", { skip: process.platform === "win32" }, async t => {
+  const f = await setupSessions(t, undefined, undefined, "fake-cli");
+  const unregistered = join(f.root, "other");
+  await mkdir(unregistered);
+  const release = t.mock.fn(async () => {});
+  const proxy = t.mock.method(NetworkService.prototype, "openHarnessProxy", async () => ({
+    url: "http://127.0.0.1:1", localPortMode: "all-local", egressMode: "proxy-routed", release,
+  }));
+  let notifyExit: ((event: TerminalExitEvent) => void) | undefined, fail = false;
+  const open = t.mock.method(PtyManager.prototype, "open", async (_options: TerminalOpenOptions, onExit: typeof notifyExit) => {
+    notifyExit = onExit;
+    if (fail) throw new Error("Fixture launch failed");
+    return { terminalId: "isolated" };
+  });
+  const launch = (cwd: string) => f.core("terminal.open", { cwd, surface: "workbench", workspaceIsolation: true }, writtenUi);
+  const unavailable = { code: "FAILED_PRECONDITION", details: { code: "WORKSPACE_SANDBOX_UNAVAILABLE" } };
+  if (!(await probeWorkspaceSandbox()).supported) {
+    await assert.rejects(launch(f.workspace), unavailable);
+    assert.equal(open.mock.callCount(), 0);
+    assert.equal(release.mock.callCount(), 1);
+    return;
+  }
+  await launch(f.workspace);
+  const first = open.mock.calls[0].arguments[0]!;
+  assert.equal(first.meta?.workspaceIsolation, true);
+  assert.equal(first.args?.at(-1), "-l");
+  assert.ok(first.command && first.args?.[0] && first.command !== first.args[0] && first.env?.TMPDIR);
+  assert.ok(!Object.keys(first.env).some(key => key.startsWith("HIKOO_SANDBOX_")));
+  await lstat(first.command);
+  await lstat(first.env.TMPDIR);
+  assert.equal(typeof proxy.mock.calls[0].arguments[0]?.readPolicy, "function");
+  notifyExit?.({ terminalId: "isolated", exitCode: 0, signal: null, exitedAt: new Date().toISOString(), workbench: true });
+  await f.core("terminal.kill", { terminalId: "isolated" }, host);
+  await assert.rejects(lstat(first.env.TMPDIR), { code: "ENOENT" });
+  await assert.rejects(lstat(first.command), { code: "ENOENT" });
+
+  fail = true;
+  await assert.rejects(launch(unregistered), /Fixture launch failed/);
+  assert.equal(proxy.mock.calls[1].arguments[0]?.readPolicy, undefined);
+  const failed = open.mock.calls[1].arguments[0];
+  assert.ok(failed?.command && failed.env?.TMPDIR);
+  await assert.rejects(lstat(failed.env.TMPDIR), { code: "ENOENT" });
+  await assert.rejects(lstat(failed.command), { code: "ENOENT" });
+  assert.equal(release.mock.callCount(), 2);
 });
 
 test("workspace locations enforce the registered root and never retry a timed-out Trash request", async t => {
@@ -245,7 +326,7 @@ test("Windows batch runner escapes forwarded arguments through both cmd parses",
   assert.deepEqual((await readFile(capture, "utf8")).trimEnd().split("\n"), ["/d", "/s", "/c", commandLine]);
 });
 
-test("terminal.openExternal defaults to the home directory and rejects conflicting inputs", { skip: process.platform === "win32" }, async t => {
+test("terminal.openExternal defaults to the home directory and rejects conflicting inputs", { skip: process.platform !== "darwin" }, async t => {
   const f = await sandbox(t), fixtureHome = join(f.root, "home directory"), capture = join(f.root, "opened");
   await mkdir(fixtureHome);
   await writeFile(join(f.root, "open"), '#!/bin/sh\nprintf "%s" "$3" > "$HIKOO_TEST_CAPTURE"\n', { mode: 0o700 });
@@ -259,6 +340,23 @@ test("terminal.openExternal defaults to the home directory and rejects conflicti
   await assert.rejects(lstat(capture), { code: "ENOENT" });
   assert.deepEqual(await open({}), { opened: true, mode: "external" });
   assert.equal(await readFile(capture, "utf8"), await realpath(fixtureHome));
+});
+
+test("Linux terminal discovery launches the shared external runner in its working directory", { skip: process.platform === "win32" }, async t => {
+  const root = await temporaryDirectory(t, "linux-terminal-");
+  const directory = join(root, "directory with spaces"), terminal = join(root, "gnome-terminal");
+  const output = join(root, "child-cwd");
+  await mkdir(directory);
+  const cwd = await realpath(directory);
+  await writeFile(terminal, '#!/bin/sh\n[ "$1" = "--working-directory=$PWD" ] && [ "$2" = "--" ] || exit 1\nexec "$3"\n', { mode: 0o700 });
+  const apps = await discoverTerminalApps(runProcess, "linux", async ([name]) => name === "gnome-terminal" ? [terminal] : []);
+  const [app] = apps;
+  assert.ok(app && "launch" in app && app.launch === "linux");
+  assert.equal(terminalAppsResult(apps, "linux").defaultApp, "terminal");
+  const launch = await openExternalTui(root, app, { cwd, command: process.execPath, args: ["-e",
+    'require("node:fs").writeFileSync(process.argv[1], process.cwd());', output] });
+  await launch.done;
+  assert.equal(await readFile(output, "utf8"), cwd);
 });
 
 test("MiniMax legacy native session locates only the vendor data directory in the user home", { skip: process.platform === "win32" }, async t => {

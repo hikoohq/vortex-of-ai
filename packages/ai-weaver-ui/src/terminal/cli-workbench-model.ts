@@ -609,3 +609,31 @@ export function createTerminalPanelResizeRegistry(
     },
   };
 }
+
+export type TerminalHostShortcutAction =
+  | "zoom"
+  | "split-right"
+  | "split-down"
+  | "focus-prev"
+  | "focus-next";
+
+export function matchTerminalHostShortcut(
+  event: Pick<KeyboardEvent, "type" | "metaKey" | "ctrlKey" | "altKey" | "shiftKey" | "code">,
+): TerminalHostShortcutAction | null {
+  if (event.type !== "keydown") return null;
+  const hasHostMod =
+    (event.metaKey && event.altKey && !event.ctrlKey) ||
+    (event.ctrlKey && event.altKey && !event.metaKey);
+  if (!hasHostMod) return null;
+  if (!event.shiftKey && event.code === "Enter") return "zoom";
+  if (!event.shiftKey && event.code === "KeyD") return "split-right";
+  if (event.shiftKey && event.code === "KeyD") return "split-down";
+  if (!event.shiftKey && event.code === "BracketLeft") return "focus-prev";
+  if (!event.shiftKey && event.code === "BracketRight") return "focus-next";
+  return null;
+}
+
+/** Only focus an embedded xterm instance when it is both visible and the active/focused pane. */
+export function shouldFocusEmbeddedTerminal(visible: boolean, focused: boolean): boolean {
+  return visible && focused;
+}

@@ -994,8 +994,10 @@ export function IdentityQuickLaunchDialog({
       if (result.targetKind === "workbench") {
         void bridge
           .invoke("shell.navigate", {
-            pageId: "cli-workbench",
+            pageId: "written-chat",
+            tab: "cli-groups",
             ...(result.terminalId ? { itemId: result.terminalId } : {}),
+            ...(result.cwd ? { cwd: result.cwd } : {}),
           })
           .catch(() => undefined);
         onLaunched?.({

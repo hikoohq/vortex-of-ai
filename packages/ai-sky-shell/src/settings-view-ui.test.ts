@@ -1132,8 +1132,9 @@ describe("SettingsView 5-tab categorization & deep-link compatibility", () => {
       SKY_MESSAGES,
     } = await loadModule();
 
-    // 16 bookmark slots with written-templates right under identities and deferred historian/evaluation slots grouped right before feedback/settings.
-    assert.equal(SHELL_SLOTS.length, 16);
+    // 15 bookmark slots (cli-workbench converged into written-chat) with written-templates right under identities and deferred historian/evaluation slots grouped right before feedback/settings.
+    assert.equal(SHELL_SLOTS.length, 15);
+    assert.equal(SHELL_SLOTS.some((s) => s.pageId === "cli-workbench"), false);
     const pathIdx = SHELL_SLOTS.findIndex((s) => s.pageId === "plugin-hikoo-path-of-ai");
     const templatesIdx = SHELL_SLOTS.findIndex((s) => s.pageId === "written-templates");
     const gateIdx = SHELL_SLOTS.findIndex((s) => s.pageId === "plugin-hikoo-gate-of-ai");
@@ -1188,6 +1189,17 @@ describe("SettingsView 5-tab categorization & deep-link compatibility", () => {
       pageId: "market",
       tab: "installed",
       itemId: "hikoo.channel-telegram",
+    });
+    assert.deepEqual(normalizeFocusPayload({ pageId: "cli-workbench", itemId: "term-1", cwd: "/tmp/proj" }), {
+      pageId: "written-chat",
+      section: "chat",
+      tab: "cli-groups",
+      itemId: "term-1",
+      cwd: "/tmp/proj",
+    });
+    assert.deepEqual(normalizeFocusPayload({ pageId: "plugin-hikoo-path-of-ai", returnPageId: "cli-workbench" }), {
+      pageId: "plugin-hikoo-path-of-ai",
+      returnPageId: "written-chat",
     });
 
     // Market slot i18n is unified as "Plugins & Market" and retired dual-tab keys are removed.

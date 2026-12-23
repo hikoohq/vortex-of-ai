@@ -19,7 +19,7 @@ import {
 import { string as nonEmptyString } from "@hikoo-core/ai-scroll-spec";
 import { isPathWithin, JsonRpcPeer, LineTransport } from "@hikoo-core/ai-tide-core";
 import { formatPluginLogText, withRpcInternalLogging } from "./plugin-logger.js";
-import { gatewayWizardTimeoutMs, isTurnRpc } from "./turn-rpc.js";
+import { hostCallTimeoutMs } from "./turn-rpc.js";
 
 const peer = new JsonRpcPeer(
   new LineTransport({
@@ -110,7 +110,7 @@ handle("plugin.activate", async (p) => {
         peer.call(
           "host.callCapability",
           { capability, method, params, pluginId: options?.pluginId },
-          isTurnRpc(method, params) ? 0 : gatewayWizardTimeoutMs(method, params) ?? 120_000,
+          hostCallTimeoutMs(method, params),
         ),
       listCapabilities: () => registry.capabilities,
       listCapabilityProviders: (capability) => registry.providers[capability] ?? [],

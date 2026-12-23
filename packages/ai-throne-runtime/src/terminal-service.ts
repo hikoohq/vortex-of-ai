@@ -1,20 +1,25 @@
 import { homedir } from "node:os";
+import { basename } from "node:path";
 import {
   busy, callerKey, EXECUTION_PERMISSION_MODES, EXTERNAL_TERMINAL_APP_IDS, failedPrecondition, forbidden, invalidArgument, isVortexError, notFound, unavailable,
   TERMINAL_TUI_EXITED_EVENT, VortexError,
   type ExternalOpenTuiResult, type HarnessAdapter, type HarnessTuiConnection, type RpcCallContext, type RpcHandler,
-  type TerminalAppsResult, type TerminalExitEvent, type TerminalTuiExitedEvent, type WorkbenchLaunchTarget,
+  type TerminalAppsResult, type TerminalExitEvent, type TerminalTuiExitedEvent, type WorkbenchLaunchTarget, type WorkbenchOpenTuiInput,
 } from "@hikoo-core/ai-law-contracts";
 import type { ChaseRuntime, SessionPlan } from "@hikoo-core/ai-chase-runtime";
+import { readCatalog } from "@hikoo-core/ai-scroll-spec";
 import { parseWithSchema, hikooIdSchema, z } from "@hikoo-core/ai-tide-core";
 import type { CORE_TERMINAL_POLICY } from "./core-policy.js";
-import { openExternalAt } from "./locations.js";
+import { prepareHarnessEgress } from "./harness-egress.js";
+import { prepareWorkspaceSandbox } from "./harness-workspace-sandbox.js";
+import { openExternalAt, resolveTerminalCwd } from "./locations.js";
 import { defaultLogger } from "./plugin-logger.js";
 import type { EmbeddedTerminals } from "./pty-manager.js";
-import { terminalPlatformUnsupported } from "./pty-session.js";
+import { defaultTerminalShell, terminalPlatformUnsupported } from "./pty-session.js";
+import { resolveWorkspaceSandbox, type Services as SessionServices } from "./session-helpers.js";
 import type { SessionPlanner } from "./sessions.js";
-import { prepareTuiLaunch } from "./tui-launch.js";
 import { discoverTerminalApps, openExternalTui, resolveTerminalApp, terminalAppsResult } from "./terminal-apps.js";
+import { prepareTuiLaunch, withoutSandboxMarkers } from "./tui-launch.js";
 
 const id = z.string().min(1);
 const terminalIdInput = z.strictObject({ terminalId: id });
@@ -23,11 +28,12 @@ const ackInput = z.strictObject({
   terminalId: id.optional(), attachId, bytes: z.number().int().positive().max(16 * 1024 * 1024).optional(), release: z.boolean().optional(),
 });
 const dimensions = { cols: z.number(), rows: z.number() };
+const shellFields = { cwd: id.optional(), title: id.optional(), cols: dimensions.cols.optional(), rows: dimensions.rows.optional() };
 const openInput = z.strictObject({
+  ...shellFields,
   kind: z.literal("shell").optional(),
-  cwd: id.optional(), title: id.optional(), command: id.optional(), args: z.array(z.string()).optional(),
+  command: id.optional(), args: z.array(z.string()).optional(),
   env: z.record(z.string(), z.string()).optional(), focus: z.boolean().optional(),
-  cols: dimensions.cols.optional(), rows: dimensions.rows.optional(),
 });
 const tuiInput = z.strictObject({
   workspaceId: hikooIdSchema.optional(), memberId: hikooIdSchema.optional(), relayThreadId: hikooIdSchema.optional(), secretaryId: hikooIdSchema.optional(),
@@ -41,7 +47,14 @@ const workbenchTarget = z.strictObject({ identity: hikooIdSchema, ...launchField
 const workbenchHarness = z.strictObject({ harness: hikooIdSchema, ...launchFields });
 const recordTarget = z.strictObject({ recordId: id, ...isolationField });
 const surface = { surface: z.literal("workbench") };
-const workbenchInput = z.union([workbenchTarget.extend(surface), workbenchHarness.extend(surface), recordTarget.extend(surface)]);
+const paneFields = { cliGroupId: hikooIdSchema.optional(), cliPaneId: hikooIdSchema.optional() };
+const workbenchFields = { ...surface, ...paneFields };
+const workbenchShellFields = { ...workbenchFields, ...isolationField };
+const uiWorkbenchShellInput = z.strictObject({ ...shellFields, ...workbenchShellFields });
+const hostWorkbenchShellInput = openInput.extend(workbenchShellFields);
+const workbenchInput = z.union([
+  workbenchTarget.extend(workbenchFields), workbenchHarness.extend(workbenchFields), recordTarget.extend(workbenchFields),
+]);
 const externalApp = { terminalApp: z.enum(["auto", ...EXTERNAL_TERMINAL_APP_IDS]) };
 const externalInput = z.union([
   workbenchTarget.extend(externalApp), workbenchHarness.extend(externalApp),
@@ -50,14 +63,17 @@ const externalInput = z.union([
 const workbenchCaller = { callerId: "vortex.core", callerKind: "plugin" } as const satisfies RpcCallContext;
 const TERMINAL_APPS_TTL_MS = 30_000;
 
+const isMainHost = (caller?: RpcCallContext) => caller?.callerKind === "host" && caller.windowKind !== "standalone";
+
 export interface TerminalServices extends EmbeddedTerminals {
   chase: Pick<ChaseRuntime, "tuiConnection" | "tuiPlan" | "reserveTui">;
   publish(topic: typeof TERMINAL_TUI_EXITED_EVENT, payload: TerminalTuiExitedEvent, owner: string): void;
+  shellSandbox?: Pick<SessionServices, "home" | "network" | "listWorkspacePorts"> & { runtimeDir?: string };
 }
-type TuiLease = { owner: string; releasePlan?: SessionPlan["release"]; cleanup(): Promise<void>; done?: Promise<void> };
+type TerminalLease = { owner: string; releasePlan?: SessionPlan["release"]; cleanup(): Promise<void>; done?: Promise<void> };
 
 export class TerminalService {
-  private readonly tui = new Map<string, TuiLease>();
+  private readonly leases = new Map<string, TerminalLease>();
   private readonly opening = new Set<Promise<unknown>>();
   private readonly transfers = new Set<string>();
   private closing = false;
@@ -96,9 +112,14 @@ export class TerminalService {
   methods() {
     const { pty, chase } = this.services;
     return {
-      "terminal.open": async (p) => ({
-        session: await pty.open({ ...parseWithSchema(openInput, p, "terminal.open"), kind: "shell" }),
-      }),
+      "terminal.open": async (p, c) => {
+        if (p.surface !== "workbench" && isMainHost(c))
+          return { session: await pty.open({ ...parseWithSchema(openInput, p, "terminal.open"), kind: "shell" }) };
+        this.assertWorkbench(c);
+        const shape = isMainHost(c) ? hostWorkbenchShellInput : uiWorkbenchShellInput;
+        const options = parseWithSchema(shape, p, "terminal.open");
+        return { session: await this.track(() => this.openWorkbenchShell(options, c)) };
+      },
       "terminal.write": (p, c) => {
         const { terminalId, data, attachId: attachment } = parseWithSchema(terminalIdInput.extend({ data: z.string(), attachId }), p, "terminal.write");
         this.assertDataOwner(c, terminalId, attachment);
@@ -114,7 +135,7 @@ export class TerminalService {
           attachId,
           signal: z.enum(["SIGHUP", "SIGTERM", "SIGKILL"]).optional(),
         }), p, "terminal.kill");
-        const lease = this.tui.get(terminalId);
+        const lease = this.leases.get(terminalId);
         if (pty.info(terminalId)?.meta?.workbench) {
           this.assertWorkbench(c);
           if (attachment) this.assertDataOwner(c, terminalId, attachment);
@@ -122,7 +143,7 @@ export class TerminalService {
           throw forbidden("Only the host or the TUI owner may close this terminal.");
         await pty.kill(terminalId, signal);
         try { await lease?.done; }
-        finally { this.tui.delete(terminalId); }
+        finally { this.leases.delete(terminalId); }
         return { killed: true };
       },
       "terminal.list": (p, c) => {
@@ -158,12 +179,16 @@ export class TerminalService {
         if (bytes === undefined) throw invalidArgument("Expected bytes.");
         pty.ack(terminalId, bytes, attachment);
       },
-      "terminal.openExternal": (p) => {
+      "terminal.openExternal": (p, c) => {
         const { cwd, terminalId } = parseWithSchema(z.strictObject({ cwd: id.optional(), terminalId: id.optional() }), p, "terminal.openExternal");
         if (cwd !== undefined && terminalId !== undefined) throw invalidArgument("Provide either terminalId or cwd.");
-        const dir = cwd ?? (terminalId === undefined ? homedir() : pty.info(terminalId)?.cwd);
-        if (!dir) throw notFound("Terminal session does not exist.");
-        return openExternalAt(dir);
+        const restricted = !isMainHost(c);
+        if (restricted) this.assertWorkbench(c);
+        if (terminalId === undefined) return openExternalAt(cwd ?? homedir());
+        const session = pty.info(terminalId);
+        if (!session) throw notFound("Terminal session does not exist.");
+        if (restricted && !session.meta?.workbench) throw forbidden("Only workbench terminals can be opened externally from this page.");
+        return openExternalAt(session.cwd);
       },
       "sessions.canAttachTui": async (p, c) => {
         const { sessionId } = parseWithSchema(z.strictObject({ sessionId: id }), p, "sessions.canAttachTui");
@@ -218,6 +243,57 @@ export class TerminalService {
     return operation;
   }
 
+  private releaseLease(terminalId: string, lease: TerminalLease, released?: () => void) {
+    const done = lease.done = lease.cleanup().finally(() => {
+      if (this.leases.get(terminalId) === lease) this.leases.delete(terminalId);
+      released?.();
+    });
+    void done.catch(() => {});
+  }
+
+  private async openWorkbenchShell(
+    { surface: _, workspaceIsolation, cliGroupId, cliPaneId, ...input }: z.infer<typeof hostWorkbenchShellInput>,
+    caller: RpcCallContext,
+  ) {
+    const { pty, shellSandbox } = this.services;
+    if (!pty.supported) throw terminalPlatformUnsupported();
+    const cwd = await resolveTerminalCwd(input.cwd ?? homedir());
+    const meta = { workbench: true as const, ...(cliGroupId && { cliGroupId }), ...(cliPaneId && { cliPaneId }),
+      ...(workspaceIsolation && { workspaceIsolation }) };
+    const options = { ...input, cwd, kind: "shell" as const, focus: false, meta };
+    if (!workspaceIsolation) return pty.open(options);
+    if (!shellSandbox) throw failedPrecondition("The shell workspace sandbox is unavailable.", { code: "WORKSPACE_SANDBOX_UNAVAILABLE" });
+
+    const { home, network, runtimeDir, listWorkspacePorts } = shellSandbox;
+    const scope = await resolveWorkspaceSandbox(home, cwd, (await readCatalog(home, ["workspace"])).resources);
+    const command = input.command ?? defaultTerminalShell();
+    const args = input.args ?? (input.command ? [] : ["-l"]);
+    const workspace = await prepareWorkspaceSandbox(scope.root, scope.workspace, "shell", undefined, { env: input.env },
+      home, this.privateRoot, "cli", false, false, undefined, { ...scope, ephemeralTemp: true, runtimeDir });
+    const egress = await prepareHarnessEgress(network, command, "cli", workspace.environment, this.privateRoot, {
+      workspace, spawnPrefix: true, proxyPolicy: { policy: scope.policy, readPolicy: scope.readPolicy,
+        listLocalPorts: async () => (await Promise.all(scope.workspaceIds.map(id => listWorkspacePorts?.(id) ?? [])))
+          .flatMap(leases => leases.map(({ port }) => port)),
+      },
+    });
+    const lease: TerminalLease = { owner: callerKey(caller), cleanup: egress.release };
+    try {
+      const env = egress.environment.env;
+      const launcher = env?.HIKOO_SANDBOX_EXEC;
+      if (!launcher || env?.HIKOO_SANDBOX_WRITE_BOUNDARY !== "1")
+        throw failedPrecondition(egress.warning?.message ?? "The shell workspace sandbox is unavailable.",
+          { code: "WORKSPACE_SANDBOX_UNAVAILABLE" });
+      const session = await pty.open({ ...options, title: input.title ?? basename(command),
+        command: launcher, args: [command, ...args], env: withoutSandboxMarkers(env),
+      }, ({ terminalId }) => this.releaseLease(terminalId, lease));
+      if (!lease.done) this.leases.set(session.terminalId, lease);
+      return session;
+    } catch (error) {
+      await lease.cleanup().catch(() => {});
+      throw error;
+    }
+  }
+
   private async prepare(plan: SessionPlan, connection?: HarnessTuiConnection | null) {
     let adapter: HarnessAdapter;
     try { adapter = this.adapterFor(plan.targetId); }
@@ -228,9 +304,11 @@ export class TerminalService {
     return prepareTuiLaunch(plan, adapter, connection);
   }
 
-  private async openTui(input: z.infer<typeof tuiInput> & { nativeSessionId?: string; workspaceIsolation?: boolean }, caller: RpcCallContext, workbench = false) {
+  private async openTui(input: z.infer<typeof tuiInput> & { nativeSessionId?: string } &
+    Pick<WorkbenchOpenTuiInput, "cliGroupId" | "cliPaneId" | "workspaceIsolation">, caller: RpcCallContext, workbench = false) {
     if (!this.services.pty.supported) throw terminalPlatformUnsupported();
-    const { workspaceId, memberId, relayThreadId, secretaryId, recordId, sessionId, title, permissionMode, workspaceIsolation, ...target } = input;
+    const { workspaceId, memberId, relayThreadId, secretaryId, recordId, sessionId, title, permissionMode,
+      workspaceIsolation, cliGroupId, cliPaneId, ...target } = input;
     if (Boolean(workspaceId) !== Boolean(memberId || relayThreadId) || (memberId && relayThreadId) || (workspaceId && secretaryId))
       throw invalidArgument("Expected a member, a relay thread, a secretary or an unbound target.");
     if (permissionMode !== undefined && !secretaryId && !relayThreadId) throw invalidArgument("An execution permission override requires a secretary or relay thread.");
@@ -251,19 +329,18 @@ export class TerminalService {
       workbench ? recordId ? "workbenchResume" : "workbenchOpen" : recordId ? "resume" : member ? "openMember" : "open");
     const prepared = await this.prepare(plan, live ? connection : null);
     const nativeSessionId = prepared.launch.meta?.nativeSessionId;
-    const meta = { ...prepared.launch.meta, ...(workbench ? { ...plan.workbenchMeta, workbench: true as const } : { inline: true }), ...member,
+    const pane = { ...(cliGroupId && { cliGroupId }), ...(cliPaneId && { cliPaneId }) };
+    const meta = { ...prepared.launch.meta, ...(workbench ? { ...plan.workbenchMeta, ...pane, workbench: true as const } : { inline: true }), ...member,
       ...(relayThreadId && { workspaceId, relayThreadId }), ...(secretaryId && { secretaryId }) };
     let releaseNative: (() => void) | undefined, offInvalidated: (() => void) | undefined, terminalId: string | undefined;
     let released: Promise<void> | undefined;
-    const lease: TuiLease = { owner, releasePlan: plan.release, cleanup: () => released ??= Promise.resolve()
+    const lease: TerminalLease = { owner, releasePlan: plan.release, cleanup: () => released ??= Promise.resolve()
       .then(() => offInvalidated?.()).finally(prepared.cleanup).finally(() => releaseNative?.()) };
     const complete = ({ terminalId, exitCode, signal }: TerminalExitEvent) => {
-      const done = lease.done = lease.cleanup().finally(() => {
-        if (this.tui.get(terminalId) === lease) this.tui.delete(terminalId);
+      this.releaseLease(terminalId, lease, () => {
         if (!workbench && caller.callerKind === "plugin") this.services.publish(TERMINAL_TUI_EXITED_EVENT,
           { terminalId, exitCode, signal, meta }, owner);
       });
-      void done.catch(() => {});
     };
     try {
       if (!live && nativeSessionId) releaseNative = chase.reserveTui(plan.targetId, nativeSessionId);
@@ -276,7 +353,7 @@ export class TerminalService {
       const session = await pty.open({ ...prepared.launch, title: title ?? prepared.launch.title, meta, focus: false },
         complete, !workbench && caller.callerKind === "plugin" ? owner : undefined);
       terminalId = session.terminalId;
-      if (!lease.done) this.tui.set(terminalId, lease);
+      if (!lease.done) this.leases.set(terminalId, lease);
       if (invalidated || this.closing) throw unavailable(invalidated ?? "Terminal service is shutting down.");
       if (!live && nativeSessionId && (!recordId || plan.recordId !== recordId)) await plan.bindNative?.(nativeSessionId);
       if (workbench && plan.recordId && plan.options.action === "resume") this.logResume(plan.recordId, caller);
@@ -285,7 +362,7 @@ export class TerminalService {
     } catch (error) {
       if (terminalId) {
         await pty.kill(terminalId).catch(() => {});
-        this.tui.delete(terminalId);
+        this.leases.delete(terminalId);
       }
       await lease.cleanup().catch(() => {});
       throw error;
@@ -311,7 +388,7 @@ export class TerminalService {
       target = { recordId: session.meta.recordId, ...(source.workspaceIsolation !== undefined && { workspaceIsolation: source.workspaceIsolation }) };
     } else target = source;
     const retryRecordId = "recordId" in target ? target.recordId : undefined;
-    const lease = terminalId ? this.tui.get(terminalId) : undefined;
+    const lease = terminalId ? this.leases.get(terminalId) : undefined;
     let cleanup: (() => Promise<void>) | undefined;
     let stop: (() => Promise<void>) | undefined;
     try {
@@ -371,7 +448,7 @@ export class TerminalService {
     await Promise.allSettled([...this.opening]);
     await Promise.allSettled([...this.external].map(stop => stop()));
     await this.services.pty.disposeAll();
-    await Promise.allSettled([...this.tui.values()].map(lease => lease.done ?? lease.cleanup()));
-    this.tui.clear();
+    await Promise.allSettled([...this.leases.values()].map(lease => lease.done ?? lease.cleanup()));
+    this.leases.clear();
   }
 }

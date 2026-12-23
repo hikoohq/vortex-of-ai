@@ -2,14 +2,17 @@ import * as assert from "node:assert/strict";
 import { lstat, mkdir, readFile, realpath, rename, rm, symlink, writeFile } from "node:fs/promises";
 import { createRequire, syncBuiltinESMExports } from "node:module";
 import { join } from "node:path";
+import { PassThrough } from "node:stream";
 import { test, type TestContext } from "node:test";
 import { busy, callerKey, validateAdapterInfo, type AdapterCapabilitySummary, type HarnessArchiveSessionOptions, type HarnessSessionStatus, type HarnessTuiPrepareOptions, type HarnessTurnEvent, type HarnessTurnResult, type RpcCallContext, type SessionsHistoryResult, type SessionsListRecordsResult } from "@hikoo-core/ai-law-contracts";
 import { createWorkspace, harnessPath, putSkill, readGroup, readResource, readSessionIndex, readWorkspaceFile, workspacePaths, worktreePath, writeGroup, writeResource, writeSessionIndex, writeWorkspaceFile, type Mcp } from "@hikoo-core/ai-scroll-spec";
+import { JsonRpcPeer, LineTransport } from "@hikoo-core/ai-tide-core";
 import { adapterMethods } from "@hikoo-core/ai-tide-core/adapter";
 import { remoteAdapter } from "../adapter-client.js";
+import { ThroneClient } from "../client.js";
 import { SessionRecords } from "../session-records.js";
 import { prepareTuiLaunch } from "../tui-launch.js";
-import { isTurnRpc } from "../turn-rpc.js";
+import { hostCallTimeoutMs, isTurnRpc } from "../turn-rpc.js";
 import { sandbox } from "./daemon-fixture.js";
 import { archive, bridgeAdapter, host, owner, setupSessions, written } from "./session-fixture.js";
 
@@ -212,11 +215,66 @@ test("secretary rotation uses the turn deadline shared by slash handoff and seed
   assert.equal(isTurnRpc("secretary.session.reset", { secretaryId: "assistant" }), false);
 });
 
+test("session opens use 240 seconds through worker, plugin, capability, and direct calls", async t => {
+  const methods = ["sessions.open", "sessions.openMember", "sessions.resume", "members.start", "members.restart", "relay.start", "secretary.session.start"];
+  for (const method of methods) assert.equal(hostCallTimeoutMs(method, {}), 240_000, method);
+  assert.equal(hostCallTimeoutMs("sessions.openMember", { handoff: {} }), 0);
+  assert.equal(hostCallTimeoutMs("sessions.listRecords", {}), 120_000);
+
+  const peer = new JsonRpcPeer(new LineTransport({ input: new PassThrough(), output: new PassThrough() }));
+  const rpc = t.mock.method(peer, "call", async () => ({}));
+  const client = Reflect.construct(ThroneClient, [peer, "shell", { autoSpawn: false }]) as ThroneClient;
+  t.after(() => client.close());
+  await client.call("hikoo.as-ai-has-written", "members.start", {});
+  await client.callCapability("hikoo.core", "sessions.openMember", {});
+  await client.request("sessions.resume");
+  await client.request("sessions.resume", {}, 300);
+  await client.call("hikoo.as-ai-has-written", "members.list", {});
+  assert.deepEqual(rpc.mock.calls.map(call => [call.arguments[0], call.arguments[2]]), [
+    ["plugins.call", 240_000], ["capabilities.call", 240_000], ["sessions.resume", 240_000],
+    ["sessions.resume", 300], ["plugins.call", 120_000],
+  ]);
+});
+
 test("only ask_user host MCP calls wait without an RPC deadline", () => {
   assert.equal(isTurnRpc("hostMcp.call", { name: "hikoo-relay", tool: "ask_user" }), true);
   assert.equal(isTurnRpc("hostMcp.call", { name: "hikoo-secretary", tool: "ask_user" }), true);
   assert.equal(isTurnRpc("hostMcp.call", { name: "hikoo-secretary", tool: "list_groups" }), false);
   assert.equal(isTurnRpc("hostMcp.tools", { tool: "ask_user" }), false);
+});
+
+const memberToolCalls = [
+  ...["start_member", "restart_member", "add_member", "configure_member", "fallback_member"]
+    .map(tool => [{ name: "hikoo-group-chat", tool, arguments: { memberId: "worker" } }, 240_000] as const),
+  ...Object.entries({ start: 240_000, restart: 240_000, stop: 120_000 })
+    .map(([action, timeout]) => [{ name: "hikoo-secretary", tool: "manage_group_member", arguments: { action } }, timeout] as const),
+];
+
+test("host MCP member tools get the session open timeout in the worker", () => {
+  for (const [params, timeout] of memberToolCalls) {
+    assert.equal(hostCallTimeoutMs("hostMcp.call", params), timeout, JSON.stringify(params));
+  }
+  assert.equal(hostCallTimeoutMs("hostMcp.call", { tool: "manage_group_member" }), 120_000);
+  assert.equal(hostCallTimeoutMs("hostMcp.call", { tool: "list_groups" }), 120_000);
+  assert.equal(hostCallTimeoutMs("hostMcp.call", { tool: "ask_user" }), 0);
+});
+
+test("ThroneClient forwards host MCP member tool deadlines with the delegation envelope", async t => {
+  const peer = new JsonRpcPeer(new LineTransport({ input: new PassThrough(), output: new PassThrough() }));
+  const rpc = t.mock.method(peer, "call", async () => ({}));
+  const client = Reflect.construct(ThroneClient, [peer, "shell", { autoSpawn: false }]) as ThroneClient;
+  t.after(() => client.close());
+  const pluginId = "hikoo.as-ai-has-written";
+  const calls = [...memberToolCalls,
+    [{ name: "hikoo-secretary", tool: "list_groups", arguments: {} }, 120_000] as const,
+    [{ name: "hikoo-secretary", tool: "ask_user", arguments: { question: "Continue?" } }, 0] as const,
+  ];
+  for (const [params, timeout] of calls) {
+    await client.call(pluginId, "hostMcp.call", params);
+    assert.deepEqual(rpc.mock.calls.at(-1)?.arguments, ["plugins.call", { id: pluginId, method: "hostMcp.call", params, window: undefined }, timeout]);
+    await client.request("hostMcp.call", params);
+    assert.deepEqual(rpc.mock.calls.at(-1)?.arguments, ["hostMcp.call", params, timeout]);
+  }
 });
 
 test("the remote adapter forwards archiving only when its capability and method are advertised", async (t) => {

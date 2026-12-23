@@ -1,7 +1,7 @@
 import { strict as assert } from "node:assert";
 import { execFile, spawn } from "node:child_process";
 import { once } from "node:events";
-import { stat } from "node:fs/promises";
+import { stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Writable } from "node:stream";
@@ -9,7 +9,7 @@ import { test } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
-import type { TerminalAttachResult, TerminalDataEvent, TerminalExitEvent, TerminalSessionInfo } from "@hikoo-core/ai-law-contracts";
+import type { TerminalAttachResult, TerminalDataEvent, TerminalExitEvent, TerminalSessionInfo, TerminalStateEvent } from "@hikoo-core/ai-law-contracts";
 import { PtyManager } from "../pty-manager.js";
 import { PtySession } from "../pty-session.js";
 import { TerminalService } from "../terminal-service.js";
@@ -229,7 +229,74 @@ test("standalone daemon scopes terminal events and resyncs slow peers on ACK or 
   await until(() => exits().length === 2 && exits()[1].removed === true);
   assert.deepEqual(await list(1), []);
   assert.deepEqual(records(full, "terminal.data", terminalId), []);
-  assert.deepEqual(new Set(scoped.map(event => event.topic)), new Set(["terminal.opened", "terminal.data", "terminal.exit"]));
+  assert.deepEqual(new Set(scoped.map(event => event.topic)), new Set(["terminal.opened", "terminal.data", "terminal.exit", "terminal.state"]));
+  for (const events of [full, scoped]) {
+    const states = records<TerminalStateEvent>(events, "terminal.state", terminalId);
+    assert.ok(states.every(({ payload }) => payload.workbench === true));
+    assert.equal(states.at(-1)?.payload.activity, "exited");
+  }
+});
+
+test("workbench activity settles silently, clears stale prompts on input and stops at exit", { skip: !supported, timeout: 12_000 }, async t => {
+  const pipeHelper = join(await temporaryDirectory(t, "pty-activity-"), "pipe-helper");
+  await writeFile(pipeHelper, '#!/bin/sh\nshift 4\nexec "$@"\n', { mode: 0o700 });
+  const manager = new PtyManager(pipeHelper), states: TerminalStateEvent[] = [];
+  t.after(() => manager.disposeAll());
+  t.after(manager.onState(event => states.push(event)));
+  const { terminalId, activity } = await manager.open({ command: process.execPath, meta: { workbench: true }, args: ["-e", [
+    'require("node:fs").createReadStream("", { fd: 3 }).on("end", () => process.exit(0)).resume();',
+    "process.stderr.end();",
+    'process.stdin.on("data", data => {',
+    '  if (String(data) === "o") {',
+    '    process.stdout.write("\\x1b]0;Confirm?");',
+    '    setTimeout(() => process.stdout.write("\\x07"), 40);',
+    '  }',
+    '  if (String(data) === "p") process.stdout.write("\\x1b[32mProceed [y/n]\\x1b[0m");',
+    "});",
+  ].join("\n")] });
+  assert.equal(activity, "starting");
+  const state = () => manager.info(terminalId)?.activity;
+  await until(() => state() === "idle");
+  assert.deepEqual(states.map(event => event.activity), ["idle"]);
+
+  await manager.write(terminalId, "o");
+  await until(() => state() === "active");
+  await until(() => state() === "idle");
+  assert.deepEqual(states.map(event => event.activity), ["idle", "active", "idle"]);
+
+  await manager.write(terminalId, "p");
+  await until(() => state() === "awaiting-input");
+  assert.ok(manager.info(terminalId)?.lastOutputAt);
+  await manager.write(terminalId, "y");
+  assert.equal(state(), "active");
+  await until(() => state() === "idle");
+  assert.equal(states.filter(event => event.activity === "awaiting-input").length, 1);
+
+  await manager.write(terminalId, "p");
+  await until(() => state() === "active");
+  await manager.stop(terminalId);
+  assert.equal(state(), "exited");
+  const count = states.length;
+  await delay(1_850);
+  assert.equal(states.length, count);
+  assert.match(manager.attach(terminalId).replay, /Proceed \[y\/n\]/);
+  assert.equal(states.at(-1)?.activity, "exited");
+});
+
+test("the daemon forwards terminal state only to shell scopes that can see the terminal", async t => {
+  const f = await sandbox(t), onState = t.mock.method(PtyManager.prototype, "onState");
+  await f.start();
+  const main = await f.connect("shell"), standalone = await f.connect("shell", undefined, true), control = await f.connect("control");
+  const watched = [main, standalone, control].map(client => {
+    const seen: string[] = [];
+    client.onEvent((topic, payload) => { if (topic === "terminal.state") seen.push((payload as TerminalStateEvent).terminalId); });
+    return seen;
+  });
+  const publish = onState.mock.calls[0].arguments[0];
+  publish({ terminalId: "pty-workbench", activity: "idle", workbench: true });
+  publish({ terminalId: "pty-legacy", activity: "idle" });
+  await Promise.all([main, standalone, control].map(client => client.request("daemon.status")));
+  assert.deepEqual(watched, [["pty-workbench", "pty-legacy"], ["pty-workbench"], []]);
 });
 
 test("control pipe EOF reaps the terminal child even when it ignores HUP and TERM", { skip: !supported, timeout: 8000 }, async t => {

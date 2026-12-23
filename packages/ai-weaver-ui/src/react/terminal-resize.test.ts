@@ -4,6 +4,8 @@ import {
   createTerminalPanelResizeRegistry,
   createTerminalResizeSync,
   fitXtermLocal,
+  matchTerminalHostShortcut,
+  shouldFocusEmbeddedTerminal,
   type FittableXtermTarget,
   type TerminalResizeRequest,
 } from "../terminal/cli-workbench-model.js";
@@ -252,5 +254,52 @@ describe("#9 EmbeddedTerminalView PTY resize sync", () => {
       { terminalId: "dock-2", attachId: "att-dock-2", cols: 132, rows: 12 },
       { terminalId: "dock-2", attachId: "att-dock-3", cols: 148, rows: 16 },
     ]);
+  });
+
+  it("matches non-conflicting Cmd/Ctrl+Alt host shortcuts and never intercepts native terminal keys", () => {
+    const key = (patch: Partial<Parameters<typeof matchTerminalHostShortcut>[0]>) => ({
+      type: "keydown",
+      metaKey: false,
+      ctrlKey: false,
+      altKey: false,
+      shiftKey: false,
+      code: "",
+      ...patch,
+    });
+
+    // macOS Cmd+Alt and Win/Linux Ctrl+Alt host shortcuts
+    assert.equal(matchTerminalHostShortcut(key({ metaKey: true, altKey: true, code: "Enter" })), "zoom");
+    assert.equal(matchTerminalHostShortcut(key({ ctrlKey: true, altKey: true, code: "Enter" })), "zoom");
+    assert.equal(matchTerminalHostShortcut(key({ metaKey: true, altKey: true, code: "KeyD" })), "split-right");
+    assert.equal(matchTerminalHostShortcut(key({ ctrlKey: true, altKey: true, code: "KeyD" })), "split-right");
+    assert.equal(matchTerminalHostShortcut(key({ metaKey: true, altKey: true, shiftKey: true, code: "KeyD" })), "split-down");
+    assert.equal(matchTerminalHostShortcut(key({ ctrlKey: true, altKey: true, shiftKey: true, code: "KeyD" })), "split-down");
+    assert.equal(matchTerminalHostShortcut(key({ metaKey: true, altKey: true, code: "BracketLeft" })), "focus-prev");
+    assert.equal(matchTerminalHostShortcut(key({ ctrlKey: true, altKey: true, code: "BracketRight" })), "focus-next");
+
+    // Non-keydown events and native terminal keys are NEVER intercepted
+    assert.equal(matchTerminalHostShortcut(key({ type: "keyup", metaKey: true, altKey: true, code: "Enter" })), null);
+    for (const nativeKey of [
+      key({ code: "Escape" }),
+      key({ code: "Tab" }),
+      key({ shiftKey: true, code: "Tab" }),
+      key({ code: "ArrowUp" }),
+      key({ ctrlKey: true, code: "KeyC" }),
+      key({ ctrlKey: true, code: "KeyR" }),
+      key({ ctrlKey: true, code: "KeyD" }),
+      key({ altKey: true, code: "KeyB" }),
+      key({ altKey: true, code: "KeyF" }),
+      key({ metaKey: true, code: "KeyD" }),
+      key({ metaKey: true, ctrlKey: true, altKey: true, code: "Enter" }),
+    ]) {
+      assert.equal(matchTerminalHostShortcut(nativeKey), null);
+    }
+  });
+
+  it("B06: only focuses embedded xterm when both visible and focused (prevents late sibling attach stealing focus)", () => {
+    assert.equal(shouldFocusEmbeddedTerminal(true, true), true);
+    assert.equal(shouldFocusEmbeddedTerminal(true, false), false);
+    assert.equal(shouldFocusEmbeddedTerminal(false, true), false);
+    assert.equal(shouldFocusEmbeddedTerminal(false, false), false);
   });
 });

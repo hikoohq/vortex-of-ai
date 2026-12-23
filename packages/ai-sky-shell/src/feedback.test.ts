@@ -8,13 +8,13 @@ import { test, type TestContext } from "node:test";
 import type { BrowserWindow } from "electron";
 import { DEFAULT_UI_PREFERENCES, type FeedbackDiagnostics, type FeedbackSubmitRequest } from "@hikoo-core/ai-law-contracts";
 import {
-  extractRecentShellEvents, FeedbackService, resolveFeedbackEndpoint, sanitizeFeedbackLogLine,
+  extractRecentShellEvents, feedbackOriginPageId, FeedbackService, resolveFeedbackEndpoint, sanitizeFeedbackLogLine,
   validatePublicIssueUrl,
 } from "./feedback-service.js";
 
 const png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==";
 const draft: FeedbackSubmitRequest = {
-  category: "bug", description: "打开工作区后保存设置没有响应", contact: "tester@example.com", originPageId: "cli-workbench", includeDiagnostics: false,
+  category: "bug", description: "打开工作区后保存设置没有响应", contact: "tester@example.com", originPageId: "written-chat", includeDiagnostics: false,
   attachments: [{ name: "../image.png", mimeType: "image/png", dataUrl: "data:image/png;base64," + png }],
 };
 function env(t: TestContext, name: string, value: string) {
@@ -41,6 +41,13 @@ test("feedback service errors redact paths, credentials and contact details", t 
   assert.equal(extractRecentShellEvents((crash + "\n").repeat(45)).length, 40);
   const large = extractRecentShellEvents((crash + " " + "界".repeat(250) + "\n").repeat(45) + "[shell] daemon-reconnect");
   assert.ok(Buffer.byteLength(JSON.stringify(large)) <= 8192 && large.at(-1) === "[shell] daemon-reconnect");
+});
+
+test("feedbackOriginPageId maps legacy cli-workbench to written-chat", () => {
+  assert.equal(feedbackOriginPageId("cli-workbench"), "written-chat");
+  assert.equal(feedbackOriginPageId("written-chat"), "written-chat");
+  assert.equal(feedbackOriginPageId("catalog"), "catalog");
+  assert.equal(feedbackOriginPageId("nonexistent-page"), "unknown");
 });
 
 test("public issue links require a canonical GitHub HTTPS issue path", () => {

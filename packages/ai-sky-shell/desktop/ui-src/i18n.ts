@@ -1,12 +1,12 @@
 import { i18n, type MessageBundle } from "@hikoo-core/ai-weaver-ui";
 
 export const SKY_MESSAGES: MessageBundle = {
-  // 16 Bookmark slots (canonical order matching SHELL_BOOKMARK_PAGE_IDS)
+  // 15 Bookmark slots (canonical order matching SHELL_BOOKMARK_PAGE_IDS)
   "sky.slot.written-chat.rail": { "zh-CN": "如AI所书", en: "Chat" },
   "sky.slot.written-chat.title": { "zh-CN": "如AI所书", en: "As AI Has Written" },
-  "sky.slot.written-chat.sub": { "zh-CN": "对话与协作", en: "Chat & Collaboration" },
-  "sky.slot.written-chat.full": { "zh-CN": "如AI所书 · 对话与协作", en: "As AI Has Written · Chat & Collaboration" },
-  "sky.slot.written-chat.desc": { "zh-CN": "和秘书私聊、在项目组里群聊，旁边随时能看进展、上下文和相关文档", en: "Chat with your secretary or a project group, with progress, context, and docs alongside" },
+  "sky.slot.written-chat.sub": { "zh-CN": "对话、协作与 CLI 组", en: "Chat, Teams & CLI Groups" },
+  "sky.slot.written-chat.full": { "zh-CN": "如AI所书 · 对话、协作与 CLI 组", en: "As AI Has Written · Chat, Teams & CLI Groups" },
+  "sky.slot.written-chat.desc": { "zh-CN": "和秘书私聊、在项目组里群聊、在多窗格 CLI 组里并排跑 AI 与终端，旁边随时能看进展、上下文和相关文档", en: "Chat with your secretary or project groups, run multi-pane AI and shell CLI groups, with progress, context, and docs alongside" },
 
   "sky.slot.written-secretary.rail": { "zh-CN": "秘书", en: "Secretary" },
   "sky.slot.written-secretary.title": { "zh-CN": "秘书", en: "Secretary" },
@@ -25,13 +25,6 @@ export const SKY_MESSAGES: MessageBundle = {
   "sky.slot.plugin-hikoo-library-of-ai.sub": { "zh-CN": "项目目录与分支", en: "Projects & Branches" },
   "sky.slot.plugin-hikoo-library-of-ai.full": { "zh-CN": "工作区 · 项目目录与分支", en: "Workspaces · Projects & Branches" },
   "sky.slot.plugin-hikoo-library-of-ai.desc": { "zh-CN": "登记项目文件夹和代码仓库，给每个任务开独立的代码副本（Git 分支 / Worktree），也能导出和安全清理", en: "Register project folders and repos, give each task its own branch copy (Git worktree), and export or clean up safely" },
-
-  "sky.slot.cli-workbench.rail": { "zh-CN": "CLI 工作台", en: "CLI" },
-  "sky.slot.cli-workbench.title": { "zh-CN": "CLI 工作台", en: "CLI Workbench" },
-  "sky.slot.cli-workbench.tileTitle": { "zh-CN": "CLI 工作台", en: "CLI Bench" },
-  "sky.slot.cli-workbench.sub": { "zh-CN": "在项目文件夹里开 AI 命令行", en: "AI Command Line in Your Project" },
-  "sky.slot.cli-workbench.full": { "zh-CN": "CLI 工作台 · 在项目文件夹里开 AI 命令行", en: "CLI Workbench · AI Command Line in Your Project" },
-  "sky.slot.cli-workbench.desc": { "zh-CN": "在 Hikoo 里直接打开 Claude Code、Codex 等命令行 AI 工具；运行中的窗口各模块共享，也能转到系统终端", en: "Open command-line AI tools such as Claude Code or Codex inside Hikoo; running sessions are shared across modules and can move to your system terminal" },
 
   "sky.slot.plugin-hikoo-echoes-of-ai.rail": { "zh-CN": "历史会话", en: "History" },
   "sky.slot.plugin-hikoo-echoes-of-ai.title": { "zh-CN": "历史会话", en: "History" },
@@ -261,10 +254,10 @@ export const SKY_MESSAGES: MessageBundle = {
   "sky.onboarding.backStep1": { "zh-CN": "← 回第 1 步连接 AI 工具", en: "← Back to Step 1: connect AI tools" },
   "sky.onboarding.cardCodeBadge": { "zh-CN": "最快上手", en: "Fastest" },
   "sky.onboarding.cardCodeTitle": { "zh-CN": "让 AI 帮你写代码", en: "Let AI write code with you" },
-  "sky.onboarding.cardCodeDesc": { "zh-CN": "选一个项目文件夹，在内置的 AI 命令行（CLI 工作台）里让 AI 改代码、跑测试。", en: "Pick a project folder and let AI edit code and run tests in the built-in command line (CLI Workbench)." },
+  "sky.onboarding.cardCodeDesc": { "zh-CN": "选一个项目文件夹，在主工作台「CLI 组」里让 AI 改代码、跑测试。", en: "Pick a project folder and let AI edit code and run tests in Main Workbench CLI Groups." },
   "sky.onboarding.cardCodeCwdLabel": { "zh-CN": "项目文件夹（可选）", en: "Project folder (optional)" },
   "sky.onboarding.cardCodeCwdPlaceholder": { "zh-CN": "选择文件夹（可留空）", en: "Folder (optional)" },
-  "sky.onboarding.cardCodeAction": { "zh-CN": "打开 CLI 工作台 →", en: "Open CLI Workbench →" },
+  "sky.onboarding.cardCodeAction": { "zh-CN": "打开 CLI 组 →", en: "Open CLI Groups →" },
   "sky.onboarding.cardTeamBadge": { "zh-CN": "多 AI 协作", en: "AI Team" },
   "sky.onboarding.cardTeamTitle": { "zh-CN": "让几个 AI 分工合作", en: "Have several AIs work as a team" },
   "sky.onboarding.cardTeamDesc": { "zh-CN": "从现成的团队模板开始（谁写代码、谁审查都已分好工，也有官方模板），成员可以换成你自己的 AI 工具。", en: "Start from a ready-made team template (roles like coder and reviewer already set, official ones included) and swap in your own AI tools." },
@@ -274,7 +267,11 @@ export const SKY_MESSAGES: MessageBundle = {
   "sky.onboarding.cardSecretaryDesc": { "zh-CN": "用你连上的 AI 工具，起个名字就能聊；它能记住你的偏好，之后还能接到手机聊天软件上。", en: "Uses the AI tool you connected — name it and start chatting. It can remember your preferences, and you can reach it from mobile chat apps later." },
   "sky.onboarding.cardSecretaryAction": { "zh-CN": "新建个人秘书 →", en: "New secretary →" },
   "sky.onboarding.installWrittenAction": { "zh-CN": "先安装「如AI所书」→", en: "Install As AI Has Written →" },
-  "sky.onboarding.writtenMissingNote": { "zh-CN": "这需要「如AI所书」插件（聊天、秘书和团队都在里面），点下方按钮去安装。", en: "This needs the As AI Has Written plugin (chat, secretaries, and teams). Click below to install it." },
+  "sky.onboarding.writtenMissingNote": { "zh-CN": "这需要「如AI所书」插件（聊天、秘书、团队和 CLI 组都在里面），点下方按钮去安装。", en: "This needs the As AI Has Written plugin (chat, secretaries, teams, and CLI groups). Click below to install it." },
+  "sky.catalog.cliRunningBadgeAria": { "zh-CN": "{count} 个 CLI 窗格运行中", en: "{count} CLI panes running" },
+  "sky.chrome.cliAttentionDotAria": { "zh-CN": "有 CLI 窗格等待输入或异常退出", en: "CLI panes waiting for input or exited with error" },
+  "sky.chrome.cliRunningTitleSuffix": { "zh-CN": "（{count} 个 CLI 运行中）", en: " ({count} CLI running)" },
+  "sky.chrome.writtenRequiredForCli": { "zh-CN": "请先在「插件与市场」安装「如AI所书」以使用 CLI 组。", en: "Install As AI Has Written in Plugins & Market to use CLI Groups." },
   "sky.catalog.statusBookmarks": { "zh-CN": "{count} 枚书签", en: "{count} bookmarks" },
   "sky.catalog.statusWorkspaces": { "zh-CN": "{count} 工作区", en: "{count} workspaces" },
   "sky.catalog.statusIdentities": { "zh-CN": "{count} 身份", en: "{count} identities" },

@@ -24,7 +24,7 @@ import { JsonRpcPeer, LineTransport, hikooEnv, isProcessAlive, unpackedPath, typ
 import { checkId, resolveHikooHome } from "@hikoo-core/ai-scroll-spec";
 import { servicePaths, type ServicePaths } from "./local-security.js";
 import { openDaemonStderrLog } from "./plugin-logger.js";
-import { gatewayWizardTimeoutMs, isTurnRpc } from "./turn-rpc.js";
+import { hostCallTimeoutMs, sessionOpenRpcTimeoutMs } from "./turn-rpc.js";
 import type { InstalledRelease, PluginInventory, PluginVerifyParams, PluginVerifyResult, ReleaseSignature } from "./installer.js";
 
 export type ClientRole = "shell" | "cli" | "control" | "member";
@@ -607,12 +607,10 @@ export class ThroneClient {
       await this.reconnect();
     }
     // Reconnect before a new request. Never retry a submitted call with an unknown outcome.
-    const defaultTimeout =
-      (method === "plugins.call" || method === "capabilities.call")
-        ? (isTurnRpc(params.method, params.params) ? 0 : gatewayWizardTimeoutMs(params.method, params.params) ?? 120_000)
-        : method === "plugins.install"
-          ? 180_000
-          : 120_000;
+    const delegated = method === "plugins.call" || method === "capabilities.call";
+    const defaultTimeout = delegated ? hostCallTimeoutMs(params.method, params.params)
+      : method === "hostMcp.call" ? hostCallTimeoutMs(method, params)
+      : method === "plugins.install" ? 180_000 : sessionOpenRpcTimeoutMs(method, params) ?? 120_000;
     return this.peer.call<T>(method, params, timeoutMs ?? defaultTimeout);
   }
   listPlugins() {

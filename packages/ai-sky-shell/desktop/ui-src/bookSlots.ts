@@ -10,7 +10,6 @@ export interface BookPortalSlots {
   capabilityRailFooter: HTMLElement | null;
   utilityMoreSlot: HTMLElement | null;
   catalogContent: HTMLElement | null;
-  cliWorkbenchContent: HTMLElement | null;
   evaluationComingSoonContent: HTMLElement | null;
   feedbackContent: HTMLElement | null;
   settingsPanel: HTMLElement | null;
@@ -20,11 +19,6 @@ export interface BookPortalSlots {
 }
 
 export function renderBookPageShell(capability: BookCapabilityDescriptor): string {
-  if (capability.id === "cli-workbench") {
-    return `<section class="capability-page book-tab-page paper-drawer-host hikoo-cli-workbench-page" id="panel-cli-workbench" hidden>
-      <div class="hikoo-tabbed-host" id="cli-workbench-content"></div>
-    </section>`;
-  }
   if (capability.id === "evaluation" && BUILTIN_PAGE_IDS.has("evaluation")) {
     return `<section class="capability-page book-tab-page paper-drawer-host hikoo-evaluation-cs-page" id="panel-evaluation" hidden>
       <div class="hikoo-evaluation-cs-host" id="evaluation-coming-soon-content"></div>
@@ -62,7 +56,6 @@ export function queryBookSlots(embeddedPageIds: readonly string[]): BookPortalSl
     capabilityRailFooter: document.getElementById("capability-rail-footer"),
     utilityMoreSlot: document.getElementById("sky-utility-more-slot"),
     catalogContent: document.getElementById("catalog-content"),
-    cliWorkbenchContent: document.getElementById("cli-workbench-content"),
     evaluationComingSoonContent: document.getElementById("evaluation-coming-soon-content"),
     feedbackContent: document.getElementById("feedback-content"),
     settingsPanel: document.getElementById("panel-settings"),

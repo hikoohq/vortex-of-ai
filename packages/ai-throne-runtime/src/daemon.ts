@@ -34,6 +34,7 @@ import {
   type TerminalDataEvent,
   type TerminalExitEvent,
   type TerminalOpenedEvent,
+  type TerminalStateEvent,
 } from "@hikoo-core/ai-law-contracts";
 import { directories, object, readCatalog, string as nonEmptyString } from "@hikoo-core/ai-scroll-spec";
 import { bundledPluginsDirectory, communityPinSchema, JsonRpcPeer, LineTransport, readJsonFile, unpackedPath, writeJsonAtomic, type CommunityPin } from "@hikoo-core/ai-tide-core";
@@ -238,6 +239,7 @@ export async function startThroneDaemon(
     if (terminalPeer || pty.isAttached(event.terminalId)) emit("terminal.data", event, owner, terminalPeer);
   });
   pty.onExit((event, owner) => emit("terminal.exit", event, owner));
+  pty.onState((event, owner) => emit("terminal.state", event, owner));
   const pluginCalls = new Map<string, Set<Promise<unknown>>>();
   let restartScheduled = false;
   const trackPluginCall = <T>(pluginId: string, promise: Promise<T>): Promise<T> => {
@@ -637,6 +639,8 @@ export async function startThroneDaemon(
             if (!terminalPeer || pty.info((payload as TerminalDataEvent).terminalId)?.meta?.workbench !== true) return;
           } else if (topic === "terminal.opened") {
             if ((payload as TerminalOpenedEvent).session.meta?.workbench !== true) return;
+          } else if (topic === "terminal.state") {
+            if ((payload as TerminalStateEvent).workbench !== true) return;
           } else if (topic !== "terminal.exit" || (payload as TerminalExitEvent).workbench !== true) return;
         }
         if (

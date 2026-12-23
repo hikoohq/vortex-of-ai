@@ -52,6 +52,7 @@ async function fixture(t: TestContext, {
   const protocol = { handle() {}, registerSchemesAsPrivileged() {} };
   const session = { protocol, on() {}, off() {}, setPermissionRequestHandler() {}, setPermissionCheckHandler() {} };
   let nextId = 0;
+  const allContents = new Map<number, Contents>();
   class Contents extends EventEmitter {
     readonly id = ++nextId;
     readonly mainFrame = { url: "" };
@@ -59,6 +60,10 @@ async function fixture(t: TestContext, {
     readonly sent: unknown[][] = [];
     readonly edits: string[] = [];
     captures = 0;
+    constructor() {
+      super();
+      allContents.set(this.id, this);
+    }
     async loadURL(url: string) {
       if (loadQuickFeedback && url.endsWith("/quick-feedback.html")) await loadQuickFeedback();
       this.mainFrame.url = url;
@@ -74,7 +79,10 @@ async function fixture(t: TestContext, {
       return { isEmpty: () => false, toDataURL: () => "data:image/png;base64,AA==" };
     }
     isDestroyed() { return false; }
-    close() { this.emit("destroyed"); }
+    close() {
+      allContents.delete(this.id);
+      this.emit("destroyed");
+    }
   }
   const createdViews: ContentsView[] = [];
   class ContentsView {
@@ -120,6 +128,7 @@ async function fixture(t: TestContext, {
   const copiedLinks: string[] = [];
   const electron = {
     app, BrowserWindow: Window, WebContentsView: ContentsView, protocol, session: { defaultSession: session },
+    webContents: { fromId: (id: number) => allContents.get(id) },
     nativeImage: { createFromBuffer: () => ({ toBitmap: () => Buffer.alloc(0) }) },
     nativeTheme: {}, ipcMain: { handle: ipcHandlers.set.bind(ipcHandlers) },
     Menu: {
@@ -372,8 +381,16 @@ test("official plugin navigation forwards valid fields and rejects invalid ones 
   const host = f.asWindow(shell.window);
   const pageId = "cli-workbench";
   const valid = { pageId, returnPageId: "written-chat", selectedHarnessId: "codex-cli", cwd: "/" + "a".repeat(1023) };
+  const expectedNormalized = {
+    pageId: "written-chat",
+    section: "chat",
+    tab: "cli-groups",
+    returnPageId: "written-chat",
+    selectedHarnessId: "codex-cli",
+    cwd: valid.cwd,
+  };
   assert.equal(await plugin.invoke("shell.navigate", valid), true);
-  assert.deepEqual(host.webContents.sent.at(-1), [SKY_IPC.EVENT, "shell.navigate", valid]);
+  assert.deepEqual(host.webContents.sent.at(-1), [SKY_IPC.EVENT, "shell.navigate", expectedNormalized]);
   for (const invalid of [
     { returnPageId: "harness" }, { returnPageId: "written-chat\n" }, { returnPageId: "a".repeat(129) },
     { selectedHarnessId: "invalid/id" }, { selectedHarnessId: "codex\n" }, { selectedHarnessId: "a".repeat(129) },
@@ -381,7 +398,13 @@ test("official plugin navigation forwards valid fields and rejects invalid ones 
   ]) {
     await assert.rejects(plugin.invoke("shell.navigate", { pageId, ...invalid }), { code: "INVALID_ARGUMENT" });
   }
-  assert.deepEqual(host.webContents.sent, [[SKY_IPC.EVENT, "shell.navigate", valid]]);
+  assert.deepEqual(host.webContents.sent, [[SKY_IPC.EVENT, "shell.navigate", expectedNormalized]]);
+  assert.equal(await plugin.invoke("shell.navigate", { pageId: "plugin-hikoo-path-of-ai", returnPageId: "cli-workbench" }), true);
+  assert.deepEqual(host.webContents.sent.at(-1), [
+    SKY_IPC.EVENT,
+    "shell.navigate",
+    { pageId: "plugin-hikoo-path-of-ai", returnPageId: "written-chat" },
+  ]);
 
   const usageLink = { pageId: "written-usage", section: "usage", workspaceId: "ws-demo", action: "range:90d" };
   assert.equal(await plugin.invoke("shell.navigate", usageLink), true);
@@ -862,17 +885,24 @@ test("feedbackCaptureAndOpen keeps the full-page path when quick feedback assets
   assert.deepEqual(await host.invoke("shell.overlay.quickFeedbackState"), { available: false, open: false, session: null });
   assert.equal((await host.invoke<ShellOverlayState>("shell.overlay.setQuickFeedback", { open: true })).quickFeedbackOpen, false);
 
-  // Track active bookmark via shell.setBookmarkPage and trigger 0-arg capture.
-  assert.equal(await host.invoke("shell.setBookmarkPage", { pageId: "cli-workbench" }), true);
+  // Track active bookmark via shell.setBookmarkPage and reject retired cli-workbench bookmark.
+  await assert.rejects(host.invoke("shell.setBookmarkPage", { pageId: "cli-workbench" }), { code: "INVALID_ARGUMENT" });
+  assert.equal(await host.invoke("shell.setBookmarkPage", { pageId: "written-chat" }), true);
   assert.equal(await host.feedbackCaptureAndOpen!(), true);
   const navEvent = mainWindow.webContents.sent.find(([, topic]) => topic === "shell.navigate");
   const prefillEvent = mainWindow.webContents.sent.find(([, topic]) => topic === FEEDBACK_PREFILL_EVENT);
   assert.deepEqual(navEvent, [SKY_IPC.EVENT, "shell.navigate", { pageId: "feedback" }]);
   assert.ok(prefillEvent);
   const prefill = prefillEvent[2] as FeedbackPrefillPayload;
-  assert.equal(prefill.originPageId, "cli-workbench");
-  assert.equal(prefill.capture.originPageId, "cli-workbench");
+  assert.equal(prefill.originPageId, "written-chat");
+  assert.equal(prefill.capture.originPageId, "written-chat");
   assert.ok(prefill.capture.shell?.dataUrl.startsWith("data:image/png;base64,"));
+
+  // Legacy cli-workbench origin override maps cleanly to written-chat.
+  mainWindow.webContents.sent.length = 0;
+  assert.equal(await host.feedbackCaptureAndOpen!("cli-workbench"), true);
+  const legacyPrefill = mainWindow.webContents.sent.find(([, topic]) => topic === FEEDBACK_PREFILL_EVENT)?.[2] as FeedbackPrefillPayload;
+  assert.equal(legacyPrefill?.originPageId, "written-chat");
 
   // Explicit origin override also works and syncHostContext updates origin cleanly.
   mainWindow.webContents.sent.length = 0;
@@ -1563,4 +1593,50 @@ test("hot-updating a plugin while market provider lookup is in flight rejects th
 
   await assert.rejects(firstCall, { code: "FAILED_PRECONDITION" });
   assert.deepEqual(delegatedCalls, []);
+});
+
+test("shell registers workbench windows on terminal.list/terminal.open/locations.openTerminal and delivers terminal.state", async t => {
+  const f = await fixture(t);
+  setEnv(t, "HIKOO_DISABLE_UPDATE_CHECK", "1");
+  Object.assign(f.throne, {
+    call: async (_id: string, method: string) => {
+      if (method === "terminal.list") return { sessions: [] };
+      if (method === "terminal.open") return { session: { terminalId: "t-open", meta: { workbench: true } } };
+      if (method === "locations.openTerminal") return { opened: true, mode: "embedded", terminalId: "t-loc" };
+      return { ok: true };
+    },
+  });
+  const shell = await launchSkyShell({ entry, electron: f.electron, throne: f.throne, userDataDir: f.root });
+  t.after(() => shell.close());
+  const hostWin = f.asWindow(shell.window);
+  const host = f.bridge(hostWin);
+  const writtenId = "hikoo.as-ai-has-written";
+  const writtenView = await f.mount(shell, writtenId);
+  const writtenFakeView = hostWin.contentView.children.at(-1);
+  assert.ok(writtenFakeView);
+  const pathView = await f.mount(shell, official);
+  const pathFakeView = hostWin.contentView.children.at(-1);
+  assert.ok(pathFakeView);
+
+  // Register host via direct terminal.list(scope=workbench), written via terminal.open(surface=workbench),
+  // and path via locations.openTerminal(surface=workbench).
+  await host.invoke("terminal.list", { scope: "workbench" });
+  await writtenView.invoke("terminal.open", { surface: "workbench", cwd: "/tmp" });
+  await pathView.invoke("locations.openTerminal", { surface: "workbench", harness: "codex", cwd: "/tmp" });
+
+  const statePayload = { terminalId: "t-open", activity: "awaiting-input", workbench: true };
+  shell.emitEvent("terminal.state", statePayload);
+
+  assert.ok(
+    hostWin.webContents.sent.some(([ch, topic, p]) => ch === SKY_IPC.EVENT && topic === "terminal.state" && (p as { terminalId?: string })?.terminalId === "t-open"),
+    "host mainWindow must receive workbench terminal.state after direct terminal.list(scope=workbench)",
+  );
+  assert.ok(
+    writtenFakeView.webContents.sent.some(([ch, topic, p]) => ch === SKY_IPC.EVENT && topic === "terminal.state" && (p as { terminalId?: string })?.terminalId === "t-open"),
+    "embedded workbench view must receive terminal.state after terminal.open(surface=workbench)",
+  );
+  assert.ok(
+    pathFakeView.webContents.sent.some(([ch, topic, p]) => ch === SKY_IPC.EVENT && topic === "terminal.state" && (p as { terminalId?: string })?.terminalId === "t-open"),
+    "embedded view must receive terminal.state after locations.openTerminal(surface=workbench)",
+  );
 });

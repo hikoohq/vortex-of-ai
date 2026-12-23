@@ -324,16 +324,19 @@ test("installation guides are selected from live metadata and overflow remains d
 });
 
 test("scenarios use existing shell focus, validated options and plugin settings fallback", () => {
-  const installedPageIds = new Set(["written-templates", "written-secretary"]);
+  const installedPageIds = new Set(["written-chat", "written-templates", "written-secretary"]);
   const options = { installedPageIds, selectedHarnessId: "codex" };
   assert.deepEqual(buildOnboardingScenarioNavigation({ ...options, scenario: "write-code", cwd: " /code/project " }), {
-    pageId: "cli-workbench", focus: { action: "write-code", selectedHarnessId: "codex", cwd: "/code/project" },
+    pageId: "written-chat", focus: { section: "chat", tab: "cli-groups", action: "write-code", selectedHarnessId: "codex", cwd: "/code/project" },
   });
   for (const cwd of ["/code\nproject", "/" + "a".repeat(1024)]) {
     assert.deepEqual(buildOnboardingScenarioNavigation({ ...options, scenario: "write-code", selectedHarnessId: "bad/id", cwd }), {
-      pageId: "cli-workbench", focus: { action: "write-code" },
+      pageId: "written-chat", focus: { section: "chat", tab: "cli-groups", action: "write-code" },
     });
   }
+  assert.deepEqual(buildOnboardingScenarioNavigation({ ...options, scenario: "write-code", installedPageIds: new Set() }), {
+    pageId: "market", focus: { tab: "installed" }, requiresPluginInstall: true, missingPluginPageId: "written-chat",
+  });
   assert.deepEqual(buildOnboardingScenarioNavigation({ ...options, scenario: "browse-templates" }), {
     pageId: "written-templates", focus: { section: "templates", action: "browse-templates", selectedHarnessId: "codex" },
   });

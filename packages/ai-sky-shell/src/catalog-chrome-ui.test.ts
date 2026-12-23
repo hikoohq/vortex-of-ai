@@ -23,6 +23,7 @@ interface LoadedChromeModule {
     resources: readonly unknown[];
     resourcesLoaded?: boolean;
     hubError: string;
+    cliRunningCount?: number;
     onRefresh: () => void;
     onGotoPage: (pageId: string) => void;
     onOpenMarketInstalled: () => void;
@@ -33,6 +34,9 @@ interface LoadedChromeModule {
   getEvaluationComingSoonContent: () => { title: string; badge: string; subtitle: string };
   useSkyChrome: (opts: Record<string, unknown>) => void;
   SHELL_SLOTS: readonly { pageId: string }[];
+  summarizeWorkbenchCliSessions: (
+    sessions: readonly { status: string; activity?: string; exitCode?: number | null; signal?: string | null }[],
+  ) => { runningCount: number; awaitingCount: number; errorExitedCount: number; attentionCount: number };
   SKY_MESSAGES: MessageBundle;
   registerSkyI18n: () => void;
 }
@@ -45,7 +49,7 @@ function loadModule(): Promise<LoadedChromeModule> {
       'export { CatalogView } from "./CatalogView.tsx";',
       'export { EvaluationComingSoon, getEvaluationComingSoonContent } from "./EvaluationComingSoon.tsx";',
       'export { useSkyChrome } from "./skyChrome.tsx";',
-      'export { SHELL_SLOTS } from "./types.ts";',
+      'export { SHELL_SLOTS, summarizeWorkbenchCliSessions } from "./types.ts";',
     ].join("\n"),
   ));
 }
@@ -69,9 +73,10 @@ function makeSimpleBridge(locale: UiPreferences["locale"] = "zh-CN"): UiBridge {
 }
 
 describe("Wave A sky-shell catalog and top chrome behavior", () => {
-  it("renders all 16 catalog volumes with zero footer or statusbar chrome", async () => {
+  it("renders all 15 catalog volumes with zero footer or statusbar chrome and routes CLI running badge to written-chat", async () => {
     const { CatalogView, SHELL_SLOTS } = await loadModule();
-    assert.equal(SHELL_SLOTS.length, 16);
+    assert.equal(SHELL_SLOTS.length, 15);
+    assert.equal(SHELL_SLOTS.some((s) => s.pageId === "cli-workbench"), false);
     const prevLocale = i18n.get();
     i18n.set("zh-CN");
     try {
@@ -91,6 +96,7 @@ describe("Wave A sky-shell catalog and top chrome behavior", () => {
                     resources: [],
                     resourcesLoaded: true,
                     hubError: "",
+                    cliRunningCount: 3,
                     onRefresh: () => {},
                     onGotoPage: () => {},
                     onOpenMarketInstalled: () => {},
@@ -104,15 +110,19 @@ describe("Wave A sky-shell catalog and top chrome behavior", () => {
           });
 
           const cards = container.findAll((el) => el.classList.contains("hikoo-codex-card"));
-          assert.equal(cards.length, 16, "all 16 volumes should render on page 1");
+          assert.equal(cards.length, 15, "all 15 volumes should render on page 1");
           assert.equal(container.findAll((el) => el.tagName === "FOOTER").length, 0);
           assert.equal(container.findAll((el) => el.classList.contains("sp-statusbar")).length, 0);
+          const badges = container.findAll((el) => el.classList.contains("hikoo-codex-badge"));
+          assert.equal(badges.length, 1);
+          assert.equal(badges[0]?.textContent, "3");
+          assert.match(badges[0]?.getAttribute("aria-label") ?? "", /3 个 CLI 窗格运行中/);
           // Issue #11: Coming-soon slots excluded from ready denominator and labeled explicitly
           const soonBadges = container.findAll((el) => el.classList.contains("hikoo-codex-coming-soon-badge"));
           assert.equal(soonBadges.length, 2, "expected 2 coming-soon badges (evaluation + echoes-insight)");
           const showcaseDesc = container.findAll((el) => el.classList.contains("hikoo-catalog-showcase-desc"))[0];
           assert.ok(showcaseDesc, "expected showcase description");
-          assert.match(showcaseDesc.textContent, /已就绪\s+\d+\s*\/\s*14.*另有 2 卷即将上线/);
+          assert.match(showcaseDesc.textContent, /已就绪\s+\d+\s*\/\s*13.*另有 2 卷即将上线/);
 
           // R-18: EN catalog SVG emblems must never leak Chinese sigils (量/知/馈)
           i18n.set("en");
@@ -283,5 +293,33 @@ describe("Wave A sky-shell catalog and top chrome behavior", () => {
     } finally {
       i18n.set(prevLocale);
     }
+  });
+
+  it("B13+H4: summarizes running, awaiting-input, and non-zero/signaled exited workbench CLI sessions", async () => {
+    const { summarizeWorkbenchCliSessions } = await loadModule();
+    // Pure idle running pane -> running=1, attention=0
+    assert.deepEqual(
+      summarizeWorkbenchCliSessions([{ status: "running", activity: "idle" }]),
+      { runningCount: 1, awaitingCount: 0, errorExitedCount: 0, attentionCount: 0 },
+    );
+    // Sole pane abnormal exit (exitCode != 0 or signal) -> running=0, errorExited=1, attention=1
+    assert.deepEqual(
+      summarizeWorkbenchCliSessions([{ status: "exited", exitCode: 1, signal: null }]),
+      { runningCount: 0, awaitingCount: 0, errorExitedCount: 1, attentionCount: 1 },
+    );
+    assert.deepEqual(
+      summarizeWorkbenchCliSessions([{ status: "exited", exitCode: null, signal: "SIGTERM" }]),
+      { runningCount: 0, awaitingCount: 0, errorExitedCount: 1, attentionCount: 1 },
+    );
+    // Normal exit (exitCode 0) -> attention=0; mixed running + awaiting + error -> all counted accurately
+    assert.deepEqual(
+      summarizeWorkbenchCliSessions([
+        { status: "exited", exitCode: 0, signal: null },
+        { status: "running", activity: "active" },
+        { status: "running", activity: "awaiting-input" },
+        { status: "exited", exitCode: 2, signal: null },
+      ]),
+      { runningCount: 2, awaitingCount: 1, errorExitedCount: 1, attentionCount: 2 },
+    );
   });
 });

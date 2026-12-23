@@ -2,7 +2,7 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { TestContext } from "node:test";
-import { connectAcpStdio } from "../acp.js";
+import { connectAcpStdio, type ConnectAcpOptions } from "../acp.js";
 
 export const agent = { label: "MockACP", targetId: "mock-acp" };
 export async function temporary(t: TestContext) {
@@ -15,7 +15,8 @@ export async function fakeAgent(t: TestContext) {
   const cwd = await temporary(t), script = join(cwd, "agent.mjs");
   await writeFile(script, `
 import { JsonRpcPeer, LineTransport } from ${JSON.stringify(new URL("../index.js", import.meta.url).href)};
-import { internalError, invalidArgument } from ${JSON.stringify(import.meta.resolve("@hikoo-core/ai-law-contracts"))};
+import { internalError, invalidArgument, notSupported } from ${JSON.stringify(import.meta.resolve("@hikoo-core/ai-law-contracts"))};
+import { writeFileSync } from "node:fs";
 const peer = new JsonRpcPeer(new LineTransport({ input: process.stdin, output: process.stdout }));
 const on = (method, handler) => peer.onRequest("session/" + method, handler);
 const scenario = process.argv[2], useModes = scenario.startsWith("modes"), calls = [];
@@ -31,9 +32,15 @@ peer.onRequest("initialize", () => ({
     ...(scenario.startsWith("prompt-append") && { _meta: { antigravity: { systemPrompt: { append: true } } } }) },
   ...(scenario === "auth" && { authMethods: [{ id: "login", name: "Sign in" }] }),
 }));
+if (scenario === "initialize-timeout") peer.onRequest("initialize", () => new Promise(() => {}));
 let opened, cancel, turns = 0;
 on("new", (params) => {
   if (scenario === "auth") throw internalError("Authentication required");
+  if (scenario === "new-timeout") {
+    writeFileSync("agent.pid", String(process.pid));
+    process.stderr.write("waiting for fixture MCP");
+    return new Promise(() => {});
+  }
   opened = params;
   if (commandScenario) {
     for (const [sessionId, name] of [["other", "unrelated"], ["native", "/compact"]])
@@ -43,6 +50,9 @@ on("new", (params) => {
   return { sessionId: "native", ...model("vendor/model-a") };
 });
 on("load", (params) => {
+  if (scenario === "resume-fallback" || scenario === "resume-timeout") throw notSupported("Fixture loads by resuming");
+  if (scenario === "moved-history" && params.cwd.endsWith("missing-workspace"))
+    throw invalidArgument("Fixture workspace moved");
   const { sessionId } = params;
   opened = params;
   for (const [role, text] of [["user", "Q1"], ["agent", "A1"], ["user", "Q2"], ["agent", "A2"]])
@@ -50,6 +60,7 @@ on("load", (params) => {
   if (commandScenario) return { availableCommands: [{ name: "compact" }] };
   return useModes ? { modes: { currentModeId: "default", availableModes: [{ id: "default" }, { id: "yolo" }] } } : mode("default");
 });
+on("resume", () => scenario === "resume-timeout" ? new Promise(() => {}) : { sessionId: "native" });
 for (const method of ["set_config_option", "set_mode"]) on(method, (params) => {
   calls.push({ method: "session/" + method, params });
   if (scenario.endsWith("error")) throw internalError("mode rejected");
@@ -83,8 +94,8 @@ on("list", ({ cursor, cwd }) => ({ sessions: (cursor ? ["s-3"] : ["s-1", "s-2"])
 on("close", () => ({}));
 `);
   const plan = (scenario: string, workdir = cwd) => ({ command: process.execPath, cwd: workdir, args: [script, scenario], env: {} });
-  const connect = async (scenario: string, workdir?: string) => {
-    const conn = await connectAcpStdio(plan(scenario, workdir), { ...agent, timeoutMs: 5_000 });
+  const connect = async (scenario: string, workdir?: string, options?: Omit<ConnectAcpOptions, "label">) => {
+    const conn = await connectAcpStdio(plan(scenario, workdir), { ...agent, timeoutMs: 5_000, ...options });
     t.after(() => conn.stop());
     return conn;
   };

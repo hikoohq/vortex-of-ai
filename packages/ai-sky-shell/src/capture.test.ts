@@ -107,6 +107,7 @@ test("standalone shell accepts only workbench lifecycle and peer-routed terminal
     ["terminal.opened", { session: { kind: "auth" } }, { session: { meta: { workbench: true } } }, "workbench"],
     ["terminal.data", { data: "group output" }, { data: "shared output", attachId: "peer" }, "peer"],
     ["terminal.exit", { terminalId: "inline" }, { terminalId: "shared", workbench: true }, "workbench"],
+    ["terminal.state", { terminalId: "inline", activity: "active" }, { terminalId: "shared", activity: "awaiting-input", workbench: true }, "workbench"],
   ] as const) {
     assert.equal(terminalEventAudience(topic, legacy, true), "ignore");
     assert.equal(terminalEventAudience(topic, legacy, false), "main");
