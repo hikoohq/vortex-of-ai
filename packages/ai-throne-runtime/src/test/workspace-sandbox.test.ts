@@ -64,6 +64,34 @@ test("workspace sandbox assigns writable tool caches and preserves an existing p
   } finally { await sandbox.release?.(); }
 });
 
+test("standalone sessions include a new engine directory and exclude files and dangling links", {
+  skip: process.platform !== "darwin" && process.platform !== "linux",
+}, async t => {
+  const { base, root } = await fixture(t);
+  const home = join(base, "user"), engine = join(home, ".aider");
+  const link = join(home, "dangling"), file = join(home, "config-file");
+  await mkdir(home);
+  await symlink(join(base, "missing-target"), link);
+  await writeFile(file, "keep");
+  setTestEnv(t, "HOME", home);
+  const scope = await prepareWorkspaceSandbox(root, { repos: [] }, "ext-fixture", undefined,
+    { dataDir: engine, configDir: file, stateDir: link, cacheDir: join(link, "nested") },
+    join(base, "hikoo-home"), join(base, "private"), "cli", false, false, undefined, { ephemeralTemp: true });
+  t.after(() => scope.release?.());
+  const allowed = scope.fileBoundary?.writeRoots;
+  assert.ok(allowed?.includes(engine));
+  for (const excluded of [home, file, link, join(link, "nested"), join(base, "missing-target")]) {
+    assert.equal(allowed?.includes(excluded), false, excluded);
+  }
+  if (process.platform === "darwin" && seatbelt.supported) {
+    const history = join(engine, "hikoo-sessions", "first.md");
+    await execute(seatbeltExecutable, ["-p", "(version 1)(allow default)" + scope.rules, process.execPath, "-e",
+      "const fs = require('node:fs'); const file = process.argv[1]; fs.mkdirSync(require('node:path').dirname(file), { recursive: true }); fs.writeFileSync(file, 'first turn');",
+      history], { timeout: 5_000 });
+    assert.equal(await readFile(history, "utf8"), "first turn");
+  }
+});
+
 test("native network profiles cover the 2 × 3 egress matrix and Linux socat degradation", () => {
   for (const local of SANDBOX_LOCAL_PORT_MODES) {
     for (const mode of SANDBOX_EGRESS_MODES) {

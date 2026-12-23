@@ -485,22 +485,25 @@ test("NSIS stops the exact current and legacy executables before copying and rem
   const uninstall = source.slice(source.indexOf('Section "Uninstall"'));
   assert.match(install, /StopHikooProcesses.*\$\{EXE\}.*\$\{LEGACY_DIR\}.*\n[\s\S]*File \/r/);
   assert.match(uninstall, /StopHikooProcesses.*\$\{EXE\}.*[\s\S]*RMDir \/r/);
-  assert.match(source, /Get-ScheduledTask/);
-  assert.match(source, /Stop-ScheduledTask/);
-  assert.match(source, /Unregister-ScheduledTask/);
-  assert.match(source, /\.CloseMainWindow\(/);
-  assert.match(source, /\.WaitForExit\(/);
+  assert.match(source, /-ExecutionPolicy Bypass -File/);
+  assert.doesNotMatch(source, /app\.asar|hikoo-stop\.mjs|ELECTRON_RUN_AS_NODE/);
   const scripts = source.match(/FileOpen \$2 "[^"]+hikoo-stop\.(?:mjs|ps1)" w[\s\S]*?FileClose \$2/g);
-  assert.equal(scripts?.length, 2);
-  const contents = scripts.map(script => [...script.matchAll(/FileWrite \$2 `(.*)\$\\r\$\\n`/g)]
-    .map(([, line]) => line.replaceAll("$$", () => "$")).join("\n"));
-  const nodeCheck = spawnSync(process.execPath, ["--input-type=module", "--check"], { input: contents[0], encoding: "utf8" });
-  assert.equal(nodeCheck.status, 0, nodeCheck.stderr);
+  assert.equal(scripts?.length, 1);
+  const contents = [...scripts[0].matchAll(/FileWrite \$2 `(.*)\$\\r\$\\n`/g)]
+    .map(([, line]) => line.replaceAll("$$", () => "$")).join("\n");
+  assert.match(contents, /schtasks\.exe/);
+  assert.match(contents, /\/Query \/TN \$name \/XML/);
+  assert.match(contents, /\$owned -notcontains \$command[\s\S]*\/End \/TN \$name/);
+  assert.match(contents, /\$Uninstall -and .*LogonTrigger[\s\S]*\/Delete \/TN \$name \/F/);
+  assert.match(contents, /\[IO\.Path\]::GetFullPath/);
+  assert.match(contents, /\$owned -contains \$path[\s\S]*\.CloseMainWindow\(\)[\s\S]*\.AddMilliseconds\(2500\)[\s\S]*\.WaitForExit\(/);
+  assert.match(contents, /\(Get-FullExecutablePath \$current\.Path\) -ne \$item\.Path[\s\S]*Stop-Process -Id \$current\.Id -Force/);
+  assert.match(contents, /Stop-Process -Id \$current\.Id -Force[\s\S]*\.AddSeconds\(5\)[\s\S]*\.WaitForExit\(/);
   if (process.platform === "win32") {
     const root = await mkdtemp(join(tmpdir(), "hikoo-installer-ps-"));
     t.after(() => rm(root, { recursive: true, force: true }));
     const path = join(root, "stop.ps1");
-    await writeFile(path, contents[1]);
+    await writeFile(path, contents);
     const parse = spawnSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command",
       "$tokens = $null; $parseErrors = $null; [void][System.Management.Automation.Language.Parser]::ParseFile($env:HIKOO_TEST_STOP_SCRIPT, [ref]$tokens, [ref]$parseErrors); if ($parseErrors) { $parseErrors; exit 1 }"],
     { env: { ...process.env, HIKOO_TEST_STOP_SCRIPT: path }, encoding: "utf8" });

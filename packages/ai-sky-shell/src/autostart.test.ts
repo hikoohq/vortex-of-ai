@@ -206,6 +206,17 @@ test("refresh reloads the current executable without enabling opted-out preferen
   assert.deepEqual(JSON.parse(await readFile(file, "utf8")), { enabled: false });
 });
 
+test("systemd unit quotes literal dollar signs in the installation path", async t => {
+  const { defaultHome, osHome } = await fixture(t);
+  await mkdir(defaultHome);
+  const executable = "/opt/Hikoo $install/${release}/Hikoo";
+  const startup = new DesktopAutostart(defaultHome, executable, async () => ({ stdout: "" }), "linux");
+  await startup.ensure();
+  const label = "com.hikoohq.throne." + createHash("sha256").update(defaultHome).digest("hex").slice(0, 12);
+  const unit = await readFile(join(osHome, ".config", "systemd", "user", label + ".service"), "utf8");
+  assert.ok(unit.includes('ExecStart="/opt/Hikoo $$install/$${release}/Hikoo"'));
+});
+
 test("refresh waits for the old LaunchAgent daemon lock before bootstrapping", {
   skip: !process.getuid, timeout: 3_000,
 }, async t => {

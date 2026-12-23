@@ -24,7 +24,7 @@ const xml = (s: string) =>
     (c) => ({ "<": "&lt;", ">": "&gt;", "&": "&amp;", '"': "&quot;", "'": "&apos;" })[c]!,
   );
 const unitArg = (s: string) =>
-  '"' + s.replaceAll("\\", "\\\\").replaceAll('"', '\\"').replaceAll("%", "%%").replaceAll("$", "$$") + '"';
+  '"' + s.replaceAll("\\", "\\\\").replaceAll('"', '\\"').replaceAll("%", "%%").replaceAll("$", "$$$$") + '"';
 
 const serviceLabel = (home: string) => "com.hikoohq.throne." + createHash("sha256").update(home).digest("hex").slice(0, 12);
 const labelPattern = /^com\.hikoohq\.throne\.[0-9a-f]{12}$/;

@@ -17,6 +17,17 @@ function pathRegex(directory: string, suffix: string) {
   return "(regex " + JSON.stringify("^" + prefix + suffix + "$") + ")";
 }
 
+async function engineDirectory(path: string): Promise<string | undefined> {
+  const entry = await lstat(path).catch((error: NodeJS.ErrnoException) => {
+    if (error.code === "ENOENT" || error.code === "ENOTDIR") return;
+    throw error;
+  });
+  if (entry) return existingSandboxDirectory(path);
+  const parent = dirname(path);
+  // Resolve the existing ancestor before allowing an engine to create its state.
+  if (parent !== path && await engineDirectory(parent)) return canonicalSandboxPath(path);
+}
+
 async function accountWritePaths(accountDir?: string, files: readonly string[] = []) {
   if (!accountDir || !isAbsolute(accountDir) || !files.length) return [];
   const base = resolve(accountDir);
@@ -205,7 +216,7 @@ export async function prepareWorkspaceSandbox(
   const [engine, canonicalHome, userHome, privateDir] = await Promise.all([
     Promise.all(enginePaths.filter(
       (value): value is string => value !== undefined && isAbsolute(value),
-    ).map(existingSandboxDirectory)),
+    ).map(engineDirectory)),
     canonicalSandboxPath(hikooHome),
     canonicalSandboxPath(homedir()),
     canonicalSandboxPath(privateRoot),

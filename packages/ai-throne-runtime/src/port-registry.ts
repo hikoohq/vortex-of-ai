@@ -17,6 +17,7 @@ const leaseSchema = z.object({
   kind: z.enum(["managed", "external"]),
   protocol: workspacePortProtocol,
   url: z.string(),
+  urlIsDefault: z.boolean().optional(),
   pid: workspacePortPid.optional(),
   pgid: workspacePortPid.optional(),
   label: z.string().optional(),
@@ -38,8 +39,9 @@ type Release = WorkspaceServicesRpc["workspace.ports.release"];
 type ServiceRef = Pick<WorkspacePortLease, "workspaceId" | "serviceId">;
 
 const leaseKey = ({ workspaceId, serviceId }: ServiceRef) => workspaceId + "\0" + serviceId;
-const toLease = ({ seenListeningAt: _, requestedPreferred: __, ...lease }: StoredLease): WorkspacePortLease => lease;
-const defaultUrl = (protocol: string, port: number) => `${protocol}://127.0.0.1:${port}`;
+const toLease = ({ seenListeningAt: _, requestedPreferred: __, urlIsDefault: ___, ...lease }: StoredLease): WorkspacePortLease => lease;
+export type LoopbackHost = "127.0.0.1" | "[::1]";
+const defaultUrl = (protocol: string, port: number, host: LoopbackHost = "127.0.0.1") => `${protocol}://${host}:${port}`;
 
 function portConflict(lease: StoredLease, message: string, suggestedPort?: number) {
   const { port, workspaceId, serviceId, kind, label } = lease;
@@ -80,8 +82,13 @@ function connects(host: string, port: number, signal?: AbortSignal): Promise<boo
   });
 }
 
+export async function portListeningHost(port: number, signal?: AbortSignal): Promise<LoopbackHost | undefined> {
+  if (await connects("127.0.0.1", port, signal)) return "127.0.0.1";
+  if (await connects("::1", port, signal)) return "[::1]";
+}
+
 export async function isPortListening(port: number, signal?: AbortSignal): Promise<boolean> {
-  return await connects("127.0.0.1", port, signal) || await connects("::1", port, signal);
+  return await portListeningHost(port, signal) !== undefined;
 }
 
 interface PortRegistryOptions {
@@ -99,7 +106,7 @@ export class PortRegistry {
   private readonly queue = new SerialQueue();
   private readonly managed = new Set<string>();
   private readonly canBind: typeof canBindPort;
-  private readonly listening: typeof isPortListening;
+  private readonly listening: typeof portListeningHost;
   private readonly alive: typeof isProcessAlive;
   private readonly now: () => number;
   private readonly unboundGraceMs: number;
@@ -108,7 +115,9 @@ export class PortRegistry {
   constructor(runtimeDir: string, private readonly options: PortRegistryOptions = {}) {
     this.file = join(runtimeDir, "ports.json");
     this.canBind = options.canBind ?? canBindPort;
-    this.listening = options.isListening ?? isPortListening;
+    const { isListening } = options;
+    this.listening = isListening ? async (port, signal) => await isListening(port, signal) ? "127.0.0.1" : undefined
+      : portListeningHost;
     this.alive = options.isAlive ?? isProcessAlive;
     this.now = options.now ?? Date.now;
     this.unboundGraceMs = options.unboundGraceMs ?? 60_000;
@@ -143,9 +152,10 @@ export class PortRegistry {
         });
       }
       const protocol = input.protocol ?? reusable?.protocol ?? "http";
-      const url = input.urlTemplate?.replaceAll("{port}", String(port)) ??
-        (reusable?.protocol === protocol ? reusable.url : defaultUrl(protocol, port));
+      const previousUrl = reusable?.protocol === protocol ? reusable.url : undefined;
+      const url = input.urlTemplate?.replaceAll("{port}", String(port)) ?? previousUrl ?? defaultUrl(protocol, port);
       const lease = { ...this.updatedLease(input, port, kind, protocol, url, reusable),
+        urlIsDefault: input.urlTemplate === undefined && (previousUrl === undefined || reusable?.urlIsDefault === true),
         requestedPreferred: preferred ?? reusable?.requestedPreferred };
       await this.replaceLease(leases, key, lease);
       if (kind === "managed") this.managed.add(key);
@@ -167,12 +177,15 @@ export class PortRegistry {
       }
       const reusable = previous?.port === input.port ? previous : undefined;
       const protocol = input.protocol ?? reusable?.protocol ?? "http";
-      const url = input.url ?? (reusable?.protocol === protocol ? reusable.url : defaultUrl(protocol, input.port));
-      const listening = await this.listening(input.port);
-      const lease = this.updatedLease(input, input.port, "external", protocol, url, reusable);
-      if (listening) lease.seenListeningAt = lease.updatedAt;
+      const host = await this.listening(input.port);
+      const previousUrl = reusable?.protocol === protocol ? reusable.url : undefined;
+      const urlIsDefault = input.url === undefined && (previousUrl === undefined || reusable?.urlIsDefault === true);
+      const url = input.url ?? (urlIsDefault && host ? defaultUrl(protocol, input.port, host)
+        : previousUrl ?? defaultUrl(protocol, input.port));
+      const lease = { ...this.updatedLease(input, input.port, "external", protocol, url, reusable), urlIsDefault };
+      if (host) lease.seenListeningAt = lease.updatedAt;
       await this.replaceLease(leases, key, lease);
-      return { lease: toLease(lease), listening };
+      return { lease: toLease(lease), listening: host !== undefined };
     });
   }
 
@@ -182,6 +195,20 @@ export class PortRegistry {
       const previous = leases.find(lease => leaseKey(lease) === key);
       if (previous?.kind !== "managed" || !this.managed.has(key)) throw failedPrecondition("Managed port reservation was lost.");
       const lease = { ...previous, pid, pgid, updatedAt: new Date(this.now()).toISOString() };
+      await this.replaceLease(leases, key, lease);
+      return toLease(lease);
+    });
+  }
+
+  readyManaged(input: WorkspacePortLease, host: LoopbackHost): Promise<WorkspacePortLease> {
+    return this.queue.run(async () => {
+      const leases = this.leases ??= await this.read(), key = leaseKey(input);
+      const previous = leases.find(lease => leaseKey(lease) === key);
+      if (previous?.kind !== "managed" || !this.managed.has(key) || previous.pid !== input.pid || previous.port !== input.port)
+        throw failedPrecondition("Managed port reservation was lost.");
+      const url = defaultUrl(previous.protocol, previous.port, host);
+      if (!previous.urlIsDefault || previous.url === url) return toLease(previous);
+      const lease = { ...previous, url, updatedAt: new Date(this.now()).toISOString() };
       await this.replaceLease(leases, key, lease);
       return toLease(lease);
     });
@@ -284,12 +311,16 @@ export class PortRegistry {
         else collected.push(lease);
       } else if (lease.pid !== undefined) {
         (this.alive(lease.pid) ? kept : collected).push(lease);
-      } else if (await this.listening(lease.port)) {
-        const seenListeningAt = new Date(now).toISOString();
-        kept.push({ ...lease, seenListeningAt });
-        refreshed ||= seenListeningAt !== lease.seenListeningAt;
       } else {
-        (lease.seenListeningAt || now - Date.parse(lease.updatedAt) > this.unboundGraceMs ? collected : kept).push(lease);
+        const host = await this.listening(lease.port);
+        if (host) {
+          const seenListeningAt = new Date(now).toISOString();
+          const url = lease.urlIsDefault ? defaultUrl(lease.protocol, lease.port, host) : lease.url;
+          kept.push({ ...lease, seenListeningAt, url });
+          refreshed ||= seenListeningAt !== lease.seenListeningAt || url !== lease.url;
+        } else {
+          (lease.seenListeningAt || now - Date.parse(lease.updatedAt) > this.unboundGraceMs ? collected : kept).push(lease);
+        }
       }
     }
     if (!collected.length && !refreshed) return leases;

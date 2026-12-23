@@ -61,6 +61,7 @@ test("IPv6-only services stay alive through slow start and become ready with the
   const script = `
     const { existsSync } = require("node:fs");
     require("node:http").createServer((req, res) => {
+      if (req.url === "/app") return res.end("reachable");
       const ready = req.url === "/health" && req.headers.host === "localhost:" + process.env.PORT && existsSync("ready");
       res.writeHead(ready ? 204 : 503).end();
     }).listen(Number(process.env.PORT), "::1");
@@ -79,8 +80,43 @@ test("IPv6-only services stay alive through slow start and become ready with the
   const ready = await eventually(read, snapshot => snapshot.status === "ready");
   assert.equal(ready.pid, slow.pid);
   assert.equal("slowStart" in ready, false);
+  assert.equal(ready.url, `http://[::1]:${port}`);
+  assert.equal((await rpc["workspace.ports.list"](workspace)).leases[0]?.url, ready.url);
+  assert.equal(await (await fetch(ready.url + "/app")).text(), "reachable");
   const logs = await rpc["workspace.services.logs"](service);
   assert.equal(logs.lines.filter(line => /starting slowly/.test(line.text)).length, 1);
+});
+
+test("TCP readiness publishes the IPv6 listener and preserves an explicit URL template", { timeout: 8_000 }, async t => {
+  const { rpc } = await fixture(t);
+  const port = await localPort();
+  const script = `require("node:http").createServer((req, res) => res.end("ready")).listen(Number(process.env.PORT), "::1");`;
+  for (const template of [undefined, "http://localhost:{port}/custom"]) {
+    const spec = nodeService(script, { port: { preferred: port }, urlTemplate: template });
+    await rpc["workspace.services.save"]({ ...workspace, services: [spec] });
+    const started = await rpc["workspace.services.start"](service);
+    const expected = template?.replace("{port}", String(port)) ?? `http://[::1]:${port}`;
+    assert.equal(started.service.status, "ready");
+    assert.equal(started.service.url, expected);
+    assert.equal(started.lease.url, expected);
+    if (!template) assert.equal(await (await fetch(started.lease.url)).text(), "ready");
+    await rpc["workspace.services.stop"](service);
+  }
+});
+
+test("external IPv6 registration uses the listening address and keeps explicit URLs", async t => {
+  const { rpc } = await fixture(t);
+  const listener = createServer(socket => socket.end());
+  await once(listener.listen(0, "::1"), "listening");
+  t.after(() => new Promise<void>(resolve => listener.close(() => resolve())));
+  const { port } = listener.address() as AddressInfo;
+  const register = (url?: string) => rpc["workspace.ports.register"]({ ...service, port, protocol: "tcp", url });
+  const initial = await register();
+  assert.equal(initial.listening, true);
+  assert.equal(initial.lease.url, `tcp://[::1]:${port}`);
+  const explicit = `tcp://localhost:${port}`;
+  assert.equal((await register(explicit)).lease.url, explicit);
+  assert.equal((await register()).lease.url, explicit);
 });
 
 test("a slow service can be stopped while start is waiting and then retried with its configured hard deadline", { timeout: 8_000 }, async t => {

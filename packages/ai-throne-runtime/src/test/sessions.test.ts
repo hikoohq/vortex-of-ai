@@ -243,6 +243,27 @@ test("only ask_user host MCP calls wait without an RPC deadline", () => {
   assert.equal(isTurnRpc("hostMcp.tools", { tool: "ask_user" }), false);
 });
 
+test("worktree creation gets the extended deadline through direct, plugin, and capability calls", async t => {
+  const peer = new JsonRpcPeer(new LineTransport({ input: new PassThrough(), output: new PassThrough() }));
+  const rpc = t.mock.method(peer, "call", async () => ({}));
+  const client = Reflect.construct(ThroneClient, [peer, "shell", { autoSpawn: false }]) as ThroneClient;
+  t.after(() => client.close());
+  const mcp = { tool: "manage_worktree", arguments: { action: "create" } };
+  for (const [method, params] of [["worktrees.create", {}], ["hostMcp.call", mcp]] as const) {
+    assert.equal(hostCallTimeoutMs(method, params), 660_000);
+    await client.request(method, params);
+    await client.call("hikoo.as-ai-has-written", method, params);
+    await client.callCapability("hikoo.core", method, params);
+  }
+  assert.deepEqual(rpc.mock.calls.map(call => [call.arguments[0], call.arguments[2]]), [
+    ["worktrees.create", 660_000], ["plugins.call", 660_000], ["capabilities.call", 660_000],
+    ["hostMcp.call", 660_000], ["plugins.call", 660_000], ["capabilities.call", 660_000],
+  ]);
+  for (const params of [{ ...mcp, arguments: { action: "remove" } }, { tool: mcp.tool }, { tool: "another_tool", arguments: mcp.arguments }]) {
+    assert.equal(hostCallTimeoutMs("hostMcp.call", params), 120_000);
+  }
+});
+
 const memberToolCalls = [
   ...["start_member", "restart_member", "add_member", "configure_member", "fallback_member"]
     .map(tool => [{ name: "hikoo-group-chat", tool, arguments: { memberId: "worker" } }, 240_000] as const),

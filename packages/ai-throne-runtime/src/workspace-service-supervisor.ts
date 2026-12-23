@@ -14,7 +14,7 @@ import {
   validateWorkspaceServices, validateWorkspaceServiceUrl, verifyWorkspacePath, writeWorkspaceFile, type WorkspaceFile,
 } from "@hikoo-core/ai-scroll-spec";
 import { ensureMacLoginShellPath, KeyedSerialQueue, parseWithSchema, hikooIdSchema, spawnOwned, stopOwned, z } from "@hikoo-core/ai-tide-core";
-import { isPortListening, PortRegistry, workspacePortNumber, workspacePortPid, workspacePortProtocol } from "./port-registry.js";
+import { portListeningHost, PortRegistry, workspacePortNumber, workspacePortPid, workspacePortProtocol, type LoopbackHost } from "./port-registry.js";
 import { registeredWorkspace } from "./session-records.js";
 
 const SLOW_START_MS = 30_000;
@@ -139,7 +139,9 @@ function childEnvironment(spec: WorkspaceServiceSpec, lease: WorkspacePortLease)
   return { ...env, [portVar]: String(lease.port), HIKOO_WORKSPACE_ID: lease.workspaceId, HIKOO_SERVICE_ID: lease.serviceId };
 }
 
-async function httpHealthy(protocol: "http" | "https", port: number, path: string, cancellation: AbortSignal, timeoutMs: number) {
+async function httpHealthy(
+  protocol: "http" | "https", port: number, path: string, cancellation: AbortSignal, timeoutMs: number,
+): Promise<LoopbackHost | undefined> {
   const request = protocol === "https" ? httpsRequest : httpRequest;
   const controller = new AbortController();
   const signal = AbortSignal.any([cancellation, controller.signal, AbortSignal.timeout(Math.ceil(timeoutMs))]);
@@ -155,12 +157,9 @@ async function httpHealthy(protocol: "http" | "https", port: number, path: strin
     req.end();
   });
   try {
-    return await new Promise<boolean>((resolve, reject) => {
-      let remaining = 2;
-      for (const host of ["127.0.0.1", "[::1]"]) {
-        void check(host).then(ok => { if (ok || --remaining === 0) resolve(ok); }, reject);
-      }
-    });
+    const ipv6 = check("[::1]").catch(() => false);
+    if (await check("127.0.0.1")) return "127.0.0.1";
+    if (await ipv6) return "[::1]";
   } finally { controller.abort(); }
 }
 
@@ -426,15 +425,15 @@ export class WorkspaceServiceSupervisor {
     const { workspaceId, serviceId, lease: { protocol, port }, probe } = run;
     const { healthPath } = run.snapshot.spec, signal = probe.signal, started = performance.now();
     const slowStartAt = started + (this.options.slowStartMs ?? SLOW_START_MS);
-    let healthy = false, lastError = "Service health check timed out.";
+    let host: LoopbackHost | undefined, lastError = "Service health check timed out.";
     try {
       while (!signal.aborted && !run.observedExit && performance.now() < run.healthDeadline) {
         const remaining = run.healthDeadline - performance.now();
-        healthy = protocol !== "tcp" && healthPath
+        host = protocol !== "tcp" && healthPath
           ? await httpHealthy(protocol, port, healthPath, signal, Math.max(1, Math.min(1_000, remaining)))
-          : await isPortListening(port, signal);
-        if (healthy && performance.now() < run.healthDeadline) break;
-        healthy = false;
+          : await portListeningHost(port, signal);
+        if (host && performance.now() < run.healthDeadline) break;
+        host = undefined;
         if (!run.snapshot.slowStart && performance.now() >= slowStartAt && performance.now() < run.healthDeadline) {
           await this.serviceQueue.run(serviceKey(run), async () => {
             if (signal.aborted || run.observedExit || run.snapshot.status !== "starting") return;
@@ -455,9 +454,15 @@ export class WorkspaceServiceSupervisor {
     if (signal.aborted || run.observedExit) return;
     await this.workspaceQueue.run(workspaceId, () => this.serviceQueue.run(serviceKey(run), async () => {
       if (signal.aborted || run.observedExit || !running(run)) return;
-      if (healthy) {
+      if (host) {
+        try { run.lease = await this.ports.readyManaged(run.lease, host); }
+        catch (error) {
+          await this.finish(run, { status: "error", lastError: message(error) });
+          return;
+        }
+        if (run.observedExit) return;
         const { slowStart: _slowStart, ...snapshot } = run.snapshot;
-        run.snapshot = { ...snapshot, status: "ready" };
+        run.snapshot = { ...snapshot, status: "ready", url: run.lease.url };
         run.logs.append("system", "Service ready.");
         run.settle();
         this.emit(workspaceId, "service-state", serviceId);

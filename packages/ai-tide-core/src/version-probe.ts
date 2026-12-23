@@ -20,7 +20,8 @@ export async function probeCliVersion(
   if (pending) probes.delete(key);
   else {
     pending = runProcess(path, ["--version"], { timeoutMs, maxOutputBytes: 16_384 }).then(result => {
-      if ((result.timedOut || result.error || result.signal) && probes.get(key) === pending) probes.delete(key);
+      if ((result.timedOut || result.error || result.signal || result.code !== 0 || result.stdoutTruncated) &&
+          probes.get(key) === pending) probes.delete(key);
       return result;
     });
   }

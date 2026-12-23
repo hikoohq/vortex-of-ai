@@ -7,6 +7,8 @@ const qoderWizardTargets = new Set(["qoder-cli", "qoder-cn-cli"]);
 
 /** Covers two ACP launch attempts and their cleanup and backoff. */
 export const SESSION_OPEN_RPC_TIMEOUT_MS = 240_000;
+/** Covers the worktree plugin's ten-minute Git deadline and its rollback. */
+export const WORKTREE_CREATE_RPC_TIMEOUT_MS = 660_000;
 
 /** Bounded RPC timeout for Qoder interactive login (10 min) + probe/navigation/cleanup. */
 export const QODER_WIZARD_PROBE_TIMEOUT_MS = 720_000;
@@ -25,13 +27,15 @@ export function isTurnRpc(method: unknown, params?: unknown): boolean {
 }
 
 export function sessionOpenRpcTimeoutMs(method: unknown, params?: unknown): number | undefined {
+  if (method === "worktrees.create") return WORKTREE_CREATE_RPC_TIMEOUT_MS;
   if (typeof method === "string" && sessionOpenMethods.has(method)) return SESSION_OPEN_RPC_TIMEOUT_MS;
   if (method !== "hostMcp.call" || typeof params !== "object" || params === null) return;
   const { tool, arguments: args } = params as Record<string, unknown>;
   if (typeof tool === "string" && sessionOpenTools.has(tool)) return SESSION_OPEN_RPC_TIMEOUT_MS;
-  if (tool === "manage_group_member" && typeof args === "object" && args !== null) {
+  if (typeof args === "object" && args !== null) {
     const { action } = args as Record<string, unknown>;
-    if (typeof action === "string" && action !== "stop") return SESSION_OPEN_RPC_TIMEOUT_MS;
+    if (tool === "manage_worktree" && action === "create") return WORKTREE_CREATE_RPC_TIMEOUT_MS;
+    if (tool === "manage_group_member" && typeof action === "string" && action !== "stop") return SESSION_OPEN_RPC_TIMEOUT_MS;
   }
 }
 
