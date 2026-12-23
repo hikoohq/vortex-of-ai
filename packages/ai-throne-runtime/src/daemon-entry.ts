@@ -1,4 +1,5 @@
 import { spawn } from "node:child_process";
+import { setTimeout as delay } from "node:timers/promises";
 import { ensureMacLoginShellPath, redactLogText, hikooEnv } from "@hikoo-core/ai-tide-core";
 import { attachDaemonShutdown, resolveDaemonVersion, startThroneDaemon } from "./daemon.js";
 import { servicePaths } from "./local-security.js";
@@ -20,7 +21,15 @@ const privateHome = argument("--hikoo-private-home");
 if (privateHome) process.env.HIKOO_PRIVATE_HOME = privateHome;
 const { home, privateRoot } = await servicePaths(argument("--hikoo-home"));
 configureProcessLogFile(privateRoot);
-await ensureMacLoginShellPath();
+if (process.platform === "darwin") {
+  const startupWait = new AbortController();
+  try {
+    await Promise.race([ensureMacLoginShellPath(), delay(1_500, undefined, { signal: startupWait.signal })]);
+  } finally {
+    // Cancel only the startup timer, leaving the shared login-shell probe running.
+    startupWait.abort();
+  }
+}
 const version = await resolveDaemonVersion(import.meta.url);
 if (version) process.env.HIKOO_APP_VERSION = version;
 else delete process.env.HIKOO_APP_VERSION;

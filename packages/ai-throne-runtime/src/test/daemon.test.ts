@@ -554,6 +554,64 @@ test("daemon entry cleans up its socket and lock before exiting on SIGTERM", {
   }
 });
 
+test("daemon entry listens while the macOS login PATH probe is pending and reuses its result", {
+  skip: process.platform !== "darwin", timeout: 12_000,
+}, async t => {
+  const { home, root } = await sandbox(t);
+  const entry = fileURLToPath(new URL("../daemon-entry.mjs", import.meta.url));
+  const preload = join(root, "login-shell.cjs"), bin = join(root, "Login Tools");
+  await writeFile(preload, `
+const childProcess = require("node:child_process");
+const { strictEqual } = require("node:assert");
+const execFile = childProcess.execFile;
+let attempts = 0;
+childProcess.execFile = (file, args, options, callback) => {
+  if (args?.[0] !== "-ilc" || !args[1]?.includes("__HIKOO_LOGIN_PATH__")) {
+    return execFile(file, args, options, callback);
+  }
+  strictEqual(options.timeout, 8_000);
+  strictEqual(++attempts, 1);
+  process.once("message", () => {
+    const bin = ${JSON.stringify(bin)};
+    callback(null, "__HIKOO_LOGIN_PATH__" + bin + "__HIKOO_LOGIN_PATH__", "");
+    const check = setInterval(() => {
+      if (!process.env.PATH.split(":").includes(bin)) return;
+      clearInterval(check);
+      process.send("login-path-merged");
+    }, 10);
+  });
+  process.send("login-probe-started");
+  return {};
+};
+require("node:module").syncBuiltinESMExports();
+`);
+  const child = spawn(process.execPath, ["--require", preload, entry, "--hikoo-home", home], {
+    stdio: ["ignore", "ignore", "inherit", "ipc"], env: { ...process.env, SHELL: "/bin/zsh", HIKOO_HOME: home },
+  });
+  const exited = once(child, "exit");
+  const nextMessage = () => Promise.race([
+    once(child, "message", { signal: t.signal }).then(([message]) => message),
+    exited.then(([code, signal]) => ({ code, signal })),
+  ]);
+  try {
+    assert.equal(await nextMessage(), "login-probe-started");
+    const client = await ThroneClient.connect({ home, role: "control", autoSpawn: false, waitForService: true, connectTimeoutMs: 5_000 });
+    try {
+      assert.equal((await client.request<{ pid: number }>("daemon.status")).pid, child.pid);
+      const discovery = client.call("vortex.core", "harnesses.discover", { force: false });
+      const merged = nextMessage();
+      child.send("finish-login-probe");
+      const [message] = await Promise.all([merged, discovery]);
+      assert.equal(message, "login-path-merged");
+    } finally { client.close(); }
+    assert.ok(child.kill("SIGTERM"));
+    assert.deepEqual(await exited, [0, null]);
+  } finally {
+    if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+    await exited;
+  }
+});
+
 test("the daemon lock wait detects release, exit, replacement and timeout", async t => {
   const f = await sandbox(t), { lock } = await servicePaths(f.home);
   const wait = (options?: { expectedPid?: number; expectedToken?: string }) =>

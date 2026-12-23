@@ -329,9 +329,16 @@ export class XrayManager {
 
   private async restore(touched: readonly { entry: ActiveNode; binary: XrayBinary }[], lastError: string | null) {
     let restored = true;
+    const restoredNodes = new Set<string>();
     for (const { entry, binary } of touched) {
-      try { await this.restart(binary, entry); }
-      catch { restored = false; }
+      try {
+        await this.restart(binary, entry);
+        restoredNodes.add(entry.node.id);
+      } catch { restored = false; }
+    }
+    // An expiry queued during the restart must not reclaim a restored node.
+    for (const [id, holder] of this.holders) {
+      if (restoredNodes.has(holder.nodeId)) this.refreshHolder(id, holder);
     }
     if (!restored)
       throw unavailable("The previous Xray configuration could not be restored.", { code: DETAIL_CODES.PROXY_KERNEL_START_FAILED });

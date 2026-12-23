@@ -268,6 +268,57 @@ test("concurrent Xray probes do not restart an active node or interrupt its traf
   await assert.rejects(stat(runtime), { code: "ENOENT" });
 });
 
+test("Xray rollback replaces a queued idle expiry for the restored route only", {
+  skip: process.platform === "win32" && "The fixture uses a POSIX executable script.", timeout: 10_000,
+}, async t => {
+  const root = await temporaryDirectory(t, "hikoo-xray-rollback-"), binary = join(root, "xray");
+  await writeFile(binary, "#!" + process.execPath + "\n" + `
+    if (process.argv[2] === "version") { console.log("Xray ${XRAY_VERSION.slice(1)}"); process.exit(0); }
+    const config = JSON.parse(require("node:fs").readFileSync(process.argv[4]));
+    const { listen, port } = config.inbounds[0];
+    require("node:net").createServer(socket => socket.end()).listen(port, listen);
+  `, { mode: 0o700 });
+  const runtime = join(root, "runtime"), idleMs = 60_000;
+  const manager = new XrayManager(join(root, "home"), runtime, () => ({ password }), async () => undefined, idleMs);
+  t.after(() => manager.dispose());
+  const expire: Array<() => void> = [];
+  const schedule = globalThis.setTimeout;
+  t.mock.method(globalThis, "setTimeout", (callback: (...args: unknown[]) => void, wait?: number, ...args: unknown[]) => {
+    const timer = schedule(callback, wait, ...args);
+    if (wait === idleMs) expire.push(() => { clearTimeout(timer); callback(...args); });
+    return timer;
+  });
+  await manager.install({ mode: "local", binaryPath: binary });
+  const node: ProxyNode = { id: "route", name: "Route", protocol: "trojan", host: "proxy.example.com", port: 443 };
+  const sibling: ProxyNode = { ...node, id: "sibling", name: "Sibling" };
+  const route = await manager.acquireNode(node, "route:route", true);
+  await manager.acquireNode(sibling, "endpoint:sibling");
+  assert.equal(expire.length, 1);
+  const config = join(runtime, "node-route.json"), original = await readFile(config, "utf8");
+  const rejected = Error("Fixture routing publication failed");
+  await assert.rejects(manager.syncConfig({
+    specVersion: "1", defaultNodeId: node.id, rules: [], nodes: [{ ...node, port: 444 }, sibling],
+  }, async () => {
+    route.finish();
+    assert.equal(expire.length, 2);
+    // The disconnected route's timeout fires while the rollback still owns the queue.
+    expire[1]();
+    throw rejected;
+  }), error => error === rejected);
+
+  await manager.releaseHolder("probe:queue-barrier");
+  assert.deepEqual((await manager.status()).activeNodeIds.sort(), ["route", "sibling"]);
+  assert.equal(await readFile(config, "utf8"), original);
+  assert.equal(expire.length, 3);
+  expire[0]();
+  await manager.releaseHolder("probe:queue-barrier");
+  assert.deepEqual((await manager.status()).activeNodeIds, ["route"]);
+  expire[2]();
+  await manager.releaseHolder("probe:queue-barrier");
+  assert.deepEqual((await manager.status()).activeNodeIds, []);
+  await assert.rejects(stat(runtime), { code: "ENOENT" });
+});
+
 test("the installer checks the SHA256 and extracts only the specified root binary with valid CRC", () => {
   const name = Buffer.from("xray"), data = Buffer.from("fixture executable");
   const local = Buffer.alloc(30);
