@@ -3,11 +3,12 @@ import { lstat, mkdir, readFile, readdir, realpath, rename, rm, symlink, writeFi
 import { homedir } from "node:os";
 import { basename, delimiter, dirname, join } from "node:path";
 import { test } from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
 import { DETAIL_CODES, timeoutError, type HarnessInstallationCapabilityOverride, type HarnessLocationOptions, type HarnessOpenDesktopOptions,
   type HarnessOpenDesktopResult, type HarnessRecoverOptions, type TerminalExitEvent, type TerminalOpenOptions } from "@hikoo-core/ai-law-contracts";
 import { createWorkspace, harnessPath, probeWorkspaceSandbox, readGroup, workspacePaths, worktreePath, writeGroup, writeResource } from "@hikoo-core/ai-scroll-spec";
 import { quitMacApp, runProcess } from "@hikoo-core/ai-tide-core";
-import { writeLauncher } from "../locations.js";
+import { openExternalAt, writeLauncher } from "../locations.js";
 import { NetworkService } from "../network-service.js";
 import { PtyManager } from "../pty-manager.js";
 import { TerminalService } from "../terminal-service.js";
@@ -357,6 +358,45 @@ test("Linux terminal discovery launches the shared external runner in its workin
     'require("node:fs").writeFileSync(process.argv[1], process.cwd());', output] });
   await launch.done;
   assert.equal(await readFile(output, "utf8"), cwd);
+});
+
+test("Linux location RPC uses an installed terminal for the requested directory and shell runner", {
+  skip: process.platform === "win32", timeout: 8_000,
+}, async t => {
+  const { root, workspace, confirm, core } = await setupSessions(t);
+  await confirm();
+  const tools = join(root, "fixture tools"), invoked = join(root, "terminal-cwd"), launched = join(root, "shell-cwd");
+  const shell = join(tools, "fixture shell");
+  await mkdir(tools);
+  await writeFile(join(tools, "gnome-terminal"), `#!/bin/sh
+printf '%s' "$PWD" > "$HIKOO_TEST_TERMINAL_CWD"
+[ "$#" -lt 3 ] || exec "$3"
+`, { mode: 0o700 });
+  await writeFile(shell, '#!/bin/sh\nprintf "%s" "$PWD" > "$HIKOO_TEST_SHELL_CWD"\n', { mode: 0o700 });
+  setTestEnv(t, "HIKOO_TEST_TERMINAL_CWD", invoked);
+  setTestEnv(t, "HIKOO_TEST_SHELL_CWD", launched);
+  setTestEnv(t, "SHELL", shell);
+  setTestEnv(t, "PATH", tools);
+  const originalPlatform = Object.getOwnPropertyDescriptor(process, "platform")!;
+  Object.defineProperty(process, "platform", { ...originalPlatform, value: "linux" });
+  try {
+    assert.deepEqual(await openExternalAt(workspace), { opened: true, mode: "external" });
+    assert.deepEqual(await core("locations.openTerminal", { harness: "local", cwd: workspace, mode: "external" }),
+      { opened: true, mode: "external", warnings: [] });
+    const paths = await Promise.all([invoked, launched].map(async file => {
+      for (;;) {
+        const observed = await readFile(file, "utf8").catch((error: NodeJS.ErrnoException) => {
+          if (error.code === "ENOENT") return undefined;
+          throw error;
+        });
+        if (observed) return observed;
+        await delay(25, undefined, { signal: t.signal });
+      }
+    }));
+    assert.deepEqual(paths, [workspace, workspace]);
+  } finally {
+    Object.defineProperty(process, "platform", originalPlatform);
+  }
 });
 
 test("MiniMax legacy native session locates only the vendor data directory in the user home", { skip: process.platform === "win32" }, async t => {

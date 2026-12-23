@@ -5,7 +5,9 @@ import { once } from "node:events";
 import { existsSync } from "node:fs";
 import { cp, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
-import type { AddressInfo } from "node:net";
+import { createServer as createHttpsServer } from "node:https";
+import { createRequire, syncBuiltinESMExports } from "node:module";
+import { connect as connectTcp, type AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -113,6 +115,99 @@ test("the update channel follows the version unless explicitly selected", t => {
   assert.equal(state("0.1.4").channel, "beta");
   assert.equal(state("0.1.4-dev.3", "stable").channel, "stable");
 });
+test("signed update checks and downloads traverse the chosen CONNECT proxy with verified TLS", { timeout: 10_000 }, async t => {
+  // A fixture certificate scoped to a reserved DNS name and trusted only in this test.
+  const key = "-----BEGIN EC PRIVATE KEY-----\nMHcCAQEEIK9IJz5HLJjp0kUGEqR7ukG+SusJWtnW2zR6j0RYsNOVoAoGCCqGSM49\nAwEHoUQDQgAErb2l7SEh2h5AEjD25KkZ51aoVn+YErqqbkcYucp09Ejo/9SYTMsC\ngMOC4pF4DUr43ogUd6Xt8riT+Lv2Z/jk9A==\n-----END EC PRIVATE KEY-----\n";
+  const cert = "-----BEGIN CERTIFICATE-----\nMIIBnTCCAUOgAwIBAgIBATAKBggqhkjOPQQDAjAiMSAwHgYDVQQDDBd1cGRhdGVz\nLmV4YW1wbGUuaW52YWxpZDAgFw0yMDAxMDEwMDAwMDBaGA8yMDk5MTIzMTIzNTk1\nOVowIjEgMB4GA1UEAwwXdXBkYXRlcy5leGFtcGxlLmludmFsaWQwWTATBgcqhkjO\nPQIBBggqhkjOPQMBBwNCAAStvaXtISHaHkASMPbkqRnnVqhWf5gSuqpuRxi5ynT0\nSOj/1JhMywKAw4LikXgNSvjeiBR3pe3yuJP4u/Zn+OT0o2gwZjAiBgNVHREEGzAZ\nghd1cGRhdGVzLmV4YW1wbGUuaW52YWxpZDAMBgNVHRMBAf8EAjAAMBMGA1UdJQQM\nMAoGCCsGAQUFBwMBMB0GA1UdDgQWBBS4S+CqipuoShSrOCTo59Aw38dUzjAKBggq\nhkjOPQQDAgNIADBFAiEA6mWkjSppDpB13KP43mReE/7pa9Qmb31xuRc8qTKyrQwC\nIDdpZNYltuiM/VFrCvMlkoAfeuaWyKL2MhI9ASpXnshX\n-----END CERTIFICATE-----\n";
+  const tls = createRequire(import.meta.url)("node:tls") as typeof import("node:tls");
+  const connect = tls.connect;
+  const secured = t.mock.method(tls, "connect", (options: import("node:tls").ConnectionOptions) => {
+    assert.equal(options.servername, "updates.example.invalid");
+    assert.equal(options.rejectUnauthorized, true);
+    return connect({ ...options, ca: cert });
+  });
+  syncBuiltinESMExports();
+  t.after(() => { secured.mock.restore(); syncBuiltinESMExports(); });
+
+  const origin = "https://updates.example.invalid";
+  const payload = Buffer.from("fixture update transported through CONNECT");
+  const sha256 = createHash("sha256").update(payload).digest("hex");
+  const release = { appCode: "desktop-main", channel: "stable", version: "0.3.11", os: "macos", arch: "arm64" } as const;
+  const signing = generateKeyPairSync("ed25519");
+  const signature = cryptoSign(null, buildReleaseSignaturePayload(release, sha256), signing.privateKey).toString("base64");
+  const requests: string[] = [];
+  const upstream = createHttpsServer({ key, cert }, (req, res) => {
+    const path = new URL(req.url!, origin).pathname;
+    requests.push(path);
+    if (path === "/api/releases/latest") {
+      res.end(JSON.stringify({ app_code: release.appCode, channel: release.channel, version: release.version,
+        os: release.os, arch: release.arch, sha256, signature, download_url: origin + "/asset.dmg" }));
+    } else if (path === "/asset.dmg") {
+      res.writeHead(302, { Location: "/artifact.dmg" }).end();
+    } else {
+      res.end(payload);
+    }
+  });
+  await once(upstream.listen(0, "127.0.0.1"), "listening");
+  t.after(() => { upstream.closeAllConnections(); upstream.close(); });
+  const connections: string[] = [];
+  const proxy = createServer();
+  proxy.on("connect", (req, socket, head) => {
+    connections.push(req.url!);
+    if (req.url !== "updates.example.invalid:443") {
+      socket.end("HTTP/1.1 400 Bad Request\r\n\r\n");
+      return;
+    }
+    const route = connectTcp((upstream.address() as AddressInfo).port, "127.0.0.1");
+    route.once("connect", () => {
+      socket.write("HTTP/1.1 200 Connection Established\r\n\r\n");
+      if (head.length) route.write(head);
+      socket.pipe(route).pipe(socket);
+    });
+    socket.once("close", () => route.destroy());
+    socket.on("error", () => route.destroy());
+    route.on("error", () => socket.destroy());
+  });
+  await once(proxy.listen(0, "127.0.0.1"), "listening");
+  t.after(() => proxy.close());
+  const downloadsDir = await mkdtemp(join(tmpdir(), "hikoo-proxied-update-"));
+  t.after(() => rm(downloadsDir, { force: true, recursive: true }));
+  const options = { currentVersion: "0.3.9", origin, downloadsDir, platform: "darwin" as const, arch: "arm64",
+    releasePublicKeyPem: signing.publicKey.export({ format: "pem", type: "spki" }).toString(),
+    egressEndpoint: async () => ({ mode: "proxy" as const, nodeId: null, url: "http://127.0.0.1:" + (proxy.address() as AddressInfo).port }),
+  };
+  const service = new DesktopUpdateService(options);
+  const latest = await service.checkForUpdates();
+  assert.equal(latest.status, "update-available", latest.error);
+  const downloaded = await service.downloadVerifiedUpdate();
+  assert.equal(downloaded.downloadState, "verified", downloaded.downloadError);
+  assert.equal(downloaded.verifiedSha256, sha256);
+  assert.deepEqual(await readFile(downloaded.downloadedPath!), payload);
+  assert.deepEqual(requests, ["/api/releases/latest", "/asset.dmg", "/artifact.dmg"]);
+  assert.deepEqual(connections, Array(3).fill("updates.example.invalid:443"));
+  assert.equal(secured.mock.callCount(), 3);
+
+  const previous = { https_proxy: process.env.https_proxy, no_proxy: process.env.no_proxy };
+  t.after(() => {
+    for (const [key, value] of Object.entries(previous)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  });
+  process.env.https_proxy = (await options.egressEndpoint()).url;
+  process.env.no_proxy = "";
+  const disconnected = new DesktopUpdateService({ ...options, egressEndpoint: async () => {
+    throw unavailable("Daemon not running.", { code: "DAEMON_STOPPED" });
+  } });
+  assert.equal((await disconnected.checkForUpdates()).status, "update-available");
+  assert.equal(connections.length, 4);
+  const blocked = new DesktopUpdateService({ ...options, egressEndpoint: async () => {
+    throw unavailable("Selected proxy is missing.", { code: "PROXY_KERNEL_MISSING" });
+  } });
+  assert.equal((await blocked.checkForUpdates()).status, "error");
+  assert.equal(connections.length, 4);
+});
+
 test("DesktopUpdateService checks /api/releases/latest, detects mandatory updates, and verifies SHA-256 on download", async (t) => {
   const payload = Buffer.from("fake-hikoo-installer-bytes-v0.3.11");
   const digest = createHash("sha256").update(payload).digest("hex");

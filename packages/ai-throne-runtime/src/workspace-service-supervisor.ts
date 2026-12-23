@@ -17,14 +17,15 @@ import { ensureMacLoginShellPath, KeyedSerialQueue, parseWithSchema, hikooIdSche
 import { isPortListening, PortRegistry, workspacePortNumber, workspacePortPid, workspacePortProtocol } from "./port-registry.js";
 import { registeredWorkspace } from "./session-records.js";
 
-const HEALTH_TIMEOUT_MS = 30_000;
+const SLOW_START_MS = 30_000;
+const HEALTH_TIMEOUT_MS = 600_000;
 const START_WAIT_MS = 10_000;
 const LOG_CAPACITY = 300;
 const LOG_LINE_LIMIT = 2048;
 const workspaceInput = z.strictObject({ workspaceId: hikooIdSchema });
 const listPortsInput = workspaceInput.partial();
 const serviceInput = workspaceInput.extend({ serviceId: hikooIdSchema });
-const startInput = serviceInput.extend({ waitReadyMs: z.number().int().min(0).max(HEALTH_TIMEOUT_MS).optional() });
+const startInput = serviceInput.extend({ waitReadyMs: z.number().int().min(0).max(SLOW_START_MS).optional() });
 const stopInput = workspaceInput.extend({ serviceId: hikooIdSchema.optional(), releaseAllPorts: z.boolean().optional() });
 const saveInput = workspaceInput.extend({ services: z.unknown().optional(), portRange: z.unknown().optional() });
 const logsInput = serviceInput.extend({ tailLines: z.number().int().min(1).max(LOG_CAPACITY).optional() });
@@ -91,6 +92,7 @@ interface SupervisorOptions {
   emit?(event: WorkspaceServicesChangedEvent): void;
   openDataChanged?(event: { kind: "workspace"; id: string }): void;
   healthTimeoutMs?: number;
+  slowStartMs?: number;
 }
 
 const serviceKey = ({ workspaceId, serviceId }: ServiceRef) => workspaceId + "\0" + serviceId;
@@ -113,7 +115,7 @@ function declaredService(workspace: WorkspaceFile, serviceId: string): Workspace
 
 function preserveServiceExtensions(service: WorkspaceServiceSpec, previous?: WorkspaceServiceSpec): WorkspaceServiceSpec {
   if (!previous) return service;
-  const { id, name, command, cwd, env, port, urlTemplate, healthPath, autoStart, ...extensions } = previous;
+  const { id, name, command, cwd, env, port, urlTemplate, healthPath, healthTimeoutMs, autoStart, ...extensions } = previous;
   const { preferred, envVar, protocol, ...portExtensions } = port ?? {};
   return {
     ...extensions,
@@ -137,19 +139,29 @@ function childEnvironment(spec: WorkspaceServiceSpec, lease: WorkspacePortLease)
   return { ...env, [portVar]: String(lease.port), HIKOO_WORKSPACE_ID: lease.workspaceId, HIKOO_SERVICE_ID: lease.serviceId };
 }
 
-function httpHealthy(protocol: "http" | "https", port: number, path: string, signal: AbortSignal, timeoutMs: number) {
+async function httpHealthy(protocol: "http" | "https", port: number, path: string, cancellation: AbortSignal, timeoutMs: number) {
   const request = protocol === "https" ? httpsRequest : httpRequest;
-  const url = new URL(`${protocol}://127.0.0.1:${port}${path.replaceAll("#", "%23").replaceAll("\\", "%5C")}`);
-  return new Promise<boolean>(resolve => {
-    const req = request(url, { agent: false, signal }, response => {
+  const controller = new AbortController();
+  const signal = AbortSignal.any([cancellation, controller.signal, AbortSignal.timeout(Math.ceil(timeoutMs))]);
+  const pathname = path.replaceAll("#", "%23").replaceAll("\\", "%5C");
+  const check = (host: string) => new Promise<boolean>(resolve => {
+    const url = new URL(`${protocol}://${host}:${port}${pathname}`);
+    const req = request(url, { agent: false, signal, headers: { host: `localhost:${port}` } }, response => {
       const code = response.statusCode ?? 0;
-      finish(code >= 200 && code < 400);
+      response.destroy();
+      resolve(code >= 200 && code < 400);
     });
-    const timer = setTimeout(() => finish(false), timeoutMs);
-    const finish = (healthy: boolean) => { clearTimeout(timer); req.destroy(); resolve(healthy); };
-    req.once("error", () => finish(false));
+    req.once("error", () => resolve(false));
     req.end();
   });
+  try {
+    return await new Promise<boolean>((resolve, reject) => {
+      let remaining = 2;
+      for (const host of ["127.0.0.1", "[::1]"]) {
+        void check(host).then(ok => { if (ok || --remaining === 0) resolve(ok); }, reject);
+      }
+    });
+  } finally { controller.abort(); }
 }
 
 export class WorkspaceServiceSupervisor {
@@ -175,9 +187,11 @@ export class WorkspaceServiceSupervisor {
     return {
       "workspace.services.list": async p => {
         const { workspaceId } = parseWithSchema(workspaceInput, p);
-        const ports = await this.ports.list(workspaceId);
-        const { workspace, rootIdentity } = await this.readWorkspace(workspaceId);
-        return { workspaceId, portRange: workspace.portRange, services: this.snapshots(workspace, rootIdentity), ports };
+        return this.workspaceQueue.run(workspaceId, async () => {
+          const { workspace, rootIdentity } = await this.readWorkspace(workspaceId);
+          const ports = await this.ports.list(workspaceId);
+          return { workspaceId, portRange: workspace.portRange, services: this.snapshots(workspace, rootIdentity), ports };
+        });
       },
       "workspace.services.save": async p => this.save(parseWithSchema(saveInput, p)),
       "workspace.services.start": async p => this.start(parseWithSchema(startInput, p)),
@@ -358,7 +372,8 @@ export class WorkspaceServiceSupervisor {
     const run: ServiceRun = {
       workspaceId, serviceId, rootIdentity, lease, logs: previous?.logs ?? new ServiceLogs(),
       snapshot: { spec, status: "starting", port: lease.port, url: lease.url, fallbackFromPreferred, startedAt: new Date().toISOString() },
-      probe: new AbortController(), healthDeadline: performance.now() + (this.options.healthTimeoutMs ?? HEALTH_TIMEOUT_MS),
+      probe: new AbortController(),
+      healthDeadline: performance.now() + (spec.healthTimeoutMs ?? this.options.healthTimeoutMs ?? HEALTH_TIMEOUT_MS),
       cleanupPending: true, observedExit: false, settled: new Promise(resolve => { settle = resolve; }), settle,
     };
     this.runs.set(key, run);
@@ -395,9 +410,9 @@ export class WorkspaceServiceSupervisor {
     const ended = (result: Termination) => {
       if (run.observedExit) return;
       run.observedExit = true;
-      void this.serviceQueue.run(serviceKey(run), async () => {
+      void this.workspaceQueue.run(run.workspaceId, () => this.serviceQueue.run(serviceKey(run), async () => {
         if (running(run) && run.cleanupPending) await this.finish(run, result);
-      }).catch(error => this.backgroundError(error));
+      })).catch(error => this.backgroundError(error));
     };
     const exited = (exitCode: number | null, signal: NodeJS.Signals | null) => ended(exitCode === 0 && !signal
       ? { status: "exited", exitCode, signal }
@@ -410,6 +425,7 @@ export class WorkspaceServiceSupervisor {
   private async monitorHealth(run: ServiceRun) {
     const { workspaceId, serviceId, lease: { protocol, port }, probe } = run;
     const { healthPath } = run.snapshot.spec, signal = probe.signal, started = performance.now();
+    const slowStartAt = started + (this.options.slowStartMs ?? SLOW_START_MS);
     let healthy = false, lastError = "Service health check timed out.";
     try {
       while (!signal.aborted && !run.observedExit && performance.now() < run.healthDeadline) {
@@ -419,8 +435,17 @@ export class WorkspaceServiceSupervisor {
           : await isPortListening(port, signal);
         if (healthy && performance.now() < run.healthDeadline) break;
         healthy = false;
+        if (!run.snapshot.slowStart && performance.now() >= slowStartAt && performance.now() < run.healthDeadline) {
+          await this.serviceQueue.run(serviceKey(run), async () => {
+            if (signal.aborted || run.observedExit || run.snapshot.status !== "starting") return;
+            run.snapshot = { ...run.snapshot, slowStart: true };
+            run.logs.append("system", "Service is starting slowly. Continuing health checks.");
+            this.emit(workspaceId, "service-state", serviceId);
+          });
+        }
         const interval = performance.now() - started < 10_000 ? 250 : 1_000;
-        const wait = Math.min(interval, run.healthDeadline - performance.now());
+        const nextDeadline = run.snapshot.slowStart ? run.healthDeadline : Math.min(slowStartAt, run.healthDeadline);
+        const wait = Math.min(interval, nextDeadline - performance.now());
         if (wait > 0 && !signal.aborted && !run.observedExit) await delay(wait, undefined, { signal });
       }
     } catch (error) {
@@ -428,17 +453,18 @@ export class WorkspaceServiceSupervisor {
       lastError = message(error);
     }
     if (signal.aborted || run.observedExit) return;
-    await this.serviceQueue.run(serviceKey(run), async () => {
+    await this.workspaceQueue.run(workspaceId, () => this.serviceQueue.run(serviceKey(run), async () => {
       if (signal.aborted || run.observedExit || !running(run)) return;
       if (healthy) {
-        run.snapshot = { ...run.snapshot, status: "ready" };
+        const { slowStart: _slowStart, ...snapshot } = run.snapshot;
+        run.snapshot = { ...snapshot, status: "ready" };
         run.logs.append("system", "Service ready.");
         run.settle();
         this.emit(workspaceId, "service-state", serviceId);
       } else {
         await this.finish(run, { status: "error", lastError });
       }
-    });
+    }));
   }
 
   private startFailed(run: ServiceRun) {

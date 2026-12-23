@@ -14,6 +14,7 @@ import { buildIsolatedEnv, JsonRpcPeer, LineTransport, redactLogText, runProcess
 import { communityCli, communityWorker, needsCommunitySandbox, type CommunityScope } from "./community-sandbox.js";
 import { fetchCommunity } from "./community-egress.js";
 import { flushProcessLog, withRpcInternalLogging } from "./plugin-logger.js";
+import type { DownloadProxy } from "./public-download.js";
 import { isTurnRpc } from "./turn-rpc.js";
 
 export interface ProcessPluginOptions {
@@ -24,6 +25,7 @@ export interface ProcessPluginOptions {
   timeoutMs?: number;
   onExit?: () => void;
   community?: CommunityScope;
+  downloadProxy?: DownloadProxy;
 }
 
 interface ActivateResponse {
@@ -135,7 +137,7 @@ export async function spawnProcessPlugin(
     if (closing || !scope?.alive() || !scope.egressHosts.length) throw forbidden("Community HTTPS is unavailable for this worker.");
     const abort = new AbortController();
     outgoing.add(abort);
-    try { return await fetchCommunity(params, scope.egressHosts, abort.signal); }
+    try { return await fetchCommunity(params, scope.egressHosts, abort.signal, options.downloadProxy); }
     finally { outgoing.delete(abort); }
   });
   handle("host.execApprovedCli", async ({ file, args, cwd, timeoutMs }) => {

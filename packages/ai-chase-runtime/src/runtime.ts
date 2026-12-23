@@ -39,6 +39,8 @@ import { AdapterRegistry } from "./registry.js";
 
 export const HARNESS_RUNTIME_CAPABILITY = "harness.runtime";
 const MAX_CLOSED_ROLLBACKS = 64;
+const HANDOFF_IDLE_TIMEOUT_MS = 180_000;
+const HANDOFF_TOTAL_TIMEOUT_MS = 900_000;
 export interface SessionSummary {
   id: string;
   targetId: string;
@@ -48,6 +50,8 @@ export interface SessionSummary {
 export interface ChaseRuntimeOptions {
   adapters?: HarnessAdapter[];
   desktopStallTimeoutMs?: number;
+  handoffIdleTimeoutMs?: number;
+  refreshDiscoveryPath?(options: { force: boolean }): Promise<unknown>;
   onTurnUsage?(capture: TurnUsageCapture): boolean | Promise<boolean> | undefined;
   usageExtraDirs?(adapter: HarnessAdapter): Promise<HarnessReadUsageOptions["extraDirs"]>;
 }
@@ -271,6 +275,7 @@ export class ChaseRuntime {
   private readonly quotaListeners = new Set<(id: string, quota: HarnessQuotaUpdate) => void>();
   private readonly quotaScopeEpochs = new Map<string, number>();
   private readonly opening = new Set<Promise<HarnessSession>>();
+  private readonly pendingHandoffs = new Set<(reason: unknown) => void>();
   private closing = false;
   constructor(private readonly options: ChaseRuntimeOptions = {}) {
     for (const adapter of options.adapters ?? []) this.adapters.register(adapter);
@@ -298,8 +303,9 @@ export class ChaseRuntime {
   listAdapters() {
     return this.adapters.summarize();
   }
-  async discoverInstallations(targetId?: string) {
+  async discoverInstallations(targetId?: string, { force = true }: { force?: boolean } = {}) {
     const adapters = targetId ? [this.adapters.require(targetId)] : this.adapters.list();
+    await this.options.refreshDiscoveryPath?.({ force });
     return (await Promise.all(adapters.map((a) => a.discover().catch(() => [])))).flat();
   }
   probeInstallation(targetId: string, path: string) {
@@ -464,6 +470,7 @@ export class ChaseRuntime {
     let invalidatedReason: string | null = null;
     let registeredSessionId: string | null = null;
     let offInvalidated: (() => void) | undefined;
+    let cancelHandoff: ((reason: unknown) => void) | undefined;
     let reservedKey: string | undefined;
     let releaseAccountSession: (() => void) | undefined;
     try {
@@ -479,6 +486,7 @@ export class ChaseRuntime {
         offInvalidated = onInvalidated((reason) => {
           if (invalidatedReason !== null) return;
           invalidatedReason = reason || "Gateway session invalidated.";
+          cancelHandoff?.(unavailable(invalidatedReason));
           if (registeredSessionId && this.sessions.get(registeredSessionId)?.release === releaseOnce) {
             void this.closeSession(registeredSessionId, owner).catch(() => {});
           }
@@ -516,17 +524,50 @@ export class ChaseRuntime {
       let nativeSessionId = s.nativeSessionId;
       let initialMetrics: HarnessSessionMetrics | undefined;
       if (initialPrompt) {
-        const deadline = AbortSignal.timeout(60_000), startedAtMs = Date.now(), handoffMessageId = randomUUID();
+        const controller = new AbortController(), startedAtMs = Date.now(), handoffMessageId = randomUUID();
         let handoffBuffered: BufferedTurnUsage | undefined, handoffRejected = false;
-        const offHandoff = s.onEvent(event => {
-          if (event.type === "turn-failed" && event.messageId === handoffMessageId)
-            handoffBuffered = mergeBufferedUsage(handoffBuffered, event, s.id);
-        });
+        let rejectHandoff!: (reason: unknown) => void;
+        const aborted = new Promise<never>((_, reject) => { rejectHandoff = reject; });
+        const abort = (reason: unknown) => {
+          if (controller.signal.aborted) return;
+          controller.abort(reason);
+          rejectHandoff(reason);
+        };
+        cancelHandoff = abort;
+        this.pendingHandoffs.add(abort);
+        const timeout = () => abort(new DOMException("The handoff prompt timed out.", "TimeoutError"));
+        let idleTimer: NodeJS.Timeout | undefined, totalTimer: NodeJS.Timeout | undefined;
+        const stopWatchdog = () => {
+          clearTimeout(idleTimer);
+          clearTimeout(totalTimer);
+          this.pendingHandoffs.delete(abort);
+          cancelHandoff = undefined;
+        };
+        const touch = () => {
+          if (!cancelHandoff || controller.signal.aborted) return;
+          clearTimeout(idleTimer);
+          idleTimer = setTimeout(timeout, this.options.handoffIdleTimeoutMs ?? HANDOFF_IDLE_TIMEOUT_MS).unref();
+        };
+        let offHandoff: (() => void) | undefined;
         try {
+          offHandoff = s.onEvent(event => {
+            if (event.type === "turn-failed" && event.messageId === handoffMessageId)
+              handoffBuffered = mergeBufferedUsage(handoffBuffered, event, s.id);
+            if (event.type === "metrics" && event.messageId === undefined ||
+                (event.type === "turn-started" || event.type === "text-delta" || event.type === "reasoning-delta" ||
+                 event.type === "tool-update" || event.type === "metrics") && event.messageId === handoffMessageId) touch();
+          });
+          touch();
+          totalTimer = setTimeout(timeout, HANDOFF_TOTAL_TIMEOUT_MS).unref();
           const outcome = await Promise.race([
-            s.send(initialPrompt, { messageId: handoffMessageId, signal: deadline }),
-            new Promise<never>((_, reject) => deadline.addEventListener("abort", () => reject(deadline.reason), { once: true })),
-          ]);
+            aborted,
+            Promise.resolve().then(() => {
+              if (this.closing) throw unavailable("Harness runtime is shutting down.");
+              if (invalidatedReason !== null) throw unavailable(invalidatedReason);
+              controller.signal.throwIfAborted();
+              return s.send(initialPrompt, { messageId: handoffMessageId, signal: controller.signal });
+            }),
+          ]).finally(stopWatchdog);
           nativeSessionId = s.nativeSessionId ?? outcome.nativeSessionId ?? null;
           if (!outcome.accepted) { handoffRejected = true; throw failedPrecondition(outcome.error || "The new session did not accept the handoff."); }
           handoffBuffered = mergeBufferedUsage(handoffBuffered, outcome, s.id);
@@ -549,7 +590,10 @@ export class ChaseRuntime {
               handoffBuffered.metricsModel);
           }
           throw error;
-        } finally { offHandoff(); }
+        } finally {
+          stopWatchdog();
+          offHandoff?.();
+        }
       }
       if (invalidatedReason !== null) {
         offInvalidated?.();
@@ -1117,6 +1161,7 @@ export class ChaseRuntime {
   }
   async shutdown() {
     this.closing = true;
+    for (const cancel of this.pendingHandoffs) cancel(unavailable("Harness runtime is shutting down."));
     await Promise.allSettled(this.opening);
     await Promise.allSettled(Array.from(this.sessions, ([id, s]) => this.closeSession(id, s.owner)));
     this.closedRollbacks.clear();

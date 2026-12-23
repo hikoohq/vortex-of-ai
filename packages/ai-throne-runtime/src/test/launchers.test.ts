@@ -3,16 +3,72 @@ import { createServer } from "node:http";
 import { lstat, mkdir, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { delimiter, join } from "node:path";
 import { test } from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
 import type { HarnessAuthStartOptions, HarnessAuthStartResult, HarnessSubscriptionProfile, RpcCallContext, TerminalOpenOptions } from "@hikoo-core/ai-law-contracts";
 import { writeResource } from "@hikoo-core/ai-scroll-spec";
 import { runProcess, type ProcessResult } from "@hikoo-core/ai-tide-core";
-import { isExternalOpenDisabled, openExternalBrowser, writeBrowserLauncher, writeBrowserOpenShimDir } from "../launchers.js";
+import { isExternalOpenDisabled, openExternalBrowser, planBrowser, writeBrowserLauncher, writeBrowserOpenShimDir, writeLauncher } from "../launchers.js";
 import { PlatformAccountGateway } from "../platform-auth.js";
 import { PtyManager } from "../pty-manager.js";
 import { listenLoopback, setTestEnv, temporaryDirectory } from "./daemon-fixture.js";
 import { host, setupSessions } from "./session-fixture.js";
 
 const ok: ProcessResult = { code: 0, signal: null, stdout: "", stderr: "", timedOut: false };
+
+test("Linux launchers use sh and xdg-open returns while the browser command is still running", {
+  skip: process.platform === "win32", timeout: 10_000,
+}, async t => {
+  const root = await temporaryDirectory(t, "hikoo Linux launch-");
+  const command = join(root, "xdg-open"), started = join(root, "spawned"), ready = join(root, "release"), done = join(root, "opened");
+  await writeFile(command, `#!/bin/sh
+printf 'started' > "$HIKOO_TEST_SPAWNED"
+tries=0
+while [ "$tries" -lt 100 ]; do
+  if [ -f "$HIKOO_TEST_RELEASE" ]; then
+    printf '%s' "$1" > "$HIKOO_TEST_OPENED"
+    exit 0
+  fi
+  sleep 0.10
+  tries=$((tries + 1))
+done
+exit 1
+`, { mode: 0o700 });
+  setTestEnv(t, "PATH", root + delimiter + (process.env.PATH ?? ""));
+  setTestEnv(t, "HIKOO_TEST_SPAWNED", started);
+  setTestEnv(t, "HIKOO_TEST_RELEASE", ready);
+  setTestEnv(t, "HIKOO_TEST_OPENED", done);
+  setTestEnv(t, "HIKOO_DISABLE_EXTERNAL_OPEN", "0");
+  const url = "https://example.invalid/linux-launch";
+  let result: ProcessResult | undefined;
+  const opening = openExternalBrowser(url, { platform: "linux" }).then(value => { result = value; });
+  try {
+    for (let tries = 0; tries < 150 && !(await lstat(started).catch(() => undefined)); tries++) await delay(20);
+    assert.equal(await readFile(started, "utf8"), "started");
+    assert.equal(result?.code, 0, "xdg-open should return on spawn while the command is waiting");
+    await assert.rejects(lstat(done), { code: "ENOENT" });
+  } finally {
+    await writeFile(ready, "");
+    await opening;
+  }
+  let opened: string | undefined;
+  for (let tries = 0; tries < 150 && !opened; tries++) {
+    opened = await readFile(done, "utf8").catch((error: NodeJS.ErrnoException) => {
+      if (error.code === "ENOENT") return undefined;
+      throw error;
+    });
+    if (!opened) await delay(20);
+  }
+  assert.equal(opened, url);
+
+  const runner = await writeLauncher(root, 'console.log(process.argv[2]);', "linux");
+  assert.match(await readFile(runner, "utf8"), /^#!\/bin\/sh\n/);
+  const ran = await runProcess(runner, ["spaces & quotes '"]);
+  assert.equal(ran.code, 0, ran.stderr);
+  assert.equal(ran.stdout.trim(), "spaces & quotes '");
+  assert.deepEqual(await planBrowser(root, "identity", "linux"), { args: [], isolated: false });
+  const missing = await openExternalBrowser(url, { platform: "linux", env: { PATH: join(root, "missing") } });
+  assert.match(missing.error ?? "", /ENOENT/);
+});
 
 test("isExternalOpenDisabled and openExternalBrowser suppress external launches only when opted in", async t => {
   for (const value of [undefined, "", "0", "false", "no"]) {

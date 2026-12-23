@@ -332,11 +332,9 @@ if (process.argv.includes("--throne-service")) {
         waitForService: false,
       });
     }
-    const managed = app.isPackaged && (await startup.enabled());
+    let managed = app.isPackaged && (await startup.enabled());
     if (managed && !background) {
-      if (forceRefreshManaged) {
-        await startup.refreshService();
-      } else {
+      if (!forceRefreshManaged) {
         // Read-only probe before ensure(): only compatible live daemon or DAEMON_STOPPED may enter ensure().
         try {
           const probe = await probeExistingDaemon(connectionOptions);
@@ -344,7 +342,13 @@ if (process.argv.includes("--throne-service")) {
         } catch (probeError) {
           if (!isErrorCode(probeError, "DAEMON_STOPPED")) throw probeError;
         }
-        await startup.ensure();
+      }
+      try {
+        if (forceRefreshManaged) await startup.refreshService();
+        else await startup.ensure();
+      } catch (error) {
+        console.warn("[sky:desktop] Managed background startup is unavailable. Starting the daemon directly.", error);
+        managed = false;
       }
     }
     return ThroneClient.connect({

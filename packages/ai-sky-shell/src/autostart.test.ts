@@ -8,10 +8,40 @@ import { dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { promisify } from "node:util";
+import { runInNewContext } from "node:vm";
 import { findErrorEntry } from "@hikoo-core/ai-law-contracts";
 import { DesktopAutostart, isAutostartAllowed, waitForDaemonRestartExit } from "./autostart.js";
 
 const stoppingError = { code: "FAILED_PRECONDITION", details: { code: "DAEMON_STOPPING" } };
+
+test("desktop startup falls back when registration is restricted and preserves probe recovery", async t => {
+  const source = await readFile(new URL("../desktop/main.mjs", import.meta.url), "utf8");
+  const start = source.indexOf("async function connectThroneOnce(");
+  const end = source.indexOf("async function recoverAndReconnectThrone(", start);
+  assert.ok(start >= 0 && end > start);
+  const permission = Object.assign(new Error("permission denied"), { code: "EACCES" });
+  const incompatible = Object.assign(new Error("version mismatch"), { code: "DAEMON_VERSION_MISMATCH" });
+  const register = t.mock.fn(async () => { throw permission; });
+  const connect = t.mock.fn(async (options: unknown) => options);
+  const probe = t.mock.fn(async () => ({ close() {} }));
+  const warn = t.mock.fn();
+  const attempt = runInNewContext("(" + source.slice(start, end).trim() + ")", {
+    standalonePlugin: false, app: { isPackaged: true }, background: false,
+    startup: { enabled: async () => true, ensure: register, refreshService: register },
+    ThroneClient: { connect }, probeExistingDaemon: probe,
+    isErrorCode: (error: { code?: string }, code: string) => error.code === code, console: { warn },
+  }) as (options: object, refresh?: boolean) => Promise<unknown>;
+  const result = { home: "fixture", autoSpawn: true, waitForService: false };
+  for (const refresh of [false, true]) {
+    assert.deepEqual({ ...await attempt({ home: "fixture" }, refresh) as object }, result);
+  }
+  assert.equal(warn.mock.callCount(), 2);
+  assert.equal(probe.mock.callCount(), 1);
+  probe.mock.mockImplementation(async () => { throw incompatible; });
+  await assert.rejects(attempt({ home: "fixture" }), { code: "DAEMON_VERSION_MISMATCH" });
+  assert.equal(connect.mock.callCount(), 2);
+  assert.equal(register.mock.callCount(), 2);
+});
 
 async function fixture(t: TestContext) {
   const root = await realpath(await mkdtemp(join(process.cwd(), ".autostart-")));

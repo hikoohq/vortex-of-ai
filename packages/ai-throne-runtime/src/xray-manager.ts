@@ -1,7 +1,7 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { rmSync } from "node:fs";
-import { chmod, mkdir, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, rm, rmdir, writeFile } from "node:fs/promises";
 import { connect, createServer, type AddressInfo } from "node:net";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
@@ -24,6 +24,7 @@ type ActiveNode = {
   port: number;
   auth: ProxyAuthCredentials;
 };
+type NodeProcess = { child: ChildProcess; binary: XrayBinary };
 type Holder = {
   nodeId: string;
   sockets: number;
@@ -64,16 +65,17 @@ function outbound({ node, secret }: ActiveNode) {
   };
 }
 
-function buildConfig(nodes: readonly ActiveNode[]) {
+function buildConfig(entry: ActiveNode) {
+  const { node, port, auth } = entry;
   return {
     log: { loglevel: "warning" },
-    inbounds: nodes.map(({ node, port, auth }) => ({
+    inbounds: [{
       tag: "in-" + node.id, listen: loopback, port, protocol: "socks",
       settings: { auth: "password", accounts: [{ user: auth.username, pass: auth.password }], udp: false },
-    })),
-    outbounds: [{ tag: "blocked", protocol: "blackhole" }, ...nodes.map(outbound)],
+    }],
+    outbounds: [{ tag: "blocked", protocol: "blackhole" }, outbound(entry)],
     routing: {
-      rules: nodes.map(({ node }) => ({ type: "field", inboundTag: ["in-" + node.id], outboundTag: "out-" + node.id })),
+      rules: [{ type: "field", inboundTag: ["in-" + node.id], outboundTag: "out-" + node.id }],
     },
   };
 }
@@ -123,7 +125,7 @@ export class XrayManager {
   private readonly queue = new SerialQueue();
   private readonly holders = new Map<string, Holder>();
   private nodes = new Map<string, ActiveNode>();
-  private process?: { child: ChildProcess; binary: XrayBinary };
+  private readonly processes = new Map<string, NodeProcess>();
   private installing?: AbortController;
   private disposed = false;
   private lastError: string | null = null;
@@ -135,15 +137,15 @@ export class XrayManager {
 
   async status(): Promise<ProxyKernelStatus> {
     const custom = await this.kernel.customPath();
-    const current = this.process;
-    const running = current && !hasExited(current.child) ? current : undefined;
+    const active = [...this.processes].filter(([, process]) => !hasExited(process.child));
+    const running = active[0]?.[1];
     const binary = running?.binary ?? await this.kernel.find(custom);
     return {
       kernel: "xray-core", license: "MPL-2.0", repositoryUrl: XRAY_REPOSITORY, pinnedVersion: XRAY_VERSION,
       installed: Boolean(binary), source: binary?.source ?? "none", version: binary?.version ?? null,
       binaryPath: binary?.path ?? null, managedBinaryPath: this.kernel.managedBinaryPath, customBinaryPath: custom,
       state: this.installing ? "installing" : running ? "running" : this.lastError ? "error" : binary ? "stopped" : "missing",
-      activeNodeIds: running ? [...this.nodes.keys()] : [], pid: running?.child.pid ?? null, lastError: this.lastError,
+      activeNodeIds: active.map(([id]) => id), pid: running?.child.pid ?? null, lastError: this.lastError,
     };
   }
 
@@ -157,13 +159,13 @@ export class XrayManager {
         const binary = await this.kernel.validateLocal(params.binaryPath);
         await this.queue.run(async () => {
           this.checkOpen();
-          await this.stop();
+          await this.stopAll();
           await this.kernel.bind(binary);
         });
       } else {
         await this.kernel.install(publish => this.queue.run(async () => {
           this.checkOpen();
-          await this.stop();
+          await this.stopAll();
           await publish();
         }), controller.signal);
       }
@@ -181,7 +183,7 @@ export class XrayManager {
     return this.queue.run(async () => {
       this.checkOpen();
       if (this.installing) throw busy("Xray installation is already in progress.", { code: DETAIL_CODES.PROXY_KERNEL_INSTALLING });
-      await this.stop();
+      await this.stopAll();
       for (const id of this.holders.keys()) this.removeHolder(id);
       this.nodes.clear();
       await this.kernel.uninstall();
@@ -223,8 +225,10 @@ export class XrayManager {
   acquireNode(node: ProxyNode, holderId: string, socketUse = false): Promise<XrayNodeLease> {
     return this.queue.run(async () => {
       this.checkOpen();
-      const current = this.process;
-      const binary = current && !hasExited(current.child) ? current.binary : await this.kernel.find();
+      const current = this.processes.get(node.id);
+      const running = current && !hasExited(current.child) ? current : undefined;
+      const binary = running?.binary ?? [...this.processes.values()].find(process => !hasExited(process.child))?.binary ??
+        await this.kernel.find();
       if (!binary) throw unavailable("The Xray proxy kernel is not installed.", { code: DETAIL_CODES.PROXY_KERNEL_MISSING });
       const secret = this.readSecret(node);
       if (!secret) throw failedPrecondition("The proxy node needs a credential in the Vault.", { code: DETAIL_CODES.PROXY_NODE_SECRET_MISSING });
@@ -236,24 +240,26 @@ export class XrayManager {
         port: previous?.port ?? await pickPort(new Set([...this.nodes.values()].map(value => value.port))),
         auth: previous?.auth ?? { username: randomBytes(16).toString("hex"), password: randomBytes(24).toString("hex") },
       } : previous;
-      if (changed) this.nodes.set(node.id, entry);
+      const holder = this.holders.get(holderId) ?? { nodeId: node.id, sockets: 0 };
+      if (holder.nodeId !== node.id) throw failedPrecondition("The Xray holder is already bound to a different node.");
       try {
-        if (changed || !current || hasExited(current.child)) await this.restart(binary);
+        if (changed || !running) await this.restart(binary, entry);
       } catch (error) {
-        if (previous) this.nodes.set(node.id, previous);
-        else this.nodes.delete(node.id);
+        if (running && previous) await this.restore([{ entry: previous, binary: running.binary }], this.lastError);
         throw error;
       }
+      this.nodes.set(node.id, entry);
       this.lastError = null;
 
-      const holder = this.holders.get(holderId) ?? { nodeId: node.id, sockets: 0 };
       this.holders.set(holderId, holder);
       if (socketUse) holder.sockets++;
       this.refreshHolder(holderId, holder);
       let finished = false;
       return {
         nodeId: node.id, proxy: { mode: "custom", url: "socks5h://" + loopback + ":" + entry.port, auth: entry.auth },
-        release: () => this.releaseHolder(holderId),
+        release: () => this.queue.run(async () => {
+          if (this.holders.get(holderId) === holder) await this.dropHolder(holderId);
+        }),
         finish: () => {
           if (!socketUse || finished) return;
           finished = true;
@@ -271,17 +277,13 @@ export class XrayManager {
   }
 
   private async dropHolder(id: string) {
+    const holder = this.holders.get(id);
+    if (!holder) return;
     this.removeHolder(id);
-    if (this.prune()) await this.reconcile();
-  }
-
-  private prune() {
-    const retained = new Set([...this.holders.values()].map(holder => holder.nodeId));
-    let changed = false;
-    for (const id of this.nodes.keys()) {
-      if (!retained.has(id)) changed = this.nodes.delete(id) || changed;
+    if (![...this.holders.values()].some(other => other.nodeId === holder.nodeId)) {
+      await this.stop(holder.nodeId);
+      this.nodes.delete(holder.nodeId);
     }
-    return changed;
   }
 
   syncConfig<T>(config: NetworkRoutingConfig, publish: () => Promise<T>): Promise<T> {
@@ -297,57 +299,60 @@ export class XrayManager {
         else retained.add(holder.nodeId);
       }
       const nodes = new Map<string, ActiveNode>();
-      let changed = false;
       for (const [id, entry] of this.nodes) {
         if (!retained.has(id)) continue;
         const node = enabled.get(id)!;
         const secret = this.readSecret(node)!;
         const digest = this.digest(node, secret);
-        changed ||= entry.digest !== digest;
         nodes.set(id, entry.digest === digest ? entry : { ...entry, node, secret, digest });
       }
-      changed ||= nodes.size !== this.nodes.size;
-      const current = this.process;
-      const binary = changed && current && !hasExited(current.child) ? current.binary : undefined;
       const lastError = this.lastError;
+      const touched: Array<{ entry: ActiveNode; binary: XrayBinary }> = [];
       try {
-        if (changed && !nodes.size) await this.stop();
-        else if (binary) await this.restart(binary, [...nodes.values()]);
+        for (const [id, entry] of this.nodes) {
+          const next = nodes.get(id), process = this.processes.get(id);
+          if (next === entry || !process || hasExited(process.child)) continue;
+          touched.push({ entry, binary: process.binary });
+          if (next) await this.restart(process.binary, next);
+          else await this.stop(id);
+        }
         const result = await publish();
         this.nodes = nodes;
         for (const id of expired) this.removeHolder(id);
         return result;
       } catch (error) {
-        if (binary) {
-          try { await this.restart(binary); }
-          catch { throw unavailable("The previous Xray configuration could not be restored.", { code: DETAIL_CODES.PROXY_KERNEL_START_FAILED }); }
-          this.lastError = lastError;
-        }
+        if (touched.length) await this.restore(touched, lastError);
         throw error;
       }
     });
   }
 
-  private async reconcile() {
-    const current = this.process;
-    if (!this.nodes.size) await this.stop();
-    else if (current && !hasExited(current.child)) await this.restart(current.binary);
+  private async restore(touched: readonly { entry: ActiveNode; binary: XrayBinary }[], lastError: string | null) {
+    let restored = true;
+    for (const { entry, binary } of touched) {
+      try { await this.restart(binary, entry); }
+      catch { restored = false; }
+    }
+    if (!restored)
+      throw unavailable("The previous Xray configuration could not be restored.", { code: DETAIL_CODES.PROXY_KERNEL_START_FAILED });
+    this.lastError = lastError;
   }
 
   private killOnExit = () => {
-    const child = this.process?.child;
-    if (child && !hasExited(child)) child.kill("SIGKILL");
+    for (const { child } of this.processes.values()) if (!hasExited(child)) child.kill("SIGKILL");
     try { rmSync(this.runtimeDir, { recursive: true, force: true }); } catch { /* recover on restart */ }
   };
 
   recover() {
     return this.queue.run(async () => {
-      if (!this.process) await rm(this.runtimeDir, { recursive: true, force: true });
+      if (!this.processes.size) await rm(this.runtimeDir, { recursive: true, force: true });
     });
   }
 
-  private async stop() {
-    const child = this.process?.child;
+  private configPath(id: string) { return join(this.runtimeDir, "node-" + id + ".json"); }
+
+  private async stop(id: string) {
+    const child = this.processes.get(id)?.child;
     if (child && !hasExited(child)) {
       child.kill("SIGTERM");
       if (!await waitForExit(child, 2000)) {
@@ -355,25 +360,37 @@ export class XrayManager {
         if (!await waitForExit(child, 1000)) throw unavailable("Could not stop the Xray proxy kernel.", { code: DETAIL_CODES.PROXY_KERNEL_START_FAILED });
       }
     }
-    if (this.process) process.off("exit", this.killOnExit);
-    this.process = undefined;
-    await rm(this.runtimeDir, { recursive: true, force: true });
+    await rm(this.configPath(id), { force: true });
+    this.processes.delete(id);
+    if (!this.processes.size) {
+      process.off("exit", this.killOnExit);
+      await rmdir(this.runtimeDir).catch((error: NodeJS.ErrnoException) => {
+        if (error.code !== "ENOENT" && error.code !== "ENOTEMPTY") throw error;
+      });
+    }
   }
 
-  private async restart(binary: XrayBinary, nodes = [...this.nodes.values()]) {
-    await this.stop();
+  private async stopAll() {
+    const results = await Promise.allSettled([...this.processes.keys()].map(id => this.stop(id)));
+    const error = results.find(result => result.status === "rejected");
+    if (error) throw error.reason;
+  }
+
+  private async restart(binary: XrayBinary, entry: ActiveNode) {
+    const { node: { id }, secret, auth } = entry;
+    if (this.processes.has(id)) await this.stop(id);
     try {
       await mkdir(this.runtimeDir, { recursive: true, mode: 0o700 });
       await chmod(this.runtimeDir, 0o700);
-      const config = join(this.runtimeDir, "config.json");
-      await writeFile(config, JSON.stringify(buildConfig(nodes)), { flag: "wx", mode: 0o600 });
+      const config = this.configPath(id);
+      await writeFile(config, JSON.stringify(buildConfig(entry)), { flag: "wx", mode: 0o600 });
       const child = spawn(binary.path, ["run", "-config", config], {
         stdio: ["ignore", "pipe", "pipe"], detached: false, windowsHide: true, shell: false,
       });
-      this.process = { child, binary };
-      process.once("exit", this.killOnExit);
+      if (!this.processes.size) process.once("exit", this.killOnExit);
+      this.processes.set(id, { child, binary });
       child.stdout.resume();
-      const secrets = nodes.flatMap(({ secret, auth }) => [secret.uuid, secret.password, auth.username, auth.password]);
+      const secrets = [secret.uuid, secret.password, auth.username, auth.password];
       let tail = "";
       child.stderr.setEncoding("utf8").on("data", (data: string) => {
         tail = redactSecrets(tail + data, secrets).slice(-8192);
@@ -382,8 +399,8 @@ export class XrayManager {
       child.once("error", () => { failed = true; });
       child.once("exit", () => {
         void this.queue.run(async () => {
-          if (this.process?.child === child) {
-            await this.stop();
+          if (this.processes.get(id)?.child === child) {
+            await this.stop(id);
             this.lastError = "The Xray proxy kernel stopped unexpectedly.";
           }
         }).catch(() => { this.lastError = "Could not clean up the Xray proxy kernel."; });
@@ -392,12 +409,12 @@ export class XrayManager {
       do {
         await delay(40);
         if (failed || hasExited(child) || this.disposed) break;
-        const ready = (await Promise.all(nodes.map(node => listening(node.port)))).every(Boolean);
+        const ready = await listening(entry.port);
         if (ready && !failed && !hasExited(child)) return;
       } while (Date.now() < deadline);
       throw new Error(tail);
     } catch {
-      await this.stop();
+      await this.stop(id);
       this.lastError = "The Xray proxy kernel could not be started.";
       throw unavailable(this.lastError, { code: DETAIL_CODES.PROXY_KERNEL_START_FAILED });
     }
@@ -409,7 +426,7 @@ export class XrayManager {
     return this.queue.run(async () => {
       for (const id of this.holders.keys()) this.removeHolder(id);
       this.nodes.clear();
-      await this.stop();
+      await this.stopAll();
     });
   }
 }

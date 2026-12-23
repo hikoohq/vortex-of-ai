@@ -37,7 +37,7 @@ import {
   type TerminalStateEvent,
 } from "@hikoo-core/ai-law-contracts";
 import { directories, object, readCatalog, string as nonEmptyString } from "@hikoo-core/ai-scroll-spec";
-import { bundledPluginsDirectory, communityPinSchema, JsonRpcPeer, LineTransport, readJsonFile, unpackedPath, writeJsonAtomic, type CommunityPin } from "@hikoo-core/ai-tide-core";
+import { bundledPluginsDirectory, communityPinSchema, ensureMacLoginShellPath, JsonRpcPeer, LineTransport, readJsonFile, unpackedPath, writeJsonAtomic, type CommunityPin } from "@hikoo-core/ai-tide-core";
 import { ChaseRuntime, createChasePlugin } from "@hikoo-core/ai-chase-runtime";
 import { SessionHistory } from "./session-history.js";
 import { SessionRecords } from "./session-records.js";
@@ -167,8 +167,11 @@ export async function startThroneDaemon(
   let installerRef: PluginInstaller | undefined;
   let authorityRef: CoreAuthority | undefined;
   let refreshRegisteredHostMcp: (() => void) | undefined;
+  let resources: OpenResources | undefined;
+  const downloadProxy = async (target: URL) => resources?.downloadProxy(target);
   const runtime: ThroneRuntime = new ThroneRuntime({
     rootDir: paths.home,
+    downloadProxy,
     idleTimeoutMs: options.idleTimeoutMs,
     adapterIdleTimeoutMs: options.adapterIdleTimeoutMs,
     canReclaim: async (manifest, instance) => {
@@ -217,9 +220,9 @@ export async function startThroneDaemon(
     emit("opendata.changed", payload);
     if (payload.kind === "harness" && chase.adapters.list().some(a => a.syncHostMcp)) refreshRegisteredHostMcp?.();
   };
-  let resources: OpenResources | undefined;
   const providers = new Map<string, string>();
   const chase = new ChaseRuntime({
+    refreshDiscoveryPath: ensureMacLoginShellPath,
     onTurnUsage: capture => resources?.turnUsage.record(capture),
     async usageExtraDirs(adapter) {
       const targetId = adapter.targetId;
@@ -313,8 +316,7 @@ export async function startThroneDaemon(
       cacheFile: join(paths.privateRoot, "adapter-info-cache.json"),
       activeSha256: id => installerRef?.activeSha256(id),
     });
-    const installer = new PluginInstaller(runtime, paths.privateRoot, official, prepareAdapter,
-      async target => resources?.downloadProxy(target),
+    const installer = new PluginInstaller(runtime, paths.privateRoot, official, prepareAdapter, downloadProxy,
       id => {
         for (const [target, provider] of providers) {
           if (provider !== id) continue;

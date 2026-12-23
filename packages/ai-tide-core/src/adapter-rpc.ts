@@ -157,7 +157,11 @@ export function serveHarnessAdapter(adapter: HarnessAdapter, context: PluginCont
         cliVersionRange: adapter.cliVersionRange,
         loginSharing: adapter.loginSharing,
       }),
-      "adapter.discover": () => adapter.discover(),
+      "adapter.discover": (p, caller) => {
+        if (process.platform === "darwin" && caller?.callerKind === "plugin" && caller.callerId === "vortex.chase" &&
+          typeof p.pathEnv === "string") process.env.PATH = p.pathEnv;
+        return adapter.discover();
+      },
       ...(adapter.discoverNativeAssets && {
         "adapter.nativeAssets.discover": (p: Record<string, unknown>) => adapter.discoverNativeAssets!(p as unknown as HarnessDiscoverNativeAssetsOptions),
       }),

@@ -312,6 +312,11 @@ export function validateWorkspaceServices(value: unknown): WorkspaceServiceSpec[
       if (!path.startsWith("/") || path.length > 256 || /\s/.test(path) || controlCharacters.test(path))
         throw invalidArgument("service.healthPath must start with / and contain at most 256 characters without whitespace or control characters");
     }
+    if (service.healthTimeoutMs !== undefined &&
+        (typeof service.healthTimeoutMs !== "number" || !Number.isInteger(service.healthTimeoutMs) ||
+         service.healthTimeoutMs <= 0 || service.healthTimeoutMs > 3_600_000)) {
+      throw invalidArgument("service.healthTimeoutMs must be an integer between 1 and 3600000");
+    }
     if (service.autoStart !== undefined && typeof service.autoStart !== "boolean")
       throw invalidArgument("service.autoStart must be a boolean");
     services.push({ ...service } as WorkspaceServiceSpec);

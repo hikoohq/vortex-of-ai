@@ -21,6 +21,22 @@ import { agent, fakeAgent, temporary } from "./test/acp-fixture.js";
 const chunk = (role: string, text: string) => ({ sessionUpdate: role + "_chunk", content: { type: "text", text } });
 const textOf = (part: HarnessMessagePart) => part.type === "text" ? part.text : undefined;
 
+test("ACP launches through the workspace wrapper and removes internal sandbox variables", { skip: process.platform === "win32" }, async t => {
+  const f = await fakeAgent(t);
+  const wrapper = join(f.cwd, "workspace wrapper"), marker = join(f.cwd, "wrapped");
+  await writeFile(wrapper, `#!/bin/sh
+[ -z "$HIKOO_SANDBOX_EXEC" ] && [ -z "$HIKOO_SANDBOX_TMP_ROOT" ] || exit 8
+printf 'used' > "$HIKOO_TEST_MARKER"
+exec "$@"
+`, { mode: 0o700 });
+  const plan = f.plan("history");
+  const connection = await connectAcpStdio({ ...plan, env: { ...plan.env,
+    HIKOO_SANDBOX_EXEC: wrapper, HIKOO_SANDBOX_TMP_ROOT: f.cwd, HIKOO_TEST_MARKER: marker,
+  } }, agent);
+  try { assert.equal(await readFile(marker, "utf8"), "used"); }
+  finally { await connection.stop(); }
+});
+
 test("ACP uses a separate budget for new, resume fallback, and both history load calls", async t => {
   const f = await fakeAgent(t), call = t.mock.method(JsonRpcPeer.prototype, "call");
   const fresh = await openAcpSession(await f.connect("history"), { ...agent, cwd: f.cwd });

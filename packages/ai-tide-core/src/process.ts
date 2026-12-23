@@ -3,7 +3,7 @@ import { once } from "node:events";
 import { setTimeout as delay } from "node:timers/promises";
 import crossSpawn from "cross-spawn";
 import { constants as fsConstants } from "node:fs";
-import { access, realpath, stat } from "node:fs/promises";
+import { access, readdir, realpath, stat } from "node:fs/promises";
 import { homedir, userInfo } from "node:os";
 import { basename, delimiter, dirname, extname, isAbsolute, join, resolve } from "node:path";
 
@@ -42,7 +42,7 @@ export interface EnsureMacLoginShellPathOptions {
   force?: boolean;
 }
 
-const loginPaths = new WeakMap<NodeJS.ProcessEnv, Promise<string | undefined>>();
+const loginPaths = new WeakMap<NodeJS.ProcessEnv, { pending: boolean; path: Promise<string | undefined> }>();
 const PATH_SENTINEL = "__HIKOO_LOGIN_PATH__";
 const LOGIN_SHELLS = new Set([
   "/bin/zsh", "/bin/bash", "/opt/homebrew/bin/zsh", "/opt/homebrew/bin/bash", "/usr/local/bin/zsh", "/usr/local/bin/bash",
@@ -62,14 +62,15 @@ const execLoginShell: NonNullable<EnsureMacLoginShellPathOptions["exec"]> = (she
   });
 
 export async function ensureMacLoginShellPath({
-  platform = process.platform, env = process.env, homeDir, loginShell, timeoutMs = 1_800,
+  platform = process.platform, env = process.env, homeDir, loginShell, timeoutMs = 8_000,
   exec = execLoginShell, isExecutable = isExecutableFile, force = false,
 }: EnsureMacLoginShellPathOptions = {}): Promise<string | undefined> {
   if (platform !== "darwin") return env.PATH;
   const cached = loginPaths.get(env);
-  if (!force && cached) return cached;
+  if (cached && (cached.pending || !force)) return cached.path;
 
-  const pending = (async () => {
+  let parsed = false;
+  const path = (async () => {
     let loginPath = "";
     try {
       const preferred = env.SHELL?.trim() || (loginShell ?? systemLoginShell());
@@ -83,7 +84,10 @@ export async function ensureMacLoginShellPath({
         const start = output.indexOf(PATH_SENTINEL);
         if (start !== -1) {
           const content = start + PATH_SENTINEL.length, end = output.indexOf(PATH_SENTINEL, content);
-          if (end !== -1) loginPath = output.slice(content, end);
+          if (end !== -1) {
+            loginPath = output.slice(content, end);
+            parsed = true;
+          }
         }
         break;
       }
@@ -92,13 +96,23 @@ export async function ensureMacLoginShellPath({
     }
     const home = homeDir ?? env.HOME ?? homedir();
     const fallback = [".local/bin", ".volta/bin", ".fnm/current/bin", ".local/share/mise/shims", ".bun/bin", ".npm-global/bin", "Library/pnpm"];
+    const nvmRoot = join(home, ".nvm", "versions", "node");
+    const versions = await readdir(nvmRoot).catch(() => []);
+    const nvmBins = versions.filter(version => /^v\d+\.\d+\.\d+$/.test(version))
+      .sort((a, b) => b.localeCompare(a, "en", { numeric: true }))
+      .map(version => join(nvmRoot, version, "bin"));
     const entries = [...(env.PATH ?? "").split(":"), ...loginPath.split(":"),
-      "/opt/homebrew/bin", "/opt/homebrew/sbin", "/usr/local/bin", ...fallback.map(dir => join(home, dir))];
+      "/opt/homebrew/bin", "/opt/homebrew/sbin", "/usr/local/bin", ...fallback.map(dir => join(home, dir)), ...nvmBins];
     env.PATH = [...new Set(entries.filter(entry => entry && !/[\0\r\n]/.test(entry)))].join(":");
     return env.PATH;
-  })().catch(() => env.PATH);
-  loginPaths.set(env, pending);
-  return pending;
+  })().catch(() => env.PATH).finally(() => {
+    const current = loginPaths.get(env);
+    if (current?.path !== path) return;
+    if (parsed) current.pending = false;
+    else loginPaths.delete(env);
+  });
+  loginPaths.set(env, { pending: true, path });
+  return path;
 }
 
 /** A child started here owns its POSIX process group. */

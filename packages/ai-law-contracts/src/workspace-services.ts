@@ -29,6 +29,8 @@ export interface WorkspaceServiceSpec {
   /** Accepts the {port} placeholder. */
   urlTemplate?: string;
   healthPath?: string;
+  /** Hard startup deadline for the managed health check. */
+  healthTimeoutMs?: number;
   autoStart?: boolean;
   [key: string]: unknown;
 }
@@ -61,6 +63,7 @@ export interface WorkspaceServiceSnapshot {
   url?: string;
   fallbackFromPreferred?: boolean;
   startedAt?: string;
+  slowStart?: boolean;
   stoppedAt?: string;
   exitCode?: number | null;
   signal?: string | null;

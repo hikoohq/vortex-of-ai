@@ -1,6 +1,10 @@
 import * as assert from "node:assert/strict";
 import { generateKeyPairSync, sign } from "node:crypto";
+import { once } from "node:events";
 import { mkdir, readFile } from "node:fs/promises";
+import { createServer } from "node:http";
+import { createRequire, syncBuiltinESMExports } from "node:module";
+import type { AddressInfo } from "node:net";
 import { join } from "node:path";
 import { test } from "node:test";
 import { communitySpkiSha256, type CommunityRevocations } from "@hikoo-core/ai-tide-core";
@@ -86,4 +90,69 @@ test("community egress requires the declared HTTPS endpoint and a public address
   assert.equal(publicCommunityAddress("2606:4700::1111"), true);
   await assert.rejects(fetchCommunity({ url: "https://qa.example.com/", method: "GET", headers: { Host: "other.example.com" } },
     destinations, new AbortController().signal), { code: "INVALID_ARGUMENT" });
+});
+
+test("an approved HTTPS domain can use TUN Fake-IP while private DNS results and literals stay blocked", async t => {
+  const require = createRequire(import.meta.url);
+  const dns = require("node:dns/promises") as typeof import("node:dns/promises");
+  const https = require("node:https") as typeof import("node:https");
+  const transport = new Error("fixture stopped before network I/O");
+  let addresses = ["198.18.0.45"];
+  const lookup = t.mock.method(dns, "lookup", async () => addresses.map(address => ({ address, family: 4 })));
+  const request = t.mock.method(https, "request", (options: import("node:https").RequestOptions) => {
+    assert.equal(options.hostname, "198.18.0.45");
+    assert.equal(options.servername, "qa.example.com");
+    assert.equal(options.rejectUnauthorized, true);
+    throw transport;
+  });
+  syncBuiltinESMExports();
+  try {
+    const get = (hostname: string) => fetchCommunity({ url: "https://" + hostname + "/", method: "GET", headers: {} },
+      ["qa.example.com", "198.18.0.1"], new AbortController().signal);
+    await assert.rejects(get("198.18.0.1"), { code: "FORBIDDEN" });
+    assert.equal(lookup.mock.callCount(), 0);
+    for (const address of ["10.0.0.4", "127.0.0.1", "192.168.0.1", "169.254.3.4", "100.64.0.1", "224.0.0.1"]) {
+      addresses = ["198.18.0.45", address];
+      await assert.rejects(get("qa.example.com"), { code: "FORBIDDEN" });
+    }
+    assert.equal(request.mock.callCount(), 0);
+    addresses = ["198.18.0.45"];
+    await assert.rejects(get("qa.example.com"), error => error === transport);
+    assert.equal(request.mock.callCount(), 1);
+  } finally {
+    lookup.mock.restore();
+    request.mock.restore();
+    syncBuiltinESMExports();
+  }
+});
+
+test("community HTTPS hands the approved hostname to the host proxy and releases a failed tunnel", async t => {
+  const proxy = createServer();
+  const destinations: Array<string | undefined> = [];
+  proxy.on("connect", (request, socket) => {
+    destinations.push(request.url);
+    socket.end("HTTP/1.1 502 Bad Gateway\r\n\r\n");
+  });
+  await once(proxy.listen(0, "127.0.0.1"), "listening");
+  t.after(() => proxy.close());
+  const release = t.mock.fn(async () => {});
+  const dns = createRequire(import.meta.url)("node:dns/promises") as typeof import("node:dns/promises");
+  const lookup = t.mock.method(dns, "lookup", async () => assert.fail("The proxy owns DNS resolution."));
+  syncBuiltinESMExports();
+  try {
+    const approved = ["qa.example.com"];
+    const proxyFor = t.mock.fn(async (_url: URL) => ({
+      mode: "custom" as const, url: "http://127.0.0.1:" + (proxy.address() as AddressInfo).port, release,
+    }));
+    const get = (url: string) => fetchCommunity({ url, method: "GET", headers: {} }, approved, new AbortController().signal, proxyFor);
+    await assert.rejects(get("https://other.example.com/"), { code: "FORBIDDEN" });
+    assert.equal(proxyFor.mock.callCount(), 0);
+    await assert.rejects(get("https://qa.example.com/"), /CONNECT tunnel failed/);
+    assert.deepEqual(destinations, ["qa.example.com:443"]);
+    assert.equal(release.mock.callCount(), 1);
+    assert.equal(lookup.mock.callCount(), 0);
+  } finally {
+    lookup.mock.restore();
+    syncBuiltinESMExports();
+  }
 });

@@ -3,6 +3,7 @@ export * from "./adapter-base.js";
 export * from "./tui-launch.js";
 export * from "./acp.js";
 export * from "./activity-watchdog.js";
+export { probeCliVersion } from "./version-probe.js";
 export * from "./metrics.js";
 export * from "./auth-process.js";
 export * from "./native-assets.js";

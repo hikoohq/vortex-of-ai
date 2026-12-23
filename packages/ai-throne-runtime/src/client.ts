@@ -199,10 +199,14 @@ async function removeStaleLock(lockPath: string, expected: LockIdentity): Promis
     await rm(guard, { force: true }).catch(() => {});
   }
 }
-export async function takeDaemonLock(paths: ServicePaths): Promise<DaemonLock | undefined> {
+export async function takeDaemonLock(paths: ServicePaths, { backoffMs = 1_000, signal }:
+  { backoffMs?: number; signal?: AbortSignal } = {}): Promise<DaemonLock | undefined> {
   const token = randomUUID();
   const payload = JSON.stringify({ pid: process.pid, token, startedAt: Date.now() }) + "\n";
-  for (let attempt = 0; attempt < 3; attempt++) {
+  const deadline = performance.now() + backoffMs;
+  let interval = 25;
+  for (;;) {
+    signal?.throwIfAborted();
     try {
       const f = await open(paths.lock, constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY, 0o600);
       let lockStat: BigIntStats;
@@ -234,19 +238,20 @@ export async function takeDaemonLock(paths: ServicePaths): Promise<DaemonLock | 
       if (!st.isFile()) throw forbidden("Unexpected daemon lock file.");
       const info = parseDaemonLock(await readFile(paths.lock, "utf8"));
       const age = Date.now() - (info?.startedAt ?? Number(st.mtimeMs));
-      if (!info) {
-        if (age <= 3_000) return undefined;
-      } else if (info.pid !== undefined) {
-        if (isProcessAlive(info.pid)) return undefined;
-      } else if (age <= 15_000 || await endpointAlive(paths.endpoint)) {
+      const held = !info ? age <= 3_000 : info.pid !== undefined ? isProcessAlive(info.pid)
+        : age <= 15_000 || await endpointAlive(paths.endpoint);
+      if (held) {
+        const remaining = deadline - performance.now();
+        if (remaining <= 0) return undefined;
+        await delay(Math.min(interval, remaining), undefined, { signal });
+        interval = Math.min(interval * 2, 100);
+      } else if (!(await removeStaleLock(paths.lock, { dev: st.dev, ino: st.ino, token: info?.token }))) {
         return undefined;
       }
-      if (!(await removeStaleLock(paths.lock, { dev: st.dev, ino: st.ino, token: info?.token }))) return undefined;
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
     }
   }
-  return undefined;
 }
 export interface ConnectOptions {
   home?: string;
@@ -382,7 +387,7 @@ export class ThroneClient {
           await delay(80, undefined, { signal });
           continue;
         }
-        const free = await takeDaemonLock(paths);
+        const free = await takeDaemonLock(paths, { backoffMs: Math.min(1_000, deadline - Date.now()), signal });
         try {
           if (unusableDiscovery && await endpointAlive(paths.endpoint)) throw error;
         } finally {

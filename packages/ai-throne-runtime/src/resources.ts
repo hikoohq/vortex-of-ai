@@ -1362,7 +1362,10 @@ export class OpenResources {
         return this.resolveModelQuota(targetId, model);
       },
       "harnesses.configureGateway": (p) => this.configureGateway(parseWithSchema(configureGatewayInput, p, "harnesses.configureGateway")),
-      "harnesses.discover": (p) => this.harnesses.discover(p.targetId),
+      "harnesses.discover": (p) => {
+        if (p.force !== undefined && typeof p.force !== "boolean") throw invalidArgument("force must be a boolean.");
+        return this.harnesses.discover(p.targetId, { force: p.force });
+      },
       "harnesses.save": (p, caller) => {
         if (p.confirm === true && !canConfirmHarness(caller, this.authority)) throw forbidden("Insufficient authority to confirm a Harness.");
         return this.harnesses.save(p);

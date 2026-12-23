@@ -44,7 +44,11 @@ const previewEnvironment = {
   PLAYWRIGHT_MCP_SANDBOX: "false",
   PLAYWRIGHT_MCP_ISOLATED: "true",
 };
-const cacheDirectories = { npm_config_cache: "npm", YARN_CACHE_FOLDER: "yarn", BUN_INSTALL_CACHE_DIR: "bun" };
+const cacheDirectories = {
+  npm_config_cache: "npm", YARN_CACHE_FOLDER: "yarn", BUN_INSTALL_CACHE_DIR: "bun",
+  GOCACHE: "go-build", GOMODCACHE: "go-mod", GOPATH: "go", CARGO_HOME: "cargo",
+  GRADLE_USER_HOME: "gradle", PIP_CACHE_DIR: "pip", UV_CACHE_DIR: "uv",
+};
 export const playwrightProxyEnvKey = "PLAYWRIGHT_MCP_PROXY_SERVER";
 export const workspaceSandboxEnvKeys = [
   "MAC_CHROMIUM_TMPDIR", ...Object.keys(previewEnvironment), ...Object.keys(cacheDirectories), playwrightProxyEnvKey,

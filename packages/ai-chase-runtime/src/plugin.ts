@@ -152,7 +152,10 @@ export function createChasePlugin(runtime?: ChaseRuntime, plan?: SessionPlanner,
       return {
         methods: {
           "harness.listAdapters": () => chase.listAdapters(),
-          "harness.discover": (p) => chase.discoverInstallations(p.targetId as string | undefined),
+          "harness.discover": (p) => {
+            if (p.force !== undefined && typeof p.force !== "boolean") throw invalidArgument("force must be a boolean.");
+            return chase.discoverInstallations(p.targetId as string | undefined, { force: p.force });
+          },
           "harness.probe": (p, c) => {
             if (!c || !canProbe(c)) throw forbidden("Harness probing requires the host or an official plugin.");
             return chase.probeInstallation(text(p.targetId), text(p.entryPath));

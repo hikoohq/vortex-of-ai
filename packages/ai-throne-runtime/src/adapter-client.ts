@@ -76,7 +76,8 @@ export async function remoteAdapter(
   return {
     ...info,
     capabilities,
-    discover: () => call("adapter.discover"),
+    discover: () => call("adapter.discover", process.platform === "darwin" && !community &&
+      resolvedManifest && !needsCommunitySandbox(resolvedManifest) ? { pathEnv: process.env.PATH } : {}),
     ...(resolvedManifest?.capabilities?.some((cap) => cap.methods?.includes("adapter.nativeAssets.discover")) && {
       discoverNativeAssets: (options: HarnessDiscoverNativeAssetsOptions) => call<HarnessNativeAssets>("adapter.nativeAssets.discover", { ...options }),
     }),

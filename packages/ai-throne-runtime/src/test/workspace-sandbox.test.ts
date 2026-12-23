@@ -41,6 +41,29 @@ async function fixture(t: TestContext, parent = tmpdir()) {
   return { base, root };
 }
 
+test("workspace sandbox assigns writable tool caches and preserves an existing pnpm store", {
+  skip: process.platform !== "darwin" && process.platform !== "linux",
+}, async t => {
+  const { base, root } = await fixture(t);
+  const user = join(base, "user"), home = join(base, "home"), privateRoot = join(base, "private");
+  await Promise.all([user, home, privateRoot].map(path => mkdir(path)));
+  setTestEnv(t, "HOME", user);
+  const pnpm = join(root, "existing-pnpm-store");
+  const sandbox = await prepareWorkspaceSandbox(root, { repos: [] }, "member", undefined,
+    { env: { PNPM_STORE_DIR: pnpm } }, home, privateRoot, "cli", false, false, undefined, { ephemeralTemp: true });
+  try {
+    for (const name of ["GOCACHE", "GOMODCACHE", "GOPATH", "CARGO_HOME", "GRADLE_USER_HOME", "PIP_CACHE_DIR", "UV_CACHE_DIR"]) {
+      const cache = sandbox.sandboxEnv?.[name];
+      assert.ok(cache, name);
+      assert.ok(isPathWithin(join(workspacePaths(root).hikoo, "cache"), cache), cache);
+      await mkdir(cache, { recursive: true });
+      await writeFile(join(cache, "fixture"), "writable");
+    }
+    assert.equal(sandbox.sandboxEnv?.PNPM_STORE_DIR, undefined);
+    assert.equal(sandbox.environment?.env?.PNPM_STORE_DIR, pnpm);
+  } finally { await sandbox.release?.(); }
+});
+
 test("native network profiles cover the 2 × 3 egress matrix and Linux socat degradation", () => {
   for (const local of SANDBOX_LOCAL_PORT_MODES) {
     for (const mode of SANDBOX_EGRESS_MODES) {

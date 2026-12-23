@@ -518,11 +518,19 @@ export function findAcpModelOptionValue(
   return bySuffix?.value;
 }
 
+export function unwrapWorkspaceSandboxPlan<T extends HarnessLaunchPlan>(plan: T): T {
+  const wrapper = plan.env.HIKOO_SANDBOX_EXEC;
+  const env = Object.fromEntries(Object.entries(plan.env).filter(([key]) => !key.startsWith("HIKOO_SANDBOX_")));
+  if (wrapper && wrapper !== plan.command) return { ...plan, command: wrapper, args: [plan.command, ...plan.args], env };
+  return { ...plan, env };
+}
+
 export async function connectAcpStdio(
   plan: HarnessLaunchPlan,
   options: ConnectAcpOptions,
 ): Promise<AcpConnection> {
   const { label, timeoutMs = DEFAULT_ACP_INIT_TIMEOUT_MS, diagnostics = DEFAULT_ACP_DIAGNOSTICS, onStop } = options;
+  plan = unwrapWorkspaceSandboxPlan(plan);
   const child = await spawnOwned(plan.command, plan.args, {
     cwd: plan.cwd,
     env: plan.env,

@@ -1,18 +1,21 @@
 import * as assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { mkdir, readFile, stat, writeFile } from "node:fs/promises";
+import { once } from "node:events";
+import { mkdir, readFile, readdir, stat, writeFile } from "node:fs/promises";
 import { request } from "node:http";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { crc32 } from "node:zlib";
-import { DETAIL_CODES, XRAY_VERSION } from "@hikoo-core/ai-law-contracts";
+import { DETAIL_CODES, XRAY_VERSION, type ProxyNode } from "@hikoo-core/ai-law-contracts";
 import { readUserTagsFile, validateNetworkRoutingConfig } from "@hikoo-core/ai-scroll-spec";
+import { openProxyConnection, probeProxyEndpoint } from "@hikoo-core/ai-tide-core/net";
 import { NetworkService } from "../network-service.js";
 import { downloadHttps } from "../public-download.js";
 import { UserTagsService } from "../user-tags-service.js";
 import { SecretVault } from "../vault.js";
 import { extractXrayBinary, verifyXrayDigest } from "../xray-kernel.js";
+import { XrayManager } from "../xray-manager.js";
 import { temporaryDirectory } from "./daemon-fixture.js";
 
 const uuid = "00000000-0000-4000-8000-000000000001";
@@ -169,7 +172,7 @@ test("one headless kernel tracks live routes and removes private config after id
     const state = await methods["network.kernel.status"]();
     assert.equal(state.state, "running");
     assert.deepEqual(state.activeNodeIds, [nodeId]);
-    const runtimeFile = join(privateRoot, "xray-runtime", "config.json");
+    const runtimeFile = join(privateRoot, "xray-runtime", "node-" + nodeId + ".json");
     assert.equal((await stat(runtimeFile)).mode & 0o777, 0o600);
     const built = JSON.parse(await readFile(runtimeFile, "utf8"));
     assert.equal(built.inbounds[0].listen, "127.0.0.1");
@@ -196,6 +199,73 @@ test("one headless kernel tracks live routes and removes private config after id
   assert.equal((await methods["network.egress.endpoint"]({})).url, url);
   assert.equal((await methods["network.kernel.uninstall"]()).state, "missing");
   await stat(binary);
+});
+
+test("concurrent Xray probes do not restart an active node or interrupt its traffic", {
+  skip: process.platform === "win32", timeout: 12_000,
+}, async t => {
+  const root = await temporaryDirectory(t, "hikoo-node-probes-");
+  const binary = join(root, "xray");
+  await writeFile(binary, "#!" + process.execPath + "\n" + `
+    if (process.argv[2] === "version") { console.log("Xray ${XRAY_VERSION.slice(1)}"); process.exit(0); }
+    const config = JSON.parse(require("node:fs").readFileSync(process.argv[4]));
+    for (const { listen, port } of config.inbounds) require("node:net").createServer(socket => {
+      let step = 0;
+      socket.on("data", data => {
+        if (step++ === 0) socket.write(Buffer.from([5, 2]));
+        else if (step === 2) socket.write(Buffer.from([1, 0]));
+        else if (step === 3) socket.write(Buffer.from([5, 0, 0, 1, 127, 0, 0, 1, 0, 0]));
+        else if (data.toString().startsWith("HEAD ")) setTimeout(() => {
+          socket.end("HTTP/1.1 204 No Content\\r\\nConnection: close\\r\\n\\r\\n");
+        }, 150);
+        else socket.write(process.pid + ":" + data);
+      });
+    }).listen(port, listen);
+  `, { mode: 0o700 });
+  const runtime = join(root, "runtime");
+  const manager = new XrayManager(join(root, "home"), runtime, () => ({ password }), async () => undefined);
+  t.after(() => manager.dispose());
+  await manager.install({ mode: "local", binaryPath: binary });
+  const node = (id: string): ProxyNode => ({ id, name: id, protocol: "trojan", host: "proxy.example.com", port: 443 });
+  const target = new URL("http://test.example.com/");
+  const active = await manager.acquireNode(node("active"), "route:active", true);
+  const { pid } = await manager.status();
+  assert.ok(pid);
+  const same = await manager.acquireNode(node("active"), "probe:active");
+  assert.deepEqual(same.proxy, active.proxy);
+  await same.release();
+  const { socket } = await openProxyConnection(target, active.proxy, 1_000);
+  t.after(() => socket.destroy());
+  const send = async (data: string) => {
+    assert.equal(socket.destroyed, false);
+    const reply = once(socket, "data");
+    socket.write(data);
+    return String((await reply)[0]);
+  };
+  assert.equal(await send("before"), pid + ":before");
+  let probeStarted!: () => void;
+  const firstProbe = new Promise<void>(resolve => { probeStarted = resolve; });
+  const probes = ["probe-b", "probe-c", "probe-d"].map(async id => {
+    const lease = await manager.acquireNode(node(id), "probe:" + id);
+    probeStarted();
+    try { return await probeProxyEndpoint(lease.proxy, { targetUrl: target.href, timeoutMs: 2_000 }); }
+    finally { await lease.release(); }
+  });
+  const measuring = Promise.all(probes);
+  await Promise.race([firstProbe, measuring]);
+  assert.equal(await send("during"), pid + ":during");
+  const results = await measuring;
+  assert.deepEqual(results.map(result => result.ok), [true, true, true]);
+  const after = await manager.status();
+  assert.equal(after.pid, pid);
+  assert.deepEqual(after.activeNodeIds, ["active"]);
+  assert.deepEqual(await readdir(runtime), ["node-active.json"]);
+  assert.equal(await send("after"), pid + ":after");
+  socket.destroy();
+  active.finish();
+  await active.release();
+  assert.deepEqual((await manager.status()).activeNodeIds, []);
+  await assert.rejects(stat(runtime), { code: "ENOENT" });
 });
 
 test("the installer checks the SHA256 and extracts only the specified root binary with valid CRC", () => {

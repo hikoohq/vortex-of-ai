@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import type { Dirent } from "node:fs";
 import { lstat, mkdir, readdir, readFile, readlink, realpath, rename, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { dirname, isAbsolute, join, posix, resolve, win32 } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { DETAIL_CODES, failedPrecondition, invalidArgument } from "@hikoo-core/ai-law-contracts";
 import { hikooEnv } from "./config.js";
 
@@ -56,6 +57,20 @@ export async function ensureDir(dirPath: string, mode = 0o700): Promise<string> 
   return resolved;
 }
 
+export async function renameWithRetry(temp: string, target: string, beforeRetry?: () => Promise<void>): Promise<void> {
+  if (process.platform !== "win32") return rename(temp, target);
+  for (const backoff of [25, 50, 100, 200]) {
+    try { return await rename(temp, target); }
+    catch (error) {
+      const { code } = error as NodeJS.ErrnoException;
+      if (code !== "EPERM" && code !== "EBUSY" && code !== "EACCES") throw error;
+      await delay(backoff);
+      await beforeRetry?.();
+    }
+  }
+  await rename(temp, target);
+}
+
 /**
  * Link only the login file, leaving all session and configuration data local.
  * Idempotent if target exists; when `replaceSymlink` is true, atomically updates
@@ -88,7 +103,9 @@ export async function linkLoginFile(
     const temp = join(parent, `.${randomUUID()}.link`);
     try {
       await symlink(native, temp);
-      await rename(temp, target);
+      await renameWithRetry(temp, target, async () => {
+        if (!(await lstat(target)).isSymbolicLink()) throw failedPrecondition("The member's login file changed during replacement.");
+      });
     } catch (error) {
       await rm(temp, { force: true }).catch(() => undefined);
       throw error;
@@ -133,7 +150,7 @@ export async function writeJsonAtomic(
       encoding: "utf8",
       mode: options.mode ?? 0o600,
     });
-    await rename(temp, target);
+    await renameWithRetry(temp, target);
   } catch (error) {
     await rm(temp, { force: true }).catch(() => undefined);
     throw error;

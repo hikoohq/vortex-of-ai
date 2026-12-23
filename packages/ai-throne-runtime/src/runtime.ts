@@ -35,6 +35,7 @@ import { spawnProcessPlugin } from "./process-plugin.js";
 import { CapabilityRegistry } from "./registry.js";
 import { defaultLogger } from "./plugin-logger.js";
 import { communityCliDigest, needsCommunitySandbox, type CommunityScope } from "./community-sandbox.js";
+import type { DownloadProxy } from "./public-download.js";
 
 export interface ThroneRuntimeOptions {
   rootDir: string;
@@ -46,6 +47,7 @@ export interface ThroneRuntimeOptions {
   idleTimeoutMs?: number;
   adapterIdleTimeoutMs?: number;
   stopTimeoutMs?: number;
+  downloadProxy?: DownloadProxy;
   canReclaim?: (manifest: PluginManifest, instance: PluginInstance) => Promise<boolean> | boolean;
 }
 
@@ -692,6 +694,7 @@ export class ThroneRuntime {
         baseDir: entry.baseDir,
         context,
         community: entry.community ? this.communityScope(entry, context) : undefined,
+        downloadProxy: this.options.downloadProxy,
         onExit: () => {
           exitedEarly = true;
           if (active) {

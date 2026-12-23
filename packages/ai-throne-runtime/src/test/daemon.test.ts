@@ -321,6 +321,23 @@ test("a stale empty lock cannot authorize removal of a replacement lock", async 
   assert.equal(await readFile(paths.lock, "utf8"), "");
 });
 
+test("a daemon lock contender takes over when a live writer releases its lock during backoff", async t => {
+  const f = await sandbox(t), paths = await servicePaths(f.home);
+  const first = await takeDaemonLock(paths);
+  assert.ok(first);
+  t.after(() => first.close());
+  const before = JSON.parse(await readFile(paths.lock, "utf8"));
+  const release = delay(300).then(() => first.close());
+  const contenders = await Promise.all([takeDaemonLock(paths), takeDaemonLock(paths)]);
+  await release;
+  const owners = contenders.filter(owner => owner !== undefined);
+  for (const owner of owners) t.after(() => owner.close());
+  assert.equal(owners.length, 1);
+  const after = JSON.parse(await readFile(paths.lock, "utf8"));
+  assert.equal(after.pid, process.pid);
+  assert.notEqual(after.token, before.token);
+});
+
 test("a delayed lock writer abandons startup after another daemon takes ownership", {
   skip: process.platform === "win32", timeout: 8_000,
 }, async t => {

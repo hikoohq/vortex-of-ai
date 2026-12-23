@@ -1,6 +1,6 @@
 import { deepStrictEqual, ok, strictEqual } from "node:assert";
 import type { ChildProcess } from "node:child_process";
-import { mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -16,7 +16,7 @@ test("macOS PATH keeps existing precedence, reads the login PATH, and coalesces 
   const exec = t.mock.fn(async (shell: string, args: string[], options: { env: NodeJS.ProcessEnv; timeoutMs: number }) => {
     strictEqual(shell, "/usr/local/bin/bash");
     deepStrictEqual(args, ["-ilc", "printf '__HIKOO_LOGIN_PATH__%s__HIKOO_LOGIN_PATH__' \"$PATH\""]);
-    deepStrictEqual(options, { env: { HOME: env.HOME, PATH: env.PATH, SHELL: shell, TERM: "dumb", DISABLE_AUTO_UPDATE: "true" }, timeoutMs: 1800 });
+    deepStrictEqual(options, { env: { HOME: env.HOME, PATH: env.PATH, SHELL: shell, TERM: "dumb", DISABLE_AUTO_UPDATE: "true" }, timeoutMs: 8000 });
     return "rc welcome\n__HIKOO_LOGIN_PATH__" + tools + ":/second:/login:/bad\0path__HIKOO_LOGIN_PATH__\nrc finished";
   });
   const options = { platform: "darwin", env, exec, isExecutable: async () => true } as const;
@@ -74,6 +74,30 @@ test("PATH enrichment is skipped on other platforms and can refresh the macOS ca
   for (const force of [false, true])
     ok((await ensureMacLoginShellPath({ ...options, platform: "darwin", force }))?.includes("/login"));
   strictEqual(exec.mock.callCount(), 2);
+});
+
+test("macOS PATH retries a failed login shell and discovers versioned nvm executables", { skip: process.platform === "win32" }, async t => {
+  const home = await mkdtemp(join(tmpdir(), "hikoo-nvm-"));
+  t.after(() => rm(home, { recursive: true, force: true }));
+  const bins = ["v9.2.0", "v22.9.1", "v22.10.0"].map(version => join(home, ".nvm", "versions", "node", version, "bin"));
+  await Promise.all(bins.map(bin => mkdir(bin, { recursive: true })));
+  const executable = join(bins[2], "fixture-cli");
+  await writeFile(executable, "#!/bin/sh\nexit 0\n", { mode: 0o700 });
+  const env = { PATH: "/initial", HOME: home, SHELL: "/bin/bash" };
+  let calls = 0;
+  const options = { platform: "darwin" as const, env, isExecutable: async () => true,
+    exec: async () => {
+      if (++calls === 1) throw Object.assign(new Error("timed out"), { code: "ETIMEDOUT" });
+      return "__HIKOO_LOGIN_PATH__/received-" + calls + "__HIKOO_LOGIN_PATH__";
+    },
+  };
+  const fallback = (await ensureMacLoginShellPath(options))?.split(":");
+  deepStrictEqual(fallback?.filter(path => bins.includes(path)), [...bins].reverse());
+  deepStrictEqual(await findPathExecutables(["fixture-cli"], { env }), [await realpath(executable)]);
+  ok((await ensureMacLoginShellPath(options))?.split(":").includes("/received-2"));
+  await ensureMacLoginShellPath(options);
+  strictEqual(calls, 2);
+  ok((await ensureMacLoginShellPath({ ...options, force: true }))?.split(":").includes("/received-3"));
 });
 
 test("stopOwned waits for disappearance after an EPERM from a group probe", { skip: process.platform === "win32" }, async t => {

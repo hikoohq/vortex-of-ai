@@ -8,7 +8,7 @@ import { checkId, freezeTools, gatewayDestinationDigest, harnessPath, isGatewayG
   resolveSandboxPolicy, sameSessionRoute, validateWorkspaceSandboxPolicy, workspacePaths,
   type ExternalGateway, type Gateway, type GatewayProtocol, type Harness, type IdentityExtra, type IdentityRef, type ResolvedTool,
   type Resource, type SessionRecord, type SessionRoute } from "@hikoo-core/ai-scroll-spec";
-import { hikooIdSchema, isPathWithin, z } from "@hikoo-core/ai-tide-core";
+import { hikooIdSchema, isExecutableFile, isPathWithin, z } from "@hikoo-core/ai-tide-core";
 import type { ChaseRuntime, SessionPlan } from "@hikoo-core/ai-chase-runtime";
 import { accountLoginRequired, existingAccountDir, requireAccountLogin, type HarnessAccountManager } from "./harness-accounts.js";
 import type { MemberKeys } from "./member-keys.js";
@@ -340,6 +340,14 @@ export async function isLegacyMiniMaxNativeLocation(targetId: string, previousDi
   return true;
 }
 
+export async function probeHarnessLocation(adapter: HarnessAdapter, entry: string, probed?: HarnessInstallation) {
+  const installation = probed ?? await adapter.probe(entry);
+  if (installation.available || adapter.kind !== "cli" || installation.kind !== "cli" ||
+      installation.reason !== "VERSION_PROBE_TIMEOUT" || !await isExecutableFile(entry)) return installation;
+  const { reason: _timeout, ...rest } = installation;
+  return { ...rest, available: true, version: null };
+}
+
 export async function sessionLocation(services: Services, input: Input, destination: SessionDestination,
   route: SessionRoute, identityId?: string, pool?: { accountId: string; installation: HarnessInstallation }) {
   const { targetId } = destination.harness, adapter = services.adapterFor(targetId);
@@ -365,7 +373,7 @@ export async function sessionLocation(services: Services, input: Input, destinat
     const checkRoot = accountProfilesRoot ?? member?.root ?? gatewayProfilesRoot ?? cleanProfilesRoot ?? previousDir;
     if (!legacyNative) await existingLocation(checkRoot, previousDir);
   }
-  const installation = pool?.installation ?? await adapter.probe(destination.entry);
+  const installation = await probeHarnessLocation(adapter, destination.entry, pool?.installation);
   if (!installation.available) throw failedPrecondition(installation.reason ?? "Harness installation is unavailable.");
   const location = await adapter.resolveLocation({ installation, harnessDir: targetDir, identityProfileDir, ...nativeOptions });
   if (previousDir && !targetDir) {

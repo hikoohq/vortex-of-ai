@@ -1,8 +1,56 @@
 import * as assert from "node:assert/strict";
-import { chmod, realpath, writeFile } from "node:fs/promises";
-import { join } from "node:path";
+import { chmod, mkdir, readFile, realpath, writeFile } from "node:fs/promises";
+import { delimiter, join } from "node:path";
 import { test } from "node:test";
+import { ChaseRuntime, createChasePlugin } from "@hikoo-core/ai-chase-runtime";
+import { ensureMacLoginShellPath } from "@hikoo-core/ai-tide-core";
+import type { PluginContext } from "@hikoo-core/ai-law-contracts";
+import { remoteAdapter } from "../adapter-client.js";
+import { bundledFakeAdapter, setTestEnv } from "./daemon-fixture.js";
 import { host, setupSessions } from "./session-fixture.js";
+
+test("both rescan RPCs refresh PATH for a resident official adapter", { skip: process.platform !== "darwin" }, async t => {
+  const fixture = await setupSessions(t);
+  const { adapter, chase, root, core, runtime } = fixture;
+  const home = join(root, "Tools Home"), oldPath = process.env.PATH ?? "";
+  setTestEnv(t, "HOME", home);
+  setTestEnv(t, "SHELL", "/bin/bash");
+  setTestEnv(t, "PATH", oldPath);
+  const trace = join(root, "worker-pids");
+  const bundle = await bundledFakeAdapter(root, `
+    const { appendFile } = await import("node:fs/promises");
+    const { findPathExecutables } = await import(${JSON.stringify(import.meta.resolve("@hikoo-core/ai-tide-core"))});
+    adapter.discover = async () => {
+      await appendFile(${JSON.stringify(trace)}, process.pid + "\\n");
+      const tools = await findPathExecutables(["hikoo-rescan-fixture"]);
+      return Promise.all(tools.map(tool => adapter.probe(tool)));
+    };
+  `);
+  const manifest = runtime.registerManifest(JSON.parse(await readFile(join(bundle, "plugin.json"), "utf8")), bundle);
+  const remote = await remoteAdapter(runtime, manifest.id);
+  chase.registerAdapter(remote, { replace: true });
+  const discovery = await createChasePlugin(new ChaseRuntime({ adapters: [remote], refreshDiscoveryPath: ensureMacLoginShellPath }))
+    .activate({ host: { emitEvent() {} } } as unknown as PluginContext);
+  t.after(() => discovery.dispose?.());
+  assert.deepEqual(await remote.discover(), []);
+  const versionPaths = ["v22.11.0", "v23.0.0"].map(version => join(home, ".nvm", "versions", "node", version, "bin"));
+  for (const [idx, run] of [
+    () => core<{ discovered: Array<{ entryPath: string }> }>("harnesses.discover", { targetId: adapter.targetId }).then(result => result.discovered),
+    () => discovery.methods!["harness.discover"]({ targetId: adapter.targetId }, host) as Promise<Array<{ entryPath: string }>>,
+  ].entries()) {
+    const bin = versionPaths[idx];
+    await mkdir(bin, { recursive: true });
+    const path = join(bin, "hikoo-rescan-fixture");
+    await writeFile(path, "#!/bin/sh\nexit 0\n", { mode: 0o700 });
+    assert.ok(!process.env.PATH?.split(delimiter).includes(bin));
+    const resolved = await realpath(path);
+    assert.ok((await run()).some(item => item.entryPath === resolved));
+  }
+  const pids = (await readFile(trace, "utf8")).trim().split("\n").map(Number);
+  assert.equal(pids.length, 3);
+  assert.equal(new Set(pids).size, 1);
+  assert.notEqual(pids[0], process.pid);
+});
 
 test("macOS .app CLI discovery reports the same resolved executable path as preview", {
   skip: process.platform !== "darwin",

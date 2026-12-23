@@ -7,7 +7,7 @@ import { DETAIL_CODES, failedPrecondition, forbidden, invalidArgument, mergeHarn
 import { checkId, object, readCatalog, readResource, resolveIdentity, resolveSessionRoute, worktreePath,
   type Harness, type IdentityRef, type SessionRoute } from "@hikoo-core/ai-scroll-spec";
 import { buildIsolatedEnv, findPathExecutables, runProcess } from "@hikoo-core/ai-tide-core";
-import { ensureSessionProfile, sessionProfile, type Services } from "./session-helpers.js";
+import { ensureSessionProfile, probeHarnessLocation, sessionProfile, type Services } from "./session-helpers.js";
 import { ensureMemberDirectory, existingLocation, memberWorkspace, workspaceMember } from "./session-records.js";
 
 import { openExternalBrowser, planBrowser, writeBrowserLauncher, writeBrowserOpenShimDir, writeLauncher } from "./launchers.js";
@@ -37,9 +37,7 @@ export async function openExternalAt(cwd: string) {
   const dir = await realpath(cwd);
   if (!(await lstat(dir)).isDirectory()) throw invalidArgument("Terminal cwd must be a directory.");
   if (process.platform === "linux") {
-    const app = (await discoverTerminalApps()).find(terminal => "launch" in terminal && terminal.launch === "linux");
-    if (!app) throw failedPrecondition("No supported Linux terminal is available.");
-    await launchLinuxTerminal(app, dir);
+    await openLinuxTerminal(dir);
     return { opened: true as const, mode: "external" as const };
   }
   const opened = process.platform === "win32"
@@ -47,6 +45,12 @@ export async function openExternalAt(cwd: string) {
     : (await runProcess("open", ["-a", "Terminal", dir])).code === 0;
   if (!opened) throw failedPrecondition("Could not open the system terminal.");
   return { opened: true as const, mode: "external" as const };
+}
+
+async function openLinuxTerminal(cwd: string, runner?: string) {
+  const app = (await discoverTerminalApps()).find(terminal => "launch" in terminal && terminal.launch === "linux");
+  if (!app) throw failedPrecondition("No supported Linux terminal is available.");
+  await launchLinuxTerminal(app, cwd, runner);
 }
 
 const identifier = (value: unknown, field: string) => {
@@ -121,7 +125,7 @@ export class Locations {
     }
     const { entry } = await this.confirm(target.harness);
     const adapter = this.adapterFor(target.harness.targetId);
-    const installation = await adapter.probe(entry);
+    const installation = await probeHarnessLocation(adapter, entry);
     if (!installation.available) throw failedPrecondition("Harness installation is unavailable.");
     return this.prepareLocation(target, adapter, installation, entry);
   }
@@ -170,7 +174,7 @@ export class Locations {
     }
     const { entry } = await this.confirm(target.harness);
     const cwd = target.root ? await existingLocation(target.root, target.cwd) : target.cwd;
-    const installation = await adapter.probe(entry);
+    const installation = await probeHarnessLocation(adapter, entry);
     if (!installation.available) throw failedPrecondition("Harness installation is unavailable.");
     const capabilities = mergeHarnessCapabilities(adapter.capabilities, installation.capabilities);
     if (!capabilities.openDesktop) throw notSupported("This Harness installation cannot open a desktop app.");
@@ -217,7 +221,7 @@ export class Locations {
     }
     const { entry } = await this.confirm(target.harness);
     const cwd = target.root ? await existingLocation(target.root, target.cwd) : target.cwd;
-    const installation = await adapter.probe(entry);
+    const installation = await probeHarnessLocation(adapter, entry);
     if (!installation.available) throw failedPrecondition("Harness installation is unavailable.");
     if (action === "reopen-desktop") {
       const capabilities = mergeHarnessCapabilities(adapter.capabilities, installation.capabilities);
@@ -321,8 +325,8 @@ const child = spawn(${JSON.stringify(shell)}, ['-i'], {stdio:'inherit', cwd:${JS
 const cleanup = async () => {for (const target of [process.argv[1],${JSON.stringify(browserFile ?? null)},${JSON.stringify(browserOpenShimDir ?? null)}].filter(Boolean)) await rm(target,{recursive:true,force:true});};
 child.on('error', e => {console.error(e.message); process.exitCode=1; void cleanup();});
 child.on('exit', code => {process.exitCode=code || 0; void cleanup();});\n`);
-      const result = await runProcess("open", ["-a", "Terminal", file]);
-      if (result.code !== 0) {
+      if (process.platform === "linux") await openLinuxTerminal(location.cwd, file);
+      else if ((await runProcess("open", ["-a", "Terminal", file])).code !== 0) {
         throw failedPrecondition("Could not open the system terminal.");
       }
       return { opened: true as const, mode: "external" as const, warnings };

@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { chmod, mkdir, mkdtemp, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { browserPath } from "@hikoo-core/ai-scroll-spec";
-import { runProcess, type ProcessResult } from "@hikoo-core/ai-tide-core";
+import { runProcess, spawnOwned, type ProcessResult } from "@hikoo-core/ai-tide-core";
 
 const browsers = [
   { id: "com.google.Chrome", profile: "chrome", name: "Google Chrome" },
@@ -37,15 +37,25 @@ export function isExternalOpenDisabled(env: NodeJS.ProcessEnv = process.env): bo
 
 export async function openExternalBrowser(
   url: string,
-  { args = [], env = process.env, platform = process.platform, run = runProcess }: OpenExternalBrowserOptions = {},
+  { args = [], env = process.env, platform = process.platform, run }: OpenExternalBrowserOptions = {},
 ): Promise<ProcessResult> {
-  if (isExternalOpenDisabled(env)) {
-    return { code: 0, signal: null, stdout: "", stderr: "", timedOut: false };
+  const success: ProcessResult = { code: 0, signal: null, stdout: "", stderr: "", timedOut: false };
+  if (isExternalOpenDisabled(env)) return success;
+  if (platform === "linux") {
+    if (run) return run("xdg-open", [url]);
+    try {
+      const child = await spawnOwned("xdg-open", [url], { env, stdio: "ignore" });
+      child.unref();
+      return success;
+    } catch (error) {
+      return { ...success, code: null, error: error instanceof Error ? error.message : String(error) };
+    }
   }
-  if (args.length > 0) return run(platform === "darwin" ? "/usr/bin/open" : "open", [...args, url]);
+  const execute = run ?? runProcess;
+  if (args.length > 0) return execute(platform === "darwin" ? "/usr/bin/open" : "open", [...args, url]);
   const command = platform === "darwin" ? "/usr/bin/open" : platform === "win32" ? "rundll32" : "xdg-open";
   const commandArgs = platform === "win32" ? ["url.dll,FileProtocolHandler", url] : [url];
-  return run(command, commandArgs);
+  return execute(command, commandArgs);
 }
 export async function writeLauncher(privateRoot: string, body: string, platform = process.platform) {
   const dir = join(privateRoot, "launchers");
@@ -56,6 +66,11 @@ export async function writeLauncher(privateRoot: string, body: string, platform 
     return file;
   }
   const file = join(dir, randomUUID() + ".command");
+  if (platform === "linux") {
+    const command = [process.execPath, "--input-type=commonjs", "--eval", body, file].map(shellQuote).join(" ");
+    await writeFile(file, `#!/bin/sh\nELECTRON_RUN_AS_NODE=1 exec ${command} "$@"\n`, { mode: 0o700, flag: "wx" });
+    return file;
+  }
   const script = `#!/usr/bin/osascript -l JavaScript
 ObjC.import('Foundation'); ObjC.import('stdlib');
 function run(argv) {
@@ -78,8 +93,8 @@ function run(argv) {
   return file;
 }
 
-export async function planBrowser(home: string, profileId: string): Promise<BrowserPlan> {
-  if (process.platform === "win32") return { args: [], isolated: false };
+export async function planBrowser(home: string, profileId: string, platform = process.platform): Promise<BrowserPlan> {
+  if (platform !== "darwin") return { args: [], isolated: false };
   const discovery = await runProcess("osascript", ["-l", "JavaScript", "-e", browserDiscovery, JSON.stringify(browsers.map((b) => b.id))]);
   if (discovery.code !== 0) return { args: [], isolated: false };
   const installed = JSON.parse(discovery.stdout) as { id: string; path: string; preferred: boolean }[];
@@ -92,8 +107,8 @@ export async function planBrowser(home: string, profileId: string): Promise<Brow
     args: ["-n", "-a", selected.path, "--args", ...(definition.profile === "firefox" ? ["-no-remote", "-profile", profilePath] : ["--user-data-dir=" + profilePath])] };
 }
 
-export async function writeBrowserLauncher(privateRoot: string, plan: BrowserPlan, env: NodeJS.ProcessEnv = process.env) {
-  if (process.platform === "win32") return;
+export async function writeBrowserLauncher(privateRoot: string, plan: BrowserPlan, env: NodeJS.ProcessEnv = process.env, platform = process.platform) {
+  if (platform === "win32") return;
   if (isExternalOpenDisabled(env)) {
     const dir = join(privateRoot, "launchers");
     await mkdir(dir, { recursive: true, mode: 0o700 });
@@ -102,13 +117,14 @@ export async function writeBrowserLauncher(privateRoot: string, plan: BrowserPla
     await chmod(file, 0o700);
     return file;
   }
-  const openCommand = process.platform === "darwin" ? "/usr/bin/open" : "open";
+  const linux = platform === "linux";
+  const openCommand = linux ? "xdg-open" : "/usr/bin/open";
   return writeLauncher(privateRoot, `const {spawn} = require('node:child_process');
 const url = process.argv[2] || 'about:blank';
 if (!/^(https?:|about:blank$)/.test(url)) throw Error('Unsupported browser URL');
-const child = spawn('${openCommand}', [...${JSON.stringify(plan.args)}, url], {stdio:'inherit'});
+const child = spawn('${openCommand}', [...${JSON.stringify(plan.args)}, url], ${linux ? "{stdio:'ignore', detached:true}" : "{stdio:'inherit'}"});
 child.on('error', e => {console.error(e.message); process.exitCode=1;});
-child.on('exit', code => {process.exitCode=code || 0;});\n`);
+${linux ? "child.once('spawn', () => child.unref());" : "child.on('exit', code => {process.exitCode=code || 0;});"}\n`, platform);
 }
 
 function shellQuote(value: string): string {

@@ -7,7 +7,7 @@ import { DETAIL_CODES, alreadyExists, disambiguateHarnessInstallations, failedPr
 import type { ChaseRuntime } from "@hikoo-core/ai-chase-runtime";
 import { checkId, directories, normalizeUserTags, parseHarnessDefault, parseJson, readCatalog, readHarnessNativeLinks, readResource,
   readUserTagsFile, removeResource, resolveResourceUserTags, writeResource, type Catalog, type Harness } from "@hikoo-core/ai-scroll-spec";
-import { nonEmptyStringSchema, parseWithSchema, readJsonFile, SerialQueue, hikooIdSchema, z } from "@hikoo-core/ai-tide-core";
+import { ensureMacLoginShellPath, nonEmptyStringSchema, parseWithSchema, readJsonFile, SerialQueue, hikooIdSchema, z } from "@hikoo-core/ai-tide-core";
 import { legacyHarnessConfirmationKey, legacyHarnessDigest, type SecretVault } from "./vault.js";
 import { invalidateHarnessCapabilities, readHarnessCapabilities, rememberHarnessCapabilities,
   reportedHarnessCapabilities } from "./harness-capabilities.js";
@@ -206,8 +206,9 @@ export class Harnesses {
     return { harnesses, adapters: this.chase.listAdapters(), issues: catalog.errors };
   }
 
-  async discover(targetId?: unknown) {
+  async discover(targetId?: unknown, { force = true }: { force?: boolean } = {}) {
     const id = targetId === undefined ? undefined : checkId(targetId);
+    await ensureMacLoginShellPath({ force });
     await this.adaptersReady?.();
     const adapters = this.chase.adapters.list().filter(adapter => id === undefined || adapter.targetId === id);
     const [catalog, installations] = await Promise.all([

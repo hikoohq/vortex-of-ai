@@ -18,6 +18,16 @@ async function temporary(t: TestContext) {
 const message = (seq: number): GroupEvent => ({ seq, id: "message-" + seq, ts: "2026-11-26T12:00:00Z", type: "message",
   from: "user", text: "Message " + seq, mentions: [], rootUserMessageId: "message-" + seq });
 
+test("service healthTimeoutMs accepts bounded integer durations and older specs", () => {
+  const service = { id: "web", name: "Web", command: ["node", "server.js"] };
+  assert.deepEqual(validateWorkspaceServices([service]), [service]);
+  const configured = { ...service, healthTimeoutMs: 3_600_000 };
+  assert.deepEqual(validateWorkspaceServices([configured]), [configured]);
+  for (const healthTimeoutMs of [0, -1, 1.5, 3_600_001, "300", null]) {
+    assert.throws(() => validateWorkspaceServices([{ ...service, healthTimeoutMs }]), { code: "INVALID_ARGUMENT" });
+  }
+});
+
 test("workspace create registers one root and rejects collisions with registered roots or Hikoo homes", async (t) => {
   const root = await temporary(t), home = join(root, "home"), workspace = join(root, "workspace");
   await mkdir(workspace);

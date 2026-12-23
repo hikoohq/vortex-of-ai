@@ -61,6 +61,81 @@ function desktopFixture(t: TestContext, options: { kind?: "cli" | "desktop"; dis
   };
 }
 
+test("handoff watchdog follows matching stream activity and rolls back a silent handoff", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  // Map the old fixed deadline to virtual time as well so this test catches the original failure.
+  t.mock.method(AbortSignal, "timeout", (ms: number) => {
+    const controller = new AbortController();
+    setTimeout(() => controller.abort(new DOMException("Timed out", "TimeoutError")), ms === 60_000 ? 30 : ms);
+    return controller.signal;
+  });
+  let listener: ((event: HarnessTurnEvent) => void) | undefined;
+  let settle!: (result: HarnessTurnResult) => void;
+  let send!: HarnessSendOptions;
+  const close = t.mock.fn(async () => {});
+  const release = t.mock.fn(async () => {});
+  const rollbackOpen = t.mock.fn(async () => {});
+  const session: HarnessSession = {
+    id: "handoff", targetId: "sample", nativeSessionId: "thread",
+    onEvent(fn) { listener = fn; return () => { listener = undefined; }; },
+    async status() { return { state: "idle", nativeSessionId: this.nativeSessionId }; },
+    send(_text, options) {
+      send = options!;
+      return new Promise(resolve => { settle = resolve; });
+    },
+    close,
+  };
+  const adapter = { targetId: "sample", kind: "cli", capabilities: {}, openSession: async () => session } as unknown as HarnessAdapter;
+  const runtimeOptions = { adapters: [adapter], handoffIdleTimeoutMs: 10 };
+  const chase = new ChaseRuntime(runtimeOptions);
+  t.after(() => chase.shutdown());
+  const open = async (onInvalidated?: (listener: (reason: string) => void) => () => void) => {
+    const pending = chase.openSession("sample", { action: "new", cwd: process.cwd(), entryPath: process.execPath },
+      { initialPrompt: "Handoff", release, rollbackOpen, onInvalidated });
+    void pending.catch(() => {});
+    await new Promise<void>(resolve => setImmediate(resolve));
+    return { pending };
+  };
+  const streamed = await open();
+  const id = send.messageId!;
+  for (const event of [
+    { type: "turn-started", messageId: id },
+    { type: "text-delta", messageId: id, delta: "working" },
+    { type: "reasoning-delta", messageId: id, delta: "reasoning" },
+    { type: "tool-update", messageId: id, name: "read", status: "running" },
+    { type: "metrics", metrics: {} },
+  ] as const) {
+    t.mock.timers.tick(8);
+    listener?.(event);
+  }
+  assert.equal(send.signal?.aborted, false);
+  settle({ accepted: true, complete: true, messageId: id, nativeSessionId: "thread" });
+  assert.equal(await streamed.pending, session);
+  t.mock.timers.tick(20);
+  assert.equal(send.signal?.aborted, false);
+  await chase.closeSession(session.id);
+
+  const silent = await open();
+  t.mock.timers.tick(8);
+  listener?.({ type: "text-delta", messageId: "unrelated", delta: "not the handoff" });
+  t.mock.timers.tick(3);
+  assert.equal(send.signal?.aborted, true);
+  await assert.rejects(silent.pending, { name: "TimeoutError" });
+  assert.equal(listener, undefined);
+  assert.equal(close.mock.callCount(), 2);
+  assert.equal(release.mock.callCount(), 2);
+  assert.equal(rollbackOpen.mock.callCount(), 1);
+
+  let invalidate!: (reason: string) => void;
+  const detach = t.mock.fn();
+  const cancelled = await open(listener => { invalidate = listener; return detach; });
+  invalidate("The route changed while waiting.");
+  await assert.rejects(cancelled.pending, { code: "UNAVAILABLE", message: "The route changed while waiting." });
+  assert.equal(send.signal?.aborted, true);
+  assert.equal(rollbackOpen.mock.callCount(), 2);
+  assert.equal(detach.mock.callCount(), 1);
+});
+
 test("desktop sessions receive the soft constraint once, except in restricted launches", async t => {
   const desktop = desktopFixture(t);
   for (const options of [

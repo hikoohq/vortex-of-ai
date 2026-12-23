@@ -7,8 +7,10 @@ import { request as httpsRequest } from "node:https";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { promisify } from "node:util";
-import { failedPrecondition, invalidArgument, isVortexError, unavailable } from "@hikoo-core/ai-law-contracts";
+import { failedPrecondition, invalidArgument, isVortexError, unavailable, type NetworkEgressEndpoint } from "@hikoo-core/ai-law-contracts";
+import { isLiteralLoopbackHost } from "@hikoo-core/ai-scroll-spec";
 import { DEFAULT_PLATFORM_ORIGIN } from "@hikoo-core/ai-throne-runtime";
+import { openProxyConnection, systemProxyFor } from "@hikoo-core/ai-tide-core/net";
 import { waitForProcessExit } from "./autostart.js";
 import { isPermissionError, readMacosBundleIdentifier } from "./macos-app-location.js";
 
@@ -82,6 +84,7 @@ export interface DesktopUpdateServiceOptions {
   arch?: string;
   downloadsDir: string;
   allowLoopbackHttp?: boolean;
+  egressEndpoint?: () => Promise<NetworkEgressEndpoint | undefined>;
   /** Optional Ed25519 SPKI PEM public key used to verify release metadata signatures independently of the API host. */
   releasePublicKeyPem?: string;
   /** Require a valid Ed25519 release signature before accepting a downloaded update. */
@@ -206,92 +209,81 @@ function safeDownloadFilename(url: URL, version: string, osName: string, arch: s
   return `Hikoo-${version}-${osName}-${arch}.${ext}`;
 }
 
-function fetchJson(
+async function requestUpdate(
   url: URL,
   headers: Record<string, string>,
-  timeoutMs = 15_000,
-): Promise<{ status: number; body: unknown; headers: IncomingMessage["headers"] }> {
-  const client = url.protocol === "https:" ? httpsRequest : httpRequest;
-  return new Promise((resolvePromise, reject) => {
-    const req = client(url, {
-      agent: false,
-      method: "GET",
-      headers: { Accept: "application/json", ...headers },
-      timeout: timeoutMs,
-      rejectUnauthorized: true,
-    }, (res) => {
-      const chunks: Buffer[] = [];
-      let total = 0;
-      res.on("data", (chunk: Buffer) => {
-        total += chunk.length;
-        if (total > MAX_METADATA_BYTES) {
-          req.destroy();
-          reject(unavailable("Update metadata response exceeded size limit."));
-          return;
-        }
-        chunks.push(chunk);
-      });
-      res.once("error", reject);
-      res.once("end", () => {
-        const text = Buffer.concat(chunks).toString("utf8").trim();
-        let parsed: unknown = null;
-        if (text) {
-          try { parsed = JSON.parse(text); } catch { parsed = text; }
-        }
-        resolvePromise({ status: res.statusCode ?? 0, body: parsed, headers: res.headers });
-      });
-    });
-    req.once("timeout", () => {
-      req.destroy(unavailable("Checking for updates timed out."));
-    });
-    req.once("error", reject);
-    req.end();
+  timeoutMs: number,
+  timeoutMessage: string,
+  endpoint?: DesktopUpdateServiceOptions["egressEndpoint"],
+): Promise<IncomingMessage> {
+  const loopback = isLiteralLoopbackHost(url.hostname);
+  const route = loopback ? undefined : await endpoint?.().catch(error => {
+    const detail = isVortexError(error) ? error.details?.code : undefined;
+    const code = (error as NodeJS.ErrnoException)?.code;
+    if (detail === "DAEMON_STOPPED" || detail === "DAEMON_STOPPING" || detail === "DAEMON_START_FAILED" ||
+        code === "ECONNREFUSED" || code === "ECONNRESET" || (code === "UNAVAILABLE" &&
+        /^(?:Client closed|Connection closed|JSON-RPC peer is closed)\.$/.test((error as Error).message))) return undefined;
+    throw error;
   });
+  const proxy = (loopback || route?.mode === "direct") ? undefined
+    : route ? { mode: "custom" as const, url: route.url } : await systemProxyFor(url);
+  const socket = proxy?.url ? (await openProxyConnection(url, proxy, timeoutMs)).socket : undefined;
+  const client = url.protocol === "https:" ? httpsRequest : httpRequest;
+  try {
+    return await new Promise((resolve, reject) => {
+      const req = client(url, {
+        ...(socket ? { createConnection: () => socket } : { agent: false }),
+        method: "GET", headers, timeout: timeoutMs, rejectUnauthorized: true,
+      }, resolve);
+      req.once("timeout", () => req.destroy(unavailable(timeoutMessage)));
+      req.once("error", reject);
+      req.end();
+    });
+  } catch (error) {
+    socket?.destroy();
+    throw error;
+  }
 }
 
-function openStreamWithRedirects(
+async function fetchJson(url: URL, headers: Record<string, string>, endpoint?: DesktopUpdateServiceOptions["egressEndpoint"]) {
+  const res = await requestUpdate(url, { Accept: "application/json", ...headers }, 15_000, "Checking for updates timed out.", endpoint);
+  const chunks: Buffer[] = [];
+  let total = 0;
+  for await (const chunk of res as AsyncIterable<Buffer>) {
+    total += chunk.length;
+    if (total > MAX_METADATA_BYTES) {
+      res.destroy();
+      throw unavailable("Update metadata response exceeded size limit.");
+    }
+    chunks.push(chunk);
+  }
+  const text = Buffer.concat(chunks).toString("utf8").trim();
+  let body: unknown = null;
+  if (text) {
+    try { body = JSON.parse(text); } catch { body = text; }
+  }
+  return { status: res.statusCode ?? 0, body, headers: res.headers };
+}
+
+async function openStreamWithRedirects(
   url: URL,
   allowLoopbackHttp: boolean,
   headers: Record<string, string>,
-  redirectsLeft = MAX_REDIRECTS,
+  endpoint?: DesktopUpdateServiceOptions["egressEndpoint"],
 ): Promise<IncomingMessage> {
-  const client = url.protocol === "https:" ? httpsRequest : httpRequest;
-  return new Promise((resolvePromise, reject) => {
-    const req = client(url, {
-      agent: false,
-      method: "GET",
-      headers,
-      timeout: 30_000,
-      rejectUnauthorized: true,
-    }, (res) => {
-      const code = res.statusCode ?? 0;
-      if (code >= 300 && code < 400 && res.headers.location) {
-        res.resume();
-        if (redirectsLeft <= 0) {
-          reject(unavailable("Too many redirects while downloading update."));
-          return;
-        }
-        let next: URL;
-        try {
-          next = validateReleaseUrl(new URL(res.headers.location, url).toString(), allowLoopbackHttp);
-        } catch (error) {
-          reject(error);
-          return;
-        }
-        openStreamWithRedirects(next, allowLoopbackHttp, headers, redirectsLeft - 1).then(resolvePromise, reject);
-        return;
-      }
-      if (code !== 200) {
-        res.resume();
-        reject(unavailable(`Update download returned HTTP ${code}.`));
-        return;
-      }
-      resolvePromise(res);
-    });
-    req.once("timeout", () => req.destroy(unavailable("Update download timed out.")));
-    req.once("error", reject);
-    req.end();
-  });
+  for (let redirects = 0; ; redirects++) {
+    const res = await requestUpdate(url, headers, 30_000, "Update download timed out.", endpoint);
+    const code = res.statusCode ?? 0;
+    if (code >= 300 && code < 400 && res.headers.location) {
+      res.resume();
+      if (redirects >= MAX_REDIRECTS) throw unavailable("Too many redirects while downloading update.");
+      url = validateReleaseUrl(new URL(res.headers.location, url).toString(), allowLoopbackHttp);
+    } else {
+      if (code === 200) return res;
+      res.resume();
+      throw unavailable(`Update download returned HTTP ${code}.`);
+    }
+  }
 }
 
 export function buildReleaseSignaturePayload(
@@ -457,6 +449,7 @@ export class DesktopUpdateService {
   private readonly allowLoopbackHttp: boolean;
   private readonly downloadsDir: string;
   private readonly platform: NodeJS.Platform;
+  private readonly egressEndpoint?: DesktopUpdateServiceOptions["egressEndpoint"];
   private readonly releasePublicKeyPem?: string;
   private readonly requireSignature: boolean;
   private readonly verifyOsSignatureFn?: (filePath: string, platform: NodeJS.Platform) => Promise<void>;
@@ -482,6 +475,7 @@ export class DesktopUpdateService {
     this.allowLoopbackHttp = normalized.allowLoopbackHttp;
     this.downloadsDir = options.downloadsDir;
     this.platform = options.platform ?? process.platform;
+    this.egressEndpoint = options.egressEndpoint;
     this.releasePublicKeyPem = options.releasePublicKeyPem?.trim() || process.env.HIKOO_RELEASE_PUBLIC_KEY_PEM?.trim() || undefined;
     this.requireSignature = Boolean(options.requireSignature || this.releasePublicKeyPem);
     this.verifyOsSignatureFn = options.verifyOsSignature ?? (options.verifyNativeSignature ? verifyNativeInstallerSignature : undefined);
@@ -560,7 +554,7 @@ export class DesktopUpdateService {
     url.searchParams.set("client_version", this.state.currentVersion);
 
     try {
-      const res = await fetchJson(url, { "X-Hikoo-Client-Version": this.state.currentVersion });
+      const res = await fetchJson(url, { "X-Hikoo-Client-Version": this.state.currentVersion }, this.egressEndpoint);
       const checkedAt = new Date().toISOString();
       if (res.status === 404) {
         return this.updateState({
@@ -694,7 +688,7 @@ export class DesktopUpdateService {
     try {
       const stream = await openStreamWithRedirects(url, this.allowLoopbackHttp, {
         "X-Hikoo-Client-Version": this.state.currentVersion,
-      });
+      }, this.egressEndpoint);
       const contentLen = Number.parseInt(String(stream.headers["content-length"] ?? "0"), 10);
       const totalBytes = Number.isFinite(contentLen) && contentLen > 0 ? contentLen : (latest.fileSize ?? 0);
       const hash = createHash("sha256");

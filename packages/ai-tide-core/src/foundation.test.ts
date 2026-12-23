@@ -1,10 +1,48 @@
 import * as assert from "node:assert/strict";
+import { mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { createRequire, syncBuiltinESMExports } from "node:module";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { test } from "node:test";
 import type { HistorianDistillProgress, PluginHostBridge } from "@hikoo-core/ai-law-contracts";
 import { formatContextEntries, formatHarnessMessagesForHandoff } from "./context-format.js";
 import { distillWithHistorian, HistorianJobRunner } from "./historian.js";
 import { parseProxyImport } from "./proxy-import.js";
-import { isPathWithin } from "./storage.js";
+import { isPathWithin, writeJsonAtomic } from "./storage.js";
+
+test("Windows JSON replacement retries sharing errors and leaves no temporary file", async t => {
+  const root = await mkdtemp(join(tmpdir(), "hikoo-atomic-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const target = join(root, "state.json");
+  await writeFile(target, '{"revision":1}\n');
+  const fs = createRequire(import.meta.url)("node:fs/promises") as typeof import("node:fs/promises");
+  const rename = fs.rename, original = Object.getOwnPropertyDescriptor(process, "platform")!;
+  let tries = 0;
+  const mock = t.mock.method(fs, "rename", async (source: string, destination: string) => {
+    if (destination === target) {
+      const code = ["EPERM", "EBUSY"][tries++];
+      if (code) throw Object.assign(new Error(code), { code });
+    }
+    await rename(source, destination);
+  });
+  syncBuiltinESMExports();
+  try {
+    Object.defineProperty(process, "platform", { ...original, value: "win32" });
+    await writeJsonAtomic(target, { revision: 2 });
+    assert.equal(tries, 3);
+    assert.deepEqual(JSON.parse(await readFile(target, "utf8")), { revision: 2 });
+    tries = 0;
+    Object.defineProperty(process, "platform", { ...original, value: "linux" });
+    await assert.rejects(writeJsonAtomic(target, { revision: 3 }), { code: "EPERM" });
+    assert.equal(tries, 1);
+    assert.deepEqual(JSON.parse(await readFile(target, "utf8")), { revision: 2 });
+    assert.deepEqual(await readdir(root), ["state.json"]);
+  } finally {
+    Object.defineProperty(process, "platform", original);
+    mock.mock.restore();
+    syncBuiltinESMExports();
+  }
+});
 
 test("path containment follows macOS and Windows case and Unicode conventions without matching sibling paths", () => {
   assert.equal(isPathWithin("/Projects/Café", "/projects/CAFE\u0301/repo", "darwin"), true);

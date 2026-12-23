@@ -96,8 +96,76 @@ remove_associations() {
     done
 }
 
+remove_user_services() {
+    units=$config_home/systemd/user
+    escaped=$(printf '%s' "$binary" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g' -e 's/%/%%/g' -e 's/\$/$$/g')
+    bare=1
+    case "$binary" in *[!a-zA-Z0-9_./-]*) bare=0 ;; esac
+    changed=0
+    for unit in "$units"/com.hikoohq.throne.*.service; do
+        [ -f "$unit" ] && [ ! -L "$unit" ] || continue
+        owned=0
+        while IFS= read -r line || [ -n "$line" ]; do
+            case "$line" in
+                "ExecStart=\"$escaped\""|"ExecStart=\"$escaped\" "*)
+                    owned=1
+                    break
+                    ;;
+                "ExecStart=$binary"|"ExecStart=$binary "*)
+                    if [ "$bare" = 1 ]; then owned=1; break; fi
+                    ;;
+            esac
+        done < "$unit"
+        [ "$owned" = 1 ] || continue
+        name=${unit##*/}
+        systemctl --user disable --now "$name" >/dev/null 2>&1 || true
+        rm -f "$unit"
+        link=$units/default.target.wants/$name
+        if [ ! -L "$units/default.target.wants" ] && [ -L "$link" ]; then
+            case "$(readlink "$link")" in "$unit"|"../$name") rm -f "$link" ;; esac
+        fi
+        changed=1
+    done
+    if [ "$changed" = 1 ]; then systemctl --user daemon-reload >/dev/null 2>&1 || true; fi
+}
+
+stop_installed_processes() {
+    [ -d /proc/self ] && [ ! -L "$binary" ] || return 0
+    executable=$binary
+    if [ -d "$install_dir/app" ]; then
+        executable=$(CDPATH= cd -- "$install_dir/app" && printf '%s/%s' "$(pwd -P)" "$app_exec")
+    fi
+    pending=
+    for file in /proc/[0-9]*/exe; do
+        case "$(readlink "$file" 2>/dev/null)" in "$executable"|"$executable (deleted)") ;; *) continue ;; esac
+        pid=${file#/proc/}
+        pid=${pid%/exe}
+        kill -TERM "$pid" 2>/dev/null || true
+        pending="$pending $pid"
+    done
+    tries=0
+    while [ -n "$pending" ] && [ "$tries" -lt 50 ]; do
+        still_running=
+        for pid in $pending; do
+            case "$(readlink "/proc/$pid/exe" 2>/dev/null)" in
+                "$executable"|"$executable (deleted)") still_running="$still_running $pid" ;;
+            esac
+        done
+        pending=$still_running
+        [ -n "$pending" ] || break
+        sleep 0.1
+        tries=$((tries + 1))
+    done
+    if [ -n "$pending" ]; then
+        printf 'Could not stop the running %s installation. Quit the app and background service, then retry.\n' "$app_name" >&2
+        return 1
+    fi
+}
+
 if [ "${1:-}" = "--uninstall" ] && [ "$#" -eq 1 ]; then
     verify_target_paths
+    remove_user_services
+    stop_installed_processes
     owns_desktop=1
     if [ -f "$desktop_file" ] && ! grep -Fxq "Exec=$desktop_exec" "$desktop_file"; then
         owns_desktop=0

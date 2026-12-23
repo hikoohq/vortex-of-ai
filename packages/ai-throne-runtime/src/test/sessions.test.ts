@@ -1176,3 +1176,24 @@ test("bridged async-reply forwards through harness.session.event, updates metric
     ["async-reply", "turn-started", "turn-completed"],
   );
 });
+test("sessions and locations accept an executable CLI with a slow version probe and reject an unrecognized version", async t => {
+  const { adapter, call, confirm, core, workspace } = await setupSessions(t);
+  await confirm();
+  const probe = adapter.probe.bind(adapter);
+  let reason = "VERSION_PROBE_TIMEOUT";
+  adapter.probe = async entryPath => ({ ...await probe(entryPath), available: false, version: null, reason });
+  const input = { harness: "local", cwd: workspace };
+  const { id } = await call<{ id: string }>("sessions.open", input);
+  assert.ok(id);
+  const recover = t.mock.fn(async (options: import("@hikoo-core/ai-law-contracts").HarnessRecoverOptions) =>
+    ({ action: options.action, recovered: true }));
+  Object.assign(adapter, { recover, capabilities: { ...adapter.capabilities, recoveryActions: ["reload-mcp"] } });
+  const location = { harness: input.harness, action: "reload-mcp" };
+  assert.deepEqual(await core("locations.recover", location), { action: "reload-mcp", recovered: true });
+  assert.equal(recover.mock.calls[0].arguments[0].installation.available, true);
+  assert.equal(recover.mock.calls[0].arguments[0].installation.version, null);
+  reason = "VERSION_NOT_RECOGNIZED";
+  await assert.rejects(call("sessions.open", input), { code: "FAILED_PRECONDITION", message: reason });
+  await assert.rejects(core("locations.recover", location), { code: "FAILED_PRECONDITION" });
+  assert.equal(adapter.opened.length, 1);
+});

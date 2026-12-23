@@ -16,12 +16,12 @@ import { setTestEnv } from "./daemon-fixture.js";
 const workspaceId = "project", serviceId = "web";
 const workspace = { workspaceId }, service = { workspaceId, serviceId };
 
-async function fixture(t: TestContext, healthTimeoutMs?: number) {
+async function fixture(t: TestContext, healthTimeoutMs?: number, slowStartMs?: number) {
   const dir = await realpath(await mkdtemp(join(tmpdir(), "services-")));
   const home = join(dir, "home"), root = join(dir, "workspace"), runtime = join(home, "runtime");
   const events: WorkspaceServicesChangedEvent[] = [], changed: Array<{ kind: string; id: string }> = [];
   const supervisor = new WorkspaceServiceSupervisor(home, runtime, {
-    healthTimeoutMs, emit: event => events.push(event), openDataChanged: event => changed.push(event),
+    healthTimeoutMs, slowStartMs, emit: event => events.push(event), openDataChanged: event => changed.push(event),
   });
   t.after(async () => {
     try { await supervisor.dispose(); }
@@ -54,6 +54,51 @@ async function eventually<T>(read: () => Promise<T>, matches: (value: T) => bool
 function nodeService(script: string, spec: Partial<WorkspaceServiceSpec> = {}): WorkspaceServiceSpec {
   return { id: serviceId, name: "Web", command: [process.execPath, "-e", script], ...spec };
 }
+
+test("IPv6-only services stay alive through slow start and become ready with the localhost host header", { timeout: 8_000 }, async t => {
+  const { root, rpc } = await fixture(t, 3_000, 80);
+  const port = await localPort();
+  const script = `
+    const { existsSync } = require("node:fs");
+    require("node:http").createServer((req, res) => {
+      const ready = req.url === "/health" && req.headers.host === "localhost:" + process.env.PORT && existsSync("ready");
+      res.writeHead(ready ? 204 : 503).end();
+    }).listen(Number(process.env.PORT), "::1");
+  `;
+  await rpc["workspace.services.save"]({ ...workspace, services: [nodeService(script, {
+    healthPath: "/health", port: { preferred: port },
+  })] });
+  const initial = await rpc["workspace.services.start"]({ ...service, waitReadyMs: 10 });
+  assert.equal(initial.service.status, "starting");
+  const read = async () => (await rpc["workspace.services.list"](workspace)).services[0];
+  const slow = await eventually(read, snapshot => "slowStart" in snapshot && snapshot.slowStart === true);
+  assert.equal(slow.status, "starting");
+  assert.equal(slow.pid, initial.lease.pid);
+  assert.equal(isProcessAlive(slow.pid!), true);
+  await writeFile(join(root, "ready"), "");
+  const ready = await eventually(read, snapshot => snapshot.status === "ready");
+  assert.equal(ready.pid, slow.pid);
+  assert.equal("slowStart" in ready, false);
+  const logs = await rpc["workspace.services.logs"](service);
+  assert.equal(logs.lines.filter(line => /starting slowly/.test(line.text)).length, 1);
+});
+
+test("a slow service can be stopped while start is waiting and then retried with its configured hard deadline", { timeout: 8_000 }, async t => {
+  const { rpc } = await fixture(t, 5_000, 75);
+  const spec = nodeService("setInterval(() => {}, 1000)", { healthTimeoutMs: 1_200, port: { preferred: await localPort() } });
+  await rpc["workspace.services.save"]({ ...workspace, services: [spec] });
+  const opening = rpc["workspace.services.start"](service);
+  void opening.catch(() => {});
+  const read = async () => (await rpc["workspace.services.list"](workspace)).services[0];
+  const slow = await eventually(read, snapshot => "slowStart" in snapshot && snapshot.slowStart === true);
+  const stopped = await rpc["workspace.services.stop"](service);
+  assert.equal(stopped.service?.status, "stopped");
+  await assert.rejects(opening, { code: "FAILED_PRECONDITION" });
+  assert.equal(isProcessAlive(slow.pid!), false);
+  await assert.rejects(rpc["workspace.services.start"]({ ...service, waitReadyMs: 2_000 }), /health check timed out/);
+  assert.equal((await read()).status, "error");
+  assert.deepEqual((await rpc["workspace.ports.list"]({})).leases, []);
+});
 
 test("start is idempotent and a caller timeout leaves HTTP readiness running in the background", { timeout: 10_000 }, async t => {
   const { root, rpc, events } = await fixture(t);

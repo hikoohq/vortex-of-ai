@@ -449,3 +449,61 @@ test("Debian packages and AppImage staging use /opt/hikoo/<slug> and distinct pe
   }
   t.diagnostic(hasDpkg ? "dpkg-deb -f/-c verified all six packages" : "dpkg-deb unavailable, verified all six package staging trees");
 });
+test("Linux uninstall stops and removes only systemd units owned by the installation, including without a user bus", {
+  skip: process.platform === "win32",
+}, async t => {
+  const root = await mkdtemp(join(tmpdir(), "hikoo systemd uninstall-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const data = join(root, "data"), config = join(root, "config"), bin = join(root, "bin");
+  const units = join(config, "systemd", "user"), log = join(root, "systemctl.log");
+  const target = join(data, "hikoo", "hikoo", "app", "Hikoo");
+  await Promise.all([mkdir(units, { recursive: true }), mkdir(bin)]);
+  const unit = name => join(units, "com.hikoohq.throne." + name + ".service");
+  const invocation = executable => '[Service]\nExecStart="' + executable + '" "service-entry.mjs" "--throne-service"\n';
+  await writeFile(unit("owned"), invocation(target));
+  await writeFile(unit("neighbor"), invocation(target + "-other"));
+  await writeFile(unit("argument"), invocation("/other/executable") + "Description=" + target + "\n");
+  await symlink(unit("neighbor"), unit("link"));
+  await writeFile(join(bin, "systemctl"), '#!/bin/sh\nprintf "%s\\n" "$*" >> "$HIKOO_TEST_LOG"\nexit 1\n', { mode: 0o700 });
+  const result = spawnSync("/bin/sh", [fileURLToPath(linuxScript), "--uninstall"], {
+    env: { ...process.env, XDG_DATA_HOME: data, XDG_CONFIG_HOME: config, PATH: bin + ":" + process.env.PATH, HIKOO_TEST_LOG: log },
+    encoding: "utf8",
+  });
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stderr, "");
+  assert.equal(existsSync(unit("owned")), false);
+  assert.equal(existsSync(unit("neighbor")), true);
+  assert.equal(existsSync(unit("argument")), true);
+  assert.equal(existsSync(unit("link")), true);
+  assert.deepEqual((await readFile(log, "utf8")).trim().split("\n"),
+    ["--user disable --now com.hikoohq.throne.owned.service", "--user daemon-reload"]);
+});
+
+test("NSIS stops the exact current and legacy executables before copying and removes only owned tasks on uninstall", async t => {
+  const source = await readFile(nsisScript, "utf8");
+  const install = source.slice(source.indexOf('Section "${APP_NAME}"'), source.indexOf('Section "Uninstall"'));
+  const uninstall = source.slice(source.indexOf('Section "Uninstall"'));
+  assert.match(install, /StopHikooProcesses.*\$\{EXE\}.*\$\{LEGACY_DIR\}.*\n[\s\S]*File \/r/);
+  assert.match(uninstall, /StopHikooProcesses.*\$\{EXE\}.*[\s\S]*RMDir \/r/);
+  assert.match(source, /Get-ScheduledTask/);
+  assert.match(source, /Stop-ScheduledTask/);
+  assert.match(source, /Unregister-ScheduledTask/);
+  assert.match(source, /\.CloseMainWindow\(/);
+  assert.match(source, /\.WaitForExit\(/);
+  const scripts = source.match(/FileOpen \$2 "[^"]+hikoo-stop\.(?:mjs|ps1)" w[\s\S]*?FileClose \$2/g);
+  assert.equal(scripts?.length, 2);
+  const contents = scripts.map(script => [...script.matchAll(/FileWrite \$2 `(.*)\$\\r\$\\n`/g)]
+    .map(([, line]) => line.replaceAll("$$", () => "$")).join("\n"));
+  const nodeCheck = spawnSync(process.execPath, ["--input-type=module", "--check"], { input: contents[0], encoding: "utf8" });
+  assert.equal(nodeCheck.status, 0, nodeCheck.stderr);
+  if (process.platform === "win32") {
+    const root = await mkdtemp(join(tmpdir(), "hikoo-installer-ps-"));
+    t.after(() => rm(root, { recursive: true, force: true }));
+    const path = join(root, "stop.ps1");
+    await writeFile(path, contents[1]);
+    const parse = spawnSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command",
+      "$tokens = $null; $parseErrors = $null; [void][System.Management.Automation.Language.Parser]::ParseFile($env:HIKOO_TEST_STOP_SCRIPT, [ref]$tokens, [ref]$parseErrors); if ($parseErrors) { $parseErrors; exit 1 }"],
+    { env: { ...process.env, HIKOO_TEST_STOP_SCRIPT: path }, encoding: "utf8" });
+    assert.equal(parse.status, 0, parse.stderr || parse.stdout);
+  }
+});
