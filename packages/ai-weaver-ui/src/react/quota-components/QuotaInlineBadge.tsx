@@ -15,6 +15,7 @@ import {
   buildQuotaTooltipWindows,
   formatCompactResetSlot,
   formatCurrencyAmountIntl,
+  formatExactTimestamp,
   formatFreshnessAgo,
   formatQuotaMessage,
   formatQuotaPercent,
@@ -74,6 +75,7 @@ function summarizePool(
         ? resolveQuotaVisualTone(active.state, {
             errorKind: active.snapshot?.errorKind,
             paidCreditsFallback: active.paidCreditsFallback || active.snapshot?.paidCreditsFallback,
+            stale: active.snapshot?.stale,
           })
         : allBlocked
           ? enabledItems.some((i) => !isAuthErrorItem(i) && i.state === "rate_limited")
@@ -81,10 +83,15 @@ function summarizePool(
             : "error"
           : hasAuthError
             ? "error"
-            : enabledItems.some((i) => i.state === "ok")
+            : enabledItems.some((i) => i.state === "ok" && !i.snapshot?.stale && i.snapshot?.errorKind !== "transient")
               ? "ok"
               : enabledItems.some(
-                    (i) => i.state === "low" || i.state === "rate_limited" || i.paidCreditsFallback,
+                    (i) =>
+                      i.state === "low" ||
+                      i.state === "rate_limited" ||
+                      i.paidCreditsFallback ||
+                      i.snapshot?.stale ||
+                      i.snapshot?.errorKind === "transient",
                   )
                 ? "warn"
                 : "idle";
@@ -144,6 +151,7 @@ function summarizePool(
   const tone = resolveQuotaVisualTone(target.state, {
     errorKind: target.snapshot?.errorKind,
     paidCreditsFallback: isPaid,
+    stale: target.snapshot?.stale,
   });
 
   if (target.summaryText?.trim()) {
@@ -189,6 +197,7 @@ function poolItemDotModifier(item: QuotaInlinePoolItem, nowMs: number): {
     ? resolveQuotaVisualTone(effectiveState, {
         errorKind: projected?.errorKind,
         paidCreditsFallback: isPaid,
+        stale: projected?.stale,
       })
     : "idle";
   return { tone, state: effectiveState, isPaid };
@@ -842,10 +851,17 @@ function SingleHoverCardContent({
     snapshot.bucketsGrouped,
     { omitBucketPrefix: omitPrefix },
   );
-  const freshness = formatFreshnessAgo(snapshot.checkedAt, nowMs);
+  const isDeterministicErr =
+    snapshot.errorKind === "auth" || snapshot.errorKind === "retired" || snapshot.errorKind === "parse";
+  const freshness = isDeterministicErr ? null : formatFreshnessAgo(snapshot.checkedAt, nowMs);
+  const exactCheckedAt = !isDeterministicErr ? formatExactTimestamp(snapshot.checkedAt, locale) : null;
+  const freshnessTitle = exactCheckedAt
+    ? tr("shared.quota.freshExact", "上次更新：{time}", { time: exactCheckedAt })
+    : undefined;
   const tone = resolveQuotaVisualTone(snapshot.state, {
     errorKind: snapshot.errorKind,
     paidCreditsFallback: snapshot.paidCreditsFallback,
+    stale: snapshot.stale,
   });
   const stateLabel = formatQuotaDisplayStateLabel(snapshot);
   const hasAmount = typeof snapshot.remaining === "number" && Number.isFinite(snapshot.remaining);
@@ -933,7 +949,11 @@ function SingleHoverCardContent({
       {(resetText || freshness) && (
         <div className="sp-qhover-foot">
           {resetText && <span className="sp-mono">{resetText}</span>}
-          {freshness && <span>{freshness}</span>}
+          {freshness && (
+            <time dateTime={snapshot.checkedAt} title={freshnessTitle}>
+              {freshness}
+            </time>
+          )}
         </div>
       )}
     </div>

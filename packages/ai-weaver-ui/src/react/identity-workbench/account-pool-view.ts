@@ -287,8 +287,16 @@ export function summarizePoolRefreshResults(
 }
 
 export function poolRefreshSummaryToButtonResult(summary: PoolRefreshSummary): QuotaRefreshResult {
-  if (summary.succeeded > 0) return "refreshed";
-  if (summary.failed > 0 && summary.empty === 0) return "error";
+  if (
+    summary.total > 0 &&
+    summary.succeeded === summary.total &&
+    summary.failed === 0 &&
+    summary.empty === 0 &&
+    (summary.retainedCache ?? 0) === 0
+  ) {
+    return "refreshed";
+  }
+  if (summary.failed > 0 && summary.succeeded === 0 && summary.empty === 0) return "error";
   return "unchanged";
 }
 

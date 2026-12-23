@@ -421,6 +421,26 @@ export function formatCompactResetSlot(
   return `${days}d${String(remHours).padStart(2, "0")}h`;
 }
 
+export function formatExactTimestamp(checkedAt?: string, locale?: string): string | null {
+  if (!checkedAt) return null;
+  const ts = Date.parse(checkedAt);
+  if (!Number.isFinite(ts)) return null;
+  const d = new Date(ts);
+  try {
+    return new Intl.DateTimeFormat(locale || "zh-CN", {
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+      hour: "2-digit",
+      minute: "2-digit",
+      second: "2-digit",
+      hour12: false,
+    }).format(d);
+  } catch {
+    return d.toISOString();
+  }
+}
+
 export function formatFreshnessAgo(checkedAt?: string, nowMs = Date.now()): string | null {
   if (!checkedAt) return null;
   const ts = Date.parse(checkedAt);
@@ -848,6 +868,8 @@ export interface QuotaRefreshButtonProps {
   disabled?: boolean;
   /** Previous observation timestamp used when `onRefresh` returns a raw quota snapshot object. */
   currentCheckedAt?: string | null;
+  /** Optional externally synchronized refresh outcome (keeps sibling buttons for the same scope in sync). */
+  externalFeedback?: { seq: number; result: QuotaRefreshResult } | null;
   iconOnly?: boolean;
   label?: string;
   title?: string;
@@ -868,6 +890,7 @@ export function QuotaRefreshButton({
   refreshing = false,
   disabled = false,
   currentCheckedAt = null,
+  externalFeedback = null,
   iconOnly = false,
   label,
   title,
@@ -878,6 +901,8 @@ export function QuotaRefreshButton({
   const [phase, setPhase] = useState<RefreshFeedbackPhase>("idle");
   const holdTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const mountedRef = useRef(true);
+  const localActiveRef = useRef(false);
+  const lastExternalSeqRef = useRef<number | null>(externalFeedback?.seq ?? null);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -886,6 +911,21 @@ export function QuotaRefreshButton({
       if (holdTimerRef.current) clearTimeout(holdTimerRef.current);
     };
   }, []);
+
+  useEffect(() => {
+    if (!externalFeedback) return;
+    if (externalFeedback.seq === lastExternalSeqRef.current) return;
+    lastExternalSeqRef.current = externalFeedback.seq;
+    if (localActiveRef.current) return;
+    if (holdTimerRef.current) {
+      clearTimeout(holdTimerRef.current);
+      holdTimerRef.current = null;
+    }
+    setPhase(resolveQuotaRefreshPhase(externalFeedback.result));
+    holdTimerRef.current = setTimeout(() => {
+      if (mountedRef.current) setPhase("idle");
+    }, REFRESH_FEEDBACK_HOLD_MS);
+  }, [externalFeedback?.seq, externalFeedback?.result]);
 
   const isSpinning = refreshing || phase === "spinning";
 
@@ -897,6 +937,7 @@ export function QuotaRefreshButton({
     }
     const prevCheckedAt = currentCheckedAt;
     const startedAt = Date.now();
+    localActiveRef.current = true;
     setPhase("spinning");
     let nextPhase: "ok" | "unchanged" | "error" = "unchanged";
     try {
@@ -910,6 +951,7 @@ export function QuotaRefreshButton({
     if (remainingSpin > 0) {
       await new Promise<void>((resolve) => setTimeout(resolve, remainingSpin));
     }
+    localActiveRef.current = false;
     if (!mountedRef.current) return;
     setPhase(nextPhase);
     holdTimerRef.current = setTimeout(() => {
@@ -1247,6 +1289,10 @@ export function AccountQuotaSlot({
   const topBalancePctText = topBalanceRemPct !== null ? formatQuotaPercent(topBalanceRemPct) : null;
   const displayMsg = formatQuotaMessage(projected);
   const freshnessText = formatFreshnessAgo(projected.checkedAt, nowMs);
+  const exactCheckedAt = formatExactTimestamp(projected.checkedAt, locale);
+  const freshnessTitle = exactCheckedAt
+    ? tr("shared.quota.freshExact", "上次更新：{time}", { time: exactCheckedAt })
+    : undefined;
   const staleNotice =
     projected.stale || projected.errorKind === "transient"
       ? freshnessText
@@ -1334,8 +1380,14 @@ export function AccountQuotaSlot({
           </div>
           <div className="sp-ha-quota-head-end">
             {topReset && <span className="sp-ha-quota-reset sp-mono">{topReset}</span>}
-            {!topReset && freshnessText && !staleNotice && (
-              <span className="sp-ha-quota-freshness">{freshnessText}</span>
+            {!topReset && freshnessText && !staleNotice && !deterministicNotice && (
+              <time
+                className="sp-ha-quota-freshness"
+                dateTime={projected.checkedAt}
+                title={freshnessTitle}
+              >
+                {freshnessText}
+              </time>
             )}
             {onRefresh && (
               <QuotaRefreshButton

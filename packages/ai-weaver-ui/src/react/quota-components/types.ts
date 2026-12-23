@@ -107,6 +107,7 @@ export interface QuotaMetricGridProps {
   refreshDisabled?: boolean;
   refreshDisabledReason?: string;
   refreshLabel?: string;
+  refreshFeedback?: { seq: number; result: "refreshed" | "unchanged" | "error" } | null;
   onRefresh?: () => void | Promise<unknown>;
   onSwitchGateway?: () => void;
   onRepairAuth?: () => void;
@@ -134,6 +135,7 @@ export interface QuotaPoolMatrixRow {
   canRefresh?: boolean;
   refreshing?: boolean;
   refreshDisabledReason?: string;
+  refreshFeedback?: { seq: number; result: "refreshed" | "unchanged" | "error" } | null;
   expanded?: boolean;
   selected?: boolean;
   disabledReason?: string;
@@ -304,7 +306,7 @@ export function projectDisplayQuota(
 
 export function resolveQuotaVisualTone(
   state: QuotaDisplayState,
-  options?: { errorKind?: QuotaDisplaySnapshot["errorKind"]; paidCreditsFallback?: boolean },
+  options?: { errorKind?: QuotaDisplaySnapshot["errorKind"]; paidCreditsFallback?: boolean; stale?: boolean },
 ): QuotaVisualTone {
   if (
     options?.errorKind === "auth" ||
@@ -314,14 +316,22 @@ export function resolveQuotaVisualTone(
     return "error";
   }
   if (state === "exhausted") return "error";
-  if (state === "rate_limited" || state === "low" || options?.paidCreditsFallback) return "warn";
+  if (
+    state === "rate_limited" ||
+    state === "low" ||
+    options?.paidCreditsFallback ||
+    options?.stale === true ||
+    options?.errorKind === "transient"
+  ) {
+    return "warn";
+  }
   if (state === "ok") return "ok";
   return "idle";
 }
 
 export function resolveQuotaStatusTone(
   state: QuotaDisplayState,
-  options?: { errorKind?: QuotaDisplaySnapshot["errorKind"]; paidCreditsFallback?: boolean },
+  options?: { errorKind?: QuotaDisplaySnapshot["errorKind"]; paidCreditsFallback?: boolean; stale?: boolean },
 ): StatusTone {
   const tone = resolveQuotaVisualTone(state, options);
   if (tone === "error") return "error";
@@ -331,7 +341,7 @@ export function resolveQuotaStatusTone(
 }
 
 export function formatQuotaDisplayStateLabel(
-  snapshot: Pick<QuotaDisplaySnapshot, "state" | "statusLabel" | "errorKind" | "paidCreditsFallback" | "unsupportedReason"> | QuotaDisplayState,
+  snapshot: Pick<QuotaDisplaySnapshot, "state" | "statusLabel" | "errorKind" | "paidCreditsFallback" | "unsupportedReason" | "stale"> | QuotaDisplayState,
 ): string {
   if (typeof snapshot === "string") {
     return formatStateString(snapshot);
@@ -339,7 +349,11 @@ export function formatQuotaDisplayStateLabel(
   if (snapshot.statusLabel?.trim()) return snapshot.statusLabel.trim();
   if (snapshot.errorKind === "auth") return tr("shared.quota.state.authError", "凭据异常");
   if (snapshot.errorKind === "retired") return tr("shared.quota.state.retired", "接口已下线");
+  if (snapshot.state === "exhausted") return formatStateString("exhausted");
   if (snapshot.paidCreditsFallback) return tr("shared.quota.state.paidCredits", "使用付费积分");
+  if (snapshot.stale === true || snapshot.errorKind === "transient") {
+    return tr("shared.quota.state.stale", "上次缓存");
+  }
   if (snapshot.state === "unsupported" && snapshot.unsupportedReason === "not-queried") {
     return tr("shared.quota.state.notQueried", "未查询");
   }
@@ -535,6 +549,7 @@ export function summarizeDisplayQuota(
   const tone = resolveQuotaVisualTone(projected.state, {
     errorKind: projected.errorKind,
     paidCreditsFallback: projected.paidCreditsFallback,
+    stale: projected.stale,
   });
 
   if (projected.statusLabel?.trim()) {

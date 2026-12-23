@@ -188,6 +188,14 @@ export function HarnessAccountsPanel({
     toast.push({ tone: next.tone, text: renderAccountPanelNotice(next, locale) });
   };
   const [busyKey, setBusyKey] = useState<string | null>(null);
+  const refreshFeedbackSeqRef = useRef(0);
+  const [refreshFeedbackById, setRefreshFeedbackById] = useState<
+    Record<string, { seq: number; result: QuotaRefreshResult }>
+  >({});
+  const recordRefreshFeedback = (accountId: string, result: QuotaRefreshResult) => {
+    const seq = ++refreshFeedbackSeqRef.current;
+    setRefreshFeedbackById((prev) => ({ ...prev, [accountId]: { seq, result } }));
+  };
   const [expandedIds, setExpandedIds] = useState<Record<string, boolean>>({});
   const [userToggledExpand, setUserToggledExpand] = useState(false);
   const [authDialog, setAuthDialog] = useState<{
@@ -282,6 +290,7 @@ export function HarnessAccountsPanel({
         await onReload();
       }
       const outcome = classifyManualQuotaRefreshResult(snap, prevCheckedAt);
+      recordRefreshFeedback(accountId, outcome);
       if (outcome === "refreshed") {
         autoQuota.markRefreshed(`account:${accountId}`);
         return "refreshed";
@@ -292,6 +301,7 @@ export function HarnessAccountsPanel({
       });
       return outcome;
     } catch (error) {
+      recordRefreshFeedback(accountId, "error");
       setNotice({ tone: "error", kind: "error", error });
       throw error;
     } finally {
@@ -569,12 +579,20 @@ export function HarnessAccountsPanel({
 
   const matrixRows = useMemo<QuotaPoolMatrixRow[]>(() => {
     void locale;
+    const displayLabelCounts = new Map<string, number>();
+    for (const acc of orderedAccounts) {
+      if (acc.isNative === true) continue;
+      const key = formatHarnessAccountDisplayLabel(acc);
+      displayLabelCounts.set(key, (displayLabelCounts.get(key) ?? 0) + 1);
+    }
     return orderedAccounts.map((acc, idx) => {
       const isPending = Boolean(acc.pendingFlow);
       const authMeta = harnessAccountStateMeta(acc.lastAuthState, isPending);
       const isActive = decision.selectedAccountId === acc.id;
       const isNative = acc.isNative === true;
       const snapshot = accountQuotaToDisplaySnapshot(acc, acc.poolTier, poolNowMs);
+      const displayTitle = formatHarnessAccountDisplayLabel(acc);
+      const hasDuplicateTitle = !isNative && (displayLabelCounts.get(displayTitle) ?? 0) > 1;
       const badges: Array<{ label: string; tone?: StatusTone }> = [
         { label: authMeta.label, tone: authMeta.tone },
       ];
@@ -586,16 +604,25 @@ export function HarnessAccountsPanel({
           tone: "idle",
         });
       }
+      const rowSubtitle = isNative
+        ? middleTruncateText(nativeHarnessAccountSubtitle(acc), 38)
+        : acc.accountLabel
+          ? middleTruncateText(acc.accountLabel, 38)
+          : hasDuplicateTitle
+            ? `#${acc.rank || idx + 1}`
+            : undefined;
       return {
         id: acc.id,
         rank: acc.rank || idx + 1,
-        title: formatHarnessAccountDisplayLabel(acc),
+        title: displayTitle,
         ...(isNative
           ? {
               leadingBadge: { label: nativeHarnessAccountBadgeLabel(), tone: "info" as StatusTone },
-              subtitle: middleTruncateText(nativeHarnessAccountSubtitle(acc), 38),
+              subtitle: rowSubtitle,
             }
-          : { subtitle: acc.accountLabel ? middleTruncateText(acc.accountLabel, 38) : acc.id }),
+          : rowSubtitle
+            ? { subtitle: rowSubtitle }
+            : {}),
         badges,
         enabled: acc.enabled !== false,
         isPrimary: idx === 0,
@@ -608,10 +635,11 @@ export function HarnessAccountsPanel({
         snapshot,
         canRefresh: acc.enabled !== false && (!isNative || acc.lastAuthState !== "logged-out"),
         refreshing: busyKey === `quota:${acc.id}`,
+        refreshFeedback: refreshFeedbackById[acc.id] ?? null,
         expanded: isRowExpanded(acc.id),
       };
     });
-  }, [busyKey, decision.fallbackUsed, decision.selectedAccountId, expandedIds, locale, orderedAccounts, poolNowMs, userToggledExpand]);
+  }, [busyKey, decision.fallbackUsed, decision.selectedAccountId, expandedIds, locale, orderedAccounts, poolNowMs, refreshFeedbackById, userToggledExpand]);
 
   const activeBusyRowId = (() => {
     if (!busyKey) return null;
@@ -855,13 +883,12 @@ export function HarnessAccountsPanel({
                         : acc.accountLabel
                           ? middleTruncateText(acc.accountLabel, 42)
                           : null,
-                      ...(isNative ? [] : [acc.id]),
                       checkedText
                         ? tr("shared.harnessAccounts.lastChecked", "上次检测：{time}", { time: checkedText })
                         : null,
                     ]
                       .filter(Boolean)
-                      .join(" · ")
+                      .join(" · ") || undefined
                   }
                   snapshot={displaySnapshot}
                   showSourceBadge
@@ -869,6 +896,7 @@ export function HarnessAccountsPanel({
                   unsupportedReason={isNative && acc.lastAuthState === "logged-out" ? "not-queried" : undefined}
                   canRefresh={acc.enabled !== false && (!isNative || acc.lastAuthState !== "logged-out")}
                   refreshing={busyKey === `quota:${acc.id}`}
+                  refreshFeedback={refreshFeedbackById[acc.id] ?? null}
                   onRefresh={() => handleRefreshAccountQuota(acc.id)}
                   {...(isNative ? {} : { onRepairAuth: () => setAuthDialog({ open: true, account: acc }) })}
                 />

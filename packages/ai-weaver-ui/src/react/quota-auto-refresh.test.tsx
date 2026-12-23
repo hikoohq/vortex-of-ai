@@ -24,6 +24,7 @@ import {
   useIdentityWorkbenchController,
 } from "./identity-workbench/use-identity-workbench.js";
 import { HarnessAccountsPanel } from "./harness-accounts-panel.js";
+import { QuotaMetricGrid } from "./quota-components/QuotaMetricGrid.js";
 import { PaperToastProvider } from "./paper-toast.js";
 import {
   createQuotaOverlayTracker,
@@ -1406,6 +1407,90 @@ describe("unified manual quota refresh button and workbench/account-pool feedbac
           await act(async () => {
             await clock.advanceBy(REFRESH_FEEDBACK_HOLD_MS);
           });
+
+          // 4. Bare UUID never leaks into visible row/detail text while data-account-detail keeps acc.id
+          assert.equal(container.textContent.includes("acc-1"), false, "row/detail text must not leak raw account id");
+          assert.equal(
+            container.findAll((el) => el.getAttribute("data-account-detail") === "acc-1").length,
+            1,
+            "data-account-detail attribute must still carry acc.id",
+          );
+
+          // 5. QuotaMetricGrid exposes second-precision <time dateTime title>, downgrades stale tone/bar, and hides freshness on auth error
+          await act(async () => {
+            root.render(
+              <UiBridgeProvider bridge={bridge} scrollbars="native">
+                <QuotaMetricGrid
+                  title="Codex"
+                  snapshot={{
+                    scope: "account",
+                    scopeId: "acc-fresh",
+                    state: "ok",
+                    source: "adapter-query",
+                    checkedAt: t1,
+                    windows: [{ key: "5h", usedPercent: 28 }],
+                  }}
+                />
+              </UiBridgeProvider>,
+            );
+            await flushMicrotasks();
+          });
+          const freshTime = container.findAll((el) => el.tagName === "TIME" && el.className.includes("sp-qgrid-freshness"))[0];
+          assert.ok(freshTime, "expected <time> element for freshness");
+          assert.equal(freshTime.getAttribute("dateTime") ?? freshTime.getAttribute("datetime"), t1);
+          assert.match(freshTime.getAttribute("title") ?? "", /上次更新：.*\d{2}:\d{2}:\d{2}/);
+
+          await act(async () => {
+            root.render(
+              <UiBridgeProvider bridge={bridge} scrollbars="native">
+                <QuotaMetricGrid
+                  title="Stale Account"
+                  snapshot={{
+                    scope: "account",
+                    scopeId: "acc-stale",
+                    state: "ok",
+                    stale: true,
+                    errorKind: "transient",
+                    source: "harness-event",
+                    checkedAt: t0,
+                    windows: [{ key: "5h", usedPercent: 74 }],
+                  }}
+                />
+              </UiBridgeProvider>,
+            );
+            await flushMicrotasks();
+          });
+          const staleSection = container.findAll((el) => el.className.includes("sp-qgrid"))[0];
+          assert.ok(staleSection?.className.includes("is-warn"), "stale snapshot grid must use warn tone");
+          assert.match(container.textContent, /上次缓存/);
+          assert.doesNotMatch(container.textContent, /额度正常/);
+          const staleTile = container.findAll((el) => el.getAttribute("data-quota-window") === "5h")[0];
+          assert.ok(staleTile?.className.includes("is-warn"), "stale ok window bar must downgrade to warn");
+
+          await act(async () => {
+            root.render(
+              <UiBridgeProvider bridge={bridge} scrollbars="native">
+                <QuotaMetricGrid
+                  title="Expired Token"
+                  snapshot={{
+                    scope: "account",
+                    scopeId: "acc-auth",
+                    state: "unknown",
+                    errorKind: "auth",
+                    source: "adapter-query",
+                    checkedAt: t1,
+                  }}
+                />
+              </UiBridgeProvider>,
+            );
+            await flushMicrotasks();
+          });
+          assert.equal(
+            container.findAll((el) => el.className.includes("sp-qgrid-freshness")).length,
+            0,
+            "deterministic auth error must not show '刚刚更新' freshness chip",
+          );
+          assert.match(container.textContent, /凭据异常/);
         } finally {
           await act(async () => { root.unmount(); });
           (globalThis as unknown as Record<string, unknown>).setTimeout = origSetTimeout;

@@ -536,6 +536,7 @@ export function QuotaPoolMatrix({
                         refreshing={Boolean(row.refreshing)}
                         disabled={isBusy || Boolean(row.refreshDisabledReason)}
                         currentCheckedAt={row.snapshot?.checkedAt ?? null}
+                        externalFeedback={row.refreshFeedback ?? null}
                         title={
                           row.refreshDisabledReason ??
                           tr("shared.quota.matrix.refreshRow", "刷新「{name}」额度", {

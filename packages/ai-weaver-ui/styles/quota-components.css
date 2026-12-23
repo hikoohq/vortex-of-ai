@@ -1175,7 +1175,7 @@
 }
 
 .sp-qmatrix-cols.has-enabled {
-  grid-template-columns: 62px minmax(0, 1.15fr) minmax(156px, 1fr) 48px 226px;
+  grid-template-columns: 62px minmax(0, 1.02fr) minmax(204px, 1.25fr) 44px 208px;
 }
 
 .sp-qmatrix-col-actions {
@@ -1259,7 +1259,7 @@
 }
 
 .sp-qmatrix-row.has-enabled > .sp-qmatrix-main {
-  grid-template-columns: 62px minmax(0, 1.15fr) minmax(156px, 1fr) 48px 226px;
+  grid-template-columns: 62px minmax(0, 1.02fr) minmax(204px, 1.25fr) 44px 208px;
 }
 
 .sp-qmatrix-cell {
