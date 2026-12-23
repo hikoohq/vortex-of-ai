@@ -55,6 +55,12 @@ import {
   renderBookPageShell,
   type BookPortalSlots,
 } from "./bookSlots.js";
+import {
+  MCP_PREVIEW_CONCURRENCY,
+  invalidateSharedHarnessesList,
+  invokeSharedHarnessesList,
+  mapWithConcurrencySettled,
+} from "./book-shell-perf.js";
 import { CatalogView } from "./CatalogView.js";
 import {
   summarizeCredentialsCatalog,
@@ -292,7 +298,23 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
   const refreshTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const lastPageTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [serviceOffline, setServiceOffline] = useState(false);
-  const refreshInFlightRef = useRef(false);
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+  const channelInFlightRef = useRef<{ tools: boolean; resources: boolean; inventory: boolean }>({
+    tools: false,
+    resources: false,
+    inventory: false,
+  });
+  const channelSeqRef = useRef<{ tools: number; resources: number; inventory: number }>({
+    tools: 0,
+    resources: 0,
+    inventory: 0,
+  });
   const queuedScopeRef = useRef<{ tools: boolean; resources: boolean; inventory: boolean; manual: boolean }>({
     tools: false,
     resources: false,
@@ -728,142 +750,235 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
         setHubError(tr("sky.bridgeUnavailable", "页面暂时无法连接 Hikoo 后台服务。请重新打开页面或重启 Hikoo。"));
         return;
       }
-      if (refreshInFlightRef.current) {
-        queuedScopeRef.current.tools ||= scope.tools;
-        queuedScopeRef.current.resources ||= scope.resources;
-        queuedScopeRef.current.inventory ||= scope.inventory;
-        queuedScopeRef.current.manual ||= Boolean(scope.manual);
-        return;
+      if (scope.manual) {
+        invalidateSharedHarnessesList(bridge);
       }
-      refreshInFlightRef.current = true;
-      try {
-        const needLanding = !initializedLandingRef.current;
-        const fetchTools = scope.tools || needLanding;
-        const fetchResources = scope.resources || needLanding;
-        const fetchInventory = scope.inventory || needLanding;
-        if (fetchResources) dirtyFlagsRef.current.resources = false;
-        if (fetchInventory) dirtyFlagsRef.current.inventory = false;
 
-        let nextTools = toolsRef.current;
-        const hadTools = lastSignaturesRef.current.tools !== "";
-        const hadResources = lastSignaturesRef.current.resources !== "";
-        const hadInventory = lastSignaturesRef.current.inventory !== "";
-        const manualErrors: string[] = [];
+      const needLanding = !initializedLandingRef.current;
+      const wantTools = scope.tools || needLanding;
+      const wantResources = scope.resources || needLanding;
+      const wantInventory = scope.inventory || needLanding;
 
-        const [toolsRes, catalogRes, invRes, prefsRes] = await Promise.allSettled([
-          fetchTools ? bridge.invoke<ToolEntry[]>("shell.listTools") : Promise.resolve(null),
-          fetchResources ? coreCall<{ resources: ResourceItem[] }>(bridge, "resources.list") : Promise.resolve(null),
-          fetchInventory ? bridge.invoke<PluginInventory>("throne.plugins.inventory") : Promise.resolve(null),
-          needLanding ? bridge.getPreferences() : Promise.resolve(prefsRef.current),
-        ]);
+      let launchTools = false;
+      let launchResources = false;
+      let launchInventory = false;
 
-        if (fetchTools) {
-          if (toolsRes.status === "fulfilled" && toolsRes.value !== null) {
-            nextTools = toolsRes.value ?? [];
-            toolsRef.current = nextTools;
-            hubErrorsRef.current.tools = "";
-            const sig = JSON.stringify(nextTools);
-            if (sig !== lastSignaturesRef.current.tools) {
-              lastSignaturesRef.current.tools = sig;
-              setTools(nextTools);
-            }
-          } else if (toolsRes.status === "rejected") {
-            const msg = formatVortexError(toolsRes.reason);
-            if (hadTools) manualErrors.push(msg);
-            else hubErrorsRef.current.tools = msg;
-          }
-          setToolsLoaded(true);
+      if (wantTools) {
+        if (channelInFlightRef.current.tools) {
+          queuedScopeRef.current.tools = true;
+          queuedScopeRef.current.manual ||= Boolean(scope.manual);
+        } else {
+          channelInFlightRef.current.tools = true;
+          launchTools = true;
         }
-        if (fetchResources) {
-          if (catalogRes.status === "fulfilled" && catalogRes.value !== null) {
-            hubErrorsRef.current.resources = "";
-            const nextResources = catalogRes.value?.resources ?? [];
-            const sig = JSON.stringify(nextResources);
-            if (sig !== lastSignaturesRef.current.resources) {
-              lastSignaturesRef.current.resources = sig;
-              setResources(nextResources);
-            }
-            setResourcesLoaded(true);
-            setLastUpdated(new Date());
-          } else if (catalogRes.status === "rejected") {
-            dirtyFlagsRef.current.resources = true;
-            const msg = formatVortexError(catalogRes.reason);
-            if (hadResources) manualErrors.push(msg);
-            else hubErrorsRef.current.resources = msg;
-          }
+      }
+      if (wantResources) {
+        if (channelInFlightRef.current.resources) {
+          queuedScopeRef.current.resources = true;
+          queuedScopeRef.current.manual ||= Boolean(scope.manual);
+        } else {
+          channelInFlightRef.current.resources = true;
+          dirtyFlagsRef.current.resources = false;
+          launchResources = true;
         }
-        if (fetchTools || fetchResources) {
-          setHubError(hubErrorsRef.current.tools || hubErrorsRef.current.resources);
+      }
+      if (wantInventory) {
+        if (channelInFlightRef.current.inventory) {
+          queuedScopeRef.current.inventory = true;
+          queuedScopeRef.current.manual ||= Boolean(scope.manual);
+        } else {
+          channelInFlightRef.current.inventory = true;
+          dirtyFlagsRef.current.inventory = false;
+          launchInventory = true;
         }
-        if (fetchInventory) {
-          if (invRes.status === "fulfilled" && invRes.value !== null) {
-            const nextInv = invRes.value ?? null;
-            const sig = JSON.stringify(nextInv);
-            if (sig !== lastSignaturesRef.current.inventory) {
-              lastSignaturesRef.current.inventory = sig;
-              setPluginInventory(nextInv);
-            }
-          } else if (invRes.status === "rejected") {
-            dirtyFlagsRef.current.inventory = true;
-            const msg = formatVortexError(invRes.reason);
-            if (hadInventory) manualErrors.push(msg);
-          }
-        }
-        if (scope.manual && manualErrors.length > 0) {
-          toast.push({ id: "sky-hub-refresh-err", tone: "error", text: manualErrors[0]! });
-        }
+      }
 
-        if (fetchTools && toolsRes.status === "fulfilled") {
-          await pruneStale(nextTools);
-        }
+      if (!launchTools && !launchResources && !launchInventory) return;
 
-        if (needLanding) {
-          if (toolsRes.status !== "fulfilled" || prefsRes.status !== "fulfilled") {
-            if (activePageRef.current !== "catalog" && toolsRes.status === "fulfilled") {
-              void syncActive(activePageRef.current, nextTools);
-            }
-            return;
-          }
-          initializedLandingRef.current = true;
-          const latestPrefs = prefsRes.value;
-          prefsRef.current = latestPrefs;
-          if (!userNavigatedRef.current) {
-            const landing = resolveStartupPageId(latestPrefs, nextTools);
-            if (landing !== activePageRef.current && bookRef.current) {
-              landingInFlightRef.current = true;
-              try {
-                await bookRef.current.selectPage(landing, false);
-              } finally {
-                landingInFlightRef.current = false;
-              }
-            } else {
-              void syncActive(activePageRef.current, nextTools);
-            }
-          } else {
-            void syncActive(activePageRef.current, nextTools);
-            if (latestPrefs.lastPageId !== activePageRef.current) {
-              void setPreferences({ lastPageId: activePageRef.current });
-            }
-          }
-          setLandingResolved(true);
-        } else if (fetchTools && activePageRef.current !== "catalog") {
-          void syncActive(activePageRef.current, nextTools);
-        }
-      } finally {
-        refreshInFlightRef.current = false;
+      const drainQueued = () => {
+        if (!mountedRef.current) return;
         const queued = queuedScopeRef.current;
-        if (queued.tools || queued.resources || queued.inventory) {
-          const next = { ...queued };
-          queued.tools = false;
-          queued.resources = false;
-          queued.inventory = false;
-          queued.manual = false;
-          if (next.manual) {
-            void runRefresh(next);
-          } else {
-            scheduleRefreshRef.current(next, false);
-          }
+        const nextTools = queued.tools && !channelInFlightRef.current.tools;
+        const nextResources = queued.resources && !channelInFlightRef.current.resources;
+        const nextInventory = queued.inventory && !channelInFlightRef.current.inventory;
+        if (!nextTools && !nextResources && !nextInventory) return;
+        const nextManual = queued.manual;
+        if (nextTools) queued.tools = false;
+        if (nextResources) queued.resources = false;
+        if (nextInventory) queued.inventory = false;
+        if (!queued.tools && !queued.resources && !queued.inventory) queued.manual = false;
+        const nextScope = {
+          tools: nextTools,
+          resources: nextResources,
+          inventory: nextInventory,
+          manual: nextManual,
+        };
+        if (nextManual) {
+          void runRefresh(nextScope);
+        } else {
+          scheduleRefreshRef.current(nextScope, false);
         }
+      };
+
+      const manualErrors: string[] = [];
+      const hadTools = lastSignaturesRef.current.tools !== "";
+      const hadResources = lastSignaturesRef.current.resources !== "";
+      const hadInventory = lastSignaturesRef.current.inventory !== "";
+
+      // Start all requested RPCs concurrently in the same tick; each channel settles and commits independently.
+      const toolsSeq = launchTools ? ++channelSeqRef.current.tools : 0;
+      const resourcesSeq = launchResources ? ++channelSeqRef.current.resources : 0;
+      const inventorySeq = launchInventory ? ++channelSeqRef.current.inventory : 0;
+
+      const toolsReq = launchTools ? bridge.invoke<ToolEntry[]>("shell.listTools") : null;
+      const prefsReq = launchTools && needLanding ? bridge.getPreferences() : null;
+      const resourcesReq = launchResources
+        ? coreCall<{ resources: ResourceItem[] }>(bridge, "resources.list")
+        : null;
+      const inventoryReq = launchInventory
+        ? bridge.invoke<PluginInventory>("throne.plugins.inventory")
+        : null;
+
+      const branches: Promise<void>[] = [];
+
+      if (launchTools && toolsReq) {
+        branches.push(
+          (async () => {
+            try {
+              const [toolsRes, prefsRes] = await Promise.allSettled([
+                toolsReq,
+                prefsReq ?? Promise.resolve(prefsRef.current),
+              ]);
+              if (!mountedRef.current || toolsSeq !== channelSeqRef.current.tools) return;
+
+              let nextTools = toolsRef.current;
+              if (toolsRes.status === "fulfilled" && toolsRes.value !== null) {
+                nextTools = toolsRes.value ?? [];
+                toolsRef.current = nextTools;
+                hubErrorsRef.current.tools = "";
+                const sig = JSON.stringify(nextTools);
+                if (sig !== lastSignaturesRef.current.tools) {
+                  lastSignaturesRef.current.tools = sig;
+                  setTools(nextTools);
+                }
+              } else if (toolsRes.status === "rejected") {
+                const msg = formatVortexError(toolsRes.reason);
+                if (hadTools) manualErrors.push(msg);
+                else hubErrorsRef.current.tools = msg;
+              }
+              setToolsLoaded(true);
+              setHubError(hubErrorsRef.current.tools || hubErrorsRef.current.resources);
+
+              if (toolsRes.status === "fulfilled") {
+                await pruneStale(nextTools);
+                if (!mountedRef.current || toolsSeq !== channelSeqRef.current.tools) return;
+              }
+
+              if (needLanding && !initializedLandingRef.current) {
+                if (toolsRes.status !== "fulfilled" || prefsRes.status !== "fulfilled") {
+                  if (activePageRef.current !== "catalog" && toolsRes.status === "fulfilled") {
+                    void syncActive(activePageRef.current, nextTools);
+                  }
+                  return;
+                }
+                initializedLandingRef.current = true;
+                const latestPrefs = prefsRes.value;
+                prefsRef.current = latestPrefs;
+                if (!userNavigatedRef.current) {
+                  const landing = resolveStartupPageId(latestPrefs, nextTools);
+                  if (landing !== activePageRef.current && bookRef.current) {
+                    landingInFlightRef.current = true;
+                    try {
+                      await bookRef.current.selectPage(landing, false);
+                    } finally {
+                      landingInFlightRef.current = false;
+                    }
+                  } else {
+                    void syncActive(activePageRef.current, nextTools);
+                  }
+                } else {
+                  void syncActive(activePageRef.current, nextTools);
+                  if (latestPrefs.lastPageId !== activePageRef.current) {
+                    void setPreferences({ lastPageId: activePageRef.current });
+                  }
+                }
+                if (mountedRef.current) setLandingResolved(true);
+              } else if (activePageRef.current !== "catalog") {
+                void syncActive(activePageRef.current, nextTools);
+              }
+            } finally {
+              channelInFlightRef.current.tools = false;
+              drainQueued();
+            }
+          })(),
+        );
+      }
+
+      if (launchResources && resourcesReq) {
+        branches.push(
+          (async () => {
+            try {
+              const [catalogRes] = await Promise.allSettled([resourcesReq]);
+              if (!mountedRef.current || resourcesSeq !== channelSeqRef.current.resources) return;
+
+              if (catalogRes.status === "fulfilled" && catalogRes.value !== null) {
+                hubErrorsRef.current.resources = "";
+                const nextResources = catalogRes.value?.resources ?? [];
+                const sig = JSON.stringify(nextResources);
+                const sigChanged = sig !== lastSignaturesRef.current.resources;
+                if (sigChanged) {
+                  lastSignaturesRef.current.resources = sig;
+                  setResources(nextResources);
+                }
+                setResourcesLoaded(true);
+                if ((hadResources && sigChanged) || scope.manual) {
+                  setLastUpdated((prev) => new Date(Math.max(Date.now(), (prev?.getTime() ?? 0) + 1)));
+                }
+              } else if (catalogRes.status === "rejected") {
+                dirtyFlagsRef.current.resources = true;
+                const msg = formatVortexError(catalogRes.reason);
+                if (hadResources) manualErrors.push(msg);
+                else hubErrorsRef.current.resources = msg;
+              }
+              setHubError(hubErrorsRef.current.tools || hubErrorsRef.current.resources);
+            } finally {
+              channelInFlightRef.current.resources = false;
+              drainQueued();
+            }
+          })(),
+        );
+      }
+
+      if (launchInventory && inventoryReq) {
+        branches.push(
+          (async () => {
+            try {
+              const [invRes] = await Promise.allSettled([inventoryReq]);
+              if (!mountedRef.current || inventorySeq !== channelSeqRef.current.inventory) return;
+
+              if (invRes.status === "fulfilled" && invRes.value !== null) {
+                const nextInv = invRes.value ?? null;
+                const sig = JSON.stringify(nextInv);
+                if (sig !== lastSignaturesRef.current.inventory) {
+                  lastSignaturesRef.current.inventory = sig;
+                  setPluginInventory(nextInv);
+                }
+              } else if (invRes.status === "rejected") {
+                dirtyFlagsRef.current.inventory = true;
+                const msg = formatVortexError(invRes.reason);
+                if (hadInventory) manualErrors.push(msg);
+              }
+            } finally {
+              channelInFlightRef.current.inventory = false;
+              drainQueued();
+            }
+          })(),
+        );
+      }
+
+      await Promise.all(branches);
+      if (mountedRef.current && scope.manual && manualErrors.length > 0) {
+        toast.push({ id: "sky-hub-refresh-err", tone: "error", text: manualErrors[0]! });
       }
     },
     [bridge, pruneStale, setPreferences, syncActive, toast],
@@ -1159,23 +1274,39 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
     const { boundHarnessIds, boundAccountIds, hasPoolIdentity, keyedExtIds, previewBindings } =
       blockingDotsProbeRef.current;
     try {
-      const [harnessesRes, accountsRes, extRes, ...previewResults] = await Promise.allSettled([
-        boundHarnessIds.size > 0
-          ? bridge.invoke<{ harnesses?: HarnessEntry[] }>("harnesses.list", {})
-          : Promise.resolve({ harnesses: [] as HarnessEntry[] }),
-        boundAccountIds.size > 0 || hasPoolIdentity
+      const [harnessesRes, accountsRes, extRes, previewResults] = await Promise.all([
+        (boundHarnessIds.size > 0
+          ? invokeSharedHarnessesList(bridge)
+          : Promise.resolve({ harnesses: [] as HarnessEntry[] })
+        ).then(
+          (value) => ({ status: "fulfilled" as const, value }),
+          (reason: unknown) => ({ status: "rejected" as const, reason }),
+        ),
+        (boundAccountIds.size > 0 || hasPoolIdentity
           ? bridge.invoke<{ accounts?: HarnessAccountSummary[] }>("harnessAccounts.list", {})
-          : Promise.resolve({ accounts: [] as HarnessAccountSummary[] }),
-        keyedExtIds.length > 0
+          : Promise.resolve({ accounts: [] as HarnessAccountSummary[] })
+        ).then(
+          (value) => ({ status: "fulfilled" as const, value }),
+          (reason: unknown) => ({ status: "rejected" as const, reason }),
+        ),
+        (keyedExtIds.length > 0
           ? coreCall<ExternalGatewaySecretStatusItem[]>(bridge, "gateway.external.secrets.status", {
               gatewayIds: keyedExtIds,
             })
-          : Promise.resolve([] as ExternalGatewaySecretStatusItem[]),
-        ...previewBindings.map((b) =>
-          coreCall<McpPreviewResponse>(bridge, "mcp.preview", {
-            mcpId: b.mcpId,
-            harnessId: b.harnessId,
-          }),
+          : Promise.resolve([] as ExternalGatewaySecretStatusItem[])
+        ).then(
+          (value) => ({ status: "fulfilled" as const, value }),
+          (reason: unknown) => ({ status: "rejected" as const, reason }),
+        ),
+        mapWithConcurrencySettled(
+          previewBindings,
+          MCP_PREVIEW_CONCURRENCY,
+          (b) =>
+            coreCall<McpPreviewResponse>(bridge, "mcp.preview", {
+              mcpId: b.mcpId,
+              harnessId: b.harnessId,
+            }),
+          () => seq === blockingDotsSeqRef.current,
         ),
       ]);
       if (seq !== blockingDotsSeqRef.current) return;
@@ -1243,10 +1374,12 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
   }, [blockingDotsProbe.signature, syncBlockingDots]);
 
   useUiEvent(HARNESS_ACCOUNTS_CHANGED_EVENT, () => {
+    invalidateSharedHarnessesList(bridge);
     void syncBlockingDots();
   });
 
   useUiEvent("harnesses.changed", () => {
+    invalidateSharedHarnessesList(bridge);
     void syncBlockingDots();
   });
 
@@ -1648,10 +1781,14 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
                   : handleOpenMarketInstalled()
               }
               onHarnessChanged={() => {
+                invalidateSharedHarnessesList(bridge);
                 scheduleRefresh({ resources: true }, true);
                 void syncBlockingDots();
               }}
-              onCredentialsChanged={() => void syncBlockingDots()}
+              onCredentialsChanged={() => {
+                invalidateSharedHarnessesList(bridge);
+                void syncBlockingDots();
+              }}
               harnessFocusRequest={harnessFallbackFocus}
               credentialsFocusRequest={credentialsFocus}
               onReturnFromHarnessScan={(targetPageId, selectedHarnessId) =>

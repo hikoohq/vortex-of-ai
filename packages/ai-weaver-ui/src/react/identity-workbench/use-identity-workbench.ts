@@ -64,6 +64,7 @@ import {
   normalizeWorkbenchItem,
   readIdentityUserTags,
   resolveEffectiveHarnessCapabilities,
+  seedHarnessEntryFromCatalog,
   shouldApplyIdentitySaveToDraft,
   type IdentityCatalogResponse,
   type IdentityDraft,
@@ -199,11 +200,17 @@ export function useIdentityWorkbenchController(options: {
   active?: boolean;
   initialRef?: CoreIdentityRef | null;
   refreshKey?: number;
+  loadCatalog?: () => Promise<IdentityCatalogResponse>;
+  onCatalogLoaded?: (catalog: IdentityCatalogResponse) => void;
   onChanged?: (change?: { savedIdentity?: IdentityWorkbenchItem }) => void;
 }) {
-  const { active = true, initialRef, refreshKey = 0, onChanged } = options;
+  const { active = true, initialRef, refreshKey = 0, loadCatalog, onCatalogLoaded, onChanged } = options;
   const bridge = useUiBridge();
   const toast = usePaperToast();
+  const loadCatalogRef = useRef(loadCatalog);
+  loadCatalogRef.current = loadCatalog;
+  const onCatalogLoadedRef = useRef(onCatalogLoaded);
+  onCatalogLoadedRef.current = onCatalogLoaded;
 
   const [harnesses, setHarnesses] = useState<HarnessEntry[]>([]);
   const [adapters, setAdapters] = useState<HarnessAdapterSummary[]>([]);
@@ -240,6 +247,12 @@ export function useIdentityWorkbenchController(options: {
 
   const [loading, setLoading] = useState(false);
   const [loadedOnce, setLoadedOnce] = useState(false);
+  const [harnessesLoaded, setHarnessesLoaded] = useState(false);
+  const [accountsLoaded, setAccountsLoaded] = useState(false);
+  const [harnessQuotasLoaded, setHarnessQuotasLoaded] = useState(false);
+  const [gatewayQuotasLoaded, setGatewayQuotasLoaded] = useState(false);
+  const quotasLoaded = harnessQuotasLoaded && gatewayQuotasLoaded;
+  const supplementLoading = !harnessesLoaded || !accountsLoaded || !quotasLoaded;
   const [busyKey, setBusyKey] = useState<string | null>(null);
   const [checkingAccountId, setCheckingAccountId] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
@@ -278,6 +291,7 @@ export function useIdentityWorkbenchController(options: {
   const hasTriggeredLoadRef = useRef(false);
   const staleWhileHiddenRef = useRef(false);
   const loadSeqRef = useRef(0);
+  const catalogSeqRef = useRef(0);
   const discoverSeqRef = useRef(0);
   const nativeSeqRef = useRef(0);
   const refreshTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -360,7 +374,7 @@ export function useIdentityWorkbenchController(options: {
     [identities],
   );
 
-  const loadAll = useCallback(async (opts?: { throwOnCatalogError?: boolean }) => {
+  const loadAll = useCallback(async (opts?: { throwOnCatalogError?: boolean; awaitHarnesses?: boolean }) => {
     if (!bridge) {
       if (opts?.throwOnCatalogError) {
         throw new Error(tr("shared.identity.toolDrawer.noBridge", "当前环境未连接后台服务，无法读取或保存工具配置。"));
@@ -368,142 +382,227 @@ export function useIdentityWorkbenchController(options: {
       return;
     }
     const seq = ++loadSeqRef.current;
+    const catalogSeq = ++catalogSeqRef.current;
     const quotaSinceSeq = quotaOverlayRef.current.seq;
     setLoading(true);
-    try {
-      const [harnessRes, catalogRes, accountsRes, quotaRes, gwQuotaRes] = await Promise.allSettled([
-        bridge.invoke<HarnessListResponse>("harnesses.list", {}),
-        bridge.invoke<IdentityCatalogResponse>("core.identities.catalog", { includeDocument: true }),
-        bridge.invoke<HarnessAccountsListResult>("harnessAccounts.list", {}),
-        bridge.invoke<QuotaListResult>("quota.list", { scope: "harness" }),
-        bridge.invoke<QuotaListResult>("quota.list", { scope: "gateway" }),
-      ]);
-      if (seq !== loadSeqRef.current) return;
 
-      let nextHarnesses: HarnessEntry[] = harnessesRef.current;
-      let nextAdapters: HarnessAdapterSummary[] = [];
-      const mergedIssues: Array<{ kind?: string; file: string; message: string }> = [];
+    let catalogIssuesInSeq: Array<{ kind?: string; file: string; message: string }> = [];
+    let harnessIssuesInSeq: Array<{ kind?: string; file: string; message: string }> = [];
+    let harnessSettledInSeq = false;
+    let harnessFailedInSeq = false;
+    let catalogFailedInSeq = false;
+    let catalogFailureReason: unknown = null;
 
-      if (harnessRes.status === "fulfilled") {
-        nextHarnesses = (harnessRes.value.harnesses ?? []).map((entry) => ({
+    const syncMergedIssues = () => {
+      setCatalogIssues([...harnessIssuesInSeq, ...catalogIssuesInSeq]);
+    };
+
+    // Launch all 5 requests concurrently; Phase A (catalog) renders immediately while Phase B supplements independently.
+    const catalogPromise = loadCatalogRef.current
+      ? loadCatalogRef.current()
+      : bridge.invoke<IdentityCatalogResponse>("core.identities.catalog", { includeDocument: true });
+    const harnessPromise = bridge.invoke<HarnessListResponse>("harnesses.list", {});
+    const accountsPromise = bridge.invoke<HarnessAccountsListResult>("harnessAccounts.list", {});
+    const quotaPromise = bridge.invoke<QuotaListResult>("quota.list", { scope: "harness" });
+    const gwQuotaPromise = bridge.invoke<QuotaListResult>("quota.list", { scope: "gateway" });
+
+    const harnessTask = harnessPromise.then(
+      (harnessVal) => {
+        if (!mountedRef.current || seq !== loadSeqRef.current) return;
+        harnessSettledInSeq = true;
+        const nextHarnesses = (harnessVal.harnesses ?? []).map((entry) => ({
           ...entry,
           quota: resolveFreshQuota(quotaOverlayRef.current, quotaSinceSeq, "harness", entry.id, entry.quota ?? null),
         }));
-        nextAdapters = harnessRes.value.adapters ?? [];
-        mergedIssues.push(...(harnessRes.value.issues ?? []));
+        const nextAdapters = harnessVal.adapters ?? [];
+        harnessIssuesInSeq = [...(harnessVal.issues ?? [])];
+        harnessesRef.current = nextHarnesses;
         setHarnesses(nextHarnesses);
         setAdapters(nextAdapters);
-      }
+        setHarnessesLoaded(true);
+        syncMergedIssues();
 
-      let nextIdentities: IdentityWorkbenchItem[] = identitiesRef.current;
-      if (catalogRes.status === "fulfilled") {
-        nextIdentities = (catalogRes.value.identities ?? []).map(normalizeWorkbenchItem);
-        mergedIssues.push(...(catalogRes.value.issues ?? []));
+        const currentSel = selectionRef.current;
+        if (!currentSel) {
+          if (nextHarnesses[0]) {
+            setSelection({ kind: "base", harnessId: nextHarnesses[0].id });
+          }
+        } else if (currentSel.kind === "base" && !nextHarnesses.some((h) => h.id === currentSel.harnessId)) {
+          setSelection(nextHarnesses[0] ? { kind: "base", harnessId: nextHarnesses[0].id } : null);
+        } else if (currentSel.kind === "create-derived" && !anyDirtyRef.current && nextHarnesses[0]) {
+          setDraft((prev) => (prev.harness ? prev : { ...prev, harness: nextHarnesses[0].id }));
+        }
+      },
+      () => {
+        if (!mountedRef.current || seq !== loadSeqRef.current) return;
+        harnessSettledInSeq = true;
+        harnessFailedInSeq = true;
+        setHarnessesLoaded(true);
+        if (catalogFailedInSeq && !opts?.throwOnCatalogError) {
+          setNotice({ tone: "error", text: formatIdentityError(catalogFailureReason) });
+        }
+      },
+    );
+
+    const catalogTask = catalogPromise.then(
+      (catalogVal) => {
+        if (!mountedRef.current || seq !== loadSeqRef.current || catalogSeq !== catalogSeqRef.current) return;
+        const prevIdentities = identitiesRef.current;
+        const nextIdentities = (catalogVal.identities ?? []).map(normalizeWorkbenchItem);
+        catalogIssuesInSeq = [...(catalogVal.issues ?? [])];
+        identitiesRef.current = nextIdentities;
         setIdentities(nextIdentities);
-        if (Array.isArray(catalogRes.value.tools)) setTools(catalogRes.value.tools);
-        setToolingConfigAvailable(catalogRes.value.toolingConfigAvailable === true);
-        if (Array.isArray(catalogRes.value.gateways)) setGateways(catalogRes.value.gateways);
-        if (catalogRes.value.adapterCapabilities) setAdapterCapabilities(catalogRes.value.adapterCapabilities);
-        setHarnessCapabilities(catalogRes.value.harnessCapabilities ?? {});
-      } else if (opts?.throwOnCatalogError) {
-        throw catalogRes.reason;
-      } else if (harnessRes.status === "rejected") {
-        setNotice({ tone: "error", text: formatIdentityError(catalogRes.reason) });
-      }
+        if (Array.isArray(catalogVal.tools)) setTools(catalogVal.tools);
+        setToolingConfigAvailable(catalogVal.toolingConfigAvailable === true);
+        if (Array.isArray(catalogVal.gateways)) setGateways(catalogVal.gateways);
+        if (catalogVal.adapterCapabilities) setAdapterCapabilities(catalogVal.adapterCapabilities);
+        setHarnessCapabilities(catalogVal.harnessCapabilities ?? {});
+        onCatalogLoadedRef.current?.(catalogVal);
 
-      if (accountsRes.status === "fulfilled") {
+        let effectiveHarnesses = harnessesRef.current;
+        if (
+          !harnessSettledInSeq &&
+          effectiveHarnesses.length === 0 &&
+          Array.isArray(catalogVal.harnesses) &&
+          catalogVal.harnesses.length > 0
+        ) {
+          effectiveHarnesses = catalogVal.harnesses.map((raw) =>
+            seedHarnessEntryFromCatalog(raw, catalogVal.harnessCapabilities?.[raw.id]),
+          );
+          harnessesRef.current = effectiveHarnesses;
+          setHarnesses(effectiveHarnesses);
+        }
+
+        syncMergedIssues();
+        setLastSync(new Date());
+
+        const currentSel = selectionRef.current;
+        if (!currentSel) {
+          if (effectiveHarnesses[0]) {
+            setSelection({ kind: "base", harnessId: effectiveHarnesses[0].id });
+          } else {
+            const firstDerived = nextIdentities.find((item) => !item.default && item.ref.identity);
+            if (firstDerived?.ref.identity) {
+              setSelection({ kind: "derived", identityId: firstDerived.ref.identity });
+              setDraft(createDraftFromIdentity("", firstDerived));
+            }
+          }
+        } else if (currentSel.kind === "base" && harnessSettledInSeq && !effectiveHarnesses.some((h) => h.id === currentSel.harnessId)) {
+          setSelection(effectiveHarnesses[0] ? { kind: "base", harnessId: effectiveHarnesses[0].id } : null);
+        } else if (currentSel.kind === "derived") {
+          const latest = nextIdentities.find((item) => !item.default && item.ref.identity === currentSel.identityId);
+          if (latest) {
+            const prevSelected = prevIdentities.find(
+              (item) => !item.default && item.ref.identity === currentSel.identityId,
+            );
+            if (
+              !prevSelected ||
+              JSON.stringify(latest.document) !== JSON.stringify(prevSelected.document) ||
+              JSON.stringify(readIdentityUserTags(latest)) !== JSON.stringify(readIdentityUserTags(prevSelected))
+            ) {
+              const fresh = createDraftFromIdentity(effectiveHarnesses[0]?.id ?? "", latest);
+              setDraft((prev) => {
+                const keepBasic = prevSelected ? isIdentityBasicDirty(prev, prevSelected) : false;
+                const keepTools = prevSelected ? isIdentityToolsPromptDirty(prev, prevSelected) : false;
+                const keepTags = prevSelected ? isIdentityUserTagsDirty(prev, prevSelected) : false;
+                if (!keepBasic && !keepTools && !keepTags) return fresh;
+                return {
+                  ...fresh,
+                  ...(keepBasic
+                    ? {
+                        name: prev.name,
+                        avatar: prev.avatar,
+                        harness: prev.harness,
+                        model: prev.model,
+                        reasoningEffort: prev.reasoningEffort,
+                        contextWindowTokens: prev.contextWindowTokens,
+                        supplyMode: prev.supplyMode,
+                        accountPool: prev.accountPool,
+                        accountId: prev.accountId,
+                        gateway: prev.gateway,
+                      }
+                    : {}),
+                  ...(keepTools ? { tools: prev.tools, systemPrompt: prev.systemPrompt } : {}),
+                  ...(keepTags ? { draftUserTags: prev.draftUserTags } : {}),
+                };
+              });
+            }
+          } else if (!anyDirtyRef.current) {
+            setSelection(effectiveHarnesses[0] ? { kind: "base", harnessId: effectiveHarnesses[0].id } : null);
+          }
+        } else if (currentSel.kind === "create-derived" && !anyDirtyRef.current && effectiveHarnesses[0]) {
+          setDraft((prev) => (prev.harness ? prev : { ...prev, harness: effectiveHarnesses[0].id }));
+        }
+
+        setLoading(false);
+        setLoadedOnce(true);
+      },
+      (reason) => {
+        if (!mountedRef.current || seq !== loadSeqRef.current || catalogSeq !== catalogSeqRef.current) return;
+        catalogFailedInSeq = true;
+        catalogFailureReason = reason;
+        setLoading(false);
+        setLoadedOnce(true);
+        if (opts?.throwOnCatalogError) {
+          throw reason;
+        }
+        if (harnessFailedInSeq) {
+          setNotice({ tone: "error", text: formatIdentityError(reason) });
+        }
+      },
+    );
+
+    void accountsPromise.then(
+      (accountsVal) => {
+        if (!mountedRef.current || seq !== loadSeqRef.current) return;
         setAccounts(
-          (accountsRes.value.accounts ?? []).map((acc) => ({
+          (accountsVal.accounts ?? []).map((acc) => ({
             ...acc,
             quota: resolveFreshQuota(quotaOverlayRef.current, quotaSinceSeq, "account", acc.id, acc.quota ?? null),
           })),
         );
-      }
+        setAccountsLoaded(true);
+      },
+      () => {
+        if (!mountedRef.current || seq !== loadSeqRef.current) return;
+        setAccountsLoaded(true);
+      },
+    );
 
-      if (quotaRes.status === "fulfilled") {
+    void quotaPromise.then(
+      (quotaVal) => {
+        if (!mountedRef.current || seq !== loadSeqRef.current) return;
         setHarnessQuotas(
-          mergeQuotaOverlayList(quotaRes.value.items ?? [], quotaOverlayRef.current, quotaSinceSeq, "harness"),
+          mergeQuotaOverlayList(quotaVal.items ?? [], quotaOverlayRef.current, quotaSinceSeq, "harness"),
         );
-      }
+        setHarnessQuotasLoaded(true);
+      },
+      () => {
+        if (!mountedRef.current || seq !== loadSeqRef.current) return;
+        setHarnessQuotasLoaded(true);
+      },
+    );
 
-      if (gwQuotaRes.status === "fulfilled") {
+    void gwQuotaPromise.then(
+      (gwQuotaVal) => {
+        if (!mountedRef.current || seq !== loadSeqRef.current) return;
         setGatewayQuotas(
-          mergeQuotaOverlayList(gwQuotaRes.value?.items ?? [], quotaOverlayRef.current, quotaSinceSeq, "gateway"),
+          mergeQuotaOverlayList(gwQuotaVal?.items ?? [], quotaOverlayRef.current, quotaSinceSeq, "gateway"),
         );
-      }
+        setGatewayQuotasLoaded(true);
+      },
+      () => {
+        if (!mountedRef.current || seq !== loadSeqRef.current) return;
+        setGatewayQuotasLoaded(true);
+      },
+    );
 
-      setCatalogIssues(mergedIssues);
-      setLastSync(new Date());
-
-      // Keep selection valid or seed first base harness / derived identity cleanly.
-      const currentSel = selectionRef.current;
-      if (!currentSel) {
-        if (nextHarnesses[0]) {
-          setSelection({ kind: "base", harnessId: nextHarnesses[0].id });
-        } else {
-          const firstDerived = nextIdentities.find((item) => !item.default && item.ref.identity);
-          if (firstDerived?.ref.identity) {
-            setSelection({ kind: "derived", identityId: firstDerived.ref.identity });
-            setDraft(createDraftFromIdentity("", firstDerived));
-          }
-        }
-      } else if (currentSel.kind === "base" && !nextHarnesses.some((h) => h.id === currentSel.harnessId)) {
-        setSelection(nextHarnesses[0] ? { kind: "base", harnessId: nextHarnesses[0].id } : null);
-      } else if (currentSel.kind === "derived") {
-        const latest = nextIdentities.find((item) => !item.default && item.ref.identity === currentSel.identityId);
-        if (latest) {
-          const prevSelected = identitiesRef.current.find(
-            (item) => !item.default && item.ref.identity === currentSel.identityId,
-          );
-          if (
-            !prevSelected ||
-            JSON.stringify(latest.document) !== JSON.stringify(prevSelected.document) ||
-            JSON.stringify(readIdentityUserTags(latest)) !== JSON.stringify(readIdentityUserTags(prevSelected))
-          ) {
-            const fresh = createDraftFromIdentity(nextHarnesses[0]?.id ?? "", latest);
-            setDraft((prev) => {
-              const keepBasic = prevSelected ? isIdentityBasicDirty(prev, prevSelected) : false;
-              const keepTools = prevSelected ? isIdentityToolsPromptDirty(prev, prevSelected) : false;
-              const keepTags = prevSelected ? isIdentityUserTagsDirty(prev, prevSelected) : false;
-              if (!keepBasic && !keepTools && !keepTags) return fresh;
-              return {
-                ...fresh,
-                ...(keepBasic
-                  ? {
-                      name: prev.name,
-                      avatar: prev.avatar,
-                      harness: prev.harness,
-                      model: prev.model,
-                      reasoningEffort: prev.reasoningEffort,
-                      contextWindowTokens: prev.contextWindowTokens,
-                      supplyMode: prev.supplyMode,
-                      accountPool: prev.accountPool,
-                      accountId: prev.accountId,
-                      gateway: prev.gateway,
-                    }
-                  : {}),
-                ...(keepTools ? { tools: prev.tools, systemPrompt: prev.systemPrompt } : {}),
-                ...(keepTags ? { draftUserTags: prev.draftUserTags } : {}),
-              };
-            });
-          }
-        } else if (!anyDirtyRef.current) {
-          setSelection(nextHarnesses[0] ? { kind: "base", harnessId: nextHarnesses[0].id } : null);
-        }
-      } else if (currentSel.kind === "create-derived" && !anyDirtyRef.current && nextHarnesses[0]) {
-        setDraft((prev) => (prev.harness ? prev : { ...prev, harness: nextHarnesses[0].id }));
-      }
-    } catch (error) {
-      if (seq !== loadSeqRef.current) return;
-      if (opts?.throwOnCatalogError) throw error;
-      setNotice({ tone: "error", text: formatIdentityError(error) });
-    } finally {
-      if (seq === loadSeqRef.current) {
-        setLoading(false);
-        setLoadedOnce(true);
-      }
+    if (opts?.awaitHarnesses) {
+      await Promise.all([catalogTask, harnessTask]);
+    } else {
+      await catalogTask;
     }
-  }, [bridge]);
+  }, [bridge, setNotice]);
 
   const loadNativeAssets = useCallback(
     async (harnessId: string | null) => {
@@ -823,8 +922,9 @@ export function useIdentityWorkbenchController(options: {
       markSelfToken(selfEventsRef.current, identityTokenKey);
       if (tagTokenKey) markSelfToken(selfEventsRef.current, tagTokenKey);
       const savedRaw = await bridge.invoke<CoreIdentityItem>("core.identities.save", { ...payload });
-      // Invalidate any slower pre-save loadAll() and absorb fs.watch / user-tags.json poll echoes from this write.
-      loadSeqRef.current += 1;
+      // Invalidate any slower pre-save catalog load without cancelling in-flight accounts/quota supplements,
+      // and absorb fs.watch / user-tags.json poll echoes from this write.
+      catalogSeqRef.current += 1;
       markSelfToken(selfEventsRef.current, identityTokenKey, SELF_WATCH_ECHO_TTL_MS);
       if (tagTokenKey) markSelfToken(selfEventsRef.current, "user-tags:file", SELF_TAG_FILE_ECHO_TTL_MS);
       const saved = normalizeWorkbenchItem(savedRaw);
@@ -986,7 +1086,7 @@ export function useIdentityWorkbenchController(options: {
           digest = preview.digest;
         }
         const confirmed = await bridge.invoke<boolean>("harness.confirm", { harnessId: entry.id, digest });
-        await loadAll();
+        await loadAll({ awaitHarnesses: true });
         onChanged?.();
         setNotice({
           tone: "ok",
@@ -1016,7 +1116,7 @@ export function useIdentityWorkbenchController(options: {
           { id: entry.id },
         );
         setConfirmRemoveHarness(null);
-        await loadAll();
+        await loadAll({ awaitHarnesses: true });
         onChanged?.();
         const affected = res.affectedIdentities?.length ?? 0;
         setNotice({
@@ -1041,7 +1141,7 @@ export function useIdentityWorkbenchController(options: {
   const onHarnessSaved = useCallback(
     async (entry: HarnessEntry, isEdit: boolean) => {
       setHarnessPaneDirty(false);
-      await loadAll();
+      await loadAll({ awaitHarnesses: true });
       setSelection({ kind: "base", harnessId: entry.id });
       void loadNativeAssets(entry.id);
       onChanged?.();
@@ -1201,7 +1301,7 @@ export function useIdentityWorkbenchController(options: {
   ]);
 
   const autoQuota = useAutoQuotaRefresh({
-    active,
+    active: active && harnessesLoaded && accountsLoaded && quotasLoaded,
     targets: autoQuotaTargets,
   });
 
@@ -1561,6 +1661,10 @@ export function useIdentityWorkbenchController(options: {
     setHarnessPaneDirty,
     loading,
     loadedOnce,
+    harnessesLoaded,
+    accountsLoaded,
+    quotasLoaded,
+    supplementLoading,
     busyKey,
     checkingAccountId,
     saving,

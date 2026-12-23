@@ -26,6 +26,7 @@ import {
   formatDesktopLaunchNotice,
   getIdentityParentHarnessId,
   matchHarnessNativeAssets,
+  type IdentityCatalogResponse,
   type IdentityLaunchRequest,
   type IdentityWorkbenchItem,
 } from "./model.js";
@@ -47,6 +48,10 @@ export interface IdentityWorkbenchProps {
   initialRef?: CoreIdentityRef | null;
   focusRequest?: IdentityWorkbenchFocusRequest | null;
   refreshKey?: number;
+  /** Host-injected in-flight-shared catalog loader; defaults to direct `core.identities.catalog` invoke. */
+  loadCatalog?: () => Promise<IdentityCatalogResponse>;
+  /** Syncs the latest valid catalog back to the host after each effective load. */
+  onCatalogLoaded?: (catalog: IdentityCatalogResponse) => void;
   onLaunch?: (request: IdentityLaunchRequest) => void;
   onLaunched?: (result: IdentityQuickLaunchResult) => void;
   onChanged?: (change?: { savedIdentity?: IdentityWorkbenchItem }) => void;
@@ -64,6 +69,8 @@ export function IdentityWorkbench({
   initialRef,
   focusRequest,
   refreshKey = 0,
+  loadCatalog,
+  onCatalogLoaded,
   onLaunch,
   onLaunched,
   onChanged,
@@ -78,7 +85,14 @@ export function IdentityWorkbench({
   const bridge = useUiBridge();
   const toast = usePaperToast();
   const tier = useViewportTier();
-  const ctrl = useIdentityWorkbenchController({ active, initialRef, refreshKey, onChanged });
+  const ctrl = useIdentityWorkbenchController({
+    active,
+    initialRef,
+    refreshKey,
+    loadCatalog,
+    onCatalogLoaded,
+    onChanged,
+  });
 
   const handleOpenGateKeygen = useCallback(
     (gatewayId?: string) => {
@@ -298,6 +312,8 @@ export function IdentityWorkbench({
         <HarnessBaseDetail
           harness={ctrl.selectedHarness}
           harnessQuota={ctrl.harnessQuotasById.get(ctrl.selectedHarness.id) ?? ctrl.selectedHarness.quota ?? null}
+          quotasLoaded={ctrl.quotasLoaded}
+          harnessesLoaded={ctrl.harnessesLoaded}
           adapters={ctrl.adapters}
           harnessCapabilities={ctrl.harnessCapabilities}
           derivedChildren={selectedBaseChildren}
@@ -382,6 +398,9 @@ export function IdentityWorkbench({
           accountsById={ctrl.accountsById}
           harnessQuotasById={ctrl.harnessQuotasById}
           gatewayQuotasById={ctrl.gatewayQuotasById}
+          accountsLoaded={ctrl.accountsLoaded}
+          quotasLoaded={ctrl.quotasLoaded}
+          harnessesLoaded={ctrl.harnessesLoaded}
           allTags={ctrl.allTags}
           isMobile={tier === "mobile"}
           requestedSubTab={requestedDerivedSubTab}
@@ -544,6 +563,9 @@ export function IdentityWorkbench({
             gatewayQuotasById={ctrl.gatewayQuotasById}
             refreshingAllQuotas={ctrl.refreshingAllQuotas}
             canRefreshAllQuotas={ctrl.hasBatchRefreshTargets}
+            accountsLoaded={ctrl.accountsLoaded}
+            quotasLoaded={ctrl.quotasLoaded}
+            harnessesLoaded={ctrl.harnessesLoaded}
             allTags={ctrl.allTags}
             selection={ctrl.selection}
             focusSeq={focusRequest?.seq}

@@ -837,7 +837,9 @@ export async function launchSkyShell(
     pendingQuickFeedbackCapture = request;
     try {
       const originPageId = feedbackOriginPageId(params.originPageId ?? activeFeedbackPageId);
+      controller.prepareQuickFeedback();
       const snapshot = params.capture === false ? null : await captureFeedbackSnapshot(originPageId);
+      if (pendingQuickFeedbackCapture === request) await controller.waitForQuickFeedbackLoad();
       if (pendingQuickFeedbackCapture !== request || !canOpenQuickFeedback(controller)) return controller.getState();
       const { width, height } = mainWindow.getContentBounds();
       const capture = snapshot?.capture ?? {

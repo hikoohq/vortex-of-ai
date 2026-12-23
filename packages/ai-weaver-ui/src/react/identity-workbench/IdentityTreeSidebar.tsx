@@ -66,6 +66,12 @@ export interface IdentityTreeSidebarProps {
   refreshingAllQuotas?: boolean;
   /** Whether any real batch-refreshable quota scopes exist (accounts, harnesses, or gateways). */
   canRefreshAllQuotas?: boolean;
+  /** False while async `harnessAccounts.list` is still in flight on initial load. */
+  accountsLoaded?: boolean;
+  /** False while async `quota.list` is still in flight on initial load. */
+  quotasLoaded?: boolean;
+  /** False while async `harnesses.list` is still in flight on initial load. */
+  harnessesLoaded?: boolean;
   allTags: readonly string[];
   selection: WorkbenchSelection;
   focusSeq?: number;
@@ -136,6 +142,9 @@ export const IdentityTreeSidebar = memo(function IdentityTreeSidebar({
   gatewayQuotasById,
   refreshingAllQuotas = false,
   canRefreshAllQuotas,
+  accountsLoaded = true,
+  quotasLoaded = true,
+  harnessesLoaded = true,
   allTags,
   selection,
   focusSeq,
@@ -310,9 +319,10 @@ export const IdentityTreeSidebar = memo(function IdentityTreeSidebar({
 
   const isEmptyCatalog = loadedOnce && !loading && harnesses.length === 0 && derivedItems.length === 0;
   const suppressDuplicateEmptyToolbar = isEmptyCatalog && hasEmptyDetailActions;
+  const supplementPending = !accountsLoaded || !quotasLoaded || !harnessesLoaded;
   const hasAnyRefreshableTargets =
     canRefreshAllQuotas ?? (harnesses.length > 0 || derivedItems.length > 0 || gatewaysById.size > 0);
-  const quotaRefreshDisabled = !hasAnyRefreshableTargets;
+  const quotaRefreshDisabled = supplementPending || !hasAnyRefreshableTargets;
 
   return (
     <div className="sp-idw-sidebar" data-identity-tree-sidebar="">
@@ -362,15 +372,17 @@ export const IdentityTreeSidebar = memo(function IdentityTreeSidebar({
               disabled={quotaRefreshDisabled}
               label={tr("shared.quota.refreshAll", "刷新全部额度")}
               title={
-                quotaRefreshDisabled
-                  ? tr(
-                      "shared.quota.refreshAllDisabledHint",
-                      "暂无可刷新的账号或网关额度",
-                    )
-                  : tr(
-                      "shared.quota.refreshAllHint",
-                      "按需向支持查询的服务拉取当前账号与网关的剩余额度（不刷新左侧引擎列表）",
-                    )
+                supplementPending
+                  ? tr("shared.quota.loadingHint", "正在载入额度与账号信息…")
+                  : quotaRefreshDisabled
+                    ? tr(
+                        "shared.quota.refreshAllDisabledHint",
+                        "暂无可刷新的账号或网关额度",
+                      )
+                    : tr(
+                        "shared.quota.refreshAllHint",
+                        "按需向支持查询的服务拉取当前账号与网关的剩余额度（不刷新左侧引擎列表）",
+                      )
               }
               dataAction="refresh-all-quotas"
               onRefresh={onRefreshAllQuotas}
@@ -753,7 +765,11 @@ export const IdentityTreeSidebar = memo(function IdentityTreeSidebar({
                                         <QuotaInlineBadge
                                           mode="single"
                                           snapshot={null}
-                                          emptyLabel={tr("shared.identity.override.accountPool", "账号 · 顺序池")}
+                                          emptyLabel={
+                                            accountsLoaded
+                                              ? tr("shared.identity.override.accountPool", "账号 · 顺序池")
+                                              : tr("shared.quota.loadingShort", "额度载入中…")
+                                          }
                                           showSourceBadge
                                           sourceKind="pool"
                                           focusable={false}

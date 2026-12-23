@@ -103,14 +103,56 @@ export interface IdentityWorkbenchItem extends Omit<CoreIdentityItem, "document"
   document: Record<string, unknown>;
 }
 
+export interface IdentityCatalogHarnessSummary {
+  id: string;
+  name?: string;
+  label?: string;
+  targetId: string;
+  entryPath?: string;
+  defaultModel?: string;
+  defaultReasoningEffort?: string;
+  nativeExtensions?: boolean;
+  shareNativeAssets?: boolean;
+  userTags?: string[];
+}
+
 export interface IdentityCatalogResponse {
   identities: CoreIdentityItem[];
+  harnesses?: IdentityCatalogHarnessSummary[];
   issues: Array<{ kind?: string; file: string; message: string }>;
   tools?: IdentityToolSummary[];
   gateways?: IdentityGatewaySummary[];
+  adapterProtocols?: Record<string, GatewayProtocol[]>;
   adapterCapabilities?: Record<string, AdapterCapabilitySummary>;
   harnessCapabilities?: Record<string, AdapterCapabilitySummary>;
   toolingConfigAvailable?: boolean;
+}
+
+/**
+ * Seeds a provisional base `HarnessEntry` from `core.identities.catalog` before `harnesses.list` settles
+ * so derived identities remain grouped under their parent engine without flashing orphan states.
+ */
+export function seedHarnessEntryFromCatalog(
+  raw: IdentityCatalogHarnessSummary,
+  capabilities?: AdapterCapabilitySummary,
+): HarnessEntry {
+  return {
+    id: raw.id,
+    name: raw.name?.trim() || raw.label?.trim() || raw.id,
+    ...(raw.label ? { label: raw.label } : {}),
+    targetId: raw.targetId,
+    entryPath: raw.entryPath ?? "",
+    resolvedEntry: raw.entryPath ?? "",
+    available: true,
+    granted: true,
+    usedBy: [],
+    ...(raw.defaultModel ? { defaultModel: raw.defaultModel } : {}),
+    ...(raw.defaultReasoningEffort ? { defaultReasoningEffort: raw.defaultReasoningEffort } : {}),
+    ...(raw.nativeExtensions !== undefined ? { nativeExtensions: raw.nativeExtensions } : {}),
+    ...(raw.shareNativeAssets !== undefined ? { shareNativeAssets: raw.shareNativeAssets } : {}),
+    ...(Array.isArray(raw.userTags) ? { userTags: raw.userTags } : {}),
+    ...(capabilities ? { capabilities } : {}),
+  };
 }
 
 export type EffectiveHarnessCapabilities = Partial<HarnessCapabilities>;

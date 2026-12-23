@@ -23,6 +23,7 @@ import {
 } from "../../src/onboarding-model.js";
 import { CatalogEmblem, CatalogMarginPillar } from "./CatalogEmblems.js";
 import { CatalogOnboardingWizard } from "./CatalogOnboardingWizard.js";
+import { invokeSharedHarnessesList } from "./book-shell-perf.js";
 import {
   SHELL_SLOTS,
   isSlotComingSoon,
@@ -143,10 +144,9 @@ export function CatalogView({
   const pluginCount = pluginInventory?.plugins.filter((item) => item.source !== "available").length ?? 0;
 
   useEffect(() => {
-    if (!bridge) return;
+    if (!bridge || !active) return;
     let cancelled = false;
-    void bridge
-      .invoke<{ harnesses?: HarnessEntry[]; adapters?: HarnessAdapterSummary[] }>("harnesses.list", {})
+    void invokeSharedHarnessesList(bridge)
       .then((res) => {
         if (cancelled) return;
         setHarnessOverview({
@@ -162,7 +162,7 @@ export function CatalogView({
     return () => {
       cancelled = true;
     };
-  }, [bridge, harnessResourceCount, pluginCount, refreshKey, localRefreshTick]);
+  }, [active, bridge, harnessResourceCount, pluginCount, refreshKey, localRefreshTick]);
 
   const items = useMemo<CatalogTileItem[]>(() => {
     return SHELL_SLOTS.map((slot, index) => {

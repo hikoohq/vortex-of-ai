@@ -44,3 +44,14 @@ export interface WorkspaceActiveSession {
   recordId: string;
   cwd: string;
 }
+
+export type SessionsActiveInWorkspacesParams = {
+  workspaceIds: string[];
+  includePending?: boolean;
+};
+
+export type WorkspaceActiveSessionsByWorkspace = Record<string, WorkspaceActiveSession[]>;
+
+export interface SessionsActiveInWorkspacesResult {
+  workspaces: WorkspaceActiveSessionsByWorkspace;
+}

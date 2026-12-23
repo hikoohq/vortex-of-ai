@@ -106,6 +106,7 @@ interface OverlaySlot {
   view: WebContentsView;
   url: URL;
   loaded: boolean;
+  loading?: Promise<void>;
   pendingEvents: Array<[string, unknown]>;
 }
 
@@ -353,12 +354,21 @@ export class ShellOverlayViewsController {
     return this.getState();
   }
 
+  prepareQuickFeedback(): void {
+    if (this.isQuickFeedbackAvailable() && !this.modalSuspended) this.ensureSlot("quick-feedback");
+  }
+
+  waitForQuickFeedbackLoad(): Promise<void> | undefined {
+    return this.slots.get("quick-feedback")?.loading;
+  }
+
   setQuickFeedback(params: { open: true; session: QuickFeedbackOverlaySession } | { open: false }): ShellOverlayState {
     if (this.disposed) return this.getState();
     if (params.open) {
       if (!this.isQuickFeedbackAvailable() || this.modalSuspended || this.quickFeedbackSession) return this.getState();
       if (this.notificationOpen) this.applyNotificationOpen(false, false);
       const slot = this.ensureSlot("quick-feedback");
+      this.options.views.setOverlayView("quick-feedback", slot.view);
       this.quickFeedbackSession = params.session;
       if (slot.loaded) this.sendToSlot(slot, QUICK_FEEDBACK_OPEN_EVENT, params.session);
     } else {
@@ -785,7 +795,8 @@ export class ShellOverlayViewsController {
 
     const slot: OverlaySlot = { layer, view, url, loaded: false, pendingEvents: [] };
     this.slots.set(layer, slot);
-    views.setOverlayView(layer, view);
+    // Keep the feedback view out of the capture tree until the session opens.
+    if (layer !== "quick-feedback") views.setOverlayView(layer, view);
 
     if (layer === "notification-center") {
       contents.on("blur", () => {
@@ -818,7 +829,7 @@ export class ShellOverlayViewsController {
     });
 
     this.positionSlot(slot);
-    void contents.loadURL(url.href).then(
+    slot.loading = contents.loadURL(url.href).then(
       () => {
         if (this.slots.get(layer) !== slot || contents.isDestroyed()) return;
         slot.loaded = true;

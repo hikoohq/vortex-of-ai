@@ -6,6 +6,28 @@ import { DESKTOP_APPROVAL_SOFT_CONSTRAINT, DESKTOP_APPROVAL_STALL_CODE, formatDe
 import { createChasePlugin } from "./plugin.js";
 import { ChaseRuntime } from "./runtime.js";
 
+test("the harness capability advertises and forwards both workspace session lookups", async t => {
+  const row = { recordId: "record", cwd: "/workspace" };
+  const single = t.mock.fn(async () => [row]);
+  const batch = t.mock.fn(async () => ({ workspaces: { project: [row], missing: [] } }));
+  const module = createChasePlugin(undefined, undefined, single, undefined, undefined, undefined, batch);
+  const methods = module.manifest.capabilities?.find(({ name }) => name === "harness.runtime")?.methods;
+  assert.ok(methods);
+  assert.ok(methods.includes("sessions.activeInWorkspace"));
+  assert.ok(methods.includes("sessions.activeInWorkspaces"));
+  const plugin = await module.activate({ host: { emitEvent() {} } } as unknown as PluginContext);
+  t.after(() => plugin.dispose?.());
+  const caller = { callerKind: "plugin", callerId: "hikoo.library-of-ai" } as const;
+  const singleParams = { workspaceId: "project" };
+  const batchParams = { workspaceIds: ["project", "missing"], includePending: true };
+  const batchMethod = plugin.methods!["sessions.activeInWorkspaces"];
+  assert.throws(() => batchMethod(batchParams), { code: "FORBIDDEN" });
+  assert.deepEqual(await plugin.methods!["sessions.activeInWorkspace"](singleParams, caller), [row]);
+  assert.deepEqual(await batchMethod(batchParams, caller), { workspaces: { project: [row], missing: [] } });
+  assert.deepEqual(single.mock.calls.map(call => call.arguments), [[singleParams, caller]]);
+  assert.deepEqual(batch.mock.calls.map(call => call.arguments), [[batchParams, caller]]);
+});
+
 function desktopFixture(t: TestContext, options: { kind?: "cli" | "desktop"; dispatchOnly?: boolean } = {}) {
   const events: HarnessTurnEvent[] = [];
   const launches: HarnessSessionOptions[] = [];

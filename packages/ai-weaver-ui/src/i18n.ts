@@ -578,6 +578,11 @@ export const DEFAULT_MESSAGES: MessageBundle = {
     "zh-CN": "暂无可刷新的账号或网关额度",
     en: "No refreshable account or gateway quotas available",
   },
+  "shared.quota.loadingShort": { "zh-CN": "额度载入中…", en: "Loading quota…" },
+  "shared.quota.loadingHint": {
+    "zh-CN": "正在载入额度与账号信息…",
+    en: "Loading quota and account status…",
+  },
   "shared.quota.fullTooltip.active": { "zh-CN": "当前消耗", en: "Active" },
   "shared.harnessAccounts.refresh.unavailable": {
     "zh-CN": "暂时无法确认这个账号的登录状态，因为找不到可用的 {engine}。请先在「身份」检查安装路径，再回来点刷新。",
@@ -691,6 +696,8 @@ export const DEFAULT_MESSAGES: MessageBundle = {
   "shared.identity.loading": { "zh-CN": "正在载入身份与引擎…", en: "Loading engines and identities…" },
   "shared.identity.loadingDetail": { "zh-CN": "正在载入身份详情…", en: "Loading identity details…" },
   "shared.identity.loadingList": { "zh-CN": "正在读取身份列表…", en: "Loading identities…" },
+  "shared.identity.accountsLoading": { "zh-CN": "账号与额度加载中…", en: "Loading accounts and quota…" },
+  "shared.identity.accountsLoadingOpt": { "zh-CN": "正在加载账号…", en: "Loading accounts…" },
   "shared.identity.unnamed": { "zh-CN": "未命名身份", en: "Unnamed identity" },
   "shared.identity.none": { "zh-CN": "不绑定身份", en: "No identity bound" },
   "shared.identity.placeholder": { "zh-CN": "请选择底层身份…", en: "Choose an identity…" },

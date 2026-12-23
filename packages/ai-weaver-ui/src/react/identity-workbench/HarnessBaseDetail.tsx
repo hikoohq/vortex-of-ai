@@ -81,6 +81,8 @@ export interface HarnessBaseDetailProps {
   harness: HarnessEntry;
   /** Live quota snapshot merged from `quota.list` / `quota.changed`; falls back to `harness.quota`. */
   harnessQuota?: UnifiedQuotaSnapshot | null;
+  quotasLoaded?: boolean;
+  harnessesLoaded?: boolean;
   adapters: readonly HarnessAdapterSummary[];
   harnessCapabilities?: Readonly<Record<string, AdapterCapabilitySummary>>;
   derivedChildren: readonly IdentityWorkbenchItem[];
@@ -118,6 +120,8 @@ export { resolveDesktopLoginCardMeta };
 export function HarnessBaseDetail({
   harness,
   harnessQuota,
+  quotasLoaded = true,
+  harnessesLoaded = true,
   adapters,
   harnessCapabilities,
   derivedChildren,
@@ -265,19 +269,32 @@ export function HarnessBaseDetail({
   const nativeQuotaNode = useMemo(() => {
     void locale;
     if (!showNativeQuotaCard) return null;
+    const quotaPending = (!quotasLoaded || !harnessesLoaded) && !hasNativeQuota;
     return (
       <QuotaMetricGrid
         variant="overview"
         title={tr("shared.quota.slotTitle", "剩余额度")}
-        snapshot={hasNativeQuota ? quotaToDisplaySnapshot(resolvedQuota) : null}
-        unsupportedReason={hasNativeQuota ? undefined : "not-queried"}
+        snapshot={
+          hasNativeQuota
+            ? quotaToDisplaySnapshot(resolvedQuota)
+            : quotaPending
+              ? {
+                  state: "unknown",
+                  statusLabel: tr("shared.quota.loadingShort", "额度载入中…"),
+                  message: tr("shared.quota.loadingHint", "正在载入额度与账号信息…"),
+                }
+              : null
+        }
+        unsupportedReason={hasNativeQuota || quotaPending ? undefined : "not-queried"}
         showSourceBadge
         sourceKind="harness"
-        refreshing={nativeQuotaRefreshing}
+        refreshing={nativeQuotaRefreshing || quotaPending}
+        refreshDisabled={quotaPending}
+        refreshDisabledReason={quotaPending ? tr("shared.quota.loadingHint", "正在载入额度与账号信息…") : undefined}
         onRefresh={() => onRefreshQuota(harness)}
       />
     );
-  }, [harness, hasNativeQuota, locale, nativeQuotaRefreshing, onRefreshQuota, resolvedQuota, showNativeQuotaCard]);
+  }, [harness, harnessesLoaded, hasNativeQuota, locale, nativeQuotaRefreshing, onRefreshQuota, quotasLoaded, resolvedQuota, showNativeQuotaCard]);
 
   const loadAccounts = useCallback(async () => {
     if (!bridge || !supportsAccounts) {

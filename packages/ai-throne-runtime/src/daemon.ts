@@ -539,6 +539,7 @@ export async function startThroneDaemon(
         officialCaller,
         (results, caller) => caller.callerKind === "host" || authority.hasPrivilege(caller.callerId, "gateway")
           ? usageRecords.enrichUsage(results) : Promise.resolve(results),
+        (p, c) => openResources.activeInWorkspaces(p, c),
       ),
     );
     await installer.load(adapterLoadFailed);

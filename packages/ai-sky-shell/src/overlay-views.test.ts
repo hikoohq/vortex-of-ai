@@ -223,6 +223,37 @@ function quickFeedbackFixture(t: TestContext, load?: (url: string) => Promise<vo
   return { win, children, created, states, controller };
 }
 
+test("quick feedback preparation loads a reusable hidden view without opening a session", async t => {
+  const load = t.mock.fn(async (_url: string) => {});
+  const { win, children, created, states, controller } = quickFeedbackFixture(t, load);
+  const hostFocus = t.mock.method(win.webContents, "focus");
+  controller.setModalSuspended(true);
+  controller.prepareQuickFeedback();
+  assert.equal(created.length, 0);
+
+  controller.setModalSuspended(false);
+  controller.prepareQuickFeedback();
+  const [popup] = created;
+  assert.ok(popup);
+  const sent = t.mock.method(popup.webContents, "send");
+  controller.prepareQuickFeedback();
+  await controller.waitForQuickFeedbackLoad();
+  assert.equal(load.mock.callCount(), 1);
+  assert.deepEqual(children, []);
+  assert.equal(popup.visible, false);
+  assert.equal(popup.webContents.focused, 0);
+  assert.equal(hostFocus.mock.callCount(), 0);
+  assert.deepEqual(states, []);
+  assert.deepEqual(controller.getQuickFeedbackState(), { available: true, open: false, session: null });
+  assert.equal(sent.mock.calls.some(({ arguments: args }) => args[1] === QUICK_FEEDBACK_OPEN_EVENT), false);
+
+  controller.setQuickFeedback({ open: true, session: feedbackSession });
+  assert.deepEqual(children, [popup]);
+  assert.equal(popup.visible, true);
+  assert.equal(popup.webContents.focused, 1);
+  assert.equal(load.mock.callCount(), 1);
+});
+
 test("quick feedback uses stage bounds and retains its view across hiding, suspension and notification changes", async t => {
   const { win, children, created, controller } = quickFeedbackFixture(t);
   const hostFocus = t.mock.method(win.webContents, "focus");

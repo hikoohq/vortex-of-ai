@@ -9,6 +9,7 @@ import { remoteAdapter } from "../adapter-client.js";
 import { SessionRecords } from "../session-records.js";
 import { prepareTuiLaunch } from "../tui-launch.js";
 import { isTurnRpc } from "../turn-rpc.js";
+import { sandbox } from "./daemon-fixture.js";
 import { archive, bridgeAdapter, host, owner, setupSessions, written } from "./session-fixture.js";
 
 const outsider: RpcCallContext = { callerKind: "plugin", callerId: "unrelated.plugin" };
@@ -636,6 +637,135 @@ test("workspace discovery preserves registered records and keeps active members 
   await rename(f.workspace, join(f.root, "moved-workspace"));
   assert.deepEqual(await f.resources.activeInWorkspace({ workspaceId: locator.workspaceId }, owner),
     [{ memberId: locator.memberId, recordId: opened.recordId, cwd: f.workspace }]);
+});
+
+test("batch session lookup validates the caller and the entire request before looking up workspaces", async t => {
+  const f = await setupSessions(t);
+  const active = (params: Record<string, unknown>, caller = owner) => f.resources.activeInWorkspaces(params, caller);
+  for (const caller of [{ ...host, callerId: "" }, { ...owner, callerKind: "ui" }, { ...owner, callerKind: "member" }] as const) {
+    await assert.rejects(active({ workspaceIds: [] }, caller), denied);
+  }
+  const invalid = { code: "INVALID_ARGUMENT" };
+  for (const params of [
+    {}, { workspaceIds: "project" }, { workspaceIds: null }, { workspaceIds: new Array(1) },
+    { workspaceIds: Array(501).fill("project") }, { workspaceIds: ["project", 1] },
+    { workspaceIds: ["project", "../other"] }, { workspaceIds: ["project", "constructor", "con"] },
+    { workspaceIds: [], includePending: "true" }, { workspaceIds: [], includePending: null },
+    { workspaceIds: [], workspaceId: "project" },
+  ]) await assert.rejects(active(params), invalid);
+  assert.deepEqual(await active({ workspaceIds: [] }, host), { workspaces: {} });
+  assert.deepEqual(await active({ workspaceIds: Array(500).fill("project"), includePending: false }), { workspaces: { project: [] } });
+});
+
+test("batch session lookup preserves cwd and member ownership across aliases and broken registrations", async t => {
+  const f = await setupSessions(t);
+  Object.assign(f.adapter, { kind: "desktop" });
+  await f.confirm();
+  const member = await f.call<Opened>("sessions.openMember", locator);
+  const nested = join(f.workspace, "nested"), sibling = join(f.root, "workspace-other");
+  await Promise.all([mkdir(nested), mkdir(sibling)]);
+  const alias = join(f.root, "workspace-alias"), linkedOutside = join(f.workspace, "outside");
+  await Promise.all([symlink(f.workspace, alias), symlink(sibling, linkedOutside)]);
+  await Promise.all([
+    writeResource(f.home, "workspace", "alias", { name: "Alias", rootPath: alias }),
+    writeResource(f.home, "workspace", "other", { name: "Other", rootPath: sibling }),
+    writeResource(f.home, "workspace", "file-root", { name: "File root", rootPath: f.entryPath }),
+    writeFile(join(f.home, "workspaces", "broken.json"), "{"),
+  ]);
+  const inside = await f.call<Opened>("sessions.open", { harness: "local", cwd: join(alias, "nested") });
+  const outside = await f.call<Opened>("sessions.open", { harness: "local", cwd: linkedOutside });
+  const memberRow = { memberId: locator.memberId, recordId: member.recordId, cwd: f.workspace };
+  const insideRow = { recordId: inside.recordId, cwd: nested };
+  const outsideRow = { recordId: outside.recordId, cwd: sibling };
+  const params = { workspaceIds: ["project", "alias", "other", "broken", "missing", "file-root", "constructor", "project"] };
+
+  assert.deepEqual(await f.resources.activeInWorkspaces(params, owner), { workspaces: {
+    project: [memberRow, insideRow], alias: [insideRow], other: [outsideRow],
+    broken: [], missing: [], "file-root": [], constructor: [],
+  } });
+  for (const [workspaceId, expected] of [["project", [memberRow, insideRow]], ["alias", [insideRow]], ["other", [outsideRow]]] as const) {
+    assert.deepEqual(await f.resources.activeInWorkspace({ workspaceId }, owner), expected);
+  }
+  await assert.rejects(f.resources.activeInWorkspace({ workspaceId: "missing" }, owner), { code: "NOT_FOUND" });
+
+  await rename(f.workspace, join(f.root, "moved-workspace"));
+  assert.deepEqual(await f.resources.activeInWorkspaces({ workspaceIds: ["project", "alias", "other"] }, owner), {
+    workspaces: { project: [], alias: [], other: [outsideRow] },
+  });
+  assert.deepEqual(await f.resources.activeInWorkspace({ workspaceId: "project" }, owner), [memberRow, insideRow]);
+});
+
+test("batch session lookup includes a waiting handoff only when requested", async t => {
+  const f = await setupSessions(t);
+  Object.assign(f.adapter, { kind: "desktop" });
+  await f.confirm();
+  const previous = await f.call<Opened>("sessions.openMember", locator);
+  const openSession = f.adapter.openSession.bind(f.adapter);
+  let entered!: () => void;
+  let finish!: () => void;
+  const started = new Promise<void>(resolve => { entered = resolve; });
+  const waiting = new Promise<void>(resolve => { finish = resolve; });
+  t.mock.method(f.adapter, "openSession", async (options: Parameters<typeof openSession>[0]) => {
+    entered();
+    await waiting;
+    return openSession(options);
+  });
+  const opening = f.call<Opened>("sessions.openMember", {
+    ...locator, handoff: { previousRecordId: previous.recordId, prompt: "Continue" },
+  });
+  const workspaceIds = [locator.workspaceId];
+  const row = { memberId: locator.memberId, cwd: f.workspace };
+  const previousRow = { ...row, recordId: previous.recordId };
+  let pendingRecordId: string;
+  try {
+    await Promise.race([started, opening.then(() => assert.fail("Expected the handoff to wait for its adapter"))]);
+    for (const includePending of [undefined, false]) {
+      assert.deepEqual(await f.resources.activeInWorkspaces({ workspaceIds, includePending }, owner), {
+        workspaces: { project: [previousRow] },
+      });
+    }
+    const { workspaces } = await f.resources.activeInWorkspaces({ workspaceIds, includePending: true }, owner);
+    assert.equal(workspaces.project.length, 2);
+    pendingRecordId = workspaces.project[1].recordId;
+    assert.notEqual(previous.recordId, pendingRecordId);
+    assert.deepEqual(workspaces.project, [previousRow, { ...row, recordId: pendingRecordId }]);
+  } finally {
+    finish();
+    await opening;
+  }
+  const opened = await opening;
+  assert.equal(opened.recordId, pendingRecordId);
+  assert.deepEqual(await f.resources.activeInWorkspaces({ workspaceIds }, owner), {
+    workspaces: { project: [previousRow, { ...row, recordId: opened.recordId }] },
+  });
+  await f.call("harness.closeSession", { sessionId: opened.id });
+  assert.deepEqual(await f.resources.activeInWorkspaces({ workspaceIds, includePending: true }, owner), {
+    workspaces: { project: [previousRow] },
+  });
+});
+
+test("the daemon can replace per-workspace session RPCs with one batch capability call", async t => {
+  const f = await sandbox(t);
+  const workspaceIds = ["first", "second", "third"];
+  for (const workspaceId of workspaceIds) {
+    const rootPath = join(f.root, workspaceId);
+    await mkdir(rootPath);
+    await createWorkspace(f.home, { id: workspaceId, name: workspaceId, rootPath, repos: [] });
+  }
+  await f.start();
+  const client = await f.connect("control");
+  const calls = t.mock.method(client, "callCapability");
+  const singles = await Promise.all(workspaceIds.map(async workspaceId => [workspaceId,
+    await client.callCapability("harness.runtime", "sessions.activeInWorkspace", { workspaceId })] as const));
+  t.diagnostic(`single-workspace RPCs for ${workspaceIds.length} registered workspaces: ${calls.mock.callCount()}`);
+  const before = calls.mock.callCount();
+  assert.equal(before, workspaceIds.length);
+  const batch = await client.callCapability("harness.runtime", "sessions.activeInWorkspaces", { workspaceIds });
+  t.diagnostic(`batch workspace RPCs: ${calls.mock.callCount() - before}`);
+  assert.equal(calls.mock.callCount() - before, 1);
+  assert.deepEqual(batch, { workspaces: Object.fromEntries(singles) });
+  const cli = await f.connect("cli");
+  await assert.rejects(cli.callCapability("harness.runtime", "sessions.activeInWorkspaces", { workspaceIds }), denied);
 });
 
 test("adapter RPC binds a native ID silently and forwards history cursors and send attachments", async (t) => {

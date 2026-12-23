@@ -1,12 +1,13 @@
 import { randomUUID } from "node:crypto";
-import { realpath } from "node:fs/promises";
+import { realpath, stat } from "node:fs/promises";
 import { isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { isDeepStrictEqual } from "node:util";
 import { DETAIL_CODES, callerKey, busy, conflict, failedPrecondition, forbidden, invalidArgument, notSupported, unavailable,
   isExecutionPermissionMode, isValidAccountFingerprint, isValidHikooId, isValidQuotaBucket, normalizeModelFamilyBucket,
   type ExecutionPermissionMode, type HarnessAccountRecord, type HarnessAdapter, type HarnessCapabilities, type HarnessHistoryResult, type HarnessInstallation, type HarnessModelEndpoint,
-  type HarnessSession, type HarnessSessionOptions, type RpcCallContext, type SessionSandboxSpec, type WorkspaceActiveSession } from "@hikoo-core/ai-law-contracts";
+  type HarnessSession, type HarnessSessionOptions, type RpcCallContext, type SessionsActiveInWorkspacesResult,
+  type SessionSandboxSpec, type WorkspaceActiveSession } from "@hikoo-core/ai-law-contracts";
 import { acquireWorkspaceArtifactLock, canonicalSandboxPath, collectProviderModels, configDigest, freezeTools,
   getGatewayIngressProtocols, getProviderNativeProtocols, harnessPath, isExternalGateway, isGatewayGroup, isLiteralLoopbackHost, isProviderGateway,
   legacyPermissionIdentity, object, readCatalog, readGroup, readResource,
@@ -125,6 +126,31 @@ export class SessionPlanner {
     return [...this.active].filter(([, row]) => (row.workspaceId === workspaceId || !row.memberId && isPathWithin(root, row.cwd)) &&
       (!row.pending || params.includePending === true))
       .map(([recordId, { memberId, cwd }]) => ({ ...(memberId && { memberId }), recordId, cwd }));
+  }
+  async activeInWorkspaces(params: Record<string, unknown>, caller: RpcCallContext): Promise<SessionsActiveInWorkspacesResult> {
+    directCaller(caller); fields(params, ["workspaceIds", "includePending"]);
+    const maxWorkspaceIds = 500;
+    if (!Array.isArray(params.workspaceIds) || params.workspaceIds.length > maxWorkspaceIds)
+      throw invalidArgument(`Expected up to ${maxWorkspaceIds} workspace IDs.`);
+    if (params.includePending !== undefined && typeof params.includePending !== "boolean") throw invalidArgument("Invalid includePending.");
+    const workspaceIds = [...new Set(Array.from(params.workspaceIds, value => id(value, "workspaceId")))];
+    const activeRows = [...this.active].filter(([, row]) => !row.pending || params.includePending === true);
+    const lookup = async (workspaceId: string) => {
+      const root = await registeredWorkspace(this.services.home, workspaceId).then(async ({ rootPath }) => {
+        const canonicalRoot = await canonicalSandboxPath(rootPath);
+        return (await stat(canonicalRoot)).isDirectory() ? canonicalRoot : undefined;
+      }).catch(() => undefined);
+      const sessions = root ? activeRows
+        .filter(([, row]) => row.workspaceId === workspaceId || !row.memberId && isPathWithin(root, row.cwd))
+        .map(([recordId, { memberId, cwd }]) => ({ ...(memberId && { memberId }), recordId, cwd })) : [];
+      return [workspaceId, sessions] as const;
+    };
+    const entries: Array<readonly [string, WorkspaceActiveSession[]]> = [];
+    const batchSize = 32;
+    for (let start = 0; start < workspaceIds.length; start += batchSize) {
+      entries.push(...await Promise.all(workspaceIds.slice(start, start + batchSize).map(lookup)));
+    }
+    return { workspaces: Object.fromEntries(entries) };
   }
   async plan(params: Record<string, unknown>, caller: RpcCallContext, mode: PlanMode, replacing?: SessionPlan["release"]): Promise<SessionPlan> {
     let sandbox: SessionSandboxSpec | undefined;

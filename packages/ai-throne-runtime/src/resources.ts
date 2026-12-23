@@ -745,6 +745,7 @@ export class OpenResources {
     return this.sessions.plan(p, caller, mode);
   }
   activeInWorkspace(p: Record<string, unknown>, caller: RpcCallContext) { return this.sessions.activeInWorkspace(p, caller); }
+  activeInWorkspaces(p: Record<string, unknown>, caller: RpcCallContext) { return this.sessions.activeInWorkspaces(p, caller); }
   confirmHistoryHarness(harness: Harness) { return this.confirmSession(harness, [], true); }
 
   private discoverForRenewal(adapter: HarnessAdapter) {

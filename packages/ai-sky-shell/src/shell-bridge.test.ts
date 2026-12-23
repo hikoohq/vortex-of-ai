@@ -37,7 +37,8 @@ function setEnv(t: TestContext, key: string, value?: string) {
 async function fixture(t: TestContext, {
   withEvaluationOverlays = false,
   withQuickFeedbackOverlay = false,
-} = {}) {
+  loadQuickFeedback,
+}: { withEvaluationOverlays?: boolean; withQuickFeedbackOverlay?: boolean; loadQuickFeedback?: () => Promise<void> } = {}) {
   const temp = await mkdtemp(join(tmpdir(), "hikoo-shell-"));
   t.after(() => rm(temp, { recursive: true, force: true }));
   const root = await realpath(temp);
@@ -57,7 +58,9 @@ async function fixture(t: TestContext, {
     readonly session = session;
     readonly sent: unknown[][] = [];
     readonly edits: string[] = [];
+    captures = 0;
     async loadURL(url: string) {
+      if (loadQuickFeedback && url.endsWith("/quick-feedback.html")) await loadQuickFeedback();
       this.mainFrame.url = url;
     }
     getURL() { return this.mainFrame.url; }
@@ -66,7 +69,10 @@ async function fixture(t: TestContext, {
     copy() { this.edits.push("copy"); }
     paste() { this.edits.push("paste"); }
     focus() {}
-    async capturePage() { return { isEmpty: () => false, toDataURL: () => "data:image/png;base64,AA==" }; }
+    async capturePage() {
+      this.captures++;
+      return { isEmpty: () => false, toDataURL: () => "data:image/png;base64,AA==" };
+    }
     isDestroyed() { return false; }
     close() { this.emit("destroyed"); }
   }
@@ -876,8 +882,8 @@ test("feedbackCaptureAndOpen keeps the full-page path when quick feedback assets
   assert.equal(overridePrefill?.originPageId, "settings");
 });
 
-async function quickFeedbackFixture(t: TestContext) {
-  const f = await fixture(t, { withQuickFeedbackOverlay: true });
+async function quickFeedbackFixture(t: TestContext, loadQuickFeedback?: () => Promise<void>) {
+  const f = await fixture(t, { withQuickFeedbackOverlay: true, loadQuickFeedback });
   setEnv(t, "HIKOO_DISABLE_UPDATE_CHECK", "1");
   const main = await launchSkyShell({
     entry, electron: f.electron, throne: f.throne, userDataDir: f.root, staticRootDir: join(f.root, "ui"),
@@ -907,6 +913,43 @@ function holdCapture<Image>(t: TestContext, contents: { capturePage(): Promise<I
   t.after(finish);
   return { started, finish, mocked };
 }
+
+test("quick feedback overlaps the hidden view load with screenshot capture and encoding", async t => {
+  const timeline: Record<string, number> = {};
+  const f = await quickFeedbackFixture(t, async () => {
+    timeline.loadStart = Date.now();
+    await new Promise<void>(resolve => setTimeout(resolve, 100));
+    timeline.loadEnd = Date.now();
+  });
+  f.window.emit("ready-to-show");
+  await f.host.invoke("shell.syncHostContext", { activePageId: "catalog" });
+  assert.equal(f.createdViews.length, 0);
+  assert.equal(f.window.webContents.captures, 0);
+  assert.deepEqual(timeline, {});
+
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: 0 });
+  const capturePage = f.window.webContents.capturePage.bind(f.window.webContents);
+  t.mock.method(f.window.webContents, "capturePage", async () => {
+    timeline.captureStart = Date.now();
+    await new Promise<void>(resolve => setTimeout(resolve, 160));
+    timeline.captureEnd = Date.now();
+    const image = await capturePage();
+    return { ...image, toDataURL: () => {
+      timeline.encoded = Date.now();
+      return image.toDataURL();
+    } };
+  });
+  const opening = f.host.invoke<ShellOverlayState>("shell.overlay.setQuickFeedback", { open: true });
+  for (const delta of [0, 100, 60, 100]) {
+    t.mock.timers.tick(delta);
+    await new Promise<void>(resolve => setImmediate(resolve));
+    if (f.window.contentView.children.some(view => view.visible)) timeline.visible ??= Date.now();
+  }
+
+  t.diagnostic(`quick feedback timeline (virtual ms): ${JSON.stringify(timeline)}`);
+  assert.equal((await opening).quickFeedbackOpen, true);
+  assert.deepEqual(timeline, { loadStart: 0, captureStart: 0, loadEnd: 100, captureEnd: 160, encoded: 160, visible: 160 });
+});
 
 test("quick feedback captures the current host and embedded plugin before opening in place", async t => {
   const f = await quickFeedbackFixture(t);
@@ -980,6 +1023,141 @@ test("quick feedback discards an in-flight open after host state changes", async
       assert.equal((await opening).quickFeedbackOpen, false);
       assert.deepEqual(await f.host.invoke("shell.overlay.quickFeedbackState"), { available: true, open: false, session: null });
       assert.equal(f.window.webContents.sent.some(([, topic]) => topic === "shell.navigate"), false);
+    });
+  }
+});
+
+test("a prepared quick feedback view never flashes when its capture is invalidated", async t => {
+  const cases: Array<[string, (host: ShellHostBridge) => Promise<unknown>]> = [
+    ["close", host => host.invoke("shell.overlay.setQuickFeedback", { open: false })],
+    ["feedback page", host => host.invoke("shell.syncHostContext", { activePageId: "feedback" })],
+    ["blocking modal", async host => {
+      await host.invoke("shell.syncHostContext", { blockingModalOpen: true });
+      await host.invoke("shell.syncHostContext", { blockingModalOpen: false });
+    }],
+  ];
+  for (const [name, invalidate] of cases) {
+    await t.test(name, async t => {
+      const f = await quickFeedbackFixture(t);
+      const capture = holdCapture(t, f.window.webContents);
+      const opening = f.host.invoke<ShellOverlayState>("shell.overlay.setQuickFeedback", { open: true });
+      await capture.started;
+      const popup = f.popupView();
+      const visibility = t.mock.method(popup, "setVisible");
+      assert.equal(popup.visible, false);
+      await invalidate(f.host);
+      capture.finish();
+
+      assert.equal((await opening).quickFeedbackOpen, false);
+      assert.deepEqual(await f.host.invoke("shell.overlay.quickFeedbackState"), { available: true, open: false, session: null });
+      assert.equal(f.window.contentView.children.includes(popup), false);
+      assert.equal(visibility.mock.calls.some(({ arguments: [shown] }) => shown), false);
+      assert.equal(popup.webContents.sent.some(([, topic]) => topic === QUICK_FEEDBACK_OPEN_EVENT), false);
+    });
+  }
+});
+
+test("closing the host window disposes a prepared view during capture", async t => {
+  const f = await quickFeedbackFixture(t);
+  const capture = holdCapture(t, f.window.webContents);
+  const opening = f.host.invoke<ShellOverlayState>("shell.overlay.setQuickFeedback", { open: true });
+  await capture.started;
+  const popup = f.popupView();
+  const close = t.mock.method(popup.webContents, "close");
+  assert.equal(popup.visible, false);
+  await f.main.close();
+  t.mock.method(f.window, "isDestroyed", () => true);
+  capture.finish();
+
+  assert.equal((await opening).quickFeedbackOpen, false);
+  assert.equal(close.mock.callCount(), 1);
+  assert.equal(f.window.contentView.children.includes(popup), false);
+  assert.equal(popup.webContents.sent.some(([, topic]) => topic === QUICK_FEEDBACK_OPEN_EVENT), false);
+});
+
+test("retrying an open reuses a pending load and publishes only the new feedback session", async t => {
+  let finishLoad!: () => void;
+  const f = await quickFeedbackFixture(t, () => new Promise<void>(resolve => { finishLoad = resolve; }));
+  const first = f.host.invoke<ShellOverlayState>("shell.overlay.setQuickFeedback", { open: true, capture: false });
+  await new Promise<void>(resolve => setImmediate(resolve));
+  const popup = f.popupView();
+  await f.host.invoke("shell.overlay.setQuickFeedback", { open: false });
+  const second = f.host.invoke<ShellOverlayState>("shell.overlay.setQuickFeedback", {
+    open: true, capture: false, originPageId: "settings",
+  });
+  finishLoad();
+
+  assert.equal((await first).quickFeedbackOpen, false);
+  assert.equal((await second).quickFeedbackOpen, true);
+  assert.equal(f.createdViews.length, 1);
+  const { session } = await f.host.invoke<QuickFeedbackOverlayState>("shell.overlay.quickFeedbackState");
+  assert.ok(session);
+  assert.equal(session.seq, 1);
+  assert.equal(session.originPageId, "settings");
+  assert.deepEqual(popup.webContents.sent.filter(([, topic]) => topic === QUICK_FEEDBACK_OPEN_EVENT),
+    [[SKY_IPC.EVENT, QUICK_FEEDBACK_OPEN_EVENT, session]]);
+});
+
+test("quick feedback opens in place with a degraded capture at 800 ms", async t => {
+  const f = await quickFeedbackFixture(t);
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: 0 });
+  const capture = holdCapture(t, f.window.webContents);
+  let returnedAt: number | undefined;
+  const opening = f.host.invoke<ShellOverlayState>("shell.overlay.setQuickFeedback", { open: true }).then(state => {
+    returnedAt = Date.now();
+    return state;
+  });
+  await capture.started;
+  const popup = f.popupView();
+  t.mock.timers.tick(799);
+  await new Promise<void>(resolve => setImmediate(resolve));
+  assert.equal(returnedAt, undefined);
+  assert.equal(popup.visible, false);
+
+  t.mock.timers.tick(1);
+  await new Promise<void>(resolve => setImmediate(resolve));
+  t.diagnostic(`quick feedback timeout fallback visible at ${returnedAt} virtual ms`);
+  assert.equal(returnedAt, 800);
+  assert.equal((await opening).quickFeedbackOpen, true);
+  assert.equal(popup.visible, true);
+  const { session } = await f.host.invoke<QuickFeedbackOverlayState>("shell.overlay.quickFeedbackState");
+  assert.ok(session);
+  assert.equal(session.capture.degraded, true);
+  assert.equal(session.capture.shell, null);
+  assert.equal(session.capture.embedded, null);
+  assert.equal(f.window.webContents.sent.some(([, topic]) => topic === "shell.navigate"), false);
+  assert.deepEqual(popup.webContents.sent.find(([, topic]) => topic === QUICK_FEEDBACK_OPEN_EVENT),
+    [SKY_IPC.EVENT, QUICK_FEEDBACK_OPEN_EVENT, session]);
+});
+
+test("the quick feedback open RPC reports unavailable if the view load fails", async t => {
+  for (const order of ["while capturing", "after capturing"]) {
+    await t.test(order, async t => {
+      let failLoad!: () => void;
+      const f = await quickFeedbackFixture(t, () => new Promise((_resolve, reject) => {
+        failLoad = () => reject(new Error("quick feedback load failed"));
+      }));
+      const capture = holdCapture(t, f.window.webContents);
+      const opening = f.host.invoke<ShellOverlayState>("shell.overlay.setQuickFeedback", { open: true });
+      await capture.started;
+      const popup = f.popupView();
+      const visibility = t.mock.method(popup, "setVisible");
+      if (order === "after capturing") {
+        capture.finish();
+        await new Promise<void>(resolve => setImmediate(resolve));
+        assert.deepEqual(await f.host.invoke("shell.overlay.quickFeedbackState"), { available: true, open: false, session: null });
+      }
+      failLoad();
+      await new Promise<void>(resolve => setImmediate(resolve));
+      capture.finish();
+
+      const result = await opening;
+      assert.equal(result.quickFeedbackAvailable, false);
+      assert.equal(result.quickFeedbackOpen, false);
+      assert.deepEqual(await f.host.invoke("shell.overlay.quickFeedbackState"), { available: false, open: false, session: null });
+      assert.equal(f.window.contentView.children.includes(popup), false);
+      assert.equal(visibility.mock.calls.some(({ arguments: [shown] }) => shown), false);
+      assert.equal(popup.webContents.sent.some(([, topic]) => topic === QUICK_FEEDBACK_OPEN_EVENT), false);
     });
   }
 });

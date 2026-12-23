@@ -173,6 +173,9 @@ export interface IdentityDerivedDetailProps {
   accountsById: ReadonlyMap<string, HarnessAccountSummary>;
   harnessQuotasById: ReadonlyMap<string, UnifiedQuotaSnapshot>;
   gatewayQuotasById?: ReadonlyMap<string, UnifiedQuotaSnapshot>;
+  accountsLoaded?: boolean;
+  quotasLoaded?: boolean;
+  harnessesLoaded?: boolean;
   allTags: readonly string[];
   isMobile: boolean;
   requestedSubTab?: { seq: number; tab: DerivedSubTab; identityId?: string } | null;
@@ -229,6 +232,9 @@ export const IdentityDerivedDetail = memo(function IdentityDerivedDetail({
   accountsById,
   harnessQuotasById,
   gatewayQuotasById,
+  accountsLoaded = true,
+  quotasLoaded = true,
+  harnessesLoaded = true,
   allTags,
   isMobile,
   requestedSubTab,
@@ -781,16 +787,18 @@ export const IdentityDerivedDetail = memo(function IdentityDerivedDetail({
 
   const supplyDiag = useMemo(
     () =>
-      evaluateIdentitySupplyDiagnostics(
-        draft,
-        harnesses,
-        adaptersByTarget,
-        gatewaysById,
-        accountsById,
-        accounts,
-        harnessCapabilities,
-      ),
-    [accounts, accountsById, adaptersByTarget, draft, gatewaysById, harnessCapabilities, harnesses],
+      draft.supplyMode === "account" && !accountsLoaded
+        ? null
+        : evaluateIdentitySupplyDiagnostics(
+            draft,
+            harnesses,
+            adaptersByTarget,
+            gatewaysById,
+            accountsById,
+            accounts,
+            harnessCapabilities,
+          ),
+    [accounts, accountsById, accountsLoaded, adaptersByTarget, draft, gatewaysById, harnessCapabilities, harnesses],
   );
 
   const showSubmitErrors = creating ? createSubmitted : basicSubmitted;
@@ -1123,13 +1131,15 @@ export const IdentityDerivedDetail = memo(function IdentityDerivedDetail({
     if (currentId && !opts.some((o) => o.value === currentId)) {
       opts.push({
         value: currentId,
-        label: isNativeHarnessAccountId(currentId)
-          ? nativeHarnessAccountSlotLabel()
-          : tr("shared.identity.missingAccountOpt", "已删除账号"),
+        label: !accountsLoaded
+          ? tr("shared.identity.accountsLoadingOpt", "正在加载账号…")
+          : isNativeHarnessAccountId(currentId)
+            ? nativeHarnessAccountSlotLabel()
+            : tr("shared.identity.missingAccountOpt", "已删除账号"),
       });
     }
     return opts;
-  }, [draft.accountId, locale, targetAccounts]);
+  }, [accountsLoaded, draft.accountId, locale, targetAccounts]);
 
   const gatewayOptions = useMemo<SelectOptionItem[]>(() => {
     void locale;
@@ -1301,6 +1311,25 @@ export const IdentityDerivedDetail = memo(function IdentityDerivedDetail({
   const quotaOverviewNode = useMemo(() => {
     void locale;
     if (isAccountPoolMode && matchedHarness) {
+      if (!accountsLoaded) {
+        return (
+          <QuotaMetricGrid
+            variant="overview"
+            title={tr("shared.identity.accountPoolQuotaEmptyTitle", "账号顺序池额度")}
+            snapshot={{
+              state: "unknown",
+              statusLabel: tr("shared.quota.loadingShort", "额度载入中…"),
+              message: tr("shared.quota.loadingHint", "正在载入额度与账号信息…"),
+            }}
+            showSourceBadge
+            sourceKind="pool"
+            canRefresh={false}
+            refreshing
+            refreshDisabled
+            onSwitchGateway={gateways.length > 0 ? focusGatewaySelector : undefined}
+          />
+        );
+      }
       const poolActive = accountPoolView?.activeAccount ?? null;
       const poolRefreshing = busyKey === `quota:pool:${matchedHarness.targetId}`;
       const canRefreshPool = Boolean(onRefreshAccountPool && accountPoolView && accountPoolView.orderedAccounts.length > 0);
@@ -1464,6 +1493,34 @@ export const IdentityDerivedDetail = memo(function IdentityDerivedDetail({
     }
 
     if (!effectiveQuotaScope || (!effectiveQuotaVisible && !canQueryEffectiveQuota)) return null;
+    const scopePending =
+      effectiveQuotaScope.scope === "account"
+        ? !accountsLoaded
+        : !quotasLoaded || (effectiveQuotaScope.scope === "harness" && !harnessesLoaded);
+    if (scopePending && !effectiveQuotaVisible) {
+      return (
+        <QuotaMetricGrid
+          variant="overview"
+          title={tr("shared.quota.slotTitle", "剩余额度")}
+          snapshot={{
+            state: "unknown",
+            statusLabel: tr("shared.quota.loadingShort", "额度载入中…"),
+            message: tr("shared.quota.loadingHint", "正在载入额度与账号信息…"),
+          }}
+          showSourceBadge
+          sourceKind={
+            effectiveQuotaScope.scope === "account" && selectedAccount?.isNative === true
+              ? "harness"
+              : effectiveQuotaScope.scope
+          }
+          canRefresh={Boolean(onRefreshQuotaScope && canQueryEffectiveQuota)}
+          refreshing
+          refreshDisabled
+          refreshDisabledReason={tr("shared.quota.loadingHint", "正在载入额度与账号信息…")}
+          onSwitchGateway={gateways.length > 0 ? focusGatewaySelector : undefined}
+        />
+      );
+    }
     const refreshing = busyKey === `quota:${effectiveQuotaScope.scope}:${effectiveQuotaScope.id}`;
     const displaySnap =
       effectiveQuotaScope.scope === "account" && selectedAccount
@@ -1503,6 +1560,7 @@ export const IdentityDerivedDetail = memo(function IdentityDerivedDetail({
     );
   }, [
     accountPoolView,
+    accountsLoaded,
     busyKey,
     canQueryEffectiveQuota,
     effectiveQuota,
@@ -1511,6 +1569,7 @@ export const IdentityDerivedDetail = memo(function IdentityDerivedDetail({
     effectiveQuotaVisible,
     focusGatewaySelector,
     gateways.length,
+    harnessesLoaded,
     isAccountPoolMode,
     locale,
     matchedHarness,
@@ -1518,6 +1577,7 @@ export const IdentityDerivedDetail = memo(function IdentityDerivedDetail({
     onRefreshAccountPool,
     onRefreshQuotaScope,
     poolNowMs,
+    quotasLoaded,
     selectedAccount,
   ]);
   const identityId = selected?.ref.identity ?? draft.id;
@@ -1740,7 +1800,11 @@ export const IdentityDerivedDetail = memo(function IdentityDerivedDetail({
                 <div className="sp-idw-pool-card" data-identity-account-pool="">
                   <div className="sp-idw-pool-card-top">
                     <div className="sp-idw-pool-card-info">
-                      {accountPoolView && accountPoolView.activeAccount ? (
+                      {!accountsLoaded ? (
+                        <StatusBadge tone="info">
+                          {tr("shared.identity.accountsLoading", "账号与额度加载中…")}
+                        </StatusBadge>
+                      ) : accountPoolView && accountPoolView.activeAccount ? (
                         <StatusBadge tone={accountPoolView.decision.fallbackUsed ? "waiting" : "ok"}>
                           {tr("shared.identity.accountPoolWinner", "当前池生效：#{rank} {name}", {
                             rank: accountPoolView.activeAccount.rank || 1,
@@ -1767,7 +1831,7 @@ export const IdentityDerivedDetail = memo(function IdentityDerivedDetail({
                             : tr("shared.identity.accountPoolUnavailableBadge", "顺序池暂无可用账号")}
                         </StatusBadge>
                       ) : null}
-                      {accountPoolView && (
+                      {accountsLoaded && accountPoolView && (
                         <QuotaInlineBadge
                           mode="pool"
                           items={accountPoolView.inlineItems}
@@ -1782,7 +1846,7 @@ export const IdentityDerivedDetail = memo(function IdentityDerivedDetail({
                       )}
                     </div>
                     <div className="sp-idw-pool-card-actions">
-                      {matchedHarness && onRefreshAccountPool && accountPoolView && accountPoolView.orderedAccounts.length > 0 && (
+                      {matchedHarness && onRefreshAccountPool && accountsLoaded && accountPoolView && accountPoolView.orderedAccounts.length > 0 && (
                         <Button
                           size="small"
                           busy={busyKey === `quota:pool:${matchedHarness.targetId}`}
@@ -1847,8 +1911,12 @@ export const IdentityDerivedDetail = memo(function IdentityDerivedDetail({
                         ariaDescribedBy={`${idPrefix}-account-msg`}
                         options={accountOptions}
                         value={draft.accountId}
-                        placeholder={tr("shared.identity.selectAccountPh", "选择一个已登录的官方账号…")}
-                        disabled={!matchedHarness || !supportsAccounts}
+                        placeholder={
+                          accountsLoaded
+                            ? tr("shared.identity.selectAccountPh", "选择一个已登录的官方账号…")
+                            : tr("shared.identity.accountsLoadingOpt", "正在加载账号…")
+                        }
+                        disabled={!matchedHarness || !supportsAccounts || !accountsLoaded}
                         onChange={(accountId) =>
                           onDraftChange((prev) => ({
                             ...prev,

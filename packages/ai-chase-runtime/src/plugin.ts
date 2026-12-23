@@ -13,6 +13,7 @@ import {
   type HarnessSessionStatus,
   type PluginModule,
   type RpcCallContext,
+  type SessionsActiveInWorkspacesResult,
   type SessionsHistoryResult,
   type SessionsListRecordsResult,
   type WorkspaceActiveSession,
@@ -59,7 +60,7 @@ const methods = [
   "interrupt",
   "closeSession",
 ].map((m) => "harness." + m);
-methods.push("sessions.open", "sessions.openMember", "sessions.resume", "sessions.activeInWorkspace",
+methods.push("sessions.open", "sessions.openMember", "sessions.resume", "sessions.activeInWorkspace", "sessions.activeInWorkspaces",
   "sessions.listRecords", "sessions.history", "sessions.nativeCandidates");
 export function createChasePlugin(runtime?: ChaseRuntime, plan?: SessionPlanner,
   activeInWorkspace?: (params: Record<string, unknown>, caller: RpcCallContext) => Promise<WorkspaceActiveSession[]>,
@@ -71,6 +72,7 @@ export function createChasePlugin(runtime?: ChaseRuntime, plan?: SessionPlanner,
   canProbe: (caller: RpcCallContext) => boolean = (c) => c.callerKind === "host",
   enrichUsage?: (results: Awaited<ReturnType<ChaseRuntime["readUsage"]>>, caller: RpcCallContext) =>
     Promise<Awaited<ReturnType<ChaseRuntime["readUsage"]>>>,
+  activeInWorkspaces?: (params: Record<string, unknown>, caller: RpcCallContext) => Promise<SessionsActiveInWorkspacesResult>,
 ): PluginModule {
   return {
     manifest: {
@@ -172,6 +174,11 @@ export function createChasePlugin(runtime?: ChaseRuntime, plan?: SessionPlanner,
             caller(c);
             if (!activeInWorkspace) throw notSupported("Workspace session lookup is unavailable.");
             return activeInWorkspace(p, c!);
+          },
+          "sessions.activeInWorkspaces": (p, c) => {
+            caller(c);
+            if (!activeInWorkspaces) throw notSupported("Workspace session lookup is unavailable.");
+            return activeInWorkspaces(p, c!);
           },
           "sessions.nativeCandidates": (p, c) => {
             caller(c);
