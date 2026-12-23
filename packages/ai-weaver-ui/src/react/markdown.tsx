@@ -1,12 +1,14 @@
 import { memo, useEffect, useLayoutEffect, useRef, type MouseEvent } from "react";
 import {
   copyTextToClipboard,
-  renderMarkdownToFragment,
+  normalizeMarkdownText,
+  renderMarkdownTail,
   setCodeCopyButtonState,
   type FileLinkTarget,
   type RenderMarkdownOptions,
 } from "../markdown.js";
 import { useUiBridge, useUiLocale } from "./bridge.js";
+import { patchChildren } from "./patch-nodes.js";
 
 export interface MarkdownContentProps {
   text: string;
@@ -22,23 +24,8 @@ function isHttpLink(href: string): boolean {
   return /^https?:/i.test(href);
 }
 
-function isSameMarkdownBlock(existing: Node, next: Node): boolean {
-  if (existing.isEqualNode(next)) return true;
-  if (
-    existing instanceof HTMLElement &&
-    next instanceof HTMLElement &&
-    existing.classList.contains("md-code-block") &&
-    next.classList.contains("md-code-block") &&
-    existing.querySelector("button[data-md-copy-code][data-copy-state]")
-  ) {
-    const prevLang = existing.querySelector(".md-code-lang")?.textContent ?? "";
-    const nextLang = next.querySelector(".md-code-lang")?.textContent ?? "";
-    const prevCode = existing.querySelector("pre > code")?.textContent ?? "";
-    const nextCode = next.querySelector("pre > code")?.textContent ?? "";
-    return prevLang === nextLang && prevCode === nextCode;
-  }
-  return false;
-}
+/** Leading text that is already on screen and final, with the number of nodes it produced. */
+const NOTHING_SETTLED = { text: "", nodes: 0 };
 
 export const MarkdownContent = memo(function MarkdownContent({
   text,
@@ -52,6 +39,7 @@ export const MarkdownContent = memo(function MarkdownContent({
   const bridge = useUiBridge();
   const locale = useUiLocale();
   const hostRef = useRef<HTMLDivElement | null>(null);
+  const settledRef = useRef(NOTHING_SETTLED);
   const copyTimersRef = useRef<Map<HTMLButtonElement, number>>(new Map());
   const onDocLinkRef = useRef(onDocLink);
   onDocLinkRef.current = onDocLink;
@@ -74,53 +62,26 @@ export const MarkdownContent = memo(function MarkdownContent({
     };
   }, []);
 
+  // Anything but the text itself can change every block.
+  useLayoutEffect(() => {
+    settledRef.current = NOTHING_SETTLED;
+  }, [locale, hasDocLink, hasFileLink, appendText]);
+
   useLayoutEffect(() => {
     const el = hostRef.current;
     if (!el) return;
-    const nextNodes = Array.from(
-      renderMarkdownToFragment(text, {
-        docLinks: hasDocLink,
-        fileLinks: hasFileLink,
-        appendText,
-      }).childNodes,
-    );
-    if (el.childNodes.length === 0) {
-      el.append(...nextNodes);
-      return;
-    }
-
-    const existing = el.childNodes;
-    let prefix = 0;
-    while (
-      prefix < existing.length &&
-      prefix < nextNodes.length &&
-      isSameMarkdownBlock(existing[prefix], nextNodes[prefix])
-    ) {
-      prefix += 1;
-    }
-    if (prefix === existing.length && prefix === nextNodes.length) {
-      return;
-    }
-
-    const prevScroll = Array.from(
-      el.querySelectorAll<HTMLElement>(".md-pre, .md-table-wrap"),
-      (node) => node.scrollLeft,
-    );
-    while (el.childNodes.length > prefix) {
-      el.removeChild(el.lastChild!);
-    }
-    if (prefix < nextNodes.length) {
-      el.append(...nextNodes.slice(prefix));
-    }
-    if (prevScroll.some((left) => left > 0)) {
-      const nextScrollables = el.querySelectorAll<HTMLElement>(".md-pre, .md-table-wrap");
-      const count = Math.min(prevScroll.length, nextScrollables.length);
-      for (let i = 0; i < count; i++) {
-        if (prevScroll[i] > 0 && nextScrollables[i].scrollLeft !== prevScroll[i]) {
-          nextScrollables[i].scrollLeft = prevScroll[i];
-        }
-      }
-    }
+    const source = normalizeMarkdownText(text);
+    const settled = source.startsWith(settledRef.current.text) ? settledRef.current : NOTHING_SETTLED;
+    const tail = renderMarkdownTail(source.slice(settled.text.length), {
+      docLinks: hasDocLink,
+      fileLinks: hasFileLink,
+      appendText,
+    });
+    patchChildren(el, settled.nodes, Array.from(tail.fragment.childNodes));
+    settledRef.current = {
+      text: source.slice(0, settled.text.length + tail.settledChars),
+      nodes: settled.nodes + tail.settledNodes,
+    };
   }, [text, locale, hasDocLink, hasFileLink, appendText]);
 
   const handleClick = (event: MouseEvent<HTMLDivElement>) => {
