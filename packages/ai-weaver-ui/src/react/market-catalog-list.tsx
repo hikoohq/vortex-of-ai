@@ -8,7 +8,7 @@ import { formatMarketCategoryLabel } from "./dual-tag-fields.js";
 import { FilterBar } from "./filter-bar.js";
 import { ListDetailLayout, type ListDetailMode } from "./layout.js";
 import { TagBookmarkBar, buildTagBookmarkOptions } from "./tag-bookmark-bar.js";
-import { WorkbenchList } from "./workbench-list.js";
+import { WorkbenchList, type WorkbenchCardProps } from "./workbench-list.js";
 import { EMPTY_FILTER_STATE, hasActiveFilters, type FilterState } from "./workbench-model.js";
 import {
   MARKET_BOOKMARKS_EVENT,
@@ -144,6 +144,39 @@ export function MarketCatalogList<T extends MarketCatalogRow>({
       onOpen(item);
     }
   }, [busy, onOpen]);
+  /** Stable while only the selection changes, so the list keeps its drawn cards. */
+  const card = useCallback((item: T): WorkbenchCardProps => {
+    const avatarSrc = item.card_profile?.avatar && resolveAvatarSrc(item.card_profile.avatar) ? item.card_profile.avatar : undefined;
+    const leading = item.type === "secretary_template" || item.type === "identity_template"
+      ? <AvatarBadge src={avatarSrc} name={item.name} tone={item.type === "secretary_template" ? "gold" : "seal"} />
+      : undefined;
+    const cardTags = [
+      ...(bookmarks[item.id] ?? []),
+      ...(item.categories ?? []).map(formatMarketCategoryLabel),
+      ...(item.tags ?? []).map(t => formatMarketTagLabel(t, en)),
+    ];
+    return {
+      title: item.name,
+      leading,
+      status: item.local_status === "updatable" ? { tone: "waiting", label: en ? "Update available" : "可更新" }
+        : item.local_status === "installed" ? { tone: "ok", label: item.local_copies && item.local_copies > 1 ? (en ? `Installed (${item.local_copies})` : `已安装 (${item.local_copies})`) : (en ? "Installed" : "已安装") } : undefined,
+      meta: <>{marketTypeName(item.type, en)} · v{item.version}
+        {item.revocation && <span className="market-card-notice" data-severity={item.revocation.severity}>
+          <MarketReleaseNotice {...item.revocation} en={en}/>
+        </span>}</>,
+      summary: item.summary,
+      showCompactSummary,
+      composition: cardComposition?.(item, en) ?? renderSecretarySoulCard(item, en),
+      tags: [...new Set(cardTags)].filter(Boolean),
+      badge: item.source === "official" ? (en ? "Official" : "官方") : (en ? "Community" : "社区"),
+      metrics: [{ label: en ? "Maintainer" : "维护者", value: item.owner_github || item.source }],
+      footer: (
+        <Button size="small" variant="quiet" data-action="market-preview" disabled={busy} onClick={() => handleOpen(item)}>
+          {en ? "Preview" : "预览详情"}
+        </Button>
+      ),
+    };
+  }, [bookmarks, busy, cardComposition, en, handleOpen, showCompactSummary]);
   const clearFilters = useCallback(() => {
     setFilter(EMPTY_FILTER_STATE);
     setActiveBookmarkTags([]);
@@ -228,38 +261,7 @@ export function MarketCatalogList<T extends MarketCatalogRow>({
         {hasError && items.length > 0 && <ActionableErrorNotice error={error} onRetry={onRefresh} className="sp-market-error" />}
         <WorkbenchList items={items} getKey={item => item.id} selectedKey={selectedId} density={density}
           ariaLabel={en ? "Market resources" : "市场资源"} onOpen={handleOpen}
-          card={item => {
-            const avatarSrc = item.card_profile?.avatar && resolveAvatarSrc(item.card_profile.avatar) ? item.card_profile.avatar : undefined;
-            const leading = item.type === "secretary_template" || item.type === "identity_template"
-              ? <AvatarBadge src={avatarSrc} name={item.name} tone={item.type === "secretary_template" ? "gold" : "seal"} />
-              : undefined;
-            const cardTags = [
-              ...(bookmarks[item.id] ?? []),
-              ...(item.categories ?? []).map(formatMarketCategoryLabel),
-              ...(item.tags ?? []).map(t => formatMarketTagLabel(t, en)),
-            ];
-            return {
-              title: item.name,
-              leading,
-              status: item.local_status === "updatable" ? { tone: "waiting", label: en ? "Update available" : "可更新" }
-                : item.local_status === "installed" ? { tone: "ok", label: item.local_copies && item.local_copies > 1 ? (en ? `Installed (${item.local_copies})` : `已安装 (${item.local_copies})`) : (en ? "Installed" : "已安装") } : undefined,
-              meta: <>{marketTypeName(item.type, en)} · v{item.version}
-                {item.revocation && <span className="market-card-notice" data-severity={item.revocation.severity}>
-                  <MarketReleaseNotice {...item.revocation} en={en}/>
-                </span>}</>,
-              summary: item.summary,
-              showCompactSummary,
-              composition: cardComposition?.(item, en) ?? renderSecretarySoulCard(item, en),
-              tags: [...new Set(cardTags)].filter(Boolean),
-              badge: item.source === "official" ? (en ? "Official" : "官方") : (en ? "Community" : "社区"),
-              metrics: [{ label: en ? "Maintainer" : "维护者", value: item.owner_github || item.source }],
-              footer: (
-                <Button size="small" variant="quiet" data-action="market-preview" disabled={busy} onClick={() => handleOpen(item)}>
-                  {en ? "Preview" : "预览详情"}
-                </Button>
-              ),
-            };
-          }}
+          card={card}
           empty={hasError ? <ActionableErrorNotice error={error} onRetry={onRefresh} className="sp-market-error" /> : (
             <EmptyState center title={emptyTitle} actions={filtering ? (
               <Button onClick={clearFilters}>{en ? "Clear filters" : "清除筛选"}</Button>
