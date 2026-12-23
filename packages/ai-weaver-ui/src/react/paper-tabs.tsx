@@ -1,4 +1,5 @@
 import {
+  memo,
   useCallback,
   useEffect,
   useId,
@@ -53,6 +54,18 @@ export interface PaperTabsProps {
   /** Optional trailing controls rendered outside `role="tablist"` on the right (M7-6). */
   trailing?: ReactNode;
 }
+
+/**
+ * Every panel stays mounted, so a hidden one would redraw with each update of its page.
+ * It keeps its last drawing instead and catches up in the render that shows it; its own
+ * state, events and contexts keep working, and leaving a tab still delivers that render.
+ */
+const TabPanelContent = memo(
+  function TabPanelContent({ active, children }: { active: boolean; children: ReactNode }) {
+    return <SurfaceScopeProvider active={active}>{children}</SurfaceScopeProvider>;
+  },
+  (prev, next) => !prev.active && !next.active,
+);
 
 /** The host surface of this page; follows `#embedded` hash changes. */
 export function useHostSurface(override?: HostSurface): HostSurface {
@@ -334,7 +347,7 @@ export function PaperTabs({
             className="paper-tabpanel"
             hidden={!isCurrent}
           >
-            <SurfaceScopeProvider active={isCurrent}>{tab.content}</SurfaceScopeProvider>
+            <TabPanelContent active={isCurrent}>{tab.content}</TabPanelContent>
           </div>
         );
       })}

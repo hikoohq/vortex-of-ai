@@ -30,7 +30,10 @@ export type WorkbenchCardProps = Omit<
 export interface WorkbenchListProps<T> {
   items: readonly T[];
   getKey: (item: T) => string;
-  /** Maps an item to its card. Selection, flip and open are handled here. */
+  /**
+   * Maps an item to its card. Selection, flip and open are handled here.
+   * With a stable function (`useCallback`) built cards are reused until it or `items` changes.
+   */
   card: (item: T) => WorkbenchCardProps;
   selectedKey?: string | null;
   onOpen?: (item: T) => void;
@@ -133,7 +136,8 @@ export function WorkbenchList<T>({
   role,
   className = "",
 }: WorkbenchListProps<T>) {
-  useUiLocale();
+  const locale = useUiLocale();
+  const cards = useMemo(() => items.map((item) => card(item)), [items, card, locale]);
   const contextMode = useListDetailMode();
   const mode = modeProp ?? contextMode ?? "split";
   const grid = mode === "list";
@@ -280,13 +284,12 @@ export function WorkbenchList<T>({
               {draft}
             </div>
           )}
-          {items.map((item, index) => {
-            const key = keys[index];
+          {keys.map((key, index) => {
             return (
               <WorkbenchCell
                 key={key}
                 cardKey={key}
-                card={card(item)}
+                card={cards[index]}
                 density={density}
                 selected={!grid && key === selectedKey}
                 flipped={flipped === key}

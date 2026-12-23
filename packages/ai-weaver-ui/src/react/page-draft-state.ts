@@ -1,4 +1,4 @@
-import { isValidElement } from "react";
+import type { ReactElement } from "react";
 
 export interface ToastSaveBarLike {
   readonly isConnected?: boolean;
@@ -70,6 +70,11 @@ export function stepTwoClickConfirm(
   return { nextArmed: action, execute: null };
 }
 
+/** Recognises rendered elements without loading React into this pure module. */
+function isElement(value: unknown): value is ReactElement {
+  return typeof value === "object" && value !== null && "$$typeof" in value;
+}
+
 /** Structural equality for page draft slices (primitives, arrays, Date, Set, Map, plain objects) and rendered elements. */
 export function deepEqualSlice(a: unknown, b: unknown): boolean {
   if (Object.is(a, b)) return true;
@@ -94,9 +99,9 @@ export function deepEqualSlice(a: unknown, b: unknown): boolean {
     for (let i = 0; i < a.length; i += 1) if (!deepEqualSlice(a[i], b[i])) return false;
     return true;
   }
-  if (isValidElement(a) || isValidElement(b)) {
+  if (isElement(a) || isElement(b)) {
     // Development builds also hang their owner on an element, so only what it draws is compared.
-    return isValidElement(a) && isValidElement(b) && a.type === b.type && a.key === b.key &&
+    return isElement(a) && isElement(b) && a.type === b.type && a.key === b.key &&
       deepEqualSlice(a.props, b.props);
   }
   const objA = a as Record<string, unknown>;

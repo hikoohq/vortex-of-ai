@@ -3,6 +3,8 @@ import { describe, it } from "node:test";
 import { act } from "react";
 import { createRoot } from "react-dom/client";
 import { deepEqualSlice } from "./page-draft-state.js";
+import { PaperTabs } from "./paper-tabs.js";
+import { useSurfaceScopeActive } from "./surface-scope.js";
 import { WorkbenchList } from "./workbench-list.js";
 
 class FakeNode {
@@ -39,6 +41,7 @@ class FakeNode {
 class FakeElement extends FakeNode {
   namespaceURI = "http://www.w3.org/1999/xhtml";
   offsetHeight = 120;
+  dataset: Record<string, string> = {};
   attributes = new Map<string, string>();
   properties = new Map<string, string>();
   style = { setProperty: (name: string, value: string) => { this.properties.set(name, value); } };
@@ -51,6 +54,8 @@ class FakeElement extends FakeNode {
       ? [...(child.attributes.get("class")?.split(" ").includes(selector.slice(1)) ? [child] : []), ...child.querySelectorAll(selector)]
       : []);
   }
+  /** Lookups for measuring; nothing here has a size to animate. */
+  querySelector(): null { return null; }
 }
 
 class FakeDocument extends FakeNode {
@@ -65,7 +70,7 @@ class FakeDocument extends FakeNode {
   }
 }
 
-async function withList(run: (host: FakeElement, render: (node: React.ReactNode) => Promise<void>) => Promise<void>) {
+async function withHost(run: (host: FakeElement, render: (node: React.ReactNode) => Promise<void>) => Promise<void>) {
   const doc = new FakeDocument();
   class FakeIFrame extends FakeElement {}
   const win = { document: doc, Node: FakeNode, Element: FakeElement, HTMLElement: FakeElement, HTMLIFrameElement: FakeIFrame, addEventListener() {}, removeEventListener() {} };
@@ -117,7 +122,7 @@ describe("WorkbenchList redraws", () => {
       { id: "b", title: second, version },
       { id: "c", title: "three", version },
     ];
-    await withList(async (host, render) => {
+    await withHost(async (host, render) => {
       const drawnBy = async (node: React.ReactNode) => {
         drawn.length = 0;
         await render(node);
@@ -132,11 +137,31 @@ describe("WorkbenchList redraws", () => {
     });
   });
 
+  it("builds cards again only for new items or a new builder", async () => {
+    let built = 0;
+    const card = (key: string) => { built += 1; return { title: key }; };
+    const items = ["a", "b"];
+    const list = (keys: string[], builder: typeof card, selectedKey: string) => (
+      <WorkbenchList mode="split" items={keys} getKey={(key) => key} card={builder} selectedKey={selectedKey} />
+    );
+    await withHost(async (_host, render) => {
+      const builtBy = async (node: React.ReactNode) => {
+        built = 0;
+        await render(node);
+        return built;
+      };
+      assert.equal(await builtBy(list(items, card, "a")), 2);
+      assert.equal(await builtBy(list(items, card, "b")), 0);
+      assert.equal(await builtBy(list([...items, "c"], card, "b")), 3);
+      assert.equal(await builtBy(list(items, (key) => card(key), "b")), 2);
+    });
+  });
+
   it("gives skipped cells the height of the drawn ones, in long lists only", async () => {
     const list = (count: number) => (
       <WorkbenchList mode="split" items={Array.from({ length: count }, (_, i) => `k${i}`)} getKey={(key) => key} card={(key) => ({ title: key })} />
     );
-    await withList(async (host, render) => {
+    await withHost(async (host, render) => {
       await render(list(24));
       const grid = host.querySelectorAll(".paper-cardlist")[0];
       assert.equal(grid.properties.get("--paper-cell-height"), undefined);
@@ -154,5 +179,36 @@ describe("WorkbenchList redraws", () => {
     assert.equal(deepEqualSlice(<b>x</b>, <b>y</b>), false);
     assert.equal(deepEqualSlice(<b />, { type: "b", key: null, props: {} }), false);
     assert.equal(deepEqualSlice(<b onClick={() => {}} />, <b onClick={() => {}} />), false);
+  });
+});
+
+describe("PaperTabs redraws", () => {
+  it("leaves hidden panels alone until they are shown, and tells a tab when it is left", async () => {
+    const log: string[] = [];
+    function Page({ id, value }: { id: string; value: number }) {
+      const active = useSurfaceScopeActive();
+      log.push(`${id}${value}${active ? "" : " hidden"}`);
+      return <p>{value}</p>;
+    }
+    const tabs = (activeId: string, value: number) => (
+      <PaperTabs
+        surface="embedded"
+        animated={false}
+        activeId={activeId}
+        onChange={() => {}}
+        tabs={["a", "b"].map((id) => ({ id, label: id, content: <Page id={id} value={value} /> }))}
+      />
+    );
+    await withHost(async (_host, render) => {
+      const drawnBy = async (node: React.ReactNode) => {
+        log.length = 0;
+        await render(node);
+        return [...new Set(log)];
+      };
+      assert.deepEqual(await drawnBy(tabs("a", 1)), ["a1", "b1 hidden"], "every panel is mounted");
+      assert.deepEqual(await drawnBy(tabs("a", 2)), ["a2"], "a hidden panel keeps its drawing");
+      assert.deepEqual(await drawnBy(tabs("b", 3)), ["a3 hidden", "b3"], "one catches up, the other gets the render that leaves it");
+      assert.deepEqual(await drawnBy(tabs("b", 4)), ["b4"]);
+    });
   });
 });
