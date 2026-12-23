@@ -118,6 +118,7 @@ export function createEmbeddedViewsController(deps: EmbeddedViewsControllerDeps)
     maxSnapshotCacheBytes = DEFAULT_SNAPSHOT_CACHE_MAX_BYTES, onStateChange, formatViewError } = deps;
   const mountedViews = new Map<string, { pluginId: string; baseUrl: string; section?: ShellMainSection }>();
   const mountingViews = new Map<string, Promise<void>>();
+  const shownViews = new Set<string>();
   const lastBounds = new Map<string, EmbeddedViewBounds>();
   const staleViews = new Map<string, string>();
   const loaded = new Set<string>();
@@ -230,6 +231,7 @@ export function createEmbeddedViewsController(deps: EmbeddedViewsControllerDeps)
   function forgetView(id: string): void {
     mountingViews.delete(id);
     mountedViews.delete(id);
+    shownViews.delete(id);
     lastBounds.delete(id);
     invalidateSnapshotsForViewId(id);
     forgetVisible(id);
@@ -242,8 +244,12 @@ export function createEmbeddedViewsController(deps: EmbeddedViewsControllerDeps)
   }
   async function hideView(id: string): Promise<void> {
     if (staleViews.has(id)) return disposeView(id);
-    forgetVisible(id);
-    await views?.hide(id).catch(() => undefined);
+    const wasVisible = forgetVisible(id);
+    if (!wasVisible && !shownViews.has(id)) return;
+    shownViews.delete(id);
+    await views?.hide(id).catch(() => {
+      if (mountedViews.has(id)) shownViews.add(id);
+    });
   }
   async function hideAll(): Promise<void> {
     await Promise.all([...mountedViews.keys()].map(hideView));
@@ -328,6 +334,7 @@ export function createEmbeddedViewsController(deps: EmbeddedViewsControllerDeps)
       if (other !== viewId) await hideView(other);
     }
     if (!isCurrentTarget()) return;
+    shownViews.add(viewId);
     await views.show(viewId);
     if (!isCurrentTarget()) {
       if (pageTurnInFlight || viewIdForPage(activePageRef.current) !== viewId) await hideView(viewId);
@@ -426,7 +433,13 @@ export function createEmbeddedViewsController(deps: EmbeddedViewsControllerDeps)
       else if (typeof event.hash === "string" && event.hash.startsWith("#")) reclaimedHashes.set(id, reclaimHash(event.hash));
     } else if (event.state === "unresponsive") {
       hung.add(id);
-      if (forgetVisible(id)) void views?.hide(id).catch(() => undefined);
+      const wasVisible = forgetVisible(id);
+      const wasShown = shownViews.delete(id);
+      if (wasVisible || wasShown) {
+        void views?.hide(id).catch(() => {
+          if (mountedViews.has(id)) shownViews.add(id);
+        });
+      }
       markLoaded(id, false);
       setError(id, formatViewError("unresponsive"));
     } else if (event.state === "responsive" && hung.delete(id)) {

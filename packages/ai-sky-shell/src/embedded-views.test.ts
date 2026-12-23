@@ -441,3 +441,158 @@ test("reclaiming or forgetting a view invalidates only its cached snapshots with
   assert.equal(viewCaptureCalls, 0);
   assert.equal(pageCaptureCalls, 0);
 });
+
+test("switching bookmarks skips redundant views.hide for already hidden views while still disposing stale hidden views", async () => {
+  const activePageRef = { current: "A" };
+  const pendingFocusRef = { current: null as ShellFocusPayload | null };
+  const tools = ["A", "B", "C", "D"].map((id) => ({ id, embeddedUrl: `https://example.test/${id}` }));
+  const hidden: string[] = [];
+  const disposed: string[] = [];
+  const controller = createEmbeddedViewsController({
+    views: {
+      mount: async ({ id, url }) => ({ id, url }),
+      show: async () => {},
+      hide: async (id) => { hidden.push(id); },
+      dispose: async (id) => { disposed.push(id); },
+      setBounds: async () => {},
+      capture: async () => null,
+    },
+    bridge: null,
+    activePageRef,
+    pendingFocusRef,
+    resolveSlot: (pageId) => ({ pageId, kind: "plugin" }),
+    resolveTool: (entries, id) => entries.find((entry) => entry.id === id),
+    viewIdForPage: (id) => id,
+    computeBounds: () => null,
+    onStateChange: () => {},
+    formatViewError: (kind) => kind,
+  });
+  const go = (id: string, list = tools) => {
+    activePageRef.current = id;
+    return controller.syncActive(id, list);
+  };
+
+  // Mount A, B, C, D and settle on A (so B/C/D are mounted & hidden, only A is visible).
+  await go("B");
+  await go("C");
+  await go("D");
+  await go("A");
+  assert.deepEqual(controller.getMountedViewIds().sort(), ["A", "B", "C", "D"]);
+  assert.equal(controller.getVisibleViewId(), "A");
+
+  // Switch A -> B: must call views.hide ONLY once for A (skipping C/D and double-hide of A).
+  hidden.length = 0;
+  await go("B");
+  assert.deepEqual(hidden, ["A"]);
+  assert.equal(controller.getVisibleViewId(), "B");
+
+  // hideAll hides only the currently visible view B; a repeat hideAll issues 0 hide IPC calls.
+  hidden.length = 0;
+  await controller.hideAll();
+  assert.deepEqual(hidden, ["B"]);
+  hidden.length = 0;
+  await controller.hideAll();
+  assert.deepEqual(hidden, []);
+
+  // A hidden view marked stale (e.g. visible -> stale -> hidden by unresponsive) must still dispose on next switch.
+  await go("A");
+  const updatedTools = tools.map((t) => (t.id === "A" ? { ...t, embeddedUrl: "https://example.test/A?v=2" } : t));
+  await controller.pruneStale(updatedTools);
+  hidden.length = 0;
+  disposed.length = 0;
+  controller.handleViewStateEvent({ id: "A", state: "unresponsive" });
+  assert.deepEqual(hidden, ["A"]);
+  assert.equal(controller.getVisibleViewId(), null);
+  await go("B", updatedTools);
+  assert.deepEqual(disposed, ["A"]);
+  assert.ok(!controller.getMountedViewIds().includes("A"));
+});
+
+test("hideView still hides a view whose views.show is in-flight and retries after a failed hide IPC", async () => {
+  const activePageRef = { current: "A" };
+  const pendingFocusRef = { current: null as ShellFocusPayload | null };
+  const tools = ["A", "B"].map((id) => ({ id, embeddedUrl: `https://example.test/${id}` }));
+  const hidden: string[] = [];
+  let showAEntered!: () => void;
+  let resolveShowA!: () => void;
+  const showAWaiting = new Promise<void>((resolve) => { showAEntered = resolve; });
+  const showAGate = new Promise<void>((resolve) => { resolveShowA = resolve; });
+  let failNextHideA = false;
+  const controller = createEmbeddedViewsController({
+    views: {
+      mount: async ({ id, url }) => ({ id, url }),
+      show: async (id) => {
+        if (id === "A") {
+          showAEntered();
+          await showAGate;
+        }
+      },
+      hide: async (id) => {
+        hidden.push(id);
+        if (id === "A" && failNextHideA) {
+          failNextHideA = false;
+          throw new Error("transient hide failure");
+        }
+      },
+      dispose: async () => {},
+      setBounds: async () => {},
+      capture: async () => null,
+    },
+    bridge: null,
+    activePageRef,
+    pendingFocusRef,
+    resolveSlot: (pageId) => ({ pageId, kind: "plugin" }),
+    resolveTool: (entries, id) => entries.find((entry) => entry.id === id),
+    viewIdForPage: (id) => id,
+    computeBounds: () => null,
+    onStateChange: () => {},
+    formatViewError: (kind) => kind,
+  });
+
+  // Start showing A, pause mid-show, then switch rapidly to B: A must be hidden.
+  const pendingA = controller.syncActive("A", tools);
+  await showAWaiting;
+  activePageRef.current = "B";
+  await controller.syncActive("B", tools);
+  assert.deepEqual(hidden, ["A"]);
+  resolveShowA();
+  await pendingA;
+  assert.deepEqual(hidden, ["A"]);
+  assert.equal(controller.getVisibleViewId(), "B");
+
+  // If views.hide fails while the view remains mounted, shownViews restores it so the next hideAll retries.
+  const f = createEmbeddedViewsController({
+    views: {
+      mount: async ({ id, url }) => ({ id, url }),
+      show: async () => {},
+      hide: async (id) => {
+        hidden.push(id);
+        if (id === "A" && failNextHideA) {
+          failNextHideA = false;
+          throw new Error("hide ipc failed");
+        }
+      },
+      dispose: async () => {},
+      setBounds: async () => {},
+      capture: async () => null,
+    },
+    bridge: null,
+    activePageRef: { current: "A" },
+    pendingFocusRef: { current: null },
+    resolveSlot: (pageId) => ({ pageId, kind: "plugin" }),
+    resolveTool: (entries, id) => entries.find((entry) => entry.id === id),
+    viewIdForPage: (id) => id,
+    computeBounds: () => null,
+    onStateChange: () => {},
+    formatViewError: (kind) => kind,
+  });
+  await f.syncActive("A", tools);
+  hidden.length = 0;
+  failNextHideA = true;
+  await f.hideAll();
+  assert.deepEqual(hidden, ["A"]);
+  await f.hideAll();
+  assert.deepEqual(hidden, ["A", "A"]);
+  await f.hideAll();
+  assert.deepEqual(hidden, ["A", "A"]);
+});
