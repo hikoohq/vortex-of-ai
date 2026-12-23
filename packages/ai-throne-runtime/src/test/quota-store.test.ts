@@ -868,3 +868,93 @@ test("Qoder wizard RPCs use bounded login timeouts across ThroneClient and worke
   t.mock.timers.tick(QODER_WIZARD_CLIENT_TIMEOUT_MS - QODER_WIZARD_PROBE_TIMEOUT_MS);
   await clientHangRejected;
 });
+
+test("explicit manual quota refresh persists and emits advancing checkedAt within 60s even when values are unchanged", async t => {
+  const { home, privateRoot } = await setupSessions(t), start = Date.UTC(2026, 0, 1);
+  let now = start;
+  const at = (ms: number) => new Date(ms).toISOString();
+  const emit = t.mock.fn<(event: QuotaChangedEvent) => void>();
+  const store = new QuotaStore(home, privateRoot, emit, () => now);
+  const file = join(home, "cache", "quota-snapshots.json");
+  const persistedAt = async () => JSON.parse(await readFile(file, "utf8")).items[0].checkedAt;
+
+  // Initial observation at T0
+  await store.refresh("harness", "local", async () => ({
+    source: "adapter-query", state: "ok", remaining: 65, checkedAt: at(start),
+  }), undefined, false);
+  await store.dispose();
+  assert.equal(emit.mock.callCount(), 1);
+  assert.equal(await persistedAt(), at(start));
+
+  // Passive auto refresh within 60s with same values still suppresses persist + emit
+  now = start + 10_000;
+  await store.refresh("harness", "local", async () => ({
+    source: "adapter-query", state: "ok", remaining: 65, checkedAt: at(now),
+  }), undefined, true);
+  await store.dispose();
+  assert.equal(emit.mock.callCount(), 1);
+  assert.equal(await persistedAt(), at(start));
+
+  // Explicit manual refresh within 60s with same values and newer checkedAt MUST persist + emit
+  now = start + 15_000;
+  const manualAt = at(now);
+  await store.refresh("harness", "local", async () => ({
+    source: "adapter-query", state: "ok", remaining: 65, checkedAt: manualAt,
+  }), undefined, false);
+  await store.dispose();
+  assert.equal(emit.mock.callCount(), 2);
+  assert.equal(emit.mock.calls[1]?.arguments[0].snapshot.checkedAt, manualAt);
+  assert.equal(await persistedAt(), manualAt);
+
+  // Manual refresh failure (null) or unchanged checkedAt MUST NOT forge checkedAt or emit
+  now = start + 20_000;
+  const failed = await store.refresh("harness", "local", async () => null, undefined, false);
+  assert.equal(failed.snapshot?.checkedAt, manualAt);
+  const unchanged = await store.refresh("harness", "local", async () => ({
+    source: "adapter-query", state: "ok", remaining: 65, checkedAt: manualAt,
+  }), undefined, false);
+  assert.equal(unchanged.snapshot?.checkedAt, manualAt);
+  assert.equal(emit.mock.callCount(), 2);
+
+  // Active-session observe() firing during an in-flight manual refresh within 60s with same payload STILL persists + emits
+  now = start + 25_000;
+  const sessionAt = at(now);
+  const sessionUpdate = { source: "adapter-query" as const, state: "ok" as const, remaining: 65, checkedAt: sessionAt };
+  await store.refresh("harness", "local", async () => {
+    store.observe("harness", "local", sessionUpdate);
+    return sessionUpdate;
+  }, undefined, false);
+  await store.dispose();
+  assert.equal(emit.mock.callCount(), 3);
+  assert.equal(emit.mock.calls[2]?.arguments[0].snapshot.checkedAt, sessionAt);
+  assert.equal(await persistedAt(), sessionAt);
+
+  // Manual caller joining an in-flight automatic refresh that gets a newer checkedAt within 60s ALSO persists + emits
+  now = start + 30_000;
+  const joinedAt = at(now);
+  let releaseAuto!: () => void;
+  const holdAuto = new Promise<void>(resolve => { releaseAuto = resolve; });
+  const autoFlight = store.refresh("harness", "local", async () => {
+    await holdAuto;
+    return { source: "adapter-query", state: "ok", remaining: 65, checkedAt: joinedAt };
+  }, undefined, true);
+  const manualWaiter = store.refresh("harness", "local", async () => ({
+    source: "adapter-query", state: "ok", remaining: 65, checkedAt: joinedAt,
+  }), undefined, false);
+  releaseAuto();
+  await Promise.all([autoFlight, manualWaiter]);
+  await store.dispose();
+  assert.equal(emit.mock.callCount(), 4);
+  assert.equal(emit.mock.calls[3]?.arguments[0].snapshot.checkedAt, joinedAt);
+  assert.equal(await persistedAt(), joinedAt);
+
+  // Stale fallback with old checkedAt preserves old checkedAt and never forges now
+  now = start + 35_000;
+  const staleRes = await store.refresh("harness", "local", async () => ({
+    source: "adapter-query", state: "ok", remaining: 65, checkedAt: joinedAt, stale: true, errorKind: "transient",
+  }), undefined, false);
+  assert.equal(staleRes.snapshot?.checkedAt, joinedAt);
+  assert.equal(staleRes.snapshot?.stale, true);
+  assert.equal(staleRes.snapshot?.errorKind, "transient");
+  await store.dispose();
+});

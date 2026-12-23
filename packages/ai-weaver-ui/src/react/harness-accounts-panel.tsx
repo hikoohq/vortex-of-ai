@@ -31,6 +31,7 @@ import {
   accountQuotaToDisplaySnapshot,
   buildAccountPoolView,
   formatPoolRefreshNotice,
+  poolRefreshSummaryToButtonResult,
   summarizePoolRefreshResults,
   useAccountPoolExpiryClock,
   type PoolRefreshSummary,
@@ -46,7 +47,12 @@ import {
   type QuotaAutoRefreshTier,
   type QuotaPoolMatrixRow,
 } from "./quota-components/index.js";
-import { formatQuotaRefreshFallback, middleTruncateText } from "./quota-display.js";
+import {
+  classifyManualQuotaRefreshResult,
+  formatQuotaRefreshFallback,
+  middleTruncateText,
+  type QuotaRefreshResult,
+} from "./quota-display.js";
 
 type AccountPanelNotice =
   | { tone: NoticeTone; kind: "checkedAll"; count: number }
@@ -256,8 +262,8 @@ export function HarnessAccountsPanel({
     targets: autoQuotaTargets,
   });
 
-  const handleRefreshAccountQuota = async (accountId: string) => {
-    if (!bridge || busyKey) return;
+  const handleRefreshAccountQuota = async (accountId: string): Promise<QuotaRefreshResult> => {
+    if (!bridge || busyKey) return "unchanged";
     const prevAccount = accountsById.get(accountId);
     const prevQuota = prevAccount?.quota ?? null;
     const prevCheckedAt = prevQuota?.checkedAt ?? null;
@@ -275,14 +281,16 @@ export function HarnessAccountsPanel({
       if (prevAccount && prevAccount.lastAuthState !== "logged-in" && snap && !snap.errorKind) {
         await onReload();
       }
-      if (isFreshValidQuotaSnapshot(snap, prevCheckedAt)) {
+      const outcome = classifyManualQuotaRefreshResult(snap, prevCheckedAt);
+      if (outcome === "refreshed") {
         autoQuota.markRefreshed(`account:${accountId}`);
-      } else if (!snap || snap.stale || snap.errorKind) {
-        setNotice({
-          kind: "checkedOne",
-          ...formatQuotaRefreshFallback(Boolean(prevQuota), "harnessAccounts"),
-        });
+        return "refreshed";
       }
+      setNotice({
+        kind: "checkedOne",
+        ...formatQuotaRefreshFallback(Boolean(prevQuota) || Boolean(snap?.stale), "harnessAccounts"),
+      });
+      return outcome;
     } catch (error) {
       setNotice({ tone: "error", kind: "error", error });
       throw error;
@@ -291,8 +299,8 @@ export function HarnessAccountsPanel({
     }
   };
 
-  const handleRefreshAllQuotas = async () => {
-    if (!bridge || busyKey || orderedAccounts.length === 0) return;
+  const handleRefreshAllQuotas = async (): Promise<QuotaRefreshResult> => {
+    if (!bridge || busyKey || orderedAccounts.length === 0) return "unchanged";
     const prevCheckedById = new Map(orderedAccounts.map((acc) => [acc.id, acc.quota?.checkedAt ?? null]));
     setBusyKey("quota:all");
     setNotice(null);
@@ -311,9 +319,14 @@ export function HarnessAccountsPanel({
         }
       }
       await onReload();
-      const summary = summarizePoolRefreshResults(results, (accountId) => hadCachedAccountIds.has(accountId));
+      const summary = summarizePoolRefreshResults(
+        results,
+        (accountId) => hadCachedAccountIds.has(accountId),
+        prevCheckedById,
+      );
       const formatted = formatPoolRefreshNotice(summary, locale);
       setNotice({ tone: formatted.tone, kind: "poolRefreshed", summary });
+      return poolRefreshSummaryToButtonResult(summary);
     } catch (error) {
       setNotice({ tone: "error", kind: "error", error });
       throw error;

@@ -23,7 +23,9 @@ import {
   nativeHarnessAccountSubtitle,
 } from "../account-display.js";
 import type { NoticeTone } from "../controls.js";
+import { isFreshValidQuotaSnapshot } from "../quota-components/auto-refresh-scheduler.js";
 import { useQuotaExpiryWakeup } from "../quota-components/hooks.js";
+import type { QuotaRefreshResult } from "../quota-display.js";
 import type {
   QuotaDisplaySnapshot,
   QuotaDisplayState,
@@ -246,17 +248,33 @@ export interface PoolRefreshSummary {
 export function summarizePoolRefreshResults(
   results: readonly HarnessAccountPoolRefreshResult["results"][number][],
   hadCache?: (accountId: string) => boolean,
+  prevCheckedById?: ReadonlyMap<string, string | null | undefined> | ((accountId: string) => string | null | undefined),
 ): PoolRefreshSummary {
   let succeeded = 0;
   let failed = 0;
   let empty = 0;
   let retainedCache = 0;
+  const resolvePrevCheckedAt = (accountId: string): string | null | undefined =>
+    typeof prevCheckedById === "function" ? prevCheckedById(accountId) : prevCheckedById?.get(accountId);
+  const trackCache = Boolean(hadCache || prevCheckedById);
   for (const item of results) {
-    if (item.error) failed += 1;
-    else if (item.snapshot) succeeded += 1;
-    else {
-      empty += 1;
-      if (hadCache?.(item.accountId)) retainedCache += 1;
+    if (item.error) {
+      failed += 1;
+      continue;
+    }
+    const prevCheckedAt = resolvePrevCheckedAt(item.accountId) ?? null;
+    if (isFreshValidQuotaSnapshot(item.snapshot, prevCheckedAt)) {
+      succeeded += 1;
+      continue;
+    }
+    const hadPrior = hadCache ? hadCache(item.accountId) : Boolean(prevCheckedAt);
+    if (item.snapshot?.errorKind && !item.snapshot.stale && (!hadPrior || item.snapshot.errorKind !== "transient")) {
+      failed += 1;
+      continue;
+    }
+    empty += 1;
+    if (hadPrior || item.snapshot?.stale === true) {
+      retainedCache += 1;
     }
   }
   return {
@@ -264,7 +282,83 @@ export function summarizePoolRefreshResults(
     succeeded,
     failed,
     empty,
-    ...(hadCache ? { retainedCache } : {}),
+    ...(trackCache ? { retainedCache } : {}),
+  };
+}
+
+export function poolRefreshSummaryToButtonResult(summary: PoolRefreshSummary): QuotaRefreshResult {
+  if (summary.succeeded > 0) return "refreshed";
+  if (summary.failed > 0 && summary.empty === 0) return "error";
+  return "unchanged";
+}
+
+export function formatBatchQuotaRefreshNotice(
+  input: PoolRefreshSummary,
+  locale: string,
+): { tone: NoticeTone; text: string } {
+  const summary = { ...input, retainedCache: input.retainedCache ?? input.empty };
+  const noCache = Math.max(0, summary.empty - summary.retainedCache);
+  if (summary.failed === 0 && summary.empty === 0 && summary.succeeded > 0) {
+    return {
+      tone: "ok",
+      text: tr("shared.quota.batchRefreshedOk", "已刷新 {count} 项实时额度。", {
+        count: summary.succeeded,
+      }),
+    };
+  }
+  if (summary.failed > 0 && summary.succeeded === 0 && summary.empty === 0) {
+    return {
+      tone: "error",
+      text: tr(
+        "shared.quota.batchRefreshedAllFailed",
+        "实时额度刷新失败：{failed} 项均未能获取额度。",
+        { failed: summary.failed },
+      ),
+    };
+  }
+  if (summary.succeeded === 0 && summary.failed === 0) {
+    if (summary.retainedCache === 0) {
+      return {
+        tone: "warn",
+        text: tr("shared.quota.batchRefreshedNoQuota", "暂未获取到额度记录，请发起一次对话或稍后再试。"),
+      };
+    }
+    if (noCache === 0) {
+      return {
+        tone: "warn",
+        text: tr("shared.quota.batchRefreshedKeptCache", "未取得最新额度，已保留 {count} 项上次缓存。", {
+          count: summary.retainedCache,
+        }),
+      };
+    }
+    return {
+      tone: "warn",
+      text: tr(
+        "shared.quota.batchRefreshedNoDataMixed",
+        "{cached} 项未取得最新额度，已保留上次缓存；{fresh} 项暂未获取到额度记录。",
+        { cached: summary.retainedCache, fresh: noCache },
+      ),
+    };
+  }
+  const sep = locale.toLowerCase().startsWith("zh") ? "、" : ", ";
+  const parts: string[] = [];
+  if (summary.succeeded > 0) {
+    parts.push(tr("shared.quota.batchRefreshPartOk", "{count} 项成功", { count: summary.succeeded }));
+  }
+  if (summary.failed > 0) {
+    parts.push(tr("shared.quota.batchRefreshPartFailed", "{count} 项失败", { count: summary.failed }));
+  }
+  if (noCache > 0) {
+    parts.push(tr("shared.quota.batchRefreshPartEmpty", "{count} 项无数据", { count: noCache }));
+  }
+  if (summary.retainedCache > 0) {
+    parts.push(tr("shared.quota.batchRefreshPartKept", "{count} 项保留缓存", { count: summary.retainedCache }));
+  }
+  return {
+    tone: "warn",
+    text: tr("shared.quota.batchRefreshedPartial", "额度刷新部分完成：{parts}。", {
+      parts: parts.join(sep),
+    }),
   };
 }
 

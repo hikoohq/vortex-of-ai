@@ -12,6 +12,10 @@ import { tr } from "../i18n.js";
 import { useUiBridge, useUiLocale } from "./bridge.js";
 import { Button, StatusBadge } from "./controls.js";
 import {
+  isFreshValidQuotaSnapshot,
+  type AutoRefreshSnapshotLike,
+} from "./quota-components/auto-refresh-scheduler.js";
+import {
   formatQuotaWindowLabel,
   stripQuotaWindowBucketPrefix,
 } from "./quota-window-labels.js";
@@ -813,10 +817,37 @@ export function summarizeQuotaSnapshot(
   return { metric, retryText, short, label, paidFallback, tooltip: parts.join(" · ") || short };
 }
 
+export type QuotaRefreshResult = "refreshed" | "unchanged" | "error";
+
+export function classifyManualQuotaRefreshResult(
+  snapshot: AutoRefreshSnapshotLike | null | undefined,
+  prevCheckedAt?: string | number | null,
+): QuotaRefreshResult {
+  if (isFreshValidQuotaSnapshot(snapshot, prevCheckedAt)) return "refreshed";
+  if (snapshot?.errorKind && snapshot.errorKind !== "transient" && !snapshot.stale) return "error";
+  return "unchanged";
+}
+
+export function resolveQuotaRefreshPhase(
+  outcome: unknown,
+  prevCheckedAt?: string | number | null,
+): "ok" | "unchanged" | "error" {
+  if (outcome === "refreshed" || outcome === true) return "ok";
+  if (outcome === "error") return "error";
+  if (outcome === "unchanged" || outcome === false || outcome === null) return "unchanged";
+  if (outcome && typeof outcome === "object" && ("checkedAt" in outcome || "state" in outcome)) {
+    const classified = classifyManualQuotaRefreshResult(outcome as AutoRefreshSnapshotLike, prevCheckedAt);
+    return classified === "refreshed" ? "ok" : classified;
+  }
+  return "unchanged";
+}
+
 export interface QuotaRefreshButtonProps {
-  onRefresh: () => void | Promise<unknown>;
+  onRefresh: () => void | QuotaRefreshResult | boolean | Promise<unknown>;
   refreshing?: boolean;
   disabled?: boolean;
+  /** Previous observation timestamp used when `onRefresh` returns a raw quota snapshot object. */
+  currentCheckedAt?: string | null;
   iconOnly?: boolean;
   label?: string;
   title?: string;
@@ -824,16 +855,19 @@ export interface QuotaRefreshButtonProps {
   className?: string;
 }
 
-type RefreshFeedbackPhase = "idle" | "spinning" | "ok" | "error";
+type RefreshFeedbackPhase = "idle" | "spinning" | "ok" | "unchanged" | "error";
 
 /**
  * Explicit on-demand quota refresh trigger with >=650ms perceived spin floor
- * followed by a 1000ms check/error settle state. Never polls automatically.
+ * followed by a 1000ms honest settle state (`ok` only on confirmed fresh data,
+ * `unchanged` when only cached/no-new-data returned, `error` on failure).
+ * Never polls automatically.
  */
 export function QuotaRefreshButton({
   onRefresh,
   refreshing = false,
   disabled = false,
+  currentCheckedAt = null,
   iconOnly = false,
   label,
   title,
@@ -861,13 +895,15 @@ export function QuotaRefreshButton({
       clearTimeout(holdTimerRef.current);
       holdTimerRef.current = null;
     }
+    const prevCheckedAt = currentCheckedAt;
     const startedAt = Date.now();
     setPhase("spinning");
-    let failed = false;
+    let nextPhase: "ok" | "unchanged" | "error" = "unchanged";
     try {
-      await onRefresh();
+      const outcome = await onRefresh();
+      nextPhase = resolveQuotaRefreshPhase(outcome, prevCheckedAt);
     } catch {
-      failed = true;
+      nextPhase = "error";
     }
     const elapsed = Date.now() - startedAt;
     const remainingSpin = Math.max(0, MIN_REFRESH_SPIN_MS - elapsed);
@@ -875,7 +911,7 @@ export function QuotaRefreshButton({
       await new Promise<void>((resolve) => setTimeout(resolve, remainingSpin));
     }
     if (!mountedRef.current) return;
-    setPhase(failed ? "error" : "ok");
+    setPhase(nextPhase);
     holdTimerRef.current = setTimeout(() => {
       if (mountedRef.current) setPhase("idle");
     }, REFRESH_FEEDBACK_HOLD_MS);
@@ -887,9 +923,11 @@ export function QuotaRefreshButton({
     ? tr("shared.quota.refreshing", "刷新中…")
     : phase === "ok"
       ? tr("shared.quota.refreshDone", "已刷新")
-      : phase === "error"
-        ? tr("shared.quota.refreshFailed", "刷新失败")
-        : idleLabel;
+      : phase === "unchanged"
+        ? tr("shared.quota.refreshUnchanged", "未更新")
+        : phase === "error"
+          ? tr("shared.quota.refreshFailed", "刷新失败")
+          : idleLabel;
 
   return (
     <button
@@ -910,6 +948,11 @@ export function QuotaRefreshButton({
         {phase === "ok" && !isSpinning ? (
           <svg viewBox="0 0 16 16" className="sp-quota-refresh-svg">
             <path d="M3.5 8.5L6.7 11.7L12.8 4.8" />
+          </svg>
+        ) : phase === "unchanged" && !isSpinning ? (
+          <svg viewBox="0 0 16 16" className="sp-quota-refresh-svg">
+            <circle cx="8" cy="8" r="5.5" />
+            <path d="M8 5.2v3.2M8 10.9h.01" />
           </svg>
         ) : phase === "error" && !isSpinning ? (
           <svg viewBox="0 0 16 16" className="sp-quota-refresh-svg">
@@ -1297,6 +1340,7 @@ export function AccountQuotaSlot({
             {onRefresh && (
               <QuotaRefreshButton
                 refreshing={refreshing}
+                currentCheckedAt={quota?.checkedAt ?? null}
                 onRefresh={onRefresh}
               />
             )}

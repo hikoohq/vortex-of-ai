@@ -575,8 +575,37 @@ export const DEFAULT_MESSAGES: MessageBundle = {
   "shared.quota.refresh": { "zh-CN": "刷新额度", en: "Refresh Quota" },
   "shared.quota.refreshing": { "zh-CN": "刷新中…", en: "Refreshing…" },
   "shared.quota.refreshDone": { "zh-CN": "已刷新", en: "Refreshed" },
+  "shared.quota.refreshUnchanged": { "zh-CN": "未更新", en: "Not updated" },
   "shared.quota.refreshFailed": { "zh-CN": "刷新失败", en: "Refresh failed" },
   "shared.quota.refreshAll": { "zh-CN": "刷新全部额度", en: "Refresh All Quotas" },
+  "shared.quota.batchRefreshedOk": {
+    "zh-CN": "已刷新 {count} 项实时额度。",
+    en: "Refreshed live quota for {count} items.",
+  },
+  "shared.quota.batchRefreshedAllFailed": {
+    "zh-CN": "实时额度刷新失败：{failed} 项均未能获取额度。",
+    en: "Quota refresh failed for all {failed} items.",
+  },
+  "shared.quota.batchRefreshedNoQuota": {
+    "zh-CN": "暂未获取到额度记录，请发起一次对话或稍后再试。",
+    en: "No quota data available yet. Start a conversation or try again later.",
+  },
+  "shared.quota.batchRefreshedKeptCache": {
+    "zh-CN": "未取得最新额度，已保留 {count} 项上次缓存。",
+    en: "Couldn’t fetch new quota; kept the last cached data for {count} items.",
+  },
+  "shared.quota.batchRefreshedNoDataMixed": {
+    "zh-CN": "{cached} 项未取得最新额度，已保留上次缓存；{fresh} 项暂未获取到额度记录。",
+    en: "{cached} items kept the last cached data; {fresh} items have no quota record yet.",
+  },
+  "shared.quota.batchRefreshPartOk": { "zh-CN": "{count} 项成功", en: "{count} updated" },
+  "shared.quota.batchRefreshPartFailed": { "zh-CN": "{count} 项失败", en: "{count} failed" },
+  "shared.quota.batchRefreshPartEmpty": { "zh-CN": "{count} 项无数据", en: "{count} empty" },
+  "shared.quota.batchRefreshPartKept": { "zh-CN": "{count} 项保留缓存", en: "{count} cached" },
+  "shared.quota.batchRefreshedPartial": {
+    "zh-CN": "额度刷新部分完成：{parts}。",
+    en: "Quota refresh partially completed: {parts}.",
+  },
   "shared.quota.refreshAllHint": {
     "zh-CN": "按需向支持查询的服务拉取当前账号与网关的剩余额度（不刷新左侧引擎列表）",
     en: "Fetch latest remaining quota from supported accounts and gateways (does not reload the engine list)",

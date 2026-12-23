@@ -101,6 +101,7 @@ export class QuotaStore {
   private readonly flights = new Map<string, QuotaFlight>();
   private readonly generations = new Map<string, number>();
   private readonly lastEmittedAt = new Map<string, number>();
+  private readonly lastEmittedSnapshot = new Map<string, StoredQuotaSnapshot>();
   private readonly activeFingerprints = new Map<string, string | null>();
   private readonly windowTimes = new WeakMap<QuotaWindow, string>();
   private generation = 0;
@@ -143,6 +144,7 @@ export class QuotaStore {
       const previous = this.latestObservation(id);
       if ((!previous || Date.parse(previous.checkedAt) <= Date.parse(snapshot.checkedAt)) && this.setObservation(id, snapshot)) {
         this.lastEmittedAt.set(id, Date.parse(snapshot.checkedAt));
+        this.lastEmittedSnapshot.set(id, snapshot);
       }
     }
     if (!file) await this.persist();
@@ -181,7 +183,13 @@ export class QuotaStore {
     const generation = this.scopeGeneration(scope, scopeId, bucket);
     return flight.manualResult ??= flight.result.then(async result => {
       if (!flight.completed || this.scopeGeneration(scope, scopeId, bucket) !== generation) return { snapshot: null };
-      if (isSuccessfulQuotaRead(result.observation)) return result;
+      if (isSuccessfulQuotaRead(result.observation)) {
+        const latest = this.latestObservation(id);
+        if (latest && latest.checkedAt === result.observation!.checkedAt && this.lastEmittedSnapshot.get(id) !== latest) {
+          this.emitPersisted(scope, scopeId, latest);
+        }
+        return result;
+      }
       // The automatic flight is closed before its manual waiters start a shared retry.
       const manual = await this.refresh(scope, scopeId, read, bucket);
       return manual.observation ? manual : { snapshot: null };
@@ -207,11 +215,20 @@ export class QuotaStore {
         if (current() && flight.read) {
           const before = this.latestObservation(id);
           const update = await flight.read(current, this.scopeGeneration(scope, scopeId, bucket));
-          if (update && current() && this.latestObservation(id) === before) {
-            const { bucket: _reportedBucket, ...report } = update;
-            this.record(scope, scopeId, { ...report, ...(bucket && { bucket }) });
-            const after = this.latestObservation(id);
-            if (current() && after !== before) observation = after;
+          if (update && current()) {
+            const latest = this.latestObservation(id);
+            if (latest === before) {
+              const { bucket: _reportedBucket, ...report } = update;
+              this.record(scope, scopeId, { ...report, ...(bucket && { bucket }) }, { forceEmit: !flight.auto });
+              const after = this.latestObservation(id);
+              if (current() && after !== before) observation = after;
+            } else if (!flight.auto && latest && isSuccessfulQuotaRead(latest) &&
+              (!before || Date.parse(latest.checkedAt) > Date.parse(before.checkedAt))) {
+              if (this.lastEmittedSnapshot.get(id) !== latest) {
+                this.emitPersisted(scope, scopeId, latest);
+              }
+              observation = latest;
+            }
           }
         }
         flight.completed = current();
@@ -224,7 +241,7 @@ export class QuotaStore {
     return flight;
   }
 
-  record(scope: Scope, scopeId: string, update: HarnessQuotaUpdate): UnifiedQuotaSnapshot | null {
+  record(scope: Scope, scopeId: string, update: HarnessQuotaUpdate, options?: { forceEmit?: boolean }): UnifiedQuotaSnapshot | null {
     const { updatedWindowBucket } = update;
     if (updatedWindowBucket != null && !isValidQuotaBucket(updatedWindowBucket)) return null;
     let snapshot = sanitize({ ...update, scope, scopeId }, this.windowTimes);
@@ -247,10 +264,19 @@ export class QuotaStore {
     const { checkedAt: _previousCheckedAt, ...previousPayload } = previous ?? {};
     const payloadSame = isDeepStrictEqual(previousPayload, payload);
     const now = this.now();
-    const shouldEmit = !payloadSame || now - (this.lastEmittedAt.get(id) ?? -Infinity) >= QUOTA_HEARTBEAT_MS;
+    const checkedAtAdvanced = !previous || Date.parse(snapshot.checkedAt) > Date.parse(previous.checkedAt);
+    const manualFreshEmit = Boolean(options?.forceEmit && checkedAtAdvanced && isSuccessfulQuotaRead(snapshot));
+    const shouldEmit = !payloadSame || manualFreshEmit || now - (this.lastEmittedAt.get(id) ?? -Infinity) >= QUOTA_HEARTBEAT_MS;
     if (!shouldEmit) return this.get(scope, scopeId, bucket);
+    return this.emitPersisted(scope, scopeId, snapshot);
+  }
+
+  private emitPersisted(scope: Scope, scopeId: string, snapshot: StoredQuotaSnapshot): UnifiedQuotaSnapshot {
+    const { bucket } = snapshot;
+    const id = key(scope, scopeId, bucket);
     void this.persist().catch(() => console.warn("[throne:quota] Failed to save the quota cache."));
-    this.lastEmittedAt.set(id, now);
+    this.lastEmittedAt.set(id, this.now());
+    this.lastEmittedSnapshot.set(id, snapshot);
     const projected = this.get(scope, scopeId, bucket)!;
     this.emit?.({ scope, scopeId, ...(bucket && { bucket }), snapshot: projected });
     return projected;
@@ -336,7 +362,7 @@ export class QuotaStore {
     const id = key(scope, scopeId, bucket);
     const keys = new Set([id]);
     if (bucket === undefined) {
-      for (const map of [this.items, this.runtimeCooldowns, this.flights, this.generations, this.lastEmittedAt])
+      for (const map of [this.items, this.runtimeCooldowns, this.flights, this.generations, this.lastEmittedAt, this.lastEmittedSnapshot])
         for (const candidate of map.keys()) if (candidate.startsWith(id + ":")) keys.add(candidate);
     }
     this.generations.set(id, ++this.generation);
@@ -345,6 +371,7 @@ export class QuotaStore {
       if (candidate !== id) this.generations.delete(candidate);
       this.flights.delete(candidate);
       this.lastEmittedAt.delete(candidate);
+      this.lastEmittedSnapshot.delete(candidate);
       const runtime = this.runtimeCooldowns.delete(candidate);
       changed = this.items.delete(candidate) || runtime || changed;
     }

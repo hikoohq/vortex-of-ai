@@ -280,6 +280,7 @@ export function QuotaMetricGrid({
               <QuotaRefreshButton
                 refreshing={refreshing}
                 disabled={isRefreshButtonDisabled}
+                currentCheckedAt={snapshot?.checkedAt ?? null}
                 label={refreshLabel}
                 title={refreshTooltip}
                 onRefresh={onRefresh}

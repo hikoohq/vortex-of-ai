@@ -1032,7 +1032,7 @@ export class OpenResources {
       // Establishing a fingerprint closes the old flight. Record its verified first
       // observation in the same turn, before another refresh can claim the scope.
       const activated = this.quota.setActiveFingerprint(scope, scopeId, expected);
-      if (firstRead && firstRead.update.accountFingerprint === expected) this.quota.record(scope, scopeId, firstRead.update);
+      if (firstRead && firstRead.update.accountFingerprint === expected) this.quota.record(scope, scopeId, firstRead.update, { forceEmit: true });
       await activated;
       return expected;
     });

@@ -31,11 +31,13 @@ import type {
   HarnessEntry,
 } from "../harness-manager.js";
 import {
+  classifyManualQuotaRefreshResult,
   createQuotaOverlayTracker,
   formatQuotaRefreshFallback,
   mergeQuotaOverlayList,
   recordQuotaOverlay,
   resolveFreshQuota,
+  type QuotaRefreshResult,
 } from "../quota-display.js";
 import {
   isFreshValidQuotaSnapshot,
@@ -46,8 +48,11 @@ import {
   type AutoQuotaRefreshTarget,
 } from "../quota-components/index.js";
 import {
+  formatBatchQuotaRefreshNotice,
   formatPoolRefreshNotice,
+  poolRefreshSummaryToButtonResult,
   summarizePoolRefreshResults,
+  type PoolRefreshSummary,
 } from "./account-pool-view.js";
 import {
   buildDerivedIdentitySaveRequest,
@@ -1302,21 +1307,17 @@ export function useIdentityWorkbenchController(options: {
   });
 
   const refreshQuotaScope = useCallback(
-    async (scope: QuotaScopeKind, scopeId: string): Promise<void> => {
-      if (!bridge || !scopeId) return;
+    async (scope: QuotaScopeKind, scopeId: string): Promise<QuotaRefreshResult> => {
+      if (!bridge || !scopeId) return "unchanged";
       const key = `quota:${scope}:${scopeId}`;
-      const prevCheckedAt =
+      const prevQuota =
         scope === "gateway"
-          ? gatewayQuotasById.get(scopeId)?.checkedAt ?? null
+          ? gatewayQuotasById.get(scopeId) ?? null
           : scope === "account"
-            ? accounts.find((item) => item.id === scopeId)?.quota?.checkedAt ?? null
-            : (harnessQuotasById.get(scopeId) ?? harnesses.find((item) => item.id === scopeId)?.quota)?.checkedAt ?? null;
-      const hadCachedSnapshot =
-        scope === "gateway"
-          ? Boolean(gatewayQuotasById.get(scopeId))
-          : scope === "account"
-            ? Boolean(accounts.find((item) => item.id === scopeId)?.quota)
-            : Boolean(harnessQuotasById.get(scopeId) ?? harnesses.find((item) => item.id === scopeId)?.quota);
+            ? accounts.find((item) => item.id === scopeId)?.quota ?? null
+            : harnessQuotasById.get(scopeId) ?? harnesses.find((item) => item.id === scopeId)?.quota ?? null;
+      const prevCheckedAt = prevQuota?.checkedAt ?? null;
+      const hadCachedSnapshot = Boolean(prevQuota);
       setBusyKey(key);
       try {
         const res = await bridge.invoke<QuotaGetResult>("quota.refresh", { scope, scopeId });
@@ -1344,11 +1345,13 @@ export function useIdentityWorkbenchController(options: {
             );
           }
         }
-        if (isFreshValidQuotaSnapshot(snap, prevCheckedAt)) {
+        const outcome = classifyManualQuotaRefreshResult(snap, prevCheckedAt);
+        if (outcome === "refreshed") {
           autoQuota.markRefreshed(`${scope}:${scopeId}`);
-        } else if (!snap || snap.stale || snap.errorKind) {
-          setNotice(formatQuotaRefreshFallback(hadCachedSnapshot || Boolean(snap), "identity"));
+          return "refreshed";
         }
+        setNotice(formatQuotaRefreshFallback(hadCachedSnapshot || Boolean(snap?.stale), "identity"));
+        return outcome;
       } catch (error) {
         setNotice({ tone: "error", text: formatVortexError(error) });
         throw error;
@@ -1356,7 +1359,7 @@ export function useIdentityWorkbenchController(options: {
         setBusyKey((cur) => (cur === key ? null : cur));
       }
     },
-    [accounts, autoQuota, bridge, gatewayQuotasById, harnessQuotasById, harnesses],
+    [accounts, autoQuota, bridge, gatewayQuotasById, harnessQuotasById, harnesses, setNotice],
   );
 
   const batchRefreshScopes = useMemo(
@@ -1378,8 +1381,8 @@ export function useIdentityWorkbenchController(options: {
     batchRefreshScopes.accountIds.length > 0 ||
     batchRefreshScopes.harnessIds.length > 0;
 
-  const refreshAllSupportedQuotas = useCallback(async (): Promise<void> => {
-    if (!bridge || refreshingAllQuotas) return;
+  const refreshAllSupportedQuotas = useCallback(async (): Promise<QuotaRefreshResult> => {
+    if (!bridge || refreshingAllQuotas) return "unchanged";
     setRefreshingAllQuotas(true);
     try {
       // Explicit user click; refreshes supported gateways & enabled managed/logged-in accounts & adapters immediately.
@@ -1393,80 +1396,121 @@ export function useIdentityWorkbenchController(options: {
         adapterCapabilities,
         mode: "manual",
       });
+      const total = gatewayIds.length + accountIds.length + harnessIds.length;
+      if (total === 0) return "unchanged";
 
-      const tasks: Promise<unknown>[] = [];
+      let succeeded = 0;
+      let failed = 0;
+      let empty = 0;
+      let retainedCache = 0;
+
+      const recordItemOutcome = (
+        snap: UnifiedQuotaSnapshot | null,
+        prevCheckedAt: string | null,
+        hadPrior: boolean,
+        refreshKey: string,
+      ) => {
+        const outcome = classifyManualQuotaRefreshResult(snap, prevCheckedAt);
+        if (outcome === "refreshed") {
+          succeeded += 1;
+          autoQuota.markRefreshed(refreshKey);
+        } else if (outcome === "error" || (snap?.errorKind && !snap.stale && !hadPrior)) {
+          failed += 1;
+        } else {
+          empty += 1;
+          if (hadPrior || snap?.stale === true) retainedCache += 1;
+        }
+      };
+
+      const tasks: Promise<void>[] = [];
       for (const gatewayId of gatewayIds) {
-        const prevCheckedAt = gatewayQuotasById.get(gatewayId)?.checkedAt ?? null;
+        const prevQuota = gatewayQuotasById.get(gatewayId) ?? null;
+        const prevCheckedAt = prevQuota?.checkedAt ?? null;
+        const hadPrior = Boolean(prevQuota);
         tasks.push(
-          bridge.invoke<QuotaGetResult>("quota.refresh", { scope: "gateway", scopeId: gatewayId }).then((res) => {
-            const snap = res?.snapshot ?? null;
-            if (snap && recordQuotaOverlay(quotaOverlayRef.current, "gateway", gatewayId, snap)) {
-              setGatewayQuotas((prev) =>
-                prev.some((item) => item.scopeId === gatewayId)
-                  ? prev.map((item) => (item.scopeId === gatewayId ? snap : item))
-                  : [...prev, snap],
-              );
-            }
-            if (isFreshValidQuotaSnapshot(snap, prevCheckedAt)) {
-              autoQuota.markRefreshed(`gateway:${gatewayId}`);
-            }
-          }),
+          bridge
+            .invoke<QuotaGetResult>("quota.refresh", { scope: "gateway", scopeId: gatewayId })
+            .then((res) => {
+              const snap = res?.snapshot ?? null;
+              if (snap && recordQuotaOverlay(quotaOverlayRef.current, "gateway", gatewayId, snap)) {
+                setGatewayQuotas((prev) =>
+                  prev.some((item) => item.scopeId === gatewayId)
+                    ? prev.map((item) => (item.scopeId === gatewayId ? snap : item))
+                    : [...prev, snap],
+                );
+              }
+              recordItemOutcome(snap, prevCheckedAt, hadPrior, `gateway:${gatewayId}`);
+            })
+            .catch(() => {
+              failed += 1;
+            }),
         );
       }
       for (const accountId of accountIds) {
-        const prevCheckedAt = accounts.find((a) => a.id === accountId)?.quota?.checkedAt ?? null;
+        const prevQuota = accounts.find((a) => a.id === accountId)?.quota ?? null;
+        const prevCheckedAt = prevQuota?.checkedAt ?? null;
+        const hadPrior = Boolean(prevQuota);
         tasks.push(
-          bridge.invoke<QuotaGetResult>("quota.refresh", { scope: "account", scopeId: accountId }).then((res) => {
-            const snap = res?.snapshot ?? null;
-            if (snap && recordQuotaOverlay(quotaOverlayRef.current, "account", accountId, snap)) {
-              setAccounts((prev) => prev.map((item) => (item.id === accountId ? { ...item, quota: snap } : item)));
-            }
-            if (isFreshValidQuotaSnapshot(snap, prevCheckedAt)) {
-              autoQuota.markRefreshed(`account:${accountId}`);
-            }
-          }),
+          bridge
+            .invoke<QuotaGetResult>("quota.refresh", { scope: "account", scopeId: accountId })
+            .then((res) => {
+              const snap = res?.snapshot ?? null;
+              if (snap && recordQuotaOverlay(quotaOverlayRef.current, "account", accountId, snap)) {
+                setAccounts((prev) => prev.map((item) => (item.id === accountId ? { ...item, quota: snap } : item)));
+              }
+              recordItemOutcome(snap, prevCheckedAt, hadPrior, `account:${accountId}`);
+            })
+            .catch(() => {
+              failed += 1;
+            }),
         );
       }
       for (const harnessId of harnessIds) {
-        const prevCheckedAt = (harnessQuotasById.get(harnessId) ?? harnesses.find((h) => h.id === harnessId)?.quota)?.checkedAt ?? null;
+        const prevQuota = harnessQuotasById.get(harnessId) ?? harnesses.find((h) => h.id === harnessId)?.quota ?? null;
+        const prevCheckedAt = prevQuota?.checkedAt ?? null;
+        const hadPrior = Boolean(prevQuota);
         tasks.push(
-          bridge.invoke<QuotaGetResult>("quota.refresh", { scope: "harness", scopeId: harnessId }).then((res) => {
-            const snap = res?.snapshot ?? null;
-            const snapBucket = snap?.bucket?.trim() || undefined;
-            if (snap && recordQuotaOverlay(quotaOverlayRef.current, "harness", harnessId, snap, snapBucket)) {
-              if (!snapBucket) {
-                setHarnesses((prev) => prev.map((item) => (item.id === harnessId ? { ...item, quota: snap } : item)));
+          bridge
+            .invoke<QuotaGetResult>("quota.refresh", { scope: "harness", scopeId: harnessId })
+            .then((res) => {
+              const snap = res?.snapshot ?? null;
+              const snapBucket = snap?.bucket?.trim() || undefined;
+              if (snap && recordQuotaOverlay(quotaOverlayRef.current, "harness", harnessId, snap, snapBucket)) {
+                if (!snapBucket) {
+                  setHarnesses((prev) => prev.map((item) => (item.id === harnessId ? { ...item, quota: snap } : item)));
+                }
+                const sameSlot = (item: UnifiedQuotaSnapshot) =>
+                  item.scopeId === harnessId && (item.bucket?.trim() || undefined) === snapBucket;
+                setHarnessQuotas((prev) =>
+                  prev.some(sameSlot)
+                    ? prev.map((item) => (sameSlot(item) ? snap : item))
+                    : [...prev, snap],
+                );
               }
-              const sameSlot = (item: UnifiedQuotaSnapshot) =>
-                item.scopeId === harnessId && (item.bucket?.trim() || undefined) === snapBucket;
-              setHarnessQuotas((prev) =>
-                prev.some(sameSlot)
-                  ? prev.map((item) => (sameSlot(item) ? snap : item))
-                  : [...prev, snap],
-              );
-            }
-            if (isFreshValidQuotaSnapshot(snap, prevCheckedAt)) {
-              autoQuota.markRefreshed(`harness:${harnessId}`);
-            }
-          }),
+              recordItemOutcome(snap, prevCheckedAt, hadPrior, `harness:${harnessId}`);
+            })
+            .catch(() => {
+              failed += 1;
+            }),
         );
       }
-      await Promise.allSettled(tasks);
+      await Promise.all(tasks);
+      const summary: PoolRefreshSummary = { total, succeeded, failed, empty, retainedCache };
+      setNotice(formatBatchQuotaRefreshNotice(summary, i18n.get()));
+      return poolRefreshSummaryToButtonResult(summary);
     } finally {
       setRefreshingAllQuotas(false);
     }
-  }, [accounts, adapterCapabilities, adaptersByTarget, autoQuota, bridge, gatewayQuotasById, gateways, harnessQuotasById, harnesses, refreshingAllQuotas]);
+  }, [accounts, adapterCapabilities, adaptersByTarget, autoQuota, bridge, gatewayQuotasById, gateways, harnessQuotasById, harnesses, refreshingAllQuotas, setNotice]);
 
   const refreshHarnessQuota = useCallback(
-    async (entry: HarnessEntry) => {
-      await refreshQuotaScope("harness", entry.id);
-    },
+    (entry: HarnessEntry): Promise<QuotaRefreshResult> => refreshQuotaScope("harness", entry.id),
     [refreshQuotaScope],
   );
 
   const refreshAccountPool = useCallback(
-    async (targetId: string): Promise<void> => {
-      if (!bridge || !targetId) return;
+    async (targetId: string): Promise<QuotaRefreshResult> => {
+      if (!bridge || !targetId) return "unchanged";
       const prevCheckedById = new Map(accounts.map((acc) => [acc.id, acc.quota?.checkedAt ?? null]));
       const hadCachedAccountIds = new Set(accounts.filter((acc) => Boolean(acc.quota)).map((acc) => acc.id));
       const key = `quota:pool:${targetId}`;
@@ -1492,9 +1536,15 @@ export function useIdentityWorkbenchController(options: {
             );
           }
           await loadAll();
-          const summary = summarizePoolRefreshResults(res.results, (accountId) => hadCachedAccountIds.has(accountId));
+          const summary = summarizePoolRefreshResults(
+            res.results,
+            (accountId) => hadCachedAccountIds.has(accountId),
+            prevCheckedById,
+          );
           setNotice(formatPoolRefreshNotice(summary, i18n.get()));
+          return poolRefreshSummaryToButtonResult(summary);
         }
+        return "unchanged";
       } catch (error) {
         setNotice({ tone: "error", text: formatVortexError(error) });
         throw error;
@@ -1502,7 +1552,7 @@ export function useIdentityWorkbenchController(options: {
         setBusyKey((cur) => (cur === key ? null : cur));
       }
     },
-    [accounts, autoQuota, bridge, loadAll],
+    [accounts, autoQuota, bridge, loadAll, setNotice],
   );
 
   const refreshAccountStatus = useCallback(

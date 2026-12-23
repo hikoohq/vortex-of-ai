@@ -3868,12 +3868,13 @@ describe("AccountAuthDialog P0-11 status-read resilience & MarketInstallPanel er
               } as T;
             }
             if (method === "harnessAccounts.pool.refresh") {
+              const refreshedAt = new Date(Date.now() + 1000).toISOString();
               return {
                 targetId: "codex-cli",
                 results: [
-                  { accountId: "acc-1", snapshot: accounts[0]!.quota },
-                  { accountId: "acc-2", snapshot: accounts[1]!.quota },
-                  { accountId: "acc-3", snapshot: accounts[2]!.quota },
+                  { accountId: "acc-1", snapshot: { ...accounts[0]!.quota!, checkedAt: refreshedAt } },
+                  { accountId: "acc-2", snapshot: { ...accounts[1]!.quota!, checkedAt: refreshedAt } },
+                  { accountId: "acc-3", snapshot: { ...accounts[2]!.quota!, checkedAt: refreshedAt } },
                   { accountId: "acc-4", snapshot: null, error: "FAILED_PRECONDITION" },
                 ],
                 pool: {
@@ -6010,6 +6011,120 @@ describe("HarnessAccountsPanel native slot interactions (TODO #AF)", () => {
         }
       } finally {
         document.documentElement.classList.remove("is-embedded");
+        await act(async () => { root.unmount(); });
+      }
+    });
+  });
+
+  it("pool.refresh returning unchanged checkedAt keeps cache notice without green check", async () => {
+    await withFakeDom(async ({ document }) => {
+      const flush = () => new Promise<void>((resolve) => setTimeout(resolve, 0));
+      const container = document.createElement("div");
+      document.body.appendChild(container);
+      const staleIso = "2026-01-01T00:00:00.000Z";
+      const futureIso = new Date(Date.now() + 90_000).toISOString();
+
+      const makeAcc = (id: string, label: string, rank: number, priority: number) => ({
+        id,
+        targetId: "codex-cli",
+        label,
+        rank,
+        priority,
+        enabled: true,
+        lastAuthState: "logged-in" as const,
+        createdAt: staleIso,
+        updatedAt: staleIso,
+        usedBy: [],
+        quota: {
+          scope: "account" as const,
+          scopeId: id,
+          state: "ok" as const,
+          source: "adapter-query" as const,
+          checkedAt: staleIso,
+          windows: [{ key: "5h", usedPercent: 20, resetsAt: futureIso }],
+        },
+      });
+
+      const accounts = [
+        makeAcc("acc-1", "Alpha", 1, 0),
+        makeAcc("acc-2", "Beta", 2, 1),
+        makeAcc("acc-3", "Gamma", 3, 2),
+        makeAcc("acc-4", "Delta", 4, 3),
+      ];
+
+      const bridge: UiBridge = {
+        invoke: async <T,>(method: string): Promise<T> => {
+          if (method === "harnessAccounts.pool.refresh") {
+            return {
+              targetId: "codex-cli",
+              results: [
+                { accountId: "acc-1", snapshot: accounts[0]!.quota },
+                { accountId: "acc-2", snapshot: accounts[1]!.quota },
+                { accountId: "acc-3", snapshot: accounts[2]!.quota },
+                { accountId: "acc-4", snapshot: null, error: "FAILED_PRECONDITION" },
+              ],
+              pool: {
+                targetId: "codex-cli",
+                selectedAccountId: "acc-1",
+                fallbackUsed: false,
+                exhausted: false,
+                candidates: [],
+              },
+            } as T;
+          }
+          return {} as T;
+        },
+        onEvent: () => () => {},
+        getPreferences: async () => ({} as UiPreferences),
+        setPreferences: async () => ({} as UiPreferences),
+        onPreferencesChange: () => () => {},
+      };
+
+      const root = createRoot(container as unknown as Element);
+      try {
+        await act(async () => {
+          root.render(
+            <UiBridgeProvider bridge={bridge} scrollbars="native">
+              <PaperToastProvider>
+                <HarnessAccountsPanel
+                  harnessId="codex-main"
+                  targetId="codex-cli"
+                  targetName="Codex"
+                  accounts={accounts}
+                  loading={false}
+                  onReload={async () => {}}
+                />
+              </PaperToastProvider>
+            </UiBridgeProvider>,
+          );
+        });
+        await act(async () => { await flush(); });
+
+        const refreshAllBtn = document.body.findAll(
+          (el) => el.tagName === "BUTTON" && el.getAttribute("data-action") === "quota-matrix-refresh-all",
+        )[0];
+        assert.ok(refreshAllBtn, "expected refresh-all button");
+
+        await clickButton(refreshAllBtn);
+        // Wait past MIN_REFRESH_SPIN_MS (650ms) so the button settles its post-refresh phase.
+        await act(async () => {
+          await new Promise((resolve) => setTimeout(resolve, 720));
+        });
+
+        const notices = document.body.findAll(
+          (el) => el.getAttribute("data-tone") === "warn" && /保留/.test(el.textContent),
+        );
+        assert.ok(notices.length > 0, "expected retained-cache warn notice for unchanged pool.refresh snapshots");
+        const noticeText = notices[0]!.textContent;
+        assert.match(noticeText, /3 个保留缓存/);
+        assert.match(noticeText, /1 个失败/);
+        assert.doesNotMatch(noticeText, /已刷新|成功/);
+
+        assert.notEqual(refreshAllBtn.getAttribute("data-refresh-phase"), "ok");
+        assert.equal(refreshAllBtn.getAttribute("data-refresh-phase"), "unchanged");
+        assert.ok(!refreshAllBtn.className.includes("is-ok"));
+        assert.doesNotMatch(refreshAllBtn.textContent, /已刷新/);
+      } finally {
         await act(async () => { root.unmount(); });
       }
     });
