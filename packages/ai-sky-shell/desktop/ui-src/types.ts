@@ -482,3 +482,40 @@ export function hasPluginIssue(item: PluginInventoryItem): boolean {
     item.signatureStatus === "untrusted-key"
   );
 }
+
+export interface WorkbenchCliSessionSummary {
+  runningCount: number;
+  awaitingCount: number;
+  errorExitedCount: number;
+  attentionCount: number;
+}
+
+export function summarizeWorkbenchCliSessions(
+  sessions: readonly {
+    status: string;
+    activity?: string;
+    exitCode?: number | null;
+    signal?: string | null;
+  }[],
+): WorkbenchCliSessionSummary {
+  let runningCount = 0;
+  let awaitingCount = 0;
+  let errorExitedCount = 0;
+  for (const session of sessions) {
+    if (session.status === "running") {
+      runningCount += 1;
+      if (session.activity === "awaiting-input") awaitingCount += 1;
+    } else if (session.status === "exited") {
+      const hasErrorExit =
+        (typeof session.exitCode === "number" && session.exitCode !== 0) ||
+        Boolean(session.signal);
+      if (hasErrorExit) errorExitedCount += 1;
+    }
+  }
+  return {
+    runningCount,
+    awaitingCount,
+    errorExitedCount,
+    attentionCount: awaitingCount + errorExitedCount,
+  };
+}

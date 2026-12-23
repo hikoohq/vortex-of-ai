@@ -34,6 +34,9 @@ interface LoadedChromeModule {
   getEvaluationComingSoonContent: () => { title: string; badge: string; subtitle: string };
   useSkyChrome: (opts: Record<string, unknown>) => void;
   SHELL_SLOTS: readonly { pageId: string }[];
+  summarizeWorkbenchCliSessions: (
+    sessions: readonly { status: string; activity?: string; exitCode?: number | null; signal?: string | null }[],
+  ) => { runningCount: number; awaitingCount: number; errorExitedCount: number; attentionCount: number };
   SKY_MESSAGES: MessageBundle;
   registerSkyI18n: () => void;
 }
@@ -46,7 +49,7 @@ function loadModule(): Promise<LoadedChromeModule> {
       'export { CatalogView } from "./CatalogView.tsx";',
       'export { EvaluationComingSoon, getEvaluationComingSoonContent } from "./EvaluationComingSoon.tsx";',
       'export { useSkyChrome } from "./skyChrome.tsx";',
-      'export { SHELL_SLOTS } from "./types.ts";',
+      'export { SHELL_SLOTS, summarizeWorkbenchCliSessions } from "./types.ts";',
     ].join("\n"),
   ));
 }
@@ -290,5 +293,33 @@ describe("Wave A sky-shell catalog and top chrome behavior", () => {
     } finally {
       i18n.set(prevLocale);
     }
+  });
+
+  it("B13+H4: summarizes running, awaiting-input, and non-zero/signaled exited workbench CLI sessions", async () => {
+    const { summarizeWorkbenchCliSessions } = await loadModule();
+    // Pure idle running pane -> running=1, attention=0
+    assert.deepEqual(
+      summarizeWorkbenchCliSessions([{ status: "running", activity: "idle" }]),
+      { runningCount: 1, awaitingCount: 0, errorExitedCount: 0, attentionCount: 0 },
+    );
+    // Sole pane abnormal exit (exitCode != 0 or signal) -> running=0, errorExited=1, attention=1
+    assert.deepEqual(
+      summarizeWorkbenchCliSessions([{ status: "exited", exitCode: 1, signal: null }]),
+      { runningCount: 0, awaitingCount: 0, errorExitedCount: 1, attentionCount: 1 },
+    );
+    assert.deepEqual(
+      summarizeWorkbenchCliSessions([{ status: "exited", exitCode: null, signal: "SIGTERM" }]),
+      { runningCount: 0, awaitingCount: 0, errorExitedCount: 1, attentionCount: 1 },
+    );
+    // Normal exit (exitCode 0) -> attention=0; mixed running + awaiting + error -> all counted accurately
+    assert.deepEqual(
+      summarizeWorkbenchCliSessions([
+        { status: "exited", exitCode: 0, signal: null },
+        { status: "running", activity: "active" },
+        { status: "running", activity: "awaiting-input" },
+        { status: "exited", exitCode: 2, signal: null },
+      ]),
+      { runningCount: 2, awaitingCount: 1, errorExitedCount: 1, attentionCount: 2 },
+    );
   });
 });

@@ -82,6 +82,42 @@ test("ACP retries once after the timed-out child and its mounted resources have 
   await session.close();
 });
 
+for (const method of ["session/update", "session/request_permission"] as const) {
+  test(`ACP skips retry after ${method} arrives before a session/new timeout`, async t => {
+    const onNew = t.mock.fn((_attempt: number) => {});
+    const stopAndConfirmCleanup = t.mock.fn(async () => true);
+    const opening = withAcpColdStartRetry(async attempt => {
+      const input = new PassThrough(), output = new PassThrough();
+      const peer = new JsonRpcPeer(new LineTransport({ input, output }));
+      const agentPeer = new JsonRpcPeer(new LineTransport({ input: output, output: input }));
+      const stop = async () => { peer.close(); agentPeer.close(); };
+      t.after(stop);
+      agentPeer.onRequest("session/new", () => {
+        onNew(attempt);
+        if (attempt === 2) return { sessionId: "duplicate" };
+        if (method === "session/update") {
+          agentPeer.notify(method, { sessionId: "native", update: chunk("agent", "Session started") });
+        } else {
+          void agentPeer.call(method, { session: { sessionId: "native" }, options: [] }).catch(() => undefined);
+        }
+        return new Promise(() => {});
+      });
+      return openAcpSession({
+        peer, steering: false, closeSession: false, agentCapabilities: {}, failureContext: () => undefined,
+        stop, stopAndConfirmCleanup: async () => { await stop(); return stopAndConfirmCleanup(); },
+      }, { ...agent, cwd: process.cwd(), sessionOpenTimeoutMs: 60 });
+    }, { backoffMs: 1 });
+    await assert.rejects(opening, {
+      code: "TIMEOUT",
+      message: /Automatic retry was skipped to avoid creating a duplicate session/,
+      details: { code: "ACP_SESSION_OPEN_TIMEOUT", phase: "session-open", method: "session/new",
+        timeoutMs: 60, mcpServers: [], sessionObserved: true, retryable: false },
+    });
+    assert.deepEqual(onNew.mock.calls.map(call => call.arguments[0]), [1]);
+    assert.equal(stopAndConfirmCleanup.mock.callCount(), 1);
+  });
+}
+
 test("ACP retry requires cleanup confirmation and stops on resume, abort, or a second failure", async t => {
   const f = await fakeAgent(t);
   const resume = t.mock.fn(async () =>

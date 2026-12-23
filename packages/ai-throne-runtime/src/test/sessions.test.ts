@@ -241,6 +241,40 @@ test("only ask_user host MCP calls wait without an RPC deadline", () => {
   assert.equal(isTurnRpc("hostMcp.tools", { tool: "ask_user" }), false);
 });
 
+const memberToolCalls = [
+  ...["start_member", "restart_member", "add_member", "configure_member", "fallback_member"]
+    .map(tool => [{ name: "hikoo-group-chat", tool, arguments: { memberId: "worker" } }, 240_000] as const),
+  ...Object.entries({ start: 240_000, restart: 240_000, stop: 120_000 })
+    .map(([action, timeout]) => [{ name: "hikoo-secretary", tool: "manage_group_member", arguments: { action } }, timeout] as const),
+];
+
+test("host MCP member tools get the session open timeout in the worker", () => {
+  for (const [params, timeout] of memberToolCalls) {
+    assert.equal(hostCallTimeoutMs("hostMcp.call", params), timeout, JSON.stringify(params));
+  }
+  assert.equal(hostCallTimeoutMs("hostMcp.call", { tool: "manage_group_member" }), 120_000);
+  assert.equal(hostCallTimeoutMs("hostMcp.call", { tool: "list_groups" }), 120_000);
+  assert.equal(hostCallTimeoutMs("hostMcp.call", { tool: "ask_user" }), 0);
+});
+
+test("ThroneClient forwards host MCP member tool deadlines with the delegation envelope", async t => {
+  const peer = new JsonRpcPeer(new LineTransport({ input: new PassThrough(), output: new PassThrough() }));
+  const rpc = t.mock.method(peer, "call", async () => ({}));
+  const client = Reflect.construct(ThroneClient, [peer, "shell", { autoSpawn: false }]) as ThroneClient;
+  t.after(() => client.close());
+  const pluginId = "hikoo.as-ai-has-written";
+  const calls = [...memberToolCalls,
+    [{ name: "hikoo-secretary", tool: "list_groups", arguments: {} }, 120_000] as const,
+    [{ name: "hikoo-secretary", tool: "ask_user", arguments: { question: "Continue?" } }, 0] as const,
+  ];
+  for (const [params, timeout] of calls) {
+    await client.call(pluginId, "hostMcp.call", params);
+    assert.deepEqual(rpc.mock.calls.at(-1)?.arguments, ["plugins.call", { id: pluginId, method: "hostMcp.call", params, window: undefined }, timeout]);
+    await client.request("hostMcp.call", params);
+    assert.deepEqual(rpc.mock.calls.at(-1)?.arguments, ["hostMcp.call", params, timeout]);
+  }
+});
+
 test("the remote adapter forwards archiving only when its capability and method are advertised", async (t) => {
   const f = await setupSessions(t), id = "vortex.adapter.archive-fixture", method = "adapter.session.archive";
   Object.assign(f.adapter.capabilities, { archiveSession: true });

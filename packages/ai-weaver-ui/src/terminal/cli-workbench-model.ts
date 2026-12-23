@@ -632,3 +632,8 @@ export function matchTerminalHostShortcut(
   if (!event.shiftKey && event.code === "BracketRight") return "focus-next";
   return null;
 }
+
+/** Only focus an embedded xterm instance when it is both visible and the active/focused pane. */
+export function shouldFocusEmbeddedTerminal(visible: boolean, focused: boolean): boolean {
+  return visible && focused;
+}

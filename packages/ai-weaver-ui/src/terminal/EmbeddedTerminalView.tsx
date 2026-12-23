@@ -8,7 +8,11 @@ import type {
 import { useUiBridge, useUiEvent, useUiLocale } from "../react/bridge.js";
 import { formatVortexError } from "../react/errors.js";
 import { theme } from "../theme.js";
-import { classifyTerminalSeq, createTerminalResizeSync } from "./cli-workbench-model.js";
+import {
+  classifyTerminalSeq,
+  createTerminalResizeSync,
+  shouldFocusEmbeddedTerminal,
+} from "./cli-workbench-model.js";
 import {
   TERMINAL_DEFAULT_FONT_SIZE,
   clampTerminalFontSize,
@@ -47,6 +51,10 @@ export interface EmbeddedTerminalViewProps {
   title?: string;
   subtitle?: string;
   visible?: boolean;
+  /** Whether this pane should own keyboard focus when visible (default true for single-pane callers). */
+  focused?: boolean;
+  /** Increment to explicitly request xterm keyboard focus while visible && focused. */
+  focusNonce?: number;
   hideHeader?: boolean;
   clearSignal?: number;
   scrollback?: number;
@@ -100,6 +108,8 @@ export function EmbeddedTerminalView({
   title,
   subtitle,
   visible = true,
+  focused = true,
+  focusNonce = 0,
   hideHeader = false,
   clearSignal = 0,
   scrollback,
@@ -149,6 +159,7 @@ export function EmbeddedTerminalView({
   const bridgeRef = useRef(bridge);
   const terminalIdRef = useRef(terminalId);
   const visibleRef = useRef(visible);
+  const focusedRef = useRef(focused);
   const fontSizeRef = useRef(fontSize);
   const scrollbackRef = useRef(scrollback);
   const themeRef = useRef(resolved.theme);
@@ -161,6 +172,7 @@ export function EmbeddedTerminalView({
   bridgeRef.current = bridge;
   terminalIdRef.current = terminalId;
   visibleRef.current = visible;
+  focusedRef.current = focused;
   fontSizeRef.current = fontSize;
   scrollbackRef.current = scrollback;
   themeRef.current = resolved.theme;
@@ -420,7 +432,9 @@ export function EmbeddedTerminalView({
         fitNow(true);
         requestAnimationFrame(() => {
           fitNow(false);
-          instRef.current?.term.focus();
+          if (shouldFocusEmbeddedTerminal(visibleRef.current, focusedRef.current)) {
+            instRef.current?.term.focus();
+          }
         });
       } catch (error) {
         if (mountedRef.current && attachEpochRef.current === epoch) {
@@ -452,7 +466,7 @@ export function EmbeddedTerminalView({
       host,
       fontSize: fontSizeRef.current,
       scrollback: scrollbackRef.current,
-      cursorBlink: visibleRef.current,
+      cursorBlink: shouldFocusEmbeddedTerminal(visibleRef.current, focusedRef.current),
       theme: themeRef.current,
       getFontSize: () => fontSizeRef.current,
       onFontSizeChange: handleFontSizeChange,
@@ -518,12 +532,12 @@ export function EmbeddedTerminalView({
     };
   }, [terminalId, bridge, visible, attachCurrent, releaseForId]);
 
-  // Live-update theme, fontSize, scrollback & visibility cursorBlink without clearing scrollback.
+  // Live-update theme, fontSize, scrollback & visibility/focus cursorBlink without clearing scrollback.
   useEffect(() => {
     const inst = instRef.current;
     if (!inst) return;
     inst.term.options.theme = resolved.theme;
-    inst.term.options.cursorBlink = visible;
+    inst.term.options.cursorBlink = shouldFocusEmbeddedTerminal(visible, focused);
     if (
       typeof scrollback === "number" &&
       Number.isFinite(scrollback) &&
@@ -542,7 +556,18 @@ export function EmbeddedTerminalView({
       return () => cancelAnimationFrame(frame);
     }
     return undefined;
-  }, [resolved.theme, fontSize, scrollback, visible, fitNow]);
+  }, [resolved.theme, fontSize, scrollback, visible, focused, fitNow]);
+
+  // Transfer xterm keyboard focus whenever this pane becomes visible & focused (or focusNonce bumps).
+  useEffect(() => {
+    if (!shouldFocusEmbeddedTerminal(visible, focused)) return;
+    const frame = requestAnimationFrame(() => {
+      if (shouldFocusEmbeddedTerminal(visibleRef.current, focusedRef.current)) {
+        instRef.current?.term.focus();
+      }
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [terminalId, visible, focused, focusNonce]);
 
   useUiEvent<PeerTerminalDataEvent>("terminal.data", (ev) => {
     if (

@@ -2,6 +2,7 @@ const privateSendMethods = new Set(["secretary.chat.send", "members.directSend",
 const sessionOpenMethods = new Set([
   "sessions.open", "sessions.openMember", "sessions.resume", "members.start", "members.restart", "relay.start", "secretary.session.start",
 ]);
+const sessionOpenTools = new Set(["start_member", "restart_member", "add_member", "configure_member", "fallback_member"]);
 const qoderWizardTargets = new Set(["qoder-cli", "qoder-cn-cli"]);
 
 /** Covers two ACP launch attempts and their cleanup and backoff. */
@@ -23,8 +24,15 @@ export function isTurnRpc(method: unknown, params?: unknown): boolean {
     typeof input.text === "string" && /^\/[^\s/]+(?=\s|$)/.test(input.text.trimStart());
 }
 
-export function sessionOpenRpcTimeoutMs(method: unknown): number | undefined {
-  return typeof method === "string" && sessionOpenMethods.has(method) ? SESSION_OPEN_RPC_TIMEOUT_MS : undefined;
+export function sessionOpenRpcTimeoutMs(method: unknown, params?: unknown): number | undefined {
+  if (typeof method === "string" && sessionOpenMethods.has(method)) return SESSION_OPEN_RPC_TIMEOUT_MS;
+  if (method !== "hostMcp.call" || typeof params !== "object" || params === null) return;
+  const { tool, arguments: args } = params as Record<string, unknown>;
+  if (typeof tool === "string" && sessionOpenTools.has(tool)) return SESSION_OPEN_RPC_TIMEOUT_MS;
+  if (tool === "manage_group_member" && typeof args === "object" && args !== null) {
+    const { action } = args as Record<string, unknown>;
+    if (typeof action === "string" && action !== "stop") return SESSION_OPEN_RPC_TIMEOUT_MS;
+  }
 }
 
 export function gatewayWizardTimeoutMs(method: unknown, params?: unknown): number | undefined {
@@ -37,5 +45,5 @@ export function gatewayWizardTimeoutMs(method: unknown, params?: unknown): numbe
 }
 
 export function hostCallTimeoutMs(method: unknown, params: unknown): number {
-  return isTurnRpc(method, params) ? 0 : sessionOpenRpcTimeoutMs(method) ?? gatewayWizardTimeoutMs(method, params) ?? 120_000;
+  return isTurnRpc(method, params) ? 0 : sessionOpenRpcTimeoutMs(method, params) ?? gatewayWizardTimeoutMs(method, params) ?? 120_000;
 }

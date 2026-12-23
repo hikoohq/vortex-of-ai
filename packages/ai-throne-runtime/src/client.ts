@@ -609,7 +609,8 @@ export class ThroneClient {
     // Reconnect before a new request. Never retry a submitted call with an unknown outcome.
     const delegated = method === "plugins.call" || method === "capabilities.call";
     const defaultTimeout = delegated ? hostCallTimeoutMs(params.method, params.params)
-      : method === "plugins.install" ? 180_000 : sessionOpenRpcTimeoutMs(method) ?? 120_000;
+      : method === "hostMcp.call" ? hostCallTimeoutMs(method, params)
+      : method === "plugins.install" ? 180_000 : sessionOpenRpcTimeoutMs(method, params) ?? 120_000;
     return this.peer.call<T>(method, params, timeoutMs ?? defaultTimeout);
   }
   listPlugins() {

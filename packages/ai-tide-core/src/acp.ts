@@ -267,15 +267,27 @@ export function acpCommandsUpdate(update: unknown) {
   if (frame?.sessionUpdate === "available_commands_update") return readAcpCommands(frame.availableCommands);
 }
 
+const observedAcpSessions = new WeakSet<JsonRpcPeer>();
+
 export function captureAcpCommands(peer: JsonRpcPeer) {
   const pending = new Map<string, HarnessNativeCommand[]>();
-  const dispose = peer.onNotification("session/update", (params) => {
+  const observeSession = (params: Record<string, unknown>) => {
+    if ([params.sessionId, asRecord(params.session)?.sessionId].some(id => typeof id === "string" && id.trim().length > 0)) {
+      observedAcpSessions.add(peer);
+    }
+  };
+  const offNotifications = peer.onAnyNotification((_, params) => observeSession(params));
+  const offPermission = peer.onRequest("session/request_permission", (params) => {
+    observeSession(params);
+    return { outcome: { outcome: "cancelled" } };
+  });
+  const offCommands = peer.onNotification("session/update", (params) => {
     const commands = acpCommandsUpdate(params.update);
     if (typeof params.sessionId === "string" && commands) pending.set(params.sessionId, commands);
   });
   return {
     read: (sessionId: string, response: unknown) => pending.get(sessionId) ?? readAcpCommands(asRecord(response)?.availableCommands),
-    dispose,
+    dispose: () => { offNotifications(); offPermission(); offCommands(); },
   };
 }
 
@@ -592,16 +604,19 @@ type AcpSessionOpenFailureOptions = Pick<AcpSessionOpenOptions, "label" | "sessi
   mcpServers?: readonly { name: string }[];
 };
 
-function acpSessionOpenFailure(error: unknown, options: AcpSessionOpenFailureOptions, diagnostic?: string, cleaned = false) {
+function acpSessionOpenFailure(error: unknown, options: AcpSessionOpenFailureOptions, diagnostic?: string,
+  cleaned = false, sessionObserved = false) {
   const method = isVortexError(error) && error.code === "TIMEOUT" ? error.details?.method : undefined;
   if (method === "session/new" || method === "session/load" || method === "session/resume") {
     const { label, sessionOpenTimeoutMs: timeoutMs = DEFAULT_ACP_SESSION_OPEN_TIMEOUT_MS } = options;
     const mcpServers = options.mcpServers?.map(({ name }) => name) ?? [];
     return timeoutError(
       `${label} ACP initialized, but ${method} timed out after ${timeoutMs} ms. Check the remote connection and MCP startup (configured MCP: ${mcpServers.join(", ") || "none"}).`
-        + (diagnostic ? ` ${diagnostic}` : ""),
+        + (diagnostic ? ` ${diagnostic}` : "")
+        + (sessionObserved ? " A session event arrived before cleanup. Automatic retry was skipped to avoid creating a duplicate session." : ""),
       { code: "ACP_SESSION_OPEN_TIMEOUT", phase: "session-open", method, timeoutMs, mcpServers,
-        retryable: method === "session/new" && cleaned, ...(diagnostic && { diagnostic }) },
+        retryable: method === "session/new" && cleaned && !sessionObserved, ...(sessionObserved && { sessionObserved }),
+        ...(diagnostic && { diagnostic }) },
     );
   }
   const classified = classifyAcpError(error, options);
@@ -612,13 +627,14 @@ function acpSessionOpenFailure(error: unknown, options: AcpSessionOpenFailureOpt
 
 /** Adapters that open ACP sessions directly can share the same diagnostic and cleanup contract. */
 export async function stopAcpAfterSessionOpenFailure(
-  connection: Pick<AcpConnection, "failureContext" | "stop" | "stopAndConfirmCleanup">,
+  connection: Pick<AcpConnection, "failureContext" | "stop" | "stopAndConfirmCleanup"> & { peer?: JsonRpcPeer },
   error: unknown,
   options: AcpSessionOpenFailureOptions,
 ): Promise<Error> {
   const diagnostic = connection.failureContext();
   const cleaned = await (connection.stopAndConfirmCleanup?.() ?? connection.stop()).catch(() => false);
-  return acpSessionOpenFailure(error, options, diagnostic, cleaned === true);
+  const sessionObserved = connection.peer !== undefined && observedAcpSessions.has(connection.peer);
+  return acpSessionOpenFailure(error, options, diagnostic, cleaned === true, sessionObserved);
 }
 
 /** Use only for cold starts whose driver can safely repeat session/new after cleanup. */

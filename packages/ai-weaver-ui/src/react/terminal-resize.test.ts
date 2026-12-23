@@ -5,6 +5,7 @@ import {
   createTerminalResizeSync,
   fitXtermLocal,
   matchTerminalHostShortcut,
+  shouldFocusEmbeddedTerminal,
   type FittableXtermTarget,
   type TerminalResizeRequest,
 } from "../terminal/cli-workbench-model.js";
@@ -293,5 +294,12 @@ describe("#9 EmbeddedTerminalView PTY resize sync", () => {
     ]) {
       assert.equal(matchTerminalHostShortcut(nativeKey), null);
     }
+  });
+
+  it("B06: only focuses embedded xterm when both visible and focused (prevents late sibling attach stealing focus)", () => {
+    assert.equal(shouldFocusEmbeddedTerminal(true, true), true);
+    assert.equal(shouldFocusEmbeddedTerminal(true, false), false);
+    assert.equal(shouldFocusEmbeddedTerminal(false, true), false);
+    assert.equal(shouldFocusEmbeddedTerminal(false, false), false);
   });
 });

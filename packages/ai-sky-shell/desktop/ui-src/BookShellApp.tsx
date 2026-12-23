@@ -81,6 +81,7 @@ import {
   slotForPageId,
   slotFullTitle,
   slotRailLabel,
+  summarizeWorkbenchCliSessions,
   toolForSlot,
   viewIdForPageId,
   type PluginInventory,
@@ -200,16 +201,10 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
     }
     return { open: nativeTerminalOpen, runningCount, tuiCount: 0 };
   }, [nativeOverlaysAvailable, fallbackTerminalSummary, dockSessions, nativeTerminalOpen]);
-  const { cliRunningCount, cliAttentionCount } = useMemo(() => {
-    let running = 0;
-    let attention = 0;
-    for (const session of workbenchSessions) {
-      if (session.status !== "running") continue;
-      running += 1;
-      if (session.activity === "awaiting-input") attention += 1;
-    }
-    return { cliRunningCount: running, cliAttentionCount: attention };
-  }, [workbenchSessions]);
+  const {
+    runningCount: cliRunningCount,
+    attentionCount: cliAttentionCount,
+  } = useMemo(() => summarizeWorkbenchCliSessions(workbenchSessions), [workbenchSessions]);
   const notificationSummary = useMemo(
     () => ({ open: notificationOpen, unreadCount: notificationUnreadCount }),
     [notificationOpen, notificationUnreadCount],
@@ -1559,21 +1554,28 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
       activeDots.set("market", blockingAria);
     }
     if (cliAttentionCount > 0) {
-      activeDots.set("written-chat", tr("sky.chrome.cliAttentionDotAria", "有 CLI 窗格等待输入或确认"));
+      activeDots.set("written-chat", tr("sky.chrome.cliAttentionDotAria", "有 CLI 窗格等待输入或异常退出"));
     }
     for (const slot of SHELL_SLOTS) {
       const btn = document.getElementById(`tab-${slot.pageId}`);
       if (!btn) continue;
       if (slot.pageId === "written-chat") {
         const baseTitle = slotFullTitle(slot);
+        const existingBadge = btn.querySelector<HTMLElement>(".sky-bookmark-count");
         if (cliRunningCount > 0) {
           btn.title = baseTitle + tr("sky.chrome.cliRunningTitleSuffix", "（{count} 个 CLI 运行中）", {
             count: cliRunningCount,
           });
           btn.dataset.cliRunning = String(cliRunningCount);
+          const badge = existingBadge ?? document.createElement("span");
+          badge.className = "sky-bookmark-count";
+          badge.setAttribute("aria-hidden", "true");
+          badge.textContent = cliRunningCount > 99 ? "99+" : String(cliRunningCount);
+          if (!existingBadge) btn.append(badge);
         } else {
           btn.title = baseTitle;
           delete btn.dataset.cliRunning;
+          existingBadge?.remove();
         }
       }
       const existing = btn.querySelector<HTMLElement>(".sky-bookmark-dot");

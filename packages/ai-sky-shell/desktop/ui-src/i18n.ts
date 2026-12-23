@@ -269,7 +269,7 @@ export const SKY_MESSAGES: MessageBundle = {
   "sky.onboarding.installWrittenAction": { "zh-CN": "先安装「如AI所书」→", en: "Install As AI Has Written →" },
   "sky.onboarding.writtenMissingNote": { "zh-CN": "这需要「如AI所书」插件（聊天、秘书、团队和 CLI 组都在里面），点下方按钮去安装。", en: "This needs the As AI Has Written plugin (chat, secretaries, teams, and CLI groups). Click below to install it." },
   "sky.catalog.cliRunningBadgeAria": { "zh-CN": "{count} 个 CLI 窗格运行中", en: "{count} CLI panes running" },
-  "sky.chrome.cliAttentionDotAria": { "zh-CN": "有 CLI 窗格等待输入或确认", en: "CLI panes waiting for input" },
+  "sky.chrome.cliAttentionDotAria": { "zh-CN": "有 CLI 窗格等待输入或异常退出", en: "CLI panes waiting for input or exited with error" },
   "sky.chrome.cliRunningTitleSuffix": { "zh-CN": "（{count} 个 CLI 运行中）", en: " ({count} CLI running)" },
   "sky.chrome.writtenRequiredForCli": { "zh-CN": "请先在「插件与市场」安装「如AI所书」以使用 CLI 组。", en: "Install As AI Has Written in Plugins & Market to use CLI Groups." },
   "sky.catalog.statusBookmarks": { "zh-CN": "{count} 枚书签", en: "{count} bookmarks" },

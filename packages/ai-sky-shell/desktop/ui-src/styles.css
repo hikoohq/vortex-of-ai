@@ -454,12 +454,41 @@ body {
   position: absolute;
   top: 5px;
   right: 6px;
+  z-index: var(--sp-z-controls);
   width: 8px;
   height: 8px;
   border-radius: 999px;
   background: var(--sp-tone-error);
   border: 1.5px solid var(--sp-paper);
   pointer-events: none;
+}
+.capability-tabs button .sky-bookmark-count {
+  position: absolute;
+  top: 3px;
+  right: 5px;
+  z-index: var(--sp-z-controls);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 15px;
+  height: 15px;
+  padding: 0 4px;
+  border: 1.5px solid var(--sp-paper);
+  border-radius: 999px;
+  background: var(--sp-primary);
+  color: var(--sp-primary-ink);
+  font-size: 0.58rem;
+  font-weight: 700;
+  line-height: 1;
+  pointer-events: none;
+}
+.capability-tabs button[data-cli-running][aria-selected="true"]::after {
+  opacity: 0;
+}
+.capability-tabs button[data-cli-running] .sky-bookmark-dot {
+  top: auto;
+  bottom: 4px;
+  right: 6px;
 }
 .hikoo-tabbed-page {
   padding-top: var(--sp-space-2, 8px) !important;
