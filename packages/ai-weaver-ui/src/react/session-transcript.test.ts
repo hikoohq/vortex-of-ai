@@ -389,6 +389,57 @@ describe("Wave A part-level & liveTurn tool folding", () => {
       assert.equal(histGroup.getAttribute("data-open"), "false", "single click must collapse inherited open tool-group");
     });
   });
+
+  it("redraws only the parts of a running turn that changed", async () => {
+    let finishedDraws = 0;
+    const finished: HarnessMessagePart = {
+      type: "tool",
+      callId: "t1",
+      name: "Read",
+      status: "completed",
+      get title() {
+        finishedDraws += 1;
+        return "a.ts";
+      },
+    };
+    let liveTurn = {
+      messageId: "turn-1",
+      status: "running" as const,
+      parts: [
+        finished,
+        { type: "notice", text: "分隔" },
+        { type: "tool", callId: "t2", name: "Bash", status: "completed" },
+        { type: "tool", callId: "t3", name: "Bash", status: "running" },
+      ] as HarnessMessagePart[],
+    };
+    await withMiniDom(async ({ container, root }) => {
+      const render = () =>
+        act(async () => {
+          root.render(
+            createElement(SessionTranscriptView, { messages: [], liveTurn, onOpenDesktop: () => undefined, onInterrupt: () => undefined }),
+          );
+        });
+      const groupTitle = () => {
+        const text = (node: MiniNode): string => (node instanceof MiniText ? node.nodeValue : node.childNodes.map(text).join("") || (node as unknown as { textContent?: string }).textContent || "");
+        return text(container.findAll((el) => el.className === "spt-tool-group-title")[0]!);
+      };
+      await render();
+      const drawsAfterMount = finishedDraws;
+      assert.ok(drawsAfterMount > 0);
+      const titleBefore = groupTitle();
+
+      liveTurn = applyTurnEventToLiveTurn(liveTurn, {
+        type: "tool-update",
+        messageId: "turn-1",
+        callId: "t3",
+        name: "Bash",
+        status: "completed",
+      }) as typeof liveTurn;
+      await render();
+      assert.notEqual(groupTitle(), titleBefore, "a finished step updates the summary of its group");
+      assert.equal(finishedDraws, drawsAfterMount, "a step that did not change is not drawn again");
+    });
+  });
 });
 
 class MiniNode {
