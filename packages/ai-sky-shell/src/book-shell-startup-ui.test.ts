@@ -761,7 +761,18 @@ describe("Wave 0 Item 1: BookShellApp startup decoupling, CatalogView hibernatio
         const bridge: UiBridge = {
           platform: "darwin",
           invoke: async <T,>(method: string, params?: unknown) => {
-            if (method === "shell.listTools") return [] as T;
+            if (method === "shell.listTools") {
+              return [
+                {
+                  id: "hikoo.path-of-ai",
+                  pluginId: "hikoo.path-of-ai",
+                  name: "Path of AI",
+                  version: "0.1.5",
+                  modes: ["embedded"],
+                  embeddedUrl: "vortex://hikoo.path-of-ai/0.1.5/index.html#embedded",
+                },
+              ] as T;
+            }
             if (method === "throne.plugins.inventory") return { plugins: [] } as T;
             if (method === "harnessAccounts.list") return { accounts: [] } as T;
             if (method === "harnesses.list") {
@@ -848,7 +859,9 @@ describe("Wave 0 Item 1: BookShellApp startup decoupling, CatalogView hibernatio
           assert.equal(previewCompleted, 20);
           assert.ok(peakPreviewInFlight > 0 && peakPreviewInFlight <= 4, `mcp.preview peak concurrency must be <=4, got ${peakPreviewInFlight}`);
           const settingsTab = dom.tabsByPage.get("settings");
+          const pathTab = dom.tabsByPage.get("plugin-hikoo-path-of-ai");
           assert.ok(settingsTab?.querySelector(".sky-bookmark-dot"), "mcp-19 granted=false must surface settings blocking dot");
+          assert.equal(pathTab?.querySelector(".sky-bookmark-dot"), null, "path blocking dot must start absent when harness is granted");
 
           // Unchanged resources.list on opendata.changed must NOT bump refreshKey or trigger extra harnesses.list.
           const harnessesBeforeNoop = harnessesCalls;
@@ -873,6 +886,7 @@ describe("Wave 0 Item 1: BookShellApp startup decoupling, CatalogView hibernatio
             await flushMicrotasks(8);
           });
           assert.equal(harnessesCalls, callsAfterFirst + 1, "harnesses.changed must immediately issue a fresh harnesses.list instead of reusing stale in-flight request");
+          assert.ok(pathTab?.querySelector(".sky-bookmark-dot"), "fresh harnesses.list granted=false must raise path blocking dot");
           // Resolving the stale first call late must NOT clear the fresh blocking dot.
           await act(async () => {
             staleInFlight.resolve({
@@ -889,7 +903,22 @@ describe("Wave 0 Item 1: BookShellApp startup decoupling, CatalogView hibernatio
             });
             await flushMicrotasks(8);
           });
-          assert.ok(settingsTab?.querySelector(".sky-bookmark-dot"), "stale harnesses.list resolution must not clobber fresh blocking dot");
+          assert.ok(pathTab?.querySelector(".sky-bookmark-dot"), "stale harnesses.list resolution must not clobber fresh path blocking dot");
+          assert.ok(settingsTab?.querySelector(".sky-bookmark-dot"), "stale harnesses.list resolution must not clobber fresh settings blocking dot");
+
+          // BULL/B-12: overlapping syncBlockingDots rounds on the same shell instance must share the 4-slot cap.
+          peakPreviewInFlight = 0;
+          await act(async () => {
+            emit(HARNESS_ACCOUNTS_CHANGED_EVENT, {});
+            emit("harnesses.changed", {});
+            emit(HARNESS_ACCOUNTS_CHANGED_EVENT, {});
+            await new Promise((r) => setTimeout(r, 120));
+            await flushMicrotasks(12);
+          });
+          assert.ok(
+            peakPreviewInFlight > 0 && peakPreviewInFlight <= 4,
+            `overlapping refresh rounds must still cap mcp.preview peak concurrency at <=4, got ${peakPreviewInFlight}`,
+          );
 
           // Failure on resources refresh marks dirty flag; returning to catalog flushes dirty flag and refetches.
           resourcesShouldFail = true;

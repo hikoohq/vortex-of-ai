@@ -1,5 +1,6 @@
 import * as assert from "node:assert/strict";
 import { lstat, mkdir, readFile, realpath, rename, rm, symlink, writeFile } from "node:fs/promises";
+import { createRequire, syncBuiltinESMExports } from "node:module";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { busy, callerKey, validateAdapterInfo, type AdapterCapabilitySummary, type HarnessArchiveSessionOptions, type HarnessSessionStatus, type HarnessTuiPrepareOptions, type HarnessTurnEvent, type HarnessTurnResult, type RpcCallContext, type SessionsHistoryResult, type SessionsListRecordsResult } from "@hikoo-core/ai-law-contracts";
@@ -410,6 +411,22 @@ test("history triples select the member index and preserve ownership", async (t)
   for (const caller of [owner, outsider]) await assert.rejects(f.call("sessions.history", { ...locator, recordId }, caller), denied);
 });
 
+test("history locators cannot cross callers or take an offline member read outside its workspace", async t => {
+  const f = await openMember(t), { id, recordId, nativeSessionId } = f.opened;
+  await f.call("harness.closeSession", { sessionId: id });
+  const native = { targetId: f.adapter.targetId, nativeSessionId, harnessId: "local", cwd: f.workspace };
+  const reads = t.mock.method(f.adapter, "readHistory");
+  assert.equal((await f.call<SessionsHistoryResult>("sessions.history", native, archive)).source, "offline");
+  await assert.rejects(f.call("sessions.history", native, outsider), denied);
+  await assert.rejects(f.call("sessions.history", { ...locator, recordId, cwd: f.root }, archive), { code: "INVALID_ARGUMENT" });
+  const index = (await readSessionIndex(f.workspace, locator.memberId))!, [record] = index.records;
+  record["x-vortex"] = { ...record["x-vortex"] as object, cwd: f.root };
+  await writeSessionIndex(f.workspace, locator.memberId, index);
+  await assert.rejects(f.call("sessions.history", native, archive),
+    { code: "INVALID_ARGUMENT", message: "Member cwd must stay inside its workspace." });
+  assert.equal(reads.mock.callCount(), 1);
+});
+
 test("standalone session predecessors accept only valid IDs from trusted callers and survive resume", async t => {
   const f = await setupSessions(t);
   await f.confirm();
@@ -655,6 +672,65 @@ test("batch session lookup validates the caller and the entire request before lo
   ]) await assert.rejects(active(params), invalid);
   assert.deepEqual(await active({ workspaceIds: [] }, host), { workspaces: {} });
   assert.deepEqual(await active({ workspaceIds: Array(500).fill("project"), includePending: false }), { workspaces: { project: [] } });
+});
+
+test("batch session lookup avoids empty disk reads and partitions seats without rescanning them per workspace", async t => {
+  const f = await setupSessions(t);
+  const workspaceIds = ["project", "north", "east", "west"];
+  const roots = [f.workspace, ...workspaceIds.slice(1).map(id => join(f.root, id))];
+  for (const [index, rootPath] of roots.entries()) {
+    if (index === 0) continue;
+    await mkdir(rootPath);
+    await createWorkspace(f.home, { id: workspaceIds[index], name: workspaceIds[index], rootPath, repos: [] });
+  }
+
+  const fs = createRequire(import.meta.url)("node:fs/promises") as typeof import("node:fs/promises");
+  const registrationPaths = workspaceIds.map(id => join(f.home, "workspaces", id + ".json"));
+  const registrations = t.mock.method(fs, "lstat"), canonical = t.mock.method(fs, "realpath"), stats = t.mock.method(fs, "stat");
+  const reads = () => [
+    registrations.mock.calls.filter(call => registrationPaths.includes(String(call.arguments[0]))).length,
+    canonical.mock.calls.filter(call => roots.includes(String(call.arguments[0]))).length,
+    stats.mock.calls.filter(call => roots.includes(String(call.arguments[0]))).length,
+  ];
+  const active = f.resources["sessions"]["active"];
+  const batch = () => f.resources.activeInWorkspaces({ workspaceIds }, owner);
+  const singles = async () => Object.fromEntries(await Promise.all(workspaceIds.map(async workspaceId =>
+    [workspaceId, await f.resources.activeInWorkspace({ workspaceId }, owner)] as const)));
+  syncBuiltinESMExports();
+  try {
+    assert.deepEqual((await batch()).workspaces, Object.fromEntries(workspaceIds.map(id => [id, []])));
+    const emptyReads = reads();
+    let workspaceChecks = 0;
+    for (let i = 0; i < 8; i++) {
+      const index = i % 2;
+      active.set("seat-" + i, {
+        get workspaceId() { workspaceChecks++; return workspaceIds[index]; },
+        memberId: "lead", cwd: roots[index], release: async () => {},
+      });
+    }
+    const expected = await singles(), singleChecks = workspaceChecks;
+    const before = reads();
+    workspaceChecks = 0;
+    assert.deepEqual((await batch()).workspaces, expected);
+    const scopedReads = reads().map((count, index) => count - before[index]);
+    t.diagnostic(`empty registration/realpath/stat calls: ${emptyReads.join("/")}; scoped calls: ${scopedReads.join("/")}`);
+    t.diagnostic(`workspace comparisons for four workspaces and eight seats: ${singleChecks} per-workspace, ${workspaceChecks} batch`);
+    assert.deepEqual(emptyReads, [0, 0, 0]);
+    assert.deepEqual(scopedReads, [2, 2, 2]);
+    assert.deepEqual([singleChecks, workspaceChecks], [32, 8]);
+
+    const seat = active.get("seat-0")!;
+    active.delete("seat-0");
+    active.set("cwd-only", { workspaceId: workspaceIds[0], cwd: roots[0], release: async () => {} });
+    active.set("seat-0", seat);
+    const mixed = (await batch()).workspaces;
+    assert.deepEqual(mixed, await singles());
+    assert.deepEqual(mixed.project.slice(-2).map(row => row.recordId), ["cwd-only", "seat-0"]);
+  } finally {
+    for (const spy of [registrations, canonical, stats]) spy.mock.restore();
+    syncBuiltinESMExports();
+    active.clear();
+  }
 });
 
 test("batch session lookup preserves cwd and member ownership across aliases and broken registrations", async t => {

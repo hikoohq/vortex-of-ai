@@ -820,4 +820,151 @@ describe("Wave 0 Item 2 base: IdentityWorkbench shared catalog & progressive quo
       i18n.set(prevLocale);
     }
   });
+
+  it("BULL/B-03 & BULL/B-06: keeps catalog-seeded base unverified (not trusted/launchable) while harnesses.list is pending or rejected, and preserves account binding with retry when harnessAccounts.list fails", async () => {
+    const prevLocale = i18n.get();
+    i18n.set("zh-CN");
+    try {
+      await withFakeDom(async ({ container }) => {
+        let harnessesAttempt = 0;
+        let accountsAttempt = 0;
+        let harnessesDef = createDeferred<{ harnesses: HarnessEntry[]; adapters: unknown[]; issues: unknown[] }>();
+        let accountsDef = createDeferred<{ accounts: HarnessAccountSummary[] }>();
+
+        const catalogWithOpenTui: IdentityCatalogResponse = {
+          ...makeFixtureCatalog(),
+          harnessCapabilities: {
+            "claude-main": {
+              openTui: true,
+              identityLogin: true,
+              modelOverride: true,
+              supportedModelProtocols: [],
+            },
+          },
+        };
+
+        const bridge: UiBridge = {
+          platform: "darwin",
+          invoke: async <T,>(method: string) => {
+            if (method === "core.identities.catalog") return catalogWithOpenTui as T;
+            if (method === "harnesses.list") {
+              harnessesAttempt += 1;
+              return harnessesDef.promise as Promise<T>;
+            }
+            if (method === "harnessAccounts.list") {
+              accountsAttempt += 1;
+              return accountsDef.promise as Promise<T>;
+            }
+            if (method === "quota.list") return { items: [] } as T;
+            if (method === "harnesses.nativeAssets") return { id: "claude-main", skills: [], mcps: [], plugins: [] } as T;
+            if (method === "harnesses.listModels") return { models: [], source: "none" } as T;
+            return {} as T;
+          },
+          onEvent: () => () => undefined,
+          getPreferences: async () => ({ ...DEFAULT_UI_PREFERENCES, confirmBeforeSave: false }),
+          setPreferences: async (patch) => ({ ...DEFAULT_UI_PREFERENCES, confirmBeforeSave: false, ...patch }),
+          onPreferencesChange: () => () => undefined,
+          chooseDirectory: async () => null,
+          chooseFile: async () => null,
+          openExternal: async () => undefined,
+        };
+
+        const root = createRoot(container as unknown as Element);
+        try {
+          await act(async () => {
+            root.render(
+              createElement(UiBridgeProvider, {
+                bridge,
+                scrollbars: "native",
+                children: createElement(PaperToastProvider, {
+                  children: createElement(IdentityWorkbench, {
+                    surface: "embedded",
+                    active: true,
+                    initialRef: { harness: "claude-main" },
+                  }),
+                }),
+              }),
+            );
+            await flushMicrotasks(10);
+          });
+
+          // Pending harnesses.list: base row must show verifying state, NEVER trusted, and launch must be disabled.
+          assert.doesNotMatch(container.textContent, /基类已信任|已信任/, "provisional base must not show trusted before harnesses.list resolves");
+          assert.match(container.textContent, /核验中/, "provisional base should show verifying state");
+          const launchBtnPending = container.findAll((el) => el.getAttribute("data-action") === "launch-base-identity")[0];
+          assert.ok(launchBtnPending, "expected launch-base-identity button");
+          assert.equal(launchBtnPending.disabled, true, "launch must stay disabled while harnesses.list is pending");
+
+          // Reject harnesses.list: must STILL stay unverified/disabled and offer explicit retry button.
+          await act(async () => {
+            harnessesDef.reject(new Error("daemon probe timeout"));
+            await flushMicrotasks(10);
+          });
+          assert.doesNotMatch(container.textContent, /基类已信任|已信任/, "rejected harnesses.list must not mark base trusted");
+          assert.match(container.textContent, /核验失败/, "rejected harnesses.list must surface verification failure");
+          const launchBtnFailed = container.findAll((el) => el.getAttribute("data-action") === "launch-base-identity")[0];
+          assert.equal(launchBtnFailed?.disabled, true, "launch must stay disabled after harnesses.list failure");
+          const retryHarnessBtn = container.findAll((el) => el.getAttribute("data-action") === "retry-harnesses-verify")[0];
+          assert.ok(retryHarnessBtn, "expected retry button when harnesses.list fails");
+
+          // Retry harnesses.list -> succeeds; reject harnessAccounts.list -> check BULL/B-06 on derived identity!
+          harnessesDef = createDeferred();
+          accountsDef = createDeferred();
+          await act(async () => {
+            (getReactProps(retryHarnessBtn)?.onClick as (() => void) | undefined)?.();
+            await flushMicrotasks(4);
+            harnessesDef.resolve({ harnesses: [makeFullHarness()], adapters: [], issues: [] });
+            accountsDef.reject(new Error("accounts backend unavailable"));
+            await flushMicrotasks(10);
+          });
+          assert.ok(harnessesAttempt >= 2, "retry must re-invoke harnesses.list");
+          const launchBtnVerified = container.findAll((el) => el.getAttribute("data-action") === "launch-base-identity")[0];
+          assert.equal(launchBtnVerified?.disabled, false, "launch should enable once real harnesses.list confirms trusted");
+
+          // Switch to derived identity 'writer' bound to acc-1 -> must NOT falsely say '已删除账号' / '官方账号不存在'.
+          const writerNode = container.findAll((el) => el.getAttribute("data-tree-node") === "identity:writer")[0];
+          const writerSelectBtn = writerNode?.findAll((el) => el.classList.contains("sp-idw-derived-select"))[0];
+          assert.ok(writerSelectBtn);
+          await act(async () => {
+            (getReactProps(writerSelectBtn)?.onClick as (() => void) | undefined)?.();
+            await flushMicrotasks(10);
+          });
+          assert.doesNotMatch(container.textContent, /已删除账号|官方账号不存在|请重新绑定官方账号/, "account list failure must not claim bound account was deleted");
+          assert.match(container.textContent, /官方账号列表加载失败|账号加载失败/, "must surface explicit account load failure");
+          const retryAccBtn = container.findAll((el) => el.getAttribute("data-action") === "retry-accounts-load")[0];
+          assert.ok(retryAccBtn, "expected retry button when harnessAccounts.list fails");
+
+          // Retry recovers accounts cleanly.
+          const accBeforeRetry = accountsAttempt;
+          accountsDef = createDeferred();
+          await act(async () => {
+            (getReactProps(retryAccBtn)?.onClick as (() => void) | undefined)?.();
+            await flushMicrotasks(4);
+            accountsDef.resolve({
+              accounts: [
+                {
+                  id: "acc-1",
+                  targetId: "claude-code-cli",
+                  label: "Recovered Official Account",
+                  enabled: true,
+                  rank: 1,
+                  lastAuthState: "logged-in",
+                  quota: null,
+                } as HarnessAccountSummary,
+              ],
+            });
+            await flushMicrotasks(10);
+          });
+          assert.ok(accountsAttempt > accBeforeRetry, "retry must re-invoke harnessAccounts.list");
+          assert.match(container.textContent, /Recovered Official Account/, "retry must restore official account display");
+        } finally {
+          await act(async () => {
+            root.unmount();
+          });
+        }
+      });
+    } finally {
+      i18n.set(prevLocale);
+    }
+  });
 });

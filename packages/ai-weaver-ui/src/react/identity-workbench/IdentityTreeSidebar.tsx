@@ -38,7 +38,16 @@ import {
 } from "./model.js";
 import type { WorkbenchSelection } from "./use-identity-workbench.js";
 
-function harnessTone(entry: HarnessEntry): { tone: "ok" | "waiting" | "error"; label: string } {
+function harnessTone(
+  entry: HarnessEntry,
+  harnessesLoaded = true,
+  harnessesLoadError: string | null = null,
+): { tone: "ok" | "waiting" | "error"; label: string } {
+  if (!harnessesLoaded) {
+    return harnessesLoadError
+      ? { tone: "error", label: tr("shared.harness.statusVerifyFailed", "核验失败") }
+      : { tone: "waiting", label: tr("shared.harness.statusVerifying", "核验中…") };
+  }
   if (!entry.available) {
     return { tone: "error", label: tr("shared.harness.statusUnavailable", "不可用") };
   }
@@ -72,6 +81,7 @@ export interface IdentityTreeSidebarProps {
   quotasLoaded?: boolean;
   /** False while async `harnesses.list` is still in flight on initial load. */
   harnessesLoaded?: boolean;
+  harnessesLoadError?: string | null;
   allTags: readonly string[];
   selection: WorkbenchSelection;
   focusSeq?: number;
@@ -145,6 +155,7 @@ export const IdentityTreeSidebar = memo(function IdentityTreeSidebar({
   accountsLoaded = true,
   quotasLoaded = true,
   harnessesLoaded = true,
+  harnessesLoadError = null,
   allTags,
   selection,
   focusSeq,
@@ -467,7 +478,9 @@ export const IdentityTreeSidebar = memo(function IdentityTreeSidebar({
             {treeGroups.map((group) => {
               const isCollapsed = collapsedIds.has(group.harnessId) && !filter.query.trim();
               const isBaseSelected = selection?.kind === "base" && selection.harnessId === group.harnessId;
-              const status = group.harness ? harnessTone(group.harness) : null;
+              const status = group.harness
+                ? harnessTone(group.harness, harnessesLoaded, harnessesLoadError)
+                : null;
               const groupCapabilities = group.harness
                 ? resolveEffectiveHarnessCapabilities({
                     harnessId: group.harness.id,

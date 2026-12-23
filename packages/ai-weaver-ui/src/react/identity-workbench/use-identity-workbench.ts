@@ -200,7 +200,7 @@ export function useIdentityWorkbenchController(options: {
   active?: boolean;
   initialRef?: CoreIdentityRef | null;
   refreshKey?: number;
-  loadCatalog?: () => Promise<IdentityCatalogResponse>;
+  loadCatalog?: (opts?: { forceFresh?: boolean }) => Promise<IdentityCatalogResponse>;
   onCatalogLoaded?: (catalog: IdentityCatalogResponse) => void;
   onChanged?: (change?: { savedIdentity?: IdentityWorkbenchItem }) => void;
 }) {
@@ -248,7 +248,9 @@ export function useIdentityWorkbenchController(options: {
   const [loading, setLoading] = useState(false);
   const [loadedOnce, setLoadedOnce] = useState(false);
   const [harnessesLoaded, setHarnessesLoaded] = useState(false);
+  const [harnessesLoadError, setHarnessesLoadError] = useState<string | null>(null);
   const [accountsLoaded, setAccountsLoaded] = useState(false);
+  const [accountsLoadError, setAccountsLoadError] = useState<string | null>(null);
   const [harnessQuotasLoaded, setHarnessQuotasLoaded] = useState(false);
   const [gatewayQuotasLoaded, setGatewayQuotasLoaded] = useState(false);
   const quotasLoaded = harnessQuotasLoaded && gatewayQuotasLoaded;
@@ -374,7 +376,7 @@ export function useIdentityWorkbenchController(options: {
     [identities],
   );
 
-  const loadAll = useCallback(async (opts?: { throwOnCatalogError?: boolean; awaitHarnesses?: boolean }) => {
+  const loadAll = useCallback(async (opts?: { throwOnCatalogError?: boolean; awaitHarnesses?: boolean; reuseInFlightCatalog?: boolean }) => {
     if (!bridge) {
       if (opts?.throwOnCatalogError) {
         throw new Error(tr("shared.identity.toolDrawer.noBridge", "当前环境未连接后台服务，无法读取或保存工具配置。"));
@@ -385,13 +387,12 @@ export function useIdentityWorkbenchController(options: {
     const catalogSeq = ++catalogSeqRef.current;
     const quotaSinceSeq = quotaOverlayRef.current.seq;
     setLoading(true);
+    setHarnessesLoadError(null);
+    setAccountsLoadError(null);
 
     let catalogIssuesInSeq: Array<{ kind?: string; file: string; message: string }> = [];
     let harnessIssuesInSeq: Array<{ kind?: string; file: string; message: string }> = [];
     let harnessSettledInSeq = false;
-    let harnessFailedInSeq = false;
-    let catalogFailedInSeq = false;
-    let catalogFailureReason: unknown = null;
 
     const syncMergedIssues = () => {
       setCatalogIssues([...harnessIssuesInSeq, ...catalogIssuesInSeq]);
@@ -399,7 +400,7 @@ export function useIdentityWorkbenchController(options: {
 
     // Launch all 5 requests concurrently; Phase A (catalog) renders immediately while Phase B supplements independently.
     const catalogPromise = loadCatalogRef.current
-      ? loadCatalogRef.current()
+      ? loadCatalogRef.current({ forceFresh: !opts?.reuseInFlightCatalog })
       : bridge.invoke<IdentityCatalogResponse>("core.identities.catalog", { includeDocument: true });
     const harnessPromise = bridge.invoke<HarnessListResponse>("harnesses.list", {});
     const accountsPromise = bridge.invoke<HarnessAccountsListResult>("harnessAccounts.list", {});
@@ -419,6 +420,7 @@ export function useIdentityWorkbenchController(options: {
         harnessesRef.current = nextHarnesses;
         setHarnesses(nextHarnesses);
         setAdapters(nextAdapters);
+        setHarnessesLoadError(null);
         setHarnessesLoaded(true);
         syncMergedIssues();
 
@@ -433,14 +435,10 @@ export function useIdentityWorkbenchController(options: {
           setDraft((prev) => (prev.harness ? prev : { ...prev, harness: nextHarnesses[0].id }));
         }
       },
-      () => {
+      (reason) => {
         if (!mountedRef.current || seq !== loadSeqRef.current) return;
         harnessSettledInSeq = true;
-        harnessFailedInSeq = true;
-        setHarnessesLoaded(true);
-        if (catalogFailedInSeq && !opts?.throwOnCatalogError) {
-          setNotice({ tone: "error", text: formatIdentityError(catalogFailureReason) });
-        }
+        setHarnessesLoadError(formatIdentityError(reason));
       },
     );
 
@@ -539,16 +537,12 @@ export function useIdentityWorkbenchController(options: {
       },
       (reason) => {
         if (!mountedRef.current || seq !== loadSeqRef.current || catalogSeq !== catalogSeqRef.current) return;
-        catalogFailedInSeq = true;
-        catalogFailureReason = reason;
         setLoading(false);
         setLoadedOnce(true);
         if (opts?.throwOnCatalogError) {
           throw reason;
         }
-        if (harnessFailedInSeq) {
-          setNotice({ tone: "error", text: formatIdentityError(reason) });
-        }
+        setNotice({ tone: "error", text: formatIdentityError(reason) });
       },
     );
 
@@ -561,11 +555,12 @@ export function useIdentityWorkbenchController(options: {
             quota: resolveFreshQuota(quotaOverlayRef.current, quotaSinceSeq, "account", acc.id, acc.quota ?? null),
           })),
         );
+        setAccountsLoadError(null);
         setAccountsLoaded(true);
       },
-      () => {
+      (reason) => {
         if (!mountedRef.current || seq !== loadSeqRef.current) return;
-        setAccountsLoaded(true);
+        setAccountsLoadError(formatIdentityError(reason));
       },
     );
 
@@ -651,9 +646,10 @@ export function useIdentityWorkbenchController(options: {
   useEffect(() => {
     if (!active) return;
     if (!hasTriggeredLoadRef.current || staleWhileHiddenRef.current) {
+      const isInitialMount = !hasTriggeredLoadRef.current && !staleWhileHiddenRef.current;
       hasTriggeredLoadRef.current = true;
       staleWhileHiddenRef.current = false;
-      void loadAll();
+      void loadAll({ reuseInFlightCatalog: isInitialMount });
     }
   }, [active, loadAll]);
 
@@ -1662,7 +1658,9 @@ export function useIdentityWorkbenchController(options: {
     loading,
     loadedOnce,
     harnessesLoaded,
+    harnessesLoadError,
     accountsLoaded,
+    accountsLoadError,
     quotasLoaded,
     supplementLoading,
     busyKey,

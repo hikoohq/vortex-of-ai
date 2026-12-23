@@ -49,7 +49,7 @@ export interface IdentityWorkbenchProps {
   focusRequest?: IdentityWorkbenchFocusRequest | null;
   refreshKey?: number;
   /** Host-injected in-flight-shared catalog loader; defaults to direct `core.identities.catalog` invoke. */
-  loadCatalog?: () => Promise<IdentityCatalogResponse>;
+  loadCatalog?: (opts?: { forceFresh?: boolean }) => Promise<IdentityCatalogResponse>;
   /** Syncs the latest valid catalog back to the host after each effective load. */
   onCatalogLoaded?: (catalog: IdentityCatalogResponse) => void;
   onLaunch?: (request: IdentityLaunchRequest) => void;
@@ -314,6 +314,7 @@ export function IdentityWorkbench({
           harnessQuota={ctrl.harnessQuotasById.get(ctrl.selectedHarness.id) ?? ctrl.selectedHarness.quota ?? null}
           quotasLoaded={ctrl.quotasLoaded}
           harnessesLoaded={ctrl.harnessesLoaded}
+          harnessesLoadError={ctrl.harnessesLoadError}
           adapters={ctrl.adapters}
           harnessCapabilities={ctrl.harnessCapabilities}
           derivedChildren={selectedBaseChildren}
@@ -340,6 +341,7 @@ export function IdentityWorkbench({
           onRequestRemove={(entry) => ctrl.setConfirmRemoveHarness(entry)}
           onSyncNative={(entry) => void ctrl.syncHarnessNativeAssets(entry)}
           onRefreshQuota={(entry) => ctrl.refreshHarnessQuota(entry)}
+          onRetryHarnesses={() => void ctrl.loadAll()}
           onRescan={() => {
             void ctrl.loadAll();
             void ctrl.runDiscover();
@@ -399,6 +401,7 @@ export function IdentityWorkbench({
           harnessQuotasById={ctrl.harnessQuotasById}
           gatewayQuotasById={ctrl.gatewayQuotasById}
           accountsLoaded={ctrl.accountsLoaded}
+          accountsLoadError={ctrl.accountsLoadError}
           quotasLoaded={ctrl.quotasLoaded}
           harnessesLoaded={ctrl.harnessesLoaded}
           allTags={ctrl.allTags}
@@ -566,6 +569,7 @@ export function IdentityWorkbench({
             accountsLoaded={ctrl.accountsLoaded}
             quotasLoaded={ctrl.quotasLoaded}
             harnessesLoaded={ctrl.harnessesLoaded}
+            harnessesLoadError={ctrl.harnessesLoadError}
             allTags={ctrl.allTags}
             selection={ctrl.selection}
             focusSeq={focusRequest?.seq}

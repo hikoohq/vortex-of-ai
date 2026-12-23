@@ -83,6 +83,7 @@ export interface HarnessBaseDetailProps {
   harnessQuota?: UnifiedQuotaSnapshot | null;
   quotasLoaded?: boolean;
   harnessesLoaded?: boolean;
+  harnessesLoadError?: string | null;
   adapters: readonly HarnessAdapterSummary[];
   harnessCapabilities?: Readonly<Record<string, AdapterCapabilitySummary>>;
   derivedChildren: readonly IdentityWorkbenchItem[];
@@ -103,6 +104,7 @@ export interface HarnessBaseDetailProps {
   onRequestRemove: (entry: HarnessEntry) => void;
   onSyncNative: (entry: HarnessEntry) => void;
   onRefreshQuota: (entry: HarnessEntry) => void | Promise<unknown>;
+  onRetryHarnesses?: () => void;
   onRescan?: () => void;
   rescanning?: boolean;
   onOpenGateKeygen?: (gatewayId?: string) => void;
@@ -122,6 +124,7 @@ export function HarnessBaseDetail({
   harnessQuota,
   quotasLoaded = true,
   harnessesLoaded = true,
+  harnessesLoadError = null,
   adapters,
   harnessCapabilities,
   derivedChildren,
@@ -142,6 +145,7 @@ export function HarnessBaseDetail({
   onRequestRemove,
   onSyncNative,
   onRefreshQuota,
+  onRetryHarnesses,
   onRescan,
   rescanning = false,
   onOpenGateKeygen,
@@ -223,16 +227,27 @@ export function HarnessBaseDetail({
     [adaptersByTarget, harness, harnessCapabilities],
   );
   const adapterName = resolveAccountEngineName(harness.targetId, adapter?.displayName);
+  const harnessUnverified = !harnessesLoaded;
   const probeStatus = resolveHarnessProbeStatus({
-    harness,
+    harness: harnessUnverified ? undefined : harness,
     adapter,
+    harnessId: harness.id,
+    targetId: harness.targetId,
     effectiveCapabilities,
     harnessCapabilities,
   });
   const supportsAccounts = !probeStatus.probeFailed && Boolean(effectiveCapabilities?.identityLogin);
   const { supportsTui, supportsDesktop, isDesktopEngine } = probeStatus;
   const supportsDesktopDir = supportsDesktopDirectory(effectiveCapabilities);
-  const status = resolveBaseStatus(harness);
+  const status = harnessUnverified
+    ? {
+        key: "unverified" as const,
+        tone: (harnessesLoadError ? "error" : "waiting") as "error" | "waiting",
+        label: harnessesLoadError
+          ? tr("shared.harness.statusVerifyFailed", "核验失败")
+          : tr("shared.harness.statusVerifying", "核验中…"),
+      }
+    : resolveBaseStatus(harness);
   const desktopLoginMeta = resolveDesktopLoginCardMeta(harness);
   const resolvedQuota = harnessQuota !== undefined ? harnessQuota : (harness.quota ?? null);
   const hasNativeQuota = hasVisibleQuota(resolvedQuota);
@@ -242,7 +257,7 @@ export function HarnessBaseDetail({
     externalKeyConfig === "workbuddy-models-json" || externalKeyConfig === "codebuddy-models-json";
   const modelEffort = useModelAndEffortData({
     supplyMode: "native",
-    harnessId: harness.available && status.key === "granted" ? harness.id : undefined,
+    harnessId: !harnessUnverified && harness.available && status.key === "granted" ? harness.id : undefined,
     capabilities: effectiveCapabilities,
   });
   const coreSpecs = useMemo(() => {
@@ -477,9 +492,12 @@ export function HarnessBaseDetail({
     supportsDesktopDir,
     probeFailed: probeStatus.probeFailed,
   });
-  const baseLaunchDisabled = !harness.available || status.key !== "granted" || !canLaunchAny;
-  const baseLaunchTitle =
-    !harness.available || status.key !== "granted"
+  const baseLaunchDisabled = harnessUnverified || !harness.available || status.key !== "granted" || !canLaunchAny;
+  const baseLaunchTitle = harnessUnverified
+    ? harnessesLoadError
+      ? tr("shared.harness.launchVerifyFailed", "引擎信任状态核验失败，请重试后再启动。")
+      : tr("shared.harness.launchVerifying", "正在核验引擎可用性与信任状态，请稍候。")
+    : !harness.available || status.key !== "granted"
       ? tr("shared.identity.launchNeedTrust", "请先在「安装与信任」确认信任并确保执行入口可用后再启动。")
       : launchUnsupportedHint;
 
@@ -526,7 +544,7 @@ export function HarnessBaseDetail({
             >
               {tr("shared.identity.deriveBtn", "+ 派生身份")}
             </Button>
-            {harness.available && status.key !== "granted" && (
+            {!harnessUnverified && harness.available && status.key !== "granted" && (
               <Button
                 size="small"
                 variant="primary"
@@ -573,7 +591,33 @@ export function HarnessBaseDetail({
           />
         )}
 
-        {!harness.available ? (
+        {harnessUnverified ? (
+          harnessesLoadError ? (
+            <Notice
+              tone="error"
+              title={tr("shared.harness.verifyFailedTitle", "引擎状态核验失败")}
+              text={harnessesLoadError}
+              actions={
+                onRetryHarnesses ? (
+                  <Button
+                    size="small"
+                    variant="primary"
+                    data-action="retry-harnesses-verify"
+                    onClick={onRetryHarnesses}
+                  >
+                    {tr("shared.action.retry", "重试")}
+                  </Button>
+                ) : undefined
+              }
+            />
+          ) : (
+            <Notice
+              tone="info"
+              title={tr("shared.harness.verifyingTitle", "正在核验引擎可用性与信任状态")}
+              text={tr("shared.harness.verifyingText", "正在检查本机程序路径与信任记录，核验完成前暂不可启动。")}
+            />
+          )
+        ) : !harness.available ? (
           <>
             <Notice
               tone="error"

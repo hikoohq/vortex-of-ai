@@ -174,6 +174,7 @@ export interface IdentityDerivedDetailProps {
   harnessQuotasById: ReadonlyMap<string, UnifiedQuotaSnapshot>;
   gatewayQuotasById?: ReadonlyMap<string, UnifiedQuotaSnapshot>;
   accountsLoaded?: boolean;
+  accountsLoadError?: string | null;
   quotasLoaded?: boolean;
   harnessesLoaded?: boolean;
   allTags: readonly string[];
@@ -233,6 +234,7 @@ export const IdentityDerivedDetail = memo(function IdentityDerivedDetail({
   harnessQuotasById,
   gatewayQuotasById,
   accountsLoaded = true,
+  accountsLoadError = null,
   quotasLoaded = true,
   harnessesLoaded = true,
   allTags,
@@ -324,7 +326,7 @@ export const IdentityDerivedDetail = memo(function IdentityDerivedDetail({
   const probeStatus = useMemo(
     () =>
       resolveHarnessProbeStatus({
-        harness: matchedHarness,
+        harness: harnessesLoaded ? matchedHarness : undefined,
         adapter: matchedAdapter,
         harnessId: matchedHarness?.id ?? draft.harness,
         targetId: matchedHarness?.targetId ?? selected?.targetId,
@@ -332,7 +334,7 @@ export const IdentityDerivedDetail = memo(function IdentityDerivedDetail({
         harnessCapabilities,
         adapterCapabilities,
       }),
-    [adapterCapabilities, draft.harness, effectiveCapability, harnessCapabilities, matchedAdapter, matchedHarness, selected?.targetId],
+    [adapterCapabilities, draft.harness, effectiveCapability, harnessCapabilities, harnessesLoaded, matchedAdapter, matchedHarness, selected?.targetId],
   );
   const supportsAccounts = !probeStatus.probeFailed && Boolean(effectiveCapability?.identityLogin);
   const { supportsTui, supportsDesktop } = probeStatus;
@@ -787,7 +789,7 @@ export const IdentityDerivedDetail = memo(function IdentityDerivedDetail({
 
   const supplyDiag = useMemo(
     () =>
-      draft.supplyMode === "account" && !accountsLoaded
+      draft.supplyMode === "account" && (!accountsLoaded || Boolean(accountsLoadError))
         ? null
         : evaluateIdentitySupplyDiagnostics(
             draft,
@@ -798,7 +800,7 @@ export const IdentityDerivedDetail = memo(function IdentityDerivedDetail({
             accounts,
             harnessCapabilities,
           ),
-    [accounts, accountsById, accountsLoaded, adaptersByTarget, draft, gatewaysById, harnessCapabilities, harnesses],
+    [accounts, accountsById, accountsLoadError, accountsLoaded, adaptersByTarget, draft, gatewaysById, harnessCapabilities, harnesses],
   );
 
   const showSubmitErrors = creating ? createSubmitted : basicSubmitted;
@@ -1131,15 +1133,17 @@ export const IdentityDerivedDetail = memo(function IdentityDerivedDetail({
     if (currentId && !opts.some((o) => o.value === currentId)) {
       opts.push({
         value: currentId,
-        label: !accountsLoaded
-          ? tr("shared.identity.accountsLoadingOpt", "正在加载账号…")
-          : isNativeHarnessAccountId(currentId)
-            ? nativeHarnessAccountSlotLabel()
-            : tr("shared.identity.missingAccountOpt", "已删除账号"),
+        label: accountsLoadError
+          ? tr("shared.identity.accountsLoadFailedOpt", "账号加载失败（保留原绑定）")
+          : !accountsLoaded
+            ? tr("shared.identity.accountsLoadingOpt", "正在加载账号…")
+            : isNativeHarnessAccountId(currentId)
+              ? nativeHarnessAccountSlotLabel()
+              : tr("shared.identity.missingAccountOpt", "已删除账号"),
       });
     }
     return opts;
-  }, [accountsLoaded, draft.accountId, locale, targetAccounts]);
+  }, [accountsLoadError, accountsLoaded, draft.accountId, locale, targetAccounts]);
 
   const gatewayOptions = useMemo<SelectOptionItem[]>(() => {
     void locale;
@@ -1938,6 +1942,22 @@ export const IdentityDerivedDetail = memo(function IdentityDerivedDetail({
                       </Button>
                     </div>
                   </Field>
+                  {accountsLoadError && (
+                    <Notice
+                      tone="warn"
+                      title={tr("shared.identity.accountsLoadFailedTitle", "官方账号列表加载失败")}
+                      text={accountsLoadError}
+                      actions={
+                        <Button
+                          size="small"
+                          data-action="retry-accounts-load"
+                          onClick={onReloadAccounts}
+                        >
+                          {tr("shared.action.retry", "重试")}
+                        </Button>
+                      }
+                    />
+                  )}
                   {selectedAccount && (
                     <div className="sp-idw-account-card">
                       <div className="sp-idw-account-card-main">

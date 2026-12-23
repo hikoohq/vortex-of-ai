@@ -57,9 +57,11 @@ import {
 } from "./bookSlots.js";
 import {
   MCP_PREVIEW_CONCURRENCY,
+  createConcurrencyLimiter,
   invalidateSharedHarnessesList,
   invokeSharedHarnessesList,
   mapWithConcurrencySettled,
+  type ConcurrencyLimiter,
 } from "./book-shell-perf.js";
 import { CatalogView } from "./CatalogView.js";
 import {
@@ -1267,6 +1269,10 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
   const blockingDotsProbeRef = useRef(blockingDotsProbe);
   blockingDotsProbeRef.current = blockingDotsProbe;
   const blockingDotsSeqRef = useRef(0);
+  const previewLimiterRef = useRef<ConcurrencyLimiter | null>(null);
+  if (!previewLimiterRef.current) {
+    previewLimiterRef.current = createConcurrencyLimiter(MCP_PREVIEW_CONCURRENCY);
+  }
 
   const syncBlockingDots = useCallback(async () => {
     if (!bridge) return;
@@ -1307,6 +1313,7 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
               harnessId: b.harnessId,
             }),
           () => seq === blockingDotsSeqRef.current,
+          previewLimiterRef.current ?? undefined,
         ),
       ]);
       if (seq !== blockingDotsSeqRef.current) return;

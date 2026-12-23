@@ -135,15 +135,29 @@ export class SessionPlanner {
     if (params.includePending !== undefined && typeof params.includePending !== "boolean") throw invalidArgument("Invalid includePending.");
     const workspaceIds = [...new Set(Array.from(params.workspaceIds, value => id(value, "workspaceId")))];
     const activeRows = [...this.active].filter(([, row]) => !row.pending || params.includePending === true);
-    const lookup = async (workspaceId: string) => {
+    if (!activeRows.length) return { workspaces: Object.fromEntries(workspaceIds.map(workspaceId => [workspaceId, []])) };
+    type IndexedRow = { recordId: string; row: ActiveRecord; index: number };
+    const byWorkspace = new Map<string, IndexedRow[]>(), unscopedRows: IndexedRow[] = [];
+    activeRows.forEach(([recordId, row], index) => {
+      const { workspaceId, memberId } = row, indexed = { recordId, row, index };
+      if (workspaceId !== undefined) {
+        const rows = byWorkspace.get(workspaceId);
+        if (rows) rows.push(indexed);
+        else byWorkspace.set(workspaceId, [indexed]);
+      }
+      if (!memberId) unscopedRows.push(indexed);
+    });
+    const lookup = async (workspaceId: string): Promise<readonly [string, WorkspaceActiveSession[]]> => {
+      const scopedRows = byWorkspace.get(workspaceId) ?? [];
+      if (!scopedRows.length && !unscopedRows.length) return [workspaceId, []];
       const root = await registeredWorkspace(this.services.home, workspaceId).then(async ({ rootPath }) => {
         const canonicalRoot = await canonicalSandboxPath(rootPath);
         return (await stat(canonicalRoot)).isDirectory() ? canonicalRoot : undefined;
       }).catch(() => undefined);
-      const sessions = root ? activeRows
-        .filter(([, row]) => row.workspaceId === workspaceId || !row.memberId && isPathWithin(root, row.cwd))
-        .map(([recordId, { memberId, cwd }]) => ({ ...(memberId && { memberId }), recordId, cwd })) : [];
-      return [workspaceId, sessions] as const;
+      const sessions = root ? [...scopedRows, ...unscopedRows.filter(({ row }) => row.workspaceId !== workspaceId && isPathWithin(root, row.cwd))]
+        .sort((a, b) => a.index - b.index)
+        .map(({ recordId, row: { memberId, cwd } }) => ({ ...(memberId && { memberId }), recordId, cwd })) : [];
+      return [workspaceId, sessions];
     };
     const entries: Array<readonly [string, WorkspaceActiveSession[]]> = [];
     const batchSize = 32;

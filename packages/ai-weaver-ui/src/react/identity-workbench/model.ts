@@ -143,8 +143,10 @@ export function seedHarnessEntryFromCatalog(
     targetId: raw.targetId,
     entryPath: raw.entryPath ?? "",
     resolvedEntry: raw.entryPath ?? "",
-    available: true,
-    granted: true,
+    // Keep provisional catalog-derived rows unverified until `harnesses.list` resolves.
+    available: false,
+    granted: false,
+    approvalState: "pending",
     usedBy: [],
     ...(raw.defaultModel ? { defaultModel: raw.defaultModel } : {}),
     ...(raw.defaultReasoningEffort ? { defaultReasoningEffort: raw.defaultReasoningEffort } : {}),
