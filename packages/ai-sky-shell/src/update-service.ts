@@ -1,14 +1,14 @@
 import { execFile } from "node:child_process";
-import { createHash, verify as cryptoVerify } from "node:crypto";
+import { createHash, randomBytes, verify as cryptoVerify } from "node:crypto";
 import { constants as fsConstants, createWriteStream } from "node:fs";
-import { access, mkdir, mkdtemp, open, readdir, realpath, rename, rm, rmdir, writeFile } from "node:fs/promises";
+import { access, chmod, lstat, mkdir, mkdtemp, open, readdir, readFile, realpath, rename, rm, rmdir, writeFile } from "node:fs/promises";
 import { request as httpRequest, type IncomingMessage } from "node:http";
 import { request as httpsRequest } from "node:https";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { promisify } from "node:util";
 import { failedPrecondition, invalidArgument, isVortexError, unavailable, type NetworkEgressEndpoint } from "@hikoo-core/ai-law-contracts";
-import { isLiteralLoopbackHost } from "@hikoo-core/ai-scroll-spec";
+import { isLiteralLoopbackHost, resolveHikooHome } from "@hikoo-core/ai-scroll-spec";
 import { DEFAULT_PLATFORM_ORIGIN } from "@hikoo-core/ai-throne-runtime";
 import { openProxyConnection, systemProxyFor } from "@hikoo-core/ai-tide-core/net";
 import { waitForProcessExit } from "./autostart.js";
@@ -83,6 +83,8 @@ export interface DesktopUpdateServiceOptions {
   platform?: NodeJS.Platform;
   arch?: string;
   downloadsDir: string;
+  /** Optional path to the persistent anonymous random client key file (defaults to `~/.hikoo/local/client-key`). */
+  clientKeyPath?: string;
   allowLoopbackHttp?: boolean;
   egressEndpoint?: () => Promise<NetworkEgressEndpoint | undefined>;
   /** Optional Ed25519 SPKI PEM public key used to verify release metadata signatures independently of the API host. */
@@ -112,9 +114,53 @@ const PLUGIN_TO_APP_CODE: Record<string, string> = {
 
 const SEMVER_RE = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/;
 const SHA256_RE = /^[0-9a-f]{64}$/i;
+const CLIENT_KEY_RE = /^[0-9a-f]{64}$/;
+const CLIENT_KEY_MAX_BYTES = 256;
 const MAX_METADATA_BYTES = 256 * 1024;
 const MAX_DOWNLOAD_BYTES = 1024 * 1024 * 1024; // 1 GiB safety cap
 const MAX_REDIRECTS = 5;
+
+export function defaultClientKeyPath(hikooHome?: string): string {
+  return join(resolveHikooHome(hikooHome), "local", "client-key");
+}
+
+/**
+ * Loads or generates a persistent 32-byte random hex anonymous client key (0600, atomic write, zero hardware info).
+ * Corrupt, truncated, or non-regular files are transparently healed with a freshly generated key.
+ */
+export async function loadOrCreateClientKey(filePath: string): Promise<string> {
+  try {
+    const st = await lstat(filePath);
+    if (st.isFile() && st.size <= CLIENT_KEY_MAX_BYTES) {
+      const normalized = (await readFile(filePath, "utf8")).trim().toLowerCase();
+      if (CLIENT_KEY_RE.test(normalized)) {
+        if (process.platform !== "win32" && (st.mode & 0o777) !== 0o600) {
+          await chmod(filePath, 0o600).catch(() => {});
+        }
+        return normalized;
+      }
+    }
+  } catch {
+    // Missing, unreadable, or invalid key file; regenerate and atomically persist below.
+  }
+
+  const key = randomBytes(32).toString("hex");
+  const dir = dirname(filePath);
+  let tmpPath: string | undefined;
+  try {
+    await mkdir(dir, { recursive: true, mode: 0o700 });
+    tmpPath = join(dir, `.client-key.${process.pid}.${randomBytes(6).toString("hex")}.tmp`);
+    await writeFile(tmpPath, `${key}\n`, { encoding: "utf8", mode: 0o600, flag: "wx" });
+    if (process.platform !== "win32") {
+      await chmod(tmpPath, 0o600);
+    }
+    await rename(tmpPath, filePath);
+    tmpPath = undefined;
+  } catch {
+    if (tmpPath) await rm(tmpPath, { force: true }).catch(() => {});
+  }
+  return key;
+}
 
 export function mapAppCode(standalonePlugin?: string): string {
   const key = standalonePlugin?.trim();
@@ -270,14 +316,20 @@ async function openStreamWithRedirects(
   allowLoopbackHttp: boolean,
   headers: Record<string, string>,
   endpoint?: DesktopUpdateServiceOptions["egressEndpoint"],
+  sameOrigin?: { origin: string; headers: Record<string, string> },
 ): Promise<IncomingMessage> {
+  let crossedOrigin = Boolean(sameOrigin && url.origin !== sameOrigin.origin);
   for (let redirects = 0; ; redirects++) {
-    const res = await requestUpdate(url, headers, 30_000, "Update download timed out.", endpoint);
+    const hopHeaders = sameOrigin && !crossedOrigin && url.origin === sameOrigin.origin
+      ? { ...headers, ...sameOrigin.headers }
+      : headers;
+    const res = await requestUpdate(url, hopHeaders, 30_000, "Update download timed out.", endpoint);
     const code = res.statusCode ?? 0;
     if (code >= 300 && code < 400 && res.headers.location) {
       res.resume();
       if (redirects >= MAX_REDIRECTS) throw unavailable("Too many redirects while downloading update.");
       url = validateReleaseUrl(new URL(res.headers.location, url).toString(), allowLoopbackHttp);
+      if (sameOrigin && url.origin !== sameOrigin.origin) crossedOrigin = true;
     } else {
       if (code === 200) return res;
       res.resume();
@@ -448,6 +500,7 @@ export async function installMacosDmgUpdate(
 export class DesktopUpdateService {
   private readonly allowLoopbackHttp: boolean;
   private readonly downloadsDir: string;
+  private readonly clientKeyPath: string;
   private readonly platform: NodeJS.Platform;
   private readonly egressEndpoint?: DesktopUpdateServiceOptions["egressEndpoint"];
   private readonly releasePublicKeyPem?: string;
@@ -460,6 +513,8 @@ export class DesktopUpdateService {
   private readonly quitForInstaller?: DesktopUpdateServiceOptions["quitForInstaller"];
   private state: DesktopUpdateState;
   private verifiedRelease?: LatestReleaseInfo;
+  private clientKey?: string;
+  private clientKeyInFlight?: Promise<string>;
   private checkInFlight?: Promise<DesktopUpdateState>;
   private downloadInFlight?: Promise<DesktopUpdateState>;
   private installInFlight?: Promise<DesktopInstallResult>;
@@ -474,6 +529,7 @@ export class DesktopUpdateService {
     const normalized = normalizeOrigin(options.origin ?? envOrigin, allowLoopback);
     this.allowLoopbackHttp = normalized.allowLoopbackHttp;
     this.downloadsDir = options.downloadsDir;
+    this.clientKeyPath = options.clientKeyPath?.trim() || defaultClientKeyPath();
     this.platform = options.platform ?? process.platform;
     this.egressEndpoint = options.egressEndpoint;
     this.releasePublicKeyPem = options.releasePublicKeyPem?.trim() || process.env.HIKOO_RELEASE_PUBLIC_KEY_PEM?.trim() || undefined;
@@ -511,6 +567,25 @@ export class DesktopUpdateService {
       ...this.state,
       ...(this.state.latest ? { latest: { ...this.state.latest } } : {}),
     };
+  }
+
+  isCheckInFlight(): boolean {
+    return Boolean(this.checkInFlight);
+  }
+
+  private async ensureClientKey(): Promise<string> {
+    if (this.clientKey) return this.clientKey;
+    if (!this.clientKeyInFlight) {
+      this.clientKeyInFlight = loadOrCreateClientKey(this.clientKeyPath)
+        .then((key) => {
+          this.clientKey = key;
+          return key;
+        })
+        .finally(() => {
+          this.clientKeyInFlight = undefined;
+        });
+    }
+    return this.clientKeyInFlight;
   }
 
   private updateState(patch: Partial<DesktopUpdateState>): DesktopUpdateState {
@@ -554,7 +629,16 @@ export class DesktopUpdateService {
     url.searchParams.set("client_version", this.state.currentVersion);
 
     try {
-      const res = await fetchJson(url, { "X-Hikoo-Client-Version": this.state.currentVersion }, this.egressEndpoint);
+      const clientKey = await this.ensureClientKey();
+      url.searchParams.set("client_key", clientKey);
+      const res = await fetchJson(
+        url,
+        {
+          "X-Hikoo-Client-Version": this.state.currentVersion,
+          "X-Hikoo-Client-Key": clientKey,
+        },
+        this.egressEndpoint,
+      );
       const checkedAt = new Date().toISOString();
       if (res.status === 404) {
         return this.updateState({
@@ -686,9 +770,14 @@ export class DesktopUpdateService {
     });
 
     try {
-      const stream = await openStreamWithRedirects(url, this.allowLoopbackHttp, {
-        "X-Hikoo-Client-Version": this.state.currentVersion,
-      }, this.egressEndpoint);
+      const clientKey = await this.ensureClientKey();
+      const stream = await openStreamWithRedirects(
+        url,
+        this.allowLoopbackHttp,
+        { "X-Hikoo-Client-Version": this.state.currentVersion },
+        this.egressEndpoint,
+        { origin: this.state.origin, headers: { "X-Hikoo-Client-Key": clientKey } },
+      );
       const contentLen = Number.parseInt(String(stream.headers["content-length"] ?? "0"), 10);
       const totalBytes = Number.isFinite(contentLen) && contentLen > 0 ? contentLen : (latest.fileSize ?? 0);
       const hash = createHash("sha256");

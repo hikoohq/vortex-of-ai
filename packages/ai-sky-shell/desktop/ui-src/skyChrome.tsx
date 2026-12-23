@@ -23,6 +23,22 @@ import {
 
 const SKELETON_LINES = ["title", "", "mid", "", "short"];
 
+export interface SkyUpdateChromeSummary {
+  status: "update-available" | "update-required";
+  version: string;
+  downloadState: "idle" | "downloading" | "verified" | "error";
+  downloadedBytes: number;
+  totalBytes: number;
+  installState: "idle" | "installing" | "error";
+  canAutoInstall?: boolean;
+}
+
+export function computeUpdateDownloadPercent(downloadedBytes: number, totalBytes: number): number | null {
+  if (!Number.isFinite(totalBytes) || totalBytes <= 0) return null;
+  if (!Number.isFinite(downloadedBytes) || downloadedBytes <= 0) return 0;
+  return Math.min(100, Math.max(0, Math.round((downloadedBytes / totalBytes) * 100)));
+}
+
 export function useSkyChrome({
   activePageId,
   activePageRef,
@@ -36,9 +52,11 @@ export function useSkyChrome({
   setPreferences,
   terminalSummary,
   notificationSummary,
+  updateSummary = null,
   serviceOffline = false,
   onToggleNotifications,
   onToggleTerminal,
+  onUpdateAction,
   onError,
 }: {
   activePageId: string;
@@ -53,10 +71,12 @@ export function useSkyChrome({
   setPreferences: (patch: Partial<UiPreferences>) => Promise<UiPreferences>;
   terminalSummary?: TerminalDockSummary;
   notificationSummary?: { open: boolean; unreadCount: number };
+  updateSummary?: SkyUpdateChromeSummary | null;
   /** True while the shell has lost its connection to the background service and is retrying. */
   serviceOffline?: boolean;
   onToggleNotifications?: () => void;
   onToggleTerminal?: () => void;
+  onUpdateAction?: () => void;
   onError: (message: string) => void;
 }): void {
   useEffect(() => {
@@ -69,6 +89,9 @@ export function useSkyChrome({
     const termDockEl = document.getElementById("terminal-dock-root");
     const popoutBtn = document.getElementById("btn-popout-tool");
     const popoutLabel = document.getElementById("popout-tool-label");
+    const updateBtn = document.getElementById("btn-sky-update") as HTMLButtonElement | null;
+    const updateLabelFull = document.getElementById("sky-update-label-full");
+    const updateLabelShort = document.getElementById("sky-update-label-short");
     const notifBtn = document.getElementById("btn-sky-notifications");
     const notifLabel = document.getElementById("sky-notifications-label");
     const notifBadge = document.getElementById("sky-notifications-badge");
@@ -109,6 +132,86 @@ export function useSkyChrome({
       popoutBtn.title = tr("sky.chrome.popoutTitle", "在独立窗口中打开当前工具");
     }
     if (popoutLabel) popoutLabel.textContent = tr("sky.chrome.popoutLabel", "独立窗口");
+    if (updateBtn) {
+      if (!updateSummary) {
+        updateBtn.hidden = true;
+        updateBtn.setAttribute("hidden", "");
+        updateBtn.disabled = false;
+        updateBtn.removeAttribute("disabled");
+        updateBtn.removeAttribute("data-update-phase");
+        updateBtn.setAttribute("aria-busy", "false");
+        updateBtn.classList.remove("is-available", "is-required", "is-downloading", "is-ready", "is-installing", "is-error");
+      } else {
+        const ver = updateSummary.version.replace(/^v/i, "");
+        const isRequired = updateSummary.status === "update-required";
+        const isError = updateSummary.downloadState === "error" || updateSummary.installState === "error";
+        const isInstalling = updateSummary.installState === "installing";
+        const isReady = !isError && !isInstalling && updateSummary.downloadState === "verified";
+        const isDownloading = !isError && !isInstalling && updateSummary.downloadState === "downloading";
+        const pct = computeUpdateDownloadPercent(updateSummary.downloadedBytes, updateSummary.totalBytes);
+
+        let phase: "available" | "required" | "downloading" | "ready" | "installing" | "error";
+        let fullText: string;
+        let shortText: string;
+        let titleText: string;
+
+        if (isError) {
+          phase = "error";
+          fullText = tr("sky.update.pillError", "更新失败 · 查看详情");
+          shortText = tr("sky.update.pillErrorShort", "更新失败");
+          titleText = tr("sky.update.pillErrorTitle", "更新失败，点击前往「设置 → 系统与更新」查看详情并重试");
+        } else if (isInstalling) {
+          phase = "installing";
+          fullText = tr("sky.update.pillInstalling", "正在安装…");
+          shortText = fullText;
+          titleText = fullText;
+        } else if (isReady) {
+          phase = "ready";
+          fullText = tr("sky.update.pillRestart", "重启更新");
+          shortText = tr("sky.update.pillRestartShort", "重启更新");
+          titleText = tr("sky.update.pillRestartTitle", "Hikoo v{version} 已校验完成，点击立即重启更新", { version: ver });
+        } else if (isDownloading) {
+          phase = "downloading";
+          fullText = pct !== null
+            ? tr("sky.update.pillDownloadingPct", "下载中 {percent}%", { percent: pct })
+            : tr("sky.update.pillDownloading", "下载中…");
+          shortText = pct !== null
+            ? tr("sky.update.pillDownloadingPctShort", "下载中 {percent}%", { percent: pct })
+            : tr("sky.update.pillDownloading", "下载中…");
+          titleText = tr("sky.update.pillDownloadingTitle", "正在后台下载并校验 Hikoo v{version}，完成后可一键重启更新", { version: ver });
+        } else {
+          phase = isRequired ? "required" : "available";
+          fullText = isRequired
+            ? tr("sky.update.pillRequired", "强制更新 v{version} · 立即更新", { version: ver })
+            : tr("sky.update.pillAvailable", "发现新版本 v{version} · 立即更新", { version: ver });
+          shortText = isRequired
+            ? tr("sky.update.pillRequiredShort", "强制更新 v{version}", { version: ver })
+            : tr("sky.update.pillAvailableShort", "更新 v{version}", { version: ver });
+          titleText = isRequired
+            ? tr("sky.update.pillRequiredTitle", "当前版本低于最低兼容要求，点击立即更新至 Hikoo v{version}", { version: ver })
+            : tr("sky.update.pillAvailableTitle", "点击立即下载并校验 Hikoo v{version}", { version: ver });
+        }
+
+        const busy = isDownloading || isInstalling;
+        updateBtn.hidden = false;
+        updateBtn.removeAttribute("hidden");
+        updateBtn.disabled = busy;
+        if (busy) updateBtn.setAttribute("disabled", "");
+        else updateBtn.removeAttribute("disabled");
+        updateBtn.setAttribute("data-update-phase", phase);
+        updateBtn.setAttribute("aria-busy", String(busy));
+        updateBtn.setAttribute("aria-label", fullText);
+        updateBtn.title = titleText;
+        updateBtn.classList.toggle("is-available", phase === "available");
+        updateBtn.classList.toggle("is-required", phase === "required");
+        updateBtn.classList.toggle("is-downloading", phase === "downloading");
+        updateBtn.classList.toggle("is-ready", phase === "ready");
+        updateBtn.classList.toggle("is-installing", phase === "installing");
+        updateBtn.classList.toggle("is-error", phase === "error");
+        if (updateLabelFull) updateLabelFull.textContent = fullText;
+        if (updateLabelShort) updateLabelShort.textContent = shortText;
+      }
+    }
     if (notifLabel) notifLabel.textContent = tr("sky.chrome.notificationsLabel", "消息");
     if (notifBtn) {
       const open = Boolean(notificationSummary?.open);
@@ -190,10 +293,11 @@ export function useSkyChrome({
       themeBtn.title = themeTip;
       themeBtn.setAttribute("aria-label", themeTip);
     }
-  }, [activePageId, tools, locale, resolvedTheme, windowFrame, terminalSummary, notificationSummary, serviceOffline]);
+  }, [activePageId, tools, locale, resolvedTheme, windowFrame, terminalSummary, notificationSummary, updateSummary, serviceOffline]);
 
   useEffect(() => {
     const popoutBtn = document.getElementById("btn-popout-tool");
+    const updateBtn = document.getElementById("btn-sky-update");
     const notifBtn = document.getElementById("btn-sky-notifications");
     const termBtn = document.getElementById("btn-sky-terminal");
     const frameBtn = document.getElementById("btn-frame-toggle");
@@ -205,6 +309,9 @@ export function useSkyChrome({
           onError(formatVortexError(error));
         });
       }
+    };
+    const onUpdateClick = () => {
+      onUpdateAction?.();
     };
     const onNotificationsToggle = () => {
       onToggleNotifications?.();
@@ -221,18 +328,20 @@ export function useSkyChrome({
       void setPreferences({ theme: next });
     };
     popoutBtn?.addEventListener("click", onPopout);
+    updateBtn?.addEventListener("click", onUpdateClick);
     notifBtn?.addEventListener("click", onNotificationsToggle);
     termBtn?.addEventListener("click", onTerminalToggle);
     frameBtn?.addEventListener("click", onFrameToggle);
     themeBtn?.addEventListener("click", onThemeToggle);
     return () => {
       popoutBtn?.removeEventListener("click", onPopout);
+      updateBtn?.removeEventListener("click", onUpdateClick);
       notifBtn?.removeEventListener("click", onNotificationsToggle);
       termBtn?.removeEventListener("click", onTerminalToggle);
       frameBtn?.removeEventListener("click", onFrameToggle);
       themeBtn?.removeEventListener("click", onThemeToggle);
     };
-  }, [bridge, setPreferences, toolsRef, activePageRef, windowFrameRef, onToggleNotifications, onToggleTerminal, onError]);
+  }, [bridge, setPreferences, toolsRef, activePageRef, windowFrameRef, onToggleNotifications, onToggleTerminal, onUpdateAction, onError]);
 }
 
 export function EmbeddedPlaceholder({

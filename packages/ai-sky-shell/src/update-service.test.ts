@@ -3,17 +3,26 @@ import { spawn } from "node:child_process";
 import { createHash, generateKeyPairSync, sign as cryptoSign } from "node:crypto";
 import { once } from "node:events";
 import { existsSync } from "node:fs";
-import { cp, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, writeFile } from "node:fs/promises";
+import { cp, lstat, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { createServer as createHttpsServer } from "node:https";
 import { createRequire, syncBuiltinESMExports } from "node:module";
 import { connect as connectTcp, type AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { test } from "node:test";
+import { test, type TestContext } from "node:test";
 import { unavailable } from "@hikoo-core/ai-law-contracts";
 import { buildReleaseSignaturePayload, compareSemver, DesktopUpdateService, installMacosDmgUpdate, isValidFullSemver,
-  sweepMacosUpdateStaging } from "./update-service.js";
+  loadOrCreateClientKey, sweepMacosUpdateStaging } from "./update-service.js";
+
+function isolateHikooHome(t: TestContext, homeDir: string): void {
+  const before = process.env.HIKOO_HOME;
+  process.env.HIKOO_HOME = homeDir;
+  t.after(() => {
+    if (before === undefined) delete process.env.HIKOO_HOME;
+    else process.env.HIKOO_HOME = before;
+  });
+}
 
 test("SemVer parser and comparator handle stable and prerelease versions", () => {
   assert.equal(isValidFullSemver("0.3.10"), true);
@@ -172,6 +181,7 @@ test("signed update checks and downloads traverse the chosen CONNECT proxy with 
   t.after(() => proxy.close());
   const downloadsDir = await mkdtemp(join(tmpdir(), "hikoo-proxied-update-"));
   t.after(() => rm(downloadsDir, { force: true, recursive: true }));
+  isolateHikooHome(t, join(downloadsDir, "hikoo-home"));
   const options = { currentVersion: "0.3.9", origin, downloadsDir, platform: "darwin" as const, arch: "arm64",
     releasePublicKeyPem: signing.publicKey.export({ format: "pem", type: "spki" }).toString(),
     egressEndpoint: async () => ({ mode: "proxy" as const, nodeId: null, url: "http://127.0.0.1:" + (proxy.address() as AddressInfo).port }),
@@ -258,6 +268,7 @@ test("DesktopUpdateService checks /api/releases/latest, detects mandatory update
   const origin = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
   const downloadsDir = await mkdtemp(join(tmpdir(), "hikoo-update-test-"));
   t.after(() => rm(downloadsDir, { recursive: true, force: true }));
+  isolateHikooHome(t, join(downloadsDir, "hikoo-home"));
 
   const opened: string[] = [];
   const revealed: string[] = [];
@@ -321,6 +332,7 @@ test("DesktopUpdateService checks /api/releases/latest, detects mandatory update
 test("DesktopUpdateService verifies Ed25519 release signatures and OS code signatures before accepting updates", async (t) => {
   const tmpDir = await mkdtemp(join(tmpdir(), "hikoo-update-sig-test-"));
   t.after(() => rm(tmpDir, { recursive: true, force: true }));
+  isolateHikooHome(t, join(tmpDir, "hikoo-home"));
 
   const { publicKey, privateKey } = generateKeyPairSync("ed25519");
   const pubPem = publicKey.export({ type: "spki", format: "pem" }).toString();
@@ -425,4 +437,190 @@ test("DesktopUpdateService verifies Ed25519 release signatures and OS code signa
   const result = { started: true, mode: "auto-install", path: dl.downloadedPath };
   assert.deepEqual(await Promise.all([svcGood.installAndRestart(), svcGood.installAndRestart()]), [result, result]);
   assert.equal(install.mock.callCount(), 2);
+});
+
+test("DesktopUpdateService persists a 0600 32-byte random hex client key, reuses it, and heals corrupted or symlinked files atomically", async (t) => {
+  const tmpDir = await mkdtemp(join(tmpdir(), "hikoo-client-key-test-"));
+  t.after(() => rm(tmpDir, { recursive: true, force: true }));
+  const keyPath = join(tmpDir, "local", "client-key");
+  const seenRequests: Array<{ header?: string; query?: string | null }> = [];
+
+  const server = createServer((req, res) => {
+    const reqUrl = new URL(req.url ?? "/", "http://127.0.0.1");
+    if (reqUrl.pathname === "/api/releases/latest") {
+      seenRequests.push({
+        header: typeof req.headers["x-hikoo-client-key"] === "string" ? req.headers["x-hikoo-client-key"] : undefined,
+        query: reqUrl.searchParams.get("client_key"),
+      });
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({
+        id: "rel-key",
+        app_code: "desktop-main",
+        channel: "stable",
+        version: "0.1.7",
+        os: "macos",
+        arch: "arm64",
+        download_url: `http://127.0.0.1:${(server.address() as AddressInfo).port}/pkg.dmg`,
+        sha256: "a".repeat(64),
+      }));
+      return;
+    }
+    res.writeHead(404).end();
+  });
+  await once(server.listen(0, "127.0.0.1"), "listening");
+  t.after(() => new Promise<void>((resolve) => server.close(() => resolve())));
+  const origin = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+
+  // 1. First instance generates a 32-byte random hex key with 0600 permissions and sends header + query
+  const svc1 = new DesktopUpdateService({
+    currentVersion: "0.1.6",
+    origin,
+    downloadsDir: tmpDir,
+    clientKeyPath: keyPath,
+    allowLoopbackHttp: true,
+  });
+  assert.equal((await svc1.checkForUpdates()).status, "update-available");
+  const persisted = (await readFile(keyPath, "utf8")).trim();
+  assert.match(persisted, /^[0-9a-f]{64}$/);
+  if (process.platform !== "win32") {
+    assert.equal((await stat(keyPath)).mode & 0o777, 0o600);
+  }
+  assert.equal(seenRequests.length, 1);
+  assert.equal(seenRequests[0]!.header, persisted);
+  assert.equal(seenRequests[0]!.query, persisted);
+
+  // 2. Second instance reuses the exact persisted key
+  const svc2 = new DesktopUpdateService({
+    currentVersion: "0.1.6",
+    origin,
+    downloadsDir: tmpDir,
+    clientKeyPath: keyPath,
+    allowLoopbackHttp: true,
+  });
+  await svc2.checkForUpdates();
+  assert.equal(seenRequests[1]!.header, persisted);
+  assert.equal(seenRequests[1]!.query, persisted);
+
+  // 3. Corrupted file is healed atomically with a new valid 0600 key and leaves no temp files
+  await writeFile(keyPath, "corrupted-invalid-key\n", { mode: 0o644 });
+  const svc3 = new DesktopUpdateService({
+    currentVersion: "0.1.6",
+    origin,
+    downloadsDir: tmpDir,
+    clientKeyPath: keyPath,
+    allowLoopbackHttp: true,
+  });
+  await svc3.checkForUpdates();
+  const healed = (await readFile(keyPath, "utf8")).trim();
+  assert.match(healed, /^[0-9a-f]{64}$/);
+  assert.notEqual(healed, persisted);
+  assert.equal(seenRequests[2]!.header, healed);
+  assert.equal(seenRequests[2]!.query, healed);
+  if (process.platform !== "win32") {
+    assert.equal((await stat(keyPath)).mode & 0o777, 0o600);
+  }
+  assert.deepEqual(await readdir(join(tmpDir, "local")), ["client-key"]);
+
+  // 4. Symlink at clientKeyPath is replaced atomically without modifying symlink target
+  const decoyTarget = join(tmpDir, "decoy-target");
+  await writeFile(decoyTarget, "untouched");
+  await rm(keyPath, { force: true });
+  await symlink(decoyTarget, keyPath);
+  const replaced = await loadOrCreateClientKey(keyPath);
+  assert.match(replaced, /^[0-9a-f]{64}$/);
+  assert.equal((await lstat(keyPath)).isSymbolicLink(), false);
+  assert.equal(await readFile(decoyTarget, "utf8"), "untouched");
+});
+
+test("DesktopUpdateService sends X-Hikoo-Client-Key only on same-origin download hops and strips it on cross-origin redirects", async (t) => {
+  const tmpDir = await mkdtemp(join(tmpdir(), "hikoo-redirect-key-test-"));
+  t.after(() => rm(tmpDir, { recursive: true, force: true }));
+  const keyPath = join(tmpDir, "client-key");
+  const payload = Buffer.from("cross-origin-redirect-safe-installer-bytes");
+  const sha256 = createHash("sha256").update(payload).digest("hex");
+
+  const hops: Array<{ host: "release" | "cdn"; path: string; clientKey?: string }> = [];
+  const cdnServer = createServer((req, res) => {
+    const reqUrl = new URL(req.url ?? "/", "http://127.0.0.1");
+    hops.push({
+      host: "cdn",
+      path: reqUrl.pathname,
+      clientKey: typeof req.headers["x-hikoo-client-key"] === "string" ? req.headers["x-hikoo-client-key"] : undefined,
+    });
+    res.writeHead(200, { "Content-Type": "application/octet-stream", "Content-Length": String(payload.length) });
+    res.end(payload);
+  });
+  await once(cdnServer.listen(0, "127.0.0.1"), "listening");
+  t.after(() => new Promise<void>((resolve) => cdnServer.close(() => resolve())));
+  const cdnOrigin = `http://127.0.0.1:${(cdnServer.address() as AddressInfo).port}`;
+
+  let downloadMode: "redirect" | "direct-cdn" = "redirect";
+  const releaseServer = createServer((req, res) => {
+    const reqUrl = new URL(req.url ?? "/", "http://127.0.0.1");
+    const releaseOrigin = `http://127.0.0.1:${(releaseServer.address() as AddressInfo).port}`;
+    const clientKey = typeof req.headers["x-hikoo-client-key"] === "string" ? req.headers["x-hikoo-client-key"] : undefined;
+    if (reqUrl.pathname === "/api/releases/latest") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({
+        id: "rel-redir",
+        app_code: "desktop-main",
+        channel: "stable",
+        version: "0.1.7",
+        os: "macos",
+        arch: "arm64",
+        download_url: downloadMode === "redirect" ? `${releaseOrigin}/dl/hop1` : `${cdnOrigin}/direct/Hikoo-0.1.7.dmg`,
+        sha256,
+        file_size: payload.length,
+      }));
+      return;
+    }
+    if (reqUrl.pathname === "/dl/hop1") {
+      hops.push({ host: "release", path: reqUrl.pathname, clientKey });
+      res.writeHead(302, { Location: "/dl/hop2" }).end();
+      return;
+    }
+    if (reqUrl.pathname === "/dl/hop2") {
+      hops.push({ host: "release", path: reqUrl.pathname, clientKey });
+      res.writeHead(302, { Location: `${cdnOrigin}/cdn/Hikoo-0.1.7.dmg` }).end();
+      return;
+    }
+    res.writeHead(404).end();
+  });
+  await once(releaseServer.listen(0, "127.0.0.1"), "listening");
+  t.after(() => new Promise<void>((resolve) => releaseServer.close(() => resolve())));
+  const releaseOrigin = `http://127.0.0.1:${(releaseServer.address() as AddressInfo).port}`;
+
+  const svc = new DesktopUpdateService({
+    currentVersion: "0.1.6",
+    origin: releaseOrigin,
+    downloadsDir: tmpDir,
+    clientKeyPath: keyPath,
+    allowLoopbackHttp: true,
+  });
+  assert.equal((await svc.checkForUpdates()).status, "update-available");
+  const expectedKey = (await readFile(keyPath, "utf8")).trim();
+  const dl1 = await svc.downloadVerifiedUpdate();
+  assert.equal(dl1.downloadState, "verified");
+  assert.deepEqual(hops, [
+    { host: "release", path: "/dl/hop1", clientKey: expectedKey },
+    { host: "release", path: "/dl/hop2", clientKey: expectedKey },
+    { host: "cdn", path: "/cdn/Hikoo-0.1.7.dmg", clientKey: undefined },
+  ]);
+
+  // Direct cross-origin download URL must also never receive X-Hikoo-Client-Key
+  hops.length = 0;
+  downloadMode = "direct-cdn";
+  const svcDirect = new DesktopUpdateService({
+    currentVersion: "0.1.6",
+    origin: releaseOrigin,
+    downloadsDir: tmpDir,
+    clientKeyPath: keyPath,
+    allowLoopbackHttp: true,
+  });
+  await svcDirect.checkForUpdates();
+  const dl2 = await svcDirect.downloadVerifiedUpdate();
+  assert.equal(dl2.downloadState, "verified");
+  assert.deepEqual(hops, [
+    { host: "cdn", path: "/direct/Hikoo-0.1.7.dmg", clientKey: undefined },
+  ]);
 });

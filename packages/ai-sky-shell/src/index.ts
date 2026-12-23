@@ -10,4 +10,5 @@ export * from "./autostart.js";
 export * from "./daemon-recovery.js";
 export * from "./macos-app-location.js";
 export * from "./macos-permissions.js";
+export * from "./update-poller.js";
 export * from "./update-service.js";

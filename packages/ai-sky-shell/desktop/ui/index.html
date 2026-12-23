@@ -132,6 +132,11 @@
         <svg class="icon" aria-hidden="true"><use href="#i-popout"/></svg>
         <span id="popout-tool-label">独立窗口</span>
       </button>
+      <button type="button" class="sky-update-pill" id="btn-sky-update" hidden>
+        <span class="sky-update-pill-dot" aria-hidden="true"></span>
+        <span class="sky-update-pill-label-full" id="sky-update-label-full"></span>
+        <span class="sky-update-pill-label-short" id="sky-update-label-short"></span>
+      </button>
       <button type="button" class="sky-utility-btn" id="btn-sky-notifications" aria-label="打开消息中心" aria-haspopup="dialog" aria-expanded="false">
         <svg class="icon" aria-hidden="true"><use href="#i-bell"/></svg>
         <span id="sky-notifications-label">消息</span>
@@ -154,6 +159,7 @@
     </div>
 
     <div class="sky-content-stage" id="sky-content-stage" data-dock-open="false" data-dock-position="bottom">
+      <div class="sky-update-banner-slot" id="sky-update-banner-slot"></div>
       <main class="work-area" id="work-area">
         <section class="capability-page book-tab-page" id="panel-catalog" data-dialog-inert-root="">
           <div class="paper-scroll-body book-tab-page-body">

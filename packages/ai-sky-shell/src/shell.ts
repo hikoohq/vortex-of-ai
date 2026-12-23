@@ -94,7 +94,8 @@ import {
   pluginHostRoute, terminalFocusId,
 } from "./standalone-host-routing.js";
 import { terminalEventAudience } from "./terminal-events.js";
-import { DesktopUpdateService, UPDATE_CHANGED_EVENT, type DesktopUpdateServiceOptions, type UpdateChannel } from "./update-service.js";
+import { DesktopUpdatePoller, UPDATE_POLL_INTERVAL_MS, type UpdatePollerClock } from "./update-poller.js";
+import { defaultClientKeyPath, DesktopUpdateService, UPDATE_CHANGED_EVENT, type DesktopUpdateServiceOptions, type UpdateChannel } from "./update-service.js";
 import { EmbeddedViewManager, type MountEmbeddedViewOptions } from "./views.js";
 import { forwardConsole, logShell, watchHostWindow } from "./watchdog.js";
 
@@ -215,6 +216,10 @@ export interface LaunchSkyShellOptions {
   standalonePlugin?: string;
   /** Optional explicit update service override (useful for testing). */
   updateService?: DesktopUpdateService;
+  /** Optional update polling interval override in milliseconds (defaults to 20 minutes). */
+  updatePollIntervalMs?: number;
+  /** Optional clock override for update polling (useful for virtual-clock tests). */
+  updatePollClock?: Partial<UpdatePollerClock>;
   /** Optional Ed25519 SPKI PEM public key for verifying desktop release metadata signatures. */
   releasePublicKeyPem?: string;
   /** When true, verify downloaded installers with native OS signature checks (defaults to app.isPackaged). */
@@ -305,7 +310,7 @@ export async function launchSkyShell(
   options: LaunchSkyShellOptions,
 ): Promise<SkyShellInstance> {
   const electron = options.electron ?? ((await import("electron")) as unknown as typeof Electron);
-  const { app, BrowserWindow, WebContentsView, dialog, ipcMain, nativeTheme, protocol, shell } =
+  const { app, BrowserWindow, WebContentsView, dialog, ipcMain, nativeTheme, powerMonitor, protocol, shell } =
     electron;
 
   const evaluationEnabled = isEvaluationFeatureEnabled(options.evaluationMode);
@@ -352,9 +357,10 @@ export async function launchSkyShell(
   const isDark = initialPrefs.theme === "night" ||
     (initialPrefs.theme === "system" && nativeTheme.shouldUseDarkColors);
   const userHome = homedir();
+  const hikooHome = options.hikooHome ?? resolveHikooHome();
   const homeArguments = [
     `--hikoo-user-home=${userHome}`,
-    `--hikoo-home=${options.hikooHome ?? resolveHikooHome()}`,
+    `--hikoo-home=${hikooHome}`,
   ];
   const mainWindow = new BrowserWindow({
     title: options.entry.title,
@@ -617,6 +623,7 @@ export async function launchSkyShell(
           currentVersion: resolvedVersion,
           standalonePlugin: options.standalonePlugin,
           downloadsDir: app.getPath("downloads"),
+          clientKeyPath: defaultClientKeyPath(hikooHome),
           egressEndpoint: async () => await options.throne?.call("vortex.core", "network.egress.endpoint", {},
             { callerKind: "host", callerId: "host", windowKind: "host" }) as NetworkEgressEndpoint | undefined,
           releasePublicKeyPem: resolvedReleasePubKey,
@@ -1837,21 +1844,24 @@ export async function launchSkyShell(
   guardNavigation(mainWindow.webContents, documentUrl);
   if (!standalone) mainWindow.on("page-title-updated", event => event.preventDefault());
   watchHostWindow(dialog, mainWindow, { label: pluginId ? `window ${pluginId}` : "host window", beforeReload: () => views.hideAll() });
+  const updatePoller =
+    updateService && process.env.HIKOO_DISABLE_UPDATE_CHECK !== "1" && !process.env.HIKOO_SMOKE_READY_FILE
+      ? new DesktopUpdatePoller({
+          service: updateService,
+          intervalMs: options.updatePollIntervalMs ?? UPDATE_POLL_INTERVAL_MS,
+          powerMonitor,
+          isAlive: () => !mainWindow.isDestroyed(),
+          clock: options.updatePollClock,
+        })
+      : undefined;
   mainWindow.once("ready-to-show", () => {
     mainWindow.show();
+    updatePoller?.start();
   });
   const unsubscribeEvents = options.throne?.onEvent?.(emitEvent);
   watchPage(mainWindow.webContents, resolveSenderContext(mainWindow.webContents));
-  let startupUpdateTimer: ReturnType<typeof setTimeout> | undefined;
-  if (updateService && process.env.HIKOO_DISABLE_UPDATE_CHECK !== "1" && !process.env.HIKOO_SMOKE_READY_FILE) {
-    startupUpdateTimer = setTimeout(() => {
-      startupUpdateTimer = undefined;
-      if (!mainWindow.isDestroyed()) void updateService.checkForUpdates().catch(() => {});
-    }, 8_000);
-    startupUpdateTimer.unref?.();
-  }
   const cleanup = () => {
-    if (startupUpdateTimer) { clearTimeout(startupUpdateTimer); startupUpdateTimer = undefined; }
+    updatePoller?.dispose();
     unsubscribeEvents?.(); unsubscribePrefs(); preview?.dispose(); overlayViews?.dispose(); views.disposeAll();
     if (!standalone) {
       void options.throne?.call("vortex.core", "terminal.ack", { release: true },
@@ -1861,6 +1871,7 @@ export async function launchSkyShell(
   mainWindow.once("closed", cleanup);
   try { await mainWindow.loadURL(targetUrl); }
   catch (error) {
+    updatePoller?.dispose();
     if (!mainWindow.isDestroyed()) mainWindow.destroy();
     throw error;
   }

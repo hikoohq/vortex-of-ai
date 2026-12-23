@@ -50,8 +50,14 @@ import {
   CredentialsSettingsTab,
   type CredentialsFocusRequest,
 } from "./CredentialsSettingsTab.js";
+import { formatUpdateFailureReason, parseReleaseNotesBlocks } from "./update-ui-helpers.js";
 
 export type { CredentialsFocusRequest };
+
+export interface SystemUpdatesFocusRequest {
+  seq: number;
+  section: "appUpdates";
+}
 
 const DISPLAY_SEMVER_RE = /^v?(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$/;
 
@@ -240,6 +246,7 @@ export interface SettingsViewProps {
   onCredentialsChanged?: () => void;
   harnessFocusRequest?: HarnessManagerFocusRequest | null;
   credentialsFocusRequest?: CredentialsFocusRequest | null;
+  systemUpdatesFocusRequest?: SystemUpdatesFocusRequest | null;
   onReturnFromHarnessScan?: (targetPageId: ShellBookmarkPageId, selectedHarnessId?: string) => void;
   evaluationMode?: EvaluationFeatureMode;
 }
@@ -845,10 +852,20 @@ function NetworkMarketSettingsTab({
   );
 }
 
-function SystemUpdatesSettingsTab({ active }: { active: boolean }) {
+function SystemUpdatesSettingsTab({
+  active,
+  focusRequest,
+}: {
+  active: boolean;
+  focusRequest?: SystemUpdatesFocusRequest | null;
+}) {
   useUiLocale();
   const bridge = useUiBridge();
   const toast = usePaperToast();
+  const scrollContainerRef = useRef<HTMLDivElement | null>(null);
+  const settingsContentRef = useRef<HTMLDivElement | null>(null);
+  const appUpdatesRowRef = useRef<HTMLDivElement | null>(null);
+  const handledFocusSeqRef = useRef(0);
 
   const [autostart, setAutostart] = useState<AutostartState | null>(null);
   const [autostartBusy, setAutostartBusy] = useState(false);
@@ -931,8 +948,89 @@ function SystemUpdatesSettingsTab({ active }: { active: boolean }) {
   }, [bridge]);
 
   useEffect(() => {
-    if (active) void loadBackgroundServices();
-  }, [active, loadBackgroundServices]);
+    if (!active || !bridge) return;
+    let alive = true;
+    void loadBackgroundServices();
+    void bridge
+      .invoke<DesktopUpdateStatus>("shell.update.status", {})
+      .then((res) => {
+        if (alive && res) setUpdateInfo(res);
+      })
+      .catch(() => {});
+    return () => {
+      alive = false;
+    };
+  }, [active, bridge, loadBackgroundServices]);
+
+  useEffect(() => {
+    if (!active || focusRequest?.section !== "appUpdates") return;
+    const seq = focusRequest.seq;
+    if (handledFocusSeqRef.current === seq) return;
+    handledFocusSeqRef.current = seq;
+
+    let cancelled = false;
+    const scrollToUpdates = () => {
+      if (cancelled) return;
+      const row = appUpdatesRowRef.current;
+      if (!row) return;
+      const container = scrollContainerRef.current;
+      const containerHeight =
+        container && typeof container.getBoundingClientRect === "function"
+          ? container.getBoundingClientRect().height
+          : 0;
+      const hasLayout = !container || containerHeight > 0;
+      if (!hasLayout) return;
+      if (typeof row.scrollIntoView === "function") {
+        row.scrollIntoView({ block: "start", behavior: "auto" });
+      }
+      if (
+        container &&
+        typeof row.getBoundingClientRect === "function" &&
+        typeof container.getBoundingClientRect === "function"
+      ) {
+        const containerRect = container.getBoundingClientRect();
+        const rowRect = row.getBoundingClientRect();
+        if (containerRect.height > 0 && rowRect.height > 0) {
+          const delta = rowRect.top - containerRect.top - 12;
+          if (Math.abs(delta) > 2) {
+            container.scrollTop += delta;
+          }
+        }
+      }
+    };
+
+    const stopOnUserScroll = () => {
+      cancelled = true;
+    };
+    const container = scrollContainerRef.current;
+    container?.addEventListener("wheel", stopOnUserScroll, { passive: true });
+    container?.addEventListener("touchstart", stopOnUserScroll, { passive: true });
+    container?.addEventListener("pointerdown", stopOnUserScroll, { passive: true });
+
+    let observer: ResizeObserver | null = null;
+    if (typeof ResizeObserver === "function") {
+      observer = new ResizeObserver(() => scrollToUpdates());
+      if (container) observer.observe(container);
+      if (settingsContentRef.current) observer.observe(settingsContentRef.current);
+    }
+
+    scrollToUpdates();
+    const timers = [60, 200, 450, 750].map((ms) => setTimeout(scrollToUpdates, ms));
+    const stopTimer = setTimeout(() => {
+      cancelled = true;
+      observer?.disconnect();
+    }, 900);
+
+    return () => {
+      cancelled = true;
+      for (const timer of timers) clearTimeout(timer);
+      clearTimeout(stopTimer);
+      observer?.disconnect();
+      container?.removeEventListener("wheel", stopOnUserScroll);
+      container?.removeEventListener("touchstart", stopOnUserScroll);
+      container?.removeEventListener("pointerdown", stopOnUserScroll);
+    };
+  }, [active, focusRequest]);
 
   useUiEvent<AutostartState>("shell.autostart.changed", (payload) => {
     if (!payload) return;
@@ -963,7 +1061,12 @@ function SystemUpdatesSettingsTab({ active }: { active: boolean }) {
       const res = await bridge.invoke<DesktopUpdateStatus>("shell.update.download", {});
       setUpdateInfo(res);
     } catch (err) {
-      setUpdateActionError(formatVortexError(err));
+      const rawMessage = err instanceof Error ? err.message : String(err);
+      setUpdateInfo((prev) =>
+        prev && prev.downloadState !== "error"
+          ? { ...prev, downloadState: "error", downloadError: rawMessage }
+          : prev,
+      );
     }
   }, [bridge]);
 
@@ -983,7 +1086,12 @@ function SystemUpdatesSettingsTab({ active }: { active: boolean }) {
     try {
       await bridge.invoke("shell.update.installAndRestart", {});
     } catch (err) {
-      setUpdateActionError(formatVortexError(err));
+      const rawMessage = err instanceof Error ? err.message : String(err);
+      setUpdateInfo((prev) =>
+        prev && prev.installState !== "error"
+          ? { ...prev, installState: "error", installError: rawMessage }
+          : prev,
+      );
     }
   }, [bridge]);
 
@@ -1056,8 +1164,8 @@ function SystemUpdatesSettingsTab({ active }: { active: boolean }) {
     : tr("sky.settings.updateCurrentLoading", "当前版本：—");
 
   return (
-    <div className="paper-scroll-body">
-      <div className="paper-settings sp-standalone-settings">
+    <div className="paper-scroll-body" ref={scrollContainerRef}>
+      <div className="paper-settings sp-standalone-settings" ref={settingsContentRef}>
         <div className="sp-settings-autosave-head">
           <AutoSaveBadge />
         </div>
@@ -1216,7 +1324,7 @@ function SystemUpdatesSettingsTab({ active }: { active: boolean }) {
           </fieldset>
         </div>
 
-        <div className="paper-settings-row" data-setting-row="appUpdates">
+        <div className="paper-settings-row" data-setting-row="appUpdates" ref={appUpdatesRowRef}>
           <h2>{tr("sky.settings.updateTitle", "应用版本与更新")}</h2>
           <fieldset>
             <div className="sky-update-header">
@@ -1303,34 +1411,110 @@ function SystemUpdatesSettingsTab({ active }: { active: boolean }) {
             )}
 
             {(updateInfo?.status === "update-available" || updateInfo?.status === "update-required") &&
-              updateInfo.latest && (
+              updateInfo.latest && (() => {
+                const latest = updateInfo.latest;
+                const hasDownloadError =
+                  updateInfo.downloadState === "error" ||
+                  (updateInfo.downloadState !== "verified" && Boolean(updateInfo.downloadError));
+                const hasInstallError =
+                  updateInfo.downloadState === "verified" &&
+                  (updateInfo.installState === "error" || Boolean(updateInfo.installError));
+                const noteBlocks = latest.notesMd ? parseReleaseNotesBlocks(latest.notesMd) : [];
+                return (
                 <>
-                  <Notice
-                    tone={updateInfo.status === "update-required" ? "error" : "warn"}
-                    text={
-                      updateInfo.status === "update-required"
-                        ? tr(
-                            "sky.settings.updateRequiredNotice",
-                            "当前版本低于服务端最低兼容版本（v{min}），请尽快升级至 v{version}。",
-                            {
-                              min: updateInfo.minSupportedVersion ?? updateInfo.latest.version,
-                              version: updateInfo.latest.version,
-                            },
-                          )
-                        : tr(
-                            "sky.settings.updateAvailableNotice",
-                            "发现新版本 v{version}，可下载并通过 SHA-256 校验后安装。",
-                            {
-                              version: updateInfo.latest.version,
-                            },
-                          )
-                    }
-                  />
+                  {hasDownloadError ? (
+                    <Notice
+                      tone="error"
+                      text={
+                        updateInfo.status === "update-required"
+                          ? tr("sky.settings.updateRequiredDownloadFailed", "强制更新至 v{version} 失败：{reason}", {
+                              version: latest.version,
+                              reason: formatUpdateFailureReason("download", updateInfo.downloadError),
+                            })
+                          : tr("sky.settings.updateAvailableDownloadFailed", "更新至 v{version} 失败：{reason}", {
+                              version: latest.version,
+                              reason: formatUpdateFailureReason("download", updateInfo.downloadError),
+                            })
+                      }
+                      actions={
+                        <Button
+                          size="small"
+                          variant="default"
+                          data-action="update-retry-download"
+                          onClick={() => void handleDownloadUpdate()}
+                        >
+                          {tr("sky.settings.updateRetryDownload", "重新下载")}
+                        </Button>
+                      }
+                    />
+                  ) : hasInstallError ? (
+                    <Notice
+                      tone="error"
+                      text={
+                        updateInfo.canAutoInstall
+                          ? tr(
+                              "sky.settings.updateInstallErrorFallback",
+                              "自动安装更新失败，可重试或改点「打开安装包」手动安装。",
+                            )
+                          : tr(
+                              "sky.settings.updateHandoffErrorFallback",
+                              "打开安装包并交接退出失败，可重试或改点「仅打开安装包」手动安装。",
+                            )
+                      }
+                      actions={
+                        <Button size="small" variant="default" onClick={() => void handleInstallAndRestart()}>
+                          {tr("sky.settings.updateRetryInstall", "重试")}
+                        </Button>
+                      }
+                    />
+                  ) : (
+                    <Notice
+                      tone={updateInfo.status === "update-required" ? "error" : "warn"}
+                      text={
+                        updateInfo.status === "update-required"
+                          ? tr(
+                              "sky.settings.updateRequiredNotice",
+                              "当前版本低于服务端最低兼容版本（v{min}），请尽快升级至 v{version}。",
+                              {
+                                min: updateInfo.minSupportedVersion ?? latest.version,
+                                version: latest.version,
+                              },
+                            )
+                          : tr(
+                              "sky.settings.updateAvailableNotice",
+                              "发现新版本 v{version}，可一键下载并自动校验后安装。",
+                              {
+                                version: latest.version,
+                              },
+                            )
+                      }
+                    />
+                  )}
                   <div className="sky-update-meta">
-                    <span>SHA-256: {updateInfo.latest.sha256.slice(0, 16)}…</span>
-                    {updateInfo.latest.fileSize ? <span>{formatBytes(updateInfo.latest.fileSize)}</span> : null}
+                    <span>SHA-256: {latest.sha256.slice(0, 16)}…</span>
+                    {latest.fileSize ? <span>{formatBytes(latest.fileSize)}</span> : null}
                   </div>
-                  {updateInfo.latest.notesMd && <pre className="sky-update-notes">{updateInfo.latest.notesMd}</pre>}
+                  {noteBlocks.length > 0 && (
+                    <div className="sky-update-notes">
+                      {noteBlocks.map((block, idx) =>
+                        block.kind === "heading" ? (
+                          <div className="sky-update-notes-heading" key={idx}>
+                            {block.text}
+                          </div>
+                        ) : block.kind === "list" ? (
+                          <ul className="sky-update-notes-list" key={idx}>
+                            {block.items.map((item, itemIdx) => (
+                              <li key={itemIdx}>{item}</li>
+                            ))}
+                          </ul>
+                        ) : (
+                          <p className="sky-update-notes-para" key={idx}>
+                            {block.text}
+                          </p>
+                        ),
+                      )}
+                    </div>
+                  )}
                   <div className="sky-update-toolbar">
                     {updateInfo.downloadState !== "verified" ? (
                       <Button
@@ -1345,7 +1529,9 @@ function SystemUpdatesSettingsTab({ active }: { active: boolean }) {
                               done: formatBytes(updateInfo.downloadedBytes),
                               total: updateInfo.totalBytes > 0 ? ` / ${formatBytes(updateInfo.totalBytes)}` : "",
                             })
-                          : tr("sky.settings.updateDownloadBtn", "下载并校验安装包")}
+                          : hasDownloadError
+                            ? tr("sky.settings.updateRetryDownloadBtn", "重新下载安装包")
+                            : tr("sky.settings.updateDownloadBtn", "下载并校验安装包")}
                       </Button>
                     ) : (
                       <>
@@ -1387,27 +1573,6 @@ function SystemUpdatesSettingsTab({ active }: { active: boolean }) {
                       </>
                     )}
                   </div>
-                  {updateInfo.downloadState === "verified" && updateInfo.installError && (
-                    <Notice
-                      tone="error"
-                      text={
-                        updateInfo.canAutoInstall
-                          ? tr(
-                              "sky.settings.updateInstallErrorFallback",
-                              "自动安装更新失败，可重试或改点「打开安装包」手动安装。",
-                            )
-                          : tr(
-                              "sky.settings.updateHandoffErrorFallback",
-                              "打开安装包并交接退出失败，可重试或改点「仅打开安装包」手动安装。",
-                            )
-                      }
-                      actions={
-                        <Button size="small" variant="default" onClick={() => void handleInstallAndRestart()}>
-                          {tr("sky.settings.updateRetryInstall", "重试")}
-                        </Button>
-                      }
-                    />
-                  )}
                   {updateInfo.downloadState === "verified" && updateInfo.downloadedPath && (
                     <p className="paper-settings-status">
                       {tr("sky.settings.updateVerifiedHint", "SHA-256 校验通过：{path}", {
@@ -1415,17 +1580,9 @@ function SystemUpdatesSettingsTab({ active }: { active: boolean }) {
                       })}
                     </p>
                   )}
-                  {updateInfo.downloadError && (
-                    <ActionableErrorNotice
-                      error={Object.assign(new Error(updateInfo.downloadError), { code: "UNAVAILABLE" })}
-                      overrides={{
-                        UNAVAILABLE: tr("sky.settings.updateDownloadErrorFallback", "下载或校验安装包失败，请稍后重试。"),
-                      }}
-                      onRetry={() => void handleDownloadUpdate()}
-                    />
-                  )}
                 </>
-              )}
+                );
+              })()}
           </fieldset>
         </div>
       </div>
@@ -1445,6 +1602,7 @@ export function SettingsView({
   onCredentialsChanged,
   harnessFocusRequest,
   credentialsFocusRequest,
+  systemUpdatesFocusRequest,
   onReturnFromHarnessScan,
   evaluationMode = EVALUATION_FEATURE_MODE,
 }: SettingsViewProps) {
@@ -1507,7 +1665,12 @@ export function SettingsView({
     {
       id: "system",
       label: tr("sky.settings.tabSystem", "系统与更新"),
-      content: <SystemUpdatesSettingsTab active={active && effectiveActiveTab === "system"} />,
+      content: (
+        <SystemUpdatesSettingsTab
+          active={active && effectiveActiveTab === "system"}
+          focusRequest={systemUpdatesFocusRequest}
+        />
+      ),
     },
     ...(showHarnessTab
       ? [

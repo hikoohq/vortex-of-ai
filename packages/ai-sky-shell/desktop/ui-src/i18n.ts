@@ -555,9 +555,19 @@ export const SKY_MESSAGES: MessageBundle = {
     en: "This version is below the minimum supported version (v{min}). Please upgrade to v{version}.",
   },
   "sky.settings.updateAvailableNotice": {
-    "zh-CN": "发现新版本 v{version}，可下载并通过 SHA-256 校验后安装。",
-    en: "Version v{version} is available. Download and verify it via SHA-256 before installing.",
+    "zh-CN": "发现新版本 v{version}，可一键下载并自动校验后安装。",
+    en: "Version v{version} is available. Download and verify it automatically before installing.",
   },
+  "sky.settings.updateAvailableDownloadFailed": {
+    "zh-CN": "更新至 v{version} 失败：{reason}",
+    en: "Updating to v{version} failed: {reason}",
+  },
+  "sky.settings.updateRequiredDownloadFailed": {
+    "zh-CN": "强制更新至 v{version} 失败：{reason}",
+    en: "Required update to v{version} failed: {reason}",
+  },
+  "sky.settings.updateRetryDownload": { "zh-CN": "重新下载", en: "Retry Download" },
+  "sky.settings.updateRetryDownloadBtn": { "zh-CN": "重新下载安装包", en: "Retry Download" },
   "sky.settings.updateDownloading": {
     "zh-CN": "正在下载并校验… {done}{total}",
     en: "Downloading & verifying… {done}{total}",
@@ -584,8 +594,84 @@ export const SKY_MESSAGES: MessageBundle = {
     en: "This client is below the minimum supported version (v{min}). Upgrade to v{version} to keep full service access.",
   },
   "sky.update.bannerAvailable": {
-    "zh-CN": "发现 Hikoo 新版本 v{version}，可在设置中下载并通过 SHA-256 校验后安装。",
-    en: "Hikoo v{version} is available. Download and verify via SHA-256 in Settings.",
+    "zh-CN": "发现 Hikoo 新版本 v{version}，可一键下载并自动校验后安装。",
+    en: "Hikoo v{version} is available. Download and verify automatically to install.",
+  },
+  "sky.update.bannerAvailableCompact": {
+    "zh-CN": "发现新版本 v{version}，点击立即下载并自动校验更新。",
+    en: "Hikoo v{version} is available. Click to download and verify automatically.",
+  },
+  "sky.update.bannerDownloading": {
+    "zh-CN": "正在下载 Hikoo v{version}{progress}…",
+    en: "Downloading Hikoo v{version}{progress}…",
+  },
+  "sky.update.bannerReady": {
+    "zh-CN": "Hikoo v{version} 已准备就绪，点击立即重启更新。",
+    en: "Hikoo v{version} is ready. Click to restart and update.",
+  },
+  "sky.update.bannerFailed": {
+    "zh-CN": "Hikoo v{version} 更新失败：{reason}",
+    en: "Hikoo v{version} update failed: {reason}",
+  },
+  "sky.update.errVerifyFailed": {
+    "zh-CN": "更新安装包校验未通过，请重新下载后重试。",
+    en: "Update package verification failed. Please retry the download.",
+  },
+  "sky.update.errSignatureFailed": {
+    "zh-CN": "更新包安全签名校验未通过，已中止安装，请稍后重试或前往下载页。",
+    en: "Update package signature verification failed. Please retry later or use the download page.",
+  },
+  "sky.update.errNetworkFailed": {
+    "zh-CN": "下载更新安装包时网络异常，请检查网络或代理设置后重试。",
+    en: "Network error while downloading the update. Check your connection or proxy and try again.",
+  },
+  "sky.update.errInstallFailed": {
+    "zh-CN": "安装或重启更新失败，可重试或改用手动打开安装包。",
+    en: "Failed to install or restart the update. Retry or open the installer manually.",
+  },
+  "sky.update.errDownloadGeneric": {
+    "zh-CN": "更新安装包下载或校验未完成，请查看详情并重试。",
+    en: "Update download or verification did not complete. Open details to retry.",
+  },
+  "sky.update.bannerUpdateNow": { "zh-CN": "立即更新", en: "Update Now" },
+  "sky.update.bannerRestartNow": { "zh-CN": "重启更新", en: "Restart to Update" },
+  "sky.update.bannerNotesSettings": { "zh-CN": "更新说明", en: "Release Notes" },
+  "sky.update.bannerLater": { "zh-CN": "稍后", en: "Later" },
+  "sky.update.bannerDismissAria": {
+    "zh-CN": "稍后提醒 v{version} 更新（顶栏入口仍保留）",
+    en: "Dismiss v{version} banner for now (top-bar update button stays visible)",
+  },
+  "sky.update.pillAvailable": { "zh-CN": "发现新版本 v{version} · 立即更新", en: "New v{version} · Update" },
+  "sky.update.pillAvailableShort": { "zh-CN": "更新 v{version}", en: "Update v{version}" },
+  "sky.update.pillRequired": { "zh-CN": "强制更新 v{version} · 立即更新", en: "Required v{version} · Update" },
+  "sky.update.pillRequiredShort": { "zh-CN": "强制更新 v{version}", en: "Required v{version}" },
+  "sky.update.pillDownloadingPct": { "zh-CN": "下载中 {percent}%", en: "Downloading {percent}%" },
+  "sky.update.pillDownloadingPctShort": { "zh-CN": "下载中 {percent}%", en: "{percent}%" },
+  "sky.update.pillDownloading": { "zh-CN": "下载中…", en: "Downloading…" },
+  "sky.update.pillRestart": { "zh-CN": "重启更新", en: "Restart to Update" },
+  "sky.update.pillRestartShort": { "zh-CN": "重启更新", en: "Restart" },
+  "sky.update.pillInstalling": { "zh-CN": "正在安装…", en: "Installing…" },
+  "sky.update.pillError": { "zh-CN": "更新失败 · 查看详情", en: "Update Failed · Details" },
+  "sky.update.pillErrorShort": { "zh-CN": "更新失败", en: "Update Failed" },
+  "sky.update.pillAvailableTitle": {
+    "zh-CN": "点击立即下载并校验 Hikoo v{version}",
+    en: "Download and verify Hikoo v{version}",
+  },
+  "sky.update.pillRequiredTitle": {
+    "zh-CN": "当前版本低于最低兼容要求，点击立即更新至 Hikoo v{version}",
+    en: "This version is below the minimum required version; click to update to Hikoo v{version}",
+  },
+  "sky.update.pillDownloadingTitle": {
+    "zh-CN": "正在后台下载并校验 Hikoo v{version}，完成后可一键重启更新",
+    en: "Downloading and verifying Hikoo v{version} in the background",
+  },
+  "sky.update.pillRestartTitle": {
+    "zh-CN": "Hikoo v{version} 已校验完成，点击立即重启更新",
+    en: "Hikoo v{version} is verified; click to install and restart",
+  },
+  "sky.update.pillErrorTitle": {
+    "zh-CN": "更新失败，点击前往「设置 → 系统与更新」查看详情并重试",
+    en: "Update failed; open Settings → System & Updates for details and retry",
   },
   "sky.settings.tabHarnessFallback": { "zh-CN": "本机引擎兜底", en: "Local Engines Fallback" },
   "sky.settings.harnessFallbackTitle": { "zh-CN": "本机 AI 引擎", en: "Local AI Engines" },

@@ -76,9 +76,16 @@ import {
   SettingsView,
   type CredentialsFocusRequest,
   type SettingsTabId,
+  type SystemUpdatesFocusRequest,
 } from "./SettingsView.js";
 import { RailFeedbackButton } from "./RailFeedbackButton.js";
-import { EmbeddedPlaceholder, useSkyChrome } from "./skyChrome.js";
+import {
+  computeUpdateDownloadPercent,
+  EmbeddedPlaceholder,
+  useSkyChrome,
+  type SkyUpdateChromeSummary,
+} from "./skyChrome.js";
+import { formatUpdateFailureReason } from "./update-ui-helpers.js";
 import { isDockManagedTerminal, TerminalDock, type TerminalDockSummary } from "./TerminalDock.js";
 import {
   SHELL_SLOTS,
@@ -103,7 +110,64 @@ const subscribeTheme = (onChange: () => void) => theme.subscribe(() => onChange(
 /** Rapid browsing writes the landing page once it settles, not once per page turned. */
 const LAST_PAGE_WRITE_DELAY_MS = 800;
 const NON_MANUAL_REFRESH_DEBOUNCE_MS = 450;
+const DISMISSED_UPDATE_BANNER_STORAGE_KEY = "hikoo.sky.dismissedUpdateBannerVersion";
 const getResolvedTheme = () => theme.mode();
+
+interface ShellUpdateState {
+  status: "update-available" | "update-required";
+  version?: string;
+  minSupportedVersion?: string;
+  downloadPageUrl?: string;
+  downloadState: "idle" | "downloading" | "verified" | "error";
+  downloadedBytes: number;
+  totalBytes: number;
+  downloadError?: string;
+  installState: "idle" | "installing" | "error";
+  installError?: string;
+  canAutoInstall?: boolean;
+}
+
+interface ShellUpdateEventPayload {
+  status?: string;
+  latest?: { version?: string };
+  minSupportedVersion?: string;
+  downloadPageUrl?: string;
+  downloadState?: string;
+  downloadedBytes?: number;
+  totalBytes?: number;
+  downloadError?: string;
+  installState?: string;
+  installError?: string;
+  canAutoInstall?: boolean;
+}
+
+function readDismissedUpdateVersion(): string | null {
+  try {
+    if (typeof window === "undefined" || !window.localStorage) return null;
+    const raw = window.localStorage.getItem(DISMISSED_UPDATE_BANNER_STORAGE_KEY);
+    return raw && raw.trim() ? raw.trim() : null;
+  } catch {
+    return null;
+  }
+}
+
+function writeDismissedUpdateVersion(version: string | null): void {
+  try {
+    if (typeof window === "undefined" || !window.localStorage) return;
+    if (version) window.localStorage.setItem(DISMISSED_UPDATE_BANNER_STORAGE_KEY, version);
+    else window.localStorage.removeItem(DISMISSED_UPDATE_BANNER_STORAGE_KEY);
+  } catch {
+    // Ignore storage restrictions in headless or restricted contexts.
+  }
+}
+
+function normalizeUpdateDownloadState(raw: unknown): ShellUpdateState["downloadState"] {
+  return raw === "downloading" || raw === "verified" || raw === "error" ? raw : "idle";
+}
+
+function normalizeUpdateInstallState(raw: unknown): ShellUpdateState["installState"] {
+  return raw === "installing" || raw === "error" ? raw : "idle";
+}
 
 function resolveStartupPageId(
   prefs: UiPreferences,
@@ -172,14 +236,14 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
     returnPageId?: ShellFocusPayload["returnPageId"];
   } | null>(null);
   const [credentialsFocus, setCredentialsFocus] = useState<CredentialsFocusRequest | null>(null);
+  const [systemUpdatesFocus, setSystemUpdatesFocus] = useState<SystemUpdatesFocusRequest | null>(null);
   const [slots, setSlots] = useState<BookPortalSlots | null>(null);
   const [terminalToggleSignal, setTerminalToggleSignal] = useState(0);
-  const [updateBanner, setUpdateBanner] = useState<{
-    status: string;
-    version?: string;
-    minSupportedVersion?: string;
-    downloadPageUrl?: string;
-  } | null>(null);
+  const [updateState, setUpdateState] = useState<ShellUpdateState | null>(null);
+  const [dismissedUpdateVersion, setDismissedUpdateVersion] = useState<string | null>(() => readDismissedUpdateVersion());
+  const updateStateRef = useRef<ShellUpdateState | null>(updateState);
+  updateStateRef.current = updateState;
+  const lastUpdateNotifKeyRef = useRef<string | null>(null);
   const [nativeOverlaysAvailable, setNativeOverlaysAvailable] = useState(Boolean(views));
   const [notificationAvailable, setNotificationAvailable] = useState(Boolean(views));
   const [notificationOpen, setNotificationOpen] = useState(false);
@@ -226,6 +290,7 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
   const prefillSeqRef = useRef(0);
   const harnessFallbackSeqRef = useRef(0);
   const credentialsFocusSeqRef = useRef(0);
+  const systemUpdatesFocusSeqRef = useRef(0);
   const toolsRef = useRef(tools);
   const prefsRef = useRef<UiPreferences>(preferences);
   const windowFrameRef = useRef<"book" | "borderless">(windowFrame);
@@ -645,6 +710,186 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
     };
   }, [bridge, windowFrame, locale, nativeOverlaysAvailable, slots, activePageId]);
 
+  const handleOpenSettingsUpdates = useCallback(() => {
+    setSettingsTab("system");
+    const requestFocus = () => {
+      setSystemUpdatesFocus({ seq: ++systemUpdatesFocusSeqRef.current, section: "appUpdates" });
+    };
+    requestFocus();
+    const pending = bookRef.current?.selectPage("settings", true);
+    if (pending && typeof pending.then === "function") {
+      void pending.then(() => requestFocus());
+    }
+  }, []);
+
+  const syncUpdateNotification = useCallback(
+    (next: ShellUpdateEventPayload) => {
+      if (!bridge) return;
+      const dedupKey = "system:APP_UPDATE_AVAILABLE:hikoo";
+      if (next.status === "update-required" || next.status === "update-available") {
+        const version = next.latest?.version?.trim().replace(/^v/i, "") || undefined;
+        const required = next.status === "update-required";
+        setUpdateState({
+          status: next.status,
+          version,
+          minSupportedVersion: next.minSupportedVersion,
+          downloadPageUrl: next.downloadPageUrl,
+          downloadState: normalizeUpdateDownloadState(next.downloadState),
+          downloadedBytes: typeof next.downloadedBytes === "number" && Number.isFinite(next.downloadedBytes) ? next.downloadedBytes : 0,
+          totalBytes: typeof next.totalBytes === "number" && Number.isFinite(next.totalBytes) ? next.totalBytes : 0,
+          downloadError: typeof next.downloadError === "string" && next.downloadError ? next.downloadError : undefined,
+          installState: normalizeUpdateInstallState(next.installState),
+          installError: typeof next.installError === "string" && next.installError ? next.installError : undefined,
+          canAutoInstall: typeof next.canAutoInstall === "boolean" ? next.canAutoInstall : undefined,
+        });
+        const notifKey = `${next.status}:${version ?? ""}:${next.minSupportedVersion ?? ""}`;
+        if (lastUpdateNotifKeyRef.current !== notifKey) {
+          lastUpdateNotifKeyRef.current = notifKey;
+          const actions: Array<
+            | { kind: "navigate"; label: string; payload: { pageId: "settings"; tab: "system" } }
+            | { kind: "open-external"; label: string; url: string }
+          > = [
+            {
+              kind: "navigate",
+              label: tr("sky.update.bannerGoSettings", "前往更新"),
+              payload: { pageId: "settings", tab: "system" },
+            },
+          ];
+          if (next.downloadPageUrl && isSafeHttpsUrl(next.downloadPageUrl)) {
+            actions.push({
+              kind: "open-external",
+              label: tr("sky.update.bannerDownloadPage", "下载页"),
+              url: next.downloadPageUrl.trim(),
+            });
+          }
+          const copy = required
+            ? tr("sky.update.bannerRequired", "当前客户端低于最低兼容版本（v{min}），请升级至 v{version} 以继续使用完整服务。", {
+                min: next.minSupportedVersion ?? version ?? "",
+                version: version ?? "",
+              })
+            : tr("sky.update.bannerAvailable", "发现 Hikoo 新版本 v{version}，可一键下载并自动校验后安装。", {
+                version: version ?? "",
+              });
+          void bridge
+            .invoke("notifications.upsert", {
+              dedupKey,
+              category: "system",
+              severity: required ? "error" : "warn",
+              code: required ? "APP_UPDATE_REQUIRED" : "APP_UPDATE_AVAILABLE",
+              ...(version ? { fingerprint: version } : {}),
+              title: copy,
+              body: copy,
+              actions,
+            })
+            .catch(() => undefined);
+        }
+      } else if (next.status === "up-to-date" || next.status === "unavailable") {
+        setUpdateState(null);
+        lastUpdateNotifKeyRef.current = null;
+        if (next.status === "up-to-date") {
+          setDismissedUpdateVersion(null);
+          writeDismissedUpdateVersion(null);
+          void bridge.invoke("notifications.resolve", { dedupKey }).catch(() => undefined);
+        }
+      }
+    },
+    [bridge],
+  );
+
+  const handleStartUpdateDownload = useCallback(() => {
+    if (!bridge) return;
+    const activeVersion = updateStateRef.current?.version;
+    if (activeVersion && dismissedUpdateVersion === activeVersion) {
+      setDismissedUpdateVersion(null);
+      writeDismissedUpdateVersion(null);
+    }
+    setUpdateState((prev) =>
+      prev && (prev.downloadState === "idle" || prev.downloadState === "error")
+        ? { ...prev, downloadState: "downloading", downloadError: undefined }
+        : prev,
+    );
+    void bridge
+      .invoke<ShellUpdateEventPayload>("shell.update.download", {})
+      .then((res) => {
+        if (res) syncUpdateNotification(res);
+      })
+      .catch((error) => {
+        const rawMessage = error instanceof Error ? error.message : String(error);
+        setUpdateState((prev) =>
+          prev && prev.downloadState !== "error"
+            ? { ...prev, downloadState: "error", downloadError: rawMessage }
+            : prev,
+        );
+      });
+  }, [bridge, dismissedUpdateVersion, syncUpdateNotification]);
+
+  const handleInstallAndRestartUpdate = useCallback(() => {
+    if (!bridge) return;
+    setUpdateState((prev) =>
+      prev && prev.downloadState === "verified" && prev.installState !== "installing"
+        ? { ...prev, installState: "installing", installError: undefined }
+        : prev,
+    );
+    void bridge
+      .invoke("shell.update.installAndRestart", {})
+      .catch((error) => {
+        const rawMessage = error instanceof Error ? error.message : String(error);
+        setUpdateState((prev) =>
+          prev && prev.installState !== "error"
+            ? { ...prev, installState: "error", installError: rawMessage }
+            : prev,
+        );
+      });
+  }, [bridge]);
+
+  const handleUpdatePillAction = useCallback(() => {
+    const cur = updateStateRef.current;
+    if (!cur) return;
+    if (cur.downloadState === "error" || cur.installState === "error") {
+      handleOpenSettingsUpdates();
+      return;
+    }
+    if (cur.downloadState === "downloading" || cur.installState === "installing") {
+      return;
+    }
+    if (cur.downloadState === "verified") {
+      handleInstallAndRestartUpdate();
+      return;
+    }
+    handleStartUpdateDownload();
+  }, [handleInstallAndRestartUpdate, handleOpenSettingsUpdates, handleStartUpdateDownload]);
+
+  const handleDismissUpdateBanner = useCallback(() => {
+    const cur = updateStateRef.current;
+    if (!cur || cur.status === "update-required") return;
+    const version = cur.version?.trim();
+    if (!version) return;
+    setDismissedUpdateVersion(version);
+    writeDismissedUpdateVersion(version);
+  }, []);
+
+  const updateSummary = useMemo<SkyUpdateChromeSummary | null>(() => {
+    if (!updateState) return null;
+    const version = updateState.version ?? updateState.minSupportedVersion ?? "";
+    if (!version) return null;
+    return {
+      status: updateState.status,
+      version,
+      downloadState: updateState.downloadState,
+      downloadedBytes: updateState.downloadedBytes,
+      totalBytes: updateState.totalBytes,
+      installState: updateState.installState,
+      canAutoInstall: updateState.canAutoInstall,
+    };
+  }, [updateState]);
+
+  const updateBannerVisible = Boolean(
+    updateState &&
+      (updateState.status === "update-required" ||
+        (updateState.status === "update-available" &&
+          (!updateState.version || dismissedUpdateVersion !== updateState.version))),
+  );
+
   const {
     embedErrors,
     staleViewIds,
@@ -663,7 +908,7 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
     bridge,
     activePageRef,
     pendingFocusRef,
-    `${windowFrame}:${slots ? 1 : 0}`,
+    `${windowFrame}:${slots ? 1 : 0}:${updateBannerVisible ? 1 : 0}`,
     toolsRef,
     snapshotContextRef,
   );
@@ -706,9 +951,11 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
     setPreferences,
     terminalSummary,
     notificationSummary,
+    updateSummary,
     serviceOffline,
     onToggleNotifications: handleToggleNotifications,
     onToggleTerminal: handleToggleTerminal,
+    onUpdateAction: handleUpdatePillAction,
     onError: setHubError,
   });
 
@@ -1554,90 +1801,16 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
     scheduleRefresh({ tools: true, inventory: true }, true);
   });
   useUiEvent("throne.disconnected", () => setServiceOffline(true));
-  const syncUpdateNotification = useCallback(
-    (next: {
-      status?: string;
-      latest?: { version?: string };
-      minSupportedVersion?: string;
-      downloadPageUrl?: string;
-    }) => {
-      if (!bridge) return;
-      const dedupKey = "system:APP_UPDATE_AVAILABLE:hikoo";
-      if (next.status === "update-required" || next.status === "update-available") {
-        const version = next.latest?.version?.trim() || undefined;
-        const required = next.status === "update-required";
-        setUpdateBanner({
-          status: next.status,
-          version,
-          minSupportedVersion: next.minSupportedVersion,
-          downloadPageUrl: next.downloadPageUrl,
-        });
-        const actions: Array<
-          | { kind: "navigate"; label: string; payload: { pageId: "settings"; tab: "system" } }
-          | { kind: "open-external"; label: string; url: string }
-        > = [
-          {
-            kind: "navigate",
-            label: tr("sky.update.bannerGoSettings", "前往更新"),
-            payload: { pageId: "settings", tab: "system" },
-          },
-        ];
-        if (next.downloadPageUrl && isSafeHttpsUrl(next.downloadPageUrl)) {
-          actions.push({
-            kind: "open-external",
-            label: tr("sky.update.bannerDownloadPage", "下载页"),
-            url: next.downloadPageUrl.trim(),
-          });
-        }
-        const copy = required
-          ? tr("sky.update.bannerRequired", "当前客户端低于最低兼容版本（v{min}），请升级至 v{version} 以继续使用完整服务。", {
-              min: next.minSupportedVersion ?? version ?? "",
-              version: version ?? "",
-            })
-          : tr("sky.update.bannerAvailable", "发现 Hikoo 新版本 v{version}，可在设置中下载并通过 SHA-256 校验后安装。", {
-              version: version ?? "",
-            });
-        void bridge
-          .invoke("notifications.upsert", {
-            dedupKey,
-            category: "system",
-            severity: required ? "error" : "warn",
-            code: required ? "APP_UPDATE_REQUIRED" : "APP_UPDATE_AVAILABLE",
-            ...(version ? { fingerprint: version } : {}),
-            title: copy,
-            body: copy,
-            actions,
-          })
-          .catch(() => undefined);
-      } else if (next.status === "up-to-date") {
-        setUpdateBanner(null);
-        void bridge.invoke("notifications.resolve", { dedupKey }).catch(() => undefined);
-      }
-    },
-    [bridge],
-  );
 
   useUiEvent("shell.update.changed", (payload) => {
     if (!payload || typeof payload !== "object") return;
-    syncUpdateNotification(
-      payload as {
-        status?: string;
-        latest?: { version?: string };
-        minSupportedVersion?: string;
-        downloadPageUrl?: string;
-      },
-    );
+    syncUpdateNotification(payload as ShellUpdateEventPayload);
   });
   useEffect(() => {
     if (!bridge) return;
     let alive = true;
     void bridge
-      .invoke<{
-        status?: string;
-        latest?: { version?: string };
-        minSupportedVersion?: string;
-        downloadPageUrl?: string;
-      }>("shell.update.status", {})
+      .invoke<ShellUpdateEventPayload>("shell.update.status", {})
       .then((res) => {
         if (alive && res) syncUpdateNotification(res);
       })
@@ -1646,10 +1819,6 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
       alive = false;
     };
   }, [bridge, syncUpdateNotification]);
-  const handleOpenSettingsUpdates = useCallback(() => {
-    setSettingsTab("system");
-    void bookRef.current?.selectPage("settings", true);
-  }, []);
   useUiEvent("throne.reconnected", () => {
     setServiceOffline(false);
     dirtyFlagsRef.current.resources = true;
@@ -1891,6 +2060,7 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
               }}
               harnessFocusRequest={harnessFallbackFocus}
               credentialsFocusRequest={credentialsFocus}
+              systemUpdatesFocusRequest={systemUpdatesFocus}
               onReturnFromHarnessScan={(targetPageId, selectedHarnessId) =>
                 handleGotoPage(
                   targetPageId,
@@ -1967,30 +2137,139 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
           slots.capabilityRailFooter,
         )}
 
-      {slots?.workArea &&
-        updateBanner &&
-        updateBanner.status === "update-required" &&
-        createPortal(
-          <div className="sky-update-banner is-required" role="alert">
-            <span>
-              {tr("sky.update.bannerRequired", "当前客户端低于最低兼容版本（v{min}），请升级至 v{version} 以继续使用完整服务。", {
-                min: updateBanner.minSupportedVersion ?? updateBanner.version ?? "",
-                version: updateBanner.version ?? "",
-              })}
-            </span>
-            <div className="sky-update-banner-actions">
-              <Button size="small" variant="primary" onClick={handleOpenSettingsUpdates}>
-                {tr("sky.update.bannerGoSettings", "前往更新")}
-              </Button>
-              {updateBanner.downloadPageUrl && isSafeHttpsUrl(updateBanner.downloadPageUrl) && (
-                <Button size="small" variant="quiet" onClick={() => void bridge?.openExternal?.(updateBanner.downloadPageUrl!)}>
-                  {tr("sky.update.bannerDownloadPage", "下载页")}
-                </Button>
-              )}
-            </div>
-          </div>,
-          slots.workArea,
-        )}
+      {(slots?.updateBannerSlot ?? slots?.workArea) &&
+        updateBannerVisible &&
+        updateState &&
+        (() => {
+          const required = updateState.status === "update-required";
+          const version = updateState.version ?? updateState.minSupportedVersion ?? "";
+          const pct = computeUpdateDownloadPercent(updateState.downloadedBytes, updateState.totalBytes);
+          const isDownloadError = updateState.downloadState === "error";
+          const isInstallError = !isDownloadError && updateState.installState === "error";
+          const isError = isDownloadError || isInstallError;
+          const isInstalling = updateState.installState === "installing";
+          const isReady = !isError && !isInstalling && updateState.downloadState === "verified";
+          const isDownloading = !isError && !isInstalling && updateState.downloadState === "downloading";
+          const errorReason = isError
+            ? formatUpdateFailureReason(
+                isInstallError ? "install" : "download",
+                isInstallError ? updateState.installError : updateState.downloadError,
+              )
+            : "";
+          const copy = isError
+            ? tr("sky.update.bannerFailed", "Hikoo v{version} 更新失败：{reason}", {
+                version,
+                reason: errorReason,
+              })
+            : required
+              ? tr("sky.update.bannerRequired", "当前客户端低于最低兼容版本（v{min}），请升级至 v{version} 以继续使用完整服务。", {
+                  min: updateState.minSupportedVersion ?? version,
+                  version,
+                })
+              : isReady
+                ? tr("sky.update.bannerReady", "Hikoo v{version} 已准备就绪，点击立即重启更新。", {
+                    version,
+                  })
+                : isDownloading
+                  ? tr("sky.update.bannerDownloading", "正在下载 Hikoo v{version}{progress}…", {
+                      version,
+                      progress: pct !== null ? ` (${pct}%)` : "",
+                    })
+                  : tr("sky.update.bannerAvailableCompact", "发现新版本 v{version}，点击立即下载并自动校验更新。", {
+                      version,
+                    });
+          const bannerClasses = [
+            "sky-update-banner",
+            required ? "is-required" : "is-available",
+            isReady ? "is-ready" : "",
+            isError ? "is-error" : "",
+          ]
+            .filter(Boolean)
+            .join(" ");
+          return createPortal(
+            <div
+              className={bannerClasses}
+              role={required ? "alert" : "status"}
+              data-update-status={updateState.status}
+              data-update-version={version}
+            >
+              <span className="sky-update-banner-copy">{copy}</span>
+              <div className="sky-update-banner-actions">
+                {isError ? (
+                  <Button
+                    size="small"
+                    variant="primary"
+                    data-action="update-open-settings"
+                    onClick={handleOpenSettingsUpdates}
+                  >
+                    {tr("sky.update.bannerGoSettings", "前往更新")}
+                  </Button>
+                ) : isReady || isInstalling ? (
+                  <Button
+                    size="small"
+                    variant="primary"
+                    data-action="update-install-restart"
+                    busy={isInstalling}
+                    disabled={isInstalling}
+                    onClick={handleInstallAndRestartUpdate}
+                  >
+                    {isInstalling
+                      ? tr("sky.update.pillInstalling", "正在安装…")
+                      : tr("sky.update.bannerRestartNow", "重启更新")}
+                  </Button>
+                ) : (
+                  <Button
+                    size="small"
+                    variant="primary"
+                    data-action="update-download-now"
+                    busy={isDownloading}
+                    disabled={isDownloading}
+                    onClick={handleStartUpdateDownload}
+                  >
+                    {isDownloading
+                      ? pct !== null
+                        ? tr("sky.update.pillDownloadingPct", "下载中 {percent}%", { percent: pct })
+                        : tr("sky.update.pillDownloading", "下载中…")
+                      : tr("sky.update.bannerUpdateNow", "立即更新")}
+                  </Button>
+                )}
+                {!isError && (
+                  <Button
+                    size="small"
+                    variant="quiet"
+                    data-action="update-open-settings"
+                    onClick={handleOpenSettingsUpdates}
+                  >
+                    {tr("sky.update.bannerNotesSettings", "更新说明")}
+                  </Button>
+                )}
+                {required && updateState.downloadPageUrl && isSafeHttpsUrl(updateState.downloadPageUrl) && (
+                  <Button
+                    size="small"
+                    variant="quiet"
+                    onClick={() => void bridge?.openExternal?.(updateState.downloadPageUrl!)}
+                  >
+                    {tr("sky.update.bannerDownloadPage", "下载页")}
+                  </Button>
+                )}
+                {!required && (
+                  <Button
+                    size="small"
+                    variant="quiet"
+                    data-action="dismiss-update-banner"
+                    aria-label={tr("sky.update.bannerDismissAria", "稍后提醒 v{version} 更新（顶栏入口仍保留）", {
+                      version,
+                    })}
+                    onClick={handleDismissUpdateBanner}
+                  >
+                    {tr("sky.update.bannerLater", "稍后")}
+                  </Button>
+                )}
+              </div>
+            </div>,
+            (slots?.updateBannerSlot ?? slots?.workArea)!,
+          );
+        })()}
 
       {!useNativeNotification &&
         notificationOpen &&

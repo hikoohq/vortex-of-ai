@@ -57,6 +57,114 @@ body {
 .sky-utility-btn:focus-visible { outline: 2px solid var(--sp-sky-gold); outline-offset: 2px; }
 .sky-utility-btn .icon { width: 0.9rem; height: 0.9rem; color: var(--sp-sky-gold); }
 
+/* Persistent global top-bar update capsule (semantic --sp-* tokens only, 0 Hex, 0 transition: all) */
+@keyframes sky-update-dot-pulse {
+  0%, 100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+  50% {
+    opacity: 0.45;
+    transform: scale(0.76);
+  }
+}
+
+.sky-update-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 28px;
+  max-width: 244px;
+  padding: 0 11px;
+  border: 1px solid var(--sp-primary-line);
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--sp-gold) 72%, var(--sp-ink));
+  color: var(--sp-primary-ink);
+  box-shadow: var(--sp-primary-shadow);
+  font-size: 0.75rem;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  line-height: 1;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: border-color 140ms ease, background-color 140ms ease, color 140ms ease, filter 140ms ease;
+}
+:root[data-sp-theme="night"] .sky-update-pill.is-available {
+  background: var(--sp-primary-bg);
+}
+.sky-update-pill[hidden] { display: none; }
+.sky-update-pill:hover:not(:disabled) { filter: brightness(1.07); }
+.sky-update-pill:focus-visible { outline: 2px solid var(--sp-sky-gold); outline-offset: 2px; }
+.sky-update-pill:disabled { cursor: default; }
+
+.sky-update-pill-dot {
+  flex: none;
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  background: currentColor;
+}
+.sky-update-pill.is-available > .sky-update-pill-dot,
+.sky-update-pill.is-required > .sky-update-pill-dot,
+.sky-update-pill.is-ready > .sky-update-pill-dot {
+  animation: sky-update-dot-pulse 2.2s ease-in-out infinite;
+}
+
+.sky-update-pill-label-full {
+  display: inline;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.sky-update-pill-label-short {
+  display: none;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.sky-update-pill.is-required {
+  border-color: var(--sp-tone-error-border);
+  background: var(--sp-tone-error);
+  color: var(--sp-action-ink);
+  box-shadow: none;
+}
+.sky-update-pill.is-downloading,
+.sky-update-pill.is-installing {
+  border-color: var(--sp-tone-working-border);
+  background: color-mix(in srgb, var(--sp-tone-working) 18%, var(--sp-paper-raised));
+  color: var(--sp-tone-working-ink);
+  box-shadow: none;
+}
+.sky-update-pill.is-ready {
+  border-color: var(--sp-tone-ok-border);
+  background: var(--sp-tone-ok);
+  color: var(--sp-action-ink);
+  box-shadow: none;
+}
+.sky-update-pill.is-error {
+  border-color: var(--sp-tone-error-border);
+  background: color-mix(in srgb, var(--sp-tone-error) 16%, var(--sp-paper-raised));
+  color: var(--sp-tone-error-ink);
+  box-shadow: none;
+}
+
+:root[data-sp-frame="borderless"] .sky-update-pill:focus-visible {
+  outline: 2px solid var(--sp-focus);
+  outline-offset: 2px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .sky-update-pill,
+  .sky-update-pill > .sky-update-pill-dot {
+    animation: none;
+    transition: none;
+  }
+}
+:root[data-sp-reduced-motion="true"] .sky-update-pill,
+:root[data-sp-reduced-motion="true"] .sky-update-pill > .sky-update-pill-dot {
+  animation: none;
+  transition: none;
+}
+
 .sky-utility-more-slot {
   display: none;
   align-items: center;
@@ -660,6 +768,56 @@ body {
   :root[data-sp-frame="borderless"]:lang(en) .workspace:has(#catalog-return:not([hidden])):has(#btn-popout-tool:not([hidden])) .sp-window-title {
     max-width: calc(100% - 42.3rem);
   }
+
+  /* Reserve space for the top-bar update capsule so window title never collides with utility controls */
+  :root:not([data-sp-frame="borderless"]) .workspace:has(#btn-sky-update:not([hidden])) .sp-window-title {
+    max-width: calc(100% - var(--book-start) - var(--book-end) - 38.5rem);
+  }
+  :root:not([data-sp-frame="borderless"]):lang(en) .workspace:has(#btn-sky-update:not([hidden])) .sp-window-title {
+    max-width: calc(100% - var(--book-start) - var(--book-end) - 40rem);
+  }
+  :root:not([data-sp-frame="borderless"]) .workspace:has(#btn-sky-update:not([hidden])):has(#catalog-return:not([hidden])) .sp-window-title {
+    max-width: calc(100% - var(--book-start) - var(--book-end) - 45rem);
+  }
+  :root:not([data-sp-frame="borderless"]):lang(en) .workspace:has(#btn-sky-update:not([hidden])):has(#catalog-return:not([hidden])) .sp-window-title {
+    max-width: calc(100% - var(--book-start) - var(--book-end) - 46.8rem);
+  }
+  :root[data-sp-frame="borderless"] .workspace:has(#btn-sky-update:not([hidden])) .sp-window-title {
+    max-width: calc(100% - 41rem);
+  }
+  :root[data-sp-frame="borderless"]:lang(en) .workspace:has(#btn-sky-update:not([hidden])) .sp-window-title {
+    max-width: calc(100% - 42.5rem);
+  }
+  :root[data-sp-frame="borderless"] .workspace:has(#btn-sky-update:not([hidden])):has(#catalog-return:not([hidden])) .sp-window-title {
+    max-width: calc(100% - 47rem);
+  }
+  :root[data-sp-frame="borderless"]:lang(en) .workspace:has(#btn-sky-update:not([hidden])):has(#catalog-return:not([hidden])) .sp-window-title {
+    max-width: calc(100% - 49rem);
+  }
+}
+
+@media (max-width: 70rem) {
+  .sky-update-pill {
+    max-width: 148px;
+    padding: 0 9px;
+  }
+  .sky-update-pill-label-full { display: none; }
+  .sky-update-pill-label-short { display: inline; }
+}
+
+@media (min-width: 55.01rem) and (max-width: 70rem) {
+  :root:not([data-sp-frame="borderless"]) .workspace:has(#btn-sky-update:not([hidden])) .sp-window-title {
+    max-width: calc(100% - var(--book-start) - var(--book-end) - 32.5rem);
+  }
+  :root:not([data-sp-frame="borderless"]) .workspace:has(#btn-sky-update:not([hidden])):has(#catalog-return:not([hidden])) .sp-window-title {
+    max-width: calc(100% - var(--book-start) - var(--book-end) - 39rem);
+  }
+  :root[data-sp-frame="borderless"] .workspace:has(#btn-sky-update:not([hidden])) .sp-window-title {
+    max-width: calc(100% - 34.5rem);
+  }
+  :root[data-sp-frame="borderless"] .workspace:has(#btn-sky-update:not([hidden])):has(#catalog-return:not([hidden])) .sp-window-title {
+    max-width: calc(100% - 41rem);
+  }
 }
 
 @media (min-width: 55.01rem) and (max-height: 630px) {
@@ -668,6 +826,11 @@ body {
   }
   :root:not([data-sp-frame="borderless"]) .sky-utility-btn {
     min-height: 24px;
+  }
+  :root:not([data-sp-frame="borderless"]) .sky-update-pill {
+    min-height: 24px;
+    padding: 0 9px;
+    font-size: 0.74rem;
   }
   :root:not([data-sp-frame="borderless"]) .sky-utility-bar > .catalog-return {
     min-height: 24px;
@@ -692,6 +855,11 @@ body {
     padding: 0 10px;
     font-size: 0.75rem;
   }
+  .sky-update-pill {
+    min-height: 26px;
+    padding: 0 9px;
+    font-size: 0.74rem;
+  }
   :root:not([data-sp-frame="borderless"]) .workspace .sp-window-title {
     max-width: calc(100% - var(--sky-bar-right) - 236px);
   }
@@ -700,6 +868,12 @@ body {
   }
   :root:not([data-sp-frame="borderless"]) .workspace:has(#catalog-return:not([hidden])):has(#btn-popout-tool:not([hidden])) .sp-window-title {
     max-width: calc(100% - var(--sky-bar-right) - 358px);
+  }
+  :root:not([data-sp-frame="borderless"]) .workspace:has(#btn-sky-update:not([hidden])) .sp-window-title {
+    max-width: calc(100% - var(--sky-bar-right) - 356px);
+  }
+  :root:not([data-sp-frame="borderless"]) .workspace:has(#btn-sky-update:not([hidden])):has(#catalog-return:not([hidden])) .sp-window-title {
+    max-width: calc(100% - var(--sky-bar-right) - 436px);
   }
 
   :root[data-sp-frame="borderless"] .sky-utility-bar {
@@ -711,6 +885,9 @@ body {
     min-height: 28px;
     height: 28px;
   }
+  :root[data-sp-frame="borderless"] .sky-update-pill {
+    min-height: 28px;
+  }
   :root[data-sp-frame="borderless"] .workspace .sp-window-title {
     max-width: calc(100% - 236px);
   }
@@ -720,12 +897,28 @@ body {
   :root[data-sp-frame="borderless"] .workspace:has(#catalog-return:not([hidden])):has(#btn-popout-tool:not([hidden])) .sp-window-title {
     max-width: calc(100% - 362px);
   }
+  :root[data-sp-frame="borderless"] .workspace:has(#btn-sky-update:not([hidden])) .sp-window-title {
+    max-width: calc(100% - 356px);
+  }
+  :root[data-sp-frame="borderless"] .workspace:has(#btn-sky-update:not([hidden])):has(#catalog-return:not([hidden])) .sp-window-title {
+    max-width: calc(100% - 440px);
+  }
 }
 
 @media (max-width: 639px) {
   .workspace { --sky-bar-right: 10px; }
   .sky-utility-btn--overflowable { display: none !important; }
   .sky-utility-more-slot { display: inline-flex; }
+  .sky-update-pill {
+    max-width: 132px;
+    padding: 0 8px;
+    gap: 5px;
+    font-size: 0.72rem;
+  }
+  .sky-update-pill-dot {
+    width: 6px;
+    height: 6px;
+  }
   :root:not([data-sp-frame="borderless"]) .workspace .sp-window-title {
     max-width: calc(100% - var(--sky-bar-right) - 96px);
   }
@@ -733,12 +926,26 @@ body {
   :root:not([data-sp-frame="borderless"]) .workspace:has(#catalog-return:not([hidden])):has(#btn-popout-tool:not([hidden])) .sp-window-title {
     max-width: calc(100% - var(--sky-bar-right) - 178px);
   }
+  :root:not([data-sp-frame="borderless"]) .workspace:has(#btn-sky-update:not([hidden])) .sp-window-title {
+    max-width: calc(100% - var(--sky-bar-right) - 218px);
+  }
+  :root:not([data-sp-frame="borderless"]) .workspace:has(#btn-sky-update:not([hidden])):has(#catalog-return:not([hidden])) .sp-window-title,
+  :root:not([data-sp-frame="borderless"]) .workspace:has(#btn-sky-update:not([hidden])):has(#catalog-return:not([hidden])):has(#btn-popout-tool:not([hidden])) .sp-window-title {
+    max-width: calc(100% - var(--sky-bar-right) - 294px);
+  }
   :root[data-sp-frame="borderless"] .workspace .sp-window-title {
     max-width: calc(100% - 104px);
   }
   :root[data-sp-frame="borderless"] .workspace:has(#catalog-return:not([hidden])) .sp-window-title,
   :root[data-sp-frame="borderless"] .workspace:has(#catalog-return:not([hidden])):has(#btn-popout-tool:not([hidden])) .sp-window-title {
     max-width: calc(100% - 186px);
+  }
+  :root[data-sp-frame="borderless"] .workspace:has(#btn-sky-update:not([hidden])) .sp-window-title {
+    max-width: calc(100% - 224px);
+  }
+  :root[data-sp-frame="borderless"] .workspace:has(#btn-sky-update:not([hidden])):has(#catalog-return:not([hidden])) .sp-window-title,
+  :root[data-sp-frame="borderless"] .workspace:has(#btn-sky-update:not([hidden])):has(#catalog-return:not([hidden])):has(#btn-popout-tool:not([hidden])) .sp-window-title {
+    max-width: calc(100% - 300px);
   }
 }
 
@@ -980,7 +1187,9 @@ body {
   overflow-wrap: anywhere;
 }
 .sky-update-notes {
-  max-height: 160px;
+  display: grid;
+  gap: 6px;
+  max-height: 180px;
   margin: 0;
   padding: 10px 12px;
   overflow: auto;
@@ -988,11 +1197,38 @@ body {
   border-radius: var(--sp-radius-m, 6px);
   background: var(--sp-paper-sunken);
   color: var(--sp-ink-2);
-  font-family: var(--sp-font-mono);
   font-size: var(--sp-text-data-small, 0.75rem);
-  line-height: 1.5;
-  white-space: pre-wrap;
+  line-height: 1.55;
   overflow-wrap: anywhere;
+}
+.sky-update-notes-heading {
+  margin: 0;
+  color: var(--sp-ink);
+  font-size: var(--sp-text-meta, 0.8125rem);
+  font-weight: 600;
+}
+.sky-update-notes-list {
+  margin: 0;
+  padding-inline-start: 1.15rem;
+  display: grid;
+  gap: 3px;
+}
+.sky-update-notes-para {
+  margin: 0;
+}
+.sky-update-banner-slot {
+  flex: 0 0 auto;
+  min-width: 0;
+  background: var(--sp-paper-raised);
+}
+.sky-update-banner-slot:empty {
+  display: none;
+}
+:root[data-sp-frame="borderless"] .sky-update-banner-slot {
+  border-top: 1px solid var(--sp-line);
+}
+:root[data-sp-frame="borderless"] .sky-update-banner-slot:not(:empty) + .work-area {
+  border-top: 0;
 }
 .sky-update-banner {
   position: relative;
@@ -1008,9 +1244,25 @@ body {
   font-size: var(--sp-text-meta, 0.8125rem);
   line-height: 1.45;
 }
-.sky-update-banner.is-required {
+.sky-update-banner-copy {
+  min-width: 0;
+  flex: 1 1 14rem;
+  overflow-wrap: anywhere;
+}
+.sky-update-banner.is-available {
+  border-bottom-color: var(--sp-tone-waiting-border, var(--sp-line-gold));
+  background: color-mix(in srgb, var(--sp-tone-waiting) 10%, var(--sp-paper-raised));
+  color: var(--sp-ink);
+}
+.sky-update-banner.is-ready {
+  border-bottom-color: var(--sp-tone-ok-border);
+  background: color-mix(in srgb, var(--sp-tone-ok) 11%, var(--sp-paper-raised));
+  color: var(--sp-tone-ok-ink);
+}
+.sky-update-banner.is-required,
+.sky-update-banner.is-error {
   border-bottom-color: var(--sp-tone-error-border);
-  background: var(--sp-tone-error-soft);
+  background: color-mix(in srgb, var(--sp-tone-error) 12%, var(--sp-paper-raised));
   color: var(--sp-tone-error-ink);
 }
 .sky-update-banner-actions {
