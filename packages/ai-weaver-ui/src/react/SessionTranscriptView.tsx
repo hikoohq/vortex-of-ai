@@ -991,6 +991,13 @@ const TranscriptCopyButton = memo(function TranscriptCopyButton({ rawText }: { r
   );
 });
 
+/** Reasoning / tool messages take the full bubble lane (see `.spt-message--activity` in transcript.css). */
+const ACTIVITY_MESSAGE_CLASS = "spt-message--activity";
+
+function hasActivityPart(parts: readonly HarnessMessagePart[]): boolean {
+  return parts.some((part) => part.type === "reasoning" || part.type === "tool");
+}
+
 function textPartsLength(parts: readonly HarnessMessagePart[]): number {
   let len = 0;
   for (const part of parts) {
@@ -1019,6 +1026,7 @@ const TranscriptMessageRow = memo(function TranscriptMessageRow({
   return (
     <TranscriptMessage
       role={role}
+      className={hasActivityPart(message.parts) ? ACTIVITY_MESSAGE_CLASS : undefined}
       showByline
       author={authorLabel}
       meta={
@@ -1136,6 +1144,7 @@ const TranscriptToolGroupRow = memo(function TranscriptToolGroupRow({
   return (
     <TranscriptMessage
       role="assistant"
+      className={ACTIVITY_MESSAGE_CLASS}
       showByline
       author={authorLabel}
       meta={

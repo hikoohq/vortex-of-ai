@@ -89,6 +89,7 @@ export function initOverlayScrollbars(options: OverlayScrollbarsOptions = {}): O
   };
   const bars: Record<Axis, Bar> = { y: makeBar("y"), x: makeBar("x") };
 
+  const appliedCss = new Map<HTMLElement, string>();
   let target: Element | null = null;
   let hideTimer = 0;
   let frame = 0;
@@ -117,6 +118,13 @@ export function initOverlayScrollbars(options: OverlayScrollbarsOptions = {}): O
     return root && (scrollableOn(root, "y") || scrollableOn(root, "x")) ? root : null;
   };
 
+  // Streaming calls this every frame; rewriting an unchanged inline style would still restyle the element.
+  const setCss = (el: HTMLElement, css: string) => {
+    if (appliedCss.get(el) === css) return;
+    appliedCss.set(el, css);
+    el.style.cssText = css;
+  };
+
   const place = () => {
     frame = 0;
     if (!target || !target.isConnected) {
@@ -127,22 +135,22 @@ export function initOverlayScrollbars(options: OverlayScrollbarsOptions = {}): O
     for (const axis of ["y", "x"] as const) {
       const { track, thumb } = bars[axis];
       const can = scrollableOn(target, axis) && (axis === "y" || target.clientHeight >= 48) && rect.width > 16 && rect.height > 16;
-      track.hidden = !can;
+      if (track.hidden === can) track.hidden = !can;
       if (!can) continue;
       if (axis === "y") {
         const size = rect.height - 4;
         const len = Math.max(24, size * (target.clientHeight / target.scrollHeight));
         const max = target.scrollHeight - target.clientHeight;
         const pos = max > 0 ? (target.scrollTop / max) * (size - len) : 0;
-        track.style.cssText = `left:${Math.round(rect.right - 9)}px;top:${Math.round(rect.top + 2)}px;height:${Math.round(size)}px`;
-        thumb.style.cssText = `height:${Math.round(len)}px;transform:translateY(${Math.round(pos)}px)`;
+        setCss(track, `left:${Math.round(rect.right - 9)}px;top:${Math.round(rect.top + 2)}px;height:${Math.round(size)}px`);
+        setCss(thumb, `height:${Math.round(len)}px;transform:translateY(${Math.round(pos)}px)`);
       } else {
         const size = rect.width - 12;
         const len = Math.max(24, size * (target.clientWidth / target.scrollWidth));
         const max = target.scrollWidth - target.clientWidth;
         const pos = max > 0 ? (target.scrollLeft / max) * (size - len) : 0;
-        track.style.cssText = `left:${Math.round(rect.left + 2)}px;top:${Math.round(rect.bottom - 9)}px;width:${Math.round(size)}px`;
-        thumb.style.cssText = `width:${Math.round(len)}px;transform:translateX(${Math.round(pos)}px)`;
+        setCss(track, `left:${Math.round(rect.left + 2)}px;top:${Math.round(rect.bottom - 9)}px;width:${Math.round(size)}px`);
+        setCss(thumb, `width:${Math.round(len)}px;transform:translateX(${Math.round(pos)}px)`);
       }
     }
   };
