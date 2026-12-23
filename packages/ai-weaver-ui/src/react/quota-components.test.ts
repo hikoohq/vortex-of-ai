@@ -11,7 +11,9 @@ import {
   accountQuotaToDisplaySnapshot,
   buildAccountPoolView,
   earliestAccountPoolExpiryMs,
+  formatBatchQuotaRefreshNotice,
   formatPoolRefreshNotice,
+  poolRefreshSummaryToButtonResult,
   quotaToDisplaySnapshot,
   resolveDraftQuotaBucketsSync,
   resolveHarnessQuotaForIdentity,
@@ -30,6 +32,7 @@ import {
 import { IdentityTreeSidebar } from "./identity-workbench/IdentityTreeSidebar.js";
 import { HarnessAccountsPanel } from "./harness-accounts-panel.js";
 import {
+  classifyManualQuotaRefreshResult,
   createQuotaOverlayTracker,
   formatQuotaRefreshFallback,
   groupQuotaWindows,
@@ -37,6 +40,7 @@ import {
   projectQuotaForDisplay,
   recordQuotaOverlay,
   resolveFreshQuota,
+  resolveQuotaRefreshPhase,
 } from "./quota-display.js";
 import {
   formatQuotaDisplayStateLabel,
@@ -1315,6 +1319,134 @@ describe("Stage 1B account sequential pool workbench model & panel integration",
       const mixedZh = formatPoolRefreshNotice(mixed, "zh-CN").text;
       assert.match(mixedZh, /已保留上次缓存/);
       assert.match(mixedZh, /暂未获取到额度记录/);
+    } finally {
+      i18n.set(prevLocale);
+    }
+  });
+
+  it("unifies manual refresh freshness across summarizePoolRefreshResults, classifyManualQuotaRefreshResult, resolveQuotaRefreshPhase, and batch notices", () => {
+    const prevLocale = i18n.get();
+    try {
+      const t0 = new Date(T0).toISOString();
+      const t1 = new Date(T1).toISOString();
+      const oldSnap: UnifiedQuotaSnapshot = {
+        scope: "account",
+        scopeId: "acc-1",
+        state: "ok",
+        source: "adapter-query",
+        checkedAt: t0,
+      };
+      const freshSnap: UnifiedQuotaSnapshot = { ...oldSnap, scopeId: "acc-2", checkedAt: t1 };
+      const staleSnap: UnifiedQuotaSnapshot = { ...oldSnap, scopeId: "acc-3", stale: true, errorKind: "transient" };
+      const authErrSnap: UnifiedQuotaSnapshot = {
+        scope: "account",
+        scopeId: "acc-4",
+        state: "unknown",
+        source: "adapter-query",
+        checkedAt: t1,
+        errorKind: "auth",
+      };
+
+      // Unchanged checkedAt cached snapshot must NOT be counted as succeeded
+      const prevChecked = new Map<string, string | null>([
+        ["acc-1", t0],
+        ["acc-2", t0],
+        ["acc-3", t0],
+        ["acc-4", null],
+      ]);
+      const unchangedSummary = summarizePoolRefreshResults(
+        [{ accountId: "acc-1", snapshot: oldSnap }],
+        (id) => id === "acc-1",
+        prevChecked,
+      );
+      assert.deepEqual(unchangedSummary, { total: 1, succeeded: 0, failed: 0, empty: 1, retainedCache: 1 });
+      assert.equal(poolRefreshSummaryToButtonResult(unchangedSummary), "unchanged");
+      i18n.set("zh-CN");
+      assert.equal(formatPoolRefreshNotice(unchangedSummary, "zh-CN").tone, "warn");
+      assert.match(formatPoolRefreshNotice(unchangedSummary, "zh-CN").text, /未取得最新额度，已保留 1 个账号的上次缓存/);
+
+      // Stale fallback and deterministic auth error classified accurately alongside fresh result
+      const mixedPool = summarizePoolRefreshResults(
+        [
+          { accountId: "acc-1", snapshot: oldSnap },
+          { accountId: "acc-2", snapshot: freshSnap },
+          { accountId: "acc-3", snapshot: staleSnap },
+          { accountId: "acc-4", snapshot: authErrSnap },
+        ],
+        (id) => id !== "acc-4",
+        prevChecked,
+      );
+      assert.deepEqual(mixedPool, { total: 4, succeeded: 1, failed: 1, empty: 2, retainedCache: 2 });
+      // Partial refresh (any failed/retained/empty) must NOT light up green "refreshed"
+      assert.equal(poolRefreshSummaryToButtonResult(mixedPool), "unchanged");
+      assert.equal(
+        poolRefreshSummaryToButtonResult({ total: 4, succeeded: 3, failed: 0, empty: 1, retainedCache: 1 }),
+        "unchanged",
+      );
+      assert.equal(
+        poolRefreshSummaryToButtonResult({ total: 2, succeeded: 2, failed: 0, empty: 0, retainedCache: 0 }),
+        "refreshed",
+      );
+
+      // All-failed summary returns error button state
+      const allFailed = summarizePoolRefreshResults(
+        [{ accountId: "acc-4", snapshot: authErrSnap }],
+        () => false,
+        prevChecked,
+      );
+      assert.deepEqual(allFailed, { total: 1, succeeded: 0, failed: 1, empty: 0, retainedCache: 0 });
+      assert.equal(poolRefreshSummaryToButtonResult(allFailed), "error");
+
+      // Single-item classification & button phase resolution
+      assert.equal(classifyManualQuotaRefreshResult(oldSnap, t0), "unchanged");
+      assert.equal(classifyManualQuotaRefreshResult(staleSnap, t0), "unchanged");
+      assert.equal(classifyManualQuotaRefreshResult(authErrSnap, null), "error");
+      assert.equal(classifyManualQuotaRefreshResult(freshSnap, t0), "refreshed");
+
+      assert.equal(resolveQuotaRefreshPhase("refreshed"), "ok");
+      assert.equal(resolveQuotaRefreshPhase("unchanged"), "unchanged");
+      assert.equal(resolveQuotaRefreshPhase("error"), "error");
+      assert.equal(resolveQuotaRefreshPhase(undefined), "unchanged");
+      assert.equal(resolveQuotaRefreshPhase(null), "unchanged");
+      assert.equal(resolveQuotaRefreshPhase(oldSnap, t0), "unchanged");
+      assert.equal(resolveQuotaRefreshPhase(freshSnap, t0), "ok");
+      assert.equal(resolveQuotaRefreshPhase(authErrSnap, null), "error");
+
+      // Batch notices in zh-CN and en
+      i18n.set("zh-CN");
+      assert.equal(formatBatchQuotaRefreshNotice({ total: 2, succeeded: 0, failed: 0, empty: 2, retainedCache: 2 }, "zh-CN").tone, "warn");
+      assert.match(formatBatchQuotaRefreshNotice({ total: 2, succeeded: 0, failed: 0, empty: 2, retainedCache: 2 }, "zh-CN").text, /已保留 2 项上次缓存/);
+      assert.equal(formatBatchQuotaRefreshNotice({ total: 2, succeeded: 2, failed: 0, empty: 0, retainedCache: 0 }, "zh-CN").tone, "ok");
+      i18n.set("en");
+      assert.match(formatBatchQuotaRefreshNotice({ total: 2, succeeded: 0, failed: 0, empty: 2, retainedCache: 2 }, "en").text, /kept the last cached data for 2 items/);
+      assert.match(formatBatchQuotaRefreshNotice({ total: 2, succeeded: 1, failed: 1, empty: 0, retainedCache: 0 }, "en").text, /1 updated, 1 failed/);
+
+      // Stale / transient fallback snapshots downgrade visual tone & status label to honest warn/cached (never green OK)
+      i18n.set("zh-CN");
+      assert.equal(resolveQuotaVisualTone("ok", { stale: true, errorKind: "transient" }), "warn");
+      assert.equal(resolveQuotaStatusTone("ok", { stale: true }), "waiting");
+      assert.equal(formatQuotaDisplayStateLabel({ state: "ok", stale: true, errorKind: "transient" }), "上次缓存");
+      assert.equal(formatQuotaDisplayStateLabel({ state: "exhausted", stale: true }), "已耗尽");
+      assert.equal(formatQuotaDisplayStateLabel({ state: "unknown", errorKind: "auth" }), "凭据异常");
+      const staleSummary = summarizeDisplayQuota(
+        {
+          scope: "account",
+          scopeId: "acc-stale",
+          state: "ok",
+          stale: true,
+          errorKind: "transient",
+          source: "harness-event",
+          checkedAt: t0,
+          windows: [{ key: "5h", usedPercent: 74 }],
+        },
+        "zh-CN",
+        T1,
+      );
+      assert.equal(staleSummary.tone, "warn");
+      assert.equal(staleSummary.text, "5h 26%");
+
+      i18n.set("en");
+      assert.equal(formatQuotaDisplayStateLabel({ state: "ok", stale: true, errorKind: "transient" }), "Cached");
     } finally {
       i18n.set(prevLocale);
     }

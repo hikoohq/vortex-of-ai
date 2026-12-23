@@ -8,6 +8,7 @@ import {
   formatBurnRateHint,
   formatCompactResetSlot,
   formatCurrencyAmountIntl,
+  formatExactTimestamp,
   formatFreshnessAgo,
   formatQuotaAmount,
   formatQuotaMessage,
@@ -56,6 +57,7 @@ export function QuotaMetricGrid({
   refreshDisabled = false,
   refreshDisabledReason,
   refreshLabel,
+  refreshFeedback = null,
   onRefresh,
   onSwitchGateway,
   onRepairAuth,
@@ -117,6 +119,7 @@ export function QuotaMetricGrid({
     ? resolveQuotaVisualTone(projected.state, {
         errorKind: projected.errorKind,
         paidCreditsFallback: projected.paidCreditsFallback,
+        stale: projected.stale,
       })
     : "idle";
 
@@ -124,10 +127,15 @@ export function QuotaMetricGrid({
     ? resolveQuotaStatusTone(projected.state, {
         errorKind: projected.errorKind,
         paidCreditsFallback: projected.paidCreditsFallback,
+        stale: projected.stale,
       })
     : "idle";
 
   const freshnessText = projected ? formatFreshnessAgo(projected.checkedAt, nowMs) : null;
+  const exactCheckedAt = projected ? formatExactTimestamp(projected.checkedAt, locale) : null;
+  const freshnessTitle = exactCheckedAt
+    ? tr("shared.quota.freshExact", "上次更新：{time}", { time: exactCheckedAt })
+    : undefined;
   const omitPrefix = omitBucketPrefix && shouldOmitQuotaBucketPrefix(projected?.windows);
   const groupedWindows = projected
     ? groupQuotaWindows(projected.windows, projected.bucketsGrouped, { omitBucketPrefix: omitPrefix })
@@ -268,8 +276,14 @@ export function QuotaMetricGrid({
 
           <div className="sp-qgrid-head-end">
             {topReset && <span className="sp-qgrid-meta-chip sp-mono">{topReset}</span>}
-            {!topReset && freshnessText && !staleNotice && (
-              <span className="sp-qgrid-freshness">{freshnessText}</span>
+            {!topReset && freshnessText && !staleNotice && !deterministicNotice && (
+              <time
+                className="sp-qgrid-freshness"
+                dateTime={projected?.checkedAt}
+                title={freshnessTitle}
+              >
+                {freshnessText}
+              </time>
             )}
             {effectiveConsoleUrl && (
               <Button size="small" variant="quiet" onClick={openConsole}>
@@ -280,6 +294,8 @@ export function QuotaMetricGrid({
               <QuotaRefreshButton
                 refreshing={refreshing}
                 disabled={isRefreshButtonDisabled}
+                currentCheckedAt={snapshot?.checkedAt ?? null}
+                externalFeedback={refreshFeedback}
                 label={refreshLabel}
                 title={refreshTooltip}
                 onRefresh={onRefresh}
@@ -332,10 +348,15 @@ export function QuotaMetricGrid({
                     ? `${row.label}: ${Math.round(row.rawRemainingPct)}%`
                     : undefined;
 
+                const tileTone =
+                  row.tone === "ok" && (projected?.stale || projected?.errorKind === "transient")
+                    ? "warn"
+                    : row.tone;
+
                 return (
                   <div
                     key={row.id}
-                    className={`sp-qgrid-tile is-${row.tone}${row.resetElapsed ? " is-reset-elapsed" : ""}`}
+                    className={`sp-qgrid-tile is-${tileTone}${row.resetElapsed ? " is-reset-elapsed" : ""}`}
                     data-quota-window={row.key}
                     data-reset-elapsed={row.resetElapsed ? "true" : undefined}
                   >
@@ -510,7 +531,12 @@ export function QuotaMetricGrid({
           )}
 
           {staleNotice && (
-            <p className="sp-qgrid-stale" data-quota-stale="">
+            <p
+              className="sp-qgrid-stale"
+              data-quota-stale=""
+              data-checked-at={projected?.checkedAt}
+              title={freshnessTitle}
+            >
               {staleNotice}
             </p>
           )}

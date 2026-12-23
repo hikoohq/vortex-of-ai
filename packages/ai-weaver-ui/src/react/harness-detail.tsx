@@ -81,7 +81,7 @@ export interface HarnessDetailPaneProps {
   onSaved: (entry: HarnessEntry, isEdit: boolean) => Promise<void>;
   onRequestRemove: (entry: HarnessEntry) => void;
   onSyncNative: (entry: HarnessEntry) => void;
-  onRefreshQuota?: (entry: HarnessEntry) => void;
+  onRefreshQuota?: (entry: HarnessEntry) => void | Promise<unknown>;
   onRescan?: () => void;
   rescanning?: boolean;
   onAccountsChanged?: () => void;

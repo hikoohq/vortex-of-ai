@@ -31,6 +31,7 @@ import {
   accountQuotaToDisplaySnapshot,
   buildAccountPoolView,
   formatPoolRefreshNotice,
+  poolRefreshSummaryToButtonResult,
   summarizePoolRefreshResults,
   useAccountPoolExpiryClock,
   type PoolRefreshSummary,
@@ -46,7 +47,12 @@ import {
   type QuotaAutoRefreshTier,
   type QuotaPoolMatrixRow,
 } from "./quota-components/index.js";
-import { formatQuotaRefreshFallback, middleTruncateText } from "./quota-display.js";
+import {
+  classifyManualQuotaRefreshResult,
+  formatQuotaRefreshFallback,
+  middleTruncateText,
+  type QuotaRefreshResult,
+} from "./quota-display.js";
 
 type AccountPanelNotice =
   | { tone: NoticeTone; kind: "checkedAll"; count: number }
@@ -182,6 +188,14 @@ export function HarnessAccountsPanel({
     toast.push({ tone: next.tone, text: renderAccountPanelNotice(next, locale) });
   };
   const [busyKey, setBusyKey] = useState<string | null>(null);
+  const refreshFeedbackSeqRef = useRef(0);
+  const [refreshFeedbackById, setRefreshFeedbackById] = useState<
+    Record<string, { seq: number; result: QuotaRefreshResult }>
+  >({});
+  const recordRefreshFeedback = (accountId: string, result: QuotaRefreshResult) => {
+    const seq = ++refreshFeedbackSeqRef.current;
+    setRefreshFeedbackById((prev) => ({ ...prev, [accountId]: { seq, result } }));
+  };
   const [expandedIds, setExpandedIds] = useState<Record<string, boolean>>({});
   const [userToggledExpand, setUserToggledExpand] = useState(false);
   const [authDialog, setAuthDialog] = useState<{
@@ -256,8 +270,8 @@ export function HarnessAccountsPanel({
     targets: autoQuotaTargets,
   });
 
-  const handleRefreshAccountQuota = async (accountId: string) => {
-    if (!bridge || busyKey) return;
+  const handleRefreshAccountQuota = async (accountId: string): Promise<QuotaRefreshResult> => {
+    if (!bridge || busyKey) return "unchanged";
     const prevAccount = accountsById.get(accountId);
     const prevQuota = prevAccount?.quota ?? null;
     const prevCheckedAt = prevQuota?.checkedAt ?? null;
@@ -275,15 +289,19 @@ export function HarnessAccountsPanel({
       if (prevAccount && prevAccount.lastAuthState !== "logged-in" && snap && !snap.errorKind) {
         await onReload();
       }
-      if (isFreshValidQuotaSnapshot(snap, prevCheckedAt)) {
+      const outcome = classifyManualQuotaRefreshResult(snap, prevCheckedAt);
+      recordRefreshFeedback(accountId, outcome);
+      if (outcome === "refreshed") {
         autoQuota.markRefreshed(`account:${accountId}`);
-      } else if (!snap || snap.stale || snap.errorKind) {
-        setNotice({
-          kind: "checkedOne",
-          ...formatQuotaRefreshFallback(Boolean(prevQuota), "harnessAccounts"),
-        });
+        return "refreshed";
       }
+      setNotice({
+        kind: "checkedOne",
+        ...formatQuotaRefreshFallback(Boolean(prevQuota) || Boolean(snap?.stale), "harnessAccounts"),
+      });
+      return outcome;
     } catch (error) {
+      recordRefreshFeedback(accountId, "error");
       setNotice({ tone: "error", kind: "error", error });
       throw error;
     } finally {
@@ -291,8 +309,8 @@ export function HarnessAccountsPanel({
     }
   };
 
-  const handleRefreshAllQuotas = async () => {
-    if (!bridge || busyKey || orderedAccounts.length === 0) return;
+  const handleRefreshAllQuotas = async (): Promise<QuotaRefreshResult> => {
+    if (!bridge || busyKey || orderedAccounts.length === 0) return "unchanged";
     const prevCheckedById = new Map(orderedAccounts.map((acc) => [acc.id, acc.quota?.checkedAt ?? null]));
     setBusyKey("quota:all");
     setNotice(null);
@@ -311,9 +329,14 @@ export function HarnessAccountsPanel({
         }
       }
       await onReload();
-      const summary = summarizePoolRefreshResults(results, (accountId) => hadCachedAccountIds.has(accountId));
+      const summary = summarizePoolRefreshResults(
+        results,
+        (accountId) => hadCachedAccountIds.has(accountId),
+        prevCheckedById,
+      );
       const formatted = formatPoolRefreshNotice(summary, locale);
       setNotice({ tone: formatted.tone, kind: "poolRefreshed", summary });
+      return poolRefreshSummaryToButtonResult(summary);
     } catch (error) {
       setNotice({ tone: "error", kind: "error", error });
       throw error;
@@ -556,12 +579,20 @@ export function HarnessAccountsPanel({
 
   const matrixRows = useMemo<QuotaPoolMatrixRow[]>(() => {
     void locale;
+    const displayLabelCounts = new Map<string, number>();
+    for (const acc of orderedAccounts) {
+      if (acc.isNative === true) continue;
+      const key = formatHarnessAccountDisplayLabel(acc);
+      displayLabelCounts.set(key, (displayLabelCounts.get(key) ?? 0) + 1);
+    }
     return orderedAccounts.map((acc, idx) => {
       const isPending = Boolean(acc.pendingFlow);
       const authMeta = harnessAccountStateMeta(acc.lastAuthState, isPending);
       const isActive = decision.selectedAccountId === acc.id;
       const isNative = acc.isNative === true;
       const snapshot = accountQuotaToDisplaySnapshot(acc, acc.poolTier, poolNowMs);
+      const displayTitle = formatHarnessAccountDisplayLabel(acc);
+      const hasDuplicateTitle = !isNative && (displayLabelCounts.get(displayTitle) ?? 0) > 1;
       const badges: Array<{ label: string; tone?: StatusTone }> = [
         { label: authMeta.label, tone: authMeta.tone },
       ];
@@ -573,16 +604,25 @@ export function HarnessAccountsPanel({
           tone: "idle",
         });
       }
+      const rowSubtitle = isNative
+        ? middleTruncateText(nativeHarnessAccountSubtitle(acc), 38)
+        : acc.accountLabel
+          ? middleTruncateText(acc.accountLabel, 38)
+          : hasDuplicateTitle
+            ? `#${acc.rank || idx + 1}`
+            : undefined;
       return {
         id: acc.id,
         rank: acc.rank || idx + 1,
-        title: formatHarnessAccountDisplayLabel(acc),
+        title: displayTitle,
         ...(isNative
           ? {
               leadingBadge: { label: nativeHarnessAccountBadgeLabel(), tone: "info" as StatusTone },
-              subtitle: middleTruncateText(nativeHarnessAccountSubtitle(acc), 38),
+              subtitle: rowSubtitle,
             }
-          : { subtitle: acc.accountLabel ? middleTruncateText(acc.accountLabel, 38) : acc.id }),
+          : rowSubtitle
+            ? { subtitle: rowSubtitle }
+            : {}),
         badges,
         enabled: acc.enabled !== false,
         isPrimary: idx === 0,
@@ -595,10 +635,11 @@ export function HarnessAccountsPanel({
         snapshot,
         canRefresh: acc.enabled !== false && (!isNative || acc.lastAuthState !== "logged-out"),
         refreshing: busyKey === `quota:${acc.id}`,
+        refreshFeedback: refreshFeedbackById[acc.id] ?? null,
         expanded: isRowExpanded(acc.id),
       };
     });
-  }, [busyKey, decision.fallbackUsed, decision.selectedAccountId, expandedIds, locale, orderedAccounts, poolNowMs, userToggledExpand]);
+  }, [busyKey, decision.fallbackUsed, decision.selectedAccountId, expandedIds, locale, orderedAccounts, poolNowMs, refreshFeedbackById, userToggledExpand]);
 
   const activeBusyRowId = (() => {
     if (!busyKey) return null;
@@ -842,13 +883,12 @@ export function HarnessAccountsPanel({
                         : acc.accountLabel
                           ? middleTruncateText(acc.accountLabel, 42)
                           : null,
-                      ...(isNative ? [] : [acc.id]),
                       checkedText
                         ? tr("shared.harnessAccounts.lastChecked", "上次检测：{time}", { time: checkedText })
                         : null,
                     ]
                       .filter(Boolean)
-                      .join(" · ")
+                      .join(" · ") || undefined
                   }
                   snapshot={displaySnapshot}
                   showSourceBadge
@@ -856,6 +896,7 @@ export function HarnessAccountsPanel({
                   unsupportedReason={isNative && acc.lastAuthState === "logged-out" ? "not-queried" : undefined}
                   canRefresh={acc.enabled !== false && (!isNative || acc.lastAuthState !== "logged-out")}
                   refreshing={busyKey === `quota:${acc.id}`}
+                  refreshFeedback={refreshFeedbackById[acc.id] ?? null}
                   onRefresh={() => handleRefreshAccountQuota(acc.id)}
                   {...(isNative ? {} : { onRepairAuth: () => setAuthDialog({ open: true, account: acc }) })}
                 />

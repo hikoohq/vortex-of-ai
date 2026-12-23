@@ -19,8 +19,20 @@ import {
   resolveHarnessAutoRefreshTier,
   type AutoQuotaRefreshTarget,
 } from "./quota-components/auto-refresh-scheduler.js";
-import { selectBatchRefreshQuotaScopes } from "./identity-workbench/use-identity-workbench.js";
-import { createQuotaOverlayTracker, recordQuotaOverlay } from "./quota-display.js";
+import {
+  selectBatchRefreshQuotaScopes,
+  useIdentityWorkbenchController,
+} from "./identity-workbench/use-identity-workbench.js";
+import { HarnessAccountsPanel } from "./harness-accounts-panel.js";
+import { QuotaMetricGrid } from "./quota-components/QuotaMetricGrid.js";
+import { PaperToastProvider } from "./paper-toast.js";
+import {
+  createQuotaOverlayTracker,
+  MIN_REFRESH_SPIN_MS,
+  QuotaRefreshButton,
+  recordQuotaOverlay,
+  REFRESH_FEEDBACK_HOLD_MS,
+} from "./quota-display.js";
 import { getUsagePerspectiveConfig } from "./usage/usage-options.js";
 import { useAutoQuotaRefresh } from "./quota-components/use-auto-quota-refresh.js";
 import { QuotaAutoRefreshSettingRow, StandaloneSettingsPanel } from "./standalone-settings.js";
@@ -1065,6 +1077,425 @@ describe("useAutoQuotaRefresh, preferencesReady, and QuotaAutoRefreshSettingRow"
           );
         } finally {
           await act(async () => { root.unmount(); });
+        }
+      });
+    } finally {
+      i18n.set(prevLocale);
+    }
+  });
+});
+
+describe("unified manual quota refresh button and workbench/account-pool feedback", () => {
+  it("QuotaRefreshButton only shows green check on fresh result and shows honest unchanged/error otherwise", async () => {
+    const prevLocale = i18n.get();
+    try {
+      i18n.set("zh-CN");
+      await withFakeDom(async ({ container }) => {
+        const clock = new FakeClock(Date.parse("2026-12-16T05:00:00.000Z"));
+        const origSetTimeout = globalThis.setTimeout;
+        const origClearTimeout = globalThis.clearTimeout;
+        const origDateNow = Date.now;
+        (globalThis as unknown as Record<string, unknown>).setTimeout = clock.setTimer;
+        (globalThis as unknown as Record<string, unknown>).clearTimeout = clock.clearTimer;
+        Date.now = clock.now;
+
+        const root = createRoot(container as unknown as Element);
+        try {
+          const clickAndSettle = async (
+            onRefresh: () => Promise<unknown>,
+            currentCheckedAt?: string | null,
+          ) => {
+            await act(async () => {
+              root.render(
+                <QuotaRefreshButton
+                  onRefresh={onRefresh}
+                  currentCheckedAt={currentCheckedAt ?? null}
+                />,
+              );
+              await flushMicrotasks();
+            });
+            const btn = container.findAll((el) => el.tagName === "BUTTON")[0]!;
+            const props = reactProps(btn);
+            await act(async () => {
+              (props.onClick as (e: unknown) => void)({ stopPropagation() {} });
+              await flushMicrotasks();
+            });
+            assert.equal(btn.getAttribute("data-refresh-phase"), "spinning");
+            await act(async () => {
+              await clock.advanceBy(MIN_REFRESH_SPIN_MS);
+            });
+            const settled = {
+              phase: btn.getAttribute("data-refresh-phase"),
+              className: btn.className,
+              text: btn.textContent,
+            };
+            await act(async () => {
+              await clock.advanceBy(REFRESH_FEEDBACK_HOLD_MS);
+            });
+            assert.equal(btn.getAttribute("data-refresh-phase"), "idle");
+            return settled;
+          };
+
+          const t0 = "2026-12-16T04:00:00.000Z";
+          const t1 = "2026-12-16T05:00:00.000Z";
+
+          // 1. Explicit unchanged -> NOT green check ("ok")
+          const unchanged = await clickAndSettle(async () => "unchanged");
+          assert.equal(unchanged.phase, "unchanged");
+          assert.match(unchanged.className, /\bis-unchanged\b/);
+          assert.doesNotMatch(unchanged.className, /\bis-ok\b/);
+          assert.equal(unchanged.text, "未更新");
+
+          // 2. Raw snapshot with unchanged checkedAt -> unchanged (protects snapshot-returning callers)
+          const staleSnap = await clickAndSettle(
+            async () => ({ state: "ok", checkedAt: t0 }),
+            t0,
+          );
+          assert.equal(staleSnap.phase, "unchanged");
+          assert.equal(staleSnap.text, "未更新");
+
+          // 3. Raw snapshot with advancing checkedAt -> green check ("ok")
+          const freshSnap = await clickAndSettle(
+            async () => ({ state: "ok", checkedAt: t1 }),
+            t0,
+          );
+          assert.equal(freshSnap.phase, "ok");
+          assert.match(freshSnap.className, /\bis-ok\b/);
+          assert.equal(freshSnap.text, "已刷新");
+
+          // 4. Explicit error and thrown rejection -> error phase
+          const explicitErr = await clickAndSettle(async () => "error");
+          assert.equal(explicitErr.phase, "error");
+          assert.equal(explicitErr.text, "刷新失败");
+          const thrownErr = await clickAndSettle(async () => { throw new Error("boom"); });
+          assert.equal(thrownErr.phase, "error");
+          assert.equal(thrownErr.text, "刷新失败");
+        } finally {
+          await act(async () => { root.unmount(); });
+          (globalThis as unknown as Record<string, unknown>).setTimeout = origSetTimeout;
+          (globalThis as unknown as Record<string, unknown>).clearTimeout = origClearTimeout;
+          Date.now = origDateNow;
+        }
+      });
+    } finally {
+      i18n.set(prevLocale);
+    }
+  });
+
+  it("useIdentityWorkbenchController and HarnessAccountsPanel honestly detect unchanged cached snapshots across all refresh paths", async () => {
+    const prevLocale = i18n.get();
+    try {
+      i18n.set("zh-CN");
+      await withFakeDom(async ({ doc, container }) => {
+        const t0 = "2026-12-16T04:00:00.000Z";
+        const t1 = "2026-12-16T05:00:00.000Z";
+        const clock = new FakeClock(Date.parse(t1));
+        const origSetTimeout = globalThis.setTimeout;
+        const origClearTimeout = globalThis.clearTimeout;
+        const origDateNow = Date.now;
+        (globalThis as unknown as Record<string, unknown>).setTimeout = clock.setTimer;
+        (globalThis as unknown as Record<string, unknown>).clearTimeout = clock.clearTimer;
+        Date.now = clock.now;
+        let returnFresh = false;
+        const harnessQuota = () => ({
+          scope: "harness" as const,
+          scopeId: "codex-main",
+          state: "ok" as const,
+          source: "adapter-query" as const,
+          checkedAt: returnFresh ? t1 : t0,
+          windows: [{ key: "5h", usedPercent: 30 }],
+        });
+        const accountQuota = () => ({
+          scope: "account" as const,
+          scopeId: "acc-1",
+          state: "ok" as const,
+          source: "adapter-query" as const,
+          checkedAt: returnFresh ? t1 : t0,
+          windows: [{ key: "5h", usedPercent: 40 }],
+        });
+
+        const bridge: UiBridge = {
+          nodeId: "local",
+          platform: "darwin",
+          invoke: async <T,>(method: string, params?: Record<string, unknown>): Promise<T> => {
+            if (method === "core.identities.catalog") {
+              return {
+                identities: [],
+                harnesses: [{ id: "codex-main", name: "Codex", targetId: "codex-cli", available: true, granted: true }],
+                tools: [],
+                gateways: [],
+                adapterCapabilities: { "codex-cli": { quotaMode: "offline", supportsOfflineQuota: true } },
+                harnessCapabilities: {},
+                issues: [],
+              } as T;
+            }
+            if (method === "harnesses.list") {
+              return {
+                harnesses: [{
+                  id: "codex-main",
+                  name: "Codex",
+                  targetId: "codex-cli",
+                  entryPath: "/usr/local/bin/codex",
+                  resolvedEntry: "/usr/local/bin/codex",
+                  available: true,
+                  granted: true,
+                  usedBy: [],
+                  quota: harnessQuota(),
+                }],
+                adapters: [{ targetId: "codex-cli", displayName: "Codex", supportsOfflineQuota: true, capabilities: { quotaMode: "offline" } }],
+                issues: [],
+              } as T;
+            }
+            if (method === "harnessAccounts.list") {
+              return {
+                accounts: [{
+                  id: "acc-1",
+                  targetId: "codex-cli",
+                  label: "Work",
+                  rank: 1,
+                  enabled: true,
+                  lastAuthState: "logged-in",
+                  createdAt: t0,
+                  updatedAt: t0,
+                  usedBy: [],
+                  quota: accountQuota(),
+                }],
+              } as T;
+            }
+            if (method === "quota.list") {
+              return { items: params?.scope === "harness" ? [harnessQuota()] : [] } as T;
+            }
+            if (method === "quota.refresh") {
+              return { snapshot: params?.scope === "account" ? accountQuota() : harnessQuota() } as T;
+            }
+            if (method === "harnessAccounts.pool.refresh") {
+              return {
+                targetId: "codex-cli",
+                results: [{ accountId: "acc-1", snapshot: accountQuota() }],
+                pool: { targetId: "codex-cli", selectedAccountId: "acc-1", fallbackUsed: false, candidates: [] },
+              } as T;
+            }
+            return {} as T;
+          },
+          onEvent: () => () => {},
+          getPreferences: async () => ({ ...DEFAULT_UI_PREFERENCES, quotaAutoRefresh: false }),
+          setPreferences: async () => ({ ...DEFAULT_UI_PREFERENCES, quotaAutoRefresh: false }),
+          onPreferencesChange: () => () => {},
+          openExternal: async () => undefined,
+        };
+
+        let controller!: ReturnType<typeof useIdentityWorkbenchController>;
+        function Probe() {
+          controller = useIdentityWorkbenchController({ active: true });
+          return null;
+        }
+
+        const root = createRoot(container as unknown as Element);
+        try {
+          await act(async () => {
+            root.render(
+              <UiBridgeProvider bridge={bridge} scrollbars="native">
+                <PaperToastProvider>
+                  <Probe />
+                </PaperToastProvider>
+              </UiBridgeProvider>,
+            );
+            await flushMicrotasks(12);
+          });
+
+          // 1. Unchanged cache returned -> single, batch, and pool ALL return "unchanged" and warn honestly
+          returnFresh = false;
+          let scopeRes: unknown;
+          await act(async () => {
+            scopeRes = await controller.refreshQuotaScope("harness", "codex-main");
+            await flushMicrotasks();
+          });
+          assert.equal(scopeRes, "unchanged");
+          assert.match(doc.body.textContent, /未取得最新额度，已保留上次缓存/);
+
+          let allRes: unknown;
+          await act(async () => {
+            allRes = await controller.refreshAllSupportedQuotas();
+            await flushMicrotasks();
+          });
+          assert.equal(allRes, "unchanged");
+          assert.match(doc.body.textContent, /未取得最新额度，已保留 2 项上次缓存/);
+
+          let poolRes: unknown;
+          await act(async () => {
+            poolRes = await controller.refreshAccountPool("codex-cli");
+            await flushMicrotasks();
+          });
+          assert.equal(poolRes, "unchanged");
+          assert.match(doc.body.textContent, /未取得最新额度，已保留 1 个账号的上次缓存/);
+
+          // 2. Fresh advancing checkedAt -> all return "refreshed"
+          returnFresh = true;
+          await act(async () => {
+            scopeRes = await controller.refreshQuotaScope("harness", "codex-main");
+            await flushMicrotasks();
+          });
+          assert.equal(scopeRes, "refreshed");
+
+          await act(async () => {
+            poolRes = await controller.refreshAccountPool("codex-cli");
+            await flushMicrotasks();
+          });
+          assert.equal(poolRes, "refreshed");
+          assert.match(doc.body.textContent, /已刷新 1 个账号的实时额度/);
+
+          // 3. HarnessAccountsPanel row & pool buttons settle to "unchanged" (not "ok") on unchanged cache
+          returnFresh = false;
+          await act(async () => {
+            root.render(
+              <UiBridgeProvider bridge={bridge} scrollbars="native">
+                <PaperToastProvider>
+                  <HarnessAccountsPanel
+                    harnessId="codex-main"
+                    targetId="codex-cli"
+                    targetName="Codex"
+                    accounts={[{
+                      id: "acc-1",
+                      targetId: "codex-cli",
+                      label: "Work",
+                      rank: 1,
+                      enabled: true,
+                      lastAuthState: "logged-in",
+                      createdAt: t0,
+                      updatedAt: t0,
+                      usedBy: [],
+                      quota: {
+                        scope: "account",
+                        scopeId: "acc-1",
+                        state: "ok",
+                        source: "adapter-query",
+                        checkedAt: t0,
+                        windows: [{ key: "5h", usedPercent: 40 }],
+                      },
+                    }]}
+                    loading={false}
+                    onReload={async () => undefined}
+                  />
+                </PaperToastProvider>
+              </UiBridgeProvider>,
+            );
+            await flushMicrotasks();
+          });
+
+          const allBtn = container.findAll((el) => el.getAttribute("data-action") === "quota-matrix-refresh-all")[0]!;
+          assert.ok(allBtn);
+          await act(async () => {
+            (reactProps(allBtn).onClick as (e: unknown) => void)({ stopPropagation() {} });
+            await flushMicrotasks();
+            await clock.advanceBy(MIN_REFRESH_SPIN_MS);
+          });
+          assert.equal(allBtn.getAttribute("data-refresh-phase"), "unchanged");
+          assert.equal(allBtn.textContent, "未更新");
+          assert.match(doc.body.textContent, /未取得最新额度，已保留 1 个账号的上次缓存/);
+          await act(async () => {
+            await clock.advanceBy(REFRESH_FEEDBACK_HOLD_MS);
+          });
+
+          const rowBtn = container.findAll((el) => el.getAttribute("data-action") === "quota-matrix-refresh-row")[0]!;
+          assert.ok(rowBtn);
+          await act(async () => {
+            (reactProps(rowBtn).onClick as (e: unknown) => void)({ stopPropagation() {} });
+            await flushMicrotasks();
+            await clock.advanceBy(MIN_REFRESH_SPIN_MS);
+          });
+          assert.equal(rowBtn.getAttribute("data-refresh-phase"), "unchanged");
+          await act(async () => {
+            await clock.advanceBy(REFRESH_FEEDBACK_HOLD_MS);
+          });
+
+          // 4. Bare UUID never leaks into visible row/detail text while data-account-detail keeps acc.id
+          assert.equal(container.textContent.includes("acc-1"), false, "row/detail text must not leak raw account id");
+          assert.equal(
+            container.findAll((el) => el.getAttribute("data-account-detail") === "acc-1").length,
+            1,
+            "data-account-detail attribute must still carry acc.id",
+          );
+
+          // 5. QuotaMetricGrid exposes second-precision <time dateTime title>, downgrades stale tone/bar, and hides freshness on auth error
+          await act(async () => {
+            root.render(
+              <UiBridgeProvider bridge={bridge} scrollbars="native">
+                <QuotaMetricGrid
+                  title="Codex"
+                  snapshot={{
+                    scope: "account",
+                    scopeId: "acc-fresh",
+                    state: "ok",
+                    source: "adapter-query",
+                    checkedAt: t1,
+                    windows: [{ key: "5h", usedPercent: 28 }],
+                  }}
+                />
+              </UiBridgeProvider>,
+            );
+            await flushMicrotasks();
+          });
+          const freshTime = container.findAll((el) => el.tagName === "TIME" && el.className.includes("sp-qgrid-freshness"))[0];
+          assert.ok(freshTime, "expected <time> element for freshness");
+          assert.equal(freshTime.getAttribute("dateTime") ?? freshTime.getAttribute("datetime"), t1);
+          assert.match(freshTime.getAttribute("title") ?? "", /上次更新：.*\d{2}:\d{2}:\d{2}/);
+
+          await act(async () => {
+            root.render(
+              <UiBridgeProvider bridge={bridge} scrollbars="native">
+                <QuotaMetricGrid
+                  title="Stale Account"
+                  snapshot={{
+                    scope: "account",
+                    scopeId: "acc-stale",
+                    state: "ok",
+                    stale: true,
+                    errorKind: "transient",
+                    source: "harness-event",
+                    checkedAt: t0,
+                    windows: [{ key: "5h", usedPercent: 74 }],
+                  }}
+                />
+              </UiBridgeProvider>,
+            );
+            await flushMicrotasks();
+          });
+          const staleSection = container.findAll((el) => el.className.includes("sp-qgrid"))[0];
+          assert.ok(staleSection?.className.includes("is-warn"), "stale snapshot grid must use warn tone");
+          assert.match(container.textContent, /上次缓存/);
+          assert.doesNotMatch(container.textContent, /额度正常/);
+          const staleTile = container.findAll((el) => el.getAttribute("data-quota-window") === "5h")[0];
+          assert.ok(staleTile?.className.includes("is-warn"), "stale ok window bar must downgrade to warn");
+
+          await act(async () => {
+            root.render(
+              <UiBridgeProvider bridge={bridge} scrollbars="native">
+                <QuotaMetricGrid
+                  title="Expired Token"
+                  snapshot={{
+                    scope: "account",
+                    scopeId: "acc-auth",
+                    state: "unknown",
+                    errorKind: "auth",
+                    source: "adapter-query",
+                    checkedAt: t1,
+                  }}
+                />
+              </UiBridgeProvider>,
+            );
+            await flushMicrotasks();
+          });
+          assert.equal(
+            container.findAll((el) => el.className.includes("sp-qgrid-freshness")).length,
+            0,
+            "deterministic auth error must not show '刚刚更新' freshness chip",
+          );
+          assert.match(container.textContent, /凭据异常/);
+        } finally {
+          await act(async () => { root.unmount(); });
+          (globalThis as unknown as Record<string, unknown>).setTimeout = origSetTimeout;
+          (globalThis as unknown as Record<string, unknown>).clearTimeout = origClearTimeout;
+          Date.now = origDateNow;
         }
       });
     } finally {

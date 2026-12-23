@@ -40,10 +40,12 @@ import { formatTargetDisplayLabel } from "./readable-label.js";
 import { ListDetailLayout, type ListDetailMode } from "./layout.js";
 import { PaperDraftCard } from "./paper-card.js";
 import {
+  classifyManualQuotaRefreshResult,
   createQuotaOverlayTracker,
   formatQuotaRefreshFallback,
   recordQuotaOverlay,
   resolveFreshQuota,
+  type QuotaRefreshResult,
 } from "./quota-display.js";
 import {
   isFreshValidQuotaSnapshot,
@@ -718,8 +720,8 @@ export function HarnessManagerPanel({ active = true, onChanged, focusRequest, on
     targets: autoQuotaTargets,
   });
 
-  const handleRefreshNativeQuota = async (entry: HarnessEntry) => {
-    if (!bridge || busyId) return;
+  const handleRefreshNativeQuota = async (entry: HarnessEntry): Promise<QuotaRefreshResult> => {
+    if (!bridge || busyId) return "unchanged";
     const prevCheckedAt = entry.quota?.checkedAt ?? null;
     setBusyId(`quota:${entry.id}`);
     const quotaSinceSeq = quotaOverlayRef.current.seq;
@@ -743,13 +745,16 @@ export function HarnessManagerPanel({ active = true, onChanged, focusRequest, on
           prev.map((item) => (item.id === entry.id ? { ...item, quota: nextQuota } : item)),
         );
       }
-      if (isFreshValidQuotaSnapshot(rawSnap, prevCheckedAt)) {
+      const outcome = classifyManualQuotaRefreshResult(rawSnap, prevCheckedAt);
+      if (outcome === "refreshed") {
         autoQuota.markRefreshed(`harness:${entry.id}`);
-      } else if (!rawSnap || rawSnap.stale || rawSnap.errorKind) {
-        setNotice(formatQuotaRefreshFallback(Boolean(entry.quota ?? nextQuota), "harness"));
+        return "refreshed";
       }
+      setNotice(formatQuotaRefreshFallback(Boolean(entry.quota) || Boolean(rawSnap?.stale), "harness"));
+      return outcome;
     } catch (error) {
       setNotice({ tone: "error", text: formatVortexError(error) });
+      return "error";
     } finally {
       setBusyId(null);
     }
@@ -1047,7 +1052,7 @@ export function HarnessManagerPanel({ active = true, onChanged, focusRequest, on
               onDirtyChange={setPaneDirty}
               onRequestRemove={setConfirmRemove}
               onSyncNative={(entry) => void handleSyncNativeAssets(entry)}
-              onRefreshQuota={(entry) => void handleRefreshNativeQuota(entry)}
+              onRefreshQuota={(entry) => handleRefreshNativeQuota(entry)}
               onRescan={() => {
                 void loadList();
                 void runDiscover();

@@ -538,6 +538,11 @@
   color: var(--sp-tone-ok);
 }
 
+.sp-quota-refresh-btn.is-unchanged {
+  border-color: color-mix(in srgb, var(--sp-tone-waiting) 54%, var(--sp-line));
+  color: var(--sp-tone-waiting);
+}
+
 .sp-quota-refresh-btn.is-error {
   border-color: color-mix(in srgb, var(--sp-tone-error) 54%, var(--sp-line));
   color: var(--sp-tone-error);
