@@ -18,6 +18,8 @@ function pathRegex(directory: string, suffix: string) {
 }
 
 async function engineDirectory(path: string): Promise<string | undefined> {
+  // Bubblewrap requires existing bind sources. Seatbelt can name a future directory.
+  if (process.platform !== "darwin") return existingSandboxDirectory(path);
   const entry = await lstat(path).catch((error: NodeJS.ErrnoException) => {
     if (error.code === "ENOENT" || error.code === "ENOTDIR") return;
     throw error;

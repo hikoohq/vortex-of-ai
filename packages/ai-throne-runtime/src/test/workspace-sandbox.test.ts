@@ -64,9 +64,7 @@ test("workspace sandbox assigns writable tool caches and preserves an existing p
   } finally { await sandbox.release?.(); }
 });
 
-test("standalone sessions include a new engine directory and exclude files and dangling links", {
-  skip: process.platform !== "darwin" && process.platform !== "linux",
-}, async t => {
+test("standalone Seatbelt sessions include a new engine directory and exclude files and dangling links", macOnly, async t => {
   const { base, root } = await fixture(t);
   const home = join(base, "user"), engine = join(home, ".aider");
   const link = join(home, "dangling"), file = join(home, "config-file");
@@ -89,6 +87,29 @@ test("standalone sessions include a new engine directory and exclude files and d
       "const fs = require('node:fs'); const file = process.argv[1]; fs.mkdirSync(require('node:path').dirname(file), { recursive: true }); fs.writeFileSync(file, 'first turn');",
       history], { timeout: 5_000 });
     assert.equal(await readFile(history, "utf8"), "first turn");
+  }
+});
+
+test("Linux launcher plans keep missing engine paths out of required bind mounts", {
+  skip: process.platform !== "darwin" && process.platform !== "linux",
+}, async t => {
+  const { base, root } = await fixture(t);
+  const home = join(base, "user"), existing = join(home, "config"), missing = join(home, "missing");
+  await mkdir(existing, { recursive: true });
+  setTestEnv(t, "HOME", home);
+  const platform = Object.getOwnPropertyDescriptor(process, "platform")!;
+  Object.defineProperty(process, "platform", { value: "linux" });
+  try {
+    const scope = await prepareWorkspaceSandbox(root, { repos: [] }, "ext-fixture", undefined,
+      { configDir: existing, dataDir: missing }, join(base, "hikoo-home"), join(base, "private"), "cli",
+      true, false, undefined, { ephemeralTemp: true });
+    t.after(() => scope.release?.());
+    const roots = scope.fileBoundary?.writeRoots;
+    assert.ok(roots);
+    assert.ok(roots.includes(existing));
+    for (const absent of [missing, join(home, ".codex")]) assert.equal(roots.includes(absent), false, absent);
+  } finally {
+    Object.defineProperty(process, "platform", platform);
   }
 });
 
