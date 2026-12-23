@@ -87,6 +87,23 @@
   margin-bottom: 0;
 }
 
+/* Long documents: blocks far down are laid out when they come near the viewport. Not for chats, which
+   keep their own scroll position and must know the real height of everything above it. */
+.sp-markdown--doc > :nth-child(n + 60) {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 7.5rem;
+  overflow-clip-margin: 8px;
+}
+
+/* Containment keeps these margins inside the list, where they would no longer merge with its own. */
+.sp-markdown--doc > :nth-child(n + 60) > .md-li:first-child {
+  margin-top: 0;
+}
+
+.sp-markdown--doc > :nth-child(n + 60) > .md-li:last-child {
+  margin-bottom: 0;
+}
+
 .sp-markdown .md-hr {
   margin: 0.85em 0;
   border: 0;

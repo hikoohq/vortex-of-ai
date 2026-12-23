@@ -14,6 +14,7 @@ import {
   extractHarnessMessageMarkdown,
   groupTranscriptMessages,
   isCollapsibleToolActivityMessage,
+  previewParts,
   resolveTranscriptLiveTurnIndex,
   segmentMessageParts,
   SessionTranscriptView,
@@ -137,6 +138,16 @@ describe("#9 SessionTranscriptView consecutive tool/reasoning grouping", () => {
     assert.equal(summary.messageCount, 240);
     assert.equal(summary.toolCount, 240);
     assert.equal(summary.errorCount, 1);
+  });
+});
+
+describe("folded long user messages", () => {
+  it("render only their beginning until they are opened", () => {
+    const file: HarnessMessagePart = { type: "file", filename: "a.png" };
+    const parts: HarnessMessagePart[] = [file, { type: "text", text: "一".repeat(1500) }, { type: "text", text: "二".repeat(90_000) }, { type: "text", text: "三" }];
+    const preview = previewParts(parts);
+    assert.deepEqual(preview.map((part) => (part.type === "text" ? part.text.length : part.type)), ["file", 1500, 500]);
+    assert.equal(parts[2].type === "text" && parts[2].text.length, 90_000);
   });
 });
 

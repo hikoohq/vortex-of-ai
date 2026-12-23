@@ -1006,6 +1006,20 @@ function textPartsLength(parts: readonly HarnessMessagePart[]): number {
   return len;
 }
 
+/** More text than the few lines a folded message shows, however wide the page is. */
+const FOLDED_PREVIEW_CHARS = 2_000;
+
+export function previewParts(parts: readonly HarnessMessagePart[]): HarnessMessagePart[] {
+  const preview: HarnessMessagePart[] = [];
+  let left = FOLDED_PREVIEW_CHARS;
+  for (const part of parts) {
+    if (left <= 0) break;
+    preview.push(part.type === "text" ? { ...part, text: part.text.slice(0, left) } : part);
+    if (part.type === "text") left -= part.text.length;
+  }
+  return preview;
+}
+
 const TranscriptMessageRow = memo(function TranscriptMessageRow({
   message,
   mode,
@@ -1022,6 +1036,10 @@ const TranscriptMessageRow = memo(function TranscriptMessageRow({
     const len = textPartsLength(message.parts);
     return len > 800 ? { textLength: len, maxChars: 800, label: "展开完整指令" } : undefined;
   }, [mode, role, message.parts]);
+  const foldedParts = useMemo(
+    () => (collapsible ? previewParts(message.parts) : message.parts),
+    [collapsible, message.parts],
+  );
 
   return (
     <TranscriptMessage
@@ -1038,12 +1056,14 @@ const TranscriptMessageRow = memo(function TranscriptMessageRow({
       actions={rawMarkdown.trim().length > 0 ? <TranscriptCopyButton rawText={rawMarkdown} /> : undefined}
       collapsible={collapsible}
     >
-      <MessageParts
-        messageId={message.id}
-        parts={message.parts}
-        openFolds={openFolds}
-        onToggleFold={onToggleFold}
-      />
+      {(expanded) => (
+        <MessageParts
+          messageId={message.id}
+          parts={expanded ? message.parts : foldedParts}
+          openFolds={openFolds}
+          onToggleFold={onToggleFold}
+        />
+      )}
     </TranscriptMessage>
   );
 });
