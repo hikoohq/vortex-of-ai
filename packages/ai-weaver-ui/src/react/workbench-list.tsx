@@ -1,6 +1,9 @@
 import {
+  memo,
   useCallback,
   useEffect,
+  useLayoutEffect,
+  useMemo,
   useRef,
   useState,
   type KeyboardEvent,
@@ -9,6 +12,7 @@ import {
 import { tr } from "../i18n.js";
 import { useUiLocale } from "./bridge.js";
 import { useListDetailMode, type ListDetailMode } from "./layout.js";
+import { deepEqualSlice } from "./page-draft-state.js";
 import { CardDensityContext, PaperCard, type PaperCardProps } from "./paper-card.js";
 import {
   flipReducer,
@@ -56,6 +60,52 @@ export interface WorkbenchListProps<T> {
 
 const HIT = ".paper-card-hit:not(:disabled)";
 
+/** paper-card.css always draws this many cells and skips later ones while they are off screen. */
+const DRAWN_CELLS = 24;
+
+interface WorkbenchCellProps {
+  cardKey: string;
+  card: WorkbenchCardProps;
+  density: CardDensity;
+  selected: boolean;
+  flipped: boolean;
+  justCreated: boolean;
+  grouping: boolean;
+  onFlip: (key: string, flipped: boolean) => void;
+  onOpen?: (key: string) => void;
+}
+
+/** Pages rebuild every card on every render; only cells whose content differs are drawn again. */
+const WorkbenchCell = memo(function WorkbenchCell({
+  cardKey,
+  card,
+  density,
+  selected,
+  flipped,
+  justCreated,
+  grouping,
+  onFlip,
+  onOpen,
+}: WorkbenchCellProps) {
+  return (
+    <div
+      className="paper-cardlist-cell"
+      data-card-key={cardKey}
+      data-just-created={justCreated ? "" : undefined}
+      role={grouping ? "none" : undefined}
+    >
+      <PaperCard
+        {...card}
+        variant={density}
+        selected={selected}
+        flipped={flipped}
+        onFlipChange={(next) => onFlip(cardKey, next)}
+        onOpen={onOpen ? () => onOpen(cardKey) : undefined}
+      />
+    </div>
+  );
+}, deepEqualSlice);
+
 /**
  * Unified paper card list. In `split` it is one column, in `list` a
  * responsive grid. Density defaults to brief slips in `split` and detailed
@@ -102,8 +152,18 @@ export function WorkbenchList<T>({
     if (!controlled) setInnerFlipped(next);
     changeRef.current?.(next);
   }, [controlled]);
+  const flip = useCallback(
+    (id: string, next: boolean) => dispatch({ type: next ? "open" : "close", id }),
+    [dispatch],
+  );
   const rootRef = useRef<HTMLDivElement | null>(null);
   const keys = items.map(getKey);
+  const openRef = useRef<(key: string) => void>(() => {});
+  openRef.current = (key) => {
+    const index = keys.indexOf(key);
+    if (index >= 0) onOpen?.(items[index]);
+  };
+  const open = useMemo(() => (onOpen ? (key: string) => openRef.current(key) : undefined), [Boolean(onOpen)]);
   const keySignature = keys.join("\u0000");
 
   useEffect(() => {
@@ -128,6 +188,16 @@ export function WorkbenchList<T>({
     document.addEventListener("pointerdown", onPointer, true);
     return () => document.removeEventListener("pointerdown", onPointer, true);
   }, [flipped, dispatch]);
+
+  // Skipped cells count with the height of the drawn ones, so scrolling to a card lands on it.
+  const skipsCells = items.length > DRAWN_CELLS;
+  useLayoutEffect(() => {
+    const root = rootRef.current;
+    if (!root || !skipsCells) return;
+    const drawn = Array.from(root.querySelectorAll<HTMLElement>(".paper-cardlist-cell")).slice(0, DRAWN_CELLS);
+    const height = Math.round(drawn.reduce((sum, cell) => sum + cell.offsetHeight, 0) / drawn.length);
+    if (height > 0) root.style.setProperty("--paper-cell-height", `${height}px`);
+  }, [skipsCells, grid, density]);
 
   const onKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
     const root = rootRef.current;
@@ -213,22 +283,18 @@ export function WorkbenchList<T>({
           {items.map((item, index) => {
             const key = keys[index];
             return (
-              <div
-                className="paper-cardlist-cell"
+              <WorkbenchCell
                 key={key}
-                data-card-key={key}
-                data-just-created={justCreatedKey != null && key === justCreatedKey ? "" : undefined}
-                role={role ? "none" : undefined}
-              >
-                <PaperCard
-                  {...card(item)}
-                  variant={density}
-                  selected={!grid && key === selectedKey}
-                  flipped={flipped === key}
-                  onFlipChange={(next) => dispatch(next ? { type: "open", id: key } : { type: "close", id: key })}
-                  onOpen={onOpen ? () => onOpen(item) : undefined}
-                />
-              </div>
+                cardKey={key}
+                card={card(item)}
+                density={density}
+                selected={!grid && key === selectedKey}
+                flipped={flipped === key}
+                justCreated={justCreatedKey != null && key === justCreatedKey}
+                grouping={Boolean(role)}
+                onFlip={flip}
+                onOpen={open}
+              />
             );
           })}
         </div>

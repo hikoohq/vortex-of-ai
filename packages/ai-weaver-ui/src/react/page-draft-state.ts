@@ -1,3 +1,5 @@
+import { isValidElement } from "react";
+
 export interface ToastSaveBarLike {
   readonly isConnected?: boolean;
   closest?: (selector: string) => Element | null;
@@ -68,7 +70,7 @@ export function stepTwoClickConfirm(
   return { nextArmed: action, execute: null };
 }
 
-/** Structural equality for page draft slices (primitives, arrays, Date, Set, Map, plain objects). */
+/** Structural equality for page draft slices (primitives, arrays, Date, Set, Map, plain objects) and rendered elements. */
 export function deepEqualSlice(a: unknown, b: unknown): boolean {
   if (Object.is(a, b)) return true;
   if (typeof a !== typeof b || a === null || b === null || typeof a !== "object") return false;
@@ -91,6 +93,11 @@ export function deepEqualSlice(a: unknown, b: unknown): boolean {
     if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
     for (let i = 0; i < a.length; i += 1) if (!deepEqualSlice(a[i], b[i])) return false;
     return true;
+  }
+  if (isValidElement(a) || isValidElement(b)) {
+    // Development builds also hang their owner on an element, so only what it draws is compared.
+    return isValidElement(a) && isValidElement(b) && a.type === b.type && a.key === b.key &&
+      deepEqualSlice(a.props, b.props);
   }
   const objA = a as Record<string, unknown>;
   const objB = b as Record<string, unknown>;
