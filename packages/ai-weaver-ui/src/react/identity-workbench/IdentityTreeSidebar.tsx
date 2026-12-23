@@ -7,7 +7,7 @@ import {
 } from "@hikoo-core/ai-law-contracts";
 import { tr } from "../../i18n.js";
 import { AvatarBadge } from "../avatar-badge.js";
-import { buildOriginFilterField, originBadgeLabel } from "../asset-origin.js";
+import { buildOriginFilterField } from "../asset-origin.js";
 import { useUiLocale } from "../bridge.js";
 import { formatTargetDisplayLabel } from "../readable-label.js";
 import { Button, EmptyState, StatusBadge } from "../controls.js";
@@ -17,21 +17,19 @@ import { QuotaRefreshButton } from "../quota-display.js";
 import { QuotaInlineBadge } from "../quota-components/index.js";
 import type { FilterState } from "../workbench-model.js";
 import {
-  accountQuotaToDisplaySnapshot,
   buildAccountPoolView,
   quotaToDisplaySnapshot,
   resolveHarnessQuotaForIdentity,
   useAccountPoolExpiryClock,
 } from "./account-pool-view.js";
+import { IdentityTreeRow, type IdentityTreeRowProps } from "./IdentityTreeRow.js";
 import {
   buildIdentityInheritanceTree,
-  describeIdentityOverrides,
   getIdentitySupplyMode,
-  identityIssueTone,
-  isIdentityPendingSetup,
-  partitionSidebarOverrideChips,
+  readIdentityAccountId,
   readIdentityAccountPool,
   resolveEffectiveHarnessCapabilities,
+  type EffectiveHarnessCapabilities,
   type IdentityGatewaySummary,
   type IdentityLaunchRequest,
   type IdentityWorkbenchItem,
@@ -103,40 +101,6 @@ export interface IdentityTreeSidebarProps {
   onRefresh: () => void;
   onRefreshAllQuotas?: () => void | Promise<unknown>;
   onQuickLaunch: (request: IdentityLaunchRequest) => void;
-}
-
-function resolveDerivedEffectiveQuota(
-  item: IdentityWorkbenchItem,
-  accountsById: ReadonlyMap<string, HarnessAccountSummary>,
-  gatewayQuotasById?: ReadonlyMap<string, UnifiedQuotaSnapshot>,
-  harnessQuotasById?: ReadonlyMap<string, UnifiedQuotaSnapshot>,
-  baseHarness?: HarnessEntry | null,
-  nowMs = Date.now(),
-): UnifiedQuotaSnapshot | null {
-  // Single effective layer uniqueness: Gateway > Official Account > Native Harness (never fallback across layers).
-  const mode = getIdentitySupplyMode(item);
-  if (mode === "gateway") {
-    const gwId = typeof item.document.gateway === "string" ? item.document.gateway.trim() : "";
-    return gwId ? (gatewayQuotasById?.get(gwId) ?? null) : null;
-  }
-  if (mode === "account") {
-    const accId = typeof item.document.accountId === "string" ? item.document.accountId.trim() : "";
-    return accId ? (accountsById.get(accId)?.quota ?? null) : null;
-  }
-  const hId = baseHarness?.id ?? item.harnessId;
-  const effectiveModel =
-    (typeof item.model === "string" && item.model.trim()) ||
-    (typeof item.document.model === "string" && item.document.model.trim()) ||
-    baseHarness?.defaultModel ||
-    undefined;
-  return resolveHarnessQuotaForIdentity(
-    harnessQuotasById,
-    hId,
-    effectiveModel,
-    baseHarness?.quota ?? null,
-    nowMs,
-    item.quotaScopeBucket,
-  );
 }
 
 export const IdentityTreeSidebar = memo(function IdentityTreeSidebar({
@@ -222,6 +186,69 @@ export const IdentityTreeSidebar = memo(function IdentityTreeSidebar({
     }
     return map;
   }, [allAccounts, derivedItems, harnessById, poolNowMs]);
+
+  const capabilitiesByHarness = useMemo(() => {
+    const map = new Map<string, EffectiveHarnessCapabilities | undefined>();
+    for (const harness of harnesses) {
+      map.set(
+        harness.id,
+        resolveEffectiveHarnessCapabilities({
+          harnessId: harness.id,
+          targetId: harness.targetId,
+          harness,
+          harnessCapabilities,
+          adapterCapabilities,
+          adaptersByTarget,
+        }),
+      );
+    }
+    return map;
+  }, [adapterCapabilities, adaptersByTarget, harnessCapabilities, harnesses]);
+
+  // One effective layer per identity: gateway, official account (fixed or pool) or the engine itself, never a fallback.
+  const resolveRowSupply = (
+    item: IdentityWorkbenchItem,
+    harness: HarnessEntry | null,
+  ): Pick<IdentityTreeRowProps, "account" | "gateway" | "pool" | "quota"> => {
+    const mode = getIdentitySupplyMode(item);
+    if (mode === "gateway") {
+      const gatewayId = (typeof item.document.gateway === "string" ? item.document.gateway : item.gateway) ?? "";
+      const quotaId = typeof item.document.gateway === "string" ? item.document.gateway.trim() : "";
+      return {
+        gateway: gatewaysById.get(gatewayId),
+        quota: quotaId ? (gatewayQuotasById?.get(quotaId) ?? null) : null,
+      };
+    }
+    if (mode === "account") {
+      if (!readIdentityAccountPool(item.document, item.accountPool)) {
+        return { account: accountsById.get(readIdentityAccountId(item.document) || item.accountId || "") };
+      }
+      const targetId = harness?.targetId ?? item.targetId ?? "";
+      if (!targetId) return {};
+      const buckets = normalizeQuotaBuckets(item.quotaBuckets);
+      if (!buckets?.length) return { pool: poolViewByTarget.get(targetId) };
+      return {
+        pool:
+          poolViewByTargetAndBuckets.get(`${targetId}|${buckets.join(",")}`) ??
+          buildAccountPoolView(targetId, allAccounts, poolNowMs, buckets),
+      };
+    }
+    const model =
+      (typeof item.model === "string" && item.model.trim()) ||
+      (typeof item.document.model === "string" && item.document.model.trim()) ||
+      harness?.defaultModel ||
+      undefined;
+    return {
+      quota: resolveHarnessQuotaForIdentity(
+        harnessQuotasById,
+        harness?.id ?? item.harnessId,
+        model,
+        harness?.quota ?? null,
+        poolNowMs,
+        item.quotaScopeBucket,
+      ),
+    };
+  };
 
   const filterFields = useMemo<FilterField[]>(() => {
     void locale;
@@ -481,17 +508,6 @@ export const IdentityTreeSidebar = memo(function IdentityTreeSidebar({
               const status = group.harness
                 ? harnessTone(group.harness, harnessesLoaded, harnessesLoadError)
                 : null;
-              const groupCapabilities = group.harness
-                ? resolveEffectiveHarnessCapabilities({
-                    harnessId: group.harness.id,
-                    targetId: group.harness.targetId,
-                    harness: group.harness,
-                    harnessCapabilities,
-                    adapterCapabilities,
-                    adaptersByTarget,
-                  })
-                : undefined;
-
               return (
                 <div
                   key={group.harnessId}
@@ -672,225 +688,20 @@ export const IdentityTreeSidebar = memo(function IdentityTreeSidebar({
                       ) : (
                         group.children.map((item) => {
                           const id = item.ref.identity ?? item.id;
-                          const isSelected = selection?.kind === "derived" && selection.identityId === id;
-                          const overrides = describeIdentityOverrides(item, accountsById, gatewaysById, {
-                            harness: group.harness,
-                            capabilities: groupCapabilities,
-                          });
-                          const {
-                            visible: visibleChips,
-                            folded: foldedChips,
-                            foldedTitle,
-                          } = partitionSidebarOverrideChips(overrides);
-                          const tone = identityIssueTone(item.issues);
-
                           return (
-                            <div
+                            <IdentityTreeRow
                               key={id}
-                              className={`sp-idw-derived-row${isSelected ? " is-selected" : ""}`}
-                              role="treeitem"
-                              aria-selected={isSelected}
-                              data-tree-node={`identity:${id}`}
-                            >
-                              <button
-                                type="button"
-                                className="sp-idw-derived-select"
-                                onClick={() => onSelectDerived(id)}
-                              >
-                                <AvatarBadge
-                                  src={item.avatar || undefined}
-                                  name={item.name}
-                                  size="s"
-                                  tone="seal"
-                                  status={item.issues.length > 0 ? tone : undefined}
-                                />
-                                <span className="sp-idw-node-copy">
-                                  <span className="sp-idw-node-title-row">
-                                    <span className="sp-idw-node-title" title={item.name}>
-                                      {item.name}
-                                    </span>
-                                    <span
-                                      className={`sp-idw-origin-pill ${item.fromMarket ? "is-market" : "is-local"}`}
-                                      title={originBadgeLabel({ fromMarket: item.fromMarket })}
-                                    >
-                                      {originBadgeLabel({ fromMarket: item.fromMarket })}
-                                    </span>
-                                  </span>
-                                  <span className="sp-idw-override-row">
-                                    {visibleChips.length > 0 ? (
-                                      <>
-                                        {visibleChips.map((chip, idx) => (
-                                          <span
-                                            key={`${chip.key}-${idx}`}
-                                            className={`sp-idw-chip is-${chip.tone} is-${chip.key}`}
-                                            data-override-chip={chip.key}
-                                            title={chip.title ?? chip.label}
-                                          >
-                                            {chip.label}
-                                          </span>
-                                        ))}
-                                        {foldedChips.length > 0 && (
-                                          <span
-                                            className="sp-idw-chip is-default is-overflow"
-                                            data-override-overflow={foldedChips.length}
-                                            title={foldedTitle}
-                                            aria-label={foldedTitle}
-                                          >
-                                            +{foldedChips.length}
-                                          </span>
-                                        )}
-                                      </>
-                                    ) : (
-                                      <span className="sp-idw-inherit-hint">
-                                        {tr("shared.identity.inheritsAll", "继承基类默认")}
-                                      </span>
-                                    )}
-                                  </span>
-                                  {(() => {
-                                    const supplyMode = getIdentitySupplyMode(item);
-                                    const itemBuckets =
-                                      supplyMode === "gateway" ? undefined : normalizeQuotaBuckets(item.quotaBuckets);
-                                    const isPoolDerived =
-                                      supplyMode === "account" && readIdentityAccountPool(item.document, item.accountPool);
-                                    if (isPoolDerived) {
-                                      const targetId = group.harness?.targetId ?? item.targetId ?? "";
-                                      const targetPool = targetId
-                                        ? itemBuckets?.length
-                                          ? (poolViewByTargetAndBuckets.get(`${targetId}|${itemBuckets.join(",")}`) ??
-                                              buildAccountPoolView(targetId, allAccounts, poolNowMs, itemBuckets))
-                                          : poolViewByTarget.get(targetId)
-                                        : undefined;
-                                      if (targetPool && targetPool.inlineItems.length > 0) {
-                                        return (
-                                          <QuotaInlineBadge
-                                            mode="pool"
-                                            items={targetPool.inlineItems}
-                                            omitBucketPrefix
-                                            showSourceBadge
-                                            sourceKind="pool"
-                                            focusable={false}
-                                            hoverSummaryTitle={`${item.name} · ${tr("shared.quota.inline.poolTitle", "顺序池状态")}`}
-                                            className="sp-idw-quota-badge"
-                                          />
-                                        );
-                                      }
-                                      return (
-                                        <QuotaInlineBadge
-                                          mode="single"
-                                          snapshot={null}
-                                          emptyLabel={
-                                            accountsLoaded
-                                              ? tr("shared.identity.override.accountPool", "账号 · 顺序池")
-                                              : tr("shared.quota.loadingShort", "额度载入中…")
-                                          }
-                                          showSourceBadge
-                                          sourceKind="pool"
-                                          focusable={false}
-                                          className="sp-idw-quota-badge"
-                                        />
-                                      );
-                                    }
-                                    const fixedAccId =
-                                      supplyMode === "account"
-                                        ? (typeof item.document.accountId === "string" ? item.document.accountId.trim() : "")
-                                        : "";
-                                    const fixedAcc = fixedAccId ? accountsById.get(fixedAccId) : undefined;
-                                    const rawEffectiveQuota =
-                                      supplyMode === "account" && fixedAcc
-                                        ? null
-                                        : resolveDerivedEffectiveQuota(
-                                            item,
-                                            accountsById,
-                                            gatewayQuotasById,
-                                            harnessQuotasById,
-                                            group.harness,
-                                            poolNowMs,
-                                          );
-                                    const snap =
-                                      supplyMode === "account" && fixedAcc
-                                        ? accountQuotaToDisplaySnapshot(fixedAcc, undefined, poolNowMs, itemBuckets)
-                                        : quotaToDisplaySnapshot(
-                                            rawEffectiveQuota,
-                                            poolNowMs,
-                                            itemBuckets,
-                                          );
-                                    const fullSnap =
-                                      supplyMode === "account" && fixedAcc
-                                        ? fixedAcc.quota
-                                          ? quotaToDisplaySnapshot(fixedAcc.quota, poolNowMs)
-                                          : null
-                                        : rawEffectiveQuota
-                                          ? quotaToDisplaySnapshot(rawEffectiveQuota, poolNowMs)
-                                          : null;
-                                    return (
-                                      <QuotaInlineBadge
-                                        mode="single"
-                                        snapshot={snap}
-                                        fullSnapshot={fullSnap}
-                                        omitBucketPrefix
-                                        showSourceBadge
-                                        sourceKind={
-                                          supplyMode === "gateway"
-                                            ? "gateway"
-                                            : supplyMode === "account"
-                                              ? fixedAcc?.isNative === true
-                                                ? "harness"
-                                                : "account"
-                                              : "harness"
-                                        }
-                                        hideWhenEmpty
-                                        focusable={false}
-                                        hoverSummaryTitle={item.name}
-                                        className="sp-idw-quota-badge"
-                                      />
-                                    );
-                                  })()}
-                                </span>
-                              </button>
-
-                              <div className="sp-idw-row-end">
-                                {(() => {
-                                  const pendingSetup = isIdentityPendingSetup(item);
-                                  const launchDisabled = pendingSetup || blockedQuickLaunchId === id;
-                                  return (
-                                    <button
-                                      type="button"
-                                      className="sp-idw-mini-btn"
-                                      disabled={launchDisabled}
-                                      title={
-                                        pendingSetup
-                                          ? tr(
-                                              "shared.identity.pendingLaunchHint",
-                                              "该身份尚未绑定本机 AI 引擎，请先选择基类引擎并保存。",
-                                            )
-                                          : blockedQuickLaunchId === id
-                                            ? tr(
-                                                "shared.identity.entranceDirtyHint",
-                                                "基类、供给方式或执行权限存在未保存改动，请先保存后再启动。",
-                                              )
-                                            : tr("shared.identity.quickLaunch", "快捷启动")
-                                      }
-                                      aria-label={tr("shared.identity.quickLaunchAria", "启动 {name}", {
-                                        name: item.name,
-                                      })}
-                                      onClick={(event) => {
-                                        event.stopPropagation();
-                                        if (launchDisabled) return;
-                                        onQuickLaunch({
-                                          ref: { identity: id },
-                                          identityName: item.name,
-                                          harnessId: group.harness?.id ?? item.harnessId,
-                                        });
-                                      }}
-                                    >
-                                      <svg className="sp-idw-ico" viewBox="0 0 16 16" aria-hidden="true">
-                                        <path d="M5 3.5l7 4.5-7 4.5V3.5z" fill="currentColor" stroke="none" />
-                                      </svg>
-                                    </button>
-                                  );
-                                })()}
-                              </div>
-                            </div>
+                              item={item}
+                              harness={group.harness}
+                              capabilities={group.harness ? capabilitiesByHarness.get(group.harness.id) : undefined}
+                              {...resolveRowSupply(item, group.harness)}
+                              accountsLoaded={accountsLoaded}
+                              nowMs={poolNowMs}
+                              selected={selection?.kind === "derived" && selection.identityId === id}
+                              launchBlocked={blockedQuickLaunchId === id}
+                              onSelect={onSelectDerived}
+                              onQuickLaunch={onQuickLaunch}
+                            />
                           );
                         })
                       )}

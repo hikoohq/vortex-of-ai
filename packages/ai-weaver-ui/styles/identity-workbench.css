@@ -378,6 +378,9 @@
   border-radius: var(--sp-radius-m);
   background: transparent;
   color: var(--sp-ink);
+  /* Rows outside the pane are not laid out or painted; the size is that of a row with chips and quota. */
+  content-visibility: auto;
+  contain-intrinsic-block-size: auto 73px;
 }
 
 .sp-idw-derived-row > .sp-idw-row-end {

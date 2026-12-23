@@ -1212,15 +1212,18 @@ export const IdentityDerivedDetail = memo(function IdentityDerivedDetail({
     return [...set].sort();
   }, [tools]);
 
-  const toggleTool = (kind: IdentityToolSelection["kind"], id: string) => {
-    onDraftChange((prev) => {
-      const exists = prev.tools.some((t) => t.kind === kind && t.id === id);
-      return {
-        ...prev,
-        tools: exists ? prev.tools.filter((t) => !(t.kind === kind && t.id === id)) : [...prev.tools, { kind, id }],
-      };
-    });
-  };
+  const toggleTool = useCallback(
+    (kind: IdentityToolSelection["kind"], id: string) => {
+      onDraftChange((prev) => {
+        const exists = prev.tools.some((t) => t.kind === kind && t.id === id);
+        return {
+          ...prev,
+          tools: exists ? prev.tools.filter((t) => !(t.kind === kind && t.id === id)) : [...prev.tools, { kind, id }],
+        };
+      });
+    },
+    [onDraftChange],
+  );
 
   const handleClearAllTools = useCallback(() => {
     onDraftChange((prev) => (prev.tools.length === 0 ? prev : { ...prev, tools: [] }));

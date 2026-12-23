@@ -821,6 +821,100 @@ describe("Wave 0 Item 2 base: IdentityWorkbench shared catalog & progressive quo
     }
   });
 
+  it("redraws only the tree rows that an edit, a selection or one account's quota touches", async () => {
+    const prevLocale = i18n.get();
+    i18n.set("zh-CN");
+    try {
+      await withFakeDom(async ({ container }) => {
+        const catalog = makeFixtureCatalog();
+        const reviewer = catalog.identities[1]!;
+        catalog.identities.push({ ...reviewer, ref: { identity: "tester" }, id: "tester", name: "测试助手" });
+        const account = {
+          id: "acc-1",
+          targetId: "claude-code-cli",
+          label: "Main",
+          enabled: true,
+          rank: 1,
+          lastAuthState: "logged-in",
+          quota: null,
+        } as HarnessAccountSummary;
+        const listeners = new Map<string, Set<(payload: unknown) => void>>();
+        const bridge: UiBridge = {
+          platform: "darwin",
+          invoke: async <T,>(method: string) => {
+            if (method === "core.identities.catalog") return catalog as T;
+            if (method === "harnesses.list") return { harnesses: [makeFullHarness()], adapters: [], issues: [] } as T;
+            if (method === "harnessAccounts.list") return { accounts: [account] } as T;
+            if (method === "quota.list") return { items: [] } as T;
+            if (method === "harnesses.nativeAssets") return { id: "claude-main", skills: [], mcps: [], plugins: [] } as T;
+            if (method === "harnesses.listModels") return { models: [], source: "none" } as T;
+            return {} as T;
+          },
+          onEvent: (topic, handler) => {
+            const set = listeners.get(topic) ?? new Set();
+            listeners.set(topic, set.add(handler));
+            return () => set.delete(handler);
+          },
+          getPreferences: async () => ({ ...DEFAULT_UI_PREFERENCES, confirmBeforeSave: false }),
+          setPreferences: async (patch) => ({ ...DEFAULT_UI_PREFERENCES, confirmBeforeSave: false, ...patch }),
+          onPreferencesChange: () => () => undefined,
+          chooseDirectory: async () => null,
+          chooseFile: async () => null,
+          openExternal: async () => undefined,
+        };
+        const rows = ["writer", "reviewer", "tester"];
+        const row = (id: string) => container.findAll((el) => el.getAttribute("data-tree-node") === `identity:${id}`)[0]!;
+        /** Rows drawn again while `step` runs: React hands a drawn element new props. */
+        const redrawn = async (step: () => void): Promise<string[]> => {
+          const before = rows.map((id) => getReactProps(row(id)));
+          await act(async () => {
+            step();
+            await flushMicrotasks(10);
+          });
+          return rows.filter((id, index) => getReactProps(row(id)) !== before[index]);
+        };
+
+        const root = createRoot(container as unknown as Element);
+        try {
+          await act(async () => {
+            root.render(
+              createElement(UiBridgeProvider, {
+                bridge,
+                scrollbars: "native",
+                children: createElement(PaperToastProvider, {
+                  children: createElement(IdentityWorkbench, { surface: "embedded", active: true, initialRef: { identity: "writer" } }),
+                }),
+              }),
+            );
+            await flushMicrotasks(20);
+          });
+
+          const select = row("reviewer").findAll((el) => el.className === "sp-idw-derived-select")[0]!;
+          assert.deepEqual(await redrawn(() => (getReactProps(select)!.onClick as () => void)()), ["writer", "reviewer"]);
+
+          const snapshot = { scope: "account", scopeId: "acc-1", state: "ok", source: "adapter-query", checkedAt: new Date().toISOString() };
+          assert.deepEqual(
+            await redrawn(() => {
+              for (const handler of listeners.get(CORE_QUOTA_CHANGED_EVENT) ?? []) handler({ scope: "account", scopeId: "acc-1", snapshot });
+            }),
+            ["writer"],
+          );
+
+          const nameInput = container.findAll((el) => el.tagName === "INPUT" && el.value === "审查助手")[0]!;
+          const edit = getReactProps(nameInput)!.onChange as (event: { target: { value: string } }) => void;
+          assert.deepEqual(await redrawn(() => edit({ target: { value: "审查助手 2" } })), []);
+          assert.ok(container.findAll((el) => el.tagName === "INPUT" && el.value === "审查助手 2")[0], "the edit reaches the form");
+        } finally {
+          await act(async () => {
+            root.unmount();
+          });
+        }
+      });
+    } finally {
+      i18n.set(prevLocale);
+    }
+  });
+
   it("BULL/B-03 & BULL/B-06: keeps catalog-seeded base unverified (not trusted/launchable) while harnesses.list is pending or rejected, and preserves account binding with retry when harnessAccounts.list fails", async () => {
     const prevLocale = i18n.get();
     i18n.set("zh-CN");

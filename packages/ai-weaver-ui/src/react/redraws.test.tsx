@@ -2,6 +2,7 @@ import * as assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { act } from "react";
 import { createRoot } from "react-dom/client";
+import { useAccountPoolExpiryClock } from "./identity-workbench/account-pool-view.js";
 import { deepEqualSlice } from "./page-draft-state.js";
 import { PaperTabs } from "./paper-tabs.js";
 import { useSurfaceScopeActive } from "./surface-scope.js";
@@ -210,5 +211,37 @@ describe("PaperTabs redraws", () => {
       assert.deepEqual(await drawnBy(tabs("b", 3)), ["a3 hidden", "b3"], "one catches up, the other gets the render that leaves it");
       assert.deepEqual(await drawnBy(tabs("b", 4)), ["b4"]);
     });
+  });
+});
+
+describe("Account pool clock", () => {
+  it("keeps its time between renders, and moves it once an expiry has passed", async () => {
+    const start = Date.parse("2026-01-01T00:00:00Z");
+    const accountsUntil = (...seconds: number[]) => seconds.map((s) => ({
+      quota: { scope: "account" as const, scopeId: "a", state: "ok" as const, source: "adapter-query" as const, checkedAt: new Date(start).toISOString(), resetsAt: new Date(start + s * 1000).toISOString() },
+    }));
+    const realNow = Date.now;
+    let shown = 0;
+    function Clock({ accounts }: { accounts: ReturnType<typeof accountsUntil> }) {
+      shown = (useAccountPoolExpiryClock(accounts) - start) / 1000;
+      return null;
+    }
+    try {
+      await withHost(async (_host, render) => {
+        const at = async (seconds: number, accounts: ReturnType<typeof accountsUntil>) => {
+          Date.now = () => start + seconds * 1000;
+          await render(<Clock accounts={accounts} />);
+          return shown;
+        };
+        assert.equal(await at(0, accountsUntil(5)), 0);
+        assert.equal(await at(4, accountsUntil(5)), 0, "nothing expired yet, not even with new accounts");
+        assert.equal(await at(5, accountsUntil(5)), 5);
+        assert.equal(await at(9, accountsUntil(8, 500)), 9, "an account that arrives already expired counts as expired");
+        assert.equal(await at(38, accountsUntil(500)), 9);
+        assert.equal(await at(39, accountsUntil(500)), 39, "quotas of other kinds are never more than 30 s behind");
+      });
+    } finally {
+      Date.now = realNow;
+    }
   });
 });

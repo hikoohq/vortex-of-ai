@@ -230,26 +230,70 @@ export function IdentityWorkbench({
     }
   }, [ctrl, focusRequest, revealDetail]);
 
+  const blockedQuickLaunchId =
+    ctrl.selection?.kind === "derived" && ctrl.entranceDirty ? ctrl.selection.identityId : null;
+  const blockedQuickLaunchIdRef = useRef(blockedQuickLaunchId);
+  blockedQuickLaunchIdRef.current = blockedQuickLaunchId;
   const handleTriggerLaunch = useCallback(
     (request: IdentityLaunchRequest) => {
-      if (
-        request.ref.identity &&
-        ctrl.selection?.kind === "derived" &&
-        ctrl.selection.identityId === request.ref.identity &&
-        ctrl.entranceDirty
-      ) {
-        return;
-      }
+      if (request.ref.identity && request.ref.identity === blockedQuickLaunchIdRef.current) return;
       if (onLaunch) {
         onLaunch(request);
         return;
       }
       setQuickLaunchTarget(request);
     },
-    [ctrl.entranceDirty, ctrl.selection, onLaunch],
+    [onLaunch],
   );
-  const blockedQuickLaunchId =
-    ctrl.selection?.kind === "derived" && ctrl.entranceDirty ? ctrl.selection.identityId : null;
+
+  // The tree skips renders while its props stay the same, so typing in the form does not rebuild every row.
+  const {
+    selectBase,
+    selectDerived,
+    startCreateDerived,
+    startScanHarness,
+    startRegisterHarness,
+    guardNavigation,
+    loadAll,
+  } = ctrl;
+  const handleTreeSelectBase = useCallback(
+    (id: string) => {
+      onUserSelect?.();
+      selectBase(id);
+      revealDetail();
+    },
+    [onUserSelect, revealDetail, selectBase],
+  );
+  const handleTreeSelectDerived = useCallback(
+    (id: string) => {
+      onUserSelect?.();
+      selectDerived(id);
+      revealDetail();
+    },
+    [onUserSelect, revealDetail, selectDerived],
+  );
+  const handleTreeCreateDerived = useCallback(
+    (parentId?: string) => {
+      onUserSelect?.();
+      startCreateDerived(parentId);
+      revealDetail();
+    },
+    [onUserSelect, revealDetail, startCreateDerived],
+  );
+  const handleTreeScan = useCallback(() => {
+    setScanFocusTargetId(null);
+    startScanHarness();
+    revealDetail();
+  }, [revealDetail, startScanHarness]);
+  const handleTreeRegister = useCallback(() => {
+    startRegisterHarness();
+    revealDetail();
+  }, [revealDetail, startRegisterHarness]);
+  const handleOpenMatrix = useCallback(() => guardNavigation(() => setMatrixOpen(true)), [guardNavigation]);
+  const handleOpenMarket = useCallback(() => {
+    if (onOpenMarket) guardNavigation(onOpenMarket);
+  }, [guardNavigation, onOpenMarket]);
+  const handleTreeRefresh = useCallback(() => void loadAll(), [loadAll]);
 
   const existingIdentityIds = useMemo(() => {
     const set = new Set<string>();
@@ -579,34 +623,15 @@ export function IdentityWorkbench({
             hasEmptyDetailActions={Boolean(!ctrl.selection && tier !== "mobile" && effectiveMode !== "list")}
             filter={filter}
             onFilterChange={setFilter}
-            onSelectBase={(id) => {
-              onUserSelect?.();
-              ctrl.selectBase(id);
-              revealDetail();
-            }}
-            onSelectDerived={(id) => {
-              onUserSelect?.();
-              ctrl.selectDerived(id);
-              revealDetail();
-            }}
-            onCreateDerived={(parentId) => {
-              onUserSelect?.();
-              ctrl.startCreateDerived(parentId);
-              revealDetail();
-            }}
-            onScanHarness={() => {
-              setScanFocusTargetId(null);
-              ctrl.startScanHarness();
-              revealDetail();
-            }}
-            onRegisterHarness={() => {
-              ctrl.startRegisterHarness();
-              revealDetail();
-            }}
-            onOpenMatrix={() => ctrl.guardNavigation(() => setMatrixOpen(true))}
-            onOpenMarket={onOpenMarket ? () => ctrl.guardNavigation(onOpenMarket) : undefined}
-            onRefresh={() => void ctrl.loadAll()}
-            onRefreshAllQuotas={() => ctrl.refreshAllSupportedQuotas()}
+            onSelectBase={handleTreeSelectBase}
+            onSelectDerived={handleTreeSelectDerived}
+            onCreateDerived={handleTreeCreateDerived}
+            onScanHarness={handleTreeScan}
+            onRegisterHarness={handleTreeRegister}
+            onOpenMatrix={handleOpenMatrix}
+            onOpenMarket={onOpenMarket ? handleOpenMarket : undefined}
+            onRefresh={handleTreeRefresh}
+            onRefreshAllQuotas={ctrl.refreshAllSupportedQuotas}
             onQuickLaunch={handleTriggerLaunch}
           />
         }
