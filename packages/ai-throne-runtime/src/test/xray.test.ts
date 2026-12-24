@@ -268,6 +268,34 @@ test("concurrent Xray probes do not restart an active node or interrupt its traf
   await assert.rejects(stat(runtime), { code: "ENOENT" });
 });
 
+test("testing every node does not hold up a new connection", {
+  skip: process.platform === "win32" && "The fixture uses a POSIX executable script.", timeout: 20_000,
+}, async t => {
+  const { root, methods } = await fixture(t);
+  const binary = join(root, "xray"), log = join(root, "starts.log");
+  await writeFile(log, "");
+  await writeFile(binary, "#!" + process.execPath + "\n" + `
+    if (process.argv[2] === "version") { console.log("Xray ${XRAY_VERSION.slice(1)}"); process.exit(0); }
+    const fs = require("node:fs"), { inbounds: [{ tag, listen, port }] } = JSON.parse(fs.readFileSync(process.argv[4]));
+    fs.appendFileSync(${JSON.stringify(log)}, tag + "\\n");
+    require("node:net").createServer(socket => socket.on("data", () => socket.end())).listen(port, listen);
+  `, { mode: 0o700 });
+  await methods["network.kernel.install"]({ mode: "local", binaryPath: binary });
+  const probed = Array.from({ length: 8 }, (_, index) => "probe-" + index), ids = ["route", ...probed];
+  await methods["network.routing.save"]({
+    specVersion: "1", defaultNodeId: "direct", rules: [],
+    nodes: ids.map(id => ({ id, name: id, protocol: "trojan", host: "proxy.example.com", port: 443, xray: { security: "tls" } })),
+    nodeAuth: Object.fromEntries(ids.map(id => [id, { password }])),
+  });
+  const starts = async () => (await readFile(log, "utf8")).split("\n").filter(Boolean);
+  const probes = Promise.all(probed.map(nodeId => methods["network.nodes.test"]({ nodeId })));
+  while (!(await starts()).length) await delay(5);
+  await methods["network.egress.endpoint"]({ nodeId: "route" });
+  assert.ok((await starts()).indexOf("in-route") <= 2, "The connection waited for the queued tests.");
+  assert.deepEqual((await probes).map(({ ok }) => ok), probed.map(() => false));
+  assert.equal(new Set(await starts()).size, ids.length);
+});
+
 test("Xray rollback replaces a queued idle expiry for the restored route only", {
   skip: process.platform === "win32" && "The fixture uses a POSIX executable script.", timeout: 10_000,
 }, async t => {

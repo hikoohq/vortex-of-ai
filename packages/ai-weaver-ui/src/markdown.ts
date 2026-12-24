@@ -246,11 +246,13 @@ function isBlockStart(lines: string[], idx: number): boolean {
   return false;
 }
 
+/** Every block appends exactly one node; `starts` receives the line each of them begins at. */
 function renderBlocks(
   parent: Node,
   lines: string[],
   options: RenderMarkdownOptions,
   depth = 0,
+  starts?: number[],
 ): void {
   let i = 0;
   while (i < lines.length) {
@@ -260,6 +262,7 @@ function renderBlocks(
       i += 1;
       continue;
     }
+    starts?.push(i);
 
     // Fenced code block
     const fence = parseFenceOpen(line);
@@ -410,7 +413,7 @@ function renderBlocks(
     p.className = "md-p";
     for (let k = 0; k < paraLines.length; k++) {
       if (k > 0) p.appendChild(document.createElement("br"));
-      appendInline(p, paraLines[k].replace(/\s+$/, ""), options);
+      appendInline(p, paraLines[k].trimEnd(), options);
     }
     parent.appendChild(p);
   }
@@ -505,13 +508,41 @@ function renderList(
   return { element: list, nextIndex: i };
 }
 
+/** The line endings `renderMarkdownTail` expects. */
+export function normalizeMarkdownText(markdown: string): string {
+  return markdown.includes("\r") ? markdown.replace(/\r\n?/g, "\n") : markdown;
+}
+
+export interface MarkdownTail {
+  fragment: DocumentFragment;
+  /** Leading characters whose blocks stay the same however much text is appended later. */
+  settledChars: number;
+  /** Number of leading top-level nodes those characters produced. */
+  settledNodes: number;
+}
+
+/**
+ * Renders normalized text and reports how much of it is final, so streamed text only has to render
+ * what follows. Block detection looks at most one line ahead: a block is final as soon as the next
+ * block's first line and the line after it are both complete.
+ */
+export function renderMarkdownTail(text: string, options: RenderMarkdownOptions = {}): MarkdownTail {
+  const fragment = document.createDocumentFragment();
+  const lines = text.split("\n");
+  const starts: number[] = [];
+  renderBlocks(fragment, lines, options, 0, starts);
+  let settledNodes = Math.max(0, starts.length - 1);
+  while (settledNodes > 0 && starts[settledNodes] + 1 >= lines.length - 1) settledNodes -= 1;
+  let settledChars = 0;
+  if (settledNodes > 0) {
+    for (let i = 0; i < starts[settledNodes]; i++) settledChars += lines[i].length + 1;
+  }
+  return { fragment, settledChars, settledNodes };
+}
+
 export function renderMarkdownToFragment(
   markdown: string,
   options: RenderMarkdownOptions = {},
 ): DocumentFragment {
-  const fragment = document.createDocumentFragment();
-  const normalized = markdown.replace(/\r\n?/g, "\n");
-  const lines = normalized.split("\n");
-  renderBlocks(fragment, lines, options, 0);
-  return fragment;
+  return renderMarkdownTail(normalizeMarkdownText(markdown), options).fragment;
 }

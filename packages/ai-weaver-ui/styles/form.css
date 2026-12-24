@@ -501,18 +501,19 @@
   pointer-events: none;
 }
 
-.sp-segment > input:hover + span {
+/* `[type]` keeps these sibling rules from applying to every inserted element (see `.sp-meta-line`). */
+.sp-segment > input[type]:hover + span {
   color: var(--sp-ink, #2f2923);
 }
 
-.sp-segment > input:checked + span {
+.sp-segment > input[type]:checked + span {
   background: var(--sp-paper-raised, #fcf8f1);
   color: var(--sp-ink, #2f2923);
   font-weight: 600;
   box-shadow: 0 1px 2px rgba(0, 0, 0, .14);
 }
 
-.sp-segment > input:focus-visible + span {
+.sp-segment > input[type]:focus-visible + span {
   outline: 2px solid var(--sp-focus, #8b6a34);
   outline-offset: 1px;
 }

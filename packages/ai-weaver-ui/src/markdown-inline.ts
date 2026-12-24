@@ -175,6 +175,21 @@ export function appendInline(
     : options;
   const hasDocAction = Boolean(options.onDocLink || options.docLinks);
 
+  // Unmatched delimiters are searched once per text; searching again for each one is quadratic on long lines.
+  const unclosed = new Set<string>();
+  const findClose = (delim: string, from: number): number => {
+    if (unclosed.has(delim)) return -1;
+    const closeIdx = findClosingDelimiter(text, delim, from, delim.startsWith("_"));
+    if (closeIdx === -1) unclosed.add(delim);
+    return closeIdx;
+  };
+  const mayHaveLinks = text.includes("](");
+  let brackets: LinkBrackets | undefined;
+  const parseLink = (start: number) => {
+    brackets ??= { square: matchBrackets(text, "[", "]"), round: matchBrackets(text, "(", ")") };
+    return parseLinkToken(text, start, brackets);
+  };
+
   let i = 0;
   let buf = "";
   const flush = () => {
@@ -262,8 +277,8 @@ export function appendInline(
     }
 
     // Image ![alt](url) -> safe non-fetching placeholder
-    if (ch === "!" && text[i + 1] === "[") {
-      const parsed = parseLinkToken(text, i + 1);
+    if (mayHaveLinks && ch === "!" && text[i + 1] === "[") {
+      const parsed = parseLink(i + 1);
       if (parsed) {
         flush();
         const span = document.createElement("span");
@@ -276,8 +291,8 @@ export function appendInline(
     }
 
     // Link [label](url)
-    if (ch === "[") {
-      const parsed = parseLinkToken(text, i);
+    if (mayHaveLinks && ch === "[") {
+      const parsed = parseLink(i);
       if (parsed) {
         flush();
         const docTarget = parseRelativeDocLink(parsed.url);
@@ -346,7 +361,7 @@ export function appendInline(
 
     // Bold + Italic ***...***
     if (ch === "*" && text.startsWith("***", i) && text[i + 3] && !/\s/.test(text[i + 3])) {
-      const closeIdx = findClosingDelimiter(text, "***", i + 3);
+      const closeIdx = findClose("***", i + 3);
       if (closeIdx !== -1) {
         flush();
         const strong = document.createElement("strong");
@@ -363,7 +378,7 @@ export function appendInline(
     if ((ch === "*" && text[i + 1] === "*") || (ch === "_" && text[i + 1] === "_" && isWordBoundaryBefore(text, i))) {
       const delim = ch + ch;
       if (text[i + 2] && !/\s/.test(text[i + 2])) {
-        const closeIdx = findClosingDelimiter(text, delim, i + 2, ch === "_");
+        const closeIdx = findClose(delim, i + 2);
         if (closeIdx !== -1) {
           flush();
           const strong = document.createElement("strong");
@@ -378,7 +393,7 @@ export function appendInline(
     // Italic *...* or word-bounded _..._
     if ((ch === "*" && text[i + 1] !== "*") || (ch === "_" && text[i + 1] !== "_" && isWordBoundaryBefore(text, i))) {
       if (text[i + 1] && !/\s/.test(text[i + 1])) {
-        const closeIdx = findClosingDelimiter(text, ch, i + 1, ch === "_");
+        const closeIdx = findClose(ch, i + 1);
         if (closeIdx !== -1) {
           flush();
           const em = document.createElement("em");
@@ -422,49 +437,32 @@ function findClosingDelimiter(text: string, delim: string, from: number, wordBou
   return -1;
 }
 
-function parseLinkToken(text: string, start: number): { label: string; url: string; end: number } | null {
-  if (text[start] !== "[") return null;
-  let bracketDepth = 0;
-  let i = start;
-  let labelEnd = -1;
-  while (i < text.length) {
-    const ch = text[i];
-    if (ch === "\\") {
-      i += 2;
-      continue;
-    }
-    if (ch === "[") bracketDepth += 1;
-    else if (ch === "]") {
-      bracketDepth -= 1;
-      if (bracketDepth === 0) {
-        labelEnd = i;
-        break;
-      }
-    }
-    i += 1;
-  }
-  if (labelEnd === -1 || text[labelEnd + 1] !== "(") return null;
+interface LinkBrackets {
+  square: ReadonlyMap<number, number>;
+  round: ReadonlyMap<number, number>;
+}
 
-  let parenDepth = 0;
-  let j = labelEnd + 1;
-  let urlEnd = -1;
-  while (j < text.length) {
-    const ch = text[j];
-    if (ch === "\\") {
-      j += 2;
-      continue;
+/** Position of the closing bracket for every opening one that has a match; escaped brackets do not count. */
+function matchBrackets(text: string, open: string, close: string): Map<number, number> {
+  const matches = new Map<number, number>();
+  const pending: number[] = [];
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (ch === "\\") i += 1;
+    else if (ch === open) pending.push(i);
+    else if (ch === close) {
+      const start = pending.pop();
+      if (start !== undefined) matches.set(start, i);
     }
-    if (ch === "(") parenDepth += 1;
-    else if (ch === ")") {
-      parenDepth -= 1;
-      if (parenDepth === 0) {
-        urlEnd = j;
-        break;
-      }
-    }
-    j += 1;
   }
-  if (urlEnd === -1) return null;
+  return matches;
+}
+
+function parseLinkToken(text: string, start: number, brackets: LinkBrackets): { label: string; url: string; end: number } | null {
+  const labelEnd = brackets.square.get(start);
+  if (labelEnd === undefined || text[labelEnd + 1] !== "(") return null;
+  const urlEnd = brackets.round.get(labelEnd + 1);
+  if (urlEnd === undefined) return null;
 
   const label = text.slice(start + 1, labelEnd);
   let rawDest = text.slice(labelEnd + 2, urlEnd).trim();

@@ -51,7 +51,7 @@ const sessions = new WeakMap<Protocol, Map<string, StaticProtocolRegistry>>();
 export function prepareSkyProtocol(protocol: Protocol): void {
   if (prepared.has(protocol)) return;
   protocol.registerSchemesAsPrivileged([{ scheme: "vortex", privileges: {
-    standard: true, secure: true, supportFetchAPI: true, corsEnabled: true,
+    standard: true, secure: true, supportFetchAPI: true, corsEnabled: true, codeCache: true,
   } }]);
   prepared.add(protocol);
 }

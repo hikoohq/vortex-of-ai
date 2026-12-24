@@ -583,19 +583,27 @@ function DesktopStallCard({ onOpenDesktop, onInterrupt }: DesktopStallActions) {
   );
 }
 
-function renderSinglePart(
-  messageId: string,
-  part: HarnessMessagePart,
-  idx: number,
-  openFolds: ReadonlySet<string>,
-  onToggleFold: (messageId: string, key: string, open: boolean) => void,
-  stallActions?: DesktopStallActions,
-): ReactNode {
-  const foldKey = transcriptFoldKey(messageId, part, idx);
+/** Memoized: a running turn redraws on every update, while its finished parts stay the same objects. */
+const MessagePart = memo(function MessagePart({
+  messageId,
+  part,
+  index,
+  openFolds,
+  onToggleFold,
+  stallActions,
+}: {
+  messageId: string;
+  part: HarnessMessagePart;
+  index: number;
+  openFolds: ReadonlySet<string>;
+  onToggleFold: (messageId: string, key: string, open: boolean) => void;
+  stallActions?: DesktopStallActions;
+}) {
+  useUiLocale();
+  const foldKey = transcriptFoldKey(messageId, part, index);
   if (part.type === "text") {
     return (
       <MarkdownContent
-        key={foldKey}
         text={part.text}
         variant="chat"
         className="spt-text"
@@ -606,7 +614,6 @@ function renderSinglePart(
     const open = openFolds.has(foldKey);
     return (
       <div
-        key={foldKey}
         className="spt-reasoning"
         data-open={open ? "true" : "false"}
       >
@@ -643,7 +650,6 @@ function renderSinglePart(
     const hasBody = Boolean(part.input || part.output);
     return (
       <div
-        key={foldKey}
         className="spt-tool"
         data-open={open ? "true" : "false"}
       >
@@ -696,14 +702,14 @@ function renderSinglePart(
   }
   if (part.type === "patch") {
     return (
-      <div key={foldKey} className="spt-file">
+      <div className="spt-file">
         {tr("shared.transcript.patch", "改动")}{tr("shared.transcript.separator", "：")}{part.files.join("、")}
       </div>
     );
   }
   if (part.type === "file") {
     return (
-      <div key={foldKey} className="spt-file">
+      <div className="spt-file">
         {tr("shared.transcript.file", "附件")}{tr("shared.transcript.separator", "：")}{part.filename ?? part.mimeType ?? tr("shared.transcript.file", "文件")}
       </div>
     );
@@ -712,39 +718,54 @@ function renderSinglePart(
     if (stallActions) {
       return (
         <DesktopStallCard
-          key={foldKey}
-          onOpenDesktop={stallActions.onOpenDesktop}
+            onOpenDesktop={stallActions.onOpenDesktop}
           onInterrupt={stallActions.onInterrupt}
         />
       );
     }
     return (
-      <div key={foldKey} className="spt-notice" data-level="warn">
+      <div className="spt-notice" data-level="warn">
         <span>{transcriptDesktopStallHistoryText()}</span>
       </div>
     );
   }
   return (
-    <div key={foldKey} className="spt-notice" data-level={part.level ?? "warn"}>
+    <div className="spt-notice" data-level={part.level ?? "warn"}>
       <span>{part.text}</span>
       {part.code && <span className="spt-notice-code">{part.code}</span>}
     </div>
   );
-}
+});
 
-function PartActivityGroup({
-  messageId,
-  segment,
-  isLive,
-  openFolds,
-  onToggleFold,
-}: {
+interface PartActivityGroupProps {
   messageId: string;
   segment: PartActivityGroupSegment;
   isLive: boolean;
   openFolds: ReadonlySet<string>;
   onToggleFold: (messageId: string, key: string, open: boolean) => void;
-}) {
+}
+
+/** The segment is rebuilt on every update, but everything in it follows from its items. */
+function isSameActivityGroup(prev: PartActivityGroupProps, next: PartActivityGroupProps): boolean {
+  const before = prev.segment.items;
+  const after = next.segment.items;
+  return (
+    prev.messageId === next.messageId &&
+    prev.isLive === next.isLive &&
+    prev.openFolds === next.openFolds &&
+    prev.onToggleFold === next.onToggleFold &&
+    before.length === after.length &&
+    before.every((item, i) => item.part === after[i].part && item.index === after[i].index)
+  );
+}
+
+const PartActivityGroup = memo(function PartActivityGroup({
+  messageId,
+  segment,
+  isLive,
+  openFolds,
+  onToggleFold,
+}: PartActivityGroupProps) {
   useUiLocale();
   const panelId = useId();
   const foldKey = `${messageId}:part-group:${segment.startIndex}`;
@@ -818,14 +839,21 @@ function PartActivityGroup({
       </button>
       <AnimatedCollapse open={open} unmountOnExit>
         <div id={panelId} className="spt-tool-group-list">
-          {segment.items.map(({ index, part }) =>
-            renderSinglePart(messageId, part, index, openFolds, onToggleFold),
-          )}
+          {segment.items.map(({ index, part }) => (
+            <MessagePart
+              key={transcriptFoldKey(messageId, part, index)}
+              messageId={messageId}
+              part={part}
+              index={index}
+              openFolds={openFolds}
+              onToggleFold={onToggleFold}
+            />
+          ))}
         </div>
       </AnimatedCollapse>
     </div>
   );
-}
+}, isSameActivityGroup);
 
 function MessageParts({
   messageId,
@@ -837,21 +865,21 @@ function MessageParts({
   onOpenDesktop,
   onInterrupt,
 }: PartRendererProps) {
-  useUiLocale();
-  const stallActions = isLive ? { onOpenDesktop, onInterrupt } : undefined;
-  if (disablePartGrouping) {
-    return (
-      <>
-        {parts.map((part, idx) =>
-          renderSinglePart(messageId, part, idx, openFolds, onToggleFold, stallActions),
-        )}
-      </>
-    );
-  }
-  const segments = segmentMessageParts(parts);
+  const renderPart = (part: HarnessMessagePart, index: number) => (
+    <MessagePart
+      key={transcriptFoldKey(messageId, part, index)}
+      messageId={messageId}
+      part={part}
+      index={index}
+      openFolds={openFolds}
+      onToggleFold={onToggleFold}
+      stallActions={isLive && isDesktopStallNoticePart(part) ? { onOpenDesktop, onInterrupt } : undefined}
+    />
+  );
+  if (disablePartGrouping) return <>{parts.map(renderPart)}</>;
   return (
     <>
-      {segments.map((segment) =>
+      {segmentMessageParts(parts).map((segment) =>
         segment.kind === "activity-group" ? (
           <PartActivityGroup
             key={`${messageId}:part-group:${segment.startIndex}`}
@@ -862,7 +890,7 @@ function MessageParts({
             onToggleFold={onToggleFold}
           />
         ) : (
-          renderSinglePart(messageId, segment.part, segment.index, openFolds, onToggleFold, stallActions)
+          renderPart(segment.part, segment.index)
         ),
       )}
     </>
@@ -991,12 +1019,33 @@ const TranscriptCopyButton = memo(function TranscriptCopyButton({ rawText }: { r
   );
 });
 
+/** Reasoning / tool messages take the full bubble lane (see `.spt-message--activity` in transcript.css). */
+const ACTIVITY_MESSAGE_CLASS = "spt-message--activity";
+
+function hasActivityPart(parts: readonly HarnessMessagePart[]): boolean {
+  return parts.some((part) => part.type === "reasoning" || part.type === "tool");
+}
+
 function textPartsLength(parts: readonly HarnessMessagePart[]): number {
   let len = 0;
   for (const part of parts) {
     if (part.type === "text") len += part.text.length;
   }
   return len;
+}
+
+/** More text than the few lines a folded message shows, however wide the page is. */
+const FOLDED_PREVIEW_CHARS = 2_000;
+
+export function previewParts(parts: readonly HarnessMessagePart[]): HarnessMessagePart[] {
+  const preview: HarnessMessagePart[] = [];
+  let left = FOLDED_PREVIEW_CHARS;
+  for (const part of parts) {
+    if (left <= 0) break;
+    preview.push(part.type === "text" ? { ...part, text: part.text.slice(0, left) } : part);
+    if (part.type === "text") left -= part.text.length;
+  }
+  return preview;
 }
 
 const TranscriptMessageRow = memo(function TranscriptMessageRow({
@@ -1015,10 +1064,15 @@ const TranscriptMessageRow = memo(function TranscriptMessageRow({
     const len = textPartsLength(message.parts);
     return len > 800 ? { textLength: len, maxChars: 800, label: "展开完整指令" } : undefined;
   }, [mode, role, message.parts]);
+  const foldedParts = useMemo(
+    () => (collapsible ? previewParts(message.parts) : message.parts),
+    [collapsible, message.parts],
+  );
 
   return (
     <TranscriptMessage
       role={role}
+      className={hasActivityPart(message.parts) ? ACTIVITY_MESSAGE_CLASS : undefined}
       showByline
       author={authorLabel}
       meta={
@@ -1030,12 +1084,14 @@ const TranscriptMessageRow = memo(function TranscriptMessageRow({
       actions={rawMarkdown.trim().length > 0 ? <TranscriptCopyButton rawText={rawMarkdown} /> : undefined}
       collapsible={collapsible}
     >
-      <MessageParts
-        messageId={message.id}
-        parts={message.parts}
-        openFolds={openFolds}
-        onToggleFold={onToggleFold}
-      />
+      {(expanded) => (
+        <MessageParts
+          messageId={message.id}
+          parts={expanded ? message.parts : foldedParts}
+          openFolds={openFolds}
+          onToggleFold={onToggleFold}
+        />
+      )}
     </TranscriptMessage>
   );
 });
@@ -1136,6 +1192,7 @@ const TranscriptToolGroupRow = memo(function TranscriptToolGroupRow({
   return (
     <TranscriptMessage
       role="assistant"
+      className={ACTIVITY_MESSAGE_CLASS}
       showByline
       author={authorLabel}
       meta={

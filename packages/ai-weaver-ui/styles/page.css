@@ -199,7 +199,8 @@
   min-width: 0;
 }
 
-.sp-meta-line > * + *::before {
+/* Not `* + *`: a sibling rule with no class on its left makes every DOM insertion restyle all later siblings. */
+.sp-meta-line > :where(:not(:first-child))::before {
   content: "·";
   margin: 0 6px;
   color: var(--sp-ink-3, #786d5e);

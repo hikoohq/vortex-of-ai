@@ -49,6 +49,9 @@ async function readGateway(leasePlugin: (id: string) => Promise<PluginLease>): P
   return Promise.race([call(), timeout]).finally(() => clearTimeout(timer));
 }
 
+/** Lets the service answer other requests between the steps of a query, which can cover more than 100,000 records. */
+const pause = () => new Promise<void>(resolve => setImmediate(resolve));
+
 interface UsageServices {
   native?: NativeUsageReader;
   runtime(now: Date): RuntimeTurnUsageRecord[];
@@ -88,13 +91,16 @@ export class UnifiedUsageService {
       const { workspaceId } = labels.scope({ ...row, source: "native" });
       return { ...row, workspaceId };
     });
+    const offline = native.entries.map(labels.scope);
+    await pause();
     const attribution = { secretaryId: query.secretaryId, recordId: query.recordId };
     const { local: merged, gateway, gatewayBilling, ledgerWindowStart, dedupedNativeCount } = mergeUsageSources(
-      runtime, native.entries.map(labels.scope), feed, identities, native.recordDirs, this.gatewayBilling, row => matchesUsage(row, attribution),
+      runtime, offline, feed, identities, native.recordDirs, this.gatewayBilling, row => matchesUsage(row, attribution),
     );
     this.gatewayBilling = gatewayBilling;
     if (feed && gatewayBilling.size) await this.services.rememberGatewayBilling?.(gatewayBilling)
       .catch(() => console.warn("[throne:usage] Failed to save gateway billing evidence."));
+    await pause();
     const freeGateways = new Set(resources.flatMap(row => row.kind === "gateway" && isProviderGateway(row) && isLocalUsageFree(row) ? [row.id] : []));
     const local = merged.map(row => priceLocalUsage(row, feed?.customRules, row.gatewayId !== undefined && freeGateways.has(row.gatewayId)));
     const nativeMeta = { ...native.meta, ledgerWindowStart, dedupedNativeCount,
@@ -104,6 +110,7 @@ export class UnifiedUsageService {
       ...local.map(row => labels.scope(localBucket(row))),
       ...(feed?.buckets ?? []).map(row => labels.scope(enforceSubscription(row, identities))),
     ];
+    await pause();
     return { local, gateway, nativeMeta, feed, buckets, labels };
   }
 
@@ -131,6 +138,7 @@ export class UnifiedUsageService {
       source: aggregate.source ?? "native", priceSource: aggregate.priceSource ?? "unpriced", billing: aggregate.billing ?? undefined,
       ...(quota.rows.has(row.key) && { quotaConsumption: quota.rows.get(row.key) }),
     })).sort((a, b) => (b.totalTokens ?? 0) - (a.totalTokens ?? 0) || a.key.localeCompare(b.key));
+    await pause();
     const updatedAt = [feed?.updatedAt, local.at(-1)?.ts, nativeMeta.scannedAt, observations.at(-1)?.ts]
       .filter(value => value !== undefined).sort().at(-1);
     return {

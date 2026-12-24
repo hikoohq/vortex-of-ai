@@ -217,7 +217,8 @@ export interface TranscriptMessageProps {
   /** Keeps the actions slot pinned visible while a child popover/menu is open. */
   actionsOpen?: boolean;
   beforeBody?: ReactNode;
-  children: ReactNode;
+  /** A function gets whether the whole content shows, so that a folded message can render just a preview. */
+  children: ReactNode | ((expanded: boolean) => ReactNode);
   afterBody?: ReactNode;
   aside?: ReactNode;
   footer?: ReactNode;
@@ -260,6 +261,7 @@ export const TranscriptMessage = memo(function TranscriptMessage({
   const isSystem = role === "system";
   const renderByline = showByline ?? (!isSystem && Boolean(author || meta));
   const renderAvatar = !isUser && !isSystem && Boolean(avatar);
+  const content = typeof children === "function" ? children(!canFold || expanded) : children;
 
   const bubble = (
     <div className={`spt-bubble${bubbleClassName ? ` ${bubbleClassName}` : ""}`}>
@@ -276,7 +278,7 @@ export const TranscriptMessage = memo(function TranscriptMessage({
             aria-hidden={!expanded || undefined}
             inert={!expanded}
           >
-            {children}
+            {content}
           </div>
           <button
             type="button"
@@ -288,7 +290,7 @@ export const TranscriptMessage = memo(function TranscriptMessage({
           </button>
         </div>
       ) : (
-        children
+        content
       )}
       {afterBody}
     </div>

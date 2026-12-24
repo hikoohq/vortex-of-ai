@@ -41,6 +41,16 @@
   container-type: inline-size;
 }
 
+/* Both faces of a card are 3D layers of their own, so every card costs time on
+   each scrolled frame. Long lists skip the cells outside the screen; WorkbenchList
+   measures the first ones for the height. The clip margin leaves room for hover
+   shadows and the turning card. */
+.paper-cardlist-cell:nth-child(n + 25) {
+  content-visibility: auto;
+  contain-intrinsic-block-size: auto var(--paper-cell-height, 76px);
+  overflow-clip-margin: 24px;
+}
+
 .paper-cardlist-empty {
   margin: var(--sp-space-4) var(--sp-space-3) 0 var(--sp-pane-padding);
   color: var(--sp-ink-3);

@@ -157,14 +157,24 @@ export async function writeJsonAtomic(
   }
 }
 
+function pathKey(value: string, platform: NodeJS.Platform): string {
+  const resolved = (platform === "win32" ? win32 : posix).resolve(value);
+  return platform === "darwin" || platform === "win32" ? resolved.normalize("NFC").toLowerCase() : resolved;
+}
+
 export function isPathWithin(parentDir: string, targetPath: string, platform = process.platform): boolean {
   const path = platform === "win32" ? win32 : posix;
-  const key = (value: string) => {
-    const resolved = path.resolve(value);
-    return platform === "darwin" || platform === "win32" ? resolved.normalize("NFC").toLowerCase() : resolved;
-  };
-  const rel = path.relative(key(parentDir), key(targetPath));
+  const rel = path.relative(pathKey(parentDir, platform), pathKey(targetPath, platform));
   return rel === "" || (!rel.startsWith(`..${path.sep}`) && rel !== ".." && !path.isAbsolute(rel));
+}
+
+/** Finds the first row whose directory contains a path. Prepares the directories once, for callers with many paths. */
+export function directoryFinder<T>(rows: readonly T[], directoryOf: (row: T) => string, platform = process.platform) {
+  const directories = rows.map(row => ({ row, path: directoryOf(row), key: pathKey(directoryOf(row), platform) }));
+  return (path: string): T | undefined => {
+    const key = pathKey(path, platform);
+    return directories.find(directory => key.startsWith(directory.key) && isPathWithin(directory.path, path, platform))?.row;
+  };
 }
 
 export async function walkFiles(root: string, suffix: string): Promise<string[]> {

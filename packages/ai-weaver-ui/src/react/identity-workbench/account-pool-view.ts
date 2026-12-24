@@ -1,3 +1,4 @@
+import { useRef } from "react";
 import {
   classifyQuotaState,
   isPeriodicQuotaWindow,
@@ -223,17 +224,26 @@ export function earliestAccountPoolExpiryMs(
   return earliest;
 }
 
+const CLOCK_STEP_MS = 30_000;
+
 /**
  * Schedules a single wake-up at the earliest upcoming account-pool window or
  * cooldown expiry so parent pool decisions flip automatically without external events.
+ * The returned time only moves past such an expiry or after 30 s, so rows and views
+ * that take it stay unchanged through the renders in between.
  */
 export function useAccountPoolExpiryClock(
   accounts: readonly Pick<HarnessAccountSummary, "quota">[],
 ): number {
   const nowMs = Date.now();
-  const expiryMs = earliestAccountPoolExpiryMs(accounts, nowMs);
+  const clockRef = useRef(nowMs);
+  let expiryMs = earliestAccountPoolExpiryMs(accounts, clockRef.current);
+  if ((expiryMs !== null && expiryMs <= nowMs) || nowMs - clockRef.current >= CLOCK_STEP_MS) {
+    clockRef.current = nowMs;
+    expiryMs = earliestAccountPoolExpiryMs(accounts, nowMs);
+  }
   useQuotaExpiryWakeup(expiryMs);
-  return nowMs;
+  return clockRef.current;
 }
 
 export interface PoolRefreshSummary {

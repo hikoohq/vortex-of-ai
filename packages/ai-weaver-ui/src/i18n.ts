@@ -2087,7 +2087,7 @@ export function createI18n(options: CreateI18nOptions = {}): I18nStore {
     let text: string;
     if (raw && typeof raw === "object") {
       const count = Number(values.count);
-      const form = Number.isFinite(count) ? new Intl.PluralRules(locale).select(count) : "other";
+      const form = Number.isFinite(count) ? pluralForm(locale, count) : "other";
       const fallback = entry?.[fallbackLocale];
       text =
         raw[form] ??
@@ -2097,14 +2097,7 @@ export function createI18n(options: CreateI18nOptions = {}): I18nStore {
     } else {
       text = raw ?? key;
     }
-    return String(text).replace(/\{([\w]+)\}/g, (match, name: string) => {
-      if (!values || !hasOwn(values, name)) return match;
-      const value = values[name];
-      if (name === "count" && typeof value === "number") {
-        return new Intl.NumberFormat(locale).format(value);
-      }
-      return String(value ?? "");
-    });
+    return interpolateTemplate(text, locale, values);
   }
 
   function applyElement(element: Element): void {
@@ -2252,11 +2245,18 @@ function interpolateTemplate(
   return String(text).replace(/\{([\w]+)\}/g, (match, name: string) => {
     if (!hasOwn(values, name)) return match;
     const value = values[name];
-    if (name === "count" && typeof value === "number") {
-      return new Intl.NumberFormat(locale).format(value);
-    }
+    // Unlike a new Intl.NumberFormat, toLocaleString reuses its formatter between calls.
+    if (name === "count" && typeof value === "number") return value.toLocaleString(locale);
     return String(value ?? "");
   });
+}
+
+const pluralRules = new Map<string, Intl.PluralRules>();
+
+function pluralForm(locale: string, count: number): Intl.LDMLPluralRule {
+  let rules = pluralRules.get(locale);
+  if (!rules) pluralRules.set(locale, (rules = new Intl.PluralRules(locale)));
+  return rules.select(count);
 }
 
 export const i18n: I18nStore = createI18n();

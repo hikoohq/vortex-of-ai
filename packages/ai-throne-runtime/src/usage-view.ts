@@ -12,13 +12,22 @@ import {
   type UnifiedUsageRow,
 } from "@hikoo-core/ai-law-contracts";
 import { readGroup, type Resource } from "@hikoo-core/ai-scroll-spec";
-import { isPathWithin, redactLogText } from "@hikoo-core/ai-tide-core";
+import { directoryFinder, redactLogText } from "@hikoo-core/ai-tide-core";
 import { inWindow, type UsageBucket, type UsageWindow } from "./usage-stats.js";
 
 const filters = ["workspaceId", "workspacePath", "memberId", "secretaryId", "recordId", "identityId", "accountId", "targetId", "model", "groupId", "externalKeyId"] as const;
 export const unattributed = "__unattributed__";
 export const safeUsageText = (value?: string, max = 160) => typeof value === "string"
   ? redactLogText(value).replace(/[\x00-\x1f\x7f]/g, " ").trim().slice(0, max) || undefined : undefined;
+
+/** Remembers results for one query: its many records repeat a few paths, models and names. */
+function remember<V>(compute: (value: string) => V): (value: string) => V {
+  const known = new Map<string, V>();
+  return value => {
+    if (!known.has(value)) known.set(value, compute(value));
+    return known.get(value)!;
+  };
+}
 
 type UsageDimensions = Pick<UsageBucket, typeof filters[number] | "externalKeyName" | "gatewayId" | "source">;
 export function matchesUsage(row: UsageDimensions, query: UnifiedUsageQuery) {
@@ -65,16 +74,20 @@ export async function usageLabels(resources: readonly Resource[], accountLabels:
   }))]));
   const gateways = new Map(Object.entries(feed?.gatewayNames ?? {}));
   const gatewayName = (id?: string) => id ? safeUsageText(gateways.get(id)) ?? id : undefined;
+  const findRoot = directoryFinder(roots, root => root.rootPath);
+  const workspaceAt = remember(path => isAbsolute(path) ? findRoot(path)?.id : undefined);
+  const pathText = remember(path => safeUsageText(path, 1024));
+  const nameText = remember(name => safeUsageText(name));
+  const accountLabel = remember(id => safeUsageText(accountLabels.get(id)) ?? id);
   const scope = <T extends UsageDimensions & { workspaceName?: string; memberName?: string; identityName?: string; accountLabel?: string }>(row: T): T => {
-    const { workspacePath, memberId, identityId, accountId } = row;
-    const workspace = workspacePath && isAbsolute(workspacePath) ? roots.find(root => isPathWithin(root.rootPath, workspacePath)) : undefined;
-    const workspaceId = row.workspaceId ?? workspace?.id;
-    return { ...row, workspaceId, workspacePath: safeUsageText(workspacePath, 1024),
+    const { workspacePath, memberId, identityId, accountId, externalKeyName, model } = row;
+    const workspaceId = row.workspaceId ?? (workspacePath ? workspaceAt(workspacePath) : undefined);
+    return { ...row, workspaceId, workspacePath: workspacePath ? pathText(workspacePath) : undefined,
       workspaceName: workspaceId ? workspaceNames.get(workspaceId) : undefined,
       memberName: workspaceId && memberId ? memberNames.get(workspaceId)?.get(memberId) : undefined,
       identityName: identityId ? identityNames.get(identityId) : undefined,
-      accountLabel: accountId ? safeUsageText(accountLabels.get(accountId)) ?? accountId : undefined,
-      externalKeyName: safeUsageText(row.externalKeyName), model: safeUsageText(row.model) ?? "(unknown)",
+      accountLabel: accountId ? accountLabel(accountId) : undefined,
+      externalKeyName: externalKeyName ? nameText(externalKeyName) : undefined, model: nameText(model) ?? "(unknown)",
     };
   };
   return { scope, gatewayName };
