@@ -8,7 +8,7 @@ import type { HistorianDistillProgress, PluginHostBridge } from "@hikoo-core/ai-
 import { formatContextEntries, formatHarnessMessagesForHandoff } from "./context-format.js";
 import { distillWithHistorian, HistorianJobRunner } from "./historian.js";
 import { parseProxyImport } from "./proxy-import.js";
-import { isPathWithin, writeJsonAtomic } from "./storage.js";
+import { directoryFinder, isPathWithin, writeJsonAtomic } from "./storage.js";
 
 test("Windows JSON replacement retries sharing errors and leaves no temporary file", async t => {
   const root = await mkdtemp(join(tmpdir(), "hikoo-atomic-"));
@@ -50,6 +50,17 @@ test("path containment follows macOS and Windows case and Unicode conventions wi
   assert.equal(isPathWithin("/Projects/Café", "/projects/café-other/repo", "darwin"), false);
   assert.equal(isPathWithin("C:\\Projects\\Café", "c:/projects/CAFE\u0301/repo", "win32"), true);
   assert.equal(isPathWithin("C:\\Projects\\Café", "D:\\Projects\\Café\\repo", "win32"), false);
+});
+
+test("a prepared directory lookup returns the first directory that contains the path", () => {
+  const directories = ["/Projects/App/nested", "/Projects/Café", "/Projects/App", "/Projects/App/late"];
+  const find = directoryFinder(directories, directory => directory, "darwin");
+  assert.equal(find("/projects/app/NESTED/file"), "/Projects/App/nested");
+  assert.equal(find("/Projects/App/late/file"), "/Projects/App");
+  assert.equal(find("/projects/CAFE\u0301"), "/Projects/Café");
+  assert.equal(find("/Projects/App-other/file"), undefined);
+  assert.equal(directoryFinder(directories, directory => directory, "linux")("/projects/app/file"), undefined);
+  assert.equal(directoryFinder(["C:\\Projects\\App"], directory => directory, "win32")("c:/projects/app/file"), "C:\\Projects\\App");
 });
 
 test("proxy import separates credentials and identifies unsupported Clash entries", () => {

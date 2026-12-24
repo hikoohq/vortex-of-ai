@@ -4,7 +4,7 @@ import { DETAIL_CODES, callerKey, conflict, failedPrecondition, isNativeHarnessA
   type HarnessUsageRecord, type HarnessUsageReadResult, type RpcCallContext } from "@hikoo-core/ai-law-contracts";
 import { checkId, harnessPath, memberPaths, parseSessionRoute, readCatalog, readGroup, readResource, readSessionIndex, readWorkspaceFile, workspacePaths, writeSessionIndex,
   type Group, type SessionRecord, type WorkspaceEntry } from "@hikoo-core/ai-scroll-spec";
-import { isPathWithin, readJsonFile, SerialQueue, hikooIdSchema, writeJsonAtomic } from "@hikoo-core/ai-tide-core";
+import { directoryFinder, isPathWithin, readJsonFile, SerialQueue, hikooIdSchema, writeJsonAtomic } from "@hikoo-core/ai-tide-core";
 
 export async function registeredWorkspace(home: string, workspaceId: string): Promise<WorkspaceEntry> {
   try { return await readResource(home, "workspace", checkId(workspaceId)) as WorkspaceEntry; }
@@ -166,15 +166,22 @@ export class SessionRecords {
     }
     const { byNativeKey, directories, roots, recordDirs } = await (this.pendingUsageIndex ??= this.usageIndex()
       .finally(() => { this.pendingUsageIndex = undefined; }));
-    const scoped = await Promise.all(results.map(async result => ({
-      ...result, scannedFiles: await Promise.all(result.scannedFiles.map(async file => {
+    const scoped = await Promise.all(results.map(async result => {
+      const findDirectory = directoryFinder(directories.filter(dir => dir.targetId === result.targetId), dir => dir.path);
+      const scannedFiles = await Promise.all(result.scannedFiles.map(async file => {
         if (!file.records.length) return file;
         const path = await normalizedPath(file.path);
         filePaths.set(file.path, path);
-        const fallback = directories.find(dir => dir.targetId === result.targetId && isPathWithin(dir.path, path))?.scope;
+        const fallback = findDirectory(path)?.scope;
         const accountIdentity = profileIdentity(join(this.home, "runtime", "account-profiles", result.targetId), path);
         const gatewayIdentity = profileIdentity(join(this.home, "runtime", "gateway-profiles", result.targetId), path);
         const filename = basename(file.path, extname(file.path));
+        // A file holds up to thousands of records of the same few sessions, so each directory is compared once.
+        const compared = new Map<string, boolean>();
+        const inDirectory = (directory: string) => {
+          if (!compared.has(directory)) compared.set(directory, isPathWithin(directory, path));
+          return compared.get(directory)!;
+        };
         return { ...file, records: file.records.map(record => {
           const identityId = gatewayIdentity ?? accountIdentity ?? record.identityId;
           // The account attached to an identity directory by the adapter is the current binding, not historical evidence.
@@ -184,7 +191,7 @@ export class SessionRecords {
             (!accountId || !scope.accountId || accountId === scope.accountId);
           const nativeSessionId = record.nativeSessionId ?? record.executionId ?? filename;
           const matches = (byNativeKey.get(nativeKey(result.targetId, nativeSessionId)) ?? []).filter(row => matchesScope(row.scope));
-          const rooted = matches.filter(row => isPathWithin(row.path, path));
+          const rooted = matches.filter(row => inDirectory(row.path));
           const historical = rooted.find(row => row.createdAt <= record.ts) ?? (rooted.length === 1 ? rooted[0] : undefined);
           const legacy = !record.sourceKind && !identityId && matches.length === 1 &&
             matches[0].scope.gatewayRouted !== true &&
@@ -195,7 +202,7 @@ export class SessionRecords {
           const scope = exact ?? fallback;
           const root = record.workspaceId && roots.get(record.workspaceId);
           const gatewayProfile = gatewayIdentity || record.sourceKind === "member-harness" && root && record.memberId &&
-            isPathWithin(join(harnessPath(root, record.memberId, result.targetId), "gateway"), path);
+            inDirectory(join(harnessPath(root, record.memberId, result.targetId), "gateway"));
           const accountFallback = accountIdentity ? (includeBindingHint ? record.accountId : undefined) : fallback?.accountId;
           return { ...record, nativeSessionId: record.nativeSessionId ?? (exact ? nativeSessionId : undefined),
             workspaceId: record.workspaceId ?? scope?.workspaceId, memberId: record.memberId ?? scope?.memberId,
@@ -204,8 +211,9 @@ export class SessionRecords {
             gatewayRouted: gatewayProfile ? true : record.gatewayRouted ?? scope?.gatewayRouted ??
               (record.sourceKind === "member-harness" ? false : undefined) };
         }) };
-      })),
-    })));
+      }));
+      return { ...result, scannedFiles };
+    }));
     return { results: scoped, filePaths, recordDirs };
   }
   async currentWorkspaceRecord(workspaceId: string, memberId: string, recordId?: string): Promise<IndexedSessionRecord> {

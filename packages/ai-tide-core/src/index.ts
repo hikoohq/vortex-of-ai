@@ -2,7 +2,7 @@ export * from "./process.js";
 export * from "./transport.js";
 export * from "./json-rpc.js";
 export {
-  bundledPluginsDirectory, ensureDir, isPathWithin, KeyedSerialQueue, readJsonFile, renameWithRetry,
+  bundledPluginsDirectory, directoryFinder, ensureDir, isPathWithin, KeyedSerialQueue, readJsonFile, renameWithRetry,
   SerialQueue, unpackedPath, walkFiles, writeJsonAtomic,
 } from "./storage.js";
 export * from "./config.js";

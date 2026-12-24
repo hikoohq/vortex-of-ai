@@ -301,8 +301,9 @@ export function mergeUsageSources(
     const to = turn ? time : time + 120_000;
     if (to + (turn?.responseIds?.length ? 15_000 : 0) < firstGatewayTime) return;
     const ids = new Set(turn?.responseIds ?? (row.responseId ? [row.responseId] : []));
-    const related = [...new Set([...(candidates.get("target:" + row.targetId) ?? []),
-      ...models(row).flatMap(model => candidates.get("model:" + model) ?? [])])]
+    // Most requests of the same target or model are far away in time, so drop those before the detailed checks.
+    const nearby = (key: string) => (candidates.get(key) ?? []).filter(({ time }) => time >= from - 5000 && time <= to + 15_000);
+    const related = [...new Set([...nearby("target:" + row.targetId), ...models(row).flatMap(model => nearby("model:" + model))])]
       .filter(({ entry, time }) => !claimed.has(entry.id) && scopesMatch(row, entry) && closeModels(row, entry) &&
         (row.source === "gateway" || entry.externalKeyId || row.nativeOrigin === "offline" && row.gatewayRouted === undefined) &&
         (!row.gatewayId || row.gatewayId === entry.gatewayId || row.gatewayId === entry.groupId) &&
