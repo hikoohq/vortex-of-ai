@@ -514,7 +514,7 @@ test("manual callers share a retry after a failed automatic flight and an unchan
     release();
   }
   assert.deepEqual(await automatic, cached);
-  assert.deepEqual(await manual, [{ snapshot: null }, { snapshot: null }]);
+  assert.deepEqual(await manual, [cached, cached]);
   assert.equal(read.mock.callCount(), 3);
   assert.deepEqual(await core("quota.get", ref), cached);
   t.mock.timers.tick(60_000);
@@ -740,6 +740,128 @@ test("a manual refresh promotes a queued observation, bounds callers and drops w
   finish(update(4, 3));
   assert.ok((await Promise.all(flights)).every(row => row.snapshot?.remaining === 60));
   assert.equal(replacement.snapshot?.remaining, 60);
+  await store.dispose();
+});
+
+test("#170 a newer exhausted manual read wins over an earlier mid-flight observation", async t => {
+  const { home, privateRoot } = await setupSessions(t);
+  const emit = t.mock.fn<(event: QuotaChangedEvent) => void>();
+  const store = new QuotaStore(home, privateRoot, emit);
+  const now = Date.now();
+  const earlier = { source: "harness-event", checkedAt: new Date(now - 1).toISOString(), state: "ok", remaining: 40 } as const;
+  const exhausted = { source: "adapter-query", checkedAt: new Date(now).toISOString(), state: "exhausted", remaining: 0 } as const;
+  const result = await store.refresh("account", "work", async () => {
+    store.observe("account", "work", earlier);
+    return exhausted;
+  });
+  await store.dispose();
+  assert.deepEqual(result.snapshot, { ...exhausted, scope: "account", scopeId: "work" });
+  assert.deepEqual(result.observation, result.snapshot);
+  assert.deepEqual(store.get("account", "work"), result.snapshot);
+  assert.deepEqual(emit.mock.calls.map(({ arguments: [event] }) => event.snapshot.checkedAt), [earlier.checkedAt, exhausted.checkedAt]);
+  const reloaded = new QuotaStore(home, privateRoot);
+  await reloaded.load();
+  assert.deepEqual(reloaded.get("account", "work"), result.snapshot);
+});
+
+test("#170 in-flight quota reads preserve newer observations and merge newer partial windows", async t => {
+  const { home, privateRoot } = await setupSessions(t);
+  const now = Date.now(), at = (offset: number) => new Date(now + offset).toISOString();
+  const row = { source: "adapter-query", state: "ok", accountFingerprint: "a".repeat(16) } as const;
+  const main = { key: "5h", usedPercent: 15, resetsAt: at(60_000) };
+  const spark = { key: "spark-5h", bucket: "spark", usedPercent: 100, resetsAt: at(120_000) };
+  const store = new QuotaStore(home, privateRoot);
+  await store.setActiveFingerprint("account", "work", row.accountFingerprint);
+  store.record("account", "work", { ...row, checkedAt: at(0), windows: [main, { ...spark, usedPercent: 30 }] });
+  const older = await store.refresh("account", "work", async () => {
+    store.observe("account", "work", { ...row, checkedAt: at(2), updatedWindowBucket: "spark", windows: [spark] });
+    return { ...row, checkedAt: at(1), updatedWindowBucket: "spark", windows: [{ ...spark, usedPercent: 45 }] };
+  });
+  assert.equal(older.observation?.checkedAt, at(2));
+  assert.deepEqual(older.snapshot?.windows, [main, spark]);
+
+  const refreshedMain = { ...main, usedPercent: 25 };
+  const refreshedSpark = { ...spark, usedPercent: 50 };
+  const newer = await store.refresh("account", "work", async () => {
+    store.observe("account", "work", { ...row, checkedAt: at(3), updatedWindowBucket: null, windows: [refreshedMain] });
+    return { ...row, checkedAt: at(4), updatedWindowBucket: "spark", windows: [refreshedSpark] };
+  });
+  await store.dispose();
+  assert.equal(newer.snapshot?.checkedAt, at(4));
+  assert.deepEqual(newer.snapshot?.windows, [refreshedMain, refreshedSpark]);
+  assert.notEqual(newer.snapshot?.state, "exhausted");
+  const reloaded = new QuotaStore(home, privateRoot);
+  await reloaded.load();
+  assert.deepEqual(reloaded.get("account", "work"), JSON.parse(JSON.stringify(newer.snapshot)));
+});
+
+test("#170 a manual duplicate emits a fresh observation once inside the heartbeat interval", async t => {
+  const { home, privateRoot } = await setupSessions(t);
+  const now = Date.now();
+  const emit = t.mock.fn<(event: QuotaChangedEvent) => void>();
+  const store = new QuotaStore(home, privateRoot, emit);
+  const cached = { source: "adapter-query", state: "ok", checkedAt: new Date(now - 1).toISOString(), remaining: 40 } as const;
+  const observed = { ...cached, checkedAt: new Date(now).toISOString() };
+  store.record("harness", "local", cached);
+  store.record("harness", "local", observed);
+  assert.equal(emit.mock.callCount(), 1);
+  store.record("harness", "local", observed, { forceEmit: true });
+  store.record("harness", "local", observed, { forceEmit: true });
+  await store.dispose();
+  assert.deepEqual(emit.mock.calls.map(({ arguments: [event] }) => event.snapshot.checkedAt), [cached.checkedAt, observed.checkedAt]);
+  const persisted = JSON.parse(await readFile(join(home, "cache", "quota-snapshots.json"), "utf8"));
+  assert.equal(persisted.items[0].checkedAt, observed.checkedAt);
+});
+
+test("#170 manual waiters receive and emit the successful observation made during an automatic miss", async t => {
+  const { home, privateRoot } = await setupSessions(t);
+  const emit = t.mock.fn<(event: QuotaChangedEvent) => void>();
+  const store = new QuotaStore(home, privateRoot, emit);
+  const now = Date.now();
+  const cached = { source: "adapter-query", state: "ok", checkedAt: new Date(now - 1).toISOString(), remaining: 40 } as const;
+  const observed = { ...cached, checkedAt: new Date(now).toISOString() };
+  store.record("harness", "local", cached);
+  let start!: () => void, finish!: (value: null) => void;
+  const started = new Promise<void>(resolve => { start = resolve; });
+  const pending = new Promise<null>(resolve => { finish = resolve; });
+  const automatic = store.refresh("harness", "local", () => { start(); return pending; }, undefined, true);
+  await started;
+  store.observe("harness", "local", observed);
+  const retry = t.mock.fn(async () => null);
+  const manual = store.refresh("harness", "local", retry);
+  finish(null);
+  const [autoResult, manualResult] = await Promise.all([automatic, manual]);
+  await store.dispose();
+  assert.equal(manualResult.snapshot?.checkedAt, observed.checkedAt);
+  assert.deepEqual(manualResult, autoResult);
+  assert.equal(manualResult.observation?.checkedAt, observed.checkedAt);
+  assert.equal(retry.mock.callCount(), 0);
+  assert.deepEqual(emit.mock.calls.map(({ arguments: [event] }) => event.snapshot.checkedAt), [cached.checkedAt, observed.checkedAt]);
+  const persisted = JSON.parse(await readFile(join(home, "cache", "quota-snapshots.json"), "utf8"));
+  assert.equal(persisted.items[0].checkedAt, observed.checkedAt);
+});
+
+test("#170 changing the account fingerprint invalidates an automatic read and its manual waiter", async t => {
+  const { home, privateRoot } = await setupSessions(t);
+  const store = new QuotaStore(home, privateRoot);
+  const before = { source: "adapter-query", state: "ok", checkedAt: new Date().toISOString(), accountFingerprint: "a".repeat(16) } as const;
+  await store.setActiveFingerprint("account", "work", before.accountFingerprint);
+  store.record("account", "work", before);
+  let start!: () => void, finish!: (value: HarnessQuotaUpdate) => void;
+  const started = new Promise<void>(resolve => { start = resolve; });
+  const pending = new Promise<HarnessQuotaUpdate>(resolve => { finish = resolve; });
+  const automatic = store.refresh("account", "work", () => { start(); return pending; }, undefined, true);
+  await started;
+  const retry = t.mock.fn(async () => null);
+  const manual = store.refresh("account", "work", retry);
+  const after = { ...before, accountFingerprint: "b".repeat(16) };
+  await store.setActiveFingerprint("account", "work", after.accountFingerprint);
+  store.record("account", "work", after);
+  finish({ ...before, state: "exhausted", checkedAt: new Date(Date.now() + 1).toISOString() });
+  assert.equal((await automatic).observation, undefined);
+  assert.deepEqual(await manual, { snapshot: null });
+  assert.equal(retry.mock.callCount(), 0);
+  assert.equal(store.get("account", "work")?.accountFingerprint, after.accountFingerprint);
   await store.dispose();
 });
 

@@ -659,6 +659,332 @@ describe("Sky Shell global update capsule and version-remembered banner", () => 
     }
   });
 
+  it("#168 banner state machine: HTTP 503 status='error' mid-download still syncs download progress, transitions to verified '重启更新', resets optimistic downloading to retryable '立即更新' when idle, and handles cold-start error states cleanly", async () => {
+    const { BookShellApp, SHELL_SLOTS } = await loadModule();
+    const prevLocale = i18n.get();
+    i18n.set("zh-CN");
+    try {
+      await withFakeDom(async ({ document, container }) => {
+        const dom = installShellDomWithUpdateControls(
+          document,
+          SHELL_SLOTS.map((s) => s.pageId),
+        );
+        try {
+          const eventHandlers = new Map<string, Set<(payload: unknown) => void>>();
+          const invoked: Array<{ method: string; params: unknown }> = [];
+          const prefs: UiPreferences = { ...DEFAULT_UI_PREFERENCES, locale: "zh-CN", startupLanding: "catalog" };
+          const makeUpdatePayload = (patch: Record<string, unknown>) => ({
+            currentVersion: "0.1.6",
+            appCode: "desktop-main",
+            channel: "stable",
+            os: "macos",
+            arch: "arm64",
+            origin: "https://hikoo.ai",
+            downloadPageUrl: "https://hikoo.ai/download?channel=stable",
+            status: "idle",
+            downloadState: "idle",
+            downloadedBytes: 0,
+            totalBytes: 0,
+            installState: "idle",
+            ...patch,
+          });
+          let initialUpdateStatus: Record<string, unknown> = makeUpdatePayload({});
+          let nextDownloadResponse: Record<string, unknown> | undefined;
+          let nextDownloadPromise: Promise<unknown> | undefined;
+
+          const bridge: UiBridge = {
+            platform: "darwin",
+            invoke: async <T,>(method: string, params?: unknown) => {
+              invoked.push({ method, params });
+              if (method === "shell.update.status") return initialUpdateStatus as T;
+              if (method === "shell.listTools") return [] as T;
+              if (method === "throne.plugins.inventory") return { plugins: [] } as T;
+              if (method === "harnesses.list") return { harnesses: [], adapters: [] } as T;
+              if (method === "gateways.list") return { gateways: [] } as T;
+              if (method === "throne.call") {
+                const inner = (params as { method?: string } | undefined)?.method;
+                if (inner === "resources.list") return { resources: [] } as T;
+                if (inner === "terminal.list") return { sessions: [] } as T;
+                if (inner === "harnesses.list") return { harnesses: [], adapters: [] } as T;
+                if (inner === "gateways.list") return { gateways: [] } as T;
+              }
+              if (method === "shell.overlay.state") {
+                return { notificationOpen: false, notificationAvailable: false, terminalOpen: false, quickFeedbackOpen: false, quickFeedbackAvailable: false } as T;
+              }
+              if (method === "notifications.list") return { unreadCount: 0, items: [] } as T;
+              if (method === "notifications.unreadCount") return { unreadCount: 0 } as T;
+              if (method === "shell.macosPermissions.status") {
+                return { supported: false, accessibility: { detectable: false, trusted: false }, automation: { detectable: false } } as T;
+              }
+              if (method === "shell.autostart.get") return { supported: false, enabled: false } as T;
+              if (method === "shell.autostart.backgroundServices.list") return { supported: false, items: [] } as T;
+              if (method === "shell.backgroundServices.list") return { supported: false, services: [] } as T;
+              if (method === "shell.update.download") {
+                if (nextDownloadPromise) {
+                  const p = nextDownloadPromise;
+                  nextDownloadPromise = undefined;
+                  return p as Promise<T>;
+                }
+                const res = nextDownloadResponse;
+                nextDownloadResponse = undefined;
+                return res as T;
+              }
+              if (method === "shell.update.installAndRestart") {
+                return { started: true, mode: "auto-install", path: "/tmp/Hikoo.dmg" } as T;
+              }
+              return {} as T;
+            },
+            onEvent: (topic, cb) => {
+              let set = eventHandlers.get(topic);
+              if (!set) { set = new Set(); eventHandlers.set(topic, set); }
+              set.add(cb);
+              return () => { set?.delete(cb); };
+            },
+            getPreferences: async () => prefs,
+            setPreferences: async () => prefs,
+            onPreferencesChange: () => () => undefined,
+            chooseDirectory: async () => null,
+            chooseFile: async () => null,
+            openExternal: async () => undefined,
+          };
+
+          const emit = (topic: string, payload: unknown) => {
+            if (topic === "shell.update.changed" && payload && typeof payload === "object") {
+              const normalized = makeUpdatePayload(payload as Record<string, unknown>);
+              initialUpdateStatus = normalized;
+              for (const cb of [...(eventHandlers.get(topic) ?? [])]) cb(normalized);
+              return;
+            }
+            for (const cb of [...(eventHandlers.get(topic) ?? [])]) cb(payload);
+          };
+
+          // Sub-scenario A: cold start reading status="error" with same-version latest or no latest shows 0 noise
+          initialUpdateStatus = makeUpdatePayload({
+            status: "error",
+            latest: { version: "0.1.6", sha256: "a".repeat(64) },
+            error: "HTTP 503",
+          });
+          const root = createRoot(container as unknown as Element);
+          try {
+            await act(async () => {
+              root.render(
+                createElement(UiBridgeProvider, {
+                  bridge,
+                  scrollbars: "native",
+                  children: createElement(PaperToastProvider, {
+                    children: createElement(BookShellApp, { views: null }),
+                  }),
+                }),
+              );
+              await flushMicrotasks();
+              await flushMicrotasks();
+            });
+            assert.equal((dom.updatePill as unknown as { hidden: boolean }).hidden, true);
+            assert.equal(dom.updateBannerSlot.findAll((el) => el.classList.contains("sky-update-banner")).length, 0);
+
+            // Sub-scenario B: active download interrupted by background HTTP 503 still advances progress -> verified "重启更新"
+            await act(async () => {
+              emit("shell.update.changed", {
+                status: "update-required",
+                latest: { version: "0.1.8", sha256: "a".repeat(64) },
+                minSupportedVersion: "0.1.8",
+                downloadState: "downloading",
+                downloadedBytes: 500,
+                totalBytes: 1000,
+                installState: "idle",
+              });
+              await flushMicrotasks();
+            });
+            assert.equal(dom.updatePill.getAttribute("data-update-phase"), "downloading");
+            assert.equal(dom.updateLabelFull.textContent, "下载中 50%");
+
+            // Background poll gets HTTP 503 (status="error") while same-version download progresses to 80%
+            await act(async () => {
+              emit("shell.update.changed", {
+                status: "error",
+                error: "Release service returned HTTP 503.",
+                latest: { version: "0.1.8", sha256: "a".repeat(64) },
+                minSupportedVersion: "0.1.8",
+                downloadState: "downloading",
+                downloadedBytes: 800,
+                totalBytes: 1000,
+                installState: "idle",
+              });
+              await flushMicrotasks();
+            });
+            assert.equal(dom.updatePill.getAttribute("data-update-phase"), "downloading");
+            assert.equal(dom.updateLabelFull.textContent, "下载中 80%");
+
+            // Same-version download finishes and verifies while status is still "error"
+            await act(async () => {
+              emit("shell.update.changed", {
+                status: "error",
+                error: "Release service returned HTTP 503.",
+                latest: { version: "0.1.8", sha256: "a".repeat(64) },
+                minSupportedVersion: "0.1.8",
+                downloadState: "verified",
+                downloadedBytes: 1000,
+                totalBytes: 1000,
+                installState: "idle",
+                canAutoInstall: true,
+              });
+              await flushMicrotasks();
+            });
+            assert.equal(dom.updatePill.getAttribute("data-update-phase"), "ready");
+            assert.equal(dom.updatePill.disabled, false);
+            assert.equal(dom.updateLabelFull.textContent, "重启更新");
+            const readyBanner = dom.updateBannerSlot.findAll((el) => el.classList.contains("sky-update-banner"))[0];
+            assert.ok(readyBanner);
+            assert.equal(readyBanner.classList.contains("is-required"), true, "must preserve update-required severity");
+            assert.equal(readyBanner.classList.contains("is-ready"), true);
+            assert.equal(readyBanner.getAttribute("role"), "alert");
+            assert.equal(readyBanner.findAll((el) => el.getAttribute("data-action") === "update-install-restart").length, 1);
+
+            await act(async () => {
+              dom.triggerDomClick(dom.updatePill);
+              await flushMicrotasks();
+            });
+            assert.equal(invoked.some((c) => c.method === "shell.update.installAndRestart"), true);
+
+            // Sub-scenario C: optimistic "downloading" resets to retryable "立即更新" if status="error" with downloadState="idle"
+            await act(async () => {
+              emit("shell.update.changed", {
+                status: "update-available",
+                latest: { version: "0.1.9", sha256: "b".repeat(64) },
+                downloadState: "idle",
+                downloadedBytes: 0,
+                totalBytes: 1000,
+                installState: "idle",
+              });
+              await flushMicrotasks();
+            });
+            nextDownloadResponse = makeUpdatePayload({
+              status: "error",
+              error: "Release service returned HTTP 503.",
+              latest: { version: "0.1.9", sha256: "b".repeat(64) },
+              downloadState: "idle",
+              downloadedBytes: 0,
+              totalBytes: 1000,
+              installState: "idle",
+            });
+            await act(async () => {
+              dom.triggerDomClick(dom.updatePill);
+              await flushMicrotasks(4);
+            });
+            assert.equal(dom.updatePill.getAttribute("data-update-phase"), "available");
+            assert.equal(dom.updatePill.disabled, false);
+            assert.equal(dom.updateLabelFull.textContent, "发现新版本 v0.1.9 · 立即更新");
+            const retryBanner = dom.updateBannerSlot.findAll((el) => el.classList.contains("sky-update-banner"))[0];
+            assert.ok(retryBanner);
+            assert.equal(retryBanner.findAll((el) => el.getAttribute("data-action") === "update-download-now").length, 1);
+
+            // Sub-scenario D: downloadError during status="error" transitions banner & capsule to error state
+            await act(async () => {
+              emit("shell.update.changed", {
+                status: "error",
+                error: "Release service returned HTTP 503.",
+                latest: { version: "0.1.9", sha256: "b".repeat(64) },
+                downloadState: "error",
+                downloadError: "HTTP 502 bad gateway",
+                downloadedBytes: 0,
+                totalBytes: 1000,
+                installState: "idle",
+              });
+              await flushMicrotasks();
+            });
+            assert.equal(dom.updatePill.getAttribute("data-update-phase"), "error");
+            assert.equal(dom.updateLabelFull.textContent, "更新失败 · 查看详情");
+
+            // Sub-scenario E: status="error" with latest=undefined (e.g. channel switched then check failed) clears stale banner
+            await act(async () => {
+              emit("shell.update.changed", {
+                status: "error",
+                error: "Release service returned HTTP 503.",
+                latest: undefined,
+                downloadState: "idle",
+                downloadedBytes: 0,
+                totalBytes: 0,
+                installState: "idle",
+              });
+              await flushMicrotasks();
+            });
+            assert.equal((dom.updatePill as unknown as { hidden: boolean }).hidden, true);
+            assert.equal(dom.updateBannerSlot.findAll((el) => el.classList.contains("sky-update-banner")).length, 0);
+
+            // Sub-scenario F: cold-start status="error" with higher latest + minSupportedVersion derives update-required & syncs verified state
+            await act(async () => {
+              emit("shell.update.changed", {
+                status: "error",
+                error: "Release service returned HTTP 503.",
+                currentVersion: "0.1.6",
+                latest: { version: "0.2.0", sha256: "c".repeat(64) },
+                minSupportedVersion: "0.1.7",
+                downloadState: "verified",
+                downloadedBytes: 2048,
+                totalBytes: 2048,
+                installState: "idle",
+                canAutoInstall: true,
+              });
+              await flushMicrotasks();
+            });
+            assert.equal((dom.updatePill as unknown as { hidden: boolean }).hidden, false);
+            assert.equal(dom.updatePill.getAttribute("data-update-phase"), "ready");
+            const coldBanner = dom.updateBannerSlot.findAll((el) => el.classList.contains("sky-update-banner"))[0];
+            assert.ok(coldBanner);
+            assert.equal(coldBanner.classList.contains("is-required"), true);
+            assert.equal(coldBanner.classList.contains("is-ready"), true);
+            assert.equal(coldBanner.getAttribute("role"), "alert");
+
+            // Sub-scenario G: aborted download rejection from an older version must not poison newly discovered version into error
+            let rejectStaleDownload!: (err: Error) => void;
+            nextDownloadPromise = new Promise((_resolve, reject) => {
+              rejectStaleDownload = reject;
+            });
+            await act(async () => {
+              emit("shell.update.changed", {
+                status: "update-available",
+                currentVersion: "0.1.6",
+                latest: { version: "0.2.0", sha256: "c".repeat(64) },
+                downloadState: "idle",
+                downloadedBytes: 0,
+                totalBytes: 1000,
+                installState: "idle",
+              });
+              await flushMicrotasks();
+            });
+            await act(async () => {
+              dom.triggerDomClick(dom.updatePill);
+              await flushMicrotasks();
+            });
+            assert.equal(dom.updatePill.getAttribute("data-update-phase"), "downloading");
+            // Newer release v0.2.1 arrives while v0.2.0 download is aborted
+            await act(async () => {
+              emit("shell.update.changed", {
+                status: "update-available",
+                currentVersion: "0.1.6",
+                latest: { version: "0.2.1", sha256: "d".repeat(64) },
+                downloadState: "idle",
+                downloadedBytes: 0,
+                totalBytes: 2000,
+                installState: "idle",
+              });
+              rejectStaleDownload(new Error("更新版本或渠道已变更，旧安装包下载已中止。"));
+              await flushMicrotasks(4);
+            });
+            assert.equal(dom.updatePill.getAttribute("data-update-phase"), "available");
+            assert.equal(dom.updateLabelFull.textContent, "发现新版本 v0.2.1 · 立即更新");
+          } finally {
+            await act(async () => { root.unmount(); });
+          }
+        } finally {
+          dom.cleanup();
+        }
+      });
+    } finally {
+      i18n.set(prevLocale);
+    }
+  });
+
   it("keeps update capsule and banner CSS free of hardcoded hex, transition: all, and non-compositor infinite keyframes", async () => {
     const css = await readFile(join(uiSrcDir, "styles.css"), "utf8");
     const updateBlocks = [...css.matchAll(/(?:\.sky-update-(?:pill|banner)[^{]*)\{[^}]*\}/g)].map((m) => m[0]);

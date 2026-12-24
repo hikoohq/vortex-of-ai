@@ -128,8 +128,9 @@ interface ShellUpdateState {
 }
 
 interface ShellUpdateEventPayload {
+  currentVersion?: string;
   status?: string;
-  latest?: { version?: string };
+  latest?: { version?: string; minSupportedVersion?: string };
   minSupportedVersion?: string;
   downloadPageUrl?: string;
   downloadState?: string;
@@ -139,6 +140,76 @@ interface ShellUpdateEventPayload {
   installState?: string;
   installError?: string;
   canAutoInstall?: boolean;
+}
+
+const UPDATE_SEMVER_RE =
+  /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/;
+
+function normalizeUpdateVersion(raw: string | undefined): string | undefined {
+  const trimmed = raw?.trim().replace(/^v/i, "");
+  return trimmed || undefined;
+}
+
+function compareUpdateSemver(aRaw: string | undefined, bRaw: string | undefined): number | null {
+  if (!aRaw || !bRaw) return null;
+  const aMatch = UPDATE_SEMVER_RE.exec(aRaw.trim().replace(/^v/i, ""));
+  const bMatch = UPDATE_SEMVER_RE.exec(bRaw.trim().replace(/^v/i, ""));
+  if (!aMatch || !bMatch) return null;
+  const compareDigits = (a: string, b: string) =>
+    a === b ? 0 : (a.length === b.length ? a < b : a.length < b.length) ? -1 : 1;
+  for (let i = 1; i <= 3; i += 1) {
+    const diff = compareDigits(aMatch[i]!, bMatch[i]!);
+    if (diff !== 0) return diff;
+  }
+  const aPre = aMatch[4];
+  const bPre = bMatch[4];
+  if (!aPre && !bPre) return 0;
+  if (!aPre) return 1;
+  if (!bPre) return -1;
+  const aParts = aPre.split(".");
+  const bParts = bPre.split(".");
+  const len = Math.max(aParts.length, bParts.length);
+  for (let i = 0; i < len; i += 1) {
+    if (i >= aParts.length) return -1;
+    if (i >= bParts.length) return 1;
+    const ap = aParts[i]!;
+    const bp = bParts[i]!;
+    if (ap === bp) continue;
+    const aNum = /^\d+$/.test(ap);
+    const bNum = /^\d+$/.test(bp);
+    if (aNum && bNum) return compareDigits(ap, bp);
+    if (aNum) return -1;
+    if (bNum) return 1;
+    return ap < bp ? -1 : 1;
+  }
+  return 0;
+}
+
+function buildShellUpdateState(
+  status: ShellUpdateState["status"],
+  version: string | undefined,
+  next: ShellUpdateEventPayload,
+  fallback?: ShellUpdateState | null,
+): ShellUpdateState {
+  return {
+    status,
+    version,
+    minSupportedVersion: next.minSupportedVersion ?? next.latest?.minSupportedVersion ?? fallback?.minSupportedVersion,
+    downloadPageUrl: next.downloadPageUrl ?? fallback?.downloadPageUrl,
+    downloadState: normalizeUpdateDownloadState(next.downloadState),
+    downloadedBytes:
+      typeof next.downloadedBytes === "number" && Number.isFinite(next.downloadedBytes)
+        ? next.downloadedBytes
+        : 0,
+    totalBytes:
+      typeof next.totalBytes === "number" && Number.isFinite(next.totalBytes)
+        ? next.totalBytes
+        : 0,
+    downloadError: typeof next.downloadError === "string" && next.downloadError ? next.downloadError : undefined,
+    installState: normalizeUpdateInstallState(next.installState),
+    installError: typeof next.installError === "string" && next.installError ? next.installError : undefined,
+    canAutoInstall: typeof next.canAutoInstall === "boolean" ? next.canAutoInstall : fallback?.canAutoInstall,
+  };
 }
 
 function readDismissedUpdateVersion(): string | null {
@@ -727,21 +798,9 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
       if (!bridge) return;
       const dedupKey = "system:APP_UPDATE_AVAILABLE:hikoo";
       if (next.status === "update-required" || next.status === "update-available") {
-        const version = next.latest?.version?.trim().replace(/^v/i, "") || undefined;
+        const version = normalizeUpdateVersion(next.latest?.version);
         const required = next.status === "update-required";
-        setUpdateState({
-          status: next.status,
-          version,
-          minSupportedVersion: next.minSupportedVersion,
-          downloadPageUrl: next.downloadPageUrl,
-          downloadState: normalizeUpdateDownloadState(next.downloadState),
-          downloadedBytes: typeof next.downloadedBytes === "number" && Number.isFinite(next.downloadedBytes) ? next.downloadedBytes : 0,
-          totalBytes: typeof next.totalBytes === "number" && Number.isFinite(next.totalBytes) ? next.totalBytes : 0,
-          downloadError: typeof next.downloadError === "string" && next.downloadError ? next.downloadError : undefined,
-          installState: normalizeUpdateInstallState(next.installState),
-          installError: typeof next.installError === "string" && next.installError ? next.installError : undefined,
-          canAutoInstall: typeof next.canAutoInstall === "boolean" ? next.canAutoInstall : undefined,
-        });
+        setUpdateState(buildShellUpdateState(next.status, version, next));
         const notifKey = `${next.status}:${version ?? ""}:${next.minSupportedVersion ?? ""}`;
         if (lastUpdateNotifKeyRef.current !== notifKey) {
           lastUpdateNotifKeyRef.current = notifKey;
@@ -783,6 +842,35 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
             })
             .catch(() => undefined);
         }
+      } else if (next.status === "checking" || next.status === "error") {
+        const version = normalizeUpdateVersion(next.latest?.version);
+        if (!version) {
+          if (next.status === "error") {
+            setUpdateState(null);
+            lastUpdateNotifKeyRef.current = null;
+          }
+          return;
+        }
+        const currentVersion = normalizeUpdateVersion(next.currentVersion);
+        const minSupported = normalizeUpdateVersion(next.minSupportedVersion ?? next.latest?.minSupportedVersion);
+        const versionCmp = compareUpdateSemver(currentVersion, version);
+        const minCmp = compareUpdateSemver(currentVersion, minSupported);
+        const isHigherThanCurrent = versionCmp !== null && versionCmp < 0;
+        const isRequiredByMin = minCmp !== null && minCmp < 0;
+        setUpdateState((prev) => {
+          const isSameAsPrev = Boolean(prev?.version && prev.version === version);
+          if (!isSameAsPrev && !isHigherThanCurrent && !isRequiredByMin) {
+            return next.status === "error" ? null : prev;
+          }
+          const derivedStatus: ShellUpdateState["status"] = isSameAsPrev
+            ? prev!.status === "update-required" || isRequiredByMin
+              ? "update-required"
+              : prev!.status
+            : isRequiredByMin
+              ? "update-required"
+              : "update-available";
+          return buildShellUpdateState(derivedStatus, version, next, isSameAsPrev ? prev : undefined);
+        });
       } else if (next.status === "up-to-date" || next.status === "unavailable") {
         setUpdateState(null);
         lastUpdateNotifKeyRef.current = null;
@@ -816,7 +904,9 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
       .catch((error) => {
         const rawMessage = error instanceof Error ? error.message : String(error);
         setUpdateState((prev) =>
-          prev && prev.downloadState !== "error"
+          prev &&
+          prev.downloadState === "downloading" &&
+          (!activeVersion || prev.version === activeVersion)
             ? { ...prev, downloadState: "error", downloadError: rawMessage }
             : prev,
         );
@@ -825,6 +915,7 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
 
   const handleInstallAndRestartUpdate = useCallback(() => {
     if (!bridge) return;
+    const activeVersion = updateStateRef.current?.version;
     setUpdateState((prev) =>
       prev && prev.downloadState === "verified" && prev.installState !== "installing"
         ? { ...prev, installState: "installing", installError: undefined }
@@ -835,7 +926,9 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
       .catch((error) => {
         const rawMessage = error instanceof Error ? error.message : String(error);
         setUpdateState((prev) =>
-          prev && prev.installState !== "error"
+          prev &&
+          prev.installState === "installing" &&
+          (!activeVersion || prev.version === activeVersion)
             ? { ...prev, installState: "error", installError: rawMessage }
             : prev,
         );

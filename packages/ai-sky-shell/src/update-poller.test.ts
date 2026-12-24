@@ -111,6 +111,22 @@ function setEnv(t: TestContext, key: string, value?: string) {
   t.after(() => apply(before));
 }
 
+test("DesktopUpdatePoller skips while a download is active before its progress is visible", async t => {
+  let active = true;
+  const checkForUpdates = t.mock.fn(async () => {});
+  const service = {
+    getState: () => ({ status: "update-available", downloadState: "idle" }) as const,
+    isDownloadInFlight: () => active,
+    checkForUpdates,
+  };
+  const poller = new DesktopUpdatePoller({ service });
+  assert.equal(await poller.pollOnce(), false);
+  assert.equal(checkForUpdates.mock.callCount(), 0);
+  active = false;
+  assert.equal(await poller.pollOnce(), true);
+  assert.equal(checkForUpdates.mock.callCount(), 1);
+});
+
 test("DesktopUpdatePoller runs async initial check, polls every 20 minutes, skips while busy, wakes on powerMonitor, and disposes cleanly", async () => {
   assert.equal(UPDATE_POLL_INTERVAL_MS, 20 * 60 * 1000);
   const clock = new VirtualClock();

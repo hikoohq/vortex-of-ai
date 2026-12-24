@@ -24,8 +24,8 @@ function isHttpLink(href: string): boolean {
   return /^https?:/i.test(href);
 }
 
-/** Leading text that is already on screen and final, with the number of nodes it produced. */
-const NOTHING_SETTLED = { text: "", nodes: 0 };
+/** Leading text that is already on screen and final, with the full normalized source and settled node count. */
+const NOTHING_SETTLED = { fullText: "", text: "", nodes: 0 };
 
 export const MarkdownContent = memo(function MarkdownContent({
   text,
@@ -71,7 +71,8 @@ export const MarkdownContent = memo(function MarkdownContent({
     const el = hostRef.current;
     if (!el) return;
     const source = normalizeMarkdownText(text);
-    const settled = source.startsWith(settledRef.current.text) ? settledRef.current : NOTHING_SETTLED;
+    const prev = settledRef.current;
+    const settled = prev.nodes > 0 && source.startsWith(prev.fullText) ? prev : NOTHING_SETTLED;
     const tail = renderMarkdownTail(source.slice(settled.text.length), {
       docLinks: hasDocLink,
       fileLinks: hasFileLink,
@@ -79,6 +80,7 @@ export const MarkdownContent = memo(function MarkdownContent({
     });
     patchChildren(el, settled.nodes, Array.from(tail.fragment.childNodes));
     settledRef.current = {
+      fullText: source,
       text: source.slice(0, settled.text.length + tail.settledChars),
       nodes: settled.nodes + tail.settledNodes,
     };

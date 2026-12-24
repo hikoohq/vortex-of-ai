@@ -181,18 +181,17 @@ export class QuotaStore {
     if (auto || !flight.auto) return flight.result;
 
     const generation = this.scopeGeneration(scope, scopeId, bucket);
-    return flight.manualResult ??= flight.result.then(async result => {
+    return flight.manualResult ??= flight.result.then(result => {
       if (!flight.completed || this.scopeGeneration(scope, scopeId, bucket) !== generation) return { snapshot: null };
       if (isSuccessfulQuotaRead(result.observation)) {
         const latest = this.latestObservation(id);
-        if (latest && latest.checkedAt === result.observation!.checkedAt && this.lastEmittedSnapshot.get(id) !== latest) {
+        if (latest && this.lastEmittedSnapshot.get(id) !== latest) {
           this.emitPersisted(scope, scopeId, latest);
         }
-        return result;
+        return { snapshot: this.get(scope, scopeId, bucket), observation: latest ?? result.observation };
       }
       // The automatic flight is closed before its manual waiters start a shared retry.
-      const manual = await this.refresh(scope, scopeId, read, bucket);
-      return manual.observation ? manual : { snapshot: null };
+      return this.refresh(scope, scopeId, read, bucket);
     });
   }
 
@@ -209,30 +208,25 @@ export class QuotaStore {
     const current = () => this.flights.get(id) === flight;
     const flight: QuotaFlight = { started: false, requests: 0, result: Promise.resolve().then(async () => {
       try {
-        let observation: UnifiedQuotaSnapshot | undefined;
         flight.started = true;
+        const before = this.latestObservation(id);
         if (current() && flight.observation) this.record(scope, scopeId, flight.observation);
         if (current() && flight.read) {
-          const before = this.latestObservation(id);
           const update = await flight.read(current, this.scopeGeneration(scope, scopeId, bucket));
           if (update && current()) {
-            const latest = this.latestObservation(id);
-            if (latest === before) {
-              const { bucket: _reportedBucket, ...report } = update;
-              this.record(scope, scopeId, { ...report, ...(bucket && { bucket }) }, { forceEmit: !flight.auto });
-              const after = this.latestObservation(id);
-              if (current() && after !== before) observation = after;
-            } else if (!flight.auto && latest && isSuccessfulQuotaRead(latest) &&
-              (!before || Date.parse(latest.checkedAt) > Date.parse(before.checkedAt))) {
-              if (this.lastEmittedSnapshot.get(id) !== latest) {
-                this.emitPersisted(scope, scopeId, latest);
-              }
-              observation = latest;
-            }
+            const { bucket: _reportedBucket, ...report } = update;
+            this.record(scope, scopeId, { ...report, ...(bucket && { bucket }) }, { forceEmit: !flight.auto });
           }
         }
+        const after = current() ? this.latestObservation(id) : undefined;
+        const observation = after && after !== before && (!before || Date.parse(after.checkedAt) >= Date.parse(before.checkedAt))
+          ? after : undefined;
+        if (flight.read && !flight.auto && observation && isSuccessfulQuotaRead(observation) &&
+            this.lastEmittedSnapshot.get(id) !== observation) {
+          this.emitPersisted(scope, scopeId, observation);
+        }
         flight.completed = current();
-        return { snapshot: this.get(scope, scopeId, bucket), observation };
+        return { snapshot: this.get(scope, scopeId, bucket), observation: flight.completed ? observation : undefined };
       } finally {
         if (current()) this.flights.delete(id);
       }
@@ -255,8 +249,14 @@ export class QuotaStore {
       !base.errorKind && !base.stale && !isRuntimeQuotaCooldown(base)) {
       snapshot = mergeWindowUpdate(snapshot, base, updatedWindowBucket, this.now());
     }
-    if (isDeepStrictEqual(previous, snapshot))
+    if (previous && isDeepStrictEqual(previous, snapshot)) {
+      const emitted = this.lastEmittedSnapshot.get(id);
+      if (options?.forceEmit && isSuccessfulQuotaRead(previous) &&
+          (!emitted || Date.parse(previous.checkedAt) > Date.parse(emitted.checkedAt))) {
+        return this.emitPersisted(scope, scopeId, previous);
+      }
       return this.get(scope, scopeId, bucket);
+    }
     if (!this.setObservation(id, snapshot)) return this.get(scope, scopeId, bucket);
     if (previous && previous.checkedAt < snapshot.checkedAt && previous.accountFingerprint === snapshot.accountFingerprint &&
       isSuccessfulQuotaRead(previous) && isSuccessfulQuotaRead(snapshot)) this.emitTransitions(previous, snapshot);

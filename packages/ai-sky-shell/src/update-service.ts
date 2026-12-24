@@ -1,11 +1,13 @@
 import { execFile } from "node:child_process";
 import { createHash, randomBytes, verify as cryptoVerify } from "node:crypto";
-import { constants as fsConstants, createWriteStream } from "node:fs";
+import { constants as fsConstants, createWriteStream, renameSync } from "node:fs";
 import { access, chmod, lstat, mkdir, mkdtemp, open, readdir, readFile, realpath, rename, rm, rmdir, writeFile } from "node:fs/promises";
 import { request as httpRequest, type IncomingMessage } from "node:http";
 import { request as httpsRequest } from "node:https";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
+import { Transform } from "node:stream";
+import { pipeline } from "node:stream/promises";
 import { promisify } from "node:util";
 import { failedPrecondition, invalidArgument, isVortexError, unavailable, type NetworkEgressEndpoint } from "@hikoo-core/ai-law-contracts";
 import { isLiteralLoopbackHost, resolveHikooHome } from "@hikoo-core/ai-scroll-spec";
@@ -74,6 +76,7 @@ export interface DesktopUpdateState {
 }
 
 type DesktopInstallResult = { started: true; mode: "auto-install" | "installer"; path: string };
+type ActiveDownload = { id: number; target: LatestReleaseInfo; abort: AbortController; promise: Promise<DesktopUpdateState> };
 
 export interface DesktopUpdateServiceOptions {
   currentVersion: string;
@@ -255,13 +258,23 @@ function safeDownloadFilename(url: URL, version: string, osName: string, arch: s
   return `Hikoo-${version}-${osName}-${arch}.${ext}`;
 }
 
+function isChannelCompatible(selectedChannel: UpdateChannel, releaseChannel: UpdateChannel): boolean {
+  return selectedChannel === releaseChannel || (selectedChannel === "beta" && releaseChannel === "stable");
+}
+
+function isSameRelease(a: LatestReleaseInfo | undefined, b: LatestReleaseInfo): boolean {
+  return a !== undefined && a.version === b.version && a.channel === b.channel && a.sha256.toLowerCase() === b.sha256.toLowerCase();
+}
+
 async function requestUpdate(
   url: URL,
   headers: Record<string, string>,
   timeoutMs: number,
   timeoutMessage: string,
+  signal: AbortSignal,
   endpoint?: DesktopUpdateServiceOptions["egressEndpoint"],
 ): Promise<IncomingMessage> {
+  signal.throwIfAborted();
   const loopback = isLiteralLoopbackHost(url.hostname);
   const route = loopback ? undefined : await endpoint?.().catch(error => {
     const detail = isVortexError(error) ? error.details?.code : undefined;
@@ -273,13 +286,14 @@ async function requestUpdate(
   });
   const proxy = (loopback || route?.mode === "direct") ? undefined
     : route ? { mode: "custom" as const, url: route.url } : await systemProxyFor(url);
-  const socket = proxy?.url ? (await openProxyConnection(url, proxy, timeoutMs)).socket : undefined;
+  const socket = proxy?.url ? (await openProxyConnection(url, proxy, timeoutMs, signal)).socket : undefined;
   const client = url.protocol === "https:" ? httpsRequest : httpRequest;
   try {
+    signal.throwIfAborted();
     return await new Promise((resolve, reject) => {
       const req = client(url, {
         ...(socket ? { createConnection: () => socket } : { agent: false }),
-        method: "GET", headers, timeout: timeoutMs, rejectUnauthorized: true,
+        method: "GET", headers, timeout: timeoutMs, rejectUnauthorized: true, signal,
       }, resolve);
       req.once("timeout", () => req.destroy(unavailable(timeoutMessage)));
       req.once("error", reject);
@@ -291,8 +305,12 @@ async function requestUpdate(
   }
 }
 
-async function fetchJson(url: URL, headers: Record<string, string>, endpoint?: DesktopUpdateServiceOptions["egressEndpoint"]) {
-  const res = await requestUpdate(url, { Accept: "application/json", ...headers }, 15_000, "Checking for updates timed out.", endpoint);
+async function fetchJson(url: URL, headers: Record<string, string>, signal: AbortSignal, endpoint?: DesktopUpdateServiceOptions["egressEndpoint"]) {
+  const res = await requestUpdate(url, { Accept: "application/json", ...headers }, 15_000, "Checking for updates timed out.", signal, endpoint);
+  if (res.statusCode === 404) {
+    res.destroy();
+    return { status: 404, body: null, headers: res.headers };
+  }
   const chunks: Buffer[] = [];
   let total = 0;
   for await (const chunk of res as AsyncIterable<Buffer>) {
@@ -315,6 +333,7 @@ async function openStreamWithRedirects(
   url: URL,
   allowLoopbackHttp: boolean,
   headers: Record<string, string>,
+  signal: AbortSignal,
   endpoint?: DesktopUpdateServiceOptions["egressEndpoint"],
   sameOrigin?: { origin: string; headers: Record<string, string> },
 ): Promise<IncomingMessage> {
@@ -323,7 +342,7 @@ async function openStreamWithRedirects(
     const hopHeaders = sameOrigin && !crossedOrigin && url.origin === sameOrigin.origin
       ? { ...headers, ...sameOrigin.headers }
       : headers;
-    const res = await requestUpdate(url, hopHeaders, 30_000, "Update download timed out.", endpoint);
+    const res = await requestUpdate(url, hopHeaders, 30_000, "Update download timed out.", signal, endpoint);
     const code = res.statusCode ?? 0;
     if (code >= 300 && code < 400 && res.headers.location) {
       res.resume();
@@ -515,8 +534,9 @@ export class DesktopUpdateService {
   private verifiedRelease?: LatestReleaseInfo;
   private clientKey?: string;
   private clientKeyInFlight?: Promise<string>;
-  private checkInFlight?: Promise<DesktopUpdateState>;
-  private downloadInFlight?: Promise<DesktopUpdateState>;
+  private checkInFlight?: { abort: AbortController; promise: Promise<DesktopUpdateState> };
+  private activeDownload?: ActiveDownload;
+  private nextDownloadId = 0;
   private installInFlight?: Promise<DesktopInstallResult>;
 
   constructor(options: DesktopUpdateServiceOptions) {
@@ -540,9 +560,11 @@ export class DesktopUpdateService {
     this.showItemInFolderFn = options.showItemInFolder;
     this.installAndRestartFn = options.installAndRestart;
     this.quitForInstaller = options.quitForInstaller;
+    if (options.channel !== undefined && options.channel !== "stable" && options.channel !== "beta") {
+      throw invalidArgument("Update channel must be stable or beta.");
+    }
     const envChannel = process.env.HIKOO_UPDATE_CHANNEL;
-    const channel: UpdateChannel = options.channel ?? (envChannel === "beta" || envChannel === "stable" ? envChannel
-      : SEMVER_RE.exec(currentVersion)?.[4] ? "beta" : "stable");
+    const channel: UpdateChannel = options.channel ?? (envChannel === "beta" ? "beta" : "stable");
     const osName = mapReleasePlatform(options.platform);
     const arch = mapReleaseArch(options.arch);
     this.state = {
@@ -573,6 +595,10 @@ export class DesktopUpdateService {
     return Boolean(this.checkInFlight);
   }
 
+  isDownloadInFlight(): boolean {
+    return Boolean(this.activeDownload);
+  }
+
   private async ensureClientKey(): Promise<string> {
     if (this.clientKey) return this.clientKey;
     if (!this.clientKeyInFlight) {
@@ -595,35 +621,51 @@ export class DesktopUpdateService {
     return snapshot;
   }
 
-  async checkForUpdates(options?: { channel?: UpdateChannel }): Promise<DesktopUpdateState> {
-    if (this.installInFlight) return this.getState();
-    if (options?.channel && options.channel !== this.state.channel) {
-      if (options.channel !== "stable" && options.channel !== "beta") {
-        throw invalidArgument("Update channel must be stable or beta.");
-      }
-      this.updateState({
-        channel: options.channel,
-        downloadPageUrl: `${this.state.origin}/download?channel=${options.channel}`,
-        downloadState: "idle",
-        downloadedBytes: 0,
-        totalBytes: 0,
-        downloadedPath: undefined,
-        verifiedSha256: undefined,
-        downloadError: undefined,
-      });
-    }
-    if (this.checkInFlight) return this.checkInFlight;
-    this.checkInFlight = this.runCheck().finally(() => {
-      this.checkInFlight = undefined;
-    });
-    return this.checkInFlight;
+  private abortActiveDownload(): void {
+    const download = this.activeDownload;
+    this.activeDownload = undefined;
+    download?.abort.abort();
   }
 
-  private async runCheck(): Promise<DesktopUpdateState> {
-    this.updateState({ status: "checking", error: undefined });
+  private resetDownload(totalBytes = 0): Partial<DesktopUpdateState> {
+    this.abortActiveDownload();
+    this.verifiedRelease = undefined;
+    return {
+      downloadState: "idle", downloadedBytes: 0, totalBytes,
+      downloadedPath: undefined, verifiedSha256: undefined, downloadError: undefined,
+    };
+  }
+
+  async checkForUpdates(options?: { channel?: UpdateChannel }): Promise<DesktopUpdateState> {
+    if (this.installInFlight) return this.getState();
+    const channel = options?.channel ?? this.state.channel;
+    if (channel !== "stable" && channel !== "beta") {
+      throw invalidArgument("Update channel must be stable or beta.");
+    }
+    const channelChanged = channel !== this.state.channel;
+    if (this.checkInFlight && !channelChanged) return this.checkInFlight.promise;
+    this.checkInFlight?.abort.abort();
+    const abort = new AbortController();
+    const promise = Promise.resolve().then(() => this.runCheck(channel, abort.signal)).finally(() => {
+      if (this.checkInFlight?.abort === abort) this.checkInFlight = undefined;
+    });
+    this.checkInFlight = { abort, promise };
+    this.updateState({
+      status: "checking", error: undefined,
+      ...(channelChanged && {
+        ...this.resetDownload(), channel,
+        latest: undefined, minSupportedVersion: undefined,
+        downloadPageUrl: `${this.state.origin}/download?channel=${channel}`,
+      }),
+    });
+    return promise;
+  }
+
+  private async runCheck(requestedChannel: UpdateChannel, signal: AbortSignal): Promise<DesktopUpdateState> {
+    if (signal.aborted) return this.getState();
     const url = new URL("/api/releases/latest", this.state.origin);
     url.searchParams.set("app_code", this.state.appCode);
-    url.searchParams.set("channel", this.state.channel);
+    url.searchParams.set("channel", requestedChannel);
     url.searchParams.set("os", this.state.os);
     url.searchParams.set("arch", this.state.arch);
     url.searchParams.set("client_version", this.state.currentVersion);
@@ -631,20 +673,23 @@ export class DesktopUpdateService {
     try {
       const clientKey = await this.ensureClientKey();
       url.searchParams.set("client_key", clientKey);
-      const res = await fetchJson(
-        url,
-        {
-          "X-Hikoo-Client-Version": this.state.currentVersion,
-          "X-Hikoo-Client-Key": clientKey,
-        },
-        this.egressEndpoint,
-      );
+      const headers = { "X-Hikoo-Client-Version": this.state.currentVersion, "X-Hikoo-Client-Key": clientKey };
+      let queryChannel = requestedChannel;
+      let res = await fetchJson(url, headers, signal, this.egressEndpoint);
+      if (queryChannel === "beta" && res.status === 404) {
+        queryChannel = "stable";
+        url.searchParams.set("channel", queryChannel);
+        res = await fetchJson(url, headers, signal, this.egressEndpoint);
+      }
+      signal.throwIfAborted();
       const checkedAt = new Date().toISOString();
       if (res.status === 404) {
         return this.updateState({
+          ...this.resetDownload(),
           status: "unavailable",
           latest: undefined,
           minSupportedVersion: undefined,
+          downloadPageUrl: `${this.state.origin}/download?channel=${requestedChannel}`,
           checkedAt,
           error: undefined,
         });
@@ -656,6 +701,10 @@ export class DesktopUpdateService {
         return this.updateState({ status: "error", checkedAt, error: msg });
       }
       const raw = res.body as Record<string, unknown>;
+      const releaseChannel = raw.channel === undefined ? "stable" : raw.channel;
+      if (releaseChannel !== queryChannel) {
+        return this.updateState({ status: "error", checkedAt, error: "Release metadata does not match the requested update channel." });
+      }
       const version = typeof raw.version === "string" ? raw.version.trim() : "";
       const downloadUrlRaw = typeof raw.download_url === "string" ? raw.download_url.trim() : "";
       const sha256 = typeof raw.sha256 === "string" ? raw.sha256.trim().toLowerCase() : "";
@@ -689,7 +738,7 @@ export class DesktopUpdateService {
       const latest: LatestReleaseInfo = {
         id: typeof raw.id === "string" ? raw.id : "",
         appCode: typeof raw.app_code === "string" ? raw.app_code : this.state.appCode,
-        channel: raw.channel === "beta" ? "beta" : "stable",
+        channel: queryChannel,
         version,
         os: typeof raw.os === "string" ? raw.os : this.state.os,
         arch: typeof raw.arch === "string" ? raw.arch : this.state.arch,
@@ -709,25 +758,21 @@ export class DesktopUpdateService {
       const updateAvailable = raw.update_available === true ||
         compareSemver(this.state.currentVersion, latest.version) < 0;
 
-      const sameVerifiedArtifact = this.state.downloadState === "verified" && this.state.verifiedSha256 === latest.sha256;
+      const hasUpdate = updateRequired || updateAvailable;
+      const sameActiveDownload = isSameRelease(this.activeDownload?.target, latest) &&
+        isChannelCompatible(this.state.channel, latest.channel);
+      const preserveDownload = hasUpdate && (sameActiveDownload || this.getVerifiedInstaller(latest));
       return this.updateState({
         status: updateRequired ? "update-required" : updateAvailable ? "update-available" : "up-to-date",
         latest,
+        downloadPageUrl: `${this.state.origin}/download?channel=${latest.channel}`,
         minSupportedVersion,
         checkedAt,
         error: undefined,
-        ...(sameVerifiedArtifact
-          ? {}
-          : {
-              downloadState: "idle",
-              downloadedBytes: 0,
-              totalBytes: latest.fileSize ?? 0,
-              downloadedPath: undefined,
-              verifiedSha256: undefined,
-              downloadError: undefined,
-            }),
+        ...(!preserveDownload && this.resetDownload(hasUpdate ? latest.fileSize : undefined)),
       });
     } catch (error) {
+      if (signal.aborted) return this.getState();
       return this.updateState({
         status: "error",
         checkedAt: new Date().toISOString(),
@@ -738,133 +783,112 @@ export class DesktopUpdateService {
 
   async downloadVerifiedUpdate(): Promise<DesktopUpdateState> {
     if (this.installInFlight) return this.getState();
-    if (this.downloadInFlight) return this.downloadInFlight;
-    const latest = this.state.latest;
-    if (!latest) throw failedPrecondition("Check for updates before downloading an installer.");
-    if (this.state.downloadState === "verified" && this.state.verifiedSha256 === latest.sha256 && this.state.downloadedPath) {
-      return this.getState();
+    while (this.checkInFlight) {
+      await this.checkInFlight.promise;
+      if (this.installInFlight) return this.getState();
     }
-    this.downloadInFlight = this.runDownload(latest).finally(() => {
-      this.downloadInFlight = undefined;
+    const latest = this.state.latest;
+    if (this.activeDownload) {
+      if (latest && isSameRelease(this.activeDownload.target, latest) && isChannelCompatible(this.state.channel, latest.channel)) {
+        return this.activeDownload.promise;
+      }
+      this.abortActiveDownload();
+    }
+    if (!latest || !isChannelCompatible(this.state.channel, latest.channel) || compareSemver(this.state.currentVersion, latest.version) >= 0) {
+      throw failedPrecondition("Check for an available update before downloading an installer.");
+    }
+    if (this.getVerifiedInstaller(latest)) return this.getState();
+
+    const reset = this.resetDownload(latest.fileSize);
+    const abort = new AbortController();
+    const id = ++this.nextDownloadId;
+    const promise = Promise.resolve().then(() => this.runDownload(id, latest, abort.signal)).finally(() => {
+      if (this.activeDownload?.id === id) this.activeDownload = undefined;
     });
-    return this.downloadInFlight;
+    this.activeDownload = { id, target: latest, abort, promise };
+    this.updateState({ ...reset, downloadState: "downloading" });
+    return promise;
   }
 
-  private async runDownload(latest: LatestReleaseInfo): Promise<DesktopUpdateState> {
-    const url = validateReleaseUrl(latest.downloadUrl, this.allowLoopbackHttp);
-    const filename = safeDownloadFilename(url, latest.version, latest.os, latest.arch);
-    const targetDir = join(this.downloadsDir, "hikoo-updates");
-    await mkdir(targetDir, { recursive: true, mode: 0o700 });
-    const finalPath = join(targetDir, filename);
-    // Keep the real installer extension so native verification selects the proper OS format.
-    const stagingDir = await mkdtemp(join(targetDir, ".download-"));
-    const partPath = join(stagingDir, filename);
-
-    this.updateState({
-      downloadState: "downloading",
-      downloadedBytes: 0,
-      totalBytes: latest.fileSize ?? 0,
-      downloadedPath: undefined,
-      verifiedSha256: undefined,
-      downloadError: undefined,
-    });
-
+  private async runDownload(id: number, target: LatestReleaseInfo, signal: AbortSignal): Promise<DesktopUpdateState> {
+    const assertCurrent = () => {
+      if (signal.aborted || this.activeDownload?.id !== id || !isSameRelease(this.state.latest, target) ||
+          !isChannelCompatible(this.state.channel, target.channel)) {
+        throw failedPrecondition("更新版本或渠道已变更，旧安装包下载已中止。");
+      }
+    };
+    let stagingDir: string | undefined;
+    let downloadedBytes = 0;
+    let totalBytes = target.fileSize ?? 0;
     try {
+      assertCurrent();
+      const url = validateReleaseUrl(target.downloadUrl, this.allowLoopbackHttp);
+      const filename = safeDownloadFilename(url, target.version, target.os, target.arch);
+      const targetDir = join(this.downloadsDir, "hikoo-updates");
+      await mkdir(targetDir, { recursive: true, mode: 0o700 });
+      signal.throwIfAborted();
+      const finalPath = join(targetDir, filename);
+      // Keep the real installer extension so native verification selects the proper OS format.
+      stagingDir = await mkdtemp(join(targetDir, ".download-"));
+      const partPath = join(stagingDir, filename);
+      signal.throwIfAborted();
       const clientKey = await this.ensureClientKey();
       const stream = await openStreamWithRedirects(
         url,
         this.allowLoopbackHttp,
         { "X-Hikoo-Client-Version": this.state.currentVersion },
+        signal,
         this.egressEndpoint,
         { origin: this.state.origin, headers: { "X-Hikoo-Client-Key": clientKey } },
       );
       const contentLen = Number.parseInt(String(stream.headers["content-length"] ?? "0"), 10);
-      const totalBytes = Number.isFinite(contentLen) && contentLen > 0 ? contentLen : (latest.fileSize ?? 0);
+      if (Number.isFinite(contentLen) && contentLen > 0) totalBytes = contentLen;
       const hash = createHash("sha256");
-      const out = createWriteStream(partPath, { mode: 0o600 });
-      let downloadedBytes = 0;
       let lastEmit = 0;
-
-      await new Promise<void>((resolvePromise, reject) => {
-        const fail = (err: unknown) => {
-          stream.destroy();
-          out.destroy();
-          reject(err);
-        };
-        stream.on("data", (chunk: Buffer) => {
+      const progress = new Transform({
+        transform: (chunk: Buffer, _encoding, callback) => {
           downloadedBytes += chunk.length;
           if (downloadedBytes > MAX_DOWNLOAD_BYTES) {
-            fail(unavailable("Update installer exceeded the maximum supported download size."));
+            callback(unavailable("Update installer exceeded the maximum supported download size."));
             return;
           }
           hash.update(chunk);
-          if (!out.write(chunk)) {
-            stream.pause();
-            out.once("drain", () => stream.resume());
-          }
           const now = Date.now();
-          if (now - lastEmit >= 150) {
+          if (!signal.aborted && now - lastEmit >= 150) {
             lastEmit = now;
             this.updateState({ downloadedBytes, totalBytes });
           }
-        });
-        stream.once("error", fail);
-        out.once("error", fail);
-        stream.once("end", () => out.end());
-        out.once("finish", () => resolvePromise());
+          callback(null, chunk);
+        },
       });
+      await pipeline(stream, progress, createWriteStream(partPath, { mode: 0o600 }), { signal });
 
-      const actualSha256 = hash.digest("hex").toLowerCase();
-      if (actualSha256 !== latest.sha256.toLowerCase()) {
-        await rm(partPath, { force: true });
-        const err = failedPrecondition(
-          `Downloaded installer failed SHA-256 verification (expected ${latest.sha256.slice(0, 12)}…, got ${actualSha256.slice(0, 12)}…).`,
+      const actualSha256 = hash.digest("hex");
+      if (actualSha256 !== target.sha256.toLowerCase()) {
+        throw failedPrecondition(
+          `Downloaded installer failed SHA-256 verification (expected ${target.sha256.slice(0, 12)}…, got ${actualSha256.slice(0, 12)}…).`,
         );
-        this.updateState({
-          downloadState: "error",
-          downloadedBytes,
-          totalBytes,
-          downloadError: err.message,
-        });
-        throw err;
       }
 
-      if (this.requireSignature) {
-        if (!this.releasePublicKeyPem || !verifyReleaseEd25519Signature(latest, actualSha256, this.releasePublicKeyPem)) {
-          await rm(partPath, { force: true });
-          const err = failedPrecondition(
-            "Downloaded installer failed Ed25519 release signature verification.",
-          );
-          this.updateState({
-            downloadState: "error",
-            downloadedBytes,
-            totalBytes,
-            downloadError: err.message,
-          });
-          throw err;
-        }
+      if (this.requireSignature && (!this.releasePublicKeyPem || !verifyReleaseEd25519Signature(target, actualSha256, this.releasePublicKeyPem))) {
+        throw failedPrecondition("Downloaded installer failed Ed25519 release signature verification.");
       }
 
       if (this.verifyOsSignatureFn) {
         try {
           await this.verifyOsSignatureFn(partPath, this.platform);
         } catch (sigErr) {
-          await rm(partPath, { force: true });
           const detail = sigErr instanceof Error ? sigErr.message : String(sigErr);
-          const err = failedPrecondition(`Downloaded installer failed OS code-signature verification: ${detail}`);
-          this.updateState({
-            downloadState: "error",
-            downloadedBytes,
-            totalBytes,
-            downloadError: err.message,
-          });
-          throw err;
+          throw failedPrecondition(`Downloaded installer failed OS code-signature verification: ${detail}`);
         }
       }
 
-      await rename(partPath, finalPath);
-      this.verifiedRelease = latest;
-      return this.updateState({
+      assertCurrent();
+      // Publish the file and its state together, even when releases reuse an installer filename.
+      renameSync(partPath, finalPath);
+      this.verifiedRelease = target;
+      this.activeDownload = undefined;
+      this.updateState({
         downloadState: "verified",
         downloadedBytes,
         totalBytes: totalBytes || downloadedBytes,
@@ -873,37 +897,60 @@ export class DesktopUpdateService {
         downloadError: undefined,
       });
     } catch (error) {
-      await rm(partPath, { force: true }).catch(() => {});
+      assertCurrent();
+      this.activeDownload = undefined;
       const message = error instanceof Error ? error.message : String(error);
-      if (this.state.downloadState !== "error") {
-        this.updateState({ downloadState: "error", downloadError: message });
-      }
+      this.updateState({ downloadState: "error", downloadedBytes, totalBytes, downloadError: message });
       throw error;
     } finally {
-      await rm(stagingDir, { recursive: true, force: true }).catch(() => {});
+      if (stagingDir) await rm(stagingDir, { recursive: true, force: true }).catch(() => {});
     }
+    return this.getState();
+  }
+
+  private getVerifiedInstaller(latest = this.state.latest) {
+    const { downloadedPath: path, downloadState, verifiedSha256, channel, currentVersion } = this.state;
+    const release = this.verifiedRelease;
+    if (downloadState !== "verified" || !path || !verifiedSha256 || !release || !latest || !isSameRelease(release, latest) ||
+        verifiedSha256.toLowerCase() !== latest.sha256.toLowerCase() || !isChannelCompatible(channel, release.channel) ||
+        compareSemver(currentVersion, release.version) >= 0) return undefined;
+    return { path, release, sha256: verifiedSha256.toLowerCase() };
   }
 
   async installAndRestart(): Promise<DesktopInstallResult> {
     if (this.installInFlight) return this.installInFlight;
-    const { downloadedPath: path, downloadState, verifiedSha256 } = this.state;
-    const release = this.verifiedRelease;
-    if (downloadState !== "verified" || !path || !verifiedSha256 || !release)
+    const installer = this.getVerifiedInstaller();
+    if (!installer) {
+      if (this.state.downloadState === "verified" || this.verifiedRelease) {
+        this.updateState(this.resetDownload(this.state.latest?.fileSize));
+      }
       throw failedPrecondition("请先下载并验证更新安装包。");
+    }
+    const { path, release, sha256 } = installer;
+    const assertInstallerCurrent = () => {
+      const current = this.getVerifiedInstaller();
+      if (current?.path !== path || current.sha256 !== sha256 || !isSameRelease(current.release, release)) {
+        this.updateState(this.resetDownload(this.state.latest?.fileSize));
+        throw failedPrecondition("更新版本或渠道已变更，请重新下载安装包。");
+      }
+    };
     const installing = Promise.resolve().then(async (): Promise<DesktopInstallResult> => {
       this.updateState({ installState: "installing", installError: undefined });
-      if (compareSemver(this.state.currentVersion, release.version) >= 0)
-        throw failedPrecondition("更新安装包的版本必须高于当前应用版本。");
+      assertInstallerCurrent();
       try {
-        await this.verifyCachedInstaller(path, verifiedSha256);
+        await this.verifyCachedInstaller(path, sha256);
       } catch {
+        assertInstallerCurrent();
         const error = failedPrecondition("更新安装包校验失败，请重新下载。");
         this.updateState({ downloadState: "error", downloadedPath: undefined, verifiedSha256: undefined, downloadError: error.message });
         this.verifiedRelease = undefined;
         throw error;
       }
-      if (this.installAndRestartFn && await this.installAndRestartFn(path, release) !== false)
-        return { started: true, mode: "auto-install", path };
+      if (this.installAndRestartFn) {
+        assertInstallerCurrent();
+        if (await this.installAndRestartFn(path, release) !== false) return { started: true, mode: "auto-install", path };
+      }
+      assertInstallerCurrent();
       await this.openInstaller(path);
       await this.quitForInstaller?.();
       return { started: true, mode: "installer", path };
@@ -931,8 +978,8 @@ export class DesktopUpdateService {
   }
 
   async openDownloadedUpdate(): Promise<{ opened: true; path: string }> {
-    const filePath = this.state.downloadedPath;
-    if (this.state.downloadState !== "verified" || !filePath) {
+    const filePath = this.getVerifiedInstaller()?.path;
+    if (!filePath) {
       throw failedPrecondition("No SHA-256 verified update installer is ready to open.");
     }
     await this.openInstaller(filePath);
@@ -946,8 +993,8 @@ export class DesktopUpdateService {
   }
 
   revealDownloadedUpdate(): { revealed: true; path: string } {
-    const filePath = this.state.downloadedPath;
-    if (this.state.downloadState !== "verified" || !filePath) {
+    const filePath = this.getVerifiedInstaller()?.path;
+    if (!filePath) {
       throw failedPrecondition("No SHA-256 verified update installer is available.");
     }
     if (!this.showItemInFolderFn) throw unavailable("Revealing local files is unavailable in this environment.");
