@@ -537,6 +537,26 @@ test("market delegation binds one item type to a visible business bookmark or th
   await assert.rejects(harnessHost.invoke("market.preview", channel), { code: "FORBIDDEN" });
 });
 
+test("both inventory routes use the in-memory locale before preferences have been saved", async t => {
+  const f = await fixture(t, { withEvaluationOverlays: true }), prefs = join(f.root, "ui-preferences.json");
+  const preferences = new PreferencesStore({ filePath: prefs, defaults: { locale: "en" } });
+  const inventory = t.mock.fn(async (_locale?: string): Promise<PluginInventory> => ({
+    officialKeyConfigured: false, platformTarget: "any", plugins: [], trustedPublishers: [],
+  }));
+  f.throne.getPluginInventory = inventory;
+  const shell = await launchSkyShell({ entry, electron: f.electron, throne: f.throne, preferences,
+    userDataDir: f.root, staticRootDir: join(f.root, "ui") });
+  t.after(() => shell.close());
+  const market = await f.mount(shell, MARKET_PLUGIN_ID);
+  await assert.rejects(readFile(prefs), { code: "ENOENT" });
+  await market.invoke("throne.plugins.inventory", { locale: "zh-CN" });
+  const host = f.bridge(f.asWindow(shell.window));
+  const written = await f.mount(shell, "hikoo.as-ai-has-written");
+  await host.invoke("shell.setBookmarkPage", { pageId: "written-secretary" });
+  await written.invoke("market.plugin.inventory", { expectedType: "channel", locale: "zh-CN" });
+  assert.deepEqual(inventory.mock.calls.map(call => call.arguments), [["en"], ["en"]]);
+});
+
 test("the Market center manages plugins in its visible view and scoped uninstall validates inventory", async t => {
   const f = await fixture(t, { withEvaluationOverlays: true });
   const adapter = "vortex.adapter.fixture", channel = "community.fixture.channel";

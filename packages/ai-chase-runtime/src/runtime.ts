@@ -352,6 +352,16 @@ export class ChaseRuntime {
     }
   }
 
+  hasActiveQuotaTurn(scope: "account" | "harness", scopeId: string, bucket?: string): boolean {
+    for (const [id, entry] of this.sessions) {
+      const quotaScope = entry.quotaScope;
+      if (!entry.sending || entry.sending.finished || quotaScope?.scope !== scope || quotaScope.scopeId !== scopeId) continue;
+      if (bucket === undefined || (scope === "harness" && this.sessionQuotaBucketMode(id) === "model-family" &&
+          (normalizeModelFamilyBucket(this.sessionModel(id)) ?? quotaScope.bucket) === bucket)) return true;
+    }
+    return false;
+  }
+
   async readActiveSessionQuota(scope: "account" | "harness", scopeId: string, bucket?: string,
     expectedFingerprint?: string): Promise<HarnessQuotaUpdate | null> {
     for (const [id, entry] of this.sessions) {

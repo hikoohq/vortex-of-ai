@@ -6,6 +6,25 @@ import { test } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import type { HarnessQuotaUpdate } from "@hikoo-core/ai-law-contracts";
 import { manualQuotaReader } from "./manual-quota.js";
+import { runProcess } from "./process.js";
+
+test("online authorization can run the quota command without forcing a manual refresh", async t => {
+  const root = await mkdtemp(join(tmpdir(), "manual-quota-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const run = t.mock.fn(runProcess);
+  const read = manualQuotaReader(["-e", "process.stdout.write('42')"], (stdout, checkedAt) => ({
+    state: "ok", source: "adapter-query", checkedAt, remaining: Number(stdout),
+  }), run);
+  const passive = { manual: false, entryPath: process.execPath };
+  const automatic = { ...passive, allowOnline: true };
+  const env = process.platform === "win32" ? { SystemRoot: process.env.SystemRoot } : {};
+  const cached = { state: "ok", source: "adapter-query", checkedAt: new Date().toISOString(), remaining: 75 } as const;
+  assert.equal(await read(passive, root, env, cached), cached);
+  assert.equal(await read({ ...automatic, entryPath: "relative" }, root, env, null), null);
+  assert.equal(run.mock.callCount(), 0);
+  assert.equal((await read(automatic, root, env, cached))?.remaining, 42);
+  assert.equal(run.mock.callCount(), 1);
+});
 
 test("manual quota coalesces by profile and generation only while the reader is running", async t => {
   const root = await mkdtemp(join(tmpdir(), "manual-quota-"));

@@ -147,7 +147,7 @@ export interface QuotaChangedEvent {
   scope: QuotaScopeKind;
   scopeId: string;
   bucket?: string;
-  snapshot: UnifiedQuotaSnapshot;
+  snapshot: UnifiedQuotaSnapshot | null;
 }
 
 export interface QuotaAlertDedupInput {

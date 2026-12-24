@@ -222,3 +222,54 @@ test("blocks raw English userFacing messages in zh-CN and localizes DEFAULT_WORK
   });
   assert.doesNotMatch(formatVortexError(localizedEn), /Select a directory/i);
 });
+
+test("localizes MARKET_CATALOG_* errors in en with error ref while keeping zh-CN copy intact", (t) => {
+  const previousLocale = i18n.get();
+  t.after(() => i18n.set(previousLocale));
+
+  const fetchErr = unavailable("市场目录拉取失败，请检查网络连接或目录源后重试。", {
+    code: "MARKET_CATALOG_FETCH_FAILED",
+    ref: "MK-2470",
+    userFacing: true,
+  });
+  const incompatibleErr = failedPrecondition("市场清单版本或字段格式与当前客户端不兼容，请升级 Hikoo 客户端后重试。", {
+    code: "MARKET_CATALOG_INCOMPATIBLE",
+    ref: "MK-2480",
+    userFacing: true,
+  });
+  const invalidErr = failedPrecondition("市场目录校验未通过（摘要异常），可能是目录版本不兼容或源目录异常，请刷新或升级 Hikoo 客户端后重试。", {
+    code: "MARKET_CATALOG_INVALID",
+    ref: "MK-2490",
+    userFacing: true,
+  });
+
+  i18n.set("en");
+  const enFetch = formatVortexError(fetchErr);
+  assert.match(enFetch, /Failed to fetch the market catalog/i);
+  assert.match(enFetch, /network connection or catalog source/i);
+  assert.match(enFetch, /\(error MK-2470\)/);
+  assert.doesNotMatch(enFetch, /[\u4e00-\u9fff]/);
+
+  const enIncompatible = formatVortexError(incompatibleErr);
+  assert.match(enIncompatible, /incompatible/i);
+  assert.match(enIncompatible, /Upgrade Hikoo/i);
+  assert.match(enIncompatible, /\(error MK-2480\)/);
+  assert.doesNotMatch(enIncompatible, /[\u4e00-\u9fff]/);
+
+  const enInvalid = formatVortexError(invalidErr);
+  assert.match(enInvalid, /verification failed/i);
+  assert.match(enInvalid, /Refresh or upgrade Hikoo/i);
+  assert.match(enInvalid, /\(error MK-2490\)/);
+  assert.doesNotMatch(enInvalid, /[\u4e00-\u9fff]/);
+
+  i18n.set("zh-CN");
+  assert.equal(formatVortexError(fetchErr), "市场目录拉取失败，请检查网络连接或目录源后重试。");
+  assert.equal(
+    formatVortexError(incompatibleErr),
+    "市场清单版本或字段格式与当前客户端不兼容，请升级 Hikoo 客户端后重试。",
+  );
+  assert.equal(
+    formatVortexError(invalidErr),
+    "市场目录校验未通过（摘要异常），可能是目录版本不兼容或源目录异常，请刷新或升级 Hikoo 客户端后重试。",
+  );
+});

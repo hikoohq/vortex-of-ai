@@ -112,7 +112,7 @@ function mergeWindowUpdate(
     ...(paidCreditsFallback && { paidCreditsFallback: true, message: message ?? previous.message }) };
 }
 
-export function isSuccessfulQuotaRead(snapshot?: UnifiedQuotaSnapshot): boolean {
+export function isSuccessfulQuotaRead(snapshot?: HarnessQuotaUpdate | null): boolean {
   return Boolean(snapshot && !snapshot.errorKind && !snapshot.stale &&
     snapshot.state !== "unknown" && snapshot.state !== "unsupported" && !isRuntimeQuotaCooldown(snapshot));
 }
@@ -220,7 +220,7 @@ export class QuotaStore {
     });
   }
 
-  private scopeGeneration(scope: Scope, scopeId: string, bucket?: string): number {
+  scopeGeneration(scope: Scope, scopeId: string, bucket?: string): number {
     return this.generations.get(key(scope, scopeId, bucket)) ?? this.generations.get(key(scope, scopeId)) ?? 0;
   }
 
@@ -348,11 +348,12 @@ export class QuotaStore {
       (expected === undefined || observed === expected);
   }
 
-  async setActiveFingerprint(scope: Scope, scopeId: string, fingerprint: string | null): Promise<void> {
+  async setActiveFingerprint(scope: Scope, scopeId: string, fingerprint: string | null | undefined): Promise<void> {
     const id = key(scope, scopeId);
     const previous = this.activeFingerprints.get(id);
     if (previous === fingerprint) return;
-    this.activeFingerprints.set(id, fingerprint);
+    if (fingerprint === undefined) this.activeFingerprints.delete(id);
+    else this.activeFingerprints.set(id, fingerprint);
     const outdated = [...this.items.values(), ...this.runtimeCooldowns.values()].some(snapshot =>
       snapshot.scope === scope && snapshot.scopeId === scopeId && snapshot.accountFingerprint !== fingerprint);
     if (previous !== undefined || outdated) await this.invalidateObservations(scope, scopeId);
@@ -371,12 +372,16 @@ export class QuotaStore {
     return snapshot && this.acceptsFingerprint(scope, scopeId, snapshot.accountFingerprint, expectedFingerprint) ? snapshot : null;
   }
 
-  invalidate(scope: Scope, scopeId: string, bucket?: string): Promise<void> {
-    if (bucket === undefined) this.activeFingerprints.delete(key(scope, scopeId));
-    return this.invalidateObservations(scope, scopeId, bucket);
+  invalidate(scope: Scope, scopeId: string, bucket?: string, options?: { loggedOut?: boolean; forceEmit?: boolean }): Promise<void> {
+    if (bucket === undefined) {
+      const id = key(scope, scopeId);
+      if (options?.loggedOut) this.activeFingerprints.set(id, null);
+      else this.activeFingerprints.delete(id);
+    }
+    return this.invalidateObservations(scope, scopeId, bucket, options?.forceEmit);
   }
 
-  private async invalidateObservations(scope: Scope, scopeId: string, bucket?: string): Promise<void> {
+  private async invalidateObservations(scope: Scope, scopeId: string, bucket?: string, forceEmit = false): Promise<void> {
     this.onInvalidate?.(scope, scopeId, bucket);
     const id = key(scope, scopeId, bucket);
     const keys = new Set([id]);
@@ -385,16 +390,22 @@ export class QuotaStore {
         for (const candidate of map.keys()) if (candidate.startsWith(id + ":")) keys.add(candidate);
     }
     this.generations.set(id, ++this.generation);
-    let changed = false;
+    const cleared = new Set<string | undefined>();
     for (const candidate of keys) {
       if (candidate !== id) this.generations.delete(candidate);
       this.flights.delete(candidate);
       this.lastEmittedAt.delete(candidate);
       this.lastEmittedSnapshot.delete(candidate);
-      const runtime = this.runtimeCooldowns.delete(candidate);
-      changed = this.items.delete(candidate) || runtime || changed;
+      const snapshot = this.latestObservation(candidate);
+      if (snapshot) cleared.add(snapshot.bucket);
+      this.runtimeCooldowns.delete(candidate);
+      this.items.delete(candidate);
     }
-    if (changed) await this.persist();
+    const saved = cleared.size ? this.persist() : undefined;
+    if (forceEmit) cleared.add(bucket);
+    for (const clearedBucket of cleared)
+      this.emit?.({ scope, scopeId, ...(clearedBucket && { bucket: clearedBucket }), snapshot: null });
+    await saved;
   }
 
   async dispose(): Promise<void> {

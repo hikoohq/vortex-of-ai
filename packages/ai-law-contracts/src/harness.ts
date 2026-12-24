@@ -731,7 +731,10 @@ export interface SessionsHistoryResult extends HarnessHistoryResult {
 }
 
 export interface HarnessReadQuotaOptions {
+  /** Explicit user refresh. */
   manual?: boolean;
+  /** The caller has authorized an online probe after applying automatic refresh limits. */
+  allowOnline?: boolean;
   expectedFingerprint?: string;
   entryPath?: string;
   generation?: number;

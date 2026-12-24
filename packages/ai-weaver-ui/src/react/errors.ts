@@ -502,6 +502,12 @@ const EN_DETAIL_MESSAGES: Readonly<Record<string, DetailMessageEntry>> = {
   MARKET_MIRROR_URL_INVALID: (err) =>
     formatMarketMirrorUrlReason(readDetailLabel(err, "reason"), false) ??
     "Invalid market mirror URL. Enter a public https:// base URL without credentials, query parameters, or private hosts.",
+  MARKET_CATALOG_FETCH_FAILED:
+    "Failed to fetch the market catalog. Check your network connection or catalog source and try again.",
+  MARKET_CATALOG_INCOMPATIBLE:
+    "The market catalog format is incompatible with this version of Hikoo. Upgrade Hikoo and try again.",
+  MARKET_CATALOG_INVALID:
+    "Market catalog verification failed. Refresh or upgrade Hikoo and try again.",
   WORKSPACE_NOT_FOUND: (err) =>
     WORKSPACE_MISMATCH_RE.test(err.message ?? "")
       ? "The selected workspace directory does not match its registration (missing or invalid .hikoo/workspace.json). Re-register or repair it in Workspaces and try again."

@@ -403,24 +403,26 @@ export class HarnessAccountManager {
         status = await readLoginStatus(target, dir);
       }
       const flow = status.state === "logged-in" ? this.flows.get(accountId) : undefined;
-      const updated = await this.recordLoginStatus(accountId, status, !flow);
+      const updated = await this.recordLoginStatus(accountId, status, { notify: !flow, reauthenticated: Boolean(flow) });
       if (flow) await this.finishLocked(flow, "cancelled", undefined, status.state);
       return { ...this.authStatus(updated), method: status.method };
     });
   }
 
-  async recordLoginStatus(accountId: string, status: HarnessLoginStatus, notify = true): Promise<HarnessAccountRecord> {
+  async recordLoginStatus(accountId: string, status: HarnessLoginStatus,
+    { notify = true, reauthenticated = false, forceClear = false } = {}): Promise<HarnessAccountRecord> {
     const previous = await this.requireRecord(accountId);
     const loggedOut = status.state === "logged-out";
     const fingerprint = isValidAccountFingerprint(status.accountFingerprint) ? status.accountFingerprint : undefined;
     const updated = await this.updateRecord(accountId, { lastAuthState: status.state, lastCheckedAt: new Date().toISOString(),
-      ...((loggedOut || status.accountLabel !== undefined) && { accountLabel: loggedOut ? undefined : status.accountLabel }),
-      ...((loggedOut || fingerprint) && { accountFingerprint: loggedOut ? undefined : fingerprint }) });
+      ...((loggedOut || reauthenticated || status.accountLabel !== undefined) && { accountLabel: loggedOut ? undefined : status.accountLabel }),
+      ...((loggedOut || reauthenticated || fingerprint) && { accountFingerprint: loggedOut ? undefined : fingerprint }) });
     const changedFingerprint = previous.accountFingerprint !== updated.accountFingerprint;
     const changedLabel = previous.accountLabel !== updated.accountLabel;
     // The native quota may already be cached under its verified fingerprint before the first status check.
     const fingerprintWasKnown = previous.accountFingerprint !== undefined || previous.isNative !== true;
-    if (!notify || loggedOut || (changedFingerprint && fingerprintWasKnown) || (previous.accountLabel && changedLabel))
+    if (forceClear || reauthenticated || (loggedOut && previous.lastAuthState !== "logged-out") ||
+        (changedFingerprint && fingerprintWasKnown) || changedLabel)
       await this.options.clearQuota?.(updated);
     if (notify && (changedFingerprint || changedLabel || previous.lastAuthState !== updated.lastAuthState))
       this.emit(updated, "auth-changed", updated.lastAuthState);
@@ -470,7 +472,7 @@ export class HarnessAccountManager {
       if ("reason" in target) throw targetError(target.reason);
       const dir = await existingAccountDir(this.options.privateRoot, account);
       if (dir) await this.logoutProfile(target, dir);
-      const record = await this.recordLoginStatus(accountId, { state: "logged-out" }, false);
+      const record = await this.recordLoginStatus(accountId, { state: "logged-out" }, { notify: false, forceClear: true });
       this.emit(record, "auth-changed", "logged-out");
       return { loggedOut: true };
     });
@@ -651,9 +653,10 @@ export class HarnessAccountManager {
         try { status = await adapter.loginStatus({ installation, environment }); }
         catch {
           reason = "STATUS_READ_FAILED";
+          await this.options.clearQuota?.(await this.requireRecord(account.id));
           return;
         }
-        await this.recordLoginStatus(account.id, status, false);
+        await this.recordLoginStatus(account.id, status, { notify: false, reauthenticated: true });
         authState = status.state;
       }
     } finally {

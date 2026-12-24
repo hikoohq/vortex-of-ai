@@ -1069,7 +1069,7 @@ export async function launchSkyShell(
     if (changesPages) invalidatePluginPages(throne);
     let response: unknown;
     try {
-      const result = route(throne, params);
+      const result = route(throne, params, preferences.get().locale);
       if (result === undefined) throw notSupported(`Plugin management route "${method}" is unavailable.`);
       response = await result;
       if (isValidPluginId(id) && (action === "uninstall" || (action === "setEnabled" && params.enabled === false))) {
@@ -1095,7 +1095,7 @@ export async function launchSkyShell(
     if (!canUsePage(page)) throw forbidden("This document cannot access this type of plugin.");
     const throne = options.throne;
     if (!throne?.getPluginInventory) throw notSupported("Plugin inventory is unavailable.");
-    const { plugins } = await throne.getPluginInventory();
+    const { plugins } = await throne.getPluginInventory(preferences.get().locale);
     if (!canUsePage(page)) throw forbidden("This document can no longer access this type of plugin.");
     return plugins;
   }

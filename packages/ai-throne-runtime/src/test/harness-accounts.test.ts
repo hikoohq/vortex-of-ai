@@ -628,6 +628,120 @@ test("account CRUD and login lifecycle keep the ledger, profile and auth events 
   assert.deepEqual(events.filter(event => event.action === "auth-changed").map(event => event.state), ["logged-in", "logged-in", "unknown", "logged-out"]);
 });
 
+test("CA-05 a delayed managed quota read cannot keep logout waiting or restore its old observation", async t => {
+  const f = await setupSessions(t);
+  const { core, adapter, home, privateRoot, runtime } = f;
+  const ref = { scope: "account", scopeId: accountId };
+  const profile = join(privateRoot, "harness-accounts", adapter.targetId, accountId);
+  const file = join(home, "cache", "quota-snapshots.json");
+  let entered!: () => void, finish!: () => void;
+  const reading = new Promise<void>(resolve => { entered = resolve; });
+  const held = new Promise<void>(resolve => { finish = resolve; });
+  let slow = false;
+  Object.assign(adapter, {
+    authLogout: async () => { adapter.login = "logged-out"; return { loggedOut: true }; },
+    readQuotaOffline: async ({ environment }: HarnessReadQuotaOptions): Promise<HarnessQuotaUpdate> => {
+      assert.equal(environment?.configDir, profile);
+      const sample = { checkedAt: new Date().toISOString(), source: "adapter-query", state: "ok", remaining: 61 } as const;
+      if (slow) { entered(); await held; }
+      return sample;
+    },
+  });
+  await f.confirm();
+  await core(method("create"), { id: accountId, targetId: adapter.targetId, label: "Work" });
+  await core(method("auth.status"), { ...account, refresh: true });
+  const refresh = () => core<QuotaGetResult>("quota.refresh", ref);
+  const events: QuotaChangedEvent[] = [];
+  t.after(runtime.onEvent(CORE_QUOTA_CHANGED_EVENT, event => events.push(event as QuotaChangedEvent)));
+  assert.equal((await refresh()).snapshot?.remaining, 61);
+  slow = true;
+  const pending = refresh();
+  await reading;
+  const logout = core(method("auth.logout"), account);
+  const timeout = new AbortController();
+  try {
+    assert.deepEqual(await Promise.race([
+      logout,
+      delay(1000, "logout waited for the quota probe", { signal: timeout.signal }),
+    ]), { loggedOut: true });
+    assert.deepEqual(events.at(-1), { ...ref, snapshot: null });
+    assert.deepEqual((await core<QuotaListResult>("quota.list", {})).items, []);
+    assert.deepEqual(JSON.parse(await readFile(file, "utf8")).items, []);
+  } finally {
+    timeout.abort();
+    finish();
+    await logout;
+    await pending;
+  }
+  assert.deepEqual(await pending, { snapshot: null });
+  assert.deepEqual(await core("quota.get", ref), { snapshot: null });
+  assert.deepEqual(await refresh(), { snapshot: null }, "cached logs do not prove that a logged-out profile has logged in");
+  assert.equal(events.length, 2);
+});
+
+test("CA-05 account status, re-login, fingerprint changes and removal clear disk and publish a null snapshot", async t => {
+  const f = await setupSessions(t);
+  const { core, adapter, home, runtime } = f;
+  await f.confirm();
+  const ref = { scope: "account", scopeId: accountId };
+  const native = { scope: "account", scopeId: nativeHarnessAccountId(adapter.targetId) };
+  let fingerprint: string | null | undefined;
+  let login: HarnessLoginStatus = { state: "logged-in", accountLabel: "First" };
+  let listener: ((event: HarnessAuthEvent) => void) | undefined;
+  const quota = async (): Promise<HarnessQuotaUpdate> => ({
+    checkedAt: new Date().toISOString(), source: "adapter-query", state: "ok", remaining: 42,
+    ...(fingerprint && { accountFingerprint: fingerprint }),
+  });
+  Object.assign(adapter, {
+    authStart: async () => ({ flowId: "replace-login", kind: "browser" }),
+    onAuthEvent: (fn: typeof listener) => { listener = fn; return () => { listener = undefined; }; },
+    authLogout: async () => ({ loggedOut: true }),
+    loginStatus: async () => login,
+    readQuotaOffline: quota,
+  });
+  const events: QuotaChangedEvent[] = [];
+  t.after(runtime.onEvent(CORE_QUOTA_CHANGED_EVENT, event => events.push(event as QuotaChangedEvent)));
+  await core(method("create"), { id: accountId, targetId: adapter.targetId, label: "Work" });
+  const status = (accountId: string) => core(method("auth.status"), { accountId, refresh: true });
+  const refresh = async (target = ref) => assert.equal((await core<QuotaGetResult>("quota.refresh", target)).snapshot?.remaining, 42);
+  const assertCleared = async (target = ref) => {
+    assert.ok(events.some(event => event.scope === target.scope && event.scopeId === target.scopeId && event.snapshot === null));
+    assert.deepEqual(await core("quota.get", target), { snapshot: null });
+    assert.deepEqual(await core("quota.list", {}), { items: [] });
+    assert.deepEqual(JSON.parse(await readFile(join(home, "cache", "quota-snapshots.json"), "utf8")).items, []);
+    events.length = 0;
+  };
+  await status(accountId);
+  await refresh();
+  login = { ...login, accountLabel: "Second" };
+  await status(accountId);
+  await assertCleared();
+
+  await refresh();
+  await core(method("auth.start"), account);
+  listener!({ flowId: "replace-login", state: "completed" });
+  assert.deepEqual(await core(method("auth.cancel"), account), { cancelled: false });
+  await assertCleared();
+
+  fingerprint = "a".repeat(16);
+  Object.assign(adapter, { readAccountFingerprint: async () => fingerprint });
+  await refresh();
+  fingerprint = null;
+  assert.deepEqual(await core("quota.get", ref), { snapshot: null });
+  await assertCleared();
+
+  fingerprint = "b".repeat(16);
+  await refresh();
+  await core(method("remove"), account);
+  await assertCleared();
+
+  await refresh(native);
+  login = { state: "logged-out" };
+  await status(native.scopeId);
+  assert.ok(events.some(event => event.scope === "harness" && event.scopeId === "local" && event.snapshot === null));
+  await assertCleared(native);
+});
+
 test("managed login exposes declared methods, selects the first by default and preserves legacy adapters", async t => {
   const { adapter, core, confirm } = await setupSessions(t);
   const authMethods = ["browser", "device-code"] as const;

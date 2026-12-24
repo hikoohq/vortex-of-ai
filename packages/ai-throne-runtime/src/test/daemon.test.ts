@@ -11,7 +11,7 @@ import { test } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import type { HarnessAdapterSummary } from "@hikoo-core/ai-chase-runtime";
-import { MARKET_PLUGIN_ID, PLUGIN_MANIFEST_VERSION, PLUGIN_PROTOCOL_MAJOR, WORKSPACE_SERVICES_CHANGED_EVENT,
+import { MARKET_PLUGIN_ID, PLUGIN_MANIFEST_VERSION, PLUGIN_PROTOCOL_MAJOR, QUOTA_AUTO_REFRESH_OFFLINE_MS, WORKSPACE_SERVICES_CHANGED_EVENT,
   type HarnessMcpServer, type HarnessSubscriptionProfile, type NotificationCenterSnapshot, type OfficialPrivilege,
   type PluginManifest, type PluginModule, type RpcWindowKind, type WorkspaceServicesChangedEvent, type WorkspaceServicesRpc } from "@hikoo-core/ai-law-contracts";
 import { createWorkspace, removeResource, writeResource, type Catalog } from "@hikoo-core/ai-scroll-spec";
@@ -29,6 +29,35 @@ type Fixture = {
   id: string; capability: string; method: string; activate: string;
   kind?: "harness-adapter"; activation?: "eager"; ui?: boolean; privileges?: OfficialPrivilege[];
 };
+
+test("daemon applies persisted quota polling preference and live preference updates", async t => {
+  const f = await sandbox(t);
+  const desktop = join(f.home, "desktop");
+  await mkdir(desktop, { recursive: true });
+  await writeFile(join(desktop, "ui-preferences.json"), JSON.stringify({ quotaAutoRefresh: false }));
+  const timers = t.mock.method(globalThis, "setInterval");
+  const cleared = t.mock.method(globalThis, "clearInterval");
+  const quotaTimers = () => timers.mock.calls.filter(({ arguments: [, period] }) => period === QUOTA_AUTO_REFRESH_OFFLINE_MS);
+  const daemon = await f.start();
+  await daemon.ready;
+  assert.equal(quotaTimers().length, 0);
+  const shell = await f.connect("shell");
+  const enable = (quotaAutoRefresh: boolean) => shell.call("vortex.core", "secretary.delegate", {
+    target: "host", method: "preferences.update", params: { quotaAutoRefresh },
+  });
+  await enable(true);
+  await enable(true);
+  assert.equal(quotaTimers().length, 1);
+  const timer = quotaTimers()[0].result;
+  assert.equal(timer?.hasRef(), false);
+  await enable(false);
+  assert.ok(cleared.mock.calls.some(({ arguments: [value] }) => value === timer));
+  await enable(true);
+  assert.equal(quotaTimers().length, 2);
+  const restarted = quotaTimers()[1].result;
+  await daemon.stop();
+  assert.ok(cleared.mock.calls.some(({ arguments: [value] }) => value === restarted));
+});
 
 test("scoped Host MCP uses its injected endpoint and key without daemon discovery", { timeout: 20_000 }, async t => {
   const f = await sandbox(t), workspace = join(f.root, "workspace"), captured = join(f.root, "session-mcp.json");

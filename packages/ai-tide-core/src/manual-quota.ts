@@ -17,12 +17,11 @@ export function manualQuotaReader(
   return async (options: HarnessReadQuotaOptions, profile: string,
     env: NodeJS.ProcessEnv, cached: HarnessQuotaUpdate | null, profileArgs: string[] = []): Promise<HarnessQuotaUpdate | null> => {
     const { entryPath } = options;
-    if (options.manual !== true || !entryPath || !isAbsolute(entryPath)) return cached;
+    if ((options.manual !== true && options.allowOnline !== true) || !entryPath || !isAbsolute(entryPath)) return cached;
     const canonical = await realpath(profile).catch(() => profile);
     const key = JSON.stringify([canonical, options.generation ?? 0]);
     const active = flights.get(key);
-    if (active) return active;
-    const result = Promise.resolve().then(async (): Promise<HarnessQuotaUpdate> => {
+    const result = active ?? Promise.resolve().then(async (): Promise<HarnessQuotaUpdate> => {
       const output = await run(entryPath, [...profileArgs, ...args], { env, cwd: tmpdir(), timeoutMs: 29_000, maxOutputBytes: 256 * 1024 });
       const checkedAt = new Date(now()).toISOString();
       const success = output.code === 0 && !output.timedOut && !output.stdoutTruncated;
@@ -41,10 +40,11 @@ export function manualQuotaReader(
         return { state: "exhausted", source: "runtime-error", checkedAt, message: "Rate limited" };
       }
       const errorKind = auth ? "auth" : success ? "parse" : "transient";
-      if (cached && errorKind === "transient") return { ...cached, stale: true, errorKind };
       return { state: "unknown", source: "adapter-query", checkedAt, errorKind };
     }).finally(() => { flights.delete(key); });
-    flights.set(key, result);
-    return result;
+    if (!active) flights.set(key, result);
+    const quota = await result;
+    return options.manual === true && cached && quota.errorKind === "transient"
+      ? { ...cached, stale: true, errorKind: quota.errorKind } : quota;
   };
 }

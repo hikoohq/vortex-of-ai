@@ -635,7 +635,7 @@ export class ThroneClient {
   getPluginBaseDir(id: string) {
     return this.request<string | undefined>("plugins.directory", { id });
   }
-  getPluginInventory() { return this.request<PluginInventory>("plugins.inventory"); }
+  getPluginInventory(locale?: string) { return this.request<PluginInventory>("plugins.inventory", locale === undefined ? undefined : { locale }); }
   verifyPluginRelease(params: PluginVerifyParams) { return this.request<PluginVerifyResult>("plugins.verify", params); }
   installPlugin(params: { source: string; signature: ReleaseSignature; allowAdapter?: boolean }) { return this.request<InstalledRelease>("plugins.install", params); }
   setPluginEnabled(params: { id: string; enabled: boolean }) { return this.request<{ id: string; enabled: boolean }>("plugins.setEnabled", params); }

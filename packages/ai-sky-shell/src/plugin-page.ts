@@ -173,9 +173,9 @@ export async function listPluginTools(throne: SkyThrone) {
   return entries.filter((entry): entry is NonNullable<typeof entry> => Boolean(entry));
 }
 
-type PluginManagementRoute = (throne: SkyThrone, params: Record<string, unknown>) => unknown;
+type PluginManagementRoute = (throne: SkyThrone, params: Record<string, unknown>, locale: string) => unknown;
 export const pluginManagementRoutes: ReadonlyMap<string, PluginManagementRoute> = new Map<string, PluginManagementRoute>([
-  ["throne.plugins.inventory", (throne) => throne.getPluginInventory?.()],
+  ["throne.plugins.inventory", (throne, _params, locale) => throne.getPluginInventory?.(locale)],
   ["throne.plugins.verify", (throne, params) => throne.verifyPluginRelease?.(params as PluginVerifyParams)],
   ["throne.plugins.install", (throne, params) => {
     const release = params as Parameters<ThroneClient["installPlugin"]>[0];

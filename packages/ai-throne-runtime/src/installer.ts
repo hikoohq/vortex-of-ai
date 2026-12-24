@@ -23,6 +23,7 @@ import {
   type PluginManifest,
   type PluginInstance,
   type PluginStatus,
+  type UiPreferences,
 } from "@hikoo-core/ai-law-contracts";
 import { communityMaterialSchema, communitySpkiSha256, isPathWithin, readJsonFile, SerialQueue, writeJsonAtomic,
   type CommunityMaterial, type SignedCommunityRevocations } from "@hikoo-core/ai-tide-core";
@@ -421,7 +422,12 @@ export class PluginInstaller {
     if (!isDeepStrictEqual(this.activeRelease(id), expected))
       throw failedPrecondition("The active plugin release changed. Preview the market package again.", { code: "PREVIEW_CHANGED" });
   }
-  async inventory(): Promise<PluginInventory> {
+  async inventory(locale?: string): Promise<PluginInventory> {
+    if (!locale?.trim()) {
+      const prefs = await readJsonFile<Pick<UiPreferences, "locale">>(join(this.throne.layout.rootDir, "desktop", "ui-preferences.json"))
+        .catch(() => undefined);
+      locale = typeof prefs?.locale === "string" ? prefs.locale : undefined;
+    }
     const ids = new Set(Object.keys(this.state));
     for (const { id } of this.throne.listPlugins()) {
       if (this.throne.getPluginBaseDir(id) !== undefined) ids.add(id);
@@ -453,10 +459,10 @@ export class PluginInstaller {
           ? await recordedSignatureStatus(join(this.directory(id, active), releaseMetadata), id, active,
             installedCommunity(registered) ? registered.community.publisherPem : pem)
           : "invalid";
-      const fallback = this.isOfficial(id) ? bundledPluginDisplay(id) : undefined;
+      const display = this.isOfficial(id) ? bundledPluginDisplay(id, locale) : undefined;
       return {
-        id, name: manifest?.name ?? fallback?.name ?? id, kind: manifest?.kind,
-        description: manifest?.description ?? fallback?.description,
+        id, name: (onRequestOnly(id) ? display?.name : undefined) ?? manifest?.name ?? display?.name ?? id, kind: manifest?.kind,
+        description: display?.description ?? manifest?.description,
         capabilities: manifest?.capabilities?.map((capability) => capability.name),
         source: installed ? "installed" : "bundled",
         publisher: this.isOfficial(id) ? "official" : pem ? "trusted" : "untrusted",
@@ -467,7 +473,7 @@ export class PluginInstaller {
       };
     }));
     for (const { signature } of await this.availableBundled())
-      if (!ids.has(signature.pluginId)) plugins.push(availableBundledPlugin(signature));
+      if (!ids.has(signature.pluginId)) plugins.push(availableBundledPlugin(signature, locale));
     return {
       officialKeyConfigured: Boolean(this.official),
       officialKeyFingerprint: publisherFingerprint(this.official),

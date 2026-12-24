@@ -279,6 +279,7 @@ export async function startThroneDaemon(
   const stop = () =>
     (stopping ??= (async () => {
       options.onStopping?.();
+      resources?.setQuotaAutoRefresh(false);
       unwatch?.();
       hostMcp?.dispose();
       for (const s of connections) s.end();
@@ -330,7 +331,7 @@ export async function startThroneDaemon(
     runtime.registerModule(marketPluginInstallation(paths.home, installer, (c) =>
       Boolean(c && c.callerKind === "plugin" && authorityRef?.hasPrivilege(c.callerId, "market"))));
     const pluginHost = {
-      inventory: () => installer.inventory(),
+      inventory: ({ locale }: Record<string, unknown> = {}) => installer.inventory(typeof locale === "string" ? locale : undefined),
       list: () => runtime.listPlugins(),
       setEnabled: (p: Record<string, unknown>) => {
         if (typeof p.enabled !== "boolean") throw invalidArgument("Expected an enabled boolean.");
@@ -408,7 +409,11 @@ export async function startThroneDaemon(
         terminals: { pty, chase, shellOnline: hasMainShell,
           publish: (topic, payload, owner) => runtime.emitEvent(topic, payload, owner) },
         delegateSecretary: createSecretaryDelegate({
-          home: paths.home, runtime, authority, plugins: pluginHost, trackPluginCall, emit,
+          home: paths.home, runtime, authority, plugins: pluginHost, trackPluginCall,
+          emit: (topic, preferences) => {
+            resources?.setQuotaAutoRefresh(preferences.quotaAutoRefresh !== false);
+            emit(topic, preferences);
+          },
           shellPeers: () => [...shellPeers.values()].reverse().map(({ peer }) => peer).filter(peer => !peer.isClosed),
         }),
         adaptersReady: () => adaptersReady,
@@ -896,6 +901,7 @@ export async function startThroneDaemon(
     });
     // Prepare adapters and eager official plugins after listening so a hung plugin never blocks status or rollback.
     adaptersReady = preparePlugins(runtime.listPlugins().map(p => p.id));
+    void openResources.startQuotaPolling().catch(error => rpcLogger.error("Could not start quota polling.", { error }));
     const eagerReady = adaptersReady.then(() => startEagerPlugins(runtime.listPlugins().map(p => p.id)));
     refreshRegisteredHostMcp = () => { void eagerReady.then(syncHostMcp); };
     void eagerReady.then(() => stopping ? undefined : openResources.reconcileNativeAssets()).catch(() => {});

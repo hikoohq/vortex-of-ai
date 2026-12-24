@@ -14,7 +14,7 @@ import { create, Header } from "tar";
 import { CHANNEL_PROVIDER_CAPABILITY, MARKET_PLUGIN_ID, releaseStatement } from "@hikoo-core/ai-law-contracts";
 import { writeResource } from "@hikoo-core/ai-scroll-spec";
 import { ThroneClient, type ClientRole } from "../client.js";
-import { PluginInstaller, type InstalledRelease, type ReleaseSignature } from "../installer.js";
+import { PluginInstaller, type InstalledRelease, type PluginInventory, type ReleaseSignature } from "../installer.js";
 import { platformTarget } from "../installer-verify.js";
 import { servicePaths } from "../local-security.js";
 import { ThroneRuntime } from "../runtime.js";
@@ -517,6 +517,40 @@ test("shipped channel plugins show inventory metadata and only install on reques
   assert.deepEqual([(await row())?.source, (await row())?.activeVersion], ["available", "1.1.0"]);
   await control.installBundledPlugin({ id });
   assert.equal(await control.call(id, "probe", {}), "1.1.0");
+});
+
+test("OPS-01 localizes all nine bundled channels through daemon inventory", async t => {
+  const f = await setup(t), bundle = join(f.root, "bundled-plugins");
+  const channels = {
+    dingtalk: "DingTalk Channel", discord: "Discord Channel", lark: "Lark Channel", line: "LINE Channel",
+    slack: "Slack Channel", telegram: "Telegram Channel", wechat: "WeChat Channel", wecom: "WeCom Channel",
+    whatsapp: "WhatsApp Channel (Unofficial)",
+  };
+  const id = "hikoo.channel-whatsapp";
+  await Promise.all(Object.keys(channels).map(channel => packRelease(bundle, `hikoo.channel-${channel}`, "1.0.0", f.official.privateKey)));
+  setTestEnv(t, "HIKOO_BUNDLED_PLUGINS_DIR", bundle);
+  const control = await f.restart();
+  const prefs = join(f.home, "desktop", "ui-preferences.json");
+  await assert.rejects(lstat(prefs), { code: "ENOENT" });
+  const english = () => control.request<PluginInventory>("plugins.inventory", { locale: "en" });
+  const whatsapp = (inventory: PluginInventory) => inventory.plugins.find(row => row.id === id)!;
+  const labels = (item: PluginInventory["plugins"][number]) => [item.name, item.description, item.publisher, item.signatureStatus];
+  const available = await english();
+  for (const [channel, name] of Object.entries(channels)) {
+    const row = available.plugins.find(plugin => plugin.id === `hikoo.channel-${channel}`)!;
+    assert.deepEqual([row.name, row.source, row.publisher, row.signatureStatus], [name, "available", "official", "bundled"]);
+    assert.match(row.description!, /^[\x20-\x7e]+$/);
+  }
+  assert.deepEqual(labels(whatsapp(available)), [channels.whatsapp, "Unofficial WhatsApp Web messaging", "official", "bundled"]);
+  await mkdir(join(f.home, "desktop"), { recursive: true });
+  await writeFile(prefs, JSON.stringify({ locale: "en" }));
+  assert.deepEqual(labels(whatsapp(await control.getPluginInventory())), labels(whatsapp(available)));
+  await control.installBundledPlugin({ id });
+  const installed = whatsapp(await english());
+  assert.equal(installed.source, "installed");
+  assert.deepEqual(labels(installed), [channels.whatsapp, "Unofficial WhatsApp Web messaging", "official", "verified"]);
+  assert.deepEqual(labels(whatsapp(await control.request<PluginInventory>("plugins.inventory", { locale: "zh-CN" }))),
+    ["WhatsApp 渠道（非官方）", "非官方网页版消息", "official", "verified"]);
 });
 
 const rekeyProbe = (value: string) => `async () => {
