@@ -26,7 +26,7 @@
   },
   "dependencies": {
     "@hikoo-core/ai-law-contracts": "workspace:*",
-    "yaml": "2.8.0"
+    "yaml": "2.9.1"
   },
   "engines": {
     "node": ">=20"

@@ -4,6 +4,7 @@ import { createRequire } from "node:module";
 import { dirname, isAbsolute, join, posix, relative, resolve, sep } from "node:path";
 import { parseArgs } from "node:util";
 import { releaseStatement, validatePluginManifest } from "@hikoo-core/ai-law-contracts";
+import { create } from "tar";
 import { formatNotices, ownLegalFiles, packageNoticesForFiles } from "./release-notices.mjs";
 
 const string = { type: "string" };
@@ -20,7 +21,6 @@ if (!supportedPlatforms.includes(target)) throw new Error(`Release target "${tar
 
 const require = createRequire(join(root, "package.json"));
 const { build } = require("esbuild");
-const { create } = require("tar");
 const keyFile = values.key ?? process.env.HIKOO_RELEASE_KEY_FILE;
 if (!keyFile) throw new Error("Supply the Ed25519 signing key file with --key or HIKOO_RELEASE_KEY_FILE.");
 const key = createPrivateKey(await readFile(keyFile));
@@ -110,7 +110,7 @@ try {
   await create({
     file: archive, cwd: payload, gzip: true, portable: true, noMtime: true,
     // Public JS and UI assets use the same archive permissions under any build umask.
-    onWriteEntry(entry) { entry.stat.mode = entry.type === "Directory" || executable.has(posix.normalize(entry.path)) ? 0o755 : 0o644; },
+    onWriteEntry(entry) { entry.mode = entry.type === "Directory" || executable.has(posix.normalize(entry.path)) ? 0o755 : 0o644; },
   }, entries);
   const sha256 = createHash("sha256").update(await readFile(archive)).digest("hex");
   const statement = { pluginId: plugin.id, version: plugin.version, target, sha256 };

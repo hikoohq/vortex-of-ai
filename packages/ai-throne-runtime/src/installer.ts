@@ -99,27 +99,42 @@ const releaseMetadata = ".hikoo-release.json";
 
 async function unpack(file: string, root: string) {
   let problem: Error | undefined;
-  const stream = extract({
-    cwd: root,
-    strict: true,
-    preservePaths: false,
-    noChmod: true,
-    preserveOwner: false,
-    filter(path, item) {
-      const entry = item as { type?: string; size: number };
-      const parts = path.replace(/\/$/, "").split("/");
-      if (
-        !["File", "Directory"].includes(entry.type ?? "") ||
-        parts.some((p) => !p || p === "." || p === ".." || /[\\\x00-\x1f]/.test(p)) ||
-        entry.size > archiveLimit
-      ) {
-        problem ??= invalidArgument("Unsupported plugin archive entry.");
-        return false;
-      }
-      return !problem;
-    },
-  });
-  await pipeline(createReadStream(file), createGunzip(), boundedArchive(), stream);
+  const bounded = boundedArchive();
+  const pipe = pipeline(createReadStream(file), createGunzip(), bounded);
+  pipe.catch(() => {});
+  const chunks = bounded[Symbol.asyncIterator]();
+  // Keep reading the gzip stream after the parser reaches the tar end marker.
+  const input: AsyncIterable<Uint8Array> = {
+    [Symbol.asyncIterator]: () => ({ next: () => chunks.next() }),
+  };
+  try {
+    await extract({
+      input,
+      cwd: root,
+      strict: true,
+      preservePaths: false,
+      noChmod: true,
+      preserveOwner: false,
+      filter(path, item) {
+        const entry = item as { type?: string; size: number };
+        const parts = path.replace(/\/$/, "").split("/");
+        if (
+          !["File", "Directory"].includes(entry.type ?? "") ||
+          parts.some((p) => !p || p === "." || p === ".." || /[\\\x00-\x1f]/.test(p)) ||
+          entry.size > archiveLimit
+        ) {
+          problem ??= invalidArgument("Unsupported plugin archive entry.");
+          return false;
+        }
+        return !problem;
+      },
+    });
+    while (!(await chunks.next()).done);
+    await pipe;
+  } finally {
+    bounded.destroy();
+    await pipe.catch(() => {});
+  }
   if (problem) throw problem;
 }
 async function publishDirectory(src: string, dest: string) {
