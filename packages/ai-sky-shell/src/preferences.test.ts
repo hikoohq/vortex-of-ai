@@ -1,14 +1,17 @@
 import * as assert from "node:assert/strict";
+import { EventEmitter, once } from "node:events";
 import { mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
-import { DEFAULT_UI_PREFERENCES, forbidden, sanitizeUiPreferences, uiPreferencesEqual, unavailable, type UiPreferences } from "@hikoo-core/ai-law-contracts";
+import type * as Electron from "electron";
+import { DEFAULT_UI_PREFERENCES, forbidden, sanitizeUiPreferences, uiPreferencesEqual, unavailable, type ShellInvokeEnvelope, type UiPreferences } from "@hikoo-core/ai-law-contracts";
+import { SKY_IPC } from "./channels.js";
 import { resolveDesktopTarget, resolveDesktopUserDataDir } from "./desktop.js";
 import { uiCoreMethod } from "./core-ui-method.js";
 import { PreferencesStore, validateWorkspaceDirectoryPatch } from "./preferences.js";
-import { resolveWindowBackgroundColor } from "./shell.js";
+import { launchSkyShell, resolveWindowBackgroundColor } from "./shell.js";
 
 test("desktop preferences persist typed values and broadcast only changes", async t => {
   const dir = await mkdtemp(join(tmpdir(), "hikoo-preferences-"));
@@ -61,6 +64,70 @@ test("desktop preferences persist typed values and broadcast only changes", asyn
   assert.deepEqual([((await wt.update({ sound: true })).theme), wt.get().sound], ["night", true]);
   await wt.update({ sound: true });
   assert.deepEqual(wtLog, [["night", true]]);
+});
+
+test("only the main host can change the persisted external MCP preference", async t => {
+  const dir = await mkdtemp(join(tmpdir(), "hikoo-mcp-prefs-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const filePath = join(dir, "ui-preferences.json");
+  await writeFile(filePath, JSON.stringify({ locale: "en", theme: "night" }));
+  const preferences = new PreferencesStore({ filePath });
+  const protocol = { handle() {} };
+  const session = { protocol };
+  let nextId = 0;
+  class Contents extends EventEmitter {
+    readonly id = ++nextId;
+    readonly mainFrame = { url: "" };
+    readonly session = session;
+    getURL() { return this.mainFrame.url; }
+    isDestroyed() { return false; }
+    setWindowOpenHandler() {}
+    send() {}
+  }
+  class Window extends EventEmitter {
+    readonly webContents = new Contents();
+    isDestroyed() { return false; }
+    async loadURL(url: string) { this.webContents.mainFrame.url = url; }
+    close() { this.webContents.emit("destroyed"); this.emit("closed"); }
+  }
+  const handlers = new Map<string, (event: Electron.IpcMainInvokeEvent, patch: object) => Promise<ShellInvokeEnvelope<UiPreferences>>>();
+  const electron = {
+    app: { isReady: () => true, whenReady: async () => {}, getPath: () => dir, getVersion: () => "1.0.0" }, BrowserWindow: Window,
+    protocol, session: { defaultSession: session }, nativeTheme: {}, dialog: {},
+    ipcMain: { handle: handlers.set.bind(handlers) },
+  } as unknown as typeof Electron;
+  const options = { electron, userDataDir: dir, hikooHome: dir, preferences };
+  const main = await launchSkyShell({ ...options, entry: { mode: "main", appId: "hikoo.test", title: "Host", entryUrl: "vortex://app/" } });
+  t.after(main.close);
+  const plugin = await launchSkyShell({ ...options, entry: {
+    mode: "standalone", appId: "example.plugin", pluginId: "example.plugin", title: "Tool", entryUrl: "vortex://example.plugin/",
+  } });
+  t.after(plugin.close);
+  const harness = await launchSkyShell({ ...options, entry: {
+    mode: "standalone", builtinTarget: "harness", appId: "hikoo.test", title: "Harness", entryUrl: "vortex://app/",
+  } });
+  t.after(harness.close);
+  const set = (window: Electron.BrowserWindow, patch: object) => {
+    const sender = window.webContents;
+    return handlers.get(SKY_IPC.PREFS_SET)!({ sender, senderFrame: sender.mainFrame } as Electron.IpcMainInvokeEvent, patch);
+  };
+  const changes: Array<boolean | undefined> = [];
+  preferences.subscribe(prefs => changes.push(prefs.externalMcpEnabled));
+  for (const { window } of [plugin, harness]) {
+    const blocked = await set(window, { externalMcpEnabled: true, locale: "zh-CN" });
+    assert.equal(blocked.ok, false);
+    assert.equal(blocked.error?.code, "FORBIDDEN");
+  }
+  assert.equal(preferences.get().locale, "en");
+  assert.equal(preferences.get().externalMcpEnabled, false);
+  for (const enabled of [true, false]) {
+    const saved = await set(main.window, { externalMcpEnabled: enabled });
+    assert.equal(saved.ok, true);
+    assert.ok(saved.result);
+    assert.equal(saved.result.externalMcpEnabled, enabled);
+    assert.equal((await new PreferencesStore({ filePath }).load()).externalMcpEnabled, enabled);
+  }
+  assert.deepEqual(changes, [true, false]);
 });
 
 test("desktop locale defaults can change until the user saves a locale", async t => {
@@ -134,6 +201,51 @@ test("a rejected offline directory save or reset rolls back to the confirmed hos
     assert.deepEqual(changes, [sanitizeUiPreferences({ defaultWorkspacesDir: draft }, confirmed), confirmed]);
     assert.deepEqual(await store.update({}), confirmed);
     assert.equal(calls, 2);
+  }
+});
+
+test("external MCP disk confirmation notifies subscribers even when the draft already matches", async t => {
+  const dir = await mkdtemp(join(tmpdir(), "hikoo-mcp-confirm-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const filePath = join(dir, "ui-preferences.json");
+  const disk = new PreferencesStore({ filePath });
+  for (const source of ["retry", "broadcast"]) {
+    await disk.update({ externalMcpEnabled: false });
+    let online = false;
+    const writes = new EventEmitter();
+    const store = new PreferencesStore({
+      retryDelaysMs: [source === "retry" ? 15 : 60_000],
+      async writeThrough(patch) {
+        if (!online) throw unavailable("Host is offline.");
+        const saved = await disk.update(patch);
+        writes.emit("saved");
+        return saved;
+      },
+    });
+    const changes: Array<boolean | undefined> = [];
+    store.subscribe(prefs => changes.push(prefs.externalMcpEnabled));
+    assert.equal((await store.update({ externalMcpEnabled: true })).externalMcpEnabled, true);
+    assert.equal((await disk.load()).externalMcpEnabled, false);
+    await store.update({});
+    assert.deepEqual(changes, [true]);
+    online = true;
+    if (source === "retry") {
+      const deadline = new AbortController();
+      try {
+        await Promise.race([
+          once(writes, "saved", { signal: deadline.signal }),
+          delay(2_000, undefined, { signal: deadline.signal }).then(() => assert.fail("automatic retry never wrote preferences")),
+        ]);
+      } finally { deadline.abort(); }
+    } else {
+      const saved = await disk.update({ externalMcpEnabled: true });
+      await store.applyExternal(saved, { saved: true });
+    }
+    await store.update({});
+    assert.equal((await new PreferencesStore({ filePath }).load()).externalMcpEnabled, true);
+    assert.deepEqual(changes, [true, true], source);
+    await store.applyExternal(disk.get(), { saved: true });
+    assert.deepEqual(changes, [true, true]);
   }
 });
 

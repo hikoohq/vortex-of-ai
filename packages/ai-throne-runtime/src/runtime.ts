@@ -15,6 +15,8 @@ import {
   unavailable,
   validatePluginManifest,
   TERMINAL_TUI_EXITED_EVENT,
+  VortexError,
+  isVortexError,
   type CapabilityDeclaration,
   type HarnessSessionOptions,
   type OfficialPrivilege,
@@ -43,6 +45,7 @@ export interface ThroneRuntimeOptions {
   publishEvent?: (topic: string, payload: unknown, owner?: string) => void;
   canObserveEvent?: (topic: string, pluginId: string) => boolean;
   resolveCallerPrivileges?: (pluginId: string) => readonly OfficialPrivilege[];
+  isCliConnectionLive?: (callerId: string, connectionId: string) => boolean;
   beforeStart?: (manifest: PluginManifest) => Promise<void> | void;
   idleTimeoutMs?: number;
   adapterIdleTimeoutMs?: number;
@@ -85,6 +88,10 @@ interface RegisteredPlugin {
 
 const adapterEvent = (topic: string) =>
   topic === "adapter.session.event" || topic === "adapter.auth.event" || topic === "adapter.hostMcp.changed";
+export const WRITTEN_PLUGIN_ID = "hikoo.as-ai-has-written";
+export const isExternalMcpMethod = (pluginId: string | undefined, method: string) =>
+  pluginId === WRITTEN_PLUGIN_ID && method.startsWith("externalMcp.");
+
 export class ThroneRuntime {
   readonly layout: ThroneLayout;
   readonly capabilities: CapabilityRegistry;
@@ -365,23 +372,36 @@ export class ThroneRuntime {
     method: string,
     params: Record<string, unknown> = {},
     context: RpcCallContext = { callerId: "host", callerKind: "host" },
+    signal?: AbortSignal,
   ): Promise<TResult> {
     if (method.startsWith("ui.") && context.callerKind !== "host" && !(context.callerKind === "ui" && context.callerId === pluginId)) throw forbidden("UI method requires its own document.");
     if (this.plugins.get(pluginId)?.manifest.kind === "harness-adapter" &&
       (context.callerKind !== "plugin" || context.callerId !== "vortex.chase")) throw forbidden("Use the session runtime to call an adapter.");
-    const lease = await this.lease(pluginId, context.expectedPluginVersion);
-    try { return await lease.call<TResult>(method, params, context); } finally { lease.release(); }
+    signal?.throwIfAborted();
+    const lease = await this.lease(pluginId, context.expectedPluginVersion, signal).catch(error => {
+      signal?.throwIfAborted();
+      if (!isExternalMcpMethod(pluginId, method)) throw error;
+      const rpcError = isVortexError(error) ? error : unavailable(error instanceof Error ? error.message : String(error));
+      throw new VortexError(rpcError.code, rpcError.message, { ...rpcError.details, unavailablePluginId: pluginId });
+    });
+    try {
+      signal?.throwIfAborted();
+      if (signal && context.connectionId && this.options.isCliConnectionLive?.(context.callerId, context.connectionId) === false)
+        throw unavailable("外部 MCP 连接已断开。");
+      return await lease.call<TResult>(method, params, context);
+    } finally { lease.release(); }
   }
 
-  async lease(pluginId: string, version?: string) {
+  async lease(pluginId: string, version?: string, signal?: AbortSignal) {
     this.rejectChannelSwitch(pluginId);
     const entry = this.plugins.get(pluginId);
     if (!entry) throw notFound("Unknown plugin " + pluginId);
     if (version && version !== entry.manifest.version) throw failedPrecondition("Plugin updated. Reopen the tool before submitting.");
-    return this.leaseEntry(entry, () => this.start(pluginId));
+    return this.leaseEntry(entry, () => this.start(pluginId), signal);
   }
 
-  private async leaseEntry(entry: RegisteredPlugin, start: () => Promise<PluginStatus>) {
+  private async leaseEntry(entry: RegisteredPlugin, start: () => Promise<PluginStatus>, signal?: AbortSignal) {
+    signal?.throwIfAborted();
     if (this.stoppingAll) throw unavailable("Runtime is stopping.");
     entry.users++;
     this.clearIdle(entry);
@@ -397,7 +417,20 @@ export class ThroneRuntime {
       releaseUse();
     };
     try {
-      if (!entry.active) await start();
+      if (!entry.active) {
+        const starting = start();
+        if (signal) {
+          let abort!: () => void;
+          const disconnected = new Promise<never>((_, reject) => {
+            abort = () => reject(signal.reason);
+            signal.addEventListener("abort", abort, { once: true });
+          });
+          // Activation is shared. Release this connection's lease without cancelling other callers.
+          try { await Promise.race([starting, disconnected]); }
+          finally { signal.removeEventListener("abort", abort); }
+        } else await starting;
+      }
+      signal?.throwIfAborted();
       const active = entry.active;
       const instance = active?.instance;
       if (!active || !instance) throw unavailable("Plugin activation did not complete.");
@@ -414,8 +447,10 @@ export class ThroneRuntime {
         async call<T = unknown>(method: string, params: Record<string, unknown>, context: RpcCallContext) {
           if (released) throw unavailable("Plugin lease has been released.");
           if (entry.disabled) throw forbidden("Community plugin is disabled.", { code: "PLUGIN_REVOKED" });
-          if (active.exited) throw unavailable("Plugin instance has exited.");
-          if (!instance.methods || !Object.hasOwn(instance.methods, method)) throw notSupported("Unavailable plugin method " + method);
+          const plugin = entry.manifest.id;
+          const details = isExternalMcpMethod(plugin, method) ? { unavailablePluginId: plugin } : undefined;
+          if (active.exited) throw unavailable("Plugin instance has exited.", details);
+          if (!instance.methods || !Object.hasOwn(instance.methods, method)) throw notSupported("Unavailable plugin method " + method, details);
           // A session can emit its close event before the last RPC response arrives.
           entry.users++;
           try { return await instance.methods[method](params, context) as T; } finally { releaseUse(); }
@@ -574,11 +609,12 @@ export class ThroneRuntime {
     params: Record<string, unknown> = {},
     preferredPluginId?: string,
     context: RpcCallContext = { callerId: "host", callerKind: "host" },
+    signal?: AbortSignal,
   ): Promise<TResult> {
     const pluginId = this.resolveCapabilityProvider(capability, preferredPluginId);
     const declaration = this.getPluginManifest(pluginId)?.capabilities?.find(c => c.name === capability);
     if (declaration?.methods && !declaration.methods.includes(method)) throw forbidden("Method is not declared by this capability.");
-    return this.call<TResult>(pluginId, method, params, context);
+    return this.call<TResult>(pluginId, method, params, context, signal);
   }
 
   getPluginDescriptor(pluginId: string) {
@@ -649,10 +685,17 @@ export class ThroneRuntime {
       ...(callerPrivileges?.length ? { callerPrivileges } : {}),
     };
     return {
-      callCapability: async (capability, method, params, options) => {
+      callCapability: async <T>(capability: string, method: string, params?: Record<string, unknown>, options?: { pluginId?: string }) => {
+        // A worker may receive a forwarded call after its connection's disconnect event.
+        if (capability === "hikoo.core" && method === "externalMcp.connectionAlive" && !options?.pluginId &&
+            callerPluginId === WRITTEN_PLUGIN_ID && this.options.resolveCallerPrivileges?.(callerPluginId).includes("groups")) {
+          const { callerId, connectionId } = params ?? {};
+          return (typeof callerId === "string" && typeof connectionId === "string" &&
+            this.options.isCliConnectionLive?.(callerId, connectionId) === true) as T;
+        }
         entry.hostCalls++;
         this.clearIdle(entry);
-        try { return await this.callCapability(capability, method, params, options?.pluginId, callerContext); }
+        try { return await this.callCapability<T>(capability, method, params, options?.pluginId, callerContext); }
         finally { entry.hostCalls--; this.scheduleIdle(entry); }
       },
       listCapabilities: () => this.listCapabilities(),

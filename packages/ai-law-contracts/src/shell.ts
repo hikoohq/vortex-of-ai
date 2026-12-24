@@ -93,6 +93,7 @@ export interface UiPreferences {
   chatImageLimit?: number;
   showEvalDistillActions?: boolean;
   showCommunityExecutablePlugins?: boolean;
+  externalMcpEnabled?: boolean;
   quotaAutoRefresh?: boolean;
   /**
    * Whether installing market content sends the anonymous install count (the item ID only). On unless
@@ -122,6 +123,7 @@ export const DEFAULT_UI_PREFERENCES: UiPreferences = Object.freeze({
   chatImageLimit: DEFAULT_CHAT_IMAGE_LIMIT,
   showEvalDistillActions: false,
   showCommunityExecutablePlugins: false,
+  externalMcpEnabled: false,
   quotaAutoRefresh: true,
   marketInstallPing: true,
   confirmBeforeSave: false,
@@ -187,6 +189,9 @@ export function sanitizeUiPreferences(
   const showCommunityExecutablePlugins = typeof input?.showCommunityExecutablePlugins === "boolean"
     ? input.showCommunityExecutablePlugins
     : base.showCommunityExecutablePlugins === true;
+  const externalMcpEnabled = typeof input?.externalMcpEnabled === "boolean"
+    ? input.externalMcpEnabled
+    : base.externalMcpEnabled === true;
   const quotaAutoRefresh = typeof input?.quotaAutoRefresh === "boolean"
     ? input.quotaAutoRefresh
     : base.quotaAutoRefresh !== false;
@@ -216,7 +221,7 @@ export function sanitizeUiPreferences(
   return {
     locale, theme, density, motion, sound, startupLanding, sendShortcut, busySendMode, tabTransition, windowFrame, transcriptLayout,
     aiContextBadgeIcon, chatImageLimit, showEvalDistillActions, showCommunityExecutablePlugins, marketInstallPing, confirmBeforeSave,
-    quotaAutoRefresh, feedbackOrb, defaultTerminalApp,
+    externalMcpEnabled, quotaAutoRefresh, feedbackOrb, defaultTerminalApp,
     ...(lastPageId ? { lastPageId } : {}),
     ...(savedRatio === undefined ? {} : { feedbackOrbBottomRatio: Math.round(Math.max(0, Math.min(1, savedRatio)) * 10_000) / 10_000 }),
     ...(defaultWorkspacesDir === undefined ? {} : { defaultWorkspacesDir }),
@@ -232,11 +237,22 @@ export function uiPreferencesEqual(a: UiPreferences, b: UiPreferences): boolean 
     a.aiContextBadgeIcon === b.aiContextBadgeIcon && a.chatImageLimit === b.chatImageLimit &&
     a.showEvalDistillActions === b.showEvalDistillActions &&
     a.showCommunityExecutablePlugins === b.showCommunityExecutablePlugins &&
+    a.externalMcpEnabled === b.externalMcpEnabled &&
     a.quotaAutoRefresh === b.quotaAutoRefresh &&
     a.marketInstallPing === b.marketInstallPing &&
     a.confirmBeforeSave === b.confirmBeforeSave &&
     a.feedbackOrb === b.feedbackOrb && a.feedbackOrbBottomRatio === b.feedbackOrbBottomRatio &&
     a.defaultTerminalApp === b.defaultTerminalApp && a.defaultWorkspacesDir === b.defaultWorkspacesDir;
+}
+
+export interface ExternalMcpStatusResult {
+  enabled: boolean;
+  daemonReady: boolean;
+  writtenPluginReady: boolean;
+  launcherReady: boolean;
+  launcherPath: string;
+  claudeDesktopJson: string;
+  claudeCodeCommand: string;
 }
 
 export interface DirectoryDialogOptions {

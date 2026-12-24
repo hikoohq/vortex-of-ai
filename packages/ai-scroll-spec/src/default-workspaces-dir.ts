@@ -25,12 +25,20 @@ export function suggestWorkspaceRootPath(baseDir: string, idOrName: string, opti
   return suggestPath(baseDir, idOrName, { ...options, platform: process.platform });
 }
 
-export async function readDefaultWorkspacesDir(hikooHome: string, homeDir?: string): Promise<string> {
+async function readUiPreferences(hikooHome: string) {
   const raw = await readFile(join(hikooHome, "desktop", "ui-preferences.json"), "utf8").catch(error => {
     if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
   });
-  const configured = sanitizeUiPreferences(raw === undefined ? undefined : JSON.parse(raw)).defaultWorkspacesDir;
+  return sanitizeUiPreferences(raw === undefined ? undefined : JSON.parse(raw));
+}
+
+export async function readDefaultWorkspacesDir(hikooHome: string, homeDir?: string): Promise<string> {
+  const configured = (await readUiPreferences(hikooHome)).defaultWorkspacesDir;
   return resolveDefaultWorkspacesDir(configured, homeDir);
+}
+
+export async function readExternalMcpEnabled(hikooHome: string): Promise<boolean> {
+  return readUiPreferences(hikooHome).then(prefs => prefs.externalMcpEnabled === true, () => false);
 }
 
 const messages: Record<DefaultWorkspacesDirErrorReason, string> = {

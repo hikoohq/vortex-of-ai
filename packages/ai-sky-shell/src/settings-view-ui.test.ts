@@ -14,6 +14,7 @@ import {
   MARKET_CAPABILITY,
   invalidArgument,
   type EvaluationFeatureMode,
+  type ExternalMcpStatusResult,
   type ShellFocusPayload,
   type UiBridge,
   type UiPreferences,
@@ -386,6 +387,7 @@ function makeMockBridge(
     mcpPreview?: (mcpId: string, harnessId: string) => unknown;
     mcpSecretsStatus?: (mcpId: string, keys: string[]) => unknown;
     extGatewayStatus?: () => unknown;
+    externalMcpStatus?: () => ExternalMcpStatusResult | Promise<ExternalMcpStatusResult>;
     updateStatus?: Record<string, unknown>;
   } = {},
 ) {
@@ -553,6 +555,18 @@ function makeMockBridge(
           if (overrides.extGatewayStatus) return overrides.extGatewayStatus() as T;
           return [{ gatewayId: "litellm", secretRef: "gateway/litellm/apiKey", configured: false, destinationChanged: false }] as T;
         }
+        if (innerMethod === "externalMcp.status") {
+          if (overrides.externalMcpStatus) return (await overrides.externalMcpStatus()) as T;
+          return {
+            enabled: prefs.externalMcpEnabled === true,
+            daemonReady: true,
+            writtenPluginReady: true,
+            launcherReady: true,
+            launcherPath: "/Users/test/.hikoo/bin/hikoo-external-mcp",
+            claudeDesktopJson: '{\n  "mcpServers": {\n    "hikoo": {\n      "command": "/Users/test/.hikoo/bin/hikoo-external-mcp"\n    }\n  }\n}',
+            claudeCodeCommand: "claude mcp add --transport stdio --scope user hikoo -- '/Users/test/.hikoo/bin/hikoo-external-mcp'",
+          } as T;
+        }
         if (innerMethod === "mcp.confirm") return true as T;
         if (innerMethod === "mcp.secrets.set") return { configured: true } as T;
         if (innerMethod === "mcp.secrets.delete") return true as T;
@@ -686,6 +700,7 @@ describe("SettingsView 5-tab categorization & deep-link compatibility", () => {
             "busySendMode",
             "defaultWorkspacesDir",
             "defaultTerminalApp",
+            "externalMcp",
             "chatImageLimit",
             "quotaAutoRefresh",
             "harnessFallback",
@@ -726,6 +741,7 @@ describe("SettingsView 5-tab categorization & deep-link compatibility", () => {
             "busySendMode",
             "defaultWorkspacesDir",
             "defaultTerminalApp",
+            "externalMcp",
             "chatImageLimit",
             "showEvalDistillActions",
             "quotaAutoRefresh",
@@ -1944,6 +1960,444 @@ describe("SettingsView 5-tab categorization & deep-link compatibility", () => {
         }
       });
     } finally {
+      i18n.set(prev);
+    }
+  });
+});
+
+describe("SettingsView external MCP access card", () => {
+  it("normalizes externalMcp / external-mcp tab aliases to general", async () => {
+    const { resolveSettingsTabId } = await loadModule();
+    assert.equal(resolveSettingsTabId("externalMcp"), "general");
+    assert.equal(resolveSettingsTabId("external-mcp"), "general");
+  });
+
+  it("renders collapsed dimmed OFF preview with hint, skips background polls while OFF, persists toggle, and reacts to real production lifecycle events", async () => {
+    const { SettingsView } = await loadModule();
+    const prev = i18n.get();
+    try {
+      i18n.set("zh-CN");
+      let statusFetchCount = 0;
+      let currentStatus: ExternalMcpStatusResult = {
+        enabled: false,
+        daemonReady: true,
+        writtenPluginReady: false,
+        launcherReady: true,
+        launcherPath: "/Users/test/My Hikoo/bin/hikoo-external-mcp",
+        claudeDesktopJson: '{\n  "mcpServers": {\n    "hikoo": {\n      "command": "/Users/test/My Hikoo/bin/hikoo-external-mcp"\n    }\n  }\n}',
+        claudeCodeCommand: "claude mcp add --transport stdio --scope user hikoo -- '/Users/test/My Hikoo/bin/hikoo-external-mcp'",
+      };
+      await withFakeDom(async ({ container }) => {
+        const { bridge, patches, emitEvent } = makeMockBridge(
+          { locale: "zh-CN", externalMcpEnabled: false },
+          {
+            externalMcpStatus: () => {
+              statusFetchCount += 1;
+              return { ...currentStatus };
+            },
+          },
+        );
+        const root = createRoot(container as unknown as Element);
+        try {
+          await act(async () => {
+            root.render(
+              createElement(UiBridgeProvider, {
+                bridge,
+                scrollbars: "native",
+                children: createElement(SettingsView, {
+                  active: true,
+                  activeTab: "general",
+                  onTabChange: () => {},
+                  pathInstalled: true,
+                  onOpenPath: () => {},
+                }),
+              }),
+            );
+            await flushMicrotasks(8);
+          });
+
+          const row = container.findAll((el) => el.getAttribute("data-setting-row") === "externalMcp")[0];
+          assert.ok(row, "expected externalMcp setting row in General tab");
+          const toggle = row.findAll((el) => el.getAttribute("data-action") === "external-mcp-toggle")[0];
+          assert.ok(toggle, "expected external-mcp-toggle checkbox");
+          assert.equal(toggle.checked, false, "must default to off");
+          assert.match(row.textContent, /未开启/);
+          assert.match(row.textContent, /开启上方开关后配置生效/);
+          // B4/UX-07: snippets are collapsed by default in OFF state and expand dimmed on preview click.
+          assert.equal(row.findAll((el) => el.getAttribute("data-ext-mcp-snippet") === "desktop").length, 0);
+          const previewBtn = row.findAll((el) => el.getAttribute("data-action") === "external-mcp-toggle-preview")[0];
+          assert.ok(previewBtn, "expected preview toggle button in OFF state");
+          await act(async () => {
+            (getReactProps(previewBtn).onClick as (() => void) | undefined)?.();
+            await flushMicrotasks(4);
+          });
+          assert.match(row.textContent, /Claude Desktop/);
+          assert.match(row.textContent, /Claude Code CLI/);
+          assert.match(row.textContent, /My Hikoo\/bin\/hikoo-external-mcp/);
+          assert.equal(
+            row.findAll((el) => el.className.includes("sky-ext-mcp-snippets") && el.className.includes("is-dimmed")).length,
+            1,
+            "OFF preview snippets must be visually dimmed",
+          );
+
+          // B4: confirmed OFF state must skip background plugin/registry status polls.
+          const countAfterOffLoad = statusFetchCount;
+          await act(async () => {
+            emitEvent("shell.plugins.changed", {});
+            emitEvent("throne.registry.changed", {});
+            emitEvent("throne.plugin.updated", {});
+            await flushMicrotasks(6);
+          });
+          assert.equal(statusFetchCount, countAfterOffLoad, "confirmed OFF state must not poll disk on plugin events");
+
+          // Toggle ON while writtenPluginReady is still false -> waiting badge, snippets shown un-dimmed.
+          currentStatus = { ...currentStatus, enabled: true, writtenPluginReady: false };
+          const onToggle = getReactProps(toggle).onChange as ((ev: { target: { checked: boolean } }) => void) | undefined;
+          assert.equal(typeof onToggle, "function");
+          await act(async () => {
+            onToggle?.({ target: { checked: true } });
+            await flushMicrotasks(8);
+          });
+          assert.deepEqual(patches.at(-1), { externalMcpEnabled: true });
+          assert.match(row.textContent, /待启用「如AI所书」/);
+          assert.equal(row.findAll((el) => el.className.includes("is-dimmed")).length, 0);
+
+          // M07: real production topics drive readiness updates; fake plugins.changed is ignored.
+          currentStatus = { ...currentStatus, writtenPluginReady: true, launcherReady: true };
+          const countBeforeFake = statusFetchCount;
+          await act(async () => {
+            emitEvent("plugins.changed", {});
+            await flushMicrotasks(6);
+          });
+          assert.equal(statusFetchCount, countBeforeFake, "non-production plugins.changed must not drive status");
+          await act(async () => {
+            emitEvent("shell.plugins.changed", {});
+            await flushMicrotasks(8);
+          });
+          assert.match(row.textContent, /已就绪/);
+
+          // M07: throne.registry.changed & throne.plugin.updated also refresh readiness.
+          currentStatus = { ...currentStatus, writtenPluginReady: false };
+          await act(async () => {
+            emitEvent("throne.registry.changed", {});
+            await flushMicrotasks(8);
+          });
+          assert.match(row.textContent, /待启用「如AI所书」/);
+          currentStatus = { ...currentStatus, writtenPluginReady: true };
+          await act(async () => {
+            emitEvent("throne.plugin.updated", {});
+            await flushMicrotasks(8);
+          });
+          assert.match(row.textContent, /已就绪/);
+
+          // M07: throne.disconnected immediately drops Ready badge to Service Unavailable.
+          await act(async () => {
+            emitEvent("throne.disconnected", {});
+            await flushMicrotasks(6);
+          });
+          assert.doesNotMatch(row.textContent, /已就绪/);
+          assert.match(row.textContent, /后台服务未就绪/);
+
+          // Launcher failure after reconnect shows repair hint and refresh recovers.
+          currentStatus = { ...currentStatus, launcherReady: false };
+          await act(async () => {
+            emitEvent("throne.reconnected", {});
+            await flushMicrotasks(8);
+          });
+          assert.match(row.textContent, /启动器待修复/);
+          const refreshBtn = row.findAll((el) => el.getAttribute("data-action") === "external-mcp-refresh")[0];
+          assert.ok(refreshBtn, "expected launcher refresh button");
+          currentStatus = { ...currentStatus, launcherReady: true };
+          await act(async () => {
+            (getReactProps(refreshBtn).onClick as (() => void) | undefined)?.();
+            await flushMicrotasks(8);
+          });
+          assert.match(row.textContent, /已就绪/);
+        } finally {
+          await act(async () => { root.unmount(); });
+        }
+      });
+    } finally {
+      i18n.set(prev);
+    }
+  });
+
+  it("M01: calibrates against persisted disk state on write-through timeout/offline and auto-reconciles on late retry commit", async () => {
+    const { SettingsView } = await loadModule();
+    const { PreferencesStore } = await import("./preferences.js");
+    const { unavailable } = await import("@hikoo-core/ai-law-contracts");
+    const prev = i18n.get();
+    try {
+      i18n.set("zh-CN");
+      let diskEnabled = true;
+      let allowWriteThrough = false;
+      let daemonOnline = true;
+
+      const store = new PreferencesStore({
+        defaults: { locale: "zh-CN", externalMcpEnabled: true },
+        retryDelaysMs: [25],
+        writeThroughReturnsFullSnapshot: true,
+        writeThrough: async (patch) => {
+          if (!allowWriteThrough) throw unavailable("Host preferences temporarily offline.");
+          if (typeof patch.externalMcpEnabled === "boolean") diskEnabled = patch.externalMcpEnabled;
+          return { ...DEFAULT_UI_PREFERENCES, locale: "zh-CN", externalMcpEnabled: diskEnabled };
+        },
+      });
+      await store.load();
+
+      await withFakeDom(async ({ container }) => {
+        const { bridge, emitEvent } = makeMockBridge(
+          { locale: "zh-CN", externalMcpEnabled: true },
+          {
+            externalMcpStatus: () => {
+              if (!daemonOnline) throw unavailable("daemon offline");
+              return {
+                enabled: diskEnabled,
+                daemonReady: true,
+                writtenPluginReady: true,
+                launcherReady: true,
+                launcherPath: "/Users/test/.hikoo/bin/hikoo-external-mcp",
+                claudeDesktopJson: '{"mcpServers":{"hikoo":{"command":"/Users/test/.hikoo/bin/hikoo-external-mcp"}}}',
+                claudeCodeCommand: "claude mcp add --transport stdio --scope user hikoo -- '/Users/test/.hikoo/bin/hikoo-external-mcp'",
+              };
+            },
+          },
+        );
+        bridge.getPreferences = () => store.load();
+        bridge.setPreferences = (patch) => store.update(patch);
+        bridge.onPreferencesChange = (listener) => store.subscribe(listener);
+
+        const root = createRoot(container as unknown as Element);
+        try {
+          await act(async () => {
+            root.render(
+              createElement(UiBridgeProvider, {
+                bridge,
+                scrollbars: "native",
+                children: createElement(SettingsView, {
+                  active: true,
+                  activeTab: "general",
+                  onTabChange: () => {},
+                  pathInstalled: true,
+                  onOpenPath: () => {},
+                }),
+              }),
+            );
+            await flushMicrotasks(8);
+          });
+
+          const row = container.findAll((el) => el.getAttribute("data-setting-row") === "externalMcp")[0];
+          assert.ok(row);
+          const toggle = row.findAll((el) => el.getAttribute("data-action") === "external-mcp-toggle")[0];
+          assert.ok(toggle);
+          assert.equal(toggle.checked, true);
+          assert.match(row.textContent, /已就绪/);
+
+          // 1) Write-through hits UNAVAILABLE while daemon still reports diskEnabled=true:
+          // UI must NOT falsely show "未开启" or uncheck; must show pending sync warning.
+          await act(async () => {
+            (getReactProps(toggle).onChange as ((ev: { target: { checked: boolean } }) => void) | undefined)?.({
+              target: { checked: false },
+            });
+            await flushMicrotasks(8);
+          });
+          assert.equal(toggle.checked, true, "checkbox must stay calibrated to persisted diskEnabled=true while pending");
+          assert.match(row.textContent, /待同步（当前仍开启）/);
+          assert.doesNotMatch(row.textContent, /未开启/);
+
+          // 2) Daemon goes offline too -> UI must show Service Unavailable (unconfirmed), never Off.
+          daemonOnline = false;
+          await act(async () => {
+            emitEvent("throne.disconnected", {});
+            await flushMicrotasks(6);
+          });
+          assert.match(row.textContent, /后台服务未就绪/);
+          assert.doesNotMatch(row.textContent, /未开启/);
+
+          // 3) Host recovers & background retry commits diskEnabled=false -> UI auto-updates to confirmed Off without extra click.
+          daemonOnline = true;
+          allowWriteThrough = true;
+          await act(async () => {
+            emitEvent("throne.reconnected", {});
+            await new Promise((r) => setTimeout(r, 80));
+            await flushMicrotasks(10);
+          });
+          assert.equal(diskEnabled, false);
+          assert.equal(toggle.checked, false, "checkbox must auto-calibrate to false once retry commits");
+          assert.match(row.textContent, /未开启/);
+        } finally {
+          await act(async () => { root.unmount(); });
+        }
+      });
+    } finally {
+      i18n.set(prev);
+    }
+  });
+
+  it("handles toggle write rejection rollback, out-of-order status responses, clipboard copy without success toast & copy failure, en locale, and CSS rules", async () => {
+    const { SettingsView } = await loadModule();
+    const prev = i18n.get();
+    const prevNavigator = Object.getOwnPropertyDescriptor(globalThis, "navigator");
+    try {
+      i18n.set("en");
+      const copied: string[] = [];
+      let clipboardShouldFail = false;
+      Object.defineProperty(globalThis, "navigator", {
+        configurable: true,
+        writable: true,
+        value: {
+          clipboard: {
+            writeText: async (text: string) => {
+              if (clipboardShouldFail) throw new Error("clipboard denied");
+              copied.push(text);
+            },
+          },
+        },
+      });
+
+      const resolvers: Array<(value: ExternalMcpStatusResult) => void> = [];
+      let shouldRejectToggle = true;
+      await withFakeDom(async ({ container }) => {
+        const { bridge, emitEvent } = makeMockBridge(
+          { locale: "en", externalMcpEnabled: false },
+          {
+            externalMcpStatus: () =>
+              new Promise<ExternalMcpStatusResult>((resolve) => {
+                resolvers.push(resolve);
+              }),
+          },
+        );
+        const origSetPrefs = bridge.setPreferences.bind(bridge);
+        bridge.setPreferences = async (patch) => {
+          if (shouldRejectToggle) throw invalidArgument("forbidden test");
+          return origSetPrefs(patch);
+        };
+
+        const root = createRoot(container as unknown as Element);
+        try {
+          await act(async () => {
+            root.render(
+              createElement(UiBridgeProvider, {
+                bridge,
+                scrollbars: "native",
+                children: createElement(SettingsView, {
+                  active: true,
+                  activeTab: "general",
+                  onTabChange: () => {},
+                  pathInstalled: true,
+                  onOpenPath: () => {},
+                }),
+              }),
+            );
+            await flushMicrotasks(6);
+          });
+
+          // Trigger a second status request via real production topic while first is still pending; resolve #2 before #1.
+          await act(async () => {
+            emitEvent("shell.plugins.changed", {});
+            await flushMicrotasks(4);
+          });
+          assert.equal(resolvers.length, 2, "expected two in-flight status requests");
+
+          const freshStatus: ExternalMcpStatusResult = {
+            enabled: false,
+            daemonReady: true,
+            writtenPluginReady: true,
+            launcherReady: true,
+            launcherPath: "/fresh/hikoo-external-mcp",
+            claudeDesktopJson: '{"mcpServers":{"hikoo":{"command":"/fresh/hikoo-external-mcp"}}}',
+            claudeCodeCommand: "claude mcp add --transport stdio --scope user hikoo -- '/fresh/hikoo-external-mcp'",
+          };
+          const staleStatus: ExternalMcpStatusResult = {
+            enabled: false,
+            daemonReady: true,
+            writtenPluginReady: true,
+            launcherReady: true,
+            launcherPath: "/stale/hikoo-external-mcp",
+            claudeDesktopJson: '{"mcpServers":{"hikoo":{"command":"/stale/hikoo-external-mcp"}}}',
+            claudeCodeCommand: "claude mcp add --transport stdio --scope user hikoo -- '/stale/hikoo-external-mcp'",
+          };
+          await act(async () => {
+            resolvers[1]!(freshStatus);
+            await flushMicrotasks(6);
+            resolvers[0]!(staleStatus);
+            await flushMicrotasks(6);
+          });
+
+          const row = container.findAll((el) => el.getAttribute("data-setting-row") === "externalMcp")[0];
+          assert.ok(row);
+          assert.match(row.textContent, /External Clients \(MCP\)/);
+          assert.match(row.textContent, /Turn on the switch above for this config to take effect/);
+          assert.doesNotMatch(row.textContent, /[\u4e00-\u9fff]/, "English locale must not leak Chinese characters");
+
+          // Expand OFF preview to verify fresher status won over late stale response.
+          const previewBtn = row.findAll((el) => el.getAttribute("data-action") === "external-mcp-toggle-preview")[0];
+          assert.ok(previewBtn);
+          await act(async () => {
+            (getReactProps(previewBtn).onClick as (() => void) | undefined)?.();
+            await flushMicrotasks(4);
+          });
+          assert.match(row.textContent, /\/fresh\/hikoo-external-mcp/, "newer status must win over late stale response");
+          assert.doesNotMatch(row.textContent, /\/stale\/hikoo-external-mcp/);
+
+          // Negative case: toggle persistence failure rolls checkbox back to false.
+          const toggle = row.findAll((el) => el.getAttribute("data-action") === "external-mcp-toggle")[0];
+          assert.ok(toggle);
+          await act(async () => {
+            (getReactProps(toggle).onChange as ((ev: { target: { checked: boolean } }) => void) | undefined)?.({
+              target: { checked: true },
+            });
+            await flushMicrotasks(8);
+          });
+          assert.equal(toggle.checked, false, "failed setPreferences must roll checkbox back");
+          shouldRejectToggle = false;
+
+          // Copy Desktop JSON & CLI command succeed with inline button feedback (no redundant success toast, UX-08).
+          const copyDesktopBtn = row.findAll((el) => el.getAttribute("data-action") === "copy-external-mcp-desktop")[0];
+          const copyCliBtn = row.findAll((el) => el.getAttribute("data-action") === "copy-external-mcp-cli")[0];
+          assert.ok(copyDesktopBtn && copyCliBtn);
+          await act(async () => {
+            (getReactProps(copyDesktopBtn).onClick as (() => void) | undefined)?.();
+            await flushMicrotasks(6);
+          });
+          assert.equal(copied.at(-1), freshStatus.claudeDesktopJson);
+          assert.equal(copyDesktopBtn.textContent.trim(), "Copied");
+          assert.equal(
+            container.findAll((el) => el.className.includes("paper-toast")).length,
+            0,
+            "copy success must use inline button state without spawning an overlapping success toast",
+          );
+
+          await act(async () => {
+            (getReactProps(copyCliBtn).onClick as (() => void) | undefined)?.();
+            await flushMicrotasks(6);
+          });
+          assert.equal(copied.at(-1), freshStatus.claudeCodeCommand);
+          assert.equal(copyCliBtn.textContent.trim(), "Copied");
+
+          // Negative case: clipboard rejection does not falsely mark button as Copied.
+          clipboardShouldFail = true;
+          await act(async () => {
+            (getReactProps(copyDesktopBtn).onClick as (() => void) | undefined)?.();
+            await flushMicrotasks(6);
+          });
+          assert.equal(copyDesktopBtn.textContent.trim(), "Copy JSON");
+        } finally {
+          await act(async () => { root.unmount(); });
+        }
+      });
+
+      // B6 + UX-02: extract all .sky-ext-mcp-* CSS rules (including @media blocks) instead of magic byte slicing.
+      const css = await readFile(join(uiSrcDir, "styles.css"), "utf8");
+      const extMcpRules = extractCssRulesByPrefix(css, [".sky-ext-mcp-"]);
+      assert.ok(extMcpRules.length > 0, "expected .sky-ext-mcp-* CSS rules");
+      assert.doesNotMatch(extMcpRules, /#[0-9a-fA-F]{3,8}\b/, "external MCP CSS must not hardcode hex colors");
+      assert.doesNotMatch(extMcpRules, /transition\s*:\s*all\b/i, "external MCP CSS must not use transition: all");
+      assert.match(extMcpRules, /\.sky-ext-mcp-code\s*\{[^}]*white-space:\s*pre-wrap/, "JSON & CLI code blocks must wrap cleanly");
+      assert.match(extMcpRules, /\.sky-ext-mcp-code\s*\{[^}]*overflow-wrap:\s*anywhere/, "JSON & CLI code blocks must avoid horizontal clipping");
+    } finally {
+      if (prevNavigator) Object.defineProperty(globalThis, "navigator", prevNavigator);
+      else delete (globalThis as Record<string, unknown>).navigator;
       i18n.set(prev);
     }
   });

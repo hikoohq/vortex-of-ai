@@ -6,7 +6,7 @@ import { test, type TestContext } from "node:test";
 import { DETAIL_CODES, failedPrecondition } from "@hikoo-core/ai-law-contracts";
 import {
   allocatePlannedWorkspaceRootPath, allocateWorkspaceRootPath, createWorkspaceInDefaultDir, planWorkspaceRootPath,
-  defaultWorkspacesDirPath, readDefaultWorkspacesDir, validateDefaultWorkspacesDir, validateDefaultWorkspacesDirSetting,
+  defaultWorkspacesDirPath, readDefaultWorkspacesDir, readExternalMcpEnabled, validateDefaultWorkspacesDir, validateDefaultWorkspacesDirSetting,
 } from "./default-workspaces-dir.js";
 import { createWorkspace } from "./files.js";
 
@@ -16,6 +16,28 @@ async function fixture(t: TestContext) {
   const home = join(userHome, ".hikoo");
   return { userHome, home, base: join(userHome, "hikoo-workspaces") };
 }
+
+test("external MCP reads the saved boolean on each call and fails closed on old or damaged preferences", async t => {
+  const { home } = await fixture(t);
+  const dir = join(home, "desktop"), file = join(dir, "ui-preferences.json");
+  assert.equal(await readExternalMcpEnabled(home), false);
+  await mkdir(dir, { recursive: true });
+  for (const [body, enabled] of [
+    ['{"locale":"en","theme":"night"}', false],
+    ['{"externalMcpEnabled":"true"}', false],
+    ['{"externalMcpEnabled":1}', false],
+    ['{"externalMcpEnabled":true}', true],
+    ['{"externalMcpEnabled":', false],
+    ['{"externalMcpEnabled":true}', true],
+    ['{"externalMcpEnabled":false}', false],
+  ] as const) {
+    await writeFile(file, body);
+    assert.equal(await readExternalMcpEnabled(home), enabled, body);
+  }
+  await rm(file);
+  await mkdir(file);
+  assert.equal(await readExternalMcpEnabled(home), false);
+});
 
 test("default workspace directory rejects unsafe paths, including symlink targets and missing descendants", async t => {
   const { userHome, home, base } = await fixture(t);

@@ -46,6 +46,7 @@ import {
   type StartupLanding,
 } from "./types.js";
 import { MacosPermissionsRow } from "./MacosPermissionsRow.js";
+import { ExternalMcpSettingsRow } from "./ExternalMcpSettingsRow.js";
 import {
   CredentialsSettingsTab,
   type CredentialsFocusRequest,
@@ -177,6 +178,8 @@ export function resolveSettingsTabId(tab?: string): SettingsTabId | undefined {
   switch (tab.trim()) {
     case "general":
     case "chat":
+    case "externalMcp":
+    case "external-mcp":
       return "general";
     case "appearance":
     case "interaction":
@@ -252,11 +255,13 @@ export interface SettingsViewProps {
 }
 
 function GeneralSettingsTab({
+  active,
   pathInstalled,
   onOpenPath,
   onOpenHarnessFallback,
   evaluationEnabled,
 }: {
+  active: boolean;
   pathInstalled: boolean;
   onOpenPath: () => void;
   onOpenHarnessFallback: () => void;
@@ -467,6 +472,8 @@ function GeneralSettingsTab({
         <DefaultWorkspacesDirSettingRow draft={wsDirDraft} />
 
         <DefaultTerminalSettingRow />
+
+        <ExternalMcpSettingsRow active={active} />
 
         {!pathInstalled && (
           <div className="paper-settings-row" data-setting-row="harnessFallback">
@@ -1618,6 +1625,7 @@ export function SettingsView({
       label: tr("sky.settings.tabGeneral", "常规与对话"),
       content: (
         <GeneralSettingsTab
+          active={active && effectiveActiveTab === "general"}
           pathInstalled={pathInstalled}
           onOpenPath={onOpenPath}
           onOpenHarnessFallback={() => onTabChange("harness")}

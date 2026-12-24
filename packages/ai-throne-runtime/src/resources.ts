@@ -22,6 +22,7 @@ import {
   resolveModelQuotaBucketsFromCatalog,
   runtimeQuotaCooldownEndsAt,
   type BuiltinMcpListResult,
+  type ExternalMcpStatusResult,
   type GatewayQuotaSnapshot,
   type HarnessRecoverResult,
   type HarnessModelCatalogEntry,
@@ -1539,11 +1540,15 @@ export class OpenResources {
     }
   }
 
-  plugin(history?: Pick<SessionHistory, "archive">): PluginModule {
+  plugin(history?: Pick<SessionHistory, "archive">, externalMcpStatus?: () => Promise<ExternalMcpStatusResult>): PluginModule {
     const baseHandlers = {
       ...this.network.methods(),
       ...this.tags.methods(),
       ...this.hostMcp,
+      "externalMcp.status": () => {
+        if (!externalMcpStatus) throw notSupported("External MCP requires the Hikoo daemon.");
+        return externalMcpStatus();
+      },
       ...this.notifications.methods(),
       ...this.workspaceServices.methods(),
       "sessions.archive": (p, c) => {
