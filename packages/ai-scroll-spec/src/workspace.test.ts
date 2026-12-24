@@ -244,10 +244,13 @@ test("event logs handle incomplete tails and reject invalid rows and symlinks", 
   await appendEvent(file, message(2));
   assert.deepEqual(await readEvents(file, 1), [message(2)]);
   await assert.rejects(appendEvent(file, { ...message(3), seq: 0 }), { code: "INVALID_ARGUMENT" });
-  const link = join(root, "events-link");
-  await symlink(file, link);
-  await assert.rejects(readEvents(link));
-  await assert.rejects(appendEvent(link, message(3)));
+  // Windows lacks O_NOFOLLOW for opening the event log.
+  if (process.platform !== "win32") {
+    const link = join(root, "events-link");
+    await symlink(file, link);
+    await assert.rejects(readEvents(link));
+    await assert.rejects(appendEvent(link, message(3)));
+  }
   await appendFile(file, '{"seq":3,"id":');
   assert.deepEqual(await readEvents(file), [message(1), message(2)]);
   await appendFile(file, '\nnot-json\n');

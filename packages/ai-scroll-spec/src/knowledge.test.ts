@@ -47,7 +47,8 @@ test("global historian config, inheritance resolution, and multi-workspace Knowl
   assert.equal(resolveEffectiveHistorianConfig(def, {}).mode, "inherit");
   const saved = await writeGlobalHistorianConfig(home, { ...def, enabled: true, harnessId: "codex", repoDocsRelPath: "" });
   assert.equal("repoDocsRelPath" in saved, false);
-  assert.equal((await stat(join(home, "historian.json"))).mode & 0o777, 0o600);
+  // Windows stat does not report POSIX owner-only permissions.
+  if (process.platform !== "win32") assert.equal((await stat(join(home, "historian.json"))).mode & 0o777, 0o600);
   const patched = await patchGlobalHistorianConfig(home, { identityId: "hist-1", defaultInstruction: "Focus on pitfalls" });
   assert.equal(patched.identityId, "hist-1");
   assert.equal(patched.harnessId, undefined);

@@ -83,7 +83,8 @@ test("ACP retries once after the timed-out child and its mounted resources have 
       diagnostics: [[/waiting for fixture MCP/, "MCP startup"]],
       ...(number === 1 && { onStop: cleanup }),
     });
-    return openAcpSession(connection, { ...agent, cwd: f.cwd, sessionOpenTimeoutMs: 120,
+    // The first attempt must time out. Allow the retry time to start a fresh process on Windows.
+    return openAcpSession(connection, { ...agent, cwd: f.cwd, sessionOpenTimeoutMs: number === 1 ? 120 : 5_000,
       mcpServers: [{ type: "http", name: "fixture", url: "http://localhost", headers: [{ name: "authorization", value: "private-fixture" }] }],
     }).catch(error => { firstError = error; throw error; });
   });
