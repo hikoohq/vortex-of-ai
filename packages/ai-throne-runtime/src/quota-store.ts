@@ -49,7 +49,8 @@ const snapshotSchema = z.object({
   balanceBreakdown: z.array(z.object({ label, amount: z.number(), unit,
     kind: z.enum(["cash", "grant", "credits", "key-limit", "account-credits"]).optional() })).max(8).optional(),
 });
-const cacheSchema = z.object({ version: z.literal(1), items: z.array(z.unknown()) });
+const cacheSchema = z.object({ version: z.literal(1), items: z.array(z.unknown()),
+  invalidatedAt: z.record(z.string(), z.number().int().nonnegative()).optional() });
 const key = (scope: Scope, scopeId: string, bucket?: string) => quotaScopeKey({ scope, id: scopeId, bucket });
 
 function preserveWindowReset(window: QuotaWindow, snapshot: UnifiedQuotaSnapshot, observedAt: string): QuotaWindow {
@@ -128,8 +129,10 @@ export class QuotaStore {
   private readonly lastEmittedAt = new Map<string, number>();
   private readonly lastEmittedSnapshot = new Map<string, StoredQuotaSnapshot>();
   private readonly activeFingerprints = new Map<string, string | null>();
+  private readonly invalidatedAt = new Map<string, number>();
   private readonly windowTimes = new WeakMap<QuotaWindow, string>();
   private generation = 0;
+  private dirty = false;
 
   constructor(
     home: string, privateRoot: string, private readonly emit?: (event: QuotaChangedEvent) => void,
@@ -161,9 +164,12 @@ export class QuotaStore {
     }
     const cache = cacheSchema.safeParse(data);
     if (!cache.success) return;
+    for (const [id, at] of Object.entries(cache.data.invalidatedAt ?? {})) {
+      if (at > (this.invalidatedAt.get(id) ?? -Infinity)) this.invalidatedAt.set(id, at);
+    }
     for (const value of cache.data.items) {
       const snapshot = sanitize(value, this.windowTimes, true);
-      if (!snapshot) continue;
+      if (!snapshot || !this.isAfterInvalidation(snapshot.scope, snapshot.scopeId, snapshot)) continue;
       delete snapshot.message;
       const id = key(snapshot.scope, snapshot.scopeId, snapshot.bucket);
       if (canReplaceObservation(this.latestObservation(id), snapshot)) {
@@ -178,7 +184,7 @@ export class QuotaStore {
   observe(scope: Scope, scopeId: string, update: HarnessQuotaUpdate): void {
     const { bucket } = update;
     if (bucket !== undefined && !isValidQuotaBucket(bucket)) return;
-    if (!this.acceptsFingerprint(scope, scopeId, update.accountFingerprint)) return;
+    if (!this.acceptsFingerprint(scope, scopeId, update.accountFingerprint) || !this.isAfterInvalidation(scope, scopeId, update)) return;
     const id = key(scope, scopeId, bucket), pending = this.flights.get(id);
     if (pending?.started || (pending?.observation &&
       (update.updatedWindowBucket !== undefined || pending.observation.updatedWindowBucket !== undefined))) {
@@ -265,7 +271,7 @@ export class QuotaStore {
     const { updatedWindowBucket } = update;
     if (updatedWindowBucket != null && !isValidQuotaBucket(updatedWindowBucket)) return null;
     const report = sanitize({ ...update, scope, scopeId }, this.windowTimes);
-    if (!report || !this.acceptsFingerprint(scope, scopeId, report.accountFingerprint)) return null;
+    if (!report || !this.acceptsFingerprint(scope, scopeId, report.accountFingerprint) || !this.isAfterInvalidation(scope, scopeId, report)) return null;
     const { bucket } = report;
     const id = key(scope, scopeId, bucket);
     const previous = this.latestObservation(id);
@@ -348,6 +354,11 @@ export class QuotaStore {
       (expected === undefined || observed === expected);
   }
 
+  isAfterInvalidation(scope: Scope, scopeId: string, sample: Pick<HarnessQuotaUpdate, "checkedAt" | "accountFingerprint">): boolean {
+    const at = this.invalidatedAt.get(key(scope, scopeId));
+    return sample.accountFingerprint !== undefined || at === undefined || Date.parse(sample.checkedAt) > at;
+  }
+
   async setActiveFingerprint(scope: Scope, scopeId: string, fingerprint: string | null | undefined): Promise<void> {
     const id = key(scope, scopeId);
     const previous = this.activeFingerprints.get(id);
@@ -372,11 +383,18 @@ export class QuotaStore {
     return snapshot && this.acceptsFingerprint(scope, scopeId, snapshot.accountFingerprint, expectedFingerprint) ? snapshot : null;
   }
 
-  invalidate(scope: Scope, scopeId: string, bucket?: string, options?: { loggedOut?: boolean; forceEmit?: boolean }): Promise<void> {
+  invalidate(scope: Scope, scopeId: string, bucket?: string, options?: {
+    loggedOut?: boolean; forceEmit?: boolean; invalidatedAt?: number;
+  }): Promise<void> {
     if (bucket === undefined) {
       const id = key(scope, scopeId);
       if (options?.loggedOut) this.activeFingerprints.set(id, null);
       else this.activeFingerprints.delete(id);
+      const at = options?.invalidatedAt;
+      if (at !== undefined && at > (this.invalidatedAt.get(id) ?? -Infinity)) {
+        this.invalidatedAt.set(id, at);
+        this.dirty = true;
+      }
     }
     return this.invalidateObservations(scope, scopeId, bucket, options?.forceEmit);
   }
@@ -401,7 +419,8 @@ export class QuotaStore {
       this.runtimeCooldowns.delete(candidate);
       this.items.delete(candidate);
     }
-    const saved = cleared.size ? this.persist() : undefined;
+    if (cleared.size) this.dirty = true;
+    const saved = this.flushInvalidations();
     if (forceEmit) cleared.add(bucket);
     for (const clearedBucket of cleared)
       this.emit?.({ scope, scopeId, ...(clearedBucket && { bucket: clearedBucket }), snapshot: null });
@@ -413,20 +432,30 @@ export class QuotaStore {
     await this.writer.run(async () => {});
   }
 
-  private persist(): Promise<void> {
-    // Restore each scope's last successful observation before its temporary cooldown.
-    return this.writer.run(() => writeJsonAtomic(this.file, { version: 1,
-      items: [...this.items.values(), ...this.runtimeCooldowns.values()].map(({ message, planLabel, consoleUrl, balanceBreakdown, burnRate, windows, ...row }) => ({
-        ...row,
-        ...(windows && { windows: windows.map(window => {
-          const { key, label, status, usedPercent, remaining, limit, unit, resetsAt, windowMinutes, bucket } = window;
-          const observedAt = this.windowTimes.get(window);
-          return { key, ...(isQuotaWindowShortLabel(label) && { label }), ...(status && { status }),
-            usedPercent, remaining, limit, unit, resetsAt, windowMinutes, ...(bucket && { bucket }),
-            ...(observedAt && observedAt !== row.checkedAt && { observedAt }) };
-        }) }),
-      })),
-    }, { mode: 0o600 }));
+  flushInvalidations(): Promise<void> | undefined {
+    if (this.dirty) return this.persist(true);
+  }
+
+  private persist(onlyInvalidations = false): Promise<void> {
+    return this.writer.run(async () => {
+      if (onlyInvalidations && !this.dirty) return;
+      const generation = this.generation;
+      // Restore each scope's last successful observation before its temporary cooldown.
+      await writeJsonAtomic(this.file, { version: 1,
+        ...(this.invalidatedAt.size && { invalidatedAt: Object.fromEntries(this.invalidatedAt) }),
+        items: [...this.items.values(), ...this.runtimeCooldowns.values()].map(({ message, planLabel, consoleUrl, balanceBreakdown, burnRate, windows, ...row }) => ({
+          ...row,
+          ...(windows && { windows: windows.map(window => {
+            const { key, label, status, usedPercent, remaining, limit, unit, resetsAt, windowMinutes, bucket } = window;
+            const observedAt = this.windowTimes.get(window);
+            return { key, ...(isQuotaWindowShortLabel(label) && { label }), ...(status && { status }),
+              usedPercent, remaining, limit, unit, resetsAt, windowMinutes, ...(bucket && { bucket }),
+              ...(observedAt && observedAt !== row.checkedAt && { observedAt }) };
+          }) }),
+        })),
+      }, { mode: 0o600 });
+      if (generation === this.generation) this.dirty = false;
+    });
   }
 }
 

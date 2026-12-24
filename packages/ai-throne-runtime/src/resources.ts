@@ -166,10 +166,21 @@ type QuotaChase = Pick<ChaseRuntime, "onSessionQuota" | "sessionQuotaScope" | "c
 type StoredQuotaScope = z.infer<typeof storedQuotaScope>;
 type StoredQuotaInput = QuotaRefreshInput & { scope: StoredQuotaScope };
 type StoredQuotaTarget = Pick<StoredQuotaInput, "scope" | "scopeId">;
+const quotaProbeSkipped = Symbol("quota probe skipped");
 type GatewayQuotaReport = Omit<GatewayQuotaSnapshot, "state"> & { state: GatewayQuotaSnapshot["state"] | "rate_limited" };
 
 function projectQuotaScope(snapshot: UnifiedQuotaSnapshot, scope: StoredQuotaScope, scopeId: string): UnifiedQuotaSnapshot {
   return snapshot.scope === scope && snapshot.scopeId === scopeId ? snapshot : { ...snapshot, scope, scopeId };
+}
+
+function primaryNativeHarness(targetId: string, resources: readonly Resource[]): Harness | undefined {
+  let primary: Harness | undefined;
+  for (const row of resources) {
+    if (row.kind !== "harness" || row.targetId !== targetId || row.nativeExtensions === false) continue;
+    if (row.id === targetId) return row;
+    if (!primary || row.id < primary.id) primary = row;
+  }
+  return primary;
 }
 
 function quotaCrossedReset(snapshot: HarnessQuotaUpdate, now: number, exhaustedOnly: boolean): boolean {
@@ -452,13 +463,8 @@ export class OpenResources {
     this.harnessAccounts = new HarnessAccountManager({ home, privateRoot,
       adapterFor: async (target) => services.chase.adapters.get(target), emit: () => {},
       getQuota: account => this.cachedQuota("account", account.id, undefined, account),
-      clearQuota: async account => {
-        const target = await this.quotaTarget("account", account.id, account);
-        if (target.scope === "harness") this.nativeQuotaMirrors.set(target.scopeId, account.id);
-        await this.quota.invalidate(target.scope, target.scopeId, undefined, {
-          loggedOut: account.lastAuthState === "logged-out", forceEmit: true,
-        });
-      },
+      clearQuota: account => this.clearAccountQuota(account),
+      flushQuotaInvalidations: () => this.quota.flushInvalidations(),
       resolveModelQuotaBuckets: (targetId, model) => this.resolveModelQuotaBuckets(targetId, model),
       ...services.harnessAccounts, confirm: (harness) => this.confirmSession(harness, [], false), terminals: services.terminals });
     this.unifiedUsage = new UnifiedUsageService(privateRoot, {
@@ -685,9 +691,10 @@ export class OpenResources {
         const adapter = this.chase.adapters.get(harness.targetId);
         if (!adapter?.readQuotaOffline || (!this.vault.confirmedHarness(harness.id) &&
             this.vault.legacyHarnessConfirmationState(harness.id) === "pending")) continue;
-        const account = native.get(harness.id);
+        const primary = harness.nativeExtensions === false ? harness : primaryNativeHarness(harness.targetId, resources) ?? harness;
+        const account = native.get(primary.id);
         if (account?.enabled === false || account?.lastAuthState === "logged-out") continue;
-        const canonical = { scope: "harness", scopeId: harness.id } as const;
+        const canonical = { scope: "harness", scopeId: primary.id } as const;
         if (adapter.capabilities.quotaBuckets !== "model-family") {
           add(account ? { scope: "account", scopeId: account.id } : canonical, canonical);
           continue;
@@ -1031,12 +1038,7 @@ export class OpenResources {
   }
 
   private async nativeQuotaTarget(targetId: string, account?: HarnessAccountRecord, resources?: readonly Resource[]): Promise<StoredQuotaTarget | undefined> {
-    let primary: Harness | undefined;
-    for (const row of resources ?? (await this.catalog.read(["harness"])).resources) {
-      if (row.kind !== "harness" || row.targetId !== targetId || row.nativeExtensions === false) continue;
-      if (row.id === targetId) return { scope: "harness", scopeId: row.id };
-      if (!primary || row.id < primary.id) primary = row;
-    }
+    const primary = primaryNativeHarness(targetId, resources ?? (await this.catalog.read(["harness"])).resources);
     if (primary) return { scope: "harness", scopeId: primary.id };
     const native = account ?? await this.harnessAccounts.findRecord(nativeHarnessAccountId(targetId));
     if (native?.isNative === true) return { scope: "account", scopeId: native.id };
@@ -1050,10 +1052,13 @@ export class OpenResources {
   private async syncNativeQuotaMirror(scopeId: string, resources: readonly Resource[], targetId?: string) {
     const nativeId = targetId && nativeHarnessAccountId(targetId);
     const account = isValidHikooId(nativeId) ? await this.harnessAccounts.findRecord(nativeId) : undefined;
-    const primary = account?.isNative === true ? await this.nativeQuotaTarget(account.targetId, account, resources) : undefined;
-    if (primary?.scope !== "harness" || primary.scopeId !== scopeId || !nativeId) {
+    if (account?.isNative !== true || !nativeId) {
       this.nativeQuotaMirrors.delete(scopeId);
       return;
+    }
+    if (primaryNativeHarness(account.targetId, resources)?.id !== scopeId) {
+      this.nativeQuotaMirrors.delete(scopeId);
+      return account;
     }
     if (this.nativeQuotaMirrors.get(scopeId) === nativeId) return account;
     // A newly available native Harness supersedes the account-only fallback.
@@ -1062,6 +1067,22 @@ export class OpenResources {
     else this.chase.clearSessionQuotaScope("account", nativeId);
     this.nativeQuotaMirrors.set(scopeId, nativeId);
     return account;
+  }
+
+  private async clearAccountQuota(account: HarnessAccountRecord): Promise<void> {
+    const options = { loggedOut: account.lastAuthState === "logged-out", forceEmit: true, invalidatedAt: Date.now() };
+    if (account.isNative !== true) return this.quota.invalidate("account", account.id, undefined, options);
+    const { resources } = await this.catalog.read(["harness"]);
+    const primary = primaryNativeHarness(account.targetId, resources);
+    for (const [harnessId, nativeId] of this.nativeQuotaMirrors) {
+      if (nativeId === account.id && harnessId !== primary?.id) this.nativeQuotaMirrors.delete(harnessId);
+    }
+    if (primary) this.nativeQuotaMirrors.set(primary.id, account.id);
+    await Promise.all([
+      ...resources.flatMap(row => row.kind === "harness" && row.targetId === account.targetId && row.nativeExtensions !== false
+        ? [this.quota.invalidate("harness", row.id, undefined, options)] : []),
+      this.quota.invalidate("account", account.id, undefined, { ...options, forceEmit: !primary }),
+    ]);
   }
 
   private async clearHarnessQuota(scopeId: string, switchedTargetId?: string) {
@@ -1117,9 +1138,11 @@ export class OpenResources {
       const targetId = account?.targetId ?? harness?.targetId;
       const adapter = targetId ? this.chase.adapters.get(targetId) : undefined;
       const native = harnesses && await this.syncNativeQuotaMirror(scopeId, harnesses,
-        adapter?.capabilities.identityLogin === true ? targetId : undefined);
+        harness?.nativeExtensions !== false && adapter?.capabilities.identityLogin === true ? targetId : undefined);
       if (!valid()) return null;
-      const loggedOut = (account ?? native)?.lastAuthState === "logged-out";
+      const login = account ?? native;
+      if (login?.isNative === true && login.enabled === false) return null;
+      const loggedOut = login?.lastAuthState === "logged-out";
       if (loggedOut && !(firstRead && account && account.isNative !== true)) {
         await this.quota.setActiveFingerprint(scope, scopeId, null);
         return null;
@@ -1331,7 +1354,7 @@ export class OpenResources {
         this.quota.scopeGeneration(scope, scopeId, bucket) === generation && this.chase.quotaScopeEpoch(scope, scopeId) === epoch;
       const read = this.readQuotaUpdate(input, { current, generation, expectedFingerprint });
       const update = auto ? await read.catch(() => null) : await read;
-      if (!current()) return null;
+      if (!current() || update === quotaProbeSkipped) return null;
       if (firstRead) {
         if (update && isSuccessfulQuotaRead(update) && isValidAccountFingerprint(update.accountFingerprint)) {
           const verify = () => this.syncQuotaFingerprint(scope, scopeId, { current, firstRead: { ...update, bucket } });
@@ -1381,7 +1404,7 @@ export class OpenResources {
 
   private async readQuotaUpdate({ scope, scopeId, bucket, auto }: StoredQuotaInput, { current, generation, expectedFingerprint }: {
     current: () => boolean; generation: number; expectedFingerprint: string | null | undefined;
-  }): Promise<HarnessQuotaUpdate | null> {
+  }): Promise<HarnessQuotaUpdate | null | typeof quotaProbeSkipped> {
     const refresh = async (targetId: string, prepare: (passive: boolean) => Promise<HarnessReadQuotaOptions | undefined>,
       confirmEntry: () => Promise<string | undefined>) => {
       const adapter = this.chase.adapters.get(targetId);
@@ -1392,7 +1415,7 @@ export class OpenResources {
         if (!current()) return null;
         if (expectedFingerprint !== null && (await this.syncQuotaFingerprint(scope, scopeId, { current }) !== expectedFingerprint ||
             update?.accountFingerprint !== expectedFingerprint)) return null;
-        if (!current() || !update) return null;
+        if (!current() || !update || !this.quota.isAfterInvalidation(scope, scopeId, update)) return null;
         return !bucketed || (update.bucket ?? normalizeModelFamilyBucket(update.servedModel)) === bucket ? update : null;
       };
       const activeQuota = () => this.chase.readActiveSessionQuota(scope, scopeId, bucket, expectedFingerprint ?? undefined);
@@ -1404,8 +1427,9 @@ export class OpenResources {
       if (!options || !current()) return null;
       // A manual probe can run before the isolated profile has verifiable credentials.
       if (expectedFingerprint === null && (!options.entryPath || !options.environment?.configDir)) return null;
+      let failed = false;
       const read = (allowOnline: boolean, entryPath = options.entryPath) => adapter.readQuotaOffline!({ ...options, entryPath, manual: !auto, allowOnline, generation,
-        ...(expectedFingerprint != null && { expectedFingerprint }) }).catch(() => null);
+        ...(expectedFingerprint != null && { expectedFingerprint }) }).catch(() => { failed = true; return null; });
       const update = await verified(await read(Boolean(auto && adapter.capabilities.quotaMode === "manual-online")));
       if (!current()) return null;
       if (offlineAuto && this.needsOnlineQuotaFallback(scope, scopeId, bucket, update)) {
@@ -1420,7 +1444,7 @@ export class OpenResources {
           return verified(await read(true, entryPath));
         }
       }
-      return update;
+      return offlineAuto && !update && !failed ? quotaProbeSkipped : update;
     };
     if (scope === "account") {
       const account = await this.harnessAccounts.findRecord(scopeId);
@@ -1461,7 +1485,7 @@ export class OpenResources {
       await ensureMemberDirectory(this.home, path);
       return { entryPath, environment: { configDir: path } };
     }, confirmEntry);
-    if (!update) return null;
+    if (!update || update === quotaProbeSkipped) return update;
     const latest = await readResource(this.home, "harness", scopeId).catch(() => undefined);
     return latest?.kind === "harness" && latest.targetId === harness.targetId
       && latest.entryPath === harness.entryPath && latest.nativeExtensions === harness.nativeExtensions ? update : null;

@@ -1,6 +1,8 @@
 import * as assert from "node:assert/strict";
 import { generateKeyPairSync } from "node:crypto";
+import { promises as fs } from "node:fs";
 import { lstat, mkdir, readFile, rm, utimes, writeFile } from "node:fs/promises";
+import { syncBuiltinESMExports } from "node:module";
 import { basename, join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
@@ -17,6 +19,7 @@ import {
 } from "@hikoo-core/ai-law-contracts";
 import { harnessPath, putSkill, readGroup, readSessionIndex, removeResource, writeGroup, writeResource } from "@hikoo-core/ai-scroll-spec";
 import { packRelease, sandbox, setTestEnv } from "./daemon-fixture.js";
+import { QuotaStore } from "../quota-store.js";
 import { accountProfilesPath, accountQuotaProfiles, cleanProfilesPath, memberAccountProfile, poolAccountProfile } from "../session-helpers.js";
 import { host, owner, setupSessions } from "./session-fixture.js";
 import { FakeAdapter } from "./fake-adapter.js";
@@ -270,6 +273,7 @@ test("native quota shares one observation, emits both scopes and alerts once per
   ]);
   assert.deepEqual(await notices(), [["harness", "local", "exhausted"]]);
   await f.core(method("update"), { accountId: nativeId, enabled: false });
+  assert.deepEqual(events.splice(2), [{ ...canonical, snapshot: null }, { ...native, snapshot: null }]);
   assert.deepEqual(await refresh(native, true), { snapshot: null });
   assert.equal(offline.mock.callCount(), 1);
   await f.core(method("update"), { accountId: nativeId, enabled: true });
@@ -740,6 +744,122 @@ test("CA-05 account status, re-login, fingerprint changes and removal clear disk
   await status(native.scopeId);
   assert.ok(events.some(event => event.scope === "harness" && event.scopeId === "local" && event.snapshot === null));
   await assertCleared(native);
+});
+
+test("B04 switching accounts rejects unbound quota history at or before the persisted watermark", async t => {
+  const f = await setupSessions(t);
+  const { core, adapter, home, privateRoot, runtime } = f;
+  await f.confirm();
+  const now = Date.UTC(2026, 0, 1);
+  t.mock.timers.enable({ apis: ["Date"], now });
+  const ref = { scope: "account", scopeId: accountId } as const;
+  const profile = join(privateRoot, "harness-accounts", adapter.targetId, accountId);
+  const project = join(profile, "projects", "work");
+  const transcript = join(project, "721e5a95-f66c-45c8-ba5c-33ca6b0f53bc.jsonl");
+  const sample = { source: "harness-event", state: "ok", checkedAt: new Date(now - 300_000).toISOString(), remaining: 71 } as const;
+  const line = JSON.stringify(sample) + "\n";
+  let accountLabel = "First";
+  adapter.capabilities.quotaMode = "offline";
+  const read = t.mock.fn(async ({ environment, allowOnline }: HarnessReadQuotaOptions): Promise<HarnessQuotaUpdate | null> => {
+    assert.equal(environment?.configDir, profile);
+    return allowOnline ? null : JSON.parse(await readFile(transcript, "utf8"));
+  });
+  Object.assign(adapter, { readQuotaOffline: read, loginStatus: async () => ({ state: "logged-in", accountLabel }) });
+  await core(method("create"), { id: accountId, targetId: adapter.targetId, label: "Work" });
+  await mkdir(project, { recursive: true });
+  await writeFile(transcript, line);
+  const status = () => core(method("auth.status"), { ...account, refresh: true });
+  const refresh = () => core<QuotaGetResult>("quota.refresh", { ...ref, auto: true });
+  const events: QuotaChangedEvent[] = [];
+  t.after(runtime.onEvent(CORE_QUOTA_CHANGED_EVENT, event => events.push(event as QuotaChangedEvent)));
+  await status();
+  assert.equal((await refresh()).snapshot?.remaining, 71);
+  accountLabel = "Second";
+  await status();
+  assert.deepEqual(await core("quota.get", ref), { snapshot: null });
+  const replay = await refresh();
+  t.diagnostic(`remaining on initial read → clear → reread: ${events.map(event => event.snapshot?.remaining ?? "null").join(" → ")}`);
+  assert.deepEqual(replay, { snapshot: null });
+  assert.deepEqual(read.mock.calls.map(call => call.arguments[0].allowOnline), [false, false, true]);
+  assert.deepEqual(events.map(event => event.snapshot?.remaining ?? null), [71, null]);
+  assert.equal(await readFile(transcript, "utf8"), line);
+
+  const reloaded = new QuotaStore(home, privateRoot);
+  t.after(() => reloaded.dispose());
+  await reloaded.load();
+  const { scope, scopeId } = ref;
+  assert.equal(reloaded.get(scope, scopeId), null);
+  assert.equal(reloaded.record(scope, scopeId, sample), null);
+  assert.equal(reloaded.record(scope, scopeId, { ...sample, bucket: "sonnet", checkedAt: new Date(now).toISOString() }), null);
+  assert.equal(reloaded.record(scope, scopeId, { ...sample, checkedAt: new Date(now + 1).toISOString(), remaining: 63 })?.remaining, 63);
+});
+
+test("B05 a failed quota cache rename is retried by the next login status check", async t => {
+  const f = await setupSessions(t);
+  const { core, adapter, home, privateRoot } = f;
+  await f.confirm();
+  const ref = { scope: "account", scopeId: accountId } as const;
+  const file = join(home, "cache", "quota-snapshots.json");
+  let accountLabel = "First";
+  Object.assign(adapter, {
+    loginStatus: async () => ({ state: "logged-in", accountLabel }),
+    readQuotaOffline: async (): Promise<HarnessQuotaUpdate> => ({
+      state: "ok", source: "adapter-query", checkedAt: new Date().toISOString(), remaining: 71,
+    }),
+  });
+  await core(method("create"), { id: accountId, targetId: adapter.targetId, label: "Work" });
+  const status = () => core<HarnessAccountAuthStatusResult>(method("auth.status"), { ...account, refresh: true });
+  await status();
+  assert.equal((await core<QuotaGetResult>("quota.refresh", ref)).snapshot?.remaining, 71);
+  await f.resources["quota"].dispose();
+  const disk = async () => JSON.parse(await readFile(file, "utf8")).items;
+  assert.equal((await disk())[0].remaining, 71);
+  const rename = fs.rename;
+  let failures = 0;
+  const injected = t.mock.method(fs, "rename", async (source: Parameters<typeof rename>[0], target: Parameters<typeof rename>[1]) => {
+    if (target === file && failures === 0) {
+      failures++;
+      throw Object.assign(new Error("quota cache rename: injected EIO"), { code: "EIO" });
+    }
+    return rename(source, target);
+  });
+  syncBuiltinESMExports();
+  try {
+    accountLabel = "Second";
+    await assert.rejects(status(), /injected EIO/);
+    assert.equal(failures, 1);
+    assert.deepEqual(await core("quota.get", ref), { snapshot: null });
+    assert.equal((await disk())[0].remaining, 71);
+    assert.equal((await status()).accountLabel, "Second");
+    const items = await disk();
+    const reloaded = new QuotaStore(home, privateRoot);
+    await reloaded.load();
+    const snapshot = reloaded.get(ref.scope, ref.scopeId);
+    t.diagnostic(`first rename: EIO; retry disk entries: ${items.length}; reloaded remaining: ${snapshot?.remaining ?? "null"}`);
+    assert.deepEqual(items, []);
+    assert.equal(snapshot, null);
+  } finally {
+    injected.mock.restore();
+    syncBuiltinESMExports();
+  }
+});
+
+test("B-3 learning the first native account label preserves verified quota", async t => {
+  const f = await setupSessions(t);
+  await f.confirm();
+  const ref = { scope: "account", scopeId: nativeHarnessAccountId(f.adapter.targetId) } as const;
+  const accountFingerprint = "a".repeat(16);
+  Object.assign(f.adapter, {
+    readAccountFingerprint: async () => accountFingerprint,
+    loginStatus: async () => ({ state: "logged-in", accountLabel: "First", accountFingerprint }),
+    readQuotaOffline: async (): Promise<HarnessQuotaUpdate> => ({ state: "ok", source: "adapter-query",
+      checkedAt: new Date().toISOString(), remaining: 71, accountFingerprint }),
+  });
+  const seeded = await f.core<QuotaGetResult>("quota.refresh", ref);
+  assert.equal(seeded.snapshot?.remaining, 71);
+  const status = await f.core<HarnessAccountAuthStatusResult>(method("auth.status"), { accountId: ref.scopeId, refresh: true });
+  assert.equal(status.accountLabel, "First");
+  assert.deepEqual(await f.core("quota.get", ref), seeded);
 });
 
 test("managed login exposes declared methods, selects the first by default and preserves legacy adapters", async t => {

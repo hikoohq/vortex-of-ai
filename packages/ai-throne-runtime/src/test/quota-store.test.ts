@@ -12,7 +12,7 @@ import { adapterMethods } from "@hikoo-core/ai-tide-core/adapter";
 import { ThroneClient } from "../client.js";
 import { QuotaStore } from "../quota-store.js";
 import { ThroneRuntime } from "../runtime.js";
-import { accountProfilesPath, accountQuotaProfiles, memberAccountProfile } from "../session-helpers.js";
+import { accountProfilesPath, accountQuotaProfiles, cleanProfilesPath, memberAccountProfile } from "../session-helpers.js";
 import { gatewayWizardTimeoutMs, QODER_WIZARD_CLIENT_TIMEOUT_MS, QODER_WIZARD_PROBE_TIMEOUT_MS } from "../turn-rpc.js";
 import { sandbox } from "./daemon-fixture.js";
 import { bridgeAdapter, host, owner, setupSessions } from "./session-fixture.js";
@@ -523,6 +523,101 @@ test("automatic offline quota probes only at reset or age threshold when idle an
   online = sample(Date.now(), 43);
   assert.equal((await refresh()).snapshot?.remaining, 43);
   assert.equal(probes(), 3, "the idle scope is refreshed after its sample reaches 30 minutes");
+});
+
+test("B08 missing local logs do not back off offline quota through a reset or online cooldown", async t => {
+  const f = await setupSessions(t);
+  await f.confirm();
+  const now = Date.UTC(2026, 0, 1), minute = 60_000;
+  t.mock.timers.enable({ apis: ["Date"], now });
+  f.adapter.capabilities.quotaMode = "offline";
+  const online: number[] = [];
+  Object.assign(f.adapter, { readQuotaOffline: async ({ manual, allowOnline }: HarnessReadQuotaOptions): Promise<HarnessQuotaUpdate | null> => {
+    assert.equal(manual, false);
+    if (!allowOnline) return null;
+    const elapsed = (Date.now() - now) / minute;
+    online.push(elapsed);
+    const reset = elapsed === 0 ? 17 : elapsed === 17 ? 19 : 60;
+    return { state: "ok", source: "adapter-query", checkedAt: new Date().toISOString(),
+      windows: [{ key: "5h", usedPercent: 40, resetsAt: new Date(now + reset * minute).toISOString() }] };
+  } });
+  const ref = { scope: "harness", scopeId: "local", auto: true };
+  for (let i = 0; i <= 22; i++) {
+    await f.core("quota.refresh", ref);
+    t.mock.timers.tick(minute);
+  }
+  t.diagnostic(`online probe minutes: ${online.join(", ")}`);
+  assert.deepEqual(online, [0, 17, 22]);
+});
+
+test("B07 background quota shares a native target and account transitions clear all of its entrances", { timeout: 5000 }, async t => {
+  const f = await setupSessions(t);
+  const { core, adapter, home, privateRoot, resources, runtime } = f;
+  await f.confirm();
+  for (const id of ["other", "isolated"]) {
+    const entryPath = join(f.root, id + "-cli");
+    await writeFile(entryPath, "Fake adapter entry\n", { mode: 0o755 });
+    await writeResource(home, "harness", id, { specVersion: "1", id, targetId: adapter.targetId, entryPath,
+      nativeExtensions: id !== "isolated" });
+    const { digest } = await core<{ digest: string }>("harness.preview", { harnessId: id });
+    await core("harness.confirm", { harnessId: id, digest });
+  }
+  const profile = join(cleanProfilesPath(home), adapter.targetId, "isolated");
+  await mkdir(profile, { recursive: true });
+  const now = Date.UTC(2026, 0, 1);
+  t.mock.timers.enable({ apis: ["Date"], now });
+  adapter.capabilities.quotaMode = "manual-online";
+  let holdNative = false, entered!: () => void, release!: () => void;
+  const started = new Promise<void>(resolve => { entered = resolve; });
+  const held = new Promise<void>(resolve => { release = resolve; });
+  t.signal.addEventListener("abort", release, { once: true });
+  const read = t.mock.fn(async ({ environment }: HarnessReadQuotaOptions): Promise<HarnessQuotaUpdate> => {
+    const checkedAt = new Date().toISOString();
+    if (holdNative && !environment) { entered(); await held; }
+    return { state: "ok", source: "adapter-query", checkedAt, remaining: environment?.configDir === profile ? 81 : 63 };
+  });
+  Object.assign(adapter, { readQuotaOffline: read });
+  const nativeId = nativeHarnessAccountId(adapter.targetId);
+  const list = async () => (await core<QuotaListResult>("quota.list", {})).items.map(row => row.scopeId).sort();
+  const events: QuotaChangedEvent[] = [];
+  t.after(runtime.onEvent(CORE_QUOTA_CHANGED_EVENT, event => events.push(event as QuotaChangedEvent)));
+  await resources["pollQuota"]();
+  const entries = read.mock.calls.map(call => basename(call.arguments[0].entryPath ?? ""));
+  t.diagnostic(`first poll CLI entries: ${entries.sort().join(", ")}`);
+  assert.deepEqual(entries, [basename(f.entryPath), "isolated-cli"].sort());
+  assert.deepEqual(await list(), ["isolated", "local"]);
+
+  // A previous version can have persisted a bucket on the secondary native entry.
+  resources["quota"].record("harness", "other", { state: "ok", source: "adapter-query", remaining: 63,
+    checkedAt: new Date().toISOString(), bucket: "sonnet" });
+  const alias = { scope: "harness", scopeId: "other" };
+  holdNative = true;
+  const pending = core<QuotaGetResult>("quota.refresh", alias);
+  await started;
+  try {
+    await core("harnessAccounts.update", { accountId: nativeId, enabled: false });
+  } finally {
+    holdNative = false;
+    release();
+  }
+  assert.deepEqual(await pending, { snapshot: null });
+  assert.ok(events.some(event => event.scopeId === alias.scopeId && event.bucket === "sonnet" && event.snapshot === null));
+  assert.deepEqual(await list(), ["isolated"]);
+  assert.deepEqual(await core("quota.get", alias), { snapshot: null });
+  const reloaded = new QuotaStore(home, privateRoot);
+  await reloaded.load();
+  assert.deepEqual(reloaded.list().map(row => row.scopeId), ["isolated"]);
+
+  read.mock.resetCalls();
+  t.mock.timers.tick(360_000);
+  await resources["pollQuota"]();
+  assert.deepEqual(read.mock.calls.map(call => call.arguments[0].environment?.configDir), [profile]);
+  await core("harnessAccounts.update", { accountId: nativeId, enabled: true });
+  await resources["pollQuota"]();
+  assert.deepEqual(await list(), ["isolated", "local"]);
+  adapter.login = "logged-out";
+  await core("harnessAccounts.auth.status", { accountId: nativeId, refresh: true });
+  assert.deepEqual(await list(), ["isolated"]);
 });
 
 test("background quota polling obeys the saved switch, deduplicates native reads, and caps contention and retry", { timeout: 5000 }, async t => {

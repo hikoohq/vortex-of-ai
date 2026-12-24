@@ -47,6 +47,7 @@ type Options = {
   emit(event: HarnessAccountsChangedEvent): void;
   getQuota?(account: HarnessAccountRecord): UnifiedQuotaSnapshot | null | Promise<UnifiedQuotaSnapshot | null>;
   clearQuota?(account: HarnessAccountRecord): Promise<void> | void;
+  flushQuotaInvalidations?(): Promise<void> | void;
   resolveModelQuotaBuckets?(targetId: string, model: string): Promise<readonly string[] | undefined>;
   terminals?: EmbeddedTerminals;
 };
@@ -343,11 +344,14 @@ export class HarnessAccountManager {
 
   async update(raw: Record<string, unknown>): Promise<HarnessAccountRecord> {
     const { accountId, label, enabled } = parseWithSchema(updateInput, raw, "harnessAccounts.update");
-    const record = await this.updateRecord(accountId, {
-      ...(label !== undefined && { label }), ...(enabled !== undefined && { enabled }),
+    return this.withAccountLock(accountId, async () => {
+      const record = await this.updateRecord(accountId, {
+        ...(label !== undefined && { label }), ...(enabled !== undefined && { enabled }),
+      });
+      if (record.isNative === true && enabled === false) await this.options.clearQuota?.(record);
+      this.emit(record, "updated");
+      return record;
     });
-    this.emit(record, "updated");
-    return record;
   }
 
   async remove(raw: Record<string, unknown>) {
@@ -422,8 +426,12 @@ export class HarnessAccountManager {
     // The native quota may already be cached under its verified fingerprint before the first status check.
     const fingerprintWasKnown = previous.accountFingerprint !== undefined || previous.isNative !== true;
     if (forceClear || reauthenticated || (loggedOut && previous.lastAuthState !== "logged-out") ||
-        (changedFingerprint && fingerprintWasKnown) || changedLabel)
+        (changedFingerprint && fingerprintWasKnown) || (previous.accountLabel && changedLabel)) {
       await this.options.clearQuota?.(updated);
+    } else {
+      // The registry may already reflect a transition whose quota cache write failed.
+      await this.options.flushQuotaInvalidations?.();
+    }
     if (notify && (changedFingerprint || changedLabel || previous.lastAuthState !== updated.lastAuthState))
       this.emit(updated, "auth-changed", updated.lastAuthState);
     return updated;
