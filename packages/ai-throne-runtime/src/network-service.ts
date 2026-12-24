@@ -42,6 +42,8 @@ function installParams(params: Record<string, unknown>): ProxyKernelInstallParam
 
 export class NetworkService {
   private readonly writes = new SerialQueue();
+  /** Testing all nodes starts one kernel per node. Only one of them waits in `writes`, so a real connection is next in line. */
+  private readonly probeStarts = new SerialQueue();
   private readonly servers = new Set<EgressProxyServer>();
   private readonly endpoints = new Map<string | null, Promise<ProxyLease>>();
   private readonly imports = new NetworkImports();
@@ -209,7 +211,7 @@ export class NetworkService {
     const id = checkId(rawId);
     const node = this.node(id, await this.config());
     if (!isEncryptedProxyProtocol(node.protocol)) return probeProxyNode(node, this.vault.proxyNodeAuth(id));
-    const lease = await this.acquire(id, "probe:" + randomUUID(), false, true);
+    const lease = await this.probeStarts.run(() => this.acquire(id, "probe:" + randomUUID(), false, true));
     try { return await probeProxyEndpoint(lease.proxy); }
     finally { await lease.release(); }
   }
