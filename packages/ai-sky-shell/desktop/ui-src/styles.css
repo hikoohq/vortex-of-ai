@@ -1000,6 +1000,89 @@ body {
   gap: 6px;
 }
 
+/* External MCP client access card (Settings → General & Chat; Paper & Ink tokens only, 0 Hex) */
+.sky-ext-mcp-toggle-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+  min-width: 0;
+}
+.sky-ext-mcp-toggle {
+  min-width: 0;
+  flex: 1 1 auto;
+}
+.sky-ext-mcp-badge {
+  flex: none;
+}
+.sky-ext-mcp-desc {
+  margin: 0;
+  color: var(--sp-ink-2);
+  font-size: var(--sp-text-data, 0.8125rem);
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+.sky-ext-mcp-snippets {
+  display: grid;
+  gap: var(--sp-space-2, 8px);
+  min-width: 0;
+}
+.sky-ext-mcp-card {
+  display: grid;
+  gap: 6px;
+  min-width: 0;
+  padding: 10px 12px;
+  border: 1px solid var(--sp-line-strong);
+  border-radius: var(--sp-radius-m, 6px);
+  background: var(--sp-paper-raised);
+}
+.sky-ext-mcp-card-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px 10px;
+  min-width: 0;
+}
+.sky-ext-mcp-card-title {
+  color: var(--sp-ink);
+  font-size: var(--sp-text-meta, 0.8125rem);
+  font-weight: 600;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.sky-ext-mcp-code {
+  margin: 0;
+  padding: 8px 10px;
+  max-width: 100%;
+  min-width: 0;
+  box-sizing: border-box;
+  overflow-x: auto;
+  border: 1px solid var(--sp-line);
+  border-radius: var(--sp-radius-s, 4px);
+  background: var(--sp-paper-sunken);
+  color: var(--sp-ink);
+  font-family: var(--sp-font-mono, ui-monospace, monospace);
+  font-size: var(--sp-text-data-small, 0.75rem);
+  line-height: 1.5;
+  white-space: pre;
+}
+.sky-ext-mcp-code.is-command {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+@media (max-width: 639px) {
+  .sky-ext-mcp-card {
+    padding: 9px 10px;
+  }
+  .sky-ext-mcp-code {
+    padding: 7px 8px;
+    font-size: var(--sp-text-data-tiny, 0.6875rem);
+  }
+}
+
 /* Background LaunchAgents management (Settings → System & Updates, #A6) */
 .sky-bg-toolbar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 12px; min-width: 0; }
 .sky-bg-summary { color: var(--sp-ink-2); font-size: var(--sp-text-meta, .8125rem); font-variant-numeric: tabular-nums; min-width: 0; overflow-wrap: anywhere; }

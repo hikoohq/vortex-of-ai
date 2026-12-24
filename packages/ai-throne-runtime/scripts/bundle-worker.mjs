@@ -5,6 +5,7 @@ if (process.platform === "darwin" || process.platform === "linux") await buildPt
 await build({
   entryPoints: {
     "module-worker": "src/module-worker.ts", "host-mcp": "src/host-mcp.ts",
+    "external-mcp": "src/external-mcp.ts",
     "daemon-entry": "src/daemon-entry.ts", "service-entry": "src/daemon-entry.ts",
   },
   outdir: "dist",

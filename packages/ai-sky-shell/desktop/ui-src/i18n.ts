@@ -713,6 +713,52 @@ export const SKY_MESSAGES: MessageBundle = {
     "zh-CN": "排障提示：重装或更新应用签名后若仍提示无权限，请先在系统设置中选中旧的 Hikoo 条目点击「−」移除，再重新勾选生效。",
     en: "Tip: If permission still fails after reinstalling or updating, select the old Hikoo entry in System Settings, remove it with “−”, then re-enable Hikoo.",
   },
+  "sky.settings.extMcpTitle": { "zh-CN": "外部客户端接入（MCP）", en: "External Clients (MCP)" },
+  "sky.settings.extMcpToggleLabel": {
+    "zh-CN": "允许本机外部 MCP 客户端调用 Hikoo 身份执行任务",
+    en: "Allow local external MCP clients to dispatch tasks to Hikoo identities",
+  },
+  "sky.settings.extMcpDesc": {
+    "zh-CN": "仅授权本机 Claude Desktop / Claude Code CLI 等外部 MCP 客户端向 Hikoo 独立工作区派发任务并在界面实时旁观，不读取外部客户端账号或密钥；关闭后立即拒绝外部调用。",
+    en: "Authorizes local MCP clients (Claude Desktop, Claude Code CLI) to dispatch tasks to standalone Hikoo workspaces with live in-app visibility. Never reads external client accounts or keys; turning off immediately rejects external calls.",
+  },
+  "sky.settings.extMcpBadgeOff": { "zh-CN": "未开启", en: "Off" },
+  "sky.settings.extMcpBadgeChecking": { "zh-CN": "检测中…", en: "Checking…" },
+  "sky.settings.extMcpBadgeReady": { "zh-CN": "已就绪", en: "Ready" },
+  "sky.settings.extMcpBadgeWrittenOff": { "zh-CN": "待启用「如AI所书」", en: "Enable Written Workbench" },
+  "sky.settings.extMcpBadgeLauncherWarn": { "zh-CN": "启动器待修复", en: "Launcher Needs Repair" },
+  "sky.settings.extMcpBadgeOffline": { "zh-CN": "后台服务未就绪", en: "Service Unavailable" },
+  "sky.settings.extMcpLoadError": {
+    "zh-CN": "无法读取外部 MCP 接入状态：{reason}",
+    en: "Could not load external MCP status: {reason}",
+  },
+  "sky.settings.extMcpRetry": { "zh-CN": "重试", en: "Retry" },
+  "sky.settings.extMcpRefresh": { "zh-CN": "刷新状态", en: "Refresh" },
+  "sky.settings.extMcpWrittenHint": {
+    "zh-CN": "「如AI所书」工作台当前未运行，请打开主界面或检查插件状态后外部客户端即可正常连接。",
+    en: "As AI Has Written is not running yet. Open the main workbench or check its plugin status so external clients can connect.",
+  },
+  "sky.settings.extMcpLauncherHint": {
+    "zh-CN": "本机 MCP 启动脚本未能写入用户目录，请检查目录写权限后点击刷新重试。",
+    en: "Could not write the local MCP launcher script to your Hikoo home directory. Check directory permissions and refresh.",
+  },
+  "sky.settings.extMcpDesktopLabel": { "zh-CN": "Claude Desktop（JSON 配置）", en: "Claude Desktop (JSON Config)" },
+  "sky.settings.extMcpCliLabel": { "zh-CN": "Claude Code CLI（命令行）", en: "Claude Code CLI (Command)" },
+  "sky.settings.extMcpCopyJson": { "zh-CN": "复制 JSON", en: "Copy JSON" },
+  "sky.settings.extMcpCopyCmd": { "zh-CN": "复制命令", en: "Copy Command" },
+  "sky.settings.extMcpCopied": { "zh-CN": "已复制", en: "Copied" },
+  "sky.settings.extMcpCopiedDesktop": {
+    "zh-CN": "已复制 Claude Desktop 配置片段。",
+    en: "Copied Claude Desktop JSON config.",
+  },
+  "sky.settings.extMcpCopiedCli": {
+    "zh-CN": "已复制 Claude Code CLI 接入命令。",
+    en: "Copied Claude Code CLI command.",
+  },
+  "sky.settings.extMcpCopyFailed": {
+    "zh-CN": "无法写入剪贴板，请手动选中上方配置复制。",
+    en: "Could not write to clipboard. Please select and copy the snippet manually.",
+  },
 
   // Harness page
   "sky.harness.tabMarket": { "zh-CN": "市场", en: "Market" },

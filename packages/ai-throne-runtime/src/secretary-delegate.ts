@@ -22,6 +22,7 @@ export const DELEGATE_PLUGIN_DENYLIST: readonly string[] = Object.freeze([
 ]);
 export const DELEGATE_CORE_DENYLIST: readonly string[] = Object.freeze([
   "secretary.delegate", "secrets.readOwn", "mcp.secrets.read", "network.nodes.revealSecret",
+  "externalMcp.status",
   "identities.tool.get", "identities.tool.save",
   "gateway.readAuthorized", "gateway.commit", "gateway.authorizeSubscription", "harness.confirm",
   "gateway.external.secrets.status", "gateway.external.secrets.set", "gateway.external.secrets.delete",
@@ -180,6 +181,10 @@ export function createSecretaryDelegate(services: DelegateServices) {
         return runtime.call("vortex.core", method, params, DELEGATE_CALLER);
       case "host":
         if (!Object.hasOwn(hostMethods, method)) throw forbidden("Host method unavailable for secretary delegation.");
+        if (method === "preferences.update" && Object.hasOwn(params, "externalMcpEnabled") &&
+            (caller.callerKind !== "host" || caller.windowKind === "standalone")) {
+          throw forbidden("外部客户端 MCP 接入只能在 Hikoo 主窗口中修改。");
+        }
         return hostMethods[method](params);
       default:
         throw invalidArgument("Expected a plugin, core, or host target.");

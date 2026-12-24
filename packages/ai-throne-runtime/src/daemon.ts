@@ -1,7 +1,7 @@
 import { randomBytes, randomUUID } from "node:crypto";
 import { chmod, lstat, readFile, rename, rm, stat } from "node:fs/promises";
 import { createServer, type Socket } from "node:net";
-import { dirname, isAbsolute, join } from "node:path";
+import { basename, dirname, isAbsolute, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import semver from "semver";
 import {
@@ -25,6 +25,7 @@ import {
   NOTIFICATIONS_CHANGED_EVENT,
   WORKSPACE_SERVICES_CHANGED_EVENT,
   type HostMcpStaleStatus,
+  type ExternalMcpStatusResult,
   type PluginManifest,
   type UnifiedQuotaSnapshot,
   TERMINAL_HOST_EVENTS,
@@ -36,7 +37,7 @@ import {
   type TerminalOpenedEvent,
   type TerminalStateEvent,
 } from "@hikoo-core/ai-law-contracts";
-import { directories, object, readCatalog, string as nonEmptyString } from "@hikoo-core/ai-scroll-spec";
+import { directories, object, readCatalog, readExternalMcpEnabled, string as nonEmptyString } from "@hikoo-core/ai-scroll-spec";
 import { bundledPluginsDirectory, communityPinSchema, ensureMacLoginShellPath, JsonRpcPeer, LineTransport, readJsonFile, unpackedPath, writeJsonAtomic, type CommunityPin } from "@hikoo-core/ai-tide-core";
 import { ChaseRuntime, createChasePlugin } from "@hikoo-core/ai-chase-runtime";
 import { SessionHistory } from "./session-history.js";
@@ -47,6 +48,7 @@ import { protocolMajor, takeDaemonLock, type ClientRole } from "./client.js";
 import { adapterInstaller } from "./adapter-client.js";
 import { isUiCoreMethod, type CoreAuthority } from "./core-policy.js";
 import { OpenResources } from "./resources.js";
+import { buildExternalMcpSnippets, externalMcpLauncherPath, refreshExternalMcpLauncher } from "./external-mcp-launcher.js";
 import { SecretVault } from "./vault.js";
 import { MemberKeys, type MemberBinding } from "./member-keys.js";
 import { PluginInstaller, type ReleaseSignature } from "./installer.js";
@@ -60,6 +62,8 @@ import { usageDirectories } from "./usage-dirs.js";
 import { defaultLogger, setProcessLogBatching, withRpcInternalLogging } from "./plugin-logger.js";
 
 const DEFAULT_DAEMON_SHUTDOWN_TIMEOUT_MS = 8_000;
+const CLI_DISCONNECTED_EVENT = "throne.cli.disconnected";
+const WRITTEN_PLUGIN_ID = "hikoo.as-ai-has-written";
 const MAX_SOCKET_BACKLOG_BYTES = 4 * 1024 * 1024;
 const DROPPABLE_HARNESS_EVENT_TYPES = new Set(["text-delta", "reasoning-delta"]);
 const isPlatformAccountEvent = (topic: string) =>
@@ -159,6 +163,19 @@ export async function startThroneDaemon(
   const paths = await servicePaths(options.home);
   const lock = await takeDaemonLock(paths);
   if (!lock) return;
+  // Preserve the same short home alias or temporary base that servicePaths used for the Unix socket.
+  const homeSocket = process.platform !== "win32" && basename(paths.endpoint) === "throne.sock";
+  const launcherHome = homeSocket ? dirname(dirname(paths.endpoint)) : paths.home;
+  const socketTempDir = process.platform !== "win32" && !homeSocket ? dirname(dirname(paths.endpoint)) : undefined;
+  const refreshExternalMcp = async () => {
+    try {
+      await refreshExternalMcpLauncher(launcherHome, { socketTempDir });
+      return true;
+    } catch (error) {
+      rpcLogger.warn("Could not refresh the external MCP launcher.", { error });
+      return false;
+    }
+  };
   const handlers = new Set<(topic: string, payload: unknown, owner?: string, terminalPeer?: TerminalPeer) => void>();
   const emit = (topic: string, payload: unknown, owner?: string, terminalPeer?: TerminalPeer) => {
     for (const fn of handlers) fn(topic, payload, owner, terminalPeer);
@@ -205,7 +222,7 @@ export async function startThroneDaemon(
       if (topic === PLATFORM_CONTRIBUTION_AUTH_CHANGED_EVENT) {
         return Boolean(authorityRef?.hasPrivilege(pluginId, "market"));
       }
-      return !isOfficialEvent(topic) || Boolean(authorityRef?.isOfficial(pluginId));
+      return (topic !== CLI_DISCONNECTED_EVENT && !isOfficialEvent(topic)) || Boolean(authorityRef?.isOfficial(pluginId));
     },
     resolveCallerPrivileges: (pluginId) =>
       installerRef?.isOfficial(pluginId) ? (runtime.getPluginManifest(pluginId)?.privileges ?? []) : [],
@@ -533,7 +550,18 @@ export async function startThroneDaemon(
     const sessionHistory = new SessionHistory(paths.home, paths.privateRoot, vault, chase,
       (caller, privilege) => caller.callerKind === "plugin" && authority.hasPrivilege(caller.callerId, privilege),
       (harness) => openResources.confirmHistoryHarness(harness), openResources.harnessAccounts);
-    runtime.registerModule(openResources.plugin(sessionHistory));
+    runtime.registerModule(openResources.plugin(sessionHistory, async (): Promise<ExternalMcpStatusResult> => {
+      const [enabled, launcherReady] = await Promise.all([readExternalMcpEnabled(paths.home), refreshExternalMcp()]);
+      const launcherPath = externalMcpLauncherPath(paths.home);
+      return {
+        enabled,
+        daemonReady: true,
+        writtenPluginReady: authority.isOfficial(WRITTEN_PLUGIN_ID) && runtime.getPluginStatus(WRITTEN_PLUGIN_ID)?.state === "running",
+        launcherReady,
+        launcherPath,
+        ...buildExternalMcpSnippets(launcherPath),
+      };
+    }));
     runtime.registerModule(
       createChasePlugin(
         chase,
@@ -681,6 +709,7 @@ export async function startThroneDaemon(
         handlers.delete(deliver);
         socket.off("drain", acknowledgeSkippedOutput);
         skippedTerminalBytes.clear();
+        if (authenticated && role === "cli") runtime.emitEvent(CLI_DISCONNECTED_EVENT, { callerId: cliId, connectionId });
         pty.detachPeer({ connectionId });
         if (shellPeers.delete(socket) && shellPeers.size === 0) pty.detach();
       });
@@ -730,6 +759,7 @@ export async function startThroneDaemon(
           return {
             callerKind: role === "control" ? "host" : "cli",
             callerId: role === "control" ? "cli-control" : cliId,
+            ...(role === "cli" && { connectionId }),
             ...(role === "control" && { terminalPeer: { connectionId } }),
           };
         const c = p.window as (RpcCallContext & { webContentsId?: number }) | undefined;
@@ -885,6 +915,7 @@ export async function startThroneDaemon(
       await rename(bindPath, paths.endpoint);
       boundSocket = { dev: st.dev, ino: st.ino };
     }
+    await refreshExternalMcp();
     // The host token goes first, so a client that finds the discovery record also finds the token.
     await writeJsonAtomic(paths.hostToken, { token: hostToken }, { mode: 0o600 });
     await writeJsonAtomic(paths.discovery, {

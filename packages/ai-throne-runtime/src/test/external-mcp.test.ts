@@ -1,0 +1,245 @@
+import * as assert from "node:assert/strict";
+import { execFile } from "node:child_process";
+import { generateKeyPairSync } from "node:crypto";
+import { EventEmitter, once } from "node:events";
+import { chmod, mkdir, mkdtemp, readFile, readdir, realpath, rm, stat, symlink, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { test } from "node:test";
+import { promisify } from "node:util";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
+import type { ExternalMcpStatusResult } from "@hikoo-core/ai-law-contracts";
+import { ThroneClient } from "../client.js";
+import { startThroneDaemon } from "../daemon.js";
+import { buildExternalMcpSnippets, externalMcpLauncherPath, refreshExternalMcpLauncher } from "../external-mcp-launcher.js";
+import { hostCallTimeoutMs } from "../turn-rpc.js";
+import { packRelease, setTestEnv, temporaryDirectory } from "./daemon-fixture.js";
+
+test("the POSIX launcher keeps paths and arguments intact with a minimal PATH", { skip: process.platform === "win32" }, async t => {
+  const root = await temporaryDirectory(t, "mcp-launcher-");
+  const home = join(root, "Hikoo's App & Data"), privateHome = join(root, "Hikoo's Private");
+  const socketTempDir = join(root, "Hikoo Socket's Temp");
+  const execPath = join(root, "Hikoo's Runtime"), entryPath = join(root, "Unpacked App & Entry.mjs");
+  await symlink(process.execPath, execPath, "file");
+  await writeFile(entryPath, `process.stdout.write(JSON.stringify({
+    home: process.env.HIKOO_HOME, privateHome: process.env.HIKOO_PRIVATE_HOME,
+    temp: process.env.TMPDIR, runAsNode: process.env.ELECTRON_RUN_AS_NODE, args: process.argv.slice(2)
+  }));`);
+  const options = { execPath, entryPath, privateHome, socketTempDir };
+  await Promise.all([refreshExternalMcpLauncher(home, options), refreshExternalMcpLauncher(home, options)]);
+  const launcher = externalMcpLauncherPath(home);
+  assert.equal((await stat(dirname(launcher))).mode & 0o777, 0o700);
+  const original = await stat(launcher);
+  assert.equal(original.mode & 0o777, 0o755);
+  await refreshExternalMcpLauncher(home, options);
+  assert.equal((await stat(launcher)).ino, original.ino);
+  await chmod(launcher, 0o644);
+  await refreshExternalMcpLauncher(home, options);
+  assert.equal((await stat(launcher)).mode & 0o777, 0o755);
+  assert.deepEqual(await readdir(dirname(launcher)), ["hikoo-external-mcp"]);
+  const args = ["two words", "literal $HOME & '"];
+  const { stdout } = await promisify(execFile)(launcher, args, { env: { PATH: "" } });
+  assert.deepEqual(JSON.parse(stdout), { home, privateHome, temp: socketTempDir, runAsNode: "1", args });
+  const { claudeDesktopJson, claudeCodeCommand } = buildExternalMcpSnippets(launcher);
+  assert.deepEqual(JSON.parse(claudeDesktopJson), { mcpServers: { hikoo: { command: launcher } } });
+  assert.equal(claudeCodeCommand, "claude mcp add --transport stdio --scope user hikoo -- '" + launcher.replace(/'/g, "'\\''") + "'");
+});
+
+test("the Windows launcher escapes percent expansion and emits both client snippets", async t => {
+  const root = await temporaryDirectory(t, "mcp-cmd-");
+  const home = join(root, "Hikoo %USERPROFILE% & Data");
+  const privateHome = String.raw`C:\Hikoo %TEMP% ! Private`;
+  const execPath = String.raw`C:\Program Files\Hikoo %VERSION%\Hikoo.exe`;
+  const entryPath = join(root, "Unpacked %APP% Entry.mjs");
+  await writeFile(entryPath, "");
+  await refreshExternalMcpLauncher(home, { platform: "win32", execPath, entryPath, privateHome });
+  const script = await readFile(externalMcpLauncherPath(home, "win32"), "utf8");
+  assert.deepEqual(script.split("\r\n"), [
+    "@echo off",
+    "setlocal DisableDelayedExpansion",
+    'set "ELECTRON_RUN_AS_NODE=1"',
+    'set "HIKOO_HOME=' + home.replace("%USERPROFILE%", "%%USERPROFILE%%") + '"',
+    'set "HIKOO_PRIVATE_HOME=' + privateHome.replace("%TEMP%", "%%TEMP%%") + '"',
+    '"' + execPath.replace("%VERSION%", "%%VERSION%%") + '" "' + entryPath.replace("%APP%", "%%APP%%") + '" %*',
+    "",
+  ]);
+  const launcher = String.raw`C:\Hikoo App Data\bin\hikoo-external-mcp.cmd`;
+  const snippets = buildExternalMcpSnippets(launcher, "win32");
+  assert.deepEqual(JSON.parse(snippets.claudeDesktopJson), {
+    mcpServers: { hikoo: { command: "cmd.exe", args: ["/c", launcher] } },
+  });
+  assert.equal(snippets.claudeCodeCommand, 'claude mcp add --transport stdio --scope user hikoo -- cmd /c "' + launcher + '"');
+});
+
+test("the external MCP call timeout covers the longest tool wait", () => {
+  assert.equal(hostCallTimeoutMs("externalMcp.call", { tool: "wait_task" }), 330_000);
+  assert.equal(hostCallTimeoutMs("externalMcp.cancel", {}), 120_000);
+});
+
+test("bundled stdio survives daemon restarts, forwards cancellation and releases CLI socket waits", { timeout: 35_000 }, async t => {
+  const root = await mkdtemp(join(tmpdir(), "mcp-"));
+  const home = join(root, "Hikoo Home");
+  setTestEnv(t, "HIKOO_PRIVATE_HOME", join(root, "Hikoo Private"));
+  const launcher = externalMcpLauncherPath(home);
+  const mcp = new Client({ name: "wave-0-test", version: "1.0.0" });
+  let daemon: Awaited<ReturnType<typeof startThroneDaemon>>;
+  let shell: ThroneClient | undefined;
+  let cli: ThroneClient | undefined;
+  t.after(async () => {
+    await mcp.close();
+    cli?.close();
+    shell?.close();
+    await daemon?.stop();
+    await rm(root, { recursive: true, force: true });
+  });
+
+  await refreshExternalMcpLauncher(home);
+  const connectStdio = async (path: string) => {
+    const { hikoo } = JSON.parse(buildExternalMcpSnippets(path).claudeDesktopJson).mcpServers;
+    const transport = new StdioClientTransport({ ...hikoo, env: process.platform === "win32" ? undefined : { PATH: "" } });
+    await mcp.connect(transport, { timeout: 5_000 });
+    return transport;
+  };
+  await connectStdio(launcher);
+  assert.equal(mcp.getServerVersion()?.name, "hikoo-external-mcp");
+  await assert.rejects(mcp.listTools({}, { timeout: 5_000 }), /后台服务未运行/);
+  await rm(launcher);
+
+  const plugin = "hikoo.as-ai-has-written";
+  const disconnectTopic = "throne.cli.disconnected";
+  const eventTopic = plugin + ".mcpFixture";
+  const { privateKey, publicKey } = generateKeyPairSync("ed25519");
+  const officialKey = publicKey.export({ type: "spki", format: "pem" }).toString();
+  const release = await packRelease(root, plugin, "1.0.0", privateKey, "groups", `async ({ host }) => {
+    const { failedPrecondition } = await import(${JSON.stringify(import.meta.resolve("@hikoo-core/ai-law-contracts"))});
+    const waiters = new Map();
+    const reply = value => ({content: [{type: "text", text: JSON.stringify(value)}]});
+    const report = (stage, payload) => host.emitEvent(${JSON.stringify(eventTopic)}, { stage, payload });
+    host.onEvent(${JSON.stringify(disconnectTopic)}, event => {
+      for (const pending of waiters.values()) {
+        if (pending.connectionId === event.connectionId) pending.finish();
+      }
+      report("disconnected", event);
+    });
+    return { methods: {
+      "externalMcp.tools": () => ({ tools: [{name: "probe", inputSchema: {type: "object"}}] }),
+      "externalMcp.call": ({tool, arguments: args, requestId}, caller) => {
+        if (tool === "disabled") throw failedPrecondition("外部 MCP 接入未开启。", {code: "EXTERNAL_MCP_DISABLED"});
+        if (tool !== "wait") return reply({ args, caller, requestId });
+        return new Promise(resolve => {
+          waiters.set(requestId, {connectionId: caller.connectionId, finish() {
+            waiters.delete(requestId);
+            resolve(reply({cancelled: true}));
+          }});
+          report("waiting", {requestId, connectionId: caller.connectionId, callerId: caller.callerId});
+        });
+      },
+      "externalMcp.cancel": ({requestId}, caller) => {
+        const pending = waiters.get(requestId);
+        if (pending && pending.connectionId === caller.connectionId) {
+          pending.finish();
+          report("cancelled", {requestId, connectionId: caller.connectionId, callerId: caller.callerId});
+        }
+      },
+      "fixture.active": () => [...waiters.keys()],
+      "fixture.tryEnable": () => host.callCapability("hikoo.core", "secretary.delegate",
+        {target: "host", method: "preferences.update", params: {externalMcpEnabled: true}}),
+    } };
+  }`, ["groups"]);
+  const start = async () => {
+    daemon = await startThroneDaemon({ home, officialKey });
+    assert.ok(daemon);
+    await daemon.ready;
+    shell = await ThroneClient.connect({ home, role: "shell", autoSpawn: false });
+    return shell;
+  };
+  const host = await start();
+  assert.ok((await stat(launcher)).isFile(), "daemon startup creates the launcher");
+  const status = () => host.call("vortex.core", "externalMcp.status", {}) as Promise<ExternalMcpStatusResult>;
+  const statusLauncher = externalMcpLauncherPath(await realpath(home));
+  assert.deepEqual(await status(), {
+    enabled: false, daemonReady: true, writtenPluginReady: false, launcherReady: true, launcherPath: statusLauncher,
+    ...buildExternalMcpSnippets(statusLauncher),
+  });
+  await rm(launcher);
+  await mkdir(launcher);
+  assert.equal((await status()).launcherReady, false);
+  assert.deepEqual(await readdir(dirname(launcher)), [process.platform === "win32" ? "hikoo-external-mcp.cmd" : "hikoo-external-mcp"]);
+  await rm(launcher, { recursive: true });
+  assert.equal((await status()).launcherReady, true);
+  await assert.rejects(host.call("vortex.core", "secretary.delegate",
+    { target: "core", method: "externalMcp.status" }), { code: "FORBIDDEN" });
+  await assert.rejects(mcp.listTools({}, { timeout: 5_000 }), /工作台未就绪/);
+  await host.installPlugin(release);
+  await mcp.close();
+  const transport = await connectStdio(statusLauncher);
+  assert.equal((await mcp.listTools()).tools[0].inputSchema.type, "object");
+  assert.equal((await status()).writtenPluginReady, true);
+  await assert.rejects(host.call(plugin, "fixture.tryEnable", {}), { code: "FORBIDDEN" });
+  const pref = (enabled: boolean) => host.call("vortex.core", "secretary.delegate",
+    { target: "host", method: "preferences.update", params: { externalMcpEnabled: enabled } });
+  for (const enabled of [true, false]) {
+    await pref(enabled);
+    assert.equal((await status()).enabled, enabled);
+  }
+  await assert.rejects(mcp.callTool({ name: "disabled" }), error => {
+    assert.match(String(error), /外部 MCP 接入未开启/);
+    assert.deepEqual((error as { data?: unknown }).data, { vortexCode: "FAILED_PRECONDITION", code: "EXTERNAL_MCP_DISABLED" });
+    return true;
+  });
+
+  host.close();
+  await daemon?.stop();
+  await assert.rejects(mcp.listTools({}, { timeout: 5_000 }), /后台服务未运行/);
+  const observer = await start();
+  assert.equal((await mcp.listTools({}, { timeout: 5_000 })).tools[0].name, "probe");
+  const events = new EventEmitter();
+  const broadcast: unknown[] = [];
+  observer.onEvent((topic, event) => {
+    if (topic === disconnectTopic) broadcast.push(event);
+    if (topic === eventTopic) {
+      const { stage, payload } = event as { stage: string; payload: unknown };
+      events.emit(stage, payload);
+    }
+  });
+  cli = await ThroneClient.connect({ home, role: "cli", clientId: "cli/external-mcp", autoSpawn: false });
+  await assert.rejects(cli.call("vortex.core", "externalMcp.status", {}), { code: "FORBIDDEN" });
+  const probe = await mcp.callTool({ name: "probe", arguments: { text: "空格 & 'args'" } });
+  assert.ok(Array.isArray(probe.content) && probe.content[0]?.type === "text");
+  const { args, caller, requestId } = JSON.parse(probe.content[0].text);
+  assert.deepEqual(args, { text: "空格 & 'args'" });
+  assert.equal(caller.callerId, "cli/external-mcp");
+  assert.equal(caller.callerKind, "cli");
+  assert.match(requestId, /^[a-f0-9-]{36}$/);
+  const other = await cli.call(plugin, "externalMcp.call", { tool: "probe" }) as typeof probe;
+  assert.ok(Array.isArray(other.content) && other.content[0]?.type === "text");
+  assert.notEqual(JSON.parse(other.content[0].text).caller.connectionId, caller.connectionId);
+
+  const cancel = new AbortController();
+  const waiting = once(events, "waiting", { signal: AbortSignal.timeout(5_000) });
+  const cancelled = assert.rejects(mcp.callTool({ name: "wait" }, undefined, { signal: cancel.signal }), /fixture cancelled this request/);
+  const [first] = await waiting;
+  assert.equal(first.connectionId, caller.connectionId);
+  const completed = once(events, "cancelled", { signal: AbortSignal.timeout(5_000) });
+  cancel.abort(new Error("fixture cancelled this request"));
+  await cancelled;
+  assert.deepEqual((await completed)[0], first);
+  assert.deepEqual(await observer.call(plugin, "fixture.active", {}), []);
+
+  const waitingAgain = once(events, "waiting", { signal: AbortSignal.timeout(5_000) });
+  const interrupted = assert.rejects(mcp.callTool({ name: "wait" }), /closed/i);
+  const [second] = await waitingAgain;
+  assert.equal(second.connectionId, caller.connectionId);
+  assert.notEqual(second.requestId, first.requestId);
+  const disconnected = once(events, "disconnected", { signal: AbortSignal.timeout(5_000) });
+  if (process.platform === "win32") await transport.close();
+  else {
+    assert.ok(transport.pid);
+    process.kill(transport.pid, "SIGKILL");
+  }
+  await interrupted;
+  assert.deepEqual((await disconnected)[0], { callerId: caller.callerId, connectionId: caller.connectionId });
+  assert.deepEqual(await observer.call(plugin, "fixture.active", {}), []);
+  assert.deepEqual(broadcast, []);
+});

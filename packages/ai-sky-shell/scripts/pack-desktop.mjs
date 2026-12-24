@@ -272,7 +272,7 @@ try {
     extraResource,
     icon: iconPath,
     // ASAR matches basenames for patterns without a slash, including under hidden staging directories.
-    asar: { unpack: "{*.node,hikoo-pty-helper,module-worker.mjs,host-mcp.mjs,daemon-entry.mjs,official-key.pem,main.mjs,service-entry.mjs}" },
+    asar: { unpack: "{*.node,hikoo-pty-helper,module-worker.mjs,host-mcp.mjs,external-mcp.mjs,daemon-entry.mjs,official-key.pem,main.mjs,service-entry.mjs}" },
     prune: false,
     derefSymlinks: false,
     overwrite: values.overwrite,

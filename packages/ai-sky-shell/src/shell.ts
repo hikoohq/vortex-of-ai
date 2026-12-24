@@ -1729,7 +1729,12 @@ export async function launchSkyShell(
       SKY_IPC.PREFS_SET,
       async (event: Electron.IpcMainInvokeEvent, patch: Partial<UiPreferences>): Promise<ShellInvokeEnvelope<UiPreferences>> => {
         try {
-          if (patch && ["showCommunityExecutablePlugins", "marketInstallPing"].some(key => Object.hasOwn(patch, key))) requireHostSender(event);
+          if (patch) {
+            const externalMcp = Object.hasOwn(patch, "externalMcpEnabled");
+            if (externalMcp || Object.hasOwn(patch, "showCommunityExecutablePlugins") || Object.hasOwn(patch, "marketInstallPing"))
+              requireHostSender(event);
+            if (externalMcp && standalone) throw forbidden("外部客户端 MCP 接入只能在 Hikoo 主窗口中修改。");
+          }
           return { ok: true, result: await preferences.update(patch ?? {}) };
         } catch (error) {
           return { ok: false, error: toEnvelopeError(error) };

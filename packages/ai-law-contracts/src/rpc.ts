@@ -103,6 +103,8 @@ export function isMarketCaller(caller: RpcCallContext): boolean {
 export interface RpcCallContext {
   readonly callerId: string;
   readonly callerKind: RpcCallerKind;
+  /** Assigned by the daemon to the authenticated CLI socket. */
+  readonly connectionId?: string;
   readonly windowKind?: RpcWindowKind;
   /** Verified official privileges assigned by ThroneRuntime for plugin-to-plugin calls; untrusted callers cannot forge this. */
   readonly callerPrivileges?: readonly OfficialPrivilege[];

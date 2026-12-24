@@ -157,6 +157,7 @@ export const CORE_BASE_POLICY = {
   "hostMcp.status": hostMcp,
   "hostMcp.reload": hostMcp,
   "hostMcp.builtin.list": hostOrOfficial,
+  "externalMcp.status": { host: true },
   "sessions.archive": hostOrGroups,
   "secretary.delegate": hostOrGroups,
   "app.restart": hostOrGroups,
