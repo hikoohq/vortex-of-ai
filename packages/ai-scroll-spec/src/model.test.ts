@@ -340,12 +340,14 @@ test("skill import and workspace freeze preserve bytes and execute permissions a
   await writeFile(join(src, "SKILL.md"), "---\nname: Runner\ndescription: Runs script\n---\nBody\n");
   await writeFile(join(src, "run.sh"), "#!/bin/sh\necho hi\n", { mode: 0o755 });
   const imported = await putSkill(home, "runner", { directory: src }, {});
-  assert.equal((await stat(join(imported.root, "run.sh"))).mode & 0o100, 0o100);
+  // Windows files have no POSIX execute bit to preserve on import.
+  if (process.platform !== "win32") assert.equal((await stat(join(imported.root, "run.sh"))).mode & 0o100, 0o100);
   const runs = workspacePaths(base).runs, { tools } = resolveTools([imported], [{ kind: "skill", id: imported.id }]);
   const frozen = await freezeTools(home, tools, runs);
   assert.equal(dirname(frozen.root), runs);
   assert.deepEqual(await readFile(join(frozen.skills[0].path, "SKILL.md")), await readFile(join(src, "SKILL.md")));
-  assert.equal((await stat(join(frozen.skills[0].path, "run.sh"))).mode & 0o100, 0o100);
+  // Windows files have no POSIX execute bit to preserve in the frozen copy.
+  if (process.platform !== "win32") assert.equal((await stat(join(frozen.skills[0].path, "run.sh"))).mode & 0o100, 0o100);
   // Simulate crash between moving existing skill to backup and moving stage into place.
   await rename(join(home, "skills", "runner"), join(home, "skills", ".hikoo-previous-runner"));
   const { resources } = await readCatalog(home, ["skill"]);
