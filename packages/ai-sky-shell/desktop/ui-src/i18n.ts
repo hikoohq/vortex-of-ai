@@ -728,10 +728,30 @@ export const SKY_MESSAGES: MessageBundle = {
   "sky.settings.extMcpBadgeWrittenOff": { "zh-CN": "待启用「如AI所书」", en: "Enable Written Workbench" },
   "sky.settings.extMcpBadgeLauncherWarn": { "zh-CN": "启动器待修复", en: "Launcher Needs Repair" },
   "sky.settings.extMcpBadgeOffline": { "zh-CN": "后台服务未就绪", en: "Service Unavailable" },
+  "sky.settings.extMcpBadgePendingOff": { "zh-CN": "待同步（当前仍开启）", en: "Syncing (Still On)" },
+  "sky.settings.extMcpBadgePendingOn": { "zh-CN": "待同步（当前未开启）", en: "Syncing (Still Off)" },
   "sky.settings.extMcpLoadError": {
-    "zh-CN": "无法读取外部 MCP 接入状态：{reason}",
-    en: "Could not load external MCP status: {reason}",
+    "zh-CN": "无法读取外部 MCP 落盘状态，当前开关尚未确认：{reason}",
+    en: "Could not read persisted external MCP status; switch state is unconfirmed: {reason}",
   },
+  "sky.settings.extMcpDisconnectedHint": {
+    "zh-CN": "后台服务连接已断开，当前无法确认外部 MCP 开关状态；恢复连接后将自动重新检测。",
+    en: "Background service disconnected; persisted external MCP status cannot be confirmed until reconnected.",
+  },
+  "sky.settings.extMcpPendingOffHint": {
+    "zh-CN": "关闭请求尚未写入磁盘，后台正在自动重试；落盘完成前外部客户端仍可调用。",
+    en: "Disable request has not been saved to disk yet and is retrying; external clients can still connect until saved.",
+  },
+  "sky.settings.extMcpPendingOnHint": {
+    "zh-CN": "开启请求尚未写入磁盘，后台正在自动重试；落盘完成前外部客户端无法连接。",
+    en: "Enable request has not been saved to disk yet and is retrying; external clients cannot connect until saved.",
+  },
+  "sky.settings.extMcpOffHint": {
+    "zh-CN": "开启上方开关后配置生效",
+    en: "Turn on the switch above for this config to take effect",
+  },
+  "sky.settings.extMcpPreviewSnippets": { "zh-CN": "预览接入配置", en: "Preview Setup Snippets" },
+  "sky.settings.extMcpHideSnippets": { "zh-CN": "收起接入配置", en: "Hide Setup Snippets" },
   "sky.settings.extMcpRetry": { "zh-CN": "重试", en: "Retry" },
   "sky.settings.extMcpRefresh": { "zh-CN": "刷新状态", en: "Refresh" },
   "sky.settings.extMcpWrittenHint": {
@@ -747,14 +767,6 @@ export const SKY_MESSAGES: MessageBundle = {
   "sky.settings.extMcpCopyJson": { "zh-CN": "复制 JSON", en: "Copy JSON" },
   "sky.settings.extMcpCopyCmd": { "zh-CN": "复制命令", en: "Copy Command" },
   "sky.settings.extMcpCopied": { "zh-CN": "已复制", en: "Copied" },
-  "sky.settings.extMcpCopiedDesktop": {
-    "zh-CN": "已复制 Claude Desktop 配置片段。",
-    en: "Copied Claude Desktop JSON config.",
-  },
-  "sky.settings.extMcpCopiedCli": {
-    "zh-CN": "已复制 Claude Code CLI 接入命令。",
-    en: "Copied Claude Code CLI command.",
-  },
   "sky.settings.extMcpCopyFailed": {
     "zh-CN": "无法写入剪贴板，请手动选中上方配置复制。",
     en: "Could not write to clipboard. Please select and copy the snippet manually.",

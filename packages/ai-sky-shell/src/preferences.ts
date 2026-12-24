@@ -125,10 +125,11 @@ export class PreferencesStore {
       this.clearPending();
       const base = this.writeThroughReturnsFullSnapshot ? { ...DEFAULT_UI_PREFERENCES, locale: this.confirmed.locale } : this.confirmed;
       const next = sanitizeUiPreferences(committed, base);
-      if (!uiPreferencesEqual(next, this.confirmed) || (typeof request.locale === "string" && request.locale.trim()))
+      const confirmedChanged = !uiPreferencesEqual(next, this.confirmed);
+      if (confirmedChanged || (typeof request.locale === "string" && request.locale.trim()))
         this.savedFile = true;
       this.confirmed = next;
-      return this.setCurrent(this.confirmed);
+      return this.setCurrent(next, confirmedChanged);
     }
     const next = sanitizeUiPreferences(patch, this.current);
     const explicitLocale = typeof patch.locale === "string" && Boolean(patch.locale.trim());
@@ -149,10 +150,12 @@ export class PreferencesStore {
     const apply = () => {
       this.savedFile ||= saved;
       const base = replace ? { ...DEFAULT_UI_PREFERENCES, locale: this.confirmed.locale } : this.confirmed;
-      this.confirmed = sanitizeUiPreferences(next, base);
-      if (!this.pending) return this.setCurrent(this.confirmed);
+      const confirmed = sanitizeUiPreferences(next, base);
+      const confirmedChanged = !uiPreferencesEqual(confirmed, this.confirmed);
+      this.confirmed = confirmed;
+      if (!this.pending) return this.setCurrent(confirmed, confirmedChanged);
       void this.update({}).catch(() => undefined);
-      return this.setCurrent(sanitizeUiPreferences(this.pending, this.confirmed));
+      return this.setCurrent(sanitizeUiPreferences(this.pending, confirmed), confirmedChanged);
     };
     if (!this.writeThrough) {
       return this.queue.run(async () => {
@@ -164,11 +167,10 @@ export class PreferencesStore {
     return apply();
   }
 
-  private setCurrent(next: UiPreferences): UiPreferences {
-    if (!uiPreferencesEqual(next, this.current)) {
-      this.current = next;
-      this.notify();
-    }
+  private setCurrent(next: UiPreferences, confirmedChanged = false): UiPreferences {
+    const currentChanged = !uiPreferencesEqual(next, this.current);
+    if (currentChanged) this.current = next;
+    if (currentChanged || confirmedChanged) this.notify();
     return this.get();
   }
 

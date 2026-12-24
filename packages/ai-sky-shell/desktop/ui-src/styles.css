@@ -1023,10 +1023,31 @@ body {
   line-height: 1.5;
   overflow-wrap: anywhere;
 }
+.sky-ext-mcp-off-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+  min-width: 0;
+  padding: 6px 10px;
+  border: 1px dashed var(--sp-line-strong);
+  border-radius: var(--sp-radius-m, 6px);
+  background: var(--sp-paper-sunken);
+}
+.sky-ext-mcp-off-hint {
+  color: var(--sp-ink-2);
+  font-size: var(--sp-text-data, 0.8125rem);
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
 .sky-ext-mcp-snippets {
   display: grid;
   gap: var(--sp-space-2, 8px);
   min-width: 0;
+}
+.sky-ext-mcp-snippets.is-dimmed {
+  opacity: 0.72;
 }
 .sky-ext-mcp-card {
   display: grid;
@@ -1066,9 +1087,6 @@ body {
   font-family: var(--sp-font-mono, ui-monospace, monospace);
   font-size: var(--sp-text-data-small, 0.75rem);
   line-height: 1.5;
-  white-space: pre;
-}
-.sky-ext-mcp-code.is-command {
   white-space: pre-wrap;
   overflow-wrap: anywhere;
   word-break: break-word;

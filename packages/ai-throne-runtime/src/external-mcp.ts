@@ -31,15 +31,11 @@ function rpcErrorCode(error: unknown) {
   return isVortexError(error) ? error.details?.code ?? error.code : (error as NodeJS.ErrnoException | undefined)?.code;
 }
 
-function daemonUnavailable(code: string | undefined): boolean {
-  return code === "DAEMON_STOPPED" || code === "ENOENT" || code === "ECONNREFUSED";
-}
-
-function readableError(error: unknown, code: string | undefined): McpError {
+function readableError(error: unknown, code: string | undefined, daemonUnavailable: boolean): McpError {
   let message = error instanceof Error ? error.message : "Hikoo 外部客户端 MCP 调用失败。";
-  if (daemonUnavailable(code)) {
+  if (daemonUnavailable) {
     message = "Hikoo 后台服务未运行。请先打开 Hikoo，并在「设置 → 常规与对话 → 外部客户端接入（MCP）」中开启后重试。";
-  } else if (code === "NOT_FOUND" || code === "UNAVAILABLE" || code === "NOT_SUPPORTED") {
+  } else if (isVortexError(error) && error.details?.unavailablePluginId === plugin) {
     message = "Hikoo「如AI所书」工作台未就绪，请打开 Hikoo 主界面确认插件正常加载后重试。";
   }
   return new McpError(ErrorCode.InternalError, message, isVortexError(error) ? { vortexCode: error.code, code } : undefined);
@@ -64,11 +60,12 @@ async function forward<T>(method: string, params: Record<string, unknown> & { re
     }
   } catch (error) {
     const code = rpcErrorCode(error);
-    if (connection === pending && client && (client.isClosed || daemonUnavailable(code))) {
+    const daemonUnavailable = code === "DAEMON_STOPPED" || (!client && (code === "ENOENT" || code === "ECONNREFUSED"));
+    if (connection === pending && client && (client.isClosed || daemonUnavailable)) {
       connection = undefined;
       client.close();
     }
-    throw readableError(error, code);
+    throw readableError(error, code, daemonUnavailable);
   }
 }
 

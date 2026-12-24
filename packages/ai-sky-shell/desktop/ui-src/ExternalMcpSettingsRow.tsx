@@ -27,12 +27,13 @@ export function ExternalMcpSettingsRow({ active }: ExternalMcpSettingsRowProps) 
   const toast = usePaperToast();
   const { preferences, setPreferences } = useUiPreferences();
 
-  const savedEnabled = preferences.externalMcpEnabled === true;
-  const [optimisticEnabled, setOptimisticEnabled] = useState(savedEnabled);
+  const prefEnabled = preferences.externalMcpEnabled === true;
+  const [optimisticEnabled, setOptimisticEnabled] = useState(prefEnabled);
   const [toggling, setToggling] = useState(false);
   const [status, setStatus] = useState<ExternalMcpStatusResult | null>(null);
-  const [loading, setLoading] = useState(false);
   const [loadError, setLoadError] = useState("");
+  const [serviceDisconnected, setServiceDisconnected] = useState(false);
+  const [previewExpanded, setPreviewExpanded] = useState(false);
   const [copiedSlot, setCopiedSlot] = useState<CopySlot | null>(null);
 
   const mountedRef = useRef(true);
@@ -40,7 +41,18 @@ export function ExternalMcpSettingsRow({ active }: ExternalMcpSettingsRowProps) 
   const togglingRef = useRef(false);
   const statusRef = useRef<ExternalMcpStatusResult | null>(null);
   statusRef.current = status;
+  const loadErrorRef = useRef(loadError);
+  loadErrorRef.current = loadError;
+  const serviceDisconnectedRef = useRef(serviceDisconnected);
+  serviceDisconnectedRef.current = serviceDisconnected;
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const diskEnabled = status ? status.enabled : null;
+  const statusUnavailable = Boolean(loadError) || serviceDisconnected;
+  const pendingSync = !toggling && !statusUnavailable && diskEnabled !== null && diskEnabled !== prefEnabled;
+  const confirmedOff = !toggling && !statusUnavailable && diskEnabled === false && !prefEnabled;
+  const confirmedOffRef = useRef(confirmedOff);
+  confirmedOffRef.current = confirmedOff;
 
   useEffect(() => {
     mountedRef.current = true;
@@ -55,62 +67,91 @@ export function ExternalMcpSettingsRow({ active }: ExternalMcpSettingsRowProps) 
 
   useEffect(() => {
     if (!togglingRef.current) {
-      setOptimisticEnabled(savedEnabled);
+      setOptimisticEnabled(prefEnabled);
     }
-  }, [savedEnabled]);
+  }, [prefEnabled]);
 
-  const refreshStatus = useCallback(
-    async ({ silent }: { silent: boolean }) => {
-      if (!bridge) return;
-      const seq = ++requestSeqRef.current;
-      if (!silent) setLoading(true);
-      try {
-        const res = await coreCall<ExternalMcpStatusResult>(bridge, "externalMcp.status", {});
-        if (!mountedRef.current || seq !== requestSeqRef.current) return;
-        if (!res || typeof res !== "object") {
-          throw new Error("Invalid external MCP status response.");
-        }
-        setStatus(res);
-        setLoadError("");
-      } catch (err) {
-        if (!mountedRef.current || seq !== requestSeqRef.current) return;
-        setLoadError(formatVortexError(err));
-      } finally {
-        if (mountedRef.current && seq === requestSeqRef.current) {
-          setLoading(false);
-        }
+  const refreshStatus = useCallback(async () => {
+    if (!bridge) return;
+    const seq = ++requestSeqRef.current;
+    try {
+      const res = await coreCall<ExternalMcpStatusResult>(bridge, "externalMcp.status", {});
+      if (!mountedRef.current || seq !== requestSeqRef.current) return;
+      if (!res || typeof res !== "object") {
+        throw new Error("Invalid external MCP status response.");
       }
-    },
-    [bridge],
-  );
+      setStatus(res);
+      setLoadError("");
+      setServiceDisconnected(false);
+    } catch (err) {
+      if (!mountedRef.current || seq !== requestSeqRef.current) return;
+      setLoadError(formatVortexError(err));
+    }
+  }, [bridge]);
 
+  // Initial load & preference changes: skip redundant disk polls only when already confirmed OFF.
   useEffect(() => {
     if (!bridge || !active || togglingRef.current) return;
-    void refreshStatus({ silent: statusRef.current !== null });
-  }, [active, bridge, savedEnabled, refreshStatus]);
+    const cur = statusRef.current;
+    if (!prefEnabled && cur && cur.enabled === false && !loadErrorRef.current && !serviceDisconnectedRef.current) {
+      return;
+    }
+    void refreshStatus();
+  }, [active, bridge, prefEnabled, refreshStatus]);
 
-  useUiEvent("plugins.changed", () => {
-    if (!active || !bridge) return;
-    void refreshStatus({ silent: true });
+  // Listen directly to preference broadcasts so late write-through / background retry commits
+  // reconcile persisted disk status automatically without requiring another click (M01).
+  useEffect(() => {
+    if (!bridge || !active) return;
+    return bridge.onPreferencesChange((nextPrefs) => {
+      if (togglingRef.current) return;
+      const nextEnabled = nextPrefs.externalMcpEnabled === true;
+      const cur = statusRef.current;
+      if (
+        nextEnabled ||
+        !cur ||
+        cur.enabled !== nextEnabled ||
+        loadErrorRef.current !== "" ||
+        serviceDisconnectedRef.current
+      ) {
+        void refreshStatus();
+      }
+    });
+  }, [active, bridge, refreshStatus]);
+
+  const handlePluginOrRegistryChange = useCallback(() => {
+    if (!active || !bridge || confirmedOffRef.current) return;
+    void refreshStatus();
+  }, [active, bridge, refreshStatus]);
+
+  // Production plugin & registry lifecycle topics (M07).
+  useUiEvent("shell.plugins.changed", handlePluginOrRegistryChange);
+  useUiEvent("throne.registry.changed", handlePluginOrRegistryChange);
+  useUiEvent("throne.plugin.updated", handlePluginOrRegistryChange);
+
+  useUiEvent("throne.disconnected", () => {
+    if (!mountedRef.current) return;
+    setServiceDisconnected(true);
   });
 
   useUiEvent("throne.reconnected", () => {
+    if (!mountedRef.current) return;
+    setServiceDisconnected(false);
     if (!active || !bridge) return;
-    void refreshStatus({ silent: true });
+    void refreshStatus();
   });
 
   const handleToggle = useCallback(
     async (nextEnabled: boolean) => {
       if (togglingRef.current) return;
-      const previous = optimisticEnabled;
+      const previous = diskEnabled ?? prefEnabled;
       togglingRef.current = true;
       setToggling(true);
       setOptimisticEnabled(nextEnabled);
       try {
-        const committed = await setPreferences({ externalMcpEnabled: nextEnabled });
+        await setPreferences({ externalMcpEnabled: nextEnabled });
         if (!mountedRef.current) return;
-        setOptimisticEnabled(committed.externalMcpEnabled === true);
-        await refreshStatus({ silent: true });
+        await refreshStatus();
       } catch (err) {
         if (!mountedRef.current) return;
         setOptimisticEnabled(previous);
@@ -120,7 +161,7 @@ export function ExternalMcpSettingsRow({ active }: ExternalMcpSettingsRowProps) 
         if (mountedRef.current) setToggling(false);
       }
     },
-    [optimisticEnabled, refreshStatus, setPreferences, toast],
+    [diskEnabled, prefEnabled, refreshStatus, setPreferences, toast],
   );
 
   const handleCopy = useCallback(
@@ -141,25 +182,26 @@ export function ExternalMcpSettingsRow({ active }: ExternalMcpSettingsRowProps) 
         copyTimerRef.current = null;
         if (mountedRef.current) setCopiedSlot(null);
       }, 2000);
-      toast.push({
-        tone: "ok",
-        text:
-          slot === "desktop"
-            ? tr("sky.settings.extMcpCopiedDesktop", "已复制 Claude Desktop 配置片段。")
-            : tr("sky.settings.extMcpCopiedCli", "已复制 Claude Code CLI 接入命令。"),
-      });
     },
     [toast],
   );
 
-  const badge: { tone: StatusTone; label: string } = !optimisticEnabled
-    ? { tone: "idle", label: tr("sky.settings.extMcpBadgeOff", "未开启") }
-    : loading && !status
-      ? { tone: "working", label: tr("sky.settings.extMcpBadgeChecking", "检测中…") }
-      : loadError || (status && !status.daemonReady)
-        ? { tone: "error", label: tr("sky.settings.extMcpBadgeOffline", "后台服务未就绪") }
-        : !status
-          ? { tone: "working", label: tr("sky.settings.extMcpBadgeChecking", "检测中…") }
+  // Calibrate displayed switch & badge strictly against persisted disk state (M01 + M07 + B4).
+  const checked = toggling ? optimisticEnabled : (diskEnabled ?? prefEnabled);
+
+  const badge: { tone: StatusTone; label: string } = statusUnavailable
+    ? { tone: "error", label: tr("sky.settings.extMcpBadgeOffline", "后台服务未就绪") }
+    : pendingSync
+      ? {
+          tone: "waiting",
+          label: diskEnabled
+            ? tr("sky.settings.extMcpBadgePendingOff", "待同步（当前仍开启）")
+            : tr("sky.settings.extMcpBadgePendingOn", "待同步（当前未开启）"),
+        }
+      : !status || toggling
+        ? { tone: "working", label: tr("sky.settings.extMcpBadgeChecking", "检测中…") }
+        : !status.enabled
+          ? { tone: "idle", label: tr("sky.settings.extMcpBadgeOff", "未开启") }
           : !status.writtenPluginReady
             ? { tone: "waiting", label: tr("sky.settings.extMcpBadgeWrittenOff", "待启用「如AI所书」") }
             : !status.launcherReady
@@ -168,6 +210,7 @@ export function ExternalMcpSettingsRow({ active }: ExternalMcpSettingsRowProps) 
 
   const desktopJson = status?.claudeDesktopJson ?? "";
   const cliCommand = status?.claudeCodeCommand ?? "";
+  const showSnippets = Boolean(status) && (!confirmedOff || previewExpanded);
 
   return (
     <div className="paper-settings-row" data-setting-row="externalMcp">
@@ -178,7 +221,7 @@ export function ExternalMcpSettingsRow({ active }: ExternalMcpSettingsRowProps) 
             <input
               type="checkbox"
               data-action="external-mcp-toggle"
-              checked={optimisticEnabled}
+              checked={checked}
               disabled={toggling}
               onChange={(event) => void handleToggle(event.target.checked)}
             />
@@ -200,19 +243,26 @@ export function ExternalMcpSettingsRow({ active }: ExternalMcpSettingsRowProps) 
           )}
         </p>
 
-        {loadError && (
+        {statusUnavailable && (
           <Notice
             tone="error"
-            text={tr("sky.settings.extMcpLoadError", "无法读取外部 MCP 接入状态：{reason}", {
-              reason: loadError,
-            })}
+            text={
+              loadError
+                ? tr("sky.settings.extMcpLoadError", "无法读取外部 MCP 落盘状态，当前开关尚未确认：{reason}", {
+                    reason: loadError,
+                  })
+                : tr(
+                    "sky.settings.extMcpDisconnectedHint",
+                    "后台服务连接已断开，当前无法确认外部 MCP 开关状态；恢复连接后将自动重新检测。",
+                  )
+            }
             actions={
               <Button
                 size="small"
                 variant="default"
                 data-action="external-mcp-retry"
-                disabled={loading}
-                onClick={() => void refreshStatus({ silent: false })}
+                disabled={toggling}
+                onClick={() => void refreshStatus()}
               >
                 {tr("sky.settings.extMcpRetry", "重试")}
               </Button>
@@ -220,7 +270,35 @@ export function ExternalMcpSettingsRow({ active }: ExternalMcpSettingsRowProps) 
           />
         )}
 
-        {optimisticEnabled && !loadError && status && !status.writtenPluginReady && (
+        {pendingSync && (
+          <Notice
+            tone="warn"
+            text={
+              diskEnabled
+                ? tr(
+                    "sky.settings.extMcpPendingOffHint",
+                    "关闭请求尚未写入磁盘，后台正在自动重试；落盘完成前外部客户端仍可调用。",
+                  )
+                : tr(
+                    "sky.settings.extMcpPendingOnHint",
+                    "开启请求尚未写入磁盘，后台正在自动重试；落盘完成前外部客户端无法连接。",
+                  )
+            }
+            actions={
+              <Button
+                size="small"
+                variant="default"
+                data-action="external-mcp-refresh"
+                disabled={toggling}
+                onClick={() => void refreshStatus()}
+              >
+                {tr("sky.settings.extMcpRefresh", "刷新状态")}
+              </Button>
+            }
+          />
+        )}
+
+        {!statusUnavailable && !pendingSync && status?.enabled && !status.writtenPluginReady && (
           <Notice
             tone="warn"
             text={tr(
@@ -230,7 +308,7 @@ export function ExternalMcpSettingsRow({ active }: ExternalMcpSettingsRowProps) 
           />
         )}
 
-        {optimisticEnabled && !loadError && status && status.writtenPluginReady && !status.launcherReady && (
+        {!statusUnavailable && !pendingSync && status?.enabled && status.writtenPluginReady && !status.launcherReady && (
           <Notice
             tone="warn"
             text={tr(
@@ -242,8 +320,8 @@ export function ExternalMcpSettingsRow({ active }: ExternalMcpSettingsRowProps) 
                 size="small"
                 variant="default"
                 data-action="external-mcp-refresh"
-                disabled={loading}
-                onClick={() => void refreshStatus({ silent: false })}
+                disabled={toggling}
+                onClick={() => void refreshStatus()}
               >
                 {tr("sky.settings.extMcpRefresh", "刷新状态")}
               </Button>
@@ -251,8 +329,27 @@ export function ExternalMcpSettingsRow({ active }: ExternalMcpSettingsRowProps) 
           />
         )}
 
-        {status && (
-          <div className="sky-ext-mcp-snippets">
+        {status && confirmedOff && (
+          <div className="sky-ext-mcp-off-bar">
+            <span className="sky-ext-mcp-off-hint">
+              {tr("sky.settings.extMcpOffHint", "开启上方开关后配置生效")}
+            </span>
+            <Button
+              size="small"
+              variant="default"
+              data-action="external-mcp-toggle-preview"
+              aria-expanded={previewExpanded}
+              onClick={() => setPreviewExpanded((prev) => !prev)}
+            >
+              {previewExpanded
+                ? tr("sky.settings.extMcpHideSnippets", "收起接入配置")
+                : tr("sky.settings.extMcpPreviewSnippets", "预览接入配置")}
+            </Button>
+          </div>
+        )}
+
+        {showSnippets && (
+          <div className={`sky-ext-mcp-snippets${confirmedOff ? " is-dimmed" : ""}`}>
             <div className="sky-ext-mcp-card" data-ext-mcp-snippet="desktop">
               <div className="sky-ext-mcp-card-head">
                 <span className="sky-ext-mcp-card-title">

@@ -30,6 +30,7 @@ import {
   type UnifiedQuotaSnapshot,
   TERMINAL_HOST_EVENTS,
   notSupported,
+  unavailable,
   type ChannelStatusResponse,
   type RpcCallContext,
   type TerminalDataEvent,
@@ -42,7 +43,7 @@ import { bundledPluginsDirectory, communityPinSchema, ensureMacLoginShellPath, J
 import { ChaseRuntime, createChasePlugin } from "@hikoo-core/ai-chase-runtime";
 import { SessionHistory } from "./session-history.js";
 import { SessionRecords } from "./session-records.js";
-import { ThroneRuntime } from "./runtime.js";
+import { isExternalMcpMethod, ThroneRuntime, WRITTEN_PLUGIN_ID } from "./runtime.js";
 import { servicePaths } from "./local-security.js";
 import { protocolMajor, takeDaemonLock, type ClientRole } from "./client.js";
 import { adapterInstaller } from "./adapter-client.js";
@@ -63,7 +64,6 @@ import { defaultLogger, setProcessLogBatching, withRpcInternalLogging } from "./
 
 const DEFAULT_DAEMON_SHUTDOWN_TIMEOUT_MS = 8_000;
 const CLI_DISCONNECTED_EVENT = "throne.cli.disconnected";
-const WRITTEN_PLUGIN_ID = "hikoo.as-ai-has-written";
 const MAX_SOCKET_BACKLOG_BYTES = 4 * 1024 * 1024;
 const DROPPABLE_HARNESS_EVENT_TYPES = new Set(["text-delta", "reasoning-delta"]);
 const isPlatformAccountEvent = (topic: string) =>
@@ -186,9 +186,14 @@ export async function startThroneDaemon(
   let refreshRegisteredHostMcp: (() => void) | undefined;
   let resources: OpenResources | undefined;
   const downloadProxy = async (target: URL) => resources?.downloadProxy(target);
+  const cliConnections = new Map<string, { callerId: string; socket: Socket }>();
   const runtime: ThroneRuntime = new ThroneRuntime({
     rootDir: paths.home,
     downloadProxy,
+    isCliConnectionLive: (callerId, connectionId) => {
+      const peer = cliConnections.get(connectionId);
+      return peer?.callerId === callerId && !peer.socket.destroyed;
+    },
     idleTimeoutMs: options.idleTimeoutMs,
     adapterIdleTimeoutMs: options.adapterIdleTimeoutMs,
     canReclaim: async (manifest, instance) => {
@@ -645,6 +650,13 @@ export async function startThroneDaemon(
     service.on("connection", (socket) => {
       connections.add(socket);
       const connectionId = randomUUID();
+      const closed = new AbortController();
+      const abort = () => closed.abort(unavailable("外部 MCP 连接已断开。"));
+      const externalMcpSignal = (id: string | undefined, method: string) => {
+        if (role !== "cli" || !isExternalMcpMethod(id, method)) return;
+        if (socket.destroyed) abort();
+        return closed.signal;
+      };
       let cliId = "";
       let member: MemberBinding | undefined;
       let memberKey: string | undefined;
@@ -701,11 +713,12 @@ export async function startThroneDaemon(
         }
       };
       handlers.add(deliver);
-      transport.onClose(() => socket.destroy());
+      transport.onClose(() => { socket.destroy(); abort(); });
       socket.on("error", () => socket.destroy());
       socket.once("close", () => {
         clearTimeout(timer);
         connections.delete(socket);
+        cliConnections.delete(connectionId);
         handlers.delete(deliver);
         socket.off("drain", acknowledgeSkippedOutput);
         skippedTerminalBytes.clear();
@@ -737,6 +750,7 @@ export async function startThroneDaemon(
         role = requested;
         standaloneShell = requested === "shell" && p.standalone === true;
         if (requested === "shell") shellPeers.set(socket, { peer, standalone: standaloneShell });
+        if (requested === "cli") cliConnections.set(connectionId, { callerId: cliId, socket });
         authenticated = true;
         clearTimeout(timer);
         return true;
@@ -811,7 +825,7 @@ export async function startThroneDaemon(
         const id = nonEmptyString(p.id, "id"), method = nonEmptyString(p.method, "method");
         const params = p.params === undefined ? {} : object(p.params, "params");
         if (id === "vortex.chase") await adaptersReady;
-        return trackPluginCall(id, runtime.call(id, method, params, caller(p)));
+        return trackPluginCall(id, runtime.call(id, method, params, caller(p), externalMcpSignal(id, method)));
       });
       handle("capabilities.call", async (p) => {
         const cap = nonEmptyString(p.capability, "capability"), method = nonEmptyString(p.method, "method");
@@ -820,7 +834,8 @@ export async function startThroneDaemon(
         if (cap === "harness.runtime") await adaptersReady;
         let resolved: string | undefined;
         try { resolved = runtime.resolveCapabilityProvider(cap, preferred); } catch {}
-        const call = runtime.callCapability(cap, method, params, preferred, caller(resolved ? { ...p, id: resolved } : p));
+        const call = runtime.callCapability(cap, method, params, preferred, caller(resolved ? { ...p, id: resolved } : p),
+          externalMcpSignal(resolved, method));
         return resolved ? trackPluginCall(resolved, call) : call;
       });
       handle("plugins.inventory", pluginHost.inventory, true);

@@ -14,7 +14,7 @@ import { ThroneClient } from "../client.js";
 import { startThroneDaemon } from "../daemon.js";
 import { buildExternalMcpSnippets, externalMcpLauncherPath, refreshExternalMcpLauncher } from "../external-mcp-launcher.js";
 import { hostCallTimeoutMs } from "../turn-rpc.js";
-import { packRelease, setTestEnv, temporaryDirectory } from "./daemon-fixture.js";
+import { packRelease, sandbox, setTestEnv, temporaryDirectory } from "./daemon-fixture.js";
 
 test("the POSIX launcher keeps paths and arguments intact with a minimal PATH", { skip: process.platform === "win32" }, async t => {
   const root = await temporaryDirectory(t, "mcp-launcher-");
@@ -77,6 +77,76 @@ test("the external MCP call timeout covers the longest tool wait", () => {
   assert.equal(hostCallTimeoutMs("externalMcp.cancel", {}), 120_000);
 });
 
+test("a real CLI socket closed during cold activation is never handed to the plugin", { timeout: 30_000 }, async t => {
+  const f = await sandbox(t);
+  const plugin = "hikoo.as-ai-has-written", observer = "hikoo.mcp-fixture-observer";
+  const { privateKey, publicKey } = generateKeyPairSync("ed25519");
+  const officialKey = publicKey.export({ type: "spki", format: "pem" }).toString();
+  const gate = join(f.root, "activation-open");
+  await writeFile(gate, "");
+  const release = await packRelease(f.root, plugin, "1.0.0", privateKey, "groups", `async ({ host }) => {
+    const { existsSync, watch } = await import("node:fs");
+    const gate = ${JSON.stringify(gate)};
+    if (!existsSync(gate)) await new Promise(resolve => {
+      const watcher = watch(${JSON.stringify(f.root)}, () => {
+        if (existsSync(gate)) { watcher.close(); resolve(); }
+      });
+      host.emitEvent(${JSON.stringify(plugin + ".activationEntered")});
+    });
+    const delivered = [];
+    return { methods: {
+      "externalMcp.call": ({ requestId }) => {
+        delivered.push(requestId);
+        return requestId;
+      },
+      "fixture.delivered": () => delivered,
+    } };
+  }`, ["groups"]);
+  const witness = await packRelease(f.root, observer, "1.0.0", privateKey, undefined, `({ host }) => {
+    const off = host.onEvent("throne.cli.disconnected", event => host.emitEvent(${JSON.stringify(observer + ".closed")}, event));
+    return { methods: { probe: () => true }, dispose: off };
+  }`);
+  const options = { officialKey };
+  await (await f.start(options)).ready;
+  const installer = await f.connect("shell");
+  await installer.installPlugin(release);
+  await installer.installPlugin(witness);
+  installer.close();
+  const cold = await f.start(options);
+  await cold.ready;
+  await rm(gate);
+  const shell = await f.connect("shell");
+  assert.equal(await shell.call(observer, "probe", {}), true);
+  assert.equal((await shell.listPlugins()).find(status => status.id === plugin)?.state, "registered");
+  const events = new EventEmitter();
+  shell.onEvent((topic, payload) => events.emit(topic, payload));
+  const signal = AbortSignal.timeout(10_000);
+  const entered = once(events, plugin + ".activationEntered", { signal });
+  const lost = await f.connect("cli", "cli/activation-lost");
+  const failed = assert.rejects(lost.call(plugin, "externalMcp.call", { requestId: "disconnected" }), /closed/i);
+  await entered;
+  const observed = once(events, observer + ".closed", { signal });
+  const live = await f.connect("cli", "cli/activation-live");
+  const forwarded = live.call(plugin, "externalMcp.call", { requestId: "live" });
+  try {
+    lost.close();
+    await failed;
+    assert.equal((await observed)[0].callerId, "cli/activation-lost");
+  } finally { await writeFile(gate, ""); }
+  assert.equal(await forwarded, "live");
+  assert.deepEqual(await shell.call(plugin, "fixture.delivered", {}), ["live"]);
+
+  const { hikoo } = JSON.parse(buildExternalMcpSnippets(externalMcpLauncherPath(f.home)).claudeDesktopJson).mcpServers;
+  const mcp = new Client({ name: "cold-fixture", version: "1.0.0" });
+  t.after(() => mcp.close());
+  await mcp.connect(new StdioClientTransport(hikoo), { timeout: 5_000 });
+  await assert.rejects(mcp.listTools({}, { timeout: 5_000 }), error => {
+    assert.match(String(error), /工作台未就绪/);
+    assert.deepEqual((error as { data?: unknown }).data, { vortexCode: "NOT_SUPPORTED", code: "NOT_SUPPORTED" });
+    return true;
+  });
+});
+
 test("bundled stdio survives daemon restarts, forwards cancellation and releases CLI socket waits", { timeout: 35_000 }, async t => {
   const root = await mkdtemp(join(tmpdir(), "mcp-"));
   const home = join(root, "Hikoo Home");
@@ -112,7 +182,7 @@ test("bundled stdio survives daemon restarts, forwards cancellation and releases
   const { privateKey, publicKey } = generateKeyPairSync("ed25519");
   const officialKey = publicKey.export({ type: "spki", format: "pem" }).toString();
   const release = await packRelease(root, plugin, "1.0.0", privateKey, "groups", `async ({ host }) => {
-    const { failedPrecondition } = await import(${JSON.stringify(import.meta.resolve("@hikoo-core/ai-law-contracts"))});
+    const { failedPrecondition, notFound, notSupported, unavailable } = await import(${JSON.stringify(import.meta.resolve("@hikoo-core/ai-law-contracts"))});
     const waiters = new Map();
     const reply = value => ({content: [{type: "text", text: JSON.stringify(value)}]});
     const report = (stage, payload) => host.emitEvent(${JSON.stringify(eventTopic)}, { stage, payload });
@@ -126,6 +196,9 @@ test("bundled stdio survives daemon restarts, forwards cancellation and releases
       "externalMcp.tools": () => ({ tools: [{name: "probe", inputSchema: {type: "object"}}] }),
       "externalMcp.call": ({tool, arguments: args, requestId}, caller) => {
         if (tool === "disabled") throw failedPrecondition("外部 MCP 接入未开启。", {code: "EXTERNAL_MCP_DISABLED"});
+        if (tool === "missing-thread") throw notFound("接力线程不存在。");
+        if (tool === "unsupported-operation") throw notSupported("当前身份不支持此操作。");
+        if (tool === "unavailable-workspace") throw unavailable("工作区暂时不可用。");
         if (tool !== "wait") return reply({ args, caller, requestId });
         return new Promise(resolve => {
           waiters.set(requestId, {connectionId: caller.connectionId, finish() {
@@ -188,6 +261,17 @@ test("bundled stdio survives daemon restarts, forwards cancellation and releases
     assert.deepEqual((error as { data?: unknown }).data, { vortexCode: "FAILED_PRECONDITION", code: "EXTERNAL_MCP_DISABLED" });
     return true;
   });
+  for (const [name, code, message] of [
+    ["missing-thread", "NOT_FOUND", "接力线程不存在。"],
+    ["unsupported-operation", "NOT_SUPPORTED", "当前身份不支持此操作。"],
+    ["unavailable-workspace", "UNAVAILABLE", "工作区暂时不可用。"],
+  ]) {
+    await assert.rejects(mcp.callTool({ name }), error => {
+      assert.ok(error instanceof Error && error.message.endsWith(message), String(error));
+      assert.deepEqual((error as { data?: unknown }).data, { vortexCode: code, code });
+      return true;
+    });
+  }
 
   host.close();
   await daemon?.stop();

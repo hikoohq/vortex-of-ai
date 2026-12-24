@@ -1,5 +1,5 @@
 import * as assert from "node:assert/strict";
-import { EventEmitter } from "node:events";
+import { EventEmitter, once } from "node:events";
 import { mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -201,6 +201,51 @@ test("a rejected offline directory save or reset rolls back to the confirmed hos
     assert.deepEqual(changes, [sanitizeUiPreferences({ defaultWorkspacesDir: draft }, confirmed), confirmed]);
     assert.deepEqual(await store.update({}), confirmed);
     assert.equal(calls, 2);
+  }
+});
+
+test("external MCP disk confirmation notifies subscribers even when the draft already matches", async t => {
+  const dir = await mkdtemp(join(tmpdir(), "hikoo-mcp-confirm-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const filePath = join(dir, "ui-preferences.json");
+  const disk = new PreferencesStore({ filePath });
+  for (const source of ["retry", "broadcast"]) {
+    await disk.update({ externalMcpEnabled: false });
+    let online = false;
+    const writes = new EventEmitter();
+    const store = new PreferencesStore({
+      retryDelaysMs: [source === "retry" ? 15 : 60_000],
+      async writeThrough(patch) {
+        if (!online) throw unavailable("Host is offline.");
+        const saved = await disk.update(patch);
+        writes.emit("saved");
+        return saved;
+      },
+    });
+    const changes: Array<boolean | undefined> = [];
+    store.subscribe(prefs => changes.push(prefs.externalMcpEnabled));
+    assert.equal((await store.update({ externalMcpEnabled: true })).externalMcpEnabled, true);
+    assert.equal((await disk.load()).externalMcpEnabled, false);
+    await store.update({});
+    assert.deepEqual(changes, [true]);
+    online = true;
+    if (source === "retry") {
+      const deadline = new AbortController();
+      try {
+        await Promise.race([
+          once(writes, "saved", { signal: deadline.signal }),
+          delay(2_000, undefined, { signal: deadline.signal }).then(() => assert.fail("automatic retry never wrote preferences")),
+        ]);
+      } finally { deadline.abort(); }
+    } else {
+      const saved = await disk.update({ externalMcpEnabled: true });
+      await store.applyExternal(saved, { saved: true });
+    }
+    await store.update({});
+    assert.equal((await new PreferencesStore({ filePath }).load()).externalMcpEnabled, true);
+    assert.deepEqual(changes, [true, true], source);
+    await store.applyExternal(disk.get(), { saved: true });
+    assert.deepEqual(changes, [true, true]);
   }
 });
 
