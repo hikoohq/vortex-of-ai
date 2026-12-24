@@ -1,15 +1,17 @@
 import * as assert from "node:assert/strict";
 import { createHash, generateKeyPairSync, sign, type KeyObject } from "node:crypto";
-import { promises as fs } from "node:fs";
-import { appendFile, copyFile, lstat, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import { createWriteStream, promises as fs } from "node:fs";
+import { appendFile, copyFile, lstat, mkdir, mkdtemp, readFile, readdir, realpath, rm, writeFile } from "node:fs/promises";
 import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
+import { Readable } from "node:stream";
+import { pipeline } from "node:stream/promises";
 import { test, type TestContext } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
-import { gzipSync } from "node:zlib";
-import { Header } from "tar";
-import { MARKET_PLUGIN_ID, releaseStatement } from "@hikoo-core/ai-law-contracts";
+import { createGzip, gunzipSync, gzipSync } from "node:zlib";
+import { create, Header } from "tar";
+import { CHANNEL_PROVIDER_CAPABILITY, MARKET_PLUGIN_ID, releaseStatement } from "@hikoo-core/ai-law-contracts";
 import { writeResource } from "@hikoo-core/ai-scroll-spec";
 import { ThroneClient, type ClientRole } from "../client.js";
 import { PluginInstaller, type InstalledRelease, type ReleaseSignature } from "../installer.js";
@@ -118,6 +120,109 @@ test("preflights signed local and HTTPS releases offline and rechecks the archiv
   await assert.rejects(control.installPlugin({ source: invalidArchive, signature: { ...statement, signature } }),
     { code: "INVALID_ARGUMENT", message: "Unsupported plugin archive entry." });
   assert.deepEqual((await control.getPluginInventory()).plugins, []);
+});
+
+async function setupArchiveValidation(t: TestContext) {
+  const root = await mkdtemp(join(tmpdir(), "hikoo-archive-"));
+  const runtime = new ThroneRuntime({ rootDir: join(root, "home") });
+  const official = generateKeyPairSync("ed25519");
+  const installer = new PluginInstaller(runtime, join(root, "private"), publicPem(official.publicKey));
+  t.after(async () => {
+    try { await runtime.stopAll(); } finally { await rm(root, { recursive: true, force: true }); }
+  });
+  await mkdir(runtime.layout.pluginsDir, { recursive: true });
+  const id = "hikoo.test-archive-validation", version = "1.0.0";
+  const release = await packRelease(root, id, version, official.privateKey, CHANNEL_PROVIDER_CAPABILITY);
+  async function signPayload(source: string) {
+    const sha256 = createHash("sha256").update(await readFile(source)).digest("hex");
+    return (await signArchive(source, { ...release.signature, sha256 }, official.privateKey)).signature;
+  }
+  return { root, runtime, installer, id, version, release, signPayload };
+}
+
+async function assertNoArchiveStages({ pluginsDir, rootDir }: ThroneRuntime["layout"]) {
+  for (const dir of [pluginsDir, rootDir]) {
+    const names = await readdir(dir);
+    assert.deepEqual(names.filter(name => name.startsWith(".stage-") || name.startsWith(".market-preview-")), [], dir);
+  }
+}
+
+test("installs a large signed archive with multiple files", async t => {
+  const { root, runtime, installer, id, version, signPayload } = await setupArchiveValidation(t);
+  const payload = join(root, id + "-" + version);
+  await mkdir(join(payload, "assets", "nested"), { recursive: true });
+  const data = Buffer.alloc(8 * 1024 * 1024, 0x61);
+  const files = ["assets/alpha.bin", "assets/nested/beta.bin"];
+  for (const file of files) await writeFile(join(payload, file), data);
+  const archive = join(root, "large.tar.gz");
+  await create({ cwd: payload, file: archive, gzip: true }, ["plugin.json", "index.mjs", "assets"]);
+  const signature = await signPayload(archive);
+  assert.equal((await installer.install(archive, signature))?.version, version);
+  const installed = runtime.getPluginBaseDir(id);
+  assert.ok(installed);
+  for (const file of files) assert.ok((await readFile(join(installed, file))).equals(data), file);
+  await assertNoArchiveStages(runtime.layout);
+});
+
+test("rejects unsafe or damaged signed archives and removes staging directories", async t => {
+  const { root, runtime, installer, id, release, signPayload } = await setupArchiveValidation(t);
+  const gzip = await readFile(release.source);
+  const tar = gunzipSync(gzip), end = Buffer.alloc(1024);
+  assert.ok(tar.subarray(-end.length).equals(end));
+  const entries = tar.subarray(0, -end.length);
+  const entry = (fields: { path: string; type: "File" | "SymbolicLink" | "Link"; size: number; linkpath?: string }) => {
+    const header = new Header({ mode: 0o600, ...fields });
+    header.encode();
+    return header.block!;
+  };
+  const withEntry = (header: Uint8Array) => gzipSync(Buffer.concat([entries, header, end]));
+  const badChecksum = Buffer.from(gzip);
+  badChecksum[badChecksum.length - 8] ^= 1;
+
+  async function rejectsArchive(source: string, expected: RegExp) {
+    const signature = await signPayload(source);
+    const preview = await installer.verifyMarket(source, signature, "channel");
+    assert.equal(preview.digestStatus, "matched");
+    assert.equal(preview.signatureValid, true);
+    assert.equal(preview.ok, false);
+    assert.match(preview.reasons.join("\n"), expected);
+    await assertNoArchiveStages(runtime.layout);
+    await assert.rejects(installer.install(source, signature), expected);
+    await assertNoArchiveStages(runtime.layout);
+    assert.equal(runtime.getPluginManifest(id), undefined);
+  }
+
+  const unsupported = /Unsupported plugin archive entry/;
+  const cases = [
+    { name: "symbolic link", data: withEntry(entry({ path: "symbolic", type: "SymbolicLink", size: 0, linkpath: "index.mjs" })), expected: unsupported },
+    { name: "hard link", data: withEntry(entry({ path: "hard", type: "Link", size: 0, linkpath: "index.mjs" })), expected: unsupported },
+    { name: "parent path", data: withEntry(entry({ path: "../escape.txt", type: "File", size: 0 })), expected: unsupported },
+    { name: "bad gzip checksum", data: badChecksum, expected: /incorrect data check/i },
+    {
+      name: "truncated tar entry",
+      data: gzipSync(Buffer.concat([entries, entry({ path: "truncated.bin", type: "File", size: 1024 }), Buffer.alloc(16, 1)])),
+      expected: /truncat|unexpected end|unexpected EOF/i,
+    },
+  ];
+  for (const { name, data, expected } of cases) {
+    await t.test(name, async () => {
+      const source = join(root, name + ".tar.gz");
+      await writeFile(source, data);
+      await rejectsArchive(source, expected);
+    });
+  }
+  await t.test("expanded size exceeds 256 MiB after the tar end marker", { timeout: 30_000 }, async () => {
+    const source = join(root, "oversized.tar.gz");
+    const block = Buffer.alloc(1024 * 1024);
+    async function* withPadding() {
+      yield tar;
+      for (let remaining = 256 * 1024 * 1024 + 1 - tar.length; remaining > 0; remaining -= block.length) {
+        yield block.subarray(0, Math.min(remaining, block.length));
+      }
+    }
+    await pipeline(Readable.from(withPadding()), createGzip(), createWriteStream(source));
+    await rejectsArchive(source, /Plugin release exceeds size limit/);
+  });
 });
 
 async function assertManagementDenied(t: TestContext, { home, root, connect }: Awaited<ReturnType<typeof sandbox>>, control: ThroneClient) {
