@@ -4,7 +4,7 @@ import { createHash, generateKeyPairSync, sign as cryptoSign } from "node:crypto
 import { once } from "node:events";
 import { existsSync } from "node:fs";
 import { cp, lstat, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, stat, symlink, writeFile } from "node:fs/promises";
-import { createServer } from "node:http";
+import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { createServer as createHttpsServer } from "node:https";
 import { createRequire, syncBuiltinESMExports } from "node:module";
 import { connect as connectTcp, type AddressInfo } from "node:net";
@@ -13,7 +13,7 @@ import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { unavailable } from "@hikoo-core/ai-law-contracts";
 import { buildReleaseSignaturePayload, compareSemver, DesktopUpdateService, installMacosDmgUpdate, isValidFullSemver,
-  loadOrCreateClientKey, sweepMacosUpdateStaging } from "./update-service.js";
+  loadOrCreateClientKey, sweepMacosUpdateStaging, type DesktopUpdateServiceOptions, type UpdateChannel } from "./update-service.js";
 
 function isolateHikooHome(t: TestContext, homeDir: string): void {
   const before = process.env.HIKOO_HOME;
@@ -109,20 +109,25 @@ test("DMG update retains the running app until a later startup and force-detache
   assert.equal(await readFile(join(bundle, executable), "utf8"), "replacement");
 });
 
-test("the update channel follows the version unless explicitly selected", t => {
+test("the update channel defaults to stable even for prerelease versions unless explicitly selected", t => {
   const key = "HIKOO_UPDATE_CHANNEL", original = process.env[key];
   t.after(() => { if (original === undefined) delete process.env[key]; else process.env[key] = original; });
   delete process.env[key];
   const state = (currentVersion: string, channel?: "stable" | "beta") =>
     new DesktopUpdateService({ currentVersion, channel, downloadsDir: tmpdir() }).getState();
-  assert.equal(state("0.1.4-dev.3").channel, "beta");
+  assert.equal(state("0.1.4-dev.3").channel, "stable");
+  assert.equal(state("0.1.7-beta.1").channel, "stable");
   assert.equal(state("0.1.4+build-tag").channel, "stable");
   assert.equal(state("0.1.4-dev.3", "stable").channel, "stable");
   process.env[key] = "stable";
   assert.match(state("0.1.4-dev.3").downloadPageUrl, /channel=stable$/);
+  assert.equal(state("0.1.4", "beta").channel, "beta");
   process.env[key] = "beta";
   assert.equal(state("0.1.4").channel, "beta");
   assert.equal(state("0.1.4-dev.3", "stable").channel, "stable");
+  process.env[key] = "unexpected";
+  assert.equal(state("0.1.4-dev.3").channel, "stable");
+  assert.throws(() => state("0.1.4", "unexpected" as UpdateChannel), { code: "INVALID_ARGUMENT" });
 });
 test("signed update checks and downloads traverse the chosen CONNECT proxy with verified TLS", { timeout: 10_000 }, async t => {
   // A fixture certificate scoped to a reserved DNS name and trusted only in this test.
@@ -273,7 +278,7 @@ test("DesktopUpdateService checks /api/releases/latest, detects mandatory update
   const opened: string[] = [];
   const revealed: string[] = [];
   let handedOff = false;
-  const svc = new DesktopUpdateService({
+  const options: DesktopUpdateServiceOptions = {
     currentVersion: "0.3.10",
     origin,
     platform: "darwin",
@@ -283,7 +288,8 @@ test("DesktopUpdateService checks /api/releases/latest, detects mandatory update
     openPath: async (p) => { opened.push(p); return ""; },
     showItemInFolder: (p) => { revealed.push(p); },
     quitForInstaller: () => { handedOff = true; },
-  });
+  };
+  const svc = new DesktopUpdateService(options);
 
   // 1. Optional update available
   const s1 = await svc.checkForUpdates();
@@ -318,15 +324,413 @@ test("DesktopUpdateService checks /api/releases/latest, detects mandatory update
   const s3 = await svc.checkForUpdates();
   assert.equal(s3.status, "update-required");
   assert.equal(s3.minSupportedVersion, "0.3.11");
+  // Installer handoff ends a service's update session. Keep a second service for the 404 check.
+  const handoff = new DesktopUpdateService(options);
+  await handoff.checkForUpdates();
+  await handoff.downloadVerifiedUpdate();
+  assert.equal(handoff.getState().canAutoInstall, false);
+  assert.deepEqual(await handoff.installAndRestart(), { started: true, mode: "installer", path: s2.downloadedPath });
+  assert.equal(handedOff, true);
+  assert.deepEqual(opened, [s2.downloadedPath, s2.downloadedPath]);
 
-  // 5. 404 yields unavailable without throwing
+  // 5. 404 yields unavailable and invalidates the verified installer
   mode = "notfound";
   const s4 = await svc.checkForUpdates();
   assert.equal(s4.status, "unavailable");
-  assert.equal(svc.getState().canAutoInstall, false);
-  assert.deepEqual(await svc.installAndRestart(), { started: true, mode: "installer", path: s2.downloadedPath });
-  assert.equal(handedOff, true);
-  assert.deepEqual(opened, [s2.downloadedPath, s2.downloadedPath]);
+  await assert.rejects(svc.installAndRestart(), { code: "FAILED_PRECONDITION" });
+  await assert.rejects(svc.openDownloadedUpdate(), { code: "FAILED_PRECONDITION" });
+  assert.throws(() => svc.revealDownloadedUpdate(), { code: "FAILED_PRECONDITION" });
+  assert.equal(s4.downloadState, "idle");
+});
+
+async function localUpdates(
+  t: TestContext,
+  respond: (url: URL, req: IncomingMessage, res: ServerResponse) => void,
+): Promise<DesktopUpdateServiceOptions & { origin: string }> {
+  const root = await realpath(await mkdtemp(join(tmpdir(), "hikoo-update-race-")));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const downloadsDir = join(root, "Test User", "下载");
+  const server = createServer((req, res) => respond(new URL(req.url ?? "/", origin), req, res));
+  await once(server.listen(0, "127.0.0.1"), "listening");
+  const origin = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  t.after(() => new Promise<void>(resolve => { server.close(() => resolve()); server.closeAllConnections(); }));
+  return {
+    currentVersion: "0.1.6", origin, channel: "stable", platform: "darwin", arch: "arm64",
+    downloadsDir, clientKeyPath: join(root, ".hikoo", "local", "client-key"), allowLoopbackHttp: true,
+  };
+}
+
+function fixtureRelease(origin: string, version: string, bytes: Buffer, channel: UpdateChannel = "stable") {
+  return {
+    channel, version, download_url: `${origin}/Hikoo-${version}.dmg`, file_size: bytes.length,
+    sha256: createHash("sha256").update(bytes).digest("hex"),
+  };
+}
+
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>(done => { resolve = done; });
+  return { promise, resolve };
+}
+
+test("beta 404 falls back once to stable, retains the selected channel, and installs the signed stable release", { timeout: 10_000 }, async t => {
+  const bytes = Buffer.from("stable installer");
+  const { publicKey, privateKey } = generateKeyPairSync("ed25519");
+  const requests: Array<{ channel: string | null; key: string | null; header: string | undefined }> = [];
+  const options = await localUpdates(t, (url, req, res) => {
+    if (url.pathname !== "/api/releases/latest") return res.end(bytes);
+    const channel = url.searchParams.get("channel");
+    requests.push({ channel, key: url.searchParams.get("client_key"), header: req.headers["x-hikoo-client-key"] as string | undefined });
+    if (channel === "beta") return res.writeHead(404).end();
+    const release = fixtureRelease(url.origin, "0.1.7", bytes);
+    const signature = cryptoSign(null, buildReleaseSignaturePayload({
+      appCode: "desktop-main", channel: release.channel, version: release.version, os: "macos", arch: "arm64",
+    }, release.sha256), privateKey).toString("base64");
+    res.end(JSON.stringify({ ...release, signature }));
+  });
+  const svc = new DesktopUpdateService({
+    ...options, releasePublicKeyPem: publicKey.export({ type: "spki", format: "pem" }).toString(),
+    installAndRestart: async (path, release) => {
+      assert.equal(release.channel, "stable");
+      assert.deepEqual(await readFile(path), bytes);
+    },
+  });
+
+  const checked = await svc.checkForUpdates({ channel: "beta" });
+  assert.deepEqual(requests.map(request => request.channel), ["beta", "stable"]);
+  const key = requests[0].key;
+  assert.match(key ?? "", /^[0-9a-f]{64}$/);
+  assert.ok(requests.every(request => request.key === key && request.header === key));
+  assert.equal(checked.status, "update-available");
+  assert.equal(checked.channel, "beta");
+  assert.equal(checked.latest?.channel, "stable");
+  assert.equal(checked.downloadPageUrl, `${options.origin}/download?channel=stable`);
+  assert.equal((await svc.downloadVerifiedUpdate()).downloadState, "verified");
+  assert.equal((await svc.installAndRestart()).mode, "auto-install");
+});
+
+test("beta 404 keeps its preference across failed fallbacks and rejects mismatched release channels", { timeout: 10_000 }, async t => {
+  const bytes = Buffer.from("installer");
+  const queries: string[] = [];
+  let beta = 404, stable = 200;
+  let releaseChannel: UpdateChannel | undefined = "stable";
+  const options = await localUpdates(t, (url, _req, res) => {
+    const channel = url.searchParams.get("channel")!;
+    queries.push(channel);
+    const status = channel === "beta" ? beta : stable;
+    res.writeHead(status).end(status === 200
+      ? JSON.stringify({ ...fixtureRelease(url.origin, "0.1.7", bytes), channel: releaseChannel }) : undefined);
+  });
+  const svc = new DesktopUpdateService({ ...options, channel: "beta" });
+  assert.equal((await svc.checkForUpdates()).downloadPageUrl, `${options.origin}/download?channel=stable`);
+
+  queries.length = 0;
+  stable = 404;
+  const missing = await svc.checkForUpdates();
+  assert.deepEqual(queries, ["beta", "stable"]);
+  assert.equal(missing.status, "unavailable");
+  assert.equal(missing.channel, "beta");
+  assert.equal(missing.latest, undefined);
+  assert.equal(missing.downloadPageUrl, `${options.origin}/download?channel=beta`);
+
+  stable = 503;
+  const failedFallback = await svc.checkForUpdates();
+  assert.equal(failedFallback.status, "error");
+  assert.equal(failedFallback.channel, "beta");
+  assert.match(failedFallback.error ?? "", /HTTP 503/);
+
+  queries.length = 0;
+  beta = 503;
+  const failedBeta = await svc.checkForUpdates();
+  assert.equal(failedBeta.status, "error");
+  assert.deepEqual(queries, ["beta"]);
+
+  beta = 200;
+  assert.equal((await svc.checkForUpdates()).status, "error");
+  releaseChannel = undefined;
+  assert.equal((await svc.checkForUpdates()).status, "error");
+  releaseChannel = "beta";
+  assert.equal((await svc.checkForUpdates()).latest?.channel, "beta");
+  beta = 404;
+  stable = 200;
+  assert.equal((await svc.checkForUpdates()).status, "error");
+  assert.equal((await svc.checkForUpdates({ channel: "stable" })).status, "error");
+  releaseChannel = undefined;
+  assert.equal((await svc.checkForUpdates()).latest?.channel, "stable");
+});
+
+test("#168 downloads wait for an in-flight check and share the newly discovered installer", { timeout: 10_000 }, async t => {
+  const bytes = Buffer.from("installer");
+  const nextCheck = deferred<ServerResponse>();
+  const requestedInstallers: string[] = [];
+  let holdCheck = false;
+  const options = await localUpdates(t, (url, _req, res) => {
+    if (url.pathname !== "/api/releases/latest") {
+      requestedInstallers.push(url.pathname);
+      return res.end(bytes);
+    }
+    if (holdCheck) return nextCheck.resolve(res);
+    res.end(JSON.stringify(fixtureRelease(url.origin, "0.1.7", bytes)));
+  });
+  const svc = new DesktopUpdateService(options);
+  assert.equal((await svc.checkForUpdates()).latest?.version, "0.1.7");
+  holdCheck = true;
+  const checking = svc.checkForUpdates();
+  const response = await nextCheck.promise;
+  const pending = Promise.all([svc.downloadVerifiedUpdate(), svc.downloadVerifiedUpdate()]);
+  response.end(JSON.stringify(fixtureRelease(options.origin, "0.1.8", bytes)));
+  await checking;
+  const [first, second] = await pending;
+  assert.deepEqual(requestedInstallers, ["/Hikoo-0.1.8.dmg"]);
+  const path = join(options.downloadsDir, "hikoo-updates", "Hikoo-0.1.8.dmg");
+  assert.deepEqual([first.downloadedPath, second.downloadedPath], [path, path]);
+  assert.equal(await realpath(path), path);
+  assert.deepEqual(await readFile(path), bytes);
+});
+
+test("#168 a newer release interrupts the old download and cannot install the old package", { timeout: 10_000 }, async t => {
+  const oldBytes = Buffer.from("old installer"), newBytes = Buffer.from("new installer");
+  const receivedBytes = deferred<void>();
+  const firstStream = deferred<ServerResponse>();
+  let version = "0.1.7";
+  const options = await localUpdates(t, (url, _req, res) => {
+    if (url.pathname === "/api/releases/latest") {
+      const bytes = version === "0.1.7" ? oldBytes : newBytes;
+      return res.end(JSON.stringify(fixtureRelease(url.origin, version, bytes)));
+    }
+    if (url.pathname === "/Hikoo-0.1.7.dmg") {
+      res.write(oldBytes.subarray(0, 1));
+      firstStream.resolve(res);
+      return;
+    }
+    res.end(newBytes);
+  });
+  const installed: string[] = [];
+  const svc = new DesktopUpdateService({
+    ...options,
+    onChange: state => { if (state.downloadState === "downloading" && state.downloadedBytes) receivedBytes.resolve(); },
+    installAndRestart: async (_path, release) => { installed.push(release.version); },
+  });
+  await svc.checkForUpdates();
+  const pending = Promise.allSettled([svc.downloadVerifiedUpdate()]);
+  const response = await firstStream.promise;
+  await receivedBytes.promise;
+  version = "0.1.8";
+  await svc.checkForUpdates();
+  response.end(oldBytes.subarray(1));
+  const [oldDownload] = await pending;
+  const oldInstall = await svc.installAndRestart().then(() => "started", error => error.code);
+  assert.deepEqual({
+    download: oldDownload.status === "rejected" ? oldDownload.reason.code : oldDownload.value.downloadState,
+    install: oldInstall, installed, latest: svc.getState().latest?.version,
+  }, { download: "FAILED_PRECONDITION", install: "FAILED_PRECONDITION", installed: [], latest: "0.1.8" });
+  assert.equal(svc.getState().downloadState, "idle");
+  assert.deepEqual(await readdir(join(options.downloadsDir, "hikoo-updates")), []);
+  await svc.downloadVerifiedUpdate();
+  await svc.installAndRestart();
+  assert.deepEqual(installed, ["0.1.8"]);
+});
+
+test("#168 keeps an active installer through HTTP 503 and a matching check, then rejects a superseded digest", { timeout: 10_000 }, async t => {
+  let bytes = Buffer.from("original installer"), checkingStatus = 200;
+  const options = await localUpdates(t, (url, _req, res) => {
+    if (url.pathname !== "/api/releases/latest") return res.end(bytes);
+    const release = fixtureRelease(url.origin, "0.1.7", bytes);
+    res.writeHead(checkingStatus).end(checkingStatus === 200 ? JSON.stringify({ ...release, sha256: release.sha256.toUpperCase() }) : undefined);
+  });
+  const verifying = deferred<string>(), resumeVerification = deferred<void>();
+  const verifyOsSignature = t.mock.fn(async (path: string) => {});
+  verifyOsSignature.mock.mockImplementationOnce(async path => { verifying.resolve(path); await resumeVerification.promise; });
+  const svc = new DesktopUpdateService({ ...options, verifyOsSignature });
+  await svc.checkForUpdates();
+  const oldDownload = svc.downloadVerifiedUpdate();
+  const rejected = assert.rejects(oldDownload, { code: "FAILED_PRECONDITION" });
+  void rejected.catch(() => {});
+  try {
+    assert.equal(svc.getState().downloadState, "downloading");
+    assert.equal(svc.isDownloadInFlight(), true);
+    const partPath = await verifying.promise;
+    checkingStatus = 503;
+    const transient = await svc.checkForUpdates();
+    assert.deepEqual([transient.status, transient.downloadState, transient.latest?.version], ["error", "downloading", "0.1.7"]);
+    checkingStatus = 200;
+    assert.equal((await svc.checkForUpdates()).downloadState, "downloading");
+
+    bytes = Buffer.from("replacement installer with the same filename");
+    assert.equal((await svc.checkForUpdates()).downloadState, "idle");
+    const current = await svc.downloadVerifiedUpdate();
+    assert.equal(current.downloadState, "verified");
+    resumeVerification.resolve();
+    await rejected;
+    assert.equal(existsSync(partPath), false);
+    assert.deepEqual(svc.getState(), current);
+    assert.deepEqual(await readFile(current.downloadedPath!), bytes);
+    assert.deepEqual(await readdir(join(options.downloadsDir, "hikoo-updates")), ["Hikoo-0.1.7.dmg"]);
+  } finally {
+    resumeVerification.resolve();
+  }
+});
+
+test("#168 switching channels cancels the old HTTP response and outstanding metadata check", { timeout: 10_000 }, async t => {
+  const bytes = Buffer.from("installer");
+  const streaming = deferred<void>(), streamClosed = deferred<boolean>();
+  const checkingStable = deferred<void>(), stableClosed = deferred<boolean>();
+  let holdStable = false;
+  const options = await localUpdates(t, (url, _req, res) => {
+    if (url.pathname === "/stable/Hikoo-0.1.7.dmg") {
+      res.once("close", () => streamClosed.resolve(res.writableFinished));
+      res.write(bytes.subarray(0, 1));
+      streaming.resolve();
+      return;
+    }
+    if (url.pathname !== "/api/releases/latest") return res.end(bytes);
+    const channel = url.searchParams.get("channel") === "beta" ? "beta" : "stable";
+    if (channel === "stable" && holdStable) {
+      res.once("close", () => stableClosed.resolve(res.writableFinished));
+      checkingStable.resolve();
+      return;
+    }
+    res.end(JSON.stringify(fixtureRelease(`${url.origin}/${channel}`, "0.1.7", bytes, channel)));
+  });
+  const svc = new DesktopUpdateService(options);
+  await svc.checkForUpdates();
+  const rejected = assert.rejects(svc.downloadVerifiedUpdate(), { code: "FAILED_PRECONDITION" });
+  await streaming.promise;
+  holdStable = true;
+  const oldCheck = svc.checkForUpdates();
+  await checkingStable.promise;
+  const switching = svc.checkForUpdates({ channel: "beta" });
+  assert.equal(svc.getState().latest, undefined);
+  assert.equal((await switching).latest?.channel, "beta");
+  await oldCheck;
+  await rejected;
+  assert.deepEqual(await Promise.all([streamClosed.promise, stableClosed.promise]), [false, false]);
+  assert.deepEqual([svc.getState().channel, svc.getState().downloadState], ["beta", "idle"]);
+  assert.deepEqual(await readdir(join(options.downloadsDir, "hikoo-updates")), []);
+
+  assert.equal((await svc.downloadVerifiedUpdate()).downloadState, "verified");
+  holdStable = false;
+  const stable = await svc.checkForUpdates({ channel: "stable" });
+  assert.deepEqual([stable.latest?.channel, stable.downloadState, stable.downloadedPath], ["stable", "idle", undefined]);
+  await assert.rejects(svc.openDownloadedUpdate(), { code: "FAILED_PRECONDITION" });
+  assert.throws(() => svc.revealDownloadedUpdate(), { code: "FAILED_PRECONDITION" });
+});
+
+test("#168 rechecks the advertised installer after rehashing the cached file", { timeout: 10_000 }, async t => {
+  const bytes = Buffer.from("installer");
+  const checkResponse = deferred<ServerResponse>();
+  let holdCheck = false;
+  const options = await localUpdates(t, (url, _req, res) => {
+    if (url.pathname !== "/api/releases/latest") return res.end(bytes);
+    if (holdCheck) return checkResponse.resolve(res);
+    res.end(JSON.stringify(fixtureRelease(url.origin, "0.1.7", bytes)));
+  });
+  const install = t.mock.fn(async () => {});
+  const svc = new DesktopUpdateService({ ...options, installAndRestart: install });
+  await svc.checkForUpdates();
+  const { downloadedPath } = await svc.downloadVerifiedUpdate();
+  assert.ok(downloadedPath);
+
+  const reading = deferred<void>(), finishReading = deferred<void>();
+  const fs = createRequire(import.meta.url)("node:fs/promises") as typeof import("node:fs/promises");
+  const open = fs.open;
+  const observedOpen = t.mock.method(fs, "open", async (...args: Parameters<typeof open>) => {
+    if (args[0] === downloadedPath) { reading.resolve(); await finishReading.promise; }
+    return open(...args);
+  });
+  syncBuiltinESMExports();
+  t.after(() => { finishReading.resolve(); observedOpen.mock.restore(); syncBuiltinESMExports(); });
+  holdCheck = true;
+  const check = svc.checkForUpdates();
+  const response = await checkResponse.promise;
+  const rejected = assert.rejects(svc.installAndRestart(), { code: "FAILED_PRECONDITION" });
+  await reading.promise;
+  const latest = fixtureRelease(options.origin, "0.1.7", Buffer.from("updated installer bytes"));
+  response.end(JSON.stringify(latest));
+  await check;
+  finishReading.resolve();
+  await rejected;
+  assert.equal(install.mock.callCount(), 0);
+  assert.equal(svc.getState().latest?.sha256, latest.sha256);
+  assert.equal(svc.getState().downloadState, "idle");
+  assert.deepEqual([svc.getState().installState, svc.getState().installError], ["idle", undefined]);
+});
+
+for (const status of [200, 503]) {
+  test(`W0-B01 installer waits for the pending HTTP ${status} check after the disk digest is ready`, { timeout: 10_000 }, async t => {
+    const bytes = Buffer.from("installer A");
+    const checkResponse = deferred<ServerResponse>();
+    let holdCheck = false;
+    const options = await localUpdates(t, (url, _req, res) => {
+      if (url.pathname !== "/api/releases/latest") return res.end(bytes);
+      if (holdCheck) return checkResponse.resolve(res);
+      res.end(JSON.stringify(fixtureRelease(url.origin, "0.1.7", bytes)));
+    });
+    const handoffs: string[] = [];
+    const svc = new DesktopUpdateService({
+      ...options,
+      installAndRestart: async (_path, release) => { handoffs.push(release.version); },
+    });
+    await svc.checkForUpdates();
+    const { downloadedPath } = await svc.downloadVerifiedUpdate();
+    assert.ok(downloadedPath);
+
+    const hashed = deferred<void>();
+    const verifier = svc as unknown as { verifyCachedInstaller(path: string, sha256: string): Promise<void> };
+    const verify = verifier.verifyCachedInstaller.bind(svc);
+    t.mock.method(verifier, "verifyCachedInstaller", async (path: string, sha256: string) => {
+      assert.equal(path, downloadedPath);
+      await verify(path, sha256);
+      hashed.resolve();
+    });
+
+    holdCheck = true;
+    const check = svc.checkForUpdates();
+    const response = await checkResponse.promise;
+    const installing = svc.installAndRestart().then(result => result.mode, error => error.code);
+    await hashed.promise;
+    await new Promise<void>(resolve => setImmediate(resolve));
+    const beforeCheck = [...handoffs];
+    const next = fixtureRelease(options.origin, "0.1.8", Buffer.from("installer B"));
+    response.writeHead(status).end(status === 200 ? JSON.stringify(next) : undefined);
+    await check;
+    const result = await installing;
+    assert.deepEqual({ beforeCheck, handoffs, result, latest: svc.getState().latest?.version }, status === 200
+      ? { beforeCheck: [], handoffs: [], result: "FAILED_PRECONDITION", latest: "0.1.8" }
+      : { beforeCheck: [], handoffs: ["0.1.7"], result: "auto-install", latest: "0.1.7" });
+    assert.equal(svc.getState().installState, status === 200 ? "idle" : "installing");
+  });
+}
+
+test("W0-B02 an install error belongs to its installer and is cleared before another release is downloaded", { timeout: 10_000 }, async t => {
+  const bytes = Buffer.from("installer");
+  let version = "0.1.7", status = 200;
+  const options = await localUpdates(t, (url, _req, res) => {
+    if (url.pathname !== "/api/releases/latest") return res.end(bytes);
+    res.writeHead(status).end(status === 200 ? JSON.stringify(fixtureRelease(url.origin, version, bytes)) : undefined);
+  });
+  const svc = new DesktopUpdateService({ ...options, installAndRestart: async () => { throw unavailable("handoff failed"); } });
+  await svc.checkForUpdates();
+  await svc.downloadVerifiedUpdate();
+  const failing = svc.installAndRestart();
+  const started = svc.getState().installState;
+  await assert.rejects(failing, { code: "UNAVAILABLE" });
+  status = 503;
+  const sameRelease = await svc.checkForUpdates();
+  assert.deepEqual([sameRelease.installState, sameRelease.installError], ["error", "handoff failed"]);
+
+  status = 200;
+  version = "0.1.8";
+  const replacement = await svc.checkForUpdates();
+  const downloaded = await svc.downloadVerifiedUpdate();
+  status = 503;
+  const transient = await svc.checkForUpdates();
+  assert.deepEqual([replacement, downloaded, transient].map(state =>
+    [state.latest?.version, state.downloadState, state.installState, state.installError]), [
+    ["0.1.8", "idle", "idle", undefined], ["0.1.8", "verified", "idle", undefined], ["0.1.8", "verified", "idle", undefined],
+  ]);
+  assert.equal(transient.status, "error");
+  assert.equal(started, "installing");
 });
 
 test("DesktopUpdateService verifies Ed25519 release signatures and OS code signatures before accepting updates", async (t) => {

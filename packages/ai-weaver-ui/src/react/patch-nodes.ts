@@ -36,7 +36,9 @@ export function patchChildren(parent: Node, from: number, next: readonly Node[])
   }
   if (index < next.length) {
     const added = document.createDocumentFragment();
-    added.append(...next.slice(index));
+    for (let i = index; i < next.length; i += 1) {
+      added.appendChild(next[i]);
+    }
     parent.appendChild(added);
   }
 }

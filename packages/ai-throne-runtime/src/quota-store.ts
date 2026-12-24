@@ -52,13 +52,21 @@ const snapshotSchema = z.object({
 const cacheSchema = z.object({ version: z.literal(1), items: z.array(z.unknown()) });
 const key = (scope: Scope, scopeId: string, bucket?: string) => quotaScopeKey({ scope, id: scopeId, bucket });
 
+function preserveWindowReset(window: QuotaWindow, snapshot: UnifiedQuotaSnapshot, observedAt: string): QuotaWindow {
+  if (window.resetsAt !== undefined) return window;
+  const reset = new Date(quotaWindowResetAt(window, { ...snapshot, checkedAt: observedAt }));
+  return Number.isNaN(reset.getTime()) ? window : { ...window, resetsAt: reset.toISOString() };
+}
+
 function sanitize(input: unknown, windowTimes: WeakMap<QuotaWindow, string>, restoring = false) {
   const parsed = snapshotSchema.safeParse(input);
   if (!parsed.success) return null;
   const { state, message, windows: reported, ...snapshot } = parsed.data;
   const windows = reported?.map(({ observedAt, ...window }) => {
-    windowTimes.set(window, restoring && observedAt && observedAt <= snapshot.checkedAt ? observedAt : snapshot.checkedAt);
-    return window;
+    const sampledAt = restoring && observedAt && observedAt < snapshot.checkedAt ? observedAt : snapshot.checkedAt;
+    const restored = sampledAt === snapshot.checkedAt ? window : preserveWindowReset(window, parsed.data, sampledAt);
+    windowTimes.set(restored, sampledAt);
+    return restored;
   });
   const classified = classifyQuotaState({ ...snapshot, windows });
   const keepState = Boolean(snapshot.errorKind) || state === "unsupported" || state === "exhausted" || canKeepQuotaLowState(parsed.data)
@@ -72,9 +80,26 @@ function sanitize(input: unknown, windowTimes: WeakMap<QuotaWindow, string>, res
 
 type StoredQuotaSnapshot = NonNullable<ReturnType<typeof sanitize>>;
 
-function mergeWindowUpdate(snapshot: StoredQuotaSnapshot, previous: StoredQuotaSnapshot, updatedBucket: string | null, now: number): StoredQuotaSnapshot {
-  const retained = previous.windows?.filter(window => (window.bucket ?? null) !== updatedBucket &&
-    !(quotaWindowResetAt(window, previous) <= now)) ?? [];
+function canReplaceObservation(previous: StoredQuotaSnapshot | undefined, report: StoredQuotaSnapshot): boolean {
+  if (!previous) return true;
+  if (Date.parse(previous.checkedAt) > Date.parse(report.checkedAt)) return false;
+  const inconclusive = report.errorKind || report.stale || report.state === "unknown" || report.state === "unsupported";
+  return !(inconclusive && previous.accountFingerprint === report.accountFingerprint &&
+    isRuntimeQuotaCooldown(previous) && runtimeQuotaCooldownEndsAt(previous) > Date.now());
+}
+
+function mergeWindowUpdate(
+  snapshot: StoredQuotaSnapshot, previous: StoredQuotaSnapshot, updatedBucket: string | null, now: number,
+  windowTimes: WeakMap<QuotaWindow, string>,
+): StoredQuotaSnapshot {
+  const retained = previous.windows?.flatMap(window => {
+    if ((window.bucket ?? null) === updatedBucket) return [];
+    const sampledAt = windowTimes.get(window) ?? previous.checkedAt;
+    const carried = sampledAt === snapshot.checkedAt ? window : preserveWindowReset(window, previous, sampledAt);
+    if (quotaWindowResetAt(carried, previous) <= now) return [];
+    if (carried !== window) windowTimes.set(carried, sampledAt);
+    return [carried];
+  }) ?? [];
   const { windows: updated = [], resetsAt: _reset, paidCreditsFallback: _fallback, message, ...next } = snapshot;
   const windows = updatedBucket === null ? [...updated, ...retained] : [...retained, ...updated];
   const credits = updatedBucket === null ? snapshot : previous;
@@ -141,8 +166,8 @@ export class QuotaStore {
       if (!snapshot) continue;
       delete snapshot.message;
       const id = key(snapshot.scope, snapshot.scopeId, snapshot.bucket);
-      const previous = this.latestObservation(id);
-      if ((!previous || Date.parse(previous.checkedAt) <= Date.parse(snapshot.checkedAt)) && this.setObservation(id, snapshot)) {
+      if (canReplaceObservation(this.latestObservation(id), snapshot)) {
+        this.setObservation(id, snapshot);
         this.lastEmittedAt.set(id, Date.parse(snapshot.checkedAt));
         this.lastEmittedSnapshot.set(id, snapshot);
       }
@@ -181,18 +206,17 @@ export class QuotaStore {
     if (auto || !flight.auto) return flight.result;
 
     const generation = this.scopeGeneration(scope, scopeId, bucket);
-    return flight.manualResult ??= flight.result.then(async result => {
+    return flight.manualResult ??= flight.result.then(result => {
       if (!flight.completed || this.scopeGeneration(scope, scopeId, bucket) !== generation) return { snapshot: null };
       if (isSuccessfulQuotaRead(result.observation)) {
         const latest = this.latestObservation(id);
-        if (latest && latest.checkedAt === result.observation!.checkedAt && this.lastEmittedSnapshot.get(id) !== latest) {
+        if (latest && this.lastEmittedSnapshot.get(id) !== latest) {
           this.emitPersisted(scope, scopeId, latest);
         }
-        return result;
+        return { snapshot: this.get(scope, scopeId, bucket), observation: latest ?? result.observation };
       }
       // The automatic flight is closed before its manual waiters start a shared retry.
-      const manual = await this.refresh(scope, scopeId, read, bucket);
-      return manual.observation ? manual : { snapshot: null };
+      return this.refresh(scope, scopeId, read, bucket);
     });
   }
 
@@ -209,30 +233,26 @@ export class QuotaStore {
     const current = () => this.flights.get(id) === flight;
     const flight: QuotaFlight = { started: false, requests: 0, result: Promise.resolve().then(async () => {
       try {
-        let observation: UnifiedQuotaSnapshot | undefined;
         flight.started = true;
+        const before = this.latestObservation(id);
         if (current() && flight.observation) this.record(scope, scopeId, flight.observation);
         if (current() && flight.read) {
-          const before = this.latestObservation(id);
           const update = await flight.read(current, this.scopeGeneration(scope, scopeId, bucket));
           if (update && current()) {
-            const latest = this.latestObservation(id);
-            if (latest === before) {
-              const { bucket: _reportedBucket, ...report } = update;
-              this.record(scope, scopeId, { ...report, ...(bucket && { bucket }) }, { forceEmit: !flight.auto });
-              const after = this.latestObservation(id);
-              if (current() && after !== before) observation = after;
-            } else if (!flight.auto && latest && isSuccessfulQuotaRead(latest) &&
-              (!before || Date.parse(latest.checkedAt) > Date.parse(before.checkedAt))) {
-              if (this.lastEmittedSnapshot.get(id) !== latest) {
-                this.emitPersisted(scope, scopeId, latest);
-              }
-              observation = latest;
-            }
+            const { bucket: _reportedBucket, ...report } = update;
+            this.record(scope, scopeId, { ...report, ...(bucket && { bucket }) }, { forceEmit: !flight.auto });
           }
         }
+        const after = current() ? this.latestObservation(id) : undefined;
+        // Equal timestamps can change the cached snapshot without advancing the sample.
+        const observation = after && (!before || Date.parse(after.checkedAt) > Date.parse(before.checkedAt))
+          ? after : undefined;
+        if (flight.read && !flight.auto && observation && isSuccessfulQuotaRead(observation) &&
+            this.lastEmittedSnapshot.get(id) !== observation) {
+          this.emitPersisted(scope, scopeId, observation);
+        }
         flight.completed = current();
-        return { snapshot: this.get(scope, scopeId, bucket), observation };
+        return { snapshot: this.get(scope, scopeId, bucket), observation: flight.completed ? observation : undefined };
       } finally {
         if (current()) this.flights.delete(id);
       }
@@ -244,20 +264,25 @@ export class QuotaStore {
   record(scope: Scope, scopeId: string, update: HarnessQuotaUpdate, options?: { forceEmit?: boolean }): UnifiedQuotaSnapshot | null {
     const { updatedWindowBucket } = update;
     if (updatedWindowBucket != null && !isValidQuotaBucket(updatedWindowBucket)) return null;
-    let snapshot = sanitize({ ...update, scope, scopeId }, this.windowTimes);
-    if (!snapshot || !this.acceptsFingerprint(scope, scopeId, snapshot.accountFingerprint)) return null;
-    const { bucket } = snapshot;
+    const report = sanitize({ ...update, scope, scopeId }, this.windowTimes);
+    if (!report || !this.acceptsFingerprint(scope, scopeId, report.accountFingerprint)) return null;
+    const { bucket } = report;
     const id = key(scope, scopeId, bucket);
     const previous = this.latestObservation(id);
-    if (previous && Date.parse(previous.checkedAt) > Date.parse(snapshot.checkedAt)) return this.get(scope, scopeId, bucket);
+    if (!canReplaceObservation(previous, report)) return this.get(scope, scopeId, bucket);
     const base = this.items.get(id);
-    if (updatedWindowBucket !== undefined && base && base.accountFingerprint === snapshot.accountFingerprint &&
-      !base.errorKind && !base.stale && !isRuntimeQuotaCooldown(base)) {
-      snapshot = mergeWindowUpdate(snapshot, base, updatedWindowBucket, this.now());
-    }
-    if (isDeepStrictEqual(previous, snapshot))
+    const snapshot = updatedWindowBucket !== undefined && base && base.accountFingerprint === report.accountFingerprint &&
+      !base.errorKind && !base.stale && !isRuntimeQuotaCooldown(base)
+      ? mergeWindowUpdate(report, base, updatedWindowBucket, this.now(), this.windowTimes) : report;
+    if (previous && isDeepStrictEqual(previous, snapshot)) {
+      const emitted = this.lastEmittedSnapshot.get(id);
+      if (options?.forceEmit && isSuccessfulQuotaRead(previous) &&
+          (!emitted || Date.parse(previous.checkedAt) > Date.parse(emitted.checkedAt))) {
+        return this.emitPersisted(scope, scopeId, previous);
+      }
       return this.get(scope, scopeId, bucket);
-    if (!this.setObservation(id, snapshot)) return this.get(scope, scopeId, bucket);
+    }
+    this.setObservation(id, snapshot);
     if (previous && previous.checkedAt < snapshot.checkedAt && previous.accountFingerprint === snapshot.accountFingerprint &&
       isSuccessfulQuotaRead(previous) && isSuccessfulQuotaRead(snapshot)) this.emitTransitions(previous, snapshot);
     const { checkedAt: _checkedAt, ...payload } = snapshot;
@@ -300,13 +325,8 @@ export class QuotaStore {
     return this.runtimeCooldowns.get(id) ?? this.items.get(id);
   }
 
-  private setObservation(id: string, snapshot: StoredQuotaSnapshot): boolean {
+  private setObservation(id: string, snapshot: StoredQuotaSnapshot): void {
     const previous = this.items.get(id);
-    const cooldown = this.runtimeCooldowns.get(id) ?? previous;
-    const inconclusive = snapshot.errorKind || snapshot.stale || snapshot.state === "unknown" || snapshot.state === "unsupported";
-    if (inconclusive && cooldown && cooldown.accountFingerprint === snapshot.accountFingerprint &&
-      isRuntimeQuotaCooldown(cooldown) && runtimeQuotaCooldownEndsAt(cooldown) > Date.now()) return false;
-
     if (isRuntimeQuotaCooldown(snapshot) && previous && previous.accountFingerprint === snapshot.accountFingerprint && !previous.errorKind &&
       previous.windows?.some(window => isPeriodicQuotaWindow(window, previous.source))) {
       this.runtimeCooldowns.set(id, snapshot);
@@ -314,7 +334,6 @@ export class QuotaStore {
       this.runtimeCooldowns.delete(id);
       this.items.set(id, snapshot);
     }
-    return true;
   }
 
   list({ scope }: { scope?: Scope } = {}): UnifiedQuotaSnapshot[] {

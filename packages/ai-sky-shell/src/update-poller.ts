@@ -21,6 +21,7 @@ export interface UpdatePollerService {
   getState(): Pick<DesktopUpdateState, "status" | "downloadState" | "installState">;
   checkForUpdates(): Promise<unknown>;
   isCheckInFlight?(): boolean;
+  isDownloadInFlight?(): boolean;
 }
 
 export interface DesktopUpdatePollerOptions {
@@ -112,6 +113,7 @@ export class DesktopUpdatePoller {
     if (
       this.inFlight ||
       this.service.isCheckInFlight?.() ||
+      this.service.isDownloadInFlight?.() ||
       state.status === "checking" ||
       state.downloadState === "downloading" ||
       state.installState === "installing"

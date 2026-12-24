@@ -72,6 +72,7 @@ import {
 import { EvaluationComingSoon } from "./EvaluationComingSoon.js";
 import { FeedbackView, type FeedbackDraftState } from "./FeedbackView.js";
 import {
+  compareDisplaySemver,
   resolveSettingsTabId,
   SettingsView,
   type CredentialsFocusRequest,
@@ -115,7 +116,9 @@ const getResolvedTheme = () => theme.mode();
 
 interface ShellUpdateState {
   status: "update-available" | "update-required";
+  channel?: string;
   version?: string;
+  sha256?: string;
   minSupportedVersion?: string;
   downloadPageUrl?: string;
   downloadState: "idle" | "downloading" | "verified" | "error";
@@ -128,8 +131,10 @@ interface ShellUpdateState {
 }
 
 interface ShellUpdateEventPayload {
+  currentVersion?: string;
+  channel?: string;
   status?: string;
-  latest?: { version?: string };
+  latest?: { version?: string; minSupportedVersion?: string; sha256?: string };
   minSupportedVersion?: string;
   downloadPageUrl?: string;
   downloadState?: string;
@@ -139,6 +144,47 @@ interface ShellUpdateEventPayload {
   installState?: string;
   installError?: string;
   canAutoInstall?: boolean;
+}
+
+function normalizeUpdateVersion(raw: string | undefined): string | undefined {
+  const trimmed = raw?.trim().replace(/^v/i, "");
+  return trimmed || undefined;
+}
+
+function normalizeUpdateSha256(raw: string | undefined): string | undefined {
+  const trimmed = raw?.trim().toLowerCase();
+  return trimmed || undefined;
+}
+
+function buildShellUpdateState(
+  status: ShellUpdateState["status"],
+  channel: string | undefined,
+  version: string | undefined,
+  sha256: string | undefined,
+  next: ShellUpdateEventPayload,
+  fallback?: ShellUpdateState | null,
+): ShellUpdateState {
+  return {
+    status,
+    channel: channel ?? fallback?.channel,
+    version,
+    sha256: sha256 ?? fallback?.sha256,
+    minSupportedVersion: next.minSupportedVersion ?? next.latest?.minSupportedVersion ?? fallback?.minSupportedVersion,
+    downloadPageUrl: next.downloadPageUrl ?? fallback?.downloadPageUrl,
+    downloadState: normalizeUpdateDownloadState(next.downloadState),
+    downloadedBytes:
+      typeof next.downloadedBytes === "number" && Number.isFinite(next.downloadedBytes)
+        ? next.downloadedBytes
+        : 0,
+    totalBytes:
+      typeof next.totalBytes === "number" && Number.isFinite(next.totalBytes)
+        ? next.totalBytes
+        : 0,
+    downloadError: typeof next.downloadError === "string" && next.downloadError ? next.downloadError : undefined,
+    installState: normalizeUpdateInstallState(next.installState),
+    installError: typeof next.installError === "string" && next.installError ? next.installError : undefined,
+    canAutoInstall: typeof next.canAutoInstall === "boolean" ? next.canAutoInstall : fallback?.canAutoInstall,
+  };
 }
 
 function readDismissedUpdateVersion(): string | null {
@@ -244,6 +290,11 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
   const updateStateRef = useRef<ShellUpdateState | null>(updateState);
   updateStateRef.current = updateState;
   const lastUpdateNotifKeyRef = useRef<string | null>(null);
+  const lastUpdateChannelRef = useRef<string | null>(null);
+  const lastUpdateVersionRef = useRef<string | null>(null);
+  const lastUpdateArtifactKeyRef = useRef<string | null>(null);
+  const downloadOpSeqRef = useRef(0);
+  const installOpSeqRef = useRef(0);
   const [nativeOverlaysAvailable, setNativeOverlaysAvailable] = useState(Boolean(views));
   const [notificationAvailable, setNotificationAvailable] = useState(Boolean(views));
   const [notificationOpen, setNotificationOpen] = useState(false);
@@ -726,22 +777,36 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
     (next: ShellUpdateEventPayload) => {
       if (!bridge) return;
       const dedupKey = "system:APP_UPDATE_AVAILABLE:hikoo";
+      const nextChannel = typeof next.channel === "string" && next.channel.trim() ? next.channel.trim() : undefined;
+      const channelChanged = Boolean(
+        nextChannel && lastUpdateChannelRef.current && nextChannel !== lastUpdateChannelRef.current,
+      );
+      if (nextChannel) lastUpdateChannelRef.current = nextChannel;
+      if (channelChanged) lastUpdateNotifKeyRef.current = null;
+
+      const clearUpdateUi = () => {
+        setUpdateState(null);
+        lastUpdateNotifKeyRef.current = null;
+        lastUpdateVersionRef.current = null;
+        lastUpdateArtifactKeyRef.current = null;
+        downloadOpSeqRef.current += 1;
+        installOpSeqRef.current += 1;
+      };
+      const syncArtifactKey = (artifactKey: string) => {
+        if (lastUpdateArtifactKeyRef.current !== artifactKey) {
+          lastUpdateArtifactKeyRef.current = artifactKey;
+          downloadOpSeqRef.current += 1;
+          installOpSeqRef.current += 1;
+        }
+      };
+
       if (next.status === "update-required" || next.status === "update-available") {
-        const version = next.latest?.version?.trim().replace(/^v/i, "") || undefined;
+        const version = normalizeUpdateVersion(next.latest?.version);
+        const sha256 = normalizeUpdateSha256(next.latest?.sha256);
         const required = next.status === "update-required";
-        setUpdateState({
-          status: next.status,
-          version,
-          minSupportedVersion: next.minSupportedVersion,
-          downloadPageUrl: next.downloadPageUrl,
-          downloadState: normalizeUpdateDownloadState(next.downloadState),
-          downloadedBytes: typeof next.downloadedBytes === "number" && Number.isFinite(next.downloadedBytes) ? next.downloadedBytes : 0,
-          totalBytes: typeof next.totalBytes === "number" && Number.isFinite(next.totalBytes) ? next.totalBytes : 0,
-          downloadError: typeof next.downloadError === "string" && next.downloadError ? next.downloadError : undefined,
-          installState: normalizeUpdateInstallState(next.installState),
-          installError: typeof next.installError === "string" && next.installError ? next.installError : undefined,
-          canAutoInstall: typeof next.canAutoInstall === "boolean" ? next.canAutoInstall : undefined,
-        });
+        lastUpdateVersionRef.current = version ?? null;
+        syncArtifactKey(`${nextChannel ?? ""}:${version ?? ""}:${sha256 ?? ""}`);
+        setUpdateState(buildShellUpdateState(next.status, nextChannel, version, sha256, next));
         const notifKey = `${next.status}:${version ?? ""}:${next.minSupportedVersion ?? ""}`;
         if (lastUpdateNotifKeyRef.current !== notifKey) {
           lastUpdateNotifKeyRef.current = notifKey;
@@ -783,9 +848,45 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
             })
             .catch(() => undefined);
         }
+      } else if (next.status === "checking" || next.status === "error") {
+        const version = normalizeUpdateVersion(next.latest?.version);
+        if (!version) {
+          if (next.status === "error" || channelChanged) {
+            clearUpdateUi();
+          }
+          return;
+        }
+        const sha256 = normalizeUpdateSha256(next.latest?.sha256);
+        const currentVersion = normalizeUpdateVersion(next.currentVersion);
+        const minSupported = normalizeUpdateVersion(next.minSupportedVersion ?? next.latest?.minSupportedVersion);
+        const versionCmp = currentVersion ? compareDisplaySemver(currentVersion, version) : null;
+        const minCmp = currentVersion && minSupported ? compareDisplaySemver(currentVersion, minSupported) : null;
+        const isHigherThanCurrent = versionCmp !== null && versionCmp < 0;
+        const isRequiredByMin = minCmp !== null && minCmp < 0;
+        const isSameVersion = Boolean(lastUpdateVersionRef.current && lastUpdateVersionRef.current === version);
+        if (!isSameVersion && !isHigherThanCurrent && !isRequiredByMin) {
+          if (next.status === "error") clearUpdateUi();
+          return;
+        }
+        lastUpdateVersionRef.current = version;
+        syncArtifactKey(`${nextChannel ?? ""}:${version}:${sha256 ?? ""}`);
+        setUpdateState((prev) => {
+          const isSameAsPrev = Boolean(prev?.version && prev.version === version);
+          const derivedStatus: ShellUpdateState["status"] =
+            isRequiredByMin || (isSameAsPrev && prev!.status === "update-required")
+              ? "update-required"
+              : "update-available";
+          return buildShellUpdateState(
+            derivedStatus,
+            nextChannel,
+            version,
+            sha256,
+            next,
+            isSameAsPrev ? prev : undefined,
+          );
+        });
       } else if (next.status === "up-to-date" || next.status === "unavailable") {
-        setUpdateState(null);
-        lastUpdateNotifKeyRef.current = null;
+        clearUpdateUi();
         if (next.status === "up-to-date") {
           setDismissedUpdateVersion(null);
           writeDismissedUpdateVersion(null);
@@ -798,7 +899,9 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
 
   const handleStartUpdateDownload = useCallback(() => {
     if (!bridge) return;
+    const opSeq = ++downloadOpSeqRef.current;
     const activeVersion = updateStateRef.current?.version;
+    const activeSha256 = updateStateRef.current?.sha256;
     if (activeVersion && dismissedUpdateVersion === activeVersion) {
       setDismissedUpdateVersion(null);
       writeDismissedUpdateVersion(null);
@@ -811,12 +914,16 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
     void bridge
       .invoke<ShellUpdateEventPayload>("shell.update.download", {})
       .then((res) => {
-        if (res) syncUpdateNotification(res);
+        if (res && opSeq === downloadOpSeqRef.current) syncUpdateNotification(res);
       })
       .catch((error) => {
+        if (opSeq !== downloadOpSeqRef.current) return;
         const rawMessage = error instanceof Error ? error.message : String(error);
         setUpdateState((prev) =>
-          prev && prev.downloadState !== "error"
+          prev &&
+          prev.downloadState === "downloading" &&
+          (!activeVersion || prev.version === activeVersion) &&
+          (!activeSha256 || prev.sha256 === activeSha256)
             ? { ...prev, downloadState: "error", downloadError: rawMessage }
             : prev,
         );
@@ -825,6 +932,9 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
 
   const handleInstallAndRestartUpdate = useCallback(() => {
     if (!bridge) return;
+    const opSeq = ++installOpSeqRef.current;
+    const activeVersion = updateStateRef.current?.version;
+    const activeSha256 = updateStateRef.current?.sha256;
     setUpdateState((prev) =>
       prev && prev.downloadState === "verified" && prev.installState !== "installing"
         ? { ...prev, installState: "installing", installError: undefined }
@@ -833,9 +943,13 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
     void bridge
       .invoke("shell.update.installAndRestart", {})
       .catch((error) => {
+        if (opSeq !== installOpSeqRef.current) return;
         const rawMessage = error instanceof Error ? error.message : String(error);
         setUpdateState((prev) =>
-          prev && prev.installState !== "error"
+          prev &&
+          prev.installState === "installing" &&
+          (!activeVersion || prev.version === activeVersion) &&
+          (!activeSha256 || prev.sha256 === activeSha256)
             ? { ...prev, installState: "error", installError: rawMessage }
             : prev,
         );
