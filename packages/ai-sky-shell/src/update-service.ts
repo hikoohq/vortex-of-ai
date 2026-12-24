@@ -633,6 +633,7 @@ export class DesktopUpdateService {
     return {
       downloadState: "idle", downloadedBytes: 0, totalBytes,
       downloadedPath: undefined, verifiedSha256: undefined, downloadError: undefined,
+      ...(!this.installInFlight && { installState: "idle", installError: undefined }),
     };
   }
 
@@ -927,40 +928,53 @@ export class DesktopUpdateService {
       throw failedPrecondition("请先下载并验证更新安装包。");
     }
     const { path, release, sha256 } = installer;
-    const assertInstallerCurrent = () => {
+    const isInstallerCurrent = () => {
       const current = this.getVerifiedInstaller();
-      if (current?.path !== path || current.sha256 !== sha256 || !isSameRelease(current.release, release)) {
-        this.updateState(this.resetDownload(this.state.latest?.fileSize));
+      return current?.path === path && current.sha256 === sha256 && isSameRelease(current.release, release);
+    };
+    const assertInstallerCurrent = () => {
+      if (!isInstallerCurrent()) {
         throw failedPrecondition("更新版本或渠道已变更，请重新下载安装包。");
       }
     };
     const installing = Promise.resolve().then(async (): Promise<DesktopInstallResult> => {
-      this.updateState({ installState: "installing", installError: undefined });
-      assertInstallerCurrent();
+      const digestFailure = await this.verifyCachedInstaller(path, sha256).then(
+        () => undefined, () => failedPrecondition("更新安装包校验失败，请重新下载。"),
+      );
       try {
-        await this.verifyCachedInstaller(path, sha256);
-      } catch {
+        // An earlier check can still publish a replacement while the installer is locked.
+        if (this.checkInFlight) await this.checkInFlight.promise;
         assertInstallerCurrent();
-        const error = failedPrecondition("更新安装包校验失败，请重新下载。");
-        this.updateState({ downloadState: "error", downloadedPath: undefined, verifiedSha256: undefined, downloadError: error.message });
-        this.verifiedRelease = undefined;
-        throw error;
+        if (digestFailure) throw digestFailure;
+        if (this.installAndRestartFn) {
+          if (await this.installAndRestartFn(path, release) !== false) return { started: true, mode: "auto-install", path };
+          assertInstallerCurrent();
+        }
+        await this.openInstaller(path);
+        await this.quitForInstaller?.();
+        return { started: true, mode: "installer", path };
+      } catch (error) {
+        const failure = isVortexError(error) ? error : unavailable("安装更新失败，请重新下载安装包后重试。");
+        this.installInFlight = undefined;
+        if (!isInstallerCurrent()) {
+          this.updateState(this.state.downloadState === "verified"
+            ? this.resetDownload(this.state.latest?.fileSize)
+            : { installState: "idle", installError: undefined });
+        } else {
+          const corruptInstaller = digestFailure !== undefined && error === digestFailure;
+          if (corruptInstaller) this.verifiedRelease = undefined;
+          this.updateState({
+            ...(corruptInstaller && {
+              downloadState: "error", downloadedPath: undefined, verifiedSha256: undefined, downloadError: failure.message,
+            }),
+            installState: "error", installError: failure.message,
+          });
+        }
+        throw failure;
       }
-      if (this.installAndRestartFn) {
-        assertInstallerCurrent();
-        if (await this.installAndRestartFn(path, release) !== false) return { started: true, mode: "auto-install", path };
-      }
-      assertInstallerCurrent();
-      await this.openInstaller(path);
-      await this.quitForInstaller?.();
-      return { started: true, mode: "installer", path };
-    }).catch((error: unknown) => {
-      const failure = isVortexError(error) ? error : unavailable("安装更新失败，请重新下载安装包后重试。");
-      this.updateState({ installState: "error", installError: failure.message });
-      this.installInFlight = undefined;
-      throw failure;
     });
     this.installInFlight = installing;
+    this.updateState({ installState: "installing", installError: undefined });
     return installing;
   }
 

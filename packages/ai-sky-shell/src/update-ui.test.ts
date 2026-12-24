@@ -264,9 +264,141 @@ function installShellDomWithUpdateControls(
   };
 }
 
+function makeUpdatePayload(patch: Record<string, unknown> = {}) {
+  return {
+    currentVersion: "0.1.6",
+    appCode: "desktop-main",
+    channel: "stable",
+    os: "macos",
+    arch: "arm64",
+    origin: "https://hikoo.ai",
+    downloadPageUrl: "https://hikoo.ai/download?channel=stable",
+    status: "idle",
+    downloadState: "idle",
+    downloadedBytes: 0,
+    totalBytes: 0,
+    installState: "idle",
+    ...patch,
+  };
+}
+
+async function mountUpdateShell(
+  document: FakeElement["ownerDocument"],
+  container: FakeElement,
+  mod: LoadedUpdateUiModule,
+  options?: {
+    initialUpdateStatus?: Record<string, unknown>;
+    onDownload?: () => Promise<unknown> | unknown;
+  },
+) {
+  const dom = installShellDomWithUpdateControls(
+    document,
+    mod.SHELL_SLOTS.map((s) => s.pageId),
+  );
+  const eventHandlers = new Map<string, Set<(payload: unknown) => void>>();
+  const invoked: Array<{ method: string; params: unknown }> = [];
+  const prefs: UiPreferences = { ...DEFAULT_UI_PREFERENCES, locale: "zh-CN", startupLanding: "catalog" };
+  let initialUpdateStatus: Record<string, unknown> = options?.initialUpdateStatus ?? makeUpdatePayload();
+
+  const bridge: UiBridge = {
+    platform: "darwin",
+    invoke: async <T,>(method: string, params?: unknown) => {
+      invoked.push({ method, params });
+      if (method === "shell.update.status") return initialUpdateStatus as T;
+      if (method === "shell.listTools") return [] as T;
+      if (method === "throne.plugins.inventory") return { plugins: [] } as T;
+      if (method === "harnesses.list") return { harnesses: [], adapters: [] } as T;
+      if (method === "gateways.list") return { gateways: [] } as T;
+      if (method === "throne.call") {
+        const inner = (params as { method?: string } | undefined)?.method;
+        if (inner === "resources.list") return { resources: [] } as T;
+        if (inner === "terminal.list") return { sessions: [] } as T;
+        if (inner === "harnesses.list") return { harnesses: [], adapters: [] } as T;
+        if (inner === "gateways.list") return { gateways: [] } as T;
+      }
+      if (method === "shell.overlay.state") {
+        return { notificationOpen: false, notificationAvailable: false, terminalOpen: false, quickFeedbackOpen: false, quickFeedbackAvailable: false } as T;
+      }
+      if (method === "notifications.list") return { unreadCount: 0, items: [] } as T;
+      if (method === "notifications.unreadCount") return { unreadCount: 0 } as T;
+      if (method === "shell.macosPermissions.status") {
+        return { supported: false, accessibility: { detectable: false, trusted: false }, automation: { detectable: false } } as T;
+      }
+      if (method === "shell.autostart.get") return { supported: false, enabled: false } as T;
+      if (method === "shell.autostart.backgroundServices.list") return { supported: false, items: [] } as T;
+      if (method === "shell.backgroundServices.list") return { supported: false, services: [] } as T;
+      if (method === "shell.update.download") return (await options?.onDownload?.()) as T;
+      if (method === "shell.update.installAndRestart") return { started: true, mode: "auto-install", path: "/tmp/Hikoo.dmg" } as T;
+      return {} as T;
+    },
+    onEvent: (topic, cb) => {
+      let set = eventHandlers.get(topic);
+      if (!set) { set = new Set(); eventHandlers.set(topic, set); }
+      set.add(cb);
+      return () => { set?.delete(cb); };
+    },
+    getPreferences: async () => prefs,
+    setPreferences: async () => prefs,
+    onPreferencesChange: () => () => undefined,
+    chooseDirectory: async () => null,
+    chooseFile: async () => null,
+    openExternal: async () => undefined,
+  };
+
+  const emit = (topic: string, payload: unknown) => {
+    if (topic === "shell.update.changed" && payload && typeof payload === "object") {
+      const raw = payload as Record<string, unknown>;
+      const normalized = makeUpdatePayload({
+        ...raw,
+        ...(raw.latest && typeof raw.latest === "object"
+          ? { latest: { sha256: "a".repeat(64), ...(raw.latest as Record<string, unknown>) } }
+          : {}),
+      });
+      initialUpdateStatus = normalized;
+      for (const cb of [...(eventHandlers.get(topic) ?? [])]) cb(normalized);
+      return;
+    }
+    for (const cb of [...(eventHandlers.get(topic) ?? [])]) cb(payload);
+  };
+
+  const root = createRoot(container as unknown as Element);
+  try {
+    await act(async () => {
+      root.render(
+        createElement(UiBridgeProvider, {
+          bridge,
+          scrollbars: "native",
+          children: createElement(PaperToastProvider, {
+            children: createElement(mod.BookShellApp, { views: null }),
+          }),
+        }),
+      );
+      await flushMicrotasks();
+      await flushMicrotasks();
+    });
+  } catch (err) {
+    dom.cleanup();
+    throw err;
+  }
+
+  return {
+    dom,
+    invoked,
+    emit,
+    unmount: async () => {
+      try {
+        await act(async () => { root.unmount(); });
+      } finally {
+        dom.cleanup();
+      }
+    },
+  };
+}
+
 describe("Sky Shell global update capsule and version-remembered banner", () => {
   it("flows through available -> dismiss/re-appear -> download % -> verified restart -> error (0 toast + scroll to appUpdates) -> required, in zh-CN and en", async () => {
-    const { BookShellApp, SHELL_SLOTS, formatUpdateFailureReason, parseReleaseNotesBlocks } = await loadModule();
+    const mod = await loadModule();
+    const { formatUpdateFailureReason, parseReleaseNotesBlocks } = mod;
     const prevLocale = i18n.get();
     i18n.set("zh-CN");
     try {
@@ -288,114 +420,18 @@ describe("Sky Shell global update capsule and version-remembered banner", () => 
       ]);
 
       await withFakeDom(async ({ document, container }) => {
-        const dom = installShellDomWithUpdateControls(
-          document,
-          SHELL_SLOTS.map((s) => s.pageId),
-        );
-        try {
-          const eventHandlers = new Map<string, Set<(payload: unknown) => void>>();
-          const invoked: Array<{ method: string; params: unknown }> = [];
-          let rejectNextDownloadWith: Error | null = null;
-          const prefs: UiPreferences = { ...DEFAULT_UI_PREFERENCES, locale: "zh-CN", startupLanding: "catalog" };
-          const makeUpdatePayload = (patch: Record<string, unknown>) => ({
-            currentVersion: "0.1.6",
-            appCode: "desktop-main",
-            channel: "stable",
-            os: "macos",
-            arch: "arm64",
-            origin: "https://hikoo.ai",
-            downloadPageUrl: "https://hikoo.ai/download?channel=stable",
-            status: "idle",
-            downloadState: "idle",
-            downloadedBytes: 0,
-            totalBytes: 0,
-            installState: "idle",
-            ...patch,
-          });
-          let initialUpdateStatus: Record<string, unknown> = makeUpdatePayload({});
-
-          const bridge: UiBridge = {
-            platform: "darwin",
-            invoke: async <T,>(method: string, params?: unknown) => {
-              invoked.push({ method, params });
-              if (method === "shell.update.status") return initialUpdateStatus as T;
-              if (method === "shell.listTools") return [] as T;
-              if (method === "throne.plugins.inventory") return { plugins: [] } as T;
-              if (method === "harnesses.list") return { harnesses: [], adapters: [] } as T;
-              if (method === "gateways.list") return { gateways: [] } as T;
-              if (method === "throne.call") {
-                const inner = (params as { method?: string } | undefined)?.method;
-                if (inner === "resources.list") return { resources: [] } as T;
-                if (inner === "terminal.list") return { sessions: [] } as T;
-                if (inner === "harnesses.list") return { harnesses: [], adapters: [] } as T;
-                if (inner === "gateways.list") return { gateways: [] } as T;
-              }
-              if (method === "shell.overlay.state") {
-                return { notificationOpen: false, notificationAvailable: false, terminalOpen: false, quickFeedbackOpen: false, quickFeedbackAvailable: false } as T;
-              }
-              if (method === "notifications.list") return { unreadCount: 0, items: [] } as T;
-              if (method === "notifications.unreadCount") return { unreadCount: 0 } as T;
-              if (method === "shell.macosPermissions.status") {
-                return { supported: false, accessibility: { detectable: false, trusted: false }, automation: { detectable: false } } as T;
-              }
-              if (method === "shell.autostart.get") return { supported: false, enabled: false } as T;
-              if (method === "shell.autostart.backgroundServices.list") return { supported: false, items: [] } as T;
-              if (method === "shell.backgroundServices.list") return { supported: false, services: [] } as T;
-              if (method === "shell.update.download") {
-                if (rejectNextDownloadWith) {
-                  const err = rejectNextDownloadWith;
-                  rejectNextDownloadWith = null;
-                  throw err;
-                }
-                return undefined as T;
-              }
-              if (method === "shell.update.installAndRestart") return { started: true, mode: "auto-install", path: "/tmp/Hikoo.dmg" } as T;
-              return {} as T;
-            },
-            onEvent: (topic, cb) => {
-              let set = eventHandlers.get(topic);
-              if (!set) { set = new Set(); eventHandlers.set(topic, set); }
-              set.add(cb);
-              return () => { set?.delete(cb); };
-            },
-            getPreferences: async () => prefs,
-            setPreferences: async () => prefs,
-            onPreferencesChange: () => () => undefined,
-            chooseDirectory: async () => null,
-            chooseFile: async () => null,
-            openExternal: async () => undefined,
-          };
-          const emit = (topic: string, payload: unknown) => {
-            if (topic === "shell.update.changed" && payload && typeof payload === "object") {
-              const raw = payload as Record<string, unknown>;
-              const normalized = makeUpdatePayload({
-                ...raw,
-                ...(raw.latest && typeof raw.latest === "object"
-                  ? { latest: { sha256: "a".repeat(64), ...(raw.latest as Record<string, unknown>) } }
-                  : {}),
-              });
-              initialUpdateStatus = normalized;
-              for (const cb of [...(eventHandlers.get(topic) ?? [])]) cb(normalized);
-              return;
+        let rejectNextDownloadWith: Error | null = null;
+        const { dom, invoked, emit, unmount } = await mountUpdateShell(document, container, mod, {
+          onDownload: () => {
+            if (rejectNextDownloadWith) {
+              const err = rejectNextDownloadWith;
+              rejectNextDownloadWith = null;
+              throw err;
             }
-            for (const cb of [...(eventHandlers.get(topic) ?? [])]) cb(payload);
-          };
-
-          const root = createRoot(container as unknown as Element);
-          try {
-            await act(async () => {
-              root.render(
-                createElement(UiBridgeProvider, {
-                  bridge,
-                  scrollbars: "native",
-                  children: createElement(PaperToastProvider, {
-                    children: createElement(BookShellApp, { views: null }),
-                  }),
-                }),
-              );
-              await flushMicrotasks();
-              await flushMicrotasks();
-            });
+            return undefined;
+          },
+        });
+        try {
 
             // 0. Idle: no capsule, no banner
             assert.equal((dom.updatePill as unknown as { hidden: boolean }).hidden, true);
@@ -647,11 +683,8 @@ describe("Sky Shell global update capsule and version-remembered banner", () => 
             });
             assert.equal((dom.updatePill as unknown as { hidden: boolean }).hidden, true);
             assert.equal(dom.updateBannerSlot.findAll((el) => el.classList.contains("sky-update-banner")).length, 0);
-          } finally {
-            await act(async () => { root.unmount(); });
-          }
         } finally {
-          dom.cleanup();
+          await unmount();
         }
       });
     } finally {
@@ -659,126 +692,33 @@ describe("Sky Shell global update capsule and version-remembered banner", () => 
     }
   });
 
-  it("#168 banner state machine: HTTP 503 status='error' mid-download still syncs download progress, transitions to verified '重启更新', resets optimistic downloading to retryable '立即更新' when idle, and handles cold-start error states cleanly", async () => {
-    const { BookShellApp, SHELL_SLOTS } = await loadModule();
+  it("#168 banner state machine: HTTP 503 status='error' mid-download still syncs download progress, transitions to verified '重启更新', resets optimistic downloading to retryable '立即更新' when idle, clears stale banner on channel switch, and isolates same-version SHA-swap rejections", async () => {
+    const mod = await loadModule();
     const prevLocale = i18n.get();
     i18n.set("zh-CN");
     try {
       await withFakeDom(async ({ document, container }) => {
-        const dom = installShellDomWithUpdateControls(
-          document,
-          SHELL_SLOTS.map((s) => s.pageId),
-        );
-        try {
-          const eventHandlers = new Map<string, Set<(payload: unknown) => void>>();
-          const invoked: Array<{ method: string; params: unknown }> = [];
-          const prefs: UiPreferences = { ...DEFAULT_UI_PREFERENCES, locale: "zh-CN", startupLanding: "catalog" };
-          const makeUpdatePayload = (patch: Record<string, unknown>) => ({
-            currentVersion: "0.1.6",
-            appCode: "desktop-main",
-            channel: "stable",
-            os: "macos",
-            arch: "arm64",
-            origin: "https://hikoo.ai",
-            downloadPageUrl: "https://hikoo.ai/download?channel=stable",
-            status: "idle",
-            downloadState: "idle",
-            downloadedBytes: 0,
-            totalBytes: 0,
-            installState: "idle",
-            ...patch,
-          });
-          let initialUpdateStatus: Record<string, unknown> = makeUpdatePayload({});
-          let nextDownloadResponse: Record<string, unknown> | undefined;
-          let nextDownloadPromise: Promise<unknown> | undefined;
-
-          const bridge: UiBridge = {
-            platform: "darwin",
-            invoke: async <T,>(method: string, params?: unknown) => {
-              invoked.push({ method, params });
-              if (method === "shell.update.status") return initialUpdateStatus as T;
-              if (method === "shell.listTools") return [] as T;
-              if (method === "throne.plugins.inventory") return { plugins: [] } as T;
-              if (method === "harnesses.list") return { harnesses: [], adapters: [] } as T;
-              if (method === "gateways.list") return { gateways: [] } as T;
-              if (method === "throne.call") {
-                const inner = (params as { method?: string } | undefined)?.method;
-                if (inner === "resources.list") return { resources: [] } as T;
-                if (inner === "terminal.list") return { sessions: [] } as T;
-                if (inner === "harnesses.list") return { harnesses: [], adapters: [] } as T;
-                if (inner === "gateways.list") return { gateways: [] } as T;
-              }
-              if (method === "shell.overlay.state") {
-                return { notificationOpen: false, notificationAvailable: false, terminalOpen: false, quickFeedbackOpen: false, quickFeedbackAvailable: false } as T;
-              }
-              if (method === "notifications.list") return { unreadCount: 0, items: [] } as T;
-              if (method === "notifications.unreadCount") return { unreadCount: 0 } as T;
-              if (method === "shell.macosPermissions.status") {
-                return { supported: false, accessibility: { detectable: false, trusted: false }, automation: { detectable: false } } as T;
-              }
-              if (method === "shell.autostart.get") return { supported: false, enabled: false } as T;
-              if (method === "shell.autostart.backgroundServices.list") return { supported: false, items: [] } as T;
-              if (method === "shell.backgroundServices.list") return { supported: false, services: [] } as T;
-              if (method === "shell.update.download") {
-                if (nextDownloadPromise) {
-                  const p = nextDownloadPromise;
-                  nextDownloadPromise = undefined;
-                  return p as Promise<T>;
-                }
-                const res = nextDownloadResponse;
-                nextDownloadResponse = undefined;
-                return res as T;
-              }
-              if (method === "shell.update.installAndRestart") {
-                return { started: true, mode: "auto-install", path: "/tmp/Hikoo.dmg" } as T;
-              }
-              return {} as T;
-            },
-            onEvent: (topic, cb) => {
-              let set = eventHandlers.get(topic);
-              if (!set) { set = new Set(); eventHandlers.set(topic, set); }
-              set.add(cb);
-              return () => { set?.delete(cb); };
-            },
-            getPreferences: async () => prefs,
-            setPreferences: async () => prefs,
-            onPreferencesChange: () => () => undefined,
-            chooseDirectory: async () => null,
-            chooseFile: async () => null,
-            openExternal: async () => undefined,
-          };
-
-          const emit = (topic: string, payload: unknown) => {
-            if (topic === "shell.update.changed" && payload && typeof payload === "object") {
-              const normalized = makeUpdatePayload(payload as Record<string, unknown>);
-              initialUpdateStatus = normalized;
-              for (const cb of [...(eventHandlers.get(topic) ?? [])]) cb(normalized);
-              return;
-            }
-            for (const cb of [...(eventHandlers.get(topic) ?? [])]) cb(payload);
-          };
-
-          // Sub-scenario A: cold start reading status="error" with same-version latest or no latest shows 0 noise
-          initialUpdateStatus = makeUpdatePayload({
+        let nextDownloadResponse: Record<string, unknown> | undefined;
+        let nextDownloadPromise: Promise<unknown> | undefined;
+        // Sub-scenario A: cold start reading status="error" with same-version latest or no latest shows 0 noise
+        const { dom, invoked, emit, unmount } = await mountUpdateShell(document, container, mod, {
+          initialUpdateStatus: makeUpdatePayload({
             status: "error",
             latest: { version: "0.1.6", sha256: "a".repeat(64) },
             error: "HTTP 503",
-          });
-          const root = createRoot(container as unknown as Element);
-          try {
-            await act(async () => {
-              root.render(
-                createElement(UiBridgeProvider, {
-                  bridge,
-                  scrollbars: "native",
-                  children: createElement(PaperToastProvider, {
-                    children: createElement(BookShellApp, { views: null }),
-                  }),
-                }),
-              );
-              await flushMicrotasks();
-              await flushMicrotasks();
-            });
+          }),
+          onDownload: () => {
+            if (nextDownloadPromise) {
+              const p = nextDownloadPromise;
+              nextDownloadPromise = undefined;
+              return p;
+            }
+            const res = nextDownloadResponse;
+            nextDownloadResponse = undefined;
+            return res;
+          },
+        });
+        try {
             assert.equal((dom.updatePill as unknown as { hidden: boolean }).hidden, true);
             assert.equal(dom.updateBannerSlot.findAll((el) => el.classList.contains("sky-update-banner")).length, 0);
 
@@ -973,11 +913,98 @@ describe("Sky Shell global update capsule and version-remembered banner", () => 
             });
             assert.equal(dom.updatePill.getAttribute("data-update-phase"), "available");
             assert.equal(dom.updateLabelFull.textContent, "发现新版本 v0.2.1 · 立即更新");
-          } finally {
-            await act(async () => { root.unmount(); });
-          }
+
+            // Sub-scenario H (W0-B03): switching channel emits checking without latest -> immediately clears stale channel banner/capsule
+            await act(async () => {
+              emit("shell.update.changed", {
+                status: "checking",
+                channel: "beta",
+                currentVersion: "0.1.6",
+                latest: undefined,
+                downloadState: "idle",
+                downloadedBytes: 0,
+                totalBytes: 0,
+                installState: "idle",
+              });
+              await flushMicrotasks();
+            });
+            assert.equal((dom.updatePill as unknown as { hidden: boolean }).hidden, true);
+            assert.equal(dom.updateBannerSlot.findAll((el) => el.classList.contains("sky-update-banner")).length, 0);
+
+            // Sub-scenario I (W0-B04): same-version SHA swap while replacement download is active must not be overwritten by aborted A rejection
+            let rejectOldSha!: (err: Error) => void;
+            let resolveNewSha!: (val: unknown) => void;
+            await act(async () => {
+              emit("shell.update.changed", {
+                status: "update-available",
+                channel: "beta",
+                currentVersion: "0.1.6",
+                latest: { version: "0.2.1", sha256: "d".repeat(64) },
+                downloadState: "idle",
+                downloadedBytes: 0,
+                totalBytes: 2000,
+                installState: "idle",
+              });
+              await flushMicrotasks();
+            });
+            nextDownloadPromise = new Promise((_resolve, reject) => { rejectOldSha = reject; });
+            await act(async () => {
+              dom.triggerDomClick(dom.updatePill);
+              await flushMicrotasks();
+            });
+            assert.equal(dom.updatePill.getAttribute("data-update-phase"), "downloading");
+
+            // Same version v0.2.1 with new SHA arrives -> start new download reaching 100% -> old A rejects
+            await act(async () => {
+              emit("shell.update.changed", {
+                status: "update-available",
+                channel: "beta",
+                currentVersion: "0.1.6",
+                latest: { version: "0.2.1", sha256: "e".repeat(64) },
+                downloadState: "idle",
+                downloadedBytes: 0,
+                totalBytes: 2000,
+                installState: "idle",
+              });
+              await flushMicrotasks();
+            });
+            nextDownloadPromise = new Promise((resolve) => { resolveNewSha = resolve; });
+            await act(async () => {
+              dom.triggerDomClick(dom.updatePill);
+              emit("shell.update.changed", {
+                status: "update-available",
+                channel: "beta",
+                currentVersion: "0.1.6",
+                latest: { version: "0.2.1", sha256: "e".repeat(64) },
+                downloadState: "downloading",
+                downloadedBytes: 2000,
+                totalBytes: 2000,
+                installState: "idle",
+              });
+              rejectOldSha(new Error("更新版本或渠道已变更，旧安装包下载已中止。"));
+              await flushMicrotasks(4);
+            });
+            assert.equal(dom.updatePill.getAttribute("data-update-phase"), "downloading");
+            assert.equal(dom.updateLabelFull.textContent, "下载中 100%");
+
+            await act(async () => {
+              resolveNewSha(makeUpdatePayload({
+                status: "update-available",
+                channel: "beta",
+                currentVersion: "0.1.6",
+                latest: { version: "0.2.1", sha256: "e".repeat(64) },
+                downloadState: "verified",
+                downloadedBytes: 2000,
+                totalBytes: 2000,
+                installState: "idle",
+                canAutoInstall: true,
+              }));
+              await flushMicrotasks(4);
+            });
+            assert.equal(dom.updatePill.getAttribute("data-update-phase"), "ready");
+            assert.equal(dom.updateLabelFull.textContent, "重启更新");
         } finally {
-          dom.cleanup();
+          await unmount();
         }
       });
     } finally {

@@ -310,6 +310,55 @@ test("short quota windows use their observation time when no reset is declared",
   await store.dispose();
 });
 
+test("W0-B07 retained short windows expire at their original sample time across a partial refresh and reload", async t => {
+  const { home, privateRoot } = await setupSessions(t), now = Date.UTC(2026, 0, 1);
+  const minute = 60_000, at = (minutes: number) => new Date(now + minutes * minute).toISOString();
+  t.mock.timers.enable({ apis: ["Date"], now });
+  const store = new QuotaStore(home, privateRoot);
+  const short = { key: "burst", usedPercent: 100, windowMinutes: 15 };
+  const periodic = { key: "5h", usedPercent: 20, windowMinutes: 300 };
+  const spark = { key: "spark-5h", bucket: "spark", usedPercent: 35, windowMinutes: 300 };
+  const report = { source: "adapter-query", state: "ok" } as const;
+  const read = (store: QuotaStore) => store.get("account", "work");
+  t.mock.timers.tick(10 * minute);
+  const merged = await store.refresh("account", "work", async () => {
+    store.observe("account", "work", { ...report, checkedAt: at(0), windows: [short, periodic] });
+    return { ...report, checkedAt: at(10), updatedWindowBucket: "spark", windows: [spark] };
+  });
+  assert.equal(merged.snapshot?.checkedAt, at(10));
+  assert.equal(merged.snapshot?.state, "exhausted");
+  await store.dispose();
+  const file = join(home, "cache", "quota-snapshots.json");
+  const persisted = JSON.parse(await readFile(file, "utf8"));
+  assert.equal(persisted.items[0].windows[0].observedAt, at(0));
+
+  t.mock.timers.tick(5 * minute - 1);
+  assert.equal(read(store)?.state, "exhausted");
+  t.mock.timers.tick(1);
+  const reopened = new QuotaStore(home, privateRoot);
+  await reopened.load();
+  for (const current of [store, reopened]) {
+    assert.equal(read(current)?.state, "ok");
+    assert.deepEqual(read(current)?.windows, [periodic, spark]);
+  }
+
+  // Older caches persisted the per-window sample time without an explicit reset time.
+  delete persisted.items[0].windows[0].resetsAt;
+  delete persisted.items[0].resetsAt;
+  await writeFile(file, JSON.stringify(persisted));
+  const legacy = new QuotaStore(home, privateRoot);
+  await legacy.load();
+  assert.deepEqual(read(legacy)?.windows, [periodic, spark]);
+  const nextSpark = { ...spark, usedPercent: 40 };
+  const next = await legacy.refresh("account", "work", async () =>
+    ({ ...report, checkedAt: at(15), updatedWindowBucket: "spark", windows: [nextSpark] }));
+  assert.equal(next.snapshot?.state, "ok");
+  assert.deepEqual(next.snapshot?.windows, [periodic, nextSpark]);
+  await legacy.dispose();
+  const written = JSON.parse(await readFile(file, "utf8"));
+  assert.deepEqual(written.items[0].windows.map((window: { key: string }) => window.key), ["5h", "spark-5h"]);
+});
+
 test("quota RPC reads active native sessions and stays cold without a profile", async t => {
   const f = await setupSessions(t), ref = { scope: "harness", scopeId: "local" } as const;
   const offline = t.mock.fn(async () => null);
@@ -526,6 +575,31 @@ test("manual callers share a retry after a failed automatic flight and an unchan
   t.mock.timers.tick(60_000);
   assert.equal((await refresh(true)).snapshot?.checkedAt, new Date().toISOString());
   assert.equal(read.mock.callCount(), 5);
+});
+
+test("W0-B05 a manual read that only updates metadata keeps the full automatic parse backoff", async t => {
+  const { core, adapter } = await setupSessions(t);
+  t.mock.timers.enable({ apis: ["Date"], now: Date.UTC(2026, 0, 1) });
+  const ref = { scope: "harness", scopeId: "local" };
+  const refresh = (auto = false) => core<QuotaGetResult>("quota.refresh", { ...ref, auto });
+  const report = { source: "adapter-query", state: "ok", checkedAt: new Date().toISOString(), remaining: 75 } as const;
+  let manualReply: HarnessQuotaUpdate = report;
+  const read = t.mock.fn(async ({ manual }: HarnessReadQuotaOptions): Promise<HarnessQuotaUpdate> => manual
+    ? manualReply : { source: "adapter-query", state: "unknown", errorKind: "parse", checkedAt: new Date().toISOString() });
+  Object.assign(adapter, { readQuotaOffline: read });
+  await refresh();
+  t.mock.timers.tick(60_000);
+  await refresh(true);
+  manualReply = { ...report, planLabel: "Pro", source: "harness-event" };
+  const manual = await refresh();
+  assert.equal(manual.snapshot?.planLabel, "Pro");
+  assert.equal(manual.snapshot?.checkedAt, report.checkedAt);
+  t.mock.timers.tick(599_999);
+  assert.deepEqual(await refresh(true), manual);
+  assert.deepEqual(read.mock.calls.map(call => call.arguments[0].manual), [true, false, true]);
+  t.mock.timers.tick(1);
+  await refresh(true);
+  assert.deepEqual(read.mock.calls.map(call => call.arguments[0].manual), [true, false, true, false]);
 });
 
 test("automatic quota skips ineligible accounts, permanent outcomes, and adapters without an offline read", async t => {
@@ -839,6 +913,68 @@ test("#170 manual waiters receive and emit the successful observation made durin
   assert.deepEqual(emit.mock.calls.map(({ arguments: [event] }) => event.snapshot.checkedAt), [cached.checkedAt, observed.checkedAt]);
   const persisted = JSON.parse(await readFile(join(home, "cache", "quota-snapshots.json"), "utf8"));
   assert.equal(persisted.items[0].checkedAt, observed.checkedAt);
+});
+
+test("W0-B05 metadata-only observations during an automatic miss still allow one shared manual retry", async t => {
+  const { home, privateRoot } = await setupSessions(t);
+  const store = new QuotaStore(home, privateRoot);
+  const now = Date.now();
+  const cached = { source: "adapter-query", state: "ok", checkedAt: new Date(now - 1).toISOString(), remaining: 75 } as const;
+  const fresh = { ...cached, checkedAt: new Date(now).toISOString(), state: "exhausted", remaining: 0 } as const;
+  for (const [scopeId, metadata] of [["plan", { planLabel: "Pro" }], ["source", { source: "harness-event" }]] as const) {
+    store.record("account", scopeId, cached);
+    const automatic = store.refresh("account", scopeId, async () => {
+      store.observe("account", scopeId, { ...cached, ...metadata });
+      return null;
+    }, undefined, true);
+    const retry = t.mock.fn(async () => fresh);
+    const pending = [store.refresh("account", scopeId, retry), store.refresh("account", scopeId, retry)];
+    const [autoResult, ...manuals] = await Promise.all([automatic, ...pending]);
+    await store.dispose();
+    assert.deepEqual(manuals.map(result => [result.snapshot?.state, result.snapshot?.remaining]), [["exhausted", 0], ["exhausted", 0]]);
+    assert.equal(retry.mock.callCount(), 1);
+    assert.equal(autoResult.observation, undefined);
+    assert.deepEqual(autoResult.snapshot, { ...cached, ...metadata, scope: "account", scopeId });
+  }
+});
+
+test("W0-B05 equal timestamps still update exhausted quota and merge partial windows", async t => {
+  const { home, privateRoot } = await setupSessions(t);
+  const store = new QuotaStore(home, privateRoot);
+  const report = { source: "adapter-query", state: "ok", checkedAt: new Date().toISOString() } as const;
+  const main = { key: "5h", usedPercent: 25 }, spark = { key: "spark-5h", bucket: "spark", usedPercent: 60 };
+  store.record("account", "work", { ...report, windows: [main, spark] });
+  const exhausted = { ...spark, usedPercent: 100 };
+  const result = await store.refresh("account", "work", async () =>
+    ({ ...report, updatedWindowBucket: "spark", windows: [exhausted] }));
+  await store.dispose();
+  assert.equal(result.snapshot?.state, "exhausted");
+  assert.deepEqual(result.snapshot?.windows, [main, exhausted]);
+  assert.equal(result.observation, undefined);
+});
+
+test("W0-B06 an empty unknown bucket preserves runtime cooldown until a successful partial read", async t => {
+  const { home, privateRoot } = await setupSessions(t), now = Date.UTC(2026, 0, 1);
+  t.mock.timers.enable({ apis: ["Date"], now });
+  const store = new QuotaStore(home, privateRoot);
+  const at = (offset: number) => new Date(now + offset).toISOString();
+  const row = { source: "adapter-query", state: "ok", accountFingerprint: "a".repeat(16) } as const;
+  const main = { key: "5h", usedPercent: 25 }, spark = { key: "spark-5h", bucket: "spark", usedPercent: 35 };
+  store.record("account", "work", { ...row, checkedAt: at(0), windows: [main, spark] });
+  const empty = await store.refresh("account", "work", async () => {
+    t.mock.timers.tick(60_000);
+    store.observe("account", "work", { source: "runtime-error", state: "exhausted", accountFingerprint: row.accountFingerprint,
+      checkedAt: at(60_000), resetsAt: at(30 * 60_000), remaining: 0 });
+    t.mock.timers.tick(60_000);
+    return { ...row, state: "unknown", checkedAt: at(120_000), updatedWindowBucket: "spark", windows: [] };
+  });
+  const measured = { ...spark, usedPercent: 45 };
+  const successful = await store.refresh("account", "work", async () =>
+    ({ ...row, checkedAt: at(120_000), updatedWindowBucket: "spark", windows: [measured] }));
+  await store.dispose();
+  assert.deepEqual([empty.snapshot?.source, empty.snapshot?.state, empty.snapshot?.checkedAt], ["runtime-error", "exhausted", at(60_000)]);
+  assert.equal(successful.snapshot?.state, "ok");
+  assert.deepEqual(successful.snapshot?.windows, [main, measured]);
 });
 
 test("#170 changing the account fingerprint invalidates an automatic read and its manual waiter", async t => {

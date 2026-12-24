@@ -653,6 +653,84 @@ test("#168 rechecks the advertised installer after rehashing the cached file", {
   assert.equal(install.mock.callCount(), 0);
   assert.equal(svc.getState().latest?.sha256, latest.sha256);
   assert.equal(svc.getState().downloadState, "idle");
+  assert.deepEqual([svc.getState().installState, svc.getState().installError], ["idle", undefined]);
+});
+
+for (const status of [200, 503]) {
+  test(`W0-B01 installer waits for the pending HTTP ${status} check after the disk digest is ready`, { timeout: 10_000 }, async t => {
+    const bytes = Buffer.from("installer A");
+    const checkResponse = deferred<ServerResponse>();
+    let holdCheck = false;
+    const options = await localUpdates(t, (url, _req, res) => {
+      if (url.pathname !== "/api/releases/latest") return res.end(bytes);
+      if (holdCheck) return checkResponse.resolve(res);
+      res.end(JSON.stringify(fixtureRelease(url.origin, "0.1.7", bytes)));
+    });
+    const handoffs: string[] = [];
+    const svc = new DesktopUpdateService({
+      ...options,
+      installAndRestart: async (_path, release) => { handoffs.push(release.version); },
+    });
+    await svc.checkForUpdates();
+    const { downloadedPath } = await svc.downloadVerifiedUpdate();
+    assert.ok(downloadedPath);
+
+    const hashed = deferred<void>();
+    const verifier = svc as unknown as { verifyCachedInstaller(path: string, sha256: string): Promise<void> };
+    const verify = verifier.verifyCachedInstaller.bind(svc);
+    t.mock.method(verifier, "verifyCachedInstaller", async (path: string, sha256: string) => {
+      assert.equal(path, downloadedPath);
+      await verify(path, sha256);
+      hashed.resolve();
+    });
+
+    holdCheck = true;
+    const check = svc.checkForUpdates();
+    const response = await checkResponse.promise;
+    const installing = svc.installAndRestart().then(result => result.mode, error => error.code);
+    await hashed.promise;
+    await new Promise<void>(resolve => setImmediate(resolve));
+    const beforeCheck = [...handoffs];
+    const next = fixtureRelease(options.origin, "0.1.8", Buffer.from("installer B"));
+    response.writeHead(status).end(status === 200 ? JSON.stringify(next) : undefined);
+    await check;
+    const result = await installing;
+    assert.deepEqual({ beforeCheck, handoffs, result, latest: svc.getState().latest?.version }, status === 200
+      ? { beforeCheck: [], handoffs: [], result: "FAILED_PRECONDITION", latest: "0.1.8" }
+      : { beforeCheck: [], handoffs: ["0.1.7"], result: "auto-install", latest: "0.1.7" });
+    assert.equal(svc.getState().installState, status === 200 ? "idle" : "installing");
+  });
+}
+
+test("W0-B02 an install error belongs to its installer and is cleared before another release is downloaded", { timeout: 10_000 }, async t => {
+  const bytes = Buffer.from("installer");
+  let version = "0.1.7", status = 200;
+  const options = await localUpdates(t, (url, _req, res) => {
+    if (url.pathname !== "/api/releases/latest") return res.end(bytes);
+    res.writeHead(status).end(status === 200 ? JSON.stringify(fixtureRelease(url.origin, version, bytes)) : undefined);
+  });
+  const svc = new DesktopUpdateService({ ...options, installAndRestart: async () => { throw unavailable("handoff failed"); } });
+  await svc.checkForUpdates();
+  await svc.downloadVerifiedUpdate();
+  const failing = svc.installAndRestart();
+  const started = svc.getState().installState;
+  await assert.rejects(failing, { code: "UNAVAILABLE" });
+  status = 503;
+  const sameRelease = await svc.checkForUpdates();
+  assert.deepEqual([sameRelease.installState, sameRelease.installError], ["error", "handoff failed"]);
+
+  status = 200;
+  version = "0.1.8";
+  const replacement = await svc.checkForUpdates();
+  const downloaded = await svc.downloadVerifiedUpdate();
+  status = 503;
+  const transient = await svc.checkForUpdates();
+  assert.deepEqual([replacement, downloaded, transient].map(state =>
+    [state.latest?.version, state.downloadState, state.installState, state.installError]), [
+    ["0.1.8", "idle", "idle", undefined], ["0.1.8", "verified", "idle", undefined], ["0.1.8", "verified", "idle", undefined],
+  ]);
+  assert.equal(transient.status, "error");
+  assert.equal(started, "installing");
 });
 
 test("DesktopUpdateService verifies Ed25519 release signatures and OS code signatures before accepting updates", async (t) => {
