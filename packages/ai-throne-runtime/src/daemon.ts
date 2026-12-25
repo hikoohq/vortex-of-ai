@@ -405,14 +405,14 @@ export async function startThroneDaemon(
     const hostMcpState = hostMcp = new HostMcpState(runtime, () => chase.adapters.list(), isGroups, async () => {
       const { resources: harnesses } = await readCatalog(paths.home, ["harness"]);
       return new Set(harnesses.flatMap(h => h.kind === "harness" ? [h.targetId] : []));
-    }, targets => {
+    }, () => openResources.desktopRestartTargets(), targets => {
       for (const target of targets) {
         const provider = providers.get(target);
         if (provider) runtime.touchIdle(provider);
       }
     });
     const usageRecords = new SessionRecords(paths.home, paths.privateRoot);
-    const openResources = resources = new OpenResources(
+    const openResources: OpenResources = resources = new OpenResources(
       paths.home,
       vault,
       async (target) => {

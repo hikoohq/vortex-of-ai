@@ -1070,6 +1070,28 @@
   }
 }
 
+.market-card-composition {
+  overflow: hidden;
+  margin: 0;
+  color: var(--sp-ink-2);
+  font-size: var(--sp-text-meta);
+  line-height: 1.45;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.market-group-avatar-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.market-group-avatar-row > .market-card-composition {
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
 /* TODO #G: Secretary SOUL.md persona & guidelines summary (catalog card + install preview) */
 .market-card-soul {
   display: grid;

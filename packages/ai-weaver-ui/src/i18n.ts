@@ -1988,6 +1988,7 @@ export const DEFAULT_MESSAGES: MessageBundle = {
   "shared.notifications.actionDownloadPage": { "zh-CN": "下载页 ↗", en: "Download ↗" },
   "shared.notifications.actionOpen": { "zh-CN": "前往查看", en: "Open" },
   "shared.notifications.actionOpenLink": { "zh-CN": "打开链接 ↗", en: "Open link ↗" },
+  "shared.notifications.clickCardToOpen": { "zh-CN": "点击前往：{label}", en: "Click to open: {label}" },
   "shared.notifications.restartTitle": { "zh-CN": "检测到「{name}」适配插件已升级", en: "{name} adapter updated" },
   "shared.notifications.restartVersionRange": { "zh-CN": "（v{from} → v{to}）", en: " (v{from} → v{to})" },
   "shared.notifications.restartVersionSingle": { "zh-CN": "（v{to}）", en: " (v{to})" },

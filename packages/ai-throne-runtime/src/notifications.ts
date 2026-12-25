@@ -52,6 +52,7 @@ export class Notifications {
   private readonly items = new Map<string, NotificationCenterItem>();
   private readonly state = new Map<string, State>();
   private readonly writer = new SerialQueue();
+  private readonly hostMcpUpdates = new SerialQueue();
   private readonly checkedQuota = new Map<string, string>();
 
   constructor(private readonly file: string, private readonly targets: () => Promise<DesktopRestartTarget[]>,
@@ -65,15 +66,17 @@ export class Notifications {
     if (saved.success) for (const [key, value] of saved.data.slice(-200)) this.state.set(key, value);
   }
 
-  private async snapshot(): Promise<NotificationCenterSnapshot> {
-    const restartTargets = await this.targets();
-    const items = [...this.items.values()].filter(item => !item.dismissed)
+  private async snapshot(targets?: DesktopRestartTarget[]): Promise<NotificationCenterSnapshot> {
+    const restartTargets = targets ?? await this.targets();
+    const restartable = new Set(restartTargets.filter(target => target.available).map(target => target.targetId));
+    const items = [...this.items.values()].filter(item => !item.dismissed && (item.category !== "client-restart" ||
+      (item.clientRestart && restartable.has(item.clientRestart.targetId))))
       .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
     return { items, unreadCount: items.filter(item => !item.read).length, restartTargets };
   }
 
-  private async publish() {
-    const snapshot = await this.snapshot();
+  private async publish(targets?: DesktopRestartTarget[]) {
+    const snapshot = await this.snapshot(targets);
     this.emit(snapshot);
     return snapshot;
   }
@@ -167,29 +170,33 @@ export class Notifications {
     return this.items.get(key)?.fingerprint ?? this.state.get(key)?.fingerprint.replace(/^[^:]*:/, "");
   }
 
-  async hostMcp(items: readonly HostMcpStaleStatus[]) {
-    const active = new Set<string>();
-    let changed = false;
-    for (const row of items) {
-      if (!row.stale || row.suggestedAction !== "reopen-desktop") continue;
-      const dedupKey = "client-restart:" + row.targetId;
-      active.add(dedupKey);
-      const displayName = row.displayName ?? row.targetId;
-      changed = this.add({ dedupKey, category: "client-restart", severity: "info",
-        fingerprint: row.adapterVersion, title: "Restart " + displayName,
-        body: "Restart the client to use the updated adapter.",
-        clientRestart: { targetId: row.targetId, displayName, currentVersion: row.connectedAdapterVersion,
-          targetVersion: row.adapterVersion, reason: row.reason, recoveryAction: row.suggestedAction },
-        actions: [{ kind: "recover-harness", label: "Restart", targetId: row.targetId,
-          action: row.suggestedAction, requiresConfirm: true }],
-      }).changed || changed;
-    }
-    for (const key of this.items.keys())
-      if (key.startsWith("client-restart:") && !active.has(key)) changed = this.remove(key) || changed;
-    for (const row of items)
-      if (!row.stale) changed = this.remove("client-restart:" + row.targetId) || changed;
-    if (changed) await this.changed();
-    else await this.publish();
+  hostMcp(items: readonly HostMcpStaleStatus[]) {
+    return this.hostMcpUpdates.run(async () => {
+      const targets = await this.targets();
+      const restartable = new Set(targets.filter(target => target.available).map(target => target.targetId));
+      const active = new Set<string>();
+      let changed = false;
+      for (const row of items) {
+        if (!row.stale || row.suggestedAction !== "reopen-desktop" || !restartable.has(row.targetId)) continue;
+        const dedupKey = "client-restart:" + row.targetId;
+        active.add(dedupKey);
+        const displayName = row.displayName ?? row.targetId;
+        changed = this.add({ dedupKey, category: "client-restart", severity: "info",
+          fingerprint: row.adapterVersion, title: "Restart " + displayName,
+          body: "Restart the client to use the updated adapter.",
+          clientRestart: { targetId: row.targetId, displayName, currentVersion: row.connectedAdapterVersion,
+            targetVersion: row.adapterVersion, reason: row.reason, recoveryAction: row.suggestedAction },
+          actions: [{ kind: "recover-harness", label: "Restart", targetId: row.targetId,
+            action: row.suggestedAction, requiresConfirm: true }],
+        }).changed || changed;
+      }
+      for (const key of this.items.keys())
+        if (key.startsWith("client-restart:") && !active.has(key)) changed = this.remove(key) || changed;
+      for (const row of items)
+        if (!row.stale) changed = this.remove("client-restart:" + row.targetId) || changed;
+      if (changed) await this.save();
+      await this.publish(targets);
+    });
   }
 
   async quota(snapshot: UnifiedQuotaSnapshot) {

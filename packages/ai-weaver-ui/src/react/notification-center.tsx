@@ -682,6 +682,7 @@ export function NotificationCenterPanel({
               (act): act is Extract<NotificationAction, { kind: "recover-harness" }> =>
                 act.kind === "recover-harness" && confirmKey === `${itemKey}:${act.targetId}:${act.action}`,
             );
+            const primaryNavigateAction = !confirmAction && actions[0]?.kind === "navigate" ? actions[0] : undefined;
             const tone: "info" | "waiting" | "error" =
               item.severity === "error" ? "error" : item.severity === "warn" ? "waiting" : "info";
 
@@ -689,12 +690,46 @@ export function NotificationCenterPanel({
               <article
                 key={item.id}
                 role="listitem"
-                className={`sp-nc-card${item.read ? " is-read" : " is-unread"}`}
+                tabIndex={primaryNavigateAction ? 0 : undefined}
+                className={`sp-nc-card${item.read ? " is-read" : " is-unread"}${primaryNavigateAction ? " is-clickable" : ""}`}
                 data-severity={item.severity}
                 data-category={item.category}
-                onClick={() => {
+                data-clickable={primaryNavigateAction ? "true" : undefined}
+                title={
+                  primaryNavigateAction
+                    ? tr("shared.notifications.clickCardToOpen", "点击前往：{label}", {
+                        label: resolveNotificationActionLabel(item, primaryNavigateAction),
+                      })
+                    : undefined
+                }
+                onClick={(event) => {
+                  const target = event.target as { closest?: (selector: string) => unknown } | null;
+                  if (target?.closest?.("button, a, input, select, textarea")) return;
+                  if (typeof window !== "undefined" && window.getSelection?.()?.toString().trim()) return;
+                  if (primaryNavigateAction) {
+                    if (busyKey) return;
+                    void handleNavigateAction(item, primaryNavigateAction.payload);
+                    return;
+                  }
                   if (!item.read) void handleMarkOneRead(item.id);
                 }}
+                onKeyDown={
+                  primaryNavigateAction
+                    ? (event) => {
+                        if (
+                          event.target !== event.currentTarget ||
+                          event.defaultPrevented ||
+                          event.nativeEvent?.isComposing
+                        ) {
+                          return;
+                        }
+                        if (event.key !== "Enter" && event.key !== " ") return;
+                        event.preventDefault();
+                        if (busyKey) return;
+                        void handleNavigateAction(item, primaryNavigateAction.payload);
+                      }
+                    : undefined
+                }
               >
                 <div className="sp-nc-card-top">
                   <div className="sp-nc-card-meta">

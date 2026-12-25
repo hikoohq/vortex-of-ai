@@ -3,7 +3,7 @@ import { mergeHarnessCapabilities, type AdapterCapabilitySummary, type HarnessAd
 import { matchesHarnessAdapter } from "./harness-trust.js";
 
 type Override = HarnessInstallationCapabilityOverride | undefined;
-type Probe = { at: number | null; value: Promise<Override> };
+type Probe = { at: number | null; value: Promise<HarnessInstallation | undefined> };
 const cache = new WeakMap<HarnessAdapter, Map<string, Probe>>();
 const probeTtlMs = 30_000;
 
@@ -20,25 +20,30 @@ export function reportedHarnessCapabilities(installation: HarnessInstallation): 
 }
 
 export function rememberHarnessCapabilities(adapter: HarnessAdapter, resolvedEntry: string, installation: HarnessInstallation) {
-  const override = reportedHarnessCapabilities(installation);
-  entries(adapter).set(resolvedEntry, { at: Date.now(), value: Promise.resolve(override) });
+  entries(adapter).set(resolvedEntry, { at: Date.now(), value: Promise.resolve(installation) });
 }
 
 export function invalidateHarnessCapabilities(adapter: HarnessAdapter, resolvedEntry: string) {
   cache.get(adapter)?.delete(resolvedEntry);
 }
 
-function readOverride(adapter: HarnessAdapter, resolvedEntry: string, mayProbe: boolean): Promise<Override> | undefined {
+export async function readHarnessInstallation(adapter: HarnessAdapter, resolvedEntry: string, mayProbe = false): Promise<HarnessInstallation | undefined> {
   const probes = entries(adapter);
   const cached = probes.get(resolvedEntry);
   if (cached && (cached.at === null || Date.now() - cached.at < probeTtlMs)) return cached.value;
   if (!mayProbe) return;
   const probe: Probe = { at: null, value: Promise.resolve().then(async () => {
     const installation = await adapter.probe?.(resolvedEntry);
-    if (installation && matchesHarnessAdapter(adapter, installation)) return reportedHarnessCapabilities(installation);
+    if (installation && matchesHarnessAdapter(adapter, installation)) return installation;
   }).catch(() => undefined).finally(() => { probe.at = Date.now(); }) };
   probes.set(resolvedEntry, probe);
   return probe.value;
+}
+
+export function canRestartDesktop(adapter: HarnessAdapter, installation: HarnessInstallation | undefined): boolean {
+  return adapter.kind === "desktop" && installation?.available === true && matchesHarnessAdapter(adapter, installation) &&
+    Boolean(adapter.recover) && adapter.capabilities.recoveryActions?.includes("reopen-desktop") === true &&
+    mergeHarnessCapabilities(adapter.capabilities, installation.capabilities).openDesktop === true;
 }
 
 export function summarizeHarnessCapabilities({ supportedModelProtocols, identityLogin, openDesktop, openDesktopDirectory,
@@ -62,6 +67,7 @@ export function summarizeHarnessCapabilities({ supportedModelProtocols, identity
 }
 
 export async function readHarnessCapabilities(adapter: HarnessAdapter, resolvedEntry?: string, mayProbe = false) {
-  const override = resolvedEntry === undefined ? undefined : await readOverride(adapter, resolvedEntry, mayProbe);
+  const installation = resolvedEntry === undefined ? undefined : await readHarnessInstallation(adapter, resolvedEntry, mayProbe);
+  const override = installation && reportedHarnessCapabilities(installation);
   return summarizeHarnessCapabilities(mergeHarnessCapabilities(adapter.capabilities, override), Boolean(adapter.readQuotaOffline));
 }

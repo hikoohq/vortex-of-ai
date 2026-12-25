@@ -596,3 +596,106 @@ test("hideView still hides a view whose views.show is in-flight and retries afte
   await f.hideAll();
   assert.deepEqual(hidden, ["A", "A"]);
 });
+
+test("notification navigation delivers written-chat focus across cold start, in-flight switch, and shared written-groups view", async () => {
+  const MAIN_VIEW = "plugin-hikoo-as-ai-has-written";
+  const activePageRef = { current: "market" };
+  const pendingFocusRef = { current: null as ShellFocusPayload | null };
+  const tools = [
+    { id: "hikoo.market", embeddedUrl: "https://example.test/market" },
+    { id: "hikoo.as-ai-has-written", embeddedUrl: "https://example.test/written" },
+  ];
+  const mountedUrls = new Map<string, string>();
+  const finishMount = new Map<string, () => void>();
+  const dispatched: Array<{ visibleView: string | null; payload: unknown }> = [];
+  const noop = async () => {};
+
+  const controller = createEmbeddedViewsController({
+    views: {
+      mount: ({ id, url }) => new Promise((resolve) => {
+        mountedUrls.set(id, url);
+        finishMount.set(id, () => resolve({ id, url }));
+      }),
+      show: noop,
+      hide: noop,
+      dispose: noop,
+      setBounds: noop,
+      capture: async () => null,
+    },
+    bridge: {
+      invoke: async (method: string, payload: unknown) => {
+        if (method === "shell.dispatchFocus") {
+          dispatched.push({ visibleView: controller.getVisibleViewId(), payload });
+        }
+      },
+    } as UiBridge,
+    activePageRef,
+    pendingFocusRef,
+    resolveSlot: (pageId) => {
+      if (pageId === "written-chat") return { pageId, kind: "main-section", section: "chat" };
+      if (pageId === "written-groups") return { pageId, kind: "main-section", section: "groups" };
+      return { pageId, kind: "plugin" };
+    },
+    resolveTool: (entries, pageId) =>
+      pageId.startsWith("written-")
+        ? entries.find((entry) => entry.id === "hikoo.as-ai-has-written")
+        : entries.find((entry) => entry.id === `hikoo.${pageId}`),
+    viewIdForPage: (pageId) => (pageId.startsWith("written-") ? MAIN_VIEW : pageId),
+    computeBounds: () => null,
+    onStateChange: () => {},
+    formatViewError: (kind) => kind,
+  });
+
+  // 1) Start on non-written tab ("market").
+  const mountMarket = controller.syncActive("market", tools);
+  finishMount.get("market")!();
+  await mountMarket;
+  assert.equal(controller.getVisibleViewId(), "market");
+
+  // 2) Cold start written-chat from a group-idle notification; while mount is in-flight,
+  //    a newer secretary notification arrives -> must not dispatch early, and delivers the latest secretaryId once visible.
+  const firstFocus: ShellFocusPayload = { pageId: "written-chat", section: "chat", workspaceId: "ws-idle-1" };
+  pendingFocusRef.current = firstFocus;
+  activePageRef.current = "written-chat";
+  const coldSync = controller.syncActive("written-chat", tools);
+  await new Promise(setImmediate);
+  const initialHash = new URL(mountedUrls.get(MAIN_VIEW)!).hash;
+  assert.deepEqual(
+    Object.fromEntries(new URLSearchParams(initialHash.slice("#embedded?".length))),
+    { section: "chat", workspaceId: "ws-idle-1" },
+  );
+  assert.deepEqual(dispatched, []);
+
+  const newerFocus: ShellFocusPayload = { pageId: "written-chat", section: "chat", secretaryId: "sec-alert-2" };
+  assert.equal(await controller.dispatchFocusForPage("written-chat", newerFocus), false);
+  assert.equal(pendingFocusRef.current, newerFocus);
+
+  finishMount.get(MAIN_VIEW)!();
+  await coldSync;
+  assert.equal(controller.getVisibleViewId(), MAIN_VIEW);
+  assert.equal(pendingFocusRef.current, null);
+  assert.deepEqual(dispatched, [{
+    visibleView: MAIN_VIEW,
+    payload: { ...newerFocus, targetViewId: MAIN_VIEW },
+  }]);
+
+  // 3) Already mounted on shared written-groups view -> switch to written-chat via notification during page turn.
+  activePageRef.current = "written-groups";
+  await controller.syncActive("written-groups", tools);
+  dispatched.length = 0;
+
+  const groupNav: ShellFocusPayload = { pageId: "written-chat", section: "chat", workspaceId: "ws-alert-3" };
+  controller.setPageTurnInFlight(true);
+  await controller.hideAll();
+  assert.equal(await controller.dispatchFocusForPage("written-chat", groupNav), false);
+  assert.equal(pendingFocusRef.current, groupNav);
+
+  controller.setPageTurnInFlight(false);
+  activePageRef.current = "written-chat";
+  await controller.syncActive("written-chat", tools);
+  assert.equal(pendingFocusRef.current, null);
+  assert.deepEqual(dispatched, [{
+    visibleView: MAIN_VIEW,
+    payload: { ...groupNav, targetViewId: MAIN_VIEW },
+  }]);
+});

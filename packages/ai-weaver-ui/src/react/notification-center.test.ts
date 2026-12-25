@@ -431,3 +431,336 @@ test("NotificationCenterPanel ignores stale notifications.list responses after n
     }
   }
 });
+
+test("NotificationCenterPanel card body click & keyboard open primary navigate target, mark read, and guard dismiss/restart cards", async () => {
+  class MiniNode {
+    nodeType: number;
+    nodeName: string;
+    ownerDocument: MiniDoc | null;
+    parentNode: MiniNode | null = null;
+    childNodes: MiniNode[] = [];
+    constructor(nodeType: number, nodeName: string, ownerDocument: MiniDoc | null) {
+      this.nodeType = nodeType;
+      this.nodeName = nodeName;
+      this.ownerDocument = ownerDocument;
+    }
+    get firstChild() { return this.childNodes[0] ?? null; }
+    get lastChild() { return this.childNodes[this.childNodes.length - 1] ?? null; }
+    get nextSibling(): MiniNode | null {
+      if (!this.parentNode) return null;
+      const i = this.parentNode.childNodes.indexOf(this);
+      return i >= 0 ? (this.parentNode.childNodes[i + 1] ?? null) : null;
+    }
+    get textContent(): string { return this.childNodes.map((c) => c.textContent).join(""); }
+    set textContent(v: string) {
+      for (const c of this.childNodes) c.parentNode = null;
+      this.childNodes = [];
+      if (v && this.ownerDocument) this.appendChild(this.ownerDocument.createTextNode(v));
+    }
+    appendChild<T extends MiniNode>(child: T): T {
+      if (child.parentNode) child.parentNode.removeChild(child);
+      child.parentNode = this;
+      this.childNodes.push(child);
+      return child;
+    }
+    insertBefore<T extends MiniNode>(child: T, ref: MiniNode | null): T {
+      if (!ref) return this.appendChild(child);
+      if (child.parentNode) child.parentNode.removeChild(child);
+      const idx = this.childNodes.indexOf(ref);
+      child.parentNode = this;
+      if (idx >= 0) this.childNodes.splice(idx, 0, child);
+      else this.childNodes.push(child);
+      return child;
+    }
+    removeChild<T extends MiniNode>(child: T): T {
+      const idx = this.childNodes.indexOf(child);
+      if (idx >= 0) this.childNodes.splice(idx, 1);
+      child.parentNode = null;
+      return child;
+    }
+  }
+  class MiniText extends MiniNode {
+    nodeValue: string;
+    constructor(text: string, doc: MiniDoc) {
+      super(3, "#text", doc);
+      this.nodeValue = text;
+    }
+    override get textContent() { return this.nodeValue; }
+  }
+  class MiniEl extends MiniNode {
+    tagName: string;
+    namespaceURI = "http://www.w3.org/1999/xhtml";
+    attrs = new Map<string, string>();
+    dataset: Record<string, string> = {};
+    style: Record<string, unknown> = { setProperty() {}, removeProperty() {} };
+    disabled = false;
+    constructor(tag: string, doc: MiniDoc) {
+      super(1, tag.toUpperCase(), doc);
+      this.tagName = tag.toUpperCase();
+    }
+    get className() { return this.attrs.get("class") ?? ""; }
+    set className(v: string) { this.attrs.set("class", v); }
+    setAttribute(k: string, v: string) { this.attrs.set(k, String(v)); }
+    getAttribute(k: string) { return this.attrs.get(k) ?? null; }
+    removeAttribute(k: string) { this.attrs.delete(k); }
+    addEventListener() {}
+    removeEventListener() {}
+    closest(selector: string): MiniEl | null {
+      const tags = selector.split(",").map((s) => s.trim().toUpperCase());
+      let cur: MiniNode | null = this;
+      while (cur) {
+        if (cur instanceof MiniEl && tags.includes(cur.tagName)) return cur;
+        cur = cur.parentNode;
+      }
+      return null;
+    }
+    querySelector() { return null; }
+    querySelectorAll() { return []; }
+    getBoundingClientRect() { return { left: 0, top: 0, right: 0, bottom: 0, width: 0, height: 0 }; }
+    findAll(pred: (el: MiniEl) => boolean): MiniEl[] {
+      const out: MiniEl[] = [];
+      const walk = (n: MiniNode) => {
+        if (n instanceof MiniEl && pred(n)) out.push(n);
+        for (const c of n.childNodes) walk(c);
+      };
+      walk(this);
+      return out;
+    }
+  }
+  class MiniDoc extends MiniNode {
+    defaultView: unknown = null;
+    body: MiniEl;
+    documentElement: MiniEl;
+    constructor() {
+      super(9, "#document", null);
+      this.documentElement = new MiniEl("html", this);
+      this.body = new MiniEl("body", this);
+      this.documentElement.appendChild(this.body);
+      this.appendChild(this.documentElement);
+    }
+    createElement(tag: string) { return new MiniEl(tag, this); }
+    createElementNS(_ns: string, tag: string) { return new MiniEl(tag, this); }
+    createTextNode(text: string) { return new MiniText(text, this); }
+    addEventListener() {}
+    removeEventListener() {}
+    querySelector() { return null; }
+    querySelectorAll() { return []; }
+    getBoundingClientRect() { return { left: 0, top: 0, right: 0, bottom: 0, width: 0, height: 0 }; }
+  }
+
+  const g = globalThis as Record<string, unknown>;
+  const keys = [
+    "window", "document", "Node", "Element", "HTMLElement", "HTMLIFrameElement", "SVGElement",
+    "requestAnimationFrame", "cancelAnimationFrame", "IS_REACT_ACT_ENVIRONMENT",
+  ] as const;
+  const saved = new Map<string, unknown>();
+  for (const k of keys) if (k in g) saved.set(k, g[k]);
+
+  class MiniIFrame extends MiniEl {}
+  const doc = new MiniDoc();
+  const container = doc.createElement("div");
+  doc.body.appendChild(container);
+  const raf = (cb: FrameRequestCallback) => setTimeout(() => cb(Date.now()), 0) as unknown as number;
+  const cancelRaf = (id: number) => clearTimeout(id as unknown as ReturnType<typeof setTimeout>);
+  const win = {
+    document: doc,
+    Node: MiniNode,
+    Element: MiniEl,
+    HTMLElement: MiniEl,
+    HTMLIFrameElement: MiniIFrame,
+    SVGElement: MiniEl,
+    requestAnimationFrame: raf,
+    cancelAnimationFrame: cancelRaf,
+    getSelection: () => ({ toString: () => "" }),
+    addEventListener: () => {},
+    removeEventListener: () => {},
+  };
+  doc.defaultView = win;
+  Object.assign(g, {
+    window: win, document: doc, Node: MiniNode, Element: MiniEl, HTMLElement: MiniEl,
+    HTMLIFrameElement: MiniIFrame, SVGElement: MiniEl, requestAnimationFrame: raf,
+    cancelAnimationFrame: cancelRaf, IS_REACT_ACT_ENVIRONMENT: true,
+  });
+
+  const reactProps = (el: MiniEl) => {
+    const k = Object.keys(el).find((key) => key.startsWith("__reactProps$"));
+    return k ? ((el as unknown as Record<string, unknown>)[k] as Record<string, unknown>) : {};
+  };
+  const flush = async (n = 6) => {
+    for (let i = 0; i < n; i++) await Promise.resolve();
+  };
+
+  i18n.set("zh-CN");
+  const navCalls: unknown[] = [];
+  const markedReadIds: string[][] = [];
+  const dismissedIds: string[] = [];
+  let closeCalls = 0;
+  let currentItems: NotificationCenterItem[] = [
+    baseItem({
+      id: "group-alert",
+      dedupKey: "system:group-idle:ws-1",
+      title: "研发组长时间无进展",
+      body: "已超过 30 分钟无新消息，点击直达群聊。",
+      severity: "warn",
+      read: false,
+      actions: [
+        {
+          kind: "navigate",
+          label: "前往群聊",
+          payload: { pageId: "written-chat", section: "chat", workspaceId: "ws-1" },
+        },
+      ],
+    }),
+    baseItem({
+      id: "restart-alert",
+      dedupKey: "client-restart:antigravity",
+      category: "client-restart",
+      read: false,
+      clientRestart: {
+        targetId: "antigravity",
+        displayName: "Antigravity",
+        recoveryAction: "reopen-desktop",
+      },
+      actions: [
+        {
+          kind: "recover-harness",
+          label: "立即重启",
+          targetId: "antigravity",
+          action: "reopen-desktop",
+          requiresConfirm: true,
+        },
+      ],
+    }),
+  ];
+
+  const makeSnap = (): NotificationCenterSnapshot => ({
+    items: currentItems,
+    unreadCount: currentItems.filter((i) => !i.dismissed && !i.read).length,
+    restartTargets: [],
+  });
+
+  const bridge: UiBridge = {
+    platform: "darwin",
+    nodeId: "local",
+    invoke: async <TResult = unknown>(method: string, params?: Record<string, unknown>) => {
+      if (method === "notifications.list") return makeSnap() as TResult;
+      if (method === "harnessAccounts.list") return { accounts: [] } as TResult;
+      if (method === "notifications.markRead") {
+        const ids = (params?.ids as string[] | undefined) ?? [];
+        markedReadIds.push(ids);
+        currentItems = currentItems.map((it) => (ids.includes(it.id) ? { ...it, read: true } : it));
+        return makeSnap() as TResult;
+      }
+      if (method === "notifications.dismiss") {
+        const id = String(params?.id ?? "");
+        dismissedIds.push(id);
+        currentItems = currentItems.map((it) => (it.id === id ? { ...it, dismissed: true } : it));
+        return makeSnap() as TResult;
+      }
+      return {} as TResult;
+    },
+    onEvent: () => () => {},
+    getPreferences: async () => DEFAULT_UI_PREFERENCES,
+    setPreferences: async (patch) => ({ ...DEFAULT_UI_PREFERENCES, ...patch }),
+    onPreferencesChange: () => () => {},
+  };
+
+  const root = createRoot(container as unknown as Element);
+  try {
+    await act(async () => {
+      root.render(
+        createElement(UiBridgeProvider, {
+          bridge,
+          scrollbars: "native",
+          children: createElement(PaperToastProvider, {
+            children: createElement(NotificationCenterPanel, {
+              visible: true,
+              onClose: () => { closeCalls += 1; },
+              onNavigate: (payload) => { navCalls.push(payload); },
+            }),
+          }),
+        }),
+      );
+      await flush();
+    });
+
+    const cards = container.findAll((el) => el.tagName === "ARTICLE");
+    assert.equal(cards.length, 2);
+    const groupCard = cards.find((c) => c.textContent.includes("研发组长时间无进展"))!;
+    const restartCard = cards.find((c) => c.textContent.includes("Antigravity"))!;
+    assert.ok(groupCard && restartCard);
+    assert.equal(groupCard.getAttribute("data-clickable"), "true");
+    assert.equal(groupCard.getAttribute("tabindex"), "0");
+    assert.equal(restartCard.getAttribute("data-clickable"), null);
+    assert.equal(restartCard.getAttribute("tabindex"), null);
+
+    // 1) Clicking card body of navigate notification marks read, navigates, and closes panel.
+    const titleEl = groupCard.findAll((el) => el.tagName === "H3")[0]!;
+    await act(async () => {
+      (reactProps(groupCard).onClick as (ev: unknown) => void)({ target: titleEl });
+      await flush();
+    });
+    assert.deepEqual(navCalls, [{ pageId: "written-chat", section: "chat", workspaceId: "ws-1" }]);
+    assert.deepEqual(markedReadIds, [["group-alert"]]);
+    assert.equal(closeCalls, 1);
+
+    // 2) Keyboard Enter on the card itself navigates; Enter originating on a nested button does not double-fire.
+    let prevented = false;
+    await act(async () => {
+      (reactProps(groupCard).onKeyDown as (ev: unknown) => void)({
+        key: "Enter",
+        target: groupCard,
+        currentTarget: groupCard,
+        defaultPrevented: false,
+        nativeEvent: { isComposing: false },
+        preventDefault: () => { prevented = true; },
+      });
+      await flush();
+    });
+    assert.equal(prevented, true);
+    assert.equal(navCalls.length, 2);
+    assert.equal(closeCalls, 2);
+
+    const dismissBtn = groupCard.findAll((el) => el.tagName === "BUTTON" && el.className.includes("sp-nc-dismiss-btn"))[0]!;
+    await act(async () => {
+      (reactProps(groupCard).onKeyDown as (ev: unknown) => void)({
+        key: "Enter",
+        target: dismissBtn,
+        currentTarget: groupCard,
+        defaultPrevented: false,
+        nativeEvent: { isComposing: false },
+        preventDefault: () => {},
+      });
+      await flush();
+    });
+    assert.equal(navCalls.length, 2, "key events from nested controls must not trigger card navigation");
+
+    // 3) Clicking card body of client-restart card only marks read and never triggers navigation or skips confirmation.
+    await act(async () => {
+      (reactProps(restartCard).onClick as (ev: unknown) => void)({ target: restartCard });
+      await flush();
+    });
+    assert.equal(navCalls.length, 2);
+    assert.equal(closeCalls, 2);
+    assert.deepEqual(markedReadIds.at(-1), ["restart-alert"]);
+
+    // 4) Clicking Dismiss button calls notifications.dismiss and does NOT navigate or close.
+    let stopped = false;
+    await act(async () => {
+      (reactProps(dismissBtn).onClick as (ev: unknown) => void)({
+        stopPropagation: () => { stopped = true; },
+      });
+      await flush();
+    });
+    assert.equal(stopped, true);
+    assert.deepEqual(dismissedIds, ["group-alert"]);
+    assert.equal(navCalls.length, 2);
+    assert.equal(closeCalls, 2);
+  } finally {
+    await act(async () => { root.unmount(); });
+    for (const k of keys) {
+      if (saved.has(k)) g[k] = saved.get(k);
+      else delete g[k];
+    }
+  }
+});

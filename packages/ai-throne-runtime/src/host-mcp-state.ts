@@ -5,6 +5,15 @@ import {
 import { SerialQueue } from "@hikoo-core/ai-tide-core";
 import type { ThroneRuntime } from "./runtime.js";
 
+function withoutDesktopRestart(status: HostMcpStaleStatus): HostMcpStaleStatus {
+  return {
+    ...status,
+    // The bridge mismatch reason also signals a desktop restart to older callers.
+    reason: status.reason === "BRIDGE_VERSION_MISMATCH" ? undefined : status.reason,
+    suggestedAction: status.suggestedAction === "reopen-desktop" ? undefined : status.suggestedAction,
+  };
+}
+
 export class HostMcpState {
   private readonly items = new Map<string, HostMcpStaleStatus>();
   private readonly subscriptions: (() => void)[] = [];
@@ -17,6 +26,7 @@ export class HostMcpState {
     private readonly adapters: () => HarnessAdapter[],
     private readonly officialGroups: (id: string) => boolean,
     private readonly registeredTargets: () => Promise<Set<string>>,
+    private readonly desktopRestartTargets: () => Promise<readonly { targetId: string }[]>,
     private readonly onPinnedChange?: (unpinnedTargetIds: string[]) => void,
   ) {}
 
@@ -30,6 +40,12 @@ export class HostMcpState {
 
   private publish() {
     this.runtime.emitEvent(HOST_MCP_STALE_EVENT, this.status());
+  }
+
+  private setStatus(status: HostMcpStaleStatus): boolean {
+    if (isDeepStrictEqual(this.items.get(status.targetId), status)) return false;
+    this.items.set(status.targetId, status);
+    return true;
   }
 
   private provider() {
@@ -50,18 +66,21 @@ export class HostMcpState {
       const provider = this.provider();
       const registered = provider ? await this.registeredTargets() : undefined;
       const adapters = this.adapters().filter((a) => a.syncHostMcp && registered?.has(a.targetId));
-      const catalog = provider && adapters.length
-        ? await this.runtime.callCapability<HostMcpCatalog>("groups", "hostMcp.catalog", {}, provider.pluginId)
-        : undefined;
+      const [catalog, desktopTargets] = await Promise.all([
+        provider && adapters.length ? this.runtime.callCapability<HostMcpCatalog>("groups", "hostMcp.catalog", {}, provider.pluginId) : undefined,
+        adapters.some(adapter => adapter.kind === "desktop") ? this.desktopRestartTargets() : [],
+      ]);
       if (this.disposed) return;
+      const desktopIds = new Set(desktopTargets.map(target => target.targetId));
       const previouslyPinned = [...this.pinnedTargets];
       this.pinnedTargets.clear();
       for (const off of this.subscriptions.splice(0)) off();
-      let removed = false;
-      for (const id of this.items.keys()) {
-        if (!adapters.some((adapter) => adapter.targetId === id)) removed = this.items.delete(id) || removed;
+      let changed = false;
+      for (const [id, status] of this.items) {
+        if (!adapters.some(adapter => adapter.targetId === id)) changed = this.items.delete(id) || changed;
+        else if (!desktopIds.has(id)) changed = this.setStatus(withoutDesktopRestart(status)) || changed;
       }
-      if (removed) this.publish();
+      if (changed) this.publish();
       const liveCounts = Object.fromEntries(Object.entries(catalog?.channels ?? {}).map(([name, channel]) => [name, channel.count]));
       const syncing = catalog ? adapters.map(async (adapter) => {
         const update = (result: HostMcpSyncResult & { connectedAdapterVersion?: string }) => {
@@ -72,9 +91,8 @@ export class HostMcpState {
             adapterVersion: result.adapterVersion, connectedAdapterVersion: result.connectedAdapterVersion,
             reason: result.reason, suggestedAction: result.suggestedAction, cachedCounts: result.cachedCounts, liveCounts,
           };
-          if (isDeepStrictEqual(this.items.get(adapter.targetId), status)) return;
-          this.items.set(adapter.targetId, status);
-          this.publish();
+          const canRestart = adapter.kind === "desktop" && desktopIds.has(adapter.targetId);
+          if (this.setStatus(canRestart ? status : withoutDesktopRestart(status))) this.publish();
         };
         let latest: (HostMcpSyncResult & { connectedAdapterVersion?: string }) | undefined;
         const off = adapter.onHostMcpChange?.((result) => { latest = result; update(result); });

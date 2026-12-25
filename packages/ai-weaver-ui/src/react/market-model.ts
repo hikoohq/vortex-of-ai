@@ -29,7 +29,10 @@ export interface MarketCatalogRow {
   revocation?: MarketRevocation;
   local_status?: "installed" | "updatable";
   local_copies?: number;
-  card_profile?: { kind?: string; avatar?: string; identity_name?: string; soul_title?: string; soul_summary?: string; guidelines?: readonly string[] };
+  card_profile?: {
+    kind?: string; avatar?: string; identity_name?: string; soul_title?: string; soul_summary?: string;
+    guidelines?: readonly string[]; member_count?: number; lead_name?: string; model_summary?: readonly string[]; patrol_enabled?: boolean;
+  };
 }
 
 export interface MarketRows<T extends MarketCatalogRow = MarketCatalogRow> {
@@ -87,13 +90,19 @@ function values(item: MarketCatalogRow): Record<string, readonly string[]> {
   return { group: item.market_group ? [item.market_group] : [], type: [item.type], install, category: item.categories ?? [], tag: item.tags ?? [], source: [item.source] };
 }
 
+export function formatGroupTemplateModelSummary(models: readonly string[] | undefined, en = false): string | undefined {
+  const cleaned = (models ?? []).map(item => item.trim()).filter(Boolean);
+  return cleaned.length > 0 ? `${en ? "Models: " : "模型："}${cleaned.join(" / ")}` : undefined;
+}
+
 function matchesMarketQuery(item: MarketCatalogRow, options: Record<string, readonly string[]>, query: string): boolean {
   if (!query) return true;
   return [
     item.name, item.id, item.summary, item.owner_github, item.type,
     marketTypeName(item.type), marketTypeName(item.type, true),
-    item.card_profile?.soul_title, item.card_profile?.soul_summary,
-    ...(item.card_profile?.guidelines ?? []), ...options.category, ...options.tag,
+    item.card_profile?.soul_title, item.card_profile?.soul_summary, item.card_profile?.lead_name,
+    ...(item.card_profile?.guidelines ?? []), ...(item.card_profile?.model_summary ?? []),
+    ...options.category, ...options.tag,
     ...options.tag.flatMap(t => [formatMarketTagLabel(t, false), formatMarketTagLabel(t, true)]),
   ].join(" ").toLocaleLowerCase().includes(query);
 }

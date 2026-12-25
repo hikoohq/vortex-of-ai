@@ -59,13 +59,16 @@ export async function setupSessions(t: TestContext, gateway?: { pluginId: string
     hasPrivilege: (id, p) => p === "groups" && id === written.callerId || id === (p === "groups" ? owner.callerId : p === "gateway" || p === "evaluation" ? gateway?.pluginId
       : p === "sessions-archive" ? archive.callerId : p === "harness" ? library.callerId : undefined),
   };
-  const hostMcp = new HostMcpState(runtime, () => [adapter], id => authority.hasPrivilege(id, "groups"), async () => new Set());
+  const hostMcp = new HostMcpState(runtime, () => chase.adapters.list(), id => authority.hasPrivilege(id, "groups"), async () => {
+    const { resources } = await readCatalog(home, ["harness"]);
+    return new Set(resources.flatMap(resource => resource.kind === "harness" ? [resource.targetId] : []));
+  }, () => resources.desktopRestartTargets());
   const nativeUsage = {
     targets: async () => adapter.readUsage ? [adapter.targetId] : [],
     read: async (target: string, options: Parameters<ChaseRuntime["readUsage"]>[0]) => (await chase.readUsage(options, target))[0],
     scopeUsage: records.scopeUsage.bind(records),
   };
-  const resources = new OpenResources(home, vault, trust?.providerFor ?? (() => "example.adapter"), privateRoot, {
+  const resources: OpenResources = new OpenResources(home, vault, trust?.providerFor ?? (() => "example.adapter"), privateRoot, {
     authority, memberKeys: keys, chase,
     ...trust?.options(root, home),
     terminals: terminalTarget ? { pty: new PtyManager(), shellOnline: () => true, publish() {}, chase } : undefined,
@@ -74,6 +77,8 @@ export async function setupSessions(t: TestContext, gateway?: { pluginId: string
     gatewayAuth: gateway?.auth, gatewayProvider: gateway ? () => gateway.pluginId : undefined,
     leasePlugin: (id) => runtime.lease(id), adapterFor: target => chase.adapters.require(target), memberOwner: () => owner.callerId,
     listBuiltinMcp: () => hostMcp.listBuiltin(),
+    hostMcpStatus: () => hostMcp.status(),
+    refreshHostMcp: () => hostMcp.refresh(),
     nativeUsage,
   });
   const history = new SessionHistory(home, privateRoot, vault, chase,
@@ -98,7 +103,7 @@ export async function setupSessions(t: TestContext, gateway?: { pluginId: string
     const { digest } = await core<{ digest: string }>("harness.preview", { harnessId: "local" });
     await core("harness.confirm", { harnessId: "local", digest });
   }
-  return { root, home, privateRoot, workspace, entryPath, adapter, keys, chase, resources, runtime, vault, call, core, confirm, records, nativeUsage };
+  return { root, home, privateRoot, workspace, entryPath, adapter, keys, chase, resources, runtime, vault, call, core, confirm, records, nativeUsage, hostMcp };
 }
 
 export async function registerMember(home: string, workspace: string, targetId: string, entryPath: string) {

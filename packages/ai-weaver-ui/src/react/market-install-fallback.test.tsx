@@ -4,8 +4,10 @@ import { act } from "react";
 import { createRoot } from "react-dom/client";
 import { renderToStaticMarkup } from "react-dom/server";
 import { DEFAULT_UI_PREFERENCES, type UiBridge } from "@hikoo-core/ai-law-contracts";
+import { i18n } from "../i18n.js";
 import { UiBridgeProvider } from "./bridge.js";
 import { MarketCatalogList } from "./market-catalog-list.js";
+import { filterMarketItems } from "./market-model.js";
 import { formatMarketFieldLabel, MarketInstallPanel } from "./market-install-panel.js";
 import { PaperToastProvider } from "./paper-toast.js";
 import {
@@ -138,6 +140,78 @@ describe("Market UI IA overhaul & catalog cleanup", () => {
     assert.ok(html.includes("旗舰研发组"));
     assert.equal(html.includes("锁定依赖"), false);
     assert.equal(html.includes("Pinned dependencies"), false);
+  });
+
+  it("MarketCatalogList renders group_template role count and model_summary (ZH/EN) and indexes model_summary for search", () => {
+    const groupRow = {
+      id: "group-templates/hikoo-fullstack",
+      name: "日常全栈研发组",
+      summary: "适用于跨前后端的日常功能迭代。",
+      type: "group_template",
+      version: "2.0.3",
+      commit_sha: "a".repeat(40),
+      source: "official",
+      owner_github: "official",
+      card_profile: {
+        kind: "group_template",
+        member_count: 9,
+        lead_name: "项目调度",
+        model_summary: ["Claude Opus", "Gemini Pro", "GPT-5"],
+        patrol_enabled: true,
+      },
+    };
+    const legacyRow = {
+      id: "group-templates/legacy-squad",
+      name: "旧版模板",
+      summary: "不含 model_summary 字段的存量模板。",
+      type: "group_template",
+      version: "1.0.0",
+      commit_sha: "b".repeat(40),
+      source: "community",
+      owner_github: "alice",
+      card_profile: {
+        kind: "group_template",
+        member_count: 4,
+        patrol_enabled: true,
+      },
+    };
+
+    try {
+      i18n.set("zh-CN");
+      const zhHtml = renderToStaticMarkup(
+        <MarketCatalogList
+          title="团队模板市场"
+          catalog={{ items: [groupRow, legacyRow] }}
+          loading={false}
+          error=""
+          onRefresh={noop}
+          onOpen={noop}
+        />,
+      );
+      assert.ok(zhHtml.includes("9 个岗位 · 模型：Claude Opus / Gemini Pro / GPT-5"));
+      assert.ok(zhHtml.includes("4 个岗位 · 定时巡检"));
+
+      i18n.set("en");
+      const enHtml = renderToStaticMarkup(
+        <MarketCatalogList
+          title="Group Template Market"
+          catalog={{ items: [groupRow, legacyRow] }}
+          loading={false}
+          error=""
+          onRefresh={noop}
+          onOpen={noop}
+        />,
+      );
+      assert.ok(enHtml.includes("9 roles · Models: Claude Opus / Gemini Pro / GPT-5"));
+      assert.ok(enHtml.includes("4 roles · Scheduled patrol"));
+
+      const matchedByModel = filterMarketItems([groupRow, legacyRow], { query: "gemini pro", values: {} });
+      assert.deepEqual(matchedByModel.map((row) => row.id), ["group-templates/hikoo-fullstack"]);
+      const matchedByLead = filterMarketItems([groupRow, legacyRow], { query: "项目调度", values: {} });
+      assert.deepEqual(matchedByLead.map((row) => row.id), ["group-templates/hikoo-fullstack"]);
+    } finally {
+      i18n.set("zh-CN");
+    }
   });
 
   it("MarketInstallPanel renders single Hero card, bottom collapsed advanced drawer, and zero top hash clutter", () => {

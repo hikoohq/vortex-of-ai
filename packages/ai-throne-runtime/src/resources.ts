@@ -22,6 +22,7 @@ import {
   resolveModelQuotaBucketsFromCatalog,
   runtimeQuotaCooldownEndsAt,
   type BuiltinMcpListResult,
+  type DesktopRestartTarget,
   type ExternalMcpStatusResult,
   type GatewayQuotaSnapshot,
   type HarnessRecoverResult,
@@ -88,7 +89,7 @@ import { Locations } from "./locations.js";
 import { WorkspaceLocations, type WorkspaceDesktopServices } from "./workspace-locations.js";
 import { checkRunRoot } from "./material-root.js";
 import { Harnesses } from "./harnesses.js";
-import { invalidateHarnessCapabilities } from "./harness-capabilities.js";
+import { canRestartDesktop, invalidateHarnessCapabilities, readHarnessInstallation } from "./harness-capabilities.js";
 import { hashFileSha256, inspectBinaryTrust } from "./harness-signature.js";
 import { bindHarness, harnessApproval, isSameInstallSource, matchesCodeSignature, matchesHarnessAdapter, resolveHarnessEntry,
   safeHarnessFile, untrustedHarnessDirectories, versionedHarnessPath,
@@ -167,6 +168,7 @@ type QuotaChase = Pick<ChaseRuntime, "onSessionQuota" | "sessionQuotaScope" | "c
 type StoredQuotaScope = z.infer<typeof storedQuotaScope>;
 type StoredQuotaInput = QuotaRefreshInput & { scope: StoredQuotaScope };
 type StoredQuotaTarget = Pick<StoredQuotaInput, "scope" | "scopeId">;
+type RegisteredHarness = Awaited<ReturnType<Harnesses["list"]>>["harnesses"][number];
 const quotaProbeSkipped = Symbol("quota probe skipped");
 type GatewayQuotaReport = Omit<GatewayQuotaSnapshot, "state"> & { state: GatewayQuotaSnapshot["state"] | "rate_limited" };
 
@@ -530,15 +532,11 @@ export class OpenResources {
           (this.authority.hasPrivilege(caller.callerId, "harness") || this.authority.hasPrivilege(caller.callerId, "identity-auth") ||
             this.authority.hasPrivilege(caller.callerId, "groups")));
     this.notifications = new Notifications(join(home, "cache", "notification-state.json"), async () => {
-      const { harnesses } = await this.harnesses.list();
+      const targets = await this.desktopRestartTargets();
       const stale = new Map(services.hostMcpStatus?.().items.map(item => [item.targetId, item]));
-      return harnesses.flatMap(harness => {
-        const adapter = services.chase.adapters.get(harness.targetId);
-        if (!harness.available || !harness.granted || adapter?.kind !== "desktop" || !adapter.recover || !harness.capabilities?.openDesktop ||
-          !adapter.capabilities.recoveryActions?.includes("reopen-desktop")) return [];
-        const status = stale.get(harness.targetId);
-        return [{ harnessId: harness.id, targetId: harness.targetId, displayName: harness.name, available: true,
-          stale: status?.stale, currentVersion: status?.connectedAdapterVersion, targetVersion: status?.adapterVersion }];
+      return targets.map(target => {
+        const status = stale.get(target.targetId);
+        return { ...target, stale: status?.stale, currentVersion: status?.connectedAdapterVersion, targetVersion: status?.adapterVersion };
       });
     }, snapshot => services.notificationsChanged?.(snapshot));
     this.hostMcp = {
@@ -556,11 +554,19 @@ export class OpenResources {
           (selected === undefined || item.id === selected));
         const [harness] = candidates;
         if (!harness) throw failedPrecondition("A signed and available Harness is required.", { targetId: target });
-        if (action === "reopen-desktop" && candidates.length > 1)
+        if (action === "reload-mcp") {
+          const result = await this.locations.recover({ harness: harness.id, action, confirmed });
+          if (result.suggestedAction === "reopen-desktop" && !(await this.desktopRestartHarnesses([harness])).length)
+            return { ...result, suggestedAction: undefined };
+          return result;
+        }
+        const desktops = await this.desktopRestartHarnesses(candidates);
+        const [desktop] = desktops;
+        if (!desktop) throw notSupported("This Harness installation cannot restart a desktop app.");
+        if (desktops.length > 1)
           throw failedPrecondition("Select a registered Harness to restart.", { targetId: target });
-        const recover = () => this.locations.recover({ harness: harness.id, action, confirmed });
-        if (action === "reload-mcp") return recover();
-        return this.reopenDesktop(target, harness.id, recover, services.refreshHostMcp);
+        const recover = () => this.locations.recover({ harness: desktop.id, action, confirmed }, target);
+        return this.reopenDesktop(target, desktop.id, recover, services.refreshHostMcp);
       },
     };
     this.gatewayAuth = new GatewayAuthManager({ home, vault, adapterFor: services.adapterFor, ...services.gatewayAuth });
@@ -573,6 +579,26 @@ export class OpenResources {
       leasePlugin: services.leasePlugin,
     });
   }
+
+  private async desktopRestartHarnesses(harnesses: RegisteredHarness[]): Promise<RegisteredHarness[]> {
+    const desktops = await Promise.all(harnesses.map(async harness => {
+      if (!harness.available || !harness.granted) return;
+      const adapter = this.chase.adapters.get(harness.targetId);
+      if (adapter?.kind !== "desktop") return;
+      const installation = await readHarnessInstallation(adapter, harness.resolvedEntry, true);
+      if (this.chase.adapters.get(harness.targetId) === adapter && canRestartDesktop(adapter, installation)) return harness;
+    }));
+    return desktops.filter(harness => harness !== undefined);
+  }
+
+  async desktopRestartTargets(): Promise<DesktopRestartTarget[]> {
+    await this.adaptersReady?.();
+    if (!this.chase.adapters.list().some(adapter => adapter.kind === "desktop")) return [];
+    const { harnesses } = await this.harnesses.list();
+    const desktops = await this.desktopRestartHarnesses(harnesses);
+    return desktops.map(harness => ({ harnessId: harness.id, targetId: harness.targetId, displayName: harness.name, available: true }));
+  }
+
   private async reopenDesktop(target: string, harnessId: string, recover: () => Promise<HarnessRecoverResult>, refresh?: () => Promise<void>): Promise<HarnessRecoverResult> {
     const existing = this.reopening.get(target);
     if (existing) return existing.harnessId === harnessId ? existing.operation

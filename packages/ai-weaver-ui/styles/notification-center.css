@@ -160,6 +160,15 @@
   border-color: var(--sp-tone-waiting-border);
 }
 
+.sp-nc-card.is-clickable {
+  cursor: pointer;
+}
+
+.sp-nc-card.is-clickable:focus-visible {
+  outline: 2px solid var(--sp-focus);
+  outline-offset: 1px;
+}
+
 .sp-nc-card-top {
   display: flex;
   align-items: center;
@@ -421,6 +430,20 @@
 @media (hover: hover) and (pointer: fine) {
   .sp-nc-card:hover {
     border-color: var(--sp-line-hover, var(--sp-line-strong));
+  }
+
+  .sp-nc-card.is-clickable:hover {
+    border-color: var(--sp-line-gold, var(--sp-line-strong));
+    background: color-mix(in srgb, var(--sp-hover) 65%, var(--sp-paper-raised));
+  }
+
+  .sp-nc-card.is-unread.is-clickable:hover {
+    background: color-mix(in srgb, var(--sp-gold) 9%, var(--sp-paper-raised));
+  }
+
+  .sp-nc-card.is-unread.is-clickable[data-severity="error"]:hover {
+    border-color: var(--sp-tone-error-border);
+    background: color-mix(in srgb, var(--sp-tone-error) 10%, var(--sp-paper-raised));
   }
 }
 

@@ -18,14 +18,8 @@ import {
   type MarketBookmarkMap,
 } from "./market-bookmarks.js";
 import {
-  filterMarketItems,
-  formatMarketTagLabel,
-  marketFilters,
-  marketTypeName,
-  pruneStaleMarketFilter,
-  reconcileMarketFilter,
-  type MarketCatalogRow,
-  type MarketRows,
+  filterMarketItems, formatGroupTemplateModelSummary, formatMarketTagLabel, marketFilters, marketTypeName,
+  pruneStaleMarketFilter, reconcileMarketFilter, type MarketCatalogRow, type MarketRows,
 } from "./market-model.js";
 import { MarketReleaseNotice } from "./market-release-notice.js";
 
@@ -37,20 +31,32 @@ function RefreshCatalogIcon({ spinning }: { spinning: boolean }) {
   );
 }
 
-function renderSecretarySoulCard(item: MarketCatalogRow, en: boolean): ReactNode {
-  const p = item.type === "secretary_template" ? item.card_profile : undefined;
-  if (!p || (!p.soul_title && !p.soul_summary && !p.guidelines?.length)) return null;
-  return (
-    <div className="market-card-soul" aria-label={en ? "Secretary persona summary" : "秘书人格摘要"}>
-      {p.soul_title && <strong className="market-card-soul-title">{p.soul_title}</strong>}
-      {p.soul_summary && <p className="market-card-soul-persona">{p.soul_summary}</p>}
-      {p.guidelines && p.guidelines.length > 0 && (
-        <div className="market-card-soul-tags">
-          {p.guidelines.slice(0, 3).map((g, idx) => <span key={idx} className="market-card-soul-tag" title={g}>{g}</span>)}
-        </div>
-      )}
-    </div>
-  );
+function renderDefaultCardComposition(item: MarketCatalogRow, en: boolean): ReactNode {
+  const p = item.card_profile;
+  if (item.type === "secretary_template" && p && (p.soul_title || p.soul_summary || p.guidelines?.length)) {
+    return (
+      <div className="market-card-soul" aria-label={en ? "Secretary persona summary" : "秘书人格摘要"}>
+        {p.soul_title && <strong className="market-card-soul-title">{p.soul_title}</strong>}
+        {p.soul_summary && <p className="market-card-soul-persona">{p.soul_summary}</p>}
+        {p.guidelines && p.guidelines.length > 0 && (
+          <div className="market-card-soul-tags">
+            {p.guidelines.slice(0, 3).map((g, idx) => <span key={idx} className="market-card-soul-tag" title={g}>{g}</span>)}
+          </div>
+        )}
+      </div>
+    );
+  }
+  if (item.type !== "group_template" || !p) return null;
+  const modelSummary = formatGroupTemplateModelSummary(p.model_summary, en);
+  const line = [
+    typeof p.member_count === "number" && p.member_count > 0 ? (en ? `${p.member_count} roles` : `${p.member_count} 个岗位`) : undefined,
+    modelSummary,
+    !modelSummary && p.patrol_enabled ? (en ? "Scheduled patrol" : "定时巡检") : undefined,
+  ].filter(Boolean).join(" · ");
+  if (!line) return null;
+  const groupAvatar = p.avatar && resolveAvatarSrc(p.avatar) ? p.avatar : undefined;
+  const text = <p className="market-card-composition" title={line}>{line}</p>;
+  return groupAvatar ? <div className="market-group-avatar-row"><AvatarBadge src={groupAvatar} name={item.name} size="s" tone="gold" />{text}</div> : text;
 }
 
 interface Props<T extends MarketCatalogRow> {
@@ -166,7 +172,7 @@ export function MarketCatalogList<T extends MarketCatalogRow>({
         </span>}</>,
       summary: item.summary,
       showCompactSummary,
-      composition: cardComposition?.(item, en) ?? renderSecretarySoulCard(item, en),
+      composition: cardComposition?.(item, en) ?? renderDefaultCardComposition(item, en),
       tags: [...new Set(cardTags)].filter(Boolean),
       badge: item.source === "official" ? (en ? "Official" : "官方") : (en ? "Community" : "社区"),
       metrics: [{ label: en ? "Maintainer" : "维护者", value: item.owner_github || item.source }],
