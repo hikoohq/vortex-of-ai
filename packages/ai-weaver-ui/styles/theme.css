@@ -49,6 +49,11 @@
   --sp-tone-waiting: #b07015;
   --sp-tone-ok: #2e7a47;
   --sp-tone-error: #b83b2e;
+  --sp-accent: var(--sp-gold);
+  --sp-accent-soft: var(--sp-tag-bg);
+  --sp-ok: var(--sp-tone-ok);
+  --sp-danger: var(--sp-tone-error);
+  --sp-tone-danger: var(--sp-tone-error);
   --sp-tone-idle-soft: #6e63561c;
   --sp-tone-info-soft: #2d707a1f;
   --sp-tone-working-soft: #3563ad21;
@@ -262,6 +267,11 @@
   --sp-tone-waiting: #e8ad4e;
   --sp-tone-ok: #74d39b;
   --sp-tone-error: #ff8b7b;
+  --sp-accent: var(--sp-gold);
+  --sp-accent-soft: var(--sp-tag-bg);
+  --sp-ok: var(--sp-tone-ok);
+  --sp-danger: var(--sp-tone-error);
+  --sp-tone-danger: var(--sp-tone-error);
   --sp-tone-idle-soft: rgba(141, 154, 196, .17);
   --sp-tone-info-soft: rgba(92, 200, 212, .16);
   --sp-tone-working-soft: rgba(130, 168, 255, .18);

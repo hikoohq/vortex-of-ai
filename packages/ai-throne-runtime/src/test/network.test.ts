@@ -4,9 +4,11 @@ import { createServer, request, type IncomingMessage } from "node:http";
 import { join } from "node:path";
 import { json, text } from "node:stream/consumers";
 import { test, type TestContext } from "node:test";
-import { PROXY_NODE_DIRECT, type NetworkEgressEndpoint, type NetworkRoutingConfig, type UserTagsStoreFile } from "@hikoo-core/ai-law-contracts";
+import { PROXY_NODE_DIRECT, type NetworkEgressEndpoint, type NetworkRoutingConfig, type UserTagsStoreFile,
+  type WorkspaceServicesRpc } from "@hikoo-core/ai-law-contracts";
 import { EgressProxyServer } from "@hikoo-core/ai-tide-core/net";
-import { readSessionIndex, readUserTagsFile, readWorkspaceFile, writeNetworkRoutingConfig, writeResource, writeWorkspaceFile } from "@hikoo-core/ai-scroll-spec";
+import { createWorkspace, readSessionIndex, readUserTagsFile, readWorkspaceFile, writeNetworkRoutingConfig, writeResource,
+  writeWorkspaceFile } from "@hikoo-core/ai-scroll-spec";
 import { listenLoopback } from "./daemon-fixture.js";
 import { setupSessions, owner } from "./session-fixture.js";
 
@@ -95,6 +97,22 @@ test("a resumed workspace scope uses live port approvals and shares the proxy de
   assert.deepEqual(await through(endpoint(), upstreamUrl), ["policy", "/", null]);
   assert.equal((await proxyDecision(endpoint(), upstreamUrl, true)).status, 200);
   await f.core("workspace.ports.release", { workspaceId: "project", serviceId: "fixture" });
+  const otherRoot = join(f.workspace, "other-workspace");
+  await mkdir(otherRoot);
+  await createWorkspace(f.home, { id: "other", name: "Other", rootPath: otherRoot, repos: [] });
+  await f.core("workspace.ports.register", { workspaceId: "other", serviceId: "fixture", port: Number(port) });
+  for (const connect of [false, true])
+    assert.deepEqual(await proxyDecision(endpoint(), upstreamUrl, connect), { status: 403, denial: "local-port-restricted" });
+  const managed = { workspaceId: "project", serviceId: "web" };
+  await f.core("workspace.services.save", { workspaceId: managed.workspaceId, services: [{ id: managed.serviceId, name: "Web",
+    command: [process.execPath, "-e",
+      'require("node:http").createServer((_req, res) => res.end(JSON.stringify("managed"))).listen(+process.env.PORT, "127.0.0.1")'],
+  }] });
+  const { lease } = await f.core<WorkspaceServicesRpc["workspace.services.start"]["result"]>("workspace.services.start", managed);
+  assert.equal(await through(endpoint(), lease.url), "managed");
+  assert.equal((await proxyDecision(endpoint(), lease.url, true)).status, 200);
+  await f.core("workspace.services.stop", managed);
+  assert.deepEqual(await proxyDecision(endpoint(), lease.url), { status: 403, denial: "local-port-restricted" });
   await f.call("harness.closeSession", { sessionId: open.id });
   const resumed = await f.call<{ id: string }>("sessions.resume", { recordId: open.recordId });
   assert.deepEqual(await proxyDecision(endpoint(), upstreamUrl), { status: 403, denial: "local-port-restricted" });

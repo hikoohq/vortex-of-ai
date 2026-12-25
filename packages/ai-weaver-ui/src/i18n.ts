@@ -30,6 +30,7 @@ export const DEFAULT_MESSAGES: MessageBundle = {
   "shared.list.listDetails": { "zh-CN": "列表与详情", en: "List and details" },
   "shared.list.list": { "zh-CN": "列表", en: "List" },
   "shared.list.details": { "zh-CN": "详情", en: "Details" },
+  "shared.list.collapseList": { "zh-CN": "收起列表", en: "Collapse list" },
   "shared.list.expandDetail": { "zh-CN": "展开详情", en: "Expand details" },
   "shared.list.expandList": { "zh-CN": "展开列表", en: "Expand list" },
   "shared.list.expandListTip": { "zh-CN": "展开列表 · 高级搜索", en: "Expand list · Advanced search" },

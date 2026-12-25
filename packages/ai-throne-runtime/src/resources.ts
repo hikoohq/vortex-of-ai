@@ -100,7 +100,7 @@ import { identityMethods } from "./identities-service.js";
 import { CatalogCache } from "./catalog-cache.js";
 import { assertCorePolicy, canConfirmHarness, type CoreAuthority, type CoreMethod, type CORE_BASE_POLICY } from "./core-policy.js";
 import { TerminalService, type TerminalServices } from "./terminal-service.js";
-import { isSuccessfulQuotaRead, QuotaStore, storedQuotaScope } from "./quota-store.js";
+import { isActiveRuntimeQuotaCooldown, isSuccessfulQuotaRead, QuotaStore, storedQuotaScope } from "./quota-store.js";
 import { QuotaConsumptionStore } from "./quota-consumption-store.js";
 import { normalizeTurnUsage, projectRuntimeUsage, TurnUsageStore } from "./turn-usage-store.js";
 import { UnifiedUsageService } from "./unified-usage.js";
@@ -385,7 +385,7 @@ export class OpenResources {
     }, undefined, (scope, scopeId, bucket) => {
       if (bucket === undefined) this.chase.clearSessionQuotaScope(scope, scopeId);
       const id = quotaScopeKey({ scope, id: scopeId, bucket });
-      for (const map of [this.quotaAutoBackoff, this.quotaAutoOnlineAt, this.quotaAutoPending, quotaSources]) {
+      for (const map of [this.quotaAutoBackoff, this.quotaAutoOnlineAt, quotaSources]) {
         map.delete(id);
         if (bucket === undefined) for (const key of map.keys()) if (key.startsWith(id + ":")) map.delete(key);
       }
@@ -564,7 +564,7 @@ export class OpenResources {
       },
     };
     this.gatewayAuth = new GatewayAuthManager({ home, vault, adapterFor: services.adapterFor, ...services.gatewayAuth });
-    this.platformAccount = new PlatformAccountGateway({ home, vault, ...services.platformAccount });
+    this.platformAccount = new PlatformAccountGateway({ home, vault, ...services.platformAccount, proxyFor: url => this.network.downloadProxy(url) });
     this.hostText = new HostTextService({
       home,
       vault,
@@ -661,6 +661,7 @@ export class OpenResources {
     if (!enabled) {
       clearInterval(this.quotaPollTimer);
       this.quotaPollTimer = undefined;
+      this.quotaAutoPending.clear();
       for (const resume of this.quotaAutoWaiting.splice(0)) resume(false);
     } else if (this.quotaPollingReady && !this.quotaPollTimer && !this.closing) {
       this.quotaPollTimer = setInterval(() => this.pollQuota()
@@ -1230,6 +1231,7 @@ export class OpenResources {
       const provider = gatewayProvider?.();
       if (!provider || !leasePlugin) return [];
       const { resources } = await this.catalog.read(["gateway"]);
+      if (!resources.some(gateway => gateway.kind === "gateway" && !isExternalGateway(gateway))) return [];
       const externalIds = new Set(resources.flatMap(gateway => gateway.kind === "gateway" && isExternalGateway(gateway) ? [gateway.id] : []));
       if (scopeId && externalIds.has(scopeId)) return [];
       lease = await leasePlugin(provider);
@@ -1257,7 +1259,6 @@ export class OpenResources {
 
   private async refreshQuota(scope: StoredQuotaScope, scopeId: string, bucket?: string, auto = false): Promise<QuotaGetResult> {
     if (this.closing) return { snapshot: null };
-    if (auto && !this.quotaAutoRefresh) return { snapshot: await this.cachedQuota(scope, scopeId, bucket) };
     await this.adaptersReady?.();
     let account: HarnessAccountRecord | undefined;
     if (scope === "account") {
@@ -1275,22 +1276,21 @@ export class OpenResources {
       }
     }
     const target = await this.quotaTarget(scope, scopeId, account);
-    const expectedFingerprint = await this.syncQuotaFingerprint(target.scope, target.scopeId);
-    if (auto && expectedFingerprint === null) return { snapshot: null };
     const input = { ...target, bucket, auto };
-    const { snapshot } = await (auto ? this.refreshAutomaticQuota(input, expectedFingerprint ?? undefined)
-      : this.refreshStoredQuota(input, expectedFingerprint, account));
+    const { snapshot } = await (auto ? this.refreshAutomaticQuota(input)
+      : this.refreshStoredQuota(input, await this.syncQuotaFingerprint(target.scope, target.scopeId), account));
     return { snapshot: snapshot && projectQuotaScope(snapshot, scope, scopeId) };
   }
 
-  private async refreshAutomaticQuota(input: StoredQuotaInput, expectedFingerprint?: string): Promise<QuotaGetResult> {
+  private async refreshAutomaticQuota(input: StoredQuotaInput): Promise<QuotaGetResult> {
     const { scope, scopeId, bucket } = input;
     const id = quotaScopeKey({ scope, id: scopeId, bucket });
+    const activeFingerprint = () => this.quota.getActiveFingerprint(scope, scopeId);
     const cached = (): QuotaGetResult => {
       const snapshot = this.quota.get(scope, scopeId, bucket);
-      return { snapshot: snapshot?.accountFingerprint === expectedFingerprint ? snapshot : null };
+      return { snapshot: snapshot?.accountFingerprint === activeFingerprint() ? snapshot : null };
     };
-    if (this.closing || this.quotaAutoPending.has(id) || this.quota.hasInFlight(scope, scopeId, bucket)) return cached();
+    if (this.closing || !this.quotaAutoRefresh || this.quotaAutoPending.has(id) || this.quota.hasInFlight(scope, scopeId, bucket)) return cached();
     const account = scope === "account" ? await this.harnessAccounts.findRecord(scopeId) : undefined;
     if (scope === "account" && (!account || account.enabled === false || account.lastAuthState === "logged-out")) return cached();
     const harness = scope === "harness" ? (await this.catalog.read(["harness"])).resources
@@ -1300,41 +1300,49 @@ export class OpenResources {
     if (!adapter?.readQuotaOffline || (bucket && (scope !== "harness" || adapter.capabilities.quotaBuckets !== "model-family"))) return cached();
     const mode = adapter.capabilities.quotaMode;
     const ttl = mode === "manual-online" ? QUOTA_AUTO_REFRESH_ONLINE_MS : QUOTA_AUTO_REFRESH_OFFLINE_MS;
-    const canRefresh = () => {
+    const canRefresh = (fingerprint: string | null | undefined) => {
       const now = Date.now();
       if (this.closing || !this.quotaAutoRefresh || this.quota.hasInFlight(scope, scopeId, bucket) ||
           now < (this.quotaAutoBackoff.get(id)?.untilMs ?? -Infinity)) return false;
+      if (fingerprint === null || (fingerprint === undefined && adapter.readAccountFingerprint)) return true;
       // Read reset times before the store projects elapsed windows for callers.
-      const snapshot = this.quota.getObservation(scope, scopeId, bucket, expectedFingerprint, now);
-      if (!snapshot || snapshot.accountFingerprint !== expectedFingerprint) return true;
+      const snapshot = this.quota.getObservation(scope, scopeId, bucket, fingerprint, now);
+      if (!snapshot || snapshot.accountFingerprint !== fingerprint) return true;
       if (snapshot.state === "unsupported" || snapshot.errorKind === "auth" || snapshot.errorKind === "retired") return false;
-      if (isRuntimeQuotaCooldown(snapshot)) return runtimeQuotaCooldownEndsAt(snapshot) <= now;
+      if (isRuntimeQuotaCooldown(snapshot)) return !isActiveRuntimeQuotaCooldown(snapshot, now);
       return Boolean(snapshot.stale || snapshot.errorKind || now - Date.parse(snapshot.checkedAt) >= ttl ||
         quotaCrossedReset(snapshot, now, mode !== "offline"));
     };
-    if (this.quotaAutoPending.has(id) || !canRefresh()) return cached();
+    if (this.quotaAutoPending.has(id) || !canRefresh(activeFingerprint())) return cached();
 
     const request = Symbol();
+    const generation = this.quota.scopeGeneration(scope, scopeId, bucket);
     this.quotaAutoPending.set(id, request);
+    const wantsRefresh = () => this.quotaAutoRefresh && this.quotaAutoPending.get(id) === request;
+    const current = () => wantsRefresh() && this.quota.scopeGeneration(scope, scopeId, bucket) === generation;
     try {
-      return await this.withAutomaticQuotaSlot(async queued => {
-        if (queued && (await this.syncQuotaFingerprint(scope, scopeId) !== expectedFingerprint ||
-            this.quotaAutoPending.get(id) !== request)) return { snapshot: null };
-        return canRefresh() ? this.refreshStoredQuota(input, expectedFingerprint) : cached();
+      return await this.withAutomaticQuotaSlot(async () => {
+        const before = activeFingerprint();
+        if (!current() || !canRefresh(before)) return cached();
+        const fingerprint = await this.syncQuotaFingerprint(scope, scopeId, { current });
+        if (fingerprint === null || fingerprint !== activeFingerprint() || !wantsRefresh() ||
+            (before === fingerprint && !current()) || !canRefresh(fingerprint)) return cached();
+        // A verified fingerprint change may have advanced this scope's generation.
+        return this.refreshStoredQuota(input, fingerprint, undefined, wantsRefresh);
       }) ?? cached();
     } finally {
       if (this.quotaAutoPending.get(id) === request) this.quotaAutoPending.delete(id);
     }
   }
 
-  private async withAutomaticQuotaSlot<T>(work: (queued: boolean) => Promise<T>): Promise<T | undefined> {
+  private async withAutomaticQuotaSlot<T>(work: () => Promise<T>): Promise<T | undefined> {
     if (this.closing || !this.quotaAutoRefresh) return;
     const queued = this.quotaAutoActive >= MAX_AUTO_QUOTA_CONCURRENCY;
     if (queued) {
       if (!await new Promise<boolean>(resume => this.quotaAutoWaiting.push(resume))) return;
     } else this.quotaAutoActive++;
     try {
-      if (!this.closing && this.quotaAutoRefresh) return await work(queued);
+      if (!this.closing && this.quotaAutoRefresh) return await work();
     } finally {
       const next = this.quotaAutoWaiting.shift();
       if (next) next(true);
@@ -1343,7 +1351,7 @@ export class OpenResources {
   }
 
   private async refreshStoredQuota(input: StoredQuotaInput, expectedFingerprint: string | null | undefined,
-    account?: HarnessAccountRecord): Promise<QuotaGetResult> {
+    account?: HarnessAccountRecord, wantsRefresh?: () => boolean): Promise<QuotaGetResult> {
     const { scope, scopeId, bucket, auto } = input;
     const id = quotaScopeKey({ scope, id: scopeId, bucket });
     const firstRead = !auto && expectedFingerprint === null;
@@ -1351,7 +1359,7 @@ export class OpenResources {
     let verifiedFirstRead = false;
     const result = await this.quota.refresh(scope, scopeId, async (ownsFlight, generation) => {
       const epoch = this.chase.quotaScopeEpoch(scope, scopeId);
-      const current = () => !this.closing && (!auto || this.quotaAutoRefresh) && ownsFlight() &&
+      const current = () => !this.closing && (!auto || wantsRefresh?.() === true) && ownsFlight() &&
         this.quota.scopeGeneration(scope, scopeId, bucket) === generation && this.chase.quotaScopeEpoch(scope, scopeId) === epoch;
       const read = this.readQuotaUpdate(input, { current, generation, expectedFingerprint });
       const update = auto ? await read.catch(() => null) : await read;

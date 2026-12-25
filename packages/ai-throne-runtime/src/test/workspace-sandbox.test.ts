@@ -12,8 +12,8 @@ import { PROXY_NODE_DIRECT, SANDBOX_EGRESS_MODES, SANDBOX_LOCAL_PORT_MODES, type
 import { ensureWorkspaceTmpLink, inspectWorkspaceTmpLink, probeWorkspaceSeatbelt, readGroup, removeStaleWorkspaceTmpLink, resolveWorkspaceExtraWritePaths,
   seatbeltExecutable, workspacePaths, workspaceTmpLinkPath, writeGroup, writeNetworkRoutingConfig, writeResource } from "@hikoo-core/ai-scroll-spec";
 import { isPathWithin } from "@hikoo-core/ai-tide-core";
-import { prepareHarnessEgress, seatbeltNetworkRules } from "../harness-egress.js";
-import { linuxSandboxNetwork } from "../harness-linux-sandbox.js";
+import { isolatedProxyEnvironment, prepareHarnessEgress, seatbeltNetworkRules } from "../harness-egress.js";
+import { linuxSandboxNetwork, prepareLinuxSandbox } from "../harness-linux-sandbox.js";
 import { isPlaywrightMcpServer, prepareWorkspaceSandbox, workspaceSandboxEnvKeys } from "../harness-workspace-sandbox.js";
 import type { NetworkService } from "../network-service.js";
 import { prepareTuiLaunch } from "../tui-launch.js";
@@ -134,6 +134,31 @@ test("native network profiles cover the 2 × 3 egress matrix and Linux socat deg
       if (local === "restricted") assert.doesNotMatch(rules, /allow network-outbound[^)]*localhost:\*/);
     }
   }
+});
+
+test("restricted Seatbelt and Linux launch environments send loopback traffic to the proxy", async t => {
+  const proxy = "http://127.0.0.1:5501";
+  for (const linux of [false, true]) {
+    const isolated = linux ? linuxSandboxNetwork("restricted", "proxy-routed", true).isolated : true;
+    assert.deepEqual(isolatedProxyEnvironment(proxy, "restricted", "proxy-routed", isolated, linux), {
+      NO_PROXY: "", no_proxy: "", PLAYWRIGHT_MCP_PROXY_SERVER: proxy,
+    });
+    assert.deepEqual(isolatedProxyEnvironment(proxy, "restricted", "proxy-routed", false, linux), {});
+    assert.deepEqual(isolatedProxyEnvironment(proxy, "all-local", "proxy-routed", false, linux), {});
+  }
+  const rules = seatbeltNetworkRules("restricted", "proxy-routed", [5501]);
+  assert.match(rules, /deny network-outbound \(remote ip "localhost:\*"\)/);
+  assert.match(rules, /allow network-outbound \(remote ip "localhost:5501"\)/);
+  const { base } = await fixture(t);
+  const linux = await prepareLinuxSandbox({
+    bwrap: "bwrap", socat: "socat", directory: base, allowedPorts: [],
+    network: linuxSandboxNetwork("restricted", "proxy-routed", true), quote: JSON.stringify,
+  });
+  try {
+    assert.ok(linux.args.includes("--unshare-net"));
+    const launch = await readFile(linux.args.at(-1)!, "utf8");
+    assert.match(launch, /exec "\$@"/);
+  } finally { await linux.release?.(); }
 });
 
 test("Seatbelt permits a secretary workspace under the real home and preserves full-machine and read-only boundaries", macOnly, async t => {

@@ -329,9 +329,13 @@ export function ListDetailLayout({
               data-tooltip={
                 desktopMode === "list"
                   ? tr("shared.list.restoreSplit", "恢复双栏")
-                  : tr("shared.list.expandDetail", "展开详情")
+                  : tr("shared.list.collapseList", "收起列表")
               }
-              aria-label={tr("shared.list.expandDetail", "展开详情")}
+              aria-label={
+                desktopMode === "list"
+                  ? tr("shared.list.restoreSplit", "恢复双栏")
+                  : tr("shared.list.collapseList", "收起列表")
+              }
               onClick={() => setDesktopMode(desktopMode === "list" ? "split" : "detail")}
             >
               <span className="sld-chevron" aria-hidden="true" />
@@ -344,7 +348,11 @@ export function ListDetailLayout({
                   ? tr("shared.list.restoreSplit", "恢复双栏")
                   : tr("shared.list.expandList", "展开列表")
               }
-              aria-label={tr("shared.list.expandList", "展开列表")}
+              aria-label={
+                desktopMode === "detail"
+                  ? tr("shared.list.restoreSplit", "恢复双栏")
+                  : tr("shared.list.expandList", "展开列表")
+              }
               onClick={() => setDesktopMode(desktopMode === "detail" ? "split" : "list")}
             >
               <span className="sld-chevron" aria-hidden="true" />

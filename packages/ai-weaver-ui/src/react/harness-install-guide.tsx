@@ -1,5 +1,9 @@
 import { useEffect, useRef, useState } from "react";
-import type { HarnessInstallGuide, UiBridge } from "@hikoo-core/ai-law-contracts";
+import {
+  resolveHarnessInstallGuide,
+  type HarnessInstallGuide,
+  type UiBridge,
+} from "@hikoo-core/ai-law-contracts";
 import { tr } from "../i18n.js";
 import { useUiBridge, useUiLocale } from "./bridge.js";
 import { Button } from "./controls.js";
@@ -103,7 +107,7 @@ export function HarnessInstallGuideCard({
   onRescan,
   rescanning = false,
 }: HarnessInstallGuideCardProps) {
-  useUiLocale();
+  const locale = useUiLocale();
   const bridge = useUiBridge();
   const [copied, setCopied] = useState(false);
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -115,9 +119,10 @@ export function HarnessInstallGuideCard({
     [],
   );
 
-  const safeUrl = isSafeHttpsUrl(guide.downloadUrl) ? guide.downloadUrl.trim() : null;
-  const command = guide.installCommand?.trim() || "";
-  const steps = guide.steps.map((s) => s.trim()).filter(Boolean);
+  const localizedGuide = resolveHarnessInstallGuide(guide, locale);
+  const safeUrl = isSafeHttpsUrl(localizedGuide.downloadUrl) ? localizedGuide.downloadUrl.trim() : null;
+  const command = localizedGuide.installCommand?.trim() || "";
+  const steps = localizedGuide.steps.map((s) => s.trim()).filter(Boolean);
 
   const handleCopy = async () => {
     if (!command) return;
@@ -149,7 +154,7 @@ export function HarnessInstallGuideCard({
             </span>
           )}
         </div>
-        <p className="sp-install-card-summary">{guide.summary}</p>
+        <p className="sp-install-card-summary">{localizedGuide.summary}</p>
       </div>
 
       {command && (
@@ -214,7 +219,7 @@ export function HarnessUninstalledGuideList({
   discovering = false,
   onRescan,
 }: HarnessUninstalledGuideListProps) {
-  useUiLocale();
+  const locale = useUiLocale();
   const bridge = useUiBridge();
   const [expandedIds, setExpandedIds] = useState<ReadonlySet<string>>(() =>
     focusTargetId ? new Set([focusTargetId]) : new Set(),
@@ -264,7 +269,7 @@ export function HarnessUninstalledGuideList({
   return (
     <div className="sp-install-guide-list" data-uninstalled-guides="">
       {items.map((adapter) => {
-        const guide = adapter.installGuide!;
+        const guide = resolveHarnessInstallGuide(adapter.installGuide!, locale);
         const expanded = expandedIds.has(adapter.targetId);
         const safeUrl = isSafeHttpsUrl(guide.downloadUrl) ? guide.downloadUrl.trim() : null;
         const command = guide.installCommand?.trim() || "";

@@ -1,5 +1,5 @@
 import type { ChildProcess } from "node:child_process";
-import { realpath } from "node:fs/promises";
+import { readFile, realpath } from "node:fs/promises";
 import { request as httpRequest } from "node:http";
 import { request as httpsRequest } from "node:https";
 import type { Readable } from "node:stream";
@@ -13,7 +13,8 @@ import {
   inspectWorkspacePath, isReservedWorkspaceServiceEnvKey, readWorkspaceFile, validateWorkspacePortRange,
   validateWorkspaceServices, validateWorkspaceServiceUrl, verifyWorkspacePath, writeWorkspaceFile, type WorkspaceFile,
 } from "@hikoo-core/ai-scroll-spec";
-import { ensureMacLoginShellPath, KeyedSerialQueue, parseWithSchema, hikooIdSchema, spawnOwned, stopOwned, z } from "@hikoo-core/ai-tide-core";
+import { ensureMacLoginShellPath, isProcessAlive, isProcessGroupAlive, KeyedSerialQueue, parseWithSchema, hikooIdSchema, runProcess, spawnOwned,
+  stopOwned, stopOwnedPid, z } from "@hikoo-core/ai-tide-core";
 import { portListeningHost, PortRegistry, workspacePortNumber, workspacePortPid, workspacePortProtocol, type LoopbackHost } from "./port-registry.js";
 import { registeredWorkspace } from "./session-records.js";
 
@@ -93,11 +94,57 @@ interface SupervisorOptions {
   openDataChanged?(event: { kind: "workspace"; id: string }): void;
   healthTimeoutMs?: number;
   slowStartMs?: number;
+  managedProcessStartedAt?: typeof managedProcessStartedAt;
 }
 
 const serviceKey = ({ workspaceId, serviceId }: ServiceRef) => workspaceId + "\0" + serviceId;
 const running = (run: ServiceRun) => run.snapshot.status === "starting" || run.snapshot.status === "ready";
 const message = (error: unknown) => error instanceof Error ? error.message : String(error);
+
+const processColumns = "pid=,uid=,pgid=,state=,lstart=";
+const processRow = (line: string) => /^\s*(\d+)\s+(\d+)\s+(\d+)\s+(\S+)\s+(.+)\s*$/.exec(line);
+const processInspection = () => ({ env: { ...process.env, LC_ALL: "C", TZ: "UTC" }, timeoutMs: 2_000 });
+
+async function managedProcessStartedAt(pid: number, pgid: number | undefined): Promise<number | undefined> {
+  if (process.platform === "win32") {
+    const result = await runProcess("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", [
+      "$ErrorActionPreference = 'Stop'",
+      "$p = Get-CimInstance -ClassName Win32_Process -Filter 'ProcessId = " + pid + "'",
+      "if ($null -eq $p) { exit }",
+      "$owner = Invoke-CimMethod -InputObject $p -MethodName GetOwnerSid",
+      "$me = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value",
+      "if ($owner.ReturnValue -eq 0 -and $owner.Sid -eq $me) { ([DateTimeOffset]$p.CreationDate).ToUnixTimeMilliseconds() }",
+    ].join("; ")], { timeoutMs: 3_000 });
+    if (result.code !== 0) throw new Error("Could not inspect the managed process owner.");
+    const value = result.stdout.trim();
+    return /^\d+$/.test(value) ? Number(value) : undefined;
+  }
+  const result = await runProcess("/bin/ps", ["-p", String(pid), "-o", processColumns], processInspection());
+  if (result.code === 1 && !result.stdout.trim() && !result.stderr.trim()) return;
+  if (result.code !== 0) throw new Error("Could not inspect the managed process owner.");
+  const row = processRow(result.stdout.trim());
+  if (row && Number(row[1]) === pid && Number(row[2]) === process.getuid?.() && Number(row[3]) === pgid && !row[4].startsWith("Z"))
+    return Date.parse(row[5].trim() + " UTC");
+}
+
+async function isManagedOrphanGroup(lease: WorkspacePortLease, pgid: number, earliestStart: number): Promise<boolean> {
+  const result = await runProcess("/bin/ps", ["-ax", "-o", processColumns], processInspection());
+  if (result.code !== 0 || result.stdoutTruncated) throw new Error("Could not inspect the managed process group.");
+  const group = result.stdout.split("\n").map(processRow)
+    .filter((row): row is RegExpExecArray => row !== null && Number(row[3]) === pgid && !row[4].startsWith("Z"));
+  // A live leader must match the original spawn window. Only use inherited service identity for leaderless groups.
+  if (!group.length || group.some(row => Number(row[1]) === pgid || Number(row[2]) !== process.getuid?.())) return false;
+  const markers = ["HIKOO_WORKSPACE_ID=" + lease.workspaceId, "HIKOO_SERVICE_ID=" + lease.serviceId];
+  for (const row of group) {
+    const [, member, , , , started] = row;
+    if (!(Date.parse(started.trim() + " UTC") >= earliestStart)) continue;
+    const env = process.platform === "linux"
+      ? (await readFile("/proc/" + member + "/environ", "utf8").catch(() => "")).split("\0")
+      : (await runProcess("/bin/ps", ["eww", "-p", member, "-o", "command="], processInspection())).stdout.split(/\s+/);
+    if (markers.every(marker => env.includes(marker))) return true;
+  }
+  return false;
+}
 
 function workspaceNotFound(workspaceId: string) {
   return notFound("Workspace not found or its registration does not match the workspace file.", {
@@ -178,7 +225,29 @@ export class WorkspaceServiceSupervisor {
     });
   }
 
-  recover(): Promise<void> { return this.ports.gc(); }
+  recover(): Promise<void> {
+    return this.ports.recoverManaged(async lease => {
+      const { pid, pgid, allocatedAt, updatedAt } = lease;
+      if (!pid) return true;
+      const pidAlive = isProcessAlive(pid), groupAlive = pgid !== undefined && isProcessGroupAlive(pgid);
+      if (!pidAlive && !groupAlive) return true;
+      if (pid === process.pid || (process.platform !== "win32" && pgid !== pid)) return false;
+      try {
+        // POSIX ps reports whole seconds. The recorded process must start inside its lease's spawn window.
+        const allocated = Date.parse(allocatedAt);
+        const earliestStart = process.platform === "win32" ? allocated : Math.floor(allocated / 1_000) * 1_000;
+        const startedAt = pidAlive ? await (this.options.managedProcessStartedAt ?? managedProcessStartedAt)(pid, pgid) : undefined;
+        if (startedAt === undefined || !Number.isFinite(startedAt)) {
+          if (pgid === undefined || !isProcessGroupAlive(pgid)) return !isProcessAlive(pid);
+          if (!await isManagedOrphanGroup(lease, pgid, earliestStart)) return false;
+        } else if (startedAt < earliestStart || startedAt > Date.parse(updatedAt)) return true;
+        return stopOwnedPid(pid, { pgid, graceMs: 2_000 });
+      } catch (error) {
+        this.backgroundError(error);
+        return false;
+      }
+    });
+  }
 
   listPorts(workspaceId?: string): Promise<WorkspacePortLease[]> { return this.ports.list(workspaceId); }
 

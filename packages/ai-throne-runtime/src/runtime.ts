@@ -351,7 +351,7 @@ export class ThroneRuntime {
         !entry.baseDir || !manifest.entry?.module || manifest.activation === "eager" ||
         entry.users || entry.hostCalls) return;
     const timeout = manifest.kind === "harness-adapter"
-      ? this.options.adapterIdleTimeoutMs ?? 60_000 : this.options.idleTimeoutMs ?? 180_000;
+      ? this.options.adapterIdleTimeoutMs ?? 150_000 : this.options.idleTimeoutMs ?? 180_000;
     if (!(timeout > 0)) return;
     const timer = setTimeout(() => {
       void entry.lifecycle.run(async () => {

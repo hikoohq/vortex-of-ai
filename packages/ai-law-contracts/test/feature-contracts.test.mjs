@@ -5,7 +5,7 @@ import {
   SHELL_BOOKMARK_PAGE_IDS, TERMINAL_HOST_EVENTS, classifyHarnessInstallSource, disambiguateHarnessInstallations, formatContextWindowTokens,
   formatHarnessInstallName, isEvaluationFeatureEnabled, isHistorianFeatureEnabled, mergeHarnessCapabilities, nameDiscoveredHarnessInstallations,
   isPeriodicQuotaWindow, isValidQuotaBucket, normalizeModelFamilyBucket, projectExpiredPeriodicWindow, projectQuotaSnapshot,
-  quotaAlertDedupKey, quotaScopeKey, registeredHarnessDisplayNames, resolveModelContextWindow, resolveSystemLocale,
+  quotaAlertDedupKey, quotaScopeKey, registeredHarnessDisplayNames, resolveHarnessInstallGuide, resolveModelContextWindow, resolveSystemLocale,
   sanitizeUiPreferences, uiPreferencesEqual, validateAdapterInfo,
 } from "@hikoo-core/ai-law-contracts";
 
@@ -221,6 +221,26 @@ test("quota scope and alert keys keep the shared format and distinguish model bu
   assert.equal(quotaAlertDedupKey({ ...alert, bucket: "claude" }), "harness:local:claude:balance:2026-01-01:exhausted");
   assert.equal(isValidQuotaBucket("custom-v2_1"), true);
   assert.equal(isValidQuotaBucket("harness:other"), false);
+});
+
+test("adapter install guides preserve legacy strings and validate optional English translations", () => {
+  const adapter = { targetId: "fixture-cli", displayName: "Fixture CLI", cliVersionRange: "*", kind: "cli",
+    loginSharing: "relogin", capabilities: { detect: true } };
+  const legacy = { summary: "安装工具", downloadUrl: "https://example.test/download", steps: ["登录账户"] };
+  const parse = installGuide => validateAdapterInfo({ ...adapter, installGuide }).installGuide;
+  assert.deepEqual(parse(legacy), legacy);
+  const translated = { ...legacy, summaryEn: "Install the tool", stepsEn: ["Sign in"] };
+  assert.deepEqual(parse(translated), translated);
+  assert.deepEqual(resolveHarnessInstallGuide(legacy, "en"), legacy);
+  assert.deepEqual(resolveHarnessInstallGuide(translated, "zh-CN"), translated);
+  assert.deepEqual(resolveHarnessInstallGuide(translated, "en-US"),
+    { ...translated, summary: translated.summaryEn, steps: translated.stepsEn });
+  assert.deepEqual(resolveHarnessInstallGuide({ ...legacy, stepsEn: translated.stepsEn }, "en").steps, translated.stepsEn);
+  assert.equal(resolveHarnessInstallGuide({ ...legacy, summaryEn: translated.summaryEn }, "en").steps, legacy.steps);
+  for (const invalid of [{ summaryEn: "en\nline" }, { summaryEn: "a".repeat(201) }, { stepsEn: [] },
+    { stepsEn: ["one", "two", "three", "four", "five"] }, { stepsEn: ["bad\nline"] }]) {
+    assert.throws(() => parse({ ...legacy, ...invalid }), { code: "INVALID_ARGUMENT" });
+  }
 });
 
 test("adapter info accepts a declared quota bucket mode and legacy metadata", () => {

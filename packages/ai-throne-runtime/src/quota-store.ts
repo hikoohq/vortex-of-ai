@@ -81,12 +81,25 @@ function sanitize(input: unknown, windowTimes: WeakMap<QuotaWindow, string>, res
 
 type StoredQuotaSnapshot = NonNullable<ReturnType<typeof sanitize>>;
 
+export function isActiveRuntimeQuotaCooldown(snapshot: UnifiedQuotaSnapshot, now: number): boolean {
+  return isRuntimeQuotaCooldown(snapshot) && (runtimeQuotaCooldownEndsAt(snapshot) > now ||
+    snapshot.windows?.some(window => window.bucket !== undefined && window.resetsAt !== undefined &&
+      Date.parse(window.resetsAt) > now && classifyQuotaState({ windows: [window] }) === "exhausted") === true);
+}
+
 function canReplaceObservation(previous: StoredQuotaSnapshot | undefined, report: StoredQuotaSnapshot): boolean {
   if (!previous) return true;
   if (Date.parse(previous.checkedAt) > Date.parse(report.checkedAt)) return false;
   const inconclusive = report.errorKind || report.stale || report.state === "unknown" || report.state === "unsupported";
   return !(inconclusive && previous.accountFingerprint === report.accountFingerprint &&
-    isRuntimeQuotaCooldown(previous) && runtimeQuotaCooldownEndsAt(previous) > Date.now());
+    isActiveRuntimeQuotaCooldown(previous, Date.now()));
+}
+
+function updatedBucket(update: HarnessQuotaUpdate): string | null | undefined {
+  if (update.updatedWindowBucket !== undefined) return update.updatedWindowBucket;
+  if (update.source !== "runtime-error" || !Array.isArray(update.windows)) return;
+  const bucket = update.windows[0]?.bucket;
+  if (bucket && update.windows.every(window => window?.bucket === bucket)) return bucket;
 }
 
 function mergeWindowUpdate(
@@ -101,16 +114,21 @@ function mergeWindowUpdate(
     if (carried !== window) windowTimes.set(carried, sampledAt);
     return [carried];
   }) ?? [];
-  const { windows: updated = [], resetsAt: _reset, paidCreditsFallback: _fallback, message, ...next } = snapshot;
+  const { windows: updated = [], resetsAt: reportedReset, paidCreditsFallback: _fallback, message, ...next } = snapshot;
   const windows = updatedBucket === null ? [...updated, ...retained] : [...retained, ...updated];
   const credits = updatedBucket === null ? snapshot : previous;
   const merged = { ...next, windows, remaining: credits.remaining, limit: credits.limit, unit: credits.unit,
     paidCreditsAvailable: credits.paidCreditsAvailable };
   const paidCreditsFallback = canUsePaidQuotaFallback(merged);
-  const primaryKey = primaryQuotaWindowKey({ windows });
-  const resetsAt = windows.find(window => window.key === primaryKey)?.resetsAt ?? windows.flatMap(window => window.resetsAt ?? []).sort()[0];
-  return { ...merged, state: paidCreditsFallback ? "low" : classifyQuotaState(merged), ...(resetsAt && { resetsAt }),
-    ...(paidCreditsFallback && { paidCreditsFallback: true, message: message ?? previous.message }) };
+  const runtimeCooldown = isRuntimeQuotaCooldown(snapshot);
+  const resetWindows = runtimeCooldown ? updated : windows;
+  const primaryKey = primaryQuotaWindowKey({ windows: resetWindows });
+  const windowReset = resetWindows.find(window => window.key === primaryKey)?.resetsAt ??
+    resetWindows.flatMap(window => window.resetsAt ?? []).sort()[0];
+  const resetsAt = runtimeCooldown ? reportedReset ?? windowReset : windowReset;
+  const state = runtimeCooldown ? snapshot.state : paidCreditsFallback ? "low" : classifyQuotaState(merged);
+  return { ...merged, state, ...(resetsAt && { resetsAt }),
+    ...(paidCreditsFallback ? { paidCreditsFallback: true, message: message ?? previous.message } : message ? { message } : {}) };
 }
 
 export function isSuccessfulQuotaRead(snapshot?: HarnessQuotaUpdate | null): boolean {
@@ -187,7 +205,7 @@ export class QuotaStore {
     if (!this.acceptsFingerprint(scope, scopeId, update.accountFingerprint) || !this.isAfterInvalidation(scope, scopeId, update)) return;
     const id = key(scope, scopeId, bucket), pending = this.flights.get(id);
     if (pending?.started || (pending?.observation &&
-      (update.updatedWindowBucket !== undefined || pending.observation.updatedWindowBucket !== undefined))) {
+      (updatedBucket(update) !== undefined || updatedBucket(pending.observation) !== undefined))) {
       if (!pending.started && pending.observation) {
         const queued = pending.observation;
         pending.observation = undefined;
@@ -268,7 +286,7 @@ export class QuotaStore {
   }
 
   record(scope: Scope, scopeId: string, update: HarnessQuotaUpdate, options?: { forceEmit?: boolean }): UnifiedQuotaSnapshot | null {
-    const { updatedWindowBucket } = update;
+    const updatedWindowBucket = updatedBucket(update);
     if (updatedWindowBucket != null && !isValidQuotaBucket(updatedWindowBucket)) return null;
     const report = sanitize({ ...update, scope, scopeId }, this.windowTimes);
     if (!report || !this.acceptsFingerprint(scope, scopeId, report.accountFingerprint) || !this.isAfterInvalidation(scope, scopeId, report)) return null;
@@ -276,9 +294,9 @@ export class QuotaStore {
     const id = key(scope, scopeId, bucket);
     const previous = this.latestObservation(id);
     if (!canReplaceObservation(previous, report)) return this.get(scope, scopeId, bucket);
-    const base = this.items.get(id);
+    const base = previous?.windows?.length ? previous : this.items.get(id);
     const snapshot = updatedWindowBucket !== undefined && base && base.accountFingerprint === report.accountFingerprint &&
-      !base.errorKind && !base.stale && !isRuntimeQuotaCooldown(base)
+      !base.errorKind && !base.stale
       ? mergeWindowUpdate(report, base, updatedWindowBucket, this.now(), this.windowTimes) : report;
     if (previous && isDeepStrictEqual(previous, snapshot)) {
       const emitted = this.lastEmittedSnapshot.get(id);
@@ -348,10 +366,14 @@ export class QuotaStore {
   }
 
   private acceptsFingerprint(scope: Scope, scopeId: string, observed?: string, expected?: string): boolean {
-    const active = this.activeFingerprints.get(key(scope, scopeId));
+    const active = this.getActiveFingerprint(scope, scopeId);
     return (observed === undefined || isValidAccountFingerprint(observed)) &&
       (active === undefined || (active !== null && observed === active)) &&
       (expected === undefined || observed === expected);
+  }
+
+  getActiveFingerprint(scope: Scope, scopeId: string): string | null | undefined {
+    return this.activeFingerprints.get(key(scope, scopeId));
   }
 
   isAfterInvalidation(scope: Scope, scopeId: string, sample: Pick<HarnessQuotaUpdate, "checkedAt" | "accountFingerprint">): boolean {
@@ -379,7 +401,7 @@ export class QuotaStore {
   getObservation(scope: Scope, scopeId: string, bucket?: string, expectedFingerprint?: string, now = Date.now()): UnifiedQuotaSnapshot | null {
     const id = key(scope, scopeId, bucket);
     const cooldown = this.runtimeCooldowns.get(id);
-    const snapshot = cooldown && runtimeQuotaCooldownEndsAt(cooldown) > now ? cooldown : this.items.get(id);
+    const snapshot = cooldown && isActiveRuntimeQuotaCooldown(cooldown, now) ? cooldown : this.items.get(id);
     return snapshot && this.acceptsFingerprint(scope, scopeId, snapshot.accountFingerprint, expectedFingerprint) ? snapshot : null;
   }
 

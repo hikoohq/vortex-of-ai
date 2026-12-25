@@ -1,5 +1,5 @@
 import * as assert from "node:assert/strict";
-import { access, mkdtemp, readFile, rename, rm, symlink, utimes, writeFile } from "node:fs/promises";
+import { access, mkdtemp, readFile, rename, rm, symlink, unlink, utimes, writeFile } from "node:fs/promises";
 import { createServer } from "node:net";
 import { once } from "node:events";
 import { tmpdir } from "node:os";
@@ -351,4 +351,25 @@ test("full tray shutdown sends daemon.shutdown, runs bootout, surfaces stopManag
   });
   assert.equal(failed.shutdownError, "ipc closed");
   assert.equal(failed.stopManagedError, "launchctl bootout failed");
+});
+
+test("tray shutdown waits for the live daemon lock to be released before stopping its manager", async t => {
+  const dir = await mkdtemp(join(tmpdir(), "daemon-shutdown-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const lockFile = join(dir, "daemon.lock");
+  await writeFile(lockFile, JSON.stringify({ pid: process.pid, token: "a".repeat(32) }));
+  let closed!: () => void;
+  const closing = new Promise<void>(resolve => { closed = resolve; });
+  const stopManagedService = t.mock.fn(async () => true);
+  const options = {
+    lockFile,
+    stopManagedService,
+    client: { request: async <T>() => true as T, close: closed },
+  };
+  const stopped = shutdownDaemonAndManagedService(options);
+  await closing;
+  assert.equal(stopManagedService.mock.callCount(), 0);
+  await unlink(lockFile);
+  assert.deepEqual(await stopped, {});
+  assert.equal(stopManagedService.mock.callCount(), 1);
 });
