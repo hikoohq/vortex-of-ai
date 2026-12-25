@@ -379,6 +379,12 @@ const ZH_DETAIL_MESSAGES: Readonly<Record<string, DetailMessageEntry>> = {
     "该运行环境已关闭远程读取明文密钥策略。如需查看明文，请在目标运行环境本机开启「允许已配对远程端查看明文密钥」。",
   MOBILE_DEVICE_REVOKED:
     "此操作端已被目标运行环境解除绑定，请重新扫码或粘贴配对码。",
+  MOBILE_GATEWAY_DISABLED:
+    "本机尚未开启远程接入总开关，无法建立反向授权。请先前往「设置 → 远程接入」开启后再试。",
+  REMOTE_MUTUAL_NOT_OFFERED:
+    "该配对码仅授予单向访问权限，未允许反向授权。如需双向互连，请让对方勾选允许双向互连后重新生成配对码。",
+  REMOTE_MUTUAL_SELF_PAIR:
+    "不能与当前本机运行环境进行自我配对，请粘贴另一台设备的配对码。",
   DAEMON_DISCOVERY_INVALID:
     "Hikoo 后台服务的本地运行文件已损坏（可能是上次异常退出导致）。请重新打开 Hikoo 尝试自动恢复；如仍失败，请彻底退出后重试。",
   DAEMON_START_FAILED:
@@ -623,6 +629,12 @@ const EN_DETAIL_MESSAGES: Readonly<Record<string, DetailMessageEntry>> = {
     "Plaintext secret reading is disabled for remote clients on this runtime node. Enable it locally on the runtime node if needed.",
   MOBILE_DEVICE_REVOKED:
     "This client was unbound by the target runtime node. Pair again to reconnect.",
+  MOBILE_GATEWAY_DISABLED:
+    "Remote access is disabled on this local machine, so reverse mutual pairing cannot be established. Enable it in Settings → Remote Access first.",
+  REMOTE_MUTUAL_NOT_OFFERED:
+    "This pairing code only grants one-way access and does not allow reverse pairing. Ask the peer to enable mutual pairing and generate a new code.",
+  REMOTE_MUTUAL_SELF_PAIR:
+    "Cannot pair a runtime node with itself. Paste a pairing code from another device.",
   DAEMON_DISCOVERY_INVALID:
     "Hikoo's local background service state file is corrupted (likely from an unexpected exit). Reopen Hikoo to recover automatically, or quit completely and try again.",
   DAEMON_START_FAILED:

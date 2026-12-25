@@ -8,6 +8,7 @@ import {
   type BusySendMode,
   type EvaluationFeatureMode,
   type ShellBookmarkPageId,
+  type ShellRuntimeState,
   type UiPreferences,
 } from "@hikoo-core/ai-law-contracts";
 import { tr } from "@hikoo-core/ai-weaver-ui";
@@ -53,6 +54,7 @@ import {
   type CredentialsFocusRequest,
 } from "./CredentialsSettingsTab.js";
 import { RemoteSettingsTab } from "./RemoteSettingsTab.js";
+import { SingleNodeScopeBar } from "./RuntimeSwitcherControl.js";
 import { formatUpdateFailureReason, parseReleaseNotesBlocks } from "./update-ui-helpers.js";
 
 export type { CredentialsFocusRequest };
@@ -262,6 +264,7 @@ export interface SettingsViewProps {
   systemUpdatesFocusRequest?: SystemUpdatesFocusRequest | null;
   onReturnFromHarnessScan?: (targetPageId: ShellBookmarkPageId, selectedHarnessId?: string) => void;
   evaluationMode?: EvaluationFeatureMode;
+  runtimeState?: ShellRuntimeState | null;
 }
 
 function GeneralSettingsTab({
@@ -1640,6 +1643,7 @@ export function SettingsView({
   systemUpdatesFocusRequest,
   onReturnFromHarnessScan,
   evaluationMode = EVALUATION_FEATURE_MODE,
+  runtimeState = null,
 }: SettingsViewProps) {
   useUiLocale();
   const [networkHasError, setNetworkHasError] = useState(false);
@@ -1732,13 +1736,16 @@ export function SettingsView({
   ];
 
   return (
-    <PaperTabs
-      className="hikoo-page-tabs"
-      surface="embedded"
-      tabs={tabs}
-      activeId={effectiveActiveTab}
-      onChange={(id) => onTabChange(id as SettingsTabId)}
-      ariaLabel={tr("sky.settings.tabsAria", "设置分区")}
-    />
+    <>
+      <SingleNodeScopeBar runtimeState={runtimeState} />
+      <PaperTabs
+        className="hikoo-page-tabs"
+        surface="embedded"
+        tabs={tabs}
+        activeId={effectiveActiveTab}
+        onChange={(id) => onTabChange(id as SettingsTabId)}
+        ariaLabel={tr("sky.settings.tabsAria", "设置分区")}
+      />
+    </>
   );
 }

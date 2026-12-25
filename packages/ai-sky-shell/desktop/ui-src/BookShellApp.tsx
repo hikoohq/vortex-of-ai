@@ -16,6 +16,7 @@ import {
   type FeedbackPrefillPayload,
   type HarnessAccountSummary,
   type NotificationCenterSnapshot,
+  type ShellRuntimeState,
   type ShellViewsBridge,
   type TerminalExitEvent,
   type TerminalOpenedEvent,
@@ -81,7 +82,7 @@ import {
   type SystemUpdatesFocusRequest,
 } from "./SettingsView.js";
 import { RailFeedbackButton } from "./RailFeedbackButton.js";
-import { RuntimeSwitcherControl } from "./RuntimeSwitcherControl.js";
+import { RuntimeSwitcherControl, SingleNodeScopeBar } from "./RuntimeSwitcherControl.js";
 import {
   computeUpdateDownloadPercent,
   EmbeddedPlaceholder,
@@ -254,6 +255,7 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
   const toast = usePaperToast();
   const { preferences, setPreferences } = useUiPreferences();
   const [mobileDrawerOpen, setMobileDrawerOpen] = useState(false);
+  const [runtimeState, setRuntimeState] = useState<ShellRuntimeState | null>(null);
   const resolvedTheme = useSyncExternalStore(subscribeTheme, getResolvedTheme, getResolvedTheme);
   const windowFrame: "book" | "borderless" =
     preferences.windowFrame === "borderless" ? "borderless" : "book";
@@ -2236,6 +2238,7 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
               void bookRef.current?.selectPage("settings", true);
             }}
             onRuntimeSwitched={handleRuntimeSwitched}
+            onRuntimeStateChange={setRuntimeState}
           />,
           slots.runtimeSlot,
         )}
@@ -2332,6 +2335,7 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
                   selectedHarnessId ? { action: "scan-complete", selectedHarnessId } : undefined,
                 )
               }
+              runtimeState={runtimeState}
             />
           </SurfaceScopeProvider>,
           slots.settingsContent,
@@ -2368,19 +2372,35 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
         embeddedSlots.map((slot) => {
           const staleSlot = slots.embeddedStaleSlots[slot.pageId];
           const viewId = viewIdForPageId(slot.pageId);
-          if (!staleSlot || !staleViewIds[viewId]) return null;
+          const isSingleNodePluginPage =
+            slot.pageId !== "written-chat" &&
+            slot.pageId !== "written-secretary" &&
+            slot.pageId !== "written-groups" &&
+            slot.pageId !== "written-templates" &&
+            slot.pageId !== "written-historian" &&
+            slot.pageId !== "written-usage";
+          const showScopeBar = Boolean(
+            isSingleNodePluginPage && runtimeState && runtimeState.selectedNodeIds.length >= 2,
+          );
+          const showStale = Boolean(staleViewIds[viewId]);
+          if (!staleSlot || (!showStale && !showScopeBar)) return null;
           return createPortal(
-            <div className="hikoo-embed-stale-bar" role="status" key={`stale-${slot.pageId}-${viewId}`}>
-              <span>
-                {tr("sky.chrome.staleNotice", "工具已更新，当前草稿已保留，点此重新载入新版。")}
-              </span>
-              <Button
-                size="small"
-                variant="primary"
-                onClick={() => void reloadStaleView(slot.pageId, toolsRef.current)}
-              >
-                {tr("sky.chrome.reload", "重新载入")}
-              </Button>
+            <div key={`slot-top-${slot.pageId}-${viewId}`}>
+              {showScopeBar ? <SingleNodeScopeBar runtimeState={runtimeState} /> : null}
+              {showStale ? (
+                <div className="hikoo-embed-stale-bar" role="status">
+                  <span>
+                    {tr("sky.chrome.staleNotice", "工具已更新，当前草稿已保留，点此重新载入新版。")}
+                  </span>
+                  <Button
+                    size="small"
+                    variant="primary"
+                    onClick={() => void reloadStaleView(slot.pageId, toolsRef.current)}
+                  >
+                    {tr("sky.chrome.reload", "重新载入")}
+                  </Button>
+                </div>
+              ) : null}
             </div>,
             staleSlot,
           );

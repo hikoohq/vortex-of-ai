@@ -32,7 +32,13 @@ interface LoadedRemoteModule {
     renderBannerPortal?: (banner: ReactNode) => ReactNode;
     onOpenRemoteSettings: () => void;
     onRuntimeSwitched?: (state: ShellRuntimeChanged) => void;
+    onRuntimeStateChange?: (state: ShellRuntimeState) => void;
   }>;
+  SingleNodeScopeBar: ComponentType<{
+    runtimeState: ShellRuntimeState | null;
+    className?: string;
+  }>;
+  inspectPairingCodeMutualFlag: (rawInput: string) => "unknown" | "one-way" | "mutual";
   FeedbackView: ComponentType<{
     active: boolean;
     lastOriginPageId: string;
@@ -52,7 +58,7 @@ function loadRemoteModule(): Promise<LoadedRemoteModule> {
   if (loadedPromise) return loadedPromise;
   loadedPromise = loadFeedbackUi<LoadedRemoteModule>(
     'export { RemoteSettingsTab } from "./RemoteSettingsTab.tsx";\n' +
-      'export { RuntimeSwitcherControl } from "./RuntimeSwitcherControl.tsx";\n' +
+      'export { RuntimeSwitcherControl, SingleNodeScopeBar, inspectPairingCodeMutualFlag } from "./RuntimeSwitcherControl.tsx";\n' +
       'export { FeedbackView } from "./FeedbackView.tsx";',
   );
   return loadedPromise;
@@ -100,16 +106,20 @@ function makeRemoteBridge(options: {
     activeSessions: 0,
     updatedAt: "2026-12-25T10:00:00.000Z",
   };
+  const defaultActiveTarget: ShellRuntimeState["activeTarget"] = {
+    kind: caps.runtimeLocation,
+    hostId: caps.runtimeLocation === "local" ? "local" : status.hostId,
+    hostAlias: caps.runtimeLocation === "local" ? "Local" : status.hostAlias,
+    platform: "darwin",
+    status: "connected",
+    tier: caps.runtimeLocation === "remote" ? "lan" : undefined,
+  };
   let runtimeState: ShellRuntimeState = options.runtimeState ?? {
-    activeTarget: {
-      kind: caps.runtimeLocation,
-      hostId: caps.runtimeLocation === "local" ? "local" : status.hostId,
-      hostAlias: caps.runtimeLocation === "local" ? "Local" : status.hostAlias,
-      platform: "darwin",
-      status: "connected",
-      tier: caps.runtimeLocation === "remote" ? "lan" : undefined,
-    },
+    activeTarget: defaultActiveTarget,
     capabilities: caps,
+    selectedNodeIds: [defaultActiveTarget.hostId],
+    selectedTargets: [defaultActiveTarget],
+    multiViewMode: "merged",
     boundNodes: [
       {
         hostId: "hk_host_0000000000000000000000000000000a",
@@ -167,8 +177,42 @@ function makeRemoteBridge(options: {
       if (method === "shell.runtime.pair") {
         const code = String(params.code ?? "");
         if (options.onRuntimePair) return (await options.onRuntimePair(code)) as T;
-        return { ok: true } as T;
+        return {
+          ...runtimeState,
+          mutualResult: { requested: Boolean(params.mutual), completed: Boolean(params.mutual) },
+        } as T;
       }
+      if (method === "shell.runtime.setSelection") {
+        const nodeIds = Array.isArray(params.nodeIds) ? params.nodeIds.map(String) : runtimeState.selectedNodeIds;
+        const primaryNodeId = typeof params.primaryNodeId === "string" ? params.primaryNodeId : nodeIds[0] ?? "local";
+        const multiViewMode = params.multiViewMode === "overview" ? "overview" : "merged";
+        const targets = nodeIds.map((id) =>
+          id === "local"
+            ? { kind: "local" as const, hostId: "local", hostAlias: "Local", platform: "darwin", status: "connected" as const }
+            : {
+                kind: "remote" as const,
+                hostId: id,
+                hostAlias: runtimeState.boundNodes.find((n) => n.hostId === id)?.hostAlias ?? id,
+                platform: "darwin",
+                status: "connected" as const,
+                tier: "lan" as const,
+              },
+        );
+        runtimeState = {
+          ...runtimeState,
+          activeTarget: targets.find((t) => t.hostId === primaryNodeId) ?? targets[0]!,
+          selectedNodeIds: nodeIds,
+          selectedTargets: targets,
+          multiViewMode,
+        };
+        return runtimeState as T;
+      }
+      if (method === "shell.runtime.setViewMode") {
+        const multiViewMode = params.multiViewMode === "overview" ? "overview" : "merged";
+        runtimeState = { ...runtimeState, multiViewMode };
+        return runtimeState as T;
+      }
+      if (method === "shell.runtime.openWindow") return true as T;
       if (method === "shell.runtime.retry") return { ok: true } as T;
       if (method === "shell.runtime.remove") {
         const hostId = String(params.hostId ?? "");
@@ -713,7 +757,13 @@ describe("RuntimeSwitcherControl topbar capsule, mid-probe cancel & recovery ban
               powerSaveBlocker: false,
             },
           };
-          setRuntimeState({ ...revokedPayload, boundNodes: [] });
+          setRuntimeState({
+            ...revokedPayload,
+            boundNodes: [],
+            selectedNodeIds: [revokedPayload.activeTarget.hostId],
+            selectedTargets: [revokedPayload.activeTarget],
+            multiViewMode: "merged",
+          });
           await act(async () => {
             emit(SHELL_RUNTIME_CHANGED_EVENT, revokedPayload);
             await flushMicrotasks(8);
@@ -908,6 +958,279 @@ describe("RuntimeSwitcherControl topbar capsule, mid-probe cancel & recovery ban
           assert.equal(text.includes("添加本地图片"), false, "remote mode must hide local image picker button");
           assert.equal(text.includes("导出本地反馈包"), false, "remote mode must hide local zip export button");
           assert.match(text, /远程访问模式下不支持导出本地压缩包/);
+        } finally {
+          await act(async () => {
+            root.unmount();
+          });
+        }
+      });
+    } finally {
+      i18n.set(prevLocale);
+    }
+  });
+});
+
+describe("Wave 2 mutual pairing opt-in UI, multi-select runtime switcher & SingleNodeScopeBar", () => {
+  const encodeCode = (payload: Record<string, unknown>) =>
+    `HIKOO1-${Buffer.from(JSON.stringify(payload)).toString("base64url")}`;
+
+  it("inspectPairingCodeMutualFlag detects one-way vs mutual codes and RemoteSettingsTab defaults allowMutual OFF", async () => {
+    const { RemoteSettingsTab, inspectPairingCodeMutualFlag } = await loadRemoteModule();
+    assert.equal(inspectPairingCodeMutualFlag(""), "unknown");
+    assert.equal(inspectPairingCodeMutualFlag("bad-code"), "unknown");
+    assert.equal(inspectPairingCodeMutualFlag(encodeCode({ v: 1, hid: "hk_host_a" })), "one-way");
+    assert.equal(inspectPairingCodeMutualFlag(encodeCode({ v: 1, hid: "hk_host_a", mutual: true })), "mutual");
+
+    const prevLocale = i18n.get();
+    i18n.set("zh-CN");
+    try {
+      await withFakeDom(async ({ container }) => {
+        const { bridge, calls } = makeRemoteBridge({
+          capabilities: { container: "electron", runtimeLocation: "local" },
+          status: { enabled: true },
+        });
+        const root = createRoot(container as unknown as Element);
+        try {
+          await act(async () => {
+            root.render(
+              createElement(UiBridgeProvider, {
+                bridge,
+                scrollbars: "native",
+                children: createElement(PaperToastProvider, null, createElement(RemoteSettingsTab, { active: true })),
+              }),
+            );
+            await flushMicrotasks(10);
+          });
+
+          const mutualCheckbox = container.findAll((el) => el.getAttribute("data-action") === "remote-pairing-allow-mutual")[0]!;
+          assert.ok(mutualCheckbox, "local desktop should render mutual pairing opt-in checkbox");
+          assert.equal(mutualCheckbox.checked, false, "mutual pairing must default OFF");
+
+          // Default generate sends empty params (no allowMutual).
+          const genBtn = container.findAll((el) => el.getAttribute("data-action") === "remote-pairing-create")[0]!;
+          await act(async () => {
+            (getReactProps(genBtn)?.onClick as () => void)();
+            await flushMicrotasks(8);
+          });
+          const firstCreate = calls.filter((c) => c.method === "throne.call" && c.params.method === "remote.pairing.create")[0];
+          assert.deepEqual(firstCreate?.params.params, {});
+          assert.match(container.textContent, /仅单向访问/);
+
+          // Checking allowMutual passes { allowMutual: true }.
+          await act(async () => {
+            (getReactProps(mutualCheckbox)?.onChange as (ev: { target: { checked: boolean } }) => void)({
+              target: { checked: true },
+            });
+            await flushMicrotasks(4);
+          });
+          await act(async () => {
+            (getReactProps(genBtn)?.onClick as () => void)();
+            await flushMicrotasks(8);
+          });
+          const secondCreate = calls.filter((c) => c.method === "throne.call" && c.params.method === "remote.pairing.create")[1];
+          assert.deepEqual(secondCreate?.params.params, { allowMutual: true });
+          assert.match(container.textContent, /允许双向互连/);
+        } finally {
+          await act(async () => {
+            root.unmount();
+          });
+        }
+      });
+
+      // Thin Web container MUST NOT render mutual pairing opt-in checkbox.
+      await withFakeDom(async ({ container }) => {
+        const { bridge } = makeRemoteBridge({
+          capabilities: { container: "web", runtimeLocation: "remote" },
+          status: { enabled: true },
+        });
+        const root = createRoot(container as unknown as Element);
+        try {
+          await act(async () => {
+            root.render(
+              createElement(UiBridgeProvider, {
+                bridge,
+                scrollbars: "native",
+                children: createElement(PaperToastProvider, null, createElement(RemoteSettingsTab, { active: true })),
+              }),
+            );
+            await flushMicrotasks(10);
+          });
+          assert.equal(
+            container.findAll((el) => el.getAttribute("data-action") === "remote-pairing-allow-mutual").length,
+            0,
+            "thin web shell must not render mutual opt-in checkbox",
+          );
+        } finally {
+          await act(async () => {
+            root.unmount();
+          });
+        }
+      });
+    } finally {
+      i18n.set(prevLocale);
+    }
+  });
+
+  it("RuntimeSwitcherControl supports multi-select checkboxes, view mode toggle, openWindow, one-way lock, and SingleNodeScopeBar", async () => {
+    const { RuntimeSwitcherControl, SingleNodeScopeBar } = await loadRemoteModule();
+    const prevLocale = i18n.get();
+    i18n.set("zh-CN");
+    try {
+      await withFakeDom(async ({ document, container }) => {
+        let openedSettings = 0;
+        const { bridge, calls } = makeRemoteBridge({
+          capabilities: { container: "electron", runtimeLocation: "local" },
+          onRuntimePair: () => {
+            const err = new Error("Enable access on the runtime node.") as Error & {
+              code: string;
+              details: { code: string };
+            };
+            err.code = "FAILED_PRECONDITION";
+            err.details = { code: "MOBILE_GATEWAY_DISABLED" };
+            throw err;
+          },
+        });
+        let latestState: ShellRuntimeState | null = null;
+        const root = createRoot(container as unknown as Element);
+        try {
+          await act(async () => {
+            root.render(
+              createElement(UiBridgeProvider, {
+                bridge,
+                scrollbars: "native",
+                children: createElement(
+                  PaperToastProvider,
+                  null,
+                  createElement(RuntimeSwitcherControl, {
+                    onOpenRemoteSettings: () => {
+                      openedSettings += 1;
+                    },
+                    onRuntimeStateChange: (s) => {
+                      latestState = s;
+                    },
+                  }),
+                ),
+              }),
+            );
+            await flushMicrotasks(10);
+          });
+
+          const pill = container.findAll((el) => el.hasAttribute("data-runtime-switcher"))[0]!;
+          await act(async () => {
+            (getReactProps(pill)?.onClick as () => void)();
+            await flushMicrotasks(4);
+          });
+
+          // Toggle remote Node A checkbox -> multi-select 2 nodes!
+          const nodeACheck = document.body.findAll(
+            (el) =>
+              el.getAttribute("data-action") === "runtime-select-toggle" &&
+              el.getAttribute("data-node-id") === "hk_host_0000000000000000000000000000000a",
+          )[0]!;
+          assert.ok(nodeACheck);
+          assert.equal(nodeACheck.checked, false);
+          await act(async () => {
+            (getReactProps(nodeACheck)?.onChange as (ev: { target: { checked: boolean } }) => void)({
+              target: { checked: true },
+            });
+            await flushMicrotasks(8);
+          });
+
+          assert.equal(pill.getAttribute("data-multi-selected"), "true");
+          assert.equal(pill.getAttribute("data-selected-count"), "2");
+          assert.match(pill.textContent, /已选 2 台/);
+          assert.ok(calls.some((c) => c.method === "shell.runtime.setSelection"));
+
+          // Switch to overview mode (Form A)
+          const overviewBtn = document.body.findAll((el) => el.getAttribute("data-action") === "runtime-view-overview")[0]!;
+          assert.ok(overviewBtn);
+          await act(async () => {
+            (getReactProps(overviewBtn)?.onClick as () => void)();
+            await flushMicrotasks(8);
+          });
+          assert.ok(calls.some((c) => c.method === "shell.runtime.setViewMode" && c.params.multiViewMode === "overview"));
+          assert.equal(pill.getAttribute("data-multi-view-mode"), "overview");
+
+          // Desktop openWindow button invokes shell.runtime.openWindow
+          const openWinBtns = document.body.findAll((el) => el.getAttribute("data-action") === "runtime-open-window");
+          assert.ok(openWinBtns.length >= 2);
+          await act(async () => {
+            (getReactProps(openWinBtns[1]!)?.onClick as () => void)();
+            await flushMicrotasks(6);
+          });
+          assert.ok(calls.some((c) => c.method === "shell.runtime.openWindow" && c.params.target === "hk_host_0000000000000000000000000000000a"));
+
+          // Re-open popover and test pairing code mutual lock + MOBILE_GATEWAY_DISABLED jump button
+          await act(async () => {
+            (getReactProps(pill)?.onClick as () => void)();
+            await flushMicrotasks(4);
+          });
+          const openPairBtn = document.body.findAll((el) => el.getAttribute("data-action") === "runtime-open-pair")[0]!;
+          await act(async () => {
+            (getReactProps(openPairBtn)?.onClick as () => void)();
+            await flushMicrotasks(4);
+          });
+          const codeInput = document.body.findAll((el) => el.getAttribute("data-field") === "runtime-pair-code")[0]!;
+          const mutualInput = document.body.findAll((el) => el.getAttribute("data-field") === "runtime-pair-mutual")[0]!;
+          assert.equal(mutualInput.checked, false);
+
+          // Paste one-way code -> mutual checkbox becomes disabled
+          await act(async () => {
+            (getReactProps(codeInput)?.onChange as (ev: { target: { value: string } }) => void)({
+              target: { value: encodeCode({ v: 1, hid: "hk_host_0000000000000000000000000000000c" }) },
+            });
+            await flushMicrotasks(4);
+          });
+          assert.equal(mutualInput.disabled, true, "one-way code must disable mutual checkbox");
+          assert.match(document.body.textContent, /仅授予单向访问/);
+
+          // Paste mutual-enabled code -> checkbox re-enables; submit with mutual=true when local disabled -> shows jump button
+          await act(async () => {
+            (getReactProps(codeInput)?.onChange as (ev: { target: { value: string } }) => void)({
+              target: { value: encodeCode({ v: 1, hid: "hk_host_0000000000000000000000000000000c", mutual: true }) },
+            });
+            await flushMicrotasks(4);
+          });
+          assert.equal(mutualInput.disabled, false);
+          await act(async () => {
+            (getReactProps(mutualInput)?.onChange as (ev: { target: { checked: boolean } }) => void)({
+              target: { checked: true },
+            });
+            await flushMicrotasks(4);
+          });
+          const submitBtn = document.body.findAll((el) => el.getAttribute("data-action") === "runtime-pair-submit")[0]!;
+          await act(async () => {
+            (getReactProps(submitBtn)?.onClick as () => void)();
+            await flushMicrotasks(8);
+          });
+          const jumpBtn = document.body.findAll((el) => el.getAttribute("data-action") === "runtime-open-local-remote-settings")[0]!;
+          assert.ok(jumpBtn, "MOBILE_GATEWAY_DISABLED must offer one-click jump to local remote settings");
+          await act(async () => {
+            (getReactProps(jumpBtn)?.onClick as () => void)();
+            await flushMicrotasks(4);
+          });
+          assert.equal(openedSettings, 1);
+
+          // SingleNodeScopeBar renders when 2+ nodes selected
+          assert.ok(latestState);
+          await act(async () => {
+            root.render(
+              createElement(UiBridgeProvider, {
+                bridge,
+                scrollbars: "native",
+                children: createElement(
+                  PaperToastProvider,
+                  null,
+                  createElement(SingleNodeScopeBar, { runtimeState: latestState }),
+                ),
+              }),
+            );
+            await flushMicrotasks(6);
+          });
+          const scopeBar = container.findAll((el) => el.hasAttribute("data-single-node-scope-bar"))[0]!;
+          assert.ok(scopeBar);
+          assert.match(scopeBar.textContent, /当前配置节点/);
+          assert.match(scopeBar.textContent, /严格单机隔离/);
         } finally {
           await act(async () => {
             root.unmount();

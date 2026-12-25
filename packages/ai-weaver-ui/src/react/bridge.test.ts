@@ -3,22 +3,29 @@ import { test } from "node:test";
 import { act, createElement } from "react";
 import { createRoot } from "react-dom/client";
 import {
+  SHELL_NODE_EVENT,
   SHELL_RUNTIME_CHANGED_EVENT,
   VortexError,
   alreadyExists,
   failedPrecondition,
+  forbidden,
   invalidArgument,
   notFound,
+  type RuntimeTargetSnapshot,
   type ShellHostBridge,
   type UiBridge,
   type UiPreferences,
 } from "@hikoo-core/ai-law-contracts";
 import {
+  createNodeScopedBridge,
   createShellUiBridge,
   formatHikooHomeDisplay,
+  NodeScopedBridgeProvider,
   resolveViewportTier,
   UiBridgeProvider,
+  useShellCapabilities,
   useUiBridge,
+  useUiEvent,
 } from "./bridge.js";
 import {
   expandDirectoryTilde,
@@ -765,5 +772,283 @@ test("BEAR-1: UiBridgeProvider keeps effectiveBridge reference stable across non
       if (saved.has(k)) g[k] = saved.get(k);
       else delete g[k];
     }
+  }
+});
+
+test("createNodeScopedBridge & NodeScopedBridgeProvider enforce zero-cross-write routing, event isolation, avatar scoping, and remote capability degradation", async () => {
+  const invoked: Array<{ method: string; params: Record<string, unknown> | undefined }> = [];
+  const listeners = new Map<string, Set<(payload: unknown) => void>>();
+  const emit = (topic: string, payload: unknown) => {
+    for (const fn of listeners.get(topic) ?? []) fn(payload);
+  };
+
+  const baseBridge: UiBridge = {
+    platform: "darwin",
+    nodeId: "local",
+    homeDir: "/Users/local",
+    hikooHome: "/Users/local/.hikoo",
+    invoke: async <T,>(method: string, params?: Record<string, unknown>) => {
+      invoked.push({ method, params });
+      return { ok: true } as T;
+    },
+    onEvent: (topic, fn) => {
+      let set = listeners.get(topic);
+      if (!set) {
+        set = new Set();
+        listeners.set(topic, set);
+      }
+      set.add(fn);
+      return () => set?.delete(fn);
+    },
+    getPreferences: async () => prefs,
+    setPreferences: async (patch) => ({ ...prefs, ...patch }),
+    onPreferencesChange: () => () => undefined,
+    resolveAssetUrl: (url) => `resolved:${url}`,
+    chooseDirectory: async () => "/Users/local/project",
+    chooseDirectoryTarget: async () => ({
+      path: "/Users/local/project",
+      dev: "1",
+      ino: "2",
+      parentDev: "1",
+      parentIno: "1",
+    }),
+    chooseFile: async () => ["/Users/local/a.png"],
+  };
+
+  const nodeA: RuntimeTargetSnapshot = {
+    kind: "remote",
+    hostId: "hk_host_0000000000000000000000000000000a",
+    hostAlias: "Studio A",
+    platform: "linux",
+    homeDir: "/home/studio",
+    hikooHome: "/home/studio/.hikoo",
+    status: "connected",
+    tier: "lan",
+  };
+  const nodeB: RuntimeTargetSnapshot = {
+    kind: "remote",
+    hostId: "hk_host_0000000000000000000000000000000b",
+    hostAlias: "Cloud B",
+    platform: "linux",
+    homeDir: "/home/cloud",
+    hikooHome: "/home/cloud/.hikoo",
+    status: "connected",
+    tier: "relay",
+  };
+
+  const scopedA = createNodeScopedBridge(baseBridge, nodeA, {
+    container: "electron",
+    runtimeLocation: "local",
+    nativeFileDialog: true,
+    nativeDirectoryTarget: true,
+    nativeWindowControls: true,
+    nativePreviewView: true,
+    powerSaveBlocker: true,
+  });
+
+  assert.equal(scopedA.bridge.nodeId, nodeA.hostId);
+  assert.equal(scopedA.bridge.platform, "linux");
+  assert.equal(scopedA.bridge.homeDir, "/home/studio");
+  assert.equal(scopedA.bridge.hikooHome, "/home/studio/.hikoo");
+  assert.equal(scopedA.capabilities.runtimeLocation, "remote");
+  assert.equal(scopedA.capabilities.nativeFileDialog, false);
+  assert.equal(scopedA.capabilities.nativePreviewView, false);
+  assert.equal(scopedA.bridge.chooseDirectory, undefined);
+  assert.equal(scopedA.bridge.chooseDirectoryTarget, undefined);
+  assert.equal(scopedA.bridge.chooseFile, undefined);
+
+  // Business RPC is wrapped in shell.node.invoke with explicit nodeId; shell.runtime.* / shell.navigate pass through directly.
+  await scopedA.bridge.invoke("chat.send", { workspaceId: "same-ws", text: "to A" });
+  await scopedA.bridge.invoke("shell.navigate", { pageId: "written-chat" });
+  await scopedA.bridge.invoke("shell.runtime.setViewMode", { multiViewMode: "overview" });
+  assert.deepEqual(invoked, [
+    {
+      method: "shell.node.invoke",
+      params: { nodeId: nodeA.hostId, method: "chat.send", params: { workspaceId: "same-ws", text: "to A" } },
+    },
+    { method: "shell.navigate", params: { pageId: "written-chat" } },
+    { method: "shell.runtime.setViewMode", params: { multiViewMode: "overview" } },
+  ]);
+
+  // Avatar resolution scopes to ?nodeId=<hostId> and passes through baseBridge.resolveAssetUrl.
+  assert.equal(
+    scopedA.bridge.resolveAssetUrl?.("avatar://cat.png"),
+    `resolved:vortex://avatars/cat.png?nodeId=${encodeURIComponent(nodeA.hostId)}`,
+  );
+  assert.equal(
+    scopedA.bridge.resolveAssetUrl?.("vortex://avatars/dog.webp"),
+    `resolved:vortex://avatars/dog.webp?nodeId=${encodeURIComponent(nodeA.hostId)}`,
+  );
+  assert.equal(scopedA.bridge.resolveAssetUrl?.("avatar://../escape.png"), "resolved:avatar://../escape.png");
+
+  // Event isolation: Node B events never leak into Node A listener; direct single-node topic events do not cross-leak either.
+  const receivedA: unknown[] = [];
+  const offA = scopedA.bridge.onEvent("hikoo.as-ai-has-written.changed", (payload) => receivedA.push(payload));
+  emit("hikoo.as-ai-has-written.changed", { workspaceId: "same-ws", from: "unscoped" });
+  emit(SHELL_NODE_EVENT, {
+    nodeId: nodeB.hostId,
+    topic: "hikoo.as-ai-has-written.changed",
+    payload: { workspaceId: "same-ws", from: "B" },
+  });
+  emit(SHELL_NODE_EVENT, {
+    nodeId: nodeA.hostId,
+    topic: "hikoo.as-ai-has-written.changed",
+    payload: { workspaceId: "same-ws", from: "A" },
+  });
+  assert.deepEqual(receivedA, [{ workspaceId: "same-ws", from: "A" }]);
+  offA();
+
+  // Provider integration check with React DOM.
+  const g = globalThis as unknown as Record<string, unknown>;
+  const savedKeys = ["window", "document", "Node", "Element", "HTMLElement", "HTMLIFrameElement", "IS_REACT_ACT_ENVIRONMENT"] as const;
+  const saved = new Map<string, unknown>();
+  for (const k of savedKeys) if (k in g) saved.set(k, g[k]);
+
+  class ScopedMiniNode {
+    nodeType: number;
+    nodeName: string;
+    ownerDocument: ScopedMiniDoc | null;
+    parentNode: ScopedMiniNode | null = null;
+    childNodes: ScopedMiniNode[] = [];
+    nodeValue: string | null;
+    constructor(type: number, name: string, doc: ScopedMiniDoc | null, value: string | null = null) {
+      this.nodeType = type;
+      this.nodeName = name;
+      this.ownerDocument = doc;
+      this.nodeValue = value;
+    }
+    get firstChild(): ScopedMiniNode | null { return this.childNodes[0] ?? null; }
+    get lastChild(): ScopedMiniNode | null { return this.childNodes[this.childNodes.length - 1] ?? null; }
+    get nextSibling(): ScopedMiniNode | null {
+      const i = this.parentNode ? this.parentNode.childNodes.indexOf(this) : -1;
+      return i >= 0 ? (this.parentNode!.childNodes[i + 1] ?? null) : null;
+    }
+    appendChild<T extends ScopedMiniNode>(c: T): T {
+      if (c.parentNode) c.parentNode.removeChild(c);
+      c.parentNode = this;
+      this.childNodes.push(c);
+      return c;
+    }
+    insertBefore<T extends ScopedMiniNode>(c: T, ref: ScopedMiniNode | null): T {
+      if (!ref) return this.appendChild(c);
+      if (c.parentNode) c.parentNode.removeChild(c);
+      const i = this.childNodes.indexOf(ref);
+      c.parentNode = this;
+      if (i < 0) this.childNodes.push(c);
+      else this.childNodes.splice(i, 0, c);
+      return c;
+    }
+    removeChild<T extends ScopedMiniNode>(c: T): T {
+      const i = this.childNodes.indexOf(c);
+      if (i >= 0) this.childNodes.splice(i, 1);
+      c.parentNode = null;
+      return c;
+    }
+  }
+  class ScopedMiniEl extends ScopedMiniNode {
+    tagName: string;
+    namespaceURI = "http://www.w3.org/1999/xhtml";
+    dataset: Record<string, string> = {};
+    style: Record<string, unknown> = { setProperty() {}, removeProperty() {}, getPropertyValue() { return ""; } };
+    constructor(tag: string, d: ScopedMiniDoc) { super(1, tag.toUpperCase(), d); this.tagName = tag.toUpperCase(); }
+    setAttribute() {}
+    removeAttribute() {}
+    getAttribute() { return null; }
+    addEventListener() {}
+    removeEventListener() {}
+  }
+  class ScopedMiniDoc extends ScopedMiniNode {
+    documentElement: ScopedMiniEl;
+    body: ScopedMiniEl;
+    defaultView: Record<string, unknown> | null = null;
+    constructor() {
+      super(9, "#document", null);
+      this.documentElement = new ScopedMiniEl("html", this);
+      this.body = new ScopedMiniEl("body", this);
+      this.documentElement.appendChild(this.body);
+      this.appendChild(this.documentElement);
+    }
+    createElement(tag: string) { return new ScopedMiniEl(tag, this); }
+    createTextNode(t: string) { return new ScopedMiniNode(3, "#text", this, t); }
+    createComment(t: string) { return new ScopedMiniNode(8, "#comment", this, t); }
+    addEventListener() {}
+    removeEventListener() {}
+  }
+  class ScopedMiniIFrameEl extends ScopedMiniEl {}
+  const fakeDoc = new ScopedMiniDoc();
+  const fakeWin: Record<string, unknown> = {
+    document: fakeDoc,
+    Node: ScopedMiniNode,
+    Element: ScopedMiniEl,
+    HTMLElement: ScopedMiniEl,
+    HTMLIFrameElement: ScopedMiniIFrameEl,
+  };
+  fakeDoc.defaultView = fakeWin;
+  g.window = fakeWin;
+  g.document = fakeDoc;
+  g.Node = ScopedMiniNode;
+  g.Element = ScopedMiniEl;
+  g.HTMLElement = ScopedMiniEl;
+  g.HTMLIFrameElement = ScopedMiniIFrameEl;
+  g.IS_REACT_ACT_ENVIRONMENT = true;
+  try {
+    let observedNodeId: string | undefined;
+    let observedNativePreview: boolean | undefined;
+    const seenInReact: unknown[] = [];
+    function Consumer() {
+      const b = useUiBridge();
+      const caps = useShellCapabilities();
+      observedNodeId = b?.nodeId;
+      observedNativePreview = caps.nativePreviewView;
+      useUiEvent("chat.ping", (p) => seenInReact.push(p));
+      return null;
+    }
+    const container = fakeDoc.createElement("div");
+    fakeDoc.body.appendChild(container);
+    const root = createRoot(container as unknown as Element);
+    await act(async () => {
+      root.render(
+        createElement(UiBridgeProvider, {
+          bridge: baseBridge,
+          scrollbars: "native",
+          children: createElement(NodeScopedBridgeProvider, {
+            target: nodeA,
+            children: createElement(Consumer),
+          }),
+        }),
+      );
+      await Promise.resolve();
+    });
+    assert.equal(observedNodeId, nodeA.hostId);
+    assert.equal(observedNativePreview, false);
+    await act(async () => {
+      emit(SHELL_NODE_EVENT, { nodeId: nodeB.hostId, topic: "chat.ping", payload: "from-B" });
+      emit(SHELL_NODE_EVENT, { nodeId: nodeA.hostId, topic: "chat.ping", payload: "from-A" });
+      await Promise.resolve();
+    });
+    assert.deepEqual(seenInReact, ["from-A"]);
+    await act(async () => {
+      root.unmount();
+    });
+  } finally {
+    for (const k of savedKeys) {
+      if (saved.has(k)) g[k] = saved.get(k);
+      else delete g[k];
+    }
+  }
+
+  // Bilingual error messages for mutual pairing error codes (MB-1060 / MB-1110 / MB-1120).
+  const prevLocale = i18n.get();
+  try {
+    i18n.set("zh-CN");
+    assert.match(formatVortexError(failedPrecondition("off", { code: "MOBILE_GATEWAY_DISABLED" })), /未开启远程接入/);
+    assert.match(formatVortexError(forbidden("no", { code: "REMOTE_MUTUAL_NOT_OFFERED" })), /单向访问/);
+    assert.match(formatVortexError(invalidArgument("self", { code: "REMOTE_MUTUAL_SELF_PAIR" })), /自我配对/);
+    i18n.set("en");
+    assert.match(formatVortexError(failedPrecondition("off", { code: "MOBILE_GATEWAY_DISABLED" })), /Remote access is disabled/i);
+    assert.match(formatVortexError(forbidden("no", { code: "REMOTE_MUTUAL_NOT_OFFERED" })), /one-way access/i);
+    assert.match(formatVortexError(invalidArgument("self", { code: "REMOTE_MUTUAL_SELF_PAIR" })), /Cannot pair a runtime node with itself/i);
+  } finally {
+    i18n.set(prevLocale);
   }
 });

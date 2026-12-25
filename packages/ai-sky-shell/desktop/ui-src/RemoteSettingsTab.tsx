@@ -9,6 +9,7 @@ import {
   type RemoteGatewayStatus,
   type RemotePairingResult,
   type RuntimeActivityStatus,
+  type ShellRuntimePairResult,
   type ShellRuntimeState,
 } from "@hikoo-core/ai-law-contracts";
 import { copyTextToClipboard, i18n, tr } from "@hikoo-core/ai-weaver-ui";
@@ -26,6 +27,7 @@ import {
   useUiPreferences,
   type StatusTone,
 } from "@hikoo-core/ai-weaver-ui/react";
+import { inspectPairingCodeMutualFlag } from "./RuntimeSwitcherControl.js";
 import { coreCall } from "./types.js";
 
 export interface RemoteSettingsTabProps {
@@ -127,6 +129,8 @@ export function RemoteSettingsTab({ active }: RemoteSettingsTabProps) {
   const [devices, setDevices] = useState<RemoteDeviceStatus[]>([]);
   const [activity, setActivity] = useState<RuntimeActivityStatus | null>(null);
   const [pairing, setPairing] = useState<RemotePairingResult | null>(null);
+  const [allowMutual, setAllowMutual] = useState(false);
+  const [pairingAllowMutual, setPairingAllowMutual] = useState(false);
   const [runtimeState, setRuntimeState] = useState<ShellRuntimeState | null>(null);
   const [nowMs, setNowMs] = useState(() => Date.now());
 
@@ -136,6 +140,7 @@ export function RemoteSettingsTab({ active }: RemoteSettingsTabProps) {
   const [relayUrlInput, setRelayUrlInput] = useState("");
   const [bindBoxOpen, setBindBoxOpen] = useState(false);
   const [bindCodeInput, setBindCodeInput] = useState("");
+  const [bindMutual, setBindMutual] = useState(false);
   const [bindingBusy, setBindingBusy] = useState(false);
   const [removingNodeId, setRemovingNodeId] = useState<string | null>(null);
 
@@ -176,6 +181,9 @@ export function RemoteSettingsTab({ active }: RemoteSettingsTabProps) {
     setDevices([]);
     setActivity(null);
     setPairing(null);
+    setAllowMutual(false);
+    setPairingAllowMutual(false);
+    setBindMutual(false);
     setConfirmRevokeId(null);
     setLoadError("");
     setFormError("");
@@ -417,12 +425,19 @@ export function RemoteSettingsTab({ active }: RemoteSettingsTabProps) {
 
   const handleCreatePairing = async () => {
     if (!bridge || pairingBusy) return;
+    const requestAllowMutual =
+      capabilities.container === "electron" && capabilities.runtimeLocation === "local" && allowMutual;
     setPairingBusy(true);
     try {
-      const res = await coreCall<RemotePairingResult>(bridge, "remote.pairing.create", {});
+      const res = await coreCall<RemotePairingResult>(
+        bridge,
+        "remote.pairing.create",
+        requestAllowMutual ? { allowMutual: true } : {},
+      );
       if (!mountedRef.current) return;
       pairingBaselineDeviceIdsRef.current = new Set(devices.map((d) => d.deviceId));
       setPairing(res);
+      setPairingAllowMutual(requestAllowMutual);
       setCopiedCode(false);
       setNowMs(Date.now());
     } catch (err) {
@@ -482,16 +497,38 @@ export function RemoteSettingsTab({ active }: RemoteSettingsTabProps) {
     }
   };
 
+  const bindCodeMutualKind = inspectPairingCodeMutualFlag(bindCodeInput);
+  useEffect(() => {
+    if (bindCodeMutualKind === "one-way" && bindMutual) {
+      setBindMutual(false);
+    }
+  }, [bindCodeMutualKind, bindMutual]);
+
   const handleBindRemoteNode = async () => {
     const trimmed = bindCodeInput.trim();
     if (!bridge || !trimmed || bindingBusy) return;
+    const requestMutual =
+      capabilities.container === "electron" && bindMutual && bindCodeMutualKind !== "one-way";
     setBindingBusy(true);
     try {
-      await bridge.invoke("shell.runtime.pair", { code: trimmed });
+      const res = await bridge.invoke<ShellRuntimePairResult>("shell.runtime.pair", {
+        code: trimmed,
+        ...(requestMutual ? { mutual: true } : {}),
+      });
       if (!mountedRef.current) return;
       setBindCodeInput("");
+      setBindMutual(false);
       setBindBoxOpen(false);
-      toast.push({ tone: "ok", text: tr("sky.runtime.pairedToast", "已成功配对并切换至新运行环境。") });
+      if (res?.mutualResult?.requested) {
+        toast.push({
+          tone: res.mutualResult.completed ? "ok" : "info",
+          text: res.mutualResult.completed
+            ? tr("sky.runtime.mutualPairedToast", "已完成双向互连配对，双方均可独立管理与解绑。")
+            : tr("sky.runtime.mutualPartialToast", "已单向连接至对方，但反向授权未完成。"),
+        });
+      } else {
+        toast.push({ tone: "ok", text: tr("sky.runtime.pairedToast", "已成功配对并切换至新运行环境。") });
+      }
       await refreshAll(true);
     } catch (err) {
       if (!mountedRef.current) return;
@@ -692,6 +729,30 @@ export function RemoteSettingsTab({ active }: RemoteSettingsTabProps) {
               />
             ) : (
               <div className="sky-mobile-pairing-box">
+                {capabilities.container === "electron" && capabilities.runtimeLocation === "local" ? (
+                  <div>
+                    <label className="sky-runtime-mutual-opt">
+                      <input
+                        type="checkbox"
+                        data-action="remote-pairing-allow-mutual"
+                        checked={allowMutual}
+                        disabled={pairingBusy}
+                        onChange={(e) => setAllowMutual(e.target.checked)}
+                      />
+                      <span>
+                        <strong>
+                          {tr("sky.settings.remotePairingAllowMutual", "同时允许对方建立反向授权（双向互连）")}
+                        </strong>
+                      </span>
+                    </label>
+                    <p className="sky-ext-mcp-desc">
+                      {tr(
+                        "sky.settings.remotePairingAllowMutualDesc",
+                        "默认关闭（严格单向）。仅两端均为自带运行环境的个人桌面端时可选，互连后各自独立管门锁，随时可单方踢下线。",
+                      )}
+                    </p>
+                  </div>
+                ) : null}
                 <div className="sky-mobile-toolbar">
                   <Button
                     size="small"
@@ -749,6 +810,11 @@ export function RemoteSettingsTab({ active }: RemoteSettingsTabProps) {
                             : tr("sky.settings.remotePairingCountdown", "剩余有效期 {time}", {
                                 time: formatCountdown(pairingRemainingMs),
                               })}
+                        </StatusBadge>
+                        <StatusBadge tone={pairingAllowMutual ? "info" : "idle"}>
+                          {pairingAllowMutual
+                            ? tr("sky.settings.remotePairingModeMutual", "允许双向互连")
+                            : tr("sky.settings.remotePairingModeOneWay", "仅单向访问")}
                         </StatusBadge>
                       </div>
                       <p className="sky-ext-mcp-desc">
@@ -1037,6 +1103,30 @@ export function RemoteSettingsTab({ active }: RemoteSettingsTabProps) {
                     placeholder={tr("sky.runtime.pairPlaceholder", "粘贴目标运行环境的一次性配对码")}
                   />
                 </label>
+                {capabilities.container === "electron" ? (
+                  <>
+                    <label
+                      className={`sky-runtime-mutual-opt${bindCodeMutualKind === "one-way" ? " is-disabled" : ""}`}
+                    >
+                      <input
+                        type="checkbox"
+                        data-action="remote-bind-mutual"
+                        checked={bindMutual && bindCodeMutualKind !== "one-way"}
+                        disabled={bindingBusy || bindCodeMutualKind === "one-way"}
+                        onChange={(e) => setBindMutual(e.target.checked)}
+                      />
+                      <span>{tr("sky.runtime.mutualPairToggle", "同时建立反向授权（让对方也能连接本机）")}</span>
+                    </label>
+                    <p className="sky-runtime-mutual-hint">
+                      {bindCodeMutualKind === "one-way"
+                        ? tr("sky.runtime.mutualPairOneWayOnly", "该配对码仅授予单向访问，对方未开启双向互连许可。")
+                        : tr(
+                            "sky.runtime.mutualPairHint",
+                            "默认关闭（单向访问）。勾选前需先开启本机远程接入总开关，互连后双方可随时独立踢下线。",
+                          )}
+                    </p>
+                  </>
+                ) : null}
                 <div className="sky-mobile-toolbar">
                   <Button
                     size="small"
