@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { classifyQuotaConsumptionWindow, projectQuotaForBuckets, resolveHarnessAccountPool } from "../dist/index.js";
+import {
+  classifyQuotaConsumptionWindow, projectQuotaForBuckets, projectQuotaForModel, projectQuotaSnapshot, resolveHarnessAccountPool,
+} from "../dist/index.js";
 
 test("consumption identifies the two periodic spans and excludes minute limits and cooldowns", () => {
   for (const [window, kind] of [
@@ -92,4 +94,72 @@ test("only the retained provider statuses determine model quota and paid fallbac
   assert.deepEqual([spark.state, spark.paidCreditsFallback, spark.resetsAt], ["exhausted", undefined, quota.windows[1].resetsAt]);
   assert.equal(projectQuotaForBuckets(quota, ["opus"]).state, "low");
   assert.equal(projectQuotaForBuckets(quota, ["codex"]).state, "ok");
+});
+
+test("F-02 a scoped runtime limit preserves shared paid fallback and projects both resets", () => {
+  const checkedAt = "2026-12-16T00:00:00.000Z";
+  const shared = { key: "5h", usedPercent: 100, resetsAt: "2026-12-16T01:00:00.000Z" };
+  const spark = { key: "spark-5h", bucket: "spark", status: "exhausted", resetsAt: "2026-12-16T02:00:00.000Z" };
+  const balanceBreakdown = [{ label: "Paid credits", amount: 15, unit: "credits" }];
+  const quota = { scope: "account", scopeId: "primary", checkedAt, source: "adapter-query", state: "low",
+    resetsAt: shared.resetsAt, windows: [shared, spark], runtimeErrorBuckets: ["spark"],
+    remaining: 15, limit: 20, unit: "credits", paidCreditsAvailable: true, paidCreditsFallback: true, balanceBreakdown };
+
+  assert.equal(projectQuotaForBuckets(quota), quota);
+  const standard = projectQuotaForBuckets(quota, ["codex"]);
+  assert.deepEqual(projectQuotaForModel(quota, ["codex"]), standard);
+  assert.deepEqual(projectQuotaForModel(quota), standard);
+  assert.deepEqual([standard.source, standard.state, standard.paidCreditsFallback, standard.remaining, standard.limit, standard.unit, standard.balanceBreakdown],
+    ["adapter-query", "low", true, 15, 20, "credits", balanceBreakdown]);
+  assert.deepEqual([standard.windows, standard.resetsAt, standard.runtimeErrorBuckets, standard.rateLimited, standard.message],
+    [[shared], shared.resetsAt, undefined, undefined, undefined]);
+  const blocked = projectQuotaForModel(quota, ["spark"]);
+  assert.deepEqual([blocked.source, blocked.state, blocked.resetsAt, blocked.paidCreditsFallback],
+    ["runtime-error", "exhausted", spark.resetsAt, undefined]);
+
+  const sharedElapsed = projectQuotaSnapshot(quota, Date.parse(shared.resetsAt));
+  const resetWindow = { key: "5h", usedPercent: 0, resetElapsed: true };
+  assert.deepEqual(sharedElapsed.windows, [resetWindow, spark]);
+  assert.equal(projectQuotaForBuckets(sharedElapsed, ["codex"]).state, "ok");
+  assert.equal(projectQuotaForBuckets(sharedElapsed, ["spark"]).state, "exhausted");
+
+  const recovered = projectQuotaSnapshot(quota, Date.parse(spark.resetsAt));
+  assert.deepEqual([recovered.state, recovered.remaining, recovered.runtimeErrorBuckets, recovered.windows],
+    ["ok", 15, undefined, [resetWindow]]);
+  assert.equal(projectQuotaSnapshot(recovered, Date.parse(spark.resetsAt)), recovered);
+});
+
+test("F-02 an undeclared model uses shared windows for ordinary observations as well", () => {
+  const shared = { key: "5h", usedPercent: 20 };
+  const dedicated = { key: "spark-5h", bucket: "spark", status: "exhausted" };
+  const quota = { scope: "account", scopeId: "primary", source: "harness-event", checkedAt: "2026-12-16T00:00:00.000Z",
+    state: "exhausted", windows: [shared, dedicated] };
+  const projected = projectQuotaForModel(quota);
+  assert.deepEqual([projected.state, projected.windows], ["ok", [shared]]);
+  assert.equal(projectQuotaForModel(quota, ["spark"]), quota);
+  assert.equal(projectQuotaForBuckets(quota), quota);
+});
+
+test("F-02 an undeclared model preserves the aggregate limits of a bucket-only account", () => {
+  const checkedAt = "2026-12-16T00:00:00.000Z", resetsAt = "2026-12-16T02:00:00.000Z";
+  const quota = { scope: "account", scopeId: "agy-1", source: "adapter-query", checkedAt, resetsAt, state: "exhausted",
+    windows: [
+      { key: "gemini-5h", bucket: "gemini", usedPercent: 18, resetsAt: "2026-12-16T04:00:00.000Z" },
+      { key: "3p-5h", bucket: "3p", usedPercent: 100, resetsAt },
+    ] };
+  const account = { id: quota.scopeId, targetId: "antigravity-cli", label: "AGY #1", createdAt: checkedAt, updatedAt: checkedAt, quota };
+  const pool = resolveHarnessAccountPool(account.targetId, [account], Date.parse(checkedAt));
+  assert.deepEqual([pool.selectedAccountId, pool.candidates[0].tier, pool.earliestResetAt], [null, "exhausted", resetsAt]);
+  for (const buckets of [undefined, null, []]) assert.equal(projectQuotaForModel(quota, buckets), quota);
+  assert.equal(projectQuotaForModel(quota, ["gemini"]).state, "ok");
+
+  for (const [balance, state] of [
+    [{ remaining: 0 }, "exhausted"],
+    [{ remaining: 15 }, "ok"],
+    [{ paidCreditsAvailable: true }, "unknown"],
+  ]) {
+    const projected = projectQuotaForModel({ ...quota, ...balance });
+    assert.deepEqual([projected.state, projected.windows, projected.remaining, projected.paidCreditsAvailable],
+      [state, undefined, balance.remaining, balance.paidCreditsAvailable]);
+  }
 });

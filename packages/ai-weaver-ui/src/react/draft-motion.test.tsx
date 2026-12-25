@@ -95,6 +95,16 @@ class FakeElement extends FakeNode {
 
   get className(): string { return this.attributes.get("class") ?? ""; }
   set className(val: string) { this.attributes.set("class", val); }
+  get hidden(): boolean { return this.hasAttribute("hidden"); }
+  set hidden(val: boolean) {
+    if (val) this.setAttribute("hidden", "");
+    else this.removeAttribute("hidden");
+  }
+  get inert(): boolean { return this.hasAttribute("inert"); }
+  set inert(val: boolean) {
+    if (val) this.setAttribute("inert", "");
+    else this.removeAttribute("inert");
+  }
 
   setAttribute(name: string, val: string): void {
     const str = String(val);
@@ -310,6 +320,70 @@ describe("draft-motion shared primitives & FLIP controller", () => {
       dialog.setAttribute("role", "dialog");
       document.body.appendChild(dialog);
       assert.equal(shouldIgnoreFormEsc({ key: "Escape", defaultPrevented: false, target: input } as unknown as KeyboardEvent), true);
+    });
+  });
+
+  it("F-01: blocks Esc for active .paper-popover / menu / alertdialog and ignores hidden/inert/closing background dialogs", async () => {
+    await withFakeDom(async ({ document }) => {
+      const input = document.createElement("input");
+      document.body.appendChild(input);
+      const escEvent = () => ({ key: "Escape", defaultPrevented: false, target: input }) as unknown as KeyboardEvent;
+
+      // 1. Active .paper-popover, .sp-menu-list, [role="menu"], [role="alertdialog"] must block form Esc
+      for (const setup of [
+        (el: FakeElement) => { el.className = "paper-popover"; },
+        (el: FakeElement) => { el.className = "sp-menu-list"; },
+        (el: FakeElement) => { el.setAttribute("role", "menu"); },
+        (el: FakeElement) => { el.setAttribute("role", "alertdialog"); },
+      ]) {
+        const overlay = document.createElement("div");
+        setup(overlay);
+        document.body.appendChild(overlay);
+        assert.equal(shouldIgnoreFormEsc(escEvent()), true);
+        document.body.removeChild(overlay);
+      }
+
+      // 2. Background keep-alive tab / hidden / inert / closing dialogs must NOT block form Esc
+      for (const markInactive of [
+        (panel: FakeElement) => { panel.hidden = true; },
+        (panel: FakeElement) => { panel.setAttribute("data-scope-active", "false"); },
+        (panel: FakeElement) => { panel.inert = true; },
+        (panel: FakeElement) => { panel.setAttribute("aria-hidden", "true"); },
+        (panel: FakeElement) => { panel.setAttribute("data-state", "closing"); },
+      ]) {
+        const bgTab = document.createElement("div");
+        markInactive(bgTab);
+        const hiddenDialog = document.createElement("div");
+        hiddenDialog.setAttribute("role", "dialog");
+        bgTab.appendChild(hiddenDialog);
+        document.body.appendChild(bgTab);
+        assert.equal(shouldIgnoreFormEsc(escEvent()), false);
+        document.body.removeChild(bgTab);
+      }
+
+      // 3. Anti-case: host dialog excludes itself when passed as `container`, but still blocks on nested/portaled overlays
+      const drawer = document.createElement("div");
+      drawer.className = "publish-drawer-root";
+      drawer.setAttribute("role", "dialog");
+      const drawerInput = document.createElement("input");
+      drawer.appendChild(drawerInput);
+      document.body.appendChild(drawer);
+      const drawerEsc = () => ({ key: "Escape", defaultPrevented: false, target: drawerInput }) as unknown as KeyboardEvent;
+
+      assert.equal(shouldIgnoreFormEsc(drawerEsc(), drawer as unknown as HTMLElement), false);
+
+      const childPopover = document.createElement("div");
+      childPopover.className = "paper-popover";
+      drawer.appendChild(childPopover);
+      assert.equal(shouldIgnoreFormEsc(drawerEsc(), drawer as unknown as HTMLElement), true);
+      drawer.removeChild(childPopover);
+
+      const confirmAlert = document.createElement("div");
+      confirmAlert.setAttribute("role", "alertdialog");
+      document.body.appendChild(confirmAlert);
+      assert.equal(shouldIgnoreFormEsc(drawerEsc(), drawer as unknown as HTMLElement), true);
+      document.body.removeChild(confirmAlert);
+      document.body.removeChild(drawer);
     });
   });
 

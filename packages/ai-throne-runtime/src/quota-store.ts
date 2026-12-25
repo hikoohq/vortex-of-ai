@@ -41,6 +41,7 @@ const snapshotSchema = z.object({
   stale: z.boolean().optional(),
   errorKind: z.enum(["transient", "auth", "retired", "parse"]).optional(),
   bucketsGrouped: z.boolean().optional(),
+  runtimeErrorBuckets: z.array(z.string().refine(isValidQuotaBucket)).optional(),
   paidCreditsAvailable: z.literal(true).optional(),
   paidCreditsFallback: z.boolean().optional(),
   accountFingerprint: z.string().refine(isValidAccountFingerprint).optional(),
@@ -69,8 +70,11 @@ function sanitize(input: unknown, windowTimes: WeakMap<QuotaWindow, string>, res
     windowTimes.set(restored, sampledAt);
     return restored;
   });
-  const classified = classifyQuotaState({ ...snapshot, windows });
-  const keepState = Boolean(snapshot.errorKind) || state === "unsupported" || state === "exhausted" || canKeepQuotaLowState(parsed.data)
+  const stateWindows = snapshot.runtimeErrorBuckets?.length && snapshot.source !== "runtime-error"
+    ? windows?.filter(window => !window.bucket) : windows;
+  const stateInput = { ...snapshot, state, windows: stateWindows };
+  const classified = classifyQuotaState(stateInput);
+  const keepState = Boolean(snapshot.errorKind) || state === "unsupported" || state === "exhausted" || canKeepQuotaLowState(stateInput)
     || (state === "ok" && classified === "unknown");
   const safeMessage = message && Array.from(redactLogText(message).replace(/[\p{Cc}\p{Cf}\u2028\u2029]+/gu, " ").trim()).slice(0, 160).join("");
   return { ...snapshot,
@@ -82,6 +86,7 @@ function sanitize(input: unknown, windowTimes: WeakMap<QuotaWindow, string>, res
 type StoredQuotaSnapshot = NonNullable<ReturnType<typeof sanitize>>;
 
 export function isActiveRuntimeQuotaCooldown(snapshot: UnifiedQuotaSnapshot, now: number): boolean {
+  if (snapshot.runtimeErrorBuckets?.length) return Boolean(projectQuotaSnapshot(snapshot, now).runtimeErrorBuckets?.length);
   return isRuntimeQuotaCooldown(snapshot) && (runtimeQuotaCooldownEndsAt(snapshot) > now ||
     snapshot.windows?.some(window => window.bucket !== undefined && window.resetsAt !== undefined &&
       Date.parse(window.resetsAt) > now && classifyQuotaState({ windows: [window] }) === "exhausted") === true);
@@ -103,32 +108,52 @@ function updatedBucket(update: HarnessQuotaUpdate): string | null | undefined {
 }
 
 function mergeWindowUpdate(
-  snapshot: StoredQuotaSnapshot, previous: StoredQuotaSnapshot, updatedBucket: string | null, now: number,
+  snapshot: StoredQuotaSnapshot, previous: StoredQuotaSnapshot | undefined, updatedBucket: string | null, now: number,
   windowTimes: WeakMap<QuotaWindow, string>,
 ): StoredQuotaSnapshot {
-  const retained = previous.windows?.flatMap(window => {
+  const runtimeCooldown = isRuntimeQuotaCooldown(snapshot);
+  const scopedLimit = runtimeCooldown && updatedBucket !== null;
+  const priorErrors = previous?.runtimeErrorBuckets?.length
+    ? projectQuotaSnapshot(previous, now).runtimeErrorBuckets?.filter(bucket => bucket !== updatedBucket) ?? [] : [];
+  const runtimeErrorBuckets = scopedLimit ? [...priorErrors, updatedBucket] : runtimeCooldown ? [] : priorErrors;
+  const scopedError = runtimeErrorBuckets.length > 0;
+  const retained = previous?.windows?.flatMap(window => {
     if ((window.bucket ?? null) === updatedBucket) return [];
     const sampledAt = windowTimes.get(window) ?? previous.checkedAt;
     const carried = sampledAt === snapshot.checkedAt ? window : preserveWindowReset(window, previous, sampledAt);
-    if (quotaWindowResetAt(carried, previous) <= now) return [];
+    if (quotaWindowResetAt(carried, previous) <= now &&
+        !(scopedError && isPeriodicQuotaWindow(carried, previous.source, previous.runtimeErrorBuckets))) return [];
     if (carried !== window) windowTimes.set(carried, sampledAt);
     return [carried];
   }) ?? [];
-  const { windows: updated = [], resetsAt: reportedReset, paidCreditsFallback: _fallback, message, ...next } = snapshot;
+  const { windows: reported = [], resetsAt: reportedReset, paidCreditsFallback: _fallback,
+    runtimeErrorBuckets: _reportedErrors, message, ...next } = snapshot;
+  const reportedWindows = scopedLimit && !reported.length
+    ? [{ key: updatedBucket, bucket: updatedBucket, status: "exhausted" as const }] : reported;
+  const updated = scopedLimit ? reportedWindows.map(window =>
+    preserveWindowReset({ ...window, bucket: updatedBucket }, snapshot, snapshot.checkedAt)) : reportedWindows;
   const windows = updatedBucket === null ? [...updated, ...retained] : [...retained, ...updated];
   const credits = updatedBucket === null ? snapshot : previous;
-  const merged = { ...next, windows, remaining: credits.remaining, limit: credits.limit, unit: credits.unit,
-    paidCreditsAvailable: credits.paidCreditsAvailable };
-  const paidCreditsFallback = canUsePaidQuotaFallback(merged);
-  const runtimeCooldown = isRuntimeQuotaCooldown(snapshot);
-  const resetWindows = runtimeCooldown ? updated : windows;
+  const sharedWindows = windows.filter(window => !window.bucket);
+  const shared = scopedError && credits && credits.source !== "runtime-error" &&
+    (sharedWindows.length || credits.remaining !== undefined || credits.paidCreditsAvailable) ? credits : undefined;
+  const retainedShared = updatedBucket === null ? undefined : shared;
+  const source = shared?.source ?? (scopedError ? "runtime-error" : next.source);
+  const merged = { ...next, source, windows, remaining: credits?.remaining, limit: credits?.limit, unit: credits?.unit,
+    paidCreditsAvailable: credits?.paidCreditsAvailable,
+    ...(scopedError && { runtimeErrorBuckets, balanceBreakdown: credits?.balanceBreakdown }) };
+  const stateInput = { ...merged, windows: shared ? sharedWindows : windows };
+  const paidCreditsFallback = retainedShared ? retainedShared.paidCreditsFallback : canUsePaidQuotaFallback(stateInput) || undefined;
+  const resetWindows = shared ? sharedWindows : runtimeCooldown ? updated : windows;
   const primaryKey = primaryQuotaWindowKey({ windows: resetWindows });
   const windowReset = resetWindows.find(window => window.key === primaryKey)?.resetsAt ??
     resetWindows.flatMap(window => window.resetsAt ?? []).sort()[0];
-  const resetsAt = runtimeCooldown ? reportedReset ?? windowReset : windowReset;
-  const state = runtimeCooldown ? snapshot.state : paidCreditsFallback ? "low" : classifyQuotaState(merged);
-  return { ...merged, state, ...(resetsAt && { resetsAt }),
-    ...(paidCreditsFallback ? { paidCreditsFallback: true, message: message ?? previous.message } : message ? { message } : {}) };
+  const resetsAt = retainedShared ? retainedShared.resetsAt : runtimeCooldown && !shared ? reportedReset ?? windowReset : windowReset;
+  const state = retainedShared?.state ?? (source === "runtime-error" && (runtimeCooldown || scopedError) ? "exhausted"
+    : paidCreditsFallback ? "low" : classifyQuotaState(stateInput));
+  const keptMessage = retainedShared ? retainedShared.message : message ?? (paidCreditsFallback ? previous?.message : undefined);
+  return { ...merged, state, ...(resetsAt && { resetsAt }), ...(keptMessage && { message: keptMessage }),
+    ...(paidCreditsFallback !== undefined && { paidCreditsFallback }) };
 }
 
 export function isSuccessfulQuotaRead(snapshot?: HarnessQuotaUpdate | null): boolean {
@@ -294,10 +319,18 @@ export class QuotaStore {
     const id = key(scope, scopeId, bucket);
     const previous = this.latestObservation(id);
     if (!canReplaceObservation(previous, report)) return this.get(scope, scopeId, bucket);
-    const base = previous?.windows?.length ? previous : this.items.get(id);
-    const snapshot = updatedWindowBucket !== undefined && base && base.accountFingerprint === report.accountFingerprint &&
-      !base.errorKind && !base.stale
-      ? mergeWindowUpdate(report, base, updatedWindowBucket, this.now(), this.windowTimes) : report;
+    const now = this.now();
+    const scopedLimit = updatedWindowBucket != null && isRuntimeQuotaCooldown(report);
+    const globalCooldown = previous && !previous.bucket && !previous.runtimeErrorBuckets?.length && isRuntimeQuotaCooldown(previous)
+      ? previous : undefined;
+    if (scopedLimit && globalCooldown && globalCooldown.accountFingerprint === report.accountFingerprint &&
+        isActiveRuntimeQuotaCooldown(globalCooldown, now)) return this.get(scope, scopeId, bucket);
+    const base = scopedLimit && globalCooldown ? this.items.get(id)
+      : previous?.windows?.length || previous?.runtimeErrorBuckets?.length ? previous : this.items.get(id);
+    const mergeBase = base && base.accountFingerprint === report.accountFingerprint &&
+      !base.errorKind && !base.stale && !(scopedLimit && base === globalCooldown) ? base : undefined;
+    const snapshot = updatedWindowBucket !== undefined && (mergeBase || scopedLimit)
+      ? mergeWindowUpdate(report, mergeBase, updatedWindowBucket, now, this.windowTimes) : report;
     if (previous && isDeepStrictEqual(previous, snapshot)) {
       const emitted = this.lastEmittedSnapshot.get(id);
       if (options?.forceEmit && isSuccessfulQuotaRead(previous) &&
@@ -307,12 +340,11 @@ export class QuotaStore {
       return this.get(scope, scopeId, bucket);
     }
     this.setObservation(id, snapshot);
-    if (previous && previous.checkedAt < snapshot.checkedAt && previous.accountFingerprint === snapshot.accountFingerprint &&
+    if (!scopedLimit && previous && previous.checkedAt < snapshot.checkedAt && previous.accountFingerprint === snapshot.accountFingerprint &&
       isSuccessfulQuotaRead(previous) && isSuccessfulQuotaRead(snapshot)) this.emitTransitions(previous, snapshot);
     const { checkedAt: _checkedAt, ...payload } = snapshot;
     const { checkedAt: _previousCheckedAt, ...previousPayload } = previous ?? {};
     const payloadSame = isDeepStrictEqual(previousPayload, payload);
-    const now = this.now();
     const checkedAtAdvanced = !previous || Date.parse(snapshot.checkedAt) > Date.parse(previous.checkedAt);
     const manualFreshEmit = Boolean(options?.forceEmit && checkedAtAdvanced && isSuccessfulQuotaRead(snapshot));
     const shouldEmit = !payloadSame || manualFreshEmit || now - (this.lastEmittedAt.get(id) ?? -Infinity) >= QUOTA_HEARTBEAT_MS;
@@ -336,12 +368,13 @@ export class QuotaStore {
     // A partial report retains other windows at their last measured times.
     const intervals = new Map<string, QuotaWindow[]>();
     for (const window of previous.windows ?? []) {
+      if (window.bucket && previous.runtimeErrorBuckets?.includes(window.bucket)) continue;
       const checkedAt = this.windowTimes.get(window) ?? previous.checkedAt;
       const windows = intervals.get(checkedAt) ?? [];
       windows.push(window);
       intervals.set(checkedAt, windows);
     }
-    if (!intervals.size) this.onTransition(previous, next);
+    if (!previous.windows?.length) this.onTransition(previous, next);
     for (const [checkedAt, windows] of intervals) this.onTransition({ ...previous, checkedAt, windows }, next);
   }
 
@@ -351,8 +384,10 @@ export class QuotaStore {
 
   private setObservation(id: string, snapshot: StoredQuotaSnapshot): void {
     const previous = this.items.get(id);
-    if (isRuntimeQuotaCooldown(snapshot) && previous && previous.accountFingerprint === snapshot.accountFingerprint && !previous.errorKind &&
-      previous.windows?.some(window => isPeriodicQuotaWindow(window, previous.source))) {
+    // A scoped cooldown is part of the current observation, including later shared readings.
+    if (isRuntimeQuotaCooldown(snapshot) && !snapshot.runtimeErrorBuckets?.length && previous &&
+      previous.accountFingerprint === snapshot.accountFingerprint && !previous.errorKind &&
+      previous.windows?.some(window => isPeriodicQuotaWindow(window, previous.source, previous.runtimeErrorBuckets))) {
       this.runtimeCooldowns.set(id, snapshot);
     } else {
       this.runtimeCooldowns.delete(id);

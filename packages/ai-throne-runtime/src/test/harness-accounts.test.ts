@@ -1318,6 +1318,71 @@ test("standalone sessions and location recovery select the same pool account usi
   assert.equal(adapter.loginChecks.at(-1)?.model, model);
 });
 
+test("F-02 Spark throttles only Spark while account-wide throttling and empty credits block paid selection", { timeout: 10_000 }, async t => {
+  const f = await setupPool(t), { targetId } = f.adapter;
+  const codex = "gpt-5.4", spark = "gpt-5.3-codex-spark";
+  Object.assign(f.adapter, { kind: "desktop", resolveModelQuotaBuckets: (model: string) =>
+    model === spark ? ["spark"] : model === codex ? ["codex"] : undefined });
+  await f.core(method("update"), { accountId: "next", enabled: false });
+  const open = f.adapter.openSession.bind(f.adapter);
+  let pushQuota!: (update: HarnessQuotaUpdate) => void;
+  t.mock.method(f.adapter, "openSession", async (options: HarnessSessionOptions) => {
+    const session = await open(options);
+    session.onQuota = listener => { pushQuota = listener; return () => {}; };
+    return session;
+  });
+  await f.open();
+
+  const now = Date.now(), at = (offset: number) => new Date(now + offset).toISOString();
+  const observe = (report: HarnessQuotaUpdate) => new Promise<void>(resolve => {
+    const off = f.runtime.onEvent(CORE_QUOTA_CHANGED_EVENT, payload => {
+      const event = payload as QuotaChangedEvent;
+      if (event.scope === "account" && event.scopeId === "first" && event.snapshot?.checkedAt === report.checkedAt) {
+        off();
+        resolve();
+      }
+    });
+    t.after(off);
+    pushQuota(report);
+  });
+  const resolvePool = (model?: string) =>
+    f.core<HarnessAccountPoolDecision>(method("pool.resolve"), { targetId, ...(model && { model }) });
+  const candidate = (decision: HarnessAccountPoolDecision) => decision.candidates.find(row => row.accountId === "first")!;
+  const shared = { key: "5h", usedPercent: 100, resetsAt: at(60_000) };
+  const sparkLimit = { key: "spark-5h", bucket: "spark", status: "exhausted", resetsAt: at(120_000) } as const;
+  const paid = { source: "harness-event", state: "low", remaining: 15, unit: "credits",
+    paidCreditsAvailable: true, paidCreditsFallback: true, windows: [shared] } satisfies Omit<HarnessQuotaUpdate, "checkedAt">;
+  await observe({ ...paid, checkedAt: at(0) });
+  const sparkError = { source: "runtime-error", state: "exhausted", remaining: 0, windows: [sparkLimit] } satisfies Omit<HarnessQuotaUpdate, "checkedAt">;
+  await observe({ ...sparkError, checkedAt: at(1) });
+
+  const ordinary = await Promise.all([resolvePool(codex), resolvePool()]);
+  assert.deepEqual(ordinary.map(decision => [decision.selectedAccountId, candidate(decision).tier, decision.fallbackUsed]),
+    [["first", "paid-credits", true], ["first", "paid-credits", true]]);
+  const { snapshot } = await f.core<QuotaGetResult>("quota.get", { scope: "account", scopeId: "first" });
+  assert.deepEqual([snapshot?.source, snapshot?.state, snapshot?.paidCreditsFallback, snapshot?.remaining],
+    ["harness-event", "low", true, 15]);
+  const blocked = await resolvePool(spark);
+  assert.deepEqual([blocked.exhausted, candidate(blocked).tier, blocked.earliestResetAt], [true, "cooldown", sparkLimit.resetsAt]);
+
+  await observe({ source: "runtime-error", state: "exhausted", checkedAt: at(2), resetsAt: at(30_000), message: "HTTP 429" });
+  for (const model of [codex, spark, undefined]) {
+    const decision = await resolvePool(model);
+    assert.deepEqual([decision.exhausted, decision.fallbackUsed, candidate(decision).tier, decision.earliestResetAt],
+      [true, false, "cooldown", at(30_000)]);
+  }
+  await assert.rejects(f.open(), { code: "FAILED_PRECONDITION", details: {
+    code: "ACCOUNT_POOL_EXHAUSTED", targetId, earliestResetAt: at(30_000), candidates: (await resolvePool()).candidates,
+  } });
+
+  await observe({ ...paid, checkedAt: at(3), state: "exhausted", remaining: 0, paidCreditsAvailable: undefined,
+    paidCreditsFallback: undefined, windows: [shared, sparkLimit] });
+  for (const model of [codex, spark, undefined]) {
+    const decision = await resolvePool(model);
+    assert.deepEqual([decision.exhausted, decision.fallbackUsed, candidate(decision).tier], [true, false, "exhausted"]);
+  }
+});
+
 test("standalone pool skips accounts found logged out and reports their next eligible reset", async t => {
   const { home, privateRoot, workspace, adapter, core, call, confirm } = await setupSessions(t);
   const { targetId } = adapter;

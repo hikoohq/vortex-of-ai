@@ -53,6 +53,10 @@ export interface WorkspaceTargetsEditorProps {
   onInspectionChange?: (state: WorkspaceTargetsInspectionState) => void;
   /** Fires with a derived default workspace name whenever targets or inspection update. */
   onSuggestedName?: (suggestedName: string) => void;
+  /** Optional controlled value for the manual path input (syncs typed & pasted pending text). */
+  inputValue?: string;
+  /** Fires whenever the manual path input changes (typing, paste, or cleared after adding). */
+  onInputValueChange?: (nextValue: string) => void;
   /** Compact density for inline WorkspaceSelect quick-create card. */
   compact?: boolean;
   disabled?: boolean;
@@ -263,6 +267,34 @@ export function convergeExpandAggregate(
   return out;
 }
 
+export interface PendingTargetInputResolution {
+  expanded: string;
+  error: string | null;
+  duplicate: boolean;
+}
+
+/**
+ * Resolves an unsubmitted manual target path (typed or pasted without pressing Enter):
+ * returns `null` for blank input, normalizes quotes/tilde, validates absolute path format,
+ * and detects duplicates against `currentPaths` (macOS `/var` <-> `/private/var` aware).
+ */
+export function resolvePendingTargetInput(
+  rawInput: string,
+  currentPaths: readonly string[],
+  options?: { homeDir?: string; platform?: string },
+): PendingTargetInputResolution | null {
+  const cleaned = normalizePastedDirectoryPath(rawInput);
+  const expanded = expandDirectoryTilde(cleaned, options?.homeDir, true, options?.platform).trim();
+  if (!expanded) return null;
+  const error = validateDirectoryPathFormat(expanded, options?.homeDir, options?.platform);
+  if (error) {
+    return { expanded, error, duplicate: false };
+  }
+  const key = targetMatchKey(expanded, options?.platform);
+  const duplicate = currentPaths.some((p) => targetMatchKey(p, options?.platform) === key);
+  return { expanded, error: null, duplicate };
+}
+
 /** Converts selected paths into structured `WorkspaceCreateTargetInput[]` for `workspaces.create` / `workspaces.quickCreate`. */
 export function buildWorkspaceCreateTargetsPayload(paths: readonly string[]): WorkspaceCreateTargetInput[] {
   return paths
@@ -327,6 +359,8 @@ export function WorkspaceTargetsEditor({
   onInspectTargets,
   onInspectionChange,
   onSuggestedName,
+  inputValue,
+  onInputValueChange,
   compact = false,
   disabled = false,
 }: WorkspaceTargetsEditorProps) {
@@ -341,7 +375,9 @@ export function WorkspaceTargetsEditor({
   const platform = bridge?.platform;
   const canPickDir = typeof bridge?.chooseDirectory === "function";
 
-  const [manualInput, setManualInput] = useState("");
+  const [uncontrolledManualInput, setUncontrolledManualInput] = useState("");
+  const isInputControlled = inputValue !== undefined;
+  const manualInput = isInputControlled ? inputValue : uncontrolledManualInput;
   const [inputError, setInputError] = useState<string | null>(null);
   const [inspectState, setInspectState] = useState<WorkspaceTargetsInspectionState>({
     loading: false,
@@ -362,6 +398,21 @@ export function WorkspaceTargetsEditor({
   onSuggestedNameRef.current = onSuggestedName;
   const onInspectTargetsRef = useRef(onInspectTargets);
   onInspectTargetsRef.current = onInspectTargets;
+  const onInputValueChangeRef = useRef(onInputValueChange);
+  onInputValueChangeRef.current = onInputValueChange;
+
+  const updateManualInput = (nextValue: string) => {
+    if (!isInputControlled) {
+      setUncontrolledManualInput(nextValue);
+    }
+    onInputValueChangeRef.current?.(nextValue);
+  };
+
+  useEffect(() => {
+    if (!manualInput && inputError) {
+      setInputError(null);
+    }
+  }, [manualInput, inputError]);
 
   const effectiveDefaultDir = useMemo(
     () => resolveDefaultWorkspacesDir(preferences.defaultWorkspacesDir, homeDir, platform),
@@ -514,25 +565,23 @@ export function WorkspaceTargetsEditor({
   }, [inspectState.result, platform]);
 
   const appendTargetPath = (rawPath: string) => {
-    const expanded = expandDirectoryTilde(normalizePastedDirectoryPath(rawPath), homeDir, true, platform).trim();
-    if (!expanded) return;
-    const formatErr = validateDirectoryPathFormat(expanded, homeDir, platform);
-    if (formatErr) {
-      setInputError(formatErr);
-      toast.push({ tone: "error", text: formatErr });
+    const resolved = resolvePendingTargetInput(rawPath, paths, { homeDir, platform });
+    if (!resolved) return;
+    if (resolved.error) {
+      setInputError(resolved.error);
+      toast.push({ tone: "error", text: resolved.error });
       focusFormField(fieldId);
       return;
     }
-    const key = targetMatchKey(expanded, platform);
-    if (paths.some((p) => targetMatchKey(p, platform) === key)) {
+    if (resolved.duplicate) {
       const dupMsg = wct("targets.err.duplicatePath");
       setInputError(dupMsg);
       toast.push({ tone: "error", text: dupMsg });
       focusFormField(fieldId);
       return;
     }
-    const next = [...paths, expanded];
-    setManualInput("");
+    const next = [...paths, resolved.expanded];
+    updateManualInput("");
     setInputError(null);
     onPathsChange(next);
     const suggested = deriveWorkspaceNameFromTargets(next, null, platform);
@@ -566,7 +615,7 @@ export function WorkspaceTargetsEditor({
     event.preventDefault();
     const cleaned = normalizePastedDirectoryPath(pasted);
     const expanded = expandDirectoryTilde(cleaned, homeDir, false, platform);
-    setManualInput(expanded);
+    updateManualInput(expanded);
     setInputError(null);
   };
 
@@ -682,7 +731,7 @@ export function WorkspaceTargetsEditor({
             aria-invalid={Boolean(inputError) || undefined}
             aria-describedby={`${fieldId}-err`}
             onChange={(event) => {
-              setManualInput(expandDirectoryTilde(event.target.value, homeDir, false, platform));
+              updateManualInput(expandDirectoryTilde(event.target.value, homeDir, false, platform));
               if (inputError) setInputError(null);
             }}
             onPaste={handleInputPaste}

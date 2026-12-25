@@ -1,4 +1,7 @@
 import * as assert from "node:assert/strict";
+import { mkdtempSync, realpathSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { describe, it } from "node:test";
 import type { WorkspaceInspectTargetsResult } from "@hikoo-core/ai-law-contracts";
 import {
@@ -10,6 +13,7 @@ import {
   getTargetsBlockingError,
   hasBlockingTargetIssues,
   resolveEffectiveTargetPreview,
+  resolvePendingTargetInput,
 } from "./workspace-targets-editor.js";
 
 describe("WorkspaceTargetsEditor pure helpers", () => {
@@ -134,5 +138,62 @@ describe("WorkspaceTargetsEditor pure helpers", () => {
     assert.equal(preview.isDirectSingleInPlace, true);
     assert.equal(preview.directInPlacePath, "/tmp/real-repo");
     assert.equal(preview.mergedAliasesToSingle, true);
+  });
+
+  it("F-12: resolves pasted pending paths with quotes, tilde, trailing slash, and macOS /var <-> /private/var deduplication", () => {
+    const tmpBase = mkdtempSync(join(tmpdir(), "wte-f12-"));
+    const realTmp = realpathSync(tmpBase);
+    try {
+      // Blank & empty-quote inputs return null
+      assert.equal(resolvePendingTargetInput("", []), null);
+      assert.equal(resolvePendingTargetInput("   ", []), null);
+      assert.equal(resolvePendingTargetInput('""', []), null);
+
+      // Quoted real-host path with trailing slash resolves cleanly for submission
+      const quoted = resolvePendingTargetInput(`  "${realTmp}/"  `, [], {
+        homeDir: "/Users/alice",
+        platform: process.platform,
+      });
+      assert.deepEqual(quoted, {
+        expanded: `${realTmp}/`,
+        error: null,
+        duplicate: false,
+      });
+      assert.deepEqual(buildWorkspaceCreateTargetsPayload([quoted!.expanded]), [{ sourcePath: `${realTmp}/` }]);
+
+      // Tilde path expands with homeDir
+      const tilde = resolvePendingTargetInput("'~/projects/demo/'", [], {
+        homeDir: "/Users/alice",
+        platform: "darwin",
+      });
+      assert.deepEqual(tilde, {
+        expanded: "/Users/alice/projects/demo/",
+        error: null,
+        duplicate: false,
+      });
+
+      // Anti-case: relative path returns explicit format error
+      const invalid = resolvePendingTargetInput("relative/repo", [], {
+        homeDir: "/Users/alice",
+        platform: "darwin",
+      });
+      assert.ok(invalid, "non-blank invalid input must return a resolution object");
+      assert.equal(invalid.expanded, "relative/repo");
+      assert.ok(invalid.error, "relative path must return format error");
+      assert.equal(invalid.duplicate, false);
+
+      // Anti-case: pasting an isomorphic macOS /var vs /private/var path already in currentPaths marks duplicate=true
+      const dup = resolvePendingTargetInput('"/var/tmp/repo/"', ["/private/var/tmp/repo"], {
+        homeDir: "/Users/alice",
+        platform: "darwin",
+      });
+      assert.deepEqual(dup, {
+        expanded: "/var/tmp/repo/",
+        error: null,
+        duplicate: true,
+      });
+    } finally {
+      rmSync(tmpBase, { recursive: true, force: true });
+    }
   });
 });

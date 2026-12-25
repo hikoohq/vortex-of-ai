@@ -227,6 +227,63 @@ test("alternating Codex single-bucket observations keep the other account window
   await reloaded.dispose();
 });
 
+test("F-02 a Spark cooldown retains the cached balance and a newer shared report across reload", async t => {
+  const { home, privateRoot } = await setupSessions(t), now = Date.UTC(2026, 0, 1);
+  t.mock.timers.enable({ apis: ["Date"], now });
+  const at = (offset: number) => new Date(now + offset).toISOString();
+  const shared = { key: "5h", usedPercent: 100, resetsAt: at(180_000) };
+  const spark = { key: "spark-5h", bucket: "spark", status: "exhausted", resetsAt: at(120_000) } as const;
+  const paidReport = { source: "adapter-query", state: "low", remaining: 15, unit: "credits",
+    paidCreditsAvailable: true, paidCreditsFallback: true, windows: [shared] } satisfies Omit<HarnessQuotaUpdate, "checkedAt">;
+  const store = new QuotaStore(home, privateRoot);
+  const sample = { key: spark.key, bucket: spark.bucket, resetsAt: spark.resetsAt, usedPercent: 20 };
+  store.record("account", "work", { ...paidReport, checkedAt: at(0), windows: [shared, sample] });
+  await store.dispose();
+  const transition = t.mock.fn();
+  const cached = new QuotaStore(home, privateRoot, undefined, undefined, undefined, transition);
+  await cached.load();
+
+  const cooldown = { source: "runtime-error", state: "exhausted", remaining: 0, windows: [spark] } satisfies Omit<HarnessQuotaUpdate, "checkedAt">;
+  const snapshot = cached.record("account", "work", { ...cooldown, checkedAt: at(1) })!;
+  assert.deepEqual([snapshot.source, snapshot.state, snapshot.paidCreditsFallback, snapshot.runtimeErrorBuckets],
+    ["adapter-query", "low", true, ["spark"]]);
+  const standard = projectQuotaForBuckets(snapshot, ["codex"]);
+  assert.deepEqual([standard.state, standard.paidCreditsFallback, standard.remaining], ["low", true, 15]);
+  assert.equal(transition.mock.callCount(), 0);
+  await cached.dispose();
+
+  const active = new QuotaStore(home, privateRoot);
+  await active.load();
+  const reloaded = active.get("account", "work")!;
+  assert.deepEqual([reloaded.source, reloaded.state, reloaded.paidCreditsFallback, reloaded.runtimeErrorBuckets],
+    ["adapter-query", "low", true, ["spark"]]);
+  const next = await active.refresh("account", "work", async () => {
+    active.observe("account", "work", { ...cooldown, checkedAt: at(2) });
+    return { ...paidReport, state: "exhausted", checkedAt: at(3), updatedWindowBucket: null,
+      remaining: 0, paidCreditsAvailable: undefined, paidCreditsFallback: undefined };
+  });
+  assert.deepEqual([next.snapshot?.source, next.snapshot?.remaining, next.snapshot?.runtimeErrorBuckets],
+    ["adapter-query", 0, ["spark"]]);
+
+  const global = { source: "runtime-error", state: "exhausted", checkedAt: at(4), resetsAt: at(60_000) } as const;
+  const globalObservation = active.record("account", "work", global);
+  assert.deepEqual(active.record("account", "work", { ...cooldown, checkedAt: at(5) }), globalObservation);
+  await active.dispose();
+
+  const reopened = new QuotaStore(home, privateRoot);
+  await reopened.load();
+  assert.equal(projectQuotaForBuckets(reopened.get("account", "work")!, ["codex"]).source, "runtime-error");
+  t.mock.timers.tick(60_000);
+  const beforeReset = reopened.get("account", "work")!;
+  assert.equal(projectQuotaForBuckets(beforeReset, ["spark"]).resetsAt, spark.resetsAt);
+  assert.equal(projectQuotaForBuckets(beforeReset, ["codex"]).paidCreditsFallback, undefined);
+  t.mock.timers.tick(60_000);
+  const recovered = reopened.get("account", "work")!;
+  assert.deepEqual([recovered.source, recovered.state, recovered.remaining, recovered.windows, recovered.runtimeErrorBuckets],
+    ["adapter-query", "exhausted", 0, [shared], undefined]);
+  await reopened.dispose();
+});
+
 test("quota limits offline profiles and plugin events to their authorized scope", async t => {
   const { home, privateRoot, adapter: { targetId } } = await setupSessions(t), seen: string[] = [];
   const own = join(privateRoot, "harness-accounts", targetId, "work"), member = memberAccountProfile(privateRoot, targetId, "project", "lead", "work");

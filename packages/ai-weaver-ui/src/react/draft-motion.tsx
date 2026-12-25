@@ -70,15 +70,41 @@ export function isReducedMotionActive(): boolean {
   return typeof window !== "undefined" && window.matchMedia?.("(prefers-reduced-motion: reduce)").matches === true;
 }
 
-export function shouldIgnoreFormEsc(event: ReactKeyboardEvent | KeyboardEvent): boolean {
+const ACTIVE_OVERLAY_SELECTOR =
+  '.paper-popover, .sp-popover, .sp-menu-list, [role="listbox"], [role="menu"], [role="dialog"], [role="alertdialog"]';
+const INACTIVE_OVERLAY_ANCESTOR_SELECTOR =
+  '[hidden], [inert], [aria-hidden="true"], [data-scope-active="false"], [data-state="closing"]';
+
+function isOverlayNodeInactive(el: Element): boolean {
+  if (typeof el.closest === "function" && el.closest(INACTIVE_OVERLAY_ANCESTOR_SELECTOR)) {
+    return true;
+  }
+  let cur: Element | null = el;
+  while (cur) {
+    const htmlEl = cur as HTMLElement;
+    if (htmlEl.inert === true || htmlEl.hidden === true) return true;
+    cur = cur.parentElement ?? (cur.parentNode && cur.parentNode.nodeType === 1 ? (cur.parentNode as Element) : null);
+  }
+  return false;
+}
+
+export function shouldIgnoreFormEsc(
+  event: ReactKeyboardEvent | KeyboardEvent,
+  container?: HTMLElement | null,
+): boolean {
   if (event.key !== "Escape") return true;
   if (event.defaultPrevented) return true;
   const nativeEvent = "nativeEvent" in event ? event.nativeEvent : event;
   if (nativeEvent.isComposing || (nativeEvent as KeyboardEvent).keyCode === 229) return true;
   const target = event.target instanceof HTMLElement ? event.target : null;
   if (target?.closest('[aria-expanded="true"], [role="combobox"][aria-expanded="true"]')) return true;
-  if (typeof document !== "undefined" && document.querySelector('.sp-popover, [role="listbox"], [role="dialog"]')) {
-    return true;
+  if (typeof document !== "undefined") {
+    const overlays = document.querySelectorAll(ACTIVE_OVERLAY_SELECTOR);
+    for (const el of overlays) {
+      if (container && el === container) continue;
+      if (isOverlayNodeInactive(el)) continue;
+      return true;
+    }
   }
   return false;
 }
