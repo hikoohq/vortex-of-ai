@@ -6,7 +6,9 @@ import { test, type TestContext } from "node:test";
 import { HOST_MCP_STALE_EVENT, type HarnessInstallation, type HarnessRecoverOptions, type HarnessTargetKind,
   type HostMcpStaleStatus, type HostMcpSyncResult, type NotificationCenterSnapshot } from "@hikoo-core/ai-law-contracts";
 import { writeResource } from "@hikoo-core/ai-scroll-spec";
+import { invalidateHarnessCapabilities } from "../harness-capabilities.js";
 import { Notifications } from "../notifications.js";
+import { FakeAdapter } from "./fake-adapter.js";
 import { owner, setupSessions } from "./session-fixture.js";
 
 test("only registered desktop engines appear in the quick restart list", async t => {
@@ -93,6 +95,69 @@ test("desktop restart rechecks the installation before dispatch and allows retry
   recheck.mock.restore();
   assert.deepEqual(await reload("reopen-desktop"), { recovered: true, action: "reopen-desktop" });
   assert.equal(recover.mock.callCount(), 1);
+});
+
+function pauseDesktopProbe(t: TestContext, adapter: FakeAdapter) {
+  let enter!: () => void, resume!: () => void;
+  const entered = new Promise<void>(resolve => { enter = resolve; });
+  const waiting = new Promise<void>(resolve => { resume = resolve; });
+  const probe = adapter.probe.bind(adapter);
+  t.mock.method(adapter, "probe", async (entry: string) => {
+    enter();
+    await waiting;
+    return probe(entry);
+  });
+  return { entered, resume };
+}
+
+test("desktop restart rejects a registration rebound to another target while selecting the installation", { timeout: 5_000 }, async t => {
+  const { adapter, chase, core, entryPath, recover, reload, root } = await setupDesktopRestart(t, "desktop");
+  const other = new FakeAdapter(adapter.nativeDir, "alternate-desktop");
+  const recoverOther = t.mock.fn(async ({ action }: HarnessRecoverOptions) => ({ recovered: true, action }));
+  Object.assign(other.capabilities, adapter.capabilities);
+  Object.assign(other, { kind: "desktop", recover: recoverOther });
+  chase.adapters.register(other);
+  const otherEntry = join(root, "alternate-desktop");
+  await writeFile(otherEntry, "Fixture executable\n", { mode: 0o755 });
+
+  invalidateHarnessCapabilities(adapter, entryPath);
+  const { entered, resume } = pauseDesktopProbe(t, adapter);
+  const pending = reload("reopen-desktop");
+  try {
+    await Promise.race([entered, pending]);
+    const saved = await core<{ targetId: string; granted: boolean }>("harnesses.save", {
+      id: "local", targetId: other.targetId, entryPath: otherEntry, confirm: true,
+    });
+    assert.deepEqual([saved.targetId, saved.granted], [other.targetId, true]);
+  } finally { resume(); }
+  await assert.rejects(pending, { code: "FAILED_PRECONDITION", message: "The registered Harness changed. Select the desktop app again." });
+  assert.deepEqual([recover.mock.callCount(), recoverOther.mock.callCount()], [0, 0]);
+
+  assert.deepEqual(await core("hostMcp.reload", { targetId: other.targetId, harnessId: "local", action: "reopen-desktop", confirmed: true }),
+    { recovered: true, action: "reopen-desktop" });
+  assert.deepEqual([recover.mock.callCount(), recoverOther.mock.callCount()], [0, 1]);
+  assert.equal(recoverOther.mock.calls[0].arguments[0].installation.entryPath, otherEntry);
+});
+
+test("desktop restart rejects a replaced adapter before dispatch and retries with the current instance", { timeout: 5_000 }, async t => {
+  const { adapter, chase, list, recover, reload } = await setupDesktopRestart(t, "desktop");
+  assert.equal((await list()).restartTargets.length, 1);
+  const replacement = new FakeAdapter(adapter.nativeDir, adapter.targetId);
+  const recoverReplacement = t.mock.fn(async ({ action }: HarnessRecoverOptions) => ({ recovered: true, action }));
+  Object.assign(replacement.capabilities, adapter.capabilities);
+  Object.assign(replacement, { kind: "desktop", recover: recoverReplacement });
+
+  const { entered, resume } = pauseDesktopProbe(t, adapter);
+  const pending = reload("reopen-desktop");
+  try {
+    await Promise.race([entered, pending]);
+    chase.adapters.register(replacement, { replace: true });
+  } finally { resume(); }
+  await assert.rejects(pending, { code: "FAILED_PRECONDITION", message: "The desktop adapter changed. Select the desktop app again." });
+  assert.deepEqual([recover.mock.callCount(), recoverReplacement.mock.callCount()], [0, 0]);
+
+  assert.deepEqual(await reload("reopen-desktop"), { recovered: true, action: "reopen-desktop" });
+  assert.deepEqual([recover.mock.callCount(), recoverReplacement.mock.callCount()], [0, 1]);
 });
 
 test("Host MCP offers client restart cards only for eligible desktop installations", async t => {

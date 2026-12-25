@@ -1532,6 +1532,45 @@ describe("FeedbackView dual-track privacy notice, public Issue opt-in, and recei
     }
   });
 
+  it("BULL-09 / #46: revoking public Issue opt-in persists across tab switch and submits publishPublicIssue=false", async () => {
+    const { bridge, submittedPayloads } = makeFeedbackBridge({ locale: "zh-CN" });
+    await withFeedbackView(bridge, async ({ container, render }) => {
+      await render();
+      await act(async () => {
+        (getReactProps(findTextarea(container))?.onChange as (e: { target: { value: string } }) => void)({
+          target: { value: "先勾选公开 Issue 后主动取消，切页再切回提交，必须按私有反馈提交。" },
+        });
+        (getReactProps(findPublicCheckbox(container))?.onChange as (e: { target: { checked: boolean } }) => void)({
+          target: { checked: true },
+        });
+        await flushMicrotasks();
+      });
+      assert.equal(findPublicCheckbox(container).checked, true);
+      assert.ok(findButtonByText(container, /^提交并公开脱敏摘要$/));
+
+      // User explicitly revokes opt-in before switching away and returning.
+      await act(async () => {
+        (getReactProps(findPublicCheckbox(container))?.onChange as (e: { target: { checked: boolean } }) => void)({
+          target: { checked: false },
+        });
+        await flushMicrotasks();
+      });
+      assert.equal(findPublicCheckbox(container).checked, false);
+      assert.ok(findButtonByText(container, /^提交反馈$/));
+
+      await render({ active: false });
+      await render({ active: true });
+      await act(async () => { await flushMicrotasks(4); });
+      assert.equal(findPublicCheckbox(container).checked, false, "#46: tab switch must keep revoked publishPublicIssue=false");
+      assert.ok(findButtonByText(container, /^提交反馈$/));
+
+      await clickFeedbackButton(container, /^提交反馈$/);
+      await act(async () => { await flushMicrotasks(6); });
+      assert.equal(submittedPayloads.length, 1);
+      assert.equal(submittedPayloads[0]?.publishPublicIssue, false, "#46: revoked opt-in must submit publishPublicIssue=false");
+    });
+  });
+
   it("QuickFeedbackOverlayApp uses monotonic local prefillSeq across recaptures + reopen and RailFeedbackButton sets accessible dialog attrs", async () => {
     const { QuickFeedbackOverlayApp, RailFeedbackButton } = await loadModule();
     const prevLocale = i18n.get();

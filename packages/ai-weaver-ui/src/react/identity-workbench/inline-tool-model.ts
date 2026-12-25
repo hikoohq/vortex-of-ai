@@ -343,7 +343,7 @@ export function inlineMcpHttpUrlErrorMessage(raw: string): string | undefined {
     case "credentials":
       return tr(
         "shared.identity.toolDrawer.valUrlCredentials",
-        "请勿在 URL 中嵌入用户名或密码，请通过下方「访问密钥」加密保存。",
+        "请勿在 URL 中嵌入用户名或密码，请改用加密的「访问密钥」（未声明密钥项时请前往「工具」新增）。",
       );
     case "invalid":
       return tr(

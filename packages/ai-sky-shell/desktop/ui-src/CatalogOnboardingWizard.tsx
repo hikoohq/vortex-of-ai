@@ -143,8 +143,6 @@ export function CatalogOnboardingWizard({
 
   const discoverSeqRef = useRef(0);
   const wasOpenRef = useRef(false);
-  const userTouchedTokensRef = useRef<Set<string>>(new Set());
-  const mismatchedIdsRef = useRef<Set<string>>(new Set());
 
   const mergedAdapters = useMemo(
     () => (discoveredAdapters.length > 0 ? discoveredAdapters : adapters),
@@ -210,12 +208,11 @@ export function CatalogOnboardingWizard({
     if (open && !wasOpenRef.current) {
       setStep(initialStep);
       setBatchResult(null);
+      setCheckedKeys(new Set());
       setUserSelectedHarnessId(null);
       setRecommendedHarnessId(null);
       setRecommendedHarnessLabel(null);
       setHasScanned(false);
-      userTouchedTokensRef.current.clear();
-      mismatchedIdsRef.current.clear();
     } else if (!open && wasOpenRef.current) {
       setHasScanned(false);
     }
@@ -230,28 +227,19 @@ export function CatalogOnboardingWizard({
 
   useEffect(() => {
     setCheckedKeys((prev) => {
+      if (prev.size === 0) return prev;
       const next = new Set<string>();
       for (const item of candidates) {
         if (!item.needsTrustAction) continue;
         const token = candidateSelectionToken(item);
-        const wasMismatched =
-          mismatchedIdsRef.current.has(item.key) ||
-          mismatchedIdsRef.current.has(`${item.targetId}\0${item.entryPath}`);
-        if (userTouchedTokensRef.current.has(token)) {
-          if (prev.has(token)) next.add(token);
-        } else if (item.defaultChecked && !wasMismatched) {
-          next.add(token);
-        }
+        if (prev.has(token)) next.add(token);
       }
-      return next;
+      return next.size === prev.size ? prev : next;
     });
   }, [candidates]);
 
   const toggleCandidate = (item: OnboardingCandidateItem) => {
     const token = candidateSelectionToken(item);
-    userTouchedTokensRef.current.add(token);
-    mismatchedIdsRef.current.delete(item.key);
-    mismatchedIdsRef.current.delete(`${item.targetId}\0${item.entryPath}`);
     setCheckedKeys((prev) => {
       const next = new Set(prev);
       if (next.has(token)) next.delete(token);
@@ -277,24 +265,11 @@ export function CatalogOnboardingWizard({
 
   const handleToggleSelectAll = () => {
     if (trusting || pendingActionableCount === 0) return;
-    const selectAll = !allActionableSelected;
-    for (const item of actionableCandidates) {
-      const token = candidateSelectionToken(item);
-      userTouchedTokensRef.current.add(token);
-      if (selectAll) {
-        mismatchedIdsRef.current.delete(item.key);
-        mismatchedIdsRef.current.delete(`${item.targetId}\0${item.entryPath}`);
-      }
-    }
-    setCheckedKeys((prev) => {
-      const next = new Set(prev);
-      for (const item of actionableCandidates) {
-        const token = candidateSelectionToken(item);
-        if (selectAll) next.add(token);
-        else next.delete(token);
-      }
-      return next;
-    });
+    setCheckedKeys(
+      allActionableSelected
+        ? new Set()
+        : new Set(actionableCandidates.map((item) => candidateSelectionToken(item))),
+    );
   };
 
   const handleTrustSelected = async () => {
@@ -322,9 +297,6 @@ export function CatalogOnboardingWizard({
           if (!item) continue;
           const token = candidateSelectionToken(item);
           mismatchedTokens.add(token);
-          userTouchedTokensRef.current.add(token);
-          mismatchedIdsRef.current.add(item.key);
-          mismatchedIdsRef.current.add(`${item.targetId}\0${item.entryPath}`);
         }
         if (mismatchedTokens.size > 0) {
           setCheckedKeys((prev) => {

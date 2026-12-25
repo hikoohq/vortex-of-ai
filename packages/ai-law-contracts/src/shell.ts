@@ -7,14 +7,16 @@ export const VORTEX_BRIDGE_GLOBAL = "__vortexShell" as const;
 
 export function parseExternalHttpUrl(raw: unknown): string {
   const invalid = () => invalidArgument("Expected an HTTP or HTTPS URL without credentials.");
+  const maxLength = 4096;
   if (typeof raw !== "string") throw invalid();
   const trimmed = raw.trim();
-  if (trimmed.length > 4096 || /[\s\p{Cc}]/u.test(trimmed) || !/^https?:\/\/[^/\\?#]/i.test(trimmed)) throw invalid();
+  if (trimmed.length > maxLength || /[\s\p{Cc}]/u.test(trimmed) || !/^https?:\/\/[^/\\?#]/i.test(trimmed)) throw invalid();
   let parsed: URL;
   try { parsed = new URL(trimmed); } catch { throw invalid(); }
-  if ((parsed.protocol !== "http:" && parsed.protocol !== "https:") || !parsed.hostname ||
+  const href = parsed.href;
+  if (href.length > maxLength || (parsed.protocol !== "http:" && parsed.protocol !== "https:") || !parsed.hostname ||
       parsed.username || parsed.password || /^https?:\/\/[^/?#]*@/i.test(trimmed)) throw invalid();
-  return parsed.href;
+  return href;
 }
 
 export type ThemeMode = "day" | "night" | "system";

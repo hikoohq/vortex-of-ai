@@ -565,7 +565,7 @@ export class OpenResources {
         if (!desktop) throw notSupported("This Harness installation cannot restart a desktop app.");
         if (desktops.length > 1)
           throw failedPrecondition("Select a registered Harness to restart.", { targetId: target });
-        const recover = () => this.locations.recover({ harness: desktop.id, action, confirmed }, true);
+        const recover = () => this.locations.recover({ harness: desktop.id, action, confirmed }, target);
         return this.reopenDesktop(target, desktop.id, recover, services.refreshHostMcp);
       },
     };

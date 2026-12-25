@@ -1426,7 +1426,7 @@ export const DEFAULT_MESSAGES: MessageBundle = {
   "shared.identity.toolDrawer.valUrlWhitespace": { "zh-CN": "服务地址不能包含空格或换行。", en: "Endpoint URL must not contain spaces or line breaks." },
   "shared.identity.toolDrawer.valUrlProtocol": { "zh-CN": "服务地址必须以 http:// 或 https:// 开头。", en: "Endpoint URL must start with http:// or https://." },
   "shared.identity.toolDrawer.valUrlInvalid": { "zh-CN": "请输入合法的服务地址 URL（例如 https://example.com/mcp）。", en: "Enter a valid endpoint URL (for example https://example.com/mcp)." },
-  "shared.identity.toolDrawer.valUrlCredentials": { "zh-CN": "请勿在 URL 中嵌入用户名或密码，请通过下方「访问密钥」加密保存。", en: "Do not embed credentials in the URL. Store them in Access Secrets below instead." },
+  "shared.identity.toolDrawer.valUrlCredentials": { "zh-CN": "请勿在 URL 中嵌入用户名或密码，请改用加密的「访问密钥」（未声明密钥项时请前往「工具」新增）。", en: "Do not embed credentials in the URL. Use encrypted Access Secrets instead (or add secret keys in Tools if none are declared)." },
   "shared.identity.toolDrawer.valContentRequired": { "zh-CN": "请输入 SKILL.md 正文内容。", en: "SKILL.md content cannot be empty." },
   "shared.identity.toolDrawer.valComboMinItems": { "zh-CN": "工具组合至少保留 1 项 Skill 或 MCP。", en: "A combination must keep at least 1 Skill or MCP." },
   "shared.identity.toolDrawer.advancedTitle": { "zh-CN": "连接设置（高级）", en: "Connection Settings (Advanced)" },

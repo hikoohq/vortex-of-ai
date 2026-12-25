@@ -207,12 +207,14 @@ export class Locations {
       ? await this.prepareLocation(target, adapter, installation) : undefined;
     return { ...(nativeExtensions !== undefined && { nativeExtensions }), ...(location && { environment: location.environment }) };
   }
-  async recover(params: Record<string, unknown>, requireDesktopRestart = false) {
+  async recover(params: Record<string, unknown>, desktopTargetId?: string) {
     const { action, confirmed, ...targetParams } = params;
     if (action !== "reload-mcp" && action !== "reopen-desktop") throw invalidArgument("Unknown host recovery action.");
     if (confirmed !== undefined && typeof confirmed !== "boolean") throw invalidArgument("confirmed must be a boolean.");
     if (Object.hasOwn(targetParams, "worktree")) throw invalidArgument("Unsupported location parameter.");
     const target = await this.resolveTarget(targetParams, "recovering the harness host");
+    if (desktopTargetId !== undefined && target.harness.targetId !== desktopTargetId)
+      throw failedPrecondition("The registered Harness changed. Select the desktop app again.");
     const adapter = this.adapterFor(target.harness.targetId);
     if (!adapter.capabilities.recoveryActions?.includes(action) || !adapter.recover) throw notSupported("Host recovery unavailable.");
     if (action === "reopen-desktop") {
@@ -226,9 +228,11 @@ export class Locations {
     if (!installation.available) throw failedPrecondition("Harness installation is unavailable.");
     if (action === "reopen-desktop") {
       const capabilities = mergeHarnessCapabilities(adapter.capabilities, installation.capabilities);
-      if (!capabilities.openDesktop || (requireDesktopRestart && !canRestartDesktop(adapter, installation)))
+      if (!capabilities.openDesktop || (desktopTargetId !== undefined && !canRestartDesktop(adapter, installation)))
         throw notSupported("This Harness installation cannot open a desktop app.");
       const { environment } = await this.desktopOptions(target, adapter, installation);
+      if (desktopTargetId !== undefined && this.adapterFor(desktopTargetId) !== adapter)
+        throw failedPrecondition("The desktop adapter changed. Select the desktop app again.");
       return adapter.recover({ action, installation, cwd, ...(environment && { environment }) });
     }
     if (target.route.mode === "account" || target.route.mode === "account-pool") {

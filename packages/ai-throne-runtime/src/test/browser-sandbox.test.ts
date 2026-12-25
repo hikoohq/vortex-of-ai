@@ -8,9 +8,10 @@ import { test } from "node:test";
 import { promisify } from "node:util";
 import { probeWorkspaceSeatbelt, readGroup, readWorkspaceFile, workspacePaths, writeGroup, writeResource,
   writeWorkspaceFile } from "@hikoo-core/ai-scroll-spec";
+import { prepareHarnessEgress } from "../harness-egress.js";
 import { NetworkService } from "../network-service.js";
 import { resolveSessionSandbox } from "../session-helpers.js";
-import { listenLoopback, setTestEnv } from "./daemon-fixture.js";
+import { listenLoopback, setTestEnv, temporaryDirectory } from "./daemon-fixture.js";
 import { setupSessions, written } from "./session-fixture.js";
 
 const browser = { kind: "mcp", id: "headless-browser" } as const;
@@ -29,6 +30,37 @@ function throughProxy(proxy: string, target: string) {
     }).once("error", reject).end();
   });
 }
+
+test("all-local proxy-routed CLI sessions honor adapter support for an outer write boundary", async t => {
+  const root = await temporaryDirectory(t, "browser-egress-");
+  const network = { openHarnessProxy: async () => ({ url: "http://127.0.0.1:1", localPortMode: "all-local",
+    egressMode: "proxy-routed", release: async () => {} }) } as unknown as NetworkService;
+  const sandboxEnv = { ELECTRON_DISABLE_SANDBOX: "1", PLAYWRIGHT_MCP_SANDBOX: "false",
+    AGENT_BROWSER_ARGS: "--no-sandbox", AGENT_BROWSER_SOCKET_DIR: join(root, "socket") };
+  const workspace = { requested: true, rules: "(deny file-write*)", sandboxEnv };
+
+  const legacy = await prepareHarnessEgress(network, process.execPath, "cli", {}, root, { workspace, spawnPrefix: false });
+  t.after(() => legacy.release());
+  assert.equal(legacy.warning?.code, "WORKSPACE_SANDBOX_UNAVAILABLE");
+  assert.equal(legacy.entryPath, process.execPath);
+  const legacyEnv = legacy.environment.env!;
+  assert.equal(legacyEnv.HIKOO_SANDBOX_EXEC, undefined);
+  assert.equal(legacyEnv.HIKOO_SANDBOX_WRITE_BOUNDARY, undefined);
+  for (const key of Object.keys(sandboxEnv)) assert.equal(legacyEnv[key], undefined, key);
+
+  const seatbelt = process.platform === "darwin" ? await probeWorkspaceSeatbelt() : undefined;
+  await t.test("a supported CLI gets the system action rules and browser defaults", {
+    skip: !seatbelt || (seatbelt.nested === true && "Outer Seatbelt rejects nested profiles"),
+  }, async t => {
+    const guarded = await prepareHarnessEgress(network, process.execPath, "cli", {}, root, { workspace, spawnPrefix: true });
+    t.after(() => guarded.release());
+    assert.equal(guarded.warning, undefined);
+    const env = guarded.environment.env!;
+    assert.equal(env.HIKOO_SANDBOX_WRITE_BOUNDARY, "1");
+    assert.match(await readFile(env.HIKOO_SANDBOX_EXEC, "utf8"), /\(deny lsopen\)/);
+    for (const [key, value] of Object.entries(sandboxEnv)) assert.equal(env[key], value, key);
+  });
+});
 
 test("a browser seat can reach an unapproved loopback port while its workspace peer is blocked", async t => {
   const f = await setupSessions(t);

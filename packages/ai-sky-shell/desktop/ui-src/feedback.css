@@ -475,28 +475,43 @@
 }
 
 .hikoo-fb-receipt-dock {
-  position: fixed;
-  right: 20px;
-  bottom: 20px;
-  z-index: var(--sp-z-header);
+  position: sticky;
+  top: 8px;
+  z-index: var(--sp-z-sticky);
   display: grid;
   gap: 10px;
-  width: min(560px, calc(100vw - 24px));
-  max-width: calc(100vw - 24px);
+  width: 100%;
   pointer-events: auto;
+}
+
+.hikoo-fb-receipt-dock .sp-notice,
+.hikoo-fb-receipt-inline .sp-notice {
+  flex-wrap: wrap;
+  border: 1px solid var(--sp-tone-ok-border, var(--sp-line-strong));
+  background: color-mix(in srgb, var(--sp-tone-ok) 12%, var(--sp-paper-raised));
 }
 
 .hikoo-fb-receipt-dock .sp-notice {
   box-shadow: var(--sp-shadow-l, var(--sp-shadow-m));
 }
 
+.hikoo-fb-receipt-dock .sp-notice-body,
+.hikoo-fb-receipt-inline .sp-notice-body {
+  flex: 1 1 calc(100% - 28px);
+}
+
+.hikoo-fb-receipt-dock .sp-notice-actions,
+.hikoo-fb-receipt-inline .sp-notice-actions {
+  flex: 1 0 100%;
+  align-self: stretch;
+  padding-inline-start: 26px;
+  margin-top: 2px;
+}
+
 @media (max-width: 640px) {
-  .hikoo-fb-receipt-dock {
-    left: 50%;
-    right: auto;
-    bottom: 12px;
-    transform: translateX(-50%);
-    width: calc(100vw - 24px);
+  .hikoo-fb-receipt-dock .sp-notice-actions,
+  .hikoo-fb-receipt-inline .sp-notice-actions {
+    padding-inline-start: 0;
   }
 }
 

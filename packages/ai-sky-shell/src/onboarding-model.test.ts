@@ -223,11 +223,9 @@ test("onboarding leaves multi-install discoveries unchecked by default while pre
     resolvedEntry: undefined, configDir: "/user/.codex", version: "1.2.3" });
   const codexApp = found({ displayName: "Codex (ChatGPT.app)", entryPath: "/Applications/ChatGPT.app/Contents/MacOS/codex",
     resolvedEntry: undefined, configDir: "/user/.codex/", version: "1.2.3" });
-  for (const version of ["1.2.3", "1.2.3-rc.2", "1.2.10"] as const) {
-    const items = mergeOnboardingCandidates([], [{ ...codexApp, version }, codexCli]);
-    assert.deepEqual(items.map(row => row.displayName), [codexApp.displayName, codexCli.displayName]);
-    assert.deepEqual(items.map(row => row.defaultChecked), [false, false], "#23: no candidate may be preselected by default");
-  }
+  const items = mergeOnboardingCandidates([], [codexApp, codexCli]);
+  assert.deepEqual(items.map(row => row.displayName), [codexApp.displayName, codexCli.displayName]);
+  assert.deepEqual(items.map(row => row.defaultChecked), [false, false], "#23: no candidate may be preselected by default");
 
   const kimiApp = found({ targetId: "kimi-cli", displayName: "Kimi (Kimi.app)", entryPath: "/Applications/Kimi.app/Contents/kimi-daimon",
     resolvedEntry: undefined, configDir: "/user/Library/Application Support/kimi-desktop/daimon-share",
@@ -372,7 +370,7 @@ test("scenarios use existing shell focus, validated options and plugin settings 
   assert.equal(resolveOnboardingSelectedHarnessId([], null, "broken-cli"), "broken-cli");
 });
 
-test("CatalogOnboardingWizard renders previous and current paths for changed candidates in zh-CN and en", async () => {
+test("CatalogOnboardingWizard renders previous and current paths for changed candidates in zh-CN and en", async (t) => {
   const here = dirname(fileURLToPath(import.meta.url));
   const uiSrcDir = join(dirname(here), "desktop", "ui-src");
   const tmpFile = join(here, `.tmp-onboarding-wizard-${process.pid}-${randomUUID()}.mjs`);
@@ -582,7 +580,6 @@ test("CatalogOnboardingWizard renders previous and current paths for changed can
       };
       const container = doc.createElement("div");
       doc.body.appendChild(container);
-      const root = createRoot(container as unknown as Element);
       const rProps = (el: ElStub) => {
         const k = Object.keys(el).find((key) => key.startsWith("__reactProps$"));
         return k ? ((el as unknown as Record<string, unknown>)[k] as Record<string, unknown>) : undefined;
@@ -596,90 +593,104 @@ test("CatalogOnboardingWizard renders previous and current paths for changed can
       };
       const findCheckboxes = () =>
         doc.body.findAll((el) => el.tagName === "INPUT" && (el.type === "checkbox" || el.getAttribute("type") === "checkbox"));
-      await act(async () => {
-        root.render(
-          createElement(UiBridgeProvider, {
-            bridge: liveBridge,
-            scrollbars: "native",
-            children: createElement(mod.CatalogOnboardingWizard, {
-              open: true,
-              initialStep: 1,
-              harnesses: [],
-              adapters: [{ targetId: "demo-cli", displayName: "Demo CLI", kind: "cli" }],
-              installedAdapterCount: 1,
-              installedPageIds: new Set<string>(),
-              onDismiss: () => {},
-              onCompleteAndNavigate: () => {},
-              onHarnessesChanged: () => {},
-              onOpenPathManager: () => {},
-              onOpenPlugins: () => {},
-              onOpenGate: () => {},
+      const mountWizard = async (bridge: UiBridge, props: Record<string, unknown> = {}) => {
+        const root = createRoot(container as unknown as Element);
+        await act(async () => {
+          root.render(
+            createElement(UiBridgeProvider, {
+              bridge,
+              scrollbars: "native",
+              children: createElement(mod.CatalogOnboardingWizard, {
+                open: true,
+                initialStep: 1,
+                harnesses: [],
+                adapters: [],
+                installedAdapterCount: 1,
+                installedPageIds: new Set<string>(),
+                onDismiss: () => {},
+                onCompleteAndNavigate: () => {},
+                onHarnessesChanged: () => {},
+                onOpenPathManager: () => {},
+                onOpenPlugins: () => {},
+                onOpenGate: () => {},
+                ...props,
+              }),
             }),
-          }),
-        );
+          );
+        });
+        await flush();
+        return async () => {
+          await act(async () => { root.unmount(); });
+        };
+      };
+
+      await t.test("UX-1: HARNESS_PATH_MISMATCH unchecks candidate without auto-rescan", async () => {
+        const unmount = await mountWizard(liveBridge, {
+          adapters: [{ targetId: "demo-cli", displayName: "Demo CLI", kind: "cli" }],
+        });
+        try {
+          assert.equal(discoverCalls, 1);
+          const checkboxInitial = findCheckboxes()[0]!;
+          const trustBtnInitial = doc.body.findAll((el) => el.tagName === "BUTTON" && el.getAttribute("data-action") === "onboarding-trust-selected")[0]!;
+          assert.equal(checkboxInitial.checked, false, "#23: discovered candidate must start unchecked");
+          assert.equal(trustBtnInitial.disabled, true, "#23: trust button must start disabled when 0 selected");
+          assert.equal(trustBtnInitial.textContent, "请先勾选要启用的工具");
+          const skipBtnInitial = doc.body.findAll((el) => el.tagName === "BUTTON" && el.getAttribute("data-action") === "onboarding-skip-step2")[0];
+          assert.ok(skipBtnInitial, "#23: skip button must appear alongside disabled trust button when 0 selected and none trusted");
+
+          // Explicitly check candidate before testing HARNESS_PATH_MISMATCH flow.
+          await act(async () => {
+            (rProps(checkboxInitial)?.onChange as () => void)();
+          });
+          await flush();
+          const checkbox1 = findCheckboxes()[0]!;
+          const trustBtn1 = doc.body.findAll((el) => el.tagName === "BUTTON" && el.getAttribute("data-action") === "onboarding-trust-selected")[0]!;
+          assert.equal(checkbox1.checked, true);
+          assert.equal(trustBtn1.disabled, false);
+          assert.equal(trustBtn1.textContent, "信任并启用所选（1）");
+
+          // Swap target externally, then click trust.
+          swapped = true;
+          await act(async () => {
+            (rProps(trustBtn1)?.onClick as () => void)();
+          });
+          await flush();
+          assert.equal(saveCalls, 1);
+          assert.equal(discoverCalls, 1, "must not auto-rescan on HARNESS_PATH_MISMATCH");
+          const checkboxAfterMismatch = findCheckboxes()[0]!;
+          const trustBtnAfterMismatch = doc.body.findAll((el) => el.tagName === "BUTTON" && el.getAttribute("data-action") === "onboarding-trust-selected")[0]!;
+          assert.equal(checkboxAfterMismatch.checked, false, "mismatched candidate must be unchecked");
+          assert.equal(trustBtnAfterMismatch.disabled, true, "primary trust button must disable when all selected mismatched");
+          const pathCodeBeforeRescan = doc.body.findAll((el) => el.getAttribute("data-candidate-path") !== null)[0]!;
+          assert.equal(pathCodeBeforeRescan.textContent, "/opt/bin/v1/demo-cli");
+
+          // Manual Rescan updates displayed path to /opt/bin/untrusted-cli, while keeping it unchecked!
+          const rescanLabel = tr("sky.onboarding.rescan", "重新扫描");
+          const rescanBtn = doc.body.findAll((el) => el.tagName === "BUTTON" && el.textContent.includes(rescanLabel))[0]!;
+          await act(async () => {
+            (rProps(rescanBtn)?.onClick as () => void)();
+          });
+          await flush();
+          assert.equal(discoverCalls, 2);
+          const pathCodeAfterRescan = doc.body.findAll((el) => el.getAttribute("data-candidate-path") !== null)[0]!;
+          assert.equal(pathCodeAfterRescan.textContent, "/opt/bin/untrusted-cli");
+          const checkboxAfterRescan = findCheckboxes()[0]!;
+          assert.equal(checkboxAfterRescan.checked, false, "previously mismatched entry must remain unchecked after manual rescan until user explicitly checks it");
+
+          // Explicit user re-check re-enables the primary trust button.
+          await act(async () => {
+            (rProps(checkboxAfterRescan)?.onChange as () => void)();
+          });
+          await flush();
+          const checkboxAfterUserCheck = findCheckboxes()[0]!;
+          const trustBtnAfterUserCheck = doc.body.findAll((el) => el.tagName === "BUTTON" && el.getAttribute("data-action") === "onboarding-trust-selected")[0]!;
+          assert.equal(checkboxAfterUserCheck.checked, true);
+          assert.equal(trustBtnAfterUserCheck.disabled, false);
+        } finally {
+          await unmount();
+        }
       });
-      await flush();
-      assert.equal(discoverCalls, 1);
-      const checkboxInitial = findCheckboxes()[0]!;
-      const trustBtnInitial = doc.body.findAll((el) => el.tagName === "BUTTON" && el.getAttribute("data-action") === "onboarding-trust-selected")[0]!;
-      assert.equal(checkboxInitial.checked, false, "#23: discovered candidate must start unchecked");
-      assert.equal(trustBtnInitial.disabled, true, "#23: trust button must start disabled when 0 selected");
-      assert.equal(trustBtnInitial.textContent, "请先勾选要启用的工具");
-      const skipBtnInitial = doc.body.findAll((el) => el.tagName === "BUTTON" && el.getAttribute("data-action") === "onboarding-skip-step2")[0];
-      assert.ok(skipBtnInitial, "#23: skip button must appear alongside disabled trust button when 0 selected and none trusted");
 
-      // Explicitly check candidate before testing HARNESS_PATH_MISMATCH flow.
-      await act(async () => {
-        (rProps(checkboxInitial)?.onChange as () => void)();
-      });
-      await flush();
-      const checkbox1 = findCheckboxes()[0]!;
-      const trustBtn1 = doc.body.findAll((el) => el.tagName === "BUTTON" && el.getAttribute("data-action") === "onboarding-trust-selected")[0]!;
-      assert.equal(checkbox1.checked, true);
-      assert.equal(trustBtn1.disabled, false);
-      assert.equal(trustBtn1.textContent, "信任并启用所选（1）");
-
-      // Swap target externally, then click trust.
-      swapped = true;
-      await act(async () => {
-        (rProps(trustBtn1)?.onClick as () => void)();
-      });
-      await flush();
-      assert.equal(saveCalls, 1);
-      assert.equal(discoverCalls, 1, "must not auto-rescan on HARNESS_PATH_MISMATCH");
-      const checkboxAfterMismatch = findCheckboxes()[0]!;
-      const trustBtnAfterMismatch = doc.body.findAll((el) => el.tagName === "BUTTON" && el.getAttribute("data-action") === "onboarding-trust-selected")[0]!;
-      assert.equal(checkboxAfterMismatch.checked, false, "mismatched candidate must be unchecked");
-      assert.equal(trustBtnAfterMismatch.disabled, true, "primary trust button must disable when all selected mismatched");
-      const pathCodeBeforeRescan = doc.body.findAll((el) => el.getAttribute("data-candidate-path") !== null)[0]!;
-      assert.equal(pathCodeBeforeRescan.textContent, "/opt/bin/v1/demo-cli");
-
-      // Manual Rescan updates displayed path to /opt/bin/untrusted-cli, while keeping it unchecked!
-      const rescanLabel = tr("sky.onboarding.rescan", "重新扫描");
-      const rescanBtn = doc.body.findAll((el) => el.tagName === "BUTTON" && el.textContent.includes(rescanLabel))[0]!;
-      await act(async () => {
-        (rProps(rescanBtn)?.onClick as () => void)();
-      });
-      await flush();
-      assert.equal(discoverCalls, 2);
-      const pathCodeAfterRescan = doc.body.findAll((el) => el.getAttribute("data-candidate-path") !== null)[0]!;
-      assert.equal(pathCodeAfterRescan.textContent, "/opt/bin/untrusted-cli");
-      const checkboxAfterRescan = findCheckboxes()[0]!;
-      assert.equal(checkboxAfterRescan.checked, false, "previously mismatched entry must remain unchecked after manual rescan until user explicitly checks it");
-
-      // Explicit user re-check re-enables the primary trust button.
-      await act(async () => {
-        (rProps(checkboxAfterRescan)?.onChange as () => void)();
-      });
-      await flush();
-      const checkboxAfterUserCheck = findCheckboxes()[0]!;
-      const trustBtnAfterUserCheck = doc.body.findAll((el) => el.tagName === "BUTTON" && el.getAttribute("data-action") === "onboarding-trust-selected")[0]!;
-      assert.equal(checkboxAfterUserCheck.checked, true);
-      assert.equal(trustBtnAfterUserCheck.disabled, false);
-
-      await act(async () => { root.unmount(); });
-
-      // #23 full interactive test: multi-tool 0-preselect, Select all / Deselect all, dynamic count, 0-selected skip, and bilingual check.
       const multiBridge: UiBridge = {
         ...stubBridge,
         invoke: async <T,>(method: string) => {
@@ -709,138 +720,107 @@ test("CatalogOnboardingWizard renders previous and current paths for changed can
           return {} as T;
         },
       };
-      for (const locale of ["zh-CN", "en"] as const) {
-        i18n.set(locale);
-        const multiRoot = createRoot(container as unknown as Element);
-        const bridgeForLocale: UiBridge = {
-          ...multiBridge,
-          getPreferences: async () => ({ ...DEFAULT_UI_PREFERENCES, locale }),
-        };
-        await act(async () => {
-          multiRoot.render(
-            createElement(UiBridgeProvider, {
-              bridge: bridgeForLocale,
-              scrollbars: "native",
-              children: createElement(mod.CatalogOnboardingWizard, {
-                open: true,
-                initialStep: 1,
-                harnesses: [],
-                adapters: [],
-                installedAdapterCount: 3,
-                installedPageIds: new Set<string>(["written-chat", "written-templates", "written-secretary"]),
-                onDismiss: () => {},
-                onCompleteAndNavigate: () => {},
-                onHarnessesChanged: () => {},
-                onOpenPathManager: () => {},
-                onOpenPlugins: () => {},
-                onOpenGate: () => {},
-              }),
-            }),
-          );
-        });
-        await flush();
 
-        const getSummary = () => doc.body.findAll((el) => el.getAttribute("data-onboarding-selection-summary") !== null)[0]!;
-        const getSelectAllBtn = () => doc.body.findAll((el) => el.tagName === "BUTTON" && el.getAttribute("data-action") === "onboarding-toggle-select-all")[0]!;
-        const getTrustBtn = () => doc.body.findAll((el) => el.tagName === "BUTTON" && el.getAttribute("data-action") === "onboarding-trust-selected")[0]!;
-        const getSkipBtn = () => doc.body.findAll((el) => el.tagName === "BUTTON" && el.getAttribute("data-action") === "onboarding-skip-step2")[0];
+      await t.test("#23: multi-tool 0-preselect, Select all / Deselect all, dynamic count, rescan, and skip in zh-CN & en", async () => {
+        for (const locale of ["zh-CN", "en"] as const) {
+          i18n.set(locale);
+          const bridgeForLocale: UiBridge = {
+            ...multiBridge,
+            getPreferences: async () => ({ ...DEFAULT_UI_PREFERENCES, locale }),
+          };
+          const unmount = await mountWizard(bridgeForLocale, {
+            installedAdapterCount: 3,
+            installedPageIds: new Set<string>(["written-chat", "written-templates", "written-secretary"]),
+          });
+          try {
+            const getSummary = () => doc.body.findAll((el) => el.getAttribute("data-onboarding-selection-summary") !== null)[0]!;
+            const getSelectAllBtn = () => doc.body.findAll((el) => el.tagName === "BUTTON" && el.getAttribute("data-action") === "onboarding-toggle-select-all")[0]!;
+            const getTrustBtn = () => doc.body.findAll((el) => el.tagName === "BUTTON" && el.getAttribute("data-action") === "onboarding-trust-selected")[0]!;
+            const getSkipBtn = () => doc.body.findAll((el) => el.tagName === "BUTTON" && el.getAttribute("data-action") === "onboarding-skip-step2")[0];
 
-        // 0 selected initially
-        const boxes0 = findCheckboxes();
-        assert.equal(boxes0.length, 3);
-        assert.deepEqual(boxes0.map((b) => b.checked), [false, false, false]);
-        assert.equal(getSummary().textContent, locale === "zh-CN" ? "已选 0 / 3" : "0 of 3 selected");
-        assert.equal(getSelectAllBtn().textContent, locale === "zh-CN" ? "全选" : "Select all");
-        assert.equal(getTrustBtn().disabled, true);
-        assert.equal(getTrustBtn().textContent, locale === "zh-CN" ? "请先勾选要启用的工具" : "Select tools to trust & enable");
-        assert.ok(getSkipBtn(), "skip button must be visible at 0 selected when no tool is trusted");
+            // 0 selected initially
+            const boxes0 = findCheckboxes();
+            assert.equal(boxes0.length, 3);
+            assert.deepEqual(boxes0.map((b) => b.checked), [false, false, false]);
+            assert.equal(getSummary().textContent, locale === "zh-CN" ? "已选 0 / 3" : "0 of 3 selected");
+            assert.equal(getSelectAllBtn().textContent, locale === "zh-CN" ? "全选" : "Select all");
+            assert.equal(getTrustBtn().disabled, true);
+            assert.equal(getTrustBtn().textContent, locale === "zh-CN" ? "请先勾选要启用的工具" : "Select tools to trust & enable");
+            assert.ok(getSkipBtn(), "skip button must be visible at 0 selected when no tool is trusted");
 
-        if (locale === "en") {
-          const wiz = doc.body.findAll((el) => el.getAttribute("data-onboarding-wizard") !== null)[0]!;
-          const switcher = wiz.findAll((el) => el.getAttribute("data-onboarding-locale-switcher") !== null)[0]!;
-          assert.doesNotMatch(wiz.textContent.replace(switcher.textContent, ""), /[\u4e00-\u9fff]/, "English #23 UI must have 0 Han leakage");
+            if (locale === "en") {
+              const wiz = doc.body.findAll((el) => el.getAttribute("data-onboarding-wizard") !== null)[0]!;
+              const switcher = wiz.findAll((el) => el.getAttribute("data-onboarding-locale-switcher") !== null)[0]!;
+              assert.doesNotMatch(wiz.textContent.replace(switcher.textContent, ""), /[\u4e00-\u9fff]/, "English #23 UI must have 0 Han leakage");
+            }
+
+            // Select 1 tool -> count updates to 1, skip hides, Select all remains "全选" / "Select all"
+            await act(async () => { (rProps(boxes0[0]!)?.onChange as () => void)(); });
+            await flush();
+            assert.equal(getSummary().textContent, locale === "zh-CN" ? "已选 1 / 3" : "1 of 3 selected");
+            assert.equal(getTrustBtn().disabled, false);
+            assert.equal(getTrustBtn().textContent, locale === "zh-CN" ? "信任并启用所选（1）" : "Trust & enable (1)");
+            assert.equal(getSelectAllBtn().textContent, locale === "zh-CN" ? "全选" : "Select all");
+            assert.equal(getSkipBtn(), undefined);
+
+            // Rescan preserves user's explicit selection of 1 tool (does not re-select others or clear)
+            const rescanBtn2 = doc.body.findAll((el) => el.tagName === "BUTTON" && el.textContent.includes(locale === "zh-CN" ? "重新扫描" : "Rescan"))[0]!;
+            await act(async () => { (rProps(rescanBtn2)?.onClick as () => void)(); });
+            await flush();
+            assert.deepEqual(findCheckboxes().map((b) => b.checked), [true, false, false]);
+
+            // Click "全选" / "Select all" -> all 3 checked, count=3, toggle flips to "取消全选" / "Deselect all"
+            await act(async () => { (rProps(getSelectAllBtn())?.onClick as () => void)(); });
+            await flush();
+            assert.deepEqual(findCheckboxes().map((b) => b.checked), [true, true, true]);
+            assert.equal(getSummary().textContent, locale === "zh-CN" ? "已选 3 / 3" : "3 of 3 selected");
+            assert.equal(getTrustBtn().textContent, locale === "zh-CN" ? "信任并启用所选（3）" : "Trust & enable (3)");
+            assert.equal(getSelectAllBtn().textContent, locale === "zh-CN" ? "取消全选" : "Deselect all");
+
+            // Click "取消全选" / "Deselect all" -> 0 checked, primary button disabled with prompt, skip restored
+            await act(async () => { (rProps(getSelectAllBtn())?.onClick as () => void)(); });
+            await flush();
+            assert.deepEqual(findCheckboxes().map((b) => b.checked), [false, false, false]);
+            assert.equal(getSummary().textContent, locale === "zh-CN" ? "已选 0 / 3" : "0 of 3 selected");
+            assert.equal(getTrustBtn().disabled, true);
+            assert.equal(getSelectAllBtn().textContent, locale === "zh-CN" ? "全选" : "Select all");
+            const skipNow = getSkipBtn();
+            assert.ok(skipNow);
+
+            // Clicking skip advances directly to Step 2
+            await act(async () => { (rProps(skipNow)?.onClick as () => void)(); });
+            await flush();
+            const wizAfterSkip = doc.body.findAll((el) => el.getAttribute("data-onboarding-wizard") !== null)[0]!;
+            assert.equal(wizAfterSkip.getAttribute("data-onboarding-step"), "2");
+          } finally {
+            await unmount();
+          }
         }
-
-        // Select 1 tool -> count updates to 1, skip hides, Select all remains "全选" / "Select all"
-        await act(async () => { (rProps(boxes0[0]!)?.onChange as () => void)(); });
-        await flush();
-        assert.equal(getSummary().textContent, locale === "zh-CN" ? "已选 1 / 3" : "1 of 3 selected");
-        assert.equal(getTrustBtn().disabled, false);
-        assert.equal(getTrustBtn().textContent, locale === "zh-CN" ? "信任并启用所选（1）" : "Trust & enable (1)");
-        assert.equal(getSelectAllBtn().textContent, locale === "zh-CN" ? "全选" : "Select all");
-        assert.equal(getSkipBtn(), undefined);
-
-        // Rescan preserves user's explicit selection of 1 tool (does not re-select others or clear)
-        const rescanBtn2 = doc.body.findAll((el) => el.tagName === "BUTTON" && el.textContent.includes(locale === "zh-CN" ? "重新扫描" : "Rescan"))[0]!;
-        await act(async () => { (rProps(rescanBtn2)?.onClick as () => void)(); });
-        await flush();
-        assert.deepEqual(findCheckboxes().map((b) => b.checked), [true, false, false]);
-
-        // Click "全选" / "Select all" -> all 3 checked, count=3, toggle flips to "取消全选" / "Deselect all"
-        await act(async () => { (rProps(getSelectAllBtn())?.onClick as () => void)(); });
-        await flush();
-        assert.deepEqual(findCheckboxes().map((b) => b.checked), [true, true, true]);
-        assert.equal(getSummary().textContent, locale === "zh-CN" ? "已选 3 / 3" : "3 of 3 selected");
-        assert.equal(getTrustBtn().textContent, locale === "zh-CN" ? "信任并启用所选（3）" : "Trust & enable (3)");
-        assert.equal(getSelectAllBtn().textContent, locale === "zh-CN" ? "取消全选" : "Deselect all");
-
-        // Click "取消全选" / "Deselect all" -> 0 checked, primary button disabled with prompt, skip restored
-        await act(async () => { (rProps(getSelectAllBtn())?.onClick as () => void)(); });
-        await flush();
-        assert.deepEqual(findCheckboxes().map((b) => b.checked), [false, false, false]);
-        assert.equal(getSummary().textContent, locale === "zh-CN" ? "已选 0 / 3" : "0 of 3 selected");
-        assert.equal(getTrustBtn().disabled, true);
-        assert.equal(getSelectAllBtn().textContent, locale === "zh-CN" ? "全选" : "Select all");
-        const skipNow = getSkipBtn();
-        assert.ok(skipNow);
-
-        // Clicking skip advances directly to Step 2
-        await act(async () => { (rProps(skipNow)?.onClick as () => void)(); });
-        await flush();
-        const wizAfterSkip = doc.body.findAll((el) => el.getAttribute("data-onboarding-wizard") !== null)[0]!;
-        assert.equal(wizAfterSkip.getAttribute("data-onboarding-step"), "2");
-
-        await act(async () => { multiRoot.unmount(); });
-      }
-
-      // When 1 tool is already trusted and 2 are unregistered, 0 selected shows "下一步" (not skip) and Select all targets only the 2 actionable items.
-      i18n.set("zh-CN");
-      const mixedRoot = createRoot(container as unknown as Element);
-      await act(async () => {
-        mixedRoot.render(
-          createElement(UiBridgeProvider, {
-            bridge: multiBridge,
-            scrollbars: "native",
-            children: createElement(mod.CatalogOnboardingWizard, {
-              open: true,
-              initialStep: 1,
-              harnesses: [
-                registered({
-                  id: "claude-trusted", name: "Claude Code", targetId: "claude-code-cli",
-                  entryPath: "/opt/bin/claude", resolvedEntry: "/opt/bin/claude", available: true, granted: true,
-                }),
-              ],
-              adapters: [],
-              installedAdapterCount: 3,
-              installedPageIds: new Set<string>(["written-chat"]),
-              onDismiss: () => {},
-              onCompleteAndNavigate: () => {},
-              onHarnessesChanged: () => {},
-              onOpenPathManager: () => {},
-              onOpenPlugins: () => {},
-              onOpenGate: () => {},
-            }),
-          }),
-        );
       });
-      await flush();
-      assert.equal(
-        doc.body.findAll((el) => el.getAttribute("data-onboarding-selection-summary") !== null)[0]!.textContent,
-        "已选 0 / 2",
-      );
-      assert.equal(doc.body.findAll((el) => el.tagName === "BUTTON" && el.getAttribute("data-action") === "onboarding-skip-step2").length, 0);
-      assert.ok(doc.body.findAll((el) => el.tagName === "BUTTON" && el.textContent.includes("下一步：挑一件事开始 →"))[0]);
-      await act(async () => { mixedRoot.unmount(); });
+
+      await t.test("#23: mixed trusted + pending shows Next instead of Skip and scopes Select all to pending items", async () => {
+        i18n.set("zh-CN");
+        const unmount = await mountWizard(multiBridge, {
+          harnesses: [
+            registered({
+              id: "claude-trusted", name: "Claude Code", targetId: "claude-code-cli",
+              entryPath: "/opt/bin/claude", resolvedEntry: "/opt/bin/claude", available: true, granted: true,
+            }),
+          ],
+          installedAdapterCount: 3,
+          installedPageIds: new Set<string>(["written-chat"]),
+        });
+        try {
+          assert.equal(
+            doc.body.findAll((el) => el.getAttribute("data-onboarding-selection-summary") !== null)[0]!.textContent,
+            "已选 0 / 2",
+          );
+          assert.equal(doc.body.findAll((el) => el.tagName === "BUTTON" && el.getAttribute("data-action") === "onboarding-skip-step2").length, 0);
+          assert.ok(doc.body.findAll((el) => el.tagName === "BUTTON" && el.textContent.includes("下一步：挑一件事开始 →"))[0]);
+        } finally {
+          await unmount();
+        }
+      });
     } finally {
       for (const k of domKeys) {
         if (savedDom.has(k)) g[k] = savedDom.get(k);

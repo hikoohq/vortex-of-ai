@@ -253,6 +253,34 @@ export function IdentityToolConfigDrawer({
     return false;
   }, [comboDraft, detail, mcpDraft, refreshFailedName, skillDraft]);
 
+  const clientValidationError = useMemo((): string | null => {
+    void locale;
+    if (!detail || detail.readOnly) return null;
+    if (detail.kind === "skill" && skillDraft) {
+      if (!skillDraft.name.trim()) return tr("shared.identity.toolDrawer.valNameRequired", "请输入工具名称。");
+      if (!skillDraft.content.trim()) return tr("shared.identity.toolDrawer.valContentRequired", "请输入 SKILL.md 正文内容。");
+      return null;
+    }
+    if (detail.kind === "mcp" && mcpDraft) {
+      if (!mcpDraft.name.trim()) return tr("shared.identity.toolDrawer.valNameRequired", "请输入工具名称。");
+      if (mcpDraft.transport === "stdio") {
+        if (!mcpDraft.command.trim()) {
+          return tr("shared.identity.toolDrawer.valCommandRequired", "本地命令模式必须填写启动命令。");
+        }
+        return null;
+      }
+      return inlineMcpHttpUrlErrorMessage(mcpDraft.url) ?? null;
+    }
+    if (detail.kind === "combination" && comboDraft) {
+      if (!comboDraft.name.trim()) return tr("shared.identity.toolDrawer.valNameRequired", "请输入工具名称。");
+      if (comboDraft.items.length === 0) {
+        return tr("shared.identity.toolDrawer.valComboMinItems", "工具组合至少保留 1 项 Skill 或 MCP。");
+      }
+      return null;
+    }
+    return null;
+  }, [comboDraft, detail, locale, mcpDraft, skillDraft]);
+
   const catalogFallback = useMemo(
     () => (target ? tools.find((t) => t.kind === target.kind && t.id === target.id) : undefined),
     [target, tools],
@@ -363,12 +391,10 @@ export function IdentityToolConfigDrawer({
     if (detail.kind === "skill") {
       if (!skillDraft) return;
       if (!skillDraft.name.trim()) {
-        setSubmitError(tr("shared.identity.toolDrawer.valNameRequired", "请输入工具名称。"));
         focusFormField(`${idPrefix}-name`);
         return;
       }
       if (!skillDraft.content.trim()) {
-        setSubmitError(tr("shared.identity.toolDrawer.valContentRequired", "请输入 SKILL.md 正文内容。"));
         focusFormField(`${idPrefix}-skill-content`);
         return;
       }
@@ -377,23 +403,17 @@ export function IdentityToolConfigDrawer({
     } else if (detail.kind === "mcp") {
       if (!mcpDraft) return;
       if (!mcpDraft.name.trim()) {
-        setSubmitError(tr("shared.identity.toolDrawer.valNameRequired", "请输入工具名称。"));
         focusFormField(`${idPrefix}-name`);
         return;
       }
       if (mcpDraft.transport === "stdio" && !mcpDraft.command.trim()) {
         setAdvancedOpen(true);
-        setSubmitError(tr("shared.identity.toolDrawer.valCommandRequired", "本地命令模式必须填写启动命令。"));
         setTimeout(() => focusFormField(`${idPrefix}-mcp-cmd`), 0);
         return;
       }
-      if (mcpDraft.transport !== "stdio") {
-        const urlError = inlineMcpHttpUrlErrorMessage(mcpDraft.url);
-        if (urlError) {
-          setSubmitError(urlError);
-          focusFormField(`${idPrefix}-mcp-url`);
-          return;
-        }
+      if (mcpDraft.transport !== "stdio" && inlineMcpHttpUrlErrorMessage(mcpDraft.url)) {
+        focusFormField(`${idPrefix}-mcp-url`);
+        return;
       }
       attemptedSecretMutations = countMcpSecretMutations(mcpDraft, detail);
       payload = buildMcpSavePayload(mcpDraft, detail);
@@ -401,12 +421,10 @@ export function IdentityToolConfigDrawer({
     } else {
       if (!comboDraft) return;
       if (!comboDraft.name.trim()) {
-        setSubmitError(tr("shared.identity.toolDrawer.valNameRequired", "请输入工具名称。"));
         focusFormField(`${idPrefix}-name`);
         return;
       }
       if (comboDraft.items.length === 0) {
-        setSubmitError(tr("shared.identity.toolDrawer.valComboMinItems", "工具组合至少保留 1 项 Skill 或 MCP。"));
         return;
       }
       payload = buildCombinationSavePayload(comboDraft, detail);
@@ -1082,6 +1100,7 @@ export function IdentityToolConfigDrawer({
   };
 
   const busy = saving || retryingRefresh;
+  const activeSubmitError = submitError ?? (submitAttempted ? clientValidationError : null);
 
   const footer = (
     <div className="sp-idw-td-footer">
@@ -1216,12 +1235,12 @@ export function IdentityToolConfigDrawer({
                 />
               )}
 
-              {submitError && (
+              {activeSubmitError && (
                 <Notice
                   tone="error"
-                  text={submitError}
+                  text={activeSubmitError}
                   actions={
-                    submitConflict && target ? (
+                    submitError && submitConflict && target ? (
                       <Button size="small" onClick={() => void loadDetail(target)}>
                         {tr("shared.identity.toolDrawer.reloadLatest", "重新加载最新内容")}
                       </Button>
