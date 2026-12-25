@@ -108,7 +108,7 @@ export const adapterMethods = [
   "adapter.history.list",
 ];
 export function serveHarnessAdapter(adapter: HarnessAdapter, context: PluginContext): PluginInstance {
-  const qoder = adapter.targetId === "qoder-cli" || adapter.targetId === "qoder-cn-cli";
+  const qoder = adapter.capabilities?.externalKeyConfig === "qoder-pty-wizard";
   const sessions = new Map<string, { session: HarnessSession; offNative?: () => void; offQuota?: () => void }>();
   const tuiCleanups = new Map<string, () => Promise<void>>();
   const pendingTui = new Set<Promise<unknown>>();

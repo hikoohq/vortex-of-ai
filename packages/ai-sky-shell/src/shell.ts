@@ -224,6 +224,7 @@ export interface LaunchSkyShellOptions {
   releasePublicKeyPem?: string;
   /** When true, verify downloaded installers with native OS signature checks (defaults to app.isPackaged). */
   verifyNativeUpdateSignature?: boolean;
+  requireWindowsAuthenticode?: boolean;
   installAndRestart?: DesktopUpdateServiceOptions["installAndRestart"];
   quitForInstaller?: DesktopUpdateServiceOptions["quitForInstaller"];
   /** Optional explicit Electron module injection (useful for testing). */
@@ -629,6 +630,7 @@ export async function launchSkyShell(
           releasePublicKeyPem: resolvedReleasePubKey,
           requireSignature: Boolean(resolvedReleasePubKey || (isPackaged && process.env.HIKOO_ALLOW_UNSIGNED_UPDATES !== "1")),
           verifyNativeSignature: options.verifyNativeUpdateSignature ?? isPackaged,
+          requireWindowsAuthenticode: options.requireWindowsAuthenticode,
           onChange: (state) => sendMainEvent(UPDATE_CHANGED_EVENT, state),
           openPath: (filePath) => shell.openPath(filePath),
           showItemInFolder: (filePath) => shell.showItemInFolder(filePath),

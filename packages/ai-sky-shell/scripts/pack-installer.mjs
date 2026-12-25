@@ -167,22 +167,30 @@ function run(command, args, env = process.env) {
 
 async function signWindowsBinary(filePath, tempDir, { wantWinSign, timestampUrl }) {
   const customCmd = process.env.HIKOO_WIN_SIGN_COMMAND?.trim();
-  if (customCmd) {
-    run(customCmd, [filePath]);
-    return true;
-  }
   const cscLink = process.env.WIN_CSC_LINK?.trim();
   const cscPass = process.env.WIN_CSC_KEY_PASSWORD ?? "";
   const cscSha1 = process.env.WIN_CSC_SHA1?.trim();
   const signtool = process.env.WIN_SIGNTOOL_PATH?.trim() || "signtool";
-  if (!cscLink && !cscSha1) {
+  if (!customCmd && !cscLink && !cscSha1) {
     if (wantWinSign) {
       throw Error(
         "Windows Authenticode signing requires HIKOO_WIN_SIGN_COMMAND, " +
         "WIN_CSC_LINK (+ WIN_CSC_KEY_PASSWORD), or WIN_CSC_SHA1.",
       );
     }
-    return false;
+    return;
+  }
+  const pathLiteral = filePath.replace(/'/g, "''");
+  const verifyAuthenticode = () => {
+    run(signtool, ["verify", "/pa", "/v", filePath]);
+    run("powershell", ["-NoProfile", "-NonInteractive", "-Command",
+      `$status = (Get-AuthenticodeSignature -LiteralPath '${pathLiteral}' -ErrorAction Stop).Status; ` +
+      `if ($status -ne 'Valid') { throw "Invalid Authenticode status: $status" }`]);
+  };
+  if (customCmd) {
+    run(customCmd, [filePath]);
+    verifyAuthenticode();
+    return;
   }
   let pfxPath;
   let cleanupPfx = false;
@@ -203,8 +211,7 @@ async function signWindowsBinary(filePath, tempDir, { wantWinSign, timestampUrl 
     }
     signArgs.push(filePath);
     run(signtool, signArgs);
-    run(signtool, ["verify", "/pa", "/v", filePath]);
-    return true;
+    verifyAuthenticode();
   } finally {
     if (cleanupPfx && pfxPath) await rm(pfxPath, { force: true });
   }

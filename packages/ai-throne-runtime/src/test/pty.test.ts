@@ -1,22 +1,40 @@
 import { strict as assert } from "node:assert";
 import { execFile, spawn } from "node:child_process";
 import { once } from "node:events";
-import { stat, writeFile } from "node:fs/promises";
+import { mkdir, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { Writable } from "node:stream";
 import { test } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import type { TerminalAttachResult, TerminalDataEvent, TerminalExitEvent, TerminalSessionInfo, TerminalStateEvent } from "@hikoo-core/ai-law-contracts";
-import { PtyManager } from "../pty-manager.js";
+import { PtyManager, resolveTerminalPtyHelper } from "../pty-manager.js";
 import { PtySession } from "../pty-session.js";
 import { TerminalService } from "../terminal-service.js";
 import { sandbox, skipIfOuterSandboxBlocksPty, temporaryDirectory } from "./daemon-fixture.js";
 
 const helper = fileURLToPath(new URL("../hikoo-pty-helper", import.meta.url));
 const supported = process.platform === "darwin" || process.platform === "linux";
+
+test("terminal PTY resolves the macOS bundled helper and retains legacy and Linux paths", async t => {
+  const root = await temporaryDirectory(t, "Hikoo Terminal PTY ");
+  const contents = join(root, "Hikoo.app", "Contents");
+  const sibling = join(contents, "Resources", "app.asar", "node_modules", "@hikoo-core", "ai-throne-runtime", "dist", "hikoo-pty-helper");
+  const legacy = sibling.replace("app.asar", "app.asar.unpacked");
+  const external = join(contents, "Helpers", "hikoo-pty-helper");
+  await mkdir(dirname(legacy), { recursive: true });
+  await writeFile(legacy, "legacy", { mode: 0o755 });
+  assert.equal(resolveTerminalPtyHelper(sibling), legacy);
+  await mkdir(dirname(external), { recursive: true });
+  await writeFile(external, "external", { mode: 0o755 });
+  assert.equal(resolveTerminalPtyHelper(sibling), external);
+  assert.equal(resolveTerminalPtyHelper(legacy), external);
+  const linux = join(root, "resources", "app.asar", "node_modules", "dist", "hikoo-pty-helper");
+  assert.equal(resolveTerminalPtyHelper(linux), linux.replace("app.asar", "app.asar.unpacked"));
+  assert.equal(resolveTerminalPtyHelper(), helper);
+});
 
 test("macOS PTY helper is universal and signed", { skip: process.platform !== "darwin" }, async () => {
   const run = promisify(execFile);

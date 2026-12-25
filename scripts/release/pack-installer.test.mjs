@@ -5,7 +5,7 @@ import { copyFile, mkdir, mkdtemp, readdir, readFile, rm, symlink, writeFile } f
 import { tmpdir } from "node:os";
 import { join, relative, sep } from "node:path";
 import { test } from "node:test";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import {
   buildNsisArgs,
   deriveDebPackageName,
@@ -61,6 +61,68 @@ function run(command, args, options) {
   assert.equal(result.status, 0, `${command} ${args.join(" ")}\n${result.stdout}${result.stderr}`);
   return result;
 }
+
+test("Windows setup signs and verifies both layers and withholds the installer when Authenticode rejects it", async t => {
+  const root = await tempFixture(t);
+  const input = join(root, "Hikoo-win32-x64");
+  const preload = join(root, "windows-signing-tools.mjs");
+  const trace = join(root, "signing-trace");
+  await mkdir(input);
+  await writeFile(join(input, "Hikoo.exe"), "fixture application");
+  await writeFile(preload, String.raw`
+import assert from "node:assert/strict";
+import childProcess from "node:child_process";
+import { appendFileSync, writeFileSync } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
+import { basename } from "node:path";
+childProcess.spawnSync = (command, args) => {
+  const record = value => appendFileSync(process.env.FIXTURE_TRACE, value + "\n");
+  if (command === "signtool") {
+    if (args[0] === "verify") assert.deepEqual(args.slice(1, 3), ["/pa", "/v"]);
+    record(args[0] + " " + basename(args.at(-1)));
+  } else if (command === "powershell") {
+    assert.match(args.at(-1), /Get-AuthenticodeSignature -LiteralPath/);
+    assert.match(args.at(-1), /-ne 'Valid'/);
+    const layer = args.at(-1).includes("-setup.exe") ? "outer" : "inner";
+    record("auth " + layer);
+    if (layer === process.env.FIXTURE_REJECT_LAYER) return { status: 1 };
+  } else if (command === "makensis") {
+    record("package");
+    const output = args.find(arg => arg.startsWith("-DOUTPUT_FILE=")).slice("-DOUTPUT_FILE=".length);
+    writeFileSync(output, "fixture installer");
+  } else {
+    assert.ok(command === "which" || command === "where");
+    assert.deepEqual(args, ["makensis"]);
+  }
+  return { status: 0 };
+};
+syncBuiltinESMExports();
+`);
+
+  const app = "Hikoo.exe", setup = "Hikoo-win32-x64-setup.exe";
+  const inner = ["sign " + app, "verify " + app, "auth inner"];
+  const complete = [...inner, "package", "sign " + setup, "verify " + setup, "auth outer"];
+  for (const rejected of ["inner", "outer", ""]) {
+    const out = join(root, rejected || "accepted");
+    await writeFile(trace, "");
+    const result = spawnSync(process.execPath, ["--import", pathToFileURL(preload).href, fileURLToPath(installer),
+      "--input", input, "--out", out, "--win-sign"], {
+      encoding: "utf8",
+      env: { ...process.env, WIN_SIGNTOOL_PATH: "signtool", WIN_CSC_LINK: Buffer.from("fixture PFX").toString("base64"),
+        WIN_CSC_KEY_PASSWORD: "fixture", HIKOO_WIN_SIGN_COMMAND: "", WIN_CSC_SHA1: "", FIXTURE_TRACE: trace, FIXTURE_REJECT_LAYER: rejected },
+    });
+    assert.ifError(result.error);
+    assert.deepEqual((await readFile(trace, "utf8")).trim().split("\n"), rejected === "inner" ? inner : complete);
+    if (rejected) {
+      assert.equal(result.status, 1, result.stderr);
+      assert.match(result.stderr, /powershell failed/);
+      assert.deepEqual(await readdir(out), []);
+    } else {
+      assert.equal(result.status, 0, result.stderr);
+      assert.deepEqual(await readdir(out), [setup]);
+    }
+  }
+});
 
 test("the six release apps have distinct installer identities under the Hikoo family directories", () => {
   const apps = APPS.map((app) => {

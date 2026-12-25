@@ -565,6 +565,19 @@ test("allow_unsigned_windows strictly keeps macOS and metadata signing mandatory
   }
 });
 
+test("Windows signing credentials must be paired and take precedence over allow_unsigned_windows", () => {
+  const env = { ...manual, ...signingEnv, ALLOW_UNSIGNED_WINDOWS: "true", ALLOW_UNSIGNED_PUBLISH: "true" };
+  for (const key of ["HAS_WIN_CSC_LINK", "HAS_WIN_CSC_KEY_PASSWORD"]) {
+    assert.throws(() => checkPreflight({ pins, desktopVersion, env: { ...env, [key]: "false" } }),
+      /Half-configured Windows signing secrets: WIN_CSC_LINK and WIN_CSC_KEY_PASSWORD must be set together/);
+  }
+  const out = checkPreflight({ pins, desktopVersion, env });
+  assert.equal(out.windows_signed, true);
+  assert.equal(out.require_windows_signed, true);
+  assert.equal(out.require_macos_signed, true);
+  assert.equal(out.require_metadata_signed, true);
+});
+
 test("preflight validates release GitHub App secret pairing and enables app token only on same-repo publish", () => {
   const base = { ...manual, ...signingEnv };
   assert.throws(

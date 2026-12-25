@@ -199,7 +199,9 @@ export async function startThroneDaemon(
     canReclaim: async (manifest, instance) => {
       if (manifest.kind === "harness-adapter") {
         const targetId = manifest.adapterInfo?.targetId ?? [...providers].find(([, id]) => id === manifest.id)?.[0];
-        if ((manifest.id === "vortex.adapter.qoder" || manifest.id === "vortex.adapter.qoder-cn") && installerRef?.isOfficial(manifest.id)) {
+        const supportsHandover = manifest.capabilities?.some(c => c.methods?.includes("adapter.gateway.handoverActive")) ||
+          manifest.adapterInfo?.capabilities.externalKeyConfig === "qoder-pty-wizard";
+        if (supportsHandover && installerRef?.isOfficial(manifest.id)) {
           const active = await Promise.resolve(instance.methods?.["adapter.gateway.handoverActive"]?.({},
             { callerKind: "host", callerId: "host" })).catch(() => false);
           if (active === true) {
@@ -325,12 +327,22 @@ export async function startThroneDaemon(
     })());
   try {
     const vault = await SecretVault.open(paths.privateRoot);
+    const entryPath = fileURLToPath(import.meta.url);
+    const bundled = bundledPluginsDirectory(entryPath);
     let official = options.officialKey;
     if (!official) {
-      try {
-        official = await readFile(unpackedPath(fileURLToPath(new URL("../official-key.pem", import.meta.url))), "utf8");
-      } catch (e) {
-        if ((e as NodeJS.ErrnoException).code !== "ENOENT") throw e;
+      const resources = /^(.*?)[\\/]app\.asar(?:\.unpacked)?[\\/]/.exec(entryPath)?.[1];
+      const keys = [
+        ...(resources ? [join(resources, "official-key.pem")] : []),
+        unpackedPath(fileURLToPath(new URL("../official-key.pem", import.meta.url))),
+      ];
+      for (const key of keys) {
+        try {
+          official = await readFile(key, "utf8");
+          break;
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+        }
       }
     }
     const revocationAuthority = options.revocationAuthority ?? await readFile(new URL("../revocations-key.pem", import.meta.url), "utf8")
@@ -585,7 +597,6 @@ export async function startThroneDaemon(
       ),
     );
     await installer.load(adapterLoadFailed);
-    const bundled = bundledPluginsDirectory(fileURLToPath(import.meta.url));
     if (bundled) await installer.preinstall(bundled);
     for (const pkg of options.adapterPackages ?? []) {
       let manifest: Pick<PluginManifest, "id" | "kind"> | undefined;

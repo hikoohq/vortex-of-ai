@@ -8,7 +8,7 @@ import { create } from "tar";
 import { formatNotices, ownLegalFiles, packageNoticesForFiles } from "./release-notices.mjs";
 
 const string = { type: "string" };
-const { values } = parseArgs({ options: { dir: string, out: string, key: string, target: string } });
+const { values } = parseArgs({ options: { dir: string, out: string, key: string, target: string, unsigned: { type: "boolean" } } });
 const root = resolve(values.dir ?? process.cwd());
 const pkgJson = JSON.parse(await readFile(join(root, "package.json"), "utf8"));
 const plugin = validatePluginManifest(JSON.parse(await readFile(join(root, "plugin.json"), "utf8")));
@@ -22,9 +22,10 @@ if (!supportedPlatforms.includes(target)) throw new Error(`Release target "${tar
 const require = createRequire(join(root, "package.json"));
 const { build } = require("esbuild");
 const keyFile = values.key ?? process.env.HIKOO_RELEASE_KEY_FILE;
-if (!keyFile) throw new Error("Supply the Ed25519 signing key file with --key or HIKOO_RELEASE_KEY_FILE.");
-const key = createPrivateKey(await readFile(keyFile));
-if (key.asymmetricKeyType !== "ed25519") throw new Error("Expected an Ed25519 release key.");
+if (values.unsigned && keyFile) throw new Error("Unsigned plugin packaging does not accept a signing key.");
+if (!values.unsigned && !keyFile) throw new Error("Supply the Ed25519 signing key file with --key or HIKOO_RELEASE_KEY_FILE.");
+const key = keyFile ? createPrivateKey(await readFile(keyFile)) : undefined;
+if (key && key.asymmetricKeyType !== "ed25519") throw new Error("Expected an Ed25519 release key.");
 const out = resolve(values.out ?? join(root, "dist", "release"));
 await mkdir(out, { recursive: true });
 const stage = await mkdtemp(join(out, ".pack-"));
@@ -112,16 +113,22 @@ try {
     // Public JS and UI assets use the same archive permissions under any build umask.
     onWriteEntry(entry) { entry.mode = entry.type === "Directory" || executable.has(posix.normalize(entry.path)) ? 0o755 : 0o644; },
   }, entries);
-  const sha256 = createHash("sha256").update(await readFile(archive)).digest("hex");
-  const statement = { pluginId: plugin.id, version: plugin.version, target, sha256 };
-  const signature = sign(null, Buffer.from(releaseStatement(statement)), key).toString("base64");
-  await writeFile(archive + ".sha256", sha256 + "  " + basename + "\n");
-  await writeFile(archive + ".signature.json", JSON.stringify({ ...statement, signature }, null, 2) + "\n");
+  const suffixes = [""];
+  if (key) {
+    const sha256 = createHash("sha256").update(await readFile(archive)).digest("hex");
+    const statement = { pluginId: plugin.id, version: plugin.version, target, sha256 };
+    const signature = sign(null, Buffer.from(releaseStatement(statement)), key).toString("base64");
+    await writeFile(archive + ".sha256", sha256 + "  " + basename + "\n");
+    await writeFile(archive + ".signature.json", JSON.stringify({ ...statement, signature }, null, 2) + "\n");
+    suffixes.push(".sha256", ".signature.json");
+  } else if (binaries.length) {
+    await rename(payload, join(artifacts, "payload"));
+  }
   const destination = join(out, name);
   try { await rename(artifacts, destination); }
   catch (error) {
     if (!["ENOTEMPTY", "EEXIST", "EPERM"].includes(error.code)) throw error;
-    for (const suffix of ["", ".sha256", ".signature.json"]) {
+    for (const suffix of suffixes) {
       const prior = await readFile(join(destination, basename + suffix));
       if (!prior.equals(await readFile(archive + suffix))) throw new Error("A different release already exists at " + destination);
     }
