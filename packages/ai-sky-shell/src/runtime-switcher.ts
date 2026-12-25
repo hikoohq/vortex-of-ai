@@ -12,7 +12,7 @@ import {
 } from "@hikoo-core/ai-law-contracts";
 import { isCoreMethod, RemoteThroneClient } from "@hikoo-core/ai-throne-runtime";
 import {
-  decodeMobilePairingCode, generateMobileSigningKey, mobileIdentityId, mobileMutualAcceptTranscript, mobileVerify,
+  decodeMobilePairingCode, generateMobileSigningKey, mobileIdentityId, mobileMutualAcceptTranscript, mobilePublicKey, mobileVerify,
   parseWithSchema, readJsonFile, SerialQueue, writeJsonAtomic, z,
 } from "@hikoo-core/ai-tide-core";
 import { uiCoreMethod } from "./core-ui-method.js";
@@ -103,6 +103,7 @@ type RemoteSlot = {
   snapshot: RuntimeTargetSnapshot;
   controller: AbortController;
   preferences: PreferencesStore;
+  pluginVersions: Map<string, Promise<string>>;
   failures: number;
   client?: RemoteThroneClient;
   pending?: Promise<void>;
@@ -140,7 +141,7 @@ class RuntimeBindings {
   readonly queue = new SerialQueue();
   readonly listeners = new Set<() => void>();
   nodes: BoundHostProfile[] = [];
-  private identity?: Promise<KeyObject>;
+  private identities?: ReturnType<RuntimeBindings["loadIdentities"]>;
   private offEvents?: () => void;
 
   constructor(userDataDir: string, private readonly local: SkyThrone) {
@@ -183,36 +184,44 @@ class RuntimeBindings {
     });
   }
 
-  loadKey(): Promise<KeyObject> {
-    return this.identity ??= (async () => {
-      const info = await lstat(this.keyFile).catch((error: NodeJS.ErrnoException) => {
-        if (error.code !== "ENOENT") throw error;
-      });
-      let key: KeyObject | undefined;
-      let encoded: string | undefined;
-      if (info) {
-        if (!info.isFile()) throw failedPrecondition("Invalid remote client key file.");
-        encoded = (await readJsonFile<{ key: string }>(this.keyFile))?.key;
-        if (typeof encoded !== "string") throw failedPrecondition("Invalid remote client key.");
-        key = savedClientKey(encoded);
-      }
-      const result = await this.local.call("vortex.core", "remote.client.ensureKey", encoded === undefined ? {} : { key: encoded }, localCaller)
-        .catch(error => {
-          if (errorCode(error) !== "NOT_FOUND") throw error;
-          return undefined;
-        }) as { key?: string } | undefined;
-      if (key && info && (info.mode & 0o777) === 0o600) return key;
-      if (encoded === undefined && typeof result?.key === "string") {
-        encoded = result.key;
-        key = savedClientKey(encoded);
-      }
-      key ??= generateMobileSigningKey();
-      const bytes = key.export({ type: "pkcs8", format: "der" });
+  async loadKey(deviceId?: string): Promise<KeyObject> {
+    const { key, legacy } = await (this.identities ??= this.loadIdentities().catch(error => {
+      this.identities = undefined;
+      throw error;
+    }));
+    return legacy && legacy.deviceId === deviceId ? legacy.key : key;
+  }
+
+  private async loadIdentities() {
+    const info = await lstat(this.keyFile).catch((error: NodeJS.ErrnoException) => {
+      if (error.code !== "ENOENT") throw error;
+    });
+    let legacyKey: KeyObject | undefined;
+    let encoded: string | undefined;
+    if (info) {
+      if (!info.isFile()) throw failedPrecondition("Invalid remote client key file.");
+      encoded = (await readJsonFile<{ key: string }>(this.keyFile))?.key;
+      if (typeof encoded !== "string") throw failedPrecondition("Invalid remote client key.");
+      legacyKey = savedClientKey(encoded);
+    }
+    const result = await this.local.call("vortex.core", "remote.client.ensureKey", encoded === undefined ? {} : { key: encoded }, localCaller)
+      .catch(error => {
+        if (errorCode(error) !== "NOT_FOUND") throw error;
+      }) as { key?: string } | undefined;
+    const key = typeof result?.key === "string" && result.key !== encoded
+      ? savedClientKey(result.key)
+      : legacyKey ?? generateMobileSigningKey();
+    if (!info || (info.mode & 0o777) !== 0o600) {
+      const bytes = (legacyKey ?? key).export({ type: "pkcs8", format: "der" });
       try {
         await writeJsonAtomic(this.keyFile, { key: bytes.toString("base64") }, { mode: 0o600 });
-        return key;
       } finally { bytes.fill(0); }
-    })().catch(error => { this.identity = undefined; throw error; });
+    }
+    // Bindings made before the upgrade may still require the identity from the desktop file.
+    const legacy = legacyKey && legacyKey !== key
+      ? { deviceId: mobileIdentityId("dev", mobilePublicKey(legacyKey)), key: legacyKey }
+      : undefined;
+    return { key, legacy };
   }
 }
 
@@ -235,6 +244,7 @@ export class RuntimeSwitcher {
   private readonly selectionFile?: string;
   private readonly loaded: Promise<void>;
   private readonly localTarget: RuntimeTargetSnapshot;
+  private readonly localPluginVersions = new Map<string, Promise<string>>();
   private readonly remoteClients = new Map<string, RemoteSlot>();
   private selection = defaultSelection;
   private prefs: PreferencesStore;
@@ -367,7 +377,7 @@ export class RuntimeSwitcher {
   async callNode(nodeId: string, method: string, params: Record<string, unknown>, context: NodeCaller,
     stillCurrent: () => boolean = () => true): Promise<unknown> {
     await this.loaded;
-    const { throne, check } = this.nodeThrone(nodeId);
+    const { throne, check, pluginVersions } = this.nodeThrone(nodeId);
     const pluginId = context.pluginId;
     const ensureCurrent = () => {
       check();
@@ -396,11 +406,26 @@ export class RuntimeSwitcher {
     const core = !pluginId && isCoreMethod(method) ? method : uiCoreMethod(method, pluginId);
     const id = core ? "vortex.core" : pluginId;
     if (!id) throw notFound("Unknown scoped runtime method.");
-    const manifest = pluginId === undefined ? undefined : await throne.getPluginManifest(pluginId);
-    ensureCurrent();
-    if (pluginId && (!manifest?.ui || manifest.id !== pluginId))
-      throw notFound("The plugin UI is unavailable on the selected node.");
-    return throne.call(id, core ?? method, params, { ...context, expectedPluginVersion: manifest?.version });
+    let expectedPluginVersion: string | undefined;
+    if (pluginId !== undefined) {
+      let pending = pluginVersions.get(pluginId);
+      if (!pending) {
+        pending = Promise.resolve(throne.getPluginManifest(pluginId)).then(manifest => {
+          if (!manifest?.ui || manifest.id !== pluginId)
+            throw notFound("The plugin UI is unavailable on the selected node.");
+          return manifest.version;
+        });
+        pluginVersions.set(pluginId, pending);
+      }
+      try { expectedPluginVersion = await pending; }
+      catch (error) {
+        if (pluginVersions.get(pluginId) === pending) pluginVersions.delete(pluginId);
+        throw error;
+      }
+      ensureCurrent();
+      if (pluginVersions.get(pluginId) !== pending) throw unavailable("The plugin registry changed on the selected node.");
+    }
+    return throne.call(id, core ?? method, params, { ...context, expectedPluginVersion });
   }
 
   fetchAvatar(file: string, nodeId = this.target.hostId) {
@@ -419,6 +444,7 @@ export class RuntimeSwitcher {
     this.bindings.listeners.delete(this.onBindingsChanged);
     if (!this.options.windowTarget) this.bindings.dispose();
     for (const id of this.remoteClients.keys()) this.closeSlot(id);
+    this.localPluginVersions.clear();
     this.prefsListeners.clear();
     this.throne.dispose();
   }
@@ -528,14 +554,14 @@ export class RuntimeSwitcher {
 
   private nodeThrone(nodeId: string) {
     if (!this.isBound(nodeId)) throw notFound("Unknown runtime node.");
-    if (nodeId === "local") return { throne: this.options.local, check: () => {
+    if (nodeId === "local") return { throne: this.options.local, pluginVersions: this.localPluginVersions, check: () => {
       if (this.disposed) throw unavailable("The runtime window closed.");
     } };
     const slot = this.remoteClients.get(nodeId);
     const client = slot?.client;
-    if (client?.target.status !== "connected") throw offlineTarget(this.snapshot(nodeId));
-    return { throne: client, check: () => {
-      if (this.remoteClients.get(nodeId) !== slot || client.target.status !== "connected")
+    if (!slot || client?.target.status !== "connected") throw offlineTarget(this.snapshot(nodeId));
+    return { throne: client, pluginVersions: slot.pluginVersions, check: () => {
+      if (this.remoteClients.get(nodeId) !== slot || slot.client !== client || client.target.status !== "connected")
         throw offlineTarget(this.snapshot(nodeId));
     } };
   }
@@ -590,7 +616,7 @@ export class RuntimeSwitcher {
   private createSlot(id: string): RemoteSlot {
     const snapshot = { ...this.snapshot(id), status: "probing" } as const;
     const slot: RemoteSlot = {
-      snapshot, controller: new AbortController(), failures: 0,
+      snapshot, controller: new AbortController(), failures: 0, pluginVersions: new Map(),
       preferences: new PreferencesStore({
         defaults: { locale: this.options.localPreferences.get().locale }, writeThroughReturnsFullSnapshot: true,
         writeThrough: patch => slot.client?.request("preferences.update", patch as Record<string, unknown>) ??
@@ -610,8 +636,8 @@ export class RuntimeSwitcher {
     slot.preferences.dispose();
   }
 
-  private async connectionOptions(signal: AbortSignal) {
-    return { identity: await this.bindings.loadKey(), cacheRoot: join(this.options.userDataDir, "remote-asset-cache"), signal };
+  private async connectionOptions(signal: AbortSignal, deviceId?: string) {
+    return { identity: await this.bindings.loadKey(deviceId), cacheRoot: join(this.options.userDataDir, "remote-asset-cache"), signal };
   }
 
   private connectSlot(id: string, slot: RemoteSlot): Promise<void> {
@@ -623,7 +649,7 @@ export class RuntimeSwitcher {
     slot.snapshot = { ...slot.snapshot, status: "probing", errorCode: undefined };
     const pending = (async () => {
       try {
-        const options = await this.connectionOptions(signal);
+        const options = await this.connectionOptions(signal, profile.deviceId);
         signal.throwIfAborted();
         const client = await RemoteThroneClient.connect(profile, options);
         if (signal.aborted) { client.close(); return; }
@@ -648,6 +674,7 @@ export class RuntimeSwitcher {
 
   private attachClient(id: string, slot: RemoteSlot, client: RemoteThroneClient) {
     slot.client = client;
+    slot.pluginVersions.clear();
     const refresh = () => {
       void client.request<UiPreferences>("preferences.get", { defaultLocale: slot.preferences.get().locale }).then(prefs => {
         if (this.remoteClients.get(id) === slot) return slot.preferences.applyExternal(prefs, { replace: true, saved: true });
@@ -655,6 +682,7 @@ export class RuntimeSwitcher {
     };
     client.onStateChanged(state => {
       if (this.remoteClients.get(id) !== slot) return;
+      if (state.status !== "connected") slot.pluginVersions.clear();
       if (state.status === "connected") {
         refresh();
         this.saveProfile(id, slot, client);
@@ -711,6 +739,10 @@ export class RuntimeSwitcher {
   }
 
   private nodeEvent(nodeId: string, topic: string, payload: unknown, owner?: string, terminalId?: number) {
+    if (topic === "throne.registry.changed" || topic === "throne.reconnected" || topic === "throne.disconnected") {
+      const versions = nodeId === "local" ? this.localPluginVersions : this.remoteClients.get(nodeId)?.pluginVersions;
+      versions?.clear();
+    }
     if (!this.selection.selectedNodeIds.includes(nodeId) || isRuntimeEvent(topic)) return;
     this.throne.emit(SHELL_NODE_EVENT, { nodeId, topic, payload }, owner, terminalId);
   }

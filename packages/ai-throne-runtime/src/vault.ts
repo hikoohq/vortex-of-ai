@@ -181,7 +181,8 @@ export class SecretVault {
 
   private async loadMobileSigningKey(path: string, existingPkcs8B64?: string): Promise<KeyObject> {
     const saved = Object.hasOwn(this.state.secrets, path) ? this.decrypt(path) : undefined;
-    const encoded = existingPkcs8B64 ?? saved;
+    // A saved client key may already be registered with other runtimes.
+    const encoded = saved ?? existingPkcs8B64;
     if (encoded !== undefined) {
       const der = Buffer.from(encoded, "base64");
       try {

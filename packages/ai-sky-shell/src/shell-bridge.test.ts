@@ -240,11 +240,23 @@ test("desktop scoped IPC isolates an offline target, cancels a deselected retry 
     return "local";
   };
   const remoteEvents = new EventEmitter();
+  const remoteStates = new EventEmitter();
+  let manifestAReads = 0;
+  let versionA = "2.1.0";
+  let statusA: RuntimeTargetSnapshot["status"] = "connected";
+  let waitForManifest: (() => Promise<void>) | undefined;
   const makeRemote = (profile: BoundHostProfile, closed: () => void): RemoteThroneClient => ({
     profile,
-    target: { kind: "remote", hostId: profile.hostId, hostAlias: profile.hostAlias, status: "connected", platform: "darwin" } satisfies RuntimeTargetSnapshot,
+    get target() {
+      return { kind: "remote", hostId: profile.hostId, hostAlias: profile.hostAlias, platform: "darwin",
+        status: profile.hostId === a.hostId ? statusA : "connected" } satisfies RuntimeTargetSnapshot;
+    },
     listPlugins: f.throne.listPlugins,
-    getPluginManifest: (id: string) => ({ id, version: "2.1.0", ui: { entry: "ui/index.html" } }),
+    getPluginManifest: (id: string) => {
+      if (profile.hostId === a.hostId) manifestAReads++;
+      const manifest = { id, version: versionA, ui: { entry: "ui/index.html" } };
+      return waitForManifest ? waitForManifest().then(() => manifest) : manifest;
+    },
     getPluginBaseDir: f.throne.getPluginBaseDir,
     request: async () => ({}),
     call: async (id: string, method: string, _params: object, context: RpcCallContext) => {
@@ -255,7 +267,10 @@ test("desktop scoped IPC isolates an offline target, cancels a deselected retry 
       remoteEvents.on("event", listener);
       return () => { remoteEvents.off("event", listener); };
     },
-    onStateChanged: () => () => {},
+    onStateChanged: (listener: (target: RuntimeTargetSnapshot) => void) => {
+      remoteStates.on(profile.hostId, listener);
+      return () => { remoteStates.off(profile.hostId, listener); };
+    },
     fetchAvatar: async () => ({ bytes: Buffer.from("remote avatar"), mimeType: "image/png" }),
     close: closed,
   } as unknown as RemoteThroneClient);
@@ -341,6 +356,46 @@ test("desktop scoped IPC isolates an offline target, cancels a deselected retry 
   assert.equal(await (await requestAvatar("local")).text(), "local avatar");
   assert.equal(await (await requestAvatar(a.hostId)).text(), "remote avatar");
   assert.equal((await requestAvatar(c.hostId)).status, 404);
+
+  const invokeA = () => plugin.invoke("shell.node.invoke", { nodeId: a.hostId, method: "groups.send" });
+  assert.equal(manifestAReads, 1, "RPCs on the same node and plugin share the manifest lookup");
+  versionA = "2.2.0";
+  localEvents.emit("event", "throne.registry.changed", {});
+  assert.equal(await invokeA(), a.hostId);
+  assert.equal(manifestAReads, 1, "local registry changes leave the remote cache valid");
+  remoteEvents.emit("event", "throne.registry.changed", {});
+  assert.deepEqual(await Promise.all([invokeA(), invokeA()]), [a.hostId, a.hostId]);
+  assert.equal(manifestAReads, 2);
+  assert.equal(calls.at(-1)?.version, "2.2.0");
+  statusA = "offline";
+  remoteStates.emit(a.hostId, remoteA.target);
+  await assert.rejects(invokeA(), { code: "UNAVAILABLE" });
+  statusA = "connected";
+  remoteStates.emit(a.hostId, remoteA.target);
+  await invokeA();
+  assert.equal(manifestAReads, 3);
+  remoteEvents.emit("event", "throne.reconnected", {});
+  await invokeA();
+  assert.equal(manifestAReads, 4);
+
+  const callsBefore = calls.length;
+  let lookupStarted!: () => void;
+  let finishLookup!: () => void;
+  const started = new Promise<void>(resolve => { lookupStarted = resolve; });
+  const delayedLookup = new Promise<void>(resolve => { finishLookup = resolve; });
+  waitForManifest = () => { lookupStarted(); return delayedLookup; };
+  remoteEvents.emit("event", "throne.registry.changed", {});
+  const obsolete = assert.rejects(invokeA(), { code: "UNAVAILABLE" });
+  await started;
+  remoteEvents.emit("event", "throne.registry.changed", {});
+  waitForManifest = undefined;
+  versionA = "2.3.0";
+  finishLookup();
+  await obsolete;
+  assert.equal(calls.length, callsBefore, "an invalidated manifest cannot dispatch the write");
+  await invokeA();
+  assert.equal(calls.at(-1)?.version, "2.3.0");
+
   const retry = plugin.invoke<ShellRuntimeState>("shell.runtime.retry", { hostId: c.hostId });
   const signal = await waiting;
   await host.invoke("shell.runtime.setSelection", { nodeIds: ["local", a.hostId] });

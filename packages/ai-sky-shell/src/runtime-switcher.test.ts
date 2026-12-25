@@ -1,8 +1,12 @@
+import { execFile } from "node:child_process";
+import { createPrivateKey } from "node:crypto";
 import * as assert from "node:assert/strict";
 import { lstat, mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { test } from "node:test";
+import { test, type TestContext } from "node:test";
+import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
 import {
   errorRef, MOBILE_DEVICE_REVOKED_CLOSE, resolveNodeColorSlot, SHELL_RUNTIME_CHANGED_EVENT,
   type BoundHostProfile, type RemoteDeviceStatus, type RemoteGatewayStatus, type RemotePairingResult, type ShellRuntimeState,
@@ -78,21 +82,13 @@ function waitForRuntimeState(runtime: RuntimeSwitcher, predicate: (state: ShellR
   });
 }
 
-test("real daemons enforce B opt-in before consuming the code and isolate 4403 in a mutual pairing", { timeout: 35_000 }, async t => {
+async function daemonNodes(t: TestContext) {
   const root = await realpath(await mkdtemp(join(tmpdir(), "mutual-nodes-")));
   const privateHome = process.env.HIKOO_PRIVATE_HOME;
   process.env.HIKOO_PRIVATE_HOME = join(root, "Application Support", "Hikoo Private");
   const daemons: NonNullable<Awaited<ReturnType<typeof startThroneDaemon>>>[] = [];
   const clients: ThroneClient[] = [];
   const runtimes: RuntimeSwitcher[] = [];
-  const receivedCloseCodes: number[] = [];
-  const onClose = MobileWebSocket.prototype.onClose;
-  t.mock.method(MobileWebSocket.prototype, "onClose", function (this: MobileWebSocket, listener: (code: number) => void) {
-    return onClose.call(this, code => {
-      receivedCloseCodes.push(code);
-      listener(code);
-    });
-  });
   t.after(async () => {
     for (const runtime of runtimes) runtime.dispose();
     for (const client of clients) client.close();
@@ -130,7 +126,19 @@ test("real daemons enforce B opt-in before consuming the code and isolate 4403 i
     };
     return { alias, home, userDataDir, call, enable, startRuntime };
   }
+  return launch;
+}
 
+test("real daemons enforce B opt-in before consuming the code and isolate 4403 in a mutual pairing", { timeout: 35_000 }, async t => {
+  const launch = await daemonNodes(t);
+  const receivedCloseCodes: number[] = [];
+  const onClose = MobileWebSocket.prototype.onClose;
+  t.mock.method(MobileWebSocket.prototype, "onClose", function (this: MobileWebSocket, listener: (code: number) => void) {
+    return onClose.call(this, code => {
+      receivedCloseCodes.push(code);
+      listener(code);
+    });
+  });
   const a = await launch("A");
   const b = await launch("B");
   const statusA = await a.enable(process.env.HIKOO_TEST_MUTUAL_A_PORT);
@@ -200,6 +208,58 @@ test("real daemons enforce B opt-in before consuming the code and isolate 4403 i
     const stat = await lstat(path);
     assert.equal(stat.isFile(), true);
     if (process.platform !== "win32") assert.equal(stat.mode & 0o777, 0o600, path);
+  }
+});
+
+test("CLI mutual pairing before the first desktop launch preserves both registered device identities", { timeout: 35_000 }, async t => {
+  const launch = await daemonNodes(t);
+  const a = await launch("A");
+  const b = await launch("B");
+  const c = await launch("C");
+  await a.enable(process.env.HIKOO_TEST_MUTUAL_A_PORT);
+  const statusB = await b.enable(process.env.HIKOO_TEST_MUTUAL_B_PORT);
+  const statusC = await c.enable(process.env.HIKOO_TEST_LEGACY_NODE_PORT);
+
+  const legacy = generateMobileSigningKey();
+  const legacyDeviceId = mobileIdentityId("dev", mobilePublicKey(legacy));
+  const legacyKeyFile = join(a.userDataDir, "remote-client-key.json");
+  const legacyKeyContents = JSON.stringify({ key: legacy.export({ type: "pkcs8", format: "der" }).toString("base64") });
+  const codeC = await c.call<RemotePairingResult>("remote.pairing.create");
+  const oldClient = await RemoteThroneClient.pair(codeC.code, { identity: legacy, cacheRoot: a.userDataDir });
+  const oldBinding = oldClient.profile;
+  oldClient.close();
+  assert.equal((await c.call<RemoteDeviceStatus[]>("remote.devices.list"))[0].deviceId, legacyDeviceId);
+  await writeFile(legacyKeyFile, legacyKeyContents, { mode: 0o600 });
+  await writeFile(join(a.userDataDir, "remote-nodes.json"), JSON.stringify([oldBinding]), { mode: 0o600 });
+
+  const cli = fileURLToPath(new URL("./cli.js", import.meta.resolve("@hikoo-core/ai-throne-runtime")));
+  const { stdout } = await promisify(execFile)(process.execPath, [cli, "--hikoo-home", a.alias, "remote", "pair", "--mutual"]);
+  const codeA = JSON.parse(stdout) as RemotePairingResult;
+  const runtimeB = b.startRuntime();
+  const result = await runtimeB.invoke("shell.runtime.pair", { code: codeA.code, mutual: true });
+  assert.deepEqual(result.mutualResult, { requested: true, completed: true });
+  const newDeviceId = (await b.call<RemoteDeviceStatus[]>("remote.devices.list"))[0].deviceId;
+  assert.notEqual(newDeviceId, legacyDeviceId);
+  const vaultDeviceId = async () => {
+    const { key } = await a.call<{ key: string }>("remote.client.ensureKey");
+    const identity = createPrivateKey({ key: Buffer.from(key, "base64"), type: "pkcs8", format: "der" });
+    return mobileIdentityId("dev", mobilePublicKey(identity));
+  };
+  assert.equal(await vaultDeviceId(), newDeviceId);
+
+  const runtimeA = a.startRuntime();
+  const seeded = await waitForRuntimeState(runtimeA, state => state.boundNodes.length === 2);
+  assert.equal(seeded.boundNodes.find(node => node.hostId === statusB.hostId)?.deviceId, newDeviceId);
+  assert.equal(await vaultDeviceId(), newDeviceId, "desktop import must preserve the identity registered during mutual pairing");
+  assert.ok((await readFile(legacyKeyFile, "utf8")) === legacyKeyContents, "legacy desktop identity must remain available");
+  if (process.platform !== "win32") assert.equal((await lstat(legacyKeyFile)).mode & 0o777, 0o600);
+
+  await runtimeA.invoke("shell.runtime.setSelection", { nodeIds: ["local", statusB.hostId, statusC.hostId] });
+  await waitForRuntimeState(runtimeA, state => state.selectedTargets.map(node => node.status).join() === "connected,connected,connected");
+  const host = { callerId: "host", callerKind: "host", windowKind: "host", webContentsId: 1 } as const;
+  for (const { hostId } of [statusB, statusC]) {
+    const reply = await runtimeA.callNode(hostId, "remote.config.get", {}, host) as RemoteGatewayStatus;
+    assert.equal(reply.hostId, hostId);
   }
 });
 
