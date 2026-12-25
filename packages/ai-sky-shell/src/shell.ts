@@ -543,7 +543,7 @@ export async function launchSkyShell(
     async bindView(view, url, id) {
       bindNativeContextMenu(view.webContents);
       staticProtocol.useSession(view.webContents.session.protocol);
-      bindKeyboardShortcuts(view.webContents, id === WRITTEN_VIEW_ID);
+      bindKeyboardShortcuts(view.webContents, id === GROUPS_PLUGIN_ID);
       forwardConsole(view.webContents, `view ${id ?? url.host}`, ["error"]);
       if (!id) return;
       const page = options.throne ? await pluginPage(options.throne, id) : undefined;

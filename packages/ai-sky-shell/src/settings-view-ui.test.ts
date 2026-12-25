@@ -1126,10 +1126,10 @@ describe("SettingsView 5-tab categorization & deep-link compatibility", () => {
     assert.ok(targetCss.includes(".sky-cred-card"), "expected .sky-cred-* rules");
     assert.equal(/#[0-9a-fA-F]{3,8}\b/.test(targetCss), false, "Settings/Credentials CSS must contain zero hardcoded hex");
 
-    // V18-42: .sky-bookmark-count must reference defined --sp-primary-bg (not undefined --sp-primary) with >=4.5:1 day/night contrast.
+    // V18-42 / F-03: .sky-bookmark-count must reference defined --sp-action / --sp-action-ink (not undefined --sp-primary) with >=4.5:1 day/night contrast.
     const bookmarkCountCss = extractCssRulesByPrefix(stylesCss, [".sky-bookmark-count"]);
-    assert.match(bookmarkCountCss, /background\s*:\s*var\(--sp-primary-bg\)/);
-    assert.match(bookmarkCountCss, /color\s*:\s*var\(--sp-primary-ink\)/);
+    assert.match(bookmarkCountCss, /background\s*:\s*var\(--sp-action\)/);
+    assert.match(bookmarkCountCss, /color\s*:\s*var\(--sp-action-ink\)/);
     assert.doesNotMatch(bookmarkCountCss, /var\(--sp-primary\)/, "must not reference undefined --sp-primary");
     assert.doesNotMatch(bookmarkCountCss, /#[0-9a-fA-F]{3,8}\b/, ".sky-bookmark-count must not hardcode hex");
     const themeCss = await readFile(join(uiSrcDir, "../../../ai-weaver-ui/styles/theme.css"), "utf8");
@@ -1149,19 +1149,19 @@ describe("SettingsView 5-tab categorization & deep-link compatibility", () => {
       const [l1, l2] = [relLum(c1), relLum(c2)].sort((a, b) => b - a);
       return (l1 + 0.05) / (l2 + 0.05);
     };
-    const bgMatches = [...themeCss.matchAll(/--sp-primary-bg:\s*([^;]+);/g)];
-    const inkMatches = [...themeCss.matchAll(/--sp-primary-ink:\s*(#[0-9a-fA-F]{6})\b/g)];
-    assert.ok(bgMatches.length >= 2 && inkMatches.length >= 2, "expected day and night --sp-primary-bg and --sp-primary-ink tokens");
+    const bgMatches = [...themeCss.matchAll(/--sp-action:\s*([^;]+);/g)];
+    const inkMatches = [...themeCss.matchAll(/--sp-action-ink:\s*(#[0-9a-fA-F]{6})\b/g)];
+    assert.ok(bgMatches.length >= 2 && inkMatches.length >= 2, "expected day and night --sp-action and --sp-action-ink tokens");
     for (let idx = 0; idx < 2; idx += 1) {
       const hexStops = [...bgMatches[idx]![1]!.matchAll(/#[0-9a-fA-F]{6}\b/g)].map((m) => parseHex(m[0]));
-      assert.ok(hexStops.length >= 1, `theme[${idx}] --sp-primary-bg must declare at least one hex color stop`);
+      assert.ok(hexStops.length >= 1, `theme[${idx}] --sp-action must declare at least one hex color stop`);
       const avg: [number, number, number] = [
         Math.round(hexStops.reduce((sum, c) => sum + c[0], 0) / hexStops.length),
         Math.round(hexStops.reduce((sum, c) => sum + c[1], 0) / hexStops.length),
         Math.round(hexStops.reduce((sum, c) => sum + c[2], 0) / hexStops.length),
       ];
       const ink = parseHex(inkMatches[idx]![1]!);
-      assert.ok(contrast(avg, ink) >= 4.5, `theme[${idx}] --sp-primary-bg vs --sp-primary-ink must meet AA 4.5:1`);
+      assert.ok(contrast(avg, ink) >= 4.5, `theme[${idx}] --sp-action vs --sp-action-ink must meet AA 4.5:1`);
     }
     assert.equal(/transition\s*:\s*all\b/i.test(targetCss), false, "Settings/Credentials CSS must contain zero transition: all");
     const withUnrelatedTail = `${stylesCss}\n.unrelated-tail-demo { color: #ff00aa; }`;
