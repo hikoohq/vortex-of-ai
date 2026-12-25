@@ -1,5 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
-import { createPortal } from "react-dom";
+import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import {
   SHELL_RUNTIME_CHANGED_EVENT,
   type BoundHostProfile,
@@ -13,6 +12,7 @@ import { tr } from "@hikoo-core/ai-weaver-ui";
 import {
   Button,
   Notice,
+  PopoverPortal,
   StatusBadge,
   dialogStack,
   formatVortexError,
@@ -26,7 +26,7 @@ import {
 } from "@hikoo-core/ai-weaver-ui/react";
 
 export interface RuntimeSwitcherControlProps {
-  bannerContainer: HTMLElement | null;
+  renderBannerPortal?: (banner: ReactNode) => ReactNode;
   onOpenRemoteSettings: () => void;
   onRuntimeSwitched?: (state: ShellRuntimeChanged) => void;
 }
@@ -53,7 +53,7 @@ function statusTone(target: RuntimeTargetSnapshot | null): StatusTone {
 }
 
 export function RuntimeSwitcherControl({
-  bannerContainer,
+  renderBannerPortal,
   onOpenRemoteSettings,
   onRuntimeSwitched,
 }: RuntimeSwitcherControlProps) {
@@ -281,9 +281,8 @@ export function RuntimeSwitcherControl({
         {tierText ? <span className="sky-runtime-tier">{tierText}</span> : null}
       </button>
 
-      {open &&
-        typeof document !== "undefined" &&
-        createPortal(
+      {open && (
+        <PopoverPortal>
           <div
             ref={popoverRef}
             className="sky-runtime-popover"
@@ -443,58 +442,60 @@ export function RuntimeSwitcherControl({
                 </Button>
               </div>
             )}
-          </div>,
-          document.body,
-        )}
+          </div>
+        </PopoverPortal>
+      )}
 
-      {showRecoveryBanner &&
-        bannerContainer &&
-        createPortal(
-          <div
-            className={`sky-runtime-banner${activeTarget.status === "revoked" ? " is-revoked" : ""}`}
-            role="alert"
-            data-runtime-recovery-banner=""
-          >
-            <span className="sky-runtime-banner-copy">
-              {activeTarget.status === "revoked"
-                ? tr("sky.runtime.revokedBanner", "当前操作端已被远程节点「{name}」踢下线解绑，请切回本机或重新配对。", {
-                    name: activeTarget.hostAlias || activeTarget.hostId,
-                  })
-                : tr("sky.runtime.offlineBanner", "与远程运行环境「{name}」的连接已断开，正在尝试重连。", {
-                    name: activeTarget.hostAlias || activeTarget.hostId,
-                  })}
-            </span>
-            <div className="sky-runtime-banner-actions">
-              {canReturnLocal ? (
-                <Button
-                  size="small"
-                  variant="primary"
-                  data-action="runtime-switch-back-local"
-                  onClick={() => void handleSwitch("local")}
-                >
-                  {tr("sky.runtime.switchBackLocal", "一键切回本机")}
-                </Button>
-              ) : null}
-              {activeTarget.status !== "revoked" ? (
-                <Button size="small" variant="default" data-action="runtime-retry" onClick={() => void handleRetry()}>
-                  {tr("sky.runtime.retryNow", "立即重连")}
-                </Button>
-              ) : (
-                <Button
-                  size="small"
-                  variant="default"
-                  onClick={() => {
-                    setOpen(true);
-                    setPairOpen(true);
-                  }}
-                >
-                  {tr("sky.runtime.pairAgain", "重新配对")}
-                </Button>
-              )}
-            </div>
-          </div>,
-          bannerContainer,
-        )}
+      {showRecoveryBanner
+        ? (() => {
+            const recoveryBanner = (
+              <div
+                className={`sky-runtime-banner${activeTarget.status === "revoked" ? " is-revoked" : ""}`}
+                role="alert"
+                data-runtime-recovery-banner=""
+              >
+                <span className="sky-runtime-banner-copy">
+                  {activeTarget.status === "revoked"
+                    ? tr("sky.runtime.revokedBanner", "当前操作端已被远程节点「{name}」踢下线解绑，请切回本机或重新配对。", {
+                        name: activeTarget.hostAlias || activeTarget.hostId,
+                      })
+                    : tr("sky.runtime.offlineBanner", "与远程运行环境「{name}」的连接已断开，正在尝试重连。", {
+                        name: activeTarget.hostAlias || activeTarget.hostId,
+                      })}
+                </span>
+                <div className="sky-runtime-banner-actions">
+                  {canReturnLocal ? (
+                    <Button
+                      size="small"
+                      variant="primary"
+                      data-action="runtime-switch-back-local"
+                      onClick={() => void handleSwitch("local")}
+                    >
+                      {tr("sky.runtime.switchBackLocal", "一键切回本机")}
+                    </Button>
+                  ) : null}
+                  {activeTarget.status !== "revoked" ? (
+                    <Button size="small" variant="default" data-action="runtime-retry" onClick={() => void handleRetry()}>
+                      {tr("sky.runtime.retryNow", "立即重连")}
+                    </Button>
+                  ) : (
+                    <Button
+                      size="small"
+                      variant="default"
+                      onClick={() => {
+                        setOpen(true);
+                        setPairOpen(true);
+                      }}
+                    >
+                      {tr("sky.runtime.pairAgain", "重新配对")}
+                    </Button>
+                  )}
+                </div>
+              </div>
+            );
+            return renderBannerPortal ? renderBannerPortal(recoveryBanner) : recoveryBanner;
+          })()
+        : null}
     </>
   );
 }

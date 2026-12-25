@@ -1,7 +1,7 @@
 import { randomBytes, type KeyObject } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 import {
-  failedPrecondition, forbidden, MOBILE_DEVICE_REVOKED_CLOSE, MOBILE_HOST_ID, MOBILE_SESSION_ID,
+  failedPrecondition, forbidden, invalidArgument, MOBILE_DEVICE_REVOKED_CLOSE, MOBILE_HOST_ID, MOBILE_SESSION_ID,
   REMOTE_MAX_FRAME_BYTES, mobileClientTranscript, mobileServerTranscript, unauthorized, unavailable,
   type BoundHostProfile, type ConnectionTier, type HostEndpointCandidates, type MobileClientHello,
   type MobileEncryptedFrame, type MobilePairingPayloadV1, type MobileServerHello,
@@ -130,7 +130,7 @@ async function dial(candidate: Candidate, profile: BoundHostProfile, identity: K
         if (!cipher || closed) throw unavailable("Remote connection is closed.");
         const text = JSON.stringify(message);
         if (cipher.sealedLength(text) > REMOTE_MAX_FRAME_BYTES - (relay ? 256 : 0)) {
-          throw failedPrecondition("The remote request exceeds the transport limit.", { code: "PAYLOAD_TOO_LARGE" });
+          throw invalidArgument("The remote request exceeds the transport limit.", { code: "PAYLOAD_TOO_LARGE" });
         }
         sendInner(cipher.seal(text));
       },
@@ -155,9 +155,13 @@ async function dial(candidate: Candidate, profile: BoundHostProfile, identity: K
         }
         if (!cipher) {
           if (parsed.t === "handshake_error") {
-            closeError = parsed.code === "MOBILE_DEVICE_REVOKED" ? revoked()
-              : failedPrecondition("The runtime node rejected the remote handshake.",
-                { code: parsed.code === "MOBILE_PAIRING_INVALID" ? parsed.code : "MOBILE_INVALID_FRAME" });
+            const message = "The runtime node rejected the remote handshake.";
+            if (parsed.code === "MOBILE_DEVICE_REVOKED") closeError = revoked();
+            else if (parsed.code === "MOBILE_PAIRING_INVALID") {
+              closeError = failedPrecondition(message, { code: "MOBILE_PAIRING_INVALID" });
+            } else {
+              closeError = invalidArgument(message, { code: "MOBILE_INVALID_FRAME" });
+            }
             // A handshake error has no authenticated server signature. The close frame is still consumed normally.
             ws.close(parsed.code === "MOBILE_DEVICE_REVOKED" ? MOBILE_DEVICE_REVOKED_CLOSE : 1008);
             return;

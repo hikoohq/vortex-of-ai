@@ -1,6 +1,7 @@
 import * as assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { act, createElement, type ComponentType } from "react";
+import { act, createElement, type ComponentType, type ReactNode } from "react";
+import { createPortal } from "react-dom";
 import { createRoot } from "react-dom/client";
 import {
   DEFAULT_UI_PREFERENCES,
@@ -28,7 +29,7 @@ import {
 interface LoadedRemoteModule {
   RemoteSettingsTab: ComponentType<{ active: boolean }>;
   RuntimeSwitcherControl: ComponentType<{
-    bannerContainer: HTMLElement | null;
+    renderBannerPortal?: (banner: ReactNode) => ReactNode;
     onOpenRemoteSettings: () => void;
     onRuntimeSwitched?: (state: ShellRuntimeChanged) => void;
   }>;
@@ -655,7 +656,7 @@ describe("RuntimeSwitcherControl topbar capsule, mid-probe cancel & recovery ban
                   PaperToastProvider,
                   null,
                   createElement(RuntimeSwitcherControl, {
-                    bannerContainer: banner as unknown as HTMLElement,
+                    renderBannerPortal: (node) => createPortal(node, banner as unknown as Element),
                     onOpenRemoteSettings: () => {},
                     onRuntimeSwitched: (s) => switchedEvents.push(s),
                   }),
@@ -771,7 +772,7 @@ describe("RuntimeSwitcherControl topbar capsule, mid-probe cancel & recovery ban
                   PaperToastProvider,
                   null,
                   createElement(RuntimeSwitcherControl, {
-                    bannerContainer: banner as unknown as HTMLElement,
+                    renderBannerPortal: (node) => createPortal(node, banner as unknown as Element),
                     onOpenRemoteSettings: () => {},
                   }),
                 ),
@@ -830,7 +831,7 @@ describe("RuntimeSwitcherControl topbar capsule, mid-probe cancel & recovery ban
                   PaperToastProvider,
                   null,
                   createElement(RuntimeSwitcherControl, {
-                    bannerContainer: banner as unknown as HTMLElement,
+                    renderBannerPortal: (node) => createPortal(node, banner as unknown as Element),
                     onOpenRemoteSettings: () => {},
                   }),
                 ),

@@ -2227,7 +2227,10 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
       {slots?.runtimeSlot &&
         createPortal(
           <RuntimeSwitcherControl
-            bannerContainer={slots.updateBannerSlot ?? slots.workArea}
+            renderBannerPortal={(node) => {
+              const target = slots.updateBannerSlot ?? slots.workArea;
+              return target ? createPortal(node, target) : null;
+            }}
             onOpenRemoteSettings={() => {
               setSettingsTab("remote");
               void bookRef.current?.selectPage("settings", true);
