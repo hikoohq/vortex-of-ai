@@ -214,6 +214,8 @@ describe("FeedbackView dual-track privacy notice, public Issue opt-in, and recei
       "sky.feedback.cardPrivacyTitle",
       "sky.feedback.cardPrivacySub",
       "sky.feedback.privacyNotice",
+      "sky.feedback.submitBtn",
+      "sky.feedback.submitAndPublishBtn",
       "sky.feedback.publicIssueToggle",
       "sky.feedback.publicIssueOfflineHint",
       "sky.feedback.openPublicIssueNumBtn",
@@ -263,18 +265,37 @@ describe("FeedbackView dual-track privacy notice, public Issue opt-in, and recei
             });
             const text = container.textContent;
             const checkbox = findPublicCheckbox(container);
-            assert.equal(checkbox.checked, true, "public Issue opt-in must default to checked");
+            assert.equal(checkbox.checked, false, "#46: public Issue opt-in must default to unchecked");
             assert.equal(checkbox.disabled, false, "checkbox should be enabled in online mode");
             if (locale === "zh-CN") {
               assert.match(text, /隐私与公开追踪/);
               assert.match(text, /敏感诊断、联系方式与截图仅保留在官方后台用于排查，绝不对外公开/);
               assert.match(text, /hikoohq\/hikoo/);
+              assert.ok(findButtonByText(container, /^提交反馈$/), "unchecked default must show 提交反馈");
+              assert.equal(findButtonByText(container, /^提交并公开脱敏摘要$/), undefined);
             } else {
               assert.match(text, /Privacy & Public Tracking/);
               assert.match(text, /kept privately on our official backend/i);
               assert.match(text, /hikoohq\/hikoo/);
+              assert.ok(findButtonByText(container, /^Submit Feedback$/), "unchecked default must show Submit Feedback");
+              assert.equal(findButtonByText(container, /^Submit & Publish Redacted Summary$/), undefined);
               assert.doesNotMatch(text, /[\u4e00-\u9fff]/, "English FeedbackView must have zero Chinese leakage");
             }
+
+            // #46: toggling public opt-in dynamically switches the primary submit button copy in both locales.
+            const togglePublic = getReactProps(checkbox)?.onChange as ((event: { target: { checked: boolean } }) => void) | undefined;
+            assert.ok(togglePublic);
+            await act(async () => { togglePublic({ target: { checked: true } }); });
+            assert.equal(findPublicCheckbox(container).checked, true);
+            if (locale === "zh-CN") {
+              assert.ok(findButtonByText(container, /^提交并公开脱敏摘要$/), "checked opt-in must switch button to 提交并公开脱敏摘要");
+            } else {
+              assert.ok(findButtonByText(container, /^Submit & Publish Redacted Summary$/));
+              assert.doesNotMatch(container.textContent, /[\u4e00-\u9fff]/, "English checked state must have zero Chinese leakage");
+            }
+            await act(async () => { togglePublic({ target: { checked: false } }); });
+            assert.equal(findPublicCheckbox(container).checked, false);
+            assert.ok(findButtonByText(container, locale === "zh-CN" ? /^提交反馈$/ : /^Submit Feedback$/));
 
             const publicScope = () => {
               const hint = container.findAll((el) => el.classList.contains("hikoo-fb-public-hint"))[0];
@@ -366,8 +387,8 @@ describe("FeedbackView dual-track privacy notice, public Issue opt-in, and recei
           });
           assert.equal(findPublicCheckbox(container).checked, true);
 
-          const submitBtn = findButtonByText(container, /提交反馈/);
-          assert.ok(submitBtn, "expected submit button");
+          const submitBtn = findButtonByText(container, /^提交并公开脱敏摘要$/);
+          assert.ok(submitBtn, "expected submit-and-publish button when checked");
           const onSubmit = getReactProps(submitBtn)?.onClick as (() => void) | undefined;
           assert.ok(onSubmit);
           await act(async () => {
@@ -377,7 +398,8 @@ describe("FeedbackView dual-track privacy notice, public Issue opt-in, and recei
 
           assert.equal(submittedPayloads.length, 1);
           assert.equal(submittedPayloads[0]?.publishPublicIssue, true);
-          assert.equal(findPublicCheckbox(container).checked, true, "checkbox must reset to true after submit");
+          assert.equal(findPublicCheckbox(container).checked, false, "#46: checkbox must reset to false after submit");
+          assert.ok(findButtonByText(container, /^提交反馈$/), "#46: submit button must revert to 提交反馈 after reset");
           assert.match(container.textContent, /FB-20261214-8F3A2C/);
           assert.match(container.textContent, /hikoohq\/hikoo#42/);
 
@@ -456,7 +478,7 @@ describe("FeedbackView dual-track privacy notice, public Issue opt-in, and recei
             onToggle({ target: { checked: true } });
             await flushMicrotasks();
           });
-          const submitBtn = findButtonByText(container, /提交反馈/);
+          const submitBtn = findButtonByText(container, /^提交并公开脱敏摘要$/);
           assert.ok(submitBtn);
           await act(async () => {
             (getReactProps(submitBtn)?.onClick as () => void)();
@@ -569,7 +591,7 @@ describe("FeedbackView dual-track privacy notice, public Issue opt-in, and recei
               await flushMicrotasks();
             });
 
-            const submitBtn = findButtonByText(container, /提交反馈/);
+            const submitBtn = findButtonByText(container, /^提交并公开脱敏摘要$/);
             assert.ok(submitBtn);
             await act(async () => {
               (getReactProps(submitBtn)?.onClick as () => void)();
@@ -632,14 +654,12 @@ describe("FeedbackView dual-track privacy notice, public Issue opt-in, and recei
           });
 
           const onTextChange = getReactProps(findTextarea(container))?.onChange as (e: { target: { value: string } }) => void;
-          const onToggle = getReactProps(findPublicCheckbox(container))?.onChange as (e: { target: { checked: boolean } }) => void;
-          assert.equal(findPublicCheckbox(container).checked, true);
+          assert.equal(findPublicCheckbox(container).checked, false, "#46: public Issue opt-in defaults to unchecked");
           await act(async () => {
-            onTextChange({ target: { value: "取消勾选公开 Issue 同步，仅提交内部私有反馈单。" } });
-            onToggle({ target: { checked: false } });
+            onTextChange({ target: { value: "默认不勾选公开 Issue 同步，仅提交内部私有反馈单。" } });
             await flushMicrotasks();
           });
-          const submitBtn = findButtonByText(container, /提交反馈/);
+          const submitBtn = findButtonByText(container, /^提交反馈$/);
           assert.ok(submitBtn);
           await act(async () => {
             (getReactProps(submitBtn)?.onClick as () => void)();
@@ -776,7 +796,7 @@ describe("FeedbackView dual-track privacy notice, public Issue opt-in, and recei
     });
   });
 
-  it("resets the public GitHub Issue checkbox to checked when clicking new-feedback reset", async () => {
+  it("resets the public GitHub Issue checkbox to unchecked when clicking new-feedback reset", async () => {
     const { bridge } = makeFeedbackBridge({
       locale: "zh-CN",
       submitResponse: {
@@ -793,33 +813,33 @@ describe("FeedbackView dual-track privacy notice, public Issue opt-in, and recei
       const textarea = findTextarea(container);
       const onTextChange = getReactProps(textarea)?.onChange as (e: { target: { value: string } }) => void;
       const publicCheckbox = findPublicCheckbox(container);
-      assert.equal(publicCheckbox.checked, true, "public Issue opt-in defaults to checked");
+      assert.equal(publicCheckbox.checked, false, "#46: public Issue opt-in defaults to unchecked");
 
-      // Uncheck before submitting, submit, then click "继续提交新反馈" reset button.
+      // Check before submitting, submit, verify reset to false, then check again and click "继续提交新反馈" reset button.
       const onToggle = getReactProps(publicCheckbox)?.onChange as (e: { target: { checked: boolean } }) => void;
       await act(async () => {
         onTextChange({ target: { value: "提交一次后再点击重置表单按钮，验证公开 Issue 勾选状态。" } });
-        onToggle({ target: { checked: false } });
+        onToggle({ target: { checked: true } });
         await flushMicrotasks();
       });
-      assert.equal(findPublicCheckbox(container).checked, false);
+      assert.equal(findPublicCheckbox(container).checked, true);
 
-      await clickFeedbackButton(container, /^提交反馈$/);
-      assert.equal(findPublicCheckbox(container).checked, true, "post-submit reset restores checked=true");
+      await clickFeedbackButton(container, /^提交并公开脱敏摘要$/);
+      assert.equal(findPublicCheckbox(container).checked, false, "#46: post-submit reset restores checked=false");
 
-      // Uncheck again while receipt is visible, then click "继续提交新反馈" (handleResetForm).
+      // Check again while receipt is visible, then click "继续提交新反馈" (handleResetForm).
       const toggleAgain = getReactProps(findPublicCheckbox(container))?.onChange as (e: { target: { checked: boolean } }) => void;
       await act(async () => {
-        toggleAgain({ target: { checked: false } });
+        toggleAgain({ target: { checked: true } });
         await flushMicrotasks();
       });
-      assert.equal(findPublicCheckbox(container).checked, false);
+      assert.equal(findPublicCheckbox(container).checked, true);
 
       await clickFeedbackButton(container, /^继续提交新反馈$/);
       assert.equal(
         findPublicCheckbox(container).checked,
-        true,
-        "handleResetForm must reset publishPublicIssue to true",
+        false,
+        "#46: handleResetForm must reset publishPublicIssue to false",
       );
     });
   });
@@ -1132,17 +1152,17 @@ describe("FeedbackView dual-track privacy notice, public Issue opt-in, and recei
       await act(async () => { await flushMicrotasks(); });
       assert.doesNotMatch(container.textContent, /当前有未提交的反馈草稿/);
 
-      // Editing contact to a new unsaved value + unchecking public Issue + triggering start-new must guard and reset public Issue.
+      // Editing contact to a new unsaved value + checking public Issue + triggering start-new must guard and reset public Issue to false.
       await act(async () => {
         (getReactProps(contactInput)?.onChange as (e: { target: { value: string } }) => void)({
           target: { value: "changed@example.com" },
         });
         (getReactProps(findPublicCheckbox(container))?.onChange as (e: { target: { checked: boolean } }) => void)({
-          target: { checked: false },
+          target: { checked: true },
         });
         await flushMicrotasks();
       });
-      assert.equal(findPublicCheckbox(container).checked, false);
+      assert.equal(findPublicCheckbox(container).checked, true);
 
       await render({
         active: true,
@@ -1166,7 +1186,7 @@ describe("FeedbackView dual-track privacy notice, public Issue opt-in, and recei
       assert.match(container.textContent, /当前有未提交的反馈草稿/);
       await clickFeedbackButton(container, /^另起新反馈$/);
       await act(async () => { await flushMicrotasks(); });
-      assert.equal(findPublicCheckbox(container).checked, true, "start-new must reset publishPublicIssue to true");
+      assert.equal(findPublicCheckbox(container).checked, false, "#46: start-new must reset publishPublicIssue to false");
     });
 
     // setShotNotice("") must dismiss an active shot-notice toast when submitting or resetting.
@@ -1275,16 +1295,22 @@ describe("FeedbackView dual-track privacy notice, public Issue opt-in, and recei
               assert.doesNotMatch(container.textContent, /[\u4e00-\u9fff]/, "English modal UI must have 0 Han chars");
             }
 
-            assert.equal(findPublicCheckbox(container).checked, true, "modal default publishPublicIssue must be true");
+            assert.equal(findPublicCheckbox(container).checked, false, "#46: modal default publishPublicIssue must be false");
             assert.match(container.textContent, locale === "zh-CN" ? /在线通道就绪/ : /Online ready/);
 
             await act(async () => {
               (getReactProps(textarea)?.onChange as (e: { target: { value: string } }) => void)({
                 target: { value: "Modal feedback description with enough length for validation." },
               });
+              (getReactProps(findPublicCheckbox(container))?.onChange as (e: { target: { checked: boolean } }) => void)({
+                target: { checked: true },
+              });
               await flushMicrotasks();
             });
-            await clickFeedbackButton(container, locale === "zh-CN" ? /^提交反馈$/ : /^Submit Feedback$/);
+            await clickFeedbackButton(
+              container,
+              locale === "zh-CN" ? /^提交并公开脱敏摘要$/ : /^Submit & Publish Redacted Summary$/,
+            );
             await act(async () => { await flushMicrotasks(); });
             assert.equal(busyTransitions.at(-1), true, "onBusyChange must report true while submit is in flight");
 
@@ -1321,7 +1347,7 @@ describe("FeedbackView dual-track privacy notice, public Issue opt-in, and recei
     }
   });
 
-  it("enforces publishPublicIssue=true across all 5 reopen/reset paths and clears stale auto-capture on fresh reopen without cross-page leak", async () => {
+  it("enforces publishPublicIssue=false across all reopen/reset paths, preserves draft opt-in across tab switch, and clears stale auto-capture on fresh reopen", async () => {
     const g = globalThis as Record<string, unknown>;
     const hadImage = "Image" in g;
     const prevImage = g.Image;
@@ -1366,26 +1392,26 @@ describe("FeedbackView dual-track privacy notice, public Issue opt-in, and recei
         g.Image = InstantImage;
         patchCanvas(document);
 
-        // Path 1: initial open defaults publishPublicIssue=true and loads Page A auto-capture
+        // Path 1: initial open defaults publishPublicIssue=false and loads Page A auto-capture
         await render({
           variant: "modal",
           prefill: { seq: 1, mode: "cross-page", payload: { originPageId: "written-chat", capture: makeCapture("written-chat", "PAGE_A") } },
         });
         await act(async () => { await flushMicrotasks(8); });
-        assert.equal(findPublicCheckbox(container).checked, true);
+        assert.equal(findPublicCheckbox(container).checked, false);
         assert.equal(container.findAll((el) => el.className.includes("hikoo-fb-shot-card")).length, 1);
 
-        // User unchecks publishPublicIssue without substantive edits, closes, and reopens from Page B
+        // User checks publishPublicIssue without substantive edits, closes, and reopens from Page B
         await act(async () => {
           (getReactProps(findPublicCheckbox(container))?.onChange as (e: { target: { checked: boolean } }) => void)({
-            target: { checked: false },
+            target: { checked: true },
           });
           await flushMicrotasks();
         });
-        assert.equal(findPublicCheckbox(container).checked, false);
+        assert.equal(findPublicCheckbox(container).checked, true);
         await render({ variant: "modal", active: false });
 
-        // Path 2: fresh reopen clears old auto-capture synchronously (no dirty draft prompt, no 2-shot leak) & resets publishPublicIssue=true
+        // Path 2: fresh reopen clears old auto-capture synchronously (no dirty draft prompt, no 2-shot leak) & resets publishPublicIssue=false
         await render({
           variant: "modal",
           active: true,
@@ -1394,23 +1420,29 @@ describe("FeedbackView dual-track privacy notice, public Issue opt-in, and recei
         });
         await act(async () => { await flushMicrotasks(8); });
         assert.doesNotMatch(container.textContent, /当前有未提交的反馈草稿/);
-        assert.equal(findPublicCheckbox(container).checked, true, "fresh reopen after non-substantive close must reset publishPublicIssue=true");
+        assert.equal(findPublicCheckbox(container).checked, false, "#46: fresh reopen after non-substantive close must reset publishPublicIssue=false");
         assert.equal(
           container.findAll((el) => el.className.includes("hikoo-fb-shot-card")).length,
           1,
           "fresh reopen must clear previous auto-capture so old screenshot does not leak across pages",
         );
 
-        // Path 3: substantive edit (description) + uncheck -> reopen triggers pendingCrossPage -> start-new resets publishPublicIssue=true
+        // Path 3: substantive edit (description) + check -> switching tab preserves user's checked choice; start-new resets publishPublicIssue=false
         await act(async () => {
           (getReactProps(findTextarea(container))?.onChange as (e: { target: { value: string } }) => void)({
-            target: { value: "实质草稿说明超过十个字符，关闭重开必须保留。" },
+            target: { value: "实质草稿说明超过十个字符，切页重开必须保留勾选状态。" },
           });
           (getReactProps(findPublicCheckbox(container))?.onChange as (e: { target: { checked: boolean } }) => void)({
-            target: { checked: false },
+            target: { checked: true },
           });
           await flushMicrotasks();
         });
+        await render({ variant: "modal", active: false });
+        await render({ variant: "modal", active: true });
+        await act(async () => { await flushMicrotasks(4); });
+        assert.equal(findPublicCheckbox(container).checked, true, "#46: switching tabs must preserve checked opt-in in draft");
+        assert.ok(findButtonByText(container, /^提交并公开脱敏摘要$/));
+
         await render({ variant: "modal", active: false });
         await render({
           variant: "modal",
@@ -1422,50 +1454,51 @@ describe("FeedbackView dual-track privacy notice, public Issue opt-in, and recei
         assert.match(container.textContent, /当前有未提交的反馈草稿/);
         await clickFeedbackButton(container, /^另起新反馈$/);
         await act(async () => { await flushMicrotasks(6); });
-        assert.equal(findPublicCheckbox(container).checked, true, "start-new must reset publishPublicIssue=true");
+        assert.equal(findPublicCheckbox(container).checked, false, "#46: start-new must reset publishPublicIssue=false");
 
-        // Path 4: uncheck before submit -> submitted payload is false -> receipt resets checkbox to true -> close+reopen stays true
+        // Path 4: check before submit -> submitted payload is true -> receipt resets checkbox to false
         await act(async () => {
           (getReactProps(findTextarea(container))?.onChange as (e: { target: { value: string } }) => void)({
-            target: { value: "提交后再关再开与点击继续提交新反馈都保持默认公开勾选。" },
+            target: { value: "主动勾选公开并提交后，复选框与主按钮均回落为默认未勾选态。" },
           });
           (getReactProps(findPublicCheckbox(container))?.onChange as (e: { target: { checked: boolean } }) => void)({
-            target: { checked: false },
+            target: { checked: true },
           });
           await flushMicrotasks();
         });
-        assert.equal(findPublicCheckbox(container).checked, false, "checkbox must be unchecked before submit");
-        await clickFeedbackButton(container, /^提交反馈$/);
+        assert.equal(findPublicCheckbox(container).checked, true, "checkbox must be checked before submit");
+        await clickFeedbackButton(container, /^提交并公开脱敏摘要$/);
         await act(async () => { await flushMicrotasks(8); });
-        assert.equal(submittedPayloads.at(-1)?.publishPublicIssue, false, "submit must honor user uncheck");
-        assert.equal(findPublicCheckbox(container).checked, true, "submit success must reset publishPublicIssue=true");
+        assert.equal(submittedPayloads.at(-1)?.publishPublicIssue, true, "submit must honor user opt-in");
+        assert.equal(findPublicCheckbox(container).checked, false, "#46: submit success must reset publishPublicIssue=false");
+        assert.ok(findButtonByText(container, /^提交反馈$/));
 
-        // Path 5: uncheck while receipt is shown -> clicking 继续提交新反馈 resets checkbox to true
+        // Path 5: check while receipt is shown -> clicking 继续提交新反馈 resets checkbox to false
         await act(async () => {
           (getReactProps(findPublicCheckbox(container))?.onChange as (e: { target: { checked: boolean } }) => void)({
-            target: { checked: false },
+            target: { checked: true },
           });
           await flushMicrotasks();
         });
-        assert.equal(findPublicCheckbox(container).checked, false);
+        assert.equal(findPublicCheckbox(container).checked, true);
         await clickFeedbackButton(container, /^继续提交新反馈$/);
         await act(async () => { await flushMicrotasks(6); });
-        assert.equal(findPublicCheckbox(container).checked, true, "handleResetForm must reset publishPublicIssue=true");
+        assert.equal(findPublicCheckbox(container).checked, false, "#46: handleResetForm must reset publishPublicIssue=false");
 
-        // Submit again with uncheck, then close and reopen without clicking reset -> must stay true
+        // Path 6: submit again with opt-in, then close and re-enter tab without clicking reset -> must stay false
         await act(async () => {
           (getReactProps(findTextarea(container))?.onChange as (e: { target: { value: string } }) => void)({
-            target: { value: "二次提交关闭再开同样默认勾选公开 Issue。" },
+            target: { value: "二次提交关闭再开同样默认不勾选公开 Issue。" },
           });
           (getReactProps(findPublicCheckbox(container))?.onChange as (e: { target: { checked: boolean } }) => void)({
-            target: { checked: false },
+            target: { checked: true },
           });
           await flushMicrotasks();
         });
-        assert.equal(findPublicCheckbox(container).checked, false);
-        await clickFeedbackButton(container, /^提交反馈$/);
-        await act(async () => { await flushMicrotasks(8); });
         assert.equal(findPublicCheckbox(container).checked, true);
+        await clickFeedbackButton(container, /^提交并公开脱敏摘要$/);
+        await act(async () => { await flushMicrotasks(8); });
+        assert.equal(findPublicCheckbox(container).checked, false);
         await render({ variant: "modal", active: false });
         await render({
           variant: "modal",
@@ -1475,8 +1508,24 @@ describe("FeedbackView dual-track privacy notice, public Issue opt-in, and recei
         });
         await act(async () => { await flushMicrotasks(6); });
         assert.match(container.textContent, /自动截图未捕获到画面/);
-        assert.equal(findPublicCheckbox(container).checked, true, "close+reopen after submit must remain publishPublicIssue=true");
+        assert.equal(findPublicCheckbox(container).checked, false, "#46: close+reopen after submit must remain publishPublicIssue=false");
       });
+
+      // Remount with persisted draftRef preserves user's publishPublicIssue=true choice (e.g. locale rebuild).
+      await withFeedbackView(
+        bridge,
+        async ({ container, render }) => {
+          await render();
+          assert.equal(findPublicCheckbox(container).checked, true, "#46: remount with initialDraft.publishPublicIssue=true must preserve opt-in");
+          assert.ok(findButtonByText(container, /^提交并公开脱敏摘要$/));
+        },
+        {
+          description: "切换语言或重挂载时保留已勾选的公开摘要选项。",
+          originPageId: "settings",
+          includeDiagnostics: true,
+          publishPublicIssue: true,
+        },
+      );
     } finally {
       if (hadImage) g.Image = prevImage;
       else delete g.Image;

@@ -92,7 +92,8 @@ function values(item: MarketCatalogRow): Record<string, readonly string[]> {
 
 export function formatGroupTemplateModelSummary(models: readonly string[] | undefined, en = false): string | undefined {
   const cleaned = (models ?? []).map(item => item.trim()).filter(Boolean);
-  return cleaned.length > 0 ? `${en ? "Models: " : "模型："}${cleaned.join(" / ")}` : undefined;
+  const tail = cleaned.length > 1 && /^\+\d+$/.test(cleaned[cleaned.length - 1]!) ? ` ${cleaned.pop()}` : "";
+  return cleaned.length > 0 ? `${en ? "Models: " : "模型："}${cleaned.join(" / ")}${tail}` : undefined;
 }
 
 function matchesMarketQuery(item: MarketCatalogRow, options: Record<string, readonly string[]>, query: string): boolean {

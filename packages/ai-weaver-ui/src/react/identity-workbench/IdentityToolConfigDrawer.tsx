@@ -29,11 +29,11 @@ import {
   declaredMcpSecretKeys,
   deleteOwnEntry,
   emptyOwnMap,
+  inlineMcpHttpUrlErrorMessage,
   isCombinationDrawerDirty,
   isMcpDrawerDirty,
   isSensitivePublicBindingKey,
   isSkillDrawerDirty,
-  isValidHttpUrl,
   ownBool,
   ownString,
   resolveToolDisplayName,
@@ -387,11 +387,13 @@ export function IdentityToolConfigDrawer({
         setTimeout(() => focusFormField(`${idPrefix}-mcp-cmd`), 0);
         return;
       }
-      if (mcpDraft.transport !== "stdio" && !isValidHttpUrl(mcpDraft.url)) {
-        setAdvancedOpen(true);
-        setSubmitError(tr("shared.identity.toolDrawer.valUrlRequired", "请输入有效的 http:// 或 https:// 服务地址。"));
-        setTimeout(() => focusFormField(`${idPrefix}-mcp-url`), 0);
-        return;
+      if (mcpDraft.transport !== "stdio") {
+        const urlError = inlineMcpHttpUrlErrorMessage(mcpDraft.url);
+        if (urlError) {
+          setSubmitError(urlError);
+          focusFormField(`${idPrefix}-mcp-url`);
+          return;
+        }
       }
       attemptedSecretMutations = countMcpSecretMutations(mcpDraft, detail);
       payload = buildMcpSavePayload(mcpDraft, detail);
@@ -783,8 +785,8 @@ export function IdentityToolConfigDrawer({
               htmlFor={`${idPrefix}-mcp-url`}
               required={!readOnly}
               error={
-                submitAttempted && !readOnly && !isValidHttpUrl(draft.url)
-                  ? tr("shared.identity.toolDrawer.valUrlRequired", "请输入有效的 http:// 或 https:// 服务地址。")
+                submitAttempted && !readOnly
+                  ? inlineMcpHttpUrlErrorMessage(draft.url)
                   : undefined
               }
             >

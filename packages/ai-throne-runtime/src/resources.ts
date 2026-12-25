@@ -565,7 +565,7 @@ export class OpenResources {
         if (!desktop) throw notSupported("This Harness installation cannot restart a desktop app.");
         if (desktops.length > 1)
           throw failedPrecondition("Select a registered Harness to restart.", { targetId: target });
-        const recover = () => this.locations.recover({ harness: desktop.id, action, confirmed }, target);
+        const recover = () => this.locations.recover({ harness: desktop.id, action, confirmed }, true);
         return this.reopenDesktop(target, desktop.id, recover, services.refreshHostMcp);
       },
     };
@@ -586,7 +586,7 @@ export class OpenResources {
       const adapter = this.chase.adapters.get(harness.targetId);
       if (adapter?.kind !== "desktop") return;
       const installation = await readHarnessInstallation(adapter, harness.resolvedEntry, true);
-      if (this.chase.adapters.get(harness.targetId) === adapter && canRestartDesktop(adapter, installation)) return harness;
+      if (canRestartDesktop(adapter, installation)) return harness;
     }));
     return desktops.filter(harness => harness !== undefined);
   }

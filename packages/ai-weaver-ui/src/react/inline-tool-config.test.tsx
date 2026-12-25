@@ -22,6 +22,7 @@ import {
   createSkillDrawerDraft,
   declaredMcpSecretKeys,
   emptyOwnMap,
+  inlineMcpHttpUrlErrorMessage,
   isCombinationDrawerDirty,
   isMcpDrawerDirty,
   isSensitivePublicBindingKey,
@@ -33,6 +34,7 @@ import {
   resolveToolDisplayName,
   setOwnEntry,
   summarizeCombinationMissingSecrets,
+  validateInlineMcpHttpUrl,
 } from "./identity-workbench/inline-tool-model.js";
 import {
   describeIdentityIssue,
@@ -424,6 +426,52 @@ describe("Inline tool configuration model, mounted list, and drawer payloads", (
 
     assert.equal(isValidHttpUrl("https://example.com/mcp"), true);
     assert.equal(isValidHttpUrl("ftp://example.com"), false);
+  });
+
+  it("UX-05: classifies all 5 inline MCP HTTP URL error states with bilingual messages and preserves valid URLs", (t) => {
+    const prev = i18n.get();
+    t.after(() => i18n.set(prev));
+
+    // Valid HTTP/HTTPS endpoints (including @ in path/query, loopback, IPv6, surrounding spaces)
+    for (const okUrl of [
+      "https://example.com/mcp",
+      "http://127.0.0.1:8080/mcp",
+      "https://[::1]:8443/sse",
+      "  HTTPS://example.com/users/@alice?email=a@b.com#top  ",
+    ]) {
+      assert.equal(validateInlineMcpHttpUrl(okUrl), null, `expected valid URL: ${okUrl}`);
+      assert.equal(isValidHttpUrl(okUrl), true);
+      assert.equal(inlineMcpHttpUrlErrorMessage(okUrl), undefined);
+    }
+
+    // 5-state invalid classification matching hand-of-ai D02 & ai-scroll-spec model.ts:233
+    const cases: Array<{ raw: string; code: ReturnType<typeof validateInlineMcpHttpUrl>; zh: RegExp; en: RegExp }> = [
+      { raw: "   ", code: "required", zh: /请输入服务地址 URL/, en: /enter an endpoint URL/i },
+      { raw: "https://example.com/mcp path", code: "whitespace", zh: /不能包含空格或换行/, en: /spaces or line breaks/i },
+      { raw: "https://example.com/\nmcp", code: "whitespace", zh: /不能包含空格或换行/, en: /spaces or line breaks/i },
+      { raw: "ftp://example.com/mcp", code: "protocol", zh: /http:\/\/ 或 https:\/\//, en: /start with http:\/\/ or https:\/\//i },
+      { raw: "example.com/mcp", code: "protocol", zh: /http:\/\/ 或 https:\/\//, en: /start with http:\/\/ or https:\/\//i },
+      { raw: "http://", code: "invalid", zh: /合法的服务地址 URL/, en: /valid endpoint URL/i },
+      { raw: "https://[broken", code: "invalid", zh: /合法的服务地址 URL/, en: /valid endpoint URL/i },
+      { raw: "https://user:pass@example.com/mcp", code: "credentials", zh: /用户名或密码.*访问密钥/, en: /embed credentials.*Access Secrets/i },
+      { raw: "https://@example.com/mcp", code: "credentials", zh: /用户名或密码.*访问密钥/, en: /embed credentials.*Access Secrets/i },
+    ];
+
+    for (const tc of cases) {
+      assert.equal(validateInlineMcpHttpUrl(tc.raw), tc.code, `wrong code for ${JSON.stringify(tc.raw)}`);
+      assert.equal(isValidHttpUrl(tc.raw), false, `isValidHttpUrl must reject ${JSON.stringify(tc.raw)}`);
+
+      i18n.set("zh-CN");
+      const zhMsg = inlineMcpHttpUrlErrorMessage(tc.raw);
+      assert.ok(zhMsg, `missing zh-CN message for ${tc.code}`);
+      assert.match(zhMsg, tc.zh);
+
+      i18n.set("en");
+      const enMsg = inlineMcpHttpUrlErrorMessage(tc.raw);
+      assert.ok(enMsg, `missing en message for ${tc.code}`);
+      assert.match(enMsg, tc.en);
+      assert.doesNotMatch(enMsg, /[\u4e00-\u9fff]/, `en message for ${tc.code} must have zero Chinese leakage`);
+    }
   });
 
   it("handles prototype-named MCP secret keys safely without crashing or polluting Object.prototype (P1 #5)", () => {

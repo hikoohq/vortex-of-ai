@@ -10,11 +10,12 @@ import { test, type TestContext } from "node:test";
 import { promisify } from "node:util";
 import { PROXY_NODE_DIRECT, SANDBOX_EGRESS_MODES, SANDBOX_LOCAL_PORT_MODES, type HarnessTuiPrepareOptions } from "@hikoo-core/ai-law-contracts";
 import { ensureWorkspaceTmpLink, inspectWorkspaceTmpLink, probeWorkspaceSeatbelt, readGroup, removeStaleWorkspaceTmpLink, resolveWorkspaceExtraWritePaths,
-  seatbeltExecutable, workspacePaths, workspaceTmpLinkPath, writeGroup, writeNetworkRoutingConfig, writeResource } from "@hikoo-core/ai-scroll-spec";
+  seatbeltExecutable, workspacePaths, workspaceTmpLinkPath, writeGroup, writeNetworkRoutingConfig, writeResource,
+  type Mcp, type Skill } from "@hikoo-core/ai-scroll-spec";
 import { isPathWithin } from "@hikoo-core/ai-tide-core";
 import { prepareHarnessEgress, seatbeltNetworkRules } from "../harness-egress.js";
 import { linuxSandboxNetwork } from "../harness-linux-sandbox.js";
-import { isPlaywrightMcpServer, prepareWorkspaceSandbox, workspaceSandboxEnvKeys } from "../harness-workspace-sandbox.js";
+import { isLocalBrowserTool, isPlaywrightMcpServer, prepareWorkspaceSandbox, workspaceSandboxEnvKeys } from "../harness-workspace-sandbox.js";
 import type { NetworkService } from "../network-service.js";
 import { prepareTuiLaunch } from "../tui-launch.js";
 import { setTestEnv } from "./daemon-fixture.js";
@@ -61,6 +62,9 @@ test("workspace sandbox assigns writable tool caches and preserves an existing p
     }
     assert.equal(sandbox.sandboxEnv?.PNPM_STORE_DIR, undefined);
     assert.equal(sandbox.environment?.env?.PNPM_STORE_DIR, pnpm);
+    assert.equal(sandbox.sandboxEnv?.AGENT_BROWSER_ARGS, "--no-sandbox");
+    assert.equal(sandbox.sandboxEnv?.AGENT_BROWSER_SOCKET_DIR, join(sandbox.environment!.env!.TMPDIR, "agent-browser"));
+    assert.equal(sandbox.environment?.env?.AGENT_BROWSER_SOCKET_DIR, undefined);
   } finally { await sandbox.release?.(); }
 });
 
@@ -163,6 +167,9 @@ if (mode === "workspace") assert.throws(() => writeFileSync(config, "no"), { cod
     try {
       assert.ok(scope.rules);
       assert.equal(scope.rules.startsWith("(deny file-write*)"), mode !== "full-machine");
+      assert.equal(scope.sandboxEnv?.AGENT_BROWSER_ARGS, mode === "full-machine" ? undefined : "--no-sandbox");
+      assert.equal(scope.sandboxEnv?.AGENT_BROWSER_SOCKET_DIR,
+        mode === "full-machine" ? undefined : join(scope.environment!.env!.TMPDIR, "agent-browser"));
       assert.ok(scope.rules.includes(`(deny file-read* (subpath ${JSON.stringify(join(hikooHome, "secretary", "items"))}))`));
       assert.ok(scope.rules.includes(`(allow file-read* (subpath ${JSON.stringify(dirname(own))}))`));
       assert.ok(scope.fileBoundary);
@@ -310,8 +317,13 @@ assert.notEqual(nested.status, 0);
 assert.match(nested.stderr, /sandbox_apply.*Operation not permitted/i);
 const daemon = createConnection(daemonSocket);
 daemon.on("data", data => assert.equal(data.toString(), "daemon fixture"));
-const socket = join(process.env.TMPDIR, "sidecar.sock");
-const physical = join(realpathSync(process.env.TMPDIR), "sidecar.sock");
+const socketDir = process.env.AGENT_BROWSER_SOCKET_DIR;
+assert.equal(process.env.AGENT_BROWSER_ARGS, "--no-sandbox");
+assert.equal(socketDir, join(process.env.TMPDIR, "agent-browser"));
+mkdirSync(socketDir);
+const socket = join(socketDir, "sidecar.sock");
+const physical = join(realpathSync(socketDir), "sidecar.sock");
+assert.ok(Buffer.byteLength(socket) < 104);
 assert.ok(Buffer.byteLength(physical) > 104);
 const server = createServer(connection => connection.end("ready"));
 server.listen(socket, () => {
@@ -408,12 +420,15 @@ test("Seatbelt rejects Launch Services and preferences writes", kernelOnly, asyn
 });
 
 test("unsupported adapters are reported without replacing the real entry", async t => {
+  const sandboxEnv = { AGENT_BROWSER_ARGS: "--no-sandbox", AGENT_BROWSER_SOCKET_DIR: join(tmpdir(), "agent-browser"),
+    ELECTRON_DISABLE_SANDBOX: "1", PLAYWRIGHT_MCP_SANDBOX: "false" };
   for (const kind of ["cli", "desktop"] as const) {
-    const egress = await prepareHarnessEgress(network(false), process.execPath, kind, {}, tmpdir(), { workspace: { requested: true } });
+    const egress = await prepareHarnessEgress(network(false), process.execPath, kind, {}, tmpdir(), { workspace: { requested: true, sandboxEnv } });
     t.after(() => egress.release());
     assert.equal(egress.warning?.code, "WORKSPACE_SANDBOX_UNAVAILABLE");
     assert.equal(egress.entryPath, process.execPath);
     assert.equal(egress.environment.env?.HIKOO_SANDBOX_EXEC, undefined);
+    for (const key of Object.keys(sandboxEnv)) assert.equal(egress.environment.env?.[key], undefined, key);
   }
 });
 
@@ -583,6 +598,21 @@ test("Playwright defaults only match stdio browser servers", () => {
   assert.ok(!isPlaywrightMcpServer({ name: "playwright-mcp", transport: "http", url: "https://fixture.invalid" }));
 });
 
+test("local browser tools are recognized by skill IDs or stdio executable names", () => {
+  const fields = { id: "fixture", targetId: "fixture", name: "Fixture", tags: [], document: {}, digest: "fixture" };
+  const stdio = (command: string, args: string[] = []): Mcp => ({ ...fields, kind: "mcp", config: { type: "stdio", command, args, env: {} } });
+  for (const tool of [stdio("npx", ["-y", "@playwright/mcp@0.0.77"]), stdio("/tools/playwright-mcp"),
+    stdio("mcp-server-playwright"), stdio("C:\\tools\\agent-browser"), stdio("npx", ["chrome-devtools-mcp@latest"]),
+    stdio("npx", ["@modelcontextprotocol/server-puppeteer"]), stdio("mcp-server-puppeteer")]) assert.ok(isLocalBrowserTool(tool));
+  for (const tool of [stdio("npx", ["@playwright/mcp-extra"]), stdio("node", ["agent-browser-helper"]),
+    { ...fields, kind: "mcp" as const, id: "agent-browser", config: { type: "http" as const, url: "https://fixture.invalid/agent-browser", headers: {} } }])
+    assert.equal(isLocalBrowserTool(tool), false);
+  const skill: Skill = { ...fields, kind: "skill", root: tmpdir(), warnings: [] };
+  assert.ok(isLocalBrowserTool({ ...skill, targetId: "playwright-cli" }));
+  assert.ok(isLocalBrowserTool({ ...skill, id: "Agent-Browser" }));
+  assert.equal(isLocalBrowserTool({ ...skill, targetId: "playwright-helper" }), false);
+});
+
 test("Playwright stdio receives the Seatbelt contract with only PATH inherited", kernelOnly, async t => {
   const f = await setupSessions(t);
   Object.assign(f.adapter.capabilities, { workspaceSandboxLaunch: true });
@@ -656,6 +686,8 @@ test("a legacy adapter keeps its independent network lockdown", kernelOnly, asyn
   assert.equal(egress.warning?.code, "WORKSPACE_SANDBOX_UNAVAILABLE");
   assert.notEqual(egress.entryPath, "/usr/bin/true");
   assert.equal(egress.environment.env?.HIKOO_SANDBOX_WRITE_BOUNDARY, undefined);
+  assert.equal(egress.environment.env?.AGENT_BROWSER_ARGS, undefined);
+  assert.equal(egress.environment.env?.AGENT_BROWSER_SOCKET_DIR, undefined);
   await execute(egress.entryPath);
 });
 

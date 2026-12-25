@@ -8,6 +8,7 @@ import { bookmarkMarketClient, bookmarkMarkets, type MarketBookmark } from "./ma
 import { resolveNotificationActionLabel } from "./notification-center.js";
 import {
   filterMarketItems,
+  formatGroupTemplateModelSummary,
   formatMarketGroupLabel,
   formatMarketTagLabel,
   marketFilters,
@@ -344,4 +345,16 @@ test("Wave C1 A9: localizes market group/tag/category labels and exposes hidden 
   } finally {
     i18n.set(prevLocale);
   }
+});
+
+test("BEAR-7: formatGroupTemplateModelSummary separates trailing +N overflow with a space while keeping slash-joined models", () => {
+  assert.equal(formatGroupTemplateModelSummary(undefined), undefined);
+  assert.equal(formatGroupTemplateModelSummary(["", "   "]), undefined);
+  assert.equal(formatGroupTemplateModelSummary(["Claude", "Gemini", "GPT"]), "模型：Claude / Gemini / GPT");
+  assert.equal(formatGroupTemplateModelSummary(["Claude", "Gemini", "GPT"], true), "Models: Claude / Gemini / GPT");
+  assert.equal(formatGroupTemplateModelSummary(["Claude", "Gemini", "GPT", "+3"]), "模型：Claude / Gemini / GPT +3");
+  assert.equal(formatGroupTemplateModelSummary(["Claude", "Gemini", "GPT", "+3"], true), "Models: Claude / Gemini / GPT +3");
+  assert.equal(formatGroupTemplateModelSummary(["Claude", "+1"]), "模型：Claude +1");
+  assert.equal(formatGroupTemplateModelSummary(["+2"]), "模型：+2");
+  assert.equal(formatGroupTemplateModelSummary(["Claude", "+1a"]), "模型：Claude / +1a");
 });

@@ -85,7 +85,7 @@ test("discovery deduplicates registration IDs and resolved aliases while keeping
       [status, expectedResolvedEntry, registeredId, defaultChecked, version]),
     [
       ["changed", "/example/codex", "codex", false, "1.2.3"],
-      ["unregistered", "/fresh/codex", null, true, null],
+      ["unregistered", "/fresh/codex", null, false, null],
       ["trusted", "/other/codex", "other", false, null],
     ],
   );
@@ -133,7 +133,7 @@ test("discovery deduplicates registration IDs and resolved aliases while keeping
   assert.equal(byKey.get("external-pending")?.status, "pending");
   assert.equal(byKey.get("external-pending")?.defaultChecked, false);
   assert.equal(byKey.get("discovered-pending")?.status, "pending");
-  assert.equal(byKey.get("discovered-pending")?.defaultChecked, true);
+  assert.equal(byKey.get("discovered-pending")?.defaultChecked, false);
   assert.equal(byKey.get("space-pending")?.status, "pending");
   assert.equal(byKey.get("space-pending")?.defaultChecked, false);
 });
@@ -205,8 +205,11 @@ test("an install with neither launch mode never displaces a launchable CLI", asy
   const unavailable = found({ entryPath: "/unavailable/codex", resolvedEntry: undefined, version: "2.0.0", capabilities });
   const cli = found({ version: "1.0.0", capabilities: { openTui: true } });
   const choices = [registered({ id: "unavailable", granted: true, capabilities }), registered({ granted: true })];
-  const checked = mergeOnboardingCandidates([], [unavailable, cli]).filter(item => item.defaultChecked);
-  assert.deepEqual(checked.map(item => item.entryPath), [cli.entryPath]);
+  const candidates = mergeOnboardingCandidates([], [unavailable, cli]);
+  assert.deepEqual(candidates.map(item => [item.entryPath, item.defaultChecked, Boolean(item.launchUnavailable)]), [
+    [unavailable.entryPath, false, true],
+    [cli.entryPath, false, false],
+  ]);
   assert.equal(pickPreferredTrustedHarnessId(choices, "unavailable"), "codex");
   const selected = choices.map(row => candidate({ key: row.id, registeredId: row.id, status: "trusted",
     ...(row.capabilities && { launchUnavailable: true }) }));
@@ -215,15 +218,15 @@ test("an install with neither launch mode never displaces a launchable CLI", asy
   assert.equal((await trustSelectedHarnesses(unused, selected.slice(0, 1))).recommendedHarnessId, null);
 });
 
-test("onboarding ranks installs sharing one data directory and keeps distinct native profiles checked", async () => {
+test("onboarding leaves multi-install discoveries unchecked by default while preserving distinct profiles and CLI recommendation", async () => {
   const codexCli = found({ displayName: "Codex CLI (Homebrew)", entryPath: "/opt/homebrew/bin/codex",
     resolvedEntry: undefined, configDir: "/user/.codex", version: "1.2.3" });
   const codexApp = found({ displayName: "Codex (ChatGPT.app)", entryPath: "/Applications/ChatGPT.app/Contents/MacOS/codex",
     resolvedEntry: undefined, configDir: "/user/.codex/", version: "1.2.3" });
-  for (const [version, winner] of [["1.2.3", codexCli], ["1.2.3-rc.2", codexCli], ["1.2.10", codexApp]] as const) {
+  for (const version of ["1.2.3", "1.2.3-rc.2", "1.2.10"] as const) {
     const items = mergeOnboardingCandidates([], [{ ...codexApp, version }, codexCli]);
     assert.deepEqual(items.map(row => row.displayName), [codexApp.displayName, codexCli.displayName]);
-    assert.deepEqual(items.filter(row => row.defaultChecked).map(row => row.entryPath), [winner.entryPath]);
+    assert.deepEqual(items.map(row => row.defaultChecked), [false, false], "#23: no candidate may be preselected by default");
   }
 
   const kimiApp = found({ targetId: "kimi-cli", displayName: "Kimi (Kimi.app)", entryPath: "/Applications/Kimi.app/Contents/kimi-daimon",
@@ -231,15 +234,18 @@ test("onboarding ranks installs sharing one data directory and keeps distinct na
     capabilities: { openTui: false, openDesktop: true } });
   const kimiCli = found({ targetId: "kimi-cli", displayName: "Kimi CLI (/Volumes/Work)", entryPath: "/Volumes/Work/bin/kimi",
     resolvedEntry: undefined, configDir: "/user/.kimi-code" });
-  const selected = mergeOnboardingCandidates([], [kimiApp, kimiCli]).filter(row => row.defaultChecked);
-  assert.deepEqual(selected.map(({ kind, entryPath }) => [kind, entryPath]), [["desktop", kimiApp.entryPath], ["cli", kimiCli.entryPath]]);
+  const merged = mergeOnboardingCandidates([], [kimiApp, kimiCli]);
+  assert.deepEqual(merged.map(({ kind, entryPath, defaultChecked }) => [kind, entryPath, defaultChecked]), [
+    ["desktop", kimiApp.entryPath, false],
+    ["cli", kimiCli.entryPath, false],
+  ]);
   const labels: unknown[] = [];
   const result = await trustSelectedHarnesses({ async invoke<T>(method: string, params: Record<string, unknown> = {}) {
     assert.equal(method, "harnesses.save");
     labels.push(params.label);
     return { id: params.entryPath === kimiApp.entryPath ? "kimi-app" : "kimi-cli", granted: true,
       resolvedEntry: params.expectedResolvedEntry } as T;
-  } }, selected);
+  } }, merged);
   assert.deepEqual(labels, [kimiApp.displayName, kimiCli.displayName]);
   assert.equal(result.recommendedHarnessId, "kimi-cli");
 });
@@ -526,6 +532,7 @@ test("CatalogOnboardingWizard renders previous and current paths for changed can
       createComment(t: string) { return new NodeStub(8, "#comment", this, String(t)); }
       addEventListener(_type: string, _fn: (event: Record<string, unknown>) => void) {}
       removeEventListener(_type: string, _fn: (event: Record<string, unknown>) => void) {}
+      querySelectorAll() { return []; }
     }
     const g = globalThis as Record<string, unknown>;
     const domKeys = ["window", "document", "Node", "Element", "HTMLElement", "HTMLIFrameElement", "IS_REACT_ACT_ENVIRONMENT"] as const;
@@ -613,10 +620,24 @@ test("CatalogOnboardingWizard renders previous and current paths for changed can
       });
       await flush();
       assert.equal(discoverCalls, 1);
+      const checkboxInitial = findCheckboxes()[0]!;
+      const trustBtnInitial = doc.body.findAll((el) => el.tagName === "BUTTON" && el.getAttribute("data-action") === "onboarding-trust-selected")[0]!;
+      assert.equal(checkboxInitial.checked, false, "#23: discovered candidate must start unchecked");
+      assert.equal(trustBtnInitial.disabled, true, "#23: trust button must start disabled when 0 selected");
+      assert.equal(trustBtnInitial.textContent, "请先勾选要启用的工具");
+      const skipBtnInitial = doc.body.findAll((el) => el.tagName === "BUTTON" && el.getAttribute("data-action") === "onboarding-skip-step2")[0];
+      assert.ok(skipBtnInitial, "#23: skip button must appear alongside disabled trust button when 0 selected and none trusted");
+
+      // Explicitly check candidate before testing HARNESS_PATH_MISMATCH flow.
+      await act(async () => {
+        (rProps(checkboxInitial)?.onChange as () => void)();
+      });
+      await flush();
       const checkbox1 = findCheckboxes()[0]!;
       const trustBtn1 = doc.body.findAll((el) => el.tagName === "BUTTON" && el.getAttribute("data-action") === "onboarding-trust-selected")[0]!;
       assert.equal(checkbox1.checked, true);
       assert.equal(trustBtn1.disabled, false);
+      assert.equal(trustBtn1.textContent, "信任并启用所选（1）");
 
       // Swap target externally, then click trust.
       swapped = true;
@@ -657,6 +678,169 @@ test("CatalogOnboardingWizard renders previous and current paths for changed can
       assert.equal(trustBtnAfterUserCheck.disabled, false);
 
       await act(async () => { root.unmount(); });
+
+      // #23 full interactive test: multi-tool 0-preselect, Select all / Deselect all, dynamic count, 0-selected skip, and bilingual check.
+      const multiBridge: UiBridge = {
+        ...stubBridge,
+        invoke: async <T,>(method: string) => {
+          if (method === "harnesses.discover") {
+            return {
+              adapters: [
+                { targetId: "claude-code-cli", displayName: "Claude Code", kind: "cli" },
+                { targetId: "codex-cli", displayName: "Codex", kind: "cli" },
+                { targetId: "gemini-cli", displayName: "Gemini CLI", kind: "cli" },
+              ],
+              discovered: [
+                {
+                  targetId: "claude-code-cli", displayName: "Claude Code", kind: "cli",
+                  entryPath: "/opt/bin/claude", resolvedEntry: "/opt/bin/claude", version: "1.0.0", available: true, registeredId: null,
+                },
+                {
+                  targetId: "codex-cli", displayName: "Codex", kind: "cli",
+                  entryPath: "/opt/bin/codex", resolvedEntry: "/opt/bin/codex", version: "1.1.0", available: true, registeredId: null,
+                },
+                {
+                  targetId: "gemini-cli", displayName: "Gemini CLI", kind: "cli",
+                  entryPath: "/opt/bin/gemini", resolvedEntry: "/opt/bin/gemini", version: "1.2.0", available: true, registeredId: null,
+                },
+              ],
+            } as T;
+          }
+          return {} as T;
+        },
+      };
+      for (const locale of ["zh-CN", "en"] as const) {
+        i18n.set(locale);
+        const multiRoot = createRoot(container as unknown as Element);
+        const bridgeForLocale: UiBridge = {
+          ...multiBridge,
+          getPreferences: async () => ({ ...DEFAULT_UI_PREFERENCES, locale }),
+        };
+        await act(async () => {
+          multiRoot.render(
+            createElement(UiBridgeProvider, {
+              bridge: bridgeForLocale,
+              scrollbars: "native",
+              children: createElement(mod.CatalogOnboardingWizard, {
+                open: true,
+                initialStep: 1,
+                harnesses: [],
+                adapters: [],
+                installedAdapterCount: 3,
+                installedPageIds: new Set<string>(["written-chat", "written-templates", "written-secretary"]),
+                onDismiss: () => {},
+                onCompleteAndNavigate: () => {},
+                onHarnessesChanged: () => {},
+                onOpenPathManager: () => {},
+                onOpenPlugins: () => {},
+                onOpenGate: () => {},
+              }),
+            }),
+          );
+        });
+        await flush();
+
+        const getSummary = () => doc.body.findAll((el) => el.getAttribute("data-onboarding-selection-summary") !== null)[0]!;
+        const getSelectAllBtn = () => doc.body.findAll((el) => el.tagName === "BUTTON" && el.getAttribute("data-action") === "onboarding-toggle-select-all")[0]!;
+        const getTrustBtn = () => doc.body.findAll((el) => el.tagName === "BUTTON" && el.getAttribute("data-action") === "onboarding-trust-selected")[0]!;
+        const getSkipBtn = () => doc.body.findAll((el) => el.tagName === "BUTTON" && el.getAttribute("data-action") === "onboarding-skip-step2")[0];
+
+        // 0 selected initially
+        const boxes0 = findCheckboxes();
+        assert.equal(boxes0.length, 3);
+        assert.deepEqual(boxes0.map((b) => b.checked), [false, false, false]);
+        assert.equal(getSummary().textContent, locale === "zh-CN" ? "已选 0 / 3" : "0 of 3 selected");
+        assert.equal(getSelectAllBtn().textContent, locale === "zh-CN" ? "全选" : "Select all");
+        assert.equal(getTrustBtn().disabled, true);
+        assert.equal(getTrustBtn().textContent, locale === "zh-CN" ? "请先勾选要启用的工具" : "Select tools to trust & enable");
+        assert.ok(getSkipBtn(), "skip button must be visible at 0 selected when no tool is trusted");
+
+        if (locale === "en") {
+          const wiz = doc.body.findAll((el) => el.getAttribute("data-onboarding-wizard") !== null)[0]!;
+          const switcher = wiz.findAll((el) => el.getAttribute("data-onboarding-locale-switcher") !== null)[0]!;
+          assert.doesNotMatch(wiz.textContent.replace(switcher.textContent, ""), /[\u4e00-\u9fff]/, "English #23 UI must have 0 Han leakage");
+        }
+
+        // Select 1 tool -> count updates to 1, skip hides, Select all remains "全选" / "Select all"
+        await act(async () => { (rProps(boxes0[0]!)?.onChange as () => void)(); });
+        await flush();
+        assert.equal(getSummary().textContent, locale === "zh-CN" ? "已选 1 / 3" : "1 of 3 selected");
+        assert.equal(getTrustBtn().disabled, false);
+        assert.equal(getTrustBtn().textContent, locale === "zh-CN" ? "信任并启用所选（1）" : "Trust & enable (1)");
+        assert.equal(getSelectAllBtn().textContent, locale === "zh-CN" ? "全选" : "Select all");
+        assert.equal(getSkipBtn(), undefined);
+
+        // Rescan preserves user's explicit selection of 1 tool (does not re-select others or clear)
+        const rescanBtn2 = doc.body.findAll((el) => el.tagName === "BUTTON" && el.textContent.includes(locale === "zh-CN" ? "重新扫描" : "Rescan"))[0]!;
+        await act(async () => { (rProps(rescanBtn2)?.onClick as () => void)(); });
+        await flush();
+        assert.deepEqual(findCheckboxes().map((b) => b.checked), [true, false, false]);
+
+        // Click "全选" / "Select all" -> all 3 checked, count=3, toggle flips to "取消全选" / "Deselect all"
+        await act(async () => { (rProps(getSelectAllBtn())?.onClick as () => void)(); });
+        await flush();
+        assert.deepEqual(findCheckboxes().map((b) => b.checked), [true, true, true]);
+        assert.equal(getSummary().textContent, locale === "zh-CN" ? "已选 3 / 3" : "3 of 3 selected");
+        assert.equal(getTrustBtn().textContent, locale === "zh-CN" ? "信任并启用所选（3）" : "Trust & enable (3)");
+        assert.equal(getSelectAllBtn().textContent, locale === "zh-CN" ? "取消全选" : "Deselect all");
+
+        // Click "取消全选" / "Deselect all" -> 0 checked, primary button disabled with prompt, skip restored
+        await act(async () => { (rProps(getSelectAllBtn())?.onClick as () => void)(); });
+        await flush();
+        assert.deepEqual(findCheckboxes().map((b) => b.checked), [false, false, false]);
+        assert.equal(getSummary().textContent, locale === "zh-CN" ? "已选 0 / 3" : "0 of 3 selected");
+        assert.equal(getTrustBtn().disabled, true);
+        assert.equal(getSelectAllBtn().textContent, locale === "zh-CN" ? "全选" : "Select all");
+        const skipNow = getSkipBtn();
+        assert.ok(skipNow);
+
+        // Clicking skip advances directly to Step 2
+        await act(async () => { (rProps(skipNow)?.onClick as () => void)(); });
+        await flush();
+        const wizAfterSkip = doc.body.findAll((el) => el.getAttribute("data-onboarding-wizard") !== null)[0]!;
+        assert.equal(wizAfterSkip.getAttribute("data-onboarding-step"), "2");
+
+        await act(async () => { multiRoot.unmount(); });
+      }
+
+      // When 1 tool is already trusted and 2 are unregistered, 0 selected shows "下一步" (not skip) and Select all targets only the 2 actionable items.
+      i18n.set("zh-CN");
+      const mixedRoot = createRoot(container as unknown as Element);
+      await act(async () => {
+        mixedRoot.render(
+          createElement(UiBridgeProvider, {
+            bridge: multiBridge,
+            scrollbars: "native",
+            children: createElement(mod.CatalogOnboardingWizard, {
+              open: true,
+              initialStep: 1,
+              harnesses: [
+                registered({
+                  id: "claude-trusted", name: "Claude Code", targetId: "claude-code-cli",
+                  entryPath: "/opt/bin/claude", resolvedEntry: "/opt/bin/claude", available: true, granted: true,
+                }),
+              ],
+              adapters: [],
+              installedAdapterCount: 3,
+              installedPageIds: new Set<string>(["written-chat"]),
+              onDismiss: () => {},
+              onCompleteAndNavigate: () => {},
+              onHarnessesChanged: () => {},
+              onOpenPathManager: () => {},
+              onOpenPlugins: () => {},
+              onOpenGate: () => {},
+            }),
+          }),
+        );
+      });
+      await flush();
+      assert.equal(
+        doc.body.findAll((el) => el.getAttribute("data-onboarding-selection-summary") !== null)[0]!.textContent,
+        "已选 0 / 2",
+      );
+      assert.equal(doc.body.findAll((el) => el.tagName === "BUTTON" && el.getAttribute("data-action") === "onboarding-skip-step2").length, 0);
+      assert.ok(doc.body.findAll((el) => el.tagName === "BUTTON" && el.textContent.includes("下一步：挑一件事开始 →"))[0]);
+      await act(async () => { mixedRoot.unmount(); });
     } finally {
       for (const k of domKeys) {
         if (savedDom.has(k)) g[k] = savedDom.get(k);
@@ -736,7 +920,6 @@ test("CatalogOnboardingWizard renders previous and current paths for changed can
       override createElementNS(ns: string, t: string) { return new CatalogElStub(t, this, ns); }
       override addEventListener(type: string, fn: (event: Record<string, unknown>) => void) { addListener(type, fn); }
       override removeEventListener(type: string, fn: (event: Record<string, unknown>) => void) { removeListener(type, fn); }
-      querySelectorAll() { return []; }
     }
     const storageMap = new Map<string, string>();
     const localStorageStub = {

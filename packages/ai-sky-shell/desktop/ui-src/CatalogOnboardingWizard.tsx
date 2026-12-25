@@ -260,18 +260,42 @@ export function CatalogOnboardingWizard({
     });
   };
 
-  const actionableSelected = useMemo(
-    () =>
-      candidates.filter(
-        (item) => item.needsTrustAction && checkedKeys.has(candidateSelectionToken(item)),
-      ),
-    [candidates, checkedKeys],
-  );
-
-  const pendingActionableCount = useMemo(
-    () => candidates.filter((item) => item.needsTrustAction).length,
+  const actionableCandidates = useMemo(
+    () => candidates.filter((item) => item.needsTrustAction),
     [candidates],
   );
+
+  const actionableSelected = useMemo(
+    () =>
+      actionableCandidates.filter((item) => checkedKeys.has(candidateSelectionToken(item))),
+    [actionableCandidates, checkedKeys],
+  );
+
+  const pendingActionableCount = actionableCandidates.length;
+  const allActionableSelected =
+    pendingActionableCount > 0 && actionableSelected.length === pendingActionableCount;
+
+  const handleToggleSelectAll = () => {
+    if (trusting || pendingActionableCount === 0) return;
+    const selectAll = !allActionableSelected;
+    for (const item of actionableCandidates) {
+      const token = candidateSelectionToken(item);
+      userTouchedTokensRef.current.add(token);
+      if (selectAll) {
+        mismatchedIdsRef.current.delete(item.key);
+        mismatchedIdsRef.current.delete(`${item.targetId}\0${item.entryPath}`);
+      }
+    }
+    setCheckedKeys((prev) => {
+      const next = new Set(prev);
+      for (const item of actionableCandidates) {
+        const token = candidateSelectionToken(item);
+        if (selectAll) next.add(token);
+        else next.delete(token);
+      }
+      return next;
+    });
+  };
 
   const handleTrustSelected = async () => {
     if (!bridge || trusting || actionableSelected.length === 0) return;
@@ -542,6 +566,27 @@ export function CatalogOnboardingWizard({
             </div>
           ) : candidates.length > 0 ? (
             <>
+              {pendingActionableCount > 0 && (
+                <div className="hikoo-onboard-selection-bar" data-onboarding-selection-bar="">
+                  <span className="hikoo-onboard-selection-summary" data-onboarding-selection-summary="">
+                    {tr("sky.onboarding.selectedSummary", "已选 {selected} / {total}", {
+                      selected: actionableSelected.length,
+                      total: pendingActionableCount,
+                    })}
+                  </span>
+                  <Button
+                    size="small"
+                    variant="quiet"
+                    disabled={trusting}
+                    data-action="onboarding-toggle-select-all"
+                    onClick={handleToggleSelectAll}
+                  >
+                    {allActionableSelected
+                      ? tr("sky.onboarding.deselectAll", "取消全选")
+                      : tr("sky.onboarding.selectAll", "全选")}
+                  </Button>
+                </div>
+              )}
               <ul className="hikoo-onboard-list" data-onboarding-candidates="">
                 {candidates.map((item) => {
                   const statusMeta = candidateStatusLabel(item.status);
@@ -943,15 +988,27 @@ export function CatalogOnboardingWizard({
                   >
                     {trusting
                       ? tr("sky.onboarding.trusting", "正在确认…")
-                      : tr("sky.onboarding.trustSelected", "信任并启用所选（{count}）", {
-                          count: actionableSelected.length,
-                        })}
+                      : actionableSelected.length > 0
+                        ? tr("sky.onboarding.trustSelected", "信任并启用所选（{count}）", {
+                            count: actionableSelected.length,
+                          })
+                        : tr("sky.onboarding.trustSelectPrompt", "请先勾选要启用的工具")}
                   </Button>
-                  {hasAnyTrusted && (
+                  {hasAnyTrusted ? (
                     <Button size="small" onClick={() => setStep(2)}>
                       {tr("sky.onboarding.continueStep2", "下一步：挑一件事开始 →")}
                     </Button>
-                  )}
+                  ) : actionableSelected.length === 0 ? (
+                    <Button
+                      size="small"
+                      variant="quiet"
+                      disabled={trusting}
+                      data-action="onboarding-skip-step2"
+                      onClick={() => setStep(2)}
+                    >
+                      {tr("sky.onboarding.skipToStep2", "先跳过，看看能做什么 →")}
+                    </Button>
+                  ) : null}
                 </>
               ) : (
                 <Button size="small" variant="primary" data-action="onboarding-next-step2" onClick={() => setStep(2)}>

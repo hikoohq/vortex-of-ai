@@ -3,7 +3,7 @@ import { constants as fsConstants, mkdirSync, realpathSync } from "node:fs";
 import { access, readFile, realpath, stat } from "node:fs/promises";
 import { isAbsolute, join } from "node:path";
 import { promisify } from "node:util";
-import { busy, DETAIL_CODES, HOST_PREFERENCES_CHANGED_EVENT, invalidArgument, isValidPluginId, notFound, notSupported, resolveSystemLocale, unavailable } from "@hikoo-core/ai-law-contracts";
+import { busy, DETAIL_CODES, HOST_PREFERENCES_CHANGED_EVENT, invalidArgument, isValidPluginId, notFound, notSupported, parseExternalHttpUrl, resolveSystemLocale, unavailable } from "@hikoo-core/ai-law-contracts";
 import { resolveHikooHome, verifyWorkspacePath } from "@hikoo-core/ai-scroll-spec";
 import { configureProcessLogFile, servicePaths, setProcessLogBatching } from "@hikoo-core/ai-throne-runtime";
 import {
@@ -259,7 +259,13 @@ export async function launchSkyDesktop(options: SkyDesktopOptions): Promise<SkyD
         throw unavailable("主壳窗口当前未打开，无法提交反馈。");
       return mainWindow.submitSecretaryFeedback(params);
     });
-    app.once("before-quit", () => { unsubscribe?.(); offGet?.(); offSet?.(); offTrash?.(); offReveal?.(); offFeedback?.(); });
+    const offOpenExternal = options.defaultTool ? undefined : throne.onRequest?.("shell.openExternal", async params => {
+      if (Object.keys(params ?? {}).some(key => key !== "url")) throw invalidArgument("Expected only a URL.");
+      const url = parseExternalHttpUrl(params?.url);
+      await electron.shell.openExternal(url);
+      return { opened: true, url };
+    });
+    app.once("before-quit", () => { unsubscribe?.(); offGet?.(); offSet?.(); offTrash?.(); offReveal?.(); offFeedback?.(); offOpenExternal?.(); });
     await syncHostPreferences();
     return throne;
   });

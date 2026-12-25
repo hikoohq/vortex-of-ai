@@ -1,8 +1,21 @@
+import { invalidArgument } from "./errors.js";
 import { isValidPluginId } from "./plugin.js";
 import type { ScenarioRef } from "./platform.js";
 import { EXTERNAL_TERMINAL_APP_IDS, type DefaultTerminalApp } from "./terminal.js";
 
 export const VORTEX_BRIDGE_GLOBAL = "__vortexShell" as const;
+
+export function parseExternalHttpUrl(raw: unknown): string {
+  const invalid = () => invalidArgument("Expected an HTTP or HTTPS URL without credentials.");
+  if (typeof raw !== "string") throw invalid();
+  const trimmed = raw.trim();
+  if (trimmed.length > 4096 || /[\s\p{Cc}]/u.test(trimmed) || !/^https?:\/\/[^/\\?#]/i.test(trimmed)) throw invalid();
+  let parsed: URL;
+  try { parsed = new URL(trimmed); } catch { throw invalid(); }
+  if ((parsed.protocol !== "http:" && parsed.protocol !== "https:") || !parsed.hostname ||
+      parsed.username || parsed.password || /^https?:\/\/[^/?#]*@/i.test(trimmed)) throw invalid();
+  return parsed.href;
+}
 
 export type ThemeMode = "day" | "night" | "system";
 export type ResolvedTheme = "day" | "night";

@@ -302,15 +302,59 @@ export function formatArgsLines(args?: readonly string[]): string {
   return Array.isArray(args) ? args.join("\n") : "";
 }
 
-export function isValidHttpUrl(raw: string): boolean {
+export type InlineMcpHttpUrlError =
+  | "required"
+  | "whitespace"
+  | "protocol"
+  | "invalid"
+  | "credentials";
+
+export function validateInlineMcpHttpUrl(raw: string): InlineMcpHttpUrlError | null {
   const trimmed = raw.trim();
-  if (!trimmed) return false;
+  if (!trimmed) return "required";
+  if (/\s/.test(trimmed)) return "whitespace";
+  if (/\p{Cc}/u.test(trimmed)) return "invalid";
+  if (!/^https?:\/\//i.test(trimmed)) return "protocol";
+  let parsed: URL;
   try {
-    const parsed = new URL(trimmed);
-    return parsed.protocol === "http:" || parsed.protocol === "https:";
+    parsed = new URL(trimmed);
   } catch {
-    return false;
+    return "invalid";
   }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return "protocol";
+  if (!parsed.hostname) return "invalid";
+  if (parsed.username || parsed.password || /^https?:\/\/[^/?#]*@/i.test(trimmed)) {
+    return "credentials";
+  }
+  return null;
+}
+
+export function inlineMcpHttpUrlErrorMessage(raw: string): string | undefined {
+  const code = validateInlineMcpHttpUrl(raw);
+  switch (code) {
+    case null:
+      return undefined;
+    case "required":
+      return tr("shared.identity.toolDrawer.valUrlRequired", "请输入服务地址 URL。");
+    case "whitespace":
+      return tr("shared.identity.toolDrawer.valUrlWhitespace", "服务地址不能包含空格或换行。");
+    case "protocol":
+      return tr("shared.identity.toolDrawer.valUrlProtocol", "服务地址必须以 http:// 或 https:// 开头。");
+    case "credentials":
+      return tr(
+        "shared.identity.toolDrawer.valUrlCredentials",
+        "请勿在 URL 中嵌入用户名或密码，请通过下方「访问密钥」加密保存。",
+      );
+    case "invalid":
+      return tr(
+        "shared.identity.toolDrawer.valUrlInvalid",
+        "请输入合法的服务地址 URL（例如 https://example.com/mcp）。",
+      );
+  }
+}
+
+export function isValidHttpUrl(raw: string): boolean {
+  return validateInlineMcpHttpUrl(raw) === null;
 }
 
 export interface SkillDrawerDraft {

@@ -6,7 +6,7 @@ import { isPathWithin } from "@hikoo-core/ai-tide-core";
 import { canonicalSandboxPath, ensureWorkspaceTmpLink, existingSandboxDirectory, isWorkspaceVolumeRoot, probeWorkspaceSandbox,
   resolveSandboxPolicy, resolveWorkspaceExtraWritePaths,
   workspacePaths, workspaceArtifactLockName, workspaceQuarantineName, workspaceSandboxProtectedPaths, workspaceSandboxWriteRoots, workspaceTmpLinkBase,
-  type WorkspaceFile } from "@hikoo-core/ai-scroll-spec";
+  type Mcp, type Skill, type WorkspaceFile } from "@hikoo-core/ai-scroll-spec";
 import { hostTokenFile, privateDirectory } from "./local-security.js";
 
 const devices = ["/dev/null", "/dev/tty", "/dev/dtracehelper"];
@@ -56,6 +56,7 @@ const previewEnvironment = {
   QTWEBENGINE_DISABLE_SANDBOX: "1",
   PLAYWRIGHT_MCP_SANDBOX: "false",
   PLAYWRIGHT_MCP_ISOLATED: "true",
+  AGENT_BROWSER_ARGS: "--no-sandbox",
 };
 const cacheDirectories = {
   npm_config_cache: "npm", YARN_CACHE_FOLDER: "yarn", BUN_INSTALL_CACHE_DIR: "bun",
@@ -64,13 +65,23 @@ const cacheDirectories = {
 };
 export const playwrightProxyEnvKey = "PLAYWRIGHT_MCP_PROXY_SERVER";
 export const workspaceSandboxEnvKeys = [
-  "MAC_CHROMIUM_TMPDIR", ...Object.keys(previewEnvironment), ...Object.keys(cacheDirectories), playwrightProxyEnvKey,
+  "MAC_CHROMIUM_TMPDIR", "AGENT_BROWSER_SOCKET_DIR", ...Object.keys(previewEnvironment), ...Object.keys(cacheDirectories), playwrightProxyEnvKey,
 ];
 export const playwrightBrowsersPath = () => join(homedir(), "Library", "Caches", "ms-playwright");
 
 export function isPlaywrightMcpServer(server: HarnessMcpServer): server is Extract<HarnessMcpServer, { transport: "stdio" }> {
   const executable = /(?:^|[@/\\_-])(?:playwright\/mcp|playwright-mcp|mcp-server-playwright)(?:@|$|[/\\])/i;
   return server.transport === "stdio" && [server.command, ...(server.args ?? [])].some(value => executable.test(value));
+}
+
+export function isLocalBrowserTool(tool: Skill | Mcp): boolean {
+  if (tool.kind === "skill") {
+    const browser = /^(?:agent-browser|playwright(?:-cli)?)$/i;
+    return [tool.targetId, tool.id].some(value => browser.test(value));
+  }
+  const browser = /(?:^|[@/\\_-])(?:playwright\/mcp|playwright-mcp|mcp-server-playwright|agent-browser|chrome-devtools-mcp|(?:modelcontextprotocol\/)?server-puppeteer|mcp-server-puppeteer)(?:@|$|[/\\])/i;
+  const { config } = tool;
+  return config.type === "stdio" && [config.command, ...config.args].some(value => browser.test(value));
 }
 
 function missingGitPath(error: NodeJS.ErrnoException) {
@@ -277,6 +288,7 @@ export async function prepareWorkspaceSandbox(
     const sandboxEnv: Record<string, string> | undefined = restrictWrites ? {
       ...(process.platform === "darwin" && { MAC_CHROMIUM_TMPDIR: short }),
       ...previewEnvironment,
+      AGENT_BROWSER_SOCKET_DIR: join(short, "agent-browser"),
       ...Object.fromEntries(Object.entries(cacheDirectories).map(([key, name]) => [key, join(cacheBase, name)])),
     } : undefined;
     const boundary: WorkspaceFileBoundary = {

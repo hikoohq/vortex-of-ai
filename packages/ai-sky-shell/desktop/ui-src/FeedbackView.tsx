@@ -233,7 +233,7 @@ export function FeedbackView({
   const [contact, setContact] = useState(initialDraft?.contact ?? "");
   const [attachments, setAttachments] = useState<FeedbackAttachmentItem[]>(initialDraft?.attachments ?? []);
   const [includeDiagnostics, setIncludeDiagnostics] = useState(initialDraft?.includeDiagnostics ?? true);
-  const [publishPublicIssue, setPublishPublicIssue] = useState(initialDraft?.publishPublicIssue ?? true);
+  const [publishPublicIssue, setPublishPublicIssue] = useState(initialDraft?.publishPublicIssue ?? false);
   const [showDiagJson, setShowDiagJson] = useState(initialDraft?.showDiagJson ?? false);
 
   const [endpointStatus, setEndpointStatus] = useState<FeedbackEndpointStatus | null>(null);
@@ -398,7 +398,7 @@ export function FeedbackView({
       setExportSuccess(null);
       setCopiedTicket(false);
       if (!description.trim() && attachmentsRef.current.length === 0) {
-        setPublishPublicIssue(true);
+        setPublishPublicIssue(false);
         setCaptureWarnState(null);
         setShotNotice("");
         setDescError("");
@@ -583,7 +583,7 @@ export function FeedbackView({
     setSubmittedPublicOptIn(false);
     setExportSuccess(null);
     setCopiedTicket(false);
-    setPublishPublicIssue(true);
+    setPublishPublicIssue(false);
     setCaptureWarnState(null);
     setShotNotice("");
     setDescError("");
@@ -852,7 +852,7 @@ export function FeedbackView({
           setMosaicTargetId(null);
           setPreviewTargetId(null);
           lastPreviewRef.current = null;
-          setPublishPublicIssue(true);
+          setPublishPublicIssue(false);
           setCaptureWarnState(null);
           setShotNotice("");
           setDescError("");
@@ -969,7 +969,7 @@ export function FeedbackView({
     setMosaicTargetId(null);
     setPreviewTargetId(null);
     lastPreviewRef.current = null;
-    setPublishPublicIssue(true);
+    setPublishPublicIssue(false);
     setCaptureWarnState(null);
     setShotNotice("");
     setDescError("");
@@ -1002,7 +1002,7 @@ export function FeedbackView({
     setMosaicTargetId(null);
     setPreviewTargetId(null);
     lastPreviewRef.current = null;
-    setPublishPublicIssue(true);
+    setPublishPublicIssue(false);
     setShotNotice("");
     setSubmitSuccess(null);
     setSubmittedPublicOptIn(false);
@@ -1148,7 +1148,9 @@ export function FeedbackView({
         >
           {submitting
             ? tr("sky.feedback.submittingBtn", "提交中…")
-            : tr("sky.feedback.submitBtn", "提交反馈")}
+            : publishPublicIssue
+              ? tr("sky.feedback.submitAndPublishBtn", "提交并公开脱敏摘要")
+              : tr("sky.feedback.submitBtn", "提交反馈")}
         </Button>
       )}
     </div>

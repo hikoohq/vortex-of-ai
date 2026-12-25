@@ -1697,6 +1697,22 @@ body {
   flex: none;
 }
 
+.hikoo-onboard-selection-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sp-space-2, 8px);
+  padding: 2px 2px 0;
+  min-width: 0;
+}
+
+.hikoo-onboard-selection-summary {
+  font-size: var(--sp-text-data-small, 0.75rem);
+  color: var(--sp-ink-2);
+  font-variant-numeric: tabular-nums;
+}
+
 .hikoo-onboard-list {
   display: grid;
   gap: var(--sp-space-2, 8px);

@@ -36,6 +36,32 @@ test("secretary delegation cannot forward workspace file mutations or desktop ac
   await assert.rejects(delegate({ target: "core", method: "gateway.external.secrets.status" }, caller), { code: "FORBIDDEN" });
 });
 
+test("secretary openExternal validates before forwarding and handles an absent desktop", async t => {
+  const { home } = await sandbox(t);
+  const open = t.mock.fn(async <T>(method: string, params?: Record<string, unknown>, timeout?: number): Promise<T> => {
+    assert.deepEqual([method, params, timeout], ["shell.openExternal", { url: "https://example.test/docs?q=1#part" }, 10_000]);
+    return { opened: true, ...params } as T;
+  });
+  const peers: Array<{ call: typeof open }> = [];
+  const delegate = createSecretaryDelegate({
+    home, runtime: { call: async () => { throw new Error("Unexpected core call"); } },
+    authority: { isOfficial: () => true, hasPrivilege: () => false },
+    plugins: { inventory() {}, list() {}, setEnabled() {}, rollback() {} },
+    trackPluginCall: (_, pending) => pending, shellPeers: () => peers, emit() {},
+  });
+  const call = (params: Record<string, unknown>, callerId = "hikoo.as-ai-has-written") =>
+    delegate({ target: "host", method: "shell.openExternal", params }, { callerKind: "plugin", callerId });
+  const good = { url: "  HTTPS://Example.test/docs?q=1#part  " };
+  await assert.rejects(call(good), { code: "UNAVAILABLE" });
+  peers.push({ call: open });
+  for (const params of [{ url: "file:///etc/passwd" }, { url: "https://@example.test" }, { ...good, extra: 1 }])
+    await assert.rejects(call(params), { code: "INVALID_ARGUMENT" });
+  await assert.rejects(call(good, "example.tools"), { code: "FORBIDDEN" });
+  assert.equal(open.mock.callCount(), 0);
+  assert.deepEqual(await call(good), { opened: true, url: "https://example.test/docs?q=1#part" });
+  assert.equal(open.mock.callCount(), 1);
+});
+
 test("secretary delegation keeps caller, plugin, core and host authority bounded", { timeout: 20_000 }, async t => {
   const { root, home, start, connect } = await sandbox(t);
   const secretary = "hikoo.as-ai-has-written", outsider = "example.tools";
