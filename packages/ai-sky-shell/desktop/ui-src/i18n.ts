@@ -477,6 +477,7 @@ export const SKY_MESSAGES: MessageBundle = {
   "sky.settings.secretaryNotifyTitle": { "zh-CN": "秘书完成提醒", en: "Secretary Completion Reminders" },
   "sky.settings.secretaryNotifySound": { "zh-CN": "回复完成提示音", en: "Play sound on completion" },
   "sky.settings.secretaryNotifyPreview": { "zh-CN": "试听", en: "Preview" },
+  "sky.settings.secretaryNotifyPreviewing": { "zh-CN": "试听中…", en: "Playing…" },
   "sky.settings.secretaryNotifySystem": { "zh-CN": "回复完成系统通知", en: "Show system notification on completion" },
   "sky.settings.secretaryNotifyUnfocused": { "zh-CN": "查看当前秘书对话时不提醒", en: "Skip when viewing that secretary's chat" },
   "sky.settings.secretaryNotifySkipPatrol": { "zh-CN": "跳过后台自动巡检正常回执", en: "Skip routine background auto-patrol receipts" },

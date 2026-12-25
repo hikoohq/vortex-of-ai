@@ -285,6 +285,26 @@ function GeneralSettingsTab({
   const secretaryCompleteNotification = preferences.secretaryCompleteNotification !== false;
   const secretaryNotifyOnlyWhenUnfocused = preferences.secretaryNotifyOnlyWhenUnfocused !== false;
   const secretaryNotifySkipAutoPatrol = preferences.secretaryNotifySkipAutoPatrol !== false;
+  const [previewingChime, setPreviewingChime] = useState(false);
+  const previewTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  useEffect(
+    () => () => {
+      if (previewTimerRef.current !== null) {
+        clearTimeout(previewTimerRef.current);
+        previewTimerRef.current = null;
+      }
+    },
+    [],
+  );
+  const handlePreviewSecretaryChime = () => {
+    sound.preview("chime");
+    setPreviewingChime(true);
+    if (previewTimerRef.current !== null) clearTimeout(previewTimerRef.current);
+    previewTimerRef.current = setTimeout(() => {
+      previewTimerRef.current = null;
+      setPreviewingChime(false);
+    }, 900);
+  };
   const savedChatImageLimit = clampChatImageLimit(preferences.chatImageLimit);
   const [optimisticLimit, setOptimisticLimit] = useState(savedChatImageLimit);
   const [editingLimit, setEditingLimit] = useState<string | null>(null);
@@ -569,11 +589,15 @@ function GeneralSettingsTab({
               </label>
               <Button
                 size="small"
-                variant="quiet"
+                variant="default"
+                className="sky-notify-preview-btn"
                 data-action="preview-secretary-chime"
-                onClick={() => sound.preview("chime")}
+                data-previewing={previewingChime ? "true" : "false"}
+                onClick={handlePreviewSecretaryChime}
               >
-                {tr("sky.settings.secretaryNotifyPreview", "试听")}
+                {previewingChime
+                  ? tr("sky.settings.secretaryNotifyPreviewing", "试听中…")
+                  : tr("sky.settings.secretaryNotifyPreview", "试听")}
               </Button>
             </div>
             <label>

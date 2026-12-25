@@ -78,7 +78,58 @@ export interface ShellFocusPayload extends ShellNavigatePayload {
 export const HOST_MCP_STALE_EVENT = "hostMcp.stale.changed" as const;
 export const HOST_PREFERENCES_CHANGED_EVENT = "host.preferences.changed" as const;
 export const MARKET_CATALOG_REFRESHED_EVENT = "market.catalog.refreshed" as const;
+export const SECRETARY_REPLY_COMPLETED_EVENT = "hikoo.as-ai-has-written.secretary.replyCompleted" as const;
 export const FEEDBACK_PREFILL_EVENT = "feedback.prefill" as const;
+
+function notificationLine(value: unknown): string {
+  return typeof value === "string"
+    ? value.replace(/[\s\p{Cc}]+/gu, " ").replace(/[\uD800-\uDFFF]/gu, "\uFFFD").trim()
+    : "";
+}
+
+function truncateNotificationLine(line: string, maxUnits: number | undefined, fallbackLimit: number): string {
+  const limit = typeof maxUnits === "number" && Number.isFinite(maxUnits) ? Math.max(0, Math.floor(maxUnits)) : fallbackLimit;
+  if (line.length <= limit) return line;
+  if (limit === 0) return "";
+  let prefix = "";
+  for (const point of line) {
+    if (prefix.length + point.length >= limit) break;
+    prefix += point;
+  }
+  return prefix.trimEnd() + "…";
+}
+
+export function formatSecretaryNotificationTitle(rawTitle: unknown, fallback: string, maxUnits?: number): string {
+  return truncateNotificationLine(notificationLine(rawTitle) || notificationLine(fallback) || "Secretary", maxUnits, 80);
+}
+
+export function formatSecretaryNotificationBody(rawText: unknown, fallback: string, maxUnits?: number): string {
+  if (typeof rawText === "string") {
+    let fence: string | undefined;
+    for (const rawLine of rawText.split(/\r\n?|\n/u)) {
+      const line = rawLine.trim();
+      if (!line) continue;
+      const marker = /^(\x60{3,}|~{3,})(.*)$/su.exec(line);
+      if (marker && !fence) {
+        fence = marker[1];
+        continue;
+      }
+      if (marker && fence && marker[1][0] === fence[0] && marker[1].length >= fence.length && !marker[2].trim()) {
+        fence = undefined;
+        continue;
+      }
+      const text = fence ? line : line
+        .replace(/^#{1,6}\s+|^>\s?/u, "")
+        .replace(/^(?:[-*+]|\d+[.)])\s+|^[-*_]{3,}$/u, "")
+        .replace(/!?\[([^\]]*)\]\([^)]*\)/gu, "$1")
+        .replace(/\x60+([^\x60]+)\x60+/gu, "$1")
+        .replace(/(^|[^\p{L}\p{N}_])(\*\*|__|~~|\*|_)(?![\s*_~])(.+?)\2(?=$|[^\p{L}\p{N}_])/gu, "$1$3");
+      const summary = notificationLine(text);
+      if (summary) return truncateNotificationLine(summary, maxUnits, 100);
+    }
+  }
+  return truncateNotificationLine(notificationLine(fallback) || "[Image/Attachment reply]", maxUnits, 100);
+}
 
 export type TranscriptLayout = "bubble" | "editorial";
 export type BusySendMode = "queue" | "steer" | "interrupt";

@@ -1,5 +1,6 @@
 import {
-  invalidArgument, isOfficialPluginId, isValidHikooId, normalizeLegacyBookmarkPageId, normalizeScenarioRef,
+  formatSecretaryNotificationBody, formatSecretaryNotificationTitle, invalidArgument, isOfficialPluginId, isValidHikooId,
+  normalizeLegacyBookmarkPageId, normalizeScenarioRef,
   SHELL_BOOKMARK_PAGE_IDS, type RpcCallContext, type ShellFocusPayload, type ShellMainSection, type UiPreferences,
 } from "@hikoo-core/ai-law-contracts";
 
@@ -114,9 +115,9 @@ export function pluginHostRoute(
   { inMainShell, popOutWithHost, canReadIdentityReferences }: {
     inMainShell: boolean; popOutWithHost: boolean; canReadIdentityReferences: boolean;
   },
-): "navigate" | "focus" | "identityReferences" | "shell.windowFocusState" | "shell.nativeNotify" | undefined {
+): "navigate" | "focus" | "identityReferences" | "shell.windowFocusState" | "shell.nativeNotify" | "shell.secretaryNotifyReady" | undefined {
   if (!isOfficialPluginId(pluginId)) return;
-  if (method === "shell.windowFocusState" || method === "shell.nativeNotify") {
+  if (method === "shell.windowFocusState" || method === "shell.nativeNotify" || method === "shell.secretaryNotifyReady") {
     if (inMainShell && windowKind === "embedded" && pluginId === "hikoo.as-ai-has-written") return method;
     return;
   }
@@ -154,16 +155,9 @@ export function secretaryReplyNotice(payload: unknown, prefs: UiPreferences) {
   if (!isValidHikooId(reply?.secretaryId)) return;
   if (prefs.secretaryNotifySkipAutoPatrol !== false && reply.autoPatrolRoutine === true) return;
   const chinese = prefs.locale.startsWith("zh");
-  const title = typeof reply.secretaryName === "string"
-    ? reply.secretaryName.replace(/[\s\p{Cc}]+/gu, " ").trim().slice(0, 80) : "";
-  const text = typeof reply.text === "string" ? reply.text : "";
-  const body = text.replace(/(```|~~~)[\s\S]*?\1/gu, "").split(/\r?\n/u)
-    .map(line => line.replace(/!?\[([^\]]*)\]\([^)]*\)/gu, "$1")
-      .replace(/^[\s>#-]+|[`*_~]/gu, "").replace(/[\s\p{Cc}]+/gu, " ").trim())
-    .find(Boolean)?.slice(0, 100);
   return {
-    title: title || (chinese ? "秘书" : "Secretary"),
-    body: body || (chinese ? "[图片/附件回复]" : "[Image or attachment reply]"),
+    title: formatSecretaryNotificationTitle(reply.secretaryName, chinese ? "秘书" : "Secretary"),
+    body: formatSecretaryNotificationBody(reply.text, chinese ? "[图片/附件回复]" : "[Image/Attachment reply]"),
     navigate: { pageId: "written-chat", section: "chat", secretaryId: reply.secretaryId } as const,
   };
 }

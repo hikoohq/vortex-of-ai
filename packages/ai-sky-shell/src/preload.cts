@@ -76,7 +76,8 @@ ipcRenderer.on(CH_EVENT, (_event: IpcRendererEvent, topic: string, payload: unkn
       // One failing page handler must not stop the others from seeing the same event.
       try { listener(payload); } catch (error) { console.error(`[shell] "${topic}" listener failed:`, error); }
     }
-  } else if (topic === "shell.focus" || topic === "shell.section" || topic === "shell.navigate" || topic === FEEDBACK_PREFILL_EVENT) {
+  } else if (topic === "shell.focus" || topic === "shell.section" || topic === "shell.navigate" ||
+      topic === "shell.sound.cue" || topic === FEEDBACK_PREFILL_EVENT) {
     pendingEvents.set(topic, payload);
   }
 });

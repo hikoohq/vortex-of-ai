@@ -308,9 +308,13 @@ test("hidden workbench can read focus and show a bounded notification that resto
   }
   const unrelated = await f.mount(shell, official);
   await assert.rejects(unrelated.invoke("shell.nativeNotify", request), { code: "FORBIDDEN" });
+  for (const bridge of [host, unrelated]) {
+    await assert.rejects(bridge.invoke("shell.secretaryNotifyReady", { ready: true }), { code: "FORBIDDEN" });
+  }
   const standalone = await launchSkyShell({ ...options, entry: { ...entry, mode: "standalone", pluginId: writtenId } });
   t.after(() => standalone.close());
   await assert.rejects(f.bridge(f.asWindow(standalone.window)).invoke("shell.windowFocusState"), { code: "FORBIDDEN" });
+  await assert.rejects(f.bridge(f.asWindow(standalone.window)).invoke("shell.secretaryNotifyReady", { ready: true }), { code: "FORBIDDEN" });
   assert.equal(sent.length, 0);
   assert.deepEqual(await notify(), { shown: true });
   assert.deepEqual(sent[0].options, { title: request.title, body: request.body, silent: true });
@@ -364,10 +368,64 @@ test("secretary completion reaches the workbench or the cold shell once and only
   await shell.views.mount({ id, pluginId, url: page.url, visible: false });
   const workbench = window.contentView.children.find(view => view.webContents.getURL() === page.url);
   assert.ok(workbench);
+  await f.bridge(workbench).invoke("shell.secretaryNotifyReady", { ready: true });
   const next = { ...payload, messageId: "reply-3" };
   shell.emitEvent(topic, next, owner);
   assert.deepEqual(workbench.webContents.sent.filter(([, event]) => event === topic), [[SKY_IPC.EVENT, topic, next]]);
   assert.deepEqual([notifications.length, cues().length], [1, 1]);
+});
+
+test("secretary notification readiness belongs to the current workbench document", async t => {
+  const f = await fixture(t);
+  const notifications: Electron.NotificationConstructorOptions[] = [];
+  class NativeNotification extends EventEmitter {
+    static isSupported() { return true; }
+    constructor(readonly options: Electron.NotificationConstructorOptions) { super(); }
+    show() { notifications.push(this.options); }
+    close() { this.emit("close"); }
+  }
+  Object.assign(f.electron, { Notification: NativeNotification });
+  const shell = await launchSkyShell({ entry, electron: f.electron, throne: f.throne, userDataDir: f.root, staticRootDir: join(f.root, "ui") });
+  t.after(() => shell.close());
+  const host = f.asWindow(shell.window);
+  const pluginId = "hikoo.as-ai-has-written";
+  const page = await pluginPage(f.throne, pluginId);
+  assert.ok(page);
+  const workbench = await f.mount(shell, pluginId);
+  const view = host.contentView.children.find(child => child.webContents.getURL() === page.url);
+  assert.ok(view);
+  const topic = pluginId + ".secretary.replyCompleted";
+  const owner = callerKey({ callerKind: "plugin", callerId: pluginId });
+  const payload = { secretaryId: "sec-a", secretaryName: "a" + "🐱".repeat(50), text: "```ts\nconst snake_case = true;\n```" };
+  const emit = (messageId: string) => shell.emitEvent(topic, { ...payload, messageId }, owner);
+  const deliveries = () => view.webContents.sent.filter(([, event]) => event === topic);
+  const cues = () => host.webContents.sent.filter(([, event]) => event === "shell.sound.cue");
+
+  emit("unready");
+  assert.equal(deliveries().length, 0);
+  assert.equal(cues().length, 1);
+  assert.deepEqual(notifications, [{ title: "a" + "🐱".repeat(39) + "…", body: "const snake_case = true;", silent: true }]);
+  await assert.rejects(workbench.invoke("shell.secretaryNotifyReady", { ready: "true" }), { code: "INVALID_ARGUMENT" });
+  assert.equal(await workbench.invoke("shell.secretaryNotifyReady", { ready: true }), true);
+  view.webContents.emit("did-start-navigation", {}, page.url, true, true);
+  emit("ready");
+  assert.deepEqual(deliveries(), [[SKY_IPC.EVENT, topic, { ...payload, messageId: "ready" }]]);
+  assert.deepEqual([notifications.length, cues().length], [1, 1]);
+
+  view.webContents.emit("did-start-navigation", {}, page.url, false, true);
+  emit("reloading");
+  assert.equal(deliveries().length, 1);
+  assert.deepEqual([notifications.length, cues().length], [2, 2]);
+  assert.equal(await workbench.invoke("shell.secretaryNotifyReady", { ready: true }), true);
+  assert.equal(await workbench.invoke("shell.secretaryNotifyReady", { ready: false }), true);
+  emit("unsubscribed");
+  assert.equal(deliveries().length, 1);
+  assert.deepEqual([notifications.length, cues().length], [3, 3]);
+  assert.equal(await workbench.invoke("shell.secretaryNotifyReady", { ready: true }), true);
+  shell.views.dispose(pluginId);
+  emit("destroyed");
+  assert.equal(deliveries().length, 1);
+  assert.deepEqual([notifications.length, cues().length], [4, 4]);
 });
 
 test("tray-only secretary notification opens the chat and hands events during launch to the main shell", async t => {
@@ -1751,6 +1809,19 @@ test("preload caches latest shell.visibility event for late subscribers and mirr
   assert.deepEqual(seenB, [{ visible: false }, { visible: true }]);
   unsubA();
   unsubB();
+
+  for (const listener of ipcListeners.get(SKY_IPC.EVENT) ?? []) {
+    listener({}, "shell.sound.cue", { cue: "chime", seq: 1 });
+    listener({}, "shell.sound.cue", { cue: "chime", seq: 2 });
+  }
+  const cues: unknown[] = [];
+  exposed.onEvent("shell.sound.cue", payload => cues.push(payload));
+  await new Promise(resolve => queueMicrotask(() => resolve(undefined)));
+  assert.deepEqual(cues, [{ cue: "chime", seq: 2 }]);
+  const lateCues: unknown[] = [];
+  exposed.onEvent("shell.sound.cue", payload => lateCues.push(payload));
+  await new Promise(resolve => queueMicrotask(() => resolve(undefined)));
+  assert.deepEqual(lateCues, []);
 });
 
 test("ordinary plugin RPCs skip listPlugins while market/evaluation routes resolve lazily at most once", async t => {

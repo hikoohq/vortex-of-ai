@@ -2514,14 +2514,20 @@ describe("SettingsView external MCP access card", () => {
               ],
             );
 
-            // Clicking preview plays "chime" without toggling the checkbox.
+            // Clicking preview plays "chime" without toggling the checkbox, and shows bordered button + playing state (CR-18).
             const previewBtn = notifyRow.findAll((el) => el.getAttribute("data-action") === "preview-secretary-chime")[0]!;
             assert.ok(previewBtn);
+            assert.ok(
+              (previewBtn.getAttribute("class") ?? "").split(/\s+/).includes("sky-notify-preview-btn"),
+              "preview button must carry explicit bordered button styling",
+            );
+            assert.equal(previewBtn.getAttribute("data-previewing"), "false");
             await act(async () => {
               (getReactProps(previewBtn).onClick as (() => void) | undefined)?.();
               await flushMicrotasks(4);
             });
             assert.deepEqual(previewCalls, ["chime"]);
+            assert.equal(previewBtn.getAttribute("data-previewing"), "true");
             assert.equal(toggles[0]!.checked, true);
 
             // Unchecking sound & skip-patrol updates preferences cleanly.

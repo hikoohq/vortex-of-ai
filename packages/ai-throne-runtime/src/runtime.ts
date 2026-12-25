@@ -8,6 +8,7 @@ import {
   MARKET_CATALOG_REFRESHED_EVENT,
   MARKET_PLUGIN_ID,
   PRIVILEGED_CAPABILITIES,
+  SECRETARY_REPLY_COMPLETED_EVENT,
   callerKey,
   alreadyExists,
   failedPrecondition,
@@ -91,7 +92,7 @@ interface RegisteredPlugin {
 const adapterEvent = (topic: string) =>
   topic === "adapter.session.event" || topic === "adapter.auth.event" || topic === "adapter.hostMcp.changed";
 export const WRITTEN_PLUGIN_ID = "hikoo.as-ai-has-written";
-export const SECRETARY_REPLY_COMPLETED_EVENT = WRITTEN_PLUGIN_ID + ".secretary.replyCompleted";
+export { SECRETARY_REPLY_COMPLETED_EVENT };
 const SECRETARY_REPLY_OWNER = callerKey({ callerKind: "plugin", callerId: WRITTEN_PLUGIN_ID });
 export const isExternalMcpMethod = (pluginId: string | undefined, method: string) =>
   pluginId === WRITTEN_PLUGIN_ID && method.startsWith("externalMcp.");

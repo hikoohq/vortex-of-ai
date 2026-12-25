@@ -1,8 +1,30 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
+  formatSecretaryNotificationBody, formatSecretaryNotificationTitle,
   isMarketBrowseMethod, isMarketScopedMethod, parseExternalHttpUrl, resolveQuickSwitchModifier, sanitizeUiPreferences, uiPreferencesEqual,
 } from "../dist/index.js";
+
+test("secretary notification summaries preserve code and word separators", () => {
+  const fallback = "[Image/Attachment reply]";
+  assert.equal(formatSecretaryNotificationBody("### **Report**: _done_ [PR](https://example.test) in snake_case\nDetails", fallback),
+    "Report: done PR in snake_case");
+  assert.equal(formatSecretaryNotificationBody("~~~ts\r\n\r\nconst snake_case = **pointer;\r\n~~~", fallback),
+    "const snake_case = **pointer;");
+  assert.equal(formatSecretaryNotificationBody("~~not current~~\u2028done", fallback), "not current done");
+  assert.equal(formatSecretaryNotificationBody("![](image.png)", fallback), fallback);
+  assert.equal(formatSecretaryNotificationTitle(" \u2028\u0000", "秘书"), "秘书");
+});
+
+test("secretary notification truncation keeps well-formed UTF-16 and leaves room for the ellipsis", () => {
+  for (const format of [formatSecretaryNotificationTitle, formatSecretaryNotificationBody]) {
+    const text = format("a🐱🐱", "fallback", 4);
+    assert.equal(text, "a🐱…");
+    assert.equal(text.isWellFormed(), true);
+    assert.equal(format("a🐱🐱", "fallback", 3), "a…");
+    assert.equal(format("\uD83D\u2029\x00🐱", "fallback"), "\uFFFD 🐱");
+  }
+});
 
 test("quick switch preferences preserve explicit off and fill in missing or invalid values", () => {
   const defaults = sanitizeUiPreferences({ locale: "en" });

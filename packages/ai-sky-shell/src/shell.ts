@@ -31,6 +31,7 @@ import {
   notFound,
   notSupported,
   resolveQuickSwitchModifier,
+  SECRETARY_REPLY_COMPLETED_EVENT,
   SHELL_BOOKMARK_PAGE_IDS,
   type MarketPage,
   type OfficialPrivilege,
@@ -103,7 +104,7 @@ import { forwardConsole, logShell, watchHostWindow } from "./watchdog.js";
 const ALLOWED_EXTERNAL_PROTOCOLS = new Set(["http:", "https:", "mailto:"]);
 const WRITTEN_VIEW_ID = "plugin-hikoo-as-ai-has-written";
 const GROUPS_PLUGIN_ID = "hikoo.as-ai-has-written";
-export const SECRETARY_REPLY_COMPLETED_EVENT = GROUPS_PLUGIN_ID + ".secretary.replyCompleted";
+export { SECRETARY_REPLY_COMPLETED_EVENT };
 export const SECRETARY_REPLY_EVENT_OWNER = callerKey({ callerKind: "plugin", callerId: GROUPS_PLUGIN_ID });
 const RECONNECT_STAGGER_MS = 400;
 const MAX_NATIVE_NOTIFICATIONS = 16;
@@ -441,7 +442,7 @@ export async function launchSkyShell(
     bindContextMenu(contents, mainWindow, electron, () => preferences.get().locale);
   bindNativeContextMenu(mainWindow.webContents);
   staticProtocol.useSession(mainWindow.webContents.session.protocol);
-  const pages = new Map<number, { version: string; mountKey: string; documentId: string }>();
+  const pages = new Map<number, { version: string; mountKey: string; documentId: string; secretaryNotifyReady?: boolean }>();
   let hostDocument = randomUUID();
   let activeBookmark = "catalog", activeFeedbackPageId = "catalog", bookmarkRevision = 0;
   let preview: PreviewViewManager | undefined;
@@ -648,14 +649,14 @@ export async function launchSkyShell(
     };
     const replaceDocument = () => {
       const bound = pages.get(context.webContentsId);
-      if (bound) pages.set(context.webContentsId, { ...bound, documentId: randomUUID() });
+      if (bound) pages.set(context.webContentsId, { ...bound, documentId: randomUUID(), secretaryNotifyReady: false });
       else if (contents === mainWindow.webContents) hostDocument = randomUUID();
       release();
     };
     contents.once("destroyed", release);
     contents.on("render-process-gone", replaceDocument);
-    contents.on("did-start-navigation", (_event, _url, inPage, mainFrame) => {
-      if (mainFrame && !inPage) replaceDocument();
+    contents.on("did-start-navigation", (event, _url, inPage, mainFrame) => {
+      if ((event.isMainFrame ?? mainFrame) && !(event.isSameDocument ?? inPage)) replaceDocument();
     });
   }
 
@@ -920,8 +921,8 @@ export async function launchSkyShell(
   const emitEvent = (topic: string, payload?: unknown, ownerCallerId?: string, terminalWebContentsId?: number): void => {
     if (topic === SECRETARY_REPLY_COMPLETED_EVENT) {
       if (standalone || ownerCallerId !== SECRETARY_REPLY_EVENT_OWNER) return;
-      for (const contentsId of pages.keys()) {
-        if (views.getPluginIdForWebContents(contentsId) === GROUPS_PLUGIN_ID &&
+      for (const [contentsId, page] of pages) {
+        if (page.secretaryNotifyReady && views.getPluginIdForWebContents(contentsId) === GROUPS_PLUGIN_ID &&
             views.sendToWebContents(contentsId, topic, payload)) return;
       }
       const prefs = preferences.get();
@@ -1526,9 +1527,17 @@ export async function launchSkyShell(
       if (hostRoute === "navigate") return navigateFromTool(params, invokeContext, overlayLayer);
       if (hostRoute === "focus") return focusTerminalFromTool(params);
       if (hostRoute === "identityReferences") return loadIdentityReferences(options.throne, identityReferenceTarget(params));
-      if (hostRoute === "shell.windowFocusState" || hostRoute === "shell.nativeNotify") {
+      if (hostRoute === "shell.windowFocusState" || hostRoute === "shell.nativeNotify" ||
+          hostRoute === "shell.secretaryNotifyReady") {
         if (!expectedPage || pages.get(invokeContext.webContentsId) !== expectedPage)
           throw forbidden("Secretary notifications require the registered workbench document.");
+        if (hostRoute === "shell.secretaryNotifyReady") {
+          if (views.getPluginIdForWebContents(invokeContext.webContentsId) !== GROUPS_PLUGIN_ID)
+            throw forbidden("Only the embedded workbench can handle secretary notifications.");
+          if (typeof params.ready !== "boolean") throw invalidArgument("Expected a boolean readiness value.");
+          expectedPage.secretaryNotifyReady = params.ready;
+          return true;
+        }
         return hostRoute === "shell.windowFocusState" ? windowFocusState(invokeContext.webContentsId) : showNativeNotification(params);
       }
       if (openHarness) return openTool(params);
@@ -1571,6 +1580,8 @@ export async function launchSkyShell(
         return delegate(coreMethod ? "vortex.core" : invokeContext.pluginId, coreMethod ?? method, params, invokeContext);
       }
     }
+    if (method === "shell.secretaryNotifyReady")
+      throw forbidden("Only the embedded workbench can handle secretary notifications.");
     if (method === "shell.windowFocusState" || method === "shell.nativeNotify")
       throw forbidden("Secretary notifications require the main shell or its workbench.");
     if (invokeContext.callerKind === "host" && !standalone && method === "shell.navigate") {

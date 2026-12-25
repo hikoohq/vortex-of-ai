@@ -973,6 +973,25 @@ body {
   align-items: center;
   gap: 6px 12px;
 }
+.sky-notify-sound-row .sp-button.sky-notify-preview-btn {
+  border: 1px solid var(--sp-line-strong);
+  background: var(--sp-paper-raised);
+  color: var(--sp-ink);
+  transition: background-color 140ms var(--sp-ease-out-fast), border-color 140ms var(--sp-ease-out-fast), color 140ms var(--sp-ease-out-fast);
+}
+.sky-notify-sound-row .sp-button.sky-notify-preview-btn:hover {
+  border-color: var(--sp-accent);
+  background: var(--sp-hover);
+}
+.sky-notify-sound-row .sp-button.sky-notify-preview-btn[data-previewing="true"] {
+  border-color: var(--sp-accent);
+  color: var(--sp-accent);
+  background: var(--sp-hover);
+}
+@media (prefers-reduced-motion: reduce) {
+  .sky-notify-sound-row .sp-button.sky-notify-preview-btn { transition: none; }
+}
+:root[data-sp-reduced-motion="true"] .sky-notify-sound-row .sp-button.sky-notify-preview-btn { transition: none; }
 .sky-limit-control {
   display: flex;
   flex-wrap: wrap;
