@@ -3,13 +3,85 @@ import { mkdir, mkdtemp, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
-import { HOST_MCP_STALE_EVENT, type HarnessInstallation, type HarnessRecoverOptions, type HarnessTargetKind,
-  type HostMcpStaleStatus, type HostMcpSyncResult, type NotificationCenterSnapshot } from "@hikoo-core/ai-law-contracts";
+import { HOST_MCP_STALE_EVENT, type HarnessInstallation, type HarnessQuotaUpdate, type HarnessRecoverOptions, type HarnessTargetKind,
+  type HostMcpStaleStatus, type HostMcpSyncResult, type NotificationCenterSnapshot, type QuotaGetResult,
+  type UnifiedQuotaSnapshot } from "@hikoo-core/ai-law-contracts";
 import { writeResource } from "@hikoo-core/ai-scroll-spec";
 import { invalidateHarnessCapabilities } from "../harness-capabilities.js";
 import { Notifications } from "../notifications.js";
 import { FakeAdapter } from "./fake-adapter.js";
 import { owner, setupSessions } from "./session-fixture.js";
+
+test("managed account quota notifications use the account label and open the installed harness accounts tab", async t => {
+  const { adapter, confirm, core } = await setupSessions(t);
+  await confirm();
+  const id = "95d7a866-6d9f-4bbd-8cc8-018778de0001";
+  await core("harnessAccounts.create", { id, label: "Work account", targetId: adapter.targetId });
+  Object.assign(adapter, { readQuotaOffline: async (): Promise<HarnessQuotaUpdate> => ({
+    state: "exhausted", source: "adapter-query", checkedAt: new Date().toISOString(),
+    windows: [{ key: "5h", usedPercent: 100 }],
+  }) });
+
+  const updates = t.mock.method(Notifications.prototype, "quota");
+  const { snapshot } = await core<QuotaGetResult>("quota.refresh", { scope: "account", scopeId: id });
+  assert.equal(snapshot?.state, "exhausted");
+  for (const { result } of updates.mock.calls) await result;
+
+  const list = await core<NotificationCenterSnapshot>("notifications.list", {});
+  const alert = list.items.find(item => item.quota?.scopeId === id);
+  assert.equal(alert?.quota?.displayName, "Work account");
+  assert.deepEqual(alert?.actions?.[0], { kind: "navigate", label: "View quota", payload: {
+    pageId: "plugin-hikoo-path-of-ai", tab: "accounts", itemId: "local",
+  } });
+});
+
+test("restored account quota notices keep saved read state and fall back to the account id without a harness", async t => {
+  const dir = await mkdtemp(join(tmpdir(), "notifications-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const file = join(dir, "notification-state.json");
+  const alert = { scope: "account", scopeId: "work", source: "adapter-query", state: "low",
+    checkedAt: "2026-12-07T00:00:00Z", windows: [{ key: "5h", usedPercent: 90 }] } satisfies UnifiedQuotaSnapshot;
+  const before = new Notifications(file, async () => [], () => {});
+  await before.quota(alert);
+  await before.methods()["notifications.markRead"]({ all: true });
+
+  const restored = new Notifications(file, async () => [], () => {}, async () => ({ displayName: "Legacy account" }));
+  await restored.load();
+  await restored.restoreQuota([alert]);
+  const [item] = (await restored.methods()["notifications.list"]()).items;
+  assert.equal(item.read, true);
+  assert.equal(item.quota?.displayName, "Legacy account");
+  assert.deepEqual(item.actions?.[0], { kind: "navigate", label: "View quota", payload: {
+    pageId: "plugin-hikoo-path-of-ai", tab: "accounts", itemId: "work",
+  } });
+});
+
+test("account quota recovery follows the alert even when its metadata lookup is still pending", { timeout: 5_000 }, async t => {
+  const dir = await mkdtemp(join(tmpdir(), "notifications-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  let enter!: () => void, resume!: () => void;
+  const entered = new Promise<void>(resolve => { enter = resolve; });
+  const waiting = new Promise<void>(resolve => { resume = resolve; });
+  t.after(resume);
+  const metadata = { displayName: "Work account", harnessId: "local" };
+  const resolveAccount = t.mock.fn(async () => metadata);
+  resolveAccount.mock.mockImplementationOnce(async () => {
+    enter();
+    await waiting;
+    return metadata;
+  });
+  const store = new Notifications(join(dir, "notification-state.json"), async () => [], () => {}, resolveAccount);
+  const snapshot = { scope: "account", scopeId: "work", source: "adapter-query", state: "low",
+    checkedAt: "2026-12-07T00:00:00Z", windows: [{ key: "5h", usedPercent: 90 }] } satisfies UnifiedQuotaSnapshot;
+  const alert = store.restoreQuota([snapshot]);
+  await entered;
+  const recovered = store.quota({ ...snapshot, state: "ok", checkedAt: "2026-12-07T00:05:00Z", windows: [{ key: "5h", usedPercent: 0 }] });
+  assert.equal(resolveAccount.mock.callCount(), 1);
+  resume();
+  await Promise.all([alert, recovered]);
+  const list = await store.methods()["notifications.list"]();
+  assert.deepEqual(list.items.map(item => [item.quota?.state, item.quota?.displayName]), [["reset", "Work account"]]);
+});
 
 test("only registered desktop engines appear in the quick restart list", async t => {
   const { adapter, confirm, core } = await setupSessions(t);

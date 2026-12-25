@@ -14,11 +14,23 @@ import {
 import { flushProcessLog } from "@hikoo-core/ai-throne-runtime";
 import { canMainWindowReceiveEvent, findDeepLinkArg, inspectSelectedDirectoryTarget, launchSkyDesktop, parseMarketDeepLink, parseMarketInstallUri,
   type LaunchSkyShellOptions, type SkyShellInstance, type SkyThrone } from "./index.js";
-import { pluginHostRoute } from "./standalone-host-routing.js";
+import { normalizeNavigatePayload, pluginHostRoute } from "./standalone-host-routing.js";
 
 const commit = "4f45b18c1234567890abcdef1234567890abcdef";
 const item = "skills/xhs-copywriting-basics";
 const link = `hikoo://install?id=${encodeURIComponent(item)}&version=1.1.0&commit=${commit}`;
+
+test("desktop navigation preserves only valid quick switch indices", () => {
+  const page = { pageId: "written-chat", section: "chat" };
+  assert.deepEqual(normalizeNavigatePayload(page), page);
+  for (const quickSwitchIndex of [1, 9]) {
+    const payload = { ...page, quickSwitchIndex };
+    assert.deepEqual(normalizeNavigatePayload(payload), payload);
+  }
+  for (const quickSwitchIndex of [0, 10, 1.5, "1", NaN, null]) {
+    assert.throws(() => normalizeNavigatePayload({ ...page, quickSwitchIndex }), { code: "INVALID_ARGUMENT" });
+  }
+});
 
 test("install links preserve the exact pin and reject missing, duplicate or malformed fields", () => {
   assert.deepEqual(parseMarketInstallUri(link.replace(commit, commit.toUpperCase())),

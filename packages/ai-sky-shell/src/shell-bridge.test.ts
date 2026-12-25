@@ -52,6 +52,7 @@ async function fixture(t: TestContext, {
   const protocol = { handle() {}, registerSchemesAsPrivileged() {} };
   const session = { protocol, on() {}, off() {}, setPermissionRequestHandler() {}, setPermissionCheckHandler() {} };
   let nextId = 0;
+  let focusedContentsId = 0;
   const allContents = new Map<number, Contents>();
   class Contents extends EventEmitter {
     readonly id = ++nextId;
@@ -73,7 +74,8 @@ async function fixture(t: TestContext, {
     setWindowOpenHandler() {}
     copy() { this.edits.push("copy"); }
     paste() { this.edits.push("paste"); }
-    focus() {}
+    focus() { focusedContentsId = this.id; }
+    isFocused() { return focusedContentsId === this.id; }
     async capturePage() {
       this.captures++;
       return { isEmpty: () => false, toDataURL: () => "data:image/png;base64,AA==" };
@@ -178,6 +180,59 @@ async function fixture(t: TestContext, {
   }
   return { root, electron, throne, bridge, asWindow, mount, accessibilityPrompts, openedUrls, popupMenus, copiedLinks, createdViews };
 }
+
+test("the main process forwards quick switch from other bookmarks and leaves focused Written input alone", async t => {
+  const f = await fixture(t);
+  const launch = (target: Parameters<typeof launchSkyShell>[0]["entry"]) =>
+    launchSkyShell({ entry: target, electron: f.electron, throne: f.throne, userDataDir: f.root, staticRootDir: join(f.root, "ui") });
+  const shell = await launch(entry);
+  t.after(() => shell.close());
+  const window = f.asWindow(shell.window);
+  const host = f.bridge(window);
+  const emitted = () => window.webContents.sent.filter(([, topic]) => topic === "shell.navigate");
+  const shortcut = { type: "keyDown", code: "Digit4", key: "4", meta: process.platform === "darwin",
+    control: process.platform !== "darwin", alt: false, shift: false, isAutoRepeat: false, isComposing: false };
+  const press = (contents: typeof window.webContents, patch: Partial<typeof shortcut> = {}) => {
+    const preventDefault = t.mock.fn();
+    contents.emit("before-input-event", { preventDefault }, { ...shortcut, ...patch });
+    return preventDefault.mock.callCount();
+  };
+
+  assert.equal(press(window.webContents), 1);
+  assert.deepEqual(emitted(), [[SKY_IPC.EVENT, "shell.navigate", { pageId: "written-chat", section: "chat", quickSwitchIndex: 4 }]]);
+
+  await f.mount(shell, official);
+  const pathContents = f.createdViews.at(-1)!.webContents;
+  pathContents.focus();
+  assert.equal(press(pathContents, { code: "Digit9", key: "9" }), 1);
+  assert.equal(press(pathContents, { isAutoRepeat: true }), 1);
+  const beforeComposition = emitted();
+  assert.equal(press(pathContents, { isComposing: true }), 0);
+  assert.deepEqual(emitted(), beforeComposition);
+  for (const patch of [{ code: "Numpad4" }, { code: "Digit0" }, { alt: true }, { shift: true }, { meta: true, control: true }, { type: "keyUp" }]) {
+    assert.equal(press(pathContents, patch), 0);
+  }
+  await host.invoke("shell.syncHostContext", { blockingModalOpen: true });
+  assert.equal(press(pathContents), 0);
+  await host.invoke("shell.syncHostContext", { blockingModalOpen: false });
+
+  const payload = { pageId: "written-chat", section: "chat", quickSwitchIndex: 9 };
+  assert.deepEqual(emitted().at(-1), [SKY_IPC.EVENT, "shell.navigate", payload]);
+  await host.invoke("shell.dispatchFocus", payload);
+  const writtenId = "plugin-hikoo-as-ai-has-written", pluginId = "hikoo.as-ai-has-written";
+  const written = await pluginPage(f.throne, pluginId);
+  assert.ok(written);
+  await shell.views.mount({ id: writtenId, pluginId, url: written.url });
+  const writtenContents = f.createdViews.at(-1)!.webContents;
+  writtenContents.focus();
+  assert.equal(press(writtenContents), 0);
+  assert.equal(emitted().length, 2);
+  assert.deepEqual(writtenContents.sent.find(([, topic]) => topic === "shell.focus"), [SKY_IPC.EVENT, "shell.focus", payload]);
+
+  const standalone = await launch({ ...entry, mode: "standalone", builtinTarget: "harness" });
+  t.after(() => standalone.close());
+  assert.equal(press(f.asWindow(standalone.window).webContents), 0);
+});
 
 test("the preferences IPC returns the validation code and reason as bridge data", async t => {
   const f = await fixture(t);

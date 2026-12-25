@@ -1,5 +1,5 @@
 import * as assert from "node:assert/strict";
-import { appendFile, mkdir, mkdtemp, readFile, readdir, realpath, rm, symlink, writeFile } from "node:fs/promises";
+import { appendFile, lstat, mkdir, mkdtemp, readFile, readdir, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
@@ -9,6 +9,7 @@ import { appendEvent, browserPath, countWorkspaceRelayThreads, harnessPath, insp
   validateGroup, validateWorkspaceFile, validateWorkspacePortRange, validateWorkspaceServices,
   worktreePath, writeCursors, writeGroup, writeSessionIndex, writeWorkspaceFile, type GroupEvent } from "./workspace.js";
 import { resolveResourceUserTags, userTagKey } from "./user-tags.js";
+import { inspectWorkspacePath, verifyWorkspacePath } from "./workspace-path.js";
 
 async function temporary(t: TestContext) {
   const root = await realpath(await mkdtemp(join(tmpdir(), "hikoo-scroll-")));
@@ -17,6 +18,31 @@ async function temporary(t: TestContext) {
 }
 const message = (seq: number): GroupEvent => ({ seq, id: "message-" + seq, ts: "2026-11-26T12:00:00Z", type: "message",
   from: "user", text: "Message " + seq, mentions: [], rootUserMessageId: "message-" + seq });
+
+test("workspace paths return the disk spelling of each segment and still reject symlinks", async t => {
+  const root = await temporary(t);
+  const docs = join(root, "Docs");
+  await mkdir(docs);
+  await writeFile(join(docs, "Notes.md"), "test");
+  await symlink(docs, join(root, "Alias"), "junction");
+
+  await assert.rejects(inspectWorkspacePath(root, "Alias/Notes.md"), { code: "FORBIDDEN" });
+  await assert.rejects(inspectWorkspacePath(root, "Docs/../Alias"), { code: "INVALID_ARGUMENT" });
+  const exact = await inspectWorkspacePath(root, "Docs/Notes.md");
+  assert.equal(exact.relativePath, "Docs/Notes.md");
+
+  const lowercaseDir = await lstat(join(root, "docs")).catch(error => {
+    assert.equal(error.code, "ENOENT");
+  });
+  if (lowercaseDir === undefined) {
+    await assert.rejects(inspectWorkspacePath(root, "docs/notes.md"), { code: "NOT_FOUND" });
+    return;
+  }
+  const parent = await inspectWorkspacePath(root, "docs");
+  assert.equal(parent.relativePath, "Docs");
+  assert.equal(parent.path, docs);
+  assert.deepEqual(await verifyWorkspacePath(root, "docs/notes.md", exact.identity), exact);
+});
 
 test("service healthTimeoutMs accepts bounded integer durations and older specs", () => {
   const service = { id: "web", name: "Web", command: ["node", "server.js"] };

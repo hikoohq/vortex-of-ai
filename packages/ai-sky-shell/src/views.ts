@@ -210,6 +210,10 @@ export class EmbeddedViewManager {
       const pending = this.pendingEvents.get(id);
       this.pendingEvents.delete(id);
       if (pending) for (const [topic, payload] of pending) this.sendEvent(id, topic, payload);
+      if (!managed.visible) {
+        this.pause(managed, this.now());
+        this.syncReclaimTimer();
+      }
     });
     const now = this.now();
     const managed: ManagedView = {
@@ -229,7 +233,6 @@ export class EmbeddedViewManager {
       bounds,
     };
     this.views.set(id, managed);
-    if (!managed.visible) this.pause(managed, now);
     this.syncReclaimTimer();
     this.onActiveModalChange?.();
     const report = (event: EmbeddedViewEvent) => {
@@ -311,6 +314,7 @@ export class EmbeddedViewManager {
       managed.hiddenAt = undefined;
       managed.lastActiveAt = this.now();
       managed.view.setVisible(true);
+      managed.view.webContents.setBackgroundThrottling?.(false);
       this.dispatchEvent(id, "shell.visibility", { visible: true });
     }
     this.ensureOverlayOnTop();
@@ -325,7 +329,8 @@ export class EmbeddedViewManager {
     if (this.activeTarget === id) this.activeTarget = "host";
     if (this.blurTarget === id) this.blurTarget = null;
     managed.view.setVisible(false);
-    this.pause(managed, this.now());
+    if (managed.loaded) this.pause(managed, this.now());
+    else this.pendingEvents.get(id)?.delete("shell.visibility");
     this.syncReclaimTimer();
     this.onActiveModalChange?.();
   }

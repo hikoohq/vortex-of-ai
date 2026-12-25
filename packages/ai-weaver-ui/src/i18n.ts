@@ -2012,6 +2012,7 @@ export const DEFAULT_MESSAGES: MessageBundle = {
   "shared.notifications.quotaBody": { "zh-CN": "{scope}「{name}」{window}{detail}", en: "{scope} {name}{window}{detail}" },
   "shared.notifications.quotaRemainingPct": { "zh-CN": "剩余 {pct}%", en: "{pct}% remaining" },
   "shared.notifications.quotaRemainingAmt": { "zh-CN": "剩余 {amount}", en: "{amount} remaining" },
+  "shared.notifications.managedAccountFallback": { "zh-CN": "托管账号", en: "Managed account" },
   "shared.notifications.appUpdateTitleVer": { "zh-CN": "发现 Hikoo 新版本 v{version}", en: "Hikoo v{version} available" },
   "shared.notifications.appUpdateTitle": { "zh-CN": "发现 Hikoo 新版本", en: "Hikoo update available" },
   "shared.notifications.appUpdateBody": { "zh-CN": "可前往「设置 → 系统与更新」下载安装包，经 SHA-256 校验后完成更新。", en: "Open Settings → System & Updates to download and verify the update via SHA-256." },

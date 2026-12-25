@@ -38,6 +38,7 @@ if (process.argv.includes("--throne-service")) {
   const home = realpathSync(root);
   const electron = await import("electron");
   const { app, Menu, Tray, nativeImage, dialog, shell } = electron;
+  app.commandLine.appendSwitch("disable-renderer-backgrounding");
   const smokeReadyFile = process.env.HIKOO_SMOKE_READY_FILE;
   const isolated = Boolean(smokeReadyFile && process.env.HIKOO_NO_LAUNCH_AGENT === "1");
   const background = process.argv.includes("--background");

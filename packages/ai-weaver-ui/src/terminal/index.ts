@@ -29,7 +29,10 @@ export {
   type EmbeddedTerminalViewProps,
 } from "./EmbeddedTerminalView.js";
 export {
+  isMacShortcutPlatform,
+  isTerminalWorkbenchQuickSwitchShortcut,
   matchTerminalHostShortcut,
+  matchWorkbenchQuickSwitchDigit,
   shouldFocusEmbeddedTerminal,
   type TerminalHostShortcutAction,
 } from "./cli-workbench-model.js";

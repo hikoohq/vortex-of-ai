@@ -1,5 +1,5 @@
 import { lstat, realpath } from "node:fs/promises";
-import { isAbsolute, join, win32 } from "node:path";
+import { basename, dirname, isAbsolute, join, win32 } from "node:path";
 import { failedPrecondition, forbidden, invalidArgument, notFound } from "@hikoo-core/ai-law-contracts";
 
 export function workspaceRelativePath(value: unknown, allowRoot = false): string {
@@ -16,6 +16,8 @@ export function workspaceRelativePath(value: unknown, allowRoot = false): string
 export async function inspectWorkspacePath(root: string, value: unknown, allowRoot = false) {
   const relativePath = workspaceRelativePath(value, allowRoot);
   const identity: string[] = [];
+  const actualSegments: string[] = [];
+  const unsafePath = () => forbidden("Workspace path crosses a link, volume or unsupported file type.", { relativePath });
   let path = root;
   try {
     let info = await lstat(root);
@@ -24,15 +26,23 @@ export async function inspectWorkspacePath(root: string, value: unknown, allowRo
     identity.push(`${device}:${info.ino}`);
     const segments = relativePath ? relativePath.split("/") : [];
     for (const [index, part] of segments.entries()) {
-      path = join(path, part);
-      info = await lstat(path);
-      if (info.dev !== device || info.isSymbolicLink() || await realpath(path) !== path ||
+      const candidate = join(path, part);
+      info = await lstat(candidate);
+      if (info.dev !== device || info.isSymbolicLink() ||
           (!info.isDirectory() && (index !== segments.length - 1 || !info.isFile()))) {
-        throw forbidden("Workspace path crosses a link, volume or unsupported file type.", { relativePath });
+        throw unsafePath();
       }
+      const resolved = await realpath(candidate), actualPart = basename(resolved);
+      if (dirname(resolved) !== path || actualPart.toLowerCase() !== part.toLowerCase()) throw unsafePath();
+      if (resolved !== candidate) {
+        const actual = await lstat(resolved);
+        if (actual.dev !== device || actual.ino !== info.ino || actual.isSymbolicLink()) throw unsafePath();
+      }
+      path = resolved;
+      actualSegments.push(actualPart);
       identity.push(`${info.dev}:${info.ino}`);
     }
-    return { root, path, relativePath, info, identity: identity.join("/") };
+    return { root, path, relativePath: actualSegments.join("/"), info, identity: identity.join("/") };
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "ENOENT" || (error as NodeJS.ErrnoException).code === "ENOTDIR")
       throw notFound("Workspace path not found.", { relativePath });

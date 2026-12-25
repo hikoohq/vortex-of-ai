@@ -5,6 +5,7 @@ import {
   XTERM_MIN_COLS,
   XTERM_MIN_ROWS,
   fitXtermLocal,
+  isTerminalWorkbenchQuickSwitchShortcut,
   matchTerminalHostShortcut,
   type TerminalHostShortcutAction,
   type TerminalResizeDims,
@@ -15,7 +16,13 @@ import {
   clampTerminalFontSize,
 } from "./terminal-themes.js";
 
-export { XTERM_MIN_COLS, XTERM_MIN_ROWS, fitXtermLocal, matchTerminalHostShortcut };
+export {
+  XTERM_MIN_COLS,
+  XTERM_MIN_ROWS,
+  fitXtermLocal,
+  isTerminalWorkbenchQuickSwitchShortcut,
+  matchTerminalHostShortcut,
+};
 export type { TerminalHostShortcutAction };
 export type XtermDimensions = TerminalResizeDims;
 export const XTERM_FIT_DEBOUNCE_MS = 65;
@@ -105,6 +112,11 @@ export function createXtermInstance(options: CreateXtermOptions): MountedXterm {
       (event.ctrlKey && !event.metaKey && !event.altKey && event.code === "Backquote") ||
       (isMacMod && key === "j")
     ) {
+      return false;
+    }
+
+    // Workbench quick-switch shortcuts (Cmd+1..9 on macOS, Ctrl+1..9 on Win/Linux): let host/window handle
+    if (isTerminalWorkbenchQuickSwitchShortcut(event)) {
       return false;
     }
 

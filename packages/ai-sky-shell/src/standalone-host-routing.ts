@@ -86,6 +86,11 @@ export function normalizeNavigatePayload(params: Record<string, unknown>, legacy
     if (!isValidHikooId(selectedHarnessId)) throw invalidArgument("Invalid selectedHarnessId.");
     payload.selectedHarnessId = selectedHarnessId;
   }
+  if (quickSwitchIndex !== undefined) {
+    if (typeof quickSwitchIndex !== "number" || !Number.isInteger(quickSwitchIndex) || quickSwitchIndex < 1 || quickSwitchIndex > 9)
+      throw invalidArgument("quickSwitchIndex must be an integer from 1 to 9.");
+    payload.quickSwitchIndex = quickSwitchIndex;
+  }
   if (cwd !== undefined) {
     if (typeof cwd !== "string" || !cwd.trim() || cwd.length > 1024 || UNSAFE_NAVIGATION_LINE.test(cwd))
       throw invalidArgument("cwd must be a non-empty single line of at most 1024 characters.");

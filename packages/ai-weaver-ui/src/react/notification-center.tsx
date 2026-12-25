@@ -127,11 +127,22 @@ export function resolveNotificationActionLabel(
   return tr("shared.notifications.actionOpen", "查看");
 }
 
+export type NotificationAccountRecord = Pick<HarnessAccountSummary, "id" | "isNative"> &
+  Partial<Pick<HarnessAccountSummary, "label" | "accountLabel">>;
+
+const RAW_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+function readableManagedAccountLabel(value: string | undefined): string | undefined {
+  const trimmed = value?.trim();
+  if (!trimmed || RAW_UUID_RE.test(trimmed)) return undefined;
+  return trimmed;
+}
+
 export function resolveNotificationCopy(
   item: NotificationCenterItem,
   locale?: string,
   nowMs = Date.now(),
-  accountsById?: ReadonlyMap<string, Pick<HarnessAccountSummary, "id" | "isNative">>,
+  accountsById?: ReadonlyMap<string, NotificationAccountRecord>,
 ): { title: string; body: string; badgeLabel: string } {
   if (item.category === "client-restart" && item.clientRestart) {
     const { displayName, targetId, currentVersion, targetVersion } = item.clientRestart;
@@ -168,7 +179,12 @@ export function resolveNotificationCopy(
       ? rawName && !isNativeHarnessAccountId(rawName)
         ? rawName
         : nativeHarnessAccountSlotLabel()
-      : q.displayName || q.scopeId;
+      : q.scope === "account"
+        ? readableManagedAccountLabel(rawName) ||
+          readableManagedAccountLabel(accountRecord?.label) ||
+          readableManagedAccountLabel(accountRecord?.accountLabel) ||
+          tr("shared.notifications.managedAccountFallback", "托管账号")
+        : rawName || q.scopeId;
     const scopeLabel = quotaScopeSourceBadge(q.scope).label;
     const windowPart = q.windowKey ? ` ${q.windowKey}` : "";
     if (q.state === "reset") {
@@ -306,7 +322,7 @@ export function NotificationCenterPanel({
   const toast = usePaperToast();
 
   const [snapshot, setSnapshot] = useState<NotificationCenterSnapshot>(EMPTY_NOTIFICATION_SNAPSHOT);
-  const [accountsById, setAccountsById] = useState<ReadonlyMap<string, Pick<HarnessAccountSummary, "id" | "isNative">>>(
+  const [accountsById, setAccountsById] = useState<ReadonlyMap<string, NotificationAccountRecord>>(
     () => new Map(),
   );
   const [loading, setLoading] = useState(Boolean(bridge));
@@ -350,7 +366,19 @@ export function NotificationCenterPanel({
       ]);
       if (seq !== seqRef.current) return;
       if (accountsRes.status === "fulfilled" && Array.isArray(accountsRes.value?.accounts)) {
-        setAccountsById(new Map(accountsRes.value.accounts.map((acc) => [acc.id, { id: acc.id, isNative: acc.isNative }])));
+        setAccountsById(
+          new Map(
+            accountsRes.value.accounts.map((acc) => [
+              acc.id,
+              {
+                id: acc.id,
+                isNative: acc.isNative,
+                ...(acc.label ? { label: acc.label } : {}),
+                ...(acc.accountLabel ? { accountLabel: acc.accountLabel } : {}),
+              },
+            ]),
+          ),
+        );
       }
       if (loadEpoch < eventEpochRef.current) {
         return;

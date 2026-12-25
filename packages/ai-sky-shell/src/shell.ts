@@ -495,7 +495,7 @@ export async function launchSkyShell(
       focusMainTerminal(terminalId);
     }
   };
-  const bindKeyboardShortcuts = (contents: Electron.WebContents) => {
+  const bindKeyboardShortcuts = (contents: Electron.WebContents, isWrittenView = false) => {
     if (standalone) return;
     contents.on("before-input-event", (event, input) => {
       if (input.type !== "keyDown") return;
@@ -506,6 +506,7 @@ export async function launchSkyShell(
       const terminalShortcut = (input.control && !input.meta && !input.alt && input.code === "Backquote") ||
         (process.platform === "darwin" && input.meta && !input.control && !input.alt && !input.shift && input.key.toLowerCase() === "j");
       if (!quickSwitch && !terminalShortcut) return;
+      if (quickSwitch && isWrittenView && contents.isFocused()) return;
       if (isBlockingModalActive()) return;
       event.preventDefault();
       if (input.isAutoRepeat || mainWindow.isDestroyed()) return;
@@ -542,7 +543,7 @@ export async function launchSkyShell(
     async bindView(view, url, id) {
       bindNativeContextMenu(view.webContents);
       staticProtocol.useSession(view.webContents.session.protocol);
-      bindKeyboardShortcuts(view.webContents);
+      bindKeyboardShortcuts(view.webContents, id === WRITTEN_VIEW_ID);
       forwardConsole(view.webContents, `view ${id ?? url.host}`, ["error"]);
       if (!id) return;
       const page = options.throne ? await pluginPage(options.throne, id) : undefined;
@@ -567,8 +568,8 @@ export async function launchSkyShell(
       bindWindowIpc(ipcMain, view.webContents, url, handlers);
       watchPage(view.webContents, { callerId: id, callerKind: "ui", windowKind: "embedded", expectedPluginVersion: page.version, webContentsId: contentsId });
     },
-    createView: ({ preloadPath: viewPreload, partition, official }) =>
-      new WebContentsView({
+    createView: ({ preloadPath: viewPreload, partition, official }) => {
+      const view = new WebContentsView({
         webPreferences: {
           preload: viewPreload,
           partition,
@@ -578,7 +579,9 @@ export async function launchSkyShell(
           sandbox: true,
           spellcheck: false,
         },
-      }),
+      });
+      return view;
+    },
   });
 
   const sendToPage = (contentsId: number, topic: string, payload: unknown) => {

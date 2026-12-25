@@ -4,7 +4,10 @@ import {
   createTerminalPanelResizeRegistry,
   createTerminalResizeSync,
   fitXtermLocal,
+  isMacShortcutPlatform,
+  isTerminalWorkbenchQuickSwitchShortcut,
   matchTerminalHostShortcut,
+  matchWorkbenchQuickSwitchDigit,
   shouldFocusEmbeddedTerminal,
   type FittableXtermTarget,
   type TerminalResizeRequest,
@@ -301,5 +304,43 @@ describe("#9 EmbeddedTerminalView PTY resize sync", () => {
     assert.equal(shouldFocusEmbeddedTerminal(true, false), false);
     assert.equal(shouldFocusEmbeddedTerminal(false, true), false);
     assert.equal(shouldFocusEmbeddedTerminal(false, false), false);
+  });
+
+  it("UX-CMD-DIGIT: matches primary-mod+Digit1..9 cleanly across platforms and rejects Shift/Alt/IME/Digit0/keyup", () => {
+    const mkKey = (patch: Partial<Parameters<typeof isTerminalWorkbenchQuickSwitchShortcut>[0]> = {}) => ({
+      type: "keydown",
+      code: "Digit1",
+      metaKey: false,
+      ctrlKey: false,
+      altKey: false,
+      shiftKey: false,
+      isComposing: false,
+      keyCode: 49,
+      ...patch,
+    });
+
+    assert.equal(isMacShortcutPlatform("MacIntel"), true);
+    assert.equal(isMacShortcutPlatform("Win32"), false);
+    assert.equal(isMacShortcutPlatform("Linux x86_64"), false);
+
+    for (let n = 1; n <= 9; n += 1) {
+      assert.equal(matchWorkbenchQuickSwitchDigit(mkKey({ metaKey: true, code: `Digit${n}` }), "MacIntel"), n);
+      assert.equal(matchWorkbenchQuickSwitchDigit(mkKey({ ctrlKey: true, code: `Digit${n}` }), "Linux x86_64"), n);
+      assert.equal(isTerminalWorkbenchQuickSwitchShortcut(mkKey({ ctrlKey: true, code: `Digit${n}` }), "Win32"), true);
+    }
+
+    for (const ignored of [
+      mkKey({ metaKey: true, shiftKey: true }),
+      mkKey({ metaKey: true, altKey: true }),
+      mkKey({ ctrlKey: true }),
+      mkKey({ metaKey: true, ctrlKey: true }),
+      mkKey({ metaKey: true, code: "Digit0" }),
+      mkKey({ metaKey: true, isComposing: true }),
+      mkKey({ metaKey: true, keyCode: 229 }),
+      mkKey({ type: "keyup", metaKey: true }),
+    ]) {
+      assert.equal(isTerminalWorkbenchQuickSwitchShortcut(ignored, "MacIntel"), false);
+    }
+    assert.equal(isTerminalWorkbenchQuickSwitchShortcut(mkKey({ metaKey: true }), "Win32"), false);
   });
 });

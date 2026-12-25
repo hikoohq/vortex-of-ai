@@ -637,3 +637,9 @@ export function matchTerminalHostShortcut(
 export function shouldFocusEmbeddedTerminal(visible: boolean, focused: boolean): boolean {
   return visible && focused;
 }
+
+export {
+  isMacShortcutPlatform,
+  isTerminalWorkbenchQuickSwitchShortcut,
+  matchWorkbenchQuickSwitchDigit,
+} from "../quick-switch-shortcut.js";

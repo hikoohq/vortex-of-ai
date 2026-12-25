@@ -531,7 +531,15 @@ export class OpenResources {
         const status = stale.get(target.targetId);
         return { ...target, stale: status?.stale, currentVersion: status?.connectedAdapterVersion, targetVersion: status?.adapterVersion };
       });
-    }, snapshot => services.notificationsChanged?.(snapshot));
+    }, snapshot => services.notificationsChanged?.(snapshot), async scopeId => {
+      const account = await this.harnessAccounts.findRecord(scopeId);
+      if (!account) return;
+      const { resources } = await this.catalog.read(["harness"]);
+      return {
+        displayName: account.label?.trim() || account.accountLabel?.trim(),
+        harnessId: primaryNativeHarness(account.targetId, resources)?.id,
+      };
+    });
     this.hostMcp = {
       "hostMcp.status": () => services.hostMcpStatus?.() ?? { items: [] },
       "hostMcp.builtin.list": () => services.listBuiltinMcp?.() ?? { items: [] },

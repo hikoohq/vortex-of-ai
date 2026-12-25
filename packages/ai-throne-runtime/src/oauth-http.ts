@@ -46,12 +46,14 @@ const request = (url: URL) => url.protocol === "https:" ? httpsRequest : httpReq
 const transportFailure = () => unavailable("OAuth request failed.");
 
 function send(url: URL, options: Options, signal: AbortSignal, tunnel?: Socket) {
-  const headers = { ...options.headers, ...(options.body === undefined ? {} : {
+  const headers: Record<string, string> = { ...options.headers, ...(options.body === undefined ? {} : {
     "Content-Length": String(Buffer.byteLength(options.body)),
   }) };
+  if (tunnel && !Object.keys(headers).some(name => name.toLowerCase() === "host")) headers.Host = url.host;
   return new Promise<{ status: number; body: string }>((resolve, reject) => {
     // agent:false creates a new agent, which would ignore a per-request createConnection.
-    const connection = tunnel ? { createConnection: () => tunnel } : { agent: false as const };
+    const connection = tunnel ? { createConnection: () => tunnel, defaultPort: url.protocol === "https:" ? 443 : 80 }
+      : { agent: false as const };
     const requestOptions: RequestOptions = {
       ...connection, headers, method: options.method ?? "GET", signal, rejectUnauthorized: true,
     };
