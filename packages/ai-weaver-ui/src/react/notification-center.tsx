@@ -11,7 +11,7 @@ import {
   type NotificationCenterSnapshot,
   type ShellNavigatePayload,
 } from "@hikoo-core/ai-law-contracts";
-import { i18n, tr } from "../i18n.js";
+import { tr } from "../i18n.js";
 import { nativeHarnessAccountSlotLabel } from "./account-display.js";
 import { useUiBridge, useUiEvent, useUiLocale } from "./bridge.js";
 import { Button, EmptyState, StatusBadge } from "./controls.js";
@@ -128,7 +128,7 @@ export function resolveNotificationActionLabel(
 }
 
 export type NotificationAccountRecord = Pick<HarnessAccountSummary, "id" | "isNative"> &
-  Partial<Pick<HarnessAccountSummary, "label" | "accountLabel" | "targetId">>;
+  Partial<Pick<HarnessAccountSummary, "label" | "accountLabel">>;
 
 const RAW_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -136,11 +136,6 @@ function readableManagedAccountLabel(value: string | undefined): string | undefi
   const trimmed = value?.trim();
   if (!trimmed || RAW_UUID_RE.test(trimmed)) return undefined;
   return trimmed;
-}
-
-function managedAccountFallbackLabel(locale?: string): string {
-  const active = (locale?.trim() || i18n.get() || "zh-CN").toLowerCase();
-  return active.startsWith("zh") ? "托管账号" : "Managed account";
 }
 
 export function resolveNotificationCopy(
@@ -188,7 +183,7 @@ export function resolveNotificationCopy(
         ? readableManagedAccountLabel(rawName) ||
           readableManagedAccountLabel(accountRecord?.label) ||
           readableManagedAccountLabel(accountRecord?.accountLabel) ||
-          managedAccountFallbackLabel(locale)
+          tr("shared.notifications.managedAccountFallback", "托管账号")
         : rawName || q.scopeId;
     const scopeLabel = quotaScopeSourceBadge(q.scope).label;
     const windowPart = q.windowKey ? ` ${q.windowKey}` : "";
@@ -380,7 +375,6 @@ export function NotificationCenterPanel({
                 isNative: acc.isNative,
                 ...(acc.label ? { label: acc.label } : {}),
                 ...(acc.accountLabel ? { accountLabel: acc.accountLabel } : {}),
-                ...(acc.targetId ? { targetId: acc.targetId } : {}),
               },
             ]),
           ),

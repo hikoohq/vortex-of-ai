@@ -5,6 +5,7 @@ import {
   XTERM_MIN_COLS,
   XTERM_MIN_ROWS,
   fitXtermLocal,
+  isTerminalWorkbenchQuickSwitchShortcut,
   matchTerminalHostShortcut,
   type TerminalHostShortcutAction,
   type TerminalResizeDims,
@@ -15,30 +16,17 @@ import {
   clampTerminalFontSize,
 } from "./terminal-themes.js";
 
-export { XTERM_MIN_COLS, XTERM_MIN_ROWS, fitXtermLocal, matchTerminalHostShortcut };
+export {
+  XTERM_MIN_COLS,
+  XTERM_MIN_ROWS,
+  fitXtermLocal,
+  isTerminalWorkbenchQuickSwitchShortcut,
+  matchTerminalHostShortcut,
+};
 export type { TerminalHostShortcutAction };
 export type XtermDimensions = TerminalResizeDims;
 export const XTERM_FIT_DEBOUNCE_MS = 65;
 export const XTERM_RESIZE_SETTLE_MS = 280;
-
-const QUICK_SWITCH_DIGIT_CODE_RE = /^Digit[1-9]$/;
-
-export function isTerminalWorkbenchQuickSwitchShortcut(
-  event: Pick<KeyboardEvent, "type" | "metaKey" | "ctrlKey" | "altKey" | "shiftKey" | "code"> & {
-    isComposing?: boolean;
-  },
-  platform?: string,
-): boolean {
-  if (event.type !== "keydown" || event.isComposing) return false;
-  if (event.altKey || event.shiftKey) return false;
-  if (!QUICK_SWITCH_DIGIT_CODE_RE.test(event.code)) return false;
-  const resolvedPlatform =
-    platform ??
-    (typeof navigator !== "undefined" ? navigator.platform : undefined) ??
-    (typeof process !== "undefined" ? process.platform : "");
-  const isMac = /mac|darwin/i.test(resolvedPlatform);
-  return isMac ? event.metaKey && !event.ctrlKey : event.ctrlKey && !event.metaKey;
-}
 
 export interface MountedXterm {
   term: Terminal;

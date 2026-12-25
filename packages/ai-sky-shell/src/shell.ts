@@ -455,7 +455,7 @@ export async function launchSkyShell(
       const terminalShortcut = (input.control && !input.meta && !input.alt && input.code === "Backquote") ||
         (process.platform === "darwin" && input.meta && !input.control && !input.alt && !input.shift && input.key.toLowerCase() === "j");
       const primaryModifier = process.platform === "darwin" ? input.meta && !input.control : input.control && !input.meta;
-      const quickSwitch = primaryModifier && !input.alt && !input.shift && /^Digit([1-9])$/.exec(input.code);
+      const quickSwitch = !input.isComposing && primaryModifier && !input.alt && !input.shift && /^Digit([1-9])$/.exec(input.code);
       if (!terminalShortcut && !quickSwitch) return;
       if (quickSwitch && isWrittenView && contents.isFocused()) return;
       if (isBlockingModalActive()) return;

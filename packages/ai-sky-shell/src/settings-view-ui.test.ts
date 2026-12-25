@@ -1145,19 +1145,19 @@ describe("SettingsView 5-tab categorization & deep-link compatibility", () => {
       const [l1, l2] = [relLum(c1), relLum(c2)].sort((a, b) => b - a);
       return (l1 + 0.05) / (l2 + 0.05);
     };
-    const bgMatches = [...themeCss.matchAll(/--sp-primary-bg:\s*linear-gradient\((#[0-9a-fA-F]{6}),\s*(#[0-9a-fA-F]{6})\)/g)];
-    const inkMatches = [...themeCss.matchAll(/--sp-primary-ink:\s*(#[0-9a-fA-F]{6})/g)];
+    const bgMatches = [...themeCss.matchAll(/--sp-primary-bg:\s*([^;]+);/g)];
+    const inkMatches = [...themeCss.matchAll(/--sp-primary-ink:\s*(#[0-9a-fA-F]{6})\b/g)];
     assert.ok(bgMatches.length >= 2 && inkMatches.length >= 2, "expected day and night --sp-primary-bg and --sp-primary-ink tokens");
     for (let idx = 0; idx < 2; idx += 1) {
-      const top = parseHex(bgMatches[idx]![1]!);
-      const bot = parseHex(bgMatches[idx]![2]!);
-      const mid: [number, number, number] = [
-        Math.round((top[0] + bot[0]) / 2),
-        Math.round((top[1] + bot[1]) / 2),
-        Math.round((top[2] + bot[2]) / 2),
+      const hexStops = [...bgMatches[idx]![1]!.matchAll(/#[0-9a-fA-F]{6}\b/g)].map((m) => parseHex(m[0]));
+      assert.ok(hexStops.length >= 1, `theme[${idx}] --sp-primary-bg must declare at least one hex color stop`);
+      const avg: [number, number, number] = [
+        Math.round(hexStops.reduce((sum, c) => sum + c[0], 0) / hexStops.length),
+        Math.round(hexStops.reduce((sum, c) => sum + c[1], 0) / hexStops.length),
+        Math.round(hexStops.reduce((sum, c) => sum + c[2], 0) / hexStops.length),
       ];
       const ink = parseHex(inkMatches[idx]![1]!);
-      assert.ok(contrast(mid, ink) >= 4.5, `theme[${idx}] --sp-primary-bg midpoint vs --sp-primary-ink must meet AA 4.5:1`);
+      assert.ok(contrast(avg, ink) >= 4.5, `theme[${idx}] --sp-primary-bg vs --sp-primary-ink must meet AA 4.5:1`);
     }
     assert.equal(/transition\s*:\s*all\b/i.test(targetCss), false, "Settings/Credentials CSS must contain zero transition: all");
     const withUnrelatedTail = `${stylesCss}\n.unrelated-tail-demo { color: #ff00aa; }`;

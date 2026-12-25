@@ -191,7 +191,7 @@ test("the main process forwards quick switch from other bookmarks and leaves foc
   const host = f.bridge(window);
   const emitted = () => window.webContents.sent.filter(([, topic]) => topic === "shell.navigate");
   const shortcut = { type: "keyDown", code: "Digit4", key: "4", meta: process.platform === "darwin",
-    control: process.platform !== "darwin", alt: false, shift: false, isAutoRepeat: false };
+    control: process.platform !== "darwin", alt: false, shift: false, isAutoRepeat: false, isComposing: false };
   const press = (contents: typeof window.webContents, patch: Partial<typeof shortcut> = {}) => {
     const preventDefault = t.mock.fn();
     contents.emit("before-input-event", { preventDefault }, { ...shortcut, ...patch });
@@ -206,6 +206,9 @@ test("the main process forwards quick switch from other bookmarks and leaves foc
   pathContents.focus();
   assert.equal(press(pathContents, { code: "Digit9", key: "9" }), 1);
   assert.equal(press(pathContents, { isAutoRepeat: true }), 1);
+  const beforeComposition = emitted();
+  assert.equal(press(pathContents, { isComposing: true }), 0);
+  assert.deepEqual(emitted(), beforeComposition);
   for (const patch of [{ code: "Numpad4" }, { code: "Digit0" }, { alt: true }, { shift: true }, { meta: true, control: true }, { type: "keyUp" }]) {
     assert.equal(press(pathContents, patch), 0);
   }
