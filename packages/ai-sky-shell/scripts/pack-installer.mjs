@@ -154,12 +154,18 @@ export function renderLinuxInstallScript(template, meta) {
   return lines.join("\n");
 }
 
+const signingEnvironment = /^(?:HIKOO_RELEASE_|HIKOO_PLATFORM_|HIKOO_(?:RELEASES_TOKEN|ORG_READ_TOKEN|INTERNAL_SECRET|WIN_SIGN_COMMAND)$|MACOS_|APPLE_|WIN_CSC_|CSC_|(?:GH|GITHUB)_TOKEN$)/i;
+
+export function installerToolEnv(overrides = {}) {
+  return Object.fromEntries(Object.entries({ ...process.env, ...overrides }).filter(([name]) => !signingEnvironment.test(name)));
+}
+
 function hasCommand(cmd) {
-  const probe = spawnSync(process.platform === "win32" ? "where" : "which", [cmd], { stdio: "ignore" });
+  const probe = spawnSync(process.platform === "win32" ? "where" : "which", [cmd], { stdio: "ignore", env: installerToolEnv() });
   return probe.status === 0;
 }
 
-function run(command, args, env = process.env) {
+function run(command, args, env = installerToolEnv()) {
   const result = spawnSync(command, args, { stdio: "inherit", env });
   if (result.error) throw result.error;
   if (result.status !== 0) throw Error(`${command} failed (${result.status ?? result.signal}).`);
@@ -188,7 +194,7 @@ async function signWindowsBinary(filePath, tempDir, { wantWinSign, timestampUrl 
       `if ($status -ne 'Valid') { throw "Invalid Authenticode status: $status" }`]);
   };
   if (customCmd) {
-    run(customCmd, [filePath]);
+    run(customCmd, [filePath], process.env);
     verifyAuthenticode();
     return;
   }
@@ -210,7 +216,7 @@ async function signWindowsBinary(filePath, tempDir, { wantWinSign, timestampUrl 
       if (cscPass) signArgs.push("/p", cscPass);
     }
     signArgs.push(filePath);
-    run(signtool, signArgs);
+    run(signtool, signArgs, process.env);
     verifyAuthenticode();
   } finally {
     if (cleanupPfx && pfxPath) await rm(pfxPath, { force: true });
@@ -340,7 +346,7 @@ async function buildLinuxAppImage(appSource, outputFile, stage, meta, iconPath) 
   const appDir = join(stage, `${meta.appName}.AppDir`);
   await stageLinuxAppImage(appSource, appDir, meta, iconPath);
   const appImageArch = meta.arch === "arm64" ? "aarch64" : "x86_64";
-  run("appimagetool", [appDir, outputFile], { ...process.env, ARCH: appImageArch });
+  run("appimagetool", [appDir, outputFile], installerToolEnv({ ARCH: appImageArch }));
   await chmod(outputFile, 0o755);
 }
 
@@ -420,10 +426,8 @@ async function main() {
             tarMembers.push("icon.png");
           }
           artifact = `${basename(input)}-installer.tar.gz`;
-          run("tar", ["--no-xattrs", "-czf", join(stage, artifact), "-C", tarStage, ...tarMembers], {
-            ...process.env,
-            COPYFILE_DISABLE: "1",
-          });
+          run("tar", ["--no-xattrs", "-czf", join(stage, artifact), "-C", tarStage, ...tarMembers],
+            installerToolEnv({ COPYFILE_DISABLE: "1" }));
         } else if (fmt === "deb") {
           if (!hasCommand("dpkg-deb")) throw Error("Linux .deb packaging requires dpkg-deb.");
           artifact = `${basename(input)}.deb`;

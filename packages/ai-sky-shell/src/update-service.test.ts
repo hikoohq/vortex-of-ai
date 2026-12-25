@@ -860,13 +860,27 @@ test("Windows update checks Authenticode and only accepts NotSigned with verifie
     }));
   });
 
-  const cases = [
+  const cases: {
+    title: string;
+    status: string;
+    accepted: boolean;
+    requireWindowsAuthenticode?: boolean;
+    withoutKey?: boolean;
+    invalidSignature?: boolean;
+    publicKeyProblem?: "missing" | "invalid";
+  }[] = [
     { title: "signed update on an unsigned baseline", status: "Valid", accepted: true },
     { title: "signed update on a signed baseline", status: "Valid", requireWindowsAuthenticode: true, accepted: true },
     { title: "unsigned update with verified Ed25519", status: "NotSigned", accepted: true },
     { title: "unsigned update without Ed25519", status: "NotSigned", withoutKey: true, accepted: false },
     { title: "unsigned update with invalid Ed25519", status: "NotSigned", invalidSignature: true, accepted: false },
     { title: "unsigned update would downgrade signed baseline", status: "NotSigned", requireWindowsAuthenticode: true, accepted: false },
+    ...[false, true].flatMap(requireWindowsAuthenticode =>
+      (["missing", "invalid"] as const).map(publicKeyProblem => ({
+        title: "native Valid with a " + publicKeyProblem + " public key on " +
+          (requireWindowsAuthenticode ? "signed" : "unsigned") + " baseline",
+        status: "Valid", requireWindowsAuthenticode, publicKeyProblem, accepted: false,
+      }))),
     ...["HashMismatch", "NotTrusted", "Incompatible", "UnknownError", "", "command failed"].flatMap(status =>
       [false, true].map(requireWindowsAuthenticode => ({
         title: (status || "empty status") + " on " + (requireWindowsAuthenticode ? "signed" : "unsigned") + " baseline",
@@ -886,7 +900,10 @@ test("Windows update checks Authenticode and only accepts NotSigned with verifie
       const svc = new DesktopUpdateService({
         ...options, platform: "win32", arch: "x64",
         downloadsDir: join(options.downloadsDir, fixture.title),
-        releasePublicKeyPem: fixture.withoutKey ? undefined : pem,
+        releasePublicKeyPem: fixture.publicKeyProblem === "invalid" ? "invalid fixture public key"
+          : fixture.withoutKey || fixture.publicKeyProblem === "missing" ? undefined : pem,
+        // Packaged builds require the release signature even without a usable public key.
+        requireSignature: fixture.publicKeyProblem ? true : undefined,
         requireWindowsAuthenticode: fixture.requireWindowsAuthenticode,
         verifyNativeSignature: true,
         verifyOsSignature: (path, platform, allowUnsigned) => verifyNativeInstallerSignature(path, platform, allowUnsigned, run),
@@ -897,10 +914,11 @@ test("Windows update checks Authenticode and only accepts NotSigned with verifie
         assert.equal(state.downloadState, "verified");
         assert.deepEqual(await readFile(state.downloadedPath!), payload);
       } else {
-        await assert.rejects(svc.downloadVerifiedUpdate(), fixture.invalidSignature ? /Ed25519/ : /OS code-signature/);
+        await assert.rejects(svc.downloadVerifiedUpdate(), fixture.invalidSignature || fixture.publicKeyProblem
+          ? /Ed25519/ : /OS code-signature/);
         assert.equal(svc.getState().downloadedPath, undefined);
       }
-      assert.equal(run.mock.callCount(), fixture.invalidSignature ? 0 : 1);
+      assert.equal(run.mock.callCount(), fixture.invalidSignature || fixture.publicKeyProblem ? 0 : 1);
     });
   }
 });

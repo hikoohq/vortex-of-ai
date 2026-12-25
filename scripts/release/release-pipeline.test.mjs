@@ -565,6 +565,12 @@ test("allow_unsigned_windows strictly keeps macOS and metadata signing mandatory
   }
 });
 
+test("preflight rejects combining both unsigned policies in a dry run", () => {
+  assert.throws(() => checkPreflight({ pins, desktopVersion, env: {
+    ...manual, ...signingEnv, DRY_RUN: "true", ALLOW_UNSIGNED_DRY_RUN: "true", ALLOW_UNSIGNED_WINDOWS: "true",
+  } }), /ALLOW_UNSIGNED_DRY_RUN.*ALLOW_UNSIGNED_WINDOWS/);
+});
+
 test("Windows signing credentials must be paired and take precedence over allow_unsigned_windows", () => {
   const env = { ...manual, ...signingEnv, ALLOW_UNSIGNED_WINDOWS: "true", ALLOW_UNSIGNED_PUBLISH: "true" };
   for (const key of ["HAS_WIN_CSC_LINK", "HAS_WIN_CSC_KEY_PASSWORD"]) {

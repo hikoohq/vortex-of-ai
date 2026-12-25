@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import {
-  closeSync, constants, fstatSync, ftruncateSync, lstatSync, mkdirSync, openSync, realpathSync, renameSync, unlinkSync, writeFileSync,
+  closeSync, constants, fstatSync, fsyncSync, ftruncateSync, linkSync, lstatSync, mkdirSync, openSync, realpathSync, renameSync,
+  unlinkSync, writeFileSync,
   type BigIntStats,
 } from "node:fs";
 import { open, type FileHandle } from "node:fs/promises";
@@ -52,6 +53,8 @@ function regularFile(path: string) {
   if (info && !info.isFile()) throw forbidden("Market intake file must be a regular file, not a symlink or directory.");
   return info;
 }
+
+const unexpectedDestination = () => forbidden("Unexpected file appeared at the market intake response destination.");
 
 export async function resolveAnchoredIntakeTarget(
   home: string | undefined, rawPath: unknown, forWrite: boolean,
@@ -144,19 +147,18 @@ export async function writeConfinedResponseFile(
   if (!isSingleSegment(target.fileName) || join(target.dir, target.fileName) !== target.filePath) {
     throw forbidden("Market intake response file name must be a single path segment.");
   }
-  target.verifyDirAnchor();
   if (hooks.beforePublish) await hooks.beforePublish();
 
   // Keep the session checks and publication in the same event-loop turn.
   target.verifyDirAnchor();
   assertSessionStillValid();
   const tmpPath = join(target.dir, ".market-resp-" + randomUUID() + ".tmp");
-  const fd = openSync(tmpPath, constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY | noFollow, 0o600);
+  const tmpFd = openSync(tmpPath, constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY | noFollow, 0o600);
   let stagedFile: BigIntStats | undefined;
-  let closed = false;
+  let hasTemporaryName = true;
   try {
-    stagedFile = fstatSync(fd, { bigint: true });
-    writeFileSync(fd, data);
+    stagedFile = fstatSync(tmpFd, { bigint: true });
+    writeFileSync(tmpFd, data);
     assertSessionStillValid();
     target.verifyDirAnchor();
     const staged = entry(tmpPath);
@@ -164,20 +166,32 @@ export async function writeConfinedResponseFile(
       throw forbidden("Market intake temporary response file identity changed.");
     }
     if (regularFile(target.filePath) && !target.allowOverwrite) {
-      throw forbidden("Unexpected file appeared at the market intake response destination.");
+      throw unexpectedDestination();
     }
-    closeSync(fd);
-    closed = true;
-    renameSync(tmpPath, target.filePath);
-  } catch (error) {
-    try {
-      const staged = entry(tmpPath);
-      if (staged && staged.dev === stagedFile?.dev && staged.ino === stagedFile.ino) unlinkSync(tmpPath);
-      else if (!closed) ftruncateSync(fd, 0);
-    } finally {
-      if (!closed) closeSync(fd);
+    if (!target.allowOverwrite && process.platform !== "win32") {
+      try {
+        linkSync(tmpPath, target.filePath);
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === "EEXIST") throw unexpectedDestination();
+        throw error;
+      }
+    } else {
+      renameSync(tmpPath, target.filePath);
+      hasTemporaryName = false;
     }
-    throw error;
+  } catch (primaryError) {
+    try { ftruncateSync(tmpFd, 0); } catch {}
+    try { fsyncSync(tmpFd); } catch {}
+    throw primaryError;
+  } finally {
+    try { closeSync(tmpFd); } catch {}
+    if (hasTemporaryName) {
+      try {
+        target.verifyDirAnchor();
+        const staged = entry(tmpPath);
+        if (staged?.isFile() && staged.dev === stagedFile?.dev && staged.ino === stagedFile.ino) unlinkSync(tmpPath);
+      } catch {}
+    }
   }
   return { written: data.length, dev: stagedFile.dev, ino: stagedFile.ino, sha256: createHash("sha256").update(data).digest("hex") };
 }

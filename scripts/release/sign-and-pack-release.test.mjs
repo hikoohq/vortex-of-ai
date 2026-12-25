@@ -61,10 +61,16 @@ test("unsigned stage signs each plugin and injects the same verified bytes into 
 import assert from "node:assert/strict";
 import childProcess from "node:child_process";
 import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import fs from "node:fs/promises";
 import { syncBuiltinESMExports } from "node:module";
 import { basename, join } from "node:path";
 
 const { execFileSync, spawnSync } = childProcess;
+const { writeFile } = fs;
+fs.writeFile = (path, ...args) => {
+  assert.notEqual(path, join(process.env.RUNNER_TEMP, "release-key.pem"), "signer must not write a release key file");
+  return writeFile(path, ...args);
+};
 childProcess.execFileSync = (command, args, options) => {
   if (args.includes("pack:desktop")) {
     const option = name => args[args.indexOf(name) + 1];
@@ -89,8 +95,11 @@ childProcess.spawnSync = (command, args, options) => {
     const root = args.at(-2);
     // Only the native dpkg tool is substituted. The actual Node installer builds this directory.
     assert.ok(existsSync(join(root, "DEBIAN", "control")));
-    assert.ok(!existsSync(join(process.env.RUNNER_TEMP, "release-key.pem")));
+    assert.equal(existsSync(join(process.env.RUNNER_TEMP, "release-key.pem")), process.env.FIXTURE_PRESET_RELEASE_KEY === "1");
     assert.equal(process.env.HIKOO_RELEASE_PRIVATE_KEY_PEM, undefined);
+    for (const name of ["MACOS_CERTIFICATE_P12", "HIKOO_RELEASE_APP_PRIVATE_KEY"]) {
+      assert.ok(!Object.hasOwn(options.env, name), command + " must not receive " + name);
+    }
     writeFileSync(args.at(-1), readFileSync(join(root, "DEBIAN", "control")));
     return { status: 0 };
   }
@@ -131,20 +140,23 @@ syncBuiltinESMExports();
   const wrongFile = join(root, "wrong public.pem");
   await writeFile(publicFile, pem);
   await writeFile(wrongFile, generateKeyPairSync("ed25519").publicKey.export({ type: "spki", format: "pem" }));
-  const signEnv = { ...env, HIKOO_RELEASE_PRIVATE_KEY_PEM: privateKey.export({ type: "pkcs8", format: "pem" }) };
-  const sign = pub => spawnSync(process.execPath, [signer, "--stage", downloaded, "--out", shipped, "--pub", pub],
-    { env: signEnv, encoding: "utf8" });
+  const privatePem = privateKey.export({ type: "pkcs8", format: "pem" });
+  const signEnv = { ...env, HIKOO_RELEASE_PRIVATE_KEY_PEM: privatePem,
+    MACOS_CERTIFICATE_P12: "fixture", HIKOO_RELEASE_APP_PRIVATE_KEY: "fixture" };
+  const keyPath = join(runnerTemp, "release-key.pem");
+  const sign = (out, credentials, ...args) => spawnSync(process.execPath, [signer, "--stage", downloaded, "--out", out, ...args],
+    { env: credentials, encoding: "utf8" });
 
-  const wrong = sign(wrongFile);
+  const wrong = sign(shipped, signEnv, "--pub", wrongFile);
   assert.equal(wrong.status, 1, wrong.stderr);
   assert.match(wrong.stderr, /matching Ed25519 keypair/);
   await assert.rejects(stat(shipped), { code: "ENOENT" });
-  await assert.rejects(stat(join(runnerTemp, "release-key.pem")), { code: "ENOENT" });
+  await assert.rejects(stat(keyPath), { code: "ENOENT" });
 
-  const signed = sign(publicFile);
+  const signed = sign(shipped, signEnv, "--pub", publicFile);
   assert.ifError(signed.error);
   assert.equal(signed.status, 0, signed.stderr);
-  await assert.rejects(stat(join(runnerTemp, "release-key.pem")), { code: "ENOENT" });
+  await assert.rejects(stat(keyPath), { code: "ENOENT" });
   const sharedSignature = new Map();
   for (const app of APPS) {
     const release = join(shipped, app.appCode);
@@ -174,6 +186,19 @@ syncBuiltinESMExports();
     assert.deepEqual(manifest.plugins.map(({ pluginId }) => pluginId), unsigned.apps.find(item => item.appCode === app.appCode).pluginIds);
     t.diagnostic(app.appCode + ": Ed25519 verified, publication checksums verified, ASAR bytes unchanged");
   }
+
+  const ephemeralOut = join(root, "ephemeral");
+  const ephemeral = sign(ephemeralOut, env, "--ephemeral-key");
+  assert.equal(ephemeral.status, 0, ephemeral.stderr);
+  await verifyReleaseDir(join(ephemeralOut, "desktop-main"), { requireChecksums: true });
+  await assert.rejects(stat(keyPath), { code: "ENOENT" });
+
+  const presetOut = join(root, "preset");
+  await writeFile(keyPath, privatePem, { flag: "wx", mode: 0o600 });
+  const preset = sign(presetOut, { ...env, FIXTURE_PRESET_RELEASE_KEY: "1" }, "--pub", publicFile);
+  assert.equal(preset.status, 0, preset.stderr);
+  await verifyReleaseDir(join(presetOut, "desktop-main"), { requireChecksums: true });
+  assert.ok((await readFile(keyPath, "utf8")) === privatePem, "the caller's preset release key stays intact");
 });
 
 test("native plugin payload is deterministically repacked as USTAR with executable mode preserved", async t => {

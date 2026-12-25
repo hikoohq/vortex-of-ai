@@ -174,6 +174,9 @@ export function checkPreflight({ pins, desktopVersion, env = process.env }) {
   const isSameRepo = releaseRepo.toLowerCase() === env.GITHUB_REPOSITORY?.toLowerCase();
   if (appsMode === "main-only" && !dryRun) throw new Error("apps=main-only is only allowed when dry_run=true.");
   const allowUnsignedWindows = manual && env.ALLOW_UNSIGNED_WINDOWS === "true";
+  if (dryRun && allowUnsignedWindows && env.ALLOW_UNSIGNED_DRY_RUN === "true") {
+    throw new Error("ALLOW_UNSIGNED_DRY_RUN and ALLOW_UNSIGNED_WINDOWS cannot both be true when dry_run=true.");
+  }
   const unsignedBuild = manual && !allowUnsignedWindows &&
     (dryRun ? env.ALLOW_UNSIGNED_DRY_RUN === "true" : env.ALLOW_UNSIGNED_PUBLISH === "true");
   const unsignedDryRun = dryRun && unsignedBuild;

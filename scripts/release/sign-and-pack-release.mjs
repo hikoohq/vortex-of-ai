@@ -8,11 +8,13 @@ import { pipeline } from "node:stream/promises";
 import { fileURLToPath } from "node:url";
 import { parseArgs, promisify } from "node:util";
 import { createGzip } from "node:zlib";
+import { installerToolEnv } from "../../packages/ai-sky-shell/scripts/pack-installer.mjs";
 import { APPS, artifactFormat, assertSingleSpkiPublicKeyPem, assertUniqueAssetNames, isStrictSemver,
   normalizeArtifactFilename, RELEASE_TARGETS } from "./release-catalog.mjs";
 
 const shellScripts = fileURLToPath(new URL("../../packages/ai-sky-shell/scripts/", import.meta.url));
-const run = promisify(execFile);
+const exec = promisify(execFile);
+const run = (command, args, { env = installerToolEnv(), ...options } = {}) => exec(command, args, { ...options, env });
 const codeSign = "/usr/bin/codesign";
 const pluginSuffixes = ["", ".sha256", ".signature.json"];
 const readJson = async path => JSON.parse(await readFile(path, "utf8"));
@@ -251,13 +253,11 @@ async function writeAppRelease({ stage, stageRoot, app, staging, output, pem, fi
         dmg: true, zip: true, identity: macIdentity, notarize: Boolean(macIdentity), notaryProfile,
       });
     } else {
-      const env = { ...process.env };
+      const env = installerToolEnv();
       // The stage flag, not incidental runner configuration, determines whether installers are signed.
-      delete env.HIKOO_WIN_SIGN_COMMAND;
-      delete env.WIN_CSC_SHA1;
-      if (!windowsSigned) {
-        delete env.WIN_CSC_LINK;
-        delete env.WIN_CSC_KEY_PASSWORD;
+      if (windowsSigned) {
+        env.WIN_CSC_LINK = process.env.WIN_CSC_LINK;
+        env.WIN_CSC_KEY_PASSWORD = process.env.WIN_CSC_KEY_PASSWORD;
       }
       const { stdout, stderr } = await run(process.execPath, [
         join(shellScripts, "pack-installer.mjs"), "--input", desktop, "--out", desktopOut,
@@ -334,25 +334,22 @@ async function main() {
 
     let pem = values.pub ? await readFile(values.pub, "utf8") : process.env.HIKOO_RELEASE_PUBLIC_KEY_PEM;
     let fingerprint;
-    try {
+    {
+      let ephemeralKey;
       if (values["ephemeral-key"]) {
         if (pem || privatePem) throw new Error("--ephemeral-key cannot be combined with publisher credentials.");
         const pair = generateKeyPairSync("ed25519");
         pem = pair.publicKey.export({ type: "spki", format: "pem" });
-        await writeFile(keyPath, pair.privateKey.export({ type: "pkcs8", format: "pem" }), { flag: "wx", mode: 0o600 });
-      } else if (privatePem) {
-        await writeFile(keyPath, privatePem, { flag: "wx", mode: 0o600 });
-        privatePem = undefined;
+        ephemeralKey = pair.privateKey;
       }
       const publicKey = assertSingleSpkiPublicKeyPem(pem);
-      const privateKey = createPrivateKey(await readFile(await checkedPath(keyPath, "file")));
+      const privateKey = ephemeralKey ?? createPrivateKey(privatePem || await readFile(await checkedPath(keyPath, "file")));
+      privatePem = undefined;
       if (privateKey.asymmetricKeyType !== "ed25519" || !createPublicKey(privateKey).equals(publicKey)) {
         throw new Error("Release signing requires a matching Ed25519 keypair.");
       }
       fingerprint = sha256(publicKey.export({ type: "spki", format: "der" })).slice(0, 16);
       await signPlugins(stageRoot, staging, stage.plugins, { privateKey, publicKey }, macIdentity);
-    } finally {
-      await rm(keyPath, { force: true });
     }
 
     for (const app of stage.apps) {
@@ -362,7 +359,6 @@ async function main() {
     await rename(temporaryOutput, output);
     console.log(output);
   } finally {
-    await rm(keyPath, { force: true });
     if (staging) await rm(staging, { recursive: true, force: true });
     if (temporaryOutput) await rm(temporaryOutput, { recursive: true, force: true });
   }

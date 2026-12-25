@@ -1,8 +1,10 @@
 import * as assert from "node:assert/strict";
-import { readdirSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { chmodSync, mkdirSync, readdirSync, renameSync, writeFileSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { mkdir, readFile, readdir, readlink, rename, stat, symlink, writeFile } from "node:fs/promises";
 import { createServer, request } from "node:http";
+import { createRequire, syncBuiltinESMExports } from "node:module";
 import { join } from "node:path";
 import { text } from "node:stream/consumers";
 import { test } from "node:test";
@@ -292,4 +294,98 @@ test("confined writer does not overwrite a response created by another in-flight
   }), { code: "FORBIDDEN" });
   assert.equal(await readFile(path, "utf8"), "winner");
   assert.deepEqual(await readdir(first.dir), ["response.json"]);
+});
+
+test("confined writer keeps the primary error and zeroes a temporary file in a read-only directory", {
+  skip: process.platform === "win32" || process.getuid?.() === 0,
+}, async t => {
+  const home = await temporaryDirectory(t, "throne-platform-");
+  const dir = join(home, "cache", "market", "intake");
+  const path = join(dir, "response.json");
+  await mkdir(dir, { recursive: true, mode: 0o700 });
+  await writeFile(path, "previous response");
+  const target = await resolveAnchoredIntakeTarget(home, path, true);
+  t.after(() => target.dirHandle?.close());
+
+  const primary = new Error("SESSION_CHANGED");
+  let checks = 0;
+  try {
+    await assert.rejects(writeConfinedResponseFile(target, Buffer.from("new response"), 1024, () => {
+      if (++checks === 2) {
+        chmodSync(dir, 0o500);
+        throw primary;
+      }
+    }), error => error === primary);
+    const entries = await readdir(dir);
+    const temporary = entries.filter(name => /^\.market-resp-.*\.tmp$/.test(name));
+    assert.equal(temporary.length, 1);
+    assert.deepEqual(entries.sort(), [temporary[0], "response.json"]);
+    assert.equal((await stat(join(dir, temporary[0]))).size, 0);
+    assert.equal(await readFile(path, "utf8"), "previous response");
+  } finally {
+    chmodSync(dir, 0o700);
+  }
+});
+
+test("confined writer zeroes its temporary file when the destination directory moves after writing", {
+  skip: process.platform === "win32",
+}, async t => {
+  const home = await temporaryDirectory(t, "throne-platform-");
+  const dir = join(home, "cache", "market", "intake", "request");
+  const relocated = join(dir, "..", "relocated");
+  const path = join(dir, "response.json");
+  await mkdir(dir, { recursive: true });
+  await writeFile(path, "previous response");
+  const target = await resolveAnchoredIntakeTarget(home, path, true);
+  t.after(() => target.dirHandle?.close());
+
+  let checks = 0;
+  let temporary: string | undefined;
+  await assert.rejects(writeConfinedResponseFile(target, Buffer.from("new response"), 1024, () => {
+    if (++checks === 2) {
+      temporary = readdirSync(dir).find(name => /^\.market-resp-.*\.tmp$/.test(name));
+      assert.ok(temporary);
+      renameSync(dir, relocated);
+      mkdirSync(dir);
+      writeFileSync(path, "replacement response");
+      writeFileSync(join(dir, temporary), "replacement fixture");
+    }
+  }), { code: "FORBIDDEN" });
+
+  assert.ok(temporary);
+  assert.equal(await readFile(join(relocated, "response.json"), "utf8"), "previous response");
+  assert.equal((await stat(join(relocated, temporary))).size, 0);
+  assert.deepEqual((await readdir(dir)).sort(), [temporary, "response.json"]);
+  assert.equal(await readFile(path, "utf8"), "replacement response");
+  assert.equal(await readFile(join(dir, temporary), "utf8"), "replacement fixture");
+});
+
+test("confined writer cleans up its temporary file when exclusive publication loses to a peer", {
+  skip: process.platform === "win32",
+}, async t => {
+  const home = await temporaryDirectory(t, "throne-platform-");
+  const path = join(home, "cache", "market", "intake", "response.json");
+  const target = await resolveAnchoredIntakeTarget(home, path, true);
+  t.after(() => target.dirHandle?.close());
+  const fs = createRequire(import.meta.url)("node:fs") as typeof import("node:fs");
+  const nativeLink = fs.linkSync;
+  const link = t.mock.method(fs, "linkSync", (...[source, destination]: Parameters<typeof nativeLink>) => {
+    assert.equal(destination, target.filePath);
+    const peer = spawnSync(process.execPath, ["-e",
+      'require("node:fs").writeFileSync(process.argv[1], "peer response", { flag: "wx" });', path],
+    { encoding: "utf8" });
+    assert.ifError(peer.error);
+    assert.equal(peer.status, 0, peer.stderr);
+    nativeLink(source, destination);
+  });
+  syncBuiltinESMExports();
+  try {
+    await assert.rejects(writeConfinedResponseFile(target, Buffer.from("our response"), 1024, () => {}), { code: "FORBIDDEN" });
+    assert.equal(link.mock.callCount(), 1);
+    assert.equal(await readFile(path, "utf8"), "peer response");
+    assert.deepEqual(await readdir(target.dir), ["response.json"]);
+  } finally {
+    link.mock.restore();
+    syncBuiltinESMExports();
+  }
 });
