@@ -25,6 +25,7 @@ import {
   NOTIFICATIONS_CHANGED_EVENT,
   WORKSPACE_SERVICES_CHANGED_EVENT,
   MOBILE_WAKE_TOPIC,
+  REMOTE_MUTUAL_PAIRED_EVENT,
   RUNTIME_ACTIVITY_CHANGED_EVENT,
   MARKET_PLUGIN_ID,
   type HostMcpStaleStatus,
@@ -705,6 +706,8 @@ export async function startThroneDaemon(
       hikooHome: paths.home,
       assets: remoteAssets,
       signingKey: () => vault.getMobileSigningKey(),
+      clientSigningKey: () => vault.ensureMobileClientSigningKey(),
+      onMutualPaired: () => emit(REMOTE_MUTUAL_PAIRED_EVENT, {}),
       version,
       warn: (message, error) => rpcLogger.warn(message, { error }),
       invoke: withRemoteLogging,
@@ -720,6 +723,7 @@ export async function startThroneDaemon(
     }
     if (remote) {
       handlers.add((topic, payload, owner, terminalPeer) => {
+        if (topic === REMOTE_MUTUAL_PAIRED_EVENT) return;
         if (topic === "throne.registry.changed") remoteAssets.invalidatePlugins();
         remote?.observe(topic, payload, owner, terminalPeer);
       });
@@ -863,6 +867,7 @@ export async function startThroneDaemon(
         if (
           authenticated &&
           role !== "member" &&
+          (topic !== REMOTE_MUTUAL_PAIRED_EVENT || role === "shell") &&
           (!isOfficialEvent(topic) || role === "shell" || role === "control") &&
           (!isPlatformAccountEvent(topic) || role === "shell" || role === "control") &&
           (role === "shell" || terminalPeer || (topic !== HOST_PREFERENCES_CHANGED_EVENT && !TERMINAL_HOST_EVENTS.some(event => event === topic))) &&

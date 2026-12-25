@@ -1580,8 +1580,24 @@ export class OpenResources {
     const baseHandlers = {
       "remote.config.get": () => gateway().configGet(),
       "remote.config.update": p => gateway().configUpdate(p),
-      "remote.pairing.create": () => gateway().createPairing(),
+      "remote.pairing.create": (p, c) => {
+        if (p.allowMutual === true && (c?.windowKind === "standalone" ||
+            (c?.callerId !== "host" && c?.callerId !== "cli-control")))
+          throw forbidden("Mutual pairing must be offered from the local runtime.");
+        return gateway().createPairing(p);
+      },
       "remote.pairing.cancel": () => gateway().cancelPairing(),
+      "remote.pairing.prepareMutual": p => gateway().prepareMutual(p),
+      "remote.pairing.commitMutual": p => gateway().commitMutual(p),
+      "remote.client.ensureKey": async ({ key }) => {
+        if (key !== undefined && (typeof key !== "string" || key.length > 256))
+          throw invalidArgument("Invalid mobile client signing key.");
+        const client = await this.vault.ensureMobileClientSigningKey(key);
+        const bytes = client.export({ type: "pkcs8", format: "der" });
+        try { return { key: bytes.toString("base64") }; }
+        finally { bytes.fill(0); }
+      },
+      "remote.client.drainMutualNodes": p => gateway().drainMutualNodes(p),
       "remote.devices.list": () => gateway().listDevices(),
       "remote.devices.revoke": p => gateway().revokeDevice(p),
       "activity.status": () => activity?.status() ?? { hasActiveWork: false, activeSessions: 0, updatedAt: new Date().toISOString() },

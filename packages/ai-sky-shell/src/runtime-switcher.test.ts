@@ -1,9 +1,14 @@
 import * as assert from "node:assert/strict";
-import { lstat, mkdtemp, rm } from "node:fs/promises";
+import { lstat, mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { RemoteThroneClient } from "@hikoo-core/ai-throne-runtime";
+import {
+  errorRef, MOBILE_DEVICE_REVOKED_CLOSE, resolveNodeColorSlot, SHELL_RUNTIME_CHANGED_EVENT,
+  type BoundHostProfile, type RemoteDeviceStatus, type RemoteGatewayStatus, type RemotePairingResult, type ShellRuntimeState,
+} from "@hikoo-core/ai-law-contracts";
+import { RemoteThroneClient, servicePaths, startThroneDaemon, ThroneClient } from "@hikoo-core/ai-throne-runtime";
+import { generateMobileSigningKey, MobileWebSocket, mobileIdentityId, mobilePublicKey } from "@hikoo-core/ai-tide-core";
 import { PreferencesStore } from "./preferences.js";
 import { RuntimeSwitcher } from "./runtime-switcher.js";
 
@@ -48,4 +53,163 @@ test("a pairing response arriving after returning to local cannot replace the ac
   assert.equal(changes, 0);
   assert.equal(closed, true);
   await assert.rejects(lstat(join(root, "remote-nodes.json")), { code: "ENOENT" });
+});
+
+function waitForRuntimeState(runtime: RuntimeSwitcher, predicate: (state: ShellRuntimeState) => boolean) {
+  return new Promise<ShellRuntimeState>((resolve, reject) => {
+    const timer = setTimeout(() => {
+      off();
+      reject(new Error("Timed out waiting for runtime state."));
+    }, 10_000);
+    const inspect = (state: ShellRuntimeState) => {
+      if (!predicate(state)) return;
+      clearTimeout(timer);
+      off();
+      resolve(state);
+    };
+    const off = runtime.throne.onEvent((topic, payload) => {
+      if (topic === SHELL_RUNTIME_CHANGED_EVENT) inspect(payload as ShellRuntimeState);
+    });
+    void runtime.invoke("shell.runtime.getState", {}).then(inspect, (error: unknown) => {
+      clearTimeout(timer);
+      off();
+      reject(error);
+    });
+  });
+}
+
+test("real daemons enforce B opt-in before consuming the code and isolate 4403 in a mutual pairing", { timeout: 35_000 }, async t => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), "mutual-nodes-")));
+  const privateHome = process.env.HIKOO_PRIVATE_HOME;
+  process.env.HIKOO_PRIVATE_HOME = join(root, "Application Support", "Hikoo Private");
+  const daemons: NonNullable<Awaited<ReturnType<typeof startThroneDaemon>>>[] = [];
+  const clients: ThroneClient[] = [];
+  const runtimes: RuntimeSwitcher[] = [];
+  const receivedCloseCodes: number[] = [];
+  const onClose = MobileWebSocket.prototype.onClose;
+  t.mock.method(MobileWebSocket.prototype, "onClose", function (this: MobileWebSocket, listener: (code: number) => void) {
+    return onClose.call(this, code => {
+      receivedCloseCodes.push(code);
+      listener(code);
+    });
+  });
+  t.after(async () => {
+    for (const runtime of runtimes) runtime.dispose();
+    for (const client of clients) client.close();
+    await Promise.all(daemons.map(daemon => daemon.stop()));
+    if (privateHome === undefined) delete process.env.HIKOO_PRIVATE_HOME;
+    else process.env.HIKOO_PRIVATE_HOME = privateHome;
+    await rm(root, { recursive: true, force: true });
+  });
+
+  async function launch(name: string) {
+    const home = join(root, "Open Data", "Hikoo " + name);
+    await mkdir(join(home, "Desktop Data"), { recursive: true });
+    const alias = join(root, "Node " + name + " Link");
+    await symlink(home, alias, process.platform === "win32" ? "junction" : "dir");
+    const daemon = await startThroneDaemon({ home: alias });
+    assert.ok(daemon);
+    daemons.push(daemon);
+    const client = await ThroneClient.connect({ home: alias, role: "shell", autoSpawn: false });
+    clients.push(client);
+    const call = <T>(method: string, params: Record<string, unknown> = {}) =>
+      client.call("vortex.core", method, params) as Promise<T>;
+    const enable = async (port?: string) => {
+      const status = await call<RemoteGatewayStatus>("remote.config.update",
+        { enabled: true, hostAlias: "Node " + name, listenHost: "127.0.0.1", ...(port && { port: Number(port) }) });
+      assert.ok(status.port);
+      return call<RemoteGatewayStatus>("remote.config.update",
+        { privateNet: ["ws://127.0.0.1:" + status.port + "/hikoo/v1"] });
+    };
+    const userDataDir = join(alias, "Desktop Data");
+    const startRuntime = () => {
+      const runtime = new RuntimeSwitcher({ userDataDir, hikooHome: home, local: client,
+        localPreferences: new PreferencesStore(), powerSaveBlocker: false, beforeSwitch() {} });
+      runtimes.push(runtime);
+      return runtime;
+    };
+    return { alias, home, userDataDir, call, enable, startRuntime };
+  }
+
+  const a = await launch("A");
+  const b = await launch("B");
+  const statusA = await a.enable(process.env.HIKOO_TEST_MUTUAL_A_PORT);
+  const codeA = await a.call<RemotePairingResult>("remote.pairing.create", { allowMutual: true });
+  const legacy = generateMobileSigningKey();
+  const encoded = legacy.export({ type: "pkcs8", format: "der" }).toString("base64");
+  await writeFile(join(b.userDataDir, "remote-client-key.json"), JSON.stringify({ key: encoded }), { mode: 0o600 });
+  const runtimeB = b.startRuntime();
+  await assert.rejects(runtimeB.invoke("shell.runtime.pair", { code: codeA.code, mutual: true }), {
+    code: "FAILED_PRECONDITION", details: { code: "MOBILE_GATEWAY_DISABLED" },
+  });
+  assert.equal((await b.call<RemoteGatewayStatus>("remote.config.get")).enabled, false);
+  assert.deepEqual(await a.call("remote.devices.list"), []);
+  await assert.rejects(lstat(join(b.userDataDir, "remote-nodes.json")), { code: "ENOENT" });
+
+  const statusB = await b.enable(process.env.HIKOO_TEST_MUTUAL_B_PORT);
+  const codeB = await b.call<RemotePairingResult>("remote.pairing.create", { allowMutual: true });
+  await assert.rejects(runtimeB.invoke("shell.runtime.pair", { code: codeB.code, mutual: true }), error => {
+    assert.equal((error as { code: string }).code, "INVALID_ARGUMENT");
+    assert.equal(errorRef(error as { code: string; details: { code: string } }), "MB-1120");
+    return true;
+  });
+  const paired = await runtimeB.invoke("shell.runtime.pair", { code: codeA.code, mutual: true });
+  assert.deepEqual(paired.mutualResult, { requested: true, completed: true });
+  assert.equal(paired.activeTarget.hostId, statusA.hostId);
+  assert.equal(paired.boundNodes[0].deviceId, mobileIdentityId("dev", mobilePublicKey(legacy)));
+  assert.equal((await a.call<RemoteDeviceStatus[]>("remote.devices.list"))[0].deviceId, paired.boundNodes[0].deviceId);
+  assert.equal((await b.call<{ key: string }>("remote.client.ensureKey")).key, encoded);
+  const pathsA = await servicePaths(a.alias);
+  const pathsB = await servicePaths(b.alias);
+  const inbox = JSON.parse(await readFile(join(pathsA.privateRoot, "remote-gateway.json"), "utf8")).mutualNodes;
+  assert.equal(inbox.length, 1);
+  const originalPairedAt = "2025-01-02T00:00:00.000Z";
+  const old: BoundHostProfile = { ...inbox[0].profile, hostAlias: "Previous B", pairedAt: originalPairedAt,
+    endpoints: { lan: [], privateNet: [] } };
+  const cPub = mobilePublicKey(generateMobileSigningKey());
+  const offline: BoundHostProfile = { ...old, hostId: mobileIdentityId("host", cPub), hostAlias: "Offline C",
+    hostSigningPublicKey: cPub };
+  await writeFile(join(a.userDataDir, "remote-nodes.json"), JSON.stringify([old, offline]), { mode: 0o600 });
+  const runtimeA = a.startRuntime();
+  const drained = await waitForRuntimeState(runtimeA, state => state.boundNodes.some(node => node.hostAlias === "Node B"));
+  assert.equal(drained.boundNodes.length, 2);
+  assert.equal(drained.boundNodes[0].pairedAt, originalPairedAt);
+  assert.deepEqual(drained.boundNodes[0].endpoints, statusB.endpoints);
+  await runtimeA.invoke("shell.runtime.setSelection", { nodeIds: ["local", statusB.hostId, offline.hostId], multiViewMode: "overview" });
+  await waitForRuntimeState(runtimeA, state => state.selectedTargets.map(node => node.status).join() === "connected,connected,offline");
+  const host = { callerId: "host", callerKind: "host", windowKind: "host", webContentsId: 1 } as const;
+  await assert.rejects(runtimeA.callNode(offline.hostId, "remote.config.update", { hostAlias: "Unexpected write" }, host), { code: "UNAVAILABLE" });
+  assert.equal((await a.call<RemoteGatewayStatus>("remote.config.get")).hostAlias, "Node A");
+  assert.equal((await b.call<RemoteGatewayStatus>("remote.config.get")).hostAlias, "Node B");
+  assert.equal((await b.call<RemoteDeviceStatus[]>("remote.devices.list"))[0].deviceId, drained.boundNodes[0].deviceId);
+
+  const revoked = waitForRuntimeState(runtimeB, state => state.activeTarget.status === "revoked");
+  assert.equal(await a.call("remote.devices.revoke", { deviceId: paired.boundNodes[0].deviceId }), true);
+  assert.equal((await revoked).activeTarget.errorCode, "MOBILE_DEVICE_REVOKED");
+  assert.ok(receivedCloseCodes.includes(MOBILE_DEVICE_REVOKED_CLOSE));
+  const result = await runtimeA.callNode(statusB.hostId, "remote.config.get", {}, host) as RemoteGatewayStatus;
+  assert.equal(result.hostId, statusB.hostId);
+  assert.equal((await runtimeA.invoke("shell.runtime.getState", {})).selectedTargets[1].status, "connected");
+  assert.equal((await b.call<RemoteDeviceStatus[]>("remote.devices.list")).length, 1);
+  assert.deepEqual(JSON.parse(await readFile(join(pathsA.privateRoot, "remote-gateway.json"), "utf8")).mutualNodes, []);
+
+  for (const path of [
+    ...[a, b].flatMap(node => ["remote-client-key.json", "remote-nodes.json", "remote-selection.json"].map(name => join(node.userDataDir, name))),
+    ...[pathsA, pathsB].flatMap(node => ["remote-gateway.json", "vault.json", "vault.key"].map(name => join(node.privateRoot, name))),
+  ]) {
+    const stat = await lstat(path);
+    assert.equal(stat.isFile(), true);
+    if (process.platform !== "win32") assert.equal(stat.mode & 0o777, 0o600, path);
+  }
+});
+
+test("node colors use paired time and host ID ties, with a fixed local slot", () => {
+  const nodes: BoundHostProfile[] = ["c", "b", "a", "d", "e", "f"].map((hostId, index) => ({
+    hostId, hostAlias: hostId, hostSigningPublicKey: "", deviceId: "", endpoints: { lan: [], privateNet: [] },
+    pairedAt: index < 3 ? "2026-01-01T00:00:00.000Z" : "2026-12-25T00:00:00.000Z",
+  }));
+  assert.equal(resolveNodeColorSlot("local", nodes), 0);
+  assert.deepEqual(["a", "b", "c", "d", "e", "f"].map(id => resolveNodeColorSlot(id, nodes)), [1, 2, 3, 4, 5, 1]);
+  assert.equal(resolveNodeColorSlot("c", [...nodes].reverse()), 3);
+  assert.ok(resolveNodeColorSlot("unknown") >= 1 && resolveNodeColorSlot("unknown") <= 5);
 });

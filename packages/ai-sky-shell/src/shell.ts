@@ -32,6 +32,8 @@ import {
   notFound,
   notSupported,
   SHELL_BOOKMARK_PAGE_IDS,
+  SHELL_NODE_EVENT,
+  SHELL_RUNTIME_CHANGED_EVENT,
   type MarketPage,
   type OfficialPrivilege,
   type PluginStatus,
@@ -49,6 +51,7 @@ import {
   type ShellFocusPayload,
   type ShellInvokeEnvelope,
   type ShellNavigatePayload,
+  type ShellNodeEvent,
   type UiPreferences,
   uiPreferencesEqual,
 } from "@hikoo-core/ai-law-contracts";
@@ -105,6 +108,16 @@ const ALLOWED_EXTERNAL_PROTOCOLS = new Set(["http:", "https:", "mailto:"]);
 const WRITTEN_VIEW_ID = "plugin-hikoo-as-ai-has-written";
 const GROUPS_PLUGIN_ID = "hikoo.as-ai-has-written";
 const RECONNECT_STAGGER_MS = 400;
+const PLUGIN_RUNTIME_METHODS = new Set([
+  "shell.runtime.getState", "shell.runtime.setViewMode", "shell.runtime.switch", "shell.runtime.retry", "shell.runtime.openWindow",
+]);
+
+function usesWorkbench(method: string, params: Record<string, unknown>, result: unknown): boolean {
+  return method === "terminal.list" && params.scope === "workbench" ||
+    ["terminal.open", "locations.openTerminal", "sessions.openTui"].includes(method) && params.surface === "workbench" ||
+    method === "terminal.attach" && Boolean((result as { attachId?: string } | undefined)?.attachId);
+}
+
 const MARKET_BOOKMARKS = [
   { page: "skill", type: "skill", prefix: "skills/" },
   { page: "mcp", type: "mcp", prefix: "mcps/" },
@@ -201,6 +214,8 @@ export interface LaunchSkyShellOptions {
   /** Optional ThroneRuntime to automatically route scoped plugin/host calls and events. */
   throne?: SkyThrone;
   runtime?: RuntimeSwitcher;
+  runtimeWindowId?: string;
+  openRuntimeWindow?: (target: string) => Promise<boolean>;
   evaluationMode?: EvaluationFeatureMode;
   preferences?: PreferencesStore;
   openTool?: (pluginId: string) => Promise<void>;
@@ -317,7 +332,7 @@ export async function launchSkyShell(
   options: LaunchSkyShellOptions,
 ): Promise<SkyShellInstance> {
   const electron = options.electron ?? ((await import("electron")) as unknown as typeof Electron);
-  const { app, BrowserWindow, WebContentsView, dialog, ipcMain, nativeTheme, powerMonitor, protocol, shell } =
+  const { app, BrowserWindow, WebContentsView: NativeWebContentsView, dialog, ipcMain, nativeTheme, powerMonitor, protocol, shell } =
     electron;
 
   const evaluationEnabled = isEvaluationFeatureEnabled(options.evaluationMode);
@@ -325,7 +340,15 @@ export async function launchSkyShell(
 
   if (!app.isReady()) prepareSkyProtocol(protocol);
   await app.whenReady();
+  await options.runtime?.ready();
   const encodeCapture = createCaptureEncoder();
+  const windowPartition = options.runtimeWindowId && "vortex-node-" + options.runtimeWindowId;
+  const WebContentsView = windowPartition ? class extends NativeWebContentsView {
+    constructor(opts: Electron.WebContentsViewConstructorOptions = {}) {
+      const partition = opts.webPreferences?.partition?.replace(/^persist:/, "") ?? "view";
+      super({ ...opts, webPreferences: { ...opts.webPreferences, partition: windowPartition + "-" + partition } });
+    }
+  } : NativeWebContentsView;
 
   const dataDir = resolve(options.userDataDir ?? app.getPath("userData"));
   const preferences = options.preferences ?? new PreferencesStore({
@@ -336,6 +359,12 @@ export async function launchSkyShell(
   const capabilities = () => options.runtime?.capabilities ?? electronShellCapabilities(false, Boolean(electron.powerSaveBlocker));
   const initialPrefs = await activePreferences().load();
   let runtimeRevision = 0;
+  let pendingRuntimeReset: (() => void) | undefined;
+  const flushRuntimeReset = () => {
+    const reset = pendingRuntimeReset;
+    pendingRuntimeReset = undefined;
+    reset?.();
+  };
   syncNativeTheme(nativeTheme, initialPrefs);
 
   let targetUrl = options.entry.entryUrl;
@@ -347,12 +376,10 @@ export async function launchSkyShell(
   const local = !/^[a-z][a-z0-9+.-]*:\/\//i.test(targetUrl);
   const staticDir = options.staticRootDir ?? (local && existsSync(targetUrl) ? targetUrl : undefined);
   const mounts = options.avatarsDir ? { avatars: options.avatarsDir, ...options.staticMounts } : options.staticMounts;
-  const staticProtocol = registerStaticProtocol(electron.session.defaultSession.protocol, {
+  const windowSession = windowPartition ? electron.session.fromPartition(windowPartition) : electron.session.defaultSession;
+  const staticProtocol = registerStaticProtocol(windowSession.protocol, {
     rootDir: !pluginId ? staticDir : undefined, mounts,
-    ...(options.runtime && { resolveAvatar: (file: string) => {
-      const source = options.runtime!.remote;
-      return source?.fetchAvatar(file).then(asset => options.runtime!.remote === source ? asset : undefined);
-    } }),
+    ...(options.runtime && { resolveAvatar: (file: string, nodeId?: string) => options.runtime!.fetchAvatar(file, nodeId) }),
   });
   const mountedPlugins = new Set<string>();
   const mountPlugin = (id: string, mountKey: string, root: string) => {
@@ -399,7 +426,7 @@ export async function launchSkyShell(
     show: false,
     webPreferences: {
       preload: preloadPath,
-      ...(pluginId ? { partition: "persist:vortex-tool-" + pluginId } : {}),
+      ...(windowPartition ? { partition: windowPartition } : pluginId ? { partition: "persist:vortex-tool-" + pluginId } : {}),
       additionalArguments: [
         ...(!pluginId || (page && isOfficialPluginId(page.id)) ? homeArguments() : []),
         ...(!standalone ? [`--hikoo-initial-prefs=${JSON.stringify({
@@ -419,7 +446,7 @@ export async function launchSkyShell(
     bindContextMenu(contents, mainWindow, electron, () => activePreferences().get().locale);
   bindNativeContextMenu(mainWindow.webContents);
   staticProtocol.useSession(mainWindow.webContents.session.protocol);
-  const pages = new Map<number, { version: string; mountKey: string; documentId: string }>();
+  const pages = new Map<number, { id: string; version: string; mountKey: string; documentId: string }>();
   let hostDocument = randomUUID();
   let activeBookmark = "catalog", activeFeedbackPageId = "catalog", bookmarkRevision = 0;
   let preview: PreviewViewManager | undefined;
@@ -433,6 +460,7 @@ export async function launchSkyShell(
   let quickFeedbackNativeDialogs = 0;
   const workbenchWindows = new Set<number>();
   const terminalOverlayWindows = new Set<number>();
+  const scopedWorkbench = new Map<number, Set<string>>();
   if (page) pages.set(mainWindow.webContents.id, { ...page, documentId: randomUUID() });
   const sendMainEvent = (topic: string, payload: unknown) => {
     if (!mainWindow.isDestroyed() && sameDocument(documentUrl, mainWindow.webContents.getURL())) {
@@ -603,15 +631,27 @@ export async function launchSkyShell(
     }
   }
 
+  function releaseScopedTerminals(webContentsId: number) {
+    const nodes = scopedWorkbench.get(webContentsId);
+    scopedWorkbench.delete(webContentsId);
+    for (const nodeId of nodes ?? []) releaseScopedTerminal(nodeId, webContentsId);
+  }
+
+  function releaseScopedTerminal(nodeId: string, webContentsId: number) {
+    void options.runtime?.callNode(nodeId, "terminal.ack", { release: true },
+      { callerId: "host", callerKind: "host", windowKind: "host", webContentsId }).catch(() => {});
+  }
+
   function watchPage(contents: Electron.WebContents, context: SkyInvokeContext) {
     const release = () => {
       preview?.releaseOwner(context.webContentsId);
+      releaseScopedTerminals(context.webContentsId);
       if (terminalOverlayWindows.delete(context.webContentsId)) {
         void options.throne?.call(
           "vortex.core",
           "terminal.ack",
           { release: true },
-          { callerId: "host", callerKind: "host", windowKind: "host" },
+          { callerId: "host", callerKind: "host", windowKind: "host", webContentsId: context.webContentsId } as SkyInvokeContext,
         ).catch(() => {});
       }
       if (workbenchWindows.delete(context.webContentsId)) {
@@ -722,7 +762,8 @@ export async function launchSkyShell(
           if (pluginOverlayPage) {
             if (layer === "evaluation-drawer") mountedEvaluationPluginId = pluginOverlayPage.id;
             else mountedMarketPublishPluginId = pluginOverlayPage.id;
-            pages.set(contentsId, { version: pluginOverlayPage.version, mountKey: pluginOverlayPage.mountKey, documentId: randomUUID() });
+            pages.set(contentsId, { id: pluginOverlayPage.id, version: pluginOverlayPage.version,
+              mountKey: pluginOverlayPage.mountKey, documentId: randomUUID() });
             view.webContents.once("destroyed", () => pages.delete(contentsId));
           }
           bindTerminalShortcut(view.webContents);
@@ -891,6 +932,30 @@ export async function launchSkyShell(
   }
 
   const emitEvent = (topic: string, payload?: unknown, ownerCallerId?: string, terminalWebContentsId?: number): void => {
+    if (topic === SHELL_NODE_EVENT || topic === SHELL_RUNTIME_CHANGED_EVENT) {
+      if (!options.runtime || standalone || mainWindow.isDestroyed()) return;
+      const event = topic === SHELL_NODE_EVENT ? payload as ShellNodeEvent : undefined;
+      const original = event?.topic;
+      const audience = original ? terminalEventAudience(original, event?.payload, false) : undefined;
+      const mainId = mainWindow.webContents.id;
+      const hasTerminal = (id: number) => !!event && (scopedWorkbench.get(id)?.has(event.nodeId) ||
+        (event.nodeId === options.runtime!.target.hostId && workbenchWindows.has(id)));
+      if (original && !ownerCallerId && (original === "harness.session.event" ||
+          original === PLATFORM_ACCOUNT_CHANGED_EVENT || original === PLATFORM_CONTRIBUTION_AUTH_CHANGED_EVENT)) return;
+      const allowed = (id: number) => (terminalWebContentsId === undefined || terminalWebContentsId === id) &&
+        (audience !== "peer" || terminalWebContentsId === id) &&
+        (audience !== "workbench" || (!ownerCallerId && hasTerminal(id)));
+      if (allowed(mainId) && (audience !== "main" || !ownerCallerId) &&
+          (!original || canMainWindowReceiveEvent(original, ownerCallerId, false))) sendMainEvent(topic, payload);
+      if (original !== NOTIFICATIONS_CHANGED_EVENT && (audience !== "main" || ownerCallerId)) {
+        for (const [id, page] of pages) {
+          if (id === mainId || !isOfficialPluginId(page.id) || !allowed(id)) continue;
+          if (!ownerCallerId || ownerCallerId === callerKey({ callerKind: "plugin", callerId: page.id }))
+            sendToPage(id, topic, payload);
+        }
+      }
+      return;
+    }
     const audience = terminalEventAudience(topic, payload, standalone);
     if (audience) {
       if (audience === "peer") {
@@ -995,6 +1060,8 @@ export async function launchSkyShell(
   const unsubscribePrefs = options.runtime?.onPreferences(onPreferences) ?? preferences.subscribe(onPreferences);
 
   const resolveSenderContext = (sender: Electron.WebContents): SkyInvokeContext => {
+    if (pendingRuntimeReset && sender.id !== mainWindow.webContents.id)
+      throw unavailable("The runtime changed. Reopen the plugin to continue.");
     const embeddedPluginId = views.getPluginIdForWebContents(sender.id);
     if (embeddedPluginId) {
       return {
@@ -1170,12 +1237,14 @@ export async function launchSkyShell(
   }
 
   async function delegate(id: string, method: string, params: Record<string, unknown>, context: SkyInvokeContext) {
-    const result = await options.throne!.call(id, method, params, context);
+    const throne = options.runtime?.throne.active ?? options.throne!;
+    const revision = runtimeRevision;
+    const result = await throne.call(id, method, params, context);
     if (id === "vortex.core" && method === "identities.remove" && typeof params.identity === "string" && params.identity) {
       try {
-        const market = await resolveMarketProviderId();
+        const market = await capabilityPluginId(throne, MARKET_CAPABILITY, "market");
         if (market) {
-          await options.throne?.call(
+          await throne.call(
             market,
             "market.adopted.forget",
             { type: "identity_template", localId: params.identity },
@@ -1186,15 +1255,9 @@ export async function launchSkyShell(
         logShell("warn", `Could not clear the market receipt for identity ${params.identity}: ${String(error)}`);
       }
     }
-    if (id === "vortex.core" && (
-      method === "terminal.list" && params.scope === "workbench" ||
-      method === "terminal.open" && params.surface === "workbench" ||
-      method === "locations.openTerminal" && params.surface === "workbench" ||
-      method === "sessions.openTui" && params.surface === "workbench" ||
-      method === "terminal.attach" && (result as { attachId?: string } | undefined)?.attachId
-    )) {
-      if (electron.webContents.fromId(context.webContentsId)) workbenchWindows.add(context.webContentsId);
-      else void options.throne!.call("vortex.core", "terminal.ack", { release: true }, context).catch(() => {});
+    if (id === "vortex.core" && usesWorkbench(method, params, result)) {
+      if (revision === runtimeRevision && electron.webContents.fromId(context.webContentsId)) workbenchWindows.add(context.webContentsId);
+      else void throne.call("vortex.core", "terminal.ack", { release: true }, context).catch(() => {});
     }
     return result;
   }
@@ -1238,9 +1301,41 @@ export async function launchSkyShell(
   ): Promise<unknown> => {
     const isMainHost = invokeContext.callerKind === "host" && invokeContext.webContentsId === mainWindow.webContents.id;
     if (method === "shell.runtime.getCapabilities") return capabilities();
+    const officialEmbedded = invokeContext.windowKind === "embedded" && isOfficialPluginId(invokeContext.pluginId) &&
+      pages.has(invokeContext.webContentsId);
     if (method.startsWith("shell.runtime.")) {
-      if (!isMainHost || standalone || !options.runtime) throw forbidden("Runtime switching requires the main Hikoo window.");
+      if (standalone || !options.runtime || (!isMainHost && !(officialEmbedded && PLUGIN_RUNTIME_METHODS.has(method))))
+        throw forbidden("This window cannot access the runtime selection.");
+      if (method === "shell.runtime.openWindow") {
+        if (typeof params.target !== "string" || !params.target)
+          throw invalidArgument("A runtime target is required.");
+        if (!options.openRuntimeWindow) throw notSupported("Opening a runtime window requires the desktop host.");
+        return options.openRuntimeWindow(params.target);
+      }
       return options.runtime.invoke(method, params);
+    }
+    if (method === "shell.node.invoke") {
+      if (standalone || !options.runtime || (!isMainHost && !officialEmbedded))
+        throw forbidden("This window cannot access scoped runtime calls.");
+      const { nodeId, method: targetMethod, params: args } = params;
+      if (typeof nodeId !== "string" || !nodeId || typeof targetMethod !== "string" || !targetMethod.trim() ||
+          (args !== undefined && (!args || typeof args !== "object" || Array.isArray(args))))
+        throw invalidArgument("A runtime node, method and optional parameters are required.");
+      const id = invokeContext.webContentsId;
+      const document = isMainHost ? hostDocument : pages.get(id)?.documentId;
+      const revision = runtimeRevision;
+      const stillCurrent = () => revision === runtimeRevision && !mainWindow.isDestroyed() &&
+        document === (isMainHost ? hostDocument : pages.get(id)?.documentId);
+      const payload = (args ?? {}) as Record<string, unknown>;
+      const result = await options.runtime.callNode(nodeId, targetMethod.trim(), payload, invokeContext, stillCurrent);
+      if (usesWorkbench(targetMethod.trim(), payload, result)) {
+        if (stillCurrent()) {
+          let nodes = scopedWorkbench.get(id);
+          if (!nodes) scopedWorkbench.set(id, nodes = new Set());
+          nodes.add(nodeId);
+        } else releaseScopedTerminal(nodeId, id);
+      }
+      return result;
     }
     const isQuickFeedbackOverlay = overlayViews?.isOverlayWebContents(invokeContext.webContentsId) === "quick-feedback";
     if (isQuickFeedbackOverlay && (!QUICK_FEEDBACK_METHODS.has(method) ||
@@ -1770,6 +1865,7 @@ export async function launchSkyShell(
       SKY_IPC.PREFS_SET,
       async (event: Electron.IpcMainInvokeEvent, patch: Partial<UiPreferences>): Promise<ShellInvokeEnvelope<UiPreferences>> => {
         try {
+          resolveSenderContext(event.sender);
           if (patch) {
             const externalMcp = Object.hasOwn(patch, "externalMcpEnabled");
             if (externalMcp || Object.hasOwn(patch, "showCommunityExecutablePlugins") || Object.hasOwn(patch, "marketInstallPing"))
@@ -1849,6 +1945,7 @@ export async function launchSkyShell(
       SKY_IPC.VIEW_MOUNT,
       (event: Electron.IpcMainInvokeEvent, mountOpts: MountEmbeddedViewOptions) => {
         requireHostSender(event);
+        flushRuntimeReset();
         return views.mount(mountOpts);
       },
     ],
@@ -1914,9 +2011,11 @@ export async function launchSkyShell(
   const unsubscribeEvents = options.throne?.onEvent?.(emitEvent);
   watchPage(mainWindow.webContents, resolveSenderContext(mainWindow.webContents));
   const cleanup = () => {
+    flushRuntimeReset();
     updatePoller?.dispose();
     unsubscribeEvents?.(); unsubscribePrefs(); preview?.dispose(); overlayViews?.dispose(); views.disposeAll();
-    if (!standalone) {
+    if (windowPartition) for (const id of mountedPlugins) staticProtocol.unmount(id);
+    if (!standalone && !options.runtime) {
       void options.throne?.call("vortex.core", "terminal.ack", { release: true },
         { callerId: "host", callerKind: "host", windowKind: "host" }).catch(() => {});
     }
@@ -1939,15 +2038,22 @@ export async function launchSkyShell(
       runtimeRevision++;
       closeQuickFeedback();
       preview?.dispose();
-      overlayViews?.resetRuntime();
-      views.resetRuntime();
-      for (const id of mountedPlugins) staticProtocol.unmount(id);
-      mountedPlugins.clear();
-      mountedEvaluationPluginId = mountedMarketPublishPluginId = undefined;
+      for (const id of scopedWorkbench.keys()) releaseScopedTerminals(id);
+      for (const webContentsId of [...workbenchWindows, ...terminalOverlayWindows]) {
+        const context = { callerId: "host", callerKind: "host", windowKind: "host", webContentsId } as const;
+        void options.throne?.call("vortex.core", "terminal.ack", { release: true }, context).catch(() => {});
+      }
       workbenchWindows.clear();
       terminalOverlayWindows.clear();
-      void options.throne?.call("vortex.core", "terminal.ack", { release: true },
-        { callerId: "host", callerKind: "host", windowKind: "host" }).catch(() => {});
+      // Let the initiating IPC receive its result before destroying the replaced documents.
+      pendingRuntimeReset = () => {
+        overlayViews?.resetRuntime();
+        views.resetRuntime();
+        for (const id of mountedPlugins) staticProtocol.unmount(id);
+        mountedPlugins.clear();
+        mountedEvaluationPluginId = mountedMarketPublishPluginId = undefined;
+      };
+      setImmediate(flushRuntimeReset).unref();
     },
     ...(feedback && { submitSecretaryFeedback: (params: Record<string, unknown>) => feedback.submitSecretaryFeedback(params) }),
     dispatchNavigate(payload, evaluationOverlay = isLegacyEvaluationOverlayRoute(payload.pageId, payload.tab)) {

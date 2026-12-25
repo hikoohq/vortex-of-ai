@@ -49,12 +49,12 @@ function remoteCommand(action: string | undefined, args: string[]) {
   }
   const { values, positionals } = parseArgs({
     args, allowPositionals: action === "revoke",
-    options: action === "pair" ? { qr: { type: "boolean" } } : {},
+    options: action === "pair" ? { qr: { type: "boolean" }, mutual: { type: "boolean" } } : {},
   });
   switch (action) {
     case "status": return { method: "remote.config.get" };
     case "disable": return { method: "remote.config.update", params: { enabled: false } };
-    case "pair": return { method: "remote.pairing.create", qr: values.qr === true };
+    case "pair": return { method: "remote.pairing.create", qr: values.qr === true, params: { allowMutual: values.mutual === true } };
     case "pair-cancel": return { method: "remote.pairing.cancel" };
     case "devices": return { method: "remote.devices.list" };
     case "revoke":

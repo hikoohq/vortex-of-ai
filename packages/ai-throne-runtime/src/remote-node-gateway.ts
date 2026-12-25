@@ -5,26 +5,32 @@ import type { AddressInfo } from "node:net";
 import { homedir, hostname } from "node:os";
 import { join } from "node:path";
 import {
-  busy, failedPrecondition, forbidden, invalidArgument, isPlaintextSecretReadMethod, isValidPluginId,
-  MOBILE_DEVICE_ID, MOBILE_DEVICE_REVOKED_CLOSE, MOBILE_DIRECT_PATH, MOBILE_PAIRING_TTL_MS,
+  busy, failedPrecondition, forbidden, invalidArgument, isLocalRemotePairingMethod, isPlaintextSecretReadMethod, isValidPluginId,
+  MOBILE_DEVICE_ID, MOBILE_DEVICE_REVOKED_CLOSE, MOBILE_DIRECT_PATH, MOBILE_HOST_ID, MOBILE_PAIRING_TTL_MS,
   MAX_PEER_INFLIGHT_RPCS, MOBILE_SESSION_ID, PUSH_EVENT_KINDS, REMOTE_MAX_FRAME_BYTES, REMOTE_PROTOCOL_VERSION,
   toJsonRpcError, unavailable, mobileClientTranscript, type ConnectionTier, type MobileClientHello,
   type RemoteDeviceStatus, type MobileEncryptedFrame, type RemoteEvent, type RemoteGatewayConfig, type RemoteGatewayStatus,
-  type MobilePairingPayloadV1, type RemotePairingResult, type RemoteSessionInfo, type RedactedPushWakePayload,
+  type BoundHostProfile, type MobilePairingPayloadV1, type MutualPairingAccept, type MutualPairingOffer,
+  type RemotePairingResult, type RemoteSessionInfo, type RedactedPushWakePayload,
 } from "@hikoo-core/ai-law-contracts";
 import {
   acceptMobileWebSocket, advertiseMobileGateway, connectMobileWebSocket, generateMobileEphemeralKey,
   isMobileLanAddress, mobileBytes, mobileEndpoints, mobileIdentityId, mobilePairingProofMatches, mobilePublicKey,
-  mobileRelayRegisterTranscript, mobileRelayRevokeTranscript, mobileSessionCipher, mobileSign, mobileVerify,
+  mobileMutualAcceptTranscript, mobileMutualOfferTranscript, mobileRelayRegisterTranscript, mobileRelayRevokeTranscript,
+  mobileSessionCipher, mobileSign, mobileVerify,
   parseWithSchema, readJsonFile, renderMobileQr, SerialQueue, signMobileServerHello, writeJsonAtomic, z,
   type MobileFrameCipher, type MobileWebSocket,
 } from "@hikoo-core/ai-tide-core";
 import { type RemoteAssetStore } from "./remote-assets.js";
+import { remoteEndpoint } from "./remote-node-transport.js";
 import type { TerminalPeer } from "./pty-session.js";
 
 const maxDevices = 16;
 const maxPeers = 64;
 const maxReplayEvents = 512;
+const mutualEligibleMs = 30_000;
+const mutualOfferMs = 60_000;
+const hostIdSchema = z.string().regex(MOBILE_HOST_ID);
 const deviceId = z.string().regex(MOBILE_DEVICE_ID);
 const safeName = z.string().trim().min(1).max(32).refine(value => !/[\p{Cc}\p{Zl}\p{Zp}]/u.test(value));
 const safeDeviceName = z.string().trim().min(1).max(64).refine(value => !/[\p{Cc}\p{Zl}\p{Zp}]/u.test(value));
@@ -60,6 +66,29 @@ const pushRegistration = z.strictObject({
   pushToken: z.string().min(1).max(4096).regex(/^[\x21-\x7e]+$/),
   locale: z.enum(["zh-CN", "en"]),
 });
+const publicKey = z.string().regex(/^[A-Za-z0-9_-]{43}$/);
+const signature = z.string().regex(/^[A-Za-z0-9_-]{86}$/);
+const mutualNonce = z.string().regex(/^[A-Za-z0-9_-]{22}$/);
+const endpointsSchema = z.strictObject({
+  lan: z.array(urlInput(false)).max(16),
+  privateNet: z.array(urlInput(false)).max(16),
+  relayUrl: urlInput(true).optional(),
+});
+const offerSchema = z.strictObject({
+  hostId: hostIdSchema, hostAlias: safeName, hostPub: publicKey, endpoints: endpointsSchema,
+  nonce: mutualNonce, ts: z.number().int().safe(), hostSig: signature,
+});
+const acceptSchema = z.strictObject({
+  deviceId, devicePub: publicKey, deviceName: safeName, ts: z.number().int().safe(),
+  hostSig: signature, deviceSig: signature,
+});
+const queuedNodeSchema = z.strictObject({
+  receipt: z.string().uuid(),
+  profile: z.strictObject({
+    hostId: hostIdSchema, hostAlias: safeName, hostSigningPublicKey: publicKey,
+    deviceId, endpoints: endpointsSchema, pairedAt: z.string(),
+  }),
+});
 const stateSchema = z.strictObject({
   config: configSchema.extend({ allowSecretReveal: z.boolean().default(false) }),
   devices: z.array(z.strictObject({
@@ -67,6 +96,7 @@ const stateSchema = z.strictObject({
     pairedAt: z.string(), lastSeenAt: z.string(),
   })).max(maxDevices).refine(devices => new Set(devices.map(device => device.deviceId)).size === devices.length),
   push: z.record(deviceId, pushRegistration).default({}),
+  mutualNodes: z.array(queuedNodeSchema).optional(),
 });
 const clientHelloSchema = z.strictObject({
   t: z.literal("client_hello"), v: z.literal(1), mode: z.enum(["pair", "session"]),
@@ -98,7 +128,7 @@ const assetChunkRequest = z.discriminatedUnion("scope", [
 type GatewayState = z.infer<typeof stateSchema>;
 type Listener = { server: Server; port: number; ipv6: boolean };
 type RelayLink = { url: string; abort: AbortController; socket?: MobileWebSocket; ready: boolean };
-type Pairing = { id: string; secret: string; expiresAt: number };
+type Pairing = { id: string; secret: string; expiresAt: number; allowMutual: boolean };
 type LogicalPeer = {
   readonly connectionId: string;
   tier: ConnectionTier;
@@ -106,6 +136,7 @@ type LogicalPeer = {
   expectedDeviceId?: string;
   cipher?: MobileFrameCipher;
   subscribed?: boolean;
+  mutualEligibleUntil?: number;
   handshaking: boolean;
   inFlight: number;
   timeout?: NodeJS.Timeout;
@@ -118,6 +149,8 @@ export interface RemoteNodeGatewayOptions {
   hikooHome: string;
   assets: RemoteAssetStore;
   signingKey(): Promise<KeyObject>;
+  clientSigningKey?(): Promise<KeyObject>;
+  onMutualPaired?(): void;
   version?: string;
   invoke(method: string, params: Record<string, unknown>, connectionId: string): Promise<unknown>;
   detachPeer?(peer: TerminalPeer): void;
@@ -137,6 +170,10 @@ export function assertRemoteRuntimeAccess(allowSecretReveal: boolean, method: st
   while (method === "secretary.delegate") {
     method = typeof params.method === "string" ? params.method : "";
     params = object(params.params);
+  }
+  if (isLocalRemotePairingMethod(method) ||
+      (method === "remote.pairing.create" && params.allowMutual === true)) {
+    throw forbidden("Mutual pairing setup requires the local runtime.");
   }
   if (!allowSecretReveal && isPlaintextSecretReadMethod(method)) {
     throw forbidden("Plaintext secret reveal is disabled for remote clients.", { code: "REMOTE_SECRET_REVEAL_DISABLED" });
@@ -171,6 +208,8 @@ function endpointForRelay(base: string) {
 
 const disabled = () => failedPrecondition("Enable access on the runtime node.", { code: "MOBILE_GATEWAY_DISABLED" });
 const pairingInvalid = () => failedPrecondition("Create a new pairing code on the runtime node.", { code: "MOBILE_PAIRING_INVALID" });
+const mutualNotOffered = () => forbidden("Mutual pairing was not offered for this connection.", { code: "REMOTE_MUTUAL_NOT_OFFERED" });
+const selfPair = () => invalidArgument("A runtime node cannot pair with itself.", { code: "REMOTE_MUTUAL_SELF_PAIR" });
 const revoked = () => forbidden("This device is no longer paired.", { code: "MOBILE_DEVICE_REVOKED" });
 const invalidFrame = () => invalidArgument("Invalid mobile frame.", { code: "MOBILE_INVALID_FRAME" });
 const tooLarge = () => invalidArgument("The remote response exceeds the transport limit.", { code: "PAYLOAD_TOO_LARGE" });
@@ -182,6 +221,7 @@ export class RemoteNodeGateway {
   private readonly peers = new Set<LogicalPeer>();
   private readonly nonces = new Map<string, number>();
   private readonly relayPeers = new Map<string, LogicalPeer>();
+  private readonly mutualOffers = new Map<string, { peerHostId: string; peerDeviceId: string; expiresAt: number }>();
   private readonly events: RemoteEvent[] = [];
   private eventSeq = 0;
   private listener?: Listener;
@@ -283,23 +323,27 @@ export class RemoteNodeGateway {
       }
       if (staged || !next.enabled || old.relayUrl !== next.relayUrl || old.hostAlias !== next.hostAlias ||
           JSON.stringify(old.privateNet) !== JSON.stringify(next.privateNet)) this.pairing = undefined;
+      if (!next.enabled) this.mutualOffers.clear();
       this.syncRelay();
       return this.configGet();
     });
   }
 
-  createPairing(): Promise<RemotePairingResult> {
+  createPairing(params: Record<string, unknown> = {}): Promise<RemotePairingResult> {
+    const { allowMutual = false } = parseWithSchema(z.object({ allowMutual: z.boolean().optional() }), params);
     return this.queue.run(async () => {
       if (!this.state.config.enabled || this.stopped) throw disabled();
       const { hostId, hostSigningPublicKey } = await this.identity();
       const { hostAlias } = this.state.config;
       const endpoints = this.endpoints();
       const pairing = {
-        id: randomBytes(16).toString("hex"), secret: randomBytes(32).toString("base64url"), expiresAt: this.now() + MOBILE_PAIRING_TTL_MS,
+        id: randomBytes(16).toString("hex"), secret: randomBytes(32).toString("base64url"),
+        expiresAt: this.now() + MOBILE_PAIRING_TTL_MS, allowMutual,
       };
       const payload: MobilePairingPayloadV1 = {
         v: 1, hid: hostId, alias: hostAlias, hpub: hostSigningPublicKey, pid: pairing.id, tok: pairing.secret, exp: pairing.expiresAt,
         lan: endpoints.lan.slice(0, 4), vpn: endpoints.privateNet, ...(endpoints.relayUrl && { relay: endpoints.relayUrl }),
+        ...(allowMutual && { mutual: true }),
       };
       const codeFor = () => "HIKOO1-" + Buffer.from(JSON.stringify(payload)).toString("base64url");
       let code = codeFor();
@@ -316,6 +360,97 @@ export class RemoteNodeGateway {
 
   cancelPairing(): Promise<boolean> {
     return this.queue.run(async () => { this.pairing = undefined; return true; });
+  }
+
+  prepareMutual(params: Record<string, unknown>): Promise<MutualPairingOffer> {
+    const { peerHostId, peerDeviceId } = parseWithSchema(z.strictObject({ peerHostId: hostIdSchema, peerDeviceId: deviceId }), params);
+    return this.queue.run(async () => {
+      if (!this.state.config.enabled || this.stopped) throw disabled();
+      if (this.state.devices.length >= maxDevices)
+        throw failedPrecondition("Remove an existing mobile device first.", { code: "MOBILE_DEVICE_LIMIT" });
+      const { key, hostId, hostSigningPublicKey: hostPub } = await this.identity();
+      if (hostId === peerHostId) throw selfPair();
+      const ts = this.now();
+      for (const [nonce, offer] of this.mutualOffers) if (offer.expiresAt <= ts) this.mutualOffers.delete(nonce);
+      if (this.mutualOffers.size >= maxPeers) throw busy("Too many pending mutual pairings.");
+      const nonce = randomBytes(16).toString("base64url");
+      const endpoints = this.endpoints();
+      const offer = { hostId, hostPub, hostAlias: this.state.config.hostAlias,
+        endpoints: { ...endpoints, lan: endpoints.lan.slice(0, 16) }, nonce, ts };
+      const hostSig = mobileSign(key, mobileMutualOfferTranscript(peerHostId, peerDeviceId, offer));
+      this.mutualOffers.set(nonce, { peerHostId, peerDeviceId, expiresAt: ts + mutualOfferMs });
+      return { ...offer, hostSig };
+    });
+  }
+
+  commitMutual(params: Record<string, unknown>): Promise<boolean> {
+    const { nonce, accept } = parseWithSchema(z.strictObject({ nonce: mutualNonce, accept: acceptSchema }), params);
+    return this.queue.run(async () => {
+      if (!this.state.config.enabled || this.stopped) throw disabled();
+      const offer = this.mutualOffers.get(nonce);
+      const now = this.now();
+      if (!offer || offer.expiresAt <= now) throw pairingInvalid();
+      const { hostId } = await this.identity();
+      const transcript = mobileMutualAcceptTranscript(offer.peerHostId, offer.peerDeviceId, hostId, nonce, accept);
+      // The local shell verifies the host signature against the pairing code before committing.
+      if (Math.abs(now - accept.ts) > 120_000 ||
+          !mobileVerify(accept.devicePub, transcript, accept.deviceSig) ||
+          mobileIdentityId("dev", accept.devicePub) !== accept.deviceId) throw invalidFrame();
+      const old = this.state.devices.find(device => device.deviceId === accept.deviceId);
+      if (!old && this.state.devices.length >= maxDevices)
+        throw failedPrecondition("Remove an existing mobile device first.", { code: "MOBILE_DEVICE_LIMIT" });
+      const timestamp = new Date(now).toISOString();
+      const record = { deviceId: accept.deviceId, deviceName: accept.deviceName, deviceSigningPublicKey: accept.devicePub,
+        pairedAt: old?.pairedAt ?? timestamp, lastSeenAt: timestamp };
+      await this.save({ ...this.state, devices: [...this.state.devices.filter(device => device.deviceId !== accept.deviceId), record] });
+      this.mutualOffers.delete(nonce);
+      return true;
+    });
+  }
+
+  drainMutualNodes(params: Record<string, unknown>): Promise<z.infer<typeof queuedNodeSchema>[]> {
+    const { claimed = [] } = parseWithSchema(z.strictObject({ claimed: z.array(queuedNodeSchema.shape.receipt).optional() }), params);
+    return this.queue.run(async () => {
+      const current = this.state.mutualNodes ?? [];
+      const receipts = new Set(claimed);
+      const pending = current.filter(node => !receipts.has(node.receipt));
+      if (pending.length !== current.length) await this.save({ ...this.state, mutualNodes: pending });
+      return pending;
+    });
+  }
+
+  private exchangeMutual(peer: LogicalPeer, params: Record<string, unknown>): Promise<MutualPairingAccept> {
+    return this.queue.run(async () => {
+      const until = peer.mutualEligibleUntil;
+      peer.mutualEligibleUntil = undefined;
+      const now = this.now();
+      const deviceId = peer.deviceId;
+      if (!deviceId || !this.peers.has(peer) || until === undefined || now >= until || !this.options.clientSigningKey)
+        throw mutualNotOffered();
+      const offer = parseWithSchema(offerSchema, params);
+      const { key, hostId } = await this.identity();
+      if (offer.hostId === hostId) throw selfPair();
+      try {
+        mobileBytes(offer.nonce, 16);
+        if (Math.abs(now - offer.ts) > 120_000 || mobileIdentityId("host", offer.hostPub) !== offer.hostId ||
+            !mobileVerify(offer.hostPub, mobileMutualOfferTranscript(hostId, deviceId, offer), offer.hostSig)) throw invalidFrame();
+        for (const url of [...offer.endpoints.lan, ...offer.endpoints.privateNet]) remoteEndpoint(url);
+        if (offer.endpoints.relayUrl) remoteEndpoint(offer.endpoints.relayUrl, true);
+      } catch { throw invalidFrame(); }
+      const clientKey = await this.options.clientSigningKey();
+      if (!this.peers.has(peer) || this.now() >= until) throw mutualNotOffered();
+      const devicePub = mobilePublicKey(clientKey);
+      const accept = { deviceId: mobileIdentityId("dev", devicePub), devicePub, deviceName: this.state.config.hostAlias, ts: this.now() };
+      const transcript = mobileMutualAcceptTranscript(hostId, deviceId, offer.hostId, offer.nonce, accept);
+      const reply = { ...accept, hostSig: mobileSign(key, transcript), deviceSig: mobileSign(clientKey, transcript) };
+      const profile: BoundHostProfile = { hostId: offer.hostId, hostAlias: offer.hostAlias,
+        hostSigningPublicKey: offer.hostPub, endpoints: offer.endpoints, deviceId: accept.deviceId,
+        pairedAt: new Date(now).toISOString() };
+      const queued = (this.state.mutualNodes ?? []).filter(node => node.profile.hostId !== offer.hostId);
+      await this.save({ ...this.state, mutualNodes: [...queued, { profile, receipt: randomUUID() }] });
+      this.options.onMutualPaired?.();
+      return reply;
+    });
   }
 
   listDevices(): RemoteDeviceStatus[] {
@@ -394,6 +529,7 @@ export class RemoteNodeGateway {
       this.listener = undefined;
       await closeListener(listener);
       this.nonces.clear();
+      this.mutualOffers.clear();
       this.events.length = 0;
     });
   }
@@ -515,8 +651,8 @@ export class RemoteNodeGateway {
       if (expires <= now) this.nonces.delete(nonce);
     }
     if (this.nonces.has(nonceKey) || this.nonces.size >= 8192) throw invalidFrame();
+    const pairing = hello.mode === "pair" ? this.pairing : undefined;
     if (hello.mode === "pair") {
-      const pairing = this.pairing;
       if (!pairing || pairing.id !== hello.pairingId || now > pairing.expiresAt || !mobilePairingProofMatches(pairing.secret, hello)) {
         throw pairingInvalid();
       }
@@ -542,6 +678,7 @@ export class RemoteNodeGateway {
       this.nonces.set(nonceKey, now + 300_000);
       if (!this.peers.has(peer)) return;
       peer.deviceId = hello.deviceId;
+      if (pairing?.allowMutual) peer.mutualEligibleUntil = this.now() + mutualEligibleMs;
       peer.cipher = cipher;
       cipher = undefined;
       clearTimeout(peer.timeout);
@@ -552,6 +689,8 @@ export class RemoteNodeGateway {
   private async rpc(peer: LogicalPeer, method: string, params: Record<string, unknown>) {
     assertRemoteRuntimeAccess(this.state.config.allowSecretReveal, method, params);
     switch (method) {
+      case "remote.pairing.mutualExchange":
+        return this.exchangeMutual(peer, params);
       case "remote.session.info": {
         const { hostId } = await this.identity();
         const shellUiMountKey = await Promise.resolve().then(() => this.options.assets.manifest({ scope: "app" }))

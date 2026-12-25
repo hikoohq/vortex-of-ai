@@ -4,6 +4,7 @@ import {
 } from "node:crypto";
 import {
   mobileClientTranscript, mobileServerTranscript, type MobileClientHello, type MobileEncryptedFrame, type MobileServerHello,
+  type MutualPairingAccept, type MutualPairingOffer,
 } from "@hikoo-core/ai-law-contracts";
 
 const spki = {
@@ -54,6 +55,23 @@ export function mobileVerify(publicKey: string, transcript: string, signature: s
   } catch {
     return false;
   }
+}
+
+export function decodeMobilePairingCode(input: string): unknown {
+  let text = input.trim();
+  if (text.startsWith("hikoo-pair://")) text = new URL(text).searchParams.get("code") ?? "";
+  if (!text.startsWith("HIKOO1-") || text.length > 4096) throw new Error("Invalid pairing prefix.");
+  return JSON.parse(mobileBytes(text.slice(7)).toString("utf8"));
+}
+
+export function mobileMutualOfferTranscript(peerHostId: string, peerDeviceId: string,
+  { hostId, hostPub, hostAlias, nonce, ts }: Omit<MutualPairingOffer, "hostSig">): string {
+  return ["hikoo-mutual-v1:offer", peerHostId, peerDeviceId, hostId, hostPub, hostAlias, nonce, ts].join("\n");
+}
+
+export function mobileMutualAcceptTranscript(hostId: string, peerDeviceId: string, peerHostId: string, nonce: string,
+  { deviceId, devicePub, deviceName, ts }: Omit<MutualPairingAccept, "hostSig" | "deviceSig">): string {
+  return ["hikoo-mutual-v1:accept", hostId, peerDeviceId, peerHostId, nonce, deviceId, devicePub, deviceName, ts].join("\n");
 }
 
 export function mobilePairingProof(token: string, hello: Omit<MobileClientHello, "sig">): Buffer {

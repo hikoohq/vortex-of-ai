@@ -29,7 +29,7 @@ import { RuntimeSwitcher } from "./runtime-switcher.js";
 const execFileAsync = promisify(execFile);
 export const VERSION_HANDOFF_FLAG = "--hikoo-version-handoff";
 
-export interface SkyDesktopOptions extends Omit<LaunchSkyShellOptions, "preferences" | "userDataDir" | "hikooHome" | "avatarsDir" | "openTool" | "closeTool" | "emitMainEvent" | "navigateHost" | "focusHostTerminal" | "throne" | "runtime" | "installAndRestart" | "quitForInstaller"> {
+export interface SkyDesktopOptions extends Omit<LaunchSkyShellOptions, "preferences" | "userDataDir" | "hikooHome" | "avatarsDir" | "openTool" | "closeTool" | "emitMainEvent" | "navigateHost" | "focusHostTerminal" | "throne" | "runtime" | "openRuntimeWindow" | "runtimeWindowId" | "installAndRestart" | "quitForInstaller"> {
   home?: string;
   /** Default standalone plugin ID opened instead of the main host window. */
   defaultTool?: string;
@@ -204,6 +204,8 @@ export async function launchSkyDesktop(options: SkyDesktopOptions): Promise<SkyD
     return true;
   }
   const windows = new Map<string, Promise<SkyShellInstance>>();
+  const nodeRuntimes = new Set<RuntimeSwitcher>();
+  const isNodeWindow = (id: string) => id.startsWith("node:");
   let mainWindow: SkyShellInstance | undefined;
   let runtime: RuntimeSwitcher | undefined;
   const emitWindowEvent = (id: string, topic: string, payload: unknown) => {
@@ -219,7 +221,7 @@ export async function launchSkyDesktop(options: SkyDesktopOptions): Promise<SkyD
         powerSaveBlocker: Boolean(electron.powerSaveBlocker),
         beforeSwitch: () => {
           mainWindow?.resetRuntime?.();
-          for (const id of windows.keys()) if (id !== "app") void close(id);
+          for (const id of windows.keys()) if (id !== "app" && !isNodeWindow(id)) void close(id);
         },
       });
     }
@@ -289,6 +291,7 @@ export async function launchSkyDesktop(options: SkyDesktopOptions): Promise<SkyD
       return mainWindow.submitSecretaryFeedback(params);
     });
     app.once("before-quit", () => {
+      for (const node of nodeRuntimes) node.dispose();
       runtime?.dispose(); offPowerPreferences?.(); power?.dispose();
       unsubscribe?.(); offGet?.(); offSet?.(); offTrash?.(); offReveal?.(); offFeedback?.();
     });
@@ -361,7 +364,16 @@ export async function launchSkyDesktop(options: SkyDesktopOptions): Promise<SkyD
   async function create(id: string): Promise<SkyShellInstance> {
     const throne = await throneReady;
     let entry = options.entry;
-    if (id === "harness") {
+    let windowRuntime = id === "app" ? runtime : undefined;
+    let nodeWindow: SkyShellInstance | undefined;
+    const runtimeWindowId = isNodeWindow(id) ? id.slice("node:".length) : undefined;
+    if (runtimeWindowId !== undefined) {
+      if (!runtime) throw notSupported("Opening a runtime window requires the desktop host.");
+      const target = await runtime.describeTarget(runtimeWindowId);
+      entry = { ...entry, title: "Hikoo · " + target.hostAlias };
+      windowRuntime = runtime.forWindow(runtimeWindowId, () => nodeWindow?.resetRuntime?.());
+      nodeRuntimes.add(windowRuntime);
+    } else if (id === "harness") {
       entry = { mode: "standalone", builtinTarget: "harness", appId: options.entry.appId,
         title: "Harness · AI 工具", entryUrl: options.entry.entryUrl };
     } else if (id !== "app") {
@@ -373,10 +385,15 @@ export async function launchSkyDesktop(options: SkyDesktopOptions): Promise<SkyD
         title: id === defaultTarget && options.defaultTool ? options.entry.title : (manifest.ui.title ?? manifest.name),
         entryUrl: "vortex://" + id + "/" };
     }
-    return launch({ ...options, entry, throne: id === "app" ? runtime?.throne ?? throne : throne,
-      runtime: id === "app" ? runtime : undefined, electron, preferences, userDataDir: dataDir, hikooHome: realHome, avatarsDir,
+    const disposeNode = () => {
+      if (windowRuntime && nodeRuntimes.delete(windowRuntime)) windowRuntime.dispose();
+    };
+    try {
+      const view = await launch({ ...options, entry, throne: windowRuntime?.throne ?? throne,
+      runtime: windowRuntime, runtimeWindowId, electron, preferences, userDataDir: dataDir, hikooHome: realHome, avatarsDir,
+      openRuntimeWindow: async target => { await open("node:" + target); return true; },
       getShellLogPath: () => shellLogPath,
-      staticRootDir: id === "app" || id === "harness" ? options.staticRootDir : undefined,
+      staticRootDir: id === "app" || id === "harness" || isNodeWindow(id) ? options.staticRootDir : undefined,
       openTool: async (key) => { await open(toolId(key)); },
       closeTool: (key) => close(toolId(key)),
       emitMainEvent: (topic, payload) => emitWindowEvent("app", topic, payload),
@@ -402,7 +419,17 @@ export async function launchSkyDesktop(options: SkyDesktopOptions): Promise<SkyD
         await finishVersionHandoff();
         quitAfterHandoff();
       },
-    });
+      });
+      if (runtimeWindowId !== undefined) {
+        nodeWindow = view;
+        if (view.window.isDestroyed()) disposeNode();
+        else view.window.once("closed", disposeNode);
+      }
+      return view;
+    } catch (error) {
+      disposeNode();
+      throw error;
+    }
   }
 
   async function close(id: string): Promise<void> {
@@ -414,8 +441,9 @@ export async function launchSkyDesktop(options: SkyDesktopOptions): Promise<SkyD
   }
 
   async function open(id: string): Promise<SkyShellInstance> {
-    if (id !== "app" && runtime?.remote) throw notSupported("Standalone windows require the local runtime.");
-    if (id !== "app" && id !== "harness") {
+    if (id !== "app" && !isNodeWindow(id) && runtime?.target.kind === "remote")
+      throw notSupported("Standalone windows require the local runtime.");
+    if (id !== "app" && id !== "harness" && !isNodeWindow(id)) {
       const throne = await throneReady;
       if (!(await throne.listPlugins()).some(plugin => plugin.id === id)) {
         await close(id);

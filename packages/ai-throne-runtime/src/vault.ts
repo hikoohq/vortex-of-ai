@@ -166,21 +166,28 @@ export class SecretVault {
     return { data, iv: iv.toString("base64"), tag: cipher.getAuthTag().toString("base64") };
   }
   private mobileSigningKey?: Promise<KeyObject>;
+  private readonly mobileClientKeyQueue = new SerialQueue();
 
   getMobileSigningKey(): Promise<KeyObject> {
-    return this.mobileSigningKey ??= this.loadMobileSigningKey().catch(error => {
+    return this.mobileSigningKey ??= this.loadMobileSigningKey("mobile/host-signing-key").catch(error => {
       this.mobileSigningKey = undefined;
       throw error;
     });
   }
 
-  private async loadMobileSigningKey(): Promise<KeyObject> {
-    const path = "mobile/host-signing-key";
-    if (Object.hasOwn(this.state.secrets, path)) {
-      const der = Buffer.from(this.decrypt(path), "base64");
+  ensureMobileClientSigningKey(existingPkcs8B64?: string): Promise<KeyObject> {
+    return this.mobileClientKeyQueue.run(() => this.loadMobileSigningKey("mobile/client-signing-key", existingPkcs8B64));
+  }
+
+  private async loadMobileSigningKey(path: string, existingPkcs8B64?: string): Promise<KeyObject> {
+    const saved = Object.hasOwn(this.state.secrets, path) ? this.decrypt(path) : undefined;
+    const encoded = existingPkcs8B64 ?? saved;
+    if (encoded !== undefined) {
+      const der = Buffer.from(encoded, "base64");
       try {
         const key = createPrivateKey({ key: der, type: "pkcs8", format: "der" });
-        if (key.asymmetricKeyType !== "ed25519") throw failedPrecondition("Invalid mobile host signing key.");
+        if (key.asymmetricKeyType !== "ed25519") throw failedPrecondition("Invalid mobile signing key.");
+        if (saved !== encoded) await this.storeSecret(path, encoded);
         return key;
       } finally { der.fill(0); }
     }

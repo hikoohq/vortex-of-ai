@@ -8,11 +8,11 @@ import { test, type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import {
-  MOBILE_DIRECT_PATH, REMOTE_ASSET_CHUNK_BYTES, supportsEmbeddedTerminal, type RemoteGatewayStatus,
+  errorRef, MOBILE_DIRECT_PATH, REMOTE_ASSET_CHUNK_BYTES, supportsEmbeddedTerminal, type RemoteGatewayStatus,
   type TerminalAttachResult, type TerminalDataEvent,
 } from "@hikoo-core/ai-law-contracts";
 import { writeResource } from "@hikoo-core/ai-scroll-spec";
-import { generateMobileSigningKey } from "@hikoo-core/ai-tide-core";
+import { decodeMobilePairingCode, generateMobileSigningKey } from "@hikoo-core/ai-tide-core";
 import { PtyManager } from "../pty-manager.js";
 import type { TerminalPeer } from "../pty-session.js";
 import { RemoteAssetCache } from "../remote-asset-cache.js";
@@ -46,8 +46,10 @@ async function fixture(t: TestContext) {
     avatarsDir: join(home, "avatars"),
   });
   const key = generateMobileSigningKey();
+  const clientKey = generateMobileSigningKey();
   const open = (invoke: RemoteNodeGatewayOptions["invoke"] = async () => null, detachPeer?: RemoteNodeGatewayOptions["detachPeer"]) =>
-    RemoteNodeGateway.open({ privateRoot, hikooHome: home, assets, signingKey: async () => key, invoke, detachPeer });
+    RemoteNodeGateway.open({ privateRoot, hikooHome: home, assets, signingKey: async () => key,
+      clientSigningKey: async () => clientKey, invoke, detachPeer });
   return { root, home, privateRoot, UI, plugin, assets, open, index, payload };
 }
 
@@ -92,6 +94,39 @@ test("remote policy covers delegated plaintext reads and protects the node contr
   }
   assert.throws(() => assertRemoteRuntimeAccess(true, "preferences.update", { externalMcpEnabled: true }), { code: "FORBIDDEN" });
   assert.doesNotThrow(() => assertRemoteRuntimeAccess(false, "throne.call", { method: "mcp.secrets.status" }));
+  for (const method of ["remote.client.ensureKey", "remote.client.drainMutualNodes", "remote.pairing.prepareMutual", "remote.pairing.commitMutual"]) {
+    assert.throws(() => assertRemoteRuntimeAccess(true, method, {}), { code: "FORBIDDEN" });
+    assert.throws(() => assertRemoteRuntimeAccess(true, "throne.callCapability", {
+      method: "secretary.delegate", params: { target: "core", method },
+    }), { code: "FORBIDDEN" });
+  }
+  assert.throws(() => assertRemoteRuntimeAccess(true, "throne.call", {
+    method: "remote.pairing.create", params: { allowMutual: true },
+  }), { code: "FORBIDDEN" });
+});
+
+test("an ordinary pairing has no mutual eligibility on its encrypted pair channel", { timeout: 12_000 }, async t => {
+  const f = await fixture(t);
+  const gateway = await f.open();
+  t.after(() => gateway.stop());
+  const port = process.env.HIKOO_TEST_GATEWAY_PORT;
+  const status = await gateway.configUpdate({ enabled: true, listenHost: "127.0.0.1", ...(port && { port: Number(port) }) });
+  await gateway.configUpdate({ privateNet: ["ws://127.0.0.1:" + status.port + MOBILE_DIRECT_PATH] });
+  const { code } = await gateway.createPairing();
+  assert.equal(Object.hasOwn(decodeMobilePairingCode(code) as object, "mutual"), false);
+  const client = await RemoteThroneClient.pair(code, {
+    identity: generateMobileSigningKey(), cacheRoot: join(f.root, "Remote Asset Cache"),
+  });
+  t.after(() => client.close());
+  await assert.rejects(client.request("remote.pairing.mutualExchange"), error => {
+    const denied = error as { code: "FORBIDDEN"; details: { code: string } };
+    assert.equal(denied.code, "FORBIDDEN");
+    assert.equal(denied.details.code, "REMOTE_MUTUAL_NOT_OFFERED");
+    assert.equal(errorRef(denied), "MB-1110");
+    return true;
+  });
+  assert.equal(client.target.status, "connected");
+  assert.equal(gateway.listDevices().length, 1);
 });
 
 test("real asset roots with spaces reject traversal and external symlinks", async t => {

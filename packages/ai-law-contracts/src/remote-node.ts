@@ -42,6 +42,39 @@ export interface MobilePairingPayloadV1 {
   lan: string[];
   vpn: string[];
   relay?: string;
+  mutual?: boolean;
+}
+
+export interface MutualPairingOffer {
+  hostId: string;
+  hostAlias: string;
+  hostPub: string;
+  endpoints: HostEndpointCandidates;
+  nonce: string;
+  ts: number;
+  hostSig: string;
+}
+
+export interface MutualPairingAccept {
+  deviceId: string;
+  devicePub: string;
+  deviceName: string;
+  ts: number;
+  hostSig: string;
+  deviceSig: string;
+}
+
+export interface MutualPairingResult {
+  requested: boolean;
+  completed: boolean;
+  errorCode?: string;
+}
+
+export const REMOTE_MUTUAL_PAIRED_EVENT = "remote.mutual.paired";
+
+export function isLocalRemotePairingMethod(method: string): boolean {
+  return method.startsWith("remote.client.") ||
+    method === "remote.pairing.prepareMutual" || method === "remote.pairing.commitMutual";
 }
 
 export interface RemotePairingResult {

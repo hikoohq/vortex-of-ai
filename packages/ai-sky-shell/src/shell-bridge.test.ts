@@ -6,9 +6,11 @@ import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { runInNewContext } from "node:vm";
 import type * as Electron from "electron";
-import type { PluginInventory } from "@hikoo-core/ai-throne-runtime";
+import { RemoteThroneClient, type PluginInventory } from "@hikoo-core/ai-throne-runtime";
 import {
-  CHANNEL_PROVIDER_CAPABILITY, FEEDBACK_PREFILL_EVENT, MARKET_PLUGIN_ID, VORTEX_BRIDGE_GLOBAL, sanitizeUiPreferences,
+  CHANNEL_PROVIDER_CAPABILITY, FEEDBACK_PREFILL_EVENT, MARKET_PLUGIN_ID, SHELL_NODE_EVENT, SHELL_RUNTIME_CHANGED_EVENT,
+  VORTEX_BRIDGE_GLOBAL, sanitizeUiPreferences, unavailable,
+  type BoundHostProfile, type RuntimeTargetSnapshot, type ShellRuntimeState,
   type EmbeddedViewBounds, type FeedbackDiagnostics, type FeedbackExportResult, type FeedbackPrefillPayload,
   type FeedbackSubmitResult, type RpcCallContext, type RpcHandler,
   type ShellHostBridge,
@@ -50,19 +52,31 @@ async function fixture(t: TestContext, {
   if (withQuickFeedbackOverlay) overlayFiles.push("quick-feedback.html", "quick-feedback.js", "quick-feedback.css");
   await Promise.all(overlayFiles.map(file => writeFile(join(root, "ui", file), "")));
   const preload = await readFile(new URL("./preload.cjs", import.meta.url), "utf8");
-  const protocol = { handle() {}, registerSchemesAsPrivileged() {} };
-  const session = { protocol, on() {}, off() {}, setPermissionRequestHandler() {}, setPermissionCheckHandler() {} };
+  function createSession() {
+    const handlers = new Map<string, (request: Request) => Promise<Response>>();
+    const protocol = { handle: handlers.set.bind(handlers), registerSchemesAsPrivileged() {} };
+    return { protocol, handlers, on() {}, off() {}, setPermissionRequestHandler() {}, setPermissionCheckHandler() {} };
+  }
+  const session = createSession();
+  const partitions = new Map<string, ReturnType<typeof createSession>>();
+  function fromPartition(partition?: string) {
+    if (!partition) return session;
+    let next = partitions.get(partition);
+    if (!next) partitions.set(partition, next = createSession());
+    return next;
+  }
   let nextId = 0;
   const allContents = new Map<number, Contents>();
   class Contents extends EventEmitter {
     readonly id = ++nextId;
     readonly mainFrame = { url: "" };
-    readonly session = session;
+    readonly session: ReturnType<typeof createSession>;
     readonly sent: unknown[][] = [];
     readonly edits: string[] = [];
     captures = 0;
-    constructor() {
+    constructor(partition?: string) {
       super();
+      this.session = fromPartition(partition);
       allContents.set(this.id, this);
     }
     async loadURL(url: string) {
@@ -87,17 +101,20 @@ async function fixture(t: TestContext, {
   }
   const createdViews: ContentsView[] = [];
   class ContentsView {
-    readonly webContents = new Contents();
+    readonly webContents: Contents;
     bounds: EmbeddedViewBounds = { x: 0, y: 0, width: 0, height: 0 };
     visible = true;
-    constructor(readonly options: Electron.WebContentsViewConstructorOptions) { createdViews.push(this); }
+    constructor(readonly options: Electron.WebContentsViewConstructorOptions) {
+      this.webContents = new Contents(options.webPreferences?.partition);
+      createdViews.push(this);
+    }
     setBackgroundColor() {}
     setBounds(bounds: EmbeddedViewBounds) { this.bounds = bounds; }
     getBounds() { return this.bounds; }
     setVisible(visible: boolean) { this.visible = visible; }
   }
   class Window extends EventEmitter {
-    readonly webContents = new Contents();
+    readonly webContents: Contents;
     readonly contentView = {
       children: [] as ContentsView[],
       addChildView: (view: ContentsView) => {
@@ -108,7 +125,10 @@ async function fixture(t: TestContext, {
         this.contentView.children = this.contentView.children.filter(child => child !== view);
       },
     };
-    constructor(readonly options: Electron.BrowserWindowConstructorOptions) { super(); }
+    constructor(readonly options: Electron.BrowserWindowConstructorOptions) {
+      super();
+      this.webContents = new Contents(options.webPreferences?.partition);
+    }
     async loadURL(url: string) { await this.webContents.loadURL(url); }
     getContentBounds() { return { x: 0, y: 0, width: 1380, height: 880 }; }
     isDestroyed() { return false; }
@@ -128,7 +148,7 @@ async function fixture(t: TestContext, {
   const popupMenus: Array<{ window: Window; items: Electron.MenuItemConstructorOptions[] }> = [];
   const copiedLinks: string[] = [];
   const electron = {
-    app, BrowserWindow: Window, WebContentsView: ContentsView, protocol, session: { defaultSession: session },
+    app, BrowserWindow: Window, WebContentsView: ContentsView, protocol: session.protocol, session: { defaultSession: session, fromPartition },
     webContents: { fromId: (id: number) => allContents.get(id) },
     nativeImage: { createFromBuffer: () => ({ toBitmap: () => Buffer.alloc(0) }) },
     nativeTheme: {}, ipcMain: { handle: ipcHandlers.set.bind(ipcHandlers) },
@@ -194,6 +214,185 @@ test("the preferences IPC returns the validation code and reason as bridge data"
   assert.deepEqual(await host.getPreferences(), before);
   const saved = await host.setPreferencesEnvelope!({ defaultWorkspacesDir: join(f.root, "workspaces") });
   assert.equal(saved.result?.defaultWorkspacesDir, join(f.root, "workspaces"));
+});
+
+function boundNode(hex: string, hostAlias: string): BoundHostProfile {
+  return { hostId: "hk_host_" + hex.repeat(32), hostAlias, hostSigningPublicKey: "public",
+    deviceId: "hk_dev_" + "d".repeat(32), endpoints: { lan: [], privateNet: [] }, pairedAt: "2026-12-25T00:00:00.000Z" };
+}
+
+test("desktop scoped IPC isolates an offline target, cancels a deselected retry and filters node events", { timeout: 10_000 }, async t => {
+  const f = await fixture(t);
+  const a = boundNode("a", "Node A");
+  const c = boundNode("c", "Node C");
+  await writeFile(join(f.root, "remote-nodes.json"), JSON.stringify([a, c]));
+  const avatarsDir = join(f.root, "avatars");
+  await mkdir(avatarsDir);
+  await writeFile(join(avatarsDir, "same.png"), "local avatar");
+  const localEvents = new EventEmitter();
+  f.throne.onEvent = listener => {
+    localEvents.on("event", listener);
+    return () => { localEvents.off("event", listener); };
+  };
+  const calls: { node: string; id: string; method: string; version?: string }[] = [];
+  f.throne.call = async (id, method, _params, context) => {
+    calls.push({ node: "local", id, method, version: context?.expectedPluginVersion });
+    return "local";
+  };
+  const remoteEvents = new EventEmitter();
+  const makeRemote = (profile: BoundHostProfile, closed: () => void): RemoteThroneClient => ({
+    profile,
+    target: { kind: "remote", hostId: profile.hostId, hostAlias: profile.hostAlias, status: "connected", platform: "darwin" } satisfies RuntimeTargetSnapshot,
+    listPlugins: f.throne.listPlugins,
+    getPluginManifest: (id: string) => ({ id, version: "2.1.0", ui: { entry: "ui/index.html" } }),
+    getPluginBaseDir: f.throne.getPluginBaseDir,
+    request: async () => ({}),
+    call: async (id: string, method: string, _params: object, context: RpcCallContext) => {
+      calls.push({ node: profile.hostId, id, method, version: context.expectedPluginVersion });
+      return profile.hostId;
+    },
+    onEvent: (listener: Parameters<RemoteThroneClient["onEvent"]>[0]) => {
+      remoteEvents.on("event", listener);
+      return () => { remoteEvents.off("event", listener); };
+    },
+    onStateChanged: () => () => {},
+    fetchAvatar: async () => ({ bytes: Buffer.from("remote avatar"), mimeType: "image/png" }),
+    close: closed,
+  } as unknown as RemoteThroneClient);
+  let readyToCancel!: (signal: AbortSignal) => void;
+  const waiting = new Promise<AbortSignal>(resolve => { readyToCancel = resolve; });
+  let finishDial!: () => void;
+  const delayed = new Promise<void>(resolve => { finishDial = resolve; });
+  let countC = 0;
+  let closedC = false;
+  const remoteA = makeRemote(a, () => {});
+  t.mock.method(RemoteThroneClient, "connect", async (profile: BoundHostProfile, opts: { signal: AbortSignal }) => {
+    if (profile.hostId === a.hostId) return remoteA;
+    if (++countC === 1) throw unavailable("Node C is offline.");
+    readyToCancel(opts.signal);
+    await delayed;
+    return makeRemote(c, () => { closedC = true; });
+  });
+  const prefs = new PreferencesStore();
+  const runtime = new RuntimeSwitcher({
+    userDataDir: f.root, hikooHome: f.root, local: f.throne, localPreferences: prefs, powerSaveBlocker: false, beforeSwitch() {},
+  });
+  const main = await launchSkyShell({ entry, electron: f.electron, throne: runtime.throne, runtime, userDataDir: f.root,
+    hikooHome: f.root, staticRootDir: join(f.root, "ui"), avatarsDir });
+  t.after(async () => { finishDial(); await main.close(); runtime.dispose(); });
+  const window = f.asWindow(main.window);
+  const host = f.bridge(window);
+  const plugin = await f.mount(main, official);
+  const pluginContents = window.contentView.children.at(-1)!.webContents;
+  const other = await f.mount(main, community);
+  const communityContents = window.contentView.children.at(-1)!.webContents;
+  const settled = new Promise<void>(resolve => {
+    const off = runtime.throne.onEvent((topic, payload) => {
+      if (topic !== SHELL_RUNTIME_CHANGED_EVENT) return;
+      const statuses = (payload as ShellRuntimeState).selectedTargets.map(target => target.status);
+      if (statuses.join() === "connected,connected,offline") { off(); resolve(); }
+    });
+  });
+  const selecting = await host.invoke<ShellRuntimeState>("shell.runtime.setSelection", { nodeIds: ["local", a.hostId, c.hostId] });
+  assert.deepEqual(selecting.selectedNodeIds, ["local", a.hostId, c.hostId]);
+  await settled;
+  assert.equal((await plugin.invoke<ShellRuntimeState>("shell.runtime.getState")).activeTarget.hostId, "local");
+  assert.equal((await plugin.invoke<ShellRuntimeState>("shell.runtime.setViewMode", { multiViewMode: "overview" })).multiViewMode, "overview");
+  assert.deepEqual((await plugin.invoke<ShellRuntimeState>("shell.runtime.switch", { target: "local", keepMultiSelection: true })).selectedNodeIds,
+    ["local", a.hostId, c.hostId]);
+  for (const method of ["shell.runtime.pair", "shell.runtime.remove", "shell.runtime.setSelection"]) {
+    await assert.rejects(plugin.invoke(method), { code: "FORBIDDEN" });
+  }
+  await assert.rejects(other.invoke("shell.runtime.getState"), { code: "FORBIDDEN" });
+  await assert.rejects(other.invoke("shell.node.invoke", { nodeId: a.hostId, method: "groups.send" }), { code: "FORBIDDEN" });
+  const before = calls.length;
+  await assert.rejects(plugin.invoke("shell.node.invoke", { nodeId: c.hostId, method: "groups.send", params: { workspaceId: "demo" } }),
+    { code: "UNAVAILABLE" });
+  assert.equal(calls.length, before);
+  assert.equal(await plugin.invoke("shell.node.invoke", { nodeId: a.hostId, method: "groups.send", params: { workspaceId: "demo" } }), a.hostId);
+  assert.equal(await plugin.invoke("shell.node.invoke", { nodeId: "local", method: "groups.send", params: { workspaceId: "demo" } }), "local");
+  assert.equal(await plugin.invoke("shell.node.invoke", { nodeId: a.hostId, method: "quota.list" }), a.hostId);
+  assert.deepEqual(calls.slice(before).map(call => [call.node, call.id, call.method, call.version]), [
+    [a.hostId, official, "groups.send", "2.1.0"],
+    ["local", official, "groups.send", "1.0.0"],
+    [a.hostId, "vortex.core", "quota.list", "2.1.0"],
+  ]);
+  await assert.rejects(plugin.invoke("shell.node.invoke", { nodeId: a.hostId, method: "throne.call",
+    params: { pluginId: "vortex.core", method: "remote.client.ensureKey" } }), { code: "FORBIDDEN" });
+
+  const terminal = { terminalId: "same", attachId: "scoped" };
+  localEvents.emit("event", "groups.changed", { shared: true });
+  remoteEvents.emit("event", "groups.changed", { shared: true }, "plugin:" + official);
+  remoteEvents.emit("event", "terminal.data", terminal, undefined, pluginContents.id);
+  const scoped = (contents: typeof pluginContents) => contents.sent.filter(([, topic]) => topic === SHELL_NODE_EVENT);
+  assert.deepEqual(scoped(window.webContents).map(([, , payload]) => payload), [
+    { nodeId: "local", topic: "groups.changed", payload: { shared: true } },
+  ]);
+  assert.ok(window.webContents.sent.some(([, topic]) => topic === "groups.changed"));
+  assert.deepEqual(scoped(pluginContents).map(([, , payload]) => payload), [
+    { nodeId: "local", topic: "groups.changed", payload: { shared: true } },
+    { nodeId: a.hostId, topic: "groups.changed", payload: { shared: true } },
+    { nodeId: a.hostId, topic: "terminal.data", payload: terminal },
+  ]);
+  assert.deepEqual(scoped(communityContents), []);
+
+  const requestAvatar = (id: string) => window.webContents.session.handlers.get("vortex")!(
+    new Request("vortex://avatars/same.png?nodeId=" + id));
+  assert.equal(await (await requestAvatar("local")).text(), "local avatar");
+  assert.equal(await (await requestAvatar(a.hostId)).text(), "remote avatar");
+  assert.equal((await requestAvatar(c.hostId)).status, 404);
+  const retry = plugin.invoke<ShellRuntimeState>("shell.runtime.retry", { hostId: c.hostId });
+  const signal = await waiting;
+  await host.invoke("shell.runtime.setSelection", { nodeIds: ["local", a.hostId] });
+  assert.equal(signal.aborted, true);
+  finishDial();
+  assert.deepEqual((await retry).selectedNodeIds, ["local", a.hostId]);
+  assert.equal(closedC, true);
+  assert.deepEqual(JSON.parse(await readFile(join(f.root, "remote-selection.json"), "utf8")), {
+    selectedNodeIds: ["local", a.hostId], primaryNodeId: "local", multiViewMode: "overview",
+  });
+});
+
+test("desktop runtime windows use isolated state and reuse their target key in the Electron mock", async t => {
+  const f = await fixture(t);
+  setEnv(t, "HIKOO_PRIVATE_HOME", join(f.root, "private"));
+  setEnv(t, "HIKOO_DISABLE_UPDATE_CHECK", "1");
+  const shells: Awaited<ReturnType<typeof launchSkyShell>>[] = [];
+  const desktop = await launchSkyDesktop({
+    entry, electron: f.electron, throne: f.throne, home: join(f.root, "Open Data"), argv: ["--background"],
+    staticRootDir: join(f.root, "ui"),
+    launchShell: async opts => {
+      const view = await launchSkyShell(opts);
+      shells.push(view);
+      return view;
+    },
+  });
+  assert.ok(desktop);
+  t.after(async () => {
+    for (const view of new Set(shells)) await view.close();
+    f.electron.app.emit("before-quit");
+  });
+  const main = await desktop.openMain();
+  const host = f.bridge(f.asWindow(main.window));
+  const plugin = await f.mount(main, official);
+  const other = await f.mount(main, community);
+  await assert.rejects(other.invoke("shell.runtime.openWindow", { target: "local" }), { code: "FORBIDDEN" });
+  assert.deepEqual(await Promise.all([
+    host.invoke("shell.runtime.openWindow", { target: "local" }),
+    plugin.invoke("shell.runtime.openWindow", { target: "local" }),
+  ]), [true, true]);
+  assert.equal(shells.length, 2);
+  const child = shells[1];
+  const childWindow = f.asWindow(child.window);
+  assert.match(childWindow.options.title!, /^Hikoo · /);
+  assert.notEqual(childWindow.webContents.session, f.asWindow(main.window).webContents.session);
+  assert.deepEqual((await f.bridge(childWindow).invoke<ShellRuntimeState>("shell.runtime.getState")).selectedNodeIds, ["local"]);
+  await f.bridge(childWindow).invoke("shell.runtime.setViewMode", { multiViewMode: "overview" });
+  assert.equal((await host.invoke<ShellRuntimeState>("shell.runtime.getState")).multiViewMode, "merged");
+  await child.close();
+  assert.equal(await host.invoke("shell.runtime.openWindow", { target: "local" }), true);
+  assert.equal(shells.length, 3);
+  await assert.rejects(host.invoke("shell.runtime.openWindow", { target: "unknown" }), { code: "NOT_FOUND" });
 });
 
 test("native context menus use the selected view, live locale, editor flags and safe links", async t => {

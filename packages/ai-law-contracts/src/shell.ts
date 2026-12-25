@@ -1,6 +1,6 @@
 import { isValidPluginId } from "./plugin.js";
 import type { ScenarioRef } from "./platform.js";
-import type { BoundHostProfile, ConnectionTier } from "./remote-node.js";
+import type { BoundHostProfile, ConnectionTier, MutualPairingResult } from "./remote-node.js";
 import { EXTERNAL_TERMINAL_APP_IDS, type DefaultTerminalApp } from "./terminal.js";
 
 export const VORTEX_BRIDGE_GLOBAL = "__vortexShell" as const;
@@ -42,14 +42,47 @@ export interface ShellCapabilities {
 }
 
 export const SHELL_RUNTIME_CHANGED_EVENT = "shell.runtime.changed";
+export const SHELL_NODE_EVENT = "shell.node.event";
+export const MAX_SELECTED_RUNTIME_NODES = 8;
+
+export type MultiNodeViewMode = "merged" | "overview";
+
+export interface ShellNodeEvent {
+  nodeId: string;
+  topic: string;
+  payload: unknown;
+}
 
 export interface ShellRuntimeChanged {
   activeTarget: RuntimeTargetSnapshot;
   capabilities: ShellCapabilities;
+  selectedNodeIds?: string[];
+  selectedTargets?: RuntimeTargetSnapshot[];
+  multiViewMode?: MultiNodeViewMode;
 }
 
 export interface ShellRuntimeState extends ShellRuntimeChanged {
   boundNodes: BoundHostProfile[];
+  selectedNodeIds: string[];
+  selectedTargets: RuntimeTargetSnapshot[];
+  multiViewMode: MultiNodeViewMode;
+}
+
+export interface ShellRuntimePairResult extends ShellRuntimeState {
+  mutualResult: MutualPairingResult;
+}
+
+export function resolveNodeColorSlot(nodeId: string, boundNodes?: readonly BoundHostProfile[]): number {
+  if (nodeId === "local") return 0;
+  if (boundNodes) {
+    const ordered = [...boundNodes].sort((a, b) =>
+      a.pairedAt.localeCompare(b.pairedAt) || a.hostId.localeCompare(b.hostId));
+    const index = ordered.findIndex(node => node.hostId === nodeId);
+    if (index >= 0) return 1 + index % 5;
+  }
+  let hash = 0x811c9dc5;
+  for (const byte of new TextEncoder().encode(nodeId)) hash = Math.imul(hash ^ byte, 0x01000193);
+  return 1 + (hash >>> 0) % 5;
 }
 
 export type ShellMainSection = "chat" | "secretary" | "groups" | "templates" | "historian" | "usage";

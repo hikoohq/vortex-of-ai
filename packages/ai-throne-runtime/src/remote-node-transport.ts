@@ -7,7 +7,7 @@ import {
   type MobileEncryptedFrame, type MobilePairingPayloadV1, type MobileServerHello,
 } from "@hikoo-core/ai-law-contracts";
 import {
-  connectMobileWebSocket, generateMobileEphemeralKey, JsonRpcPeer, mobileBytes, mobileIdentityId,
+  connectMobileWebSocket, decodeMobilePairingCode, generateMobileEphemeralKey, JsonRpcPeer, mobileBytes, mobileIdentityId,
   mobilePairingProof, mobilePublicKey, mobileSessionCipher, mobileSign, mobileVerify,
   type MobileFrameCipher, z,
 } from "@hikoo-core/ai-tide-core";
@@ -15,7 +15,7 @@ import {
 export const remoteTierRank = { lan: 0, private: 1, relay: 2 } satisfies Record<ConnectionTier, number>;
 const startsAfter = { lan: 0, private: 250, relay: 600 } satisfies Record<ConnectionTier, number>;
 
-function endpoint(value: string, relay = false): URL {
+export function remoteEndpoint(value: string, relay = false): URL {
   if (value.length > 512 || /[?#\\\p{Cc}]/u.test(value)) throw Error("Invalid remote endpoint.");
   const url = new URL(value);
   if (url.username || url.password) throw Error("Unexpected credentials in remote endpoint.");
@@ -33,6 +33,7 @@ const pairingSchema = z.object({
   v: z.literal(1), hid: z.string().regex(MOBILE_HOST_ID), alias: z.string().trim().min(1).max(32),
   hpub: z.string(), pid: z.string().regex(MOBILE_SESSION_ID), tok: z.string(), exp: z.number().int().safe(),
   lan: z.array(z.string()).max(16), vpn: z.array(z.string()).max(16), relay: z.string().optional(),
+  mutual: z.boolean().optional(),
 });
 const serverHello = z.strictObject({
   t: z.literal("server_hello"), v: z.literal(1), ephPub: z.string().length(43),
@@ -41,14 +42,11 @@ const serverHello = z.strictObject({
 
 export function parseRemotePairingCode(input: string): MobilePairingPayloadV1 {
   try {
-    let text = input.trim();
-    if (text.startsWith("hikoo-pair://")) text = new URL(text).searchParams.get("code") ?? "";
-    if (!text.startsWith("HIKOO1-") || text.length > 4096) throw Error("Invalid pairing prefix.");
-    const data = pairingSchema.parse(JSON.parse(mobileBytes(text.slice(7)).toString("utf8")));
+    const data = pairingSchema.parse(decodeMobilePairingCode(input));
     mobileBytes(data.tok, 32);
     if (mobileIdentityId("host", data.hpub) !== data.hid || data.exp < Date.now()) throw Error("Invalid pairing identity or expiry.");
-    for (const url of [...data.lan, ...data.vpn]) endpoint(url);
-    if (data.relay) endpoint(data.relay, true);
+    for (const url of [...data.lan, ...data.vpn]) remoteEndpoint(url);
+    if (data.relay) remoteEndpoint(data.relay, true);
     return data;
   } catch {
     throw failedPrecondition("Create a new pairing code on the runtime node.", { code: "MOBILE_PAIRING_INVALID" });
@@ -213,7 +211,7 @@ export async function probeRemoteHost(profile: BoundHostProfile, identity: KeyOb
   ] as const) {
     if (options.betterThan && remoteTierRank[tier] >= remoteTierRank[options.betterThan]) continue;
     for (const value of new Set(urls)) {
-      try { candidates.push({ tier, url: endpoint(value, tier === "relay") }); } catch { /* Try the other configured routes. */ }
+      try { candidates.push({ tier, url: remoteEndpoint(value, tier === "relay") }); } catch { /* Try the other configured routes. */ }
     }
   }
   if (!candidates.length) throw unavailable("No eligible remote endpoint.");

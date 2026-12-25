@@ -1,12 +1,12 @@
 import { realpathSync } from "node:fs";
 import { readFile, realpath, stat } from "node:fs/promises";
-import { conflict, invalidArgument, isValidPluginId } from "@hikoo-core/ai-law-contracts";
+import { conflict, invalidArgument, isValidPluginId, MOBILE_HOST_ID } from "@hikoo-core/ai-law-contracts";
 import { extname, join, resolve } from "node:path";
 import type { Protocol } from "electron";
 import { isPathWithin } from "@hikoo-core/ai-tide-core";
 import { assetMimeType } from "@hikoo-core/ai-throne-runtime";
 
-type AvatarResolver = (file: string) => Promise<{ bytes: Uint8Array; mimeType: string } | undefined> | undefined;
+type AvatarResolver = (file: string, nodeId?: string) => Promise<{ bytes: Uint8Array; mimeType: string } | undefined> | undefined;
 
 export interface StaticProtocolOptions {
   scheme?: string;
@@ -85,17 +85,22 @@ function createRegistry(scheme: string, options: StaticProtocolOptions): StaticP
     if (request.method !== "GET" && request.method !== "HEAD") return new Response(null, { status: 405 });
     const host = url.hostname.toLowerCase();
     const avatar = host === "avatars";
+    const nodeId = avatar ? url.searchParams.get("nodeId") : null;
+    const remoteNode = nodeId !== null && nodeId !== "local";
+    if (remoteNode && (!MOBILE_HOST_ID.test(nodeId) || segments.length !== 1))
+      return new Response("Bad Request", { status: 400 });
+    const avatarCache = nodeId === null && resolveAvatar ? "private, no-store" : "private, max-age=31536000, immutable";
     if (avatar && !AVATAR_EXTENSIONS.has(extname(segments.at(-1) ?? "").toLowerCase()))
       return new Response("Forbidden", { status: 403 });
-    if (avatar && segments.length === 1) {
-      const remote = resolveAvatar?.(segments[0]);
-      if (remote) {
+    if (avatar && segments.length === 1 && nodeId !== "local") {
+      const remote = resolveAvatar?.(segments[0], nodeId ?? undefined);
+      if (remote || remoteNode) {
         try {
           const asset = await remote;
           if (!asset) return new Response("Not Found", { status: 404 });
           return new Response(request.method === "HEAD" ? null : new Uint8Array(asset.bytes), { headers: {
             "content-type": asset.mimeType, "content-security-policy": csp,
-            "x-content-type-options": "nosniff", "cache-control": "private, max-age=31536000, immutable",
+            "x-content-type-options": "nosniff", "cache-control": avatarCache,
           } });
         } catch { return new Response("Not Found", { status: 404 }); }
       }
@@ -117,7 +122,7 @@ function createRegistry(scheme: string, options: StaticProtocolOptions): StaticP
         headers: {
           "content-type": assetMimeType(file),
           "content-security-policy": csp, "x-content-type-options": "nosniff",
-          ...(avatar ? { "cache-control": "private, max-age=31536000, immutable" } : {}),
+          ...(avatar ? { "cache-control": avatarCache } : {}),
         },
       });
     } catch { return new Response("Not Found", { status: 404 }); }

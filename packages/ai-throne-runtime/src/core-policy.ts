@@ -1,4 +1,4 @@
-import { forbidden, type OfficialPrivilege, type RpcCallContext } from "@hikoo-core/ai-law-contracts";
+import { forbidden, isLocalRemotePairingMethod, type OfficialPrivilege, type RpcCallContext } from "@hikoo-core/ai-law-contracts";
 
 export interface CoreAuthority {
   isOfficial(pluginId: string): boolean;
@@ -34,6 +34,10 @@ export const CORE_BASE_POLICY = {
   "remote.config.update": { host: true },
   "remote.pairing.create": { host: true },
   "remote.pairing.cancel": { host: true },
+  "remote.pairing.prepareMutual": { host: true },
+  "remote.pairing.commitMutual": { host: true },
+  "remote.client.ensureKey": { host: true },
+  "remote.client.drainMutualNodes": { host: true },
   "remote.devices.list": { host: true },
   "remote.devices.revoke": { host: true },
   "activity.status": { host: true },
@@ -203,6 +207,10 @@ export function canConfirmHarness(caller: RpcCallContext | undefined, authority:
 }
 
 export function assertCorePolicy(method: CoreMethod, caller: RpcCallContext | undefined, authority: CoreAuthority): void {
+  if (isLocalRemotePairingMethod(method) && (
+    caller?.callerKind !== "host" || (caller.callerId !== "host" && caller.callerId !== "cli-control") ||
+    caller.windowKind === "standalone" || caller.terminalPeer?.webContentsId !== undefined
+  )) throw forbidden("Mutual pairing internals require the local host process.");
   if (method === "harness.confirm") {
     if (canConfirmHarness(caller, authority)) return;
     throw forbidden("Insufficient authority for " + method + ".");
