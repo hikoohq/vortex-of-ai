@@ -2,13 +2,14 @@ import * as assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { generateKeyPairSync } from "node:crypto";
 import { once } from "node:events";
-import { copyFile, mkdir, readFile, realpath, symlink, writeFile } from "node:fs/promises";
+import { copyFile, mkdir, readdir, readFile, realpath, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { test, type TestContext } from "node:test";
 import { ThroneClient } from "../client.js";
 import { resolveCommunityRuntime } from "../community-sandbox.js";
 import { writeLauncher } from "../launchers.js";
+import { openExternalTui } from "../terminal-apps.js";
 import { packRelease, setTestEnv, temporaryDirectory } from "./daemon-fixture.js";
 
 async function appBundle(t: TestContext) {
@@ -101,4 +102,17 @@ test("community and terminal launches use the Helper and the sandbox library roo
   assert.deepEqual(await resolveCommunityRuntime(), { path: helper, libraries: [contents] });
   const launcher = await writeLauncher(root, "", "darwin");
   assert.ok((await readFile(launcher, "utf8")).includes("fileURLWithPath(" + JSON.stringify(helper) + ")"));
+  const prepared = Error("stop after inspecting the TUI request");
+  const terminal = { id: "terminal", name: "Terminal", bundle: "com.apple.Terminal", launch: "document", preferred: true } as const;
+  for (const runAsNode of ["1", "0"]) {
+    const env = { ELECTRON_RUN_AS_NODE: runAsNode };
+    await assert.rejects(openExternalTui(root, terminal, { command: main, args: [], cwd: root, env }, async () => {
+      const launchers = join(root, "launchers");
+      const staged = (await readdir(launchers)).find(name => name.startsWith("tui-"));
+      assert.ok(staged);
+      const { command } = JSON.parse(await readFile(join(launchers, staged, "launch.json"), "utf8"));
+      assert.equal(command, runAsNode === "1" ? helper : main);
+      throw prepared;
+    }), prepared);
+  }
 });

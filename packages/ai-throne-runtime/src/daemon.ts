@@ -45,7 +45,7 @@ import { bundledPluginsDirectory, communityPinSchema, ensureMacLoginShellPath, J
 import { ChaseRuntime, createChasePlugin } from "@hikoo-core/ai-chase-runtime";
 import { SessionHistory } from "./session-history.js";
 import { SessionRecords } from "./session-records.js";
-import { isExternalMcpMethod, ThroneRuntime, WRITTEN_PLUGIN_ID } from "./runtime.js";
+import { isExternalMcpMethod, SECRETARY_REPLY_COMPLETED_EVENT, ThroneRuntime, WRITTEN_PLUGIN_ID } from "./runtime.js";
 import { servicePaths } from "./local-security.js";
 import { protocolMajor, takeDaemonLock, type ClientRole } from "./client.js";
 import { adapterInstaller } from "./adapter-client.js";
@@ -698,6 +698,7 @@ export async function startThroneDaemon(
       };
       const deliver = (topic: string, payload: unknown, owner?: string, terminalPeer?: TerminalPeer) => {
         if (terminalPeer && terminalPeer.connectionId !== connectionId) return;
+        if (topic === SECRETARY_REPLY_COMPLETED_EVENT && (role !== "shell" || standaloneShell)) return;
         if (standaloneShell && topic.startsWith("terminal.")) {
           if (owner !== undefined) return;
           if (topic === "terminal.data") {

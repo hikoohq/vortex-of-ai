@@ -920,8 +920,8 @@ export async function launchSkyShell(
   const emitEvent = (topic: string, payload?: unknown, ownerCallerId?: string, terminalWebContentsId?: number): void => {
     if (topic === SECRETARY_REPLY_COMPLETED_EVENT) {
       if (standalone || ownerCallerId !== SECRETARY_REPLY_EVENT_OWNER) return;
-      for (const [contentsId, page] of pages) {
-        if (page.id === GROUPS_PLUGIN_ID && views.getPluginIdForWebContents(contentsId) === GROUPS_PLUGIN_ID &&
+      for (const contentsId of pages.keys()) {
+        if (views.getPluginIdForWebContents(contentsId) === GROUPS_PLUGIN_ID &&
             views.sendToWebContents(contentsId, topic, payload)) return;
       }
       const prefs = preferences.get();

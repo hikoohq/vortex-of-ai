@@ -7,7 +7,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import {
   failedPrecondition, supportsEmbeddedTerminal, unavailable, type ExternalTerminalAppId, type TerminalAppsResult, type TerminalOpenOptions,
 } from "@hikoo-core/ai-law-contracts";
-import { findPathExecutables, resolveElectronNodeExecPath, runProcess, spawnOwned } from "@hikoo-core/ai-tide-core";
+import { findPathExecutables, resolveElectronNodeExecPath, resolveMacMainAppExecPath, runProcess, spawnOwned } from "@hikoo-core/ai-tide-core";
 import { writeLauncher } from "./launchers.js";
 
 const terminals = [
@@ -192,7 +192,10 @@ export async function openExternalTui(privateRoot: string, app: LaunchableTermin
     await rm(directory, { recursive: true, force: true });
   })();
   try {
-    await writeFile(payload, JSON.stringify({ command: launch.command, args: launch.args, cwd: launch.cwd, env: launch.env }),
+    const runAsNode = launch.env?.ELECTRON_RUN_AS_NODE === "1" &&
+      (launch.command === process.execPath || launch.command === resolveMacMainAppExecPath());
+    const command = runAsNode ? resolveElectronNodeExecPath() : launch.command;
+    await writeFile(payload, JSON.stringify({ command, args: launch.args, cwd: launch.cwd, env: launch.env }),
       { flag: "wx", mode: 0o600 });
     // The command file carries only a path to the private, one-use launch data.
     launcher = await writeLauncher(privateRoot, `const fs = require("node:fs");

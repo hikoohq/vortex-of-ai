@@ -1030,6 +1030,41 @@ test("only the official Market can broadcast the catalog refresh without an owne
   for (const received of events) assert.deepEqual(received, [{ payload: { tip: "accepted-tip" }, owner: undefined }]);
 });
 
+test("secretary reply text reaches only the main shell from the authorized Writing plugin", { timeout: 10_000 }, async t => {
+  const f = await sandbox(t);
+  const topic = "hikoo.as-ai-has-written.secretary.replyCompleted";
+  const written = "hikoo.as-ai-has-written", lookalike = written + ".secretary", observer = "hikoo.fixture-observer";
+  const announce = 'ctx => ({ methods: { announce: text => ctx.host.emitEvent(' + JSON.stringify(topic) + ', text) } })';
+  await installFixtures(f.home, [
+    { id: written, capability: "groups", privileges: ["groups"], method: "announce", activate: announce },
+    { id: lookalike, capability: "fixture.sender", method: "announce", activate: announce },
+    { id: observer, capability: "fixture.observer", method: "seen", activate: [
+      'ctx => { const events = [];',
+      'ctx.host.onEvent(' + JSON.stringify(topic) + ', payload => events.push(payload));',
+      'return { methods: { seen: () => events } }; }',
+    ].join("\n") },
+  ]);
+  await f.start();
+  const control = await f.connect("control"), shell = await f.connect("shell");
+  const standalone = await f.connect("shell", undefined, true);
+  const observe = (client: ThroneClient) => {
+    const received: unknown[] = [];
+    client.onEvent((event, payload, owner) => { if (event === topic) received.push({ payload, owner }); });
+    return received;
+  };
+  const mainEvents = observe(shell), standaloneEvents = observe(standalone), controlEvents = observe(control);
+  assert.deepEqual(await control.call(observer, "seen", {}), []);
+  const payload = { secretaryId: "test", text: "Synthetic reply" };
+  await control.call(lookalike, "announce", { ...payload, text: "Wrong sender" });
+  await control.call(written, "announce", payload);
+  await Promise.all([shell.request("daemon.status"), standalone.request("daemon.status")]);
+  assert.deepEqual({
+    main: mainEvents, standalone: standaloneEvents, control: controlEvents, worker: await control.call(observer, "seen", {}),
+  }, {
+    main: [{ payload, owner: "plugin:" + written }], standalone: [], control: [], worker: [],
+  });
+});
+
 function officialEvent(client: ThroneClient, event: string) {
   return new Promise<boolean>(resolve => {
     const off = client.onEvent((topic, _payload, owner) => {

@@ -91,6 +91,8 @@ interface RegisteredPlugin {
 const adapterEvent = (topic: string) =>
   topic === "adapter.session.event" || topic === "adapter.auth.event" || topic === "adapter.hostMcp.changed";
 export const WRITTEN_PLUGIN_ID = "hikoo.as-ai-has-written";
+export const SECRETARY_REPLY_COMPLETED_EVENT = WRITTEN_PLUGIN_ID + ".secretary.replyCompleted";
+const SECRETARY_REPLY_OWNER = callerKey({ callerKind: "plugin", callerId: WRITTEN_PLUGIN_ID });
 export const isExternalMcpMethod = (pluginId: string | undefined, method: string) =>
   pluginId === WRITTEN_PLUGIN_ID && method.startsWith("externalMcp.");
 
@@ -650,6 +652,12 @@ export class ThroneRuntime {
   }
 
   emitEvent(topic: string, payload?: unknown, owner?: string): void {
+    if (topic === SECRETARY_REPLY_COMPLETED_EVENT) {
+      // Completion bodies go through the desktop transport without reaching plugin subscribers.
+      if (owner === SECRETARY_REPLY_OWNER && this.options.resolveCallerPrivileges?.(WRITTEN_PLUGIN_ID).includes("groups"))
+        this.publishEvent?.(topic, payload, owner);
+      return;
+    }
     if (topic !== TERMINAL_TUI_EXITED_EVENT) this.publishEvent?.(topic, payload, owner);
     const listeners = this.eventListeners.get(topic);
     if (!listeners) return;
@@ -714,7 +722,7 @@ export class ThroneRuntime {
         else if (topic.startsWith(callerPluginId + ".")) this.emitEvent(topic, payload, callerKey(callerContext));
       },
       onEvent: (topic, listener) => {
-        if (adapterEvent(topic)) return () => {};
+        if (adapterEvent(topic) || topic === SECRETARY_REPLY_COMPLETED_EVENT) return () => {};
         return this.onEvent(topic, (payload, owner) => {
           if (this.options.canObserveEvent && !this.options.canObserveEvent(topic, callerPluginId)) return;
           if (topic === TERMINAL_TUI_EXITED_EVENT && owner !== callerKey(callerContext)) return;
