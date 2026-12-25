@@ -697,13 +697,31 @@ export function WorkspaceSelect({
     setIdEdited(true);
   };
 
-  const matchedExisting = useMemo(
+  const pendingTargetResolution = useMemo(
     () =>
-      createOpen && draftTargetPaths.length === 1 && draftTargetPaths[0].trim()
-        ? findWorkspaceByRootPath(catalogForDedup, draftTargetPaths[0], bridge?.platform)
-        : undefined,
-    [createOpen, draftTargetPaths, catalogForDedup, bridge?.platform],
+      createOpen
+        ? resolvePendingTargetInput(draftPendingTargetInput, draftTargetPaths, {
+            homeDir: bridge?.homeDir,
+            platform: bridge?.platform,
+          })
+        : null,
+    [createOpen, draftPendingTargetInput, draftTargetPaths, bridge?.homeDir, bridge?.platform],
   );
+
+  const effectiveTargetPaths = useMemo(() => {
+    if (!createOpen) return draftTargetPaths;
+    if (pendingTargetResolution && !pendingTargetResolution.error && !pendingTargetResolution.duplicate) {
+      return [...draftTargetPaths, pendingTargetResolution.expanded];
+    }
+    return draftTargetPaths;
+  }, [createOpen, draftTargetPaths, pendingTargetResolution]);
+
+  const matchedExisting = useMemo(() => {
+    if (!createOpen || pendingTargetResolution?.error) return undefined;
+    return effectiveTargetPaths.length === 1 && effectiveTargetPaths[0]?.trim()
+      ? findWorkspaceByRootPath(catalogForDedup, effectiveTargetPaths[0], bridge?.platform)
+      : undefined;
+  }, [createOpen, pendingTargetResolution?.error, effectiveTargetPaths, catalogForDedup, bridge?.platform]);
   const matchedSelectable = matchedExisting ? selectableIds.has(matchedExisting.id) : false;
   const matchedUnavailableNote =
     matchedExisting && !matchedSelectable
@@ -737,6 +755,7 @@ export function WorkspaceSelect({
       if (!recentIdsProp) setStoredRecent(recordRecentWorkspace(matchedExisting.id));
       onChange(matchedExisting.id);
       setCreateOpen(false);
+      setDraftPendingTargetInput("");
       anchorRef.current?.focus();
       return matchedExisting.id;
     } catch (err) {
@@ -750,6 +769,11 @@ export function WorkspaceSelect({
   const validatePendingCreate = (): string | null => {
     if (!createOpen) return null;
     setCreateSubmitted(true);
+    if (pendingTargetResolution?.error) {
+      pushCreateError(pendingTargetResolution.error);
+      focusFormField(`${baseId}-create-targets`);
+      return pendingTargetResolution.error;
+    }
     if (matchedExisting) {
       if (matchedSelectable) {
         return null;
@@ -762,15 +786,6 @@ export function WorkspaceSelect({
         });
       pushCreateError(msg);
       return msg;
-    }
-    const pendingRes = resolvePendingTargetInput(draftPendingTargetInput, draftTargetPaths, {
-      homeDir: bridge?.homeDir,
-      platform: bridge?.platform,
-    });
-    if (pendingRes?.error) {
-      pushCreateError(pendingRes.error);
-      focusFormField(`${baseId}-create-targets`);
-      return pendingRes.error;
     }
     const targetBlockingErr = getTargetsBlockingError(targetInspection, draftTargetPaths.length);
     if (targetBlockingErr) {
@@ -797,22 +812,12 @@ export function WorkspaceSelect({
     if (!onCreateWorkspace || createBusy) return null;
     if (validatePendingCreate()) return null;
 
-    let effectivePaths = draftTargetPaths;
+    const pendingRes = pendingTargetResolution;
+    const addedPending = Boolean(pendingRes && !pendingRes.error && !pendingRes.duplicate);
+    const effectivePaths = effectiveTargetPaths;
     let effectiveInspection = targetInspection.result;
-    const pendingRes = resolvePendingTargetInput(draftPendingTargetInput, draftTargetPaths, {
-      homeDir: bridge?.homeDir,
-      platform: bridge?.platform,
-    });
-    if (pendingRes?.error) {
-      pushCreateError(pendingRes.error);
-      focusFormField(`${baseId}-create-targets`);
-      return null;
-    }
-    const addedPending = Boolean(pendingRes && !pendingRes.duplicate);
     if (pendingRes?.duplicate) {
       setDraftPendingTargetInput("");
-    } else if (pendingRes) {
-      effectivePaths = [...draftTargetPaths, pendingRes.expanded];
     }
 
     const cleanName = draftName.trim();
@@ -913,6 +918,10 @@ export function WorkspaceSelect({
 
   const commitPendingCreate = async (): Promise<string | null> => {
     if (!createOpen) return null;
+    if (pendingTargetResolution?.error) {
+      validatePendingCreate();
+      return null;
+    }
     if (matchedExisting) {
       if (matchedSelectable) return handleReuseExisting();
       validatePendingCreate();

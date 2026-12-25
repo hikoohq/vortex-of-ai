@@ -163,3 +163,15 @@ test("F-02 an undeclared model preserves the aggregate limits of a bucket-only a
       [state, undefined, balance.remaining, balance.paidCreditsAvailable]);
   }
 });
+
+test("BEAR-04 a legacy paid flag does not change an exhausted shared quota into a current paid fallback", () => {
+  const checkedAt = "2026-12-16T00:00:00.000Z", resetsAt = "2026-12-16T01:00:00.000Z";
+  const shared = { key: "5h", usedPercent: 100, resetsAt };
+  const spark = { key: "spark-5h", bucket: "spark", status: "exhausted", resetsAt };
+  const quota = { scope: "account", scopeId: "primary", checkedAt, source: "adapter-query", state: "exhausted",
+    remaining: 15, paidCreditsFallback: true, runtimeErrorBuckets: ["spark"], windows: [shared, spark] };
+  const projected = projectQuotaForModel(quota);
+  assert.deepEqual([projected.source, projected.state, projected.paidCreditsFallback], ["adapter-query", "exhausted", undefined]);
+  const supported = projectQuotaForModel({ ...quota, paidCreditsAvailable: true });
+  assert.deepEqual([supported.state, supported.paidCreditsFallback], ["low", true]);
+});

@@ -287,9 +287,20 @@ function textQuotaWindows(windows?: readonly QuotaWindow[]): QuotaWindow[] {
   return windows?.filter(window => window.group === "text") ?? [];
 }
 
+function hasSharedQuota({ remaining, paidCreditsAvailable, windows }: UnifiedQuotaSnapshot): boolean {
+  return remaining !== undefined || paidCreditsAvailable === true || windows?.some(window => !window.bucket) === true;
+}
+
+/** A scoped hard limit leaves the shared quota as the account's overall baseline. */
+export function accountQuotaUsesSharedBaseline(snapshot: UnifiedQuotaSnapshot): boolean {
+  return snapshot.scope === "account" && snapshot.bucket === undefined && snapshot.source !== "runtime-error" &&
+    hasSharedQuota(snapshot) && (Boolean(snapshot.runtimeErrorBuckets?.length) ||
+      snapshot.windows?.some(window => window.bucket && window.status === "exhausted") === true);
+}
+
 /** Projects expiration without changing the stored observation. */
 export function projectQuotaSnapshot(snapshot: UnifiedQuotaSnapshot, nowMs: number): UnifiedQuotaSnapshot {
-  if (snapshot.state === "unsupported") return snapshot;
+  if (snapshot.state === "unsupported" || snapshot.errorKind === "auth") return snapshot;
   const { windows, resetsAt: observedReset, message, remaining, paidCreditsFallback, rateLimited, runtimeErrorBuckets, ...rest } = snapshot;
   const runtimeError = isRuntimeQuotaCooldown(snapshot);
   const scopedError = Boolean(runtimeErrorBuckets?.length);
@@ -307,32 +318,31 @@ export function projectQuotaSnapshot(snapshot: UnifiedQuotaSnapshot, nowMs: numb
     return resetsAt === observedReset ? snapshot : { ...snapshot, resetsAt };
   }
   const runtimeActive = runtimeError && (scopedError ? Boolean(activeBuckets?.length) : !expiredReset);
-  const sharedWindows = scopedError ? projected?.filter(window => !window.bucket) : projected;
-  const observedWindows = scopedError ? windows?.filter(window => !window.bucket) : windows;
+  const usesSharedBaseline = accountQuotaUsesSharedBaseline(snapshot);
+  const sharedWindows = usesSharedBaseline ? projected?.filter(window => !window.bucket) : projected;
+  const observedWindows = usesSharedBaseline ? windows?.filter(window => !window.bucket) : windows;
   const resetWindows = scopedError && runtimeActive ? projected?.filter(window => isRuntimeErrorWindow(window, activeBuckets)) : sharedWindows;
   const reset = expiredReset || (scopedError && runtimeError && !runtimeActive)
     ? resetWindows?.flatMap(window => window.resetsAt ?? []).sort()[0]
     : resetsAt;
   const balance = runtimeError && !scopedError && expiredReset && remaining === 0 ? undefined : remaining;
-  const source = scopedError && rest.source === "runtime-error" ? "harness-event" : rest.source;
+  const { source } = rest;
   const projectedText = textQuotaWindows(sharedWindows);
   const stateWindows = projectedText.length ? projectedText : sharedWindows;
   const observedStateWindows = projectedText.length ? textQuotaWindows(observedWindows) : observedWindows;
   const classified = stateWindows?.length || balance !== undefined
     ? classifyQuotaState({ remaining: balance, limit: rest.limit, windows: stateWindows })
     : windows?.length || rest.state === "exhausted" || rest.state === "low" ? "ok" : rest.state;
-  const hadFullWindowLow = canKeepQuotaLowState({
-    ...snapshot, source, windows: stateWindows, ...(scopedError && paidCreditsFallback && { state: "low" }),
-  }) &&
+  const hadFullWindowLow = canKeepQuotaLowState({ ...snapshot, windows: stateWindows }) &&
     observedStateWindows?.some(window => classifyQuotaState({ windows: [window] }) === "exhausted");
   const creditsFallback = canUsePaidQuotaFallback({ ...rest, source, remaining: balance, windows: stateWindows });
   const regularState = (hadFullWindowLow || creditsFallback) && classified === "exhausted" ? "low" : classified;
-  const state = runtimeActive ? "exhausted" : regularState;
+  const state = runtimeActive || (!usesSharedBaseline && activeBuckets?.length) ? "exhausted" : regularState;
   const keepMessage = message && (rest.source !== "runtime-error" || (!expiredReset && state !== "ok" && (!scopedError || runtimeActive)))
     && (!hadFullWindowLow || classified === "exhausted");
   const hasFullSubscriptionWindow = stateWindows?.some(window =>
     isPeriodicQuotaWindow(window, source) && classifyQuotaState({ windows: [window] }) === "exhausted");
-  return { ...rest, source: runtimeActive ? rest.source : source, state,
+  return { ...rest, state,
     ...(scopedError && activeBuckets?.length && { runtimeErrorBuckets: activeBuckets }),
     ...(balance !== undefined && { remaining: balance }),
     ...(projected?.length && { windows: projected }), ...(reset && { resetsAt: reset }),
@@ -360,24 +370,22 @@ export function projectQuotaForBuckets(
 /** Uses shared quota for models without buckets when the account has a shared baseline. */
 export function projectQuotaForModel(snapshot: UnifiedQuotaSnapshot, buckets?: readonly string[] | null): UnifiedQuotaSnapshot {
   if (buckets?.length) return projectQuotaForBuckets(snapshot, buckets);
-  const hasSharedQuota = snapshot.remaining !== undefined || snapshot.paidCreditsAvailable === true ||
-    snapshot.windows?.some(window => !window.bucket);
-  return hasSharedQuota ? projectQuotaWindows(snapshot, []) : snapshot;
+  return hasSharedQuota(snapshot) ? projectQuotaWindows(snapshot, []) : snapshot;
 }
 
 function projectQuotaWindows(snapshot: UnifiedQuotaSnapshot, buckets: readonly string[]): UnifiedQuotaSnapshot {
-  if (snapshot.state === "unsupported") return snapshot;
+  if (snapshot.state === "unsupported" || snapshot.errorKind === "auth") return snapshot;
   const { bucket, windows = [], runtimeErrorBuckets, state: originalState, resetsAt: originalReset, burnRate, paidCreditsFallback,
     message, rateLimited, cooldownUntil, remaining, limit, unit, balanceBreakdown, ...rest } = snapshot;
   const scopedError = Boolean(runtimeErrorBuckets?.length);
   const kept = windows.filter(window => !window.bucket || buckets.includes(window.bucket));
-  if (!scopedError && kept.length === windows.length) return snapshot;
+  if (!scopedError && kept.length === windows.length && (originalState === "exhausted" || !accountQuotaUsesSharedBaseline(snapshot))) return snapshot;
 
   const fromRuntime = snapshot.source === "runtime-error";
   const matchingErrors = runtimeErrorBuckets?.filter(value => buckets.includes(value));
   const scopedCooldown = Boolean(matchingErrors?.length);
   const runtimeCooldown = scopedCooldown || (!scopedError && isRuntimeQuotaCooldown(snapshot) && (bucket === undefined || buckets.includes(bucket)));
-  const source = scopedCooldown ? "runtime-error" : scopedError && fromRuntime ? "harness-event" : snapshot.source;
+  const source = scopedCooldown ? "runtime-error" : snapshot.source;
   const balance = fromRuntime && !scopedError ? {} : { remaining, limit, unit, balanceBreakdown };
   const paidMessage = /当前消耗付费积分|using paid credits/i.test(message ?? "");
   const common = { ...rest, source, ...balance, ...(bucket !== undefined && buckets.includes(bucket) && { bucket }),
@@ -394,9 +402,7 @@ function projectQuotaWindows(snapshot: UnifiedQuotaSnapshot, buckets: readonly s
   const hasFullSubscriptionWindow = stateWindows.some(window =>
     isPeriodicQuotaWindow(window, source, matchingErrors) && classifyQuotaState({ windows: [window] }) === "exhausted");
   const creditsFallback = canUsePaidQuotaFallback({ ...snapshot, source, windows: stateWindows });
-  const hadFullWindowLow = hasFullSubscriptionWindow && canKeepQuotaLowState({
-    ...snapshot, source, windows: stateWindows, ...(scopedError && paidCreditsFallback && { state: "low" }),
-  });
+  const hadFullWindowLow = hasFullSubscriptionWindow && canKeepQuotaLowState({ ...snapshot, source, windows: stateWindows });
   const state = runtimeCooldown ? "exhausted" : snapshot.errorKind ? originalState
     : (hadFullWindowLow || creditsFallback) && classified === "exhausted" ? "low" : classified;
 

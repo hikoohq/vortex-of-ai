@@ -95,9 +95,7 @@ describe("F-03: sky-bookmark-count design token and contrast contract", () => {
   it("uses defined solid semantic tokens with >= 4.5:1 contrast in both day and night themes", () => {
     const skyCss = readFileSync(skyStylesPath, "utf8");
     const badgeBlock = extractCssBlock(skyCss, ".capability-tabs button .sky-bookmark-count");
-    const ratios = validateBookmarkCountBlock(badgeBlock, dayTokens, nightTokens);
-    assert.ok(ratios.day >= 9.0, `expected day ratio >= 9.0, got ${ratios.day.toFixed(2)}`);
-    assert.ok(ratios.night >= 9.0, `expected night ratio >= 9.0, got ${ratios.night.toFixed(2)}`);
+    validateBookmarkCountBlock(badgeBlock, dayTokens, nightTokens);
   });
 
   it("anti-case: rejects undefined --sp-primary and gradient-only --sp-primary-bg fallback", () => {

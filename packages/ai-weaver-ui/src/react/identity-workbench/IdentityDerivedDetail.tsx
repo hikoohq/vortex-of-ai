@@ -2,7 +2,7 @@ import { memo, useCallback, useEffect, useId, useMemo, useRef, useState, type Re
 import {
   isNativeHarnessAccountId,
   normalizeQuotaBuckets,
-  projectQuotaForBuckets,
+  projectQuotaForModel,
   type AdapterCapabilitySummary,
   type HarnessAccountSummary,
   type HarnessesListModelsResult,
@@ -1311,7 +1311,7 @@ export const IdentityDerivedDetail = memo(function IdentityDerivedDetail({
     selectedGateway,
   ]);
   const projectedEffectiveQuota = useMemo(
-    () => (effectiveQuota ? projectQuotaForBuckets(effectiveQuota, effectiveQuotaBuckets) : null),
+    () => (effectiveQuota ? projectQuotaForModel(effectiveQuota, effectiveQuotaBuckets) : null),
     [effectiveQuota, effectiveQuotaBuckets],
   );
   const effectiveQuotaVisible = hasVisibleQuota(projectedEffectiveQuota, poolNowMs);
@@ -1348,7 +1348,7 @@ export const IdentityDerivedDetail = memo(function IdentityDerivedDetail({
           effectiveQuotaBuckets,
         );
         const snapVisible = hasVisibleQuota(
-          poolActive.quota ? projectQuotaForBuckets(poolActive.quota, effectiveQuotaBuckets) : null,
+          poolActive.quota ? projectQuotaForModel(poolActive.quota, effectiveQuotaBuckets) : null,
           poolNowMs,
         );
         return (
