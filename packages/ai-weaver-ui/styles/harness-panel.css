@@ -1,3 +1,5 @@
+@import "./install-guide.css";
+
 /* Shared 2.0 HarnessManagerPanel & StandaloneSettingsPanel styles (token-only, zero hardcoded hex). */
 
 .sp-standalone-settings {

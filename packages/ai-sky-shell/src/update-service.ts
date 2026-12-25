@@ -12,9 +12,11 @@ import { promisify } from "node:util";
 import { failedPrecondition, invalidArgument, isVortexError, unavailable, type NetworkEgressEndpoint } from "@hikoo-core/ai-law-contracts";
 import { isLiteralLoopbackHost, resolveHikooHome } from "@hikoo-core/ai-scroll-spec";
 import { DEFAULT_PLATFORM_ORIGIN } from "@hikoo-core/ai-throne-runtime";
-import { openProxyConnection, systemProxyFor } from "@hikoo-core/ai-tide-core/net";
+import { redactLogText } from "@hikoo-core/ai-tide-core";
+import { egressRequestOptions, openProxyConnection, systemProxyFor } from "@hikoo-core/ai-tide-core/net";
 import { waitForProcessExit } from "./autostart.js";
 import { isPermissionError, readMacosBundleIdentifier } from "./macos-app-location.js";
+import { logShell } from "./watchdog.js";
 
 const execFileAsync = promisify(execFile);
 type MacosUpdateCommand = (file: string, args: string[], options: { timeout: number }) =>
@@ -266,6 +268,19 @@ function isSameRelease(a: LatestReleaseInfo | undefined, b: LatestReleaseInfo): 
   return a !== undefined && a.version === b.version && a.channel === b.channel && a.sha256.toLowerCase() === b.sha256.toLowerCase();
 }
 
+function logUpdateFailure(stage: "check" | "download" | "verify" | "install", error: unknown, status?: number): void {
+  const code = (error as NodeJS.ErrnoException | undefined)?.code;
+  const detail = isVortexError(error) ? error.details : undefined;
+  const detailCode = detail?.code ?? code;
+  const httpStatus = status ?? detail?.status;
+  const message = redactLogText((error instanceof Error ? error.message : String(error))
+    .replace(/\b[a-z][\w+.-]*:\/\/[^\s"'<>]+/gi, "[URL]"))
+    .replace(/[\p{Cc}\p{Cf}\u2028\u2029]+/gu, " ").slice(0, 240);
+  const diagnostics = [typeof httpStatus === "number" && "http=" + httpStatus,
+    typeof detailCode === "string" && /^[A-Z0-9_]+$/.test(detailCode) && "code=" + detailCode].filter(Boolean).join(" ");
+  logShell(stage === "install" ? "error" : "warn", ["Update " + stage + " failed", diagnostics, message].filter(Boolean).join(" "));
+}
+
 async function requestUpdate(
   url: URL,
   headers: Record<string, string>,
@@ -292,8 +307,8 @@ async function requestUpdate(
     signal.throwIfAborted();
     return await new Promise((resolve, reject) => {
       const req = client(url, {
-        ...(socket ? { createConnection: () => socket } : { agent: false }),
-        method: "GET", headers, timeout: timeoutMs, rejectUnauthorized: true, signal,
+        ...egressRequestOptions(url, socket, headers),
+        method: "GET", timeout: timeoutMs, rejectUnauthorized: true, signal,
       }, resolve);
       req.once("timeout", () => req.destroy(unavailable(timeoutMessage)));
       req.once("error", reject);
@@ -352,7 +367,7 @@ async function openStreamWithRedirects(
     } else {
       if (code === 200) return res;
       res.resume();
-      throw unavailable(`Update download returned HTTP ${code}.`);
+      throw unavailable(`Update download returned HTTP ${code}.`, { status: code });
     }
   }
 }
@@ -696,6 +711,7 @@ export class DesktopUpdateService {
         });
       }
       if (res.status !== 200 || !res.body || typeof res.body !== "object" || Array.isArray(res.body)) {
+        logUpdateFailure("check", "Release service returned an unexpected response.", res.status);
         const msg = typeof (res.body as Record<string, unknown> | null)?.message === "string"
           ? String((res.body as Record<string, unknown>).message)
           : `Release service returned HTTP ${res.status}.`;
@@ -704,12 +720,14 @@ export class DesktopUpdateService {
       const raw = res.body as Record<string, unknown>;
       const releaseChannel = raw.channel === undefined ? "stable" : raw.channel;
       if (releaseChannel !== queryChannel) {
+        logUpdateFailure("check", "Release metadata does not match the requested update channel.", res.status);
         return this.updateState({ status: "error", checkedAt, error: "Release metadata does not match the requested update channel." });
       }
       const version = typeof raw.version === "string" ? raw.version.trim() : "";
       const downloadUrlRaw = typeof raw.download_url === "string" ? raw.download_url.trim() : "";
       const sha256 = typeof raw.sha256 === "string" ? raw.sha256.trim().toLowerCase() : "";
       if (!isValidFullSemver(version) || !SHA256_RE.test(sha256) || !downloadUrlRaw) {
+        logUpdateFailure("check", "Release metadata is missing the version, download URL, or digest.", res.status);
         return this.updateState({
           status: "error",
           checkedAt,
@@ -774,6 +792,7 @@ export class DesktopUpdateService {
       });
     } catch (error) {
       if (signal.aborted) return this.getState();
+      logUpdateFailure("check", error);
       return this.updateState({
         status: "error",
         checkedAt: new Date().toISOString(),
@@ -819,6 +838,7 @@ export class DesktopUpdateService {
       }
     };
     let stagingDir: string | undefined;
+    let stage: "download" | "verify" = "download";
     let downloadedBytes = 0;
     let totalBytes = target.fileSize ?? 0;
     try {
@@ -863,6 +883,7 @@ export class DesktopUpdateService {
         },
       });
       await pipeline(stream, progress, createWriteStream(partPath, { mode: 0o600 }), { signal });
+      stage = "verify";
 
       const actualSha256 = hash.digest("hex");
       if (actualSha256 !== target.sha256.toLowerCase()) {
@@ -886,6 +907,7 @@ export class DesktopUpdateService {
 
       assertCurrent();
       // Publish the file and its state together, even when releases reuse an installer filename.
+      stage = "download";
       renameSync(partPath, finalPath);
       this.verifiedRelease = target;
       this.activeDownload = undefined;
@@ -900,6 +922,7 @@ export class DesktopUpdateService {
     } catch (error) {
       assertCurrent();
       this.activeDownload = undefined;
+      logUpdateFailure(stage, error);
       const message = error instanceof Error ? error.message : String(error);
       this.updateState({ downloadState: "error", downloadedBytes, totalBytes, downloadError: message });
       throw error;
@@ -954,6 +977,7 @@ export class DesktopUpdateService {
         await this.quitForInstaller?.();
         return { started: true, mode: "installer", path };
       } catch (error) {
+        logUpdateFailure(error === digestFailure ? "verify" : "install", error);
         const failure = isVortexError(error) ? error : unavailable("安装更新失败，请重新下载安装包后重试。");
         this.installInFlight = undefined;
         if (!isInstallerCurrent()) {

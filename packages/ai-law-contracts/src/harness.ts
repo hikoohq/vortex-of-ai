@@ -901,9 +901,16 @@ export type HarnessesListModelsResult = HarnessListModelsResult | { models: []; 
 
 export interface HarnessInstallGuide {
   summary: string;
+  summaryEn?: string;
   downloadUrl: string;
   installCommand?: string;
   steps: readonly string[];
+  stepsEn?: readonly string[];
+}
+
+export function resolveHarnessInstallGuide(guide: HarnessInstallGuide, locale: string): HarnessInstallGuide {
+  if (!locale.toLowerCase().startsWith("en") || (guide.summaryEn === undefined && guide.stepsEn === undefined)) return guide;
+  return { ...guide, summary: guide.summaryEn ?? guide.summary, steps: guide.stepsEn ?? guide.steps };
 }
 
 export interface HarnessAdapter {
@@ -962,14 +969,20 @@ const nonEmptyObject = (value: unknown): value is Record<string, unknown> =>
 
 function validateInstallGuide(input: unknown): HarnessInstallGuide {
   if (!nonEmptyObject(input)) throw invalidArgument("Invalid Harness install guide.");
-  const { summary, downloadUrl, installCommand, steps } = input;
+  const { summary, summaryEn, downloadUrl, installCommand, steps, stepsEn } = input;
+  const validSteps = (value: unknown): value is string[] =>
+    Array.isArray(value) && value.length >= 1 && value.length <= 4 && value.every(singleLine);
   const url = typeof downloadUrl === "string" && URL.canParse(downloadUrl) ? new URL(downloadUrl) : undefined;
   if (!singleLine(summary) || summary.length > 120 || !singleLine(downloadUrl) ||
       url?.protocol !== "https:" || url.username || url.password ||
       (installCommand !== undefined && !singleLine(installCommand)) ||
-      !Array.isArray(steps) || steps.length < 1 || steps.length > 4 || !steps.every(singleLine))
+      (summaryEn !== undefined && (!singleLine(summaryEn) || summaryEn.length > 200)) ||
+      !validSteps(steps) || (stepsEn !== undefined && !validSteps(stepsEn)))
     throw invalidArgument("Invalid Harness install guide.");
-  return { summary, downloadUrl, steps, ...(installCommand !== undefined && { installCommand }) };
+  return { summary, downloadUrl, steps,
+    ...(installCommand !== undefined && { installCommand }),
+    ...(summaryEn !== undefined && { summaryEn }),
+    ...(stepsEn !== undefined && { stepsEn }) };
 }
 
 function validateNativeCommands(input: unknown): void {

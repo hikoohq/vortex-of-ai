@@ -97,6 +97,7 @@
   background: var(--sld-paper-raised);
   box-shadow: 0 2px 8px rgba(0, 0, 0, .14);
   opacity: 0;
+  pointer-events: none;
   transform: translate(-50%, -50%);
   transition: opacity 160ms ease;
 }
@@ -109,12 +110,12 @@
   left: 6px;
   transform: translateY(-50%);
 }
-.sld-root:hover .sld-rail-knob { opacity: .55; }
 .sld-rail:hover .sld-rail-knob,
 .sld-rail:focus-within .sld-rail-knob,
 .sld-root[data-sld-mode="list"] .sld-rail-knob,
 .sld-root[data-sld-mode="detail"] .sld-rail-knob {
   opacity: 1;
+  pointer-events: auto;
 }
 .sld-rail-button {
   position: relative;
@@ -647,7 +648,7 @@
   .sld-root--workbench { --sld-rail-size: 1px; }
 }
 @media (hover: none) {
-  .sld-rail-knob { opacity: 1; }
+  .sld-rail-knob { opacity: 1; pointer-events: auto; }
 }
 @media (pointer: coarse) {
   .sld-root { --sld-rail-size: 46px; }

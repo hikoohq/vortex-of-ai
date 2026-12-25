@@ -44,6 +44,15 @@ export function seatbeltNetworkRules(localPortMode: SandboxLocalPortMode, egress
   return "(deny network-outbound)(allow network-outbound (remote unix-socket) " + allowed + ")";
 }
 
+export function isolatedProxyEnvironment(url: string, localPortMode: SandboxLocalPortMode, egressMode: SandboxEgressMode,
+  networkIsolated: boolean, linux: boolean) {
+  const proxyLoopback = networkIsolated && (localPortMode === "restricted" || linux);
+  return {
+    ...(proxyLoopback && { NO_PROXY: "", no_proxy: "" }),
+    ...((proxyLoopback || egressMode !== "proxy-routed") && { [playwrightProxyEnvKey]: url }),
+  };
+}
+
 export async function prepareHarnessEgress(
   network: NetworkService, entryPath: string, kind: "cli" | "desktop",
   environment: HarnessEnvironmentSpec | undefined, privateRoot: string,
@@ -92,7 +101,7 @@ export async function prepareHarnessEgress(
   try {
     const allowedPorts = restrictNetwork ? [Number(new URL(port.url).port), ...(proxyPolicy?.policy?.allowedLocalPorts ?? []),
       ...(await proxyPolicy?.listLocalPorts?.() ?? [])] : [];
-    let command: string[], writeBoundary: boolean, linuxNetworkIsolated = false;
+    let command: string[], writeBoundary: boolean, networkIsolated: boolean;
     if (process.platform === "darwin") {
       const launches = await privateDirectory(join(privateRoot, "harness-launchers"));
       const writeRules = spawnPrefix ? workspace?.rules : undefined;
@@ -110,6 +119,7 @@ export async function prepareHarnessEgress(
       const sessionDirectory = directory = await mkdtemp(join(launches, "session-"));
       command = [seatbeltExecutable, "-p", profileText];
       writeBoundary = writeRules !== undefined;
+      networkIsolated = restrictNetwork;
       if (spawnPrefix && localPortMode === "restricted") {
         let attach = 0;
         spec.tuiLauncher = async endpoint => {
@@ -143,8 +153,7 @@ export async function prepareHarnessEgress(
       command = linux.args;
       releaseBridges = linux.release;
       writeBoundary = boundary !== undefined;
-      linuxNetworkIsolated = linuxNetwork.isolated;
-      if (linuxNetwork.proxyLoopback) env.NO_PROXY = env.no_proxy = "";
+      networkIsolated = linuxNetwork.isolated;
     }
     const sessionDirectory = directory;
     const launcher = join(sessionDirectory, "launch");
@@ -153,7 +162,7 @@ export async function prepareHarnessEgress(
     spec.environment = { ...unwrapped, env: { ...env,
       // Browser sandbox overrides require an outer file boundary.
       ...(writeBoundary && workspace?.sandboxEnv),
-      ...((linuxNetworkIsolated || egressMode !== "proxy-routed") && { [playwrightProxyEnvKey]: port.url }),
+      ...isolatedProxyEnvironment(port.url, localPortMode, egressMode, networkIsolated, process.platform === "linux"),
       ...(spawnPrefix && { HIKOO_SANDBOX_EXEC: launcher }),
       ...(writeBoundary && { HIKOO_SANDBOX_WRITE_BOUNDARY: "1" }),
     } };

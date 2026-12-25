@@ -14,6 +14,7 @@ import {
   resolveAnchoredIntakeTarget,
   writeConfinedResponseFile,
 } from "../platform-auth.js";
+import { RequiredDownloadProxyError } from "../public-download.js";
 import { SecretVault } from "../vault.js";
 import { listenLoopback, temporaryDirectory } from "./daemon-fixture.js";
 
@@ -60,6 +61,16 @@ test("L0 resolvePlatformEndpoint and normalizeScenarioRef enforce strict contrac
   );
   assert.equal(normalizeScenarioRef({ id: "../escape" }), undefined);
   assert.equal(normalizeScenarioRef({ id: "scenarios/check", prUrl: "javascript:alert(1)" }), undefined);
+});
+
+test("platform requests fail closed when the required egress proxy is unavailable", async t => {
+  const vault = await SecretVault.open(await temporaryDirectory(t, "platform-egress-"));
+  const unavailable = new RequiredDownloadProxyError(new Error("Configured proxy is unavailable"));
+  const proxyFor = t.mock.fn(async () => { throw unavailable; });
+  const options = { vault, origin: "https://platform.example.invalid", proxyFor };
+  const gateway = new PlatformAccountGateway(options);
+  await assert.rejects(gateway.request({ endpoint: "eval.judge.latest" }, evalCaller), error => error === unavailable);
+  assert.equal(proxyFor.mock.callCount(), 1);
 });
 
 test("platform account gateway enforces privilege-scoped named endpoints, PKCE, refresh rotation, and logout", async t => {

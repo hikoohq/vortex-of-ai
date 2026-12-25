@@ -4,14 +4,16 @@ import { createHash, generateKeyPairSync, sign as cryptoSign } from "node:crypto
 import { once } from "node:events";
 import { existsSync } from "node:fs";
 import { cp, lstat, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, stat, symlink, writeFile } from "node:fs/promises";
-import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
-import { createServer as createHttpsServer } from "node:https";
+import { createServer, type ClientRequest, type IncomingMessage, type ServerResponse } from "node:http";
+import { createServer as createHttpsServer, type RequestOptions } from "node:https";
 import { createRequire, syncBuiltinESMExports } from "node:module";
 import { connect as connectTcp, type AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { unavailable } from "@hikoo-core/ai-law-contracts";
+import { probeProxyEndpoint } from "@hikoo-core/ai-tide-core/net";
+import { configureProcessLogFile, PlatformAccountGateway, SecretVault } from "@hikoo-core/ai-throne-runtime";
 import { buildReleaseSignaturePayload, compareSemver, DesktopUpdateService, installMacosDmgUpdate, isValidFullSemver,
   loadOrCreateClientKey, sweepMacosUpdateStaging, type DesktopUpdateServiceOptions, type UpdateChannel } from "./update-service.js";
 
@@ -140,8 +142,21 @@ test("signed update checks and downloads traverse the chosen CONNECT proxy with 
     assert.equal(options.rejectUnauthorized, true);
     return connect({ ...options, ca: cert });
   });
+  const https = createRequire(import.meta.url)("node:https") as {
+    request(url: URL, options: RequestOptions, callback: (response: IncomingMessage) => void): ClientRequest;
+  };
+  let tunnelRequests = 0;
+  const request = https.request;
+  const routed = t.mock.method(https, "request", (url: URL, options: RequestOptions, callback: (response: IncomingMessage) => void) => {
+    const connect = options.createConnection;
+    if (!connect) return request(url, options, callback);
+    return request(url, { ...options, createConnection: (...args) => {
+      tunnelRequests++;
+      return connect(...args);
+    } }, callback);
+  });
   syncBuiltinESMExports();
-  t.after(() => { secured.mock.restore(); syncBuiltinESMExports(); });
+  t.after(() => { secured.mock.restore(); routed.mock.restore(); syncBuiltinESMExports(); });
 
   const origin = "https://updates.example.invalid";
   const payload = Buffer.from("fixture update transported through CONNECT");
@@ -150,14 +165,22 @@ test("signed update checks and downloads traverse the chosen CONNECT proxy with 
   const signing = generateKeyPairSync("ed25519");
   const signature = cryptoSign(null, buildReleaseSignaturePayload(release, sha256), signing.privateKey).toString("base64");
   const requests: string[] = [];
+  const hostHeaders: string[][] = [];
+  let abortPlatformResponse = false;
   const upstream = createHttpsServer({ key, cert }, (req, res) => {
     const path = new URL(req.url!, origin).pathname;
     requests.push(path);
+    hostHeaders.push(req.rawHeaders.flatMap((name, index) => index % 2 === 0 && name.toLowerCase() === "host" ? [req.rawHeaders[index + 1]] : []));
     if (path === "/api/releases/latest") {
       res.end(JSON.stringify({ app_code: release.appCode, channel: release.channel, version: release.version,
         os: release.os, arch: release.arch, sha256, signature, download_url: origin + "/asset.dmg" }));
     } else if (path === "/asset.dmg") {
       res.writeHead(302, { Location: "/artifact.dmg" }).end();
+    } else if (path === "/api/eval/judge/latest") {
+      if (abortPlatformResponse) {
+        res.writeHead(200, { "Content-Length": "200" }).write("{");
+        res.socket?.destroy();
+      } else res.end(JSON.stringify({ proxied: true }));
     } else {
       res.end(payload);
     }
@@ -201,6 +224,8 @@ test("signed update checks and downloads traverse the chosen CONNECT proxy with 
   assert.deepEqual(requests, ["/api/releases/latest", "/asset.dmg", "/artifact.dmg"]);
   assert.deepEqual(connections, Array(3).fill("updates.example.invalid:443"));
   assert.equal(secured.mock.callCount(), 3);
+  assert.equal(tunnelRequests, 3);
+  assert.deepEqual(hostHeaders, Array(3).fill(["updates.example.invalid"]));
 
   const previous = { https_proxy: process.env.https_proxy, no_proxy: process.env.no_proxy };
   t.after(() => {
@@ -221,6 +246,45 @@ test("signed update checks and downloads traverse the chosen CONNECT proxy with 
   } });
   assert.equal((await blocked.checkForUpdates()).status, "error");
   assert.equal(connections.length, 4);
+
+  const proxyConfig = { mode: "custom" as const, url: (await options.egressEndpoint()).url };
+  assert.equal((await probeProxyEndpoint(proxyConfig, { targetUrl: origin + "/probe" })).statusCode, 200);
+  assert.equal(tunnelRequests, 5);
+  assert.equal(connections.at(-1), "updates.example.invalid:443");
+  assert.deepEqual(hostHeaders.at(-1), ["updates.example.invalid"]);
+
+  const vault = await SecretVault.open(downloadsDir);
+  const releaseRoute = t.mock.fn(async () => {});
+  let waitForRoute: Promise<void> | undefined, routeRequested: (() => void) | undefined;
+  const gateway = new PlatformAccountGateway({ origin, vault, allowedMarket: () => true, proxyFor: async () => {
+    routeRequested?.();
+    await waitForRoute;
+    return { ...proxyConfig, release: releaseRoute };
+  } });
+  const host = { callerKind: "host", callerId: "test" } as const;
+  const anonymous = { endpoint: "eval.judge.latest" };
+  assert.deepEqual(await gateway.request(anonymous, host), { status: 200, body: { proxied: true } });
+  assert.equal(tunnelRequests, 6);
+  assert.equal(connections.at(-1), "updates.example.invalid:443");
+  assert.deepEqual(hostHeaders.at(-1), ["updates.example.invalid"]);
+  assert.equal(releaseRoute.mock.callCount(), 1);
+  abortPlatformResponse = true;
+  await assert.rejects(gateway.request(anonymous, host));
+  assert.equal(releaseRoute.mock.callCount(), 2);
+
+  await vault.oauthSet("market", "official", JSON.stringify({ origin, accessToken: "fixture-token", refreshToken: "fixture-refresh",
+    expiresAt: new Date(Date.now() + 600_000).toISOString(), user: { id: "test" } }));
+  let resumeRoute!: () => void;
+  waitForRoute = new Promise(resolve => { resumeRoute = resolve; });
+  const resolving = new Promise<void>(resolve => { routeRequested = resolve; });
+  const priorRequests = requests.length;
+  const response = assert.rejects(gateway.request({ endpoint: "market.me" }, host), { code: "FAILED_PRECONDITION" });
+  await resolving;
+  await gateway.logout(host);
+  resumeRoute();
+  await response;
+  assert.equal(requests.length, priorRequests);
+  assert.equal(releaseRoute.mock.callCount(), 3);
 });
 
 test("DesktopUpdateService checks /api/releases/latest, detects mandatory updates, and verifies SHA-256 on download", async (t) => {
@@ -372,6 +436,49 @@ function deferred<T>() {
   const promise = new Promise<T>(done => { resolve = done; });
   return { promise, resolve };
 }
+
+test("update errors log the failing stage and status without signed URLs or proxy credentials", async t => {
+  const bytes = Buffer.from("fixture installer");
+  const privateRoot = await mkdtemp(join(tmpdir(), "update-log-"));
+  const previousConsole = globalThis.console, previousStderr = process.stderr.write;
+  configureProcessLogFile(privateRoot, "shell.log");
+  t.after(async () => {
+    globalThis.console = previousConsole;
+    process.stderr.write = previousStderr;
+    await rm(privateRoot, { recursive: true, force: true });
+  });
+  let stage = "check";
+  const options = await localUpdates(t, (url, _req, res) => {
+    if (url.pathname === "/api/releases/latest") {
+      if (stage === "check") return res.writeHead(502).end(JSON.stringify({ message: "untrusted metadata" }));
+      return res.end(JSON.stringify(fixtureRelease(url.origin, "0.1.7", bytes)));
+    }
+    if (stage === "download") return res.writeHead(503).end();
+    res.end(bytes);
+  });
+  const service = new DesktopUpdateService({
+    ...options,
+    verifyOsSignature: async () => {
+      if (stage === "verify") throw Error("signature rejected for https://updates.example.invalid/app?sig=fixture-signature");
+    },
+    installAndRestart: async () => {
+      throw Error("installer failed after http://fixture-user:fixture-password@proxy.example.invalid");
+    },
+  });
+  assert.equal((await service.checkForUpdates()).status, "error");
+  stage = "download";
+  assert.equal((await service.checkForUpdates()).status, "update-available");
+  await assert.rejects(service.downloadVerifiedUpdate(), { code: "UNAVAILABLE" });
+  stage = "verify";
+  await assert.rejects(service.downloadVerifiedUpdate(), { code: "FAILED_PRECONDITION" });
+  stage = "install";
+  assert.equal((await service.downloadVerifiedUpdate()).downloadState, "verified");
+  await assert.rejects(service.installAndRestart(), { code: "UNAVAILABLE" });
+  const log = await readFile(join(privateRoot, "logs", "shell.log"), "utf8");
+  for (const entry of [/Update check failed http=502/, /Update download failed http=503 code=UNAVAILABLE/,
+    /Update verify failed code=FAILED_PRECONDITION/, /Update install failed/]) assert.match(log, entry);
+  assert.doesNotMatch(log, /untrusted metadata|fixture-signature|fixture-user|fixture-password|https?:\/\//);
+});
 
 test("beta 404 falls back once to stable, retains the selected channel, and installs the signed stable release", { timeout: 10_000 }, async t => {
   const bytes = Buffer.from("stable installer");

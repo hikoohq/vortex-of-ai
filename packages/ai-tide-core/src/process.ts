@@ -145,15 +145,22 @@ export async function stopOwned(child: ChildProcess, { graceMs = 500 }: { graceM
   child.stderr?.destroy();
   const pid = child.pid;
   if (!pid) return false;
+  if (process.platform === "win32" && (child.exitCode !== null || child.signalCode !== null)) return true;
+  return stopOwnedPid(pid, { graceMs });
+}
+
+/** Stops a process tree after the caller has established ownership. */
+export async function stopOwnedPid(pid: number, { pgid = pid, graceMs = 500 }: { pgid?: number; graceMs?: number } = {}): Promise<boolean> {
+  if (!Number.isSafeInteger(pid) || pid <= 1 || pid === process.pid) return false;
   if (process.platform === "win32") {
-    if (child.exitCode !== null || child.signalCode !== null) return true;
     return new Promise((done) => {
       execFile("taskkill.exe", ["/PID", String(pid), "/T", "/F"],
         { windowsHide: true, timeout: 2_000 }, (error) => done(!error));
     });
   }
+  if (!Number.isSafeInteger(pgid) || pgid <= 1 || pgid === process.pid) return false;
   const signalGroup = (signal: NodeJS.Signals | 0): boolean => {
-    try { process.kill(-pid, signal); return true; }
+    try { process.kill(-pgid, signal); return true; }
     catch (error) {
       const code = (error as NodeJS.ErrnoException).code;
       if (code === "ESRCH") return false;
@@ -293,6 +300,14 @@ export async function findPathExecutables(
 
 export function isProcessAlive(pid: number): boolean {
   if (!Number.isInteger(pid) || pid <= 0) return false;
+  return signalTargetExists(pid);
+}
+
+export function isProcessGroupAlive(pgid: number): boolean {
+  return process.platform !== "win32" && Number.isInteger(pgid) && pgid > 1 && signalTargetExists(-pgid);
+}
+
+function signalTargetExists(pid: number): boolean {
   try {
     process.kill(pid, 0);
     return true;

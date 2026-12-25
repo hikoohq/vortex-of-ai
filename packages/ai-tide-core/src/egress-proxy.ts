@@ -1,4 +1,5 @@
-import { createServer, request as httpRequest, type IncomingHttpHeaders, type IncomingMessage, type ServerResponse } from "node:http";
+import { createServer, request as httpRequest, type IncomingHttpHeaders, type IncomingMessage,
+  type OutgoingHttpHeaders, type ServerResponse } from "node:http";
 import { request as httpsRequest } from "node:https";
 import { connect, type AddressInfo, type Socket } from "node:net";
 import type { Duplex } from "node:stream";
@@ -65,6 +66,14 @@ export async function resolveEgressProxy(config: NetworkRoutingConfig, target: U
 function forwardHeaders(headers: IncomingHttpHeaders): IncomingHttpHeaders {
   const connectionHeaders = String(headers.connection ?? "").toLowerCase().split(",").map((name) => name.trim());
   return Object.fromEntries(Object.entries(headers).filter(([name]) => !hopHeaders.has(name) && !connectionHeaders.includes(name)));
+}
+
+export function egressRequestOptions(url: URL, socket: Socket | undefined, headers: OutgoingHttpHeaders) {
+  if (!socket) return { agent: false as const, headers };
+  // agent:false constructs an Agent and bypasses the per-request createConnection callback.
+  const routedHeaders = Object.fromEntries(Object.entries(headers).filter(([name]) => name.toLowerCase() !== "host"));
+  return { createConnection: () => socket, defaultPort: url.protocol === "https:" ? 443 : 80,
+    headers: { ...routedHeaders, host: url.host } };
 }
 
 function httpTarget(path: string | undefined): URL | undefined {
@@ -180,8 +189,8 @@ export class EgressProxyServer {
       headers.host = target.host;
       if (tunnel?.useAbsoluteUrl && tunnel.proxyAuthHeader) headers["proxy-authorization"] = tunnel.proxyAuthHeader;
       const request = httpRequest(target, {
-        ...(tunnel ? { createConnection: () => tunnel.socket } : { agent: false }),
-        method: req.method, headers, signal: abort.signal,
+        ...egressRequestOptions(target, tunnel?.socket, headers),
+        method: req.method, signal: abort.signal,
         path: tunnel?.useAbsoluteUrl ? target.href : target.pathname + target.search,
       }, (incoming) => {
         res.writeHead(incoming.statusCode ?? 502, forwardHeaders(incoming.headers));
@@ -248,9 +257,10 @@ export async function probeProxyEndpoint(
     socket = tunnel.socket;
     const statusCode = await new Promise<number>((resolve, reject) => {
       const request = (target.protocol === "https:" ? httpsRequest : httpRequest)(target, {
-        method: "HEAD", signal, createConnection: () => tunnel.socket,
+        ...egressRequestOptions(target, tunnel.socket,
+          tunnel.proxyAuthHeader ? { "proxy-authorization": tunnel.proxyAuthHeader } : {}),
+        method: "HEAD", signal,
         ...(tunnel.useAbsoluteUrl ? { path: target.href } : {}),
-        ...(tunnel.proxyAuthHeader ? { headers: { "proxy-authorization": tunnel.proxyAuthHeader } } : {}),
       }, (response) => { response.resume(); resolve(response.statusCode ?? 0); });
       request.once("error", reject);
       request.end();

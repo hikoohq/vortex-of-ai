@@ -316,7 +316,7 @@ export function quotaAlertLevel(state: QuotaState): QuotaAlertLevel | undefined 
 /**
  * Projects a quota snapshot down to the windows visible for a model's declared buckets.
  * Always keeps shared windows (no `bucket`) plus windows whose bucket is in `buckets`.
- * Falls back to the original snapshot when nothing is declared, nothing matches, or state is unsupported.
+ * An unrelated runtime limit carries no quota information for the requested buckets.
  */
 export function projectQuotaForBuckets(
   snapshot: UnifiedQuotaSnapshot,
@@ -327,45 +327,51 @@ export function projectQuotaForBuckets(
   if (!normalized?.length || !snapshot.windows?.length) return snapshot;
   const bucketSet = new Set(normalized);
   const kept = snapshot.windows.filter(window => !window.bucket || bucketSet.has(window.bucket));
-  if (!kept.length || kept.length === snapshot.windows.length) return snapshot;
+  if (kept.length === snapshot.windows.length) return snapshot;
+
+  const { bucket, windows: _windows, state: originalState, resetsAt: originalReset, burnRate, paidCreditsFallback,
+    message, rateLimited, cooldownUntil, remaining, limit, unit, balanceBreakdown, ...rest } = snapshot;
+  const fromRuntime = snapshot.source === "runtime-error";
+  const matchingBucket = bucket === undefined || bucketSet.has(bucket);
+  const balance = fromRuntime ? {} : { remaining, limit, unit, balanceBreakdown };
+  const paidMessage = /当前消耗付费积分|using paid credits/i.test(message ?? "");
+  const common = { ...rest, ...balance, ...(bucket !== undefined && matchingBucket && { bucket }) };
+  if (!kept.length) {
+    return { ...common, state: snapshot.errorKind ? originalState : classifyQuotaState(balance),
+      ...(!fromRuntime && message && !paidMessage && { message }) };
+  }
 
   const textWindows = kept.filter(window => window.group === "text");
   const stateWindows = textWindows.length ? textWindows : kept;
-  const runtimeCooldown = isRuntimeQuotaCooldown(snapshot);
+  const classified = classifyQuotaState({ ...balance, windows: stateWindows });
+  const runtimeCooldown = isRuntimeQuotaCooldown(snapshot) && classified === "exhausted" && matchingBucket;
   const hasFullSubscriptionWindow = stateWindows.some(window =>
     isPeriodicQuotaWindow(window, snapshot.source) && classifyQuotaState({ windows: [window] }) === "exhausted");
   const creditsFallback = canUsePaidQuotaFallback({ ...snapshot, windows: stateWindows });
   const hadFullWindowLow = canKeepQuotaLowState({ ...snapshot, windows: stateWindows }) && hasFullSubscriptionWindow;
-  const classified = classifyQuotaState({ remaining: snapshot.remaining, limit: snapshot.limit, windows: stateWindows });
-
-  let state: QuotaState;
-  if (snapshot.errorKind) state = snapshot.state;
-  else if (runtimeCooldown) state = "exhausted";
-  else state = (hadFullWindowLow || creditsFallback) && classified === "exhausted" ? "low" : classified;
+  const state = snapshot.errorKind ? originalState
+    : (hadFullWindowLow || creditsFallback) && classified === "exhausted" ? "low" : classified;
 
   const keepPaidFallback = state === "low" && hasFullSubscriptionWindow && (creditsFallback || hadFullWindowLow);
-  const paidCreditsFallbackCleared = snapshot.paidCreditsFallback === true && !keepPaidFallback;
+  const stateMatches = stateWindows.filter(window => classifyQuotaState({ windows: [window] }) === state);
+  const pool = (state === "low" || state === "exhausted") && stateMatches.length ? stateMatches : stateWindows;
+  const primaryKey = primaryQuotaWindowKey({ windows: pool });
+  const resetsAt = pool.find(window => window.key === primaryKey)?.resetsAt ??
+    pool.flatMap(window => window.resetsAt ?? []).sort()[0] ?? (runtimeCooldown ? originalReset : undefined);
+  const keepReportDetails = !fromRuntime || runtimeCooldown;
 
-  let resetsAt = snapshot.resetsAt;
-  if (!runtimeCooldown) {
-    const exhausted = stateWindows.filter(window => classifyQuotaState({ windows: [window] }) === "exhausted");
-    const low = stateWindows.filter(window => classifyQuotaState({ windows: [window] }) === "low");
-    const pool = state === "exhausted" && exhausted.length ? exhausted : state === "low" && low.length ? low : stateWindows;
-    const primaryKey = primaryQuotaWindowKey({ windows: pool });
-    resetsAt = pool.find(window => window.key === primaryKey)?.resetsAt ?? pool.flatMap(window => window.resetsAt ?? []).sort()[0];
-  }
-  const burnRate = snapshot.burnRate && snapshot.burnRate.windowKey && !kept.some(window => window.key === snapshot.burnRate!.windowKey)
-    ? undefined : snapshot.burnRate;
-
-  const { paidCreditsFallback, resetsAt: _resetsAt, burnRate: _burnRate, windows: _windows, state: _state, ...rest } = snapshot;
   return {
-    ...rest,
+    ...common,
     state,
     windows: kept,
     ...(resetsAt !== undefined && { resetsAt }),
-    ...(burnRate !== undefined && { burnRate }),
+    ...(burnRate && (!burnRate.windowKey || kept.some(window => window.key === burnRate.windowKey)) && { burnRate }),
     ...(keepPaidFallback && (creditsFallback || paidCreditsFallback) && { paidCreditsFallback: true }),
-    ...(paidCreditsFallbackCleared && /当前消耗付费积分|using paid credits/i.test(snapshot.message ?? "") && { message: undefined }),
+    ...(keepReportDetails && {
+      ...(message && (!paidMessage || !paidCreditsFallback || keepPaidFallback) && { message }),
+      ...(rateLimited !== undefined && { rateLimited }),
+      ...(cooldownUntil !== undefined && { cooldownUntil }),
+    }),
   };
 }
 

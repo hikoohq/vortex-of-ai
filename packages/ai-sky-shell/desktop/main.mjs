@@ -110,6 +110,7 @@ if (process.argv.includes("--throne-service")) {
     quitting = true;
     const result = await shutdownDaemonAndManagedService({
       client,
+      lockFile,
       ...(startup ? { stopManagedService: () => startup.stopManagedService() } : {}),
     });
     const failure = result.stopManagedError || (!startup ? result.shutdownError : undefined);

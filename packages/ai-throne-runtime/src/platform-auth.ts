@@ -2,7 +2,7 @@ import { createHash, randomBytes, randomUUID, timingSafeEqual } from "node:crypt
 import { once } from "node:events";
 import { createServer, request as httpRequest, type Server, type ServerResponse } from "node:http";
 import { request as httpsRequest, type RequestOptions } from "node:https";
-import type { AddressInfo } from "node:net";
+import type { AddressInfo, Socket } from "node:net";
 import {
   PLATFORM_ACCOUNT_CHANGED_EVENT,
   PLATFORM_CONTRIBUTION_AUTH_CHANGED_EVENT,
@@ -10,8 +10,11 @@ import {
   resolvePlatformEndpoint, unavailable,
   type RpcCallContext,
 } from "@hikoo-core/ai-law-contracts";
+import { isLiteralLoopbackHost } from "@hikoo-core/ai-scroll-spec";
+import { egressRequestOptions, openProxyConnection } from "@hikoo-core/ai-tide-core/net";
 import { openExternalBrowser } from "./launchers.js";
 import { isLoopbackHost, oauthUrl } from "./oauth-http.js";
+import type { DownloadProxy } from "./public-download.js";
 import type { SecretVault } from "./vault.js";
 
 export {
@@ -126,6 +129,7 @@ export interface PlatformAccountGatewayOptions {
   home?: string;
   vault: SecretVault;
   origin?: string;
+  proxyFor?: DownloadProxy;
   callbackPath?: string;
   contributionCallbackPath?: string;
   allowedMarket?(caller: RpcCallContext): boolean;
@@ -271,7 +275,7 @@ async function openSystemBrowser(url: string): Promise<void> {
   }
 }
 
-function sendHttp(
+async function sendHttp(
   url: URL,
   options: {
     method: "GET" | "POST";
@@ -279,7 +283,9 @@ function sendHttp(
     body?: Buffer | string;
     maxBytes: number;
     signal: AbortSignal;
+    beforeSend?: () => void;
   },
+  proxyFor?: DownloadProxy,
 ): Promise<{ status: number; body: Buffer }> {
   const bodyBuf = options.body === undefined
     ? undefined
@@ -291,32 +297,39 @@ function sendHttp(
     ...(bodyBuf === undefined ? {} : { "Content-Length": String(bodyBuf.length) }),
   };
   const client = url.protocol === "https:" ? httpsRequest : httpRequest;
-  const reqOpts: RequestOptions = {
-    agent: false,
-    method: options.method,
-    headers,
-    signal: options.signal,
-    rejectUnauthorized: true,
-  };
-  return new Promise((resolvePromise, reject) => {
-    const req = client(url, reqOpts, (res) => {
-      const chunks: Buffer[] = [];
-      let total = 0;
-      res.on("data", (chunk: Buffer) => {
-        total += chunk.length;
-        if (total > options.maxBytes) {
-          req.destroy();
-          reject(unavailable("Hikoo platform response exceeded size limit."));
-        } else {
-          chunks.push(chunk);
-        }
+  options.signal.throwIfAborted();
+  const proxy = url.protocol === "https:" && !isLiteralLoopbackHost(url.hostname) ? await proxyFor?.(url) : undefined;
+  let socket: Socket | undefined;
+  try {
+    if (proxy) ({ socket } = await openProxyConnection(url, proxy, DEFAULT_TIMEOUT_MS, options.signal, { alwaysConnect: true }));
+    options.signal.throwIfAborted();
+    options.beforeSend?.();
+    const reqOpts: RequestOptions = {
+      ...egressRequestOptions(url, socket, headers), method: options.method, signal: options.signal, rejectUnauthorized: true,
+    };
+    return await new Promise((resolvePromise, reject) => {
+      const req = client(url, reqOpts, (res) => {
+        const chunks: Buffer[] = [];
+        let total = 0;
+        res.on("data", (chunk: Buffer) => {
+          total += chunk.length;
+          if (total > options.maxBytes) {
+            req.destroy();
+            reject(unavailable("Hikoo platform response exceeded size limit."));
+          } else {
+            chunks.push(chunk);
+          }
+        });
+        res.once("error", reject);
+        res.once("end", () => resolvePromise({ status: res.statusCode ?? 0, body: Buffer.concat(chunks) }));
       });
-      res.once("error", reject);
-      res.once("end", () => resolvePromise({ status: res.statusCode ?? 0, body: Buffer.concat(chunks) }));
+      req.once("error", reject);
+      req.end(bodyBuf);
     });
-    req.once("error", reject);
-    req.end(bodyBuf);
-  });
+  } finally {
+    socket?.destroy();
+    await proxy?.release?.().catch(() => {});
+  }
 }
 
 function parseJsonBody(raw: Buffer): unknown {
@@ -531,7 +544,7 @@ export class PlatformAccountGateway {
             body: JSON.stringify({ code, code_verifier: verifier, port }),
             maxBytes: MAX_INLINE_RESPONSE_BYTES,
             signal: AbortSignal.any([signal, timeout]),
-          });
+          }, this.options.proxyFor);
           if (status !== 200) return undefined;
           const parsed = parseJsonBody(body) as Record<string, unknown> | null;
           if (!parsed || typeof parsed !== "object") return undefined;
@@ -699,7 +712,7 @@ export class PlatformAccountGateway {
           body: JSON.stringify({ refresh_token: active.refreshToken }),
           maxBytes: MAX_INLINE_RESPONSE_BYTES,
           signal: AbortSignal.any([controller.signal, timeout]),
-        });
+        }, this.options.proxyFor);
         if (!this.isSameSession(expectedGen, active.user.id)) {
           throw loginRequired("SESSION_CHANGED");
         }
@@ -766,7 +779,7 @@ export class PlatformAccountGateway {
     if (spec.anonymous) {
       const reply = await sendHttp(oauthUrl(this.origin + path, this.allowLoopbackHttp), {
         method, maxBytes: MAX_INLINE_RESPONSE_BYTES, signal: AbortSignal.timeout(DEFAULT_TIMEOUT_MS),
-      });
+      }, this.options.proxyFor);
       return { status: reply.status, body: parseJsonBody(reply.body) };
     }
     if (spec.requireUserBinding && (typeof params.expectedUserId !== "string" || !params.expectedUserId.trim())) {
@@ -821,10 +834,13 @@ export class PlatformAccountGateway {
 
       const url = oauthUrl(this.origin + path, this.allowLoopbackHttp);
       const maxBytes = responseTarget ? MAX_FILE_PAYLOAD_BYTES : MAX_INLINE_RESPONSE_BYTES;
-      const callOnce = (token: string) => {
+      const requireCurrentSession = () => {
         if (!this.isSameSession(expectedGen, boundUserId)) {
           throw loginRequired("SESSION_CHANGED");
         }
+      };
+      const callOnce = (token: string) => {
+        requireCurrentSession();
         return sendHttp(url, {
           method,
           headers: {
@@ -834,7 +850,8 @@ export class PlatformAccountGateway {
           body: payload,
           maxBytes,
           signal: AbortSignal.timeout(DEFAULT_TIMEOUT_MS),
-        });
+          beforeSend: requireCurrentSession,
+        }, this.options.proxyFor);
       };
 
       let res = await callOnce(record.accessToken);

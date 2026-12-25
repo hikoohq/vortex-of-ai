@@ -39,7 +39,7 @@ const tuiInput = z.strictObject({
   workspaceId: hikooIdSchema.optional(), memberId: hikooIdSchema.optional(), relayThreadId: hikooIdSchema.optional(), secretaryId: hikooIdSchema.optional(),
   recordId: id.optional(), sessionId: id.optional(), title: id.optional(),
   identity: hikooIdSchema.optional(), harness: hikooIdSchema.optional(), cwd: id.optional(), hostMcp: z.unknown().optional(),
-  permissionMode: z.enum(EXECUTION_PERMISSION_MODES).optional(),
+  permissionMode: z.enum(EXECUTION_PERMISSION_MODES).optional(), sandbox: z.unknown().optional(),
 });
 const isolationField = { workspaceIsolation: z.boolean().optional() };
 const launchFields = { cwd: id, nativeSessionId: id.optional(), ...isolationField };
@@ -308,9 +308,11 @@ export class TerminalService {
     Pick<WorkbenchOpenTuiInput, "cliGroupId" | "cliPaneId" | "workspaceIsolation">, caller: RpcCallContext, workbench = false) {
     if (!this.services.pty.supported) throw terminalPlatformUnsupported();
     const { workspaceId, memberId, relayThreadId, secretaryId, recordId, sessionId, title, permissionMode,
-      workspaceIsolation, cliGroupId, cliPaneId, ...target } = input;
+      sandbox, workspaceIsolation, cliGroupId, cliPaneId, ...target } = input;
     if (Boolean(workspaceId) !== Boolean(memberId || relayThreadId) || (memberId && relayThreadId) || (workspaceId && secretaryId))
       throw invalidArgument("Expected a member, a relay thread, a secretary or an unbound target.");
+    if (sandbox !== undefined && memberId)
+      throw invalidArgument("成员会话使用所属工作区的沙箱策略。", { code: "INVALID_SESSION_SANDBOX" });
     if (permissionMode !== undefined && !secretaryId && !relayThreadId) throw invalidArgument("An execution permission override requires a secretary or relay thread.");
     const owner = callerKey(caller);
     const { chase, pty } = this.services;
@@ -323,6 +325,7 @@ export class TerminalService {
       ...(recordId ? { ...member, recordId }
         : { ...(member ? { ...member, hostMcp: [{ name: "hikoo-group-chat" }] } : target), ...(title && { extra: { title } }) }),
       ...(permissionMode !== undefined && { permissionMode }),
+      ...(sandbox !== undefined && { sandbox }),
       ...(workspaceIsolation !== undefined && { workspaceIsolation }),
     };
     const plan = live ?? await this.planner.plan(targetParams, workbench && !recordId ? workbenchCaller : caller,

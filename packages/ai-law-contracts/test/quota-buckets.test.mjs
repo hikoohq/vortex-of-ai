@@ -51,6 +51,35 @@ test("filtering out the full Spark window clears its reset and paid-credit statu
   assert.equal(projectQuotaForBuckets(quota, ["spark"]), quota);
 });
 
+test("runtime exhaustion blocks only the affected bucket, with or without other cached windows", () => {
+  const checkedAt = "2026-12-16T00:00:00.000Z", now = Date.parse(checkedAt);
+  const badReset = "2026-12-23T00:00:00.000Z", otherReset = "2026-12-17T00:00:00.000Z";
+  const targetId = "antigravity-cli";
+  const account = { id: "primary", targetId, label: "Primary", createdAt: checkedAt, updatedAt: checkedAt };
+  for (const [affected, other] of [["3p", "gemini"], ["gemini", "3p"]]) {
+    const exhausted = { key: affected + "-weekly", bucket: affected, status: "exhausted", usedPercent: 100, resetsAt: badReset };
+    const quota = { scope: "harness", scopeId: "primary", bucket: affected, source: "runtime-error", state: "exhausted", checkedAt,
+      windows: [exhausted], remaining: 0, resetsAt: badReset, message: affected + " exhausted", rateLimited: true,
+      burnRate: { windowKey: exhausted.key, percentPerHour: 20, confidence: "high" }, paidCreditsFallback: true };
+    const empty = projectQuotaForBuckets(quota, [other]);
+    assert.equal(empty.state, "unknown");
+    for (const key of ["bucket", "windows", "remaining", "resetsAt", "message", "rateLimited", "burnRate", "paidCreditsFallback"])
+      assert.equal(empty[key], undefined, key);
+    assert.equal(resolveHarnessAccountPool(targetId, [{ ...account, quota }], now, [other]).selectedAccountId, account.id);
+    assert.equal(resolveHarnessAccountPool(targetId, [{ ...account, quota }], now, [affected]).exhausted, true);
+    for (const [usedPercent, state] of [[10, "ok"], [85, "low"]]) {
+      const healthy = { key: other + "-weekly", bucket: other, usedPercent, resetsAt: otherReset };
+      const mixed = { ...quota, windows: [exhausted, healthy] };
+      const filtered = projectQuotaForBuckets(mixed, [other]);
+      assert.deepEqual([filtered.state, filtered.windows, filtered.resetsAt, filtered.message, filtered.rateLimited],
+        [state, [healthy], otherReset, undefined, undefined]);
+      assert.equal(resolveHarnessAccountPool(targetId, [{ ...account, quota: mixed }], now, [other]).selectedAccountId, account.id);
+    }
+    assert.equal(projectQuotaForBuckets({ ...quota, source: "adapter-query", state: "low", remaining: 5, limit: 100 }, [other]).state, "low");
+    assert.equal(projectQuotaForBuckets({ ...quota, errorKind: "auth" }, [other]).state, "exhausted");
+  }
+});
+
 test("only the retained provider statuses determine model quota and paid fallback", () => {
   const checkedAt = "2026-12-16T00:00:00.000Z";
   const quota = { scope: "account", scopeId: "primary", source: "adapter-query", checkedAt,

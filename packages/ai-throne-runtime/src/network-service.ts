@@ -194,7 +194,7 @@ export class NetworkService {
       const host = target.hostname;
       if (isLiteralLoopbackHost(host)) {
         if (current?.localPortMode !== "restricted") return;
-        const port = Number(target.port || 80);
+        const port = Number(target.port || (target.protocol === "https:" ? 443 : 80));
         if (port === proxyPort || current.allowedLocalPorts.includes(port) || (await listLocalPorts?.())?.includes(port)) return;
         return "local-port-restricted";
       }

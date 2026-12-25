@@ -3,7 +3,8 @@ import { lstat, mkdir, readFile, realpath, writeFile } from "node:fs/promises";
 import { basename, join } from "node:path";
 import { PassThrough } from "node:stream";
 import { test } from "node:test";
-import { CORE_QUOTA_CHANGED_EVENT, QUOTA_AUTO_REFRESH_OFFLINE_MS, callerKey, nativeHarnessAccountId, resolveHarnessAccountPool, type HarnessAccountPoolRefreshResult,
+import { CORE_QUOTA_CHANGED_EVENT, QUOTA_AUTO_REFRESH_OFFLINE_MS, callerKey, nativeHarnessAccountId, projectQuotaForBuckets,
+  resolveHarnessAccountPool, type HarnessAccountPoolRefreshResult,
   type HarnessConfigureGatewayOptions, type HarnessConfigureGatewayResult, type HarnessQuotaUpdate, type HarnessReadQuotaOptions,
   type QuotaChangedEvent, type QuotaGetResult, type QuotaListResult } from "@hikoo-core/ai-law-contracts";
 import { readSessionIndex, writeResource } from "@hikoo-core/ai-scroll-spec";
@@ -14,7 +15,7 @@ import { QuotaStore } from "../quota-store.js";
 import { ThroneRuntime } from "../runtime.js";
 import { accountProfilesPath, accountQuotaProfiles, cleanProfilesPath, memberAccountProfile } from "../session-helpers.js";
 import { gatewayWizardTimeoutMs, QODER_WIZARD_CLIENT_TIMEOUT_MS, QODER_WIZARD_PROBE_TIMEOUT_MS } from "../turn-rpc.js";
-import { sandbox } from "./daemon-fixture.js";
+import { sandbox, temporaryDirectory, writePluginFixture } from "./daemon-fixture.js";
 import { bridgeAdapter, host, owner, setupSessions } from "./session-fixture.js";
 
 test("quota updates checkedAt in memory and emits a heartbeat on the next newer observation", async t => {
@@ -77,6 +78,40 @@ test("partial quota reports preserve the baseline time for each retained window 
   reopened.record("account", "pool", { ...row, checkedAt: at(3000), accountFingerprint: "b".repeat(16), windows: [spark] });
   assert.deepEqual(transitions, [["5h", at(0), at(2000), 5]]);
   await reopened.dispose();
+});
+
+test("legacy runtime-error reports preserve live sibling windows and their own cooldowns", async t => {
+  const { home, privateRoot } = await setupSessions(t);
+  const now = Date.now();
+  t.mock.timers.enable({ apis: ["Date"], now });
+  const at = (offset: number) => new Date(now + offset).toISOString();
+  const store = new QuotaStore(home, privateRoot);
+  const fingerprint = "a".repeat(16);
+  const gemini = { key: "gemini-5h", bucket: "gemini", usedPercent: 30, resetsAt: at(60_000) };
+  const thirdParty = { key: "3p-weekly", bucket: "3p", usedPercent: 10, resetsAt: at(120_000) };
+  const first = { source: "adapter-query", state: "ok", checkedAt: at(0), accountFingerprint: fingerprint } as const;
+  const affected = { ...thirdParty, usedPercent: 100, status: "exhausted" } as const;
+  const report = { ...first, checkedAt: at(1), source: "runtime-error", state: "exhausted",
+    message: "Third-party window exhausted", resetsAt: thirdParty.resetsAt, windows: [affected] } as const;
+  store.record("harness", "local", { ...first, windows: [gemini, thirdParty] });
+  const observed = store.record("harness", "local", { ...report, windows: [affected] })!;
+  assert.deepEqual([observed.windows, observed.resetsAt, observed.message], [[gemini, affected], thirdParty.resetsAt, report.message]);
+  assert.equal(projectQuotaForBuckets(observed, ["gemini"]).state, "ok");
+  assert.equal(projectQuotaForBuckets(observed, ["3p"]).state, "exhausted");
+
+  const exhaustedGemini = { ...gemini, usedPercent: 100, status: "exhausted" } as const;
+  store.observe("harness", "local", { ...report, checkedAt: at(2), windows: [affected] });
+  store.observe("harness", "local", { ...report, checkedAt: at(3), resetsAt: gemini.resetsAt, windows: [exhaustedGemini] });
+  await store.refresh("harness", "local", async () => null);
+  const both = store.get("harness", "local")!;
+  assert.deepEqual(both.windows, [affected, exhaustedGemini]);
+  assert.equal(projectQuotaForBuckets(both, ["3p"]).resetsAt, thirdParty.resetsAt);
+  assert.equal(projectQuotaForBuckets(both, ["gemini"]).resetsAt, gemini.resetsAt);
+  t.mock.timers.tick(60_001);
+  const remainingCooldown = store.get("harness", "local")!;
+  assert.equal(projectQuotaForBuckets(remainingCooldown, ["3p"]).state, "exhausted");
+  assert.equal(projectQuotaForBuckets(remainingCooldown, ["gemini"]).state, "unknown");
+  await store.dispose();
 });
 
 test("quota cache persists sanitized monotonic observations and projects expiry", async t => {
@@ -640,6 +675,7 @@ test("background quota polling obeys the saved switch, deduplicates native reads
   });
   runtime.registerModule({ manifest: { id: gateway, name: gateway, version: "1.0.0", manifestVersion: 1, protocolMajor: 1, kind: "capability" },
     activate: () => ({ methods: { "gateways.quota.get": gatewayQuery } }) });
+  await writeResource(home, "gateway", "provider", { protocol: "openai-chat", upstreamUrl: "https://fixture.invalid/v1", authMode: "none" });
   let tick: (() => void) | undefined, pollTimer: NodeJS.Timeout | undefined;
   const poll = () => tick?.();
   const set = globalThis.setInterval, clear = globalThis.clearInterval;
@@ -959,15 +995,77 @@ test("a native fingerprint change discards automatic quota backoff along with th
     checkedAt: new Date().toISOString(), source: "adapter-query", accountFingerprint: fingerprint,
     ...(failure ? { state: "unknown", errorKind: "parse" } : { state: "ok", remaining: 45 }),
   }));
-  Object.assign(adapter, { readAccountFingerprint: async () => fingerprint, readQuotaOffline: read });
+  const readFingerprint = t.mock.fn(async () => fingerprint);
+  Object.assign(adapter, { readAccountFingerprint: readFingerprint, readQuotaOffline: read });
   const refresh = () => core<QuotaGetResult>("quota.refresh", { scope: "harness", scopeId: "local", auto: true });
   assert.deepEqual(await refresh(), { snapshot: null });
-  assert.deepEqual(await refresh(), { snapshot: null });
-  assert.equal(read.mock.callCount(), 1);
+  readFingerprint.mock.resetCalls();
   fingerprint = "b".repeat(16);
+  assert.deepEqual(await refresh(), { snapshot: null });
+  assert.equal(readFingerprint.mock.callCount(), 0);
+  assert.equal(read.mock.callCount(), 1);
+  assert.deepEqual(await core("quota.get", { scope: "harness", scopeId: "local" }), { snapshot: null });
+  assert.equal(readFingerprint.mock.callCount(), 1);
   failure = false;
   assert.equal((await refresh()).snapshot?.accountFingerprint, fingerprint);
   assert.equal(read.mock.callCount(), 2);
+});
+
+test("automatic refresh skips fingerprint reads for fresh, unsupported, auth, retired and active cooldown observations", async t => {
+  const { adapter, core } = await setupSessions(t);
+  const fingerprint = "a".repeat(16);
+  const readFingerprint = t.mock.fn(async () => fingerprint);
+  let row: Partial<HarnessQuotaUpdate> = {};
+  Object.assign(adapter, { readAccountFingerprint: readFingerprint, readQuotaOffline: async () => ({
+    checkedAt: new Date().toISOString(), source: "adapter-query", state: "ok", remaining: 40, accountFingerprint: fingerprint, ...row,
+  }) });
+  t.mock.timers.enable({ apis: ["Date"] });
+  const ref = { scope: "harness", scopeId: "local" };
+  for (const report of [{}, { state: "unsupported" }, { state: "unknown", errorKind: "auth" },
+    { state: "unknown", errorKind: "retired" }, { source: "runtime-error", state: "exhausted", remaining: 0 }] satisfies Partial<HarnessQuotaUpdate>[]) {
+    row = report;
+    const manual = await core<QuotaGetResult>("quota.refresh", ref);
+    assert.ok(manual.snapshot);
+    readFingerprint.mock.resetCalls();
+    t.mock.timers.tick(report.state ? 60_000 : 30_000);
+    const auto = await core<QuotaGetResult>("quota.refresh", { ...ref, auto: true });
+    assert.equal(auto.snapshot?.checkedAt, manual.snapshot.checkedAt);
+    assert.equal(readFingerprint.mock.callCount(), 0, report.state);
+    t.mock.timers.tick(1);
+  }
+});
+
+test("sixty-second quota use keeps an adapter worker alive until the full idle timeout", async t => {
+  const root = await temporaryDirectory(t, "quota-idle-");
+  const runtime = new ThroneRuntime({ rootDir: root });
+  const dir = join(root, "adapter"), id = "vortex.quota-idle-fixture";
+  const manifest = await writePluginFixture(dir, { id, kind: "harness-adapter" }, "() => ({})");
+  await runtime.init();
+  runtime.registerManifest(manifest, dir);
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  try {
+    const reuse = async () => {
+      const lease = await runtime.lease(id);
+      lease.release();
+    };
+    const tick = async (ms: number) => {
+      t.mock.timers.tick(ms);
+      await runtime["plugins"].get(id)?.lifecycle.run(async () => {});
+    };
+    await reuse();
+    for (let poll = 0; poll < 2; poll++) {
+      await tick(QUOTA_AUTO_REFRESH_OFFLINE_MS);
+      assert.equal(runtime.getPluginStatus(id)?.state, "running");
+      await reuse();
+    }
+    await tick(149_999);
+    assert.equal(runtime.getPluginStatus(id)?.state, "running");
+    await tick(1);
+    assert.equal(runtime.getPluginStatus(id)?.state, "stopped");
+  } finally {
+    t.mock.timers.reset();
+    await runtime.stopAll();
+  }
 });
 
 test("native quota RPC discards stale events and active sessions after a fingerprint change", async t => {

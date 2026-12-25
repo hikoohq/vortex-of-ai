@@ -5,7 +5,7 @@ import { createConnection } from "node:net";
 import { basename, posix, win32 } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { promisify } from "node:util";
-import { protocolMajor, servicePaths } from "@hikoo-core/ai-throne-runtime";
+import { protocolMajor, servicePaths, waitForDaemonLockRelease } from "@hikoo-core/ai-throne-runtime";
 
 export interface DaemonLockIdentity {
   pid?: number;
@@ -37,6 +37,7 @@ export interface DaemonControlClient {
 
 export interface ShutdownDaemonAndManagedServiceOptions {
   client?: Pick<DaemonControlClient, "request" | "close"> | null;
+  lockFile?: string;
   stopManagedService?: () => Promise<boolean>;
 }
 
@@ -445,7 +446,7 @@ export async function inspectDaemonProtocol(home: string): Promise<DaemonProtoco
 export async function shutdownDaemonAndManagedService(
   options: ShutdownDaemonAndManagedServiceOptions,
 ): Promise<{ shutdownError?: string; stopManagedError?: string }> {
-  const { client, stopManagedService } = options;
+  const { client, lockFile, stopManagedService } = options;
   let shutdownError: string | undefined;
   let stopManagedError: string | undefined;
   if (client) {
@@ -459,6 +460,13 @@ export async function shutdownDaemonAndManagedService(
     } catch {}
   }
   if (stopManagedService) {
+    if (client && lockFile) {
+      try {
+        await waitForDaemonLockRelease(lockFile, { timeoutMs: 6_000 });
+      } catch (error) {
+        shutdownError ??= error instanceof Error ? error.message : String(error);
+      }
+    }
     try {
       await stopManagedService();
     } catch (error) {

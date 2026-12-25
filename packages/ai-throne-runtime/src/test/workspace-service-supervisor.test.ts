@@ -8,7 +8,7 @@ import { test, type TestContext } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { DETAIL_CODES, isVortexError, type WorkspaceServiceSpec, type WorkspaceServicesChangedEvent } from "@hikoo-core/ai-law-contracts";
 import { createWorkspace, readWorkspaceFile, removeResource, writeWorkspaceFile } from "@hikoo-core/ai-scroll-spec";
-import { isProcessAlive, spawnOwned, stopOwned } from "@hikoo-core/ai-tide-core";
+import { isProcessAlive, runProcess, spawnOwned, stopOwned } from "@hikoo-core/ai-tide-core";
 import { isPortListening, PortRegistry } from "../port-registry.js";
 import { WorkspaceServiceSupervisor } from "../workspace-service-supervisor.js";
 import { setTestEnv } from "./daemon-fixture.js";
@@ -325,6 +325,40 @@ test("a recovered live managed lease blocks start, stop, and restart without dis
     await assert.rejects(rpc[method](service), error);
   assert.deepEqual(await rpc["workspace.ports.list"](workspace), existing);
   assert.equal(await isPortListening(lease.port), true);
+});
+
+test("recovery reaps a real orphan on its persisted port while preserving an external process", { timeout: 12_000 }, async t => {
+  const { home, root, runtime, rpc } = await fixture(t);
+  let now = Date.now();
+  const ports = new PortRegistry(runtime, { now: () => now });
+  const port = await localPort();
+  const script = 'require("node:http").createServer((_req, res) => res.end("fixture")).listen(+process.env.PORT, "127.0.0.1")';
+  await ports.allocate({ ...service, preferred: port }, undefined, "managed");
+  const startedAt = Date.now();
+  const child = await spawnOwned(process.execPath, ["-e", script], { cwd: root, stdio: "ignore",
+    env: { ...process.env, PORT: String(port) } });
+  t.after(() => stopOwned(child).then(() => {}));
+  now = Date.now();
+  await ports.bindManaged(service, child.pid!, process.platform === "win32" ? undefined : child.pid);
+  await eventually(() => isPortListening(port), Boolean);
+  const externalPort = await localPort();
+  await ports.register({ workspaceId, serviceId: "external", port: externalPort, pid: process.pid });
+  await rpc["workspace.services.save"]({ ...workspace, services: [nodeService(script, { port: { preferred: port } })] });
+
+  const ps = process.platform === "win32" ? undefined : await runProcess("/bin/ps", ["-p", String(child.pid), "-o", "pid="]);
+  const managedProcessStartedAt = ps && ps.code !== 0 ? async (pid: number) => pid === child.pid ? startedAt : undefined : undefined;
+  if (managedProcessStartedAt) t.diagnostic("OS process metadata is unavailable. Injected the real child's observed creation time.");
+  const options = { managedProcessStartedAt };
+  const fresh = new WorkspaceServiceSupervisor(home, runtime, options);
+  try {
+    await fresh.recover();
+    assert.equal(isProcessAlive(child.pid!), false);
+    assert.equal(await isPortListening(port), false);
+    assert.deepEqual((await fresh.listPorts()).map(({ serviceId, pid }) => [serviceId, pid]), [["external", process.pid]]);
+    const replacement = await fresh.methods()["workspace.services.start"](service);
+    assert.equal(replacement.lease.port, port);
+    assert.equal(await (await fetch(replacement.lease.url)).text(), "fixture");
+  } finally { await fresh.dispose(); }
 });
 
 test("a service exit releases its port and preserves bounded stdout, stderr, and trailing log lines", { timeout: 8_000 }, async t => {

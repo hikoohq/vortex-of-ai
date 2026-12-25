@@ -4,7 +4,7 @@ import {
   conflict, DEFAULT_PORT_RANGE, DETAIL_CODES, failedPrecondition,
   type WorkspacePortLease, type WorkspacePortLeaseKind, type WorkspacePortRange, type WorkspaceServicesRpc,
 } from "@hikoo-core/ai-law-contracts";
-import { isProcessAlive, readJsonFile, SerialQueue, hikooIdSchema, writeJsonAtomic, z } from "@hikoo-core/ai-tide-core";
+import { isProcessAlive, isProcessGroupAlive, readJsonFile, SerialQueue, hikooIdSchema, writeJsonAtomic, z } from "@hikoo-core/ai-tide-core";
 
 export const workspacePortNumber = z.number().int().min(1024).max(65535);
 export const workspacePortProtocol = z.enum(["http", "https", "tcp"]);
@@ -125,6 +125,21 @@ export class PortRegistry {
 
   gc(): Promise<void> {
     return this.queue.run(async () => { await this.activeLeases(); });
+  }
+
+  recoverManaged(stop: (lease: WorkspacePortLease) => Promise<boolean>): Promise<void> {
+    return this.queue.run(async () => {
+      const leases = this.leases ??= await this.read();
+      const retired = new Set<StoredLease>();
+      for (const lease of leases) {
+        if (lease.kind === "managed" && !this.managed.has(leaseKey(lease)) && await stop(toLease(lease))) retired.add(lease);
+      }
+      if (retired.size) {
+        await this.persist(leases.filter(lease => !retired.has(lease)));
+        for (const lease of retired) this.options.onCollected?.(toLease(lease));
+      }
+      await this.activeLeases();
+    });
   }
 
   list(workspaceId?: string): Promise<WorkspacePortLease[]> {
@@ -307,7 +322,13 @@ export class PortRegistry {
     let refreshed = false;
     for (const lease of leases) {
       if (lease.kind === "managed") {
-        if (this.managed.has(leaseKey(lease)) || (lease.pid && this.alive(lease.pid) && await this.listening(lease.port))) kept.push(lease);
+        if (this.managed.has(leaseKey(lease))) {
+          kept.push(lease);
+          continue;
+        }
+        const ownerAlive = (lease.pid !== undefined && this.alive(lease.pid)) ||
+          (lease.pgid !== undefined && isProcessGroupAlive(lease.pgid));
+        if (ownerAlive && await this.listening(lease.port)) kept.push(lease);
         else collected.push(lease);
       } else if (lease.pid !== undefined) {
         (this.alive(lease.pid) ? kept : collected).push(lease);
