@@ -1451,4 +1451,47 @@ describe("Stage 1B account sequential pool workbench model & panel integration",
       i18n.set(prevLocale);
     }
   });
+
+  it("B03: accountQuotaToDisplaySnapshot projects shared baseline for unbucketed models when Spark bucket is hard-exhausted", () => {
+    const sharedReset = new Date(T0 + 600_000).toISOString();
+    const sparkReset = new Date(T0 + 120_000).toISOString();
+    const mixedCodexAccount = makeAccount({
+      id: "codex-mixed",
+      targetId: "codex-cli",
+      label: "Codex Mixed",
+      poolTier: "paid-credits",
+      quota: {
+        scope: "account",
+        scopeId: "codex-mixed",
+        state: "exhausted",
+        source: "adapter-query",
+        checkedAt: new Date(T0).toISOString(),
+        resetsAt: sharedReset,
+        remaining: 15,
+        unit: "usd",
+        paidCreditsAvailable: true,
+        runtimeErrorBuckets: ["spark"],
+        windows: [
+          { key: "5h", label: "5h", usedPercent: 100, resetsAt: sharedReset },
+          { key: "spark-5h", label: "Spark 5h", bucket: "spark", usedPercent: 100, status: "exhausted", resetsAt: sparkReset },
+        ],
+      },
+    });
+
+    // Unbucketed model (e.g. gpt-5.4) must project shared baseline (low + paidCreditsFallback), NOT Spark exhausted
+    const unbucketed = accountQuotaToDisplaySnapshot(mixedCodexAccount, "paid-credits", T0 + 10_000, undefined)!;
+    assert.equal(unbucketed.state, "low");
+    assert.equal(unbucketed.paidCreditsFallback, true);
+    assert.equal(unbucketed.fullSnapshot?.windows?.length, 2, "fullSnapshot keeps all windows for tooltip");
+
+    // Explicit non-spark bucket aligns with shared baseline
+    const codexBucket = accountQuotaToDisplaySnapshot(mixedCodexAccount, "paid-credits", T0 + 10_000, ["codex"])!;
+    assert.equal(codexBucket.state, "low");
+    assert.equal(codexBucket.paidCreditsFallback, true);
+
+    // Explicit spark bucket remains rate_limited with no paidCreditsFallback
+    const sparkBucket = accountQuotaToDisplaySnapshot(mixedCodexAccount, "cooldown", T0 + 10_000, ["spark"])!;
+    assert.equal(sparkBucket.state, "rate_limited");
+    assert.equal(sparkBucket.paidCreditsFallback, undefined);
+  });
 });

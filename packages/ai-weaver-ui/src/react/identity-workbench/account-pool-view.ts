@@ -6,6 +6,7 @@ import {
   normalizeModelFamilyBucket,
   normalizeQuotaBuckets,
   projectQuotaForBuckets,
+  projectQuotaForModel,
   projectQuotaSnapshot,
   quotaWindowResetAt,
   resolveHarnessAccountPool,
@@ -114,7 +115,7 @@ export function accountQuotaToDisplaySnapshot(
   if (!account.quota) return null;
   const base = account.quota;
   const timeProjected = base.state === "unsupported" ? base : projectQuotaSnapshot(base, nowMs);
-  const projected = projectQuotaForBuckets(timeProjected, normalizedBuckets);
+  const projected = projectQuotaForModel(timeProjected, normalizedBuckets);
 
   let state: QuotaDisplayState = projected.state;
   if (

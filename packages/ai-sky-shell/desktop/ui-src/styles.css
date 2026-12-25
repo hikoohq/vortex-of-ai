@@ -583,8 +583,8 @@ body {
   padding: 0 4px;
   border: 1.5px solid var(--sp-paper);
   border-radius: 999px;
-  background: var(--sp-primary);
-  color: var(--sp-primary-ink);
+  background: var(--sp-action);
+  color: var(--sp-action-ink);
   font-size: 0.58rem;
   font-weight: 700;
   line-height: 1;

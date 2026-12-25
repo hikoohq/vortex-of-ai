@@ -21,6 +21,7 @@ import {
   buildWorkspaceCreateTargetsPayload,
   getTargetsBlockingError,
   resolveEffectiveTargetPreview,
+  resolvePendingTargetInput,
   WorkspaceTargetsEditor,
   type WorkspaceTargetsInspectionState,
 } from "./workspace-targets-editor.js";
@@ -500,6 +501,7 @@ export function WorkspaceSelect({
   // Inline quick-create state (inverted target-first flow)
   const [createOpen, setCreateOpen] = useState(false);
   const [draftTargetPaths, setDraftTargetPaths] = useState<string[]>([]);
+  const [draftPendingTargetInput, setDraftPendingTargetInput] = useState("");
   const [draftTargetMode, setDraftTargetMode] = useState<WorkspaceTargetMode>("isolated-copy");
   const [draftStorageParentDir, setDraftStorageParentDir] = useState("");
   const [targetInspection, setTargetInspection] = useState<WorkspaceTargetsInspectionState>({
@@ -630,6 +632,7 @@ export function WorkspaceSelect({
     const derivedName = seedPath ? deriveWorkspaceNameFromPath(seedPath) : "";
     const derivedId = derivedName ? deriveWorkspaceIdFromName(derivedName, existingIds) : "";
     setDraftTargetPaths(seedPath ? [seedPath] : []);
+    setDraftPendingTargetInput("");
     setDraftTargetMode("isolated-copy");
     setDraftStorageParentDir("");
     setTargetInspection({ loading: false, result: null, error: null });
@@ -694,13 +697,31 @@ export function WorkspaceSelect({
     setIdEdited(true);
   };
 
-  const matchedExisting = useMemo(
+  const pendingTargetResolution = useMemo(
     () =>
-      createOpen && draftTargetPaths.length === 1 && draftTargetPaths[0].trim()
-        ? findWorkspaceByRootPath(catalogForDedup, draftTargetPaths[0], bridge?.platform)
-        : undefined,
-    [createOpen, draftTargetPaths, catalogForDedup, bridge?.platform],
+      createOpen
+        ? resolvePendingTargetInput(draftPendingTargetInput, draftTargetPaths, {
+            homeDir: bridge?.homeDir,
+            platform: bridge?.platform,
+          })
+        : null,
+    [createOpen, draftPendingTargetInput, draftTargetPaths, bridge?.homeDir, bridge?.platform],
   );
+
+  const effectiveTargetPaths = useMemo(() => {
+    if (!createOpen) return draftTargetPaths;
+    if (pendingTargetResolution && !pendingTargetResolution.error && !pendingTargetResolution.duplicate) {
+      return [...draftTargetPaths, pendingTargetResolution.expanded];
+    }
+    return draftTargetPaths;
+  }, [createOpen, draftTargetPaths, pendingTargetResolution]);
+
+  const matchedExisting = useMemo(() => {
+    if (!createOpen || pendingTargetResolution?.error) return undefined;
+    return effectiveTargetPaths.length === 1 && effectiveTargetPaths[0]?.trim()
+      ? findWorkspaceByRootPath(catalogForDedup, effectiveTargetPaths[0], bridge?.platform)
+      : undefined;
+  }, [createOpen, pendingTargetResolution?.error, effectiveTargetPaths, catalogForDedup, bridge?.platform]);
   const matchedSelectable = matchedExisting ? selectableIds.has(matchedExisting.id) : false;
   const matchedUnavailableNote =
     matchedExisting && !matchedSelectable
@@ -734,6 +755,7 @@ export function WorkspaceSelect({
       if (!recentIdsProp) setStoredRecent(recordRecentWorkspace(matchedExisting.id));
       onChange(matchedExisting.id);
       setCreateOpen(false);
+      setDraftPendingTargetInput("");
       anchorRef.current?.focus();
       return matchedExisting.id;
     } catch (err) {
@@ -747,6 +769,11 @@ export function WorkspaceSelect({
   const validatePendingCreate = (): string | null => {
     if (!createOpen) return null;
     setCreateSubmitted(true);
+    if (pendingTargetResolution?.error) {
+      pushCreateError(pendingTargetResolution.error);
+      focusFormField(`${baseId}-create-targets`);
+      return pendingTargetResolution.error;
+    }
     if (matchedExisting) {
       if (matchedSelectable) {
         return null;
@@ -784,17 +811,86 @@ export function WorkspaceSelect({
   const handleSubmitQuickCreate = async (): Promise<string | null> => {
     if (!onCreateWorkspace || createBusy) return null;
     if (validatePendingCreate()) return null;
-    const targets = buildWorkspaceCreateTargetsPayload(draftTargetPaths);
-    const { isDirectSingleInPlace } = resolveEffectiveTargetPreview(
-      draftTargetPaths,
-      targetInspection.result,
-      draftTargetMode,
-    );
-    const effectiveStorageParentDir = !isDirectSingleInPlace ? draftStorageParentDir.trim() : "";
+
+    const pendingRes = pendingTargetResolution;
+    const addedPending = Boolean(pendingRes && !pendingRes.error && !pendingRes.duplicate);
+    const effectivePaths = effectiveTargetPaths;
+    let effectiveInspection = targetInspection.result;
+    if (pendingRes?.duplicate) {
+      setDraftPendingTargetInput("");
+    }
+
     const cleanName = draftName.trim();
     const cleanId = draftId.trim();
+    const commitPendingIntoDraft = () => {
+      if (!addedPending) return;
+      setDraftTargetPaths(effectivePaths);
+      setDraftPendingTargetInput("");
+    };
     setCreateBusy(true);
     try {
+      if (addedPending) {
+        if (effectivePaths.length === 1 && effectivePaths[0]?.trim()) {
+          const dupExisting = findWorkspaceByRootPath(catalogForDedup, effectivePaths[0], bridge?.platform);
+          if (dupExisting) {
+            commitPendingIntoDraft();
+            if (!selectableIds.has(dupExisting.id)) {
+              const msg =
+                duplicateUnavailableHint?.(dupExisting) ??
+                tr("shared.workspace.duplicateUnavailable", "该目录已登记为「{name}」（{id}），当前上下文不可重复绑定。", {
+                  name: dupExisting.name,
+                  id: dupExisting.id,
+                });
+              pushCreateError(msg);
+            }
+            return null;
+          }
+        }
+        const hasInspectBackend = Boolean(onInspectTargets || bridge?.invoke);
+        if (hasInspectBackend) {
+          const customStorage = draftStorageParentDir.trim();
+          const payload = {
+            paths: [...effectivePaths],
+            mode: draftTargetMode,
+            ...(customStorage ? { storageParentDir: customStorage } : {}),
+          };
+          const raw = onInspectTargets
+            ? await onInspectTargets(payload)
+            : await bridge!.invoke<WorkspaceInspectTargetsResult>("workspaces.inspectTargets", payload);
+          const validInspect =
+            Boolean(raw) &&
+            typeof raw === "object" &&
+            Array.isArray(raw.normalizedTargets) &&
+            Array.isArray(raw.errors) &&
+            Array.isArray(raw.warnings);
+          if (!validInspect) {
+            const invalidMsg = wct("targets.err.invalidInspect");
+            commitPendingIntoDraft();
+            setTargetInspection({ loading: false, result: null, error: invalidMsg });
+            pushCreateError(invalidMsg);
+            focusFormField(`${baseId}-create-targets`);
+            return null;
+          }
+          const nextState: WorkspaceTargetsInspectionState = { loading: false, result: raw, error: null };
+          const blockingErr = getTargetsBlockingError(nextState, effectivePaths.length);
+          if (blockingErr) {
+            commitPendingIntoDraft();
+            setTargetInspection(nextState);
+            pushCreateError(blockingErr);
+            focusFormField(`${baseId}-create-targets`);
+            return null;
+          }
+          effectiveInspection = raw;
+        }
+      }
+
+      const targets = buildWorkspaceCreateTargetsPayload(effectivePaths);
+      const { isDirectSingleInPlace } = resolveEffectiveTargetPreview(
+        effectivePaths,
+        effectiveInspection,
+        draftTargetMode,
+      );
+      const effectiveStorageParentDir = !isDirectSingleInPlace ? draftStorageParentDir.trim() : "";
       const created = await onCreateWorkspace({
         name: cleanName,
         ...(cleanId ? { id: cleanId } : {}),
@@ -805,10 +901,15 @@ export function WorkspaceSelect({
       if (!recentIdsProp) setStoredRecent(recordRecentWorkspace(created.id));
       onChange(created.id);
       setCreateOpen(false);
+      setDraftPendingTargetInput("");
       anchorRef.current?.focus();
       return created.id;
     } catch (err) {
+      commitPendingIntoDraft();
       pushCreateError(formatVortexError(err));
+      if (addedPending) {
+        focusFormField(`${baseId}-create-targets`);
+      }
       return null;
     } finally {
       setCreateBusy(false);
@@ -817,6 +918,10 @@ export function WorkspaceSelect({
 
   const commitPendingCreate = async (): Promise<string | null> => {
     if (!createOpen) return null;
+    if (pendingTargetResolution?.error) {
+      validatePendingCreate();
+      return null;
+    }
     if (matchedExisting) {
       if (matchedSelectable) return handleReuseExisting();
       validatePendingCreate();
@@ -1316,6 +1421,8 @@ export function WorkspaceSelect({
             id={`${baseId}-create-targets`}
             paths={draftTargetPaths}
             onPathsChange={handleTargetPathsChange}
+            inputValue={draftPendingTargetInput}
+            onInputValueChange={setDraftPendingTargetInput}
             targetMode={draftTargetMode}
             onTargetModeChange={(mode) => {
               setDraftTargetMode(mode);

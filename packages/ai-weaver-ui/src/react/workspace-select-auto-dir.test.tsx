@@ -1,4 +1,7 @@
 import * as assert from "node:assert/strict";
+import { mkdtempSync, realpathSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { describe, it } from "node:test";
 import { act } from "react";
 import { createRoot } from "react-dom/client";
@@ -18,6 +21,7 @@ import {
   findWorkspaceByRootPath,
   type WorkspaceOption,
   type WorkspaceQuickCreateInput,
+  type WorkspaceSelectHandle,
 } from "./workspace-select.js";
 
 class FakeNode {
@@ -208,6 +212,9 @@ class FakeDocument extends FakeNode {
     for (const listener of this.listeners.get(type) ?? []) listener(event);
     return true;
   }
+  getElementById(id: string): FakeElement | null {
+    return this.documentElement.findAll((el) => el.id === id)[0] ?? null;
+  }
 }
 
 function reactProps(el: FakeElement): Record<string, unknown> {
@@ -223,6 +230,21 @@ function setReactInputValue(el: FakeElement, value: string): void {
     return;
   }
   el.dispatchEvent({ type: "input", target: el });
+}
+
+function pasteReactInput(el: FakeElement, text: string): boolean {
+  let defaultPrevented = false;
+  const props = reactProps(el);
+  if (typeof props.onPaste === "function") {
+    (props.onPaste as (event: unknown) => void)({
+      target: el,
+      currentTarget: el,
+      clipboardData: { getData: (type: string) => (type === "text" || type === "text/plain" ? text : "") },
+      preventDefault() { defaultPrevented = true; },
+      stopPropagation() {},
+    });
+  }
+  return defaultPrevented;
 }
 
 function blurElement(el: FakeElement): void {
@@ -1154,6 +1176,251 @@ describe("WorkspaceSelect auto-prefill quick-create flow", () => {
       });
     } finally {
       i18n.set(prevLocale);
+    }
+  });
+
+  it("F-12: pasting a target path without pressing Enter submits it after inspection and blocks invalid or failing paths", async () => {
+    const tmpBase = mkdtempSync(join(tmpdir(), "ws-f12-"));
+    const realTargetDir = realpathSync(tmpBase);
+    try {
+      await withFakeDom(async ({ container, document }) => {
+        const created: WorkspaceQuickCreateInput[] = [];
+        const inspectedPaths: string[][] = [];
+        const { bridge } = makeBridge({ homeDir: realTargetDir, platform: process.platform });
+        const root = createRoot(container as unknown as Element);
+        try {
+          await act(async () => {
+            root.render(
+              <UiBridgeProvider bridge={bridge} scrollbars="native">
+                <PaperToastProvider>
+                  <WorkspaceSelect
+                    options={EXISTING}
+                    allWorkspaces={EXISTING}
+                    value=""
+                    onChange={() => {}}
+                    onInspectTargets={async ({ paths }) => {
+                      inspectedPaths.push([...paths]);
+                      if (paths.some((p) => p.includes("missing-dir"))) {
+                        return {
+                          normalizedTargets: [],
+                          warnings: [],
+                          errors: [{ sourcePath: paths[0]!, code: "TARGET_NOT_FOUND", message: "目标目录不存在。" }],
+                        };
+                      }
+                      return {
+                        normalizedTargets: paths.map((p) => ({
+                          sourcePath: p,
+                          suggestedName: "pasted-repo",
+                          isGitRepo: true,
+                          relation: "standalone" as const,
+                        })),
+                        warnings: [],
+                        errors: [],
+                      };
+                    }}
+                    onCreateWorkspace={async (input) => {
+                      created.push(input);
+                      return { id: input.id ?? "ws-f12", name: input.name };
+                    }}
+                  />
+                </PaperToastProvider>
+              </UiBridgeProvider>,
+            );
+            await flushMicrotasks();
+          });
+
+          const quickBtn = container.findAll((el) => el.className.includes("sp-wsselect-quick-btn"))[0]!;
+          await act(async () => { clickElement(quickBtn); });
+          const targetInput = container.findAll((el) => el.id.endsWith("-create-targets"))[0]!;
+          const nameInput = container.findAll((el) => el.id.endsWith("-create-name"))[0]!;
+
+          // 1. Original bug: paste quoted real path without pressing Enter, enter name, click submit
+          let prevented = false;
+          await act(async () => {
+            prevented = pasteReactInput(targetInput, `"${realTargetDir}/"`);
+          });
+          assert.equal(prevented, true, "WorkspaceTargetsEditor intercepts paste via preventDefault");
+          await act(async () => { setReactInputValue(nameInput, "Pasted Workspace"); });
+          const submitBtn = container.findAll((el) => el.tagName === "BUTTON" && el.textContent.includes("创建并选中"))[0]!;
+          await act(async () => {
+            clickElement(submitBtn);
+            await flushMicrotasks();
+          });
+          assert.equal(created.length, 1);
+          assert.deepEqual(created[0]?.targets, [{ sourcePath: `${realTargetDir}/` }]);
+          assert.equal(inspectedPaths.length, 1);
+
+          // 2. Anti-case: invalid relative path pasted without Enter blocks submit and focuses target input
+          await act(async () => { clickElement(quickBtn); });
+          const targetInput2 = container.findAll((el) => el.id.endsWith("-create-targets"))[0]!;
+          const nameInput2 = container.findAll((el) => el.id.endsWith("-create-name"))[0]!;
+          await act(async () => { pasteReactInput(targetInput2, "relative/repo"); });
+          await act(async () => { setReactInputValue(nameInput2, "Invalid Pending"); });
+          const submitBtn2 = container.findAll((el) => el.tagName === "BUTTON" && el.textContent.includes("创建并选中"))[0]!;
+          await act(async () => {
+            clickElement(submitBtn2);
+            await flushMicrotasks();
+          });
+          assert.equal(created.length, 1, "invalid pending target must block workspace creation");
+          assert.equal(document.activeElement, targetInput2, "invalid pending target must focus target input");
+
+          // 3. Anti-case: pasted nonexistent path fails inspectTargets and blocks workspace creation
+          await act(async () => { pasteReactInput(targetInput2, `${realTargetDir}/missing-dir`); });
+          await act(async () => {
+            clickElement(submitBtn2);
+            await flushMicrotasks();
+          });
+          assert.equal(created.length, 1, "inspectTargets error on pasted target must block workspace creation");
+          assert.equal(document.activeElement, targetInput2, "inspectTargets failure must focus target input");
+
+          // 4. Anti-case: pasting a macOS isomorphic duplicate of an already-added path deduplicates cleanly on submit
+          const cancelBtn2 = container.findAll((el) => el.tagName === "BUTTON" && el.textContent.trim() === "取消")[0]!;
+          await act(async () => { clickElement(cancelBtn2); });
+          await act(async () => { clickElement(quickBtn); });
+          const targetInput3 = container.findAll((el) => el.id.endsWith("-create-targets"))[0]!;
+          const addBtn3 = container.findAll((el) => el.getAttribute("data-action") === "add-workspace-target")[0]!;
+          const nameInput3 = container.findAll((el) => el.id.endsWith("-create-name"))[0]!;
+          await act(async () => { setReactInputValue(targetInput3, "/private/var/tmp/dup-repo"); });
+          await act(async () => {
+            clickElement(addBtn3);
+            await flushMicrotasks();
+          });
+          await act(async () => { pasteReactInput(targetInput3, '"/var/tmp/dup-repo/"'); });
+          await act(async () => { setReactInputValue(nameInput3, "Deduped Workspace"); });
+          const submitBtn3 = container.findAll((el) => el.tagName === "BUTTON" && el.textContent.includes("创建并选中"))[0]!;
+          await act(async () => {
+            clickElement(submitBtn3);
+            await flushMicrotasks();
+          });
+          assert.equal(created.length, 2);
+          assert.deepEqual(created[1]?.targets, [{ sourcePath: "/private/var/tmp/dup-repo" }]);
+        } finally {
+          await act(async () => { root.unmount(); });
+        }
+      });
+    } finally {
+      rmSync(tmpBase, { recursive: true, force: true });
+    }
+  });
+
+  it("B13: registered directory + pending input validates pending path, never silently drops valid 2nd dir, and still reuses isomorphic duplicate", async () => {
+    const tmpBase = mkdtempSync(join(tmpdir(), "ws-b13-"));
+    const secondDir = realpathSync(tmpBase);
+    try {
+      await withFakeDom(async ({ container, document }) => {
+        const created: WorkspaceQuickCreateInput[] = [];
+        const inspectedPaths: string[][] = [];
+        const selectedIds: string[] = [];
+        const actionRef: { current: WorkspaceSelectHandle | null } = { current: null };
+        const { bridge } = makeBridge({ homeDir: secondDir, platform: "darwin" });
+        const root = createRoot(container as unknown as Element);
+        try {
+          await act(async () => {
+            root.render(
+              <UiBridgeProvider bridge={bridge} scrollbars="native">
+                <PaperToastProvider>
+                  <WorkspaceSelect
+                    options={EXISTING}
+                    allWorkspaces={EXISTING}
+                    value=""
+                    onChange={(id) => { selectedIds.push(id); }}
+                    actionRef={actionRef}
+                    onInspectTargets={async ({ paths }) => {
+                      inspectedPaths.push([...paths]);
+                      return {
+                        normalizedTargets: paths.map((p) => ({
+                          sourcePath: p,
+                          suggestedName: "multi-repo",
+                          isGitRepo: true,
+                          relation: "standalone" as const,
+                        })),
+                        warnings: [],
+                        errors: [],
+                      };
+                    }}
+                    onCreateWorkspace={async (input) => {
+                      created.push(input);
+                      return { id: input.id ?? "ws-b13-multi", name: input.name };
+                    }}
+                  />
+                </PaperToastProvider>
+              </UiBridgeProvider>,
+            );
+            await flushMicrotasks();
+          });
+
+          const quickBtn = container.findAll((el) => el.className.includes("sp-wsselect-quick-btn"))[0]!;
+          await act(async () => { clickElement(quickBtn); });
+          const targetInput = container.findAll((el) => el.id.endsWith("-create-targets"))[0]!;
+          const addBtn = container.findAll((el) => el.getAttribute("data-action") === "add-workspace-target")[0]!;
+
+          // Step 1: Add already-registered selectable workspace alpha-app
+          await act(async () => { setReactInputValue(targetInput, EXISTING[0]!.rootPath!); });
+          await act(async () => {
+            clickElement(addBtn);
+            await flushMicrotasks();
+          });
+
+          // Case A (Original B13 bug): Paste invalid relative path without Enter -> parent form submit must block, NOT reuse alpha-app
+          await act(async () => { pasteReactInput(targetInput, "relative/repo"); });
+          let validationErr: string | null = null;
+          let committed: string | null = "unexpected";
+          await act(async () => {
+            validationErr = actionRef.current!.validatePendingCreate();
+            committed = await actionRef.current!.commitPendingCreate();
+            await flushMicrotasks();
+          });
+          assert.ok(validationErr, "invalid pending path after registered dir must fail validatePendingCreate");
+          assert.equal(committed, null, "invalid pending path must block commitPendingCreate instead of reusing alpha-app");
+          assert.equal(selectedIds.length, 0, "must NOT silently select alpha-app when pending path is invalid");
+          assert.equal(document.activeElement, targetInput, "invalid pending path must focus target input");
+
+          // Case B (Valid 2nd distinct dir): Paste valid 2nd directory without Enter -> becomes 2-target create, NOT alpha-app reuse
+          await act(async () => { pasteReactInput(targetInput, secondDir); });
+          const nameInput = container.findAll((el) => el.id.endsWith("-create-name"))[0]!;
+          assert.ok(nameInput, "name input must be visible when effective targets exceed single registered dir");
+          await act(async () => { setReactInputValue(nameInput, "Alpha Plus Beta"); });
+          await act(async () => {
+            validationErr = actionRef.current!.validatePendingCreate();
+            committed = await actionRef.current!.commitPendingCreate();
+            await flushMicrotasks();
+          });
+          assert.equal(validationErr, null, "valid 2nd pending directory + name should pass validation");
+          assert.equal(committed, "alpha-plus-beta", "must create new 2-target workspace instead of reusing alpha-app");
+          assert.notEqual(committed, "alpha-app");
+          assert.equal(created.length, 1);
+          assert.deepEqual(created[0]?.targets, [
+            { sourcePath: EXISTING[0]!.rootPath! },
+            { sourcePath: secondDir },
+          ]);
+          assert.deepEqual(inspectedPaths[inspectedPaths.length - 1], [EXISTING[0]!.rootPath!, secondDir]);
+
+          // Case C (Isomorphic duplicate of registered dir): Add alpha-app, paste /var alias with trailing slash -> reuses alpha-app
+          await act(async () => { clickElement(quickBtn); });
+          const targetInput2 = container.findAll((el) => el.id.endsWith("-create-targets"))[0]!;
+          const addBtn2 = container.findAll((el) => el.getAttribute("data-action") === "add-workspace-target")[0]!;
+          await act(async () => { setReactInputValue(targetInput2, EXISTING[0]!.rootPath!); });
+          await act(async () => {
+            clickElement(addBtn2);
+            await flushMicrotasks();
+          });
+          await act(async () => {
+            pasteReactInput(targetInput2, '"/var/folders/demo/hikoo-workspaces/alpha-app/"');
+          });
+          await act(async () => {
+            validationErr = actionRef.current!.validatePendingCreate();
+            committed = await actionRef.current!.commitPendingCreate();
+            await flushMicrotasks();
+          });
+          assert.equal(validationErr, null, "isomorphic duplicate of registered dir must pass validation");
+          assert.equal(committed, "alpha-app", "isomorphic duplicate of registered dir must cleanly reuse alpha-app");
+          assert.equal(selectedIds[selectedIds.length - 1], "alpha-app");
+        } finally {
+          await act(async () => { root.unmount(); });
+        }
+      });
+    } finally {
+      rmSync(tmpBase, { recursive: true, force: true });
     }
   });
 });

@@ -227,6 +227,171 @@ test("alternating Codex single-bucket observations keep the other account window
   await reloaded.dispose();
 });
 
+test("F-02 a Spark cooldown retains the cached balance and a newer shared report across reload", async t => {
+  const { home, privateRoot } = await setupSessions(t), now = Date.UTC(2026, 0, 1);
+  t.mock.timers.enable({ apis: ["Date"], now });
+  const at = (offset: number) => new Date(now + offset).toISOString();
+  const shared = { key: "5h", usedPercent: 100, resetsAt: at(180_000) };
+  const spark = { key: "spark-5h", bucket: "spark", status: "exhausted", resetsAt: at(120_000) } as const;
+  const paidReport = { source: "adapter-query", state: "low", remaining: 15, unit: "credits",
+    paidCreditsAvailable: true, paidCreditsFallback: true, windows: [shared] } satisfies Omit<HarnessQuotaUpdate, "checkedAt">;
+  const store = new QuotaStore(home, privateRoot);
+  const sample = { key: spark.key, bucket: spark.bucket, resetsAt: spark.resetsAt, usedPercent: 20 };
+  store.record("account", "work", { ...paidReport, checkedAt: at(0), windows: [shared, sample] });
+  await store.dispose();
+  const transition = t.mock.fn();
+  const cached = new QuotaStore(home, privateRoot, undefined, undefined, undefined, transition);
+  await cached.load();
+
+  const cooldown = { source: "runtime-error", state: "exhausted", remaining: 0, windows: [spark] } satisfies Omit<HarnessQuotaUpdate, "checkedAt">;
+  const snapshot = cached.record("account", "work", { ...cooldown, checkedAt: at(1) })!;
+  assert.deepEqual([snapshot.source, snapshot.state, snapshot.paidCreditsFallback, snapshot.runtimeErrorBuckets],
+    ["adapter-query", "low", true, ["spark"]]);
+  const standard = projectQuotaForBuckets(snapshot, ["codex"]);
+  assert.deepEqual([standard.state, standard.paidCreditsFallback, standard.remaining], ["low", true, 15]);
+  assert.equal(transition.mock.callCount(), 0);
+  await cached.dispose();
+
+  const active = new QuotaStore(home, privateRoot);
+  await active.load();
+  const reloaded = active.get("account", "work")!;
+  assert.deepEqual([reloaded.source, reloaded.state, reloaded.paidCreditsFallback, reloaded.runtimeErrorBuckets],
+    ["adapter-query", "low", true, ["spark"]]);
+  const next = await active.refresh("account", "work", async () => {
+    active.observe("account", "work", { ...cooldown, checkedAt: at(2) });
+    return { ...paidReport, state: "exhausted", checkedAt: at(3), updatedWindowBucket: null,
+      remaining: 0, paidCreditsAvailable: undefined, paidCreditsFallback: undefined };
+  });
+  assert.deepEqual([next.snapshot?.source, next.snapshot?.remaining, next.snapshot?.runtimeErrorBuckets],
+    ["adapter-query", 0, ["spark"]]);
+
+  const global = { source: "runtime-error", state: "exhausted", checkedAt: at(4), resetsAt: at(60_000) } as const;
+  const globalObservation = active.record("account", "work", global);
+  assert.deepEqual(active.record("account", "work", { ...cooldown, checkedAt: at(5) }), globalObservation);
+  await active.dispose();
+
+  const reopened = new QuotaStore(home, privateRoot);
+  await reopened.load();
+  assert.equal(projectQuotaForBuckets(reopened.get("account", "work")!, ["codex"]).source, "runtime-error");
+  t.mock.timers.tick(60_000);
+  const beforeReset = reopened.get("account", "work")!;
+  assert.equal(projectQuotaForBuckets(beforeReset, ["spark"]).resetsAt, spark.resetsAt);
+  assert.equal(projectQuotaForBuckets(beforeReset, ["codex"]).paidCreditsFallback, undefined);
+  t.mock.timers.tick(60_000);
+  const recovered = reopened.get("account", "work")!;
+  assert.deepEqual([recovered.source, recovered.state, recovered.remaining, recovered.windows, recovered.runtimeErrorBuckets],
+    ["adapter-query", "exhausted", 0, [shared], undefined]);
+  await reopened.dispose();
+});
+
+for (const recoveredBucket of [false, true]) {
+  test(`B01 full-account 429 survives ${recoveredBucket ? "a healthy Spark report" : "a new and extended Spark cooldown"}`, async t => {
+    const { home, privateRoot } = await setupSessions(t), now = Date.UTC(2026, 0, 1);
+    t.mock.timers.enable({ apis: ["Date"], now });
+    const at = (ms: number) => new Date(now + ms).toISOString();
+    const shared = { key: "5h", usedPercent: 25 };
+    const spark = { key: "spark-5h", bucket: "spark", usedPercent: 20 };
+    const baseline = { source: "adapter-query", state: "ok", checkedAt: at(0), windows: [shared, spark] } as const;
+    const store = new QuotaStore(home, privateRoot);
+    store.record("account", "work", { ...baseline, windows: [shared, spark] });
+    const global = { source: "runtime-error", state: "exhausted", checkedAt: at(1), resetsAt: at(60_000) } as const;
+    store.record("account", "work", global);
+    const limit = (checkedAt: number, resetAt: number) => store.record("account", "work", {
+      ...global, checkedAt: at(checkedAt), resetsAt: at(resetAt),
+      windows: [{ ...spark, status: "exhausted", resetsAt: at(resetAt) }],
+    });
+    limit(2, 120_000);
+    limit(3, 180_000);
+    limit(4, 90_000);
+    if (recoveredBucket) store.record("account", "work", {
+      ...baseline, checkedAt: at(5), updatedWindowBucket: "spark", windows: [{ ...spark, usedPercent: 40 }],
+    });
+    assert.deepEqual([store.get("account", "work")?.source, store.get("account", "work")?.resetsAt],
+      ["runtime-error", at(60_000)]);
+    await store.dispose();
+
+    const reloaded = new QuotaStore(home, privateRoot);
+    await reloaded.load();
+    assert.equal(reloaded.get("account", "work")?.resetsAt, at(60_000));
+    t.mock.timers.tick(60_000);
+    const quota = reloaded.get("account", "work")!;
+    assert.equal(projectQuotaForBuckets(quota, ["codex"]).state, "ok");
+    const projected = projectQuotaForBuckets(quota, ["spark"]);
+    assert.deepEqual([projected.state, projected.resetsAt], recoveredBucket ? ["ok", undefined] : ["exhausted", at(180_000)]);
+    t.mock.timers.tick(120_000);
+    assert.equal(reloaded.get("account", "work")?.runtimeErrorBuckets, undefined);
+    await reloaded.dispose();
+  });
+}
+
+for (const authFirst of [false, true]) {
+  test(`B02 account auth persists when ${authFirst ? "401 comes before Spark" : "Spark comes before 401"}`, async t => {
+    const { home, privateRoot } = await setupSessions(t), now = Date.now();
+    const at = (ms: number) => new Date(now + ms).toISOString();
+    const accountFingerprint = "a".repeat(16);
+    const store = new QuotaStore(home, privateRoot);
+    const health = { accountFingerprint, source: "adapter-query", state: "ok", remaining: 15,
+      unit: "credits", windows: [{ key: "5h", usedPercent: 25 }] } satisfies Omit<HarnessQuotaUpdate, "checkedAt">;
+    store.record("account", "work", { ...health, checkedAt: at(0) });
+    const auth = { accountFingerprint, source: "adapter-query", state: "unknown", errorKind: "auth", message: "HTTP 401" } as const;
+    const spark = { key: "spark-5h", bucket: "spark", status: "exhausted", resetsAt: at(120_000) } as const;
+    const limit = { accountFingerprint, source: "runtime-error", state: "exhausted", windows: [spark] } as const;
+    await store.refresh("account", "work", async () => ({ ...(authFirst ? auth : limit), windows: authFirst ? undefined : [spark], checkedAt: at(1) }));
+    store.observe("account", "work", { ...(authFirst ? limit : auth), windows: authFirst ? [spark] : undefined, checkedAt: at(2) });
+    const current = (await store.refresh("account", "work", async () => null)).snapshot;
+    assert.deepEqual([current?.source, current?.errorKind], ["adapter-query", "auth"]);
+    await store.dispose();
+
+    const reloaded = new QuotaStore(home, privateRoot);
+    await reloaded.load();
+    reloaded.record("account", "work", { ...health, checkedAt: at(3), updatedWindowBucket: "spark",
+      windows: [{ key: spark.key, bucket: "spark", usedPercent: 15 }] });
+    const quota = reloaded.get("account", "work");
+    const row = { targetId: "codex", id: "work", label: "Work", createdAt: at(0), updatedAt: at(0), quota };
+    for (const buckets of [undefined, ["codex"], ["spark"]])
+      assert.equal(resolveHarnessAccountPool("codex", [row], now, buckets).candidates[0]?.reason, "auth");
+    assert.equal(reloaded.record("account", "work", { ...health, checkedAt: at(4) })?.state, "ok");
+    await reloaded.dispose();
+  });
+}
+
+test("B03 a mixed account report derives the top-level state from shared subscription and balance", async t => {
+  const { home, privateRoot } = await setupSessions(t), now = Date.now();
+  const at = (ms: number) => new Date(now + ms).toISOString();
+  const shared = { key: "5h", usedPercent: 100, resetsAt: at(180_000) };
+  const spark = { key: "spark-5h", bucket: "spark", status: "exhausted", resetsAt: at(120_000) } as const;
+  const paid = { source: "adapter-query", state: "exhausted", remaining: 15, unit: "credits",
+    paidCreditsAvailable: true, windows: [shared, spark] } satisfies Omit<HarnessQuotaUpdate, "checkedAt">;
+  const store = new QuotaStore(home, privateRoot);
+  const first = store.record("account", "work", { ...paid, checkedAt: at(0) })!;
+  assert.deepEqual([first.state, first.paidCreditsFallback], ["low", true]);
+  assert.equal(projectQuotaForBuckets(first), first);
+  assert.equal(projectQuotaForBuckets(first, ["spark"]).state, "exhausted");
+  const limited = store.record("account", "work", {
+    source: "runtime-error", state: "exhausted", checkedAt: at(1), windows: [spark],
+  });
+  assert.deepEqual([limited?.state, limited?.paidCreditsFallback], ["low", true]);
+  const empty = store.record("account", "work", { ...paid, checkedAt: at(2), remaining: 0 });
+  assert.deepEqual([empty?.state, empty?.paidCreditsFallback], ["exhausted", undefined]);
+  await store.dispose();
+});
+
+test("BEAR-04 a bucket cooldown preserves the source of a measured sibling", async t => {
+  const { home, privateRoot } = await setupSessions(t), now = Date.now();
+  t.mock.timers.enable({ apis: ["Date"], now });
+  const at = (ms: number) => new Date(now + ms).toISOString();
+  const measured = { key: "gemini-5h", bucket: "gemini", usedPercent: 20, resetsAt: at(120_000) };
+  const store = new QuotaStore(home, privateRoot);
+  store.record("account", "work", { source: "response-header", checkedAt: at(0), state: "ok", windows: [measured] });
+  const quota = store.record("account", "work", { source: "runtime-error", checkedAt: at(1), state: "exhausted",
+    windows: [{ key: "spark-5h", bucket: "spark", status: "exhausted", resetsAt: at(60_000) }] })!;
+  assert.equal(projectQuotaForBuckets(quota, ["gemini"]).source, "response-header");
+  assert.equal(projectQuotaForBuckets(quota, ["spark"]).source, "runtime-error");
+  t.mock.timers.tick(60_000);
+  assert.equal(store.get("account", "work")?.source, "response-header");
+  await store.dispose();
+});
+
 test("quota limits offline profiles and plugin events to their authorized scope", async t => {
   const { home, privateRoot, adapter: { targetId } } = await setupSessions(t), seen: string[] = [];
   const own = join(privateRoot, "harness-accounts", targetId, "work"), member = memberAccountProfile(privateRoot, targetId, "project", "lead", "work");
@@ -1332,7 +1497,7 @@ test("W0-B05 equal timestamps still update exhausted quota and merge partial win
   assert.equal(result.observation, undefined);
 });
 
-test("W0-B06 an empty unknown bucket preserves runtime cooldown until a successful partial read", async t => {
+test("W0-B06 empty and successful partial reads preserve a full-account cooldown until it expires", async t => {
   const { home, privateRoot } = await setupSessions(t), now = Date.UTC(2026, 0, 1);
   t.mock.timers.enable({ apis: ["Date"], now });
   const store = new QuotaStore(home, privateRoot);
@@ -1350,10 +1515,13 @@ test("W0-B06 an empty unknown bucket preserves runtime cooldown until a successf
   const measured = { ...spark, usedPercent: 45 };
   const successful = await store.refresh("account", "work", async () =>
     ({ ...row, checkedAt: at(120_000), updatedWindowBucket: "spark", windows: [measured] }));
-  await store.dispose();
   assert.deepEqual([empty.snapshot?.source, empty.snapshot?.state, empty.snapshot?.checkedAt], ["runtime-error", "exhausted", at(60_000)]);
-  assert.equal(successful.snapshot?.state, "ok");
-  assert.deepEqual(successful.snapshot?.windows, [main, measured]);
+  assert.equal(successful.snapshot?.state, "exhausted");
+  t.mock.timers.tick(30 * 60_000 - 120_000 + 1);
+  const recovered = store.get("account", "work");
+  assert.equal(recovered?.state, "ok");
+  assert.deepEqual(recovered?.windows, [main, measured]);
+  await store.dispose();
 });
 
 test("#170 changing the account fingerprint invalidates an automatic read and its manual waiter", async t => {

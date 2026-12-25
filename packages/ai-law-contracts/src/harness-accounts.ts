@@ -1,7 +1,7 @@
 import type { HarnessAuthFlowKind, HarnessAuthStartResult, HarnessAuthState } from "./harness.js";
 import { isValidHikooId } from "./ids.js";
 import {
-  isPeriodicQuotaWindow, isRuntimeQuotaCooldown, projectQuotaForBuckets, projectQuotaSnapshot, quotaWindowResetAt,
+  isPeriodicQuotaWindow, isRuntimeQuotaCooldown, projectQuotaForModel, projectQuotaSnapshot, quotaWindowResetAt,
   type UnifiedQuotaSnapshot,
 } from "./quota.js";
 
@@ -107,7 +107,7 @@ function poolCandidate(
   if (account.quota?.errorKind === "auth") return { ...candidate, tier: "unavailable", reason: "auth" };
   if (!account.quota) return { ...candidate, tier: "free-window" };
 
-  const quota = projectQuotaForBuckets(projectQuotaSnapshot(account.quota, nowMs), buckets);
+  const quota = projectQuotaForModel(projectQuotaSnapshot(account.quota, nowMs), buckets);
   const full = quota.windows?.filter(window => window.status === "exhausted" ||
     (window.remaining ?? Infinity) <= 0 || (window.usedPercent ?? 0) >= 100) ?? [];
   const subscriptionFull = full.some(window => isPeriodicQuotaWindow(window, quota.source));
@@ -121,8 +121,8 @@ function poolCandidate(
   if (runtimeCooldown || (!balanceEmpty && full.length && !subscriptionFull)) tier = "cooldown";
   else if (balanceEmpty || subscriptionFull || quota.state === "exhausted") tier = "exhausted";
   if (tier === "free-window") return { ...candidate, tier };
-  const resetTimes = full.length ? full.map(window => quotaWindowResetAt(window, quota)) : [Date.parse(quota.resetsAt ?? "")];
-  if (runtimeCooldown || balanceEmpty || !resetTimes.some(time => time > nowMs)) resetTimes.push(Date.parse(quota.resetsAt ?? ""));
+  const resetTimes = runtimeCooldown ? [] : full.map(window => quotaWindowResetAt(window, quota));
+  if (balanceEmpty || !resetTimes.some(time => time > nowMs)) resetTimes.push(Date.parse(quota.resetsAt ?? ""));
   const reset = Math.min(...resetTimes.filter(time => time > nowMs));
   return { ...candidate, tier, ...(Number.isFinite(reset) && { resetsAt: new Date(reset).toISOString() }) };
 }
