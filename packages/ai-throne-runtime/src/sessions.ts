@@ -19,7 +19,8 @@ import { isPathWithin, redactLogText, unpackedPath } from "@hikoo-core/ai-tide-c
 import { checkNativeSessionId } from "@hikoo-core/ai-tide-core/adapter";
 import { accountLoginRequired, existingAccountDir } from "./harness-accounts.js";
 import { prepareHarnessEgress, type HarnessEgress } from "./harness-egress.js";
-import { isPlaywrightMcpServer, playwrightBrowsersPath, prepareWorkspaceSandbox, workspaceSandboxEnvKeys } from "./harness-workspace-sandbox.js";
+import { isAgentBrowserMcpServer, isLocalBrowserTool, isPlaywrightMcpServer, playwrightBrowsersPath,
+  prepareWorkspaceSandbox, workspaceSandboxEnvKeys } from "./harness-workspace-sandbox.js";
 import { privateDirectory } from "./local-security.js";
 import { existingLocation, registeredWorkspace, SessionRecords, workspaceMember, type IndexedSessionRecord } from "./session-records.js";
 import { buildExternalGatewayEndpoint, collectMemberExtraDirs, directCaller, existingQuotaProfile, fields, id, isSessionRecordId,
@@ -530,6 +531,8 @@ export class SessionPlanner {
         : undefined;
       try {
         const scope = await resolveSessionSandbox(this.services.home, input, cwd, catalog.resources);
+        const browserLoopback = scope && !("secretary" in scope) && toolsToFreeze.some(({ tool }) => isLocalBrowserTool(tool));
+        const readPolicy = scope && "readPolicy" in scope ? scope.readPolicy : undefined;
         const modelUrl = modelEndpoint && new URL(modelEndpoint.baseUrl);
         const modelPort = modelUrl && isLiteralLoopbackHost(modelUrl.hostname)
           ? Number(modelUrl.port || (modelUrl.protocol === "https:" ? 443 : 80)) : undefined;
@@ -547,7 +550,9 @@ export class SessionPlanner {
         const linuxHostLoopback = installation.targetId === "opencode-cli" && /^v?1\./.test(installation.version ?? "");
         egress = await prepareHarnessEgress(this.services.network, destination.entry, installation.kind, workspace?.environment ?? environment,
           this.services.privateRoot, { workspace, spawnPrefix, linuxHostLoopback, proxyPolicy: {
-            policy: scope?.policy, readPolicy: scope && "readPolicy" in scope ? scope.readPolicy : undefined, listLocalPorts,
+            policy: browserLoopback ? { ...scope.policy, localPortMode: "all-local" } : scope?.policy,
+            readPolicy: browserLoopback && readPolicy ? async () => ({ ...await readPolicy(), localPortMode: "all-local" }) : readPolicy,
+            listLocalPorts,
           } });
         const plan = await this.finish(
           input, destination, egress, location,
@@ -841,7 +846,14 @@ export class SessionPlanner {
     const mcpServers = await this.services.servers(frozen, destination);
     const env = egress.environment.env;
     if (egress.wrapMcpCommand && env?.HIKOO_SANDBOX_TMP_ROOT && env.TMPDIR) {
-      const playwright = mcpServers.filter(isPlaywrightMcpServer);
+      const agentBrowser = mcpServers.filter(isAgentBrowserMcpServer);
+      const agentKeys = ["AGENT_BROWSER_ARGS", "AGENT_BROWSER_SOCKET_DIR"].filter(key => env[key] !== undefined);
+      if (agentKeys.length) {
+        const defaults = Object.fromEntries(agentKeys.map(key => [key, env[key]]));
+        for (const server of agentBrowser)
+          server.command = await egress.wrapMcpCommand(server.command, defaults, server.env);
+      }
+      const playwright = mcpServers.filter(isPlaywrightMcpServer).filter(server => !agentBrowser.includes(server));
       if (playwright.length) {
         await privateDirectory(join(env.HIKOO_SANDBOX_TMP_ROOT, "pw-home"));
         const defaults = { HOME: join(env.TMPDIR, "pw-home"), PLAYWRIGHT_BROWSERS_PATH: playwrightBrowsersPath() };

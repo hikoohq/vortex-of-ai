@@ -329,6 +329,46 @@ test("first-launch system locale and secretary feedback use the main desktop con
   }
 });
 
+test("secretary openExternal only opens validated HTTP URLs in the background desktop", async t => {
+  const f = await fixture(t);
+  setEnv(t, "HIKOO_PRIVATE_HOME", join(f.root, "private"));
+  setEnv(t, "HIKOO_DISABLE_UPDATE_CHECK", "1");
+  const handlers = new Map<string, RpcHandler>();
+  f.throne.onRequest = (method, handler) => {
+    handlers.set(method, handler);
+    return () => { handlers.delete(method); };
+  };
+  const desktop = await launchSkyDesktop({ entry, home: join(f.root, "home"),
+    electron: f.electron, throne: f.throne, argv: ["Hikoo", "--background"] });
+  assert.ok(desktop);
+  t.after(() => { f.electron.app.emit("before-quit"); });
+  const open = handlers.get("shell.openExternal");
+  assert.ok(open);
+  const rejected = [
+    "file:///etc/passwd", "file://localhost/Applications/Calculator.app", "/Applications/Calculator.app", "./run.sh",
+    "C:\\Windows\\System32\\calc.exe", "\\\\evil\\share\\a.exe", "javascript:alert(1)", "JAVASCRIPT:alert(1)",
+    "data:text/html,<script>alert(1)</script>", "vbscript:msgbox(1)", "blob:https://example.com/uuid", "about:blank",
+    "mailto:a@b.com", "hikoo://market/install", "vortex://app/", "vscode://file/...", "x-apple.systempreferences:com.apple.preference.security",
+    "smb://1.2.3.4/share", "ws://127.0.0.1:9222", "wss://example.test/", "ftp://example.test/", "example.test/path",
+    "https://trusted.com@evil.com/login", "http://user:pass@example.com/", "https://@example.test/",
+    "https://example.com/a b", "https://example.com/\nfoo", "", "http://", "https://example.test/" + "a".repeat(4096),
+    null, 42,
+  ];
+  for (const params of [...rejected.map(url => ({ url })), {}, { url: "https://example.test/", extra: 1 }]) {
+    await assert.rejects(async () => open(params), { code: "INVALID_ARGUMENT" }, JSON.stringify(params));
+    assert.equal(f.openedUrls.length, 0);
+  }
+  for (const [raw, url] of [
+    ["  HTTPS://Example.test:8443/docs?q=1#section  ", "https://example.test:8443/docs?q=1#section"],
+    ["http://127.0.0.1:3000/path", "http://127.0.0.1:3000/path"],
+  ]) {
+    assert.deepEqual(await open({ url: raw }), { opened: true, url });
+  }
+  assert.deepEqual(f.openedUrls, ["https://example.test:8443/docs?q=1#section", "http://127.0.0.1:3000/path"]);
+  f.electron.app.emit("before-quit");
+  assert.equal(handlers.has("shell.openExternal"), false);
+});
+
 test("desktop yields its lock only to a verified higher version", async t => {
   const f = await fixture(t);
   setEnv(t, "HIKOO_PRIVATE_HOME", join(f.root, "private"));

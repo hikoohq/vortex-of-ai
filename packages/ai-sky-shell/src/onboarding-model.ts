@@ -1,5 +1,4 @@
 import {
-  classifyHarnessInstallSource,
   isValidHikooId,
   registeredHarnessDisplayNames,
   sanitizeHarnessInstallLabel,
@@ -127,28 +126,6 @@ function pathsMatch(actualResolvedEntry: string, expectedResolvedEntry: string):
   return Boolean(comparablePath) && comparablePath === normalizeComparablePath(expectedResolvedEntry) && sameWhitespace;
 }
 
-function semverParts(version: string | null): string[] | undefined {
-  const match = /^v?(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-([\da-z-]+(?:\.[\da-z-]+)*))?(?:\+[\da-z-]+(?:\.[\da-z-]+)*)?$/i
-    .exec(version?.trim() ?? "");
-  if (!match) return;
-  const prerelease = match[4]?.split(".") ?? [];
-  if (prerelease.some(part => /^0\d+$/.test(part))) return;
-  return [...match.slice(1, 4), ...prerelease];
-}
-
-function compareSemver(a: string[] | undefined, b: string[] | undefined): number {
-  if (!a || !b) return Number(Boolean(a)) - Number(Boolean(b));
-  for (let i = 0; i < Math.min(a.length, b.length); i++) {
-    if (a[i] === b[i]) continue;
-    const numericA = /^\d+$/.test(a[i]), numericB = /^\d+$/.test(b[i]);
-    if (numericA !== numericB) return numericA ? -1 : 1;
-    if (numericA && a[i].length !== b[i].length) return a[i].length - b[i].length;
-    return a[i] > b[i] ? 1 : -1;
-  }
-  if (a.length === 3 || b.length === 3) return b.length - a.length;
-  return a.length - b.length;
-}
-
 function desktopOnly(capabilities?: HarnessInstallationCapabilityOverride): boolean {
   return capabilities?.openTui === false && capabilities.openDesktop === true;
 }
@@ -171,7 +148,6 @@ export function mergeOnboardingCandidates(
   }
 
   const candidates: OnboardingCandidateItem[] = [];
-  const defaults = new Map<string, { item: OnboardingCandidateItem; version?: string[]; standaloneCli: boolean }>();
   const seenIds = new Set<string>();
   const seenPaths = new Set<string>();
   function addCandidate(targetId: string, displayName: string, registered?: OnboardingHarnessLike, found?: OnboardingDiscoveredLike) {
@@ -195,12 +171,9 @@ export function mergeOnboardingCandidates(
       ? registered.previousResolvedEntry.trim() : undefined;
     const previousTargetId = status === "changed" && registered?.previousTargetId?.trim()
       ? registered.previousTargetId.trim() : undefined;
-    const discoveredExactMatch = Boolean(
-      found && pathsMatch(expectedResolvedEntry, found.resolvedEntry || found.entryPath),
-    );
     const capabilities = found?.capabilities ?? registered?.capabilities;
     const kind = desktopOnly(capabilities) ? "desktop" : found?.kind;
-    const item: OnboardingCandidateItem = {
+    candidates.push({
       key: registeredId ? "harness:" + registeredId : pathKey,
       targetId,
       displayName: (registered && registeredNames.get(registered.id)) || registered?.label || registered?.name || displayName,
@@ -215,19 +188,7 @@ export function mergeOnboardingCandidates(
       needsTrustAction: status !== "trusted",
       defaultChecked: false,
       ...(launchUnavailable(capabilities) && { launchUnavailable: true }),
-    };
-    candidates.push(item);
-    if (!found || !discoveredExactMatch || status === "trusted" || status === "changed" || item.launchUnavailable) return;
-    const configDir = normalizeComparablePath(found.configDir ?? "");
-    const configKey = /^(?:[a-z]:[\\/]|\\\\)/i.test(configDir) ? configDir.replace(/\\/g, "/").toLowerCase() : configDir;
-    const group = `${targetId}\0${configKey}`;
-    const preferred = defaults.get(group);
-    const version = semverParts(item.version);
-    const standaloneCli = kind === "cli" && classifyHarnessInstallSource(found.entryPath, found.resolvedEntry).originKind === "cli";
-    if (!preferred || (compareSemver(version, preferred.version) || Number(standaloneCli) - Number(preferred.standaloneCli) ||
-        Number(status === "pending") - Number(preferred.item.status === "pending")) > 0) {
-      defaults.set(group, { item, version, standaloneCli });
-    }
+    });
   }
 
   // If discovery reports an alias and a registered path, keep the registration.
@@ -242,7 +203,6 @@ export function mergeOnboardingCandidates(
   for (const harness of harnesses) {
     if (harness.available) addCandidate(harness.targetId, harness.name, harness);
   }
-  for (const { item } of defaults.values()) item.defaultChecked = true;
   return candidates.sort((a, b) => Number(a.status === "trusted") - Number(b.status === "trusted"));
 }
 

@@ -1,15 +1,22 @@
 import * as assert from "node:assert/strict";
 import { describe, it } from "node:test";
+import { act } from "react";
+import { createRoot } from "react-dom/client";
 import { renderToStaticMarkup } from "react-dom/server";
-import type {
-  InlineToolCombinationDetail,
-  InlineToolMcpDetail,
-  InlineToolSkillDetail,
+import {
+  DEFAULT_UI_PREFERENCES,
+  type InlineToolCombinationDetail,
+  type InlineToolMcpDetail,
+  type InlineToolSkillDetail,
+  type UiBridge,
 } from "@hikoo-core/ai-law-contracts";
 import { i18n, tr } from "../i18n.js";
+import { UiBridgeProvider } from "./bridge.js";
 import { formatVortexError } from "./errors.js";
 import { IdentityMountedToolsList } from "./identity-workbench/IdentityMountedToolsList.js";
+import { IdentityToolConfigDrawer } from "./identity-workbench/IdentityToolConfigDrawer.js";
 import { IdentityToolPicker } from "./identity-workbench/IdentityToolPicker.js";
+import { PaperToastProvider } from "./paper-toast.js";
 import {
   buildCombinationSavePayload,
   buildMcpSavePayload,
@@ -22,6 +29,7 @@ import {
   createSkillDrawerDraft,
   declaredMcpSecretKeys,
   emptyOwnMap,
+  inlineMcpHttpUrlErrorMessage,
   isCombinationDrawerDirty,
   isMcpDrawerDirty,
   isSensitivePublicBindingKey,
@@ -33,6 +41,7 @@ import {
   resolveToolDisplayName,
   setOwnEntry,
   summarizeCombinationMissingSecrets,
+  validateInlineMcpHttpUrl,
 } from "./identity-workbench/inline-tool-model.js";
 import {
   describeIdentityIssue,
@@ -424,6 +433,347 @@ describe("Inline tool configuration model, mounted list, and drawer payloads", (
 
     assert.equal(isValidHttpUrl("https://example.com/mcp"), true);
     assert.equal(isValidHttpUrl("ftp://example.com"), false);
+  });
+
+  it("UX-05: classifies all 5 inline MCP HTTP URL error states with bilingual messages and preserves valid URLs", (t) => {
+    const prev = i18n.get();
+    t.after(() => i18n.set(prev));
+
+    // Valid HTTP/HTTPS endpoints (including @ in path/query, loopback, IPv6, surrounding spaces)
+    for (const okUrl of [
+      "https://example.com/mcp",
+      "http://127.0.0.1:8080/mcp",
+      "https://[::1]:8443/sse",
+      "  HTTPS://example.com/users/@alice?email=a@b.com#top  ",
+    ]) {
+      assert.equal(validateInlineMcpHttpUrl(okUrl), null, `expected valid URL: ${okUrl}`);
+      assert.equal(isValidHttpUrl(okUrl), true);
+      assert.equal(inlineMcpHttpUrlErrorMessage(okUrl), undefined);
+    }
+
+    // 5-state invalid classification matching hand-of-ai D02 & ai-scroll-spec model.ts:233
+    const cases: Array<{ raw: string; code: ReturnType<typeof validateInlineMcpHttpUrl>; zh: RegExp; en: RegExp }> = [
+      { raw: "   ", code: "required", zh: /请输入服务地址 URL/, en: /enter an endpoint URL/i },
+      { raw: "https://example.com/mcp path", code: "whitespace", zh: /不能包含空格或换行/, en: /spaces or line breaks/i },
+      { raw: "https://example.com/\nmcp", code: "whitespace", zh: /不能包含空格或换行/, en: /spaces or line breaks/i },
+      { raw: "ftp://example.com/mcp", code: "protocol", zh: /http:\/\/ 或 https:\/\//, en: /start with http:\/\/ or https:\/\//i },
+      { raw: "example.com/mcp", code: "protocol", zh: /http:\/\/ 或 https:\/\//, en: /start with http:\/\/ or https:\/\//i },
+      { raw: "http://", code: "invalid", zh: /合法的服务地址 URL/, en: /valid endpoint URL/i },
+      { raw: "https://[broken", code: "invalid", zh: /合法的服务地址 URL/, en: /valid endpoint URL/i },
+      { raw: "https://user:pass@example.com/mcp", code: "credentials", zh: /用户名或密码.*访问密钥/, en: /embed credentials.*Access Secrets/i },
+      { raw: "https://@example.com/mcp", code: "credentials", zh: /用户名或密码.*访问密钥/, en: /embed credentials.*Access Secrets/i },
+    ];
+
+    for (const tc of cases) {
+      assert.equal(validateInlineMcpHttpUrl(tc.raw), tc.code, `wrong code for ${JSON.stringify(tc.raw)}`);
+      assert.equal(isValidHttpUrl(tc.raw), false, `isValidHttpUrl must reject ${JSON.stringify(tc.raw)}`);
+
+      i18n.set("zh-CN");
+      const zhMsg = inlineMcpHttpUrlErrorMessage(tc.raw);
+      assert.ok(zhMsg, `missing zh-CN message for ${tc.code}`);
+      assert.match(zhMsg, tc.zh);
+      if (tc.code === "credentials") {
+        assert.doesNotMatch(zhMsg, /下方/, "credentials hint must not use wrong directional word 下方");
+      }
+
+      i18n.set("en");
+      const enMsg = inlineMcpHttpUrlErrorMessage(tc.raw);
+      assert.ok(enMsg, `missing en message for ${tc.code}`);
+      assert.match(enMsg, tc.en);
+      if (tc.code === "credentials") {
+        assert.doesNotMatch(enMsg, /\bbelow\b/i, "credentials hint must not use wrong directional word below");
+      }
+      assert.doesNotMatch(enMsg, /[\u4e00-\u9fff]/, `en message for ${tc.code} must have zero Chinese leakage`);
+    }
+  });
+
+  it("UX-05 / UX-P1-2 / BULL-08: live-syncs drawer top alert with URL edits and clears completely when reverting to original valid URL", async (t) => {
+    const prevLocale = i18n.get();
+    t.after(() => i18n.set(prevLocale));
+
+    class MiniNode {
+      parentNode: MiniNode | null = null;
+      childNodes: MiniNode[] = [];
+      constructor(public nodeType: number, public nodeName: string, public ownerDocument: MiniDocument | null, private _t = "") {}
+      get firstChild() { return this.childNodes[0] ?? null; }
+      get nodeValue() { return this._t; }
+      set nodeValue(v: string) { this._t = String(v ?? ""); }
+      get textContent(): string {
+        return this.nodeType === 3 || this.nodeType === 8 ? this._t : this.childNodes.map((c) => c.textContent).join("");
+      }
+      set textContent(v: string) {
+        if (this.nodeType === 3 || this.nodeType === 8) { this._t = String(v ?? ""); return; }
+        for (const c of this.childNodes) c.parentNode = null;
+        this.childNodes = [];
+        if (v) this.appendChild(new MiniNode(3, "#text", this.ownerDocument, String(v)));
+      }
+      appendChild<T extends MiniNode>(c: T): T { if (c.parentNode) c.parentNode.removeChild(c); c.parentNode = this; this.childNodes.push(c); return c; }
+      insertBefore<T extends MiniNode>(c: T, b: MiniNode | null): T {
+        if (!b) return this.appendChild(c);
+        if (c.parentNode) c.parentNode.removeChild(c);
+        const i = this.childNodes.indexOf(b);
+        c.parentNode = this;
+        if (i < 0) this.childNodes.push(c); else this.childNodes.splice(i, 0, c);
+        return c;
+      }
+      removeChild<T extends MiniNode>(c: T): T { const i = this.childNodes.indexOf(c); if (i >= 0) this.childNodes.splice(i, 1); c.parentNode = null; return c; }
+      contains(node: MiniNode | null): boolean {
+        let cur = node;
+        while (cur) { if (cur === this) return true; cur = cur.parentNode; }
+        return false;
+      }
+    }
+    class MiniElement extends MiniNode {
+      tagName: string;
+      attrs = new Map<string, string>();
+      dataset: Record<string, string> = {};
+      style: Record<string, unknown> = { setProperty: () => {}, removeProperty: () => {} };
+      value = "";
+      type = "";
+      disabled = false;
+      tabIndex = 0;
+      constructor(tag: string, doc: MiniDocument, public namespaceURI = "http://www.w3.org/1999/xhtml") {
+        super(1, tag.toUpperCase(), doc);
+        this.tagName = tag.toUpperCase();
+      }
+      get className() { return this.attrs.get("class") ?? ""; }
+      set className(v: string) { this.attrs.set("class", v); }
+      get classList() {
+        const self = this;
+        const list = () => self.className.split(/\s+/).filter(Boolean);
+        return {
+          contains: (c: string) => list().includes(c),
+          add: (...cs: string[]) => {
+            const set = new Set(list());
+            for (const c of cs) set.add(c);
+            self.className = [...set].join(" ");
+          },
+          remove: (...cs: string[]) => {
+            const set = new Set(list());
+            for (const c of cs) set.delete(c);
+            self.className = [...set].join(" ");
+          },
+        };
+      }
+      get id() { return this.attrs.get("id") ?? ""; }
+      set id(v: string) { this.attrs.set("id", v); }
+      get children() { return this.childNodes.filter((n): n is MiniElement => n instanceof MiniElement); }
+      get isConnected() {
+        let cur: MiniNode | null = this;
+        while (cur) { if (cur === this.ownerDocument) return true; cur = cur.parentNode; }
+        return false;
+      }
+      setAttribute(k: string, v: string) {
+        this.attrs.set(k, String(v));
+        if (k === "value") this.value = String(v);
+        if (k === "type") this.type = String(v);
+        if (k === "disabled") this.disabled = true;
+      }
+      removeAttribute(k: string) {
+        this.attrs.delete(k);
+        if (k === "type") this.type = "";
+        if (k === "disabled") this.disabled = false;
+      }
+      getAttribute(k: string) { return this.attrs.get(k) ?? null; }
+      hasAttribute(k: string) { return this.attrs.has(k); }
+      addEventListener() {}
+      removeEventListener() {}
+      querySelector() { return null; }
+      querySelectorAll() { return []; }
+      closest() { return null; }
+      getBoundingClientRect() { return { top: 0, left: 0, bottom: 32, right: 240, width: 240, height: 32 }; }
+      focus() {}
+      findAll(p: (el: MiniElement) => boolean): MiniElement[] {
+        const out: MiniElement[] = [];
+        const walk = (n: MiniNode) => { if (n instanceof MiniElement && p(n)) out.push(n); for (const c of n.childNodes) walk(c); };
+        walk(this);
+        return out;
+      }
+    }
+    class MiniDocument extends MiniNode {
+      documentElement: MiniElement;
+      body: MiniElement;
+      activeElement: MiniElement | null = null;
+      defaultView: Record<string, unknown> | null = null;
+      constructor() {
+        super(9, "#document", null);
+        this.ownerDocument = this;
+        this.documentElement = new MiniElement("html", this);
+        this.body = new MiniElement("body", this);
+        this.documentElement.appendChild(this.body);
+        this.appendChild(this.documentElement);
+      }
+      createElement(tag: string) { return new MiniElement(tag, this); }
+      createElementNS(ns: string, tag: string) { return new MiniElement(tag, this, ns); }
+      createTextNode(text: string) { return new MiniNode(3, "#text", this, text); }
+      createComment(text: string) { return new MiniNode(8, "#comment", this, text); }
+      getElementById(id: string) { return this.body.findAll((el) => el.id === id)[0] ?? null; }
+      querySelector() { return null; }
+      querySelectorAll() { return []; }
+      addEventListener() {}
+      removeEventListener() {}
+    }
+
+    const g = globalThis as Record<string, unknown>;
+    const domKeys = ["window", "document", "Node", "Element", "HTMLElement", "HTMLIFrameElement", "SVGElement", "IS_REACT_ACT_ENVIRONMENT"] as const;
+    const saved = new Map<string, unknown>();
+    for (const k of domKeys) if (k in g) saved.set(k, g[k]);
+
+    const doc = new MiniDocument();
+    const win = {
+      document: doc,
+      Node: MiniNode,
+      Element: MiniElement,
+      HTMLElement: MiniElement,
+      HTMLIFrameElement: MiniElement,
+      SVGElement: MiniElement,
+      addEventListener: () => {},
+      removeEventListener: () => {},
+      requestAnimationFrame: (cb: () => void) => { cb(); return 1; },
+      cancelAnimationFrame: () => {},
+      getComputedStyle: () => ({ maxWidth: "", getPropertyValue: () => "" }),
+      matchMedia: () => ({ matches: false, addEventListener: () => {}, removeEventListener: () => {} }),
+      setTimeout: globalThis.setTimeout.bind(globalThis),
+      clearTimeout: globalThis.clearTimeout.bind(globalThis),
+    };
+    doc.defaultView = win;
+    Object.assign(g, {
+      window: win,
+      document: doc,
+      Node: MiniNode,
+      Element: MiniElement,
+      HTMLElement: MiniElement,
+      HTMLIFrameElement: MiniElement,
+      SVGElement: MiniElement,
+      IS_REACT_ACT_ENVIRONMENT: true,
+    });
+    const rProps = (el: MiniElement) => {
+      const k = Object.keys(el).find((key) => key.startsWith("__reactProps$"));
+      return k ? ((el as unknown as Record<string, unknown>)[k] as Record<string, unknown>) : undefined;
+    };
+    const flush = async () => {
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+        await new Promise<void>((r) => setTimeout(r, 0));
+      });
+    };
+
+    try {
+      for (const locale of ["zh-CN", "en"] as const) {
+        i18n.set(locale);
+        let saveCalls = 0;
+        const httpDetail: InlineToolMcpDetail = {
+          kind: "mcp",
+          id: "http-demo",
+          name: "HTTP Demo MCP",
+          description: "Remote endpoint",
+          targetId: "http-demo",
+          digest: "d-http",
+          transport: "http",
+          url: "https://example.com/mcp",
+          env: [],
+          headers: [],
+          userTags: [],
+          readOnly: false,
+        };
+        const bridge: UiBridge = {
+          platform: "darwin",
+          nodeId: "local",
+          invoke: async <T,>(method: string) => {
+            if (method === "identities.tool.get") return httpDetail as T;
+            if (method === "identities.tool.save") {
+              saveCalls++;
+              return { ok: true } as T;
+            }
+            return {} as T;
+          },
+          onEvent: () => () => {},
+          getPreferences: async () => ({ ...DEFAULT_UI_PREFERENCES, locale }),
+          setPreferences: async () => ({ ...DEFAULT_UI_PREFERENCES, locale }),
+          onPreferencesChange: () => () => {},
+        };
+
+        const host = doc.createElement("div");
+        doc.body.appendChild(host);
+        const root = createRoot(host as unknown as Element);
+        try {
+          await act(async () => {
+            root.render(
+              <UiBridgeProvider bridge={bridge} scrollbars="native">
+                <PaperToastProvider>
+                  <IdentityToolConfigDrawer
+                    target={{ kind: "mcp", id: "http-demo" }}
+                    surface="standalone"
+                    tools={catalogTools}
+                    allToolTags={[]}
+                    onClose={noop}
+                    onRefreshCatalog={noop}
+                  />
+                </PaperToastProvider>
+              </UiBridgeProvider>,
+            );
+          });
+          await flush();
+
+          const getUrlInput = () =>
+            doc.body.findAll((el) => el.tagName === "INPUT" && (el.type === "url" || el.getAttribute("type") === "url"))[0]!;
+          const getSaveBtn = () => doc.body.findAll((el) => el.tagName === "BUTTON" && el.getAttribute("data-action") === "save-inline-tool")[0]!;
+          const getTopAlerts = () => doc.body.findAll((el) => el.getAttribute("role") === "alert");
+          const getFieldErrors = () => doc.body.findAll((el) => el.className.includes("sp-field-error"));
+
+          assert.equal(getTopAlerts().length, 0);
+          assert.equal(getSaveBtn().disabled, true);
+
+          // 1) Invalid URL with space -> Save blocks RPC and shows whitespace error in both top alert and field error
+          await act(async () => {
+            (rProps(getUrlInput())?.onChange as (e: { target: { value: string } }) => void)({
+              target: { value: "https://example.com/mcp path" },
+            });
+          });
+          assert.equal(getSaveBtn().disabled, false);
+          await act(async () => {
+            (rProps(getSaveBtn())?.onClick as () => void)();
+          });
+          await flush();
+          assert.equal(saveCalls, 0);
+          const wsPattern = locale === "zh-CN" ? /不能包含空格或换行/ : /spaces or line breaks/i;
+          assert.equal(getTopAlerts().length, 1);
+          assert.match(getTopAlerts()[0]!.textContent, wsPattern);
+          assert.match(getFieldErrors().map((el) => el.textContent).join(" "), wsPattern);
+
+          // 2) Edit to ftp:// -> BOTH top alert and field error update live (no stale whitespace text)
+          await act(async () => {
+            (rProps(getUrlInput())?.onChange as (e: { target: { value: string } }) => void)({
+              target: { value: "ftp://example.com/mcp" },
+            });
+          });
+          const protoPattern = locale === "zh-CN" ? /http:\/\/ 或 https:\/\// : /start with http:\/\/ or https:\/\//i;
+          assert.equal(getTopAlerts().length, 1);
+          assert.match(getTopAlerts()[0]!.textContent, protoPattern);
+          assert.doesNotMatch(getTopAlerts()[0]!.textContent, wsPattern);
+          assert.match(getFieldErrors().map((el) => el.textContent).join(" "), protoPattern);
+
+          // 3) Revert back to original valid URL -> BOTH top alert and field error clear completely, Save disables
+          await act(async () => {
+            (rProps(getUrlInput())?.onChange as (e: { target: { value: string } }) => void)({
+              target: { value: "https://example.com/mcp" },
+            });
+          });
+          assert.equal(getTopAlerts().length, 0, "top role=alert must clear when URL reverts to original valid value");
+          assert.equal(getFieldErrors().length, 0, "inline field error must clear when URL reverts to valid value");
+          assert.equal(getSaveBtn().disabled, true);
+        } finally {
+          await act(async () => { root.unmount(); });
+          if (host.parentNode) host.parentNode.removeChild(host);
+        }
+      }
+    } finally {
+      for (const k of domKeys) {
+        if (saved.has(k)) g[k] = saved.get(k);
+        else delete g[k];
+      }
+    }
   });
 
   it("handles prototype-named MCP secret keys safely without crashing or polluting Object.prototype (P1 #5)", () => {

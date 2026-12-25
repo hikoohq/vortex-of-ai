@@ -1,7 +1,7 @@
 import { join } from "node:path";
 import {
   DEFAULT_UI_PREFERENCES, failedPrecondition, forbidden, HOST_PREFERENCES_CHANGED_EVENT, invalidArgument, isVortexError, notFound,
-  resolveSystemLocale, sanitizeUiPreferences, uiPreferencesEqual, unavailable, type RpcCallContext, type RpcHandler, type UiPreferences,
+  parseExternalHttpUrl, resolveSystemLocale, sanitizeUiPreferences, uiPreferencesEqual, unavailable, type RpcCallContext, type RpcHandler, type UiPreferences,
 } from "@hikoo-core/ai-law-contracts";
 import { checkId, gatewayDestinationDigest, isExternalGateway, object, readCatalog, string as nonEmptyString,
   validateDefaultWorkspacesDirSetting, validateGateway, type ExternalGateway } from "@hikoo-core/ai-scroll-spec";
@@ -103,6 +103,13 @@ export function createSecretaryDelegate(services: DelegateServices) {
     "autostart.set": async ({ enabled }) => {
       if (typeof enabled !== "boolean") throw invalidArgument("Expected an enabled boolean.");
       return await callShell("shell.autostart.set", { enabled }, 10_000) ?? autostartUnavailable;
+    },
+    "shell.openExternal": async params => {
+      if (Object.keys(params).some(key => key !== "url")) throw invalidArgument("Expected only a URL.");
+      const url = parseExternalHttpUrl(params.url);
+      const result = await callShell("shell.openExternal", { url }, 10_000);
+      if (result === undefined) throw unavailable("桌面壳未连接，无法在默认浏览器中打开网页。");
+      return result;
     },
     // Forward the approved request with the host's idempotency key intact for retries.
     "feedback.submit": async params => {

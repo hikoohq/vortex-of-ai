@@ -586,7 +586,7 @@ export class OpenResources {
       const adapter = this.chase.adapters.get(harness.targetId);
       if (adapter?.kind !== "desktop") return;
       const installation = await readHarnessInstallation(adapter, harness.resolvedEntry, true);
-      if (this.chase.adapters.get(harness.targetId) === adapter && canRestartDesktop(adapter, installation)) return harness;
+      if (canRestartDesktop(adapter, installation)) return harness;
     }));
     return desktops.filter(harness => harness !== undefined);
   }

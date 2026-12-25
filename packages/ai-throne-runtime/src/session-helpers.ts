@@ -110,8 +110,9 @@ export async function resolveSessionSandbox(home: string, input: Input, cwd: str
     return { root: await realpath(root), repos: workspace.repos };
   }));
   const { fileScope, localPortMode, extraWritePaths, enabled } = sandbox.policy ?? {};
-  const policy = resolveSandboxPolicy({ fileScope, localPortMode, extraWritePaths, enabled }, sandbox.isChief
-    ? { fileScope: "full-machine", localPortMode: "all-local" } : undefined);
+  const policy = resolveSandboxPolicy({ fileScope, localPortMode, extraWritePaths, enabled }, {
+    fileScope: sandbox.isChief ? "full-machine" : "workspace", localPortMode: "all-local",
+  });
   return { root: ownWorkspace, workspace: { repos: [] }, workspaceIds, workspaceRegistered: false, member: false, policy,
     secretary: { workspace: ownWorkspace, isChief: sandbox.isChief }, additionalWorkspaces };
 }

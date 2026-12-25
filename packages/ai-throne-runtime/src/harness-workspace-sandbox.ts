@@ -6,7 +6,7 @@ import { isPathWithin } from "@hikoo-core/ai-tide-core";
 import { canonicalSandboxPath, ensureWorkspaceTmpLink, existingSandboxDirectory, isWorkspaceVolumeRoot, probeWorkspaceSandbox,
   resolveSandboxPolicy, resolveWorkspaceExtraWritePaths,
   workspacePaths, workspaceArtifactLockName, workspaceQuarantineName, workspaceSandboxProtectedPaths, workspaceSandboxWriteRoots, workspaceTmpLinkBase,
-  type WorkspaceFile } from "@hikoo-core/ai-scroll-spec";
+  type Mcp, type Skill, type WorkspaceFile } from "@hikoo-core/ai-scroll-spec";
 import { hostTokenFile, privateDirectory } from "./local-security.js";
 
 const devices = ["/dev/null", "/dev/tty", "/dev/dtracehelper"];
@@ -56,6 +56,7 @@ const previewEnvironment = {
   QTWEBENGINE_DISABLE_SANDBOX: "1",
   PLAYWRIGHT_MCP_SANDBOX: "false",
   PLAYWRIGHT_MCP_ISOLATED: "true",
+  AGENT_BROWSER_ARGS: "--no-sandbox",
 };
 const cacheDirectories = {
   npm_config_cache: "npm", YARN_CACHE_FOLDER: "yarn", BUN_INSTALL_CACHE_DIR: "bun",
@@ -64,13 +65,29 @@ const cacheDirectories = {
 };
 export const playwrightProxyEnvKey = "PLAYWRIGHT_MCP_PROXY_SERVER";
 export const workspaceSandboxEnvKeys = [
-  "MAC_CHROMIUM_TMPDIR", ...Object.keys(previewEnvironment), ...Object.keys(cacheDirectories), playwrightProxyEnvKey,
+  "MAC_CHROMIUM_TMPDIR", "AGENT_BROWSER_SOCKET_DIR", ...Object.keys(previewEnvironment), ...Object.keys(cacheDirectories), playwrightProxyEnvKey,
 ];
 export const playwrightBrowsersPath = () => join(homedir(), "Library", "Caches", "ms-playwright");
 
 export function isPlaywrightMcpServer(server: HarnessMcpServer): server is Extract<HarnessMcpServer, { transport: "stdio" }> {
   const executable = /(?:^|[@/\\_-])(?:playwright\/mcp|playwright-mcp|mcp-server-playwright)(?:@|$|[/\\])/i;
   return server.transport === "stdio" && [server.command, ...(server.args ?? [])].some(value => executable.test(value));
+}
+
+const agentBrowserExecutable = /(?:^|[@/\\_-])agent-browser(?:@|$|[/\\])/i;
+
+export function isAgentBrowserMcpServer(server: HarnessMcpServer): server is Extract<HarnessMcpServer, { transport: "stdio" }> {
+  return server.transport === "stdio" && [server.command, ...(server.args ?? [])].some(value => agentBrowserExecutable.test(value));
+}
+
+export function isLocalBrowserTool(tool: Skill | Mcp): boolean {
+  if (tool.kind === "skill") {
+    const browser = /^(?:agent-browser|playwright(?:-cli)?)$/i;
+    return [tool.targetId, tool.id].some(value => browser.test(value));
+  }
+  const browser = /(?:^|[@/\\_-])(?:playwright\/mcp|playwright-mcp|mcp-server-playwright|chrome-devtools-mcp|(?:modelcontextprotocol\/)?server-puppeteer|mcp-server-puppeteer)(?:@|$|[/\\])/i;
+  const { config } = tool;
+  return config.type === "stdio" && [config.command, ...config.args].some(value => agentBrowserExecutable.test(value) || browser.test(value));
 }
 
 function missingGitPath(error: NodeJS.ErrnoException) {
@@ -268,15 +285,19 @@ export async function prepareWorkspaceSandbox(
   const useShortLink = !context.ephemeralTemp && registered && process.platform === "darwin" && (await probeWorkspaceSandbox()).supported;
   const short = useShortLink ? await ensureWorkspaceTmpLink(root, memberId) :
     await mkdtemp(join(tmpdir(), "hikoo-sandbox-"));
-  const release = useShortLink ? undefined : async () => { await rm(short, { recursive: true, force: true }); };
+  let release = useShortLink ? undefined : () => rm(short, { recursive: true, force: true });
   try {
     const tempRoot = await realpath(short);
     const cacheDir = await privateDirectory(join(registered && controlled && !readOnly ? paths.hikoo : tempRoot, "cache"));
     const cacheBase = cacheDir === join(tempRoot, "cache") ? join(short, "cache") : cacheDir;
     const spec: HarnessEnvironmentSpec = { ...environment, env: { ...environment?.env, TMPDIR: short, TMP: short, TEMP: short } };
-    const sandboxEnv: Record<string, string> | undefined = restrictWrites ? {
+    // An eight-byte directory leaves room for default.sock after a 64-byte member ID.
+    const browserSocketDir = restrictWrites ? await mkdtemp(join(tempRoot, "ab")) : undefined;
+    if (browserSocketDir) release ??= () => rm(browserSocketDir, { recursive: true, force: true });
+    const sandboxEnv: Record<string, string> | undefined = browserSocketDir ? {
       ...(process.platform === "darwin" && { MAC_CHROMIUM_TMPDIR: short }),
       ...previewEnvironment,
+      AGENT_BROWSER_SOCKET_DIR: join(short, basename(browserSocketDir)),
       ...Object.fromEntries(Object.entries(cacheDirectories).map(([key, name]) => [key, join(cacheBase, name)])),
     } : undefined;
     const boundary: WorkspaceFileBoundary = {
