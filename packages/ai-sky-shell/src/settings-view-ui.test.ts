@@ -1121,6 +1121,44 @@ describe("SettingsView 5-tab categorization & deep-link compatibility", () => {
     const targetCss = extractCssRulesByPrefix(stylesCss, [".sky-cred-", ".paper-settings-action", ".sky-update-"]);
     assert.ok(targetCss.includes(".sky-cred-card"), "expected .sky-cred-* rules");
     assert.equal(/#[0-9a-fA-F]{3,8}\b/.test(targetCss), false, "Settings/Credentials CSS must contain zero hardcoded hex");
+
+    // V18-42: .sky-bookmark-count must reference defined --sp-primary-bg (not undefined --sp-primary) with >=4.5:1 day/night contrast.
+    const bookmarkCountCss = extractCssRulesByPrefix(stylesCss, [".sky-bookmark-count"]);
+    assert.match(bookmarkCountCss, /background\s*:\s*var\(--sp-primary-bg\)/);
+    assert.match(bookmarkCountCss, /color\s*:\s*var\(--sp-primary-ink\)/);
+    assert.doesNotMatch(bookmarkCountCss, /var\(--sp-primary\)/, "must not reference undefined --sp-primary");
+    assert.doesNotMatch(bookmarkCountCss, /#[0-9a-fA-F]{3,8}\b/, ".sky-bookmark-count must not hardcode hex");
+    const themeCss = await readFile(join(uiSrcDir, "../../../ai-weaver-ui/styles/theme.css"), "utf8");
+    const parseHex = (hex: string): [number, number, number] => [
+      parseInt(hex.slice(1, 3), 16),
+      parseInt(hex.slice(3, 5), 16),
+      parseInt(hex.slice(5, 7), 16),
+    ];
+    const relLum = ([r, g, b]: [number, number, number]) => {
+      const lin = (c: number) => {
+        const s = c / 255;
+        return s <= 0.03928 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4;
+      };
+      return 0.2126 * lin(r) + 0.7152 * lin(g) + 0.0722 * lin(b);
+    };
+    const contrast = (c1: [number, number, number], c2: [number, number, number]) => {
+      const [l1, l2] = [relLum(c1), relLum(c2)].sort((a, b) => b - a);
+      return (l1 + 0.05) / (l2 + 0.05);
+    };
+    const bgMatches = [...themeCss.matchAll(/--sp-primary-bg:\s*linear-gradient\((#[0-9a-fA-F]{6}),\s*(#[0-9a-fA-F]{6})\)/g)];
+    const inkMatches = [...themeCss.matchAll(/--sp-primary-ink:\s*(#[0-9a-fA-F]{6})/g)];
+    assert.ok(bgMatches.length >= 2 && inkMatches.length >= 2, "expected day and night --sp-primary-bg and --sp-primary-ink tokens");
+    for (let idx = 0; idx < 2; idx += 1) {
+      const top = parseHex(bgMatches[idx]![1]!);
+      const bot = parseHex(bgMatches[idx]![2]!);
+      const mid: [number, number, number] = [
+        Math.round((top[0] + bot[0]) / 2),
+        Math.round((top[1] + bot[1]) / 2),
+        Math.round((top[2] + bot[2]) / 2),
+      ];
+      const ink = parseHex(inkMatches[idx]![1]!);
+      assert.ok(contrast(mid, ink) >= 4.5, `theme[${idx}] --sp-primary-bg midpoint vs --sp-primary-ink must meet AA 4.5:1`);
+    }
     assert.equal(/transition\s*:\s*all\b/i.test(targetCss), false, "Settings/Credentials CSS must contain zero transition: all");
     const withUnrelatedTail = `${stylesCss}\n.unrelated-tail-demo { color: #ff00aa; }`;
     assert.equal(/#[0-9a-fA-F]{3,8}\b/.test(extractCssRulesByPrefix(withUnrelatedTail, [".sky-cred-"])), false);
@@ -1217,6 +1255,23 @@ describe("SettingsView 5-tab categorization & deep-link compatibility", () => {
       pageId: "plugin-hikoo-path-of-ai",
       returnPageId: "written-chat",
     });
+    // UX-CMD-DIGIT: quickSwitchIndex accepts integers 1..9 and drops out-of-range/non-integer values.
+    assert.deepEqual(normalizeFocusPayload({ pageId: "written-chat", section: "chat", quickSwitchIndex: 1 }), {
+      pageId: "written-chat",
+      section: "chat",
+      quickSwitchIndex: 1,
+    });
+    assert.deepEqual(normalizeFocusPayload({ pageId: "written-chat", section: "chat", quickSwitchIndex: 9 }), {
+      pageId: "written-chat",
+      section: "chat",
+      quickSwitchIndex: 9,
+    });
+    for (const bad of [0, 10, -1, 1.5, Number.NaN, "2"]) {
+      assert.deepEqual(normalizeFocusPayload({ pageId: "written-chat", section: "chat", quickSwitchIndex: bad }), {
+        pageId: "written-chat",
+        section: "chat",
+      });
+    }
 
     // Market slot i18n is unified as "Plugins & Market" and retired dual-tab keys are removed.
     assert.equal("sky.slot.market.tab.market" in SKY_MESSAGES, false);

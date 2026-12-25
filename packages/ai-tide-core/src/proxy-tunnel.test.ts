@@ -2,9 +2,10 @@ import * as assert from "node:assert/strict";
 import { promises as dns } from "node:dns";
 import { once } from "node:events";
 import { createServer as createHttpServer } from "node:http";
-import { syncBuiltinESMExports } from "node:module";
+import { createRequire, syncBuiltinESMExports } from "node:module";
 import { connect, createServer, type AddressInfo, type Server, type Socket } from "node:net";
 import { test, type TestContext } from "node:test";
+import type { ConnectionOptions } from "node:tls";
 import { probeProxyEndpoint } from "./egress-proxy.js";
 import { openProxyConnection, type ProxyAuthCredentials, type ResolvedProxyConfig } from "./proxy-tunnel.js";
 
@@ -81,6 +82,40 @@ function proxy(protocol: string, port: number, auth?: ProxyAuthCredentials): Res
 function probe(config: ResolvedProxyConfig, targetUrl = httpTarget, timeoutMs = 2_000) {
   return probeProxyEndpoint(config, { targetUrl, timeoutMs });
 }
+
+test("proxy probes serialize the target Host and keep forward proxy authorization", async t => {
+  const tls = createRequire(import.meta.url)("node:tls") as typeof import("node:tls");
+  const tlsConnect = t.mock.method(tls, "connect", ({ socket, servername, rejectUnauthorized }: ConnectionOptions) => {
+    assert.ok(socket);
+    assert.equal(servername, targetHost);
+    assert.equal(rejectUnauthorized, true);
+    queueMicrotask(() => socket.emit("secureConnect"));
+    return socket;
+  });
+  syncBuiltinESMExports();
+  t.after(() => { tlsConnect.mock.restore(); syncBuiltinESMExports(); });
+
+  const requests: Array<{ url: string | undefined; method: string | undefined; hosts: string[]; auth: string | undefined }> = [];
+  const server = createHttpServer((request, response) => {
+    const hosts = request.rawHeaders.filter((_value, i, headers) => i % 2 === 1 && headers[i - 1].toLowerCase() === "host");
+    requests.push({ url: request.url, method: request.method, hosts, auth: request.headers["proxy-authorization"] });
+    response.writeHead(204).end();
+  });
+  server.on("connect", (_request, socket) => {
+    socket.write("HTTP/1.1 200 Connection Established\r\n\r\n");
+    server.emit("connection", socket);
+  });
+  const config = proxy("http", await listen(t, server), { username: "probe", password: "test" });
+  const httpsCustom = `https://${targetHost}:8443/`;
+  for (const target of [httpsTarget, httpsCustom, httpTarget]) {
+    assert.equal((await probe(config, target)).statusCode, 204);
+  }
+  assert.deepEqual(requests, [
+    { url: "/", method: "HEAD", hosts: [targetHost], auth: undefined },
+    { url: "/", method: "HEAD", hosts: [`${targetHost}:8443`], auth: undefined },
+    { url: httpTarget, method: "HEAD", hosts: [targetHost], auth: "Basic " + Buffer.from("probe:test").toString("base64") },
+  ]);
+});
 
 test("both SOCKS5 schemes send the original domain to the proxy without local DNS", async t => {
   const lookup = t.mock.method(dns, "lookup", () => { throw new Error("Unexpected local DNS lookup"); });

@@ -17,7 +17,7 @@ export function mainSectionPayload(params: Record<string, unknown>) {
 }
 
 export function normalizeNavigatePayload(params: Record<string, unknown>, legacyEvaluationRoute = false): ShellFocusPayload {
-  const { pageId, section, tab, returnPageId, selectedHarnessId, cwd } = params;
+  const { pageId, section, tab, returnPageId, selectedHarnessId, cwd, quickSwitchIndex } = params;
   if (section !== undefined && (typeof section !== "string" || !MAIN_SECTIONS.has(section)))
     throw invalidArgument("Invalid main section.");
   const legacyMarketEvaluation = pageId === "market" &&
@@ -77,6 +77,11 @@ export function normalizeNavigatePayload(params: Record<string, unknown>, legacy
   if (selectedHarnessId !== undefined) {
     if (!isValidHikooId(selectedHarnessId)) throw invalidArgument("Invalid selectedHarnessId.");
     payload.selectedHarnessId = selectedHarnessId;
+  }
+  if (quickSwitchIndex !== undefined) {
+    if (typeof quickSwitchIndex !== "number" || !Number.isInteger(quickSwitchIndex) || quickSwitchIndex < 1 || quickSwitchIndex > 9)
+      throw invalidArgument("quickSwitchIndex must be an integer from 1 to 9.");
+    payload.quickSwitchIndex = quickSwitchIndex;
   }
   if (cwd !== undefined) {
     if (typeof cwd !== "string" || !cwd.trim() || cwd.length > 1024 || UNSAFE_NAVIGATION_LINE.test(cwd))

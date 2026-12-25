@@ -290,9 +290,11 @@ interface FeedbackHttpResponse {
 
 function postFeedback(url: URL, { body, headers }: ReturnType<typeof makeMultipart>, signal: AbortSignal, socket?: Socket) {
   const request = url.protocol === "https:" ? httpsRequest : httpRequest;
-  const connection = socket ? { createConnection: () => socket } : { agent: false as const };
+  const connection = socket ? {
+    createConnection: () => socket, defaultPort: url.protocol === "https:" ? 443 : 80, headers: { ...headers, Host: url.host },
+  } : { agent: false as const, headers };
   return new Promise<FeedbackHttpResponse>((resolve, reject) => {
-    const req = request(url, { method: "POST", ...connection, headers, signal, rejectUnauthorized: true }, res => {
+    const req = request(url, { method: "POST", ...connection, signal, rejectUnauthorized: true }, res => {
       const result = { status: res.statusCode ?? 0, retryAfter: res.headers["retry-after"] };
       const chunks: Buffer[] = [];
       let size = 0;

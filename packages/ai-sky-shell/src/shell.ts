@@ -448,16 +448,23 @@ export async function launchSkyShell(
       focusMainTerminal(terminalId);
     }
   };
-  const bindTerminalShortcut = (contents: Electron.WebContents) => {
+  const bindShellShortcuts = (contents: Electron.WebContents, isWrittenView = false) => {
     if (standalone) return;
     contents.on("before-input-event", (event, input) => {
       if (input.type !== "keyDown") return;
-      const shortcut = (input.control && !input.meta && !input.alt && input.code === "Backquote") ||
+      const terminalShortcut = (input.control && !input.meta && !input.alt && input.code === "Backquote") ||
         (process.platform === "darwin" && input.meta && !input.control && !input.alt && !input.shift && input.key.toLowerCase() === "j");
-      if (!shortcut) return;
+      const primaryModifier = process.platform === "darwin" ? input.meta && !input.control : input.control && !input.meta;
+      const quickSwitch = primaryModifier && !input.alt && !input.shift && /^Digit([1-9])$/.exec(input.code);
+      if (!terminalShortcut && !quickSwitch) return;
+      if (quickSwitch && isWrittenView && contents.isFocused()) return;
       if (isBlockingModalActive()) return;
       event.preventDefault();
       if (input.isAutoRepeat || mainWindow.isDestroyed()) return;
+      if (quickSwitch) {
+        navigateMain({ pageId: "written-chat", section: "chat", quickSwitchIndex: Number(quickSwitch[1]) });
+        return;
+      }
       if (overlayViews) {
         overlayViews.setTerminal({ toggle: true });
         return;
@@ -466,7 +473,7 @@ export async function launchSkyShell(
       sendMainEvent("shell.terminal.toggle", { source: "shortcut" });
     });
   };
-  bindTerminalShortcut(mainWindow.webContents);
+  bindShellShortcuts(mainWindow.webContents);
   const views = new EmbeddedViewManager({
     window: mainWindow,
     preloadPath,
@@ -487,7 +494,6 @@ export async function launchSkyShell(
     async bindView(view, url, id) {
       bindNativeContextMenu(view.webContents);
       staticProtocol.useSession(view.webContents.session.protocol);
-      bindTerminalShortcut(view.webContents);
       forwardConsole(view.webContents, `view ${id ?? url.host}`, ["error"]);
       if (!id) return;
       const page = options.throne ? await pluginPage(options.throne, id) : undefined;
@@ -512,8 +518,8 @@ export async function launchSkyShell(
       bindWindowIpc(ipcMain, view.webContents, url, handlers);
       watchPage(view.webContents, { callerId: id, callerKind: "ui", windowKind: "embedded", expectedPluginVersion: page.version, webContentsId: contentsId });
     },
-    createView: ({ preloadPath: viewPreload, partition, official }) =>
-      new WebContentsView({
+    createView: ({ preloadPath: viewPreload, partition, official }) => {
+      const view = new WebContentsView({
         webPreferences: {
           preload: viewPreload,
           partition,
@@ -523,7 +529,10 @@ export async function launchSkyShell(
           sandbox: true,
           spellcheck: false,
         },
-      }),
+      });
+      bindShellShortcuts(view.webContents, partition === `persist:vortex-view-${WRITTEN_VIEW_ID}`);
+      return view;
+    },
   });
 
   const sendToPage = (contentsId: number, topic: string, payload: unknown) => {
@@ -697,7 +706,7 @@ export async function launchSkyShell(
             pages.set(contentsId, { version: pluginOverlayPage.version, mountKey: pluginOverlayPage.mountKey, documentId: randomUUID() });
             view.webContents.once("destroyed", () => pages.delete(contentsId));
           }
-          bindTerminalShortcut(view.webContents);
+          bindShellShortcuts(view.webContents);
           forwardConsole(view.webContents, `overlay ${layer}`, ["error"]);
           bindWindowIpc(ipcMain, view.webContents, url, ipcHandlers);
           watchPage(view.webContents, {
@@ -710,7 +719,7 @@ export async function launchSkyShell(
           return;
         }
         if (layer === "terminal-drawer") terminalOverlayWindows.add(view.webContents.id);
-        bindTerminalShortcut(view.webContents);
+        bindShellShortcuts(view.webContents);
         forwardConsole(view.webContents, `overlay ${layer}`, ["error"]);
         bindWindowIpc(ipcMain, view.webContents, url, ipcHandlers);
         watchPage(view.webContents, {

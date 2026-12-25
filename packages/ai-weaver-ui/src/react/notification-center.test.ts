@@ -174,6 +174,59 @@ test("resolveNotificationCopy prefers the loaded account record: native slot loc
   assert.doesNotMatch(`${fallback.title} ${fallback.body}`, /native-/);
 });
 
+test("V18-33: resolveNotificationCopy resolves managed account labels and never leaks raw UUIDs", () => {
+  const uuid = "6f8a3c21-4b92-4e1a-9d07-8a1c3f5b2e10";
+  const persistedNoName = baseItem({
+    category: "quota",
+    severity: "warn",
+    quota: { scope: "account", scopeId: uuid, state: "exhausted", windowKey: "5h", remainingPercent: 0 },
+  });
+  const persistedRawUuidName = baseItem({
+    category: "quota",
+    severity: "warn",
+    quota: { scope: "account", scopeId: uuid, displayName: uuid, state: "low", windowKey: "5h", remainingPercent: 10 },
+  });
+  const persistedReadableName = baseItem({
+    category: "quota",
+    severity: "warn",
+    quota: { scope: "account", scopeId: uuid, displayName: "工作主号", state: "low", windowKey: "5h", remainingPercent: 12 },
+  });
+
+  // 1) Active account record: prefer label, then accountLabel.
+  i18n.set("zh-CN");
+  const byLabel = resolveNotificationCopy(
+    persistedNoName,
+    "zh-CN",
+    Date.now(),
+    new Map([[uuid, { id: uuid, label: "个人 Pro", accountLabel: "me@example.com", targetId: "codex-cli" }]]),
+  );
+  assert.match(byLabel.title, /个人 Pro/);
+  assert.doesNotMatch(`${byLabel.title} ${byLabel.body}`, new RegExp(uuid, "i"));
+
+  const byAccountLabel = resolveNotificationCopy(
+    persistedRawUuidName,
+    "zh-CN",
+    Date.now(),
+    new Map([[uuid, { id: uuid, accountLabel: "me@example.com", targetId: "codex-cli" }]]),
+  );
+  assert.match(byAccountLabel.title, /me@example\.com/);
+  assert.doesNotMatch(`${byAccountLabel.title} ${byAccountLabel.body}`, new RegExp(uuid, "i"));
+
+  // 2) Deleted account with persisted readable displayName still preserves it.
+  const deletedWithName = resolveNotificationCopy(persistedReadableName, "zh-CN", Date.now(), new Map());
+  assert.match(deletedWithName.title, /工作主号/);
+
+  // 3) Deleted account without readable displayName falls back to localized generic label, never raw UUID.
+  const deletedZh = resolveNotificationCopy(persistedNoName, "zh-CN", Date.now(), new Map());
+  assert.match(deletedZh.title, /托管账号/);
+  assert.doesNotMatch(`${deletedZh.title} ${deletedZh.body}`, new RegExp(uuid, "i"));
+
+  i18n.set("en");
+  const deletedEn = resolveNotificationCopy(persistedNoName, "en", Date.now(), new Map());
+  assert.match(deletedEn.title, /Managed account/);
+  assert.doesNotMatch(`${deletedEn.title} ${deletedEn.body}`, new RegExp(uuid, "i"));
+});
+
 test("NotificationCenterPanel ignores stale notifications.list responses after newer events and shows retryable initial load error", async () => {
   class MiniNode {
     nodeType: number;
@@ -756,6 +809,198 @@ test("NotificationCenterPanel card body click & keyboard open primary navigate t
     assert.deepEqual(dismissedIds, ["group-alert"]);
     assert.equal(navCalls.length, 2);
     assert.equal(closeCalls, 2);
+  } finally {
+    await act(async () => { root.unmount(); });
+    for (const k of keys) {
+      if (saved.has(k)) g[k] = saved.get(k);
+      else delete g[k];
+    }
+  }
+});
+
+test("V18-33: NotificationCenterPanel renders managed account label from harnessAccounts.list instead of raw UUID", async () => {
+  class MiniNode {
+    nodeType: number;
+    nodeName: string;
+    ownerDocument: MiniDoc | null;
+    parentNode: MiniNode | null = null;
+    childNodes: MiniNode[] = [];
+    constructor(nodeType: number, nodeName: string, ownerDocument: MiniDoc | null) {
+      this.nodeType = nodeType;
+      this.nodeName = nodeName;
+      this.ownerDocument = ownerDocument;
+    }
+    get firstChild() { return this.childNodes[0] ?? null; }
+    get lastChild() { return this.childNodes[this.childNodes.length - 1] ?? null; }
+    get nextSibling(): MiniNode | null {
+      if (!this.parentNode) return null;
+      const i = this.parentNode.childNodes.indexOf(this);
+      return i >= 0 ? (this.parentNode.childNodes[i + 1] ?? null) : null;
+    }
+    get textContent(): string { return this.childNodes.map((c) => c.textContent).join(""); }
+    set textContent(v: string) {
+      for (const c of this.childNodes) c.parentNode = null;
+      this.childNodes = [];
+      if (v && this.ownerDocument) this.appendChild(this.ownerDocument.createTextNode(v));
+    }
+    appendChild<T extends MiniNode>(child: T): T {
+      if (child.parentNode) child.parentNode.removeChild(child);
+      child.parentNode = this;
+      this.childNodes.push(child);
+      return child;
+    }
+    insertBefore<T extends MiniNode>(child: T, ref: MiniNode | null): T {
+      if (!ref) return this.appendChild(child);
+      if (child.parentNode) child.parentNode.removeChild(child);
+      const idx = this.childNodes.indexOf(ref);
+      child.parentNode = this;
+      if (idx >= 0) this.childNodes.splice(idx, 0, child);
+      else this.childNodes.push(child);
+      return child;
+    }
+    removeChild<T extends MiniNode>(child: T): T {
+      const idx = this.childNodes.indexOf(child);
+      if (idx >= 0) this.childNodes.splice(idx, 1);
+      child.parentNode = null;
+      return child;
+    }
+  }
+  class MiniText extends MiniNode {
+    nodeValue: string;
+    constructor(text: string, doc: MiniDoc) {
+      super(3, "#text", doc);
+      this.nodeValue = text;
+    }
+    override get textContent() { return this.nodeValue; }
+  }
+  class MiniEl extends MiniNode {
+    tagName: string;
+    namespaceURI = "http://www.w3.org/1999/xhtml";
+    attrs = new Map<string, string>();
+    dataset: Record<string, string> = {};
+    style: Record<string, unknown> = { setProperty() {}, removeProperty() {} };
+    disabled = false;
+    constructor(tag: string, doc: MiniDoc) {
+      super(1, tag.toUpperCase(), doc);
+      this.tagName = tag.toUpperCase();
+    }
+    get className() { return this.attrs.get("class") ?? ""; }
+    set className(v: string) { this.attrs.set("class", v); }
+    setAttribute(k: string, v: string) { this.attrs.set(k, String(v)); }
+    getAttribute(k: string) { return this.attrs.get(k) ?? null; }
+    removeAttribute(k: string) { this.attrs.delete(k); }
+    addEventListener() {}
+    removeEventListener() {}
+    querySelector() { return null; }
+    querySelectorAll() { return []; }
+    getBoundingClientRect() { return { left: 0, top: 0, right: 0, bottom: 0, width: 0, height: 0 }; }
+  }
+  class MiniDoc extends MiniNode {
+    defaultView: unknown = null;
+    body: MiniEl;
+    documentElement: MiniEl;
+    constructor() {
+      super(9, "#document", null);
+      this.documentElement = new MiniEl("html", this);
+      this.body = new MiniEl("body", this);
+      this.documentElement.appendChild(this.body);
+      this.appendChild(this.documentElement);
+    }
+    createElement(tag: string) { return new MiniEl(tag, this); }
+    createElementNS(_ns: string, tag: string) { return new MiniEl(tag, this); }
+    createTextNode(text: string) { return new MiniText(text, this); }
+    addEventListener() {}
+    removeEventListener() {}
+    querySelector() { return null; }
+    querySelectorAll() { return []; }
+    getBoundingClientRect() { return { left: 0, top: 0, right: 0, bottom: 0, width: 0, height: 0 }; }
+  }
+
+  const g = globalThis as Record<string, unknown>;
+  const keys = [
+    "window", "document", "Node", "Element", "HTMLElement", "HTMLIFrameElement",
+    "SVGElement", "requestAnimationFrame", "cancelAnimationFrame", "IS_REACT_ACT_ENVIRONMENT",
+  ] as const;
+  const saved = new Map<string, unknown>();
+  for (const k of keys) if (k in g) saved.set(k, g[k]);
+
+  class MiniIFrame extends MiniEl {}
+  const doc = new MiniDoc();
+  const container = doc.createElement("div");
+  doc.body.appendChild(container);
+  const raf = (cb: FrameRequestCallback) => setTimeout(() => cb(Date.now()), 0) as unknown as number;
+  const cancelRaf = (id: number) => clearTimeout(id as unknown as ReturnType<typeof setTimeout>);
+  const win = {
+    document: doc, Node: MiniNode, Element: MiniEl, HTMLElement: MiniEl,
+    HTMLIFrameElement: MiniIFrame, SVGElement: MiniEl,
+    requestAnimationFrame: raf, cancelAnimationFrame: cancelRaf,
+    addEventListener: () => {}, removeEventListener: () => {},
+  };
+  doc.defaultView = win;
+  g.window = win; g.document = doc; g.Node = MiniNode; g.Element = MiniEl;
+  g.HTMLElement = MiniEl; g.HTMLIFrameElement = MiniIFrame; g.SVGElement = MiniEl;
+  g.requestAnimationFrame = raf; g.cancelAnimationFrame = cancelRaf; g.IS_REACT_ACT_ENVIRONMENT = true;
+
+  const managedUuid = "8f11b40e-90b5-4a7d-9b81-2f4c1a03f9b2";
+  const deletedUuid = "11111111-2222-4333-8444-555555555555";
+  const snap: NotificationCenterSnapshot = {
+    items: [
+      baseItem({
+        id: "acct-live",
+        dedupKey: `quota:account:${managedUuid}`,
+        category: "quota",
+        severity: "warn",
+        quota: { scope: "account", scopeId: managedUuid, state: "low", windowKey: "5h", remainingPercent: 9 },
+      }),
+      baseItem({
+        id: "acct-gone",
+        dedupKey: `quota:account:${deletedUuid}`,
+        category: "quota",
+        severity: "warn",
+        quota: { scope: "account", scopeId: deletedUuid, state: "exhausted", windowKey: "5h", remainingPercent: 0 },
+      }),
+    ],
+    unreadCount: 2,
+    restartTargets: [],
+  };
+  const bridge: UiBridge = {
+    platform: "darwin",
+    nodeId: "local",
+    invoke: async <TResult = unknown>(method: string) => {
+      if (method === "notifications.list") return snap as TResult;
+      if (method === "harnessAccounts.list") {
+        return {
+          accounts: [{ id: managedUuid, targetId: "codex-cli", label: "托管主号", accountLabel: "main@example.com" }],
+        } as TResult;
+      }
+      return {} as TResult;
+    },
+    onEvent: () => () => {},
+    getPreferences: async () => DEFAULT_UI_PREFERENCES,
+    setPreferences: async (patch) => ({ ...DEFAULT_UI_PREFERENCES, ...patch }),
+    onPreferencesChange: () => () => {},
+  };
+
+  i18n.set("zh-CN");
+  const root = createRoot(container as unknown as Element);
+  try {
+    await act(async () => {
+      root.render(
+        createElement(UiBridgeProvider, {
+          bridge,
+          scrollbars: "native",
+          children: createElement(PaperToastProvider, {
+            children: createElement(NotificationCenterPanel, { visible: true }),
+          }),
+        }),
+      );
+      for (let i = 0; i < 6; i++) await Promise.resolve();
+    });
+    const text = container.textContent;
+    assert.match(text, /托管主号/);
+    assert.match(text, /托管账号/);
+    assert.doesNotMatch(text, new RegExp(managedUuid, "i"));
+    assert.doesNotMatch(text, new RegExp(deletedUuid, "i"));
   } finally {
     await act(async () => { root.unmount(); });
     for (const k of keys) {

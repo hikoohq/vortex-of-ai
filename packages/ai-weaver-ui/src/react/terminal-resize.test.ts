@@ -1,5 +1,8 @@
 import * as assert from "node:assert/strict";
 import { describe, it } from "node:test";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { build as esbuild } from "esbuild";
 import {
   createTerminalPanelResizeRegistry,
   createTerminalResizeSync,
@@ -301,5 +304,107 @@ describe("#9 EmbeddedTerminalView PTY resize sync", () => {
     assert.equal(shouldFocusEmbeddedTerminal(true, false), false);
     assert.equal(shouldFocusEmbeddedTerminal(false, true), false);
     assert.equal(shouldFocusEmbeddedTerminal(false, false), false);
+  });
+
+  it("UX-CMD-DIGIT: xterm custom key handler passes primary-mod+Digit1..9 to host without leaking to PTY or hijacking Shift/Alt/IME/Digit0", async () => {
+    const here = dirname(fileURLToPath(import.meta.url));
+    const entry = join(here, "../../src/terminal/xterm-instance.ts");
+    const bundled = await esbuild({
+      entryPoints: [entry],
+      bundle: true,
+      write: false,
+      format: "esm",
+      platform: "node",
+      plugins: [
+        {
+          name: "stub-xterm",
+          setup(b) {
+            b.onResolve({ filter: /^@xterm\// }, (args) => ({ path: args.path, namespace: "stub-xterm" }));
+            b.onLoad({ filter: /.*/, namespace: "stub-xterm" }, (args) => {
+              if (args.path === "@xterm/xterm") {
+                return {
+                  loader: "js",
+                  contents: `
+                    export class Terminal {
+                      cols = 80; rows = 24;
+                      loadAddon() {}
+                      open() {}
+                      attachCustomKeyEventHandler(fn) { this._keyHandler = fn; }
+                      onData() {}
+                      hasSelection() { return false; }
+                      getSelection() { return ""; }
+                      clearSelection() {}
+                      paste() {}
+                      clear() {}
+                      dispose() {}
+                    }
+                  `,
+                };
+              }
+              return {
+                loader: "js",
+                contents: "export class FitAddon { dispose() {} } export class WebLinksAddon { dispose() {} }",
+              };
+            });
+          },
+        },
+      ],
+    });
+    const code = bundled.outputFiles[0]!.text;
+    const mod = (await import(`data:text/javascript;base64,${Buffer.from(code, "utf8").toString("base64")}`)) as {
+      createXtermInstance: (opts: Record<string, unknown>) => { term: { _keyHandler: (ev: Record<string, unknown>) => boolean } };
+      isTerminalWorkbenchQuickSwitchShortcut: (ev: Record<string, unknown>, platform?: string) => boolean;
+    };
+
+    const mkKey = (patch: Record<string, unknown>) => ({
+      type: "keydown",
+      key: "1",
+      code: "Digit1",
+      metaKey: false,
+      ctrlKey: false,
+      altKey: false,
+      shiftKey: false,
+      isComposing: false,
+      preventDefault() {
+        this._prevented = true;
+      },
+      _prevented: false,
+      ...patch,
+    });
+
+    // Platform helper coverage: macOS uses Cmd+1..9, Win/Linux uses Ctrl+1..9.
+    for (let n = 1; n <= 9; n += 1) {
+      assert.equal(mod.isTerminalWorkbenchQuickSwitchShortcut(mkKey({ metaKey: true, code: `Digit${n}`, key: String(n) }), "MacIntel"), true);
+      assert.equal(mod.isTerminalWorkbenchQuickSwitchShortcut(mkKey({ ctrlKey: true, code: `Digit${n}`, key: String(n) }), "Linux x86_64"), true);
+      assert.equal(mod.isTerminalWorkbenchQuickSwitchShortcut(mkKey({ ctrlKey: true, code: `Digit${n}`, key: String(n) }), "Win32"), true);
+    }
+    // Non-hijack cases
+    assert.equal(mod.isTerminalWorkbenchQuickSwitchShortcut(mkKey({ metaKey: true, shiftKey: true }), "MacIntel"), false);
+    assert.equal(mod.isTerminalWorkbenchQuickSwitchShortcut(mkKey({ metaKey: true, altKey: true }), "MacIntel"), false);
+    assert.equal(mod.isTerminalWorkbenchQuickSwitchShortcut(mkKey({ ctrlKey: true }), "MacIntel"), false);
+    assert.equal(mod.isTerminalWorkbenchQuickSwitchShortcut(mkKey({ metaKey: true }), "Win32"), false);
+    assert.equal(mod.isTerminalWorkbenchQuickSwitchShortcut(mkKey({ metaKey: true, ctrlKey: true }), "MacIntel"), false);
+    assert.equal(mod.isTerminalWorkbenchQuickSwitchShortcut(mkKey({ metaKey: true, code: "Digit0", key: "0" }), "MacIntel"), false);
+    assert.equal(mod.isTerminalWorkbenchQuickSwitchShortcut(mkKey({ metaKey: true, isComposing: true }), "MacIntel"), false);
+    assert.equal(mod.isTerminalWorkbenchQuickSwitchShortcut(mkKey({ type: "keyup", metaKey: true }), "MacIntel"), false);
+
+    // Real attachCustomKeyEventHandler integration
+    const mounted = mod.createXtermInstance({
+      host: {},
+      fontSize: 13,
+      theme: {},
+      getFontSize: () => 13,
+      onFontSizeChange: () => {},
+      onData: () => {},
+    });
+    const handler = mounted.term._keyHandler;
+    const primaryMod = process.platform === "darwin" ? { metaKey: true } : { ctrlKey: true };
+    const quickEv = mkKey({ ...primaryMod, code: "Digit3", key: "3" });
+    assert.equal(handler(quickEv), false, "primaryMod+Digit3 must return false so xterm does not swallow or write to PTY");
+    assert.equal(quickEv._prevented, false, "xterm pass-through must let window keydown listener handle the shortcut");
+
+    // Shift+primaryMod+Digit3 is NOT intercepted as quick-switch (falls through to xterm)
+    const shiftEv = mkKey({ ...primaryMod, shiftKey: true, code: "Digit3", key: "#" });
+    assert.equal(handler(shiftEv), true);
   });
 });

@@ -5,9 +5,10 @@ import {
   type DesktopRestartTarget, type HostMcpStaleStatus, type NotificationAction, type NotificationCenterItem,
   type NotificationCenterSnapshot, type NotificationUpsertInput, type UnifiedQuotaSnapshot,
 } from "@hikoo-core/ai-law-contracts";
-import { SerialQueue, parseWithSchema, readJsonFile, writeJsonAtomic, z } from "@hikoo-core/ai-tide-core";
+import { KeyedSerialQueue, SerialQueue, parseWithSchema, readJsonFile, writeJsonAtomic, z } from "@hikoo-core/ai-tide-core";
 
 type Notice = Omit<NotificationCenterItem, "id" | "createdAt" | "updatedAt" | "read" | "dismissed">;
+type QuotaAccount = { displayName?: string; harnessId?: string };
 const severity = z.enum(["info", "warn", "error"]);
 const severityRank = { info: 0, warn: 1, error: 2 } as const;
 const RESET_ROUNDING_MS = 1_000;
@@ -53,10 +54,12 @@ export class Notifications {
   private readonly state = new Map<string, State>();
   private readonly writer = new SerialQueue();
   private readonly hostMcpUpdates = new SerialQueue();
+  private readonly accountQuotaUpdates = new KeyedSerialQueue();
   private readonly checkedQuota = new Map<string, string>();
 
   constructor(private readonly file: string, private readonly targets: () => Promise<DesktopRestartTarget[]>,
-    private readonly emit: (snapshot: NotificationCenterSnapshot) => void) {}
+    private readonly emit: (snapshot: NotificationCenterSnapshot) => void,
+    private readonly resolveQuotaAccount?: (id: string) => Promise<QuotaAccount | undefined>) {}
 
   async load() {
     const saved = stateSchema.safeParse(await readJsonFile<unknown>(this.file, []).catch(error => {
@@ -200,21 +203,33 @@ export class Notifications {
   }
 
   async quota(snapshot: UnifiedQuotaSnapshot) {
-    if (this.updateQuota(snapshot)) await this.changed();
+    if (await this.updateQuota(snapshot, true)) await this.changed();
   }
 
   async restoreQuota(snapshots: UnifiedQuotaSnapshot[]) {
     let changed = false;
     for (const snapshot of snapshots)
-      if (quotaAlertLevel(snapshot.state)) changed = this.updateQuota(snapshot, false) || changed;
+      if (quotaAlertLevel(snapshot.state)) changed = await this.updateQuota(snapshot, false) || changed;
     if (changed) await this.changed();
   }
 
-  private updateQuota(snapshot: UnifiedQuotaSnapshot, allowRecovery = true) {
+  private updateQuota(snapshot: UnifiedQuotaSnapshot, allowRecovery: boolean) {
     if (!snapshot || snapshot.stale || snapshot.errorKind || !["ok", "low", "exhausted"].includes(snapshot.state)) return false;
+    const resolveAccount = this.resolveQuotaAccount;
+    if (snapshot.scope !== "account" || !resolveAccount) return this.applyQuota(snapshot, allowRecovery);
+    return this.accountQuotaUpdates.run(snapshot.scopeId, async () => {
+      const account = await resolveAccount(snapshot.scopeId).catch(error => {
+        console.warn("[throne:notifications] Could not resolve the quota account:", error);
+        return undefined;
+      });
+      return this.applyQuota(snapshot, allowRecovery, account);
+    });
+  }
+
+  private applyQuota(snapshot: UnifiedQuotaSnapshot, allowRecovery: boolean, account?: QuotaAccount) {
     const { scope, scopeId, bucket } = snapshot;
-    const quotaScope = { scope, scopeId, ...(bucket && { bucket }),
-      ...(scope === "harness" && bucket && { displayName: `${scopeId} · ${quotaBucketLabels.get(bucket) ?? bucket}` }) };
+    const displayName = scope === "harness" && bucket ? `${scopeId} · ${quotaBucketLabels.get(bucket) ?? bucket}` : account?.displayName;
+    const quotaScope = { scope, scopeId, ...(bucket && { bucket }), ...(displayName && { displayName }) };
     const scopeKey = quotaScopeKey({ scope, id: scopeId, bucket });
     if ((this.checkedQuota.get(scopeKey) ?? "") > snapshot.checkedAt) return false;
     this.checkedQuota.set(scopeKey, snapshot.checkedAt);
@@ -230,8 +245,9 @@ export class Notifications {
     windows.set("balance", { window: balance,
       state: unattributed ? overallLevel : balanceState === "unknown" && snapshot.state === "ok" ? "ok" : balanceState });
     const actions = [{ kind: "navigate", label: "View quota", payload: {
-      pageId: snapshot.scope === "gateway" ? "plugin-hikoo-gate-of-ai" : "plugin-hikoo-path-of-ai",
-      itemId: snapshot.scopeId,
+      pageId: scope === "gateway" ? "plugin-hikoo-gate-of-ai" : "plugin-hikoo-path-of-ai",
+      itemId: account?.harnessId ?? scopeId,
+      ...(scope === "account" && { tab: "accounts" }),
     } }] as const;
     let changed = false;
     for (const { window, state } of windows.values()) {

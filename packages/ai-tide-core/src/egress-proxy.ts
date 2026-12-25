@@ -248,9 +248,9 @@ export async function probeProxyEndpoint(
     socket = tunnel.socket;
     const statusCode = await new Promise<number>((resolve, reject) => {
       const request = (target.protocol === "https:" ? httpsRequest : httpRequest)(target, {
-        method: "HEAD", signal, createConnection: () => tunnel.socket,
+        method: "HEAD", signal, createConnection: () => tunnel.socket, defaultPort: target.protocol === "https:" ? 443 : 80,
         ...(tunnel.useAbsoluteUrl ? { path: target.href } : {}),
-        ...(tunnel.proxyAuthHeader ? { headers: { "proxy-authorization": tunnel.proxyAuthHeader } } : {}),
+        headers: { host: target.host, ...(tunnel.proxyAuthHeader && { "proxy-authorization": tunnel.proxyAuthHeader }) },
       }, (response) => { response.resume(); resolve(response.statusCode ?? 0); });
       request.once("error", reject);
       request.end();

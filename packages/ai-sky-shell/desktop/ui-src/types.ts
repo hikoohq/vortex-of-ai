@@ -407,6 +407,14 @@ export function normalizeFocusPayload(raw: unknown): ShellFocusPayload | null {
     typeof input.firstTask === "string" && input.firstTask.trim() && input.firstTask.length <= 2000
       ? input.firstTask.trim()
       : undefined;
+  const rawQuickSwitchIndex = input.quickSwitchIndex;
+  const quickSwitchIndex =
+    typeof rawQuickSwitchIndex === "number" &&
+    Number.isInteger(rawQuickSwitchIndex) &&
+    rawQuickSwitchIndex >= 1 &&
+    rawQuickSwitchIndex <= 9
+      ? rawQuickSwitchIndex
+      : undefined;
   return {
     pageId: slot.pageId,
     ...(section ? { section } : {}),
@@ -423,6 +431,7 @@ export function normalizeFocusPayload(raw: unknown): ShellFocusPayload | null {
     ...(selectedHarnessId ? { selectedHarnessId } : {}),
     ...(cwd ? { cwd } : {}),
     ...(firstTask ? { firstTask } : {}),
+    ...(quickSwitchIndex !== undefined ? { quickSwitchIndex } : {}),
   };
 }
 

@@ -1,10 +1,12 @@
 import * as assert from "node:assert/strict";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { createServer, type IncomingMessage } from "node:http";
+import { createRequire, syncBuiltinESMExports } from "node:module";
 import type { AddressInfo } from "node:net";
 import { homedir, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
+import type { ConnectionOptions } from "node:tls";
 import type { BrowserWindow } from "electron";
 import { DEFAULT_UI_PREFERENCES, type FeedbackDiagnostics, type FeedbackSubmitRequest } from "@hikoo-core/ai-law-contracts";
 import {
@@ -102,6 +104,50 @@ test("feedback retains the eight most recent diagnostics previews across overlap
     const files = readStoreZip(await readFile(filePath));
     assert.deepEqual(JSON.parse(files.get("diagnostics.json")!.toString()), preview);
   }
+});
+
+test("feedback POST sends the endpoint Host through the CONNECT tunnel", { timeout: 10_000 }, async t => {
+  const endpoint = "feedback.example.invalid";
+  const tls = createRequire(import.meta.url)("node:tls") as typeof import("node:tls");
+  const tlsConnect = t.mock.method(tls, "connect", ({ socket, servername, rejectUnauthorized }: ConnectionOptions) => {
+    assert.ok(socket);
+    assert.equal(servername, endpoint);
+    assert.equal(rejectUnauthorized, true);
+    // Keep the HTTP serialization and CONNECT exchange real while substituting the TLS layer.
+    queueMicrotask(() => socket.emit("secureConnect"));
+    return socket;
+  });
+  syncBuiltinESMExports();
+  t.after(() => { tlsConnect.mock.restore(); syncBuiltinESMExports(); });
+
+  const hosts: string[] = [], authorities: Array<string | undefined> = [];
+  const receipt = { id: "feedback-id", ticket_no: "FB-20261204-8F3A", status: "open", attachments_count: 1, created_at: "2026-12-04T05:31:02Z" };
+  const proxy = createServer((request, response) => {
+    if (request.method === "POST") hosts.push(...request.rawHeaders.filter((_value, i, headers) =>
+      i % 2 === 1 && headers[i - 1].toLowerCase() === "host"));
+    request.resume();
+    request.once("end", () => response.writeHead(201).end(JSON.stringify(receipt)));
+  });
+  proxy.on("connect", (request, socket) => {
+    authorities.push(request.url);
+    socket.write("HTTP/1.1 200 Connection Established\r\n\r\n");
+    proxy.emit("connection", socket);
+  });
+  await new Promise<void>(resolve => proxy.listen(0, "127.0.0.1", resolve));
+  t.after(() => new Promise<void>(resolve => { proxy.close(() => resolve()); proxy.closeAllConnections(); }));
+
+  const url = `http://127.0.0.1:${(proxy.address() as AddressInfo).port}`;
+  const service = new FeedbackService({ appVersion: "0.0.0", getPreferences: () => DEFAULT_UI_PREFERENCES,
+    throne: { call: async () => ({ mode: "proxy", url }) }, window: {} as BrowserWindow,
+    dialog: { showOpenDialog: async () => ({ canceled: true, filePaths: [] }), showSaveDialog: async () => ({ canceled: true, filePath: "" }) },
+    shell: { showItemInFolder() {} } });
+  env(t, "HIKOO_FEEDBACK_ENDPOINT", `https://${endpoint}/`);
+  for (const host of [endpoint, `${endpoint}:8443`]) {
+    process.env.HIKOO_FEEDBACK_ENDPOINT = `https://${host}/`;
+    assert.deepEqual(await service.submitFeedback(draft), { ok: true, ...receipt });
+  }
+  assert.deepEqual(authorities, [`${endpoint}:443`, `${endpoint}:8443`]);
+  assert.deepEqual(hosts, [endpoint, `${endpoint}:8443`]);
 });
 
 test("feedback shares the confirmed preview between loopback POST and ZIP export", async t => {

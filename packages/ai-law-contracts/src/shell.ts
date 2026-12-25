@@ -50,6 +50,7 @@ export interface ShellNavigatePayload {
   returnPageId?: ShellBookmarkPageId;
   selectedHarnessId?: string;
   cwd?: string;
+  quickSwitchIndex?: number;
   /** Opaque L0 scenario reference attached after evaluation completes scenario sync/publish before template publish. */
   companionScenarioRef?: ScenarioRef;
 }
