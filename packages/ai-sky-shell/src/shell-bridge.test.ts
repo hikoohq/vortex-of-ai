@@ -8,7 +8,7 @@ import { runInNewContext } from "node:vm";
 import type * as Electron from "electron";
 import type { PluginInventory } from "@hikoo-core/ai-throne-runtime";
 import {
-  CHANNEL_PROVIDER_CAPABILITY, FEEDBACK_PREFILL_EVENT, MARKET_PLUGIN_ID, VORTEX_BRIDGE_GLOBAL, sanitizeUiPreferences,
+  callerKey, CHANNEL_PROVIDER_CAPABILITY, FEEDBACK_PREFILL_EVENT, MARKET_PLUGIN_ID, VORTEX_BRIDGE_GLOBAL, sanitizeUiPreferences,
   type EmbeddedViewBounds, type FeedbackDiagnostics, type FeedbackExportResult, type FeedbackPrefillPayload,
   type FeedbackSubmitResult, type RpcCallContext, type RpcHandler,
   type ShellHostBridge,
@@ -193,6 +193,252 @@ test("the preferences IPC returns the validation code and reason as bridge data"
   assert.deepEqual(await host.getPreferences(), before);
   const saved = await host.setPreferencesEnvelope!({ defaultWorkspacesDir: join(f.root, "workspaces") });
   assert.equal(saved.result?.defaultWorkspacesDir, join(f.root, "workspaces"));
+});
+
+test("host quick switch consumes Option digits and respects live preferences and blocking input", async t => {
+  const f = await fixture(t);
+  await writeFile(join(f.root, "ui-preferences.json"), JSON.stringify({ quickSwitchShortcut: "alt" }));
+  const options = { electron: f.electron, throne: f.throne, userDataDir: f.root, staticRootDir: join(f.root, "ui") };
+  const shell = await launchSkyShell({ ...options, entry });
+  t.after(() => shell.close());
+  const window = f.asWindow(shell.window);
+  const host = f.bridge(window);
+  await f.mount(shell, official);
+  const embedded = window.contentView.children.find(view => view.webContents.getURL().includes(official));
+  assert.ok(embedded);
+  const press = (contents: typeof window.webContents, patch: Partial<Electron.Input> = {}) => {
+    const preventDefault = t.mock.fn();
+    contents.emit("before-input-event", { preventDefault }, {
+      type: "keyDown", key: "¡", code: "Digit1", alt: true, meta: false, control: false,
+      shift: false, isAutoRepeat: false, isComposing: false, ...patch,
+    });
+    return preventDefault.mock.callCount();
+  };
+  const navigations = () => window.webContents.sent.filter(([, topic]) => topic === "shell.navigate");
+  assert.equal(press(window.webContents), 1);
+  assert.equal(press(embedded.webContents, { code: "Digit9" }), 1);
+  assert.equal(press(embedded.webContents, { isAutoRepeat: true }), 1);
+  assert.deepEqual(navigations(), [1, 9].map(quickSwitchIndex => [
+    SKY_IPC.EVENT, "shell.navigate", { pageId: "written-chat", section: "chat", quickSwitchIndex },
+  ]));
+  for (const patch of [{ code: "Numpad1" }, { code: "Digit0" }, { shift: true }, { control: true },
+    { meta: true }, { isComposing: true }, { type: "keyUp" }]) {
+    assert.equal(press(embedded.webContents, patch), 0, JSON.stringify(patch));
+  }
+  await host.invoke("shell.syncHostContext", { blockingModalOpen: true });
+  assert.equal(press(window.webContents), 0);
+  await host.invoke("shell.syncHostContext", { blockingModalOpen: false });
+  await host.setPreferences({ quickSwitchShortcut: "off" });
+  assert.equal(press(embedded.webContents), 0);
+  assert.equal(navigations().length, 2);
+
+  await host.setPreferences({ quickSwitchShortcut: "alt" });
+  const standalone = await launchSkyShell({ ...options, entry: { ...entry, mode: "standalone", pluginId: official } });
+  t.after(() => standalone.close());
+  assert.equal(press(f.asWindow(standalone.window).webContents), 0);
+});
+
+test("quickSwitchIndex travels through host navigation only as a chat digit", async t => {
+  const f = await fixture(t);
+  const shell = await launchSkyShell({ entry, electron: f.electron, throne: f.throne, userDataDir: f.root });
+  t.after(() => shell.close());
+  const window = f.asWindow(shell.window);
+  const host = f.bridge(window);
+  const target = { pageId: "written-chat", section: "chat", quickSwitchIndex: 1 };
+  assert.equal(await host.invoke("shell.navigate", target), true);
+  assert.deepEqual(window.webContents.sent.at(-1), [SKY_IPC.EVENT, "shell.navigate", target]);
+  for (const quickSwitchIndex of [0, 10, 1.5, "1", null]) {
+    await assert.rejects(host.invoke("shell.navigate", { ...target, quickSwitchIndex }), { code: "INVALID_ARGUMENT" });
+  }
+  await assert.rejects(host.invoke("shell.navigate", {
+    pageId: "written-secretary", quickSwitchIndex: 1,
+  }), { code: "INVALID_ARGUMENT" });
+});
+
+test("hidden workbench can read focus and show a bounded notification that restores its secretary", async t => {
+  const f = await fixture(t);
+  const sent: NativeNotification[] = [];
+  let supported = false, fail = false;
+  class NativeNotification extends EventEmitter {
+    closed = false;
+    static isSupported() { return supported; }
+    constructor(readonly options: Electron.NotificationConstructorOptions) {
+      super();
+      if (fail) throw Error("notification unavailable");
+    }
+    show() { sent.push(this); }
+    close() { this.closed = true; this.emit("close"); }
+  }
+  Object.assign(f.electron, { Notification: NativeNotification });
+  const options = { electron: f.electron, throne: f.throne, userDataDir: f.root, staticRootDir: join(f.root, "ui") };
+  const shell = await launchSkyShell({ ...options, entry });
+  t.after(() => shell.close());
+  const window = f.asWindow(shell.window);
+  const host = f.bridge(window);
+  const writtenId = "hikoo.as-ai-has-written";
+  const written = await f.mount(shell, writtenId);
+  await host.invoke("shell.setBookmarkPage", { pageId: "written-chat" });
+  let minimized = false, focused = true;
+  const actions: string[] = [];
+  Object.assign(window, {
+    isFocused: () => focused, isMinimized: () => minimized,
+    restore() { minimized = false; actions.push("restore"); },
+    show() { actions.push("show"); },
+    focus() { focused = true; actions.push("focus"); },
+  });
+  const focusState = () => written.invoke("shell.windowFocusState");
+  assert.deepEqual(await focusState(), { focused: true, visible: true, viewVisible: true, activeBookmark: "written-chat" });
+  shell.views.hide(writtenId);
+  await host.invoke("shell.setBookmarkPage", { pageId: "settings" });
+  assert.deepEqual(await focusState(), { focused: true, visible: true, viewVisible: false, activeBookmark: "settings" });
+  minimized = true;
+  focused = false;
+  assert.deepEqual(await focusState(), { focused: false, visible: false, viewVisible: false, activeBookmark: "settings" });
+
+  const navigate = { pageId: "written-chat", section: "chat", secretaryId: "sec-a" };
+  const request = { title: "Secretary", body: "Reply complete", navigate };
+  const notify = () => written.invoke("shell.nativeNotify", request);
+  assert.deepEqual(await notify(), { shown: false });
+  supported = true;
+  fail = true;
+  assert.deepEqual(await notify(), { shown: false });
+  fail = false;
+  for (const invalid of [{ title: "one\ntwo" }, { body: "x".repeat(121) }, { navigate: { ...navigate, pageId: "settings" } }]) {
+    await assert.rejects(written.invoke("shell.nativeNotify", { ...request, ...invalid }), { code: "INVALID_ARGUMENT" });
+  }
+  const unrelated = await f.mount(shell, official);
+  await assert.rejects(unrelated.invoke("shell.nativeNotify", request), { code: "FORBIDDEN" });
+  const standalone = await launchSkyShell({ ...options, entry: { ...entry, mode: "standalone", pluginId: writtenId } });
+  t.after(() => standalone.close());
+  await assert.rejects(f.bridge(f.asWindow(standalone.window)).invoke("shell.windowFocusState"), { code: "FORBIDDEN" });
+  assert.equal(sent.length, 0);
+  assert.deepEqual(await notify(), { shown: true });
+  assert.deepEqual(sent[0].options, { title: request.title, body: request.body, silent: true });
+  sent[0].emit("click");
+  assert.deepEqual(actions, ["restore", "show", "focus"]);
+  assert.deepEqual(window.webContents.sent.at(-1), [SKY_IPC.EVENT, "shell.navigate", navigate]);
+
+  for (let i = 0; i < 17; i++) assert.deepEqual(await notify(), { shown: true });
+  assert.equal(sent[0].closed, false);
+  assert.equal(sent[1].closed, true);
+  sent[2].emit("failed", {}, "denied");
+  sent[3].emit("close");
+  await shell.close();
+  assert.deepEqual(sent.slice(2).filter(notification => !notification.closed), sent.slice(2, 4));
+});
+
+test("secretary completion reaches the workbench or the cold shell once and only from its owner", async t => {
+  const f = await fixture(t);
+  const notifications: Electron.NotificationConstructorOptions[] = [];
+  class NativeNotification extends EventEmitter {
+    static isSupported() { return true; }
+    constructor(readonly options: Electron.NotificationConstructorOptions) { super(); }
+    show() { notifications.push(this.options); }
+    close() { this.emit("close"); }
+  }
+  Object.assign(f.electron, { Notification: NativeNotification });
+  const shell = await launchSkyShell({ entry, electron: f.electron, throne: f.throne, userDataDir: f.root, staticRootDir: join(f.root, "ui") });
+  t.after(() => shell.close());
+  const window = f.asWindow(shell.window);
+  const host = f.bridge(window);
+  const pluginId = "hikoo.as-ai-has-written", id = "plugin-hikoo-as-ai-has-written";
+  const topic = pluginId + ".secretary.replyCompleted";
+  const owner = callerKey({ callerKind: "plugin", callerId: pluginId });
+  const payload = { secretaryId: "sec-a", secretaryName: "Secretary", messageId: "reply-1", seq: 10, text: "## Ready\nDetails", autoPatrolRoutine: false };
+  const cues = () => window.webContents.sent.filter(([, topic]) => topic === "shell.sound.cue");
+  shell.emitEvent(topic, payload, "plugin:hikoo.other");
+  shell.emitEvent(topic, { ...payload, autoPatrolRoutine: true }, owner);
+  assert.deepEqual([notifications.length, cues().length], [0, 0]);
+  assert.equal((await host.getPreferences()).sound, false);
+  shell.emitEvent(topic, payload, owner);
+  assert.deepEqual(notifications, [{ title: "Secretary", body: "Ready", silent: true }]);
+  assert.deepEqual(cues(), [[SKY_IPC.EVENT, "shell.sound.cue", { cue: "chime" }]]);
+  assert.equal(window.webContents.sent.some(([, event]) => event === topic), false);
+  await host.setPreferences({ secretaryCompleteSound: false, secretaryCompleteNotification: false });
+  shell.emitEvent(topic, { ...payload, messageId: "reply-2" }, owner);
+  assert.deepEqual([notifications.length, cues().length], [1, 1]);
+
+  await host.setPreferences({ secretaryCompleteSound: true, secretaryCompleteNotification: true });
+  const page = await pluginPage(f.throne, pluginId);
+  assert.ok(page);
+  await shell.views.mount({ id, pluginId, url: page.url, visible: false });
+  const workbench = window.contentView.children.find(view => view.webContents.getURL() === page.url);
+  assert.ok(workbench);
+  const next = { ...payload, messageId: "reply-3" };
+  shell.emitEvent(topic, next, owner);
+  assert.deepEqual(workbench.webContents.sent.filter(([, event]) => event === topic), [[SKY_IPC.EVENT, topic, next]]);
+  assert.deepEqual([notifications.length, cues().length], [1, 1]);
+});
+
+test("tray-only secretary notification opens the chat and hands events during launch to the main shell", async t => {
+  const f = await fixture(t);
+  const home = await mkdtemp(join(tmpdir(), "sb-"));
+  t.after(() => rm(home, { recursive: true, force: true }));
+  setEnv(t, "HIKOO_PRIVATE_HOME", join(f.root, "private"));
+  setEnv(t, "HIKOO_DISABLE_UPDATE_CHECK", "1");
+  const notifications: NativeNotification[] = [];
+  class NativeNotification extends EventEmitter {
+    static isSupported() { return true; }
+    constructor(readonly options: Electron.NotificationConstructorOptions) { super(); }
+    show() { notifications.push(this); }
+    close() { this.emit("close"); }
+  }
+  Object.assign(f.electron, { Notification: NativeNotification });
+  const listeners = new Set<Parameters<NonNullable<SkyThrone["onEvent"]>>[0]>();
+  f.throne.onEvent = listener => {
+    listeners.add(listener);
+    return () => { listeners.delete(listener); };
+  };
+  f.throne.call = async (_id, method, input) => method === "secretary.delegate" && input.method === "preferences.update"
+    ? input.params : undefined;
+  let entered!: () => void, release!: () => void;
+  const creating = new Promise<void>(resolve => { entered = resolve; });
+  const launchGate = new Promise<void>(resolve => { release = resolve; });
+  const launchShell = t.mock.fn(async (options: Parameters<typeof launchSkyShell>[0]) => {
+    entered();
+    await launchGate;
+    return launchSkyShell(options);
+  });
+  const desktop = await launchSkyDesktop({
+    entry, home, electron: f.electron, throne: f.throne,
+    argv: ["Hikoo", "--background"], staticRootDir: join(f.root, "ui"), launchShell,
+  });
+  assert.ok(desktop);
+  t.after(() => { release(); f.electron.app.emit("before-quit"); });
+  const topic = "hikoo.as-ai-has-written.secretary.replyCompleted";
+  const owner = callerKey({ callerKind: "plugin", callerId: "hikoo.as-ai-has-written" });
+  const emit = (autoPatrolRoutine = false) => {
+    for (const listener of listeners) listener(topic, {
+      secretaryId: "sec-a", secretaryName: "Secretary", text: "Done", autoPatrolRoutine,
+    }, owner);
+  };
+  emit(true);
+  assert.equal(notifications.length, 0);
+  emit();
+  assert.equal(launchShell.mock.callCount(), 0);
+  assert.deepEqual(notifications.map(({ options }) => options), [{ title: "Secretary", body: "Done", silent: false }]);
+  notifications[0].emit("click");
+  await creating;
+  emit();
+  assert.equal(notifications.length, 1);
+  release();
+  const main = await desktop.openMain();
+  t.after(() => main.close());
+  const window = f.asWindow(main.window);
+  await new Promise<void>(resolve => setImmediate(resolve));
+  assert.equal(launchShell.mock.callCount(), 1);
+  assert.deepEqual(notifications.map(({ options }) => options.silent), [false, true]);
+  const sent = (topic: string) => window.webContents.sent.filter(([, event]) => event === topic);
+  assert.deepEqual(sent("shell.navigate"), [[SKY_IPC.EVENT, "shell.navigate", {
+    pageId: "written-chat", section: "chat", secretaryId: "sec-a",
+  }]]);
+  assert.deepEqual(sent("shell.sound.cue"), [[SKY_IPC.EVENT, "shell.sound.cue", { cue: "chime" }]]);
+
+  await f.bridge(window).setPreferences({ secretaryCompleteSound: false });
+  await main.close();
+  emit();
+  assert.deepEqual(notifications.map(({ options }) => options.silent), [false, true, true]);
+  assert.equal(launchShell.mock.callCount(), 1);
 });
 
 test("native context menus use the selected view, live locale, editor flags and safe links", async t => {
@@ -575,6 +821,66 @@ test("market delegation binds one item type to a visible business bookmark or th
   assert.deepEqual(await harnessHost.invoke("market.preview", adapter), harness);
   assert.deepEqual(await harnessHost.invoke("throne.callCapability", { capability: "market", method: "market.preview", params: adapter }), harness);
   await assert.rejects(harnessHost.invoke("market.preview", channel), { code: "FORBIDDEN" });
+});
+
+test("adopted copies are delegated using the visible single-type bookmark", async t => {
+  const f = await fixture(t, { withEvaluationOverlays: true });
+  const call = t.mock.method(f.throne, "call", async (id: string, method: string, params: Record<string, unknown>, caller: RpcCallContext) => ({
+    id, method, params: { ...params }, page: caller.marketCaller?.page,
+  }));
+  const shell = await launchSkyShell({ entry, electron: f.electron, throne: f.throne, userDataDir: f.root, staticRootDir: join(f.root, "ui") });
+  t.after(() => shell.close());
+  const host = f.bridge(f.asWindow(shell.window));
+  const written = await f.mount(shell, "hikoo.as-ai-has-written");
+  const gate = await f.mount(shell, "hikoo.gate-of-ai");
+  const path = await f.mount(shell, official);
+  const market = await f.mount(shell, MARKET_PLUGIN_ID);
+  for (const [bridge, pageId, page] of [
+    [written, "written-templates", "templates"], [written, "written-secretary", "secretary"],
+    [gate, "plugin-hikoo-gate-of-ai", "gate"], [path, "plugin-hikoo-path-of-ai", "identity"],
+  ] as const) {
+    await host.invoke("shell.setBookmarkPage", { pageId });
+    const params = { refresh: page === "templates" };
+    assert.deepEqual(await bridge.invoke("market.adopted.list", params), {
+      id: MARKET_PLUGIN_ID, method: "market.adopted.list", params, page,
+    });
+  }
+  await assert.rejects(written.invoke("market.adopted.list", {}), { code: "FORBIDDEN" });
+  shell.views.hide(official);
+  await assert.rejects(path.invoke("market.adopted.list", {}), { code: "FORBIDDEN" });
+  assert.equal(call.mock.callCount(), 4);
+  await host.invoke("shell.setBookmarkPage", { pageId: "market" });
+  assert.deepEqual(await market.invoke("market.adopted.list"), {
+    id: MARKET_PLUGIN_ID, method: "market.adopted.list", params: {}, page: undefined,
+  });
+});
+
+test("a pending adopted read cannot move to a different market scope when the bookmark changes", { timeout: 3_000 }, async t => {
+  const f = await fixture(t, { withEvaluationOverlays: true });
+  const shell = await launchSkyShell({ entry, electron: f.electron, throne: f.throne, userDataDir: f.root, staticRootDir: join(f.root, "ui") });
+  t.after(() => shell.close());
+  const host = f.bridge(f.asWindow(shell.window));
+  const written = await f.mount(shell, "hikoo.as-ai-has-written");
+  let entered!: () => void, release!: () => void;
+  const lookup = new Promise<void>(resolve => { entered = resolve; });
+  const resume = new Promise<void>(resolve => { release = resolve; });
+  const list = f.throne.listPlugins;
+  t.mock.method(f.throne, "listPlugins", async () => {
+    entered();
+    await resume;
+    return list();
+  });
+  const delegated = t.mock.method(f.throne, "call");
+  await host.invoke("shell.setBookmarkPage", { pageId: "written-templates" });
+  const rejected = assert.rejects(written.invoke("market.adopted.list", { refresh: true }), { code: "FORBIDDEN" });
+  try {
+    await lookup;
+    await host.invoke("shell.setBookmarkPage", { pageId: "written-secretary" });
+  } finally {
+    release();
+  }
+  await rejected;
+  assert.equal(delegated.mock.callCount(), 0);
 });
 
 test("both inventory routes use the in-memory locale before preferences have been saved", async t => {

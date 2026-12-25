@@ -5,6 +5,8 @@ import { join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import {
   CHANNEL_PROVIDER_CAPABILITY,
+  MARKET_CATALOG_REFRESHED_EVENT,
+  MARKET_PLUGIN_ID,
   PRIVILEGED_CAPABILITIES,
   callerKey,
   alreadyExists,
@@ -702,7 +704,10 @@ export class ThroneRuntime {
       listCapabilityProviders: (capability) => this.capabilities.listProviders(capability),
       emitEvent: (topic, payload) => {
         this.scheduleIdle(entry);
-        if (adapterEvent(topic) && this.getPluginManifest(callerPluginId)?.kind === "harness-adapter") {
+        if (topic === MARKET_CATALOG_REFRESHED_EVENT) {
+          if (callerPluginId === MARKET_PLUGIN_ID && this.options.resolveCallerPrivileges?.(callerPluginId).includes("market"))
+            this.emitEvent(topic, payload, callerKey(callerContext));
+        } else if (adapterEvent(topic) && this.getPluginManifest(callerPluginId)?.kind === "harness-adapter") {
           this.emitEvent(topic, { provider: callerPluginId, payload, ...(communitySession ? { communitySession } : {}) });
         }
         else if (topic === "harness.session.event" && callerPluginId === "vortex.chase") this.emitEvent(topic, payload, (payload as { ownerCallerId?: string })?.ownerCallerId);

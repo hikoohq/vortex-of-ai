@@ -19,7 +19,7 @@ import {
   type UiBridge,
   type UiPreferences,
 } from "@hikoo-core/ai-law-contracts";
-import { i18n, type MessageBundle } from "@hikoo-core/ai-weaver-ui";
+import { i18n, sound, type MessageBundle } from "@hikoo-core/ai-weaver-ui";
 import { formatVortexError, UiBridgeProvider } from "@hikoo-core/ai-weaver-ui/react";
 
 type SettingsTabId = "general" | "appearance" | "credentials" | "network" | "system" | "harness";
@@ -697,7 +697,9 @@ describe("SettingsView 5-tab categorization & deep-link compatibility", () => {
           assert.deepEqual(rowsIn(0), [
             "startupLanding",
             "sendShortcut",
+            "quickSwitchShortcut",
             "busySendMode",
+            "secretaryNotify",
             "defaultWorkspacesDir",
             "defaultTerminalApp",
             "externalMcp",
@@ -738,7 +740,9 @@ describe("SettingsView 5-tab categorization & deep-link compatibility", () => {
           assert.deepEqual(enabledGeneralRows, [
             "startupLanding",
             "sendShortcut",
+            "quickSwitchShortcut",
             "busySendMode",
+            "secretaryNotify",
             "defaultWorkspacesDir",
             "defaultTerminalApp",
             "externalMcp",
@@ -2399,6 +2403,192 @@ describe("SettingsView external MCP access card", () => {
       if (prevNavigator) Object.defineProperty(globalThis, "navigator", prevNavigator);
       else delete (globalThis as Record<string, unknown>).navigator;
       i18n.set(prev);
+    }
+  });
+
+  it("Items 2 & 7: SettingsView renders platform-specific quickSwitchShortcut (with macOS Control hint) + 4 default-on secretaryNotify toggles + chime preview, and normalizeFocusPayload validates quickSwitchIndex", async () => {
+    const mod = await loadModule();
+    const prevLocale = i18n.get();
+    try {
+      i18n.set("zh-CN");
+      // normalizeFocusPayload validates quickSwitchIndex 1..9 exclusively on written-chat.
+      assert.equal(mod.normalizeFocusPayload({ pageId: "written-chat", section: "chat", quickSwitchIndex: 1 })?.quickSwitchIndex, 1);
+      assert.equal(mod.normalizeFocusPayload({ pageId: "written-chat", section: "chat", quickSwitchIndex: 9 })?.quickSwitchIndex, 9);
+      assert.equal(mod.normalizeFocusPayload({ pageId: "written-chat", section: "chat", quickSwitchIndex: 0 })?.quickSwitchIndex, undefined);
+      assert.equal(mod.normalizeFocusPayload({ pageId: "written-chat", section: "chat", quickSwitchIndex: 10 })?.quickSwitchIndex, undefined);
+      assert.equal(mod.normalizeFocusPayload({ pageId: "written-chat", section: "chat", quickSwitchIndex: 1.5 })?.quickSwitchIndex, undefined);
+      assert.equal(mod.normalizeFocusPayload({ pageId: "market", quickSwitchIndex: 2 })?.quickSwitchIndex, undefined);
+
+      // 1. macOS bridge with legacy prefs missing all 5 new fields -> defaults active, 4 radios + 4 checked toggles.
+      const macPrefs: UiPreferences = {
+        ...DEFAULT_UI_PREFERENCES,
+        quickSwitchShortcut: undefined,
+        secretaryCompleteSound: undefined,
+        secretaryCompleteNotification: undefined,
+        secretaryNotifyOnlyWhenUnfocused: undefined,
+        secretaryNotifySkipAutoPatrol: undefined,
+      };
+      const patches: Array<Partial<UiPreferences>> = [];
+      const macListeners = new Set<(prefs: UiPreferences) => void>();
+      const macBridge: UiBridge = {
+        platform: "darwin",
+        invoke: async <T,>() => ({} as T),
+        onEvent: () => () => {},
+        onPreferencesChange: (listener) => {
+          macListeners.add(listener);
+          return () => { macListeners.delete(listener); };
+        },
+        getPreferences: async () => ({ ...macPrefs }),
+        setPreferences: async (patch) => {
+          patches.push(patch);
+          Object.assign(macPrefs, patch);
+          for (const listener of macListeners) listener({ ...macPrefs });
+          return { ...macPrefs };
+        },
+      };
+
+      const previewCalls: string[] = [];
+      const origPreview = sound.preview;
+      sound.preview = (cue) => { previewCalls.push(cue); };
+
+      try {
+        await withFakeDom(async ({ container }) => {
+          const root = createRoot(container as unknown as Element);
+          try {
+            await act(async () => {
+              root.render(
+                createElement(UiBridgeProvider, {
+                  bridge: macBridge,
+                  scrollbars: "native",
+                  children: createElement(mod.SettingsView, {
+                    active: true,
+                    activeTab: "general",
+                    onTabChange: () => {},
+                    pathInstalled: true,
+                    onOpenPath: () => {},
+                  }),
+                }),
+              );
+              await flushMicrotasks(8);
+            });
+
+            const quickRow = container.findAll((el) => el.getAttribute("data-setting-row") === "quickSwitchShortcut")[0]!;
+            assert.ok(quickRow);
+            const macRadios = quickRow.findAll((el) => el.tagName === "INPUT");
+            assert.deepEqual(
+              macRadios.map((el) => el.value || el.getAttribute("value")),
+              ["default", "alt", "ctrl", "off"],
+            );
+            assert.equal(macRadios[0]!.checked, true);
+            assert.equal(quickRow.findAll((el) => el.getAttribute("data-quick-switch-ctrl-hint") === "true").length, 0);
+
+            // Selecting ctrl on macOS persists "ctrl" and shows the Mission Control hint.
+            await act(async () => {
+              (getReactProps(macRadios[2]!).onChange as (() => void) | undefined)?.();
+              await flushMicrotasks(8);
+            });
+            assert.equal(macPrefs.quickSwitchShortcut, "ctrl");
+            const hint = quickRow.findAll((el) => el.getAttribute("data-quick-switch-ctrl-hint") === "true")[0];
+            assert.ok(hint, "macOS ctrl option must render the Mission Control shortcut hint");
+            assert.match(hint.textContent, /控制\+数字切换桌面空间/);
+
+            // Selecting off hides the hint again.
+            await act(async () => {
+              (getReactProps(macRadios[3]!).onChange as (() => void) | undefined)?.();
+              await flushMicrotasks(8);
+            });
+            assert.equal(macPrefs.quickSwitchShortcut, "off");
+            assert.equal(quickRow.findAll((el) => el.getAttribute("data-quick-switch-ctrl-hint") === "true").length, 0);
+
+            // Secretary notify group: all 4 checkboxes default checked even when legacy prefs omitted them.
+            const notifyRow = container.findAll((el) => el.getAttribute("data-setting-row") === "secretaryNotify")[0]!;
+            assert.ok(notifyRow);
+            const toggles = notifyRow.findAll((el) => el.tagName === "INPUT" && el.hasAttribute("data-setting-toggle"));
+            assert.deepEqual(
+              toggles.map((el) => [el.getAttribute("data-setting-toggle"), el.checked]),
+              [
+                ["secretaryCompleteSound", true],
+                ["secretaryCompleteNotification", true],
+                ["secretaryNotifyOnlyWhenUnfocused", true],
+                ["secretaryNotifySkipAutoPatrol", true],
+              ],
+            );
+
+            // Clicking preview plays "chime" without toggling the checkbox.
+            const previewBtn = notifyRow.findAll((el) => el.getAttribute("data-action") === "preview-secretary-chime")[0]!;
+            assert.ok(previewBtn);
+            await act(async () => {
+              (getReactProps(previewBtn).onClick as (() => void) | undefined)?.();
+              await flushMicrotasks(4);
+            });
+            assert.deepEqual(previewCalls, ["chime"]);
+            assert.equal(toggles[0]!.checked, true);
+
+            // Unchecking sound & skip-patrol updates preferences cleanly.
+            await act(async () => {
+              (getReactProps(toggles[0]!).onChange as ((ev: { target: { checked: boolean } }) => void) | undefined)?.({
+                target: { checked: false },
+              });
+              (getReactProps(toggles[3]!).onChange as ((ev: { target: { checked: boolean } }) => void) | undefined)?.({
+                target: { checked: false },
+              });
+              await flushMicrotasks(8);
+            });
+            assert.equal(macPrefs.secretaryCompleteSound, false);
+            assert.equal(macPrefs.secretaryNotifySkipAutoPatrol, false);
+            assert.equal(toggles[1]!.checked, true);
+            assert.equal(toggles[2]!.checked, true);
+          } finally {
+            await act(async () => { root.unmount(); });
+          }
+        });
+
+        // 2. Windows bridge: renders 3 radios (no separate ctrl option) and normalizes saved "ctrl" to "default".
+        const winPrefs: UiPreferences = { ...DEFAULT_UI_PREFERENCES, quickSwitchShortcut: "ctrl" };
+        const winBridge: UiBridge = {
+          platform: "win32",
+          invoke: async <T,>() => ({} as T),
+          onEvent: () => () => {},
+          onPreferencesChange: () => () => {},
+          getPreferences: async () => ({ ...winPrefs }),
+          setPreferences: async (patch) => Object.assign(winPrefs, patch),
+        };
+        await withFakeDom(async ({ container }) => {
+          const root = createRoot(container as unknown as Element);
+          try {
+            await act(async () => {
+              root.render(
+                createElement(UiBridgeProvider, {
+                  bridge: winBridge,
+                  scrollbars: "native",
+                  children: createElement(mod.SettingsView, {
+                    active: true,
+                    activeTab: "general",
+                    onTabChange: () => {},
+                    pathInstalled: true,
+                    onOpenPath: () => {},
+                  }),
+                }),
+              );
+              await flushMicrotasks(8);
+            });
+            const quickRow = container.findAll((el) => el.getAttribute("data-setting-row") === "quickSwitchShortcut")[0]!;
+            const winRadios = quickRow.findAll((el) => el.tagName === "INPUT");
+            assert.deepEqual(
+              winRadios.map((el) => el.value || el.getAttribute("value")),
+              ["default", "alt", "off"],
+            );
+            assert.equal(winRadios[0]!.checked, true, "Windows must normalize legacy 'ctrl' preference to 'default' (Ctrl + 1~9)");
+            assert.equal(quickRow.findAll((el) => el.getAttribute("data-quick-switch-ctrl-hint") === "true").length, 0);
+          } finally {
+            await act(async () => { root.unmount(); });
+          }
+        });
+      } finally {
+        sound.preview = origPreview;
+      }
+    } finally {
+      i18n.set(prevLocale);
     }
   });
 });

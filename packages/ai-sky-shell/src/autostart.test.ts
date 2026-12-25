@@ -410,6 +410,50 @@ test("ensure reloads a changed definition and uses the daemon entry from the tar
   }
 });
 
+test("LaunchAgent migrates its executable to the Helper and keeps the outer service entry", {
+  skip: process.platform !== "darwin",
+}, async t => {
+  const { defaultHome, agents, osHome } = await fixture(t);
+  await mkdir(defaultHome);
+  const contents = join(osHome, "Applications", "Hikoo", "Hikoo.app", "Contents");
+  const main = join(contents, "MacOS", "Hikoo");
+  const helper = join(contents, "Frameworks", "Hikoo Helper.app", "Contents", "MacOS", "Hikoo Helper");
+  const entry = join(contents, "Resources", "app.asar.unpacked", "node_modules", "@hikoo-core", "ai-throne-runtime", "dist", "service-entry.mjs");
+  for (const file of [main, entry]) {
+    await mkdir(dirname(file), { recursive: true });
+    await writeFile(file, "", { mode: 0o700 });
+  }
+  const label = "com.hikoohq.throne." + createHash("sha256").update(defaultHome).digest("hex").slice(0, 12);
+  const plist = join(agents, label + ".plist");
+  const programArguments = async () => {
+    const { stdout } = await promisify(execFile)("/usr/bin/plutil", ["-convert", "json", "-o", "-", plist]);
+    return JSON.parse(stdout).ProgramArguments.slice(0, 2);
+  };
+  const command = t.mock.fn(async (_file: string, args: string[]) => ({
+    stdout: args[0] === "list" ? '"LastExitStatus" = 0;' : "",
+  }));
+  const startup = new DesktopAutostart(defaultHome, main, command, "darwin");
+  await startup.ensure();
+  assert.deepEqual(await programArguments(), [main, entry]);
+  await mkdir(dirname(helper), { recursive: true });
+  await writeFile(helper, "", { mode: 0o700 });
+  await t.test("upgrades an existing plist pointing at the main binary", async () => {
+    command.mock.resetCalls();
+    await startup.ensure();
+    assert.deepEqual(await programArguments(), [helper, entry]);
+    assert.deepEqual(command.mock.calls.slice(-2).map(({ arguments: [, args] }) => args[0]), ["bootout", "bootstrap"]);
+  });
+  await t.test("runs ensure from the Helper without losing the outer Resources directory", async () => {
+    const fromHelper = new DesktopAutostart(defaultHome, helper, command, "darwin");
+    await fromHelper.ensure();
+    assert.deepEqual(await programArguments(), [helper, entry]);
+    assert.deepEqual((await fromHelper.listBackgroundServices()).services.map(({ state }) => state), ["current"]);
+    assert.deepEqual(await fromHelper.removeBackgroundServices([label]), {
+      removed: [], skipped: [{ label, reason: "当前活跃主服务" }],
+    });
+  });
+});
+
 test("ensure starts an idle LaunchAgent or recovers a stale listing after the lock grace", {
   skip: !process.getuid, timeout: 3_000,
 }, async t => {

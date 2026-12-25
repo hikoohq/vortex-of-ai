@@ -11,7 +11,7 @@ import { test } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import type { HarnessAdapterSummary } from "@hikoo-core/ai-chase-runtime";
-import { MARKET_PLUGIN_ID, PLUGIN_MANIFEST_VERSION, PLUGIN_PROTOCOL_MAJOR, QUOTA_AUTO_REFRESH_OFFLINE_MS, WORKSPACE_SERVICES_CHANGED_EVENT,
+import { MARKET_CATALOG_REFRESHED_EVENT, MARKET_PLUGIN_ID, PLUGIN_MANIFEST_VERSION, PLUGIN_PROTOCOL_MAJOR, QUOTA_AUTO_REFRESH_OFFLINE_MS, WORKSPACE_SERVICES_CHANGED_EVENT,
   type HarnessMcpServer, type HarnessSubscriptionProfile, type NotificationCenterSnapshot, type OfficialPrivilege,
   type PluginManifest, type PluginModule, type RpcWindowKind, type WorkspaceServicesChangedEvent, type WorkspaceServicesRpc } from "@hikoo-core/ai-law-contracts";
 import { createWorkspace, removeResource, writeResource, type Catalog } from "@hikoo-core/ai-scroll-spec";
@@ -1005,6 +1005,29 @@ test("catalog CRUD invalidates the core cache and reaches both shells and a plug
         expected ? [[kind, expected]] : []);
     }
   }
+});
+
+test("only the official Market can broadcast the catalog refresh without an owner", async t => {
+  const f = await sandbox(t);
+  const activate = 'ctx => ({ methods: { announce: ({ tip }) => ctx.host.emitEvent(' +
+    JSON.stringify(MARKET_CATALOG_REFRESHED_EVENT) + ', { tip }) } })';
+  await installFixtures(f.home, [
+    { id: MARKET_PLUGIN_ID, capability: "market", privileges: ["market"], method: "announce", activate },
+    { id: "market.catalog", capability: "fixture.market", method: "announce", activate },
+  ]);
+  await f.start();
+  const control = await f.connect("control"), shell = await f.connect("shell");
+  const events = [control, shell].map(client => {
+    const received: unknown[] = [];
+    client.onEvent((topic, payload, owner) => {
+      if (topic === MARKET_CATALOG_REFRESHED_EVENT) received.push({ payload, owner });
+    });
+    return received;
+  });
+  await control.call("market.catalog", "announce", { tip: "reserved-topic" });
+  await control.call(MARKET_PLUGIN_ID, "announce", { tip: "accepted-tip" });
+  await Promise.all([control.request("daemon.status"), shell.request("daemon.status")]);
+  for (const received of events) assert.deepEqual(received, [{ payload: { tip: "accepted-tip" }, owner: undefined }]);
 });
 
 function officialEvent(client: ThroneClient, event: string) {

@@ -204,7 +204,9 @@ async function verifyProcess(
   const [executable, entry, ...rest] = processArguments(platform, snapshot);
   const direct = entry && path.isAbsolute(entry) && ["daemon-entry.mjs", "service-entry.mjs"].includes(path.basename(entry)) &&
     path.basename(path.dirname(entry)) === "dist" && path.basename(path.dirname(path.dirname(entry))) === "ai-throne-runtime";
-  const packaged = executable && /^hikoo(?:\.exe)?$/i.test(path.basename(executable)) && entry === "--throne-service";
+  const packaged = executable && entry === "--throne-service" &&
+    (/^hikoo(?:\.exe)?$/i.test(path.basename(executable)) ||
+      (platform === "darwin" && /\/Contents\/Frameworks\/Hikoo Helper\.app\/Contents\/MacOS\/Hikoo Helper$/i.test(executable)));
   if (!executable || (!direct && !packaged)) throw new RecoveryRefused("无法确认进程入口属于 Hikoo 后台服务。", pid);
   const args = direct && rest[0] === "--throne-service" ? rest.slice(1) : rest;
   const [flag, directory, privateFlag, privateDirectory] = args;

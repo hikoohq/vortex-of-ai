@@ -265,6 +265,32 @@ test("macOS ps uses the complete final comm column for a spaced executable path"
   assert.throws(() => parseDarwinProcess(pid, row, executable.slice(0, 16) + "\n"), /无法从进程检查结果确认启动参数/);
 });
 
+test("macOS recovery recognizes spaced Helper paths with either daemon entry form", {
+  skip: process.platform === "win32",
+}, async t => {
+  const executable = "/Applications/Hikoo/Hikoo.app/Contents/Frameworks/Hikoo Helper.app/Contents/MacOS/Hikoo Helper";
+  const resources = "/Applications/Hikoo/Hikoo.app/Contents/Resources";
+  for (const entry of ["", resources + "/ai-throne-runtime/dist/service-entry.mjs "]) {
+    await t.test(entry ? "explicit script entry" : "packaged flag entry", async t => {
+      const { paths, options, events } = await fixture(t);
+      const commandLine = entry + "--throne-service --hikoo-home " + paths.home;
+      const row = " 4321 501 S   Tue Dec 15 10:02:03 2026 " + executable + " " + commandLine + "\n";
+      const snapshot = parseDarwinProcess(pid, row, executable + "\n");
+      assert.deepEqual(snapshot, { uid, startedAt: "Tue Dec 15 10:02:03 2026", executable, commandLine });
+      let alive = true;
+      const result = await recoverIncompatibleDaemon({
+        ...options, platform: "darwin", inspectProcess: async () => alive ? snapshot : undefined,
+        killProcess: (pid, signal) => {
+          options.killProcess!(pid, signal);
+          if (signal === "SIGTERM") alive = false;
+        },
+      });
+      assert.equal(result.status, "recovered", result.reason);
+      assert.deepEqual(events, ["stop managed", "SIGTERM"]);
+    });
+  }
+});
+
 test("macOS parses real ps output for the current process", { skip: process.platform !== "darwin" }, async t => {
   try {
     const snapshot = await inspectDaemonProcess("darwin", process.pid);

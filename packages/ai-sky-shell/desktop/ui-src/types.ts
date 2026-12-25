@@ -7,6 +7,7 @@ import {
   normalizeLegacyBookmarkPageId,
   normalizeScenarioRef,
   SHELL_BOOKMARK_PAGE_IDS,
+  type QuickSwitchShortcut,
   type SendShortcut,
   type ShellBookmarkPageId,
   type ShellFocusPayload,
@@ -16,7 +17,7 @@ import {
 } from "@hikoo-core/ai-law-contracts";
 import { tr } from "@hikoo-core/ai-weaver-ui";
 
-export type { SendShortcut, ShellBookmarkPageId, ShellFocusPayload, StartupLanding };
+export type { QuickSwitchShortcut, SendShortcut, ShellBookmarkPageId, ShellFocusPayload, StartupLanding };
 export type MainAppSection = ShellMainSection;
 
 export interface ToolEntry {
@@ -407,6 +408,14 @@ export function normalizeFocusPayload(raw: unknown): ShellFocusPayload | null {
     typeof input.firstTask === "string" && input.firstTask.trim() && input.firstTask.length <= 2000
       ? input.firstTask.trim()
       : undefined;
+  const quickSwitchIndex =
+    slot.pageId === "written-chat" &&
+    typeof input.quickSwitchIndex === "number" &&
+    Number.isInteger(input.quickSwitchIndex) &&
+    input.quickSwitchIndex >= 1 &&
+    input.quickSwitchIndex <= 9
+      ? input.quickSwitchIndex
+      : undefined;
   return {
     pageId: slot.pageId,
     ...(section ? { section } : {}),
@@ -423,6 +432,7 @@ export function normalizeFocusPayload(raw: unknown): ShellFocusPayload | null {
     ...(selectedHarnessId ? { selectedHarnessId } : {}),
     ...(cwd ? { cwd } : {}),
     ...(firstTask ? { firstTask } : {}),
+    ...(quickSwitchIndex !== undefined ? { quickSwitchIndex } : {}),
   };
 }
 

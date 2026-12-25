@@ -1,6 +1,6 @@
 import { spawn } from "node:child_process";
 import { setTimeout as delay } from "node:timers/promises";
-import { ensureMacLoginShellPath, redactLogText, hikooEnv } from "@hikoo-core/ai-tide-core";
+import { ensureMacLoginShellPath, redactLogText, hikooEnv, resolveMacMainAppExecPath } from "@hikoo-core/ai-tide-core";
 import { attachDaemonShutdown, resolveDaemonVersion, startThroneDaemon } from "./daemon.js";
 import { servicePaths } from "./local-security.js";
 import { configureProcessLogFile, defaultLogger, setProcessLogBatching } from "./plugin-logger.js";
@@ -47,7 +47,7 @@ if (daemon) {
   if (process.argv.includes("--throne-service")) {
     const env = { ...process.env };
     delete env.ELECTRON_RUN_AS_NODE;
-    const child = spawn(process.execPath, ["--background", "--hikoo-home", home], {
+    const child = spawn(resolveMacMainAppExecPath(), ["--background", "--hikoo-home", home], {
       detached: true, stdio: "ignore", windowsHide: true, env,
     });
     child.once("error", (error) => defaultLogger("daemon").warn("Failed to launch the background shell.", { error }));

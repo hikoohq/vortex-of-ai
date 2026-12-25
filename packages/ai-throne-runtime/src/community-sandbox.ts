@@ -6,6 +6,7 @@ import { homedir, tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { promisify } from "node:util";
 import { CHANNEL_PROVIDER_CAPABILITY, failedPrecondition, type PluginManifest } from "@hikoo-core/ai-law-contracts";
+import { resolveElectronNodeExecPath, resolveOuterMacAppBundlePath } from "@hikoo-core/ai-tide-core";
 
 const sandbox = "/usr/bin/sandbox-exec";
 const run = promisify(execFile);
@@ -20,11 +21,11 @@ const evaluationError = () => failedPrecondition("Community executable isolation
   { code: "COMMUNITY_SANDBOX_UNSUPPORTED" });
 
 let executable: Promise<{ path: string; libraries: string[] }> | undefined;
-function runtime() {
+export function resolveCommunityRuntime() {
   return executable ??= (async () => {
-    const path = await realpath(process.execPath);
-    const appIndex = path.indexOf(".app/Contents/");
-    if (process.versions.electron && appIndex >= 0) return { path, libraries: [path.slice(0, appIndex + ".app/Contents".length)] };
+    const path = await realpath(resolveElectronNodeExecPath());
+    const bundle = resolveOuterMacAppBundlePath(path);
+    if (process.versions.electron && bundle) return { path, libraries: [join(bundle, "Contents")] };
     const { stdout } = await run("/usr/bin/otool", ["-L", path], { timeout: 2_000 });
     const dependencies = [...stdout.matchAll(/^\s+(\/.+?)\s+\(compatibility/mg)].map(match => match[1])
       .filter(dependency => !dependency.startsWith("/System/") && !dependency.startsWith("/usr/lib/"));
@@ -38,7 +39,7 @@ function rule(mode: "literal" | "subpath", value: string) {
 }
 
 async function command(script: string[], scope: Omit<CommunityScope, "alive">, permission: boolean, approvedProgram?: string) {
-  const binary = await runtime();
+  const binary = await resolveCommunityRuntime();
   const system = ["/System", "/usr/lib", ...binary.libraries];
   const special = ["/dev/null", "/dev/random", "/dev/urandom", "/private/etc/localtime", binary.path];
   const ro = await Promise.all([...new Set([...scope.read, ...scope.write])].map(path => realpath(path)));

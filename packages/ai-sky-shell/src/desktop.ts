@@ -19,14 +19,18 @@ import { extractMacosAppBundlePath } from "./macos-app-location.js";
 import { PreferencesStore, validateWorkspaceDirectoryPatch } from "./preferences.js";
 import { prepareSkyProtocol } from "./protocol.js";
 import { invalidatePluginPages, type SkyThrone } from "./plugin-page.js";
-import { launchSkyShell, type LaunchSkyShellOptions, type SkyShellInstance } from "./shell.js";
+import {
+  createNativeNotifications, launchSkyShell, SECRETARY_REPLY_COMPLETED_EVENT, SECRETARY_REPLY_EVENT_OWNER,
+  type LaunchSkyShellOptions, type SkyShellInstance,
+} from "./shell.js";
+import { secretaryReplyNotice } from "./standalone-host-routing.js";
 import { compareSemver, installMacosDmgUpdate, isValidFullSemver, sweepMacosUpdateStaging, verifyMacosUpdateBundle } from "./update-service.js";
 import { logShell, watchAppProcesses } from "./watchdog.js";
 
 const execFileAsync = promisify(execFile);
 export const VERSION_HANDOFF_FLAG = "--hikoo-version-handoff";
 
-export interface SkyDesktopOptions extends Omit<LaunchSkyShellOptions, "preferences" | "userDataDir" | "hikooHome" | "avatarsDir" | "openTool" | "closeTool" | "emitMainEvent" | "navigateHost" | "focusHostTerminal" | "throne" | "installAndRestart" | "quitForInstaller"> {
+export interface SkyDesktopOptions extends Omit<LaunchSkyShellOptions, "preferences" | "userDataDir" | "hikooHome" | "avatarsDir" | "openTool" | "closeTool" | "emitMainEvent" | "navigateHost" | "focusHostTerminal" | "throne" | "desktopRoutesSecretaryReplies" | "installAndRestart" | "quitForInstaller"> {
   home?: string;
   /** Default standalone plugin ID opened instead of the main host window. */
   defaultTool?: string;
@@ -202,6 +206,30 @@ export async function launchSkyDesktop(options: SkyDesktopOptions): Promise<SkyD
   }
   const windows = new Map<string, Promise<SkyShellInstance>>();
   let mainWindow: SkyShellInstance | undefined;
+  const nativeNotifications = createNativeNotifications(electron.Notification);
+  const deliverSecretaryReply = (payload: unknown) => {
+    const pending = windows.get("app");
+    if (pending) {
+      const onWindowChanged = () => {
+        if (windows.get("app") !== pending) deliverSecretaryReply(payload);
+      };
+      void pending.then(view => {
+        if (windows.get("app") === pending && !view.window.isDestroyed())
+          view.emitEvent(SECRETARY_REPLY_COMPLETED_EVENT, payload, SECRETARY_REPLY_EVENT_OWNER);
+        else onWindowChanged();
+      }, onWindowChanged).catch(error => logShell("warn", "Could not deliver the secretary completion: " + String(error)));
+      return;
+    }
+    const prefs = preferences.get();
+    if (prefs.secretaryCompleteNotification === false) return;
+    const notice = secretaryReplyNotice(payload, prefs);
+    if (!notice) return;
+    const { title, body, navigate } = notice;
+    nativeNotifications.show({ title, body, silent: prefs.secretaryCompleteSound === false }, () => {
+      void open("app").then(view => view.dispatchNavigate(navigate))
+        .catch(error => logShell("warn", "Could not open the secretary conversation: " + String(error)));
+    });
+  };
   const emitWindowEvent = (id: string, topic: string, payload: unknown) => {
     void windows.get(id)?.then(view => view.emitEvent(topic, payload), () => {});
   };
@@ -222,7 +250,9 @@ export async function launchSkyDesktop(options: SkyDesktopOptions): Promise<SkyD
       }
     };
     const unsubscribe = throne.onEvent?.((topic, payload, owner) => {
-      if (topic === "throne.plugin.updated") {
+      if (topic === SECRETARY_REPLY_COMPLETED_EVENT) {
+        if (!options.defaultTool && owner === SECRETARY_REPLY_EVENT_OWNER) deliverSecretaryReply(payload);
+      } else if (topic === "throne.plugin.updated") {
         const id = (payload as { pluginId?: unknown } | undefined)?.pluginId;
         invalidatePluginPages(throne, isValidPluginId(id) ? id : undefined);
       } else if (topic === "throne.reconnected") {
@@ -265,7 +295,10 @@ export async function launchSkyDesktop(options: SkyDesktopOptions): Promise<SkyD
       await electron.shell.openExternal(url);
       return { opened: true, url };
     });
-    app.once("before-quit", () => { unsubscribe?.(); offGet?.(); offSet?.(); offTrash?.(); offReveal?.(); offFeedback?.(); offOpenExternal?.(); });
+    app.once("before-quit", () => {
+      unsubscribe?.(); offGet?.(); offSet?.(); offTrash?.(); offReveal?.(); offFeedback?.(); offOpenExternal?.();
+      nativeNotifications.dispose();
+    });
     await syncHostPreferences();
     return throne;
   });
@@ -347,6 +380,7 @@ export async function launchSkyDesktop(options: SkyDesktopOptions): Promise<SkyD
         entryUrl: "vortex://" + id + "/" };
     }
     return launch({ ...options, entry, throne, electron, preferences, userDataDir: dataDir, hikooHome: realHome, avatarsDir,
+      desktopRoutesSecretaryReplies: id === "app",
       getShellLogPath: () => shellLogPath,
       staticRootDir: id === "app" || id === "harness" ? options.staticRootDir : undefined,
       openTool: async (key) => { await open(toolId(key)); },

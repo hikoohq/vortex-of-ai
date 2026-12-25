@@ -7,7 +7,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import {
   failedPrecondition, supportsEmbeddedTerminal, unavailable, type ExternalTerminalAppId, type TerminalAppsResult, type TerminalOpenOptions,
 } from "@hikoo-core/ai-law-contracts";
-import { findPathExecutables, runProcess, spawnOwned } from "@hikoo-core/ai-tide-core";
+import { findPathExecutables, resolveElectronNodeExecPath, runProcess, spawnOwned } from "@hikoo-core/ai-tide-core";
 import { writeLauncher } from "./launchers.js";
 
 const terminals = [
@@ -121,7 +121,7 @@ const encodePowerShell = (script: string) => Buffer.from(script, "utf16le").toSt
 // Windows Terminal splits its argv into subcommands at unescaped semicolons.
 const wtArg = (value: string) => value.replaceAll(";", "\\;");
 
-export function buildWindowsExternalLaunch(app: WindowsTerminal, cwd: string, runner?: string, nodeExecPath = process.execPath) {
+export function buildWindowsExternalLaunch(app: WindowsTerminal, cwd: string, runner?: string, nodeExecPath = resolveElectronNodeExecPath()) {
   const runnerArgs = runner === undefined ? [] : [
     "-NoProfile", "-EncodedCommand",
     encodePowerShell("$env:ELECTRON_RUN_AS_NODE='1'\n& " + psQuote(nodeExecPath) + " " + psQuote(runner) + "\nexit $LASTEXITCODE"),

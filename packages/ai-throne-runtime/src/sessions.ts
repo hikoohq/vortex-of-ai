@@ -15,7 +15,7 @@ import { acquireWorkspaceArtifactLock, canonicalSandboxPath, collectProviderMode
   type GatewayProtocol, type GroupMember, type IdentityExtra, type Issue, type ProviderGateway, type Resource,
   type SessionRecord, type SessionRoute } from "@hikoo-core/ai-scroll-spec";
 import type { SessionPlan } from "@hikoo-core/ai-chase-runtime";
-import { isPathWithin, redactLogText, unpackedPath } from "@hikoo-core/ai-tide-core";
+import { isPathWithin, redactLogText, resolveElectronNodeExecPath, unpackedPath } from "@hikoo-core/ai-tide-core";
 import { checkNativeSessionId } from "@hikoo-core/ai-tide-core/adapter";
 import { accountLoginRequired, existingAccountDir } from "./harness-accounts.js";
 import { prepareHarnessEgress, type HarnessEgress } from "./harness-egress.js";
@@ -891,7 +891,7 @@ export class SessionPlanner {
             scope, workspaceId: input.member?.registration.id ?? "", memberId: input.member?.member.id ?? "",
             recordId, ownerPluginId, hostMcpName: input.hostMcp,
           }, input.member?.root);
-          mcpServers.push({ name: input.hostMcp, transport: "stdio", command: process.execPath,
+          mcpServers.push({ name: input.hostMcp, transport: "stdio", command: resolveElectronNodeExecPath(),
             args: [unpackedPath(fileURLToPath(new URL("./host-mcp.mjs", import.meta.url)))],
             env: { ELECTRON_RUN_AS_NODE: "1", HIKOO_MEMBER_KEY_FILE: key.file,
               HIKOO_HOST_MCP_NAME: input.hostMcp,

@@ -10,7 +10,9 @@ import {
   type PluginManifest,
   type RpcHandler,
 } from "@hikoo-core/ai-law-contracts";
-import { buildIsolatedEnv, JsonRpcPeer, LineTransport, redactLogText, runProcess, spawnOwned, stopOwned, unpackedPath } from "@hikoo-core/ai-tide-core";
+import {
+  buildIsolatedEnv, JsonRpcPeer, LineTransport, redactLogText, resolveElectronNodeExecPath, runProcess, spawnOwned, stopOwned, unpackedPath,
+} from "@hikoo-core/ai-tide-core";
 import { communityCli, communityWorker, needsCommunitySandbox, type CommunityScope } from "./community-sandbox.js";
 import { fetchCommunity } from "./community-egress.js";
 import { flushProcessLog, withRpcInternalLogging } from "./plugin-logger.js";
@@ -60,7 +62,7 @@ export async function spawnProcessPlugin(
   const nativeKeys = options.manifest.kind === "harness-adapter" ? nativeDirectoryKeys.get(options.manifest.id) ?? [] : [];
   if (needsCommunitySandbox(options.manifest) && !options.community) throw forbidden("The community plugin has no approved isolation policy.");
   const isolated = options.community && await communityWorker(worker, options.community);
-  const child: ChildProcess = await spawnOwned(isolated ? isolated.command : process.execPath, isolated ? isolated.args : [worker], {
+  const child: ChildProcess = await spawnOwned(isolated?.command ?? resolveElectronNodeExecPath(), isolated?.args ?? [worker], {
     cwd: options.baseDir,
     env: options.community ? { ELECTRON_RUN_AS_NODE: "1", OPENSSL_CONF: "/dev/null", HOME: options.context.dataDir, TMPDIR: options.context.cacheDir }
       : buildIsolatedEnv(process.env, {

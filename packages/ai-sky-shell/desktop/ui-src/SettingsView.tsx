@@ -10,7 +10,7 @@ import {
   type ShellBookmarkPageId,
   type UiPreferences,
 } from "@hikoo-core/ai-law-contracts";
-import { tr } from "@hikoo-core/ai-weaver-ui";
+import { sound, tr } from "@hikoo-core/ai-weaver-ui";
 import {
   ActionableErrorNotice,
   AdvancedSection,
@@ -42,6 +42,7 @@ import {
   type PaperTabItem,
 } from "@hikoo-core/ai-weaver-ui/react";
 import {
+  type QuickSwitchShortcut,
   type SendShortcut,
   type StartupLanding,
 } from "./types.js";
@@ -268,12 +269,22 @@ function GeneralSettingsTab({
   evaluationEnabled: boolean;
 }) {
   useUiLocale();
+  const bridge = useUiBridge();
   const { preferences, setPreferences } = useUiPreferences();
   const wsDirDraft = useDefaultWorkspacesDirDraft();
+  const isMac = bridge?.platform
+    ? bridge.platform === "darwin"
+    : typeof navigator !== "undefined" && /Mac|iPhone|iPad/i.test(navigator.platform || navigator.userAgent);
 
   const startupLanding: StartupLanding = preferences.startupLanding ?? "catalog";
   const sendShortcut: SendShortcut = preferences.sendShortcut ?? "enter";
+  const rawQuickSwitch: QuickSwitchShortcut = preferences.quickSwitchShortcut ?? "default";
+  const quickSwitchShortcut: QuickSwitchShortcut = !isMac && rawQuickSwitch === "ctrl" ? "default" : rawQuickSwitch;
   const busySendMode: BusySendMode = preferences.busySendMode ?? "queue";
+  const secretaryCompleteSound = preferences.secretaryCompleteSound !== false;
+  const secretaryCompleteNotification = preferences.secretaryCompleteNotification !== false;
+  const secretaryNotifyOnlyWhenUnfocused = preferences.secretaryNotifyOnlyWhenUnfocused !== false;
+  const secretaryNotifySkipAutoPatrol = preferences.secretaryNotifySkipAutoPatrol !== false;
   const savedChatImageLimit = clampChatImageLimit(preferences.chatImageLimit);
   const [optimisticLimit, setOptimisticLimit] = useState(savedChatImageLimit);
   const [editingLimit, setEditingLimit] = useState<string | null>(null);
@@ -418,6 +429,78 @@ function GeneralSettingsTab({
           </fieldset>
         </div>
 
+        <div className="paper-settings-row" data-setting-row="quickSwitchShortcut">
+          <h2>{tr("sky.settings.quickSwitchTitle", "会话快速切换快捷键")}</h2>
+          <fieldset className="paper-settings-options-inline">
+            <label>
+              <input
+                type="radio"
+                name="hikoo-quick-switch-shortcut"
+                value="default"
+                checked={quickSwitchShortcut === "default"}
+                onChange={() => updatePref({ quickSwitchShortcut: "default" })}
+              />
+              <span>
+                <strong>
+                  {isMac
+                    ? tr("sky.settings.quickSwitchMacDefault", "⌘ Command + 1~9（默认）")
+                    : tr("sky.settings.quickSwitchOtherDefault", "Ctrl + 1~9（默认）")}
+                </strong>
+              </span>
+            </label>
+            <label>
+              <input
+                type="radio"
+                name="hikoo-quick-switch-shortcut"
+                value="alt"
+                checked={quickSwitchShortcut === "alt"}
+                onChange={() => updatePref({ quickSwitchShortcut: "alt" })}
+              />
+              <span>
+                <strong>
+                  {isMac
+                    ? tr("sky.settings.quickSwitchMacAlt", "⌥ Option + 1~9")
+                    : tr("sky.settings.quickSwitchOtherAlt", "Alt + 1~9")}
+                </strong>
+              </span>
+            </label>
+            {isMac && (
+              <label>
+                <input
+                  type="radio"
+                  name="hikoo-quick-switch-shortcut"
+                  value="ctrl"
+                  checked={quickSwitchShortcut === "ctrl"}
+                  onChange={() => updatePref({ quickSwitchShortcut: "ctrl" })}
+                />
+                <span>
+                  <strong>{tr("sky.settings.quickSwitchMacCtrl", "⌃ Control + 1~9")}</strong>
+                </span>
+              </label>
+            )}
+            <label>
+              <input
+                type="radio"
+                name="hikoo-quick-switch-shortcut"
+                value="off"
+                checked={quickSwitchShortcut === "off"}
+                onChange={() => updatePref({ quickSwitchShortcut: "off" })}
+              />
+              <span>
+                <strong>{tr("sky.settings.quickSwitchOff", "关闭")}</strong>
+              </span>
+            </label>
+            {isMac && quickSwitchShortcut === "ctrl" && (
+              <p className="paper-settings-status" data-quick-switch-ctrl-hint="true">
+                {tr(
+                  "sky.settings.quickSwitchMacCtrlHint",
+                  "若系统开启了「控制+数字切换桌面空间」，需先在系统设置取消占用。",
+                )}
+              </p>
+            )}
+          </fieldset>
+        </div>
+
         <div className="paper-settings-row" data-setting-row="busySendMode">
           <div className="paper-settings-heading-row">
             <h2>{tr("sky.settings.busySendTitle", "对方忙碌时发送方式")}</h2>
@@ -464,6 +547,66 @@ function GeneralSettingsTab({
               />
               <span>
                 <strong>{tr("sky.settings.busySendInterrupt", "打断当前回合并立即发送")}</strong>
+              </span>
+            </label>
+          </fieldset>
+        </div>
+
+        <div className="paper-settings-row" data-setting-row="secretaryNotify">
+          <h2>{tr("sky.settings.secretaryNotifyTitle", "秘书完成提醒")}</h2>
+          <fieldset>
+            <div className="sky-notify-sound-row">
+              <label>
+                <input
+                  type="checkbox"
+                  data-setting-toggle="secretaryCompleteSound"
+                  checked={secretaryCompleteSound}
+                  onChange={(e) => updatePref({ secretaryCompleteSound: e.target.checked })}
+                />
+                <span>
+                  <strong>{tr("sky.settings.secretaryNotifySound", "回复完成提示音")}</strong>
+                </span>
+              </label>
+              <Button
+                size="small"
+                variant="quiet"
+                data-action="preview-secretary-chime"
+                onClick={() => sound.preview("chime")}
+              >
+                {tr("sky.settings.secretaryNotifyPreview", "试听")}
+              </Button>
+            </div>
+            <label>
+              <input
+                type="checkbox"
+                data-setting-toggle="secretaryCompleteNotification"
+                checked={secretaryCompleteNotification}
+                onChange={(e) => updatePref({ secretaryCompleteNotification: e.target.checked })}
+              />
+              <span>
+                <strong>{tr("sky.settings.secretaryNotifySystem", "回复完成系统通知")}</strong>
+              </span>
+            </label>
+            <label>
+              <input
+                type="checkbox"
+                data-setting-toggle="secretaryNotifyOnlyWhenUnfocused"
+                checked={secretaryNotifyOnlyWhenUnfocused}
+                onChange={(e) => updatePref({ secretaryNotifyOnlyWhenUnfocused: e.target.checked })}
+              />
+              <span>
+                <strong>{tr("sky.settings.secretaryNotifyUnfocused", "查看当前秘书对话时不提醒")}</strong>
+              </span>
+            </label>
+            <label>
+              <input
+                type="checkbox"
+                data-setting-toggle="secretaryNotifySkipAutoPatrol"
+                checked={secretaryNotifySkipAutoPatrol}
+                onChange={(e) => updatePref({ secretaryNotifySkipAutoPatrol: e.target.checked })}
+              />
+              <span>
+                <strong>{tr("sky.settings.secretaryNotifySkipPatrol", "跳过后台自动巡检正常回执")}</strong>
               </span>
             </label>
           </fieldset>

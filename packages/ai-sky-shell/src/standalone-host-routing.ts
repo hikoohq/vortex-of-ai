@@ -1,6 +1,6 @@
 import {
   invalidArgument, isOfficialPluginId, isValidHikooId, normalizeLegacyBookmarkPageId, normalizeScenarioRef,
-  SHELL_BOOKMARK_PAGE_IDS, type RpcCallContext, type ShellFocusPayload, type ShellMainSection,
+  SHELL_BOOKMARK_PAGE_IDS, type RpcCallContext, type ShellFocusPayload, type ShellMainSection, type UiPreferences,
 } from "@hikoo-core/ai-law-contracts";
 
 const MAIN_SECTIONS = new Set(["chat", "secretary", "groups", "templates", "historian", "usage"]);
@@ -17,7 +17,7 @@ export function mainSectionPayload(params: Record<string, unknown>) {
 }
 
 export function normalizeNavigatePayload(params: Record<string, unknown>, legacyEvaluationRoute = false): ShellFocusPayload {
-  const { pageId, section, tab, returnPageId, selectedHarnessId, cwd } = params;
+  const { pageId, section, tab, returnPageId, selectedHarnessId, cwd, quickSwitchIndex } = params;
   if (section !== undefined && (typeof section !== "string" || !MAIN_SECTIONS.has(section)))
     throw invalidArgument("Invalid main section.");
   const legacyMarketEvaluation = pageId === "market" &&
@@ -39,6 +39,13 @@ export function normalizeNavigatePayload(params: Record<string, unknown>, legacy
   if (pageId !== undefined && section !== undefined && page !== "written-" + section) throw invalidArgument("pageId does not match section.");
   const payload: ShellFocusPayload = { pageId: page };
   if (page.startsWith("written-")) payload.section = page.slice("written-".length) as ShellMainSection;
+  if (quickSwitchIndex !== undefined) {
+    if (page !== "written-chat" || typeof quickSwitchIndex !== "number" ||
+        !Number.isInteger(quickSwitchIndex) || quickSwitchIndex < 1 || quickSwitchIndex > 9) {
+      throw invalidArgument("quickSwitchIndex must be a digit from 1 to 9 in the chat view.");
+    }
+    payload.quickSwitchIndex = quickSwitchIndex;
+  }
   for (const key of [
     "workspaceId",
     "secretaryId",
@@ -107,12 +114,58 @@ export function pluginHostRoute(
   { inMainShell, popOutWithHost, canReadIdentityReferences }: {
     inMainShell: boolean; popOutWithHost: boolean; canReadIdentityReferences: boolean;
   },
-): "navigate" | "focus" | "identityReferences" | undefined {
+): "navigate" | "focus" | "identityReferences" | "shell.windowFocusState" | "shell.nativeNotify" | undefined {
   if (!isOfficialPluginId(pluginId)) return;
+  if (method === "shell.windowFocusState" || method === "shell.nativeNotify") {
+    if (inMainShell && windowKind === "embedded" && pluginId === "hikoo.as-ai-has-written") return method;
+    return;
+  }
   if (!(inMainShell && windowKind === "embedded") && !(popOutWithHost && windowKind === "standalone")) return;
   if (method === "shell.navigate") return "navigate";
   if (method === "shell.focusTerminal") return "focus";
   if (method === "shell.identityReferences" && canReadIdentityReferences) return "identityReferences";
+}
+
+export function nativeNotificationPayload(params: Record<string, unknown>) {
+  const line = (key: "title" | "body", max: number) => {
+    const value = params[key];
+    if (typeof value !== "string" || value.length > max || !value.trim() || UNSAFE_NAVIGATION_LINE.test(value))
+      throw invalidArgument(key + " must be a non-empty single line of at most " + max + " characters.");
+    return value.trim();
+  };
+  const title = line("title", 80);
+  const body = line("body", 120);
+  const target = params.navigate;
+  let navigate: ShellFocusPayload | undefined;
+  if (target !== undefined) {
+    if (!target || typeof target !== "object" || Array.isArray(target)) throw invalidArgument("Invalid notification navigation.");
+    const { pageId, secretaryId } = normalizeNavigatePayload(target as Record<string, unknown>);
+    if (pageId !== "written-chat" || !isValidHikooId(secretaryId))
+      throw invalidArgument("Notification navigation requires a secretary in the chat view.");
+    navigate = { pageId, section: "chat", secretaryId };
+  }
+  return { title, body, navigate };
+}
+
+export function secretaryReplyNotice(payload: unknown, prefs: UiPreferences) {
+  const reply = payload as {
+    secretaryId?: unknown; secretaryName?: unknown; text?: unknown; autoPatrolRoutine?: unknown;
+  } | undefined;
+  if (!isValidHikooId(reply?.secretaryId)) return;
+  if (prefs.secretaryNotifySkipAutoPatrol !== false && reply.autoPatrolRoutine === true) return;
+  const chinese = prefs.locale.startsWith("zh");
+  const title = typeof reply.secretaryName === "string"
+    ? reply.secretaryName.replace(/[\s\p{Cc}]+/gu, " ").trim().slice(0, 80) : "";
+  const text = typeof reply.text === "string" ? reply.text : "";
+  const body = text.replace(/(```|~~~)[\s\S]*?\1/gu, "").split(/\r?\n/u)
+    .map(line => line.replace(/!?\[([^\]]*)\]\([^)]*\)/gu, "$1")
+      .replace(/^[\s>#-]+|[`*_~]/gu, "").replace(/[\s\p{Cc}]+/gu, " ").trim())
+    .find(Boolean)?.slice(0, 100);
+  return {
+    title: title || (chinese ? "秘书" : "Secretary"),
+    body: body || (chinese ? "[图片/附件回复]" : "[Image or attachment reply]"),
+    navigate: { pageId: "written-chat", section: "chat", secretaryId: reply.secretaryId } as const,
+  };
 }
 
 export function terminalFocusId(value: unknown): string | undefined {

@@ -38,6 +38,7 @@ import {
 import { createActivityWatchdog, DEFAULT_ACTIVITY_IDLE_TIMEOUT_MS } from "./activity-watchdog.js";
 import { cachedFileSize, pageHistory } from "./history.js";
 import { JsonRpcPeer } from "./json-rpc.js";
+import { resolveElectronNodeExecPath, resolveMacMainAppExecPath } from "./macos-bundle.js";
 import {
   buildSessionMetrics,
   extractAcpPromptUsage,
@@ -166,7 +167,7 @@ const AUTH_ERROR_PATTERN = /\b(?:authentication required|not logged in|unauthori
 const MCP_STDIO_WRAPPER = [
   'const { spawn } = require("node:child_process");',
   'const fs = require("node:fs");',
-  'const [cwd, keysJson, rawCmd, ...args] = process.argv.slice(1);',
+  'const [cwd, keysJson, electronNode, rawCmd, ...args] = process.argv.slice(1);',
   'const ownKeys = JSON.parse(keysJson || "[]");',
   'if (!cwd || !rawCmd || !Array.isArray(ownKeys)) process.exit(2);',
   'const allow = /^(PATH|PATHEXT|SystemRoot|WINDIR|COMSPEC|SHELL|LANG|LC_[A-Z_]+|TZ|SSL_CERT_FILE|SSL_CERT_DIR|NODE_EXTRA_CA_CERTS|(?:HTTPS?|ALL|NO)_PROXY|HOME|USERPROFILE|XDG_(?:CONFIG|DATA|STATE|CACHE)_HOME|TMPDIR|TEMP|TMP)$/i;',
@@ -178,7 +179,7 @@ const MCP_STDIO_WRAPPER = [
   '  const exe = cmd.replace(/\\.(?:cmd|bat)$/i, ".exe");',
   '  if (fs.existsSync(exe)) cmd = exe;',
   '}',
-  'if (cmd === process.execPath && process.versions.electron) env.ELECTRON_RUN_AS_NODE = "1";',
+  'if (electronNode === "1" || (cmd === process.execPath && process.versions.electron)) env.ELECTRON_RUN_AS_NODE = "1";',
   'let child;',
   'if (process.platform === "win32" && /\\.(?:cmd|bat)$/i.test(cmd)) {',
   '  if ([cmd, ...args].some(a => /[\\r\\n]/.test(a))) process.exit(2);',
@@ -416,6 +417,8 @@ export async function buildAcpMcpServers(
   if (!mcpServers?.length) return [];
   const mcpCaps = asRecord(options.agentCapabilities?.mcpCapabilities);
   const sessionCwd = options.cwd ? resolve(options.cwd) : undefined;
+  const nodeExecPath = resolveElectronNodeExecPath(), mainExecPath = resolveMacMainAppExecPath();
+  const electron = Boolean(process.versions.electron) || nodeExecPath !== mainExecPath;
   const result: AcpMcpServer[] = [];
 
   for (const server of mcpServers) {
@@ -440,13 +443,15 @@ export async function buildAcpMcpServers(
       }
       const ownKeys = envEntries.map((entry) => entry.name);
       const effectiveCwd = server.cwd ? resolve(server.cwd) : (sessionCwd ?? process.cwd());
-      if (process.versions.electron && !envEntries.some((entry) => entry.name === "ELECTRON_RUN_AS_NODE")) {
+      const electronNode = electron && (command === nodeExecPath || command === process.execPath || command === mainExecPath);
+      if (electronNode) command = nodeExecPath;
+      if (electron && !envEntries.some((entry) => entry.name === "ELECTRON_RUN_AS_NODE")) {
         envEntries.push({ name: "ELECTRON_RUN_AS_NODE", value: "1" });
       }
       result.push({
         name: server.name,
-        command: process.execPath,
-        args: ["-e", MCP_STDIO_WRAPPER, "--", effectiveCwd, JSON.stringify(ownKeys), command, ...(server.args ?? [])],
+        command: nodeExecPath,
+        args: ["-e", MCP_STDIO_WRAPPER, "--", effectiveCwd, JSON.stringify(ownKeys), electronNode ? "1" : "", command, ...(server.args ?? [])],
         env: envEntries,
       });
     } else if (server.transport === "http" || server.transport === "sse") {

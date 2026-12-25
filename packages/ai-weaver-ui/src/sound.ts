@@ -2,11 +2,16 @@ import { isBrowser } from "./html.js";
 
 export type StudySoundCue = "knock" | "stamp" | "thud" | "chime";
 
+export interface SoundPlayOptions {
+  /** Override the global `sound` preference for dedicated notification cues (e.g. secretary completion chime). */
+  enabled?: boolean;
+}
+
 export interface SoundController {
   enabled(): boolean;
   set(next: boolean): boolean;
-  /** Async / event-driven playback: requires enabled=true and an already running AudioContext (M4-5). */
-  play(cue: StudySoundCue): void;
+  /** Async / event-driven playback: requires enabled=true (or opts.enabled=true) and a running AudioContext (M4-5). */
+  play(cue: StudySoundCue, opts?: SoundPlayOptions): void;
   /** User-gesture preview for Settings: plays even when the sound toggle is currently off. */
   preview(cue: StudySoundCue): void;
   subscribe(listener: (enabled: boolean) => void): () => void;
@@ -100,6 +105,8 @@ function synthesizeCue(ctx: AudioContext, cue: StudySoundCue): void {
 export function createSoundController(initial = false): SoundController {
   let isEnabled = Boolean(initial);
   let ctx: AudioContext | null = null;
+  let destroyed = false;
+  const pendingResumeTimers = new Set<ReturnType<typeof setTimeout>>();
   const listeners = new Set<(enabled: boolean) => void>();
 
   function syncDom(): void {
@@ -143,13 +150,43 @@ export function createSoundController(initial = false): SoundController {
     return isEnabled;
   }
 
-  function play(cue: StudySoundCue): void {
-    if (!isEnabled) return;
+  function play(cue: StudySoundCue, opts?: SoundPlayOptions): void {
+    const explicitEnable = opts?.enabled !== undefined;
+    const allowed = explicitEnable ? Boolean(opts.enabled) : isEnabled;
+    if (!allowed || destroyed) return;
     const audio = ensureContext();
     if (!audio) return;
     // M4-5: never queue oscillators into a suspended AudioContext (prevents delayed burst on first click).
     if (audio.state !== "running") {
-      void audio.resume().catch(() => undefined);
+      if (explicitEnable) {
+        let expired = false;
+        const timer = setTimeout(() => {
+          expired = true;
+          pendingResumeTimers.delete(timer);
+        }, 250);
+        if (typeof timer === "object" && timer !== null && "unref" in timer && typeof timer.unref === "function") {
+          timer.unref();
+        }
+        pendingResumeTimers.add(timer);
+        void audio
+          .resume()
+          .then(() => {
+            clearTimeout(timer);
+            pendingResumeTimers.delete(timer);
+            if (expired || destroyed || audio.state !== "running") return;
+            try {
+              synthesizeCue(audio, cue);
+            } catch {
+              // Audio playback must stay best-effort and silent on error.
+            }
+          })
+          .catch(() => {
+            clearTimeout(timer);
+            pendingResumeTimers.delete(timer);
+          });
+      } else {
+        void audio.resume().catch(() => undefined);
+      }
       return;
     }
     try {
@@ -189,6 +226,9 @@ export function createSoundController(initial = false): SoundController {
       return () => listeners.delete(listener);
     },
     destroy() {
+      destroyed = true;
+      for (const timer of pendingResumeTimers) clearTimeout(timer);
+      pendingResumeTimers.clear();
       listeners.clear();
       if (ctx && ctx.state !== "closed") {
         void ctx.close().catch(() => undefined);

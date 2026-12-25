@@ -1,4 +1,5 @@
 export * from "./process.js";
+export { resolveElectronNodeExecPath, resolveMacMainAppExecPath, resolveOuterMacAppBundlePath } from "./macos-bundle.js";
 export * from "./transport.js";
 export * from "./json-rpc.js";
 export {

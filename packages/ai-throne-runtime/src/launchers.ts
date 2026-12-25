@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { chmod, mkdir, mkdtemp, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { browserPath } from "@hikoo-core/ai-scroll-spec";
-import { runProcess, spawnOwned, type ProcessResult } from "@hikoo-core/ai-tide-core";
+import { resolveElectronNodeExecPath, runProcess, spawnOwned, type ProcessResult } from "@hikoo-core/ai-tide-core";
 
 const browsers = [
   { id: "com.google.Chrome", profile: "chrome", name: "Google Chrome" },
@@ -66,8 +66,9 @@ export async function writeLauncher(privateRoot: string, body: string, platform 
     return file;
   }
   const file = join(dir, randomUUID() + ".command");
+  const executable = resolveElectronNodeExecPath(process.execPath, { platform });
   if (platform === "linux") {
-    const command = [process.execPath, "--input-type=commonjs", "--eval", body, file].map(shellQuote).join(" ");
+    const command = [executable, "--input-type=commonjs", "--eval", body, file].map(shellQuote).join(" ");
     await writeFile(file, `#!/bin/sh\nELECTRON_RUN_AS_NODE=1 exec ${command} "$@"\n`, { mode: 0o700, flag: "wx" });
     return file;
   }
@@ -75,7 +76,7 @@ export async function writeLauncher(privateRoot: string, body: string, platform 
 ObjC.import('Foundation'); ObjC.import('stdlib');
 function run(argv) {
   var task = $.NSTask.alloc.init;
-  task.executableURL = $.NSURL.fileURLWithPath(${JSON.stringify(process.execPath)});
+  task.executableURL = $.NSURL.fileURLWithPath(${JSON.stringify(executable)});
   task.arguments = ['--input-type=commonjs', '--eval', ${JSON.stringify(body)}, ${JSON.stringify(file)}].concat(argv);
   var environment = $.NSProcessInfo.processInfo.environment.mutableCopy;
   environment.setObjectForKey('1', 'ELECTRON_RUN_AS_NODE');

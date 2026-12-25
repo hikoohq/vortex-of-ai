@@ -9,6 +9,8 @@ import {
   CHANNEL_PROVIDER_CAPABILITY,
   EVALUATION_CAPABILITY,
   MARKET_CAPABILITY,
+  MARKET_CATALOG_REFRESHED_EVENT,
+  MARKET_PLUGIN_ID,
   PLATFORM_ACCOUNT_CHANGED_EVENT,
   PLATFORM_CONTRIBUTION_AUTH_CHANGED_EVENT,
   forbidden,
@@ -217,6 +219,11 @@ export async function startThroneDaemon(
       return status?.accounts?.every(account => account.enabled !== true && (!account.state || account.state === "stopped")) ?? false;
     },
     publishEvent: (topic, payload, owner) => {
+      if (topic === MARKET_CATALOG_REFRESHED_EVENT) {
+        if (owner === callerKey({ callerKind: "plugin", callerId: MARKET_PLUGIN_ID }) &&
+            authorityRef?.hasPrivilege(MARKET_PLUGIN_ID, "market")) emit(topic, payload);
+        return;
+      }
       if (owner || topic === HARNESS_ACCOUNTS_CHANGED_EVENT || topic === GATEWAY_AUTH_CHANGED_EVENT ||
           isOfficialEvent(topic) || topic === HOST_MCP_STALE_EVENT || topic === "throne.registry.changed" ||
           topic === "throne.community.revoked")

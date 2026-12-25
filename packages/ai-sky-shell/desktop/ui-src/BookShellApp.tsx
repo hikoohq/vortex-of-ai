@@ -27,6 +27,7 @@ import {
   cancelAllDissolves,
   createBook,
   initPaperScroll,
+  sound,
   theme,
   tr,
   type BookCapabilityDescriptor,
@@ -645,6 +646,13 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
 
   useUiEvent<NotificationCenterSnapshot>(NOTIFICATIONS_CHANGED_EVENT, (payload) => {
     if (typeof payload?.unreadCount === "number") setNotificationUnreadCount(payload.unreadCount);
+  });
+
+  useUiEvent<{ cue?: unknown }>("shell.sound.cue", (payload) => {
+    const cue = payload?.cue;
+    if (cue === "knock" || cue === "stamp" || cue === "thud" || cue === "chime") {
+      sound.play(cue, { enabled: true });
+    }
   });
 
   useUiEvent<TerminalOpenedEvent>("terminal.opened", (payload) => {

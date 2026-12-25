@@ -84,7 +84,8 @@ export const PRIVILEGED_CAPABILITIES: Readonly<Record<string, OfficialPrivilege>
 };
 export const isMarketBrowseMethod = (method: unknown) =>
   method === "market.list" || method === "market.preview" || method === "market.install";
-export const isMarketScopedMethod = (method: unknown) => isMarketBrowseMethod(method) || method === "market.uninstall";
+export const isMarketScopedMethod = (method: unknown) =>
+  isMarketBrowseMethod(method) || method === "market.uninstall" || method === "market.adopted.list";
 
 export function isMarketCaller(caller: RpcCallContext): boolean {
   const market = caller.marketCaller;

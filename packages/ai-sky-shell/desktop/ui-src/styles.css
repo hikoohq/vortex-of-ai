@@ -967,6 +967,12 @@ body {
   gap: 8px;
   padding-top: 2px;
 }
+.sky-notify-sound-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 12px;
+}
 .sky-limit-control {
   display: flex;
   flex-wrap: wrap;

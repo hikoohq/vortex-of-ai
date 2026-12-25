@@ -113,6 +113,25 @@ test("sound controller defaults off, drops async cues on suspended ctx (M4-5), a
     assert.equal(state, "running");
     ctrl.play("stamp");
     assert.ok(oscillators > 1);
+
+    // Item 7: dedicated cue override plays chime even when global preferences.sound is false,
+    // and respects explicit enabled: false without leaking delayed bursts.
+    ctrl.set(false);
+    await new Promise((r) => setImmediate(r));
+    assert.equal(state, "suspended");
+    const beforeOverride = oscillators;
+    ctrl.play("chime", { enabled: false });
+    await new Promise((r) => setImmediate(r));
+    assert.equal(oscillators, beforeOverride, "explicit enabled=false must remain silent");
+
+    ctrl.play("chime", { enabled: true });
+    await new Promise((r) => setImmediate(r));
+    assert.equal(state, "running");
+    assert.ok(oscillators > beforeOverride, "explicit enabled=true must play chime even while global sound is off");
+
+    const afterChime = oscillators;
+    ctrl.play("knock");
+    assert.equal(oscillators, afterChime, "standard global cue must stay silent while global sound is off");
     ctrl.destroy();
   } finally {
     if (prevWin === undefined) delete (globalThis as Record<string, unknown>).window;

@@ -30,6 +30,7 @@ import {
   isVortexError,
   notFound,
   notSupported,
+  resolveQuickSwitchModifier,
   SHELL_BOOKMARK_PAGE_IDS,
   type MarketPage,
   type OfficialPrivilege,
@@ -90,8 +91,8 @@ import { PreviewViewManager } from "./preview-view-manager.js";
 import { prepareSkyProtocol, registerStaticProtocol, type StaticProtocolRegistry } from "./protocol.js";
 import type { QuickFeedbackOverlayState } from "./quick-feedback-contract.js";
 import {
-  identityReferenceTarget, mainSectionPayload, normalizeNavigatePayload as parseNavigatePayload,
-  pluginHostRoute, terminalFocusId,
+  identityReferenceTarget, mainSectionPayload, nativeNotificationPayload, normalizeNavigatePayload as parseNavigatePayload,
+  pluginHostRoute, secretaryReplyNotice, terminalFocusId,
 } from "./standalone-host-routing.js";
 import { terminalEventAudience } from "./terminal-events.js";
 import { DesktopUpdatePoller, UPDATE_POLL_INTERVAL_MS, type UpdatePollerClock } from "./update-poller.js";
@@ -102,7 +103,10 @@ import { forwardConsole, logShell, watchHostWindow } from "./watchdog.js";
 const ALLOWED_EXTERNAL_PROTOCOLS = new Set(["http:", "https:", "mailto:"]);
 const WRITTEN_VIEW_ID = "plugin-hikoo-as-ai-has-written";
 const GROUPS_PLUGIN_ID = "hikoo.as-ai-has-written";
+export const SECRETARY_REPLY_COMPLETED_EVENT = GROUPS_PLUGIN_ID + ".secretary.replyCompleted";
+export const SECRETARY_REPLY_EVENT_OWNER = callerKey({ callerKind: "plugin", callerId: GROUPS_PLUGIN_ID });
 const RECONNECT_STAGGER_MS = 400;
+const MAX_NATIVE_NOTIFICATIONS = 16;
 const MARKET_BOOKMARKS = [
   { page: "skill", type: "skill", prefix: "skills/" },
   { page: "mcp", type: "mcp", prefix: "mcps/" },
@@ -113,6 +117,12 @@ const MARKET_BOOKMARKS = [
   { page: "harness", type: "harness_adapter", prefix: "harness-adapters/" },
   { page: "identity", type: "identity_template", prefix: "identity-templates/" },
 ] as const;
+const ADOPTED_MARKET_PAGES = new Map<string, MarketPage>([
+  ["written-templates", "templates"],
+  ["written-secretary", "secretary"],
+  ["plugin-hikoo-gate-of-ai", "gate"],
+  ["plugin-hikoo-path-of-ai", "identity"],
+]);
 const PLUGIN_CHANGE_ACTIONS = new Set(["install", "installBundled", "rollback", "setEnabled", "uninstall"]);
 const CLOSED_OVERLAY_STATE: Readonly<ShellOverlayState> = Object.freeze({
   notificationOpen: false,
@@ -195,6 +205,8 @@ export interface LaunchSkyShellOptions {
   preloadPath?: string;
   /** Optional ThroneRuntime to automatically route scoped plugin/host calls and events. */
   throne?: SkyThrone;
+  /** Desktop routes completions to the main window even while it is opening. */
+  desktopRoutesSecretaryReplies?: boolean;
   evaluationMode?: EvaluationFeatureMode;
   preferences?: PreferencesStore;
   openTool?: (pluginId: string) => Promise<void>;
@@ -305,6 +317,39 @@ export function canMainWindowReceiveEvent(
   if (!ownerCallerId) return !platformAccount;
   if (!standalone && platformAccount) return true;
   return ownerCallerId === callerKey(pluginId ? { callerKind: "plugin", callerId: pluginId } : { callerKind: "host", callerId: "host" });
+}
+
+export function createNativeNotifications(NativeNotification: typeof Electron.Notification | undefined) {
+  const active = new Set<Electron.Notification>();
+  let disposed = false;
+  const close = (notification: Electron.Notification) => {
+    active.delete(notification);
+    try { notification.close(); } catch {}
+  };
+  return {
+    show(options: Electron.NotificationConstructorOptions, onClick: () => void) {
+      let notification: Electron.Notification | undefined;
+      try {
+        if (disposed || !NativeNotification?.isSupported()) return false;
+        const live = notification = new NativeNotification(options);
+        live.once("close", () => active.delete(live));
+        live.once("failed", () => active.delete(live));
+        live.once("click", () => { if (active.delete(live)) onClick(); });
+        const oldest = active.values().next().value;
+        if (oldest && active.size >= MAX_NATIVE_NOTIFICATIONS) close(oldest);
+        active.add(live);
+        live.show();
+        return active.has(live);
+      } catch {
+        if (notification) close(notification);
+        return false;
+      }
+    },
+    dispose() {
+      disposed = true;
+      for (const notification of active) close(notification);
+    },
+  };
 }
 
 export async function launchSkyShell(
@@ -449,16 +494,24 @@ export async function launchSkyShell(
       focusMainTerminal(terminalId);
     }
   };
-  const bindTerminalShortcut = (contents: Electron.WebContents) => {
+  const bindKeyboardShortcuts = (contents: Electron.WebContents) => {
     if (standalone) return;
     contents.on("before-input-event", (event, input) => {
       if (input.type !== "keyDown") return;
-      const shortcut = (input.control && !input.meta && !input.alt && input.code === "Backquote") ||
+      const digit = !input.isComposing && /^Digit([1-9])$/.exec(input.code);
+      const modifier = digit && resolveQuickSwitchModifier(preferences.get().quickSwitchShortcut, process.platform === "darwin");
+      const quickSwitch = modifier && input.meta === (modifier === "meta") && input.alt === (modifier === "alt") &&
+        input.control === (modifier === "ctrl") && !input.shift;
+      const terminalShortcut = (input.control && !input.meta && !input.alt && input.code === "Backquote") ||
         (process.platform === "darwin" && input.meta && !input.control && !input.alt && !input.shift && input.key.toLowerCase() === "j");
-      if (!shortcut) return;
+      if (!quickSwitch && !terminalShortcut) return;
       if (isBlockingModalActive()) return;
       event.preventDefault();
       if (input.isAutoRepeat || mainWindow.isDestroyed()) return;
+      if (quickSwitch && digit) {
+        navigateMain({ pageId: "written-chat", section: "chat", quickSwitchIndex: Number(digit[1]) });
+        return;
+      }
       if (overlayViews) {
         overlayViews.setTerminal({ toggle: true });
         return;
@@ -467,7 +520,7 @@ export async function launchSkyShell(
       sendMainEvent("shell.terminal.toggle", { source: "shortcut" });
     });
   };
-  bindTerminalShortcut(mainWindow.webContents);
+  bindKeyboardShortcuts(mainWindow.webContents);
   const views = new EmbeddedViewManager({
     window: mainWindow,
     preloadPath,
@@ -488,7 +541,7 @@ export async function launchSkyShell(
     async bindView(view, url, id) {
       bindNativeContextMenu(view.webContents);
       staticProtocol.useSession(view.webContents.session.protocol);
-      bindTerminalShortcut(view.webContents);
+      bindKeyboardShortcuts(view.webContents);
       forwardConsole(view.webContents, `view ${id ?? url.host}`, ["error"]);
       if (!id) return;
       const page = options.throne ? await pluginPage(options.throne, id) : undefined;
@@ -699,7 +752,7 @@ export async function launchSkyShell(
             pages.set(contentsId, { version: pluginOverlayPage.version, mountKey: pluginOverlayPage.mountKey, documentId: randomUUID() });
             view.webContents.once("destroyed", () => pages.delete(contentsId));
           }
-          bindTerminalShortcut(view.webContents);
+          bindKeyboardShortcuts(view.webContents);
           forwardConsole(view.webContents, `overlay ${layer}`, ["error"]);
           bindWindowIpc(ipcMain, view.webContents, url, ipcHandlers);
           watchPage(view.webContents, {
@@ -712,7 +765,7 @@ export async function launchSkyShell(
           return;
         }
         if (layer === "terminal-drawer") terminalOverlayWindows.add(view.webContents.id);
-        bindTerminalShortcut(view.webContents);
+        bindKeyboardShortcuts(view.webContents);
         forwardConsole(view.webContents, `overlay ${layer}`, ["error"]);
         bindWindowIpc(ipcMain, view.webContents, url, ipcHandlers);
         watchPage(view.webContents, {
@@ -865,6 +918,19 @@ export async function launchSkyShell(
   }
 
   const emitEvent = (topic: string, payload?: unknown, ownerCallerId?: string, terminalWebContentsId?: number): void => {
+    if (topic === SECRETARY_REPLY_COMPLETED_EVENT) {
+      if (standalone || ownerCallerId !== SECRETARY_REPLY_EVENT_OWNER) return;
+      for (const [contentsId, page] of pages) {
+        if (page.id === GROUPS_PLUGIN_ID && views.getPluginIdForWebContents(contentsId) === GROUPS_PLUGIN_ID &&
+            views.sendToWebContents(contentsId, topic, payload)) return;
+      }
+      const prefs = preferences.get();
+      const notice = secretaryReplyNotice(payload, prefs);
+      if (!notice) return;
+      if (prefs.secretaryCompleteSound !== false) sendMainEvent("shell.sound.cue", { cue: "chime" });
+      if (prefs.secretaryCompleteNotification !== false) showNativeNotification(notice);
+      return;
+    }
     const audience = terminalEventAudience(topic, payload, standalone);
     if (audience) {
       if (audience === "peer") {
@@ -1045,7 +1111,7 @@ export async function launchSkyShell(
   }
 
   function marketPageForPlugin(ctx: SkyInvokeContext, method: string, params: Record<string, unknown>): MarketPage | undefined {
-    const page = requestedMarketPage(method, params);
+    const page = method === "market.adopted.list" ? ADOPTED_MARKET_PAGES.get(activeBookmark) : requestedMarketPage(method, params);
     if (page && canUseMarketPage(ctx, page)) return page;
   }
 
@@ -1201,6 +1267,29 @@ export async function launchSkyShell(
     return throne.confirmMarketPublisher(review.token, confirmed);
   }
 
+  const notifications = createNativeNotifications(electron.Notification);
+  const showNativeNotification = (params: Record<string, unknown>) => {
+    const { title, body, navigate } = nativeNotificationPayload(params);
+    if (mainWindow.isDestroyed()) return { shown: false };
+    const shown = notifications.show({ title, body, silent: true }, () => {
+      if (mainWindow.isDestroyed()) return;
+      if (mainWindow.isMinimized()) mainWindow.restore();
+      mainWindow.show();
+      mainWindow.focus();
+      if (navigate) navigateMain(navigate);
+    });
+    return { shown };
+  };
+  const windowFocusState = (webContentsId: number) => {
+    const available = !mainWindow.isDestroyed() && !mainWindow.isMinimized();
+    return {
+      focused: available && mainWindow.isFocused(),
+      visible: available && mainWindow.isVisible(),
+      viewVisible: views.isVisibleWebContents(webContentsId),
+      activeBookmark,
+    };
+  };
+
   const routeInvoke = async (
     method: string,
     params: Record<string, unknown>,
@@ -1211,6 +1300,10 @@ export async function launchSkyShell(
     if (isQuickFeedbackOverlay && (!QUICK_FEEDBACK_METHODS.has(method) ||
       (method === "shell.overlay.setQuickFeedback" && (params.open !== false || Object.keys(params).length !== 1)))) {
       throw forbidden("The quick feedback overlay may only access feedback and close itself.");
+    }
+    if (isMainHost && !standalone) {
+      if (method === "shell.windowFocusState") return windowFocusState(invokeContext.webContentsId);
+      if (method === "shell.nativeNotify") return showNativeNotification(params);
     }
     const isHarnessHost = isMainHost && builtinHarness;
     const marketPluginRoute = method === "market.plugin.inventory" ? listMarketPlugins
@@ -1369,6 +1462,7 @@ export async function launchSkyShell(
     }
     if (invokeContext.pluginId) {
       const expectedPage = pages.get(invokeContext.webContentsId);
+      const requestBookmarkRevision = bookmarkRevision;
       const popOutWithHost = standalone && invokeContext.webContentsId === mainWindow.webContents.id &&
         Boolean(expectedPage && options.navigateHost);
       const hostRoute = pluginHostRoute(method, invokeContext, {
@@ -1432,6 +1526,11 @@ export async function launchSkyShell(
       if (hostRoute === "navigate") return navigateFromTool(params, invokeContext, overlayLayer);
       if (hostRoute === "focus") return focusTerminalFromTool(params);
       if (hostRoute === "identityReferences") return loadIdentityReferences(options.throne, identityReferenceTarget(params));
+      if (hostRoute === "shell.windowFocusState" || hostRoute === "shell.nativeNotify") {
+        if (!expectedPage || pages.get(invokeContext.webContentsId) !== expectedPage)
+          throw forbidden("Secretary notifications require the registered workbench document.");
+        return hostRoute === "shell.windowFocusState" ? windowFocusState(invokeContext.webContentsId) : showNativeNotification(params);
+      }
       if (openHarness) return openTool(params);
       if (managementMethod) {
         if (!(await canManageMarket()) || !options.throne) throw forbidden("Plugin management requires the visible Market center.");
@@ -1458,6 +1557,8 @@ export async function launchSkyShell(
       if (isMarketScopedMethod(method)) {
         const isMarketPlugin = Boolean(marketProviderId && invokeContext.pluginId === marketProviderId);
         if (!isMarketPlugin) {
+          if (method === "market.adopted.list" && bookmarkRevision !== requestBookmarkRevision)
+            throw forbidden("The active bookmark changed during market delegation.");
           const market = marketPageForPlugin(invokeContext, method, params);
           if (!market || !expectedPage || !options.throne || !marketProviderId) throw forbidden("This document cannot invoke the market.");
           return options.throne.call(marketProviderId, method, params, {
@@ -1470,6 +1571,8 @@ export async function launchSkyShell(
         return delegate(coreMethod ? "vortex.core" : invokeContext.pluginId, coreMethod ?? method, params, invokeContext);
       }
     }
+    if (method === "shell.windowFocusState" || method === "shell.nativeNotify")
+      throw forbidden("Secretary notifications require the main shell or its workbench.");
     if (invokeContext.callerKind === "host" && !standalone && method === "shell.navigate") {
       const payload = normalizeNavigatePayload(params);
       overlayViews?.setNotification({ open: false });
@@ -1865,10 +1968,14 @@ export async function launchSkyShell(
     mainWindow.show();
     updatePoller?.start();
   });
-  const unsubscribeEvents = options.throne?.onEvent?.(emitEvent);
+  const unsubscribeEvents = options.throne?.onEvent?.((topic, payload, owner, terminalWebContentsId) => {
+    if (topic !== SECRETARY_REPLY_COMPLETED_EVENT || !options.desktopRoutesSecretaryReplies)
+      emitEvent(topic, payload, owner, terminalWebContentsId);
+  });
   watchPage(mainWindow.webContents, resolveSenderContext(mainWindow.webContents));
   const cleanup = () => {
     updatePoller?.dispose();
+    notifications.dispose();
     unsubscribeEvents?.(); unsubscribePrefs(); preview?.dispose(); overlayViews?.dispose(); views.disposeAll();
     if (!standalone) {
       void options.throne?.call("vortex.core", "terminal.ack", { release: true },

@@ -8,7 +8,10 @@ import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { failedPrecondition } from "@hikoo-core/ai-law-contracts";
 import { waitForDaemonLockRelease } from "@hikoo-core/ai-throne-runtime";
-import { SerialQueue, isPathWithin, isProcessAlive, readJsonFile, unpackedPath, writeJsonAtomic } from "@hikoo-core/ai-tide-core";
+import {
+  SerialQueue, isPathWithin, isProcessAlive, readJsonFile, resolveElectronNodeExecPath,
+  resolveOuterMacAppBundlePath, unpackedPath, writeJsonAtomic,
+} from "@hikoo-core/ai-tide-core";
 
 const exec = promisify(execFile);
 type CommandError = { code?: number | string; stderr?: string };
@@ -313,7 +316,10 @@ export class DesktopAutostart {
   }
   private async serviceEntry() {
     const executableDir = dirname(this.executable);
-    const resources = this.platform === "darwin" ? join(executableDir, "..", "Resources") : join(executableDir, "resources");
+    const bundle = this.platform === "darwin" ? resolveOuterMacAppBundlePath(this.executable) : undefined;
+    const resources = this.platform === "darwin"
+      ? join(bundle ? join(bundle, "Contents") : dirname(executableDir), "Resources")
+      : join(executableDir, "resources");
     const packaged = join(resources, "app.asar.unpacked", "node_modules", "@hikoo-core", "ai-throne-runtime", "dist", "service-entry.mjs");
     if ((await stat(packaged).catch(absent))?.isFile()) return packaged;
     return unpackedPath(fileURLToPath(new URL("./service-entry.mjs", import.meta.resolve("@hikoo-core/ai-throne-runtime"))));
@@ -435,7 +441,9 @@ export class DesktopAutostart {
   }
 
   private async apply(enabled: boolean, refresh = false) {
-    const args = enabled ? [this.executable, await this.serviceEntry(), "--throne-service", "--hikoo-home", this.home] : [];
+    const args = enabled
+      ? [resolveElectronNodeExecPath(this.executable, { platform: this.platform }), await this.serviceEntry(), "--throne-service", "--hikoo-home", this.home]
+      : [];
     if (process.env.HIKOO_PRIVATE_HOME) args.push("--hikoo-private-home", process.env.HIKOO_PRIVATE_HOME);
     if (this.platform === "darwin") {
       const file = join(agentsDir(), this.label + ".plist"),

@@ -3,7 +3,7 @@ import { constants } from "node:fs";
 import { access, chmod, lstat, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { hikooEnv, renameWithRetry, unpackedPath } from "@hikoo-core/ai-tide-core";
+import { hikooEnv, renameWithRetry, resolveElectronNodeExecPath, unpackedPath } from "@hikoo-core/ai-tide-core";
 
 const shellQuote = (value: string) => "'" + value.replace(/'/g, "'\\''") + "'";
 const batchEscape = (value: string) => value.replace(/%/g, "%%");
@@ -24,7 +24,7 @@ export function buildExternalMcpSnippets(launcherPath: string, platform = proces
 
 export async function refreshExternalMcpLauncher(home: string, {
   platform = process.platform,
-  execPath = process.execPath,
+  execPath = resolveElectronNodeExecPath(),
   entryPath = unpackedPath(fileURLToPath(new URL("./external-mcp.mjs", import.meta.url))),
   privateHome = hikooEnv.privateHome,
   socketTempDir,

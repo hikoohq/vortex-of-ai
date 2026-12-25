@@ -26,6 +26,7 @@ export type MotionPreference = "system" | "reduced";
 export type ViewportTier = "mobile" | "tablet" | "desktop";
 export type StartupLanding = "catalog" | "written-chat" | "last";
 export type SendShortcut = "enter" | "mod-enter";
+export type QuickSwitchShortcut = "default" | "alt" | "ctrl" | "off";
 export type TabTransitionMode = "partition" | "focusEdge" | "none";
 export type WindowFrameMode = "book" | "borderless";
 
@@ -65,6 +66,7 @@ export interface ShellNavigatePayload {
   returnPageId?: ShellBookmarkPageId;
   selectedHarnessId?: string;
   cwd?: string;
+  quickSwitchIndex?: number;
   /** Opaque L0 scenario reference attached after evaluation completes scenario sync/publish before template publish. */
   companionScenarioRef?: ScenarioRef;
 }
@@ -75,6 +77,7 @@ export interface ShellFocusPayload extends ShellNavigatePayload {
 
 export const HOST_MCP_STALE_EVENT = "hostMcp.stale.changed" as const;
 export const HOST_PREFERENCES_CHANGED_EVENT = "host.preferences.changed" as const;
+export const MARKET_CATALOG_REFRESHED_EVENT = "market.catalog.refreshed" as const;
 export const FEEDBACK_PREFILL_EVENT = "feedback.prefill" as const;
 
 export type TranscriptLayout = "bubble" | "editorial";
@@ -97,9 +100,14 @@ export interface UiPreferences {
   density: DensityMode;
   motion: MotionPreference;
   sound?: boolean;
+  secretaryCompleteSound?: boolean;
+  secretaryCompleteNotification?: boolean;
+  secretaryNotifyOnlyWhenUnfocused?: boolean;
+  secretaryNotifySkipAutoPatrol?: boolean;
   startupLanding?: StartupLanding;
   lastPageId?: string;
   sendShortcut?: SendShortcut;
+  quickSwitchShortcut?: QuickSwitchShortcut;
   busySendMode?: BusySendMode;
   tabTransition?: TabTransitionMode;
   windowFrame?: WindowFrameMode;
@@ -122,14 +130,21 @@ export interface UiPreferences {
   defaultWorkspacesDir?: string;
 }
 
+export type ShellPreferences = UiPreferences;
+
 export const DEFAULT_UI_PREFERENCES: UiPreferences = Object.freeze({
   locale: "zh-CN",
   theme: "day",
   density: "compact",
   motion: "system",
   sound: false,
+  secretaryCompleteSound: true,
+  secretaryCompleteNotification: true,
+  secretaryNotifyOnlyWhenUnfocused: true,
+  secretaryNotifySkipAutoPatrol: true,
   startupLanding: "catalog",
   sendShortcut: "enter",
+  quickSwitchShortcut: "default",
   busySendMode: "queue",
   tabTransition: "partition",
   windowFrame: "book",
@@ -156,6 +171,14 @@ export function resolveSystemLocale(raw?: string): "zh-CN" | "en" {
   return raw?.trim().toLowerCase().startsWith("zh") ? "zh-CN" : "en";
 }
 
+export function resolveQuickSwitchModifier(
+  preference: QuickSwitchShortcut | undefined, isMac: boolean,
+): "meta" | "alt" | "ctrl" | null {
+  if (preference === "off") return null;
+  if (preference === "alt" || preference === "ctrl") return preference;
+  return isMac ? "meta" : "ctrl";
+}
+
 export function sanitizeUiPreferences(
   input: Partial<Record<keyof UiPreferences, unknown>> | undefined,
   base: UiPreferences = DEFAULT_UI_PREFERENCES,
@@ -177,6 +200,14 @@ export function sanitizeUiPreferences(
       ? input.motion
       : base.motion;
   const sound = typeof input?.sound === "boolean" ? input.sound : Boolean(base.sound);
+  const secretaryCompleteSound = typeof input?.secretaryCompleteSound === "boolean"
+    ? input.secretaryCompleteSound : base.secretaryCompleteSound !== false;
+  const secretaryCompleteNotification = typeof input?.secretaryCompleteNotification === "boolean"
+    ? input.secretaryCompleteNotification : base.secretaryCompleteNotification !== false;
+  const secretaryNotifyOnlyWhenUnfocused = typeof input?.secretaryNotifyOnlyWhenUnfocused === "boolean"
+    ? input.secretaryNotifyOnlyWhenUnfocused : base.secretaryNotifyOnlyWhenUnfocused !== false;
+  const secretaryNotifySkipAutoPatrol = typeof input?.secretaryNotifySkipAutoPatrol === "boolean"
+    ? input.secretaryNotifySkipAutoPatrol : base.secretaryNotifySkipAutoPatrol !== false;
   const startupLanding =
     input?.startupLanding === "catalog" || input?.startupLanding === "written-chat" || input?.startupLanding === "last"
       ? input.startupLanding
@@ -184,6 +215,10 @@ export function sanitizeUiPreferences(
   const sendShortcut = input?.sendShortcut === "enter" || input?.sendShortcut === "mod-enter"
     ? input.sendShortcut
     : base.sendShortcut;
+  const shortcut = input?.quickSwitchShortcut;
+  const quickSwitchShortcut = shortcut === "default" || shortcut === "alt" || shortcut === "ctrl" || shortcut === "off"
+    ? shortcut
+    : base.quickSwitchShortcut ?? "default";
   const busySendMode = input?.busySendMode === "queue" || input?.busySendMode === "steer" || input?.busySendMode === "interrupt"
     ? input.busySendMode
     : base.busySendMode ?? "queue";
@@ -234,7 +269,8 @@ export function sanitizeUiPreferences(
     }
   }
   return {
-    locale, theme, density, motion, sound, startupLanding, sendShortcut, busySendMode, tabTransition, windowFrame, transcriptLayout,
+    locale, theme, density, motion, sound, startupLanding, sendShortcut, quickSwitchShortcut, busySendMode, tabTransition, windowFrame, transcriptLayout,
+    secretaryCompleteSound, secretaryCompleteNotification, secretaryNotifyOnlyWhenUnfocused, secretaryNotifySkipAutoPatrol,
     aiContextBadgeIcon, chatImageLimit, showEvalDistillActions, showCommunityExecutablePlugins, marketInstallPing, confirmBeforeSave,
     externalMcpEnabled, quotaAutoRefresh, feedbackOrb, defaultTerminalApp,
     ...(lastPageId ? { lastPageId } : {}),
@@ -246,7 +282,12 @@ export function sanitizeUiPreferences(
 export function uiPreferencesEqual(a: UiPreferences, b: UiPreferences): boolean {
   return a.locale === b.locale && a.theme === b.theme && a.density === b.density &&
     a.motion === b.motion && a.sound === b.sound && a.startupLanding === b.startupLanding &&
+    a.secretaryCompleteSound === b.secretaryCompleteSound &&
+    a.secretaryCompleteNotification === b.secretaryCompleteNotification &&
+    a.secretaryNotifyOnlyWhenUnfocused === b.secretaryNotifyOnlyWhenUnfocused &&
+    a.secretaryNotifySkipAutoPatrol === b.secretaryNotifySkipAutoPatrol &&
     a.lastPageId === b.lastPageId && a.sendShortcut === b.sendShortcut && a.busySendMode === b.busySendMode &&
+    a.quickSwitchShortcut === b.quickSwitchShortcut &&
     a.tabTransition === b.tabTransition &&
     a.windowFrame === b.windowFrame && a.transcriptLayout === b.transcriptLayout &&
     a.aiContextBadgeIcon === b.aiContextBadgeIcon && a.chatImageLimit === b.chatImageLimit &&

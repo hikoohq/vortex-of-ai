@@ -20,7 +20,9 @@ import {
   type RpcCallContext,
   type RpcHandler,
 } from "@hikoo-core/ai-law-contracts";
-import { JsonRpcPeer, LineTransport, hikooEnv, isProcessAlive, unpackedPath, type CommunityMaterial, type CommunityPin } from "@hikoo-core/ai-tide-core";
+import {
+  JsonRpcPeer, LineTransport, hikooEnv, isProcessAlive, resolveElectronNodeExecPath, unpackedPath, type CommunityMaterial, type CommunityPin,
+} from "@hikoo-core/ai-tide-core";
 import { checkId, resolveHikooHome } from "@hikoo-core/ai-scroll-spec";
 import { servicePaths, type ServicePaths } from "./local-security.js";
 import { openDaemonStderrLog } from "./plugin-logger.js";
@@ -411,7 +413,7 @@ export class ThroneClient {
             const stderr = openDaemonStderrLog(paths.privateRoot);
             try {
               const child = spawn(
-                process.execPath,
+                resolveElectronNodeExecPath(),
                 [unpackedPath(fileURLToPath(new URL("./daemon-entry.mjs", import.meta.url))), "--hikoo-home", paths.home],
                 {
                   detached: true,
