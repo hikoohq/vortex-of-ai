@@ -74,6 +74,44 @@ test("hidden views retain legacy and dirty pages until the reclaim timer has an 
   mgr.disposeAll();
 });
 
+test("embedded views throttle only after load and respect visibility changes during mount", async t => {
+  for (const scenario of ["hidden", "hide while mounting", "show while mounting"] as const) await t.test(scenario, async () => {
+    let start!: () => void, finish!: () => void;
+    const started = new Promise<void>(resolve => { start = resolve; });
+    const loading = new Promise<void>(resolve => { finish = resolve; });
+    const throttles: boolean[] = [], visibility: unknown[] = [];
+    const { view } = fakeView(() => { start(); return loading; });
+    Object.assign(view.webContents, {
+      setBackgroundThrottling: (enabled: boolean) => throttles.push(enabled),
+      send: (_channel: string, topic: string, payload: unknown) => { if (topic === "shell.visibility") visibility.push(payload); },
+    });
+    const mgr = new EmbeddedViewManager({ window: win, preloadPath: "/p", createView: () => view });
+    const mounted = mgr.mount({ id: "view", url: "https://example.com/", visible: scenario === "hide while mounting" });
+    try {
+      await started;
+      if (scenario === "hide while mounting") mgr.hide("view");
+      if (scenario === "show while mounting") mgr.show("view");
+      assert.deepEqual(throttles.filter(Boolean), []);
+      if (scenario === "hidden") assert.deepEqual(throttles, []);
+      finish();
+      await mounted;
+      if (scenario === "show while mounting") {
+        assert.deepEqual(throttles, [false]);
+        assert.deepEqual(visibility, [{ visible: true }]);
+      } else {
+        assert.deepEqual(throttles, [true]);
+        assert.deepEqual(visibility, [{ visible: false }]);
+        mgr.show("view");
+        assert.deepEqual(throttles, [true, false]);
+      }
+    } finally {
+      finish();
+      await mounted;
+      mgr.disposeAll();
+    }
+  });
+});
+
 test("preview uses renderer zoom and parent bounds, hides behind overlays and rejects a stale workspace", async t => {
   const { view, closed } = fakeView(async () => {});
   Object.assign(view.webContents, { session: { on() {}, off() {}, setPermissionRequestHandler() {}, setPermissionCheckHandler() {} },

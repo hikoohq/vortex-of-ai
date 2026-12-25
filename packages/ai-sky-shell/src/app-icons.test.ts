@@ -19,6 +19,17 @@ const STANDALONE_ICON_NAMES = [
 const PNG_MAGIC = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
 const ICO_MAGIC = Buffer.from([0x00, 0x00, 0x01, 0x00]);
 
+test("desktop startup sets renderer backgrounding before selecting the packaged app", () => {
+  const mainSource = readFileSync(join(desktopDir, "main.mjs"), "utf8");
+  const startup = mainSource.match(/if \(process\.argv\.includes\("--throne-service"\)\) \{([\s\S]*?)\n\} else \{([\s\S]*?)\n  const product =/);
+  assert.ok(startup);
+  assert.match(startup[1], /service-entry\.mjs/);
+  assert.doesNotMatch(startup[1], /disable-renderer-backgrounding/);
+  assert.match(startup[2], /const \{ app, Menu, Tray, nativeImage, dialog, shell \} = electron;\n  app\.commandLine\.appendSwitch\("disable-renderer-backgrounding"\);/);
+  assert.doesNotMatch(startup[2], /standalonePlugin|app\.whenReady\(|launchSkyDesktop\(/);
+  assert.equal(JSON.parse(readFileSync(join(desktopDir, "package.json"), "utf8")).main, "main.mjs");
+});
+
 function assertValidIconSet(dir: string, baseName: string) {
   const icns = readFileSync(join(dir, `${baseName}.icns`));
   assert.equal(icns.subarray(0, 4).toString("ascii"), "icns", `${baseName}.icns header`);
