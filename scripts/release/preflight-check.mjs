@@ -124,6 +124,10 @@ export function checkPreflight({ pins, desktopVersion, env = process.env }) {
     if (marker === "true") present.add(name);
     else if (marker !== "" && marker !== "false") throw new Error(`HAS_${name} must be a boolean presence marker.`);
   }
+  const hasWindowsCertificate = present.has("WIN_CSC_LINK");
+  if (hasWindowsCertificate !== present.has("WIN_CSC_KEY_PASSWORD")) {
+    throw new Error("Half-configured Windows signing secrets: WIN_CSC_LINK and WIN_CSC_KEY_PASSWORD must be set together.");
+  }
 
   const hikooSha = env.GITHUB_SHA;
   if (typeof hikooSha !== "string" || !SHA40_RE.test(hikooSha)) {
@@ -169,11 +173,15 @@ export function checkPreflight({ pins, desktopVersion, env = process.env }) {
   if (!GITHUB_ORG_RE.test(env.HIKOO_GITHUB_ORG || "hikoohq")) throw new Error("Invalid HIKOO_GITHUB_ORG.");
   const isSameRepo = releaseRepo.toLowerCase() === env.GITHUB_REPOSITORY?.toLowerCase();
   if (appsMode === "main-only" && !dryRun) throw new Error("apps=main-only is only allowed when dry_run=true.");
-  const unsignedBuild = manual && (dryRun ? env.ALLOW_UNSIGNED_DRY_RUN === "true" : env.ALLOW_UNSIGNED_PUBLISH === "true");
-  const unsignedDryRun = dryRun && unsignedBuild;
   const allowUnsignedWindows = manual && env.ALLOW_UNSIGNED_WINDOWS === "true";
+  if (dryRun && allowUnsignedWindows && env.ALLOW_UNSIGNED_DRY_RUN === "true") {
+    throw new Error("ALLOW_UNSIGNED_DRY_RUN and ALLOW_UNSIGNED_WINDOWS cannot both be true when dry_run=true.");
+  }
+  const unsignedBuild = manual && !allowUnsignedWindows &&
+    (dryRun ? env.ALLOW_UNSIGNED_DRY_RUN === "true" : env.ALLOW_UNSIGNED_PUBLISH === "true");
+  const unsignedDryRun = dryRun && unsignedBuild;
   const requireMacosSigned = !unsignedBuild;
-  const requireWindowsSigned = !unsignedBuild && !allowUnsignedWindows;
+  const requireWindowsSigned = !unsignedBuild && (hasWindowsCertificate || !allowUnsignedWindows);
   const requireMetadataSigned = !unsignedDryRun;
   const skipPlatform = manual && env.SKIP_PLATFORM_REGISTER === "true";
   const hasReleaseAppId = present.has("HIKOO_RELEASE_APP_ID");
@@ -206,7 +214,7 @@ export function checkPreflight({ pins, desktopVersion, env = process.env }) {
     dry_run: dryRun,
     unsigned_build: unsignedBuild,
     macos_signed: requireMetadataSigned && macosSecrets.every((name) => present.has(name)),
-    windows_signed: requireMetadataSigned && windowsSecrets.every((name) => present.has(name)),
+    windows_signed: requireMetadataSigned && hasWindowsCertificate,
     require_macos_signed: requireMacosSigned,
     require_windows_signed: requireWindowsSigned,
     require_metadata_signed: requireMetadataSigned,

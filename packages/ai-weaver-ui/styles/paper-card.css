@@ -801,6 +801,14 @@
     transform var(--sp-dur-exit, 150ms) var(--sp-ease-out-fast, cubic-bezier(0.23, 1, 0.32, 1));
 }
 
+.paper-flip-ghost {
+  position: fixed;
+  z-index: var(--sp-z-popover);
+  pointer-events: none;
+  transform-origin: top left;
+  will-change: transform, opacity;
+}
+
 @keyframes paper-draft-enter {
   from {
     opacity: 0;

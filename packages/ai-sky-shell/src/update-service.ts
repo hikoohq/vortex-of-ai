@@ -19,7 +19,7 @@ import { isPermissionError, readMacosBundleIdentifier } from "./macos-app-locati
 import { logShell } from "./watchdog.js";
 
 const execFileAsync = promisify(execFile);
-type MacosUpdateCommand = (file: string, args: string[], options: { timeout: number }) =>
+type NativeUpdateCommand = (file: string, args: string[], options: { timeout: number }) =>
   Promise<{ stdout: string; stderr: string }>;
 
 export const UPDATE_CHANGED_EVENT = "shell.update.changed";
@@ -97,9 +97,11 @@ export interface DesktopUpdateServiceOptions {
   /** Require a valid Ed25519 release signature before accepting a downloaded update. */
   requireSignature?: boolean;
   /** Optional OS native code-signature verifier (defaults to platform verifier when verifyNativeSignature is true). */
-  verifyOsSignature?: (filePath: string, platform: NodeJS.Platform) => Promise<void>;
+  verifyOsSignature?: (filePath: string, platform: NodeJS.Platform, allowUnsignedWindows: boolean) => Promise<void>;
   /** When true, runs native OS code-signature verification (codesign/spctl on macOS, Authenticode on Windows). */
   verifyNativeSignature?: boolean;
+  /** A Windows build shipped with Authenticode only accepts Authenticode updates. */
+  requireWindowsAuthenticode?: boolean;
   onChange?: (state: DesktopUpdateState) => void;
   openPath?: (filePath: string) => Promise<string>;
   showItemInFolder?: (filePath: string) => void;
@@ -402,30 +404,33 @@ export function verifyReleaseEd25519Signature(
 export async function verifyNativeInstallerSignature(
   filePath: string,
   platform: NodeJS.Platform = process.platform,
+  allowUnsignedWindows = false,
+  run: NativeUpdateCommand = execFileAsync,
 ): Promise<void> {
   if (platform === "darwin") {
     if (filePath.toLowerCase().endsWith(".dmg")) {
-      await execFileAsync("/usr/sbin/spctl", ["--assess", "--type", "open", "--context", "context:primary-signature", "-v", filePath], { timeout: 30_000 });
+      await run("/usr/sbin/spctl", ["--assess", "--type", "open", "--context", "context:primary-signature", "-v", filePath], { timeout: 30_000 });
       return;
     }
-    await execFileAsync("/usr/bin/codesign", ["--verify", "--deep", "--strict", filePath], { timeout: 30_000 });
+    await run("/usr/bin/codesign", ["--verify", "--deep", "--strict", filePath], { timeout: 30_000 });
     return;
   }
   if (platform === "win32") {
     const escaped = filePath.replace(/'/g, "''");
-    const { stdout } = await execFileAsync(
+    const { stdout } = await run(
       "powershell",
-      ["-NoProfile", "-NonInteractive", "-Command", `(Get-AuthenticodeSignature -FilePath '${escaped}').Status`],
+      ["-NoProfile", "-NonInteractive", "-Command", `(Get-AuthenticodeSignature -LiteralPath '${escaped}' -ErrorAction Stop).Status`],
       { timeout: 30_000 },
     );
-    if (stdout.trim() !== "Valid") {
-      throw new Error(`Windows Authenticode signature status is "${stdout.trim() || "Unknown"}"`);
+    const status = stdout.trim();
+    if (status !== "Valid" && !(status === "NotSigned" && allowUnsignedWindows)) {
+      throw new Error(`Windows Authenticode signature status is "${status || "Unknown"}"`);
     }
   }
 }
 
 export async function verifyMacosUpdateBundle(
-  bundlePath: string, bundleId: string, expectedVersion: string, run: MacosUpdateCommand = execFileAsync,
+  bundlePath: string, bundleId: string, expectedVersion: string, run: NativeUpdateCommand = execFileAsync,
 ): Promise<string> {
   const { stdout } = await run(
     "/usr/bin/plutil", ["-convert", "json", "-o", "-", join(bundlePath, "Contents", "Info.plist")], { timeout: 5_000 },
@@ -451,7 +456,7 @@ export async function verifyMacosUpdateBundle(
   return execPath;
 }
 
-async function exchangeAppBundles(current: string, staged: string, run: MacosUpdateCommand): Promise<void> {
+async function exchangeAppBundles(current: string, staged: string, run: NativeUpdateCommand): Promise<void> {
   // renamex_np with RENAME_SWAP exchanges populated directories in one filesystem operation.
   await run("/usr/bin/osascript", ["-l", "JavaScript", "-e", `
     function run(paths) {
@@ -477,7 +482,7 @@ export async function sweepMacosUpdateStaging(currentBundle: string): Promise<vo
 
 export async function installMacosDmgUpdate(
   installer: string, currentBundle: string, bundleId: string, version: string, relaunch: (bundle: string) => Promise<void>,
-  run: MacosUpdateCommand = execFileAsync,
+  run: NativeUpdateCommand = execFileAsync,
 ): Promise<boolean> {
   if (!installer.toLowerCase().endsWith(".dmg")) return false;
   const target = await realpath(currentBundle);
@@ -539,7 +544,8 @@ export class DesktopUpdateService {
   private readonly egressEndpoint?: DesktopUpdateServiceOptions["egressEndpoint"];
   private readonly releasePublicKeyPem?: string;
   private readonly requireSignature: boolean;
-  private readonly verifyOsSignatureFn?: (filePath: string, platform: NodeJS.Platform) => Promise<void>;
+  private readonly requireWindowsAuthenticode: boolean;
+  private readonly verifyOsSignatureFn?: DesktopUpdateServiceOptions["verifyOsSignature"];
   private readonly onChange?: (state: DesktopUpdateState) => void;
   private readonly openPathFn?: (filePath: string) => Promise<string>;
   private readonly showItemInFolderFn?: (filePath: string) => void;
@@ -568,8 +574,11 @@ export class DesktopUpdateService {
     this.platform = options.platform ?? process.platform;
     this.egressEndpoint = options.egressEndpoint;
     this.releasePublicKeyPem = options.releasePublicKeyPem?.trim() || process.env.HIKOO_RELEASE_PUBLIC_KEY_PEM?.trim() || undefined;
-    this.requireSignature = Boolean(options.requireSignature || this.releasePublicKeyPem);
-    this.verifyOsSignatureFn = options.verifyOsSignature ?? (options.verifyNativeSignature ? verifyNativeInstallerSignature : undefined);
+    this.requireSignature = Boolean(options.requireSignature || this.releasePublicKeyPem ||
+      (options.verifyNativeSignature && (this.platform === "darwin" || this.platform === "linux")));
+    this.requireWindowsAuthenticode = options.requireWindowsAuthenticode ?? false;
+    const verifyNative = options.verifyNativeSignature || (this.platform === "win32" && this.requireWindowsAuthenticode);
+    this.verifyOsSignatureFn = options.verifyOsSignature ?? (verifyNative ? verifyNativeInstallerSignature : undefined);
     this.onChange = options.onChange;
     this.openPathFn = options.openPath;
     this.showItemInFolderFn = options.showItemInFolder;
@@ -892,13 +901,15 @@ export class DesktopUpdateService {
         );
       }
 
-      if (this.requireSignature && (!this.releasePublicKeyPem || !verifyReleaseEd25519Signature(target, actualSha256, this.releasePublicKeyPem))) {
+      const ed25519Verified = Boolean(this.releasePublicKeyPem &&
+        verifyReleaseEd25519Signature(target, actualSha256, this.releasePublicKeyPem));
+      if (this.requireSignature && !ed25519Verified) {
         throw failedPrecondition("Downloaded installer failed Ed25519 release signature verification.");
       }
 
       if (this.verifyOsSignatureFn) {
         try {
-          await this.verifyOsSignatureFn(partPath, this.platform);
+          await this.verifyOsSignatureFn(partPath, this.platform, !this.requireWindowsAuthenticode && ed25519Verified);
         } catch (sigErr) {
           const detail = sigErr instanceof Error ? sigErr.message : String(sigErr);
           throw failedPrecondition(`Downloaded installer failed OS code-signature verification: ${detail}`);

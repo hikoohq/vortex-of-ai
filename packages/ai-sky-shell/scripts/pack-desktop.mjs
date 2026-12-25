@@ -1,15 +1,16 @@
 import { packager } from "@electron/packager";
 import { isValidPluginId } from "@hikoo-core/ai-law-contracts";
 import { createPublicKey } from "node:crypto";
-import { execFile, spawn } from "node:child_process";
+import { spawn } from "node:child_process";
 import { existsSync } from "node:fs";
-import { copyFile, mkdir, mkdtemp, readFile, readdir, realpath, rm, writeFile } from "node:fs/promises";
+import { copyFile, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, writeFile } from "node:fs/promises";
 import { basename, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
-import { parseArgs, promisify } from "node:util";
+import { parseArgs } from "node:util";
 // The packager runs inside the vortex workspace, so it reaches the shared release helpers directly.
 import { formatNotices, packageNoticesForTree } from "../../ai-tide-core/scripts/release-notices.mjs";
 import { findReleaseApp, resolveDesktopIconPath } from "../../../scripts/release/release-catalog.mjs";
+import { packMacosArtifacts } from "../../../scripts/release/sign-and-pack-release.mjs";
 
 const { values } = parseArgs({
   args: process.argv.slice(process.argv[2] === "--" ? 3 : 2),
@@ -34,13 +35,19 @@ const { values } = parseArgs({
     notarize: { type: "boolean", default: false },
     "notary-profile": { type: "string" },
     "require-signed": { type: "boolean", default: false },
+    "windows-signed": { type: "boolean", default: false },
+    unsigned: { type: "boolean", default: false },
     "hikoo-home": { type: "string" },
     "private-home": { type: "string" },
     "market-repo": { type: "string" },
     overwrite: { type: "boolean", default: false },
   },
 });
-if (!values.key) throw Error("Supply the approved Ed25519 publisher PUBLIC key via --key.");
+if (values.unsigned && (values.key || values["revocations-key"] || values.identity || values.notarize ||
+    values["require-signed"] || values.dmg || values.zip || values.bundled)) {
+  throw Error("Unsigned desktop staging does not accept keys, native signing, installers, or bundled plugins.");
+}
+if (!values.unsigned && !values.key) throw Error("Supply the approved Ed25519 publisher PUBLIC key via --key.");
 async function readPublicKey(file, option) {
   const text = await readFile(resolve(file), "utf8");
   if (!text.startsWith("-----BEGIN PUBLIC KEY-----") || createPublicKey(text).asymmetricKeyType !== "ed25519") {
@@ -48,7 +55,7 @@ async function readPublicKey(file, option) {
   }
   return text;
 }
-const keyText = await readPublicKey(values.key, "key");
+const keyText = values.key && await readPublicKey(values.key, "key");
 const revocationsKey = values["revocations-key"] && await readPublicKey(values["revocations-key"], "revocations-key");
 const root = fileURLToPath(new URL("../", import.meta.url)),
   workspace = resolve(root, "../..");
@@ -64,26 +71,6 @@ if ((values.notarize || values["require-signed"]) && platform === "darwin") {
   }
 }
 
-function notaryAuthArgs() {
-  const profile = values["notary-profile"]?.trim() || process.env.APPLE_NOTARY_KEYCHAIN_PROFILE?.trim();
-  if (profile) return ["--keychain-profile", profile];
-  const apiKey = process.env.APPLE_API_KEY?.trim();
-  const apiKeyId = process.env.APPLE_API_KEY_ID?.trim();
-  const apiIssuer = process.env.APPLE_API_ISSUER?.trim();
-  if (apiKey && apiKeyId && apiIssuer) {
-    return ["--key", apiKey, "--key-id", apiKeyId, "--issuer", apiIssuer];
-  }
-  const appleId = process.env.APPLE_ID?.trim();
-  const teamId = process.env.APPLE_TEAM_ID?.trim();
-  const appPassword = process.env.APPLE_APP_SPECIFIC_PASSWORD?.trim();
-  if (appleId && teamId && appPassword) {
-    return ["--apple-id", appleId, "--team-id", teamId, "--password", appPassword];
-  }
-  throw Error(
-    "macOS notarization requires APPLE_NOTARY_KEYCHAIN_PROFILE (or --notary-profile), " +
-    "APPLE_API_KEY/APPLE_API_KEY_ID/APPLE_API_ISSUER, or APPLE_ID/APPLE_TEAM_ID/APPLE_APP_SPECIFIC_PASSWORD.",
-  );
-}
 const standalonePlugin = values["standalone-plugin"]?.trim() || undefined;
 if (standalonePlugin && (!isValidPluginId(standalonePlugin) || standalonePlugin === "app"))
   throw Error("Invalid --standalone-plugin ID.");
@@ -128,7 +115,9 @@ try {
   const rel = relative(realStage, runtime);
   if (isAbsolute(rel) || rel === ".." || rel.startsWith(".." + sep))
     throw Error("Staged runtime is outside the application.");
-  await writeFile(join(runtime, "official-key.pem"), keyText, { mode: 0o644 });
+  const ptyHelper = values.unsigned && platform === "darwin" ? join(temp, "hikoo-pty-helper") : undefined;
+  if (ptyHelper) await rename(join(runtime, "dist", "hikoo-pty-helper"), ptyHelper);
+  if (keyText) await writeFile(join(runtime, "official-key.pem"), keyText, { mode: 0o644 });
   if (revocationsKey) await writeFile(join(runtime, "revocations-key.pem"), revocationsKey, { mode: 0o644 });
   const product = JSON.parse(await readFile(join(root, "desktop", "package.json"), "utf8"));
   const appName = values.name?.trim() || product.productName || "Hikoo";
@@ -158,6 +147,7 @@ try {
     productName: appName,
     version: appVersion,
     build,
+    windowsSigned: values["windows-signed"],
     ...(values["bundle-id"] || standalonePlugin ? { appBundleId } : {}),
     ...(standalonePlugin ? { standalonePlugin } : {}),
     ...(appTitle ? { title: appTitle } : {}),
@@ -307,154 +297,20 @@ try {
       : {}),
   });
   if (!paths.length) throw Error("Output already exists; select a fresh output directory.");
-  const run = promisify(execFile);
-  const authArgs = values.notarize ? notaryAuthArgs() : [];
-  const sleep = (ms) => new Promise((resolvePromise) => setTimeout(resolvePromise, ms));
-  const parseNotaryJson = (stdout) => {
-    const trimmed = String(stdout ?? "").trim();
-    const start = trimmed.indexOf("{");
-    const end = trimmed.lastIndexOf("}");
-    if (start === -1 || end === -1 || end < start) {
-      throw Error(`Unexpected notarytool output: ${trimmed.slice(0, 300)}`);
-    }
-    return JSON.parse(trimmed.slice(start, end + 1));
-  };
-  const isTransientNotaryError = (err) => {
-    const text = [err?.message, err?.stderr, err?.stdout].filter(Boolean).join("\n");
-    return /NSURLErrorDomain|appears to be offline|timed out|network|ECONNRESET|ETIMEDOUT|502|503|504|temporarily unavailable|connection was lost/i.test(text);
-  };
-  async function notarizeWithRetry(artifactPath) {
-    let submitted;
-    for (let attempt = 1; attempt <= 3; attempt++) {
-      try {
-        const { stdout } = await run("xcrun", [
-          "notarytool",
-          "submit",
-          artifactPath,
-          "--output-format",
-          "json",
-          ...authArgs,
-        ]);
-        submitted = parseNotaryJson(stdout);
-        break;
-      } catch (err) {
-        if (attempt === 3 || !isTransientNotaryError(err)) throw err;
-        console.warn(`[notarize] submit attempt ${attempt} hit transient network error; retrying in ${attempt * 15}s...`);
-        await sleep(attempt * 15_000);
+  if (usesPlist) {
+    for (const path of paths) {
+      const app = join(path, appName + ".app");
+      if (ptyHelper) {
+        const helpers = join(app, "Contents", "Helpers");
+        await mkdir(helpers, { recursive: true });
+        await copyFile(ptyHelper, join(helpers, basename(ptyHelper)));
       }
+      await packMacosArtifacts({
+        app, appName, artifactBase: path, temp,
+        dmg: values.dmg, zip: values.zip, identity: values.identity, notarize: values.notarize,
+        notaryProfile: values["notary-profile"],
+      });
     }
-    const submissionId = submitted?.id;
-    if (!submissionId) {
-      throw Error(`notarytool submit did not return a submission id: ${JSON.stringify(submitted)}`);
-    }
-    console.error(`[notarize] submitted ${basename(artifactPath)} -> id=${submissionId} (status=${submitted?.status ?? "unknown"})`);
-    if (submitted?.status === "Accepted") return;
-
-    const timeoutMin = Number(process.env.APPLE_NOTARY_TIMEOUT_MINUTES || 90);
-    const deadline = Date.now() + Math.max(5, timeoutMin) * 60_000;
-    const pollIntervalMs = 20_000;
-    let consecutiveErrors = 0;
-
-    while (Date.now() < deadline) {
-      await sleep(pollIntervalMs);
-      let info;
-      try {
-        const { stdout } = await run("xcrun", [
-          "notarytool",
-          "info",
-          submissionId,
-          "--output-format",
-          "json",
-          ...authArgs,
-        ]);
-        info = parseNotaryJson(stdout);
-        consecutiveErrors = 0;
-      } catch (err) {
-        consecutiveErrors += 1;
-        if (!isTransientNotaryError(err) || consecutiveErrors > 15) throw err;
-        console.warn(`[notarize] transient polling error #${consecutiveErrors} for ${submissionId}: ${String(err?.stderr || err?.message).trim().slice(0, 200)}`);
-        continue;
-      }
-      const status = String(info?.status ?? "");
-      if (status === "Accepted") {
-        console.error(`[notarize] Accepted id=${submissionId} (${basename(artifactPath)})`);
-        return;
-      }
-      if (status === "Invalid" || status === "Rejected") {
-        let logText = "";
-        try {
-          const { stdout } = await run("xcrun", ["notarytool", "log", submissionId, ...authArgs]);
-          logText = `\n${stdout.slice(0, 4000)}`;
-        } catch {
-          // Best-effort log fetch
-        }
-        throw Error(`Apple notarization failed for ${basename(artifactPath)} (id=${submissionId}, status=${status}).${logText}`);
-      }
-    }
-    throw Error(`Apple notarization timed out after ${timeoutMin}m for ${basename(artifactPath)} (id=${submissionId}).`);
-  }
-  for (const path of paths) {
-    const app = join(path, `${appName}.app`);
-    if (usesPlist && values.identity && values.identity !== "-") {
-      await run("codesign", ["--verify", "--deep", "--strict", "--verbose=2", app]);
-    }
-    if (values.notarize) {
-      const submitZip = join(temp, `${appName}-notarize.zip`);
-      await run("ditto", ["-ck", "--keepParent", app, submitZip]);
-      await notarizeWithRetry(submitZip);
-      await rm(submitZip, { force: true });
-      await run("xcrun", ["stapler", "staple", app]);
-      await run("xcrun", ["stapler", "validate", app]);
-      await run("spctl", ["--assess", "--type", "execute", "--verbose=2", app]);
-    }
-    if (values.dmg) {
-      const dmgPath = path + ".dmg";
-      const dmgStage = join(temp, `dmg-${basename(path)}`);
-      await mkdir(dmgStage, { recursive: true });
-      await run("ditto", [app, join(dmgStage, `${appName}.app`)]);
-      // Never place a Hikoo/ folder inside the DMG: dragging it into /Applications would overwrite sibling apps.
-      await writeFile(
-        join(dmgStage, "Install to Applications-Hikoo.txt"),
-        [
-          `Install ${appName} into /Applications/Hikoo/`,
-          "",
-          `1. Open ${appName}.app directly and confirm the prompt to move it safely into /Applications/Hikoo/${appName}.app (recommended; preserves sibling Hikoo apps).`,
-          `2. Or drag ${appName}.app manually into /Applications/Hikoo/ (create the Hikoo folder inside /Applications first if needed).`,
-          "",
-          `安装 ${appName} 到 /Applications/Hikoo/：`,
-          `1. 直接打开 ${appName}.app，按提示一键安全移入 /Applications/Hikoo/${appName}.app（推荐，不会覆盖同目录其他 Hikoo 应用）。`,
-          `2. 或手动将 ${appName}.app 拖入 /Applications/Hikoo/ 目录中（如目录不存在请先新建）。`,
-          "",
-        ].join("\n"),
-        "utf8",
-      );
-      try {
-        for (let attempt = 1; attempt <= 4; attempt++) {
-          try {
-            await run("hdiutil", ["create", "-volname", appName, "-srcfolder", dmgStage, "-format", "ULFO", dmgPath]);
-            break;
-          } catch (err) {
-            const text = [err?.message, err?.stderr, err?.stdout].filter(Boolean).join("\n");
-            if (attempt === 4 || !/Resource busy|temporarily unavailable/i.test(text)) throw err;
-            await rm(dmgPath, { force: true }).catch(() => {});
-            console.warn(`[pack-desktop] hdiutil create hit transient Resource busy (attempt ${attempt}/4); retrying in ${attempt * 4}s...`);
-            await sleep(attempt * 4_000);
-          }
-        }
-      } finally {
-        await rm(dmgStage, { recursive: true, force: true });
-      }
-      if (values.identity && values.identity !== "-") {
-        await run("codesign", ["--force", "--sign", values.identity, "--timestamp", dmgPath]);
-        await run("codesign", ["--verify", "--verbose=2", dmgPath]);
-      }
-      if (values.notarize) {
-        await notarizeWithRetry(dmgPath);
-        await run("xcrun", ["stapler", "staple", dmgPath]);
-        await run("xcrun", ["stapler", "validate", dmgPath]);
-      }
-    }
-    if (values.zip) await run("ditto", ["-ck", "--keepParent", app, path + ".zip"]);
   }
   console.log(paths.join("\n"));
 } finally {

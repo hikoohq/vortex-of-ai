@@ -1,3 +1,5 @@
+import { existsSync } from "node:fs";
+import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   failedPrecondition, notFound, supportsEmbeddedTerminal, type TerminalDataEvent, type TerminalExitEvent,
@@ -7,6 +9,12 @@ import { unpackedPath } from "@hikoo-core/ai-tide-core";
 import { PtySession, terminalPlatformUnsupported, type TerminalPeer } from "./pty-session.js";
 
 type Listener<T> = (event: T, owner?: string, peer?: TerminalPeer) => void;
+
+export function resolveTerminalPtyHelper(path = fileURLToPath(new URL("./hikoo-pty-helper", import.meta.url))): string {
+  const contents = /^(.*[/\\]Contents)[/\\]Resources[/\\]app\.asar(?:\.unpacked)?[/\\]/.exec(path)?.[1];
+  const external = contents && join(contents, "Helpers", "hikoo-pty-helper");
+  return external && existsSync(external) ? external : unpackedPath(path);
+}
 
 export interface EmbeddedTerminals {
   pty: PtyManager;
@@ -30,7 +38,7 @@ export class PtyManager {
   async open(options: TerminalOpenOptions = {}, onExit?: (event: TerminalExitEvent) => void, owner?: string) {
     if (!this.supported) throw terminalPlatformUnsupported();
     if (this.disposing) throw failedPrecondition("Terminal manager is shutting down.");
-    const helper = this.helper ?? unpackedPath(fileURLToPath(new URL("./hikoo-pty-helper", import.meta.url)));
+    const helper = this.helper ?? resolveTerminalPtyHelper();
     const session = new PtySession(helper, options,
       (event, peer) => { for (const listener of this.data) listener(event, owner, peer); },
       event => {

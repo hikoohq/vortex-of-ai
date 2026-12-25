@@ -1,6 +1,6 @@
 import { homedir, tmpdir } from "node:os";
 import { createServer, type Socket } from "node:net";
-import { rmSync } from "node:fs";
+import { existsSync, rmSync } from "node:fs";
 import { basename, dirname, isAbsolute, join } from "node:path";
 import { StringDecoder } from "node:string_decoder";
 import { fileURLToPath } from "node:url";
@@ -29,9 +29,15 @@ const completed = /^(?:model saved|custom model saved|saved successfully|模型�
 const authRejected = /(?:\b401\b|invalid (?:api )?(?:key|credential)|unauthorized|凭据无效|密钥无效|鉴权失败)/i;
 const rendered = (term: WizardTerminal) => term.view().flatMap(row => row ? [row.text] : []);
 const includes = (term: WizardTerminal, pattern: RegExp) => rendered(term).some(line => pattern.test(line));
-const ptyHelper = basename(process.argv[1] ?? "") === "module-worker.mjs"
-  ? unpackedPath(join(dirname(process.argv[1]), "hikoo-pty-helper"))
-  : fileURLToPath(new URL("../../ai-throne-runtime/dist/hikoo-pty-helper", import.meta.url));
+export function resolveQoderPtyHelper(entry = process.argv[1] ?? ""): string {
+  if (basename(entry) !== "module-worker.mjs") {
+    return fileURLToPath(new URL("../../ai-throne-runtime/dist/hikoo-pty-helper", import.meta.url));
+  }
+  const contents = /^(.*[/\\]Contents)[/\\]Resources[/\\]app\.asar(?:\.unpacked)?[/\\]/.exec(entry)?.[1];
+  const external = contents && join(contents, "Helpers", "hikoo-pty-helper");
+  return external && existsSync(external) ? external : unpackedPath(join(dirname(entry), "hikoo-pty-helper"));
+}
+const ptyHelper = resolveQoderPtyHelper();
 
 type AttachTerminal = (options: { socketPath: string; scriptPath: string; signal?: AbortSignal }) => Promise<void>;
 type TerminalBridge = { client?: Socket; detach(): Promise<void> };

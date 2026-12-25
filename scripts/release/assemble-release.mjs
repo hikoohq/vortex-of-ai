@@ -7,12 +7,15 @@ import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { releaseStatement } from "../../packages/ai-law-contracts/dist/plugin.js";
 import {
+  APPS,
   artifactFormat,
   assertSingleSpkiPublicKeyPem,
   assertUniqueAssetNames,
   CORE_PLUGIN_REPOS,
   findReleaseApp,
+  isStrictSemver,
   normalizeArtifactFilename,
+  RELEASE_TARGETS,
   resolveDesktopIconPath,
 } from "./release-catalog.mjs";
 
@@ -24,19 +27,33 @@ const { values } = parseArgs({ options: {
   build: string, label: string, identity: string, platform: string, arch: string, dmg: flag, zip: flag,
   notarize: flag, "notary-profile": string, "require-signed": flag, "win-sign": flag,
   "installer-formats": string, "skip-installer": flag, "min-supported-version": string,
-  "skip-desktop": flag,
+  "skip-desktop": flag, "stage-unsigned": flag, "windows-signed": flag, apps: string,
 } });
+const stageUnsigned = Boolean(values["stage-unsigned"]);
 const reusePluginsDir = values["reuse-plugins"] ? resolve(values["reuse-plugins"]) : undefined;
 const keyFile = values.key ?? process.env.HIKOO_RELEASE_KEY_FILE;
-if (!values.out || !values.pub || (!reusePluginsDir && !keyFile))
+if (!values.out || (!stageUnsigned && (!values.pub || (!reusePluginsDir && !keyFile))))
   throw new Error("Supply --out, --pub, and either --key (or HIKOO_RELEASE_KEY_FILE) or --reuse-plugins.");
+if (stageUnsigned) {
+  const signingSecrets = ["HIKOO_RELEASE_PRIVATE_KEY_PEM", "HIKOO_RELEASE_PUBLIC_KEY_PEM", "WIN_CSC_LINK", "WIN_CSC_KEY_PASSWORD",
+    "WIN_CSC_SHA1", "HIKOO_WIN_SIGN_COMMAND", "MACOS_CERTIFICATE_P12", "MACOS_CERTIFICATE_PASSWORD", "MACOS_SIGN_IDENTITY",
+    "APPLE_API_KEY_P8", "APPLE_API_KEY", "APPLE_APP_SPECIFIC_PASSWORD"];
+  if (keyFile || values.pub || reusePluginsDir || values.identity || values.notarize || values["require-signed"] ||
+      values["win-sign"] || values.dmg || values.zip || signingSecrets.some(name => process.env[name])) {
+    throw new Error("--stage-unsigned must run without signing keys, credentials, or signing and installer options.");
+  }
+  if (values["skip-desktop"] || values["standalone-plugin"] || values["app-name"] || values["bundle-id"] || values.icon ||
+      (values.apps && !["all", "main-only"].includes(values.apps))) {
+    throw new Error("--stage-unsigned builds catalog applications; use --apps all or --apps main-only.");
+  }
+}
 const root = fileURLToPath(new URL("../../", import.meta.url)), out = resolve(values.out);
-const key = keyFile ? resolve(keyFile) : undefined, pub = resolve(values.pub);
+const key = keyFile ? resolve(keyFile) : undefined, pub = values.pub ? resolve(values.pub) : undefined;
 const pack = join(root, "packages/ai-tide-core/scripts/pack-release.mjs");
 const platform = values.platform ?? process.platform, arch = values.arch ?? process.arch;
 const build = values.build ?? new Date().toISOString().replace(/[-:.TZ]/g, "");
-const pem = await readFile(pub, "utf8"), publicKey = assertSingleSpkiPublicKeyPem(pem);
-if (!reusePluginsDir) {
+const pem = pub && await readFile(pub, "utf8"), publicKey = pub && assertSingleSpkiPublicKeyPem(pem);
+if (!stageUnsigned && !reusePluginsDir) {
   try {
     const signingKey = createPrivateKey(await readFile(key));
     if (signingKey.asymmetricKeyType !== "ed25519" || !createPublicKey(signingKey).equals(publicKey)) {
@@ -46,6 +63,12 @@ if (!reusePluginsDir) {
     throw new Error("Release signing requires a matching Ed25519 keypair.");
   }
 }
+if (stageUnsigned && !RELEASE_TARGETS.some(target => target.platform === platform && target.arch === arch)) {
+  throw new Error(`Unsupported unsigned-stage target ${platform}-${arch}.`);
+}
+const windowsSigned = platform === "win32" && (stageUnsigned ? Boolean(values["windows-signed"]) :
+  !values["skip-installer"] && Boolean(values["win-sign"] || values["require-signed"] ||
+    process.env.HIKOO_WIN_SIGN_COMMAND?.trim() || process.env.WIN_CSC_LINK?.trim() || process.env.WIN_CSC_SHA1?.trim()));
 const sha256 = (data) => createHash("sha256").update(data).digest("hex");
 const readJson = async (file) => JSON.parse(await readFile(file, "utf8"));
 const runPnpm = (args, opts) => {
@@ -67,13 +90,17 @@ const runPnpm = (args, opts) => {
 const relativePath = (file) => relative(out, file).split(sep).join("/");
 const standalonePlugin = values["standalone-plugin"]?.trim() || undefined;
 const workspace = resolve(values.workspace ?? join(root, ".."));
-const marketDirs = async (kind) => {
+const marketDirs = async (kind, shared = false) => {
   const modern = join(workspace, "market-of-ai", "plugins", kind);
   const group = existsSync(modern) ? modern : join(workspace, "market-of-ai", kind), found = [];
   if (!existsSync(group)) return found;
-  for (const entry of await readdir(group, { withFileTypes: true }))
-    if (entry.isDirectory() && existsSync(join(group, entry.name, "plugin.json"))) found.push(join(group, entry.name));
-  return found;
+  for (const entry of await readdir(group, { withFileTypes: true })) {
+    if (!entry.isDirectory()) continue;
+    const dir = join(group, entry.name);
+    const plugin = existsSync(join(dir, "plugin.json"));
+    if (shared ? !plugin && existsSync(join(dir, "package.json")) : plugin) found.push(dir);
+  }
+  return found.sort();
 };
 const dirs = values.plugin ? [...values.plugin] : [];
 let standaloneManifest;
@@ -111,29 +138,33 @@ if (standalonePlugin) {
 }
 
 const pluginOut = join(out, "plugins"), manifestPath = join(out, "release-manifest.json"), sumsPath = join(out, "SHA256SUMS.txt");
-const plugins = [], files = [manifestPath];
+const plugins = [], unsignedManifests = new Map(), files = [manifestPath];
 const checksumsByPath = new Map();
+if (stageUnsigned && existsSync(out) && (await readdir(out)).length > 0) {
+  throw new Error("Unsigned staging requires a fresh --out directory.");
+}
 await mkdir(pluginOut, { recursive: true });
-const bundled = values["skip-desktop"] ? undefined : await mkdtemp(join(out, ".bundled-"));
+const bundled = stageUnsigned || values["skip-desktop"] ? undefined : await mkdtemp(join(out, ".bundled-"));
 const pluginBuildEnv = {
   ...process.env,
   ...(process.platform === "darwin" && values.identity && values.identity !== "-"
     ? { MACOS_SIGN_IDENTITY: values.identity }
     : {}),
 };
-if (!reusePluginsDir) {
-  for (const prebuildDir of [
-    join(workspace, "market-of-ai", "plugins", "harness-adapters", "agent-desktop-core"),
-    join(workspace, "market-of-ai", "plugins", "system", "_shared"),
-  ]) {
-    if (existsSync(join(prebuildDir, "package.json"))) {
-      runPnpm(["run", "build"], { cwd: prebuildDir, env: pluginBuildEnv, stdio: ["ignore", 2, 2] });
+try {
+  if (!reusePluginsDir) {
+    for (const prebuildDir of [
+      ...await marketDirs("harness-adapters", true),
+      join(workspace, "market-of-ai", "plugins", "system", "_shared"),
+    ]) {
+      if (existsSync(join(prebuildDir, "package.json"))) {
+        runPnpm(["run", "build"], { cwd: prebuildDir, env: pluginBuildEnv, stdio: ["ignore", 2, 2] });
+      }
     }
   }
-}
-try {
   for (const dir of new Set(dirs.map(path => resolve(path)).sort())) {
-    const { id: pluginId, version, platforms } = await readJson(join(dir, "plugin.json"));
+    const manifest = await readJson(join(dir, "plugin.json"));
+    const { id: pluginId, version, platforms } = manifest;
     const target = !platforms?.length || platforms.includes("any") ? "any" : platform + "-" + arch;
     let archive;
     if (reusePluginsDir) {
@@ -153,8 +184,14 @@ try {
           execFileSync("/usr/bin/codesign", ["--verify", "--strict", axHelper], { stdio: ["ignore", 2, 2] });
         }
       }
-      const args = [pack, "--dir", dir, "--out", pluginOut, "--key", key, "--target", target];
+      const args = [pack, "--dir", dir, "--out", pluginOut, ...(stageUnsigned ? ["--unsigned"] : ["--key", key]), "--target", target];
       archive = execFileSync(process.execPath, args, { encoding: "utf8" }).trim().split(/\r?\n/).at(-1);
+    }
+    if (stageUnsigned) {
+      if (unsignedManifests.has(pluginId)) throw new Error(`Duplicate unsigned plugin ID: ${pluginId}.`);
+      unsignedManifests.set(pluginId, manifest);
+      plugins.push({ pluginId, version, target, archive: relativePath(archive) });
+      continue;
     }
     const signaturePath = archive + ".signature.json", sig = await readJson(signaturePath);
     const digest = sha256(await readFile(archive));
@@ -168,6 +205,49 @@ try {
     checksumsByPath.set(relativePath(archive), digest);
     if (bundled) for (const file of [archive, signaturePath]) await copyFile(file, join(bundled, basename(file)));
   }
+  if (stageUnsigned) await writeUnsignedStage();
+  else await writeSignedRelease();
+} finally {
+  if (bundled) await rm(bundled, { recursive: true, force: true });
+}
+
+function buildDesktop(desktopOut, args) {
+  const stdout = runPnpm(["--silent", "--filter", "@hikoo-core/ai-sky-shell", "run", "pack:desktop", "--",
+    "--out", desktopOut, "--build", build, "--platform", platform, "--arch", arch,
+    ...(windowsSigned ? ["--windows-signed"] : []), ...args], { cwd: root, encoding: "utf8", stdio: ["ignore", "pipe", 2] });
+  return stdout.split(/\r?\n/).map(line => line.trim())
+    .filter(line => line && !line.startsWith(">") && existsSync(line) && statSync(line).isDirectory());
+}
+
+async function writeUnsignedStage() {
+  const product = await readJson(join(root, "packages/ai-sky-shell/desktop/package.json"));
+  const appVersion = values["app-version"]?.trim() || product.version;
+  if (!isStrictSemver(appVersion)) throw new Error("Unsigned desktop stage requires a strict SemVer app version.");
+  const apps = [];
+  for (const app of values.apps === "all" ? APPS : APPS.slice(0, 1)) {
+    const standalone = app.pluginId ? unsignedManifests.get(app.pluginId) : undefined;
+    if (app.pluginId && (!standalone?.ui || (standalone.ui.modes && !standalone.ui.modes.includes("standalone")))) {
+      throw new Error(`Unsigned stage needs standalone plugin ${app.pluginId}.`);
+    }
+    const output = join(out, "desktop", app.appCode);
+    const directories = buildDesktop(output, ["--unsigned", "--name", app.name, "--bundle-id", app.bundleId, "--version", appVersion,
+      ...(standalone ? ["--standalone-plugin", app.pluginId, "--title", standalone.ui.title ?? standalone.name ?? app.name] : [])]);
+    const expected = join(output, `${app.name}-${platform}-${arch}`);
+    if (directories.length !== 1 || resolve(directories[0]) !== expected) {
+      throw new Error(`Unsigned desktop build did not produce ${expected}.`);
+    }
+    const pluginIds = plugins.map(({ pluginId }) => pluginId).filter(id => !standalone || id === app.pluginId ||
+      (standalone.privileges?.includes("harness") && unsignedManifests.get(id).kind === "harness-adapter"));
+    apps.push({ appCode: app.appCode, pluginIds });
+  }
+  const meta = { specVersion: "1", platform, arch, appVersion, build, label: values.label ?? build, windowsSigned,
+    minSupportedVersion: values["min-supported-version"]?.trim() || undefined, plugins, apps };
+  const stageManifest = join(out, "unsigned-stage.json");
+  await writeFile(stageManifest, JSON.stringify(meta, null, 2) + "\n");
+  console.log(stageManifest);
+}
+
+async function writeSignedRelease() {
   const appName = values["app-name"]?.trim() || undefined;
   const bundleId = values["bundle-id"]?.trim() || undefined;
   const defaultDesktopPkg = await readJson(join(root, "packages/ai-sky-shell/desktop/package.json"));
@@ -194,16 +274,10 @@ try {
       ...(appVersion ? ["--version", appVersion] : []),
       ...(icon ? ["--icon", icon] : []),
     ];
-    const packOut = runPnpm(["--silent", "--filter", "@hikoo-core/ai-sky-shell", "run", "pack:desktop", "--", "--out", desktopOut,
-      "--key", pub, "--bundled", bundled, "--build", build, "--platform", platform, "--arch", arch, ...extraArgs, ...formats], { cwd: root, encoding: "utf8", stdio: ["ignore", "pipe", 2] });
-    const builtDirs = packOut
-      .trim()
-      .split(/\r?\n/)
-      .map(s => s.trim())
-      .filter(s => s && !s.startsWith(">") && existsSync(s) && statSync(s).isDirectory());
+    const builtDirs = buildDesktop(desktopOut, ["--key", pub, "--bundled", bundled, ...extraArgs, ...formats]);
     if ((platform === "win32" || platform === "linux") && !values["skip-installer"]) {
       if (builtDirs.length === 0) {
-        throw new Error(`pack:desktop produced no output directory for ${platform}-${arch}. Raw stdout:\n${packOut}`);
+        throw new Error(`pack:desktop produced no output directory for ${platform}-${arch}.`);
       }
       const packInstaller = join(root, "packages/ai-sky-shell/scripts/pack-installer.mjs");
       for (const builtDir of builtDirs) {
@@ -215,7 +289,7 @@ try {
           ...(appVersion ? ["--version", appVersion] : []),
           ...(values["installer-formats"] ? ["--formats", values["installer-formats"]] : []),
           ...(icon ? ["--icon", icon] : []),
-          ...(values["win-sign"] ? ["--win-sign"] : []),
+          ...(windowsSigned || values["win-sign"] ? ["--win-sign"] : []),
           ...(values["require-signed"] ? ["--require-signed"] : []),
         ];
         execFileSync(process.execPath, installerArgs, { cwd: root, stdio: ["ignore", 2, 2] });
@@ -223,9 +297,7 @@ try {
     }
     const isSigned = platform === "darwin"
       ? Boolean(values.identity && values.identity.trim() !== "-")
-      : platform === "win32"
-        ? Boolean(values["win-sign"] || values["require-signed"] || process.env.HIKOO_WIN_SIGN_COMMAND || process.env.WIN_CSC_LINK || process.env.WIN_CSC_SHA1)
-        : false;
+      : windowsSigned;
     const isNotarized = platform === "darwin" && Boolean(values.notarize);
     const entries = await readdir(desktopOut, { withFileTypes: true });
     const artifacts = entries.filter((entry) => entry.isFile()).map(({ name }) => ({
@@ -287,6 +359,4 @@ try {
   }
   await writeFile(sumsPath, checksums.join("\n") + "\n");
   console.log(manifestPath);
-} finally {
-  if (bundled) await rm(bundled, { recursive: true, force: true });
 }

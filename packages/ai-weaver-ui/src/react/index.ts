@@ -40,6 +40,7 @@ export * from "./historian-distill-drawer.js";
 export * from "./historian-session-picker.js";
 export * from "./knowledge-browser.js";
 export * from "./paper-card.js";
+export * from "./draft-motion.js";
 export type { TabDissolveMode } from "./tab-dissolve.js";
 export * from "./card-density.js";
 export * from "./workbench-list.js";

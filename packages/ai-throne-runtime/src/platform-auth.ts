@@ -258,7 +258,6 @@ export {
   resolveAnchoredIntakeTarget,
   writeConfinedResponseFile,
   type AnchoredIntakeTarget,
-  type ConfinedRollbackOutcome,
   type ConfinedWriteHooks,
 } from "./fs-confinement.js";
 import {

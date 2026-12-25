@@ -133,23 +133,16 @@ const runtimeUsageInput = z.strictObject({
 });
 const wizardText = z.string().trim().min(1).max(160).refine(value => !/[\x00-\x1f\x7f]/.test(value));
 const configureGatewayInput = z.strictObject({
-  targetId: z.enum([
-    "qoder-cli", "qoder-cn-cli", "traework-desktop", "traework-cn-desktop",
-    "workbuddy-desktop", "workbuddy-ai-desktop", "codebuddy-cli", "codebuddy-cn-cli",
-  ]),
+  targetId: hikooIdSchema,
   baseUrl: z.string().regex(/^http:\/\/127\.0\.0\.1:[1-9]\d{0,4}(?:\/v1)?\/?$/).refine(value => URL.canParse(value)),
   modelId: wizardText, modelName: wizardText.optional(), apiKey: z.string().regex(/^sk-hikoo-g-[a-f0-9]{24}-[a-f0-9]{64}$/).optional(),
   phase: z.enum(["probe", "commit"]).optional(),
   probeToken: z.string().regex(/^hikoo-loopback-probe-[a-f0-9]{24}$/).optional(),
   protocol: z.enum(["openai-chat", "openai-responses", "anthropic-messages"]).optional(), timeoutMs: z.number().int().positive().max(660_000).optional(),
-}).refine(({ targetId, phase, probeToken, apiKey }) => {
+}).refine(({ phase, probeToken, apiKey }) => {
   if (phase === "probe") return Boolean(probeToken) && apiKey === undefined;
   if (phase === "commit") return Boolean(apiKey && probeToken);
-  if (targetId === "workbuddy-desktop" || targetId === "workbuddy-ai-desktop" ||
-      targetId === "codebuddy-cli" || targetId === "codebuddy-cn-cli") {
-    return probeToken === undefined;
-  }
-  return apiKey === undefined && probeToken === undefined;
+  return probeToken === undefined;
 }, "Invalid gateway wizard credentials for this phase.");
 const wizardResult = z.object({
   ok: z.boolean(), saved: z.boolean(), stage: wizardText,
@@ -1549,9 +1542,14 @@ export class OpenResources {
       ({ ok: false, saved: false, stage: "preflight", stages: [], errorCode, message });
     if (this.gatewayWizards.has(targetId)) return fail("FAILED", "该引擎已有一个配置向导在运行。");
     this.gatewayWizards.add(targetId);
+    const invalidCredentials = invalidArgument("harnesses.configureGateway: Invalid gateway wizard credentials for this phase.");
     try {
       await this.adaptersReady?.();
       const adapter = this.chase.adapters.get(targetId);
+      if (options.phase === undefined && options.apiKey !== undefined &&
+          !adapter?.capabilities.externalKeyConfig?.endsWith("-models-json")) {
+        throw invalidCredentials;
+      }
       if (!adapter?.configureGateway) return fail("UNSUPPORTED", "此引擎暂不提供自动配置向导。");
       const { resources } = await readCatalog(this.home, ["harness"]);
       let entryPath: string | undefined;
@@ -1567,7 +1565,8 @@ export class OpenResources {
       const { stages, stage, message, ...rest } = result.data;
       return { ...rest, stage: clean(stage), ...(message && { message: clean(message) }),
         stages: stages.map(({ stage, detail, status }) => ({ stage: clean(stage), status, ...(detail && { detail: clean(detail) }) })) };
-    } catch {
+    } catch (error) {
+      if (error === invalidCredentials) throw error;
       return fail("FAILED", "配置向导未能完成，请检查引擎状态后重试。");
     } finally {
       this.gatewayWizards.delete(targetId);

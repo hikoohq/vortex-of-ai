@@ -49,6 +49,13 @@ if (process.argv.includes("--throne-service")) {
   const appVersion = typeof product.version === "string" && product.version.trim() ? product.version.trim() : undefined;
   if (appVersion) process.env.HIKOO_APP_VERSION = appVersion;
   function loadBundledReleasePublicKey() {
+    if (app.isPackaged) {
+      try {
+        return readFileSync(join(process.resourcesPath, "official-key.pem"), "utf8").trim();
+      } catch (error) {
+        if (error.code !== "ENOENT") throw error;
+      }
+    }
     if (process.env.HIKOO_RELEASE_PUBLIC_KEY_PEM?.trim()) {
       return process.env.HIKOO_RELEASE_PUBLIC_KEY_PEM.trim();
     }
@@ -545,6 +552,7 @@ if (process.argv.includes("--throne-service")) {
     appVersion,
     ...(releasePublicKeyPem ? { releasePublicKeyPem } : {}),
     verifyNativeUpdateSignature: app.isPackaged,
+    requireWindowsAuthenticode: Boolean(product.windowsSigned),
     finishVersionHandoff: async () => {
       if (restarting || shuttingDownAll || !client || client.isClosed) return;
       restarting = true;

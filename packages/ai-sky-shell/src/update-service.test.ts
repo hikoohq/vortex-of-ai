@@ -15,7 +15,7 @@ import { unavailable } from "@hikoo-core/ai-law-contracts";
 import { probeProxyEndpoint } from "@hikoo-core/ai-tide-core/net";
 import { configureProcessLogFile, PlatformAccountGateway, SecretVault } from "@hikoo-core/ai-throne-runtime";
 import { buildReleaseSignaturePayload, compareSemver, DesktopUpdateService, installMacosDmgUpdate, isValidFullSemver,
-  loadOrCreateClientKey, sweepMacosUpdateStaging, type DesktopUpdateServiceOptions, type UpdateChannel } from "./update-service.js";
+  loadOrCreateClientKey, sweepMacosUpdateStaging, verifyNativeInstallerSignature, type DesktopUpdateServiceOptions, type UpdateChannel } from "./update-service.js";
 
 function isolateHikooHome(t: TestContext, homeDir: string): void {
   const before = process.env.HIKOO_HOME;
@@ -948,6 +948,103 @@ test("DesktopUpdateService verifies Ed25519 release signatures and OS code signa
   const result = { started: true, mode: "auto-install", path: dl.downloadedPath };
   assert.deepEqual(await Promise.all([svcGood.installAndRestart(), svcGood.installAndRestart()]), [result, result]);
   assert.equal(install.mock.callCount(), 2);
+});
+
+test("Windows update checks Authenticode and only accepts NotSigned with verified Ed25519 on an unsigned baseline", async t => {
+  const payload = Buffer.from("Windows release fixture");
+  const { publicKey, privateKey } = generateKeyPairSync("ed25519");
+  const pem = publicKey.export({ type: "spki", format: "pem" }).toString();
+  const release = { appCode: "desktop-main", channel: "stable", version: "0.1.7", os: "windows", arch: "x64" } as const;
+  const digest = createHash("sha256").update(payload).digest("hex");
+  const signature = cryptoSign(null, buildReleaseSignaturePayload(release, digest), privateKey).toString("base64");
+  let servedSignature: string | undefined;
+  const options = await localUpdates(t, (url, _req, res) => {
+    if (url.pathname !== "/api/releases/latest") return res.end(payload);
+    res.end(JSON.stringify({
+      ...fixtureRelease(url.origin, release.version, payload),
+      app_code: release.appCode, os: release.os, arch: release.arch,
+      download_url: url.origin + "/Hikoo-win32-x64-setup.exe", signature: servedSignature,
+    }));
+  });
+
+  const cases: {
+    title: string;
+    status: string;
+    accepted: boolean;
+    requireWindowsAuthenticode?: boolean;
+    withoutKey?: boolean;
+    invalidSignature?: boolean;
+    publicKeyProblem?: "missing" | "invalid";
+  }[] = [
+    { title: "signed update on an unsigned baseline", status: "Valid", accepted: true },
+    { title: "signed update on a signed baseline", status: "Valid", requireWindowsAuthenticode: true, accepted: true },
+    { title: "unsigned update with verified Ed25519", status: "NotSigned", accepted: true },
+    { title: "unsigned update without Ed25519", status: "NotSigned", withoutKey: true, accepted: false },
+    { title: "unsigned update with invalid Ed25519", status: "NotSigned", invalidSignature: true, accepted: false },
+    { title: "unsigned update would downgrade signed baseline", status: "NotSigned", requireWindowsAuthenticode: true, accepted: false },
+    ...[false, true].flatMap(requireWindowsAuthenticode =>
+      (["missing", "invalid"] as const).map(publicKeyProblem => ({
+        title: "native Valid with a " + publicKeyProblem + " public key on " +
+          (requireWindowsAuthenticode ? "signed" : "unsigned") + " baseline",
+        status: "Valid", requireWindowsAuthenticode, publicKeyProblem, accepted: false,
+      }))),
+    ...["HashMismatch", "NotTrusted", "Incompatible", "UnknownError", "", "command failed"].flatMap(status =>
+      [false, true].map(requireWindowsAuthenticode => ({
+        title: (status || "empty status") + " on " + (requireWindowsAuthenticode ? "signed" : "unsigned") + " baseline",
+        status, requireWindowsAuthenticode, accepted: false,
+      }))),
+  ];
+  for (const fixture of cases) {
+    await t.test(fixture.title, async t => {
+      servedSignature = fixture.withoutKey ? undefined : fixture.invalidSignature ? "invalid" : signature;
+      const run = t.mock.fn(async (file: string, args: string[]) => {
+        assert.equal(file, "powershell");
+        assert.ok(args.at(-1)?.includes("Get-AuthenticodeSignature"));
+        assert.match(args.at(-1) ?? "", /\.exe'/);
+        if (fixture.status === "command failed") throw new Error(fixture.status);
+        return { stdout: fixture.status + "\r\n", stderr: "" };
+      });
+      const svc = new DesktopUpdateService({
+        ...options, platform: "win32", arch: "x64",
+        downloadsDir: join(options.downloadsDir, fixture.title),
+        releasePublicKeyPem: fixture.publicKeyProblem === "invalid" ? "invalid fixture public key"
+          : fixture.withoutKey || fixture.publicKeyProblem === "missing" ? undefined : pem,
+        // Packaged builds require the release signature even without a usable public key.
+        requireSignature: fixture.publicKeyProblem ? true : undefined,
+        requireWindowsAuthenticode: fixture.requireWindowsAuthenticode,
+        verifyNativeSignature: true,
+        verifyOsSignature: (path, platform, allowUnsigned) => verifyNativeInstallerSignature(path, platform, allowUnsigned, run),
+      });
+      await svc.checkForUpdates();
+      if (fixture.accepted) {
+        const state = await svc.downloadVerifiedUpdate();
+        assert.equal(state.downloadState, "verified");
+        assert.deepEqual(await readFile(state.downloadedPath!), payload);
+      } else {
+        await assert.rejects(svc.downloadVerifiedUpdate(), fixture.invalidSignature || fixture.publicKeyProblem
+          ? /Ed25519/ : /OS code-signature/);
+        assert.equal(svc.getState().downloadedPath, undefined);
+      }
+      assert.equal(run.mock.callCount(), fixture.invalidSignature || fixture.publicKeyProblem ? 0 : 1);
+    });
+  }
+});
+
+test("macOS native verification still requires Ed25519 and invokes Gatekeeper for a DMG", async t => {
+  const bytes = Buffer.from("unsigned DMG fixture");
+  const options = await localUpdates(t, (url, _req, res) => {
+    res.end(url.pathname === "/api/releases/latest" ? JSON.stringify(fixtureRelease(url.origin, "0.1.7", bytes)) : bytes);
+  });
+  const service = new DesktopUpdateService({ ...options, verifyNativeSignature: true });
+  await service.checkForUpdates();
+  await assert.rejects(service.downloadVerifiedUpdate(), /Ed25519 release signature/);
+  const run = t.mock.fn(async (file: string, args: string[]) => {
+    assert.equal(file, "/usr/sbin/spctl");
+    assert.ok(args.includes("context:primary-signature"));
+    throw new Error("Gatekeeper rejection");
+  });
+  await assert.rejects(verifyNativeInstallerSignature("fixture.dmg", "darwin", true, run), /Gatekeeper rejection/);
+  assert.equal(run.mock.callCount(), 1);
 });
 
 test("DesktopUpdateService persists a 0600 32-byte random hex client key, reuses it, and heals corrupted or symlinked files atomically", async (t) => {

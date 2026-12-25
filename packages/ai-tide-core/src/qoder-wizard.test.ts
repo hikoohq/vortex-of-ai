@@ -1,15 +1,33 @@
 import { strict as assert } from "node:assert";
 import { test, type TestContext } from "node:test";
-import { mkdtemp, open, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, open, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { once } from "node:events";
 import { createServer } from "node:http";
 import { connect, type AddressInfo } from "node:net";
+import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { runQoderWizard, type QoderWizardDriver, type QoderWizardInput } from "./qoder-wizard.js";
 import { WizardTerminal } from "./wizard-terminal.js";
-import { closeQoderHandovers, configureQoderGateway, hasQoderHandover } from "./qoder-pty.js";
+import { closeQoderHandovers, configureQoderGateway, hasQoderHandover, resolveQoderPtyHelper } from "./qoder-pty.js";
 import { spawnOwned } from "./process.js";
+
+test("Qoder PTY resolves the macOS bundled helper before the legacy unpacked helper", async t => {
+  const root = await mkdtemp(join(tmpdir(), "Hikoo Qoder PTY "));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const contents = join(root, "Hikoo.app", "Contents");
+  const worker = join(contents, "Resources", "app.asar.unpacked", "node_modules", "@hikoo-core", "ai-throne-runtime", "dist", "module-worker.mjs");
+  const legacy = join(dirname(worker), "hikoo-pty-helper");
+  const external = join(contents, "Helpers", "hikoo-pty-helper");
+  await mkdir(dirname(legacy), { recursive: true });
+  await writeFile(legacy, "legacy", { mode: 0o755 });
+  assert.equal(resolveQoderPtyHelper(worker), legacy);
+  await mkdir(dirname(external), { recursive: true });
+  await writeFile(external, "external", { mode: 0o755 });
+  assert.equal(resolveQoderPtyHelper(worker), external);
+  assert.equal(resolveQoderPtyHelper(worker.replace("app.asar.unpacked", "app.asar")), external);
+  assert.equal(resolveQoderPtyHelper(join(root, "dist", "module-worker.mjs")), join(root, "dist", "hikoo-pty-helper"));
+});
 
 test("private macOS PTY logs in on the same terminal, isolates the key and hands off on ambiguity",
   { skip: process.platform !== "darwin", timeout: 50_000 }, async t => {
