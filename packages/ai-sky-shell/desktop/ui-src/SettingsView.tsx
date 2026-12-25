@@ -1646,6 +1646,7 @@ export function SettingsView({
   runtimeState = null,
 }: SettingsViewProps) {
   useUiLocale();
+  const bridge = useUiBridge();
   const [networkHasError, setNetworkHasError] = useState(false);
 
   const evaluationEnabled = isEvaluationFeatureEnabled(evaluationMode);
@@ -1684,6 +1685,8 @@ export function SettingsView({
       label: tr("sky.settings.tabCredentials", "凭据与授权"),
       content: (
         <CredentialsSettingsTab
+          key={runtimeState?.activeTarget.hostId ?? bridge?.nodeId ?? "local"}
+          nodeId={runtimeState?.activeTarget.hostId ?? bridge?.nodeId ?? "local"}
           active={active && effectiveActiveTab === "credentials"}
           focusRequest={credentialsFocusRequest}
           onChanged={onCredentialsChanged}
@@ -1705,7 +1708,12 @@ export function SettingsView({
     {
       id: "remote",
       label: tr("sky.settings.tabRemote", "远程接入"),
-      content: <RemoteSettingsTab active={active && effectiveActiveTab === "remote"} />,
+      content: (
+        <RemoteSettingsTab
+          key={runtimeState?.activeTarget.hostId ?? bridge?.nodeId ?? "local"}
+          active={active && effectiveActiveTab === "remote"}
+        />
+      ),
     },
     {
       id: "system",

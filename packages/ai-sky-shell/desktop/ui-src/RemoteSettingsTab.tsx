@@ -101,7 +101,7 @@ function tierBadge(tier?: ConnectionTier): { tone: StatusTone; label: string } {
     case "relay":
       return { tone: "working", label: tr("sky.settings.remoteTierRelay", "安全中继") };
     default:
-      return { tone: "idle", label: tr("sky.settings.remoteTierOffline", "离线") };
+      return { tone: "idle", label: tr("sky.settings.remoteTierIdleInbound", "未连入本机") };
   }
 }
 
@@ -1022,6 +1022,14 @@ export function RemoteSettingsTab({ active }: RemoteSettingsTabProps) {
                         </div>
                         <StatusBadge tone={badge.tone}>{badge.label}</StatusBadge>
                       </div>
+                      {!dev.activeTier && boundNodes.some((b) => (b.hostAlias || b.hostId) === dev.deviceName) ? (
+                        <p className="sky-ext-mcp-desc">
+                          {tr(
+                            "sky.settings.remoteInboundHint",
+                            "对方当前未连入本机，不影响你主动访问对方运行环境。",
+                          )}
+                        </p>
+                      ) : null}
                       <div className="sky-mobile-device-meta">
                         <span>
                           {tr("sky.settings.remotePairedAt", "配对时间：{time}", {
@@ -1098,8 +1106,13 @@ export function RemoteSettingsTab({ active }: RemoteSettingsTabProps) {
                     className="sky-mobile-textarea sky-mobile-code"
                     data-field="remote-bind-code"
                     rows={2}
+                    disabled={bindingBusy}
                     value={bindCodeInput}
-                    onChange={(e) => setBindCodeInput(e.target.value)}
+                    onChange={(e) => {
+                      const next = e.target.value;
+                      if (next.trim() !== bindCodeInput.trim()) setBindMutual(false);
+                      setBindCodeInput(next);
+                    }}
                     placeholder={tr("sky.runtime.pairPlaceholder", "粘贴目标运行环境的一次性配对码")}
                   />
                 </label>
@@ -1141,9 +1154,13 @@ export function RemoteSettingsTab({ active }: RemoteSettingsTabProps) {
                   <Button
                     size="small"
                     variant="quiet"
+                    disabled={bindingBusy}
+                    data-action="remote-bind-cancel"
                     onClick={() => {
+                      if (bindingBusy) return;
                       setBindBoxOpen(false);
                       setBindCodeInput("");
+                      setBindMutual(false);
                     }}
                   >
                     {tr("sky.settings.remoteCancel", "取消")}
@@ -1158,8 +1175,14 @@ export function RemoteSettingsTab({ active }: RemoteSettingsTabProps) {
                   data-action="remote-open-pair"
                   onClick={() => {
                     if (capabilities.container !== "electron") {
-                      void bridge?.invoke("shell.runtime.openPairing", {}).catch(() => setBindBoxOpen(true));
+                      void bridge?.invoke("shell.runtime.openPairing", {}).catch(() => {
+                        setBindCodeInput("");
+                        setBindMutual(false);
+                        setBindBoxOpen(true);
+                      });
                     } else {
+                      setBindCodeInput("");
+                      setBindMutual(false);
                       setBindBoxOpen(true);
                     }
                   }}

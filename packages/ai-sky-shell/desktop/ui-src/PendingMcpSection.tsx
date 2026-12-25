@@ -23,6 +23,7 @@ export interface McpBindingPreviewState {
 }
 
 export interface PendingMcpSectionProps {
+  scopeKey?: string;
   bindings: readonly ReferencedMcpBinding[];
   previews: Readonly<Record<string, McpBindingPreviewState>>;
   mcpSecretConfigured: Readonly<Record<string, boolean>>;
@@ -33,6 +34,7 @@ export interface PendingMcpSectionProps {
 }
 
 export function PendingMcpSection({
+  scopeKey,
   bindings,
   previews,
   mcpSecretConfigured,
@@ -48,6 +50,20 @@ export function PendingMcpSection({
   const [busyKey, setBusyKey] = useState<string | null>(null);
   const [showGranted, setShowGranted] = useState(false);
   const prevDigestsRef = useRef<Record<string, string>>({});
+  const prevScopeRef = useRef<{ scopeKey: string | undefined; onConfirm: typeof onConfirm }>({
+    scopeKey,
+    onConfirm,
+  });
+
+  // W3-B05: Reset secret drafts whenever the owning node scope or confirmation target changes.
+  useEffect(() => {
+    const prev = prevScopeRef.current;
+    if (prev.scopeKey === scopeKey && prev.onConfirm === onConfirm) return;
+    prevScopeRef.current = { scopeKey, onConfirm };
+    setSecretDrafts({});
+    setBusyKey(null);
+    prevDigestsRef.current = {};
+  }, [scopeKey, onConfirm]);
 
   // D1-8: Automatically prune hidden/stale drafts when a secret becomes configured in Vault
   // or when a binding's preview digest changes.

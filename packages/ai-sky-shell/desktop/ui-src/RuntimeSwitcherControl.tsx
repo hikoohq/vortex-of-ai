@@ -195,7 +195,7 @@ export function SingleNodeScopeBar({ runtimeState, className = "" }: SingleNodeS
           <span className="sky-node-scope-pill-name">{activeName}</span>
         </span>
         <span className="sky-node-scope-hint">
-          {tr("sky.runtime.scopeBarIsolationHint", "设置与密钥严格单机隔离，不会跨机混写")}
+          {tr("sky.runtime.scopeBarIsolationHint", "设置与密钥严格单机隔离")}
         </span>
       </div>
       <div className="sky-node-scope-switch">
@@ -239,6 +239,7 @@ export function RuntimeSwitcherControl({
   const [actionErrorCode, setActionErrorCode] = useState<string | undefined>(undefined);
 
   const popoverRef = useRef<HTMLDivElement | null>(null);
+  const [popoverPos, setPopoverPos] = useState<{ top: number; left: number } | null>(null);
   const switchAttemptRef = useRef(0);
   const pairAttemptRef = useRef(0);
   const stateSeqRef = useRef(0);
@@ -246,6 +247,41 @@ export function RuntimeSwitcherControl({
   const prevHostIdRef = useRef<string | null>(null);
   const onRuntimeStateChangeRef = useRef(onRuntimeStateChange);
   onRuntimeStateChangeRef.current = onRuntimeStateChange;
+
+  useEffect(() => {
+    if (!open) {
+      setPopoverPos(null);
+      if (!pairingBusy) {
+        setPairOpen(false);
+        setPairCode("");
+        setPairMutual(false);
+      }
+      return;
+    }
+    if (
+      typeof window === "undefined" ||
+      typeof document === "undefined" ||
+      typeof document.getElementById !== "function"
+    ) {
+      return;
+    }
+    const updatePosition = () => {
+      const trigger = document.getElementById("btn-sky-runtime");
+      if (!trigger || typeof trigger.getBoundingClientRect !== "function") return;
+      const rect = trigger.getBoundingClientRect();
+      const viewportW = typeof window.innerWidth === "number" && window.innerWidth > 0 ? window.innerWidth : 1280;
+      const popWidth = Math.min(400, Math.max(280, viewportW - 24));
+      const desiredLeft = rect.left + rect.width / 2 - popWidth / 2;
+      const clampedLeft = Math.max(12, Math.min(desiredLeft, viewportW - popWidth - 12));
+      const top = Math.max(44, Math.round(rect.bottom + 6));
+      setPopoverPos({ top, left: Math.round(clampedLeft) });
+    };
+    updatePosition();
+    if (typeof window.addEventListener === "function") {
+      window.addEventListener("resize", updatePosition);
+      return () => window.removeEventListener("resize", updatePosition);
+    }
+  }, [open, pairingBusy]);
 
   const commitState = useCallback((next: ShellRuntimeState) => {
     setRuntimeState(next);
@@ -458,8 +494,16 @@ export function RuntimeSwitcherControl({
       if (!bridge) return;
       setActionError("");
       try {
-        await bridge.invoke("shell.runtime.openWindow", { target });
+        const res = await bridge.invoke<boolean | { opened?: boolean }>("shell.runtime.openWindow", { target });
         if (!mountedRef.current) return;
+        const ok =
+          res === true || (typeof res === "object" && res !== null && (res as { opened?: unknown }).opened === true);
+        if (!ok) {
+          const msg = tr("sky.runtime.openWindowFailed", "当前环境无法打开「{name}」的新窗口。", { name: label });
+          setActionError(msg);
+          toast.push({ tone: "error", text: msg });
+          return;
+        }
         setOpen(false);
         toast.push({
           tone: "ok",
@@ -474,6 +518,32 @@ export function RuntimeSwitcherControl({
     },
     [bridge, toast],
   );
+
+  const handleOpenLocalRemoteSettings = useCallback(async () => {
+    if (bridge && runtimeState && runtimeState.activeTarget.hostId !== "local") {
+      try {
+        const next = await bridge.invoke<ShellRuntimeState>("shell.runtime.switch", {
+          target: "local",
+          keepMultiSelection: runtimeState.selectedNodeIds.length >= 2,
+        });
+        if (!mountedRef.current) return;
+        if (next?.activeTarget?.hostId !== "local") {
+          toast.push({
+            tone: "error",
+            text: tr("sky.runtime.switchLocalFailed", "未能切换回本机配置视图，请手动切回本机后开启远程接入。"),
+          });
+          return;
+        }
+        commitState(next);
+      } catch (err) {
+        if (!mountedRef.current) return;
+        toast.push({ tone: "error", text: formatVortexError(err) });
+        return;
+      }
+    }
+    setOpen(false);
+    onOpenRemoteSettings();
+  }, [bridge, commitState, onOpenRemoteSettings, runtimeState, toast]);
 
   const handleCancelSwitch = useCallback(() => {
     switchAttemptRef.current += 1;
@@ -503,8 +573,10 @@ export function RuntimeSwitcherControl({
     const trimmed = pairCode.trim();
     if (!bridge || !trimmed || pairingBusy) return;
     const effectiveCaps: ShellCapabilities = runtimeState?.capabilities ?? capabilities;
+    const isElectronContainer =
+      capabilities.container === "electron" && effectiveCaps.container === "electron";
     const requestMutual =
-      effectiveCaps.container === "electron" && pairMutual && codeMutualKind !== "one-way";
+      isElectronContainer && pairMutual && codeMutualKind !== "one-way";
     const attempt = ++pairAttemptRef.current;
     setPairingBusy(true);
     setActionError("");
@@ -567,7 +639,10 @@ export function RuntimeSwitcherControl({
   const { activeTarget, boundNodes, selectedNodeIds, selectedTargets, multiViewMode } = runtimeState;
   const effectiveCaps: ShellCapabilities = runtimeState.capabilities ?? capabilities;
   const isRemote = activeTarget.kind === "remote";
-  const canReturnLocal = effectiveCaps.container === "electron";
+  // UX-02 / BEAR-8 guardrail: Outer non-electron container MUST NEVER be promoted to electron by runtimeState.capabilities.
+  const isElectronContainer =
+    capabilities.container === "electron" && effectiveCaps.container === "electron";
+  const canReturnLocal = isElectronContainer;
   const isMulti = selectedNodeIds.length >= 2;
   const selectedTargetById = new Map(selectedTargets.map((t) => [t.hostId, t]));
   const onlineSelectedCount = selectedTargets.filter((t) => t.status === "connected").length;
@@ -662,6 +737,7 @@ export function RuntimeSwitcherControl({
           <div
             ref={popoverRef}
             className="sky-runtime-popover"
+            style={popoverPos ? { top: `${popoverPos.top}px`, left: `${popoverPos.left}px`, right: "auto" } : undefined}
             role="dialog"
             aria-modal="false"
             aria-label={tr("sky.runtime.popoverTitle", "运行环境切换")}
@@ -732,10 +808,7 @@ export function RuntimeSwitcherControl({
                       size="small"
                       variant="primary"
                       data-action="runtime-open-local-remote-settings"
-                      onClick={() => {
-                        setOpen(false);
-                        onOpenRemoteSettings();
-                      }}
+                      onClick={() => void handleOpenLocalRemoteSettings()}
                     >
                       {tr("sky.runtime.openLocalRemoteSettings", "前往本机远程接入设置")}
                     </Button>
@@ -751,6 +824,7 @@ export function RuntimeSwitcherControl({
                 const isPrimary = activeTarget.hostId === entry.hostId;
                 const snap = selectedTargetById.get(entry.hostId);
                 const statusMeta = nodeStatusText(snap);
+                const isRevoked = snap?.status === "revoked";
                 const busy = switchingTarget === entry.hostId;
                 const checkboxDisabled =
                   selectionBusy ||
@@ -780,8 +854,14 @@ export function RuntimeSwitcherControl({
                       type="button"
                       className="sky-runtime-item-btn"
                       data-runtime-option={entry.hostId}
-                      disabled={busy}
-                      onClick={() => void handleSwitch(entry.hostId)}
+                      disabled={isMulti ? checkboxDisabled : busy || isRevoked}
+                      onClick={() => {
+                        if (isMulti) {
+                          void handleToggleNodeSelection(entry.hostId, !isSelected);
+                        } else {
+                          void handleSwitch(entry.hostId);
+                        }
+                      }}
                     >
                       <span className="sky-runtime-node-dot" data-node-slot={slot} aria-hidden="true" />
                       <span className="sky-runtime-item-info">
@@ -790,7 +870,7 @@ export function RuntimeSwitcherControl({
                           {busy
                             ? tr("sky.runtime.switching", "切换中…")
                             : isPrimary && isMulti
-                              ? `${tr("sky.runtime.primaryBadge", "主配置")}${statusMeta.label ? ` · ${statusMeta.label}` : ""}`
+                              ? `${tr("sky.runtime.primaryBadge", "当前配置节点")}${statusMeta.label ? ` · ${statusMeta.label}` : ""}`
                               : isPrimary
                                 ? (entry.isLocal ? tr("sky.runtime.currentBadge", "当前") : tierText || tr("sky.runtime.currentBadge", "当前"))
                                 : isSelected
@@ -814,7 +894,7 @@ export function RuntimeSwitcherControl({
                         <Button
                           size="small"
                           variant="quiet"
-                          disabled={busy}
+                          disabled={busy || isRevoked}
                           data-action="runtime-solo-switch"
                           onClick={() => void handleSwitch(entry.hostId)}
                         >
@@ -825,6 +905,7 @@ export function RuntimeSwitcherControl({
                         <Button
                           size="small"
                           variant="quiet"
+                          disabled={isRevoked}
                           data-action="runtime-open-window"
                           title={tr("sky.runtime.openWindowTitle", "在新窗口打开该运行环境")}
                           onClick={() => void handleOpenWindow(entry.hostId, shortLabel)}
@@ -853,8 +934,13 @@ export function RuntimeSwitcherControl({
                   className="sky-mobile-textarea sky-mobile-code"
                   data-field="runtime-pair-code"
                   rows={3}
+                  disabled={pairingBusy}
                   value={pairCode}
-                  onChange={(e) => setPairCode(e.target.value)}
+                  onChange={(e) => {
+                    const next = e.target.value;
+                    if (next.trim() !== pairCode.trim()) setPairMutual(false);
+                    setPairCode(next);
+                  }}
                   placeholder={tr("sky.runtime.pairPlaceholder", "粘贴目标运行环境的一次性配对码")}
                 />
                 {canReturnLocal ? (
@@ -895,9 +981,11 @@ export function RuntimeSwitcherControl({
                   <Button
                     size="small"
                     variant="quiet"
+                    disabled={pairingBusy}
+                    data-action="runtime-pair-cancel"
                     onClick={() => {
-                      pairAttemptRef.current += 1;
-                      setPairingBusy(false);
+                      if (pairingBusy) return;
+                      setPairCode("");
                       setPairMutual(false);
                       setPairOpen(false);
                     }}
@@ -913,10 +1001,15 @@ export function RuntimeSwitcherControl({
                   variant="primary"
                   data-action="runtime-open-pair"
                   onClick={() => {
-                    if (effectiveCaps.container !== "electron") {
+                    if (!isElectronContainer) {
                       setOpen(false);
-                      void bridge?.invoke("shell.runtime.openPairing", {}).catch(() => setPairOpen(true));
+                      void bridge?.invoke("shell.runtime.openPairing", {}).catch(() => {
+                        setPairCode("");
+                        setPairMutual(false);
+                        setPairOpen(true);
+                      });
                     } else {
+                      setPairCode("");
                       setPairMutual(false);
                       setPairOpen(true);
                     }

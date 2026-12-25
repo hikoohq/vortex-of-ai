@@ -39,6 +39,20 @@ interface LoadedRemoteModule {
     className?: string;
   }>;
   inspectPairingCodeMutualFlag: (rawInput: string) => "unknown" | "one-way" | "mutual";
+  McpSecretsSection: ComponentType<{
+    scopeKey?: string;
+    groups: readonly {
+      mcpId: string;
+      mcpName: string;
+      transport: string;
+      referencedBy: readonly { id: string; name: string }[];
+      secretRefs: readonly { key: string; scope: "env" | "header"; secretRef: string }[];
+    }[];
+    configuredByRef: Readonly<Record<string, boolean>>;
+    loading: boolean;
+    onSaveSecret: (mcpId: string, key: string, value: string) => Promise<void>;
+    onDeleteSecret: (mcpId: string, key: string) => Promise<void>;
+  }>;
   FeedbackView: ComponentType<{
     active: boolean;
     lastOriginPageId: string;
@@ -59,6 +73,7 @@ function loadRemoteModule(): Promise<LoadedRemoteModule> {
   loadedPromise = loadFeedbackUi<LoadedRemoteModule>(
     'export { RemoteSettingsTab } from "./RemoteSettingsTab.tsx";\n' +
       'export { RuntimeSwitcherControl, SingleNodeScopeBar, inspectPairingCodeMutualFlag } from "./RuntimeSwitcherControl.tsx";\n' +
+      'export { McpSecretsSection } from "./McpSecretsSection.tsx";\n' +
       'export { FeedbackView } from "./FeedbackView.tsx";',
   );
   return loadedPromise;
@@ -72,7 +87,8 @@ function makeRemoteBridge(options: {
   runtimeState?: ShellRuntimeState;
   onRuntimeSwitch?: (target: string) => Promise<unknown> | unknown;
   onRuntimeCancelSwitch?: () => Promise<unknown> | unknown;
-  onRuntimePair?: (code: string) => Promise<unknown> | unknown;
+  onRuntimePair?: (code: string, params: Record<string, unknown>) => Promise<unknown> | unknown;
+  onRuntimeOpenWindow?: (target: string) => Promise<unknown> | unknown;
   onConfigGet?: () => Promise<RemoteGatewayStatus> | RemoteGatewayStatus;
   onConfigUpdate?: (patch: Record<string, unknown>) => Promise<RemoteGatewayStatus> | RemoteGatewayStatus;
 } = {}) {
@@ -176,7 +192,7 @@ function makeRemoteBridge(options: {
       }
       if (method === "shell.runtime.pair") {
         const code = String(params.code ?? "");
-        if (options.onRuntimePair) return (await options.onRuntimePair(code)) as T;
+        if (options.onRuntimePair) return (await options.onRuntimePair(code, params)) as T;
         return {
           ...runtimeState,
           mutualResult: { requested: Boolean(params.mutual), completed: Boolean(params.mutual) },
@@ -212,7 +228,10 @@ function makeRemoteBridge(options: {
         runtimeState = { ...runtimeState, multiViewMode };
         return runtimeState as T;
       }
-      if (method === "shell.runtime.openWindow") return true as T;
+      if (method === "shell.runtime.openWindow") {
+        if (options.onRuntimeOpenWindow) return (await options.onRuntimeOpenWindow(String(params.target ?? ""))) as T;
+        return true as T;
+      }
       if (method === "shell.runtime.retry") return { ok: true } as T;
       if (method === "shell.runtime.remove") {
         const hostId = String(params.hostId ?? "");
@@ -1231,6 +1250,373 @@ describe("Wave 2 mutual pairing opt-in UI, multi-select runtime switcher & Singl
           assert.ok(scopeBar);
           assert.match(scopeBar.textContent, /当前配置节点/);
           assert.match(scopeBar.textContent, /严格单机隔离/);
+        } finally {
+          await act(async () => {
+            root.unmount();
+          });
+        }
+      });
+    } finally {
+      i18n.set(prevLocale);
+    }
+  });
+
+  it("Wave 3 rework: covers W3-B01/B02 pairing reset & in-flight guard, W3-B04 revoked disable, W3-B05 McpSecretsSection reset, UX-02 web container gate, UX-03 openWindow check, and W3-N01 local switch", async () => {
+    const { RemoteSettingsTab, RuntimeSwitcherControl, McpSecretsSection } = await loadRemoteModule();
+    const prevLocale = i18n.get();
+    i18n.set("zh-CN");
+    const encodeCode = (obj: Record<string, unknown>) =>
+      `HIKOO1-${Buffer.from(JSON.stringify(obj), "utf8").toString("base64url")}`;
+    try {
+      // 1. W3-B01 + W3-B02 in RemoteSettingsTab: cancel/reopen/change code resets mutual; in-flight disables cancel
+      await withFakeDom(async ({ document, container }) => {
+        const pairCalls: Array<{ code: string; mutual?: unknown }> = [];
+        let resolveDelayedPair: ((v: unknown) => void) | null = null;
+        const { bridge } = makeRemoteBridge({
+          capabilities: { container: "electron", runtimeLocation: "local", nativeFileDialog: true },
+          onRuntimePair: (code, params) => {
+            pairCalls.push({ code, mutual: params.mutual });
+            if (pairCalls.length === 2) {
+              return new Promise((resolve) => {
+                resolveDelayedPair = resolve;
+              });
+            }
+            return { mutualResult: { requested: Boolean(params.mutual), completed: false } };
+          },
+        });
+        const root = createRoot(container as unknown as Element);
+        try {
+          await act(async () => {
+            root.render(
+              createElement(UiBridgeProvider, {
+                bridge,
+                scrollbars: "native",
+                children: createElement(PaperToastProvider, null, createElement(RemoteSettingsTab, { active: true })),
+              }),
+            );
+            await flushMicrotasks(10);
+          });
+
+          const openBtn = container.findAll((el) => el.getAttribute("data-action") === "remote-open-pair")[0]!;
+          await act(async () => {
+            (getReactProps(openBtn)?.onClick as () => void)();
+            await flushMicrotasks(4);
+          });
+          const codeA = encodeCode({ v: 1, hid: "hk_host_0000000000000000000000000000000a", mutual: true });
+          const codeB = encodeCode({ v: 1, hid: "hk_host_0000000000000000000000000000000b", mutual: true });
+          let input = container.findAll((el) => el.getAttribute("data-field") === "remote-bind-code")[0]!;
+          let mutual = container.findAll((el) => el.getAttribute("data-action") === "remote-bind-mutual")[0]!;
+          await act(async () => {
+            (getReactProps(input)?.onChange as (ev: { target: { value: string } }) => void)({ target: { value: codeA } });
+            await flushMicrotasks(2);
+          });
+          await act(async () => {
+            (getReactProps(mutual)?.onChange as (ev: { target: { checked: boolean } }) => void)({ target: { checked: true } });
+            await flushMicrotasks(2);
+          });
+          assert.equal(mutual.checked, true);
+
+          // Cancel, reopen, paste Code B without re-checking mutual -> must submit WITHOUT mutual:true
+          const cancelBtn = container.findAll((el) => el.getAttribute("data-action") === "remote-bind-cancel")[0]!;
+          await act(async () => {
+            (getReactProps(cancelBtn)?.onClick as () => void)();
+            await flushMicrotasks(4);
+          });
+          const openBtn2 = container.findAll((el) => el.getAttribute("data-action") === "remote-open-pair")[0]!;
+          await act(async () => {
+            (getReactProps(openBtn2)?.onClick as () => void)();
+            await flushMicrotasks(4);
+          });
+          input = container.findAll((el) => el.getAttribute("data-field") === "remote-bind-code")[0]!;
+          mutual = container.findAll((el) => el.getAttribute("data-action") === "remote-bind-mutual")[0]!;
+          assert.equal(mutual.checked, false, "W3-B01: reopening bind box must reset mutual checkbox");
+          await act(async () => {
+            (getReactProps(input)?.onChange as (ev: { target: { value: string } }) => void)({ target: { value: codeB } });
+            await flushMicrotasks(2);
+          });
+          assert.equal(mutual.checked, false);
+          const submitBtn = container.findAll((el) => el.getAttribute("data-action") === "remote-bind-submit")[0]!;
+          await act(async () => {
+            (getReactProps(submitBtn)?.onClick as () => void)();
+            await flushMicrotasks(8);
+          });
+          assert.equal(pairCalls.length, 1);
+          assert.equal(pairCalls[0]!.mutual, undefined, "W3-B01: must not inherit previous mutual=true after cancel+reopen");
+
+          // W3-B02: Start delayed pairing -> cancel button must be disabled while in flight
+          const openBtn3 = container.findAll((el) => el.getAttribute("data-action") === "remote-open-pair")[0]!;
+          await act(async () => {
+            (getReactProps(openBtn3)?.onClick as () => void)();
+            await flushMicrotasks(4);
+          });
+          input = container.findAll((el) => el.getAttribute("data-field") === "remote-bind-code")[0]!;
+          await act(async () => {
+            (getReactProps(input)?.onChange as (ev: { target: { value: string } }) => void)({ target: { value: codeA } });
+            await flushMicrotasks(2);
+          });
+          const submitBtn2 = container.findAll((el) => el.getAttribute("data-action") === "remote-bind-submit")[0]!;
+          await act(async () => {
+            (getReactProps(submitBtn2)?.onClick as () => void)();
+            await flushMicrotasks(4);
+          });
+          const cancelBusyBtn = container.findAll((el) => el.getAttribute("data-action") === "remote-bind-cancel")[0]!;
+          assert.equal(cancelBusyBtn.disabled, true, "W3-B02: cancel must be disabled while pairing is in flight");
+          await act(async () => {
+            resolveDelayedPair?.({ mutualResult: { requested: false, completed: false } });
+            await flushMicrotasks(8);
+          });
+        } finally {
+          await act(async () => {
+            root.unmount();
+          });
+        }
+      });
+
+      // 2. UX-02 / BEAR-8 + W3-B04 (frontend revoked disable): outer container==="web" MUST hide openWindow even if runtimeState.capabilities says electron
+      await withFakeDom(async ({ document, container }) => {
+        const revokedHostId = "hk_host_0000000000000000000000000000000a";
+        const { bridge } = makeRemoteBridge({
+          capabilities: { container: "web", runtimeLocation: "remote", nativeFileDialog: false },
+          runtimeState: {
+            activeTarget: { kind: "local", hostId: "local", hostAlias: "Local", platform: "darwin", status: "connected" },
+            capabilities: {
+              container: "electron",
+              runtimeLocation: "local",
+              nativeFileDialog: true,
+              nativeDirectoryTarget: true,
+              nativeWindowControls: true,
+              nativePreviewView: true,
+              powerSaveBlocker: true,
+            },
+            boundNodes: [{ hostId: revokedHostId, hostAlias: "Revoked Mac", hostSigningPublicKey: "ed25519-pub-a", deviceId: "hk_dev_00000000000000000000000000000001", endpoints: { lan: [], privateNet: [] }, pairedAt: "2026-05-01T00:00:00Z" }],
+            selectedNodeIds: ["local", revokedHostId],
+            selectedTargets: [
+              { kind: "local", hostId: "local", hostAlias: "Local", platform: "darwin", status: "connected" },
+              { kind: "remote", hostId: revokedHostId, hostAlias: "Revoked Mac", platform: "darwin", status: "revoked" },
+            ],
+            multiViewMode: "merged",
+          },
+        });
+        const root = createRoot(container as unknown as Element);
+        try {
+          await act(async () => {
+            root.render(
+              createElement(UiBridgeProvider, {
+                bridge,
+                scrollbars: "native",
+                children: createElement(
+                  PaperToastProvider,
+                  null,
+                  createElement(RuntimeSwitcherControl, { onOpenRemoteSettings: () => {} }),
+                ),
+              }),
+            );
+            await flushMicrotasks(10);
+          });
+          const pill = container.findAll((el) => el.hasAttribute("data-runtime-switcher"))[0]!;
+          await act(async () => {
+            (getReactProps(pill)?.onClick as () => void)();
+            await flushMicrotasks(4);
+          });
+          const openWindowBtns = document.body.findAll((el) => el.getAttribute("data-action") === "runtime-open-window");
+          assert.equal(openWindowBtns.length, 0, "UX-02: ?container=web must hide open-window buttons in runtime popover");
+          const revokedRow = document.body.findAll((el) => el.getAttribute("data-runtime-row") === revokedHostId)[0]!;
+          const soloBtn = revokedRow.findAll((el) => el.getAttribute("data-action") === "runtime-solo-switch")[0]!;
+          assert.equal(soloBtn.disabled, true, "W3-B04: revoked node row must disable Solo button");
+        } finally {
+          await act(async () => {
+            root.unmount();
+          });
+        }
+      });
+
+      // 3. UX-03 + W3-N01: openWindow returning false shows error toast (no success toast); MOBILE_GATEWAY_DISABLED switches to local before opening settings
+      await withFakeDom(async ({ document, container }) => {
+        const switchTargets: string[] = [];
+        let openedSettings = 0;
+        const hostA = "hk_host_0000000000000000000000000000000a";
+        const { bridge } = makeRemoteBridge({
+          capabilities: { container: "electron", runtimeLocation: "remote", nativeFileDialog: false },
+          runtimeState: {
+            activeTarget: { kind: "remote", hostId: hostA, hostAlias: "Node A", platform: "darwin", status: "connected", tier: "lan" },
+            capabilities: {
+              container: "electron",
+              runtimeLocation: "remote",
+              nativeFileDialog: false,
+              nativeDirectoryTarget: false,
+              nativeWindowControls: true,
+              nativePreviewView: false,
+              powerSaveBlocker: false,
+            },
+            boundNodes: [{ hostId: hostA, hostAlias: "Node A", hostSigningPublicKey: "ed25519-pub-a", deviceId: "hk_dev_00000000000000000000000000000001", endpoints: { lan: [], privateNet: [] }, pairedAt: "2026-05-01T00:00:00Z" }],
+            selectedNodeIds: [hostA, "local"],
+            selectedTargets: [
+              { kind: "remote", hostId: hostA, hostAlias: "Node A", platform: "darwin", status: "connected", tier: "lan" },
+              { kind: "local", hostId: "local", hostAlias: "Local", platform: "darwin", status: "connected" },
+            ],
+            multiViewMode: "merged",
+          },
+          onRuntimeOpenWindow: () => false,
+          onRuntimeSwitch: (target) => {
+            switchTargets.push(target);
+            return {
+              activeTarget: { kind: "local", hostId: target, hostAlias: "Local", platform: "darwin", status: "connected" },
+              boundNodes: [{ hostId: hostA, hostAlias: "Node A", hostSigningPublicKey: "ed25519-pub-a", deviceId: "hk_dev_00000000000000000000000000000001", endpoints: { lan: [], privateNet: [] }, pairedAt: "2026-05-01T00:00:00Z" }],
+              selectedNodeIds: [hostA, "local"],
+              selectedTargets: [
+                { kind: "remote", hostId: hostA, hostAlias: "Node A", platform: "darwin", status: "connected", tier: "lan" },
+                { kind: "local", hostId: "local", hostAlias: "Local", platform: "darwin", status: "connected" },
+              ],
+              multiViewMode: "merged",
+            };
+          },
+          onRuntimePair: () => {
+            const err = new Error("Local remote access is disabled") as Error & { code?: string; details?: { code?: string } };
+            err.code = "FAILED_PRECONDITION";
+            err.details = { code: "MOBILE_GATEWAY_DISABLED" };
+            throw err;
+          },
+        });
+        const root = createRoot(container as unknown as Element);
+        try {
+          await act(async () => {
+            root.render(
+              createElement(UiBridgeProvider, {
+                bridge,
+                scrollbars: "native",
+                children: createElement(
+                  PaperToastProvider,
+                  null,
+                  createElement(RuntimeSwitcherControl, { onOpenRemoteSettings: () => { openedSettings += 1; } }),
+                ),
+              }),
+            );
+            await flushMicrotasks(10);
+          });
+          const pill = container.findAll((el) => el.hasAttribute("data-runtime-switcher"))[0]!;
+          await act(async () => {
+            (getReactProps(pill)?.onClick as () => void)();
+            await flushMicrotasks(4);
+          });
+          const openWinBtn = document.body.findAll((el) => el.getAttribute("data-action") === "runtime-open-window")[0]!;
+          await act(async () => {
+            (getReactProps(openWinBtn)?.onClick as () => void)();
+            await flushMicrotasks(6);
+          });
+          assert.match(document.body.textContent, /无法打开/, "UX-03: openWindow returning false must surface error");
+
+          // Trigger MOBILE_GATEWAY_DISABLED while on remote Node A -> jump button must switch to local FIRST
+          const openPairBtn = document.body.findAll((el) => el.getAttribute("data-action") === "runtime-open-pair")[0]!;
+          await act(async () => {
+            (getReactProps(openPairBtn)?.onClick as () => void)();
+            await flushMicrotasks(4);
+          });
+          const codeInput = document.body.findAll((el) => el.getAttribute("data-field") === "runtime-pair-code")[0]!;
+          const mutualInput = document.body.findAll((el) => el.getAttribute("data-field") === "runtime-pair-mutual")[0]!;
+          await act(async () => {
+            (getReactProps(codeInput)?.onChange as (ev: { target: { value: string } }) => void)({
+              target: { value: encodeCode({ v: 1, hid: "hk_host_0000000000000000000000000000000c", mutual: true }) },
+            });
+            await flushMicrotasks(2);
+          });
+          await act(async () => {
+            (getReactProps(mutualInput)?.onChange as (ev: { target: { checked: boolean } }) => void)({ target: { checked: true } });
+            await flushMicrotasks(2);
+          });
+          const submitBtn = document.body.findAll((el) => el.getAttribute("data-action") === "runtime-pair-submit")[0]!;
+          await act(async () => {
+            (getReactProps(submitBtn)?.onClick as () => void)();
+            await flushMicrotasks(8);
+          });
+          const jumpBtn = document.body.findAll((el) => el.getAttribute("data-action") === "runtime-open-local-remote-settings")[0]!;
+          await act(async () => {
+            (getReactProps(jumpBtn)?.onClick as () => void)();
+            await flushMicrotasks(8);
+          });
+          assert.deepEqual(switchTargets, ["local"], "W3-N01: must switch to local before opening local remote settings");
+          assert.equal(openedSettings, 1);
+        } finally {
+          await act(async () => {
+            root.unmount();
+          });
+        }
+      });
+
+      // 4. W3-B05: McpSecretsSection clears Node A draft when switching to Node B even with identical secretRef
+      await withFakeDom(async ({ container }) => {
+        const savedCalls: Array<{ node: string; value: string }> = [];
+        const groups = [
+          {
+            mcpId: "github",
+            mcpName: "GitHub MCP",
+            transport: "stdio",
+            referencedBy: [],
+            secretRefs: [{ key: "GITHUB_TOKEN", scope: "env" as const, secretRef: "mcp.github.GITHUB_TOKEN" }],
+          },
+        ];
+        const saveA = async (_m: string, _k: string, value: string) => {
+          savedCalls.push({ node: "A", value });
+        };
+        const saveB = async (_m: string, _k: string, value: string) => {
+          savedCalls.push({ node: "B", value });
+        };
+        const noopDel = async () => {};
+        const root = createRoot(container as unknown as Element);
+        try {
+          await act(async () => {
+            root.render(
+              createElement(
+                PaperToastProvider,
+                null,
+                createElement(McpSecretsSection, {
+                  scopeKey: "node-a",
+                  groups,
+                  configuredByRef: {},
+                  loading: false,
+                  onSaveSecret: saveA,
+                  onDeleteSecret: noopDel,
+                }),
+              ),
+            );
+            await flushMicrotasks(4);
+          });
+          const editBtn = container.findAll((el) => el.getAttribute("data-action") === "edit-mcp-secret")[0]!;
+          await act(async () => {
+            (getReactProps(editBtn)?.onClick as () => void)();
+            await flushMicrotasks(4);
+          });
+          const secretInput = container.findAll((el) => el.tagName === "INPUT")[0]!;
+          await act(async () => {
+            (getReactProps(secretInput)?.onChange as (ev: { target: { value: string } }) => void)({
+              target: { value: "node-a-placeholder-secret" },
+            });
+            await flushMicrotasks(2);
+          });
+
+          // Switch in-place to Node B with identical secretRef -> editor must close and draft cleared!
+          await act(async () => {
+            root.render(
+              createElement(
+                PaperToastProvider,
+                null,
+                createElement(McpSecretsSection, {
+                  scopeKey: "node-b",
+                  groups,
+                  configuredByRef: {},
+                  loading: false,
+                  onSaveSecret: saveB,
+                  onDeleteSecret: noopDel,
+                }),
+              ),
+            );
+            await flushMicrotasks(4);
+          });
+          assert.equal(
+            container.findAll((el) => el.getAttribute("data-action") === "save-mcp-secret").length,
+            0,
+            "W3-B05: switching config node must close editor and discard previous node draft",
+          );
+          assert.equal(savedCalls.length, 0);
         } finally {
           await act(async () => {
             root.unmount();

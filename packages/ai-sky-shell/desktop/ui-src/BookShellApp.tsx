@@ -2306,6 +2306,7 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
         createPortal(
           <SurfaceScopeProvider active={activePageId === "settings"} portalContainer={slots.workArea}>
             <SettingsView
+              key={runtimeState?.activeTarget.hostId ?? bridge?.nodeId ?? "local"}
               active={activePageId === "settings"}
               activeTab={settingsTab}
               onTabChange={setSettingsTab}

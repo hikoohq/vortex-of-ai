@@ -550,7 +550,14 @@ test("createShellUiBridge forwards getShellCapabilities & resolveAssetUrl and cr
   }
 });
 
-test("BEAR-1: UiBridgeProvider keeps effectiveBridge reference stable across non-identity runtime status updates", async () => {
+async function withMiniReactDom(
+  run: (ctx: {
+    document: {
+      body: { appendChild: <T>(el: T) => T };
+      createElement: (tag: string) => unknown;
+    };
+  }) => Promise<void>,
+): Promise<void> {
   const g = globalThis as Record<string, unknown>;
   const savedKeys = ["window", "document", "Node", "Element", "HTMLElement", "HTMLIFrameElement", "IS_REACT_ACT_ENVIRONMENT"] as const;
   const saved = new Map<string, unknown>();
@@ -627,9 +634,9 @@ test("BEAR-1: UiBridgeProvider keeps effectiveBridge reference stable across non
     addEventListener() {}
     removeEventListener() {}
   }
+  class MiniIFrameEl extends MiniEl {}
 
   const doc = new MiniDoc();
-  class MiniIFrameEl extends MiniEl {}
   const win: Record<string, unknown> = {
     document: doc,
     Node: MiniNode,
@@ -645,8 +652,23 @@ test("BEAR-1: UiBridgeProvider keeps effectiveBridge reference stable across non
   g.HTMLElement = MiniEl;
   g.HTMLIFrameElement = MiniIFrameEl;
   g.IS_REACT_ACT_ENVIRONMENT = true;
-
   try {
+    await run({
+      document: doc as unknown as {
+        body: { appendChild: <T>(el: T) => T };
+        createElement: (tag: string) => unknown;
+      },
+    });
+  } finally {
+    for (const k of savedKeys) {
+      if (saved.has(k)) g[k] = saved.get(k);
+      else delete g[k];
+    }
+  }
+}
+
+test("BEAR-1: UiBridgeProvider keeps effectiveBridge reference stable across non-identity runtime status updates", async () => {
+  await withMiniReactDom(async ({ document: doc }) => {
     const listeners = new Map<string, Set<(p: unknown) => void>>();
     const baseBridge: UiBridge = {
       platform: "darwin",
@@ -767,12 +789,7 @@ test("BEAR-1: UiBridgeProvider keeps effectiveBridge reference stable across non
     await act(async () => {
       root.unmount();
     });
-  } finally {
-    for (const k of savedKeys) {
-      if (saved.has(k)) g[k] = saved.get(k);
-      else delete g[k];
-    }
-  }
+  });
 });
 
 test("createNodeScopedBridge & NodeScopedBridgeProvider enforce zero-cross-write routing, event isolation, avatar scoping, and remote capability degradation", async () => {
@@ -898,100 +915,8 @@ test("createNodeScopedBridge & NodeScopedBridgeProvider enforce zero-cross-write
   assert.deepEqual(receivedA, [{ workspaceId: "same-ws", from: "A" }]);
   offA();
 
-  // Provider integration check with React DOM.
-  const g = globalThis as unknown as Record<string, unknown>;
-  const savedKeys = ["window", "document", "Node", "Element", "HTMLElement", "HTMLIFrameElement", "IS_REACT_ACT_ENVIRONMENT"] as const;
-  const saved = new Map<string, unknown>();
-  for (const k of savedKeys) if (k in g) saved.set(k, g[k]);
-
-  class ScopedMiniNode {
-    nodeType: number;
-    nodeName: string;
-    ownerDocument: ScopedMiniDoc | null;
-    parentNode: ScopedMiniNode | null = null;
-    childNodes: ScopedMiniNode[] = [];
-    nodeValue: string | null;
-    constructor(type: number, name: string, doc: ScopedMiniDoc | null, value: string | null = null) {
-      this.nodeType = type;
-      this.nodeName = name;
-      this.ownerDocument = doc;
-      this.nodeValue = value;
-    }
-    get firstChild(): ScopedMiniNode | null { return this.childNodes[0] ?? null; }
-    get lastChild(): ScopedMiniNode | null { return this.childNodes[this.childNodes.length - 1] ?? null; }
-    get nextSibling(): ScopedMiniNode | null {
-      const i = this.parentNode ? this.parentNode.childNodes.indexOf(this) : -1;
-      return i >= 0 ? (this.parentNode!.childNodes[i + 1] ?? null) : null;
-    }
-    appendChild<T extends ScopedMiniNode>(c: T): T {
-      if (c.parentNode) c.parentNode.removeChild(c);
-      c.parentNode = this;
-      this.childNodes.push(c);
-      return c;
-    }
-    insertBefore<T extends ScopedMiniNode>(c: T, ref: ScopedMiniNode | null): T {
-      if (!ref) return this.appendChild(c);
-      if (c.parentNode) c.parentNode.removeChild(c);
-      const i = this.childNodes.indexOf(ref);
-      c.parentNode = this;
-      if (i < 0) this.childNodes.push(c);
-      else this.childNodes.splice(i, 0, c);
-      return c;
-    }
-    removeChild<T extends ScopedMiniNode>(c: T): T {
-      const i = this.childNodes.indexOf(c);
-      if (i >= 0) this.childNodes.splice(i, 1);
-      c.parentNode = null;
-      return c;
-    }
-  }
-  class ScopedMiniEl extends ScopedMiniNode {
-    tagName: string;
-    namespaceURI = "http://www.w3.org/1999/xhtml";
-    dataset: Record<string, string> = {};
-    style: Record<string, unknown> = { setProperty() {}, removeProperty() {}, getPropertyValue() { return ""; } };
-    constructor(tag: string, d: ScopedMiniDoc) { super(1, tag.toUpperCase(), d); this.tagName = tag.toUpperCase(); }
-    setAttribute() {}
-    removeAttribute() {}
-    getAttribute() { return null; }
-    addEventListener() {}
-    removeEventListener() {}
-  }
-  class ScopedMiniDoc extends ScopedMiniNode {
-    documentElement: ScopedMiniEl;
-    body: ScopedMiniEl;
-    defaultView: Record<string, unknown> | null = null;
-    constructor() {
-      super(9, "#document", null);
-      this.documentElement = new ScopedMiniEl("html", this);
-      this.body = new ScopedMiniEl("body", this);
-      this.documentElement.appendChild(this.body);
-      this.appendChild(this.documentElement);
-    }
-    createElement(tag: string) { return new ScopedMiniEl(tag, this); }
-    createTextNode(t: string) { return new ScopedMiniNode(3, "#text", this, t); }
-    createComment(t: string) { return new ScopedMiniNode(8, "#comment", this, t); }
-    addEventListener() {}
-    removeEventListener() {}
-  }
-  class ScopedMiniIFrameEl extends ScopedMiniEl {}
-  const fakeDoc = new ScopedMiniDoc();
-  const fakeWin: Record<string, unknown> = {
-    document: fakeDoc,
-    Node: ScopedMiniNode,
-    Element: ScopedMiniEl,
-    HTMLElement: ScopedMiniEl,
-    HTMLIFrameElement: ScopedMiniIFrameEl,
-  };
-  fakeDoc.defaultView = fakeWin;
-  g.window = fakeWin;
-  g.document = fakeDoc;
-  g.Node = ScopedMiniNode;
-  g.Element = ScopedMiniEl;
-  g.HTMLElement = ScopedMiniEl;
-  g.HTMLIFrameElement = ScopedMiniIFrameEl;
-  g.IS_REACT_ACT_ENVIRONMENT = true;
-  try {
+  // Provider integration check with React DOM (reusing shared withMiniReactDom helper).
+  await withMiniReactDom(async ({ document: fakeDoc }) => {
     let observedNodeId: string | undefined;
     let observedNativePreview: boolean | undefined;
     const seenInReact: unknown[] = [];
@@ -1030,12 +955,7 @@ test("createNodeScopedBridge & NodeScopedBridgeProvider enforce zero-cross-write
     await act(async () => {
       root.unmount();
     });
-  } finally {
-    for (const k of savedKeys) {
-      if (saved.has(k)) g[k] = saved.get(k);
-      else delete g[k];
-    }
-  }
+  });
 
   // Bilingual error messages for mutual pairing error codes (MB-1060 / MB-1110 / MB-1120).
   const prevLocale = i18n.get();
