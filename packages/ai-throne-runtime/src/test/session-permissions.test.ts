@@ -1,10 +1,13 @@
 import * as assert from "node:assert/strict";
 import { execFile } from "node:child_process";
+import { createRequire, syncBuiltinESMExports } from "node:module";
 import { join } from "node:path";
 import { test } from "node:test";
 import { promisify } from "node:util";
 import { validateAdapterInfo, type ExecutionPermissionMode, type HarnessSessionOptions, type HarnessTuiPrepareOptions } from "@hikoo-core/ai-law-contracts";
 import { probeWorkspaceSeatbelt, readGroup, writeGroup, writeResource } from "@hikoo-core/ai-scroll-spec";
+import { PtyManager } from "../pty-manager.js";
+import { TerminalService } from "../terminal-service.js";
 import { prepareTuiLaunch } from "../tui-launch.js";
 import { FakeAdapter } from "./fake-adapter.js";
 import { archive, bridgeAdapter, library, owner, setupSessions, written } from "./session-fixture.js";
@@ -128,6 +131,49 @@ test("relay sessions forward execution permissions across open, resume and TUI t
   // Workbench launch still omits permissionMode even for a relay record with saved permissionMode.
   await assert.rejects(f.core("sessions.openTui", { recordId: opened.recordId, surface: "workbench" }, library), prepared);
   assert.equal(Object.hasOwn(prepare.mock.calls.at(-1)!.arguments[0].options, "permissionMode"), false);
+});
+
+test("inline relay TUI passes sandbox overrides to the real resume planner", async t => {
+  const f = await setupSessions(t, undefined, undefined, "fixture-cli");
+  const os = createRequire(import.meta.url)("node:os") as typeof import("node:os");
+  const home = t.mock.method(os, "homedir", () => f.root);
+  syncBuiltinESMExports();
+  t.after(() => { home.mock.restore(); syncBuiltinESMExports(); });
+  Object.assign(f.adapter.capabilities, { workspaceSandboxLaunch: true });
+  await f.confirm();
+  const none = { scope: "none" }, workspace = { scope: "workspace", workspaceId: "project" };
+  const opened = await f.call<Opened>("sessions.open", { harness: "local", cwd: f.workspace, relayThreadId: "relay", sandbox: none }, owner);
+  await f.call("harness.closeSession", { sessionId: opened.id }, owner);
+
+  const target = { workspaceId: "project", relayThreadId: "relay", recordId: opened.recordId };
+  const prepared = new Error("Reached interactive adapter");
+  f.adapter.prepareTuiLaunch = async () => { throw prepared; };
+  const pty = new PtyManager();
+  Object.defineProperty(pty, "supported", { value: true });
+  const planner = {
+    plan: (params: Record<string, unknown>, caller: typeof owner, mode: string) => {
+      assert.ok(mode === "resume" || mode === "open" || mode === "openMember");
+      return f.resources.plan(params, caller, mode);
+    },
+    async requireCurrentTuiPermission() { assert.fail("This test resumes a closed session"); },
+  };
+  const plan = t.mock.method(planner, "plan");
+  const launch = new TerminalService({ pty, chase: f.chase, shellOnline: () => true, publish() {} },
+    planner, f.privateRoot, () => f.adapter, () => false).methods()["sessions.openTui"];
+  for (const sandbox of [workspace, none, undefined]) {
+    await assert.rejects(async () => launch({ ...target, ...(sandbox && { sandbox }) }, owner), prepared);
+    const [params, , mode] = plan.mock.calls.at(-1)!.arguments;
+    assert.equal(mode, "resume");
+    assert.equal(params.recordId, opened.recordId);
+    assert.equal(Object.hasOwn(params, "sandbox"), sandbox !== undefined);
+    assert.deepEqual(params.sandbox, sandbox);
+  }
+  const invalid = { code: "INVALID_ARGUMENT", details: { code: "INVALID_SESSION_SANDBOX" } };
+  await assert.rejects(async () => launch({ ...target, sandbox: { scope: "unexpected" } }, owner), invalid);
+  await assert.rejects(async () => launch({ ...target, sandbox: none }, archive), { code: "FORBIDDEN" });
+  for (const recordId of [opened.recordId, undefined]) {
+    await assert.rejects(async () => launch({ workspaceId: "project", memberId: "lead", recordId, sandbox: none }, owner), invalid);
+  }
 });
 
 test("seat sessions use their own mode on resume and fall back to the original binding only while unconfigured", async t => {
