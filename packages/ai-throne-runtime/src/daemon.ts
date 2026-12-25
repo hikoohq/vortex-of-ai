@@ -24,6 +24,9 @@ import {
   HOST_PREFERENCES_CHANGED_EVENT,
   NOTIFICATIONS_CHANGED_EVENT,
   WORKSPACE_SERVICES_CHANGED_EVENT,
+  MOBILE_WAKE_TOPIC,
+  RUNTIME_ACTIVITY_CHANGED_EVENT,
+  MARKET_PLUGIN_ID,
   type HostMcpStaleStatus,
   type ExternalMcpStatusResult,
   type PluginManifest,
@@ -47,7 +50,7 @@ import { isExternalMcpMethod, ThroneRuntime, WRITTEN_PLUGIN_ID } from "./runtime
 import { servicePaths } from "./local-security.js";
 import { protocolMajor, takeDaemonLock, type ClientRole } from "./client.js";
 import { adapterInstaller } from "./adapter-client.js";
-import { isUiCoreMethod, type CoreAuthority } from "./core-policy.js";
+import { isCoreMethod, isUiCoreMethod, type CoreAuthority } from "./core-policy.js";
 import { OpenResources } from "./resources.js";
 import { buildExternalMcpSnippets, externalMcpLauncherPath, refreshExternalMcpLauncher } from "./external-mcp-launcher.js";
 import { SecretVault } from "./vault.js";
@@ -61,6 +64,9 @@ import type { TerminalPeer } from "./pty-session.js";
 import { createSecretaryDelegate } from "./secretary-delegate.js";
 import { usageDirectories } from "./usage-dirs.js";
 import { defaultLogger, setProcessLogBatching, withRpcInternalLogging } from "./plugin-logger.js";
+import { RemoteNodeGateway } from "./remote-node-gateway.js";
+import { RemoteAssetStore } from "./remote-assets.js";
+import { RuntimeActivityMonitor } from "./runtime-activity.js";
 
 const DEFAULT_DAEMON_SHUTDOWN_TIMEOUT_MS = 8_000;
 const CLI_DISCONNECTED_EVENT = "throne.cli.disconnected";
@@ -92,6 +98,17 @@ async function removeIfOwnedJson(file: string, matches: (data: Record<string, un
     if (current.dev === st.dev && current.ino === st.ino) await rm(file, { force: true });
   } catch (error) {
     if (!(error instanceof SyntaxError)) ignoreMissing(error as NodeJS.ErrnoException);
+  }
+}
+
+async function resolveShellUiDir(override?: string): Promise<string | undefined> {
+  const configured = override ?? process.env.HIKOO_SHELL_UI_DIR;
+  if (configured) return configured;
+  for (const candidate of ["../../ai-sky-shell/desktop/ui", "../../../../desktop/ui"]) {
+    const dir = fileURLToPath(new URL(candidate, import.meta.url)).replace(
+      /([\\/])app\.asar\.unpacked(?=[\\/]desktop[\\/]ui$)/, "$1app.asar",
+    );
+    if ((await stat(join(dir, "index.html")).catch(() => undefined))?.isFile()) return dir;
   }
 }
 
@@ -155,6 +172,7 @@ export async function startThroneDaemon(
   options: { home?: string; officialKey?: string; adapterPackages?: string[];
     version?: string;
     revocationAuthority?: string; marketOrigin?: string; openMarketBrowser?: (url: string) => Promise<void>;
+    shellUiDir?: string;
     idleTimeoutMs?: number; adapterIdleTimeoutMs?: number; onStopping?: () => void } = {},
 ) {
   const rpcLogger = defaultLogger("daemon");
@@ -185,6 +203,9 @@ export async function startThroneDaemon(
   let authorityRef: CoreAuthority | undefined;
   let refreshRegisteredHostMcp: (() => void) | undefined;
   let resources: OpenResources | undefined;
+  let remote: RemoteNodeGateway | undefined;
+  let activity: RuntimeActivityMonitor | undefined;
+  let offActivity: (() => void) | undefined;
   const downloadProxy = async (target: URL) => resources?.downloadProxy(target);
   const cliConnections = new Map<string, { callerId: string; socket: Socket }>();
   const runtime: ThroneRuntime = new ThroneRuntime({
@@ -215,12 +236,14 @@ export async function startThroneDaemon(
       return status?.accounts?.every(account => account.enabled !== true && (!account.state || account.state === "stopped")) ?? false;
     },
     publishEvent: (topic, payload, owner) => {
+      if (topic === MOBILE_WAKE_TOPIC) return;
       if (owner || topic === HARNESS_ACCOUNTS_CHANGED_EVENT || topic === GATEWAY_AUTH_CHANGED_EVENT ||
           isOfficialEvent(topic) || topic === HOST_MCP_STALE_EVENT || topic === "throne.registry.changed" ||
           topic === "throne.community.revoked")
         emit(topic, payload, owner);
     },
     canObserveEvent: (topic, pluginId) => {
+      if (topic === MOBILE_WAKE_TOPIC) return false;
       if (topic === PLATFORM_ACCOUNT_CHANGED_EVENT) {
         return Boolean(authorityRef?.hasPrivilege(pluginId, "market") || authorityRef?.hasPrivilege(pluginId, "evaluation"));
       }
@@ -257,7 +280,8 @@ export async function startThroneDaemon(
   });
   const connections = new Set<Socket>();
   const shellPeers = new Map<Socket, { peer: JsonRpcPeer; standalone: boolean }>();
-  const hasMainShell = () => [...shellPeers.values()].some(({ peer, standalone }) => !standalone && !peer.isClosed);
+  const hasMainShell = () => remote?.hasSubscribedPeers() === true ||
+    [...shellPeers.values()].some(({ peer, standalone }) => !standalone && !peer.isClosed);
   const pty = new PtyManager();
   pty.onOpened((event, owner) => emit("terminal.opened", event, owner));
   pty.onData((event, owner, terminalPeer) => {
@@ -301,6 +325,8 @@ export async function startThroneDaemon(
   const stop = () =>
     (stopping ??= (async () => {
       options.onStopping?.();
+      offActivity?.();
+      await remote?.stop().catch(error => rpcLogger.warn("Could not stop the remote gateway.", { error }));
       resources?.setQuotaAutoRefresh(false);
       unwatch?.();
       hostMcp?.dispose();
@@ -359,6 +385,8 @@ export async function startThroneDaemon(
         if (typeof p.enabled !== "boolean") throw invalidArgument("Expected an enabled boolean.");
         return installer.setEnabled(nonEmptyString(p.id, "id"), p.enabled);
       },
+      uninstall: (p: Record<string, unknown>) => installer.uninstall(nonEmptyString(p.id, "id")),
+      installBundled: (p: Record<string, unknown>) => installer.installBundled(nonEmptyString(p.id, "id")),
       rollback: (p: Record<string, unknown>) =>
         installer.rollback(nonEmptyString(p.id, "id"), nonEmptyString(p.version, "version"), nonEmptyString(p.target, "target")),
     };
@@ -412,6 +440,14 @@ export async function startThroneDaemon(
       }
     });
     const usageRecords = new SessionRecords(paths.home, paths.privateRoot);
+    const secretaryDelegate = createSecretaryDelegate({
+      home: paths.home, runtime, authority, plugins: pluginHost, trackPluginCall,
+      emit: (topic, preferences) => {
+        resources?.setQuotaAutoRefresh(preferences.quotaAutoRefresh !== false);
+        emit(topic, preferences);
+      },
+      shellPeers: () => [...shellPeers.values()].reverse().map(({ peer }) => peer).filter(peer => !peer.isClosed),
+    });
     const openResources: OpenResources = resources = new OpenResources(
       paths.home,
       vault,
@@ -430,14 +466,7 @@ export async function startThroneDaemon(
         workspaceDesktop: { shellPeers: () => [...shellPeers.values()].reverse().map(({ peer }) => peer).filter(peer => !peer.isClosed) },
         terminals: { pty, chase, shellOnline: hasMainShell,
           publish: (topic, payload, owner) => runtime.emitEvent(topic, payload, owner) },
-        delegateSecretary: createSecretaryDelegate({
-          home: paths.home, runtime, authority, plugins: pluginHost, trackPluginCall,
-          emit: (topic, preferences) => {
-            resources?.setQuotaAutoRefresh(preferences.quotaAutoRefresh !== false);
-            emit(topic, preferences);
-          },
-          shellPeers: () => [...shellPeers.values()].reverse().map(({ peer }) => peer).filter(peer => !peer.isClosed),
-        }),
+        delegateSecretary: secretaryDelegate,
         adaptersReady: () => adaptersReady,
         nativeUsage: {
           async targets() {
@@ -479,6 +508,7 @@ export async function startThroneDaemon(
         notificationsChanged: snapshot => runtime.emitEvent(NOTIFICATIONS_CHANGED_EVENT, snapshot),
         runtimeDir: paths.runtime,
         workspaceServicesChanged: payload => runtime.emitEvent(WORKSPACE_SERVICES_CHANGED_EVENT, payload),
+        workspaceActivityChanged: () => { activity?.status(); },
         listBuiltinMcp: () => hostMcpState.listBuiltin(),
         openDataChanged,
         gatewayProvider: () => {
@@ -560,6 +590,146 @@ export async function startThroneDaemon(
     const sessionHistory = new SessionHistory(paths.home, paths.privateRoot, vault, chase,
       (caller, privilege) => caller.callerKind === "plugin" && authority.hasPrivilege(caller.callerId, privilege),
       (harness) => openResources.confirmHistoryHarness(harness), openResources.harnessAccounts);
+    function shellCaller(p: Record<string, unknown>, connectionId: string): RpcCallContext {
+      const c = p.window as (RpcCallContext & { webContentsId?: number }) | undefined;
+      const terminalPeer = { connectionId, webContentsId: Number.isSafeInteger(c?.webContentsId) ? c!.webContentsId : undefined };
+      const targetId = typeof p.id === "string" ? p.id : undefined;
+      const scoped = Boolean(c && targetId && isMarket(targetId) && isMarketScopedMethod(p.method) && isMarketCaller(c));
+      if (c?.marketCaller && !scoped) throw forbidden("Invalid Marketplace delegation.");
+      if (!c || (c.callerKind === "host" && c.callerId === "host"))
+        return { callerId: "host", callerKind: "host", windowKind: c?.windowKind === "standalone" ? "standalone" : "host",
+          terminalPeer,
+          ...(scoped ? { marketCaller: c?.marketCaller } : {}) };
+      const manifest = isValidPluginId(c.callerId) ? runtime.getPluginManifest(c.callerId) : undefined;
+      if (c.callerKind !== "ui" || !manifest?.ui ||
+          (c.callerId !== p.id && !scoped && !(p.id === "vortex.core" && isUiCoreMethod(p.method))))
+        throw forbidden("Invalid delegated window.");
+      if (c.expectedPluginVersion !== manifest.version)
+        throw failedPrecondition("Window plugin version changed.");
+      return {
+        callerKind: "ui",
+        callerId: c.callerId,
+        windowKind: c.windowKind === "standalone" || c.windowKind === "embedded" ? c.windowKind : undefined,
+        expectedPluginVersion: c.callerId === p.id ? c.expectedPluginVersion : undefined,
+        terminalPeer,
+        ...(scoped ? { marketCaller: c.marketCaller } : {}),
+      };
+    }
+    type WindowCaller = (params: Record<string, unknown>) => RpcCallContext;
+    type CallSignal = (id: string | undefined, method: string) => AbortSignal | undefined;
+    const callPlugin = async (p: Record<string, unknown>, caller: WindowCaller, signal?: CallSignal) => {
+      const id = nonEmptyString(p.id, "id"), method = nonEmptyString(p.method, "method");
+      const params = p.params === undefined ? {} : object(p.params, "params");
+      if (id === "vortex.chase") await adaptersReady;
+      return trackPluginCall(id, runtime.call(id, method, params, caller(p), signal?.(id, method)));
+    };
+    const callCapability = async (p: Record<string, unknown>, caller: WindowCaller, signal?: CallSignal) => {
+      const cap = nonEmptyString(p.capability, "capability"), method = nonEmptyString(p.method, "method");
+      const params = p.params === undefined ? {} : object(p.params, "params");
+      const preferred = p.id === undefined ? undefined : nonEmptyString(p.id, "id");
+      if (cap === "harness.runtime") await adaptersReady;
+      let resolved: string | undefined;
+      try { resolved = runtime.resolveCapabilityProvider(cap, preferred); } catch {}
+      const call = runtime.callCapability(cap, method, params, preferred,
+        caller(resolved ? { ...p, id: resolved } : p), signal?.(resolved, method));
+      return resolved ? trackPluginCall(resolved, call) : call;
+    };
+    const versionLabel = version ?? "0";
+    const appUi = await resolveShellUiDir(options.shellUiDir);
+    const remoteAssets = new RemoteAssetStore({
+      app: appUi ? { baseDir: appUi, entry: "index.html", version: versionLabel } : undefined,
+      avatarsDir: join(paths.home, "avatars"),
+      plugin: id => {
+        const descriptor = runtime.getPluginDescriptor(id);
+        if (descriptor?.manifest.ui) return { baseDir: descriptor.baseDir,
+          entry: descriptor.manifest.ui.entry, version: descriptor.manifest.version };
+      },
+    });
+    const remotePlugins = {
+      "throne.plugins.inventory": pluginHost.inventory,
+      "throne.plugins.setEnabled": pluginHost.setEnabled,
+      "throne.plugins.rollback": pluginHost.rollback,
+      "throne.plugins.uninstall": pluginHost.uninstall,
+      "throne.plugins.installBundled": pluginHost.installBundled,
+    };
+    async function remoteInvoke(method: string, p: Record<string, unknown>, connectionId: string) {
+      const caller = (params: Record<string, unknown>) => shellCaller(params, connectionId);
+      switch (method) {
+        case "throne.listPlugins":
+          return pluginHost.list();
+        case "throne.listCapabilities":
+          return runtime.listCapabilities();
+        case "throne.pluginManifest": {
+          const id = nonEmptyString(p.id, "id");
+          const manifest = runtime.getPluginManifest(id);
+          if (!manifest) return null;
+          if (!manifest.ui) return { manifest };
+          try {
+            const { mountKey, entryPath } = await remoteAssets.manifest({ scope: "plugin", pluginId: id });
+            return { manifest, ui: { mountKey, entryPath } };
+          } catch (error) {
+            rpcLogger.warn("Could not describe remote plugin assets.", { pluginId: id, error });
+            return { manifest };
+          }
+        }
+        case "throne.call":
+          return callPlugin(p, caller);
+        case "throne.callCapability":
+          return callCapability(p, caller);
+        case "preferences.get":
+        case "preferences.update":
+          return secretaryDelegate({ target: "host", method, params: p }, caller({}));
+        default:
+          if (Object.hasOwn(remotePlugins, method)) {
+            const context = caller({ ...p, id: MARKET_PLUGIN_ID });
+            if (context.callerKind !== "host" &&
+                !(context.callerId === MARKET_PLUGIN_ID && isMarket(MARKET_PLUGIN_ID))) {
+              throw forbidden("Insufficient plugin management authority.");
+            }
+            return remotePlugins[method as keyof typeof remotePlugins](p);
+          }
+          if ((method.startsWith("remote.") || method === "activity.status") && isCoreMethod(method)) {
+            return runtime.call("vortex.core", method, p, caller({}));
+          }
+          throw notSupported("Unknown remote RPC method.");
+      }
+    }
+    activity = new RuntimeActivityMonitor({
+      sessions: () => chase.activeSessionCount(),
+      services: () => openResources.activeWorkspaceServiceCount(),
+      changed: status => emit(RUNTIME_ACTIVITY_CHANGED_EVENT, status),
+    });
+    offActivity = chase.onActivityChanged(() => { activity?.status(); });
+    remote = await RemoteNodeGateway.open({
+      privateRoot: paths.privateRoot,
+      hikooHome: paths.home,
+      assets: remoteAssets,
+      signingKey: () => vault.getMobileSigningKey(),
+      version,
+      warn: (message, error) => rpcLogger.warn(message, { error }),
+      invoke: withRemoteLogging,
+      detachPeer: peer => pty.detachPeer(peer),
+    }).catch(error => {
+      rpcLogger.warn("Private remote settings could not be loaded.", { error });
+      return undefined;
+    });
+    async function withRemoteLogging(method: string, params: Record<string, unknown>, connectionId: string) {
+      return withRpcInternalLogging(rpcLogger, p => ({
+        method, targetPlugin: p.id, targetCapability: p.capability, targetMethod: p.method, callerRole: "remote",
+      }), p => remoteInvoke(method, p, connectionId))(params);
+    }
+    if (remote) {
+      handlers.add((topic, payload, owner, terminalPeer) => {
+        if (topic === "throne.registry.changed") remoteAssets.invalidatePlugins();
+        remote?.observe(topic, payload, owner, terminalPeer);
+      });
+      const writtenOwner = callerKey({ callerKind: "plugin", callerId: WRITTEN_PLUGIN_ID });
+      runtime.onEvent(MOBILE_WAKE_TOPIC, (payload, owner) => {
+        if (owner === writtenOwner && authority.isOfficial(WRITTEN_PLUGIN_ID)) {
+          void remote?.wake(payload).catch(error => rpcLogger.warn("Could not send a remote wake.", { error }));
+        }
+      });
+    }
     runtime.registerModule(openResources.plugin(sessionHistory, async (): Promise<ExternalMcpStatusResult> => {
       const [enabled, launcherReady] = await Promise.all([readExternalMcpEnabled(paths.home), refreshExternalMcp()]);
       const launcherPath = externalMcpLauncherPath(paths.home);
@@ -571,7 +741,7 @@ export async function startThroneDaemon(
         launcherPath,
         ...buildExternalMcpSnippets(launcherPath),
       };
-    }));
+    }, remote, activity));
     runtime.registerModule(
       createChasePlugin(
         chase,
@@ -729,7 +899,7 @@ export async function startThroneDaemon(
         skippedTerminalBytes.clear();
         if (authenticated && role === "cli") runtime.emitEvent(CLI_DISCONNECTED_EVENT, { callerId: cliId, connectionId });
         pty.detachPeer({ connectionId });
-        if (shellPeers.delete(socket) && shellPeers.size === 0) pty.detach();
+        if (shellPeers.delete(socket) && shellPeers.size === 0 && !remote?.hasSubscribedPeers()) pty.detach();
       });
       peer.onRequest("auth", withRpcInternalLogging(rpcLogger, () => ({ method: "auth", callerRole: role }), async (p) => {
         if (authenticated) throw failedPrecondition("Incompatible handshake.");
@@ -781,29 +951,7 @@ export async function startThroneDaemon(
             ...(role === "cli" && { connectionId }),
             ...(role === "control" && { terminalPeer: { connectionId } }),
           };
-        const c = p.window as (RpcCallContext & { webContentsId?: number }) | undefined;
-        const terminalPeer = { connectionId, webContentsId: Number.isSafeInteger(c?.webContentsId) ? c!.webContentsId : undefined };
-        const targetId = typeof p.id === "string" ? p.id : undefined;
-        const scoped = Boolean(c && targetId && isMarket(targetId) && isMarketScopedMethod(p.method) && isMarketCaller(c));
-        if (c?.marketCaller && !scoped) throw forbidden("Invalid Marketplace delegation.");
-        if (!c || (c.callerKind === "host" && c.callerId === "host"))
-          return { callerId: "host", callerKind: "host", windowKind: c?.windowKind === "standalone" ? "standalone" : "host",
-            terminalPeer,
-            ...(scoped ? { marketCaller: c?.marketCaller } : {}) };
-        const manifest = isValidPluginId(c.callerId) ? runtime.getPluginManifest(c.callerId) : undefined;
-        if (c.callerKind !== "ui" || !manifest?.ui ||
-            (c.callerId !== p.id && !scoped && !(p.id === "vortex.core" && isUiCoreMethod(p.method))))
-          throw forbidden("Invalid delegated window.");
-        if (c.expectedPluginVersion !== manifest.version)
-          throw failedPrecondition("Window plugin version changed.");
-        return {
-          callerKind: "ui",
-          callerId: c.callerId,
-          windowKind: c.windowKind === "standalone" || c.windowKind === "embedded" ? c.windowKind : undefined,
-          expectedPluginVersion: c.callerId === p.id ? c.expectedPluginVersion : undefined,
-          terminalPeer,
-          ...(scoped ? { marketCaller: c.marketCaller } : {}),
-        };
+        return shellCaller(p, connectionId);
       }
       handle("daemon.status", () => ({
         pid: process.pid,
@@ -826,23 +974,8 @@ export async function startThroneDaemon(
       handle("plugins.describe", (p) => runtime.getPluginDescriptor(nonEmptyString(p.id, "id")) ?? null, true);
       handle("plugins.manifest", (p) => runtime.getPluginManifest(nonEmptyString(p.id, "id")) ?? null);
       handle("plugins.directory", (p) => runtime.getPluginBaseDir(nonEmptyString(p.id, "id")) ?? null, true);
-      handle("plugins.call", async (p) => {
-        const id = nonEmptyString(p.id, "id"), method = nonEmptyString(p.method, "method");
-        const params = p.params === undefined ? {} : object(p.params, "params");
-        if (id === "vortex.chase") await adaptersReady;
-        return trackPluginCall(id, runtime.call(id, method, params, caller(p), externalMcpSignal(id, method)));
-      });
-      handle("capabilities.call", async (p) => {
-        const cap = nonEmptyString(p.capability, "capability"), method = nonEmptyString(p.method, "method");
-        const params = p.params === undefined ? {} : object(p.params, "params");
-        const preferred = p.id === undefined ? undefined : nonEmptyString(p.id, "id");
-        if (cap === "harness.runtime") await adaptersReady;
-        let resolved: string | undefined;
-        try { resolved = runtime.resolveCapabilityProvider(cap, preferred); } catch {}
-        const call = runtime.callCapability(cap, method, params, preferred, caller(resolved ? { ...p, id: resolved } : p),
-          externalMcpSignal(resolved, method));
-        return resolved ? trackPluginCall(resolved, call) : call;
-      });
+      handle("plugins.call", p => callPlugin(p, caller, externalMcpSignal));
+      handle("capabilities.call", p => callCapability(p, caller, externalMcpSignal));
       handle("plugins.inventory", pluginHost.inventory, true);
       handle("plugins.verify", (p) => installer.verify({
         source: typeof p.source === "string" ? p.source : "",
@@ -893,14 +1026,14 @@ export async function startThroneDaemon(
       }, true);
       handle("plugins.untrust", (p) => installer.untrust(nonEmptyString(p.id, "id")), true);
       handle("plugins.setEnabled", pluginHost.setEnabled, true);
-      handle("plugins.uninstall", (p) => installer.uninstall(nonEmptyString(p.id, "id")), true);
+      handle("plugins.uninstall", pluginHost.uninstall, true);
       handle("plugins.install", (p) => {
         if (p.allowAdapter !== undefined && typeof p.allowAdapter !== "boolean")
           throw invalidArgument("allowAdapter must be a boolean.");
         return installer.install(nonEmptyString(p.source, "source"), p.signature as ReleaseSignature, p.allowAdapter);
       }, true);
       handle("plugins.rollback", pluginHost.rollback, true);
-      handle("plugins.installBundled", (p) => installer.installBundled(nonEmptyString(p.id, "id")), true);
+      handle("plugins.installBundled", pluginHost.installBundled, true);
       handle("plugins.preinstallBundled", async (p) => {
         const dir = nonEmptyString(p.dir, "dir");
         if (!isAbsolute(dir) || !(await stat(dir).catch(() => undefined))?.isDirectory())

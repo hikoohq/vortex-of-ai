@@ -375,6 +375,10 @@ const ZH_DETAIL_MESSAGES: Readonly<Record<string, DetailMessageEntry>> = {
   },
   PROTOCOL_INCOMPATIBLE:
     "检测到旧版 Hikoo 后台服务仍在运行，与当前版本不兼容。请先在系统托盘选择「退出 Hikoo 与后台服务」，再重新打开 Hikoo。",
+  REMOTE_SECRET_REVEAL_DISABLED:
+    "该运行环境已关闭远程读取明文密钥策略。如需查看明文，请在目标运行环境本机开启「允许已配对远程端查看明文密钥」。",
+  MOBILE_DEVICE_REVOKED:
+    "此操作端已被目标运行环境解除绑定，请重新扫码或粘贴配对码。",
   DAEMON_DISCOVERY_INVALID:
     "Hikoo 后台服务的本地运行文件已损坏（可能是上次异常退出导致）。请重新打开 Hikoo 尝试自动恢复；如仍失败，请彻底退出后重试。",
   DAEMON_START_FAILED:
@@ -615,6 +619,10 @@ const EN_DETAIL_MESSAGES: Readonly<Record<string, DetailMessageEntry>> = {
   },
   PROTOCOL_INCOMPATIBLE:
     "An older Hikoo background service is still running and is incompatible with this version. Choose \"Quit Hikoo & Background Service\" from the system tray, then reopen Hikoo.",
+  REMOTE_SECRET_REVEAL_DISABLED:
+    "Plaintext secret reading is disabled for remote clients on this runtime node. Enable it locally on the runtime node if needed.",
+  MOBILE_DEVICE_REVOKED:
+    "This client was unbound by the target runtime node. Pair again to reconnect.",
   DAEMON_DISCOVERY_INVALID:
     "Hikoo's local background service state file is corrupted (likely from an unexpected exit). Reopen Hikoo to recover automatically, or quit completely and try again.",
   DAEMON_START_FAILED:
@@ -777,6 +785,13 @@ function mapRawTechnicalFallback(raw: string, zh: boolean): string | undefined {
   }
   if (/__vortexShell/i.test(trimmed)) {
     return (zh ? ZH_DETAIL_MESSAGES : EN_DETAIL_MESSAGES).SHELL_BRIDGE_UNAVAILABLE as string;
+  }
+  const missingAdapter = trimmed.match(/^no registered adapter for\s+(.+?)\.?$/i);
+  if (missingAdapter) {
+    const adapterTarget = missingAdapter[1]!.trim();
+    return zh
+      ? `未安装或未启用对应引擎适配器（${adapterTarget}），请前往「插件与市场」安装或启用。`
+      : `No adapter plugin is installed or enabled for ${adapterTarget}. Install or enable it in Plugins & Market.`;
   }
   if (/^fetch failed$/i.test(trimmed)) {
     return zh
@@ -997,6 +1012,13 @@ function formatVortexErrorText(
       if (resourceIdText) return resourceIdText;
       if (WORKSPACE_MISMATCH_RE.test(rawMsg)) return workspaceMismatchText(zh);
       if (code === "ALREADY_EXISTS" && WORKSPACE_GROUP_EXISTS_RE.test(rawMsg)) return workspaceGroupExistsText(zh);
+      const missingAdapter = rawMsg.match(/^no registered adapter for\s+(.+?)\.?$/i);
+      if (missingAdapter) {
+        const adapterTarget = missingAdapter[1]!.trim();
+        return zh
+          ? `未安装或未启用对应引擎适配器（${adapterTarget}），请前往「插件与市场」安装或启用。`
+          : `No adapter plugin is installed or enabled for ${adapterTarget}. Install or enable it in Plugins & Market.`;
+      }
     }
     if (rawMsg && rawMsg !== base && !customCode) {
       if (zh) {

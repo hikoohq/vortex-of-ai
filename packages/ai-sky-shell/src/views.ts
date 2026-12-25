@@ -204,6 +204,7 @@ export class EmbeddedViewManager {
 
     const loading = Promise.resolve().then(async () => {
       await this.bindView?.(view, parsed, options.pluginId?.trim());
+      if (this.views.get(id) !== managed || view.webContents.isDestroyed()) return;
       await view.webContents.loadURL(parsed.href);
       if (this.views.get(id) !== managed) return;
       managed.loaded = true;
@@ -515,6 +516,16 @@ export class EmbeddedViewManager {
     for (const view of this.views.values()) if (view.pluginId === pluginId) this.dispose(view.id);
   }
 
+  resetRuntime(): void {
+    this.activeTarget = "host";
+    this.blurTarget = null;
+    this.pendingEvents.clear();
+    for (const id of Array.from(this.views.keys())) {
+      this.dispose(id);
+    }
+    this.syncReclaimTimer();
+  }
+
   disposeAll(): void {
     if (!this.hostWindow.isDestroyed()) {
       this.hostWindow.off("blur", this.onHostBlur);
@@ -523,13 +534,7 @@ export class EmbeddedViewManager {
         this.hostWindow.webContents.off("focus", this.onHostWebContentsFocus);
       }
     }
-    this.activeTarget = "host";
-    this.blurTarget = null;
-    this.pendingEvents.clear();
     this.overlayViews.clear();
-    for (const id of Array.from(this.views.keys())) {
-      this.dispose(id);
-    }
-    this.syncReclaimTimer();
+    this.resetRuntime();
   }
 }

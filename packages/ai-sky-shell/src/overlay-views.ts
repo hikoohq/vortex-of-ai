@@ -113,10 +113,10 @@ interface OverlaySlot {
 export interface ShellOverlayViewsOptions {
   window: BrowserWindow;
   views: EmbeddedViewManager;
-  preferences: PreferencesStore;
+  preferences: Pick<PreferencesStore, "get">;
   staticProtocol: StaticProtocolRegistry;
   preloadPath: string;
-  homeArguments: readonly string[];
+  homeArguments: readonly string[] | (() => readonly string[]);
   initialPrefsArg?: () => string;
   hasQuickFeedbackOverlay?: boolean;
   WebContentsView: typeof WebContentsView;
@@ -606,8 +606,7 @@ export class ShellOverlayViewsController {
     }
   }
 
-  dispose(): void {
-    this.disposed = true;
+  resetRuntime(): void {
     this.terminalDrag = undefined;
     this.notificationOpen = false;
     this.terminalOpen = false;
@@ -615,6 +614,8 @@ export class ShellOverlayViewsController {
     this.evaluationRequest = null;
     this.marketPublishOpen = false;
     this.marketPublishRequest = null;
+    this.restoreEvaluationAfterModal = false;
+    this.restoreMarketPublishAfterModal = false;
     this.quickFeedbackSession = null;
     this.quickFeedbackTemporarilyHidden = false;
     for (const [layer, slot] of this.slots) {
@@ -631,6 +632,12 @@ export class ShellOverlayViewsController {
       }
     }
     this.slots.clear();
+    if (!this.disposed) this.options.onStateChange(this.getState());
+  }
+
+  dispose(): void {
+    this.disposed = true;
+    this.resetRuntime();
   }
 
   private applyNotificationOpen(next: boolean, recordClosedAt: boolean): void {
@@ -777,7 +784,7 @@ export class ShellOverlayViewsController {
         preload: preloadPath,
         partition: `persist:vortex-overlay-${layer}`,
         additionalArguments: [
-          ...(layer === "quick-feedback" ? [] : homeArguments),
+          ...(layer === "quick-feedback" ? [] : typeof homeArguments === "function" ? homeArguments() : homeArguments),
           ...(initialPrefsArg ? [initialPrefsArg()] : []),
         ],
         contextIsolation: true,

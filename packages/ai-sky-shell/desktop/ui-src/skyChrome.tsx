@@ -54,6 +54,7 @@ export function useSkyChrome({
   notificationSummary,
   updateSummary = null,
   serviceOffline = false,
+  nativeWindowControls = true,
   onToggleNotifications,
   onToggleTerminal,
   onUpdateAction,
@@ -74,6 +75,7 @@ export function useSkyChrome({
   updateSummary?: SkyUpdateChromeSummary | null;
   /** True while the shell has lost its connection to the background service and is retrying. */
   serviceOffline?: boolean;
+  nativeWindowControls?: boolean;
   onToggleNotifications?: () => void;
   onToggleTerminal?: () => void;
   onUpdateAction?: () => void;
@@ -122,7 +124,8 @@ export function useSkyChrome({
     const slot = slotForPageId(activePageId);
     const activeTool = slot ? toolForSlot(tools, slot) : undefined;
     const canStandalone = Boolean(
-      slot?.canStandalone &&
+      nativeWindowControls &&
+        slot?.canStandalone &&
         slot.standaloneTarget &&
         isSlotInstalled(slot, tools) &&
         (!activeTool?.modes || activeTool.modes.includes("standalone")),
@@ -133,7 +136,7 @@ export function useSkyChrome({
     }
     if (popoutLabel) popoutLabel.textContent = tr("sky.chrome.popoutLabel", "独立窗口");
     if (updateBtn) {
-      if (!updateSummary) {
+      if (!updateSummary || !nativeWindowControls) {
         updateBtn.hidden = true;
         updateBtn.setAttribute("hidden", "");
         updateBtn.disabled = false;
@@ -293,7 +296,7 @@ export function useSkyChrome({
       themeBtn.title = themeTip;
       themeBtn.setAttribute("aria-label", themeTip);
     }
-  }, [activePageId, tools, locale, resolvedTheme, windowFrame, terminalSummary, notificationSummary, updateSummary, serviceOffline]);
+  }, [activePageId, tools, locale, resolvedTheme, windowFrame, terminalSummary, notificationSummary, updateSummary, serviceOffline, nativeWindowControls]);
 
   useEffect(() => {
     const popoutBtn = document.getElementById("btn-popout-tool");

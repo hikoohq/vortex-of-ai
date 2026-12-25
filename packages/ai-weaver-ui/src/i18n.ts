@@ -128,6 +128,10 @@ export const DEFAULT_MESSAGES: MessageBundle = {
   "shared.form.clearSearch": { "zh-CN": "清除搜索", en: "Clear search" },
   "shared.form.chooseFolder": { "zh-CN": "选择目录", en: "Choose folder" },
   "shared.form.noDirectory": { "zh-CN": "还没有选择文件夹", en: "No folder chosen yet" },
+  "shared.form.remoteDirectoryHint": {
+    "zh-CN": "远程运行环境：请直接输入目标机器上的绝对路径或 ~/ 路径",
+    en: "Remote runtime: enter an absolute or ~/ path on the target node",
+  },
   "shared.form.invalidDirectory": {
     "zh-CN": "请输入有效的绝对目录路径（例如 /path/to/dir 或 ~/dir）",
     en: "Enter an absolute directory path (e.g. /path/to/dir or ~/dir)",

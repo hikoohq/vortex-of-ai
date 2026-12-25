@@ -22,7 +22,7 @@ import {
 import { i18n, type MessageBundle } from "@hikoo-core/ai-weaver-ui";
 import { formatVortexError, UiBridgeProvider } from "@hikoo-core/ai-weaver-ui/react";
 
-type SettingsTabId = "general" | "appearance" | "credentials" | "network" | "system" | "harness";
+type SettingsTabId = "general" | "appearance" | "credentials" | "network" | "remote" | "system" | "harness";
 
 interface LoadedSettingsModule {
   SettingsView: ComponentType<{
@@ -572,6 +572,46 @@ function makeMockBridge(
         if (innerMethod === "mcp.secrets.delete") return true as T;
         if (innerMethod === "gateway.external.secrets.set") return { configured: true } as T;
         if (innerMethod === "gateway.external.secrets.delete") return true as T;
+        if (innerMethod === "remote.config.get") {
+          return {
+            enabled: false,
+            allowSecretReveal: false,
+            hostId: "hk_host_00000000000000000000000000000001",
+            hostSigningPublicKey: "ed25519-pub-local",
+            hostAlias: "Hikoo Mac",
+            listenHost: "0.0.0.0",
+            port: 19730,
+            privateNet: [],
+            relayState: "unconfigured",
+            mdnsActive: false,
+            endpoints: { lan: [], privateNet: [] },
+          } as T;
+        }
+        if (innerMethod === "remote.devices.list") return [] as T;
+        if (innerMethod === "activity.status") {
+          return { hasActiveWork: false, activeSessions: 0, updatedAt: "2026-12-25T00:00:00Z" } as T;
+        }
+      }
+      if (method === "shell.runtime.getState") {
+        return {
+          activeTarget: {
+            kind: "local",
+            hostId: "local",
+            hostAlias: "Local",
+            platform: "darwin",
+            status: "connected",
+          },
+          capabilities: {
+            container: "electron",
+            runtimeLocation: "local",
+            nativeWindowControls: true,
+            nativeFileDialog: true,
+            nativeDirectoryTarget: true,
+            nativePreviewView: true,
+            powerSaveBlocker: true,
+          },
+          boundNodes: [],
+        } as T;
       }
       if (method === "shell.update.status") {
         return {
@@ -634,6 +674,13 @@ describe("SettingsView 5-tab categorization & deep-link compatibility", () => {
     assert.equal(resolveSettingsTabId("networkMarket"), "network");
     assert.equal(resolveSettingsTabId("network-market"), "network");
     assert.equal(resolveSettingsTabId("mirror"), "network");
+    assert.equal(resolveSettingsTabId("remote"), "remote");
+    assert.equal(resolveSettingsTabId("remoteAccess"), "remote");
+    assert.equal(resolveSettingsTabId("remote-access"), "remote");
+    assert.equal(resolveSettingsTabId("runtime"), "remote");
+    assert.equal(resolveSettingsTabId("mobile"), "remote");
+    assert.equal(resolveSettingsTabId("mobileApp"), "remote");
+    assert.equal(resolveSettingsTabId("pairing"), "remote");
     assert.equal(resolveSettingsTabId("plugins"), undefined);
     assert.equal(resolveSettingsTabId("system"), "system");
     assert.equal(resolveSettingsTabId("update"), "system");
@@ -680,15 +727,15 @@ describe("SettingsView 5-tab categorization & deep-link compatibility", () => {
           const tabButtons = container.findAll((el) => el.getAttribute("role") === "tab");
           assert.deepEqual(
             tabButtons.map((el) => el.getAttribute("data-indicator-key")),
-            ["general", "appearance", "credentials", "network", "system"],
+            ["general", "appearance", "credentials", "network", "remote", "system"],
           );
           assert.deepEqual(
             tabButtons.map((el) => el.textContent.trim()),
-            ["常规与对话", "外观与手感", "凭据与授权", "网络与市场", "系统与更新"],
+            ["常规与对话", "外观与手感", "凭据与授权", "网络与市场", "远程接入", "系统与更新"],
           );
 
           const panels = container.findAll((el) => el.getAttribute("role") === "tabpanel");
-          assert.equal(panels.length, 5);
+          assert.equal(panels.length, 6);
           const rowsIn = (panelIdx: number) =>
             panels[panelIdx]!.findAll((el) => el.hasAttribute("data-setting-row")).map((el) =>
               el.getAttribute("data-setting-row"),
@@ -762,17 +809,48 @@ describe("SettingsView 5-tab categorization & deep-link compatibility", () => {
           assert.deepEqual(rowsIn(3), ["marketCommunity", "networkProxy", "marketMirror"]);
           assert.equal(panels[3]!.findAll((el) => el.getAttribute("data-page-save-bar") === "true").length, 0);
           assert.deepEqual(rowsIn(4), [
+            "remoteGateway",
+            "remotePairing",
+            "remoteEndpoints",
+            "remoteDevices",
+            "remoteBoundNodes",
+            "remotePreventSleep",
+          ]);
+          assert.equal(panels[4]!.findAll((el) => el.hasAttribute("data-autosave-badge")).length, 1);
+          assert.deepEqual(rowsIn(5), [
             "macosPermissions",
             "autostart",
             "backgroundServices",
             "appUpdates",
           ]);
-          assert.equal(panels[4]!.findAll((el) => el.hasAttribute("data-autosave-badge")).length, 1);
+          assert.equal(panels[5]!.findAll((el) => el.hasAttribute("data-autosave-badge")).length, 1);
 
-          // While on "general", credentials & system-tab active-gated probes must not run yet.
+          // While on "general", credentials, remote, & system-tab active-gated probes must not run yet.
           assert.equal(calls.some((c) => c.method === "throne.call" && c.params.method === "resources.list"), false);
+          assert.equal(calls.some((c) => c.method === "throne.call" && c.params.method === "remote.config.get"), false);
+          assert.equal(calls.some((c) => c.method === "throne.call" && c.params.method === "remote.devices.list"), false);
           assert.equal(calls.some((c) => c.method === "shell.backgroundServices.list"), false);
           assert.equal(calls.some((c) => c.method === "shell.macosPermissions.status"), false);
+
+          // Switching to "remote" triggers remote gateway config & devices probes.
+          await act(async () => {
+            root.render(
+              createElement(UiBridgeProvider, {
+                bridge,
+                scrollbars: "native",
+                children: createElement(SettingsView, {
+                  active: true,
+                  activeTab: "remote",
+                  onTabChange: () => {},
+                  pathInstalled: false,
+                  onOpenPath: () => {},
+                }),
+              }),
+            );
+            await flushMicrotasks();
+          });
+          assert.equal(calls.some((c) => c.method === "throne.call" && c.params.method === "remote.config.get"), true);
+          assert.equal(calls.some((c) => c.method === "throne.call" && c.params.method === "remote.devices.list"), true);
 
           // Switching to "system" triggers macOS permissions & background services refresh.
           await act(async () => {
@@ -798,7 +876,7 @@ describe("SettingsView 5-tab categorization & deep-link compatibility", () => {
           const tabsWithHarness = container.findAll((el) => el.getAttribute("role") === "tab");
           assert.deepEqual(
             tabsWithHarness.map((el) => el.getAttribute("data-indicator-key")),
-            ["general", "appearance", "credentials", "network", "system", "harness"],
+            ["general", "appearance", "credentials", "network", "remote", "system", "harness"],
           );
         } finally {
           await act(async () => { root.unmount(); });
@@ -1049,9 +1127,11 @@ describe("SettingsView 5-tab categorization & deep-link compatibility", () => {
       readFile(join(uiSrcDir, "PendingMcpSection.tsx"), "utf8"),
       readFile(join(uiSrcDir, "McpSecretsSection.tsx"), "utf8"),
       readFile(join(uiSrcDir, "ExternalGatewayKeysSection.tsx"), "utf8"),
+      readFile(join(uiSrcDir, "RemoteSettingsTab.tsx"), "utf8"),
+      readFile(join(uiSrcDir, "RuntimeSwitcherControl.tsx"), "utf8"),
     ]);
     for (const src of sources) {
-      for (const match of src.matchAll(/tr\(\s*"((?:sky\.settings|sky\.update)\.[^"]+)"/g)) {
+      for (const match of src.matchAll(/tr\(\s*"((?:sky\.settings|sky\.update|sky\.runtime|sky\.chrome)\.[^"]+)"/g)) {
         const key = match[1]!;
         const entry = SKY_MESSAGES[key];
         assert.ok(entry && typeof entry["zh-CN"] === "string" && entry["zh-CN"].trim(), `missing zh-CN for ${key}`);
@@ -1095,6 +1175,7 @@ describe("SettingsView 5-tab categorization & deep-link compatibility", () => {
             "Appearance & Feel",
             "Credentials & Approvals",
             "Network & Market",
+            "Remote Access",
             "System & Updates",
           ]);
           // Strip the intentional "简体中文" self-named language option before asserting zero CJK leak in English mode.
@@ -1118,8 +1199,16 @@ describe("SettingsView 5-tab categorization & deep-link compatibility", () => {
     // moving comments or appending unrelated CSS never breaks tests, while injecting hex/transition:all
     // inside target selectors fails deterministically.
     const stylesCss = await readFile(join(uiSrcDir, "styles.css"), "utf8");
-    const targetCss = extractCssRulesByPrefix(stylesCss, [".sky-cred-", ".paper-settings-action", ".sky-update-"]);
+    const targetCss = extractCssRulesByPrefix(stylesCss, [
+      ".sky-cred-",
+      ".paper-settings-action",
+      ".sky-update-",
+      ".sky-runtime-",
+      ".sky-mobile-",
+    ]);
     assert.ok(targetCss.includes(".sky-cred-card"), "expected .sky-cred-* rules");
+    assert.ok(targetCss.includes(".sky-runtime-pill"), "expected .sky-runtime-* rules");
+    assert.ok(targetCss.includes(".sky-mobile-root"), "expected .sky-mobile-* rules");
     assert.equal(/#[0-9a-fA-F]{3,8}\b/.test(targetCss), false, "Settings/Credentials CSS must contain zero hardcoded hex");
     assert.equal(/transition\s*:\s*all\b/i.test(targetCss), false, "Settings/Credentials CSS must contain zero transition: all");
     const withUnrelatedTail = `${stylesCss}\n.unrelated-tail-demo { color: #ff00aa; }`;

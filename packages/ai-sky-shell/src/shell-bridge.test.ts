@@ -21,6 +21,7 @@ import type { ShellOverlayState } from "./overlay-views.js";
 import { pluginPage, type SkyThrone } from "./plugin-page.js";
 import { PreferencesStore } from "./preferences.js";
 import { QUICK_FEEDBACK_OPEN_EVENT, type QuickFeedbackOverlayState } from "./quick-feedback-contract.js";
+import { electronShellCapabilities, RuntimeSwitcher } from "./runtime-switcher.js";
 import { launchSkyShell } from "./shell.js";
 
 const entry = { mode: "main", appId: "hikoo.test", title: "Hikoo test", entryUrl: "vortex://app/" } as const;
@@ -1264,6 +1265,45 @@ test("the quick feedback bridge only allows feedback and its own close", async t
   await assert.rejects(bridge.setPreferences({ feedbackOrb: false }), { code: "FORBIDDEN" });
   assert.equal((await bridge.invoke<ShellOverlayState>("shell.overlay.setQuickFeedback", { open: false })).quickFeedbackOpen, false);
   assert.equal(popup.visible, false);
+});
+
+test("feedback file actions follow the active runtime in both the host and quick feedback IPC", async t => {
+  const f = await fixture(t, { withQuickFeedbackOverlay: true });
+  setEnv(t, "HIKOO_DISABLE_UPDATE_CHECK", "1");
+  const runtime = new RuntimeSwitcher({ userDataDir: f.root, hikooHome: f.root, local: f.throne,
+    localPreferences: new PreferencesStore(), powerSaveBlocker: false, beforeSwitch() {} });
+  t.after(() => runtime.dispose());
+  let remote = false;
+  t.mock.getter(runtime, "capabilities", () => electronShellCapabilities(remote, false));
+  const main = await launchSkyShell({ entry, electron: f.electron, throne: runtime.throne, runtime,
+    userDataDir: f.root, staticRootDir: join(f.root, "ui") });
+  t.after(() => main.close());
+  const host = f.bridge(f.asWindow(main.window));
+  await host.invoke("shell.overlay.setQuickFeedback", { open: true, capture: false });
+  const popup = f.createdViews.find(view => view.options.webPreferences?.partition === "persist:vortex-overlay-quick-feedback");
+  assert.ok(popup);
+  const overlay = f.bridge(popup);
+  const filePath = join(f.root, "Local feedback.zip");
+  const payload = { category: "ux", description: "Feedback file gate fixture.", originPageId: "catalog",
+    attachments: [], includeDiagnostics: false, publishPublicIssue: false };
+  const pick = t.mock.method(f.electron.dialog, "showOpenDialog");
+  const save = t.mock.method(f.electron.dialog, "showSaveDialog", async () => ({ canceled: false, filePath }));
+  const reveal = t.mock.method(f.electron.shell, "showItemInFolder");
+  assert.deepEqual(await host.invoke("shell.feedback.export", payload), { canceled: false, filePath });
+
+  remote = true;
+  for (const bridge of [host, overlay]) {
+    await assert.rejects(bridge.invoke("shell.feedback.pickImages"), { code: "NOT_SUPPORTED" });
+    await assert.rejects(bridge.invoke("shell.feedback.export", payload), { code: "NOT_SUPPORTED" });
+    await assert.rejects(bridge.invoke("shell.feedback.revealExport", { filePath }), { code: "NOT_SUPPORTED" });
+  }
+  assert.deepEqual([pick.mock.callCount(), save.mock.callCount(), reveal.mock.callCount()], [0, 1, 0]);
+
+  remote = false;
+  assert.deepEqual(await overlay.invoke("shell.feedback.pickImages"), { images: [], skipped: [] });
+  assert.deepEqual(await overlay.invoke("shell.feedback.export", payload), { canceled: false, filePath });
+  assert.equal(await host.invoke("shell.feedback.revealExport", { filePath }), true);
+  assert.deepEqual([pick.mock.callCount(), save.mock.callCount(), reveal.mock.callCount()], [1, 2, 1]);
 });
 
 test("quick feedback recapture hides the popup and restores it only for a live session", async t => {

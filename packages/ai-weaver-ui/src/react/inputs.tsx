@@ -1,7 +1,7 @@
 import { useId, useState, type ClipboardEvent, type KeyboardEvent, type ReactNode } from "react";
 import { tr } from "../i18n.js";
 import { motion } from "../theme.js";
-import { useUiBridge, useUiLocale } from "./bridge.js";
+import { useShellCapabilities, useUiBridge, useUiLocale } from "./bridge.js";
 import { Button } from "./controls.js";
 import { formatVortexError } from "./errors.js";
 import { PaperSelect } from "./paper-select.js";
@@ -539,14 +539,19 @@ export function DirectoryPickerField({
 }: DirectoryPickerFieldProps) {
   useUiLocale();
   const bridge = useUiBridge();
+  const capabilities = useShellCapabilities();
   const homeDir = bridge?.homeDir;
   const platform = bridge?.platform;
-  const canPick = typeof bridge?.chooseDirectory === "function";
+  const canPick = capabilities.nativeFileDialog && typeof bridge?.chooseDirectory === "function";
   const [touched, setTouched] = useState(false);
 
   const formatError = touched ? validateDirectoryPathFormat(value, homeDir, platform) : null;
   const isInvalid = invalid || Boolean(formatError);
-  const displayNote = formatError || note || "";
+  const remoteFallbackNote =
+    !canPick && capabilities.runtimeLocation === "remote"
+      ? tr("shared.form.remoteDirectoryHint", "远程运行环境：请直接输入目标机器上的绝对路径或 ~/ 路径")
+      : "";
+  const displayNote = formatError || note || remoteFallbackNote || "";
   const noteId = id ? `${id}-note` : undefined;
 
   const commitTyped = (raw: string, expandBare = false) => {

@@ -195,6 +195,12 @@ export class PtySession {
     return attached?.connectionId === owner.connectionId && attached.webContentsId === owner.webContentsId;
   }
 
+  attachmentFor(owner: TerminalPeer): string | undefined {
+    for (const [attachId, peer] of this.peers) {
+      if (peer.owner.connectionId === owner.connectionId && peer.owner.webContentsId === owner.webContentsId) return attachId;
+    }
+  }
+
   ack(bytes: number, attachId?: string): void {
     if (attachId) {
       const peer = this.peers.get(attachId);
@@ -367,15 +373,13 @@ export class PtySession {
       bytes = bytes.subarray(end);
       this.remember(chunk);
       const event = { terminalId: this.session.terminalId, data: chunk.toString("utf8"), seq: ++this.seq };
-      if (this.workbench) {
-        for (const [attachId, peer] of this.peers) {
-          if (peer.bytes >= HIGH_WATER_BYTES || peer.lastSeq !== event.seq - 1) continue;
-          peer.lastSeq = event.seq;
-          peer.bytes += chunk.length;
-          this.onData({ ...event, attachId }, peer.owner);
-        }
-        continue;
+      for (const [attachId, peer] of this.peers) {
+        if (peer.bytes >= HIGH_WATER_BYTES || peer.lastSeq !== event.seq - 1) continue;
+        peer.lastSeq = event.seq;
+        peer.bytes += chunk.length;
+        this.onData({ ...event, attachId }, peer.owner);
       }
+      if (this.workbench) continue;
       if (this.attached) {
         this.unackedBytes += chunk.length;
         if (!this.paused && this.unackedBytes >= HIGH_WATER_BYTES) this.pauseOutput();

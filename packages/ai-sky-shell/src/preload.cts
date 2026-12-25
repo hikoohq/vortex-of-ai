@@ -8,6 +8,7 @@ import type {
   ShellEmbeddedViewMount,
   ShellHostBridge,
   ShellInvokeEnvelope,
+  ShellCapabilities,
   UiPreferences,
 } from "@hikoo-core/ai-law-contracts";
 
@@ -17,6 +18,8 @@ const homeArgPrefix = "--hikoo-user-home=";
 const homeDir = process.argv.find(argument => argument.startsWith(homeArgPrefix))?.slice(homeArgPrefix.length);
 const hikooHomeArgPrefix = "--hikoo-home=";
 const hikooHome = process.argv.find(argument => argument.startsWith(hikooHomeArgPrefix))?.slice(hikooHomeArgPrefix.length);
+const platform = process.argv.find(argument => argument.startsWith("--hikoo-platform="))?.slice("--hikoo-platform=".length);
+const nodeId = process.argv.find(argument => argument.startsWith("--hikoo-node-id="))?.slice("--hikoo-node-id=".length);
 const initialPrefsPrefix = "--hikoo-initial-prefs=";
 const initialPrefsArg = process.argv.find(argument => argument.startsWith(initialPrefsPrefix));
 if (initialPrefsArg) {
@@ -65,6 +68,7 @@ function mirrorShellVisibility(payload: unknown): void {
 }
 
 ipcRenderer.on(CH_EVENT, (_event: IpcRendererEvent, topic: string, payload: unknown) => {
+  if (topic === "shell.runtime.changed") stickyEvents.set(topic, payload);
   if (topic === "shell.visibility") {
     stickyEvents.set(topic, payload);
     mirrorShellVisibility(payload);
@@ -106,9 +110,16 @@ const bridge: ShellHostBridge = {
       typeof blockingModalOpen === "boolean" ? blockingModalOpen : undefined,
     ) as Promise<void>;
   },
-  platform: process.platform,
+  platform: platform ?? process.platform,
   ...(homeDir && { homeDir }),
   ...(hikooHome && { hikooHome }),
+  ...(nodeId && { nodeId }),
+  async getShellCapabilities(): Promise<ShellCapabilities> {
+    return unwrap(await ipcRenderer.invoke(CH_INVOKE, "shell.runtime.getCapabilities", {}), "shell.runtime.getCapabilities");
+  },
+  resolveAssetUrl(url: string): string {
+    return url.startsWith("avatar://") ? "vortex://avatars/" + url.slice("avatar://".length) : url;
+  },
 
   invokeEnvelope<TResult = unknown>(
     method: string,

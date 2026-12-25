@@ -108,6 +108,8 @@ import { UnifiedUsageService } from "./unified-usage.js";
 import { usageAccountBindings } from "./usage-merge.js";
 import type { NativeUsageReader } from "./usage-native-scanner.js";
 import { Notifications } from "./notifications.js";
+import type { RemoteNodeGateway } from "./remote-node-gateway.js";
+import type { RuntimeActivityMonitor } from "./runtime-activity.js";
 import { WorkspaceServiceSupervisor } from "./workspace-service-supervisor.js";
 
 const quotaScope = z.enum([...storedQuotaScope.options, "gateway"]);
@@ -302,6 +304,7 @@ export class OpenResources {
       openDataChanged?(event: { kind: string; id?: string }): void;
       runtimeDir?: string;
       workspaceServicesChanged?(event: WorkspaceServicesChangedEvent): void;
+      workspaceActivityChanged?(): void;
       gatewayProvider?(): string;
       toolingProvider?(): string | undefined;
       leasePlugin?(pluginId: string): Promise<PluginLease>;
@@ -328,7 +331,7 @@ export class OpenResources {
       services.openDataChanged?.(event);
     };
     this.workspaceServices = new WorkspaceServiceSupervisor(home, services.runtimeDir ?? join(home, "runtime"), {
-      emit: services.workspaceServicesChanged, openDataChanged: changed,
+      emit: services.workspaceServicesChanged, activityChanged: services.workspaceActivityChanged, openDataChanged: changed,
     });
     const MAX_QUOTA_TURNS = 512;
     const quotaTurns = new Map<string, {
@@ -1566,8 +1569,22 @@ export class OpenResources {
     }
   }
 
-  plugin(history?: Pick<SessionHistory, "archive">, externalMcpStatus?: () => Promise<ExternalMcpStatusResult>): PluginModule {
+  activeWorkspaceServiceCount(): number { return this.workspaceServices.activeServiceCount(); }
+
+  plugin(history?: Pick<SessionHistory, "archive">, externalMcpStatus?: () => Promise<ExternalMcpStatusResult>,
+    remote?: RemoteNodeGateway, activity?: RuntimeActivityMonitor): PluginModule {
+    const gateway = () => {
+      if (!remote) throw notSupported("Remote access requires the Hikoo daemon and readable private settings.");
+      return remote;
+    };
     const baseHandlers = {
+      "remote.config.get": () => gateway().configGet(),
+      "remote.config.update": p => gateway().configUpdate(p),
+      "remote.pairing.create": () => gateway().createPairing(),
+      "remote.pairing.cancel": () => gateway().cancelPairing(),
+      "remote.devices.list": () => gateway().listDevices(),
+      "remote.devices.revoke": p => gateway().revokeDevice(p),
+      "activity.status": () => activity?.status() ?? { hasActiveWork: false, activeSessions: 0, updatedAt: new Date().toISOString() },
       ...this.network.methods(),
       ...this.tags.methods(),
       ...this.hostMcp,

@@ -79,6 +79,10 @@ export class PtyManager {
     for (const session of this.sessions.values()) session.detachPeer(peer);
   }
 
+  attachmentFor(terminalId: string, peer: TerminalPeer) {
+    return this.sessions.get(terminalId)?.attachmentFor(peer);
+  }
+
   async stop(terminalId: string) {
     await this.require(terminalId).kill();
   }

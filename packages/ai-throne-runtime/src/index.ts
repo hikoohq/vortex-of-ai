@@ -3,6 +3,8 @@ export * from "./registry.js";
 export * from "./process-plugin.js";
 export * from "./runtime.js";
 export * from "./client.js";
+export * from "./remote-throne-client.js";
+export { assetMimeType } from "./remote-assets.js";
 export * from "./daemon.js";
 export * from "./installer.js";
 export * from "./vault.js";

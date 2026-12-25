@@ -72,6 +72,11 @@ export interface TerminalServices extends EmbeddedTerminals {
 }
 type TerminalLease = { owner: string; releasePlan?: SessionPlan["release"]; cleanup(): Promise<void>; done?: Promise<void> };
 
+function remoteTerminalPeer(caller: RpcCallContext | undefined) {
+  const peer = caller?.terminalPeer;
+  return peer?.connectionId.startsWith("remote:") ? peer : undefined;
+}
+
 export class TerminalService {
   private readonly leases = new Map<string, TerminalLease>();
   private readonly opening = new Set<Promise<unknown>>();
@@ -99,6 +104,10 @@ export class TerminalService {
       return;
     }
     this.assertLegacyOwner(caller, terminalId);
+    const peer = remoteTerminalPeer(caller);
+    if (peer && attachId && !this.services.pty.ownsAttachment(terminalId, attachId, peer)) {
+      throw forbidden("This page does not own the terminal attachment.");
+    }
   }
 
   private assertLegacyOwner(caller: RpcCallContext | undefined, terminalId: string) {
@@ -157,27 +166,33 @@ export class TerminalService {
       },
       "terminal.attach": (p, c) => {
         const { terminalId } = parseWithSchema(terminalIdInput, p, "terminal.attach");
-        if (pty.info(terminalId)?.meta?.workbench) {
+        const workbench = pty.info(terminalId)?.meta?.workbench;
+        if (workbench) {
           this.assertWorkbench(c);
           if (!c?.terminalPeer) throw forbidden("The workbench requires an authenticated terminal peer.");
-          return pty.attach(terminalId, c.terminalPeer);
-        }
-        this.assertLegacyOwner(c, terminalId);
-        return pty.attach(terminalId);
+        } else this.assertLegacyOwner(c, terminalId);
+        const peer = remoteTerminalPeer(c);
+        const previous = peer && pty.attachmentFor(terminalId, peer);
+        if (previous) pty.detach(terminalId, previous);
+        return pty.attach(terminalId, workbench ? c?.terminalPeer : peer);
       },
       "terminal.ack": (p, c) => {
         const { terminalId, attachId: attachment, bytes, release } = parseWithSchema(ackInput, p, "terminal.ack");
         if (release && terminalId === undefined && !attachment) {
           if (c?.callerKind !== "host" && !this.canUseWorkbench(c)) throw invalidArgument("Expected terminalId.");
           if (c?.terminalPeer) pty.detachPeer(c.terminalPeer);
-          if (c?.callerKind === "host" && c.windowKind !== "standalone" && !c.terminalPeer?.webContentsId) pty.detach();
+          if (c?.callerKind === "host" && c.windowKind !== "standalone" &&
+              !remoteTerminalPeer(c) && !c.terminalPeer?.webContentsId) pty.detach();
           return;
         }
         if (!terminalId) throw invalidArgument("Expected terminalId.");
         this.assertDataOwner(c, terminalId, attachment);
-        if (release) return pty.detach(terminalId, attachment);
+        const peer = remoteTerminalPeer(c);
+        const scoped = attachment ?? (peer && pty.attachmentFor(terminalId, peer));
+        if (peer && !scoped) return;
+        if (release) return pty.detach(terminalId, scoped);
         if (bytes === undefined) throw invalidArgument("Expected bytes.");
-        pty.ack(terminalId, bytes, attachment);
+        pty.ack(terminalId, bytes, scoped);
       },
       "terminal.openExternal": (p, c) => {
         const { cwd, terminalId } = parseWithSchema(z.strictObject({ cwd: id.optional(), terminalId: id.optional() }), p, "terminal.openExternal");

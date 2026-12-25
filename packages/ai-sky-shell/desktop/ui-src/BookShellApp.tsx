@@ -42,6 +42,7 @@ import {
   isSafeHttpsUrl,
   useOverlayFocusAndEscape,
   usePaperToast,
+  useShellCapabilities,
   useUiBridge,
   useUiEvent,
   useUiLocale,
@@ -80,6 +81,7 @@ import {
   type SystemUpdatesFocusRequest,
 } from "./SettingsView.js";
 import { RailFeedbackButton } from "./RailFeedbackButton.js";
+import { RuntimeSwitcherControl } from "./RuntimeSwitcherControl.js";
 import {
   computeUpdateDownloadPercent,
   EmbeddedPlaceholder,
@@ -247,9 +249,11 @@ function normalizeOriginPageId(pageId: string): FeedbackOriginPageId {
 
 export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
   const bridge = useUiBridge();
+  const shellCapabilities = useShellCapabilities();
   const locale = useUiLocale();
   const toast = usePaperToast();
   const { preferences, setPreferences } = useUiPreferences();
+  const [mobileDrawerOpen, setMobileDrawerOpen] = useState(false);
   const resolvedTheme = useSyncExternalStore(subscribeTheme, getResolvedTheme, getResolvedTheme);
   const windowFrame: "book" | "borderless" =
     preferences.windowFrame === "borderless" ? "borderless" : "book";
@@ -998,7 +1002,8 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
   }, [updateState]);
 
   const updateBannerVisible = Boolean(
-    updateState &&
+    shellCapabilities.nativeWindowControls &&
+      updateState &&
       (updateState.status === "update-required" ||
         (updateState.status === "update-available" &&
           (!updateState.version || dismissedUpdateVersion !== updateState.version))),
@@ -1067,6 +1072,7 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
     notificationSummary,
     updateSummary,
     serviceOffline,
+    nativeWindowControls: shellCapabilities.nativeWindowControls,
     onToggleNotifications: handleToggleNotifications,
     onToggleTerminal: handleToggleTerminal,
     onUpdateAction: handleUpdatePillAction,
@@ -1920,8 +1926,122 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
     if (!payload || typeof payload !== "object") return;
     syncUpdateNotification(payload as ShellUpdateEventPayload);
   });
+  // Narrow-screen (<= 768px) bookmark navigation drawer lifecycle, inert guard & quick theme/locale controls
   useEffect(() => {
-    if (!bridge) return;
+    setMobileDrawerOpen(false);
+  }, [activePageId]);
+
+  useEffect(() => {
+    if (typeof document === "undefined") return;
+    const workspace = document.getElementById("workspace");
+    const scrim = document.getElementById("sky-mobile-drawer-scrim");
+    const btn = document.getElementById("btn-mobile-drawer");
+    const rail = document.getElementById("capability-rail") as (HTMLElement & { inert?: boolean }) | null;
+    if (workspace) workspace.dataset.mobileDrawer = mobileDrawerOpen ? "open" : "closed";
+    if (scrim) scrim.dataset.open = mobileDrawerOpen ? "true" : "false";
+    const syncRailInert = () => {
+      if (!rail) return;
+      const isNarrow =
+        typeof window !== "undefined" && typeof window.matchMedia === "function"
+          ? window.matchMedia("(max-width: 768px)").matches
+          : false;
+      const hiddenOffscreen = isNarrow && !mobileDrawerOpen;
+      rail.inert = hiddenOffscreen;
+      if (hiddenOffscreen) rail.setAttribute("aria-hidden", "true");
+      else rail.removeAttribute("aria-hidden");
+    };
+    syncRailInert();
+    const mq =
+      typeof window !== "undefined" && typeof window.matchMedia === "function"
+        ? window.matchMedia("(max-width: 768px)")
+        : null;
+    mq?.addEventListener?.("change", syncRailInert);
+
+    const drawerThemeIcon = document.getElementById("sky-drawer-theme-icon")?.querySelector("use");
+    const drawerThemeLabel = document.getElementById("sky-drawer-theme-label");
+    const drawerLocaleLabel = document.getElementById("sky-drawer-locale-label");
+    const drawerCloseBtn = document.getElementById("btn-drawer-close");
+    if (drawerThemeIcon) {
+      drawerThemeIcon.setAttribute("href", resolvedTheme === "night" ? "#i-sun" : "#i-moon");
+    }
+    if (drawerThemeLabel) {
+      drawerThemeLabel.textContent =
+        resolvedTheme === "night"
+          ? tr("sky.chrome.themeDay", "日间")
+          : tr("sky.chrome.themeNight", "夜间");
+    }
+    if (drawerLocaleLabel) {
+      drawerLocaleLabel.textContent = locale.toLowerCase().startsWith("en") ? "中文" : "EN";
+    }
+    if (drawerCloseBtn) {
+      drawerCloseBtn.setAttribute("aria-label", tr("sky.chrome.drawerCloseAria", "收起书签目录"));
+    }
+    if (btn) {
+      btn.setAttribute("aria-expanded", String(mobileDrawerOpen));
+      btn.setAttribute(
+        "aria-label",
+        mobileDrawerOpen
+          ? tr("sky.chrome.drawerCloseAria", "收起书签目录")
+          : tr("sky.chrome.drawerOpenAria", "展开书签目录"),
+      );
+    }
+    if (shellCapabilities.container === "electron") {
+      if (mobileDrawerOpen) {
+        void hideAll();
+      } else {
+        void syncActive(activePageRef.current, toolsRef.current);
+      }
+    }
+    return () => {
+      mq?.removeEventListener?.("change", syncRailInert);
+    };
+  }, [mobileDrawerOpen, locale, resolvedTheme, shellCapabilities.container, hideAll, syncActive]);
+
+  useEffect(() => {
+    if (typeof document === "undefined") return;
+    const btn = document.getElementById("btn-mobile-drawer");
+    const scrim = document.getElementById("sky-mobile-drawer-scrim");
+    const rail = document.getElementById("capability-rail");
+    const closeBtn = document.getElementById("btn-drawer-close");
+    const themeBtn = document.getElementById("btn-drawer-theme");
+    const localeBtn = document.getElementById("btn-drawer-locale");
+    const onToggle = () => setMobileDrawerOpen((prev) => !prev);
+    const onClose = () => setMobileDrawerOpen(false);
+    const onThemeToggle = () => {
+      const nextTheme = theme.mode() === "night" ? "day" : "night";
+      void setPreferences({ theme: nextTheme });
+    };
+    const onLocaleToggle = () => {
+      const nextLocale = locale.toLowerCase().startsWith("en") ? "zh-CN" : "en";
+      void setPreferences({ locale: nextLocale });
+    };
+    const onRailClick = (event: Event) => {
+      const target = event.target as HTMLElement | null;
+      if (target?.closest("[data-page]")) setMobileDrawerOpen(false);
+    };
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") setMobileDrawerOpen(false);
+    };
+    btn?.addEventListener("click", onToggle);
+    scrim?.addEventListener("click", onClose);
+    closeBtn?.addEventListener("click", onClose);
+    themeBtn?.addEventListener("click", onThemeToggle);
+    localeBtn?.addEventListener("click", onLocaleToggle);
+    rail?.addEventListener("click", onRailClick);
+    document.addEventListener("keydown", onKeyDown);
+    return () => {
+      btn?.removeEventListener("click", onToggle);
+      scrim?.removeEventListener("click", onClose);
+      closeBtn?.removeEventListener("click", onClose);
+      themeBtn?.removeEventListener("click", onThemeToggle);
+      localeBtn?.removeEventListener("click", onLocaleToggle);
+      rail?.removeEventListener("click", onRailClick);
+      document.removeEventListener("keydown", onKeyDown);
+    };
+  }, [locale, setPreferences]);
+
+  useEffect(() => {
+    if (!bridge || !shellCapabilities.nativeWindowControls) return;
     let alive = true;
     void bridge
       .invoke<ShellUpdateEventPayload>("shell.update.status", {})
@@ -1932,7 +2052,7 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
     return () => {
       alive = false;
     };
-  }, [bridge, syncUpdateNotification]);
+  }, [bridge, shellCapabilities.nativeWindowControls, syncUpdateNotification]);
   useUiEvent("throne.reconnected", () => {
     setServiceOffline(false);
     dirtyFlagsRef.current.resources = true;
@@ -2027,7 +2147,8 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
   const activeSlot = slotForPageId(activePageId);
   const activeTool = activeSlot ? toolForSlot(tools, activeSlot) : undefined;
   const activeCanStandalone = Boolean(
-    activeSlot?.canStandalone &&
+    shellCapabilities.nativeWindowControls &&
+      activeSlot?.canStandalone &&
       activeSlot.standaloneTarget &&
       isSlotInstalled(activeSlot, tools) &&
       (!activeTool?.modes || activeTool.modes.includes("standalone")),
@@ -2087,8 +2208,35 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
     windowFrame,
   ]);
 
+  const handleRuntimeSwitched = useCallback(() => {
+    setMobileDrawerOpen(false);
+    setServiceOffline(false);
+    invalidateSnapshots();
+    invalidateSharedHarnessesList(bridge);
+    void hideAll();
+    dirtyFlagsRef.current.resources = true;
+    dirtyFlagsRef.current.inventory = true;
+    void syncHostTerminalCount();
+    void syncWorkbenchTerminals();
+    void syncNotificationUnread();
+    scheduleRefresh({ tools: true, resources: true, inventory: true, manual: true }, true);
+  }, [bridge, hideAll, invalidateSnapshots, scheduleRefresh, syncHostTerminalCount, syncNotificationUnread, syncWorkbenchTerminals]);
+
   return (
     <>
+      {slots?.runtimeSlot &&
+        createPortal(
+          <RuntimeSwitcherControl
+            bannerContainer={slots.updateBannerSlot ?? slots.workArea}
+            onOpenRemoteSettings={() => {
+              setSettingsTab("remote");
+              void bookRef.current?.selectPage("settings", true);
+            }}
+            onRuntimeSwitched={handleRuntimeSwitched}
+          />,
+          slots.runtimeSlot,
+        )}
+
       {slots?.utilityMoreSlot &&
         createPortal(
           <ActionMenu
@@ -2236,6 +2384,7 @@ export function BookShellApp({ views }: { views: ShellViewsBridge | null }) {
         })}
 
       {slots?.capabilityRailFooter &&
+        shellCapabilities.container === "electron" &&
         preferences.feedbackOrb !== false &&
         createPortal(
           <RailFeedbackButton

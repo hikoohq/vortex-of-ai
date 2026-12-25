@@ -30,6 +30,13 @@ const hostMcp = { ...hostOrGroups, ui: "groups" } as const;
 const workspaceServicesPolicy = { host: true, plugin: ["groups", "harness"], ui: ["groups", "harness"] } as const;
 
 export const CORE_BASE_POLICY = {
+  "remote.config.get": { host: true },
+  "remote.config.update": { host: true },
+  "remote.pairing.create": { host: true },
+  "remote.pairing.cancel": { host: true },
+  "remote.devices.list": { host: true },
+  "remote.devices.revoke": { host: true },
+  "activity.status": { host: true },
   "resources.list": { any: true },
   "materials.list": { any: true, ui: "any" },
   "materials.prepare": { any: true, ui: "any" },
