@@ -218,6 +218,7 @@ test("the main process forwards quick switch from other bookmarks and leaves foc
 
   const payload = { pageId: "written-chat", section: "chat", quickSwitchIndex: 9 };
   assert.deepEqual(emitted().at(-1), [SKY_IPC.EVENT, "shell.navigate", payload]);
+  await host.invoke("shell.setBookmarkPage", { pageId: payload.pageId });
   await host.invoke("shell.dispatchFocus", payload);
   const writtenId = "plugin-hikoo-as-ai-has-written", pluginId = "hikoo.as-ai-has-written";
   const written = await pluginPage(f.throne, pluginId);
@@ -228,6 +229,15 @@ test("the main process forwards quick switch from other bookmarks and leaves foc
   assert.equal(press(writtenContents), 0);
   assert.equal(emitted().length, 2);
   assert.deepEqual(writtenContents.sent.find(([, topic]) => topic === "shell.focus"), [SKY_IPC.EVENT, "shell.focus", payload]);
+
+  for (const pageId of ["written-secretary", "written-groups", "written-templates", "written-usage", "written-historian"]) {
+    await t.test(`quick switch from ${pageId} with the Written view focused`, async () => {
+      await host.invoke("shell.setBookmarkPage", { pageId });
+      const before = emitted().length;
+      assert.equal(press(writtenContents), 1);
+      assert.deepEqual(emitted().slice(before), [[SKY_IPC.EVENT, "shell.navigate", { ...payload, quickSwitchIndex: 4 }]]);
+    });
+  }
 
   const standalone = await launch({ ...entry, mode: "standalone", builtinTarget: "harness" });
   t.after(() => standalone.close());
@@ -489,6 +499,8 @@ test("tray-only secretary notification opens the chat and hands events during la
   t.after(() => rm(home, { recursive: true, force: true }));
   setEnv(t, "HIKOO_PRIVATE_HOME", join(f.root, "private"));
   setEnv(t, "HIKOO_DISABLE_UPDATE_CHECK", "1");
+  const beep = t.mock.fn();
+  Object.assign(f.electron.shell, { beep });
   const notifications: NativeNotification[] = [];
   class NativeNotification extends EventEmitter {
     static isSupported() { return true; }
@@ -520,9 +532,9 @@ test("tray-only secretary notification opens the chat and hands events during la
   t.after(() => { release(); f.electron.app.emit("before-quit"); });
   const topic = "hikoo.as-ai-has-written.secretary.replyCompleted";
   const owner = callerKey({ callerKind: "plugin", callerId: "hikoo.as-ai-has-written" });
-  const emit = (autoPatrolRoutine = false) => {
+  const emit = (autoPatrolRoutine = false, secretaryId = "sec-a") => {
     for (const listener of listeners) listener(topic, {
-      secretaryId: "sec-a", secretaryName: "Secretary", text: "Done", autoPatrolRoutine,
+      secretaryId, secretaryName: "Secretary", text: "Done", autoPatrolRoutine,
     }, owner);
   };
   emit(true);
@@ -552,6 +564,26 @@ test("tray-only secretary notification opens the chat and hands events during la
   emit();
   assert.deepEqual(notifications.map(({ options }) => options.silent), [false, true, true]);
   assert.equal(launchShell.mock.callCount(), 1);
+  assert.equal(beep.mock.callCount(), 0);
+
+  for (const [mode, sound, expectedBeeps] of [["sound only", true, 1], ["sound and notifications off", false, 0]] as const) {
+    await t.test(`${mode} after closing the main window`, async () => {
+      const view = await desktop.openMain();
+      await f.bridge(f.asWindow(view.window)).setPreferences({ secretaryCompleteSound: sound, secretaryCompleteNotification: false });
+      await view.close();
+
+      const launches = launchShell.mock.callCount();
+      const beeps = beep.mock.callCount();
+      emit(true);
+      emit(false, "");
+      assert.equal(beep.mock.callCount(), beeps);
+      emit();
+      await new Promise<void>(resolve => setImmediate(resolve));
+      assert.equal(beep.mock.callCount() - beeps, expectedBeeps);
+      assert.equal(notifications.length, 3);
+      assert.equal(launchShell.mock.callCount(), launches);
+    });
+  }
 });
 
 test("native context menus use the selected view, live locale, editor flags and safe links", async t => {

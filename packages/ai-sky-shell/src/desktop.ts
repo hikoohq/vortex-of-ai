@@ -221,9 +221,13 @@ export async function launchSkyDesktop(options: SkyDesktopOptions): Promise<SkyD
       return;
     }
     const prefs = preferences.get();
-    if (prefs.secretaryCompleteNotification === false) return;
+    if (prefs.secretaryCompleteNotification === false && prefs.secretaryCompleteSound === false) return;
     const notice = secretaryReplyNotice(payload, prefs);
     if (!notice) return;
+    if (prefs.secretaryCompleteNotification === false) {
+      electron.shell?.beep?.();
+      return;
+    }
     const { title, body, navigate } = notice;
     nativeNotifications.show({ title, body, silent: prefs.secretaryCompleteSound === false }, () => {
       void open("app").then(view => view.dispatchNavigate(navigate))

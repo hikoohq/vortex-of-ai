@@ -506,7 +506,7 @@ export async function launchSkyShell(
       const terminalShortcut = (input.control && !input.meta && !input.alt && input.code === "Backquote") ||
         (process.platform === "darwin" && input.meta && !input.control && !input.alt && !input.shift && input.key.toLowerCase() === "j");
       if (!quickSwitch && !terminalShortcut) return;
-      if (quickSwitch && isWrittenView && contents.isFocused()) return;
+      if (quickSwitch && isWrittenView && activeBookmark === "written-chat" && contents.isFocused()) return;
       if (isBlockingModalActive()) return;
       event.preventDefault();
       if (input.isAutoRepeat || mainWindow.isDestroyed()) return;
