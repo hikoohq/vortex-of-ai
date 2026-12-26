@@ -1098,10 +1098,9 @@ export function CompactQuotaStrip({
             : row.resetElapsed
               ? tr("shared.quota.resetElapsedTip", "当前周期已过重置时间，按满额展示；下次请求后自动同步上游最新值")
               : undefined;
-          const baseTip = row.outOfRange && row.rawRemainingPct !== null
+          const rawTip = row.outOfRange && row.rawRemainingPct !== null
             ? `${row.label}: ${Math.round(row.rawRemainingPct)}%`
             : row.label;
-          const rawTip = [baseTip, displayMsg].filter(Boolean).join(" · ");
           return (
             <div key={row.id} className={`sp-qstrip-row is-${row.tone}${hasAnyResetSlot ? " has-reset" : ""}`}>
               <span className="sp-qstrip-label" title={rawTip}>

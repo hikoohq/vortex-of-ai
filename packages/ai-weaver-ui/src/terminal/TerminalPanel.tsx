@@ -49,7 +49,6 @@ export interface TerminalPanelProps {
   fontSize: number;
   zh: boolean;
   isDragging?: boolean;
-  quickSwitchShortcut?: QuickSwitchShortcut;
   onSelectTab(terminalId: string): void;
   onNewTerminal(): void;
   onCloseTerminal(terminalId: string): void;
@@ -90,7 +89,6 @@ export const TerminalPanel = forwardRef<TerminalPanelHandle, TerminalPanelProps>
       fontSize,
       zh,
       isDragging = false,
-      quickSwitchShortcut: quickSwitchShortcutProp,
       onSelectTab,
       onNewTerminal,
       onCloseTerminal,
@@ -104,7 +102,6 @@ export const TerminalPanel = forwardRef<TerminalPanelHandle, TerminalPanelProps>
     } = props;
 
     const { preferences } = useUiPreferences();
-    const effectiveQuickSwitchShortcut = quickSwitchShortcutProp ?? preferences.quickSwitchShortcut;
 
     const stageRef = useRef<HTMLDivElement | null>(null);
     const instancesRef = useRef<Map<string, MountedXterm>>(new Map());
@@ -124,7 +121,7 @@ export const TerminalPanel = forwardRef<TerminalPanelHandle, TerminalPanelProps>
     const activeIdRef = useRef(activeId);
     const visibleRef = useRef(visible);
     const fontSizeRef = useRef(clampedFontSize);
-    const quickSwitchShortcutRef = useRef<QuickSwitchShortcut | undefined>(effectiveQuickSwitchShortcut);
+    const quickSwitchShortcutRef = useRef<QuickSwitchShortcut | undefined>(preferences.quickSwitchShortcut);
     const themeRef = useRef(resolved.theme);
     const sessionsRef = useRef(sessions);
     const onInputRef = useRef(onInput);
@@ -136,7 +133,7 @@ export const TerminalPanel = forwardRef<TerminalPanelHandle, TerminalPanelProps>
     activeIdRef.current = activeId;
     visibleRef.current = visible;
     fontSizeRef.current = clampedFontSize;
-    quickSwitchShortcutRef.current = effectiveQuickSwitchShortcut;
+    quickSwitchShortcutRef.current = preferences.quickSwitchShortcut;
     themeRef.current = resolved.theme;
     sessionsRef.current = sessions;
     onInputRef.current = onInput;
