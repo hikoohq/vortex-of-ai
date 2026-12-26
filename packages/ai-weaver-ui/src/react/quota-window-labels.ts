@@ -119,6 +119,7 @@ const DURATION_TAIL_RE =
 
 const NUMERIC_DURATION_UNIT_RE = /(^|\s)(\d+(?:\.\d+)?)([hdwm])$/i;
 const SLOT_WINDOW_KEY_RE = /^(?:(.+?)[-_])?(primary|secondary)$/i;
+const PREFIXED_DURATION_KEY_RE = /^(.+?)[-_](\d+(?:\.\d+)?[hdwm])$/i;
 
 function formatWindowMinutesDuration(minutes?: number): string {
   if (typeof minutes !== "number" || !Number.isInteger(minutes) || minutes <= 0) return "";
@@ -177,7 +178,12 @@ export function formatQuotaWindowLabel(
         const prefix = slotMatch[1] ? formatSlotPrefix(slotMatch[1]) : "";
         resolved = prefix ? `${prefix} ${derivedDuration}` : derivedDuration;
       } else {
-        resolved = explicit || rawKey;
+        const prefixedDurationMatch = rawKey.match(PREFIXED_DURATION_KEY_RE);
+        if (prefixedDurationMatch) {
+          resolved = `${formatSlotPrefix(prefixedDurationMatch[1])} ${prefixedDurationMatch[2]}`;
+        } else {
+          resolved = explicit || rawKey;
+        }
       }
     }
   }

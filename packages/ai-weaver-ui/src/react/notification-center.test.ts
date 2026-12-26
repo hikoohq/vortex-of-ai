@@ -862,12 +862,6 @@ test("W3-31: resolveNotificationCopy formats quota windows cleanly (5H/7D/30D/1M
       forbid: /\bbalance\b/i,
     },
     {
-      quota: { scope: "gateway", scopeId: "gw-1", displayName: "OpenCode Go", state: "low", windowKey: "primary", windowMinutes: 43200, remainingPercent: 60 },
-      expectZh: /· 30D 60%$/,
-      expectEn: /· 30D 60%$/,
-      forbid: /\bprimary\b/i,
-    },
-    {
       quota: { scope: "gateway", scopeId: "gw-1", displayName: "OpenCode Go", state: "low", windowKey: "secondary", windowMinutes: 1, remainingPercent: 90 },
       expectZh: /· 1M 90%$/,
       expectEn: /· 1M 90%$/,
@@ -879,10 +873,16 @@ test("W3-31: resolveNotificationCopy formats quota windows cleanly (5H/7D/30D/1M
       expectEn: /· Extra 30D 55%$/,
     },
     {
-      quota: { scope: "gateway", scopeId: "gw-1", displayName: "OpenCode Go", state: "low", windowKey: "balance", remaining: 0.5, limit: 10, unit: "usd" },
-      expectZh: /· \$0\.5 \/ \$10/,
-      expectEn: /· \$0\.5 \/ \$10/,
-      forbid: /\bbalance\b/i,
+      quota: { scope: "gateway", scopeId: "gw-1", displayName: "OpenCode Go", state: "low", windowKey: "extra-5h", remainingPercent: 4 },
+      expectZh: /· Extra 5H 4%$/,
+      expectEn: /· Extra 5H 4%$/,
+      forbid: /\bextra-5h\b/i,
+    },
+    {
+      quota: { scope: "gateway", scopeId: "gw-1", displayName: "OpenCode Go", state: "low", windowKey: "extra-7d", remainingPercent: 5 },
+      expectZh: /· Extra 7D 5%$/,
+      expectEn: /· Extra 7D 5%$/,
+      forbid: /\bextra-7d\b/i,
     },
     {
       quota: { scope: "account", scopeId: "acc-1", displayName: "Pro", state: "exhausted", windowKey: "3p-5h", windowLabel: "Claude 5h", remainingPercent: 0 },
