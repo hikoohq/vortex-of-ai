@@ -436,8 +436,7 @@ export type HarnessTurnEvent =
   | {
       type: "async-reply";
       replyId: string;
-      /** Message ID of the turn that started the background work. */
-      originMessageId?: string;
+      /** Message IDs of the turns that started the background work. */
       originMessageIds?: string[];
       text: string;
       servedModel?: string;
